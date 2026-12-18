@@ -78,6 +78,11 @@ void ds41_gather_rows_h(const __half * src, const int * row_ids, __half * dst, i
 void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv_bfloat16 * dst,
                             int rows, int width, cudaStream_t s);
 
+// Weighted scatter-add BF16 expert rows into FP32 token accumulator:
+// dst[asg_ids[r] / top_k, c] += weights[asg_ids[r]] * float(src[r, c]) for r < rows, c < width.
+void ds41_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_ids, const float * weights,
+                                        float * dst, int rows, int width, int top_k, cudaStream_t s);
+
 // ---- ds41_attn.cu ----
 
 // Write kv[T, D] into ring[(pos0 + t) % ring_cap, D] (FP32 when !swa_fp16, clamped FP16 when swa_fp16).

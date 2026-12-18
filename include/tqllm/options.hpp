@@ -54,6 +54,7 @@ struct EngineOptions {
     bool draft_keep_mtp = false;  // --drafter auto: load the MTP head beside the DFlash2 drafter; greedy requests draft
                                   // with DFlash2, sampled ones with MTP (3090 16-prompt suite 12-16: 313 vs 242 tok/s)
     int tp_rank = 0, tp_world = 1, tp_port = 29600;  // --tp-rank R [--tp-world N (2)] --tp-peer IP [--tp-port P]: one process per GPU
+    bool tp_explicit = false;  // true when any --tp-* flag was explicitly passed
     std::string tp_peer;       // rank 0's address on the linked network (rank 1 runs `glm-gpu MODEL --tokens 1 --tp-rank 1 ...`)
     bool split_layers = false; // --split layer (with --tp-rank): each rank (GPU) holds a contiguous range of layers, the hidden
                                // rows go rank to rank (exact; capacity: two GPUs hold one model). docs/steering plans multi-gpu

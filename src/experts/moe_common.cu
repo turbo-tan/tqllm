@@ -205,9 +205,9 @@ __global__ void swiglu_clamp_bf16_k(const __nv_bfloat16 * g, const __nv_bfloat16
 
 template<class T>
 __global__ void moe_sum_k(const T * y, const float * w, const float * shared, float * out, int k, int hidden) {
-    const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    const int j = blockIdx.y * blockDim.x + threadIdx.x, t = blockIdx.x;
     if (j >= hidden) return;
-    y += size_t(t) * k * hidden; w += t * k; out += size_t(t) * hidden;
+    y += size_t(t) * k * hidden; w += size_t(t) * k; out += size_t(t) * hidden;
     if (shared) shared += size_t(t) * hidden;
     float v = shared ? shared[j] : 0.f;
     for (int i = 0; i < k; ++i) v += w[i] * float(y[size_t(i) * hidden + j]);
@@ -256,11 +256,13 @@ void swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half 
 }
 void moe_sum(const __nv_bfloat16 * y, const float * w, const float * shared, float * out, int k, int hidden,
                  cudaStream_t s, int n) {
-    moe_sum_k<<<dim3(blocks(hidden, 256), n), 256, 0, s>>>(y, w, shared, out, k, hidden);
+    if (n <= 0 || hidden <= 0) return;
+    moe_sum_k<<<dim3(unsigned(n), blocks(hidden, 256)), 256, 0, s>>>(y, w, shared, out, k, hidden);
     check_launch("moe_common kernel: ");
 }
 void moe_sum(const float *y, const float *w, const float *shared, float *out, int k, int hidden, cudaStream_t s, int n) {
-    moe_sum_k<<<dim3(blocks(hidden, 256), n), 256, 0, s>>>(y, w, shared, out, k, hidden);
+    if (n <= 0 || hidden <= 0) return;
+    moe_sum_k<<<dim3(unsigned(n), blocks(hidden, 256)), 256, 0, s>>>(y, w, shared, out, k, hidden);
     check_launch("moe_common FP32 sum: ");
 }
 void expert_matvec_f32(const float *weights, const float *x, float *y, int rows, int cols,

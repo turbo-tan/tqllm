@@ -280,6 +280,21 @@ void test_ffn_bits() {
     __nv_bfloat16 * dy = dev(yb);
     tqllm_cuda::moe_common::moe_sum(dy, dw, dsh, ds, k, H, nullptr);
     compare("moe weighted sum", host(ds, size_t(H)), sum, 1e-5f);
+    {   // n > 65535 must not hit CUDA dim3.y maxGridSize[1] = 65535 (e.g. 64K/128K super-prefill)
+        const int big_n = 70000, big_k = 2, big_h = 16;
+        std::vector<__nv_bfloat16> by(size_t(big_n) * big_k * big_h, __float2bfloat16(1.0f));
+        std::vector<float> bw(size_t(big_n) * big_k, 0.5f), bsh(size_t(big_n) * big_h, 0.25f);
+        by[size_t(big_n - 1) * big_k * big_h + 7] = __float2bfloat16(3.0f);
+        __nv_bfloat16 * dby = dev(by);
+        float * dbw = dev(bw), * dbsh = dev(bsh), * dbo = dev0<float>(size_t(big_n) * big_h);
+        tqllm_cuda::moe_common::moe_sum(dby, dbw, dbsh, dbo, big_k, big_h, nullptr, big_n);
+        const auto tail = host(dbo + size_t(big_n - 1) * big_h, size_t(big_h));
+        if (std::fabs(tail[0] - 1.25f) > 1e-4f || std::fabs(tail[7] - 2.25f) > 1e-4f) {
+            ++failures; std::printf("FAIL moe weighted sum n>65535 (%g, %g)\n", tail[0], tail[7]);
+        } else {
+            std::printf("PASS moe weighted sum n>65535\n");
+        }
+    }
     auto x = rnd(100000);
     x[77777] = 5.f;
     int * da = dev0<int>(1);

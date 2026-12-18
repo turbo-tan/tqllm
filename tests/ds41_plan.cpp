@@ -597,12 +597,25 @@ void test_adaptive_heat_policy() {
     check(tp0.reserve_bytes == 5 * GiB && tp0.want_bytes == 46 * GiB && tp1.want_bytes == 30 * GiB + 512 * MiB &&
           tp0.elastic_chunks == 92 && tp1.elastic_chunks == 61 && tp0.vram_overhead == 46 * 4 * MiB,
           "2-GPU host tier splits usable RAM proportionally into 512 MiB elastic chunks with VRAM overhead");
-    // 9a2. Mixed-quant PCIe traffic weighting (sum slot_bytes^2) shifts usable host RAM toward heavier-expert rank,
-    // while uniform-quant weights collapse identically to byte share:
+    // 9a2. Deficit-weighted 2-GPU HostTier share (rank_experts - rank_vram) shifts host RAM fairly
+    // toward the heavier rank without starving the lighter rank past 100%:
     const auto tpw0 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 56 * GiB, 114 * GiB, 2, 2, 2 * GiB, {}, false, 45.0, 100.0);
     const auto tpw1 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 58 * GiB, 114 * GiB, 2, 2, 2 * GiB, {}, false, 55.0, 100.0);
     check(tpw1.want_bytes > tpw0.want_bytes && tpw1.want_bytes == 42 * GiB && tpw0.want_bytes == 34 * GiB + 512 * MiB,
           "weighted host-tier share gives heavier-expert rank proportionally more pinned chunks");
+    {
+        double rw0 = 0.0, tw0 = 0.0, rw1 = 0.0, tw1 = 0.0;
+        ds41_host_tier_deficit_weights(67 * GiB, 151 * GiB, 17 * GiB, 2, rw0, tw0);
+        ds41_host_tier_deficit_weights(84 * GiB, 151 * GiB, 18 * GiB, 2, rw1, tw1);
+        const auto d0 = ds41_plan_host_tier(120 * GiB, 125 * GiB, 67 * GiB, 151 * GiB, 2, 2, 2 * GiB, {}, false, rw0, tw0);
+        const auto d1 = ds41_plan_host_tier(120 * GiB, 125 * GiB, 84 * GiB, 151 * GiB, 2, 2, 2 * GiB, {}, false, rw1, tw1);
+        check(d0.want_bytes >= 46 * GiB && d1.want_bytes <= 64 * GiB && d0.want_bytes < d1.want_bytes,
+              "deficit weighting stops over-allocating rank 1 past 100% while lifting rank 0 coverage above 93%");
+        check(ds41_host_tier_disjoint_copy_back(46 * GiB, 67 * GiB, 17 * GiB),
+              "68.7% HostTier + 25% VRAM (94% combined) uses disjoint copy-back + scan bypass");
+        check(!ds41_host_tier_disjoint_copy_back(60 * GiB, 67 * GiB, 17 * GiB),
+              "full >=85% standalone HostTier keeps inclusive MRU with zero copy-back");
+    }
     // 9b. Separate partial_ram (< 85% combined) from exclusive copy_back (partial_ram && tier < 40%):
     check(ds41_host_tier_partial_ram(31 * GiB, 52 * GiB) && !ds41_host_tier_needs_copy_back(31 * GiB, 52 * GiB),
           "59.6% host tier (without VRAM) is partial_ram but stays inclusive MRU with zero D2H copy_back");
@@ -676,28 +689,41 @@ void test_adaptive_heat_policy() {
         check(tp_big_free.want_bytes == 56 * GiB, "large model (> host_total) with ample free RAM uses 88% auto cap (56 GiB/rank)");
         const auto tp_big_tight = ds41_plan_host_tier(96 * GiB, 128 * GiB, 84 * GiB, 168 * GiB, 2, 2, 2 * GiB);
         check(tp_big_tight.want_bytes == 45 * GiB + 512 * MiB, "large model 88% auto cap still respects host_avail - reserve_bytes");
+        const auto tp_full_exceeds =
+            ds41_plan_host_tier(120 * GiB, 125 * GiB, 56 * GiB, 112 * GiB, 2, 2, 2 * GiB,
+                                {}, false, 0.0, 0.0, 0, true, /*model_exceeds_ram=*/true);
+        check(tp_full_exceeds.want_bytes == 55 * GiB,
+              "full model (> host RAM with dense/Engram even if experts <= RAM) uses 88% auto cap");
+        check(ds41_host_tier_should_discard_pages(false, 55 * GiB, 56 * GiB, 112 * GiB, 125 * GiB, true),
+              "model_exceeds_ram enables discard_pages even when tier covers >= 85% of experts");
     }
-    // 9g. Prefill window limit: single-GPU allows 8192 with >=25% banks + sufficient host tier or free headroom;
-    // multi-GPU --split layer (split_world > 1) caps at 4096 to preserve cross-rank pipeline overlap:
-    auto lin_work = [](int w) -> size_t { return size_t(w) * (256u << 10); };  // 256 KiB/tok -> 4096=1G, 8192=2G
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 4 * GiB, 2 * GiB, 1) == 8192,
-          "single-GPU wide (>=25%) banks + sufficient host tier allow 8192-token 1-pass prefill");
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 4 * GiB, 2 * GiB, 2) == 4096,
+    check(ds41_balanced_prefill_window(8318, 4096, 64, 8192) == 4159 &&
+          ds41_balanced_prefill_window(8318, 8192, 64, 8192) == 4159 &&
+          ds41_balanced_prefill_window(4096, 4096, 64, 8192) == 4096 &&
+          ds41_balanced_prefill_window(12000, 4096, 64, 8192) == 4000 &&
+          ds41_balanced_prefill_window(192, 128, 64, 8192) == 128,
+          "balanced prefill window absorbs small tails and equalizes multi-window splits");
+    // 9g. Prefill window limit: allows up to kDs41PlanPrefillMax (16384) with >=25% banks or partial-RAM + sufficient
+    // host tier; multi-GPU --split layer (split_world > 1) caps at 4096 when experts fit in VRAM+RAM:
+    auto lin_work = [](int w) -> size_t { return size_t(w) * (256u << 10); };  // 256 KiB/tok -> 4096=1G, 8192=2G, 16384=4G
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 8 * GiB, 4 * GiB, 1) == 16384,
+          "single-GPU wide (>=25%) banks + sufficient host tier allow 16384-token 1-pass prefill");
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 8 * GiB, 4 * GiB, 2) == 4096,
           "multi-GPU layer-split caps prefill window at 4096 when experts fit in VRAM+RAM");
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 80, 4 * GiB, 2 * GiB, 2, /*partial_ram=*/true) == 8192,
-          "multi-GPU partial-RAM large model allows 8192-token 1-pass prefill to avoid double expert sweeps");
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 80, 0, 2 * GiB, 2, /*partial_ram=*/true) == 4096,
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 80, 8 * GiB, 4 * GiB, 2, /*partial_ram=*/true) == 16384,
+          "multi-GPU partial-RAM large model allows 16384-token 1-pass prefill to avoid double expert sweeps");
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 80, 0, 4 * GiB, 2, /*partial_ram=*/true) == 4096,
           "multi-GPU partial-RAM without host tier keeps 4096 cap");
     check(ds41_prefill_window_limit(409600, 2 * GiB, 64, lin_work, 384, 384, 0, 0, 2) == 4096,
           "multi-GPU layer-split keeps 4096 micro-batches even with free headroom when not partial-RAM");
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 0, 2 * GiB, 1) == 4096,
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 0, 4 * GiB, 1) == 4096,
           "without host tier, borrowed prefill caps at 4096 tokens");
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 1 * GiB, 2 * GiB, 1) == 4096,
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 120, 2 * GiB, 4 * GiB, 1) == 4096,
           "host tier smaller than borrowed bytes caps prefill at 4096 tokens");
-    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 64, 4 * GiB, 2 * GiB, 1) == 4096,
+    check(ds41_prefill_window_limit(409600, 0, 64, lin_work, 384, 64, 8 * GiB, 4 * GiB, 1) == 4096,
           "narrow (<25%) banks cap borrowed prefill at 4096 tokens");
-    check(ds41_prefill_window_limit(409600, 2 * GiB, 64, lin_work, 384, 384, 0, 0, 1) == 8192,
-          "single-GPU large free headroom allows 8192-token prefill without borrowing");
+    check(ds41_prefill_window_limit(409600, 4 * GiB, 64, lin_work, 384, 384, 0, 0, 1) == 16384,
+          "single-GPU large free headroom allows 16384-token prefill without borrowing");
     // 9h. Time-budgeted peer drip adapts to relay wait and refill bandwidth:
     const size_t slot_b = 8 * MiB;
     check(ds41_peer_drip_budget(0.0, 0.0, slot_b, true) == 6 * slot_b &&
@@ -1345,6 +1371,47 @@ void test_coexec_partitioners() {
               "f32_mv_splits: clamps split count to partial_cap / out_rows");
     }
 }
+
+void test_super_prefill_plan() {
+    const size_t GiB = size_t(1) << 30;
+    const size_t MiB = size_t(1) << 20;
+    const tqllm::Ds41SuperPrefillShape s{4096, 4, 12, 2048, 2048, true, true};
+
+    // 1. Short prompts <= win_cap do not trigger super-windowing.
+    {
+        const auto p = tqllm::ds41_choose_super_prefill_plan(s, 4096, 4096, 8 * GiB, 40 * GiB, false);
+        check(p.super_cap == 4096 && !p.use_down_b && p.dev_bytes == 0 && p.host_bytes == 0,
+              "super prefill plan: total <= win_cap returns win_cap with zero extra allocation");
+    }
+    // 2. 32K prompt on 1x 3090 + 64 GB (~8 GiB borrowable VRAM) fits exact whole_down_b single sweep.
+    {
+        const auto p = tqllm::ds41_choose_super_prefill_plan(s, 32768, 4096, 8 * GiB, 40 * GiB, false);
+        check(p.super_cap == 32768 && p.use_down_b &&
+              p.dev_bytes == tqllm::ds41_super_prefill_dev_bytes(s, 32768, true) &&
+              p.host_bytes == tqllm::ds41_super_prefill_host_bytes(s, 32768),
+              "super prefill plan: 32K with 8 GiB VRAM picks single-sweep exact down_b");
+    }
+    // 3. 128K prompt with 8 GiB extra VRAM uses streaming FP32 scatter-add (!use_down_b) when !exact,
+    //    and steps down to 64K exact when exact=true.
+    {
+        const auto p_fast = tqllm::ds41_choose_super_prefill_plan(s, 131072, 4096, 8 * GiB, 40 * GiB, false);
+        const auto p_exact = tqllm::ds41_choose_super_prefill_plan(s, 131072, 4096, 8 * GiB, 40 * GiB, true);
+        check(p_fast.super_cap == 131072 && !p_fast.use_down_b &&
+              p_fast.dev_bytes == tqllm::ds41_super_prefill_dev_bytes(s, 131072, false),
+              "super prefill plan: 128K with 8 GiB VRAM picks single-sweep streaming scatter-add");
+        check(p_exact.super_cap == 65536 && p_exact.use_down_b,
+              "super prefill plan: exact=true caps 128K at largest whole_down_b window (64K)");
+    }
+    // 4. Tight host RAM caps super_cap cleanly without failing.
+    {
+        const auto p_host = tqllm::ds41_choose_super_prefill_plan(s, 131072, 4096, 8 * GiB, 4800 * MiB, false);
+        const auto p_tiny = tqllm::ds41_choose_super_prefill_plan(s, 32768, 4096, 8 * GiB, 256 * MiB, false);
+        check(p_host.super_cap == 65536 && p_host.host_bytes <= 4800 * MiB,
+              "super prefill plan: 4800 MiB extra host caps 128K super_cap at 65536");
+        check(p_tiny.super_cap == 4096 && p_tiny.dev_bytes == 0 && p_tiny.host_bytes == 0,
+              "super prefill plan: insufficient host RAM falls back cleanly to win_cap");
+    }
+}
 }  // namespace
 
 int main() {
@@ -1358,6 +1425,7 @@ int main() {
     test_slot_weights();
     test_adaptive_heat_policy();
     test_coexec_partitioners();
+    test_super_prefill_plan();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;

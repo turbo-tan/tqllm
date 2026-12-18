@@ -23,6 +23,7 @@
 #include "kv_store.hpp"
 #include "load_guard.hpp"
 #include "device_free.hpp"
+#include "layer_split.hpp"
 
 #if TQLLM_WITH_CUDA
 #include <cuda_runtime.h>
@@ -762,8 +763,29 @@ int main(int argc, char ** argv) {
             for (const auto & peer : peers) peer_labels.push_back(peer.host + ":" + std::to_string(peer.port));
             std::vector<tqserve::Monitor::ClusterDevice> devices;
             if (engine.split_layers) {
-                for (int rank = 0; rank < engine.tp_world; ++rank) {
-                    tqserve::Monitor::ClusterDevice entry{rank, rank == engine.tp_rank ? pci : ""};
+                int world = engine.tp_world;
+                bool inproc = false;
+#if TQLLM_WITH_CUDA
+                if (!engine.tp_explicit && world < 2) {
+                    int visible = 0;
+                    if (cudaGetDeviceCount(&visible) == cudaSuccess && visible >= 2) {
+                        world = tqllm::inproc_split_world(visible, engine.split_at.size());
+                        inproc = true;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+#endif
+                for (int rank = 0; rank < world; ++rank) {
+                    std::string dev_pci = rank == engine.tp_rank ? pci : "";
+#if TQLLM_WITH_CUDA
+                    if (inproc) {
+                        char rpci[32]{};
+                        if (cudaDeviceGetPCIBusId(rpci, sizeof(rpci), rank) == cudaSuccess) dev_pci = rpci;
+                        else (void) cudaGetLastError();
+                    }
+#endif
+                    tqserve::Monitor::ClusterDevice entry{rank, std::move(dev_pci)};
                     if (rank == 0) entry.layer_start = 0;
                     else if (size_t(rank - 1) < engine.split_at.size()) entry.layer_start = engine.split_at[size_t(rank - 1)];
                     if (size_t(rank) < engine.split_at.size()) entry.layer_end = engine.split_at[size_t(rank)];

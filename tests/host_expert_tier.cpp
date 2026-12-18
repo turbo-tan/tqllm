@@ -1021,6 +1021,74 @@ static void multiclass_freq_aging_and_find_pinned() {
     }
 }
 
+static void unique_storage_read_tracking() {
+    constexpr size_t kBlk = 4096;
+    std::vector<char> mem(4 * kBlk);
+    std::vector<size_t> sizes{kBlk, kBlk};
+    HostExpertTier tier(2, 8, sizes, mem.data(), mem.size(),
+                        [](int, int e, char * dst) { std::memset(dst, char(10 + e), kBlk); }, 2);
+    tier.set_frequency_admission(true);
+    tier.set_track_unique_reads(true);
+    tier.reset_unique_reads(/*reset_request=*/true);
+
+    // Phase 1: stream expert 5 twice across prepare_scan_lot (0 free after fill) + ensure
+    tier.ensure(0, {0, 1}, [] {});
+    tier.unpin_all();
+    std::vector<char> stg(4 * kBlk);
+    std::vector<const char *> ptrs;
+    int ev_budget = 0;
+    const std::vector<uint8_t> mask(8, 3u);
+    tier.prepare_scan_lot(0, {5, 6}, &mask, /*allow_free_without_mask=*/false, ev_budget,
+                          [&](size_t n) { stg.resize(n * kBlk); return stg.data(); }, ptrs);
+    tier.unpin_all();
+    tier.prepare_scan_lot(0, {5}, &mask, /*allow_free_without_mask=*/false, ev_budget,
+                          [&](size_t n) { stg.resize(n * kBlk); return stg.data(); }, ptrs);
+    tier.unpin_all();
+    auto u = tier.unique_read_stats();
+    require(u.phase_unique == 4 && u.req_unique == 4, "unique counts (0,0),(0,1),(0,5),(0,6) once despite stream re-read of 5");
+    require(tier.stats().loads == 2 && tier.stats().stream_reads == 3, "total storage reads count both stream reads of 5");
+    require(u.phase_bytes == 4 * kBlk && u.req_bytes == 4 * kBlk, "unique read bytes match 4 blocks");
+
+    // Phase 2 (decode): reset phase counter only, keep request unique set
+    tier.reset_unique_reads(/*reset_request=*/false);
+    std::vector<char *> into{stg.data(), stg.data() + kBlk};
+    tier.read_into(0, {5, 7}, into);
+    u = tier.unique_read_stats();
+    require(u.phase_unique == 2 && u.req_unique == 5, "decode sees 2 phase-unique (5,7) and only +1 new req-unique (7)");
+
+    // New request resets both counters
+    tier.reset_unique_reads(/*reset_request=*/true);
+    u = tier.unique_read_stats();
+    require(u.phase_unique == 0 && u.req_unique == 0 && u.req_bytes == 0, "request reset zeroes both unique counters");
+}
+
+void deficit_weighted_class_packing() {
+    // 10 small-expert layers (9 MiB each) hold 120/384 experts in VRAM (deficit 264/layer);
+    // 10 large-expert layers (14 MiB each) hold 75/384 experts in VRAM (deficit 309/layer).
+    const size_t MiB = size_t(1) << 20;
+    std::vector<size_t> layer_bytes(20);
+    std::vector<int> vram_slots(20);
+    for (int i = 0; i < 10; ++i) {
+        layer_bytes[size_t(i)] = 9 * MiB;
+        vram_slots[size_t(i)] = 120;
+    }
+    for (int i = 10; i < 20; ++i) {
+        layer_bytes[size_t(i)] = 14 * MiB;
+        vram_slots[size_t(i)] = 75;
+    }
+    const size_t tier_bytes = size_t(64) * (size_t(512) << 20);  // 32 GiB
+    const auto unweighted = tqllm::HostExpertTier::class_blocks_for(layer_bytes, tier_bytes);
+    const auto weighted = tqllm::HostExpertTier::class_blocks_for(layer_bytes, tier_bytes, 384, vram_slots);
+    const int tot_small_unw = 120 + unweighted[0] / 10;
+    const int tot_large_unw = 75 + unweighted[10] / 10;
+    const int tot_small_w = 120 + weighted[0] / 10;
+    const int tot_large_w = 75 + weighted[10] / 10;
+    require(weighted[10] > unweighted[10] && weighted[0] < unweighted[0],
+            "deficit weighting shifts HostTier blocks from small high-VRAM layers to large low-VRAM layers");
+    require(std::abs(tot_large_w - tot_small_w) < std::abs(tot_large_unw - tot_small_unw),
+            "deficit weighting narrows combined VRAM+HostTier expert coverage gap across classes");
+}
+
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
@@ -1028,6 +1096,7 @@ int main() {
         frequency_admission_and_bypass(); chunk_slack_packing(); async_cpu_lane_fetch(); ext_pins_and_touch_dma();
         streaming_cpu_lane_fetch(); fair_prefill_scan_lot_admission(); freq_gated_nonblocking_demote();
         exception_safety_and_abort_cleanup(); multiclass_freq_aging_and_find_pinned();
+        unique_storage_read_tracking(); deficit_weighted_class_packing();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;

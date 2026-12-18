@@ -502,20 +502,28 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
             }
             return;
         }
-        case GGML_TQT: {  // docs/reference/formats.md "TQT" (tqt-c2-v1), in TQ4's rotated basis (the values the TQT kernels decode)
+        case GGML_TQT: case GGML_TQT2: case GGML_TQT3: {  // docs/reference/formats.md "TQT" (tqt-c2-v1 / tqt2-c1-v1 / tqt3-c1-v1), in TQ4's rotated basis
             if (n < 0 || n % 128) break;
+            const int kb = (type == GGML_TQT) ? 8 : (type == GGML_TQT3 ? 6 : 4);
+            const int sb = kb * 8, gb = 2 + sb;
+            const uint32_t wmask = (type == GGML_TQT2) ? 0xFFFFu : 0x3FFFFu;
+            const uint32_t lshift = (type == GGML_TQT2) ? 16u : 14u;
             auto h16 = [](uint32_t v) { return half_to_float(uint16_t(v)); };
             for (int64_t b = 0; b < n / 128; ++b) {
-                const uint8_t * blk = s + b * 66;
+                const uint8_t * blk = s + b * gb;
                 uint16_t hs; std::memcpy(&hs, blk, 2);
                 const float d = half_to_float(hs);
-                const uint8_t * B = blk + 2;
+                uint8_t E[68];
+                std::memcpy(E, blk + 2, size_t(sb));
+                std::memcpy(E + sb, blk + 2, 4);
                 for (int p = 0; p < 64; ++p) {
-                    const uint32_t w = (uint32_t(B[p]) | uint32_t(B[(p + 1) % 64]) << 8 | uint32_t(B[(p + 2) % 64]) << 16) & 0x3FFFFu;
-                    const uint32_t x = (w * 0x9E3779B1u + 0x7F4A7C15u) << 14, y = (x << 16) | (x >> 16);
+                    const int o = p * kb;
+                    const uint32_t w = ((uint32_t(E[o >> 3]) | uint32_t(E[(o >> 3) + 1]) << 8 |
+                                         uint32_t(E[(o >> 3) + 2]) << 16 | uint32_t(E[(o >> 3) + 3]) << 24) >> (o & 7)) & wmask;
+                    const uint32_t x = (w * 0x9E3779B1u + 0x7F4A7C15u) << lshift, y = (x << 16) | (x >> 16);
                     const uint32_t z = y * 0x2C1B3C6Du + 0x9E3779B9u, z2 = z * 0x297A2D39u + 0x7F4A7C15u;
                     const uint32_t h1 = (z & 0x8FFF8FFFu) ^ 0x3B603B60u, h2 = (z2 & 0x8FFF8FFFu) ^ 0x3B603B60u;
-                    for (int e = 0; e < 2; ++e) {  // FP16 sum (exact in FP32, one rounding) times the scale (FP32, as the matvec)
+                    for (int e = 0; e < 2; ++e) {
                         const float v = half_to_float(float_to_half(h16(h1 >> (16 * e)) + h16(h2 >> (16 * e))));
                         dst[b * 128 + 2 * p + e] = v * d;
                     }

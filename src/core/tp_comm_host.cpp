@@ -1,4 +1,4 @@
-#include "tp_comm.hpp"
+#include "tp_comm_internal.hpp"
 #include "ctl_star.hpp"
 #include "platform/sock.hpp"
 
@@ -104,24 +104,107 @@ struct Op {
     int rank = 0;
     bool once = true;  // not captured: freed by the callback
 };
-}  // namespace
 
-struct TpComm::Impl {
-    std::unique_ptr<CtlStar> ctl;
-    std::vector<std::unique_ptr<Link>> link;  // by rank (null: self)
-    std::atomic<bool> stop{false}, aborted{false};
-    std::thread watchdog;
-    std::mutex ops_m;
-    std::list<std::unique_ptr<Op>> kept;  // ops captured into graphs
-    float * red_own = nullptr;
-    float * red_tmp = nullptr;
-    size_t red_n = 0;
+class HostTransport final : public TpComm::Transport {
+public:
+    HostTransport(int rank, int world, const std::string & peer, int port, const std::string & protocol)
+        : rank_(rank), world_(world) {
+        std::vector<char> blob;
+        std::string tag = std::string(TQLLM_COMMIT) + "/host";
+        if (!protocol.empty()) tag += "/" + protocol;
+        ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, tag);
+        // Every rank opens a listener after agreeing on the protocol, then exchanges addresses on the control star.
+        struct DataListener {
+            sock::fd_t fd = sock::tcp();
+            void close() { sock::close(fd); fd = sock::kBad; }
+            ~DataListener() { close(); }
+        } listener;
+        if (listener.fd == sock::kBad || !sock::bind_listen(listener.fd, 0, world))
+            throw std::runtime_error("tp: cannot open a data port");
+        struct Where { char ip[64]; int32_t port; };
+        Where mine{}; mine.port = sock::local_port(listener.fd);
+        std::vector<Where> all(static_cast<size_t>(world));
+        ctl->all_gather(&mine, all.data(), sizeof mine);
+        if (rank == 0) {  // the address each rank reached rank 0 from; rank 0 itself: the address the others used
+            std::vector<Where> fixed = all;
+            for (int r = 1; r < world; ++r) std::strncpy(fixed[size_t(r)].ip, ctl->peer_ip(r).c_str(), sizeof fixed[0].ip - 1);
+            ctl->fan_out(fixed.data(), fixed.size() * sizeof(Where));
+            all = fixed;
+        } else {
+            ctl->recv(0, all.data(), all.size() * sizeof(Where));
+            std::strncpy(all[0].ip, peer.c_str(), sizeof all[0].ip - 1);
+        }
+        // links: the higher rank connects to the lower one and names itself
+        link.resize(size_t(world));
+        for (int r = 0; r < rank; ++r) {
+            const sock::fd_t fd = sock::tcp();
+            std::string ip = all[size_t(r)].ip;
+            if (r == 0 && ip.empty()) ip = peer;
+            bool ok = false;
+            for (int tries = 0; tries < 600 && !(ok = sock::connect(fd, ip, all[size_t(r)].port)); ++tries)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            if (!ok) { sock::close(fd); throw std::runtime_error("tp: cannot open the data link to rank " + std::to_string(r) + " at " + ip); }
+            sock::nodelay(fd);
+            const int32_t me = rank;
+            write_all(fd, &me, sizeof me);
+            link[size_t(r)] = std::make_unique<Link>();
+            link[size_t(r)]->fd = fd;
+        }
+        for (int got = rank + 1; got < world; ++got) {
+            const sock::fd_t fd = sock::accept(listener.fd);
+            if (fd == sock::kBad) throw std::runtime_error("tp: data link accept failed");
+            sock::nodelay(fd);
+            int32_t who = -1;
+            read_all(fd, &who, sizeof who);
+            if (who <= rank || who >= world || link[size_t(who)]) { sock::close(fd); throw std::runtime_error("tp: bad data link handshake"); }
+            link[size_t(who)] = std::make_unique<Link>();
+            link[size_t(who)]->fd = fd;
+        }
+        listener.close();
+        for (auto & l : link)
+            if (l) {
+                void * a = nullptr; void * b = nullptr;
+                cck(cudaHostAlloc(&a, kStage, cudaHostAllocPortable), "pinned staging");
+                cck(cudaHostAlloc(&b, kStage, cudaHostAllocPortable), "pinned staging");
+                l->out = static_cast<char *>(a); l->in = static_cast<char *>(b);
+                l->dead = &aborted;
+                l->start();
+            }
+        watchdog = std::thread([this] {
+            const std::vector<std::intptr_t> fds = ctl->fds();
+            while (!stop) {
+                if (!sock::hung_up(fds.data(), fds.size(), 1000) || stop) continue;
+                std::fprintf(stderr, "tp: a rank went away\n");
+                aborted = true;
+                ctl->shutdown_all();
+                for (auto & l : link) if (l) sock::shutdown(l->fd);
+                return;
+            }
+        });
+    }
+
+    ~HostTransport() override {
+        stop = true;
+        if (watchdog.joinable()) watchdog.join();
+        for (auto & l : link)
+            if (l) {
+                sock::shutdown(l->fd);
+                if (l->reader.joinable()) l->reader.join();
+                sock::close(l->fd);
+                if (l->out) cudaFreeHost(l->out);
+                if (l->in) cudaFreeHost(l->in);
+            }
+        if (red_own) cudaFreeHost(red_own);
+        if (red_tmp) cudaFreeHost(red_tmp);
+    }
 
     void live() const { if (aborted) throw std::runtime_error("tp: another rank went away"); }
     Link & to(int peer) const {
-        if (peer < 0 || size_t(peer) >= link.size() || !link[size_t(peer)]) throw std::logic_error("tp: no data link to rank " + std::to_string(peer));
+        if (peer < 0 || size_t(peer) >= link.size() || !link[size_t(peer)])
+            throw std::logic_error("tp: no data link to rank " + std::to_string(peer));
         return *link[size_t(peer)];
     }
+
     static void CUDART_CB run(void * p) {
         auto * op = static_cast<Op *>(p);
         try {
@@ -148,12 +231,14 @@ struct TpComm::Impl {
                 std::memcpy(op->own, op->tmp, op->bytes);
             }
         } catch (const std::exception & e) {
-            std::fprintf(stderr, "tp: host link %s failed: %s\n", op->kind == Op::kSend ? "send" : op->kind == Op::kRecv ? "recv" : "all-reduce", e.what());
+            std::fprintf(stderr, "tp: host link %s failed: %s\n",
+                         op->kind == Op::kSend ? "send" : op->kind == Op::kRecv ? "recv" : "all-reduce", e.what());
             if (op->dead) *op->dead = true;
             if (op->kind == Op::kRecv && op->link) std::memset(op->link->in, 0, op->bytes);
         }
         if (op->once) delete op;
     }
+
     // queue op's host callback on s; a captured op is kept for the graph's lifetime
     void launch(std::unique_ptr<Op> op, cudaStream_t s) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
@@ -167,173 +252,102 @@ struct TpComm::Impl {
         } else {
             op.release();
         }
-        cck(cudaLaunchHostFunc(s, &Impl::run, raw), "host callback");
+        cck(cudaLaunchHostFunc(s, &HostTransport::run, raw), "host callback");
     }
+
+    void send(const void * buf, size_t bytes, int peer, cudaStream_t s) override {
+        live();
+        Link & l = to(peer);
+        for (size_t off = 0; off < bytes; off += kStage) {  // stream order keeps the staging free between pieces
+            const size_t n = std::min(kStage, bytes - off);
+            cck(cudaMemcpyAsync(l.out, static_cast<const char *>(buf) + off, n, cudaMemcpyDeviceToHost, s), "send copy");
+            auto op = std::make_unique<Op>(); op->kind = Op::kSend; op->link = &l; op->bytes = n;
+            launch(std::move(op), s);
+        }
+    }
+
+    void recv(void * buf, size_t bytes, int peer, cudaStream_t s) override {
+        live();
+        Link & l = to(peer);
+        for (size_t off = 0; off < bytes; off += kStage) {
+            const size_t n = std::min(kStage, bytes - off);
+            auto op = std::make_unique<Op>(); op->kind = Op::kRecv; op->link = &l; op->bytes = n;
+            launch(std::move(op), s);
+            cck(cudaMemcpyAsync(static_cast<char *>(buf) + off, l.in, n, cudaMemcpyHostToDevice, s), "recv copy");
+        }
+    }
+
+    void broadcast(void * buf, size_t bytes, int root, cudaStream_t s) override {
+        if (rank_ == root) { for (int r = 0; r < world_; ++r) if (r != root) send(buf, bytes, r, s); }
+        else recv(buf, bytes, root, s);
+    }
+
+    void all_gather(const void * sendp, void * recvp, size_t bytes, cudaStream_t s) override {
+        auto * out = static_cast<char *>(recvp);
+        cck(cudaMemcpyAsync(out + size_t(rank_) * bytes, sendp, bytes, cudaMemcpyDeviceToDevice, s), "all-gather own");
+        for (int r = 0; r < world_; ++r) if (r != rank_) send(sendp, bytes, r, s);
+        for (int r = 0; r < world_; ++r) if (r != rank_) recv(out + size_t(r) * bytes, bytes, r, s);
+    }
+
+    void all_reduce_sum(float * x, size_t n, cudaStream_t s) override {
+        live();
+        const size_t bytes = n * sizeof(float);
+        if (n > red_n) {  // grows outside graph capture only: the first call of a size is an eager one
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            cck(cudaStreamIsCapturing(s, &cs), "capture status");
+            if (cs != cudaStreamCaptureStatusNone) throw std::runtime_error("tp: all-reduce larger than any before it inside a graph capture");
+            cck(cudaStreamSynchronize(s), "all-reduce resize");
+            if (red_own) cudaFreeHost(red_own);
+            if (red_tmp) cudaFreeHost(red_tmp);
+            void * a = nullptr; void * b = nullptr;
+            cck(cudaHostAlloc(&a, bytes, cudaHostAllocPortable), "pinned all-reduce");
+            cck(cudaHostAlloc(&b, bytes, cudaHostAllocPortable), "pinned all-reduce");
+            red_own = static_cast<float *>(a); red_tmp = static_cast<float *>(b); red_n = n;
+        }
+        cck(cudaMemcpyAsync(red_own, x, bytes, cudaMemcpyDeviceToHost, s), "all-reduce copy");
+        auto op = std::make_unique<Op>(); op->kind = Op::kReduce; op->bytes = bytes; op->own = red_own; op->tmp = red_tmp; op->rank = rank_;
+        for (int r = 0; r < world_; ++r) op->links.push_back(r == rank_ ? nullptr : &to(r));
+        launch(std::move(op), s);
+        cck(cudaMemcpyAsync(x, red_own, bytes, cudaMemcpyHostToDevice, s), "all-reduce copy back");
+    }
+
+    bool alive() const noexcept override { return !aborted; }
+    void shutdown() noexcept override {
+        aborted = true;
+        ctl->shutdown_all();
+    }
+    void group_begin() override {}
+    void group_end() override {}
+    void ctl_send(const void * buf, size_t bytes) override {
+        if (rank_ == 0) ctl->fan_out(buf, bytes);
+        else ctl->send(0, buf, bytes);
+    }
+    void ctl_recv(void * buf, size_t bytes) override {
+        if (rank_ == 0 && world_ != 2) throw std::logic_error("tp: with more than two ranks rank 0 gathers (ctl_all_gather)");
+        ctl->recv(rank_ == 0 ? 1 : 0, buf, bytes);
+    }
+    void ctl_all_gather(const void * mine, void * all, size_t bytes) override { ctl->all_gather(mine, all, bytes); }
+    int local_ranks() const override { return ctl->local_ranks(); }
+
+private:
+    int rank_ = 0, world_ = 1;
+    std::unique_ptr<CtlStar> ctl;
+    std::vector<std::unique_ptr<Link>> link;  // by rank (null: self)
+    std::atomic<bool> stop{false}, aborted{false};
+    std::thread watchdog;
+    std::mutex ops_m;
+    std::list<std::unique_ptr<Op>> kept;  // ops captured into graphs
+    float * red_own = nullptr;
+    float * red_tmp = nullptr;
+    size_t red_n = 0;
 };
+}  // namespace
 
 TpComm::TpComm(int rank, int world, const std::string & peer, int port, const std::string & protocol)
-    : impl_(std::make_unique<Impl>()), rank_(rank), world_(world) {
+    : rank_(rank), world_(world) {
     if (world < 2 || world > kMaxRanks || rank < 0 || rank >= world)
-        throw std::invalid_argument("tp: rank " + std::to_string(rank) + " of " + std::to_string(world) + " (2 .. " + std::to_string(kMaxRanks) + " ranks)");
-    Impl & im = *impl_;
-    std::vector<char> blob;
-    std::string tag = std::string(TQLLM_COMMIT) + "/host";
-    if (!protocol.empty()) tag += "/" + protocol;
-    im.ctl = std::make_unique<CtlStar>(rank, world, peer, port, blob, tag);
-    // Every rank opens a listener after agreeing on the protocol, then exchanges addresses on the control star.
-    struct DataListener {
-        sock::fd_t fd = sock::tcp();
-        void close() { sock::close(fd); fd = sock::kBad; }
-        ~DataListener() { close(); }
-    } listener;
-    if (listener.fd == sock::kBad || !sock::bind_listen(listener.fd, 0, world))
-        throw std::runtime_error("tp: cannot open a data port");
-    struct Where { char ip[64]; int32_t port; };
-    Where mine{}; mine.port = sock::local_port(listener.fd);
-    std::vector<Where> all(static_cast<size_t>(world));
-    im.ctl->all_gather(&mine, all.data(), sizeof mine);
-    if (rank == 0) {  // the address each rank reached rank 0 from; rank 0 itself: the address the others used (peer_ip seen by them)
-        std::vector<Where> fixed = all;
-        for (int r = 1; r < world; ++r) std::strncpy(fixed[size_t(r)].ip, im.ctl->peer_ip(r).c_str(), sizeof fixed[0].ip - 1);
-        im.ctl->fan_out(fixed.data(), fixed.size() * sizeof(Where));
-        all = fixed;
-    } else {
-        im.ctl->recv(0, all.data(), all.size() * sizeof(Where));
-        std::strncpy(all[0].ip, peer.c_str(), sizeof all[0].ip - 1);
-    }
-    // links: the higher rank connects to the lower one and names itself
-    im.link.resize(size_t(world));
-    for (int r = 0; r < rank; ++r) {
-        const sock::fd_t fd = sock::tcp();
-        std::string ip = all[size_t(r)].ip;
-        if (r == 0 && ip.empty()) ip = peer;
-        bool ok = false;
-        for (int tries = 0; tries < 600 && !(ok = sock::connect(fd, ip, all[size_t(r)].port)); ++tries)
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (!ok) { sock::close(fd); throw std::runtime_error("tp: cannot open the data link to rank " + std::to_string(r) + " at " + ip); }
-        sock::nodelay(fd);
-        const int32_t me = rank;
-        write_all(fd, &me, sizeof me);
-        im.link[size_t(r)] = std::make_unique<Link>();
-        im.link[size_t(r)]->fd = fd;
-    }
-    for (int got = rank + 1; got < world; ++got) {
-        const sock::fd_t fd = sock::accept(listener.fd);
-        if (fd == sock::kBad) throw std::runtime_error("tp: data link accept failed");
-        sock::nodelay(fd);
-        int32_t who = -1;
-        read_all(fd, &who, sizeof who);
-        if (who <= rank || who >= world || im.link[size_t(who)]) { sock::close(fd); throw std::runtime_error("tp: bad data link handshake"); }
-        im.link[size_t(who)] = std::make_unique<Link>();
-        im.link[size_t(who)]->fd = fd;
-    }
-    listener.close();
-    for (auto & l : im.link)
-        if (l) {
-            void * a = nullptr; void * b = nullptr;
-            cck(cudaHostAlloc(&a, kStage, cudaHostAllocPortable), "pinned staging");
-            cck(cudaHostAlloc(&b, kStage, cudaHostAllocPortable), "pinned staging");
-            l->out = static_cast<char *>(a); l->in = static_cast<char *>(b);
-            l->dead = &im.aborted;
-            l->start();
-        }
-    Impl * p = impl_.get();
-    im.watchdog = std::thread([p] {
-        const std::vector<std::intptr_t> fds = p->ctl->fds();
-        while (!p->stop) {
-            if (!sock::hung_up(fds.data(), fds.size(), 1000) || p->stop) continue;
-            std::fprintf(stderr, "tp: a rank went away\n");
-            p->aborted = true;
-            p->ctl->shutdown_all();
-            for (auto & l : p->link) if (l) sock::shutdown(l->fd);
-            return;
-        }
-    });
+        throw std::invalid_argument("tp: rank " + std::to_string(rank) + " of " + std::to_string(world) +
+                                    " (2 .. " + std::to_string(kMaxRanks) + " ranks)");
+    tr_ = std::make_unique<HostTransport>(rank, world, peer, port, protocol);
 }
-
-TpComm::~TpComm() {
-    if (!impl_) return;
-    Impl & im = *impl_;
-    im.stop = true;
-    if (im.watchdog.joinable()) im.watchdog.join();
-    for (auto & l : im.link)
-        if (l) {
-            sock::shutdown(l->fd);
-            if (l->reader.joinable()) l->reader.join();
-            sock::close(l->fd);
-            if (l->out) cudaFreeHost(l->out);
-            if (l->in) cudaFreeHost(l->in);
-        }
-    if (im.red_own) cudaFreeHost(im.red_own);
-    if (im.red_tmp) cudaFreeHost(im.red_tmp);
-}
-
-void TpComm::send(const void * buf, size_t bytes, int peer, cudaStream_t s) {
-    impl_->live();
-    Link & l = impl_->to(peer);
-    for (size_t off = 0; off < bytes; off += kStage) {  // stream order keeps the staging free between pieces
-        const size_t n = std::min(kStage, bytes - off);
-        cck(cudaMemcpyAsync(l.out, static_cast<const char *>(buf) + off, n, cudaMemcpyDeviceToHost, s), "send copy");
-        auto op = std::make_unique<Op>(); op->kind = Op::kSend; op->link = &l; op->bytes = n;
-        impl_->launch(std::move(op), s);
-    }
-}
-void TpComm::recv(void * buf, size_t bytes, int peer, cudaStream_t s) {
-    impl_->live();
-    Link & l = impl_->to(peer);
-    for (size_t off = 0; off < bytes; off += kStage) {
-        const size_t n = std::min(kStage, bytes - off);
-        auto op = std::make_unique<Op>(); op->kind = Op::kRecv; op->link = &l; op->bytes = n;
-        impl_->launch(std::move(op), s);
-        cck(cudaMemcpyAsync(static_cast<char *>(buf) + off, l.in, n, cudaMemcpyHostToDevice, s), "recv copy");
-    }
-}
-void TpComm::broadcast(void * buf, size_t bytes, int root, cudaStream_t s) {
-    if (rank_ == root) { for (int r = 0; r < world_; ++r) if (r != root) send(buf, bytes, r, s); }
-    else recv(buf, bytes, root, s);
-}
-void TpComm::all_gather(const void * sendp, void * recvp, size_t bytes, cudaStream_t s) {
-    auto * out = static_cast<char *>(recvp);
-    cck(cudaMemcpyAsync(out + size_t(rank_) * bytes, sendp, bytes, cudaMemcpyDeviceToDevice, s), "all-gather own");
-    for (int r = 0; r < world_; ++r) if (r != rank_) send(sendp, bytes, r, s);
-    for (int r = 0; r < world_; ++r) if (r != rank_) recv(out + size_t(r) * bytes, bytes, r, s);
-}
-void TpComm::all_reduce_sum(float * x, size_t n, cudaStream_t s) {
-    impl_->live();
-    Impl & im = *impl_;
-    const size_t bytes = n * sizeof(float);
-    if (n > im.red_n) {  // grows outside graph capture only: the first call of a size is an eager one
-        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        cck(cudaStreamIsCapturing(s, &cs), "capture status");
-        if (cs != cudaStreamCaptureStatusNone) throw std::runtime_error("tp: all-reduce larger than any before it inside a graph capture");
-        cck(cudaStreamSynchronize(s), "all-reduce resize");
-        if (im.red_own) cudaFreeHost(im.red_own);
-        if (im.red_tmp) cudaFreeHost(im.red_tmp);
-        void * a = nullptr; void * b = nullptr;
-        cck(cudaHostAlloc(&a, bytes, cudaHostAllocPortable), "pinned all-reduce");
-        cck(cudaHostAlloc(&b, bytes, cudaHostAllocPortable), "pinned all-reduce");
-        im.red_own = static_cast<float *>(a); im.red_tmp = static_cast<float *>(b); im.red_n = n;
-    }
-    cck(cudaMemcpyAsync(im.red_own, x, bytes, cudaMemcpyDeviceToHost, s), "all-reduce copy");
-    auto op = std::make_unique<Op>(); op->kind = Op::kReduce; op->bytes = bytes; op->own = im.red_own; op->tmp = im.red_tmp; op->rank = rank_;
-    for (int r = 0; r < world_; ++r) op->links.push_back(r == rank_ ? nullptr : &im.to(r));
-    im.launch(std::move(op), s);
-    cck(cudaMemcpyAsync(x, im.red_own, bytes, cudaMemcpyHostToDevice, s), "all-reduce copy back");
-}
-bool TpComm::alive() const noexcept { return !impl_->aborted; }
-void TpComm::shutdown() noexcept {
-    impl_->aborted = true;
-    impl_->ctl->shutdown_all();
-}
-void TpComm::group_begin() {}
-void TpComm::group_end() {}
-void TpComm::ctl_send(const void * buf, size_t bytes) {
-    if (rank_ == 0) impl_->ctl->fan_out(buf, bytes); else impl_->ctl->send(0, buf, bytes);
-}
-void TpComm::ctl_recv(void * buf, size_t bytes) {
-    if (rank_ == 0 && world_ != 2) throw std::logic_error("tp: with more than two ranks rank 0 gathers (ctl_all_gather)");
-    impl_->ctl->recv(rank_ == 0 ? 1 : 0, buf, bytes);
-}
-void TpComm::ctl_all_gather(const void * mine, void * all, size_t bytes) { impl_->ctl->all_gather(mine, all, bytes); }
-int TpComm::local_ranks() const { return impl_->ctl->local_ranks(); }
 }  // namespace tqllm

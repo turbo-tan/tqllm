@@ -1,4 +1,5 @@
 #include "quant_u4h.cuh"  // split from quant.cu: grouped expert matvec / GEMM and the decode dedup kernels
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <map>
@@ -59,10 +60,14 @@ static void launch_expert_mv_mode(int mode, const uint8_t * w, const __half2 * s
 static std::mutex g_dispatch_mu;
 static std::atomic<int> g_expert_mt[32]{};
 static int g_expert_mt_refs[32] = {};
-static int g_tiled_refs[2] = {};        // process-wide owners: [0]=untiled, [1]=tiled
-static int g_dev_tiled_refs[64][2] = {}; // per-device owners for __constant__ c_tiled_experts
-static bool g_tiled_base = false;       // process-wide value before the first ref-counted owner acquired
+static int g_dev_tiled_refs[64][2] = {}; // per-device owners for c_tiled_experts and host dispatch
 static bool g_dev_tiled_base[64] = {};  // per-device value before the first ref-counted owner on that device acquired
+static std::array<std::atomic<bool>, 64> g_dev_tiled_experts{};
+static int current_cuda_dev() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    return dev;
+}
 static int expert_mt(int fmt) { return (fmt >= 0 && fmt < 32 && g_expert_mt[fmt].load(std::memory_order_relaxed) == 2) ? 2 : 1; }
 void set_expert_mt(int fmt, int mt) {
     if (fmt < 0 || fmt >= 32) return;
@@ -87,8 +92,10 @@ void release_expert_mt(int fmt, int mt) noexcept {
     if (g_expert_mt_refs[fmt] > 0 && --g_expert_mt_refs[fmt] == 0) g_expert_mt[fmt].store(0, std::memory_order_release);
 }
 
-// host copy of c_tiled_experts (defined early so k_expert_matvec / k_expert_matvec2 can forward it)
-static std::atomic<bool> g_tiled_experts{false};
+// host copy of per-device c_tiled_experts (defined early so k_expert_matvec / k_expert_matvec2 can forward it)
+static bool current_dev_tiled_experts() {
+    return g_dev_tiled_experts[size_t(current_cuda_dev())].load(std::memory_order_acquire);
+}
 void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,
                      __nv_bfloat16 * y, int rows, int cols, const int * ids, int n, int topk,
                      bool per_expert_input, cudaStream_t stream) {
@@ -98,8 +105,8 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     if (!w || !aux || !x || !y || !ids || rows <= 0 || cols <= 0 ||
         cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec: invalid shape");
-    if (n == 1 && expert_mt(fmt) == 2 &&
-        k_iq_vec_matvec(fmt, w, aux, x, y, rows, cols, ids, topk, per_expert_input, g_tiled_experts.load(std::memory_order_relaxed), stream))
+    if (n <= 8 && expert_mt(fmt) == 2 &&
+        k_iq_vec_matvec(fmt, w, aux, x, y, rows, cols, ids, n, topk, per_expert_input, current_dev_tiled_experts(), stream))
         return;
     const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk));
     const auto * scales = static_cast<const __half2 *>(aux);
@@ -225,7 +232,7 @@ void set_dedup_fast(int fmt, bool on) { if (fmt >= 0 && fmt < 32) g_dedup_fast_o
 bool dedup_fast_enabled(int fmt) { return fmt >= 0 && fmt < 32 && dedup_fast_fmt(fmt) && !g_dedup_fast_off[fmt]; }
 static bool dedup_fast_launch(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
                               __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, cudaStream_t stream) {
-    if (!g_tiled_experts.load(std::memory_order_relaxed) || !dedup_fast_enabled(fmt) || rows % (16 * dedup_fast_mt(fmt)) || cols % 256) return false;
+    if (!current_dev_tiled_experts() || !dedup_fast_enabled(fmt) || rows % (16 * dedup_fast_mt(fmt)) || cols % 256) return false;
     const dim3 grid(unsigned(rows / (16 * dedup_fast_mt(fmt))), unsigned(std::min(groups, kDedupGridGroups)), wb ? 2u : 1u);
     const auto * sa = static_cast<const __half2 *>(auxa), * sb = static_cast<const __half2 *>(auxb);
     if (fmt == 5) u4h_dedup_k<5, dedup_fast_mt(5)><<<grid, 256, 0, stream>>>(wa, sa, x, ya, rows, cols, dmap, groups, wb, sb, yb);
@@ -282,30 +289,26 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
 void set_tiled_experts(bool on) {
     std::lock_guard<std::mutex> lk(g_dispatch_mu);
     const int v = on ? 1 : 0;
-    g_tiled_experts.store(on, std::memory_order_release);
-    if (g_tiled_refs[0] == 0 && g_tiled_refs[1] == 0) g_tiled_base = on;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    const int dev = current_cuda_dev();
+    g_dev_tiled_experts[size_t(dev)].store(on, std::memory_order_release);
     if (g_dev_tiled_refs[dev][0] == 0 && g_dev_tiled_refs[dev][1] == 0) g_dev_tiled_base[dev] = on;
     cudaMemcpyToSymbol(c_tiled_experts, &v, sizeof v);
     quant_i8_set_tiled(v);
     quant_iq1s_dedup_set_tiled(v);
 }
 bool is_tiled_experts() {
-    return g_tiled_experts.load(std::memory_order_acquire);
+    return current_dev_tiled_experts();
 }
 void acquire_tiled_experts(bool on) {
     std::lock_guard<std::mutex> lk(g_dispatch_mu);
     const int want = on ? 1 : 0, other = want ^ 1;
-    if (g_tiled_refs[other] > 0)
-        throw std::logic_error("set_tiled_experts: conflicting tiled/untiled engines cannot share one process");
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
-    if (g_tiled_refs[0] == 0 && g_tiled_refs[1] == 0) g_tiled_base = g_tiled_experts.load(std::memory_order_relaxed);
-    if (g_dev_tiled_refs[dev][0] == 0 && g_dev_tiled_refs[dev][1] == 0) g_dev_tiled_base[dev] = g_tiled_base;
-    ++g_tiled_refs[want];
+    const int dev = current_cuda_dev();
+    if (g_dev_tiled_refs[dev][other] > 0)
+        throw std::logic_error("set_tiled_experts: conflicting tiled/untiled engines cannot share a GPU");
+    if (g_dev_tiled_refs[dev][0] == 0 && g_dev_tiled_refs[dev][1] == 0)
+        g_dev_tiled_base[dev] = g_dev_tiled_experts[size_t(dev)].load(std::memory_order_relaxed);
     ++g_dev_tiled_refs[dev][want];
-    g_tiled_experts.store(on, std::memory_order_release);
+    g_dev_tiled_experts[size_t(dev)].store(on, std::memory_order_release);
     // Always sync the current device's __constant__ symbol (cudaMemcpyToSymbol is per-device).
     cudaMemcpyToSymbol(c_tiled_experts, &want, sizeof want);
     quant_i8_set_tiled(want);
@@ -314,13 +317,12 @@ void acquire_tiled_experts(bool on) {
 void release_tiled_experts(bool on) noexcept {
     std::lock_guard<std::mutex> lk(g_dispatch_mu);
     const int want = on ? 1 : 0;
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    const int dev = current_cuda_dev();
     const bool dev_zero = g_dev_tiled_refs[dev][want] > 0 && --g_dev_tiled_refs[dev][want] == 0;
-    const bool all_zero = g_tiled_refs[want] > 0 && --g_tiled_refs[want] == 0;
-    if (all_zero && g_tiled_refs[want ^ 1] == 0) g_tiled_experts.store(g_tiled_base, std::memory_order_release);
     if (dev_zero && g_dev_tiled_refs[dev][want ^ 1] == 0) {
-        const int prev = g_dev_tiled_base[dev] ? 1 : 0;
+        const bool prev_b = g_dev_tiled_base[dev];
+        const int prev = prev_b ? 1 : 0;
+        g_dev_tiled_experts[size_t(dev)].store(prev_b, std::memory_order_release);
         (void) cudaMemcpyToSymbol(c_tiled_experts, &prev, sizeof prev);
         quant_i8_set_tiled(prev);
         quant_iq1s_dedup_set_tiled(prev);
@@ -355,8 +357,8 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
     if (!wa || !auxa || !wb || !auxb || !x || !ya || !yb || !ids || rows <= 0 || cols <= 0 ||
         cols % (fmt == 14 || fmt == 16 ? 128 : fmt == 15 || fmt == 18 || fmt == 19 || fmt == 20 || fmt == 0 ? 64 : 256) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535)
         throw std::invalid_argument("k_expert_matvec2: invalid shape");
-    if (n == 1 && expert_mt(fmt) == 2 &&
-        k_iq_vec_matvec2(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, topk, g_tiled_experts.load(std::memory_order_relaxed), stream))
+    if (n <= 8 && expert_mt(fmt) == 2 &&
+        k_iq_vec_matvec2(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, n, topk, current_dev_tiled_experts(), stream))
         return;
     // Match k_expert_matvec warp count (NW=2/4) for cols <= 512 without extra kernel instantiations.
     if (cols <= 512) {

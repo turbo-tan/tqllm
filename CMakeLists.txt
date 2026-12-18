@@ -534,11 +534,17 @@ if(TQLLM_CUDA)
   else()  # no NCCL (Windows; Linux without libnccl): the ranks pass device data through pinned host memory over TCP
     target_sources(tqllm PRIVATE src/core/tp_comm_host.cpp)
   endif()
+  target_sources(tqllm PRIVATE src/core/tp_comm_inproc.cpp)
   if(BUILD_TESTING)  # the host TpComm on its own (two processes, one GPU), in every CUDA build
-    add_executable(test-tp-comm-host tests/tp_comm_host.cpp src/core/tp_comm_host.cpp src/core/ctl_star.cpp)
+    add_executable(test-tp-comm-host tests/tp_comm_host.cpp src/core/tp_comm_host.cpp src/core/tp_comm_inproc.cpp src/core/ctl_star.cpp)
     target_link_libraries(test-tp-comm-host PRIVATE CUDA::cudart Threads::Threads $<$<BOOL:${WIN32}>:ws2_32>)
     add_test(NAME tp-comm-host COMMAND test-tp-comm-host)
     set_tests_properties(tp-comm-host PROPERTIES LABELS gpu)
+    add_executable(test-tp-comm-inproc tests/tp_comm_inproc.cpp src/core/tp_comm_inproc.cpp)
+    target_include_directories(test-tp-comm-inproc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test-tp-comm-inproc PRIVATE CUDA::cudart Threads::Threads)
+    add_test(NAME tp-comm-inproc COMMAND test-tp-comm-inproc)
+    set_tests_properties(tp-comm-inproc PROPERTIES LABELS gpu)
   endif()
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   # llama.cpp's MMQ (MIT, third_party/ggml_mmq): its ggml headers and llama.cpp's compile flags for this unit only

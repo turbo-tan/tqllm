@@ -576,6 +576,18 @@ __global__ void k_scatter_rows_bf16x8(const uint4 * src, const int * row_ids, ui
     dst[size_t(dst_r) * width8 + c] = src[idx];
 }
 
+__global__ void k_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_ids, const float * weights,
+                                              float * dst, int rows, int width, int top_k) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(rows) * width) return;
+    const int r = int(idx / size_t(width));
+    const int a = asg_ids[r];
+    if (a < 0) return;
+    const int tok = a / top_k;
+    const int c = int(idx % size_t(width));
+    atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __bfloat162float(src[idx]));
+}
+
 }  // namespace
 
 void ds41_init_pre(float * pre, int hc, int T, cudaStream_t s) {
@@ -777,6 +789,14 @@ void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv
     }
     const size_t n = size_t(rows) * width;
     k_scatter_rows_bf16<<<unsigned((n + 255) / 256), 256, 0, s>>>(src, row_ids, dst, rows, width);
+}
+
+void ds41_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_ids, const float * weights,
+                                        float * dst, int rows, int width, int top_k, cudaStream_t s) {
+    if (rows <= 0 || width <= 0 || top_k <= 0) return;
+    const size_t n = size_t(rows) * width;
+    k_weighted_scatter_add_bf16_f32<<<unsigned((n + 255) / 256), 256, 0, s>>>(
+        src, asg_ids, weights, dst, rows, width, top_k);
 }
 
 }  // namespace tqllm_cuda
