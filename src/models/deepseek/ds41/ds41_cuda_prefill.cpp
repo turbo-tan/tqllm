@@ -87,6 +87,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
         const Ds41IndexScratch idx_sc{
             pf.q, pf.q ? size_t(pf.attn_chunk) * size_t(heads) * size_t(D) : 0,
             pf.attended, pf.attended ? size_t(pf.attn_chunk) * size_t(heads) * size_t(D) : 0,
+            reinterpret_cast<__half *>(pf.batch_slab), pf.batch_slab_halfs,
         };
         e.index_select_window(w, l, freq, wpos, n, pf.y, pf.qr, pf.iw, pf.topk_ids, pf.topk_counts, pf.cand,
                               pf.cand_stride, pf.xh, nullptr, 0, (pf.q && pf.attended) ? &idx_sc : nullptr);
@@ -247,14 +248,44 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
     float *a_buf = use_q ? pf.q : e.act_f;
     for (int d = 0; d < n; d += step) {
         const int nd = std::min(step, n - d);
-        e.project_with_half_in(w.shared_gate.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, g_buf, nd);
-        e.project_with_half_in(w.shared_up.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, u_buf, nd);
-        if (w.shared_down.mat.fmt && size_t(nd) * size_t(sh_w) <= e.input_half_elems) {
-            swiglu_clamp_rows_half(g_buf, u_buf, e.input_half, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
+        const bool fast_sh_f16 =
+            use_q && w.shared_gate.mat.fmt && w.shared_up.mat.fmt && w.shared_down.mat.fmt &&
+            tqllm::has_mma_m16n8() && e.reference_quant && H >= 1024 &&
+            e.dequant_half != nullptr && size_t(sh_w) * size_t(H) <= e.dequant_half_elems &&
+            size_t(nd) * size_t(sh_w) <= e.input_half_elems &&
+            nd > w.shared_gate.mat.fmt->fused_gemm_cols() &&
+            nd > w.shared_up.mat.fmt->fused_gemm_cols() &&
+            w.shared_gate.mat.rows == sh_w && w.shared_up.mat.rows == sh_w &&
+            w.shared_gate.mat.cols == H && w.shared_up.mat.cols == H;
+        if (fast_sh_f16) {
+            __half *g_h = reinterpret_cast<__half *>(pf.q);
+            __half *u_h = reinterpret_cast<__half *>(pf.attended);
+            const __half *x_h = pf.xh + size_t(d) * H;
+            const float one = 1.f, zero = 0.f;
+            e.dequant_once(w.shared_gate.mat);
+            cublasStatus_t st = cublasGemmEx(e.blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, sh_w, nd, H, &one,
+                                             e.dequant_half, CUDA_R_16F, H, x_h, CUDA_R_16F, H, &zero,
+                                             g_h, CUDA_R_16F, sh_w, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            if (st != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("deepseek41: shared gate GEMM failed with status " + std::to_string(st));
+            e.dequant_once(w.shared_up.mat);
+            st = cublasGemmEx(e.blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, sh_w, nd, H, &one,
+                              e.dequant_half, CUDA_R_16F, H, x_h, CUDA_R_16F, H, &zero,
+                              u_h, CUDA_R_16F, sh_w, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            if (st != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("deepseek41: shared up GEMM failed with status " + std::to_string(st));
+            moe_common::swiglu_clamp_f16(g_h, u_h, e.input_half, nd * sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
             e.project_with_half_in(w.shared_down.mat, nullptr, e.input_half, pf.y + size_t(d) * H, nd);
         } else {
-            swiglu_clamp_rows(g_buf, u_buf, a_buf, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
-            e.project(w.shared_down.mat, a_buf, pf.y + size_t(d) * H, nd);
+            e.project_with_half_in(w.shared_gate.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, g_buf, nd);
+            e.project_with_half_in(w.shared_up.mat, pf.y + size_t(d) * H, pf.xh + size_t(d) * H, u_buf, nd);
+            if (w.shared_down.mat.fmt && size_t(nd) * size_t(sh_w) <= e.input_half_elems) {
+                swiglu_clamp_rows_half(g_buf, u_buf, e.input_half, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
+                e.project_with_half_in(w.shared_down.mat, nullptr, e.input_half, pf.y + size_t(d) * H, nd);
+            } else {
+                swiglu_clamp_rows(g_buf, u_buf, a_buf, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
+                e.project(w.shared_down.mat, a_buf, pf.y + size_t(d) * H, nd);
+            }
         }
     }
 }

@@ -90,6 +90,7 @@ public:
         if (bytes && !memory) throw std::invalid_argument("host tier: no memory");
     }
     ~HostExpertTier() noexcept {
+        finish_prefill_admit_free(/*abort_unclaimed=*/true);
         pool_.reset();
         free_scratch();
     }
@@ -272,7 +273,8 @@ public:
     bool cpu_lane_fetch_active() const noexcept { return cpu_lane_fetch_owner_ != nullptr; }
     void begin_cpu_lane_fetch(int layer, const std::vector<int> & ids, const std::function<void()> & fence,
                               CpuLaneFetch & out) {
-        if (cpu_lane_fetch_owner_ != nullptr || read_into_owner_ != nullptr || out.async_active || !out.miss_pos.empty())
+        if (cpu_lane_fetch_owner_ != nullptr || read_into_owner_ != nullptr || prefill_admit_.active ||
+            out.async_active || !out.miss_pos.empty())
             throw std::logic_error("host tier: overlapping cpu lane fetch");
         out = CpuLaneFetch{};
         out.layer = layer;
@@ -729,7 +731,8 @@ public:
                          bool admit_free, ReadIntoJob & out,
                          int * cold_evict_budget = nullptr,
                          const std::vector<uint8_t> * admit_mask = nullptr) {
-        if (read_into_owner_ != nullptr || cpu_lane_fetch_owner_ != nullptr || out.active || out.async_active)
+        if (read_into_owner_ != nullptr || cpu_lane_fetch_owner_ != nullptr || prefill_admit_.active ||
+            out.active || out.async_active)
             throw std::logic_error("host tier: overlapping async read_into");
         out = ReadIntoJob{};
         out.layer = layer;
@@ -1032,6 +1035,136 @@ public:
         if (track_unique_reads_) {
             for (int id : ids) note_storage_read_locked(layer, id, blk_b);
         }
+    }
+    // Asynchronously admit missing experts into safe free blocks up to the layer's fair share using ReadPool,
+    // without blocking the caller thread. Returns true iff at least one background read was launched.
+    bool start_prefill_admit_free(int layer, const std::vector<int> & ids) {
+        if (prefill_admit_.active || cpu_lane_fetch_owner_ != nullptr || read_into_owner_ != nullptr ||
+            !has_layer(layer) || ids.empty() || readers_ <= 1) {
+            return false;
+        }
+        if (!try_acquire_pool()) return false;
+        struct PoolGuard {
+            HostExpertTier * self;
+            bool armed = true;
+            ~PoolGuard() noexcept { if (armed) self->release_pool(); }
+        } pool_guard{this, true};
+        auto & c = cls(layer);
+        const int share = c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
+        std::vector<PrefillAdmitJob> jobs;
+        jobs.reserve(ids.size());
+        struct AdmitGuard {
+            HostTierIndex * idx;
+            std::vector<PrefillAdmitJob> * jobs;
+            bool armed = true;
+            ~AdmitGuard() noexcept {
+                if (!armed) return;
+                for (const auto & j : *jobs) idx->drop(j.block);
+                idx->unpin_all();
+            }
+        } guard{&c.index, &jobs, true};
+        for (int id : ids) {
+            if (id < 0 || id >= experts_) continue;
+            if (c.layer_count > 1 && c.index.layer_resident(layer) >= share) break;
+            if (c.index.peek(layer, id) >= 0) continue;
+            bool evicted_live = false;
+            const int b = c.index.try_take_prefill_admit(
+                layer, id, /*allow_free=*/true, /*allow_released=*/false,
+                /*allow_cold_evict=*/false, evicted_live);
+            if (b < 0) break;
+            jobs.push_back({id, b, block(c, b)});
+        }
+        if (jobs.empty()) {
+            guard.armed = false;
+            c.index.unpin_all();
+            return false;
+        }
+        start_pool_locked();
+        ReadPool & p = *pool_;
+        const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
+        const size_t total_jobs = jobs.size() * P;
+        prefill_admit_.layer = layer;
+        prefill_admit_.jobs = std::move(jobs);
+        prefill_admit_.done.assign(total_jobs, 0u);
+        prefill_admit_.t0 = std::chrono::steady_clock::now();
+        p.failed.assign(total_jobs, 0u);
+        std::function<void(size_t)> job = [this, layer, P](size_t t) {
+            const size_t m = t / P;
+            const auto & j = prefill_admit_.jobs[m];
+            if (P > 1) part_load_(layer, j.id, int(t % P), j.dst);
+            else load_(layer, j.id, j.dst);
+            prefill_admit_.done[t] = 1u;
+        };
+        publish_pool_job(p, total_jobs, std::move(job), nullptr);
+        prefill_admit_.active = true;
+        guard.armed = false;
+        pool_guard.armed = false;
+        return true;
+    }
+    void finish_prefill_admit_free(bool abort_unclaimed = false) {
+        if (!prefill_admit_.active) return;
+        ReadPool & p = *pool_;
+        const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
+        if (abort_unclaimed) {
+            p.next.store(p.total_jobs, std::memory_order_relaxed);
+        } else {
+            for (size_t i; (i = p.next.fetch_add(1, std::memory_order_relaxed)) < p.total_jobs;) {
+                try { async_job_(i); } catch (...) {
+                    std::lock_guard<std::mutex> g(p.err_mu);
+                    if (!p.error) p.error = std::current_exception();
+                    p.failed[i] = 1u;
+                }
+            }
+        }
+        {
+            std::unique_lock<std::mutex> lk(p.mu);
+            p.cv_done.wait(lk, [&] { return p.active == 0; });
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefill_admit_.t0).count();
+        p.job = nullptr;
+        p.on_all_done = nullptr;
+        std::exception_ptr error = p.error;
+        std::vector<uint8_t> failed = std::move(p.failed);
+        async_job_ = nullptr;
+        release_pool();
+        auto & c = cls(prefill_admit_.layer);
+        uint64_t n_admit = 0;
+        for (size_t m = 0; m < prefill_admit_.jobs.size(); ++m) {
+            const size_t beg = m * P;
+            const size_t end = std::min(prefill_admit_.done.size(), beg + P);
+            bool ok = (end - beg) == P;
+            for (size_t t = beg; t < end && ok; ++t) {
+                if (prefill_admit_.done[t] == 0u || (t < failed.size() && failed[t] != 0u)) ok = false;
+            }
+            if (!ok) {
+                c.index.drop(prefill_admit_.jobs[m].block);
+            } else {
+                ++n_admit;
+            }
+        }
+        c.index.unpin_all();
+        {
+            std::lock_guard<std::mutex> hold(stat_lock_);
+            stats_.loads += n_admit;
+            stats_.load_bytes += n_admit * uint64_t(c.bytes);
+            stats_.load_ms += ms;
+            if (track_unique_reads_) {
+                for (size_t m = 0; m < prefill_admit_.jobs.size(); ++m) {
+                    const size_t beg = m * P;
+                    const size_t end = std::min(prefill_admit_.done.size(), beg + P);
+                    bool ok = (end - beg) == P;
+                    for (size_t t = beg; t < end && ok; ++t) {
+                        if (prefill_admit_.done[t] == 0u || (t < failed.size() && failed[t] != 0u)) ok = false;
+                    }
+                    if (ok) note_storage_read_locked(prefill_admit_.layer, prefill_admit_.jobs[m].id, c.bytes);
+                }
+            }
+        }
+        prefill_admit_.jobs.clear();
+        prefill_admit_.done.clear();
+        prefill_admit_.layer = -1;
+        prefill_admit_.active = false;
+        if (!abort_unclaimed && error) std::rethrow_exception(error);
     }
     // a block for an expert a bank is evicting (the caller copies its device bytes in); null when held already or no
     // block is free of pins / worth evicting under frequency admission.
@@ -1444,6 +1577,18 @@ private:
             phase_unique_bytes_ += uint64_t(blk_bytes);
         }
     }
+    struct PrefillAdmitJob {
+        int id = -1;
+        int block = -1;
+        char * dst = nullptr;
+    };
+    struct PrefillAdmitState {
+        int layer = -1;
+        std::vector<PrefillAdmitJob> jobs;
+        std::vector<uint8_t> done;
+        std::chrono::steady_clock::time_point t0{};
+        bool active = false;
+    } prefill_admit_;
     const CpuLaneFetch * cpu_lane_fetch_owner_ = nullptr;
     const ReadIntoJob * read_into_owner_ = nullptr;
     Stats stats_; mutable std::mutex stat_lock_;  // read_into runs on a prefetch thread beside the cache's reads (the index is the caller's thread only)

@@ -1644,6 +1644,63 @@ static void raw_part_loader_and_row_major_flags() {
     }
 }
 
+void async_prefill_admit_free() {
+    constexpr size_t kBlk = 64;
+    // 2 layers, 4 blocks per layer fair share (8 total blocks)
+    std::vector<char> mem(8 * kBlk);
+    std::atomic<int> loads{0};
+    std::atomic<bool> block_abort{false};
+    std::mutex mu;
+    std::condition_variable cv;
+    bool hit_slow = false;
+    tqllm::HostExpertTier tier(
+        2, 16, {kBlk, kBlk}, mem.data(), mem.size(),
+        [&](int layer, int expert, char * dst) {
+            if (block_abort.load() && expert == 9) {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    hit_slow = true;
+                }
+                cv.notify_all();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            std::memset(dst, char((layer * 32) + expert + 1), kBlk);
+            ++loads;
+        },
+        /*readers=*/3);
+
+    // Normal free-block admission respects per-layer share (4 blocks), ignores duplicates, zero evictions
+    require(tier.start_prefill_admit_free(0, {1, 2, 1, 3, 4, 5}), "async free-block admit started");
+    tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
+    require(tier.layer_resident(0) == 4, "layer 0 capped at fair share (4/8 blocks)");
+    require(loads.load() == 4, "4 unique blocks loaded");
+    require(tier.stats().loads == 4 && tier.index_stats().evictions == 0, "no evictions during free admit");
+    require(tier.room(0) == 4 && tier.peek(0, 5) < 0, "excess expert beyond share skipped");
+    for (int e : {1, 2, 3, 4}) {
+        require(tier.peek(0, e) >= 0, "admitted expert present");
+        require(static_cast<unsigned char>(tier.peek_ptr(0, e)[0]) == static_cast<unsigned char>(e + 1),
+                "admitted payload bytes intact");
+    }
+
+    // Abort unclaimed drops unstarted blocks without leaking pins or overrunning share
+    block_abort.store(true);
+    require(tier.start_prefill_admit_free(1, {9, 10, 11, 12}), "layer 1 free-block admit started");
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return hit_slow; });
+    }
+    tier.finish_prefill_admit_free(/*abort_unclaimed=*/true);
+    require(tier.layer_resident(1) >= 1 && tier.layer_resident(1) <= 4,
+            "layer 1 retains only completed free-admitted blocks after abort");
+    // Unclaimed blocks were dropped cleanly, so layer 1 can still admit up to 4 cleanly
+    block_abort.store(false);
+    if (tier.layer_resident(1) < 4) {
+        require(tier.start_prefill_admit_free(1, {10, 11, 12, 13, 14}), "refill layer 1 after abort");
+        tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
+    }
+    require(tier.layer_resident(1) == 4, "layer 1 fills cleanly to share after abort");
+}
+
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
@@ -1654,6 +1711,7 @@ int main() {
         unique_storage_read_tracking(); deficit_weighted_class_packing(); async_read_into_and_admit();
         cpu_lane_fetch_two_pass_protects_same_batch_hits(); surplus_free_and_released_reclamation();
         async_read_into_cold_evict_admission(); raw_part_loader_and_row_major_flags();
+        async_prefill_admit_free();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;

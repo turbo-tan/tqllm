@@ -367,6 +367,12 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
             float *ext_iq = pf_idx->aux_buf;
             const size_t iq_floats = align64(size_t(big_T) * size_t(ih) * size_t(id));
             float *ext_bmax = candidate_source ? (pf_idx->aux_buf + iq_floats) : nullptr;
+            const __half *ik_f16_ptr = nullptr;
+            if (compact_ckv && reference_quant && pf_idx->ik_f16_buf &&
+                size_t(max_visible) * size_t(id) <= pf_idx->ik_f16_halfs &&
+                ds41_dequant_ik_fp4_to_f16(ik_ptr, pf_idx->ik_f16_buf, max_visible, id, s())) {
+                ik_f16_ptr = pf_idx->ik_f16_buf;
+            }
             for (int d = 0; d < n; d += big_T) {
                 const int nd = std::min(big_T, n - d);
                 const int mv = (wpos + d + nd) / ratio;
@@ -382,7 +388,8 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
                                     cfg.candidate_block_size, cfg.candidate_top_k_blocks,
                                     candidate_source, masked, ratio, wpos + d,
                                     scores_stride, cand_stride, nd, s(), bmax_stride_win,
-                                    compact_ckv, compact_ckv && reference_quant, pos_dev, max_visible);
+                                    compact_ckv, compact_ckv && reference_quant, pos_dev, max_visible,
+                                    ik_f16_ptr);
             }
             lap(Ds41Prof::index);
             return;
@@ -425,6 +432,7 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
                             ? int(std::min<size_t>(input_half_elems / size_t(att_stride),
                                                    size_t(std::numeric_limits<int>::max() / att_stride)))
                             : 0;
+    bool mid_is_half = false;
     bool has_quant_oa = false, all_quant_oa = (groups > 1);
     int oa_max_mv = std::numeric_limits<int>::max();
     if (groups > 1) {
@@ -467,6 +475,9 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         // Strided direct cuBLAS GEMM on att -> mid: avoids 8x gather_cols, 8x scatter_cols, and 7x f32_to_half.
         const bool fused_fp8 = reference_quant && all_quant_oa;
         if (reference_quant && !fused_fp8) ds41_fp8_round(att, n * groups, width, s());
+        const bool mid_f16 = oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0] && ob_dq && w.ob.mat.fmt &&
+                             n > w.ob.mat.fmt->max_matvec_cols() && w.ob.mat.cols == mid_stride;
+        mid_is_half = mid_f16;
         const float one = 1.f, zero = 0.f;
         for (int d = 0; d < n; d += oa_step) {
             const int nd = std::min(oa_step, n - d);
@@ -474,12 +485,19 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
             else if (has_quant_oa) common::f32_to_half(att + size_t(d) * att_stride, input_half, nd * att_stride, s());
             if (oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0]) {
                 const long long stride_a = (long long)(rank) * (long long)(width);
-                const cublasStatus_t status = cublasGemmStridedBatchedEx(
-                    blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, nd, width, &one,
-                    oa_dq[0], CUDA_R_16F, width, stride_a,
-                    input_half, CUDA_R_16F, att_stride, (long long)(width),
-                    &zero, mid + size_t(d) * mid_stride, CUDA_R_32F, mid_stride, (long long)(rank),
-                    groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                const cublasStatus_t status = mid_f16
+                    ? cublasGemmStridedBatchedEx(
+                          blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, nd, width, &one,
+                          oa_dq[0], CUDA_R_16F, width, stride_a,
+                          input_half, CUDA_R_16F, att_stride, (long long)(width),
+                          &zero, reinterpret_cast<__half *>(mid) + size_t(d) * mid_stride, CUDA_R_16F, mid_stride,
+                          (long long)(rank), groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+                    : cublasGemmStridedBatchedEx(
+                          blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, nd, width, &one,
+                          oa_dq[0], CUDA_R_16F, width, stride_a,
+                          input_half, CUDA_R_16F, att_stride, (long long)(width),
+                          &zero, mid + size_t(d) * mid_stride, CUDA_R_32F, mid_stride, (long long)(rank),
+                          groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
                 if (status != CUBLAS_STATUS_SUCCESS)
                     throw std::runtime_error("deepseek41: strided batched OA GEMM failed with status " + std::to_string(status));
                 continue;
@@ -519,10 +537,21 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
             ds41_scatter_cols(gout, rank, groups * rank, group * rank, n, mid, s());
         }
     }
-    if (ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols())
+    if (mid_is_half) {
+        const float one = 1.f, zero = 0.f;
+        const cublasStatus_t status = cublasGemmEx(
+            blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.ob.mat.rows, n, w.ob.mat.cols, &one,
+            ob_dq, CUDA_R_16F, w.ob.mat.cols,
+            reinterpret_cast<const __half *>(mid), CUDA_R_16F, w.ob.mat.cols,
+            &zero, y_out, CUDA_R_32F, w.ob.mat.rows,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("deepseek41: projection GEMM failed with status " + std::to_string(status));
+    } else if (ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols()) {
         project_with_half_weights(w.ob.mat, ob_dq, mid, y_out, n);
-    else
+    } else {
         project(w.ob.mat, mid, y_out, n);
+    }
 }
 
 void Ds41Cuda::hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n) {
