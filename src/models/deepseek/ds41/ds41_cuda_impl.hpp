@@ -235,6 +235,8 @@ struct Ds41SuperPrefillWork {
     int cand_stride = 0;
     bool use_down_b = false;
     bool h_bf16 = false;
+    bool h_in_vram = false;
+    bool topk_in_vram = false;
     bool pipe_ready = false;
     int pipe_stripe_toks = 0;
     size_t pipe_slot_bytes = 0;
@@ -246,11 +248,18 @@ struct Ds41SuperPrefillWork {
     Ds41HostAllocation h2d_pin_slab[2];
     Ds41HostAllocation d2h_pin_slab[2];
     Ds41HostAllocation tk_pin_slab[2];
+    Ds41HostAllocation row_pin_alt_slab;
 
     __half *whole_xh = nullptr;
     float *whole_y = nullptr;
     float *whole_weights = nullptr;
     __nv_bfloat16 *whole_down_b = nullptr;
+    __nv_bfloat16 *dev_h_bf16 = nullptr;
+    float *dev_pre = nullptr;
+    float *dev_post = nullptr;
+    float *dev_comb = nullptr;
+    int *dev_tk_counts = nullptr;
+    int *dev_tk_ids = nullptr;
     __nv_bfloat16 *dev_h_in = nullptr;
     __nv_bfloat16 *dev_h_out = nullptr;
 
@@ -267,9 +276,11 @@ struct Ds41SuperPrefillWork {
     uint8_t *d2h_pin[2]{};
     int *tk_pin[2]{};
     size_t tk_pin_elems = 0;
+    float *row_pin_alt = nullptr;
+    size_t row_pin_alt_elems = 0;
 
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, Ds41PipeEventFree> pipe_ev_in_done, pipe_ev_in_free,
-        pipe_ev_out_ready, h2d_ev_s[2], d2h_ev_s[2], tk_pin_ev[2];
+        pipe_ev_out_ready, h2d_ev_s[2], d2h_ev_s[2], tk_pin_ev[2], row_ev[2];
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, Ds41PipeStreamFree> h2d_stream, d2h_stream;
 
     ~Ds41SuperPrefillWork() {

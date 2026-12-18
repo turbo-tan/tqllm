@@ -142,6 +142,21 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     const size_t usable_vram = effective_free + ds41_borrowable_bank_bytes(planned_bytes, max_temp_bank);
     const size_t base_vram_need = base_work + max_temp_bank + kDs41BorrowSpare;
     const size_t avail_extra_vram = usable_vram > base_vram_need ? usable_vram - base_vram_need : 0;
+    auto super_borrowable_bytes = [](const std::vector<size_t> &bank_bytes, size_t temp_bank_bytes) -> size_t {
+        std::vector<size_t> active;
+        active.reserve(bank_bytes.size());
+        for (size_t b : bank_bytes)
+            if (b > 0) active.push_back(b);
+        if (active.size() < 2) return 0;
+        std::sort(active.begin(), active.end(), std::greater<size_t>());
+        const size_t keep = std::max<size_t>(1, active.size() / 10);
+        const size_t max_lend = active.size() > keep ? (active.size() - keep) : 0;
+        size_t sum = 0;
+        for (size_t i = 0; i < max_lend; ++i) sum += active[i];
+        return sum > temp_bank_bytes ? sum - temp_bank_bytes : 0;
+    };
+    const size_t usable_h_vram = effective_free + super_borrowable_bytes(planned_bytes, max_temp_bank);
+    const size_t avail_h_vram = usable_h_vram > base_vram_need ? usable_h_vram - base_vram_need : 0;
 
     const size_t cur_avail_ram = host_available_ram_bytes();
     const size_t local_ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
@@ -170,13 +185,81 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
         if (!true_partial) super_total = total / tp->world();
     }
 
+    auto super_vram_state_bytes = [&](int cap, bool include_topk) -> size_t {
+        if (cap <= 0) return 0;
+        const size_t ct = size_t(cap), cH = size_t(cfg.hidden), chc = size_t(cfg.hc_mult);
+        size_t b = align256(ct * chc * cH * sizeof(__nv_bfloat16)) +
+                   align256(ct * chc * sizeof(float)) +
+                   align256(ct * chc * sizeof(float)) +
+                   align256(ct * chc * chc * sizeof(float));
+        if (include_topk && shape.need_topk) {
+            b += align256(ct * sizeof(int)) +
+                 align256(ct * size_t(std::max(0, cfg.indexer_top_k)) * sizeof(int));
+        }
+        return b;
+    };
+    auto super_host_bytes_vram_state = [&](int cap, bool topk_in_vram) -> size_t {
+        if (cap <= 0) return 0;
+        const size_t ct = size_t(cap), cK = size_t(std::max(0, cfg.n_experts_used));
+        size_t b = align256(ct * cK * sizeof(int));
+        if (!topk_in_vram && shape.need_topk) {
+            b += align256(ct * sizeof(int)) +
+                 align256(ct * size_t(std::max(0, cfg.indexer_top_k)) * sizeof(int));
+        }
+        if (shape.need_cand && cand_stride > 0) {
+            b += align256(ct * size_t(cand_stride));
+        }
+        return b;
+    };
+    auto try_plan_vram_state = [&](int cap, bool &out_topk_in_vram, size_t &out_dev_bytes,
+                                   size_t &out_host_bytes) -> bool {
+        if (cap <= win_cap) return false;
+        const size_t dev_stream = ds41_super_prefill_dev_bytes(shape, cap, /*use_down_b=*/false);
+        auto fits = [&](bool inc_tk) -> bool {
+            const size_t dev_b = dev_stream + super_vram_state_bytes(cap, inc_tk);
+            const size_t host_b = super_host_bytes_vram_state(cap, inc_tk);
+            if (host_b > avail_extra_host) return false;
+            if (dev_b <= avail_h_vram && avail_h_vram - dev_b >= kDs41AllocSlack) {
+                out_topk_in_vram = inc_tk;
+                out_dev_bytes = dev_b;
+                out_host_bytes = host_b;
+                return true;
+            }
+            return false;
+        };
+        if (shape.need_topk && fits(true)) return true;
+        return fits(false);
+    };
+
     const bool use_h_bf16 = true;
     Ds41SuperPrefillPlan plan =
         ds41_choose_super_prefill_plan(shape, super_total, win_cap, avail_extra_vram, avail_extra_host,
                                        /*exact=*/false, use_h_bf16);
+    bool plan_h_in_vram = false;
+    bool plan_topk_in_vram = false;
+    {
+        const int max_mult = (super_total + win_cap - 1) / win_cap;
+        for (int mult = max_mult; mult >= 2; --mult) {
+            const int s_try = int(std::min<int64_t>(super_total, int64_t(mult) * int64_t(win_cap)));
+            if (s_try < plan.super_cap) break;
+            bool tk_vram = false;
+            size_t v_dev = 0, v_host = 0;
+            if (try_plan_vram_state(s_try, tk_vram, v_dev, v_host)) {
+                plan.super_cap = s_try;
+                plan.use_down_b = false;
+                plan.dev_bytes = v_dev;
+                plan.host_bytes = v_host;
+                plan_h_in_vram = true;
+                plan_topk_in_vram = tk_vram;
+                break;
+            }
+        }
+    }
     if (keep_dspark_last_win &&
         !ds41_super_prefill_dspark_fits_last(0, plan.super_cap, win_cap, chunk, total, cluster_dspark_ring_cap)) {
         plan = {win_cap, false, 0, 0};
+        plan_h_in_vram = false;
+        plan_topk_in_vram = false;
     }
 
     if (tp && tp->world() > 1) {
@@ -186,17 +269,32 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
         const int agreed = int(*std::min_element(all_caps.begin(), all_caps.end()));
         if (agreed <= win_cap) {
             plan = {win_cap, false, 0, 0};
+            plan_h_in_vram = false;
+            plan_topk_in_vram = false;
         } else if (agreed != plan.super_cap) {
-            plan.super_cap = agreed;
-            plan.host_bytes = ds41_super_prefill_host_bytes(shape, agreed, use_h_bf16);
-            const size_t dev_exact = ds41_super_prefill_dev_bytes(shape, agreed, true);
-            plan.use_down_b = dev_exact <= avail_extra_vram && avail_extra_vram - dev_exact >= kDs41AllocSlack;
-            plan.dev_bytes = ds41_super_prefill_dev_bytes(shape, agreed, plan.use_down_b);
+            bool tk_vram = false;
+            size_t v_dev = 0, v_host = 0;
+            if (try_plan_vram_state(agreed, tk_vram, v_dev, v_host)) {
+                plan.super_cap = agreed;
+                plan.use_down_b = false;
+                plan.dev_bytes = v_dev;
+                plan.host_bytes = v_host;
+                plan_h_in_vram = true;
+                plan_topk_in_vram = tk_vram;
+            } else {
+                plan_h_in_vram = false;
+                plan_topk_in_vram = false;
+                plan.super_cap = agreed;
+                plan.host_bytes = ds41_super_prefill_host_bytes(shape, agreed, use_h_bf16);
+                const size_t dev_exact = ds41_super_prefill_dev_bytes(shape, agreed, true);
+                plan.use_down_b = dev_exact <= avail_extra_vram && avail_extra_vram - dev_exact >= kDs41AllocSlack;
+                plan.dev_bytes = ds41_super_prefill_dev_bytes(shape, agreed, plan.use_down_b);
+            }
         }
     }
 
     const size_t pipe_dev_ask =
-        (plan.super_cap > win_cap && use_h_bf16)
+        (!plan_h_in_vram && plan.super_cap > win_cap && use_h_bf16)
             ? 2u * align256(size_t(win_cap) * size_t(cfg.hc_mult) * size_t(cfg.hidden) * sizeof(__nv_bfloat16))
             : 0u;
     const bool fit_pipe_dev =
@@ -213,6 +311,8 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
         sp->win_cap = win_cap;
         sp->cand_stride = cand_stride;
         sp->use_down_b = plan.use_down_b;
+        sp->h_in_vram = plan_h_in_vram;
+        sp->topk_in_vram = plan_topk_in_vram;
         const size_t t = size_t(plan.super_cap), H = size_t(cfg.hidden), hc = size_t(cfg.hc_mult);
         const size_t K = size_t(cfg.n_experts_used);
 
@@ -232,7 +332,19 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                         try_dev(sp->whole_y, t * H) &&
                         try_dev(sp->whole_weights, t * K) &&
                         (!sp->use_down_b || try_dev(sp->whole_down_b, t * K * H));
-        if (alloc_ok && use_h_bf16) {
+        if (alloc_ok && sp->h_in_vram) {
+            alloc_ok = try_dev(sp->dev_h_bf16, t * hc * H) &&
+                       try_dev(sp->dev_pre, t * hc) &&
+                       try_dev(sp->dev_post, t * hc) &&
+                       try_dev(sp->dev_comb, t * hc * hc) &&
+                       (!sp->topk_in_vram ||
+                        (try_dev(sp->dev_tk_counts, t) &&
+                         try_dev(sp->dev_tk_ids, t * size_t(std::max(0, cfg.indexer_top_k)))));
+            if (alloc_ok) {
+                sp->h_bf16 = true;
+                sp->pipe_ready = false;
+            }
+        } else if (alloc_ok && use_h_bf16) {
             const size_t dev_mark = sp->dev_owned.size();
             const size_t pipe_elems = size_t(win_cap) * hc * H;
             const int stripe_toks = std::min(win_cap, 512);
@@ -298,7 +410,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                 if (plan.host_bytes > avail_extra_host) alloc_ok = false;
             }
         }
-        if (alloc_ok && shape.need_topk && cfg.indexer_top_k > 0) {
+        if (alloc_ok && shape.need_topk && !sp->topk_in_vram && cfg.indexer_top_k > 0) {
             const size_t tk_elems = std::min(size_t(win_cap) * size_t(cfg.indexer_top_k),
                                              (16u * 1024u * 1024u) / sizeof(int));
             const size_t tk_bytes = align256(tk_elems * sizeof(int));
@@ -324,16 +436,21 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             }
         }
         if (alloc_ok) {
-            const size_t pinned_bytes = align256(t * K * sizeof(int)) +
-                                        align256(t * hc * sizeof(float)) +
-                                        align256(t * hc * sizeof(float)) +
-                                        align256(t * hc * hc * sizeof(float)) +
-                                        (shape.need_topk ? align256(t * sizeof(int)) : 0u);
+            const bool host_mhc = !sp->h_in_vram;
+            const bool host_h = !sp->h_in_vram;
+            const bool host_tk = shape.need_topk && !sp->topk_in_vram;
+            const bool host_cand = shape.need_cand && cand_stride > 0;
+            const size_t pinned_bytes =
+                align256(t * K * sizeof(int)) +
+                (host_mhc ? (align256(t * hc * sizeof(float)) +
+                             align256(t * hc * sizeof(float)) +
+                             align256(t * hc * hc * sizeof(float))) : 0u) +
+                (host_tk ? align256(t * sizeof(int)) : 0u);
             const size_t pageable_bytes = std::max<size_t>(
                 256u,
-                align256(t * hc * H * (sp->h_bf16 ? sizeof(__nv_bfloat16) : sizeof(float))) +
-                    (shape.need_topk ? align256(t * size_t(cfg.indexer_top_k) * sizeof(int)) : 0u) +
-                    ((shape.need_cand && cand_stride > 0) ? align256(t * size_t(cand_stride)) : 0u));
+                (host_h ? align256(t * hc * H * (sp->h_bf16 ? sizeof(__nv_bfloat16) : sizeof(float))) : 0u) +
+                    (host_tk ? align256(t * size_t(cfg.indexer_top_k) * sizeof(int)) : 0u) +
+                    (host_cand ? align256(t * size_t(cand_stride)) : 0u));
             void *ids_p = nullptr;
             void *hp = std::malloc(pageable_bytes);
             if (!hp || cudaMallocHost(&ids_p, pinned_bytes) != cudaSuccess) {
@@ -351,10 +468,12 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                     cur_pin += align256(count * sizeof(Elem));
                 };
                 take_pin(sp->pinned_ids, t * K);
-                take_pin(sp->pre_host, t * hc);
-                take_pin(sp->post_host, t * hc);
-                take_pin(sp->comb_host, t * hc * hc);
-                if (shape.need_topk) take_pin(sp->tk_counts_host, t);
+                if (host_mhc) {
+                    take_pin(sp->pre_host, t * hc);
+                    take_pin(sp->post_host, t * hc);
+                    take_pin(sp->comb_host, t * hc * hc);
+                }
+                if (host_tk) take_pin(sp->tk_counts_host, t);
 
                 auto *cur = static_cast<uint8_t *>(hp);
                 auto take = [&](auto *&ptr, size_t count) {
@@ -362,10 +481,35 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                     ptr = reinterpret_cast<Elem *>(cur);
                     cur += align256(count * sizeof(Elem));
                 };
-                if (sp->h_bf16) take(sp->h_bf16_host, t * hc * H);
-                else take(sp->h_host, t * hc * H);
-                if (shape.need_topk) take(sp->tk_ids_host, t * size_t(cfg.indexer_top_k));
-                if (shape.need_cand && cand_stride > 0) take(sp->cand_host, t * size_t(cand_stride));
+                if (host_h) {
+                    if (sp->h_bf16) take(sp->h_bf16_host, t * hc * H);
+                    else take(sp->h_host, t * hc * H);
+                }
+                if (host_tk) take(sp->tk_ids_host, t * size_t(cfg.indexer_top_k));
+                if (host_cand) take(sp->cand_host, t * size_t(cand_stride));
+            }
+        }
+        if (alloc_ok) {
+            const size_t max_row_elems =
+                sp->h_in_vram ? (size_t(win_cap) * size_t(std::max(cfg.hidden, engram_w)))
+                              : (size_t(win_cap) * size_t(engram_w));
+            if (max_row_elems > 0 && max_row_elems * sizeof(float) <= (size_t(80) << 20)) {
+                void *rp = nullptr;
+                cudaEvent_t re0 = nullptr, re1 = nullptr;
+                if (cudaEventCreateWithFlags(&re0, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaEventCreateWithFlags(&re1, cudaEventDisableTiming) == cudaSuccess &&
+                    cudaMallocHost(&rp, align256(max_row_elems * sizeof(float))) == cudaSuccess) {
+                    sp->row_pin_alt_slab.reset(rp);
+                    sp->row_pin_alt = static_cast<float *>(rp);
+                    sp->row_pin_alt_elems = max_row_elems;
+                    sp->row_ev[0].reset(re0);
+                    sp->row_ev[1].reset(re1);
+                } else {
+                    if (rp) (void)cudaFreeHost(rp);
+                    if (re0) (void)cudaEventDestroy(re0);
+                    if (re1) (void)cudaEventDestroy(re1);
+                    (void)cudaGetLastError();
+                }
             }
         }
         if (tp && tp->world() > 1) {
@@ -378,9 +522,10 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
         if (alloc_ok) {
             if (prof.on || (std::getenv("TQLLM_DEBUG") && std::getenv("TQLLM_DEBUG")[0] != '\0')) {
                 std::fprintf(stderr,
-                             "deepseek41: super_prefill super_cap=%d win_cap=%d h_bf16=%d pipe_ready=%d use_down_b=%d "
-                             "host_mb=%.1f dev_mb=%.1f\n",
-                             sp->super_cap, win_cap, sp->h_bf16 ? 1 : 0, sp->pipe_ready ? 1 : 0,
+                             "deepseek41: super_prefill super_cap=%d win_cap=%d h_bf16=%d h_in_vram=%d topk_in_vram=%d "
+                             "pipe_ready=%d row_async=%d use_down_b=%d host_mb=%.1f dev_mb=%.1f\n",
+                             sp->super_cap, win_cap, sp->h_bf16 ? 1 : 0, sp->h_in_vram ? 1 : 0,
+                             sp->topk_in_vram ? 1 : 0, sp->pipe_ready ? 1 : 0, sp->row_pin_alt ? 1 : 0,
                              sp->use_down_b ? 1 : 0, double(plan.host_bytes) / (1024.0 * 1024.0),
                              double(plan.dev_bytes) / (1024.0 * 1024.0));
             }
@@ -429,11 +574,35 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
 
         // Advance Engram hashes chronologically once across the entire super-window.
         const std::vector<int64_t> hashes = advance_engram_hashes(ids, total, has_img ? img_mask.data() : nullptr);
+        std::vector<int64_t> emb_rows;
+        if (lo == 0) {
+            emb_rows.resize(size_t(total));
+            for (int t = 0; t < total; ++t) {
+                emb_rows[size_t(t)] = (has_img && img_mask[size_t(t)]) ? -1 : int64_t(ids[t]);
+            }
+        }
 
         bool pending_ffn_post = false;
         const size_t h_stride = size_t(hc) * size_t(H);
         const size_t comb_stride = size_t(hc) * size_t(hc);
         const size_t cand_row_bytes = sp.cand_stride > 0 ? size_t(sp.cand_stride) : 0;
+        const size_t engram_w_cfg = engram.is_open() ? size_t(cfg.engram_cols) * size_t(cfg.engram_head_dim) : 0;
+        int max_sub_nw = 0;
+        for (const auto &sub : subs) max_sub_nw = std::max(max_sub_nw, sub.second);
+        const size_t need_row_elems = std::max(lo == 0 ? size_t(max_sub_nw) * size_t(H) : size_t(0),
+                                               engram_w_cfg > 0 ? size_t(max_sub_nw) * engram_w_cfg : size_t(0));
+        float *row_buf[2] = {nullptr, sp.row_pin_alt};
+        size_t row_cap_elems = 0;
+        if (sp.row_pin_alt && sp.row_ev[0] && sp.row_ev[1] && sp.row_pin_alt_elems > 0 && need_row_elems > 0) {
+            row_buf[0] = ensure_pinned_rows(need_row_elems);
+            row_cap_elems = std::min(need_row_elems, sp.row_pin_alt_elems);
+        }
+        enum class RowPrefKind { None, Embed, Engram };
+        RowPrefKind row_pref_kind = RowPrefKind::None;
+        int row_pref_layer = -1;
+        int row_pref_wi = -1;
+        int row_pref_slot = 0;
+        bool row_ev_used[2] = {false, false};
 
         bool h2d_slot_used[2] = {false, false};
         int h2d_slot_cur = 0;
@@ -446,7 +615,65 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         bool h2d_pending = false;
         int dev_id = 0;
         ds41_check(cudaGetDevice(&dev_id), "querying CUDA device");
-        SuperPipeWorker h2d_worker(dev_id), d2h_worker(dev_id);
+        SuperPipeWorker h2d_worker(dev_id), d2h_worker(dev_id), row_worker(dev_id);
+
+        auto wait_row_pref = [&]() {
+            if (row_pref_kind != RowPrefKind::None) {
+                row_worker.wait();
+                row_pref_kind = RowPrefKind::None;
+                row_pref_layer = -1;
+                row_pref_wi = -1;
+            }
+        };
+
+        auto kick_embed_pref = [&](int wi_idx, int slot) {
+            if (!row_buf[0] || !row_buf[1] || lo != 0 || wi_idx < 0 || wi_idx >= M) return;
+            const int target_woff = subs[size_t(wi_idx)].first;
+            const int target_nw = subs[size_t(wi_idx)].second;
+            if (size_t(target_nw) * size_t(H) > row_cap_elems) return;
+            wait_row_pref();
+            const bool wait_ev = row_ev_used[slot];
+            row_ev_used[slot] = false;
+            row_pref_kind = RowPrefKind::Embed;
+            row_pref_layer = 0;
+            row_pref_wi = wi_idx;
+            row_pref_slot = slot;
+            row_worker.start([&, target_woff, target_nw, slot, wait_ev] {
+                if (wait_ev) ds41_check(cudaEventSynchronize(sp.row_ev[slot].get()), "waiting for embed row slot");
+                embedding.gather_f32(emb_rows.data() + size_t(target_woff), size_t(target_nw), row_buf[slot],
+                                     reference_quant);
+            });
+        };
+
+        auto kick_engram_pref = [&](int target_l, int wi_idx, int slot) {
+            if (!row_buf[0] || !row_buf[1] || !engram.is_open() || hashes.empty()) return;
+            if (target_l < lo || target_l >= hi || wi_idx < 0 || wi_idx >= M) return;
+            if (!local[size_t(target_l - lo)].engram_gate) return;
+            const int target_woff = subs[size_t(wi_idx)].first;
+            const int target_nw = subs[size_t(wi_idx)].second;
+            const int target_attn_chunk = std::min(target_nw, pf.attn_chunk);
+            const size_t target_eff_q = size_t(std::min(target_nw, target_attn_chunk)) * size_t(heads) * size_t(D);
+            const size_t target_eng_elems = size_t(target_nw) * engram_w_cfg;
+            if (target_eng_elems > row_cap_elems || target_eng_elems > target_eff_q ||
+                size_t(hc + 1) * size_t(H) > target_eff_q) {
+                return;
+            }
+            const int eidx = cfg.engram_index(target_l);
+            const int cols = cfg.engram_cols;
+            const int64_t *layer_hashes =
+                hashes.data() + (size_t(eidx) * size_t(total) + size_t(target_woff)) * size_t(cols);
+            wait_row_pref();
+            const bool wait_ev = row_ev_used[slot];
+            row_ev_used[slot] = false;
+            row_pref_kind = RowPrefKind::Engram;
+            row_pref_layer = target_l;
+            row_pref_wi = wi_idx;
+            row_pref_slot = slot;
+            row_worker.start([&, layer_hashes, target_nw, cols, slot, wait_ev] {
+                if (wait_ev) ds41_check(cudaEventSynchronize(sp.row_ev[slot].get()), "waiting for engram row slot");
+                engram.gather_f32(layer_hashes, size_t(target_nw) * size_t(cols), row_buf[slot], reference_quant);
+            });
+        };
 
         auto upload_topk_ids = [&](const int *src, int nw, const char *what) {
             const size_t total_elems = size_t(nw) * size_t(cfg.indexer_top_k);
@@ -562,6 +789,10 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             const bool need_full_h_d2h = (l + 1 < hi) || (hi < cfg.n_layer);
 
             if (sp.pipe_ready && l > lo && !h2d_pending) kick_h2d(0);
+            if (l == lo && lo == 0 && M > 0 && row_buf[0] && row_buf[1] &&
+                size_t(subs[0].second) * size_t(H) <= row_cap_elems) {
+                kick_embed_pref(0, 0);
+            }
 
             for (int wi = 0; wi < M; ++wi) {
                 gate.check();
@@ -575,16 +806,32 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
 
                 if (l == lo) {
                     if (lo == 0) {
-                        std::vector<int64_t> rows(static_cast<size_t>(nw));
-                        for (int t = 0; t < nw; ++t)
-                            rows[size_t(t)] = (has_img && img_mask[size_t(woff + t)]) ? -1 : int64_t(ids[woff + t]);
                         const size_t emb_elems = size_t(nw) * H;
-                        float *emb_buf = ensure_pinned_rows(emb_elems);
-                        embedding.gather_f32(rows.data(), size_t(nw), emb_buf, reference_quant);
-                        ds41_check(cudaMemcpyAsync(pf.y, emb_buf, emb_elems * sizeof(float),
-                                                   cudaMemcpyHostToDevice, s()),
-                                   "uploading super-window embeddings");
-                        ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window embedding upload");
+                        if (row_pref_kind == RowPrefKind::Embed && row_pref_wi == wi) {
+                            const int b = row_pref_slot;
+                            wait_row_pref();
+                            ds41_check(cudaMemcpyAsync(pf.y, row_buf[b], emb_elems * sizeof(float),
+                                                       cudaMemcpyHostToDevice, s()),
+                                       "uploading super-window embeddings");
+                            ds41_check(cudaEventRecord(sp.row_ev[b].get(), s()), "recording super-window row slot event");
+                            row_ev_used[b] = true;
+                            if (b == 0) {
+                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window embedding upload");
+                            }
+                            if (wi + 1 < M) {
+                                kick_embed_pref(wi + 1, 1 - b);
+                            } else if (l + 1 < hi && local[size_t(l + 1 - lo)].engram_gate) {
+                                kick_engram_pref(l + 1, 0, 1 - b);
+                            }
+                        } else {
+                            wait_row_pref();
+                            float *emb_buf = ensure_pinned_rows(emb_elems);
+                            embedding.gather_f32(emb_rows.data() + size_t(woff), size_t(nw), emb_buf, reference_quant);
+                            ds41_check(cudaMemcpyAsync(pf.y, emb_buf, emb_elems * sizeof(float),
+                                                       cudaMemcpyHostToDevice, s()),
+                                       "uploading super-window embeddings");
+                            ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window embedding upload");
+                        }
                         if (has_img) inject_window_image_embeddings(pf_session.images, sub_wpos, nw, pf.y);
                         ds41_broadcast_embed(pf.y, pf.h, hc, H, nw, s());
                         ds41_init_pre(pf.pre, hc, nw, s());
@@ -595,15 +842,26 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                       pf.cand, pf.cand_stride);
                         synchronize_blocking("waiting for incoming super-window peer relay");
                         lap(Ds41Prof::relay_wait);
-                        if (incoming.topk && sp.tk_counts_host && sp.tk_ids_host) {
-                            ds41_check(cudaMemcpyAsync(sp.tk_counts_host + size_t(woff), pf.topk_counts,
-                                                       size_t(nw) * sizeof(int), cudaMemcpyDeviceToHost, s()),
-                                       "saving incoming super-window topk counts");
-                            ds41_check(cudaMemcpyAsync(sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k),
-                                                       pf.topk_ids,
-                                                       size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
-                                                       cudaMemcpyDeviceToHost, s()),
-                                       "saving incoming super-window topk ids");
+                        if (incoming.topk) {
+                            if (sp.topk_in_vram && sp.dev_tk_counts && sp.dev_tk_ids) {
+                                ds41_check(cudaMemcpyAsync(sp.dev_tk_counts + size_t(woff), pf.topk_counts,
+                                                           size_t(nw) * sizeof(int), cudaMemcpyDeviceToDevice, s()),
+                                           "saving incoming super-window topk counts in VRAM");
+                                ds41_check(cudaMemcpyAsync(sp.dev_tk_ids + size_t(woff) * size_t(cfg.indexer_top_k),
+                                                           pf.topk_ids,
+                                                           size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
+                                                           cudaMemcpyDeviceToDevice, s()),
+                                           "saving incoming super-window topk ids in VRAM");
+                            } else if (sp.tk_counts_host && sp.tk_ids_host) {
+                                ds41_check(cudaMemcpyAsync(sp.tk_counts_host + size_t(woff), pf.topk_counts,
+                                                           size_t(nw) * sizeof(int), cudaMemcpyDeviceToHost, s()),
+                                           "saving incoming super-window topk counts");
+                                ds41_check(cudaMemcpyAsync(sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k),
+                                                           pf.topk_ids,
+                                                           size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
+                                                           cudaMemcpyDeviceToHost, s()),
+                                           "saving incoming super-window topk ids");
+                            }
                         }
                         if (incoming.candidates && sp.cand_host && cand_row_bytes > 0) {
                             ds41_check(cudaMemcpyAsync(sp.cand_host + size_t(woff) * cand_row_bytes, pf.cand,
@@ -612,43 +870,73 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         }
                     }
                 } else {
-                    if (sp.pipe_ready) {
-                        if (h2d_pending) {
-                            h2d_worker.wait();
-                            h2d_pending = false;
+                    if (sp.h_in_vram) {
+                        if (pending_ffn_post) {
+                            ds41_hc_post_from_bf16(sp.whole_y + size_t(woff) * H,
+                                                   sp.dev_h_bf16 + size_t(woff) * h_stride,
+                                                   sp.dev_post + size_t(woff) * size_t(hc),
+                                                   sp.dev_comb + size_t(woff) * comb_stride,
+                                                   pf.h, hc, H, nw, s());
+                        } else {
+                            ds41_bf16_to_f32(sp.dev_h_bf16 + size_t(woff) * h_stride, pf.h,
+                                             size_t(nw) * h_stride, s());
                         }
-                        ds41_check(cudaStreamWaitEvent(s(), sp.pipe_ev_in_done.get(), 0),
-                                   "waiting for pipelined BF16 super-window H2D");
-                        ds41_bf16_to_f32(sp.dev_h_in, pf.h, size_t(nw) * h_stride, s());
-                        ds41_check(cudaEventRecord(sp.pipe_ev_in_free.get(), s()),
-                                   "recording super-window BF16 H2D device buffer free");
-                        in_free_pending = true;
-                        if (wi + 1 < M) kick_h2d(wi + 1);
+                        ds41_check(cudaMemcpyAsync(pf.pre, sp.dev_pre + size_t(woff) * size_t(hc),
+                                                   size_t(nw) * size_t(hc) * sizeof(float),
+                                                   cudaMemcpyDeviceToDevice, s()),
+                                   "loading VRAM super-window pre scales");
                     } else {
-                        ds41_check(cudaMemcpyAsync(pf.h, sp.h_host + size_t(woff) * h_stride,
-                                                   size_t(nw) * h_stride * sizeof(float), cudaMemcpyHostToDevice, s()),
-                                   "uploading super-window hidden state");
-                    }
-                    ds41_check(cudaMemcpyAsync(pf.pre, sp.pre_host + size_t(woff) * size_t(hc),
-                                               size_t(nw) * size_t(hc) * sizeof(float), cudaMemcpyHostToDevice, s()),
-                               "uploading super-window pre scales");
-                    if (pending_ffn_post) {
-                        ds41_check(cudaMemcpyAsync(pf.post, sp.post_host + size_t(woff) * size_t(hc),
+                        if (sp.pipe_ready) {
+                            if (h2d_pending) {
+                                h2d_worker.wait();
+                                h2d_pending = false;
+                            }
+                            ds41_check(cudaStreamWaitEvent(s(), sp.pipe_ev_in_done.get(), 0),
+                                       "waiting for pipelined BF16 super-window H2D");
+                            ds41_bf16_to_f32(sp.dev_h_in, pf.h, size_t(nw) * h_stride, s());
+                            ds41_check(cudaEventRecord(sp.pipe_ev_in_free.get(), s()),
+                                       "recording super-window BF16 H2D device buffer free");
+                            in_free_pending = true;
+                            if (wi + 1 < M) kick_h2d(wi + 1);
+                        } else {
+                            ds41_check(cudaMemcpyAsync(pf.h, sp.h_host + size_t(woff) * h_stride,
+                                                       size_t(nw) * h_stride * sizeof(float),
+                                                       cudaMemcpyHostToDevice, s()),
+                                       "uploading super-window hidden state");
+                        }
+                        ds41_check(cudaMemcpyAsync(pf.pre, sp.pre_host + size_t(woff) * size_t(hc),
                                                    size_t(nw) * size_t(hc) * sizeof(float),
                                                    cudaMemcpyHostToDevice, s()),
-                                   "uploading super-window post scales");
-                        ds41_check(cudaMemcpyAsync(pf.comb, sp.comb_host + size_t(woff) * comb_stride,
-                                                   size_t(nw) * comb_stride * sizeof(float),
-                                                   cudaMemcpyHostToDevice, s()),
-                                   "uploading super-window mHC comb");
-                        hc_post_window(sp.whole_y + size_t(woff) * H, pf.h, pf.post, pf.comb, nw);
+                                   "uploading super-window pre scales");
+                        if (pending_ffn_post) {
+                            ds41_check(cudaMemcpyAsync(pf.post, sp.post_host + size_t(woff) * size_t(hc),
+                                                       size_t(nw) * size_t(hc) * sizeof(float),
+                                                       cudaMemcpyHostToDevice, s()),
+                                       "uploading super-window post scales");
+                            ds41_check(cudaMemcpyAsync(pf.comb, sp.comb_host + size_t(woff) * comb_stride,
+                                                       size_t(nw) * comb_stride * sizeof(float),
+                                                       cudaMemcpyHostToDevice, s()),
+                                       "uploading super-window mHC comb");
+                            hc_post_window(sp.whole_y + size_t(woff) * H, pf.h, pf.post, pf.comb, nw);
+                        }
                     }
-                    if (!cfg.is_topk_source(l) && cfg.topk_src_of[l] >= 0 && sp.tk_counts_host && sp.tk_ids_host) {
-                        ds41_check(cudaMemcpyAsync(pf.topk_counts, sp.tk_counts_host + size_t(woff),
-                                                   size_t(nw) * sizeof(int), cudaMemcpyHostToDevice, s()),
-                                   "uploading super-window topk counts");
-                        upload_topk_ids(sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k), nw,
-                                        "uploading super-window topk ids");
+                    if (!cfg.is_topk_source(l) && cfg.topk_src_of[l] >= 0) {
+                        if (sp.topk_in_vram && sp.dev_tk_counts && sp.dev_tk_ids) {
+                            ds41_check(cudaMemcpyAsync(pf.topk_counts, sp.dev_tk_counts + size_t(woff),
+                                                       size_t(nw) * sizeof(int), cudaMemcpyDeviceToDevice, s()),
+                                       "loading VRAM super-window topk counts");
+                            ds41_check(cudaMemcpyAsync(pf.topk_ids,
+                                                       sp.dev_tk_ids + size_t(woff) * size_t(cfg.indexer_top_k),
+                                                       size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
+                                                       cudaMemcpyDeviceToDevice, s()),
+                                       "loading VRAM super-window topk ids");
+                        } else if (sp.tk_counts_host && sp.tk_ids_host) {
+                            ds41_check(cudaMemcpyAsync(pf.topk_counts, sp.tk_counts_host + size_t(woff),
+                                                       size_t(nw) * sizeof(int), cudaMemcpyHostToDevice, s()),
+                                       "uploading super-window topk counts");
+                            upload_topk_ids(sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k), nw,
+                                            "uploading super-window topk ids");
+                        }
                     }
                     if (cfg.is_topk_source(l) && cfg.candidate_source_layer >= 0 &&
                         l > cfg.candidate_source_layer && sp.cand_host && cand_row_bytes > 0) {
@@ -682,12 +970,45 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         const size_t eff_q = size_t(std::min(nw, sub_attn_chunk)) * heads * D;
                         if (size_t(nw) * engram_w <= eff_q && size_t(hc + 1) * H <= eff_q) {
                             const size_t eng_elems = size_t(nw) * engram_w;
-                            float *eng_buf = ensure_pinned_rows(eng_elems);
-                            engram.gather_f32(layer_hashes, size_t(nw) * size_t(cols), eng_buf, reference_quant);
-                            ds41_check(cudaMemcpyAsync(pf.q, eng_buf, eng_elems * sizeof(float),
-                                                       cudaMemcpyHostToDevice, s()),
-                                       "uploading super-window Engram rows");
-                            ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window Engram upload");
+                            if (row_pref_kind == RowPrefKind::Engram && row_pref_layer == l && row_pref_wi == wi) {
+                                const int b = row_pref_slot;
+                                wait_row_pref();
+                                ds41_check(cudaMemcpyAsync(pf.q, row_buf[b], eng_elems * sizeof(float),
+                                                           cudaMemcpyHostToDevice, s()),
+                                           "uploading super-window Engram rows");
+                                ds41_check(cudaEventRecord(sp.row_ev[b].get(), s()),
+                                           "recording super-window Engram slot event");
+                                row_ev_used[b] = true;
+                                if (b == 0) {
+                                    ds41_check(cudaEventRecord(rows_done.get(), s()),
+                                               "recording super-window Engram upload");
+                                }
+                                if (wi + 1 < M) kick_engram_pref(l, wi + 1, 1 - b);
+                            } else if (row_buf[0] && row_buf[1] && eng_elems <= row_cap_elems) {
+                                wait_row_pref();
+                                if (row_ev_used[0]) {
+                                    ds41_check(cudaEventSynchronize(sp.row_ev[0].get()),
+                                               "waiting for super-window Engram slot");
+                                    row_ev_used[0] = false;
+                                }
+                                engram.gather_f32(layer_hashes, size_t(nw) * size_t(cols), row_buf[0], reference_quant);
+                                ds41_check(cudaMemcpyAsync(pf.q, row_buf[0], eng_elems * sizeof(float),
+                                                           cudaMemcpyHostToDevice, s()),
+                                           "uploading super-window Engram rows");
+                                ds41_check(cudaEventRecord(sp.row_ev[0].get(), s()),
+                                           "recording super-window Engram slot event");
+                                row_ev_used[0] = true;
+                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window Engram upload");
+                                if (wi + 1 < M) kick_engram_pref(l, wi + 1, 1);
+                            } else {
+                                wait_row_pref();
+                                float *eng_buf = ensure_pinned_rows(eng_elems);
+                                engram.gather_f32(layer_hashes, size_t(nw) * size_t(cols), eng_buf, reference_quant);
+                                ds41_check(cudaMemcpyAsync(pf.q, eng_buf, eng_elems * sizeof(float),
+                                                           cudaMemcpyHostToDevice, s()),
+                                           "uploading super-window Engram rows");
+                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window Engram upload");
+                            }
                             const int eng_step = int(std::min<size_t>(size_t(nw), eff_q / (size_t(hc + 1) * H)));
                             for (int d = 0; d < nw; d += eng_step) {
                                 const int nd = std::min(eng_step, nw - d);
@@ -696,6 +1017,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                                   cfg.rms_eps, nd, s(), d_engram_skip ? d_engram_skip + d : nullptr);
                             }
                         } else {
+                            wait_row_pref();
                             for (int d = 0; d < nw; d += chunk) {
                                 const int nd = std::min(chunk, nw - d), count = nd * cols;
                                 const size_t elems = size_t(count) * size_t(cfg.engram_head_dim);
@@ -720,14 +1042,25 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                     if (prof.on) t_wi = Ds41Prof::Clock::now();
                 }
 
-                if (cfg.is_topk_source(l) && sp.tk_counts_host && sp.tk_ids_host) {
-                    ds41_check(cudaMemcpyAsync(sp.tk_counts_host + size_t(woff), pf.topk_counts,
-                                               size_t(nw) * sizeof(int), cudaMemcpyDeviceToHost, s()),
-                               "saving super-window topk counts");
-                    ds41_check(cudaMemcpyAsync(sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k), pf.topk_ids,
-                                               size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
-                                               cudaMemcpyDeviceToHost, s()),
-                               "saving super-window topk ids");
+                if (cfg.is_topk_source(l)) {
+                    if (sp.topk_in_vram && sp.dev_tk_counts && sp.dev_tk_ids) {
+                        ds41_check(cudaMemcpyAsync(sp.dev_tk_counts + size_t(woff), pf.topk_counts,
+                                                   size_t(nw) * sizeof(int), cudaMemcpyDeviceToDevice, s()),
+                                   "saving super-window topk counts in VRAM");
+                        ds41_check(cudaMemcpyAsync(sp.dev_tk_ids + size_t(woff) * size_t(cfg.indexer_top_k),
+                                                   pf.topk_ids,
+                                                   size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
+                                                   cudaMemcpyDeviceToDevice, s()),
+                                   "saving super-window topk ids in VRAM");
+                    } else if (sp.tk_counts_host && sp.tk_ids_host) {
+                        ds41_check(cudaMemcpyAsync(sp.tk_counts_host + size_t(woff), pf.topk_counts,
+                                                   size_t(nw) * sizeof(int), cudaMemcpyDeviceToHost, s()),
+                                   "saving super-window topk counts");
+                        ds41_check(cudaMemcpyAsync(sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k), pf.topk_ids,
+                                                   size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
+                                                   cudaMemcpyDeviceToHost, s()),
+                                   "saving super-window topk ids");
+                    }
                 }
                 if (l == cfg.candidate_source_layer && sp.cand_host && cand_row_bytes > 0) {
                     ds41_check(cudaMemcpyAsync(sp.cand_host + size_t(woff) * cand_row_bytes, pf.cand,
@@ -738,44 +1071,64 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 if (!layer_banked) {
                     run_prefill_float_moe_sublayer(*this, w, l, sub_wpos, nw, pf);
                     if (need_full_h_d2h) {
-                        if (sp.pipe_ready) {
-                            if (d2h_active_wi >= 0) {
-                                d2h_worker.wait();
-                                d2h_active_wi = -1;
-                            }
-                            ds41_f32_to_bf16(pf.h, sp.dev_h_out, size_t(nw) * h_stride, s());
-                            ds41_check(cudaEventRecord(sp.pipe_ev_out_ready.get(), s()),
-                                       "recording dense super-window BF16 D2H ready");
-                            kick_d2h(wi);
-                            if (wi + 1 == M && l + 1 < hi) kick_h2d(0);
+                        if (sp.h_in_vram) {
+                            ds41_f32_to_bf16(pf.h, sp.dev_h_bf16 + size_t(woff) * h_stride,
+                                             size_t(nw) * h_stride, s());
+                            ds41_check(cudaMemcpyAsync(sp.dev_pre + size_t(woff) * size_t(hc), pf.pre,
+                                                       size_t(nw) * size_t(hc) * sizeof(float),
+                                                       cudaMemcpyDeviceToDevice, s()),
+                                       "saving super-window pre scales in VRAM");
                         } else {
-                            ds41_check(cudaMemcpyAsync(sp.h_host + size_t(woff) * h_stride, pf.h,
-                                                       size_t(nw) * h_stride * sizeof(float), cudaMemcpyDeviceToHost, s()),
-                                       "saving super-window hidden state");
-                        }
-                        ds41_check(cudaMemcpyAsync(sp.pre_host + size_t(woff) * size_t(hc), pf.pre,
-                                                   size_t(nw) * size_t(hc) * sizeof(float), cudaMemcpyDeviceToHost, s()),
-                                   "saving super-window pre scales");
-                    } else if (do_sample && wi + 1 == M) {
-                        if (sp.h_bf16) {
-                            if (sp.pipe_ready && d2h_active_wi >= 0) {
-                                d2h_worker.wait();
-                                d2h_active_wi = -1;
+                            if (sp.pipe_ready) {
+                                if (d2h_active_wi >= 0) {
+                                    d2h_worker.wait();
+                                    d2h_active_wi = -1;
+                                }
+                                ds41_f32_to_bf16(pf.h, sp.dev_h_out, size_t(nw) * h_stride, s());
+                                ds41_check(cudaEventRecord(sp.pipe_ev_out_ready.get(), s()),
+                                           "recording dense super-window BF16 D2H ready");
+                                kick_d2h(wi);
+                                if (wi + 1 == M && l + 1 < hi) kick_h2d(0);
+                            } else {
+                                ds41_check(cudaMemcpyAsync(sp.h_host + size_t(woff) * h_stride, pf.h,
+                                                           size_t(nw) * h_stride * sizeof(float),
+                                                           cudaMemcpyDeviceToHost, s()),
+                                           "saving super-window hidden state");
                             }
-                            ds41_f32_to_bf16(pf.h + size_t(nw - 1) * h_stride, sp.dev_h_out, h_stride, s());
-                            ds41_check(cudaMemcpyAsync(sp.h_bf16_host + size_t(total - 1) * h_stride, sp.dev_h_out,
-                                                       h_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, s()),
-                                       "saving final token BF16 hidden state");
-                        } else {
-                            ds41_check(cudaMemcpyAsync(sp.h_host + size_t(total - 1) * h_stride,
-                                                       pf.h + size_t(nw - 1) * h_stride, h_stride * sizeof(float),
+                            ds41_check(cudaMemcpyAsync(sp.pre_host + size_t(woff) * size_t(hc), pf.pre,
+                                                       size_t(nw) * size_t(hc) * sizeof(float),
                                                        cudaMemcpyDeviceToHost, s()),
-                                       "saving final token hidden state");
+                                       "saving super-window pre scales");
                         }
-                        ds41_check(cudaMemcpyAsync(sp.pre_host + size_t(total - 1) * size_t(hc),
-                                                   pf.pre + size_t(nw - 1) * size_t(hc), size_t(hc) * sizeof(float),
-                                                   cudaMemcpyDeviceToHost, s()),
-                                   "saving final token pre scales");
+                    } else if (do_sample && wi + 1 == M) {
+                        if (sp.h_in_vram) {
+                            ds41_f32_to_bf16(pf.h + size_t(nw - 1) * h_stride,
+                                             sp.dev_h_bf16 + size_t(total - 1) * h_stride, h_stride, s());
+                            ds41_check(cudaMemcpyAsync(sp.dev_pre + size_t(total - 1) * size_t(hc),
+                                                       pf.pre + size_t(nw - 1) * size_t(hc),
+                                                       size_t(hc) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
+                                       "saving final token pre scales in VRAM");
+                        } else {
+                            if (sp.h_bf16) {
+                                if (sp.pipe_ready && d2h_active_wi >= 0) {
+                                    d2h_worker.wait();
+                                    d2h_active_wi = -1;
+                                }
+                                ds41_f32_to_bf16(pf.h + size_t(nw - 1) * h_stride, sp.dev_h_out, h_stride, s());
+                                ds41_check(cudaMemcpyAsync(sp.h_bf16_host + size_t(total - 1) * h_stride, sp.dev_h_out,
+                                                           h_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, s()),
+                                           "saving final token BF16 hidden state");
+                            } else {
+                                ds41_check(cudaMemcpyAsync(sp.h_host + size_t(total - 1) * h_stride,
+                                                           pf.h + size_t(nw - 1) * h_stride, h_stride * sizeof(float),
+                                                           cudaMemcpyDeviceToHost, s()),
+                                           "saving final token hidden state");
+                            }
+                            ds41_check(cudaMemcpyAsync(sp.pre_host + size_t(total - 1) * size_t(hc),
+                                                       pf.pre + size_t(nw - 1) * size_t(hc), size_t(hc) * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, s()),
+                                       "saving final token pre scales");
+                        }
                     }
                 } else {
                     {
@@ -809,65 +1162,106 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                    "clearing super-window MoE accumulator");
                     }
                     if (need_full_h_d2h) {
-                        if (sp.pipe_ready) {
-                            if (d2h_active_wi >= 0) {
-                                d2h_worker.wait();
-                                d2h_active_wi = -1;
-                            }
-                            ds41_f32_to_bf16(pf.h, sp.dev_h_out, size_t(nw) * h_stride, s());
-                            ds41_check(cudaEventRecord(sp.pipe_ev_out_ready.get(), s()),
-                                       "recording banked super-window BF16 D2H ready");
-                            kick_d2h(wi);
-                            if (wi + 1 == M && l + 1 < hi) kick_h2d(0);
+                        if (sp.h_in_vram) {
+                            ds41_f32_to_bf16(pf.h, sp.dev_h_bf16 + size_t(woff) * h_stride,
+                                             size_t(nw) * h_stride, s());
+                            ds41_check(cudaMemcpyAsync(sp.dev_pre + size_t(woff) * size_t(hc), pf.pre,
+                                                       size_t(nw) * size_t(hc) * sizeof(float),
+                                                       cudaMemcpyDeviceToDevice, s()),
+                                       "saving super-window pre scales in VRAM");
+                            ds41_check(cudaMemcpyAsync(sp.dev_post + size_t(woff) * size_t(hc), pf.post,
+                                                       size_t(nw) * size_t(hc) * sizeof(float),
+                                                       cudaMemcpyDeviceToDevice, s()),
+                                       "saving super-window post scales in VRAM");
+                            ds41_check(cudaMemcpyAsync(sp.dev_comb + size_t(woff) * comb_stride, pf.comb,
+                                                       size_t(nw) * comb_stride * sizeof(float),
+                                                       cudaMemcpyDeviceToDevice, s()),
+                                       "saving super-window mHC comb in VRAM");
                         } else {
-                            ds41_check(cudaMemcpyAsync(sp.h_host + size_t(woff) * h_stride, pf.h,
-                                                       size_t(nw) * h_stride * sizeof(float), cudaMemcpyDeviceToHost, s()),
-                                       "saving super-window hidden state");
-                        }
-                        ds41_check(cudaMemcpyAsync(sp.pre_host + size_t(woff) * size_t(hc), pf.pre,
-                                                   size_t(nw) * size_t(hc) * sizeof(float), cudaMemcpyDeviceToHost, s()),
-                                   "saving super-window pre scales");
-                        ds41_check(cudaMemcpyAsync(sp.post_host + size_t(woff) * size_t(hc), pf.post,
-                                                   size_t(nw) * size_t(hc) * sizeof(float), cudaMemcpyDeviceToHost, s()),
-                                   "saving super-window post scales");
-                        ds41_check(cudaMemcpyAsync(sp.comb_host + size_t(woff) * comb_stride, pf.comb,
-                                                   size_t(nw) * comb_stride * sizeof(float),
-                                                   cudaMemcpyDeviceToHost, s()),
-                                   "saving super-window mHC comb");
-                    } else if (do_sample && wi + 1 == M) {
-                        if (sp.h_bf16) {
-                            if (sp.pipe_ready && d2h_active_wi >= 0) {
-                                d2h_worker.wait();
-                                d2h_active_wi = -1;
+                            if (sp.pipe_ready) {
+                                if (d2h_active_wi >= 0) {
+                                    d2h_worker.wait();
+                                    d2h_active_wi = -1;
+                                }
+                                ds41_f32_to_bf16(pf.h, sp.dev_h_out, size_t(nw) * h_stride, s());
+                                ds41_check(cudaEventRecord(sp.pipe_ev_out_ready.get(), s()),
+                                           "recording banked super-window BF16 D2H ready");
+                                kick_d2h(wi);
+                                if (wi + 1 == M && l + 1 < hi) kick_h2d(0);
+                            } else {
+                                ds41_check(cudaMemcpyAsync(sp.h_host + size_t(woff) * h_stride, pf.h,
+                                                           size_t(nw) * h_stride * sizeof(float),
+                                                           cudaMemcpyDeviceToHost, s()),
+                                           "saving super-window hidden state");
                             }
-                            ds41_f32_to_bf16(pf.h + size_t(nw - 1) * h_stride, sp.dev_h_out, h_stride, s());
-                            ds41_check(cudaMemcpyAsync(sp.h_bf16_host + size_t(total - 1) * h_stride, sp.dev_h_out,
-                                                       h_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, s()),
-                                       "saving final token BF16 hidden state");
-                        } else {
-                            ds41_check(cudaMemcpyAsync(sp.h_host + size_t(total - 1) * h_stride,
-                                                       pf.h + size_t(nw - 1) * h_stride, h_stride * sizeof(float),
+                            ds41_check(cudaMemcpyAsync(sp.pre_host + size_t(woff) * size_t(hc), pf.pre,
+                                                       size_t(nw) * size_t(hc) * sizeof(float),
                                                        cudaMemcpyDeviceToHost, s()),
-                                       "saving final token hidden state");
+                                       "saving super-window pre scales");
+                            ds41_check(cudaMemcpyAsync(sp.post_host + size_t(woff) * size_t(hc), pf.post,
+                                                       size_t(nw) * size_t(hc) * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, s()),
+                                       "saving super-window post scales");
+                            ds41_check(cudaMemcpyAsync(sp.comb_host + size_t(woff) * comb_stride, pf.comb,
+                                                       size_t(nw) * comb_stride * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, s()),
+                                       "saving super-window mHC comb");
                         }
-                        ds41_check(cudaMemcpyAsync(sp.pre_host + size_t(total - 1) * size_t(hc),
-                                                   pf.pre + size_t(nw - 1) * size_t(hc), size_t(hc) * sizeof(float),
-                                                   cudaMemcpyDeviceToHost, s()),
-                                   "saving final token pre scales");
-                        ds41_check(cudaMemcpyAsync(sp.post_host + size_t(total - 1) * size_t(hc),
-                                                   pf.post + size_t(nw - 1) * size_t(hc), size_t(hc) * sizeof(float),
-                                                   cudaMemcpyDeviceToHost, s()),
-                                   "saving final token post scales");
-                        ds41_check(cudaMemcpyAsync(sp.comb_host + size_t(total - 1) * comb_stride,
-                                                   pf.comb + size_t(nw - 1) * comb_stride, comb_stride * sizeof(float),
-                                                   cudaMemcpyDeviceToHost, s()),
-                                   "saving final token mHC comb");
+                    } else if (do_sample && wi + 1 == M) {
+                        if (sp.h_in_vram) {
+                            ds41_f32_to_bf16(pf.h + size_t(nw - 1) * h_stride,
+                                             sp.dev_h_bf16 + size_t(total - 1) * h_stride, h_stride, s());
+                            ds41_check(cudaMemcpyAsync(sp.dev_pre + size_t(total - 1) * size_t(hc),
+                                                       pf.pre + size_t(nw - 1) * size_t(hc),
+                                                       size_t(hc) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
+                                       "saving final token pre scales in VRAM");
+                            ds41_check(cudaMemcpyAsync(sp.dev_post + size_t(total - 1) * size_t(hc),
+                                                       pf.post + size_t(nw - 1) * size_t(hc),
+                                                       size_t(hc) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
+                                       "saving final token post scales in VRAM");
+                            ds41_check(cudaMemcpyAsync(sp.dev_comb + size_t(total - 1) * comb_stride,
+                                                       pf.comb + size_t(nw - 1) * comb_stride,
+                                                       comb_stride * sizeof(float), cudaMemcpyDeviceToDevice, s()),
+                                       "saving final token mHC comb in VRAM");
+                        } else {
+                            if (sp.h_bf16) {
+                                if (sp.pipe_ready && d2h_active_wi >= 0) {
+                                    d2h_worker.wait();
+                                    d2h_active_wi = -1;
+                                }
+                                ds41_f32_to_bf16(pf.h + size_t(nw - 1) * h_stride, sp.dev_h_out, h_stride, s());
+                                ds41_check(cudaMemcpyAsync(sp.h_bf16_host + size_t(total - 1) * h_stride, sp.dev_h_out,
+                                                           h_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, s()),
+                                           "saving final token BF16 hidden state");
+                            } else {
+                                ds41_check(cudaMemcpyAsync(sp.h_host + size_t(total - 1) * h_stride,
+                                                           pf.h + size_t(nw - 1) * h_stride, h_stride * sizeof(float),
+                                                           cudaMemcpyDeviceToHost, s()),
+                                           "saving final token hidden state");
+                            }
+                            ds41_check(cudaMemcpyAsync(sp.pre_host + size_t(total - 1) * size_t(hc),
+                                                       pf.pre + size_t(nw - 1) * size_t(hc), size_t(hc) * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, s()),
+                                       "saving final token pre scales");
+                            ds41_check(cudaMemcpyAsync(sp.post_host + size_t(total - 1) * size_t(hc),
+                                                       pf.post + size_t(nw - 1) * size_t(hc), size_t(hc) * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, s()),
+                                       "saving final token post scales");
+                            ds41_check(cudaMemcpyAsync(sp.comb_host + size_t(total - 1) * comb_stride,
+                                                       pf.comb + size_t(nw - 1) * comb_stride, comb_stride * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, s()),
+                                       "saving final token mHC comb");
+                        }
                     }
                     sub_tick(sub_prof.super_d2h_ms, t_wi);
                 }
             }
 
             if (layer_banked) {
+                if (row_pref_kind == RowPrefKind::None && l + 1 < hi && local[size_t(l + 1 - lo)].engram_gate) {
+                    const int slot = (row_ev_used[0] && !row_ev_used[1]) ? 1 : 0;
+                    kick_engram_pref(l + 1, 0, slot);
+                }
                 Ds41Prof::Clock::time_point t_moe = prof.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
                 bool unused_xh_pending = false;
                 run_prefill_routed_moe_lots(*this, l, local_layer, wpos, total, cached,
@@ -877,6 +1271,10 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 sub_tick(sub_prof.routed_moe_ms, t_moe);
                 pending_ffn_post = true;
             } else {
+                if (row_pref_kind == RowPrefKind::None && l + 1 < hi && local[size_t(l + 1 - lo)].engram_gate) {
+                    const int slot = (row_ev_used[0] && !row_ev_used[1]) ? 1 : 0;
+                    kick_engram_pref(l + 1, 0, slot);
+                }
                 pending_ffn_post = false;
             }
             lap(Ds41Prof::expert);
@@ -887,6 +1285,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             }
         }
 
+        wait_row_pref();
         if (d2h_active_wi >= 0) {
             d2h_worker.wait();
             d2h_active_wi = -1;
@@ -908,35 +1307,61 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 const int woff = subs[size_t(wi)].first;
                 const int nw = subs[size_t(wi)].second;
                 const int sub_wpos = wpos + woff;
-                if (sp.h_bf16) {
-                    ds41_check(cudaMemcpyAsync(sp.dev_h_in, sp.h_bf16_host + size_t(woff) * h_stride,
-                                               size_t(nw) * h_stride * sizeof(__nv_bfloat16),
-                                               cudaMemcpyHostToDevice, s()),
-                               "uploading outgoing BF16 super-window hidden state");
-                    ds41_bf16_to_f32(sp.dev_h_in, pf.h, size_t(nw) * h_stride, s());
+                if (sp.h_in_vram) {
+                    if (pending_ffn_post) {
+                        ds41_hc_post_from_bf16(sp.whole_y + size_t(woff) * H,
+                                               sp.dev_h_bf16 + size_t(woff) * h_stride,
+                                               sp.dev_post + size_t(woff) * size_t(hc),
+                                               sp.dev_comb + size_t(woff) * comb_stride,
+                                               pf.h, hc, H, nw, s());
+                    } else {
+                        ds41_bf16_to_f32(sp.dev_h_bf16 + size_t(woff) * h_stride, pf.h, size_t(nw) * h_stride, s());
+                    }
+                    ds41_check(cudaMemcpyAsync(pf.pre, sp.dev_pre + size_t(woff) * size_t(hc),
+                                               size_t(nw) * size_t(hc) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
+                               "loading outgoing VRAM super-window pre scales");
                 } else {
-                    ds41_check(cudaMemcpyAsync(pf.h, sp.h_host + size_t(woff) * h_stride,
-                                               size_t(nw) * h_stride * sizeof(float), cudaMemcpyHostToDevice, s()),
-                               "uploading outgoing super-window hidden state");
-                }
-                ds41_check(cudaMemcpyAsync(pf.pre, sp.pre_host + size_t(woff) * size_t(hc),
-                                           size_t(nw) * size_t(hc) * sizeof(float), cudaMemcpyHostToDevice, s()),
-                           "uploading outgoing super-window pre scales");
-                if (pending_ffn_post) {
-                    ds41_check(cudaMemcpyAsync(pf.post, sp.post_host + size_t(woff) * size_t(hc),
+                    if (sp.h_bf16) {
+                        ds41_check(cudaMemcpyAsync(sp.dev_h_in, sp.h_bf16_host + size_t(woff) * h_stride,
+                                                   size_t(nw) * h_stride * sizeof(__nv_bfloat16),
+                                                   cudaMemcpyHostToDevice, s()),
+                                   "uploading outgoing BF16 super-window hidden state");
+                        ds41_bf16_to_f32(sp.dev_h_in, pf.h, size_t(nw) * h_stride, s());
+                    } else {
+                        ds41_check(cudaMemcpyAsync(pf.h, sp.h_host + size_t(woff) * h_stride,
+                                                   size_t(nw) * h_stride * sizeof(float), cudaMemcpyHostToDevice, s()),
+                                   "uploading outgoing super-window hidden state");
+                    }
+                    ds41_check(cudaMemcpyAsync(pf.pre, sp.pre_host + size_t(woff) * size_t(hc),
                                                size_t(nw) * size_t(hc) * sizeof(float), cudaMemcpyHostToDevice, s()),
-                               "uploading outgoing super-window post scales");
-                    ds41_check(cudaMemcpyAsync(pf.comb, sp.comb_host + size_t(woff) * comb_stride,
-                                               size_t(nw) * comb_stride * sizeof(float), cudaMemcpyHostToDevice, s()),
-                               "uploading outgoing super-window mHC comb");
-                    hc_post_window(sp.whole_y + size_t(woff) * H, pf.h, pf.post, pf.comb, nw);
+                               "uploading outgoing super-window pre scales");
+                    if (pending_ffn_post) {
+                        ds41_check(cudaMemcpyAsync(pf.post, sp.post_host + size_t(woff) * size_t(hc),
+                                                   size_t(nw) * size_t(hc) * sizeof(float), cudaMemcpyHostToDevice, s()),
+                                   "uploading outgoing super-window post scales");
+                        ds41_check(cudaMemcpyAsync(pf.comb, sp.comb_host + size_t(woff) * comb_stride,
+                                                   size_t(nw) * comb_stride * sizeof(float), cudaMemcpyHostToDevice, s()),
+                                   "uploading outgoing super-window mHC comb");
+                        hc_post_window(sp.whole_y + size_t(woff) * H, pf.h, pf.post, pf.comb, nw);
+                    }
                 }
-                if (outgoing.topk && sp.tk_counts_host && sp.tk_ids_host) {
-                    ds41_check(cudaMemcpyAsync(pf.topk_counts, sp.tk_counts_host + size_t(woff),
-                                               size_t(nw) * sizeof(int), cudaMemcpyHostToDevice, s()),
-                               "uploading outgoing super-window topk counts");
-                    upload_topk_ids(sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k), nw,
-                                    "uploading outgoing super-window topk ids");
+                if (outgoing.topk) {
+                    if (sp.topk_in_vram && sp.dev_tk_counts && sp.dev_tk_ids) {
+                        ds41_check(cudaMemcpyAsync(pf.topk_counts, sp.dev_tk_counts + size_t(woff),
+                                                   size_t(nw) * sizeof(int), cudaMemcpyDeviceToDevice, s()),
+                                   "loading outgoing VRAM super-window topk counts");
+                        ds41_check(cudaMemcpyAsync(pf.topk_ids,
+                                                   sp.dev_tk_ids + size_t(woff) * size_t(cfg.indexer_top_k),
+                                                   size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
+                                                   cudaMemcpyDeviceToDevice, s()),
+                                   "loading outgoing VRAM super-window topk ids");
+                    } else if (sp.tk_counts_host && sp.tk_ids_host) {
+                        ds41_check(cudaMemcpyAsync(pf.topk_counts, sp.tk_counts_host + size_t(woff),
+                                                   size_t(nw) * sizeof(int), cudaMemcpyHostToDevice, s()),
+                                   "uploading outgoing super-window topk counts");
+                        upload_topk_ids(sp.tk_ids_host + size_t(woff) * size_t(cfg.indexer_top_k), nw,
+                                        "uploading outgoing super-window topk ids");
+                    }
                 }
                 if (outgoing.candidates && sp.cand_host && cand_row_bytes > 0) {
                     ds41_check(cudaMemcpyAsync(pf.cand, sp.cand_host + size_t(woff) * cand_row_bytes,
@@ -956,27 +1381,42 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         }
 
         if (hi == cfg.n_layer && do_sample) {
-            if (sp.h_bf16) {
-                ds41_check(cudaMemcpyAsync(sp.dev_h_in, sp.h_bf16_host + size_t(total - 1) * h_stride,
-                                           h_stride * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s()),
-                           "uploading final super-window token BF16 hidden state");
-                ds41_bf16_to_f32(sp.dev_h_in, pf.h, h_stride, s());
+            if (sp.h_in_vram) {
+                if (pending_ffn_post) {
+                    ds41_hc_post_from_bf16(sp.whole_y + size_t(total - 1) * size_t(H),
+                                           sp.dev_h_bf16 + size_t(total - 1) * h_stride,
+                                           sp.dev_post + size_t(total - 1) * size_t(hc),
+                                           sp.dev_comb + size_t(total - 1) * comb_stride,
+                                           pf.h, hc, H, 1, s());
+                } else {
+                    ds41_bf16_to_f32(sp.dev_h_bf16 + size_t(total - 1) * h_stride, pf.h, h_stride, s());
+                }
+                ds41_check(cudaMemcpyAsync(pf.pre, sp.dev_pre + size_t(total - 1) * size_t(hc),
+                                           size_t(hc) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
+                           "loading final super-window token pre scales from VRAM");
             } else {
-                ds41_check(cudaMemcpyAsync(pf.h, sp.h_host + size_t(total - 1) * h_stride, h_stride * sizeof(float),
-                                           cudaMemcpyHostToDevice, s()),
-                           "uploading final super-window token hidden state");
-            }
-            ds41_check(cudaMemcpyAsync(pf.pre, sp.pre_host + size_t(total - 1) * size_t(hc),
-                                       size_t(hc) * sizeof(float), cudaMemcpyHostToDevice, s()),
-                       "uploading final super-window token pre scales");
-            if (pending_ffn_post) {
-                ds41_check(cudaMemcpyAsync(pf.post, sp.post_host + size_t(total - 1) * size_t(hc),
+                if (sp.h_bf16) {
+                    ds41_check(cudaMemcpyAsync(sp.dev_h_in, sp.h_bf16_host + size_t(total - 1) * h_stride,
+                                               h_stride * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s()),
+                               "uploading final super-window token BF16 hidden state");
+                    ds41_bf16_to_f32(sp.dev_h_in, pf.h, h_stride, s());
+                } else {
+                    ds41_check(cudaMemcpyAsync(pf.h, sp.h_host + size_t(total - 1) * h_stride, h_stride * sizeof(float),
+                                               cudaMemcpyHostToDevice, s()),
+                               "uploading final super-window token hidden state");
+                }
+                ds41_check(cudaMemcpyAsync(pf.pre, sp.pre_host + size_t(total - 1) * size_t(hc),
                                            size_t(hc) * sizeof(float), cudaMemcpyHostToDevice, s()),
-                           "uploading final super-window token post scales");
-                ds41_check(cudaMemcpyAsync(pf.comb, sp.comb_host + size_t(total - 1) * comb_stride,
-                                           comb_stride * sizeof(float), cudaMemcpyHostToDevice, s()),
-                           "uploading final super-window token mHC comb");
-                hc_post_window(sp.whole_y + size_t(total - 1) * size_t(H), pf.h, pf.post, pf.comb, 1);
+                           "uploading final super-window token pre scales");
+                if (pending_ffn_post) {
+                    ds41_check(cudaMemcpyAsync(pf.post, sp.post_host + size_t(total - 1) * size_t(hc),
+                                               size_t(hc) * sizeof(float), cudaMemcpyHostToDevice, s()),
+                               "uploading final super-window token post scales");
+                    ds41_check(cudaMemcpyAsync(pf.comb, sp.comb_host + size_t(total - 1) * comb_stride,
+                                               comb_stride * sizeof(float), cudaMemcpyHostToDevice, s()),
+                               "uploading final super-window token mHC comb");
+                    hc_post_window(sp.whole_y + size_t(total - 1) * size_t(H), pf.h, pf.post, pf.comb, 1);
+                }
             }
             ds41_hc_pre(pf.h, pf.pre, x, hc, H, 1, s());
             const bool head_half = head.mat.fmt && 1 <= head.mat.fmt->max_matvec_cols() &&
