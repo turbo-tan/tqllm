@@ -18,14 +18,13 @@ Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, MTP drafting: sho
 code and **300 tok/s** on prose, and a **261K-token** prompt gets its first token in **48 s**
 ([method, every length, and Strata beside it](docs/BENCHMARKS.md)).
 
-**New in [3.3.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.3.0)** ([all changes](CHANGELOG.md)): DeepSeek-V4.1-Flash
-(1017 and 1214, GGUF and EXL3, vision, two GPUs; engine by @fdematos, [guide](docs/models/deepseek41.md)) runs on two
-RTX 3090s (GSQ-RCO-IQ1_M, 8,318-token prompt: 880 tok/s prefill, 36.2 tok/s decode); DFlash2 drafting is on by
-default for Qwen4-35B-A3B (`--drafter auto`: HumanEval+ coding 638 tok/s on one RTX 3090), sampled decode 243 tok/s on one RTX 3090 (was 181),
-Tesla V100 and RX 580 (128K context on Vulkan) fixes, and steadier memory planning (@jajmangold).
+**New in [3.4.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.4.0)** ([all changes](CHANGELOG.md)): NemoChonk Nano
+95B-A7B with MTP and Pixtral vision (engine by @fdematos) runs on one RTX 3090 at 77 tok/s; DeepSeek-V4.1-Flash is 12 %
+faster than 3.3 on two RTX 3090s with the new 4.4 GB DSpark drafter and no longer hangs on long two-GPU prompts;
+Flash-Next is back to full speed on 16 GB cards (reported by @Biblejustin); image cache keys use SHA-256.
 
 <p align="center">
-  <img src="https://tqllm.com/assets/tqllm-3.3.0.png" alt="tqLLM 3.3.0" width="860">
+  <img src="https://tqllm.com/assets/tqllm-3.4.0.png" alt="tqLLM 3.4.0" width="860">
 </p>
 
 ## Install and run

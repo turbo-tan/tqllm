@@ -3,6 +3,41 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## 3.4.0 (2026-12-18)
+
+### New
+- NemoChonk (Mistral NemoChonk Nano 95B-A7B): native engine with `--mtp` and Pixtral vision (#252, with the Q8_K
+  AVX2 CPU-lane kernels from #248 / #249). Nano only: the Flash 422B-A24B checkpoint has not been run yet.
+- DeepSeek-V4.1-Flash: whole-prompt super-window prefill, deficit HostTier, single-process `--split layer` and GPU
+  TQT2/TQT3 DSpark (#250); MMQ grouped expert prefill for IQ2_XS / Q2_K / Q3_K and a faster AVX2 CPU lane (#236, #247).
+  Engine work by @fdematos.
+- Vulkan Qwen4-35B-A3B: loads v2 files with split shared-input pairs and an IQ4_NL n-gram table (#254).
+- V100: the fast embedding path (tqSense embed modes) runs on sm_70 (#255).
+
+### Fixed
+- Flash-Next on 16 GB cards (#241, reported by Biblejustin on an RTX 5080):
+  - K/V placed by the memory plan instead of a 1 GB floor; long prompts back to 3.2.0 speed (#246).
+  - a new conversation drops the previous one's kept snapshot before the prefill plan (#251).
+  - a short request with no `max_tokens` no longer runs out of memory; a growing conversation with the prompt cache on
+    passes every step; start-up free memory back to the 3.2.0 level (#253). Small cards make no FP8 GEMM buffers by
+    default (`TQFN_PREFILL_MXFP8=1` opts in; about 10 % slower on a 92K cache-off prefill, #260).
+  - with the prompt cache on, a growing conversation no longer re-reads from 0 on every other turn, and the thinking
+    budget's second phase continues the first instead of re-reading prompt + thinking (#257). RTX 5060 Ti 16 GB,
+    Qwen4-35B-A3B UD-IQ4_XS, 1,024-token greedy story: 128.1 tok/s (3.3.0 head before the fix 113.9, 3.2.0 128.5).
+- DeepSeek-V4.1 two-GPU DSpark: all ranks agree on the super-window tail and sub-windows use the negotiated window
+  (could hang or overrun on long prompts); in-process transport shutdown takes each lock before notifying (#266, from
+  @fdematos's review). `test-ds41-cuda-parity` is bit-exact on sm_120 (#244); DSpark layout normalization is atomic and
+  unknown `dflash.*` keys warn (#245).
+- Vision: image cache entries are keyed by SHA-256 and compared in full, so a crafted image can no longer reuse another
+  request's image embeddings or K/V on a shared server (#268, fixes #264).
+- Qwen3.5 with a Q8_0 LM head (tied Q8_0 embeddings) works on the multi-token path (#240).
+- Build: `test-ds41-cuda-parity` links cuBLAS (#242). README: DeepSeek-V4.1-Flash model row (#243).
+
+### Known issues
+- Small cards: a resumed turn over kept K/V on host can prefill slower than with the cache off (#267).
+- Planned for 3.5: measured workspace headroom (#258), fp16 indexer keys (#259), FP8 prefill buffers sized by the plan
+  (#260), clean exit after a CUDA error (#261), DeepSeek multi-GPU follow-ups (#263), NemoChonk follow-ups (#265).
+
 ## 3.3.0 (2026-12-17)
 
 ### New
