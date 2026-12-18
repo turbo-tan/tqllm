@@ -543,6 +543,10 @@ public:
     void run(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells,
              const void * keys, const void * values, cudaStream_t stream, int host_cells = 0, int written_from = INT_MAX,
              const int * d_pos = nullptr, int d_pos_add = 1);
+    // the shared per-call rows back to max_rows when larger (a long prompt's prefill grew them): frees device memory for
+    // the expert bank refill; never inside graph capture. Returns the bytes freed: when not 0, captured graphs that read the
+    // old rows must be dropped (the caller bumps the K/V epoch)
+    static size_t shrink_shared(int max_rows);
     struct Stats { uint64_t host_rows = 0, cache_hits = 0; };  // rows of host cells copied, of those served by the cache
     Stats stats() const;
     const void * keys() const;

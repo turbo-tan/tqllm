@@ -145,6 +145,17 @@ struct QsaGather::Scratch {
     }
 };
 static QsaGather::Scratch & shared_gather_scratch() { static QsaGather::Scratch g; return g; }
+size_t QsaGather::shrink_shared(int max_rows) {
+    Scratch & g = shared_gather_scratch();
+    if (g.rows <= max_rows || !g.row_k_bytes) return 0;
+    const size_t freed = size_t(g.rows - max_rows) * (g.row_k_bytes + g.row_v_bytes + sizeof(int32_t) + (g.scan ? 0 : sizeof(int)));
+    ck(cudaDeviceSynchronize());  // every gather of the process reads these rows on its own stream
+    for (void * p : {g.k, g.v, static_cast<void *>(g.pos), static_cast<void *>(g.list)}) if (p) cudaFree(p);
+    for (void * p : g.retired) cudaFree(p);
+    g.retired.clear(); g.k = g.v = nullptr; g.pos = nullptr; g.list = nullptr; g.rows = 0;
+    g.need(g.cells, max_rows, g.row_k_bytes, g.row_v_bytes, nullptr);
+    return freed;
+}
 
 QsaGather::QsaGather(int max_cells, size_t row_k_bytes, size_t row_v_bytes, int cache_rows, int max_rows, bool shared)
     : row_k_bytes_(row_k_bytes), row_v_bytes_(row_v_bytes), cache_rows_(std::max(0, cache_rows)) {

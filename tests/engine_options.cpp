@@ -57,6 +57,9 @@ int main() {
     expect(d.exact, "--exact defaults to on");
     expect(parse({"--exact", "on"}).exact && !parse({"--exact", "off"}).exact, "--exact on|off");
     expect(throws({"--exact", "fast"}) && throws({"--mode", "exact"}) && throws({"--allow-inexact"}), "unknown values / old options rejected");
+    expect(d.draft_history == -1 && parse({"--draft-history", "on"}).draft_history == 1 &&
+           parse({"--draft-history", "off"}).draft_history == 0 && throws({"--draft-history", "auto"}),
+           "--draft-history on|off, -1 (follows --exact) when absent");
     expect(d.dense_bits == 8 && parse({"--exact", "off", "--dense-bits", "4"}).dense_bits == 4 &&
            parse({"--exact", "off", "--dense-bits", "6"}).dense_bits == 6 &&
            parse({"--dense-bits", "8"}).dense_bits == 8, "--dense-bits 8|6|4 (default 8)");

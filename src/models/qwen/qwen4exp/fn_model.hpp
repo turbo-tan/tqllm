@@ -125,18 +125,23 @@ struct DecodeModel {
         return freed;
     }
     // Before a long prefill writes and re-reads its context: every host page back on the device (with its data, for a
-    // reused prefix); returns the bytes moved. Pages that do not fit stay on the host (read over PCIe).
+    // reused prefix); returns the bytes moved. Pages that do not fit stay on the host (read over PCIe). Newest first, and
+    // the first page that stays ends the walk: the host pages left are the oldest, a prefix (kv_host_is_prefix).
     size_t kv_to_device() {
         size_t moved = 0;
+        auto back = [&](KvBuf & b, size_t written) {
+            for (size_t i = std::min(b.on_host.size(), (written + b.page - 1) / b.page); i-- > 0;) {
+                if (!b.on_host[i]) continue;
+                if (!(tqllm::device_free_bytes() > (size_t(3072) << 20) && b.move(i, false))) break;
+                moved += b.page;
+            }
+        };
         for (size_t l = 0; l <= att.size(); ++l)
             if (auto & a = l < att.size() ? att[l] : mtp_att; a.k && a.k->vmm) {
                 const size_t cap = size_t(kv_cap(a, cp.rt.kv_capacity));
                 const size_t k_row = cap ? a.k->bytes / cap : 0, v_row = cap ? a.v->bytes / cap : 0;
-                const size_t written_k = size_t(std::max(0, a.len)) * k_row, written_v = size_t(std::max(0, a.len)) * v_row;
-                for (size_t i = 0; i < a.k->on_host.size() && i * a.k->page < written_k; ++i)
-                    if (a.k->on_host[i] && tqllm::device_free_bytes() > (size_t(3072) << 20) && a.k->move(i, false)) moved += a.k->page;
-                for (size_t i = 0; i < a.v->on_host.size() && i * a.v->page < written_v; ++i)
-                    if (a.v->on_host[i] && tqllm::device_free_bytes() > (size_t(3072) << 20) && a.v->move(i, false)) moved += a.v->page;
+                back(*a.k, size_t(std::max(0, a.len)) * k_row);
+                back(*a.v, size_t(std::max(0, a.len)) * v_row);
             }
         return moved;
     }
@@ -150,6 +155,33 @@ struct DecodeModel {
             const int end = std::min(cap, pos_end);
             a.k->ensure_range_on_device(k_row, a.len, end, a.len);
             a.v->ensure_range_on_device(v_row, a.len, end, a.len);
+        }
+    }
+    // The share rt.kv_plan_rows gives (kv_init_device_rows) on the buffers already made (#241): a long prompt raises it
+    // for its prefill, its decode sets it back. Buffers made later take it in their constructor.
+    void apply_kv_plan_rows() {
+        const size_t keep = size_t(fn_kv_host_keep(cp));
+        for (size_t l = 0; l <= att.size(); ++l) {
+            auto & a = l < att.size() ? att[l] : mtp_att;
+            if (!a.k || !a.k->vmm) continue;
+            const int cap = kv_cap(a, cp.rt.kv_capacity);
+            if (cap <= 0) continue;
+            const size_t rows = kv_init_device_rows(cp, size_t(cap), keep), len = size_t(std::max(0, a.len));
+            const size_t k_row = a.k->bytes / size_t(cap), v_row = a.v->bytes / size_t(cap);
+            a.k->set_share(rows * k_row, len * k_row);
+            a.v->set_share(rows * v_row, len * v_row);
+        }
+    }
+    // What one more K/V row on the device costs across this sequence's VMM buffers (K and V of every attention layer and
+    // the MTP layer), and what their page rounding can add (one page each)
+    void kv_row_cost(size_t & row_bytes, size_t & round_bytes) const {
+        row_bytes = round_bytes = 0;
+        for (size_t l = 0; l <= att.size(); ++l) {
+            const auto & a = l < att.size() ? att[l] : mtp_att;
+            const int cap = kv_cap(a, cp.rt.kv_capacity);
+            if (!a.k || !a.v || !a.k->vmm || cap <= 0) continue;
+            row_bytes += a.k->bytes / size_t(cap) + a.v->bytes / size_t(cap);
+            round_bytes += a.k->page + a.v->page;
         }
     }
     // Every layer with a K/V page on the host gets its gather before the bank refill takes the free memory (decode reads

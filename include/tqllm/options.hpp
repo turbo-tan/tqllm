@@ -38,6 +38,9 @@ struct EngineOptions {
                                 // part of a new prompt past the shared prefix (on with --kv-compact)
     bool prompt_cache_set = false;  // --prompt-cache given: without it an engine may choose by memory fit (Flash-Next on unified
                                     // memory with --exact off, decode_rules.hpp prompt_cache_by_fit)
+    int draft_history = -1;  // --draft-history on|off: drafts may copy text from earlier requests (a repeated or similar
+                             // prompt decodes about 2x faster); -1: on with --exact off, off with --exact on, where the
+                             // same request then always gives the same text whatever ran before it
     bool turn_fast = false;  // --turn-chunks fast: chat prompts prefill in plain chunks (cut only at the kept message start),
                              // not restarted at every message start: as fast as one message, but a resumed turn can differ in its
                              // last bits from a cold read of the same prompt (exact, the default: the same bits)

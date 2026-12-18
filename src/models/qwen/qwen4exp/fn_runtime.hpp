@@ -198,6 +198,7 @@ struct FnConfig {
     int prompt_park = -1;       // --prompt-park N: kept states parked outside the slots (0: off; -1: 4 x slots), at most 4 GB
     int qsa_from = 0;           // --qsa-from N: sparse attention past N keys (0: model top_k 2048)
     uint32_t im_start = ~0u;    // the chat template's message-start token: with the prompt cache, chat prompts prefill in turn chunks
+    int draft_history = -1;     // --draft-history on|off (-1: on with --exact off); decode_rules.hpp keep_copy_history
     bool turn_fast = false;     // --turn-chunks fast: turn prompts in plain chunks, cut only at the kept message start (turn_fast_piece_end)
     std::string ablate;         // --ablate FILE: directional ablation directions and weights (TQAB, fn_ablate.hpp); empty: off
     std::string draft_model, draft_vocab;  // --model-draft / --draft-vocab CLI overrides when opening a GGUF directly
@@ -233,6 +234,9 @@ struct FnRuntime {
     // it for long contexts (dense attention over every position, see TQFN_SERVE_ENGINE)
     int kv_capacity = 2048;
     int kv_capacity_full = 0;  // the slot context's K/V capacity (kv_capacity follows each request)
+    // K/V rows per buffer the running prompt's plan keeps on the device (memory_plan.hpp kv_plan_device_rows; #241);
+    // 0: the decode share kv_device_rows. Set per multi-chunk prompt, back to 0 before its decode.
+    size_t kv_plan_rows = 0;
     const tqllm::KvFormat * kv_fmt = nullptr;  // null: TQFN_KV env / bf16
     int kv_host_mode = -1;     // -1: auto/env, 0: off, 1: on
     bool cpu_owned = false;    // the CPU expert pool computes the owned experts (decode_rules.hpp cpu_owned); set by the decode pool

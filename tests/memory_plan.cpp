@@ -9,6 +9,90 @@ static void check(bool ok, const std::string & what) { if (!ok) { std::printf("F
 static size_t mb(double x) { return size_t(x * double(kMiB)); }
 
 int main() {
+    // #241: a K/V page goes to the device while the buffer stays within the share the plan gave it, whatever the card has
+    // free; a smaller share moves pages one at a time (no cliff), and SIZE_MAX (no plan share) keeps every page there.
+    {
+        using tqllm::flashnext::kv_page_on_device;
+        const size_t pg = size_t(2) << 20, share = 50 * pg;
+        size_t dev = 0; int on = 0;
+        for (int i = 0; i < 64; ++i) if (kv_page_on_device(dev, pg, share)) { dev += pg; ++on; }
+        check(on == 50, "kv placement: exactly the plan's share of pages on the device (16 GB card, ~600 MB free)");
+        int prev = 64;
+        for (size_t sh = 64 * pg; sh + pg > pg; sh -= pg) {
+            size_t d = 0; int n = 0;
+            for (int i = 0; i < 64; ++i) if (kv_page_on_device(d, pg, sh)) { d += pg; ++n; }
+            check(prev - n <= 1, "kv placement: one page less share moves at most one page to the host (no cliff)");
+            prev = n;
+        }
+        size_t d = 0; int all = 0;
+        for (int i = 0; i < 64; ++i) if (kv_page_on_device(d, pg, SIZE_MAX)) { d += pg; ++all; }
+        check(all == 64, "kv placement: no plan share -> every page on the device");
+        check(!kv_page_on_device(0, pg, pg - 1), "kv placement: a share smaller than one page keeps nothing on the device");
+        check(kv_device_rows(16384) == 2 * 16384 + size_t(kPrefillChunkMax), "kv device rows: decode window + the largest prefill chunk");
+        check(kv_device_rows(16384, 1024) == 2 * 16384 + 1024, "kv device rows: a known chunk replaces the largest");
+        check(qsa_gather_rows(kQsaGatherDecodeQueries) == 16 * 2051, "gather rows: sized for a 16-query decode verify block, not a 64-query prefill slice");
+    }
+    // #241: a multi-chunk prompt's K/V rows on the device come from the plan's leftover room, not a fixed decode window.
+    // 16 GB 5060 Ti, 118947-token prompt + 256 reply in 28672-row chunks: the plan counts 2 x 16384 + 28672 rows; 11 K/V
+    // layers of 2048 bytes a position; the card keeps ~2 GB free through the prefill. 16feb53a3 kept the counted rows
+    // only (270 of 590 K pages on the host after chunk 0, every later chunk read old keys over PCIe: 54.9 s vs 3.2.0's 38 s).
+    {
+        const size_t want = 118947 + 256, counted = kv_device_rows(16384, 28672), row = 11 * size_t(2048), pg = size_t(2) << 20;
+        const size_t round = 2 * 11 * pg;
+        check(kv_plan_device_rows(want, counted, mb(2048), row, round) == want, "kv plan rows: the whole 119K request fits beside the plan -> all on the device");
+        check(kv_plan_device_rows(want, counted, 0, row, round) == counted, "kv plan rows: no room left -> the counted rows only (old K/V streams to the host)");
+        check(kv_plan_device_rows(want, counted, round, row, round) == counted, "kv plan rows: room below the page rounding adds no row");
+        const size_t part = kv_plan_device_rows(want, counted, mb(512), row, round);
+        check(part > counted && part < want && part == counted + (mb(512) - round) / row, "kv plan rows: part of the request fits -> the share grows by the room's rows, the rest streams");
+        check(kv_plan_device_rows(4096, counted, 0, row, round) == 4096, "kv plan rows: a request below the counted rows keeps all of them");
+        check(kv_plan_device_rows(want, counted, mb(2048), 0, round) == counted, "kv plan rows: no row size -> the counted rows");
+        // one row of room less moves at most one row to the host (no cliff), and more room never means fewer rows
+        size_t prev = kv_plan_device_rows(want, counted, mb(1024), row, round); bool smooth = true;
+        for (size_t s = mb(1024); s >= row; s -= row) {
+            const size_t r = kv_plan_device_rows(want, counted, s - row, row, round);
+            smooth = smooth && r <= prev && prev - r <= 1; prev = r;
+        }
+        check(smooth, "kv plan rows: one row of room less moves at most one row (no cliff)");
+        // the 1M context case: the request is far beyond the card, so the share is what the room holds and the rest streams
+        const size_t big = kv_plan_device_rows(1000000, counted, mb(2048), row, round);
+        check(big > counted && big < 1000000, "kv plan rows: a 1M request streams beyond the planned share");
+    }
+    // #241 review: host pages are a prefix of the written pages. A page model of KvBuf (1 = host): the constructor gives
+    // the share to the oldest pages, so a state import that copies past the share in at once had the newest rows on the
+    // host after device ones (host_rows() = 0); kv_fill_host_pages moves the share to the newest. Decode writing page by
+    // page past the share keeps the prefix only when each written page is promoted first (oldest device page to the host,
+    // ensure_range_on_device), which attention_core now does for decode blocks too.
+    {
+        const size_t pg = size_t(2) << 20, share = 8 * pg, pages = 32;
+        auto made = [&] { std::vector<uint8_t> h(pages, 1); size_t d = 0;
+                          for (auto & x : h) if (kv_page_on_device(d, pg, share)) { x = 0; d += pg; }
+                          return h; };
+        check(kv_host_is_prefix({1, 1, 0, 0}, 4) && kv_host_is_prefix({0, 0, 1, 1}, 2) && !kv_host_is_prefix({0, 1, 0}, 3) &&
+              !kv_host_is_prefix({0, 0, 1}, 3), "kv prefix: host pages must lead the written pages");
+        check(!kv_host_is_prefix(made(), 20), "kv prefix: the constructor's layout filled past the share breaks it (the import bug)");
+        for (size_t w : {size_t(4), size_t(8), size_t(9), size_t(20), pages}) {
+            auto h = made(); const size_t front = kv_fill_host_pages(w * pg, pg, share, 0);
+            size_t d = 0; for (auto x : h) if (!x) d += pg;
+            for (size_t i = 0; i < front; ++i) if (!h[i]) { h[i] = 1; d -= pg; }
+            for (size_t i = w; i-- > front;) if (h[i]) { if (!kv_page_on_device(d, pg, share)) break; h[i] = 0; d += pg; }
+            check(kv_host_is_prefix(h, w), "kv prefix: an import of " + std::to_string(w) + " pages keeps host pages first");
+            check(d <= share, "kv prefix: the import stays within the share");
+            check(w <= 8 || std::count(h.begin(), h.begin() + long(w), 0) == 8, "kv prefix: the share holds the newest written pages");
+        }
+        check(kv_fill_host_pages(20 * pg, pg, share, 15) == 15, "kv fill: kv_to_host's front wins when it is larger");
+        check(kv_fill_host_pages(4 * pg, pg, SIZE_MAX, 0) == 0, "kv fill: no share -> nothing to the host");
+        for (bool promote : {false, true}) {
+            auto h = made(); size_t d = share;
+            for (size_t w = 1; w <= pages; ++w) {  // page w - 1 is written now
+                if (promote && h[w - 1]) {
+                    if (!kv_page_on_device(d, pg, share)) { size_t old = 0; while (h[old]) ++old; h[old] = 1; d -= pg; }
+                    h[w - 1] = 0; d += pg;
+                }
+                if (!kv_host_is_prefix(h, w)) { check(!promote, "kv prefix: decode past the share with promotion keeps host pages first"); break; }
+            }
+            if (!promote) check(!kv_host_is_prefix(h, pages), "kv prefix: decode past the share without promotion breaks it (the decode bug)");
+        }
+    }
     // Flash-Next: 512 experts, top-10; one slot in every layer of the IQ3_S / tqLLM file is 94.8 MB
     MemShape fn; fn.attention_layers = 12; fn.kv_heads = 2; fn.head_dim = 256; fn.index_dim = 128; fn.experts = 512; fn.topk = 10;
     const size_t slot = mb(94.8);

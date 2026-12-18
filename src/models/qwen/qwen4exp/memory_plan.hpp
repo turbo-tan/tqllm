@@ -16,6 +16,59 @@ namespace tqllm::flashnext {
 
 constexpr size_t kMiB = size_t(1) << 20;
 
+// QSA host K/V gather (#241): rows per query (2048 picked cells + 4 sinks + the query's own - 1), and the queries one
+// decode step gathers at most (an MTP / DFlash2 verify block). The shared per-call rows are sized for decode; a long
+// prompt's prefill slices (qsa_host_gather_slice, up to 64 queries) grow them while the expert banks are lent, and they
+// shrink back to this before the banks refill: kept at the prefill size they held 780 MB of a 16 GB card's banks, and a
+// 119K prompt after a 45K one was refused ("12115 MB needed, 11731 MB free after releasing 40 banks").
+constexpr int kQsaGatherRowsPerQuery = 2048 + 4 - 1;
+constexpr int kQsaGatherDecodeQueries = 16;
+inline int qsa_gather_rows(int queries) { return queries * kQsaGatherRowsPerQuery; }
+// The largest prefill chunk (tokens); fn_engine_prefill.cpp plans chunks up to it.
+constexpr int kPrefillChunkMax = 32768;
+// Rows of one attention K/V buffer the plan keeps on the device when old K/V moves to host memory: the decode window
+// (2 x kv_host_keep, what context_keep counts as device state) plus the prefill chunk being written. A buffer is made
+// before the chunk is known, so it takes the largest one; this is its device share (kv_page_on_device).
+inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { return 2 * kv_keep + size_t(chunk); }
+// The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the rows its buffers already hold on the
+// device (`counted`: the decode share kv_device_rows), plus as many more of the request's `want` rows (prompt + reply,
+// within the sequence's capacity) as the leftover room holds (`spare`: what is free once the first chunk has every
+// buffer of the plan at its peak - banks left, arena, chunk buffers, staging - less the kernels' own scratch, the sized
+// plan's workspace).
+// `row_bytes`: one position of every K/V buffer of the sequence; `round_bytes`: what their page rounding can add. The
+// whole request fitting keeps all of it on the device (no K/V read over PCIe during the prefill); otherwise the oldest
+// rows stream to host memory past the share. Each row_bytes of spare is one more row: no cliff.
+inline size_t kv_plan_device_rows(size_t want, size_t counted, size_t spare, size_t row_bytes, size_t round_bytes) {
+    if (want <= counted || !row_bytes) return std::min(want, counted);
+    const size_t room = spare > round_bytes ? spare - round_bytes : 0;
+    return counted + std::min(want - counted, room / row_bytes);
+}
+// Where the next page of an attention K/V buffer goes (#241): on the device while the buffer's device pages stay within
+// the share the memory plan gave it (the decode tail its keep was sized for), else pinned host memory. No free-memory
+// floor: the plan already kept the share free beside the banks, and a page the device cannot map falls back to the host
+// one page at a time. A fixed 1 GB floor put every K/V page in host memory on a 16 GB card (about 600 MB free after
+// the banks; decode 248 -> 35 tok/s), and a smaller share now moves pages one by one, never the whole buffer.
+inline bool kv_page_on_device(size_t device_bytes, size_t page, size_t share) {
+    return page <= share && device_bytes <= share - page;
+}
+// Invariant of a K/V buffer's pages (#241 review): among the written pages, the host ones form a prefix (kv_to_host moves
+// the oldest; host_rows() counts the leading host pages and QsaGather caches only rows below it). A host page after a
+// device page is read in place over PCIe, uncached, and keeps the decode step off its CUDA graph.
+inline bool kv_host_is_prefix(const std::vector<uint8_t> & on_host, size_t written_pages) {
+    const size_t w = std::min(written_pages, on_host.size());
+    size_t i = 0;
+    while (i < w && on_host[i]) ++i;
+    for (; i < w; ++i) if (on_host[i]) return false;
+    return true;
+}
+// Leading pages a fresh buffer puts on the host before `written` bytes are copied in at once (conversation state import):
+// kv_to_host's front for that length (`front`), and at least the written pages the device share cannot hold, so the share
+// takes the newest rows and the host pages stay a prefix of the written ones.
+inline size_t kv_fill_host_pages(size_t written, size_t page, size_t share, size_t front) {
+    if (!page) return 0;
+    const size_t w = (written + page - 1) / page, s = share / page;
+    return std::min(w, std::max(front, w > s ? w - s : 0));
+}
 struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
     int kv_heads = 0, head_dim = 0, index_dim = 0;

@@ -5,7 +5,10 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <algorithm>
+#include <cstring>
 #include <map>
+#include <mutex>
 #include <optional>
 #include "decode_rules.hpp"
 #include "prefill_observer_cuda.hpp"
@@ -20,8 +23,17 @@ void FlashNextEngine::ledger(const char * at) const {
     const double M = 1048576.0, trunk = f_.cache->stats().device_bytes / M, mtp = (f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0) / M,
                  stage = 2.0 * DecodeModel::stage().half_bytes / M, arena = f_.arena.size / M, gdn = tqllm_cuda::fn_gdn_workspace_bytes() / M,
                  inuse = (tot - fr) / M, other = inuse - res / M - trunk - mtp - stage - arena - gdn;
+    size_t kv = 0; for (const auto & sl : slots_) if (sl.model_) kv += sl.model_->kv_device_bytes();
+    // other, split: the slots' attention K/V on the device, and every tracked device allocation (K/V pages included)
     std::fprintf(stderr, "LEDGER %s: in use %.0f = pool %.0f (used %.0f) + trunk banks %.0f + MTP banks %.0f + staging %.0f + arena %.0f + "
-                 "GDN ws %.0f + other %.0f | free %.0f\n", at, inuse, res / M, used / M, trunk, mtp, stage, arena, gdn, other, fr / M);
+                 "GDN ws %.0f + other %.0f (K/V %.0f, tracked %.0f) | free %.0f\n", at, inuse, res / M, used / M, trunk, mtp, stage, arena,
+                 gdn, other, kv / M, tqllm_cuda::dev_bytes_counter().load() / M, fr / M);
+    if (std::strncmp(at, "request start", 13) == 0) {  // the largest tracked allocations: what a request start still holds
+        std::vector<size_t> sz; { std::lock_guard<std::mutex> lock(tqllm_cuda::dev_mutex()); for (const auto & e : tqllm_cuda::dev_sizes()) sz.push_back(e.second); }
+        std::sort(sz.rbegin(), sz.rend()); std::string top;
+        for (size_t i = 0; i < std::min<size_t>(sz.size(), 12); ++i) top += " " + std::to_string(sz[i] >> 20);
+        std::fprintf(stderr, "LEDGER tracked: %zu allocations, largest (MB):%s\n", sz.size(), top.c_str());
+    }
 }
 
 void FlashNextEngine::refill_borrowed(bool before_catchup) {
@@ -601,6 +613,16 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // reads host K/V now, and kv_to_host makes them again before a refill)
         ck(cudaDeviceSynchronize());
         for (auto & g : host_gathers()) g.reset();
+        // and the rows they shared: kept past the last gather they held a 16 GB card's 262 MB the fixed plan room counts
+        // as free (#241: a 118.9K prompt after a 44.8K one, 12115 MB needed, 11923 MB free); a prefill slice regrows them
+        if (const size_t fr = f_.cp->shrink_fp8_x()) {  // grown by the last request's long steps (spec_begin)
+            ++f_.cp->rt.kv_epoch;
+            if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: FP8 activation rows released: %.0f MB\n", fr / 1048576.0);
+        }
+        if (const size_t fr = tqllm_cuda::QsaGather::shrink_shared(0)) {
+            ++f_.cp->rt.kv_epoch;
+            if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: host K/V gather rows released: %.0f MB\n", fr / 1048576.0);
+        }
         if (f_.tier && f_.tier->chunks()) {  // a long prompt's host buffers take the elastic chunks' RAM; decode gives it back
             const uint64_t prompt_host = tqllm::flashnext::prompt_host_bytes(uint64_t(prompt.size() + count), f_.tier_rows_per_token,
                                                                             f_.tier_kv_per_token, kv_host ? kv_keep : 0);
@@ -757,7 +779,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // kernels (nsys 10-19: 25K in 2 x 16K 90.7 % busy, in one chunk 86.3 % and 0.8 s slower). A prompt shorter than the
     // engine chunk gets its own length: the same experts stream either way, but the activation and staging buffers of a
     // 16K chunk cost 6.5 GB there, and giving up banks for them only adds the refill (11-11: 1.2K prompt 2.38 -> 2.16 s).
-    constexpr int kMaxChunk = 32768;
+    constexpr int kMaxChunk = tqllm::flashnext::kPrefillChunkMax;
     // a DFlash2 drafter captures every chunk row's features (5 x hidden BF16 each): the chunk is capped at its buffer
     const int chunk_cap = f_.dfl_feat ? int(f_.dfl_feat_rows) : kMaxChunk;
     int chunk = 0, block = 0; size_t arena_req = f_.arena_prefill; size_t heads_parked = 0;  // the arena a chunk needs: the start-up size, or less once the chunk has halved
@@ -833,7 +855,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             : chunk;
         t.chunk = arena_chunk; t.sub = std::min(f_.cp->run.tune.sub, block);
         const bool uses_qsa = P0 + plan_T > sparse_from_plan;
-        const size_t kv_dev_rows = kv_host ? (2 * kv_keep + size_t(std::max(chunk, 16384))) : 0;
+        const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
         const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
         const size_t gather_bytes = (kv_host && uses_qsa && size_t(plan_cap) > 2 * kv_keep && !gather_ready) ? (size_t(320) << 20) : 0;
         t.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim,
@@ -858,6 +880,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         turn_lm = turn && (turn_fast ? turn_fast_has_long(P0, P, snap) : turn_has_long(starts, P0, P));
         snap_at_start = live && !snap;
         if (snap_at_start) take_snapshot(S());  // a short next message: the same prompt again restores here
+        f_.cp->rt.kv_plan_rows = 0;  // the decode share until this request's plan says more (reserve_banks)
         stamp("model ready");
         // Short turns plan their own rows. Other split prompts may size chunks for the two-rank pipeline.
         const int sc_max_chunk = tqllm::flashnext::small_card_max_chunk(f_.slots >= c.experts, f_.chunk, kMaxChunk);
@@ -1074,7 +1097,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                              size_t(64) << 20, qsa_active, score_elem ? score_elem : 4);
                 tn.arena_bytes = score_elem == 0 ? tqllm::prefill_arena_req(f_.arena_prefill, std::max(256, n), 0, checkpoint.attention_heads,
                                                                             size_t(64) << 20, false) : areq;
-                const size_t kv_dev_rows = kv_host ? (2 * kv_keep + size_t(std::max(chunk, 16384))) : 0;
+                const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
                 const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
                 const size_t gather_bytes = (kv_host && qsa_active && size_t(plan_cap) > 2 * kv_keep && !gather_ready) ? (size_t(320) << 20) : 0;
                 tn.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,
@@ -1527,11 +1550,34 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (req_log) std::fprintf(stderr, "tqllm: req chunk [%d, %d)\n", b, e);
         stamp("step returned");
         after_chunk(b, e, rows.get(), tl);
-        if (host_res && kv_host && e > int(2 * kv_keep) && e < P) {
+        // #241: the K/V rows this prompt keeps on the device, set once its first chunk has run: every chunk buffer is at
+        // its peak (the pool keeps its high-water blocks) and the K/V buffers hold the decode share, so the free memory
+        // beyond the kernels' own scratch (the sized plan's workspace, select_prefill_reserve_bytes: the chunk choice's
+        // 2 GB admission term left 1.5 GB of it unused here) is the room more rows can take, up to the whole request. The plan's chunk terms (and so the chunk, the block and the text) are left as chosen; the plan counts
+        // about 2.5 GB more than a 119K prompt's chunk allocates on a 16 GB card, which kept 54K of its rows on the host.
+        if (host_res && kv_host && b == b0 && e < P && slots_.size() == 1) {
+            size_t row_bytes = 0, round_bytes = 0;
+            S().model_->kv_row_cost(row_bytes, round_bytes);
+            const size_t cap = size_t(std::max(0, S().model_->kv_capacity)), fr = free_now();
+            const size_t have = kv_init_device_rows(*f_.cp, cap, kv_keep), want = std::min(cap, size_t(P) + size_t(count));
+            const size_t headroom = tqllm::flashnext::select_prefill_reserve_bytes(
+                f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, P0 + T > sparse_from_plan, tqllm::has_mma_m16n8());
+            const size_t spare = fr > headroom ? fr - headroom : 0;
+            f_.cp->rt.kv_plan_rows = tqllm::flashnext::kv_plan_device_rows(want, have, spare, row_bytes, round_bytes);
+            S().model_->apply_kv_plan_rows();
+            if (tqllm::debug_on("mem") || tqllm::debug_on("fn_prefill_log"))
+                std::fprintf(stderr, "tqllm: K/V plan: %zu of %zu request rows on the device (had %zu; %.0f MB free, %.0f MB kernel headroom, %zu bytes a row)\n",
+                             kv_init_device_rows(*f_.cp, cap, kv_keep), want, have, fr / 1048576.0, headroom / 1048576.0, row_bytes);
+        }
+        // the old K/V streams to host memory only once the next chunk's rows pass the share the plan gave this request
+        // (kv_plan_rows): a request the device holds keeps every row there and reads none over PCIe (#241, 54.9 -> 44 s
+        // at 119K on a 16 GB card with only this move skipped)
+        const int next_end = e < P ? chunk_end(e, step_rows) : P;
+        if (host_res && kv_host && e > int(2 * kv_keep) && e < P &&
+            size_t(next_end) > kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep)) {
             const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
                 [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
             if (S().model_->kv_to_host(SIZE_MAX, false) && !had_any_host) ++f_.cp->rt.kv_epoch;
-            const int next_end = chunk_end(e, step_rows);
             S().model_->ensure_kv_tail_on_device(std::min(S().model_->kv_capacity, next_end + 4096));
         }
     }
@@ -1576,6 +1622,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     S().model_->prompt_emb.clear(); S().model_->keep_embeddings = false;
     arena_resize(f_.arena_decode);
     f_.arena.high = 0;  // decode high-water from here (LEDGER decode of: arena high)
+    // the prompt's K/V share ends with its prefill: decode keeps the decode share (its unwritten pages go back now, the
+    // written ones with kv_to_host below), so the bank refill gets the memory the prefill's K/V held
+    if (f_.cp->rt.kv_plan_rows) { f_.cp->rt.kv_plan_rows = 0; if (S().model_) S().model_->apply_kv_plan_rows(); }
     if (P >= 256 && !tail_refilled) {  // long prompt: the old K/V rows to host memory, the refill below takes the freed device memory
         using kclk = std::chrono::steady_clock; const auto k0 = kclk::now();
         const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
@@ -1591,6 +1640,15 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (slots_.size() == 1) f_.cache->regrow(rk);
         }
         if (kv_host && S().model_) S().model_->ensure_kv_tail_on_device(S().model_->kv_capacity);
+    }
+    // a long prompt's prefill slices grew the shared gather rows: back to the decode size before the refill takes the memory
+    if (const size_t fr = tqllm_cuda::QsaGather::shrink_shared(tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries))) {
+        ++f_.cp->rt.kv_epoch;
+        if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: host K/V gather rows back to the decode size: %.0f MB freed\n", fr / 1048576.0);
+    }
+    if (const size_t fr = f_.cp->shrink_fp8_x()) {  // and the FP8 activation rows the prompt's projections grew
+        ++f_.cp->rt.kv_epoch;
+        if (tqllm::debug_on("mem")) std::fprintf(stderr, "tqllm: FP8 activation rows back to the start size: %.0f MB freed\n", fr / 1048576.0);
     }
     if (S().model_) S().model_->make_host_kv_gathers();  // decode's host K/V gathers, before the refill below takes the memory
     stamp("before the bank refill"); if (tqllm::debug_on("mem")) ledger("before the bank refill");

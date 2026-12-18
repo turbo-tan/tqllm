@@ -322,12 +322,13 @@ inline void make_host_gather(const Checkpoint & checkpoint, int layer) {
     const size_t v_row = kvf.value_bytes(1, checkpoint.attention_kvheads, checkpoint.attention_dim);
     // a gather is a speed path only: made while it leaves 1 GB free (its row cache plus, the first time, the shared
     // per-call rows), else attention reads in place - the gathers that fit took the last 17 MB on a 16 GB card (3.3 gate)
-    const size_t rows_bytes = (k_row + v_row) * (size_t(16384) + size_t(64) * (2048 + 4 - 1));
+    const size_t rows_bytes = (k_row + v_row) * (size_t(16384) + size_t(tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries)));
     if (tqllm::device_free_bytes() < rows_bytes + (size_t(1) << 30)) { oom[size_t(layer)] = checkpoint.rt.bank_epoch; return; }
     PersistentAlloc keep;
     try {
         gather = std::make_unique<tqllm_cuda::QsaGather>(std::max(checkpoint.rt.kv_capacity, checkpoint.rt.kv_capacity_full) + 8, k_row, v_row, 16384,
-                                                         64 * (2048 + 4 - 1), layer < checkpoint.trunk_state_slots());  // the MTP layer's keeps its own
+                                                         tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries),
+                                                         layer < checkpoint.trunk_state_slots());  // the MTP layer's keeps its own
     } catch (const std::runtime_error & e) {
         if (!std::strstr(e.what(), "out of memory")) throw;
         (void)cudaGetLastError();
@@ -338,6 +339,17 @@ inline void make_host_gather(const Checkpoint & checkpoint, int layer) {
 // pre: q (with gate), k, v of this sequence's rows projected for a whole batch; raw_out: write the attention output
 // there and stop before the gate and the output projection (both row-wise, done for the batch)
 struct AttnPre { const float * qg, * k, * v; };
+// Decode rows [pos, end) about to be written past the device tail (past the plan share, or into pages grow_kept appended
+// on the host): their pages to the device first, the oldest device page to the host, so a write never lands on a host page
+// after a device one (kv_host_is_prefix). Outside graph capture only: a captured step's tail is on the device (fn_step).
+inline void kv_decode_tail_to_device(AttentionState & a, size_t k_rb, size_t v_rb, int pos, int end) {
+    if (!a.k || !a.k->vmm || (a.k->range_on_device(k_rb, pos, end) && a.v->range_on_device(v_rb, pos, end))) return;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(cudaStreamPerThread, &cs);
+    if (cs != cudaStreamCaptureStatusNone) return;
+    a.k->ensure_range_on_device(k_rb, pos, end, a.len);
+    a.v->ensure_range_on_device(v_rb, pos, end, a.len);
+}
 inline void attention_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
                            int layer, const Fixtures * fixtures, AttentionState * carry, const AttnPre * pre = nullptr, float * raw_out = nullptr,
                            const __half * input_h = nullptr, const __nv_bfloat16 * input_b = nullptr,
@@ -415,7 +427,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                          const bool allow_vmm = kv_host_enabled(&checkpoint) &&
                                                 tqllm::flashnext::kv_vmm_pages(tqllm::has_mma_m16n8(), max_rows, kv_keep, world,
                                                                                checkpoint.run.parallel && checkpoint.run.prompt_cache);
-                         const size_t init_dev_rows = allow_vmm ? std::min<size_t>(size_t(cap), 2 * kv_keep + 32768) : size_t(cap);
+                         const size_t init_dev_rows = allow_vmm ? kv_init_device_rows(checkpoint, size_t(cap), kv_keep) : size_t(cap);
                          carry->k = std::make_unique<KvBuf>(size_t(cap) * k_row_bytes, most_k, allow_vmm, init_dev_rows * k_row_bytes);
                          carry->v = std::make_unique<KvBuf>(size_t(cap) * v_row_bytes, most_v, allow_vmm, init_dev_rows * v_row_bytes); }
         if (quant_kv) {
@@ -440,6 +452,8 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     if (carry && carry->k->vmm && n >= 64 && !d_par && !d_pos) {
         carry->k->ensure_range_on_device(k_row_bytes, pos, tail_end, carry->len);
         carry->v->ensure_range_on_device(v_row_bytes, pos, tail_end, carry->len);
+    } else if (carry) {
+        kv_decode_tail_to_device(*carry, k_row_bytes, v_row_bytes, pos, tail_end);
     }
     const bool tail_dev = carry && carry->k->range_on_device(k_row_bytes, pos, tail_end) &&
                           carry->v->range_on_device(v_row_bytes, pos, tail_end);
@@ -714,9 +728,19 @@ inline bool attention_multi(const Checkpoint & checkpoint, const float * input_p
         AttentionState & carry = *segs[i].carry;
         if (!carry.k) {
             const int cap = kv_cap(carry, checkpoint.rt.kv_capacity);
-            PersistentAlloc keep; const size_t most = size_t(std::max(cap, checkpoint.rt.kv_capacity_full)) * row * sizeof(__nv_bfloat16);
-            carry.k = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most); carry.v = std::make_unique<KvBuf>(size_t(cap) * row * sizeof(__nv_bfloat16), most);
+            // attention_core's placement: VMM where kv_vmm_pages wants it, a device share of kv_device_rows
+            PersistentAlloc keep; const size_t rb = row * sizeof(__nv_bfloat16);
+            const size_t max_rows = std::max(size_t(cap), size_t(checkpoint.rt.kv_capacity_full));
+            const size_t kv_keep = size_t(fn_kv_host_keep(checkpoint));
+            const int world = checkpoint.run.split && !checkpoint.run.small_card ? int(checkpoint.run.ranges.size()) : 1;
+            const bool allow_vmm = kv_host_enabled(&checkpoint) &&
+                                   tqllm::flashnext::kv_vmm_pages(tqllm::has_mma_m16n8(), max_rows, kv_keep, world,
+                                                                  checkpoint.run.parallel && checkpoint.run.prompt_cache);
+            const size_t dev_rows = allow_vmm ? kv_init_device_rows(checkpoint, size_t(cap), kv_keep) : size_t(cap);
+            carry.k = std::make_unique<KvBuf>(size_t(cap) * rb, max_rows * rb, allow_vmm, dev_rows * rb);
+            carry.v = std::make_unique<KvBuf>(size_t(cap) * rb, max_rows * rb, allow_vmm, dev_rows * rb);
         }
+        kv_decode_tail_to_device(carry, row * sizeof(__nv_bfloat16), row * sizeof(__nv_bfloat16), carry.len, carry.len + segs[i].n);
         seqs.off[i] = segs[i].off; seqs.n[i] = segs[i].n; seqs.pos[i] = carry.len; seqs.k[i] = carry.k->p; seqs.v[i] = carry.v->p;
     }
     Device<float> q(size_t(n) * heads * dim), kn(size_t(n) * row);

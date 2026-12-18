@@ -360,16 +360,26 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
         ck(cudaMemcpyAsync(dst->p, part.data.get(), part.bytes, cudaMemcpyHostToDevice, st));
         if (live) *live = std::make_unique<Device<float>>(part.bytes / sizeof(float));  // the sequence's own buffer: restore_snapshot copies into it
     };
-    const bool allow_vmm = kv_host_enabled(&cp);
+    // the same placement as a sequence's own buffers (attention_core, mtp_kv_prefill): VMM only where kv_vmm_pages wants
+    // it, a device share of kv_device_rows, and the kept rows laid out as kv_to_host leaves them (oldest on the host)
+    const size_t kv_keep = size_t(fn_kv_host_keep(cp));
+    const int world = cp.run.split && !cp.run.small_card ? int(cp.run.ranges.size()) : 1;
     auto att = [&](AttentionState & a, size_t k, bool is_mtp) {
         const size_t rk = is_mtp ? row_bf16 : row_k_in, rv = is_mtp ? row_bf16 : row_v_in;
         const int capn = kv_cap(a, cp.rt.kv_capacity);
         if (capn < p) throw std::runtime_error("conversation state import: the attention capacity is below the kept position");
         if (b.parts[k].bytes) {
-            const size_t most_k = size_t(std::max(capn, cp.rt.kv_capacity_full)) * rk;
-            const size_t most_v = size_t(std::max(capn, cp.rt.kv_capacity_full)) * rv;
-            a.k = std::make_unique<KvBuf>(size_t(capn) * rk, most_k, allow_vmm);
-            a.v = std::make_unique<KvBuf>(size_t(capn) * rv, most_v, allow_vmm);
+            const size_t max_rows = std::max(size_t(capn), size_t(cp.rt.kv_capacity_full));
+            const bool allow_vmm = kv_host_enabled(&cp) &&
+                                   tqllm::flashnext::kv_vmm_pages(tqllm::has_mma_m16n8(), max_rows, kv_keep, world,
+                                                                  cp.run.parallel && cp.run.prompt_cache);
+            const size_t dev_rows = allow_vmm ? kv_init_device_rows(cp, size_t(capn), kv_keep) : size_t(capn);
+            a.k = std::make_unique<KvBuf>(size_t(capn) * rk, max_rows * rk, allow_vmm, dev_rows * rk);
+            a.v = std::make_unique<KvBuf>(size_t(capn) * rv, max_rows * rv, allow_vmm, dev_rows * rv);
+            const bool moves = tqllm::flashnext::kv_host_moves(size_t(p), kv_keep, world);
+            const size_t kept = tqllm::flashnext::kv_host_keep(kv_keep, world);
+            for (auto [buf, row] : {std::pair<KvBuf *, size_t>{a.k.get(), rk}, {a.v.get(), rv}})
+                buf->place_for_fill(size_t(p) * row, moves ? tqllm::flashnext::kv_host_front(size_t(p), kept, buf->page_rows(row)) : 0);
             ck(cudaMemcpyAsync(a.k->p, b.parts[k].data.get(), b.parts[k].bytes, cudaMemcpyHostToDevice, st));
             ck(cudaMemcpyAsync(a.v->p, b.parts[k + 1].data.get(), b.parts[k + 1].bytes, cudaMemcpyHostToDevice, st));
             a.len = p;

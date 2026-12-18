@@ -1572,6 +1572,8 @@ int main() {
                   "a VMM K/V buffer reads QSA picks per query (in place and gathered give the same bits)");
             check(!keep_copy_history(true) && keep_copy_history(false),
                   "--exact on: no copy drafts from earlier requests (the same request gives the same text whatever ran before)");
+            check(keep_copy_history(true, 1) && !keep_copy_history(false, 0),
+                  "--draft-history on|off overrides the --exact default (#241: repeated prompts 128 -> 247 tok/s)");
             check(prefill_gathers(true) && !prefill_gathers(false),
                   "a prompt slice gathers only when a cell it can reach is in host memory (else in place, independent of the slice)");
         }
