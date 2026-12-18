@@ -192,6 +192,15 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
     CHECK(plan_fl.scratch_per_rank_bytes > 0);
     CHECK(plan_fl.head_bytes > g_fl.tensors.at("output.weight").bytes);  // Q8_0 -> I8H 36/34 expansion accounted for
     CHECK(plan_fl.non_expert_bytes > 0 && plan_fl.routed_expert_bytes > 0);
+    // Super-window planner unit checks (pure CPU; Flash 422B dimensions: H=5632, S=3, L=1536, K=10, chunk=512)
+    CHECK(nemochonk_choose_super_window(512, 512, 16384, 5632, 3, 1536, 10, uint64_t(1) << 30, uint64_t(16) << 30, 512) == 0);
+    CHECK(nemochonk_choose_super_window(1023, 512, 16384, 5632, 3, 1536, 10, uint64_t(1) << 30, uint64_t(16) << 30, 512) == 0);
+    CHECK(nemochonk_choose_super_window(16384, 512, 16384, 5632, 3, 1536, 10, uint64_t(768) << 20, uint64_t(6) << 30, 512) == 16384);
+    const int stepped = nemochonk_choose_super_window(16384, 512, 16384, 5632, 3, 1536, 10, uint64_t(360) << 20, uint64_t(6) << 30, 512);
+    CHECK(stepped >= 1024 && stepped < 16384 && (stepped % 512) == 0);
+    // Verify step-down from w in (2*chunk, 4*chunk) does not skip 2*chunk
+    const uint64_t fit_2c = (uint64_t(256) << 20) + nemochonk_super_prefill_dev_bytes(1024, 1536, 10, 5120, 512, 512);
+    CHECK(nemochonk_choose_super_window(1536, 512, 16384, 5632, 3, 1536, 10, fit_2c, uint64_t(6) << 30, 512) == 1024);
     NemoChonkCpuRef ref_fl(g_fl, cfg_fl);
     const auto logits_fl = ref_fl.forward_sequence(ids);
     CHECK(logits_fl.size() == ids.size() * size_t(V));
@@ -235,6 +244,48 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
     CHECK(m_mtp.generate_spec(u_ids, 1, 2, nullptr) == m_base.generate_spec(u_ids, 1, -1, nullptr));
     std::fprintf(stderr, "nemochonk-parity [flash-q8-4d-postattn-mtp] MTP: EXACT (drafted=%llu accepted=%llu)\n",
                  (unsigned long long)st_fl[1], (unsigned long long)st_fl[2]);
+
+    // Live layer-outer super-window prefill parity: partial-bank (3/6 slots -> super-window W=2100 > 2*chunk=2048)
+    // vs full-bank (6/6 slots -> chunked prefill), including MTP KV-only fast path across 3 sub-chunks.
+    {
+        const uint32_t sw_len = 2100;
+        const uint32_t sw_ctx = 2200;
+        std::vector<uint32_t> long_ids(sw_len);
+        for (uint32_t i = 0; i < sw_len; ++i) long_ids[i] = uint32_t(3 + (i % 50));
+
+        const size_t one_slot_b = (g_fl.tensors.at("blk.2.ffn_up_exps.weight").bytes +
+                                   g_fl.tensors.at("blk.2.ffn_down_exps.weight").bytes) / size_t(E);
+        const size_t n_moe_tot = size_t(cfg_fl.n_moe_layers() + (cfg_fl.has_mtp ? 1 : 0));
+        const size_t partial_budget = n_moe_tot * one_slot_b * 3u;  // 3/6 slots -> forces super-window
+        const size_t full_budget = size_t(16) << 20;                // 6/6 slots -> chunked full-bank
+
+        auto eng_full = make_nemochonk_engine(g_fl, cfg_fl, sw_ctx, {0, uint32_t(cfg_fl.n_layer)}, {},
+                                              full_budget, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+        auto eng_super = make_nemochonk_engine(g_fl, cfg_fl, sw_ctx, {0, uint32_t(cfg_fl.n_layer)}, {},
+                                               partial_budget, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+        eng_full->set_ignore_eos(true);
+        eng_super->set_ignore_eos(true);
+        eng_full->spec_begin(long_ids, 6, 2);
+        std::vector<float> l_full, l_super;
+        CHECK(eng_full->first_logits(l_full));
+        while (eng_full->spec_advance()) {}
+        uint64_t st_full[5] = {};
+        const auto out_full = eng_full->spec_finish(st_full);
+
+        eng_super->spec_begin(long_ids, 6, 2);
+        CHECK(eng_super->first_logits(l_super));
+        while (eng_super->spec_advance()) {}
+        uint64_t st_sw[5] = {};
+        const auto out_super = eng_super->spec_finish(st_sw);
+        const double d_sw = max_abs_diff(l_full, l_super);
+        const double c_sw = cosine_sim(l_full, l_super);
+        std::fprintf(stderr, "nemochonk-parity [flash-super-window 2100t + MTP KV-only]: max_abs=%.6f cos=%.7f drafted=%llu/%llu acc=%llu/%llu\n",
+                     d_sw, c_sw, (unsigned long long)st_sw[1], (unsigned long long)st_full[1],
+                     (unsigned long long)st_sw[2], (unsigned long long)st_full[2]);
+        CHECK(st_sw[1] > 0 && st_sw[1] == st_full[1] && st_sw[2] == st_full[2]);
+        CHECK(d_sw < 0.05 && c_sw > 0.9999);
+        CHECK(out_super == out_full);
+    }
 #endif
 }
 

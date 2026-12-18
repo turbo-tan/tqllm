@@ -288,7 +288,8 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
     first_logits_ready = false;
     active_images = std::move(staged_images);
     try {
-        for (size_t i = 0; i < ids.size(); i += size_t(chunk)) {
+        const bool allow_super = prompt_wants_super_window(int(ids.size()));
+        for (size_t i = 0; i < ids.size();) {
             if (!tp && prefill_cancelled()) {
                 active_images.clear();
                 mm_img_host.clear();
@@ -296,11 +297,22 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
                 valid = false;
                 throw PrefillCancelled();
             }
-            const int n = int(std::min<size_t>(size_t(chunk), ids.size() - i));
-            (void)forward(ids.data() + i, int(pos + i), n, /*sample=*/false, nullptr, /*is_prefill=*/true,
-                          /*need_logits_on_rank0=*/false, /*client=*/false);
+            const int rem = int(ids.size() - i);
+            const int super_w = allow_super ? choose_super_window(rem) : 0;
+            int step_n = 0;
+            if (super_w >= 2 * chunk) {
+                (void)prefill_super_window(ids.data() + i, int(pos + i), super_w, /*do_sample=*/false,
+                                           /*need_logits_on_rank0=*/false, /*client=*/false, /*ingest_mtp=*/false,
+                                           uint32_t(pos + ids.size()), pos);
+                step_n = super_w;
+            } else {
+                step_n = std::min(chunk, rem);
+                (void)forward(ids.data() + i, int(pos + i), step_n, /*sample=*/false, nullptr, /*is_prefill=*/true,
+                              /*need_logits_on_rank0=*/false, /*client=*/false);
+            }
+            i += size_t(step_n);
             if ((!tp || tp->rank() == 0) && prefill_observer) {
-                try { prefill_observer(uint32_t(i + size_t(n)), uint32_t(ids.size()), 0); } catch (...) {}
+                try { prefill_observer(uint32_t(pos + i), uint32_t(pos + ids.size()), pos); } catch (...) {}
             }
         }
         active_images.clear();
@@ -454,6 +466,7 @@ void NemoChonkCuda::spec_abort(int) {
     mtp.kv_pos = 0;
     mtp.has_prev_h = false;
     mtp.pending_toks.clear();
+    pending_async_promotes.clear();
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;
     first_logits_ready = false;
@@ -595,6 +608,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         pf_session.cached = size_t(resume);
         pf_session.sys_target = sys_target;
         pf_session.anchor_target = anchor_target;
+        pf_session.allow_super = prompt_wants_super_window(int(ids.size() - size_t(resume)));
         pf_session.start = Clock::now();
     } catch (...) {
         fail();
@@ -611,17 +625,25 @@ bool NemoChonkCuda::spec_prefill_step() {
     }
     try {
         const size_t total = pf_session.prompt.size();
-        size_t end = std::min<size_t>(pf_session.offset + size_t(chunk), total);
-        if (pf_session.sys_target > pf_session.offset && pf_session.sys_target < end) end = pf_session.sys_target;
-        if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < end) end = pf_session.anchor_target;
-        const int n = int(end - pf_session.offset);
+        size_t next_stop = total;
+        if (pf_session.sys_target > pf_session.offset && pf_session.sys_target < next_stop) next_stop = pf_session.sys_target;
+        if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < next_stop) next_stop = pf_session.anchor_target;
+        const int rem = int(next_stop - pf_session.offset);
+        const int super_w = pf_session.allow_super ? choose_super_window(rem) : 0;
+        const int n = (super_w >= 2 * chunk) ? super_w : std::min(chunk, rem);
+        const size_t end = pf_session.offset + size_t(n);
         const int pos = int(pf_session.offset);
         const bool is_last = (end == total);
 
-        const uint32_t tok = forward(pf_session.prompt.data() + pf_session.offset, pos, n,
-                                     /*sample=*/is_last, nullptr, /*is_prefill=*/true,
-                                     /*need_logits_on_rank0=*/is_last, /*client=*/true,
-                                     /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0);
+        const uint32_t tok = (super_w >= 2 * chunk)
+            ? prefill_super_window(pf_session.prompt.data() + pf_session.offset, pos, n,
+                                   /*do_sample=*/is_last, /*need_logits_on_rank0=*/is_last, /*client=*/true,
+                                   /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0,
+                                   uint32_t(total), uint32_t(pf_session.cached))
+            : forward(pf_session.prompt.data() + pf_session.offset, pos, n,
+                      /*sample=*/is_last, nullptr, /*is_prefill=*/true,
+                      /*need_logits_on_rank0=*/is_last, /*client=*/true,
+                      /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0);
         pf_session.offset = end;
         if (end == pf_session.sys_target) save_prefix_snap(pc_sys, uint32_t(end));
         if (end == pf_session.anchor_target) save_prefix_snap(pc_anchor, uint32_t(end));
@@ -664,6 +686,9 @@ bool NemoChonkCuda::spec_prefill_step() {
         }
         if (first_token_hook) first_token_hook();
         return false;
+    } catch (const PrefillCancelled &) {
+        spec_abort(0);
+        throw;
     } catch (...) {
         fail();
         throw;

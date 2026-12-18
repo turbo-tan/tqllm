@@ -201,4 +201,54 @@ inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & pla
     return costs;
 }
 
+inline constexpr int kNemoChonkSuperMaxPartialRam = 16384;
+
+// Transient GPU VRAM required for a layer-outer super-window of `tokens` tokens with sub-batch `batch_cap`:
+// whole_lat_h [tokens, L] FP16 + whole_lat_acc [tokens, L] FP32 + whole_weights [tokens, K] FP32 +
+// d_batch_xh [batch_cap, L] FP16 + double-buffered metadata (counts[E], groups[E * chunk], gather/scatter[2 * batch_cap]).
+inline uint64_t nemochonk_super_prefill_dev_bytes(int tokens, int latent_dim, int top_k, int batch_cap,
+                                                  int n_expert = 512, int chunk = 512) {
+    if (tokens <= 0 || latent_dim <= 0 || top_k <= 0 || batch_cap <= 0) return 0;
+    const uint64_t t = uint64_t(tokens), L = uint64_t(latent_dim), K = uint64_t(top_k), B = uint64_t(batch_cap);
+    const uint64_t E = uint64_t(std::max(0, n_expert));
+    const uint64_t C = uint64_t(std::max(0, chunk));
+    const uint64_t meta_b = 2u * (E + E * C + 2u * B) * 4u;
+    return t * (L * 6u + K * 4u) + B * L * 2u + meta_b + (uint64_t(4) << 20);
+}
+
+// Transient host RAM required for a layer-outer super-window of `tokens` tokens:
+// h_host [tokens, hc_mult, hidden] FP32 + pinned_ids [tokens, K] int.
+inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int hc_mult, int top_k) {
+    if (tokens <= 0 || hidden <= 0 || hc_mult <= 0 || top_k <= 0) return 0;
+    const uint64_t t = uint64_t(tokens);
+    return t * (uint64_t(hc_mult) * uint64_t(hidden) * 4u + uint64_t(top_k) * 4u) + (uint64_t(16) << 20);
+}
+
+// Pick the largest layer-outer super-window in [2 * chunk .. min(total, max_win)] that fits within
+// free VRAM (leaving >= 256 MiB spare) and available host RAM (leaving >= 512 MiB/rank spare).
+// Returns 0 if chunked prefill should be used instead.
+inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
+                                         int hidden, int hc_mult, int latent_dim, int top_k,
+                                         uint64_t free_vram, uint64_t avail_host_ram,
+                                         int n_expert = 512) {
+    if (chunk <= 0 || total < 2 * chunk || max_win < 2 * chunk) return 0;
+    const int capped = std::min(total, max_win);
+    const int batch_cap = chunk * std::max(1, top_k);
+    constexpr uint64_t kVramSpare = uint64_t(256) << 20;
+    constexpr uint64_t kHostSpare = uint64_t(512) << 20;
+    if (free_vram <= kVramSpare || avail_host_ram <= kHostSpare) return 0;
+    const uint64_t v_lim = free_vram - kVramSpare;
+    const uint64_t h_lim = avail_host_ram - kHostSpare;
+    for (int w = capped; w >= 2 * chunk;) {
+        if (nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk) <= v_lim &&
+            nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k) <= h_lim) {
+            return w;
+        }
+        if (w == 2 * chunk) break;
+        const int half_w = (w / 2 / chunk) * chunk;
+        w = std::max(2 * chunk, half_w);
+    }
+    return 0;
+}
+
 }  // namespace tqllm

@@ -1,0 +1,769 @@
+// Layer-outer super-window prefill for NemoChonk (reduces NVMe/PCIe cold-expert reloads by up to 32x).
+#include "nemochonk_cuda_impl.hpp"
+
+#include "common_kernels.cuh"
+#include "device_caps.hpp"
+#include "device_free.hpp"
+#include "device_free_cuda.hpp"
+#include "expert_bank_plan.hpp"
+#include "expert_heat_policy.hpp"
+#include "moe_common.cuh"
+#include "nemochonk_kernels.cuh"
+#include "prefill_observer.hpp"
+#include "tp_comm.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace tqllm {
+namespace {
+
+using namespace tqllm_cuda;
+
+struct SuperExtPinGuard {
+    MixedExpertCache * cache = nullptr;
+    int layer = -1;
+    std::vector<int> ext_blocks;
+    ~SuperExtPinGuard() {
+        if (cache && !ext_blocks.empty()) {
+            try { cache->unpin_host_tier_ext(layer, ext_blocks); } catch (...) {}
+        }
+    }
+    void unpin_now() {
+        if (cache && !ext_blocks.empty()) {
+            cache->unpin_host_tier_ext(layer, ext_blocks);
+            ext_blocks.clear();
+        }
+    }
+};
+
+struct NemoChonkSuperWork {
+    struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
+    using EventPtr = std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>;
+
+    int W = 0;
+    int batch_cap = 0;
+    size_t max_group_ints = 0;
+
+    float * h_host = nullptr;              // pageable [W, hc_mult, hidden]
+    NemoChonkHostAlloc pinned_ids_mem;     // pinned [W, K]
+    int * pinned_ids = nullptr;
+    std::array<NemoChonkHostAlloc, 2> h_meta_mem;
+    std::array<int *, 2> h_meta{nullptr, nullptr};
+
+    NemoChonkAlloc whole_lat_h_mem;        // device [W, L] FP16
+    NemoChonkAlloc whole_lat_acc_mem;      // device [W, L] FP32
+    NemoChonkAlloc whole_weights_mem;      // device [W, K] FP32
+    NemoChonkAlloc d_batch_xh_mem;         // device [batch_cap, L] FP16
+    NemoChonkAlloc d_eye3_mem;             // device [9] FP32 identity 3x3
+    std::array<NemoChonkAlloc, 2> d_counts_mem, d_groups_mem, d_gather_tok_mem, d_scatter_asg_mem;
+
+    __half * whole_lat_h = nullptr;
+    float * whole_lat_acc = nullptr;
+    float * whole_weights = nullptr;
+    __half * d_batch_xh = nullptr;
+    float * d_eye3 = nullptr;
+    std::array<int *, 2> d_counts{nullptr, nullptr};
+    std::array<int *, 2> d_groups{nullptr, nullptr};
+    std::array<int *, 2> d_gather_tok{nullptr, nullptr};
+    std::array<int *, 2> d_scatter_asg{nullptr, nullptr};
+
+    std::array<EventPtr, 2> meta_ev;
+    std::array<bool, 2> meta_pending{false, false};
+    EventPtr embed_ev;
+
+    ~NemoChonkSuperWork() noexcept {
+        if (h_host) std::free(h_host);
+    }
+
+    void allocate(int tokens, int chunk, int H, int S, int L, int E, int K, cudaStream_t stream) {
+        W = tokens;
+        batch_cap = chunk * K;
+        max_group_ints = size_t(E) * size_t(chunk);
+
+        auto dev_alloc = [](NemoChonkAlloc & owner, size_t bytes, const char * what) -> void * {
+            void * p = nullptr;
+            nemochonk_check(cudaMalloc(&p, bytes), what);
+            owner.reset(p);
+            return p;
+        };
+        auto host_alloc = [](NemoChonkHostAlloc & owner, size_t bytes, const char * what) -> void * {
+            void * p = nullptr;
+            nemochonk_check(cudaMallocHost(&p, bytes), what);
+            owner.reset(p);
+            return p;
+        };
+
+        const size_t h_bytes = size_t(W) * size_t(S) * size_t(H) * sizeof(float);
+        h_host = static_cast<float *>(std::malloc(h_bytes));
+        if (!h_host) throw std::bad_alloc();
+
+        pinned_ids = static_cast<int *>(host_alloc(pinned_ids_mem, size_t(W) * size_t(K) * sizeof(int),
+                                                   "allocating super-window pinned routed IDs"));
+
+        whole_lat_h = static_cast<__half *>(dev_alloc(whole_lat_h_mem, size_t(W) * size_t(L) * sizeof(__half),
+                                                      "allocating super-window latent inputs"));
+        whole_lat_acc = static_cast<float *>(dev_alloc(whole_lat_acc_mem, size_t(W) * size_t(L) * sizeof(float),
+                                                       "allocating super-window latent accumulator"));
+        whole_weights = static_cast<float *>(dev_alloc(whole_weights_mem, size_t(W) * size_t(K) * sizeof(float),
+                                                       "allocating super-window router weights"));
+        d_batch_xh = static_cast<__half *>(dev_alloc(d_batch_xh_mem, size_t(batch_cap) * size_t(L) * sizeof(__half),
+                                                     "allocating super-window gathered latent batch"));
+        d_eye3 = static_cast<float *>(dev_alloc(d_eye3_mem, 9u * sizeof(float),
+                                                "allocating super-window identity mix"));
+        static constexpr float kEye3[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+        nemochonk_check(cudaMemcpyAsync(d_eye3, kEye3, sizeof(kEye3), cudaMemcpyHostToDevice, stream),
+                        "uploading super-window identity mix");
+
+        const size_t meta_ints = size_t(E) + max_group_ints + 2u * size_t(batch_cap);
+        for (int b = 0; b < 2; ++b) {
+            h_meta[size_t(b)] = static_cast<int *>(host_alloc(h_meta_mem[size_t(b)], meta_ints * sizeof(int),
+                                                              "allocating super-window pinned metadata"));
+            d_counts[size_t(b)] = static_cast<int *>(dev_alloc(d_counts_mem[size_t(b)], size_t(E) * sizeof(int),
+                                                               "allocating super-window counts"));
+            d_groups[size_t(b)] = static_cast<int *>(dev_alloc(d_groups_mem[size_t(b)], max_group_ints * sizeof(int),
+                                                               "allocating super-window groups"));
+            d_gather_tok[size_t(b)] = static_cast<int *>(dev_alloc(d_gather_tok_mem[size_t(b)],
+                                                                   size_t(batch_cap) * sizeof(int),
+                                                                   "allocating super-window gather map"));
+            d_scatter_asg[size_t(b)] = static_cast<int *>(dev_alloc(d_scatter_asg_mem[size_t(b)],
+                                                                    size_t(batch_cap) * sizeof(int),
+                                                                    "allocating super-window scatter map"));
+            cudaEvent_t ev = nullptr;
+            nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventBlockingSync | cudaEventDisableTiming),
+                            "creating super-window metadata event");
+            meta_ev[size_t(b)].reset(ev);
+        }
+        cudaEvent_t eev = nullptr;
+        nemochonk_check(cudaEventCreateWithFlags(&eev, cudaEventBlockingSync | cudaEventDisableTiming),
+                        "creating super-window embed event");
+        embed_ev.reset(eev);
+    }
+};
+
+}  // namespace
+
+bool NemoChonkCuda::prompt_wants_super_window(int total) const {
+    if (total < 2 * chunk || !has_mma_m16n8()) return false;
+    bool can_super = true;
+    bool local_has_partial = false;
+    for (int blk = lo; blk < hi; ++blk) {
+        const auto & w = local[size_t(blk - lo)];
+        if (!w.has_moe) continue;
+        if (w.float_experts[0].p != nullptr || !bank) {
+            can_super = false;
+            break;
+        }
+        const int mi = w.moe_idx;
+        if (mi < 0 || size_t(mi) >= moe_res_first_eligible.size() || !moe_res_first_eligible[size_t(mi)]) {
+            can_super = false;
+            break;
+        }
+        if (bank->slots(mi) < cfg.n_expert) local_has_partial = true;
+    }
+    const bool local_want = local_has_partial && (!host_tier_enabled_in_bank || host_tier_scan_bypass);
+    if (!tp || tp->world() <= 1) return can_super && local_want;
+    struct Vote { int32_t can; int32_t want; };
+    const Vote mine{can_super ? 1 : 0, local_want ? 1 : 0};
+    std::vector<Vote> all(size_t(tp->world()));
+    tp->ctl_all_gather(&mine, all.data(), sizeof(Vote));
+    bool all_can = true, any_want = false;
+    for (const auto & v : all) {
+        if (!v.can) all_can = false;
+        if (v.want) any_want = true;
+    }
+    return all_can && any_want;
+}
+
+int NemoChonkCuda::choose_super_window(int total) const {
+    if (total < 2 * chunk || !has_mma_m16n8()) return 0;
+
+    bool can_super = true;
+    bool local_has_partial = false;
+    size_t unbuilt_bank_b = 0;
+    for (int blk = lo; blk < hi; ++blk) {
+        const auto & w = local[size_t(blk - lo)];
+        if (!w.has_moe) continue;
+        if (w.float_experts[0].p != nullptr || !bank) {
+            can_super = false;
+            break;
+        }
+        const int mi = w.moe_idx;
+        if (mi < 0 || size_t(mi) >= moe_res_first_eligible.size() || !moe_res_first_eligible[size_t(mi)]) {
+            can_super = false;
+            break;
+        }
+        const int cap = bank->slots(mi);
+        if (cap < cfg.n_expert) local_has_partial = true;
+        if (!bank->bank_ready(mi) && size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
+            unbuilt_bank_b += moe_slot_bytes[size_t(mi)] * size_t(cap) + kExpertBankMaxPadding;
+        }
+    }
+    if (mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p && bank) {
+        const int mi = mtp.layer.moe_idx;
+        if (mi >= 0 && !bank->bank_ready(mi) && size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
+            unbuilt_bank_b += moe_slot_bytes[size_t(mi)] * size_t(bank->slots(mi)) + kExpertBankMaxPadding;
+        }
+    }
+
+    size_t lazy_idx_b = 0;
+    if (!attn_caches.empty() && capacity > uint32_t(cfg.idx_top_k)) {
+        const size_t want_idx = size_t(std::min(chunk, kNemoChonkIdxChunk)) * size_t(capacity);
+        if (dsa_idx_scores_cap < want_idx) lazy_idx_b = want_idx * sizeof(float);
+    }
+
+    // Activate layer-outer super-window only when cold experts spill to NVMe/disk (no HostExpertTier or
+    // partial-RAM scan-bypass). When 100% of experts already live in pinned RAM (e.g. Nano 95B on 128 GiB),
+    // chunked prefill with concurrent async CPU-lane offload + zero streams_buf D2H/H2D is ~2x faster.
+    const bool local_needs_super = local_has_partial && (!host_tier_enabled_in_bank || host_tier_scan_bypass);
+
+    const size_t free_vram = device_free_bytes();
+    const size_t eff_free_vram = free_vram > (unbuilt_bank_b + lazy_idx_b)
+                                     ? (free_vram - unbuilt_bank_b - lazy_idx_b)
+                                     : 0;
+    const size_t local_ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
+    const size_t avail_host = host_available_ram_bytes() / local_ranks;
+    const bool multi_gpu = tp && tp->world() > 1;
+    const int max_win = kNemoChonkSuperMaxPartialRam;
+
+    const int local_w = can_super
+        ? nemochonk_choose_super_window(total, chunk, max_win, cfg.hidden, cfg.hc_mult,
+                                        cfg.moe_latent_dim, cfg.n_expert_used,
+                                        uint64_t(eff_free_vram), uint64_t(avail_host),
+                                        cfg.n_expert)
+        : 0;
+
+    if (!multi_gpu) {
+        return (local_needs_super && local_w >= 2 * chunk) ? local_w : 0;
+    }
+
+    struct SuperVote { int32_t max_w; int32_t want; };
+    const SuperVote mine{int32_t(local_w), local_needs_super ? 1 : 0};
+    std::vector<SuperVote> all(size_t(tp->world()));
+    tp->ctl_all_gather(&mine, all.data(), sizeof(SuperVote));
+    int agreed_w = total;
+    bool any_want = false;
+    for (const auto & v : all) {
+        agreed_w = std::min(agreed_w, int(v.max_w));
+        if (v.want != 0) any_want = true;
+    }
+    return (any_want && agreed_w >= 2 * chunk) ? agreed_w : 0;
+}
+
+uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int W, bool do_sample,
+                                             bool need_logits_on_rank0, bool client, bool ingest_mtp,
+                                             uint32_t full_total, uint32_t cached_tokens) {
+    require_usable();
+    if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+    valid = false;
+    pending_async_promotes.clear();
+
+    // Declare RAII work buffers BEFORE `try` so `catch -> fail() -> drain_streams()` finishes all
+    // in-flight CUDA kernels/DMAs before device and pinned-host buffers are freed.
+    NemoChonkSuperWork sp;
+    try {
+        const int H = cfg.hidden, S = cfg.hc_mult, L = cfg.moe_latent_dim;
+        const int E = cfg.n_expert, K = cfg.n_expert_used, F = cfg.ff_exp_default;
+        const size_t h_stride = size_t(S) * size_t(H);
+        sp.allocate(W, chunk, H, S, L, E, K, s());
+
+        if (wpos == 0) reset_recurrent_state();
+
+        std::vector<std::pair<int, int>> subs;
+        for (int off = 0; off < W; off += chunk) {
+            subs.emplace_back(off, std::min(chunk, W - off));
+        }
+        const int M = int(subs.size());
+        uint64_t slice_seq = 0;
+
+        auto apply_pending_moe = [&](const NemoChonkLayer & pm, int woff, int nw) {
+            const bool lu_h = mat_wants_half(pm.latent_up, nw);
+            common::rmsnorm(sp.whole_lat_acc + size_t(woff) * size_t(L), pm.routed_norm, routed_norm_buf,
+                            lu_h ? input_half : nullptr, L, cfg.rms_eps, s(), nw);
+            project(pm.latent_up, routed_norm_buf, lu_h ? input_half : nullptr, routed_out_buf, nw);
+            nemochonk_cuda::hc_write_inplace(streams_buf, routed_out_buf,
+                                             cfg.n_expert_shared > 0 ? sp.d_eye3 : pm.hc_ffn_mix,
+                                             pm.hc_ffn_write, H, nw, s());
+        };
+
+        const NemoChonkLayer * pending_moe = nullptr;
+        for (int blk = lo; blk < hi; ++blk) {
+            if (!tp && prefill_cancelled()) {
+                if (!drain_streams()) {
+                    fail();
+                    throw std::runtime_error("nemochonk: CUDA stream drain failed during prefill cancellation");
+                }
+                valid = false;
+                throw PrefillCancelled();
+            }
+            const auto & w = local[size_t(blk - lo)];
+            const bool is_banked_moe = w.has_moe && w.float_experts[0].p == nullptr && bank != nullptr;
+            const bool skip_final_moe = is_banked_moe && (blk + 1 == hi) && (hi == cfg.n_layer) &&
+                                        !do_sample && !(mtp.loaded && ingest_mtp);
+            const bool need_full_h_d2h = (blk + 1 < hi) || (hi < cfg.n_layer) || (mtp.loaded && ingest_mtp);
+
+            // ---------------- Pass A: sub-chunked Mixer + Shortcut Router + Shared Expert ----------------
+            for (int wi = 0; wi < M; ++wi) {
+                const int woff = subs[size_t(wi)].first;
+                const int nw = subs[size_t(wi)].second;
+                const int sub_pos = wpos + woff;
+
+                if (blk == lo) {
+                    if (lo == 0) {
+                        if (wi > 0) {
+                            nemochonk_check(cudaEventSynchronize(sp.embed_ev.get()),
+                                            "waiting for prior super-window embed upload");
+                        }
+                        embedding.gather_f32(ids + woff, size_t(nw), pinned_embed);
+                        if (!active_images.empty()) {
+                            overlay_prompt_images(active_images, sub_pos, nw, pinned_embed);
+                        }
+                        nemochonk_check(cudaMemcpyAsync(x_buf, pinned_embed, size_t(nw) * size_t(H) * sizeof(float),
+                                                        cudaMemcpyHostToDevice, s()),
+                                        "uploading super-window token embeddings");
+                        nemochonk_check(cudaEventRecord(sp.embed_ev.get(), s()),
+                                        "recording super-window embed upload");
+                        nemochonk_cuda::hc_init_streams(x_buf, streams_buf, S, H, nw, s());
+                    } else {
+                        relay_streams(/*send=*/false, nw);
+                        if (wi == 0) synchronize_blocking("waiting for super-window peer relay");
+                    }
+                } else {
+                    nemochonk_check(cudaMemcpyAsync(streams_buf, sp.h_host + size_t(woff) * h_stride,
+                                                    size_t(nw) * h_stride * sizeof(float),
+                                                    cudaMemcpyHostToDevice, s()),
+                                    "uploading super-window streams");
+                    if (pending_moe) apply_pending_moe(*pending_moe, woff, nw);
+                }
+
+                if (!w.has_moe) {
+                    run_mixer(w, sub_pos, nw, /*save_verify=*/false);
+                    if (w.has_dense_ffn) {
+                        const bool ffn_h = mat_wants_half(w.ffn_up, nw);
+                        nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
+                                                        ffn_h ? input_half : nullptr, H, cfg.rms_eps, nw, s());
+                        run_2mat_ffn(w.ffn_up, w.ffn_down, y_buf, nw, ffn_h ? input_half : nullptr);
+                        nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_ffn_mix, w.hc_ffn_write, H, nw, s());
+                    }
+                } else if (!is_banked_moe) {
+                    run_block_moe(w, sub_pos, nw, /*is_prefill=*/true, /*save_verify=*/false);
+                } else {
+                    // Pre-mixer Shortcut-MoE readout + router + latent_down across sub-chunk
+                    const bool sc_h = w.moe_pre_fused.p
+                                          ? mat_wants_half(w.moe_pre_fused, nw)
+                                          : (mat_wants_half(w.router, nw) || mat_wants_half(w.latent_down, nw));
+                    nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
+                                                    sc_h ? input_half : nullptr, H, cfg.rms_eps, nw, s());
+                    const float * rl_p = route_logits;
+                    const float * lat_p = lat_buf;
+                    if (w.moe_pre_fused.p) {
+                        project(w.moe_pre_fused, shortcut_buf, sc_h ? input_half : nullptr, moe_pre_out, nw);
+                        if (nw == 1) {
+                            rl_p = moe_pre_out;
+                            lat_p = moe_pre_out + E;
+                        } else {
+                            nemochonk_cuda::split_2_f32(moe_pre_out, route_logits, E, lat_buf, L, nw, s());
+                        }
+                    } else {
+                        project(w.router, shortcut_buf, sc_h ? input_half : nullptr, route_logits, nw);
+                        project(w.latent_down, shortcut_buf, sc_h ? input_half : nullptr, lat_buf, nw);
+                    }
+                    moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
+                                                   cfg.expert_weights_norm, cfg.routed_scale,
+                                                   cfg.router_bias_on_logits, nw, s());
+                    common::f32_to_half(lat_p, sp.whole_lat_h + size_t(woff) * size_t(L), nw * L, s());
+                    nemochonk_check(cudaMemcpyAsync(sp.whole_weights + size_t(woff) * size_t(K), route_weights,
+                                                    size_t(nw) * size_t(K) * sizeof(float),
+                                                    cudaMemcpyDeviceToDevice, s()),
+                                    "staging super-window router weights");
+                    nemochonk_check(cudaMemcpyAsync(sp.pinned_ids + size_t(woff) * size_t(K), expert_ids,
+                                                    size_t(nw) * size_t(K) * sizeof(int),
+                                                    cudaMemcpyDeviceToHost, s()),
+                                    "reading super-window routed IDs");
+                    if (wi + 1 == M) {
+                        nemochonk_check(cudaEventRecord(route_ev.get(), s()), "recording super-window route event");
+                    }
+
+                    run_mixer(w, sub_pos, nw, /*save_verify=*/false);
+                    if (cfg.n_expert_shared > 0) {
+                        const bool sh_h = mat_wants_half(w.shared_up, nw);
+                        nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
+                                                        sh_h ? input_half : nullptr, H, cfg.rms_eps, nw, s());
+                        run_2mat_ffn(w.shared_up, w.shared_down, shared_buf, nw, sh_h ? input_half : nullptr);
+                        nemochonk_cuda::hc_write_inplace(streams_buf, shared_buf, w.hc_ffn_mix, w.hc_ffn_write,
+                                                         H, nw, s());
+                    }
+                }
+
+                if (need_full_h_d2h) {
+                    nemochonk_check(cudaMemcpyAsync(sp.h_host + size_t(woff) * h_stride, streams_buf,
+                                                    size_t(nw) * h_stride * sizeof(float),
+                                                    cudaMemcpyDeviceToHost, s()),
+                                    "saving super-window streams");
+                } else if (do_sample && wi + 1 == M) {
+                    nemochonk_check(cudaMemcpyAsync(sp.h_host + size_t(W - 1) * h_stride,
+                                                    streams_buf + size_t(nw - 1) * h_stride,
+                                                    h_stride * sizeof(float), cudaMemcpyDeviceToHost, s()),
+                                    "saving final super-window token stream");
+                }
+            }
+
+            if (!is_banked_moe || skip_final_moe) {
+                pending_moe = nullptr;
+            } else {
+                // ---------------- Pass B: Expert-Major Routed MoE across ALL W tokens ----------------
+                const int mi = w.moe_idx;
+                nemochonk_check(cudaMemsetAsync(sp.whole_lat_acc, 0, size_t(W) * size_t(L) * sizeof(float), s()),
+                                "clearing super-window latent accumulator");
+                nemochonk_check(cudaEventSynchronize(route_ev.get()), "waiting for super-window routed IDs");
+
+                const int total_asg = W * K;
+                std::vector<std::vector<int>> buckets(static_cast<size_t>(E));
+                for (int a = 0; a < total_asg; ++a) {
+                    const int e = sp.pinned_ids[a];
+                    if (e >= 0 && e < E) buckets[size_t(e)].push_back(a);
+                }
+
+                auto run_loaded_lot = [&](const Mat & u, const Mat & d,
+                                          const std::vector<int> & lot_ids, const std::vector<int> & phys_slots,
+                                          int slots_bank, const std::function<void()> & wait_before_first) {
+                    if (lot_ids.empty() || slots_bank <= 0) return;
+                    if (!u.fmt || !d.fmt)
+                        throw std::runtime_error("nemochonk: super-window routed experts missing WeightFormat");
+                    const int max_cap = std::max(1, int(sp.max_group_ints / size_t(slots_bank)));
+                    const int single_step = std::min(sp.batch_cap, max_cap);
+
+                    struct Entry { int slot; int exp_id; size_t beg; size_t end; };
+                    bool first_slice = true;
+                    auto exec_slice = [&](const std::vector<Entry> & entries, int a_batch, int cap) {
+                        if (entries.empty() || a_batch <= 0 || cap <= 0) return;
+                        const int buf = int(slice_seq++ & 1u);
+                        if (sp.meta_pending[size_t(buf)]) {
+                            nemochonk_check(cudaEventSynchronize(sp.meta_ev[size_t(buf)].get()),
+                                            "waiting for prior super-window metadata buffer");
+                            sp.meta_pending[size_t(buf)] = false;
+                        }
+                        const size_t group_ints = size_t(slots_bank) * size_t(cap);
+                        int * h_counts = sp.h_meta[size_t(buf)];
+                        int * h_groups = h_counts + slots_bank;
+                        int * h_tok = h_groups + group_ints;
+                        int * h_asg = h_tok + a_batch;
+                        std::memset(h_counts, 0, size_t(slots_bank) * sizeof(int));
+
+                        int a_local = 0;
+                        for (const auto & en : entries) {
+                            const auto & asgs = buckets[size_t(en.exp_id)];
+                            h_counts[en.slot] = int(en.end - en.beg);
+                            int * g_row = h_groups + size_t(en.slot) * size_t(cap);
+                            for (size_t j = en.beg; j < en.end; ++j) {
+                                const int a_glob = asgs[j];
+                                g_row[j - en.beg] = a_local;
+                                h_tok[a_local] = a_glob / K;
+                                h_asg[a_local] = a_glob;
+                                ++a_local;
+                            }
+                        }
+
+                        // Upload tiny slice metadata on `s()` so `bank_miss_stream` stays dedicated to overlapping
+                        // next-wave weight H2D DMAs without serializing `res_uniq` or ping-pong scratch waves.
+                        nemochonk_check(cudaMemcpyAsync(sp.d_counts[size_t(buf)], h_counts,
+                                                        size_t(slots_bank) * sizeof(int),
+                                                        cudaMemcpyHostToDevice, s()),
+                                        "uploading super-window expert counts");
+                        nemochonk_check(cudaMemcpyAsync(sp.d_groups[size_t(buf)], h_groups,
+                                                        group_ints * sizeof(int),
+                                                        cudaMemcpyHostToDevice, s()),
+                                        "uploading super-window expert groups");
+                        nemochonk_check(cudaMemcpyAsync(sp.d_gather_tok[size_t(buf)], h_tok,
+                                                        size_t(a_batch) * sizeof(int),
+                                                        cudaMemcpyHostToDevice, s()),
+                                        "uploading super-window gather map");
+                        nemochonk_check(cudaMemcpyAsync(sp.d_scatter_asg[size_t(buf)], h_asg,
+                                                        size_t(a_batch) * sizeof(int),
+                                                        cudaMemcpyHostToDevice, s()),
+                                        "uploading super-window scatter map");
+                        if (first_slice) {
+                            if (wait_before_first) wait_before_first();
+                            first_slice = false;
+                        }
+                        nemochonk_cuda::gather_rows_h(sp.whole_lat_h, sp.d_gather_tok[size_t(buf)],
+                                                      sp.d_batch_xh, a_batch, L, s());
+                        if (!u.fmt->expert_gemm_with_host_counts(u, sp.d_batch_xh, expert_up_b, F,
+                                                                 sp.d_counts[size_t(buf)], h_counts,
+                                                                 sp.d_groups[size_t(buf)], cap, slots_bank, 1,
+                                                                 /*per_slot_input=*/true, s())) {
+                            throw std::runtime_error(std::string("nemochonk: super-window up GEMM refused ") + u.fmt->name());
+                        }
+                        nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
+                                                                      a_batch * F, cfg.relu_clamp, s());
+                        if (!d.fmt->expert_gemm_with_host_counts(d, expert_act_h, expert_down_b, L,
+                                                                 sp.d_counts[size_t(buf)], h_counts,
+                                                                 sp.d_groups[size_t(buf)], cap, slots_bank, 1,
+                                                                 /*per_slot_input=*/true, s())) {
+                            throw std::runtime_error(std::string("nemochonk: super-window down GEMM refused ") + d.fmt->name());
+                        }
+                        nemochonk_cuda::weighted_scatter_add_bf16_f32(expert_down_b, sp.d_scatter_asg[size_t(buf)],
+                                                                      sp.whole_weights, sp.whole_lat_acc,
+                                                                      a_batch, L, K, s());
+                        nemochonk_check(cudaEventRecord(sp.meta_ev[size_t(buf)].get(), s()),
+                                        "recording super-window metadata done");
+                        sp.meta_pending[size_t(buf)] = true;
+                    };
+
+                    std::vector<Entry> cur;
+                    cur.reserve(lot_ids.size());
+                    int cur_asg = 0, cur_cap = 0;
+                    for (size_t i = 0; i < lot_ids.size(); ++i) {
+                        const int e = lot_ids[i];
+                        const int slot = phys_slots[i];
+                        if (slot < 0 || slot >= slots_bank) continue;
+                        const size_t sz = buckets[size_t(e)].size();
+                        if (sz == 0) continue;
+                        if (int(sz) > single_step) {
+                            if (!cur.empty()) {
+                                exec_slice(cur, cur_asg, cur_cap);
+                                cur.clear();
+                                cur_asg = cur_cap = 0;
+                            }
+                            for (size_t off = 0; off < sz; off += size_t(single_step)) {
+                                const size_t end = std::min(sz, off + size_t(single_step));
+                                const int cnt = int(end - off);
+                                exec_slice({{slot, e, off, end}}, cnt, cnt);
+                            }
+                            continue;
+                        }
+                        if (cur_asg + int(sz) > sp.batch_cap) {
+                            exec_slice(cur, cur_asg, cur_cap);
+                            cur.clear();
+                            cur_asg = cur_cap = 0;
+                        }
+                        cur.push_back({slot, e, 0, sz});
+                        cur_asg += int(sz);
+                        cur_cap = std::max(cur_cap, int(sz));
+                    }
+                    if (!cur.empty()) exec_slice(cur, cur_asg, cur_cap);
+                };
+
+                std::vector<int> full_slot_of;
+                if (try_activate_full_bank(mi) && bank->full_bank(mi, full_slot_of)) {
+                    std::vector<int> act_ids, act_slots;
+                    act_ids.reserve(size_t(E));
+                    act_slots.reserve(size_t(E));
+                    for (int e = 0; e < E; ++e) {
+                        if (!buckets[size_t(e)].empty()) {
+                            act_ids.push_back(e);
+                            act_slots.push_back(full_slot_of[size_t(e)]);
+                        }
+                    }
+                    run_loaded_lot(bank->bank_mat(mi, 1), bank->bank_mat(mi, 2), act_ids, act_slots, E, nullptr);
+                } else {
+                    const int bank_cap = bank->slots(mi);
+                    const bool ready = bank->bank_ready(mi);
+                    // Credit window routing statistics so ARC-Heat retains the hottest experts in VRAM and
+                    // frequency-based HostTier admission admits hot experts on topic shifts.
+                    const int tail_start = std::max(0, W - 256) * K;
+                    std::vector<int> tail_cnt(size_t(E), 0), total_cnt(size_t(E), 0);
+                    for (int e = 0; e < E; ++e) {
+                        total_cnt[size_t(e)] = int(buckets[size_t(e)].size());
+                        for (int a : buckets[size_t(e)]) {
+                            if (a >= tail_start) ++tail_cnt[size_t(e)];
+                        }
+                    }
+                    const bool incremental_warm = (cached_tokens > 0) && ready;
+                    (void)bank->begin_prefill_window(mi, tail_cnt, total_cnt, bank_cap, false, incremental_warm);
+
+                    std::vector<int> res_uniq, cold_uniq;
+                    res_uniq.reserve(size_t(E));
+                    cold_uniq.reserve(size_t(E));
+                    for (int e = 0; e < E; ++e) {
+                        if (buckets[size_t(e)].empty()) continue;
+                        if (ready && bank->resident(mi, e)) res_uniq.push_back(e);
+                        else cold_uniq.push_back(e);
+                    }
+                    std::sort(cold_uniq.begin(), cold_uniq.end(), [&](int a, int b) {
+                        return buckets[size_t(a)].size() > buckets[size_t(b)].size();
+                    });
+
+                    const int scan_slots = ExpertHeatPolicy::scan_slots_for(bank_cap);
+                    const bool protect_vram = ready && scan_slots >= 2;
+                    const bool protect_scan = protect_vram || host_tier_scan_bypass;
+                    const int cold_wave = protect_vram ? std::max(1, std::min(bank_cap, scan_slots))
+                                                       : std::max(1, bank_cap);
+
+                    // Partition cold experts into RAM-resident (8+8 transient GPU scratch, 0 VRAM evictions)
+                    // and NVMe/overflow bank lots (bounded to 8 experts on partial-RAM to match 8 ReadPool threads).
+                    SuperExtPinGuard pin_guard;
+                    std::vector<int> scr_cold_ids, lot_cold_ids;
+                    std::vector<const char *> scr_cold_ptrs;
+                    const int scr_slots = (ready && host_tier_enabled_in_bank && host_tier)
+                                              ? bank->transient_scratch_slots()
+                                              : 0;
+                    const int scr_half = scr_slots / 2;
+                    if (scr_half > 0 && !cold_uniq.empty()) {
+                        const int active_blocks = host_tier->class_active_blocks(mi);
+                        const int rem_pin = std::max(0, active_blocks - std::max(cold_wave, K));
+                        const size_t n_try = std::min(cold_uniq.size(), size_t(rem_pin));
+                        if (n_try > 0) {
+                            std::vector<int> try_ids(cold_uniq.begin(), cold_uniq.begin() + ptrdiff_t(n_try));
+                            std::vector<const char *> try_ptrs;
+                            pin_guard.cache = bank.get();
+                            pin_guard.layer = mi;
+                            bank->pin_host_tier_ram_hits_ext(mi, try_ids, try_ptrs, pin_guard.ext_blocks);
+                            scr_cold_ids.reserve(n_try);
+                            scr_cold_ptrs.reserve(n_try);
+                            lot_cold_ids.reserve(cold_uniq.size());
+                            for (size_t i = 0; i < n_try; ++i) {
+                                if (i < try_ptrs.size() && try_ptrs[i]) {
+                                    scr_cold_ids.push_back(try_ids[i]);
+                                    scr_cold_ptrs.push_back(try_ptrs[i]);
+                                } else {
+                                    lot_cold_ids.push_back(try_ids[i]);
+                                }
+                            }
+                            for (size_t i = n_try; i < cold_uniq.size(); ++i) lot_cold_ids.push_back(cold_uniq[i]);
+                        } else {
+                            lot_cold_ids = cold_uniq;
+                        }
+                    } else {
+                        lot_cold_ids = cold_uniq;
+                    }
+
+                    auto stage_scr_wave = [&](size_t wi, int grp) -> MixedExpertCache::TransientScratchBatch {
+                        const size_t beg = wi * size_t(scr_half);
+                        const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
+                        std::vector<int> we(scr_cold_ids.begin() + ptrdiff_t(beg),
+                                            scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
+                        std::vector<const char *> wp(scr_cold_ptrs.begin() + ptrdiff_t(beg),
+                                                     scr_cold_ptrs.begin() + ptrdiff_t(beg + cnt));
+                        return bank->stage_transient_scratch(mi, we, wp, grp);
+                    };
+
+                    const size_t n_scr_waves = scr_cold_ids.empty()
+                        ? 0u
+                        : (scr_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half);
+                    MixedExpertCache::TransientScratchBatch cur_scr{};
+                    if (n_scr_waves > 0) cur_scr = stage_scr_wave(0, 0);
+
+                    if (!res_uniq.empty()) {
+                        const auto lot_slots = bank->prepare_prefill_lot(mi, res_uniq, 0, false);
+                        run_loaded_lot(bank->up(), bank->down(), res_uniq, lot_slots, bank_cap,
+                                       [&]() { bank->wait_misses(); });
+                    }
+                    if (n_scr_waves > 0) {
+                        for (size_t wi = 0; wi < n_scr_waves; ++wi) {
+                            const int grp = int(wi & 1u);
+                            MixedExpertCache::TransientScratchBatch next_scr{};
+                            if (wi + 1u < n_scr_waves) next_scr = stage_scr_wave(wi + 1u, int((wi + 1u) & 1u));
+                            const size_t beg = wi * size_t(scr_half);
+                            const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
+                            std::vector<int> wave_ids(scr_cold_ids.begin() + ptrdiff_t(beg),
+                                                      scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
+                            std::vector<int> wave_slots(cnt);
+                            for (size_t i = 0; i < cnt; ++i) wave_slots[i] = cur_scr.slot_base + int(i);
+                            run_loaded_lot(cur_scr.up, cur_scr.down, wave_ids, wave_slots, scr_slots,
+                                           [&]() { bank->wait_transient_scratch(grp); });
+                            bank->release_transient_scratch(grp);
+                            if (wi + 1u < n_scr_waves) cur_scr = next_scr;
+                        }
+                        // All transient scratch DMAs are fenced via stage_transient_scratch -> tier_epoch();
+                        // unpin now so lot_cold_ids below can use the full HostTier class capacity.
+                        pin_guard.unpin_now();
+                    }
+
+                    const int rem_blocks = (host_tier_enabled_in_bank && host_tier)
+                        ? std::max(0, host_tier->class_active_blocks(mi) - int(pin_guard.ext_blocks.size()))
+                        : cold_wave;
+                    const int avail_blocks = (host_tier_enabled_in_bank && host_tier)
+                        ? std::max(1, rem_blocks / ((!host_tier_scan_bypass && host_tier_copy_back) ? 2 : 1))
+                        : cold_wave;
+                    int eff_lot = std::max(1, std::min(cold_wave, avail_blocks));
+                    if (host_tier_scan_bypass) eff_lot = std::min(eff_lot, 8);
+                    for (size_t off = 0; off < lot_cold_ids.size(); off += size_t(eff_lot)) {
+                        const size_t cnt = std::min(size_t(eff_lot), lot_cold_ids.size() - off);
+                        std::vector<int> batch(lot_cold_ids.begin() + ptrdiff_t(off),
+                                               lot_cold_ids.begin() + ptrdiff_t(off + cnt));
+                        const auto lot_slots = bank->prepare_prefill_lot(mi, batch, 0, protect_scan);
+                        run_loaded_lot(bank->up(), bank->down(), batch, lot_slots, bank_cap,
+                                       [&]() { bank->wait_misses(); });
+                    }
+                }
+                pending_moe = &w;
+            }
+
+            if ((!tp || tp->rank() == 0) && prefill_observer && full_total > 0) {
+                const uint32_t layer_done = uint32_t(wpos) +
+                    uint32_t(uint64_t(W) * uint64_t(blk - lo + 1) / uint64_t(cfg.n_layer));
+                try { prefill_observer(layer_done, full_total, cached_tokens); } catch (...) {}
+            }
+        }
+
+        // ---------------- Finalize: Peer Relay Send OR Final Logits + MTP KV-Only Ingest ----------------
+        if (hi < cfg.n_layer) {
+            for (int wi = 0; wi < M; ++wi) {
+                const int woff = subs[size_t(wi)].first;
+                const int nw = subs[size_t(wi)].second;
+                nemochonk_check(cudaMemcpyAsync(streams_buf, sp.h_host + size_t(woff) * h_stride,
+                                                size_t(nw) * h_stride * sizeof(float),
+                                                cudaMemcpyHostToDevice, s()),
+                                "uploading outgoing super-window streams");
+                if (pending_moe) apply_pending_moe(*pending_moe, woff, nw);
+                relay_streams(/*send=*/true, nw);
+                if (wi + 1 < M) synchronize_blocking("waiting for super-window peer relay send");
+            }
+        }
+
+        uint32_t next = 0;
+        if (hi == cfg.n_layer) {
+            if (mtp.loaded && ingest_mtp) {
+                for (int wi = 0; wi < M; ++wi) {
+                    const int woff = subs[size_t(wi)].first;
+                    const int nw = subs[size_t(wi)].second;
+                    nemochonk_check(cudaMemcpyAsync(streams_buf, sp.h_host + size_t(woff) * h_stride,
+                                                    size_t(nw) * h_stride * sizeof(float),
+                                                    cudaMemcpyHostToDevice, s()),
+                                    "uploading final super-window streams for MTP");
+                    if (pending_moe) apply_pending_moe(*pending_moe, woff, nw);
+                    nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, nullptr, nullptr, nullptr,
+                                                    H, cfg.rms_eps, nw, s(), mtp.h_trunk_buf);
+                    if (do_sample && wi + 1 == M) {
+                        const float * last_stream = streams_buf + size_t(nw - 1) * h_stride;
+                        const bool head_h = mat_wants_half(head, 1);
+                        nemochonk_cuda::hc_read_rmsnorm(last_stream, hc_head_read, output_norm, x_buf,
+                                                        head_h ? input_half : nullptr, H, cfg.rms_eps, 1, s());
+                        project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
+                    }
+                    mtp_ingest_prefill(ids + woff, wpos + woff, nw);
+                }
+            } else if (do_sample) {
+                nemochonk_check(cudaMemcpyAsync(streams_buf, sp.h_host + size_t(W - 1) * h_stride,
+                                                h_stride * sizeof(float), cudaMemcpyHostToDevice, s()),
+                                "uploading final super-window token stream");
+                if (pending_moe) apply_pending_moe(*pending_moe, W - 1, 1);
+                const bool head_h = mat_wants_half(head, 1);
+                nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, output_norm, x_buf,
+                                                head_h ? input_half : nullptr, H, cfg.rms_eps, 1, s());
+                project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
+            }
+        }
+
+        if (do_sample) sample_tokens(1, uint32_t(wpos + W), nullptr, &next, need_logits_on_rank0, client, /*is_prefill=*/true);
+        else synchronize();
+        if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+        position = uint32_t(wpos + W);
+        valid = true;
+        return next;
+    } catch (const PrefillCancelled &) {
+        throw;
+    } catch (...) {
+        fail();
+        throw;
+    }
+}
+
+}  // namespace tqllm

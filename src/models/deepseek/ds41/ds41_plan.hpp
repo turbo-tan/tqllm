@@ -283,15 +283,7 @@ inline size_t ds41_peer_drip_budget(double relay_wait_us, double bytes_per_us,
 inline size_t ds41_peer_async_promote_budget(bool multi_gpu, double relay_wait_us,
                                              double pcie_h2d_gbps, double drip_bw_bpus,
                                              size_t max_slot_bytes) {
-    if (!multi_gpu || !max_slot_bytes) return 1;
-    constexpr size_t kMaxPeerPromotes = 3;
-    const size_t ceiling = kMaxPeerPromotes * max_slot_bytes;
-    if (relay_wait_us <= 0.0) return ceiling;
-    const double bw_bpus = (pcie_h2d_gbps > 0.0)
-                               ? (pcie_h2d_gbps * 1000.0)
-                               : (drip_bw_bpus > 0.0 ? drip_bw_bpus : 12000.0);
-    const size_t window_b = size_t(std::max(0.0, 0.35 * relay_wait_us * bw_bpus * 0.5));
-    return std::min(ceiling, std::max(max_slot_bytes, window_b));
+    return host_tier_peer_async_promote_budget(multi_gpu, relay_wait_us, pcie_h2d_gbps, drip_bw_bpus, max_slot_bytes);
 }
 
 // Estimate average resident expert slots per layer for multi-GPU layer-split cost balancing from real
@@ -1056,71 +1048,15 @@ inline BankLedger::Ops ds41_ledger_ops(std::shared_ptr<Ds41BorrowHot> hot, Ds41B
     return ops;
 }
 
-struct Ds41MissPartition {
-    std::vector<int> gpu_idx;  // indices into `tok_counts` assigned to GPU transient scratch (descending token count)
-    std::vector<int> cpu_idx;  // indices into `tok_counts` assigned to CPU lane
-};
+using Ds41MissPartition = HostTierMissPartition;
 
-// Partition RAM-resident cold misses between GPU transient scratch (PCIe H2D + Tensor Core) and CPU lane
-// (DDR + SIMD) to minimize combined makespan max(T_gpu, T_cpu, T_ddr). Assigns highest-token-count experts to
-// GPU first because multi-token experts amortize PCIe DMA while scaling linearly on CPU. When `ddr_gbps > 0`,
-// models the shared host memory controller floor so PCIe offload is skipped when CPU alone already saturates DDR.
 inline Ds41MissPartition ds41_partition_cpu_gpu_misses(const std::vector<int> &tok_counts, size_t slot_bytes,
                                                        int cpu_threads, double pcie_gbps, double gpu_busy_ms,
                                                        double gpu_overlap_credit_ms, int max_gpu_experts = 64,
                                                        const HostTierCpuTiming *cpu_cost = nullptr,
                                                        double ddr_gbps = 0.0) {
-    Ds41MissPartition out;
-    const int n = int(tok_counts.size());
-    if (n <= 0) return out;
-    if (slot_bytes == 0 || max_gpu_experts <= 0) {
-        out.cpu_idx.resize(size_t(n));
-        for (int i = 0; i < n; ++i) out.cpu_idx[size_t(i)] = i;
-        return out;
-    }
-    const double eff_pcie = std::clamp(pcie_gbps > 0.0 ? pcie_gbps : 13.0, 4.0, 128.0);
-    const double eff_ddr = ddr_gbps > 0.0 ? std::clamp(ddr_gbps, 4.0, 2000.0) : 0.0;
-    const double bytes_mb = double(slot_bytes) / 1.0e6;
-    const double cpu_scale = (double(slot_bytes) / 12.0e6) * (8.0 / double(std::max(1, cpu_threads)));
-    const bool use_cal = cpu_cost && cpu_cost->valid();
-    // Ping-pong GPU transient scratch hides compute behind PCIe DMA (one-time ~0.05 ms wave launch + ~0.006 ms/tok).
-    auto t_gpu = [&](int nt) { return (bytes_mb / eff_pcie) + 0.006 * double(std::max(1, nt)); };
-    auto t_cpu = [&](int nt) {
-        if (use_cal) return cpu_cost->estimate_ms(nt);
-        const int k = std::max(1, nt);
-        const int passes = (k + 3) / 4;  // AVX2 X3 kernel processes <= 4 tokens per weight pass
-        return cpu_scale * (0.60 * double(passes) + 0.14 * double(k));
-    };
-
-    std::vector<int> order(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) order[size_t(i)] = i;
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        if (tok_counts[size_t(a)] != tok_counts[size_t(b)]) return tok_counts[size_t(a)] > tok_counts[size_t(b)];
-        return a < b;
-    });
-
-    double cpu_rem = 0.0;
-    for (int i : order) cpu_rem += t_cpu(tok_counts[size_t(i)]);
-    const double base_gpu = std::max(0.0, gpu_busy_ms);
-    double best_mk = std::max(base_gpu, cpu_rem);
-    int best_k = 0;
-    double cur_gpu = base_gpu + 0.05 - std::max(0.0, gpu_overlap_credit_ms);
-    double cur_cpu = cpu_rem;
-    const double ddr_floor = eff_ddr > 0.0 ? (double(n) * bytes_mb / eff_ddr + 0.04) : 0.0;
-    const int lim = std::min(n, max_gpu_experts);
-    for (int k = 1; k <= lim; ++k) {
-        const int nt = tok_counts[size_t(order[size_t(k - 1)])];
-        cur_gpu += t_gpu(nt);
-        cur_cpu = std::max(0.0, cur_cpu - t_cpu(nt));
-        const double mk = std::max(std::max(std::max(0.0, cur_gpu), cur_cpu), ddr_floor);
-        if (mk < best_mk - 0.02) {
-            best_mk = mk;
-            best_k = k;
-        }
-    }
-    out.gpu_idx.assign(order.begin(), order.begin() + best_k);
-    out.cpu_idx.assign(order.begin() + best_k, order.end());
-    return out;
+    return host_tier_partition_cpu_gpu_misses(tok_counts, slot_bytes, cpu_threads, pcie_gbps, gpu_busy_ms,
+                                              gpu_overlap_credit_ms, max_gpu_experts, cpu_cost, ddr_gbps);
 }
 
 // Select lightest RAM-resident cold experts to offload to the concurrent CPU lane during layer-major prefill

@@ -283,6 +283,7 @@ struct NemoChonkCuda final : Engine {
         size_t cached = 0;
         size_t sys_target = 0;
         size_t anchor_target = 0;
+        bool allow_super = false;
         std::chrono::steady_clock::time_point start;
     } pf_session;
 
@@ -332,9 +333,10 @@ struct NemoChonkCuda final : Engine {
     struct EventFree { void operator()(cudaEvent_t ev) const { cudaEventDestroy(ev); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev, cpu_out_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev, cpu_out_ev, mtp_embed_ev;
     std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> lot_slots_ev;
     bool cpu_out_pending = false;
+    bool mtp_embed_pending = false;
     std::array<bool, 2> lot_slots_pending{false, false};
     int lot_slots_buf = 0;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
@@ -392,6 +394,20 @@ struct NemoChonkCuda final : Engine {
     std::vector<uint8_t> moe_res_first_eligible;
     std::vector<int *> moe_full_slot_of_dev;   // [n_local_moe] device slot_of[E] for 100%-resident E/E layers
     std::vector<uint64_t> moe_full_gen;        // [n_local_moe] bank_gen(mi) last uploaded to moe_full_slot_of_dev (0 = inactive)
+    std::vector<size_t> moe_slot_bytes;        // [n_local_moe] bank bytes per expert slot
+    size_t max_moe_slot_bytes = 0;
+    std::vector<HostTierCpuTiming> moe_cpu_cost;  // [n_local_moe] calibrated cold-RAM CPU timing
+    double pcie_h2d_gbps = 0.0;
+    double host_ddr_gbps = 0.0;
+    bool cpu_lane_calibrated = false;
+    struct PendingAsyncPromote {
+        int moe_idx = -1;
+        int expert_id = -1;
+        float gain = 0.0f;
+        bool defer_heat = false;
+    };
+    std::vector<PendingAsyncPromote> pending_async_promotes;
+    double last_relay_wait_us = 0.0;
     std::vector<float> cpu_x_f32;
 
     bool cpu_lane_active(int moe_idx) const {
@@ -487,6 +503,7 @@ struct NemoChonkCuda final : Engine {
     // Setup helpers
     void load_weights(const GgufFile & g);
     size_t setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail);
+    void calibrate_cpu_lane_once();
     void allocate_state();
     void ensure_verify_snapshots();
     void ensure_indexer_scores(int n, int seq_len);
@@ -507,7 +524,7 @@ struct NemoChonkCuda final : Engine {
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n);
     void project_head_rows(const float * x_in, const __half * x_h, float * out, int n);
     void run_gdp_layer(const NemoChonkLayer & w, int n, const __half * x_h, bool save_verify);
-    void run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h);
+    void run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h, bool kv_only = false);
     void run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify);
     void run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h);
     void project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
@@ -521,6 +538,12 @@ struct NemoChonkCuda final : Engine {
     bool try_activate_full_bank(int mi);
     void run_full_bank_experts(int mi, int n);
     bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify, bool is_prefill);
+    void flush_deferred_async_promotes();
+    bool prompt_wants_super_window(int total) const;
+    int choose_super_window(int total) const;
+    uint32_t prefill_super_window(const uint32_t * ids, int wpos, int W, bool do_sample,
+                                  bool need_logits_on_rank0, bool client, bool ingest_mtp,
+                                  uint32_t full_total = 0, uint32_t cached_tokens = 0);
     void run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
                                 bool is_prefill, bool save_verify, bool overlap_ready, bool full_gpu = false);
     void run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify);
@@ -533,7 +556,7 @@ struct NemoChonkCuda final : Engine {
     void run_trunk(const uint32_t * ids, int pos, int n, bool is_prefill, bool save_verify, float * capture);
     void relay_streams(bool send, int n);
     void sample_tokens(int n, uint32_t first_pos, const uint32_t * verify_ids, uint32_t * out,
-                       bool need_logits_on_rank0, bool client);
+                       bool need_logits_on_rank0, bool client, bool is_prefill = false);
     uint32_t forward(const uint32_t * ids, int pos, int n, bool sample, float * capture,
                      bool is_prefill, bool need_logits_on_rank0, bool client, bool ingest_mtp = false);
     void forward_verify(const uint32_t * ids, int pos, int n, uint32_t * next_out, bool client);

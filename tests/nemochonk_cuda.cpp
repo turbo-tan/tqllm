@@ -1135,6 +1135,63 @@ void test_mtp_draft_prob_kernels() {
     std::fprintf(stderr, "nemochonk-cuda: argmax_top1_prob + token_softmax_prob OK\n");
 }
 
+void test_super_window_kernels() {
+    Rng rng(9911);
+    const int W = 37, L = 192, K = 4, count = 29;
+    std::vector<float> src_f = rng.vec(size_t(W * L), 0.7f);
+    std::vector<__half> src_h(src_f.size());
+    for (size_t i = 0; i < src_f.size(); ++i) src_h[i] = __float2half(src_f[i]);
+    std::vector<int> gather_idx(count);
+    for (int r = 0; r < count; ++r) gather_idx[size_t(r)] = (r == 3) ? -1 : ((r * 7) % W);
+
+    DevBuf<__half> d_src(src_h.size()), d_gout(size_t(count * L));
+    DevBuf<int> d_gidx(count);
+    d_src.upload(src_h);
+    d_gidx.upload(gather_idx);
+    gather_rows_h(d_src.p, d_gidx.p, d_gout.p, count, L, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const auto gout = d_gout.download(size_t(count * L));
+    for (int r = 0; r < count; ++r) {
+        const int src_r = gather_idx[size_t(r)];
+        for (int d = 0; d < L; ++d) {
+            const float want = (src_r < 0) ? 0.0f : __half2float(src_h[size_t(src_r * L + d)]);
+            CHECK(__half2float(gout[size_t(r * L + d)]) == want);
+        }
+    }
+
+    // Weighted scatter-add: multiple assignments map to the same token, plus a skipped -1 row
+    const std::vector<float> weights = rng.vec(size_t(W * K), 0.6f);
+    const std::vector<float> rows_f = rng.vec(size_t(count * L), 0.5f);
+    std::vector<__nv_bfloat16> rows_b(rows_f.size());
+    for (size_t i = 0; i < rows_f.size(); ++i) rows_b[i] = __float2bfloat16(rows_f[i]);
+    std::vector<int> asg_idx(count);
+    for (int r = 0; r < count; ++r) asg_idx[size_t(r)] = (r == 5) ? -1 : ((r * 3) % (W * K));
+
+    std::vector<float> ref_acc(size_t(W * L), 0.0f);
+    for (int r = 0; r < count; ++r) {
+        const int a = asg_idx[size_t(r)];
+        if (a < 0) continue;
+        const int tok = a / K;
+        const float w = weights[size_t(a)];
+        for (int d = 0; d < L; ++d) {
+            ref_acc[size_t(tok * L + d)] += w * __bfloat162float(rows_b[size_t(r * L + d)]);
+        }
+    }
+
+    DevBuf<__nv_bfloat16> d_rows(rows_b.size());
+    DevBuf<int> d_aidx(count);
+    DevBuf<float> d_w(weights.size()), d_acc(ref_acc.size());
+    d_rows.upload(rows_b);
+    d_aidx.upload(asg_idx);
+    d_w.upload(weights);
+    CHECK(cudaMemset(d_acc.p, 0, ref_acc.size() * sizeof(float)) == cudaSuccess);
+    weighted_scatter_add_bf16_f32(d_rows.p, d_aidx.p, d_w.p, d_acc.p, count, L, K, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const double diff = max_diff(ref_acc, d_acc.download(ref_acc.size()));
+    std::fprintf(stderr, "nemochonk-cuda: gather_rows_h + weighted_scatter_add_bf16_f32 max_diff=%.7f\n", diff);
+    CHECK(diff < 1e-5);
+}
+
 }  // namespace
 
 int main() {
@@ -1153,6 +1210,7 @@ int main() {
     test_2mat_host_tier_cpu_exec_mxfp4();
     test_mtp_cat_norms_and_hc_raw_out();
     test_mtp_draft_prob_kernels();
+    test_super_window_kernels();
     test_mxfp4_subwarp_tail_rows();
 
     std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);

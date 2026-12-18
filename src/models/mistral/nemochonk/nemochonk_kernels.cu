@@ -173,6 +173,32 @@ __global__ void scatter_rows_bf16_k(const __nv_bfloat16 * __restrict__ src, cons
     dst[size_t(out_r) * size_t(width) + d] = src[size_t(r) * size_t(width) + d];
 }
 
+__global__ void gather_rows_h_k(const __half * __restrict__ src, const int * __restrict__ src_idx,
+                                __half * __restrict__ dst, int count, int width) {
+    const int r = blockIdx.y;
+    if (r >= count) return;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= width) return;
+    const int in_r = src_idx[r];
+    dst[size_t(r) * size_t(width) + size_t(d)] = (in_r >= 0) ? src[size_t(in_r) * size_t(width) + size_t(d)] : __float2half(0.0f);
+}
+
+__global__ void weighted_scatter_add_bf16_f32_k(const __nv_bfloat16 * __restrict__ src,
+                                                const int * __restrict__ asg_idx,
+                                                const float * __restrict__ weights,
+                                                float * __restrict__ dst, int count, int width, int top_k) {
+    const int r = blockIdx.y;
+    if (r >= count) return;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= width) return;
+    const int a = asg_idx[r];
+    if (a < 0) return;
+    const int tok = a / top_k;
+    const float w = weights[a];
+    const float v = __bfloat162float(src[size_t(r) * size_t(width) + size_t(d)]);
+    atomicAdd(&dst[size_t(tok) * size_t(width) + size_t(d)], w * v);
+}
+
 template <int N>
 struct SplitPlan {
     float * dst[N];
@@ -445,6 +471,24 @@ void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bflo
     const dim3 grid((width + threads - 1) / threads, count);
     scatter_rows_bf16_k<<<grid, threads, 0, s>>>(src, dst_idx, dst, count, width);
     check_launch("scatter_rows_bf16");
+}
+
+void gather_rows_h(const __half * src, const int * src_idx, __half * dst,
+                   int count, int width, cudaStream_t s) {
+    if (count <= 0 || width <= 0) return;
+    const int threads = 256;
+    const dim3 grid((width + threads - 1) / threads, count);
+    gather_rows_h_k<<<grid, threads, 0, s>>>(src, src_idx, dst, count, width);
+    check_launch("gather_rows_h");
+}
+
+void weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_idx, const float * weights,
+                                   float * dst, int count, int width, int top_k, cudaStream_t s) {
+    if (count <= 0 || width <= 0 || top_k <= 0) return;
+    const int threads = 256;
+    const dim3 grid((width + threads - 1) / threads, count);
+    weighted_scatter_add_bf16_f32_k<<<grid, threads, 0, s>>>(src, asg_idx, weights, dst, count, width, top_k);
+    check_launch("weighted_scatter_add_bf16_f32");
 }
 
 void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s) {

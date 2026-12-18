@@ -5,7 +5,9 @@
 // Supports GGML_X3 (EXL3 mul1 trellis via cpu_x3), GGUF/bank-packed K-quant/Q8_0/MXFP4/NVFP4 layouts
 // (via cpu_kquant), and all bank-packed IQ/Q2_K/Q3_K/NVFP4G layouts (via cpu_iq), deduplicating shared
 // experts across multi-token speculative verify batches.
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -175,5 +177,91 @@ private:
     std::exception_ptr async_err_;
     std::thread async_thread_;
 };
+
+struct HostTierMissPartition {
+    std::vector<int> gpu_idx;  // indices into `tok_counts` assigned to GPU transient scratch (descending token count)
+    std::vector<int> cpu_idx;  // indices into `tok_counts` assigned to CPU lane
+};
+
+// Partition RAM-resident cold misses between GPU transient scratch (PCIe H2D + Tensor Core) and CPU lane
+// (DDR + SIMD) to minimize combined makespan max(T_gpu, T_cpu, T_ddr). Assigns highest-token-count experts to
+// GPU first because multi-token experts amortize PCIe DMA while scaling linearly on CPU. When `ddr_gbps > 0`,
+// models the shared host memory controller floor so PCIe offload is skipped when CPU alone already saturates DDR.
+inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
+        const std::vector<int> & tok_counts, size_t slot_bytes,
+        int cpu_threads, double pcie_gbps, double gpu_busy_ms,
+        double gpu_overlap_credit_ms, int max_gpu_experts = 64,
+        const HostTierCpuTiming * cpu_cost = nullptr,
+        double ddr_gbps = 0.0) {
+    HostTierMissPartition out;
+    const int n = int(tok_counts.size());
+    if (n <= 0) return out;
+    if (slot_bytes == 0 || max_gpu_experts <= 0) {
+        out.cpu_idx.resize(size_t(n));
+        for (int i = 0; i < n; ++i) out.cpu_idx[size_t(i)] = i;
+        return out;
+    }
+    const double eff_pcie = std::clamp(pcie_gbps > 0.0 ? pcie_gbps : 13.0, 4.0, 128.0);
+    const double eff_ddr = ddr_gbps > 0.0 ? std::clamp(ddr_gbps, 4.0, 2000.0) : 0.0;
+    const double bytes_mb = double(slot_bytes) / 1.0e6;
+    const double cpu_scale = (double(slot_bytes) / 12.0e6) * (8.0 / double(std::max(1, cpu_threads)));
+    const bool use_cal = cpu_cost && cpu_cost->valid();
+    auto t_gpu = [&](int nt) { return (bytes_mb / eff_pcie) + 0.006 * double(std::max(1, nt)); };
+    auto t_cpu = [&](int nt) {
+        if (use_cal) return cpu_cost->estimate_ms(nt);
+        const int k = std::max(1, nt);
+        const int passes = (k + 3) / 4;
+        return cpu_scale * (0.60 * double(passes) + 0.14 * double(k));
+    };
+
+    std::vector<int> order(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) order[size_t(i)] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        if (tok_counts[size_t(a)] != tok_counts[size_t(b)]) return tok_counts[size_t(a)] > tok_counts[size_t(b)];
+        return a < b;
+    });
+
+    double cpu_rem = 0.0;
+    for (int i : order) cpu_rem += t_cpu(tok_counts[size_t(i)]);
+    const double base_gpu = std::max(0.0, gpu_busy_ms);
+    double best_mk = std::max(base_gpu, cpu_rem);
+    int best_k = 0;
+    double cur_gpu = base_gpu + 0.05 - std::max(0.0, gpu_overlap_credit_ms);
+    double cur_cpu = cpu_rem;
+    const double ddr_floor = eff_ddr > 0.0 ? (double(n) * bytes_mb / eff_ddr + 0.04) : 0.0;
+    const int lim = std::min(n, max_gpu_experts);
+    for (int k = 1; k <= lim; ++k) {
+        const int nt = tok_counts[size_t(order[size_t(k - 1)])];
+        cur_gpu += t_gpu(nt);
+        cur_cpu = std::max(0.0, cur_cpu - t_cpu(nt));
+        const double mk = std::max(std::max(std::max(0.0, cur_gpu), cur_cpu), ddr_floor);
+        if (mk < best_mk - 0.02) {
+            best_mk = mk;
+            best_k = k;
+        }
+    }
+    out.gpu_idx.assign(order.begin(), order.begin() + best_k);
+    out.cpu_idx.assign(order.begin() + best_k, order.end());
+    return out;
+}
+
+// Time-budgeted async VRAM promotion byte cap:
+// - Single-GPU (!multi_gpu): returns 1 (promote_async_batch admits at most 1 valid item per step).
+// - Multi-GPU (multi_gpu): keeps total DMA (up to ~2x slot bytes for D2H demote + H2D promote)
+//   within 35% of the measured peer relay wait window, clamped to [1, 3] * max_slot_bytes.
+inline size_t host_tier_peer_async_promote_budget(bool multi_gpu, double relay_wait_us,
+                                                  double pcie_h2d_gbps, double drip_bw_bpus,
+                                                  size_t max_slot_bytes) {
+    if (!multi_gpu || !max_slot_bytes) return 1;
+    constexpr size_t kMaxPeerPromotes = 3;
+    const size_t ceiling = kMaxPeerPromotes * max_slot_bytes;
+    if (!std::isfinite(relay_wait_us) || relay_wait_us <= 0.0) return ceiling;
+    const double bw_bpus = (std::isfinite(pcie_h2d_gbps) && pcie_h2d_gbps > 0.0)
+                               ? (pcie_h2d_gbps * 1000.0)
+                               : ((std::isfinite(drip_bw_bpus) && drip_bw_bpus > 0.0) ? drip_bw_bpus : 12000.0);
+    const double raw_b = 0.35 * relay_wait_us * bw_bpus * 0.5;
+    if (!std::isfinite(raw_b) || raw_b >= double(ceiling)) return ceiling;
+    return std::max(max_slot_bytes, size_t(std::max(0.0, raw_b)));
+}
 
 }  // namespace tqllm

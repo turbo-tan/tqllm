@@ -143,6 +143,7 @@ bool NemoChonkCuda::drain_streams() noexcept {
                                            : (miss_stream ? cudaStreamSynchronize(miss_stream.get()) : cudaSuccess);
     const bool drip_ok = bank ? bank->quiesce_drip_noexcept() : true;
     cpu_out_pending = false;
+    mtp_embed_pending = false;
     lot_slots_pending = {false, false};
     return main_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
 }
@@ -153,6 +154,7 @@ void NemoChonkCuda::clear_pending_verify() noexcept {
             try { bank->commit_verify_heat(mi, nullptr, 0, 0); } catch (...) {}
         }
     }
+    pending_async_promotes.clear();
     verify_pending = VerifyPending{};
 }
 
@@ -166,6 +168,7 @@ void NemoChonkCuda::fail() noexcept {
     mtp.kv_pos = 0;
     mtp.has_prev_h = false;
     mtp.pending_toks.clear();
+    pending_async_promotes.clear();
     clear_pending_verify();
     if (tp) {
         unusable = true;
@@ -232,6 +235,10 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     cudaEvent_t cev = nullptr;
     nemochonk_check(cudaEventCreateWithFlags(&cev, cudaEventDisableTiming), "creating CPU-lane output CUDA event");
     cpu_out_ev.reset(cev);
+    cudaEvent_t mev = nullptr;
+    nemochonk_check(cudaEventCreateWithFlags(&mev, cudaEventBlockingSync | cudaEventDisableTiming),
+                    "creating MTP embed CUDA event");
+    mtp_embed_ev.reset(mev);
     for (int b = 0; b < 2; ++b) {
         cudaEvent_t lev = nullptr;
         nemochonk_check(cudaEventCreateWithFlags(&lev, cudaEventBlockingSync | cudaEventDisableTiming),
@@ -928,9 +935,12 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         // p = 0 (gate) intentionally empty for 2-matrix NemoChonk MoE; p = 1 (up), p = 2 (down).
         bind_proj(1, up_name, tu, wfu, stu, axu);
         bind_proj(2, dn_name, td, wfd, std_, axd);
+        const WeightFormat * rfu = wfu ? wfu->runtime_expert_format() : nullptr;
+        const WeightFormat * rfd = wfd ? wfd->runtime_expert_format() : nullptr;
         moe_res_first_eligible[size_t(mi)] =
-            (wfu && wfd && (tu.type == GGML_MXFP4 || wfu->u4h_id() >= 0) &&
-             (td.type == GGML_MXFP4 || wfd->u4h_id() >= 0)) ? 1 : 0;
+            (rfu && rfd &&
+             (tu.type == GGML_MXFP4 || rfu->expert_kernel_id() >= 0) &&
+             (td.type == GGML_MXFP4 || rfd->expert_kernel_id() >= 0)) ? 1 : 0;
     };
 
     for (int blk = lo; blk < hi; ++blk) {
@@ -966,6 +976,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         max_slot_b = std::max(max_slot_b, sb);
         total_all_experts_b += sb * size_t(cfg.n_expert);
     }
+    moe_slot_bytes = slot_bytes;
+    max_moe_slot_bytes = max_slot_b;
+    moe_cpu_cost.assign(size_t(n_local_moe), HostTierCpuTiming{});
     host_tier_total_experts_b = total_all_experts_b;
 
     size_t model_all_experts_b = 0;
@@ -1276,6 +1289,114 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     return planned_exp;
 }
 
+void NemoChonkCuda::calibrate_cpu_lane_once() {
+    if (cpu_lane_calibrated) return;
+    cpu_lane_calibrated = true;
+    if (!cpu_exec) return;
+
+    int coherent = 0;
+    {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) {
+            coherent = 0;
+            (void)cudaGetLastError();
+        }
+    }
+
+    // 1) Measure actual pinned-host -> device PCIe H2D link speed (~15 ms).
+    pcie_h2d_gbps = 12.0;
+    if (!coherent) {
+        constexpr size_t kProbeBytes = size_t(16) << 20;
+        constexpr int kWarmups = 4;
+        constexpr int kSamples = 5;
+        void * h_tmp = nullptr;
+        void * d_tmp = nullptr;
+        cudaEvent_t ev0 = nullptr;
+        cudaEvent_t ev1 = nullptr;
+        const bool ok_alloc = cudaMallocHost(&h_tmp, kProbeBytes) == cudaSuccess &&
+                              cudaMalloc(&d_tmp, kProbeBytes) == cudaSuccess &&
+                              cudaEventCreate(&ev0) == cudaSuccess &&
+                              cudaEventCreate(&ev1) == cudaSuccess;
+        if (ok_alloc) {
+            std::memset(h_tmp, 0, kProbeBytes);
+            cudaStream_t ps = bank_miss_stream ? bank_miss_stream : (miss_stream ? miss_stream.get() : s());
+            bool ok = true;
+            for (int w = 0; w < kWarmups && ok; ++w) {
+                ok = cudaMemcpyAsync(d_tmp, h_tmp, kProbeBytes, cudaMemcpyHostToDevice, ps) == cudaSuccess;
+            }
+            if (ok) ok = cudaStreamSynchronize(ps) == cudaSuccess;
+            std::vector<double> samples;
+            samples.reserve(size_t(kSamples));
+            for (int r = 0; r < kSamples && ok; ++r) {
+                const bool ok_copy = cudaEventRecord(ev0, ps) == cudaSuccess &&
+                                     cudaMemcpyAsync(d_tmp, h_tmp, kProbeBytes, cudaMemcpyHostToDevice, ps) == cudaSuccess &&
+                                     cudaMemcpyAsync(d_tmp, h_tmp, kProbeBytes, cudaMemcpyHostToDevice, ps) == cudaSuccess &&
+                                     cudaEventRecord(ev1, ps) == cudaSuccess &&
+                                     cudaEventSynchronize(ev1) == cudaSuccess;
+                float ms = 0.0f;
+                if (ok_copy && cudaEventElapsedTime(&ms, ev0, ev1) == cudaSuccess && ms > 0.05f) {
+                    samples.push_back((2.0 * double(kProbeBytes)) / (double(ms) * 1.0e6));
+                } else {
+                    ok = false;
+                }
+            }
+            if (!ok) {
+                // Drain any in-flight async copies on `ps` before freeing `h_tmp`/`d_tmp` and clear latched error.
+                (void)cudaStreamSynchronize(ps);
+                (void)cudaGetLastError();
+            }
+            if (!samples.empty()) {
+                std::sort(samples.begin(), samples.end());
+                const double gbps = samples[(samples.size() * 3u) / 4u];
+                pcie_h2d_gbps = std::clamp(gbps, 4.0, 128.0);
+            }
+        } else {
+            (void)cudaGetLastError();
+        }
+        if (ev0) (void)cudaEventDestroy(ev0);
+        if (ev1) (void)cudaEventDestroy(ev1);
+        if (d_tmp) (void)cudaFree(d_tmp);
+        if (h_tmp) (void)cudaFreeHost(h_tmp);
+    }
+
+    // 2) Measure sustained host DDR streaming read bandwidth (~5 ms).
+    host_ddr_gbps = cpu_exec->measure_ddr_gbps();
+
+    // 3) Cold-RAM per-class CPU kernel calibration (~10 ms/class).
+    struct CalParkGuard {
+        HostTierCpuExec * exec;
+        ~CalParkGuard() { if (exec) exec->park(); }
+    } park_guard{cpu_exec.get()};
+    using CalKey = std::tuple<uint32_t, uint32_t, uint32_t, uint8_t, uint32_t,
+                              size_t, size_t, size_t, size_t, size_t, size_t>;
+    std::map<CalKey, HostTierCpuTiming> cal_cache;
+    double cpu_bw_sum = 0.0;
+    int cpu_bw_n = 0;
+    int elig_n = 0;
+    for (int mi = 0; mi < n_local_moe; ++mi) {
+        if (size_t(mi) >= moe_cpu_eligible.size() || !moe_cpu_eligible[size_t(mi)]) continue;
+        ++elig_n;
+        const auto & d = moe_cpu_desc[size_t(mi)];
+        uint32_t clamp_bits = 0;
+        std::memcpy(&clamp_bits, &d.relu_clamp, sizeof(clamp_bits));
+        const CalKey key{d.gate_type, d.up_type, d.down_type, uint8_t(d.activation), clamp_bits,
+                         d.piece[0], d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5]};
+        auto it = cal_cache.find(key);
+        if (it == cal_cache.end()) {
+            it = cal_cache.emplace(key, cpu_exec->calibrate(d)).first;
+        }
+        moe_cpu_cost[size_t(mi)] = it->second;
+        if (it->second.valid() && size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
+            cpu_bw_sum += double(moe_slot_bytes[size_t(mi)]) / (it->second.estimate_ms(1) * 1.0e6);
+            ++cpu_bw_n;
+        }
+    }
+    const double avg_cpu_gbps = cpu_bw_n > 0 ? (cpu_bw_sum / double(cpu_bw_n)) : 0.0;
+    std::fprintf(stderr, "nemochonk: blocks %d..%d, host-tier CPU lane calibrated (%d/%d MoE, %d threads, %.1f GB/s PCIe, %.1f GB/s DDR, %.1f GB/s CPU)\n",
+                 lo, hi - 1, elig_n, n_local_moe, cpu_exec->threads(), pcie_h2d_gbps, host_ddr_gbps, avg_cpu_gbps);
+}
+
 void NemoChonkCuda::fit_host_tier() {
     if (!host_tier || !bank || host_tier->chunks() <= 0 || host_tier_min_viable_chunks > host_tier->chunks()) return;
     const size_t chunk_b = host_tier->chunk_bytes();
@@ -1313,6 +1434,7 @@ void NemoChonkCuda::fit_host_tier() {
                 if (host_tier->attached(k)) (void)cudaFreeHost(host_tier->detach(k));
             }
         } else {
+            if (!cpu_lane_calibrated) calibrate_cpu_lane_once();
             for (int k = 0; k < host_tier->chunks(); ++k) {
                 if (host_tier->attached(k)) continue;
                 if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;
