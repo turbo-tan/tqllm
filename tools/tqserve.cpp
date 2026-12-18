@@ -939,12 +939,14 @@ int main(int argc, char ** argv) {
                         next = nullptr;
                         drain = false;
                     }
+                    if (tqserve::context_lost()) continue;
                     try {
                         model.select_slot(0);
                         if (do_drain) model.drain_idle();
-                        if (!p.empty()) model.prefill_ahead(0, p);
+                        if (!p.empty() && !model.prefill_ahead(0, p)) (void) tqserve::check_cuda_context();
                     } catch (const std::exception & e) {
                         std::cerr << "tqserve: idle prefill failed: " << e.what() << "\n";
+                        (void) tqserve::check_cuda_context();
                     }
                 }
             }
@@ -1054,7 +1056,7 @@ int main(int argc, char ** argv) {
                 running = 0;
                 break;
             }
-            const bool kv_idle = !scheduler && inflight == 0 && model.kv_idle_pending();
+            const bool kv_idle = !scheduler && inflight == 0 && !tqserve::context_lost() && model.kv_idle_pending();
             if (kv_idle || idle.enabled()) {  // idle: compact one old block or wake at idle-exit deadline
                 auto pf = tqnet::poll_entry(listener, POLLIN);
                 const int wait_ms = kv_idle ? 20 : idle.poll_ms(inflight.load());
@@ -1421,7 +1423,7 @@ int main(int argc, char ** argv) {
                         else out.close(generated);
                         if (!prefill_ahead(generated) && !scheduler && generated.error.empty()) ahead_worker.post_drain();
                     }
-                    if (!scheduler && model.available()) model.set_continuation(0);  // release a thinking budget's held phase 1 state
+                    if (!scheduler && model.available() && !tqserve::context_lost()) model.set_continuation(0);  // release a thinking budget's held phase 1 state
                     if (parsed.observation) parsed.observation->finish();
                     heartbeat.stop();  // before the socket closes (its number may be reused at once)
                     tqnet::close(client);
@@ -1494,7 +1496,7 @@ int main(int argc, char ** argv) {
                         generated = run(parsed);
                         if (generated.error.empty()) post_reply = generated;
                     }
-                    if (!scheduler && model.available()) model.set_continuation(0);
+                    if (!scheduler && model.available() && !tqserve::context_lost()) model.set_continuation(0);
                     if (generated.error.empty() && generated.finish_reason == "cancelled") {
                         if (parsed.observation) parsed.observation->finish("cancelled");
                         std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");

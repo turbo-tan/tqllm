@@ -200,7 +200,7 @@ private:
     // them and only while no request of this box's own is in a slot (src/experts/expert_parallel.hpp)
     tqllm::ExpertParallel * ep_helper() const { return f_.cp && f_.cp->run.experts && f_.cp->run.experts->rank() == 1 ? f_.cp->run.experts.get() : nullptr; }
     std::unique_lock<std::recursive_mutex> ep_lock() { auto * e = ep_helper(); return e ? e->lock() : std::unique_lock<std::recursive_mutex>(); }
-    void ep_note_state() { if (auto * e = ep_helper()) e->note_idle(); }  // under ep_lock: idle again -> lease to rank 0
+    void ep_note_state() noexcept { try { if (auto * e = ep_helper()) e->note_idle(); } catch (...) {} }  // under ep_lock: idle again -> lease to rank 0
     std::function<void()> first_token_hook_;  // set_first_token_hook
     tqllm::Dflash2Drafter::EmbedFn dfl_embed();
     tqllm::Dflash2Drafter::HeadFn dfl_head();
@@ -251,7 +251,12 @@ public:
         const auto lk = ep_lock();
         auto & sl = slots_[size_t(s)];
         sl.done_ = true; sl.serving_ = false; ep_note_state();
-        try { if (sl.model_) { if (sl.model_->mtp_pending) (void) sl.model_->mtp_batch_end(); cudaDeviceSynchronize(); cudaGetLastError(); sl.model_.reset(); } } catch (...) {}
+        if (sl.model_) {
+            try { if (sl.model_->mtp_pending) (void) sl.model_->mtp_batch_end(); } catch (...) {}
+            (void) cudaDeviceSynchronize();
+            (void) cudaGetLastError();
+            sl.model_.reset();
+        }
         sl.snap_ = sl.live_ = 0; sl.drop_alt(); sl.drop_grid(); sl.drop_block();
         sl.img_pending_ = {}; sl.imgs_.clear(); sl.seq_.clear(); sl.held_seq_.clear(); sl.held_ = 0;
     }

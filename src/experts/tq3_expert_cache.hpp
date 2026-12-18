@@ -217,8 +217,8 @@ public:
     // Hits (last_missed() == 0 per assignment) can run while misses land.
     cudaStream_t set_miss_stream(cudaStream_t);
     // A sequence's stream that ends: unbinds only when `mine` is the stream bound last (np > 1: another sequence's
-    // binding stays, so its misses keep the copy engine)
-    void release_miss_stream(cudaStream_t mine);
+    // binding stays, so its misses keep the copy engine). Destructor-safe: never throws after a CUDA fault.
+    void release_miss_stream(cudaStream_t mine) noexcept;
     void set_staged_misses(bool enabled);
     // prepare() can enqueue misses on a separate stream (including loader-repacked misses). Call wait_misses()
     // before consuming missed slots.

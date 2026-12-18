@@ -247,10 +247,8 @@ void MixedExpertCache::set_loader_drip(bool on) { state_->loader_drip = on; }
 cudaStream_t MixedExpertCache::set_miss_stream(cudaStream_t m) {
     auto & s = *state_;
     if (!m) {
-        s.drip_quiesce();
-        if (s.own_miss) checked(cudaStreamSynchronize(s.own_miss));
-        checked(s.raw_repack.sync_split());
-        s.miss_stream = nullptr; s.bound = nullptr; return nullptr;
+        checked(s.unbind_miss_stream());
+        return nullptr;
     }
     s.bound = m;
     if (!s.own_miss) {
@@ -259,7 +257,9 @@ cudaStream_t MixedExpertCache::set_miss_stream(cudaStream_t m) {
     }
     return s.miss_stream = s.own_miss;
 }
-void MixedExpertCache::release_miss_stream(cudaStream_t mine) { if (mine && state_->bound == mine) set_miss_stream(nullptr); }
+void MixedExpertCache::release_miss_stream(cudaStream_t mine) noexcept {
+    if (mine && state_->bound == mine) (void) state_->unbind_miss_stream();
+}
 void MixedExpertCache::set_drip_slot_waits(bool on) { auto & s = *state_; s.drip_quiesce(); s.drip_slots = on; }
 void MixedExpertCache::set_prefetch_strict(int from) { state_->pf_strict_from = from; }
 void MixedExpertCache::set_guess_link_depth(int depth) { state_->queue.set_max_inflight(depth); }
@@ -429,23 +429,34 @@ void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool 
     auto & s = *state_;
     if (s.tier && s.tier->cpu_lane_fetch_active())
         throw std::logic_error("mixed cache: cannot replace host tier during active cpu lane fetch");
-    s.drip_quiesce();
+    cudaError_t err = cudaSuccess;
+    auto record = [&](cudaError_t e) { if (err == cudaSuccess && e != cudaSuccess) err = e; };
+    if (s.drip_flying && s.drip) record(cudaStreamSynchronize(s.drip));
+    s.drip_flying = false;
+    s.drip_unmark();
     if (s.tier || !s.tier_evs.empty() || s.scratch_done_valid[0] || s.scratch_done_valid[1]) {
-        checked(cudaStreamSynchronize(s.stream));
-        if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
-        if (s.tier) s.tier->complete(s.tier->mark() + 1);
+        record(cudaStreamSynchronize(s.stream));
+        if (s.miss_stream) record(cudaStreamSynchronize(s.miss_stream));
+        if (s.tier && err == cudaSuccess) s.tier->complete(s.tier->mark() + 1);
     }
     s.tier_clear_evs();
+    if (err != cudaSuccess) tier = nullptr;
     if (!tier) {
         s.scratch_done_valid[0] = s.scratch_done_valid[1] = false;
         s.scratch_has_layout = false;
+        s.prepacked = nullptr;
+    } else {
+        s.prepacked = [tier](int layer, int id) -> const char * { return tier->find(layer, id); };
     }
-    if (tier) { s.prepacked = [tier](int layer, int id) -> const char * { return tier->find(layer, id); }; s.registered = true; }
-    else { s.prepacked = nullptr; s.registered = false; }
-    s.tier = tier; s.tier_prefetch = prefetch; s.tier_copy_back = copy_back; s.tier_scan_bypass = scan_bypass;
-    s.tier_decode_exclusive = decode_exclusive;
+    s.registered = tier != nullptr;
+    s.tier = tier;
+    s.tier_prefetch = tier && prefetch;
+    s.tier_copy_back = tier && copy_back;
+    s.tier_scan_bypass = tier && scan_bypass;
+    s.tier_decode_exclusive = tier && decode_exclusive;
     s.prefill_admit_mask.clear();
     s.prefill_admit_rem.clear();
+    checked(err);
 }
 HostExpertTier * MixedExpertCache::host_tier() const { return state_->tier; }
 void MixedExpertCache::tier_before(cudaStream_t other) {
