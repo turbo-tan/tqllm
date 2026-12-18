@@ -589,7 +589,8 @@ int main(int argc, char ** argv) {
             so.keep_high = true;
         }
         if (tokenizer.special_id("[THINK]") != ~0u && tokenizer.special_id("[/THINK]") != ~0u &&
-            tokenizer.special_id("[TOOL_CALLS]") != ~0u) {  // Mistral Tekken v15 (NemoChonk): [THINK]/[/THINK], [TOOL_CALLS]/[ARGS]
+            tokenizer.special_id("[TOOL_CALLS]") != ~0u &&
+            tokenizer.special_id("[ARGS]") != ~0u) {  // Mistral Tekken v15 (NemoChonk): [THINK]/[/THINK], [TOOL_CALLS]/[ARGS]
             auto & so = tqserve::serve_options();
             so.think_open = "[THINK]";
             so.think_close = "[/THINK]";
@@ -1335,39 +1336,28 @@ int main(int argc, char ** argv) {
                             ? tokenizer.encode(parsed.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
                                                parsed.literal_ranges.empty() ? nullptr : &parsed.literal_ranges)
                             : parsed.prompt_ids;
-                        auto phase1 = parsed;  // thinking budget, streamed: single StreamWriter across token-ID Phase 1 + Phase 2
-                        phase1.prompt_ids = base_ids;
-                        phase1.max_tokens = parsed.thinking_budget;
-                        phase1.return_token_ids = true;
-                        phase1.continuation = 1;
+                        auto phase1 = tqserve::make_budget_phase1(parsed, base_ids);
                         tqserve::StreamWriter w(tokenizer, parsed, name, send);
                         auto first = run_stream(phase1, w);
                         if (!first.error.empty()) w.error(first.error);
                         else if (first.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
                         else if (first.finish_reason != "length") w.close(first);
                         else {
-                            std::vector<uint32_t> prefix_ids = first.token_ids;
+                            std::vector<uint32_t> forced;
                             if (first.think_opened && !first.think_closed) {
-                                const auto forced = tqserve::encode_budget_force_close(
+                                forced = tqserve::encode_budget_force_close(
                                     tokenizer, parsed.budget_message, tqserve::serve_options().think_close);
-                                prefix_ids.insert(prefix_ids.end(), forced.begin(), forced.end());
                             }
-                            if (!w.update(prefix_ids)) {
+                            if (!w.update(first.raw_token_ids) || !w.append(forced.data(), forced.size())) {
                                 if (parsed.observation) parsed.observation->finish("cancelled");
                                 std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
                             } else {
-                                auto phase2 = parsed;
-                                phase2.prompt_ids = base_ids;
-                                phase2.prompt_ids.insert(phase2.prompt_ids.end(), prefix_ids.begin(), prefix_ids.end());
-                                phase2.thinking = false;
-                                phase2.mistral_may_think = false;
-                                phase2.return_token_ids = true;
-                                phase2.continuation = 2;
-                                phase2.max_tokens = parsed.max_tokens - std::min(parsed.max_tokens, first.completion_tokens);
+                                auto phase2 = tqserve::make_budget_phase2(parsed, base_ids, first.raw_token_ids, forced, first.completion_tokens);
+                                size_t p2_seen = 0;
                                 auto on_phase2 = [&](const std::vector<uint32_t> & ids) {
-                                    std::vector<uint32_t> all = prefix_ids;
-                                    all.insert(all.end(), ids.begin(), ids.end());
-                                    return w.update(all);
+                                    const size_t from = std::min(p2_seen, ids.size());
+                                    p2_seen = std::max(p2_seen, ids.size());
+                                    return w.append(ids.data() + from, ids.size() - from);
                                 };
                                 tqserve::DecodeResult more;
                                 if (phase2.max_tokens > 0) {
@@ -1384,7 +1374,7 @@ int main(int argc, char ** argv) {
                                 else if (more.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
                                 else {
                                     w.close(tqserve::combine_budget_phases(
-                                        tokenizer, parsed, first, more, prefix_ids,
+                                        tokenizer, parsed, first, more, forced,
                                         [](const auto & tk, const auto & rq, const auto & ids, auto & res) {
                                             tqserve::finish(tk, rq, ids, res);
                                         }));
@@ -1440,27 +1430,15 @@ int main(int argc, char ** argv) {
                             ? tokenizer.encode(parsed.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
                                                parsed.literal_ranges.empty() ? nullptr : &parsed.literal_ranges)
                             : parsed.prompt_ids;
-                        auto phase1 = parsed;
-                        phase1.prompt_ids = base_ids;
-                        phase1.max_tokens = parsed.thinking_budget;
-                        phase1.return_token_ids = true;
-                        phase1.continuation = 1;
+                        auto phase1 = tqserve::make_budget_phase1(parsed, base_ids);
                         generated = run(phase1);
                         if (generated.error.empty() && generated.finish_reason == "length") {
-                            std::vector<uint32_t> prefix_ids = generated.token_ids;
+                            std::vector<uint32_t> forced;
                             if (generated.think_opened && !generated.think_closed) {
-                                const auto forced = tqserve::encode_budget_force_close(
+                                forced = tqserve::encode_budget_force_close(
                                     tokenizer, parsed.budget_message, tqserve::serve_options().think_close);
-                                prefix_ids.insert(prefix_ids.end(), forced.begin(), forced.end());
                             }
-                            auto phase2 = parsed;
-                            phase2.prompt_ids = base_ids;
-                            phase2.prompt_ids.insert(phase2.prompt_ids.end(), prefix_ids.begin(), prefix_ids.end());
-                            phase2.thinking = false;
-                            phase2.mistral_may_think = false;
-                            phase2.return_token_ids = true;
-                            phase2.continuation = 2;
-                            phase2.max_tokens = parsed.max_tokens - std::min(parsed.max_tokens, generated.completion_tokens);
+                            auto phase2 = tqserve::make_budget_phase2(parsed, base_ids, generated.raw_token_ids, forced, generated.completion_tokens);
                             tqserve::DecodeResult more;
                             if (phase2.max_tokens > 0) more = run(phase2);
                             else more.finish_reason = "length";
@@ -1468,13 +1446,11 @@ int main(int argc, char ** argv) {
                             else if (more.finish_reason == "cancelled") generated.finish_reason = "cancelled";
                             else {
                                 generated = tqserve::combine_budget_phases(
-                                    tokenizer, parsed, generated, more, prefix_ids,
+                                    tokenizer, parsed, generated, more, forced,
                                     [](const auto & tk, const auto & rq, const auto & ids, auto & res) {
                                         tqserve::finish(tk, rq, ids, res);
                                     });
                             }
-                        } else if (!parsed.return_token_ids) {
-                            generated.token_ids.clear();
                         }
                     } else {
                         generated = run(parsed);

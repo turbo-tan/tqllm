@@ -94,7 +94,7 @@ void NemoChonkEmbedReader::gather_f32(const uint32_t * ids, size_t n, float * ds
         const int64_t got = file_->read_at(raw_buf_.data(), row_bytes_, pos);
         if (got < 0 || size_t(got) != row_bytes_)
             throw std::runtime_error("nemochonk: short embedding read from " + path_);
-        dequantize_host(type_, raw_buf_.data(), dst + i * hidden_, int64_t(hidden_));
+        dequantize_host_rows(type_, raw_buf_.data(), row_bytes_, dst + i * hidden_, 1, int64_t(hidden_));
     }
 }
 
@@ -164,8 +164,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     if (lo < 0 || hi > cfg.n_layer || lo >= hi)
         throw std::invalid_argument("nemochonk: invalid layer range");
     nemochonk_validate_schema(g, cfg);
-    eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 2));
-    if (eos_id >= vocab()) eos_id = std::min<uint32_t>(2, vocab() - 1);
+    eos_id = nemochonk_eos_id(g, cfg);
     const size_t host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
 
     cudaStream_t st = nullptr;
@@ -252,6 +251,23 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
                           const std::string & name, bool is_lm_head) -> Mat {
         if (type == GGML_F32) {
             return {upload(raw.data(), raw.size()), GGML_F32, rows, cols, nullptr, nullptr};
+        }
+        if (type == GGML_MXFP8 && (cols % 128) != 0) {
+            // mxfp8.cu uses 32-bit aligned row loads (row stride = cols + cols/32), requiring cols % 128 == 0.
+            std::vector<float> tmp(size_t(rows) * size_t(cols));
+            dequantize_host_rows(type, raw.data(), raw.size(), tmp.data(), rows, cols);
+            std::vector<char> bf16_raw(tmp.size() * 2u);
+            for (size_t i = 0; i < tmp.size(); ++i) {
+                uint32_t u = 0;
+                std::memcpy(&u, &tmp[i], 4);
+                const uint16_t b = (u & 0x7fffffffu) > 0x7f800000u
+                    ? uint16_t((u >> 16) | 0x0040u)
+                    : uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+                std::memcpy(bf16_raw.data() + 2u * i, &b, 2);
+            }
+            const WeightFormat * bf = weight_format(GGML_BF16);
+            if (!bf) throw std::runtime_error("nemochonk: missing BF16 weight format for " + name);
+            return bf->load(bf16_raw, rows, cols, put, s());
         }
         const WeightFormat * fmt = weight_format(type);
         if (!fmt) throw std::runtime_error("nemochonk: unsupported CUDA weight format for " + name);
@@ -633,7 +649,24 @@ void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
 }
 
 size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail) {
-    if (n_local_moe == 0) return 0;
+    // Account for mandatory lazy runtime buffers (GDP verify snapshots + max DSA indexer scores)
+    // so both expert bank budgeting and --fit reserve them upfront.
+    size_t lazy_vram_reserve = 0;
+    if (!gdp_states.empty()) {
+        const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+        const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+        const size_t V = size_t(kNemoChonkVerifyMax);
+        const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
+        const size_t kd = size_t(cfg.gdp_r) * qd;
+        const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
+        const size_t per_gdp = conv_elems + s_elems +
+                               V * (qd + kd + vd + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head));
+        lazy_vram_reserve += gdp_states.size() * per_gdp * sizeof(float);
+    }
+    if (!attn_caches.empty() && capacity > uint32_t(cfg.idx_top_k)) {
+        lazy_vram_reserve += size_t(chunk) * size_t(capacity) * sizeof(float);
+    }
+    if (n_local_moe == 0) return lazy_vram_reserve;
 
     struct ExpertProj {
         const MappedGguf * map = nullptr;
@@ -731,10 +764,10 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     }
 
     const size_t slot_total = std::accumulate(slot_bytes.begin(), slot_bytes.end(), size_t(0));
-    if (!slot_total) return 0;
+    if (!slot_total) return lazy_vram_reserve;
 
     const size_t n_banked = size_t(std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }));
-    const size_t padding = n_banked * kExpertBankMaxPadding;
+    const size_t padding = n_banked * kExpertBankMaxPadding + lazy_vram_reserve;
 
     size_t max_slot_b = 0, total_all_experts_b = 0;
     for (size_t sb : slot_bytes) {
@@ -809,7 +842,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.want_bytes = 0;
             ht_plan.vram_overhead = 0;
         } else if (HostTierCpuExec::default_threads() > 0) {
-            cpu_lane_dev_vram = size_t(16) << 20;
+            const size_t max_tok = size_t(std::min(chunk, kNemoChonkVerifyMax));
+            const size_t max_asg = max_tok * size_t(cfg.n_expert_used);
+            cpu_lane_dev_vram = max_asg * (size_t(cfg.moe_latent_dim) * sizeof(__nv_bfloat16) + sizeof(int));
         }
     }
 
@@ -874,7 +909,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const int readers = std::max(1, std::min(8, int(std::max(1u, std::thread::hardware_concurrency()) / size_t(local_ranks))));
         auto load_part_fn = [projs](int mi, int expert, int part_idx, char * dst) {
             const int p = part_idx + 1;  // 0 -> up (1), 1 -> down (2)
-            thread_local std::vector<char> slice_buf;
+            std::vector<char> slice_buf;
             const auto & pr = (*projs)[size_t(mi)][size_t(p)];
             char * dst_p = dst + pr.dst_off;
             char * dst_aux = pr.aux_stride ? (dst_p + pr.stride) : nullptr;

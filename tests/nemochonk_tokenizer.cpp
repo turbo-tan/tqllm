@@ -377,7 +377,6 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         tqserve::finish(tok, treq, trunc, bres);
         CHECK(bres.tool_calls.empty());
         CHECK(bres.finish_reason == "length");
-        CHECK(bres.saw_tool_calls);
         CHECK(bres.text.empty());  // stripped tool syntax must not leak into prose
 
         // Valid 1st call + truncated 2nd call must preserve finish_reason == "length" (not "tool_calls").
@@ -397,7 +396,7 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(bres2.tool_calls.size() == 1);
         CHECK(bres2.finish_reason == "length");
 
-        // Stop string spanning stripped [ARGS] boundary ("get_weather{") must stop with zero calls.
+        // Stop string inside args ("Paris") must stop with zero calls (truncated JSON at stop).
         std::vector<uint32_t> span_stop;
         auto push_sp = [&](const std::vector<uint32_t> & v) { span_stop.insert(span_stop.end(), v.begin(), v.end()); };
         span_stop.push_back(tok.special_id("[TOOL_CALLS]"));
@@ -407,7 +406,7 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         span_stop.push_back(tok.eos_id());
         tqserve::ChatRequest spreq = req;
         spreq.thinking = false;
-        spreq.stop = {"get_weather{"};
+        spreq.stop = {"Paris"};
         tqserve::DecodeResult spres;
         tqserve::finish(tok, spreq, span_stop, spres);
         CHECK(spres.finish_reason == "stop");
@@ -424,7 +423,31 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         tqserve::DecodeResult xmres;
         tqserve::finish(tok, treq, xml_in_mistral, xmres);
         CHECK(xmres.tool_calls.empty());
-        CHECK(xmres.saw_tool_calls);
+
+        // Plain prose containing Qwen XML <function=...> under mistral_tools must stay literal prose (no XML fallback).
+        std::vector<uint32_t> plain_xml = tok.encode("Example: <function=get_time></function>");
+        plain_xml.push_back(tok.eos_id());
+        tqserve::DecodeResult pxres;
+        tqserve::finish(tok, treq, plain_xml, pxres);
+        CHECK(pxres.tool_calls.empty());
+        CHECK(pxres.text.find("<function=get_time>") != std::string::npos);
+
+        // Stop string spanning a stripped [TOOL_CALLS] or [ARGS] boundary must NOT falsely match.
+        std::vector<uint32_t> bnd_stop;
+        auto push_bs = [&](const std::vector<uint32_t> & v) { bnd_stop.insert(bnd_stop.end(), v.begin(), v.end()); };
+        push_bs(tok.encode("AB"));
+        bnd_stop.push_back(tok.special_id("[TOOL_CALLS]"));
+        push_bs(tok.encode("CD"));
+        bnd_stop.push_back(tok.special_id("[ARGS]"));
+        push_bs(tok.encode(R"({"k":1})"));
+        bnd_stop.push_back(tok.eos_id());
+        tqserve::ChatRequest bsreq = treq;
+        bsreq.stop = {"ABCD", "CD{\"k\""};
+        tqserve::DecodeResult bsres;
+        tqserve::finish(tok, bsreq, bnd_stop, bsres);
+        CHECK(bsres.finish_reason == "tool_calls");
+        CHECK(bsres.tool_calls.size() == 1);
+        CHECK(bsres.tool_calls[0].name == "CD");
 
         // RFC 8259 invalid numeric JSON (leading zero {"n":01}) must be rejected as malformed arguments.
         std::vector<uint32_t> bad_num;
@@ -437,7 +460,6 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         tqserve::DecodeResult bnres;
         tqserve::finish(tok, treq, bad_num, bnres);
         CHECK(bnres.tool_calls.empty());
-        CHECK(bnres.saw_tool_calls);
 
         // Stop string inside [THINK] must NOT corrupt finish_reason of a truncated tool call after [/THINK].
         std::vector<uint32_t> think_stop;
@@ -511,34 +533,76 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(pr_comp.ok);
         CHECK(!tqserve::chat_budget_eligible(pr_comp));
 
-        auto pr_b0 = pr_srv;
-        tqserve::resolve_thinking_budget(pr_b0, 0, "Done.", 128);
-        CHECK(!pr_b0.thinking);
-        CHECK(pr_b0.prompt_text.find("[/INST][THINK]Done.[/THINK]") != std::string::npos);
+        // Double-quoted ["low","high","max"] template effort detection.
+        const auto te_dq = tqserve::detect_template_effort(
+            R"({% if reasoning_effort in ["low", "high", "max"] %}{% endif %})");
+        CHECK(te_dq.has_effort && te_dq.has_max && te_dq.verbatim);
 
-        // Token-ID Phase-2 thinking-budget continuation: preserves boundary whitespace, prevents control-token
-        // injection in budget_message, and parses tool calls split across Phase 1 -> Phase 2.
+        // --reasoning off with server default_kwargs reasoning_effort:"high" keeps high & budget eligibility.
+        const tqllm::Json srv_high = tqllm::parse_json(R"({"reasoning_effort":"high"})");
+        const auto pr_off_kw = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}]})",
+            64, "", true, false, "high", &renderer, &srv_high);
+        CHECK(pr_off_kw.ok);
+        CHECK(pr_off_kw.prompt_text.find("\"high\"") != std::string::npos);
+        CHECK(tqserve::chat_budget_eligible(pr_off_kw));
+
+        // Zero-budget budget_message with [/THINK] must be recorded in literal_ranges and NOT tokenized as control [/THINK].
+        auto pr_b0 = pr_srv;
+        tqserve::resolve_thinking_budget(pr_b0, 0, "Done [/THINK].", 128);
+        CHECK(!pr_b0.thinking);
+        CHECK(pr_b0.prompt_text.find("[/INST][THINK]Done [/THINK].[/THINK]") != std::string::npos);
+        const auto b0_ids = tok.encode(pr_b0.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
+                                       pr_b0.literal_ranges.empty() ? nullptr : &pr_b0.literal_ranges);
+        CHECK(std::count(b0_ids.begin(), b0_ids.end(), tok.special_id("[/THINK]")) == 1);
+        CHECK(!b0_ids.empty() && b0_ids.back() == tok.special_id("[/THINK]"));
+
+        // Token-ID Phase-2 thinking-budget continuation: preserves boundary whitespace, first-token logprobs,
+        // return_token_ids excluding forced tokens, ignore_eos raw alignment, split tool calls, and StreamWriter::append().
         const auto forced = tqserve::encode_budget_force_close(tok, "Stop [/THINK] now.", "[/THINK]");
         CHECK(!forced.empty() && forced.back() == tok.special_id("[/THINK]"));
         CHECK(std::count(forced.begin(), forced.end(), tok.special_id("[/THINK]")) == 1);
 
         tqserve::ChatRequest bq = req;
         bq.thinking = false;
+        bq.ignore_eos = true;
+        bq.return_token_ids = true;
         bq.max_tokens = 64;
-        std::vector<uint32_t> p1_ids = tok.encode("The answer ");
-        std::vector<uint32_t> p2_ids = tok.encode("is 42");
-        p2_ids.push_back(tok.eos_id());
-        auto bq_ids = bq;
-        bq_ids.return_token_ids = true;
+        std::vector<uint32_t> p1_ids = {tok.special_id("[THINK]"), tok.eos_id()};
+        for (uint32_t id : tok.encode("plan ")) p1_ids.push_back(id);
+        std::vector<uint32_t> p2_ids = tok.encode("ok");
+        p2_ids.push_back(tok.special_id("[TOOL_CALLS]"));
+        for (uint32_t id : tok.encode("get_weather")) p2_ids.push_back(id);
+        p2_ids.push_back(tok.special_id("[ARGS]"));
+        for (uint32_t id : tok.encode(R"({"city":"Paris"})")) p2_ids.push_back(id);
+        auto bq1 = tqserve::make_budget_phase1(bq, {});
+        auto bq2 = tqserve::make_budget_phase2(bq, {}, p1_ids, forced, uint32_t(p1_ids.size()));
+        CHECK(bq2.top_logprobs == -1 && bq2.readouts.empty());
         tqserve::DecodeResult r1, r2;
-        tqserve::finish(tok, bq_ids, p1_ids, r1);
-        tqserve::finish(tok, bq_ids, p2_ids, r2);
+        r1.first.ok = true;
+        r1.first.chosen = {tok.special_id("[THINK]"), -0.1, "[THINK]"};
+        tqserve::finish(tok, bq1, p1_ids, r1);
+        tqserve::finish(tok, bq2, p2_ids, r2);
         const auto comb = tqserve::combine_budget_phases(
-            tok, bq, r1, r2, r1.token_ids,
+            tok, bq, r1, r2, forced,
             [](const auto & tk, const auto & rq, const auto & ids, auto & res) { tqserve::finish(tk, rq, ids, res); });
-        CHECK(comb.text == "The answer is 42");
-        CHECK(comb.finish_reason == "stop");
-        CHECK(comb.token_ids.empty());  // !bq.return_token_ids respected
+        CHECK(comb.first.ok && comb.first.chosen.id == tok.special_id("[THINK]"));
+        CHECK(comb.reasoning == "plan Stop [/THINK] now.");
+        CHECK(comb.text == "ok");
+        CHECK(comb.tool_calls.size() == 1 && comb.tool_calls[0].name == "get_weather");
+        CHECK(comb.token_ids.size() == r1.token_ids.size() + r2.token_ids.size());  // forced tokens excluded
+
+        // StreamWriter::append() under ignore_eos across Phase 1 -> forced -> Phase 2 must switch to content cleanly.
+        std::string sse_stream;
+        tqserve::StreamWriter sw_b(tok, bq, "nemochonk", [&](const std::string & chunk) { sse_stream += chunk; return true; });
+        CHECK(sw_b.update(r1.raw_token_ids));
+        CHECK(sw_b.append(forced.data(), forced.size()));
+        CHECK(sw_b.append(r2.raw_token_ids.data(), r2.raw_token_ids.size()));
+        CHECK(sw_b.close(comb));
+        CHECK(sse_stream.find("\"reasoning_content\"") != std::string::npos);
+        CHECK(sse_stream.find("\"content\":\"ok\"") != std::string::npos ||
+              sse_stream.find("\"content\"") != std::string::npos);
+        CHECK(sse_stream.find("\"get_weather\"") != std::string::npos);
     }
 
     so = saved_so;

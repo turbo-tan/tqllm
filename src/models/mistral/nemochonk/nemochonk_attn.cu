@@ -69,7 +69,7 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
         o_reg[i] = 0.0f;
     }
 
-    float m_w = kNegInf;
+    float m_w = -INFINITY;
     float l_w = 0.0f;
 
     for (int si = warp; si < n_sel; si += 4) {
@@ -85,8 +85,8 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
         }
         const float sc = warp_sum(dot);
 
-        const float m_new = fmaxf(m_w, sc);
-        const float alpha = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+        const float m_new = (isnan(m_w) || isnan(sc)) ? NAN : fmaxf(m_w, sc);
+        const float alpha = (l_w > 0.0f || isnan(l_w) || isnan(m_new)) ? expf(m_w - m_new) : 0.0f;
         const float p = expf(sc - m_new);
         l_w = l_w * alpha + p;
         m_w = m_new;
@@ -112,19 +112,21 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
     }
     __syncthreads();
 
-    float m_all = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+    const bool any_nan = isnan(s_m[0]) || isnan(s_m[1]) || isnan(s_m[2]) || isnan(s_m[3]) ||
+                         isnan(s_l[0]) || isnan(s_l[1]) || isnan(s_l[2]) || isnan(s_l[3]);
+    float m_all = any_nan ? NAN : fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
     float w0 = (s_l[0] > 0.0f) ? expf(s_m[0] - m_all) : 0.0f;
     float w1 = (s_l[1] > 0.0f) ? expf(s_m[1] - m_all) : 0.0f;
     float w2 = (s_l[2] > 0.0f) ? expf(s_m[2] - m_all) : 0.0f;
     float w3 = (s_l[3] > 0.0f) ? expf(s_m[3] - m_all) : 0.0f;
     const float denom = s_l[0] * w0 + s_l[1] * w1 + s_l[2] * w2 + s_l[3] * w3;
-    const float inv_l = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    const float inv_l = any_nan ? NAN : ((denom > 0.0f) ? (1.0f / denom) : 0.0f);
 
     float * oh = out + (size_t(t) * size_t(n_head) + size_t(h)) * size_t(head_dim);
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         const float v = w0 * s_o[0 * head_dim + d] + w1 * s_o[1 * head_dim + d] +
                         w2 * s_o[2 * head_dim + d] + w3 * s_o[3 * head_dim + d];
-        oh[d] = v * inv_l;
+        oh[d] = any_nan ? NAN : (v * inv_l);
     }
 }
 

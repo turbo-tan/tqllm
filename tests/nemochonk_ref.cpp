@@ -3,6 +3,7 @@
 #include "dequant.hpp"
 #include "expert_bank_plan.hpp"
 #include "gguf.hpp"
+#include "hf_folder.hpp"
 #include "nemochonk_config.hpp"
 #include "nemochonk_cpu_ref.hpp"
 #include "nemochonk_plan.hpp"
@@ -725,6 +726,21 @@ void test_config_bounds_rejection(const GgufFile & base) {
         }
         CHECK(threw);
     }
+
+    // Exact GDP shared-memory boundary: dk = dv = 4096 -> (dk + 2*dv + 4) * 4 = 49168 > 49152 must be rejected.
+    {
+        GgufFile bad = base;
+        bad.kv["nemochonk.ssm.state_size"].num = 4096;
+        bad.kv["nemochonk.ssm.inner_size"].num = 4096 * double(TinyDims::gdp_h);
+        bool threw = false;
+        try {
+            const NemoChonkConfig cfg = nemochonk_parse_config(bad);
+            nemochonk_validate_schema(bad, cfg);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
 }
 
 void test_truncated_hf_tensors_rejected(const std::filesystem::path & hf_src, const std::filesystem::path & root_dir) {
@@ -872,6 +888,133 @@ void test_truncated_hf_tensors_rejected(const std::filesystem::path & hf_src, co
         }
         CHECK(threw);
     }
+
+    // Path traversal in consolidated.safetensors.index.json must throw.
+    {
+        const auto bad_dir = root_dir / "hf_path_traversal";
+        std::filesystem::remove_all(bad_dir);
+        std::filesystem::copy(hf_src, bad_dir, std::filesystem::copy_options::recursive);
+        std::ofstream idx(bad_dir / "consolidated.safetensors.index.json", std::ios::trunc);
+        idx << R"({"weight_map":{"tok_embeddings.weight":"../escape.safetensors"}})";
+        idx.close();
+        bool threw = false;
+        try { (void)gguf_open(bad_dir.string()); } catch (const std::exception &) { threw = true; }
+        CHECK(threw);
+    }
+
+    // Malformed config.json beside valid params.json must match between hf_folder_arch() and gguf_open().
+    {
+        const auto fb_dir = root_dir / "hf_bad_cfg_fallback";
+        std::filesystem::remove_all(fb_dir);
+        std::filesystem::copy(hf_src, fb_dir, std::filesystem::copy_options::recursive);
+        std::ofstream bad_cfg(fb_dir / "config.json", std::ios::trunc);
+        bad_cfg << "{not valid json";
+        bad_cfg.close();
+        CHECK(hf_folder_arch(fb_dir.string()) == "nemochonk");
+        const GgufFile g_fb = gguf_open(fb_dir.string());
+        CHECK(g_fb.str("general.architecture") == "nemochonk");
+    }
+
+    // MXFP8 with invalid scale dtype (BF16) must throw.
+    {
+        const auto bad_dir = root_dir / "hf_bad_mxfp8_scale_dtype";
+        std::filesystem::remove_all(bad_dir);
+        std::filesystem::copy(hf_src, bad_dir, std::filesystem::copy_options::recursive);
+        const auto sf_path = bad_dir / "consolidated.safetensors";
+        std::ifstream in(sf_path, std::ios::binary);
+        uint64_t hlen = 0;
+        in.read(reinterpret_cast<char *>(&hlen), 8);
+        std::string hdr(static_cast<size_t>(hlen), '\0');
+        in.read(hdr.data(), std::streamsize(hlen));
+        std::vector<char> body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        const size_t kp = hdr.find("\"layers.0.attention.wq.weight\"");
+        const size_t close_obj = hdr.find('}', kp);
+        CHECK(kp != std::string::npos && close_obj != std::string::npos);
+        const size_t base_off = body.size();
+        body.resize(base_off + 4096 + 256, 0);
+        const std::string repl =
+            "\"layers.0.attention.wq.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[64,64],\"data_offsets\":[" +
+            std::to_string(base_off) + "," + std::to_string(base_off + 4096) + "]},"
+            "\"layers.0.attention.wq.weight_scale_inv\":{\"dtype\":\"BF16\",\"shape\":[64,2],\"data_offsets\":[" +
+            std::to_string(base_off + 4096) + "," + std::to_string(base_off + 4096 + 256) + "]}";
+        hdr.replace(kp, close_obj - kp + 1, repl);
+        const uint64_t nh = uint64_t(hdr.size());
+        std::ofstream out(sf_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(&nh), 8);
+        out.write(hdr.data(), std::streamsize(hdr.size()));
+        out.write(body.data(), std::streamsize(body.size()));
+        out.close();
+        bool threw = false;
+        try { (void)gguf_open(bad_dir.string()); } catch (const std::exception &) { threw = true; }
+        CHECK(threw);
+    }
+
+    // Tekken.json duplicate special token rank must throw.
+    {
+        const auto bad_dir = root_dir / "hf_dup_tekken";
+        std::filesystem::remove_all(bad_dir);
+        std::filesystem::copy(hf_src, bad_dir, std::filesystem::copy_options::recursive);
+        std::ofstream tj(bad_dir / "tekken.json", std::ios::trunc);
+        tj << R"({"config":{"default_num_special_tokens":4,"pattern":"[a-z]+"},"special_tokens":[{"rank":1,"token_str":"<s>","is_control":true},{"rank":1,"token_str":"</s>","is_control":true}],"vocab":[]})";
+        tj.close();
+        bool threw = false;
+        try { (void)gguf_open(bad_dir.string()); } catch (const std::exception &) { threw = true; }
+        CHECK(threw);
+    }
+}
+
+void test_narrow_mxfp8_parity(const GgufFile & base, const std::vector<int32_t> & ids) {
+    // 64-col GGML_MXFP8 has row stride 66 bytes (not 4-byte aligned for odd rows):
+    // verifies both host dequantize_host_rows() (token_embd + CPU ref) and CUDA BF16 conversion fallback.
+    auto make_mxfp8_mat = [](int rows, int cols, uint8_t seed) {
+        const size_t row_b = size_t(cols) + size_t(cols / 32);
+        std::vector<char> raw(size_t(rows) * row_b, 0);
+        for (int r = 0; r < rows; ++r) {
+            char * dst = raw.data() + size_t(r) * row_b;
+            for (int c = 0; c < cols; ++c) {
+                const uint8_t v = uint8_t(((r * 7 + c * 3 + seed) % 7) + 1);
+                dst[c] = char((v & 1u ? 0x38u : 0xB8u) | (v & 7u));
+            }
+            for (int b = 0; b < cols / 32; ++b) dst[cols + b] = char(125);  // 2^-2 scale
+        }
+        return raw;
+    };
+    GgufFile g8 = base;
+    for (const char * tname : {"token_embd.weight", "blk.0.attn_q.weight"}) {
+        auto & t = g8.tensors.at(tname);
+        const int cols = int(t.ne[0]), rows = int(t.ne[1]);
+        CHECK(cols == 64 && rows > 1);
+        auto raw = make_mxfp8_mat(rows, cols, tname[0] == 't' ? 1 : 5);
+        t.type = GGML_MXFP8;
+        t.bytes = uint64_t(raw.size());
+        t.offset = 0;
+        t.file.clear();
+        t.gather = nullptr;
+        t.make = [raw = std::move(raw)]() { return raw; };
+    }
+    const NemoChonkConfig cfg8 = nemochonk_parse_config(g8);
+    nemochonk_validate_schema(g8, cfg8);
+    NemoChonkCpuRef ref8(g8, cfg8);
+    const auto cpu_logits = ref8.forward_sequence(ids);
+    CHECK(cpu_logits.size() == ids.size() * size_t(cfg8.vocab));
+    for (float v : cpu_logits) CHECK(std::isfinite(v));
+#ifdef NEMOCHONK_TEST_CUDA
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+        auto eng8 = make_nemochonk_engine(g8, cfg8, 64, {0, uint32_t(cfg8.n_layer)}, {},
+                                          size_t(8) << 20, size_t(64) << 20);
+        const size_t V = size_t(cfg8.vocab);
+        std::vector<float> gpu_logits(ids.size() * V);
+        for (size_t t = 0; t < ids.size(); ++t) {
+            (void)eng8->step(uint32_t(ids[t]), uint32_t(t), /*sample=*/true, nullptr);
+            CHECK(cudaMemcpy(gpu_logits.data() + t * V, eng8->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+        }
+        const double diff = max_abs_diff(cpu_logits, gpu_logits);
+        std::fprintf(stderr, "nemochonk-parity [narrow-mxfp8-64col] max_abs=%.6f\n", diff);
+        CHECK(diff < 2e-2);
+    }
+#endif
 }
 
 void test_zero_shared_experts(const GgufFile & base, const std::vector<int32_t> & ids) {
@@ -1145,6 +1288,7 @@ int main() {
     test_config_bounds_rejection(g_llama);
     test_truncated_hf_tensors_rejected(fx.hf_dir, dir);
     test_zero_shared_experts(g_llama, ids);
+    test_narrow_mxfp8_parity(g_llama, ids);
 
     NemoChonkCpuRef ref_llama(g_llama, cfg_llama);
     const auto logits_seq = ref_llama.forward_sequence(ids);

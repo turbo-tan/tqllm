@@ -122,38 +122,19 @@ __global__ void add_k(float * a, const float * b, int n) {
     if (i < n) a[i] += b[i];
 }
 
+template <bool FiniteOnly>
 __global__ void argmax_k(const float * x, int n, int * out) {
     __shared__ float bv[1024];
     __shared__ int bi[1024];
     x += size_t(blockIdx.x) * n; out += blockIdx.x;
-    float v = -FLT_MAX;
-    int idx = 0;
-    for (int i = threadIdx.x; i < n; i += blockDim.x)
-        if (x[i] > v) { v = x[i]; idx = i; }
-    bv[threadIdx.x] = v; bi[threadIdx.x] = idx;
-    __syncthreads();
-    for (int s = blockDim.x / 2; s; s >>= 1) {
-        if (threadIdx.x < s) {
-            const float o = bv[threadIdx.x + s];
-            const int oi = bi[threadIdx.x + s];
-            if (o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x])) { bv[threadIdx.x] = o; bi[threadIdx.x] = oi; }
-        }
-        __syncthreads();
-    }
-    if (threadIdx.x == 0) *out = bi[0];
-}
-
-__global__ void argmax_finite_k(const float * x, int n, int * out) {
-    __shared__ float bv[1024];
-    __shared__ int bi[1024];
-    x += size_t(blockIdx.x) * n; out += blockIdx.x;
-    float v = -INFINITY;
-    int idx = -1;
+    float v = FiniteOnly ? -INFINITY : -FLT_MAX;
+    int idx = FiniteOnly ? -1 : 0;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float xi = x[i];
-        if (isfinite(xi) && (idx < 0 || xi > v || (xi == v && i < idx))) {
-            v = xi;
-            idx = i;
+        if constexpr (FiniteOnly) {
+            if (isfinite(xi) && (idx < 0 || xi > v)) { v = xi; idx = i; }
+        } else {
+            if (xi > v) { v = xi; idx = i; }
         }
     }
     bv[threadIdx.x] = v; bi[threadIdx.x] = idx;
@@ -162,9 +143,10 @@ __global__ void argmax_finite_k(const float * x, int n, int * out) {
         if (threadIdx.x < s) {
             const float o = bv[threadIdx.x + s];
             const int oi = bi[threadIdx.x + s];
-            if (oi >= 0 && (bi[threadIdx.x] < 0 || o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x]))) {
-                bv[threadIdx.x] = o; bi[threadIdx.x] = oi;
-            }
+            const bool better = FiniteOnly
+                ? (oi >= 0 && (bi[threadIdx.x] < 0 || o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x])))
+                : (o > bv[threadIdx.x] || (o == bv[threadIdx.x] && oi < bi[threadIdx.x]));
+            if (better) { bv[threadIdx.x] = o; bi[threadIdx.x] = oi; }
         }
         __syncthreads();
     }
@@ -211,16 +193,16 @@ void add(float * a, const float * b, int n, cudaStream_t s) {
     check_launch("common kernel: ");
 }
 void argmax(const float * x, int n, int * out, cudaStream_t s) {
-    argmax_k<<<1, 1024, 0, s>>>(x, n, out);
+    argmax_k<false><<<1, 1024, 0, s>>>(x, n, out);
     check_launch("common kernel: ");
 }
 void argmax_rows(const float * x, int n, int rows, int * out, cudaStream_t s) {
-    argmax_k<<<rows, 1024, 0, s>>>(x, n, out);
+    argmax_k<false><<<rows, 1024, 0, s>>>(x, n, out);
     check_launch("common kernel: ");
 }
 void argmax_finite_rows(const float * x, int n, int rows, int * out, cudaStream_t s) {
     if (rows <= 0 || n <= 0) return;
-    argmax_finite_k<<<rows, 1024, 0, s>>>(x, n, out);
+    argmax_k<true><<<rows, 1024, 0, s>>>(x, n, out);
     check_launch("common kernel: ");
 }
 }  // namespace tqllm_cuda::common

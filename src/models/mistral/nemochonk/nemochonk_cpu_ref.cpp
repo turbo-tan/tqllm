@@ -115,7 +115,7 @@ void read_rows_from_file(const GgufFile & g, const GgufTensor & t, size_t row0, 
     in.seekg(std::streamoff(t.offset + uint64_t(row0) * uint64_t(row_bytes)));
     in.read(raw.data(), std::streamsize(raw.size()));
     if (!in) throw std::runtime_error("nemochonk_cpu_ref: short read on " + path);
-    dequantize_host(t.type, raw.data(), dst, int64_t(n_rows * cols));
+    dequantize_host_rows(t.type, raw.data(), raw.size(), dst, int64_t(n_rows), int64_t(cols));
 }
 
 }  // namespace
@@ -166,7 +166,7 @@ std::vector<float> NemoChonkCpuRef::read_expert_f32(int blk, NemoChonkRole role,
     const auto raw = g_.read(sl);
     const size_t ne = size_t(sl.ne[0]) * size_t(sl.ne[1]);
     std::vector<float> out(ne);
-    dequantize_host(sl.type, raw.data(), out.data(), int64_t(ne));
+    dequantize_host_rows(sl.type, raw.data(), raw.size(), out.data(), int64_t(sl.ne[1]), int64_t(sl.ne[0]));
     return out;
 }
 

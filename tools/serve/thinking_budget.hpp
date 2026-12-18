@@ -27,7 +27,12 @@ inline void resolve_thinking_budget_impl(ReqT & parsed, int32_t server_budget, c
     }
     if (parsed.thinking_budget == 0 && may_think) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
         if (close_open(parsed.prompt_text).empty()) parsed.prompt_text += think_open;
-        parsed.prompt_text += parsed.budget_message + think_close;
+        if (!parsed.budget_message.empty()) {
+            const size_t msg_begin = parsed.prompt_text.size();
+            parsed.prompt_text += parsed.budget_message;
+            parsed.literal_ranges.emplace_back(msg_begin, parsed.prompt_text.size());
+        }
+        parsed.prompt_text += think_close;
         parsed.thinking = false;
         parsed.mistral_may_think = false;
     }
@@ -50,18 +55,56 @@ inline std::vector<uint32_t> encode_budget_force_close(const tqllm::Tokenizer & 
     return out;
 }
 
+template <class ReqT>
+inline ReqT make_budget_phase1(const ReqT & parsed, const std::vector<uint32_t> & base_ids) {
+    auto phase1 = parsed;
+    phase1.prompt_ids = base_ids;
+    phase1.max_tokens = static_cast<uint32_t>(parsed.thinking_budget);
+    phase1.continuation = 1;
+    return phase1;
+}
+
+template <class ReqT>
+inline ReqT make_budget_phase2(const ReqT & parsed, const std::vector<uint32_t> & base_ids,
+                               const std::vector<uint32_t> & raw_phase1_ids,
+                               const std::vector<uint32_t> & forced_ids,
+                               uint32_t first_completion_tokens) {
+    auto phase2 = parsed;
+    phase2.prompt_ids = base_ids;
+    phase2.prompt_ids.insert(phase2.prompt_ids.end(), raw_phase1_ids.begin(), raw_phase1_ids.end());
+    phase2.prompt_ids.insert(phase2.prompt_ids.end(), forced_ids.begin(), forced_ids.end());
+    phase2.thinking = false;
+    phase2.mistral_may_think = false;
+    phase2.continuation = 2;
+    phase2.top_logprobs = -1;
+    phase2.logprob_ids.clear();
+    phase2.readouts.clear();
+    phase2.max_tokens = parsed.max_tokens - std::min(parsed.max_tokens, first_completion_tokens);
+    return phase2;
+}
+
 template <class ReqT, class ResultT, class FinishFn>
 inline ResultT combine_budget_phases(const tqllm::Tokenizer & tokenizer, const ReqT & parsed,
                                      const ResultT & first, const ResultT & more,
-                                     const std::vector<uint32_t> & prefix_ids, FinishFn finish_fn) {
-    std::vector<uint32_t> all_ids = prefix_ids;
-    all_ids.insert(all_ids.end(), more.token_ids.begin(), more.token_ids.end());
+                                     const std::vector<uint32_t> & forced_ids, FinishFn finish_fn) {
+    std::vector<uint32_t> all_raw = first.raw_token_ids;
+    all_raw.insert(all_raw.end(), forced_ids.begin(), forced_ids.end());
+    all_raw.insert(all_raw.end(), more.raw_token_ids.begin(), more.raw_token_ids.end());
     auto fin_req = parsed;
+    fin_req.return_token_ids = false;
+    fin_req.continuation = 0;
     fin_req.max_tokens = (more.finish_reason == "length")
-        ? uint32_t(all_ids.size())
-        : std::max(parsed.max_tokens, uint32_t(all_ids.size()) + 1u);
+        ? uint32_t(all_raw.size())
+        : std::max(parsed.max_tokens, uint32_t(all_raw.size()) + 1u);
     ResultT combined;
-    finish_fn(tokenizer, fin_req, all_ids, combined);
+    finish_fn(tokenizer, fin_req, all_raw, combined);
+    combined.first = first.first;
+    combined.readouts = first.readouts;
+    combined.readout_lp = first.readout_lp;
+    if (parsed.return_token_ids) {
+        combined.token_ids = first.token_ids;
+        combined.token_ids.insert(combined.token_ids.end(), more.token_ids.begin(), more.token_ids.end());
+    }
     combined.prompt_tokens = first.prompt_tokens;
     combined.cached_tokens = first.cached_tokens;
     combined.completion_tokens = first.completion_tokens + more.completion_tokens;

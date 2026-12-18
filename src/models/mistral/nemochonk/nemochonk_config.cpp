@@ -62,6 +62,8 @@ void check_tensor(const GgufFile & g, const std::string & name, const std::vecto
         const uint64_t expect = gguf_tensor_bytes(t.type, t.ne, name);
         if (expect != t.bytes)
             throw std::runtime_error("nemochonk: tensor payload byte size mismatch for " + name);
+    } else if (t.bytes == 0) {
+        throw std::runtime_error("nemochonk: empty tensor payload for " + name);
     }
 }
 
@@ -100,6 +102,14 @@ bool is_nemochonk_gguf(const std::string & path) {
     }
 }
 
+uint32_t nemochonk_eos_id(const GgufFile & g, const NemoChonkConfig & cfg) {
+    if (!g.has("tokenizer.ggml.eos_token_id")) return std::min<uint32_t>(2u, uint32_t(cfg.vocab - 1));
+    const double v = g.num("tokenizer.ggml.eos_token_id");
+    if (!std::isfinite(v) || std::floor(v) != v || v < 0.0 || v >= double(cfg.vocab))
+        throw std::runtime_error("nemochonk: invalid tokenizer.ggml.eos_token_id");
+    return uint32_t(v);
+}
+
 NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
     const std::string arch = g.str("general.architecture");
     if (!nemochonk_is_arch(arch))
@@ -128,7 +138,8 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
     };
     auto f32_any = [&](const std::vector<const char *> & keys, double fallback, bool required = false) -> float {
         const double v = num_any(keys, fallback, required);
-        if (!std::isfinite(v)) throw std::runtime_error(std::string("nemochonk: non-finite metadata for ") + keys.front());
+        if (!std::isfinite(v) || std::fabs(v) > double(std::numeric_limits<float>::max()))
+            throw std::runtime_error(std::string("nemochonk: invalid float metadata for ") + keys.front());
         return float(v);
     };
 
@@ -148,6 +159,8 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
     if (g.has("nemochonk.ssm.inner_size")) {
         cfg.gdp_inner = checked_int(g.num("nemochonk.ssm.inner_size"), "nemochonk.ssm.inner_size", 1);
         cfg.gdp_dv = cfg.gdp_n_head > 0 ? cfg.gdp_inner / cfg.gdp_n_head : 0;
+        if (cfg.gdp_dv > 16384)
+            throw std::runtime_error("nemochonk: GDP v_head_dim exceeds supported limit");
     } else {
         cfg.gdp_dv = int_any({"nemochonk.params.gdp.v_head_dim"}, 64, false, 1, 16384);
         const int64_t inner = int64_t(cfg.gdp_n_head) * int64_t(cfg.gdp_dv);
@@ -262,9 +275,12 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
     }
     if (cfg.n_gdp_layers() > 0) {
         const uint64_t state_per_head = (cfg.gdp_dk > 0 && cfg.gdp_dv > 0) ? uint64_t(cfg.gdp_dk) * uint64_t(cfg.gdp_dv) : 0u;
+        // Include static __shared__ float s_red[4] in the 48 KiB per-block shared-memory budget.
         const size_t generic_smem = (cfg.gdp_dk > 0 && cfg.gdp_dv > 0)
-            ? (size_t(cfg.gdp_dk) + 2u * size_t(cfg.gdp_dv)) * sizeof(float) : (48u * 1024u + 1u);
+            ? (size_t(cfg.gdp_dk) + 2u * size_t(cfg.gdp_dv) + 4u) * sizeof(float) : (48u * 1024u + 1u);
+        const uint64_t conv_per_h = uint64_t(cfg.gdp_dk) + uint64_t(cfg.gdp_r) * (uint64_t(cfg.gdp_dk) + uint64_t(cfg.gdp_dv));
         if (cfg.gdp_r != 3 || cfg.gdp_conv_k != 4 || cfg.gdp_n_head <= 0 || cfg.gdp_dk <= 0 || cfg.gdp_dv <= 0 ||
+            uint64_t(cfg.gdp_n_head) > (uint64_t(std::numeric_limits<int>::max()) / std::max<uint64_t>(conv_per_h, 1u)) ||
             uint64_t(cfg.gdp_n_head) > (uint64_t(std::numeric_limits<int>::max()) / uint64_t(cfg.gdp_dv)) ||
             cfg.gdp_inner != cfg.gdp_n_head * cfg.gdp_dv ||
             state_per_head > uint64_t(std::numeric_limits<int>::max()) ||
@@ -272,6 +288,12 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
             generic_smem > 48u * 1024u) {
             throw std::runtime_error("nemochonk: unsupported GDP hyperparameter configuration");
         }
+    } else {
+        // Keep GDP dimensions bounded even on attention-only fixtures so channel helpers cannot overflow.
+        cfg.gdp_n_head = 0;
+        cfg.gdp_dk = 0;
+        cfg.gdp_dv = 0;
+        cfg.gdp_inner = 0;
     }
     if (cfg.n_dense_layers() > 0 && cfg.ff_dense_default <= 0) {
         throw std::runtime_error("nemochonk: invalid dense feed_forward_length");
@@ -499,7 +521,11 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
 std::vector<float> nemochonk_read_f32_tensor(const GgufFile & g, const std::string & name) {
     const auto & t = g.tensors.at(name);
     uint64_t ne = 1;
-    for (uint64_t d : t.ne) ne *= d;
+    for (uint64_t d : t.ne) {
+        if (d > 0 && ne > std::numeric_limits<uint64_t>::max() / d)
+            throw std::runtime_error("nemochonk: tensor element count overflow for " + name);
+        ne *= d;
+    }
     const auto raw = g.read(t);
     std::vector<float> out(static_cast<size_t>(ne));
     if (t.ne.size() >= 2 && t.ne[0] > 0) {

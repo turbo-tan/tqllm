@@ -133,6 +133,21 @@ double req_num(const Json & parent, const char * key) {
     return v->num;
 }
 
+float req_f32(const Json & parent, const char * key) {
+    const double d = req_num(parent, key);
+    if (std::fabs(d) > double(std::numeric_limits<float>::max()))
+        throw std::runtime_error(std::string("nemochonk hf: float out of range for ") + key);
+    return float(d);
+}
+
+float opt_f32(const Json & parent, const char * key, float def_v) {
+    const Json * v = parent.get(key);
+    if (!v || v->kind == Json::Null) return def_v;
+    if (v->kind != Json::Number || !std::isfinite(v->num) || std::fabs(v->num) > double(std::numeric_limits<float>::max()))
+        throw std::runtime_error(std::string("nemochonk hf: invalid float ") + key);
+    return float(v->num);
+}
+
 int req_int(const Json & parent, const char * key, int min_v, int max_v) {
     const double d = req_num(parent, key);
     if (std::floor(d) != d || d < double(min_v) || d > double(max_v))
@@ -238,18 +253,16 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     const int n_heads = req_int(root, "n_heads", 1, 1024);
     const int n_kv_heads = req_int(root, "n_kv_heads", 1, 1);
     const int hidden_dim = req_int(root, "hidden_dim", 1, 262144);
-    const float norm_eps = float(req_num(root, "norm_eps"));
-    const Json * rt = root.get("rope_theta");
-    const float rope_theta = (rt && rt->kind == Json::Number && std::isfinite(rt->num)) ? float(rt->num) : 0.0f;
+    const float norm_eps = req_f32(root, "norm_eps");
+    const float rope_theta = opt_f32(root, "rope_theta", 0.0f);
     const uint64_t ctx_len = req_u64(root, "max_position_embeddings", 1, uint64_t(1) << 24);
-    const Json * rc = root.get("squared_relu_tanh_clamp_scale");
-    const float relu_clamp = (rc && rc->kind == Json::Number && std::isfinite(rc->num)) ? float(rc->num) : 16.0f;
+    const float relu_clamp = opt_f32(root, "squared_relu_tanh_clamp_scale", 16.0f);
 
     const Json & dsa = req_obj(root, "dsa");
     const int idx_heads = req_int(dsa, "n_heads", 1, 256);
     const int idx_head_dim = req_int(dsa, "head_dim", 1, 512);
     const int idx_topk = req_int(dsa, "topk", 1, 1 << 20);
-    const float idx_norm_eps = float(req_num(dsa, "norm_eps"));
+    const float idx_norm_eps = req_f32(dsa, "norm_eps");
 
     const Json & moe = req_obj(root, "moe");
     const int n_expert = req_int(moe, "num_experts", 1, 2048);
@@ -257,7 +270,7 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     const int n_expert_shared = req_int(moe, "num_shared_experts", 0, 1);
     const int exp_ff = req_int(moe, "expert_hidden_dim", 1, 262144);
     const int latent_dim = req_int(moe, "expert_latent_dim", 1, 65536);
-    const float routed_scale = float(req_num(moe, "routed_scale"));
+    const float routed_scale = req_f32(moe, "routed_scale");
     const std::string renorm = req_str(moe, "renorm_strategy");
     if (renorm != "NORMALIZED_SIGMOID" && renorm != "NONE" && renorm != "SIGMOID")
         throw std::runtime_error("nemochonk hf: unsupported moe.renorm_strategy '" + renorm + "'");
@@ -275,8 +288,8 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     float decay_min = 0.0f;
     bool has_decay_min = false;
     if (const Json * dec = gdp.get("decay"); dec && dec->kind == Json::Object) {
-        if (const Json * lb = dec->get("lower_bound"); lb && lb->kind == Json::Number && std::isfinite(lb->num)) {
-            decay_min = float(lb->num);
+        if (const Json * lb = dec->get("lower_bound"); lb && lb->kind != Json::Null) {
+            decay_min = req_f32(*dec, "lower_bound");
             has_decay_min = true;
         }
     }
@@ -285,7 +298,7 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     const Json & wr = req_obj(res, "wide_residual");
     const int n_stream = req_int(wr, "num_residuals", 3, 3);
     const Json & ret = req_obj(wr, "retention");
-    const float max_forget = float(req_num(ret, "max_forget"));
+    const float max_forget = req_f32(ret, "max_forget");
 
     const std::string A = "nemochonk.";
     f.kv["general.name"].str = "NemoChonk";

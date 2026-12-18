@@ -30,11 +30,17 @@ void index_shard(const std::filesystem::path & file, std::map<std::string, SafeT
     in.read(header.data(), std::streamsize(n));
     if (!in) throw std::runtime_error("truncated safetensors header: " + file.string());
     in.seekg(0, std::ios::end);
-    const uint64_t size = uint64_t(in.tellg()), base = 8 + n;
+    const auto end_pos = in.tellg();
+    const uint64_t base = 8 + n;
+    if (end_pos < 0 || uint64_t(end_pos) < base)
+        throw std::runtime_error("truncated safetensors shard: " + file.string());
+    const uint64_t size = uint64_t(end_pos);
 
     const Json root = Parser(header).parse();
+    if (root.kind != Json::Object) throw std::runtime_error("bad safetensors header root: " + file.string());
     for (const auto & [name, t] : root.obj) {
         if (name == "__metadata__") continue;
+        if (t.kind != Json::Object) throw std::runtime_error("bad tensor entry: " + name);
         const Json *dt = t.get("dtype"), *shape = t.get("shape"), *off = t.get("data_offsets");
         if (!dt || dt->kind != Json::String || !shape || shape->kind != Json::Array ||
             !off || off->kind != Json::Array || off->arr.size() != 2 ||
@@ -74,15 +80,30 @@ std::map<std::string, SafeTensor> safetensors_index(const std::filesystem::path 
                      : (std::filesystem::exists(consol_idx) ? consol_idx : std::filesystem::path{});
     if (!index.empty()) {
         const Json root = Parser(slurp(index)).parse();
+        if (root.kind != Json::Object) throw std::runtime_error("bad safetensors index: " + index.string());
         const Json * map = root.get("weight_map");
-        if (!map) throw std::runtime_error("index without weight_map: " + index.string());
+        if (!map || map->kind != Json::Object) throw std::runtime_error("index without weight_map: " + index.string());
         std::set<std::string> shards;
-        for (const auto & [name, file] : map->obj) shards.insert(file.str);
+        for (const auto & [name, file] : map->obj) {
+            if (file.kind != Json::String || file.str.empty())
+                throw std::runtime_error("bad weight_map shard for " + name + " in " + index.string());
+            const std::filesystem::path rel(file.str);
+            if (rel.is_absolute() || rel.has_root_name() || rel.has_root_directory())
+                throw std::runtime_error("unsafe shard path '" + file.str + "' in " + index.string());
+            const std::filesystem::path norm = rel.lexically_normal();
+            for (const auto & comp : norm) {
+                if (comp == "..")
+                    throw std::runtime_error("unsafe shard path '" + file.str + "' in " + index.string());
+            }
+            shards.insert(norm.string());
+        }
         for (const auto & s : shards) index_shard(dir / s, out);
     } else if (std::filesystem::exists(dir / "model.safetensors")) {
         index_shard(dir / "model.safetensors", out);
-    } else {
+    } else if (std::filesystem::exists(dir / "consolidated.safetensors")) {
         index_shard(dir / "consolidated.safetensors", out);
+    } else {
+        index_shard(dir / "model.safetensors", out);
     }
     return out;
 }

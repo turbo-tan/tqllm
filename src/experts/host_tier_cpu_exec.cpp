@@ -103,7 +103,8 @@ bool resolve_proj(uint32_t gguf_type, size_t w_bytes, size_t aux_bytes, int rows
 bool resolve_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff,
                    ResolvedProj & rg, ResolvedProj & ru, ResolvedProj & rd) {
     bool ok_g = false;
-    if (desc.activation == HostTierMoeAct::ClampedReluSqr && desc.piece[0] == 0 && desc.piece[1] == 0) {
+    if (desc.activation == HostTierMoeAct::ClampedReluSqr) {
+        if (desc.piece[0] != 0 || desc.piece[1] != 0) return false;
         rg = ResolvedProj{ProjKind::None, 0};
         ok_g = true;
     } else {
@@ -988,7 +989,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     // zero cache-line waste), fuses input packing into Stage 1, and fuses SwiGLU + down packing per 128-row band.
     // Other X3 widths (e.g. KH=3,7,8,9 -> 1.5,3.5,4.0,4.5 bpw) fall through to the AVX2 x3_matmul_block path.
     auto kslice_ok = [](int kh) { return kh >= 4 && kh <= 6; };
-    const bool use_kslice = rg.kind == ProjKind::X3 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3 && ne > 0 &&
+    const bool use_kslice = desc.activation == HostTierMoeAct::SwiGLU &&
+                            rg.kind == ProjKind::X3 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3 && ne > 0 &&
                             kslice_ok(groups[0].x3_g.kh) && kslice_ok(groups[0].x3_u.kh) && kslice_ok(groups[0].x3_d.kh);
     if (use_kslice) {
         // Choose K-slice step dynamically per batch to balance work across `threads_` without tail waste.

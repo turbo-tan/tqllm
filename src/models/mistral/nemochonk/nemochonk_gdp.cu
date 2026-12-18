@@ -22,10 +22,6 @@ __device__ __forceinline__ float silu_dev(float x) {
     return x / (1.0f + expf(-x));
 }
 
-__device__ __forceinline__ float sigmoid_dev(float x) {
-    return 1.0f / (1.0f + expf(-x));
-}
-
 __device__ __forceinline__ float softplus_dev(float x) {
     if (x > 20.0f) return x;
     if (x < -20.0f) return expf(x);
@@ -118,7 +114,7 @@ __global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const 
     for (int t = 0; t < n; ++t) {
         // Decay applied once per token before r = 0
         float g = softplus_dev(alpha_raw[size_t(t) * size_t(H) + h] + dt_b) * a_h;
-        if (decay_min < 0.0f) g = fminf(fmaxf(g, decay_min), 0.0f);
+        if (decay_min < 0.0f && !isnan(g)) g = fminf(fmaxf(g, decay_min), 0.0f);
         const float decay = expf(g);
 #pragma unroll 8
         for (int m = 0; m < 64; ++m) s_reg[m] *= decay;
@@ -138,7 +134,7 @@ __global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const 
             s_part[half * 64 + j] = acc;
             __syncthreads();
 
-            const float beta = sigmoid_dev(beta_raw[rh]);
+            const float beta = tqllm_cuda::common::sigm(beta_raw[rh]);
             const float delta = beta * (s_v[j] - (s_part[j] + s_part[64 + j]));
 #pragma unroll 8
             for (int m = 0; m < 64; ++m) s_reg[m] += s_qk[row0 + m] * delta;
@@ -204,7 +200,7 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
 
     for (int t = 0; t < n; ++t) {
         float g = softplus_dev(alpha_raw[size_t(t) * size_t(H) + h] + dt_b) * a_h;
-        if (decay_min < 0.0f) g = fminf(fmaxf(g, decay_min), 0.0f);
+        if (decay_min < 0.0f && !isnan(g)) g = fminf(fmaxf(g, decay_min), 0.0f);
         const float decay = expf(g);
         for (int idx = tx; idx < dk * dv; idx += blockDim.x) sh_ptr[idx] *= decay;
         __syncthreads();
@@ -221,7 +217,7 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
             for (int i = tx; i < dk; i += blockDim.x) s_qk[i] *= inv_k;
             __syncthreads();
 
-            const float beta = sigmoid_dev(beta_raw[rh]);
+            const float beta = tqllm_cuda::common::sigm(beta_raw[rh]);
             for (int j = tx; j < dv; j += blockDim.x) {
                 float mem = 0.0f;
                 for (int i = 0; i < dk; ++i) mem += sh_ptr[i * dv + j] * s_qk[i];
@@ -300,7 +296,7 @@ void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float
         check_gdp_launch("gdp_recurrence_128x64");
     } else {
         const size_t smem = size_t(dk + 2 * dv) * sizeof(float);
-        if (smem > 48u * 1024u)
+        if (smem + 4u * sizeof(float) > 48u * 1024u)
             throw std::invalid_argument("nemochonk: gdp_recurrence_generic shared memory exceeds 48 KiB");
         gdp_recurrence_generic_k<<<H, 128, smem, s>>>(q_act, k_act, v_act, gate_raw, alpha_raw, beta_raw,
                                                       ssm_a, dt_bias, ssm_norm, state, gdp_out,

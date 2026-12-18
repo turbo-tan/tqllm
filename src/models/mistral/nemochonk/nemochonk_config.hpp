@@ -134,13 +134,17 @@ struct NemoChonkConfig {
     int n_attn_layers() const;
     int n_moe_layers() const;
     int n_dense_layers() const;
-    int gdp_conv_channels() const { return gdp_n_head * (gdp_dk + gdp_r * (gdp_dk + gdp_dv)); }
+    int gdp_conv_channels() const {
+        const uint64_t per_h = uint64_t(gdp_dk) + uint64_t(gdp_r) * (uint64_t(gdp_dk) + uint64_t(gdp_dv));
+        return int(uint64_t(gdp_n_head) * per_h);
+    }
 };
 
 bool nemochonk_is_arch(const std::string & arch);
 bool is_nemochonk_gguf(const std::string & path);
 
 NemoChonkConfig nemochonk_parse_config(const GgufFile & g);
+uint32_t nemochonk_eos_id(const GgufFile & g, const NemoChonkConfig & cfg);
 std::string nemochonk_tensor_name(const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
 void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg);
 

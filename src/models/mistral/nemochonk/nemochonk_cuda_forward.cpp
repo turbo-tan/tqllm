@@ -55,13 +55,13 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
     }
 
     const size_t need = size_t(n) * size_t(w.cols);
+    auto ensure_half = [&]() -> const __half * {
+        if (input_h) return input_h;
+        common::f32_to_half(input_f32, input_half, int(need), s());
+        return input_half;
+    };
     if (n <= w.fmt->max_matvec_cols() && need <= input_half_elems) {
-        const __half * xh = input_h;
-        if (!xh) {
-            common::f32_to_half(input_f32, input_half, int(need), s());
-            xh = input_half;
-        }
-        w.fmt->matvec_f32(w, xh, output, n, s());
+        w.fmt->matvec_f32(w, ensure_half(), output, n, s());
         return;
     }
 
@@ -76,11 +76,7 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
         return;
     }
     if (w.type == GGML_F16 && need <= input_half_elems) {
-        const __half * xh = input_h;
-        if (!xh) {
-            common::f32_to_half(input_f32, input_half, int(need), s());
-            xh = input_half;
-        }
+        const __half * xh = ensure_half();
         st = cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols,
                           &one, w.p, CUDA_R_16F, w.cols, xh, CUDA_R_16F, w.cols,
                           &zero, output, CUDA_R_32F, w.rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
@@ -90,12 +86,7 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
     }
 
     if (w.cols % 64 == 0 && w.fmt->has_gemm() && n <= w.fmt->fused_gemm_cols() && need <= input_half_elems) {
-        const __half * xh = input_h;
-        if (!xh) {
-            common::f32_to_half(input_f32, input_half, int(need), s());
-            xh = input_half;
-        }
-        if (w.fmt->gemm_f32(w, xh, output, n, s())) return;
+        if (w.fmt->gemm_f32(w, ensure_half(), output, n, s())) return;
     }
 
     if (size_t(w.rows) * size_t(w.cols) > dequant_half_elems || !dequant_half)
@@ -384,20 +375,25 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
 bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify) {
     const int K = cfg.n_expert_used, L = cfg.moe_latent_dim;
     const int total_asg = n * K;
-    std::vector<int> raw_miss_ids;
+    std::vector<int> raw_miss_ids, uniq_hit_ids;
     raw_miss_ids.reserve(size_t(total_asg));
-    int n_vram_hit = 0;
+    uniq_hit_ids.reserve(size_t(total_asg));
     for (int a = 0; a < total_asg; ++a) {
         const int id = host_ids[size_t(a)];
-        if (bank->resident(mi, id)) ++n_vram_hit;
+        if (bank->resident(mi, id)) uniq_hit_ids.push_back(id);
         else raw_miss_ids.push_back(id);
     }
     if (raw_miss_ids.empty()) return false;
+    std::sort(uniq_hit_ids.begin(), uniq_hit_ids.end());
+    const int n_uniq_hits = int(std::unique(uniq_hit_ids.begin(), uniq_hit_ids.end()) - uniq_hit_ids.begin());
+    const int max_prom = std::min(std::min(2, n), std::max(0, bank->slots(mi) - n_uniq_hits));
 
     std::vector<int> async_prom;
-    const auto sync_prom = bank->plan_cpu_lane_promotions(
-        mi, raw_miss_ids, n, /*defer_heat=*/save_verify, /*has_gpu_hits=*/n_vram_hit > 0,
-        /*max_promote=*/std::min(2, n), /*require_in_tier=*/bank->host_tier() != nullptr, &async_prom);
+    const auto sync_prom = max_prom > 0
+        ? bank->plan_cpu_lane_promotions(mi, raw_miss_ids, n, /*defer_heat=*/save_verify,
+                                         /*has_gpu_hits=*/n_uniq_hits > 0, max_prom,
+                                         /*require_in_tier=*/bank->host_tier() != nullptr, &async_prom)
+        : std::vector<int>{};
     auto is_prom = [&](int id) {
         return std::find(sync_prom.begin(), sync_prom.end(), id) != sync_prom.end();
     };
@@ -540,17 +536,16 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
         run_2mat_ffn(w.shared_up, w.shared_down, shared_buf, n, sh_h ? input_half : nullptr);
     }
 
-    // 3. Routed experts
+    // 3. Routed experts -> combine + RMSNorm -> latent_up
+    const bool lu_h = mat_wants_half(w.latent_up, n);
     if (unbanked) {
         moe_common::expert_matvec_f32(static_cast<const float *>(w.float_experts[0].p), lat_p, expert_up_f,
                                       F, L, expert_ids, n, K, false, s());
         nemochonk_cuda::clamped_relu_sqr_f32(expert_up_f, expert_act_f, nullptr, n * K * F, cfg.relu_clamp, s());
         moe_common::expert_matvec_f32(static_cast<const float *>(w.float_experts[1].p), expert_act_f, routed_lat_f,
                                       L, F, expert_ids, n, K, true, s());
-        const bool lu_h = mat_wants_half(w.latent_up, n);
         nemochonk_cuda::moe_combine_rmsnorm_f32(routed_lat_f, route_weights, w.routed_norm, routed_norm_buf,
                                                 lu_h ? input_half : nullptr, K, L, cfg.rms_eps, n, s());
-        project(w.latent_up, routed_norm_buf, lu_h ? input_half : nullptr, routed_out_buf, n);
     } else {
         std::vector<int> host_ids;
         if (fast_overlap) {
@@ -619,40 +614,36 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
                         : (save_verify ? bank->prepare_verify(mi, slice, count, /*defer_heat=*/true)
                                        : bank->prepare(mi, slice));
                     bank->wait_misses();
+                    if (wi > 0) synchronize();
                     const Mat u = bank->up(), d = bank->down();
                     const __half * wave_xh = expert_lat_h + size_t(first) * size_t(L);
                     __nv_bfloat16 * wave_out = expert_down_b + size_t(first) * size_t(K) * size_t(L);
 
-                    if (count > kNemoChonkVerifyMax) {
-                        if (wi > 0) synchronize();
-                        int * wave_ids = expert_ids + first * K;
-                        std::copy_n(slots.data(), slots.size(), pinned_slots);
-                        nemochonk_check(cudaMemcpyAsync(wave_ids, pinned_slots, slots.size() * sizeof(int),
-                                                        cudaMemcpyHostToDevice, s()), "uploading wave slot IDs");
-                        project_2mat_experts_gemm(u, d, wave_xh, wave_ids, count, K, bank_cap, wave_out);
-                    } else if (count >= 2 && u.fmt && d.fmt && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup()) {
-                        if (wi > 0) synchronize();
+                    if (count >= 2 && count <= kNemoChonkVerifyMax && u.fmt && d.fmt &&
+                        u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup()) {
                         std::vector<int> wave_asg(size_t(count) * size_t(K));
                         for (size_t i = 0; i < wave_asg.size(); ++i) wave_asg[i] = int(i);
                         project_2mat_experts_dedup(u, d, wave_xh, slots, wave_asg, K,
                                                    pinned_dmap_gu, pinned_dmap_dn, pinned_slots, pinned_asg, wave_out);
                     } else {
-                        if (wi > 0) synchronize();
                         int * wave_ids = expert_ids + first * K;
                         std::copy_n(slots.data(), slots.size(), pinned_slots);
                         nemochonk_check(cudaMemcpyAsync(wave_ids, pinned_slots, slots.size() * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()), "uploading wave slot IDs");
-                        project_2mat_experts(u, d, wave_xh, wave_ids, count, K, wave_out);
+                        if (count > kNemoChonkVerifyMax) {
+                            project_2mat_experts_gemm(u, d, wave_xh, wave_ids, count, K, bank_cap, wave_out);
+                        } else {
+                            project_2mat_experts(u, d, wave_xh, wave_ids, count, K, wave_out);
+                        }
                     }
                 }
             }
         }
 
-        const bool lu_h = mat_wants_half(w.latent_up, n);
         nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
                                                  lu_h ? input_half : nullptr, K, L, cfg.rms_eps, n, s());
-        project(w.latent_up, routed_norm_buf, lu_h ? input_half : nullptr, routed_out_buf, n);
     }
+    project(w.latent_up, routed_norm_buf, lu_h ? input_half : nullptr, routed_out_buf, n);
 
     // 4. shared + routed -> residual write
     float * ffn_total = routed_out_buf;
@@ -739,8 +730,9 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
             nemochonk_check(cudaMemcpyAsync(host_logits.data(), scores, host_logits.size() * sizeof(float),
                                             cudaMemcpyDeviceToHost, s()), "reading logits for sampling");
             synchronize();
-            std::vector<uint32_t> recent = generated;
-            recent.reserve(generated.size() + size_t(n));
+            const size_t r0 = generated.size() > size_t(kPresenceLastN) ? generated.size() - size_t(kPresenceLastN) : 0;
+            std::vector<uint32_t> recent(generated.begin() + ptrdiff_t(r0), generated.end());
+            recent.reserve(recent.size() + size_t(n));
             for (int t = 0; t < n; ++t) {
                 if (t > 0 && verify_ids) recent.push_back(verify_ids[t]);
                 float * row = host_logits.data() + size_t(t) * size_t(cfg.vocab);

@@ -68,31 +68,27 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
     out.has_marker = true;
 
     std::string prose = tokenizer.decode({ans_begin, first_tc});
-    const std::string full_ans = tokenizer.decode({ans_begin, output.end()});
-    const size_t stop_at = mistral_find_earliest_stop(full_ans, stops);
-    if (stop_at != std::string::npos && stop_at <= prose.size()) {
-        prose.resize(stop_at);
+    if (const size_t stop_prose = mistral_find_earliest_stop(prose, stops); stop_prose != std::string::npos) {
+        prose.resize(stop_prose);
         out.prose = mistral_trim(prose);
         out.stop_hit = true;
         return out;
     }
 
-    size_t offset = prose.size();
     auto cur = first_tc;
     while (cur != output.end()) {
         auto seg_begin = cur + 1;
         auto next_tc = std::find(seg_begin, output.end(), tc_id);
         auto args_pos = std::find(seg_begin, next_tc, args_id);
-        const std::string seg_text = tokenizer.decode({seg_begin, next_tc});
-        const bool stop_in_seg = (stop_at != std::string::npos && stop_at < offset + seg_text.size());
 
         if (args_pos == next_tc) {
-            if (stop_in_seg) out.stop_hit = true;
+            const std::string seg_text = tokenizer.decode({seg_begin, next_tc});
+            if (mistral_find_earliest_stop(seg_text, stops) != std::string::npos) out.stop_hit = true;
             else out.truncated = true;
             break;
         }
-        std::string name_raw = tokenizer.decode({seg_begin, args_pos});
-        if (stop_in_seg && stop_at <= offset + name_raw.size()) {
+        const std::string name_raw = tokenizer.decode({seg_begin, args_pos});
+        if (mistral_find_earliest_stop(name_raw, stops) != std::string::npos) {
             out.stop_hit = true;
             break;
         }
@@ -103,9 +99,10 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
         }
 
         std::string args_raw = tokenizer.decode({args_pos + 1, next_tc});
+        const size_t stop_in_args = mistral_find_earliest_stop(args_raw, stops);
+        const bool stop_in_seg = (stop_in_args != std::string::npos);
         if (stop_in_seg) {
-            const size_t rel = stop_at - (offset + name_raw.size());
-            if (rel < args_raw.size()) args_raw.resize(rel);
+            args_raw.resize(stop_in_args);
             out.stop_hit = true;
         }
         std::string args = mistral_trim(args_raw);
@@ -125,7 +122,6 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
         }
         out.calls.emplace_back(std::move(name), std::move(args));
         if (stop_in_seg) break;
-        offset += seg_text.size();
         cur = next_tc;
     }
     out.prose = mistral_trim(prose);
@@ -138,7 +134,6 @@ inline bool apply_mistral_tool_calls(const tqllm::Tokenizer & tokenizer, const s
                                      ResultT & result) {
     const auto mt = parse_mistral_tool_calls(tokenizer, output, result.think_opened, think_close, stops);
     if (!mt.has_marker) return false;
-    result.saw_tool_calls = true;
     result.text = mt.prose;
     for (const auto & [n, a] : mt.calls) result.tool_calls.push_back({n, a});
     if (mt.stop_hit) result.finish_reason = "stop";

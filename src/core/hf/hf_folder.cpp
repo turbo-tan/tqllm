@@ -130,6 +130,12 @@ void add_trellis(GgufTensor & t, const X3SliceMeta & s) {
     t.bytes += s.bytes;
 }
 
+bool valid_mxfp8_scales(const SafeTensor & w, const SafeTensor & sc, uint64_t elems) {
+    if (w.bytes != elems || sc.bytes != elems / 32) return false;
+    if (sc.dtype != "U8" && sc.dtype != "F8_E8M0") return false;
+    return sc.shape.size() == 2 && sc.shape[0] == w.shape[0] && sc.shape[1] == w.shape[1] / 32;
+}
+
 // [rows][cols] BF16 of an MXFP8 matrix (E4M3 values, one E8M0 scale per 32 along a row): exact in BF16
 GgufTensor mxfp8(const SafeTensor & w, const SafeTensor & sc) {
     if (w.shape.size() != 2 || w.shape[0] == 0 || w.shape[1] == 0 || (w.shape[1] % 32) != 0)
@@ -138,8 +144,8 @@ GgufTensor mxfp8(const SafeTensor & w, const SafeTensor & sc) {
     if (rows > std::numeric_limits<uint64_t>::max() / cols)
         throw std::runtime_error("hf: MXFP8 element count overflow");
     const uint64_t elems = rows * cols;
-    if (w.bytes != elems || sc.bytes != elems / 32 || elems > std::numeric_limits<uint64_t>::max() / 2)
-        throw std::runtime_error("hf: MXFP8 weight/scale payload size mismatch");
+    if (!valid_mxfp8_scales(w, sc, elems) || elems > std::numeric_limits<uint64_t>::max() / 2)
+        throw std::runtime_error("hf: MXFP8 weight/scale layout mismatch");
     GgufTensor t;
     t.type = GGML_BF16;
     t.ne = {cols, rows};
@@ -387,25 +393,71 @@ std::string hf_root_arch(const Json & root) {
     if (root.get("gdp") && root.get("hybrid_layer_pattern") && root.get("moe")) return "NemoChonkMistral";
     return {};
 }
+bool load_hf_sidecar(const fs::path & dir, const fitq::File * fitq, std::string & text_out, Json & root_out,
+                     std::string * err_out = nullptr) {
+    const bool has_cfg = hf_has_sidecar(dir, fitq, "config.json");
+    const bool has_params = hf_has_sidecar(dir, fitq, "params.json");
+    std::string first_err;
+    if (has_cfg) {
+        try {
+            std::string txt = hf_read_sidecar(dir, fitq, "config.json");
+            Json root = Parser(txt).parse();
+            const std::string a = hf_root_arch(root);
+            if ((!a.empty() && hf_arch(a)) || !has_params) {
+                text_out = std::move(txt);
+                root_out = std::move(root);
+                return true;
+            }
+        } catch (const std::exception & e) {
+            first_err = e.what();
+            if (!has_params) {
+                if (err_out) *err_out = first_err;
+                return false;
+            }
+        }
+    }
+    if (has_params) {
+        try {
+            text_out = hf_read_sidecar(dir, fitq, "params.json");
+            root_out = Parser(text_out).parse();
+            return true;
+        } catch (const std::exception & e) {
+            if (err_out) *err_out = e.what();
+            return false;
+        }
+    }
+    if (err_out) *err_out = first_err.empty() ? ("hf: cannot read " + (dir / "config.json").string()) : first_err;
+    return false;
+}
+
+// block j of the result = block order[j] (blocks of `block` units of `unit` bytes, after `offset` units)
+std::vector<char> reorder(std::vector<char> src, const HfFolder::BlockOrder & o, uint64_t units, uint64_t unit, uint64_t lines = 1) {
+    if (o.order.empty()) return src;
+    if (o.block == 0 || o.offset > units || o.order.size() > (units - o.offset) / o.block)
+        throw std::runtime_error("hf: block order exceeds the tensor");
+    const uint64_t max_blk = (units - o.offset) / o.block;
+    for (uint32_t idx : o.order) {
+        if (uint64_t(idx) >= max_blk)
+            throw std::runtime_error("hf: block order index out of range");
+    }
+    if (unit > 0 && (units > std::numeric_limits<uint64_t>::max() / unit ||
+                     (lines > 0 && units * unit > std::numeric_limits<uint64_t>::max() / lines) ||
+                     src.size() < size_t(lines * units * unit)))
+        throw std::runtime_error("hf: block order source buffer too small");
+    std::vector<char> out(src);
+    const uint64_t line = units * unit, run = o.block * unit;
+    for (uint64_t l = 0; l < lines; ++l)
+        for (size_t j = 0; j < o.order.size(); ++j)
+            std::memcpy(out.data() + l * line + (o.offset + j * o.block) * unit,
+                        src.data() + l * line + (o.offset + uint64_t(o.order[j]) * o.block) * unit, run);
+    return out;
+}
 }  // namespace
 
 HfFolder::HfFolder(const std::string & path, const fitq::File * fitq) : dir_(path) {
-    const bool has_cfg = hf_has_sidecar(dir_, fitq, "config.json");
-    const bool has_params = hf_has_sidecar(dir_, fitq, "params.json");
-    if (has_cfg) {
-        config_text_ = hf_read_sidecar(dir_, fitq, "config.json");
-        root_ = Parser(config_text_).parse();
-        const std::string a = hf_root_arch(root_);
-        if ((a.empty() || !hf_arch(a)) && has_params) {
-            config_text_ = hf_read_sidecar(dir_, fitq, "params.json");
-            root_ = Parser(config_text_).parse();
-        }
-    } else if (has_params) {
-        config_text_ = hf_read_sidecar(dir_, fitq, "params.json");
-        root_ = Parser(config_text_).parse();
-    } else {
-        throw std::runtime_error("hf: cannot read " + (dir_ / "config.json").string());
-    }
+    std::string err;
+    if (!load_hf_sidecar(dir_, fitq, config_text_, root_, &err))
+        throw std::runtime_error(err);
     const Json * tc = root_.get("text_config");
     cfg_ = tc && tc->kind == Json::Object ? tc : &root_;
     if (!fitq) index_ = safetensors_index(dir_);
@@ -434,6 +486,18 @@ GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, co
     if (rows.order.empty() && cols.order.empty()) return base;
     if (base.type != GGML_X3) {
         if (!cols.order.empty()) throw std::runtime_error("hf: column order on a stored matrix is not supported: " + m);
+        if (base.make) {
+            // Reorder materialized rows directly (handles packed GGML_MXFP8 and BF16-fallback MXFP8 matrices).
+            const uint64_t rows_n = base.ne[1];
+            if (rows_n == 0 || (base.bytes % rows_n) != 0)
+                throw std::runtime_error("hf: non-uniform row stride for reordered matrix: " + m);
+            const uint64_t row_bytes = base.bytes / rows_n;
+            auto make_base = std::move(base.make);
+            base.make = [make_base = std::move(make_base), rows, rows_n, row_bytes] {
+                return reorder(make_base(), rows, rows_n, row_bytes);
+            };
+            return base;
+        }
         const auto & w = at(m + ".weight");
         return values(m + ".weight", type_of(w), {w.shape[0], w.shape[1]}, nullptr, rows);
     }
@@ -497,8 +561,8 @@ GgufTensor HfFolder::matrix(const std::string & m) const {
         if (w.shape[0] > std::numeric_limits<uint64_t>::max() / w.shape[1])
             throw std::runtime_error("hf: " + m + ": MXFP8 element count overflow");
         const uint64_t elems = w.shape[0] * w.shape[1];
-        if (w.bytes != elems || sc.bytes != elems / 32)
-            throw std::runtime_error("hf: " + m + ": MXFP8 payload size mismatch");
+        if (!valid_mxfp8_scales(w, sc, elems))
+            throw std::runtime_error("hf: " + m + ": MXFP8 weight/scale layout mismatch");
         if (w.shape[1] % 512) return mxfp8(w, sc);  // BF16, exact
         GgufTensor t;  // MXFP8 as stored, in GGML_MXFP8 rows: each row's E4M3 bytes, then its scales (stackable)
         t.type = GGML_MXFP8;
@@ -716,11 +780,19 @@ void HfFolder::tekken_tokenizer(GgufFile & f, uint64_t vocab) const {
     uint64_t bos_id = vocab > 1 ? 1u : 0u;
     uint64_t eos_id = vocab > 2 ? 2u : 0u;
     uint64_t pad_id = vocab > 11 ? 11u : 0u;
+    std::vector<uint8_t> seen(vocab, 0);
     if (const Json * sps = root.get("special_tokens"); sps && sps->kind == Json::Array) {
         for (const Json & sp : sps->arr) {
             if (sp.kind != Json::Object) throw std::runtime_error("hf: tekken.json special_token is not an object");
             const uint64_t rank = req_u64(sp, "rank", std::numeric_limits<uint32_t>::max());
             if (rank >= vocab) continue;
+            if (rank >= n_special)
+                throw std::runtime_error("hf: tekken.json special_token rank " + std::to_string(rank) +
+                                         " overlaps normal vocabulary (default_num_special_tokens=" +
+                                         std::to_string(n_special) + ")");
+            if (seen[size_t(rank)])
+                throw std::runtime_error("hf: tekken.json duplicate special_token rank " + std::to_string(rank));
+            seen[size_t(rank)] = 1;
             const Json * ts = sp.get("token_str");
             if (!ts || ts->kind != Json::String) throw std::runtime_error("hf: tekken.json token_str is not a string");
             const std::string & tok_str = ts->str;
@@ -745,6 +817,9 @@ void HfFolder::tekken_tokenizer(GgufFile & f, uint64_t vocab) const {
         const uint64_t rank = req_u64(item, "rank", std::numeric_limits<uint32_t>::max());
         if (rank >= vocab - n_special) continue;
         const uint64_t id = n_special + rank;
+        if (seen[size_t(id)])
+            throw std::runtime_error("hf: tekken.json duplicate vocab rank " + std::to_string(rank));
+        seen[size_t(id)] = 1;
         const Json * tb = item.get("token_bytes");
         if (!tb || tb->kind != Json::String) throw std::runtime_error("hf: tekken.json token_bytes is not a string");
         tokens[size_t(id)] = bytes_to_gpt2_piece(decode_base64(tb->str));
@@ -847,17 +922,7 @@ void affine_rows_f32(const Affine & a, const char * w, const char * s, const cha
     }
 }
 
-// block j of the result = block order[j] (blocks of `block` units of `unit` bytes, after `offset` units)
-std::vector<char> reorder(std::vector<char> src, const HfFolder::BlockOrder & o, uint64_t units, uint64_t unit, uint64_t lines = 1) {
-    if (o.order.empty()) return src;
-    if ((o.offset + o.order.size() * o.block) > units) throw std::runtime_error("hf: block order exceeds the tensor");
-    std::vector<char> out(src);
-    const uint64_t line = units * unit, run = o.block * unit;
-    for (uint64_t l = 0; l < lines; ++l)
-        for (size_t j = 0; j < o.order.size(); ++j)
-            std::memcpy(out.data() + l * line + (o.offset + j * o.block) * unit, src.data() + l * line + (o.offset + uint64_t(o.order[j]) * o.block) * unit, run);
-    return out;
-}
+// (reorder() moved above HfFolder::matrix so reordered MXFP8/BF16 matrices share it)
 
 // (ShardMaps moved above for shared use by stack() and expert/row builders)
 
@@ -1164,19 +1229,12 @@ GgufTensor hf_tensor_values(const SafeTensor & s, const std::string & n, uint32_
 std::string hf_folder_arch(const std::string & path) {
     std::error_code ec;
     if (!fs::is_directory(path, ec)) return {};
-    for (const char * name : {"config.json", "params.json"}) {
-        const fs::path p = fs::path(path) / name;
-        if (!fs::exists(p, ec)) continue;
-        try {
-            const Json root = Parser(slurp(p)).parse();
-            const std::string a = hf_root_arch(root);
-            const HfArch * h = a.empty() ? nullptr : hf_arch(a);
-            if (h) return h->arch;
-        } catch (const std::exception &) {
-            continue;
-        }
-    }
-    return {};
+    std::string txt;
+    Json root;
+    if (!load_hf_sidecar(fs::path(path), nullptr, txt, root)) return {};
+    const std::string a = hf_root_arch(root);
+    const HfArch * h = a.empty() ? nullptr : hf_arch(a);
+    return h ? h->arch : std::string();
 }
 
 GgufFile hf_open(const std::string & path) {

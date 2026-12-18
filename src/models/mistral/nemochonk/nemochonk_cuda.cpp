@@ -61,7 +61,7 @@ bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
     out.resize(size_t(cfg.vocab));
     if (cudaMemcpy(out.data(), scores, out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
         return false;
-    return true;
+    return mask_nonfinite_logits(out.data(), int(out.size()));
 }
 
 uint32_t NemoChonkCuda::step(uint32_t id, uint32_t pos, bool sample, float * capture) {
@@ -232,6 +232,7 @@ bool NemoChonkCuda::spec_advance() {
 
         int accepted = 0;
         for (size_t i = 0; i < draft.size(); ++i) {
+            if (!ignore_eos && next_ids[i] == eos()) break;
             if (next_ids[i] == draft[i]) ++accepted;
             else break;
         }

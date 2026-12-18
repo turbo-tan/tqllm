@@ -25,6 +25,7 @@
 #include <new>
 #include <thread>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
