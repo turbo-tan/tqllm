@@ -12,7 +12,8 @@ struct NemoChonkVramPlan {
     uint64_t non_expert_bytes = 0;       // dense weights + norms + KV + indexer K + GDP states (excluding tok_embd if host)
     uint64_t tok_embd_bytes = 0;         // token_embd.weight
     uint64_t head_bytes = 0;             // output.weight (last rank only)
-    uint64_t routed_expert_bytes = 0;    // total 100% routed experts across all trunk MoE layers
+    uint64_t routed_expert_bytes = 0;    // total 100% routed experts across all trunk (+ optional MTP) MoE layers
+    uint64_t mtp_expert_bytes = 0;       // MTP routed expert bytes (weighted 1.6x in split_costs to match setup_experts)
     uint64_t max_expert_slot_bytes = 0;  // single expert (up + down) bank bytes
     uint64_t kv_total_bytes = 0;         // BF16 K + BF16 V + FP32 indexer K across all attention layers
     uint64_t gdp_state_bytes = 0;        // FP32 recurrent S [H, D_k, D_v] + conv1d history across all GDP layers
@@ -89,7 +90,11 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         const size_t last = size_t(cfg.n_layer - 1);
         uint64_t mtp_dense = kv_per_attn;
         auto add_m = [&](NemoChonkRole r) { mtp_dense += nemochonk_tensor_bytes_safe(g, nemochonk_mtp_tensor_name(cfg, r)); };
+        add_m(NemoChonkRole::MtpEnorm);
+        add_m(NemoChonkRole::MtpHnorm);
         add_m(NemoChonkRole::MtpEhProj);
+        add_m(NemoChonkRole::MtpFinalNorm);
+        add_m(NemoChonkRole::AttnNorm);
         add_m(NemoChonkRole::AttnQ);
         add_m(NemoChonkRole::AttnK);
         add_m(NemoChonkRole::AttnV);
@@ -97,6 +102,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         add_m(NemoChonkRole::IdxAttnQB);
         add_m(NemoChonkRole::IdxAttnK);
         add_m(NemoChonkRole::IdxProj);
+        add_m(NemoChonkRole::FfnNorm);
+        add_m(NemoChonkRole::FfnPreExpNorm);
         add_m(NemoChonkRole::FfnGateInp);
         add_m(NemoChonkRole::FfnLatentDown);
         add_m(NemoChonkRole::FfnLatentUp);
@@ -104,6 +111,9 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
             add_m(NemoChonkRole::FfnUpShexp);
             add_m(NemoChonkRole::FfnDownShexp);
         }
+        // MTP activation scratch (5 * chunk * H + 10 * H floats, chunk <= 256)
+        const uint64_t mtp_scratch = (5u * std::min<uint64_t>(context, 256u) + 10u) * uint64_t(cfg.hidden) * 4u;
+        mtp_dense += mtp_scratch;
         const uint64_t up_b = nemochonk_tensor_bytes_safe(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps));
         const uint64_t dn_b = nemochonk_tensor_bytes_safe(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps));
         const uint64_t exp_b = up_b + dn_b;
@@ -111,6 +121,7 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         plan.non_expert_bytes += mtp_dense;
         plan.kv_total_bytes += kv_per_attn;
         plan.layer_expert_bytes[last] += exp_b;
+        plan.mtp_expert_bytes = exp_b;
         plan.routed_expert_bytes += exp_b;
         if (cfg.n_expert > 0) {
             plan.max_expert_slot_bytes = std::max(plan.max_expert_slot_bytes, exp_b / uint64_t(cfg.n_expert));
@@ -131,8 +142,12 @@ inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & pla
     }
     std::vector<uint64_t> costs(n_layer, 1u);
     for (size_t i = 0; i < n_layer; ++i) {
-        const uint64_t c = plan.layer_non_expert_bytes[i] +
-                           uint64_t(double(plan.layer_expert_bytes[i]) * exp_frac);
+        double exp_share = double(plan.layer_expert_bytes[i]) * exp_frac;
+        if (i + 1 == n_layer && plan.mtp_expert_bytes > 0) {
+            const double trunk_b = double(plan.layer_expert_bytes[i] - plan.mtp_expert_bytes);
+            exp_share = trunk_b * exp_frac + double(plan.mtp_expert_bytes) * std::min(1.0, exp_frac * 1.6);
+        }
+        const uint64_t c = plan.layer_non_expert_bytes[i] + uint64_t(exp_share);
         costs[i] = std::max<uint64_t>(c, 1u);
     }
     return costs;

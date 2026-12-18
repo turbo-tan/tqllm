@@ -93,7 +93,8 @@ struct NemoChonkConfig {
 
     int n_layer = 0;          // paired trunk blocks (40 for Nano 95B)
     int n_layer_nextn = 0;    // 0 or 1 (optional embedded MTP)
-    bool has_mtp = false;     // true when MTP tensors (mtp.* or mtp_layers.0.*) are present in the checkpoint
+    bool has_mtp = false;     // true when MTP tensors (mtp.*, blk.<n_layer>.nextn.*, or mtp_layers.0.*) are present
+    bool mtp_blk_layout = false;  // LlamaCpp dialect: true for blk.<n_layer>.nextn.* / blk.<n_layer>.*, false for mtp.*
     int mtp_depth = 0;        // default MTP rollout depth (3 for NemoChonk Nano)
     int hidden = 0;           // 3072
     int vocab = 0;            // 262144

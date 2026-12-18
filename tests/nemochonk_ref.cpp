@@ -1390,6 +1390,48 @@ void test_cuda_mtp_parity(const std::string & label, const std::filesystem::path
             CHECK(st_s[1] > 0);
             CHECK(s_mtp == s_ref);
         }
+
+        // Edge cases: 1-token prompt, spec_abort + clean second turn, drafts=-1, limit=1, and ignore_eos=false
+        m_ref.set_sampling(0.0f, 1.0f, 0, 0, 0.0f);
+        m_ref.set_penalties(1.0f, 0.0f);
+        m_mtp.set_sampling(0.0f, 1.0f, 0, 0, 0.0f);
+        m_mtp.set_penalties(1.0f, 0.0f);
+
+        const std::vector<uint32_t> one_tok = {3};
+        const auto ref_1 = m_ref.generate_spec(one_tok, 6, -1, nullptr);
+        CHECK(m_mtp.generate_spec(one_tok, 6, 2, nullptr) == ref_1);
+
+        // spec_abort mid-generation followed by a clean second turn
+        m_mtp.spec_begin(u_ids, 10, 2);
+        CHECK(m_mtp.spec_advance());
+        m_mtp.spec_abort(0);
+        CHECK(m_mtp.generate_spec(u_ids, 10, 2, nullptr) == gen_ref);
+
+        // drafts = -1 (no MTP prefill/drafting) and limit = 1 (rem_gen == 1)
+        CHECK(m_mtp.generate_spec(u_ids, 6, -1, nullptr) == m_ref.generate_spec(u_ids, 6, -1, nullptr));
+        CHECK(m_mtp.generate_spec(u_ids, 1, 2, nullptr) == m_ref.generate_spec(u_ids, 1, -1, nullptr));
+
+        // ignore_eos = false parity
+        m_ref.set_ignore_eos(false);
+        m_mtp.set_ignore_eos(false);
+        CHECK(m_mtp.generate_spec(u_ids, 10, 2, nullptr) == m_ref.generate_spec(u_ids, 10, -1, nullptr));
+        m_ref.set_ignore_eos(true);
+        m_mtp.set_ignore_eos(true);
+    }
+
+    // Multi-chunk prefill (> kNemoChonkChunk = 256) with --mtp on llama-gguf
+    if (label == "llama-gguf") {
+        std::vector<uint32_t> long_prompt(270);
+        for (size_t i = 0; i < long_prompt.size(); ++i) long_prompt[i] = uint32_t(3 + (i % 50));
+        Model m_ref_l(path.string(), "", 300, 1, opt_base);
+        Model m_mtp_l(path.string(), "", 300, 1, opt_mtp);
+        m_ref_l.set_ignore_eos(true);
+        m_mtp_l.set_ignore_eos(true);
+        const auto ref_l = m_ref_l.generate_spec(long_prompt, 8, -1, nullptr);
+        uint64_t st_l[5] = {};
+        const auto mtp_l = m_mtp_l.generate_spec(long_prompt, 8, 2, st_l);
+        CHECK(st_l[1] > 0);
+        CHECK(mtp_l == ref_l);
     }
 
     // 2-GPU --split layer --mtp parity over real NCCL

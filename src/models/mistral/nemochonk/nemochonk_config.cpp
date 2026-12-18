@@ -223,16 +223,32 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
         cfg.layers = parse_hybrid_pattern(pat, cfg.n_kv_head, cfg.ff_dense_default, cfg.ff_exp_default);
         if (cfg.layers.empty() || cfg.layers.size() > 4096u) throw std::runtime_error("nemochonk: invalid block count");
         cfg.n_layer = int(cfg.layers.size());
-        if (g.tensors.count("mtp_layers.0.attention.wq.weight") > 0 && g.tensors.count("mtp_linear.weight") > 0) {
+        if (g.tensors.count("mtp_layers.0.attention.wq.weight") > 0 || g.tensors.count("mtp_linear.weight") > 0 ||
+            g.tensors.count("mtp_layers.0.attention_norm.weight") > 0) {
             cfg.has_mtp = true;
             cfg.n_layer_nextn = 1;
             cfg.mtp_depth = int_any({"nemochonk.mtp.depth", "nemochonk.params.mtp.depth"}, 3, false, 1, 8);
         }
     } else {
         const int n_all = checked_int(g.num("nemochonk.block_count"), "nemochonk.block_count", 1, 4096);
-        cfg.n_layer = n_all - cfg.n_layer_nextn;
-        if (g.tensors.count("mtp.eh_proj.weight") > 0 && g.tensors.count("mtp.0.attn_norm.weight") > 0) {
+        const bool has_mtp_prefix = g.tensors.count("mtp.eh_proj.weight") > 0 ||
+                                    g.tensors.count("mtp.0.attn_norm.weight") > 0 ||
+                                    int_any({"nemochonk.mtp.layer_count"}, 0, false, 0, 8) > 0;
+        const bool last_is_trunk = n_all > 0 &&
+                                   g.tensors.count("blk." + std::to_string(n_all - 1) + ".hc_attn_read.weight") > 0;
+        if (cfg.n_layer_nextn > 0 && !last_is_trunk) {
+            cfg.n_layer = n_all - cfg.n_layer_nextn;
+        } else {
+            cfg.n_layer = n_all;
+        }
+        const std::string blk_nx = "blk." + std::to_string(cfg.n_layer) + ".";
+        const bool has_blk_mtp = !has_mtp_prefix &&
+                                 (g.tensors.count(blk_nx + "nextn.eh_proj.weight") > 0 ||
+                                  (cfg.n_layer_nextn > 0 && !last_is_trunk && g.tensors.count(blk_nx + "attn_norm.weight") > 0));
+        if (has_mtp_prefix || has_blk_mtp) {
             cfg.has_mtp = true;
+            cfg.mtp_blk_layout = has_blk_mtp;
+            cfg.n_layer_nextn = 1;
             cfg.mtp_depth = int_any({"nemochonk.mtp.depth"}, 3, false, 1, 8);
         }
         if (cfg.n_layer <= 0 || cfg.n_layer > 4096) throw std::runtime_error("nemochonk: invalid block_count");
@@ -278,6 +294,19 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
                 cfg.ff_exp_default = lc.ff_exp;
             }
         }
+        if (cfg.has_mtp && cfg.ff_exp_default <= 0) {
+            const auto it_ffe = g.kv.find("nemochonk.expert_feed_forward_length");
+            if (it_ffe != g.kv.end()) {
+                if (!it_ffe->second.arr.empty()) {
+                    for (double v : it_ffe->second.arr) {
+                        const int iv = checked_int(v, "nemochonk.expert_feed_forward_length", 0, 262144);
+                        if (iv > 0) { cfg.ff_exp_default = iv; break; }
+                    }
+                } else {
+                    cfg.ff_exp_default = checked_int(it_ffe->second.num, "nemochonk.expert_feed_forward_length", 0, 262144);
+                }
+            }
+        }
     }
 
     if (cfg.hidden <= 0 || cfg.vocab <= 0 || cfg.n_layer <= 0 || cfg.hc_mult != 3 ||
@@ -309,13 +338,13 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
     if (cfg.n_dense_layers() > 0 && cfg.ff_dense_default <= 0) {
         throw std::runtime_error("nemochonk: invalid dense feed_forward_length");
     }
-    if (cfg.n_attn_layers() > 0 &&
+    if ((cfg.n_attn_layers() > 0 || cfg.has_mtp) &&
         (cfg.n_head <= 0 || cfg.head_dim <= 0 || cfg.head_dim > 512 || cfg.idx_n_head <= 0 ||
          cfg.idx_head_dim <= 0 || cfg.idx_top_k <= 0 ||
          size_t(cfg.idx_n_head) * size_t(cfg.idx_head_dim + 1) * sizeof(float) > 48u * 1024u)) {
         throw std::runtime_error("nemochonk: unsupported DSA attention hyperparameter configuration");
     }
-    if (cfg.n_moe_layers() > 0 &&
+    if ((cfg.n_moe_layers() > 0 || cfg.has_mtp) &&
         (cfg.n_expert <= 0 || cfg.n_expert > 2048 || cfg.n_expert_used < 1 ||
          cfg.n_expert_used > std::min(cfg.n_expert, 64) ||
          (cfg.n_expert_shared != 0 && cfg.n_expert_shared != 1) ||
@@ -441,34 +470,36 @@ std::string nemochonk_tensor_name(const NemoChonkConfig & cfg, int blk, NemoChon
 std::string nemochonk_mtp_tensor_name(const NemoChonkConfig & cfg, NemoChonkRole role) {
     const bool maya = (cfg.dialect == NemoChonkDialect::Maya);
     if (!maya) {
+        const std::string p_head = cfg.mtp_blk_layout ? ("blk." + std::to_string(cfg.n_layer) + ".nextn.") : "mtp.";
+        const std::string p_blk = cfg.mtp_blk_layout ? ("blk." + std::to_string(cfg.n_layer) + ".") : "mtp.0.";
         switch (role) {
-            case NemoChonkRole::MtpEnorm: return "mtp.enorm.weight";
-            case NemoChonkRole::MtpHnorm: return "mtp.hnorm.weight";
-            case NemoChonkRole::MtpEhProj: return "mtp.eh_proj.weight";
-            case NemoChonkRole::MtpFinalNorm: return "mtp.final_norm.weight";
-            case NemoChonkRole::AttnNorm: return "mtp.0.attn_norm.weight";
-            case NemoChonkRole::AttnQ: return "mtp.0.attn_q.weight";
-            case NemoChonkRole::AttnK: return "mtp.0.attn_k.weight";
-            case NemoChonkRole::AttnV: return "mtp.0.attn_v.weight";
-            case NemoChonkRole::AttnOut: return "mtp.0.attn_output.weight";
-            case NemoChonkRole::IdxQNormW: return "mtp.0.indexer.q_norm.weight";
-            case NemoChonkRole::IdxQNormB: return "mtp.0.indexer.q_norm.bias";
-            case NemoChonkRole::IdxKNormW: return "mtp.0.indexer.k_norm.weight";
-            case NemoChonkRole::IdxKNormB: return "mtp.0.indexer.k_norm.bias";
-            case NemoChonkRole::IdxAttnQB: return "mtp.0.indexer.attn_q_b.weight";
-            case NemoChonkRole::IdxAttnK: return "mtp.0.indexer.attn_k.weight";
-            case NemoChonkRole::IdxProj: return "mtp.0.indexer.proj.weight";
-            case NemoChonkRole::FfnNorm: return "mtp.0.ffn_norm.weight";
-            case NemoChonkRole::FfnPreExpNorm: return "mtp.0.ffn_pre_exp_norm.weight";
-            case NemoChonkRole::FfnGateInp: return "mtp.0.ffn_gate_inp.weight";
-            case NemoChonkRole::ExpProbsBias: return "mtp.0.exp_probs_b.bias";
-            case NemoChonkRole::FfnLatentDown: return "mtp.0.ffn_latent_down.weight";
-            case NemoChonkRole::FfnLatentUp: return "mtp.0.ffn_latent_up.weight";
-            case NemoChonkRole::FfnRoutedNorm: return "mtp.0.ffn_routed_norm.weight";
-            case NemoChonkRole::FfnUpExps: return "mtp.0.ffn_up_exps.weight";
-            case NemoChonkRole::FfnDownExps: return "mtp.0.ffn_down_exps.weight";
-            case NemoChonkRole::FfnUpShexp: return "mtp.0.ffn_up_shexp.weight";
-            case NemoChonkRole::FfnDownShexp: return "mtp.0.ffn_down_shexp.weight";
+            case NemoChonkRole::MtpEnorm: return p_head + "enorm.weight";
+            case NemoChonkRole::MtpHnorm: return p_head + "hnorm.weight";
+            case NemoChonkRole::MtpEhProj: return p_head + "eh_proj.weight";
+            case NemoChonkRole::MtpFinalNorm: return p_head + (cfg.mtp_blk_layout ? "shared_head_norm.weight" : "final_norm.weight");
+            case NemoChonkRole::AttnNorm: return p_blk + "attn_norm.weight";
+            case NemoChonkRole::AttnQ: return p_blk + "attn_q.weight";
+            case NemoChonkRole::AttnK: return p_blk + "attn_k.weight";
+            case NemoChonkRole::AttnV: return p_blk + "attn_v.weight";
+            case NemoChonkRole::AttnOut: return p_blk + "attn_output.weight";
+            case NemoChonkRole::IdxQNormW: return p_blk + "indexer.q_norm.weight";
+            case NemoChonkRole::IdxQNormB: return p_blk + "indexer.q_norm.bias";
+            case NemoChonkRole::IdxKNormW: return p_blk + "indexer.k_norm.weight";
+            case NemoChonkRole::IdxKNormB: return p_blk + "indexer.k_norm.bias";
+            case NemoChonkRole::IdxAttnQB: return p_blk + "indexer.attn_q_b.weight";
+            case NemoChonkRole::IdxAttnK: return p_blk + "indexer.attn_k.weight";
+            case NemoChonkRole::IdxProj: return p_blk + "indexer.proj.weight";
+            case NemoChonkRole::FfnNorm: return p_blk + "ffn_norm.weight";
+            case NemoChonkRole::FfnPreExpNorm: return p_blk + "ffn_pre_exp_norm.weight";
+            case NemoChonkRole::FfnGateInp: return p_blk + "ffn_gate_inp.weight";
+            case NemoChonkRole::ExpProbsBias: return p_blk + "exp_probs_b.bias";
+            case NemoChonkRole::FfnLatentDown: return p_blk + "ffn_latent_down.weight";
+            case NemoChonkRole::FfnLatentUp: return p_blk + "ffn_latent_up.weight";
+            case NemoChonkRole::FfnRoutedNorm: return p_blk + "ffn_routed_norm.weight";
+            case NemoChonkRole::FfnUpExps: return p_blk + "ffn_up_exps.weight";
+            case NemoChonkRole::FfnDownExps: return p_blk + "ffn_down_exps.weight";
+            case NemoChonkRole::FfnUpShexp: return p_blk + "ffn_up_shexp.weight";
+            case NemoChonkRole::FfnDownShexp: return p_blk + "ffn_down_shexp.weight";
             default: break;
         }
         throw std::logic_error("nemochonk: unhandled MTP tensor role");

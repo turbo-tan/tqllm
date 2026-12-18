@@ -157,6 +157,9 @@ void NemoChonkCuda::fail() noexcept {
     valid = false;
     first_logits_ready = false;
     pf_session = PrefillSession{};
+    mtp.kv_pos = 0;
+    mtp.has_prev_h = false;
+    mtp.pending_toks.clear();
     clear_pending_verify();
     if (tp) {
         unusable = true;
@@ -674,8 +677,9 @@ void NemoChonkCuda::allocate_state() {
         mtp.emb_buf = alloc<float>(C * H);
         mtp.h_cur = alloc<float>(H);
         mtp.h_in = alloc<float>(size_t(kNemoChonkVerifyMax) * H);
+        mtp.pinned_embed = alloc_host<float>(C * H);
     }
-    if (lo == 0 || mtp.loaded) {
+    if (lo == 0) {
         pinned_embed = alloc_host<float>(C * H);
     }
 }

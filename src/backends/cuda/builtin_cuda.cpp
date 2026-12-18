@@ -393,6 +393,8 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
         add_u32(uint32_t(lc.ff_exp));
     }
     add_u32(o.native_mtp ? 1u : 0u);
+    add_u32(cfg.has_mtp ? 1u : 0u);
+    add_u32(uint32_t(cfg.mtp_depth));
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
     std::vector<uint64_t> ranks(mine.size() * size_t(comm.world()));
     comm.ctl_all_gather(mine.data(), ranks.data(), sizeof mine);

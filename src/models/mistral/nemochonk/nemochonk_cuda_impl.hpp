@@ -160,6 +160,7 @@ struct NemoChonkMtp {
     float * emb_buf = nullptr;         // [chunk, hidden] uploaded embeddings
     float * h_cur = nullptr;           // [hidden] running MTP hidden state across draft steps
     float * h_in = nullptr;            // [kNemoChonkVerifyMax, hidden] staged (h_trunk[0..accepted])
+    float * pinned_embed = nullptr;    // [chunk, hidden] dedicated pinned host buffer (avoids trunk DMA race)
 
     int kv_pos = 0;                    // committed MTP KV cursor
     bool has_prev_h = false;
@@ -443,7 +444,7 @@ struct NemoChonkCuda final : Engine {
     void sample_tokens(int n, uint32_t first_pos, const uint32_t * verify_ids, uint32_t * out,
                        bool need_logits_on_rank0, bool client);
     uint32_t forward(const uint32_t * ids, int pos, int n, bool sample, float * capture,
-                     bool is_prefill, bool need_logits_on_rank0, bool client);
+                     bool is_prefill, bool need_logits_on_rank0, bool client, bool ingest_mtp = false);
     void forward_verify(const uint32_t * ids, int pos, int n, uint32_t * next_out, bool client);
     void commit_verify(int k);
 };

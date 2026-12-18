@@ -2,7 +2,7 @@
 
 [Supported models](../SUPPORTED.md) / [Documentation](../README.md)
 
-> **Status (experimental):** Synthetic 3-format CPU/GPU/2-GPU parity and unit tests pass on RTX 3090 (sm_86). The CUDA engine has **not** passed the release coherence gate (`tools/coherence_gate.py`) on Nano 95B or Flash 422B yet.
+> **Status:** Synthetic 3-format CPU/GPU/2-GPU parity, native `--mtp`, and the full release coherence gate (`tools/coherence_gate.py`, 9/9 checks including 30K needle, tools, thinking, and sampling) pass on 2x RTX 3090 (`mistralai/NemoChonk-Nano-95B-A7B-Preview`).
 
 ## Overview
 
@@ -13,6 +13,7 @@ NemoChonk is Mistral's hybrid linear-recurrent + sparse-attention Latent Shortcu
   - **8 DSA NoPE Sparse MQA** layers (`n_head=16`, `n_kv_head=1`, `head_dim=256`, NoPE, Lightning Indexer `h=4, d=128, top_k=2048`). Total KV + indexer cache is **0.375 GiB @ 32K** and **1.50 GiB @ 128K**.
   - **4 Dense FFN** layers (`hidden_dim=12288`) + **28 Latent Shortcut MoE** layers (`512` routed experts top-10, `latent_dim=768`, `expert_ff=4096`, 2 projections `up`/`down` with clamped squared-ReLU `(16 * tanh(relu(x) / 16))^2`, 1 shared expert, `NORMALIZED_SIGMOID` + `router_biases` + `routed_scale=3.16`).
 - **3-stream Wide Residual**: weighted read + RMSNorm, diagonal retention write (`mix @ S + w_write * update`).
+- **Native Multi-Token Prediction (`--mtp`)**: embedded 1-layer DSA + Latent Shortcut MoE drafter (supported across HF safetensors, Maya-L GGUF, and canonical `llama.cpp` GGUF, on both single-GPU and `--split layer`, greedy and sampled; default draft depth 2 via `adaptive_depth()`, override with `--draft-max N`).
 - **Tekken v15 tokenizer (`tekken-num3`)**: 262,144 vocab with right-to-left 3-digit grouping and Mistral special tokens (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`).
 
 ## Checkpoint formats
@@ -28,17 +29,17 @@ All three lossless / standard formats are wired into the engine (verified on syn
 With `--split layer`, `tqllm` balances the 40 blocks across both GPUs, keeps `token_embd.weight` host-resident, fills spare VRAM with hot routed-expert banks (`MixedExpertCache`), caches cold routed experts in pinned host RAM (`HostExpertTier`), and overlaps cold-expert CPU execution (`HostTierCpuExec` with `ClampedReluSqr`) behind the mixer + shared expert via Shortcut-MoE routing:
 
 ```bash
-# Terminal 1 (rank 0, GPU 0, serves OpenAI API on port 8080)
+# Terminal 1 (rank 0, GPU 0, serves OpenAI API on port 8080; add --mtp for native speculative decoding)
 CUDA_VISIBLE_DEVICES=0 ./build/tqserve \
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
   --split layer --tp-rank 0 --tp-world 2 --tp-port 29600 \
-  --context 65536 --host 0.0.0.0 --port 8080
+  --context 32768 --mtp --host 0.0.0.0 --port 8080
 
 # Terminal 2 (rank 1, GPU 1, follower)
 CUDA_VISIBLE_DEVICES=1 ./build/tqserve \
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
   --split layer --tp-rank 1 --tp-world 2 --tp-peer 127.0.0.1 --tp-port 29600 \
-  --context 65536
+  --context 32768 --mtp
 ```
 
 ## CPU reference & schema check

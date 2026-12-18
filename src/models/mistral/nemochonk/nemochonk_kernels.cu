@@ -54,13 +54,14 @@ __global__ void hc_read_rmsnorm_k(const float * __restrict__ streams, const floa
         if (yt) yt[d] = acc;
         ss += acc * acc;
     }
-    if (!norm_w || !yt) return;
+    if (!norm_w || (!yt && !yh)) return;
     __shared__ float smem[32];
     const float total_ss = block_sum(ss, smem);
     const float inv = rsqrtf(total_ss / float(hidden) + eps);
     for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
-        const float v = yt[d] * inv * norm_w[d];
-        yt[d] = v;
+        const float raw = yt ? yt[d] : (rt ? rt[d] : (wr0 * st[d] + wr1 * st[hidden + d] + wr2 * st[2 * hidden + d]));
+        const float v = raw * inv * norm_w[d];
+        if (yt) yt[d] = v;
         if (yh) yh[d] = __float2half(v);
     }
 }

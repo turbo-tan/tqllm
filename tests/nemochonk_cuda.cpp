@@ -12,6 +12,7 @@
 #include "host_tier_cpu_exec.hpp"
 #include "moe_common.cuh"
 #include "nemochonk_kernels.cuh"
+#include "quant_kernels.cuh"
 #include "weight_format.hpp"
 
 #include <cuda_bf16.h>
@@ -651,6 +652,104 @@ void test_mtp_cat_norms_and_hc_raw_out() {
     CHECK(max_diff(d_raw.download(size_t(n * H)), ref_raw) < 1e-5);
 }
 
+void test_mxfp4_subwarp_tail_rows() {
+    // Regression guard for kW=8 sub-warp specialization (k <= 768) when rows % 4 != 0:
+    // trailing warp has active and exited 8-lane sub-warps; verifies zero warp-shuffle UB
+    // and bit-exact matvec == dedup across nc = 1, 2, 3.
+    const WeightFormat * wf = expert_weight_format(GGML_MXFP4);
+    CHECK(wf != nullptr && wf->has_expert_dedup());
+
+    const int E = 3, rows = 13, k = 768;  // rows % 4 == 1, nb = 24 <= 24 -> kW = 8
+    const size_t raw_exp_b = size_t(rows) * size_t(k / 32) * 17u;
+    const size_t st_b = wf->row_bytes(k) * size_t(rows);
+    const size_t ax_b = wf->aux_row_bytes(k) * size_t(rows);
+    CHECK(st_b > 0 && ax_b > 0);
+
+    std::vector<char> host_w(size_t(E) * st_b, 0), host_aux(size_t(E) * ax_b, 0);
+    std::vector<float> ref_w(size_t(E) * size_t(rows) * size_t(k), 0.0f);
+    uint32_t seed = 0x51a7c0deu;
+    auto next_u8 = [&]() -> uint8_t {
+        seed = seed * 1664525u + 1013904223u;
+        return uint8_t(seed >> 24);
+    };
+    for (int e = 0; e < E; ++e) {
+        std::vector<char> raw(raw_exp_b);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < k / 32; ++b) {
+                char * blk = raw.data() + (size_t(r) * size_t(k / 32) + size_t(b)) * 17u;
+                blk[0] = char(uint8_t(125 + (next_u8() % 5)));
+                for (int j = 1; j < 17; ++j) blk[j] = char(next_u8());
+            }
+        }
+        Mat tmp{};
+        CHECK(wf->load_into(raw.data(), raw.size(), rows, k,
+                            host_w.data() + size_t(e) * st_b, st_b,
+                            host_aux.data() + size_t(e) * ax_b, ax_b, tmp));
+        dequantize_host(GGML_MXFP4, raw.data(),
+                        ref_w.data() + size_t(e) * size_t(rows) * size_t(k),
+                        int64_t(rows) * int64_t(k));
+    }
+
+    DevBuf<uint8_t> d_w(host_w.size()), d_aux(host_aux.size());
+    CHECK(cudaMemcpy(d_w.p, host_w.data(), host_w.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_aux.p, host_aux.data(), host_aux.size(), cudaMemcpyHostToDevice) == cudaSuccess);
+    Mat m{d_w.p, GGML_MXFP4, rows, k, d_aux.p, wf};
+
+    // 3 tokens, topk = 2 -> assignments: tok0:(e0,e1), tok1:(e0,e2), tok2:(e0,e1) -> nc=3 for e0, nc=2 for e1, nc=1 for e2
+    const int n_tok = 3, topk = 2, n_asg = n_tok * topk;
+    Rng rng;
+    const auto x_f = rng.vec(size_t(n_tok * k), 0.5f);
+    std::vector<__half> x_h(x_f.size());
+    for (size_t i = 0; i < x_f.size(); ++i) x_h[i] = __float2half(x_f[i]);
+    DevBuf<__half> d_x(x_h.size());
+    d_x.upload(x_h);
+
+    const std::vector<int> ids = {0, 1, 0, 2, 0, 1};
+    DevBuf<int> d_ids{size_t(n_asg)};
+    d_ids.upload(ids);
+    DevBuf<__nv_bfloat16> d_ymv(size_t(n_asg * rows)), d_ydd(size_t(n_asg * rows));
+    wf->expert_matvec(m, d_x.p, d_ymv.p, rows, d_ids.p, n_tok, topk, false, nullptr);
+
+    // Build dedup map: group 0 = e0 (nc=3), group 1 = e1 (nc=2), group 2 = e2 (nc=1)
+    std::vector<int> dmap(3u * size_t(tqllm_cuda::kDedupStride), 0);
+    auto set_grp = [&](int g, int e, std::initializer_list<int> toks, std::initializer_list<int> outs) {
+        int * r = dmap.data() + size_t(g) * size_t(tqllm_cuda::kDedupStride);
+        r[0] = e;
+        r[1] = int(toks.size());
+        int c = 0;
+        for (int t : toks) r[2 + c++] = t;
+        c = 0;
+        for (int o : outs) r[2 + tqllm_cuda::kDedupCols + c++] = o;
+    };
+    set_grp(0, 0, {0, 1, 2}, {0, 2, 4});
+    set_grp(1, 1, {0, 2}, {1, 5});
+    set_grp(2, 2, {1}, {3});
+    DevBuf<int> d_dmap(dmap.size());
+    d_dmap.upload(dmap);
+    wf->expert_matvec_dedup(m, d_x.p, d_ydd.p, rows, d_dmap.p, 3, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    const auto got_mv = d_ymv.download(size_t(n_asg * rows));
+    const auto got_dd = d_ydd.download(size_t(n_asg * rows));
+    for (int a = 0; a < n_asg; ++a) {
+        const int tok = a / topk;
+        const int e = ids[size_t(a)];
+        for (int r = 0; r < rows; ++r) {
+            const size_t idx = size_t(a * rows + r);
+            // Bit-identical matvec vs dedup
+            uint16_t b_mv = 0, b_dd = 0;
+            std::memcpy(&b_mv, &got_mv[idx], 2);
+            std::memcpy(&b_dd, &got_dd[idx], 2);
+            CHECK(b_mv == b_dd);
+            float ref = 0.0f;
+            for (int c = 0; c < k; ++c) {
+                ref += __half2float(x_h[size_t(tok * k + c)]) * ref_w[(size_t(e) * size_t(rows) + size_t(r)) * size_t(k) + size_t(c)];
+            }
+            CHECK(std::fabs(__bfloat162float(got_mv[idx]) - ref) < 0.05f * (1.0f + std::fabs(ref)));
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -667,6 +766,7 @@ int main() {
     test_dsa_indexer_and_sparse_mqa();
     test_2mat_host_tier_cpu_exec_mxfp4();
     test_mtp_cat_norms_and_hc_raw_out();
+    test_mxfp4_subwarp_tail_rows();
 
     std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);
     return 0;

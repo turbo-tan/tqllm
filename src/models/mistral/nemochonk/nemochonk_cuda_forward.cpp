@@ -392,15 +392,12 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
     if (raw_miss_ids.empty()) return false;
     std::sort(uniq_hit_ids.begin(), uniq_hit_ids.end());
     const int n_uniq_hits = int(std::unique(uniq_hit_ids.begin(), uniq_hit_ids.end()) - uniq_hit_ids.begin());
-    const int max_prom = bank->can_promote_async(mi)
-        ? 0
-        : std::min(std::min(2, n), std::max(0, bank->slots(mi) - n_uniq_hits));
+    const int max_prom = std::min(std::min(2, n), std::max(0, bank->slots(mi) - n_uniq_hits));
 
     std::vector<int> async_prom;
     const auto sync_prom = bank->plan_cpu_lane_promotions(
         mi, raw_miss_ids, n, /*defer_heat=*/save_verify, /*has_gpu_hits=*/n_uniq_hits > 0, max_prom,
-        /*require_in_tier=*/bank->host_tier() != nullptr,
-        bank->can_promote_async(mi) ? &async_prom : nullptr);
+        /*require_in_tier=*/bank->host_tier() != nullptr, &async_prom);
     auto is_prom = [&](int id) {
         return std::find(sync_prom.begin(), sync_prom.end(), id) != sync_prom.end();
     };
@@ -637,7 +634,9 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         const auto lot_slots = bank->prepare_prefill_lot(mi, lot_experts, 0, protect_scan);
                         bank->wait_misses();
                         const Mat u = bank->up(), d = bank->down();
-                        if (!u.fmt || !d.fmt || (u.type != GGML_MXFP4 && u.fmt->u4h_id() < 0)) return false;
+                        if (!u.fmt || !d.fmt ||
+                            (u.type != GGML_MXFP4 && u.fmt->u4h_id() < 0) ||
+                            (d.type != GGML_MXFP4 && d.fmt->u4h_id() < 0)) return false;
                         if (need_sync_before) synchronize();
                         std::vector<int> slot_of(size_t(E), -1);
                         for (size_t i = 0; i < lot_experts.size(); ++i) slot_of[size_t(lot_experts[i])] = lot_slots[i];
@@ -654,15 +653,19 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         else ran_any = true;
                     }
                     // Stream cold prefill experts through the ARC-Heat scan window so long prefills do not evict
-                    // hot decode experts from VRAM.
+                    // hot decode experts from VRAM, and keep scan_bypass active whenever host_tier_partial_ram is set.
                     const int scan_slots = ExpertHeatPolicy::scan_slots_for(bank_cap);
-                    const bool protect_cold = ready && scan_slots >= K;
-                    const int cold_wave = protect_cold ? std::min(wave_slots, scan_slots) : wave_slots;
+                    const bool protect_vram = ready && scan_slots >= 2;
+                    const bool protect_scan = protect_vram || host_tier_partial_ram;
+                    int cold_wave = protect_vram ? std::min(wave_slots, scan_slots) : wave_slots;
+                    if (!protect_scan && host_tier_enabled_in_bank && host_tier) {
+                        cold_wave = std::min(cold_wave, std::max(K, host_tier->class_active_blocks(mi)));
+                    }
                     for (size_t off = 0; did_res_first && off < cold_uniq.size(); off += size_t(cold_wave)) {
                         const size_t cnt = std::min(size_t(cold_wave), cold_uniq.size() - off);
                         std::vector<int> batch(cold_uniq.begin() + ptrdiff_t(off),
                                                cold_uniq.begin() + ptrdiff_t(off + cnt));
-                        if (!run_expert_lot(batch, ran_any, protect_cold)) did_res_first = false;
+                        if (!run_expert_lot(batch, ran_any, protect_scan)) did_res_first = false;
                         else ran_any = true;
                     }
                 }
@@ -786,8 +789,8 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
     const auto & mw = mtp.layer;
 
     // 1. Gather embeddings + fuse [enorm(e), hnorm(h)] via mtp_linear -> standard 1-stream residual mtp.x_buf
-    embedding.gather_f32(toks, size_t(n), pinned_embed);
-    nemochonk_check(cudaMemcpyAsync(mtp.emb_buf, pinned_embed, size_t(n) * size_t(H) * sizeof(float),
+    embedding.gather_f32(toks, size_t(n), mtp.pinned_embed);
+    nemochonk_check(cudaMemcpyAsync(mtp.emb_buf, mtp.pinned_embed, size_t(n) * size_t(H) * sizeof(float),
                                     cudaMemcpyHostToDevice, s()), "uploading MTP embeddings");
     const bool eh_h = mat_wants_half(mtp.eh_proj, n);
     nemochonk_cuda::mtp_cat_norms_f32(mtp.emb_buf, h_in, mtp.enorm, mtp.hnorm, mtp.cat_buf,
@@ -1151,7 +1154,7 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
 }
 
 uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sample, float * capture,
-                                bool is_prefill, bool need_logits_on_rank0, bool client) {
+                                bool is_prefill, bool need_logits_on_rank0, bool client, bool ingest_mtp) {
     require_usable();
     if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
     valid = false;
@@ -1160,7 +1163,7 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
         uint32_t next = 0;
         if (hi == cfg.n_layer) {
             const int H = cfg.hidden, S = cfg.hc_mult;
-            if (mtp.loaded && is_prefill) {
+            if (mtp.loaded && ingest_mtp) {
                 nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, nullptr, nullptr, nullptr,
                                                 H, cfg.rms_eps, n, s(), mtp.h_trunk_buf);
             }
@@ -1177,7 +1180,7 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
                 }
                 if (sample) project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
             }
-            if (mtp.loaded && is_prefill) {
+            if (mtp.loaded && ingest_mtp) {
                 mtp_ingest_prefill(ids, pos, n);
             }
         }

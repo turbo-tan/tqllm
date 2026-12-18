@@ -191,7 +191,8 @@ bool NemoChonkCuda::spec_prefill_step() {
 
         const uint32_t tok = forward(pf_session.prompt.data() + pf_session.offset, pos, n,
                                      /*sample=*/is_last, nullptr, /*is_prefill=*/true,
-                                     /*need_logits_on_rank0=*/is_last, /*client=*/true);
+                                     /*need_logits_on_rank0=*/is_last, /*client=*/true,
+                                     /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0);
         pf_session.offset += size_t(n);
         if ((!tp || tp->rank() == 0) && prefill_observer) {
             try { prefill_observer(uint32_t(pf_session.offset), uint32_t(total), 0); } catch (...) {}
@@ -200,7 +201,7 @@ bool NemoChonkCuda::spec_prefill_step() {
 
         pending_token = tok;
         first_logits_ready = (scores != nullptr);
-        if (mtp.loaded) {
+        if (mtp.loaded && spec_draft_limit > 0) {
             nemochonk_check(cudaMemcpyAsync(mtp.h_in, mtp.h_prev_last, size_t(cfg.hidden) * sizeof(float),
                                             cudaMemcpyDeviceToDevice, s()), "staging initial MTP h_in");
             mtp.pending_toks = {pending_token};
@@ -227,6 +228,7 @@ void NemoChonkCuda::spec_begin(const std::vector<uint32_t> & ids, uint32_t limit
 
 bool NemoChonkCuda::spec_advance() {
     require_usable();
+    if (!valid) throw std::logic_error("nemochonk: spec_advance() called in invalid state");
     first_logits_ready = false;
     if (generated.empty() || generated.size() >= generation_limit || position >= capacity) return false;
     if (!ignore_eos && pending_token == eos()) return false;
@@ -253,10 +255,16 @@ bool NemoChonkCuda::spec_advance() {
                                           /*is_prefill=*/false, /*need_logits_on_rank0=*/false, /*client=*/true);
             ++spec_steps;
             pending_token = next;
-            if (mtp.loaded) {
-                nemochonk_check(cudaMemcpyAsync(mtp.h_in, mtp.h_prev_last, size_t(cfg.hidden) * sizeof(float),
-                                                cudaMemcpyDeviceToDevice, s()), "staging single-step MTP h_in");
-                mtp.pending_toks = {next};
+            if (mtp.loaded && spec_draft_limit > 0) {
+                const size_t cur_p = mtp.pending_toks.size();
+                if (cur_p < size_t(kNemoChonkVerifyMax)) {
+                    nemochonk_check(cudaMemcpyAsync(mtp.h_in + cur_p * size_t(cfg.hidden), mtp.h_prev_last,
+                                                    size_t(cfg.hidden) * sizeof(float),
+                                                    cudaMemcpyDeviceToDevice, s()), "staging single-step MTP h_in");
+                    mtp.pending_toks.push_back(next);
+                } else {
+                    mtp.pending_toks.clear();
+                }
             }
             if (!ignore_eos && next == eos()) return false;
             generated.push_back(next);

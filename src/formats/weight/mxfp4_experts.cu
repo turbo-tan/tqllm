@@ -29,6 +29,9 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_k(
     const uint8_t * aux = second ? auxb : auxa;
     __nv_bfloat16 * y = second ? yb : ya;
     const int nb = k >> 5;
+    const unsigned smask = (kW == 32)
+        ? 0xffffffffu
+        : (((1u << kW) - 1u) << ((threadIdx.x & 31) & ~(kW - 1)));
     const size_t row_idx = size_t(e) * size_t(rows) + size_t(row);
     const uint4 * wr = reinterpret_cast<const uint4 *>(w + row_idx * (size_t(k) >> 1));
     const uint8_t * sr = aux + row_idx * size_t(nb);
@@ -40,7 +43,7 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_k(
         acc += dot32(q, d, xr + (b << 5));
     }
 #pragma unroll
-    for (int o = kW >> 1; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    for (int o = kW >> 1; o; o >>= 1) acc += __shfl_xor_sync(smask, acc, o, kW);
     if (lane == 0) y[size_t(a) * size_t(rows) + size_t(row)] = __float2bfloat16(acc);
 #endif
 }
@@ -66,6 +69,9 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
     const uint8_t * aux = second ? auxb : auxa;
     __nv_bfloat16 * y = second ? yb : ya;
     const int nb = k >> 5;
+    const unsigned smask = (kW == 32)
+        ? 0xffffffffu
+        : (((1u << kW) - 1u) << ((threadIdx.x & 31) & ~(kW - 1)));
     for (int gi = int(blockIdx.y); gi < groups; gi += int(gridDim.y)) {
         const int * rec = dmap + int64_t(gi) * tqllm_cuda::kDedupStride;
         const int e = rec[0];
@@ -84,7 +90,7 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
                 acc0 += dot32(q, d, xr + (b << 5));
             }
 #pragma unroll
-            for (int o = kW >> 1; o; o >>= 1) acc0 += __shfl_xor_sync(0xffffffffu, acc0, o);
+            for (int o = kW >> 1; o; o >>= 1) acc0 += __shfl_xor_sync(smask, acc0, o, kW);
             if (lane == 0) {
                 const int out_row = rec[2 + tqllm_cuda::kDedupCols];
                 y[size_t(out_row) * size_t(rows) + size_t(row)] = __float2bfloat16(acc0);
@@ -106,8 +112,8 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
             }
 #pragma unroll
             for (int o = kW >> 1; o; o >>= 1) {
-                acc0 += __shfl_xor_sync(0xffffffffu, acc0, o);
-                acc1 += __shfl_xor_sync(0xffffffffu, acc1, o);
+                acc0 += __shfl_xor_sync(smask, acc0, o, kW);
+                acc1 += __shfl_xor_sync(smask, acc1, o, kW);
             }
             if (lane == 0) {
                 y[size_t(rec[2 + tqllm_cuda::kDedupCols + 0]) * size_t(rows) + size_t(row)] = __float2bfloat16(acc0);
@@ -132,7 +138,7 @@ __global__ void __launch_bounds__(128) mxfp4_expert_matvec_dedup_k(
         for (int c = 0; c < nc; ++c) {
             float v = s_acc[c][threadIdx.x];
 #pragma unroll
-            for (int o = kW >> 1; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            for (int o = kW >> 1; o; o >>= 1) v += __shfl_xor_sync(smask, v, o, kW);
             if (lane == 0) {
                 const int out_row = rec[2 + tqllm_cuda::kDedupCols + c];
                 y[size_t(out_row) * size_t(rows) + size_t(row)] = __float2bfloat16(v);
