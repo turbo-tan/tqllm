@@ -110,6 +110,11 @@ public:
         ++x.pins;
     }
     void unpin_all() { for (int b : pinned_) blocks_[size_t(b)].pins = 0; pinned_.clear(); }
+    void unpin_one_noexcept(int b) noexcept {
+        if (b < 0 || size_t(b) >= blocks_.size()) return;
+        auto & x = blocks_[size_t(b)];
+        if (x.pins > 0 && --x.pins == 0) pinned_.erase(std::remove(pinned_.begin(), pinned_.end(), b), pinned_.end());
+    }
     // Long-lived external pins (e.g. concurrent CPU-lane worker): immune to unpin_all() across interleaved GPU lots.
     void pin_ext(int b) { ++blocks_.at(size_t(b)).ext_pins; }
     void unpin_ext(int b) {
@@ -821,11 +826,15 @@ public:
         out.ids = ids;
         out.ptrs.assign(ids.size(), nullptr);
         if (ids.empty()) return;
+        for (int id : ids)
+            if (id < 0 || id >= experts_) throw std::out_of_range("host tier: expert out of range");
         auto & c = cls(layer);
         const size_t aligned_blk = (c.bytes + 4095u) & ~size_t(4095u);
         size_t scratch_used = 0;
         std::vector<std::pair<int, size_t>> miss_map;  // (expert_id, index in miss_pos)
+        std::vector<int> hit_blocks;
         miss_map.reserve(ids.size());
+        hit_blocks.reserve(ids.size());
         out.miss_pos.reserve(ids.size());
         out.miss_blocks.reserve(ids.size());
         out.miss_dsts.reserve(ids.size());
@@ -833,31 +842,50 @@ public:
         struct AdmitGuard {
             HostTierIndex * idx;
             CpuLaneFetch * fetch;
+            std::vector<int> * hits;
             bool armed = true;
             ~AdmitGuard() noexcept {
                 if (!armed) return;
                 for (int b : fetch->miss_blocks) if (b >= 0) idx->drop(b);
+                for (int b : *hits) idx->unpin_one_noexcept(b);
+                std::fill(fetch->ptrs.begin(), fetch->ptrs.end(), nullptr);
                 fetch->miss_pos.clear();
                 fetch->miss_blocks.clear();
                 fetch->miss_dsts.clear();
                 fetch->dup_miss.clear();
                 fetch->stream.reset();
             }
-        } guard{&c.index, &out, true};
+        } guard{&c.index, &out, &hit_blocks, true};
+        // Pass 1: pin all existing RAM hits before admitting any miss so an earlier miss in this batch
+        // cannot evict a RAM hit needed later in the same verify/decode batch. Deduplicate within Pass 1
+        // so repeated miss IDs never double-count stats_.misses or freq_[k].
         for (size_t i = 0; i < ids.size(); ++i) {
+            const int id = ids[i];
+            size_t prev = i;
+            for (size_t j = 0; j < i; ++j) {
+                if (ids[j] == id) { prev = j; break; }
+            }
+            if (prev < i) {
+                out.ptrs[i] = out.ptrs[prev];
+                continue;
+            }
+            const int b = c.index.find_cpu(layer, id);
+            if (b >= 0) {
+                c.index.pin(b);
+                hit_blocks.push_back(b);
+                out.ptrs[i] = block(c, b);
+            }
+        }
+        // Pass 2: deduplicate and admit remaining disk misses (with Pass 1 RAM hits safely pinned).
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (out.ptrs[i]) continue;
             const int id = ids[i];
             auto it = std::find_if(miss_map.begin(), miss_map.end(), [&](const auto & kv) { return kv.first == id; });
             if (it != miss_map.end()) {
                 out.dup_miss.push_back({i, it->second});
                 continue;
             }
-            int b = c.index.find_cpu(layer, id);
-            if (b >= 0) {
-                c.index.pin(b);
-                out.ptrs[i] = block(c, b);
-                continue;
-            }
-            b = c.index.try_take_admit(layer, id, fence, /*for_cpu=*/true);
+            const int b = c.index.try_take_admit(layer, id, fence, /*for_cpu=*/true);
             const size_t m_idx = out.miss_pos.size();
             miss_map.push_back({id, m_idx});
             out.miss_pos.push_back(i);

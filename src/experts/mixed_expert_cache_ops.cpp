@@ -522,9 +522,28 @@ int MixedExpertCache::regrow(size_t keep_free) {
     int n = 0;
     // a bank below its target is rebuilt at the target now, with the experts it held: releasing it for a later prepare
     // let the bank refill take the freed memory first, and decode then built those layers' banks by evicting others
+    auto refill_released = [&](int l, const std::vector<int> & held) {
+        if (held.empty()) return;
+        size_t seed_n = held.size();
+        if (s.tier) {
+            const int act = s.tier->class_active_blocks(l);
+            if (act > 0 && seed_n > size_t(act)) seed_n = size_t(act);
+        }
+        std::vector<int> seed(held.begin(), held.begin() + ptrdiff_t(seed_n));
+        (void) prepare(l, seed);
+        wait_misses();
+        if (seed_n < held.size()) {
+            queue_refill(l, std::vector<int>(held.begin() + ptrdiff_t(seed_n), held.end()));
+        }
+    };
     for (int l = 0; l < s.layers; ++l) {
         const auto it = s.banks.find(l);
-        if (it == s.banks.end() || it->second->cap >= s.layer_target[size_t(l)]) continue;
+        if (it == s.banks.end()) {
+            if (!s.layer_cap.empty()) s.layer_cap[size_t(l)] = s.layer_target[size_t(l)];
+            if (l < int(s.planned.size())) s.planned[size_t(l)] = 0;
+            continue;
+        }
+        if (it->second->cap >= s.layer_target[size_t(l)]) continue;
         size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
         const size_t grow = size_t(s.layer_target[size_t(l)] - it->second->cap) * s.slot_bytes(l);
         if (fr < keep_free + grow) continue;
@@ -535,7 +554,7 @@ int MixedExpertCache::regrow(size_t keep_free) {
         s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = s.layer_target[size_t(l)];
         if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
         s.planned[size_t(l)] = 1;  // built at the target, not sized again by choose_cap
-        if (!held.empty()) { (void) prepare(l, held); wait_misses(); }
+        refill_released(l, held);
     }
     return n;
 }
@@ -565,9 +584,35 @@ int MixedExpertCache::shrink_to_free(size_t need, int floor_slots, bool preserve
         s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = next[size_t(l)];
         if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
         s.planned[size_t(l)] = 1;  // built at this size, not sized again by choose_cap
-        if (!held.empty()) { (void) prepare(l, held); wait_misses(); }
+        if (!held.empty()) {
+            size_t seed_n = held.size();
+            if (s.tier) {
+                const int act = s.tier->class_active_blocks(l);
+                if (act > 0 && seed_n > size_t(act)) seed_n = size_t(act);
+            }
+            std::vector<int> seed(held.begin(), held.begin() + ptrdiff_t(seed_n));
+            (void) prepare(l, seed);
+            wait_misses();
+            if (seed_n < held.size()) {
+                queue_refill(l, std::vector<int>(held.begin() + ptrdiff_t(seed_n), held.end()));
+            }
+        }
     }
     return n;
+}
+void MixedExpertCache::cap_unbuilt_layers(const std::vector<int> & caps) {
+    auto & s = *state_;
+    if (int(caps.size()) != s.layers) throw std::invalid_argument("mixed cache: unbuilt caps need one count per layer");
+    if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);
+    for (int l = 0; l < s.layers; ++l) {
+        if (s.banks.count(l)) continue;
+        const int hi_c = !s.layer_plan.empty() ? s.layer_plan[size_t(l)] : s.experts;
+        const int lo_c = !s.layer_floor.empty() ? s.layer_floor[size_t(l)] : 1;
+        const int c = std::clamp(caps[size_t(l)], lo_c, hi_c);
+        s.layer_cap[size_t(l)] = std::min(s.layer_cap[size_t(l)], c);
+        if (!s.layer_target.empty()) s.layer_target[size_t(l)] = std::min(s.layer_target[size_t(l)], c);
+        if (l < int(s.planned.size())) s.planned[size_t(l)] = 0;
+    }
 }
 int MixedExpertCache::grow_into(size_t keep_free, int max_slots) {
     auto & s = *state_; s.drip_quiesce();

@@ -11,6 +11,7 @@
 #include "gguf.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "moe_common.cuh"
+#include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_plan.hpp"
 #include "quant_kernels.cuh"
@@ -27,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <vector>
 
@@ -1406,6 +1408,145 @@ void test_mxfp4_expert_gemm() {
     }
 }
 
+void test_lazy_vmm_kv_grow_rollback_and_shrink() {
+    struct MockVmmKvMemory final : KvMemory {
+        size_t gran = 16384;
+        int fail_after = -1;
+        uintptr_t next_va = 0x10000000u;
+        std::map<void *, size_t> reserved;
+        std::map<void *, size_t> active_maps;
+
+        void * device_alloc(size_t) override { return nullptr; }
+        void device_free(void *) override {}
+        void * host_alloc(size_t) override { return nullptr; }
+        void host_free(void *) override {}
+        void copy(void *, const void *, size_t) override {}
+        size_t granule() const override { return gran; }
+        void * reserve(size_t n) override {
+            CHECK(n > 0 && (n % gran) == 0);
+            void * p = reinterpret_cast<void *>(next_va);
+            next_va += n + gran;
+            reserved[p] = n;
+            return p;
+        }
+        bool map(void * at, size_t n, KvTier tier) override {
+            CHECK(tier == KvTier::device && n == gran);
+            if (fail_after == 0) return false;
+            if (fail_after > 0) --fail_after;
+            CHECK(active_maps.find(at) == active_maps.end());
+            active_maps[at] = n;
+            return true;
+        }
+        void unmap(void * at, size_t n) override {
+            auto it = active_maps.find(at);
+            CHECK(it != active_maps.end() && it->second == n);
+            active_maps.erase(it);
+        }
+        void unreserve(void * base, size_t n) override {
+            auto rit = reserved.find(base);
+            CHECK(rit != reserved.end() && rit->second == n);
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+            const uintptr_t hi = lo + n;
+            for (auto it = active_maps.begin(); it != active_maps.end();) {
+                const uintptr_t a = reinterpret_cast<uintptr_t>(it->first);
+                if (a >= lo && a + it->second <= hi) it = active_maps.erase(it);
+                else ++it;
+            }
+            reserved.erase(rit);
+        }
+    };
+
+    MockVmmKvMemory mock;
+    NemoChonkKv kv;
+    kv.init(mock, /*layers=*/2, /*rows=*/128, /*key_row=*/512, /*value_row=*/512, /*init_rows=*/32);
+    CHECK(kv.lazy());
+    CHECK(kv.mapped_bytes() == 2u * 2u * 16384u);
+    CHECK(kv.full_bytes() == 2u * 8u * 16384u);
+    CHECK(kv.bytes_needed_for(32) == 0u);
+    CHECK(kv.bytes_needed_for(96) == 2u * 4u * 16384u);
+    void * const k0 = kv.base(0, true);
+    void * const v1 = kv.base(1, false);
+    CHECK(k0 != nullptr && v1 != nullptr);
+
+    // Grow 32 -> 96 rows (adds 2 granules per layer/side = 8 maps)
+    kv.ensure_mapped(96);
+    CHECK(kv.mapped_bytes() == 2u * 6u * 16384u);
+    CHECK(mock.active_maps.size() == 12u);
+    CHECK(kv.base(0, true) == k0 && kv.base(1, false) == v1);
+
+    // Inject mid-grow OOM on 96 -> 128 rows: must roll back atomically to exact prior state
+    mock.fail_after = 2;
+    bool threw_oom = false;
+    try {
+        kv.ensure_mapped(128);
+    } catch (const std::runtime_error &) {
+        threw_oom = true;
+    }
+    CHECK(threw_oom);
+    CHECK(kv.mapped_bytes() == 2u * 6u * 16384u);
+    CHECK(mock.active_maps.size() == 12u);
+
+    // Clear OOM fault and finish growing to 128 rows
+    mock.fail_after = -1;
+    kv.ensure_mapped(128);
+    CHECK(kv.mapped_bytes() == kv.full_bytes());
+    CHECK(kv.bytes_needed_for(128) == 0u);
+    CHECK(mock.active_maps.size() == 16u);
+
+    // Shrink back to 32 rows (unmaps exact granules, preserves base pointers)
+    CHECK(kv.can_shrink_to(32));
+    const size_t freed = kv.shrink_to_rows(32);
+    CHECK(freed == 2u * 6u * 16384u);
+    CHECK(kv.mapped_bytes() == 2u * 2u * 16384u);
+    CHECK(mock.active_maps.size() == 4u);
+    CHECK(!kv.can_shrink_to(32));
+    CHECK(kv.base(0, true) == k0 && kv.base(1, false) == v1);
+
+    kv.reset();
+    CHECK(!kv.lazy());
+    CHECK(mock.active_maps.empty());
+    CHECK(mock.reserved.empty());
+
+    // RAII destructor cleanup without explicit reset() + value_row == 0 (dsa_ik_kv) + flat fallback (init_rows == rows).
+    {
+        NemoChonkKv ik_kv;
+        ik_kv.init(mock, /*layers=*/2, /*rows=*/128, /*key_row=*/256, /*value_row=*/0, /*init_rows=*/64);
+        CHECK(ik_kv.lazy());
+        CHECK(ik_kv.base(0, true) != nullptr && ik_kv.base(0, false) == nullptr);
+        CHECK(ik_kv.mapped_bytes() == 2u * 16384u && ik_kv.full_bytes() == 4u * 16384u);
+        ik_kv.ensure_mapped(128);
+        CHECK(ik_kv.mapped_bytes() == ik_kv.full_bytes());
+        // Intentionally omit ik_kv.reset(): ~NemoChonkKv() must unreserve all VA/maps cleanly!
+    }
+    CHECK(mock.active_maps.empty());
+    CHECK(mock.reserved.empty());
+
+    // Real CUDA VMM smoke check (grow, write/read sentinel past init_rows, shrink, reset)
+    auto cu_mem = make_cuda_kv_memory(nullptr);
+    if (cu_mem && cu_mem->granule() > 0) {
+        const size_t gran = cu_mem->granule();
+        const size_t row_b = 512u;
+        const int init_r = int((gran + row_b - 1u) / row_b);
+        const int max_r = init_r * 3;
+        NemoChonkKv rkv;
+        rkv.init(*cu_mem, /*layers=*/1, max_r, row_b, row_b, init_r);
+        CHECK(rkv.lazy());
+        CHECK(rkv.mapped_bytes() == 2u * gran);
+        rkv.ensure_mapped(init_r * 2);
+        CHECK(rkv.mapped_bytes() == 4u * gran);
+        const uint32_t pat = 0x5A3C96E1u;
+        uint32_t got = 0u;
+        char * dst = static_cast<char *>(rkv.base(0, true)) + size_t(init_r + 17) * row_b;
+        CHECK(cudaMemcpy(dst, &pat, sizeof(pat), cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaMemcpy(&got, dst, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(got == pat);
+        CHECK(rkv.shrink_to_rows(init_r) == 2u * gran);
+        CHECK(rkv.mapped_bytes() == 2u * gran);
+        rkv.reset();
+    }
+    std::fprintf(stderr, "nemochonk-cuda: lazy VMM KV grow/rollback/shrink OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1427,6 +1568,7 @@ int main() {
     test_super_window_kernels();
     test_mxfp4_subwarp_tail_rows();
     test_mxfp4_expert_gemm();
+    test_lazy_vmm_kv_grow_rollback_and_shrink();
 
     std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);
     return 0;

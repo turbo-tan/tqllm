@@ -191,11 +191,17 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
     CHECK(nemochonk_default_chunk(3072) == kNemoChonkChunk);
     const auto plan_fl = nemochonk_plan_vram(g_fl, cfg_fl, 64, true);
     CHECK(plan_fl.scratch_per_rank_bytes > 0);
-    CHECK(plan_fl.head_bytes > g_fl.tensors.at("output.weight").bytes);  // Q8_0 -> I8H 36/34 expansion accounted for
+    // Q8_0 cols % 64 == 0 loads as compact Q8E (34 B/32 weights); cols % 64 != 0 expands 34->36 as I8H.
+    CHECK(plan_fl.head_bytes == g_fl.tensors.at("output.weight").bytes);
+    CHECK(nemochonk_dense_vram_bytes(g_fl, "blk.0.attn_output.weight") >
+          g_fl.tensors.at("blk.0.attn_output.weight").bytes);  // GDP wo cols=32 -> I8H 36/34 expansion
     CHECK(plan_fl.non_expert_bytes > 0 && plan_fl.routed_expert_bytes > 0);
     // Super-window planner unit checks (pure CPU; Flash 422B dimensions: H=5632, S=3, L=1536, K=10, chunk=512)
     CHECK(nemochonk_choose_super_window(512, 512, 16384, 5632, 3, 1536, 10, uint64_t(1) << 30, uint64_t(16) << 30, 512) == 0);
-    CHECK(nemochonk_choose_super_window(1023, 512, 16384, 5632, 3, 1536, 10, uint64_t(1) << 30, uint64_t(16) << 30, 512) == 0);
+    // 2-chunk prompts (chunk < total < 2*chunk) run in 1 super-window if total fits, else fall back to 0.
+    CHECK(nemochonk_choose_super_window(1023, 512, 16384, 5632, 3, 1536, 10, uint64_t(1) << 30, uint64_t(16) << 30, 512) == 1023);
+    CHECK(nemochonk_choose_super_window(738, 512, 16384, 5632, 3, 1536, 10, uint64_t(1) << 30, uint64_t(16) << 30, 512) == 738);
+    CHECK(nemochonk_choose_super_window(1023, 512, 16384, 5632, 3, 1536, 10, uint64_t(260) << 20, uint64_t(16) << 30, 512) == 0);
     CHECK(nemochonk_choose_super_window(16384, 512, 16384, 5632, 3, 1536, 10, uint64_t(768) << 20, uint64_t(6) << 30, 512) == 16384);
     const int stepped = nemochonk_choose_super_window(16384, 512, 16384, 5632, 3, 1536, 10, uint64_t(360) << 20, uint64_t(6) << 30, 512);
     CHECK(stepped >= 1024 && stepped < 16384 && (stepped % 512) == 0);
@@ -295,6 +301,26 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         CHECK(st_sw[1] > 0 && st_sw[1] == st_full[1] && st_sw[2] == st_full[2]);
         CHECK(d_sw < 0.05 && c_sw > 0.9999);
         CHECK(out_super == out_full);
+
+        // Live 2-chunk super-window parity (chunk < W < 2*chunk, e.g. 1025 = 1024 + 1 sub-chunk!)
+        const uint32_t sw2_len = 1025;
+        std::vector<uint32_t> two_chunk_ids(sw2_len);
+        for (uint32_t i = 0; i < sw2_len; ++i) two_chunk_ids[i] = uint32_t(5 + (i % 47));
+        eng_full->spec_begin(two_chunk_ids, 4, 2);
+        std::vector<float> l2_full, l2_super;
+        CHECK(eng_full->first_logits(l2_full));
+        while (eng_full->spec_advance()) {}
+        const auto o2_full = eng_full->spec_finish(nullptr);
+
+        eng_super->spec_begin(two_chunk_ids, 4, 2);
+        CHECK(eng_super->first_logits(l2_super));
+        while (eng_super->spec_advance()) {}
+        const auto o2_super = eng_super->spec_finish(nullptr);
+        const double d_sw2 = max_abs_diff(l2_full, l2_super);
+        const double c_sw2 = cosine_sim(l2_full, l2_super);
+        std::fprintf(stderr, "nemochonk-parity [flash-super-window 2-chunk 1025t]: max_abs=%.6f cos=%.7f\n", d_sw2, c_sw2);
+        CHECK(d_sw2 < 0.05 && c_sw2 > 0.9999);
+        CHECK(o2_super == o2_full);
     }
 
     // Single-process in-process --split layer parity across local GPUs (no NCCL):

@@ -128,6 +128,36 @@ int exact_sampling_cases(int & cases) {
         }
     }
     std::printf("exact sampling: %d positions, %d decided by the first round\n", total, decided_first);
+    // Regression check for bounded top_k nth_element vs full sort with exact tie-breaking (lower ID wins ties).
+    {
+        const int TV = 4096;
+        std::vector<float> tl(TV, -10.f);
+        for (int i = 0; i < 64; ++i) tl[size_t(i * 37 % TV)] = 5.0f;  // 64 exact ties at top!
+        for (int i = 0; i < 64; ++i) tl[size_t((i * 53 + 7) % TV)] = 2.0f;
+        for (int tk : {1, 5, 16, 40, 64, 100}) {
+            tqllm::SamplingParams s{0.8f, 0.9f, 0.f, tk};
+            const uint64_t key = tqllm::gumbel_key(12345ull, uint32_t(tk));
+            const uint32_t got = tqllm::sample_reference(tl.data(), TV, s, {}, key);
+            // Independent brute-force full sort oracle:
+            std::vector<uint32_t> ord(TV);
+            std::iota(ord.begin(), ord.end(), 0u);
+            std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return tl[a] > tl[b] || (tl[a] == tl[b] && a < b); });
+            const double ref = tl[ord[0]];
+            const double T_d = double(s.temperature);
+            const double tp_d = double(s.top_p);
+            std::vector<double> w(size_t(tk), 0.0);
+            double Z = 0;
+            for (int i = 0; i < tk; ++i) Z += w[size_t(i)] = std::exp((double(tl[ord[size_t(i)]]) - ref) / T_d);
+            int n = tk;
+            double cum = 0;
+            for (int i = 0; i < tk; ++i) { cum += w[size_t(i)]; if (cum >= tp_d * Z) { n = i + 1; break; } }
+            std::vector<float> plo(size_t(n), 0.0f);
+            for (int i = 0; i < n; ++i) plo[size_t(i)] = tl[ord[size_t(i)]];
+            const uint32_t want = tqllm::sampling_detail::gumbel_argmax(ord.data(), plo.data(), size_t(n), T_d, key);
+            if (got != want) { ++fails; std::printf("TOP_K TIE FAIL: tk=%d got=%u want=%u\n", tk, got, want); }
+            ++cases;
+        }
+    }
     return fails;
 }
 }  // namespace

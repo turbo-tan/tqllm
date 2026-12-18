@@ -11,6 +11,8 @@ namespace tqllm {
 
 inline constexpr int kNemoChonkChunk = 1024;
 inline constexpr int kNemoChonkLargeChunk = 512;  // caps per-rank activation scratch on wide models (Flash H=5632)
+inline constexpr int kNemoChonkLazyKvInitRows = 65536;  // initial VMM-mapped KV rows when capacity > 64K
+inline constexpr int kNemoChonkLazyKvStepRows = 32768;  // VMM KV growth quantum above initial rows
 
 inline constexpr int nemochonk_default_chunk(int hidden) noexcept {
     return (hidden > 4096) ? kNemoChonkLargeChunk : kNemoChonkChunk;
@@ -35,14 +37,15 @@ inline uint64_t nemochonk_tensor_bytes_safe(const GgufFile & g, const std::strin
     return it == g.tensors.end() ? 0u : it->second.bytes;
 }
 
-// Runtime GPU bytes of a dense matrix (Q8_0 expands 34->36 B/32 weights as I8H: 1 int8 + 1 FP16 scale per 16).
+// Runtime GPU bytes of a dense matrix (Q8_0 loads as compact Q8E 34 B/32 weights when cols % 64 == 0,
+// else expands 34->36 B/32 weights as I8H: 1 int8 + 1 FP16 scale per 16).
 inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string & name,
                                            uint64_t * max_dequant_half_bytes = nullptr) {
     const auto it = g.tensors.find(name);
     if (it == g.tensors.end()) return 0u;
     const auto & t = it->second;
     uint64_t b = t.bytes;
-    if (t.type == GGML_Q8_0) {
+    if (t.type == GGML_Q8_0 && (t.ne.empty() || (t.ne[0] % 64u) != 0u)) {
         b = (t.bytes / 34u) * 36u + (t.bytes % 34u);
     }
     if (max_dequant_half_bytes && t.type != GGML_F32 && t.type != GGML_BF16 && t.type != GGML_F16 &&
@@ -255,14 +258,15 @@ inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int h
                : (base + nvme_stage_bytes);
 }
 
-// Pick the largest layer-outer super-window in [2 * chunk .. min(total, max_win)] that fits within
+// Pick the largest layer-outer super-window in [chunk + 1 .. min(total, max_win)] that fits within
 // free VRAM (leaving >= 256 MiB spare) and available host RAM (leaving >= 512 MiB/rank spare).
+// For 2-chunk prompts (chunk < total < 2 * chunk), only the full `total` window avoids a second pass.
 // Returns 0 if chunked prefill should be used instead.
 inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
                                          int hidden, int hc_mult, int latent_dim, int top_k,
                                          uint64_t free_vram, uint64_t avail_host_ram,
                                          int n_expert = 512, uint64_t nvme_stage_bytes = 0) {
-    if (chunk <= 0 || total < 2 * chunk || max_win < 2 * chunk) return 0;
+    if (chunk <= 0 || total <= chunk || max_win <= chunk) return 0;
     const int capped = std::min(total, max_win);
     const int batch_cap = chunk * std::max(1, top_k);
     constexpr uint64_t kVramSpare = uint64_t(256) << 20;
@@ -270,11 +274,15 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
     if (free_vram <= kVramSpare || avail_host_ram <= kHostSpare) return 0;
     const uint64_t v_lim = free_vram - kVramSpare;
     const uint64_t h_lim = avail_host_ram - kHostSpare;
+    auto fits = [&](int w) {
+        return nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk) <= v_lim &&
+               nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes) <= h_lim;
+    };
+    if (capped < 2 * chunk) {
+        return fits(capped) ? capped : 0;
+    }
     for (int w = capped; w >= 2 * chunk;) {
-        if (nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk) <= v_lim &&
-            nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes) <= h_lim) {
-            return w;
-        }
+        if (fits(w)) return w;
         if (w == 2 * chunk) break;
         const int half_w = (w / 2 / chunk) * chunk;
         w = std::max(2 * chunk, half_w);

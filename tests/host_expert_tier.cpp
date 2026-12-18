@@ -1190,6 +1190,76 @@ void async_read_into_and_admit() {
     tier1.unpin_all();
 }
 
+static void cpu_lane_fetch_two_pass_protects_same_batch_hits() {
+    constexpr size_t kBlk = 4096;
+    // 2-block tier holding {0, 1} with 0 at LRU and 1 at MRU.
+    std::vector<char> mem(2 * kBlk, 0);
+    int loads = 0;
+    HostExpertTier tier(1, 8, {kBlk}, mem.data(), mem.size(),
+                        [&](int, int e, char * dst) { ++loads; std::memset(dst, char(20 + e), kBlk); }, 2);
+    tier.ensure(0, {0, 1}, no_fence);
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    const int loads_before = loads;
+
+    // Fetch {miss 2, hit 0}: 0 is at LRU, so single-pass admission of 2 would evict 0 before reaching index 1!
+    // 2-pass begin_cpu_lane_fetch must pin 0 first, evicting 1 instead so 0 remains an immediate RAM hit.
+    HostExpertTier::CpuLaneFetch f;
+    tier.begin_cpu_lane_fetch(0, {2, 0}, no_fence, f);
+    require(f.ptrs[1] != nullptr && f.ptrs[1][0] == char(20), "T22: later RAM hit pinned before earlier miss admits");
+    require(f.miss_pos.size() == 1 && f.miss_pos[0] == 0, "T22: only miss 2 scheduled for storage read");
+    tier.finish_cpu_lane_fetch(f);
+    require(f.ptrs[0] != nullptr && f.ptrs[0][0] == char(22) && loads == loads_before + 1,
+            "T22: miss 2 loaded once without self-evicting hit 0");
+    require(tier.peek(0, 0) >= 0 && tier.peek(0, 2) >= 0, "T22: both {0, 2} resident after 2-pass fetch");
+    tier.unpin_all();
+
+    // Out-of-range ID in same batch throws cleanly without leaking Pass-1 pins.
+    bool threw = false;
+    HostExpertTier::CpuLaneFetch f_bad;
+    try { tier.begin_cpu_lane_fetch(0, {0, 99}, no_fence, f_bad); } catch (const std::out_of_range &) { threw = true; }
+    require(threw && !tier.cpu_lane_fetch_active(), "T22: out-of-range ID rejects before mutating pins");
+
+    // Mid-Pass-2 throw (fence throws after Pass 1 pinned hit 0): AdmitGuard must unpin Pass-1 hits cleanly!
+    // Block 0 is resident & unfenced (mark > done) -> Pass 2 tries to evict unfenced resident 2 -> throwing fence!
+    tier.touch_for_dma(0, 2);
+    (void)tier.mark();
+    bool threw_fence = false;
+    HostExpertTier::CpuLaneFetch f_fence;
+    try {
+        tier.begin_cpu_lane_fetch(0, {0, 5}, []() { throw std::runtime_error("injected fence failure"); }, f_fence);
+    } catch (const std::runtime_error &) {
+        threw_fence = true;
+    }
+    require(threw_fence && !tier.cpu_lane_fetch_active(), "T22: Pass-2 fence failure rolls back cleanly");
+    // Ensure blocks are still unpinned and evictable after Pass-2 rollback.
+    tier.complete(tier.mark() + 1);
+    tier.ensure(0, {3, 4}, no_fence);
+    tier.unpin_all();
+    require(tier.peek(0, 3) >= 0 && tier.peek(0, 4) >= 0, "T22: no leaked pins after Pass-2 rollback");
+
+    // Duplicate cold miss under frequency_admission must NOT double-count misses or bypass 1-shot gate (freq 0 -> 1, not 2).
+    tier.set_frequency_admission(true);
+    tier.complete(tier.mark() + 1);
+    // Warm resident 3 & 4 to freq >= 2 so 1-shot cold miss 6 (freq == 1) must bypass, not evict!
+    for (int r = 0; r < 2; ++r) {
+        HostExpertTier::CpuLaneFetch fw;
+        tier.begin_cpu_lane_fetch(0, {3, 4}, no_fence, fw);
+        tier.finish_cpu_lane_fetch(fw);
+        tier.unpin_all();
+    }
+    const auto st_before = tier.index_stats();
+    HostExpertTier::CpuLaneFetch f_dup;
+    tier.begin_cpu_lane_fetch(0, {6, 6, 3}, no_fence, f_dup);
+    tier.finish_cpu_lane_fetch(f_dup);
+    require(f_dup.ptrs[0] && f_dup.ptrs[1] && f_dup.ptrs[0][0] == char(26) && f_dup.ptrs[1][0] == char(26),
+            "T22: duplicate cold miss returns valid ptrs");
+    require(tier.index_stats().misses == st_before.misses + 1, "T22: duplicate cold miss counted once");
+    require(tier.peek(0, 3) >= 0 && tier.peek(0, 4) >= 0 && tier.peek(0, 6) < 0,
+            "T22: duplicate cold miss did not inflate freq to bypass 1-shot cold gate");
+    tier.unpin_all();
+}
+
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
@@ -1198,6 +1268,7 @@ int main() {
         streaming_cpu_lane_fetch(); fair_prefill_scan_lot_admission(); freq_gated_nonblocking_demote();
         exception_safety_and_abort_cleanup(); multiclass_freq_aging_and_find_pinned();
         unique_storage_read_tracking(); deficit_weighted_class_packing(); async_read_into_and_admit();
+        cpu_lane_fetch_two_pass_protects_same_batch_hits();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;

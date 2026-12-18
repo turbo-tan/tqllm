@@ -254,6 +254,12 @@ uint32_t NemoChonkCuda::step(uint32_t id, uint32_t pos, bool sample, float * cap
         throw std::logic_error("nemochonk: step() called with an uncommitted verify()");
     pc_drop_all();
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
+    try {
+        if (pos == 0) shrink_kv_and_regrow(1);
+    } catch (...) {
+        fail();
+        throw;
+    }
     first_logits_ready = false;
     return forward(&id, int(pos), 1, sample, capture, /*is_prefill=*/false, /*need_logits_on_rank0=*/true,
                    /*client=*/false);
@@ -268,6 +274,12 @@ void NemoChonkCuda::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_
         throw std::logic_error("nemochonk: verify() called before committing prior verify()");
     pc_drop_all();
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
+    try {
+        if (pos == 0) shrink_kv_and_regrow(n);
+    } catch (...) {
+        fail();
+        throw;
+    }
     first_logits_ready = false;
     forward_verify(tokens, int(pos), n, next, /*client=*/false);
 }
@@ -293,6 +305,8 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
     first_logits_ready = false;
     active_images = std::move(staged_images);
     try {
+        if (pos == 0) shrink_kv_and_regrow(int(ids.size()));
+        ensure_kv_mapped(int(pos + ids.size()));
         const bool allow_super = prompt_wants_super_window(int(ids.size()));
         for (size_t i = 0; i < ids.size();) {
             if (!tp && prefill_cancelled()) {
@@ -305,7 +319,7 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
             const int rem = int(ids.size() - i);
             const int super_w = allow_super ? choose_super_window(rem) : 0;
             int step_n = 0;
-            if (super_w >= 2 * chunk) {
+            if (super_w > chunk) {
                 (void)prefill_super_window(ids.data() + i, int(pos + i), super_w, /*do_sample=*/false,
                                            /*need_logits_on_rank0=*/false, /*client=*/false, /*ingest_mtp=*/false,
                                            uint32_t(pos + ids.size()), pos);
@@ -326,12 +340,20 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
             mm_img_host.shrink_to_fit();
         }
         return true;
+    } catch (const PrefillCancelled &) {
+        active_images.clear();
+        if (!mm_img_host.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
+        throw;
     } catch (...) {
         active_images.clear();
         if (!mm_img_host.empty()) {
             mm_img_host.clear();
             mm_img_host.shrink_to_fit();
         }
+        fail();
         throw;
     }
 }
@@ -570,6 +592,9 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
                 std::fprintf(stderr, "nemochonk: prompt cache: %u of %zu prompt tokens reused\n", resume, ids.size());
             }
         }
+        // Safe for resume > 0 too: snapshots above `resume` were invalidated above and `ids.size() > resume`,
+        // so reclaiming unused >64K KV granules never touches [0, resume) and regrows banks on shared-system prompts.
+        shrink_kv_and_regrow(int(ids.size()));
         pc_live = false;
         mtp_live_ok = false;
         mtp_pending_count = 0;
@@ -616,6 +641,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         generated.clear();
         first_logits_ready = false;
         generation_limit = uint32_t(std::min<size_t>(size_t(limit), size_t(capacity) - ids.size() + 1u));
+        ensure_kv_mapped(int(ids.size()));
         pf_session = PrefillSession{};
         pf_session.active = true;
         pf_session.prompt = ids;
@@ -646,12 +672,12 @@ bool NemoChonkCuda::spec_prefill_step() {
         if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < next_stop) next_stop = pf_session.anchor_target;
         const int rem = int(next_stop - pf_session.offset);
         const int super_w = pf_session.allow_super ? choose_super_window(rem) : 0;
-        const int n = (super_w >= 2 * chunk) ? super_w : std::min(chunk, rem);
+        const int n = (super_w > chunk) ? super_w : std::min(chunk, rem);
         const size_t end = pf_session.offset + size_t(n);
         const int pos = int(pf_session.offset);
         const bool is_last = (end == total);
 
-        const uint32_t tok = (super_w >= 2 * chunk)
+        const uint32_t tok = (super_w > chunk)
             ? prefill_super_window(pf_session.prompt.data() + pf_session.offset, pos, n,
                                    /*do_sample=*/is_last, /*need_logits_on_rank0=*/is_last, /*client=*/true,
                                    /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0,

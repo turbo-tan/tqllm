@@ -110,8 +110,10 @@ struct MixedExpertCache::State {
         size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
         size_t avail = fr > margin ? fr - margin : 0;
         if (avail < (water_fill ? size_t(target) * per + rem_half_floor : size_t(target) * share)) {
+            int cur_dev = 0;
+            if (cudaGetDevice(&cur_dev) != cudaSuccess) { (void)cudaGetLastError(); cur_dev = 0; }
             cudaMemPool_t pool; uint64_t res = 0, used = 0;
-            if (cudaDeviceGetDefaultMemPool(&pool, 0) == cudaSuccess &&
+            if (cudaDeviceGetDefaultMemPool(&pool, cur_dev) == cudaSuccess &&
                 cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &res) == cudaSuccess &&
                 cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used) == cudaSuccess && res > used) {
                 cudaMemPoolTrimTo(pool, 0);

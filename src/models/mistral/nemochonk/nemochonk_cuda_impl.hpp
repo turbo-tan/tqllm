@@ -63,12 +63,52 @@ struct NemoChonkScopedDevice {
 using NemoChonkAlloc = std::unique_ptr<void, NemoChonkDeviceFree>;
 using NemoChonkHostAlloc = std::unique_ptr<void, NemoChonkHostFree>;
 
+inline size_t gdp_verify_snapshot_bytes_per_layer(const NemoChonkConfig & cfg) {
+    const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+    const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+    const size_t V = size_t(kNemoChonkVerifyMax);
+    const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
+    const size_t kd = size_t(cfg.gdp_r) * qd;
+    const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
+    return (conv_elems + s_elems +
+            V * (qd + kd + vd + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head))) *
+           sizeof(float);
+}
+
 struct NemoChonkKv {
+    NemoChonkKv() = default;
+    ~NemoChonkKv() noexcept { reset(); }
+    NemoChonkKv(const NemoChonkKv &) = delete;
+    NemoChonkKv & operator=(const NemoChonkKv &) = delete;
+
     std::unique_ptr<KvPool> pool;
     std::unique_ptr<KvStore> store;
-    void init(KvMemory & mem, int layers, int rows, size_t key_row, size_t value_row = 0);
-    void reset() noexcept { store.reset(); pool.reset(); }
-    void * base(int layer, bool key) const { return store ? store->base(layer, key) : nullptr; }
+    // Optional CUDA VMM lazy-growing mode (active when capacity > init_rows and KvMemory::granule() > 0):
+    // reserves contiguous full-capacity VA per (layer, side) so attention pointers stay fixed forever while
+    // mapping physical device granules on demand and unmapping on reset so expert banks reuse spare VRAM.
+    KvMemory * vmm_mem = nullptr;
+    int vmm_layers = 0;
+    int vmm_max_rows = 0;
+    int vmm_init_rows = 0;
+    size_t vmm_gran = 0;
+    size_t vmm_row[2] = {0, 0};
+    size_t vmm_total_grans[2] = {0, 0};
+    size_t vmm_init_grans[2] = {0, 0};
+    size_t vmm_mapped_grans[2] = {0, 0};
+    std::vector<void *> vmm_base;
+
+    size_t grans_for(int side, size_t rows) const noexcept;
+    void init(KvMemory & mem, int layers, int rows, size_t key_row, size_t value_row = 0, int init_rows = 0);
+    void reset() noexcept;
+    bool lazy() const noexcept { return vmm_mem != nullptr; }
+    void * base(int layer, bool key) const;
+    size_t mapped_bytes() const noexcept;
+    size_t full_bytes() const noexcept;
+    size_t bytes_needed_for(int end_rows) const noexcept;
+    bool can_shrink_to(int keep_rows) const noexcept;
+    void unmap_above(size_t target_g0, size_t target_g1) noexcept;
+    void ensure_mapped(int end_rows);
+    size_t shrink_to_rows(int keep_rows) noexcept;
 };
 
 // Lightweight host-side streaming row reader for token_embd.weight (supports GGUF and HF safetensors).
@@ -387,7 +427,14 @@ struct NemoChonkCuda final : Engine {
     NemoChonkMtp mtp;
     std::vector<NemoChonkGdpState> gdp_states;
     std::vector<NemoChonkAttnCache> attn_caches;
+    size_t gdp_state_bytes_total = 0;
     size_t kv_bytes_total = 0;
+    size_t bank_keep_free = 0;
+    size_t host_tier_vram_overhead_b = 0;
+    int kv_bank_floor_slots = 1;
+    bool bank_budget_explicit = false;
+    std::vector<int> moe_floor_slots;
+    std::vector<double> moe_vram_spread;
 
     // Expert banks + HostExpertTier + HostTierCpuExec (indexed by moe_idx in 0..n_local_moe-1)
     int n_local_moe = 0;
@@ -426,6 +473,7 @@ struct NemoChonkCuda final : Engine {
         int expert_id = -1;
         float gain = 0.0f;
         bool defer_heat = false;
+        bool committed_row0 = false;
     };
     std::vector<PendingAsyncPromote> pending_async_promotes;
     double last_relay_wait_us = 0.0;
@@ -527,6 +575,11 @@ struct NemoChonkCuda final : Engine {
     void allocate_state();
     void ensure_verify_snapshots();
     void ensure_indexer_scores(int n, int seq_len);
+    size_t remaining_lazy_vram_pad() const noexcept;
+    size_t unbuilt_floor_bytes() const noexcept;
+    void cap_unbuilt_to_free();
+    void ensure_kv_mapped(int end_rows);
+    void shrink_kv_and_regrow(int keep_rows);
     void reset_recurrent_state();
     void pc_drop_all() noexcept;
     void ensure_prefix_snap_buf(PrefixSnap & snap);
@@ -544,7 +597,8 @@ struct NemoChonkCuda final : Engine {
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n);
     void project_head_rows(const float * x_in, const __half * x_h, float * out, int n);
     void run_gdp_layer(const NemoChonkLayer & w, int n, const __half * x_h, bool save_verify);
-    void run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h, bool kv_only = false);
+    void run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h,
+                       bool kv_only = false, bool last_row_only = false);
     void run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify);
     void run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h);
     void project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
@@ -559,7 +613,7 @@ struct NemoChonkCuda final : Engine {
     bool try_activate_full_bank(int mi);
     void run_full_bank_experts(int mi, int n);
     bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify, bool is_prefill);
-    void flush_deferred_async_promotes();
+    void flush_deferred_async_promotes(bool committed_only = false, int max_promotes = 0);
     bool prompt_wants_super_window(int total) const;
     int choose_super_window(int total) const;
     uint32_t prefill_super_window(const uint32_t * ids, int wpos, int W, bool do_sample,

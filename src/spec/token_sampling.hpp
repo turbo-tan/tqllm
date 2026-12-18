@@ -168,8 +168,14 @@ inline uint32_t sample_reference(const float * logits, int rows, const SamplingP
     std::iota(ord.begin(), ord.end(), 0u);
     const double T = s.temperature;
     if (full_vocab_draw(s, rows)) return sampling_detail::gumbel_argmax(ord.data(), pl.data(), ord.size(), T, key);
-    std::sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return pl[a] > pl[b] || (pl[a] == pl[b] && a < b); });
+    auto cmp = [&](uint32_t a, uint32_t b) { return pl[a] > pl[b] || (pl[a] == pl[b] && a < b); };
     const int k = s.top_k > 0 ? std::min(s.top_k, rows) : rows;
+    if (k < rows) {
+        std::nth_element(ord.begin(), ord.begin() + k, ord.end(), cmp);
+        std::sort(ord.begin(), ord.begin() + k, cmp);
+    } else {
+        std::sort(ord.begin(), ord.end(), cmp);
+    }
     const double ref = pl[ord[0]];
     std::vector<double> w(static_cast<size_t>(k));
     double Z = 0;

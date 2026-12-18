@@ -267,7 +267,7 @@ struct NemoChonkSuperWork {
 }  // namespace
 
 bool NemoChonkCuda::prompt_wants_super_window(int total) const {
-    if (total < 2 * chunk || !has_mma_m16n8()) return false;
+    if (total <= chunk || !has_mma_m16n8()) return false;
     bool can_super = true;
     bool local_has_partial = false;
     for (int blk = lo; blk < hi; ++blk) {
@@ -299,7 +299,7 @@ bool NemoChonkCuda::prompt_wants_super_window(int total) const {
 }
 
 int NemoChonkCuda::choose_super_window(int total) const {
-    if (total < 2 * chunk || !has_mma_m16n8()) return 0;
+    if (total <= chunk || !has_mma_m16n8()) return 0;
 
     bool can_super = true;
     bool local_has_partial = false;
@@ -372,7 +372,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
     }
 
     if (!multi_gpu) {
-        return (local_needs_super && local_w >= 2 * chunk) ? local_w : 0;
+        return (local_needs_super && local_w > chunk) ? local_w : 0;
     }
 
     struct SuperVote { int32_t max_w; int32_t want; };
@@ -385,7 +385,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
         agreed_w = std::min(agreed_w, int(v.max_w));
         if (v.want != 0) any_want = true;
     }
-    return (any_want && agreed_w >= 2 * chunk) ? agreed_w : 0;
+    return (any_want && agreed_w > chunk) ? agreed_w : 0;
 }
 
 uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int W, bool do_sample,
@@ -400,6 +400,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
     // in-flight CUDA kernels/DMAs before device and pinned-host buffers are freed.
     NemoChonkSuperWork sp;
     try {
+        ensure_kv_mapped(wpos + W);
         const int H = cfg.hidden, S = cfg.hc_mult, L = cfg.moe_latent_dim;
         const int E = cfg.n_expert, K = cfg.n_expert_used, F = cfg.ff_exp_default;
         const size_t h_stride = size_t(S) * size_t(H);
@@ -1128,6 +1129,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
 
 void NemoChonkCuda::mtp_ingest_prefill(const uint32_t * ids, int pos, int n) {
     if (!mtp.loaded || n <= 0) return;
+    ensure_kv_mapped(pos + n);
     const int H = cfg.hidden;
     if (pos == 0) {
         mtp.kv_pos = 0;
@@ -1179,6 +1181,7 @@ void NemoChonkCuda::mtp_catchup_for_live_resume(uint32_t resume_pos) {
                                " + " + std::to_string(catchup) + " != " + std::to_string(int(resume_pos) - 1) + ")");
     }
     if (catchup > 0) {
+        ensure_kv_mapped(int(resume_pos));
         run_mtp_layer(mtp.h_in, mtp.pending_toks.data(), mtp.kv_pos, catchup, /*is_prefill=*/false,
                       nullptr, /*compute_logits=*/false);
         synchronize();
