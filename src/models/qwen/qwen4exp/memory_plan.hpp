@@ -51,6 +51,17 @@ inline size_t kv_plan_device_rows(size_t want, size_t counted, size_t spare, siz
 inline bool kv_page_on_device(size_t device_bytes, size_t page, size_t share) {
     return page <= share && device_bytes <= share - page;
 }
+// The end of the K/V rows one decode call writes (rows [pos, end)): what must be on the device before it runs, eager or a
+// captured graph's replay (the caller maps each step's rows before it runs). #241 round 3: K/V pages are mapped when
+// first written, not up front; the graph paths asked for every row up to the position bucket, which would map up to
+// 32768 rows (738 MB on Qwen4-35B-A3B) at a sequence's first sparse step - more than a 16 GB card has free beside its
+// banks (~690 MB).
+inline int kv_step_rows_end(int pos, int n, int capacity) { return std::min(capacity, pos + n); }
+// The end of the rows one request may write: its prompt, its reply budget and one verify block past the last token
+inline int request_rows_end(int prompt, uint32_t reply, int drafts, int capacity) {
+    const int64_t end = int64_t(prompt) + int64_t(reply) + int64_t(std::max(drafts, 0)) + 1;
+    return int(std::min<int64_t>(capacity, end));
+}
 // Invariant of a K/V buffer's pages (#241 review): among the written pages, the host ones form a prefix (kv_to_host moves
 // the oldest; host_rows() counts the leading host pages and QsaGather caches only rows below it). A host page after a
 // device page is read in place over PCIe, uncached, and keeps the decode step off its CUDA graph.

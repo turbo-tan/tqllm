@@ -347,8 +347,10 @@ inline void kv_decode_tail_to_device(AttentionState & a, size_t k_rb, size_t v_r
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(cudaStreamPerThread, &cs);
     if (cs != cudaStreamCaptureStatusNone) return;
-    a.k->ensure_range_on_device(k_rb, pos, end, a.len);
-    a.v->ensure_range_on_device(v_rb, pos, end, a.len);
+    // decode keeps the pool's cached blocks (its next step's scratch): a page the free memory does not hold takes the
+    // oldest device page's place, or stays on the host
+    a.k->ensure_range_on_device(k_rb, pos, end, a.len, false);
+    a.v->ensure_range_on_device(v_rb, pos, end, a.len, false);
 }
 inline void attention_core(const Checkpoint & checkpoint, const float * input_p, float * result, int n,
                            int layer, const Fixtures * fixtures, AttentionState * carry, const AttnPre * pre = nullptr, float * raw_out = nullptr,
@@ -448,7 +450,9 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     // decode blocks: q / k norm + RoPE, k and v into the cache rows in one launch (fn_attention_prep, the same bits)
     __nv_bfloat16 * prep_kc = carry ? (quant_kv ? nullptr : carry->k->p) : nullptr;
     __nv_bfloat16 * prep_vc = carry ? (quant_kv ? nullptr : carry->v->p) : nullptr;
-    const int tail_end = carry ? std::min(cap, d_pos ? std::max(pos + n, d_pos_max) : (pos + n)) : 0;
+    // the rows this call writes: a device-position graph's later replays write theirs once the caller mapped them
+    // (fn_step / fn_mtp map each step's rows before it runs; #241 round 3: not the position bucket's rows up front)
+    const int tail_end = carry ? tqllm::flashnext::kv_step_rows_end(pos, n, cap) : 0;
     if (carry && carry->k->vmm && n >= 64 && !d_par && !d_pos) {
         carry->k->ensure_range_on_device(k_row_bytes, pos, tail_end, carry->len);
         carry->v->ensure_range_on_device(v_row_bytes, pos, tail_end, carry->len);

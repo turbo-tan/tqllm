@@ -1658,7 +1658,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 : (size_t(768) << 20);
             if (slots_.size() == 1) f_.cache->regrow(rk);
         }
-        if (kv_host && S().model_) S().model_->ensure_kv_tail_on_device(S().model_->kv_capacity);
+        // the reply's rows within the decode share stay on the device before the refill takes the freed memory; rows past
+        // this request's own (prompt + reply + a verify block) are never written by it (#241 round 3)
+        if (kv_host && S().model_)
+            S().model_->ensure_kv_tail_on_device(tqllm::flashnext::request_rows_end(P, count, f_.drafts, S().model_->kv_capacity));
     }
     // a long prompt's prefill slices grew the shared gather rows: back to the decode size before the refill takes the memory
     if (const size_t fr = tqllm_cuda::QsaGather::shrink_shared(tqllm::flashnext::qsa_gather_rows(tqllm::flashnext::kQsaGatherDecodeQueries))) {
