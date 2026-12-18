@@ -302,7 +302,7 @@ add_executable(test-image-format tests/image_format.cpp)  # vision: the containe
 target_include_directories(test-image-format PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME image-format COMMAND test-image-format)
 set_tests_properties(image-format PROPERTIES LABELS cpu)
-add_executable(test-image-key tests/image_key.cpp)  # vision prompt cache keys and prefix reuse bounds (no CUDA)
+add_executable(test-image-key tests/image_key.cpp src/core/fitq_sha256.cpp)  # vision prompt cache keys and prefix reuse bounds (no CUDA)
 target_include_directories(test-image-key PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 target_link_libraries(test-image-key PRIVATE Threads::Threads)
 add_test(NAME image-key COMMAND test-image-key)

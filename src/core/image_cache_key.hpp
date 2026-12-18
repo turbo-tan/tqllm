@@ -1,7 +1,10 @@
 #pragma once
 // Prompt-cache identity for vision prompts: placeholder tokens (<|image_pad|>) are identical across pictures
 // of the same grid size, so cached prefixes also match each image's placement, grid, and content digest.
+#include "fitq_sha256.hpp"
+
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -21,24 +24,36 @@ struct ImageSpanKey {
     bool operator!=(const ImageSpanKey & o) const { return !(*this == o); }
 };
 
-// 64-bit content digest over decoded RGB pixels and target patch grid (never returns 0; 0 means unkeyed).
+// Content key over decoded RGB pixels and target patch grid (never returns 0; 0 means unkeyed). The first 64 bits
+// of a SHA-256, not a fast hash: on a shared server a request must not be able to craft an image whose key equals
+// another request's (#264), and a SHA-256 prefix needs ~2^64 work for that where FNV-1a needed none.
 inline uint64_t hash_image_rgb(int w, int h, int nx, int ny, const uint8_t * rgb, size_t bytes) {
-    uint64_t x = 14695981039346656037ull;
-    auto mix = [&](uint64_t v) {
-        x ^= v;
-        x *= 1099511628211ull;
-    };
-    mix(uint64_t(uint32_t(w)));
-    mix(uint64_t(uint32_t(h)));
-    mix(uint64_t(uint32_t(nx)));
-    mix(uint64_t(uint32_t(ny)));
-    for (size_t i = 0; i < bytes; ++i) mix(uint64_t(rgb[i]));
-    x ^= x >> 30;
-    x *= 0xbf58476d1ce4e5b9ull;
-    x ^= x >> 27;
-    x *= 0x94d049bb133111ebull;
-    x ^= x >> 31;
+    fitq::Sha256 sha;
+    const uint32_t head[4] = {uint32_t(w), uint32_t(h), uint32_t(nx), uint32_t(ny)};
+    uint8_t le[16];
+    for (int i = 0; i < 4; ++i)
+        for (int b = 0; b < 4; ++b) le[i * 4 + b] = uint8_t(head[i] >> (8 * b));
+    sha.update({le, sizeof le});
+    sha.update({rgb, bytes});
+    const auto d = sha.digest();
+    uint64_t x = 0;
+    for (int i = 0; i < 8; ++i) x = (x << 8) | d[size_t(i)];
     return x ? x : 1ull;
+}
+
+// Identity of an encoded image (the request's raw file bytes) for the server's embedding cache: full SHA-256 plus
+// length, compared in full on lookup, so two different files never share cached embeddings (#264).
+struct ImageBytesDigest {
+    std::array<uint8_t, 32> sha{};
+    size_t len = 0;
+    bool operator==(const ImageBytesDigest & o) const { return len == o.len && sha == o.sha; }
+    bool operator!=(const ImageBytesDigest & o) const { return !(*this == o); }
+};
+
+inline ImageBytesDigest image_bytes_digest(const uint8_t * data, size_t n) {
+    fitq::Sha256 sha;
+    sha.update({data, n});
+    return {sha.digest(), n};
 }
 
 template <class PromptImageLike>

@@ -1,4 +1,5 @@
 #include "core/image_cache_key.hpp"
+#include "core/fitq_sha256.hpp"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
 
 #include <barrier>
@@ -132,9 +133,45 @@ static void short_image_mtp_embeddings() {
     check(resumed == std::vector<float>{7, 8, -1, -1}, "resumed MTP spans use absolute next-token positions");
 }
 
+// #264: image keys are SHA-256 based and the server cache compares the full digest.
+static void image_keys_are_sha256() {
+    tqllm::fitq::Sha256 abc;
+    abc.update(std::string_view("abc"));
+    check(abc.hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "sha256(abc) test vector");
+    const auto d = abc.digest();
+    check(d[0] == 0xba && d[31] == 0xad, "digest() bytes match hex()");
+
+    // The prompt key is the first 64 bits of SHA-256 over (w, h, nx, ny little-endian u32) + pixels, not FNV.
+    const std::vector<uint8_t> rgb = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    tqllm::fitq::Sha256 ref;
+    const uint8_t head[16] = {2, 0, 0, 0, 2, 0, 0, 0, 16, 0, 0, 0, 16, 0, 0, 0};
+    ref.update({head, sizeof head});
+    ref.update({rgb.data(), rgb.size()});
+    const auto rd = ref.digest();
+    uint64_t want = 0;
+    for (int i = 0; i < 8; ++i) want = (want << 8) | rd[size_t(i)];
+    check(tqllm::hash_image_rgb(2, 2, 16, 16, rgb.data(), rgb.size()) == (want ? want : 1ull),
+          "hash_image_rgb is the SHA-256 prefix of grid + pixels");
+
+    // Cache identity compares all 32 digest bytes and the length: two entries that agree on the first 64 bits
+    // (what a forged collision would have to match) are still different images.
+    const std::vector<uint8_t> f1 = {'f', 'i', 'l', 'e', '1'}, f2 = {'f', 'i', 'l', 'e', '2'};
+    const auto a = tqllm::image_bytes_digest(f1.data(), f1.size());
+    const auto b = tqllm::image_bytes_digest(f2.data(), f2.size());
+    check(a != b, "different files have different cache identities");
+    check(a == tqllm::image_bytes_digest(f1.data(), f1.size()), "the same file has the same cache identity");
+    tqllm::ImageBytesDigest forged = a;
+    forged.sha[31] ^= 1;
+    check(forged != a, "a digest equal in its first 64 bits but not the rest does not hit the cache");
+    tqllm::ImageBytesDigest longer = a;
+    longer.len += 1;
+    check(longer != a, "same digest bytes with another length does not hit the cache");
+}
+
 int main(int argc, char ** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "short-split-text-setup") { short_split_text_setup(); return 0; }
     if (argc == 2 && std::string_view(argv[1]) == "short-image-mtp-embeddings") { short_image_mtp_embeddings(); return 0; }
+    image_keys_are_sha256();
 
     const std::vector<uint8_t> rgb_a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
     const std::vector<uint8_t> rgb_b = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99};
