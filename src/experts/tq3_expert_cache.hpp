@@ -82,7 +82,8 @@ class MixedExpertCache {
     void prefetch_impl(int layer, const std::vector<int> & expert_ids, cudaStream_t copy_stream, bool after_release);
     std::vector<int> prepare_impl(int layer, const std::vector<int> & expert_ids, int temporary_slots,
                                   bool prefill_lot, bool protect_scan, bool demand_accounting = true,
-                                  int verify_tokens = 1, bool defer_heat = false);
+                                  int verify_tokens = 1, bool defer_heat = false,
+                                  size_t hot_stream_cap = kMaxHotStream);
     int drip_from_loader(size_t budget);
 public:
     using Source = std::function<std::array<ExpertPayload, 3>(int layer, int expert)>;
@@ -104,8 +105,16 @@ public:
     std::vector<float> begin_prefill_window(int layer, const std::vector<int> & tail_counts,
                                             const std::vector<int> & total_counts, int cap, bool borrowed,
                                             bool incremental = false);
+    // Align HostTier prefill admission tags with the actual planned lot split so non-borrowed VRAM
+    // targets never reserve phantom primary blocks and borrowed hot lots stay prioritized.
+    void refine_prefill_admit_mask(int layer, const std::vector<int> & tail_counts,
+                                   const std::vector<int> & total_counts, const std::vector<float> & proj,
+                                   const std::vector<uint8_t> & skip_mask, bool borrowed,
+                                   bool incremental = false);
+    static constexpr size_t kMaxHotStream = 24;
     std::vector<int> prepare_prefill_lot(int layer, const std::vector<int> & expert_ids,
-                                         int temporary_slots, bool protect_scan);
+                                         int temporary_slots, bool protect_scan,
+                                         size_t hot_stream_cap = kMaxHotStream);
     std::vector<int> prepare(int layer, const std::vector<int> & expert_ids, int temporary_slots = 0);
     // Multi-token speculative verify prepare: scales ARC-Heat adaptation by 1/n_tokens so speculative
     // misses do not collapse long-term heat or evict hot VRAM residents. When `defer_heat` is true,
@@ -185,6 +194,8 @@ public:
     void set_host_tier(HostExpertTier * tier, bool prefetch = true, bool copy_back = true,
                        bool scan_bypass = false, bool decode_exclusive = false);
     HostExpertTier * host_tier() const;
+    bool scan_bypass() const;
+    bool decode_exclusive() const;
     // copies on another stream read tier blocks up to `done`: the tier reuses a block only after it (prefill staging)
     void tier_after(cudaEvent_t done);
     // `other` reads tier blocks next: it waits for the miss stream's copies so far (an evicted expert's device-to-host copy)

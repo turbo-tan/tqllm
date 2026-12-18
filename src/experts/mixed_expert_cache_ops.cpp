@@ -317,99 +317,135 @@ void MixedExpertCache::set_tiled_experts(bool enabled) { state_->tiled_experts =
 void MixedExpertCache::set_adaptive_heat(bool enabled) {
     auto & s = *state_; if (enabled && s.policy.layers != s.layers) s.policy.init(s.layers, s.experts); s.adaptive_heat = enabled;
 }
+void MixedExpertCache::State::populate_prefill_admit_mask(int layer, const std::vector<int> & tc,
+                                                          const std::vector<int> & tot,
+                                                          const std::vector<float> & proj,
+                                                          int cap, bool borrowed, bool incremental,
+                                                          const std::vector<uint8_t> * skip_mask) {
+    auto & s = *this;
+    if (!s.tier || !s.tier->frequency_admission() || !s.tier->has_layer(layer)) return;
+    if (int(s.prefill_admit_mask.size()) != s.layers) {
+        s.prefill_admit_mask.assign(size_t(s.layers), {});
+        s.prefill_admit_rem.assign(size_t(s.layers), 0);
+    }
+    auto & mask = s.prefill_admit_mask[size_t(layer)];
+    mask.assign(size_t(s.experts), 0);
+    const size_t n_exp = std::min<size_t>(size_t(s.experts), tot.size());
+    const int share = s.tier->layer_blocks_share(layer);
+    const bool use_proj = proj.size() == size_t(s.experts);
+    std::vector<int> cands;
+    cands.reserve(n_exp);
+    for (size_t e = 0; e < n_exp; ++e) {
+        if (tot[e] > 0) cands.push_back(int(e));
+    }
+    // Match ds41_plan_prefill_lots priority order exactly: projected score desc, tail desc, total desc, ID asc.
+    std::sort(cands.begin(), cands.end(), [&](int a, int b) {
+        if (use_proj && proj[size_t(a)] != proj[size_t(b)]) return proj[size_t(a)] > proj[size_t(b)];
+        const int ta = size_t(a) < tc.size() ? tc[size_t(a)] : 0;
+        const int tb = size_t(b) < tc.size() ? tc[size_t(b)] : 0;
+        if (ta != tb) return ta > tb;
+        if (tot[size_t(a)] != tot[size_t(b)]) return tot[size_t(a)] > tot[size_t(b)];
+        return a < b;
+    });
+    // Tag every active expert with non-zero mask (`kAdmitProtected` by default, overridden to
+    // `kAdmitFree`/`kAdmitHotEvict`/`kAdmitOverflow` for admission candidates) so same-layer prefill
+    // admission NEVER self-evicts an expert that is still needed by a later lot in this prefill window.
+    for (int e : cands) mask[size_t(e)] = HostExpertTier::kAdmitProtected;
+    auto is_vram_resident = [&](int e) {
+        const auto it = s.banks.find(layer);
+        if (it == s.banks.end()) return false;
+        const auto & ids = it->second->ids;
+        return std::find(ids.begin(), ids.end(), e) != ids.end();
+    };
+    auto skip_vram = [&](int e) {
+        if (skip_mask && size_t(e) < skip_mask->size() && (*skip_mask)[size_t(e)] != 0u) return true;
+        return !borrowed && !skip_mask && is_vram_resident(e);
+    };
+    if (!incremental) {
+        const size_t vram_skip = (skip_mask || borrowed || cap <= 0) ? 0u : size_t(cap);
+        const int max_ev = std::clamp(share / 4, 8, 48);
+        s.prefill_admit_rem[size_t(layer)] = max_ev;
+        int marked_ev = 0;
+        int marked_primary = 0;
+        for (size_t i = vram_skip; i < cands.size(); ++i) {
+            const int e = cands[i];
+            if (skip_vram(e)) continue;
+            const bool in_tier = s.tier->peek(layer, e) >= 0;
+            if (marked_primary < share) {
+                ++marked_primary;  // already-held non-VRAM experts count toward this layer's primary quota
+                if (in_tier) continue;
+                const int c_tail = size_t(e) < tc.size() ? tc[size_t(e)] : 0;
+                const int c_tot = tot[size_t(e)];
+                if ((c_tot >= 4 || c_tail >= 1) && marked_ev < max_ev * 2) {
+                    mask[size_t(e)] = HostExpertTier::kAdmitHotEvict;
+                    ++marked_ev;
+                } else {
+                    mask[size_t(e)] = HostExpertTier::kAdmitFree;
+                }
+            } else if (!in_tier) {
+                mask[size_t(e)] = HostExpertTier::kAdmitOverflow;
+            }
+        }
+    } else {
+        const int max_ev = std::clamp(share / 8, 8, 24);
+        s.prefill_admit_rem[size_t(layer)] = max_ev;
+        int marked_ev = 0;
+        int marked_free = 0;
+        for (int e : cands) {
+            if (skip_vram(e) || is_vram_resident(e)) continue;
+            if (s.tier->peek(layer, e) >= 0) {
+                if (marked_free < share) ++marked_free;
+                continue;
+            }
+            const int c_tail = size_t(e) < tc.size() ? tc[size_t(e)] : 0;
+            const int c_tot = tot[size_t(e)];
+            if ((c_tail >= 2 || c_tot >= 4) && marked_ev < max_ev * 2) {
+                mask[size_t(e)] = HostExpertTier::kAdmitHotEvict;
+                ++marked_ev;
+            } else if (marked_free < share) {
+                mask[size_t(e)] = HostExpertTier::kAdmitFree;
+                ++marked_free;
+            } else {
+                mask[size_t(e)] = HostExpertTier::kAdmitOverflow;
+            }
+        }
+    }
+}
+
 std::vector<float> MixedExpertCache::begin_prefill_window(int layer, const std::vector<int> & tc, const std::vector<int> & tot, int cap, bool borrowed, bool incremental) {
+    std::vector<float> proj = (state_->adaptive_heat && !host_coherent())
+        ? state_->policy.begin_prefill_window(layer, tc, tot, cap, borrowed, incremental)
+        : std::vector<float>{};
     if (layer >= 0 && layer < state_->layers) {
         // Advance per-layer decay clock once per prefill window (matching 1 forward pass, not N lots).
         ++state_->layer_uses[size_t(layer)];
         if (state_->tier && state_->tier->frequency_admission() && state_->tier->has_layer(layer)) {
-            if (int(state_->prefill_admit_mask.size()) != state_->layers) {
-                state_->prefill_admit_mask.assign(size_t(state_->layers), {});
-                state_->prefill_admit_rem.assign(size_t(state_->layers), 0);
-            }
-            auto & mask = state_->prefill_admit_mask[size_t(layer)];
-            mask.assign(size_t(state_->experts), 0);
             const size_t n_exp = std::min<size_t>(size_t(state_->experts), tot.size());
-            const int share = state_->tier->layer_blocks_share(layer);
-            std::vector<std::pair<double, int>> cands;
-            cands.reserve(n_exp);
             for (size_t e = 0; e < n_exp; ++e) {
                 const int c_tot = tot[e];
                 if (c_tot <= 0) continue;
                 const int c_tail = e < tc.size() ? tc[e] : 0;
+                uint16_t w = 0;
                 if (!incremental) {
-                    uint16_t w = 0;
                     if (c_tot >= 4) w = uint16_t(std::min(4, c_tot / 4));
                     if (c_tail >= 1 && w < 2) w = uint16_t(w + 1);
-                    if (w > 0) state_->tier->credit(layer, int(e), w);
                 } else {
-                    uint16_t w = 0;
                     if (c_tail >= 2) w = uint16_t(std::min(4, 1 + c_tail / 2));
                     else if (c_tot >= 4) w = uint16_t(std::min(4, std::min(3, c_tot / 4) + (c_tail >= 1 ? 1 : 0)));
-                    if (w > 0) state_->tier->credit(layer, int(e), w);
                 }
-                const double sc = double(c_tail) * 4.0 + double(c_tot) + double(e) * 1e-6;
-                cands.push_back({sc, int(e)});
+                if (w > 0) state_->tier->credit(layer, int(e), w);
             }
-            std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) {
-                if (a.first != b.first) return a.first > b.first;
-                return a.second < b.second;
-            });
-            // Tag every active expert with non-zero mask (`3` = active/protected by default, overridden to
-            // `1` or `2` for admission candidates) so same-layer prefill admission NEVER self-evicts an
-            // expert that is still needed by a later lot in this same prefill window.
-            for (const auto & [sc, e] : cands) {
-                (void) sc;
-                mask[size_t(e)] = 3;
-            }
-            if (!incremental) {
-                // Cold prefill: top `cap` experts land in VRAM (`hot_misses`), so reserve HostTier's fair
-                // per-layer share for the NEXT `share` hottest non-VRAM experts (disjoint L1/L2 coverage).
-                // On cold startup free blocks absorb all `share` slots; on subsequent cold prompts (topic
-                // switch / repeat), allow the hottest non-VRAM experts to refresh inactive same-layer
-                // colder blocks up to a bounded per-layer budget (zero cross-layer or intra-layer theft).
-                const size_t vram_skip = (borrowed || cap <= 0) ? 0u : size_t(cap);
-                const int max_ev = std::clamp(share / 4, 8, 48);
-                state_->prefill_admit_rem[size_t(layer)] = max_ev;
-                int taken = 0;
-                int marked_ev = 0;
-                for (size_t i = vram_skip; i < cands.size() && taken < share; ++i) {
-                    const int e = cands[i].second;
-                    if (state_->tier->peek(layer, e) >= 0) { ++taken; continue; }
-                    const int c_tail = size_t(e) < tc.size() ? tc[size_t(e)] : 0;
-                    const int c_tot = tot[size_t(e)];
-                    if ((c_tot >= 4 || c_tail >= 1) && marked_ev < max_ev * 2) {
-                        mask[size_t(e)] = 2;
-                        ++marked_ev;
-                    } else {
-                        mask[size_t(e)] = 1;
-                    }
-                    ++taken;
-                }
-            } else {
-                // Incremental warm prefill: hot tool/context experts (`c_tail >= 2 || c_tot >= 4`) may
-                // reclaim free/released blocks or replace inactive same-layer cold/strictly-colder blocks
-                // within a bounded share-scaled budget (zero cross-layer or intra-layer prefill misses).
-                const int max_ev = std::clamp(share / 8, 8, 24);
-                state_->prefill_admit_rem[size_t(layer)] = max_ev;
-                int marked_ev = 0;
-                int marked_free = 0;
-                for (const auto & [sc, e] : cands) {
-                    (void) sc;
-                    if (resident(layer, e) || state_->tier->peek(layer, e) >= 0) continue;
-                    const int c_tail = size_t(e) < tc.size() ? tc[size_t(e)] : 0;
-                    const int c_tot = tot[size_t(e)];
-                    if ((c_tail >= 2 || c_tot >= 4) && marked_ev < max_ev * 2) {
-                        mask[size_t(e)] = 2;
-                        ++marked_ev;
-                    } else if (marked_free < share) {
-                        mask[size_t(e)] = 1;
-                        ++marked_free;
-                    }
-                }
-            }
+            state_->populate_prefill_admit_mask(layer, tc, tot, proj, cap, borrowed, incremental, nullptr);
         }
     }
-    return (state_->adaptive_heat && !host_coherent()) ? state_->policy.begin_prefill_window(layer, tc, tot, cap, borrowed, incremental) : std::vector<float>{};
+    return proj;
+}
+void MixedExpertCache::refine_prefill_admit_mask(int layer, const std::vector<int> & tc, const std::vector<int> & tot,
+                                                 const std::vector<float> & proj,
+                                                 const std::vector<uint8_t> & skip_mask,
+                                                 bool borrowed, bool incremental) {
+    if (layer < 0 || layer >= state_->layers) return;
+    state_->populate_prefill_admit_mask(layer, tc, tot, proj, /*cap=*/0, borrowed, incremental, &skip_mask);
 }
 void MixedExpertCache::set_staged_misses(bool enabled) {
     auto & s = *state_; checked(cudaStreamSynchronize(s.stream));
@@ -459,6 +495,8 @@ void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool 
     checked(err);
 }
 HostExpertTier * MixedExpertCache::host_tier() const { return state_->tier; }
+bool MixedExpertCache::scan_bypass() const { return state_->tier != nullptr && state_->tier_scan_bypass; }
+bool MixedExpertCache::decode_exclusive() const { return state_->tier != nullptr && state_->tier_decode_exclusive; }
 void MixedExpertCache::tier_before(cudaStream_t other) {
     auto & s = *state_; if (!s.tier) return;
     if (!s.order_ev) checked(cudaEventCreateWithFlags(&s.order_ev, cudaEventDisableTiming));
@@ -736,8 +774,11 @@ void MixedExpertCache::release_bank(int layer) {
     auto & s = *state_; const auto it = s.banks.find(layer); if (it == s.banks.end()) return;
     s.wait_misses_impl();
     s.drip_quiesce();
-    if (s.tier_copies_back()) s.demote_bank(layer, *it->second);
-    else checked(cudaDeviceSynchronize());  // no kernel or copy may still use the bank
+    if (s.tier_copies_back() && !it->second->temporary) s.demote_bank(layer, *it->second);
+    else {
+        s.restore_bank_host_tier(layer, *it->second);
+        checked(cudaDeviceSynchronize());  // no kernel or copy may still use the bank
+    }
     for (int id : it->second->ids) if (id >= 0) ++s.counters.evictions;
     s.refill_queue.erase(layer);
     if (s.active == layer) s.active = -1;
@@ -1124,6 +1165,8 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                     } else if (s.tier->peek(layer, old_id) >= 0) {
                         ++s.counters.demote_skipped;
                     }
+                } else if (s.tier && old_id >= 0 && !bank.temporary) {
+                    s.tier->restore_if_held(layer, old_id);
                 }
                 const size_t off = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
                     grp.h2d_dst.push_back(dev);

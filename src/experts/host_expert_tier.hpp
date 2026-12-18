@@ -77,10 +77,11 @@ inline HostTierEnv parse_host_tier_env(const char * val, const char * err_prefix
 
 struct HostTierPlan {
     size_t chunk_bytes = 0;
-    int elastic_chunks = 0;   // elastic chunks attached/detached dynamically
-    size_t want_bytes = 0;    // elastic_chunks * chunk_bytes
-    size_t reserve_bytes = 0; // host RAM kept available beside pinned chunks
-    size_t vram_overhead = 0; // approximate CUDA host-mapping page-table VRAM
+    int elastic_chunks = 0;    // elastic chunks attached/detached dynamically
+    size_t want_bytes = 0;     // elastic_chunks * chunk_bytes
+    size_t reserve_bytes = 0;  // host RAM kept available beside pinned chunks
+    size_t vram_overhead = 0;  // approximate CUDA host-mapping page-table VRAM
+    size_t host_cap_bytes = 0; // effective host-wide pinned RAM policy cap (0 = none beyond avail - reserve)
 };
 
 // Minimum number of attached elastic chunks required to satisfy both aggregate block count and
@@ -103,13 +104,25 @@ inline int host_tier_min_chunks(size_t min_total_blocks, size_t total_per_chunk,
 
 // Number of additional chunks to attach given current available RAM and the minimum viable total chunks.
 // Returns 0 whenever RAM cannot reach min_viable_chunks, preventing repeated alloc/free thrashing.
+// After `first_fit`, paces drain_idle() recovery to 1 chunk/call on multi-GPU (2 on single-GPU) when already
+// attached, or one safe per-rank minimum-viable bootstrap batch when recovering from full detach (`attached_now == 0`).
 inline int host_tier_attach_chunks(int attached_now, int max_chunks, int min_viable_chunks,
-                                   uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes) {
+                                   uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes,
+                                   bool first_fit = true, int local_ranks = 1) {
     if (!chunk_bytes || attached_now >= max_chunks || min_viable_chunks > max_chunks) return 0;
-    if (avail_bytes < fit_need + chunk_bytes) return 0;
-    const uint64_t room = (avail_bytes - fit_need) / chunk_bytes;
-    const int add = int(std::min<uint64_t>(room, uint64_t(max_chunks - attached_now)));
-    return (attached_now + add >= min_viable_chunks) ? add : 0;
+    if (avail_bytes <= fit_need || (avail_bytes - fit_need) < chunk_bytes) return 0;
+    uint64_t room = (avail_bytes - fit_need) / chunk_bytes;
+    const int ranks = std::max(1, local_ranks);
+    // On uncoordinated multi-GPU recovery from full detach, require enough RAM for every local rank's
+    // bootstrap batch so concurrent drain_idle() calls cannot split RAM and repeatedly roll back class_ok.
+    if (!first_fit && attached_now == 0 && ranks > 1) room /= uint64_t(ranks);
+    int add = int(std::min<uint64_t>(room, uint64_t(max_chunks - attached_now)));
+    if (attached_now + add < min_viable_chunks) return 0;
+    if (!first_fit) {
+        const int step = attached_now > 0 ? (ranks > 1 ? 1 : 2) : std::max(1, min_viable_chunks);
+        add = std::min(add, step);
+    }
+    return add;
 }
 
 // Shared elastic pinned host expert-tier sizing policy (DeepSeek-V4.1, NemoChonk):
@@ -136,8 +149,11 @@ inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
     if (env.mode == HostTierEnv::Auto && host_total > 0) {
         const size_t cap_pct =
             (model_exceeds_ram || model_experts_bytes > host_total) ? (direct_io_supported ? 88u : 75u) : 60u;
-        usable = std::min(usable, (host_total * cap_pct) / 100u);
+        const size_t cap_bytes = (host_total / 100u) * cap_pct + ((host_total % 100u) * cap_pct) / 100u;
+        plan.host_cap_bytes = cap_bytes;
+        usable = std::min(usable, cap_bytes);
     } else if (env.mode == HostTierEnv::CapGiB) {
+        plan.host_cap_bytes = env.cap_bytes;
         usable = std::min(usable, env.cap_bytes);
     }
     const int loc = std::max(1, local_ranks);
@@ -214,14 +230,26 @@ public:
     };
     static constexpr uint16_t kMaxFreq = 15;
     HostTierIndex(int layers, int experts, int blocks, int class_layers = 0)
-        : layers_(layers), experts_(experts), where_(size_t(layers) * size_t(experts), -1),
-          layer_resident_(size_t(layers), 0), blocks_(size_t(blocks)), free_buf_(size_t(blocks)) {
+        : layers_(layers), class_layers_(class_layers > 0 && class_layers < layers ? class_layers : layers),
+          experts_(experts), where_(size_t(layers) * size_t(experts), -1),
+          layer_resident_(size_t(layers), 0), layer_seen_(size_t(layers), 0u), unseen_layers_(class_layers_),
+          blocks_(size_t(blocks)), free_buf_(size_t(blocks)) {
         if (layers < 1 || experts < 1 || blocks < 0) throw std::invalid_argument("host tier: invalid shape");
-        const int eff_layers = (class_layers > 0 && class_layers < layers) ? class_layers : layers;
-        age_period_ = std::max<uint64_t>(1024, uint64_t(eff_layers) * uint64_t(experts_) * 2u);
+        age_period_ = std::max<uint64_t>(1024, uint64_t(class_layers_) * uint64_t(experts_) * 2u);
         pinned_.reserve(size_t(blocks));
         for (int b = 0; b < blocks; ++b) free_buf_[size_t(b)] = {b, 0};
         free_size_ = size_t(blocks);
+    }
+    void mark_layer_seen(int layer) {
+        if (active() <= 0) return;
+        if (layer >= 0 && layer < layers_ && !layer_seen_[size_t(layer)]) {
+            layer_seen_[size_t(layer)] = 1u;
+            if (unseen_layers_ > 0) --unseen_layers_;
+        }
+    }
+    int unseen_other_layers(int layer) const {
+        const int self_unseen = (layer >= 0 && layer < layers_ && !layer_seen_[size_t(layer)]) ? 1 : 0;
+        return unseen_layers_ > self_unseen ? (unseen_layers_ - self_unseen) : 0;
     }
     void set_frequency_admission(bool on) {
         freq_mode_ = on;
@@ -474,6 +502,10 @@ public:
             x.off = true; ++off_; gone[size_t(b)] = 1; ++stats_.retired;
         }
         free_remove_if([&](const Freed & f) { return gone[size_t(f.block)] != 0; });
+        if (active() == 0) {
+            std::fill(layer_seen_.begin(), layer_seen_.end(), uint8_t(0));
+            unseen_layers_ = class_layers_;
+        }
     }
     // retired blocks back in use with fresh memory (no copy ever touched it): free at once
     void restore(const std::vector<int> & bs) {
@@ -708,9 +740,11 @@ private:
         if (mru_ >= 0) blocks_[size_t(mru_)].next = b; else lru_ = b;
         mru_ = b;
     }
-    int layers_, experts_;
+    int layers_, class_layers_, experts_;
     std::vector<int> where_;
     std::vector<int> layer_resident_;
+    std::vector<uint8_t> layer_seen_;
+    int unseen_layers_ = 0;
     std::vector<Block> blocks_;
     std::vector<Freed> free_buf_;
     size_t free_head_ = 0, free_size_ = 0;
@@ -902,12 +936,16 @@ public:
         }
         guard.armed = false;
         run(n_jobs, job_fn, undo_fn);
+        c.index.mark_layer_seen(layer);
         std::lock_guard<std::mutex> hold(stat_lock_);
         stats_.loads += jobs.size();
         stats_.load_bytes += uint64_t(jobs.size()) * uint64_t(c.bytes);
         if (track_unique_reads_) {
             for (const auto & j : jobs) note_storage_read_locked(layer, j.first, c.bytes);
         }
+    }
+    void mark_layer_seen(int layer) {
+        if (has_layer(layer)) cls(layer).index.mark_layer_seen(layer);
     }
     // Async CPU-lane fetch: immediately pins & returns pointers for RAM-resident hits so the CPU
     // can execute them in parallel with GPU VRAM hits while ReadPool loads disk misses asynchronously.
@@ -948,6 +986,7 @@ public:
         out.ptrs.assign(ids.size(), nullptr);
         if (ids.empty()) return;
         auto & c = cls(layer);
+        c.index.mark_layer_seen(layer);
         const size_t aligned_blk = (c.bytes + 4095u) & ~size_t(4095u);
         size_t scratch_used = 0;
         std::vector<std::pair<int, size_t>> miss_map;  // (expert_id, index in miss_pos)
@@ -1230,11 +1269,21 @@ public:
         }
         if (error) std::rethrow_exception(error);
     }
+    // Prefill admission mask values passed to `prepare_scan_lot()` (every non-zero value protects active experts
+    // from same-layer self-eviction in `pick_prefill_victim_safe()`):
+    enum PrefillAdmit : uint8_t {
+        kAdmitInactive = 0,
+        kAdmitFree = 1,       // primary non-VRAM expert: free or released blocks only
+        kAdmitHotEvict = 2,   // primary hot non-VRAM expert: free/released or cold same-layer eviction within budget
+        kAdmitProtected = 3,  // active expert protected from eviction (e.g. VRAM-bound)
+        kAdmitOverflow = 4,   // overflow active non-VRAM expert: surplus truly-free blocks only (never steals primaries/released)
+    };
     // Prepare a scan-bypass or hot-stream prefill lot in ONE parallel ReadPool batch:
     // - Existing HostTier hits are touched, pinned, and returned directly.
-    // - Missing experts marked in `admit_mask` (1 = free/released only; 2 = free/released or cold vic_f<=1 eviction
-    //   within `evict_budget`) are admitted without GPU fences, respecting per-layer fair share of free blocks.
-    // - Without an `admit_mask`, `allow_free_without_mask` fills free blocks up to the layer's fair share.
+    // - Missing experts marked in `admit_mask` are admitted without GPU fences, respecting per-layer fair share
+    //   for unseen layers and reserving blocks for outstanding primary admissions (`kAdmitFree`/`kAdmitHotEvict`)
+    //   before allowing `kAdmitOverflow` to claim surplus free blocks.
+    // - Without an `admit_mask`, `allow_free_without_mask` fills free blocks while preserving fair share for unseen layers.
     // - Remaining misses stream into caller-supplied pinned staging via `ensure_staging(n_staged)`.
     // Returns true iff at least one expert was streamed into staging.
     template <class EnsureStaging>
@@ -1261,7 +1310,19 @@ public:
         } guard{&c.index, &jobs, true};
         size_t n_admit = 0, n_staged = 0;
         const int share = c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
+        const int reserved_unseen = c.index.unseen_other_layers(layer) * share;
         const bool masked = admit_mask != nullptr && !admit_mask->empty();
+        // Reserve free blocks for outstanding uncached primary admissions across lots of this layer so colder
+        // overflow experts arriving in earlier lots never starve hotter primary experts arriving in later lots.
+        int primary_rem = 0;
+        if (masked) {
+            const int max_e = std::min<int>(experts_, int(admit_mask->size()));
+            for (int e = 0; e < max_e; ++e) {
+                const uint8_t mv = (*admit_mask)[size_t(e)];
+                if ((mv == kAdmitFree || mv == kAdmitHotEvict) && c.index.peek(layer, e) < 0)
+                    ++primary_rem;
+            }
+        }
         for (size_t i = 0; i < ids.size(); ++i) {
             const int id = ids[i];
             auto jit = std::find_if(jobs.begin(), jobs.end(), [&](const Job & j) { return j.id == id; });
@@ -1276,18 +1337,22 @@ public:
                 continue;
             }
             const uint8_t mval = (masked && id >= 0 && size_t(id) < admit_mask->size()) ? (*admit_mask)[size_t(id)] : 0u;
-            const bool under_share = (c.layer_count <= 1) || (c.index.layer_resident(layer) < share);
+            const int free_now = c.index.active() - c.index.resident();
+            const bool can_take_free = (free_now > reserved_unseen);
             int admitted_b = -1;
             if (masked) {
-                if (mval == 1u || mval == 2u) {
+                const bool is_primary = (mval == kAdmitFree || mval == kAdmitHotEvict);
+                const bool is_overflow = (mval == kAdmitOverflow);
+                if (is_primary && primary_rem > 0) --primary_rem;
+                if (is_primary || (is_overflow && free_now > reserved_unseen + primary_rem)) {
                     bool evicted_live = false;
-                    const bool allow_cold_ev = (mval == 2u) && (evict_budget > 0);
+                    const bool allow_cold_ev = (mval == kAdmitHotEvict) && (evict_budget > 0);
                     admitted_b = c.index.try_take_prefill_admit(
-                        layer, id, /*allow_free=*/under_share, /*allow_released=*/true,
+                        layer, id, /*allow_free=*/can_take_free, /*allow_released=*/is_primary,
                         allow_cold_ev, evicted_live, admit_mask);
                     if (admitted_b >= 0 && evicted_live && evict_budget > 0) --evict_budget;
                 }
-            } else if (allow_free_without_mask && under_share) {
+            } else if (allow_free_without_mask && can_take_free) {
                 bool evicted_live = false;
                 admitted_b = c.index.try_take_prefill_admit(
                     layer, id, /*allow_free=*/true, /*allow_released=*/false,
@@ -1341,6 +1406,7 @@ public:
         } else {
             guard.armed = false;
         }
+        c.index.mark_layer_seen(layer);
         return n_staged > 0;
     }
     // reads experts straight into caller memory (a prefill stream ring), the tier unchanged
@@ -1388,6 +1454,13 @@ public:
         if (b >= 0) c.index.drop(b);
     }
     void release(int layer, int expert) { cls(layer).index.release(layer, expert); }
+    // If an evicted VRAM expert is still held in HostTier (e.g. marked released during an inclusive-decode
+    // hot prefill), clear its released marker and restore it to MRU with zero D2H copy.
+    void restore_if_held(int layer, int expert) {
+        if (!has_layer(layer)) return;
+        auto & c = cls(layer);
+        if (const int b = c.index.peek(layer, expert); b >= 0) c.index.restore_mru(b);
+    }
     void unpin_all() { for (auto & c : classes_) c->index.unpin_all(); }
     // Pin RAM-resident experts with long-lived external pins (immune to unpin_all() during concurrent GPU lots).
     void pin_ram_hits_ext(int layer, const std::vector<int> & ids,

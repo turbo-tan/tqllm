@@ -318,6 +318,10 @@ inline uint64_t ds41_split_elastic_slots(uint64_t total_free_budget, uint64_t no
     return std::max(lo, (est * 88u) / 100u);
 }
 
+inline uint64_t ds41_pct_of(uint64_t x, uint64_t pct) {
+    return (x / 100u) * pct + ((x % 100u) * pct) / 100u;
+}
+
 // Whether combined VRAM banks + pinned host tier cover less than 85% of this rank's routed experts.
 // When true, OS page cache must be dropped after direct reads (preventing double-caching / swap)
 // and multi-GPU layer-major prefill unlocks 8192-token 1-pass windows to avoid reading cold experts twice.
@@ -343,8 +347,19 @@ inline bool ds41_host_tier_partial_ram(size_t tier_bytes, size_t rank_experts_by
     const size_t covered = vram_bank_bytes <= rank_experts_bytes - tier_bytes
                                ? (tier_bytes + vram_bank_bytes)
                                : rank_experts_bytes;
-    const size_t thresh = (rank_experts_bytes / 100u) * 85u + ((rank_experts_bytes % 100u) * 85u) / 100u;
-    return covered < thresh;
+    return covered < ds41_pct_of(rank_experts_bytes, 85u);
+}
+
+// Whether HostTier alone covers less than 95% of this rank's routed experts and therefore needs
+// frequency-gated admission and scan-resistant prefill streaming (keeping L1/L2 disjoint across prefill
+// while non-partial ranks keep decode residency inclusive with zero decode D2H demotes).
+// Keeping these guards on even when VRAM + HostTier >= 85% prevents VRAM duplicates and prefill scans
+// from collapsing unique L1+L2 coverage down to L2 alone and wiping warm decode experts across turns.
+inline bool ds41_host_tier_needs_scan_guard(size_t tier_bytes, size_t rank_experts_bytes) {
+    if (!tier_bytes || !rank_experts_bytes) return false;
+    // Overflow-safe ceil(95%): rank - floor(rank / 20), so 18/19 (94.74%) stays guarded while 19/20 (95.0%) clears.
+    const size_t thresh95 = rank_experts_bytes - (rank_experts_bytes / 20u);
+    return tier_bytes < thresh95;
 }
 
 // Whether a pinned host expert tier should copy evicted VRAM experts back to host RAM (exclusive L2):
@@ -358,8 +373,7 @@ inline bool ds41_host_tier_partial_ram(size_t tier_bytes, size_t rank_experts_by
 inline bool ds41_host_tier_needs_copy_back(size_t tier_bytes, size_t rank_experts_bytes,
                                            size_t vram_bank_bytes = 0) {
     if (!ds41_host_tier_partial_ram(tier_bytes, rank_experts_bytes, vram_bank_bytes)) return false;
-    const size_t thresh40 = (rank_experts_bytes / 100u) * 40u + ((rank_experts_bytes % 100u) * 40u) / 100u;
-    return tier_bytes < thresh40;
+    return tier_bytes < ds41_pct_of(rank_experts_bytes, 40u);
 }
 
 // Whether HostTier alone holds < 85% of this rank's routed experts while VRAM banks + HostTier combined
@@ -370,6 +384,34 @@ inline bool ds41_host_tier_disjoint_copy_back(size_t tier_bytes, size_t rank_exp
     if (!tier_bytes || !rank_experts_bytes || !vram_bank_bytes || tier_bytes >= rank_experts_bytes) return false;
     return ds41_host_tier_partial_ram(tier_bytes, rank_experts_bytes, 0) &&
            !ds41_host_tier_partial_ram(tier_bytes, rank_experts_bytes, vram_bank_bytes);
+}
+
+// Effective HostTier residency and scan-guard policy for one rank, composed in one place so callers and tests
+// never diverge on the disjoint copy-back vs inclusive scan-guard boundary.
+struct Ds41HostTierMode {
+    bool disjoint_cb = false;
+    bool copy_back = false;
+    bool true_partial_ram = false;
+    bool partial_ram = false;
+    bool scan_guard = false;
+    bool decode_exclusive = false;
+};
+
+inline Ds41HostTierMode ds41_host_tier_mode(size_t attached_bytes, size_t rank_experts_bytes,
+                                            size_t vram_bank_bytes) {
+    Ds41HostTierMode m{};
+    m.disjoint_cb = ds41_host_tier_disjoint_copy_back(attached_bytes, rank_experts_bytes, vram_bank_bytes);
+    m.copy_back = m.disjoint_cb || ds41_host_tier_needs_copy_back(attached_bytes, rank_experts_bytes, vram_bank_bytes);
+    m.true_partial_ram = ds41_host_tier_partial_ram(attached_bytes, rank_experts_bytes,
+                                                    m.copy_back ? vram_bank_bytes : 0u);
+    m.partial_ram = m.disjoint_cb || m.true_partial_ram;
+    // When VRAM + HostTier combined cover the rank via disjoint copy-back (`disjoint_cb && !true_partial_ram`),
+    // keep frequency admission and scan_bypass OFF so cold prefill experts populate HostTier on pass 1 (~0 disk reads later).
+    // Otherwise enable scan_guard whenever HostTier alone covers < 95% (preventing VRAM duplicates and scans from
+    // collapsing unique L1+L2 coverage while non-partial ranks keep decode residency inclusive with zero D2H demotes).
+    m.scan_guard = m.true_partial_ram || (!m.disjoint_cb && ds41_host_tier_needs_scan_guard(attached_bytes, rank_experts_bytes));
+    m.decode_exclusive = m.true_partial_ram && !m.copy_back;
+    return m;
 }
 
 // Compute multi-GPU HostTier split weights proportional to each rank's non-VRAM expert deficit
@@ -683,23 +725,150 @@ inline int ds41_host_tier_min_chunks(size_t min_total_blocks, size_t total_per_c
 }
 
 // Extra host-RAM margin kept above `reserve_bytes` when attaching elastic HostTier chunks:
-// - On `first_fit`, accounts for per-rank lazy allocations that happen on the first request
-//   (double-buffered pinned staging, host_rows, CUDA graphs/contexts, and lazy Engram cache pages)
-//   so normal post-startup growth does not dip below `reserve_bytes` and trigger mid-session detaches.
+// - On `first_fit`, accounts for per-rank lazy allocations (double-buffered pinned staging, host_rows,
+//   CUDA graphs/contexts, and lazy Engram cache pages) so normal post-startup growth stays above `reserve_bytes`.
 // - After `first_fit`, enforces wider multi-rank re-attach hysteresis to avoid attach/detach bounce.
 inline uint64_t ds41_host_tier_fit_margin(uint64_t chunk_bytes, uint64_t local_ranks,
                                           uint64_t lazy_host_bytes, bool first_fit) {
     const uint64_t ranks = std::max<uint64_t>(1u, local_ranks);
-    if (first_fit) {
-        const uint64_t base = (1u + ranks) * chunk_bytes;
-        return base + lazy_host_bytes;
-    }
+    if (first_fit) return (1u + ranks) * chunk_bytes + lazy_host_bytes;
     return 2u * ranks * chunk_bytes;
 }
 
+// Host RAM kept unpinned during startup attachment (reserve + first-fit margin + one-chunk loop guard).
+inline uint64_t ds41_host_tier_startup_keep(uint64_t reserve_bytes, uint64_t chunk_bytes,
+                                            uint64_t local_ranks, uint64_t lazy_host_bytes = 0) {
+    return reserve_bytes + ds41_host_tier_fit_margin(chunk_bytes, local_ranks, lazy_host_bytes, /*first_fit=*/true) +
+           chunk_bytes;
+}
+
+// Fixed-width wire record gathered across local multi-GPU ranks right before Pass-2 HostTier attachment.
+struct Ds41HostTierBudget {
+    int32_t planned_chunks = 0;
+    int32_t min_viable_chunks = 0;
+    uint64_t avail_bytes = 0;
+    uint64_t reserve_bytes = 0;
+    uint64_t lazy_host_bytes = 0;
+    uint64_t chunk_bytes = 0;
+    uint64_t host_cap_bytes = 0;
+};
+static_assert(sizeof(Ds41HostTierBudget) == 48, "Ds41HostTierBudget must remain fixed-width POD for ctl_all_gather");
+
+// Coordinate fair per-rank startup chunk caps on single-node multi-GPU via exact integer water-filling:
+// - Excludes structurally non-viable plans (planned < min_viable or min_viable > total_attachable) up front.
+// - If total minimums exceed `total_attachable`, disables smallest-planned positive-min ranks until remaining fit.
+// - Locks ranks whose proportional share falls below their minimum at `min_viable` and redistributes the rest
+//   proportionally with exact integer largest-remainder rounding, preserving `caps[i] <= planned[i]`.
+inline std::vector<int> ds41_host_tier_fair_startup_caps(const std::vector<int> &planned,
+                                                         const std::vector<int> &min_viable,
+                                                         int total_attachable) {
+    const size_t n = planned.size();
+    std::vector<int> caps(n, 0);
+    if (!n || total_attachable <= 0) return caps;
+    std::vector<int> p(n, 0), mv(n, 0);
+    int64_t sum_mv = 0, sum_p = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int pi = std::max(0, planned[i]);
+        const int mvi = (i < min_viable.size()) ? std::max(0, min_viable[i]) : 0;
+        if (pi > 0 && pi >= mvi && mvi <= total_attachable) {
+            p[i] = pi;
+            mv[i] = mvi;
+            sum_mv += mvi;
+            sum_p += pi;
+        }
+    }
+    while (sum_mv > int64_t(total_attachable)) {
+        size_t drop = n;
+        for (size_t i = 0; i < n; ++i) {
+            if (p[i] <= 0 || mv[i] <= 0) continue;
+            if (drop == n || p[i] < p[drop] || (p[i] == p[drop] && i > drop)) drop = i;
+        }
+        if (drop == n) return caps;
+        sum_mv -= mv[drop];
+        sum_p -= p[drop];
+        p[drop] = 0;
+    }
+    if (sum_p <= int64_t(total_attachable)) return p;
+    int64_t rem_b = total_attachable;
+    for (;;) {
+        bool locked_any = false;
+        for (size_t i = 0; i < n; ++i) {
+            if (p[i] <= 0) continue;
+            if ((int64_t(p[i]) * rem_b) / sum_p < int64_t(mv[i])) {
+                caps[i] = mv[i];
+                rem_b -= mv[i];
+                sum_p -= p[i];
+                p[i] = 0;
+                locked_any = true;
+            }
+        }
+        if (!locked_any || sum_p <= 0 || rem_b <= 0) break;
+    }
+    if (sum_p <= 0 || rem_b <= 0) return caps;
+    std::vector<std::pair<int64_t, size_t>> rems;
+    rems.reserve(n);
+    int64_t left = rem_b;
+    for (size_t i = 0; i < n; ++i) {
+        if (p[i] <= 0) continue;
+        const int64_t num = int64_t(p[i]) * rem_b;
+        const int q = int(num / sum_p);
+        caps[i] = q;
+        left -= q;
+        rems.push_back({num % sum_p, i});
+    }
+    std::sort(rems.begin(), rems.end(), [](const auto &a, const auto &b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second < b.second;
+    });
+    for (const auto &[r, idx] : rems) {
+        (void) r;
+        if (left <= 0) break;
+        ++caps[idx];
+        --left;
+    }
+    return caps;
+}
+
+// Compute coordinated per-rank Pass-2 startup caps from gathered local-rank budgets and post-load host RAM.
+inline std::vector<int> ds41_host_tier_startup_caps(const std::vector<Ds41HostTierBudget> &ranks) {
+    const size_t n = ranks.size();
+    std::vector<int> planned(n, 0), min_viable(n, 0);
+    uint64_t avail_host = n ? ranks[0].avail_bytes : 0u;
+    uint64_t max_reserve = 0, sum_lazy = 0, chunk_b = 0, min_host_cap = 0;
+    for (size_t i = 0; i < n; ++i) {
+        planned[i] = int(ranks[i].planned_chunks);
+        min_viable[i] = int(ranks[i].min_viable_chunks);
+        avail_host = std::min(avail_host, ranks[i].avail_bytes);
+        max_reserve = std::max(max_reserve, ranks[i].reserve_bytes);
+        sum_lazy += ranks[i].lazy_host_bytes;
+        chunk_b = std::max(chunk_b, ranks[i].chunk_bytes);
+        if (ranks[i].host_cap_bytes > 0)
+            min_host_cap = min_host_cap ? std::min(min_host_cap, ranks[i].host_cap_bytes) : ranks[i].host_cap_bytes;
+    }
+    if (!chunk_b) return std::vector<int>(n, -1);
+    const uint64_t keep = ds41_host_tier_startup_keep(max_reserve, chunk_b, uint64_t(n), sum_lazy);
+    // Reserve ~1% post-load slack for kernel pinned-memory page tables during cudaMallocHost,
+    // and never exceed the configured host-wide pinned RAM policy cap (e.g. TQLLM_HOST_TIER=<GiB>).
+    uint64_t attachable_b = avail_host > keep ? ds41_pct_of(avail_host - keep, 99u) : 0u;
+    if (min_host_cap > 0) attachable_b = std::min(attachable_b, min_host_cap);
+    const int total_attachable = int(std::min<uint64_t>(attachable_b / chunk_b, uint64_t(std::numeric_limits<int>::max())));
+    return ds41_host_tier_fair_startup_caps(planned, min_viable, total_attachable);
+}
+
 inline int ds41_host_tier_attach_chunks(int attached_now, int max_chunks, int min_viable_chunks,
-                                        uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes) {
-    return host_tier_attach_chunks(attached_now, max_chunks, min_viable_chunks, avail_bytes, fit_need, chunk_bytes);
+                                        uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes,
+                                        bool first_fit = true, int local_ranks = 1) {
+    return host_tier_attach_chunks(attached_now, max_chunks, min_viable_chunks, avail_bytes, fit_need, chunk_bytes,
+                                   first_fit, local_ranks);
+}
+
+// Wave slot limit for short non-layer-major prefills: caps wave size to `max_hot_stream` (at least `n_experts_used`)
+// under exclusive scan-guard mode so misses stream cleanly through staging instead of falling back to ensure().
+inline int ds41_short_prefill_wave_slots(int bank_slots, int tier_cap, int n_experts_used,
+                                         bool exclusive_scan_guard, int max_hot_stream = 24) {
+    int wave = tier_cap > 0 ? std::min(bank_slots, tier_cap) : bank_slots;
+    if (exclusive_scan_guard) wave = std::min(wave, std::max(n_experts_used, max_hot_stream));
+    return wave;
 }
 
 using Ds41HostTierPlan = HostTierPlan;
