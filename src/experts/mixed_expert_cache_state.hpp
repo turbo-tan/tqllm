@@ -222,7 +222,7 @@ struct MixedExpertCache::State {
     // set_drip_slot_waits: the drip marks the slots it writes instead of the bank's ready event; a prepare waits for the
     // batch only when it reads one of them, and never picks one as a victim while the batch flies
     bool drip_slots = false; std::vector<std::pair<int, int>> drip_marked;
-    void drip_unmark() {
+    void drip_unmark() noexcept {
         for (const auto & [l, j] : drip_marked) { const auto b = banks.find(l); if (b != banks.end() && size_t(j) < b->second->dripping.size()) b->second->dripping[size_t(j)] = 0; }
         drip_marked.clear();
     }
@@ -238,6 +238,18 @@ struct MixedExpertCache::State {
     }
     // paths that rebuild or rewrite banks without prepare()'s wait on a bank's ready event wait for the drip first
     void drip_quiesce() { if (drip_flying) { checked(cudaStreamSynchronize(drip)); drip_flying = false; } drip_unmark(); }
+    cudaError_t unbind_miss_stream() noexcept {
+        cudaError_t err = cudaSuccess;
+        auto record = [&](cudaError_t e) { if (err == cudaSuccess && e != cudaSuccess) err = e; };
+        if (drip_flying && drip) record(cudaStreamSynchronize(drip));
+        drip_flying = false;
+        drip_unmark();
+        if (own_miss) record(cudaStreamSynchronize(own_miss));
+        record(raw_repack.sync_split());
+        miss_stream = nullptr;
+        bound = nullptr;
+        return err;
+    }
     // experts read from the GGUF on demand: the host RAM tier is the prepacked source (host_expert_tier.hpp). Its blocks
     // are reused once the copy stream has passed the epoch that last read/wrote them (tier_evs), or after a fence.
     struct TierEpochEv { uint64_t mark; cudaEvent_t ev; };
