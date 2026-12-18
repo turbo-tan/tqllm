@@ -500,7 +500,8 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         pf_session.start = Clock::now();
         if (pf_session.layer_major) {
             pf_session.super_cap = prepare_super_prefill(int(fresh), pf_session.win_cap, pf_session.cand_stride,
-                                                         pf_session.borrow, /*keep_dspark_last_win=*/true);
+                                                         pf_session.borrow, /*keep_dspark_last_win=*/true,
+                                                         int(ids.size()));
         } else {
             const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
             fit_host_tier_for_request(size_t(pf_session.win_cap) * size_t(std::max(cfg.hidden, engram_w)) *

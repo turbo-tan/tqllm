@@ -102,7 +102,7 @@ private:
 }  // namespace
 
 int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds41PrefillBorrow &borrow,
-                                    bool keep_dspark_last_win) {
+                                    bool keep_dspark_last_win, int max_end_pos) {
     super_pf_work.reset();
     const int engram_w = engram.is_open() ? cfg.engram_cols * cfg.engram_head_dim : 0;
     const size_t base_scratch = size_t(win_cap) * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2;
@@ -300,9 +300,26 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     const bool fit_pipe_dev =
         pipe_dev_ask > 0 && avail_extra_vram >= plan.dev_bytes + pipe_dev_ask + kDs41AllocSlack;
 
+    int max_ckv_rows = 0;
+    if (plan.super_cap > win_cap && compact_ckv && cfg.head_dim == 512) {
+        const int end_pos = max_end_pos > 0 ? max_end_pos : total;
+        for (int l = lo; l < hi; ++l) {
+            if (cfg.kv_src_of[size_t(l)] >= 0 && cfg.compress_ratios[size_t(l)] > 0) {
+                const int rows = std::min<int>(max_compressed, end_pos / cfg.compress_ratios[size_t(l)]);
+                max_ckv_rows = std::max(max_ckv_rows, rows);
+            }
+        }
+    }
+    const size_t ckv_f16_bytes =
+        max_ckv_rows > 0 ? align256(size_t(max_ckv_rows) * size_t(cfg.head_dim) * sizeof(__half)) : 0u;
+    const size_t head_avail = plan_h_in_vram ? avail_h_vram : avail_extra_vram;
+    const size_t base_super_dev = plan.dev_bytes + (fit_pipe_dev ? pipe_dev_ask : 0u);
+    const bool fit_ckv_f16 =
+        ckv_f16_bytes > 0 && head_avail >= base_super_dev + ckv_f16_bytes + kDs41AllocSlack;
+
     fit_host_tier_for_request(base_scratch + (plan.super_cap > win_cap ? (local_ranks * plan.host_bytes) : 0));
     borrow = acquire_prefill_work(
-        win_cap, cand_stride, plan.super_cap > win_cap ? (plan.dev_bytes + (fit_pipe_dev ? pipe_dev_ask : 0u)) : 0u);
+        win_cap, cand_stride, plan.super_cap > win_cap ? (base_super_dev + (fit_ckv_f16 ? ckv_f16_bytes : 0u)) : 0u);
     (void)ensure_prefill_work(win_cap, cand_stride);
 
     if (plan.super_cap > win_cap) {
@@ -519,14 +536,24 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             for (int32_t v : all_ok)
                 if (!v) alloc_ok = false;
         }
+        if (alloc_ok && fit_ckv_f16) {
+            if (try_dev(sp->ckv_f16, size_t(max_ckv_rows) * size_t(cfg.head_dim))) {
+                sp->ckv_f16_cap_rows = max_ckv_rows;
+            } else {
+                sp->ckv_f16 = nullptr;
+                sp->ckv_f16_cap_rows = 0;
+            }
+        }
         if (alloc_ok) {
             if (prof.on || (std::getenv("TQLLM_DEBUG") && std::getenv("TQLLM_DEBUG")[0] != '\0')) {
+                const double ckv_f16_mb = double(size_t(sp->ckv_f16_cap_rows) * size_t(cfg.head_dim) * sizeof(__half)) /
+                                          (1024.0 * 1024.0);
                 std::fprintf(stderr,
                              "deepseek41: super_prefill super_cap=%d win_cap=%d h_bf16=%d h_in_vram=%d topk_in_vram=%d "
-                             "pipe_ready=%d row_async=%d use_down_b=%d host_mb=%.1f dev_mb=%.1f\n",
+                             "pipe_ready=%d row_async=%d use_down_b=%d ckv_f16_mb=%.1f host_mb=%.1f dev_mb=%.1f\n",
                              sp->super_cap, win_cap, sp->h_bf16 ? 1 : 0, sp->h_in_vram ? 1 : 0,
                              sp->topk_in_vram ? 1 : 0, sp->pipe_ready ? 1 : 0, sp->row_pin_alt ? 1 : 0,
-                             sp->use_down_b ? 1 : 0, double(plan.host_bytes) / (1024.0 * 1024.0),
+                             sp->use_down_b ? 1 : 0, ckv_f16_mb, double(plan.host_bytes) / (1024.0 * 1024.0),
                              double(plan.dev_bytes) / (1024.0 * 1024.0));
             }
             super_pf_work = std::move(sp);
@@ -793,6 +820,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             d2h_worker.start([&, wi_idx] { run_d2h_job(wi_idx); });
         };
 
+        Ds41CkvF16Cache ckv_f16_cache{sp.ckv_f16, sp.ckv_f16_cap_rows, -1, 0};
+
         for (int l = lo; l < hi; ++l) {
             gate.check();
             const auto &w = local[l - lo];
@@ -1055,7 +1084,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         t_wi = Ds41Prof::Clock::now();
                     }
                     run_prefill_attn_sublayer(*this, w, l, local_layer, sub_wpos, nw, sub_attn_chunk, pf,
-                                              prof.on ? &sub_prof : nullptr);
+                                              prof.on ? &sub_prof : nullptr,
+                                              ckv_f16_cache.buf ? &ckv_f16_cache : nullptr);
                     if (prof.on) t_wi = Ds41Prof::Clock::now();
                 }
 

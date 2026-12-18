@@ -88,7 +88,8 @@ struct Ds41PrefillWork {
     cudaStream_t stream = nullptr, miss_stream = nullptr;
     int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0, cand_stride = 0;
     size_t cand_bytes = 0;
-    size_t xh_halfs = 0, batch_slab_halfs = 0, mq_x_halfs = 0, mq_a_halfs = 0;
+    size_t xh_halfs = 0, batch_slab_halfs = 0, dq_slab_halfs = 0, mq_x_halfs = 0, mq_a_halfs = 0;
+    uint8_t *dq_slab = nullptr;
     uint8_t *batch_slab = nullptr;
     std::vector<Ds41Allocation> owned;
     Ds41Allocation groups_alloc[2];
@@ -240,6 +241,8 @@ struct Ds41SuperPrefillWork {
     bool pipe_ready = false;
     int pipe_stripe_toks = 0;
     size_t pipe_slot_bytes = 0;
+    __half *ckv_f16 = nullptr;
+    int ckv_f16_cap_rows = 0;
     std::vector<Ds41Allocation> dev_owned;
     // Large multi-GB super-window activation/metadata buffers stay pageable so long-context prefills
     // never mlock multi-GB slabs on top of HostExpertTier and starve the OS; only pinned_ids + small pipe_pin stay pinned.
@@ -764,7 +767,7 @@ struct Ds41Cuda final : Engine {
     Ds41PrefillWork &ensure_prefill_work(int win_cap, int cand_stride);
     Ds41PrefillBorrow acquire_prefill_work(int win_cap, int cand_stride, size_t extra_dev_bytes = 0);
     int prepare_super_prefill(int total, int win_cap, int cand_stride, Ds41PrefillBorrow &borrow,
-                              bool keep_dspark_last_win);
+                              bool keep_dspark_last_win, int max_end_pos = 0);
     void release_prefill_borrow(Ds41PrefillBorrow &borrow, bool allow_refill);
     void seed_refill(int l, const std::vector<int> &experts);  // load the hottest now, queue the rest (drip_refill)
     void fail_prefill_setup(Ds41PrefillBorrow &borrow);
@@ -807,7 +810,8 @@ struct Ds41Cuda final : Engine {
     void attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                              float *att, float *mid, float *gin, float *gout, float *y_out,
                              const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr,
-                             bool oa_dq_contiguous = false, const int *pos_dev = nullptr);
+                             bool oa_dq_contiguous = false, const int *pos_dev = nullptr,
+                             bool att_is_half_fp8 = false);
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
     void attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h = nullptr,
                    const int *pos_dev = nullptr, int idx_cap = 0);

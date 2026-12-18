@@ -32,8 +32,16 @@ struct Ds41SuperSubProf {
     double routed_moe_ms = 0.0;
 };
 
+struct Ds41CkvF16Cache {
+    __half *buf = nullptr;
+    int cap_rows = 0;
+    int src = -1;
+    int valid_rows = 0;
+};
+
 void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local_layer, int wpos, int n,
-                               int attn_chunk, Ds41PrefillWork &pf, Ds41SuperSubProf *sub_prof = nullptr);
+                               int attn_chunk, Ds41PrefillWork &pf, Ds41SuperSubProf *sub_prof = nullptr,
+                               Ds41CkvF16Cache *ckv_f16 = nullptr);
 void run_prefill_float_moe_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int wpos, int n, Ds41PrefillWork &pf);
 void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int n, int attn_chunk,
                                         Ds41PrefillWork &pf);
