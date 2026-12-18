@@ -27,8 +27,7 @@ struct Vision {
     cudaStream_t stream = nullptr;
 #endif
     struct CachedImage {
-        uint64_t h1 = 0, h2 = 0;  // 128-bit content hash over decoded raw image bytes
-        size_t raw_len = 0;
+        tqllm::ImageBytesDigest raw;  // SHA-256 + length of the decoded raw image bytes (#264)
         int nx = 0, ny = 0;
         uint64_t key = 0;
         uint64_t last_use = 0;
@@ -119,14 +118,7 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
             if (!base64_decode(url, comma + 1, bytes))
                 return "cannot decode image: the data: URI is not valid base64";
 
-            // 128-bit hash (FNV-1a + golden-ratio xorshift mixer) + byte length over decoded image bytes.
-            uint64_t h1 = 14695981039346656037ull;
-            uint64_t h2 = 1099511628211ull ^ uint64_t(bytes.size());
-            for (uint8_t b : bytes) {
-                h1 = (h1 ^ uint64_t(b)) * 1099511628211ull;
-                h2 = (h2 ^ uint64_t(b)) * 0x9e3779b97f4a7c15ull;
-                h2 ^= h2 >> 33;
-            }
+            const tqllm::ImageBytesDigest raw = tqllm::image_bytes_digest(bytes.data(), bytes.size());
             tqllm::VisionEncoder::MakeRoom make_room;
             if (room) {
                 make_room = [&lent](size_t need, size_t extra) {
@@ -155,7 +147,7 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
 
             Vision::CachedImage * hit = nullptr;
             for (auto & c : v->cache) {
-                if (c.raw_len == bytes.size() && c.h1 == h1 && c.h2 == h2) {
+                if (c.raw == raw) {
                     hit = &c;
                     break;
                 }
@@ -218,7 +210,7 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
                             v->cache_bytes -= oldest->host_emb.size() * sizeof(float);
                             v->cache.erase(oldest);
                         }
-                        v->cache.push_back({h1, h2, bytes.size(), nx, ny, key, ++v->cache_tick, std::move(host_emb)});
+                        v->cache.push_back({raw, nx, ny, key, ++v->cache_tick, std::move(host_emb)});
                         v->cache_bytes += emb_bytes;
                     } else {
                         (void)cudaGetLastError();

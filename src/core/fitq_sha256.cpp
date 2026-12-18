@@ -71,7 +71,7 @@ void Sha256::update(std::string_view text) {
     update({reinterpret_cast<const uint8_t *>(text.data()), text.size()});
 }
 
-std::string Sha256::hex() const {
+std::array<uint8_t, 32> Sha256::digest() const {
     Sha256 final = *this;
     uint8_t padding[128] = {0x80};
     const size_t used = bytes_ % 64;
@@ -79,11 +79,20 @@ std::string Sha256::hex() const {
     const uint64_t bits = bytes_ * 8;
     for (int i = 0; i < 8; ++i) padding[size - 1 - i] = uint8_t(bits >> (8 * i));
     final.update({padding, size});
+    std::array<uint8_t, 32> out{};
+    for (size_t w = 0; w < 8; ++w) {
+        for (int b = 0; b < 4; ++b) out[w * 4 + size_t(b)] = uint8_t(final.state_[w] >> (24 - 8 * b));
+    }
+    return out;
+}
+
+std::string Sha256::hex() const {
     constexpr char digits[] = "0123456789abcdef";
     std::string hex;
     hex.reserve(64);
-    for (const uint32_t word : final.state_) {
-        for (int shift = 28; shift >= 0; shift -= 4) hex.push_back(digits[(word >> shift) & 15]);
+    for (const uint8_t byte : digest()) {
+        hex.push_back(digits[byte >> 4]);
+        hex.push_back(digits[byte & 15]);
     }
     return hex;
 }
