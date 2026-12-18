@@ -43,14 +43,14 @@ void k_iq1m_expert_matvec_dedup2(const uint8_t * wa, const void * auxa, const ui
                                  const __half * x, __nv_bfloat16 * ya, __nv_bfloat16 * yb,
                                  int rows, int cols, const int * dmap, int groups, int mt, bool pf, cudaStream_t stream);
 
-// Dedicated T=1 vector-dot grouped expert matvec for IQ1_S (11) and IQ2_XXS (8) (quant_iq_vec.cu).
+// Dedicated vector-dot grouped expert matvec for IQ1_S (11) and IQ2_XXS (8), n = 1..8 (quant_iq_vec.cu).
 bool k_iq_vec_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,
-                     __nv_bfloat16 * y, int rows, int cols, const int * ids, int topk,
+                     __nv_bfloat16 * y, int rows, int cols, const int * ids, int n, int topk,
                      bool per_expert_input, bool tiled, cudaStream_t stream);
 bool k_iq_vec_matvec2(int fmt, const uint8_t * wa, const void * auxa,
                       const uint8_t * wb, const void * auxb, const __half * x,
                       __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols,
-                      const int * ids, int topk, bool tiled, cudaStream_t stream);
+                      const int * ids, int n, int topk, bool tiled, cudaStream_t stream);
 
 template <int ITEMS>
 __device__ __forceinline__ void u4h_topk16_merge_body(const float * cv, const uint32_t * ci, int ncand, int row,

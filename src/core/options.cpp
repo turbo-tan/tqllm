@@ -154,9 +154,9 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
     else if (a == "--yarn-beta-fast") o.rope.beta_fast = std::stof(value());
     else if (a == "--yarn-beta-slow") o.rope.beta_slow = std::stof(value());
     else if (a == "-md" || a == "--model-draft") o.draft_model = value();
-    else if (a == "--tp-rank") { o.tp_rank = count(0); if (o.tp_world < 2) o.tp_world = 2; }  // two ranks unless --tp-world says more
-    else if (a == "--tp-world") o.tp_world = count(2);
-    else if (a == "--tp-peer") o.tp_peer = value();
+    else if (a == "--tp-rank") { o.tp_rank = count(0); if (o.tp_world < 2) o.tp_world = 2; o.tp_explicit = true; }  // two ranks unless --tp-world says more
+    else if (a == "--tp-world") { o.tp_world = count(2); o.tp_explicit = true; }
+    else if (a == "--tp-peer") { o.tp_peer = value(); o.tp_explicit = true; }
     else if (a == "--split") {
         const std::string v = value();
         if (v == "layer") o.split_layers = true;
@@ -164,7 +164,7 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
         else throw std::invalid_argument("--split: layer or experts");
     }
     else if (a == "--split-at") o.split_at = parse_split_at(value());
-    else if (a == "--tp-port") o.tp_port = std::stoi(value());
+    else if (a == "--tp-port") { o.tp_port = std::stoi(value()); o.tp_explicit = true; }
     else if (a == "--plugin") o.plugins.push_back(value());
     else if (a == "--hot-map") o.hot_map = value();
     else if (a == "--ablate") {

@@ -18,6 +18,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQLLM_GLM_EXPERTS` | - | GLM-5.3-Flash: packed expert file (glm-pack-experts MODEL.gguf OUT.tqfnexp) for the expert banks: a bank miss copies the expert instead of repacking it; the engine page-locks it when it is at most half the host RAM, which also lets it prefetch (TQLLM_GLM_EXPERT_PF); a bigger file copies misses through pinned staging |  |
 | `TQLLM_HOST_TIER` | auto | DeepSeek-V4.1 / NemoChonk: elastic pinned host RAM tier for cold experts (auto: up to 60 % of host RAM, or when routed experts exceed host RAM up to 88 % with direct I/O / 75 % without direct I/O including NemoChonk and Windows, in 512 MiB chunks on discrete GPUs, off under WSL; off / 0: disable; N: cap at N GiB) |  |
 | `TQLLM_DS41_SUFFIX_DRAFT` | auto | DeepSeek-V4.1: SuffixCopy context-lookup speculative drafting depth (auto: adaptive up to 6 tokens, 0 / off: disable, 1..7: explicit max draft tokens) |  |
+| `TQLLM_DS41_DRAFT` | 0 | DeepSeek-V4.1: enable session-aware n-gram drafting (per-request SuffixCopy(2) + 32K session SuffixCopy(3) + adaptive policy) beside SuffixCopy (1 enables, 0 keeps default SuffixCopy) |  |
 | `TQLLM_DS41_DSPARK_CONF` | auto | DeepSeek-V4.1: DSpark neural drafter confidence gating (auto: survival policy slot0>=0.65 / cum>=0.48 on partial-VRAM expert banks, 0.25 / 0.15 on full-VRAM banks; 0 / off: accept all draft slots; float in [0.0, 1.0]: explicit per-slot cutoff) |  |
 | `TQLLM_DS41_ENGRAM_CACHE_MB` | auto | DeepSeek-V4.1: bounded in-RAM exact FP32 Engram row cache in MiB (auto: 512 MiB on >= 32 GiB hosts, 128 MiB on >= 16 GiB, else off; 0 / off: disable; N: MiB clamped to 0..4096) |  |
 | `TQFN_ARENA_MB` | - | MB: Flash-Next scratch arena size instead of the measured rule (the high-water mark is printed at exit) |  |
@@ -126,6 +127,7 @@ Generated from `config/debug_keys.yaml`.
 | `ds41_dspark_probe` |  | DeepSeek-V4.1 DSpark: log per-slot draft agreement, latency (ms), and confidence scores on stderr |
 | `ds41_prof` |  | DeepSeek-V4.1 CUDA: per prefill chunk and request, wall ms per phase (synchronized), expert bank hits / misses / upload MB and storage reads on stderr |
 | `ds41_route_trace` | FILE | DeepSeek-V4.1 CUDA: write a binary expert-routing trace to a new file at this path (layer split appends .rank<N>; prefix all: to include prefill; replay with tools/perf/ds41_route_replay.py) |
+| `ds41_tier` |  | DeepSeek-V4.1 CUDA: zero-sync per-request prefill/decode/total VRAM, HostTier, unique-vs-total NVMe read, and disk_MB summary on stderr (keeps CUDA graphs enabled) |
 | `dump_attn` | FILE | Flash-Next: keep fp32 attention input rows instead of skipping them |
 | `dump_feats` | DIR | DSpark drafter training data: the target layers' rows per request |
 | `dump_gdn` | FILE | Flash-Next: Gated DeltaNet layer dumps (turns off the FP16 input images so the dump sees fp32 rows) |

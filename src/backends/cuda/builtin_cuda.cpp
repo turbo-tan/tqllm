@@ -25,9 +25,12 @@
 
 #include <cuda_runtime.h>
 #include <array>
+#include <condition_variable>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 namespace tqllm {
 namespace {
@@ -79,7 +82,7 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
         size_t free_now = device_free_bytes(&tot);
         free_now = free_now > exp_bytes ? free_now - exp_bytes : 0;
         const Wire mine{ctx, e ? 1u : 0u, e ? uint64_t(free_now) : 0u, uint64_t(tot), opt.fit_lossy ? 1u : 0u, 0u};
-        std::vector<Wire> all(size_t(opt.tp_world));
+        std::vector<Wire> all(size_t(comm.world()));
         comm.ctl_all_gather(&mine, all.data(), sizeof mine);
         std::vector<SplitLoad> ranks;
         for (size_t r = 0; r < all.size(); ++r) {
@@ -100,7 +103,7 @@ std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t 
         if (step.kind == SplitFitStep::keep) {
             if (ctx != req_ctx) {
                 e->note = "to fit " + std::to_string(slots) + " slot(s) x " + std::to_string(req_ctx) + " on all " +
-                          std::to_string(opt.tp_world) + " GPUs (--split layer): context " + std::to_string(ctx);
+                          std::to_string(comm.world()) + " GPUs (--split layer): context " + std::to_string(ctx);
                 std::fprintf(stderr, "tqserve: fit: %s (choose yourself with a smaller --context or --split-at)\n", e->note.c_str());
             }
             after_keep(*e);
@@ -175,13 +178,9 @@ void check_ds41_split(TpComm &comm, const GgufFile &g, const Ds41Config &cfg, ui
 // --split-at). With the memory fit (-fit, default on) all ranks load at the same context, gather their memory readings
 // and -fitl settings over the control sockets, then take the same step (src/engine/split_fit.hpp).
 // -fit off: one load at the requested context, as before.
-std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & t, uint32_t c, int slots,
-                                     const EngineOptions & o_in, const GgufFile *ds = nullptr) {
-    if (o_in.tp_world < 2) throw std::invalid_argument("--split layer: two or more GPUs (--tp-rank R, --tp-world N)");
-    if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
-        throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer (rank 0's address)");
-    auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
-                                          o_in.tp_port, ds ? "ds41-v6" : "");
+std::unique_ptr<LockstepEngine> split_engine_rank(const std::string & m, const std::string & t, uint32_t c, int slots,
+                                                  const EngineOptions & o_in, std::shared_ptr<TpComm> comm,
+                                                  const GgufFile *ds = nullptr) {
     try {
     EngineOptions o = o_in;
     const long reserve_mb = fit_slot_reserve_mb(o.slot_reserve_mb, !o.draft_model.empty() || o.native_mtp);
@@ -235,11 +234,15 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
                 (!ds_cfg.engram_layers.empty() && comm->rank() == 0)
                     ? uint64_t(ds41_plan_engram_cache_bytes(host_ram_bytes(), std::getenv("TQLLM_DS41_ENGRAM_CACHE_MB")))
                     : 0u;
+            const bool my_model_exceeds_ram =
+                host_ram_bytes() > 0 &&
+                std::max(target_vram.routed_expert_bytes, target_vram.total_tensor_bytes) > uint64_t(host_ram_bytes());
             const uint64_t my_usable_tier_bytes = my_coherent ? 0u : ds41_effective_host_tier_bytes(
                 my_host_avail, uint64_t(host_ram_bytes()), approx_rank_exp, target_vram.routed_expert_bytes,
                 local_r, world_r, min_tier_bytes,
                 ds41_parse_host_tier_env(std::getenv("TQLLM_HOST_TIER")), is_wsl(),
-                HostTierCpuExec::default_threads() > 0, my_engram_b, ds41_os_direct_io_supported());
+                HostTierCpuExec::default_threads() > 0, my_engram_b, ds41_os_direct_io_supported(),
+                my_model_exceeds_ram);
             struct SplitInit {
                 uint64_t vram_budget, vram_budget_cpu_dspark, host_avail, dspark_bytes, dspark_routed_bytes;
                 int64_t min_tap;
@@ -247,8 +250,6 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
                 uint64_t usable_tier_bytes;
             };
             const bool my_dspark_gpu_ok = ds41_dspark_gpu_experts_supported(my_dspark);
-            const bool my_model_exceeds_ram =
-                host_ram_bytes() > 0 && target_vram.routed_expert_bytes > uint64_t(host_ram_bytes());
             const uint64_t my_cpu_flags = (my_dspark.cpu_offload_supported ? 1ull : 0ull) |
                                           (my_dspark_gpu_ok ? 2ull : 0ull) |
                                           (target_vram.cpu_lane_supported ? 4ull : 0ull) |
@@ -311,7 +312,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
         }
         const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at, {}, clean_cut, max_last_cut);
         o.split_at = range_bounds(ranges);
-        ds_range = ranges[o.tp_rank];
+        ds_range = ranges[size_t(comm->rank())];
     }
     auto load = [&](uint32_t ctx) {
         return ds ? make_ds41_engine(*ds, ds_cfg, ctx, ds_range, comm, 0, true, margin, &expert_bytes,
@@ -357,13 +358,138 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
         ds41_sync_dspark_conf(e, cluster_partial);
     };
     auto wrap = [&](std::unique_ptr<Engine> e) {
-        return std::make_unique<LockstepEngine>(std::move(e), std::make_shared<TpChannel>(comm), o.tp_rank);
+        return std::make_unique<LockstepEngine>(std::move(e), std::make_shared<TpChannel>(comm), comm->rank());
     };
     return wrap(run_split_fit(*comm, c, margin, slots, o, load, expert_bytes, sync_ds41_window));
     } catch (...) {
         comm->shutdown();
         throw;
     }
+}
+
+std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & t, uint32_t c, int slots,
+                                     const EngineOptions & o_in, const GgufFile *ds = nullptr) {
+    if (o_in.tp_world < 2) throw std::invalid_argument("--split layer: two or more GPUs (--tp-rank R, --tp-world N)");
+    if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
+        throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer (rank 0's address)");
+    auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
+                                          o_in.tp_port, ds ? "ds41-v6" : "");
+    return split_engine_rank(m, t, c, slots, o_in, std::move(comm), ds);
+}
+
+struct InProcSplitState {
+    std::shared_ptr<TpComm> root_comm;
+    std::vector<std::thread> followers;
+    std::mutex mu;
+    bool joined = false;
+
+    void stop_and_join() noexcept {
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (joined) return;
+            joined = true;
+            to_join.swap(followers);
+        }
+        for (auto & th : to_join) {
+            if (th.joinable()) th.join();
+        }
+    }
+    ~InProcSplitState() {
+        if (root_comm) root_comm->shutdown();
+        stop_and_join();
+    }
+};
+
+std::unique_ptr<Engine> split_engine_inproc(const std::string & m, const std::string & t, uint32_t c, int slots,
+                                            const EngineOptions & o_in, const GgufFile & ds,
+                                            const std::vector<int> & devices) {
+    const int world = int(devices.size());
+    std::fprintf(stderr, "tqllm: --split layer: in-process across %d local GPUs (no NCCL)\n", world);
+    auto comms = TpComm::make_inproc(devices);
+    auto state = std::make_shared<InProcSplitState>();
+    state->root_comm = comms[0];
+
+    std::mutex init_mu;
+    std::condition_variable init_cv;
+    int init_done = 0;
+    std::vector<std::exception_ptr> errs{static_cast<size_t>(world)};
+
+    for (int r = 1; r < world; ++r) {
+        auto comm_r = comms[size_t(r)];
+        const int dev_r = devices[size_t(r)];
+        state->followers.emplace_back([&, r, dev_r, comm_r] {
+            std::unique_ptr<LockstepEngine> rank_engine;
+            try {
+                if (cudaSetDevice(dev_r) != cudaSuccess)
+                    throw std::runtime_error("deepseek41: cudaSetDevice failed for GPU " + std::to_string(dev_r));
+                EngineOptions ro = o_in;
+                ro.tp_rank = r;
+                ro.tp_world = world;
+                rank_engine = split_engine_rank(m, t, c, slots, ro, comm_r, &ds);
+            } catch (...) {
+                errs[size_t(r)] = std::current_exception();
+                if (comm_r) comm_r->shutdown();
+                {
+                    std::lock_guard<std::mutex> lk(init_mu);
+                    ++init_done;
+                }
+                init_cv.notify_all();
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(init_mu);
+                ++init_done;
+            }
+            init_cv.notify_all();
+            try {
+                rank_engine->follow();
+            } catch (const std::exception & ex) {
+                if (comm_r && comm_r->alive()) {
+                    std::fprintf(stderr, "tqllm: --split layer rank %d stopped: %s\n", r, ex.what());
+                    comm_r->shutdown();
+                }
+            } catch (...) {
+                if (comm_r) comm_r->shutdown();
+            }
+            rank_engine.reset();
+        });
+    }
+
+    int saved_dev = -1;
+    const bool restore_dev = (cudaGetDevice(&saved_dev) == cudaSuccess && saved_dev != devices[0]);
+    if (cudaSetDevice(devices[0]) != cudaSuccess) {
+        comms[0]->shutdown();
+        state->stop_and_join();
+        throw std::runtime_error("deepseek41: cudaSetDevice failed for GPU " + std::to_string(devices[0]));
+    }
+    std::unique_ptr<LockstepEngine> e0;
+    std::exception_ptr err0;
+    try {
+        EngineOptions r0 = o_in;
+        r0.tp_rank = 0;
+        r0.tp_world = world;
+        e0 = split_engine_rank(m, t, c, slots, r0, comms[0], &ds);
+    } catch (...) {
+        err0 = std::current_exception();
+    }
+    {
+        std::unique_lock<std::mutex> lk(init_mu);
+        init_cv.wait(lk, [&] { return init_done == world - 1; });
+    }
+    std::exception_ptr follower_err;
+    for (int r = 1; r < world; ++r) {
+        if (errs[size_t(r)]) { follower_err = errs[size_t(r)]; break; }
+    }
+    if (err0 || follower_err) {
+        comms[0]->shutdown();
+        e0.reset();
+        state->stop_and_join();
+        if (restore_dev && saved_dev >= 0) (void) cudaSetDevice(saved_dev);
+        std::rethrow_exception(err0 ? err0 : follower_err);
+    }
+    e0->attach_cleanup([state] { state->stop_and_join(); });
+    return e0;
 }
 void one_slot(int slots, const char * what) {
     if (slots != 1) throw std::invalid_argument(std::string(what) + " runs one slot (--np 1)");
@@ -524,7 +650,21 @@ void register_builtin_engines() {
                          if (o.split_experts || (o.tp_world > 1 && !o.split_layers))
                              throw std::invalid_argument("DeepSeek-V4.1 uses --split layer for multiple GPUs");
                          const auto g = gguf_open(m);
-                         if (o.split_layers) return split_engine(m, t, c, slots, o, &g);
+                         if (o.split_layers) {
+                             int visible = 0;
+                             if (cudaGetDeviceCount(&visible) != cudaSuccess) {
+                                 (void) cudaGetLastError();
+                                 visible = 0;
+                             }
+                             const SplitLaunchMode mode =
+                                 select_split_launch_mode(o.split_layers, o.tp_explicit, o.tp_world, visible);
+                             if (mode == SplitLaunchMode::MultiProcess) return split_engine(m, t, c, slots, o, &g);
+                             const int world = inproc_split_world(visible, o.split_at.size());
+                             std::vector<int> devices;
+                             devices.reserve(size_t(world));
+                             for (int r = 0; r < world; ++r) devices.push_back(r);
+                             return split_engine_inproc(m, t, c, slots, o, g, devices);
+                         }
                          const auto cfg = ds41_parse_config(g);
                          const uint32_t layers = cfg.n_layer;
                          const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);

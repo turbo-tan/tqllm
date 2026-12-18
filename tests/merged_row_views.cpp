@@ -1,6 +1,7 @@
 // llama.cpp's merged shared-input tensors (attn_qkv_gate = attn_qkv rows then attn_gate rows, ...) read under the split names
 // as zero-copy row views (MappedGguf::add_row_view, qwen4exp_merged_splits): a synthetic GGUF with a Q8_0 and an F32 merged
 // tensor; each view's bytes are the source's row range, the shapes are the split ones, bad ranges are refused.
+// Also the inverse (qwen4exp_stacked_source: a merged matrix from a split pair, the Vulkan loader) and the n-gram row sizes.
 #include "gguf_mapped.hpp"
 #include "models/qwen/qwen4exp/qwen4exp.hpp"
 
@@ -60,6 +61,37 @@ int main() {
     check(plan[3].b == "blk.0.ssm_alpha.weight" && plan[3].rows_b == 32 && plan[0].b == "blk.0.hc_attn_inject.weight" && plan[0].rows_b == 4 &&
           plan[1].merged == "blk.0.hc_ffn_down_inject.weight", "beta/alpha and hc down/inject splits");
     check(plan.back().merged == "blk.40.ssm_beta_alpha.weight", "the MTP block is in the plan");
+
+    // the other direction (qwen4exp_stacked_source, the Vulkan loader): a merged matrix from the split pair, as stored by
+    // the v2 Qwen4-35B-A3B files (hc_attn_down [8192, 256] + hc_attn_inject [8192, 4], BF16): parts in row order, the
+    // merged shape; the merged tensor itself when present; mismatched or missing halves refused with both names
+    {
+        auto ten = [](uint32_t type, uint64_t cols, uint64_t rows) { tqllm::GgufTensor t; t.type = type; t.ne = {cols, rows}; return t; };
+        tqllm::GgufFile g;
+        g.tensors["blk.0.hc_attn_down.weight"] = ten(tqllm::GGML_BF16, 8192, 256);
+        g.tensors["blk.0.hc_attn_inject.weight"] = ten(tqllm::GGML_BF16, 8192, 4);
+        g.tensors["blk.0.ssm_beta_alpha.weight"] = ten(tqllm::GGML_BF16, 2048, 64);
+        const auto s = tqllm::qwen4exp_stacked_source(g, plan[0]);
+        check(s.parts == std::vector<std::string>{"blk.0.hc_attn_down.weight", "blk.0.hc_attn_inject.weight"} && s.type == tqllm::GGML_BF16 &&
+              s.cols == 8192 && s.rows == 260, "split hc pair -> down rows then inject rows, [8192, 260]");
+        const auto m = tqllm::qwen4exp_stacked_source(g, plan[3]);
+        check(m.parts == std::vector<std::string>{"blk.0.ssm_beta_alpha.weight"} && m.rows == 64, "a merged tensor is read as itself");
+        auto refused = [&](const tqllm::MergedSplit & sp) {
+            try { tqllm::qwen4exp_stacked_source(g, sp); } catch (const std::exception &) { return true; }
+            return false;
+        };
+        check(refused(plan[1]), "neither the merged tensor nor the split pair: refused");
+        g.tensors["blk.0.hc_attn_inject.weight"] = ten(tqllm::GGML_Q8_0, 8192, 4);
+        check(refused(plan[0]), "halves of different types: refused");
+        g.tensors["blk.0.hc_attn_inject.weight"] = ten(tqllm::GGML_BF16, 8192, 3);
+        check(refused(plan[0]), "a second half with other than rows_b rows: refused");
+    }
+    // host-gathered n-gram rows: IQ4_NL (v2) at 18 B per 32, Q8_0 / BF16 / F32 as before; types without a row decoder refused
+    check(tqllm::qwen4exp_table_row_bytes(tqllm::GGML_IQ4_NL, 128) == 72, "IQ4_NL n-gram row of 128 = 72 B");
+    check(tqllm::qwen4exp_table_row_bytes(tqllm::GGML_Q8_0, 128) == 136 && tqllm::qwen4exp_table_row_bytes(tqllm::GGML_BF16, 128) == 256 &&
+          tqllm::qwen4exp_table_row_bytes(tqllm::GGML_F32, 128) == 512, "Q8_0 / BF16 / F32 n-gram rows");
+    check(tqllm::qwen4exp_table_row_bytes(tqllm::GGML_IQ4_NL, 100) == 0 && tqllm::qwen4exp_table_row_bytes(tqllm::GGML_FNT5G512, 512) == 0,
+          "partial blocks and trellis types refused");
     std::filesystem::remove_all(dir);
     std::printf(failures ? "merged_row_views: %d failures\n" : "merged_row_views: ok\n", failures);
     return failures ? 1 : 0;

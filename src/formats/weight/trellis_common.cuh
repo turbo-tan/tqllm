@@ -39,7 +39,9 @@ template <int KB_, int NB_, int WIN> struct Code {
 };
 template <int KB> using FntCode = Code<KB, 5, 16>;
 template <int KB> using Fnt512Code = Code<KB, 4, 16>;
-using TqtCode = Code<8, 1, 18>;
+using TqtCode  = Code<8, 1, 18>;
+using Tqt3Code = Code<6, 1, 18>;
+using Tqt2Code = Code<4, 1, 16>;
 
 template <class C> __device__ __forceinline__ void lane_w(const uint32_t * blk, int l, float (&w)[4]) {
     constexpr int NW = 2 * C::KB;

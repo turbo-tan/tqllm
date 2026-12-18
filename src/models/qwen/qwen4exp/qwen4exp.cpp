@@ -117,6 +117,31 @@ std::vector<MergedSplit> qwen4exp_merged_splits(int blocks, int hc, uint64_t ssm
     return out;
 }
 
+StackedSource qwen4exp_stacked_source(const GgufFile & f, const MergedSplit & s) {
+    if (const auto it = f.tensors.find(s.merged); it != f.tensors.end()) {
+        const auto & t = it->second;
+        if (t.ne.size() != 2) throw std::runtime_error("qwen4exp: " + s.merged + " is not a matrix");
+        return {{s.merged}, t.type, t.ne[0], t.ne[1]};
+    }
+    const auto a = f.tensors.find(s.a), b = f.tensors.find(s.b);
+    if (a == f.tensors.end() || b == f.tensors.end())
+        throw std::runtime_error("qwen4exp: missing tensor " + s.merged + " (or its split pair " + s.a + " + " + s.b + ")");
+    const auto & ta = a->second, & tb = b->second;
+    if (ta.ne.size() != 2 || tb.ne.size() != 2 || ta.type != tb.type || ta.ne[0] != tb.ne[0] || tb.ne[1] != s.rows_b ||
+        !ta.parts.empty() || !tb.parts.empty() || ta.make || tb.make)
+        throw std::runtime_error("qwen4exp: " + s.a + " " + gguf_shape_string(ta) + " type " + std::to_string(ta.type) + " and " + s.b +
+                                 " " + gguf_shape_string(tb) + " type " + std::to_string(tb.type) + " do not stack into " + s.merged +
+                                 " (one type, same columns, " + std::to_string(s.rows_b) + " rows of the second)");
+    return {{s.a, s.b}, ta.type, ta.ne[0], ta.ne[1] + tb.ne[1]};
+}
+
+size_t qwen4exp_table_row_bytes(uint32_t type, uint64_t cols) {
+    if (type != GGML_F32 && type != GGML_F16 && type != GGML_BF16 && type != GGML_Q8_0 && type != GGML_IQ4_NL) return 0;
+    uint64_t elems = 0, bytes = 0;
+    if (!cols || !gguf_block_layout(type, elems, bytes) || cols % elems) return 0;
+    return size_t(cols / elems * bytes);
+}
+
 PleTokenHistory::PleTokenHistory(PleHashConfig config, size_t capacity)
     : config_(std::move(config)), capacity_(capacity) {
     config_.validate();

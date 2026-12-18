@@ -9,7 +9,10 @@
 #include "engine.hpp"
 #include "gguf.hpp"
 #include "hf_test_util.hpp"
+#include "lockstep.hpp"
 #include "platform/os_file.hpp"
+#include "quant_kernels.cuh"
+#include "tp_comm.hpp"
 #include "tqllm/model.hpp"
 #include "weight_format.hpp"
 #include "x3_record.hpp"
@@ -17,7 +20,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -27,9 +33,11 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace tqllm;
@@ -935,7 +943,221 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
     }
 }
 
+struct TestTpChannel final : ByteChannel {
+    explicit TestTpChannel(std::shared_ptr<TpComm> t) : tp(std::move(t)) {}
+    void send(const void * p, size_t n) override { tp->ctl_send(p, n); }
+    void recv(void * p, size_t n) override { tp->ctl_recv(p, n); }
+    bool alive() const noexcept override { return tp->alive(); }
+    void shutdown() noexcept override { tp->shutdown(); }
+    std::shared_ptr<TpComm> tp;
+};
+
+void test_inproc_split_parity(const std::string & iq_path) {
+    const GgufFile g = gguf_open(iq_path);
+    const Ds41Config cfg = ds41_parse_config(g);
+    const uint32_t ctx = 256, V = uint32_t(cfg.vocab);
+    const uint32_t mid = uint32_t(cfg.n_layer / 2);
+
+    std::vector<uint32_t> p_txt(48);
+    for (size_t i = 0; i < p_txt.size(); ++i) p_txt[i] = uint32_t((i * 7 + 5) % V);
+
+    auto ref = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+    ref->set_ignore_eos(true);
+    ref->spec_begin(p_txt, 8, -1);
+    std::vector<float> ref_lg;
+    check(ref->first_logits(ref_lg), "inproc ref first_logits ready");
+    while (ref->spec_advance()) {}
+    const auto ref_tok = ref->spec_finish(nullptr);
+
+    std::vector<uint32_t> p_t2 = p_txt;
+    p_t2.insert(p_t2.end(), ref_tok.begin(), ref_tok.end());
+    for (int j = 0; j < 6; ++j) p_t2.push_back(uint32_t((j * 11 + 3) % V));
+    const auto ref_t2 = ref->generate_spec(p_t2, 6, -1, nullptr);
+
+    // Exercise 2-rank in-process split end-to-end (even on a 1-GPU machine via {0, 0}).
+    {
+        const std::vector<int> devs = {0, 0};
+        auto comms = TpComm::make_inproc(devs);
+        const std::array<LayerRange, 2> ranges{{{0, mid}, {mid, uint32_t(cfg.n_layer)}}};
+
+        std::unique_ptr<LockstepEngine> r1;
+        std::atomic<bool> r1_joined{false};
+        std::exception_ptr r1_err;
+        std::mutex init_mu;
+        std::condition_variable init_cv;
+        bool r1_ready = false;
+
+        std::thread th1([&] {
+            try {
+                auto inner = make_ds41_engine(g, cfg, ctx, ranges[1], comms[1], 0, /*reference_quant=*/true, 0, nullptr, true);
+                r1 = std::make_unique<LockstepEngine>(std::move(inner), std::make_shared<TestTpChannel>(comms[1]), 1);
+                {
+                    std::lock_guard<std::mutex> lk(init_mu);
+                    r1_ready = true;
+                }
+                init_cv.notify_all();
+                r1->follow();
+            } catch (...) {
+                r1_err = std::current_exception();
+                comms[1]->shutdown();
+                {
+                    std::lock_guard<std::mutex> lk(init_mu);
+                    r1_ready = true;
+                }
+                init_cv.notify_all();
+            }
+            r1.reset();
+            r1_joined.store(true, std::memory_order_release);
+        });
+
+        auto inner0 = make_ds41_engine(g, cfg, ctx, ranges[0], comms[0], 0, /*reference_quant=*/true, 0, nullptr, true);
+        auto r0 = std::make_unique<LockstepEngine>(std::move(inner0), std::make_shared<TestTpChannel>(comms[0]), 0);
+        r0->attach_cleanup([&th1] { if (th1.joinable()) th1.join(); });
+        {
+            std::unique_lock<std::mutex> lk(init_mu);
+            init_cv.wait(lk, [&] { return r1_ready; });
+        }
+        if (r1_err) {
+            comms[0]->shutdown();
+            r0.reset();
+            std::rethrow_exception(r1_err);
+        }
+
+        r0->set_ignore_eos(true);
+        r0->spec_begin(p_txt, 8, -1);
+        std::vector<float> got_lg;
+        check(r0->first_logits(got_lg), "inproc split first_logits ready");
+        while (r0->spec_advance()) {}
+        const auto got_tok = r0->spec_finish(nullptr);
+        check(got_tok == ref_tok, "2-rank in-process split Turn-1 matches single-GPU token-for-token");
+
+        float max_diff = 0.f;
+        for (size_t i = 0; i < ref_lg.size() && i < got_lg.size(); ++i)
+            max_diff = std::max(max_diff, std::fabs(ref_lg[i] - got_lg[i]));
+        check(got_lg.size() == ref_lg.size() && max_diff < 1e-4f,
+              "2-rank in-process split logits match single-GPU within 1e-4f");
+
+        check(r0->prefix_reuse(0, p_t2) >= uint32_t(p_txt.size()), "2-rank in-process split prefix_reuse hits");
+        const auto got_t2 = r0->generate_spec(p_t2, 6, -1, nullptr);
+        check(got_t2 == ref_t2, "2-rank in-process split Turn-2 prefix reuse matches single-GPU token-for-token");
+
+        r0->stop_followers();
+        check(r1_joined.load(std::memory_order_acquire), "stop_followers joined in-process follower thread");
+        r0.reset();
+    }
+
+    // Exercise TQLLM_DS41_DRAFT=1 session n-gram drafting in 2-rank in-process split across two turns.
+    {
+        const char * old_draft = std::getenv("TQLLM_DS41_DRAFT");
+        const bool had = old_draft != nullptr;
+        const std::string prev = had ? old_draft : "";
+        struct DraftEnvGuard {
+            bool had;
+            std::string prev;
+            ~DraftEnvGuard() {
+#ifdef _WIN32
+                _putenv_s("TQLLM_DS41_DRAFT", had ? prev.c_str() : "");
+#else
+                if (had) setenv("TQLLM_DS41_DRAFT", prev.c_str(), 1);
+                else unsetenv("TQLLM_DS41_DRAFT");
+#endif
+            }
+        } env_guard{had, prev};
+#ifdef _WIN32
+        _putenv_s("TQLLM_DS41_DRAFT", "1");
+#else
+        setenv("TQLLM_DS41_DRAFT", "1", 1);
+#endif
+        const std::vector<int> devs = {0, 0};
+        auto comms = TpComm::make_inproc(devs);
+        const std::array<LayerRange, 2> ranges{{{0, mid}, {mid, uint32_t(cfg.n_layer)}}};
+        std::unique_ptr<LockstepEngine> r1;
+        std::thread th1([&] {
+            auto inner = make_ds41_engine(g, cfg, ctx, ranges[1], comms[1], 0, /*reference_quant=*/true, 0, nullptr, true);
+            r1 = std::make_unique<LockstepEngine>(std::move(inner), std::make_shared<TestTpChannel>(comms[1]), 1);
+            r1->follow();
+            r1.reset();
+        });
+        auto inner0 = make_ds41_engine(g, cfg, ctx, ranges[0], comms[0], 0, /*reference_quant=*/true, 0, nullptr, true);
+        auto r0 = std::make_unique<LockstepEngine>(std::move(inner0), std::make_shared<TestTpChannel>(comms[0]), 0);
+        r0->attach_cleanup([&th1] { if (th1.joinable()) th1.join(); });
+        r0->set_ignore_eos(true);
+        const auto n1 = r0->generate_spec(p_txt, 8, -1, nullptr);
+        const auto n2 = r0->generate_spec(p_t2, 6, -1, nullptr);
+        check(n1 == ref_tok && n2 == ref_t2, "TQLLM_DS41_DRAFT=1 2-rank in-process split matches greedy single-GPU");
+        r0->stop_followers();
+        r0.reset();
+    }
+
+    // When >= 2 SM80+ GPUs exist, also exercise automatic Model(..., --split layer) in-process launch.
+    int count = 0;
+    if (cudaGetDeviceCount(&count) == cudaSuccess && count >= 2 && device_caps(1).mma_m16n8) {
+        EngineOptions opt;
+        opt.split_layers = true;
+        opt.fit = false;
+        opt.prompt_cache = true;
+        opt.prompt_cache_set = true;
+        opt.split_at = {mid};
+        Model m(iq_path, "", ctx, 1, opt);
+        const auto m_tok = m.generate_spec(p_txt, 8, -1, nullptr);
+        check(m_tok == ref_tok, "auto Model --split layer in-process launch matches single-GPU token-for-token");
+    }
+
+    std::puts("ds41 test: in-process split parity OK");
+}
+
 }  // namespace
+
+int ds41_check_verify_parity(const GgufFile &gx, const Ds41Config &cfg_x, uint32_t ctx,
+                             const std::vector<uint32_t> &prompt, int mt, const char *label) {
+    int fails = 0;
+    const LayerRange range{0, uint32_t(cfg_x.n_layer)};
+    const int V = cfg_x.vocab;
+    auto es = make_ds41_engine(gx, cfg_x, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+    auto ev = make_ds41_engine(gx, cfg_x, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+    if (mt == 1) {
+        tqllm_cuda::set_expert_mt(8, 1);
+        tqllm_cuda::set_expert_mt(11, 1);
+    }
+    es->set_ignore_eos(true);
+    ev->set_ignore_eos(true);
+    auto &dss = static_cast<Ds41Cuda &>(*es);
+    auto &dsv = static_cast<Ds41Cuda &>(*ev);
+    dss.spec_begin(prompt, 1, 0);
+    dsv.spec_begin(prompt, 1, 0);
+    uint32_t cur = dss.spec_tokens(0).at(0);
+    const uint32_t pos = uint32_t(prompt.size());
+    std::vector<uint32_t> seq(4), batch(4), vnext(4);
+    std::vector<float> ls0(static_cast<size_t>(V));
+    for (int k = 0; k < 4; ++k) {
+        batch[size_t(k)] = cur;
+        cur = dss.step(cur, pos + uint32_t(k), true, nullptr);
+        seq[size_t(k)] = cur;
+        if (k == 0 && cudaMemcpy(ls0.data(), es->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+            ++fails;
+    }
+    dsv.forward_verify(batch.data(), int(pos), 4, vnext.data(), /*client=*/false);
+    std::vector<float> ls(static_cast<size_t>(V)), lv0(static_cast<size_t>(V)), lv3(static_cast<size_t>(V));
+    if (cudaMemcpy(ls.data(), es->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(lv0.data(), ev->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(lv3.data(), ev->logits() + size_t(3) * size_t(V), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+        ++fails;
+    dsv.commit_verify(4);
+    if (mt == 1) {
+        tqllm_cuda::set_expert_mt(8, 2);
+        tqllm_cuda::set_expert_mt(11, 2);
+    }
+    float md0 = 0.f, md3 = 0.f;
+    for (size_t i = 0; i < size_t(V); ++i) {
+        md0 = std::max(md0, std::fabs(ls0[i] - lv0[i]));
+        md3 = std::max(md3, std::fabs(ls[i] - lv3[i]));
+    }
+    if (seq != vnext || md0 >= 1e-4f || md3 >= 1e-4f) {
+        std::fprintf(stderr, "FAIL: %s mt=%d md0=%.6g md3=%.6g seq==vnext:%d\n", label, mt, md0, md3, seq == vnext ? 1 : 0);
+        ++fails;
+    }
+    return fails;
+}
 
 int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     g_failures = 0;
@@ -944,5 +1166,6 @@ int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     test_gguf_load_into_parity();
     test_gguf_cpu_lane_parity();
     test_mixed_gguf_routed_parity(iq_path);
+    test_inproc_split_parity(iq_path);
     return g_failures;
 }

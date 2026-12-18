@@ -114,6 +114,13 @@ if(BUILD_TESTING)
   target_link_libraries(test-vulkan-ops PRIVATE tqllm)
   add_test(NAME vulkan-ops COMMAND test-vulkan-ops)
   set_tests_properties(vulkan-ops PROPERTIES SKIP_RETURN_CODE 77 LABELS vulkan)
+  # the qwen4exp engine on split shared-input pairs + an IQ4_NL n-gram table (v2 files) = the merged file's logits
+  add_executable(test-vulkan-qwen4-split-load tests/vulkan_qwen4_split_load.cpp)
+  target_include_directories(test-vulkan-qwen4-split-load PRIVATE ${TQ_VK_SRC} ${TQ_VK_GEN} ${CMAKE_CURRENT_SOURCE_DIR}/src
+                             ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(test-vulkan-qwen4-split-load PRIVATE tqllm)
+  add_test(NAME vulkan-qwen4-split-load COMMAND test-vulkan-qwen4-split-load)
+  set_tests_properties(vulkan-qwen4-split-load PROPERTIES SKIP_RETURN_CODE 77 LABELS vulkan)
 endif()
 # the OpenAI-compatible server over the Vulkan engine (tools/tqserve.cpp: its CUDA parts are under TQLLM_WITH_CUDA)
 add_executable(tqserve tools/tqserve.cpp)

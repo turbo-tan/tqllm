@@ -27,7 +27,7 @@ namespace tqllm {
 inline constexpr int kDs41PlanChunk = 64;
 inline constexpr int kDs41PlanAttnChunk = 960;
 inline constexpr int kDs41PlanPrefillBaseMax = 4096;
-inline constexpr int kDs41PlanPrefillMax = 8192;
+inline constexpr int kDs41PlanPrefillMax = 16384;
 inline constexpr int kDs41PlanBatchAssign = 4096;
 inline constexpr int kDs41PlanTailTokens = 256;
 inline constexpr int kDs41TempBankSlots = 48;
@@ -237,10 +237,10 @@ inline int ds41_choose_prefill_window(size_t avail_bytes, int max_win, int chunk
 //   - When combined VRAM + pinned host tier cover >=85% of the rank's routed experts and the full model
 //     fits in host RAM (!prefer_wide_window), cap at 4096 tokens so ranks overlap micro-batches in the pipeline.
 //   - When routed experts exceed combined VRAM + RAM or the full model exceeds host RAM (prefer_wide_window == true:
-//     large GGUF or EXL3), allow up to 8192 tokens when the host tier covers the borrowed bytes, so active experts
-//     are swept once instead of re-read across multiple 4K passes (~40-45% less prefill expert traffic) and all
-//     ranks agree on the same 8192 window during split-window sync.
-// - Single-GPU (split_world <= 1) allows up to 8192 tokens when free VRAM covers it without borrowing,
+//     large GGUF or EXL3), allow up to kDs41PlanPrefillMax (16384) tokens when the host tier covers the borrowed
+//     bytes, so active experts are swept once instead of re-read across multiple passes and all ranks agree on the
+//     same window during split-window sync.
+// - Single-GPU (split_world <= 1) allows up to kDs41PlanPrefillMax tokens when free VRAM covers it without borrowing,
 //   or when every layer holds >=25 % of experts and the pinned host tier covers the borrowed bytes.
 inline int ds41_prefill_window_limit(size_t capacity, size_t free_headroom, int chunk,
                                      const std::function<size_t(int)> &work_bytes,
@@ -321,6 +321,21 @@ inline uint64_t ds41_split_elastic_slots(uint64_t total_free_budget, uint64_t no
 // Whether combined VRAM banks + pinned host tier cover less than 85% of this rank's routed experts.
 // When true, OS page cache must be dropped after direct reads (preventing double-caching / swap)
 // and multi-GPU layer-major prefill unlocks 8192-token 1-pass windows to avoid reading cold experts twice.
+// Distribute `total` tokens evenly across windows while absorbing a small overflow tail (up to max(2*chunk, pf_window/8),
+// capped by `max_win_cap`) into the existing floor(total / pf_window) windows when >= 2 windows already run.
+inline int ds41_balanced_prefill_window(int total, int pf_window, int chunk, int max_win_cap = kDs41PlanPrefillMax) {
+    if (total <= 0 || pf_window <= 0) return std::max(0, total);
+    if (pf_window < kDs41PlanPrefillBaseMax || total <= pf_window) return std::min(total, pf_window);
+    const int n_floor = std::max(1, total / pf_window);
+    const int absorb_lim = std::min(max_win_cap, pf_window + std::max(chunk * 2, pf_window / 8));
+    if (n_floor >= 2) {
+        const int w_absorb = (total + n_floor - 1) / n_floor;
+        if (w_absorb <= absorb_lim) return w_absorb;
+    }
+    const int n_ceil = (total + pf_window - 1) / pf_window;
+    return (total + n_ceil - 1) / n_ceil;
+}
+
 inline bool ds41_host_tier_partial_ram(size_t tier_bytes, size_t rank_experts_bytes,
                                        size_t vram_bank_bytes = 0) {
     if (!tier_bytes || !rank_experts_bytes) return false;
@@ -347,6 +362,34 @@ inline bool ds41_host_tier_needs_copy_back(size_t tier_bytes, size_t rank_expert
     return tier_bytes < thresh40;
 }
 
+// Whether HostTier alone holds < 85% of this rank's routed experts while VRAM banks + HostTier combined
+// reach >= 85%: enabling disjoint D2H copy-back alongside prefill scan_bypass lets VRAM and HostTier store
+// disjoint experts (90-98% combined coverage) without dropping VRAM-evicted hot experts onto NVMe.
+inline bool ds41_host_tier_disjoint_copy_back(size_t tier_bytes, size_t rank_experts_bytes,
+                                              size_t vram_bank_bytes) {
+    if (!tier_bytes || !rank_experts_bytes || !vram_bank_bytes || tier_bytes >= rank_experts_bytes) return false;
+    return ds41_host_tier_partial_ram(tier_bytes, rank_experts_bytes, 0) &&
+           !ds41_host_tier_partial_ram(tier_bytes, rank_experts_bytes, vram_bank_bytes);
+}
+
+// Compute multi-GPU HostTier split weights proportional to each rank's non-VRAM expert deficit
+// (rank_experts_bytes - rank_vram_est_bytes) so mixed-quant or asymmetric splits never over-allocate
+// one rank past 100% while starving another rank of pinned host blocks.
+inline void ds41_host_tier_deficit_weights(size_t rank_experts_bytes, size_t model_experts_bytes,
+                                           size_t rank_vram_est_bytes, int local_ranks,
+                                           double &rank_weight, double &total_weight) {
+    rank_weight = double(rank_experts_bytes);
+    total_weight = double(model_experts_bytes);
+    if (local_ranks <= 1 || model_experts_bytes <= rank_experts_bytes) return;
+    const size_t my_def = rank_experts_bytes > rank_vram_est_bytes ? (rank_experts_bytes - rank_vram_est_bytes) : 0;
+    const size_t cluster_vram = std::min(model_experts_bytes, size_t(local_ranks) * rank_vram_est_bytes);
+    const size_t tot_def = model_experts_bytes > cluster_vram ? (model_experts_bytes - cluster_vram) : 0;
+    if (tot_def > 0 && my_def > 0 && my_def <= tot_def) {
+        rank_weight = double(my_def);
+        total_weight = double(tot_def);
+    }
+}
+
 // Whether HostExpertTier loads should bypass/drop OS page cache (`O_DIRECT` + `fadvise DONTNEED`):
 // - Always true under partial_ram so evicted experts never double-buffer in page cache.
 // - Also true whenever caching the model's routed experts in OS page cache alongside the estimated
@@ -354,10 +397,10 @@ inline bool ds41_host_tier_needs_copy_back(size_t tier_bytes, size_t rank_expert
 //   fits 100% of its experts in pinned RAM (e.g. 104 GiB pinned + 148 GiB GGUF on a 125 GiB host).
 inline bool ds41_host_tier_should_discard_pages(bool partial_ram, size_t attached_bytes,
                                                 size_t rank_experts_bytes, size_t model_experts_bytes,
-                                                uint64_t host_total_ram) {
+                                                uint64_t host_total_ram, bool model_exceeds_ram = false) {
     if (partial_ram) return true;
     if (!attached_bytes || !host_total_ram) return false;
-    if (model_experts_bytes > host_total_ram) return true;
+    if (model_exceeds_ram || model_experts_bytes > host_total_ram) return true;
     const double scale = (rank_experts_bytes > 0 && model_experts_bytes > rank_experts_bytes)
         ? (double(model_experts_bytes) / double(rank_experts_bytes))
         : 1.0;
@@ -405,6 +448,15 @@ inline int ds41_parse_suffix_draft_env(const char *val) {
     if (end != s.c_str() && *end == '\0' && n >= 0 && n < kDs41VerifyMax) return int(n);
     throw std::invalid_argument("deepseek41: invalid TQLLM_DS41_SUFFIX_DRAFT='" + std::string(val) +
                                 "' (expected auto, off, or integer 0.." + std::to_string(kDs41VerifyMax - 1) + ")");
+}
+
+// Parse TQLLM_DS41_DRAFT (empty/"0"/"off"/"false"/"no" -> false, "1"/"on"/"true"/"yes" -> true).
+inline bool ds41_parse_ngram_draft_env(const char *val) {
+    const std::string s = ds41_norm_env_ascii(val);
+    if (s.empty() || s == "0" || s == "off" || s == "false" || s == "no") return false;
+    if (s == "1" || s == "on" || s == "true" || s == "yes") return true;
+    throw std::invalid_argument("deepseek41: invalid TQLLM_DS41_DRAFT='" + std::string(val) +
+                                "' (expected 0/off/false/no or 1/on/true/yes)");
 }
 
 // Parse TQLLM_DS41_DSPARK_CONF (empty/"auto" -> -1.0f hardware-aware survival policy, "off"/"0"/"false"/"no" -> 0.0f
@@ -658,12 +710,13 @@ inline Ds41HostTierPlan ds41_plan_host_tier(size_t host_avail, size_t host_total
                                             Ds41HostTierEnv env = {}, bool wsl = false,
                                             double rank_tier_weight = 0.0, double total_tier_weight = 0.0,
                                             size_t extra_host_reserved = 0,
-                                            bool direct_io_supported = true) {
+                                            bool direct_io_supported = true,
+                                            bool model_exceeds_ram = false) {
     return plan_host_tier(host_avail, host_total, rank_experts_bytes, model_experts_bytes,
                           local_ranks, world_ranks, min_bytes, kDs41HostTierChunk,
                           size_t(4) << 30, size_t(5) << 30, size_t(4) << 20,
                           env, wsl, rank_tier_weight, total_tier_weight,
-                          extra_host_reserved, direct_io_supported);
+                          extra_host_reserved, direct_io_supported, model_exceeds_ram);
 }
 
 // Effective usable pinned host-tier bytes for a rank/host plan, sharing ds41_plan_host_tier()'s exact
@@ -675,12 +728,14 @@ inline uint64_t ds41_effective_host_tier_bytes(uint64_t host_avail, uint64_t hos
                                                Ds41HostTierEnv env = {}, bool wsl = false,
                                                bool cpu_threads_ok = true,
                                                uint64_t extra_host_reserved = 0,
-                                               bool direct_io_supported = true) {
+                                               bool direct_io_supported = true,
+                                               bool model_exceeds_ram = false) {
     if (!cpu_threads_ok) return 0;
     const auto plan = ds41_plan_host_tier(size_t(host_avail), size_t(host_total),
                                           size_t(rank_experts_bytes), size_t(model_experts_bytes),
                                           local_ranks, world_ranks, size_t(min_bytes), env, wsl,
-                                          0.0, 0.0, size_t(extra_host_reserved), direct_io_supported);
+                                          0.0, 0.0, size_t(extra_host_reserved), direct_io_supported,
+                                          model_exceeds_ram);
     return uint64_t(plan.want_bytes);
 }
 
@@ -1198,6 +1253,84 @@ inline std::vector<int> ds41_select_prefill_cpu_experts(const std::vector<std::v
         cpu_asgs += cnt;
     }
     return picked;
+}
+
+struct Ds41SuperPrefillShape {
+    int hidden = 0;
+    int hc_mult = 0;
+    int top_k = 0;
+    int indexer_top_k = 0;
+    int cand_stride = 0;
+    bool need_topk = false;
+    bool need_cand = false;
+};
+
+struct Ds41SuperPrefillPlan {
+    int super_cap = 0;
+    bool use_down_b = false;
+    size_t dev_bytes = 0;
+    size_t host_bytes = 0;
+};
+
+inline size_t ds41_super_prefill_dev_bytes(const Ds41SuperPrefillShape &s, int tokens, bool use_down_b) {
+    if (tokens <= 0 || s.hidden <= 0) return 0;
+    auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+    const size_t t = size_t(tokens), H = size_t(s.hidden), K = size_t(std::max(0, s.top_k));
+    size_t bytes = align256(t * H * 2u) +           // whole_xh (__half)
+                   align256(t * H * sizeof(float)) +  // whole_y (float)
+                   align256(t * K * sizeof(float));   // whole_weights (float)
+    if (use_down_b) bytes += align256(t * K * H * 2u);  // whole_down_b (__nv_bfloat16)
+    return bytes;
+}
+
+inline size_t ds41_super_prefill_host_bytes(const Ds41SuperPrefillShape &s, int tokens) {
+    if (tokens <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return 0;
+    auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+    const size_t t = size_t(tokens), H = size_t(s.hidden), hc = size_t(s.hc_mult);
+    const size_t K = size_t(std::max(0, s.top_k));
+    size_t bytes = align256(t * hc * H * sizeof(float)) +       // h_host
+                   align256(t * hc * sizeof(float)) +           // pre_host
+                   align256(t * hc * sizeof(float)) +           // post_host
+                   align256(t * hc * hc * sizeof(float)) +      // comb_host
+                   align256(t * K * sizeof(int));               // pinned_ids
+    if (s.need_topk) {
+        bytes += align256(t * sizeof(int)) +                    // tk_counts_host
+                 align256(t * size_t(std::max(0, s.indexer_top_k)) * sizeof(int));  // tk_ids_host
+    }
+    if (s.need_cand && s.cand_stride > 0) {
+        bytes += align256(t * size_t(s.cand_stride));           // cand_host
+    }
+    return bytes;
+}
+
+// Plan the largest multi-window layer-outer super-window `super_cap in [2 * win_cap .. total]`
+// fitting both extra VRAM and extra pinned host RAM. Prefers `use_down_b = true` (exact fixed-k
+// reduction via moe_sum); when `!exact`, falls back to streaming FP32 weighted scatter-add into
+// `whole_y` so 64K-128K prompts still sweep every expert once when `whole_down_b` exceeds VRAM.
+inline Ds41SuperPrefillPlan ds41_choose_super_prefill_plan(const Ds41SuperPrefillShape &s,
+                                                           int total, int win_cap,
+                                                           size_t avail_extra_vram,
+                                                           size_t avail_extra_host,
+                                                           bool exact) {
+    if (win_cap <= 0 || total <= win_cap) return {std::max(0, win_cap), false, 0, 0};
+    const int max_mult = (total + win_cap - 1) / win_cap;
+    for (int mult = max_mult; mult >= 2; --mult) {
+        const int s_try = int(std::min<int64_t>(total, int64_t(mult) * int64_t(win_cap)));
+        if (s_try <= win_cap) break;
+        const size_t host_b = ds41_super_prefill_host_bytes(s, s_try);
+        if (host_b > avail_extra_host) continue;
+        const size_t dev_exact = ds41_super_prefill_dev_bytes(s, s_try, true);
+        if (dev_exact <= avail_extra_vram && avail_extra_vram - dev_exact >= kDs41AllocSlack) {
+            return {s_try, true, dev_exact, host_b};
+        }
+        if (!exact) {
+            const size_t dev_stream = ds41_super_prefill_dev_bytes(s, s_try, false);
+            if (dev_stream <= avail_extra_vram && avail_extra_vram - dev_stream >= kDs41AllocSlack) {
+                return {s_try, false, dev_stream, host_b};
+            }
+        }
+    }
+    return {win_cap, false, 0, 0};
 }
 
 }  // namespace tqllm

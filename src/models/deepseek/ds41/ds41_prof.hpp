@@ -175,4 +175,110 @@ struct Ds41Prof {
     }
 };
 
+// TQLLM_DEBUG=ds41_tier: zero-sync per-request tier/NVMe summary (prefill, decode, total).
+// Never calls cudaStreamSynchronize and never disables CUDA graphs.
+struct Ds41TierLog {
+    const bool on = debug_on("ds41_tier");
+    struct Snap {
+        Ds41Prof::Clock::time_point t{};
+        ExpertCacheStats cache{};
+        HostTierIndex::Stats tier_idx{};
+        HostExpertTier::Stats tier{};
+        uint64_t disk_bytes = 0;
+        uint64_t major_faults = 0;
+    };
+    bool active = false;
+    bool prefill_logged = false;
+    size_t prompt_tokens = 0;
+    Snap req0{};
+    Snap phase0{};
+
+    static Snap capture(const ExpertCacheStats &cache, const HostExpertTier *tier) {
+        Snap s{};
+        s.t = Ds41Prof::Clock::now();
+        s.cache = cache;
+        if (tier) {
+            s.tier_idx = tier->index_stats();
+            s.tier = tier->stats();
+        }
+        s.disk_bytes = Ds41Prof::disk_read_bytes();
+        s.major_faults = Ds41Prof::major_page_faults();
+        return s;
+    }
+
+    void begin_request(size_t n_prompt, const ExpertCacheStats &cache, HostExpertTier *tier) {
+        if (!on) return;
+        if (tier) {
+            tier->set_track_unique_reads(true);
+            tier->reset_unique_reads(/*reset_request=*/true);
+        }
+        prompt_tokens = n_prompt;
+        req0 = capture(cache, tier);
+        phase0 = req0;
+        active = true;
+        prefill_logged = false;
+    }
+
+    void end_prefill(int rank, const ExpertCacheStats &cache, HostExpertTier *tier) {
+        if (!on || !active || prefill_logged) return;
+        const Snap now = capture(cache, tier);
+        const auto uniq = tier ? tier->unique_read_stats() : HostExpertTier::UniqueReadStats{};
+        print(rank, "prefill", 0, prompt_tokens, 0, phase0, now, tier, uniq.phase_unique, uniq.phase_bytes);
+        if (tier) tier->reset_unique_reads(/*reset_request=*/false);
+        phase0 = now;
+        prefill_logged = true;
+    }
+
+    void end_request(int rank, uint64_t steps, size_t gen_tokens, const ExpertCacheStats &cache,
+                     const HostExpertTier *tier) {
+        if (!on || !active) return;
+        const Snap now = capture(cache, tier);
+        const auto uniq = tier ? tier->unique_read_stats() : HostExpertTier::UniqueReadStats{};
+        if (prefill_logged) {
+            print(rank, "decode", steps, prompt_tokens, gen_tokens, phase0, now, tier, uniq.phase_unique, uniq.phase_bytes);
+        }
+        print(rank, "request", steps, prompt_tokens, gen_tokens, req0, now, tier, uniq.req_unique, uniq.req_bytes);
+        active = false;
+    }
+
+    static void print(int rank, const char *phase, uint64_t steps, size_t tok, size_t gen,
+                      const Snap &a, const Snap &b, const HostExpertTier *tier,
+                      uint64_t uniq_reads, uint64_t uniq_bytes) {
+        const double ms = Ds41Prof::ms_between(a.t, b.t);
+        const uint64_t v_hit = b.cache.hits - a.cache.hits;
+        const uint64_t v_miss = b.cache.misses - a.cache.misses;
+        const uint64_t v_ev = b.cache.evictions - a.cache.evictions;
+        const uint64_t up_b = b.cache.transfer_bytes - a.cache.transfer_bytes;
+        const uint64_t d2h_b = b.cache.demote_bytes - a.cache.demote_bytes;
+        const uint64_t t_hit = b.tier_idx.hits - a.tier_idx.hits;
+        const uint64_t t_miss = b.tier_idx.misses - a.tier_idx.misses;
+        const uint64_t t_ev = b.tier_idx.evictions - a.tier_idx.evictions;
+        const uint64_t t_byp = b.tier_idx.bypassed - a.tier_idx.bypassed;
+        const uint64_t t_load = b.tier.loads - a.tier.loads;
+        const uint64_t t_stream = b.tier.stream_reads - a.tier.stream_reads;
+        const uint64_t t_load_b = b.tier.load_bytes - a.tier.load_bytes;
+        const uint64_t t_stream_b = b.tier.stream_read_bytes - a.tier.stream_read_bytes;
+        const uint64_t t_res = tier ? uint64_t(tier->resident()) : 0u;
+        const uint64_t t_act = tier ? uint64_t(tier->blocks()) : 0u;
+        const uint64_t disk_b = b.disk_bytes >= a.disk_bytes ? (b.disk_bytes - a.disk_bytes) : 0u;
+        const uint64_t maj = b.major_faults >= a.major_faults ? (b.major_faults - a.major_faults) : 0u;
+        std::fprintf(stderr,
+                     "ds41_tier rank %d %s tok %zu gen %zu steps %llu wall_ms %.1f "
+                     "vram_hit %llu vram_miss %llu vram_ev %llu up_MB %.1f d2h_MB %.1f "
+                     "tier_hit %llu tier_miss %llu tier_load %llu tier_stream %llu "
+                     "tier_uniq %llu tier_uniq_MB %.1f tier_load_MB %.1f tier_stream_MB %.1f "
+                     "tier_ev %llu tier_byp %llu tier_res %llu/%llu disk_MB %.1f majflt %llu\n",
+                     rank, phase, tok, gen, (unsigned long long)steps, ms,
+                     (unsigned long long)v_hit, (unsigned long long)v_miss, (unsigned long long)v_ev,
+                     double(up_b) / 1e6, double(d2h_b) / 1e6,
+                     (unsigned long long)t_hit, (unsigned long long)t_miss,
+                     (unsigned long long)t_load, (unsigned long long)t_stream,
+                     (unsigned long long)uniq_reads, double(uniq_bytes) / 1e6,
+                     double(t_load_b) / 1e6, double(t_stream_b) / 1e6,
+                     (unsigned long long)t_ev, (unsigned long long)t_byp,
+                     (unsigned long long)t_res, (unsigned long long)t_act,
+                     double(disk_b) / 1e6, (unsigned long long)maj);
+    }
+};
+
 }  // namespace tqllm

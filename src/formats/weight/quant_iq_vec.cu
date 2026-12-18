@@ -375,24 +375,26 @@ iq2xxs_vec_k(const uint8_t * __restrict__ wa, const void * __restrict__ auxa,
 }  // namespace
 
 bool k_iq_vec_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,
-                     __nv_bfloat16 * y, int rows, int cols, const int * ids, int topk,
+                     __nv_bfloat16 * y, int rows, int cols, const int * ids, int n, int topk,
                      bool per_expert_input, bool tiled, cudaStream_t stream) {
-    if ((fmt != 11 && fmt != 8) || cols < 1024 || (cols % 256) != 0 || !tqllm::has_mma_m16n8())
+    if ((fmt != 11 && fmt != 8) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535 ||
+        cols < 1024 || (cols % 256) != 0 || !tqllm::has_mma_m16n8())
         return false;
+    const int groups = n * topk;
     const int use_tiled = (tiled && (rows % 16) == 0) ? 1 : 0;
     if (fmt == 11) {
         if (per_expert_input && (rows % 32) == 0) {
-            const dim3 grid(unsigned(rows / 32), unsigned(topk));
+            const dim3 grid(unsigned(rows / 32), unsigned(groups));
             iq1s_vec_k<4, 2, false><<<grid, 128, 0, stream>>>(
                 w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, ids, topk, true, use_tiled);
         } else {
-            const dim3 grid(unsigned((rows + 15) / 16), unsigned(topk));
+            const dim3 grid(unsigned((rows + 15) / 16), unsigned(groups));
             iq1s_vec_k<8, 1, false><<<grid, 256, 0, stream>>>(
                 w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, ids, topk, per_expert_input, use_tiled);
         }
         return true;
     }
-    const dim3 grid(unsigned((rows + 15) / 16), unsigned(topk));
+    const dim3 grid(unsigned((rows + 15) / 16), unsigned(groups));
     iq2xxs_vec_k<8, 1, false><<<grid, 256, 0, stream>>>(
         w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, ids, topk, per_expert_input, use_tiled);
     return true;
@@ -401,11 +403,13 @@ bool k_iq_vec_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
 bool k_iq_vec_matvec2(int fmt, const uint8_t * wa, const void * auxa,
                       const uint8_t * wb, const void * auxb, const __half * x,
                       __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols,
-                      const int * ids, int topk, bool tiled, cudaStream_t stream) {
-    if ((fmt != 11 && fmt != 8) || cols < 1024 || (cols % 256) != 0 || !tqllm::has_mma_m16n8())
+                      const int * ids, int n, int topk, bool tiled, cudaStream_t stream) {
+    if ((fmt != 11 && fmt != 8) || n <= 0 || topk <= 0 || int64_t(n) * topk > 65535 ||
+        cols < 1024 || (cols % 256) != 0 || !tqllm::has_mma_m16n8())
         return false;
+    const int groups = n * topk;
     const int use_tiled = (tiled && (rows % 16) == 0) ? 1 : 0;
-    const dim3 grid(unsigned((rows + 15) / 16), unsigned(topk));
+    const dim3 grid(unsigned((rows + 15) / 16), unsigned(groups));
     if (fmt == 11) {
         iq1s_vec_k<8, 1, true><<<grid, 256, 0, stream>>>(
             wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, topk, false, use_tiled);

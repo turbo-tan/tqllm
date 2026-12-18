@@ -92,8 +92,10 @@ void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *out
     cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
     if (!w.fmt) {
         const auto *weights = static_cast<const float *>(w.p);
-        if (n <= 8) {
-            const int sp = main_split_buf ? ds41_f32_mv_splits(w.rows, w.cols, n, sm_count, main_split_cap) : 0;
+        if (n <= kDs41VerifyMax) {
+            const int sp = main_split_buf
+                               ? ds41_f32_mv_splits(w.rows, w.cols, 1, sm_count, main_split_cap / size_t(kDs41VerifyMax))
+                               : 0;
             if (sp >= 2) {
                 common::mv_f32_splitk(weights, input, output, main_split_buf, w.rows, w.cols, n, sp, s());
                 return;
@@ -227,8 +229,8 @@ void Ds41Cuda::prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, 
     common::rmsnorm(x_out, w.norm, x_out, x_h_out, cfg.hidden, cfg.rms_eps, s(), n);
     const auto &fn = w.fn.mat;
     if (overlap) {
-        const int sp = (mhc_split_buf && n == 1)
-                           ? ds41_f32_mv_splits(fn.rows, fn.cols, n, sm_count, mhc_split_cap)
+        const int sp = (mhc_split_buf && n <= kDs41VerifyMax)
+                           ? ds41_f32_mv_splits(fn.rows, fn.cols, 1, sm_count, mhc_split_cap / size_t(kDs41VerifyMax))
                            : 0;
         if (sp >= 2)
             common::mv_f32_splitk(static_cast<const float *>(fn.p), h_in, mix_out, mhc_split_buf, fn.rows, fn.cols, n, sp, mix_stream);
@@ -525,7 +527,9 @@ void Ds41Cuda::attention(const Ds41Layer &w, int layer, int pos, int n, const __
         index_select_window(w, layer, freq, pos, n, x, qr, iw, topk_ids, topk_counts, candidates, block_stride,
                             xh, pos_dev, idx_cap);
     const void *comp = source < 0 ? nullptr : compressed[source].row_raw(0, true, 0);
-    const int use_splits = n == 1 ? attn_splits : ds41_verify_attn_splits(heads, sm_count, n, attn_split_cap);
+    const int use_splits = (attn_splits > 0 && size_t(n) * size_t(attn_splits) <= size_t(attn_split_cap))
+                               ? attn_splits
+                               : ds41_verify_attn_splits(heads, sm_count, n, attn_split_cap);
     ds41_sparse_attn(q, w.sinks, ring, comp, topk_ids, topk_counts, attended, heads, D, cfg.sliding_window,
                      ring_rows, pos, cfg.indexer_top_k, 1.f / std::sqrt(float(D)), source >= 0, n, s(),
                      use_splits > 0 ? attn_split_buf : nullptr, use_splits, compact_ckv, compact_ckv, pos_dev);
@@ -1187,7 +1191,9 @@ bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, in
     if (disable_decode_graphs || !compact_ckv || !reference_quant || w.float_experts[0].p ||
         prof.on || route_trace.on || !has_mma_m16n8() || !bank || !d_pos || !pinned_pos)
         return false;
-    const int v_splits = ds41_verify_attn_splits(cfg.n_heads, sm_count, n, attn_split_cap);
+    const int v_splits = (attn_splits > 0 && size_t(n) * size_t(attn_splits) <= size_t(attn_split_cap))
+                             ? attn_splits
+                             : ds41_verify_attn_splits(cfg.n_heads, sm_count, n, attn_split_cap);
     if (!attn_split_buf || v_splits < 2 || v_splits > 32 || cfg.head_dim != 512 || cfg.n_heads < 16 ||
         cfg.sliding_window <= 0 || ring_rows < cfg.sliding_window || ring_rows > INT_MAX / 2)
         return false;

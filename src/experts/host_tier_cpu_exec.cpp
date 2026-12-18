@@ -1263,14 +1263,18 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     }
 
     // Stage 3: down projection -> BF16 rows written directly to `out_bf16[out_row * H]`.
-    const int dn_blks = rd.kind == ProjKind::X3 ? (H_ / 128) : ((H_ + kKqRows3 - 1) / kKqRows3);
+    const int dn_row_blk = (ne == 1 && rd.kind == ProjKind::IqBank && threads_ >= 16)
+        ? std::clamp(((H_ + threads_ - 1) / threads_ + 3) & ~3, 32, kKqRows3)
+        : kKqRows3;
+    const int dn_blks = rd.kind == ProjKind::X3 ? (H_ / 128) : ((H_ + dn_row_blk - 1) / dn_row_blk);
     dispatch_stage(ne * dn_blks, [&](int item) {
         const int g = item / dn_blks;
         const int blk = item % dn_blks;
         const auto & grp = groups[size_t(g)];
         alignas(32) float ytmp[kMaxTokens][kKqRows3];
-        const int r0 = blk * (rd.kind == ProjKind::X3 ? 128 : kKqRows3);
-        const int rc = std::min(rd.kind == ProjKind::X3 ? 128 : kKqRows3, H_ - r0);
+        const int step = rd.kind == ProjKind::X3 ? 128 : dn_row_blk;
+        const int r0 = blk * step;
+        const int rc = std::min(step, H_ - r0);
         if (rd.kind == ProjKind::X3) {
             float * yp[kMaxTokens];
             for (int k = 0; k < grp.nt; ++k) yp[k] = ytmp[k];

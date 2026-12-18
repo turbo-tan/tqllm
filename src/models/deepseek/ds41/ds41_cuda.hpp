@@ -16,6 +16,7 @@ struct Ds41TargetVram {
     uint64_t head_bytes = 0;
     uint64_t routed_expert_bytes = 0;
     uint64_t max_expert_slot_bytes = 0;
+    uint64_t total_tensor_bytes = 0;
     bool cpu_lane_supported = false;  // true when untiled target routed experts support HostTierCpuExec
     bool cpu_lane_tileable = false;   // true when tileable routed experts support CPU lane under partial-RAM
 };

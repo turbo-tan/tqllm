@@ -1,6 +1,7 @@
 #pragma once
 // Layer split across GPUs (one rank per GPU, NCCL between ranks; docs plan multi-gpu-20261109): rank r owns the
 // contiguous layers [lo, hi). Pure arithmetic, no CUDA: tests/layer_split.cpp.
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -229,5 +230,28 @@ inline std::vector<TrunkOp> trunk_ops(const std::vector<LayerRange> & ranges, in
         else if (owner != last && rank == last) ops.push_back({TrunkOp::recv_feat, owner, int(i)});
     }
     return ops;
+}
+
+enum class SplitLaunchMode { SingleGpu, InProcess, MultiProcess };
+
+// Pick whether --split layer runs locally in one process or joins an explicit --tp-* cluster.
+inline SplitLaunchMode select_split_launch_mode(bool split_layers, bool tp_explicit, int tp_world, int visible_gpus) {
+    if (!split_layers) return SplitLaunchMode::SingleGpu;
+    if (tp_explicit || tp_world >= 2) return SplitLaunchMode::MultiProcess;
+    if (visible_gpus >= 2) return SplitLaunchMode::InProcess;
+    throw std::invalid_argument("--split layer: need at least 2 visible GPUs for local split, or pass --tp-rank R --tp-world N for multi-process");
+}
+
+// Compute the world size for an in-process --split layer launch from visible GPUs and --split-at count.
+inline int inproc_split_world(int visible_gpus, size_t split_at_count) {
+    if (visible_gpus < 2)
+        throw std::invalid_argument("--split layer: in-process split needs at least 2 visible GPUs");
+    const int cap = std::min(visible_gpus, kMaxSplitRanks);
+    if (split_at_count == 0) return cap;
+    const int want = int(split_at_count) + 1;
+    if (want < 2 || want > cap)
+        throw std::invalid_argument("--split-at: requires " + std::to_string(want) + " ranks, but only " +
+                                    std::to_string(cap) + " GPU(s) are usable");
+    return want;
 }
 }  // namespace tqllm
