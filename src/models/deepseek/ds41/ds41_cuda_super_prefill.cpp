@@ -312,14 +312,55 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     }
     const size_t ckv_f16_bytes =
         max_ckv_rows > 0 ? align256(size_t(max_ckv_rows) * size_t(cfg.head_dim) * sizeof(__half)) : 0u;
+    const int cand_bits_stride = (plan.super_cap > win_cap && shape.need_cand && cand_stride > 0)
+                                     ? ((cand_stride + 7) / 8)
+                                     : 0;
+    const size_t cand_vram_bytes = cand_bits_stride > 0
+                                       ? align256(size_t(plan.super_cap) * size_t(cand_bits_stride))
+                                       : 0u;
+    auto align128 = [](size_t v) { return (v + 127u) & ~size_t(127u); };
+    size_t max_layer_dq_halfs = 0;
+    if (plan.super_cap > win_cap) {
+        for (int l = lo; l < hi; ++l) {
+            const auto &lw = local[size_t(l - lo)];
+            size_t dq_h = 0;
+            if (lw.ob.mat.fmt) dq_h += align128(size_t(lw.ob.mat.rows) * size_t(lw.ob.mat.cols));
+            if (cfg.o_groups == 1) {
+                if (lw.oa.mat.fmt) dq_h += align128(size_t(lw.oa.mat.rows) * size_t(lw.oa.mat.cols));
+            } else if (!lw.oa.groups.empty()) {
+                const int gw = cfg.n_heads * cfg.head_dim / cfg.o_groups, gr = cfg.o_lora_rank;
+                bool unif = int(lw.oa.groups.size()) == cfg.o_groups;
+                for (int g = 0; unif && g < cfg.o_groups; ++g) {
+                    const Mat &gm = lw.oa.groups[size_t(g)];
+                    if (!gm.fmt || gm.rows != gr || gm.cols != gw) unif = false;
+                }
+                if (unif) dq_h += align128(size_t(cfg.o_groups) * size_t(gr) * size_t(gw));
+            }
+            if (lw.qb.mat.fmt) dq_h += align128(size_t(lw.qb.mat.rows) * size_t(lw.qb.mat.cols));
+            if (lw.qa.mat.fmt) dq_h += align128(size_t(lw.qa.mat.rows) * size_t(lw.qa.mat.cols));
+            if (lw.kv.mat.fmt) dq_h += align128(size_t(lw.kv.mat.rows) * size_t(lw.kv.mat.cols));
+            max_layer_dq_halfs = std::max(max_layer_dq_halfs, dq_h);
+        }
+    }
+    const size_t layer_dq_bytes = max_layer_dq_halfs > 0 ? align256(max_layer_dq_halfs * sizeof(__half)) : 0u;
     const size_t head_avail = plan_h_in_vram ? avail_h_vram : avail_extra_vram;
-    const size_t base_super_dev = plan.dev_bytes + (fit_pipe_dev ? pipe_dev_ask : 0u);
+    size_t extra_vram_ask = plan.dev_bytes + (fit_pipe_dev ? pipe_dev_ask : 0u);
     const bool fit_ckv_f16 =
-        ckv_f16_bytes > 0 && head_avail >= base_super_dev + ckv_f16_bytes + kDs41AllocSlack;
+        ckv_f16_bytes > 0 && head_avail >= extra_vram_ask + ckv_f16_bytes + kDs41AllocSlack;
+    if (fit_ckv_f16) extra_vram_ask += ckv_f16_bytes;
+    const bool fit_cand_vram =
+        cand_vram_bytes > 0 && head_avail >= extra_vram_ask + cand_vram_bytes + kDs41AllocSlack;
+    if (fit_cand_vram) {
+        extra_vram_ask += cand_vram_bytes;
+        const size_t cand_host_b = align256(size_t(plan.super_cap) * size_t(cand_stride));
+        if (plan.host_bytes >= cand_host_b) plan.host_bytes -= cand_host_b;
+    }
+    const bool fit_layer_dq =
+        layer_dq_bytes > 0 && head_avail >= extra_vram_ask + layer_dq_bytes + kDs41AllocSlack;
+    if (fit_layer_dq) extra_vram_ask += layer_dq_bytes;
 
     fit_host_tier_for_request(base_scratch + (plan.super_cap > win_cap ? (local_ranks * plan.host_bytes) : 0));
-    borrow = acquire_prefill_work(
-        win_cap, cand_stride, plan.super_cap > win_cap ? (base_super_dev + (fit_ckv_f16 ? ckv_f16_bytes : 0u)) : 0u);
+    borrow = acquire_prefill_work(win_cap, cand_stride, plan.super_cap > win_cap ? extra_vram_ask : 0u);
     (void)ensure_prefill_work(win_cap, cand_stride);
 
     if (plan.super_cap > win_cap) {
@@ -452,11 +493,21 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                 (void)cudaGetLastError();
             }
         }
+        if (alloc_ok && fit_cand_vram) {
+            if (try_dev(sp->dev_cand_bits, size_t(plan.super_cap) * size_t(cand_bits_stride))) {
+                sp->cand_in_vram = true;
+                sp->cand_bits_stride = cand_bits_stride;
+            } else {
+                sp->cand_in_vram = false;
+                sp->cand_bits_stride = 0;
+                sp->dev_cand_bits = nullptr;
+            }
+        }
         if (alloc_ok) {
             const bool host_mhc = !sp->h_in_vram;
             const bool host_h = !sp->h_in_vram;
             const bool host_tk = shape.need_topk && !sp->topk_in_vram;
-            const bool host_cand = shape.need_cand && cand_stride > 0;
+            const bool host_cand = shape.need_cand && cand_stride > 0 && !sp->cand_in_vram;
             const size_t pinned_bytes =
                 align256(t * K * sizeof(int)) +
                 (host_mhc ? (align256(t * hc * sizeof(float)) +
@@ -544,17 +595,30 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                 sp->ckv_f16_cap_rows = 0;
             }
         }
+        if (alloc_ok && fit_layer_dq) {
+            if (try_dev(sp->layer_dq, max_layer_dq_halfs)) {
+                sp->layer_dq_halfs = max_layer_dq_halfs;
+            } else {
+                sp->layer_dq = nullptr;
+                sp->layer_dq_halfs = 0;
+            }
+        }
         if (alloc_ok) {
             if (prof.on || (std::getenv("TQLLM_DEBUG") && std::getenv("TQLLM_DEBUG")[0] != '\0')) {
                 const double ckv_f16_mb = double(size_t(sp->ckv_f16_cap_rows) * size_t(cfg.head_dim) * sizeof(__half)) /
                                           (1024.0 * 1024.0);
+                const double cand_vram_mb =
+                    sp->cand_in_vram ? (double(size_t(sp->super_cap) * size_t(sp->cand_bits_stride)) / (1024.0 * 1024.0))
+                                     : 0.0;
+                const double layer_dq_mb = double(sp->layer_dq_halfs * sizeof(__half)) / (1024.0 * 1024.0);
                 std::fprintf(stderr,
                              "deepseek41: super_prefill super_cap=%d win_cap=%d h_bf16=%d h_in_vram=%d topk_in_vram=%d "
-                             "pipe_ready=%d row_async=%d use_down_b=%d ckv_f16_mb=%.1f host_mb=%.1f dev_mb=%.1f\n",
+                             "cand_vram=%d pipe_ready=%d row_async=%d use_down_b=%d ckv_f16_mb=%.1f cand_vram_mb=%.1f "
+                             "layer_dq_mb=%.1f host_mb=%.1f dev_mb=%.1f\n",
                              sp->super_cap, win_cap, sp->h_bf16 ? 1 : 0, sp->h_in_vram ? 1 : 0,
-                             sp->topk_in_vram ? 1 : 0, sp->pipe_ready ? 1 : 0, sp->row_pin_alt ? 1 : 0,
-                             sp->use_down_b ? 1 : 0, ckv_f16_mb, double(plan.host_bytes) / (1024.0 * 1024.0),
-                             double(plan.dev_bytes) / (1024.0 * 1024.0));
+                             sp->topk_in_vram ? 1 : 0, sp->cand_in_vram ? 1 : 0, sp->pipe_ready ? 1 : 0,
+                             sp->row_pin_alt ? 1 : 0, sp->use_down_b ? 1 : 0, ckv_f16_mb, cand_vram_mb, layer_dq_mb,
+                             double(plan.host_bytes) / (1024.0 * 1024.0), double(plan.dev_bytes) / (1024.0 * 1024.0));
             }
             super_pf_work = std::move(sp);
             return plan.super_cap;
@@ -840,6 +904,75 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 kick_embed_pref(0, 0);
             }
 
+            std::vector<const __half *> layer_oa_dq;
+            Ds41AttnLayerCache attn_layer_cache{};
+            if (sp.layer_dq && M >= 2) {
+                Ds41Prof::Clock::time_point t_dq = prof.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
+                size_t dq_off = 0;
+                auto alloc_layer_dq = [&](size_t elems) -> __half * {
+                    const size_t aligned = (elems + 127u) & ~size_t(127u);
+                    if (dq_off + aligned <= sp.layer_dq_halfs) {
+                        __half *out = sp.layer_dq + dq_off;
+                        dq_off += aligned;
+                        return out;
+                    }
+                    return nullptr;
+                };
+                if (w.ob.mat.fmt) {
+                    if (__half *p = alloc_layer_dq(size_t(w.ob.mat.rows) * size_t(w.ob.mat.cols))) {
+                        w.ob.mat.fmt->dequant_h(w.ob.mat, p, s());
+                        attn_layer_cache.ob_dq = p;
+                    }
+                }
+                if (cfg.o_groups == 1) {
+                    if (w.oa.mat.fmt) {
+                        if (__half *p = alloc_layer_dq(size_t(w.oa.mat.rows) * size_t(w.oa.mat.cols))) {
+                            w.oa.mat.fmt->dequant_h(w.oa.mat, p, s());
+                            layer_oa_dq.push_back(p);
+                            attn_layer_cache.oa_dq = layer_oa_dq.data();
+                        }
+                    }
+                } else if (!w.oa.groups.empty()) {
+                    const int gw = cfg.n_heads * D / cfg.o_groups, gr = cfg.o_lora_rank;
+                    bool unif = int(w.oa.groups.size()) == cfg.o_groups;
+                    for (int g = 0; unif && g < cfg.o_groups; ++g) {
+                        const Mat &gm = w.oa.groups[size_t(g)];
+                        if (!gm.fmt || gm.rows != gr || gm.cols != gw) unif = false;
+                    }
+                    const size_t g_elems = size_t(gr) * size_t(gw);
+                    __half *contig = unif ? alloc_layer_dq(size_t(cfg.o_groups) * g_elems) : nullptr;
+                    if (contig) {
+                        layer_oa_dq.assign(size_t(cfg.o_groups), nullptr);
+                        for (int g = 0; g < cfg.o_groups; ++g) {
+                            __half *p = contig + size_t(g) * g_elems;
+                            w.oa.groups[size_t(g)].fmt->dequant_h(w.oa.groups[size_t(g)], p, s());
+                            layer_oa_dq[size_t(g)] = p;
+                        }
+                        attn_layer_cache.oa_dq = layer_oa_dq.data();
+                        attn_layer_cache.oa_dq_contiguous = true;
+                    }
+                }
+                if (w.qb.mat.fmt) {
+                    if (__half *p = alloc_layer_dq(size_t(w.qb.mat.rows) * size_t(w.qb.mat.cols))) {
+                        w.qb.mat.fmt->dequant_h(w.qb.mat, p, s());
+                        attn_layer_cache.qb_dq = p;
+                    }
+                }
+                if (w.qa.mat.fmt) {
+                    if (__half *p = alloc_layer_dq(size_t(w.qa.mat.rows) * size_t(w.qa.mat.cols))) {
+                        w.qa.mat.fmt->dequant_h(w.qa.mat, p, s());
+                        attn_layer_cache.qa_dq = p;
+                    }
+                }
+                if (w.kv.mat.fmt) {
+                    if (__half *p = alloc_layer_dq(size_t(w.kv.mat.rows) * size_t(w.kv.mat.cols))) {
+                        w.kv.mat.fmt->dequant_h(w.kv.mat, p, s());
+                        attn_layer_cache.kv_dq = p;
+                    }
+                }
+                sub_tick(sub_prof.attn_dq_ms, t_dq);
+            }
+
             for (int wi = 0; wi < M; ++wi) {
                 gate.check();
                 const int woff = subs[size_t(wi)].first;
@@ -909,10 +1042,15 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                            "saving incoming super-window topk ids");
                             }
                         }
-                        if (incoming.candidates && sp.cand_host && cand_row_bytes > 0) {
-                            ds41_check(cudaMemcpyAsync(sp.cand_host + size_t(woff) * cand_row_bytes, pf.cand,
-                                                       size_t(nw) * cand_row_bytes, cudaMemcpyDeviceToHost, s()),
-                                       "saving incoming super-window candidates");
+                        if (incoming.candidates && cand_row_bytes > 0) {
+                            if (sp.cand_in_vram && sp.dev_cand_bits) {
+                                ds41_pack_cand_bits(pf.cand, sp.dev_cand_bits + size_t(woff) * size_t(sp.cand_bits_stride),
+                                                    nw, int(cand_row_bytes), sp.cand_bits_stride, s());
+                            } else if (sp.cand_host) {
+                                ds41_check(cudaMemcpyAsync(sp.cand_host + size_t(woff) * cand_row_bytes, pf.cand,
+                                                           size_t(nw) * cand_row_bytes, cudaMemcpyDeviceToHost, s()),
+                                           "saving incoming super-window candidates");
+                            }
                         }
                     }
                 } else {
@@ -967,16 +1105,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         }
                     }
                     if (!cfg.is_topk_source(l) && cfg.topk_src_of[l] >= 0) {
-                        if (sp.topk_in_vram && sp.dev_tk_counts && sp.dev_tk_ids) {
-                            ds41_check(cudaMemcpyAsync(pf.topk_counts, sp.dev_tk_counts + size_t(woff),
-                                                       size_t(nw) * sizeof(int), cudaMemcpyDeviceToDevice, s()),
-                                       "loading VRAM super-window topk counts");
-                            ds41_check(cudaMemcpyAsync(pf.topk_ids,
-                                                       sp.dev_tk_ids + size_t(woff) * size_t(cfg.indexer_top_k),
-                                                       size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
-                                                       cudaMemcpyDeviceToDevice, s()),
-                                       "loading VRAM super-window topk ids");
-                        } else if (sp.tk_counts_host && sp.tk_ids_host) {
+                        if (!(sp.topk_in_vram && sp.dev_tk_counts && sp.dev_tk_ids) &&
+                            sp.tk_counts_host && sp.tk_ids_host) {
                             ds41_check(cudaMemcpyAsync(pf.topk_counts, sp.tk_counts_host + size_t(woff),
                                                        size_t(nw) * sizeof(int), cudaMemcpyHostToDevice, s()),
                                        "uploading super-window topk counts");
@@ -985,10 +1115,15 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         }
                     }
                     if (cfg.is_topk_source(l) && cfg.candidate_source_layer >= 0 &&
-                        l > cfg.candidate_source_layer && sp.cand_host && cand_row_bytes > 0) {
-                        ds41_check(cudaMemcpyAsync(pf.cand, sp.cand_host + size_t(woff) * cand_row_bytes,
-                                                   size_t(nw) * cand_row_bytes, cudaMemcpyHostToDevice, s()),
-                                   "uploading super-window candidates");
+                        l > cfg.candidate_source_layer && cand_row_bytes > 0) {
+                        if (sp.cand_in_vram && sp.dev_cand_bits) {
+                            ds41_unpack_cand_bits(sp.dev_cand_bits + size_t(woff) * size_t(sp.cand_bits_stride), pf.cand,
+                                                  nw, sp.cand_bits_stride, int(cand_row_bytes), s());
+                        } else if (sp.cand_host) {
+                            ds41_check(cudaMemcpyAsync(pf.cand, sp.cand_host + size_t(woff) * cand_row_bytes,
+                                                       size_t(nw) * cand_row_bytes, cudaMemcpyHostToDevice, s()),
+                                       "uploading super-window candidates");
+                        }
                     }
                     sub_tick(sub_prof.super_h2d_ms, t_wi);
                 }
@@ -1083,23 +1218,20 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                     } else if (prof.on) {
                         t_wi = Ds41Prof::Clock::now();
                     }
+                    if (sp.topk_in_vram && sp.dev_tk_counts && sp.dev_tk_ids && cfg.kv_src_of[size_t(l)] >= 0) {
+                        attn_layer_cache.topk_counts = sp.dev_tk_counts + size_t(woff);
+                        attn_layer_cache.topk_ids = sp.dev_tk_ids + size_t(woff) * size_t(cfg.indexer_top_k);
+                    }
                     run_prefill_attn_sublayer(*this, w, l, local_layer, sub_wpos, nw, sub_attn_chunk, pf,
                                               prof.on ? &sub_prof : nullptr,
-                                              ckv_f16_cache.buf ? &ckv_f16_cache : nullptr);
+                                              ckv_f16_cache.buf ? &ckv_f16_cache : nullptr,
+                                              &attn_layer_cache);
                     if (prof.on) t_wi = Ds41Prof::Clock::now();
                 }
 
                 if (cfg.is_topk_source(l)) {
-                    if (sp.topk_in_vram && sp.dev_tk_counts && sp.dev_tk_ids) {
-                        ds41_check(cudaMemcpyAsync(sp.dev_tk_counts + size_t(woff), pf.topk_counts,
-                                                   size_t(nw) * sizeof(int), cudaMemcpyDeviceToDevice, s()),
-                                   "saving super-window topk counts in VRAM");
-                        ds41_check(cudaMemcpyAsync(sp.dev_tk_ids + size_t(woff) * size_t(cfg.indexer_top_k),
-                                                   pf.topk_ids,
-                                                   size_t(nw) * size_t(cfg.indexer_top_k) * sizeof(int),
-                                                   cudaMemcpyDeviceToDevice, s()),
-                                   "saving super-window topk ids in VRAM");
-                    } else if (sp.tk_counts_host && sp.tk_ids_host) {
+                    if (!(sp.topk_in_vram && sp.dev_tk_counts && sp.dev_tk_ids) &&
+                        sp.tk_counts_host && sp.tk_ids_host) {
                         ds41_check(cudaMemcpyAsync(sp.tk_counts_host + size_t(woff), pf.topk_counts,
                                                    size_t(nw) * sizeof(int), cudaMemcpyDeviceToHost, s()),
                                    "saving super-window topk counts");
@@ -1109,10 +1241,15 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                    "saving super-window topk ids");
                     }
                 }
-                if (l == cfg.candidate_source_layer && sp.cand_host && cand_row_bytes > 0) {
-                    ds41_check(cudaMemcpyAsync(sp.cand_host + size_t(woff) * cand_row_bytes, pf.cand,
-                                               size_t(nw) * cand_row_bytes, cudaMemcpyDeviceToHost, s()),
-                               "saving super-window candidates");
+                if (l == cfg.candidate_source_layer && cand_row_bytes > 0) {
+                    if (sp.cand_in_vram && sp.dev_cand_bits) {
+                        ds41_pack_cand_bits(pf.cand, sp.dev_cand_bits + size_t(woff) * size_t(sp.cand_bits_stride), nw,
+                                            int(cand_row_bytes), sp.cand_bits_stride, s());
+                    } else if (sp.cand_host) {
+                        ds41_check(cudaMemcpyAsync(sp.cand_host + size_t(woff) * cand_row_bytes, pf.cand,
+                                                   size_t(nw) * cand_row_bytes, cudaMemcpyDeviceToHost, s()),
+                                   "saving super-window candidates");
+                    }
                 }
 
                 if (!layer_banked) {
@@ -1178,40 +1315,21 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         }
                     }
                 } else {
-                    {
-                        ScopedInputHalf big_in(input_half, input_half_elems, pf.batch_xh, big_in_elems);
-                        prepare_into(w.ffn, pf.h, pf.pre, pf.y, pf.mix, pf.post, pf.comb, nw, false, pf.xh);
-                        project_with_half_in(w.router.mat, pf.y, pf.xh, pf.route_scores, nw);
-                        moe_common::route_sqrt_softplus(pf.route_scores, w.router_bias, pf.ids, pf.weights, E, K,
-                                                        cfg.expert_weights_norm, cfg.expert_weights_scale, s(), nw);
-                        ds41_check(cudaMemcpyAsync(sp.pinned_ids + size_t(woff) * size_t(K), pf.ids,
-                                                   size_t(nw) * size_t(K) * sizeof(int), cudaMemcpyDeviceToHost, s()),
-                                   "reading super-window routed experts");
-                        if (wi == 0 && want_admit_pref) {
-                            ds41_check(cudaEventRecord(wi0_route_ev.get(), s()), "recording wi0 routed experts event");
-                            wi0_route_recorded = true;
-                        }
-                        if (wi + 1 == M)
-                            ds41_check(cudaEventRecord(route_ev.get(), s()), "recording super-window router event");
-                        run_prefill_shared_expert_sublayer(*this, w, l, nw, sub_attn_chunk, pf);
+                    __half *ffn_xh = sp.whole_xh + size_t(woff) * size_t(H);
+                    prepare_into(w.ffn, pf.h, pf.pre, pf.y, pf.mix, pf.post, pf.comb, nw, false, ffn_xh, pf.h_ss);
+                    project_with_half_in(w.router.mat, pf.y, ffn_xh, pf.route_scores, nw);
+                    moe_common::route_sqrt_softplus(pf.route_scores, w.router_bias, pf.ids,
+                                                    sp.whole_weights + size_t(woff) * size_t(K), E, K,
+                                                    cfg.expert_weights_norm, cfg.expert_weights_scale, s(), nw);
+                    ds41_check(cudaMemcpyAsync(sp.pinned_ids + size_t(woff) * size_t(K), pf.ids,
+                                               size_t(nw) * size_t(K) * sizeof(int), cudaMemcpyDeviceToHost, s()),
+                               "reading super-window routed experts");
+                    if (wi == 0 && want_admit_pref) {
+                        ds41_check(cudaEventRecord(wi0_route_ev.get(), s()), "recording wi0 routed experts event");
+                        wi0_route_recorded = true;
                     }
-                    sub_tick(sub_prof.shared_exp_ms, t_wi);
-                    ds41_check(cudaMemcpyAsync(sp.whole_xh + size_t(woff) * size_t(H), pf.xh,
-                                               size_t(nw) * size_t(H) * sizeof(__half), cudaMemcpyDeviceToDevice, s()),
-                               "staging super-window expert activations");
-                    ds41_check(cudaMemcpyAsync(sp.whole_weights + size_t(woff) * size_t(K), pf.weights,
-                                               size_t(nw) * size_t(K) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
-                               "staging super-window router weights");
-                    if (cfg.n_expert_shared) {
-                        ds41_check(cudaMemcpyAsync(sp.whole_y + size_t(woff) * size_t(H), pf.y,
-                                                   size_t(nw) * size_t(H) * sizeof(float),
-                                                   cudaMemcpyDeviceToDevice, s()),
-                                   "staging super-window shared expert output");
-                    } else if (!sp.use_down_b) {
-                        ds41_check(cudaMemsetAsync(sp.whole_y + size_t(woff) * size_t(H), 0,
-                                                   size_t(nw) * size_t(H) * sizeof(float), s()),
-                                   "clearing super-window MoE accumulator");
-                    }
+                    if (wi + 1 == M)
+                        ds41_check(cudaEventRecord(route_ev.get(), s()), "recording super-window router event");
                     if (need_full_h_d2h) {
                         if (sp.h_in_vram) {
                             ds41_f32_to_bf16(pf.h, sp.dev_h_bf16 + size_t(woff) * h_stride,
@@ -1339,6 +1457,16 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 }
             }
 
+            if (layer_banked) {
+                Ds41Prof::Clock::time_point t_sh = prof.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
+                if (cfg.n_expert_shared) {
+                    run_prefill_shared_expert_whole(*this, w, l, total, sp.whole_xh, sp.whole_y, pf);
+                } else if (!sp.use_down_b) {
+                    ds41_check(cudaMemsetAsync(sp.whole_y, 0, size_t(total) * H * sizeof(float), s()),
+                               "clearing super-window MoE accumulator");
+                }
+                sub_tick(sub_prof.shared_exp_ms, t_sh);
+            }
             if (admit_kicked) host_tier->finish_prefill_admit_free(/*abort_unclaimed=*/false);
             if (layer_banked) {
                 if (row_pref_kind == RowPrefKind::None && l + 1 < hi && local[size_t(l + 1 - lo)].engram_gate) {
@@ -1446,10 +1574,15 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                         "uploading outgoing super-window topk ids");
                     }
                 }
-                if (outgoing.candidates && sp.cand_host && cand_row_bytes > 0) {
-                    ds41_check(cudaMemcpyAsync(pf.cand, sp.cand_host + size_t(woff) * cand_row_bytes,
-                                               size_t(nw) * cand_row_bytes, cudaMemcpyHostToDevice, s()),
-                               "uploading outgoing super-window candidates");
+                if (outgoing.candidates && cand_row_bytes > 0) {
+                    if (sp.cand_in_vram && sp.dev_cand_bits) {
+                        ds41_unpack_cand_bits(sp.dev_cand_bits + size_t(woff) * size_t(sp.cand_bits_stride), pf.cand,
+                                              nw, sp.cand_bits_stride, int(cand_row_bytes), s());
+                    } else if (sp.cand_host) {
+                        ds41_check(cudaMemcpyAsync(pf.cand, sp.cand_host + size_t(woff) * cand_row_bytes,
+                                                   size_t(nw) * cand_row_bytes, cudaMemcpyHostToDevice, s()),
+                                   "uploading outgoing super-window candidates");
+                    }
                 }
                 relay_buffers(outgoing, true, sub_wpos, nw, pf.h, pf.pre, pf.topk_counts, pf.topk_ids,
                               pf.cand, pf.cand_stride);

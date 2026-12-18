@@ -224,15 +224,23 @@ void Ds41Cuda::project_pair_half(const Mat &a, const Mat &b, const float *input_
 }
 
 void Ds41Cuda::prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
-                            float *post_out, float *comb_out, int n, bool overlap, __half *x_h_out) {
-    ds41_hc_pre(h_in, pre_io, x_out, cfg.hc_mult, cfg.hidden, n, s());
+                            float *post_out, float *comb_out, int n, bool overlap, __half *x_h_out,
+                            double *h_ss_buf) {
+    const bool fused_ss = !overlap && h_ss_buf != nullptr &&
+                          ds41_hc_pre_rmsnorm_ss(h_in, pre_io, w.norm, x_out, x_h_out, h_ss_buf,
+                                                 cfg.hc_mult, cfg.hidden, cfg.rms_eps, n, s());
+    if (!fused_ss) {
+        ds41_hc_pre(h_in, pre_io, x_out, cfg.hc_mult, cfg.hidden, n, s());
+    }
     const auto mix_stream = overlap ? mhc_stream.get() : s();
     if (overlap) {
         // The previous post has produced h and this pre has consumed the lagged pre_io.
         ds41_check(cudaEventRecord(mhc_ready.get(), s()), "recording mHC input");
         ds41_check(cudaStreamWaitEvent(mix_stream, mhc_ready.get(), 0), "waiting for mHC input");
     }
-    common::rmsnorm(x_out, w.norm, x_out, x_h_out, cfg.hidden, cfg.rms_eps, s(), n);
+    if (!fused_ss) {
+        common::rmsnorm(x_out, w.norm, x_out, x_h_out, cfg.hidden, cfg.rms_eps, s(), n);
+    }
     const auto &fn = w.fn.mat;
     if (overlap) {
         const int sp = (mhc_split_buf && n <= kDs41VerifyMax)
@@ -246,7 +254,8 @@ void Ds41Cuda::prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, 
         project(fn, h_in, mix_out, n);
     }
     ds41_hc_mixes(h_in, mix_out, w.scale, w.base, pre_io, post_out, comb_out, cfg.hc_mult, cfg.hidden,
-                  cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, n, mix_stream);
+                  cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, n, mix_stream,
+                  fused_ss ? h_ss_buf : nullptr);
     if (overlap) {
         ds41_check(cudaGetLastError(), "launching mHC mixes");
         ds41_check(cudaEventRecord(mhc_done.get(), mix_stream), "recording mHC mixes");

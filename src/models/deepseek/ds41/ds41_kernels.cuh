@@ -20,10 +20,16 @@ void ds41_broadcast_embed(const float * src, float * dst, int hc, int H, int T, 
 void ds41_hc_pre(const float * h, const float * pre, float * out, int hc, int H, int T, cudaStream_t s);
 
 // Compute next sublayer mHC pre[T, hc], post[T, hc], comb[T, hc, hc] from unmodified h[T, hc, H]
-// and raw_mix[T, (2+hc)*hc] = h @ hc_fn^T.
+// and raw_mix[T, (2+hc)*hc] = h @ hc_fn^T (or from precomputed h_ss_in[T] when non-null).
 void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, const float * base,
                    float * pre_out, float * post_out, float * comb_out,
-                   int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s);
+                   int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s,
+                   const double * h_ss_in = nullptr);
+
+// Fused mHC pre collapse + norm + h sum-of-squares for hc == 4, H <= 8192 (returns false to fall back).
+bool ds41_hc_pre_rmsnorm_ss(const float * h, const float * pre, const float * norm_w,
+                            float * x_out, __half * x_h_out, double * h_ss_out,
+                            int hc, int H, float rms_eps, int T, cudaStream_t s);
 
 // out[t, c, d] = post[t, c] * y[t, d] + sum_{r=0}^{hc-1} comb[t, r, c] * res[t, r, d] (safe in-place when out == res)
 void ds41_hc_post(const float * y, const float * res, const float * post, const float * comb,
@@ -97,6 +103,10 @@ void ds41_weighted_scatter_add_f16_f32_unique(const __half * src, const int * as
 // Bulk FP32 <-> BF16 conversions for compact super-window residual staging.
 void ds41_f32_to_bf16(const float * src, __nv_bfloat16 * dst, size_t n, cudaStream_t s);
 void ds41_bf16_to_f32(const __nv_bfloat16 * src, float * dst, size_t n, cudaStream_t s);
+
+// Bit-pack/unpack 0/1 candidate block masks (8:1 VRAM savings across super-window layers).
+void ds41_pack_cand_bits(const uint8_t * src, uint8_t * dst_bits, int rows, int src_stride, int dst_stride, cudaStream_t s);
+void ds41_unpack_cand_bits(const uint8_t * src_bits, uint8_t * dst, int rows, int src_stride, int dst_stride, cudaStream_t s);
 
 // ---- ds41_attn.cu ----
 

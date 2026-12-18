@@ -759,6 +759,44 @@ __global__ void k_bf16_to_f32(const __nv_bfloat16 * __restrict__ src, float * __
     }
 }
 
+__global__ void k_hc_mixes_hc4_pre_ss(const double * __restrict__ h_ss, const float * __restrict__ raw_mix,
+                                      const float * __restrict__ scale, const float * __restrict__ base,
+                                      float * __restrict__ pre_out, float * __restrict__ post_out,
+                                      float * __restrict__ comb_out, int hc_dim, int iters, float rms_eps,
+                                      float hc_eps, int T) {
+    const int warp = int(threadIdx.x) >> 5;
+    const int k = int(threadIdx.x) & 31;
+    const int t = int(blockIdx.x) * 8 + warp;
+    if (t >= T || k >= 16) return;
+    const float inv = float(1.0 / sqrt(h_ss[t] / double(hc_dim) + double(rms_eps)));
+    const float * mt = raw_mix + size_t(t) * 24u;
+    float * pre = pre_out + size_t(t) * 4u;
+    float * post = post_out + size_t(t) * 4u;
+    float * comb = comb_out + size_t(t) * 16u;
+    const float s0 = scale[0], s1 = scale[1], s2 = scale[2];
+    if (k < 4) {
+        pre[k] = common::sigm(mt[k] * inv * s0 + base[k]) + hc_eps;
+        post[k] = 2.0f * common::sigm(mt[4 + k] * inv * s1 + base[4 + k]);
+    }
+    const int col = k & 3, row = k - col;
+    float v = mt[8 + k] * inv * s2 + base[8 + k];
+    float m = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float u = __shfl_sync(kHc4Mask, v, row + j);
+        if (u > m) m = u;
+    }
+    v = expf(v - m);
+    v = v / hc_sum4(v, row, 1, 0.0f) + hc_eps;
+    v /= hc_sum4(v, col, 4, hc_eps);
+#pragma unroll 1
+    for (int it = 1; it < iters; ++it) {
+        v /= hc_sum4(v, row, 1, hc_eps);
+        v /= hc_sum4(v, col, 4, hc_eps);
+    }
+    comb[k] = v;
+}
+
 }  // namespace
 
 void ds41_init_pre(float * pre, int hc, int T, cudaStream_t s) {
@@ -797,9 +835,15 @@ void ds41_hc_pre(const float * h, const float * pre, float * out, int hc, int H,
 
 void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, const float * base,
                    float * pre_out, float * post_out, float * comb_out,
-                   int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s) {
+                   int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s,
+                   const double * h_ss_in) {
     if (T <= 0) return;
     if (hc < 1 || hc > kMaxHc) throw std::runtime_error("ds41_hc_mixes: hc out of range");
+    if (hc == 4 && h_ss_in != nullptr) {
+        k_hc_mixes_hc4_pre_ss<<<unsigned((T + 7) / 8), 256, 0, s>>>(
+            h_ss_in, raw_mix, scale, base, pre_out, post_out, comb_out, hc * H, iters, rms_eps, hc_eps, T);
+        return;
+    }
     if (hc == 4) {
         k_hc_mixes<true><<<unsigned(T), 256, 0, s>>>(h, raw_mix, scale, base, pre_out, post_out, comb_out,
                                                      hc, H, iters, rms_eps, hc_eps);
@@ -1053,6 +1097,182 @@ void ds41_bf16_to_f32(const __nv_bfloat16 * src, float * dst, size_t n, cudaStre
     }
     const unsigned grid = unsigned(std::min<size_t>((n + 255u) / 256u, 8192u));
     k_bf16_to_f32<<<grid, 256, 0, s>>>(src, dst, n);
+}
+
+namespace {
+
+template <int MAX_ITERS>
+__global__ void k_hc_pre_rmsnorm_ss_hc4(const float4 * __restrict__ h, const float * __restrict__ pre,
+                                        const float4 * __restrict__ norm_w, float4 * __restrict__ x_out,
+                                        uint2 * __restrict__ x_h_out, double * __restrict__ h_ss_out,
+                                        int H, int H4, float rms_eps) {
+    __shared__ double red_d[32];
+    __shared__ float red_f[8];
+    const int tid = int(threadIdx.x);
+    const int t = int(blockIdx.x);
+    const float * pt = pre + size_t(t) * 4u;
+    const float p0 = pt[0], p1 = pt[1], p2 = pt[2], p3 = pt[3];
+    const float4 * ht = h + size_t(t) * 4u * size_t(H4);
+
+    float4 xv[MAX_ITERS];
+    float h_ss_f = 0.0f;
+    float x_ss_f = 0.0f;
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+        const int d4 = it * 256 + tid;
+        if (d4 < H4) {
+            const float4 v0 = ht[size_t(d4)];
+            const float4 v1 = ht[size_t(H4) + size_t(d4)];
+            const float4 v2 = ht[size_t(2) * size_t(H4) + size_t(d4)];
+            const float4 v3 = ht[size_t(3) * size_t(H4) + size_t(d4)];
+            h_ss_f = __fmaf_rn(v0.x, v0.x, h_ss_f);
+            h_ss_f = __fmaf_rn(v0.y, v0.y, h_ss_f);
+            h_ss_f = __fmaf_rn(v0.z, v0.z, h_ss_f);
+            h_ss_f = __fmaf_rn(v0.w, v0.w, h_ss_f);
+            h_ss_f = __fmaf_rn(v1.x, v1.x, h_ss_f);
+            h_ss_f = __fmaf_rn(v1.y, v1.y, h_ss_f);
+            h_ss_f = __fmaf_rn(v1.z, v1.z, h_ss_f);
+            h_ss_f = __fmaf_rn(v1.w, v1.w, h_ss_f);
+            h_ss_f = __fmaf_rn(v2.x, v2.x, h_ss_f);
+            h_ss_f = __fmaf_rn(v2.y, v2.y, h_ss_f);
+            h_ss_f = __fmaf_rn(v2.z, v2.z, h_ss_f);
+            h_ss_f = __fmaf_rn(v2.w, v2.w, h_ss_f);
+            h_ss_f = __fmaf_rn(v3.x, v3.x, h_ss_f);
+            h_ss_f = __fmaf_rn(v3.y, v3.y, h_ss_f);
+            h_ss_f = __fmaf_rn(v3.z, v3.z, h_ss_f);
+            h_ss_f = __fmaf_rn(v3.w, v3.w, h_ss_f);
+            float4 s;
+            s.x = p0 * v0.x + p1 * v1.x + p2 * v2.x + p3 * v3.x;
+            s.y = p0 * v0.y + p1 * v1.y + p2 * v2.y + p3 * v3.y;
+            s.z = p0 * v0.z + p1 * v1.z + p2 * v2.z + p3 * v3.z;
+            s.w = p0 * v0.w + p1 * v1.w + p2 * v2.w + p3 * v3.w;
+            xv[it] = s;
+            x_ss_f += s.x * s.x + s.y * s.y + s.z * s.z + s.w * s.w;
+        }
+    }
+    const double h_ss = block_sum_f64(double(h_ss_f), red_d);
+    if (tid == 0) h_ss_out[t] = h_ss;
+
+#pragma unroll
+    for (int o = 16; o; o >>= 1) x_ss_f += __shfl_xor_sync(0xffffffffu, x_ss_f, o);
+    if ((tid & 31) == 0) red_f[tid >> 5] = x_ss_f;
+    __syncthreads();
+    float x_ss = (tid < 8) ? red_f[tid] : 0.0f;
+    if (tid < 32) {
+#pragma unroll
+        for (int o = 4; o; o >>= 1) x_ss += __shfl_xor_sync(0xffffffffu, x_ss, o);
+        if (tid == 0) red_f[0] = rsqrtf(x_ss / float(H) + rms_eps);
+    }
+    __syncthreads();
+    const float inv_x = red_f[0];
+
+    float4 * xo4 = x_out ? (x_out + size_t(t) * size_t(H4)) : nullptr;
+    uint2 * xho4 = x_h_out ? (x_h_out + size_t(t) * size_t(H4)) : nullptr;
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+        const int d4 = it * 256 + tid;
+        if (d4 < H4) {
+            const float4 wv = norm_w ? norm_w[d4] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            const float4 yv = make_float4(xv[it].x * inv_x * wv.x, xv[it].y * inv_x * wv.y,
+                                          xv[it].z * inv_x * wv.z, xv[it].w * inv_x * wv.w);
+            if (xo4) xo4[d4] = yv;
+            if (xho4) {
+                const __half2 lo = __floats2half2_rn(yv.x, yv.y);
+                const __half2 hi = __floats2half2_rn(yv.z, yv.w);
+                xho4[d4] = make_uint2(*reinterpret_cast<const unsigned int *>(&lo),
+                                      *reinterpret_cast<const unsigned int *>(&hi));
+            }
+        }
+    }
+}
+
+__global__ void k_pack_cand_bits(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst_bits,
+                                 int rows, int src_stride, int dst_stride, bool aligned_u64) {
+    const int c8 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (c8 >= dst_stride) return;
+    const int col0 = c8 * 8;
+    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+        const uint8_t * srow = src + size_t(r) * size_t(src_stride);
+        uint8_t out = 0u;
+        if (aligned_u64 && col0 + 8 <= src_stride) {
+            uint64_t v = *reinterpret_cast<const uint64_t *>(srow + col0);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                if ((v & 0xffu) != 0u) out |= uint8_t(1u << b);
+                v >>= 8;
+            }
+        } else {
+            const int rem = min(8, src_stride - col0);
+            for (int b = 0; b < rem; ++b) {
+                if (srow[col0 + b] != 0u) out |= uint8_t(1u << b);
+            }
+        }
+        dst_bits[size_t(r) * size_t(dst_stride) + size_t(c8)] = out;
+    }
+}
+
+__global__ void k_unpack_cand_bits(const uint8_t * __restrict__ src_bits, uint8_t * __restrict__ dst,
+                                   int rows, int src_stride, int dst_stride, bool aligned_u64) {
+    const int c8 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (c8 >= src_stride) return;
+    const int col0 = c8 * 8;
+    if (col0 >= dst_stride) return;
+    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+        const uint8_t byte = src_bits[size_t(r) * size_t(src_stride) + size_t(c8)];
+        uint8_t * drow = dst + size_t(r) * size_t(dst_stride);
+        if (aligned_u64 && col0 + 8 <= dst_stride) {
+            uint64_t out = 0u;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                out |= uint64_t((byte >> b) & 1u) << (b * 8);
+            }
+            *reinterpret_cast<uint64_t *>(drow + col0) = out;
+        } else {
+            const int rem = min(8, dst_stride - col0);
+            for (int b = 0; b < rem; ++b) drow[col0 + b] = uint8_t((byte >> b) & 1u);
+        }
+    }
+}
+
+}  // namespace
+
+bool ds41_hc_pre_rmsnorm_ss(const float * h, const float * pre, const float * norm_w,
+                            float * x_out, __half * x_h_out, double * h_ss_out,
+                            int hc, int H, float rms_eps, int T, cudaStream_t s) {
+    if (T <= 0 || H <= 0 || hc != 4 || !h_ss_out || (H & 3) != 0) return false;
+    const int H4 = H >> 2;
+    if (H4 > 2048) return false;
+    if ((reinterpret_cast<uintptr_t>(h) & 15u) != 0u ||
+        (norm_w && (reinterpret_cast<uintptr_t>(norm_w) & 15u) != 0u) ||
+        (x_out && (reinterpret_cast<uintptr_t>(x_out) & 15u) != 0u) ||
+        (x_h_out && (reinterpret_cast<uintptr_t>(x_h_out) & 7u) != 0u))
+        return false;
+    const auto * h4 = reinterpret_cast<const float4 *>(h);
+    const auto * w4 = reinterpret_cast<const float4 *>(norm_w);
+    auto * xo4 = reinterpret_cast<float4 *>(x_out);
+    auto * xho4 = reinterpret_cast<uint2 *>(x_h_out);
+    if (H4 <= 1280) {
+        k_hc_pre_rmsnorm_ss_hc4<5><<<unsigned(T), 256, 0, s>>>(h4, pre, w4, xo4, xho4, h_ss_out, H, H4, rms_eps);
+    } else {
+        k_hc_pre_rmsnorm_ss_hc4<8><<<unsigned(T), 256, 0, s>>>(h4, pre, w4, xo4, xho4, h_ss_out, H, H4, rms_eps);
+    }
+    return true;
+}
+
+void ds41_pack_cand_bits(const uint8_t * src, uint8_t * dst_bits, int rows, int src_stride, int dst_stride, cudaStream_t s) {
+    if (rows <= 0 || src_stride <= 0 || dst_stride <= 0) return;
+    if (dst_stride < (src_stride + 7) / 8)
+        throw std::runtime_error("ds41_pack_cand_bits: dst_stride smaller than packed row width");
+    const bool aligned_u64 = (src_stride % 8 == 0) && ((reinterpret_cast<uintptr_t>(src) & 7u) == 0u);
+    const dim3 grid(unsigned((dst_stride + 255) / 256), unsigned(std::min(rows, 65535)));
+    k_pack_cand_bits<<<grid, 256, 0, s>>>(src, dst_bits, rows, src_stride, dst_stride, aligned_u64);
+}
+
+void ds41_unpack_cand_bits(const uint8_t * src_bits, uint8_t * dst, int rows, int src_stride, int dst_stride, cudaStream_t s) {
+    if (rows <= 0 || src_stride <= 0 || dst_stride <= 0) return;
+    const bool aligned_u64 = (dst_stride % 8 == 0) && ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
+    const dim3 grid(unsigned((src_stride + 255) / 256), unsigned(std::min(rows, 65535)));
+    k_unpack_cand_bits<<<grid, 256, 0, s>>>(src_bits, dst, rows, src_stride, dst_stride, aligned_u64);
 }
 
 }  // namespace tqllm_cuda
