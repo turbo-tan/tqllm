@@ -400,6 +400,100 @@ void test_gdp_128x64_production_shape() {
     }
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     CHECK(max_diff(ref_out, d_out.download(ref_out.size())) < 1e-4);
+
+    // 3) Flash GDP shape (H=40, dk=128, dv=64) with decay_min = -20.0f lower-bound clamp
+    {
+        const int FH = 40, FT = 3;
+        const int fq = FH * dk, fk = FH * R * dk, fv = FH * R * dv, fch = fq + fk + fv;
+        const auto fq_r = rng.vec(size_t(FT * fq), 0.3f);
+        const auto fk_r = rng.vec(size_t(FT * fk), 0.3f);
+        const auto fv_r = rng.vec(size_t(FT * fv), 0.3f);
+        const auto fg = rng.vec(size_t(FT * FH * dv), 0.4f);
+        auto fal = rng.vec(size_t(FT * FH), 0.5f);
+        for (float & v : fal) v += 15.0f;  // force softplus(al + dt) * ssm_a < -20.0f on several heads
+        const auto fbe = rng.vec(size_t(FT * R * FH), 0.5f);
+        const auto fcw = rng.vec(size_t(fch * ck), 0.25f);
+        auto fa = rng.vec(FH, 0.5f);
+        for (float & v : fa) v = -2.0f - std::fabs(v);
+        const auto fdt = rng.vec(FH, 0.3f);
+        auto fsn = rng.vec(size_t(FH * dv), 0.1f);
+        for (float & v : fsn) v += 1.0f;
+        const float decay_min = -20.0f;
+
+        std::vector<float> fcs(size_t(fch * (ck - 1)), 0.0f), fS(size_t(FH * dk * dv), 0.0f);
+        std::vector<float> fref(size_t(FT * FH * dv), 0.0f);
+        std::vector<float> fqkv(static_cast<size_t>(fch)), fact(static_cast<size_t>(fch));
+        for (int t = 0; t < FT; ++t) {
+            std::memcpy(fqkv.data(), fq_r.data() + size_t(t * fq), size_t(fq) * 4);
+            std::memcpy(fqkv.data() + fq, fk_r.data() + size_t(t * fk), size_t(fk) * 4);
+            std::memcpy(fqkv.data() + fq + fk, fv_r.data() + size_t(t * fv), size_t(fv) * 4);
+            for (int c = 0; c < fch; ++c) {
+                float * st = fcs.data() + size_t(c * (ck - 1));
+                const float * w = fcw.data() + size_t(c * ck);
+                float acc = fqkv[size_t(c)] * w[ck - 1];
+                for (int j = 0; j < ck - 1; ++j) acc += st[j] * w[j];
+                for (int j = 0; j + 1 < ck - 1; ++j) st[j] = st[j + 1];
+                st[ck - 2] = fqkv[size_t(c)];
+                fact[size_t(c)] = silu(acc);
+            }
+            for (int h = 0; h < FH; ++h) {
+                float * sh = fS.data() + size_t(h * dk * dv);
+                float log_d = sp(fal[size_t(t * FH + h)] + fdt[size_t(h)]) * fa[size_t(h)];
+                if (log_d < decay_min) log_d = decay_min;
+                const float decay = std::exp(log_d);
+                for (int idx = 0; idx < dk * dv; ++idx) sh[idx] *= decay;
+                for (int r = 0; r < R; ++r) {
+                    const float * kr = fact.data() + fq + size_t((r * FH + h) * dk);
+                    const float * vr = fact.data() + fq + fk + size_t((r * FH + h) * dv);
+                    double ss = 0.0;
+                    for (int i = 0; i < dk; ++i) ss += double(kr[i]) * double(kr[i]);
+                    const float ik = float(1.0 / std::sqrt(ss + 1e-6));
+                    for (int i = 0; i < dk; ++i) kn[size_t(i)] = kr[i] * ik;
+                    const float b = sig(fbe[size_t((t * R + r) * FH + h)]);
+                    std::fill(mem.begin(), mem.end(), 0.0f);
+                    for (int i = 0; i < dk; ++i)
+                        for (int j = 0; j < dv; ++j) mem[size_t(j)] += sh[i * dv + j] * kn[size_t(i)];
+                    for (int j = 0; j < dv; ++j) mem[size_t(j)] = b * (vr[j] - mem[size_t(j)]);
+                    for (int i = 0; i < dk; ++i)
+                        for (int j = 0; j < dv; ++j) sh[i * dv + j] += kn[size_t(i)] * mem[size_t(j)];
+                }
+                const float * qh = fact.data() + size_t(h * dk);
+                double qss = 0.0;
+                for (int i = 0; i < dk; ++i) qss += double(qh[i]) * double(qh[i]);
+                const float iq = float(1.0 / std::sqrt(qss + 1e-6)) * q_scale;
+                for (int i = 0; i < dk; ++i) qn[size_t(i)] = qh[i] * iq;
+                float * oh = fref.data() + size_t((t * FH + h) * dv);
+                double oss = 0.0;
+                for (int j = 0; j < dv; ++j) {
+                    double acc = 0.0;
+                    for (int i = 0; i < dk; ++i) acc += double(sh[i * dv + j]) * double(qn[size_t(i)]);
+                    oh[j] = float(acc) * silu(fg[size_t((t * FH + h) * dv + j)]);
+                    oss += double(oh[j]) * double(oh[j]);
+                }
+                const float io = float(1.0 / std::sqrt(oss / double(dv) + 1e-5));
+                for (int j = 0; j < dv; ++j) oh[j] *= io * fsn[size_t(h * dv + j)];
+            }
+        }
+        DevBuf<float> df_qr(fq_r.size()), df_kr(fk_r.size()), df_vr(fv_r.size());
+        DevBuf<float> df_qa(fq_r.size()), df_ka(fk_r.size()), df_va(fv_r.size());
+        DevBuf<float> df_g(fg.size()), df_al(fal.size()), df_be(fbe.size());
+        DevBuf<float> df_cw(fcw.size()), df_cs(size_t(fch * (ck - 1))), df_a(FH), df_dt(FH), df_sn(fsn.size());
+        DevBuf<float> df_s(fS.size()), df_out(fref.size());
+        df_qr.upload(fq_r); df_kr.upload(fk_r); df_vr.upload(fv_r);
+        df_g.upload(fg); df_al.upload(fal); df_be.upload(fbe);
+        df_cw.upload(fcw); df_a.upload(fa); df_dt.upload(fdt); df_sn.upload(fsn);
+        CHECK(cudaMemset(df_cs.p, 0, df_cs.n * 4) == cudaSuccess);
+        CHECK(cudaMemset(df_s.p, 0, df_s.n * 4) == cudaSuccess);
+        gdp_conv1d_silu(df_qr.p, df_kr.p, df_vr.p, df_cw.p, df_cs.p, df_qa.p, df_ka.p, df_va.p, FH, dk, dv, R, ck, FT, nullptr);
+        gdp_recurrence_mamba2(df_qa.p, df_ka.p, df_va.p, df_g.p, df_al.p, df_be.p, df_a.p, df_dt.p, df_sn.p,
+                              df_s.p, df_out.p, FH, dk, dv, R, decay_min, 1e-5f, FT, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const double df_diff = max_diff(fref, df_out.download(fref.size()));
+        const double dfs_diff = max_diff(fS, df_s.download(fS.size()));
+        std::fprintf(stderr, "nemochonk-cuda: Flash GDP 40x128x64 (decay_min=-20) max_diff=%.7f state_diff=%.7f\n", df_diff, dfs_diff);
+        CHECK(df_diff < 1e-4);
+        CHECK(dfs_diff < 1e-4);
+    }
 }
 
 void test_dsa_indexer_and_sparse_mqa() {
@@ -525,6 +619,156 @@ void test_dsa_indexer_and_sparse_mqa() {
     CHECK(dl_topk_1b.download(size_t(n_tok * long_k)) == dl_topk_mb.download(size_t(n_tok * long_k)));
     const double d_split = max_diff(dl_out_nosplit.download(l_q.size()), dl_out_split.download(l_q.size()));
     std::fprintf(stderr, "nemochonk-cuda: DSA 20K multi-block topk=EXACT, Split-K 16x256 MQA diff=%.7f\n", d_split);
+    CHECK(d_split < 1e-5);
+}
+
+void test_dsa_flash_32x256_and_128x8() {
+    // Flash 422B specialized kernels: n_head = 32, head_dim = 256 (2x16 head groups) + idx_h = 8, idx_d = 128 (tile_t = 4).
+    Rng rng;
+    auto round_bf16 = [](float x) -> float {
+        return __bfloat162float(__float2bfloat16_rn(x));
+    };
+
+    const int n_head = 32, head_dim = 256, idx_h = 8, idx_d = 128, top_k = 16, seq = 48, n_tok = 6;  // n_tok=6 > tile 4
+    const int pos = seq - n_tok;
+    const auto k_all = rng.vec(size_t(seq * head_dim), 0.3f);
+    const auto v_all = rng.vec(size_t(seq * head_dim), 0.3f);
+    auto ik_all = rng.vec(size_t(seq * idx_d), 0.3f);
+    for (int j = 8; j <= 13; ++j) std::fill_n(ik_all.data() + size_t(j * idx_d), idx_d, 0.0f);
+    std::vector<float> ik_bf16(ik_all.size());
+    for (size_t i = 0; i < ik_all.size(); ++i) ik_bf16[i] = round_bf16(ik_all[i]);
+
+    const auto q = rng.vec(size_t(n_tok * n_head * head_dim), 0.3f);
+    const auto iq = rng.vec(size_t(n_tok * idx_h * idx_d), 0.3f);
+    const auto iw = rng.vec(size_t(n_tok * idx_h), 0.5f);
+
+    const float w_scale = 1.0f / std::sqrt(float(idx_h * idx_d));
+    const float scale = 1.0f / std::sqrt(float(head_dim));
+    std::vector<int> ref_topk(size_t(n_tok * top_k));
+    std::vector<float> ref_sparse(size_t(n_tok * n_head * head_dim), 0.0f);
+    std::vector<float> ref_dense(size_t(n_tok * n_head * head_dim), 0.0f);
+    for (int t = 0; t < n_tok; ++t) {
+        const int vlen = pos + t + 1;
+        std::vector<std::pair<float, int>> scored(vlen);
+        for (int j = 0; j < vlen; ++j) {
+            float s = 0.0f;
+            for (int h = 0; h < idx_h; ++h) {
+                float dot = 0.0f;
+                for (int d = 0; d < idx_d; ++d)
+                    dot += iq[size_t((t * idx_h + h) * idx_d + d)] * ik_bf16[size_t(j * idx_d + d)];
+                if (dot > 0.0f) s += dot * (iw[size_t(t * idx_h + h)] * w_scale);
+            }
+            scored[size_t(j)] = {s, j};
+        }
+        std::stable_sort(scored.begin(), scored.end(), [](const auto & a, const auto & b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        int * row_k = ref_topk.data() + size_t(t * top_k);
+        for (int i = 0; i < top_k; ++i) row_k[i] = scored[size_t(i)].second;
+        std::sort(row_k, row_k + top_k);
+
+        for (int h = 0; h < n_head; ++h) {
+            const float * qh = q.data() + size_t((t * n_head + h) * head_dim);
+            // Sparse MQA
+            std::vector<float> sc(top_k);
+            float mx = -1e30f;
+            for (int i = 0; i < top_k; ++i) {
+                const int j = row_k[i];
+                float dot = 0.0f;
+                for (int d = 0; d < head_dim; ++d) dot += qh[d] * k_all[size_t(j * head_dim + d)];
+                sc[size_t(i)] = dot * scale;
+                mx = std::max(mx, sc[size_t(i)]);
+            }
+            float sum = 0.0f;
+            for (float & v : sc) { v = std::exp(v - mx); sum += v; }
+            for (int i = 0; i < top_k; ++i) {
+                const float p = sc[size_t(i)] / sum;
+                const int j = row_k[i];
+                for (int d = 0; d < head_dim; ++d)
+                    ref_sparse[size_t((t * n_head + h) * head_dim + d)] += p * v_all[size_t(j * head_dim + d)];
+            }
+            // Dense MQA
+            std::vector<float> dsc(vlen);
+            float dmx = -1e30f;
+            for (int j = 0; j < vlen; ++j) {
+                float dot = 0.0f;
+                for (int d = 0; d < head_dim; ++d) dot += qh[d] * k_all[size_t(j * head_dim + d)];
+                dsc[size_t(j)] = dot * scale;
+                dmx = std::max(dmx, dsc[size_t(j)]);
+            }
+            float dsum = 0.0f;
+            for (float & v : dsc) { v = std::exp(v - dmx); dsum += v; }
+            for (int j = 0; j < vlen; ++j) {
+                const float p = dsc[size_t(j)] / dsum;
+                for (int d = 0; d < head_dim; ++d)
+                    ref_dense[size_t((t * n_head + h) * head_dim + d)] += p * v_all[size_t(j * head_dim + d)];
+            }
+        }
+    }
+
+    DevBuf<float> d_k(k_all.size()), d_v(v_all.size()), d_ik(ik_all.size());
+    DevBuf<__nv_bfloat16> d_kc(k_all.size()), d_vc(v_all.size()), d_ikc(ik_all.size());
+    DevBuf<float> d_q(q.size()), d_iq(iq.size()), d_iw(iw.size());
+    DevBuf<float> d_scores(size_t(n_tok * seq)), d_out_s(ref_sparse.size()), d_out_d(ref_dense.size());
+    DevBuf<int> d_topk(ref_topk.size());
+    d_k.upload(k_all); d_v.upload(v_all); d_ik.upload(ik_all);
+    d_q.upload(q); d_iq.upload(iq); d_iw.upload(iw);
+
+    dsa_kv_write(d_k.p, d_v.p, d_ik.p, d_kc.p, d_vc.p, d_ikc.p, head_dim, idx_d, 0, seq, nullptr);
+    dsa_indexer_topk(d_iq.p, d_iw.p, d_ikc.p, d_scores.p, d_topk.p, idx_h, idx_d, pos, n_tok, top_k, nullptr);
+    dsa_sparse_mqa(d_q.p, d_kc.p, d_vc.p, d_topk.p, d_out_s.p, n_head, head_dim, pos, n_tok, top_k, scale, nullptr);
+    dsa_dense_mqa(d_q.p, d_kc.p, d_vc.p, d_out_d.p, n_head, head_dim, pos, n_tok, scale, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    CHECK(d_topk.download(ref_topk.size()) == ref_topk);
+    const double ds = max_diff(ref_sparse, d_out_s.download(ref_sparse.size()));
+    const double dd = max_diff(ref_dense, d_out_d.download(ref_dense.size()));
+    std::fprintf(stderr, "nemochonk-cuda: Flash DSA 32x256 + 128x8 (n=%d) sparse_diff=%.6f dense_diff=%.6f\n", n_tok, ds, dd);
+    CHECK(ds < 5e-3 && dd < 5e-3);
+
+    // Long-context (>16K) multi-block top-K + Split-K 32x256 sparse MQA parity (n=5 > tile 4)
+    const int long_seq = 20000, long_k = 2048, ln = 5;
+    std::vector<float> l_k(size_t(long_seq * head_dim)), l_v(size_t(long_seq * head_dim)), l_ik(size_t(long_seq * idx_d));
+    for (size_t i = 0; i < l_k.size(); ++i) {
+        l_k[i] = 0.25f * std::sin(float(i % 257) * 0.13f + float(i / 256) * 0.01f);
+        l_v[i] = 0.25f * std::cos(float(i % 257) * 0.11f + float(i / 256) * 0.02f);
+    }
+    for (int j = 0; j < long_seq; ++j) {
+        const bool tie_band = (j >= 1000 && j < 4000);
+        for (int d = 0; d < idx_d; ++d) {
+            l_ik[size_t(j * idx_d + d)] = tie_band ? 0.0f : (0.3f * std::sin(float(j * 7 + d * 13) * 0.01f));
+        }
+    }
+    const auto l_q = rng.vec(size_t(ln * n_head * head_dim), 0.3f);
+    const auto l_iq = rng.vec(size_t(ln * idx_h * idx_d), 0.3f);
+    const auto l_iw = rng.vec(size_t(ln * idx_h), 0.5f);
+
+    DevBuf<float> dl_k(l_k.size()), dl_v(l_v.size()), dl_ik(l_ik.size());
+    DevBuf<__nv_bfloat16> dl_kc(l_k.size()), dl_vc(l_v.size()), dl_ikc(l_ik.size());
+    DevBuf<float> dl_q(l_q.size()), dl_iq(l_iq.size()), dl_iw(l_iw.size());
+    DevBuf<float> dl_scores(size_t(ln) * size_t(long_seq));
+    DevBuf<int> dl_topk_1b(size_t(ln * long_k)), dl_topk_mb(size_t(ln * long_k));
+    DevBuf<uint32_t> dl_topk_scr(size_t(ln) * size_t(kDsaTopkScratchStride));
+    DevBuf<float> dl_out_nosplit(l_q.size()), dl_out_split(l_q.size());
+    DevBuf<float> dl_mqa_scr(size_t(ln) * size_t(kDsaMqaMaxSplits) * size_t(n_head) * size_t(kDsaMqaSplitStride));
+    dl_k.upload(l_k); dl_v.upload(l_v); dl_ik.upload(l_ik);
+    dl_q.upload(l_q); dl_iq.upload(l_iq); dl_iw.upload(l_iw);
+
+    dsa_kv_write(dl_k.p, dl_v.p, dl_ik.p, dl_kc.p, dl_vc.p, dl_ikc.p, head_dim, idx_d, 0, long_seq, nullptr);
+    dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_scores.p, dl_topk_1b.p, idx_h, idx_d,
+                     long_seq - ln, ln, long_k, nullptr, nullptr);
+    dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_scores.p, dl_topk_mb.p, idx_h, idx_d,
+                     long_seq - ln, ln, long_k, nullptr, dl_topk_scr.p);
+    dsa_sparse_mqa(dl_q.p, dl_kc.p, dl_vc.p, dl_topk_mb.p, dl_out_nosplit.p,
+                   n_head, head_dim, long_seq - ln, ln, long_k, scale, nullptr, nullptr);
+    dsa_sparse_mqa(dl_q.p, dl_kc.p, dl_vc.p, dl_topk_mb.p, dl_out_split.p,
+                   n_head, head_dim, long_seq - ln, ln, long_k, scale, nullptr, dl_mqa_scr.p);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    CHECK(dl_topk_1b.download(size_t(ln * long_k)) == dl_topk_mb.download(size_t(ln * long_k)));
+    const double d_split = max_diff(dl_out_nosplit.download(l_q.size()), dl_out_split.download(l_q.size()));
+    std::fprintf(stderr, "nemochonk-cuda: Flash DSA 20K multi-block 128x8 topk=EXACT, Split-K 32x256 MQA diff=%.7f\n", d_split);
     CHECK(d_split < 1e-5);
 }
 
@@ -905,6 +1149,7 @@ int main() {
     test_layernorm_production_dim();
     test_gdp_128x64_production_shape();
     test_dsa_indexer_and_sparse_mqa();
+    test_dsa_flash_32x256_and_128x8();
     test_2mat_host_tier_cpu_exec_mxfp4();
     test_mtp_cat_norms_and_hc_raw_out();
     test_mtp_draft_prob_kernels();

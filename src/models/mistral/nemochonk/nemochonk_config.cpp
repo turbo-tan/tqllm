@@ -35,18 +35,16 @@ std::vector<NemoChonkLayerCfg> parse_hybrid_pattern(const std::string & pattern,
 }
 
 void check_tensor(const GgufFile & g, const std::string & name, const std::vector<uint64_t> & want_ne,
-                  bool allow_squeezed = false, bool exact_rank = false) {
+                  bool allow_squeezed = false) {
     const auto it = g.tensors.find(name);
     if (it == g.tensors.end())
         throw std::runtime_error("nemochonk: missing required tensor " + name);
     const auto & t = it->second;
-    // Allow trailing singleton dimensions unless `exact_rank` (routed expert stacks require exact 3-D).
+    // Allow trailing singleton dimensions (GGUF exporters like ggml-org emit 4-D [cols, rows, E, 1] expert stacks).
     std::vector<uint64_t> norm_ne = t.ne;
-    if (!exact_rank) {
-        while (norm_ne.size() > want_ne.size() && norm_ne.back() == 1) norm_ne.pop_back();
-    }
+    while (norm_ne.size() > want_ne.size() && norm_ne.back() == 1) norm_ne.pop_back();
     bool shape_ok = (norm_ne == want_ne);
-    if (!shape_ok && allow_squeezed && !exact_rank) {
+    if (!shape_ok && allow_squeezed) {
         std::vector<uint64_t> sq;
         for (uint64_t d : t.ne) if (d != 1) sq.push_back(d);
         shape_ok = (sq == want_ne);
@@ -620,8 +618,8 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
                 check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnLatentDown), {H, L});
                 check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnLatentUp), {L, H});
                 check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnRoutedNorm), {L});
-                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps), {L, F, E}, false, /*exact_rank=*/true);
-                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps), {F, L, E}, false, /*exact_rank=*/true);
+                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps), {L, F, E});
+                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps), {F, L, E});
                 if (cfg.n_expert_shared > 0) {
                     check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpShexp), {H, F});
                     check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownShexp), {F, H});
@@ -655,14 +653,15 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::IdxAttnK), {H, id});
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::IdxProj), {H, ih});
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnNorm), {H});
-        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnPreExpNorm), {H});
+        const std::string mtp_pre_exp = nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnPreExpNorm);
+        if (g.tensors.count(mtp_pre_exp) > 0) check_tensor(g, mtp_pre_exp, {H});
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnGateInp), {H, E});
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::ExpProbsBias), {E});
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnLatentDown), {H, L});
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnLatentUp), {L, H});
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnRoutedNorm), {L});
-        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps), {L, F, E}, false, /*exact_rank=*/true);
-        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps), {F, L, E}, false, /*exact_rank=*/true);
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps), {L, F, E});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps), {F, L, E});
         if (cfg.n_expert_shared > 0) {
             check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpShexp), {H, F});
             check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownShexp), {F, H});

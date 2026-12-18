@@ -39,7 +39,8 @@ struct Vision {
     size_t cache_bytes = 0;
     uint64_t cache_tick = 0;
     std::mutex mu;
-    uint32_t pad_id = 0;  // <|image_pad|>
+    uint32_t pad_id = 0;     // <|image_pad|> / [IMG]
+    uint32_t end_id = ~0u;   // optional trailing text sentinel (e.g. [IMG_END] for llama.cpp Pixtral mmproj)
 };
 inline Vision *& vision() {
     static Vision * v = nullptr;
@@ -233,6 +234,7 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
             const auto & e = enc[k++];
             images.spans.push_back({uint32_t(out.size()), e.nx, e.ny, e.d, e.key});
             out.insert(out.end(), size_t(e.nx) * size_t(e.ny), v->pad_id);
+            if (v->end_id != ~0u) out.push_back(v->end_id);
         } else {
             out.push_back(prompt[i]);
         }

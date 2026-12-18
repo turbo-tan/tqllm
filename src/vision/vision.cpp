@@ -485,8 +485,13 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string & mmproj, c
     if (it->second.str == "qwen3vl_merger") return std::make_unique<Qwen3VL>(f, stream);
     if (it->second.str == "deepseek41v") return make_deepseek41_vision(f, stream);
     if (it->second.str == "nemochonk_pixtral") return make_nemochonk_vision_gguf(f, stream);
+    if (it->second.str == "pixtral") {
+        if (f.tensors.count("mm.patch_merger.weight") == 0)
+            throw std::runtime_error("mmproj: pixtral checkpoint missing mm.patch_merger.weight (only PatchMerger pixtral/NemoChonk mmproj is supported)");
+        return make_nemochonk_vision_gguf(f, stream);
+    }
     throw std::runtime_error("mmproj: unsupported projector_type '" + it->second.str +
-                             "' (supported: qwen3vl_merger, deepseek41v, nemochonk_pixtral)");
+                             "' (supported: qwen3vl_merger, deepseek41v, nemochonk_pixtral, pixtral with mm.patch_merger.weight)");
 }
 
 }  // namespace tqllm

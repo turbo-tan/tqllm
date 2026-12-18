@@ -559,9 +559,10 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
         check_nemochonk_split(*comm, g, cfg, c, o, margin);
 
         const size_t fr = device_free_bytes();
-        const uint64_t fixed = std::max(uint64_t(1) << 30, margin);
         const bool use_mtp = nemochonk_use_mtp(cfg, o);
         const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp);
+        const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
+        const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
         const bool is_last = (comm->rank() == comm->world() - 1);
         const uint64_t my_fixed = fixed + (is_last ? plan.head_bytes : 0u);
         const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0u;

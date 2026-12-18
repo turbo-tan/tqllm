@@ -25,6 +25,9 @@ public:
     virtual int align() const = 0;  // patch * merge: input pixels per output token along each axis
     // Placeholder special token emitted by the model's chat template (single token ID in the tokenizer).
     virtual const char * pad_token() const { return "<|image_pad|>"; }
+    // Optional trailing text token appended immediately after the image embedding span (e.g. "[IMG_END]" for
+    // llama.cpp Pixtral mmproj files that store img_break but rely on the text model's token_embd for img_end).
+    virtual const char * end_token() const { return nullptr; }
     virtual int min_tokens() const { return 0; }
     virtual int max_tokens() const { return 0; }
     // token budget per image (llama.cpp image_min_tokens / image_max_tokens; <= 0 keeps the current/model default)

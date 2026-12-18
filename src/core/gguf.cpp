@@ -193,8 +193,16 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
     }
 }
 
+static bool is_expert_stack_rank(const GgufTensor & t) {
+    if (t.ne.size() < 3 || t.ne[0] == 0 || t.ne[1] == 0) return false;
+    for (size_t i = 3; i < t.ne.size(); ++i) {
+        if (t.ne[i] != 1) return false;
+    }
+    return true;
+}
+
 uint64_t gguf_expert_count(const GgufTensor & t) {
-    return t.ne.size() == 3 ? t.ne[2] : 0;
+    return is_expert_stack_rank(t) ? t.ne[2] : 0;
 }
 
 std::string gguf_shape_string(const GgufTensor & t) {
@@ -207,9 +215,8 @@ std::string gguf_shape_string(const GgufTensor & t) {
 }
 
 GgufTensor gguf_expert_slice(const GgufTensor & t, uint64_t idx, const std::string & name) {
-    if (t.ne.size() != 3)
-        throw std::runtime_error(name + ": not a 3-D expert tensor (ne.size()=" +
-                                 std::to_string(t.ne.size()) + ")");
+    if (!is_expert_stack_rank(t))
+        throw std::runtime_error(name + ": not a 3-D expert tensor (shape=" + gguf_shape_string(t) + ")");
     const uint64_t n_experts = t.ne[2];
     if (n_experts == 0)
         throw std::runtime_error(name + ": expert tensor with zero experts");
@@ -224,25 +231,29 @@ GgufTensor gguf_expert_slice(const GgufTensor & t, uint64_t idx, const std::stri
     // One expert is the [cols, rows] matrix t.ne[0] x t.ne[1]. Its element count must divide
     // into whole quant blocks, otherwise the expert boundary would fall inside a block and no
     // slice could address it independently.
-    const uint64_t per_expert_elems = t.ne[0] * t.ne[1];
+    const uint64_t per_expert_elems = checked_mul(t.ne[0], t.ne[1], name);
     if (per_expert_elems == 0 || per_expert_elems % blk)
         throw std::runtime_error(name + ": per-expert element count " +
                                  std::to_string(per_expert_elems) + " is not a multiple of the " +
                                  std::to_string(blk) + "-element block of type " +
                                  std::to_string(t.type));
-    const uint64_t per_expert_bytes = per_expert_elems / blk * bpb;
+    const uint64_t per_expert_bytes = checked_mul(per_expert_elems / blk, bpb, name);
 
     // Cross-check against the whole-tensor byte count computed at open time. If these disagree
     // the layout assumption is wrong and every expert would be read from the wrong place.
-    if (per_expert_bytes * n_experts != t.bytes)
+    if (checked_mul(per_expert_bytes, n_experts, name) != t.bytes)
         throw std::runtime_error(name + ": expert slice bytes (" + std::to_string(per_expert_bytes) +
                                  " x " + std::to_string(n_experts) + ") != tensor bytes (" +
                                  std::to_string(t.bytes) + ")");
 
+    const uint64_t delta = checked_mul(idx, per_expert_bytes, name);
+    if (t.offset > std::numeric_limits<uint64_t>::max() - delta)
+        throw std::runtime_error(name + ": expert slice offset overflow");
+
     GgufTensor s;
     s.type = t.type;
     s.ne = {t.ne[0], t.ne[1]};
-    s.offset = t.offset + idx * per_expert_bytes;
+    s.offset = t.offset + delta;
     s.file = t.file;
     s.bytes = per_expert_bytes;
     if (t.make_slice) {

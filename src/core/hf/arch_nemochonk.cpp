@@ -462,7 +462,9 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
         T[d + "indexer.proj.weight"] = h.matrix(sm + "attention.indexer.weights_proj");
 
         T[d + "ffn_norm.weight"] = h.norm(sm + "ffn_norm.weight", false);
-        T[d + "ffn_pre_exp_norm.weight"] = h.norm(sm + "shortcut_moe_pre_norm.weight", false);
+        if (h.has(sm + "shortcut_moe_pre_norm.weight")) {
+            T[d + "ffn_pre_exp_norm.weight"] = h.norm(sm + "shortcut_moe_pre_norm.weight", false);
+        }
         T[d + "ffn_gate_inp.weight"] = h.matrix(sm + "gate");
         T[d + "exp_probs_b.bias"] = h.norm(sm + "router_biases", false);
         T[d + "ffn_latent_down.weight"] = h.matrix(sm + "routed_expert_down_proj");

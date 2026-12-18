@@ -88,7 +88,7 @@ struct NemoChonkLayer {
     const float * hc_attn_write = nullptr;
     const float * hc_attn_mix = nullptr;
 
-    // Mixer projections (GDP or DSA-MQA) + optional row-fused BF16/F16/F32 super-matrices (zero extra VRAM)
+    // Mixer projections (GDP or DSA-MQA) + optional row-fused BF16/F16/F32/Q8_0 super-matrices (zero extra VRAM)
     Mat wq{}, wk{}, wv{}, wo{};
     Mat gdp_fused{};  // [q_dim + k_dim + v_dim + inner + H_gdp + R*H_gdp, hidden]
     Mat dsa_fused{};  // [n_head*D + D + D + idx_dim + idx_n_head, hidden]
@@ -371,12 +371,17 @@ struct NemoChonkCuda final : Engine {
     int n_local_moe = 0;
     std::vector<std::unique_ptr<MappedGguf>> maps;
     size_t host_tier_total_experts_b = 0;
+    size_t host_tier_model_experts_b = 0;
+    size_t host_tier_model_total_b = 0;
     size_t host_tier_vram_bank_b = 0;
     size_t host_tier_reserve_b = 0;
     int host_tier_min_viable_chunks = 0;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_partial_ram = false;
+    bool host_tier_scan_bypass = false;
+    bool host_tier_copy_back = false;
+    std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
     std::unique_ptr<MixedExpertCache> bank;
@@ -441,7 +446,7 @@ struct NemoChonkCuda final : Engine {
     size_t dsa_idx_scores_cap = 0;
     int * dsa_topk_ids = nullptr;             // [chunk, idx_top_k]
     uint32_t * dsa_topk_scratch = nullptr;    // [kNemoChonkIdxChunk, kDsaTopkScratchStride]
-    float * dsa_mqa_split_scratch = nullptr;  // [kNemoChonkVerifyMax, kDsaMqaMaxSplits, 16, kDsaMqaSplitStride]
+    float * dsa_mqa_split_scratch = nullptr;  // [kDsaMqaMaxSplitTokens, kDsaMqaMaxSplits, n_head, kDsaMqaSplitStride]
 
     // MoE fused pre-projection + grouped GEMM + dedup maps
     float * moe_pre_out = nullptr;     // [chunk, n_expert + latent_dim]

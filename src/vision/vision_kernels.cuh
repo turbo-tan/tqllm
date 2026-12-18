@@ -38,7 +38,8 @@ void vis_unfold_merge(const float * x, float * out, int ph, int pw, int d, int m
 void vis_assemble_ds41(const float * grid, const float * img_start, const float * image_newline, const float * img_end,
                        float * out, int nx, int ny, int proj, cudaStream_t);
 // Mistral/Pixtral reading-order sentinel assembly:
-// (row r: grid[r * nx .. +nx], img_break)_{r=0..ny-2} + (grid[(ny-1)*nx .. +nx], img_end) -> out[ny * (nx + 1), proj].
+// (row r: grid[r * nx .. +nx], img_break)_{r=0..ny-2} + (grid[(ny-1)*nx .. +nx], [img_end])
+// -> out[ny * (nx + 1), proj] when img_end != nullptr, or out[ny * (nx + 1) - 1, proj] when img_end == nullptr.
 void vis_assemble_pixtral(const float * grid, const float * img_break, const float * img_end,
                           float * out, int nx, int ny, int proj, cudaStream_t);
 

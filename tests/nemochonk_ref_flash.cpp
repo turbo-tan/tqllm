@@ -1,0 +1,241 @@
+// Flash-style canonical GGUF parity tests: 4-D trailing-singleton experts [L, F, E, 1], Q8_0 dense weights
+// (Q8_0 fusion + I8H expansion plan), router_bias_space="logit", ssm.decay_min=-20.0, and post-attention MTP
+// (blk.<N> without ffn_pre_exp_norm.weight).
+#include "nemochonk_test_util.hpp"
+
+#include "gguf.hpp"
+#include "nemochonk_config.hpp"
+#include "nemochonk_cpu_ref.hpp"
+#include "nemochonk_plan.hpp"
+
+#ifdef NEMOCHONK_TEST_CUDA
+#include "engine.hpp"
+#include "nemochonk_cuda.hpp"
+#include "tqllm/model.hpp"
+#include <cuda_runtime.h>
+#endif
+
+#include <cstdio>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace nemochonk_test {
+
+void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std::vector<int32_t> & ids) {
+    using namespace tqllm;
+    Rng frng;
+    frng.state = 0x517cc1b727220a95ull;
+    GgufWriter gf;
+    const int D = TinyDims::hidden, V = TinyDims::vocab, S = TinyDims::hc_mult;
+    const int nh = TinyDims::n_head, hd = TinyDims::head_dim, ih = TinyDims::idx_n_head, id = TinyDims::idx_head_dim;
+    const int gh = TinyDims::gdp_h, gdk = TinyDims::gdp_dk, gdv = TinyDims::gdp_dv, gr = TinyDims::gdp_r, ck = TinyDims::gdp_conv_k;
+    const int E = TinyDims::n_expert, L = TinyDims::latent, Fe = TinyDims::ff_exp, Fd = 256;  // Fd=256 >= dsa_fused rows (210) so Q8_0 dsa_fused fuses too!
+
+    gf.kv_str("general.architecture", "nemochonk");
+    gf.kv_u32("nemochonk.block_count", 5);  // 4 trunk + 1 nextn MTP at blk.4
+    gf.kv_u32("nemochonk.nextn_predict_layers", 1);
+    gf.kv_u32("nemochonk.context_length", 128);
+    gf.kv_u32("nemochonk.embedding_length", D);
+    gf.kv_u32("nemochonk.vocab_size", V);
+    gf.kv_u32("nemochonk.attention.head_count", nh);
+    gf.kv_u32_arr("nemochonk.attention.head_count_kv", {0, 0, 1, 0, 1});
+    gf.kv_u32("nemochonk.attention.key_length", hd);
+    gf.kv_u32("nemochonk.attention.value_length", hd);
+    gf.kv_f32("nemochonk.attention.layer_norm_rms_epsilon", 1e-5f);
+    gf.kv_f32("nemochonk.attention.layer_norm_epsilon", 1e-6f);
+    gf.kv_u32("nemochonk.attention.indexer.head_count", ih);
+    gf.kv_u32("nemochonk.attention.indexer.key_length", id);
+    gf.kv_u32("nemochonk.attention.indexer.top_k", TinyDims::idx_top_k);
+    gf.kv_u32("nemochonk.ssm.conv_kernel", ck);
+    gf.kv_u32("nemochonk.ssm.group_count", gh);
+    gf.kv_u32("nemochonk.ssm.state_size", gdk);
+    gf.kv_u32("nemochonk.ssm.inner_size", gh * gdv);
+    gf.kv_f32("nemochonk.ssm.decay_min", -20.0f);
+    gf.kv_u32("nemochonk.hyper_connection.count", S);
+    gf.kv_u32("nemochonk.expert_count", E);
+    gf.kv_u32("nemochonk.expert_used_count", TinyDims::n_expert_used);
+    gf.kv_u32("nemochonk.expert_shared_count", 1);
+    gf.kv_u32("nemochonk.moe_latent_size", L);
+    gf.kv_f32("nemochonk.expert_weights_scale", TinyDims::routed_scale);
+    gf.kv_u32("nemochonk.expert_weights_norm", 1);
+    gf.kv_str("nemochonk.router_bias_space", "logit");
+    gf.kv_f32("nemochonk.squared_relu_tanh_clamp_scale", TinyDims::relu_clamp);
+    gf.kv_u32_arr("nemochonk.feed_forward_length", {uint32_t(Fd), 0, 0, 0, 0});
+    gf.kv_u32_arr("nemochonk.expert_feed_forward_length", {0, 0, uint32_t(Fe), 0, uint32_t(Fe)});
+    gf.kv_u32("tokenizer.ggml.eos_token_id", 2);
+
+    auto add_q8 = [&](const std::string & name, int rows, int cols, float scale = 0.15f) {
+        const auto w = frng.vec(size_t(rows) * size_t(cols), scale);
+        gf.add_tensor(name, GGML_Q8_0, {uint64_t(cols), uint64_t(rows), 1, 1}, to_q8_0_bytes(w, rows, cols));
+    };
+    auto add_f32v = [&](const std::string & name, int n, float bias = 0.0f, float scale = 0.05f) {
+        auto v = frng.vec(size_t(n), scale);
+        for (float & x : v) x += bias;
+        gf.add_tensor(name, GGML_F32, {uint64_t(n), 1, 1, 1}, to_f32_bytes(v));
+    };
+    auto add_hc = [&](const std::string & prefix) {
+        add_f32v(prefix + "_read.weight", S, 0.5f, 0.1f);
+        add_f32v(prefix + "_write.weight", S, 1.0f, 0.1f);
+        std::vector<float> mat(size_t(S * S), 0.0f);
+        for (int s = 0; s < S; ++s) mat[size_t(s * S + s)] = 0.95f;
+        gf.add_tensor(prefix + "_mix.weight", GGML_F32, {uint64_t(S), uint64_t(S), 1, 1}, to_f32_bytes(mat));
+    };
+    auto add_mxfp4_exps_4d = [&](const std::string & pl) {
+        std::vector<char> up_all, dn_all;
+        for (int e = 0; e < E; ++e) {
+            const auto q1 = quantize_mxfp4_both(frng.vec(size_t(Fe) * size_t(L), 0.2f), Fe, L);
+            const auto q2 = quantize_mxfp4_both(frng.vec(size_t(L) * size_t(Fe), 0.2f), L, Fe);
+            up_all.insert(up_all.end(), q1.ggml_bytes.begin(), q1.ggml_bytes.end());
+            dn_all.insert(dn_all.end(), q2.ggml_bytes.begin(), q2.ggml_bytes.end());
+        }
+        gf.add_tensor(pl + "ffn_up_exps.weight", GGML_MXFP4, {uint64_t(L), uint64_t(Fe), uint64_t(E), 1}, up_all);
+        gf.add_tensor(pl + "ffn_down_exps.weight", GGML_MXFP4, {uint64_t(Fe), uint64_t(L), uint64_t(E), 1}, dn_all);
+    };
+
+    add_q8("token_embd.weight", V, D, 0.3f);
+    add_q8("output.weight", V, D, 0.2f);
+    add_f32v("output_norm.weight", D, 1.0f, 0.05f);
+    add_f32v("hc_head_read.weight", S, 0.5f, 0.1f);
+
+    for (int b = 0; b < 4; ++b) {
+        const std::string pl = "blk." + std::to_string(b) + ".";
+        add_f32v(pl + "attn_norm.weight", D, 1.0f, 0.05f);
+        add_hc(pl + "hc_attn");
+        if (b != 2) {
+            add_q8(pl + "attn_q.weight", gh * gdk, D);
+            add_q8(pl + "attn_k.weight", gh * gr * gdk, D);
+            add_q8(pl + "attn_v.weight", gh * gr * gdv, D);
+            add_q8(pl + "attn_output.weight", D, gh * gdv);
+            add_q8(pl + "attn_gate.weight", gh * gdv, D);
+            add_q8(pl + "ssm_alpha.weight", gh, D);
+            add_q8(pl + "ssm_beta.weight", gh * gr, D);
+            add_f32v(pl + "ssm_a.weight", gh, -2.0f, 0.2f);
+            add_f32v(pl + "ssm_dt.bias", gh, 14.0f, 1.0f);  // forces softplus(alpha+dt)*a < -20.0 -> exercises decay_min clamp!
+            add_f32v(pl + "ssm_norm.weight", gh * gdv, 1.0f, 0.05f);
+            const uint64_t ch = uint64_t(gh * (gdk + gr * (gdk + gdv)));
+            gf.add_tensor(pl + "ssm_conv1d.weight", GGML_F32, {uint64_t(ck), ch, 1, 1},
+                          to_f32_bytes(frng.vec(size_t(ck) * size_t(ch), 0.2f)));
+        } else {
+            add_q8(pl + "attn_q.weight", nh * hd, D);
+            add_q8(pl + "attn_k.weight", hd, D);
+            add_q8(pl + "attn_v.weight", hd, D);
+            add_q8(pl + "attn_output.weight", D, nh * hd);
+            add_f32v(pl + "indexer.q_norm.weight", D, 1.0f, 0.05f);
+            add_f32v(pl + "indexer.q_norm.bias", D, 0.0f, 0.05f);
+            add_f32v(pl + "indexer.k_norm.weight", id, 1.0f, 0.05f);
+            add_f32v(pl + "indexer.k_norm.bias", id, 0.0f, 0.05f);
+            add_q8(pl + "indexer.attn_q_b.weight", ih * id, D);
+            add_q8(pl + "indexer.attn_k.weight", id, D);
+            add_q8(pl + "indexer.proj.weight", ih, D);
+        }
+        if (b == 0) {
+            add_f32v(pl + "ffn_norm.weight", D, 1.0f, 0.05f);
+            add_hc(pl + "hc_ffn");
+            add_q8(pl + "ffn_up.weight", Fd, D);
+            add_q8(pl + "ffn_down.weight", D, Fd);
+        } else if (b == 2) {
+            add_f32v(pl + "ffn_norm.weight", D, 1.0f, 0.05f);
+            add_hc(pl + "hc_ffn");
+            add_f32v(pl + "hc_moe_read.weight", S, 0.5f, 0.1f);
+            add_f32v(pl + "ffn_pre_exp_norm.weight", D, 1.0f, 0.05f);
+            add_q8(pl + "ffn_gate_inp.weight", E, D);
+            add_f32v(pl + "exp_probs_b.bias", E, 0.0f, 1.0f);  // strong bias to distinguish logit-space vs score-space routing
+            add_q8(pl + "ffn_latent_down.weight", L, D);
+            add_q8(pl + "ffn_latent_up.weight", D, L);
+            add_f32v(pl + "ffn_routed_norm.weight", L, 1.0f, 0.05f);
+            add_q8(pl + "ffn_up_shexp.weight", Fe, D);
+            add_q8(pl + "ffn_down_shexp.weight", D, Fe);
+            add_mxfp4_exps_4d(pl);
+        }
+    }
+    // Flash-style blk.4 post-attention MTP (intentionally omits blk.4.ffn_pre_exp_norm.weight!)
+    {
+        const std::string pl = "blk.4.";
+        add_f32v(pl + "nextn.enorm.weight", D, 1.0f, 0.05f);
+        add_f32v(pl + "nextn.hnorm.weight", D, 1.0f, 0.05f);
+        add_q8(pl + "nextn.eh_proj.weight", D, 2 * D);
+        add_f32v(pl + "nextn.shared_head_norm.weight", D, 1.0f, 0.05f);
+        add_f32v(pl + "attn_norm.weight", D, 1.0f, 0.05f);
+        add_q8(pl + "attn_q.weight", nh * hd, D);
+        add_q8(pl + "attn_k.weight", hd, D);
+        add_q8(pl + "attn_v.weight", hd, D);
+        add_q8(pl + "attn_output.weight", D, nh * hd);
+        add_f32v(pl + "indexer.q_norm.weight", D, 1.0f, 0.05f);
+        add_f32v(pl + "indexer.q_norm.bias", D, 0.0f, 0.05f);
+        add_f32v(pl + "indexer.k_norm.weight", id, 1.0f, 0.05f);
+        add_f32v(pl + "indexer.k_norm.bias", id, 0.0f, 0.05f);
+        add_q8(pl + "indexer.attn_q_b.weight", ih * id, D);
+        add_q8(pl + "indexer.attn_k.weight", id, D);
+        add_q8(pl + "indexer.proj.weight", ih, D);
+        add_f32v(pl + "ffn_norm.weight", D, 1.0f, 0.05f);
+        add_q8(pl + "ffn_gate_inp.weight", E, D);
+        add_f32v(pl + "exp_probs_b.bias", E, 0.0f, 0.05f);
+        add_q8(pl + "ffn_latent_down.weight", L, D);
+        add_q8(pl + "ffn_latent_up.weight", D, L);
+        add_f32v(pl + "ffn_routed_norm.weight", L, 1.0f, 0.05f);
+        add_q8(pl + "ffn_up_shexp.weight", Fe, D);
+        add_q8(pl + "ffn_down_shexp.weight", D, Fe);
+        add_mxfp4_exps_4d(pl);
+    }
+
+    const auto p_flash = dir / "flash_style.gguf";
+    gf.write(p_flash);
+    const GgufFile g_fl = gguf_open(p_flash.string());
+    const NemoChonkConfig cfg_fl = nemochonk_parse_config(g_fl);
+    nemochonk_validate_schema(g_fl, cfg_fl);
+    CHECK(cfg_fl.has_mtp && cfg_fl.mtp_blk_layout);
+    CHECK(cfg_fl.router_bias_on_logits && cfg_fl.gdp_decay_min == -20.0f);
+    CHECK(nemochonk_default_chunk(5632) == kNemoChonkLargeChunk);
+    CHECK(nemochonk_default_chunk(3072) == kNemoChonkChunk);
+    const auto plan_fl = nemochonk_plan_vram(g_fl, cfg_fl, 64, true);
+    CHECK(plan_fl.scratch_per_rank_bytes > 0);
+    CHECK(plan_fl.head_bytes > g_fl.tensors.at("output.weight").bytes);  // Q8_0 -> I8H 36/34 expansion accounted for
+    CHECK(plan_fl.non_expert_bytes > 0 && plan_fl.routed_expert_bytes > 0);
+    NemoChonkCpuRef ref_fl(g_fl, cfg_fl);
+    const auto logits_fl = ref_fl.forward_sequence(ids);
+    CHECK(logits_fl.size() == ids.size() * size_t(V));
+    for (float v : logits_fl) CHECK(std::isfinite(v));
+    // Verify logit-space bias genuinely differs from score-space bias on this fixture.
+    NemoChonkConfig cfg_score = cfg_fl;
+    cfg_score.router_bias_on_logits = false;
+    NemoChonkCpuRef ref_score(g_fl, cfg_score);
+    CHECK(max_abs_diff(logits_fl, ref_score.forward_sequence(ids)) > 1e-4);
+
+#ifdef NEMOCHONK_TEST_CUDA
+    EngineOptions opt_no_mtp, opt_mtp;
+    opt_no_mtp.fit = false; opt_no_mtp.fit_target_mb = 64; opt_no_mtp.no_mtp = true;
+    opt_mtp.fit = false; opt_mtp.fit_target_mb = 64; opt_mtp.native_mtp = true;
+
+    std::vector<uint32_t> u_ids(ids.begin(), ids.end());
+    auto eng_fl = make_nemochonk_engine(g_fl, cfg_fl, 64, {0, uint32_t(cfg_fl.n_layer)}, {},
+                                        size_t(8) << 20, size_t(64) << 20);
+    std::vector<float> gpu_fl(ids.size() * size_t(V));
+    for (size_t t = 0; t < u_ids.size(); ++t) {
+        (void)eng_fl->step(u_ids[t], uint32_t(t), true, nullptr);
+        CHECK(cudaMemcpy(gpu_fl.data() + t * size_t(V), eng_fl->logits(), size_t(V) * sizeof(float),
+                         cudaMemcpyDeviceToHost) == cudaSuccess);
+    }
+    eng_fl.reset();
+    const double d_fl = max_abs_diff(logits_fl, gpu_fl);
+    const double c_fl = cosine_sim(logits_fl, gpu_fl);
+    std::fprintf(stderr, "nemochonk-parity [flash-q8-4d-postattn-mtp] step: max_abs=%.6f cos=%.7f\n", d_fl, c_fl);
+    CHECK(d_fl < 0.05 && c_fl > 0.999);
+
+    Model m_base(p_flash.string(), "", 64, 1, opt_no_mtp);
+    m_base.set_ignore_eos(true);
+    const auto gen_base = m_base.generate_spec(u_ids, 8, -1, nullptr);
+    Model m_mtp(p_flash.string(), "", 64, 1, opt_mtp);
+    m_mtp.set_ignore_eos(true);
+    uint64_t st_fl[5] = {};
+    const auto gen_mtp = m_mtp.generate_spec(u_ids, 8, 2, st_fl);
+    CHECK(st_fl[1] > 0);
+    CHECK(gen_mtp == gen_base);
+    CHECK(m_mtp.generate_spec(u_ids, 8, 4, nullptr) == gen_base);
+    CHECK(m_mtp.generate_spec(u_ids, 1, 2, nullptr) == m_base.generate_spec(u_ids, 1, -1, nullptr));
+    std::fprintf(stderr, "nemochonk-parity [flash-q8-4d-postattn-mtp] MTP: EXACT (drafted=%llu accepted=%llu)\n",
+                 (unsigned long long)st_fl[1], (unsigned long long)st_fl[2]);
+#endif
+}
+
+}  // namespace nemochonk_test

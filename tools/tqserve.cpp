@@ -634,6 +634,16 @@ int main(int argc, char ** argv) {
                 if (pad.size() != 1) throw std::runtime_error("tokenizer has no " + pad_tok + " token");
                 vis.pad_id = pad[0];
             }
+            if (const char * end_tok = vis.enc->end_token(); end_tok && *end_tok) {
+                const uint32_t eid = tokenizer.special_id(end_tok);
+                if (eid != ~0u) {
+                    vis.end_id = eid;
+                } else {
+                    const auto et = tokenizer.encode(end_tok);
+                    if (et.size() != 1) throw std::runtime_error(std::string("tokenizer has no ") + end_tok + " token");
+                    vis.end_id = et[0];
+                }
+            }
             tqserve::vision() = &vis;
             std::cerr << "tqserve: vision encoder " << mmproj << " (" << vis.enc->min_tokens() << ".." << vis.enc->max_tokens()
                       << " tokens per image)\n";

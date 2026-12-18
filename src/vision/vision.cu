@@ -262,7 +262,8 @@ void vis_assemble_ds41(const float * grid, const float * img_start, const float 
 void vis_assemble_pixtral(const float * grid, const float * img_break, const float * img_end,
                           float * out, int nx, int ny, int proj, cudaStream_t s) {
     if (nx <= 0 || ny <= 0 || proj <= 0) return;
-    const int n_out = ny * (nx + 1);
+    const int n_out = ny * (nx + 1) - (img_end ? 0 : 1);
+    if (n_out <= 0) return;
     assemble_pixtral_k<<<unsigned(n_out), 256, 0, s>>>(grid, img_break, img_end, out, nx, ny, proj);
 }
 void mm_scatter(__nv_bfloat16 * x, const int * tab, int n, const __nv_bfloat16 * img, int h, cudaStream_t s) {

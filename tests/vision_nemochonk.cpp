@@ -214,7 +214,7 @@ void write_hf_folder(const fs::path & dir, const SynthWeights & sw) {
 
 void write_gguf_mmproj(const fs::path & path, const SynthWeights & sw,
                        const std::vector<float> & std_arr = {0.26862954f, 0.26130258f, 0.27577711f},
-                       float eps_val = kEps) {
+                       float eps_val = kEps, bool pixtral_compat = false, bool inject_bias = false) {
     std::string meta, tinfo, data;
     uint64_t n_kv = 0, n_t = 0;
 
@@ -235,7 +235,7 @@ void write_gguf_mmproj(const fs::path & path, const SynthWeights & sw,
     };
 
     kv_str("general.architecture", "clip");
-    kv_str("clip.projector_type", "nemochonk_pixtral");
+    kv_str("clip.projector_type", pixtral_compat ? "pixtral" : "nemochonk_pixtral");
     kv_u32("clip.vision.embedding_length", kD);
     kv_u32("clip.vision.feed_forward_length", kFF);
     kv_u32("clip.vision.block_count", kLayers);
@@ -245,7 +245,7 @@ void write_gguf_mmproj(const fs::path & path, const SynthWeights & sw,
     kv_u32("clip.vision.spatial_merge_size", kMerge);
     kv_u32("clip.vision.image_size", 64);
     kv_f32("clip.vision.attention.layer_norm_epsilon", eps_val);
-    kv_f32("clip.vision.rope_theta", kRopeTheta);
+    kv_f32(pixtral_compat ? "clip.rope.freq_base" : "clip.vision.rope_theta", kRopeTheta);
     kv_f32_arr("clip.vision.image_mean", {0.48145466f, 0.4578275f, 0.40821073f});
     kv_f32_arr("clip.vision.image_std", std_arr);
 
@@ -275,12 +275,20 @@ void write_gguf_mmproj(const fs::path & path, const SynthWeights & sw,
         add_bf16(p + "ffn_up.weight", {kD, kFF}, L.w3);
         add_bf16(p + "ffn_down.weight", {kFF, kD}, L.w2);
     }
-    add_bf16("v.post_ln.weight", {kD}, sw.pre_mm_norm);
+    add_bf16(pixtral_compat ? "mm.input_norm.weight" : "v.post_ln.weight", {kD}, sw.pre_mm_norm);
     add_bf16("mm.patch_merger.weight", {kD * kMerge * kMerge, kD}, sw.merger_w);
-    add_bf16("mm.w_in.weight", {kD, kProj}, sw.adapter_in);
-    add_bf16("mm.w_out.weight", {kProj, kProj}, sw.adapter_out);
-    add_bf16("v.token_embd.img_break", {kProj}, sw.img_break);
-    add_bf16("v.token_embd.img_end", {kProj}, sw.img_end);
+    add_bf16(pixtral_compat ? "mm.1.weight" : "mm.w_in.weight", {kD, kProj}, sw.adapter_in);
+    if (pixtral_compat) {
+        add_bf16("mm.2.weight", {kProj, kProj, 1}, sw.adapter_out);  // exercises trailing singleton dim
+        add_bf16("v.token_embd.img_break", {kProj}, sw.img_break);   // no img_end -> end_token() == "[IMG_END]"
+    } else {
+        add_bf16("mm.w_out.weight", {kProj, kProj}, sw.adapter_out);
+        add_bf16("v.token_embd.img_break", {kProj}, sw.img_break);
+        add_bf16("v.token_embd.img_end", {kProj}, sw.img_end);
+    }
+    if (inject_bias) {
+        add_bf16("mm.1.bias", {kProj}, std::vector<float>(kProj, 0.01f));
+    }
 
     std::string out;
     out.append("GGUF", 4);
@@ -494,9 +502,13 @@ int main() {
     const SynthWeights sw = make_weights();
     const fs::path hf_dir = base / "hf";
     const fs::path gguf_path = base / "mmproj.gguf";
+    const fs::path pixtral_gguf = base / "mmproj_pixtral.gguf";
+    const fs::path bias_gguf = base / "mmproj_bias.gguf";
     const fs::path bad_gguf = base / "bad_std.gguf";
     write_hf_folder(hf_dir, sw);
     write_gguf_mmproj(gguf_path, sw);
+    write_gguf_mmproj(pixtral_gguf, sw, {0.26862954f, 0.26130258f, 0.27577711f}, kEps, /*pixtral_compat=*/true);
+    write_gguf_mmproj(bias_gguf, sw, {0.26862954f, 0.26130258f, 0.27577711f}, kEps, /*pixtral_compat=*/true, /*inject_bias=*/true);
     write_gguf_mmproj(bad_gguf, sw, {0.5f, 0.0f, 0.5f});
 
     check(has_nemochonk_embedded_vision(hf_dir.string()), "has_nemochonk_embedded_vision detects HF folder");
@@ -517,11 +529,16 @@ int main() {
         }
     }
 
-    auto verify_loader = [&](const char * label, const std::string & path) {
+    auto verify_loader = [&](const char * label, const std::string & path, bool external_end) {
         auto enc = VisionEncoder::load(path, st);
         check(enc->embd() == kProj, "encoder embd == projection_dim");
         check(enc->align() == kPatch * kMerge, "encoder align == patch * merge");
         check(std::string(enc->pad_token()) == "[IMG]", "pad_token is [IMG]");
+        if (external_end) {
+            check(enc->end_token() && std::string(enc->end_token()) == "[IMG_END]", "pixtral compat end_token is [IMG_END]");
+        } else {
+            check(enc->end_token() == nullptr, "embedded-sentinel encoder has null end_token");
+        }
 
         const VisionImage im = enc->preprocess(rgb.data(), W, H);
         check(im.w == W && im.h == H, "preprocess preserves aligned 12x8 grid");
@@ -529,6 +546,7 @@ int main() {
         int ref_rows = 0;
         const std::vector<float> ref = cpu_ref(sw, im, ref_rows);
         check(ref_rows == 8, "expected 8 output rows: 2 rows * (3 cols + 1 sentinel)");
+        const int want_rows = external_end ? (ref_rows - 1) : ref_rows;
 
         int make_room_calls = 0;
         size_t make_room_need = 0;
@@ -538,7 +556,7 @@ int main() {
             make_room_need = need;
         });
         check(make_room_calls == 1 && make_room_need == enc->encode_bytes(im), "make_room invoked with encode_bytes()");
-        check(nx == ref_rows && ny == 1, "encode returns flattened sentinel row count (nx=8, ny=1)");
+        check(nx == want_rows && ny == 1, "encode returns expected flattened sentinel row count");
 
         std::vector<float> got(size_t(nx) * size_t(kProj));
         check(cudaMemcpyAsync(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
@@ -546,17 +564,19 @@ int main() {
               "D2H copy of vision embeddings succeeded");
 
         double max_abs = 0.0, max_sent = 0.0;
-        for (size_t i = 0; i < ref.size(); ++i) {
+        for (size_t i = 0; i < got.size(); ++i) {
             max_abs = std::max(max_abs, std::abs(double(ref[i]) - double(got[i])));
         }
-        // Check exact [IMG_BREAK] at row 3 and [IMG_END] at row 7
+        // Check exact [IMG_BREAK] at row 3 (and [IMG_END] at row 7 when embedded)
         for (int d = 0; d < kProj; ++d) {
             max_sent = std::max(max_sent, std::abs(double(got[3u * kProj + size_t(d)]) - double(sw.img_break[size_t(d)])));
-            max_sent = std::max(max_sent, std::abs(double(got[7u * kProj + size_t(d)]) - double(sw.img_end[size_t(d)])));
+            if (!external_end) {
+                max_sent = std::max(max_sent, std::abs(double(got[7u * kProj + size_t(d)]) - double(sw.img_end[size_t(d)])));
+            }
         }
         std::printf("vision-nemochonk [%s]: max_abs=%.6f sentinel_err=%.7f\n", label, max_abs, max_sent);
         check(max_abs < 2e-2, "GPU vision embeddings match CPU FP32 reference within BF16/FP16 tolerance");
-        check(max_sent < 1e-6, "[IMG_BREAK] and [IMG_END] sentinel rows match tok_embeddings exactly");
+        check(max_sent < 1e-6, "sentinel rows match tok_embeddings exactly");
 
         // Verify token limits clamping
         enc->set_token_limits(2, 6);
@@ -564,8 +584,36 @@ int main() {
         check(nemochonk_image_token_count(small.h, small.w, kPatch, kMerge) <= 6, "set_token_limits caps image tokens");
     };
 
-    verify_loader("native-hf", hf_dir.string());
-    verify_loader("clip-gguf", gguf_path.string());
+    verify_loader("native-hf", hf_dir.string(), false);
+    verify_loader("clip-gguf", gguf_path.string(), false);
+    verify_loader("pixtral-mmproj-gguf", pixtral_gguf.string(), true);
+
+    // Single-row (ny == 1, 12x4 -> nx_grid=3, ny_grid=1) with external [IMG_END]: n_out == 3 (no IMG_BREAK, no IMG_END).
+    {
+        auto enc = VisionEncoder::load(pixtral_gguf.string(), st);
+        const int W1 = 12, H1 = 4;
+        std::vector<uint8_t> rgb1(size_t(W1) * size_t(H1) * 3u, 100);
+        const VisionImage im1 = enc->preprocess(rgb1.data(), W1, H1);
+        int nx1 = 0, ny1 = 0, ref1_rows = 0;
+        const auto ref1 = cpu_ref(sw, im1, ref1_rows);
+        const float * d1 = enc->encode(im1, nx1, ny1, {});
+        check(ref1_rows == 4 && nx1 == 3 && ny1 == 1, "ny==1 pixtral compat emits 3 rows (no IMG_BREAK/IMG_END)");
+        std::vector<float> got1(size_t(nx1) * size_t(kProj));
+        check(cudaMemcpyAsync(got1.data(), d1, got1.size() * sizeof(float), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+              cudaStreamSynchronize(st) == cudaSuccess, "D2H copy of ny==1 embeddings succeeded");
+        double dmax1 = 0.0;
+        for (size_t i = 0; i < got1.size(); ++i) dmax1 = std::max(dmax1, std::abs(double(ref1[i]) - double(got1[i])));
+        check(dmax1 < 2e-2, "ny==1 pixtral compat matches CPU reference");
+    }
+
+    // Pixtral GGUF with unsupported bias tensor must fail closed.
+    bool rejected_bias = false;
+    try {
+        (void)VisionEncoder::load(bias_gguf.string(), st);
+    } catch (const std::runtime_error &) {
+        rejected_bias = true;
+    }
+    check(rejected_bias, "rejects pixtral GGUF containing unsupported .bias tensor");
 
     // Invalid image_std == 0 must be rejected at load time.
     bool rejected_bad_std = false;

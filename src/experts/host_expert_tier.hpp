@@ -164,6 +164,73 @@ inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
     return plan;
 }
 
+// Whether combined VRAM banks + pinned host tier cover less than 85% of this rank's routed experts.
+inline bool host_tier_partial_ram(size_t tier_bytes, size_t rank_experts_bytes,
+                                  size_t vram_bank_bytes = 0) {
+    if (!tier_bytes || !rank_experts_bytes) return false;
+    if (tier_bytes >= rank_experts_bytes) return false;
+    const size_t covered = vram_bank_bytes <= rank_experts_bytes - tier_bytes
+                               ? (tier_bytes + vram_bank_bytes)
+                               : rank_experts_bytes;
+    const size_t thresh = (rank_experts_bytes / 100u) * 85u + ((rank_experts_bytes % 100u) * 85u) / 100u;
+    return covered < thresh;
+}
+
+// Whether a partial-RAM pinned host tier covers < 40% of this rank's experts and should copy back VRAM evictions.
+inline bool host_tier_needs_copy_back(size_t tier_bytes, size_t rank_experts_bytes,
+                                      size_t vram_bank_bytes = 0) {
+    if (!host_tier_partial_ram(tier_bytes, rank_experts_bytes, vram_bank_bytes)) return false;
+    const size_t thresh40 = (rank_experts_bytes / 100u) * 40u + ((rank_experts_bytes % 100u) * 40u) / 100u;
+    return tier_bytes < thresh40;
+}
+
+// Whether HostTier alone covers < 85% while VRAM banks + HostTier combined reach >= 85% (disjoint L1+L2 coverage).
+inline bool host_tier_disjoint_copy_back(size_t tier_bytes, size_t rank_experts_bytes,
+                                         size_t vram_bank_bytes) {
+    if (!tier_bytes || !rank_experts_bytes || !vram_bank_bytes || tier_bytes >= rank_experts_bytes) return false;
+    return host_tier_partial_ram(tier_bytes, rank_experts_bytes, 0) &&
+           !host_tier_partial_ram(tier_bytes, rank_experts_bytes, vram_bank_bytes);
+}
+
+// Multi-GPU HostTier split weights proportional to each rank's non-VRAM expert deficit.
+inline void host_tier_deficit_weights(size_t rank_experts_bytes, size_t model_experts_bytes,
+                                      size_t rank_vram_est_bytes, int local_ranks,
+                                      double & rank_weight, double & total_weight) {
+    rank_weight = double(rank_experts_bytes);
+    total_weight = double(model_experts_bytes);
+    if (local_ranks <= 1 || model_experts_bytes <= rank_experts_bytes) return;
+    const size_t my_def = rank_experts_bytes > rank_vram_est_bytes ? (rank_experts_bytes - rank_vram_est_bytes) : 0;
+    const size_t cluster_vram = std::min(model_experts_bytes, size_t(local_ranks) * rank_vram_est_bytes);
+    const size_t tot_def = model_experts_bytes > cluster_vram ? (model_experts_bytes - cluster_vram) : 0;
+    if (tot_def > 0 && my_def > 0 && my_def <= tot_def) {
+        rank_weight = double(my_def);
+        total_weight = double(tot_def);
+    }
+}
+
+// Whether HostExpertTier loads should bypass/drop OS page cache (O_DIRECT + fadvise DONTNEED).
+inline bool host_tier_should_discard_pages(bool partial_ram, size_t attached_bytes,
+                                           size_t rank_experts_bytes, size_t model_experts_bytes,
+                                           uint64_t host_total_ram, bool model_exceeds_ram = false) {
+    if (partial_ram) return true;
+    if (!attached_bytes || !host_total_ram) return false;
+    if (model_exceeds_ram || model_experts_bytes > host_total_ram) return true;
+    const double scale = (rank_experts_bytes > 0 && model_experts_bytes > rank_experts_bytes)
+        ? (double(model_experts_bytes) / double(rank_experts_bytes))
+        : 1.0;
+    const double est_all_pinned = double(attached_bytes) * scale;
+    return (est_all_pinned + double(model_experts_bytes)) > double(host_total_ram);
+}
+
+// Whether the host OS supports direct/page-cache-dropping expert reads (O_DIRECT / FADV_DONTNEED).
+inline constexpr bool host_tier_os_direct_io_supported() noexcept {
+#if defined(_WIN32)
+    return false;
+#else
+    return true;
+#endif
+}
+
 // A class gets bytes in proportion to its layers' total packed bytes. Dividing by the
 // class's block size cancels it out, leaving this exact floor block count.
 inline int host_tier_class_blocks(size_t bytes, size_t class_layers, size_t layer_bytes_sum) {
