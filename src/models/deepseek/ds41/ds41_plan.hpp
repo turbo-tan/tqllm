@@ -1333,4 +1333,43 @@ inline Ds41SuperPrefillPlan ds41_choose_super_prefill_plan(const Ds41SuperPrefil
     return {win_cap, false, 0, 0};
 }
 
+// Compute DSpark context ring capacity from sliding_window (single source of truth across split ranks).
+inline int ds41_dspark_ring_cap(int sliding_window) {
+    if (sliding_window <= 0) return 0;
+    return std::max(sliding_window + kDs41VerifyMax + 16, sliding_window + kDs41PrefixSlack);
+}
+
+// Compute balanced sub-window size using the request's negotiated logical window rather than cached
+// buffer capacity so multi-rank callers with mismatched prior pf_work->win_cap agree on sub-window count.
+inline int ds41_super_prefill_sub_window(int total, int cached_win_cap, int negotiated_win_cap, int chunk) {
+    const int log_win = negotiated_win_cap > 0 ? std::min(cached_win_cap, negotiated_win_cap) : cached_win_cap;
+    return ds41_balanced_prefill_window(total, log_win, chunk, log_win);
+}
+
+// Verify that all DSpark retained context tokens fit inside the final balanced sub-window of a super-window.
+inline bool ds41_super_prefill_dspark_fits_last(int wpos, int super_tokens, int logical_win_cap, int chunk,
+                                                 int full_total, int cluster_dspark_ring_cap) {
+    if (cluster_dspark_ring_cap <= 0 || super_tokens <= logical_win_cap) return true;
+    const int sub_win = ds41_balanced_prefill_window(super_tokens, logical_win_cap, chunk, logical_win_cap);
+    const int last_woff = sub_win > 0 ? ((super_tokens - 1) / sub_win) * sub_win : 0;
+    const int dspark_total_end = std::max(full_total, wpos + super_tokens);
+    const int dspark_keep_from = std::max(0, dspark_total_end - cluster_dspark_ring_cap);
+    const int dspark_keep_start = std::max(wpos, dspark_keep_from);
+    const int dspark_keep_n = std::max(0, (wpos + super_tokens) - dspark_keep_start);
+    return dspark_keep_n == 0 || dspark_keep_start >= wpos + last_woff;
+}
+
+// Deterministic step token count shared identically across all split ranks so upstream ranks never enter
+// prefill_layer_major_super while the last rank falls back to prefill_layer_major_window for DSpark.
+inline int ds41_super_prefill_step_tokens(int wpos, size_t remaining, int logical_win_cap, int super_cap,
+                                          int chunk, int full_total, int cluster_dspark_ring_cap, bool layer_major) {
+    const int step_cap = layer_major ? std::max(logical_win_cap, super_cap) : logical_win_cap;
+    int n = int(std::min<size_t>(size_t(step_cap), remaining));
+    if (layer_major && n > logical_win_cap && cluster_dspark_ring_cap > 0 &&
+        !ds41_super_prefill_dspark_fits_last(wpos, n, logical_win_cap, chunk, full_total, cluster_dspark_ring_cap)) {
+        n = logical_win_cap;
+    }
+    return n;
+}
+
 }  // namespace tqllm

@@ -179,11 +179,29 @@ struct InProcGroup {
 
     void notify_all_shutdown() noexcept {
         aborted.store(true, std::memory_order_release);
-        for (auto & p : to_follower) p.cv.notify_all();
-        for (auto & p : to_root) p.cv.notify_all();
-        for (auto & c : chan) c.cv.notify_all();
-        std::lock_guard<std::mutex> lk(gather_mu);
-        for (auto & kv : gathers) kv.second->cv.notify_all();
+        for (auto & p : to_follower) {
+            std::lock_guard<std::mutex> lk(p.m);
+            p.cv.notify_all();
+        }
+        for (auto & p : to_root) {
+            std::lock_guard<std::mutex> lk(p.m);
+            p.cv.notify_all();
+        }
+        for (auto & c : chan) {
+            std::lock_guard<std::mutex> lk(c.m);
+            c.cv.notify_all();
+        }
+        // Snapshot gathers before locking batch->m because ctl_all_gather locks batch->m before gather_mu.
+        std::vector<std::shared_ptr<GatherBatch>> pending_gathers;
+        {
+            std::lock_guard<std::mutex> lk(gather_mu);
+            pending_gathers.reserve(gathers.size());
+            for (const auto & kv : gathers) pending_gathers.push_back(kv.second);
+        }
+        for (const auto & batch : pending_gathers) {
+            std::lock_guard<std::mutex> lk(batch->m);
+            batch->cv.notify_all();
+        }
     }
 
     int world = 0;

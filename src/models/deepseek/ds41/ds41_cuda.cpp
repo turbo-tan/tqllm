@@ -521,15 +521,10 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     const size_t total = pf_session.fresh;
     const uint32_t resume = pf_session.resume;
     const uint32_t full_total = uint32_t(pf_session.prompt.size());
-    int step_cap = pf_session.layer_major ? std::max(pf_session.win_cap, pf_session.super_cap) : pf_session.win_cap;
-    int n = int(std::min<size_t>(size_t(step_cap), total - pf_session.offset));
-    if (pf_session.layer_major && n > pf_session.win_cap && dspark && hi == cfg.n_layer &&
-        pf_session.offset + size_t(n) == total) {
-        const int sub_win = ds41_balanced_prefill_window(n, pf_session.win_cap, chunk, pf_session.win_cap);
-        const int last_nw = sub_win > 0 ? (n - ((n - 1) / sub_win) * sub_win) : 0;
-        if (last_nw < std::min(int(full_total), dspark->ring_cap())) n = pf_session.win_cap;
-    }
     const int wpos = int(resume + pf_session.offset);
+    const int n = ds41_super_prefill_step_tokens(wpos, total - pf_session.offset, pf_session.win_cap, pf_session.super_cap,
+                                                 chunk, int(full_total), cluster_dspark_ring_cap,
+                                                 pf_session.layer_major);
     const bool is_last = pf_session.offset + size_t(n) == total;
     const uint32_t *slice = pf_session.prompt.data() + resume + pf_session.offset;
 

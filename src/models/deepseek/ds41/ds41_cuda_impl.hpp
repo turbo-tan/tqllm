@@ -224,6 +224,7 @@ struct Ds41SuperPrefillWork {
         void operator()(void *p) const noexcept { std::free(p); }
     };
     int super_cap = 0;
+    int win_cap = 0;
     int cand_stride = 0;
     bool use_down_b = false;
     std::vector<Ds41Allocation> dev_owned;
@@ -413,6 +414,7 @@ struct Ds41Cuda final : Engine {
     int spec_reject_streak = 0;
     bool any_partial_experts = false;
     int dspark_max_slots = 0;
+    int cluster_dspark_ring_cap = 0;
     float dspark_conf_env = -1.0f;
     bool dspark_probe_log = false;
     DsparkSpecPolicy dspark_policy{};

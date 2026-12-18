@@ -151,11 +151,19 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                     "deepseek41 dspark: all target_layers must reside on the last split rank (adjust --split-at)");
         }
         dspark_max_slots = dspark_cfg.max_slots();
+        cluster_dspark_ring_cap = ds41_dspark_ring_cap(dspark_cfg.sliding_window);
     }
     if (tp && tp->world() > 1) {
-        struct DraftSync { int32_t suffix_draft; int32_t ngram_flag; int32_t conf_ppm; int32_t dspark_slots; };
+        struct DraftSync {
+            int32_t suffix_draft;
+            int32_t ngram_flag;
+            int32_t conf_ppm;
+            int32_t dspark_slots;
+            int32_t dspark_ring_cap;
+        };
         const int32_t conf_ppm = dspark_conf_env < 0.0f ? -1 : int32_t(std::lround(double(dspark_conf_env) * 1e6));
-        const DraftSync mine{int32_t(default_suffix_draft), ngram_draft ? 1 : 0, conf_ppm, int32_t(dspark_max_slots)};
+        const DraftSync mine{int32_t(default_suffix_draft), ngram_draft ? 1 : 0, conf_ppm,
+                             int32_t(dspark_max_slots), int32_t(cluster_dspark_ring_cap)};
         std::vector<DraftSync> all(static_cast<size_t>(tp->world()));
         tp->ctl_all_gather(&mine, all.data(), sizeof mine);
         for (int r = 0; r < tp->world(); ++r) {
@@ -170,6 +178,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                     "deepseek41: all layer-split ranks must use the same TQLLM_DS41_DSPARK_CONF");
         }
         dspark_max_slots = all[size_t(tp->world() - 1)].dspark_slots;
+        cluster_dspark_ring_cap = all[size_t(tp->world() - 1)].dspark_ring_cap;
     }
     initial_host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
     // Opt into DS41 T=1 vector-dot / MT=2 grouped matvec for IQ2_XXS (8) and IQ1_S (11); RAII restores on destruction.
