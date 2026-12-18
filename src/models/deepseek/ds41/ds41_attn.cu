@@ -606,7 +606,8 @@ void ds41_sparse_attn(const float * q, const float * sinks, const void * swa_rin
                       const int * topk_ids, const int * topk_counts, float * out,
                       int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                       float scale, bool has_ckv, int T, cudaStream_t s,
-                      float * split_scratch, int split_k, bool ckv_fp4, bool swa_fp16, const int * d_pos) {
+                      float * split_scratch, int split_k, bool ckv_fp4, bool swa_fp16, const int * d_pos,
+                      bool fast_fp16) {
     if (T <= 0 || nh <= 0) return;
     if (D > kAttnBlock * kMaxElemsPerThread)
         throw std::runtime_error("ds41_sparse_attn: head_dim exceeds kernel limit (2048)");
@@ -614,7 +615,7 @@ void ds41_sparse_attn(const float * q, const float * sinks, const void * swa_rin
         throw std::runtime_error("ds41_sparse_attn: ckv_fp4 requires head_dim multiple of 32");
     if (ds41_sparse_attn_mqa(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
                              nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, T, s,
-                             split_scratch, split_k, ckv_fp4, swa_fp16, d_pos))
+                             split_scratch, split_k, ckv_fp4, swa_fp16, d_pos, fast_fp16))
         return;
     if (d_pos)
         throw std::logic_error("ds41_sparse_attn: d_pos requires TC Split-K MQA path");

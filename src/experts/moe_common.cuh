@@ -23,6 +23,8 @@ void route_partial(const float * partial, float * logits, const float * bias, in
 // BF16 to FP16; limit > 1e-6f clamps gate from above and up to [-limit, limit]. The caller checks CUDA errors.
 void swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * out,
                        int n, float limit, cudaStream_t s);
+void swiglu_clamp_f16(const __half * g, const __half * u, __half * out,
+                      int n, float limit, cudaStream_t s);
 // out[j] = shared[j] + sum_i w[i] y[i][j]   y BF16 [k][hidden]
 // n tokens: y [n][k][hidden], w [n][k], shared / out [n][hidden]
 void moe_sum(const __nv_bfloat16 * y, const float * w, const float * shared, float * out, int k, int hidden,

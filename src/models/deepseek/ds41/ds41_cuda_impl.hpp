@@ -244,6 +244,7 @@ struct Ds41SuperPrefillWork {
     std::unique_ptr<uint8_t[], PageableFree> host_slab;
     Ds41HostAllocation pinned_ids_slab;
     Ds41HostAllocation pipe_pin_slab[2];
+    Ds41HostAllocation tk_pin_slab[2];
 
     __half *whole_xh = nullptr;
     float *whole_y = nullptr;
@@ -262,9 +263,11 @@ struct Ds41SuperPrefillWork {
     int *tk_ids_host = nullptr;
     uint8_t *cand_host = nullptr;
     uint8_t *pipe_pin[2]{};
+    int *tk_pin[2]{};
+    size_t tk_pin_elems = 0;
 
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, Ds41PipeEventFree> pipe_ev_in_done, pipe_ev_in_free,
-        pipe_ev_out_ready, pipe_ev_s[2];
+        pipe_ev_out_ready, pipe_ev_s[2], tk_pin_ev[2];
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, Ds41PipeStreamFree> pipe_stream;
 
     ~Ds41SuperPrefillWork() {
@@ -715,6 +718,7 @@ struct Ds41Cuda final : Engine {
     uint8_t *candidates;
     __half *input_half, *dequant_half, *expert_input, *expert_act;
     size_t input_half_elems = 0;
+    size_t dequant_half_elems = 0;
     const void *dequant_owner = nullptr;
     __nv_bfloat16 *gate_b, *up_b, *down_b, *decode_tmp_b = nullptr;
 

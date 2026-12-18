@@ -466,7 +466,8 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
                           const int * topk_ids, const int * topk_counts, float * out,
                           int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                           float scale, bool has_ckv, int T, cudaStream_t s,
-                          float * split_scratch, int split_k, bool ckv_fp4, bool swa_fp16, const int * d_pos) {
+                          float * split_scratch, int split_k, bool ckv_fp4, bool swa_fp16, const int * d_pos,
+                          bool fast_fp16) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(swa_ring) & 15) == 0 &&
                            (!ckv_cache || (reinterpret_cast<uintptr_t>(ckv_cache) & 15) == 0);
     if (nh < 4 || (D & 31) != 0 || !aligned16) return false;
@@ -524,7 +525,8 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
     const dim3 grid((unsigned(nh) + kMqaWarps - 1) / kMqaWarps, unsigned(T));
     if (D == 512) {
         if (ckv_fp4 && ds41_sparse_attn_mqa_tc(q, sinks, swa_ring, ckv_cache, topk_ids, topk_counts, out,
-                                               nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, T, s, true, swa_fp16))
+                                               nh, D, win, ring_cap, pos0, max_topk, scale, has_ckv, T, s, true,
+                                               swa_fp16, fast_fp16))
             return true;
         if (T > 1 && T <= 65535 && pos0 >= 0 && pos0 <= INT_MAX - T && win > 0 &&
             ring_cap >= win && ring_cap >= T && ring_cap <= INT_MAX / 2 &&

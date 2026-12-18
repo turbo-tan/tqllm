@@ -77,11 +77,15 @@ void ds41_gather_rows_h(const __half * src, const int * row_ids, __half * dst, i
 // Scatter BF16 rows: dst[row_ids[r], c] = src[r, c] for r < rows, c < width.
 void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv_bfloat16 * dst,
                             int rows, int width, cudaStream_t s);
+void ds41_scatter_rows_f16_to_bf16(const __half * src, const int * row_ids, __nv_bfloat16 * dst,
+                                   int rows, int width, cudaStream_t s);
 
 // Weighted scatter-add BF16 expert rows into FP32 token accumulator:
 // dst[asg_ids[r] / top_k, c] += weights[asg_ids[r]] * float(src[r, c]) for r < rows, c < width.
 void ds41_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_ids, const float * weights,
                                         float * dst, int rows, int width, int top_k, cudaStream_t s);
+void ds41_weighted_scatter_add_f16_f32(const __half * src, const int * asg_ids, const float * weights,
+                                       float * dst, int rows, int width, int top_k, cudaStream_t s);
 
 // Bulk FP32 <-> BF16 conversions for compact super-window residual staging.
 void ds41_f32_to_bf16(const float * src, __nv_bfloat16 * dst, size_t n, cudaStream_t s);
@@ -128,7 +132,7 @@ void ds41_sparse_attn(const float * q, const float * sinks, const void * swa_rin
                       int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                       float scale, bool has_ckv, int T, cudaStream_t s,
                       float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false, bool swa_fp16 = false,
-                      const int * d_pos = nullptr);
+                      const int * d_pos = nullptr, bool fast_fp16 = false);
 
 // ---- ds41_attn_mqa.cu ----
 
@@ -138,7 +142,7 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
                           int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                           float scale, bool has_ckv, int T, cudaStream_t s,
                           float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false, bool swa_fp16 = false,
-                          const int * d_pos = nullptr);
+                          const int * d_pos = nullptr, bool fast_fp16 = false);
 
 // ---- ds41_attn_mqa_tc.cu ----
 
@@ -146,7 +150,8 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
 bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                              const int * topk_ids, const int * topk_counts, float * out,
                              int nh, int D, int win, int ring_cap, int pos0, int max_topk,
-                             float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4 = false, bool swa_fp16 = false);
+                             float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4 = false, bool swa_fp16 = false,
+                             bool fast_fp16 = false);
 bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                                    const int * topk_ids, const int * topk_counts, float * part_acc, float * part_md,
                                    int nh, int D, int win, int ring_cap, int pos0, int max_topk,

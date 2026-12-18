@@ -103,8 +103,14 @@ void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *out
             common::mv_f32(weights, input, output, w.rows, w.cols, n, s());
             return;
         }
-        status = cublasSgemm(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols,
-                             &one, weights, w.cols, input, w.cols, &zero, output, w.rows);
+        if (n >= 256 && reference_quant && w.rows >= 128 && w.cols >= 1024 && tqllm::has_mma_m16n8()) {
+            status = cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols, &one,
+                                  weights, CUDA_R_32F, w.cols, input, CUDA_R_32F, w.cols, &zero,
+                                  output, CUDA_R_32F, w.rows, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT);
+        } else {
+            status = cublasSgemm(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols,
+                                 &one, weights, w.cols, input, w.cols, &zero, output, w.rows);
+        }
     } else {
         if (size_t(w.cols) > input_half_elems)
             throw std::runtime_error("deepseek41: projection width exceeds input_half buffer");
