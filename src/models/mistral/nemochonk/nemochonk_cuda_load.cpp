@@ -943,6 +943,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         max_slot_b = std::max(max_slot_b, sb);
         total_all_experts_b += sb * size_t(cfg.n_expert);
     }
+    moe_slot_bytes = slot_bytes;
+    max_moe_slot_bytes = max_slot_b;
     host_tier_total_experts_b = total_all_experts_b;
 
     size_t model_all_experts_b = 0;
@@ -1013,7 +1015,12 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     HostTierPlan ht_plan{};
     size_t cpu_lane_dev_vram = 0;
     size_t transient_scratch_vram = 0;
-    const int transient_slots = std::min(kNemoChonkTransientSlots, cfg.n_expert & ~1);
+    int transient_slots = 0;
+    cpu_pf_max_asg = nemochonk_cpu_pf_max_asg(chunk, cfg.n_expert_used, kNemoChonkCpuSmallMax);
+    // Reserve 16 MiB post-plan CUDA allocator/stream slack so bank/CPU-lane/scratch allocations below
+    // never push device_free_bytes() - planned_exp below keep_free and trigger false --fit retries.
+    constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
+    const size_t min_bank = slot_total * size_t(cfg.n_expert_used);
     if (!coherent && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
         const size_t min_bytes = min_total_blocks * max_slot_b;
         ht_plan = plan_host_tier(host_avail, host_ram_bytes(), total_all_experts_b, model_all_experts_b,
@@ -1025,24 +1032,27 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.want_bytes = 0;
             ht_plan.vram_overhead = 0;
         } else {
+            if (HostTierCpuExec::default_threads() > 0 && cpu_pf_max_asg > 0) {
+                cpu_lane_dev_vram = cpu_pf_max_asg * (size_t(cfg.moe_latent_dim) * sizeof(__nv_bfloat16) + sizeof(int));
+            }
+            const size_t base_overhead = keep_free + padding + ht_plan.vram_overhead + cpu_lane_dev_vram + kPostPlanVramSlack;
+            const size_t bank_floor = budget > 0 ? budget : min_bank;
+            const size_t spare_after_banks =
+                (free_vram > base_overhead && (free_vram - base_overhead) > bank_floor)
+                    ? ((free_vram - base_overhead) - bank_floor)
+                    : 0;
+            transient_slots = nemochonk_transient_scratch_slots(
+                spare_after_banks, max_slot_b, kExpertBankMaxPadding, cfg.n_expert, cfg.n_expert_used);
             if (transient_slots >= 2) {
                 transient_scratch_vram = max_slot_b * size_t(transient_slots) + kExpertBankMaxPadding;
-            }
-            if (HostTierCpuExec::default_threads() > 0) {
-                const size_t small_asg = size_t(std::min(chunk, kNemoChonkCpuSmallMax)) * size_t(cfg.n_expert_used);
-                const size_t max_asg = std::max(small_asg, size_t(kNemoChonkCpuPfMaxAsg));
-                cpu_lane_dev_vram = max_asg * (size_t(cfg.moe_latent_dim) * sizeof(__nv_bfloat16) + sizeof(int));
             }
         }
     }
 
-    // Reserve 16 MiB post-plan CUDA allocator/stream slack so bank/CPU-lane/scratch allocations below
-    // never push device_free_bytes() - planned_exp below keep_free and trigger false --fit retries.
-    constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
     size_t padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram + transient_scratch_vram + kPostPlanVramSlack;
-    const size_t min_bank = slot_total * size_t(cfg.n_expert_used);
     if (budget == 0) {
         if (free_vram <= keep_free + padding_with_tier + min_bank && transient_scratch_vram > 0) {
+            transient_slots = 0;
             transient_scratch_vram = 0;
             padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram + kPostPlanVramSlack;
         }
@@ -1062,6 +1072,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             throw std::runtime_error("nemochonk: expert_budget too small to hold active top-K experts");
         }
         if (transient_scratch_vram > 0 && free_vram <= keep_free + padding_with_tier + budget) {
+            transient_slots = 0;
             transient_scratch_vram = 0;
         }
     }
@@ -1157,6 +1168,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
 
     // Optional CPU-lane expert executor (runs cold MXFP4/K/IQ experts from pinned RAM with ClampedReluSqr)
     moe_cpu_desc.assign(size_t(n_local_moe), HostTierCpuLayerDesc{});
+    moe_cpu_cost.assign(size_t(n_local_moe), HostTierCpuTiming{});
     moe_cpu_eligible.assign(size_t(n_local_moe), 0);
     const int cpu_threads = HostTierCpuExec::default_threads();
     if (host_tier && cpu_threads > 0) {
@@ -1182,15 +1194,14 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 ++n_cpu;
             }
         }
-        if (n_cpu > 0) {
+        if (n_cpu > 0 && cpu_pf_max_asg > 0) {
             const size_t small_tok = size_t(std::min(chunk, kNemoChonkCpuSmallMax));
-            const size_t max_asg = std::max(small_tok * size_t(cfg.n_expert_used), size_t(kNemoChonkCpuPfMaxAsg));
             const size_t L = size_t(cfg.moe_latent_dim);
             pinned_cpu_x = alloc_host<__half>(size_t(chunk) * L);
-            pinned_cpu_out = alloc_host<uint16_t>(max_asg * L);
-            pinned_cpu_asg = alloc_host<int>(max_asg);
-            cpu_out_dev_b = alloc<__nv_bfloat16>(max_asg * L);
-            cpu_asg_dev_ids = alloc<int>(max_asg);
+            pinned_cpu_out = alloc_host<uint16_t>(cpu_pf_max_asg * L);
+            pinned_cpu_asg = alloc_host<int>(cpu_pf_max_asg);
+            cpu_out_dev_b = alloc<__nv_bfloat16>(cpu_pf_max_asg * L);
+            cpu_asg_dev_ids = alloc<int>(cpu_pf_max_asg);
             cpu_x_f32.resize(small_tok * L);
             cpu_exec = std::make_unique<HostTierCpuExec>(cfg.moe_latent_dim, cfg.ff_exp_default, cpu_threads);
         }
@@ -1200,6 +1211,59 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     std::fprintf(stderr, "nemochonk: blocks %d..%d (%d MoE), expert banks %d..%d/%d slots (%.2f GiB planned)\n",
                  lo, hi - 1, n_local_moe, min_slots, max_slots, cfg.n_expert, double(plan.bytes) / double(size_t(1) << 30));
     return planned_exp;
+}
+
+void NemoChonkCuda::calibrate_cpu_lane_once() {
+    if (cpu_lane_calibrated || (!cpu_exec && !host_tier)) return;
+    cpu_lane_calibrated = true;
+
+    // 1) Measure actual pinned-host -> device PCIe H2D link speed (~15 ms on discrete GPUs).
+    pcie_h2d_gbps = measure_pcie_h2d_gbps(miss_stream ? miss_stream.get() : s());
+
+    if (!cpu_exec) return;
+
+    struct CalParkGuard {
+        HostTierCpuExec * exec;
+        ~CalParkGuard() noexcept {
+            if (exec) exec->park();
+        }
+    } park_guard{cpu_exec.get()};
+
+    // 2) Measure sustained host DDR streaming read bandwidth (~5 ms).
+    host_ddr_gbps = cpu_exec->measure_ddr_gbps();
+
+    // 3) Cold-RAM per-class CPU kernel calibration (~10 ms/class).
+    using CalKey = std::tuple<uint32_t, uint32_t, uint32_t, size_t, size_t, size_t, size_t, size_t, size_t, uint8_t>;
+    std::map<CalKey, HostTierCpuTiming> cal_cache;
+    double cpu_bw_sum = 0.0;
+    int cpu_bw_n = 0;
+    int eligible_n = 0;
+    for (int mi = 0; mi < n_local_moe; ++mi) {
+        if (size_t(mi) >= moe_cpu_eligible.size() || !moe_cpu_eligible[size_t(mi)]) continue;
+        ++eligible_n;
+        const auto & d = moe_cpu_desc[size_t(mi)];
+        const CalKey key{d.gate_type, d.up_type, d.down_type,
+                         d.piece[0], d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5],
+                         uint8_t(d.activation)};
+        auto it = cal_cache.find(key);
+        if (it == cal_cache.end()) {
+            const HostTierCpuTiming tm = cpu_exec->calibrate(d);
+            it = cal_cache.emplace(key, tm).first;
+        }
+        moe_cpu_cost[size_t(mi)] = it->second;
+        if (it->second.valid() && size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
+            cpu_bw_sum += double(moe_slot_bytes[size_t(mi)]) / (it->second.estimate_ms(1) * 1.0e6);
+            ++cpu_bw_n;
+        }
+    }
+    const double avg_cpu_gbps = cpu_bw_n > 0 ? (cpu_bw_sum / double(cpu_bw_n)) : 0.0;
+    const size_t scr_b = (bank && bank->transient_scratch_slots() > 0 && max_moe_slot_bytes > 0)
+                             ? (max_moe_slot_bytes * size_t(bank->transient_scratch_slots()))
+                             : 0u;
+    std::fprintf(stderr,
+                 "nemochonk: blocks %d..%d, host-tier CPU lane calibrated (%d/%d MoE, %d threads, %.1f MiB GPU scratch, %.1f GB/s PCIe, %.1f GB/s DDR, %.1f GB/s CPU)\n",
+                 lo, hi - 1, eligible_n, n_local_moe, cpu_exec->threads(),
+                 double(scr_b) / double(size_t(1) << 20), pcie_h2d_gbps, host_ddr_gbps, avg_cpu_gbps);
 }
 
 void NemoChonkCuda::fit_host_tier() {
@@ -1236,6 +1300,8 @@ void NemoChonkCuda::fit_host_tier() {
                 if (host_tier->attached(k)) (void)cudaFreeHost(host_tier->detach(k));
             }
         } else {
+            // Calibrate PCIe/DDR/CPU before pinning GiBs of host RAM to avoid page-compaction jitter.
+            calibrate_cpu_lane_once();
             for (int k = 0; k < host_tier->chunks(); ++k) {
                 if (host_tier->attached(k)) continue;
                 if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;

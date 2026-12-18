@@ -1105,75 +1105,17 @@ inline BankLedger::Ops ds41_ledger_ops(std::shared_ptr<Ds41BorrowHot> hot, Ds41B
     return ops;
 }
 
-struct Ds41MissPartition {
-    std::vector<int> gpu_idx;  // indices into `tok_counts` assigned to GPU transient scratch (descending token count)
-    std::vector<int> cpu_idx;  // indices into `tok_counts` assigned to CPU lane
-};
+using Ds41MissPartition = HostTierMissPartition;
 
-// Partition RAM-resident cold misses between GPU transient scratch (PCIe H2D + Tensor Core) and CPU lane
-// (DDR + SIMD) to minimize combined makespan max(T_gpu, T_cpu, T_ddr). Assigns highest-token-count experts to
-// GPU first because multi-token experts amortize PCIe DMA while scaling linearly on CPU. When `ddr_gbps > 0`,
-// models the shared host memory controller floor so PCIe offload is skipped when CPU alone already saturates DDR.
 inline Ds41MissPartition ds41_partition_cpu_gpu_misses(const std::vector<int> &tok_counts, size_t slot_bytes,
                                                        int cpu_threads, double pcie_gbps, double gpu_busy_ms,
                                                        double gpu_overlap_credit_ms, int max_gpu_experts = 64,
                                                        const HostTierCpuTiming *cpu_cost = nullptr,
                                                        double ddr_gbps = 0.0) {
-    Ds41MissPartition out;
-    const int n = int(tok_counts.size());
-    if (n <= 0) return out;
-    if (slot_bytes == 0 || max_gpu_experts <= 0) {
-        out.cpu_idx.resize(size_t(n));
-        for (int i = 0; i < n; ++i) out.cpu_idx[size_t(i)] = i;
-        return out;
-    }
-    const double eff_pcie = std::clamp(pcie_gbps > 0.0 ? pcie_gbps : 13.0, 4.0, 128.0);
-    const double eff_ddr = ddr_gbps > 0.0 ? std::clamp(ddr_gbps, 4.0, 2000.0) : 0.0;
-    const double bytes_mb = double(slot_bytes) / 1.0e6;
-    const double cpu_scale = (double(slot_bytes) / 12.0e6) * (8.0 / double(std::max(1, cpu_threads)));
-    const bool use_cal = cpu_cost && cpu_cost->valid();
-    // Ping-pong GPU transient scratch hides compute behind PCIe DMA (one-time ~0.05 ms wave launch + ~0.006 ms/tok).
-    auto t_gpu = [&](int nt) { return (bytes_mb / eff_pcie) + 0.006 * double(std::max(1, nt)); };
-    auto t_cpu = [&](int nt) {
-        if (use_cal) return cpu_cost->estimate_ms(nt);
-        const int k = std::max(1, nt);
-        const int passes = (k + 3) / 4;  // AVX2 X3 kernel processes <= 4 tokens per weight pass
-        return cpu_scale * (0.60 * double(passes) + 0.14 * double(k));
-    };
-
-    std::vector<int> order(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) order[size_t(i)] = i;
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-        if (tok_counts[size_t(a)] != tok_counts[size_t(b)]) return tok_counts[size_t(a)] > tok_counts[size_t(b)];
-        return a < b;
-    });
-
-    double cpu_rem = 0.0;
-    for (int i : order) cpu_rem += t_cpu(tok_counts[size_t(i)]);
-    const double base_gpu = std::max(0.0, gpu_busy_ms);
-    double best_mk = std::max(base_gpu, cpu_rem);
-    int best_k = 0;
-    double cur_gpu = base_gpu + 0.05 - std::max(0.0, gpu_overlap_credit_ms);
-    double cur_cpu = cpu_rem;
-    const double ddr_floor = eff_ddr > 0.0 ? (double(n) * bytes_mb / eff_ddr + 0.04) : 0.0;
-    const int lim = std::min(n, max_gpu_experts);
-    for (int k = 1; k <= lim; ++k) {
-        const int nt = tok_counts[size_t(order[size_t(k - 1)])];
-        cur_gpu += t_gpu(nt);
-        cur_cpu = std::max(0.0, cur_cpu - t_cpu(nt));
-        const double mk = std::max(std::max(std::max(0.0, cur_gpu), cur_cpu), ddr_floor);
-        if (mk < best_mk - 0.02) {
-            best_mk = mk;
-            best_k = k;
-        }
-    }
-    out.gpu_idx.assign(order.begin(), order.begin() + best_k);
-    out.cpu_idx.assign(order.begin() + best_k, order.end());
-    return out;
+    return host_tier_partition_cpu_gpu_misses(tok_counts, slot_bytes, cpu_threads, pcie_gbps, gpu_busy_ms,
+                                              gpu_overlap_credit_ms, max_gpu_experts, cpu_cost, ddr_gbps);
 }
 
-// Select lightest RAM-resident cold experts to offload to the concurrent CPU lane during layer-major prefill
-// so CPU math runs completely in parallel with GPU PCIe DMA + NVMe reads + MMQ without becoming the bottleneck.
 inline std::vector<int> ds41_select_prefill_cpu_experts(const std::vector<std::vector<int>> &buckets,
                                                         const std::vector<uint8_t> &is_resident,
                                                         const std::vector<uint8_t> &in_host_tier,
@@ -1182,77 +1124,10 @@ inline std::vector<int> ds41_select_prefill_cpu_experts(const std::vector<std::v
                                                         int max_tok_per_expert = 16, int max_total_asgs = 4096,
                                                         const HostTierCpuTiming *cpu_cost = nullptr,
                                                         const std::vector<uint8_t> *exclude_mask = nullptr) {
-    std::vector<int> picked;
-    const int E = int(buckets.size());
-    if (E <= 0 || slot_bytes == 0 || cpu_threads <= 0 || max_tok_per_expert <= 0 || max_total_asgs <= 0) return picked;
-
-    size_t vram_asgs = 0, disk_exp = 0, disk_asgs = 0, ram_asgs = 0, excl_ram_exp = 0;
-    std::vector<std::pair<int, int>> ram_cands;
-    ram_cands.reserve(size_t(E));
-    for (int e = 0; e < E; ++e) {
-        const int cnt = int(buckets[size_t(e)].size());
-        if (cnt <= 0) continue;
-        if (size_t(e) < is_resident.size() && is_resident[size_t(e)]) {
-            vram_asgs += size_t(cnt);
-        } else if (size_t(e) < in_host_tier.size() && in_host_tier[size_t(e)]) {
-            const bool excl = exclude_mask && size_t(e) < exclude_mask->size() && (*exclude_mask)[size_t(e)] != 0;
-            if (excl) ++excl_ram_exp;
-            else ram_cands.push_back({cnt, e});
-            ram_asgs += size_t(cnt);
-        } else {
-            ++disk_exp;
-            disk_asgs += size_t(cnt);
-        }
-    }
-    if (ram_cands.empty()) return picked;
-    std::sort(ram_cands.begin(), ram_cands.end());  // lightest token count first
-
-    const double eff_pcie = std::clamp(pcie_gbps > 0.0 ? pcie_gbps : 13.0, 4.0, 128.0);
-    const double eff_nvme = std::clamp(nvme_gbps > 0.0 ? nvme_gbps : 4.2, 1.0, 16.0);
-    const double t_exp_pcie = double(slot_bytes) / (eff_pcie * 1.0e6);
-    const double t_exp_nvme = double(slot_bytes) / (eff_nvme * 1.0e6);
-    const double cpu_scale = (double(slot_bytes) / 12.0e6) * (8.0 / double(cpu_threads));
-    const bool use_cal = cpu_cost && cpu_cost->valid();
-    auto t_cpu = [&](int nt) {
-        if (use_cal) return cpu_cost->estimate_ms(nt);
-        const int k = std::max(1, nt);
-        const int passes = (k + 3) / 4;
-        return cpu_scale * (0.60 * double(passes) + 0.14 * double(k));
-    };
-
-    // Double-buffered prefill lots overlap NVMe reads for lot li+1 with PCIe H2D + MMQ for lot li, leaving
-    // only first/last-lot serial exposure (~0.25 * min(nvme, pcie)). Keep async CPU safely under 75% of the
-    // remaining GPU makespan so CPU never delays layer completion even under concurrent DDR traffic.
-    auto gpu_layer_ms = [](double nvme, double pcie, double mmq) {
-        return std::max(nvme, pcie + 0.15 * mmq) + 0.25 * std::min(nvme, pcie);
-    };
-    const double gpu_nvme_ms = double(disk_exp) * t_exp_nvme;
-    double gpu_pcie_ms = double(disk_exp + excl_ram_exp + ram_cands.size()) * t_exp_pcie;
-    double gpu_mmq_ms = 0.015 * double(vram_asgs + disk_asgs + ram_asgs);
-    double cur_gpu_ms = gpu_layer_ms(gpu_nvme_ms, gpu_pcie_ms, gpu_mmq_ms);
-    double cur_cpu_ms = 0.0;
-    int cpu_asgs = 0;
-
-    picked.reserve(ram_cands.size());
-    for (const auto & [cnt, e] : ram_cands) {
-        if (cnt > max_tok_per_expert) break;
-        if (cpu_asgs + cnt > max_total_asgs) break;
-        const double next_cpu = cur_cpu_ms + t_cpu(cnt);
-        const double next_pcie = std::max(0.0, gpu_pcie_ms - t_exp_pcie);
-        const double next_mmq = std::max(0.0, gpu_mmq_ms - 0.015 * double(cnt));
-        const double next_gpu = gpu_layer_ms(gpu_nvme_ms, next_pcie, next_mmq);
-        if (next_cpu > next_gpu * 0.75) break;
-        const double cur_mk = std::max(cur_cpu_ms, cur_gpu_ms);
-        const double next_mk = std::max(next_cpu, next_gpu);
-        if (next_mk >= cur_mk - 0.05) break;
-        picked.push_back(e);
-        cur_cpu_ms = next_cpu;
-        gpu_pcie_ms = next_pcie;
-        gpu_mmq_ms = next_mmq;
-        cur_gpu_ms = next_gpu;
-        cpu_asgs += cnt;
-    }
-    return picked;
+    if (max_tok_per_expert <= 0) return {};
+    return host_tier_select_prefill_cpu_experts(buckets, is_resident, in_host_tier, slot_bytes, cpu_threads,
+                                                pcie_gbps, nvme_gbps, max_tok_per_expert, max_total_asgs,
+                                                cpu_cost, exclude_mask);
 }
 
 struct Ds41SuperPrefillShape {

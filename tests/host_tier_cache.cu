@@ -395,6 +395,39 @@ static void run_transient_scratch() {
                         "scratch: bit-exact projection for layer " + std::to_string(l) + " expert " + std::to_string(e));
             }
         }
+        // Aborted staged wave regression (#265.3): stage group 0 on ext-pinned HostTier blocks, skip compute,
+        // wait + release group 0 before unpinning ext blocks, then immediately reuse group 0 for different experts.
+        {
+            std::vector<const char *> ext_ptrs;
+            std::vector<int> ext_blks;
+            cache.pin_host_tier_ram_hits_ext(0, {4, 5}, ext_ptrs, ext_blks);
+            require(ext_ptrs.size() == 2 && ext_ptrs[0] && ext_ptrs[1] && ext_blks.size() == 2,
+                    "scratch abort: pinned {4, 5} from HostTier");
+            (void) cache.stage_transient_scratch(0, {4, 5}, ext_ptrs, 0);
+            // Simulate fallback (!did_res_first): wait + release staged group 0 before dropping HostTier pins.
+            cache.wait_transient_scratch(0);
+            cache.release_transient_scratch(0);
+            cache.unpin_host_tier_ext(0, ext_blks);
+
+            // Immediately re-stage group 0 with {6, 7} and verify bit-exact GPU matvec output.
+            std::vector<const char *> next_ptrs;
+            std::vector<int> next_blks;
+            cache.pin_host_tier_ram_hits_ext(0, {6, 7}, next_ptrs, next_blks);
+            require(next_ptrs.size() == 2 && next_ptrs[0] && next_ptrs[1], "scratch abort: pinned {6, 7}");
+            const auto tb = cache.stage_transient_scratch(0, {6, 7}, next_ptrs, 0);
+            cache.wait_transient_scratch(0);
+            const int hslots[2] = {tb.slot_base, tb.slot_base + 1};
+            check(cudaMemcpyAsync(dids, hslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+            tb.gate.fmt->expert_matvec(tb.gate, dx, dy_scr, ff, dids, 1, 2, false, nullptr);
+            cache.release_transient_scratch(0);
+            cache.unpin_host_tier_ext(0, next_blks);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got2(size_t(2) * ff);
+            check(cudaMemcpy(got2.data(), dy_scr, size_t(2) * ff * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got2.data(), ref_y[0].data() + size_t(6) * ff, size_t(ff) * sizeof(uint16_t)) == 0 &&
+                    std::memcmp(got2.data() + ff, ref_y[0].data() + size_t(7) * ff, size_t(ff) * sizeof(uint16_t)) == 0,
+                    "scratch abort: group 0 reuse after aborted wave is bit-exact");
+        }
         require(cache.stats().evictions == ev_before, "scratch: zero VRAM bank evictions across 8 ping-pong waves");
         cache.set_miss_stream(nullptr);
         check(cudaStreamDestroy(ms));
