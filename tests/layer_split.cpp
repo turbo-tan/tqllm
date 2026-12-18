@@ -160,6 +160,26 @@ int main() {
         const auto big_last = tqllm::room_check({true, true}, {7600, 78000}, 1100);
         check(big_last.refused.empty() && !big_last.move_head, "the roomiest box already last: no hint");
     }
+    {   // launch-mode selection: local >= 2 GPUs without --tp-* -> InProcess; explicit --tp-* -> MultiProcess
+        using tqllm::SplitLaunchMode;
+        using tqllm::select_split_launch_mode;
+        using tqllm::inproc_split_world;
+        check(select_split_launch_mode(false, false, 1, 2) == SplitLaunchMode::SingleGpu, "no --split layer -> SingleGpu");
+        check(select_split_launch_mode(false, true, 2, 2) == SplitLaunchMode::SingleGpu, "no --split layer -> SingleGpu even with tp flags");
+        check(select_split_launch_mode(true, false, 1, 2) == SplitLaunchMode::InProcess, "local 2 GPUs without --tp-* -> InProcess");
+        check(select_split_launch_mode(true, false, 1, 4) == SplitLaunchMode::InProcess, "local 4 GPUs without --tp-* -> InProcess");
+        check(select_split_launch_mode(true, true, 1, 2) == SplitLaunchMode::MultiProcess, "explicit --tp-* -> MultiProcess");
+        check(select_split_launch_mode(true, false, 2, 2) == SplitLaunchMode::MultiProcess, "tp_world >= 2 -> MultiProcess");
+        check(select_split_launch_mode(true, true, 2, 1) == SplitLaunchMode::MultiProcess, "explicit --tp-* on 1 GPU -> MultiProcess");
+        check(throws([] { select_split_launch_mode(true, false, 1, 1); }), "--split layer with 1 GPU and no --tp-* refused");
+        check(throws([] { select_split_launch_mode(true, false, 1, 0); }), "--split layer with 0 GPUs and no --tp-* refused");
+        check(inproc_split_world(2, 0) == 2, "2 visible GPUs auto -> world 2");
+        check(inproc_split_world(16, 0) == tqllm::kMaxSplitRanks, "inproc world clamped to kMaxSplitRanks");
+        check(inproc_split_world(4, 1) == 2, "4 GPUs with 1 split-at bound -> world 2");
+        check(inproc_split_world(4, 2) == 3, "4 GPUs with 2 split-at bounds -> world 3");
+        check(throws([] { inproc_split_world(2, 2); }), "--split-at for 3 ranks on 2 GPUs refused");
+        check(throws([] { inproc_split_world(1, 0); }), "inproc world with 1 GPU refused");
+    }
     if (failures) return 1;
     std::puts("layer_split: ok");
     return 0;

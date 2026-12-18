@@ -194,7 +194,9 @@ public:
     }
     ~LockstepEngine() override {
         try { stop_followers(); } catch (...) {}
+        e_.reset();
     }
+    void attach_cleanup(std::function<void()> fn) { cleanup_ = std::move(fn); }
     bool available() const noexcept override { return ch_->alive(); }
     uint32_t step(uint32_t id, uint32_t pos, bool sample, float * capture) override {
         if (capture) throw std::runtime_error("--split layer: hidden-state capture is single-GPU only");
@@ -242,9 +244,19 @@ public:
         }
     }
     void stop_followers() override {
-        if (rank_ != 0 || stopped_) return;
-        stopped_ = true;
-        lockstep::Writer(lockstep::Op::stop).send(*ch_);
+        if (rank_ == 0 && !stopped_) {
+            stopped_ = true;
+            try {
+                lockstep::Writer(lockstep::Op::stop).send(*ch_);
+            } catch (...) {
+                if (ch_) ch_->shutdown();
+            }
+        }
+        if (cleanup_) {
+            auto fn = std::move(cleanup_);
+            cleanup_ = nullptr;
+            fn();
+        }
     }
     bool has_drafter() const override { return e_->has_drafter(); }
     bool native_mtp() const override { return e_->native_mtp(); }
@@ -332,6 +344,7 @@ private:
     }
     std::unique_ptr<Engine> e_;
     std::shared_ptr<ByteChannel> ch_;
+    std::function<void()> cleanup_;
     int rank_ = 0;
     bool stopped_ = false;
 };
