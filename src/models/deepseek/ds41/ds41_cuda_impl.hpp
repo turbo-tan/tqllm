@@ -243,7 +243,8 @@ struct Ds41SuperPrefillWork {
     // never mlock multi-GB slabs on top of HostExpertTier and starve the OS; only pinned_ids + small pipe_pin stay pinned.
     std::unique_ptr<uint8_t[], PageableFree> host_slab;
     Ds41HostAllocation pinned_ids_slab;
-    Ds41HostAllocation pipe_pin_slab[2];
+    Ds41HostAllocation h2d_pin_slab[2];
+    Ds41HostAllocation d2h_pin_slab[2];
     Ds41HostAllocation tk_pin_slab[2];
 
     __half *whole_xh = nullptr;
@@ -262,16 +263,18 @@ struct Ds41SuperPrefillWork {
     int *tk_counts_host = nullptr;
     int *tk_ids_host = nullptr;
     uint8_t *cand_host = nullptr;
-    uint8_t *pipe_pin[2]{};
+    uint8_t *h2d_pin[2]{};
+    uint8_t *d2h_pin[2]{};
     int *tk_pin[2]{};
     size_t tk_pin_elems = 0;
 
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, Ds41PipeEventFree> pipe_ev_in_done, pipe_ev_in_free,
-        pipe_ev_out_ready, pipe_ev_s[2], tk_pin_ev[2];
-    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, Ds41PipeStreamFree> pipe_stream;
+        pipe_ev_out_ready, h2d_ev_s[2], d2h_ev_s[2], tk_pin_ev[2];
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, Ds41PipeStreamFree> h2d_stream, d2h_stream;
 
     ~Ds41SuperPrefillWork() {
-        if (pipe_stream) (void)cudaStreamSynchronize(pipe_stream.get());
+        if (h2d_stream) (void)cudaStreamSynchronize(h2d_stream.get());
+        if (d2h_stream) (void)cudaStreamSynchronize(d2h_stream.get());
     }
 };
 

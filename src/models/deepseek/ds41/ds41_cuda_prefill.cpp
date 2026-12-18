@@ -610,8 +610,8 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                         if (down_b_dst)
                             ds41_scatter_rows_f16_to_bf16(d_sl, pf.d_asg_of[buf] + sp.a_off, down_b_dst, sp.cnt, H, e.s());
                         else
-                            ds41_weighted_scatter_add_f16_f32(d_sl, pf.d_asg_of[buf] + sp.a_off, weights_dst, y_dst,
-                                                              sp.cnt, H, K, e.s());
+                            ds41_weighted_scatter_add_f16_f32_unique(d_sl, pf.d_asg_of[buf] + sp.a_off, weights_dst,
+                                                                     y_dst, sp.cnt, H, K, e.s());
                     }
                 }
                 if (has_dn_rem) {
