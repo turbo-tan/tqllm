@@ -1469,6 +1469,120 @@ void test_cuda_mtp_parity(const std::string & label, const std::filesystem::path
         CHECK(cudaSetDevice(0) == cudaSuccess);
     }
 }
+
+void test_cuda_prompt_images_parity(const std::filesystem::path & path) {
+    const GgufFile g = gguf_open(path.string());
+    const NemoChonkConfig cfg = nemochonk_parse_config(g);
+    const size_t H = size_t(cfg.hidden);
+    const size_t V = size_t(cfg.vocab);
+    const uint32_t img_at = 2;
+    const int img_n = 4;  // 4 image rows starting at pos 2
+    const std::vector<uint32_t> prompt = {3, 17, 10, 10, 10, 10, 9, 31, 12};
+
+    std::vector<float> h_img(size_t(img_n) * H);
+    for (size_t i = 0; i < h_img.size(); ++i) {
+        h_img[i] = 0.75f * std::sin(float(i) * 0.13f + 0.4f);
+    }
+    float * d_img = nullptr;
+    CHECK(cudaSetDevice(0) == cudaSuccess);
+    CHECK(cudaMalloc(&d_img, h_img.size() * sizeof(float)) == cudaSuccess);
+    CHECK(cudaMemcpy(d_img, h_img.data(), h_img.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+
+    EngineOptions opt;
+    opt.fit = false;
+    opt.fit_target_mb = 64;
+    opt.native_mtp = true;
+
+    std::vector<float> fl_text, fl_img_1gpu;
+    std::vector<uint32_t> gen_img_1gpu;
+    {
+        Model m(path.string(), "", 64, 1, opt);
+        m.set_ignore_eos(true);
+        m.spec_begin(prompt, 5, 2);
+        CHECK(m.first_logits(fl_text) && fl_text.size() == V);
+
+        // Validation: overlapping images must throw std::invalid_argument AND clear any prior pending_images.
+        m.set_prompt_images({{img_at, img_n, 1, d_img, 42ull}});
+        bool bad_threw = false;
+        try {
+            m.set_prompt_images({{2, 4, 1, d_img, 1}, {4, 2, 1, d_img, 2}});
+        } catch (const std::invalid_argument &) {
+            bad_threw = true;
+        }
+        CHECK(bad_threw);
+        // Subsequent text-only prefill must match fl_text (no stale pending_images left armed).
+        m.spec_begin(prompt, 5, 2);
+        std::vector<float> fl_after_err;
+        CHECK(m.first_logits(fl_after_err) && fl_after_err.size() == V);
+        CHECK(max_abs_diff(fl_text, fl_after_err) < 1e-5);
+
+        // Failed spec_begin with out-of-range image must also clear pending_images.
+        m.set_prompt_images({{img_at, img_n, 1, d_img, 42ull}});
+        bool empty_threw = false;
+        try {
+            m.spec_begin({}, 5, 2);
+        } catch (const std::invalid_argument &) {
+            empty_threw = true;
+        }
+        CHECK(empty_threw);
+        m.spec_begin(prompt, 5, 2);
+        CHECK(m.first_logits(fl_after_err) && max_abs_diff(fl_text, fl_after_err) < 1e-5);
+
+        // Exercise lend_device_memory / return_device_memory / drain_idle round-trip.
+        (void)m.lend_device_memory(size_t(1) << 20);
+        m.return_device_memory();
+        m.drain_idle();
+
+        m.set_prompt_images({{img_at, img_n, 1, d_img, 42ull}});
+        m.spec_begin(prompt, 5, 2);
+        CHECK(m.first_logits(fl_img_1gpu) && fl_img_1gpu.size() == V);
+        CHECK(max_abs_diff(fl_text, fl_img_1gpu) > 1e-2);  // image embeddings MUST alter logits
+        while (m.spec_advance()) {}
+        gen_img_1gpu = m.spec_finish(nullptr);
+        CHECK(gen_img_1gpu.size() == 5);
+    }
+
+    // 2-GPU --split layer --mtp with prompt images (rank 0 relays mm_img to rank 1 via NCCL for MTP prefill!).
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
+        const int port = 27800 + int(os::process_id() % 2000);
+        auto open_split = [&](int rank) {
+            EngineOptions sopt;
+            sopt.split_layers = true;
+            sopt.tp_world = 2;
+            sopt.tp_rank = rank;
+            sopt.tp_peer = "127.0.0.1";
+            sopt.tp_port = port;
+            sopt.fit = false;
+            sopt.fit_target_mb = 64;
+            sopt.native_mtp = true;
+            CHECK(cudaSetDevice(rank) == cudaSuccess);
+            return std::make_unique<Model>(path.string(), "", 64, 1, sopt);
+        };
+        auto peer = std::async(std::launch::async, [&] {
+            auto m1 = open_split(1);
+            m1->follow();
+        });
+        {
+            auto m0 = open_split(0);
+            m0->set_ignore_eos(true);
+            m0->set_prompt_images({{img_at, img_n, 1, d_img, 42ull}});
+            m0->spec_begin(prompt, 5, 2);
+            std::vector<float> fl_2gpu;
+            CHECK(m0->first_logits(fl_2gpu) && fl_2gpu.size() == V);
+            const double diff = max_abs_diff(fl_img_1gpu, fl_2gpu);
+            while (m0->spec_advance()) {}
+            const auto gen_2gpu = m0->spec_finish(nullptr);
+            std::fprintf(stderr, "nemochonk-vision: 2-GPU --split layer --mtp prompt images max_abs=%.6f tokens=%s\n",
+                         diff, (gen_2gpu == gen_img_1gpu) ? "EXACT" : "MISMATCH");
+            CHECK(diff < 1e-4);
+            CHECK(gen_2gpu == gen_img_1gpu);
+        }
+        peer.get();
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+    }
+    cudaFree(d_img);
+}
 #endif
 
 }  // namespace
@@ -1565,6 +1679,7 @@ int main() {
     test_cuda_mtp_parity("llama.cpp-gguf", fx_mtp.gguf_llama, ids);
     test_cuda_mtp_parity("maya-gguf", fx_mtp.gguf_maya, ids);
     test_cuda_mtp_parity("native-hf", fx_mtp.hf_dir, ids);
+    test_cuda_prompt_images_parity(fx_mtp.hf_dir);
 #endif
 
     std::filesystem::remove_all(dir);

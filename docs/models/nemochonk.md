@@ -14,7 +14,8 @@ NemoChonk is Mistral's hybrid linear-recurrent + sparse-attention Latent Shortcu
   - **4 Dense FFN** layers (`hidden_dim=12288`) + **28 Latent Shortcut MoE** layers (`512` routed experts top-10, `latent_dim=768`, `expert_ff=4096`, 2 projections `up`/`down` with clamped squared-ReLU `(16 * tanh(relu(x) / 16))^2`, 1 shared expert, `NORMALIZED_SIGMOID` + `router_biases` + `routed_scale=3.16`).
 - **3-stream Wide Residual**: weighted read + RMSNorm, diagonal retention write (`mix @ S + w_write * update`).
 - **Native Multi-Token Prediction (`--mtp`)**: embedded 1-layer DSA + Latent Shortcut MoE drafter (supported across HF safetensors, Maya-L GGUF, and canonical `llama.cpp` GGUF, on both single-GPU and `--split layer`, greedy and sampled; default draft depth 2 via `adaptive_depth()`, override with `--draft-max N`).
-- **Tekken v15 tokenizer (`tekken-num3`)**: 262,144 vocab with right-to-left 3-digit grouping and Mistral special tokens (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`).
+- **Multimodal Vision (Pixtral ViT + PatchMerger)**: native-resolution 30-layer Pixtral ViT (`D=2048`, `FF=6144`, `H=16`, patch 14, 2D interleaved RoPE, SwiGLU) + `pre_mm_projector_norm` + 2x2 PatchMerger + bias-free GELU-tanh adapter + `[IMG_BREAK]` / `[IMG_END]` sentinels (up to 1540px / 3080 tokens per image). Loaded automatically from official HF folders (or explicitly via `--mmproj` for clip GGUF). Zero idle VRAM: layers stream one at a time from OS page cache and free all scratch buffers when encoding returns; large images borrow/return expert banks via `lend_device_memory()`. Supported on single-GPU, `--split layer`, and `--mtp`.
+- **Tekken v15 tokenizer (`tekken-num3`)**: 262,144 vocab with right-to-left 3-digit grouping and Mistral special tokens (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
 
 ## Checkpoint formats
 

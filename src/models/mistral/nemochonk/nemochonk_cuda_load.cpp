@@ -157,6 +157,8 @@ void NemoChonkCuda::fail() noexcept {
     valid = false;
     first_logits_ready = false;
     pf_session = PrefillSession{};
+    pending_images.clear();
+    active_images.clear();
     mtp.kv_pos = 0;
     mtp.has_prev_h = false;
     mtp.pending_toks.clear();
@@ -229,6 +231,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
 
 NemoChonkCuda::~NemoChonkCuda() {
     drain_streams();
+    mm_img.reset();
     dsa_idx_scores_mem.reset();
     gumbel_sampler.reset();
     cpu_exec.reset();
@@ -1024,6 +1027,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     bank->set_layer_slots(caps);
     bank_miss_stream = bank->set_miss_stream(miss_stream.get());
     bank->set_loader_miss_pipeline(true);
+    bank->set_loader_drip(true);
     bank->set_adaptive_heat(true);
 
     // Optional elastic pinned HostExpertTier + HostTierCpuExec when VRAM holds a partial expert set

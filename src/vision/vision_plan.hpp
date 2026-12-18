@@ -169,4 +169,117 @@ inline size_t ds41_vision_encode_need(const Ds41VisionShape & v, int pw, int ph)
     return b.total() + 2 * b.out + kVisionMarginBytes;
 }
 
+// ---- NemoChonk (Mistral 5 / Pixtral) vision: grid sizing & streaming-layer device workspace budget ----
+
+// LLM token count emitted by NemoChonk Pixtral for an aligned image of size (bw, bh):
+// ny rows of (nx image tokens + [IMG_BREAK]/[IMG_END]) = ny * (nx + 1).
+inline int nemochonk_image_token_count(int bh, int bw, int patch, int merge) {
+    if (bh <= 0 || bw <= 0 || patch <= 0 || merge <= 0) return 0;
+    const int64_t a = int64_t(patch) * int64_t(merge);
+    if (a <= 0 || (bw % a) != 0 || (bh % a) != 0) return 0;
+    const int64_t nx = int64_t(bw) / a;
+    const int64_t ny = int64_t(bh) / a;
+    if (nx > INT64_MAX - 1 || ny > INT64_MAX / (nx + 1)) return INT_MAX;
+    const int64_t tot = ny * (nx + 1);
+    return tot > INT_MAX ? INT_MAX : int(tot);
+}
+
+// Target (out_w, out_h) for NemoChonk Pixtral image preprocessing (multiples of patch * merge = 28):
+// aspect-preserving scale down to max_side (1540), ceil-align to patch * merge, then shrink if tokens > max_n_token.
+inline void nemochonk_plan_image_grid(int width, int height, int patch, int merge, int max_side,
+                                      int max_n_token, int & out_w, int & out_h) {
+    constexpr int64_t kMaxDim = 65536;
+    if (width <= 0 || height <= 0 || patch <= 0 || merge <= 0 || max_side <= 0 ||
+        int64_t(patch) > kMaxDim || int64_t(merge) > kMaxDim / int64_t(patch)) {
+        out_w = 0;
+        out_h = 0;
+        return;
+    }
+    const int64_t a = int64_t(patch) * int64_t(merge);
+    const int64_t max_aligned = std::max<int64_t>(a, (std::min<int64_t>(max_side, kMaxDim) / a) * a);
+
+    double rw = double(width), rh = double(height);
+    const double ratio = std::max(rw / double(max_aligned), rh / double(max_aligned));
+    if (ratio > 1.0) {
+        rw = std::max(1.0, std::floor(rw / ratio));
+        rh = std::max(1.0, std::floor(rh / ratio));
+    }
+    int64_t bw = std::min(max_aligned, ((int64_t(std::ceil(rw)) + a - 1) / a) * a);
+    int64_t bh = std::min(max_aligned, ((int64_t(std::ceil(rh)) + a - 1) / a) * a);
+    bw = std::max(bw, a);
+    bh = std::max(bh, a);
+
+    if (max_n_token >= 2 && nemochonk_image_token_count(int(bh), int(bw), patch, merge) > max_n_token) {
+        const double ar = double(height) / double(width);
+        const double max_w_f = std::sqrt(double(max_n_token) / ar + 0.25) - 0.5;
+        const double max_h_f = max_w_f * ar;
+        if (max_w_f < 1.0) {
+            bw = a;
+            bh = std::min(max_aligned, std::max<int64_t>(1, int64_t(max_n_token) / 2) * a);
+        } else if (max_h_f < 1.0) {
+            bh = a;
+            bw = std::min(max_aligned, std::max<int64_t>(1, int64_t(max_n_token) - 1) * a);
+        } else {
+            bw = std::clamp<int64_t>(int64_t(std::floor(max_w_f)) * a, a, max_aligned);
+            bh = std::clamp<int64_t>(int64_t(std::floor(max_h_f)) * a, a, max_aligned);
+        }
+        while (nemochonk_image_token_count(int(bh), int(bw), patch, merge) > max_n_token && (bw > a || bh > a)) {
+            if (bw >= bh && bw > a) bw -= a;
+            else if (bh > a) bh -= a;
+            else break;
+        }
+    }
+    out_w = int(bw);
+    out_h = int(bh);
+}
+
+struct NemoChonkVisionShape {
+    int embd = 2048, ff = 6144, patch = 14, proj = 3072, merge = 2;
+    int qblock = 1024;
+};
+
+// Device bytes for one streaming NemoChonk Pixtral encode (0 bytes kept idle between requests):
+// includes reusable 1-layer BF16/FP16 staging + projector/patch-conv/norm staging alongside activations.
+struct NemoChonkVisionBuffers {
+    size_t layer_w, small_w, cols, pos, x, t, qkv, a, g, u, h, s, out;
+    size_t total() const { return layer_w + small_w + cols + pos + x + t + qkv + a + g + u + h + s + out; }
+};
+
+inline NemoChonkVisionBuffers nemochonk_vision_buffers(const NemoChonkVisionShape & v, int pw, int ph) {
+    if (pw <= 0 || ph <= 0 || v.embd <= 0 || v.ff <= 0 || v.patch <= 0 || v.proj <= 0 || v.merge <= 0)
+        return NemoChonkVisionBuffers{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const size_t N = size_t(pw) * size_t(ph);
+    const size_t D = size_t(v.embd), FF = size_t(v.ff), P = size_t(v.proj);
+    const size_t kk = size_t(3) * size_t(v.patch) * size_t(v.patch);
+    const size_t m2 = size_t(v.merge) * size_t(v.merge);
+    const size_t nx = size_t(pw / v.merge);
+    const size_t ny = size_t(ph / v.merge);
+    const size_t n_grid = nx * ny;
+    const size_t n_out = ny * (nx + 1);
+    NemoChonkVisionBuffers b;
+    // Reusable single-layer BF16/FP16 weight staging: qkv (3*D*D) + o (D*D) + w1/w3/w2 (3*D*FF)
+    const size_t vit_layer_b = (4u * D * D + 3u * D * FF) * 2u;
+    const size_t proj_stage_b = std::max({D * m2 * D * 2u, P * D * 2u, P * P * 2u});
+    b.layer_w = std::max(vit_layer_b, proj_stage_b);
+    // Patch conv (FP32) + reusable norm + sentinel buffers (FP32)
+    b.small_w = (D * kk + 4u * D + 2u * P) * 4u;
+    b.cols = N * kk * 4u;
+    b.pos = N * 2u * 4u;
+    b.x = N * D * 4u;
+    b.t = N * D * 4u;
+    b.qkv = N * 3u * D * 4u;
+    b.a = N * D * 4u;
+    b.g = std::max({N * FF, n_grid * m2 * D, n_grid * P}) * 4u;
+    b.u = std::max({N * FF, n_grid * D, n_grid * P}) * 4u;
+    b.h = std::max({N * D, N * FF, n_grid * m2 * D, n_grid * P}) * 2u;
+    b.s = size_t(v.qblock) * N * 4u;
+    b.out = n_out * P * 4u;
+    return b;
+}
+
+inline size_t nemochonk_vision_encode_need(const NemoChonkVisionShape & v, int pw, int ph) {
+    const NemoChonkVisionBuffers b = nemochonk_vision_buffers(v, pw, ph);
+    return b.total() + 2 * b.out + kVisionMarginBytes;
+}
+
 }  // namespace tqllm

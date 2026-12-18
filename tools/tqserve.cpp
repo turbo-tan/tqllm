@@ -614,6 +614,10 @@ int main(int argc, char ** argv) {
 #if !TQLLM_WITH_CUDA
         if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) needs a CUDA build");
 #else
+        if (mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0) &&
+            tqllm::has_nemochonk_embedded_vision(model_path)) {
+            mmproj = model_path;
+        }
         if (!mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) {  // only the serving rank encodes; fit after its allocation
             if (cudaStreamCreateWithFlags(&vis.stream, cudaStreamNonBlocking) != cudaSuccess)
                 throw std::runtime_error("cannot create the vision stream");

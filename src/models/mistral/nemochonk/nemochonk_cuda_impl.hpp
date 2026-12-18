@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -143,6 +144,13 @@ struct NemoChonkAttnCache {
     float * ik = nullptr;         // [capacity * idx_head_dim] FP32 (backed by KvMemory)
 };
 
+struct NemoChonkPendingImage {
+    uint32_t at = 0;
+    uint32_t count = 0;
+    size_t row0 = 0;
+    uint64_t key = 0;
+};
+
 struct NemoChonkMtp {
     bool loaded = false;
     bool h_first = false;  // false: [enorm(e), hnorm(h)], true: [hnorm(h), enorm(e)]
@@ -187,6 +195,9 @@ struct NemoChonkCuda final : Engine {
     bool spec_prefill_step() override;
     bool spec_advance() override;
     void spec_abort(int) override;
+    void set_prompt_images(const std::vector<PromptImage> & images) override;
+    int lend_device_memory(size_t bytes) override;
+    void return_device_memory() noexcept override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override;
     std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & ids, uint32_t limit,
                                         int drafts, uint64_t * stats) override;
@@ -261,6 +272,13 @@ struct NemoChonkCuda final : Engine {
         int n = 0;
         std::vector<std::vector<int>> moe_routes;  // [n_local_moe][n * K]
     } verify_pending;
+
+    // Multimodal prompt image embeddings (rank 0 always; last rank also when --mtp + --split layer)
+    NemoChonkAlloc mm_img;
+    size_t mm_img_rows = 0;
+    std::vector<NemoChonkPendingImage> pending_images;
+    std::vector<NemoChonkPendingImage> active_images;
+    std::map<int, std::vector<int>> vision_lent;
 
     // Streams, events, cuBLAS
     struct StreamFree { void operator()(cudaStream_t st) const { cudaStreamDestroy(st); } };
@@ -435,7 +453,8 @@ struct NemoChonkCuda final : Engine {
                                 bool is_prefill, bool save_verify, bool overlap_ready);
     void run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify);
     void run_mtp_layer(const float * h_in, const uint32_t * toks, int kv_pos, int n,
-                       bool is_prefill, float * h_out, bool compute_logits);
+                       bool is_prefill, float * h_out, bool compute_logits, int tok_prompt_pos = -1);
+    void overlay_prompt_images(const std::vector<NemoChonkPendingImage> & imgs, int pos, int n, float * dst);
     void mtp_ingest_prefill(const uint32_t * ids, int pos, int n);
     void mtp_draft_tokens(int count, std::vector<uint32_t> & out, bool client);
     void mtp_record_verify_commit(const uint32_t * next_ids, int accepted);

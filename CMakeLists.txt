@@ -486,7 +486,7 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_qsa_gather.cu src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu src/models/qwen/qwen35/readout_lse.cu
-    src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision_ds41.cpp src/vision/vision.cu
+    src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision_ds41.cpp src/vision/vision_nemochonk.cpp src/vision/vision.cu
     src/core/fp8_gemm.cu src/core/int8_gemm.cu src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu src/experts/mmq_experts_iq2xs.cu
     src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k2.cu src/experts/mmq_experts_k3.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_k6.cu src/experts/mmq_experts_iq1_q8.cu src/experts/mmq_runtime.cpp src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_prompt_attn.cu
     src/models/inkling2/loop/inkling2_model.cpp src/models/inkling2/loop/inkling2_kernels.cu src/models/inkling2/loop/inkling2_expert_dedup.cu
@@ -611,6 +611,10 @@ if(TQLLM_CUDA)
   target_link_libraries(test-vision-ds41 PRIVATE tqllm CUDA::cudart)
   add_test(NAME vision-ds41 COMMAND test-vision-ds41)
   set_tests_properties(vision-ds41 PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+  add_executable(test-vision-nemochonk tests/vision_nemochonk.cpp)
+  target_link_libraries(test-vision-nemochonk PRIVATE tqllm CUDA::cudart)
+  add_test(NAME vision-nemochonk COMMAND test-vision-nemochonk)
+  set_tests_properties(vision-nemochonk PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
     target_compile_definitions(test-vision-workspace PRIVATE TQLLM_WRAP_VISION_ALLOCATIONS)
     target_link_options(test-vision-workspace PRIVATE "LINKER:--wrap=cudaMalloc" "LINKER:--wrap=cudaFree")

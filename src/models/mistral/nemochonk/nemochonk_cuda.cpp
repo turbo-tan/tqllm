@@ -1,5 +1,6 @@
 #include "nemochonk_cuda_impl.hpp"
 
+#include "device_free_cuda.hpp"
 #include "prefill_observer.hpp"
 #include "tp_comm.hpp"
 
@@ -65,8 +66,166 @@ void NemoChonkCuda::set_continuation(int phase) {
 }
 
 void NemoChonkCuda::drain_idle() {
-    if (unusable || tp) return;  // multi-GPU ranks coordinate host-tier attachment during setup
+    if (unusable) return;
+    if (mm_img && active_images.empty() && pending_images.empty()) {
+        synchronize();
+        mm_img.reset();
+        mm_img_rows = 0;
+    }
+    if (bank && bank->refill_queued()) {
+        try {
+            (void)bank->drip_refill(size_t(64) << 20);
+        } catch (...) {
+            for (int l = 0; l < n_local_moe; ++l) {
+                try { bank->queue_refill(l, {}); } catch (...) {}
+            }
+        }
+    }
+    if (tp) return;  // multi-GPU ranks coordinate host-tier attachment during setup
     fit_host_tier();
+}
+
+void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
+    require_usable();
+    pending_images.clear();
+    if (images.empty()) return;
+    try {
+        std::vector<PromptImage> sorted = images;
+        std::sort(sorted.begin(), sorted.end(), [](const PromptImage & a, const PromptImage & b) {
+            return a.at < b.at;
+        });
+
+        // Symmetric validation across all ranks BEFORE any NCCL exchange.
+        uint64_t prev_end = 0;
+        size_t total_rows = 0;
+        for (const auto & im : sorted) {
+            if (im.nx <= 0 || im.ny <= 0)
+                throw std::invalid_argument("nemochonk: invalid prompt image dimensions");
+            const uint64_t count = uint64_t(im.nx) * uint64_t(im.ny);
+            if (count == 0 || count > uint64_t(capacity) || uint64_t(im.at) > uint64_t(capacity) - count)
+                throw std::invalid_argument("nemochonk: prompt image exceeds context capacity");
+            if (uint64_t(im.at) < prev_end)
+                throw std::invalid_argument("nemochonk: overlapping prompt images");
+            prev_end = uint64_t(im.at) + count;
+            total_rows += size_t(count);
+        }
+
+        const bool need_nccl_mtp = tp && mtp_enabled && tp->world() > 1;
+        const bool need_buf = (lo == 0) || (hi == cfg.n_layer && mtp.loaded);
+        if (lo == 0) {
+            for (const auto & im : sorted) {
+                if (!im.emb) {
+                    // On multi-GPU --mtp, peer ranks already passed validation and will wait on NCCL recv.
+                    if (need_nccl_mtp) {
+                        unusable = true;
+                        tp->shutdown();
+                    }
+                    throw std::invalid_argument("nemochonk: missing prompt image embeddings on rank 0");
+                }
+            }
+        }
+
+        const int H = cfg.hidden;
+        if (need_buf && total_rows > mm_img_rows) {
+            mm_img.reset();
+            mm_img_rows = 0;
+            const size_t need_b = total_rows * size_t(H) * sizeof(float);
+            // Make room on any rank (especially rank last under --split layer --mtp) before allocating mm_img.
+            if (bank && device_free_bytes() < need_b + (size_t(16) << 20)) {
+                synchronize();
+                (void)bank->evict_until_free(need_b + (size_t(16) << 20));
+            }
+            void * p = nullptr;
+            nemochonk_check(cudaMalloc(&p, need_b), "allocating prompt image embedding buffer");
+            mm_img.reset(p);
+            mm_img_rows = total_rows;
+        }
+
+        std::vector<NemoChonkPendingImage> pending;
+        pending.reserve(sorted.size());
+        size_t row0 = 0;
+        for (const auto & im : sorted) {
+            const uint32_t count = uint32_t(uint64_t(im.nx) * uint64_t(im.ny));
+            if (lo == 0) {
+                nemochonk_check(cudaMemcpyAsync(static_cast<float *>(mm_img.get()) + row0 * size_t(H), im.emb,
+                                                size_t(count) * size_t(H) * sizeof(float),
+                                                cudaMemcpyDeviceToDevice, s()),
+                                "copying prompt image embeddings");
+            }
+            pending.push_back({im.at, count, row0, im.key});
+            row0 += size_t(count);
+        }
+
+        if (need_nccl_mtp) {
+            const int last = tp->world() - 1;
+            const size_t bytes = total_rows * size_t(H) * sizeof(float);
+            if (tp->rank() == 0 || tp->rank() == last) {
+                tp->group_begin();
+                if (tp->rank() == 0) tp->send(mm_img.get(), bytes, last, s());
+                if (tp->rank() == last) tp->recv(mm_img.get(), bytes, 0, s());
+                tp->group_end();
+                synchronize();
+            }
+            if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank during image transfer");
+        } else if (lo == 0) {
+            synchronize();
+        }
+        pending_images = std::move(pending);
+    } catch (const std::invalid_argument &) {
+        throw;
+    } catch (...) {
+        pending_images.clear();
+        if (tp) {
+            unusable = true;
+            tp->shutdown();
+        }
+        if (!drain_streams()) unusable = true;
+        throw;
+    }
+}
+
+int NemoChonkCuda::lend_device_memory(size_t bytes) {
+    if (!bytes || unusable) return 0;
+    synchronize();
+    if (mm_img && active_images.empty() && pending_images.empty()) {
+        mm_img.reset();
+        mm_img_rows = 0;
+    }
+    if (device_free_bytes() >= bytes || !bank) return 0;
+    int lent = 0;
+    for (int l : bank->banks_lru()) {
+        if (device_free_bytes() >= bytes) break;
+        if (!bank->bank_ready(l)) continue;
+        vision_lent[l] = bank->hot_resident_experts(l);
+        bank->queue_refill(l, {});
+        bank->release_bank(l);
+        ++lent;
+    }
+    return lent;
+}
+
+void NemoChonkCuda::return_device_memory() noexcept {
+    if (vision_lent.empty() || !bank || unusable) {
+        vision_lent.clear();
+        return;
+    }
+    try {
+        (void)cudaDeviceSynchronize();
+        for (const auto & kv : vision_lent) {
+            const int l = kv.first;
+            const auto & hot = kv.second;
+            if (!bank->bank_ready(l) && !hot.empty()) {
+                const size_t seed_n = std::min<size_t>(hot.size(), size_t(std::max(cfg.n_expert_used, 32)));
+                bank->prepare_for_compute(l, std::vector<int>(hot.begin(), hot.begin() + ptrdiff_t(seed_n)));
+                if (seed_n < hot.size()) {
+                    bank->queue_refill(l, std::vector<int>(hot.begin() + ptrdiff_t(seed_n), hot.end()));
+                }
+            }
+        }
+    } catch (...) {
+        // Remaining lent layers fall back to lazy rebuild on first use.
+    }
+    vision_lent.clear();
 }
 
 bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
@@ -105,29 +264,46 @@ void NemoChonkCuda::commit(int k) {
 }
 
 bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t pos) {
+    auto staged_images = std::move(pending_images);
+    pending_images.clear();
+    active_images.clear();
     validate(ids.data(), pos, ids.size());
     if (pos == 0) clear_pending_verify();
     else if (verify_pending.active)
         throw std::logic_error("nemochonk: prefill_state() called with an uncommitted verify()");
+    for (const auto & im : staged_images) {
+        if (uint64_t(im.at) < uint64_t(pos) || uint64_t(im.at) + uint64_t(im.count) > uint64_t(pos) + uint64_t(ids.size()))
+            throw std::invalid_argument("nemochonk: prompt image spans outside prefill_state range");
+    }
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
     first_logits_ready = false;
-    for (size_t i = 0; i < ids.size(); i += size_t(chunk)) {
-        if (!tp && prefill_cancelled()) {
-            valid = false;
-            throw PrefillCancelled();
+    active_images = std::move(staged_images);
+    try {
+        for (size_t i = 0; i < ids.size(); i += size_t(chunk)) {
+            if (!tp && prefill_cancelled()) {
+                active_images.clear();
+                valid = false;
+                throw PrefillCancelled();
+            }
+            const int n = int(std::min<size_t>(size_t(chunk), ids.size() - i));
+            (void)forward(ids.data() + i, int(pos + i), n, /*sample=*/false, nullptr, /*is_prefill=*/true,
+                          /*need_logits_on_rank0=*/false, /*client=*/false);
+            if ((!tp || tp->rank() == 0) && prefill_observer) {
+                try { prefill_observer(uint32_t(i + size_t(n)), uint32_t(ids.size()), 0); } catch (...) {}
+            }
         }
-        const int n = int(std::min<size_t>(size_t(chunk), ids.size() - i));
-        (void)forward(ids.data() + i, int(pos + i), n, /*sample=*/false, nullptr, /*is_prefill=*/true,
-                      /*need_logits_on_rank0=*/false, /*client=*/false);
-        if ((!tp || tp->rank() == 0) && prefill_observer) {
-            try { prefill_observer(uint32_t(i + size_t(n)), uint32_t(ids.size()), 0); } catch (...) {}
-        }
+        active_images.clear();
+        return true;
+    } catch (...) {
+        active_images.clear();
+        throw;
     }
-    return true;
 }
 
 void NemoChonkCuda::spec_abort(int) {
     pf_session = PrefillSession{};
+    pending_images.clear();
+    active_images.clear();
     clear_pending_verify();
     generated.clear();
     cont_recent.clear();
@@ -143,11 +319,20 @@ void NemoChonkCuda::spec_abort(int) {
 }
 
 void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) {
+    auto staged_images = std::move(pending_images);
+    pending_images.clear();
+    active_images.clear();
     if (ids.empty()) throw std::invalid_argument("nemochonk: empty prompt");
     validate(ids.data(), 0, ids.size());
+    for (const auto & im : staged_images) {
+        if (uint64_t(im.at) + uint64_t(im.count) > uint64_t(ids.size())) {
+            throw std::invalid_argument("nemochonk: prompt image spans past end of prompt");
+        }
+    }
     try {
         if (host_tier && !host_tier_fitted_once) fit_host_tier();
         clear_pending_verify();
+        active_images = std::move(staged_images);
         spec_steps = spec_drafted = spec_accepted = 0;
         spec_reject_streak = 0;
         // MTP (when --mtp enabled) or SuffixCopy speculative drafting when drafts >= 0.
@@ -213,6 +398,14 @@ bool NemoChonkCuda::spec_prefill_step() {
         prefill_done = Clock::now();
         prefill_us = elapsed_us(pf_session.start, prefill_done);
         pf_session = PrefillSession{};
+        if (!active_images.empty()) {
+            active_images.clear();
+            if (mm_img) {
+                synchronize();
+                mm_img.reset();
+                mm_img_rows = 0;
+            }
+        }
         if (first_token_hook) first_token_hook();
         return false;
     } catch (...) {

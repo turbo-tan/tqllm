@@ -478,13 +478,15 @@ private:
 }  // namespace
 
 std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string & mmproj, cudaStream_t stream) {
+    if (has_nemochonk_embedded_vision(mmproj)) return make_nemochonk_vision_hf(mmproj, stream);
     const GgufFile f = fitq::is_fitq_source(mmproj) ? fitq_open_vision(mmproj) : gguf_open(mmproj);
     const auto it = f.kv.find("clip.projector_type");
     if (it == f.kv.end()) throw std::runtime_error("mmproj: missing clip.projector_type");
     if (it->second.str == "qwen3vl_merger") return std::make_unique<Qwen3VL>(f, stream);
     if (it->second.str == "deepseek41v") return make_deepseek41_vision(f, stream);
+    if (it->second.str == "nemochonk_pixtral") return make_nemochonk_vision_gguf(f, stream);
     throw std::runtime_error("mmproj: unsupported projector_type '" + it->second.str +
-                             "' (supported: qwen3vl_merger, deepseek41v)");
+                             "' (supported: qwen3vl_merger, deepseek41v, nemochonk_pixtral)");
 }
 
 }  // namespace tqllm

@@ -781,8 +781,29 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     nemochonk_cuda::hc_write_inplace(streams_buf, ffn_total, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
 }
 
+void NemoChonkCuda::overlay_prompt_images(const std::vector<NemoChonkPendingImage> & imgs,
+                                          int pos, int n, float * dst) {
+    if (imgs.empty() || n <= 0 || !mm_img) return;
+    const uint64_t w0 = uint64_t(pos);
+    const uint64_t w1 = w0 + uint64_t(n);
+    const int H = cfg.hidden;
+    const auto * src_base = static_cast<const float *>(mm_img.get());
+    for (const auto & im : imgs) {
+        const uint64_t a = std::max<uint64_t>(w0, im.at);
+        const uint64_t b = std::min<uint64_t>(w1, uint64_t(im.at) + uint64_t(im.count));
+        if (a >= b) continue;
+        const size_t dst_off = size_t(a - w0) * size_t(H);
+        const size_t src_off = (im.row0 + size_t(a - im.at)) * size_t(H);
+        const size_t rows = size_t(b - a);
+        nemochonk_check(cudaMemcpyAsync(dst + dst_off, src_base + src_off,
+                                        rows * size_t(H) * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, s()),
+                        "overlaying prompt image embeddings");
+    }
+}
+
 void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int kv_pos, int n,
-                                  bool is_prefill, float * h_out, bool compute_logits) {
+                                  bool is_prefill, float * h_out, bool compute_logits, int tok_prompt_pos) {
     if (!mtp.loaded || n <= 0) return;
     const int H = cfg.hidden, L = cfg.moe_latent_dim;
     const int E = cfg.n_expert, K = cfg.n_expert_used;
@@ -792,6 +813,9 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
     embedding.gather_f32(toks, size_t(n), mtp.pinned_embed);
     nemochonk_check(cudaMemcpyAsync(mtp.emb_buf, mtp.pinned_embed, size_t(n) * size_t(H) * sizeof(float),
                                     cudaMemcpyHostToDevice, s()), "uploading MTP embeddings");
+    if (is_prefill && tok_prompt_pos >= 0 && !active_images.empty()) {
+        overlay_prompt_images(active_images, tok_prompt_pos, n, mtp.emb_buf);
+    }
     const bool eh_h = mat_wants_half(mtp.eh_proj, n);
     nemochonk_cuda::mtp_cat_norms_f32(mtp.emb_buf, h_in, mtp.enorm, mtp.hnorm, mtp.cat_buf,
                                       eh_h ? input_half : nullptr, H, cfg.rms_eps, mtp.h_first, n, s());
@@ -876,7 +900,7 @@ void NemoChonkCuda::mtp_ingest_prefill(const uint32_t * ids, int pos, int n) {
     // streams_buf is free after final trunk readout + head projection; stage shifted h_in [0..m-1] there.
     if (pos == 0) {
         if (n > 1) {
-            run_mtp_layer(mtp.h_trunk_buf, ids + 1, 0, n - 1, /*is_prefill=*/true, nullptr, /*compute_logits=*/false);
+            run_mtp_layer(mtp.h_trunk_buf, ids + 1, 0, n - 1, /*is_prefill=*/true, nullptr, /*compute_logits=*/false, 1);
             mtp.kv_pos = n - 1;
         }
     } else {
@@ -887,7 +911,7 @@ void NemoChonkCuda::mtp_ingest_prefill(const uint32_t * ids, int pos, int n) {
                                             size_t(n - 1) * size_t(H) * sizeof(float),
                                             cudaMemcpyDeviceToDevice, s()), "staging MTP chunk hidden");
         }
-        run_mtp_layer(streams_buf, ids, pos - 1, n, /*is_prefill=*/true, nullptr, /*compute_logits=*/false);
+        run_mtp_layer(streams_buf, ids, pos - 1, n, /*is_prefill=*/true, nullptr, /*compute_logits=*/false, pos);
         mtp.kv_pos = pos + n - 1;
     }
     nemochonk_check(cudaMemcpyAsync(mtp.h_prev_last, mtp.h_trunk_buf + size_t(n - 1) * size_t(H),
@@ -1030,6 +1054,9 @@ void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_pref
         embedding.gather_f32(ids, size_t(n), pinned_embed);
         nemochonk_check(cudaMemcpyAsync(x_buf, pinned_embed, size_t(n) * size_t(H) * sizeof(float),
                                         cudaMemcpyHostToDevice, s()), "uploading token embeddings");
+        if (is_prefill && !active_images.empty()) {
+            overlay_prompt_images(active_images, pos, n, x_buf);
+        }
         nemochonk_cuda::hc_init_streams(x_buf, streams_buf, S, H, n, s());
     } else {
         relay_streams(/*send=*/false, n);
