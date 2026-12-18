@@ -1,7 +1,6 @@
 #pragma once
-// Mistral Tekken v15 (NemoChonk) special-token tool-call extraction:
-// [TOOL_CALLS]<name>[ARGS]<json> tokens are control tokens stripped by Tokenizer::decode(),
-// so they must be parsed directly from output token IDs while respecting stop boundaries and JSON validity.
+// Mistral Tekken v15 (NemoChonk) special-token tool-call extraction, effort normalization,
+// and shared thinking-budget Phase-2 prompt reconstruction.
 #include "tqllm/tokenizer.hpp"
 #include "json_out.hpp"
 
@@ -30,8 +29,8 @@ inline size_t mistral_find_earliest_stop(const std::string & text, const std::ve
 }
 
 // Normalize and validate Mistral NemoChonk effort (only low, high, max). Returns error message or empty string.
-inline std::string normalize_mistral_effort(std::string & effort, bool thinking_named, bool thinking, bool effort_named) {
-    if (thinking_named && !thinking && !effort_named) effort = "low";
+inline std::string normalize_mistral_effort(std::string & effort, bool thinking, bool effort_named) {
+    if (!thinking && !effort_named) effort = "low";
     if (effort == "medium") effort = "high";
     else if (effort == "off" || effort == "none" || effort == "minimal") effort = "low";
     else if (effort == "xhigh") effort = "max";
@@ -39,16 +38,37 @@ inline std::string normalize_mistral_effort(std::string & effort, bool thinking_
     return {};
 }
 
+// Shared Phase-2 prompt builder for thinking-budget continuation (used by both streamed and non-streamed tqserve paths).
+// Returns true if `first_text` was carried into `prompt_text` (answer already started), false if thinking was force-closed.
+inline bool append_budget_phase2_prompt(std::string & prompt_text, bool prompt_opened_think,
+                                        bool think_opened, bool think_closed,
+                                        const std::string & think_open, const std::string & think_close,
+                                        const std::string & reasoning, const std::string & first_text) {
+    if (!prompt_opened_think && !think_opened) {
+        prompt_text += first_text;
+        return true;
+    }
+    if (!prompt_opened_think) prompt_text += think_open;
+    if (think_closed) {
+        if (!reasoning.empty()) prompt_text += reasoning + "\n";
+        prompt_text += think_close + "\n\n" + first_text;
+        return true;
+    }
+    prompt_text += reasoning + think_close;
+    return false;
+}
+
 struct MistralToolParse {
-    bool handled = false;
+    bool has_marker = false;
     bool stop_hit = false;
+    bool truncated = false;
     std::string prose;
     std::vector<std::pair<std::string, std::string>> calls;
 };
 
 // Parse Mistral [TOOL_CALLS]<name>[ARGS]<json> tool calls from `output` (past any `think_close` token when `has_thinking`).
-// Sets `handled = true` when either a stop string truncated prose before [TOOL_CALLS] (`stop_hit = true`, empty `calls`)
-// or >= 1 valid JSON-object tool call was parsed.
+// Always sets `has_marker = true` whenever [TOOL_CALLS] appears in the answer span so callers never fall back to
+// XML/Qwen tool parsers or leak stripped tool syntax into prose.
 inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokenizer, const std::vector<uint32_t> & output,
                                                  bool has_thinking, const std::string & think_close,
                                                  const std::vector<std::string> & stops) {
@@ -66,50 +86,108 @@ inline MistralToolParse parse_mistral_tool_calls(const tqllm::Tokenizer & tokeni
     }
     const auto first_tc = std::find(ans_begin, output.end(), tc_id);
     if (first_tc == output.end()) return out;
+    out.has_marker = true;
 
     std::string prose = tokenizer.decode({ans_begin, first_tc});
-    if (const size_t sp = mistral_find_earliest_stop(prose, stops); sp != std::string::npos) {
-        prose.resize(sp);
+    const std::string full_ans = tokenizer.decode({ans_begin, output.end()});
+    const size_t stop_at = mistral_find_earliest_stop(full_ans, stops);
+    if (stop_at != std::string::npos && stop_at <= prose.size()) {
+        prose.resize(stop_at);
         out.prose = mistral_trim(prose);
         out.stop_hit = true;
-        out.handled = true;
         return out;
     }
 
+    size_t offset = prose.size();
     auto cur = first_tc;
     while (cur != output.end()) {
         auto seg_begin = cur + 1;
         auto next_tc = std::find(seg_begin, output.end(), tc_id);
         auto args_pos = std::find(seg_begin, next_tc, args_id);
-        if (args_pos == next_tc) break;  // truncated before [ARGS]
+        const std::string seg_text = tokenizer.decode({seg_begin, next_tc});
+        const bool stop_in_seg = (stop_at != std::string::npos && stop_at < offset + seg_text.size());
 
+        if (args_pos == next_tc) {
+            if (stop_in_seg) out.stop_hit = true;
+            else out.truncated = true;
+            break;
+        }
         std::string name_raw = tokenizer.decode({seg_begin, args_pos});
-        if (mistral_find_earliest_stop(name_raw, stops) != std::string::npos) break;
+        if (stop_in_seg && stop_at <= offset + name_raw.size()) {
+            out.stop_hit = true;
+            break;
+        }
         std::string name = mistral_trim(name_raw);
-        if (name.empty()) break;
+        if (name.empty()) {
+            out.truncated = true;
+            break;
+        }
 
         std::string args_raw = tokenizer.decode({args_pos + 1, next_tc});
-        bool stopped_in_args = false;
-        if (const size_t sp = mistral_find_earliest_stop(args_raw, stops); sp != std::string::npos) {
-            args_raw.resize(sp);
-            stopped_in_args = true;
+        if (stop_in_seg) {
+            const size_t rel = stop_at - (offset + name_raw.size());
+            if (rel < args_raw.size()) args_raw.resize(rel);
+            out.stop_hit = true;
         }
         std::string args = mistral_trim(args_raw);
-        if (args.empty()) break;  // incomplete/truncated JSON arguments
+        if (args.empty()) {
+            if (!stop_in_seg) out.truncated = true;
+            break;
+        }
         try {
             const auto parsed = tqllm::parse_json(args);
-            if (parsed.kind != tqllm::Json::Object) break;
+            if (parsed.kind != tqllm::Json::Object) {
+                if (!stop_in_seg) out.truncated = true;
+                break;
+            }
         } catch (const std::exception &) {
-            break;  // malformed or truncated JSON
+            if (!stop_in_seg) out.truncated = true;
+            break;
         }
         out.calls.emplace_back(std::move(name), std::move(args));
-        if (stopped_in_args) break;
+        if (stop_in_seg) break;
+        offset += seg_text.size();
         cur = next_tc;
     }
-    if (out.calls.empty()) return out;
     out.prose = mistral_trim(prose);
-    out.handled = true;
     return out;
+}
+
+template <class ResultT>
+inline bool apply_mistral_tool_calls(const tqllm::Tokenizer & tokenizer, const std::vector<uint32_t> & output,
+                                     const std::string & think_close, const std::vector<std::string> & stops,
+                                     ResultT & result) {
+    const auto mt = parse_mistral_tool_calls(tokenizer, output, result.think_opened, think_close, stops);
+    if (!mt.has_marker) return false;
+    result.saw_tool_calls = true;
+    result.text = mt.prose;
+    for (const auto & [n, a] : mt.calls) result.tool_calls.push_back({n, a});
+    if (mt.stop_hit) result.finish_reason = "stop";
+    else if (!mt.calls.empty() && !mt.truncated) result.finish_reason = "tool_calls";
+    return true;
+}
+
+template <class ReqT, class CloseThinkFn>
+inline void resolve_thinking_budget_impl(ReqT & parsed, int32_t server_budget, const std::string & server_message,
+                                         uint32_t answer_reserve, bool may_think,
+                                         const std::string & think_open, const std::string & think_close,
+                                         CloseThinkFn close_open) {
+    if (!parsed.budget_set) parsed.thinking_budget = server_budget;
+    if (!parsed.message_set) parsed.budget_message = server_message;
+    if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
+        const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
+        if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
+    } else if (may_think && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
+               parsed.max_tokens > 256) {
+        const uint32_t reserve = std::min<uint32_t>(answer_reserve, std::max<uint32_t>(256u, parsed.max_tokens / 4u));
+        parsed.thinking_budget = static_cast<int32_t>(parsed.max_tokens - reserve);
+    }
+    if (parsed.thinking_budget == 0 && may_think) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
+        if (close_open(parsed.prompt_text).empty()) parsed.prompt_text += think_open;
+        parsed.prompt_text += parsed.budget_message + think_close;
+        parsed.thinking = false;
+        parsed.mistral_may_think = false;
+    }
 }
 
 }  // namespace tqserve

@@ -692,48 +692,77 @@ void test_config_bounds_rejection(const GgufFile & base) {
         bad.kv["nemochonk.attention.head_count_kv"].arr = {0.0, 2.0, 0.0, 1.0};  // non-MQA (>1 KV head)
         expect_throw(bad);
     }
+    {
+        GgufFile bad = base;
+        bad.kv["nemochonk.ssm.state_size"].num = 8192;  // exceeds generic GDP 48 KiB smem limit
+        bad.kv["nemochonk.ssm.inner_size"].num = 16384;
+        expect_throw(bad);
+    }
 }
 
-void test_truncated_hf_mxfp4_rejected(const std::filesystem::path & hf_src, const std::filesystem::path & root_dir) {
-    const auto bad_dir = root_dir / "hf_truncated";
-    std::filesystem::remove_all(bad_dir);
-    std::filesystem::copy(hf_src, bad_dir, std::filesystem::copy_options::recursive);
-    // Rewrite consolidated.safetensors header so an MXFP4 expert weight tensor has valid shape but a 1-byte-short payload.
-    const auto sf_path = bad_dir / "consolidated.safetensors";
-    std::ifstream in(sf_path, std::ios::binary);
-    CHECK(in.good());
-    uint64_t hlen = 0;
-    in.read(reinterpret_cast<char *>(&hlen), 8);
-    CHECK(in.good() && hlen > 0);
-    std::string hdr(static_cast<size_t>(hlen), '\0');
-    in.read(hdr.data(), std::streamsize(hlen));
-    std::vector<char> body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    in.close();
-    const size_t key_pos = hdr.find("experts.0.w1.weight\"");
-    CHECK(key_pos != std::string::npos);
-    const size_t off_pos = hdr.find("\"data_offsets\":[", key_pos);
-    CHECK(off_pos != std::string::npos);
-    const size_t comma = hdr.find(',', off_pos);
-    const size_t rbr = hdr.find(']', comma);
-    CHECK(comma != std::string::npos && rbr != std::string::npos);
-    const uint64_t end_off = std::stoull(hdr.substr(comma + 1, rbr - comma - 1));
-    CHECK(end_off > 1);
-    hdr.replace(comma + 1, rbr - comma - 1, std::to_string(end_off - 1));
-    const uint64_t new_hlen = uint64_t(hdr.size());
-    std::ofstream out(sf_path, std::ios::binary | std::ios::trunc);
-    CHECK(out.good());
-    out.write(reinterpret_cast<const char *>(&new_hlen), 8);
-    out.write(hdr.data(), std::streamsize(hdr.size()));
-    out.write(body.data(), std::streamsize(body.size()));
-    out.close();
+void test_truncated_hf_tensors_rejected(const std::filesystem::path & hf_src, const std::filesystem::path & root_dir) {
+    auto test_one = [&](const char * tag, const char * needle) {
+        const auto bad_dir = root_dir / (std::string("hf_trunc_") + tag);
+        std::filesystem::remove_all(bad_dir);
+        std::filesystem::copy(hf_src, bad_dir, std::filesystem::copy_options::recursive);
+        const auto sf_path = bad_dir / "consolidated.safetensors";
+        std::ifstream in(sf_path, std::ios::binary);
+        CHECK(in.good());
+        uint64_t hlen = 0;
+        in.read(reinterpret_cast<char *>(&hlen), 8);
+        CHECK(in.good() && hlen > 0);
+        std::string hdr(static_cast<size_t>(hlen), '\0');
+        in.read(hdr.data(), std::streamsize(hlen));
+        std::vector<char> body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        const size_t key_pos = hdr.find(needle);
+        CHECK(key_pos != std::string::npos);
+        const size_t off_pos = hdr.find("\"data_offsets\":[", key_pos);
+        CHECK(off_pos != std::string::npos);
+        const size_t comma = hdr.find(',', off_pos);
+        const size_t rbr = hdr.find(']', comma);
+        CHECK(comma != std::string::npos && rbr != std::string::npos);
+        const uint64_t end_off = std::stoull(hdr.substr(comma + 1, rbr - comma - 1));
+        CHECK(end_off > 1);
+        hdr.replace(comma + 1, rbr - comma - 1, std::to_string(end_off - 1));
+        const uint64_t new_hlen = uint64_t(hdr.size());
+        std::ofstream out(sf_path, std::ios::binary | std::ios::trunc);
+        CHECK(out.good());
+        out.write(reinterpret_cast<const char *>(&new_hlen), 8);
+        out.write(hdr.data(), std::streamsize(hdr.size()));
+        out.write(body.data(), std::streamsize(body.size()));
+        out.close();
 
-    bool threw = false;
-    try {
-        (void)gguf_open(bad_dir.string());
-    } catch (const std::exception & e) {
-        threw = std::string(e.what()).find("payload size mismatch") != std::string::npos;
+        bool threw = false;
+        try {
+            const GgufFile g = gguf_open(bad_dir.string());
+            const NemoChonkConfig cfg = nemochonk_parse_config(g);
+            nemochonk_validate_schema(g, cfg);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(threw);
+    };
+    test_one("mxfp4", "experts.0.w1.weight\"");
+    test_one("dense", "layers.0.attention.wq.weight\"");
+    test_one("norm", "\"norm.weight\"");
+    test_one("embed", "\"tok_embeddings.weight\"");
+}
+
+void test_zero_shared_experts(const GgufFile & base, const std::vector<int32_t> & ids) {
+    GgufFile g0 = base;
+    g0.kv["nemochonk.expert_shared_count"].num = 0;
+    for (auto it = g0.tensors.begin(); it != g0.tensors.end(); ) {
+        if (it->first.find("_shexp.") != std::string::npos) it = g0.tensors.erase(it);
+        else ++it;
     }
-    CHECK(threw);
+    const NemoChonkConfig cfg0 = nemochonk_parse_config(g0);
+    CHECK(cfg0.n_expert_shared == 0);
+    nemochonk_validate_schema(g0, cfg0);
+    NemoChonkCpuRef ref0(g0, cfg0);
+    const auto logits0 = ref0.forward_sequence(ids);
+    CHECK(logits0.size() == ids.size() * size_t(cfg0.vocab));
+    for (float v : logits0) CHECK(std::isfinite(v));
 }
 
 #ifdef NEMOCHONK_TEST_CUDA
@@ -745,11 +774,14 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
     auto eng = make_nemochonk_engine(g, cfg, 64, {0, uint32_t(cfg.n_layer)}, {}, /*expert_budget=*/size_t(8) << 20,
                                      /*keep_free=*/size_t(64) << 20);
 
-    // 1. Incremental single-token step() vs CPU reference
+    // 1. Incremental single-token step() vs CPU reference (both logit tolerance AND exact argmax token match)
     const size_t V = size_t(cfg.vocab);
     std::vector<float> gpu_step_logits(ids.size() * V);
     for (size_t t = 0; t < ids.size(); ++t) {
-        (void)eng->step(uint32_t(ids[t]), uint32_t(t), /*sample=*/true, nullptr);
+        const uint32_t gpu_tok = eng->step(uint32_t(ids[t]), uint32_t(t), /*sample=*/true, nullptr);
+        const auto ref_row = ref_logits.begin() + ptrdiff_t(t * V);
+        const uint32_t cpu_tok = uint32_t(std::max_element(ref_row, ref_row + ptrdiff_t(V)) - ref_row);
+        CHECK(gpu_tok == cpu_tok);
         CHECK(cudaMemcpy(gpu_step_logits.data() + t * V, eng->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
     }
     const double diff_step = max_abs_diff(ref_logits, gpu_step_logits);
@@ -847,21 +879,43 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
             gen_1gpu = model.spec_finish(st_1gpu);
             CHECK(gen_1gpu.size() == 6);
 
-            // 5b. Seeded penalized speculative verify parity (drafts=4 vs drafts=-1):
-            //     Repeating prompt primes SuffixCopy drafts so verify(n>=2) runs with repeat/freq/presence penalties.
-            const std::vector<uint32_t> rep_prompt = {3, 17, 5, 42, 3, 17, 5, 42, 3, 17, 5};
-            model.set_sampling(0.8f, 0.95f, 16, 12345ull, 0.5f);
-            model.set_penalties(1.25f, 0.4f);
-            model.spec_begin(rep_prompt, 8, -1);
-            while (model.spec_advance()) {}
-            const auto gen_no_draft = model.spec_finish(nullptr);
+            // 5b. Seeded penalized speculative verify parity (drafts=4 vs drafts=-1) on BOTH GPU Gumbel and CPU sampler paths:
+            //     Construct a 259-token prompt containing [9, 31, 12, t] for every t in 0..vocab-1 followed by [9, 31, 12],
+            //     mathematically guaranteeing SuffixCopy proposes 4 drafts (st[1] > 0) on the very first spec_advance()!
+            {
+                Model model_spec(path.string(), "", 320, 1, opt);
+                model_spec.set_ignore_eos(true);
+                std::vector<uint32_t> primed;
+                primed.reserve(size_t(cfg.vocab) * 4u + 3u);
+                for (uint32_t tok = 0; tok < uint32_t(cfg.vocab); ++tok) {
+                    primed.push_back(9);
+                    primed.push_back(31);
+                    primed.push_back(12);
+                    primed.push_back(tok);
+                }
+                primed.push_back(9);
+                primed.push_back(31);
+                primed.push_back(12);
 
-            model.set_sampling(0.8f, 0.95f, 16, 12345ull, 0.5f);
-            model.set_penalties(1.25f, 0.4f);
-            model.spec_begin(rep_prompt, 8, 4);
-            while (model.spec_advance()) {}
-            const auto gen_with_draft = model.spec_finish(nullptr);
-            CHECK(gen_no_draft == gen_with_draft);
+                auto check_spec_parity = [&](float top_p, int top_k) {
+                    model_spec.set_sampling(0.8f, top_p, top_k, 12345ull, 0.5f);
+                    model_spec.set_penalties(1.25f, 0.4f);
+                    model_spec.spec_begin(primed, 8, -1);
+                    while (model_spec.spec_advance()) {}
+                    const auto gen_no_draft = model_spec.spec_finish(nullptr);
+
+                    model_spec.set_sampling(0.8f, top_p, top_k, 12345ull, 0.5f);
+                    model_spec.set_penalties(1.25f, 0.4f);
+                    model_spec.spec_begin(primed, 8, 4);
+                    while (model_spec.spec_advance()) {}
+                    uint64_t st_draft[5] = {};
+                    const auto gen_with_draft = model_spec.spec_finish(st_draft);
+                    CHECK(st_draft[1] > 0);  // SuffixCopy MUST have proposed drafts and exercised forward_verify()!
+                    CHECK(gen_no_draft == gen_with_draft);
+                };
+                check_spec_parity(1.0f, 0);    // GPU GumbelGpuSampler::sample_rows with penalties
+                check_spec_parity(0.95f, 16);  // CPU sample_reference with penalties
+            }
         }
 
         // 6. 2-GPU --split layer parity over real NCCL / TpComm when 2+ GPUs are present!
@@ -927,7 +981,8 @@ int main() {
     CHECK(cfg_llama.dialect == NemoChonkDialect::LlamaCpp);
     test_plan_math(g_llama, cfg_llama);
     test_config_bounds_rejection(g_llama);
-    test_truncated_hf_mxfp4_rejected(fx.hf_dir, dir);
+    test_truncated_hf_tensors_rejected(fx.hf_dir, dir);
+    test_zero_shared_experts(g_llama, ids);
 
     NemoChonkCpuRef ref_llama(g_llama, cfg_llama);
     const auto logits_seq = ref_llama.forward_sequence(ids);

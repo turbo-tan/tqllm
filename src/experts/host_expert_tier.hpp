@@ -15,9 +15,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <mutex>
 #include <new>
@@ -33,6 +35,44 @@
 #endif
 
 namespace tqllm {
+
+// Parsed TQLLM_HOST_TIER environment variable shared across MoE engines (DeepSeek-V4.1, NemoChonk).
+struct HostTierEnv {
+    enum Mode { Auto, Off, CapGiB };
+    Mode mode = Auto;
+    size_t cap_bytes = 0;  // total host-wide cap when mode == CapGiB
+};
+
+inline HostTierEnv parse_host_tier_env(const char * val, const char * err_prefix = "tqllm") {
+    HostTierEnv out{};
+    if (!val) return out;
+    std::string s(val);
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+    s = s.substr(b, e - b);
+    for (char & c : s)
+        if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+    if (s.empty() || s == "auto") return out;
+    if (s == "off" || s == "0" || s == "false" || s == "no") {
+        out.mode = HostTierEnv::Off;
+        return out;
+    }
+    char * end = nullptr;
+    const double gib = std::strtod(s.c_str(), &end);
+    if (end != s.c_str() && *end == '\0' && std::isfinite(gib) && gib >= 0.0) {
+        if (gib == 0.0) {
+            out.mode = HostTierEnv::Off;
+            return out;
+        }
+        out.mode = HostTierEnv::CapGiB;
+        const double clamped = std::min(gib, 4096.0);
+        out.cap_bytes = static_cast<size_t>(std::ldexp(clamped, 30));
+        return out;
+    }
+    throw std::invalid_argument(std::string(err_prefix) + ": invalid TQLLM_HOST_TIER='" + std::string(val) +
+                                "' (expected auto, off, 0, or positive GiB)");
+}
 
 // A class gets bytes in proportion to its layers' total packed bytes. Dividing by the
 // class's block size cancels it out, leaving this exact floor block count.

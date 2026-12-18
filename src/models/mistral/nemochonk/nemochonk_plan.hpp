@@ -68,8 +68,10 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
             add_r(NemoChonkRole::FfnGateInp);
             add_r(NemoChonkRole::FfnLatentDown);
             add_r(NemoChonkRole::FfnLatentUp);
-            add_r(NemoChonkRole::FfnUpShexp);
-            add_r(NemoChonkRole::FfnDownShexp);
+            if (cfg.n_expert_shared > 0) {
+                add_r(NemoChonkRole::FfnUpShexp);
+                add_r(NemoChonkRole::FfnDownShexp);
+            }
             const uint64_t up_b = nemochonk_tensor_bytes_safe(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps));
             const uint64_t dn_b = nemochonk_tensor_bytes_safe(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps));
             const uint64_t exp_b = up_b + dn_b;
@@ -88,7 +90,7 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
 // Per-layer split weights for `--split layer`: balances dense + KV + proportional expert share across ranks.
 inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & plan, uint64_t total_free_budget = 0) {
     const size_t n_layer = plan.layer_non_expert_bytes.size();
-    const uint64_t fixed = plan.non_expert_bytes + plan.head_bytes;
+    const uint64_t fixed = plan.non_expert_bytes;
     double exp_frac = 1.0;
     if (total_free_budget > fixed && plan.routed_expert_bytes > 0) {
         exp_frac = std::clamp(double(total_free_budget - fixed) / double(plan.routed_expert_bytes), 0.15, 1.0);

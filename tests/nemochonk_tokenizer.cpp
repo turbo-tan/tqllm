@@ -99,9 +99,9 @@ std::string gpt2_encode_ascii(const std::string & s) {
 }
 
 std::filesystem::path write_tekken_gguf(const std::filesystem::path & path, const std::string & pre,
-                                        bool add_maya_tekken_json) {
+                                        bool add_maya_tekken_json, bool with_arch = true) {
     MiniGguf g;
-    g.kv_str("general.architecture", "nemochonk");
+    if (with_arch) g.kv_str("general.architecture", "nemochonk");
     g.kv_str("tokenizer.ggml.model", "gpt2");
     g.kv_str("tokenizer.ggml.pre", pre);
     g.kv_bool("tokenizer.ggml.ignore_merges", true);
@@ -377,9 +377,57 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         tqserve::finish(tok, treq, trunc, bres);
         CHECK(bres.tool_calls.empty());
         CHECK(bres.finish_reason == "length");
+        CHECK(bres.saw_tool_calls);
+        CHECK(bres.text.empty());  // stripped tool syntax must not leak into prose
+
+        // Valid 1st call + truncated 2nd call must preserve finish_reason == "length" (not "tool_calls").
+        std::vector<uint32_t> trunc2;
+        auto push_t2 = [&](const std::vector<uint32_t> & v) { trunc2.insert(trunc2.end(), v.begin(), v.end()); };
+        trunc2.push_back(tok.special_id("[TOOL_CALLS]"));
+        push_t2(tok.encode("get_weather"));
+        trunc2.push_back(tok.special_id("[ARGS]"));
+        push_t2(tok.encode(R"({"city":"Paris"})"));
+        trunc2.push_back(tok.special_id("[TOOL_CALLS]"));
+        push_t2(tok.encode("get_time"));
+        trunc2.push_back(tok.special_id("[ARGS]"));
+        push_t2(tok.encode(R"({"tz":"UT)"));
+        treq.max_tokens = uint32_t(trunc2.size());
+        tqserve::DecodeResult bres2;
+        tqserve::finish(tok, treq, trunc2, bres2);
+        CHECK(bres2.tool_calls.size() == 1);
+        CHECK(bres2.finish_reason == "length");
+
+        // Stop string spanning stripped [ARGS] boundary ("get_weather{") must stop with zero calls.
+        std::vector<uint32_t> span_stop;
+        auto push_sp = [&](const std::vector<uint32_t> & v) { span_stop.insert(span_stop.end(), v.begin(), v.end()); };
+        span_stop.push_back(tok.special_id("[TOOL_CALLS]"));
+        push_sp(tok.encode("get_weather"));
+        span_stop.push_back(tok.special_id("[ARGS]"));
+        push_sp(tok.encode(R"({"city":"Paris"})"));
+        span_stop.push_back(tok.eos_id());
+        tqserve::ChatRequest spreq = req;
+        spreq.thinking = false;
+        spreq.stop = {"get_weather{"};
+        tqserve::DecodeResult spres;
+        tqserve::finish(tok, spreq, span_stop, spres);
+        CHECK(spres.finish_reason == "stop");
+        CHECK(spres.tool_calls.empty());
+
+        // Malformed Mistral call containing Qwen XML must NOT fall back to Qwen extract_tool_calls.
+        std::vector<uint32_t> xml_in_mistral;
+        auto push_xm = [&](const std::vector<uint32_t> & v) { xml_in_mistral.insert(xml_in_mistral.end(), v.begin(), v.end()); };
+        xml_in_mistral.push_back(tok.special_id("[TOOL_CALLS]"));
+        push_xm(tok.encode("get_weather"));
+        xml_in_mistral.push_back(tok.special_id("[ARGS]"));
+        push_xm(tok.encode("<function=get_time></function>"));
+        xml_in_mistral.push_back(tok.eos_id());
+        tqserve::DecodeResult xmres;
+        tqserve::finish(tok, treq, xml_in_mistral, xmres);
+        CHECK(xmres.tool_calls.empty());
+        CHECK(xmres.saw_tool_calls);
     }
 
-    // Server default_kwargs effort precedence, enable_thinking=false -> low, invalid effort -> HTTP 400, and budget=0.
+    // Server default_kwargs effort precedence, --reasoning off -> low, numeric effort -> HTTP 400, and budget gating.
     {
         const tqllm::Json srv_kw = tqllm::parse_json(R"({"reasoning_effort":"max"})");
         const auto pr_srv = tqserve::parse_request(
@@ -387,6 +435,14 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
             64, "", true, true, "high", &renderer, &srv_kw);
         CHECK(pr_srv.ok);
         CHECK(pr_srv.prompt_text.find("\"max\"") != std::string::npos);
+        CHECK(tqserve::chat_budget_eligible(pr_srv));
+
+        const auto pr_srv_off = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}]})",
+            64, "", true, false, "high", &renderer, nullptr);
+        CHECK(pr_srv_off.ok);
+        CHECK(pr_srv_off.prompt_text.find("\"low\"") != std::string::npos);
+        CHECK(!tqserve::chat_budget_eligible(pr_srv_off));
 
         const auto pr_off = tqserve::parse_request(
             R"({"messages":[{"role":"user","content":"Hi"}],"chat_template_kwargs":{"enable_thinking":false}})",
@@ -400,10 +456,36 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(!pr_bad.ok);
         CHECK(pr_bad.error.find("low, high or max") != std::string::npos);
 
+        const auto pr_num = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":0})",
+            64, "", true, true, "high", &renderer, nullptr);
+        CHECK(!pr_num.ok);
+        CHECK(pr_num.error.find("low, high or max") != std::string::npos);
+
+        // /v1/completions must NEVER enter thinking-budget logic.
+        const auto pr_comp = tqserve::parse_request(
+            R"({"prompt":"Hello"})", 64, "", false, true, "high", &renderer, nullptr);
+        CHECK(pr_comp.ok);
+        CHECK(!tqserve::chat_budget_eligible(pr_comp));
+
         auto pr_b0 = pr_srv;
         tqserve::resolve_thinking_budget(pr_b0, 0, "Done.", 128);
         CHECK(!pr_b0.thinking);
         CHECK(pr_b0.prompt_text.find("[/INST][THINK]Done.[/THINK]") != std::string::npos);
+
+        // Phase-2 prompt builder: existing <think> models must keep </think> even with empty reasoning,
+        // while Mistral [/INST] direct answers (no [THINK]) must not inject [THINK]/[/THINK].
+        std::string p_qwen = "<think>\n";
+        CHECK(tqserve::append_budget_phase2_prompt(p_qwen, true, true, true, "<think>", "</think>", "", "ans"));
+        CHECK(p_qwen == "<think>\n</think>\n\nans");
+
+        std::string p_direct = "[/INST]";
+        CHECK(tqserve::append_budget_phase2_prompt(p_direct, false, false, false, "[THINK]", "[/THINK]", "", "ans"));
+        CHECK(p_direct == "[/INST]ans");
+
+        std::string p_open = "[/INST]";
+        CHECK(!tqserve::append_budget_phase2_prompt(p_open, false, true, false, "[THINK]", "[/THINK]", "hmm. Done.", ""));
+        CHECK(p_open == "[/INST][THINK]hmm. Done.[/THINK]");
     }
 
     so = saved_so;
@@ -428,6 +510,12 @@ int main() {
     tqllm::Tokenizer tok2;
     tok2.load(p2.string());
     check_num3_grouping(tok2);
+
+    // 2b. Standalone tekken GGUF without general.architecture must load without throwing
+    const auto p2b = write_tekken_gguf(dir / "tekken_noarch.gguf", "tekken", false, /*with_arch=*/false);
+    tqllm::Tokenizer tok2b;
+    tok2b.load(p2b.string());
+    CHECK(tok2b.special_id("[THINK]") == 3u);
 
     // 3. Mistral [THINK] + [TOOL_CALLS]/[ARGS] serving & StreamWriter
     test_mistral_serving(tok1);

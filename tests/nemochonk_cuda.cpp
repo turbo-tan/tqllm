@@ -9,6 +9,7 @@
 #include "device_caps.hpp"
 #include "gguf.hpp"
 #include "host_tier_cpu_exec.hpp"
+#include "moe_common.cuh"
 #include "nemochonk_kernels.cuh"
 #include "weight_format.hpp"
 
@@ -127,8 +128,8 @@ void test_wide_residual_and_clamped_relu() {
     d_emb.upload(emb); d_wr.upload(w_read); d_ww.upload(w_write); d_mix.upload(mix); d_nw.upload(norm_w); d_upd.upload(upd);
 
     hc_init_streams(d_emb.p, d_st.p, S, H, T, nullptr);
-    hc_read_rmsnorm(d_st.p, d_wr.p, d_nw.p, d_out.p, nullptr, S, H, 1e-5f, T, nullptr);
-    hc_write_inplace(d_st.p, d_upd.p, d_mix.p, d_ww.p, S, H, T, nullptr);
+    hc_read_rmsnorm(d_st.p, d_wr.p, d_nw.p, d_out.p, nullptr, H, 1e-5f, T, nullptr);
+    hc_write_inplace(d_st.p, d_upd.p, d_mix.p, d_ww.p, H, T, nullptr);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
 
     CHECK(max_diff(ref_read, d_out.download(ref_read.size())) < 1e-5);
@@ -159,7 +160,7 @@ void test_router_topk() {
     d_l.upload(logits); d_b.upload(bias);
 
     for (bool bias_on_logits : {false, true}) {
-        router_topk(d_l.p, d_b.p, d_id.p, d_w.p, E, K, true, 3.16f, bias_on_logits, T, nullptr);
+        tqllm_cuda::moe_common::route_sigmoid_topk(d_l.p, d_b.p, d_id.p, d_w.p, E, K, true, 3.16f, bias_on_logits, T, nullptr);
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
         const auto ids = d_id.download(size_t(T * K));
         const auto wts = d_w.download(size_t(T * K));
@@ -202,7 +203,7 @@ void test_router_topk_nan_and_neginf() {
     DevBuf<int> d_id(size_t(T * K));
     d_l.upload(logits);
     d_b.upload(bias);
-    router_topk(d_l.p, d_b.p, d_id.p, d_w.p, E, K, true, 3.16f, true, T, nullptr);
+    tqllm_cuda::moe_common::route_sigmoid_topk(d_l.p, d_b.p, d_id.p, d_w.p, E, K, true, 3.16f, true, T, nullptr);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     const auto ids = d_id.download(size_t(T * K));
     const auto wts = d_w.download(size_t(T * K));
@@ -218,6 +219,35 @@ void test_router_topk_nan_and_neginf() {
     }
     CHECK(ids[size_t(2 * K + 0)] == 100 && ids[size_t(2 * K + 1)] == 19 && ids[size_t(2 * K + 2)] == 7);
     std::fprintf(stderr, "nemochonk-cuda: router_topk NaN/-Inf safety OK\n");
+}
+
+void test_argmax_finite_rows() {
+    const int n_rows = 4, V = 1024;
+    std::vector<float> logits(size_t(n_rows * V), -1.0f);
+    // Row 0: tie at indices 17 and 513 -> lowest index (17) must win
+    logits[17] = 5.5f;
+    logits[513] = 5.5f;
+    // Row 1: +Inf and NaN must be ignored; finite winner at 400
+    logits[size_t(V + 3)] = std::numeric_limits<float>::infinity();
+    logits[size_t(V + 9)] = std::numeric_limits<float>::quiet_NaN();
+    logits[size_t(V + 400)] = 2.25f;
+    // Row 2: all NaN -> -1
+    for (int i = 0; i < V; ++i) logits[size_t(2 * V + i)] = std::numeric_limits<float>::quiet_NaN();
+    // Row 3: all +/-Inf -> -1
+    for (int i = 0; i < V; ++i)
+        logits[size_t(3 * V + i)] = (i & 1) ? std::numeric_limits<float>::infinity() : -std::numeric_limits<float>::infinity();
+
+    DevBuf<float> d_l(logits.size());
+    DevBuf<int> d_out(n_rows);
+    d_l.upload(logits);
+    argmax_finite_rows(d_l.p, V, n_rows, d_out.p, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const auto got = d_out.download(n_rows);
+    CHECK(got[0] == 17);
+    CHECK(got[1] == 400);
+    CHECK(got[2] == -1);
+    CHECK(got[3] == -1);
+    std::fprintf(stderr, "nemochonk-cuda: argmax_finite_rows (ties, NaN, +/-Inf) OK\n");
 }
 
 void test_layernorm_production_dim() {
@@ -537,6 +567,7 @@ int main() {
     test_wide_residual_and_clamped_relu();
     test_router_topk();
     test_router_topk_nan_and_neginf();
+    test_argmax_finite_rows();
     test_layernorm_production_dim();
     test_gdp_128x64_production_shape();
     test_dsa_indexer_and_sparse_mqa();

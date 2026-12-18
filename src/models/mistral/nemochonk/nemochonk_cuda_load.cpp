@@ -7,6 +7,7 @@
 #include "expert_bank_plan.hpp"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
+#include "stacked_experts.hpp"
 #include "tp_comm.hpp"
 
 #include <algorithm>
@@ -26,58 +27,6 @@ namespace {
 
 size_t elements(const GgufTensor & t) {
     return std::accumulate(t.ne.begin(), t.ne.end(), size_t(1), std::multiplies<>());
-}
-
-bool expert_proj_layout(const GgufTensor & t, const WeightFormat *& wf, size_t & stride, size_t & aux_stride) {
-    wf = nullptr;
-    stride = 0;
-    aux_stride = 0;
-    wf = expert_weight_format(t.type);
-    if (!wf || wf->basis() != Basis::Plain || t.ne.size() < 2) return false;
-    const WeightFormat * rf = wf->runtime_expert_format();
-    if (!rf || !rf->has_expert_matvec()) return false;
-    const int cols = int(t.ne[0]), rows = int(t.ne[1]);
-    if (rows <= 0 || cols <= 0) return false;
-    if (t.ne.size() == 3 && t.ne[2] && (t.bytes % t.ne[2]) == 0 &&
-        wf->expert_slot_layout(t.type, rows, cols, size_t(t.bytes / t.ne[2]), stride)) {
-        return stride != 0;
-    }
-    if (!wf->has_load_into()) return false;
-    const int kid = rf->expert_kernel_id();
-    if (kid >= 0) {
-        const int align = (kid == 14 || kid == 15 || kid == 16 || kid == 18) ? 128 : 256;
-        if ((cols % align) != 0) return false;
-    }
-    const size_t row = wf->row_bytes(cols);
-    if (!row) return false;
-    stride = row * size_t(rows);
-    aux_stride = wf->aux_row_bytes(cols) * size_t(rows);
-    return stride != 0;
-}
-
-struct HostTierEnv {
-    bool disabled = false;
-    bool explicit_gib = false;
-    size_t cap_bytes = 0;
-};
-
-HostTierEnv parse_host_tier_env(const char * val) {
-    HostTierEnv r{};
-    if (!val || !*val || std::strcmp(val, "auto") == 0) return r;
-    if (std::strcmp(val, "0") == 0 || std::strcmp(val, "off") == 0) {
-        r.disabled = true;
-        return r;
-    }
-    char * end = nullptr;
-    const double gib = std::strtod(val, &end);
-    if (end && end != val && *end == '\0' && std::isfinite(gib)) {
-        if (gib <= 0.0) r.disabled = true;
-        else {
-            r.explicit_gib = true;
-            r.cap_bytes = size_t(gib * double(size_t(1) << 30));
-        }
-    }
-    return r;
 }
 
 }  // namespace
@@ -102,10 +51,15 @@ void NemoChonkEmbedReader::open(const GgufFile & g, const std::string & name) {
     if (t.gather) {
         gather_fn_ = t.gather;
     } else if (!t.built()) {
-        if (t.bytes % vocab_ != 0) throw std::runtime_error("nemochonk: non-uniform token_embd row stride");
+        uint64_t b_elems = 0, b_bytes = 0;
+        if (!gguf_block_layout(type_, b_elems, b_bytes) || b_elems == 0 || (uint64_t(hidden_) % b_elems) != 0)
+            throw std::runtime_error("nemochonk: unsupported token_embd type " + std::to_string(type_));
+        const uint64_t expect_row = (uint64_t(hidden_) / b_elems) * b_bytes;
+        if (vocab_ == 0 || t.bytes % vocab_ != 0 || (t.bytes / vocab_) != expect_row)
+            throw std::runtime_error("nemochonk: token_embd payload size mismatch for " + name);
         path_ = t.file.empty() ? g.path : t.file;
         offset_ = t.offset;
-        row_bytes_ = size_t(t.bytes / vocab_);
+        row_bytes_ = size_t(expect_row);
         file_ = std::make_shared<os::ReadFile>(path_);
         if (!file_->ok()) throw std::runtime_error("nemochonk: cannot open embedding file " + path_);
         file_->advise_random();
@@ -144,7 +98,8 @@ void * NemoChonkCuda::allocate(size_t bytes) {
     if (!bytes) return nullptr;
     void * ptr = nullptr;
     nemochonk_check(cudaMalloc(&ptr, bytes), "allocating CUDA memory");
-    memory.emplace_back(ptr);
+    NemoChonkAlloc owner(ptr);
+    memory.push_back(std::move(owner));
     return ptr;
 }
 
@@ -152,7 +107,8 @@ void * NemoChonkCuda::allocate_host(size_t bytes) {
     if (!bytes) return nullptr;
     void * ptr = nullptr;
     nemochonk_check(cudaMallocHost(&ptr, bytes), "allocating pinned host memory");
-    host_memory.emplace_back(ptr);
+    NemoChonkHostAlloc owner(ptr);
+    host_memory.push_back(std::move(owner));
     return ptr;
 }
 
@@ -203,7 +159,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
         throw std::invalid_argument("nemochonk: invalid layer range");
     eos_id = uint32_t(g.num("tokenizer.ggml.eos_token_id", 2));
     if (eos_id >= vocab()) eos_id = std::min<uint32_t>(2, vocab() - 1);
-    initial_host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
+    const size_t host_avail = shared_host_avail ? shared_host_avail : host_available_ram_bytes();
 
     cudaStream_t st = nullptr;
     nemochonk_check(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "creating CUDA stream");
@@ -220,23 +176,25 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     sync_ev.reset(sev);
 
     cublasHandle_t new_blas = nullptr;
-    if (cublasCreate(&new_blas) != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("nemochonk: creating cuBLAS handle failed");
+    const cublasStatus_t blas_st = cublasCreate(&new_blas);
+    if (blas_st != CUBLAS_STATUS_SUCCESS) {
+        if (blas_st == CUBLAS_STATUS_ALLOC_FAILED)
+            throw std::runtime_error("nemochonk: out of memory creating cuBLAS handle");
+        throw std::runtime_error("nemochonk: creating cuBLAS handle failed (status " + std::to_string(blas_st) + ")");
+    }
     blas.reset(new_blas);
     if (cublasSetStream(blas.get(), s()) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("nemochonk: binding cuBLAS stream failed");
 
     load_weights(g);
     allocate_state();
-    setup_experts(g, expert_budget, std::max(keep_free, kNemoChonkMinDecodeReserve));
-    if (planned_experts) *planned_experts = expert_bytes;
+    const size_t planned_exp = setup_experts(g, expert_budget, std::max(keep_free, kNemoChonkMinDecodeReserve), host_avail);
+    if (planned_experts) *planned_experts = planned_exp;
     synchronize();
 }
 
 NemoChonkCuda::~NemoChonkCuda() {
     drain_streams();
-    dsa_ik_kv = {};
-    dsa_kv = {};
     dsa_idx_scores_mem.reset();
     gumbel_sampler.reset();
     cpu_exec.reset();
@@ -483,23 +441,36 @@ void NemoChonkCuda::allocate_state() {
     }
     reset_recurrent_state();
 
-    // Activation scratch
+    // Activation scratch (gate optional buffers on local layer presence to save VRAM)
+    const bool any_dense = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.has_dense_ffn; });
+    const bool any_gdp_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.gdp_fused.p != nullptr; });
+    const bool any_dsa_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.dsa_fused.p != nullptr; });
+    const bool any_moe_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.moe_pre_fused.p != nullptr; });
+    const bool need_ffn_hid = any_dense || (n_local_moe > 0 && cfg.n_expert_shared > 0);
+    const size_t F_hid = any_dense && (n_local_moe > 0 && cfg.n_expert_shared > 0) ? F_max
+                       : any_dense ? F_dense
+                       : F_exp;
+
     streams_buf = alloc<float>(C * S * H);
     x_buf = alloc<float>(C * H);
-    shortcut_buf = alloc<float>(C * H);
     y_buf = alloc<float>(C * H);
-    shared_buf = alloc<float>(C * H);
-    routed_out_buf = alloc<float>(C * H);
-    ffn_hid_buf = alloc<float>(C * F_max);
-    lat_buf = alloc<float>(C * L);
-    routed_norm_buf = alloc<float>(C * L);
-    route_logits = alloc<float>(C * E);
-    route_weights = alloc<float>(C * K);
-    expert_ids = alloc<int>(C * K);
-    decode_asg_ids = alloc<int>(C * K);
+    if (need_ffn_hid) ffn_hid_buf = alloc<float>(C * F_hid);
+    if (n_local_moe > 0) {
+        shortcut_buf = alloc<float>(C * H);
+        if (cfg.n_expert_shared > 0) shared_buf = alloc<float>(C * H);
+        routed_out_buf = alloc<float>(C * H);
+        lat_buf = alloc<float>(C * L);
+        routed_norm_buf = alloc<float>(C * L);
+        route_logits = alloc<float>(C * E);
+        route_weights = alloc<float>(C * K);
+        expert_ids = alloc<int>(C * K);
+        decode_asg_ids = alloc<int>(C * K);
+    }
 
-    if (hi == cfg.n_layer || (tp && tp->rank() == 0)) {
+    if (hi == cfg.n_layer) {
         scores = alloc<float>(size_t(kNemoChonkVerifyMax) * size_t(cfg.vocab));
+    } else if (tp && tp->rank() == 0) {
+        scores = alloc<float>(size_t(cfg.vocab));
     }
     next_token = alloc<int>(size_t(kNemoChonkVerifyMax));
     pinned_next_tokens = alloc_host<int>(size_t(kNemoChonkVerifyMax));
@@ -518,9 +489,11 @@ void NemoChonkCuda::allocate_state() {
         gdp_alpha = alloc<float>(C * size_t(cfg.gdp_n_head));
         gdp_beta = alloc<float>(C * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head));
         gdp_out = alloc<float>(C * size_t(cfg.gdp_inner));
-        const size_t gdp_fused_w = qd + kd + vd + size_t(cfg.gdp_inner) +
-                                   size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head);
-        gdp_fused_out = alloc<float>(C * gdp_fused_w);
+        if (any_gdp_fused) {
+            const size_t gdp_fused_w = qd + kd + vd + size_t(cfg.gdp_inner) +
+                                       size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head);
+            gdp_fused_out = alloc<float>(C * gdp_fused_w);
+        }
     }
 
     if (!attn_caches.empty()) {
@@ -537,22 +510,27 @@ void NemoChonkCuda::allocate_state() {
         dsa_ik = alloc<float>(C * id);
         dsa_iq = alloc<float>(C * ih * id);
         dsa_iw = alloc<float>(C * ih);
-        dsa_fused_out = alloc<float>(C * (qd + 2u * hd + id + ih));
+        if (any_dsa_fused) dsa_fused_out = alloc<float>(C * (qd + 2u * hd + id + ih));
         dsa_topk_ids = alloc<int>(C * size_t(cfg.idx_top_k));
     }
 
     // Matmul input conversion buffers (max dense projection input width across chunk tokens)
-    const size_t max_in_cols = std::max({H, L, F_max, size_t(cfg.n_head) * size_t(cfg.head_dim), size_t(cfg.gdp_inner)});
+    const size_t max_in_cols = std::max({
+        H,
+        n_local_moe > 0 ? L : size_t(0),
+        need_ffn_hid ? F_hid : size_t(0),
+        !attn_caches.empty() ? size_t(cfg.n_head) * size_t(cfg.head_dim) : size_t(0),
+        !gdp_states.empty() ? size_t(cfg.gdp_inner) : size_t(0),
+    });
     input_half_elems = C * max_in_cols;
     input_half = alloc<__half>(input_half_elems);
-    input_bf16_elems = C * max_in_cols;
-    input_bf16 = alloc<__nv_bfloat16>(input_bf16_elems);
+    input_bf16 = alloc<__nv_bfloat16>(input_half_elems);
     if (dequant_half_elems > 0) {
         dequant_half = alloc<__half>(dequant_half_elems);
     }
 
     if (n_local_moe > 0) {
-        moe_pre_out = alloc<float>(C * (E + L));
+        if (any_moe_fused) moe_pre_out = alloc<float>(C * (E + L));
         moe_slot_counts = alloc<int>(E);
         moe_slot_groups = alloc<int>(E * C);
         const size_t max_ver_asg = size_t(kNemoChonkVerifyMax) * K;
@@ -563,7 +541,7 @@ void NemoChonkCuda::allocate_state() {
         expert_up_b = alloc<__nv_bfloat16>(C * K * F_exp);
         expert_act_h = alloc<__half>(C * K * F_exp);
         expert_down_b = alloc<__nv_bfloat16>(C * K * L);
-        expert_tmp_b = alloc<__nv_bfloat16>(C * K * L);
+        expert_tmp_b = alloc<__nv_bfloat16>(K * L);
         pinned_experts = alloc_host<int>(C * K);
         // Two slices (primary + fallback): each layer syncs before rewriting pinned staging.
         pinned_slots = alloc_host<int>(std::max(C * K, 2u * max_ver_asg));
@@ -647,8 +625,8 @@ void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     dsa_idx_scores_cap = alloc_n;
 }
 
-void NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep_free) {
-    if (n_local_moe == 0) return;
+size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail) {
+    if (n_local_moe == 0) return 0;
 
     struct ExpertProj {
         const MappedGguf * map = nullptr;
@@ -741,7 +719,7 @@ void NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep
     }
 
     const size_t slot_total = std::accumulate(slot_bytes.begin(), slot_bytes.end(), size_t(0));
-    if (!slot_total) return;
+    if (!slot_total) return 0;
 
     const size_t n_banked = size_t(std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }));
     const size_t padding = n_banked * kExpertBankMaxPadding;
@@ -762,8 +740,8 @@ void NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep
             coherent = 0;
         }
     }
-    const HostTierEnv ht_env = parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"));
-    const bool tier_allowed = !ht_env.disabled && (!is_wsl() || ht_env.explicit_gib);
+    const HostTierEnv ht_env = parse_host_tier_env(std::getenv("TQLLM_HOST_TIER"), "nemochonk");
+    const bool tier_allowed = ht_env.mode != HostTierEnv::Off && (!is_wsl() || ht_env.mode == HostTierEnv::CapGiB);
 
     // Reserve CUDA host-mapping page-table VRAM (~4 MiB/GiB of pinned host tier) + CPU-lane buffers upfront
     // so lazy bank growth and fit_host_tier() never push free VRAM below keep_free.
@@ -774,12 +752,12 @@ void NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep
     const size_t tier_chunk_b = std::min(kNemoChonkHostTierChunk,
                                          std::max(size_t(16) << 20, total_all_experts_b));
     const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
-    const size_t os_reserve = std::min<size_t>(size_t(12) << 30, initial_host_avail / 5u);
+    const size_t os_reserve = std::min<size_t>(size_t(12) << 30, host_avail / 5u);
     int planned_tier_chunks = 0;
     if (!coherent && tier_allowed && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
-        const size_t usable_ram = initial_host_avail > os_reserve ? (initial_host_avail - os_reserve) : 0;
+        const size_t usable_ram = host_avail > os_reserve ? (host_avail - os_reserve) : 0;
         size_t per_rank_ram = usable_ram / size_t(local_ranks);
-        if (ht_env.explicit_gib) per_rank_ram = std::min(per_rank_ram, ht_env.cap_bytes / size_t(local_ranks));
+        if (ht_env.mode == HostTierEnv::CapGiB) per_rank_ram = std::min(per_rank_ram, ht_env.cap_bytes / size_t(local_ranks));
         const size_t want_bytes = std::min(total_all_experts_b + tier_chunk_b, per_rank_ram);
         planned_tier_chunks = int(want_bytes / tier_chunk_b);
         if (planned_tier_chunks > 0) {
@@ -802,11 +780,9 @@ void NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep
 
     const std::vector<double> spread(size_t(n_local_moe), 0.0);
     const auto plan = expert_layer_slots(budget, slot_bytes, spread, cfg.n_expert_used, cfg.n_expert);
-    // Charge only lazy/unallocated VRAM in expert_bytes (cpu_lane_dev_vram is allocated eagerly below).
-    expert_bytes = plan.bytes + padding + host_tier_pt_vram;
+    // Charge only lazy/unallocated VRAM in planned_exp (cpu_lane_dev_vram is allocated eagerly below).
+    const size_t planned_exp = plan.bytes + padding + host_tier_pt_vram;
     host_tier_vram_bank_b = plan.bytes;
-    moe_slot_bytes = slot_bytes;
-    moe_planned_slots = plan.slots;
     const int max_slots = *std::max_element(plan.slots.begin(), plan.slots.end());
 
     bool any_partial = false;
@@ -841,7 +817,6 @@ void NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep
     // Optional elastic pinned HostExpertTier + HostTierCpuExec when VRAM holds a partial expert set
     if (any_partial && planned_tier_chunks > 0) {
         host_tier_reserve_b = os_reserve;
-        host_tier_max_chunks = planned_tier_chunks;
 
         const int readers = std::max(1, std::min(8, int(std::max(1u, std::thread::hardware_concurrency()) / size_t(local_ranks))));
         auto load_part_fn = [projs](int mi, int expert, int part_idx, char * dst) {
@@ -868,9 +843,9 @@ void NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep
             load_part_fn(mi, expert, 1, dst);
         };
         host_tier = std::make_unique<HostExpertTier>(
-            n_local_moe, cfg.n_expert, moe_slot_bytes,
+            n_local_moe, cfg.n_expert, slot_bytes,
             nullptr, 0, std::move(load_fn), readers,
-            tier_chunk_b, host_tier_max_chunks);
+            tier_chunk_b, planned_tier_chunks);
         host_tier->set_part_loader(2, std::move(load_part_fn));
     }
 
@@ -881,7 +856,7 @@ void NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep
     if (host_tier && cpu_threads > 0) {
         int n_cpu = 0;
         for (int mi = 0; mi < n_local_moe; ++mi) {
-            if (!moe_slot_bytes[size_t(mi)] || moe_planned_slots[size_t(mi)] >= cfg.n_expert) continue;
+            if (!slot_bytes[size_t(mi)] || plan.slots[size_t(mi)] >= cfg.n_expert) continue;
             const auto & pr = (*projs)[size_t(mi)];
             HostTierCpuLayerDesc d{};
             d.gate_type = 0;
@@ -902,7 +877,7 @@ void NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep
             }
         }
         if (n_cpu > 0) {
-            const size_t max_tok = size_t(std::min(chunk, HostTierCpuExec::kMaxTokens));
+            const size_t max_tok = size_t(std::min(chunk, kNemoChonkVerifyMax));
             const size_t max_asg = max_tok * size_t(cfg.n_expert_used);
             const size_t L = size_t(cfg.moe_latent_dim);
             pinned_cpu_x = alloc_host<__half>(max_tok * L);
@@ -916,75 +891,87 @@ void NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep
 
     std::fprintf(stderr, "nemochonk: blocks %d..%d (%d MoE), expert banks up to %d/%d slots (%.2f GiB planned)\n",
                  lo, hi - 1, n_local_moe, max_slots, cfg.n_expert, double(plan.bytes) / double(size_t(1) << 30));
+    return planned_exp;
 }
 
-void NemoChonkCuda::fit_host_tier(bool allow_reattach) {
+void NemoChonkCuda::fit_host_tier() {
     if (!host_tier || !bank || host_tier->chunks() <= 0) return;
     const size_t chunk_b = host_tier->chunk_bytes();
     const int before = host_tier->attached_chunks();
     const size_t cur_avail = host_available_ram_bytes();
     const bool want_detach = before > 0 && cur_avail < host_tier_reserve_b;
-    const bool want_attach = !want_detach && (allow_reattach || !host_tier_fitted_once) &&
+    const bool want_attach = !want_detach &&
                              before < host_tier->chunks() && cur_avail >= host_tier_reserve_b + chunk_b;
     host_tier_fitted_once = true;
     if (!want_detach && !want_attach) return;
 
-    if (!drain_streams()) {
-        unusable = true;
-        if (tp) tp->shutdown();
-        throw std::runtime_error("nemochonk: CUDA stream drain failed before fitting host expert tier");
-    }
-    if (host_tier_enabled_in_bank) {
-        bank->set_host_tier(nullptr);
-        host_tier_enabled_in_bank = false;
-        host_tier_partial_ram = false;
-    }
-    nemochonk_check(cudaDeviceSynchronize(), "draining CUDA before fitting host expert tier");
-    host_tier->complete(host_tier->mark() + 1);
-
-    if (want_detach) {
-        const size_t target = host_tier_reserve_b + chunk_b;
-        for (int k = host_tier->chunks() - 1; k >= 0 && host_available_ram_bytes() < target; --k) {
-            if (host_tier->attached(k)) (void)cudaFreeHost(host_tier->detach(k));
+    try {
+        if (!drain_streams()) {
+            throw std::runtime_error("nemochonk: CUDA stream drain failed before fitting host expert tier");
         }
-    } else {
-        for (int k = 0; k < host_tier->chunks(); ++k) {
-            if (host_tier->attached(k)) continue;
-            if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;
-            char * m = nullptr;
-            if (cudaMallocHost(reinterpret_cast<void **>(&m), chunk_b) != cudaSuccess) {
-                (void)cudaGetLastError();
+        if (host_tier_enabled_in_bank) {
+            bank->set_host_tier(nullptr);
+            host_tier_enabled_in_bank = false;
+            host_tier_partial_ram = false;
+        }
+        nemochonk_check(cudaDeviceSynchronize(), "draining CUDA before fitting host expert tier");
+        host_tier->complete(host_tier->mark() + 1);
+
+        if (want_detach) {
+            const size_t target = host_tier_reserve_b + chunk_b;
+            for (int k = host_tier->chunks() - 1; k >= 0 && host_available_ram_bytes() < target; --k) {
+                if (host_tier->attached(k)) (void)cudaFreeHost(host_tier->detach(k));
+            }
+        } else {
+            for (int k = 0; k < host_tier->chunks(); ++k) {
+                if (host_tier->attached(k)) continue;
+                if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;
+                char * m = nullptr;
+                if (cudaMallocHost(reinterpret_cast<void **>(&m), chunk_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                host_tier->attach(k, m);
+            }
+        }
+
+        const int attached = host_tier->attached_chunks();
+        const int min_blocks = std::max(cfg.n_expert_used * 2, 32);
+        bool class_ok = attached > 0;
+        for (const auto & lw : local) {
+            if (!lw.has_moe || lw.float_experts[0].p) continue;
+            if (!host_tier->has_layer(lw.moe_idx) || host_tier->class_active_blocks(lw.moe_idx) < min_blocks) {
+                class_ok = false;
                 break;
             }
-            host_tier->attach(k, m);
         }
-    }
+        if (!class_ok) {
+            for (int k = host_tier->chunks() - 1; k >= 0; --k) {
+                if (host_tier->attached(k)) (void)cudaFreeHost(host_tier->detach(k));
+            }
+            if (before > 0) {
+                std::fprintf(stderr, "nemochonk: blocks %d..%d, pinned host expert tier detached under RAM pressure\n",
+                             lo, hi - 1);
+            }
+            return;
+        }
 
-    const int attached = host_tier->attached_chunks();
-    const int min_blocks = std::max(cfg.n_expert_used * 2, 32);
-    if (attached <= 0 || host_tier->blocks() < min_blocks) {
-        for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (host_tier->attached(k)) (void)cudaFreeHost(host_tier->detach(k));
+        const size_t attached_bytes = size_t(attached) * chunk_b;
+        const bool partial_ram = (attached_bytes + host_tier_vram_bank_b) < host_tier_total_experts_b;
+        host_tier_partial_ram = partial_ram;
+        host_tier->set_frequency_admission(partial_ram);
+        bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/false,
+                            /*scan_bypass=*/partial_ram, /*decode_exclusive=*/false);
+        host_tier_enabled_in_bank = true;
+        if (attached != before) {
+            std::fprintf(stderr, "nemochonk: blocks %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s)\n",
+                         lo, hi - 1, attached, host_tier->chunks(), host_tier->blocks(),
+                         double(attached_bytes) / double(size_t(1) << 30),
+                         partial_ram ? ", partial-RAM" : "");
         }
-        if (before > 0) {
-            std::fprintf(stderr, "nemochonk: blocks %d..%d, pinned host expert tier detached under RAM pressure\n",
-                         lo, hi - 1);
-        }
-        return;
-    }
-
-    const size_t attached_bytes = size_t(attached) * chunk_b;
-    const bool partial_ram = (attached_bytes + host_tier_vram_bank_b) < host_tier_total_experts_b;
-    host_tier_partial_ram = partial_ram;
-    host_tier->set_frequency_admission(partial_ram);
-    bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/false,
-                        /*scan_bypass=*/partial_ram, /*decode_exclusive=*/false);
-    host_tier_enabled_in_bank = true;
-    if (attached != before) {
-        std::fprintf(stderr, "nemochonk: blocks %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s)\n",
-                     lo, hi - 1, attached, host_tier->chunks(), host_tier->blocks(),
-                     double(attached_bytes) / double(size_t(1) << 30),
-                     partial_ram ? ", partial-RAM" : "");
+    } catch (...) {
+        fail();
+        throw;
     }
 }
 

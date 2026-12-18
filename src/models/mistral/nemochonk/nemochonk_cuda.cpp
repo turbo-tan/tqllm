@@ -53,7 +53,7 @@ void NemoChonkCuda::set_penalties(float repeat, float frequency) {
 
 void NemoChonkCuda::drain_idle() {
     if (unusable || tp) return;  // multi-GPU ranks coordinate host-tier attachment during setup
-    fit_host_tier(/*allow_reattach=*/true);
+    fit_host_tier();
 }
 
 bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
@@ -67,7 +67,7 @@ bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
 uint32_t NemoChonkCuda::step(uint32_t id, uint32_t pos, bool sample, float * capture) {
     validate(&id, pos, 1);
     verify_pending = VerifyPending{};
-    if (host_tier && !host_tier_fitted_once) fit_host_tier(true);
+    if (host_tier && !host_tier_fitted_once) fit_host_tier();
     first_logits_ready = false;
     return forward(&id, int(pos), 1, sample, capture, /*is_prefill=*/false, /*need_logits_on_rank0=*/true,
                    /*client=*/false);
@@ -77,7 +77,7 @@ void NemoChonkCuda::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_
     if (!tokens || !next || n < 1 || n > kNemoChonkVerifyMax)
         throw std::invalid_argument("nemochonk: verify requires 1.." + std::to_string(kNemoChonkVerifyMax) + " tokens");
     validate(tokens, pos, size_t(n));
-    if (host_tier && !host_tier_fitted_once) fit_host_tier(true);
+    if (host_tier && !host_tier_fitted_once) fit_host_tier();
     first_logits_ready = false;
     forward_verify(tokens, int(pos), n, next, /*client=*/false);
 }
@@ -89,10 +89,10 @@ void NemoChonkCuda::commit(int k) {
 bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t pos) {
     validate(ids.data(), pos, ids.size());
     verify_pending = VerifyPending{};
-    if (host_tier && !host_tier_fitted_once) fit_host_tier(true);
+    if (host_tier && !host_tier_fitted_once) fit_host_tier();
     first_logits_ready = false;
     for (size_t i = 0; i < ids.size(); i += size_t(chunk)) {
-        if ((!tp || tp->rank() == 0) && prefill_cancelled()) {
+        if (!tp && prefill_cancelled()) {
             valid = false;
             throw PrefillCancelled();
         }
@@ -120,7 +120,7 @@ void NemoChonkCuda::spec_abort(int) {
 void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) {
     if (ids.empty()) throw std::invalid_argument("nemochonk: empty prompt");
     validate(ids.data(), 0, ids.size());
-    if (host_tier && !host_tier_fitted_once) fit_host_tier(true);
+    if (host_tier && !host_tier_fitted_once) fit_host_tier();
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;
@@ -272,7 +272,7 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
 }
 
 void nemochonk_fit_host_tier(Engine & engine) {
-    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->fit_host_tier(true);
+    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->fit_host_tier();
 }
 
 int nemochonk_bank_capacity(const Engine & engine, int layer) {

@@ -46,6 +46,19 @@ const Json & need(const Json & o, const std::string & k) {
 }
 
 GgufTensor range(const SafeTensor & s, uint32_t type, std::vector<uint64_t> ne) {
+    uint64_t blk_e = 0, blk_b = 0;
+    if (gguf_block_layout(type, blk_e, blk_b)) {
+        uint64_t elems = 1;
+        for (uint64_t d : ne) {
+            if (d > 0 && elems > std::numeric_limits<uint64_t>::max() / d)
+                throw std::runtime_error("hf: tensor element count overflow in " + s.file);
+            elems *= d;
+        }
+        if ((elems % blk_e) != 0 || (elems / blk_e) > std::numeric_limits<uint64_t>::max() / blk_b ||
+            (elems / blk_e) * blk_b != s.bytes) {
+            throw std::runtime_error("hf: tensor payload size mismatch in " + s.file);
+        }
+    }
     GgufTensor t;
     t.type = type;
     t.ne = std::move(ne);
@@ -359,22 +372,6 @@ std::shared_ptr<HfFolder::ShardMaps> HfFolder::shard_maps() const {
     return shard_maps_;
 }
 
-HfFolder::HfFolder(const std::string & path, const fitq::File * fitq) : dir_(path) {
-    if (hf_has_sidecar(dir_, fitq, "config.json")) {
-        config_text_ = hf_read_sidecar(dir_, fitq, "config.json");
-    } else if (hf_has_sidecar(dir_, fitq, "params.json")) {
-        config_text_ = hf_read_sidecar(dir_, fitq, "params.json");
-    } else {
-        throw std::runtime_error("hf: cannot read " + (dir_ / "config.json").string());
-    }
-    root_ = Parser(config_text_).parse();
-    const Json * tc = root_.get("text_config");
-    cfg_ = tc && tc->kind == Json::Object ? tc : &root_;
-    if (!fitq) index_ = safetensors_index(dir_);
-}
-
-HfFolder::~HfFolder() = default;
-
 namespace {
 std::string hf_root_arch(const Json & root) {
     const Json * a = root.get("architectures");
@@ -383,6 +380,30 @@ std::string hf_root_arch(const Json & root) {
     return {};
 }
 }  // namespace
+
+HfFolder::HfFolder(const std::string & path, const fitq::File * fitq) : dir_(path) {
+    const bool has_cfg = hf_has_sidecar(dir_, fitq, "config.json");
+    const bool has_params = hf_has_sidecar(dir_, fitq, "params.json");
+    if (has_cfg) {
+        config_text_ = hf_read_sidecar(dir_, fitq, "config.json");
+        root_ = Parser(config_text_).parse();
+        const std::string a = hf_root_arch(root_);
+        if ((a.empty() || !hf_arch(a)) && has_params) {
+            config_text_ = hf_read_sidecar(dir_, fitq, "params.json");
+            root_ = Parser(config_text_).parse();
+        }
+    } else if (has_params) {
+        config_text_ = hf_read_sidecar(dir_, fitq, "params.json");
+        root_ = Parser(config_text_).parse();
+    } else {
+        throw std::runtime_error("hf: cannot read " + (dir_ / "config.json").string());
+    }
+    const Json * tc = root_.get("text_config");
+    cfg_ = tc && tc->kind == Json::Object ? tc : &root_;
+    if (!fitq) index_ = safetensors_index(dir_);
+}
+
+HfFolder::~HfFolder() = default;
 
 std::string HfFolder::architecture() const {
     return hf_root_arch(root_);
@@ -539,6 +560,13 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
 
 GgufTensor HfFolder::norm(const std::string & n, bool plus_one) const {
     const SafeTensor s = at(n);
+    if (s.shape.size() != 1 || s.shape[0] == 0)
+        throw std::runtime_error("hf: " + n + " is not a non-empty 1D norm vector");
+    if (s.dtype != "F32" && s.dtype != "BF16" && s.dtype != "F16")
+        throw std::runtime_error("hf: " + n + " unsupported norm dtype " + s.dtype);
+    const uint64_t in_es = (s.dtype == "F32") ? 4u : 2u;
+    if (s.shape[0] > std::numeric_limits<uint64_t>::max() / 4u || s.bytes != s.shape[0] * in_es)
+        throw std::runtime_error("hf: " + n + " norm payload size mismatch");
     GgufTensor t;
     t.type = GGML_F32;
     t.ne = {s.shape[0]};
@@ -639,12 +667,28 @@ void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, 
 }
 
 void HfFolder::tekken_tokenizer(GgufFile & f, uint64_t vocab) const {
+    if (vocab == 0 || vocab > (uint64_t(1) << 24))
+        throw std::runtime_error("hf: tekken.json invalid vocab size");
     const std::string tj = slurp(dir_ / "tekken.json");
     const Json root = Parser(tj).parse();
     const Json * cfg = root.get("config");
     if (!cfg || cfg->kind != Json::Object) throw std::runtime_error("hf: tekken.json missing config");
-    const uint64_t n_special = cfg->get("default_num_special_tokens") ? uint64_t(cfg->get("default_num_special_tokens")->num) : 1000u;
-    const std::string pattern = cfg->get("pattern") ? cfg->get("pattern")->str : std::string();
+    auto req_u64 = [](const Json & o, const char * k, uint64_t max_v) -> uint64_t {
+        const Json * j = o.get(k);
+        if (!j || j->kind != Json::Number || !std::isfinite(j->num) || j->num < 0.0 ||
+            std::floor(j->num) != j->num || j->num > double(max_v))
+            throw std::runtime_error(std::string("hf: tekken.json invalid integer '") + k + "'");
+        return uint64_t(j->num);
+    };
+    uint64_t n_special = 1000u;
+    if (const Json * ns = cfg->get("default_num_special_tokens")) {
+        if (ns->kind != Json::Number || !std::isfinite(ns->num) || ns->num < 0.0 ||
+            std::floor(ns->num) != ns->num || ns->num > double(vocab))
+            throw std::runtime_error("hf: tekken.json invalid default_num_special_tokens");
+        n_special = uint64_t(ns->num);
+    }
+    const Json * pat = cfg->get("pattern");
+    const std::string pattern = (pat && pat->kind == Json::String) ? pat->str : std::string();
     const bool is_num3 = pattern.find("\\p{N}{1,3}(?=(?:\\p{N}{3})*") != std::string::npos;
 
     std::vector<std::string> tokens(vocab);
@@ -652,9 +696,12 @@ void HfFolder::tekken_tokenizer(GgufFile & f, uint64_t vocab) const {
     uint64_t unk_id = 0, bos_id = 1, eos_id = 2, pad_id = 11;
     if (const Json * sps = root.get("special_tokens"); sps && sps->kind == Json::Array) {
         for (const Json & sp : sps->arr) {
-            const uint64_t rank = uint64_t(need(sp, "rank").num);
+            if (sp.kind != Json::Object) throw std::runtime_error("hf: tekken.json special_token is not an object");
+            const uint64_t rank = req_u64(sp, "rank", std::numeric_limits<uint32_t>::max());
             if (rank >= vocab) continue;
-            const std::string & tok_str = need(sp, "token_str").str;
+            const Json * ts = sp.get("token_str");
+            if (!ts || ts->kind != Json::String) throw std::runtime_error("hf: tekken.json token_str is not a string");
+            const std::string & tok_str = ts->str;
             tokens[size_t(rank)] = tok_str;
             if (tok_str == "<unk>") unk_id = rank;
             else if (tok_str == "<s>") bos_id = rank;
@@ -672,10 +719,13 @@ void HfFolder::tekken_tokenizer(GgufFile & f, uint64_t vocab) const {
     const Json * vlist = root.get("vocab");
     if (!vlist || vlist->kind != Json::Array) throw std::runtime_error("hf: tekken.json vocab is not an array");
     for (const Json & item : vlist->arr) {
-        const uint64_t rank = uint64_t(need(item, "rank").num);
+        if (item.kind != Json::Object) throw std::runtime_error("hf: tekken.json vocab entry is not an object");
+        const uint64_t rank = req_u64(item, "rank", std::numeric_limits<uint32_t>::max());
+        if (rank >= vocab - n_special) continue;
         const uint64_t id = n_special + rank;
-        if (id >= vocab) continue;
-        tokens[size_t(id)] = bytes_to_gpt2_piece(decode_base64(need(item, "token_bytes").str));
+        const Json * tb = item.get("token_bytes");
+        if (!tb || tb->kind != Json::String) throw std::runtime_error("hf: tekken.json token_bytes is not a string");
+        tokens[size_t(id)] = bytes_to_gpt2_piece(decode_base64(tb->str));
         types[size_t(id)] = 1.0;
     }
     for (size_t i = 0; i < vocab; ++i) {
@@ -1058,10 +1108,16 @@ GgufTensor HfFolder::values(const std::string & n, uint32_t type, std::vector<ui
 
 GgufTensor hf_tensor_values(const SafeTensor & s, const std::string & n, uint32_t type, std::vector<uint64_t> ne,
                             float (*f)(float), const HfBlockOrder & rows) {
-    uint64_t count = 1; for (auto d : ne) count *= d;
+    uint64_t count = 1;
+    for (auto d : ne) {
+        if (d > 0 && count > std::numeric_limits<uint64_t>::max() / d)
+            throw std::runtime_error("hf: " + n + ": shape element count overflow");
+        count *= d;
+    }
     const uint64_t in_es = s.dtype == "F32" ? 4 : 2;
     if (s.dtype != "BF16" && s.dtype != "F16" && s.dtype != "F32") throw std::runtime_error("hf: " + n + " dtype " + s.dtype);
-    if (count * in_es != s.bytes) throw std::runtime_error("hf: " + n + ": shape does not match the stored size");
+    if (count > std::numeric_limits<uint64_t>::max() / 4u || count * in_es != s.bytes)
+        throw std::runtime_error("hf: " + n + ": shape does not match the stored size");
     const uint64_t es = type == GGML_F32 ? 4 : 2;
     GgufTensor t; t.type = type; t.ne.assign(ne.rbegin(), ne.rend()); t.bytes = count * es;
     const uint64_t line = ne.size() > 1 ? count / ne[0] : 1, lines = ne.size() > 1 ? ne[0] : count;
@@ -1091,9 +1147,9 @@ std::string hf_folder_arch(const std::string & path) {
             const Json root = Parser(slurp(p)).parse();
             const std::string a = hf_root_arch(root);
             const HfArch * h = a.empty() ? nullptr : hf_arch(a);
-            return h ? h->arch : std::string();
+            if (h) return h->arch;
         } catch (const std::exception &) {
-            return {};
+            continue;
         }
     }
     return {};

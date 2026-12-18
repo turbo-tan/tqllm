@@ -66,7 +66,7 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
     }
 
     // Native BF16 / F16 cuBLAS GEMM without dequant_half scratch (saves 1.6 GiB on output.weight & speeds up prefill).
-    if (w.type == GGML_BF16 && need <= input_bf16_elems) {
+    if (w.type == GGML_BF16 && need <= input_half_elems) {
         nemochonk_cuda::f32_to_bf16(input_f32, input_bf16, int(need), s());
         st = cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols,
                           &one, w.p, CUDA_R_16BF, w.cols, input_bf16, CUDA_R_16BF, w.cols,
@@ -117,9 +117,18 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
 }
 
 void NemoChonkCuda::project_head_rows(const float * x_in, const __half * x_h, float * out, int n) {
-    // Quantized LM head (not BF16/F16/F32) is intentionally excluded from dequant_half: chunk by max_matvec_cols().
-    if (head.fmt && head.type != GGML_BF16 && head.type != GGML_F16 &&
-        n > head.fmt->max_matvec_cols() && !head.fmt->has_gemm()) {
+    // Quantized LM head (not BF16/F16/F32) is intentionally excluded from dequant_half:
+    // try fused gemm_f32 if eligible, otherwise chunk by max_matvec_cols().
+    if (head.fmt && head.type != GGML_BF16 && head.type != GGML_F16 && n > head.fmt->max_matvec_cols()) {
+        if (head.cols % 64 == 0 && head.fmt->has_gemm() && n <= head.fmt->fused_gemm_cols() &&
+            size_t(n) * size_t(head.cols) <= input_half_elems) {
+            const __half * xh = x_h;
+            if (!xh) {
+                common::f32_to_half(x_in, input_half, n * head.cols, s());
+                xh = input_half;
+            }
+            if (head.fmt->gemm_f32(head, xh, out, n, s())) return;
+        }
         const int step = std::max(1, head.fmt->max_matvec_cols());
         for (int d = 0; d < n; d += step) {
             const int nd = std::min(step, n - d);
@@ -130,7 +139,7 @@ void NemoChonkCuda::project_head_rows(const float * x_in, const __half * x_h, fl
     project(head, x_in, x_h, out, n);
 }
 
-void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int /*pos*/, int n, const __half * x_h, bool save_verify) {
+void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half * x_h, bool save_verify) {
     auto & gs = gdp_states[size_t(w.gdp_idx)];
     const int qd = cfg.gdp_n_head * cfg.gdp_dk;
     const int kd = cfg.gdp_r * qd;
@@ -251,11 +260,11 @@ void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool sav
                                 : (w.dsa_fused.p ? w.dsa_fused : w.wq);
     const bool attn_h = mat_wants_half(m_in, n);
     nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_attn_read, w.attn_norm, x_buf,
-                                    attn_h ? input_half : nullptr, cfg.hc_mult, cfg.hidden, cfg.rms_eps, n, s());
-    if (w.is_gdp) run_gdp_layer(w, pos, n, attn_h ? input_half : nullptr, save_verify);
+                                    attn_h ? input_half : nullptr, cfg.hidden, cfg.rms_eps, n, s());
+    if (w.is_gdp) run_gdp_layer(w, n, attn_h ? input_half : nullptr, save_verify);
     else run_dsa_layer(w, pos, n, attn_h ? input_half : nullptr);
     nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_attn_mix, w.hc_attn_write,
-                                     cfg.hc_mult, cfg.hidden, n, s());
+                                     cfg.hidden, n, s());
 }
 
 void NemoChonkCuda::run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h) {
@@ -485,7 +494,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
 
     if (!fallback_ids.empty()) {
         int cap = bank->slots(mi);
-        if (host_tier_enabled_in_bank && host_tier) cap = std::min(cap, std::max(K, host_tier->blocks()));
+        if (host_tier_enabled_in_bank && host_tier) cap = std::min(cap, std::max(K, host_tier->class_active_blocks(mi)));
         size_t off = 0;
         bool first_fb = true;
         while (off < fallback_ids.size()) {
@@ -513,7 +522,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
 
 // Unified Shortcut-MoE block (decode n == 1, verify n = 2..8, and chunked prefill n = 1..64).
 void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify) {
-    const int H = cfg.hidden, S = cfg.hc_mult, L = cfg.moe_latent_dim, F = cfg.ff_exp_default;
+    const int H = cfg.hidden, L = cfg.moe_latent_dim, F = cfg.ff_exp_default;
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const int mi = w.moe_idx;
     const bool unbanked = (w.float_experts[0].p != nullptr);
@@ -524,7 +533,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     const bool sc_h = w.moe_pre_fused.p ? mat_wants_half(w.moe_pre_fused, n)
                                         : (mat_wants_half(w.router, n) || mat_wants_half(w.latent_down, n));
     nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
-                                    sc_h ? input_half : nullptr, S, H, cfg.rms_eps, n, s());
+                                    sc_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
     const float * rl_p = route_logits;
     const float * lat_p = lat_buf;
     if (w.moe_pre_fused.p) {
@@ -539,8 +548,8 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
         project(w.router, shortcut_buf, sc_h ? input_half : nullptr, route_logits, n);
         project(w.latent_down, shortcut_buf, sc_h ? input_half : nullptr, lat_buf, n);
     }
-    nemochonk_cuda::router_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
-                                cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, n, s());
+    moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
+                                   cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, n, s());
 
     if (fast_overlap) {
         // Overlap D2H of routed IDs (+ latent inputs for CPU lane) behind Mixer + Shared Expert!
@@ -559,7 +568,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     if (cfg.n_expert_shared > 0) {
         const bool sh_h = mat_wants_half(w.shared_up, n);
         nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
-                                        sh_h ? input_half : nullptr, S, H, cfg.rms_eps, n, s());
+                                        sh_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
         run_2mat_ffn(w.shared_up, w.shared_down, shared_buf, n, sh_h ? input_half : nullptr);
     }
 
@@ -628,7 +637,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
                 const int bank_cap = bank->slots(mi);
                 int wave_slots = bank_cap;
                 if (host_tier_enabled_in_bank && host_tier && (!is_prefill || !host_tier_partial_ram)) {
-                    wave_slots = std::min(wave_slots, std::max(K, host_tier->blocks()));
+                    wave_slots = std::min(wave_slots, std::max(K, host_tier->class_active_blocks(mi)));
                 }
                 const auto waves = stacked_expert_waves(host_ids, K, wave_slots);
                 for (size_t wi = 0; wi < waves.size(); ++wi) {
@@ -679,7 +688,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
         common::add(shared_buf, routed_out_buf, n * H, s());
         ffn_total = shared_buf;
     }
-    nemochonk_cuda::hc_write_inplace(streams_buf, ffn_total, w.hc_ffn_mix, w.hc_ffn_write, S, H, n, s());
+    nemochonk_cuda::hc_write_inplace(streams_buf, ffn_total, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
 }
 
 void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_prefill, bool save_verify, float * capture) {
@@ -709,9 +718,9 @@ void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_pref
                 if (w.has_dense_ffn) {
                     const bool ffn_h = mat_wants_half(w.ffn_up, n);
                     nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
-                                                    ffn_h ? input_half : nullptr, S, H, cfg.rms_eps, n, s());
+                                                    ffn_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
                     run_2mat_ffn(w.ffn_up, w.ffn_down, y_buf, n, ffn_h ? input_half : nullptr);
-                    nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_ffn_mix, w.hc_ffn_write, S, H, n, s());
+                    nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
                 }
             }
             if (capture && blk + 1 < cfg.n_layer) {
@@ -739,50 +748,63 @@ void NemoChonkCuda::relay_streams(bool send, int n) {
     tp->group_end();
 }
 
-uint32_t NemoChonkCuda::pick_next_token(uint32_t token_pos, bool need_logits_on_rank0, bool client) {
+void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * verify_ids, uint32_t * out,
+                                  bool need_logits_on_rank0, bool client) {
     const bool use_sampling = client && samp.temperature > 0.0f;
     const bool use_gpu_gumbel = use_sampling && full_vocab_draw(samp, cfg.vocab);
-    int next = -1;
+    const bool gpu_sampled = !use_sampling || use_gpu_gumbel;
+
     if (hi == cfg.n_layer) {
         if (!use_sampling) {
-            common::argmax(scores, cfg.vocab, next_token, s());
+            nemochonk_cuda::argmax_finite_rows(scores, cfg.vocab, n, next_token, s());
         } else if (use_gpu_gumbel) {
             if (!gumbel_sampler) gumbel_sampler = std::make_unique<GumbelGpuSampler>();
-            gumbel_sampler->sample_rows(scores, cfg.vocab, 1, samp, &token_pos, generated, nullptr, next_token, s());
+            std::vector<uint32_t> pos_vec(static_cast<size_t>(n));
+            for (int t = 0; t < n; ++t) pos_vec[size_t(t)] = first_pos + uint32_t(t);
+            gumbel_sampler->sample_rows(scores, cfg.vocab, n, samp, pos_vec.data(), generated, verify_ids, next_token, s());
         } else {
-            host_logits.resize(size_t(cfg.vocab));
-            nemochonk_check(cudaMemcpyAsync(host_logits.data(), scores, size_t(cfg.vocab) * sizeof(float),
+            host_logits.resize(size_t(n) * size_t(cfg.vocab));
+            nemochonk_check(cudaMemcpyAsync(host_logits.data(), scores, host_logits.size() * sizeof(float),
                                             cudaMemcpyDeviceToHost, s()), "reading logits for sampling");
             synchronize();
-            // On non-finite logits, broadcast -1 across split ranks so every rank fails in lockstep without deadlock.
-            next = mask_nonfinite_logits(host_logits.data(), cfg.vocab)
-                ? int(sample_reference(host_logits.data(), cfg.vocab, samp, generated, gumbel_key(samp.seed, token_pos)))
-                : -1;
+            std::vector<uint32_t> recent = generated;
+            recent.reserve(generated.size() + size_t(n));
+            for (int t = 0; t < n; ++t) {
+                if (t > 0 && verify_ids) recent.push_back(verify_ids[t]);
+                float * row = host_logits.data() + size_t(t) * size_t(cfg.vocab);
+                pinned_next_tokens[t] = mask_nonfinite_logits(row, cfg.vocab)
+                    ? int(sample_reference(row, cfg.vocab, samp, recent, gumbel_key(samp.seed, first_pos + uint32_t(t))))
+                    : -1;
+            }
             if (tp) {
-                nemochonk_check(cudaMemcpyAsync(next_token, &next, sizeof(int),
-                                                cudaMemcpyHostToDevice, s()), "uploading sampled token");
+                nemochonk_check(cudaMemcpyAsync(next_token, pinned_next_tokens, size_t(n) * sizeof(int),
+                                                cudaMemcpyHostToDevice, s()), "uploading sampled tokens");
             }
         }
     }
+
     if (tp) {
         const int last = tp->world() - 1;
-        if (need_logits_on_rank0 || full_logits_) {
+        if (n == 1 && (need_logits_on_rank0 || full_logits_)) {
             const size_t bytes = size_t(cfg.vocab) * sizeof(float);
             if (tp->rank() == last) tp->send(scores, bytes, 0, s());
             if (tp->rank() == 0) tp->recv(scores, bytes, last, s());
         }
-        tp->broadcast(next_token, sizeof(int), last, s());
-        nemochonk_check(cudaMemcpyAsync(&next, next_token, sizeof(int), cudaMemcpyDeviceToHost, s()),
-                        "reading broadcast next token");
+        tp->broadcast(next_token, size_t(n) * sizeof(int), last, s());
+        nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(n) * sizeof(int),
+                                        cudaMemcpyDeviceToHost, s()), "reading broadcast next tokens");
         synchronize();
-    } else if (!use_sampling || use_gpu_gumbel) {
-        nemochonk_check(cudaMemcpyAsync(&next, next_token, sizeof(int), cudaMemcpyDeviceToHost, s()),
-                        "reading next token");
+    } else if (gpu_sampled) {
+        nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(n) * sizeof(int),
+                                        cudaMemcpyDeviceToHost, s()), "reading next tokens");
         synchronize();
     }
-    if (next < 0 || next >= cfg.vocab)
-        throw std::runtime_error("nemochonk: non-finite logits at position " + std::to_string(token_pos));
-    return uint32_t(next);
+    if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+    for (int t = 0; t < n; ++t) {
+        if (pinned_next_tokens[t] < 0 || pinned_next_tokens[t] >= cfg.vocab)
+            throw std::runtime_error("nemochonk: non-finite logits at position " + std::to_string(first_pos + uint32_t(t)));
+        out[t] = uint32_t(pinned_next_tokens[t]);
+    }
 }
 
 uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sample, float * capture,
@@ -798,7 +820,7 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
             const float * last_stream = streams_buf + size_t(n - 1) * size_t(S * H);
             const bool head_h = sample && mat_wants_half(head, 1);
             nemochonk_cuda::hc_read_rmsnorm(last_stream, hc_head_read, output_norm, x_buf,
-                                            head_h ? input_half : nullptr, S, H, cfg.rms_eps, 1, s());
+                                            head_h ? input_half : nullptr, H, cfg.rms_eps, 1, s());
             if (capture) {
                 nemochonk_check(cudaMemcpyAsync(capture + size_t(cfg.n_layer - 1) * size_t(H), x_buf,
                                                 size_t(H) * sizeof(float), cudaMemcpyDeviceToHost, s()),
@@ -806,7 +828,7 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
             }
             if (sample) project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
         }
-        if (sample) next = pick_next_token(uint32_t(pos + n), need_logits_on_rank0, client);
+        if (sample) sample_tokens(1, uint32_t(pos + n), nullptr, &next, need_logits_on_rank0, client);
         else synchronize();
         if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
         position = uint32_t(pos + n);
@@ -832,53 +854,13 @@ void NemoChonkCuda::forward_verify(const uint32_t * ids, int pos, int n, uint32_
         run_trunk(ids, pos, n, /*is_prefill=*/false, /*save_verify=*/true, nullptr);
 
         if (hi == cfg.n_layer) {
-            const int H = cfg.hidden, S = cfg.hc_mult;
+            const int H = cfg.hidden;
             const bool head_h = mat_wants_half(head, n);
             nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, output_norm, x_buf,
-                                            head_h ? input_half : nullptr, S, H, cfg.rms_eps, n, s());
+                                            head_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
             project_head_rows(x_buf, head_h ? input_half : nullptr, scores, n);
-
-            const bool use_sampling = client && samp.temperature > 0.0f;
-            if (!use_sampling) {
-                common::argmax_rows(scores, cfg.vocab, n, next_token, s());
-            } else if (full_vocab_draw(samp, cfg.vocab)) {
-                if (!gumbel_sampler) gumbel_sampler = std::make_unique<GumbelGpuSampler>();
-                std::vector<uint32_t> pos_vec(static_cast<size_t>(n));
-                for (int t = 0; t < n; ++t) pos_vec[size_t(t)] = uint32_t(pos + t + 1);
-                gumbel_sampler->sample_rows(scores, cfg.vocab, n, samp, pos_vec.data(), generated, ids, next_token, s());
-            } else {
-                host_logits.resize(size_t(n) * size_t(cfg.vocab));
-                nemochonk_check(cudaMemcpyAsync(host_logits.data(), scores, host_logits.size() * sizeof(float),
-                                                cudaMemcpyDeviceToHost, s()), "reading verify logits");
-                synchronize();
-                std::vector<uint32_t> recent = generated;
-                recent.reserve(generated.size() + size_t(n));
-                for (int t = 0; t < n; ++t) {
-                    if (t > 0) recent.push_back(ids[t]);
-                    float * row = host_logits.data() + size_t(t) * size_t(cfg.vocab);
-                    pinned_next_tokens[t] = mask_nonfinite_logits(row, cfg.vocab)
-                        ? int(sample_reference(row, cfg.vocab, samp, recent,
-                                               gumbel_key(samp.seed, uint32_t(pos + t + 1))))
-                        : -1;
-                }
-                nemochonk_check(cudaMemcpyAsync(next_token, pinned_next_tokens, size_t(n) * sizeof(int),
-                                                cudaMemcpyHostToDevice, s()), "uploading verify sampled tokens");
-            }
         }
-
-        if (tp) {
-            const int last = tp->world() - 1;
-            tp->broadcast(next_token, size_t(n) * sizeof(int), last, s());
-        }
-        nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(n) * sizeof(int),
-                                        cudaMemcpyDeviceToHost, s()), "reading verify next tokens");
-        synchronize();
-        if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
-        for (int t = 0; t < n; ++t) {
-            if (pinned_next_tokens[t] < 0 || pinned_next_tokens[t] >= cfg.vocab)
-                throw std::runtime_error("nemochonk: non-finite verify logits");
-            next_out[t] = uint32_t(pinned_next_tokens[t]);
-        }
+        sample_tokens(n, uint32_t(pos + 1), ids, next_out, /*need_logits_on_rank0=*/false, client);
         position = uint32_t(pos + n);
         valid = true;
     } catch (...) {

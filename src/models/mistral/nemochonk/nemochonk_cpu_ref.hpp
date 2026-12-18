@@ -48,6 +48,7 @@ private:
     void run_dsa_mqa(int blk, const float * x, size_t T, AttnState & st, float * out) const;
     void run_dense_ffn(int blk, const float * x, size_t T, float * out) const;
     void run_moe(int blk, const float * shared_in, const float * shortcut_in, size_t T, float * out) const;
+    void init_gdp_states(std::vector<GdpState> & gdps) const;
     std::vector<float> forward_tokens(const std::vector<int32_t> & tokens,
                                       std::vector<GdpState> & gdps,
                                       std::vector<AttnState> & attns) const;

@@ -2,6 +2,8 @@
 
 [Supported models](../SUPPORTED.md) / [Documentation](../README.md)
 
+> **Status (experimental):** Synthetic 3-format CPU/GPU/2-GPU parity and unit tests pass on RTX 3090 (sm_86). The CUDA engine has **not** passed the release coherence gate (`tools/coherence_gate.py`) on Nano 95B or Flash 422B yet.
+
 ## Overview
 
 NemoChonk is Mistral's hybrid linear-recurrent + sparse-attention Latent Shortcut MoE architecture (`mistralai/NemoChonk-Nano-95B-A7B-Preview`):

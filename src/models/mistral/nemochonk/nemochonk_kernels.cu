@@ -166,100 +166,48 @@ void launch_split_n(const float * src, const SplitPlan<N> & plan, int n, cudaStr
     split_n_f32_k<N><<<grid, threads, 0, s>>>(src, plan, n);
 }
 
-__device__ __forceinline__ bool route_better(float av, int ai, float bv, int bi) {
+__device__ __forceinline__ bool finite_better(float av, int ai, float bv, int bi) {
     if (ai < 0) return false;
     if (bi < 0) return true;
     return av > bv || (av == bv && ai < bi);
 }
 
-// Single-block-per-token exact top-K router (handles up to 2048 experts, K <= 64, NaN/-Inf safe).
-__global__ void router_topk_k(const float * __restrict__ logits, const float * __restrict__ bias,
-                              int * __restrict__ top_ids, float * __restrict__ top_weights,
-                              int n_expert, int top_k, bool norm_weights, float routed_scale,
-                              bool bias_on_logits) {
-    const int t = blockIdx.x;
-    const float * lt = logits + size_t(t) * size_t(n_expert);
-    extern __shared__ float sh[];
-    float * s_probs = sh;                                              // [n_expert]
-    float * s_sel = sh + n_expert;                                     // [n_expert]
-    uint8_t * s_picked = reinterpret_cast<uint8_t *>(sh + 2 * n_expert);  // [n_expert]
-
-    for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
-        const float l = lt[e];
-        const float p = 1.0f / (1.0f + expf(-l));
-        const float b = bias ? bias[e] : 0.0f;
-        const float sv = (bias_on_logits ? l : p) + b;
-        s_probs[e] = isnan(p) ? 0.0f : p;
-        s_sel[e] = isnan(sv) ? -INFINITY : sv;
-        s_picked[e] = 0;
+// Finite-aware rowwise argmax: ignores NaN and +/-Inf, returns -1 if no finite value exists.
+__global__ void argmax_finite_rows_k(const float * __restrict__ scores, int vocab, int * __restrict__ out_ids) {
+    const float * row = scores + size_t(blockIdx.x) * size_t(vocab);
+    float best_v = -INFINITY;
+    int best_i = -1;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+        const float v = row[i];
+        if (isfinite(v) && finite_better(v, i, best_v, best_i)) {
+            best_v = v;
+            best_i = i;
+        }
     }
-    __syncthreads();
-
-    __shared__ float w_best_val[32];
-    __shared__ int w_best_idx[32];
-    __shared__ int picked_ids[64];
-    __shared__ float picked_probs[64];
-
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int n_warps = blockDim.x >> 5;
-
-    for (int k = 0; k < top_k; ++k) {
-        float best_v = -INFINITY;
-        int best_i = -1;
-        for (int e = threadIdx.x; e < n_expert; e += blockDim.x) {
-            if (s_picked[e]) continue;
-            const float v = s_sel[e];
-            if (route_better(v, e, best_v, best_i)) {
-                best_v = v;
-                best_i = e;
-            }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        const int oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        if (finite_better(ov, oi, best_v, best_i)) {
+            best_v = ov;
+            best_i = oi;
         }
-        // Warp-level argmax with deterministic smaller-index tie break
-        for (int off = 16; off > 0; off >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
-            const int oi = __shfl_down_sync(0xffffffffu, best_i, off);
-            if (route_better(ov, oi, best_v, best_i)) {
-                best_v = ov;
-                best_i = oi;
-            }
-        }
-        if (lane == 0) {
-            w_best_val[warp] = best_v;
-            w_best_idx[warp] = best_i;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            float bv = (lane < n_warps) ? w_best_val[lane] : -INFINITY;
-            int bi = (lane < n_warps) ? w_best_idx[lane] : -1;
-            for (int off = 16; off > 0; off >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffu, bv, off);
-                const int oi = __shfl_down_sync(0xffffffffu, bi, off);
-                if (route_better(ov, oi, bv, bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            if (lane == 0) {
-                const int chosen = (bi >= 0 && bi < n_expert) ? bi : 0;
-                picked_ids[k] = chosen;
-                picked_probs[k] = s_probs[chosen];
-                s_picked[chosen] = 1;
-            }
-        }
-        __syncthreads();
     }
-
-    if (threadIdx.x == 0) {
-        float wsum = 0.0f;
-        for (int k = 0; k < top_k; ++k) wsum += picked_probs[k];
-        const float inv = (norm_weights && wsum > 1e-20f) ? (1.0f / wsum) : 1.0f;
-        int * out_ids = top_ids + size_t(t) * size_t(top_k);
-        float * out_w = top_weights + size_t(t) * size_t(top_k);
-        for (int k = 0; k < top_k; ++k) {
-            out_ids[k] = picked_ids[k];
-            out_w[k] = picked_probs[k] * inv * routed_scale;
+    __shared__ float wv[32];
+    __shared__ int wi[32];
+    if (lane == 0) { wv[warp] = best_v; wi[warp] = best_i; }
+    __syncthreads();
+    if (warp == 0) {
+        float bv = (lane < n_warps) ? wv[lane] : -INFINITY;
+        int bi = (lane < n_warps) ? wi[lane] : -1;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (finite_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
         }
+        if (lane == 0) out_ids[blockIdx.x] = bi;
     }
 }
 
@@ -316,14 +264,14 @@ void hc_init_streams(const float * emb, float * streams, int hc_mult, int hidden
 }
 
 void hc_read_rmsnorm(const float * streams, const float * w_read, const float * norm_w,
-                     float * out_f32, __half * out_h, int /*hc_mult*/, int hidden, float eps, int n, cudaStream_t s) {
+                     float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s) {
     if (n <= 0 || hidden <= 0) return;
     const int threads = (hidden >= 512) ? 256 : 128;
     hc_read_rmsnorm_k<<<n, threads, 0, s>>>(streams, w_read, norm_w, out_f32, out_h, hidden, eps);
 }
 
 void hc_write_inplace(float * streams, const float * update, const float * mix, const float * w_write,
-                      int /*hc_mult*/, int hidden, int n, cudaStream_t s) {
+                      int hidden, int n, cudaStream_t s) {
     if (n <= 0 || hidden <= 0) return;
     const int total = n * hidden;
     const int threads = 256;
@@ -388,15 +336,10 @@ void split_6_f32(const float * src, float * d0, int w0, float * d1, int w1, floa
     launch_split_n(src, p, n, s);
 }
 
-void router_topk(const float * logits, const float * bias, int * top_ids, float * top_weights,
-                 int n_expert, int top_k, bool norm_weights, float routed_scale,
-                 bool bias_on_logits, int n, cudaStream_t s) {
-    if (n <= 0 || n_expert <= 0 || top_k <= 0) return;
-    const int k_use = top_k < n_expert ? top_k : n_expert;
-    const int threads = (n_expert >= 256) ? 256 : 128;
-    const size_t smem_bytes = size_t(2 * n_expert) * sizeof(float) + ((size_t(n_expert) + 3u) & ~size_t(3u));
-    router_topk_k<<<n, threads, smem_bytes, s>>>(logits, bias, top_ids, top_weights, n_expert, k_use,
-                                                 norm_weights, routed_scale, bias_on_logits);
+void argmax_finite_rows(const float * scores, int vocab, int n, int * out_ids, cudaStream_t s) {
+    if (n <= 0 || vocab <= 0) return;
+    const int threads = (vocab >= 256) ? 256 : 128;
+    argmax_finite_rows_k<<<n, threads, 0, s>>>(scores, vocab, out_ids);
 }
 
 void moe_combine_rmsnorm_bf16(const __nv_bfloat16 * routed_lat, const float * weights, const float * norm_w,

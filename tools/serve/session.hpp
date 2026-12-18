@@ -238,6 +238,7 @@ struct ChatRequest {
     bool tools = false;  // tool schemas were rendered: parse <tool_call> blocks in the output
     std::map<std::string, std::set<std::string>> string_params;  // per tool: parameters the schema types as strings
     bool thinking = false;  // prompt opens a <think> block: split the output into reasoning_content / content
+    bool mistral_may_think = false;  // Mistral [/INST] prompt where model may emit [THINK]...[/THINK]
     bool answer_open = false;  // the prompt opened the answer message (think_off_ends_at_close): think_close ends the reply
     // reasoning budget, llama.cpp semantics: -1 unlimited, 0 end thinking immediately, N > 0 at most N thinking tokens, then the
     // message + end-of-thinking tag are forced and the answer continues. budget_set / message_set: the request named them
@@ -501,6 +502,9 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 }
             }
             const bool verbatim = serve_options().keep_high || serve_options().verbatim_effort;
+            if (serve_options().mistral_effort && req_eff && req_eff->kind != tqllm::Json::String && req_eff->kind != tqllm::Json::Null) {
+                req.error = "reasoning_effort must be low, high or max"; return req;
+            }
             const bool request_num_effort = verbatim && req_eff && req_eff->kind == tqllm::Json::Number;
             if (req_eff && req_eff->kind == tqllm::Json::String) {
                 effort = req_eff->str;
@@ -526,7 +530,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 if (effort == "none") effort = "off";
                 if (effort == "high" || effort == "max") effort = "xhigh";
             } else if (serve_options().mistral_effort) {
-                if (req.error = normalize_mistral_effort(effort, thinking_named, req.thinking, effort_named); !req.error.empty()) return req;
+                if (req.error = normalize_mistral_effort(effort, req.thinking, effort_named); !req.error.empty()) return req;
             }
             std::string effort_text;
             if (req.thinking && !verbatim) {
@@ -620,7 +624,8 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     req.prompt_text += serve_options().think_off.empty() ? close_open_thinking(req.prompt_text) : serve_options().think_off;
                     req.answer_open = !serve_options().think_off.empty() && serve_options().think_off_ends_at_close;
                 }
-                if (serve_options().mistral_tools && close_open_thinking(req.prompt_text).empty()) req.thinking = false;
+                if (serve_options().mistral_tools && close_open_thinking(req.prompt_text).empty())
+                    req.mistral_may_think = req.thinking, req.thinking = false;
                 req.ok = true;
                 return req;
             }
@@ -821,6 +826,7 @@ struct DecodeResult {
     std::vector<std::vector<double>> readout_lp;
     std::string text;
     std::string reasoning;  // thinking text (before </think>) when the request thinks
+    bool think_opened = false, think_closed = false, saw_tool_calls = false;
     std::vector<ToolCall> tool_calls;
     uint32_t prompt_tokens = 0;
     uint32_t cached_tokens = 0;
@@ -988,25 +994,12 @@ inline void set_timings(DecodeResult & r, const uint64_t * st) {
     r.prefill_ms = double(st[4]) / 1000.0;
 }
 
-inline void resolve_thinking_budget(ChatRequest & parsed, int32_t server_budget, const std::string & server_message,
-                                    uint32_t answer_reserve) {
-    if (!parsed.budget_set) parsed.thinking_budget = server_budget;
-    if (!parsed.message_set) parsed.budget_message = server_message;
-    if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
-        const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
-        if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
-    } else if ((parsed.thinking || serve_options().mistral_tools) && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
-               parsed.max_tokens > 256) {
-        // Unbounded budget with tight max_tokens (e.g. BFCL/SWE/MATH): reserve room for the final answer / tool call.
-        const uint32_t reserve = std::min<uint32_t>(answer_reserve, std::max<uint32_t>(256u, parsed.max_tokens / 4u));
-        parsed.thinking_budget = static_cast<int32_t>(parsed.max_tokens - reserve);
-    }
-    if (parsed.thinking_budget == 0) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
-        if ((parsed.thinking || serve_options().mistral_tools) && close_open_thinking(parsed.prompt_text).empty())
-            parsed.prompt_text += serve_options().think_open;
-        parsed.prompt_text += parsed.budget_message + serve_options().think_close;
-        parsed.thinking = false;
-    }
+inline bool chat_budget_eligible(const ChatRequest & parsed) {
+    return parsed.thinking || (parsed.chat && serve_options().mistral_tools && (parsed.mistral_may_think || parsed.budget_set));
+}
+inline void resolve_thinking_budget(ChatRequest & parsed, int32_t server_budget, const std::string & server_message, uint32_t answer_reserve) {
+    resolve_thinking_budget_impl(parsed, server_budget, server_message, answer_reserve, chat_budget_eligible(parsed),
+                                 serve_options().think_open, serve_options().think_close, close_open_thinking);
 }
 
 // Server-wide vision encoder (--mmproj); requests encode under the mutex (the encoder reuses its buffers).
@@ -1201,8 +1194,10 @@ struct AnswerEnd {  // spec loops: the answer message ended (answer_open), so de
 inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & output,
                             DecodeResult & result) {
     if (!req.thinking && !opens_thinking(tokenizer, output)) return;
+    result.think_opened = true;
     const auto think_end = tokenizer.encode(serve_options().think_close);
     const auto at = think_end.size() == 1 ? std::find(output.begin(), output.end(), think_end[0]) : output.end();
+    result.think_closed = (at != output.end());
     result.reasoning = trim(tokenizer.decode({output.begin(), at}));
     result.text = at == output.end() ? std::string() : tokenizer.decode({at + 1, output.end()});
     for (const auto & stop : req.stop)
@@ -1254,14 +1249,9 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
         }
         split_reasoning(tokenizer, req, output, result);
         if (req.tools) {  // the prose before a tool call is trimmed; trim without one too, so a stream can match before it knows
-            const auto mt = serve_options().mistral_tools
-                ? parse_mistral_tool_calls(tokenizer, output, req.thinking || opens_thinking(tokenizer, output), serve_options().think_close, req.stop)
-                : MistralToolParse{};
-            if (mt.handled) {
-                result.text = mt.prose;
-                result.finish_reason = mt.stop_hit ? "stop" : "tool_calls";
-                for (const auto & [n, a] : mt.calls) result.tool_calls.push_back({n, a});
-            } else extract_tool_calls(result, &req.string_params);
+            if (!serve_options().mistral_tools ||
+                !apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, result))
+                extract_tool_calls(result, &req.string_params);
             result.text = trim(result.text);
         }
     }

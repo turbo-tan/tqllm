@@ -1,10 +1,12 @@
 #include "nemochonk_config.hpp"
 
 #include "dequant.hpp"
+#include "nemochonk_pattern.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -14,28 +16,19 @@ namespace {
 float fn_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 std::vector<NemoChonkLayerCfg> parse_hybrid_pattern(const std::string & pattern, int n_kv_heads, int ff_dense, int ff_exp) {
+    const auto parsed = parse_nemochonk_hybrid_pattern(pattern, "nemochonk");
     std::vector<NemoChonkLayerCfg> out;
-    size_t i = 0;
-    while (i < pattern.size()) {
-        const char c = pattern[i];
-        if (c != 'M' && c != '*')
-            throw std::runtime_error("nemochonk: invalid hybrid_layer_pattern char at index " + std::to_string(i));
+    out.reserve(parsed.size());
+    for (const auto & b : parsed) {
         NemoChonkLayerCfg lc;
-        lc.is_gdp = (c == 'M');
+        lc.is_gdp = b.is_gdp;
         lc.n_kv_heads = lc.is_gdp ? 0 : n_kv_heads;
-        lc.megatron_mixer = int(i);
-        ++i;
-        if (i < pattern.size() && (pattern[i] == '-' || pattern[i] == 'E')) {
-            if (pattern[i] == '-') {
-                lc.has_dense_ffn = true;
-                lc.ff_dense = ff_dense;
-                lc.megatron_dense = int(i);
-            } else {
-                lc.has_moe = true;
-                lc.ff_exp = ff_exp;
-            }
-            ++i;
-        }
+        lc.megatron_mixer = b.mixer_megatron;
+        lc.has_dense_ffn = b.has_dense;
+        lc.has_moe = b.has_moe;
+        lc.ff_dense = b.has_dense ? ff_dense : 0;
+        lc.ff_exp = b.has_moe ? ff_exp : 0;
+        lc.megatron_dense = b.has_dense ? b.ffn_megatron : -1;
         out.push_back(lc);
     }
     return out;
@@ -50,14 +43,29 @@ void check_tensor(const GgufFile & g, const std::string & name, const std::vecto
     // Allow trailing singleton dimensions (e.g. llama.cpp writes 4-D (3072, 1, 1, 1) for 1-D norms).
     std::vector<uint64_t> norm_ne = t.ne;
     while (norm_ne.size() > want_ne.size() && norm_ne.back() == 1) norm_ne.pop_back();
-    if (norm_ne == want_ne) return;
-    if (allow_squeezed) {
+    bool shape_ok = (norm_ne == want_ne);
+    if (!shape_ok && allow_squeezed) {
         std::vector<uint64_t> sq;
         for (uint64_t d : t.ne) if (d != 1) sq.push_back(d);
-        if (sq == want_ne) return;
+        shape_ok = (sq == want_ne);
     }
-    throw std::runtime_error("nemochonk: tensor " + name + " has shape " + gguf_shape_string(t) +
-                             ", expected " + std::to_string(want_ne.size()) + "-D matching config");
+    if (!shape_ok) {
+        throw std::runtime_error("nemochonk: tensor " + name + " has shape " + gguf_shape_string(t) +
+                                 ", expected " + std::to_string(want_ne.size()) + "-D matching config");
+    }
+    uint64_t blk_e = 0, blk_b = 0;
+    if (gguf_block_layout(t.type, blk_e, blk_b)) {
+        uint64_t elems = 1;
+        for (uint64_t d : t.ne) {
+            if (d > 0 && elems > std::numeric_limits<uint64_t>::max() / d)
+                throw std::runtime_error("nemochonk: tensor element count overflow for " + name);
+            elems *= d;
+        }
+        if ((elems % blk_e) != 0 || (elems / blk_e) > std::numeric_limits<uint64_t>::max() / blk_b ||
+            (elems / blk_e) * blk_b != t.bytes) {
+            throw std::runtime_error("nemochonk: tensor payload byte size mismatch for " + name);
+        }
+    }
 }
 
 }  // namespace
@@ -235,10 +243,21 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
         cfg.rms_eps <= 0.0f || cfg.idx_norm_eps <= 0.0f || cfg.n_kv_head != 1) {
         throw std::runtime_error("nemochonk: unsupported hyperparameter configuration");
     }
-    if (cfg.n_gdp_layers() > 0 &&
-        (cfg.gdp_r != 3 || cfg.gdp_conv_k != 4 || cfg.gdp_n_head <= 0 || cfg.gdp_dk <= 0 || cfg.gdp_dv <= 0 ||
-         cfg.gdp_inner != cfg.gdp_n_head * cfg.gdp_dv)) {
-        throw std::runtime_error("nemochonk: unsupported GDP hyperparameter configuration");
+    if (cfg.n_gdp_layers() > 0) {
+        const uint64_t state_per_head = (cfg.gdp_dk > 0 && cfg.gdp_dv > 0) ? uint64_t(cfg.gdp_dk) * uint64_t(cfg.gdp_dv) : 0u;
+        const size_t generic_smem = (cfg.gdp_dk > 0 && cfg.gdp_dv > 0)
+            ? (size_t(cfg.gdp_dk) + 2u * size_t(cfg.gdp_dv)) * sizeof(float) : (48u * 1024u + 1u);
+        if (cfg.gdp_r != 3 || cfg.gdp_conv_k != 4 || cfg.gdp_n_head <= 0 || cfg.gdp_dk <= 0 || cfg.gdp_dv <= 0 ||
+            uint64_t(cfg.gdp_n_head) > (uint64_t(std::numeric_limits<int>::max()) / uint64_t(cfg.gdp_dv)) ||
+            cfg.gdp_inner != cfg.gdp_n_head * cfg.gdp_dv ||
+            state_per_head > uint64_t(std::numeric_limits<int>::max()) ||
+            uint64_t(cfg.gdp_n_head) > (uint64_t(1) << 28) / std::max<uint64_t>(state_per_head, 1u) ||
+            generic_smem > 48u * 1024u) {
+            throw std::runtime_error("nemochonk: unsupported GDP hyperparameter configuration");
+        }
+    }
+    if (cfg.n_dense_layers() > 0 && cfg.ff_dense_default <= 0) {
+        throw std::runtime_error("nemochonk: invalid dense feed_forward_length");
     }
     if (cfg.n_attn_layers() > 0 &&
         (cfg.n_head <= 0 || cfg.head_dim <= 0 || cfg.head_dim > 512 || cfg.idx_n_head <= 0 ||

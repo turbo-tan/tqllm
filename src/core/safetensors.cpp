@@ -2,6 +2,7 @@
 #include "nlohmann/json.hpp"
 
 #include <cctype>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <set>
@@ -35,14 +36,26 @@ void index_shard(const std::filesystem::path & file, std::map<std::string, SafeT
     for (const auto & [name, t] : root.obj) {
         if (name == "__metadata__") continue;
         const Json *dt = t.get("dtype"), *shape = t.get("shape"), *off = t.get("data_offsets");
-        if (!dt || !shape || !off || off->arr.size() != 2) throw std::runtime_error("bad tensor entry: " + name);
+        if (!dt || dt->kind != Json::String || !shape || shape->kind != Json::Array ||
+            !off || off->kind != Json::Array || off->arr.size() != 2 ||
+            off->arr[0].kind != Json::Number || off->arr[1].kind != Json::Number)
+            throw std::runtime_error("bad tensor entry: " + name);
+        const double d0 = off->arr[0].num, d1 = off->arr[1].num;
+        if (!std::isfinite(d0) || !std::isfinite(d1) || d0 < 0.0 || d1 < d0 ||
+            d0 > double(size - base) || d1 > double(size - base))
+            throw std::runtime_error("tensor out of shard bounds: " + name);
+        const uint64_t o0 = uint64_t(d0), o1 = uint64_t(d1);
+        if (o1 < o0 || o1 > size - base) throw std::runtime_error("tensor out of shard bounds: " + name);
         SafeTensor st;
         st.file = file.string();
         st.dtype = dt->str;
-        for (const auto & d : shape->arr) st.shape.push_back(uint64_t(d.num));
-        st.begin = base + uint64_t(off->arr[0].num);
-        st.bytes = uint64_t(off->arr[1].num) - uint64_t(off->arr[0].num);
-        if (st.begin + st.bytes > size) throw std::runtime_error("tensor out of shard bounds: " + name);
+        for (const auto & d : shape->arr) {
+            if (d.kind != Json::Number || !std::isfinite(d.num) || d.num < 0.0 || std::floor(d.num) != d.num)
+                throw std::runtime_error("bad tensor shape: " + name);
+            st.shape.push_back(uint64_t(d.num));
+        }
+        st.begin = base + o0;
+        st.bytes = o1 - o0;
         if (!out.emplace(name, std::move(st)).second) throw std::runtime_error("duplicate tensor: " + name);
     }
 }

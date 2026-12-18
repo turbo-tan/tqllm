@@ -101,8 +101,13 @@ void read_rows_from_file(const GgufFile & g, const GgufTensor & t, size_t row0, 
                          size_t cols, float * dst) {
     const size_t vocab = size_t(t.ne[1]);
     if (row0 + n_rows > vocab) throw std::out_of_range("nemochonk_cpu_ref: row read out of bounds");
-    if (t.bytes % vocab != 0) throw std::runtime_error("nemochonk_cpu_ref: non-uniform row stride");
-    const size_t row_bytes = size_t(t.bytes / vocab);
+    uint64_t blk_e = 0, blk_b = 0;
+    if (!gguf_block_layout(t.type, blk_e, blk_b) || (cols % blk_e) != 0)
+        throw std::runtime_error("nemochonk_cpu_ref: unsupported embedding/head tensor layout");
+    const size_t expected_row = size_t((uint64_t(cols) / blk_e) * blk_b);
+    if (t.bytes != uint64_t(vocab) * uint64_t(expected_row))
+        throw std::runtime_error("nemochonk_cpu_ref: embedding/head byte size mismatch");
+    const size_t row_bytes = expected_row;
     const std::string & path = t.file.empty() ? g.path : t.file;
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("nemochonk_cpu_ref: cannot open " + path);
@@ -121,18 +126,22 @@ NemoChonkCpuRef::NemoChonkCpuRef(const GgufFile & g, NemoChonkConfig cfg)
     reset();
 }
 
-void NemoChonkCpuRef::reset() {
-    inc_gdp_.assign(size_t(cfg_.n_layer), GdpState{});
-    inc_attn_.assign(size_t(cfg_.n_layer), AttnState{});
+void NemoChonkCpuRef::init_gdp_states(std::vector<GdpState> & gdps) const {
+    gdps.assign(size_t(cfg_.n_layer), GdpState{});
     const size_t ch = size_t(cfg_.gdp_conv_channels());
     const size_t hist = size_t(cfg_.gdp_conv_k - 1);
     const size_t s_elems = size_t(cfg_.gdp_n_head) * size_t(cfg_.gdp_dk) * size_t(cfg_.gdp_dv);
     for (int i = 0; i < cfg_.n_layer; ++i) {
         if (cfg_.layers[size_t(i)].is_gdp) {
-            inc_gdp_[size_t(i)].conv.assign(ch * hist, 0.0f);
-            inc_gdp_[size_t(i)].s.assign(s_elems, 0.0f);
+            gdps[size_t(i)].conv.assign(ch * hist, 0.0f);
+            gdps[size_t(i)].s.assign(s_elems, 0.0f);
         }
     }
+}
+
+void NemoChonkCpuRef::reset() {
+    init_gdp_states(inc_gdp_);
+    inc_attn_.assign(size_t(cfg_.n_layer), AttnState{});
 }
 
 std::vector<float> NemoChonkCpuRef::read_matrix_f32(int blk, NemoChonkRole role, bool reorder_hh, int hh_block) const {
@@ -505,14 +514,16 @@ void NemoChonkCpuRef::run_moe(int blk, const float * shared_in, const float * sh
     const size_t E = size_t(cfg_.n_expert);
     const size_t K = size_t(cfg_.n_expert_used);
 
-    // 1. Shared expert on post-mixer FFN input
-    {
+    // 1. Shared expert on post-mixer FFN input (when present; otherwise zero-initialize output)
+    if (cfg_.n_expert_shared > 0) {
         const auto w_up_sh = read_matrix_f32(blk, NemoChonkRole::FfnUpShexp);
         const auto w_dn_sh = read_matrix_f32(blk, NemoChonkRole::FfnDownShexp);
         std::vector<float> sh_hid(T * F);
         matmul_nt(shared_in, w_up_sh.data(), T, F, D, sh_hid.data());
         for (float & v : sh_hid) v = fn_clamped_relu_sqr(v, cfg_.relu_clamp);
         matmul_nt(sh_hid.data(), w_dn_sh.data(), T, D, F, out);
+    } else {
+        std::fill_n(out, T * D, 0.0f);
     }
 
     // 2. Router + latent_down on pre-mixer shortcut input
@@ -531,8 +542,9 @@ void NemoChonkCpuRef::run_moe(int blk, const float * shared_in, const float * sh
         const float * lt = logits.data() + t * E;
         std::vector<float> probs(E), sel(E);
         for (size_t e = 0; e < E; ++e) {
-            probs[e] = fn_sigmoid(lt[e]);
-            const float sv = (cfg_.router_bias_on_logits ? lt[e] : probs[e]) + exp_bias[e];
+            const float p = fn_sigmoid(lt[e]);
+            const float sv = (cfg_.router_bias_on_logits ? lt[e] : p) + exp_bias[e];
+            probs[e] = std::isnan(p) ? 0.0f : p;
             sel[e] = std::isnan(sv) ? -std::numeric_limits<float>::infinity() : sv;
             ord[e] = int(e);
         }
@@ -646,17 +658,9 @@ std::vector<float> NemoChonkCpuRef::step(int32_t token) {
 
 std::vector<float> NemoChonkCpuRef::forward_sequence(const std::vector<int32_t> & tokens) {
     if (tokens.empty()) return {};
-    std::vector<GdpState> gdps(size_t(cfg_.n_layer));
+    std::vector<GdpState> gdps;
     std::vector<AttnState> attns(size_t(cfg_.n_layer));
-    const size_t ch = size_t(cfg_.gdp_conv_channels());
-    const size_t hist = size_t(cfg_.gdp_conv_k - 1);
-    const size_t s_elems = size_t(cfg_.gdp_n_head) * size_t(cfg_.gdp_dk) * size_t(cfg_.gdp_dv);
-    for (int i = 0; i < cfg_.n_layer; ++i) {
-        if (cfg_.layers[size_t(i)].is_gdp) {
-            gdps[size_t(i)].conv.assign(ch * hist, 0.0f);
-            gdps[size_t(i)].s.assign(s_elems, 0.0f);
-        }
-    }
+    init_gdp_states(gdps);
     return forward_tokens(tokens, gdps, attns);
 }
 

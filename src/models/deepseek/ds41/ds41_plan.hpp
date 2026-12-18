@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "expert_bank_plan.hpp"
+#include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
 
 namespace tqllm {
@@ -388,34 +389,10 @@ inline std::string ds41_norm_env_ascii(const char *val) {
     return s;
 }
 
-struct Ds41HostTierEnv {
-    enum Mode { Auto, Off, CapGiB };
-    Mode mode = Auto;
-    size_t cap_bytes = 0;  // total host-wide cap when mode == CapGiB
-};
+using Ds41HostTierEnv = HostTierEnv;
 
 inline Ds41HostTierEnv ds41_parse_host_tier_env(const char *val) {
-    Ds41HostTierEnv out{};
-    const std::string s = ds41_norm_env_ascii(val);
-    if (s.empty() || s == "auto") return out;
-    if (s == "off" || s == "0" || s == "false" || s == "no") {
-        out.mode = Ds41HostTierEnv::Off;
-        return out;
-    }
-    char *end = nullptr;
-    const double gib = std::strtod(s.c_str(), &end);
-    if (end != s.c_str() && *end == '\0' && std::isfinite(gib) && gib >= 0.0) {
-        if (gib == 0.0) {
-            out.mode = Ds41HostTierEnv::Off;
-            return out;
-        }
-        out.mode = Ds41HostTierEnv::CapGiB;
-        const double clamped = std::min(gib, 4096.0);
-        out.cap_bytes = size_t(clamped * double(size_t(1) << 30));
-        return out;
-    }
-    throw std::invalid_argument("deepseek41: invalid TQLLM_HOST_TIER='" + std::string(val) +
-                                "' (expected auto, off, 0, or positive GiB)");
+    return parse_host_tier_env(val, "deepseek41");
 }
 
 // Parse TQLLM_DS41_SUFFIX_DRAFT ("auto"/empty -> default, "off"/"0"/"false"/"no" -> 0, or integer 1..kDs41VerifyMax-1).

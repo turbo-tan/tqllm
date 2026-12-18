@@ -137,7 +137,7 @@ void Tokenizer::load_gguf(const std::string & path) {
     tekken_num3_ = pre == "tekken-num3";
     if (!tekken_num3_ && pre == "tekken") {
         // Maya-L GGUFs record pre="tekken" alongside arch="nemochonk" and/or nemochonk.tekken_config_json.
-        const std::string arch = g.str("general.architecture");
+        const std::string arch = g.has("general.architecture") ? g.str("general.architecture") : std::string();
         const auto it = g.kv.find("nemochonk.tekken_config_json");
         if (arch == "nemochonk" ||
             (it != g.kv.end() &&

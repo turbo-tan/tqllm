@@ -468,8 +468,8 @@ void register_builtin_engines() {
                          tqllm::require_mma("NemoChonk (CUDA engine)");
                          if (o.split_experts || (o.tp_world > 1 && !o.split_layers))
                              throw std::invalid_argument("NemoChonk uses --split layer for multiple GPUs");
-                         if (!o.lora.empty())
-                             throw std::invalid_argument("NemoChonk does not support runtime LoRA yet");
+                         if (o.native_mtp || !o.draft_model.empty() || !o.lora.empty())
+                             throw std::invalid_argument("NemoChonk does not support --mtp, -md, or --lora yet");
                          const GgufFile g = gguf_open(m);
                          const NemoChonkConfig cfg = nemochonk_parse_config(g);
                          nemochonk_validate_schema(g, cfg);
@@ -501,10 +501,11 @@ void register_builtin_engines() {
                              }
                              e.reset();
                              cudaGetLastError();
-                             if (step.kind == SplitFitStep::fail) throw std::runtime_error(fit.failure(ctx));
-                             if (!o.fit_lossy)
-                                 throw std::runtime_error("NemoChonk: does not fit at context " + std::to_string(c) +
-                                                          " with -fitl off");
+                             if (step.kind == SplitFitStep::fail || !o.fit_lossy) {
+                                 throw std::runtime_error(
+                                     "NemoChonk: does not fit on this GPU at context " + std::to_string(ctx) +
+                                     (!o.fit_lossy ? " with -fitl off" : " (reduce --context or use --split layer)"));
+                             }
                              ctx = step.ctx;
                          }
                      }, false});

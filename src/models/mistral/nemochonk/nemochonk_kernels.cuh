@@ -17,12 +17,12 @@ void hc_init_streams(const float * emb, float * streams, int hc_mult, int hidden
 //   out_f32[t, d] = rms_norm(raw[t], norm_w, eps)
 //   if out_h != nullptr: out_h[t, d] = __float2half(out_f32[t, d])
 void hc_read_rmsnorm(const float * streams, const float * w_read, const float * norm_w,
-                     float * out_f32, __half * out_h, int hc_mult, int hidden, float eps, int n, cudaStream_t s);
+                     float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s);
 
 // In-place 3-stream wide-residual write:
 //   streams_new[t, s, d] = sum_{k=0..2} mix[s * 3 + k] * streams[t, k, d] + w_write[s] * update[t, d]
 void hc_write_inplace(float * streams, const float * update, const float * mix, const float * w_write,
-                      int hc_mult, int hidden, int n, cudaStream_t s);
+                      int hidden, int n, cudaStream_t s);
 
 // Full LayerNorm (mean subtraction + variance + affine weight & bias, eps=1e-6 for DSA indexer).
 void layernorm_f32(const float * x, const float * w, const float * b,
@@ -48,10 +48,9 @@ void split_5_f32(const float * src, float * d0, int w0, float * d1, int w1, floa
 void split_6_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
                  float * d3, int w3, float * d4, int w4, float * d5, int w5, int n, cudaStream_t s);
 
-// NemoChonk router: sigmoid(logits) + bias (score or logit space) -> top-K + optional renorm * routed_scale.
-void router_topk(const float * logits, const float * bias, int * top_ids, float * top_weights,
-                 int n_expert, int top_k, bool norm_weights, float routed_scale,
-                 bool bias_on_logits, int n, cudaStream_t s);
+// Finite-aware greedy argmax over `n` logit rows [n, vocab]: ignores NaN and +/-Inf, breaks ties
+// toward smaller token IDs, and writes -1 if a row contains no finite logit.
+void argmax_finite_rows(const float * scores, int vocab, int n, int * out_ids, cudaStream_t s);
 
 // Weighted combine of [n, top_k, latent_dim] routed outputs + RMSNorm(ffn_routed_norm) -> [n, latent_dim].
 void moe_combine_rmsnorm_bf16(const __nv_bfloat16 * routed_lat, const float * weights, const float * norm_w,
