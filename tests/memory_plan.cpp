@@ -12,6 +12,51 @@ static void check(bool ok, const std::string & what) { if (!ok) { std::printf("F
 static size_t mb(double x) { return size_t(x * double(kMiB)); }
 
 int main() {
+    {   // #241 round 3 (RTX 5060 Ti 16 GB, --np 1, prompt cache on, the reporter's growing conversation): resumed turns
+        // were refused while cache off read the same prompts. Measured at the 91760-token turn resuming 49152 kept rows:
+        // the plan needs 11015 MB (trunk peak 9566), the sequence holds 924 MB of K/V on the device and 11 layers' indexer
+        // keys (198 MB), 40 banks of 212.75 MB give 9740 MB free, and the last turn's host K/V gathers hold 488 MB. Before,
+        // only the K/V was credited and nothing more was freed: "10091 MB needed, 9740 MB free"; with the indexer keys
+        // credited it is still 152 MB short until the plan's make_room releases the gathers (a speed path).
+        const size_t MB = size_t(1) << 20, need = 11015 * MB, peak = 9566 * MB, kv = 924 * MB, idx = 198 * MB, gathers = 488 * MB;
+        const size_t bank = 8510 * MB / 40;
+        const int banks = 40;
+        auto fits = [&](size_t credit, bool release_gathers) {
+            size_t free_b = 9740 * MB - size_t(banks) * bank;
+            std::set<int> resident; for (int l = 0; l < banks; ++l) resident.insert(l);
+            tqllm::BankLedger::Ops ops;
+            ops.lru_layers = [&] { return std::vector<int>(resident.begin(), resident.end()); };
+            ops.bank_bytes = [&](int) { return bank; };
+            ops.release = [&](int l) { resident.erase(l); free_b += bank; };
+            ops.refill = [&](int l) { resident.insert(l); free_b -= bank; return true; };
+            ops.free_bytes = [&] { return free_b; };
+            bool held = release_gathers;
+            ops.make_room = [&](size_t) { if (held) { free_b += gathers; held = false; } };
+            tqllm::BankLedger ledger(std::move(ops));
+            tqllm::PrefillPlan p; p.need = need - credit; p.release = p.need > free_b ? p.need - free_b : 0;
+            try { tqllm::borrow_banks(ledger, p, tqllm::BorrowMode::Auto); return true; } catch (const std::exception &) { return false; }
+        };
+        const size_t old_credit = std::min(resident_kv_in_plan(kv, need, peak), need), new_credit = plan_resident_bytes(kv, idx, need, peak);
+        check(old_credit == 924 * MB && new_credit == 1122 * MB, "#241 round 3: the plan credits the kept indexer keys beside the K/V (1122 MB)");
+        check(!fits(old_credit, false), "#241 round 3: the old plan refuses the 91.8K resumed turn (as measured)");
+        check(!fits(new_credit, false), "#241 round 3: the indexer credit alone leaves it 152 MB short (as measured)");
+        check(fits(new_credit, true), "#241 round 3: releasing the gathers in make_room fits it");
+        check(plan_resident_bytes(kv, idx, 1000 * MB, 0) == 1000 * MB, "the credit never exceeds the need");
+        check(start_releases_decode_buffers(49152, 1) && start_releases_decode_buffers(0, 1) && !start_releases_decode_buffers(49152, 4),
+              "one sequence's start, new or resumed, returns what the last decode grew; several keep it");
+    }
+    {   // #241 round 3: a kept buffer of a 131072-row capacity (one of 22: 1024 bytes a row, 2 MB pages) with 45402 rows
+        // written, its oldest 12 pages moved to host memory by kv_to_host, and every unwritten page on the host (mapped when
+        // first written): only the written host pages come back before the prefill, not the unwritten capacity
+        const size_t pg = size_t(2) << 20, cap = 131072, row = 1024;
+        std::vector<uint8_t> on_host(cap * row / pg, 1);
+        const size_t written = 45402, wp = (written * row + pg - 1) / pg;
+        for (size_t i = 12; i < wp; ++i) on_host[i] = 0;
+        size_t all = 0; for (auto h : on_host) if (h) all += pg;
+        check(kv_written_host_bytes(on_host, pg, cap * row, cap, written) == 12 * pg,
+              "#241 round 3: K/V to bring back = the written host pages (24 MB), not every host page (" + std::to_string(all >> 20) + " MB)");
+        check(kv_written_host_bytes(on_host, pg, cap * row, cap, 0) == 0, "nothing written: nothing to bring back");
+    }
     {   // #241 follow-up (RTX 5060 Ti 16 GB, --np 1, --prompt-cache on): after Hindsight traffic a 119K prompt that starts a
         // new conversation was refused "12122 MB needed, 12085 MB free after releasing 40 banks" (37 MB short). The slot
         // still held the last conversation's kept snapshot (recurrent, conv and PLE state: 63 MB on the V100's request-start

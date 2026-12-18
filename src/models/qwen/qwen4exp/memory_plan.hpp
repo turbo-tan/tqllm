@@ -62,6 +62,16 @@ inline int request_rows_end(int prompt, uint32_t reply, int drafts, int capacity
     const int64_t end = int64_t(prompt) + int64_t(reply) + int64_t(std::max(drafts, 0)) + 1;
     return int(std::min<int64_t>(capacity, end));
 }
+// The bytes of a K/V buffer's written rows in host memory (what kv_to_device brings back before a long prefill): host
+// pages below the written end. Since #241 round 3 every unwritten page starts on the host; counting those as rows to move
+// back put the whole unwritten capacity (up to the slot context) in the prefill plan's need.
+inline size_t kv_written_host_bytes(const std::vector<uint8_t> & on_host, size_t page, size_t bytes, size_t cap_rows, size_t written_rows) {
+    if (!page || !cap_rows) return 0;
+    const size_t w = std::min(on_host.size(), (written_rows * (bytes / cap_rows) + page - 1) / page);
+    size_t n = 0;
+    for (size_t i = 0; i < w; ++i) if (on_host[i]) n += page;
+    return n;
+}
 // Invariant of a K/V buffer's pages (#241 review): among the written pages, the host ones form a prefix (kv_to_host moves
 // the oldest; host_rows() counts the leading host pages and QsaGather caches only rows below it). A host page after a
 // device page is read in place over PCIe, uncached, and keeps the decode step off its CUDA graph.
@@ -92,6 +102,18 @@ inline KeptStateDrops kept_states_unread(int reused, int grid_snap, int block_sn
     d.grid = reused <= 0 || reused < grid_snap;
     d.block = reused <= 0 || reused < block_snap;
     return d;
+}
+// One sequence, a request's start: whether what the last request's decode grew (FP8 activation rows, the pool's cached
+// blocks) goes before this request's plan reads the free memory - for a resumed conversation (reused > 0) too, which
+// before #241 round 3 kept them (only a new conversation's bank regrow released them). A resumed one keeps its host K/V
+// gathers: its prefill reads the kept rows through them, and the plan's make_room releases them only when it is short.
+// Several sequences keep everything: another slot's decode reads it.
+inline bool start_releases_decode_buffers(int reused, size_t sequences) { return (void)reused, sequences == 1; }
+// The part of a prefill plan's need already allocated by the sequence: its K/V pages on the device and the indexer keys
+// of its attention layers (the plan counts both per layer; #241 round 3: a resumed 60.9K turn on a 16 GB card was
+// refused with ~150-200 MB of its own indexer keys counted as still needed), never more than the plan's context term.
+inline size_t plan_resident_bytes(size_t kv_device, size_t indexer_keys, size_t need, size_t peak) {
+    return std::min(resident_kv_in_plan(kv_device + indexer_keys, need, peak), need);
 }
 struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
