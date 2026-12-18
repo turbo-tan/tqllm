@@ -1,8 +1,8 @@
-# NemoChonk (Mistral 5 Nano 95B-A7B / Flash 422B-A24B)
+# NemoChonk (Mistral 5 Nano 95B-A7B)
 
 [Supported models](../SUPPORTED.md) / [Documentation](../README.md)
 
-> **Status:** Synthetic 3-format CPU/GPU/2-GPU parity, native `--mtp`, multimodal Pixtral vision (OCR, spatial shapes, multi-image, 1540×1540 max-res), and the full release coherence gate (`tools/coherence_gate.py`, 9/9 checks including 30K needle, tools, thinking, and sampling) pass on 2x RTX 3090 (`mistralai/NemoChonk-Nano-95B-A7B-Preview`).
+> **Status:** Validated on **NemoChonk-Nano-95B-A7B-Preview** only (**Flash 422B-A24B has not been tested**). Synthetic 3-format CPU/GPU/2-GPU parity, native `--mtp`, multimodal Pixtral vision (OCR, spatial shapes, multi-image, 1540×1540 max-res), and the full coherence gate (12/12 checks including 8.6K/30K needles, concurrent requests, tools, thinking, and sampled `--mtp`) pass on 2x RTX 3090 (`mistralai/NemoChonk-Nano-95B-A7B-Preview`).
 
 ## Overview
 
