@@ -57,6 +57,12 @@ int main() {
               "#241 round 3: K/V to bring back = the written host pages (24 MB), not every host page (" + std::to_string(all >> 20) + " MB)");
         check(kv_written_host_bytes(on_host, pg, cap * row, cap, 0) == 0, "nothing written: nothing to bring back");
     }
+    {   // #241 round 3: start-up free 170 MB below 3.2.0 on a 16 GB card: the FP8 GEMM buffers (64 + 32 + 32 + 2 MB) were
+        // made on small cards since ac3b30ccd, before slots=auto sized the banks
+        check(!fp8_gemm_buffers_here(true, nullptr), "#241 round 3: a small card makes no FP8 GEMM buffers by default (3.2.0)");
+        check(fp8_gemm_buffers_here(true, "1"), "TQFN_PREFILL_MXFP8=1 still opts a small card in");
+        check(fp8_gemm_buffers_here(false, nullptr) && !fp8_gemm_buffers_here(false, "0"), "larger cards keep them unless TQFN_PREFILL_MXFP8=0");
+    }
     {   // #241 follow-up (RTX 5060 Ti 16 GB, --np 1, --prompt-cache on): after Hindsight traffic a 119K prompt that starts a
         // new conversation was refused "12122 MB needed, 12085 MB free after releasing 40 banks" (37 MB short). The slot
         // still held the last conversation's kept snapshot (recurrent, conv and PLE state: 63 MB on the V100's request-start

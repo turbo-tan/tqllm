@@ -8,6 +8,7 @@
 #include "experts/expert_bank_plan.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -109,6 +110,15 @@ inline KeptStateDrops kept_states_unread(int reused, int grid_snap, int block_sn
 // gathers: its prefill reads the kept rows through them, and the plan's make_room releases them only when it is short.
 // Several sequences keep everything: another slot's decode reads it.
 inline bool start_releases_decode_buffers(int reused, size_t sequences) { return (void)reused, sequences == 1; }
+// The FP8 GEMM's buffers (MXFP8 prefill projections; ~131 MB of workspace and rows made at the warm-up prefill, before
+// slots=auto sizes the banks): on a small card only when TQFN_PREFILL_MXFP8 asks for them, as 3.2.0. #241 round 3, RTX
+// 5060 Ti 16 GB, Qwen4-35B-A3B, same binary: 11384 vs 11220 MB free without banks (167 vs 164 slots a layer); prompts
+// read as fast up to 61K tokens (cache off, 29.8K / 45.4K / 61.0K: 11.1 / 14.3 / 18.8 s either way) and slower at 91.8K
+// (27.2-28.0 s vs 24.4-25.4 s). Larger cards keep them by default.
+inline bool fp8_gemm_buffers_here(bool small_card, const char * env) {
+    if (env && *env) return std::atoi(env) != 0;
+    return !small_card;
+}
 // The part of a prefill plan's need already allocated by the sequence: its K/V pages on the device and the indexer keys
 // of its attention layers (the plan counts both per layer; #241 round 3: a resumed 60.9K turn on a 16 GB card was
 // refused with ~150-200 MB of its own indexer keys counted as still needed), never more than the plan's context term.
