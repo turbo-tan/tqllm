@@ -39,12 +39,26 @@ struct Ds41CkvF16Cache {
     int valid_rows = 0;
 };
 
+struct Ds41AttnLayerCache {
+    int *topk_ids = nullptr;
+    int *topk_counts = nullptr;
+    const __half *ob_dq = nullptr;
+    const __half *const *oa_dq = nullptr;
+    bool oa_dq_contiguous = false;
+    const __half *qb_dq = nullptr;
+    const __half *qa_dq = nullptr;
+    const __half *kv_dq = nullptr;
+};
+
 void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local_layer, int wpos, int n,
                                int attn_chunk, Ds41PrefillWork &pf, Ds41SuperSubProf *sub_prof = nullptr,
-                               Ds41CkvF16Cache *ckv_f16 = nullptr);
+                               Ds41CkvF16Cache *ckv_f16 = nullptr,
+                               const Ds41AttnLayerCache *layer_cache = nullptr);
 void run_prefill_float_moe_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int wpos, int n, Ds41PrefillWork &pf);
 void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int n, int attn_chunk,
                                         Ds41PrefillWork &pf);
+void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int total,
+                                     const __half *whole_xh, float *whole_y, Ds41PrefillWork &pf);
 void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, int n_tokens, uint32_t cached,
                                  bool allow_cpu_lane, const int *routed_ids, const __half *src_xh,
                                  __nv_bfloat16 *down_b_dst, float *y_dst, const float *weights_dst,

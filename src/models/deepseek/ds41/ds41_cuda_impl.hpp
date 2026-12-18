@@ -89,6 +89,7 @@ struct Ds41PrefillWork {
     int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0, cand_stride = 0;
     size_t cand_bytes = 0;
     size_t xh_halfs = 0, batch_slab_halfs = 0, dq_slab_halfs = 0, mq_x_halfs = 0, mq_a_halfs = 0;
+    double *h_ss = nullptr;
     uint8_t *dq_slab = nullptr;
     uint8_t *batch_slab = nullptr;
     std::vector<Ds41Allocation> owned;
@@ -238,7 +239,9 @@ struct Ds41SuperPrefillWork {
     bool h_bf16 = false;
     bool h_in_vram = false;
     bool topk_in_vram = false;
+    bool cand_in_vram = false;
     bool pipe_ready = false;
+    int cand_bits_stride = 0;
     int pipe_stripe_toks = 0;
     size_t pipe_slot_bytes = 0;
     __half *ckv_f16 = nullptr;
@@ -263,6 +266,9 @@ struct Ds41SuperPrefillWork {
     float *dev_comb = nullptr;
     int *dev_tk_counts = nullptr;
     int *dev_tk_ids = nullptr;
+    uint8_t *dev_cand_bits = nullptr;
+    __half *layer_dq = nullptr;
+    size_t layer_dq_halfs = 0;
     __nv_bfloat16 *dev_h_in = nullptr;
     __nv_bfloat16 *dev_h_out = nullptr;
 
@@ -795,7 +801,8 @@ struct Ds41Cuda final : Engine {
     void project_pair_half(const Mat &a, const Mat &b, const float *input_f32, const __half *input_h,
                            float *out_a, float *out_b);
     void prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
-                      float *post_out, float *comb_out, int n, bool overlap = false, __half *x_h_out = nullptr);
+                      float *post_out, float *comb_out, int n, bool overlap = false, __half *x_h_out = nullptr,
+                      double *h_ss_buf = nullptr);
     void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);
     void compress_into(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
                        const float *x_in, float *vals, float *gates, float *lat, float *ik_out,
