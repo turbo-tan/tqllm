@@ -520,6 +520,57 @@ void test_heterogeneous_bank_formats() {
         check(tm.valid() && tm.estimate_ms(1) > 0.0 && tm.vec_width == min_vw,
               std::string("calibrate valid for ") + mc.name);
     }
+
+    // Parallel Stage 2 regression test: F = 512 (>= 512, % 256 == 0) with total_flat = 2 <= threads = 4
+    // exercises parallel SwiGLU + quantize_x_range across d_blk=256 (IQ3_S, Q2_K), d_blk=32 (IQ4_NL, MXFP4),
+    // FP32 (!uses_q8, NVFP4G), and K-order fallback (Q4_K) with reused scratch buffers across consecutive calls.
+    {
+        constexpr int FP2 = 512, N2 = 2;
+        const MixCase p2_cases[] = {
+            {"P2-IQ3_S(blk256)", GGML_IQ2_XXS, GGML_IQ2_XXS, GGML_IQ3_S},
+            {"P2-Q2_K(blk256)",  GGML_Q2_K,    GGML_Q3_K,    GGML_Q2_K},
+            {"P2-IQ4_NL(blk32)", GGML_IQ2_S,   GGML_IQ4_NL,  GGML_IQ4_NL},
+            {"P2-MXFP4(blk32)",  GGML_IQ2_XS,  GGML_IQ2_XS,  GGML_MXFP4},
+            {"P2-NVFP4G(fp32)",  GGML_Q8_0,    GGML_IQ3_XXS, GGML_NVFP4G},
+            {"P2-Q4_K(qk-fall)", GGML_Q4_K,    GGML_Q4_K,    GGML_Q4_K},
+        };
+        HostTierCpuExec p1(H, FP2, 1);
+        HostTierCpuExec p4(H, FP2, 4);
+        std::vector<float> x_a(size_t(N2) * size_t(H)), x_b(size_t(N2) * size_t(H));
+        for (float & v : x_a) v = float(int(lcg() & 511u) - 256) * 0.005f;
+        for (float & v : x_b) v = float(int(lcg() & 511u) - 256) * 0.004f;
+        for (const auto & mc : p2_cases) {
+            HostTierCpuLayerDesc desc{};
+            desc.gate_type = mc.g;
+            desc.up_type = mc.u;
+            desc.down_type = mc.d;
+            bank_sizes(mc.g, FP2, H, desc.piece[0], desc.piece[1]);
+            bank_sizes(mc.u, FP2, H, desc.piece[2], desc.piece[3]);
+            bank_sizes(mc.d, H, FP2, desc.piece[4], desc.piece[5]);
+            desc.swiglu_limit = 7.0f;
+            check(HostTierCpuExec::supports_layer(desc, H, FP2), std::string("supports ") + mc.name);
+            size_t total_b = 0;
+            for (size_t s : desc.piece) total_b += s;
+            std::vector<char> blk(total_b, 0);
+            size_t off = 0;
+            const uint32_t tys[3] = {mc.g, mc.u, mc.d};
+            const int rs[3] = {FP2, FP2, H}, cs[3] = {H, H, FP2};
+            for (int p = 0; p < 3; ++p) {
+                const size_t wb = desc.piece[size_t(2 * p)], ab = desc.piece[size_t(2 * p + 1)];
+                fill_proj(tys[p], rs[p], cs[p], reinterpret_cast<uint8_t *>(blk.data() + off), wb,
+                          reinterpret_cast<uint8_t *>(blk.data() + off + wb), ab);
+                off += wb + ab;
+            }
+            const HostTierCpuAssignment asgs[N2] = {{0, 0, 0, blk.data()}, {1, 1, 0, blk.data()}};
+            for (const std::vector<float> * xv : {&x_a, &x_b}) {
+                std::vector<uint16_t> o1(size_t(N2) * size_t(H), 0xA5A5u);
+                std::vector<uint16_t> o4(size_t(N2) * size_t(H), 0x5A5Au);
+                p1.run(desc, xv->data(), N2, asgs, N2, o1.data());
+                p4.run(desc, xv->data(), N2, asgs, N2, o4.data());
+                check(o1 == o4, std::string("parallel Stage 2 1t == 4t bit-identical for ") + mc.name);
+            }
+        }
+    }
 }
 
 void test_calibrate() {
