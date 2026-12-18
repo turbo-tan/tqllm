@@ -25,7 +25,8 @@ inline uint64_t nemochonk_tensor_bytes_safe(const GgufFile & g, const std::strin
     return it == g.tensors.end() ? 0u : it->second.bytes;
 }
 
-inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context) {
+inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
+                                             bool with_mtp = false) {
     NemoChonkVramPlan plan;
     plan.layer_non_expert_bytes.assign(size_t(cfg.n_layer), 0);
     plan.layer_expert_bytes.assign(size_t(cfg.n_layer), 0);
@@ -83,6 +84,37 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         }
         plan.layer_non_expert_bytes[size_t(i)] = dense;
         plan.non_expert_bytes += dense;
+    }
+    if (with_mtp && cfg.has_mtp && cfg.n_layer > 0) {
+        const size_t last = size_t(cfg.n_layer - 1);
+        uint64_t mtp_dense = kv_per_attn;
+        auto add_m = [&](NemoChonkRole r) { mtp_dense += nemochonk_tensor_bytes_safe(g, nemochonk_mtp_tensor_name(cfg, r)); };
+        add_m(NemoChonkRole::MtpEhProj);
+        add_m(NemoChonkRole::AttnQ);
+        add_m(NemoChonkRole::AttnK);
+        add_m(NemoChonkRole::AttnV);
+        add_m(NemoChonkRole::AttnOut);
+        add_m(NemoChonkRole::IdxAttnQB);
+        add_m(NemoChonkRole::IdxAttnK);
+        add_m(NemoChonkRole::IdxProj);
+        add_m(NemoChonkRole::FfnGateInp);
+        add_m(NemoChonkRole::FfnLatentDown);
+        add_m(NemoChonkRole::FfnLatentUp);
+        if (cfg.n_expert_shared > 0) {
+            add_m(NemoChonkRole::FfnUpShexp);
+            add_m(NemoChonkRole::FfnDownShexp);
+        }
+        const uint64_t up_b = nemochonk_tensor_bytes_safe(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps));
+        const uint64_t dn_b = nemochonk_tensor_bytes_safe(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps));
+        const uint64_t exp_b = up_b + dn_b;
+        plan.layer_non_expert_bytes[last] += mtp_dense;
+        plan.non_expert_bytes += mtp_dense;
+        plan.kv_total_bytes += kv_per_attn;
+        plan.layer_expert_bytes[last] += exp_b;
+        plan.routed_expert_bytes += exp_b;
+        if (cfg.n_expert > 0) {
+            plan.max_expert_slot_bytes = std::max(plan.max_expert_slot_bytes, exp_b / uint64_t(cfg.n_expert));
+        }
     }
     return plan;
 }

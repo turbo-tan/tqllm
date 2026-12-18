@@ -14,10 +14,16 @@ void hc_init_streams(const float * emb, float * streams, int hc_mult, int hidden
 
 // Fused 3-stream wide-residual weighted read + RMSNorm:
 //   raw[t, d] = sum_{s=0..2} w_read[s] * streams[t, s, d]
-//   out_f32[t, d] = rms_norm(raw[t], norm_w, eps)
-//   if out_h != nullptr: out_h[t, d] = __float2half(out_f32[t, d])
+//   if raw_out != nullptr: raw_out[t, d] = raw[t, d]
+//   if norm_w != nullptr: out_f32[t, d] = rms_norm(raw[t], norm_w, eps), out_h[t, d] = __float2half(out_f32[t, d])
 void hc_read_rmsnorm(const float * streams, const float * w_read, const float * norm_w,
-                     float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s);
+                     float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s,
+                     float * raw_out = nullptr);
+
+// Native MTP input fusion: RMSNorm(emb, enorm_w) and RMSNorm(h, hnorm_w) concatenated into [n, 2*hidden].
+// Order: [enorm(e), hnorm(h)] when h_first == false, else [hnorm(h), enorm(e)].
+void mtp_cat_norms_f32(const float * emb, const float * h, const float * enorm_w, const float * hnorm_w,
+                       float * out_f32, __half * out_h, int hidden, float eps, bool h_first, int n, cudaStream_t s);
 
 // In-place 3-stream wide-residual write:
 //   streams_new[t, s, d] = sum_{k=0..2} mix[s * 3 + k] * streams[t, k, d] + w_write[s] * update[t, d]

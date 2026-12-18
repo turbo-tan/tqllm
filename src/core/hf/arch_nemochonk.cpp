@@ -429,6 +429,56 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
         }
     }
 
+    if (const Json * mtp = root.get("mtp"); mtp && mtp->kind == Json::Object &&
+        h.has("mtp_linear.weight") && h.has("mtp_layers.0.attention_norm.weight")) {
+        const int mtp_layers = mtp->get("n_layers") ? req_int(*mtp, "n_layers", 1, 1) : 1;
+        const int mtp_depth = mtp->get("depth") ? req_int(*mtp, "depth", 1, 8) : 3;
+        f.kv[A + "mtp.layer_count"].num = double(mtp_layers);
+        f.kv[A + "mtp.depth"].num = double(mtp_depth);
+
+        T["mtp.enorm.weight"] = h.norm("mtp_norm_e.weight", false);
+        T["mtp.hnorm.weight"] = h.norm("mtp_norm_h.weight", false);
+        T["mtp.eh_proj.weight"] = h.matrix("mtp_linear");
+        T["mtp.final_norm.weight"] = h.norm("mtp_norm.weight", false);
+
+        const std::string sm = "mtp_layers.0.";
+        const std::string d = "mtp.0.";
+        T[d + "attn_norm.weight"] = h.norm(sm + "attention_norm.weight", false);
+        T[d + "attn_q.weight"] = h.matrix(sm + "attention.wq");
+        T[d + "attn_k.weight"] = h.matrix(sm + "attention.wk");
+        T[d + "attn_v.weight"] = h.matrix(sm + "attention.wv");
+        T[d + "attn_output.weight"] = h.matrix(sm + "attention.wo");
+        T[d + "indexer.q_norm.weight"] = h.norm(sm + "attention.indexer.q_input_norm.weight", false);
+        T[d + "indexer.q_norm.bias"] = h.norm(sm + "attention.indexer.q_input_norm.bias", false);
+        T[d + "indexer.k_norm.weight"] = h.norm(sm + "attention.indexer.k_norm.weight", false);
+        T[d + "indexer.k_norm.bias"] = h.norm(sm + "attention.indexer.k_norm.bias", false);
+        T[d + "indexer.attn_q_b.weight"] = h.matrix(sm + "attention.indexer.wq_b");
+        T[d + "indexer.attn_k.weight"] = h.matrix(sm + "attention.indexer.wk");
+        T[d + "indexer.proj.weight"] = h.matrix(sm + "attention.indexer.weights_proj");
+
+        T[d + "ffn_norm.weight"] = h.norm(sm + "ffn_norm.weight", false);
+        T[d + "ffn_pre_exp_norm.weight"] = h.norm(sm + "shortcut_moe_pre_norm.weight", false);
+        T[d + "ffn_gate_inp.weight"] = h.matrix(sm + "gate");
+        T[d + "exp_probs_b.bias"] = h.norm(sm + "router_biases", false);
+        T[d + "ffn_latent_down.weight"] = h.matrix(sm + "routed_expert_down_proj");
+        T[d + "ffn_latent_up.weight"] = h.matrix(sm + "routed_expert_up_proj");
+        T[d + "ffn_routed_norm.weight"] = h.norm(sm + "routed_expert_norm.weight", false);
+        if (n_expert_shared > 0) {
+            T[d + "ffn_up_shexp.weight"] = h.matrix(sm + "shared_experts.w1");
+            T[d + "ffn_down_shexp.weight"] = h.matrix(sm + "shared_experts.w2");
+        }
+        std::vector<std::string> w1_mods, w2_mods;
+        w1_mods.reserve(size_t(n_expert));
+        w2_mods.reserve(size_t(n_expert));
+        for (int e = 0; e < n_expert; ++e) {
+            const std::string ep = sm + "experts." + std::to_string(e) + ".";
+            w1_mods.push_back(ep + "w1");
+            w2_mods.push_back(ep + "w2");
+        }
+        T[d + "ffn_up_exps.weight"] = h.mxfp4_expert_list(w1_mods);
+        T[d + "ffn_down_exps.weight"] = h.mxfp4_expert_list(w2_mods);
+    }
+
     if (std::filesystem::exists(h.dir() / "tekken.json")) {
         h.tekken_tokenizer(f, vocab);
     }

@@ -70,6 +70,11 @@ enum class NemoChonkRole : uint8_t {
     FfnDownExps,
     FfnUpShexp,
     FfnDownShexp,
+    // Native MTP (Multi-Token Prediction) head
+    MtpEnorm,
+    MtpHnorm,
+    MtpEhProj,
+    MtpFinalNorm,
 };
 
 struct NemoChonkLayerCfg {
@@ -88,6 +93,8 @@ struct NemoChonkConfig {
 
     int n_layer = 0;          // paired trunk blocks (40 for Nano 95B)
     int n_layer_nextn = 0;    // 0 or 1 (optional embedded MTP)
+    bool has_mtp = false;     // true when MTP tensors (mtp.* or mtp_layers.0.*) are present in the checkpoint
+    int mtp_depth = 0;        // default MTP rollout depth (3 for NemoChonk Nano)
     int hidden = 0;           // 3072
     int vocab = 0;            // 262144
 
@@ -146,6 +153,7 @@ bool is_nemochonk_gguf(const std::string & path);
 NemoChonkConfig nemochonk_parse_config(const GgufFile & g);
 uint32_t nemochonk_eos_id(const GgufFile & g, const NemoChonkConfig & cfg);
 std::string nemochonk_tensor_name(const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
+std::string nemochonk_mtp_tensor_name(const NemoChonkConfig & cfg, NemoChonkRole role);
 void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg);
 
 // Shared load-time normalization helpers (handle both Maya raw weights and LlamaCpp pre-transformed weights).

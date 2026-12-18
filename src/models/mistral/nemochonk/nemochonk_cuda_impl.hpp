@@ -26,7 +26,7 @@
 
 namespace tqllm {
 
-inline constexpr int kNemoChonkChunk = 64;
+inline constexpr int kNemoChonkChunk = 256;
 inline constexpr int kNemoChonkVerifyMax = 8;
 inline constexpr size_t kNemoChonkHostTierChunk = size_t(512) << 20;  // 512 MiB elastic chunks
 inline constexpr size_t kNemoChonkMinDecodeReserve = size_t(384) << 20;
@@ -143,10 +143,33 @@ struct NemoChonkAttnCache {
     float * ik = nullptr;         // [capacity * idx_head_dim] FP32 (backed by KvMemory)
 };
 
+struct NemoChonkMtp {
+    bool loaded = false;
+    bool h_first = false;  // false: [enorm(e), hnorm(h)], true: [hnorm(h), enorm(e)]
+    const float * enorm = nullptr;
+    const float * hnorm = nullptr;
+    const float * final_norm = nullptr;
+    Mat eh_proj{};         // [hidden, 2 * hidden]
+    NemoChonkLayer layer{};  // standard 1-stream DSA + Shortcut-MoE layer (shares bank & KvMemory)
+
+    // Device scratch (last rank only)
+    float * h_trunk_buf = nullptr;     // [chunk, hidden] pre-output_norm trunk hidden states
+    float * h_prev_last = nullptr;     // [hidden] last committed trunk hidden state h_{pos-1}
+    float * x_buf = nullptr;           // [chunk, hidden] MTP 1-stream residual
+    float * cat_buf = nullptr;         // [chunk, 2 * hidden] concatenated norms
+    float * emb_buf = nullptr;         // [chunk, hidden] uploaded embeddings
+    float * h_cur = nullptr;           // [hidden] running MTP hidden state across draft steps
+    float * h_in = nullptr;            // [kNemoChonkVerifyMax, hidden] staged (h_trunk[0..accepted])
+
+    int kv_pos = 0;                    // committed MTP KV cursor
+    bool has_prev_h = false;
+    std::vector<uint32_t> pending_toks;  // [accepted_toks..., pending_token] matching h_in
+};
+
 struct NemoChonkCuda final : Engine {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
-                  size_t * planned_experts, size_t shared_host_avail);
+                  size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false);
     ~NemoChonkCuda() override;
 
     // Engine interface
@@ -155,6 +178,8 @@ struct NemoChonkCuda final : Engine {
     void commit(int k) override;
     bool prefill_state(const std::vector<uint32_t> & ids, uint32_t pos) override;
     bool incremental() const override { return true; }
+    bool native_mtp() const override { return mtp_enabled; }
+    bool adaptive_depth() const override { return mtp_enabled; }
     bool has_chunked_prefill() const override { return !tp; }
     void spec_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) override;
     void spec_prefill_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) override;
@@ -193,6 +218,7 @@ struct NemoChonkCuda final : Engine {
     const int lo, hi;
     const std::shared_ptr<TpComm> tp;
     const int chunk;
+    const bool mtp_enabled;
 
     uint32_t eos_id = 2;
     uint32_t position = 0;
@@ -266,6 +292,7 @@ struct NemoChonkCuda final : Engine {
     const float * output_norm = nullptr;
     const float * hc_head_read = nullptr;
     std::vector<NemoChonkLayer> local;
+    NemoChonkMtp mtp;
     std::vector<NemoChonkGdpState> gdp_states;
     std::vector<NemoChonkAttnCache> attn_caches;
     size_t kv_bytes_total = 0;
@@ -401,9 +428,16 @@ struct NemoChonkCuda final : Engine {
     void project_2mat_experts_dedup(const Mat & u, const Mat & d, const __half * xh,
                                     const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                     int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
-                                    __nv_bfloat16 * out_b);
+                                    __nv_bfloat16 * out_b, int dmap_off = 0);
     bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify);
+    void run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
+                                bool is_prefill, bool save_verify, bool overlap_ready);
     void run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify);
+    void run_mtp_layer(const float * h_in, const uint32_t * toks, int kv_pos, int n,
+                       bool is_prefill, float * h_out, bool compute_logits);
+    void mtp_ingest_prefill(const uint32_t * ids, int pos, int n);
+    void mtp_draft_tokens(int count, std::vector<uint32_t> & out, bool client);
+    void mtp_record_verify_commit(const uint32_t * next_ids, int accepted);
     void run_trunk(const uint32_t * ids, int pos, int n, bool is_prefill, bool save_verify, float * capture);
     void relay_streams(bool send, int n);
     void sample_tokens(int n, uint32_t first_pos, const uint32_t * verify_ids, uint32_t * out,

@@ -38,19 +38,23 @@ __global__ void hc_init_streams_k(const float * __restrict__ emb, float * __rest
 
 __global__ void hc_read_rmsnorm_k(const float * __restrict__ streams, const float * __restrict__ w_read,
                                   const float * __restrict__ norm_w, float * __restrict__ out_f32,
-                                  __half * __restrict__ out_h, int hidden, float eps) {
+                                  __half * __restrict__ out_h, float * __restrict__ raw_out,
+                                  int hidden, float eps) {
     const int t = blockIdx.x;
     const float * st = streams + size_t(t) * 3u * size_t(hidden);
-    float * yt = out_f32 + size_t(t) * size_t(hidden);
+    float * yt = out_f32 ? (out_f32 + size_t(t) * size_t(hidden)) : nullptr;
     __half * yh = out_h ? (out_h + size_t(t) * size_t(hidden)) : nullptr;
+    float * rt = raw_out ? (raw_out + size_t(t) * size_t(hidden)) : nullptr;
 
     const float wr0 = w_read[0], wr1 = w_read[1], wr2 = w_read[2];
     float ss = 0.0f;
     for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
         const float acc = wr0 * st[d] + wr1 * st[hidden + d] + wr2 * st[2 * hidden + d];
-        yt[d] = acc;
+        if (rt) rt[d] = acc;
+        if (yt) yt[d] = acc;
         ss += acc * acc;
     }
+    if (!norm_w || !yt) return;
     __shared__ float smem[32];
     const float total_ss = block_sum(ss, smem);
     const float inv = rsqrtf(total_ss / float(hidden) + eps);
@@ -58,6 +62,39 @@ __global__ void hc_read_rmsnorm_k(const float * __restrict__ streams, const floa
         const float v = yt[d] * inv * norm_w[d];
         yt[d] = v;
         if (yh) yh[d] = __float2half(v);
+    }
+}
+
+__global__ void mtp_cat_norms_f32_k(const float * __restrict__ emb, const float * __restrict__ h,
+                                    const float * __restrict__ enorm_w, const float * __restrict__ hnorm_w,
+                                    float * __restrict__ out_f32, __half * __restrict__ out_h,
+                                    int hidden, float eps, bool h_first) {
+    const int t = blockIdx.x;
+    const float * et = emb + size_t(t) * size_t(hidden);
+    const float * ht = h + size_t(t) * size_t(hidden);
+    float * yt = out_f32 + size_t(t) * 2u * size_t(hidden);
+    __half * yh = out_h ? (out_h + size_t(t) * 2u * size_t(hidden)) : nullptr;
+
+    float sse = 0.0f, ssh = 0.0f;
+    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+        const float ev = et[d], hv = ht[d];
+        sse += ev * ev;
+        ssh += hv * hv;
+    }
+    __shared__ float smem[32];
+    const float inv_e = rsqrtf(block_sum(sse, smem) / float(hidden) + eps);
+    const float inv_h = rsqrtf(block_sum(ssh, smem) / float(hidden) + eps);
+    const int off_e = h_first ? hidden : 0;
+    const int off_h = h_first ? 0 : hidden;
+    for (int d = threadIdx.x; d < hidden; d += blockDim.x) {
+        const float ve = et[d] * inv_e * enorm_w[d];
+        const float vh = ht[d] * inv_h * hnorm_w[d];
+        yt[off_e + d] = ve;
+        yt[off_h + d] = vh;
+        if (yh) {
+            yh[off_e + d] = __float2half(ve);
+            yh[off_h + d] = __float2half(vh);
+        }
     }
 }
 
@@ -222,11 +259,20 @@ void hc_init_streams(const float * emb, float * streams, int hc_mult, int hidden
 }
 
 void hc_read_rmsnorm(const float * streams, const float * w_read, const float * norm_w,
-                     float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s) {
+                     float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s,
+                     float * raw_out) {
     if (n <= 0 || hidden <= 0) return;
     const int threads = (hidden >= 512) ? 256 : 128;
-    hc_read_rmsnorm_k<<<n, threads, 0, s>>>(streams, w_read, norm_w, out_f32, out_h, hidden, eps);
+    hc_read_rmsnorm_k<<<n, threads, 0, s>>>(streams, w_read, norm_w, out_f32, out_h, raw_out, hidden, eps);
     check_launch("hc_read_rmsnorm");
+}
+
+void mtp_cat_norms_f32(const float * emb, const float * h, const float * enorm_w, const float * hnorm_w,
+                       float * out_f32, __half * out_h, int hidden, float eps, bool h_first, int n, cudaStream_t s) {
+    if (n <= 0 || hidden <= 0) return;
+    const int threads = (hidden >= 512) ? 256 : 128;
+    mtp_cat_norms_f32_k<<<n, threads, 0, s>>>(emb, h, enorm_w, hnorm_w, out_f32, out_h, hidden, eps, h_first);
+    check_launch("mtp_cat_norms_f32");
 }
 
 void hc_write_inplace(float * streams, const float * update, const float * mix, const float * w_write,

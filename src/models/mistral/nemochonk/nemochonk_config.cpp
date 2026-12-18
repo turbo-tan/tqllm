@@ -223,10 +223,18 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
         cfg.layers = parse_hybrid_pattern(pat, cfg.n_kv_head, cfg.ff_dense_default, cfg.ff_exp_default);
         if (cfg.layers.empty() || cfg.layers.size() > 4096u) throw std::runtime_error("nemochonk: invalid block count");
         cfg.n_layer = int(cfg.layers.size());
-        if (g.tensors.count("mtp_layers.0.attention.wq.weight") > 0) cfg.n_layer_nextn = 1;
+        if (g.tensors.count("mtp_layers.0.attention.wq.weight") > 0 && g.tensors.count("mtp_linear.weight") > 0) {
+            cfg.has_mtp = true;
+            cfg.n_layer_nextn = 1;
+            cfg.mtp_depth = int_any({"nemochonk.mtp.depth", "nemochonk.params.mtp.depth"}, 3, false, 1, 8);
+        }
     } else {
         const int n_all = checked_int(g.num("nemochonk.block_count"), "nemochonk.block_count", 1, 4096);
         cfg.n_layer = n_all - cfg.n_layer_nextn;
+        if (g.tensors.count("mtp.eh_proj.weight") > 0 && g.tensors.count("mtp.0.attn_norm.weight") > 0) {
+            cfg.has_mtp = true;
+            cfg.mtp_depth = int_any({"nemochonk.mtp.depth"}, 3, false, 1, 8);
+        }
         if (cfg.n_layer <= 0 || cfg.n_layer > 4096) throw std::runtime_error("nemochonk: invalid block_count");
         auto kv_arr = [&](const char * k, int def_v) -> std::vector<int> {
             std::vector<int> res(size_t(cfg.n_layer), def_v);
@@ -430,6 +438,74 @@ std::string nemochonk_tensor_name(const NemoChonkConfig & cfg, int blk, NemoChon
     throw std::logic_error("nemochonk: unhandled Maya tensor role");
 }
 
+std::string nemochonk_mtp_tensor_name(const NemoChonkConfig & cfg, NemoChonkRole role) {
+    const bool maya = (cfg.dialect == NemoChonkDialect::Maya);
+    if (!maya) {
+        switch (role) {
+            case NemoChonkRole::MtpEnorm: return "mtp.enorm.weight";
+            case NemoChonkRole::MtpHnorm: return "mtp.hnorm.weight";
+            case NemoChonkRole::MtpEhProj: return "mtp.eh_proj.weight";
+            case NemoChonkRole::MtpFinalNorm: return "mtp.final_norm.weight";
+            case NemoChonkRole::AttnNorm: return "mtp.0.attn_norm.weight";
+            case NemoChonkRole::AttnQ: return "mtp.0.attn_q.weight";
+            case NemoChonkRole::AttnK: return "mtp.0.attn_k.weight";
+            case NemoChonkRole::AttnV: return "mtp.0.attn_v.weight";
+            case NemoChonkRole::AttnOut: return "mtp.0.attn_output.weight";
+            case NemoChonkRole::IdxQNormW: return "mtp.0.indexer.q_norm.weight";
+            case NemoChonkRole::IdxQNormB: return "mtp.0.indexer.q_norm.bias";
+            case NemoChonkRole::IdxKNormW: return "mtp.0.indexer.k_norm.weight";
+            case NemoChonkRole::IdxKNormB: return "mtp.0.indexer.k_norm.bias";
+            case NemoChonkRole::IdxAttnQB: return "mtp.0.indexer.attn_q_b.weight";
+            case NemoChonkRole::IdxAttnK: return "mtp.0.indexer.attn_k.weight";
+            case NemoChonkRole::IdxProj: return "mtp.0.indexer.proj.weight";
+            case NemoChonkRole::FfnNorm: return "mtp.0.ffn_norm.weight";
+            case NemoChonkRole::FfnPreExpNorm: return "mtp.0.ffn_pre_exp_norm.weight";
+            case NemoChonkRole::FfnGateInp: return "mtp.0.ffn_gate_inp.weight";
+            case NemoChonkRole::ExpProbsBias: return "mtp.0.exp_probs_b.bias";
+            case NemoChonkRole::FfnLatentDown: return "mtp.0.ffn_latent_down.weight";
+            case NemoChonkRole::FfnLatentUp: return "mtp.0.ffn_latent_up.weight";
+            case NemoChonkRole::FfnRoutedNorm: return "mtp.0.ffn_routed_norm.weight";
+            case NemoChonkRole::FfnUpExps: return "mtp.0.ffn_up_exps.weight";
+            case NemoChonkRole::FfnDownExps: return "mtp.0.ffn_down_exps.weight";
+            case NemoChonkRole::FfnUpShexp: return "mtp.0.ffn_up_shexp.weight";
+            case NemoChonkRole::FfnDownShexp: return "mtp.0.ffn_down_shexp.weight";
+            default: break;
+        }
+        throw std::logic_error("nemochonk: unhandled MTP tensor role");
+    }
+    switch (role) {
+        case NemoChonkRole::MtpEnorm: return "mtp_norm_e.weight";
+        case NemoChonkRole::MtpHnorm: return "mtp_norm_h.weight";
+        case NemoChonkRole::MtpEhProj: return "mtp_linear.weight";
+        case NemoChonkRole::MtpFinalNorm: return "mtp_norm.weight";
+        case NemoChonkRole::AttnNorm: return "mtp_layers.0.attention_norm.weight";
+        case NemoChonkRole::AttnQ: return "mtp_layers.0.attention.wq.weight";
+        case NemoChonkRole::AttnK: return "mtp_layers.0.attention.wk.weight";
+        case NemoChonkRole::AttnV: return "mtp_layers.0.attention.wv.weight";
+        case NemoChonkRole::AttnOut: return "mtp_layers.0.attention.wo.weight";
+        case NemoChonkRole::IdxQNormW: return "mtp_layers.0.attention.indexer.q_input_norm.weight";
+        case NemoChonkRole::IdxQNormB: return "mtp_layers.0.attention.indexer.q_input_norm.bias";
+        case NemoChonkRole::IdxKNormW: return "mtp_layers.0.attention.indexer.k_norm.weight";
+        case NemoChonkRole::IdxKNormB: return "mtp_layers.0.attention.indexer.k_norm.bias";
+        case NemoChonkRole::IdxAttnQB: return "mtp_layers.0.attention.indexer.wq_b.weight";
+        case NemoChonkRole::IdxAttnK: return "mtp_layers.0.attention.indexer.wk.weight";
+        case NemoChonkRole::IdxProj: return "mtp_layers.0.attention.indexer.weights_proj.weight";
+        case NemoChonkRole::FfnNorm: return "mtp_layers.0.ffn_norm.weight";
+        case NemoChonkRole::FfnPreExpNorm: return "mtp_layers.0.shortcut_moe_pre_norm.weight";
+        case NemoChonkRole::FfnGateInp: return "mtp_layers.0.gate.weight";
+        case NemoChonkRole::ExpProbsBias: return "mtp_layers.0.router_biases";
+        case NemoChonkRole::FfnLatentDown: return "mtp_layers.0.routed_expert_down_proj.weight";
+        case NemoChonkRole::FfnLatentUp: return "mtp_layers.0.routed_expert_up_proj.weight";
+        case NemoChonkRole::FfnRoutedNorm: return "mtp_layers.0.routed_expert_norm.weight";
+        case NemoChonkRole::FfnUpExps: return "mtp_layers.0.experts.w1.weight";
+        case NemoChonkRole::FfnDownExps: return "mtp_layers.0.experts.w2.weight";
+        case NemoChonkRole::FfnUpShexp: return "mtp_layers.0.shared_experts.w1.weight";
+        case NemoChonkRole::FfnDownShexp: return "mtp_layers.0.shared_experts.w2.weight";
+        default: break;
+    }
+    throw std::logic_error("nemochonk: unhandled Maya MTP tensor role");
+}
+
 void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) {
     const uint64_t H = uint64_t(cfg.hidden);
     const uint64_t V = uint64_t(cfg.vocab);
@@ -517,6 +593,45 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
                     check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownShexp), {F, H});
                 }
             }
+        }
+    }
+
+    if (cfg.has_mtp) {
+        const uint64_t qdim = uint64_t(cfg.n_head) * uint64_t(cfg.head_dim);
+        const uint64_t kvdim = uint64_t(cfg.n_kv_head) * uint64_t(cfg.head_dim);
+        const uint64_t ih = uint64_t(cfg.idx_n_head);
+        const uint64_t id = uint64_t(cfg.idx_head_dim);
+        const uint64_t F = uint64_t(cfg.ff_exp_default);
+        const uint64_t E = uint64_t(cfg.n_expert);
+        const uint64_t L = uint64_t(cfg.moe_latent_dim);
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::MtpEnorm), {H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::MtpHnorm), {H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::MtpEhProj), {2u * H, H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::MtpFinalNorm), {H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::AttnNorm), {H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::AttnQ), {H, qdim});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::AttnK), {H, kvdim});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::AttnV), {H, kvdim});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::AttnOut), {qdim, H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::IdxQNormW), {H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::IdxQNormB), {H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::IdxKNormW), {id});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::IdxKNormB), {id});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::IdxAttnQB), {H, ih * id});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::IdxAttnK), {H, id});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::IdxProj), {H, ih});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnNorm), {H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnPreExpNorm), {H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnGateInp), {H, E});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::ExpProbsBias), {E});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnLatentDown), {H, L});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnLatentUp), {L, H});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnRoutedNorm), {L});
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps), {L, F, E}, false, /*exact_rank=*/true);
+        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps), {F, L, E}, false, /*exact_rank=*/true);
+        if (cfg.n_expert_shared > 0) {
+            check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpShexp), {H, F});
+            check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownShexp), {F, H});
         }
     }
 }

@@ -568,6 +568,89 @@ void test_2mat_host_tier_cpu_exec_mxfp4() {
     }
 }
 
+void test_mtp_cat_norms_and_hc_raw_out() {
+    Rng rng;
+    const int n = 4, H = 256, S = 3;
+    const float eps = 1e-5f;
+    const auto emb = rng.vec(size_t(n * H), 1.0f);
+    const auto h = rng.vec(size_t(n * H), 1.0f);
+    auto enorm = rng.vec(H, 0.2f);
+    auto hnorm = rng.vec(H, 0.2f);
+    for (float & x : enorm) x += 1.0f;
+    for (float & x : hnorm) x += 1.0f;
+
+    auto rms_ref = [&](const std::vector<float> & x, const std::vector<float> & w, int t) {
+        double ss = 0.0;
+        for (int d = 0; d < H; ++d) {
+            const double v = x[size_t(t * H + d)];
+            ss += v * v;
+        }
+        const float inv = float(1.0 / std::sqrt(ss / double(H) + double(eps)));
+        std::vector<float> out(static_cast<size_t>(H));
+        for (int d = 0; d < H; ++d) out[size_t(d)] = x[size_t(t * H + d)] * inv * w[size_t(d)];
+        return out;
+    };
+
+    DevBuf<float> d_emb(size_t(n * H)), d_h(size_t(n * H)), d_en(H), d_hn(H), d_out(size_t(n * 2 * H));
+    DevBuf<__half> d_outh(size_t(n * 2 * H));
+    d_emb.upload(emb);
+    d_h.upload(h);
+    d_en.upload(enorm);
+    d_hn.upload(hnorm);
+
+    for (bool h_first : {false, true}) {
+        mtp_cat_norms_f32(d_emb.p, d_h.p, d_en.p, d_hn.p, d_out.p, d_outh.p, H, eps, h_first, n, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto got = d_out.download(size_t(n * 2 * H));
+        const auto goth = d_outh.download(size_t(n * 2 * H));
+        std::vector<float> ref(size_t(n * 2 * H));
+        for (int t = 0; t < n; ++t) {
+            const auto re = rms_ref(emb, enorm, t);
+            const auto rh = rms_ref(h, hnorm, t);
+            const int oe = h_first ? H : 0;
+            const int oh = h_first ? 0 : H;
+            std::copy(re.begin(), re.end(), ref.begin() + ptrdiff_t(t * 2 * H + oe));
+            std::copy(rh.begin(), rh.end(), ref.begin() + ptrdiff_t(t * 2 * H + oh));
+        }
+        CHECK(max_diff(got, ref) < 1e-5);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            CHECK(std::fabs(__half2float(goth[i]) - ref[i]) < 5e-3f);
+        }
+    }
+
+    // hc_read_rmsnorm with raw_out != nullptr (both norm_w != nullptr and norm_w == nullptr).
+    const auto streams = rng.vec(size_t(n * S * H), 1.0f);
+    const auto w_read = rng.vec(S, 0.8f);
+    DevBuf<float> d_st(size_t(n * S * H)), d_wr(S), d_y(size_t(n * H)), d_raw(size_t(n * H));
+    d_st.upload(streams);
+    d_wr.upload(w_read);
+    hc_read_rmsnorm(d_st.p, d_wr.p, d_en.p, d_y.p, nullptr, H, eps, n, nullptr, d_raw.p);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const auto got_raw1 = d_raw.download(size_t(n * H));
+    const auto got_y1 = d_y.download(size_t(n * H));
+    std::vector<float> ref_raw(size_t(n * H));
+    for (int t = 0; t < n; ++t) {
+        for (int d = 0; d < H; ++d) {
+            ref_raw[size_t(t * H + d)] =
+                w_read[0] * streams[size_t((t * S + 0) * H + d)] +
+                w_read[1] * streams[size_t((t * S + 1) * H + d)] +
+                w_read[2] * streams[size_t((t * S + 2) * H + d)];
+        }
+    }
+    CHECK(max_diff(got_raw1, ref_raw) < 1e-5);
+    for (int t = 0; t < n; ++t) {
+        const auto ry = rms_ref(ref_raw, enorm, t);
+        const std::vector<float> gy(got_y1.begin() + ptrdiff_t(t * H), got_y1.begin() + ptrdiff_t((t + 1) * H));
+        CHECK(max_diff(gy, ry) < 1e-5);
+    }
+
+    // raw_out-only mode (norm_w == nullptr, out_f32 == nullptr).
+    CHECK(cudaMemset(d_raw.p, 0, size_t(n * H) * sizeof(float)) == cudaSuccess);
+    hc_read_rmsnorm(d_st.p, d_wr.p, nullptr, nullptr, nullptr, H, eps, n, nullptr, d_raw.p);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(max_diff(d_raw.download(size_t(n * H)), ref_raw) < 1e-5);
+}
+
 }  // namespace
 
 int main() {
@@ -583,6 +666,7 @@ int main() {
     test_gdp_128x64_production_shape();
     test_dsa_indexer_and_sparse_mqa();
     test_2mat_host_tier_cpu_exec_mxfp4();
+    test_mtp_cat_norms_and_hc_raw_out();
 
     std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);
     return 0;

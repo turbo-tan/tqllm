@@ -313,7 +313,7 @@ struct TripleFixtures {
     std::filesystem::path hf_dir;
 };
 
-TripleFixtures build_triple_fixtures(const std::filesystem::path & root) {
+TripleFixtures build_triple_fixtures(const std::filesystem::path & root, bool with_mtp = false) {
     std::filesystem::create_directories(root);
     const auto hf_dir = root / "hf_nemochonk";
     std::filesystem::create_directories(hf_dir);
@@ -580,6 +580,68 @@ TripleFixtures build_triple_fixtures(const std::filesystem::path & root) {
         }
     }
 
+    if (with_mtp) {
+        const int D = TinyDims::hidden, nh = TinyDims::n_head, hd = TinyDims::head_dim;
+        const int ih = TinyDims::idx_n_head, id = TinyDims::idx_head_dim;
+        gl.kv_u32("nemochonk.mtp.layer_count", 1);
+        gl.kv_u32("nemochonk.mtp.depth", 3);
+        gm.kv_u32("nemochonk.params.mtp.depth", 3);
+
+        add_vec_all("mtp.enorm.weight", "mtp_norm_e.weight", D, 1.0f, 0.05f);
+        add_vec_all("mtp.hnorm.weight", "mtp_norm_h.weight", D, 1.0f, 0.05f);
+        add_mat_all("mtp.eh_proj.weight", "mtp_linear.weight", D, 2 * D);
+        add_vec_all("mtp.final_norm.weight", "mtp_norm.weight", D, 1.0f, 0.05f);
+
+        const std::string pl = "mtp.0.";
+        const std::string pm = "mtp_layers.0.";
+        add_vec_all(pl + "attn_norm.weight", pm + "attention_norm.weight", D, 1.0f, 0.05f);
+        add_mat_all(pl + "attn_q.weight", pm + "attention.wq.weight", nh * hd, D);
+        add_mat_all(pl + "attn_k.weight", pm + "attention.wk.weight", hd, D);
+        add_mat_all(pl + "attn_v.weight", pm + "attention.wv.weight", hd, D);
+        add_mat_all(pl + "attn_output.weight", pm + "attention.wo.weight", D, nh * hd);
+        add_vec_all(pl + "indexer.q_norm.weight", pm + "attention.indexer.q_input_norm.weight", D, 1.0f, 0.05f);
+        add_vec_all(pl + "indexer.q_norm.bias", pm + "attention.indexer.q_input_norm.bias", D, 0.0f, 0.05f);
+        add_vec_all(pl + "indexer.k_norm.weight", pm + "attention.indexer.k_norm.weight", id, 1.0f, 0.05f);
+        add_vec_all(pl + "indexer.k_norm.bias", pm + "attention.indexer.k_norm.bias", id, 0.0f, 0.05f);
+        add_mat_all(pl + "indexer.attn_q_b.weight", pm + "attention.indexer.wq_b.weight", ih * id, D);
+        add_mat_all(pl + "indexer.attn_k.weight", pm + "attention.indexer.wk.weight", id, D);
+        add_mat_all(pl + "indexer.proj.weight", pm + "attention.indexer.weights_proj.weight", ih, D);
+
+        add_vec_all(pl + "ffn_norm.weight", pm + "ffn_norm.weight", D, 1.0f, 0.05f);
+        add_vec_all(pl + "ffn_pre_exp_norm.weight", pm + "shortcut_moe_pre_norm.weight", D, 1.0f, 0.05f);
+        add_mat_all(pl + "ffn_gate_inp.weight", pm + "gate.weight", TinyDims::n_expert, D);
+        add_vec_all(pl + "exp_probs_b.bias", pm + "router_biases", TinyDims::n_expert, 0.0f, 0.05f);
+        add_mat_all(pl + "ffn_latent_down.weight", pm + "routed_expert_down_proj.weight", TinyDims::latent, D);
+        add_mat_all(pl + "ffn_latent_up.weight", pm + "routed_expert_up_proj.weight", D, TinyDims::latent);
+        add_vec_all(pl + "ffn_routed_norm.weight", pm + "routed_expert_norm.weight", TinyDims::latent, 1.0f, 0.05f);
+        add_mat_all(pl + "ffn_up_shexp.weight", pm + "shared_experts.w1.weight", TinyDims::ff_exp, D);
+        add_mat_all(pl + "ffn_down_shexp.weight", pm + "shared_experts.w2.weight", D, TinyDims::ff_exp);
+
+        std::vector<char> up_ggml_all, dn_ggml_all;
+        for (int e = 0; e < TinyDims::n_expert; ++e) {
+            const auto w1 = rng.vec(size_t(TinyDims::ff_exp) * size_t(TinyDims::latent), 0.2f);
+            const auto w2 = rng.vec(size_t(TinyDims::latent) * size_t(TinyDims::ff_exp), 0.2f);
+            const auto q1 = quantize_mxfp4_both(w1, TinyDims::ff_exp, TinyDims::latent);
+            const auto q2 = quantize_mxfp4_both(w2, TinyDims::latent, TinyDims::ff_exp);
+            up_ggml_all.insert(up_ggml_all.end(), q1.ggml_bytes.begin(), q1.ggml_bytes.end());
+            dn_ggml_all.insert(dn_ggml_all.end(), q2.ggml_bytes.begin(), q2.ggml_bytes.end());
+
+            const std::string ep = pm + "experts." + std::to_string(e) + ".";
+            sf.add(ep + "w1.weight", "U8", {TinyDims::ff_exp, TinyDims::latent / 2},
+                   std::vector<char>(q1.hf_packed.begin(), q1.hf_packed.end()));
+            sf.add(ep + "w1.weight_scale", "U8", {TinyDims::ff_exp, TinyDims::latent / 32},
+                   std::vector<char>(q1.hf_scales.begin(), q1.hf_scales.end()));
+            sf.add(ep + "w2.weight", "U8", {TinyDims::latent, TinyDims::ff_exp / 2},
+                   std::vector<char>(q2.hf_packed.begin(), q2.hf_packed.end()));
+            sf.add(ep + "w2.weight_scale", "U8", {TinyDims::latent, TinyDims::ff_exp / 32},
+                   std::vector<char>(q2.hf_scales.begin(), q2.hf_scales.end()));
+        }
+        gl.add_tensor(pl + "ffn_up_exps.weight", GGML_MXFP4, {TinyDims::latent, TinyDims::ff_exp, TinyDims::n_expert}, up_ggml_all);
+        gl.add_tensor(pl + "ffn_down_exps.weight", GGML_MXFP4, {TinyDims::ff_exp, TinyDims::latent, TinyDims::n_expert}, dn_ggml_all);
+        gm.add_tensor(pm + "experts.w1.weight", GGML_MXFP4, {TinyDims::latent, TinyDims::ff_exp, TinyDims::n_expert}, up_ggml_all);
+        gm.add_tensor(pm + "experts.w2.weight", GGML_MXFP4, {TinyDims::ff_exp, TinyDims::latent, TinyDims::n_expert}, dn_ggml_all);
+    }
+
     const auto p_llama = root / "tiny_llama.gguf";
     const auto p_maya = root / "tiny_maya.gguf";
     gl.write(p_llama);
@@ -615,8 +677,15 @@ TripleFixtures build_triple_fixtures(const std::filesystem::path & root) {
             },
             "residual": {
                 "wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}
-            }
+            })";
+        if (with_mtp) {
+            pf << R"(,
+            "mtp": {"n_layers": 1, "depth": 3}
         })";
+        } else {
+            pf << R"(
+        })";
+        }
     }
     return {p_llama, p_maya, hf_dir};
 }
@@ -1189,7 +1258,7 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
         // 6. 2-GPU --split layer parity over real NCCL / TpComm when 2+ GPUs are present!
         int ndev = 0;
         if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
-            const int port = 51500 + int(os::process_id() % 8000) + (label == "maya-gguf" ? 1 : label == "native-hf" ? 2 : 0);
+            const int port = 25500 + int(os::process_id() % 3000) + (label == "maya-gguf" ? 1 : label == "native-hf" ? 2 : 0);
             auto open_split = [&](int rank) {
                 EngineOptions sopt;
                 sopt.split_layers = true;
@@ -1264,6 +1333,102 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
 }
 #endif
 
+#ifdef NEMOCHONK_TEST_CUDA
+void test_cuda_mtp_parity(const std::string & label, const std::filesystem::path & path,
+                          const std::vector<int32_t> & ids) {
+    const GgufFile g = gguf_open(path.string());
+    const NemoChonkConfig cfg = nemochonk_parse_config(g);
+    CHECK(cfg.has_mtp);
+    CHECK(cfg.mtp_depth == 3);
+    nemochonk_validate_schema(g, cfg);
+    const auto plan_no_mtp = nemochonk_plan_vram(g, cfg, 64, false);
+    const auto plan_mtp = nemochonk_plan_vram(g, cfg, 64, true);
+    CHECK(plan_mtp.non_expert_bytes > plan_no_mtp.non_expert_bytes);
+    CHECK(plan_mtp.routed_expert_bytes > plan_no_mtp.routed_expert_bytes);
+
+    std::vector<uint32_t> u_ids(ids.begin(), ids.end());
+    EngineOptions opt_base;
+    opt_base.fit = false;
+    opt_base.fit_target_mb = 64;
+    EngineOptions opt_mtp = opt_base;
+    opt_mtp.native_mtp = true;
+
+    std::vector<uint32_t> gen_ref;
+    {
+        Model m_ref(path.string(), "", 64, 1, opt_base);
+        m_ref.set_ignore_eos(true);
+        gen_ref = m_ref.generate_spec(u_ids, 10, -1, nullptr);
+        CHECK(gen_ref.size() == 10);
+    }
+
+    // 1-GPU --mtp greedy parity (default depth 2 and explicit depth 3)
+    {
+        Model m_mtp(path.string(), "", 64, 1, opt_mtp);
+        m_mtp.set_ignore_eos(true);
+        uint64_t st0[5] = {};
+        const auto gen_d0 = m_mtp.generate_spec(u_ids, 10, 0, st0);
+        CHECK(st0[1] > 0);  // MTP must draft tokens
+        CHECK(gen_d0 == gen_ref);
+
+        uint64_t st3[5] = {};
+        const auto gen_d3 = m_mtp.generate_spec(u_ids, 10, 3, st3);
+        CHECK(st3[1] > 0);
+        CHECK(gen_d3 == gen_ref);
+
+        // Sampled parity (GPU Gumbel + CPU sampler with penalties)
+        Model m_ref(path.string(), "", 64, 1, opt_base);
+        m_ref.set_ignore_eos(true);
+        for (auto [top_p, top_k] : {std::pair{1.0f, 0}, std::pair{0.95f, 16}}) {
+            m_ref.set_sampling(0.75f, top_p, top_k, 7777ull, 0.3f);
+            m_ref.set_penalties(1.15f, 0.25f);
+            const auto s_ref = m_ref.generate_spec(u_ids, 10, -1, nullptr);
+
+            m_mtp.set_sampling(0.75f, top_p, top_k, 7777ull, 0.3f);
+            m_mtp.set_penalties(1.15f, 0.25f);
+            uint64_t st_s[5] = {};
+            const auto s_mtp = m_mtp.generate_spec(u_ids, 10, 2, st_s);
+            CHECK(st_s[1] > 0);
+            CHECK(s_mtp == s_ref);
+        }
+    }
+
+    // 2-GPU --split layer --mtp parity over real NCCL
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
+        const int port = 26000 + int(os::process_id() % 3000) + (label == "maya-gguf" ? 1 : label == "native-hf" ? 2 : 0);
+        auto open_split = [&](int rank) {
+            EngineOptions sopt;
+            sopt.split_layers = true;
+            sopt.native_mtp = true;
+            sopt.tp_world = 2;
+            sopt.tp_rank = rank;
+            sopt.tp_peer = "127.0.0.1";
+            sopt.tp_port = port;
+            sopt.fit = false;
+            sopt.fit_target_mb = 64;
+            CHECK(cudaSetDevice(rank) == cudaSuccess);
+            return std::make_unique<Model>(path.string(), "", 64, 1, sopt);
+        };
+        auto peer = std::async(std::launch::async, [&] {
+            auto m1 = open_split(1);
+            m1->follow();
+        });
+        {
+            auto m0 = open_split(0);
+            m0->set_ignore_eos(true);
+            uint64_t st2[5] = {};
+            const auto gen_2gpu = m0->generate_spec(u_ids, 10, 2, st2);
+            CHECK(st2[1] > 0);
+            CHECK(gen_2gpu == gen_ref);
+            std::fprintf(stderr, "nemochonk-parity [%s] 1-GPU & 2-GPU --mtp: EXACT (drafted=%llu accepted=%llu)\n",
+                         label.c_str(), (unsigned long long)st2[1], (unsigned long long)st2[2]);
+        }
+        peer.get();
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+    }
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -1323,10 +1488,41 @@ int main() {
     std::fprintf(stderr, "nemochonk-ref: llama.cpp vs native-HF max_abs=%.7f\n", diff_hf);
     CHECK(diff_hf < 1e-5);
 
+    // 4. Native MTP config + schema + VRAM plan across all 3 formats (LlamaCpp, Maya, Native HF)
+    const auto fx_mtp = build_triple_fixtures(dir / "mtp", /*with_mtp=*/true);
+    for (const auto & p : {fx_mtp.gguf_llama, fx_mtp.gguf_maya, fx_mtp.hf_dir}) {
+        const GgufFile gm_mtp = gguf_open(p.string());
+        const NemoChonkConfig cm_mtp = nemochonk_parse_config(gm_mtp);
+        CHECK(cm_mtp.has_mtp);
+        CHECK(cm_mtp.mtp_depth == 3);
+        nemochonk_validate_schema(gm_mtp, cm_mtp);
+        const auto p0 = nemochonk_plan_vram(gm_mtp, cm_mtp, 64, false);
+        const auto p1 = nemochonk_plan_vram(gm_mtp, cm_mtp, 64, true);
+        CHECK(p1.non_expert_bytes > p0.non_expert_bytes);
+        CHECK(p1.routed_expert_bytes > p0.routed_expert_bytes);
+    }
+
 #ifdef NEMOCHONK_TEST_CUDA
+    // Non-MTP checkpoint must reject --mtp cleanly.
+    {
+        EngineOptions bad_mtp;
+        bad_mtp.fit = false;
+        bad_mtp.fit_target_mb = 64;
+        bad_mtp.native_mtp = true;
+        bool threw = false;
+        try {
+            Model m_bad(fx.gguf_llama.string(), "", 64, 1, bad_mtp);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
     test_cuda_parity_for("llama.cpp-gguf", fx.gguf_llama, ids, logits_seq);
     test_cuda_parity_for("maya-gguf", fx.gguf_maya, ids, logits_seq);
     test_cuda_parity_for("native-hf", fx.hf_dir, ids, logits_seq);
+    test_cuda_mtp_parity("llama.cpp-gguf", fx_mtp.gguf_llama, ids);
+    test_cuda_mtp_parity("maya-gguf", fx_mtp.gguf_maya, ids);
+    test_cuda_mtp_parity("native-hf", fx_mtp.hf_dir, ids);
 #endif
 
     std::filesystem::remove_all(dir);
