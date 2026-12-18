@@ -32,8 +32,9 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
+      # in the background: the delete takes 1-2 min and the image pull needs the space only gradually
       - name: Free disk space (CUDA images are large)
-        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        run: nohup sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL > /dev/null 2>&1 &
 
       - uses: actions/checkout@v4
 
@@ -49,6 +50,35 @@ jobs:
 
       - name: Stamp the engine commit (a git archive does this through export-subst; the image build has no .git)
         run: git rev-parse --short=7 HEAD > src/COMMIT
+
+      # ccache of the image's compile (Dockerfile cache mount /root/.cache/ccache), carried between runs by actions/cache
+      # and buildkit-cache-dance. Keys are unique per run (a cache key is never overwritten); a run restores the newest
+      # cache of its own branch, else main's. Pushes to main and pull requests save; a v* tag only restores (a tag's
+      # cache could never be read again), so a release recompiles just what changed since the last main build.
+      - name: ccache (restore and save)
+        if: github.ref_type != 'tag'
+        uses: actions/cache@v4
+        with:
+          path: ccache-docker
+          key: ccache-docker-${{ matrix.arch }}-cuda13.0.1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-docker-${{ matrix.arch }}-cuda13.0.1-${{ github.ref_name }}-
+            ccache-docker-${{ matrix.arch }}-cuda13.0.1-main-
+      - name: ccache (restore only, v* tag)
+        if: github.ref_type == 'tag'
+        uses: actions/cache/restore@v4
+        with:
+          path: ccache-docker
+          key: ccache-docker-${{ matrix.arch }}-cuda13.0.1-main-
+          restore-keys: |
+            ccache-docker-${{ matrix.arch }}-cuda13.0.1-main-
+      - name: Inject ccache into the image build
+        uses: reproducible-containers/buildkit-cache-dance@v3.4.0
+        with:
+          cache-map: |
+            { "ccache-docker": "/root/.cache/ccache" }
+          skip-extraction: ${{ github.ref_type == 'tag' }}
+
       - name: Build (and push per-arch image)
         uses: docker/build-push-action@v6
         with:
@@ -57,8 +87,12 @@ jobs:
           push: ${{ github.ref_type == 'tag' }}
           tags: ${{ env.IMAGE }}:ci-${{ github.sha }}-${{ matrix.arch }}
           build-args: BUILD_JOBS=4
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          # no type=gha layer cache: pulling the CUDA base layers back from it took 3+ min and exporting them 2 min, against
+          # about 1 min to pull the base image from Docker Hub and run apt; ccache carries the compile
+
+      - name: ccache size (as restored; the post step saves the grown one) and free disk
+        if: always()
+        run: du -sh ccache-docker 2>/dev/null || true; df -h /
 
   # Combines the two per-arch images into one multi-platform tag on both registries,
   # e.g. ghcr.io/turbo-tan/tqllm:1.2.0 and ytan2000/tqllm:1.2.0
