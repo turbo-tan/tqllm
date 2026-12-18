@@ -8,9 +8,13 @@
 #include "tp_comm.hpp"
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <functional>
+#include <mutex>
 #include <thread>
 #include <type_traits>
 
@@ -18,23 +22,83 @@ namespace tqllm {
 using namespace tqllm_cuda;
 
 namespace {
-void parallel_memcpy(void *dst, const void *src, size_t bytes) {
-    constexpr size_t kMinParallelBytes = size_t(8) << 20;
-    if (bytes < kMinParallelBytes) {
-        std::memcpy(dst, src, bytes);
-        return;
+// Persistent single-worker runner so host staging memcpy + stream DMA overlap the compute stream
+// without per-stripe std::thread spawn overhead.
+class SuperPipeWorker {
+public:
+    explicit SuperPipeWorker(int dev_id) : th_([this, dev_id] { run(dev_id); }) {}
+    SuperPipeWorker(const SuperPipeWorker &) = delete;
+    SuperPipeWorker &operator=(const SuperPipeWorker &) = delete;
+    ~SuperPipeWorker() {
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [this] { return !busy_; });
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (th_.joinable()) th_.join();
     }
-    auto *d = static_cast<uint8_t *>(dst);
-    const auto *s = static_cast<const uint8_t *>(src);
-    const size_t q = (bytes / 4u) & ~size_t(63u);
-    std::thread t0([=] { std::memcpy(d, s, q); });
-    std::thread t1([=] { std::memcpy(d + q, s + q, q); });
-    std::thread t2([=] { std::memcpy(d + 2u * q, s + 2u * q, q); });
-    std::memcpy(d + 3u * q, s + 3u * q, bytes - 3u * q);
-    t0.join();
-    t1.join();
-    t2.join();
-}
+
+    template <class Fn>
+    void start(Fn &&fn) {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this] { return !busy_; });
+        if (err_) {
+            std::exception_ptr ep = err_;
+            err_ = nullptr;
+            std::rethrow_exception(ep);
+        }
+        job_ = std::forward<Fn>(fn);
+        busy_ = true;
+        lk.unlock();
+        cv_.notify_all();
+    }
+
+    void wait() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this] { return !busy_; });
+        if (err_) {
+            std::exception_ptr ep = err_;
+            err_ = nullptr;
+            std::rethrow_exception(ep);
+        }
+    }
+
+private:
+    void run(int dev_id) {
+        (void)cudaSetDevice(dev_id);
+        for (;;) {
+            std::function<void()> fn;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return busy_ || stop_; });
+                if (!busy_ && stop_) break;
+                fn = std::move(job_);
+            }
+            std::exception_ptr ep;
+            try {
+                if (fn) fn();
+            } catch (...) {
+                ep = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                job_ = nullptr;
+                err_ = ep;
+                busy_ = false;
+            }
+            cv_.notify_all();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::function<void()> job_;
+    std::exception_ptr err_;
+    bool busy_ = false;
+    bool stop_ = false;
+    std::thread th_;
+};
 }  // namespace
 
 int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds41PrefillBorrow &borrow,
@@ -171,43 +235,61 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
         if (alloc_ok && use_h_bf16) {
             const size_t dev_mark = sp->dev_owned.size();
             const size_t pipe_elems = size_t(win_cap) * hc * H;
-            const int stripe_toks = std::min(win_cap, 1024);
+            const int stripe_toks = std::min(win_cap, 512);
             const size_t slot_b = align256(size_t(stripe_toks) * hc * H * sizeof(__nv_bfloat16));
-            cudaStream_t ps = nullptr;
-            cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr, ev3 = nullptr, ev4 = nullptr;
-            void *p0 = nullptr, *p1 = nullptr;
+            cudaStream_t hs = nullptr, ds = nullptr;
+            cudaEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr;
+            cudaEvent_t he0 = nullptr, he1 = nullptr, de0 = nullptr, de1 = nullptr;
+            void *hp0 = nullptr, *hp1 = nullptr, *dp0 = nullptr, *dp1 = nullptr;
             if (fit_pipe_dev && try_dev(sp->dev_h_in, pipe_elems) && try_dev(sp->dev_h_out, pipe_elems) &&
-                cudaStreamCreateWithFlags(&ps, cudaStreamNonBlocking) == cudaSuccess &&
+                cudaStreamCreateWithFlags(&hs, cudaStreamNonBlocking) == cudaSuccess &&
+                cudaStreamCreateWithFlags(&ds, cudaStreamNonBlocking) == cudaSuccess &&
                 cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming) == cudaSuccess &&
                 cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming) == cudaSuccess &&
                 cudaEventCreateWithFlags(&ev2, cudaEventDisableTiming) == cudaSuccess &&
-                cudaEventCreateWithFlags(&ev3, cudaEventDisableTiming) == cudaSuccess &&
-                cudaEventCreateWithFlags(&ev4, cudaEventDisableTiming) == cudaSuccess &&
-                cudaMallocHost(&p0, slot_b) == cudaSuccess &&
-                cudaMallocHost(&p1, slot_b) == cudaSuccess) {
+                cudaEventCreateWithFlags(&he0, cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&he1, cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&de0, cudaEventDisableTiming) == cudaSuccess &&
+                cudaEventCreateWithFlags(&de1, cudaEventDisableTiming) == cudaSuccess &&
+                cudaMallocHost(&hp0, slot_b) == cudaSuccess &&
+                cudaMallocHost(&hp1, slot_b) == cudaSuccess &&
+                cudaMallocHost(&dp0, slot_b) == cudaSuccess &&
+                cudaMallocHost(&dp1, slot_b) == cudaSuccess) {
                 sp->h_bf16 = true;
                 sp->pipe_ready = true;
                 sp->pipe_stripe_toks = stripe_toks;
                 sp->pipe_slot_bytes = slot_b;
-                sp->pipe_stream.reset(ps);
+                sp->h2d_stream.reset(hs);
+                sp->d2h_stream.reset(ds);
                 sp->pipe_ev_in_done.reset(ev0);
                 sp->pipe_ev_in_free.reset(ev1);
                 sp->pipe_ev_out_ready.reset(ev2);
-                sp->pipe_ev_s[0].reset(ev3);
-                sp->pipe_ev_s[1].reset(ev4);
-                sp->pipe_pin_slab[0].reset(p0);
-                sp->pipe_pin_slab[1].reset(p1);
-                sp->pipe_pin[0] = static_cast<uint8_t *>(p0);
-                sp->pipe_pin[1] = static_cast<uint8_t *>(p1);
+                sp->h2d_ev_s[0].reset(he0);
+                sp->h2d_ev_s[1].reset(he1);
+                sp->d2h_ev_s[0].reset(de0);
+                sp->d2h_ev_s[1].reset(de1);
+                sp->h2d_pin_slab[0].reset(hp0);
+                sp->h2d_pin_slab[1].reset(hp1);
+                sp->d2h_pin_slab[0].reset(dp0);
+                sp->d2h_pin_slab[1].reset(dp1);
+                sp->h2d_pin[0] = static_cast<uint8_t *>(hp0);
+                sp->h2d_pin[1] = static_cast<uint8_t *>(hp1);
+                sp->d2h_pin[0] = static_cast<uint8_t *>(dp0);
+                sp->d2h_pin[1] = static_cast<uint8_t *>(dp1);
             } else {
-                if (p0) (void)cudaFreeHost(p0);
-                if (p1) (void)cudaFreeHost(p1);
+                if (hp0) (void)cudaFreeHost(hp0);
+                if (hp1) (void)cudaFreeHost(hp1);
+                if (dp0) (void)cudaFreeHost(dp0);
+                if (dp1) (void)cudaFreeHost(dp1);
                 if (ev0) (void)cudaEventDestroy(ev0);
                 if (ev1) (void)cudaEventDestroy(ev1);
                 if (ev2) (void)cudaEventDestroy(ev2);
-                if (ev3) (void)cudaEventDestroy(ev3);
-                if (ev4) (void)cudaEventDestroy(ev4);
-                if (ps) (void)cudaStreamDestroy(ps);
+                if (he0) (void)cudaEventDestroy(he0);
+                if (he1) (void)cudaEventDestroy(he1);
+                if (de0) (void)cudaEventDestroy(de0);
+                if (de1) (void)cudaEventDestroy(de1);
+                if (hs) (void)cudaStreamDestroy(hs);
+                if (ds) (void)cudaStreamDestroy(ds);
                 (void)cudaGetLastError();
                 sp->dev_owned.resize(dev_mark);
                 sp->dev_h_in = nullptr;
@@ -353,12 +435,18 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         const size_t comb_stride = size_t(hc) * size_t(hc);
         const size_t cand_row_bytes = sp.cand_stride > 0 ? size_t(sp.cand_stride) : 0;
 
-        bool slot_used[2] = {false, false};
-        int slot_cur = 0;
+        bool h2d_slot_used[2] = {false, false};
+        int h2d_slot_cur = 0;
+        bool d2h_slot_used[2] = {false, false};
+        int d2h_slot_cur = 0;
         bool tk_used[2] = {false, false};
         int tk_cur = 0;
         bool in_free_pending = false;
-        int prev_d2h_wi = -1;
+        int d2h_active_wi = -1;
+        bool h2d_pending = false;
+        int dev_id = 0;
+        ds41_check(cudaGetDevice(&dev_id), "querying CUDA device");
+        SuperPipeWorker h2d_worker(dev_id), d2h_worker(dev_id);
 
         auto upload_topk_ids = [&](const int *src, int nw, const char *what) {
             const size_t total_elems = size_t(nw) * size_t(cfg.indexer_top_k);
@@ -380,12 +468,11 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             }
         };
 
-        auto stage_h_h2d = [&](int wi_idx) {
-            cudaStream_t ps = sp.pipe_stream.get();
-            if (in_free_pending) {
-                ds41_check(cudaStreamWaitEvent(ps, sp.pipe_ev_in_free.get(), 0),
+        auto run_h2d_job = [&](int wi_idx, bool wait_in_free) {
+            cudaStream_t hs = sp.h2d_stream.get();
+            if (wait_in_free) {
+                ds41_check(cudaStreamWaitEvent(hs, sp.pipe_ev_in_free.get(), 0),
                            "ordering super-window H2D after device staging read");
-                in_free_pending = false;
             }
             const int wo = subs[size_t(wi_idx)].first;
             const int n_tok = subs[size_t(wi_idx)].second;
@@ -393,24 +480,24 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             for (int st = 0; st < n_tok; st += st_toks) {
                 const int ns = std::min(st_toks, n_tok - st);
                 const size_t sb = size_t(ns) * h_stride * sizeof(__nv_bfloat16);
-                const int sidx = slot_cur & 1;
-                if (slot_used[sidx])
-                    ds41_check(cudaEventSynchronize(sp.pipe_ev_s[sidx].get()),
-                               "waiting for pinned staging slot (H2D)");
-                parallel_memcpy(sp.pipe_pin[sidx], sp.h_bf16_host + (size_t(wo) + size_t(st)) * h_stride, sb);
-                ds41_check(cudaMemcpyAsync(sp.dev_h_in + size_t(st) * h_stride, sp.pipe_pin[sidx], sb,
-                                           cudaMemcpyHostToDevice, ps),
+                const int sidx = h2d_slot_cur & 1;
+                if (h2d_slot_used[sidx])
+                    ds41_check(cudaEventSynchronize(sp.h2d_ev_s[sidx].get()),
+                               "waiting for pinned H2D staging slot");
+                std::memcpy(sp.h2d_pin[sidx], sp.h_bf16_host + (size_t(wo) + size_t(st)) * h_stride, sb);
+                ds41_check(cudaMemcpyAsync(sp.dev_h_in + size_t(st) * h_stride, sp.h2d_pin[sidx], sb,
+                                           cudaMemcpyHostToDevice, hs),
                            "uploading BF16 super-window hidden state stripe");
-                ds41_check(cudaEventRecord(sp.pipe_ev_s[sidx].get(), ps), "recording H2D stripe event");
-                slot_used[sidx] = true;
-                ++slot_cur;
+                ds41_check(cudaEventRecord(sp.h2d_ev_s[sidx].get(), hs), "recording H2D stripe event");
+                h2d_slot_used[sidx] = true;
+                ++h2d_slot_cur;
             }
-            ds41_check(cudaEventRecord(sp.pipe_ev_in_done.get(), ps), "recording super-window BF16 H2D completion");
+            ds41_check(cudaEventRecord(sp.pipe_ev_in_done.get(), hs), "recording super-window BF16 H2D completion");
         };
 
-        auto drain_h_d2h = [&](int wi_idx) {
-            cudaStream_t ps = sp.pipe_stream.get();
-            ds41_check(cudaStreamWaitEvent(ps, sp.pipe_ev_out_ready.get(), 0),
+        auto run_d2h_job = [&](int wi_idx) {
+            cudaStream_t ds = sp.d2h_stream.get();
+            ds41_check(cudaStreamWaitEvent(ds, sp.pipe_ev_out_ready.get(), 0),
                        "ordering super-window D2H after BF16 convert");
             const int wo = subs[size_t(wi_idx)].first;
             const int n_tok = subs[size_t(wi_idx)].second;
@@ -421,34 +508,50 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             for (int st = 0; st < n_tok; st += st_toks) {
                 const int ns = std::min(st_toks, n_tok - st);
                 const size_t sb = size_t(ns) * h_stride * sizeof(__nv_bfloat16);
-                const int sidx = slot_cur & 1;
-                if (slot_used[sidx])
-                    ds41_check(cudaEventSynchronize(sp.pipe_ev_s[sidx].get()),
-                               "waiting for pinned staging slot (D2H)");
-                ds41_check(cudaMemcpyAsync(sp.pipe_pin[sidx], sp.dev_h_out + size_t(st) * h_stride, sb,
-                                           cudaMemcpyDeviceToHost, ps),
+                const int sidx = d2h_slot_cur & 1;
+                if (d2h_slot_used[sidx])
+                    ds41_check(cudaEventSynchronize(sp.d2h_ev_s[sidx].get()),
+                               "waiting for pinned D2H staging slot");
+                ds41_check(cudaMemcpyAsync(sp.d2h_pin[sidx], sp.dev_h_out + size_t(st) * h_stride, sb,
+                                           cudaMemcpyDeviceToHost, ds),
                            "downloading BF16 super-window hidden state stripe");
-                ds41_check(cudaEventRecord(sp.pipe_ev_s[sidx].get(), ps), "recording D2H stripe event");
-                slot_used[sidx] = true;
-                ++slot_cur;
+                ds41_check(cudaEventRecord(sp.d2h_ev_s[sidx].get(), ds), "recording D2H stripe event");
+                d2h_slot_used[sidx] = true;
+                ++d2h_slot_cur;
                 if (pending_st >= 0) {
-                    ds41_check(cudaEventSynchronize(sp.pipe_ev_s[pending_slot].get()),
+                    ds41_check(cudaEventSynchronize(sp.d2h_ev_s[pending_slot].get()),
                                "draining D2H stripe to pinned buffer");
-                    slot_used[pending_slot] = false;
-                    parallel_memcpy(sp.h_bf16_host + (size_t(wo) + size_t(pending_st)) * h_stride,
-                                    sp.pipe_pin[pending_slot], size_t(pending_ns) * h_stride * sizeof(__nv_bfloat16));
+                    d2h_slot_used[pending_slot] = false;
+                    std::memcpy(sp.h_bf16_host + (size_t(wo) + size_t(pending_st)) * h_stride,
+                                sp.d2h_pin[pending_slot], size_t(pending_ns) * h_stride * sizeof(__nv_bfloat16));
                 }
                 pending_st = st;
                 pending_ns = ns;
                 pending_slot = sidx;
             }
             if (pending_st >= 0) {
-                ds41_check(cudaEventSynchronize(sp.pipe_ev_s[pending_slot].get()),
+                ds41_check(cudaEventSynchronize(sp.d2h_ev_s[pending_slot].get()),
                            "draining final D2H stripe to pinned buffer");
-                slot_used[pending_slot] = false;
-                parallel_memcpy(sp.h_bf16_host + (size_t(wo) + size_t(pending_st)) * h_stride,
-                                sp.pipe_pin[pending_slot], size_t(pending_ns) * h_stride * sizeof(__nv_bfloat16));
+                d2h_slot_used[pending_slot] = false;
+                std::memcpy(sp.h_bf16_host + (size_t(wo) + size_t(pending_st)) * h_stride,
+                            sp.d2h_pin[pending_slot], size_t(pending_ns) * h_stride * sizeof(__nv_bfloat16));
             }
+        };
+
+        auto kick_h2d = [&](int wi_idx) {
+            if (d2h_active_wi == wi_idx) {
+                d2h_worker.wait();
+                d2h_active_wi = -1;
+            }
+            const bool wait_free = in_free_pending;
+            in_free_pending = false;
+            h2d_worker.start([&, wi_idx, wait_free] { run_h2d_job(wi_idx, wait_free); });
+            h2d_pending = true;
+        };
+
+        auto kick_d2h = [&](int wi_idx) {
+            d2h_active_wi = wi_idx;
+            d2h_worker.start([&, wi_idx] { run_d2h_job(wi_idx); });
         };
 
         for (int l = lo; l < hi; ++l) {
@@ -458,7 +561,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             const bool layer_banked = !w.float_experts[0].p;
             const bool need_full_h_d2h = (l + 1 < hi) || (hi < cfg.n_layer);
 
-            if (sp.pipe_ready && l > lo) stage_h_h2d(0);
+            if (sp.pipe_ready && l > lo && !h2d_pending) kick_h2d(0);
 
             for (int wi = 0; wi < M; ++wi) {
                 gate.check();
@@ -510,12 +613,17 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                     }
                 } else {
                     if (sp.pipe_ready) {
+                        if (h2d_pending) {
+                            h2d_worker.wait();
+                            h2d_pending = false;
+                        }
                         ds41_check(cudaStreamWaitEvent(s(), sp.pipe_ev_in_done.get(), 0),
                                    "waiting for pipelined BF16 super-window H2D");
                         ds41_bf16_to_f32(sp.dev_h_in, pf.h, size_t(nw) * h_stride, s());
                         ds41_check(cudaEventRecord(sp.pipe_ev_in_free.get(), s()),
                                    "recording super-window BF16 H2D device buffer free");
                         in_free_pending = true;
+                        if (wi + 1 < M) kick_h2d(wi + 1);
                     } else {
                         ds41_check(cudaMemcpyAsync(pf.h, sp.h_host + size_t(woff) * h_stride,
                                                    size_t(nw) * h_stride * sizeof(float), cudaMemcpyHostToDevice, s()),
@@ -629,19 +737,17 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
 
                 if (!layer_banked) {
                     run_prefill_float_moe_sublayer(*this, w, l, sub_wpos, nw, pf);
-                    if (sp.pipe_ready) {
-                        if (prev_d2h_wi >= 0) {
-                            drain_h_d2h(prev_d2h_wi);
-                            prev_d2h_wi = -1;
-                        }
-                        if (l > lo && wi + 1 < M) stage_h_h2d(wi + 1);
-                    }
                     if (need_full_h_d2h) {
                         if (sp.pipe_ready) {
+                            if (d2h_active_wi >= 0) {
+                                d2h_worker.wait();
+                                d2h_active_wi = -1;
+                            }
                             ds41_f32_to_bf16(pf.h, sp.dev_h_out, size_t(nw) * h_stride, s());
                             ds41_check(cudaEventRecord(sp.pipe_ev_out_ready.get(), s()),
                                        "recording dense super-window BF16 D2H ready");
-                            prev_d2h_wi = wi;
+                            kick_d2h(wi);
+                            if (wi + 1 == M && l + 1 < hi) kick_h2d(0);
                         } else {
                             ds41_check(cudaMemcpyAsync(sp.h_host + size_t(woff) * h_stride, pf.h,
                                                        size_t(nw) * h_stride * sizeof(float), cudaMemcpyDeviceToHost, s()),
@@ -652,6 +758,10 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                    "saving super-window pre scales");
                     } else if (do_sample && wi + 1 == M) {
                         if (sp.h_bf16) {
+                            if (sp.pipe_ready && d2h_active_wi >= 0) {
+                                d2h_worker.wait();
+                                d2h_active_wi = -1;
+                            }
                             ds41_f32_to_bf16(pf.h + size_t(nw - 1) * h_stride, sp.dev_h_out, h_stride, s());
                             ds41_check(cudaMemcpyAsync(sp.h_bf16_host + size_t(total - 1) * h_stride, sp.dev_h_out,
                                                        h_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, s()),
@@ -698,19 +808,17 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                                    size_t(nw) * size_t(H) * sizeof(float), s()),
                                    "clearing super-window MoE accumulator");
                     }
-                    if (sp.pipe_ready) {
-                        if (prev_d2h_wi >= 0) {
-                            drain_h_d2h(prev_d2h_wi);
-                            prev_d2h_wi = -1;
-                        }
-                        if (l > lo && wi + 1 < M) stage_h_h2d(wi + 1);
-                    }
                     if (need_full_h_d2h) {
                         if (sp.pipe_ready) {
+                            if (d2h_active_wi >= 0) {
+                                d2h_worker.wait();
+                                d2h_active_wi = -1;
+                            }
                             ds41_f32_to_bf16(pf.h, sp.dev_h_out, size_t(nw) * h_stride, s());
                             ds41_check(cudaEventRecord(sp.pipe_ev_out_ready.get(), s()),
                                        "recording banked super-window BF16 D2H ready");
-                            prev_d2h_wi = wi;
+                            kick_d2h(wi);
+                            if (wi + 1 == M && l + 1 < hi) kick_h2d(0);
                         } else {
                             ds41_check(cudaMemcpyAsync(sp.h_host + size_t(woff) * h_stride, pf.h,
                                                        size_t(nw) * h_stride * sizeof(float), cudaMemcpyDeviceToHost, s()),
@@ -728,6 +836,10 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                    "saving super-window mHC comb");
                     } else if (do_sample && wi + 1 == M) {
                         if (sp.h_bf16) {
+                            if (sp.pipe_ready && d2h_active_wi >= 0) {
+                                d2h_worker.wait();
+                                d2h_active_wi = -1;
+                            }
                             ds41_f32_to_bf16(pf.h + size_t(nw - 1) * h_stride, sp.dev_h_out, h_stride, s());
                             ds41_check(cudaMemcpyAsync(sp.h_bf16_host + size_t(total - 1) * h_stride, sp.dev_h_out,
                                                        h_stride * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, s()),
@@ -755,13 +867,6 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 }
             }
 
-            if (sp.pipe_ready && prev_d2h_wi >= 0) {
-                Ds41Prof::Clock::time_point t_tail = prof.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
-                drain_h_d2h(prev_d2h_wi);
-                prev_d2h_wi = -1;
-                if (prof.on) sub_prof.super_d2h_ms += Ds41Prof::ms_between(t_tail, Ds41Prof::Clock::now());
-            }
-
             if (layer_banked) {
                 Ds41Prof::Clock::time_point t_moe = prof.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
                 bool unused_xh_pending = false;
@@ -780,6 +885,15 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                     uint32_t(wpos) + uint32_t(uint64_t(total) * uint64_t(l - lo + 1) / uint64_t(cfg.n_layer));
                 prefill_completed(s(), layer_done, full_total, cached);
             }
+        }
+
+        if (d2h_active_wi >= 0) {
+            d2h_worker.wait();
+            d2h_active_wi = -1;
+        }
+        if (h2d_pending) {
+            h2d_worker.wait();
+            h2d_pending = false;
         }
 
         gate.commit();
@@ -906,7 +1020,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                          sub_prof.shared_exp_ms, sub_prof.super_d2h_ms, sub_prof.routed_moe_ms);
         }
     } catch (const PrefillCancelled &) {
-        if (sp.pipe_stream) (void)cudaStreamSynchronize(sp.pipe_stream.get());
+        if (sp.h2d_stream) (void)cudaStreamSynchronize(sp.h2d_stream.get());
+        if (sp.d2h_stream) (void)cudaStreamSynchronize(sp.d2h_stream.get());
         finish_prefill_cancel(gate.broadcast);
         throw;
     } catch (...) {
@@ -914,7 +1029,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         first_logits_ready = false;
         clear_session_state();
         if (tp) tp->shutdown();
-        if (sp.pipe_stream) (void)cudaStreamSynchronize(sp.pipe_stream.get());
+        if (sp.h2d_stream) (void)cudaStreamSynchronize(sp.h2d_stream.get());
+        if (sp.d2h_stream) (void)cudaStreamSynchronize(sp.d2h_stream.get());
         const bool drained = drain_streams();
         if (pf_work) pf_work->cpu_out_pending = false;
         super_pf_work.reset();

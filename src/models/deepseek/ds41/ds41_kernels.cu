@@ -606,28 +606,58 @@ __global__ void k_scatter_rows_f16x8_to_bf16x8(const uint4 * src, const int * ro
     dst[size_t(dst_r) * width8 + c] = *reinterpret_cast<const uint4 *>(b);
 }
 
-__global__ void k_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_ids, const float * weights,
-                                              float * dst, int rows, int width, int top_k) {
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= size_t(rows) * width) return;
-    const int r = int(idx / size_t(width));
-    const int a = asg_ids[r];
-    if (a < 0) return;
-    const int tok = a / top_k;
-    const int c = int(idx % size_t(width));
-    atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __bfloat162float(src[idx]));
+__global__ void k_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * __restrict__ src,
+                                              const int * __restrict__ asg_ids,
+                                              const float * __restrict__ weights,
+                                              float * __restrict__ dst, int rows, int width, int top_k) {
+    const int c = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+        const int a = asg_ids[r];
+        if (a < 0) continue;
+        const int tok = a / top_k;
+        atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __bfloat162float(src[size_t(r) * width + c]));
+    }
 }
 
-__global__ void k_weighted_scatter_add_f16_f32(const __half * src, const int * asg_ids, const float * weights,
-                                             float * dst, int rows, int width, int top_k) {
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (idx >= size_t(rows) * width) return;
-    const int r = int(idx / size_t(width));
-    const int a = asg_ids[r];
-    if (a < 0) return;
-    const int tok = a / top_k;
-    const int c = int(idx % size_t(width));
-    atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __half2float(src[idx]));
+__global__ void k_weighted_scatter_add_f16_f32(const __half * __restrict__ src,
+                                             const int * __restrict__ asg_ids,
+                                             const float * __restrict__ weights,
+                                             float * __restrict__ dst, int rows, int width, int top_k) {
+    const int c = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+        const int a = asg_ids[r];
+        if (a < 0) continue;
+        const int tok = a / top_k;
+        atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __half2float(src[size_t(r) * width + c]));
+    }
+}
+
+__global__ void k_weighted_scatter_add_f16_f32_unique_f4(const uint2 * __restrict__ src4,
+                                                         const int * __restrict__ asg_ids,
+                                                         const float * __restrict__ weights,
+                                                         float4 * __restrict__ dst4,
+                                                         int rows, int width4, int top_k) {
+    const int c4 = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c4 >= width4) return;
+    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+        const int a = asg_ids[r];
+        if (a < 0) continue;
+        const int tok = a / top_k;
+        const float w = weights[a];
+        const uint2 u = src4[size_t(r) * width4 + c4];
+        const __half2 * h = reinterpret_cast<const __half2 *>(&u);
+        const float2 f0 = __half22float2(h[0]);
+        const float2 f1 = __half22float2(h[1]);
+        const size_t di = size_t(tok) * width4 + c4;
+        float4 cur = dst4[di];
+        cur.x += w * f0.x;
+        cur.y += w * f0.y;
+        cur.z += w * f1.x;
+        cur.w += w * f1.y;
+        dst4[di] = cur;
+    }
 }
 
 __global__ void k_f32_to_bf16_vec4(const float4 * __restrict__ src, uint2 * __restrict__ dst, size_t n4) {
@@ -889,17 +919,29 @@ void ds41_scatter_rows_f16_to_bf16(const __half * src, const int * row_ids, __nv
 void ds41_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_ids, const float * weights,
                                         float * dst, int rows, int width, int top_k, cudaStream_t s) {
     if (rows <= 0 || width <= 0 || top_k <= 0) return;
-    const size_t n = size_t(rows) * width;
-    k_weighted_scatter_add_bf16_f32<<<unsigned((n + 255) / 256), 256, 0, s>>>(
-        src, asg_ids, weights, dst, rows, width, top_k);
+    const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min(rows, 65535)));
+    k_weighted_scatter_add_bf16_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
 }
 
 void ds41_weighted_scatter_add_f16_f32(const __half * src, const int * asg_ids, const float * weights,
                                        float * dst, int rows, int width, int top_k, cudaStream_t s) {
     if (rows <= 0 || width <= 0 || top_k <= 0) return;
-    const size_t n = size_t(rows) * width;
-    k_weighted_scatter_add_f16_f32<<<unsigned((n + 255) / 256), 256, 0, s>>>(
-        src, asg_ids, weights, dst, rows, width, top_k);
+    const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min(rows, 65535)));
+    k_weighted_scatter_add_f16_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
+}
+
+void ds41_weighted_scatter_add_f16_f32_unique(const __half * src, const int * asg_ids, const float * weights,
+                                              float * dst, int rows, int width, int top_k, cudaStream_t s) {
+    if (rows <= 0 || width <= 0 || top_k <= 0) return;
+    if ((width & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & 7u) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+        const int w4 = width >> 2;
+        const dim3 grid(unsigned((w4 + 255) / 256), unsigned(std::min(rows, 65535)));
+        k_weighted_scatter_add_f16_f32_unique_f4<<<grid, 256, 0, s>>>(
+            reinterpret_cast<const uint2 *>(src), asg_ids, weights, reinterpret_cast<float4 *>(dst), rows, w4, top_k);
+        return;
+    }
+    ds41_weighted_scatter_add_f16_f32(src, asg_ids, weights, dst, rows, width, top_k, s);
 }
 
 void ds41_f32_to_bf16(const float * src, __nv_bfloat16 * dst, size_t n, cudaStream_t s) {

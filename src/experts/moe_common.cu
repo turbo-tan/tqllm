@@ -215,6 +215,30 @@ __global__ void swiglu_clamp_f16_k(const __half * g, const __half * u, __half * 
     out[i] = __float2half((gate / (1.0f + expf(-gate))) * up);
 }
 
+__global__ void swiglu_clamp_f16_vec4_k(const uint2 * __restrict__ g4, const uint2 * __restrict__ u4,
+                                        uint2 * __restrict__ out4, int n4, float limit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const uint2 gv = g4[i], uv = u4[i];
+    const __half2 * gh = reinterpret_cast<const __half2 *>(&gv);
+    const __half2 * uh = reinterpret_cast<const __half2 *>(&uv);
+    __half2 oh[2];
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        float2 gf = __half22float2(gh[k]);
+        float2 uf = __half22float2(uh[k]);
+        if (limit > 1e-6f) {
+            gf.x = fminf(gf.x, limit);
+            gf.y = fminf(gf.y, limit);
+            uf.x = fminf(fmaxf(uf.x, -limit), limit);
+            uf.y = fminf(fmaxf(uf.y, -limit), limit);
+        }
+        oh[k] = __floats2half2_rn((gf.x / (1.0f + expf(-gf.x))) * uf.x,
+                                   (gf.y / (1.0f + expf(-gf.y))) * uf.y);
+    }
+    out4[i] = *reinterpret_cast<const uint2 *>(oh);
+}
+
 template<class T>
 __global__ void moe_sum_k(const T * y, const float * w, const float * shared, float * out, int k, int hidden) {
     const int j = blockIdx.y * blockDim.x + threadIdx.x, t = blockIdx.x;
@@ -352,6 +376,14 @@ void swiglu_clamp_bf16(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half 
 void swiglu_clamp_f16(const __half * g, const __half * u, __half * out,
                       int n, float limit, cudaStream_t s) {
     if (n <= 0) return;
+    if ((n & 3) == 0 && (reinterpret_cast<uintptr_t>(g) & 7u) == 0 &&
+        (reinterpret_cast<uintptr_t>(u) & 7u) == 0 && (reinterpret_cast<uintptr_t>(out) & 7u) == 0) {
+        const int n4 = n >> 2;
+        swiglu_clamp_f16_vec4_k<<<blocks(n4, 256), 256, 0, s>>>(
+            reinterpret_cast<const uint2 *>(g), reinterpret_cast<const uint2 *>(u),
+            reinterpret_cast<uint2 *>(out), n4, limit);
+        return;
+    }
     swiglu_clamp_f16_k<<<blocks(n, 256), 256, 0, s>>>(g, u, out, n, limit);
 }
 void moe_sum(const __nv_bfloat16 * y, const float * w, const float * shared, float * out, int k, int hidden,
