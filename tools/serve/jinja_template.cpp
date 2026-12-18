@@ -186,5 +186,3 @@ chat_parts_renderer(std::shared_ptr<const JinjaTemplate> tpl, std::string bos_to
 }
 
 }  // namespace tqserve
-
-[[maybe_unused]] static const int tq_ci_probe_cpp = 1;  // CI timing probe, reverted

@@ -94,7 +94,7 @@ jobs:
           dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel9/${{ matrix.repo }}/cuda-rhel9.repo
           # only what tqserve builds and links against (the full cuda-toolkit adds Nsight, samples, ...: minutes of install)
           dnf install -y -q cuda-nvcc-13-0 cuda-cccl-13-0 cuda-cudart-devel-13-0 cuda-driver-devel-13-0 \
-            libcublas-devel-13-0 libcusolver-devel-13-0 libcusparse-devel-13-0 libnvjitlink-devel-13-0 && dnf clean all
+            libcublas-devel-13-0 libcusolver-devel-13-0 libcusparse-devel-13-0 libnvjitlink-devel-13-0 cuda-profiler-api-13-0 && dnf clean all
       # ccache (static build, the same version on both arches): keys unique per run, restore the newest of this branch,
       # else main's; a v* tag only restores (its cache could never be read again)
       - name: ccache binary
