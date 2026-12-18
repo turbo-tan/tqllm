@@ -1283,12 +1283,13 @@ inline size_t ds41_super_prefill_dev_bytes(const Ds41SuperPrefillShape &s, int t
     return bytes;
 }
 
-inline size_t ds41_super_prefill_host_bytes(const Ds41SuperPrefillShape &s, int tokens) {
+inline size_t ds41_super_prefill_host_bytes(const Ds41SuperPrefillShape &s, int tokens, bool h_bf16 = false) {
     if (tokens <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return 0;
     auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
     const size_t t = size_t(tokens), H = size_t(s.hidden), hc = size_t(s.hc_mult);
     const size_t K = size_t(std::max(0, s.top_k));
-    size_t bytes = align256(t * hc * H * sizeof(float)) +       // h_host
+    const size_t h_elem = h_bf16 ? 2u : sizeof(float);
+    size_t bytes = align256(t * hc * H * h_elem) +             // h_host (BF16 or FP32)
                    align256(t * hc * sizeof(float)) +           // pre_host
                    align256(t * hc * sizeof(float)) +           // post_host
                    align256(t * hc * hc * sizeof(float)) +      // comb_host
@@ -1311,13 +1312,14 @@ inline Ds41SuperPrefillPlan ds41_choose_super_prefill_plan(const Ds41SuperPrefil
                                                            int total, int win_cap,
                                                            size_t avail_extra_vram,
                                                            size_t avail_extra_host,
-                                                           bool exact) {
+                                                           bool exact,
+                                                           bool h_bf16 = false) {
     if (win_cap <= 0 || total <= win_cap) return {std::max(0, win_cap), false, 0, 0};
     const int max_mult = (total + win_cap - 1) / win_cap;
     for (int mult = max_mult; mult >= 2; --mult) {
         const int s_try = int(std::min<int64_t>(total, int64_t(mult) * int64_t(win_cap)));
         if (s_try <= win_cap) break;
-        const size_t host_b = ds41_super_prefill_host_bytes(s, s_try);
+        const size_t host_b = ds41_super_prefill_host_bytes(s, s_try, h_bf16);
         if (host_b > avail_extra_host) continue;
         const size_t dev_exact = ds41_super_prefill_dev_bytes(s, s_try, true);
         if (dev_exact <= avail_extra_vram && avail_extra_vram - dev_exact >= kDs41AllocSlack) {

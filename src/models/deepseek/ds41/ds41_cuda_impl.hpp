@@ -88,7 +88,9 @@ struct Ds41PrefillWork {
     cudaStream_t stream = nullptr, miss_stream = nullptr;
     int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0, cand_stride = 0;
     size_t cand_bytes = 0;
-    size_t xh_halfs = 0, batch_slab_halfs = 0, mq_x_halfs = 0, mq_a_halfs = 0;
+    size_t xh_halfs = 0, batch_slab_halfs = 0, dq_slab_halfs = 0, mq_x_halfs = 0, mq_a_halfs = 0;
+    double *h_ss = nullptr;
+    uint8_t *dq_slab = nullptr;
     uint8_t *batch_slab = nullptr;
     std::vector<Ds41Allocation> owned;
     Ds41Allocation groups_alloc[2];
@@ -219,6 +221,13 @@ struct Ds41PrefillBorrow {
     bool release_work_after = false;
 };
 
+struct Ds41PipeStreamFree {
+    void operator()(cudaStream_t s) const { if (s) (void)cudaStreamDestroy(s); }
+};
+struct Ds41PipeEventFree {
+    void operator()(cudaEvent_t e) const { if (e) (void)cudaEventDestroy(e); }
+};
+
 struct Ds41SuperPrefillWork {
     struct PageableFree {
         void operator()(void *p) const noexcept { std::free(p); }
@@ -227,18 +236,44 @@ struct Ds41SuperPrefillWork {
     int win_cap = 0;
     int cand_stride = 0;
     bool use_down_b = false;
+    bool h_bf16 = false;
+    bool h_in_vram = false;
+    bool topk_in_vram = false;
+    bool cand_in_vram = false;
+    bool pipe_ready = false;
+    int cand_bits_stride = 0;
+    int pipe_stripe_toks = 0;
+    size_t pipe_slot_bytes = 0;
+    __half *ckv_f16 = nullptr;
+    int ckv_f16_cap_rows = 0;
     std::vector<Ds41Allocation> dev_owned;
     // Large multi-GB super-window activation/metadata buffers stay pageable so long-context prefills
-    // never mlock multi-GB slabs on top of HostExpertTier and starve the OS; only pinned_ids stays pinned.
+    // never mlock multi-GB slabs on top of HostExpertTier and starve the OS; only pinned_ids + small pipe_pin stay pinned.
     std::unique_ptr<uint8_t[], PageableFree> host_slab;
     Ds41HostAllocation pinned_ids_slab;
+    Ds41HostAllocation h2d_pin_slab[2];
+    Ds41HostAllocation d2h_pin_slab[2];
+    Ds41HostAllocation tk_pin_slab[2];
+    Ds41HostAllocation row_pin_alt_slab;
 
     __half *whole_xh = nullptr;
     float *whole_y = nullptr;
     float *whole_weights = nullptr;
     __nv_bfloat16 *whole_down_b = nullptr;
+    __nv_bfloat16 *dev_h_bf16 = nullptr;
+    float *dev_pre = nullptr;
+    float *dev_post = nullptr;
+    float *dev_comb = nullptr;
+    int *dev_tk_counts = nullptr;
+    int *dev_tk_ids = nullptr;
+    uint8_t *dev_cand_bits = nullptr;
+    __half *layer_dq = nullptr;
+    size_t layer_dq_halfs = 0;
+    __nv_bfloat16 *dev_h_in = nullptr;
+    __nv_bfloat16 *dev_h_out = nullptr;
 
     float *h_host = nullptr;
+    __nv_bfloat16 *h_bf16_host = nullptr;
     float *pre_host = nullptr;
     float *post_host = nullptr;
     float *comb_host = nullptr;
@@ -246,6 +281,21 @@ struct Ds41SuperPrefillWork {
     int *tk_counts_host = nullptr;
     int *tk_ids_host = nullptr;
     uint8_t *cand_host = nullptr;
+    uint8_t *h2d_pin[2]{};
+    uint8_t *d2h_pin[2]{};
+    int *tk_pin[2]{};
+    size_t tk_pin_elems = 0;
+    float *row_pin_alt = nullptr;
+    size_t row_pin_alt_elems = 0;
+
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, Ds41PipeEventFree> pipe_ev_in_done, pipe_ev_in_free,
+        pipe_ev_out_ready, h2d_ev_s[2], d2h_ev_s[2], tk_pin_ev[2], row_ev[2];
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, Ds41PipeStreamFree> h2d_stream, d2h_stream;
+
+    ~Ds41SuperPrefillWork() {
+        if (h2d_stream) (void)cudaStreamSynchronize(h2d_stream.get());
+        if (d2h_stream) (void)cudaStreamSynchronize(d2h_stream.get());
+    }
 };
 
 struct Ds41ResSlotCache {
@@ -288,6 +338,15 @@ Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int grou
                             const Upload &put, cudaStream_t stream, const char *err_prefix);
 Ds41Matrix ds41_load_grouped_matrix(const GgufFile &g, const std::string &prefix, int groups, bool allow_tile_dense,
                                     const Upload &put, cudaStream_t stream, const char *err_prefix);
+
+struct Ds41IndexScratch {
+    float *scores_buf = nullptr;
+    size_t scores_floats = 0;
+    float *aux_buf = nullptr;
+    size_t aux_floats = 0;
+    __half *ik_f16_buf = nullptr;
+    size_t ik_f16_halfs = 0;
+};
 
 struct Ds41Cuda final : Engine {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
@@ -684,6 +743,7 @@ struct Ds41Cuda final : Engine {
     uint8_t *candidates;
     __half *input_half, *dequant_half, *expert_input, *expert_act;
     size_t input_half_elems = 0;
+    size_t dequant_half_elems = 0;
     const void *dequant_owner = nullptr;
     __nv_bfloat16 *gate_b, *up_b, *down_b, *decode_tmp_b = nullptr;
 
@@ -713,7 +773,7 @@ struct Ds41Cuda final : Engine {
     Ds41PrefillWork &ensure_prefill_work(int win_cap, int cand_stride);
     Ds41PrefillBorrow acquire_prefill_work(int win_cap, int cand_stride, size_t extra_dev_bytes = 0);
     int prepare_super_prefill(int total, int win_cap, int cand_stride, Ds41PrefillBorrow &borrow,
-                              bool keep_dspark_last_win);
+                              bool keep_dspark_last_win, int max_end_pos = 0);
     void release_prefill_borrow(Ds41PrefillBorrow &borrow, bool allow_refill);
     void seed_refill(int l, const std::vector<int> &experts);  // load the hottest now, queue the rest (drip_refill)
     void fail_prefill_setup(Ds41PrefillBorrow &borrow);
@@ -741,7 +801,8 @@ struct Ds41Cuda final : Engine {
     void project_pair_half(const Mat &a, const Mat &b, const float *input_f32, const __half *input_h,
                            float *out_a, float *out_b);
     void prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
-                      float *post_out, float *comb_out, int n, bool overlap = false, __half *x_h_out = nullptr);
+                      float *post_out, float *comb_out, int n, bool overlap = false, __half *x_h_out = nullptr,
+                      double *h_ss_buf = nullptr);
     void prepare_at(const Ds41Mhc &w, const float *h_in, float *pre_io, float *post_out, float *comb_out, int n);
     void compress_into(const Ds41Layer &w, int layer, const float *freq, int pos, int n,
                        const float *x_in, float *vals, float *gates, float *lat, float *ik_out,
@@ -751,11 +812,13 @@ struct Ds41Cuda final : Engine {
     void index_select_window(const Ds41Layer &w, int layer, const float *freq, int wpos, int n,
                              const float *x_in, const float *qr_in, float *iw_out,
                              int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride,
-                             const __half *x_in_h = nullptr, const int *pos_dev = nullptr, int max_valid_cap = 0);
+                             const __half *x_in_h = nullptr, const int *pos_dev = nullptr, int max_valid_cap = 0,
+                             const Ds41IndexScratch *pf_idx = nullptr);
     void attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                              float *att, float *mid, float *gin, float *gout, float *y_out,
                              const __half *const *oa_dq = nullptr, const __half *ob_dq = nullptr,
-                             bool oa_dq_contiguous = false, const int *pos_dev = nullptr);
+                             bool oa_dq_contiguous = false, const int *pos_dev = nullptr,
+                             bool att_is_half_fp8 = false);
     void hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n);
     void attention(const Ds41Layer &w, int layer, int pos, int n, const __half *x_h = nullptr,
                    const int *pos_dev = nullptr, int idx_cap = 0);
