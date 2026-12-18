@@ -327,7 +327,9 @@ public:
         }
         // thinking budget phase 1: its state (its prompt, kept by spec_begin, ++ output; the last token not yet read) stays
         // for phase 2
-        if (continuation_ == 1 && S().model_ && !S().out_.empty() && !S().held_seq_.empty() && S().held_seq_.size() == S().plen_) {
+        // (held_seq_ is set only when this slot's request began as phase 1: continuation_ is engine-wide and another
+        // slot's request may have changed it since)
+        if (S().model_ && !S().out_.empty() && !S().held_seq_.empty() && S().held_seq_.size() == S().plen_) {
             S().held_seq_.insert(S().held_seq_.end(), S().out_.begin(), S().out_.end());
             S().held_ = S().model_->position + 1 == int(S().held_seq_.size()) ? S().model_->position : 0;
         }
