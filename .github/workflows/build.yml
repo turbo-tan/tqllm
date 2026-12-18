@@ -49,6 +49,35 @@ jobs:
 
       - name: Stamp the engine commit (a git archive does this through export-subst; the image build has no .git)
         run: git rev-parse --short=7 HEAD > src/COMMIT
+
+      # ccache of the image's compile (Dockerfile cache mount /root/.cache/ccache), carried between runs by actions/cache
+      # and buildkit-cache-dance. Keys are unique per run (a cache key is never overwritten); a run restores the newest
+      # cache of its own branch, else main's. Pushes to main and pull requests save; a v* tag only restores (a tag's
+      # cache could never be read again), so a release recompiles just what changed since the last main build.
+      - name: ccache (restore and save)
+        if: github.ref_type != 'tag'
+        uses: actions/cache@v4
+        with:
+          path: ccache-docker
+          key: ccache-docker-${{ matrix.arch }}-cuda13.0.1-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-docker-${{ matrix.arch }}-cuda13.0.1-${{ github.ref_name }}-
+            ccache-docker-${{ matrix.arch }}-cuda13.0.1-main-
+      - name: ccache (restore only, v* tag)
+        if: github.ref_type == 'tag'
+        uses: actions/cache/restore@v4
+        with:
+          path: ccache-docker
+          key: ccache-docker-${{ matrix.arch }}-cuda13.0.1-main-
+          restore-keys: |
+            ccache-docker-${{ matrix.arch }}-cuda13.0.1-main-
+      - name: Inject ccache into the image build
+        uses: reproducible-containers/buildkit-cache-dance@v3.4.0
+        with:
+          cache-map: |
+            { "ccache-docker": "/root/.cache/ccache" }
+          skip-extraction: ${{ github.ref_type == 'tag' }}
+
       - name: Build (and push per-arch image)
         uses: docker/build-push-action@v6
         with:
@@ -59,6 +88,10 @@ jobs:
           build-args: BUILD_JOBS=4
           cache-from: type=gha,scope=${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: ccache size (as restored; the post step saves the grown one)
+        if: always()
+        run: du -sh ccache-docker 2>/dev/null || true
 
   # Combines the two per-arch images into one multi-platform tag on both registries,
   # e.g. ghcr.io/turbo-tan/tqllm:1.2.0 and ytan2000/tqllm:1.2.0

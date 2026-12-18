@@ -4,7 +4,7 @@ ARG CUDA_ARCHITECTURES=
 ARG TARGETARCH
 ARG BUILD_JOBS=4
 # libnccl-dev at the image's own libnccl2 version (the image holds it): multi-GPU (--split layer)
-RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ \
+RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build g++ ccache \
       libwebp-dev \
       "libnccl-dev=$(dpkg-query -W -f='${Version}' libnccl2)" && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -15,18 +15,26 @@ COPY cmake ./cmake
 COPY tools ./tools
 COPY tests ./tests
 COPY third_party ./third_party
-RUN arch="${CUDA_ARCHITECTURES}"; \
+# ccache: build.yml persists /root/.cache/ccache across CI runs (buildkit-cache-dance), so a release recompiles only the
+# translation units that changed; a plain `docker build` starts with an empty cache and builds as before. The build dir
+# stays out of the layer (only the three binaries are kept), so the layer cache holds megabytes, not the object files.
+RUN --mount=type=cache,target=/root/.cache/ccache \
+    arch="${CUDA_ARCHITECTURES}"; \
     if [ -z "$arch" ]; then case "${TARGETARCH:-$(dpkg --print-architecture)}" in arm64) arch=121 ;; *) arch="86;89;120" ;; esac; fi; \
     echo "CUDA architectures: $arch"; \
-    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="$arch" -DBUILD_TESTING=OFF && cmake --build build --target tqserve tqtokenize tqfn-pack -j "${BUILD_JOBS}"
+    export CCACHE_DIR=/root/.cache/ccache CCACHE_MAXSIZE=3G CCACHE_COMPILERCHECK=content; ccache -z; \
+    cmake -S . -B /tmp/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="$arch" -DBUILD_TESTING=OFF \
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache && \
+    cmake --build /tmp/build --target tqserve tqtokenize tqfn-pack -j "${BUILD_JOBS}" && ccache -s && \
+    mkdir -p /out && cp /tmp/build/tqserve /tmp/build/tqtokenize /tmp/build/tqfn-pack /out/ && rm -rf /tmp/build
 
 FROM nvidia/cuda:13.0.1-runtime-ubuntu24.04
 # libwebp7: the runtime half of WebP input; the build stage links against libwebp-dev
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates curl libwebp7 \
       && rm -rf /var/lib/apt/lists/*
-COPY --from=build /src/build/tqserve /usr/local/bin/tqserve
-COPY --from=build /src/build/tqtokenize /usr/local/bin/tqtokenize
-COPY --from=build /src/build/tqfn-pack /usr/local/bin/tqfn-pack
+COPY --from=build /out/tqserve /usr/local/bin/tqserve
+COPY --from=build /out/tqtokenize /usr/local/bin/tqtokenize
+COPY --from=build /out/tqfn-pack /usr/local/bin/tqfn-pack
 COPY docker/entrypoint.sh /usr/local/bin/tqllm-entrypoint
 # Ship the licence and notices with the distributed image (Apache-2.0 requires the licence
 # text and third-party notices travel with the binaries). These come from the build context
