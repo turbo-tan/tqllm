@@ -3,10 +3,14 @@
 // asks for a K/V buffer whose plan share is 64 MB: every page must land on the device. 3.3.0 put all of them in host
 // memory (free < 1 GB). It also checks the share bounds the device pages (the rest on the host, no cliff), and that a
 // buffer bigger than what the device can map spills page by page instead of failing.
+// #241 round 3: a fresh buffer maps no device page before its rows are written. The share is a limit, not an up-front
+// reservation: mapping it at construction took the free memory the sequence's next buffers needed (31-token prompt, no
+// max_tokens: "out of memory (qwen4exp_qsa.cu:1209)").
 #include "fn_state.hpp"
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <string>
+#include <memory>
 #include <vector>
 
 static int failures = 0;
@@ -40,13 +44,16 @@ int main() {
     {
         KvBuf kv(64 * mib, 64 * mib, true, 64 * mib);
         check(kv.vmm, "K/V buffer uses VMM pages");
-        check(kv.device_bytes() == kv.span, "#241: with ~600 MB free, a 64 MB plan share is all on the device (3.3.0: all host) - device " +
+        check(kv.device_bytes() == 0, "#241 round 3: a fresh buffer maps no device page before a write - device " +
+                                      std::to_string(kv.device_bytes() / mib) + " MB");
+        const size_t row = 4096;
+        for (int len = 0; size_t(len) * row < 64 * mib; len += int(8 * mib / row)) kv.ensure_range_on_device(row, len, len + int(8 * mib / row), len);
+        check(kv.device_bytes() == kv.span, "#241: with ~600 MB free, the written rows of a 64 MB plan share are all on the device (3.3.0: all host) - device " +
                                              std::to_string(kv.device_bytes() / mib) + " MB of " + std::to_string(kv.span / mib));
     }
     {
         KvBuf kv(64 * mib, 128 * mib, true, 32 * mib);  // reserves room to grow to 128 MB
-        check(kv.device_bytes() <= 32 * mib && kv.device_bytes() + kv.page > 32 * mib,
-              "a 32 MB share keeps about 32 MB on the device and the rest on the host - device " + std::to_string(kv.device_bytes() / mib) + " MB");
+        check(kv.device_bytes() == 0, "#241 round 3: nothing on the device before a write");
         // writes walk forward as the engine makes them, each range promoted first (ensure_range_on_device: prefill chunks,
         // and decode blocks past the device tail, kv_decode_tail_to_device): through the share, then into pages grow()
         // appended on the host. The oldest device pages go to the host, the written range gets the device, within the
@@ -58,6 +65,8 @@ int main() {
             tail = tail && kv.range_on_device(row, len - n, len);
         };
         while (size_t(len) * row < 64 * mib) write(int(8 * mib / row));
+        check(kv.device_bytes() <= 32 * mib && kv.device_bytes() + kv.page > 32 * mib,
+              "a 32 MB share keeps about 32 MB of the written rows on the device and the rest on the host - device " + std::to_string(kv.device_bytes() / mib) + " MB");
         check(kv.grow(96 * mib, size_t(len) * row), "growing past the share succeeds (host pages)");
         check(kv.device_bytes() <= 32 * mib, "growing past the share puts the new pages on the host");
         while (size_t(len) * row < 96 * mib) write(4);  // decode-sized blocks into the grown pages
@@ -72,7 +81,7 @@ int main() {
         KvBuf kv(64 * mib, 64 * mib, true, 16 * mib);
         const size_t row = 4096, written = 48 * mib;
         kv.place_for_fill(written, 0);
-        check(kv.host_is_prefix(written), "an import past the share keeps host pages first (constructor layout: device first)");
+        check(kv.host_is_prefix(written), "an import past the share keeps host pages first");
         check(kv.device_bytes() <= 16 * mib, "the import stays within the share");
         check(kv.range_on_device(row, int((written - 8 * mib) / row), int(written / row)), "the import's newest rows are on the device");
     }
@@ -103,13 +112,13 @@ int main() {
         check(kv2.host_is_prefix(size_t(len) * row) && kv2.device_bytes() <= 40 * mib, "decode past a lowered share keeps the prefix and gives no page more");
     }
     {
-        // a share larger than what the device has free (an optimistic plan): the constructor spills the pages past the
-        // free memory to the host; writing forward into them must take the oldest device pages' room, not leave host pages
-        // after device ones (16feb53a3: the promotion failed and the written rows stayed on the host behind device rows)
+        // a share larger than what the device has free (an optimistic plan): writing forward past the free memory must
+        // take the oldest device pages' room, not leave host pages after device ones (16feb53a3: the promotion failed and
+        // the written rows stayed on the host behind device rows)
         cudaMemGetInfo(&fr, &tot);
         const size_t n = fr + 64 * mib, row = 4096;
         KvBuf kv(n, n, true, n);
-        check(kv.any_host(), "a share above the free memory spills the tail to the host");
+        check(kv.any_host(), "a share above the free memory: unwritten pages on the host");
         int len = 0; bool prefix = true;
         while (size_t(len) * row + 8 * mib <= n) {
             kv.ensure_range_on_device(row, len, len + int(8 * mib / row), len); len += int(8 * mib / row);
@@ -118,12 +127,30 @@ int main() {
         check(prefix, "writing past the free memory keeps host pages first and the written range on the device");
     }
     {
-        // more than the device can map: spills to the host page by page, no exception
+        // more than the device can map: no exception, and no device page taken before a write
         cudaMemGetInfo(&fr, &tot);
-        bool threw = false; size_t dev = 0, span = 0;
-        try { KvBuf kv(fr + 256 * mib, fr + 256 * mib, true); dev = kv.device_bytes(); span = kv.span; } catch (const std::exception &) { threw = true; }
-        check(!threw, "a buffer larger than free device memory spills to the host instead of failing");
-        check(!threw && dev > 0 && dev < span, "spill is partial: some pages on the device, the rest on the host");
+        bool threw = false; size_t dev = 1;
+        try { KvBuf kv(fr + 256 * mib, fr + 256 * mib, true); dev = kv.device_bytes(); } catch (const std::exception &) { threw = true; }
+        check(!threw, "a buffer larger than free device memory does not fail");
+        check(!threw && dev == 0, "and takes no device page before a write");
+    }
+    {
+        // #241 round 3, the reporter's request: a fresh sequence's K/V buffers with the decode share (more than the card
+        // has free beside its banks), then the next buffer the sequence allocates (the QSA indexer: ~16 MB a layer at a
+        // 131072-row capacity). The old constructor mapped the share until the device was full and that allocation failed.
+        cudaMemGetInfo(&fr, &tot);
+        std::vector<std::unique_ptr<KvBuf>> kvs;
+        for (int i = 0; i < 4; ++i) kvs.push_back(std::make_unique<KvBuf>(fr / 2, fr / 2, true, fr / 2));
+        void * indexer = nullptr;
+        const bool ok = cudaMalloc(&indexer, 176 * mib) == cudaSuccess;
+        if (!ok) cudaGetLastError(); else cudaFree(indexer);
+        size_t dev = 0; for (auto & k : kvs) dev += k->device_bytes();
+        check(ok, "#241 round 3: after a fresh sequence's K/V buffers (share 2x free) the indexer's 176 MB still allocates - K/V device " +
+                  std::to_string(dev / mib) + " MB of " + std::to_string(fr / mib) + " MB free");
+        // its first decode rows: on the device, one page each
+        for (auto & k : kvs) k->ensure_range_on_device(4096, 0, 31, 0);
+        bool first = true; for (auto & k : kvs) first = first && k->range_on_device(4096, 0, 31) && k->device_bytes() == k->page;
+        check(first, "the first written rows take one device page per buffer");
     }
     for (void * b : blocks) cudaFree(b);
     if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
