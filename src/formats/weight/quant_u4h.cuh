@@ -20,6 +20,11 @@ inline std::mutex & u4h_tuned_mutex() {
     return mu;
 }
 
+inline std::atomic<uint64_t> & u4h_tuned_gen() {
+    static std::atomic<uint64_t> g{1};
+    return g;
+}
+
 template <int FMT>
 inline std::map<std::tuple<int, int, int>, int> & u4h_tuned() {  // inline: one map per format for every file
     static std::map<std::tuple<int, int, int>, int> m;

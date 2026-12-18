@@ -14,7 +14,18 @@ namespace {
 // GGML_MXFP4 (type 39): per 32 weights = 1 B E8M0 scale + 16 B E2M1 nibbles (low = 0..15, high = 16..31).
 // Stored on device as aligned 16-byte nibble blocks (`p`, rows * cols / 2) plus separate E8M0 scales (`aux`, rows * cols / 32).
 void split_mxfp4_row(const char * src, int nb, char * wd, char * ad) {
-    for (int b = 0; b < nb; ++b) {
+    int b = 0;
+    for (; b + 4 <= nb; b += 4) {
+        const char * s0 = src + size_t(b) * 17u;
+        const char sc[4] = {s0[0], s0[17], s0[34], s0[51]};
+        std::memcpy(ad + b, sc, 4);
+        char * w0 = wd + size_t(b) * 16u;
+        std::memcpy(w0, s0 + 1, 16);
+        std::memcpy(w0 + 16, s0 + 18, 16);
+        std::memcpy(w0 + 32, s0 + 35, 16);
+        std::memcpy(w0 + 48, s0 + 52, 16);
+    }
+    for (; b < nb; ++b) {
         const char * blk = src + size_t(b) * 17u;
         ad[b] = blk[0];
         std::memcpy(wd + size_t(b) * 16u, blk + 1, 16);

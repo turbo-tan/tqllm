@@ -114,8 +114,9 @@ int main() {
         if (worst > 0.02 * scale) { std::fprintf(stderr, "FAIL NVFP4 %d cols: error over 2 %%\n", C); ++failures; }
     }
     // MXFP4 (type 39, DSpark routed experts): block 32 and 256, AVX2 == portable bit for bit, kq_matmul m=1..6 == kq_matvec
-    for (int C : {5120, 2304, 64}) {
-        const int R = 48;
+    // Includes C=320 (10 blocks = 2x4 + 2 tail) and odd R=37 to exercise both 4-block and 2-row unroll tails.
+    for (int C : {5120, 2304, 320, 64}) {
+        const int R = (C == 320) ? 37 : 48;
         const int64_t rb = tqllm::cpu::kq_row_bytes(39, C);
         std::vector<uint8_t> W(size_t(rb * R));
         for (auto & b : W) b = uint8_t(rng());

@@ -622,7 +622,15 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         }
         const size_t shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
 
-        std::vector<uint64_t> cost = nemochonk_split_costs(plan, total_budget);
+        const size_t est_vram_exp = total_budget > plan.non_expert_bytes ? size_t(total_budget - plan.non_expert_bytes) : 0u;
+        const size_t est_host_tier = size_t(double(shared_host_avail) * 0.60);
+        const bool expect_nvme_spill =
+            plan.routed_expert_bytes > 0 && est_vram_exp < size_t(plan.routed_expert_bytes) &&
+            (est_host_tier > 0
+                 ? host_tier_partial_ram(est_host_tier, size_t(plan.routed_expert_bytes), est_vram_exp)
+                 : (size_t(plan.routed_expert_bytes) > shared_host_avail));
+        std::vector<uint64_t> cost =
+            nemochonk_split_costs(plan, total_budget, nemochonk_mtp_vram_spread(expect_nvme_spill));
         if (!cost.empty()) cost.back() += plan.head_bytes;
         const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at);
         const LayerRange range = ranges[size_t(comm->rank())];

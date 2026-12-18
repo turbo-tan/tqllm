@@ -12,6 +12,7 @@
 #include "host_tier_cpu_exec.hpp"
 #include "moe_common.cuh"
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_plan.hpp"
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
 
@@ -863,6 +864,49 @@ void test_2mat_host_tier_cpu_exec_mxfp4() {
         std::memcpy(&v, &u, 4);
         CHECK(std::isfinite(v) && std::fabs(v) < 1e-6f);
     }
+
+    // Large rclamp (1e8f): exercises small-t blend in clamped_relu_sqr_avx2 without catastrophic cancellation to 0.
+    desc.relu_clamp = 1e8f;
+    exec.run(desc, x.data(), 1, &asg, 1, out_bf16.data());
+    float max_large_c = 0.0f;
+    for (int i = 0; i < L; ++i) {
+        const uint32_t u = uint32_t(out_bf16[size_t(i)]) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &u, 4);
+        CHECK(std::isfinite(v));
+        max_large_c = std::max(max_large_c, std::fabs(v));
+    }
+    CHECK(max_large_c > 1e-3f);
+
+    // Multi-token batch (nt=10 > old kKqMatChunk=8): verifies 6-wide MXFP4 batching matches solo row-0.
+    desc.relu_clamp = 16.0f;
+    const int n_batch = 10;
+    std::vector<float> xb(size_t(n_batch * L));
+    std::copy(x.begin(), x.end(), xb.begin());
+    for (int t = 1; t < n_batch; ++t) {
+        const auto xt = rng.vec(L, 0.5f);
+        std::copy(xt.begin(), xt.end(), xb.begin() + ptrdiff_t(t * L));
+    }
+    std::vector<HostTierCpuAssignment> basgs;
+    for (int t = 0; t < n_batch; ++t) basgs.push_back({t, t, 0, asg.block});
+    std::vector<uint16_t> bout(size_t(n_batch * L), 0);
+    std::vector<uint16_t> solo_out(size_t(L), 0);
+    exec.run(desc, xb.data(), n_batch, basgs.data(), n_batch, bout.data());
+    exec.run(desc, xb.data(), 1, &basgs[0], 1, solo_out.data());
+    for (int i = 0; i < L; ++i) CHECK(bout[size_t(i)] == solo_out[size_t(i)]);
+
+    // Planner policy checks: MTP tau/depth/spread & 32K partial-RAM super-window host bytes.
+    CHECK(nemochonk_mtp_draft_tau(0, false) == 0.0f);
+    CHECK(nemochonk_mtp_draft_tau(1, false) < nemochonk_mtp_draft_tau(2, false));
+    CHECK(nemochonk_mtp_draft_tau(2, false) < nemochonk_mtp_draft_tau(3, false));
+    CHECK(nemochonk_mtp_draft_tau(0, true) > 0.4f);
+    CHECK(nemochonk_mtp_draft_tau(1, true) > nemochonk_mtp_draft_tau(0, true));
+    CHECK(nemochonk_mtp_draft_tau(2, true) > nemochonk_mtp_draft_tau(1, true));
+    CHECK(nemochonk_mtp_max_depth(4, false) == 4);
+    CHECK(nemochonk_mtp_max_depth(4, true) == 3);
+    CHECK(nemochonk_mtp_vram_spread(false) < nemochonk_mtp_vram_spread(true));
+    CHECK(kNemoChonkSuperMaxPartialRam == 32768);
+    CHECK(nemochonk_super_prefill_host_bytes(32768, 5632, 3, 10, 512) > (uint64_t(2) << 30));
 }
 
 void test_mtp_cat_norms_and_hc_raw_out() {
@@ -949,13 +993,13 @@ void test_mtp_cat_norms_and_hc_raw_out() {
 }
 
 void test_mxfp4_subwarp_tail_rows() {
-    // Regression guard for kW=8 sub-warp specialization (k <= 768) when rows % 4 != 0:
-    // trailing warp has active and exited 8-lane sub-warps; verifies zero warp-shuffle UB
-    // and bit-exact matvec == dedup across nc = 1, 2, 3.
+    // Regression guard for kW=8 (k=768, nb=24) and kW=16 (k=1536, nb=48) sub-warp specializations
+    // when rows % 8 != 0: verifies zero warp-shuffle UB and bit-exact matvec == dedup across nc = 1, 2, 3.
     const WeightFormat * wf = expert_weight_format(GGML_MXFP4);
     CHECK(wf != nullptr && wf->has_expert_dedup());
 
-    const int E = 3, rows = 13, k = 768;  // rows % 4 == 1, nb = 24 <= 24 -> kW = 8
+    for (int k : {768, 1536}) {
+    const int E = 3, rows = 13;  // odd rows exercises trailing sub-warp exit path
     const size_t raw_exp_b = size_t(rows) * size_t(k / 32) * 17u;
     const size_t st_b = wf->row_bytes(k) * size_t(rows);
     const size_t ax_b = wf->aux_row_bytes(k) * size_t(rows);
@@ -1043,6 +1087,7 @@ void test_mxfp4_subwarp_tail_rows() {
             }
             CHECK(std::fabs(__bfloat162float(got_mv[idx]) - ref) < 0.05f * (1.0f + std::fabs(ref)));
         }
+    }
     }
 }
 

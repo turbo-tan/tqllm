@@ -13,6 +13,7 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdint>

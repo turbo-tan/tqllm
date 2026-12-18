@@ -161,12 +161,35 @@ void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half 
                                         gdp_gate, gd, gdp_alpha, ad, gdp_beta, bd, n, s());
         }
     } else {
-        project(w.wq, x_buf, x_h, gdp_q_raw, n);
-        project(w.wk, x_buf, x_h, gdp_k_raw, n);
-        project(w.wv, x_buf, x_h, gdp_v_raw, n);
-        project(w.wg, x_buf, x_h, gdp_gate, n);
-        project(w.w_alpha, x_buf, x_h, gdp_alpha, n);
-        project(w.w_beta, x_buf, x_h, gdp_beta, n);
+        if (w.gdp_qk_fused.p) {
+            project(w.gdp_qk_fused, x_buf, x_h, gdp_fused_out, n);
+            if (n == 1) {
+                q_p = gdp_fused_out;
+                k_p = q_p + qd;
+            } else {
+                nemochonk_cuda::split_2_f32(gdp_fused_out, gdp_q_raw, qd, gdp_k_raw, kd, n, s());
+            }
+        } else {
+            project(w.wq, x_buf, x_h, gdp_q_raw, n);
+            project(w.wk, x_buf, x_h, gdp_k_raw, n);
+        }
+        if (w.gdp_v_fused.p) {
+            float * v_dst = (n == 1 && w.gdp_qk_fused.p) ? (gdp_fused_out + qd + kd) : gdp_fused_out;
+            project(w.gdp_v_fused, x_buf, x_h, v_dst, n);
+            if (n == 1) {
+                v_p = v_dst;
+                g_p = v_p + vd;
+                a_p = g_p + gd;
+                b_p = a_p + ad;
+            } else {
+                nemochonk_cuda::split_4_f32(v_dst, gdp_v_raw, vd, gdp_gate, gd, gdp_alpha, ad, gdp_beta, bd, n, s());
+            }
+        } else {
+            project(w.wv, x_buf, x_h, gdp_v_raw, n);
+            project(w.wg, x_buf, x_h, gdp_gate, n);
+            project(w.w_alpha, x_buf, x_h, gdp_alpha, n);
+            project(w.w_beta, x_buf, x_h, gdp_beta, n);
+        }
     }
 
     if (save_verify) {
@@ -257,7 +280,7 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
 }
 
 void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify) {
-    const Mat & m_in = w.is_gdp ? (w.gdp_fused.p ? w.gdp_fused : w.wq)
+    const Mat & m_in = w.is_gdp ? (w.gdp_fused.p ? w.gdp_fused : (w.gdp_qk_fused.p ? w.gdp_qk_fused : w.wq))
                                 : (w.dsa_fused.p ? w.dsa_fused : w.wq);
     const bool attn_h = mat_wants_half(m_in, n);
     nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_attn_read, w.attn_norm, x_buf,
@@ -567,6 +590,11 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                                              ? &moe_cpu_cost[size_t(mi)]
                                              : nullptr;
 
+    if (mtp.loaded && mi == mtp.layer.moe_idx && host_tier_enabled_in_bank && host_tier &&
+        host_tier->frequency_admission() && host_tier->has_layer(mi)) {
+        // Keep the single MTP drafter layer hot in shared HostTier RAM so drafting avoids NVMe misses.
+        for (int id : miss_uniq_ids) host_tier->credit(mi, id, 4);
+    }
     std::vector<int> cpu_out_asg;
     cpu_out_asg.reserve(miss_ids.size());
     {
@@ -1586,48 +1614,46 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
             mtp.kv_pos += bn;
             mtp.pending_toks.clear();
             const bool adaptive_tau = !spec_draft_explicit;
+            const bool nvme_spill = cluster_nvme_spill;
             float prob = 1.0f;
-            drafted.push_back(pick_draft(position + 1u, {}, adaptive_tau && count > 1, prob));
-
-            // Steps d = 1 .. count - 1: autoregressive MTP rollout (speculative KV positions overwritten next step)
-            for (int d = 1; d < count; ++d) {
-                if (adaptive_tau && prob < kNemoChonkMtpDraftTau) break;
-                const uint32_t prev_tok = drafted.back();
-                if (!ignore_eos && prev_tok == eos()) break;
-                const int tmp_kv = mtp.kv_pos + (d - 1);
-                if (tmp_kv >= int(capacity)) break;
-                run_mtp_layer(mtp.h_cur, &prev_tok, tmp_kv, 1, /*is_prefill=*/false,
-                              mtp.h_cur, /*compute_logits=*/true);
-                drafted.push_back(pick_draft(position + 1u + uint32_t(d), drafted, adaptive_tau && (d + 1 < count), prob));
+            const uint32_t d0 = pick_draft(position + 1u, {}, adaptive_tau && (nvme_spill || count > 1), prob);
+            if (!adaptive_tau || !nvme_spill || prob >= nemochonk_mtp_draft_tau(0, true)) {
+                drafted.push_back(d0);
+                // Steps d = 1 .. count - 1: autoregressive MTP rollout (speculative KV positions overwritten next step)
+                for (int d = 1; d < count; ++d) {
+                    if (adaptive_tau && prob < nemochonk_mtp_draft_tau(d, nvme_spill)) break;
+                    const uint32_t prev_tok = drafted.back();
+                    if (!ignore_eos && prev_tok == eos()) break;
+                    const int tmp_kv = mtp.kv_pos + (d - 1);
+                    if (tmp_kv >= int(capacity)) break;
+                    run_mtp_layer(mtp.h_cur, &prev_tok, tmp_kv, 1, /*is_prefill=*/false,
+                                  mtp.h_cur, /*compute_logits=*/true);
+                    drafted.push_back(pick_draft(position + 1u + uint32_t(d), drafted, adaptive_tau && (d + 1 < count), prob));
+                }
             }
         }
         if (cpu_exec) cpu_exec->park();
 
-        for (int d = 0; d < count; ++d) {
-            pinned_next_tokens[d] = (d < int(drafted.size())) ? int(drafted[size_t(d)]) : -1;
-        }
-        if (tp) {
-            nemochonk_check(cudaMemcpyAsync(next_token, pinned_next_tokens, size_t(count) * sizeof(int),
-                                            cudaMemcpyHostToDevice, s()), "uploading MTP drafts for broadcast");
-        }
         out = std::move(drafted);
     }
 
     if (tp) {
         const int last = tp->world() - 1;
-        tp->broadcast(next_token, size_t(count) * sizeof(int), last, s());
+        std::array<int, kNemoChonkVerifyMax> mine;
+        mine.fill(-1);
+        if (hi == cfg.n_layer) {
+            for (size_t d = 0; d < out.size() && d < mine.size(); ++d) mine[d] = int(out[d]);
+        }
+        std::vector<int> all(size_t(tp->world()) * size_t(kNemoChonkVerifyMax), -1);
+        tp->ctl_all_gather(mine.data(), all.data(), sizeof(mine));
         if (hi < cfg.n_layer) {
-            nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(count) * sizeof(int),
-                                            cudaMemcpyDeviceToHost, s()), "reading broadcast MTP drafts");
-            synchronize_blocking("waiting for MTP draft broadcast");
+            const int * src = all.data() + size_t(last) * size_t(kNemoChonkVerifyMax);
             out.clear();
             out.reserve(size_t(count));
-            for (int d = 0; d < count; ++d) {
-                if (pinned_next_tokens[d] < 0) break;
-                out.push_back(uint32_t(pinned_next_tokens[d]));
+            for (int d = 0; d < count && d < kNemoChonkVerifyMax; ++d) {
+                if (src[d] < 0) break;
+                out.push_back(uint32_t(src[d]));
             }
-        } else {
-            synchronize();
         }
         if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank during MTP draft");
     }
@@ -1761,26 +1787,33 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
                     ? int(sample_reference(row, cfg.vocab, samp, recent, gumbel_key(samp.seed, first_pos + uint32_t(t))))
                     : -1;
             }
-            if (tp) {
-                nemochonk_check(cudaMemcpyAsync(next_token, pinned_next_tokens, size_t(n) * sizeof(int),
-                                                cudaMemcpyHostToDevice, s()), "uploading sampled tokens");
-            }
         }
     }
 
     if (tp) {
+        const auto t_wait0 = std::chrono::steady_clock::now();
         const int last = tp->world() - 1;
-        if (n == 1 && (need_logits_on_rank0 || full_logits_)) {
+        const bool send_logits = (n == 1 && (need_logits_on_rank0 || full_logits_));
+        if (send_logits) {
             const size_t bytes = size_t(cfg.vocab) * sizeof(float);
             if (tp->rank() == last) tp->send(scores, bytes, 0, s());
             if (tp->rank() == 0) tp->recv(scores, bytes, last, s());
         }
-        tp->broadcast(next_token, size_t(n) * sizeof(int), last, s());
-        nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(n) * sizeof(int),
-                                        cudaMemcpyDeviceToHost, s()), "reading broadcast next tokens");
+        if (hi == cfg.n_layer && gpu_sampled) {
+            nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(n) * sizeof(int),
+                                            cudaMemcpyDeviceToHost, s()), "reading sampled next tokens");
+            synchronize();
+        } else if (hi == cfg.n_layer && send_logits) {
+            synchronize();
+        }
+        std::vector<int> mine(size_t(n), -1);
+        if (hi == cfg.n_layer) {
+            for (int t = 0; t < n; ++t) mine[size_t(t)] = pinned_next_tokens[t];
+        }
+        std::vector<int> all(size_t(tp->world()) * size_t(n), -1);
+        tp->ctl_all_gather(mine.data(), all.data(), size_t(n) * sizeof(int));
         if (hi < cfg.n_layer) {
-            const auto t_wait0 = std::chrono::steady_clock::now();
-            synchronize_blocking("waiting for peer token broadcast");
+            if (send_logits && tp->rank() == 0) synchronize_blocking("waiting for peer logits");
             if (!is_prefill) {
                 const double dt_us = std::chrono::duration<double, std::micro>(
                     std::chrono::steady_clock::now() - t_wait0).count();
@@ -1790,8 +1823,8 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
                                              : dt_us;
                 }
             }
-        } else {
-            synchronize();
+            const int * src = all.data() + size_t(last) * size_t(n);
+            for (int t = 0; t < n; ++t) pinned_next_tokens[t] = src[t];
         }
     } else if (gpu_sampled) {
         nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(n) * sizeof(int),

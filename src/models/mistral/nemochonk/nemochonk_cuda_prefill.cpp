@@ -52,6 +52,15 @@ struct NemoChonkSuperWork {
     size_t max_group_ints = 0;
 
     float * h_host = nullptr;              // pageable [W, hc_mult, hidden]
+    std::array<NemoChonkHostAlloc, 2> h_in_stage_mem, h_out_stage_mem;
+    std::array<float *, 2> h_in_stage{nullptr, nullptr};
+    std::array<float *, 2> h_out_stage{nullptr, nullptr};
+    std::array<EventPtr, 2> h_in_ev, h_out_ev;
+    std::array<bool, 2> h_in_pending{false, false};
+    std::array<bool, 2> h_out_pending{false, false};
+    std::array<int, 2> h_out_woff{0, 0};
+    std::array<int, 2> h_out_nw{0, 0};
+    bool h_stage_ready = false;
     NemoChonkHostAlloc pinned_ids_mem;     // pinned [W, K]
     int * pinned_ids = nullptr;
     std::array<NemoChonkHostAlloc, 2> h_meta_mem;
@@ -103,6 +112,52 @@ struct NemoChonkSuperWork {
         const size_t h_bytes = size_t(W) * size_t(S) * size_t(H) * sizeof(float);
         h_host = static_cast<float *>(std::malloc(h_bytes));
         if (!h_host) throw std::bad_alloc();
+
+        // Double-buffered pinned H2D/D2H staging ring (4 * chunk * S * H * 4 B, ~132 MiB on Flash):
+        // upgrades pageable sp.h_host traffic from ~7-8 GB/s synchronous bounce to 13.4 GB/s async pinned DMA.
+        const size_t stage_bytes = size_t(chunk) * size_t(S) * size_t(H) * sizeof(float);
+        bool stage_ok = true;
+        for (int b = 0; b < 2 && stage_ok; ++b) {
+            void * pin_in = nullptr;
+            void * pin_out = nullptr;
+            if (cudaMallocHost(&pin_in, stage_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                stage_ok = false;
+                break;
+            }
+            h_in_stage_mem[size_t(b)].reset(pin_in);
+            h_in_stage[size_t(b)] = static_cast<float *>(pin_in);
+            if (cudaMallocHost(&pin_out, stage_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                stage_ok = false;
+                break;
+            }
+            h_out_stage_mem[size_t(b)].reset(pin_out);
+            h_out_stage[size_t(b)] = static_cast<float *>(pin_out);
+            cudaEvent_t iev = nullptr, oev = nullptr;
+            if (cudaEventCreateWithFlags(&iev, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&oev, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (iev) cudaEventDestroy(iev);
+                if (oev) cudaEventDestroy(oev);
+                stage_ok = false;
+                break;
+            }
+            h_in_ev[size_t(b)].reset(iev);
+            h_out_ev[size_t(b)].reset(oev);
+        }
+        if (stage_ok) {
+            h_stage_ready = true;
+        } else {
+            for (int b = 0; b < 2; ++b) {
+                h_in_ev[size_t(b)].reset();
+                h_out_ev[size_t(b)].reset();
+                h_in_stage_mem[size_t(b)].reset();
+                h_out_stage_mem[size_t(b)].reset();
+                h_in_stage[size_t(b)] = nullptr;
+                h_out_stage[size_t(b)] = nullptr;
+            }
+        }
 
         pinned_ids = static_cast<int *>(host_alloc(pinned_ids_mem, size_t(W) * size_t(K) * sizeof(int),
                                                    "allocating super-window pinned routed IDs"));
@@ -292,6 +347,64 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                              pm.hc_ffn_write, H, nw, s());
         };
 
+        auto flush_h_out = [&]() {
+            if (!sp.h_stage_ready) return;
+            for (int b = 0; b < 2; ++b) {
+                if (!sp.h_out_pending[size_t(b)]) continue;
+                nemochonk_check(cudaEventSynchronize(sp.h_out_ev[size_t(b)].get()),
+                                "waiting for super-window stream D2H staging");
+                std::memcpy(sp.h_host + size_t(sp.h_out_woff[size_t(b)]) * h_stride,
+                            sp.h_out_stage[size_t(b)],
+                            size_t(sp.h_out_nw[size_t(b)]) * h_stride * sizeof(float));
+                sp.h_out_pending[size_t(b)] = false;
+            }
+        };
+        auto upload_h_sub = [&](int woff, int nw, int slot_idx) {
+            const size_t bytes = size_t(nw) * h_stride * sizeof(float);
+            if (!sp.h_stage_ready) {
+                nemochonk_check(cudaMemcpyAsync(streams_buf, sp.h_host + size_t(woff) * h_stride, bytes,
+                                                cudaMemcpyHostToDevice, s()),
+                                "uploading super-window streams");
+                return;
+            }
+            const size_t b = size_t(slot_idx & 1);
+            if (sp.h_in_pending[b]) {
+                nemochonk_check(cudaEventSynchronize(sp.h_in_ev[b].get()),
+                                "waiting for prior super-window stream H2D staging");
+                sp.h_in_pending[b] = false;
+            }
+            std::memcpy(sp.h_in_stage[b], sp.h_host + size_t(woff) * h_stride, bytes);
+            nemochonk_check(cudaMemcpyAsync(streams_buf, sp.h_in_stage[b], bytes, cudaMemcpyHostToDevice, s()),
+                            "uploading super-window streams");
+            nemochonk_check(cudaEventRecord(sp.h_in_ev[b].get(), s()), "recording super-window stream H2D");
+            sp.h_in_pending[b] = true;
+        };
+        auto save_h_sub = [&](int dst_woff, int nw, int slot_idx, int src_tok_off = 0) {
+            const size_t bytes = size_t(nw) * h_stride * sizeof(float);
+            const float * src_dev = streams_buf + size_t(src_tok_off) * h_stride;
+            if (!sp.h_stage_ready) {
+                nemochonk_check(cudaMemcpyAsync(sp.h_host + size_t(dst_woff) * h_stride, src_dev, bytes,
+                                                cudaMemcpyDeviceToHost, s()),
+                                "saving super-window streams");
+                return;
+            }
+            const size_t b = size_t(slot_idx & 1);
+            if (sp.h_out_pending[b]) {
+                nemochonk_check(cudaEventSynchronize(sp.h_out_ev[b].get()),
+                                "waiting for prior super-window stream D2H staging");
+                std::memcpy(sp.h_host + size_t(sp.h_out_woff[b]) * h_stride,
+                            sp.h_out_stage[b],
+                            size_t(sp.h_out_nw[b]) * h_stride * sizeof(float));
+                sp.h_out_pending[b] = false;
+            }
+            nemochonk_check(cudaMemcpyAsync(sp.h_out_stage[b], src_dev, bytes, cudaMemcpyDeviceToHost, s()),
+                            "saving super-window streams");
+            nemochonk_check(cudaEventRecord(sp.h_out_ev[b].get(), s()), "recording super-window stream D2H");
+            sp.h_out_woff[b] = dst_woff;
+            sp.h_out_nw[b] = nw;
+            sp.h_out_pending[b] = true;
+        };
+
         const NemoChonkLayer * pending_moe = nullptr;
         for (int blk = lo; blk < hi; ++blk) {
             if (!tp && prefill_cancelled()) {
@@ -302,6 +415,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 valid = false;
                 throw PrefillCancelled();
             }
+            if (blk > lo) flush_h_out();
             const auto & w = local[size_t(blk - lo)];
             const bool is_banked_moe = w.has_moe && w.float_experts[0].p == nullptr && bank != nullptr;
             const bool skip_final_moe = is_banked_moe && (blk + 1 == hi) && (hi == cfg.n_layer) &&
@@ -335,10 +449,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         if (wi == 0) synchronize_blocking("waiting for super-window peer relay");
                     }
                 } else {
-                    nemochonk_check(cudaMemcpyAsync(streams_buf, sp.h_host + size_t(woff) * h_stride,
-                                                    size_t(nw) * h_stride * sizeof(float),
-                                                    cudaMemcpyHostToDevice, s()),
-                                    "uploading super-window streams");
+                    upload_h_sub(woff, nw, wi);
                     if (pending_moe) apply_pending_moe(*pending_moe, woff, nw);
                 }
 
@@ -402,15 +513,9 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 }
 
                 if (need_full_h_d2h) {
-                    nemochonk_check(cudaMemcpyAsync(sp.h_host + size_t(woff) * h_stride, streams_buf,
-                                                    size_t(nw) * h_stride * sizeof(float),
-                                                    cudaMemcpyDeviceToHost, s()),
-                                    "saving super-window streams");
+                    save_h_sub(woff, nw, wi);
                 } else if (do_sample && wi + 1 == M) {
-                    nemochonk_check(cudaMemcpyAsync(sp.h_host + size_t(W - 1) * h_stride,
-                                                    streams_buf + size_t(nw - 1) * h_stride,
-                                                    h_stride * sizeof(float), cudaMemcpyDeviceToHost, s()),
-                                    "saving final super-window token stream");
+                    save_h_sub(W - 1, 1, 0, nw - 1);
                 }
             }
 
@@ -704,14 +809,12 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         }
 
         // ---------------- Finalize: Peer Relay Send OR Final Logits + MTP KV-Only Ingest ----------------
+        flush_h_out();
         if (hi < cfg.n_layer) {
             for (int wi = 0; wi < M; ++wi) {
                 const int woff = subs[size_t(wi)].first;
                 const int nw = subs[size_t(wi)].second;
-                nemochonk_check(cudaMemcpyAsync(streams_buf, sp.h_host + size_t(woff) * h_stride,
-                                                size_t(nw) * h_stride * sizeof(float),
-                                                cudaMemcpyHostToDevice, s()),
-                                "uploading outgoing super-window streams");
+                upload_h_sub(woff, nw, wi);
                 if (pending_moe) apply_pending_moe(*pending_moe, woff, nw);
                 relay_streams(/*send=*/true, nw);
                 if (wi + 1 < M) synchronize_blocking("waiting for super-window peer relay send");
@@ -724,10 +827,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 for (int wi = 0; wi < M; ++wi) {
                     const int woff = subs[size_t(wi)].first;
                     const int nw = subs[size_t(wi)].second;
-                    nemochonk_check(cudaMemcpyAsync(streams_buf, sp.h_host + size_t(woff) * h_stride,
-                                                    size_t(nw) * h_stride * sizeof(float),
-                                                    cudaMemcpyHostToDevice, s()),
-                                    "uploading final super-window streams for MTP");
+                    upload_h_sub(woff, nw, wi);
                     if (pending_moe) apply_pending_moe(*pending_moe, woff, nw);
                     nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, nullptr, nullptr, nullptr,
                                                     H, cfg.rms_eps, nw, s(), mtp.h_trunk_buf);
@@ -741,9 +841,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     mtp_ingest_prefill(ids + woff, wpos + woff, nw);
                 }
             } else if (do_sample) {
-                nemochonk_check(cudaMemcpyAsync(streams_buf, sp.h_host + size_t(W - 1) * h_stride,
-                                                h_stride * sizeof(float), cudaMemcpyHostToDevice, s()),
-                                "uploading final super-window token stream");
+                upload_h_sub(W - 1, 1, 0);
                 if (pending_moe) apply_pending_moe(*pending_moe, W - 1, 1);
                 const bool head_h = mat_wants_half(head, 1);
                 nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, output_norm, x_buf,
@@ -752,8 +850,12 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             }
         }
 
-        if (do_sample) sample_tokens(1, uint32_t(wpos + W), nullptr, &next, need_logits_on_rank0, client, /*is_prefill=*/true);
-        else synchronize();
+        if (do_sample) {
+            sample_tokens(1, uint32_t(wpos + W), nullptr, &next, need_logits_on_rank0, client, /*is_prefill=*/true);
+            if (hi < cfg.n_layer) synchronize();
+        } else {
+            synchronize();
+        }
         if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
         position = uint32_t(wpos + W);
         valid = true;

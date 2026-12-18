@@ -33,7 +33,6 @@ inline constexpr int kNemoChonkVerifyMax = 8;
 inline constexpr int kNemoChonkCpuSmallMax = 16;       // decode/verify + small incremental prefill CPU-lane threshold
 inline constexpr int kNemoChonkCpuPfMaxAsg = 2048;     // max concurrent CPU-lane assignments per big prefill chunk
 inline constexpr int kNemoChonkTransientSlots = 16;    // double-buffered (8+8) transient GPU scratch bank for RAM-hit misses
-inline constexpr float kNemoChonkMtpDraftTau = 0.35f;  // adaptive MTP early-stop confidence threshold
 inline constexpr size_t kNemoChonkHostTierChunk = size_t(512) << 20;  // 512 MiB elastic chunks
 inline constexpr size_t kNemoChonkMinDecodeReserve = size_t(384) << 20;
 
@@ -107,8 +106,10 @@ struct NemoChonkLayer {
 
     // Mixer projections (GDP or DSA-MQA) + optional row-fused BF16/F16/F32/Q8_0 super-matrices (zero extra VRAM)
     Mat wq{}, wk{}, wv{}, wo{};
-    Mat gdp_fused{};  // [q_dim + k_dim + v_dim + inner + H_gdp + R*H_gdp, hidden]
-    Mat dsa_fused{};  // [n_head*D + D + D + idx_dim + idx_n_head, hidden]
+    Mat gdp_fused{};     // [q_dim + k_dim + v_dim + inner + H_gdp + R*H_gdp, hidden]
+    Mat gdp_qk_fused{};  // 2-way Q8_0 fallback when 6-way exceeds q8_fuse_max_rows: [q_dim + k_dim, hidden]
+    Mat gdp_v_fused{};   // 2-way Q8_0 fallback: [v_dim + inner + H_gdp + R*H_gdp, hidden]
+    Mat dsa_fused{};     // [n_head*D + D + D + idx_dim + idx_n_head, hidden]
 
     // GDP weights
     Mat wg{}, w_alpha{}, w_beta{};
@@ -402,6 +403,7 @@ struct NemoChonkCuda final : Engine {
     bool host_tier_partial_ram = false;
     bool host_tier_scan_bypass = false;
     bool host_tier_copy_back = false;
+    bool cluster_nvme_spill = false;  // cluster-agreed OR of host_tier_scan_bypass across ranks (synced per request)
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;

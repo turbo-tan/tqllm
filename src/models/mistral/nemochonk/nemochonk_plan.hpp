@@ -21,7 +21,7 @@ struct NemoChonkVramPlan {
     uint64_t head_bytes = 0;             // output.weight (last rank only)
     uint64_t scratch_per_rank_bytes = 0; // activation scratch + dequant_half per rank
     uint64_t routed_expert_bytes = 0;    // total 100% routed experts across all trunk (+ optional MTP) MoE layers
-    uint64_t mtp_expert_bytes = 0;       // MTP routed expert bytes (weighted 1.6x in split_costs to match setup_experts)
+    uint64_t mtp_expert_bytes = 0;       // MTP routed expert bytes (weighted 1.6x or 3.5x under NVMe spill to match setup_experts)
     uint64_t max_expert_slot_bytes = 0;  // single expert (up + down) bank bytes
     uint64_t kv_total_bytes = 0;         // BF16 K + BF16 V + BF16 indexer K across all attention layers
     uint64_t gdp_state_bytes = 0;        // FP32 recurrent S [H, D_k, D_v] + conv1d history across all GDP layers
@@ -178,8 +178,32 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
     return plan;
 }
 
+inline constexpr float kNemoChonkMtpDraftTau1 = 0.35f;   // adaptive MTP early-stop confidence (full RAM, d=1)
+inline constexpr float kNemoChonkMtpDraftTau2 = 0.50f;   // adaptive MTP early-stop confidence (full RAM, d=2)
+inline constexpr float kNemoChonkMtpDraftTau3 = 0.65f;   // adaptive MTP early-stop confidence (full RAM, d>=3)
+inline constexpr float kNemoChonkMtpSpillTau0 = 0.48f;   // skip verify on low-confidence draft[0] under NVMe spill
+inline constexpr float kNemoChonkMtpSpillTau1 = 0.72f;   // adaptive MTP early-stop confidence (NVMe spill, d=1)
+inline constexpr float kNemoChonkMtpSpillTau2 = 0.86f;   // adaptive MTP early-stop confidence (NVMe spill, d>=2)
+
+inline constexpr float nemochonk_mtp_draft_tau(int d, bool nvme_spill) noexcept {
+    if (nvme_spill) {
+        return (d <= 0) ? kNemoChonkMtpSpillTau0 : (d == 1 ? kNemoChonkMtpSpillTau1 : kNemoChonkMtpSpillTau2);
+    }
+    if (d <= 0) return 0.0f;
+    return (d == 1) ? kNemoChonkMtpDraftTau1 : (d == 2 ? kNemoChonkMtpDraftTau2 : kNemoChonkMtpDraftTau3);
+}
+
+inline constexpr int nemochonk_mtp_max_depth(int limit, bool nvme_spill) noexcept {
+    return nvme_spill ? std::min(limit, 3) : limit;
+}
+
+inline constexpr double nemochonk_mtp_vram_spread(bool expect_nvme_spill) noexcept {
+    return expect_nvme_spill ? 3.5 : 1.6;
+}
+
 // Per-layer split weights for `--split layer`: balances dense + KV + proportional expert share across ranks.
-inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & plan, uint64_t total_free_budget = 0) {
+inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & plan, uint64_t total_free_budget = 0,
+                                                   double mtp_spread = 1.6) {
     const size_t n_layer = plan.layer_non_expert_bytes.size();
     const uint64_t fixed = plan.non_expert_bytes;
     double exp_frac = 1.0;
@@ -193,7 +217,7 @@ inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & pla
         double exp_share = double(plan.layer_expert_bytes[i]) * exp_frac;
         if (i + 1 == n_layer && plan.mtp_expert_bytes > 0) {
             const double trunk_b = double(plan.layer_expert_bytes[i] - plan.mtp_expert_bytes);
-            exp_share = trunk_b * exp_frac + double(plan.mtp_expert_bytes) * std::min(1.0, exp_frac * 1.6);
+            exp_share = trunk_b * exp_frac + double(plan.mtp_expert_bytes) * std::min(1.0, exp_frac * mtp_spread);
         }
         const uint64_t c = plan.layer_non_expert_bytes[i] + uint64_t(exp_share);
         costs[i] = std::max<uint64_t>(c, 1u);
@@ -201,7 +225,7 @@ inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & pla
     return costs;
 }
 
-inline constexpr int kNemoChonkSuperMaxPartialRam = 16384;
+inline constexpr int kNemoChonkSuperMaxPartialRam = 32768;
 
 // Transient GPU VRAM required for a layer-outer super-window of `tokens` tokens with sub-batch `batch_cap`:
 // whole_lat_h [tokens, L] FP16 + whole_lat_acc [tokens, L] FP32 + whole_weights [tokens, K] FP32 +
@@ -217,11 +241,12 @@ inline uint64_t nemochonk_super_prefill_dev_bytes(int tokens, int latent_dim, in
 }
 
 // Transient host RAM required for a layer-outer super-window of `tokens` tokens:
-// h_host [tokens, hc_mult, hidden] FP32 + pinned_ids [tokens, K] int.
-inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int hc_mult, int top_k) {
+// h_host [tokens, hc_mult, hidden] FP32 + pinned_ids [tokens, K] int + 4-slot pinned staging ring.
+inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int hc_mult, int top_k, int chunk = 512) {
     if (tokens <= 0 || hidden <= 0 || hc_mult <= 0 || top_k <= 0) return 0;
     const uint64_t t = uint64_t(tokens);
-    return t * (uint64_t(hc_mult) * uint64_t(hidden) * 4u + uint64_t(top_k) * 4u) + (uint64_t(16) << 20);
+    const uint64_t stage_b = 4u * uint64_t(std::max(1, chunk)) * uint64_t(hc_mult) * uint64_t(hidden) * 4u;
+    return t * (uint64_t(hc_mult) * uint64_t(hidden) * 4u + uint64_t(top_k) * 4u) + stage_b + (uint64_t(16) << 20);
 }
 
 // Pick the largest layer-outer super-window in [2 * chunk .. min(total, max_win)] that fits within
@@ -241,7 +266,7 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
     const uint64_t h_lim = avail_host_ram - kHostSpare;
     for (int w = capped; w >= 2 * chunk;) {
         if (nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk) <= v_lim &&
-            nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k) <= h_lim) {
+            nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk) <= h_lim) {
             return w;
         }
         if (w == 2 * chunk) break;

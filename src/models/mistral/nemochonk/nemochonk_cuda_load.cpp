@@ -433,12 +433,26 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
                 {NemoChonkRole::SsmBeta, true, 1},
             });
             if (!w.gdp_fused.p) {
-                w.wq = load_role_mat(blk, NemoChonkRole::AttnQ);
-                w.wk = load_role_mat(blk, NemoChonkRole::AttnK, /*reorder_hh=*/true, cfg.gdp_dk);
-                w.wv = load_role_mat(blk, NemoChonkRole::AttnV, /*reorder_hh=*/true, cfg.gdp_dv);
-                w.wg = load_role_mat(blk, NemoChonkRole::AttnGate);
-                w.w_alpha = load_role_mat(blk, NemoChonkRole::SsmAlpha);
-                w.w_beta = load_role_mat(blk, NemoChonkRole::SsmBeta, /*reorder_hh=*/true, 1);
+                w.gdp_qk_fused = try_load_fused(blk, {
+                    {NemoChonkRole::AttnQ, false, 0},
+                    {NemoChonkRole::AttnK, true, cfg.gdp_dk},
+                });
+                w.gdp_v_fused = try_load_fused(blk, {
+                    {NemoChonkRole::AttnV, true, cfg.gdp_dv},
+                    {NemoChonkRole::AttnGate, false, 0},
+                    {NemoChonkRole::SsmAlpha, false, 0},
+                    {NemoChonkRole::SsmBeta, true, 1},
+                });
+                if (!w.gdp_qk_fused.p) {
+                    w.wq = load_role_mat(blk, NemoChonkRole::AttnQ);
+                    w.wk = load_role_mat(blk, NemoChonkRole::AttnK, /*reorder_hh=*/true, cfg.gdp_dk);
+                }
+                if (!w.gdp_v_fused.p) {
+                    w.wv = load_role_mat(blk, NemoChonkRole::AttnV, /*reorder_hh=*/true, cfg.gdp_dv);
+                    w.wg = load_role_mat(blk, NemoChonkRole::AttnGate);
+                    w.w_alpha = load_role_mat(blk, NemoChonkRole::SsmAlpha);
+                    w.w_beta = load_role_mat(blk, NemoChonkRole::SsmBeta, /*reorder_hh=*/true, 1);
+                }
             }
             w.wo = load_role_mat(blk, NemoChonkRole::AttnOut);
             w.ssm_a = load_f32_vec(nemochonk_load_ssm_a(g, cfg, blk));
@@ -634,7 +648,12 @@ void NemoChonkCuda::allocate_state() {
 
     // Activation scratch (gate optional buffers on local layer presence to save VRAM)
     const bool any_dense = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.has_dense_ffn; });
-    const bool any_gdp_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.gdp_fused.p != nullptr; });
+    const bool any_gdp_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) {
+        return l.gdp_fused.p != nullptr || l.gdp_qk_fused.p != nullptr || l.gdp_v_fused.p != nullptr;
+    });
+    const bool any_gdp_full_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) {
+        return l.gdp_fused.p != nullptr;
+    });
     const bool any_dsa_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.dsa_fused.p != nullptr; }) ||
                                (mtp.loaded && mtp.layer.dsa_fused.p != nullptr);
     const bool any_moe_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.moe_pre_fused.p != nullptr; }) ||
@@ -684,9 +703,12 @@ void NemoChonkCuda::allocate_state() {
         gdp_beta = alloc<float>(C * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head));
         gdp_out = alloc<float>(C * size_t(cfg.gdp_inner));
         if (any_gdp_fused) {
-            const size_t gdp_fused_w = qd + kd + vd + size_t(cfg.gdp_inner) +
-                                       size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head);
-            layer_scratch_b = std::max(layer_scratch_b, C * gdp_fused_w * sizeof(float));
+            const size_t gdp_v_w = vd + size_t(cfg.gdp_inner) + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head);
+            const size_t gdp_full_w = qd + kd + gdp_v_w;
+            const size_t need_el = any_gdp_full_fused
+                ? (C * gdp_full_w)
+                : std::max(gdp_full_w, C * std::max(qd + kd, gdp_v_w));
+            layer_scratch_b = std::max(layer_scratch_b, need_el * sizeof(float));
         }
     }
 
@@ -1138,7 +1160,15 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     }
 
     std::vector<double> spread(size_t(n_local_moe), mtp.loaded ? 1.0 : 0.0);
-    if (mtp.loaded && mtp.layer.moe_idx >= 0) spread[size_t(mtp.layer.moe_idx)] = 1.6;
+    if (mtp.loaded && mtp.layer.moe_idx >= 0) {
+        // Under partial-RAM NVMe spill (e.g. Flash 422B), prioritize MTP VRAM residency so drafting avoids SSD stalls.
+        const bool expect_nvme_spill =
+            likely_partial &&
+            (ht_plan.want_bytes > 0
+                 ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, budget)
+                 : (model_all_experts_b > host_avail));
+        spread[size_t(mtp.layer.moe_idx)] = nemochonk_mtp_vram_spread(expect_nvme_spill);
+    }
     const auto plan = expert_layer_slots(budget, slot_bytes, spread, cfg.n_expert_used, cfg.n_expert);
     // Charge only lazy/unallocated VRAM in planned_exp (cpu_lane_dev_vram and transient_scratch_vram are allocated eagerly below).
     size_t planned_exp = plan.bytes + padding;
@@ -1228,11 +1258,22 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                     uint64_t foff = 0;
                     size_t fbytes = 0;
                     if (pr.map->expert_range(pr.name, uint64_t(expert), fpath, foff, fbytes) && fbytes > 0) {
-                        if (slice_buf.size() < fbytes) slice_buf.resize(fbytes);
-                        const int64_t got = pr.raw_file->read_direct_at(slice_buf.data(), fbytes, foff);
-                        if (got == int64_t(fbytes)) {
-                            raw = {slice_buf.data(), fbytes};
-                            used_direct = true;
+                        // Align file offset, length, and host pointer to 4 KiB to hit O_DIRECT zero-copy fast path.
+                        constexpr size_t kAlign = 4096;
+                        const uint64_t a_off = foff & ~uint64_t(kAlign - 1);
+                        const size_t head = size_t(foff - a_off);
+                        if (fbytes <= std::numeric_limits<size_t>::max() - head - 2u * kAlign) {
+                            const size_t a_len = (head + fbytes + kAlign - 1) & ~(kAlign - 1);
+                            const size_t need_buf = a_len + kAlign;
+                            if (slice_buf.size() < need_buf) slice_buf.resize(need_buf);
+                            const uintptr_t base = reinterpret_cast<uintptr_t>(slice_buf.data());
+                            const size_t pad = (kAlign - (base & (kAlign - 1))) & (kAlign - 1);
+                            char * aligned_dst = slice_buf.data() + pad;
+                            const int64_t got = pr.raw_file->read_direct_at(aligned_dst, a_len, a_off);
+                            if (got >= 0 && size_t(got) >= head + fbytes) {
+                                raw = {aligned_dst + head, fbytes};
+                                used_direct = true;
+                            }
                         }
                     }
                 }

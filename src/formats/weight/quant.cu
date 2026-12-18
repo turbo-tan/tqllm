@@ -683,6 +683,7 @@ static void tune_impl(const uint8_t * w4, const __half2 * sm, int rows, int k, c
         auto & tm = u4h_tuned<FMT + (DT ? 64 : 0)>();
         tm[{dev, rows, k * 2}] = best_cols[0];
         tm[{dev, rows, k * 2 + 1}] = best_cols[1];
+        u4h_tuned_gen().fetch_add(1, std::memory_order_release);
     }
     if (tqllm::debug_on("tune")) {
         std::fprintf(stderr, "u4h_tune fmt %d%s %d x %d, 1 col -> MT %d (%.1f us)\n", FMT, DT ? " tiled" : "", rows, k, best_cols[0], best_ms_cols[0] * 1000.f);

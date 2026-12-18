@@ -32,7 +32,6 @@ namespace {
 
 constexpr int kKqRows1 = 64;
 constexpr int kKqRows3 = 128;
-constexpr int kKqMatChunk = 8;
 constexpr int kMaxKslice = 64;
 constexpr int kSpinIters = 80000;
 
@@ -150,9 +149,9 @@ int proj_vec_width(const ResolvedProj & rp, size_t w_bytes, int rows, int cols) 
     }
     if (rp.kind == ProjKind::IqBank) return 6;
     if (rp.type == cpu::kK4 || rp.type == cpu::kK5 || rp.type == cpu::kK6) return 1;
-    if (rp.type == GGML_MXFP4 || rp.type == cpu::kMxfp4Split) return 5;
+    if (rp.type == GGML_MXFP4 || rp.type == cpu::kMxfp4Split) return 6;
     if (rp.type == GGML_Q8_0 || rp.type == cpu::kQ8e) return 4;
-    return kKqMatChunk;
+    return 8;
 }
 
 inline uint16_t f2bf(float v) {  // round-to-nearest-even FP32 -> BF16
@@ -182,18 +181,6 @@ inline void swiglu_range(const float * gate, const float * up, float * dst, int 
     }
 }
 
-inline void clamped_relu_sqr_range(const float * up, float * dst, int n, float rclamp) {
-    for (int j = 0; j < n; ++j) {
-        const float uv = bf_round(up[j]);
-        if (uv <= 0.0f) {
-            dst[j] = 0.0f;
-        } else {
-            const float c = (rclamp > 0.0f) ? (rclamp * std::tanh(uv / rclamp)) : uv;
-            dst[j] = c * c;
-        }
-    }
-}
-
 #if defined(__x86_64__) && !defined(_MSC_VER)
 __attribute__((target("avx2"), always_inline))
 inline __m256i f2bf_cvt8_avx2(__m256i u, __m256i exp_mask, __m256i low_mask, __m256i round_base,
@@ -204,6 +191,71 @@ inline __m256i f2bf_cvt8_avx2(__m256i u, __m256i exp_mask, __m256i low_mask, __m
     const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(u, _mm256_add_epi32(round_base, lsb)), 16);
     const __m256i spec_val = _mm256_or_si256(_mm256_srli_epi32(u, 16), _mm256_and_si256(is_nan, qnan_bit));
     return _mm256_blendv_epi8(rounded, spec_val, is_spec);
+}
+
+__attribute__((target("avx2,fma")))
+void clamped_relu_sqr_avx2(const float * up, float * dst, int n, float rclamp) {
+    const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+    const __m256i low_mask = _mm256_set1_epi32(0x0000FFFF);
+    const __m256i round_base = _mm256_set1_epi32(0x00007FFF);
+    const __m256i one_i = _mm256_set1_epi32(1);
+    const __m256i qnan_bit = _mm256_set1_epi32(0x0040);
+    const __m256i zero_i = _mm256_setzero_si256();
+    const __m256 zero_f = _mm256_setzero_ps();
+    const __m256 one_f = _mm256_set1_ps(1.0f);
+    const __m256 clamp_v = _mm256_set1_ps(rclamp);
+    const __m256 inv_clamp = _mm256_set1_ps(rclamp > 0.0f ? (1.0f / rclamp) : 0.0f);
+    const __m256 max_t = _mm256_set1_ps(10.0f);
+    const __m256 small_thresh = _mm256_set1_ps(1e-3f);
+    const __m256 neg2 = _mm256_set1_ps(-2.0f);
+    const __m256 inv_ln2 = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 ln2 = _mm256_set1_ps(0.6931471805599453f);
+    const __m256 c5 = _mm256_set1_ps(1.0f / 120.0f);
+    const __m256 c4 = _mm256_set1_ps(1.0f / 24.0f);
+    const __m256 c3 = _mm256_set1_ps(1.0f / 6.0f);
+    const __m256 c2 = _mm256_set1_ps(0.5f);
+    const __m256i bias = _mm256_set1_epi32(127);
+
+    int j = 0;
+    for (; j + 8 <= n; j += 8) {
+        const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(up + j));
+        const __m256i bf16 = f2bf_cvt8_avx2(raw, exp_mask, low_mask, round_base, one_i, qnan_bit, zero_i);
+        const __m256 uv = _mm256_castsi256_ps(_mm256_slli_epi32(bf16, 16));
+        const __m256 pos_mask = _mm256_cmp_ps(uv, zero_f, _CMP_GT_OQ);
+        if (_mm256_movemask_ps(pos_mask) == 0) {
+            _mm256_storeu_ps(dst + j, zero_f);
+            continue;
+        }
+        __m256 c = uv;
+        if (rclamp > 0.0f) {
+            const __m256 t = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(uv, inv_clamp), zero_f), max_t);
+            const __m256 z = _mm256_mul_ps(neg2, t);
+            const __m256 kf = _mm256_round_ps(_mm256_mul_ps(z, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            const __m256 r = _mm256_fnmadd_ps(kf, ln2, z);
+            __m256 p = _mm256_fmadd_ps(c5, r, c4);
+            p = _mm256_fmadd_ps(p, r, c3);
+            p = _mm256_fmadd_ps(p, r, c2);
+            p = _mm256_fmadd_ps(p, r, one_f);
+            p = _mm256_fmadd_ps(p, r, one_f);
+            const __m256i ki = _mm256_cvtps_epi32(kf);
+            const __m256 pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, bias), 23));
+            const __m256 em2x = _mm256_mul_ps(p, pow2);
+            __m256 th = _mm256_div_ps(_mm256_sub_ps(one_f, em2x), _mm256_add_ps(one_f, em2x));
+            th = _mm256_blendv_ps(th, t, _mm256_cmp_ps(t, small_thresh, _CMP_LT_OQ));
+            c = _mm256_mul_ps(clamp_v, th);
+        }
+        const __m256 sq = _mm256_mul_ps(c, c);
+        _mm256_storeu_ps(dst + j, _mm256_and_ps(sq, pos_mask));
+    }
+    for (; j < n; ++j) {
+        const float uv = bf_round(up[j]);
+        if (!(uv > 0.0f)) {
+            dst[j] = 0.0f;
+        } else {
+            const float c = (rclamp > 0.0f) ? (rclamp * std::tanh(uv / rclamp)) : uv;
+            dst[j] = c * c;
+        }
+    }
 }
 
 __attribute__((target("avx2")))
@@ -227,6 +279,25 @@ void f2bf_row_avx2(const float * src, uint16_t * dst, int n) {
     for (; i < n; ++i) dst[i] = f2bf(src[i]);
 }
 #endif
+
+inline void clamped_relu_sqr_range(const float * up, float * dst, int n, float rclamp) {
+#if defined(__x86_64__) && !defined(_MSC_VER)
+    static const bool avx2_fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    if (avx2_fma && n >= 8) {
+        clamped_relu_sqr_avx2(up, dst, n, rclamp);
+        return;
+    }
+#endif
+    for (int j = 0; j < n; ++j) {
+        const float uv = bf_round(up[j]);
+        if (!(uv > 0.0f)) {
+            dst[j] = 0.0f;
+        } else {
+            const float c = (rclamp > 0.0f) ? (rclamp * std::tanh(uv / rclamp)) : uv;
+            dst[j] = c * c;
+        }
+    }
+}
 
 inline void f2bf_row(const float * src, uint16_t * dst, int n) {
 #if defined(__x86_64__) && !defined(_MSC_VER)
@@ -394,10 +465,10 @@ template <class GetX, class GetY>
 void run_kq_rows(uint32_t type, const uint8_t * W, const uint8_t * A, int cols,
                  int r0, int r1, int nt, GetX && get_x, GetY && get_y) {
     if (nt > 1) {
-        const cpu::Xq * xs[kKqMatChunk];
-        float * ys[kKqMatChunk];
-        for (int k0 = 0; k0 < nt; k0 += kKqMatChunk) {
-            const int m = std::min(kKqMatChunk, nt - k0);
+        const cpu::Xq * xs[HostTierCpuExec::kMaxTokens];
+        float * ys[HostTierCpuExec::kMaxTokens];
+        for (int k0 = 0; k0 < nt; k0 += HostTierCpuExec::kMaxTokens) {
+            const int m = std::min(HostTierCpuExec::kMaxTokens, nt - k0);
             for (int j = 0; j < m; ++j) {
                 xs[j] = get_x(k0 + j);
                 ys[j] = get_y(k0 + j);
@@ -1263,9 +1334,15 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     }
 
     // Stage 3: down projection -> BF16 rows written directly to `out_bf16[out_row * H]`.
-    const int dn_row_blk = (ne == 1 && rd.kind == ProjKind::IqBank && threads_ >= 16)
-        ? std::clamp(((H_ + threads_ - 1) / threads_ + 3) & ~3, 32, kKqRows3)
-        : kKqRows3;
+    int dn_row_blk = kKqRows3;
+    if (rd.kind != ProjKind::X3 && threads_ > 1) {
+        if (ne == 1 && rd.kind == ProjKind::IqBank && threads_ >= 16) {
+            dn_row_blk = std::clamp(((H_ + threads_ - 1) / threads_ + 3) & ~3, 32, kKqRows3);
+        } else if (ne * ((H_ + kKqRows3 - 1) / kKqRows3) < threads_ * 2) {
+            const int target = (H_ * ne + threads_ * 2 - 1) / (threads_ * 2);
+            dn_row_blk = std::clamp((target + 15) & ~15, 32, kKqRows3);
+        }
+    }
     const int dn_blks = rd.kind == ProjKind::X3 ? (H_ / 128) : ((H_ + dn_row_blk - 1) / dn_row_blk);
     dispatch_stage(ne * dn_blks, [&](int item) {
         const int g = item / dn_blks;

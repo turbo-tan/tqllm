@@ -3,6 +3,33 @@
 #include "quant_u4h.cuh"
 
 namespace tqllm_cuda {
+template <int FmtKey>
+inline int u4h_tuned_lookup(int rows, int k, int ncols) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = 0; }
+    const int k2 = k * 2 + (ncols > 1 ? 1 : 0);
+    struct TlTuneEnt { int dev, rows, k2, mt; };
+    struct TlTuneCache { uint64_t gen; TlTuneEnt ent[64]; };
+    thread_local TlTuneCache tl{};  // zero-initialized (.tbss); gen==0 != u4h_tuned_gen() initializes dev=-1 on first use
+    const uint64_t gen = u4h_tuned_gen().load(std::memory_order_acquire);
+    if (tl.gen != gen) {
+        for (auto & e : tl.ent) e.dev = -1;
+        tl.gen = gen;
+    }
+    uint32_t h = (uint32_t(dev) * 2654435761u) ^ (uint32_t(rows) * 2246822519u) ^ (uint32_t(k2) * 3266489917u);
+    h ^= h >> 16;
+    h *= 0x7feb352du;
+    h ^= h >> 15;
+    auto & slot = tl.ent[h & 63u];
+    if (slot.dev == dev && slot.rows == rows && slot.k2 == k2) return slot.mt;
+    std::lock_guard<std::mutex> lk(u4h_tuned_mutex());
+    auto & tm = u4h_tuned<FmtKey>();
+    const auto it = tm.find({dev, rows, k2});
+    const int mt = it == tm.end() ? 1 : it->second;
+    slot = {dev, rows, k2, mt};
+    return mt;
+}
+
 template <class OUT, int FMT, bool DT>
 void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT * y, int rows, int k, int ncols,
                 cudaStream_t s, int mt, const uint32_t * rid, int ldy) {
@@ -19,12 +46,7 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
         return;
     }
     if (mt < 0 && ncols <= 8) {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = 0; }
-        std::lock_guard<std::mutex> lk(u4h_tuned_mutex());
-        auto & tm = u4h_tuned<FMT + (DT ? 64 : 0)>();
-        const auto it = tm.find({dev, rows, k * 2 + (ncols > 1 ? 1 : 0)});
-        mt = it == tm.end() ? 1 : it->second;
+        mt = u4h_tuned_lookup<FMT + (DT ? 64 : 0)>(rows, k, ncols);
     }
     if (ncols <= 8 && mt == 5) {  // MT 1 with prefetch
         u4h_matvec_k<8, OUT, 1, FMT, 1, false, 1, DT><<<(rows + 15) / 16, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);

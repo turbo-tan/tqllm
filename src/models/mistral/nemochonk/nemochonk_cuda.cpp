@@ -491,6 +491,17 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
     }
     try {
         if (host_tier && !host_tier_fitted_once) fit_host_tier();
+        {
+            int32_t local_spill = host_tier_scan_bypass ? 1 : 0;
+            if (tp) {
+                std::vector<int32_t> all_spill(size_t(tp->world()), 0);
+                tp->ctl_all_gather(&local_spill, all_spill.data(), sizeof(local_spill));
+                if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+                local_spill = 0;
+                for (int32_t v : all_spill) if (v != 0) local_spill = 1;
+            }
+            cluster_nvme_spill = (local_spill != 0);
+        }
         clear_pending_verify();
         active_images = std::move(staged_images);
         std::vector<ImageSpanKey> cur_imgs;
@@ -788,9 +799,10 @@ bool NemoChonkCuda::spec_advance() {
         spec_accepted += uint64_t(accepted);
         spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
         if (mtp_enabled && !spec_draft_explicit && spec_draft_limit >= 2) {
+            const int max_d = nemochonk_mtp_max_depth(spec_draft_limit, cluster_nvme_spill);
             const int d_used = int(draft.size());
             if (accepted == d_used && d_used == mtp_cur_depth) {
-                mtp_cur_depth = std::min(spec_draft_limit, mtp_cur_depth + 1);
+                mtp_cur_depth = std::min(max_d, mtp_cur_depth + 1);
             } else if (accepted == 0 && spec_reject_streak >= 2) {
                 mtp_cur_depth = std::max(1, mtp_cur_depth - 1);
             } else if (accepted + 2 <= d_used) {

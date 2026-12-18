@@ -281,6 +281,11 @@ void mxfp4_expert_matvec(const void * w, const void * aux, const __half * x, __n
         mxfp4_expert_matvec_k<8><<<grid, 128, 0, s>>>(
             static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
             x, y, nullptr, rows, k, ids, topk, per_expert_input);
+    } else if ((k >> 5) <= 64) {
+        const dim3 grid(unsigned((rows + 7) / 8), unsigned(n * topk), 1u);
+        mxfp4_expert_matvec_k<16><<<grid, 128, 0, s>>>(
+            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
+            x, y, nullptr, rows, k, ids, topk, per_expert_input);
     } else {
         const dim3 grid(unsigned((rows + 3) / 4), unsigned(n * topk), 1u);
         mxfp4_expert_matvec_k<32><<<grid, 128, 0, s>>>(
@@ -300,6 +305,12 @@ void mxfp4_expert_matvec2(const void * wa, const void * auxa, const void * wb, c
     if ((k >> 5) <= 24) {
         const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk), 2u);
         mxfp4_expert_matvec_k<8><<<grid, 128, 0, s>>>(
+            static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
+            static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
+            x, ya, yb, rows, k, ids, topk, false);
+    } else if ((k >> 5) <= 64) {
+        const dim3 grid(unsigned((rows + 7) / 8), unsigned(n * topk), 2u);
+        mxfp4_expert_matvec_k<16><<<grid, 128, 0, s>>>(
             static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
             static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
             x, ya, yb, rows, k, ids, topk, false);
@@ -323,6 +334,11 @@ void mxfp4_expert_matvec_dedup(const void * w, const void * aux, const __half * 
         mxfp4_expert_matvec_dedup_k<8><<<grid, 128, 0, s>>>(
             static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
             x, y, nullptr, rows, k, dmap, groups);
+    } else if ((k >> 5) <= 64) {
+        const dim3 grid(unsigned((rows + 7) / 8), unsigned(gy), 1u);
+        mxfp4_expert_matvec_dedup_k<16><<<grid, 128, 0, s>>>(
+            static_cast<const uint8_t *>(w), static_cast<const uint8_t *>(aux), nullptr, nullptr,
+            x, y, nullptr, rows, k, dmap, groups);
     } else {
         const dim3 grid(unsigned((rows + 3) / 4), unsigned(gy), 1u);
         mxfp4_expert_matvec_dedup_k<32><<<grid, 128, 0, s>>>(
@@ -341,6 +357,12 @@ void mxfp4_expert_matvec_dedup2(const void * wa, const void * auxa, const void *
     if ((k >> 5) <= 24) {
         const dim3 grid(unsigned((rows + 15) / 16), unsigned(gy), 2u);
         mxfp4_expert_matvec_dedup_k<8><<<grid, 128, 0, s>>>(
+            static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
+            static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
+            x, ya, yb, rows, k, dmap, groups);
+    } else if ((k >> 5) <= 64) {
+        const dim3 grid(unsigned((rows + 7) / 8), unsigned(gy), 2u);
+        mxfp4_expert_matvec_dedup_k<16><<<grid, 128, 0, s>>>(
             static_cast<const uint8_t *>(wa), static_cast<const uint8_t *>(auxa),
             static_cast<const uint8_t *>(wb), static_cast<const uint8_t *>(auxb),
             x, ya, yb, rows, k, dmap, groups);
