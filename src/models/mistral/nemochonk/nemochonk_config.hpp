@@ -1,0 +1,162 @@
+#pragma once
+// NemoChonk (Mistral 5 Nano 95B-A7B & Flash 422B-A24B) architecture configuration,
+// dual-dialect GGUF tensor resolver (llama.cpp PR #35028 / HF canonical AND Maya-L),
+// schema validation, and shared load-time normalization helpers (no CUDA headers).
+#include "gguf.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace tqllm {
+
+enum class NemoChonkDialect : uint8_t {
+    LlamaCpp = 0,  // Canonical 40-block GGUF (llama.cpp PR #35028 & native HF arch_nemochonk.cpp)
+    Maya = 1,      // Maya-L lossless repack (raw Megatron layers.0..71.*, raw logits/A_log, separate q/k/v conv1d)
+};
+
+enum class NemoChonkRole : uint8_t {
+    // Global tensors
+    TokenEmbd,
+    Output,
+    OutputNorm,
+    HcHeadRead,
+    // Per-block common
+    AttnNorm,
+    HcAttnRead,
+    HcAttnWrite,
+    HcAttnMix,
+    // Mixer: GDP or DSA-MQA
+    AttnQ,
+    AttnK,
+    AttnV,
+    AttnOut,
+    // GDP specific
+    AttnGate,
+    SsmAlpha,
+    SsmBeta,
+    SsmA,
+    SsmDtBias,
+    SsmNorm,
+    SsmConv1d,  // LlamaCpp merged conv1d; Maya uses separate Q/K/V conv1d below
+    MayaQConv1d,
+    MayaKConv1d,
+    MayaVConv1d,
+    // DSA Lightning Indexer specific
+    IdxQNormW,
+    IdxQNormB,
+    IdxKNormW,
+    IdxKNormB,
+    IdxAttnQB,
+    IdxAttnK,
+    IdxProj,
+    // FFN common
+    FfnNorm,
+    HcFfnRead,
+    HcFfnWrite,
+    HcFfnMix,
+    // Dense FFN
+    FfnUp,
+    FfnDown,
+    // Latent Shortcut MoE
+    HcMoeRead,
+    FfnPreExpNorm,
+    FfnGateInp,
+    ExpProbsBias,
+    FfnLatentDown,
+    FfnLatentUp,
+    FfnRoutedNorm,
+    FfnUpExps,
+    FfnDownExps,
+    FfnUpShexp,
+    FfnDownShexp,
+};
+
+struct NemoChonkLayerCfg {
+    bool is_gdp = false;       // true: GDP ('M'), false: DSA NoPE MQA ('*')
+    bool has_dense_ffn = false;  // '-'
+    bool has_moe = false;        // 'E'
+    int n_kv_heads = 0;        // 0 for GDP, 1 for DSA-MQA
+    int ff_dense = 0;          // 12288 on dense FFN layers, else 0
+    int ff_exp = 0;            // 4096 on MoE layers, else 0
+    int megatron_mixer = 0;    // Maya dialect: layers.<idx> for mixer (and MoE when has_moe)
+    int megatron_dense = -1;   // Maya dialect: layers.<idx> for dense FFN
+};
+
+struct NemoChonkConfig {
+    NemoChonkDialect dialect = NemoChonkDialect::LlamaCpp;
+    std::string arch = "nemochonk";
+
+    int n_layer = 0;          // paired trunk blocks (40 for Nano 95B)
+    int n_layer_nextn = 0;    // 0 or 1 (optional embedded MTP)
+    int hidden = 0;           // 3072
+    int vocab = 0;            // 262144
+    int max_context = 1048576;
+
+    // Attention (NoPE Sparse MQA)
+    int n_head = 0;           // 16
+    int n_kv_head = 1;        // 1
+    int head_dim = 256;       // 256
+    float rms_eps = 1e-5f;
+    float idx_norm_eps = 1e-6f;
+    float rope_theta = 10000.0f;
+
+    // DSA Lightning Indexer
+    int idx_n_head = 4;
+    int idx_head_dim = 128;
+    int idx_top_k = 2048;
+
+    // Gated DeltaProduct (GDP)
+    int gdp_n_head = 24;      // ssm.group_count == ssm.time_step_rank
+    int gdp_dk = 128;         // ssm.state_size
+    int gdp_dv = 64;          // ssm.inner_size / gdp_n_head
+    int gdp_inner = 1536;     // ssm.inner_size
+    int gdp_conv_k = 4;       // ssm.conv_kernel
+    int gdp_r = 3;            // num_householder
+    float gdp_decay_min = 0.0f;  // < 0 clamps decay g to [gdp_decay_min, 0]
+
+    // Wide Residual (Hyper-Connections)
+    int hc_mult = 3;
+    float hc_max_forget = 0.1f;
+
+    // Latent Shortcut MoE
+    int n_expert = 512;
+    int n_expert_used = 10;
+    int n_expert_shared = 1;
+    int moe_latent_dim = 768;
+    int ff_dense_default = 12288;
+    int ff_exp_default = 4096;
+    float routed_scale = 3.16f;
+    bool expert_weights_norm = true;  // NORMALIZED_SIGMOID
+    bool router_bias_on_logits = false;  // false: bias in score (sigmoid) space; true: logit space
+    float relu_clamp = 16.0f;         // (relu_clamp * tanh(relu(x) / relu_clamp))^2
+
+    std::vector<NemoChonkLayerCfg> layers;
+
+    int n_gdp_layers() const;
+    int n_attn_layers() const;
+    int n_moe_layers() const;
+    int n_dense_layers() const;
+    int gdp_conv_channels() const { return gdp_n_head * (gdp_dk + gdp_r * (gdp_dk + gdp_dv)); }
+};
+
+bool nemochonk_is_arch(const std::string & arch);
+bool is_nemochonk_gguf(const std::string & path);
+
+NemoChonkConfig nemochonk_parse_config(const GgufFile & g);
+std::string nemochonk_tensor_name(const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
+void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg);
+
+// Shared load-time normalization helpers (handle both Maya raw weights and LlamaCpp pre-transformed weights).
+std::vector<float> nemochonk_read_f32_tensor(const GgufFile & g, const std::string & name);
+std::vector<float> nemochonk_load_hc_read(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
+std::vector<float> nemochonk_load_hc_write(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
+std::vector<float> nemochonk_load_hc_mix(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
+std::vector<float> nemochonk_load_ssm_a(const GgufFile & g, const NemoChonkConfig & cfg, int blk);
+std::vector<float> nemochonk_load_conv1d(const GgufFile & g, const NemoChonkConfig & cfg, int blk);
+
+// Permute rows from Mistral (H, R, block_rows) -> canonical (R, H, block_rows) on raw row-major bytes.
+std::vector<char> nemochonk_reorder_householder_bytes(const std::vector<char> & raw, size_t row_bytes,
+                                                      int H, int R, int block_rows);
+
+}  // namespace tqllm

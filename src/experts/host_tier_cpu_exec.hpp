@@ -21,6 +21,11 @@
 
 namespace tqllm {
 
+enum class HostTierMoeAct : uint8_t {
+    SwiGLU = 0,
+    ClampedReluSqr = 1,  // 2-projection MoE (no gate; piece[0..1] == 0): (clamp_tanh(relu(up), relu_clamp))^2
+};
+
 struct HostTierCpuLayerDesc {
     uint32_t gate_type = 0;
     uint32_t up_type = 0;
@@ -29,6 +34,8 @@ struct HostTierCpuLayerDesc {
     // [0] gate_w, [1] gate_aux, [2] up_w, [3] up_aux, [4] down_w, [5] down_aux.
     size_t piece[6] = {};
     float swiglu_limit = 0.0f;
+    HostTierMoeAct activation = HostTierMoeAct::SwiGLU;
+    float relu_clamp = 0.0f;
 };
 
 struct HostTierCpuAssignment {

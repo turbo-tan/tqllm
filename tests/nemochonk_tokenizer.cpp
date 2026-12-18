@@ -1,0 +1,331 @@
+// Unit tests for Tekken v15 (tekken-num3) pre-tokenizer, Maya-L auto-detect,
+// Mistral [THINK]/[/THINK]/[TOOL_CALLS]/[ARGS] serving & StreamWriter, and NemoChonk Jinja effort detection.
+#include "jinja_template.hpp"
+#include "session.hpp"
+#include "tqllm/tokenizer.hpp"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#define CHECK(cond)                                                                             \
+    do {                                                                                        \
+        if (!(cond)) {                                                                          \
+            std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+            std::abort();                                                                       \
+        }                                                                                       \
+    } while (0)
+
+namespace {
+
+// Minimal GGUF v3 writer for synthetic tokenizer fixtures
+struct MiniGguf {
+    std::vector<char> body;
+    uint64_t n_kv = 0;
+
+    template <typename T>
+    void put(T v) {
+        const size_t at = body.size();
+        body.resize(at + sizeof(T));
+        std::memcpy(body.data() + at, &v, sizeof(T));
+    }
+    void put_str(const std::string & s) {
+        put<uint64_t>(s.size());
+        body.insert(body.end(), s.begin(), s.end());
+    }
+    void kv_str(const std::string & k, const std::string & v) {
+        ++n_kv;
+        put_str(k);
+        put<uint32_t>(8);  // GGUF_TYPE_STRING
+        put_str(v);
+    }
+    void kv_u32(const std::string & k, uint32_t v) {
+        ++n_kv;
+        put_str(k);
+        put<uint32_t>(4);  // GGUF_TYPE_UINT32
+        put<uint32_t>(v);
+    }
+    void kv_bool(const std::string & k, bool v) {
+        ++n_kv;
+        put_str(k);
+        put<uint32_t>(7);  // GGUF_TYPE_BOOL
+        put<uint8_t>(v ? 1 : 0);
+    }
+    void kv_str_arr(const std::string & k, const std::vector<std::string> & arr) {
+        ++n_kv;
+        put_str(k);
+        put<uint32_t>(9);  // GGUF_TYPE_ARRAY
+        put<uint32_t>(8);  // element type STRING
+        put<uint64_t>(arr.size());
+        for (const auto & s : arr) put_str(s);
+    }
+    void kv_i32_arr(const std::string & k, const std::vector<int32_t> & arr) {
+        ++n_kv;
+        put_str(k);
+        put<uint32_t>(9);  // GGUF_TYPE_ARRAY
+        put<uint32_t>(5);  // element type INT32
+        put<uint64_t>(arr.size());
+        for (int32_t v : arr) put<int32_t>(v);
+    }
+    void write(const std::filesystem::path & path) const {
+        std::ofstream out(path, std::ios::binary);
+        CHECK(out.good());
+        const uint32_t magic = 0x46554747u, ver = 3;
+        const uint64_t n_tensors = 0;
+        out.write(reinterpret_cast<const char *>(&magic), 4);
+        out.write(reinterpret_cast<const char *>(&ver), 4);
+        out.write(reinterpret_cast<const char *>(&n_tensors), 8);
+        out.write(reinterpret_cast<const char *>(&n_kv), 8);
+        out.write(body.data(), std::streamsize(body.size()));
+        CHECK(out.good());
+    }
+};
+
+// GPT-2 byte-to-unicode table for printable ASCII + basic specials
+std::string gpt2_encode_ascii(const std::string & s) {
+    std::string out;
+    for (unsigned char c : s) {
+        if (c == ' ') out += "\xC4\xA0";  // U+0120 (GPT-2 space)
+        else if (c == '\n') out += "\xC4\x8A";  // U+010A (GPT-2 newline)
+        else out.push_back(char(c));
+    }
+    return out;
+}
+
+std::filesystem::path write_tekken_gguf(const std::filesystem::path & path, const std::string & pre,
+                                        bool add_maya_tekken_json) {
+    MiniGguf g;
+    g.kv_str("general.architecture", "nemochonk");
+    g.kv_str("tokenizer.ggml.model", "gpt2");
+    g.kv_str("tokenizer.ggml.pre", pre);
+    g.kv_bool("tokenizer.ggml.ignore_merges", true);
+    if (add_maya_tekken_json) {
+        g.kv_str("nemochonk.tekken_config_json",
+                 R"JSON({"pattern":"[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))"})JSON");
+    }
+
+    // Build vocabulary:
+    // 0: <unk>, 1: <s>, 2: </s>, 3: [THINK], 4: [/THINK], 5: [TOOL_CALLS], 6: [ARGS]
+    // 7..134: printable ASCII bytes + space/newline
+    // extra multi-char tokens for testing 3-digit grouping and words/JSON
+    std::vector<std::string> tokens = {
+        "<unk>", "<s>", "</s>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"
+    };
+    std::vector<int32_t> types = {3, 3, 3, 3, 3, 3, 3};
+
+    auto add_tok = [&](const std::string & raw) {
+        tokens.push_back(gpt2_encode_ascii(raw));
+        types.push_back(1);
+    };
+    // All single ASCII chars 32..126 + '\n'
+    for (int c = 32; c <= 126; ++c) add_tok(std::string(1, char(c)));
+    add_tok("\n");
+    // Multi-digit tokens: 12, 23, 34, 45, 56, 67, 123, 234, 345, 456, 567
+    for (const char * s : {"12", "23", "34", "45", "56", "67", "123", "234", "345", "456", "567", "789",
+                           "Sure!", "reason", "get_weather", "get_time", "Paris", "UTC"}) {
+        add_tok(s);
+    }
+
+    g.kv_str_arr("tokenizer.ggml.tokens", tokens);
+    g.kv_i32_arr("tokenizer.ggml.token_type", types);
+    g.kv_u32("tokenizer.ggml.bos_token_id", 1);
+    g.kv_u32("tokenizer.ggml.eos_token_id", 2);
+    g.kv_bool("tokenizer.ggml.add_bos_token", false);
+    g.write(path);
+    return path;
+}
+
+void check_num3_grouping(const tqllm::Tokenizer & tok) {
+    // 1234 -> "1" + "234" (2 tokens, NOT "123" + "4"!)
+    const auto t1234 = tok.encode("1234");
+    CHECK(t1234.size() == 2);
+    CHECK(tok.decode({t1234[0]}) == "1");
+    CHECK(tok.decode({t1234[1]}) == "234");
+
+    // 12345 -> "12" + "345"
+    const auto t12345 = tok.encode("12345");
+    CHECK(t12345.size() == 2);
+    CHECK(tok.decode({t12345[0]}) == "12");
+    CHECK(tok.decode({t12345[1]}) == "345");
+
+    // 123456 -> "123" + "456"
+    const auto t123456 = tok.encode("123456");
+    CHECK(t123456.size() == 2);
+    CHECK(tok.decode({t123456[0]}) == "123");
+    CHECK(tok.decode({t123456[1]}) == "456");
+
+    // 1234567 -> "1" + "234" + "567"
+    const auto t1234567 = tok.encode("1234567");
+    CHECK(t1234567.size() == 3);
+    CHECK(tok.decode({t1234567[0]}) == "1");
+    CHECK(tok.decode({t1234567[1]}) == "234");
+    CHECK(tok.decode({t1234567[2]}) == "567");
+
+    // Special token IDs
+    CHECK(tok.special_id("[THINK]") == 3u);
+    CHECK(tok.special_id("[/THINK]") == 4u);
+    CHECK(tok.special_id("[TOOL_CALLS]") == 5u);
+    CHECK(tok.special_id("[ARGS]") == 6u);
+}
+
+void test_mistral_serving(const tqllm::Tokenizer & tok) {
+    auto & so = tqserve::serve_options();
+    const auto saved_so = so;
+    so.think_open = "[THINK]";
+    so.think_close = "[/THINK]";
+    so.mistral_tools = true;
+    so.verbatim_effort = true;
+
+    // Sequence: [THINK] reason [/THINK] Sure! [TOOL_CALLS] get_weather [ARGS] {"city":"Paris"} [TOOL_CALLS] get_time [ARGS] {"tz":"UTC"} </s>
+    std::vector<uint32_t> gen;
+    auto push = [&](const std::vector<uint32_t> & v) { gen.insert(gen.end(), v.begin(), v.end()); };
+    gen.push_back(tok.special_id("[THINK]"));
+    push(tok.encode("reason"));
+    gen.push_back(tok.special_id("[/THINK]"));
+    push(tok.encode("Sure!"));
+    gen.push_back(tok.special_id("[TOOL_CALLS]"));
+    push(tok.encode("get_weather"));
+    gen.push_back(tok.special_id("[ARGS]"));
+    push(tok.encode(R"({"city":"Paris"})"));
+    gen.push_back(tok.special_id("[TOOL_CALLS]"));
+    push(tok.encode("get_time"));
+    gen.push_back(tok.special_id("[ARGS]"));
+    push(tok.encode(R"({"tz":"UTC"})"));
+    gen.push_back(tok.eos_id());
+
+    tqserve::ChatRequest req;
+    req.chat = true;
+    req.tools = true;
+    req.thinking = true;
+    req.max_tokens = 256;
+
+    tqserve::DecodeResult res;
+    tqserve::finish(tok, req, gen, res);
+    CHECK(res.reasoning == "reason");
+    CHECK(res.text == "Sure!");
+    CHECK(res.finish_reason == "tool_calls");
+    CHECK(res.tool_calls.size() == 2);
+    CHECK(res.tool_calls[0].name == "get_weather");
+    CHECK(res.tool_calls[0].arguments == R"({"city":"Paris"})");
+    CHECK(res.tool_calls[1].name == "get_time");
+    CHECK(res.tool_calls[1].arguments == R"({"tz":"UTC"})");
+
+    // Verify StreamWriter holds back everything once [TOOL_CALLS] arrives and emits tool_calls in close().
+    std::string sse;
+    std::string streamed_reasoning, streamed_content;
+    tqserve::StreamWriter sw(tok, req, "nemochonk", [&](const std::string & chunk) {
+        sse += chunk;
+        if (chunk.rfind("data: {", 0) == 0) {
+            const auto nl = chunk.find('\n');
+            const std::string body = chunk.substr(6, nl == std::string::npos ? std::string::npos : nl - 6);
+            const auto j = tqllm::parse_json(body);
+            if (const auto * ch = j.get("choices"); ch && ch->kind == tqllm::Json::Array && !ch->arr.empty()) {
+                if (const auto * d = ch->arr[0].get("delta"); d && d->kind == tqllm::Json::Object) {
+                    if (const auto * rc = d->get("reasoning_content"); rc && rc->kind == tqllm::Json::String)
+                        streamed_reasoning += rc->str;
+                    if (const auto * c = d->get("content"); c && c->kind == tqllm::Json::String)
+                        streamed_content += c->str;
+                }
+            }
+        }
+        return true;
+    });
+    for (size_t k = 1; k <= gen.size(); ++k) {
+        CHECK(sw.update(std::vector<uint32_t>(gen.begin(), gen.begin() + ptrdiff_t(k))));
+    }
+    // Before close(), neither tool name nor args JSON may leak into streamed content!
+    CHECK(sse.find("get_weather") == std::string::npos);
+    CHECK(sse.find("Paris") == std::string::npos);
+    CHECK(streamed_reasoning == "reason");
+    CHECK(streamed_content == "Sure!");
+    CHECK(sw.close(res));
+    CHECK(sse.find("\"tool_calls\"") != std::string::npos);
+    CHECK(sse.find("get_weather") != std::string::npos);
+    CHECK(sse.find("get_time") != std::string::npos);
+
+    // Check Jinja template effort detection + parse_request mapping for NemoChonk's low/high/max template
+    const std::string tmpl = R"(
+        {%- set effort = reasoning_effort | default('high', true) -%}
+        {%- if effort not in ['low', 'high', 'max'] -%}
+            {{- raise_exception('reasoning_effort must be low, high or max') -}}
+        {%- endif -%}
+        {{- '[MODEL_SETTINGS]' + ({'reasoning_effort': effort} | tojson) + '[/MODEL_SETTINGS][INST]' + messages[0].content + '[/INST]' -}}
+    )";
+    const auto te = tqserve::detect_template_effort(tmpl);
+    CHECK(te.has_effort);
+    CHECK(te.has_max);
+    CHECK(te.verbatim);
+    CHECK(te.default_effort == "high");
+
+    auto tpl = std::make_shared<tqserve::JinjaTemplate>(tmpl);
+    const auto renderer = tqserve::chat_parts_renderer(tpl, "<s>", "</s>");
+    {
+        const auto pr = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"medium"})",
+            64, "", true, true, "high", &renderer, nullptr);
+        CHECK(pr.ok);
+        CHECK(!pr.thinking);  // prompt ends with [/INST], not [THINK]
+        CHECK(pr.prompt_text.find("\"high\"") != std::string::npos);
+    }
+    {
+        const auto pr = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})",
+            64, "", true, true, "high", &renderer, nullptr);
+        CHECK(pr.ok);
+        CHECK(!pr.thinking);
+        CHECK(pr.prompt_text.find("\"max\"") != std::string::npos);
+    }
+    // When req.thinking == false (NemoChonk prompt ends with [/INST]):
+    //   1) [THINK]...[/THINK]answer still splits cleanly via opens_thinking()
+    //   2) Direct answer without [THINK] stays in content (not trapped in reasoning_content!)
+    {
+        tqserve::ChatRequest req_auto = req;
+        req_auto.thinking = false;
+        tqserve::DecodeResult r1;
+        tqserve::finish(tok, req_auto, gen, r1);
+        CHECK(r1.reasoning == "reason");
+        CHECK(r1.text == "Sure!");
+        CHECK(r1.tool_calls.size() == 2);
+
+        std::vector<uint32_t> direct = tok.encode("Sure!");
+        direct.push_back(tok.eos_id());
+        tqserve::DecodeResult r2;
+        tqserve::finish(tok, req_auto, direct, r2);
+        CHECK(r2.reasoning.empty());
+        CHECK(r2.text == "Sure!");
+        CHECK(r2.finish_reason == "stop");
+    }
+
+    so = saved_so;
+}
+
+}  // namespace
+
+int main() {
+    const auto dir = std::filesystem::temp_directory_path() / "tqllm_test_nemochonk_tok";
+    std::filesystem::create_directories(dir);
+
+    // 1. Canonical tekken-num3 GGUF
+    const auto p1 = write_tekken_gguf(dir / "tekken_num3.gguf", "tekken-num3", false);
+    tqllm::Tokenizer tok1;
+    tok1.load(p1.string());
+    check_num3_grouping(tok1);
+
+    // 2. Maya-L GGUF (pre="tekken" + nemochonk.tekken_config_json v15 regex auto-detect)
+    const auto p2 = write_tekken_gguf(dir / "maya_tekken.gguf", "tekken", true);
+    tqllm::Tokenizer tok2;
+    tok2.load(p2.string());
+    check_num3_grouping(tok2);
+
+    // 3. Mistral [THINK] + [TOOL_CALLS]/[ARGS] serving & StreamWriter
+    test_mistral_serving(tok1);
+
+    std::filesystem::remove_all(dir);
+    std::printf("nemochonk-tokenizer: PASS\n");
+    return 0;
+}

@@ -1,0 +1,46 @@
+# NemoChonk (Mistral 5 Nano 95B-A7B / Flash 422B-A24B)
+
+[Supported models](../SUPPORTED.md) / [Documentation](../README.md)
+
+## Overview
+
+NemoChonk is Mistral's hybrid linear-recurrent + sparse-attention Latent Shortcut MoE architecture (`mistralai/NemoChonk-Nano-95B-A7B-Preview`):
+
+- **Hybrid trunk (40 paired blocks / 72 Megatron entries for Nano 95B)**:
+  - **32 Gated DeltaProduct (GDP)** layers (`H=24`, `D_k=128`, `D_v=64`, `R=3` Householder updates, causal `conv1d k=4`, Mamba-2 gate + per-head RMSNorm). Total FP32 recurrent state across all 32 layers is **30.2 MiB**.
+  - **8 DSA NoPE Sparse MQA** layers (`n_head=16`, `n_kv_head=1`, `head_dim=256`, NoPE, Lightning Indexer `h=4, d=128, top_k=2048`). Total KV + indexer cache is **0.375 GiB @ 32K** and **1.50 GiB @ 128K**.
+  - **4 Dense FFN** layers (`hidden_dim=12288`) + **28 Latent Shortcut MoE** layers (`512` routed experts top-10, `latent_dim=768`, `expert_ff=4096`, 2 projections `up`/`down` with clamped squared-ReLU `(16 * tanh(relu(x) / 16))^2`, 1 shared expert, `NORMALIZED_SIGMOID` + `router_biases` + `routed_scale=3.16`).
+- **3-stream Wide Residual**: weighted read + RMSNorm, diagonal retention write (`mix @ S + w_write * update`).
+- **Tekken v15 tokenizer (`tekken-num3`)**: 262,144 vocab with right-to-left 3-digit grouping and Mistral special tokens (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`).
+
+## Supported checkpoint formats
+
+All three lossless / standard formats load directly in the same engine:
+
+1. **Official Mistral HF consolidated folder** (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, 63.3 GB): pass the folder path directly to `tqserve` or `nemochonk-ref` (`params.json` + `tekken.json` + `consolidated-*.safetensors`). Routed MXFP4 experts stay compressed and are repacked lazily per expert from Mistral interleaved nibbles to `GGML_MXFP4` split-half.
+2. **Maya-L lossless GGUF** (`peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF`): raw Megatron tensor layout (`layers.0..71.*`), normalized automatically on load.
+3. **Standard `llama.cpp` GGUF** (`PR #35028` / `blk.0..39.*`, e.g. MXFP4, K-quants, IQ): canonical 40-block GGUF layout.
+
+## Running on 2x RTX 3090 (48 GiB VRAM) + 128 GiB RAM
+
+With `--split layer`, `tqllm` balances the 40 blocks across both GPUs, keeps `token_embd.weight` host-resident, fills spare VRAM with hot routed-expert banks (`MixedExpertCache`), caches cold routed experts in pinned host RAM (`HostExpertTier`), and overlaps cold-expert CPU execution (`HostTierCpuExec` with `ClampedReluSqr`) behind the mixer + shared expert via Shortcut-MoE routing:
+
+```bash
+# Terminal 1 (rank 0, GPU 0, serves OpenAI API on port 8080)
+CUDA_VISIBLE_DEVICES=0 ./build/tqserve \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --split layer --tp-rank 0 --tp-world 2 --tp-port 29600 \
+  --context 65536 --host 0.0.0.0 --port 8080
+
+# Terminal 2 (rank 1, GPU 1, follower)
+CUDA_VISIBLE_DEVICES=1 ./build/tqserve \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
+  --split layer --tp-rank 1 --tp-world 2 --tp-peer 127.0.0.1 --tp-port 29600 \
+  --context 65536
+```
+
+## CPU reference & schema check
+
+```bash
+./build/nemochonk-ref --model /path/to/NemoChonk-Nano-95B-A7B-Preview --schema-only --ctx 65536
+```

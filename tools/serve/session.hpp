@@ -11,6 +11,7 @@
 #endif
 #include <src/core/debug.hpp>
 #include "json_out.hpp"
+#include "mistral_tools.hpp"
 #include "readouts.hpp"
 #include "tool_opener.hpp"
 #include "reply_text.hpp"
@@ -59,6 +60,7 @@ struct ServeOptions {
     bool think_off_ends_at_close = false;
     bool keep_high = false;  // Inkling-2: template-native effort levels + Inkling-2 bare-name tool-call extraction
     bool verbatim_effort = false;  // template has its own reasoning_effort levels (e.g. DeepSeek-V4.1 low/medium/high/max/1..100, no xhigh): pass verbatim without changing tool-call parsing
+    bool mistral_tools = false;  // Mistral Tekken v15 (NemoChonk): [TOOL_CALLS]<name>[ARGS]<json> special-token tool calls + low/high/max effort
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
@@ -520,6 +522,12 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 if (effort == "minimal") effort = "low";
                 if (effort == "none") effort = "off";
                 if (effort == "high" || effort == "max") effort = "xhigh";
+            } else if (serve_options().mistral_tools) {
+                // Mistral NemoChonk template accepts only low, high, max (no medium/off/none/xhigh).
+                if (!req.thinking && !effort_named) effort = "low";
+                if (effort == "medium") effort = "high";
+                else if (effort == "off" || effort == "none" || effort == "minimal") effort = "low";
+                else if (effort == "xhigh") effort = "max";
             }
             std::string effort_text;
             if (req.thinking && !verbatim) {
@@ -554,12 +562,13 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 // active reasoning_effort (e.g. Qwen4).
                 const bool server_kwargs_effort = default_kwargs && default_kwargs->kind == tqllm::Json::Object &&
                                                   default_kwargs->get("reasoning_effort");
-                const bool verbatim_req = verbatim && req_eff &&
+                const bool verbatim_req = verbatim && !serve_options().mistral_tools && req_eff &&
                                           (req_eff->kind == tqllm::Json::Number || req_eff->kind == tqllm::Json::String);
                 if (verbatim_req) {
                     put("reasoning_effort", *req_eff);
-                } else if ((effort_named || (!server_kwargs_effort && req.thinking)) &&
-                           (verbatim || !(effort_named && effort == "medium")) && (req.thinking || effort == "off")) {
+                } else if (serve_options().mistral_tools ||
+                           ((effort_named || (!server_kwargs_effort && req.thinking)) &&
+                            (verbatim || !(effort_named && effort == "medium")) && (req.thinking || effort == "off"))) {
                     tqllm::Json ev;
                     ev.kind = tqllm::Json::String;
                     ev.str = effort;
@@ -612,6 +621,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     req.prompt_text += serve_options().think_off.empty() ? close_open_thinking(req.prompt_text) : serve_options().think_off;
                     req.answer_open = !serve_options().think_off.empty() && serve_options().think_off_ends_at_close;
                 }
+                if (serve_options().mistral_tools && close_open_thinking(req.prompt_text).empty()) req.thinking = false;
                 req.ok = true;
                 return req;
             }
@@ -1190,7 +1200,7 @@ struct AnswerEnd {  // spec loops: the answer message ended (answer_open), so de
 inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & output,
                             DecodeResult & result) {
     if (!req.thinking && !opens_thinking(tokenizer, output)) return;
-    static const auto think_end = tokenizer.encode(serve_options().think_close);
+    const auto think_end = tokenizer.encode(serve_options().think_close);
     const auto at = think_end.size() == 1 ? std::find(output.begin(), output.end(), think_end[0]) : output.end();
     result.reasoning = trim(tokenizer.decode({output.begin(), at}));
     result.text = at == output.end() ? std::string() : tokenizer.decode({at + 1, output.end()});
@@ -1243,7 +1253,10 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
         }
         split_reasoning(tokenizer, req, output, result);
         if (req.tools) {  // the prose before a tool call is trimmed; trim without one too, so a stream can match before it knows
-            extract_tool_calls(result, &req.string_params);
+            if (!extract_mistral_tool_calls_impl<decltype(&trim), decltype(&opens_thinking), ToolCall>(
+                    tokenizer, req, output, result, serve_options().think_close, &trim, &opens_thinking)) {
+                extract_tool_calls(result, &req.string_params);
+            }
             result.text = trim(result.text);
         }
     }
@@ -1685,6 +1698,10 @@ public:
             const auto to = tok_.encode(serve_options().think_open);
             open_id_ = to.size() == 1 ? int64_t(to[0]) : -1;
         }
+        if (req.tools) {
+            const uint32_t tcid = tok_.special_id("[TOOL_CALLS]");
+            tool_calls_id_ = (tcid != ~0u) ? int64_t(tcid) : -1;
+        }
     }
     // One delta per new token (clients count deltas as tokens). Incremental: each token's bytes are appended once and
     // only the still-unstable tail (incomplete UTF-8, a possible stop or tool-marker prefix, trailing whitespace) is looked
@@ -1802,6 +1819,8 @@ private:
         if (!thinking_ && int64_t(t) == end_id_) {done_ = true; return;}  // answer_open: the answer message ended
         ++taken_;
         if (thinking_ && !in_answer_ && think_id_ >= 0 && int64_t(t) == think_id_) {in_answer_ = true; return;}
+        if ((!thinking_ || in_answer_) && tool_calls_id_ >= 0 && int64_t(t) == tool_calls_id_) {in_tool_calls_ = true; return;}
+        if (in_tool_calls_) return;
         std::string & raw = thinking_ && !in_answer_ ? rraw_ : araw_;
         const size_t from = raw.size();
         raw += tok_.decode({t});
@@ -1900,8 +1919,8 @@ private:
     size_t hold_ = 0, seen_ = 0, answer_size_ = 0;
     bool role_sent_ = false;
     // incremental update() state
-    int64_t think_id_ = -1, end_id_ = -1;
-    bool done_ = false, in_answer_ = false, thinking_ = false;  // thinking_: the request thinks, or the reply opened a thinking message
+    int64_t think_id_ = -1, end_id_ = -1, tool_calls_id_ = -1;
+    bool done_ = false, in_answer_ = false, thinking_ = false, in_tool_calls_ = false;  // thinking_: the request thinks, or the reply opened a thinking message
     int64_t open_id_ = -1;
     size_t taken_ = 0;
     std::string rraw_, araw_;

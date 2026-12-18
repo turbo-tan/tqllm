@@ -588,6 +588,16 @@ int main(int argc, char ** argv) {
             if (!reasoning_set) reasoning = true;  // the template always opens a thinking message
             so.keep_high = true;
         }
+        if (tokenizer.special_id("[THINK]") != ~0u && tokenizer.special_id("[/THINK]") != ~0u &&
+            tokenizer.special_id("[TOOL_CALLS]") != ~0u) {  // Mistral NemoChonk (Tekken v15): [THINK]/[/THINK], [TOOL_CALLS]/[ARGS], low|high|max
+            auto & so = tqserve::serve_options();
+            so.think_open = "[THINK]";
+            so.think_close = "[/THINK]";
+            so.mistral_tools = true;
+            so.verbatim_effort = true;
+            if (!effort_set) effort = "high";
+            if (!reasoning_set) reasoning = true;
+        }
         std::string plugins_json;  // /health "plugins" (only when --plugin was given)
 #if !TQLLM_WITH_CUDA
         if (!engine.plugins.empty()) throw std::runtime_error("--plugin (weight-format plugins) needs a CUDA build");
@@ -988,8 +998,10 @@ int main(int argc, char ** argv) {
 
         if (monitor) {  // levels: the template's reasoning_effort, or the native Qwen layout where the server writes the effort text
             if (tqserve::serve_options().verbatim_effort) {
-                std::vector<std::string> lvls = {"low", "medium", "high"};
-                if (template_has_max) lvls.push_back("max");
+                std::vector<std::string> lvls = tqserve::serve_options().mistral_tools
+                    ? std::vector<std::string>{"low", "high"}
+                    : std::vector<std::string>{"low", "medium", "high"};
+                if (template_has_max || tqserve::serve_options().mistral_tools) lvls.push_back("max");
                 monitor->reasoning(reasoning, lvls, effort);
             } else {
                 std::string def = effort == "minimal" ? "low" : (effort == "high" || effort == "max") ? "xhigh" : effort;

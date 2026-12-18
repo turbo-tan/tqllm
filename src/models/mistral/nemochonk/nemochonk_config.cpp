@@ -1,0 +1,532 @@
+#include "nemochonk_config.hpp"
+
+#include "dequant.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace tqllm {
+namespace {
+
+float fn_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+std::vector<NemoChonkLayerCfg> parse_hybrid_pattern(const std::string & pattern, int n_kv_heads, int ff_dense, int ff_exp) {
+    std::vector<NemoChonkLayerCfg> out;
+    size_t i = 0;
+    while (i < pattern.size()) {
+        const char c = pattern[i];
+        if (c != 'M' && c != '*')
+            throw std::runtime_error("nemochonk: invalid hybrid_layer_pattern char at index " + std::to_string(i));
+        NemoChonkLayerCfg lc;
+        lc.is_gdp = (c == 'M');
+        lc.n_kv_heads = lc.is_gdp ? 0 : n_kv_heads;
+        lc.megatron_mixer = int(i);
+        ++i;
+        if (i < pattern.size() && (pattern[i] == '-' || pattern[i] == 'E')) {
+            if (pattern[i] == '-') {
+                lc.has_dense_ffn = true;
+                lc.ff_dense = ff_dense;
+                lc.megatron_dense = int(i);
+            } else {
+                lc.has_moe = true;
+                lc.ff_exp = ff_exp;
+            }
+            ++i;
+        }
+        out.push_back(lc);
+    }
+    return out;
+}
+
+void check_tensor(const GgufFile & g, const std::string & name, const std::vector<uint64_t> & want_ne,
+                  bool allow_squeezed = false) {
+    const auto it = g.tensors.find(name);
+    if (it == g.tensors.end())
+        throw std::runtime_error("nemochonk: missing required tensor " + name);
+    const auto & t = it->second;
+    // Allow trailing singleton dimensions (e.g. llama.cpp writes 4-D (3072, 1, 1, 1) for 1-D norms).
+    std::vector<uint64_t> norm_ne = t.ne;
+    while (norm_ne.size() > want_ne.size() && norm_ne.back() == 1) norm_ne.pop_back();
+    if (norm_ne == want_ne) return;
+    if (allow_squeezed) {
+        std::vector<uint64_t> sq;
+        for (uint64_t d : t.ne) if (d != 1) sq.push_back(d);
+        if (sq == want_ne) return;
+    }
+    throw std::runtime_error("nemochonk: tensor " + name + " has shape " + gguf_shape_string(t) +
+                             ", expected " + std::to_string(want_ne.size()) + "-D matching config");
+}
+
+}  // namespace
+
+int NemoChonkConfig::n_gdp_layers() const {
+    int c = 0;
+    for (const auto & l : layers) if (l.is_gdp) ++c;
+    return c;
+}
+int NemoChonkConfig::n_attn_layers() const {
+    int c = 0;
+    for (const auto & l : layers) if (!l.is_gdp) ++c;
+    return c;
+}
+int NemoChonkConfig::n_moe_layers() const {
+    int c = 0;
+    for (const auto & l : layers) if (l.has_moe) ++c;
+    return c;
+}
+int NemoChonkConfig::n_dense_layers() const {
+    int c = 0;
+    for (const auto & l : layers) if (l.has_dense_ffn) ++c;
+    return c;
+}
+
+bool nemochonk_is_arch(const std::string & arch) {
+    return arch == "nemochonk";
+}
+
+bool is_nemochonk_gguf(const std::string & path) {
+    try {
+        return nemochonk_is_arch(gguf_architecture(path));
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
+    const std::string arch = g.str("general.architecture");
+    if (!nemochonk_is_arch(arch))
+        throw std::runtime_error("nemochonk: unexpected general.architecture '" + arch + "'");
+
+    NemoChonkConfig cfg;
+    cfg.arch = arch;
+    const bool is_maya = g.tensors.count("tok_embeddings.weight") > 0 ||
+                         g.tensors.count("wide_residual_readout.read_logit") > 0;
+    cfg.dialect = is_maya ? NemoChonkDialect::Maya : NemoChonkDialect::LlamaCpp;
+
+    auto num_any = [&](const std::vector<const char *> & keys, double fallback, bool required = false) -> double {
+        for (const char * k : keys) {
+            if (g.has(k)) return g.num(k);
+        }
+        if (required) throw std::runtime_error(std::string("nemochonk: missing required metadata key ") + keys.front());
+        return fallback;
+    };
+
+    cfg.hidden = int(num_any({"nemochonk.embedding_length", "nemochonk.params.dim"}, 0, true));
+    cfg.max_context = int(num_any({"nemochonk.context_length", "nemochonk.params.max_position_embeddings"}, 1048576));
+    cfg.n_head = int(num_any({"nemochonk.attention.head_count", "nemochonk.params.n_heads"}, 0, true));
+    cfg.head_dim = int(num_any({"nemochonk.attention.key_length", "nemochonk.params.head_dim"}, 256));
+    cfg.rms_eps = float(num_any({"nemochonk.attention.layer_norm_rms_epsilon", "nemochonk.params.norm_eps"}, 1e-5));
+    cfg.idx_norm_eps = float(num_any({"nemochonk.attention.layer_norm_epsilon", "nemochonk.params.dsa.norm_eps"}, 1e-6));
+    cfg.rope_theta = float(num_any({"nemochonk.rope.freq_base", "nemochonk.params.rope_theta"}, 10000.0));
+
+    cfg.idx_n_head = int(num_any({"nemochonk.attention.indexer.head_count", "nemochonk.params.dsa.n_heads"}, 4));
+    cfg.idx_head_dim = int(num_any({"nemochonk.attention.indexer.key_length", "nemochonk.params.dsa.head_dim"}, 128));
+    cfg.idx_top_k = int(num_any({"nemochonk.attention.indexer.top_k", "nemochonk.params.dsa.topk"}, 2048));
+
+    cfg.gdp_conv_k = int(num_any({"nemochonk.ssm.conv_kernel", "nemochonk.params.gdp.conv_kernel_size"}, 4));
+    cfg.gdp_n_head = int(num_any({"nemochonk.ssm.group_count", "nemochonk.params.gdp.n_qk_heads"}, 24));
+    cfg.gdp_dk = int(num_any({"nemochonk.ssm.state_size", "nemochonk.params.gdp.qk_head_dim"}, 128));
+    if (g.has("nemochonk.ssm.inner_size")) {
+        cfg.gdp_inner = int(g.num("nemochonk.ssm.inner_size"));
+        cfg.gdp_dv = cfg.gdp_n_head > 0 ? cfg.gdp_inner / cfg.gdp_n_head : 0;
+    } else {
+        cfg.gdp_dv = int(num_any({"nemochonk.params.gdp.v_head_dim"}, 64));
+        cfg.gdp_inner = cfg.gdp_n_head * cfg.gdp_dv;
+    }
+    cfg.gdp_r = int(num_any({"nemochonk.params.gdp.num_householder"}, 3));
+    if (g.has("nemochonk.ssm.decay_min")) {
+        cfg.gdp_decay_min = float(g.num("nemochonk.ssm.decay_min"));
+    } else if (const auto it = g.kv.find("nemochonk.params.gdp.decay.lower_bound");
+               it != g.kv.end() && it->second.str.empty() && it->second.num < 0.0) {
+        cfg.gdp_decay_min = float(it->second.num);
+    }
+
+    cfg.hc_mult = int(num_any({"nemochonk.hyper_connection.count", "nemochonk.params.residual.wide_residual.num_residuals"}, 3));
+    cfg.hc_max_forget = float(num_any({"nemochonk.params.residual.wide_residual.retention.max_forget"}, 0.1));
+
+    cfg.n_expert = int(num_any({"nemochonk.expert_count", "nemochonk.params.moe.num_experts"}, 512));
+    cfg.n_expert_used = int(num_any({"nemochonk.expert_used_count", "nemochonk.params.moe.num_experts_per_tok"}, 10));
+    cfg.n_expert_shared = int(num_any({"nemochonk.expert_shared_count", "nemochonk.params.moe.num_shared_experts"}, 1));
+    cfg.moe_latent_dim = int(num_any({"nemochonk.moe_latent_size", "nemochonk.params.moe.expert_latent_dim"}, 768));
+    cfg.routed_scale = float(num_any({"nemochonk.expert_weights_scale", "nemochonk.params.moe.routed_scale"}, 3.16));
+    cfg.relu_clamp = float(num_any({"nemochonk.squared_relu_tanh_clamp_scale", "nemochonk.params.squared_relu_tanh_clamp_scale"}, 16.0));
+    cfg.n_layer_nextn = int(num_any({"nemochonk.nextn_predict_layers"}, 0));
+
+    if (g.has("nemochonk.expert_weights_norm")) {
+        cfg.expert_weights_norm = g.num("nemochonk.expert_weights_norm") != 0.0;
+    } else if (g.has("nemochonk.params.moe.renorm_strategy")) {
+        cfg.expert_weights_norm = g.str("nemochonk.params.moe.renorm_strategy") == "NORMALIZED_SIGMOID";
+    }
+    std::string bias_space = "score";
+    if (g.has("nemochonk.router_bias_space")) bias_space = g.str("nemochonk.router_bias_space");
+    else if (g.has("nemochonk.params.moe.router_bias_space")) bias_space = g.str("nemochonk.params.moe.router_bias_space");
+    if (bias_space != "score" && bias_space != "logit")
+        throw std::runtime_error("nemochonk: unsupported router_bias_space '" + bias_space + "'");
+    cfg.router_bias_on_logits = (bias_space == "logit");
+
+    if (g.has("nemochonk.vocab_size")) {
+        cfg.vocab = int(g.num("nemochonk.vocab_size"));
+    } else if (const auto it = g.tensors.find(is_maya ? "tok_embeddings.weight" : "token_embd.weight");
+               it != g.tensors.end() && it->second.ne.size() >= 2) {
+        cfg.vocab = int(it->second.ne[1]);
+    } else {
+        throw std::runtime_error("nemochonk: cannot determine vocab_size");
+    }
+
+    if (cfg.dialect == NemoChonkDialect::Maya) {
+        const std::string pat = g.has("nemochonk.hybrid_layer_pattern")
+                                    ? g.str("nemochonk.hybrid_layer_pattern")
+                                    : g.str("nemochonk.params.hybrid_layer_pattern");
+        cfg.n_kv_head = int(num_any({"nemochonk.attention.head_count_kv", "nemochonk.params.n_kv_heads"}, 1));
+        cfg.ff_dense_default = int(num_any({"nemochonk.feed_forward_length", "nemochonk.params.hidden_dim"}, 12288));
+        cfg.ff_exp_default = int(num_any({"nemochonk.expert_feed_forward_length", "nemochonk.params.moe.expert_hidden_dim"}, 4096));
+        cfg.layers = parse_hybrid_pattern(pat, cfg.n_kv_head, cfg.ff_dense_default, cfg.ff_exp_default);
+        cfg.n_layer = int(cfg.layers.size());
+        if (g.tensors.count("mtp_layers.0.attention.wq.weight") > 0) cfg.n_layer_nextn = 1;
+    } else {
+        const int n_all = int(g.num("nemochonk.block_count"));
+        cfg.n_layer = n_all - cfg.n_layer_nextn;
+        if (cfg.n_layer <= 0) throw std::runtime_error("nemochonk: invalid block_count");
+        auto kv_arr = [&](const char * k, int def_v) -> std::vector<int> {
+            std::vector<int> res(size_t(cfg.n_layer), def_v);
+            const auto it = g.kv.find(k);
+            if (it == g.kv.end()) return res;
+            if (!it->second.arr.empty()) {
+                if (int(it->second.arr.size()) < cfg.n_layer)
+                    throw std::runtime_error(std::string("nemochonk: array too short for ") + k);
+                for (int i = 0; i < cfg.n_layer; ++i) res[size_t(i)] = int(it->second.arr[size_t(i)]);
+            } else {
+                std::fill(res.begin(), res.end(), int(it->second.num));
+            }
+            return res;
+        };
+        const auto hkv = kv_arr("nemochonk.attention.head_count_kv", 0);
+        const auto ffd = kv_arr("nemochonk.feed_forward_length", 0);
+        const auto ffe = kv_arr("nemochonk.expert_feed_forward_length", 0);
+        cfg.layers.resize(size_t(cfg.n_layer));
+        cfg.n_kv_head = 1;
+        cfg.ff_dense_default = 0;
+        cfg.ff_exp_default = 0;
+        for (int i = 0; i < cfg.n_layer; ++i) {
+            auto & lc = cfg.layers[size_t(i)];
+            lc.n_kv_heads = hkv[size_t(i)];
+            lc.is_gdp = (lc.n_kv_heads == 0);
+            if (!lc.is_gdp) cfg.n_kv_head = lc.n_kv_heads;
+            lc.ff_dense = ffd[size_t(i)];
+            lc.ff_exp = ffe[size_t(i)];
+            lc.has_dense_ffn = (lc.ff_dense > 0);
+            lc.has_moe = (lc.ff_exp > 0);
+            if (lc.ff_dense > 0) cfg.ff_dense_default = lc.ff_dense;
+            if (lc.ff_exp > 0) cfg.ff_exp_default = lc.ff_exp;
+        }
+    }
+
+    if (cfg.hidden <= 0 || cfg.vocab <= 0 || cfg.n_layer <= 0 || cfg.hc_mult != 3 ||
+        cfg.gdp_r != 3 || cfg.gdp_conv_k != 4 || cfg.gdp_dk <= 0 || cfg.gdp_dv <= 0 ||
+        cfg.gdp_inner != cfg.gdp_n_head * cfg.gdp_dv || cfg.n_kv_head != 1) {
+        throw std::runtime_error("nemochonk: unsupported hyperparameter configuration");
+    }
+    return cfg;
+}
+
+std::string nemochonk_tensor_name(const NemoChonkConfig & cfg, int blk, NemoChonkRole role) {
+    if (cfg.dialect == NemoChonkDialect::LlamaCpp) {
+        switch (role) {
+            case NemoChonkRole::TokenEmbd: return "token_embd.weight";
+            case NemoChonkRole::Output: return "output.weight";
+            case NemoChonkRole::OutputNorm: return "output_norm.weight";
+            case NemoChonkRole::HcHeadRead: return "hc_head_read.weight";
+            default: break;
+        }
+        const std::string p = "blk." + std::to_string(blk) + ".";
+        switch (role) {
+            case NemoChonkRole::AttnNorm: return p + "attn_norm.weight";
+            case NemoChonkRole::HcAttnRead: return p + "hc_attn_read.weight";
+            case NemoChonkRole::HcAttnWrite: return p + "hc_attn_write.weight";
+            case NemoChonkRole::HcAttnMix: return p + "hc_attn_mix.weight";
+            case NemoChonkRole::AttnQ: return p + "attn_q.weight";
+            case NemoChonkRole::AttnK: return p + "attn_k.weight";
+            case NemoChonkRole::AttnV: return p + "attn_v.weight";
+            case NemoChonkRole::AttnOut: return p + "attn_output.weight";
+            case NemoChonkRole::AttnGate: return p + "attn_gate.weight";
+            case NemoChonkRole::SsmAlpha: return p + "ssm_alpha.weight";
+            case NemoChonkRole::SsmBeta: return p + "ssm_beta.weight";
+            case NemoChonkRole::SsmA: return p + "ssm_a.weight";
+            case NemoChonkRole::SsmDtBias: return p + "ssm_dt.bias";
+            case NemoChonkRole::SsmNorm: return p + "ssm_norm.weight";
+            case NemoChonkRole::SsmConv1d: return p + "ssm_conv1d.weight";
+            case NemoChonkRole::IdxQNormW: return p + "indexer.q_norm.weight";
+            case NemoChonkRole::IdxQNormB: return p + "indexer.q_norm.bias";
+            case NemoChonkRole::IdxKNormW: return p + "indexer.k_norm.weight";
+            case NemoChonkRole::IdxKNormB: return p + "indexer.k_norm.bias";
+            case NemoChonkRole::IdxAttnQB: return p + "indexer.attn_q_b.weight";
+            case NemoChonkRole::IdxAttnK: return p + "indexer.attn_k.weight";
+            case NemoChonkRole::IdxProj: return p + "indexer.proj.weight";
+            case NemoChonkRole::FfnNorm: return p + "ffn_norm.weight";
+            case NemoChonkRole::HcFfnRead: return p + "hc_ffn_read.weight";
+            case NemoChonkRole::HcFfnWrite: return p + "hc_ffn_write.weight";
+            case NemoChonkRole::HcFfnMix: return p + "hc_ffn_mix.weight";
+            case NemoChonkRole::FfnUp: return p + "ffn_up.weight";
+            case NemoChonkRole::FfnDown: return p + "ffn_down.weight";
+            case NemoChonkRole::HcMoeRead: return p + "hc_moe_read.weight";
+            case NemoChonkRole::FfnPreExpNorm: return p + "ffn_pre_exp_norm.weight";
+            case NemoChonkRole::FfnGateInp: return p + "ffn_gate_inp.weight";
+            case NemoChonkRole::ExpProbsBias: return p + "exp_probs_b.bias";
+            case NemoChonkRole::FfnLatentDown: return p + "ffn_latent_down.weight";
+            case NemoChonkRole::FfnLatentUp: return p + "ffn_latent_up.weight";
+            case NemoChonkRole::FfnRoutedNorm: return p + "ffn_routed_norm.weight";
+            case NemoChonkRole::FfnUpExps: return p + "ffn_up_exps.weight";
+            case NemoChonkRole::FfnDownExps: return p + "ffn_down_exps.weight";
+            case NemoChonkRole::FfnUpShexp: return p + "ffn_up_shexp.weight";
+            case NemoChonkRole::FfnDownShexp: return p + "ffn_down_shexp.weight";
+            default: break;
+        }
+        throw std::logic_error("nemochonk: unhandled LlamaCpp tensor role");
+    }
+
+    // Maya-L lossless Megatron dialect
+    switch (role) {
+        case NemoChonkRole::TokenEmbd: return "tok_embeddings.weight";
+        case NemoChonkRole::Output: return "output.weight";
+        case NemoChonkRole::OutputNorm: return "norm.weight";
+        case NemoChonkRole::HcHeadRead: return "wide_residual_readout.read_logit";
+        default: break;
+    }
+    const auto & lc = cfg.layers.at(size_t(blk));
+    const std::string pm = "layers." + std::to_string(lc.megatron_mixer) + ".";
+    const std::string pf = "layers." + std::to_string(lc.has_dense_ffn ? lc.megatron_dense : lc.megatron_mixer) + ".";
+    switch (role) {
+        case NemoChonkRole::AttnNorm: return pm + "attention_norm.weight";
+        case NemoChonkRole::HcAttnRead: return pm + "attention_connection.reader.read_logit";
+        case NemoChonkRole::HcAttnWrite: return pm + "attention_connection.writer.write_logit";
+        case NemoChonkRole::HcAttnMix: return pm + "attention_connection.writer.discount.retention_logit";
+        case NemoChonkRole::AttnQ: return pm + "attention.wq.weight";
+        case NemoChonkRole::AttnK: return pm + "attention.wk.weight";
+        case NemoChonkRole::AttnV: return pm + "attention.wv.weight";
+        case NemoChonkRole::AttnOut: return pm + "attention.wo.weight";
+        case NemoChonkRole::AttnGate: return pm + "attention.wo_gate.weight";
+        case NemoChonkRole::SsmAlpha: return pm + "attention.w_decay.weight";
+        case NemoChonkRole::SsmBeta: return pm + "attention.w_beta.weight";
+        case NemoChonkRole::SsmA: return pm + "attention.decay.A_log";
+        case NemoChonkRole::SsmDtBias: return pm + "attention.decay.dt_bias";
+        case NemoChonkRole::SsmNorm: return pm + "attention.o_norm.weight";
+        case NemoChonkRole::MayaQConv1d: return pm + "attention.q_conv1d.weight";
+        case NemoChonkRole::MayaKConv1d: return pm + "attention.k_conv1d.weight";
+        case NemoChonkRole::MayaVConv1d: return pm + "attention.v_conv1d.weight";
+        case NemoChonkRole::IdxQNormW: return pm + "attention.indexer.q_input_norm.weight";
+        case NemoChonkRole::IdxQNormB: return pm + "attention.indexer.q_input_norm.bias";
+        case NemoChonkRole::IdxKNormW: return pm + "attention.indexer.k_norm.weight";
+        case NemoChonkRole::IdxKNormB: return pm + "attention.indexer.k_norm.bias";
+        case NemoChonkRole::IdxAttnQB: return pm + "attention.indexer.wq_b.weight";
+        case NemoChonkRole::IdxAttnK: return pm + "attention.indexer.wk.weight";
+        case NemoChonkRole::IdxProj: return pm + "attention.indexer.weights_proj.weight";
+        case NemoChonkRole::FfnNorm: return pf + "ffn_norm.weight";
+        case NemoChonkRole::HcFfnRead: return pf + "ffn_connection.reader.read_logit";
+        case NemoChonkRole::HcFfnWrite: return pf + "ffn_connection.writer.write_logit";
+        case NemoChonkRole::HcFfnMix: return pf + "ffn_connection.writer.discount.retention_logit";
+        case NemoChonkRole::FfnUp: return pf + "ffn.ffn.w1.weight";
+        case NemoChonkRole::FfnDown: return pf + "ffn.ffn.w2.weight";
+        case NemoChonkRole::HcMoeRead: return pm + "shortcut_moe_reader.read_logit";
+        case NemoChonkRole::FfnPreExpNorm: return pm + "shortcut_moe_pre_norm.weight";
+        case NemoChonkRole::FfnGateInp: return pm + "gate.weight";
+        case NemoChonkRole::ExpProbsBias: return pm + "router_biases";
+        case NemoChonkRole::FfnLatentDown: return pm + "routed_expert_down_proj.weight";
+        case NemoChonkRole::FfnLatentUp: return pm + "routed_expert_up_proj.weight";
+        case NemoChonkRole::FfnRoutedNorm: return pm + "routed_expert_norm.weight";
+        case NemoChonkRole::FfnUpExps: return pm + "experts.w1.weight";
+        case NemoChonkRole::FfnDownExps: return pm + "experts.w2.weight";
+        case NemoChonkRole::FfnUpShexp: return pm + "shared_experts.w1.weight";
+        case NemoChonkRole::FfnDownShexp: return pm + "shared_experts.w2.weight";
+        default: break;
+    }
+    throw std::logic_error("nemochonk: unhandled Maya tensor role");
+}
+
+void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) {
+    const uint64_t H = uint64_t(cfg.hidden);
+    const uint64_t V = uint64_t(cfg.vocab);
+    const uint64_t S = uint64_t(cfg.hc_mult);
+    const bool maya = cfg.dialect == NemoChonkDialect::Maya;
+    const std::vector<uint64_t> mix_ne = maya ? std::vector<uint64_t>{S} : std::vector<uint64_t>{S, S};
+
+    check_tensor(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd), {H, V});
+    check_tensor(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output), {H, V});
+    check_tensor(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::OutputNorm), {H});
+    check_tensor(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::HcHeadRead), {S});
+
+    for (int i = 0; i < cfg.n_layer; ++i) {
+        const auto & lc = cfg.layers[size_t(i)];
+        check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::AttnNorm), {H});
+        check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::HcAttnRead), {S});
+        check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::HcAttnWrite), {S});
+        check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::HcAttnMix), mix_ne);
+
+        if (lc.is_gdp) {
+            const uint64_t nh = uint64_t(cfg.gdp_n_head);
+            const uint64_t d = uint64_t(cfg.gdp_dk) * nh;
+            const uint64_t v = uint64_t(cfg.gdp_inner);
+            const uint64_t r = uint64_t(cfg.gdp_r);
+            const uint64_t k = uint64_t(cfg.gdp_conv_k);
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::AttnQ), {H, d});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::AttnK), {H, d * r});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::AttnV), {H, v * r});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::AttnOut), {v, H});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::AttnGate), {H, v});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::SsmAlpha), {H, nh});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::SsmBeta), {H, nh * r});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::SsmA), {nh});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::SsmDtBias), {nh});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::SsmNorm), {v});
+            if (maya) {
+                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::MayaQConv1d), {k, d}, true);
+                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::MayaKConv1d), {k, d * r}, true);
+                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::MayaVConv1d), {k, v * r}, true);
+            } else {
+                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::SsmConv1d), {k, uint64_t(cfg.gdp_conv_channels())}, true);
+            }
+        } else {
+            const uint64_t qdim = uint64_t(cfg.n_head) * uint64_t(cfg.head_dim);
+            const uint64_t kvdim = uint64_t(lc.n_kv_heads) * uint64_t(cfg.head_dim);
+            const uint64_t ih = uint64_t(cfg.idx_n_head);
+            const uint64_t id = uint64_t(cfg.idx_head_dim);
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::AttnQ), {H, qdim});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::AttnK), {H, kvdim});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::AttnV), {H, kvdim});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::AttnOut), {qdim, H});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::IdxQNormW), {H});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::IdxQNormB), {H});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::IdxKNormW), {id});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::IdxKNormB), {id});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::IdxAttnQB), {H, ih * id});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::IdxAttnK), {H, id});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::IdxProj), {H, ih});
+        }
+
+        if (lc.has_dense_ffn) {
+            const uint64_t F = uint64_t(lc.ff_dense);
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnNorm), {H});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::HcFfnRead), {S});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::HcFfnWrite), {S});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::HcFfnMix), mix_ne);
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUp), {H, F});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDown), {F, H});
+        } else if (lc.has_moe) {
+            const uint64_t F = uint64_t(lc.ff_exp);
+            const uint64_t E = uint64_t(cfg.n_expert);
+            const uint64_t L = uint64_t(cfg.moe_latent_dim);
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnNorm), {H});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::HcFfnRead), {S});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::HcFfnWrite), {S});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::HcFfnMix), mix_ne);
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::HcMoeRead), {S});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnPreExpNorm), {H});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnGateInp), {H, E});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::ExpProbsBias), {E});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnLatentDown), {H, L});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnLatentUp), {L, H});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnRoutedNorm), {L});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps), {L, F, E});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps), {F, L, E});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpShexp), {H, F});
+            check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownShexp), {F, H});
+        }
+    }
+}
+
+std::vector<float> nemochonk_read_f32_tensor(const GgufFile & g, const std::string & name) {
+    const auto & t = g.tensors.at(name);
+    uint64_t ne = 1;
+    for (uint64_t d : t.ne) ne *= d;
+    const auto raw = g.read(t);
+    std::vector<float> out(static_cast<size_t>(ne));
+    dequantize_host(t.type, raw.data(), out.data(), int64_t(ne));
+    return out;
+}
+
+std::vector<float> nemochonk_load_hc_read(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role) {
+    auto v = nemochonk_read_f32_tensor(g, nemochonk_tensor_name(cfg, blk, role));
+    if (cfg.dialect == NemoChonkDialect::Maya) {
+        for (float & x : v) x = fn_sigmoid(x);
+    }
+    return v;
+}
+
+std::vector<float> nemochonk_load_hc_write(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role) {
+    auto v = nemochonk_read_f32_tensor(g, nemochonk_tensor_name(cfg, blk, role));
+    if (cfg.dialect == NemoChonkDialect::Maya) {
+        for (float & x : v) x = 2.0f * fn_sigmoid(x);
+    }
+    return v;
+}
+
+std::vector<float> nemochonk_load_hc_mix(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role) {
+    const auto v = nemochonk_read_f32_tensor(g, nemochonk_tensor_name(cfg, blk, role));
+    const int S = cfg.hc_mult;
+    if (cfg.dialect == NemoChonkDialect::Maya) {
+        std::vector<float> mat(size_t(S * S), 0.0f);
+        for (int s = 0; s < S; ++s) {
+            mat[size_t(s * S + s)] = 1.0f - cfg.hc_max_forget * fn_sigmoid(-v[size_t(s)]);
+        }
+        return mat;
+    }
+    return v;
+}
+
+std::vector<float> nemochonk_load_ssm_a(const GgufFile & g, const NemoChonkConfig & cfg, int blk) {
+    auto v = nemochonk_read_f32_tensor(g, nemochonk_tensor_name(cfg, blk, NemoChonkRole::SsmA));
+    if (cfg.dialect == NemoChonkDialect::Maya) {
+        for (float & x : v) x = -std::exp(x);
+    }
+    return v;
+}
+
+std::vector<float> nemochonk_load_conv1d(const GgufFile & g, const NemoChonkConfig & cfg, int blk) {
+    if (cfg.dialect == NemoChonkDialect::LlamaCpp) {
+        return nemochonk_read_f32_tensor(g, nemochonk_tensor_name(cfg, blk, NemoChonkRole::SsmConv1d));
+    }
+    const auto q = nemochonk_read_f32_tensor(g, nemochonk_tensor_name(cfg, blk, NemoChonkRole::MayaQConv1d));
+    const auto k = nemochonk_read_f32_tensor(g, nemochonk_tensor_name(cfg, blk, NemoChonkRole::MayaKConv1d));
+    const auto v = nemochonk_read_f32_tensor(g, nemochonk_tensor_name(cfg, blk, NemoChonkRole::MayaVConv1d));
+    const int H = cfg.gdp_n_head, R = cfg.gdp_r, dk = cfg.gdp_dk, dv = cfg.gdp_dv, ck = cfg.gdp_conv_k;
+    std::vector<float> merged(size_t(cfg.gdp_conv_channels()) * size_t(ck));
+    size_t dst_ch = 0;
+    std::memcpy(merged.data(), q.data(), q.size() * sizeof(float));
+    dst_ch += size_t(H * dk);
+    for (int r = 0; r < R; ++r) {
+        for (int h = 0; h < H; ++h) {
+            const size_t src_ch = size_t((h * R + r) * dk);
+            std::memcpy(merged.data() + dst_ch * size_t(ck), k.data() + src_ch * size_t(ck), size_t(dk * ck) * sizeof(float));
+            dst_ch += size_t(dk);
+        }
+    }
+    for (int r = 0; r < R; ++r) {
+        for (int h = 0; h < H; ++h) {
+            const size_t src_ch = size_t((h * R + r) * dv);
+            std::memcpy(merged.data() + dst_ch * size_t(ck), v.data() + src_ch * size_t(ck), size_t(dv * ck) * sizeof(float));
+            dst_ch += size_t(dv);
+        }
+    }
+    return merged;
+}
+
+std::vector<char> nemochonk_reorder_householder_bytes(const std::vector<char> & raw, size_t row_bytes,
+                                                      int H, int R, int block_rows) {
+    const size_t total_rows = size_t(H) * size_t(R) * size_t(block_rows);
+    if (raw.size() != total_rows * row_bytes)
+        throw std::runtime_error("nemochonk: householder reorder byte size mismatch");
+    std::vector<char> out(raw.size());
+    const size_t grp_bytes = size_t(block_rows) * row_bytes;
+    for (int r = 0; r < R; ++r) {
+        for (int h = 0; h < H; ++h) {
+            const size_t src_g = size_t(h * R + r);
+            const size_t dst_g = size_t(r * H + h);
+            std::memcpy(out.data() + dst_g * grp_bytes, raw.data() + src_g * grp_bytes, grp_bytes);
+        }
+    }
+    return out;
+}
+
+}  // namespace tqllm

@@ -73,7 +73,7 @@ void Tokenizer::load(const std::string & path) {
     const auto nr=read<uint32_t>(in); unicode_ranges_.clear(); unicode_ranges_.reserve(nr);
     for (uint32_t i=0;i<nr;++i) { const auto a=read<uint32_t>(in); const auto b=read<uint32_t>(in); const auto m=read<uint8_t>(in); unicode_ranges_.emplace_back(a,b,m); }
     const auto regex_len=read<uint32_t>(in); marks_in_letters_=read_string(in,regex_len).find("\\p{M}")!=std::string::npos;
-    o200k_ = false; digits3_ = false; spm_ = false; spm_bpe_ = false; deepseek3_ = false; ignore_merges_ = false; tiktoken_ranks_ = false;
+    o200k_ = false; tekken_ = false; tekken_num3_ = false; digits3_ = false; spm_ = false; spm_bpe_ = false; deepseek3_ = false; ignore_merges_ = false; tiktoken_ranks_ = false;
 }
 
 void Tokenizer::load_gguf(const std::string & path) {
@@ -91,13 +91,18 @@ void Tokenizer::load_gguf(const std::string & path) {
     const std::string pre = is_gemma4 ? std::string("gemma4") : key("tokenizer.ggml.pre").str;
     const bool known_pre = pre == "qwen2" || pre == "qwen35" || pre == "qwen4" || pre == "minimax-m3" ||
                            pre == "inkling2" || pre == "glm4" || pre == "nanbeige" || pre == "pixtral" ||
-                           pre == "tekken" || pre == "llama4" || pre == "deepseek3" || pre == "deepseek-v3" ||
-                           pre == "joyai-llm";
+                           pre == "tekken" || pre == "tekken-num3" || pre == "llama4" || pre == "deepseek3" ||
+                           pre == "deepseek-v3" || pre == "joyai-llm";
     if (!is_gemma4 && (model_name != "gpt2" || !known_pre))
         throw std::runtime_error("GGUF tokenizer differs from the implemented byte-level / Nanbeige / Gemma4 BPE (model " + model_name + ", pre " + pre + "); pass --tokenizer");
     const auto & tokens = key("tokenizer.ggml.tokens").strs;
     const auto & types = key("tokenizer.ggml.token_type").arr;
-    const auto & merges = key("tokenizer.ggml.merges").strs;
+    const bool is_tekken_pre = pre == "pixtral" || pre == "tekken" || pre == "tekken-num3";
+    const auto merges_it = g.kv.find("tokenizer.ggml.merges");
+    const bool has_merges = merges_it != g.kv.end() && !merges_it->second.strs.empty();
+    const bool use_tiktoken_ranks = g.num("tqllm.tokenizer.tiktoken_ranks", 0) != 0 || (is_tekken_pre && !has_merges);
+    static const std::vector<std::string> kEmptyMerges;
+    const auto & merges = (use_tiktoken_ranks && merges_it == g.kv.end()) ? kEmptyMerges : key("tokenizer.ggml.merges").strs;
     if (tokens.empty() || types.size() != tokens.size()) throw std::runtime_error("GGUF tokenizer tokens/types mismatch: " + path);
     id_to_piece_.clear(); piece_to_id_.clear(); special_to_id_.clear(); user_specials_.clear(); merges_.clear(); merge_rank_.clear();
     id_to_piece_.resize(std::max<size_t>(300000, tokens.size()));
@@ -121,14 +126,24 @@ void Tokenizer::load_gguf(const std::string & path) {
     if (g.has("tokenizer.ggml.eom_token_id")) eom_id_ = uint32_t(g.num("tokenizer.ggml.eom_token_id"));
     if (g.has("tokenizer.ggml.bos_token_id")) bos_id_ = uint32_t(g.num("tokenizer.ggml.bos_token_id"));
     if (g.has("tokenizer.ggml.add_bos_token")) add_bos_ = g.num("tokenizer.ggml.add_bos_token") != 0;
-    else if (pre == "pixtral" || pre == "tekken") add_bos_ = true;
+    else if (is_tekken_pre) add_bos_ = true;
     unicode_ranges_.assign(std::begin(ranges), std::end(ranges));
     marks_in_letters_ = pre == "qwen35" || pre == "qwen4";  // Qwen4: Qwen3.5's split + ignore_merges (llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN35)
-    tiktoken_ranks_ = g.num("tqllm.tokenizer.tiktoken_ranks", 0) != 0;
-    ignore_merges_ = pre == "qwen4" || pre == "pixtral" || pre == "tekken" || tiktoken_ranks_;
+    tiktoken_ranks_ = use_tiktoken_ranks;
+    ignore_merges_ = pre == "qwen4" || is_tekken_pre || tiktoken_ranks_;
     spm_ = pre == "nanbeige";
     spm_bpe_ = is_gemma4;
-    tekken_ = pre == "pixtral" || pre == "tekken";
+    tekken_ = is_tekken_pre;
+    tekken_num3_ = pre == "tekken-num3";
+    if (!tekken_num3_ && pre == "tekken") {
+        // Maya-L GGUFs record pre="tekken" alongside the Tekken v15 regex in nemochonk.tekken_config_json.
+        if (const auto it = g.kv.find("nemochonk.tekken_config_json");
+            it != g.kv.end() &&
+            (it->second.str.find("\\p{N}{1,3}(?=(?:\\p{N}{3})*") != std::string::npos ||
+             it->second.str.find("\\\\p{N}{1,3}(?=(?:\\\\p{N}{3})*") != std::string::npos)) {
+            tekken_num3_ = true;
+        }
+    }
     o200k_ = pre == "minimax-m3" || pre == "inkling2" || pre == "llama4" || tekken_;  // Inkling-2's tokenizer.json Split regex is the same (Isolated, ByteLevel without its own)
     digits3_ = pre == "glm4";
     deepseek3_ = pre == "deepseek3" || pre == "deepseek-v3" || pre == "joyai-llm";
@@ -187,7 +202,17 @@ std::vector<std::string> Tokenizer::pretokenize_o200k(const std::string & text) 
             if(prefix_ok(i)) j=f(i+1);
             if(!j) j=f(i);
         }
-        if(!j && num(i)) { j=i+1; if(!tekken_) while(j<n&&j<i+3&&num(j))++j; }
+        if (!j && num(i)) {
+            if (tekken_num3_) {
+                size_t end = i + 1;
+                while (end < n && num(end)) ++end;
+                const size_t rem = (end - i) % 3;
+                j = i + (rem ? rem : 3);
+            } else {
+                j = i + 1;
+                if (!tekken_) while (j < n && j < i + 3 && num(j)) ++j;
+            }
+        }
         if(!j) {
             for(size_t s : {i+1, i}) {
                 if(s==i+1 && !(rs[i].cp==' ')) continue;

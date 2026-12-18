@@ -1,0 +1,857 @@
+// CPU reference, 3-format equivalence (llama.cpp GGUF == Maya-L GGUF == native HF safetensors),
+// VRAM/split planner, and (when NEMOCHONK_TEST_CUDA is defined) full CUDA engine parity + GDP verify/commit rollback.
+#include "dequant.hpp"
+#include "gguf.hpp"
+#include "nemochonk_config.hpp"
+#include "nemochonk_cpu_ref.hpp"
+#include "nemochonk_plan.hpp"
+
+#ifdef NEMOCHONK_TEST_CUDA
+#include "engine.hpp"
+#include "nemochonk_cuda.hpp"
+#include "os_file.hpp"
+#include "tqllm/model.hpp"
+#include <cuda_runtime.h>
+#include <future>
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+
+#define CHECK(cond)                                                                             \
+    do {                                                                                        \
+        if (!(cond)) {                                                                          \
+            std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
+            std::abort();                                                                       \
+        }                                                                                       \
+    } while (0)
+
+using namespace tqllm;
+
+namespace {
+
+// Deterministic pseudo-random float generator in [-scale, +scale]
+struct Rng {
+    uint64_t state = 0x9e3779b97f4a7c15ull;
+    uint32_t next_u32() {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        return uint32_t((state * 2685821657736338717ull) >> 32);
+    }
+    float uniform(float scale) {
+        return (float(next_u32()) / float(0xffffffffu) * 2.0f - 1.0f) * scale;
+    }
+    std::vector<float> vec(size_t n, float scale = 0.25f) {
+        std::vector<float> v(n);
+        for (float & x : v) x = uniform(scale);
+        return v;
+    }
+};
+
+uint16_t f32_to_bf16(float x) {
+    uint32_t u = 0;
+    std::memcpy(&u, &x, 4);
+    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+float bf16_to_f32(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+std::vector<char> to_bf16_bytes(const std::vector<float> & v) {
+    std::vector<char> out(v.size() * 2);
+    for (size_t i = 0; i < v.size(); ++i) {
+        const uint16_t b = f32_to_bf16(v[i]);
+        std::memcpy(out.data() + 2 * i, &b, 2);
+    }
+    return out;
+}
+
+std::vector<char> to_f32_bytes(const std::vector<float> & v) {
+    std::vector<char> out(v.size() * 4);
+    std::memcpy(out.data(), v.data(), out.size());
+    return out;
+}
+
+// Quantize a float matrix [rows, cols] (cols % 32 == 0) into BOTH:
+//   - ggml split-half MXFP4 bytes (1B E8M0 scale + 16B split-half nibbles per 32)
+//   - Mistral HF interleaved MXFP4 U8 weight [rows, cols/2] + U8 E8M0 weight_scale [rows, cols/32]
+// Guarantees BIT-EXACT identical dequantized weights across GGUF and HF!
+struct Mxfp4Pair {
+    std::vector<char> ggml_bytes;
+    std::vector<uint8_t> hf_packed;
+    std::vector<uint8_t> hf_scales;
+};
+
+uint8_t quant_e2m1(float x) {
+    static constexpr float kGrid[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    const float ax = std::fabs(x);
+    int best = 0;
+    float best_d = std::fabs(ax - kGrid[0]);
+    for (int i = 1; i < 8; ++i) {
+        const float d = std::fabs(ax - kGrid[i]);
+        if (d < best_d) { best = i; best_d = d; }
+    }
+    return uint8_t(sign | uint8_t(best));
+}
+
+Mxfp4Pair quantize_mxfp4_both(const std::vector<float> & w, int rows, int cols) {
+    CHECK(cols % 32 == 0);
+    const int nb = cols / 32;
+    Mxfp4Pair out;
+    out.ggml_bytes.resize(size_t(rows) * size_t(nb) * 17u);
+    out.hf_packed.resize(size_t(rows) * size_t(cols / 2));
+    out.hf_scales.resize(size_t(rows) * size_t(nb));
+
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            const float * src = w.data() + size_t(r) * size_t(cols) + size_t(b) * 32u;
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(src[i]));
+            int exp = 0;
+            if (amax > 0.0f) {
+                (void)std::frexp(amax / 6.0f, &exp);
+            }
+            const int e8m0 = std::clamp(exp + 127, 1, 254);
+            // ggml MXFP4 dequant uses scale = 2^(e8m0 - 127) (exact half-ulps via kvalues_mxfp4 * 0.5)
+            const float scale = std::ldexp(1.0f, e8m0 - 127);
+            const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
+
+            uint8_t q[32];
+            for (int i = 0; i < 32; ++i) q[i] = quant_e2m1(src[i] * inv);
+
+            // 1) ggml split-half: low nibble = j (0..15), high nibble = j + 16
+            char * dst_g = out.ggml_bytes.data() + (size_t(r) * size_t(nb) + size_t(b)) * 17u;
+            dst_g[0] = char(uint8_t(e8m0));
+            for (int j = 0; j < 16; ++j) {
+                dst_g[1 + j] = char(uint8_t((q[j] & 0x0fu) | ((q[j + 16] & 0x0fu) << 4)));
+            }
+
+            // 2) HF Mistral interleaved: low nibble = 2*j, high nibble = 2*j + 1
+            out.hf_scales[size_t(r) * size_t(nb) + size_t(b)] = uint8_t(e8m0);
+            uint8_t * dst_h = out.hf_packed.data() + size_t(r) * size_t(cols / 2) + size_t(b) * 16u;
+            for (int j = 0; j < 16; ++j) {
+                dst_h[j] = uint8_t((q[2 * j] & 0x0fu) | ((q[2 * j + 1] & 0x0fu) << 4));
+            }
+        }
+    }
+    return out;
+}
+
+// Minimal GGUF v3 writer supporting F32, BF16, and MXFP4 tensors + metadata arrays
+struct GgufWriter {
+    struct Entry {
+        std::string name;
+        uint32_t type;
+        std::vector<uint64_t> ne;
+        std::vector<char> bytes;
+    };
+    std::vector<char> kv_buf;
+    uint64_t n_kv = 0;
+    std::vector<Entry> tensors;
+
+    template <typename T>
+    static void append(std::vector<char> & dst, T v) {
+        const size_t at = dst.size();
+        dst.resize(at + sizeof(T));
+        std::memcpy(dst.data() + at, &v, sizeof(T));
+    }
+    static void append_str(std::vector<char> & dst, const std::string & s) {
+        append<uint64_t>(dst, s.size());
+        dst.insert(dst.end(), s.begin(), s.end());
+    }
+    void kv_str(const std::string & k, const std::string & v) {
+        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 8); append_str(kv_buf, v);
+    }
+    void kv_u32(const std::string & k, uint32_t v) {
+        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 4); append<uint32_t>(kv_buf, v);
+    }
+    void kv_f32(const std::string & k, float v) {
+        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 6); append<float>(kv_buf, v);
+    }
+    void kv_bool(const std::string & k, bool v) {
+        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 7); append<uint8_t>(kv_buf, v ? 1 : 0);
+    }
+    void kv_u32_arr(const std::string & k, const std::vector<uint32_t> & arr) {
+        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 9); append<uint32_t>(kv_buf, 4);
+        append<uint64_t>(kv_buf, arr.size());
+        for (uint32_t v : arr) append<uint32_t>(kv_buf, v);
+    }
+    void add_tensor(const std::string & name, uint32_t type, std::vector<uint64_t> ne, std::vector<char> bytes) {
+        tensors.push_back({name, type, std::move(ne), std::move(bytes)});
+    }
+    void write(const std::filesystem::path & path) const {
+        constexpr uint64_t kAlign = 32;
+        std::vector<char> hdr;
+        append<uint32_t>(hdr, 0x46554747u);
+        append<uint32_t>(hdr, 3u);
+        append<uint64_t>(hdr, tensors.size());
+        append<uint64_t>(hdr, n_kv);
+        hdr.insert(hdr.end(), kv_buf.begin(), kv_buf.end());
+
+        uint64_t off = 0;
+        for (const auto & t : tensors) {
+            append_str(hdr, t.name);
+            append<uint32_t>(hdr, uint32_t(t.ne.size()));
+            for (uint64_t d : t.ne) append<uint64_t>(hdr, d);
+            append<uint32_t>(hdr, t.type);
+            append<uint64_t>(hdr, off);
+            off = ((off + t.bytes.size() + kAlign - 1) / kAlign) * kAlign;
+        }
+        while (hdr.size() % kAlign != 0) hdr.push_back(0);
+
+        std::ofstream out(path, std::ios::binary);
+        CHECK(out.good());
+        out.write(hdr.data(), std::streamsize(hdr.size()));
+        for (const auto & t : tensors) {
+            out.write(t.bytes.data(), std::streamsize(t.bytes.size()));
+            const size_t pad = (kAlign - (t.bytes.size() % kAlign)) % kAlign;
+            for (size_t i = 0; i < pad; ++i) out.put(0);
+        }
+        CHECK(out.good());
+    }
+};
+
+// Minimal single-file Safetensors writer
+struct SafeWriter {
+    struct Entry {
+        std::string name;
+        std::string dtype;
+        std::vector<uint64_t> shape;  // PyTorch order [rows, cols]
+        std::vector<char> bytes;
+    };
+    std::vector<Entry> items;
+
+    void add(const std::string & name, const std::string & dtype, std::vector<uint64_t> shape, std::vector<char> bytes) {
+        items.push_back({name, dtype, std::move(shape), std::move(bytes)});
+    }
+    void write(const std::filesystem::path & path) const {
+        std::string json = "{";
+        uint64_t off = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto & e = items[i];
+            if (i) json += ",";
+            json += "\"" + e.name + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
+            for (size_t j = 0; j < e.shape.size(); ++j) {
+                if (j) json += ",";
+                json += std::to_string(e.shape[j]);
+            }
+            json += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + e.bytes.size()) + "]}";
+            off += e.bytes.size();
+        }
+        json += "}";
+        while (json.size() % 8 != 0) json.push_back(' ');
+        const uint64_t hlen = json.size();
+        std::ofstream out(path, std::ios::binary);
+        CHECK(out.good());
+        out.write(reinterpret_cast<const char *>(&hlen), 8);
+        out.write(json.data(), std::streamsize(json.size()));
+        for (const auto & e : items) out.write(e.bytes.data(), std::streamsize(e.bytes.size()));
+        CHECK(out.good());
+    }
+};
+
+// Tiny NemoChonk dimensions exercising ALL 4 block types: "M-M*EM" (6 Megatron entries -> 4 blocks)
+// All matrix widths are multiples of 32 so MXFP4 GPU banks + BF16 dense kernels run natively!
+struct TinyDims {
+    static constexpr int vocab = 64;
+    static constexpr int hidden = 64;
+    static constexpr int hc_mult = 3;
+    static constexpr float hc_max_forget = 0.1f;
+    static constexpr int n_head = 4;
+    static constexpr int n_kv_head = 1;
+    static constexpr int head_dim = 32;
+    static constexpr int idx_n_head = 2;
+    static constexpr int idx_head_dim = 16;
+    static constexpr int idx_top_k = 4;  // T = 7 > 4 -> exercises BOTH dense (pos<4) & sparse (pos>=4)!
+    static constexpr int gdp_h = 4;
+    static constexpr int gdp_dk = 16;
+    static constexpr int gdp_dv = 8;
+    static constexpr int gdp_inner = gdp_h * gdp_dv;  // 32
+    static constexpr int gdp_r = 3;
+    static constexpr int gdp_conv_k = 4;
+    static constexpr int ff_dense = 64;
+    static constexpr int n_expert = 6;
+    static constexpr int n_expert_used = 2;
+    static constexpr int latent = 64;
+    static constexpr int ff_exp = 64;
+    static constexpr float routed_scale = 3.16f;
+    static constexpr float relu_clamp = 16.0f;
+    static constexpr float rms_eps = 1e-5f;
+    static constexpr float idx_eps = 1e-6f;
+};
+
+std::vector<float> reorder_hh_f32(const std::vector<float> & raw, int cols, int H, int R, int block) {
+    const auto b = nemochonk_reorder_householder_bytes(to_f32_bytes(raw), size_t(cols) * 4u, H, R, block);
+    std::vector<float> out(raw.size());
+    std::memcpy(out.data(), b.data(), b.size());
+    return out;
+}
+
+float fn_sig(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+struct TripleFixtures {
+    std::filesystem::path gguf_llama;
+    std::filesystem::path gguf_maya;
+    std::filesystem::path hf_dir;
+};
+
+TripleFixtures build_triple_fixtures(const std::filesystem::path & root) {
+    std::filesystem::create_directories(root);
+    const auto hf_dir = root / "hf_nemochonk";
+    std::filesystem::create_directories(hf_dir);
+
+    GgufWriter gl, gm;
+    SafeWriter sf;
+    Rng rng;
+
+    // Metadata for LlamaCpp GGUF
+    gl.kv_str("general.architecture", "nemochonk");
+    gl.kv_u32("nemochonk.block_count", 4);
+    gl.kv_u32("nemochonk.context_length", 128);
+    gl.kv_u32("nemochonk.embedding_length", TinyDims::hidden);
+    gl.kv_u32("nemochonk.vocab_size", TinyDims::vocab);
+    gl.kv_u32("nemochonk.attention.head_count", TinyDims::n_head);
+    gl.kv_u32_arr("nemochonk.attention.head_count_kv", {0, 0, TinyDims::n_kv_head, 0});
+    gl.kv_u32("nemochonk.attention.key_length", TinyDims::head_dim);
+    gl.kv_u32("nemochonk.attention.value_length", TinyDims::head_dim);
+    gl.kv_f32("nemochonk.attention.layer_norm_rms_epsilon", TinyDims::rms_eps);
+    gl.kv_f32("nemochonk.attention.layer_norm_epsilon", TinyDims::idx_eps);
+    gl.kv_u32("nemochonk.attention.indexer.head_count", TinyDims::idx_n_head);
+    gl.kv_u32("nemochonk.attention.indexer.key_length", TinyDims::idx_head_dim);
+    gl.kv_u32("nemochonk.attention.indexer.top_k", TinyDims::idx_top_k);
+    gl.kv_u32("nemochonk.ssm.conv_kernel", TinyDims::gdp_conv_k);
+    gl.kv_u32("nemochonk.ssm.group_count", TinyDims::gdp_h);
+    gl.kv_u32("nemochonk.ssm.state_size", TinyDims::gdp_dk);
+    gl.kv_u32("nemochonk.ssm.time_step_rank", TinyDims::gdp_h);
+    gl.kv_u32("nemochonk.ssm.inner_size", TinyDims::gdp_inner);
+    gl.kv_u32("nemochonk.hyper_connection.count", TinyDims::hc_mult);
+    gl.kv_u32_arr("nemochonk.feed_forward_length", {TinyDims::ff_dense, 0, 0, 0});
+    gl.kv_u32_arr("nemochonk.expert_feed_forward_length", {0, 0, TinyDims::ff_exp, 0});
+    gl.kv_u32("nemochonk.expert_count", TinyDims::n_expert);
+    gl.kv_u32("nemochonk.expert_used_count", TinyDims::n_expert_used);
+    gl.kv_u32("nemochonk.expert_shared_count", 1);
+    gl.kv_u32("nemochonk.moe_latent_size", TinyDims::latent);
+    gl.kv_f32("nemochonk.expert_weights_scale", TinyDims::routed_scale);
+    gl.kv_bool("nemochonk.expert_weights_norm", true);
+    gl.kv_str("nemochonk.router_bias_space", "score");
+    gl.kv_f32("nemochonk.squared_relu_tanh_clamp_scale", TinyDims::relu_clamp);
+    gl.kv_u32("tokenizer.ggml.eos_token_id", 2);
+
+    // Metadata for Maya-L GGUF
+    gm.kv_str("general.architecture", "nemochonk");
+    gm.kv_str("nemochonk.hybrid_layer_pattern", "M-M*EM");
+    gm.kv_u32("nemochonk.context_length", 128);
+    gm.kv_u32("nemochonk.embedding_length", TinyDims::hidden);
+    gm.kv_u32("nemochonk.vocab_size", TinyDims::vocab);
+    gm.kv_u32("nemochonk.attention.head_count", TinyDims::n_head);
+    gm.kv_u32("nemochonk.attention.head_count_kv", TinyDims::n_kv_head);
+    gm.kv_u32("nemochonk.attention.key_length", TinyDims::head_dim);
+    gm.kv_f32("nemochonk.attention.layer_norm_rms_epsilon", TinyDims::rms_eps);
+    gm.kv_f32("nemochonk.attention.layer_norm_epsilon", TinyDims::idx_eps);
+    gm.kv_u32("nemochonk.attention.indexer.head_count", TinyDims::idx_n_head);
+    gm.kv_u32("nemochonk.attention.indexer.key_length", TinyDims::idx_head_dim);
+    gm.kv_u32("nemochonk.attention.indexer.top_k", TinyDims::idx_top_k);
+    gm.kv_u32("nemochonk.ssm.conv_kernel", TinyDims::gdp_conv_k);
+    gm.kv_u32("nemochonk.ssm.group_count", TinyDims::gdp_h);
+    gm.kv_u32("nemochonk.ssm.state_size", TinyDims::gdp_dk);
+    gm.kv_u32("nemochonk.ssm.inner_size", TinyDims::gdp_inner);
+    gm.kv_u32("nemochonk.hyper_connection.count", TinyDims::hc_mult);
+    gm.kv_f32("nemochonk.params.residual.wide_residual.retention.max_forget", TinyDims::hc_max_forget);
+    gm.kv_u32("nemochonk.feed_forward_length", TinyDims::ff_dense);
+    gm.kv_u32("nemochonk.expert_feed_forward_length", TinyDims::ff_exp);
+    gm.kv_u32("nemochonk.expert_count", TinyDims::n_expert);
+    gm.kv_u32("nemochonk.expert_used_count", TinyDims::n_expert_used);
+    gm.kv_u32("nemochonk.expert_shared_count", 1);
+    gm.kv_u32("nemochonk.moe_latent_size", TinyDims::latent);
+    gm.kv_f32("nemochonk.expert_weights_scale", TinyDims::routed_scale);
+    gm.kv_str("nemochonk.params.moe.renorm_strategy", "NORMALIZED_SIGMOID");
+    gm.kv_str("nemochonk.router_bias_space", "score");
+    gm.kv_f32("nemochonk.squared_relu_tanh_clamp_scale", TinyDims::relu_clamp);
+    gm.kv_u32("tokenizer.ggml.eos_token_id", 2);
+
+    // Helper: round float values to BF16 grid so LlamaCpp, Maya, and HF BF16 tensors are BIT-FOR-BIT IDENTICAL!
+    auto bf16_grid = [](std::vector<float> v) {
+        for (float & x : v) x = bf16_to_f32(f32_to_bf16(x));
+        return v;
+    };
+    auto add_mat_all = [&](const std::string & nl, const std::string & nm, int rows, int cols, float scale = 0.15f) {
+        const auto w = bf16_grid(rng.vec(size_t(rows) * size_t(cols), scale));
+        const auto raw = to_bf16_bytes(w);
+        gl.add_tensor(nl, GGML_BF16, {uint64_t(cols), uint64_t(rows)}, raw);
+        gm.add_tensor(nm, GGML_BF16, {uint64_t(cols), uint64_t(rows)}, raw);
+        sf.add(nm, "BF16", {uint64_t(rows), uint64_t(cols)}, raw);
+        return w;
+    };
+    auto add_vec_all = [&](const std::string & nl, const std::string & nm, int n, float bias = 1.0f, float scale = 0.1f) {
+        auto v = rng.vec(size_t(n), scale);
+        for (float & x : v) x += bias;
+        const auto raw = to_f32_bytes(v);
+        gl.add_tensor(nl, GGML_F32, {uint64_t(n)}, raw);
+        gm.add_tensor(nm, GGML_F32, {uint64_t(n)}, raw);
+        sf.add(nm, "F32", {uint64_t(n)}, raw);
+        return v;
+    };
+    auto add_hc_read = [&](const std::string & nl, const std::string & nm) {
+        const auto raw_logits = rng.vec(TinyDims::hc_mult, 0.5f);
+        std::vector<float> sig(TinyDims::hc_mult);
+        for (int s = 0; s < TinyDims::hc_mult; ++s) sig[size_t(s)] = fn_sig(raw_logits[size_t(s)]);
+        gl.add_tensor(nl, GGML_F32, {TinyDims::hc_mult}, to_f32_bytes(sig));
+        gm.add_tensor(nm, GGML_F32, {TinyDims::hc_mult}, to_f32_bytes(raw_logits));
+        sf.add(nm, "F32", {TinyDims::hc_mult}, to_f32_bytes(raw_logits));
+    };
+    auto add_hc_write = [&](const std::string & nl, const std::string & nm) {
+        const auto raw_logits = rng.vec(TinyDims::hc_mult, 0.5f);
+        std::vector<float> two_sig(TinyDims::hc_mult);
+        for (int s = 0; s < TinyDims::hc_mult; ++s) two_sig[size_t(s)] = 2.0f * fn_sig(raw_logits[size_t(s)]);
+        gl.add_tensor(nl, GGML_F32, {TinyDims::hc_mult}, to_f32_bytes(two_sig));
+        gm.add_tensor(nm, GGML_F32, {TinyDims::hc_mult}, to_f32_bytes(raw_logits));
+        sf.add(nm, "F32", {TinyDims::hc_mult}, to_f32_bytes(raw_logits));
+    };
+    auto add_hc_mix = [&](const std::string & nl, const std::string & nm) {
+        const auto raw_ret = rng.vec(TinyDims::hc_mult, 0.5f);
+        std::vector<float> mat(size_t(TinyDims::hc_mult * TinyDims::hc_mult), 0.0f);
+        for (int s = 0; s < TinyDims::hc_mult; ++s) {
+            mat[size_t(s * TinyDims::hc_mult + s)] = 1.0f - TinyDims::hc_max_forget * fn_sig(-raw_ret[size_t(s)]);
+        }
+        gl.add_tensor(nl, GGML_F32, {TinyDims::hc_mult, TinyDims::hc_mult}, to_f32_bytes(mat));
+        gm.add_tensor(nm, GGML_F32, {TinyDims::hc_mult}, to_f32_bytes(raw_ret));
+        sf.add(nm, "F32", {TinyDims::hc_mult}, to_f32_bytes(raw_ret));
+    };
+
+    // Global tensors
+    add_mat_all("token_embd.weight", "tok_embeddings.weight", TinyDims::vocab, TinyDims::hidden, 0.3f);
+    add_mat_all("output.weight", "output.weight", TinyDims::vocab, TinyDims::hidden, 0.2f);
+    add_vec_all("output_norm.weight", "norm.weight", TinyDims::hidden, 1.0f, 0.05f);
+    add_hc_read("hc_head_read.weight", "wide_residual_readout.read_logit");
+
+    // 4 blocks for pattern "M-M*EM":
+    // blk 0: M- (megatron mixer=0, dense=1)
+    // blk 1: M  (megatron mixer=2)
+    // blk 2: *E (megatron mixer=3)
+    // blk 3: M  (megatron mixer=5)
+    struct BlkSpec { bool gdp; bool dense; bool moe; int m_idx; int d_idx; };
+    const BlkSpec specs[4] = {
+        {true, true, false, 0, 1},
+        {true, false, false, 2, -1},
+        {false, false, true, 3, -1},
+        {true, false, false, 5, -1},
+    };
+
+    for (int b = 0; b < 4; ++b) {
+        const auto & sp = specs[b];
+        const std::string pl = "blk." + std::to_string(b) + ".";
+        const std::string pm = "layers." + std::to_string(sp.m_idx) + ".";
+        add_vec_all(pl + "attn_norm.weight", pm + "attention_norm.weight", TinyDims::hidden, 1.0f, 0.05f);
+        add_hc_read(pl + "hc_attn_read.weight", pm + "attention_connection.reader.read_logit");
+        add_hc_write(pl + "hc_attn_write.weight", pm + "attention_connection.writer.write_logit");
+        add_hc_mix(pl + "hc_attn_mix.weight", pm + "attention_connection.writer.discount.retention_logit");
+
+        if (sp.gdp) {
+            const int H = TinyDims::gdp_h, dk = TinyDims::gdp_dk, dv = TinyDims::gdp_dv, R = TinyDims::gdp_r;
+            const int D = TinyDims::hidden, ck = TinyDims::gdp_conv_k;
+            add_mat_all(pl + "attn_q.weight", pm + "attention.wq.weight", H * dk, D);
+
+            // wk, wv, w_beta: Mistral/Maya in (H, R, block) order; LlamaCpp in (R, H, block) order
+            auto add_hh_mat = [&](const std::string & nl, const std::string & nm, int block) {
+                const int rows = H * R * block;
+                const auto w_maya = bf16_grid(rng.vec(size_t(rows) * size_t(D), 0.15f));
+                const auto w_llama = reorder_hh_f32(w_maya, D, H, R, block);
+                gl.add_tensor(nl, GGML_BF16, {uint64_t(D), uint64_t(rows)}, to_bf16_bytes(w_llama));
+                gm.add_tensor(nm, GGML_BF16, {uint64_t(D), uint64_t(rows)}, to_bf16_bytes(w_maya));
+                sf.add(nm, "BF16", {uint64_t(rows), uint64_t(D)}, to_bf16_bytes(w_maya));
+            };
+            add_hh_mat(pl + "attn_k.weight", pm + "attention.wk.weight", dk);
+            add_hh_mat(pl + "attn_v.weight", pm + "attention.wv.weight", dv);
+            add_mat_all(pl + "attn_output.weight", pm + "attention.wo.weight", D, H * dv);
+            add_mat_all(pl + "attn_gate.weight", pm + "attention.wo_gate.weight", H * dv, D);
+            add_mat_all(pl + "ssm_alpha.weight", pm + "attention.w_decay.weight", H, D);
+            add_hh_mat(pl + "ssm_beta.weight", pm + "attention.w_beta.weight", 1);
+
+            const auto a_log = rng.vec(H, 0.5f);
+            std::vector<float> ssm_a(H);
+            for (int h = 0; h < H; ++h) ssm_a[size_t(h)] = -std::exp(a_log[size_t(h)]);
+            gl.add_tensor(pl + "ssm_a.weight", GGML_F32, {uint64_t(H)}, to_f32_bytes(ssm_a));
+            gm.add_tensor(pm + "attention.decay.A_log", GGML_F32, {uint64_t(H)}, to_f32_bytes(a_log));
+            sf.add(pm + "attention.decay.A_log", "F32", {uint64_t(H)}, to_f32_bytes(a_log));
+
+            add_vec_all(pl + "ssm_dt.bias", pm + "attention.decay.dt_bias", H, 0.0f, 0.2f);
+            add_vec_all(pl + "ssm_norm.weight", pm + "attention.o_norm.weight", H * dv, 1.0f, 0.05f);
+
+            // Separate q/k/v conv1d in Maya (3D {4, 1, C}!) and HF ([C, 1, 4]), merged in LlamaCpp
+            const auto qc = rng.vec(size_t(H * dk * ck), 0.2f);
+            const auto kc = rng.vec(size_t(H * R * dk * ck), 0.2f);
+            const auto vc = rng.vec(size_t(H * R * dv * ck), 0.2f);
+            gm.add_tensor(pm + "attention.q_conv1d.weight", GGML_F32, {uint64_t(ck), 1, uint64_t(H * dk)}, to_f32_bytes(qc));
+            gm.add_tensor(pm + "attention.k_conv1d.weight", GGML_F32, {uint64_t(ck), 1, uint64_t(H * R * dk)}, to_f32_bytes(kc));
+            gm.add_tensor(pm + "attention.v_conv1d.weight", GGML_F32, {uint64_t(ck), 1, uint64_t(H * R * dv)}, to_f32_bytes(vc));
+            sf.add(pm + "attention.q_conv1d.weight", "F32", {uint64_t(H * dk), 1, uint64_t(ck)}, to_f32_bytes(qc));
+            sf.add(pm + "attention.k_conv1d.weight", "F32", {uint64_t(H * R * dk), 1, uint64_t(ck)}, to_f32_bytes(kc));
+            sf.add(pm + "attention.v_conv1d.weight", "F32", {uint64_t(H * R * dv), 1, uint64_t(ck)}, to_f32_bytes(vc));
+
+            const auto kc_r = reorder_hh_f32(kc, ck, H, R, dk);
+            const auto vc_r = reorder_hh_f32(vc, ck, H, R, dv);
+            std::vector<float> merged;
+            merged.insert(merged.end(), qc.begin(), qc.end());
+            merged.insert(merged.end(), kc_r.begin(), kc_r.end());
+            merged.insert(merged.end(), vc_r.begin(), vc_r.end());
+            const uint64_t ch = uint64_t(H * (dk + R * (dk + dv)));
+            gl.add_tensor(pl + "ssm_conv1d.weight", GGML_F32, {uint64_t(ck), ch}, to_f32_bytes(merged));
+        } else {
+            const int D = TinyDims::hidden, nh = TinyDims::n_head, hd = TinyDims::head_dim;
+            const int ih = TinyDims::idx_n_head, id = TinyDims::idx_head_dim;
+            add_mat_all(pl + "attn_q.weight", pm + "attention.wq.weight", nh * hd, D);
+            add_mat_all(pl + "attn_k.weight", pm + "attention.wk.weight", hd, D);
+            add_mat_all(pl + "attn_v.weight", pm + "attention.wv.weight", hd, D);
+            add_mat_all(pl + "attn_output.weight", pm + "attention.wo.weight", D, nh * hd);
+            add_vec_all(pl + "indexer.q_norm.weight", pm + "attention.indexer.q_input_norm.weight", D, 1.0f, 0.05f);
+            add_vec_all(pl + "indexer.q_norm.bias", pm + "attention.indexer.q_input_norm.bias", D, 0.0f, 0.05f);
+            add_vec_all(pl + "indexer.k_norm.weight", pm + "attention.indexer.k_norm.weight", id, 1.0f, 0.05f);
+            add_vec_all(pl + "indexer.k_norm.bias", pm + "attention.indexer.k_norm.bias", id, 0.0f, 0.05f);
+            add_mat_all(pl + "indexer.attn_q_b.weight", pm + "attention.indexer.wq_b.weight", ih * id, D);
+            add_mat_all(pl + "indexer.attn_k.weight", pm + "attention.indexer.wk.weight", id, D);
+            add_mat_all(pl + "indexer.proj.weight", pm + "attention.indexer.weights_proj.weight", ih, D);
+        }
+
+        if (sp.dense) {
+            const std::string pf = "layers." + std::to_string(sp.d_idx) + ".";
+            add_vec_all(pl + "ffn_norm.weight", pf + "ffn_norm.weight", TinyDims::hidden, 1.0f, 0.05f);
+            add_hc_read(pl + "hc_ffn_read.weight", pf + "ffn_connection.reader.read_logit");
+            add_hc_write(pl + "hc_ffn_write.weight", pf + "ffn_connection.writer.write_logit");
+            add_hc_mix(pl + "hc_ffn_mix.weight", pf + "ffn_connection.writer.discount.retention_logit");
+            add_mat_all(pl + "ffn_up.weight", pf + "ffn.ffn.w1.weight", TinyDims::ff_dense, TinyDims::hidden);
+            add_mat_all(pl + "ffn_down.weight", pf + "ffn.ffn.w2.weight", TinyDims::hidden, TinyDims::ff_dense);
+        } else if (sp.moe) {
+            add_vec_all(pl + "ffn_norm.weight", pm + "ffn_norm.weight", TinyDims::hidden, 1.0f, 0.05f);
+            add_hc_read(pl + "hc_ffn_read.weight", pm + "ffn_connection.reader.read_logit");
+            add_hc_write(pl + "hc_ffn_write.weight", pm + "ffn_connection.writer.write_logit");
+            add_hc_mix(pl + "hc_ffn_mix.weight", pm + "ffn_connection.writer.discount.retention_logit");
+            add_hc_read(pl + "hc_moe_read.weight", pm + "shortcut_moe_reader.read_logit");
+            add_vec_all(pl + "ffn_pre_exp_norm.weight", pm + "shortcut_moe_pre_norm.weight", TinyDims::hidden, 1.0f, 0.05f);
+            add_mat_all(pl + "ffn_gate_inp.weight", pm + "gate.weight", TinyDims::n_expert, TinyDims::hidden);
+            add_vec_all(pl + "exp_probs_b.bias", pm + "router_biases", TinyDims::n_expert, 0.0f, 0.05f);
+            add_mat_all(pl + "ffn_latent_down.weight", pm + "routed_expert_down_proj.weight", TinyDims::latent, TinyDims::hidden);
+            add_mat_all(pl + "ffn_latent_up.weight", pm + "routed_expert_up_proj.weight", TinyDims::hidden, TinyDims::latent);
+            add_vec_all(pl + "ffn_routed_norm.weight", pm + "routed_expert_norm.weight", TinyDims::latent, 1.0f, 0.05f);
+            add_mat_all(pl + "ffn_up_shexp.weight", pm + "shared_experts.w1.weight", TinyDims::ff_exp, TinyDims::hidden);
+            add_mat_all(pl + "ffn_down_shexp.weight", pm + "shared_experts.w2.weight", TinyDims::hidden, TinyDims::ff_exp);
+
+            // Routed 2-matrix MXFP4 experts (split-half in GGUF, interleaved + weight_scale in HF!)
+            std::vector<char> up_ggml_all, dn_ggml_all;
+            for (int e = 0; e < TinyDims::n_expert; ++e) {
+                const auto w1 = rng.vec(size_t(TinyDims::ff_exp) * size_t(TinyDims::latent), 0.2f);
+                const auto w2 = rng.vec(size_t(TinyDims::latent) * size_t(TinyDims::ff_exp), 0.2f);
+                const auto q1 = quantize_mxfp4_both(w1, TinyDims::ff_exp, TinyDims::latent);
+                const auto q2 = quantize_mxfp4_both(w2, TinyDims::latent, TinyDims::ff_exp);
+                up_ggml_all.insert(up_ggml_all.end(), q1.ggml_bytes.begin(), q1.ggml_bytes.end());
+                dn_ggml_all.insert(dn_ggml_all.end(), q2.ggml_bytes.begin(), q2.ggml_bytes.end());
+
+                const std::string ep = pm + "experts." + std::to_string(e) + ".";
+                sf.add(ep + "w1.weight", "U8", {TinyDims::ff_exp, TinyDims::latent / 2},
+                       std::vector<char>(q1.hf_packed.begin(), q1.hf_packed.end()));
+                sf.add(ep + "w1.weight_scale", "U8", {TinyDims::ff_exp, TinyDims::latent / 32},
+                       std::vector<char>(q1.hf_scales.begin(), q1.hf_scales.end()));
+                sf.add(ep + "w2.weight", "U8", {TinyDims::latent, TinyDims::ff_exp / 2},
+                       std::vector<char>(q2.hf_packed.begin(), q2.hf_packed.end()));
+                sf.add(ep + "w2.weight_scale", "U8", {TinyDims::latent, TinyDims::ff_exp / 32},
+                       std::vector<char>(q2.hf_scales.begin(), q2.hf_scales.end()));
+            }
+            gl.add_tensor(pl + "ffn_up_exps.weight", GGML_MXFP4, {TinyDims::latent, TinyDims::ff_exp, TinyDims::n_expert}, up_ggml_all);
+            gl.add_tensor(pl + "ffn_down_exps.weight", GGML_MXFP4, {TinyDims::ff_exp, TinyDims::latent, TinyDims::n_expert}, dn_ggml_all);
+            gm.add_tensor(pm + "experts.w1.weight", GGML_MXFP4, {TinyDims::latent, TinyDims::ff_exp, TinyDims::n_expert}, up_ggml_all);
+            gm.add_tensor(pm + "experts.w2.weight", GGML_MXFP4, {TinyDims::ff_exp, TinyDims::latent, TinyDims::n_expert}, dn_ggml_all);
+        }
+    }
+
+    const auto p_llama = root / "tiny_llama.gguf";
+    const auto p_maya = root / "tiny_maya.gguf";
+    gl.write(p_llama);
+    gm.write(p_maya);
+    sf.write(hf_dir / "consolidated.safetensors");
+
+    // Write Mistral params.json
+    {
+        std::ofstream pf(hf_dir / "params.json");
+        CHECK(pf.good());
+        pf << R"({
+            "dim": 64,
+            "n_layers": 6,
+            "head_dim": 32,
+            "hidden_dim": 64,
+            "n_heads": 4,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-5,
+            "vocab_size": 64,
+            "max_position_embeddings": 128,
+            "rope_theta": 10000.0,
+            "hybrid_layer_pattern": "M-M*EM",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "dsa": {"n_heads": 2, "head_dim": 16, "topk": 4, "norm_eps": 1e-6},
+            "moe": {
+                "num_experts": 6, "num_experts_per_tok": 2, "num_shared_experts": 1,
+                "expert_hidden_dim": 64, "expert_latent_dim": 64, "routed_scale": 3.16,
+                "renorm_strategy": "NORMALIZED_SIGMOID", "router_bias_space": "score"
+            },
+            "gdp": {
+                "n_qk_heads": 4, "n_v_heads": 4, "qk_head_dim": 16, "v_head_dim": 8,
+                "conv_kernel_size": 4, "num_householder": 3, "decay": {"lower_bound": null}
+            },
+            "residual": {
+                "wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}
+            }
+        })";
+    }
+    return {p_llama, p_maya, hf_dir};
+}
+
+double max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    CHECK(a.size() == b.size());
+    double m = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
+    return m;
+}
+
+double cosine_sim(const std::vector<float> & a, const std::vector<float> & b) {
+    CHECK(a.size() == b.size());
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        dot += double(a[i]) * double(b[i]);
+        na += double(a[i]) * double(a[i]);
+        nb += double(b[i]) * double(b[i]);
+    }
+    return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+}
+
+void test_plan_math(const GgufFile & g, const NemoChonkConfig & cfg) {
+    const auto plan = nemochonk_plan_vram(g, cfg, 64);
+    CHECK(plan.non_expert_bytes > 0);
+    CHECK(plan.routed_expert_bytes > 0);
+    CHECK(plan.max_expert_slot_bytes > 0);
+    CHECK(plan.kv_total_bytes > 0);
+    CHECK(plan.gdp_state_bytes > 0);
+    const auto costs = nemochonk_split_costs(g, cfg, 64, uint64_t(4) << 30);
+    CHECK(costs.size() == size_t(cfg.n_layer));
+    for (uint64_t c : costs) CHECK(c > 0);
+    // 2x3090 realistic slot budgeting math check: 14 MoE layers/GPU, 512 experts, 3.3 MiB/slot, 16 GiB expert VRAM
+    const int slots = nemochonk_plan_bank_slots(14, 512, 10, uint64_t(3450000), uint64_t(16) << 30);
+    CHECK(slots >= 340 && slots <= 370);
+}
+
+#ifdef NEMOCHONK_TEST_CUDA
+void test_cuda_parity_for(const std::string & label, const std::filesystem::path & path,
+                          const std::vector<int32_t> & ids, const std::vector<float> & ref_logits) {
+    const GgufFile g = gguf_open(path.string());
+    const NemoChonkConfig cfg = nemochonk_parse_config(g);
+    nemochonk_validate_schema(g, cfg);
+    auto eng = make_nemochonk_engine(g, cfg, 64, {0, uint32_t(cfg.n_layer)}, {}, /*expert_budget=*/size_t(8) << 20,
+                                     /*keep_free=*/size_t(64) << 20);
+
+    // 1. Incremental single-token step() vs CPU reference
+    const size_t V = size_t(cfg.vocab);
+    std::vector<float> gpu_step_logits(ids.size() * V);
+    for (size_t t = 0; t < ids.size(); ++t) {
+        (void)eng->step(uint32_t(ids[t]), uint32_t(t), /*sample=*/true, nullptr);
+        CHECK(cudaMemcpy(gpu_step_logits.data() + t * V, eng->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    }
+    const double diff_step = max_abs_diff(ref_logits, gpu_step_logits);
+    const double cos_step = cosine_sim(ref_logits, gpu_step_logits);
+    std::fprintf(stderr, "nemochonk-parity [%s] step: max_abs=%.6f cos=%.7f\n", label.c_str(), diff_step, cos_step);
+    CHECK(diff_step < 2e-2);
+    CHECK(cos_step > 0.9999);
+
+    // 2. Chunked prefill_state() + final step() == incremental step()
+    std::vector<uint32_t> u_ids(ids.begin(), ids.end());
+    const std::vector<uint32_t> prefix(u_ids.begin(), u_ids.end() - 1);
+    CHECK(eng->prefill_state(prefix, 0));
+    (void)eng->step(u_ids.back(), uint32_t(prefix.size()), /*sample=*/true, nullptr);
+    std::vector<float> pf_last(V);
+    CHECK(cudaMemcpy(pf_last.data(), eng->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    const std::vector<float> step_last(gpu_step_logits.end() - ptrdiff_t(V), gpu_step_logits.end());
+    const double diff_pf = max_abs_diff(step_last, pf_last);
+    std::fprintf(stderr, "nemochonk-parity [%s] prefill vs step: max_abs=%.6f\n", label.c_str(), diff_pf);
+    CHECK(diff_pf < 1e-2);
+
+    // 3. Verify(4) + Commit(2) GDP rollback exactness:
+    //    Run 2 steps (pos 0, 1), then verify 4 tokens (pos 2, 3, 4, 5), commit only k=2 (pos 2, 3),
+    //    then step(ids[4], pos=4) -> MUST match single-token step at pos 4!
+    (void)eng->step(u_ids[0], 0, false, nullptr);
+    (void)eng->step(u_ids[1], 1, false, nullptr);
+    const uint32_t ver_toks[4] = {u_ids[2], u_ids[3], u_ids[4], u_ids[5]};
+    uint32_t ver_next[4] = {};
+    eng->verify(ver_toks, 4, 2, ver_next);
+    eng->commit(2);  // rollback pos 4 & 5, replay GDP state cleanly to end of pos 3!
+    (void)eng->step(u_ids[4], 4, /*sample=*/true, nullptr);
+    std::vector<float> post_rb(V);
+    CHECK(cudaMemcpy(post_rb.data(), eng->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+    const std::vector<float> expected_pos4(gpu_step_logits.begin() + ptrdiff_t(4 * V),
+                                           gpu_step_logits.begin() + ptrdiff_t(5 * V));
+    const double diff_rb = max_abs_diff(expected_pos4, post_rb);
+    std::fprintf(stderr, "nemochonk-parity [%s] verify+commit(2) GDP rollback: max_abs=%.6f\n", label.c_str(), diff_rb);
+    CHECK(diff_rb < 1e-3);
+    eng.reset();
+
+    // 4. Partial-VRAM MixedExpertCache eviction test (force slots = 3 < 6 experts) -> MUST match full bank!
+    {
+        const auto plan = nemochonk_plan_vram(g, cfg, 64);
+        const size_t tight_budget = plan.max_expert_slot_bytes * 3u;
+        auto eng_evict = make_nemochonk_engine(g, cfg, 64, {0, uint32_t(cfg.n_layer)}, {},
+                                               /*expert_budget=*/tight_budget, /*keep_free=*/size_t(64) << 20);
+        const int cap = nemochonk_bank_capacity(*eng_evict, 2);
+        CHECK(cap >= cfg.n_expert_used && cap < cfg.n_expert);
+        std::vector<float> evict_logits(ids.size() * V);
+        for (size_t t = 0; t < ids.size(); ++t) {
+            (void)eng_evict->step(uint32_t(ids[t]), uint32_t(t), /*sample=*/true, nullptr);
+            CHECK(cudaMemcpy(evict_logits.data() + t * V, eng_evict->logits(), V * sizeof(float),
+                             cudaMemcpyDeviceToHost) == cudaSuccess);
+        }
+        const double diff_evict = max_abs_diff(gpu_step_logits, evict_logits);
+        std::fprintf(stderr, "nemochonk-parity [%s] partial-bank (%d/%d slots) eviction: max_abs=%.6f\n",
+                     label.c_str(), cap, cfg.n_expert, diff_evict);
+        CHECK(diff_evict < 1e-5);
+    }
+
+    // 5. End-to-end tqllm::Model dispatch + spec_begin/first_logits/spec_advance/spec_finish (all 3 formats!)
+    {
+        std::vector<float> fl_1gpu;
+        std::vector<uint32_t> gen_1gpu;
+        {
+            EngineOptions opt;
+            opt.fit = false;
+            opt.fit_target_mb = 64;
+            Model model(path.string(), "", 64, 1, opt);
+            model.set_ignore_eos(true);
+            model.spec_begin(u_ids, 6, 0);
+            CHECK(model.first_logits(fl_1gpu) && fl_1gpu.size() == V);
+            const double diff_fl = max_abs_diff(step_last, fl_1gpu);
+            CHECK(diff_fl < 1e-4);
+            while (model.spec_advance()) {}
+            uint64_t st_1gpu[5] = {};
+            gen_1gpu = model.spec_finish(st_1gpu);
+            CHECK(gen_1gpu.size() == 6);
+        }
+
+        // 6. 2-GPU --split layer parity over real NCCL / TpComm when 2+ GPUs are present!
+        int ndev = 0;
+        if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev >= 2) {
+            const int port = 51500 + int(os::process_id() % 8000) + (label == "maya-gguf" ? 1 : label == "native-hf" ? 2 : 0);
+            auto open_split = [&](int rank) {
+                EngineOptions sopt;
+                sopt.split_layers = true;
+                sopt.tp_world = 2;
+                sopt.tp_rank = rank;
+                sopt.tp_peer = "127.0.0.1";
+                sopt.tp_port = port;
+                sopt.fit = false;
+                sopt.fit_target_mb = 64;
+                CHECK(cudaSetDevice(rank) == cudaSuccess);
+                return std::make_unique<Model>(path.string(), "", 64, 1, sopt);
+            };
+            auto peer = std::async(std::launch::async, [&] {
+                auto m1 = open_split(1);
+                m1->follow();
+            });
+            {
+                auto m0 = open_split(0);
+                m0->set_ignore_eos(true);
+                m0->spec_begin(u_ids, 6, 0);
+                std::vector<float> fl_2gpu;
+                CHECK(m0->first_logits(fl_2gpu) && fl_2gpu.size() == V);
+                const double diff_2gpu = max_abs_diff(fl_1gpu, fl_2gpu);
+                while (m0->spec_advance()) {}
+                const auto gen_2gpu = m0->spec_finish(nullptr);
+                std::fprintf(stderr, "nemochonk-parity [%s] 2-GPU --split layer: logits max_abs=%.6f tokens=%s\n",
+                             label.c_str(), diff_2gpu, (gen_2gpu == gen_1gpu) ? "EXACT" : "MISMATCH");
+                CHECK(diff_2gpu < 1e-4);
+                CHECK(gen_2gpu == gen_1gpu);
+            }
+            peer.get();
+            CHECK(cudaSetDevice(0) == cudaSuccess);
+        }
+    }
+}
+#endif
+
+}  // namespace
+
+int main() {
+    const auto dir = std::filesystem::temp_directory_path() / "tqllm_test_nemochonk_ref";
+    std::filesystem::remove_all(dir);
+    const auto fx = build_triple_fixtures(dir);
+
+    const std::vector<int32_t> ids = {3, 17, 5, 42, 9, 31, 12};  // T = 7 > idx_top_k = 4
+
+    // 1. Canonical LlamaCpp GGUF
+    const GgufFile g_llama = gguf_open(fx.gguf_llama.string());
+    const NemoChonkConfig cfg_llama = nemochonk_parse_config(g_llama);
+    nemochonk_validate_schema(g_llama, cfg_llama);
+    CHECK(cfg_llama.dialect == NemoChonkDialect::LlamaCpp);
+    test_plan_math(g_llama, cfg_llama);
+
+    NemoChonkCpuRef ref_llama(g_llama, cfg_llama);
+    const auto logits_seq = ref_llama.forward_sequence(ids);
+    std::vector<float> logits_inc;
+    for (int32_t id : ids) {
+        auto row = ref_llama.step(id);
+        logits_inc.insert(logits_inc.end(), row.begin(), row.end());
+    }
+    const double diff_inc = max_abs_diff(logits_seq, logits_inc);
+    std::fprintf(stderr, "nemochonk-ref: seq vs inc max_abs=%.7f\n", diff_inc);
+    CHECK(diff_inc < 1e-5);
+
+    // 2. Maya-L GGUF (raw logits, 3D q/k/v conv1d, Mistral (H,R) order) -> MUST match LlamaCpp!
+    const GgufFile g_maya = gguf_open(fx.gguf_maya.string());
+    const NemoChonkConfig cfg_maya = nemochonk_parse_config(g_maya);
+    nemochonk_validate_schema(g_maya, cfg_maya);
+    CHECK(cfg_maya.dialect == NemoChonkDialect::Maya);
+    NemoChonkCpuRef ref_maya(g_maya, cfg_maya);
+    const auto logits_maya = ref_maya.forward_sequence(ids);
+    const double diff_maya = max_abs_diff(logits_seq, logits_maya);
+    std::fprintf(stderr, "nemochonk-ref: llama.cpp vs maya max_abs=%.7f\n", diff_maya);
+    CHECK(diff_maya < 1e-5);
+
+    // 3. Native HF consolidated folder (params.json + safetensors + interleaved MXFP4 repacked lazily!) -> MUST match!
+    const GgufFile g_hf = gguf_open(fx.hf_dir.string());
+    const NemoChonkConfig cfg_hf = nemochonk_parse_config(g_hf);
+    nemochonk_validate_schema(g_hf, cfg_hf);
+    CHECK(cfg_hf.dialect == NemoChonkDialect::LlamaCpp);
+    NemoChonkCpuRef ref_hf(g_hf, cfg_hf);
+    const auto logits_hf = ref_hf.forward_sequence(ids);
+    const double diff_hf = max_abs_diff(logits_seq, logits_hf);
+    std::fprintf(stderr, "nemochonk-ref: llama.cpp vs native-HF max_abs=%.7f\n", diff_hf);
+    CHECK(diff_hf < 1e-5);
+
+#ifdef NEMOCHONK_TEST_CUDA
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
+        std::filesystem::remove_all(dir);
+        return 77;  // CTest skip when no GPU
+    }
+    test_cuda_parity_for("llama.cpp-gguf", fx.gguf_llama, ids, logits_seq);
+    test_cuda_parity_for("maya-gguf", fx.gguf_maya, ids, logits_seq);
+    test_cuda_parity_for("native-hf", fx.hf_dir, ids, logits_seq);
+#endif
+
+    std::filesystem::remove_all(dir);
+    std::printf("nemochonk-ref%s: PASS\n",
+#ifdef NEMOCHONK_TEST_CUDA
+                "-cuda-parity"
+#else
+                ""
+#endif
+    );
+    return 0;
+}

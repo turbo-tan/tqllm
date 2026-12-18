@@ -1,0 +1,119 @@
+#pragma once
+// Pure CUDA-free VRAM / host-RAM budget planner and multi-GPU layer split planner for NemoChonk.
+#include "nemochonk_config.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+namespace tqllm {
+
+struct NemoChonkVramPlan {
+    uint64_t non_expert_bytes = 0;       // dense weights + norms + KV + indexer K + GDP states (excluding tok_embd if host)
+    uint64_t tok_embd_bytes = 0;         // token_embd.weight
+    uint64_t head_bytes = 0;             // output.weight (last rank only)
+    uint64_t routed_expert_bytes = 0;    // total 100% routed experts across all trunk MoE layers
+    uint64_t max_expert_slot_bytes = 0;  // single expert (up + down) bank bytes
+    uint64_t kv_total_bytes = 0;         // BF16 K + BF16 V + FP32 indexer K across all attention layers
+    uint64_t gdp_state_bytes = 0;        // FP32 recurrent S [H, D_k, D_v] + conv1d history across all GDP layers
+    bool host_tok_embd = false;          // keep token_embd on host to free VRAM for expert banks
+    std::vector<uint64_t> layer_non_expert_bytes;
+    std::vector<uint64_t> layer_expert_bytes;
+};
+
+inline uint64_t nemochonk_tensor_bytes_safe(const GgufFile & g, const std::string & name) {
+    const auto it = g.tensors.find(name);
+    return it == g.tensors.end() ? 0u : it->second.bytes;
+}
+
+inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context) {
+    NemoChonkVramPlan plan;
+    plan.layer_non_expert_bytes.assign(size_t(cfg.n_layer), 0);
+    plan.layer_expert_bytes.assign(size_t(cfg.n_layer), 0);
+    plan.tok_embd_bytes = nemochonk_tensor_bytes_safe(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd));
+    plan.head_bytes = nemochonk_tensor_bytes_safe(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output));
+
+    const uint64_t kv_per_attn = uint64_t(context) *
+                                 (uint64_t(cfg.n_kv_head) * uint64_t(cfg.head_dim) * 4u +  // K (BF16) + V (BF16)
+                                  uint64_t(cfg.idx_head_dim) * 4u);                        // indexer K (FP32)
+    const uint64_t state_per_gdp = uint64_t(cfg.gdp_n_head) * uint64_t(cfg.gdp_dk) * uint64_t(cfg.gdp_dv) * 4u +
+                                   uint64_t(cfg.gdp_conv_k - 1) * uint64_t(cfg.gdp_conv_channels()) * 4u;
+
+    for (int i = 0; i < cfg.n_layer; ++i) {
+        const auto & lc = cfg.layers[size_t(i)];
+        uint64_t dense = 0;
+        auto add_r = [&](NemoChonkRole r) { dense += nemochonk_tensor_bytes_safe(g, nemochonk_tensor_name(cfg, i, r)); };
+        add_r(NemoChonkRole::AttnNorm);
+        add_r(NemoChonkRole::AttnQ);
+        add_r(NemoChonkRole::AttnK);
+        add_r(NemoChonkRole::AttnV);
+        add_r(NemoChonkRole::AttnOut);
+        if (lc.is_gdp) {
+            add_r(NemoChonkRole::AttnGate);
+            add_r(NemoChonkRole::SsmAlpha);
+            add_r(NemoChonkRole::SsmBeta);
+            add_r(NemoChonkRole::SsmNorm);
+            dense += state_per_gdp;
+            plan.gdp_state_bytes += state_per_gdp;
+        } else {
+            add_r(NemoChonkRole::IdxAttnQB);
+            add_r(NemoChonkRole::IdxAttnK);
+            add_r(NemoChonkRole::IdxProj);
+            dense += kv_per_attn;
+            plan.kv_total_bytes += kv_per_attn;
+        }
+        if (lc.has_dense_ffn) {
+            add_r(NemoChonkRole::FfnUp);
+            add_r(NemoChonkRole::FfnDown);
+        } else if (lc.has_moe) {
+            add_r(NemoChonkRole::FfnGateInp);
+            add_r(NemoChonkRole::FfnLatentDown);
+            add_r(NemoChonkRole::FfnLatentUp);
+            add_r(NemoChonkRole::FfnUpShexp);
+            add_r(NemoChonkRole::FfnDownShexp);
+            const uint64_t up_b = nemochonk_tensor_bytes_safe(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps));
+            const uint64_t dn_b = nemochonk_tensor_bytes_safe(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps));
+            const uint64_t exp_b = up_b + dn_b;
+            plan.layer_expert_bytes[size_t(i)] = exp_b;
+            plan.routed_expert_bytes += exp_b;
+            if (cfg.n_expert > 0) {
+                plan.max_expert_slot_bytes = std::max(plan.max_expert_slot_bytes, exp_b / uint64_t(cfg.n_expert));
+            }
+        }
+        plan.layer_non_expert_bytes[size_t(i)] = dense;
+        plan.non_expert_bytes += dense;
+    }
+    return plan;
+}
+
+// Per-layer split weights for `--split layer`: balances dense + KV + proportional expert share across ranks.
+inline std::vector<uint64_t> nemochonk_split_costs(const GgufFile & g, const NemoChonkConfig & cfg,
+                                                   uint32_t context, uint64_t total_free_budget = 0) {
+    const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, context);
+    const uint64_t fixed = plan.non_expert_bytes + plan.head_bytes;
+    double exp_frac = 1.0;
+    if (total_free_budget > fixed && plan.routed_expert_bytes > 0) {
+        exp_frac = std::clamp(double(total_free_budget - fixed) / double(plan.routed_expert_bytes), 0.15, 1.0);
+    } else if (total_free_budget > 0 && total_free_budget <= fixed) {
+        exp_frac = 0.15;
+    }
+    std::vector<uint64_t> costs(size_t(cfg.n_layer), 1u);
+    for (int i = 0; i < cfg.n_layer; ++i) {
+        const uint64_t c = plan.layer_non_expert_bytes[size_t(i)] +
+                           uint64_t(double(plan.layer_expert_bytes[size_t(i)]) * exp_frac);
+        costs[size_t(i)] = std::max<uint64_t>(c, 1u);
+    }
+    return costs;
+}
+
+// Per-layer slot count given a rank's VRAM budget for routed experts.
+inline int nemochonk_plan_bank_slots(int n_local_moe_layers, int n_experts, int min_active_slots,
+                                     uint64_t slot_bytes, uint64_t expert_vram_budget) {
+    if (n_local_moe_layers <= 0 || slot_bytes == 0 || n_experts <= 0) return 0;
+    const uint64_t per_layer_budget = expert_vram_budget / uint64_t(n_local_moe_layers);
+    const uint64_t fit = per_layer_budget / slot_bytes;
+    const int floor_slots = std::min(n_experts, std::max(min_active_slots, 16));
+    return int(std::clamp<uint64_t>(fit, uint64_t(floor_slots), uint64_t(n_experts)));
+}
+
+}  // namespace tqllm

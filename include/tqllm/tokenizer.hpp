@@ -63,7 +63,8 @@ private:
     bool is_letter(uint32_t cp) const;
     bool marks_in_letters_ = false;  // Qwen3.5 pre-tokenizer: \p{M} joins letter runs
     bool o200k_ = false;
-    bool tekken_ = false;            // Pixtral / Tekken (Nemotron-3): o200k without contractions, single-digit \p{N}, ignore_merges             // MiniMax-M3 pre-tokenizer: o200k-style case-aware letter runs
+    bool tekken_ = false;            // Pixtral / Tekken (Nemotron-3): o200k without contractions, single-digit \p{N}, ignore_merges
+    bool tekken_num3_ = false;       // Tekken v15 (NemoChonk / Mistral 5): right-to-left 3-digit grouping \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
     bool digits3_ = false;           // GLM-4 / GLM-5 pre-tokenizer: digit runs of up to 3
     bool spm_ = false;               // Nanbeige (pre "nanbeige"): Llama-style BPE, Metaspace pre-tokenizer, <0xXX> byte fallback
     bool spm_bpe_ = false;           // Gemma 4 (model "gemma4"): SPM-style BPE (space -> U+2581, split on newlines, <0xXX> byte fallback)

@@ -18,6 +18,7 @@ Checked on the release build: the model loads and answers fixed questions correc
 | Nemotron-H and Nemotron-H MoE (3.2.0) | GGUF (`Nemotron-3-Nano-30B-A3B` Q4_K_M tested) | DGX Spark / GB10; NVIDIA 24 GB | unit tests; speed check on GB10 against llama.cpp (decode level, prefill behind) |
 | Muse Glimmer 30B (3.2.0) | GGUF: Unsloth UD-Q4_K_XL, TQ3_4S | RTX 3090 | unit tests; speed check on an RTX 3090 against llama.cpp (behind on the K-quant file) |
 | Nanbeige4.3-3B (3.1.0) | the model folder (BF16) and a TQT overlay ([guide](models/nanbeige.md)) | RTX 3090; Tesla V100 (FP16 path) | unit tests; GSM8K-100 sample 93 / 92 of 100 (BF16 / TQT) |
+| NemoChonk Nano 95B-A7B / Flash | official HF consolidated folder (BF16 + MXFP4); Maya-L GGUF; `llama.cpp` GGUF ([guide](models/nemochonk.md)) | NVIDIA 24 GB+ (`--split layer` on 2x RTX 3090 + 128 GB RAM) | unit tests + 3-format CPU/GPU parity |
 
 Not verified yet: Qwen3.5 / 3.6 mixture-of-experts GGUFs (`qwen35moe`, such as Qwen3.6-35B-A3B). The MoE models
 (Flash-Next, GLM-5.3-Flash, MiniMax) do not run on native Windows yet; use WSL 2 there. The dense Qwen3.5 / 3.6 / 3.8

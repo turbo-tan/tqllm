@@ -360,7 +360,13 @@ std::shared_ptr<HfFolder::ShardMaps> HfFolder::shard_maps() const {
 }
 
 HfFolder::HfFolder(const std::string & path, const fitq::File * fitq) : dir_(path) {
-    config_text_ = hf_read_sidecar(dir_, fitq, "config.json");
+    if (hf_has_sidecar(dir_, fitq, "config.json")) {
+        config_text_ = hf_read_sidecar(dir_, fitq, "config.json");
+    } else if (hf_has_sidecar(dir_, fitq, "params.json")) {
+        config_text_ = hf_read_sidecar(dir_, fitq, "params.json");
+    } else {
+        throw std::runtime_error("hf: cannot read " + (dir_ / "config.json").string());
+    }
     root_ = Parser(config_text_).parse();
     const Json * tc = root_.get("text_config");
     cfg_ = tc && tc->kind == Json::Object ? tc : &root_;
@@ -371,7 +377,9 @@ HfFolder::~HfFolder() = default;
 
 std::string HfFolder::architecture() const {
     const Json * a = root_.get("architectures");
-    return a && a->kind == Json::Array && !a->arr.empty() ? a->arr[0].str : std::string();
+    if (a && a->kind == Json::Array && !a->arr.empty()) return a->arr[0].str;
+    if (root_.get("gdp") && root_.get("hybrid_layer_pattern") && root_.get("moe")) return "NemoChonkMistral";
+    return {};
 }
 double HfFolder::num(const char * key) const { return need(*cfg_, key).num; }
 const Json * HfFolder::section(const char * key) const {
@@ -624,6 +632,61 @@ void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, 
         f.kv["tokenizer.chat_template"].str = ct->str;
 }
 
+void HfFolder::tekken_tokenizer(GgufFile & f, uint64_t vocab) const {
+    const std::string tj = slurp(dir_ / "tekken.json");
+    const Json root = Parser(tj).parse();
+    const Json * cfg = root.get("config");
+    if (!cfg || cfg->kind != Json::Object) throw std::runtime_error("hf: tekken.json missing config");
+    const uint64_t n_special = cfg->get("default_num_special_tokens") ? uint64_t(cfg->get("default_num_special_tokens")->num) : 1000u;
+    const std::string pattern = cfg->get("pattern") ? cfg->get("pattern")->str : std::string();
+    const bool is_num3 = pattern.find("\\p{N}{1,3}(?=(?:\\p{N}{3})*") != std::string::npos;
+
+    std::vector<std::string> tokens(vocab);
+    std::vector<double> types(vocab, 5);  // unused padding
+    if (const Json * sps = root.get("special_tokens"); sps && sps->kind == Json::Array) {
+        for (const Json & sp : sps->arr) {
+            const uint64_t rank = uint64_t(need(sp, "rank").num);
+            if (rank >= vocab) continue;
+            const std::string & tok_str = need(sp, "token_str").str;
+            tokens[size_t(rank)] = tok_str;
+            // Keep placeholder <SPECIAL_N> slots as unused padding (type 5) so encode() only scans active specials.
+            if (tok_str.size() > 10 && tok_str.compare(0, 9, "<SPECIAL_") == 0 && tok_str.back() == '>') {
+                types[size_t(rank)] = 5.0;
+                continue;
+            }
+            const Json * ctrl = sp.get("is_control");
+            types[size_t(rank)] = (ctrl && ctrl->kind == Json::Bool && ctrl->num == 0) ? 4.0 : 3.0;
+        }
+    }
+    const Json * vlist = root.get("vocab");
+    if (!vlist || vlist->kind != Json::Array) throw std::runtime_error("hf: tekken.json vocab is not an array");
+    for (const Json & item : vlist->arr) {
+        const uint64_t rank = uint64_t(need(item, "rank").num);
+        const uint64_t id = n_special + rank;
+        if (id >= vocab) continue;
+        tokens[size_t(id)] = bytes_to_gpt2_piece(decode_base64(need(item, "token_bytes").str));
+        types[size_t(id)] = 1.0;
+    }
+    for (size_t i = 0; i < vocab; ++i) {
+        if (tokens[i].empty() && types[i] == 5.0) tokens[i] = "<SPECIAL_" + std::to_string(i) + ">";
+    }
+    f.kv["tokenizer.ggml.model"].str = "gpt2";
+    f.kv["tokenizer.ggml.pre"].str = is_num3 ? "tekken-num3" : "tekken";
+    f.kv["tokenizer.ggml.tokens"].strs = std::move(tokens);
+    f.kv["tokenizer.ggml.token_type"].arr = std::move(types);
+    f.kv["tokenizer.ggml.merges"].strs = {};
+    f.kv["tqllm.tokenizer.tiktoken_ranks"].num = 1;
+    f.kv["tokenizer.ggml.unknown_token_id"].num = 0;
+    f.kv["tokenizer.ggml.bos_token_id"].num = 1;
+    f.kv["tokenizer.ggml.eos_token_id"].num = 2;
+    f.kv["tokenizer.ggml.padding_token_id"].num = 11;
+    f.kv["tokenizer.ggml.add_bos_token"].num = 1;
+    f.kv["tokenizer.ggml.add_eos_token"].num = 0;
+    if (hf_has_sidecar(dir_, nullptr, "chat_template.jinja")) {
+        f.kv["tokenizer.chat_template"].str = slurp(dir_ / "chat_template.jinja");
+    }
+}
+
 // ---- MLX affine 4-bit (group 32) ----
 namespace {
 
@@ -839,6 +902,72 @@ GgufTensor HfFolder::mxfp8_experts(const std::string & m, uint64_t row0, uint64_
     return t;
 }
 
+GgufTensor HfFolder::mxfp4_expert_list(const std::vector<std::string> & modules) const {
+    if (modules.empty()) throw std::runtime_error("hf: empty MXFP4 expert list");
+    struct Pair { SafeTensor w, sc; };
+    auto pairs = std::make_shared<std::vector<Pair>>();
+    pairs->reserve(modules.size());
+    uint64_t rows = 0, cols = 0;
+    for (size_t i = 0; i < modules.size(); ++i) {
+        const SafeTensor w = at(modules[i] + ".weight");
+        const SafeTensor sc = at(modules[i] + ".weight_scale");
+        if (w.dtype != "U8" || sc.dtype != "U8" || w.shape.size() != 2 || sc.shape.size() != 2)
+            throw std::runtime_error("hf: " + modules[i] + " is not an MXFP4 U8 weight + U8 weight_scale matrix");
+        const uint64_t r = w.shape[0], c = w.shape[1] * 2;
+        if (c == 0 || (c % 32) != 0 || sc.shape[0] != r || sc.shape[1] != c / 32)
+            throw std::runtime_error("hf: " + modules[i] + " MXFP4 scale shape mismatch");
+        if (i == 0) { rows = r; cols = c; }
+        else if (r != rows || c != cols) throw std::runtime_error("hf: " + modules[i] + " MXFP4 expert shape differs");
+        pairs->push_back({w, sc});
+    }
+    const uint64_t nb = cols / 32;
+    const uint64_t per = rows * nb * 17u;
+    GgufTensor t;
+    t.type = GGML_MXFP4;
+    t.ne = {cols, rows, modules.size()};
+    t.bytes = modules.size() * per;
+    t.uniform_slices = true;
+    auto maps = shard_maps();
+    t.make_slice = [pairs, rows, nb, per, maps](uint64_t e) {
+        if (e >= pairs->size()) throw std::runtime_error("hf: MXFP4 expert index");
+        const Pair & p = (*pairs)[size_t(e)];
+        std::vector<char> wbuf(size_t(p.w.bytes));
+        std::vector<char> sbuf(size_t(p.sc.bytes));
+        maps->read_into(p.w, wbuf.data(), false);
+        maps->read_into(p.sc, sbuf.data(), false);
+        std::vector<char> out(static_cast<size_t>(per));
+        const auto * wp = reinterpret_cast<const uint8_t *>(wbuf.data());
+        const auto * sp = reinterpret_cast<const uint8_t *>(sbuf.data());
+        auto * dst = reinterpret_cast<uint8_t *>(out.data());
+        // Repack compressed-tensors interleaved nibbles (2i in low, 2i+1 in high) to ggml split-half MXFP4
+        // (1B E8M0 scale + 16B nibbles where byte j holds elem j in low nibble and elem j+16 in high nibble).
+        for (uint64_t r = 0; r < rows; ++r) {
+            for (uint64_t b = 0; b < nb; ++b) {
+                const uint8_t * src = wp + (r * nb + b) * 16u;
+                uint8_t * o = dst + (r * nb + b) * 17u;
+                o[0] = sp[r * nb + b];
+                for (int k = 0; k < 8; ++k) {
+                    const uint8_t a = src[k];
+                    const uint8_t c = src[8 + k];
+                    o[1 + 2 * k]     = uint8_t((a & 0x0Fu) | ((c & 0x0Fu) << 4));
+                    o[1 + 2 * k + 1] = uint8_t((a >> 4)    | (c & 0xF0u));
+                }
+            }
+        }
+        return out;
+    };
+    t.make = [t] {
+        std::vector<char> out;
+        out.reserve(size_t(t.bytes));
+        for (uint64_t e = 0; e < t.ne[2]; ++e) {
+            const auto s = t.make_slice(e);
+            out.insert(out.end(), s.begin(), s.end());
+        }
+        return out;
+    };
+    return t;
+}
+
 GgufTensor HfFolder::q4_rows(const std::vector<std::string> & ms) const {
     auto as = std::make_shared<std::vector<Affine>>(); auto starts = std::make_shared<std::vector<uint64_t>>();
     uint64_t rows = 0;
@@ -933,16 +1062,33 @@ GgufTensor hf_tensor_values(const SafeTensor & s, const std::string & n, uint32_
 
 std::string hf_folder_arch(const std::string & path) {
     std::error_code ec;
-    if (!fs::is_directory(path, ec) || !fs::exists(fs::path(path) / "config.json", ec)) return {};
-    try {
-        const std::string text = slurp(fs::path(path) / "config.json");
-        const Json root = Parser(text).parse();
-        const Json * a = root.get("architectures");
-        const HfArch * h = a && a->kind == Json::Array && !a->arr.empty() ? hf_arch(a->arr[0].str) : nullptr;
-        return h ? h->arch : std::string();
-    } catch (const std::exception &) {
-        return {};
+    if (!fs::is_directory(path, ec)) return {};
+    const fs::path cfg_path = fs::path(path) / "config.json";
+    if (fs::exists(cfg_path, ec)) {
+        try {
+            const std::string text = slurp(cfg_path);
+            const Json root = Parser(text).parse();
+            const Json * a = root.get("architectures");
+            const HfArch * h = a && a->kind == Json::Array && !a->arr.empty() ? hf_arch(a->arr[0].str) : nullptr;
+            return h ? h->arch : std::string();
+        } catch (const std::exception &) {
+            return {};
+        }
     }
+    const fs::path params_path = fs::path(path) / "params.json";
+    if (fs::exists(params_path, ec)) {
+        try {
+            const std::string text = slurp(params_path);
+            const Json root = Parser(text).parse();
+            if (root.get("gdp") && root.get("hybrid_layer_pattern") && root.get("moe")) {
+                const HfArch * h = hf_arch("NemoChonkMistral");
+                return h ? h->arch : std::string();
+            }
+        } catch (const std::exception &) {
+            return {};
+        }
+    }
+    return {};
 }
 
 GgufFile hf_open(const std::string & path) {

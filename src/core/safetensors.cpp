@@ -51,16 +51,21 @@ void index_shard(const std::filesystem::path & file, std::map<std::string, SafeT
 
 std::map<std::string, SafeTensor> safetensors_index(const std::filesystem::path & dir) {
     std::map<std::string, SafeTensor> out;
-    const auto index = dir / "model.safetensors.index.json";
-    if (std::filesystem::exists(index)) {
+    const auto model_idx = dir / "model.safetensors.index.json";
+    const auto consol_idx = dir / "consolidated.safetensors.index.json";
+    const auto index = std::filesystem::exists(model_idx) ? model_idx
+                     : (std::filesystem::exists(consol_idx) ? consol_idx : std::filesystem::path{});
+    if (!index.empty()) {
         const Json root = Parser(slurp(index)).parse();
         const Json * map = root.get("weight_map");
         if (!map) throw std::runtime_error("index without weight_map: " + index.string());
         std::set<std::string> shards;
         for (const auto & [name, file] : map->obj) shards.insert(file.str);
         for (const auto & s : shards) index_shard(dir / s, out);
-    } else {
+    } else if (std::filesystem::exists(dir / "model.safetensors")) {
         index_shard(dir / "model.safetensors", out);
+    } else {
+        index_shard(dir / "consolidated.safetensors", out);
     }
     return out;
 }

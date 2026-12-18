@@ -36,10 +36,10 @@ constexpr int kKqMatChunk = 8;
 constexpr int kMaxKslice = 64;
 constexpr int kSpinIters = 80000;
 
-enum class ProjKind : uint8_t { X3, KQuant, IqBank };
+enum class ProjKind : uint8_t { None, X3, KQuant, IqBank };
 
 struct ResolvedProj {
-    ProjKind kind = ProjKind::KQuant;
+    ProjKind kind = ProjKind::None;
     uint32_t type = 0;       // resolved cpu_kquant type ID (KQuant) or GGUF type ID (IqBank)
     bool uses_q8 = false;    // consumes quantized Xq activations
     bool needs_qk = false;   // requires Q8_K K-order permutation (K4/K5/K6 only)
@@ -102,7 +102,14 @@ bool resolve_proj(uint32_t gguf_type, size_t w_bytes, size_t aux_bytes, int rows
 
 bool resolve_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff,
                    ResolvedProj & rg, ResolvedProj & ru, ResolvedProj & rd) {
-    return resolve_proj(desc.gate_type, desc.piece[0], desc.piece[1], ff, hidden, rg) &&
+    bool ok_g = false;
+    if (desc.activation == HostTierMoeAct::ClampedReluSqr && desc.piece[0] == 0 && desc.piece[1] == 0) {
+        rg = ResolvedProj{ProjKind::None, 0};
+        ok_g = true;
+    } else {
+        ok_g = resolve_proj(desc.gate_type, desc.piece[0], desc.piece[1], ff, hidden, rg);
+    }
+    return ok_g &&
            resolve_proj(desc.up_type, desc.piece[2], desc.piece[3], ff, hidden, ru) &&
            resolve_proj(desc.down_type, desc.piece[4], desc.piece[5], hidden, ff, rd);
 }
@@ -171,6 +178,18 @@ inline void swiglu_range(const float * gate, const float * up, float * dst, int 
             uv = std::clamp(uv, -limit, limit);
         }
         dst[j] = gv / (1.0f + std::exp(-gv)) * uv;
+    }
+}
+
+inline void clamped_relu_sqr_range(const float * up, float * dst, int n, float rclamp) {
+    for (int j = 0; j < n; ++j) {
+        const float uv = bf_round(up[j]);
+        if (uv <= 0.0f) {
+            dst[j] = 0.0f;
+        } else {
+            const float c = (rclamp > 1e-6f) ? (rclamp * std::tanh(uv / rclamp)) : uv;
+            dst[j] = c * c;
+        }
     }
 }
 
@@ -601,11 +620,12 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
     for (size_t i = 0; i < 6; ++i) total_b += desc.piece[i];
     if (total_b == 0) return out;
 
-    const int vec_w = std::min({
-        proj_vec_width(rg, desc.piece[0], F_, H_),
+    const int vec_w_ud = std::min(
         proj_vec_width(ru, desc.piece[2], F_, H_),
-        proj_vec_width(rd, desc.piece[4], H_, F_),
-    });
+        proj_vec_width(rd, desc.piece[4], H_, F_));
+    const int vec_w = (rg.kind == ProjKind::None)
+                          ? vec_w_ud
+                          : std::min(vec_w_ud, proj_vec_width(rg, desc.piece[0], F_, H_));
     const int m_hi = std::min(vec_w > 1 ? 4 : 2, kMaxTokens);
 
     // Cycle a ring exceeding L3 (>= 64 MiB for real-sized experts) at ne = 2 so calibration reflects
@@ -1168,8 +1188,9 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         });
     }
 
-    // Stage 1: gate + up projections across all distinct experts.
-    const int g_blks = rg.kind == ProjKind::X3 ? (F_ / 128) : ((F_ + kKqRows1 - 1) / kKqRows1);
+    const bool has_gate = (rg.kind != ProjKind::None);
+    // Stage 1: gate (optional) + up projections across all distinct experts.
+    const int g_blks = !has_gate ? 0 : (rg.kind == ProjKind::X3 ? (F_ / 128) : ((F_ + kKqRows1 - 1) / kKqRows1));
     const int u_blks = ru.kind == ProjKind::X3 ? (F_ / 128) : ((F_ + kKqRows1 - 1) / kKqRows1);
     const int gu_per = g_blks + u_blks;
     dispatch_stage(ne * gu_per, [&](int item) {
@@ -1203,8 +1224,10 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         }
     });
 
-    // Stage 2: SwiGLU (+ optional DS41 clamp) and down-projection input pack/quantize.
+    // Stage 2: SwiGLU (+ optional DS41 clamp) or ClampedReluSqr (NemoChonk) and down-projection input pack/quantize.
     const float limit = desc.swiglu_limit;
+    const float rclamp = desc.relu_clamp;
+    const bool relu_sqr = (desc.activation == HostTierMoeAct::ClampedReluSqr);
     if (rd.uses_q8 && int(kq_a_.size()) < total_flat) kq_a_.resize(size_t(total_flat));
     if (rd.kind != ProjKind::X3 && !rd.needs_qk && total_flat <= threads_ && F_ >= 512 && (F_ % 256) == 0) {
         const int s2_blks = F_ / 256;
@@ -1216,7 +1239,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             const int j0 = (item % s2_blks) * 256;
             const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
             float * dst = act_.data() + size_t(idx) * size_t(F_) + size_t(j0);
-            swiglu_range(gu + j0, gu + F_ + j0, dst, 256, limit);
+            if (relu_sqr) clamped_relu_sqr_range(gu + F_ + j0, dst, 256, rclamp);
+            else swiglu_range(gu + j0, gu + F_ + j0, dst, 256, limit);
             if (rd.uses_q8) cpu::quantize_x_range(dst, j0, 256, kq_a_[size_t(idx)]);
         });
     } else {
@@ -1227,7 +1251,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                 const int idx = grp.off + k;
                 const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
                 float * dst = act_.data() + size_t(idx) * size_t(F_);
-                swiglu_range(gu, gu + F_, dst, F_, limit);
+                if (relu_sqr) clamped_relu_sqr_range(gu + F_, dst, F_, rclamp);
+                else swiglu_range(gu, gu + F_, dst, F_, limit);
                 if (rd.uses_q8) cpu::quantize_x(dst, F_, kq_a_[size_t(idx)], rd.act_block, rd.needs_qk);
                 ap[k] = dst;
             }

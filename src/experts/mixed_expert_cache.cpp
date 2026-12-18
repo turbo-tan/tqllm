@@ -127,9 +127,12 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         const auto & first = incoming.front().payload;
         if (!s.tier) for (const auto & item : incoming) {
             const auto & payload = item.payload;
-            if (!payload[0].bytes.data) continue;
+            if (!payload[1].bytes.data) continue;
             for (int p = 0; p < 3; ++p) {
-                if (payload[p].type != first[p].type) throw std::invalid_argument("mixed cache: types vary within a layer projection");
+                if (p == 0 && !first[0].bytes.data && !payload[0].bytes.data) continue;
+                if (payload[p].type != first[p].type ||
+                    (!first[p].bytes.data) != (!payload[p].bytes.data))
+                    throw std::invalid_argument("mixed cache: types vary within a layer projection");
                 size_t slot = 0;
                 if (first[p].bytes.size != payload[p].bytes.size &&
                     expert_weight_format(first[p].type)->expert_slot_layout(first[p].type, p == 2 ? s.hidden : s.ff,
@@ -207,14 +210,16 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     if (all_loader && s.prepacked) for (const auto & item : incoming) if (item.prepacked) { all_loader = false; break; }
     // The types of each projection were checked against the bank or the first incoming expert.
     const auto & types = bank->types;
-    const bool all_load_into = all_loader && std::all_of(types.begin(), types.end(), [](uint32_t type) {
-        return expert_weight_format(type)->has_load_into();
-    });
+    bool all_load_into = all_loader;
+    for (int p = 0; p < 3 && all_load_into; ++p) {
+        if (!bank->stride[p]) continue;
+        all_load_into = expert_weight_format(types[size_t(p)])->has_load_into();
+    }
     constexpr size_t kLoaderLot = 8;
     constexpr size_t kGpuRepackMin = 5;
     const bool pipeline_eligible = s.pipeline_loader_misses && all_load_into && s.miss_stream && !incoming.empty() &&
                                    !s.prepacked && !s.batch_source && !s.async_batch_source && s.start_repack_pool();
-    bool gpu_repack = pipeline_eligible && incoming.size() >= kGpuRepackMin &&
+    bool gpu_repack = pipeline_eligible && bank->stride[0] != 0 && incoming.size() >= kGpuRepackMin &&
                       s.hidden > 0 && s.ff > 0 && (s.hidden % 256) == 0 && (s.ff % 256) == 0;
     std::array<int, 3> gpu_repack_kind{}, gpu_repack_blocks{};
     std::array<size_t, 3> gpu_raw_off{}, gpu_raw_bytes{};
@@ -248,7 +253,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     const bool early_dma = pipeline_eligible && !gpu_repack && incoming.size() <= kLoaderLot;
     if ((s.staged_misses || (all_loader && !gpu_repack)) && !incoming.empty()) {
         if (s.staged_misses && !stream_payloads) for (const auto & item : incoming) for (int p=0;p<3;++p)
-            if (!item.payload[p].row_layout || bank->aux_stride[p] || item.payload[p].bytes.size != bank->stride[p])
+            if (bank->stride[p] && (!item.payload[p].row_layout || bank->aux_stride[p] || item.payload[p].bytes.size != bank->stride[p]))
                 throw std::invalid_argument("mixed cache: staged misses require bank-layout data without aux");
         s.swap_staging();
         if (s.staging_ready) checked(cudaEventSynchronize(s.staging_ready));
@@ -355,8 +360,9 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     if (all_loader) for (int p = 0; p < 3; ++p) { proj_off[size_t(p)] = per_expert; per_expert += bank->stride[p] + bank->aux_stride[p]; }
     auto repack = [&](size_t first, size_t count, size_t stage_base = 0) {
         auto repack_one = [&](size_t k, int p) {
-            const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
             const size_t stride = bank->stride[p], aux_stride = bank->aux_stride[p];
+            if (!stride) { repacked[k].p[size_t(p)] = nullptr; repacked[k].aux[size_t(p)] = nullptr; return; }
+            const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
             char * dst_p = s.staging + (stage_base + k) * per_expert + proj_off[size_t(p)];
             char * dst_aux = aux_stride ? (dst_p + stride) : nullptr;
             const auto & payload = incoming[first + k].payload[p];
@@ -388,6 +394,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     bool half_first = early_dma;
     if (half_first) {
         for (int p = 0; p < 3; ++p) {
+            if (!bank->stride[p]) continue;
             const int rows = p == 2 ? s.hidden : s.ff;
             const auto & payload = incoming[0].payload[p];
             if (!expert_weight_format(payload.type)->has_row_split_load_into() ||
@@ -404,6 +411,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         auto * pool = s.start_repack_pool();
         if (!pool) throw std::logic_error("mixed cache: repack pool unavailable");
         pool->run(3, [&](int p) {
+            if (!bank->stride[p]) { repacked[0].p[size_t(p)] = nullptr; repacked[0].aux[size_t(p)] = nullptr; return; }
             const int cols = p == 2 ? s.ff : s.hidden, rows = (p == 2 ? s.hidden : s.ff) / 2;
             const size_t half_w = bank->stride[p] / 2, half_aux = bank->aux_stride[p] / 2;
             char * dst_p = s.staging + idx * per_expert + proj_off[size_t(p)] + size_t(part) * half_w;
@@ -474,7 +482,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             payload = pending[read_at].get(); pending[read_at++] = {};
             for (int p=0; p<3; ++p) {
                 s.validate(payload[p],layer,p,bank);
-                if (!payload[p].row_layout || bank->aux_stride[p] || payload[p].bytes.size != bank->stride[p])
+                if (bank->stride[p] && (!payload[p].row_layout || bank->aux_stride[p] || payload[p].bytes.size != bank->stride[p]))
                     throw std::invalid_argument("mixed cache: async source differs from bank row layout");
             }
         }
@@ -557,7 +565,8 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                 batch_commit.push_back({id, target});
             } else {
             (void) s.queue.demand(key);
-            s.trace.note(TQTrace::Demand, key, -1, static_cast<char *>(const_cast<void *>(bank->matrices[0].p)) + size_t(target) * bank->stride[0], packed_src, State::expert_bytes(*bank));
+            const int p0 = bank->stride[0] ? 0 : 1;
+            s.trace.note(TQTrace::Demand, key, -1, static_cast<char *>(const_cast<void *>(bank->matrices[p0].p)) + size_t(target) * bank->stride[p0], packed_src, State::expert_bytes(*bank));
             const size_t off = for_each_bank_plane(*bank, target, [&](char * dev, size_t po, size_t bytes) {
                 batch_dst.push_back(dev); batch_src.push_back(packed_src + po); batch_bytes.push_back(bytes);
                 ++s.counters.miss_copies;
@@ -610,6 +619,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             if (early_dma && in_idx == 0 && half_first) {
                 auto queue_half = [&](int part) {
                     for (int p = 0; p < 3; ++p) {
+                        if (!bank->stride[p]) continue;
                         const auto & destination = bank->matrices[p];
                         const size_t half_w = bank->stride[p] / 2, half_aux = bank->aux_stride[p] / 2;
                         batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.p)) +
@@ -638,6 +648,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             } else {
                 const auto & r = repacked[pipeline ? in_idx % kLoaderLot : early_dma ? 0 : in_idx];
                 for (int p = 0; p < 3; ++p) {
+                    if (!bank->stride[p]) continue;
                     const auto & destination = bank->matrices[p];
                     batch_dst.push_back(static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p]);
                     batch_src.push_back(r.p[size_t(p)]); batch_bytes.push_back(bank->stride[p]);
@@ -659,6 +670,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             }
         } else
         for (int p = 0; p < 3 && (idle_host(), true); ++p) {
+            if (!bank->stride[p]) continue;
             const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
             // Repack straight into pinned staging; the loader's row data and aux land there back to back.
             Upload stage = [&](const void * data, size_t bytes) {
