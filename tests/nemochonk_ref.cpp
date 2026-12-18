@@ -1350,15 +1350,31 @@ void test_cuda_mtp_parity(const std::string & label, const std::filesystem::path
     EngineOptions opt_base;
     opt_base.fit = false;
     opt_base.fit_target_mb = 64;
+    opt_base.no_mtp = true;
     EngineOptions opt_mtp = opt_base;
+    opt_mtp.no_mtp = false;
     opt_mtp.native_mtp = true;
 
     std::vector<uint32_t> gen_ref;
     {
         Model m_ref(path.string(), "", 64, 1, opt_base);
+        CHECK(!m_ref.native_mtp());
         m_ref.set_ignore_eos(true);
         gen_ref = m_ref.generate_spec(u_ids, 10, -1, nullptr);
         CHECK(gen_ref.size() == 10);
+    }
+
+    // Default options (neither --mtp nor --no-mtp) must enable MTP and draft by default on MTP checkpoints.
+    if (label == "llama.cpp-gguf") {
+        EngineOptions opt_def;
+        opt_def.fit = false;
+        opt_def.fit_target_mb = 64;
+        Model m_def(path.string(), "", 64, 1, opt_def);
+        CHECK(m_def.native_mtp());
+        m_def.set_ignore_eos(true);
+        uint64_t st_def[5] = {};
+        const auto gen_def = m_def.generate_spec(u_ids, 10, 0, st_def);
+        CHECK(st_def[1] > 0 && gen_def == gen_ref);
     }
 
     // 1-GPU --mtp greedy parity (default depth 2 and explicit depth 3)
@@ -1643,6 +1659,7 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
         EngineOptions opt;
         opt.fit = false;
         opt.fit_target_mb = 64;
+        opt.no_mtp = true;
         Model mc(dir.string(), "", kCtx, 1, opt);
         mc.set_ignore_eos(true);
         if (!imgs.empty()) mc.set_prompt_images(imgs);
@@ -1734,6 +1751,7 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
             opt.fit = false;
             opt.fit_target_mb = 64;
             opt.native_mtp = use_mtp;
+            opt.no_mtp = !use_mtp;
             Model m(dir.string(), "", kCtx, 1, opt);
             run_body(m);
         } else {
@@ -1748,6 +1766,7 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
                 sopt.fit = false;
                 sopt.fit_target_mb = 64;
                 sopt.native_mtp = use_mtp;
+                sopt.no_mtp = !use_mtp;
                 CHECK(cudaSetDevice(rank) == cudaSuccess);
                 return std::make_unique<Model>(dir.string(), "", kCtx, 1, sopt);
             };
@@ -1772,6 +1791,7 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
         EngineOptions opt;
         opt.fit = false;
         opt.fit_target_mb = 64;
+        opt.no_mtp = true;
         opt.prompt_cache = false;
         opt.prompt_cache_set = true;
         Model m_off(dir.string(), "", kCtx, 1, opt);
@@ -1927,18 +1947,15 @@ int main() {
     }
 
 #ifdef NEMOCHONK_TEST_CUDA
-    // Non-MTP checkpoint must reject --mtp cleanly.
-    {
+    // Non-MTP checkpoint must reject --mtp cleanly; --mtp + --no-mtp together must also be refused.
+    for (auto [chk, no_m] : {std::pair{fx.gguf_llama, false}, std::pair{fx_mtp.gguf_llama, true}}) {
         EngineOptions bad_mtp;
         bad_mtp.fit = false;
         bad_mtp.fit_target_mb = 64;
         bad_mtp.native_mtp = true;
+        bad_mtp.no_mtp = no_m;
         bool threw = false;
-        try {
-            Model m_bad(fx.gguf_llama.string(), "", 64, 1, bad_mtp);
-        } catch (const std::invalid_argument &) {
-            threw = true;
-        }
+        try { Model m_bad(chk.string(), "", 64, 1, bad_mtp); } catch (const std::invalid_argument &) { threw = true; }
         CHECK(threw);
     }
     test_cuda_parity_for("llama.cpp-gguf", fx.gguf_llama, ids, logits_seq);

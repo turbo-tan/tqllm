@@ -36,7 +36,7 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
 
     const uint64_t kv_per_attn = uint64_t(context) *
                                  (uint64_t(cfg.n_kv_head) * uint64_t(cfg.head_dim) * 4u +  // K (BF16) + V (BF16)
-                                  uint64_t(cfg.idx_head_dim) * 4u);                        // indexer K (FP32)
+                                  uint64_t(cfg.idx_head_dim) * 2u);                        // indexer K (BF16)
     const uint64_t state_per_gdp = uint64_t(cfg.gdp_n_head) * uint64_t(cfg.gdp_dk) * uint64_t(cfg.gdp_dv) * 4u +
                                    uint64_t(cfg.gdp_conv_k - 1) * uint64_t(cfg.gdp_conv_channels()) * 4u;
 

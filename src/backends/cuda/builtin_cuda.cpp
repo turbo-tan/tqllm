@@ -369,6 +369,15 @@ void one_slot(int slots, const char * what) {
     if (slots != 1) throw std::invalid_argument(std::string(what) + " runs one slot (--np 1)");
 }
 
+bool nemochonk_use_mtp(const NemoChonkConfig & cfg, const EngineOptions & o) {
+    if (o.native_mtp && o.no_mtp)
+        throw std::invalid_argument("--mtp and --no-mtp are exclusive");
+    if (o.native_mtp && !cfg.has_mtp)
+        throw std::invalid_argument("NemoChonk: --mtp requested but checkpoint has no MTP head");
+    if (o.no_mtp) return false;
+    return cfg.has_mtp;  // default ON whenever the checkpoint embeds an MTP head
+}
+
 void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
                            const EngineOptions & o, uint64_t margin) {
     uint64_t layout = 14695981039346656037ull;
@@ -396,7 +405,7 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
         add_u32(uint32_t(lc.ff_dense));
         add_u32(uint32_t(lc.ff_exp));
     }
-    add_u32(o.native_mtp ? 1u : 0u);
+    add_u32(nemochonk_use_mtp(cfg, o) ? 1u : 0u);
     add_u32(nemochonk_prompt_reuse(o) ? 1u : 0u);
     add_u32(cfg.has_mtp ? 1u : 0u);
     add_u32(uint32_t(cfg.mtp_depth));
@@ -425,7 +434,8 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
 
         const size_t fr = device_free_bytes();
         const uint64_t fixed = std::max(uint64_t(1) << 30, margin);
-        const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, o.native_mtp);
+        const bool use_mtp = nemochonk_use_mtp(cfg, o);
+        const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp);
         const bool is_last = (comm->rank() == comm->world() - 1);
         const uint64_t my_fixed = fixed + (is_last ? plan.head_bytes : 0u);
         const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0u;
@@ -454,7 +464,7 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
         auto load = [&](uint32_t ctx) {
             expert_bytes = 0;
             return make_nemochonk_engine(g, cfg, ctx, range, comm, 0, margin, &expert_bytes, shared_host_avail,
-                                         o.native_mtp, reuse);
+                                         use_mtp, reuse);
         };
         auto finish_rank_tier = [&](Engine & e) {
             int32_t ready = 1;
@@ -491,8 +501,7 @@ void register_builtin_engines() {
                          const GgufFile g = gguf_open(m);
                          const NemoChonkConfig cfg = nemochonk_parse_config(g);
                          nemochonk_validate_schema(g, cfg);
-                         if (o.native_mtp && !cfg.has_mtp)
-                             throw std::invalid_argument("NemoChonk: --mtp requested but checkpoint has no MTP head");
+                         const bool use_mtp = nemochonk_use_mtp(cfg, o);
                          if (o.split_layers) return split_nemochonk_engine(g, cfg, c, slots, o);
                          const uint32_t layers = uint32_t(cfg.n_layer);
                          const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);
@@ -500,7 +509,7 @@ void register_builtin_engines() {
                          return run_single_fit("NemoChonk", c, margin, o,
                                                [&](uint32_t ctx, size_t * planned) {
                                                    return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin,
-                                                                                planned, 0, o.native_mtp, reuse);
+                                                                                planned, 0, use_mtp, reuse);
                                                },
                                                [](Engine & e) { nemochonk_fit_host_tier(e); });
                      }, false});

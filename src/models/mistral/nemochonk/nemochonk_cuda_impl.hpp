@@ -29,6 +29,7 @@
 namespace tqllm {
 
 inline constexpr int kNemoChonkChunk = 256;
+inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
 inline constexpr size_t kNemoChonkHostTierChunk = size_t(512) << 20;  // 512 MiB elastic chunks
 inline constexpr size_t kNemoChonkMinDecodeReserve = size_t(384) << 20;
@@ -140,9 +141,9 @@ struct NemoChonkGdpState {
 };
 
 struct NemoChonkAttnCache {
-    __nv_bfloat16 * k = nullptr;  // [capacity * head_dim] BF16 (backed by KvMemory)
-    __nv_bfloat16 * v = nullptr;  // [capacity * head_dim] BF16 (backed by KvMemory)
-    float * ik = nullptr;         // [capacity * idx_head_dim] FP32 (backed by KvMemory)
+    __nv_bfloat16 * k = nullptr;   // [capacity * head_dim] BF16 (backed by KvMemory)
+    __nv_bfloat16 * v = nullptr;   // [capacity * head_dim] BF16 (backed by KvMemory)
+    __nv_bfloat16 * ik = nullptr;  // [capacity * idx_head_dim] BF16 (backed by KvMemory)
 };
 
 struct NemoChonkPendingImage {
@@ -262,6 +263,8 @@ struct NemoChonkCuda final : Engine {
     // Speculative SuffixCopy + verify state
     SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
     int spec_draft_limit = 0;
+    bool spec_draft_explicit = false;
+    int mtp_cur_depth = 2;
     int spec_reject_streak = 0;
     uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
     std::chrono::steady_clock::time_point prefill_done;
@@ -313,9 +316,8 @@ struct NemoChonkCuda final : Engine {
         std::vector<std::vector<int>> moe_routes;  // [n_local_moe][n * K]
     } verify_pending;
 
-    // Multimodal prompt image embeddings (rank 0 always; last rank also when --mtp + --split layer)
-    NemoChonkAlloc mm_img;
-    size_t mm_img_rows = 0;
+    // Multimodal prompt image embeddings in host RAM (0 VRAM; rank 0 always, last rank also under --split layer + MTP)
+    std::vector<float> mm_img_host;
     std::vector<NemoChonkPendingImage> pending_images;
     std::vector<NemoChonkPendingImage> active_images;
     std::map<int, std::vector<int>> vision_lent;
@@ -423,9 +425,11 @@ struct NemoChonkCuda final : Engine {
     float * dsa_iw = nullptr;
     float * dsa_fused_out = nullptr;
     NemoChonkAlloc dsa_idx_scores_mem;  // replaceable owner (never leaks on growth)
-    float * dsa_idx_scores = nullptr;   // allocated lazily if seq > top_k
+    float * dsa_idx_scores = nullptr;   // allocated lazily if seq > top_k (<= kNemoChonkIdxChunk rows)
     size_t dsa_idx_scores_cap = 0;
-    int * dsa_topk_ids = nullptr;       // [chunk, idx_top_k]
+    int * dsa_topk_ids = nullptr;             // [chunk, idx_top_k]
+    uint32_t * dsa_topk_scratch = nullptr;    // [kNemoChonkIdxChunk, kDsaTopkScratchStride]
+    float * dsa_mqa_split_scratch = nullptr;  // [kNemoChonkVerifyMax, kDsaMqaMaxSplits, 16, kDsaMqaSplitStride]
 
     // MoE fused pre-projection + grouped GEMM + dedup maps
     float * moe_pre_out = nullptr;     // [chunk, n_expert + latent_dim]

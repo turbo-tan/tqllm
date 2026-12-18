@@ -67,10 +67,9 @@ void NemoChonkCuda::set_continuation(int phase) {
 
 void NemoChonkCuda::drain_idle() {
     if (unusable) return;
-    if (mm_img && active_images.empty() && pending_images.empty()) {
-        synchronize();
-        mm_img.reset();
-        mm_img_rows = 0;
+    if (!mm_img_host.empty() && active_images.empty() && pending_images.empty()) {
+        mm_img_host.clear();
+        mm_img_host.shrink_to_fit();
     }
     if (bank && bank->refill_queued()) {
         try {
@@ -126,19 +125,8 @@ void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
         }
 
         const int H = cfg.hidden;
-        if (need_buf && total_rows > mm_img_rows) {
-            mm_img.reset();
-            mm_img_rows = 0;
-            const size_t need_b = total_rows * size_t(H) * sizeof(float);
-            // Make room on any rank (especially rank last under --split layer --mtp) before allocating mm_img.
-            if (bank && device_free_bytes() < need_b + (size_t(16) << 20)) {
-                synchronize();
-                (void)bank->evict_until_free(need_b + (size_t(16) << 20));
-            }
-            void * p = nullptr;
-            nemochonk_check(cudaMalloc(&p, need_b), "allocating prompt image embedding buffer");
-            mm_img.reset(p);
-            mm_img_rows = total_rows;
+        if (need_buf) {
+            mm_img_host.resize(total_rows * size_t(H));
         }
 
         std::vector<NemoChonkPendingImage> pending;
@@ -147,28 +135,39 @@ void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
         for (const auto & im : sorted) {
             const uint32_t count = uint32_t(uint64_t(im.nx) * uint64_t(im.ny));
             if (lo == 0) {
-                nemochonk_check(cudaMemcpyAsync(static_cast<float *>(mm_img.get()) + row0 * size_t(H), im.emb,
+                nemochonk_check(cudaMemcpyAsync(mm_img_host.data() + row0 * size_t(H), im.emb,
                                                 size_t(count) * size_t(H) * sizeof(float),
-                                                cudaMemcpyDeviceToDevice, s()),
-                                "copying prompt image embeddings");
+                                                cudaMemcpyDeviceToHost, s()),
+                                "copying prompt image embeddings to host");
             }
             pending.push_back({im.at, count, int32_t(im.nx), int32_t(im.ny), row0, im.key});
             row0 += size_t(count);
         }
+        if (lo == 0) synchronize();
 
         if (need_nccl_mtp) {
             const int last = tp->world() - 1;
-            const size_t bytes = total_rows * size_t(H) * sizeof(float);
             if (tp->rank() == 0 || tp->rank() == last) {
-                tp->group_begin();
-                if (tp->rank() == 0) tp->send(mm_img.get(), bytes, last, s());
-                if (tp->rank() == last) tp->recv(mm_img.get(), bytes, 0, s());
-                tp->group_end();
-                synchronize();
+                for (size_t off = 0; off < total_rows; off += size_t(chunk)) {
+                    const size_t rows = std::min(size_t(chunk), total_rows - off);
+                    const size_t bytes = rows * size_t(H) * sizeof(float);
+                    float * host_ptr = mm_img_host.data() + off * size_t(H);
+                    if (tp->rank() == 0) {
+                        nemochonk_check(cudaMemcpyAsync(x_buf, host_ptr, bytes, cudaMemcpyHostToDevice, s()),
+                                        "staging prompt image slice for NCCL");
+                    }
+                    tp->group_begin();
+                    if (tp->rank() == 0) tp->send(x_buf, bytes, last, s());
+                    if (tp->rank() == last) tp->recv(x_buf, bytes, 0, s());
+                    tp->group_end();
+                    if (tp->rank() == last) {
+                        nemochonk_check(cudaMemcpyAsync(host_ptr, x_buf, bytes, cudaMemcpyDeviceToHost, s()),
+                                        "receiving prompt image slice from NCCL");
+                    }
+                    synchronize();
+                }
             }
             if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank during image transfer");
-        } else if (lo == 0) {
-            synchronize();
         }
         pending_images = std::move(pending);
     } catch (const std::invalid_argument &) {
@@ -187,10 +186,6 @@ void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
 int NemoChonkCuda::lend_device_memory(size_t bytes) {
     if (!bytes || unusable) return 0;
     synchronize();
-    if (mm_img && active_images.empty() && pending_images.empty()) {
-        mm_img.reset();
-        mm_img_rows = 0;
-    }
     if (device_free_bytes() >= bytes || !bank) return 0;
     int lent = 0;
     for (int l : bank->banks_lru()) {
@@ -427,6 +422,8 @@ void NemoChonkCuda::spec_abort(int) {
     pf_session = PrefillSession{};
     pending_images.clear();
     active_images.clear();
+    mm_img_host.clear();
+    mm_img_host.shrink_to_fit();
     pc_drop_all();
     clear_pending_verify();
     generated.clear();
@@ -464,12 +461,16 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         }
         spec_steps = spec_drafted = spec_accepted = 0;
         spec_reject_streak = 0;
-        // MTP (when --mtp enabled) or SuffixCopy speculative drafting when drafts >= 0.
-        // Default MTP depth is 2 (optimal on NemoChonk's 262k BF16 LM head; override with --draft-max N).
-        const int def_draft = mtp_enabled ? std::min(2, std::max(1, cfg.mtp_depth)) : 4;
+        // MTP (when enabled) or SuffixCopy speculative drafting when drafts >= 0.
+        // Default MTP adapts between 2 and 4 tokens based on acceptance (override fixed depth with --draft-max N).
+        spec_draft_explicit = (drafts > 0);
+        const int def_draft = mtp_enabled ? std::min(4, kNemoChonkVerifyMax - 1) : 4;
         spec_draft_limit = (drafts < 0) ? 0
                          : (drafts == 0) ? def_draft
                          : std::min(drafts, kNemoChonkVerifyMax - 1);
+        mtp_cur_depth = (mtp_enabled && !spec_draft_explicit)
+                            ? std::min(2, spec_draft_limit)
+                            : spec_draft_limit;
         const bool need_mtp = mtp_enabled && spec_draft_limit > 0;
 
         uint32_t resume = compute_prefix_reuse(ids, cur_imgs, need_mtp);
@@ -635,10 +636,9 @@ bool NemoChonkCuda::spec_prefill_step() {
         pf_session = PrefillSession{};
         if (!active_images.empty()) {
             active_images.clear();
-            if (mm_img) {
-                synchronize();
-                mm_img.reset();
-                mm_img_rows = 0;
+            if (!mm_img_host.empty()) {
+                mm_img_host.clear();
+                mm_img_host.shrink_to_fit();
             }
         }
         if (first_token_hook) first_token_hook();
@@ -664,8 +664,9 @@ bool NemoChonkCuda::spec_advance() {
     try {
         const size_t rem_gen = size_t(generation_limit) - generated.size();
         const size_t rem_ctx = size_t(capacity - position);
-        const int max_draft = (spec_draft_limit > 0 && rem_gen > 1 && rem_ctx > 1)
-                                  ? int(std::min<size_t>({size_t(spec_draft_limit), rem_gen - 1, rem_ctx - 1}))
+        const int target_draft = (mtp_enabled && !spec_draft_explicit) ? mtp_cur_depth : spec_draft_limit;
+        const int max_draft = (target_draft > 0 && rem_gen > 1 && rem_ctx > 1)
+                                  ? int(std::min<size_t>({size_t(target_draft), rem_gen - 1, rem_ctx - 1}))
                                   : 0;
 
         std::vector<uint32_t> draft;
@@ -735,6 +736,14 @@ bool NemoChonkCuda::spec_advance() {
         spec_drafted += uint64_t(draft.size());
         spec_accepted += uint64_t(accepted);
         spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
+        if (mtp_enabled && !spec_draft_explicit && spec_draft_limit >= 2) {
+            const int d_used = int(draft.size());
+            if (accepted == d_used && d_used == mtp_cur_depth) {
+                mtp_cur_depth = std::min(spec_draft_limit, mtp_cur_depth + 1);
+            } else if (accepted + 2 <= d_used) {
+                mtp_cur_depth = std::max(2, mtp_cur_depth - 1);
+            }
+        }
 
         bool hit_eos = false;
         for (int i = 0; i < commit_k && generated.size() < generation_limit; ++i) {

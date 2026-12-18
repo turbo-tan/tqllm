@@ -77,24 +77,33 @@ void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float
                            int n, cudaStream_t s);
 
 // ---- DSA Lightning Indexer + NoPE Sparse MQA ----
-// Append K/V (BF16) and Indexer K (FP32) for positions [pos, pos + n).
+inline constexpr int kDsaTopkBlocks = 32;
+inline constexpr int kDsaTopkScratchStride = 2048 + 4 + 2 * kDsaTopkBlocks;  // uint32_t per token
+inline constexpr int kDsaMqaMaxSplits = 16;
+inline constexpr int kDsaMqaSplitStride = 256 + 4;  // 16-byte aligned floats per (token, split, head)
+
+// Append K/V (BF16) and Indexer K (BF16) for positions [pos, pos + n).
 void dsa_kv_write(const float * k_in, const float * v_in, const float * ik_in,
-                  __nv_bfloat16 * k_cache, __nv_bfloat16 * v_cache, float * ik_cache,
+                  __nv_bfloat16 * k_cache, __nv_bfloat16 * v_cache, __nv_bfloat16 * ik_cache,
                   int head_dim, int idx_dim, int pos, int n, cudaStream_t s);
 
 // Dense causal NoPE MQA (used when pos + n <= top_k).
 void dsa_dense_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
-                   float * out, int n_head, int head_dim, int pos, int n, float scale, cudaStream_t s);
+                   float * out, int n_head, int head_dim, int pos, int n, float scale, cudaStream_t s,
+                   float * split_scratch = nullptr);
 
 // DSA Lightning Indexer: compute causal scores [n, seq_len] and exact top-K indices [n, top_k].
 // `scores_buf` must have at least `n * seq_len` floats (where seq_len = pos + n).
-void dsa_indexer_topk(const float * iq, const float * iw, const float * ik_cache,
+// Optional `topk_scratch` (n * kDsaTopkScratchStride uint32_t) enables multi-block parallel top-K for seq_len > 16384.
+void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * ik_cache,
                       float * scores_buf, int * topk_ids,
-                      int idx_n_head, int idx_dim, int pos, int n, int top_k, cudaStream_t s);
+                      int idx_n_head, int idx_dim, int pos, int n, int top_k, cudaStream_t s,
+                      uint32_t * topk_scratch = nullptr);
 
 // Sparse NoPE MQA over top-K selected key indices [n, top_k] (falls back to dense prefix for tokens with pos+t+1 <= top_k).
 void dsa_sparse_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                     const int * topk_ids, float * out,
-                    int n_head, int head_dim, int pos, int n, int top_k, float scale, cudaStream_t s);
+                    int n_head, int head_dim, int pos, int n, int top_k, float scale, cudaStream_t s,
+                    float * split_scratch = nullptr);
 
 }  // namespace tqllm::nemochonk_cuda

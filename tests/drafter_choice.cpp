@@ -22,5 +22,9 @@ int main() {
     bool threw = false;
     try { tqllm::drafters(o); } catch (const std::exception &) { threw = true; }
     expect(threw, "-md with --mtp: refused");
+    o = {}; o.native_mtp = true; o.no_mtp = true;
+    threw = false;
+    try { tqllm::drafters(o); } catch (const std::exception &) { threw = true; }
+    expect(threw, "--mtp with --no-mtp: refused");
     return fails ? 1 : 0;
 }

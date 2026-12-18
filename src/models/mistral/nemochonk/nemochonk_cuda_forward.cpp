@@ -231,18 +231,27 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
     const int seq_len = pos + n;
     const float scale = 1.0f / std::sqrt(float(hd));
     if (seq_len <= cfg.idx_top_k) {
-        nemochonk_cuda::dsa_dense_mqa(q_p, ac.k, ac.v, dsa_out, cfg.n_head, hd, pos, n, scale, s());
+        nemochonk_cuda::dsa_dense_mqa(q_p, ac.k, ac.v, dsa_out, cfg.n_head, hd, pos, n, scale, s(),
+                                      dsa_mqa_split_scratch);
     } else {
-        ensure_indexer_scores(n, seq_len);
         if (!w.dsa_fused.p) project(w.idx_proj, x_buf, x_h, dsa_iw, n);
         const bool q_half = mat_wants_half(w.idx_wqb, n);
         nemochonk_cuda::layernorm_f32(x_buf, w.idx_q_norm_w, w.idx_q_norm_b, dsa_x_ln,
                                       q_half ? input_half : nullptr, cfg.hidden, cfg.idx_norm_eps, n, s());
         project(w.idx_wqb, dsa_x_ln, q_half ? input_half : nullptr, dsa_iq, n);
-        nemochonk_cuda::dsa_indexer_topk(dsa_iq, iw_p, ac.ik, dsa_idx_scores, dsa_topk_ids,
-                                         ih, id, pos, n, cfg.idx_top_k, s());
+        for (int t0 = 0; t0 < n; t0 += kNemoChonkIdxChunk) {
+            const int step = std::min(kNemoChonkIdxChunk, n - t0);
+            const int sub_seq = pos + t0 + step;
+            ensure_indexer_scores(step, sub_seq);
+            nemochonk_cuda::dsa_indexer_topk(dsa_iq + size_t(t0) * size_t(ih * id),
+                                             iw_p + size_t(t0) * size_t(ih),
+                                             ac.ik, dsa_idx_scores,
+                                             dsa_topk_ids + size_t(t0) * size_t(cfg.idx_top_k),
+                                             ih, id, pos + t0, step, cfg.idx_top_k, s(), dsa_topk_scratch);
+        }
         nemochonk_cuda::dsa_sparse_mqa(q_p, ac.k, ac.v, dsa_topk_ids, dsa_out,
-                                       cfg.n_head, hd, pos, n, cfg.idx_top_k, scale, s());
+                                       cfg.n_head, hd, pos, n, cfg.idx_top_k, scale, s(),
+                                       dsa_mqa_split_scratch);
     }
     project(w.wo, dsa_out, nullptr, y_buf, n);
 }
@@ -782,12 +791,12 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
 }
 
 void NemoChonkCuda::overlay_prompt_images(const std::vector<NemoChonkPendingImage> & imgs,
-                                          int pos, int n, float * dst) {
-    if (imgs.empty() || n <= 0 || !mm_img) return;
+                                          int pos, int n, float * dst_host) {
+    if (imgs.empty() || n <= 0 || mm_img_host.empty()) return;
     const uint64_t w0 = uint64_t(pos);
     const uint64_t w1 = w0 + uint64_t(n);
     const int H = cfg.hidden;
-    const auto * src_base = static_cast<const float *>(mm_img.get());
+    const float * src_base = mm_img_host.data();
     for (const auto & im : imgs) {
         const uint64_t a = std::max<uint64_t>(w0, im.at);
         const uint64_t b = std::min<uint64_t>(w1, uint64_t(im.at) + uint64_t(im.count));
@@ -795,10 +804,7 @@ void NemoChonkCuda::overlay_prompt_images(const std::vector<NemoChonkPendingImag
         const size_t dst_off = size_t(a - w0) * size_t(H);
         const size_t src_off = (im.row0 + size_t(a - im.at)) * size_t(H);
         const size_t rows = size_t(b - a);
-        nemochonk_check(cudaMemcpyAsync(dst + dst_off, src_base + src_off,
-                                        rows * size_t(H) * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, s()),
-                        "overlaying prompt image embeddings");
+        std::memcpy(dst_host + dst_off, src_base + src_off, rows * size_t(H) * sizeof(float));
     }
 }
 
@@ -811,11 +817,11 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
 
     // 1. Gather embeddings + fuse [enorm(e), hnorm(h)] via mtp_linear -> standard 1-stream residual mtp.x_buf
     embedding.gather_f32(toks, size_t(n), mtp.pinned_embed);
+    if (is_prefill && tok_prompt_pos >= 0 && !active_images.empty()) {
+        overlay_prompt_images(active_images, tok_prompt_pos, n, mtp.pinned_embed);
+    }
     nemochonk_check(cudaMemcpyAsync(mtp.emb_buf, mtp.pinned_embed, size_t(n) * size_t(H) * sizeof(float),
                                     cudaMemcpyHostToDevice, s()), "uploading MTP embeddings");
-    if (is_prefill && tok_prompt_pos >= 0 && !active_images.empty()) {
-        overlay_prompt_images(active_images, tok_prompt_pos, n, mtp.emb_buf);
-    }
     const bool eh_h = mat_wants_half(mtp.eh_proj, n);
     nemochonk_cuda::mtp_cat_norms_f32(mtp.emb_buf, h_in, mtp.enorm, mtp.hnorm, mtp.cat_buf,
                                       eh_h ? input_half : nullptr, H, cfg.rms_eps, mtp.h_first, n, s());
@@ -1080,11 +1086,11 @@ void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_pref
 
     if (lo == 0) {
         embedding.gather_f32(ids, size_t(n), pinned_embed);
+        if (is_prefill && !active_images.empty()) {
+            overlay_prompt_images(active_images, pos, n, pinned_embed);
+        }
         nemochonk_check(cudaMemcpyAsync(x_buf, pinned_embed, size_t(n) * size_t(H) * sizeof(float),
                                         cudaMemcpyHostToDevice, s()), "uploading token embeddings");
-        if (is_prefill && !active_images.empty()) {
-            overlay_prompt_images(active_images, pos, n, x_buf);
-        }
         nemochonk_cuda::hc_init_streams(x_buf, streams_buf, S, H, n, s());
     } else {
         relay_streams(/*send=*/false, n);

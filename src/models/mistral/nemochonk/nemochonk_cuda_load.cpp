@@ -1,4 +1,5 @@
 #include "nemochonk_cuda_impl.hpp"
+#include "nemochonk_kernels.cuh"
 
 #include "dequant.hpp"
 #include "device_caps.hpp"
@@ -247,7 +248,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
 
 NemoChonkCuda::~NemoChonkCuda() {
     drain_streams();
-    mm_img.reset();
+    mm_img_host.clear();
     dsa_idx_scores_mem.reset();
     gumbel_sampler.reset();
     cpu_exec.reset();
@@ -565,13 +566,13 @@ void NemoChonkCuda::allocate_state() {
         kv_memory = make_cuda_kv_memory(s());
         const int n_attn = int(attn_caches.size());
         const size_t kv_row_b = size_t(cfg.head_dim) * sizeof(__nv_bfloat16);
-        const size_t ik_row_b = size_t(cfg.idx_head_dim) * sizeof(float);
+        const size_t ik_row_b = size_t(cfg.idx_head_dim) * sizeof(__nv_bfloat16);
         dsa_kv.init(*kv_memory, n_attn, int(capacity), kv_row_b, kv_row_b);
         dsa_ik_kv.init(*kv_memory, n_attn, int(capacity), ik_row_b, 0);
         for (int i = 0; i < n_attn; ++i) {
             attn_caches[size_t(i)].k = static_cast<__nv_bfloat16 *>(dsa_kv.base(i, true));
             attn_caches[size_t(i)].v = static_cast<__nv_bfloat16 *>(dsa_kv.base(i, false));
-            attn_caches[size_t(i)].ik = static_cast<float *>(dsa_ik_kv.base(i, true));
+            attn_caches[size_t(i)].ik = static_cast<__nv_bfloat16 *>(dsa_ik_kv.base(i, true));
         }
         kv_bytes_total += dsa_kv.pool->bytes(KvTier::device) + dsa_ik_kv.pool->bytes(KvTier::device);
     }
@@ -650,6 +651,15 @@ void NemoChonkCuda::allocate_state() {
         dsa_iw = alloc<float>(C * ih);
         if (any_dsa_fused) dsa_fused_out = alloc<float>(C * (qd + 2u * hd + id + ih));
         dsa_topk_ids = alloc<int>(C * size_t(cfg.idx_top_k));
+        const size_t idx_rows = size_t(std::min(chunk, kNemoChonkIdxChunk));
+        if (capacity > 16384u) {
+            dsa_topk_scratch = alloc<uint32_t>(idx_rows * size_t(nemochonk_cuda::kDsaTopkScratchStride));
+        }
+        if (cfg.n_head == 16 && cfg.head_dim == 256) {
+            dsa_mqa_split_scratch = alloc<float>(size_t(kNemoChonkVerifyMax) *
+                                                 size_t(nemochonk_cuda::kDsaMqaMaxSplits) * 16u *
+                                                 size_t(nemochonk_cuda::kDsaMqaSplitStride));
+        }
     }
 
     // Matmul input conversion buffers (max dense projection input width across chunk tokens)
@@ -758,7 +768,8 @@ void NemoChonkCuda::ensure_verify_snapshots() {
 void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     const size_t need = size_t(n) * size_t(seq_len);
     if (need <= dsa_idx_scores_cap) return;
-    const size_t rows = (n == 1) ? 1u : size_t(chunk);
+    const size_t max_idx_rows = size_t(std::min(chunk, kNemoChonkIdxChunk));
+    const size_t rows = (n == 1) ? 1u : std::max(size_t(n), max_idx_rows);
     const uint64_t doubled = uint64_t(seq_len) * 2u;
     const size_t alloc_n = std::max(need, rows * size_t(std::min<uint64_t>(capacity, doubled)));
     if (dsa_idx_scores_mem) {
@@ -783,7 +794,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         lazy_vram_reserve += gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
     }
     if (!attn_caches.empty() && capacity > uint32_t(cfg.idx_top_k)) {
-        lazy_vram_reserve += size_t(chunk) * size_t(capacity) * sizeof(float);
+        const size_t max_idx_rows = size_t(std::min(chunk, kNemoChonkIdxChunk));
+        lazy_vram_reserve += max_idx_rows * size_t(capacity) * sizeof(float);
     }
     if (n_local_moe == 0) return lazy_vram_reserve;
 

@@ -10,10 +10,10 @@ NemoChonk is Mistral's hybrid linear-recurrent + sparse-attention Latent Shortcu
 
 - **Hybrid trunk (40 paired blocks / 72 Megatron entries for Nano 95B)**:
   - **32 Gated DeltaProduct (GDP)** layers (`H=24`, `D_k=128`, `D_v=64`, `R=3` Householder updates, causal `conv1d k=4`, Mamba-2 gate + per-head RMSNorm). Total FP32 recurrent state across all 32 layers is **30.2 MiB**.
-  - **8 DSA NoPE Sparse MQA** layers (`n_head=16`, `n_kv_head=1`, `head_dim=256`, NoPE, Lightning Indexer `h=4, d=128, top_k=2048`). Total KV + indexer cache is **0.375 GiB @ 32K** and **1.50 GiB @ 128K**.
+  - **8 DSA NoPE Sparse MQA** layers (`n_head=16`, `n_kv_head=1`, `head_dim=256`, NoPE, Lightning Indexer `h=4, d=128, top_k=2048` with BF16 K/V + BF16 indexer K, coalesced multi-token indexer scoring, multi-block parallel 3-pass radix top-K for `seq_len > 16K`, tiled indexer score scratch, and shared-KV Split-K `16x256` MQA). Total KV + indexer cache is **0.31 GiB @ 32K** and **1.25 GiB @ 128K**.
   - **4 Dense FFN** layers (`hidden_dim=12288`) + **28 Latent Shortcut MoE** layers (`512` routed experts top-10, `latent_dim=768`, `expert_ff=4096`, 2 projections `up`/`down` with clamped squared-ReLU `(16 * tanh(relu(x) / 16))^2`, 1 shared expert, `NORMALIZED_SIGMOID` + `router_biases` + `routed_scale=3.16`).
 - **3-stream Wide Residual**: weighted read + RMSNorm, diagonal retention write (`mix @ S + w_write * update`).
-- **Native Multi-Token Prediction (`--mtp`)**: embedded 1-layer DSA + Latent Shortcut MoE drafter (supported across HF safetensors, Maya-L GGUF, and canonical `llama.cpp` GGUF, on both single-GPU and `--split layer`, greedy and sampled; default draft depth 2 via `adaptive_depth()`, override with `--draft-max N`).
+- **Native Multi-Token Prediction (default ON; opt out with `--no-mtp`)**: embedded 1-layer DSA + Latent Shortcut MoE drafter (enabled automatically whenever the checkpoint embeds MTP weights; `--mtp` stays accepted, `--no-mtp` opts out, both together are refused; supported across HF safetensors, Maya-L GGUF, and canonical `llama.cpp` GGUF on single-GPU and `--split layer`, greedy and sampled; adaptive draft depth `2..4` based on acceptance, override fixed depth with `--draft-max N`).
 - **Multimodal Vision (Pixtral ViT + PatchMerger)**: native-resolution 30-layer Pixtral ViT (`D=2048`, `FF=6144`, `H=16`, patch 14, 2D interleaved RoPE, SwiGLU) + `pre_mm_projector_norm` + 2x2 PatchMerger + bias-free GELU-tanh adapter + `[IMG_BREAK]` / `[IMG_END]` sentinels (up to 1540px / 3080 tokens per image). Loaded automatically from official HF folders (or explicitly via `--mmproj` for clip GGUF). Zero idle VRAM: layers stream one at a time from OS page cache and free all scratch buffers when encoding returns; large images borrow/return expert banks via `lend_device_memory()`. Supported on single-GPU, `--split layer`, and `--mtp`.
 - **Prompt Prefix Cache**: zero-VRAM host-RAM snapshots of GDP recurrent states + MTP `h_prev_last` (`live` + end-of-prompt `snap` + last `[/INST]` `anchor` + system/tools `[INST]` `sys`), with in-place DSA KV reuse and image-span key verification (`image_cache_key.hpp`), across single-GPU and `--split layer` (with or without `--mtp`).
 - **Tekken v15 tokenizer (`tekken-num3`)**: 262,144 vocab with right-to-left 3-digit grouping and Mistral special tokens (`[THINK]`, `[/THINK]`, `[TOOL_CALLS]`, `[ARGS]`, `[IMG]`, `[IMG_BREAK]`, `[IMG_END]`).
@@ -31,17 +31,17 @@ All three lossless / standard formats are wired into the engine (3-format synthe
 With `--split layer`, `tqllm` balances the 40 blocks across both GPUs, keeps `token_embd.weight` host-resident, fills spare VRAM with hot routed-expert banks (`MixedExpertCache`), caches cold routed experts in pinned host RAM (`HostExpertTier`), and overlaps cold-expert CPU execution (`HostTierCpuExec` with `ClampedReluSqr`) behind the mixer + shared expert via Shortcut-MoE routing:
 
 ```bash
-# Terminal 1 (rank 0, GPU 0, serves OpenAI API on port 8080; add --mtp for native speculative decoding)
+# Terminal 1 (rank 0, GPU 0, serves OpenAI API on port 8080; MTP drafts by default, add --no-mtp to disable)
 CUDA_VISIBLE_DEVICES=0 ./build/tqserve \
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
   --split layer --tp-rank 0 --tp-world 2 --tp-port 29600 \
-  --context 32768 --mtp --host 0.0.0.0 --port 8080
+  --context 32768 --host 0.0.0.0 --port 8080
 
 # Terminal 2 (rank 1, GPU 1, follower)
 CUDA_VISIBLE_DEVICES=1 ./build/tqserve \
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview \
   --split layer --tp-rank 1 --tp-world 2 --tp-peer 127.0.0.1 --tp-port 29600 \
-  --context 32768 --mtp
+  --context 32768
 ```
 
 ## CPU reference & schema check

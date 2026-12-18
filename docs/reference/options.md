@@ -230,7 +230,8 @@ readout). Only the first generated token carries logprobs (a `max_tokens: 1` sco
 | `-fitc N` | 4096 | smallest context the fit may choose (with `--np`: the smallest context per slot) |
 | `-fitl on\|off` | on | on: when the requested context / users do not fit at full settings, pick a compact KV cache (q4/tcq2), smaller prefill buffers or weight blocks, or a shorter context, and say so at start-up (and in `/health`); off: refuse instead |
 | `--gemm-rows N` | 0 (fit) | prefill FP16 weight blocks of N rows (less VRAM); the memory fit picks 2048 when needed and says so |
-| `--mtp` | off | draft with the model's own MTP (nextn) head instead of `-md` (greedy or sampled, `--np 1`; text-only on Qwen4, multimodal on NemoChonk; default depth 4, or 2 on adaptive engines such as NemoChonk, `--draft-max N`) |
+| `--mtp` | off (on by default for NemoChonk) | draft with the model's own MTP (nextn) head instead of `-md` (greedy or sampled, `--np 1`; text-only on Qwen4, multimodal on NemoChonk; default depth 4, or adaptive `2..4` on NemoChonk, `--draft-max N`) |
+| `--no-mtp` | off | disable native MTP drafting on engines that enable it by default (such as NemoChonk); refused together with `--mtp` |
 | `--draft-retrieve N` | 0 (off) | with `-md`: N far chunks of 16 positions in the drafter window; long prompts get faster (32: +8-12 % at 31K-51K on a 3090) but the drafter keeps K/V for the whole context (~20 KB / token: 1.25 GiB at 64K, 3.9 GiB at 200K), so turn it on when memory allows |
 | `--slot-reserve MiB` | 128 with a drafter (`-md`, `--mtp`), else 32 | free memory per parallel slot after loading; an `--np` that does not fit is refused at startup with the largest that does |
 | `--graph-cache N` | 256 | captured CUDA graphs kept (~12 MB each); least recently used are evicted, also when free memory runs low |
