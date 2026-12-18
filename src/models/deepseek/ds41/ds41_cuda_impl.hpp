@@ -335,6 +335,8 @@ struct Ds41IndexScratch {
     size_t scores_floats = 0;
     float *aux_buf = nullptr;
     size_t aux_floats = 0;
+    __half *ik_f16_buf = nullptr;
+    size_t ik_f16_halfs = 0;
 };
 
 struct Ds41Cuda final : Engine {

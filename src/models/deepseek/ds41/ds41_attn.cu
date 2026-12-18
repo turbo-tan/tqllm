@@ -543,7 +543,7 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
                          int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
                          int bmax_stride, bool ik_fp4, bool iq_fp4,
-                         const int * d_pos, int max_valid_cap) {
+                         const int * d_pos, int max_valid_cap, const __half * ik_f16) {
     if (T <= 0) return;
     if (ik_fp4 && (idx_d <= 0 || (idx_d % 32) != 0))
         throw std::runtime_error("ds41_indexer_select: ik_fp4 requires idx_d multiple of 32");
@@ -562,7 +562,8 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
         if (!(ik_fp4 && iq_fp4 &&
               ds41_idx_score_tc_fp4(iq, iw, ik_cache, cand_blk_in, scores_scratch,
                                     idx_h, idx_d, cand_blk_size, use_cand_mask,
-                                    ratio, pos0, max_valid, max_valid_stride, max_blocks_stride, T, s, d_pos))) {
+                                    ratio, pos0, max_valid, max_valid_stride, max_blocks_stride, T, s, d_pos,
+                                    ik_f16))) {
             if (d_pos)
                 throw std::logic_error("ds41_indexer_select: d_pos requires TC FP4 indexer path");
             const int warps_per_blk = 4;

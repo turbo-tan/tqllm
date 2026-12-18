@@ -119,9 +119,13 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
                          int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
                          int bmax_stride = -1, bool ik_fp4 = false, bool iq_fp4 = false,
-                         const int * d_pos = nullptr, int max_valid_cap = 0);
+                         const int * d_pos = nullptr, int max_valid_cap = 0,
+                         const __half * ik_f16 = nullptr);
 
 // ---- ds41_idx_tc.cu ----
+
+// Pre-dequantize FP4 E2M1xE8M0 ik_cache[n_rows, 128] into FP16 ik_f16[n_rows, 128].
+bool ds41_dequant_ik_fp4_to_f16(const void * ik_cache, __half * ik_f16, int n_rows, int idx_d, cudaStream_t s);
 
 // Tensor-core FP16 MMA indexer scoring for FP4 E2M1xE8M0 ik & iq on sm_80+; returns false to fall back to ds41_attn.cu.
 bool ds41_idx_score_tc_fp4(const float * iq, const float * iw, const void * ik_cache,
@@ -129,7 +133,7 @@ bool ds41_idx_score_tc_fp4(const float * iq, const float * iw, const void * ik_c
                            int idx_h, int idx_d, int cand_blk_size, bool use_cand_mask,
                            int ratio, int pos0, int max_valid, int max_valid_stride,
                            int max_blocks_stride, int T, cudaStream_t s,
-                           const int * d_pos = nullptr);
+                           const int * d_pos = nullptr, const __half * ik_f16 = nullptr);
 
 // Sparse SWA + compressed attention for T tokens starting at pos0.
 // SWA window uses ring[(p) % ring_cap] for p in [max(0, pos - win + 1), pos].

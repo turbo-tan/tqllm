@@ -493,7 +493,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             const size_t max_row_elems =
                 sp->h_in_vram ? (size_t(win_cap) * size_t(std::max(cfg.hidden, engram_w)))
                               : (size_t(win_cap) * size_t(engram_w));
-            if (max_row_elems > 0 && max_row_elems * sizeof(float) <= (size_t(80) << 20)) {
+            if (max_row_elems > 0 && max_row_elems * sizeof(float) <= (size_t(104) << 20)) {
                 void *rp = nullptr;
                 cudaEvent_t re0 = nullptr, re1 = nullptr;
                 if (cudaEventCreateWithFlags(&re0, cudaEventDisableTiming) == cudaSuccess &&
@@ -616,6 +616,18 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         int dev_id = 0;
         ds41_check(cudaGetDevice(&dev_id), "querying CUDA device");
         SuperPipeWorker h2d_worker(dev_id), d2h_worker(dev_id), row_worker(dev_id);
+        std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, Ds41PipeEventFree> wi0_route_ev;
+        {
+            cudaEvent_t ev = nullptr;
+            ds41_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "creating wi0 route event");
+            wi0_route_ev.reset(ev);
+        }
+        struct PrefillAdmitGuard {
+            HostExpertTier *ht = nullptr;
+            ~PrefillAdmitGuard() {
+                if (ht) ht->finish_prefill_admit_free(/*abort_unclaimed=*/true);
+            }
+        } admit_guard{host_tier_enabled_in_bank ? host_tier.get() : nullptr};
 
         auto wait_row_pref = [&]() {
             if (row_pref_kind != RowPrefKind::None) {
@@ -787,6 +799,11 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             const int local_layer = l - lo;
             const bool layer_banked = !w.float_experts[0].p;
             const bool need_full_h_d2h = (l + 1 < hi) || (hi < cfg.n_layer);
+            const bool want_admit_pref =
+                layer_banked && host_tier_enabled_in_bank && host_tier && host_tier->has_layer(local_layer) &&
+                M >= 2 && host_tier->layer_resident(local_layer) < host_tier->layer_blocks_share(local_layer);
+            bool wi0_route_recorded = false;
+            bool admit_kicked = false;
 
             if (sp.pipe_ready && l > lo && !h2d_pending) kick_h2d(0);
             if (l == lo && lo == 0 && M > 0 && row_buf[0] && row_buf[1] &&
@@ -1140,6 +1157,10 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         ds41_check(cudaMemcpyAsync(sp.pinned_ids + size_t(woff) * size_t(K), pf.ids,
                                                    size_t(nw) * size_t(K) * sizeof(int), cudaMemcpyDeviceToHost, s()),
                                    "reading super-window routed experts");
+                        if (wi == 0 && want_admit_pref) {
+                            ds41_check(cudaEventRecord(wi0_route_ev.get(), s()), "recording wi0 routed experts event");
+                            wi0_route_recorded = true;
+                        }
                         if (wi + 1 == M)
                             ds41_check(cudaEventRecord(route_ev.get(), s()), "recording super-window router event");
                         run_prefill_shared_expert_sublayer(*this, w, l, nw, sub_attn_chunk, pf);
@@ -1255,8 +1276,40 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                     }
                     sub_tick(sub_prof.super_d2h_ms, t_wi);
                 }
+                if (wi0_route_recorded && !admit_kicked &&
+                    (wi >= 2 || (wi == 1 && cudaEventQuery(wi0_route_ev.get()) == cudaSuccess))) {
+                    if (wi >= 2) {
+                        ds41_check(cudaEventSynchronize(wi0_route_ev.get()), "waiting for wi0 routed experts");
+                    }
+                    std::vector<int> counts(size_t(E), 0);
+                    const size_t n0_asg = size_t(subs[0].second) * size_t(K);
+                    for (size_t a = 0; a < n0_asg; ++a) {
+                        const int eid = sp.pinned_ids[a];
+                        if (eid >= 0 && eid < E) ++counts[size_t(eid)];
+                    }
+                    std::vector<std::pair<int, int>> miss;
+                    miss.reserve(size_t(E));
+                    for (int eid = 0; eid < E; ++eid) {
+                        if (counts[size_t(eid)] > 0 && !bank->resident(local_layer, eid) &&
+                            host_tier->peek(local_layer, eid) < 0) {
+                            miss.emplace_back(counts[size_t(eid)], eid);
+                        }
+                    }
+                    if (!miss.empty()) {
+                        std::sort(miss.begin(), miss.end(), [](const auto &a, const auto &b) {
+                            return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
+                        });
+                        std::vector<int> miss_ids;
+                        miss_ids.reserve(miss.size());
+                        for (const auto &p : miss) miss_ids.push_back(p.second);
+                        admit_kicked = host_tier->start_prefill_admit_free(local_layer, miss_ids);
+                    } else {
+                        admit_kicked = true;  // nothing missing in wi0; skip re-checking on remaining wi
+                    }
+                }
             }
 
+            if (admit_kicked) host_tier->finish_prefill_admit_free(/*abort_unclaimed=*/false);
             if (layer_banked) {
                 if (row_pref_kind == RowPrefKind::None && l + 1 < hi && local[size_t(l + 1 - lo)].engram_gate) {
                     const int slot = (row_ev_used[0] && !row_ev_used[1]) ? 1 : 0;
