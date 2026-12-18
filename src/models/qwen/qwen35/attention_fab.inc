@@ -5,6 +5,14 @@ namespace fab {
 constexpr int NW = 4, ROWS = NW * 16, TILE = 32, DIM = 256, LS = DIM + 8;
 constexpr size_t smem() { return (size_t(ROWS) + 4 * TILE) * LS * 2; }
 constexpr size_t smem_for(int nw) { return (size_t(nw) * 16 + 4 * TILE) * LS * 2; }  // 4 warps 99 KB, 3 warps 91 KB (V100: 96 KB)
+// warps per block on this device: the most (<= NW) whose Q rows and K / V stages fit its opt-in shared memory. Rows
+// are independent of the block they share, so every choice gives the same bits.
+inline int warps() {
+    const size_t optin = tqllm_dev::smem_optin();
+    int nw = NW;
+    while (nw > 1 && smem_for(nw) > optin) --nw;
+    return nw;
+}
 }
 
 // CAUSAL = false (contextual embedders: pplx-embed-v2-context): every query sees all seq0 + nq - 1 keys.
@@ -313,10 +321,12 @@ void attention_mq256_prefill_bidir(const __nv_bfloat16 * q, const __nv_bfloat16 
     attn_bf16_prefill_k<false, 4><<<dim3(kh, blocks), 4 * 32, fab::smem_for(4), s>>>(q, kc, vc, y, dseq0, nq, h, kh, scale);
 }
 
-__global__ void __launch_bounds__(fab::NW * 32, 1) attn_bf16_prefill_bidir_varlen_k(
+template <int NWK>
+__global__ void __launch_bounds__(NWK * 32, 1) attn_bf16_prefill_bidir_varlen_k(
     const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, int v_stride, __nv_bfloat16 * y,
     const BidirAttnTile * tiles, int heads, int kvheads, float scale) {
     using namespace fab;
+    constexpr int NW = NWK, ROWS = NWK * 16;  // one tile = ROWS query rows (bidir_attn_tile_rows)
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __nv_bfloat16 * qs = reinterpret_cast<__nv_bfloat16 *>(smem_raw);
     __nv_bfloat16 * ks = qs + ROWS * LS;
@@ -445,21 +455,34 @@ __global__ void __launch_bounds__(fab::NW * 32, 1) attn_bf16_prefill_bidir_varle
     }
 }
 
+int bidir_attn_tile_rows() { return tqllm_dev::attn_volta() ? volta_prefill_rows() : fab::warps() * 16; }
+
+template <int NWK>
+static void bidir_varlen_launch(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, int v_stride,
+                                __nv_bfloat16 * y, const BidirAttnTile * tiles, int ntiles, int h, int kh, float scale,
+                                cudaStream_t s) {
+    static const bool configured =
+        (tqllm_dev::set_dyn_smem(attn_bf16_prefill_bidir_varlen_k<NWK>, fab::smem_for(NWK), "attention_mq256_prefill_bidir_varlen"), true);
+    (void)configured;
+    for (int t0 = 0; t0 < ntiles; t0 += 65535) {
+        const int nt = std::min(65535, ntiles - t0);
+        attn_bf16_prefill_bidir_varlen_k<NWK><<<dim3(kh, nt), NWK * 32, fab::smem_for(NWK), s>>>(
+            q, kc, vc, v_stride, y, tiles + t0, h, kh, scale);
+    }
+}
+
 void attention_mq256_prefill_bidir_varlen(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
                                           int v_stride, __nv_bfloat16 * y, const BidirAttnTile * tiles, int ntiles,
                                           int h, int kh, float scale, cudaStream_t s) {
     if (ntiles <= 0) return;
-    static bool configured = false;
-    if (!configured) {
-        if (cudaFuncSetAttribute(attn_bf16_prefill_bidir_varlen_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(fab::smem())) !=
-            cudaSuccess)
-            throw std::runtime_error("attention_mq256_prefill_bidir_varlen: 99 KB of shared memory per block unavailable");
-        configured = true;
-    }
-    for (int t0 = 0; t0 < ntiles; t0 += 65535) {
-        const int nt = std::min(65535, ntiles - t0);
-        attn_bf16_prefill_bidir_varlen_k<<<dim3(kh, nt), fab::NW * 32, fab::smem(), s>>>(
-            q, kc, vc, v_stride, y, tiles + t0, h, kh, scale);
+    static_assert(sizeof(BidirAttnTile) == 3 * sizeof(int), "BidirAttnTile is {seg_start, seg_len, r0}");
+    if (tqllm_dev::attn_volta())
+        return volta_prefill_bidir_varlen(q, kc, vc, v_stride, y, reinterpret_cast<const int *>(tiles), ntiles, h, kh, scale, s);
+    switch (fab::warps()) {  // the tiles were cut at bidir_attn_tile_rows() = 16 x this many rows
+    case 4: return bidir_varlen_launch<4>(q, kc, vc, v_stride, y, tiles, ntiles, h, kh, scale, s);
+    case 3: return bidir_varlen_launch<3>(q, kc, vc, v_stride, y, tiles, ntiles, h, kh, scale, s);
+    case 2: return bidir_varlen_launch<2>(q, kc, vc, v_stride, y, tiles, ntiles, h, kh, scale, s);
+    default: return bidir_varlen_launch<1>(q, kc, vc, v_stride, y, tiles, ntiles, h, kh, scale, s);
     }
 }
 

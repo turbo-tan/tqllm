@@ -220,24 +220,28 @@ __device__ __forceinline__ const void * shared_ptr(uint32_t a) { return __cvta_s
 
 // Opt a kernel into `bytes` of dynamic shared memory, or fail loudly: an unchecked cudaFuncSetAttribute that the device
 // refuses (V100: 96 KB per block; sm_86 / sm_12x: ~99 KB) makes every later launch fail silently and the output garbage.
-template <class K> inline void set_dyn_smem(K kern, size_t bytes, const char * name) {
-    if (bytes <= 48 * 1024) return;
-    int dev = 0, optin = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-    if (bytes > size_t(optin) ||
-        cudaFuncSetAttribute(reinterpret_cast<const void *>(kern), cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        throw std::runtime_error(std::string(name) + ": needs " + std::to_string(bytes / 1024) + " KB of shared memory per block, this GPU allows " +
-                                 std::to_string(optin / 1024) + " KB");
-    }
+// Tests: a smaller opt-in limit than the device's (0: the device's), so a large GPU runs the small-GPU tile choice.
+inline size_t & smem_optin_override() {
+    static size_t v = 0;
+    return v;
 }
 // the device's opt-in shared memory per block (bytes), for launchers that pick a smaller tile on smaller GPUs
 inline size_t smem_optin() {
     int dev = 0, optin = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
-    return size_t(optin);
+    const size_t o = smem_optin_override();
+    return o ? std::min(o, size_t(optin)) : size_t(optin);
+}
+template <class K> inline void set_dyn_smem(K kern, size_t bytes, const char * name) {
+    if (bytes <= 48 * 1024) return;
+    const size_t optin = smem_optin();
+    if (bytes > optin ||
+        cudaFuncSetAttribute(reinterpret_cast<const void *>(kern), cudaFuncAttributeMaxDynamicSharedMemorySize, int(bytes)) != cudaSuccess) {
+        (void)cudaGetLastError();
+        throw std::runtime_error(std::string(name) + ": needs " + std::to_string(bytes / 1024) + " KB of shared memory per block, this GPU allows " +
+                                 std::to_string(optin / 1024) + " KB");
+    }
 }
 
 // One level of the transposing butterfly over a lane's N values: lanes with bit OFF set keep their upper half and add

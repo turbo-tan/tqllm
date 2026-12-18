@@ -34,11 +34,12 @@ static_assert(OFF_T % 32 == 0 && OFF_SC % 32 == 0 && OFF_P % 32 == 0 && OFF_RID 
 template <int KV> struct TileRegs;
 template <> struct TileRegs<KV_BF16> {
     uint4 r[8];
-    __device__ void load(const __nv_bfloat16 * c, int t0, int key_end, int kvheads, int kh, int t) {
+    // rs: elements from one key's row to the next (kvheads * 256, or the fused QKV row of a varlen V)
+    __device__ void load(const __nv_bfloat16 * c, int t0, int key_end, int64_t rs, int kh, int t) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int i = t + j * 256, p = i / 32, x = i % 32;
-            r[j] = t0 + p < key_end ? *reinterpret_cast<const uint4 *>(c + (int64_t(t0 + p) * kvheads + kh) * 256 + x * 8)
+            r[j] = t0 + p < key_end ? *reinterpret_cast<const uint4 *>(c + int64_t(t0 + p) * rs + kh * 256 + x * 8)
                                     : make_uint4(0, 0, 0, 0);  // zero tail: 0 * stale NaN in the MMA
         }
     }
@@ -52,11 +53,11 @@ template <> struct TileRegs<KV_BF16> {
 };
 template <> struct TileRegs<KV_TQ3> {
     Tq3Blk r[2];
-    __device__ void load(const uint8_t * c, int t0, int key_end, int kvheads, int kh, int t) {
+    __device__ void load(const uint8_t * c, int t0, int key_end, int64_t rs, int kh, int t) {  // rs: kvheads records
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int i = t + j * 256, p = i % 64, b = i / 64;
-            r[j] = t0 + p < key_end ? tq3_load(c + (int64_t(t0 + p) * kvheads + kh) * TQ3_RB, b) : tq3_zero();
+            r[j] = t0 + p < key_end ? tq3_load(c + (int64_t(t0 + p) * rs + kh) * TQ3_RB, b) : tq3_zero();
         }
     }
     __device__ void store(__half * dst, int t) const {
@@ -68,14 +69,26 @@ template <> struct TileRegs<KV_TQ3> {
     }
 };
 
+// tiles (varlen, bidirectional BF16 only): block y takes {seg_start, seg_len, r0} = tiles[3 y .. 3 y + 2], its segment's
+// q / k / y rows start at seg_start and V rows are v_stride elements apart; without tiles one sequence of nq queries.
 template <bool CAUSAL, int KV>
 __global__ void __launch_bounds__(v70p::NW * 32, 1) attn_prefill_v70_k(const __nv_bfloat16 * q, const void * kc_,
                                                                        const void * vc_, __nv_bfloat16 * y,
                                                                        const int * dseq0, int nq, int heads, int kvheads,
-                                                                       float scale) {
+                                                                       float scale, const int * tiles, int v_stride) {
     using namespace v70p;
     using CT = std::conditional_t<KV == KV_TQ3, uint8_t, __nv_bfloat16>;
     const CT * kc = static_cast<const CT *>(kc_), * vc = static_cast<const CT *>(vc_);
+    const int64_t krs = KV == KV_TQ3 ? kvheads : int64_t(kvheads) * DIM, vrs = KV == KV_TQ3 ? kvheads : v_stride;
+    int r0 = (gridDim.y - 1 - blockIdx.y) * ROWS;  // longest (latest) row blocks first
+    int seq0 = 0;                                   // query i sees keys < seq0 + i
+    if (tiles) {
+        const int seg = tiles[3 * blockIdx.y];
+        nq = tiles[3 * blockIdx.y + 1], r0 = tiles[3 * blockIdx.y + 2], seq0 = 1;
+        q += int64_t(seg) * heads * DIM, y += int64_t(seg) * heads * DIM, kc += seg * krs, vc += seg * vrs;
+    } else {
+        seq0 = *dseq0;
+    }
     extern __shared__ __align__(128) unsigned char smem_raw[];
     __half * qh = reinterpret_cast<__half *>(smem_raw);          // [ROWS][QS]
     __half * tb = reinterpret_cast<__half *>(smem_raw + OFF_T);  // [TILE][KS]: K, then V
@@ -86,8 +99,6 @@ __global__ void __launch_bounds__(v70p::NW * 32, 1) attn_prefill_v70_k(const __n
     float * ridm = reinterpret_cast<float *>(smem_raw + OFF_RID);
     const int kh = blockIdx.x, t = threadIdx.x, warp = t / 32;
     const int g = heads / kvheads, rows = nq * g;
-    const int r0 = (gridDim.y - 1 - blockIdx.y) * ROWS;  // longest (latest) row blocks first
-    const int seq0 = *dseq0;                             // query i sees keys < seq0 + i
     const int q_hi = min(r0 + ROWS - 1, rows - 1) / g;
     const int key_end = CAUSAL ? seq0 + q_hi : seq0 + nq - 1, ntile = (key_end + TILE - 1) / TILE;
     if constexpr (KV == KV_TQ3) {  // rows past the end repeat the last row
@@ -118,13 +129,13 @@ __global__ void __launch_bounds__(v70p::NW * 32, 1) attn_prefill_v70_k(const __n
     __syncthreads();
     FragC rid;
     wm::load_matrix_sync(rid, ridm, 16, wm::mem_row_major);
-    if (ntile > 0) kr.load(kc, 0, key_end, kvheads, kh, t);
+    if (ntile > 0) kr.load(kc, 0, key_end, krs, kh, t);
 
     for (int u = 0; u < ntile; ++u) {
         const int t0 = u * TILE;
         kr.store(tb, t);
         __syncthreads();
-        vr.load(vc, t0, key_end, kvheads, kh, t);
+        vr.load(vc, t0, key_end, vrs, kh, t);
         {
             const int m = warp / 2, n0 = (warp % 2) * 2;
             FragC c0, c1;
@@ -175,7 +186,7 @@ __global__ void __launch_bounds__(v70p::NW * 32, 1) attn_prefill_v70_k(const __n
             }
         }
         __syncthreads();  // V and P complete
-        if (u + 1 < ntile) kr.load(kc, t0 + TILE, key_end, kvheads, kh, t);
+        if (u + 1 < ntile) kr.load(kc, t0 + TILE, key_end, krs, kh, t);
 #pragma unroll
         for (int m = 0; m < MT; ++m)
 #pragma unroll
@@ -223,7 +234,8 @@ void go(const __nv_bfloat16 * q, const void * kc, const void * vc, __nv_bfloat16
     static const bool c = (tqllm_dev::set_dyn_smem(attn_prefill_v70_k<CAUSAL, KV>, v70p::SMEM, "attn_prefill_v70_k"), true);
     (void)c;
     const dim3 grid(kvheads, ((heads / kvheads) * nq + v70p::ROWS - 1) / v70p::ROWS);
-    attn_prefill_v70_k<CAUSAL, KV><<<grid, v70p::NW * 32, v70p::SMEM, s>>>(q, kc, vc, y, dseq0, nq, heads, kvheads, scale);
+    attn_prefill_v70_k<CAUSAL, KV><<<grid, v70p::NW * 32, v70p::SMEM, s>>>(q, kc, vc, y, dseq0, nq, heads, kvheads, scale,
+                                                                           nullptr, kvheads * v70p::DIM);
 }
 
 }  // namespace
@@ -239,6 +251,22 @@ void volta_prefill(const __nv_bfloat16 * q, const void * kc, const void * vc, __
         go<true, KV_BF16>(q, kc, vc, y, dseq0, nq, heads, kvheads, scale, s);
     } else {
         go<false, KV_BF16>(q, kc, vc, y, dseq0, nq, heads, kvheads, scale, s);
+    }
+}
+
+int volta_prefill_rows() { return v70p::ROWS; }
+
+void volta_prefill_bidir_varlen(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, int v_stride,
+                                __nv_bfloat16 * y, const int * tiles, int ntiles, int heads, int kvheads, float scale,
+                                cudaStream_t s) {
+    if (heads <= 0 || kvheads <= 0 || heads % kvheads || v_stride % 8)
+        throw std::invalid_argument("volta_prefill_bidir_varlen: invalid shape or V stride");
+    static const bool c = (tqllm_dev::set_dyn_smem(attn_prefill_v70_k<false, KV_BF16>, v70p::SMEM, "attn_prefill_v70_k"), true);
+    (void)c;
+    for (int t0 = 0; t0 < ntiles; t0 += 65535) {
+        const int nt = std::min(65535, ntiles - t0);
+        attn_prefill_v70_k<false, KV_BF16><<<dim3(kvheads, nt), v70p::NW * 32, v70p::SMEM, s>>>(
+            q, kc, vc, y, nullptr, 0, heads, kvheads, scale, tiles + 3 * size_t(t0), v_stride);
     }
 }
 
