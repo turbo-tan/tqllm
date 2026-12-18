@@ -226,6 +226,51 @@ void run_lockstep_cleanup_test() {
     r0.reset();
 }
 
+void run_shutdown_wakeup_test() {
+    using tqllm::TpComm;
+    // Stress concurrent shutdown() waking a peer blocked in ctl_all_gather (no lost wakeup, no lock inversion).
+    for (int iter = 0; iter < 200; ++iter) {
+        auto comms = TpComm::make_inproc({0, 0});
+        std::atomic<bool> threw_abort{false};
+        std::thread follower([&] {
+            int32_t mine = iter;
+            std::array<int32_t, 2> all{};
+            try {
+                comms[1]->ctl_all_gather(&mine, all.data(), sizeof mine);
+            } catch (const std::runtime_error & e) {
+                if (std::string(e.what()).find("another rank went away") != std::string::npos) {
+                    threw_abort.store(true, std::memory_order_release);
+                }
+            }
+        });
+        if ((iter & 1) == 0) std::this_thread::yield();
+        comms[0]->shutdown();
+        follower.join();
+        check(threw_abort.load(std::memory_order_acquire) && !comms[1]->alive(),
+              "shutdown wakes ctl_all_gather peer with aborted error");
+    }
+    // Also verify shutdown wakes a peer blocked in ctl_recv.
+    for (int iter = 0; iter < 100; ++iter) {
+        auto comms = TpComm::make_inproc({0, 0});
+        std::atomic<bool> threw_abort{false};
+        std::thread follower([&] {
+            int32_t val = 0;
+            try {
+                comms[1]->ctl_recv(&val, sizeof val);
+            } catch (const std::runtime_error & e) {
+                if (std::string(e.what()).find("another rank went away") != std::string::npos) {
+                    threw_abort.store(true, std::memory_order_release);
+                }
+            }
+        });
+        if ((iter & 1) == 0) std::this_thread::yield();
+        comms[0]->shutdown();
+        follower.join();
+        check(threw_abort.load(std::memory_order_acquire) && !comms[1]->alive(),
+              "shutdown wakes ctl_recv peer with aborted error");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -235,6 +280,7 @@ int main() {
         return 77;
     }
     run_lockstep_cleanup_test();
+    run_shutdown_wakeup_test();
     run_pair_test({0, 0}, "inproc single-device {0, 0}");
     if (count >= 2) {
         run_pair_test({0, 1}, "inproc multi-gpu {0, 1}");

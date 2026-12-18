@@ -210,7 +210,7 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
     }
 
     // Context KV ring matches the target SWA ring retention so prefix reuse stays valid (allocated through KvMemory).
-    ring_cap_ = std::max(cfg_.sliding_window + kDs41VerifyMax + 16, cfg_.sliding_window + kDs41PrefixSlack);
+    ring_cap_ = ds41_dspark_ring_cap(cfg_.sliding_window);
     ctx_kv_.init(kv_memory, cfg_.n_layer, ring_cap_, size_t(cfg_.head_dim) * sizeof(float), 0);
     total_device_bytes_ += ctx_kv_.pool->bytes(KvTier::device);
 

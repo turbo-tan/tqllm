@@ -1003,10 +1003,9 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
 
     Ds41SuperPrefillPlan plan =
         ds41_choose_super_prefill_plan(shape, super_total, win_cap, avail_extra_vram, avail_extra_host, reference_quant);
-    if (keep_dspark_last_win && dspark && hi == cfg.n_layer && plan.super_cap > win_cap) {
-        const int sub_win = ds41_balanced_prefill_window(plan.super_cap, win_cap, chunk, win_cap);
-        const int last_nw = sub_win > 0 ? (plan.super_cap - ((plan.super_cap - 1) / sub_win) * sub_win) : 0;
-        if (last_nw < std::min(total, dspark->ring_cap())) plan = {win_cap, false, 0, 0};
+    if (keep_dspark_last_win &&
+        !ds41_super_prefill_dspark_fits_last(0, plan.super_cap, win_cap, chunk, total, cluster_dspark_ring_cap)) {
+        plan = {win_cap, false, 0, 0};
     }
 
     if (tp && tp->world() > 1) {
@@ -1032,6 +1031,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     if (plan.super_cap > win_cap) {
         auto sp = std::make_unique<Ds41SuperPrefillWork>();
         sp->super_cap = plan.super_cap;
+        sp->win_cap = win_cap;
         sp->cand_stride = cand_stride;
         sp->use_down_b = plan.use_down_b;
         const size_t t = size_t(plan.super_cap), H = size_t(cfg.hidden), hc = size_t(cfg.hc_mult);
@@ -1444,7 +1444,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                               Ds41SuperPrefillWork &sp, Ds41PrefillBorrow &borrow) {
     const int H = cfg.hidden, hc = cfg.hc_mult, K = cfg.n_experts_used, E = cfg.n_experts;
     const int D = cfg.head_dim, heads = cfg.n_heads;
-    const int sub_win = ds41_balanced_prefill_window(total, pf.win_cap, chunk, pf.win_cap);
+    const int sub_win = ds41_super_prefill_sub_window(total, pf.win_cap, sp.win_cap, chunk);
     std::vector<std::pair<int, int>> subs;
     for (int off = 0; off < total; off += sub_win) subs.emplace_back(off, std::min(sub_win, total - off));
     const int M = int(subs.size());
@@ -1847,9 +1847,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
     } catch (...) {
         valid = false;
         first_logits_ready = false;
-        cached_tokens.clear();
-        cached_images.clear();
-        pending_images.clear();
+        clear_session_state();
         if (tp) tp->shutdown();
         const bool drained = drain_streams();
         if (pf_work) pf_work->cpu_out_pending = false;
@@ -1876,19 +1874,20 @@ void Ds41Cuda::prefill_layer_major(const uint32_t *ids, int pos, int total) {
     }
     try {
         Ds41PrefillWork &pf = *work;
-        const int step_cap = std::max(win_cap, super_cap);
-        for (int off = 0, widx = 0; off < total; off += step_cap, ++widx) {
-            const int n = std::min(step_cap, total - off);
-            if (super_pf_work && n > win_cap && n <= super_pf_work->super_cap)
+        for (int off = 0, widx = 0; off < total;) {
+            const int n = ds41_super_prefill_step_tokens(pos + off, size_t(total - off), win_cap, super_cap, chunk,
+                                                         int(full_total), cluster_dspark_ring_cap, true);
+            if (super_pf_work && n > win_cap && n <= super_pf_work->super_cap) {
                 (void)prefill_layer_major_super(ids + off, pos + off, n, false, 0, full_total, pf, *super_pf_work, borrow);
-            else {
+                ++widx;
+            } else {
                 for (int soff = 0; soff < n; soff += win_cap, ++widx) {
                     const int nw = std::min(win_cap, n - soff);
                     (void)prefill_layer_major_window(ids + off + soff, pos + off + soff, nw, widx, false, 0,
                                                      full_total, pf, borrow);
                 }
-                --widx;
             }
+            off += n;
         }
         release_prefill_borrow(borrow, /*allow_refill=*/true);
         shrink_host_rows();

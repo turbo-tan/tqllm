@@ -1412,6 +1412,72 @@ void test_super_prefill_plan() {
               "super prefill plan: insufficient host RAM falls back cleanly to win_cap");
     }
 }
+
+void test_super_prefill_dspark_and_subwin() {
+    const int chunk = tqllm::kDs41PlanChunk;
+    const int ring_cap = tqllm::ds41_dspark_ring_cap(3072);
+    check(ring_cap == 4096, "dspark ring_cap matches sliding_window + kDs41PrefixSlack");
+
+    // 1. Multi-rank uneven super-window tail agreement (D2):
+    // Rank 0 has no local DSpark object (receives cluster_dspark_ring_cap via DraftSync);
+    // Rank 1 owns DSpark. Both ranks must choose identical step sizes and super/window paths.
+    {
+        const int full_total = 25384;
+        const int win_cap = 4096;
+        const int super_cap = 16384;
+        const int rank0_ring_cap = ring_cap;
+        const int rank1_ring_cap = ring_cap;
+        std::vector<int> r0_steps, r1_steps;
+        std::vector<bool> r0_super, r1_super;
+        for (int off = 0; off < full_total;) {
+            const int n0 = tqllm::ds41_super_prefill_step_tokens(
+                off, size_t(full_total - off), win_cap, super_cap, chunk, full_total, rank0_ring_cap, true);
+            const int n1 = tqllm::ds41_super_prefill_step_tokens(
+                off, size_t(full_total - off), win_cap, super_cap, chunk, full_total, rank1_ring_cap, true);
+            r0_steps.push_back(n0);
+            r1_steps.push_back(n1);
+            r0_super.push_back(n0 > win_cap);
+            r1_super.push_back(n1 > win_cap);
+            check(!r1_super.back() || tqllm::ds41_super_prefill_dspark_fits_last(
+                                          off, n1, win_cap, chunk, full_total, rank1_ring_cap),
+                  "dspark super step never violates single-last-subwindow invariant");
+            off += n0;
+        }
+        check(r0_steps == r1_steps, "two split ranks agree on every super/window step size");
+        check(r0_super == r1_super, "two split ranks agree on every super vs window dispatch");
+        check((r0_steps == std::vector<int>{16384, 4096, 4096, 808}),
+              "uneven 9000-tok tail shrinks cleanly to win_cap steps on both ranks");
+        check((r0_super == std::vector<bool>{true, false, false, false}),
+              "only full first super-window uses super path");
+    }
+
+    // Without DSpark (cluster_dspark_ring_cap == 0), the 9000-tok tail stays super on both ranks.
+    {
+        const int n = tqllm::ds41_super_prefill_step_tokens(
+            16384, 9000, 4096, 16384, chunk, 25384, 0, true);
+        check(n == 9000, "without DSpark the 9000-tok tail keeps super-windowing");
+    }
+
+    // Overlapping tail even when remaining > win_cap and a larger ring_cap spans earlier tokens.
+    {
+        check(!tqllm::ds41_super_prefill_dspark_fits_last(0, 9000, 4096, chunk, 9000, 5000),
+              "dspark_fits_last rejects 9000-tok super-window whose 5000-tok ring exceeds last 4500-tok sub-win");
+        check(tqllm::ds41_super_prefill_dspark_fits_last(0, 16384, 4096, chunk, 25384, 4096),
+              "dspark_fits_last allows first 16384-tok super-window when tail falls after it");
+        check(!tqllm::ds41_super_prefill_dspark_fits_last(0, 16384, 4096, chunk, 18000, 6000),
+              "dspark_fits_last rejects first super-window if ring_cap reaches into non-last sub-windows");
+    }
+
+    // 2. Negotiated sp.win_cap vs larger cached pf.win_cap (D3):
+    {
+        const int r0_sub = tqllm::ds41_super_prefill_sub_window(9000, /*cached=*/8192, /*negotiated=*/4096, chunk);
+        const int r1_sub = tqllm::ds41_super_prefill_sub_window(9000, /*cached=*/4096, /*negotiated=*/4096, chunk);
+        check(r0_sub == r1_sub && r0_sub == 3000,
+              "super_prefill_sub_window ignores larger cached pf.win_cap and matches negotiated 4096 -> 3000");
+        const int clamped = tqllm::ds41_super_prefill_sub_window(9000, /*cached=*/4096, /*negotiated=*/8192, chunk);
+        check(clamped == 3000, "super_prefill_sub_window clamps to cached buffer cap when smaller than negotiated");
+    }
+}
 }  // namespace
 
 int main() {
@@ -1426,6 +1492,7 @@ int main() {
     test_adaptive_heat_policy();
     test_coexec_partitioners();
     test_super_prefill_plan();
+    test_super_prefill_dspark_and_subwin();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;
