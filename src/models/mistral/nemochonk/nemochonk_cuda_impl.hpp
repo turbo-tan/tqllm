@@ -181,7 +181,8 @@ struct NemoChonkMtp {
 struct NemoChonkCuda final : Engine {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
-                  size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false);
+                  size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
+                  bool prompt_cache = true);
     ~NemoChonkCuda() override;
 
     // Engine interface
@@ -237,6 +238,7 @@ struct NemoChonkCuda final : Engine {
     const std::shared_ptr<TpComm> tp;
     const int chunk;
     const bool mtp_enabled;
+    const bool prompt_cache_on;
 
     uint32_t eos_id = 2;
     uint32_t position = 0;

@@ -405,7 +405,7 @@ void NemoChonkCuda::restore_prefix_snap(const PrefixSnap & snap) {
 uint32_t NemoChonkCuda::compute_prefix_reuse(const std::vector<uint32_t> & prompt,
                                              const std::vector<ImageSpanKey> & cur_imgs,
                                              bool need_mtp) const {
-    if (unusable || verify_pending.active || pf_session.active) return 0;
+    if (!prompt_cache_on || unusable || verify_pending.active || pf_session.active) return 0;
     if (prompt.size() <= 1 || prompt.size() > size_t(capacity) || pc_seq.empty()) return 0;
     const bool live_ok = pc_live && valid && pc_seq.size() == size_t(position) && (!need_mtp || mtp_live_ok);
     const uint32_t snap_p = (!need_mtp || pc_snap.mtp_valid) ? pc_snap.pos : 0u;
@@ -530,7 +530,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
             return false;
         };
         size_t sys_target = 0;
-        if (tok_inst != ~0u) {
+        if (prompt_cache_on && tok_inst != ~0u) {
             for (size_t i = 1; i < ids.size(); ++i) {
                 if (ids[i] == tok_inst) {
                     if (i >= 256u && i > size_t(resume) && !inside_image(i)) sys_target = i;
@@ -539,7 +539,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
             }
         }
         size_t anchor_target = 0;
-        if (tok_inst_end != ~0u) {
+        if (prompt_cache_on && tok_inst_end != ~0u) {
             for (size_t i = ids.size(); i-- > 0;) {
                 if (ids[i] == tok_inst_end) {
                     const size_t a = i + 1;
@@ -608,10 +608,12 @@ bool NemoChonkCuda::spec_prefill_step() {
         }
         if (!is_last) return true;
 
-        save_prefix_snap(pc_snap, uint32_t(total));
-        pc_seq = pf_session.prompt;
-        pc_imgs = pf_session.img_keys;
-        pc_live = true;
+        if (prompt_cache_on) {
+            save_prefix_snap(pc_snap, uint32_t(total));
+            pc_seq = pf_session.prompt;
+            pc_imgs = pf_session.img_keys;
+            pc_live = true;
+        }
 
         pending_token = tok;
         first_logits_ready = (scores != nullptr);
@@ -774,9 +776,10 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               LayerRange range, std::shared_ptr<TpComm> comm,
                                               size_t expert_budget, size_t keep_free,
                                               size_t * planned_experts, size_t host_avail,
-                                              bool enable_mtp) {
+                                              bool enable_mtp, bool prompt_cache) {
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
-                                           expert_budget, keep_free, planned_experts, host_avail, enable_mtp);
+                                           expert_budget, keep_free, planned_experts, host_avail,
+                                           enable_mtp, prompt_cache);
 }
 
 void nemochonk_fit_host_tier(Engine & engine) {

@@ -946,6 +946,7 @@ void NemoChonkCuda::mtp_catchup_for_live_resume(uint32_t resume_pos) {
         run_mtp_layer(mtp.h_in, mtp.pending_toks.data(), mtp.kv_pos, catchup, /*is_prefill=*/false,
                       nullptr, /*compute_logits=*/false);
         if (cpu_exec) cpu_exec->park();
+        synchronize();
         mtp.kv_pos += catchup;
     }
     nemochonk_check(cudaMemcpyAsync(mtp.h_prev_last, mtp.h_in + size_t(catchup) * size_t(H),

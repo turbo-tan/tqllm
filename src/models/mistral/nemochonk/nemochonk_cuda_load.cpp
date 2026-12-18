@@ -183,10 +183,11 @@ void NemoChonkCuda::synchronize_blocking(const char * what) {
 
 NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_t ctx, LayerRange range,
                              std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
-                             size_t * planned_experts, size_t shared_host_avail, bool enable_mtp)
+                             size_t * planned_experts, size_t shared_host_avail, bool enable_mtp,
+                             bool prompt_cache)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(kNemoChonkChunk)))),
-      mtp_enabled(enable_mtp) {
+      mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache) {
     if (ctx == 0 || ctx > uint32_t(std::numeric_limits<int>::max() / 2))
         throw std::invalid_argument("nemochonk: invalid context length " + std::to_string(ctx));
     if (lo < 0 || hi > cfg.n_layer || lo >= hi)

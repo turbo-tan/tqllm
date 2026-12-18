@@ -1661,6 +1661,19 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
             m.set_ignore_eos(true);
             const int drafts = use_mtp ? 2 : 4;
 
+            auto check_turn = [&](const std::vector<uint32_t> & p, int n_gen,
+                                  const std::vector<float> & fl_ref, const std::vector<uint32_t> & gen_ref) {
+                m.spec_begin(p, uint32_t(n_gen), drafts);
+                std::vector<float> fl_c;
+                CHECK(m.first_logits(fl_c) && fl_c.size() == V);
+                const double diff = max_abs_diff(fl_ref, fl_c);
+                const double cos = cosine_sim(fl_ref, fl_c);
+                while (m.spec_advance()) {}
+                CHECK(diff < 0.05 && cos > 0.9999);
+                CHECK(m.spec_finish(nullptr) == gen_ref);
+                return diff;
+            };
+
             // Turn 1: cold prefill + 6-token decode (populates pc_sys=260, pc_snap=272, pc_live > 272)
             CHECK(m.prefix_reuse(0, p1) == 0u);
             m.spec_begin(p1, 6, drafts);
@@ -1668,82 +1681,31 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
             const auto rep1 = m.spec_finish(nullptr);
             CHECK(rep1.size() == 6u);
 
-            // Turn 2: extend with full Turn 1 generated reply + tool suffix -> MUST hit pc_live (> kP1Len)!
-            // Note: last generated token may still be pending (not yet run through trunk), so pc_live is in
-            // [kP1Len + 1, kP1Len + rep1.size() - 1] (at least kP1Len + 1 committed decode tokens).
+            // Turn 2: extend with Turn 1 reply + tool suffix -> MUST hit pc_live (> kP1Len)
             std::vector<uint32_t> p2 = p1;
             p2.insert(p2.end(), rep1.begin(), rep1.end());
             for (int i = 0; i < 6; ++i) p2.push_back(uint32_t(25 + i));
             const uint32_t r2 = m.prefix_reuse(0, p2);
             CHECK(r2 > kP1Len && r2 < p2.size());
-
             std::vector<float> fl_p2_ref;
             const auto gen_p2_ref = run_cold(p2, 6, fl_p2_ref);
+            const double diff_live = check_turn(p2, 6, fl_p2_ref, gen_p2_ref);
 
-            m.spec_begin(p2, 6, drafts);
-            std::vector<float> fl_p2_cached;
-            CHECK(m.first_logits(fl_p2_cached) && fl_p2_cached.size() == V);
-            const double diff_live = max_abs_diff(fl_p2_ref, fl_p2_cached);
-            const double cos_live = cosine_sim(fl_p2_ref, fl_p2_cached);
-            while (m.spec_advance()) {}
-            const auto gen_p2_cached = m.spec_finish(nullptr);
-            if (!(diff_live < 0.05 && cos_live > 0.9999)) {
-                std::fprintf(stderr, "live mismatch: diff=%.6f cos=%.7f\n", diff_live, cos_live);
-            }
-            CHECK(diff_live < 0.05 && cos_live > 0.9999);
-            CHECK(gen_p2_cached == gen_p2_ref);
+            // Turn 3: thinking stripped after [/INST] -> MUST hit pc_anchor=kP1Len (272)
+            CHECK(m.prefix_reuse(0, p_alt) == kP1Len);
+            const double diff_anchor = check_turn(p_alt, 6, fl_alt_ref, gen_alt_ref);
 
-            // Turn 3: thinking stripped after [/INST] -> pc_snap moved to pc_anchor=272 during Turn 2!
-            // Must reuse exact kP1Len=272 via pc_anchor!
-            const uint32_t r3 = m.prefix_reuse(0, p_alt);
-            CHECK(r3 == kP1Len);
-            m.spec_begin(p_alt, 6, drafts);
-            std::vector<float> fl_alt_cached;
-            CHECK(m.first_logits(fl_alt_cached) && fl_alt_cached.size() == V);
-            const double diff_anchor = max_abs_diff(fl_alt_ref, fl_alt_cached);
-            const double cos_anchor = cosine_sim(fl_alt_ref, fl_alt_cached);
-            while (m.spec_advance()) {}
-            const auto gen_alt_cached = m.spec_finish(nullptr);
-            if (!(diff_anchor < 0.05 && cos_anchor > 0.9999)) {
-                std::fprintf(stderr, "anchor mismatch: diff=%.6f cos=%.7f\n", diff_anchor, cos_anchor);
-            }
-            CHECK(diff_anchor < 0.05 && cos_anchor > 0.9999);
-            CHECK(gen_alt_cached == gen_alt_ref);
+            // Turn 4: new conversation sharing only the 260-token system+tools prefix -> MUST hit pc_sys=260
+            CHECK(m.prefix_reuse(0, p_new_conv) == kSysPos);
+            const double diff_sys = check_turn(p_new_conv, 6, fl_new_ref, gen_new_ref);
 
-            // Turn 4: brand-new conversation sharing only the 260-token system+tools prefix -> MUST hit pc_sys=260!
-            const uint32_t r4 = m.prefix_reuse(0, p_new_conv);
-            CHECK(r4 == kSysPos);
-            m.spec_begin(p_new_conv, 6, drafts);
-            std::vector<float> fl_new_cached;
-            CHECK(m.first_logits(fl_new_cached) && fl_new_cached.size() == V);
-            const double diff_sys = max_abs_diff(fl_new_ref, fl_new_cached);
-            const double cos_sys = cosine_sim(fl_new_ref, fl_new_cached);
-            while (m.spec_advance()) {}
-            const auto gen_new_cached = m.spec_finish(nullptr);
-            if (!(diff_sys < 0.05 && cos_sys > 0.9999)) {
-                std::fprintf(stderr, "sys mismatch: diff=%.6f cos=%.7f\n", diff_sys, cos_sys);
-            }
-            CHECK(diff_sys < 0.05 && cos_sys > 0.9999);
-            CHECK(gen_new_cached == gen_new_ref);
-
-            // Turn 5: retry p_new_conv + 1 suffix token immediately -> MUST hit pc_snap=p_new_conv.size()!
+            // Turn 5: retry p_new_conv + 1 suffix token -> MUST hit pc_snap=p_new_conv.size()
             std::vector<uint32_t> p5 = p_new_conv;
             p5.push_back(59);
-            const uint32_t r5 = m.prefix_reuse(0, p5);
-            CHECK(r5 == uint32_t(p_new_conv.size()));
-            std::vector<float> fl_p5_ref, fl_p5_cached;
+            CHECK(m.prefix_reuse(0, p5) == uint32_t(p_new_conv.size()));
+            std::vector<float> fl_p5_ref;
             const auto gen_p5_ref = run_cold(p5, 5, fl_p5_ref);
-            m.spec_begin(p5, 5, drafts);
-            CHECK(m.first_logits(fl_p5_cached));
-            const double diff_snap = max_abs_diff(fl_p5_ref, fl_p5_cached);
-            const double cos_snap = cosine_sim(fl_p5_ref, fl_p5_cached);
-            while (m.spec_advance()) {}
-            const auto gen_p5_cached = m.spec_finish(nullptr);
-            if (!(diff_snap < 0.05 && cos_snap > 0.9999)) {
-                std::fprintf(stderr, "snap mismatch: diff=%.6f cos=%.7f\n", diff_snap, cos_snap);
-            }
-            CHECK(diff_snap < 0.05 && cos_snap > 0.9999);
-            CHECK(gen_p5_cached == gen_p5_ref);
+            const double diff_snap = check_turn(p5, 5, fl_p5_ref, gen_p5_ref);
 
             // spec_abort must drop all prefix state
             m.spec_abort(0);
@@ -1804,6 +1766,20 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
 
     run_sequence(/*use_mtp=*/false, /*use_2gpu=*/false);
     run_sequence(/*use_mtp=*/true, /*use_2gpu=*/false);
+
+    // Explicit --prompt-cache off must disable prefix reuse cleanly.
+    {
+        EngineOptions opt;
+        opt.fit = false;
+        opt.fit_target_mb = 64;
+        opt.prompt_cache = false;
+        opt.prompt_cache_set = true;
+        Model m_off(dir.string(), "", kCtx, 1, opt);
+        m_off.set_ignore_eos(true);
+        m_off.spec_begin(p1, 4, -1);
+        while (m_off.spec_advance()) {}
+        CHECK(m_off.prefix_reuse(0, p_alt) == 0u);
+    }
 
     // Multimodal image-span key reuse + invalidation on key mismatch (with --mtp)
     {

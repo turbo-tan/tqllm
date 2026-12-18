@@ -16,7 +16,7 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               LayerRange range, std::shared_ptr<TpComm> comm = {},
                                               size_t expert_budget = 0, size_t keep_free = 0,
                                               size_t * planned_experts = nullptr, size_t host_avail = 0,
-                                              bool enable_mtp = false);
+                                              bool enable_mtp = false, bool prompt_cache = true);
 
 // Attach/fit elastic pinned host expert tier chunks after --fit settles (avoids pinning RAM during OOM retries).
 void nemochonk_fit_host_tier(Engine & engine);

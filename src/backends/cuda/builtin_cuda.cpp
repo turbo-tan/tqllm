@@ -59,6 +59,10 @@ bool ds41_prompt_reuse(const EngineOptions &o) {
     return o.prompt_cache_set ? o.prompt_cache : tail_prefill_reuse(o);
 }
 
+bool nemochonk_prompt_reuse(const EngineOptions & o) {
+    return o.prompt_cache_set ? o.prompt_cache : true;
+}
+
 std::unique_ptr<Engine> run_split_fit(TpComm & comm, uint32_t req_ctx, uint64_t margin, int slots,
                                       const EngineOptions & opt, const std::function<std::unique_ptr<Engine>(uint32_t)> & load,
                                       const size_t & exp_bytes, const std::function<void(Engine &)> & after_keep) {
@@ -393,6 +397,7 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
         add_u32(uint32_t(lc.ff_exp));
     }
     add_u32(o.native_mtp ? 1u : 0u);
+    add_u32(nemochonk_prompt_reuse(o) ? 1u : 0u);
     add_u32(cfg.has_mtp ? 1u : 0u);
     add_u32(uint32_t(cfg.mtp_depth));
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
@@ -445,9 +450,11 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
         const LayerRange range = ranges[size_t(o.tp_rank)];
 
         size_t expert_bytes = 0;
+        const bool reuse = nemochonk_prompt_reuse(o);
         auto load = [&](uint32_t ctx) {
             expert_bytes = 0;
-            return make_nemochonk_engine(g, cfg, ctx, range, comm, 0, margin, &expert_bytes, shared_host_avail, o.native_mtp);
+            return make_nemochonk_engine(g, cfg, ctx, range, comm, 0, margin, &expert_bytes, shared_host_avail,
+                                         o.native_mtp, reuse);
         };
         auto finish_rank_tier = [&](Engine & e) {
             int32_t ready = 1;
@@ -489,10 +496,11 @@ void register_builtin_engines() {
                          if (o.split_layers) return split_nemochonk_engine(g, cfg, c, slots, o);
                          const uint32_t layers = uint32_t(cfg.n_layer);
                          const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);
+                         const bool reuse = nemochonk_prompt_reuse(o);
                          return run_single_fit("NemoChonk", c, margin, o,
                                                [&](uint32_t ctx, size_t * planned) {
                                                    return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin,
-                                                                                planned, 0, o.native_mtp);
+                                                                                planned, 0, o.native_mtp, reuse);
                                                },
                                                [](Engine & e) { nemochonk_fit_host_tier(e); });
                      }, false});
