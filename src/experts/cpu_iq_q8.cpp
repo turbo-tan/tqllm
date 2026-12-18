@@ -14,26 +14,12 @@
 #include <stdexcept>
 #include <string>
 
-#if defined(__x86_64__) && !defined(_MSC_VER)
-#include <immintrin.h>
-#define TQ_IQ_Q8_X86 1
-#endif
-
 namespace tqllm { namespace cpu {
 namespace {
 
-using iq_detail::kIq1SGrid;
-using iq_detail::kIq2SGrid;
-using iq_detail::kIq2XsGrid;
-using iq_detail::kIq2XxsGrid;
-using iq_detail::kIq3SGrid;
-using iq_detail::kIq3XxsGrid;
-using iq_detail::kSignsIq2Xs;
+using namespace iq_detail;
 
-#ifdef TQ_IQ_Q8_X86
-
-inline uint16_t rd16(const uint8_t * p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
-inline uint32_t rd32(const uint8_t * p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
+#ifdef TQ_IQ_X86
 
 // Compact 1 KiB L1D-resident 7-bit parity sign LUT (byte j is 0xFF when sign bit j == 1, else 0x01).
 const std::array<uint64_t, 128> kSignU64_7 = [] {
@@ -48,60 +34,65 @@ const std::array<uint64_t, 128> kSignU64_7 = [] {
     return t;
 }();
 
-alignas(16) const uint8_t kIq4Abs[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
-alignas(16) const int8_t  kIq4Sgn[16] = {-1, -1, -1, -1, -1, -1, -1, -1, 1, 1, 1, 1, 1, 1, 1, 1};
+// Derived from kValuesIq4Nl so magnitude and sign LUTs stay single-source-of-truth.
+struct alignas(16) Iq4AbsSgn {
+    alignas(16) uint8_t abs[16];
+    alignas(16) int8_t  sgn[16];
+};
+const Iq4AbsSgn kIq4Lut = [] {
+    Iq4AbsSgn t{};
+    for (int i = 0; i < 16; ++i) {
+        const int v = int(kValuesIq4Nl[i]);
+        t.abs[i] = uint8_t(v < 0 ? -v : v);
+        t.sgn[i] = int8_t(v < 0 ? -1 : 1);
+    }
+    return t;
+}();
 
-__attribute__((target("avx2,fma,f16c"), always_inline))
-inline float h2f_avx2(const uint8_t * p) { return _cvtsh_ss(rd16(p)); }
-
-__attribute__((target("avx2,fma,f16c"), always_inline))
-inline float iq1m_decode_d_avx2(const uint8_t * ap, uint16_t sc[4]) {
-    sc[0] = rd16(ap + 16); sc[1] = rd16(ap + 18); sc[2] = rd16(ap + 20); sc[3] = rd16(ap + 22);
-    const uint16_t u = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
-                                ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
-    return _cvtsh_ss(u);
-}
-
-__attribute__((target("avx2,fma,f16c"), always_inline))
-inline float hsum256_ps(__m256 v) {
-    __m128 lo = _mm256_castps256_ps128(v);
-    __m128 hi = _mm256_extractf128_ps(v, 1);
-    lo = _mm_add_ps(lo, hi);
-    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
-    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
-    return _mm_cvtss_f32(lo);
-}
-
-// Direct memory-to-SIMD loads: avoid GPR->XMM crossings (vmovq + vmovhpd instead of vpinsrq).
+// Strict-aliasing-safe direct memory-to-SIMD grid loads (memcpy folds to vmovhpd / vmovss with zero UB).
 __attribute__((target("avx2,fma,f16c"), always_inline))
 inline __m256i load4_u64(const uint64_t * g, uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3) {
-    const __m128d lo = _mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(g + i0))),
-                                    reinterpret_cast<const double *>(g + i1));
-    const __m128d hi = _mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(g + i2))),
-                                    reinterpret_cast<const double *>(g + i3));
+    double d1, d3;
+    std::memcpy(&d1, g + i1, sizeof(d1));
+    std::memcpy(&d3, g + i3, sizeof(d3));
+    const __m128d lo = _mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(g + i0))), &d1);
+    const __m128d hi = _mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(g + i2))), &d3);
     return _mm256_castpd_si256(_mm256_insertf128_pd(_mm256_castpd128_pd256(lo), hi, 1));
 }
 
 __attribute__((target("avx2,fma,f16c"), always_inline))
 inline __m256i load8_u32(const uint32_t * g, uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3,
                          uint32_t i4, uint32_t i5, uint32_t i6, uint32_t i7) {
-    const auto * f = reinterpret_cast<const float *>(g);
-    const __m128 a01 = _mm_unpacklo_ps(_mm_load_ss(f + i0), _mm_load_ss(f + i1));
-    const __m128 a23 = _mm_unpacklo_ps(_mm_load_ss(f + i2), _mm_load_ss(f + i3));
-    const __m128 b01 = _mm_unpacklo_ps(_mm_load_ss(f + i4), _mm_load_ss(f + i5));
-    const __m128 b23 = _mm_unpacklo_ps(_mm_load_ss(f + i6), _mm_load_ss(f + i7));
+    auto ld = [g](uint32_t idx) __attribute__((target("avx2,fma,f16c"), always_inline)) {
+        float v;
+        std::memcpy(&v, g + idx, sizeof(v));
+        return _mm_set_ss(v);
+    };
+    const __m128 a01 = _mm_unpacklo_ps(ld(i0), ld(i1));
+    const __m128 a23 = _mm_unpacklo_ps(ld(i2), ld(i3));
+    const __m128 b01 = _mm_unpacklo_ps(ld(i4), ld(i5));
+    const __m128 b23 = _mm_unpacklo_ps(ld(i6), ld(i7));
     const __m128 lo = _mm_movelh_ps(a01, a23);
     const __m128 hi = _mm_movelh_ps(b01, b23);
     return _mm256_castps_si256(_mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1));
 }
 
-// Branchless zero-table 32-bit sign application: negates byte j of q32 iff bit j of mask32 is 1.
-// Safe for Q8_K inputs clamped to [-127, +127] (negation never overflows int8_t).
+// Branchless zero-table 32-bit sign mask: byte j is 0xFF iff bit j of mask32 is 1, else 0x00.
 __attribute__((target("avx2,fma,f16c"), always_inline))
-inline __m256i apply_sign32_avx2(__m256i q32, uint32_t mask32, __m256i bcast, __m256i bits) {
+inline __m256i make_sign32_neg(uint32_t mask32, __m256i bcast, __m256i bits) {
     const __m256i m = _mm256_shuffle_epi8(_mm256_set1_epi32(int(mask32)), bcast);
-    const __m256i neg = _mm256_cmpeq_epi8(_mm256_and_si256(m, bits), bits);
+    return _mm256_cmpeq_epi8(_mm256_and_si256(m, bits), bits);
+}
+
+// Negates byte j of q32 iff byte j of neg is 0xFF. Safe for Q8_K inputs clamped to [-127, +127].
+__attribute__((target("avx2,fma,f16c"), always_inline))
+inline __m256i apply_sign32_neg(__m256i q32, __m256i neg) {
     return _mm256_sub_epi8(_mm256_xor_si256(q32, neg), neg);
+}
+
+__attribute__((target("avx2,fma,f16c"), always_inline))
+inline uint64_t rep4_i16(int16_t v) {
+    return uint64_t(uint16_t(v)) * 0x0001000100010001ull;
 }
 
 __attribute__((target("avx2,fma,f16c"), always_inline))
@@ -285,6 +276,7 @@ void iq2s_q8_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                 const uint32_t hb = qh[ib];
                 const uint8_t * qs = wb + ib * 8;
                 const uint32_t mask32 = rd32(qs + 4);
+                const __m256i neg = make_sign32_neg(mask32, bcast, bits);
                 const __m256i g = load4_u64(grid,
                                             qs[0] | ((hb << 8) & 0x300u),
                                             qs[1] | ((hb << 6) & 0x300u),
@@ -292,7 +284,7 @@ void iq2s_q8_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                                             qs[3] | ((hb << 2) & 0x300u));
                 for (int t = 0; t < N; ++t) {
                     const __m256i q32 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[t]->q.data() + b * 256 + ib * 32));
-                    const __m256i p = _mm256_maddubs_epi16(g, apply_sign32_avx2(q32, mask32, bcast, bits));
+                    const __m256i p = _mm256_maddubs_epi16(g, apply_sign32_neg(q32, neg));
                     is[t] = _mm256_add_epi32(is[t], _mm256_madd_epi16(p, sc));
                 }
             });
@@ -368,6 +360,7 @@ void iq3s_q8_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                 const uint32_t hb = qh[ib];
                 const uint8_t * qs = wb + ib * 12;
                 const uint32_t mask32 = rd32(qs + 8);
+                const __m256i neg = make_sign32_neg(mask32, bcast, bits);
                 const __m256i g = load8_u32(grid,
                                             qs[0] | ((hb & 1u) << 8),   qs[1] | ((hb & 2u) << 7),
                                             qs[2] | ((hb & 4u) << 6),   qs[3] | ((hb & 8u) << 5),
@@ -375,7 +368,7 @@ void iq3s_q8_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                                             qs[6] | ((hb & 64u) << 2),  qs[7] | ((hb & 128u) << 1));
                 for (int t = 0; t < N; ++t) {
                     const __m256i q32 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[t]->q.data() + b * 256 + ib * 32));
-                    const __m256i p = _mm256_maddubs_epi16(g, apply_sign32_avx2(q32, mask32, bcast, bits));
+                    const __m256i p = _mm256_maddubs_epi16(g, apply_sign32_neg(q32, neg));
                     is[t] = _mm256_add_epi32(is[t], _mm256_madd_epi16(p, sc));
                 }
             });
@@ -451,7 +444,6 @@ void iq1m_q8_avx2(const uint8_t * W, const uint8_t * aux, int cols,
     const uint64_t * grid = kIq1SGrid;
     const __m256i ones8 = _mm256_set1_epi8(1);
     const __m256 v125 = _mm256_set1_ps(0.125f);
-    auto rep4_i16 = [](int16_t v) -> uint64_t { return uint64_t(uint16_t(v)) * 0x0001000100010001ull; };
     for (int r = r0; r < r1; ++r) {
         const uint8_t * rw = W + int64_t(r) * rb, * ra = aux + int64_t(r) * ab;
         __m256 acc[N];
@@ -588,8 +580,8 @@ void iq4xs_q8_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                    const Xq * const * x, int r0, int r1, float * const * y) {
     const int nb = cols / 256;
     const int64_t rb = int64_t(nb) * 128, ab = int64_t(nb) * 8;
-    const __m256i lut_abs = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(kIq4Abs)));
-    const __m256i lut_sgn = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(kIq4Sgn)));
+    const __m256i lut_abs = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(kIq4Lut.abs)));
+    const __m256i lut_sgn = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(kIq4Lut.sgn)));
     for (int r = r0; r < r1; ++r) {
         const uint8_t * rw = W + int64_t(r) * rb, * ra = aux + int64_t(r) * ab;
         __m256 acc[N];
@@ -625,8 +617,8 @@ void iq4nl_q8_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                    const Xq * const * x, int r0, int r1, float * const * y) {
     const int nb = cols / 32;
     const int64_t rb = int64_t(nb) * 16, ab = int64_t(nb) * 2;
-    const __m256i lut_abs = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(kIq4Abs)));
-    const __m256i lut_sgn = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(kIq4Sgn)));
+    const __m256i lut_abs = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(kIq4Lut.abs)));
+    const __m256i lut_sgn = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i *>(kIq4Lut.sgn)));
     const __m256i ones16 = _mm256_set1_epi16(1);
     for (int r = r0; r < r1; ++r) {
         const uint8_t * rw = W + int64_t(r) * rb, * ra = aux + int64_t(r) * ab;
@@ -666,35 +658,13 @@ void dispatch_q8_avx2_n(uint32_t type, const uint8_t * W, const uint8_t * aux, i
     }
 }
 
-bool have_avx2_q8() {
-    static const bool v = __builtin_cpu_supports("avx2") &&
-                          __builtin_cpu_supports("fma") &&
-                          __builtin_cpu_supports("f16c");
-    return v;
-}
 #endif
 
 }  // namespace
 
 bool iq_bank_q8_supported(uint32_t gguf_type) {
-#ifdef TQ_IQ_Q8_X86
-    if (!have_avx2_q8()) return false;
-    switch (gguf_type) {
-        case GGML_Q2_K:
-        case GGML_Q3_K:
-        case GGML_IQ2_XXS:
-        case GGML_IQ2_XS:
-        case GGML_IQ3_XXS:
-        case GGML_IQ1_S:
-        case GGML_IQ4_NL:
-        case GGML_IQ3_S:
-        case GGML_IQ2_S:
-        case GGML_IQ4_XS:
-        case GGML_IQ1_M:
-            return true;
-        default:
-            return false;
-    }
+#ifdef TQ_IQ_X86
+    return iq_detail::have_avx2() && gguf_type != GGML_NVFP4G && iq_bank_supported(gguf_type);
 #else
     (void) gguf_type;
     return false;
@@ -711,11 +681,16 @@ void iq_bank_matmul_q8(uint32_t gguf_type, const uint8_t * W, const uint8_t * au
     if (r0 < 0 || !W || !aux || !x || !y || !iq_bank_q8_supported(gguf_type) || iq_bank_row_bytes(gguf_type, cols) <= 0)
         throw std::invalid_argument("cpu_iq: invalid Q8 matmul arguments");
     const int blk = iq_bank_q8_act_block(gguf_type);
+    const size_t need_d = size_t(cols / blk);
+    const bool need_sum16 = (gguf_type == GGML_IQ1_S || gguf_type == GGML_Q2_K || gguf_type == GGML_Q3_K);
+    const size_t need_s16 = need_sum16 ? size_t(cols / 16) : 0u;
     for (int j = 0; j < m; ++j) {
-        if (!x[j] || x[j]->cols != cols || x[j]->block != blk)
-            throw std::invalid_argument("cpu_iq: Q8 activation block/cols mismatch");
+        if (!y[j] || !x[j] || x[j]->cols != cols || x[j]->block != blk ||
+            x[j]->q.size() < size_t(cols) || x[j]->d.size() < need_d ||
+            (need_sum16 && x[j]->sum16.size() < need_s16))
+            throw std::invalid_argument("cpu_iq: Q8 activation buffer/shape mismatch");
     }
-#ifdef TQ_IQ_Q8_X86
+#ifdef TQ_IQ_X86
     int j = 0;
     for (; j + 6 <= m; j += 6) dispatch_q8_avx2_n<6>(gguf_type, W, aux, cols, x + j, r0, r1, y + j);
     const int rem = m - j;
