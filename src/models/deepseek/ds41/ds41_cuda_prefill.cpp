@@ -296,10 +296,10 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                                                    layer_borrowed, incremental_warm);
     const int max_miss_lot = e.host_tier_layer_max_miss(local_layer);
     std::vector<uint8_t> in_tier_mask;
-    const int stream_lot_cap = (e.host_tier_enabled_in_bank && e.host_tier_partial_ram) ? 8 : 0;
-    if (e.bank->host_tier() && (stream_lot_cap > 0 || want_cpu_pf_xh)) {
+    const auto *ht = e.bank->host_tier();
+    const int stream_lot_cap = (ht && ht->frequency_admission()) ? 8 : 0;
+    if (ht && (stream_lot_cap > 0 || want_cpu_pf_xh)) {
         in_tier_mask.assign(size_t(E), 0);
-        const auto *ht = e.bank->host_tier();
         for (int exp_id = 0; exp_id < E; ++exp_id)
             if (!buckets[size_t(exp_id)].empty() && !res_mask[size_t(exp_id)] &&
                 ht->peek(local_layer, exp_id) >= 0)
@@ -314,7 +314,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                                   : 0;
         const double pcie_gbps = e.pcie_h2d_gbps > 0.0 ? e.pcie_h2d_gbps : 13.0;
         double nvme_gbps = 4.0;
-        if (const auto *ht = e.bank->host_tier()) {
+        if (ht) {
             const auto st = ht->stats();
             const uint64_t disk_b = st.load_bytes + st.stream_read_bytes;
             if (disk_b >= (uint64_t(256) << 20) && st.load_ms > 1.0)
@@ -374,6 +374,18 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
         ExpertHeatPolicy::probation_slots_for(planned_slots), &tail_cnt, active_miss_lot,
         incremental_warm, /*interleave_res=*/true, stream_lot_cap,
         in_tier_mask.empty() ? nullptr : &in_tier_mask);
+    if (ht && ht->frequency_admission() && !layer_borrowed) {
+        // Align HostTier primary admission slots with the actual non-VRAM cold lots so experts routed to VRAM
+        // (`res_mask` or non-cold lots) never hold phantom `primary_rem` reservations.
+        std::vector<uint8_t> vram_skip = res_mask;
+        for (size_t li = 0; li < planned.lots.size(); ++li) {
+            if (li < planned.is_cold_lot.size() && planned.is_cold_lot[li]) continue;
+            for (int exp_id : planned.lots[li])
+                if (exp_id >= 0 && size_t(exp_id) < vram_skip.size()) vram_skip[size_t(exp_id)] = 1;
+        }
+        e.bank->refine_prefill_admit_mask(local_layer, tail_cnt, total_cnt, proj, vram_skip,
+                                          /*borrowed=*/false, incremental_warm);
+    }
     if (layer_borrowed) {
         auto &tail = borrow.hot->tail[local_layer];
         tail = ds41_update_tail_hot(tail, planned.tail_hot, n_tokens, planned_slots);
@@ -1343,6 +1355,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                              pf.d_counts[0], nullptr, pf.d_groups[0], n, E, 1, pf.mq_a, int(total_asg),
                                              pf.down_b, pf.d_tiles, pf.tiles_cap, s(), nullptr, nullptr, int(total_asg)))
                             throw std::runtime_error("deepseek41: full-bank MMQ down GEMM failed");
+                        if (auto *ht = bank->host_tier()) ht->mark_layer_seen(local_layer);
                         used_gpu_resident = true;
                     }
                 }

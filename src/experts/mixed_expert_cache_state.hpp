@@ -61,7 +61,7 @@ struct MixedExpertCache::State {
         cudaEvent_t ready = nullptr; bool pending = false;
         bool miss_d2h_pending = false;
         cudaEvent_t released = nullptr, prev_released = nullptr; bool used = false, prev_used = false;
-        bool synced = false;
+        bool synced = false, temporary = false;
         std::vector<uint8_t> speculative, inflight, dripping, in_use;  // prefetch / drip / last-compute slot masks
         std::vector<uint64_t> pf_age;      // clock of the slot's last prefetch fill (TQFN_VALUE_VICTIM)
         Bank(State & s, int l, int c) : owner(s), layer(l), cap(c), ids(c, -1), ages(c), speculative(c, 0), inflight(c, 0), dripping(c, 0), in_use(c, 0), pf_age(c, 0) {
@@ -247,6 +247,9 @@ struct MixedExpertCache::State {
     bool tier_prefetch = true, tier_copy_back = true, tier_scan_bypass = false, tier_decode_exclusive = false;
     std::vector<std::vector<uint8_t>> prefill_admit_mask;  // per-layer HostTier admission tags from begin_prefill_window
     std::vector<int> prefill_admit_rem;                    // per-layer cold-evict admission budget during prefill
+    void populate_prefill_admit_mask(int layer, const std::vector<int> & tc, const std::vector<int> & tot,
+                                     const std::vector<float> & proj, int cap, bool borrowed, bool incremental,
+                                     const std::vector<uint8_t> * skip_mask);
     std::function<void()> tier_fence;
     void tier_poll() {
         if (!tier) return;
@@ -469,8 +472,12 @@ struct MixedExpertCache::State {
         }
     }
     bool tier_copies_back() const { return tier && tier_copy_back && (!tier_prefetch || !host_coherent()); }
+    void restore_bank_host_tier(int layer, const Bank & bank) {
+        if (!tier || bank.temporary) return;
+        for (int id : bank.ids) if (id >= 0) tier->restore_if_held(layer, id);
+    }
     void demote_bank(int layer, const Bank & bank) {
-        if (!tier_copies_back()) return;
+        if (bank.temporary || !tier_copies_back()) return;
         // The bank is about to be freed. Drain compute and prior copies before reading it, and finish the
         // demotions before its device storage is released.
         checked(cudaDeviceSynchronize());
@@ -521,7 +528,10 @@ struct MixedExpertCache::State {
             for (auto it = banks.begin(); it != banks.end(); ++it)
                 if (it->first != protect && (victim == banks.end() || it->second->touched > victim->second->touched)) victim = it;
             if (victim == banks.end()) throw std::invalid_argument("mixed cache: bank plus loader staging exceeds budget");
-            if (tier && !tier_prefetch) demote_bank(victim->first, *victim->second);
+            if (tier && !tier_prefetch) {
+                if (tier_copies_back() && !victim->second->temporary) demote_bank(victim->first, *victim->second);
+                else restore_bank_host_tier(victim->first, *victim->second);
+            }
             for (int id : victim->second->ids) if (id >= 0) ++counters.evictions;
             ++counters.bank_drops; ++counters.drops_budget; banks.erase(victim);
         }
@@ -543,7 +553,10 @@ struct MixedExpertCache::State {
                 std::fprintf(stderr, "CACHE oom: %.1f MB for layer %d failed with %.0f MB free, dropping layer %d's bank\n",
                              bytes / 1048576.0, protect, fr / 1048576.0, victim->first);
             }
-            if (tier && !tier_prefetch) demote_bank(victim->first, *victim->second);
+            if (tier && !tier_prefetch) {
+                if (tier_copies_back() && !victim->second->temporary) demote_bank(victim->first, *victim->second);
+                else restore_bank_host_tier(victim->first, *victim->second);
+            }
             ++counters.bank_drops; ++counters.drops_oom; banks.erase(victim);
             e = cudaMalloc(&p, bytes + padding);
         }

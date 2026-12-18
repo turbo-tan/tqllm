@@ -15,8 +15,8 @@ MixedExpertCache::MixedExpertCache(int l, int e, int h, int f, int c, size_t b, 
 MixedExpertCache::~MixedExpertCache() = default;
 std::vector<int> MixedExpertCache::prepare(int layer, const std::vector<int> & ids, int temporary_slots) { return prepare_impl(layer, ids, temporary_slots, false, false, true, 1, false); }
 std::vector<int> MixedExpertCache::prepare_verify(int layer, const std::vector<int> & ids, int n_tokens, bool defer_heat) { return prepare_impl(layer, ids, 0, false, false, true, std::max(1, n_tokens), defer_heat); }
-std::vector<int> MixedExpertCache::prepare_prefill_lot(int layer, const std::vector<int> & ids, int temporary_slots, bool protect_scan) { return prepare_impl(layer, ids, temporary_slots, true, protect_scan, true, 1, false); }
-std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int> & ids, int temporary_slots, bool prefill_lot, bool protect_scan, bool demand_accounting, int verify_tokens, bool defer_heat) {
+std::vector<int> MixedExpertCache::prepare_prefill_lot(int layer, const std::vector<int> & ids, int temporary_slots, bool protect_scan, size_t hot_stream_cap) { return prepare_impl(layer, ids, temporary_slots, true, protect_scan, true, 1, false, hot_stream_cap); }
+std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int> & ids, int temporary_slots, bool prefill_lot, bool protect_scan, bool demand_accounting, int verify_tokens, bool defer_heat, size_t hot_stream_cap) {
     auto & s = *state_;
     if (s.tier && !s.tier_prefetch && !s.miss_stream)
         throw std::logic_error("mixed cache: demand-only host tier requires a bound miss stream");
@@ -141,11 +141,11 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             }
         }
         s.active = -1;
-        auto created = s.create(layer, first, capacity); bank = created.get(); s.banks.emplace(layer, std::move(created)); ++s.counters.bank_builds;
+        auto created = s.create(layer, first, capacity); bank = created.get(); bank->temporary = (temporary_slots > 0); s.banks.emplace(layer, std::move(created)); ++s.counters.bank_builds;
         if (s.prepacked && s.registered && (!s.tier || s.tier_prefetch)) s.grow_pf(kPfBatch * State::expert_bytes(*bank));
     }
     const bool scan_bypass = s.tier != nullptr && s.tier_scan_bypass && prefill_lot && protect_scan && !s.staged_misses;
-    const bool hot_stream_bypass = s.tier != nullptr && s.tier_decode_exclusive && prefill_lot && !protect_scan && !s.staged_misses;
+    const bool hot_stream_bypass = s.tier != nullptr && (s.tier_decode_exclusive || s.tier_scan_bypass) && prefill_lot && !protect_scan && !s.staged_misses;
     bool tier_streamed_staging = false;
     if (s.tier) {
         s.tier_epoch();
@@ -157,24 +157,26 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                 // Scan-resistant prefill lot:
                 // - Cold lot (scan_bypass): serve HostTier hits, admit misses only into free (or released VRAM-duplicate)
                 //   blocks, and stream remaining cold misses through double-buffered pinned staging via read_into().
-                // - Hot lot going to VRAM under decode_exclusive: serve HostTier hits (released after H2D), and stream
-                //   moderate missing sets (<= 24 experts) through staging so VRAM-bound experts never evict warm non-VRAM
-                //   HostTier residents.
-                constexpr size_t kMaxHotStream = 24;
+                // - Hot lot going to VRAM under scan_bypass/decode_exclusive: serve HostTier hits (released after H2D),
+                //   and stream moderate missing sets (<= hot_stream_cap experts) through staging so VRAM-bound experts
+                //   never evict warm non-VRAM HostTier residents. For borrowed layers (`temporary_slots > 0`), apply the
+                //   window's admission mask so `tail_hot` experts land in HostTier before `~TempBank()` drops VRAM.
+                const size_t hot_lim = hot_stream_cap > 0 ? hot_stream_cap : kMaxHotStream;
                 size_t hot_not_in_tier = 0;
                 if (hot_stream_bypass) {
                     for (const auto & item : incoming)
                         if (s.tier->peek(layer, item.id) < 0) ++hot_not_in_tier;
                 }
-                const bool use_hot_stream = hot_stream_bypass && hot_not_in_tier > 0 && hot_not_in_tier <= kMaxHotStream;
+                const bool use_hot_stream = hot_stream_bypass && hot_not_in_tier > 0 && hot_not_in_tier <= hot_lim;
                 if (scan_bypass || use_hot_stream) {
+                    const bool use_admit = scan_bypass || (use_hot_stream && temporary_slots > 0);
                     const std::vector<uint8_t> * admit_mask =
-                        (scan_bypass && size_t(layer) < s.prefill_admit_mask.size() &&
+                        (use_admit && size_t(layer) < s.prefill_admit_mask.size() &&
                          !s.prefill_admit_mask[size_t(layer)].empty())
                             ? &s.prefill_admit_mask[size_t(layer)]
                             : nullptr;
                     int zero_budget = 0;
-                    int & ev_budget = (scan_bypass && size_t(layer) < s.prefill_admit_rem.size())
+                    int & ev_budget = (use_admit && size_t(layer) < s.prefill_admit_rem.size())
                                           ? s.prefill_admit_rem[size_t(layer)]
                                           : zero_budget;
                     std::vector<const char *> lot_ptrs;
@@ -191,7 +193,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                         return s.staging;
                     };
                     tier_streamed_staging = s.tier->prepare_scan_lot(
-                        layer, missing, admit_mask, /*allow_free_without_mask=*/scan_bypass,
+                        layer, missing, admit_mask, /*allow_free_without_mask=*/use_admit,
                         ev_budget, ensure_staging, lot_ptrs);
                     for (size_t i = 0; i < incoming.size(); ++i) incoming[i].prepacked = lot_ptrs[i];
                 } else {
@@ -202,6 +204,8 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                 s.tier->ensure(layer, missing, s.tier_fence);
                 for (auto & item : incoming) item.prepacked = s.tier->peek_ptr(layer, item.id);
             }
+        } else {
+            s.tier->mark_layer_seen(layer);
         }
     }
     for (const auto & item : incoming) s.validate_prepacked(*bank, item.prepacked);
@@ -323,11 +327,19 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     std::vector<void *> back_dst; std::vector<const void *> back_src; std::vector<size_t> back_bytes;  // evicted experts back to the host tier
     std::vector<int> demoted;
     if (s.tier) demoted.reserve(incoming.size());
-    const bool tier_copy_back = s.tier_copies_back() && !scan_bypass;
-    const bool tier_do_demote = tier_copy_back || (s.tier != nullptr && s.tier_decode_exclusive && !prefill_lot && !temporary_slots && !host_coherent());
+    const bool tier_copy_back = s.tier_copies_back() && !scan_bypass && !temporary_slots && !bank->temporary;
+    // Under scan_bypass-guarded prefill (`s.tier_scan_bypass && prefill_lot`), never D2H-demote transient
+    // scan-overflow victims into HostTier (bypassing unseen-layer reservations); ordinary decode and
+    // non-guarded disjoint copy-back (`!s.tier_scan_bypass`) preserve full copy-back demotion.
+    const bool tier_do_demote = (tier_copy_back && !(s.tier_scan_bypass && prefill_lot)) ||
+        (s.tier != nullptr && s.tier_decode_exclusive && !prefill_lot && !temporary_slots && !bank->temporary && !host_coherent());
     // Under scan_bypass or temporary_slots, experts loaded into VRAM scan/temp slots are transient and will be
     // overwritten without D2H copy-back: never release their warm HostTier copies.
-    const bool tier_do_release = tier_copy_back || (s.tier != nullptr && s.tier_decode_exclusive && !scan_bypass && !temporary_slots);
+    // On hot prefill lots under tier_scan_bypass (even when decode stays inclusive with zero D2H demotes), release
+    // VRAM-resident HostTier copies so subsequent cold lots reclaim those duplicate blocks for disjoint L1+L2 coverage.
+    const bool tier_do_release = tier_copy_back ||
+        (s.tier != nullptr && (s.tier_decode_exclusive || (s.tier_scan_bypass && prefill_lot)) &&
+         !scan_bypass && !temporary_slots && !bank->temporary);
     // (id, target) of every miss queued into the batch below: bank->ids / s.where are committed immediately, as for every
     // other miss path (victim selection within this call relies on bank->ids[target] reading as occupied right away, and
     // MixedExpertCache::resident() scans bank->ids directly - deferring the commit until the copy succeeds let two misses
@@ -537,6 +549,8 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             } else if (s.tier->peek(layer, bank->ids[target]) >= 0) {
                 ++s.counters.demote_skipped;
             }
+        } else if (s.tier && bank->ids[target] >= 0 && !temporary_slots && !bank->temporary) {
+            s.tier->restore_if_held(layer, bank->ids[target]);
         }
         s.note_evict(layer, *bank, target);
         if (demand_accounting && pick_space < 0) s.note_fetch(layer, id, State::expert_bytes(*bank));
