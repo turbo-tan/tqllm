@@ -336,10 +336,17 @@ std::unique_ptr<LockstepEngine> split_engine_rank(const std::string & m, const s
             std::vector<int32_t> bars(static_cast<size_t>(comm->world()), 0);
             comm->ctl_all_gather(&bar, bars.data(), sizeof bar);
         }
-        // Pass 2: attach elastic host-tier chunks one rank at a time (heaviest downstream rank first) so
-        // concurrent local ranks do not race on cudaMallocHost or starve the downstream rank.
+        // Pass 2: coordinate fair per-rank startup chunk caps from actual post-load host RAM on single-node
+        // multi-GPU so the first rank to attach never starves later local ranks, then attach serially.
+        int my_startup_cap = -1;
+        if (comm->local_ranks() == comm->world() && comm->local_ranks() > 1) {
+            const Ds41HostTierBudget mine = ds41_host_tier_budget(e);
+            std::vector<Ds41HostTierBudget> all_tier(static_cast<size_t>(comm->world()));
+            comm->ctl_all_gather(&mine, all_tier.data(), sizeof mine);
+            my_startup_cap = ds41_host_tier_startup_caps(all_tier)[size_t(comm->rank())];
+        }
         for (int turn = comm->world() - 1; turn >= 0; --turn) {
-            if (comm->rank() == turn) ds41_fit_host_tier(e);
+            if (comm->rank() == turn) ds41_fit_host_tier(e, my_startup_cap);
             int32_t bar = turn;
             std::vector<int32_t> bars(static_cast<size_t>(comm->world()), 0);
             comm->ctl_all_gather(&bar, bars.data(), sizeof bar);
@@ -373,7 +380,7 @@ std::unique_ptr<Engine> split_engine(const std::string & m, const std::string & 
     if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
         throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer (rank 0's address)");
     auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
-                                          o_in.tp_port, ds ? "ds41-v6" : "");
+                                          o_in.tp_port, ds ? "ds41-v7" : "");
     return split_engine_rank(m, t, c, slots, o_in, std::move(comm), ds);
 }
 
@@ -646,13 +653,15 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
             int32_t ready = 1;
             std::vector<int32_t> bar(size_t(comm->world()), 0);
             comm->ctl_all_gather(&ready, bar.data(), sizeof ready);
-            // Pass 1: calibrate PCIe/DDR/CPU-lane sequentially BEFORE any rank pins tens of GiB of host RAM.
+            // Pass 1: calibrate CPU/DDR/PCIe one rank at a time BEFORE any rank pins host RAM via
+            // cudaMallocHost, eliminating cross-rank contention and kernel page-compaction jitter.
             for (int turn = comm->world() - 1; turn >= 0; --turn) {
                 if (comm->rank() == turn) nemochonk_calibrate_cpu_lane(e);
                 int32_t t_id = turn;
                 comm->ctl_all_gather(&t_id, bar.data(), sizeof t_id);
             }
-            // Pass 2: attach pinned HostExpertTier chunks sequentially (downstream -> upstream).
+            // Pass 2: attach elastic host-tier chunks one rank at a time (heaviest downstream rank first)
+            // so concurrent local ranks do not race on cudaMallocHost or starve the downstream rank.
             for (int turn = comm->world() - 1; turn >= 0; --turn) {
                 if (comm->rank() == turn) nemochonk_fit_host_tier(e);
                 int32_t t_id = turn;
@@ -676,7 +685,7 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
     if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
         throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer");
     auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
-                                         o_in.tp_port, "nemochonk-v1");
+                                         o_in.tp_port, "nemochonk-v2");
     return split_nemochonk_engine_rank(g, cfg, c, slots, o_in, std::move(comm));
 }
 
@@ -723,7 +732,10 @@ void register_builtin_engines() {
                                                    return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin,
                                                                                 planned, 0, use_mtp, reuse);
                                                },
-                                               [](Engine & e) { nemochonk_fit_host_tier(e); });
+                                               [](Engine & e) {
+                                                   nemochonk_calibrate_cpu_lane(e);
+                                                   nemochonk_fit_host_tier(e);
+                                               });
                      }, false});
     register_engine({"deepseek41", [](const std::filesystem::path &p) {
                          return (p.extension() == ".gguf" && gguf_architecture(p.string()) == "deepseek41") ||

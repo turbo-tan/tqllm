@@ -115,6 +115,38 @@ int main() {
     ok(nemochonk_vision_encode_need(nc_sh, 110, 110) >= nemochonk_vision_encode_need(nc_sh, 52, 52),
        "nemochonk need grows monotonically with patch grid");
 
+    // Host-RAM vision cache auto sizing + explicit override (#265.1)
+    constexpr size_t GB = size_t(1) << 30;
+    ok(vision_cache_budget_bytes(40 * GB, 128 * GB) == 512 * MB,
+       "vision cache auto caps at 512 MiB when plenty of spare RAM remains");
+    ok(vision_cache_budget_bytes(9 * GB, 64 * GB) == 256 * MB,
+       "vision cache auto scales to 5% of spare RAM above 4-5 GiB reserve");
+    ok(vision_cache_budget_bytes(4 * GB + 200 * MB, 32 * GB) == 0,
+       "vision cache auto disables cleanly when 5% of spare RAM is below 16 MiB");
+    ok(vision_cache_budget_bytes(3 * GB, 32 * GB) == 0 && vision_cache_budget_bytes(0, 64 * GB) == 0,
+       "vision cache auto returns 0 at or below host RAM reserve");
+    ok(vision_cache_budget_bytes(100 * GB, 128 * GB, 0) == 0,
+       "vision cache explicit override=0 disables caching regardless of free RAM");
+    ok(vision_cache_budget_bytes(1 * GB, 16 * GB, 128) == 128 * MB,
+       "vision cache explicit override > 0 honors requested MiB");
+    ok(vision_cache_budget_bytes(1 * GB, 16 * GB, 999999) == size_t(65536) * MB,
+       "vision cache explicit override clamps cleanly at 65536 MiB");
+
+    // Dynamic OOM retry headroom (#265.1)
+    {
+        const size_t frag = vision_retry_headroom(128 * MB, 256 * 1024, 64 * MB);
+        ok(frag >= 32 * MB && frag <= 128 * MB && (frag % (16 * MB)) == 0,
+           "vision retry headroom on fragmented OOM is positive, bounded, and 16 MiB aligned");
+        const size_t shortf = vision_retry_headroom(200 * MB, 300 * MB, 50 * MB);
+        ok(shortf >= 300 * MB && (shortf % (16 * MB)) == 0,
+           "vision retry headroom covers exact shortfall plus fragmentation slack");
+        const size_t large = vision_retry_headroom(1024 * MB, 0, 0);
+        ok(large == 256 * MB,
+           "vision retry headroom scales with encode need rather than fixed 512 MiB");
+        const size_t tiny = vision_retry_headroom(0, 0, 0);
+        ok(tiny == 16 * MB, "vision retry headroom floors safely at 16 MiB on zero inputs");
+    }
+
     if (fails) std::printf("vision_plan: %d FAILED\n", fails);
     return fails ? 1 : 0;
 }

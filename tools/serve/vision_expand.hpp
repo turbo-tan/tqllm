@@ -1,5 +1,5 @@
 #pragma once
-// Server-wide vision encoder state, 512 MiB host-RAM LRU embedding cache, and prompt image expansion.
+// Server-wide vision encoder state, host-RAM LRU embedding cache (sized from post-load RAM or --vision-cache-mb), and prompt image expansion.
 #include "tqllm/model.hpp"
 #include "image_cache_key.hpp"
 #if TQLLM_WITH_CUDA
@@ -33,8 +33,7 @@ struct Vision {
         uint64_t last_use = 0;
         std::vector<float> host_emb;
     };
-    static constexpr size_t kMaxCacheBytes = size_t(512) << 20;  // 512 MiB host RAM LRU cache
-    size_t max_cache_bytes = kMaxCacheBytes;
+    size_t max_cache_bytes = 0;  // sized after model load by vision_cache_budget_bytes() (0 = off)
     std::vector<CachedImage> cache;
     size_t cache_bytes = 0;
     uint64_t cache_tick = 0;
@@ -147,10 +146,12 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
             };
 
             Vision::CachedImage * hit = nullptr;
-            for (auto & c : v->cache) {
-                if (c.raw == raw) {
-                    hit = &c;
-                    break;
+            if (v->max_cache_bytes > 0) {
+                for (auto & c : v->cache) {
+                    if (c.raw == raw) {
+                        hit = &c;
+                        break;
+                    }
                 }
             }
             if (hit) {

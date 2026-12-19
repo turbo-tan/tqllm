@@ -797,7 +797,12 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
         return;
     }
     const int tier_cap = host_tier_layer_max_miss(local_layer);
-    const int wave_slots = tier_cap > 0 ? std::min(bank->slots(local_layer), tier_cap) : bank->slots(local_layer);
+    const auto *ht = bank->host_tier();
+    const bool short_scan_guard =
+        is_prefill && (bank->decode_exclusive() || bank->scan_bypass()) && ht && ht->frequency_admission();
+    const int wave_slots = ds41_short_prefill_wave_slots(
+        bank->slots(local_layer), tier_cap, K, short_scan_guard, int(MixedExpertCache::kMaxHotStream));
+    const size_t hot_stream_cap = std::max<size_t>(size_t(K), MixedExpertCache::kMaxHotStream);
     const auto waves = stacked_expert_waves(host_experts, K, wave_slots);
     if (prof.on) {
         auto unique = host_experts;
@@ -812,7 +817,7 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
         const int first = wave.first, count = wave.tokens;
         const auto begin = host_experts.begin() + first * K;
         const auto slots = is_prefill
-            ? bank->prepare_prefill_lot(local_layer, {begin, begin + count * K}, 0, false)
+            ? bank->prepare_prefill_lot(local_layer, {begin, begin + count * K}, 0, false, hot_stream_cap)
             : bank->prepare(local_layer, {begin, begin + count * K});
         std::copy(slots.begin(), slots.end(), host_slots.begin() + first * K);
         int *wave_ids = expert_ids + first * K;

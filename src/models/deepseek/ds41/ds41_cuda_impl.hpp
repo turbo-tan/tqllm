@@ -496,9 +496,9 @@ struct Ds41Cuda final : Engine {
     size_t host_tier_vram_bank_b = 0;
     std::vector<int> layer_tier_per_chunk;
     int host_tier_min_viable_chunks = 0;
+    int host_tier_target_chunks = 0;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
-    bool host_tier_partial_ram = false;
     bool host_tier_copy_back = false;
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     std::unique_ptr<HostExpertTier> host_tier;
@@ -695,7 +695,7 @@ struct Ds41Cuda final : Engine {
     void load_weights(const GgufFile &g);
     void setup_experts(const GgufFile &g, size_t budget, size_t keep_free);
     void calibrate_cpu_lane_once();
-    void fit_host_tier(size_t extra_host_need = 0, bool allow_reattach = true);
+    void fit_host_tier(size_t extra_host_need = 0, bool allow_reattach = true, int max_chunks_override = -1);
     void fit_host_tier_for_request(size_t extra_host_need = 0);
     size_t current_peer_drip_budget() const;
     void shrink_host_rows();

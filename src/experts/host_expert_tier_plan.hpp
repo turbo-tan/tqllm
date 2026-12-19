@@ -53,10 +53,11 @@ inline HostTierEnv parse_host_tier_env(const char * val, const char * err_prefix
 
 struct HostTierPlan {
     size_t chunk_bytes = 0;
-    int elastic_chunks = 0;   // elastic chunks attached/detached dynamically
-    size_t want_bytes = 0;    // elastic_chunks * chunk_bytes
-    size_t reserve_bytes = 0; // host RAM kept available beside pinned chunks
-    size_t vram_overhead = 0; // approximate CUDA host-mapping page-table VRAM
+    int elastic_chunks = 0;    // elastic chunks attached/detached dynamically
+    size_t want_bytes = 0;     // elastic_chunks * chunk_bytes
+    size_t reserve_bytes = 0;  // host RAM kept available beside pinned chunks
+    size_t vram_overhead = 0;  // approximate CUDA host-mapping page-table VRAM
+    size_t host_cap_bytes = 0; // effective host-wide pinned RAM policy cap (0 = none beyond avail - reserve)
 };
 
 // Minimum number of attached elastic chunks required to satisfy both aggregate block count and
@@ -79,13 +80,25 @@ inline int host_tier_min_chunks(size_t min_total_blocks, size_t total_per_chunk,
 
 // Number of additional chunks to attach given current available RAM and the minimum viable total chunks.
 // Returns 0 whenever RAM cannot reach min_viable_chunks, preventing repeated alloc/free thrashing.
+// After `first_fit`, paces drain_idle() recovery to 1 chunk/call on multi-GPU (2 on single-GPU) when already
+// attached, or one safe per-rank minimum-viable bootstrap batch when recovering from full detach (`attached_now == 0`).
 inline int host_tier_attach_chunks(int attached_now, int max_chunks, int min_viable_chunks,
-                                   uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes) {
+                                   uint64_t avail_bytes, uint64_t fit_need, uint64_t chunk_bytes,
+                                   bool first_fit = true, int local_ranks = 1) {
     if (!chunk_bytes || attached_now >= max_chunks || min_viable_chunks > max_chunks) return 0;
-    if (avail_bytes < fit_need + chunk_bytes) return 0;
-    const uint64_t room = (avail_bytes - fit_need) / chunk_bytes;
-    const int add = int(std::min<uint64_t>(room, uint64_t(max_chunks - attached_now)));
-    return (attached_now + add >= min_viable_chunks) ? add : 0;
+    if (avail_bytes <= fit_need || (avail_bytes - fit_need) < chunk_bytes) return 0;
+    uint64_t room = (avail_bytes - fit_need) / chunk_bytes;
+    const int ranks = std::max(1, local_ranks);
+    // On uncoordinated multi-GPU recovery from full detach, require enough RAM for every local rank's
+    // bootstrap batch so concurrent drain_idle() calls cannot split RAM and repeatedly roll back class_ok.
+    if (!first_fit && attached_now == 0 && ranks > 1) room /= uint64_t(ranks);
+    int add = int(std::min<uint64_t>(room, uint64_t(max_chunks - attached_now)));
+    if (attached_now + add < min_viable_chunks) return 0;
+    if (!first_fit) {
+        const int step = attached_now > 0 ? (ranks > 1 ? 1 : 2) : std::max(1, min_viable_chunks);
+        add = std::min(add, step);
+    }
+    return add;
 }
 
 // Shared elastic pinned host expert-tier sizing policy (DeepSeek-V4.1, NemoChonk):
@@ -112,8 +125,11 @@ inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
     if (env.mode == HostTierEnv::Auto && host_total > 0) {
         const size_t cap_pct =
             (model_exceeds_ram || model_experts_bytes > host_total) ? (direct_io_supported ? 88u : 75u) : 60u;
-        usable = std::min(usable, (host_total * cap_pct) / 100u);
+        const size_t cap_bytes = (host_total / 100u) * cap_pct + ((host_total % 100u) * cap_pct) / 100u;
+        plan.host_cap_bytes = cap_bytes;
+        usable = std::min(usable, cap_bytes);
     } else if (env.mode == HostTierEnv::CapGiB) {
+        plan.host_cap_bytes = env.cap_bytes;
         usable = std::min(usable, env.cap_bytes);
     }
     const int loc = std::max(1, local_ranks);

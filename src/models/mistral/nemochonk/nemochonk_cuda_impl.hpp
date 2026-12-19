@@ -31,8 +31,6 @@ namespace tqllm {
 inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
 inline constexpr int kNemoChonkCpuSmallMax = 16;       // decode/verify + small incremental prefill CPU-lane threshold
-inline constexpr int kNemoChonkCpuPfMaxAsg = 2048;     // max concurrent CPU-lane assignments per big prefill chunk
-inline constexpr int kNemoChonkTransientSlots = 16;    // double-buffered (8+8) transient GPU scratch bank for RAM-hit misses
 inline constexpr size_t kNemoChonkHostTierChunk = size_t(512) << 20;  // 512 MiB elastic chunks
 inline constexpr size_t kNemoChonkMinDecodeReserve = size_t(384) << 20;
 
@@ -457,17 +455,18 @@ struct NemoChonkCuda final : Engine {
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
+    std::vector<size_t> moe_slot_bytes;
+    size_t max_moe_slot_bytes = 0;
+    size_t cpu_pf_max_asg = 0;
     std::vector<HostTierCpuLayerDesc> moe_cpu_desc;
+    std::vector<HostTierCpuTiming> moe_cpu_cost;
     std::vector<uint8_t> moe_cpu_eligible;
     std::vector<uint8_t> moe_res_first_eligible;
-    std::vector<int *> moe_full_slot_of_dev;   // [n_local_moe] device slot_of[E] for 100%-resident E/E layers
-    std::vector<uint64_t> moe_full_gen;        // [n_local_moe] bank_gen(mi) last uploaded to moe_full_slot_of_dev (0 = inactive)
-    std::vector<size_t> moe_slot_bytes;        // [n_local_moe] bank bytes per expert slot
-    size_t max_moe_slot_bytes = 0;
-    std::vector<HostTierCpuTiming> moe_cpu_cost;  // [n_local_moe] calibrated cold-RAM CPU timing
     double pcie_h2d_gbps = 0.0;
     double host_ddr_gbps = 0.0;
     bool cpu_lane_calibrated = false;
+    std::vector<int *> moe_full_slot_of_dev;   // [n_local_moe] device slot_of[E] for 100%-resident E/E layers
+    std::vector<uint64_t> moe_full_gen;        // [n_local_moe] bank_gen(mi) last uploaded to moe_full_slot_of_dev (0 = inactive)
     struct PendingAsyncPromote {
         int moe_idx = -1;
         int expert_id = -1;
@@ -563,10 +562,10 @@ struct NemoChonkCuda final : Engine {
     int * pinned_slots = nullptr;             // [2 * chunk * K] (double-buffered for pipelined prefill lots)
     int * pinned_asg = nullptr;               // [kNemoChonkCpuSmallMax * K]
     __half * pinned_cpu_x = nullptr;          // [chunk, latent_dim]
-    uint16_t * pinned_cpu_out = nullptr;      // [max(kNemoChonkCpuSmallMax * K, kNemoChonkCpuPfMaxAsg), latent_dim]
-    int * pinned_cpu_asg = nullptr;           // [max(kNemoChonkCpuSmallMax * K, kNemoChonkCpuPfMaxAsg)]
-    __nv_bfloat16 * cpu_out_dev_b = nullptr;  // [max(kNemoChonkCpuSmallMax * K, kNemoChonkCpuPfMaxAsg), latent_dim]
-    int * cpu_asg_dev_ids = nullptr;          // [max(kNemoChonkCpuSmallMax * K, kNemoChonkCpuPfMaxAsg)]
+    uint16_t * pinned_cpu_out = nullptr;      // [cpu_pf_max_asg, latent_dim]
+    int * pinned_cpu_asg = nullptr;           // [cpu_pf_max_asg]
+    __nv_bfloat16 * cpu_out_dev_b = nullptr;  // [cpu_pf_max_asg, latent_dim]
+    int * cpu_asg_dev_ids = nullptr;          // [cpu_pf_max_asg]
     int * pinned_next_tokens = nullptr;       // [kNemoChonkVerifyMax]
 
     // Setup helpers

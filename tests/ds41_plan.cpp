@@ -584,12 +584,111 @@ void test_adaptive_heat_policy() {
               "host tier attach returns attachable chunks once RAM reaches >= min_viable_chunks");
         check(ds41_host_tier_attach_chunks(0, 4, min_ch, 64 * GiB, 7 * GiB, 512 * MiB) == 0,
               "structurally impossible max_chunks < min_viable_chunks attaches 0 chunks");
+        // Post-startup recovery pacing & multi-rank full-detach bootstrap safety (Rule 17):
+        check(ds41_host_tier_attach_chunks(10, 20, min_ch, 64 * GiB, 7 * GiB, 512 * MiB, /*first_fit=*/false, 1) == 2,
+              "single-GPU drain_idle recovery caps at 2 chunks/call when already attached");
+        check(ds41_host_tier_attach_chunks(10, 20, min_ch, 64 * GiB, 7 * GiB, 512 * MiB, /*first_fit=*/false, 2) == 1,
+              "multi-GPU drain_idle recovery caps at 1 chunk/call when already attached");
+        check(ds41_host_tier_attach_chunks(0, 20, min_ch, 64 * GiB, 7 * GiB, 512 * MiB, /*first_fit=*/false, 1) == min_ch,
+              "single-GPU recovery from full detach bootstraps exactly one min_viable batch");
+        check(ds41_host_tier_attach_chunks(0, 20, min_ch, 12 * GiB, 7 * GiB, 512 * MiB, /*first_fit=*/false, 2) == 0,
+              "multi-GPU recovery from full detach waits when 10 chunks / 2 ranks < 8 min_viable (no rollback race)");
+        check(ds41_host_tier_attach_chunks(0, 20, min_ch, 15 * GiB, 7 * GiB, 512 * MiB, /*first_fit=*/false, 2) == min_ch,
+              "multi-GPU recovery from full detach bootstraps min_viable once RAM covers all local ranks (16/2 >= 8)");
         check(ds41_host_tier_fit_margin(512 * MiB, 1, 512 * MiB, /*first_fit=*/true) == 1 * GiB + 512 * MiB,
-              "first-fit margin reserves 1 GiB + lazy host buffers on single rank");
+              "first-fit margin reserves (1 + ranks) chunks + lazy host buffers on single rank");
         check(ds41_host_tier_fit_margin(512 * MiB, 2, 512 * MiB, /*first_fit=*/true) == 2 * GiB,
-              "first-fit margin scales with local_ranks + lazy host buffers to prevent mid-run detaches");
+              "first-fit margin scales with local_ranks + lazy host buffers to prevent mid-run detaches/swap");
         check(ds41_host_tier_fit_margin(512 * MiB, 2, 512 * MiB, /*first_fit=*/false) == 2 * GiB,
-              "post-first-fit re-attach keeps multi-rank hysteresis");
+              "post-first-fit re-attach keeps wide multi-rank hysteresis");
+        // Fair multi-GPU startup chunk caps scale proportionally via exact integer water-filling:
+        {
+            const auto c_fit = ds41_host_tier_fair_startup_caps({88, 112}, {8, 8}, 220);
+            check(c_fit == std::vector<int>({88, 112}), "startup caps preserve planned chunks when RAM suffices");
+            const auto c_tight = ds41_host_tier_fair_startup_caps({90, 120}, {8, 8}, 200);
+            check(c_tight == std::vector<int>({86, 114}) && c_tight[0] + c_tight[1] == 200,
+                  "startup caps scale proportionally with largest-remainder instead of starving rank 0");
+            const auto c_mv_ok = ds41_host_tier_fair_startup_caps({4, 96}, {4, 8}, 12);
+            check(c_mv_ok == std::vector<int>({4, 8}),
+                  "startup caps lock rounded-zero viable rank at min_viable when both minimums fit");
+            const auto c_mv_impossible = ds41_host_tier_fair_startup_caps({10, 100}, {12, 8}, 100);
+            check(c_mv_impossible == std::vector<int>({0, 100}),
+                  "startup caps exclude structurally non-viable plan (planned < min_viable) and enforce caps[i] <= planned[i]");
+            const auto c_mv_gt_budget = ds41_host_tier_fair_startup_caps({10, 100}, {4, 8}, 6);
+            check(c_mv_gt_budget == std::vector<int>({6, 0}),
+                  "startup caps exclude rank with min_viable > budget before dropping smaller viable rank");
+            const auto c_mv_gt_budget2 = ds41_host_tier_fair_startup_caps({40, 100}, {10, 60}, 50);
+            check(c_mv_gt_budget2 == std::vector<int>({40, 0}),
+                  "startup caps cap surviving viable rank at planned[i] when bigger rank's min_viable exceeds budget");
+            const auto c_zero_mv = ds41_host_tier_fair_startup_caps({10, 50, 50}, {0, 30, 30}, 40);
+            check(c_zero_mv == std::vector<int>({7, 33, 0}),
+                  "startup caps never drop a zero-minimum rank when trimming positive minimums");
+            const auto c_cascade = ds41_host_tier_fair_startup_caps({70, 20, 10}, {1, 5, 5}, 25);
+            check(c_cascade == std::vector<int>({15, 5, 5}),
+                  "startup caps handle cascading multi-rank minimum locks accurately");
+            const auto c_dead = ds41_host_tier_fair_startup_caps({50, 50}, {30, 30}, 40);
+            check(c_dead == std::vector<int>({40, 0}),
+                  "startup caps disable one rank and redistribute budget when total minimums exceed budget");
+            // Coordinated Pass-2 startup cap helper aggregates min(avail), max(reserve), sum(lazy), and 99% slack:
+            std::vector<Ds41HostTierBudget> buds(2);
+            buds[0] = {104, 16, uint64_t(110 * GiB), uint64_t(5 * GiB), uint64_t(512 * MiB), uint64_t(512 * MiB), 0u};
+            buds[1] = {104, 16, uint64_t(109 * GiB), uint64_t(5 * GiB), 0u, uint64_t(512 * MiB), 0u};
+            const auto sc = ds41_host_tier_startup_caps(buds);
+            // keep = 5G + 3*512M + 512M + 512M = 7.5G; avail_min - keep = 101.5G; 99% = 100.485G -> 200 chunks -> {100, 100}.
+            check(sc == std::vector<int>({100, 100}),
+                  "ds41_host_tier_startup_caps coordinates post-load RAM fairly across local ranks");
+            // Explicit host-wide policy cap (e.g. TQLLM_HOST_TIER=30 GiB) clamps aggregate Pass-2 chunks even when
+            // asymmetric local VRAM estimates cause independent plans to sum above the cap (9 + 25 = 34 GiB > 30 GiB):
+            {
+                const auto cap_env = ds41_parse_host_tier_env("30");
+                double rw0 = 0.0, tw0 = 0.0, rw1 = 0.0, tw1 = 0.0;
+                ds41_host_tier_deficit_weights(40 * GiB, 120 * GiB, 10 * GiB, 2, rw0, tw0);
+                ds41_host_tier_deficit_weights(80 * GiB, 120 * GiB, 30 * GiB, 2, rw1, tw1);
+                const auto p0 = ds41_plan_host_tier(120 * GiB, 128 * GiB, 40 * GiB, 120 * GiB, 2, 2, 2 * GiB, cap_env, false, rw0, tw0);
+                const auto p1 = ds41_plan_host_tier(120 * GiB, 128 * GiB, 80 * GiB, 120 * GiB, 2, 2, 2 * GiB, cap_env, false, rw1, tw1);
+                check(p0.host_cap_bytes == 30 * GiB && p1.host_cap_bytes == 30 * GiB &&
+                          p0.elastic_chunks + p1.elastic_chunks > 60,
+                      "asymmetric VRAM estimates can produce independent plans exceeding TQLLM_HOST_TIER=30 GiB");
+                std::vector<Ds41HostTierBudget> cap_buds(2);
+                cap_buds[0] = {p0.elastic_chunks, 4, uint64_t(120 * GiB), p0.reserve_bytes, 0u, p0.chunk_bytes, p0.host_cap_bytes};
+                cap_buds[1] = {p1.elastic_chunks, 4, uint64_t(120 * GiB), p1.reserve_bytes, 0u, p1.chunk_bytes, p1.host_cap_bytes};
+                const auto cap_sc = ds41_host_tier_startup_caps(cap_buds);
+                check(cap_sc[0] + cap_sc[1] == 60 && cap_sc[0] <= p0.elastic_chunks && cap_sc[1] <= p1.elastic_chunks,
+                      "ds41_host_tier_startup_caps clamps aggregate Pass-2 chunks to configured TQLLM_HOST_TIER cap");
+            }
+            // Tight RAM where neither rank reaches min_viable produces explicit 0 caps (not -1):
+            buds[0].avail_bytes = buds[1].avail_bytes = uint64_t(8 * GiB);
+            check(ds41_host_tier_startup_caps(buds) == std::vector<int>({0, 0}),
+                  "ds41_host_tier_startup_caps returns explicit 0 caps when post-load RAM is below minimum");
+            // Zero availability on ANY rank (e.g. exhausted cgroup) also returns explicit 0 caps:
+            buds[0].avail_bytes = 0; buds[1].avail_bytes = uint64_t(109 * GiB);
+            check(ds41_host_tier_startup_caps(buds) == std::vector<int>({0, 0}),
+                  "ds41_host_tier_startup_caps honors avail_bytes=0 on rank 0");
+            buds[0].avail_bytes = uint64_t(110 * GiB); buds[1].avail_bytes = 0;
+            check(ds41_host_tier_startup_caps(buds) == std::vector<int>({0, 0}),
+                  "ds41_host_tier_startup_caps honors avail_bytes=0 on rank 1");
+            buds[0].avail_bytes = buds[1].avail_bytes = 0;
+            check(ds41_host_tier_startup_caps(buds) == std::vector<int>({0, 0}),
+                  "ds41_host_tier_startup_caps returns explicit 0 caps when avail_bytes is 0");
+            // Short-prefill wave slot limit (Rule 17 CPU planner coverage):
+            check(ds41_short_prefill_wave_slots(64, 0, 6, true, 24) == 24 &&
+                  ds41_short_prefill_wave_slots(64, 0, 6, false, 24) == 64 &&
+                  ds41_short_prefill_wave_slots(64, 16, 6, true, 24) == 16 &&
+                  ds41_short_prefill_wave_slots(64, 0, 32, true, 24) == 32,
+                  "ds41_short_prefill_wave_slots caps exclusive prefill to max(K, 24) while honoring tier_cap and K floor");
+            // Asymmetric rank tiers: rank 0 disabled (with Engram lazy_host_bytes) still deducts its lazy RAM:
+            std::vector<Ds41HostTierBudget> asym(2);
+            asym[0] = {0, 0, uint64_t(60 * GiB), 0u, uint64_t(512 * MiB), 0u};
+            asym[1] = {120, 16, uint64_t(60 * GiB), uint64_t(5 * GiB), 0u, uint64_t(512 * MiB)};
+            const auto sc_asym = ds41_host_tier_startup_caps(asym);
+            // keep = 5G + 2G + 512M = 7.5G; (60G-7.5G)*99% = 51.975G -> 103 chunks -> {0, 103}.
+            check(sc_asym == std::vector<int>({0, 103}),
+                  "ds41_host_tier_startup_caps charges disabled rank's lazy_host_bytes against active peer");
+            // No rank has a tier (chunk_bytes == 0 everywhere) -> returns {-1, -1} (unconstrained no-op):
+            asym[1] = {0, 0, uint64_t(60 * GiB), 0u, 0u, 0u};
+            check(ds41_host_tier_startup_caps(asym) == std::vector<int>({-1, -1}),
+                  "ds41_host_tier_startup_caps returns -1 when no rank planned a HostTier");
+        }
     }
     // 9a. 128 GiB host: reserve=5 GiB, auto 60% cap=76.8 GiB -> usable=76.8 GiB, proportional 60/40 aligned to 512 MiB.
     const auto tp0 = ds41_plan_host_tier(96 * GiB, 128 * GiB, 60 * GiB, 100 * GiB, 2, 2, 2 * GiB);
@@ -624,9 +723,30 @@ void test_adaptive_heat_policy() {
           "partial-RAM 45+17/90 GiB (68.9% < 85%, tier 50% >= 40%) enables partial_ram without D2H copy_back");
     check(!ds41_host_tier_partial_ram(52 * GiB, 52 * GiB) && !ds41_host_tier_needs_copy_back(52 * GiB, 52 * GiB),
           "full-rank 52/52 GiB host tier stays inclusive with zero D2H copy_back");
-    check(!ds41_host_tier_partial_ram(32 * GiB, 56 * GiB, 17 * GiB) &&
-              !ds41_host_tier_needs_copy_back(32 * GiB, 56 * GiB, 17 * GiB),
-          "combined 49/56 GiB (87.5% >= 85%) stays full-RAM inclusive MRU with zero D2H copy_back");
+    // Composed HostTier mode across all 4 regimes (starved copy-back, disjoint copy-back, inclusive scan-guard, full >=95%):
+    {
+        const auto m_starved = ds41_host_tier_mode(18 * GiB, 56 * GiB, 17 * GiB);
+        check(!m_starved.disjoint_cb && m_starved.copy_back && m_starved.true_partial_ram &&
+                  m_starved.partial_ram && m_starved.scan_guard && !m_starved.decode_exclusive,
+              "18+17/56 GiB (tier 32.1% < 40%) enables copy_back + true_partial_ram + scan_guard");
+        const auto m_disjoint = ds41_host_tier_mode(32 * GiB, 56 * GiB, 17 * GiB);
+        check(m_disjoint.disjoint_cb && m_disjoint.copy_back && !m_disjoint.true_partial_ram &&
+                  m_disjoint.partial_ram && !m_disjoint.scan_guard && !m_disjoint.decode_exclusive,
+              "32+17/56 GiB (tier 57.1% < 85%, combined 87.5% >= 85%) selects disjoint copy-back with scan_guard off");
+        const auto m_guard = ds41_host_tier_mode(48 * GiB, 56 * GiB, 17 * GiB);
+        check(!m_guard.disjoint_cb && !m_guard.copy_back && !m_guard.true_partial_ram &&
+                  !m_guard.partial_ram && m_guard.scan_guard && !m_guard.decode_exclusive,
+              "48+17/56 GiB (tier 85.7% in [85%, 95%)) selects non-partial inclusive scan_guard with zero D2H copy_back");
+        const auto m_full = ds41_host_tier_mode(54 * GiB, 56 * GiB, 17 * GiB);
+        check(!m_full.disjoint_cb && !m_full.copy_back && !m_full.true_partial_ram &&
+                  !m_full.partial_ram && !m_full.scan_guard && !m_full.decode_exclusive,
+              "54+17/56 GiB (tier 96.4% >= 95%) disables all partial-RAM / scan_guard / copy_back flags");
+    }
+    check(ds41_host_tier_needs_scan_guard(94, 100) && !ds41_host_tier_needs_scan_guard(95, 100) &&
+              ds41_host_tier_needs_scan_guard(18, 19) && !ds41_host_tier_needs_scan_guard(19, 19) &&
+              !ds41_host_tier_needs_scan_guard(54 * GiB, 56 * GiB) &&
+              !ds41_host_tier_needs_scan_guard(0, 56 * GiB),
+          "scan_guard uses exact ceil(95%) boundary and disables when tier >= 95% or off");
     check(ds41_host_tier_partial_ram(18 * GiB, 56 * GiB, 17 * GiB) &&
               ds41_host_tier_needs_copy_back(18 * GiB, 56 * GiB, 17 * GiB),
           "RAM-starved 18+17/56 GiB (tier 32.1% < 40%) keeps exclusive copy_back enabled");
@@ -642,7 +762,7 @@ void test_adaptive_heat_policy() {
     const auto tp_off = ds41_plan_host_tier(96 * GiB, 128 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB,
                                             ds41_parse_host_tier_env("off"), /*wsl=*/false);
     check(tp_off.want_bytes == 0, "TQLLM_HOST_TIER=off disables host tier");
-    // 9d. 32 GiB host reserves 4 GiB (min reserve); 16 GiB disables cleanly if below min:
+    // 9d. 32 GiB host reserves 4 GiB (min reserve) = 20 GiB usable (10 GiB/rank):
     const auto tp_32 = ds41_plan_host_tier(24 * GiB, 32 * GiB, 40 * GiB, 80 * GiB, 2, 2, 2 * GiB);
     check(tp_32.reserve_bytes == 4 * GiB && tp_32.want_bytes == 10 * GiB &&
           ds41_host_tier_needs_copy_back(tp_32.want_bytes, 40 * GiB),
@@ -1104,6 +1224,30 @@ void test_adaptive_heat_policy() {
         pol.credit_prefill_lot(0, {cap, cap + 1, cap + 2});
         check(pol.short_h[size_t(cap)] == 0.0f && pol.long_h[size_t(cap)] == 0.0f,
               "incremental credit_prefill_lot adds zero heat for one-shot tool experts");
+        // Cold window credit_prefill_lot consumes per-expert credits once so multi-wave splits never double-credit,
+        // and borrowed windows (apply_credit_now=true) leave zero residual pending credits for later short waves:
+        {
+            ExpertHeatPolicy pol2;
+            pol2.init(1, E);
+            std::vector<int> tc(E, 0), tot(E, 0);
+            tc[5] = 3; tot[5] = 10;
+            (void) pol2.begin_prefill_window(0, tc, tot, cap, false, /*incremental=*/false);
+            pol2.credit_prefill_lot(0, {5});
+            const float s1 = pol2.short_h[5], l1 = pol2.long_h[5];
+            check(s1 > 0.0f && l1 > 0.0f, "first credit_prefill_lot applies window tail and long credit");
+            pol2.credit_prefill_lot(0, {5});
+            check(pol2.short_h[5] == s1 && pol2.long_h[5] == l1,
+                  "repeated credit_prefill_lot across split waves adds zero duplicate or stale credit");
+
+            ExpertHeatPolicy pol_b;
+            pol_b.init(1, E);
+            (void) pol_b.begin_prefill_window(0, tc, tot, cap, /*borrowed=*/true, /*incremental=*/false);
+            const float sb = pol_b.short_h[5], lb = pol_b.long_h[5];
+            check(sb > 0.0f && lb > 0.0f, "borrowed begin_prefill_window applies credit immediately");
+            pol_b.credit_prefill_lot(0, {5});
+            check(pol_b.short_h[5] == sb && pol_b.long_h[5] == lb,
+                  "borrowed window clears pending credits so a later short-prefill wave never double-credits");
+        }
 
         std::vector<std::vector<int>> buckets(E);
         std::vector<uint8_t> res_mask(E, 0);

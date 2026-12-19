@@ -67,14 +67,26 @@ void NemoChonkCuda::set_continuation(int phase) {
 
 void NemoChonkCuda::drain_idle() {
     if (unusable) return;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     if (!mm_img_host.empty() && active_images.empty() && pending_images.empty()) {
         mm_img_host.clear();
         mm_img_host.shrink_to_fit();
     }
     if (bank && bank->refill_queued()) {
+        const auto start = Clock::now();
+        const size_t step_budget = nemochonk_idle_drip_batch_bytes(
+            max_moe_slot_bytes, pcie_h2d_gbps, host_tier_enabled_in_bank);
+        const cudaStream_t copies = bank_miss_stream ? bank_miss_stream : s();
         try {
-            (void)bank->drip_refill(size_t(64) << 20);
+            while (step_budget > 0 && bank->drip_refill(step_budget) > 0) {
+                // drip_from_loader() enqueues async H2D copies on bank_miss_stream (or s() when unsplit);
+                // drain the copy stream per ~10 ms step so the 250 ms budget bounds actual transfer time
+                // instead of queuing an unbounded DMA backlog ahead of the next request.
+                nemochonk_check(cudaStreamSynchronize(copies), "draining idle expert refill copies");
+                if (elapsed_us(start, Clock::now()) >= uint64_t(kNemoChonkIdleDrainMs) * 1000u) break;
+            }
         } catch (...) {
+            (void)cudaGetLastError();
             for (int l = 0; l < n_local_moe; ++l) {
                 try { bank->queue_refill(l, {}); } catch (...) {}
             }

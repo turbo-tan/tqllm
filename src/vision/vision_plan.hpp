@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace tqllm {
 
@@ -280,6 +281,45 @@ inline NemoChonkVisionBuffers nemochonk_vision_buffers(const NemoChonkVisionShap
 inline size_t nemochonk_vision_encode_need(const NemoChonkVisionShape & v, int pw, int ph) {
     const NemoChonkVisionBuffers b = nemochonk_vision_buffers(v, pw, ph);
     return b.total() + 2 * b.out + kVisionMarginBytes;
+}
+
+// Compute extra VRAM headroom for a single vision OOM retry from the failed allocation and reported free bytes:
+// covers the actual shortfall plus allocator fragmentation slack (at least `failed_bytes` and `need / 4`),
+// rounded up to 16 MiB so small images do not evict a fixed 512 MiB of expert banks while large OOMs request enough.
+inline size_t vision_retry_headroom(size_t need, size_t failed_bytes, size_t free_bytes) {
+    constexpr size_t kAlign = size_t(16) << 20;
+    const size_t shortfall = failed_bytes > free_bytes ? (failed_bytes - free_bytes) : 0u;
+    const size_t half_failed = failed_bytes / 2u;
+    const size_t shortfall_plus =
+        (half_failed > std::numeric_limits<size_t>::max() - shortfall)
+            ? std::numeric_limits<size_t>::max()
+            : (shortfall + half_failed);
+    const size_t base = std::max({failed_bytes, shortfall_plus, need / 4u});
+    if (base == 0u) return kAlign;
+    if (base > std::numeric_limits<size_t>::max() - (kAlign - 1u)) return base;
+    return ((base + kAlign - 1u) / kAlign) * kAlign;
+}
+
+// Host-RAM budget for tqserve's LRU vision embedding cache, computed after the model (and HostExpertTier) loads,
+// or overridden via --vision-cache-mb N (0 = off, < 0 = auto).
+// In auto mode, leaves the standard host reserve (`clamp(host_total / 20, 4 GiB, 5 GiB)`) untouched and uses up to
+// 5% of remaining post-load spare host RAM (capped at 512 MiB, disabled below 16 MiB).
+inline size_t vision_cache_budget_bytes(size_t host_avail_after_model, size_t host_total,
+                                        int64_t override_mb = -1) {
+    if (override_mb == 0) return 0u;
+    if (override_mb > 0) {
+        const uint64_t capped_mb = std::min<uint64_t>(uint64_t(override_mb), 65536u);
+        return size_t(capped_mb) << 20;
+    }
+    if (!host_avail_after_model) return 0u;
+    constexpr size_t kMinReserve = size_t(4) << 30;
+    constexpr size_t kMaxReserve = size_t(5) << 30;
+    constexpr size_t kMinUseful = size_t(16) << 20;
+    constexpr size_t kAutoCap = size_t(512) << 20;
+    const size_t reserve = host_total ? std::clamp(host_total / 20u, kMinReserve, kMaxReserve) : kMaxReserve;
+    if (host_avail_after_model <= reserve) return 0u;
+    const size_t budget = (host_avail_after_model - reserve) / 20u;
+    return budget < kMinUseful ? 0u : std::min(budget, kAutoCap);
 }
 
 }  // namespace tqllm

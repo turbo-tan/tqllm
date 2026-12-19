@@ -289,7 +289,7 @@ cudaError_t UdqGpuRepackBuffer::wait_event(cudaEvent_t ev) {
     return (split_stream && ev) ? cudaStreamWaitEvent(split_stream, ev, 0) : cudaSuccess;
 }
 
-cudaError_t UdqGpuRepackBuffer::sync_split() {
+cudaError_t UdqGpuRepackBuffer::sync_split() noexcept {
     slot_busy[0] = slot_busy[1] = false;
     return split_stream ? cudaStreamSynchronize(split_stream) : cudaSuccess;
 }

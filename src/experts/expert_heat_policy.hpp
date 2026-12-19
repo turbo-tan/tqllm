@@ -198,8 +198,8 @@ struct ExpertHeatPolicy {
             const int tot_c = std::max(0, total_counts[size_t(e)]);
             const int tc = tot_c > 0 ? std::max(0, tail_counts[size_t(e)]) : 0;
             const float l_cred = tot_c > 0 ? (0.20f * float(tot_c) * pf_scale + 0.05f * float(tc)) : 0.f;
-            pf_tail_cnt[k] = tc;
-            pf_long_credit[k] = l_cred;
+            pf_tail_cnt[k] = apply_credit_now ? 0 : tc;
+            pf_long_credit[k] = apply_credit_now ? 0.f : l_cred;
             const float s_p = short_h[k] + float(tc);
             const float l_p = long_h[k] + l_cred;
             proj[size_t(e)] = (1.f - w) * s_p + w * l_p;
@@ -315,6 +315,8 @@ struct ExpertHeatPolicy {
             const size_t k = base + size_t(e);
             short_h[k] += float(pf_tail_cnt[k]);
             long_h[k] += pf_long_credit[k];
+            pf_tail_cnt[k] = 0;
+            pf_long_credit[k] = 0.f;
         }
     }
 

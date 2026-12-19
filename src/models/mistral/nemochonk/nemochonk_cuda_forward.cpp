@@ -31,6 +31,47 @@ struct CpuLanePinGuard {
     }
 };
 
+// Ensures any staged transient-scratch group (0 or 1) is waited on and released before HostTier pins are
+// dropped or the next wave/layer reuses the scratch bank, even on fallback (`!did_res_first`) or exceptions.
+struct TransientScratchGuard {
+    MixedExpertCache * cache = nullptr;
+    bool active[2] = {false, false};
+    explicit TransientScratchGuard(MixedExpertCache * c) noexcept : cache(c) {}
+    TransientScratchGuard(const TransientScratchGuard &) = delete;
+    TransientScratchGuard & operator=(const TransientScratchGuard &) = delete;
+    TransientScratchGuard(TransientScratchGuard &&) = delete;
+    TransientScratchGuard & operator=(TransientScratchGuard &&) = delete;
+    void mark_staged(int g) noexcept {
+        if (g == 0 || g == 1) active[g] = true;
+    }
+    void release(int g) {
+        if (g != 0 && g != 1) return;
+        active[g] = false;
+        if (cache) cache->release_transient_scratch(g);
+    }
+    void release_all() {
+        for (int g = 0; g < 2; ++g) {
+            if (!active[g]) continue;
+            active[g] = false;
+            if (cache) {
+                cache->wait_transient_scratch(g);
+                cache->release_transient_scratch(g);
+            }
+        }
+    }
+    ~TransientScratchGuard() {
+        if (!cache || (!active[0] && !active[1])) return;
+        for (int g = 0; g < 2; ++g) {
+            if (!active[g]) continue;
+            active[g] = false;
+            try {
+                cache->wait_transient_scratch(g);
+                cache->release_transient_scratch(g);
+            } catch (...) {}
+        }
+    }
+};
+
 }  // namespace
 
 bool NemoChonkCuda::mat_wants_half(const Mat & m, int n) const {
@@ -639,6 +680,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
 
         auto launch_gpu_scratch_waves = [&](const std::vector<size_t> & gpu_u) {
             if (gpu_u.empty() || scr_half <= 0) return;
+            TransientScratchGuard scr_guard{bank.get()};
             const size_t n_waves = (gpu_u.size() + size_t(scr_half) - 1u) / size_t(scr_half);
             auto stage_wave = [&](size_t wi, int grp) -> MixedExpertCache::TransientScratchBatch {
                 const size_t beg = wi * size_t(scr_half);
@@ -656,6 +698,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
             };
             int cur_grp = (scr_wave_seq++) & 1;
             MixedExpertCache::TransientScratchBatch cur_b = stage_wave(0, cur_grp);
+            scr_guard.mark_staged(cur_grp);
             for (size_t wi = 0; wi < n_waves; ++wi) {
                 const int grp = cur_grp;
                 int next_grp = 0;
@@ -663,6 +706,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                 if (wi + 1u < n_waves) {
                     next_grp = (scr_wave_seq++) & 1;
                     next_b = stage_wave(wi + 1u, next_grp);
+                    scr_guard.mark_staged(next_grp);
                 }
                 const size_t beg = wi * size_t(scr_half);
                 const size_t cnt = std::min(size_t(scr_half), gpu_u.size() - beg);
@@ -681,7 +725,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                                            pinned_dmap_gu, pinned_dmap_dn, pinned_slots + dmap_off,
                                            pinned_asg + dmap_off, expert_down_b, dmap_off);
                 dmap_off += int(w_asg.size());
-                bank->release_transient_scratch(grp);
+                scr_guard.release(grp);
                 if (wi + 1u < n_waves) {
                     cur_b = next_b;
                     cur_grp = next_grp;
@@ -1019,38 +1063,52 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                     std::vector<int> gpu_cold_uniq = cold_uniq;
                     std::vector<int> cpu_pf_out_asg;
                     const bool res_first_ok = size_t(mi) < moe_res_first_eligible.size() && moe_res_first_eligible[size_t(mi)] != 0;
+                    const size_t slot_b = size_t(mi) < moe_slot_bytes.size() ? moe_slot_bytes[size_t(mi)] : 0u;
                     if (res_first_ok && overlap_ready && ready && cpu_lane_active(mi) && !cold_uniq.empty() &&
+                        slot_b > 0 && cpu_pf_max_asg > 0 &&
                         pinned_cpu_x && pinned_cpu_out && pinned_cpu_asg && cpu_out_dev_b && cpu_asg_dev_ids) {
                         std::vector<std::vector<int>> buckets(static_cast<size_t>(E));
+                        std::vector<uint8_t> res_mask(static_cast<size_t>(E), 0u);
+                        std::vector<uint8_t> in_tier_mask(static_cast<size_t>(E), 0u);
                         for (int a = 0; a < total_asg; ++a) {
                             const int e = host_ids[size_t(a)];
-                            if (e >= 0 && e < E && !bank->resident(mi, e)) buckets[size_t(e)].push_back(a);
+                            if (e >= 0 && e < E) buckets[size_t(e)].push_back(a);
                         }
-                        std::vector<int> by_load = cold_uniq;
-                        std::sort(by_load.begin(), by_load.end(), [&](int a, int b) {
-                            return buckets[size_t(a)].size() < buckets[size_t(b)].size();
-                        });
+                        for (int e : res_uniq) {
+                            if (e >= 0 && e < E) res_mask[size_t(e)] = 1u;
+                        }
+                        for (int e : cold_uniq) {
+                            if (e >= 0 && e < E && host_tier->peek(mi, e) >= 0) in_tier_mask[size_t(e)] = 1u;
+                        }
+                        const double pcie_gbps = pcie_h2d_gbps > 0.0 ? pcie_h2d_gbps : 12.0;
+                        double nvme_gbps = 4.0;
+                        {
+                            const auto st = host_tier->stats();
+                            const uint64_t disk_b = st.load_bytes + st.stream_read_bytes;
+                            if (disk_b >= (uint64_t(256) << 20) && st.load_ms > 1.0)
+                                nvme_gbps = std::clamp(double(disk_b) / (st.load_ms * 1.0e6), 1.0, 16.0);
+                        }
+                        const HostTierCpuTiming * cpu_cost =
+                            (size_t(mi) < moe_cpu_cost.size() && moe_cpu_cost[size_t(mi)].valid())
+                                ? &moe_cpu_cost[size_t(mi)]
+                                : nullptr;
+                        const int max_cpu_asgs = int(std::min<size_t>(cpu_pf_max_asg, size_t(std::numeric_limits<int>::max())));
+                        std::vector<int> cpu_cand = host_tier_select_prefill_cpu_experts(
+                            buckets, res_mask, in_tier_mask, slot_b, cpu_exec->threads(), pcie_gbps, nvme_gbps,
+                            /*max_tok_per_expert=*/0, max_cpu_asgs, cpu_cost);
                         const int active_blocks = host_tier->class_active_blocks(mi);
                         const int pin_budget = std::max(0, active_blocks - std::max(cold_wave, K));
-                        const size_t cpu_num = (!tp || cold_uniq.size() > 200u) ? 1u : 2u;
-                        const size_t cpu_den = (!tp || cold_uniq.size() > 200u) ? 2u : 5u;
-                        const size_t max_cpu_exp = std::min<size_t>((by_load.size() * cpu_num) / cpu_den, size_t(pin_budget));
-                        std::vector<int> cpu_cand;
-                        cpu_cand.reserve(max_cpu_exp);
-                        size_t planned_asg = 0;
-                        for (int e : by_load) {
-                            if (cpu_cand.size() >= max_cpu_exp) break;
-                            const size_t cnt = buckets[size_t(e)].size();
-                            if (cnt == 0 || cnt > 32u || planned_asg + cnt > size_t(kNemoChonkCpuPfMaxAsg)) break;
-                            cpu_cand.push_back(e);
-                            planned_asg += cnt;
-                        }
+                        if (int(cpu_cand.size()) > pin_budget) cpu_cand.resize(size_t(pin_budget));
                         if (!cpu_cand.empty()) {
                             std::vector<const char *> cpu_ptrs;
                             async_cpu_guard.cache = bank.get();
                             async_cpu_guard.layer = mi;
                             bank->pin_host_tier_ram_hits_ext(mi, cpu_cand, cpu_ptrs, async_cpu_guard.ext_blocks);
 
+                            size_t planned_asg = 0;
+                            for (size_t i = 0; i < cpu_cand.size(); ++i) {
+                                if (i < cpu_ptrs.size() && cpu_ptrs[i]) planned_asg += buckets[size_t(cpu_cand[i])].size();
+                            }
                             std::vector<uint8_t> on_cpu(size_t(E), 0);
                             std::vector<HostTierCpuAssignment> cpu_asgs;
                             cpu_asgs.reserve(planned_asg);
@@ -1176,7 +1234,11 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                     did_res_first = true;
                     const size_t n_scr_waves = scr_cold_ids.empty() ? 0u : (scr_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half);
                     MixedExpertCache::TransientScratchBatch cur_scr{};
-                    if (n_scr_waves > 0) cur_scr = stage_scr_wave(0, 0);
+                    TransientScratchGuard scr_guard{bank.get()};
+                    if (n_scr_waves > 0) {
+                        cur_scr = stage_scr_wave(0, 0);
+                        scr_guard.mark_staged(0);
+                    }
 
                     if (!res_uniq.empty()) {
                         if (!run_expert_lot(res_uniq, false)) did_res_first = false;
@@ -1185,7 +1247,11 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         for (size_t wi = 0; wi < n_scr_waves; ++wi) {
                             const int grp = int(wi & 1u);
                             MixedExpertCache::TransientScratchBatch next_scr{};
-                            if (wi + 1u < n_scr_waves) next_scr = stage_scr_wave(wi + 1u, int((wi + 1u) & 1u));
+                            if (wi + 1u < n_scr_waves) {
+                                const int next_grp = int((wi + 1u) & 1u);
+                                next_scr = stage_scr_wave(wi + 1u, next_grp);
+                                scr_guard.mark_staged(next_grp);
+                            }
                             const size_t beg = wi * size_t(scr_half);
                             const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
                             std::vector<int> slot_of(size_t(E), -1);
@@ -1194,9 +1260,11 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                             upload_lot_slots(slot_of, scr_slots);
                             project_2mat_experts_gemm(cur_scr.up, cur_scr.down, expert_lat_h, expert_ids,
                                                       n, K, scr_slots, expert_down_b, lot_h_counts.data());
-                            bank->release_transient_scratch(grp);
+                            scr_guard.release(grp);
                             if (wi + 1u < n_scr_waves) cur_scr = next_scr;
                         }
+                    } else if (n_scr_waves > 0) {
+                        scr_guard.release_all();
                     }
                     const int rem_blocks = host_tier_enabled_in_bank && host_tier
                         ? std::max(0, host_tier->class_active_blocks(mi) - int(async_cpu_guard.ext_blocks.size()))
@@ -1365,292 +1433,6 @@ void NemoChonkCuda::overlay_prompt_images(const std::vector<NemoChonkPendingImag
         const size_t src_off = (im.row0 + size_t(a - im.at)) * size_t(H);
         const size_t rows = size_t(b - a);
         std::memcpy(dst_host + dst_off, src_base + src_off, rows * size_t(H) * sizeof(float));
-    }
-}
-
-void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int kv_pos, int n,
-                                  bool is_prefill, float * h_out, bool compute_logits, int tok_prompt_pos) {
-    if (!mtp.loaded || n <= 0) return;
-    const int H = cfg.hidden, L = cfg.moe_latent_dim;
-    const int E = cfg.n_expert, K = cfg.n_expert_used;
-    const auto & mw = mtp.layer;
-
-    // 1. Gather embeddings + fuse [enorm(e), hnorm(h)] via mtp_linear -> standard 1-stream residual mtp.x_buf
-    if (mtp_embed_pending && mtp_embed_ev) {
-        nemochonk_check(cudaEventSynchronize(mtp_embed_ev.get()), "waiting for prior MTP embed upload");
-        mtp_embed_pending = false;
-    }
-    embedding.gather_f32(toks, size_t(n), mtp.pinned_embed);
-    if (is_prefill && tok_prompt_pos >= 0 && !active_images.empty()) {
-        overlay_prompt_images(active_images, tok_prompt_pos, n, mtp.pinned_embed);
-    }
-    nemochonk_check(cudaMemcpyAsync(mtp.emb_buf, mtp.pinned_embed, size_t(n) * size_t(H) * sizeof(float),
-                                    cudaMemcpyHostToDevice, s()), "uploading MTP embeddings");
-    if (mtp_embed_ev) {
-        nemochonk_check(cudaEventRecord(mtp_embed_ev.get(), s()), "recording MTP embed upload");
-        mtp_embed_pending = true;
-    }
-    const bool eh_h = mat_wants_half(mtp.eh_proj, n);
-    nemochonk_cuda::mtp_cat_norms_f32(mtp.emb_buf, h_in, mtp.enorm, mtp.hnorm, mtp.cat_buf,
-                                      eh_h ? input_half : nullptr, H, cfg.rms_eps, mtp.h_first, n, s());
-    project(mtp.eh_proj, mtp.cat_buf, eh_h ? input_half : nullptr, mtp.x_buf, n);
-
-    // KV-only fast path (prefill & live-resume catchup): only K/V/indexer-K are persistent in the 1-layer MTP head;
-    // when neither hidden output nor logits are requested, skip MQA, indexer top-K, shared expert, and all routed experts!
-    if (!h_out && !compute_logits) {
-        const Mat & m_in = mw.dsa_fused.p ? mw.dsa_fused : mw.wk;
-        const bool attn_h = mat_wants_half(m_in, n);
-        common::rmsnorm(mtp.x_buf, mw.attn_norm, x_buf, attn_h ? input_half : nullptr, H, cfg.rms_eps, s(), n);
-        run_dsa_layer(mw, kv_pos, n, attn_h ? input_half : nullptr, /*kv_only=*/true);
-        return;
-    }
-
-    // 2. MTP DSA + MoE (only row n - 1 produces h_out / logits; rows 0..n-2 only populate DSA KV!):
-    //    - Nano (mw.ffn_pre_exp_norm != nullptr): pre-attention Shortcut-MoE routed from RMSNorm(x, ffn_pre_exp_norm)
-    //    - Flash (mw.ffn_pre_exp_norm == nullptr): standard post-attention MoE routed from RMSNorm(residual, ffn_norm)
-    const bool unbanked = (mw.float_experts[0].p != nullptr);
-    const bool overlap_ready = !unbanked && bank != nullptr;
-    const bool full_gpu = overlap_ready && try_activate_full_bank(mw.moe_idx);
-    const bool use_cpu = overlap_ready && !full_gpu && cpu_lane_active(mw.moe_idx) && bank->bank_ready(mw.moe_idx);
-    const bool sc_h = mw.moe_pre_fused.p ? mat_wants_half(mw.moe_pre_fused, 1)
-                                         : (mat_wants_half(mw.router, 1) || mat_wants_half(mw.latent_down, 1));
-    const float * lat_p = lat_buf;
-    auto route_and_stage = [&](const float * norm_in, const __half * norm_h) {
-        const float * rl_p = route_logits;
-        lat_p = lat_buf;
-        if (mw.moe_pre_fused.p) {
-            project(mw.moe_pre_fused, norm_in, norm_h, moe_pre_out, 1);
-            rl_p = moe_pre_out;
-            lat_p = moe_pre_out + E;
-        } else {
-            project(mw.router, norm_in, norm_h, route_logits, 1);
-            project(mw.latent_down, norm_in, norm_h, lat_buf, 1);
-        }
-        moe_common::route_sigmoid_topk(rl_p, mw.router_bias, expert_ids, route_weights, E, K,
-                                       cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, 1, s());
-        if (overlap_ready) {
-            common::f32_to_half(lat_p, expert_lat_h, L, s());
-            if (!full_gpu) {
-                nemochonk_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(K) * sizeof(int),
-                                                cudaMemcpyDeviceToHost, s()), "reading MTP routed IDs");
-                if (use_cpu && pinned_cpu_x) {
-                    nemochonk_check(cudaMemcpyAsync(pinned_cpu_x, expert_lat_h, size_t(L) * sizeof(__half),
-                                                    cudaMemcpyDeviceToHost, s()), "reading MTP latent inputs");
-                }
-                nemochonk_check(cudaEventRecord(route_ev.get(), s()), "recording MTP shortcut route event");
-            }
-        }
-    };
-
-    float * last_h = mtp.x_buf + size_t(n - 1) * size_t(H);
-    const bool mtp_shortcut = (mw.ffn_pre_exp_norm != nullptr);
-    if (mtp_shortcut) {
-        common::rmsnorm(last_h, mw.ffn_pre_exp_norm, shortcut_buf, sc_h ? input_half : nullptr, H, cfg.rms_eps, s(), 1);
-        route_and_stage(shortcut_buf, sc_h ? input_half : nullptr);
-    }
-
-    // 3. DSA NoPE Sparse MQA (KV written for all n rows; attention computed only for row n - 1) + residual add
-    const Mat & m_in = mw.dsa_fused.p ? mw.dsa_fused : mw.wk;
-    const bool attn_h = mat_wants_half(m_in, n);
-    common::rmsnorm(mtp.x_buf, mw.attn_norm, x_buf, attn_h ? input_half : nullptr, H, cfg.rms_eps, s(), n);
-    run_dsa_layer(mw, kv_pos, n, attn_h ? input_half : nullptr, /*kv_only=*/false, /*last_row_only=*/true);
-    common::add(last_h, y_buf, H, s());
-
-    // 4. Shared expert + Routed experts + residual add on row n - 1 only
-    if (!mtp_shortcut) {
-        const bool ffn_h = sc_h || (cfg.n_expert_shared > 0 && mat_wants_half(mw.shared_up, 1));
-        common::rmsnorm(last_h, mw.ffn_norm, x_buf, ffn_h ? input_half : nullptr, H, cfg.rms_eps, s(), 1);
-        route_and_stage(x_buf, ffn_h ? input_half : nullptr);
-        if (cfg.n_expert_shared > 0) {
-            run_2mat_ffn(mw.shared_up, mw.shared_down, shared_buf, 1, ffn_h ? input_half : nullptr);
-        }
-    } else if (cfg.n_expert_shared > 0) {
-        const bool sh_h = mat_wants_half(mw.shared_up, 1);
-        common::rmsnorm(last_h, mw.ffn_norm, x_buf, sh_h ? input_half : nullptr, H, cfg.rms_eps, s(), 1);
-        run_2mat_ffn(mw.shared_up, mw.shared_down, shared_buf, 1, sh_h ? input_half : nullptr);
-    }
-    run_moe_routed_experts(mw, lat_p, 1, /*is_prefill=*/false, /*save_verify=*/false, overlap_ready, full_gpu);
-    if (cfg.n_expert_shared > 0) {
-        common::add(shared_buf, routed_out_buf, H, s());
-        common::add(last_h, shared_buf, H, s());
-    } else {
-        common::add(last_h, routed_out_buf, H, s());
-    }
-
-    if (h_out) {
-        nemochonk_check(cudaMemcpyAsync(h_out, last_h, size_t(H) * sizeof(float),
-                                        cudaMemcpyDeviceToDevice, s()), "saving MTP hidden state");
-    }
-    if (compute_logits) {
-        const bool head_h = mat_wants_half(head, 1);
-        common::rmsnorm(last_h, mtp.final_norm, x_buf, head_h ? input_half : nullptr, H, cfg.rms_eps, s(), 1);
-        project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
-    }
-}
-
-void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, bool client) {
-    out.clear();
-    if (!mtp_enabled || count <= 0) return;
-    if (mtp_live_ok && position <= capacity) mtp_pending_count = 0;
-    const bool use_sampling = client && samp.temperature > 0.0f;
-    const bool use_gpu_gumbel = use_sampling && full_vocab_draw(samp, cfg.vocab);
-
-    if (hi == cfg.n_layer && mtp.loaded) {
-        const HostTierCpuExec::ScopedCallerPin caller_pin(cpu_exec.get());
-        auto build_recent = [&](const std::vector<uint32_t> & extra) {
-            std::vector<uint32_t> recent;
-            if (continuation_phase == 2 && !cont_recent.empty()) {
-                recent = cont_recent;
-                recent.insert(recent.end(), generated.begin(), generated.end());
-            } else {
-                recent = generated;
-            }
-            recent.insert(recent.end(), extra.begin(), extra.end());
-            if (recent.size() > size_t(kPresenceLastN)) {
-                recent.erase(recent.begin(), recent.end() - ptrdiff_t(kPresenceLastN));
-            }
-            return recent;
-        };
-        auto pick_draft = [&](uint32_t tok_pos, const std::vector<uint32_t> & drafted,
-                              bool want_prob, float & out_prob) -> uint32_t {
-            out_prob = 1.0f;
-            const bool do_prob = want_prob && mtp.d_draft_prob && mtp.h_draft_prob;
-            if (!use_sampling) {
-                if (do_prob) {
-                    nemochonk_cuda::argmax_top1_prob(scores, cfg.vocab, next_token, mtp.d_draft_prob, s());
-                    nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, sizeof(int),
-                                                    cudaMemcpyDeviceToHost, s()), "reading MTP argmax draft");
-                    nemochonk_check(cudaMemcpyAsync(mtp.h_draft_prob, mtp.d_draft_prob, sizeof(float),
-                                                    cudaMemcpyDeviceToHost, s()), "reading MTP draft prob");
-                    synchronize();
-                    out_prob = *mtp.h_draft_prob;
-                } else {
-                    common::argmax_finite_rows(scores, cfg.vocab, 1, next_token, s());
-                    nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, sizeof(int),
-                                                    cudaMemcpyDeviceToHost, s()), "reading MTP argmax draft");
-                    synchronize();
-                }
-                return (pinned_next_tokens[0] >= 0 && pinned_next_tokens[0] < cfg.vocab) ? uint32_t(pinned_next_tokens[0]) : 0u;
-            }
-            if (use_gpu_gumbel) {
-                if (!gumbel_sampler) gumbel_sampler = std::make_unique<GumbelGpuSampler>();
-                const auto recent = build_recent(drafted);
-                gumbel_sampler->sample_rows(scores, cfg.vocab, 1, samp, &tok_pos, recent, nullptr, next_token, s());
-                if (do_prob) {
-                    nemochonk_cuda::token_softmax_prob(scores, cfg.vocab, next_token,
-                                                       1.0f / samp.temperature, mtp.d_draft_prob, s());
-                    nemochonk_check(cudaMemcpyAsync(mtp.h_draft_prob, mtp.d_draft_prob, sizeof(float),
-                                                    cudaMemcpyDeviceToHost, s()), "reading MTP sampled prob");
-                }
-                nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, sizeof(int),
-                                                cudaMemcpyDeviceToHost, s()), "reading MTP gumbel draft");
-                synchronize();
-                if (do_prob) out_prob = *mtp.h_draft_prob;
-                return (pinned_next_tokens[0] >= 0 && pinned_next_tokens[0] < cfg.vocab) ? uint32_t(pinned_next_tokens[0]) : 0u;
-            }
-            host_logits.resize(size_t(cfg.vocab));
-            nemochonk_check(cudaMemcpyAsync(host_logits.data(), scores, size_t(cfg.vocab) * sizeof(float),
-                                            cudaMemcpyDeviceToHost, s()), "reading MTP host logits");
-            synchronize();
-            if (!mask_nonfinite_logits(host_logits.data(), cfg.vocab)) {
-                out_prob = 0.0f;
-                return 0u;
-            }
-            const auto recent = build_recent(drafted);
-            const uint32_t tok = sample_reference(host_logits.data(), cfg.vocab, samp, recent, gumbel_key(samp.seed, tok_pos));
-            if (want_prob) {
-                out_prob = 0.0f;
-                if (samp.temperature > 0.0f) {
-                    const double inv_t = 1.0 / double(samp.temperature);
-                    const bool inf_t = std::isinf(inv_t);
-                    float m = -INFINITY;
-                    for (float v : host_logits) if (std::isfinite(v)) m = std::max(m, v);
-                    if (std::isfinite(m)) {
-                        double denom = 0.0;
-                        for (float v : host_logits) {
-                            if (!std::isfinite(v)) continue;
-                            denom += (v >= m) ? 1.0 : (inf_t ? 0.0 : std::exp((double(v) - double(m)) * inv_t));
-                        }
-                        if (denom > 0.0 && tok < uint32_t(cfg.vocab) && std::isfinite(host_logits[tok])) {
-                            const float tv = host_logits[tok];
-                            const double num = (tv >= m) ? 1.0 : (inf_t ? 0.0 : std::exp((double(tv) - double(m)) * inv_t));
-                            out_prob = float(num / denom);
-                        }
-                    }
-                }
-            }
-            return tok;
-        };
-
-        std::vector<uint32_t> drafted;
-        drafted.reserve(size_t(count));
-        // Step d = 0: batched catch-up over committed trunk hidden states + pending_token -> draft[0]
-        const int batch_n = int(mtp.pending_toks.size());
-        if (batch_n <= 0) {
-            // Fallback if pending_toks wasn't populated (e.g., after single-token decode)
-            nemochonk_check(cudaMemcpyAsync(mtp.h_in, mtp.h_prev_last, size_t(cfg.hidden) * sizeof(float),
-                                            cudaMemcpyDeviceToDevice, s()), "staging fallback MTP h_in");
-            mtp.pending_toks = {pending_token};
-        }
-        const int bn = int(mtp.pending_toks.size());
-        if (mtp.kv_pos + bn <= int(capacity)) {
-            ensure_kv_mapped(std::min<int>(int(capacity), mtp.kv_pos + bn + std::max(0, count - 1)));
-            run_mtp_layer(mtp.h_in, mtp.pending_toks.data(), mtp.kv_pos, bn, /*is_prefill=*/false,
-                          mtp.h_cur, /*compute_logits=*/true);
-            mtp.kv_pos += bn;
-            mtp.pending_toks.clear();
-            const bool adaptive_tau = !spec_draft_explicit;
-            const bool nvme_spill = cluster_nvme_spill;
-            float prob = 1.0f;
-            const uint32_t d0 = pick_draft(position + 1u, {}, adaptive_tau && (nvme_spill || count > 1), prob);
-            if (!adaptive_tau || !nvme_spill || prob >= nemochonk_mtp_draft_tau(0, true)) {
-                drafted.push_back(d0);
-                // Steps d = 1 .. count - 1: autoregressive MTP rollout (speculative KV positions overwritten next step)
-                for (int d = 1; d < count; ++d) {
-                    if (adaptive_tau && prob < nemochonk_mtp_draft_tau(d, nvme_spill)) break;
-                    const uint32_t prev_tok = drafted.back();
-                    if (!ignore_eos && prev_tok == eos()) break;
-                    const int tmp_kv = mtp.kv_pos + (d - 1);
-                    if (tmp_kv >= int(capacity)) break;
-                    run_mtp_layer(mtp.h_cur, &prev_tok, tmp_kv, 1, /*is_prefill=*/false,
-                                  mtp.h_cur, /*compute_logits=*/true);
-                    drafted.push_back(pick_draft(position + 1u + uint32_t(d), drafted, adaptive_tau && (d + 1 < count), prob));
-                }
-            }
-        }
-        if (cpu_exec) cpu_exec->park();
-
-        out = std::move(drafted);
-    }
-
-    if (tp) {
-        if (hi < cfg.n_layer) flush_deferred_async_promotes(/*committed_only=*/false, /*max_promotes=*/1);
-        const int last = tp->world() - 1;
-        std::array<int, kNemoChonkVerifyMax> mine;
-        mine.fill(-1);
-        if (hi == cfg.n_layer) {
-            for (size_t d = 0; d < out.size() && d < mine.size(); ++d) mine[d] = int(out[d]);
-        }
-        std::vector<int> all(size_t(tp->world()) * size_t(kNemoChonkVerifyMax), -1);
-        tp->ctl_all_gather(mine.data(), all.data(), sizeof(mine));
-        if (hi < cfg.n_layer) {
-            const int * src = all.data() + size_t(last) * size_t(kNemoChonkVerifyMax);
-            out.clear();
-            out.reserve(size_t(count));
-            for (int d = 0; d < count && d < kNemoChonkVerifyMax; ++d) {
-                if (src[d] < 0) break;
-                out.push_back(uint32_t(src[d]));
-            }
-        }
-        if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank during MTP draft");
-    }
-    if (!ignore_eos) {
-        for (size_t i = 0; i < out.size(); ++i) {
-            if (out[i] == eos()) {
-                out.resize(i);
-                break;
-            }
-        }
     }
 }
 

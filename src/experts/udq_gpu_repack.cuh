@@ -52,7 +52,7 @@ struct UdqGpuRepackBuffer {
     // Allocates or grows double buffers; returns false on graceful OOM. Sets sync_err if a drain fails.
     bool ensure(size_t need, cudaStream_t up, cudaError_t & sync_err);
     cudaError_t wait_event(cudaEvent_t ev);
-    cudaError_t sync_split();
+    cudaError_t sync_split() noexcept;
     void drain_noexcept() noexcept;
     void destroy() noexcept;
     cudaError_t wait_host_slot(int slot_h);

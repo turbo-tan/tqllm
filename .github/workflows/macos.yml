@@ -7,6 +7,8 @@ name: macos
 # here (the release test with real models runs on our Mac).
 on:
   push:
+    # main: keeps the Linux wheel jobs' ccache current, so the v* tag build recompiles only what changed (nothing publishes)
+    branches: [main]
     tags: ['v*']
   pull_request:
     paths: ['.github/workflows/macos.yml', 'pyproject.toml', 'python/**', 'src/backends/metal/**', 'CMakeLists.txt']
@@ -90,14 +92,57 @@ jobs:
       - name: CUDA 13.0 toolkit
         run: |
           dnf config-manager --add-repo https://developer.download.nvidia.com/compute/cuda/repos/rhel9/${{ matrix.repo }}/cuda-rhel9.repo
-          dnf install -y -q cuda-toolkit-13-0 && dnf clean all
+          # only what tqserve builds and links against (the full cuda-toolkit adds Nsight, samples, ...: minutes of install)
+          dnf install -y -q cuda-nvcc-13-0 cuda-cccl-13-0 cuda-cudart-devel-13-0 cuda-driver-devel-13-0 \
+            libcublas-devel-13-0 libcusolver-devel-13-0 libcusparse-devel-13-0 libnvjitlink-devel-13-0 cuda-profiler-api-13-0 && dnf clean all
+      # ccache (static build, the same version on both arches): keys unique per run, restore the newest of this branch,
+      # else main's; a v* tag only restores (its cache could never be read again)
+      - name: ccache binary
+        run: |
+          case "${{ matrix.arch }}" in
+            x86_64) sha=fd8e69ccb112308b60e4d2af96dab4f862f92118d115a10510bd6bfd8f52285b ;;
+            aarch64) sha=d8b20d0a43eba8c22b83c6a22ab5f752493f9daf510fc5c1439231ec622b36fb ;;
+          esac
+          f=ccache-4.14.4-linux-${{ matrix.arch }}-musl-static.tar.xz
+          curl -sSfL -o /tmp/$f https://github.com/ccache/ccache/releases/download/v4.14.4/$f
+          echo "$sha  /tmp/$f" | sha256sum -c -
+          tar xJf /tmp/$f -C /tmp && install /tmp/ccache-4.14.4-linux-${{ matrix.arch }}-musl-static/ccache /usr/local/bin/ccache
+          ccache --version | head -1
+      - name: ccache (restore and save)
+        if: github.ref_type != 'tag'
+        uses: actions/cache@v4
+        with:
+          path: /ccache
+          key: ccache-wheel-${{ matrix.arch }}-cuda13.0-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-wheel-${{ matrix.arch }}-cuda13.0-${{ github.ref_name }}-
+            ccache-wheel-${{ matrix.arch }}-cuda13.0-main-
+      - name: ccache (restore only, v* tag)
+        if: github.ref_type == 'tag'
+        uses: actions/cache/restore@v4
+        with:
+          path: /ccache
+          key: ccache-wheel-${{ matrix.arch }}-cuda13.0-main-
+          restore-keys: |
+            ccache-wheel-${{ matrix.arch }}-cuda13.0-main-
       - name: Build the tqllm wheel
         env:
-          CMAKE_ARGS: -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_archs }} -DCMAKE_CUDA_FLAGS=--compress-mode=size
+          CMAKE_ARGS: >-
+            -DCMAKE_CUDA_ARCHITECTURES=${{ matrix.cuda_archs }} -DCMAKE_CUDA_FLAGS=--compress-mode=size
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+          # a fixed build dir: scikit-build-core's default is a random temp dir, which would miss ccache on every path
+          SKBUILD_BUILD_DIR: /tmp/skbuild
+          CCACHE_DIR: /ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPILERCHECK: content
         run: |
           export PATH=/usr/local/cuda-13.0/bin:$PATH CUDACXX=/usr/local/cuda-13.0/bin/nvcc
           C=$(git rev-parse --short=7 HEAD 2>/dev/null) || C=${GITHUB_SHA::7}
+          ccache -z
           CMAKE_ARGS="$CMAKE_ARGS -DTQLLM_COMMIT=$C" /opt/python/cp312-cp312/bin/python -m pip wheel --no-deps . -w raw
+          ccache -s
+          # the engine commit still reaches tqserve through the cache (it is on the compile line, so part of the hash)
+          /opt/python/cp312-cp312/bin/python -c "import zipfile,glob,sys; w=glob.glob('raw/tqllm-*.whl')[0]; z=zipfile.ZipFile(w); b=z.read([n for n in z.namelist() if n.endswith('/bin/tqserve')][0]); sys.exit(0 if '$C'.encode() in b else 'commit $C not in tqserve')"
           EX=""; for l in libcuda.so.1 libcudart.so.13 libcublas.so.13 libcublasLt.so.13 libcusolver.so.12 libcusparse.so.12 libnvJitLink.so.13; do EX="$EX --exclude $l"; done
           auditwheel repair --disable-isa-ext-check $EX -w out raw/tqllm-*.whl
           ls -la out

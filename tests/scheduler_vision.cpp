@@ -161,7 +161,24 @@ int main(int argc, char ** argv) try {
             throw std::runtime_error("expand_images with end_id produced wrong prompt or span positions");
         vision.end_id = ~0u;
 
-        std::puts("PASS: vision host-RAM LRU cache + end_id (hit, whitespace, dup, LRU eviction, partial-fail cleanup)");
+        // 5) max_cache_bytes == 0 disables both lookups (even with existing entries) and insertions
+        vision.max_cache_bytes = 0;
+        const int calls_before_off = enc_raw->encode_calls;
+        std::vector<uint32_t> po0 = {1, 2, 3}, po1 = {1, 2, 3}, po2 = {1, 2, 3};
+        tqserve::PreparedImages imo0, imo1, imo2;
+        if (!tqserve::expand_images(req1, po0, imo0, nullptr).empty())
+            throw std::runtime_error("expand_images failed with cache disabled (pre-existing entry)");
+        if (enc_raw->encode_calls != calls_before_off + 1)
+            throw std::runtime_error("max_cache_bytes=0 must bypass pre-existing cache entries");
+        vision.cache.clear();
+        vision.cache_bytes = 0;
+        if (!tqserve::expand_images(req1, po1, imo1, nullptr).empty() ||
+            !tqserve::expand_images(req1, po2, imo2, nullptr).empty())
+            throw std::runtime_error("expand_images failed with cache disabled");
+        if (enc_raw->encode_calls != calls_before_off + 3 || !vision.cache.empty() || vision.cache_bytes != 0)
+            throw std::runtime_error("max_cache_bytes=0 must disable caching");
+
+        std::puts("PASS: vision host-RAM LRU cache + end_id (hit, whitespace, dup, LRU eviction, partial-fail cleanup, off)");
         return 0;
     }
     const bool attach = mode == "attach" || mode == "attach-stream";

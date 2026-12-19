@@ -35,7 +35,12 @@ void cb(cublasStatus_t s) {
     if (s != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("vision: cuBLAS error " + std::to_string(int(s)));
 }
 
-struct DeviceOutOfMemory : std::runtime_error { using std::runtime_error::runtime_error; };
+struct DeviceOutOfMemory : std::runtime_error {
+    size_t requested = 0;
+    size_t free_at_fail = 0;
+    DeviceOutOfMemory(const std::string & msg, size_t req, size_t free_b)
+        : std::runtime_error(msg), requested(req), free_at_fail(free_b) {}
+};
 
 struct Dev {
     void * p = nullptr;
@@ -49,7 +54,8 @@ struct Dev {
             const auto info = cudaMemGetInfo(&free_b, &total_b);
             throw DeviceOutOfMemory(std::string("vision: ") + cudaGetErrorString(error) + " allocating " +
                                     std::to_string(bytes) + " bytes" +
-                                    (info == cudaSuccess ? " (" + std::to_string(free_b) + " bytes free)" : ""));
+                                    (info == cudaSuccess ? " (" + std::to_string(free_b) + " bytes free)" : ""),
+                                    bytes, info == cudaSuccess ? free_b : 0u);
         }
         ck(error);
     }
@@ -485,7 +491,7 @@ private:
             allocate_scratch(pw, ph);
         } catch (const DeviceOutOfMemory & error) {
             if (!make_room) throw;
-            constexpr size_t retry_headroom = size_t(512) << 20;
+            const size_t retry_headroom = vision_retry_headroom(need, error.requested, error.free_at_fail);
             std::fprintf(stderr, "tqllm: %s; retrying with %zu MiB more headroom\n", error.what(), retry_headroom >> 20);
             (void) cudaGetLastError();
             release_scratch();

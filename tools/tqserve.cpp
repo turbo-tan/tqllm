@@ -24,12 +24,14 @@
 #include "load_guard.hpp"
 #include "device_free.hpp"
 #include "layer_split.hpp"
+#include "vision_plan.hpp"
 
 #if TQLLM_WITH_CUDA
 #include <cuda_runtime.h>
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <cerrno>
 #include <cstdio>
@@ -168,7 +170,7 @@ struct IdleWatch {
 };
 
 void usage() {
-    std::cerr << "usage: tqserve (--model-dir DIR | --model FILE [--tokenizer FILE]) [--host IPv4] [--port N] [--context N] [--max-tokens N] [--temperature|--temp T --top-p P --top-k K --presence-penalty X --repeat-penalty R --frequency-penalty F (defaults for requests that set none; default greedy, no penalty)] [--reasoning on|off] [--reasoning-effort low|medium|xhigh] [--reasoning-budget N (-1 unlimited, 0 end now; alias --thinking-budget)] [--reasoning-budget-message TEXT] [--reasoning-answer-reserve N (default 8192; 0 = llama.cpp: budget counts inside max_tokens)] [--jinja (default) | --no-jinja] [--chat-template-file FILE] [--chat-template-kwargs JSON] [--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]] "
+    std::cerr << "usage: tqserve (--model-dir DIR | --model FILE [--tokenizer FILE]) [--host IPv4] [--port N] [--context N] [--max-tokens N] [--temperature|--temp T --top-p P --top-k K --presence-penalty X --repeat-penalty R --frequency-penalty F (defaults for requests that set none; default greedy, no penalty)] [--reasoning on|off] [--reasoning-effort low|medium|xhigh] [--reasoning-budget N (-1 unlimited, 0 end now; alias --thinking-budget)] [--reasoning-budget-message TEXT] [--reasoning-answer-reserve N (default 8192; 0 = llama.cpp: budget counts inside max_tokens)] [--jinja (default) | --no-jinja] [--chat-template-file FILE] [--chat-template-kwargs JSON] [--mmproj FILE [--image-min-tokens N] [--image-max-tokens N] [--vision-cache-mb N|auto]] "
                  "[--system TEXT] [--name NAME] [--api-key KEY | --api-key-file FILE] [--np N] [--draft-max N (default: DFlash2 7, DSpark 3)] "
                  "[--monitor-port N (optional separate dashboard port; default: API port)] [--repeat-limit N (default 256, 0 off)] [--idle-exit-seconds N (default 0, off)] [--peer http://HOST:PORT ...] [--state-listen HOST:PORT] [--state-peer HOST:PORT ...] [--list-kv] [--list-flags]\n"
               << tqllm::engine_options_usage()
@@ -447,6 +449,7 @@ int main(int argc, char ** argv) {
     bool use_jinja = true;  // llama.cpp default: render the prompt with the model's Jinja chat template; --no-jinja = native Qwen layout
     std::string template_file, template_kwargs_text;
     int image_min_tokens = -1, image_max_tokens = -1;
+    int64_t vision_cache_mb = -1;  // -1 = auto from post-load spare host RAM, 0 = off, >0 = explicit MiB
     tqllm::EngineOptions engine;
     bool no_auto_draft = false;  // --no-auto-draft / --drafter mtp: never attach the default drafter (auto_drafter.hpp)
     bool drafter_keep_mtp = true;  // --drafter auto (default): the MTP head stays loaded beside the default DFlash2
@@ -526,6 +529,19 @@ int main(int argc, char ** argv) {
             else if (arg == "--mmproj") mmproj = value();
             else if (arg == "--image-min-tokens") image_min_tokens = std::stoi(value());
             else if (arg == "--image-max-tokens") image_max_tokens = std::stoi(value());
+            else if (arg == "--vision-cache-mb") {
+                const auto input = value();
+                if (input == "auto") {
+                    vision_cache_mb = -1;
+                } else {
+                    size_t consumed = 0;
+                    if (input.empty() || !std::isdigit(static_cast<unsigned char>(input[0])))
+                        throw std::invalid_argument("--vision-cache-mb must be auto or an integer >= 0");
+                    const auto v = std::stoull(input, &consumed);
+                    if (consumed != input.size() || v > 65536u) throw std::invalid_argument("--vision-cache-mb must be auto or 0..65536");
+                    vision_cache_mb = int64_t(v);
+                }
+            }
             else if (arg == "--monitor-port") {
                 const auto input = value(); size_t consumed = 0;
                 const auto v = std::stoul(input, &consumed);
@@ -721,6 +737,21 @@ int main(int argc, char ** argv) {
 #endif
 #if defined(__GLIBC__)
         malloc_trim(0);
+#endif
+#if TQLLM_WITH_CUDA
+        if (vis.enc) {
+            vis.max_cache_bytes = tqllm::vision_cache_budget_bytes(
+                tqllm::host_available_ram_bytes(), tqllm::host_ram_bytes(), vision_cache_mb);
+            if (vis.max_cache_bytes > 0) {
+                std::cerr << "tqserve: vision cache " << (vis.max_cache_bytes >> 20) << " MiB"
+                          << (vision_cache_mb < 0 ? " (auto)\n" : " (--vision-cache-mb)\n");
+            } else {
+                std::cerr << "tqserve: vision cache off"
+                          << (vision_cache_mb == 0 ? " (--vision-cache-mb 0)\n" : " (auto, low host RAM)\n");
+            }
+        }
+#else
+        (void) vision_cache_mb;
 #endif
         const uint32_t slot_context = model_ptr->context();  // the memory fit may have halved it
         tqllm::Model & model = *model_ptr;
@@ -949,12 +980,14 @@ int main(int argc, char ** argv) {
                         next = nullptr;
                         drain = false;
                     }
+                    if (tqserve::context_lost()) continue;
                     try {
                         model.select_slot(0);
                         if (do_drain) model.drain_idle();
-                        if (!p.empty()) model.prefill_ahead(0, p);
+                        if (!p.empty() && !model.prefill_ahead(0, p)) (void) tqserve::check_cuda_context();
                     } catch (const std::exception & e) {
                         std::cerr << "tqserve: idle prefill failed: " << e.what() << "\n";
+                        (void) tqserve::check_cuda_context();
                     }
                 }
             }
@@ -1064,7 +1097,7 @@ int main(int argc, char ** argv) {
                 running = 0;
                 break;
             }
-            const bool kv_idle = !scheduler && inflight == 0 && model.kv_idle_pending();
+            const bool kv_idle = !scheduler && inflight == 0 && !tqserve::context_lost() && model.kv_idle_pending();
             if (kv_idle || idle.enabled()) {  // idle: compact one old block or wake at idle-exit deadline
                 auto pf = tqnet::poll_entry(listener, POLLIN);
                 const int wait_ms = kv_idle ? 20 : idle.poll_ms(inflight.load());
@@ -1431,7 +1464,7 @@ int main(int argc, char ** argv) {
                         else out.close(generated);
                         if (!prefill_ahead(generated) && !scheduler && generated.error.empty()) ahead_worker.post_drain();
                     }
-                    if (!scheduler && model.available()) model.set_continuation(0);  // release a thinking budget's held phase 1 state
+                    if (!scheduler && model.available() && !tqserve::context_lost()) model.set_continuation(0);  // release a thinking budget's held phase 1 state
                     if (parsed.observation) parsed.observation->finish();
                     heartbeat.stop();  // before the socket closes (its number may be reused at once)
                     tqnet::close(client);
@@ -1504,7 +1537,7 @@ int main(int argc, char ** argv) {
                         generated = run(parsed);
                         if (generated.error.empty()) post_reply = generated;
                     }
-                    if (!scheduler && model.available()) model.set_continuation(0);
+                    if (!scheduler && model.available() && !tqserve::context_lost()) model.set_continuation(0);
                     if (generated.error.empty() && generated.finish_reason == "cancelled") {
                         if (parsed.observation) parsed.observation->finish("cancelled");
                         std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");

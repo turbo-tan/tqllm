@@ -3,6 +3,7 @@
 #include "nemochonk_config.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -13,6 +14,7 @@ inline constexpr int kNemoChonkChunk = 1024;
 inline constexpr int kNemoChonkLargeChunk = 512;  // caps per-rank activation scratch on wide models (Flash H=5632)
 inline constexpr int kNemoChonkLazyKvInitRows = 65536;  // initial VMM-mapped KV rows when capacity > 64K
 inline constexpr int kNemoChonkLazyKvStepRows = 32768;  // VMM KV growth quantum above initial rows
+inline constexpr int kNemoChonkIdleDrainMs = 250;  // drain_idle refill time budget between requests (matches DS41)
 
 inline constexpr int nemochonk_default_chunk(int hidden) noexcept {
     return (hidden > 4096) ? kNemoChonkLargeChunk : kNemoChonkChunk;
@@ -290,4 +292,41 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
     return 0;
 }
 
+// Maximum concurrent CPU-lane assignments staged per prefill chunk, derived from chunk * K
+// (at least one full small-batch CPU wave `min(chunk, cpu_small_max) * K`, and ~20% of a full prefill chunk).
+inline size_t nemochonk_cpu_pf_max_asg(int chunk, int n_expert_used, int cpu_small_max) {
+    if (chunk <= 0 || n_expert_used <= 0) return 0;
+    const size_t small_asg = size_t(std::min(chunk, std::max(1, cpu_small_max))) * size_t(n_expert_used);
+    const size_t chunk_asg = size_t(chunk) * size_t(n_expert_used);
+    return std::max(small_asg, chunk_asg / 5u);
+}
+
+// Double-buffered (2 * half) transient GPU scratch slots sized from top-K and spare VRAM after mandatory
+// expert banks: caps scratch at <= 10% of spare VRAM so transient scratch never starves the bank on tight GPUs,
+// stepping down by 2 (down to 0 if even 2 slots do not fit).
+inline int nemochonk_transient_scratch_slots(size_t spare_vram, size_t max_slot_bytes,
+                                             size_t padding_bytes, int n_expert, int n_expert_used) {
+    if (max_slot_bytes == 0 || n_expert < 2 || n_expert_used <= 0) return 0;
+    const size_t cap = spare_vram / 10u;
+    if (cap <= padding_bytes) return 0;
+    const int max_half = std::min(n_expert / 2, std::clamp(n_expert_used, 2, 8));
+    for (int half = max_half; half >= 1; --half) {
+        const size_t slots = size_t(half) * 2u;
+        if (slots <= (cap - padding_bytes) / max_slot_bytes) return int(slots);
+    }
+    return 0;
+}
+
+// Byte budget per drain_idle() drip step (~10 ms of calibrated PCIe H2D, or conservative 2 GB/s fallback
+// when refilling directly from storage/page-cache without a host tier), always >= one full expert slot.
+inline size_t nemochonk_idle_drip_batch_bytes(size_t max_slot_bytes, double pcie_gbps,
+                                              bool has_host_tier = true) {
+    if (max_slot_bytes == 0) return 0;
+    const double eff_gbps = has_host_tier
+        ? std::clamp(pcie_gbps > 0.0 ? pcie_gbps : 12.0, 4.0, 128.0)
+        : 2.0;
+    const size_t target = size_t(eff_gbps * 10.0e6);  // GB/s * 10 ms = bytes
+    const size_t clamped = std::clamp(target, size_t(16) << 20, size_t(256) << 20);
+    return std::max(max_slot_bytes, clamped);
+}
 }  // namespace tqllm

@@ -446,6 +446,10 @@ if(BUILD_TESTING)
   target_link_libraries(test-nemochonk-ref PRIVATE tqllm-nemochonk-host tqllm)
   add_test(NAME nemochonk-ref COMMAND test-nemochonk-ref)
   set_tests_properties(nemochonk-ref PROPERTIES LABELS cpu)
+  add_executable(test-nemochonk-plan tests/nemochonk_plan.cpp)
+  target_link_libraries(test-nemochonk-plan PRIVATE tqllm-nemochonk-host tqllm)
+  add_test(NAME nemochonk-plan COMMAND test-nemochonk-plan)
+  set_tests_properties(nemochonk-plan PROPERTIES LABELS cpu)
 endif()
 # chat templates and the serve session are host code: built in CPU-only builds too (tests run in the PR CI)
 add_library(tqjinja STATIC third_party/jinja/jinja/lexer.cpp third_party/jinja/jinja/parser.cpp third_party/jinja/jinja/runtime.cpp
@@ -509,7 +513,7 @@ if(TQLLM_CUDA)
     src/models/deepseek/ds41/ds41_dspark.cpp src/models/deepseek/ds41/ds41_dspark_attn.cu
     src/models/deepseek/ds41/ds41_dspark_kernels.cu)
   target_sources(tqllm PRIVATE src/models/mistral/nemochonk/nemochonk_cuda.cpp src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
-    src/models/mistral/nemochonk/nemochonk_kv.cpp
+    src/models/mistral/nemochonk/nemochonk_kv.cpp src/models/mistral/nemochonk/nemochonk_cuda_mtp.cpp
     src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
     src/models/mistral/nemochonk/nemochonk_kernels.cu
     src/models/mistral/nemochonk/nemochonk_gdp.cu src/models/mistral/nemochonk/nemochonk_attn.cu)
@@ -1144,6 +1148,13 @@ if(TQLLM_CUDA)
   target_link_libraries(test-cuda-health PRIVATE tqllm CUDA::cudart)
   add_test(NAME cuda_health COMMAND test-cuda-health)
   set_tests_properties(cuda_health PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+  if(UNIX)
+    add_executable(test-cuda-teardown tests/cuda_teardown.cpp)
+    target_include_directories(test-cuda-teardown PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(test-cuda-teardown PRIVATE tqllm CUDA::cudart)
+    add_test(NAME cuda_teardown COMMAND test-cuda-teardown)
+    set_tests_properties(cuda_teardown PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+  endif()
   add_executable(test-int8-expert-gemm tests/int8_expert_gemm.cu)
   target_include_directories(test-int8-expert-gemm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-int8-expert-gemm PRIVATE tqllm CUDA::cudart)

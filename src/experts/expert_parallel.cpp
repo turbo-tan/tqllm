@@ -107,9 +107,10 @@ bool ExpertParallel::refresh_tables() {  // caller holds box_: every bank full, 
         auto & dev = tables_[size_t(l)]; auto & host = host_tables_[size_t(l)];
         if (!dev) dev = dalloc<int>(slot_of.size());
         if (host != slot_of) {
-            host = slot_of;
+            host.clear();
             ck(cudaMemcpyAsync(dev, slot_of.data(), slot_of.size() * sizeof(int), cudaMemcpyHostToDevice, stream_));
             ck(cudaStreamSynchronize(stream_));
+            host = slot_of;
         }
     }
     return true;

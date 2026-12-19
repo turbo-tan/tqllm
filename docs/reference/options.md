@@ -27,7 +27,7 @@ Docker variables: `MODEL_FILE`, `TOKENIZER_FILE`, `DRAFT_MODEL_FILE`, `DRAFT_VOC
 | `--state-peer HOST:PORT` | none | repeatable: the other boxes' `--state-listen` addresses; a box fetches states only from these |
 | `--name NAME`, `--system TEXT` | | model name in the API; a default system prompt |
 | `--api-key KEY` / `--api-key-file FILE` | | require a bearer key |
-| `--mmproj FILE [--image-min-tokens N] [--image-max-tokens N]` | 8, 4096 | vision projector for image input |
+| `--mmproj FILE [--image-min-tokens N] [--image-max-tokens N] [--vision-cache-mb N\|auto]` | 8, 4096, auto | vision projector for image input and host-RAM LRU embedding cache (auto: up to 5% of post-load spare host RAM above the host reserve, max 512 MiB; 0 off) |
 | `--repeat-limit N` | 256 | end a request after N identical tokens in a row (0 off) |
 | `--idle-exit-seconds N` | 0 (off) | shut down cleanly after N seconds with no active request (for on-demand or systemd-activated servers) |
 

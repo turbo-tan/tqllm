@@ -186,6 +186,299 @@ static void run_scan_bypass(bool copy_back, bool scan_bypass = true, bool decode
         cache.set_miss_stream(nullptr);
         check(cudaStreamDestroy(ms));
     }
+    // Cold begin_prefill_window on a warm VRAM bank must NOT tag existing VRAM residents as primary HostTier
+    // admissions (otherwise phantom primary_rem blocks overflow from reclaiming genuine free HostTier blocks).
+    if (scan_bypass && decode_exclusive && !copy_back) {
+        char * mem2 = nullptr;
+        check(cudaMallocHost(reinterpret_cast<void **>(&mem2), 4u * block));
+        HostExpertTier tier2(1, experts, std::vector<size_t>{block}, mem2, 4u * block,
+                             [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); }, 2);
+        tier2.set_frequency_admission(true);
+        {
+            MixedExpertCache cache(1, experts, hidden, ff, 4, size_t(256) << 20, payload, nullptr);
+            cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+            cache.set_host_tier(&tier2, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true,
+                                /*decode_exclusive=*/true);
+            cache.set_miss_stream(ms);
+            // Warm VRAM bank with experts {4, 5, 6, 7} (streamed directly, NOT in HostTier).
+            (void) cache.prepare_prefill_lot(0, {4, 5, 6, 7}, 0, /*protect_scan=*/false);
+            cache.wait_misses();
+            check(cudaDeviceSynchronize());
+            tier2.complete(tier2.mark() + 1);
+            require(tier2.resident() == 0, "cold-warm overflow: VRAM residents start absent from HostTier");
+            // Cold prompt ranks: {0..3} top-4 (vram_skip), {4..7} next-4 (already VRAM-resident!), {8..11} overflow.
+            std::vector<int> tc(size_t(experts), 0), tot(size_t(experts), 0);
+            for (int e = 0; e < 4; ++e) { tot[size_t(e)] = 20; tc[size_t(e)] = 5; }
+            for (int e = 4; e < 8; ++e) { tot[size_t(e)] = 10; tc[size_t(e)] = 2; }
+            for (int e = 8; e < 12; ++e) { tot[size_t(e)] = 2; tc[size_t(e)] = 0; }
+            (void) cache.begin_prefill_window(0, tc, tot, /*cap=*/4, /*borrowed=*/false, /*incremental=*/false);
+            // Overflow cold lot {8, 9, 10, 11}: because {4..7} were excluded from primary_rem, all 4 admit!
+            (void) cache.prepare_prefill_lot(0, {8, 9, 10, 11}, 0, /*protect_scan=*/true);
+            cache.wait_misses();
+            check(cudaDeviceSynchronize());
+            require(tier2.resident() == 4 && tier2.peek(0, 8) >= 0 && tier2.peek(0, 11) >= 0,
+                    "cold-warm overflow: existing VRAM residents do not create phantom primary_rem blocking overflow");
+            // Borrowed-layer hot lot (`temporary_slots > 0`) under scan_bypass && decode_exclusive must admit
+            // tail_hot primaries into HostTier before temporary VRAM is released, instead of admitting 0.
+            {
+                char * mem_b = nullptr;
+                check(cudaMallocHost(reinterpret_cast<void **>(&mem_b), 4u * block));
+                HostExpertTier tier_b(1, experts, std::vector<size_t>{block}, mem_b, 4u * block,
+                                      [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); }, 2);
+                tier_b.set_frequency_admission(true);
+                MixedExpertCache cb(1, experts, hidden, ff, 4, size_t(128) << 20, payload, nullptr);
+                cudaStream_t msb; check(cudaStreamCreateWithFlags(&msb, cudaStreamNonBlocking));
+                cb.set_host_tier(&tier_b, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true, /*decode_exclusive=*/true);
+                cb.set_adaptive_heat(true);
+                cb.set_miss_stream(msb);
+                std::vector<int> tc_b(size_t(experts), 0), tot_b(size_t(experts), 0);
+                for (int e = 0; e < 8; ++e) { tc_b[size_t(e)] = 8 - e; tot_b[size_t(e)] = 16 - e; }
+                (void) cb.begin_prefill_window(0, tc_b, tot_b, /*cap=*/4, /*borrowed=*/true, /*incremental=*/false);
+                // Cold lot runs first (protect_scan=true) on {4..7}, then borrowed hot lot (protect_scan=false) on {0..3}.
+                (void) cb.prepare_prefill_lot(0, {4, 5, 6, 7}, /*temporary_slots=*/4, /*protect_scan=*/true);
+                cb.wait_misses();
+                (void) cb.prepare_prefill_lot(0, {0, 1, 2, 3}, /*temporary_slots=*/4, /*protect_scan=*/false);
+                cb.wait_misses();
+                check(cudaDeviceSynchronize());
+                require(tier_b.peek(0, 0) >= 0 && tier_b.peek(0, 1) >= 0 && tier_b.peek(0, 2) >= 0 && tier_b.peek(0, 3) >= 0,
+                        "borrowed hot lot admits tail_hot primaries into HostTier under scan_bypass + decode_exclusive");
+                cb.set_miss_stream(nullptr);
+                check(cudaStreamDestroy(msb));
+                check(cudaFreeHost(mem_b));
+            }
+            // Borrowed layer with tied scores + copy_back=true across 2 layers sharing 8 blocks (share=4):
+            // 1) Tied scores (0..7) use ascending IDs matching ds41_plan_prefill_lots: cold lot {4..7} streams while
+            //    primary_rem reserves layer 0's 4 blocks for hot lot {0..3}.
+            // 2) Temporary bank evictions and release_bank() teardown emit ZERO D2H demotes and never consume
+            //    unseen layer 1's 4 reserved blocks.
+            {
+                char * mem_bc = nullptr;
+                check(cudaMallocHost(reinterpret_cast<void **>(&mem_bc), 8u * block));
+                HostExpertTier tier_bc(2, experts, std::vector<size_t>{block, block}, mem_bc, 8u * block,
+                                       [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); }, 2);
+                tier_bc.set_frequency_admission(true);
+                MixedExpertCache cbc(2, experts, hidden, ff, 4, size_t(256) << 20, payload, nullptr);
+                cudaStream_t msbc; check(cudaStreamCreateWithFlags(&msbc, cudaStreamNonBlocking));
+                cbc.set_host_tier(&tier_bc, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/true, /*decode_exclusive=*/false);
+                cbc.set_miss_stream(msbc);
+                std::vector<int> tc(experts, 0), tot(experts, 0);
+                for (int e = 0; e < 8; ++e) { tc[size_t(e)] = 1; tot[size_t(e)] = 2; }  // exact 8-way tie
+                (void) cbc.begin_prefill_window(0, tc, tot, 4, /*borrowed=*/true, /*incremental=*/false);
+                const uint64_t dem_bc0 = tier_bc.stats().demotes;
+                // Cold lot {4..7} runs first on temp bank (4 slots); must stream without taking layer 0's or layer 1's blocks.
+                (void) cbc.prepare_prefill_lot(0, {4, 5, 6, 7}, /*temporary_slots=*/4, /*protect_scan=*/true);
+                cbc.wait_misses();
+                check(cudaDeviceSynchronize());
+                require(tier_bc.layer_resident(0) == 0 && tier_bc.room(1) == 8,
+                        "borrowed tied-score cold lot {4..7} yields layer 0 primaries and layer 1 reservation");
+                // Hot lot {0..3} runs second on temp bank, displacing {4..7}: admits {0..3}, emits 0 copy-back demotes.
+                (void) cbc.prepare_prefill_lot(0, {0, 1, 2, 3}, /*temporary_slots=*/4, /*protect_scan=*/false);
+                cbc.wait_misses();
+                check(cudaDeviceSynchronize());
+                cbc.release_bank(0);  // temporary-bank teardown must also emit 0 copy-back demotes
+                require(tier_bc.stats().demotes == dem_bc0 && tier_bc.layer_resident(0) == 4 && tier_bc.room(1) == 4,
+                        "borrowed temp bank with copy_back=true emits 0 demotes (including teardown) and preserves unseen layer 1");
+                for (int e = 0; e < 4; ++e)
+                    require(tier_bc.peek(0, e) >= 0, "borrowed tied-score hot lot {0..3} admitted into HostTier");
+                cbc.set_miss_stream(nullptr);
+                check(cudaStreamDestroy(msbc));
+                check(cudaFreeHost(mem_bc));
+            }
+            // Borrowed layer with {0,1} prewarmed in HostTier (4 blocks, share=4, tied {0..7}):
+            // {0,1} count toward the 4-block primary quota so cold lot {4..7} stays kAdmitOverflow (streams)
+            // and never starves borrowed hot experts {2,3} out of the remaining 2 blocks.
+            {
+                char * mem_bw = nullptr;
+                check(cudaMallocHost(reinterpret_cast<void **>(&mem_bw), 4u * block));
+                HostExpertTier tier_bw(1, experts, std::vector<size_t>{block}, mem_bw, 4u * block,
+                                       [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); }, 2);
+                tier_bw.set_frequency_admission(true);
+                tier_bw.ensure(0, {0, 1}, [] {});
+                tier_bw.unpin_all();
+                tier_bw.complete(tier_bw.mark() + 1);
+                MixedExpertCache cbw(1, experts, hidden, ff, 4, size_t(256) << 20, payload, nullptr);
+                cudaStream_t msbw; check(cudaStreamCreateWithFlags(&msbw, cudaStreamNonBlocking));
+                cbw.set_host_tier(&tier_bw, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true, /*decode_exclusive=*/true);
+                cbw.set_miss_stream(msbw);
+                std::vector<int> tc(experts, 0), tot(experts, 0);
+                for (int e = 0; e < 8; ++e) { tc[size_t(e)] = 1; tot[size_t(e)] = 2; }
+                (void) cbw.begin_prefill_window(0, tc, tot, 4, /*borrowed=*/true, /*incremental=*/false);
+                (void) cbw.prepare_prefill_lot(0, {4, 5, 6, 7}, /*temporary_slots=*/4, /*protect_scan=*/true);
+                cbw.wait_misses();
+                check(cudaDeviceSynchronize());
+                require(tier_bw.layer_resident(0) == 2 && tier_bw.peek(0, 4) < 0 && tier_bw.peek(0, 5) < 0,
+                        "borrowed prewarmed {0,1} count toward primary share so cold lot {4..7} cannot starve {2,3}");
+                (void) cbw.prepare_prefill_lot(0, {0, 1, 2, 3}, /*temporary_slots=*/4, /*protect_scan=*/false);
+                cbw.wait_misses();
+                check(cudaDeviceSynchronize());
+                for (int e = 0; e < 4; ++e)
+                    require(tier_bw.peek(0, e) >= 0, "borrowed hot experts {0..3} all resident after prewarmed window");
+                cbw.set_miss_stream(nullptr);
+                check(cudaStreamDestroy(msbw));
+                check(cudaFreeHost(mem_bw));
+            }
+            // Non-borrowed copy_back=true + scan_bypass=true across 2 layers sharing 8 blocks (share=4):
+            // cold lots {4..7} (admitted) + {8..11} (streamed overflow into VRAM) followed by hot lot {0..3}
+            // must NOT D2H-demote transient overflow victims {8..11} into unseen layer 1's 4 reserved blocks.
+            {
+                char * mem_nb = nullptr;
+                check(cudaMallocHost(reinterpret_cast<void **>(&mem_nb), 8u * block));
+                HostExpertTier tier_nb(2, experts, std::vector<size_t>{block, block}, mem_nb, 8u * block,
+                                       [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); }, 2);
+                tier_nb.set_frequency_admission(true);
+                MixedExpertCache cnb(2, experts, hidden, ff, 4, size_t(256) << 20, payload, nullptr);
+                cudaStream_t msnb; check(cudaStreamCreateWithFlags(&msnb, cudaStreamNonBlocking));
+                cnb.set_host_tier(&tier_nb, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/true, /*decode_exclusive=*/false);
+                cnb.set_miss_stream(msnb);
+                std::vector<int> tc(experts, 0), tot(experts, 0);
+                for (int e = 0; e < 12; ++e) { tc[size_t(e)] = 1; tot[size_t(e)] = 2; }
+                const auto proj = cnb.begin_prefill_window(0, tc, tot, 4, /*borrowed=*/false, /*incremental=*/false);
+                std::vector<uint8_t> skip(size_t(experts), 0);
+                for (int e = 0; e < 4; ++e) skip[size_t(e)] = 1;
+                cnb.refine_prefill_admit_mask(0, tc, tot, proj, skip, /*borrowed=*/false, /*incremental=*/false);
+                const uint64_t dem_nb0 = tier_nb.stats().demotes;
+                (void) cnb.prepare_prefill_lot(0, {4, 5, 6, 7}, /*temporary_slots=*/0, /*protect_scan=*/true);
+                cnb.wait_misses();
+                (void) cnb.prepare_prefill_lot(0, {8, 9, 10, 11}, /*temporary_slots=*/0, /*protect_scan=*/true);
+                cnb.wait_misses();
+                (void) cnb.prepare_prefill_lot(0, {0, 1, 2, 3}, /*temporary_slots=*/0, /*protect_scan=*/false);
+                cnb.wait_misses();
+                check(cudaDeviceSynchronize());
+                require(tier_nb.stats().demotes == dem_nb0 && tier_nb.layer_resident(0) == 4 && tier_nb.room(1) == 4,
+                        "non-borrowed hot prefill under copy_back+scan_guard emits 0 demotes and preserves unseen layer 1");
+                cnb.set_miss_stream(nullptr);
+                check(cudaStreamDestroy(msnb));
+                check(cudaFreeHost(mem_nb));
+            }
+            // Non-borrowed refine_prefill_admit_mask removes phantom primary_rem for experts routed to VRAM
+            // so overflow cold experts can claim surplus free blocks without blocking behind VRAM targets.
+            {
+                char * mem_rf = nullptr;
+                check(cudaMallocHost(reinterpret_cast<void **>(&mem_rf), 6u * block));
+                HostExpertTier tier_rf(1, experts, std::vector<size_t>{block}, mem_rf, 6u * block,
+                                       [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); }, 2);
+                tier_rf.set_frequency_admission(true);
+                MixedExpertCache crf(1, experts, hidden, ff, 4, size_t(256) << 20, payload, nullptr);
+                cudaStream_t msrf; check(cudaStreamCreateWithFlags(&msrf, cudaStreamNonBlocking));
+                crf.set_host_tier(&tier_rf, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true, /*decode_exclusive=*/true);
+                crf.set_miss_stream(msrf);
+                std::vector<int> tc(experts, 0), tot(experts, 0);
+                for (int e = 0; e < 10; ++e) { tc[size_t(e)] = 1; tot[size_t(e)] = 2; }
+                const auto proj = crf.begin_prefill_window(0, tc, tot, 4, /*borrowed=*/false, /*incremental=*/false);
+                // Suppose planner routed {0,1,2,3,4,5} to non-cold VRAM lots/residents and only {6,7,8,9} to cold scan lots.
+                std::vector<uint8_t> skip(size_t(experts), 0);
+                for (int e = 0; e < 6; ++e) skip[size_t(e)] = 1;
+                crf.refine_prefill_admit_mask(0, tc, tot, proj, skip, /*borrowed=*/false, /*incremental=*/false);
+                (void) crf.prepare_prefill_lot(0, {6, 7, 8, 9}, /*temporary_slots=*/0, /*protect_scan=*/true);
+                crf.wait_misses();
+                check(cudaDeviceSynchronize());
+                for (int e = 6; e < 10; ++e)
+                    require(tier_rf.peek(0, e) >= 0, "refine_prefill_admit_mask eliminates phantom VRAM primaries so cold lot admits");
+                crf.set_miss_stream(nullptr);
+                check(cudaStreamDestroy(msrf));
+                check(cudaFreeHost(mem_rf));
+            }
+            // Wide top-K short prefill (`hot_stream_cap = 32 > kMaxHotStream`) streams through staging without
+            // falling back to ensure() or evicting warm HostTier residents.
+            {
+                const int wide_e = 40;
+                auto wpayload = [&](int, int e) { return payload(0, e % experts); };
+                char * mem_w = nullptr;
+                check(cudaMallocHost(reinterpret_cast<void **>(&mem_w), 4u * block));
+                HostExpertTier tier_w(1, wide_e, std::vector<size_t>{block}, mem_w, 4u * block,
+                                      [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e % experts)].data(), block); }, 2);
+                tier_w.set_frequency_admission(true);
+                tier_w.ensure(0, {0, 1, 2, 3}, [] {});
+                tier_w.unpin_all();
+                tier_w.complete(tier_w.mark() + 1);
+                for (int e = 0; e < 4; ++e) tier_w.credit(0, e, 5);
+                MixedExpertCache cw(1, wide_e, hidden, ff, 32, size_t(256) << 20, wpayload, nullptr);
+                cudaStream_t msw; check(cudaStreamCreateWithFlags(&msw, cudaStreamNonBlocking));
+                cw.set_host_tier(&tier_w, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true, /*decode_exclusive=*/true);
+                cw.set_miss_stream(msw);
+                std::vector<int> w32;
+                for (int e = 4; e < 36; ++e) w32.push_back(e);  // 32 uncached misses (> kMaxHotStream=24)
+                const uint64_t ev_w0 = tier_w.index_stats().evictions;
+                (void) cw.prepare_prefill_lot(0, w32, /*temporary_slots=*/0, /*protect_scan=*/false, /*hot_stream_cap=*/32);
+                cw.wait_misses();
+                check(cudaDeviceSynchronize());
+                require(tier_w.index_stats().evictions == ev_w0 && tier_w.peek(0, 0) >= 0 && tier_w.peek(0, 3) >= 0,
+                        "wide top-K short prefill (hot_stream_cap=32) streams without evicting warm HostTier residents");
+                cw.set_miss_stream(nullptr);
+                check(cudaStreamDestroy(msw));
+                check(cudaFreeHost(mem_w));
+            }
+            cache.set_miss_stream(nullptr);
+            check(cudaStreamDestroy(ms));
+        }
+        check(cudaFreeHost(mem2));
+    }
+    // Non-partial scan_guard mode (scan_bypass=true, decode_exclusive=false, copy_back=false):
+    // prefill hot lots stream without evicting warm non-VRAM HostTier residents and release any
+    // VRAM-duplicate HostTier blocks, while decode evictions emit zero D2H demotes.
+    if (scan_bypass && !decode_exclusive && !copy_back) {
+        char * mem3 = nullptr;
+        check(cudaMallocHost(reinterpret_cast<void **>(&mem3), 4u * block));
+        HostExpertTier tier3(1, experts, std::vector<size_t>{block}, mem3, 4u * block,
+                             [&](int, int e, char * dst) { std::memcpy(dst, packed[size_t(e)].data(), block); }, 2);
+        tier3.set_frequency_admission(true);
+        tier3.ensure(0, {0, 1, 2, 3}, [] {});
+        tier3.unpin_all();
+        tier3.complete(tier3.mark() + 1);
+        for (int e = 0; e < 4; ++e) tier3.credit(0, e, 4);
+        {
+            MixedExpertCache cache(1, experts, hidden, ff, 4, size_t(256) << 20, payload, nullptr);
+            cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+            cache.set_host_tier(&tier3, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true,
+                                /*decode_exclusive=*/false);
+            cache.set_miss_stream(ms);
+            require(cache.scan_bypass() && !cache.decode_exclusive(), "scan-guard inclusive decode flags");
+            // 1) Hot prefill lot with 4 uncached experts streams without evicting {0..3} from HostTier.
+            const uint64_t ev0 = tier3.index_stats().evictions;
+            (void) cache.prepare_prefill_lot(0, {4, 5, 6, 7}, 0, /*protect_scan=*/false);
+            cache.wait_misses();
+            check(cudaDeviceSynchronize());
+            require(tier3.index_stats().evictions == ev0 && tier3.peek(0, 0) >= 0 && tier3.peek(0, 3) >= 0,
+                    "scan_guard inclusive decode: hot prefill lot streams without evicting warm HostTier residents");
+            // 2) Hot prefill lot hitting HostTier residents {0, 1} releases their HostTier duplicates for next prefill
+            //    on discrete PCIe GPUs (host-coherent GPUs take the direct-copy path without HostTier release).
+            int dev = 0, coherent = 0; check(cudaGetDevice(&dev));
+            if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
+            const uint64_t rel0 = tier3.index_stats().released;
+            (void) cache.prepare_prefill_lot(0, {0, 1, 4, 5}, 0, /*protect_scan=*/false);
+            cache.wait_misses();
+            check(cudaDeviceSynchronize());
+            if (!coherent) {
+                require(tier3.index_stats().released >= rel0 + 2,
+                        "scan_guard inclusive decode: hot prefill lot releases VRAM-duplicate HostTier blocks");
+            }
+            // 3) Decode promotion/eviction (prefill_lot=false) emits zero D2H demotes, leaves released unchanged,
+            //    and restores evicted VRAM residents ({0, 1}) in HostTier so their sole cached copy is no longer
+            //    reclaimable as a released duplicate by a later low-frequency admission.
+            const uint64_t dem0 = tier3.stats().demotes;
+            const uint64_t rel_dec0 = tier3.index_stats().released;
+            (void) cache.prepare(0, {2, 3, 4, 5});  // {4,5} VRAM hits, {2,3} HostTier hits -> evicts {0,1} from VRAM
+            cache.wait_misses();
+            check(cudaDeviceSynchronize());
+            tier3.complete(tier3.mark() + 1);
+            require(tier3.stats().demotes == dem0 && tier3.index_stats().released == rel_dec0,
+                    "scan_guard inclusive decode: decode emits 0 D2H demotes and 0 HostTier releases");
+            // Now {0, 1} are evicted from VRAM and were warm (freq>=4); a 1-shot cold CPU-lane miss must NOT
+            // reclaim {0, 1} as stale released duplicates!
+            {
+                const uint64_t ev_before = tier3.index_stats().evictions;
+                HostExpertTier::CpuLaneFetch fc{};
+                cache.begin_cpu_lane_fetch(0, {11}, fc);
+                cache.finish_cpu_lane_fetch(fc);
+                cache.release_host_tier_pins();
+                require(tier3.index_stats().evictions == ev_before && tier3.peek(0, 0) >= 0 && tier3.peek(0, 1) >= 0,
+                        "scan_guard inclusive decode: VRAM eviction restores released HostTier copy to MRU");
+            }
+            cache.set_miss_stream(nullptr);
+            check(cudaStreamDestroy(ms));
+        }
+        check(cudaFreeHost(mem3));
+    }
     check(cudaFreeHost(mem));
 }
 
@@ -394,6 +687,39 @@ static void run_transient_scratch() {
                                     size_t(ff) * sizeof(uint16_t)) == 0,
                         "scratch: bit-exact projection for layer " + std::to_string(l) + " expert " + std::to_string(e));
             }
+        }
+        // Aborted staged wave regression (#265.3): stage group 0 on ext-pinned HostTier blocks, skip compute,
+        // wait + release group 0 before unpinning ext blocks, then immediately reuse group 0 for different experts.
+        {
+            std::vector<const char *> ext_ptrs;
+            std::vector<int> ext_blks;
+            cache.pin_host_tier_ram_hits_ext(0, {4, 5}, ext_ptrs, ext_blks);
+            require(ext_ptrs.size() == 2 && ext_ptrs[0] && ext_ptrs[1] && ext_blks.size() == 2,
+                    "scratch abort: pinned {4, 5} from HostTier");
+            (void) cache.stage_transient_scratch(0, {4, 5}, ext_ptrs, 0);
+            // Simulate fallback (!did_res_first): wait + release staged group 0 before dropping HostTier pins.
+            cache.wait_transient_scratch(0);
+            cache.release_transient_scratch(0);
+            cache.unpin_host_tier_ext(0, ext_blks);
+
+            // Immediately re-stage group 0 with {6, 7} and verify bit-exact GPU matvec output.
+            std::vector<const char *> next_ptrs;
+            std::vector<int> next_blks;
+            cache.pin_host_tier_ram_hits_ext(0, {6, 7}, next_ptrs, next_blks);
+            require(next_ptrs.size() == 2 && next_ptrs[0] && next_ptrs[1], "scratch abort: pinned {6, 7}");
+            const auto tb = cache.stage_transient_scratch(0, {6, 7}, next_ptrs, 0);
+            cache.wait_transient_scratch(0);
+            const int hslots[2] = {tb.slot_base, tb.slot_base + 1};
+            check(cudaMemcpyAsync(dids, hslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+            tb.gate.fmt->expert_matvec(tb.gate, dx, dy_scr, ff, dids, 1, 2, false, nullptr);
+            cache.release_transient_scratch(0);
+            cache.unpin_host_tier_ext(0, next_blks);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got2(size_t(2) * ff);
+            check(cudaMemcpy(got2.data(), dy_scr, size_t(2) * ff * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got2.data(), ref_y[0].data() + size_t(6) * ff, size_t(ff) * sizeof(uint16_t)) == 0 &&
+                    std::memcmp(got2.data() + ff, ref_y[0].data() + size_t(7) * ff, size_t(ff) * sizeof(uint16_t)) == 0,
+                    "scratch abort: group 0 reuse after aborted wave is bit-exact");
         }
         require(cache.stats().evictions == ev_before, "scratch: zero VRAM bank evictions across 8 ping-pong waves");
         cache.set_miss_stream(nullptr);

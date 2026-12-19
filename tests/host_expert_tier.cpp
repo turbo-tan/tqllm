@@ -1260,6 +1260,133 @@ static void cpu_lane_fetch_two_pass_protects_same_batch_hits() {
     tier.unpin_all();
 }
 
+static void surplus_free_and_released_reclamation() {
+    constexpr size_t kBlk = 4096;
+    // 2 layers sharing 8 elastic blocks across 2 chunks (4 blocks/chunk) -> fair share = 4 blocks/layer.
+    const std::vector<size_t> sizes{kBlk, kBlk};
+    std::vector<char> c0(4 * kBlk, 0), c1(4 * kBlk, 0);
+    HostExpertTier tier(2, 32, sizes, nullptr, 0,
+                        [](int l, int e, char * dst) { std::memset(dst, char(l * 40 + e + 1), kBlk); },
+                        2, 4 * kBlk, 2);
+    tier.set_frequency_admission(true);
+    std::vector<char> staging;
+    auto ensure_stg = [&](size_t n) -> char * {
+        staging.resize(n * kBlk);
+        return staging.data();
+    };
+    std::vector<const char *> ptrs;
+    auto run_lot = [&](HostExpertTier & t, int layer, const std::vector<int> & ids,
+                       const std::vector<uint8_t> & mask, int & bud) {
+        const bool staged = t.prepare_scan_lot(layer, ids, &mask, true, bud, ensure_stg, ptrs);
+        t.unpin_all();
+        t.complete(t.mark() + 1);
+        return staged;
+    };
+    int budget = 0;
+    tier.attach(0, c0.data());
+    tier.attach(1, c1.data());
+
+    // 1) Sparse layer 0 only needs 2 primary experts (leaving 2 of its 4 fair-share blocks unused).
+    std::vector<uint8_t> m0(32, HostExpertTier::kAdmitInactive);
+    m0[0] = HostExpertTier::kAdmitFree;
+    m0[1] = HostExpertTier::kAdmitFree;
+    require(!run_lot(tier, 0, {0, 1}, m0, budget) && tier.layer_resident(0) == 2 && tier.room(1) == 6,
+            "T24: sparse layer 0 uses 2 blocks, leaving 6 free blocks for layer 1");
+
+    // 2) Reversed-order multi-lot (coldest overflow arrives in Lot 0 BEFORE primaries in Lot 1, with duplicates):
+    //    Layer 1 has 4 primaries (0..3) and 4 overflows (4..7). With 6 free blocks and 4 outstanding primaries,
+    //    Lot 0 must admit ONLY 2 surplus overflows (4, 5) and stream (6, 7), reserving 4 blocks for Lot 1 primaries!
+    std::vector<uint8_t> m1(32, HostExpertTier::kAdmitInactive);
+    for (int e = 0; e < 4; ++e) m1[size_t(e)] = HostExpertTier::kAdmitFree;
+    for (int e = 4; e < 8; ++e) m1[size_t(e)] = HostExpertTier::kAdmitOverflow;
+    const uint64_t ev0 = tier.index_stats().evictions;
+    require(run_lot(tier, 1, {4, 4, 5, 6, 7}, m1, budget) && tier.layer_resident(1) == 2 && tier.room(1) == 4 &&
+                tier.peek(1, 4) >= 0 && tier.peek(1, 5) >= 0 && tier.peek(1, 6) < 0 && tier.peek(1, 7) < 0,
+            "T24: cold-first overflow Lot 0 only claims surplus above outstanding primaries");
+    require(!run_lot(tier, 1, {0, 1, 2, 3}, m1, budget) && tier.layer_resident(1) == 6 && tier.resident() == 8 &&
+                tier.room(1) == 0 && tier.index_stats().evictions == ev0,
+            "T24: later primary Lot 1 claims all 4 reserved blocks with zero starvation and zero evictions");
+
+    // 3) Overflow never steals released VRAM-duplicate blocks or evicts live residents, even with high freq and budget > 0;
+    //    primary kAdmitFree reclaims the released VRAM-duplicate block cleanly.
+    tier.release(0, 0);
+    tier.complete(tier.mark() + 1);
+    tier.credit(1, 7, 10);
+    std::vector<uint8_t> m1b(32, HostExpertTier::kAdmitInactive);
+    m1b[6] = HostExpertTier::kAdmitOverflow;
+    m1b[7] = HostExpertTier::kAdmitOverflow;
+    int ov_budget = 2;
+    require(run_lot(tier, 1, {6, 7}, m1b, ov_budget) && tier.peek(0, 0) >= 0 && tier.peek(1, 6) < 0 &&
+                tier.peek(1, 7) < 0 && ov_budget == 2 && tier.index_stats().evictions == ev0,
+            "T24: overflow never steals released VRAM-duplicate blocks or evicts live residents");
+    m1b[6] = HostExpertTier::kAdmitFree;
+    require(!run_lot(tier, 1, {6}, m1b, ov_budget) && tier.peek(0, 0) < 0 && tier.peek(1, 6) >= 0 &&
+                tier.layer_resident(1) == 7,
+            "T24: primary kAdmitFree reclaims safe released VRAM-duplicate block cleanly");
+
+    // 4) Full elastic detach/attach resets layer_seen_ / unseen_layers_, and detached prepare_scan_lot must NOT
+    //    mark layer 1 seen before attach(), so layer 0 again reserves fair share for unseen layer 1.
+    require(tier.detach(0) == c0.data() && tier.detach(1) == c1.data(), "T24: full elastic detach succeeds");
+    {
+        std::vector<uint8_t> m_pre(32, HostExpertTier::kAdmitInactive);
+        m_pre[0] = HostExpertTier::kAdmitFree;
+        require(run_lot(tier, 1, {0}, m_pre, budget), "T24: detached tier streams cleanly without marking layer seen");
+    }
+    tier.attach(0, c0.data());
+    tier.attach(1, c1.data());
+    std::vector<uint8_t> m0_after(32, HostExpertTier::kAdmitInactive);
+    for (int e = 0; e < 4; ++e) m0_after[size_t(e)] = HostExpertTier::kAdmitFree;
+    for (int e = 4; e < 7; ++e) m0_after[size_t(e)] = HostExpertTier::kAdmitOverflow;
+    require(run_lot(tier, 0, {4, 5, 6}, m0_after, budget) && tier.layer_resident(0) == 0 && tier.room(0) == 8,
+            "T24: after full detach/attach (and detached probe on layer 1), unseen layer 1 + own primaries block layer 0 overflow");
+    require(!run_lot(tier, 0, {0, 1, 2, 3}, m0_after, budget) && tier.layer_resident(0) == 4 && tier.room(1) == 4,
+            "T24: after full detach/attach, layer 0 fills exact fair share 4 leaving 4 free blocks for unseen layer 1");
+
+    // 4b) CPU-lane admission marks layer 0 seen so layer 1's primaries do not unnecessarily reserve blocks for layer 0.
+    require(tier.detach(0) == c0.data() && tier.detach(1) == c1.data(), "T24: second full detach succeeds");
+    tier.attach(0, c0.data());
+    tier.attach(1, c1.data());
+    {
+        HostExpertTier::CpuLaneFetch f_cpu{};
+        tier.begin_cpu_lane_fetch(0, {0, 1, 2, 3}, [] {}, f_cpu);
+        tier.finish_cpu_lane_fetch(f_cpu);
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        require(tier.layer_resident(0) == 4 && tier.room(1) == 4, "T24: CPU-lane fills layer 0's 4 blocks");
+        std::vector<uint8_t> m1_cpu(32, HostExpertTier::kAdmitInactive);
+        for (int e = 0; e < 4; ++e) m1_cpu[size_t(e)] = HostExpertTier::kAdmitFree;
+        require(!run_lot(tier, 1, {0, 1, 2, 3}, m1_cpu, budget) && tier.layer_resident(1) == 4 && tier.room(1) == 0,
+                "T24: CPU-lane admission marked layer 0 seen so layer 1 primaries admit into all 4 remaining free blocks");
+    }
+
+    // 5) 3-layer revisit regression: sparse layer 0 takes 2, dense layer 1 takes 6 (4 own + 2 surplus, leaving 4
+    //    reserved for unseen layer 2). Revisiting sparse layer 0 before layer 2 runs must NOT steal layer 2's 4 blocks!
+    {
+        const std::vector<size_t> s3{kBlk, kBlk, kBlk};
+        std::vector<char> mem3(12 * kBlk, 0);
+        HostExpertTier t3(3, 32, s3, mem3.data(), mem3.size(),
+                          [](int l, int e, char * dst) { std::memset(dst, char(l * 30 + e + 1), kBlk); }, 2);
+        t3.set_frequency_admission(true);
+        std::vector<uint8_t> ml0(32, HostExpertTier::kAdmitInactive);
+        ml0[0] = ml0[1] = HostExpertTier::kAdmitFree;
+        require(!run_lot(t3, 0, {0, 1}, ml0, budget) && t3.layer_resident(0) == 2 && t3.room(2) == 10,
+                "T24: 3-layer sparse L0 uses 2 blocks");
+        std::vector<uint8_t> ml1(32, HostExpertTier::kAdmitInactive);
+        for (int e = 0; e < 4; ++e) ml1[size_t(e)] = HostExpertTier::kAdmitFree;
+        ml1[4] = ml1[5] = HostExpertTier::kAdmitOverflow;
+        require(!run_lot(t3, 1, {0, 1, 2, 3, 4, 5}, ml1, budget) && t3.layer_resident(1) == 6 && t3.room(2) == 4,
+                "T24: 3-layer dense L1 claims 4 + 2 surplus, leaving 4 reserved for unseen L2");
+        // Revisit sparse L0 with 2 new primaries while L2 is still unseen -> must stream (0 blocks stolen from L2!).
+        ml0[2] = ml0[3] = HostExpertTier::kAdmitFree;
+        require(run_lot(t3, 0, {2, 3}, ml0, budget) && t3.layer_resident(0) == 2 && t3.room(2) == 4,
+                "T24: revisiting sparse L0 before unseen L2 never steals L2's 4 reserved blocks");
+        std::vector<uint8_t> ml2(32, HostExpertTier::kAdmitInactive);
+        for (int e = 0; e < 4; ++e) ml2[size_t(e)] = HostExpertTier::kAdmitFree;
+        require(!run_lot(t3, 2, {0, 1, 2, 3}, ml2, budget) && t3.layer_resident(2) == 4 && t3.room(2) == 0,
+                "T24: unseen L2 receives all 4 reserved blocks intact");
+    }
+}
+
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
@@ -1268,7 +1395,7 @@ int main() {
         streaming_cpu_lane_fetch(); fair_prefill_scan_lot_admission(); freq_gated_nonblocking_demote();
         exception_safety_and_abort_cleanup(); multiclass_freq_aging_and_find_pinned();
         unique_storage_read_tracking(); deficit_weighted_class_packing(); async_read_into_and_admit();
-        cpu_lane_fetch_two_pass_protects_same_batch_hits();
+        cpu_lane_fetch_two_pass_protects_same_batch_hits(); surplus_free_and_released_reclamation();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;
