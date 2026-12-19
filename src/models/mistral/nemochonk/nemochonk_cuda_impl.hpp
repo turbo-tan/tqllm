@@ -588,12 +588,12 @@ struct NemoChonkCuda final : Engine {
     int * pinned_dmap_gu = nullptr;    // [kNemoChonkCpuSmallMax * K * kDedupStride]
     int * pinned_dmap_dn = nullptr;    // [kNemoChonkCpuSmallMax * K * kDedupStride]
     static constexpr int kX3DedupRing = 4;
-    int * x3_dedup_groups_h = nullptr; // pinned [kX3DedupRing * E * kNemoChonkCpuSmallMax]
-    int * x3_dedup_groups_d = nullptr; // device [kX3DedupRing * E * kNemoChonkCpuSmallMax]
+    int * x3_dedup_groups_h = nullptr; // pinned [kX3DedupRing * E * kNemoChonkCpuSmallMax] (allocated iff any X3 experts)
     size_t x3_dedup_slice_ints = 0;
     std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, kX3DedupRing> x3_dedup_ev;
-    std::array<bool, kX3DedupRing> x3_dedup_pending{false, false, false, false};
-    int x3_dedup_seq = 0;
+    std::array<bool, kX3DedupRing> x3_dedup_pending{};
+    uint32_t x3_dedup_seq = 0;
+    std::vector<int> x3_dedup_counts, x3_dedup_cursor;
 
     // Quantized matmul & expert scratch
     __half * input_half = nullptr;
@@ -601,6 +601,7 @@ struct NemoChonkCuda final : Engine {
     __nv_bfloat16 * input_bf16 = nullptr;
     bool any_bf16_dense = false;
     bool need_perm_dequant = false;
+    bool any_i8_eligible_dense = false;
     __half * dequant_half = nullptr;
     size_t dequant_half_elems = 0;
     size_t dequant_half_max_elems = 0;
@@ -712,9 +713,18 @@ struct NemoChonkCuda final : Engine {
                                   bool need_mtp) const;
 
     // Forward helpers
+    static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {
+        return fmt && (type == GGML_MXFP4 || type == GGML_X3 || fmt->expert_kernel_id() >= 0);
+    }
+    int sw_nvme_wave_slots() const noexcept {
+        return (bank && host_tier_partial_ram && host_tier_enabled_in_bank && host_tier)
+                   ? (effective_sw_transient_slots() / 2)
+                   : 0;
+    }
     void require_usable() const;
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
     bool mat_wants_half(const Mat & m, int n) const;
+    bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
                  bool allow_i8 = true);
     void project_head_rows(const float * x_in, const __half * x_h, float * out, int n);

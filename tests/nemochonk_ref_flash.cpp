@@ -868,8 +868,8 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
     run_mixed_quant_variant(GGML_IQ2_XXS, "iq2xxs", /*test_2gpu=*/true);
     run_mixed_quant_variant(GGML_IQ3_XXS, "iq3xxs", /*test_2gpu=*/false);
 
-    // ---- Native HF EXL3 (MistralLarge5ForCausalLM) + v_hr_order + sidecar MXFP4 MTP GGUF ----
-    {
+    // ---- Native HF EXL3 (MistralLarge5ForCausalLM) + v_hr_order/beta_hr_order + sidecar MXFP4 MTP GGUF ----
+    auto run_nemochonk_exl3_ref_tests = [&]() {
         namespace fs = std::filesystem;
         Rng xrng;
         xrng.state = 0x13579BDF2468ACE0ull;
@@ -878,17 +878,18 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         fs::remove_all(exl3_dir);
         fs::create_directories(exl3_dir);
 
-        // 128-aligned tiny Flash-like EXL3 dimensions:
-        // pattern = "M-M*E" (5 Megatron entries -> 3 blocks: blk.0 GDP+Dense, blk.1 GDP, blk.2 DSA+MoE)
-        // gdp_dk = 128 (EXL3 128-block row reorder), gdp_dv = 64 (non-128 -> triggers v_hr_order = true + 128x64 kernel!).
+        // 128-aligned Flash-like EXL3 dimensions:
+        // pattern = "M-M*E" (3 blocks: blk.0 GDP+Dense, blk.1 GDP, blk.2 DSA+MoE)
+        // gdp_dk = 128 (EXL3 128-block row reorder), gdp_dv = 64 (non-128 -> v_hr_order = true + 128x64 kernel).
+        // Fd = 768 ensures quant_fuse_max_rows = 768 >= 768 so DSA QKV (split_3_f32) fuses AND ffn_down (256x768)
+        // exercises 2x 128-row FP16 slabs via X3Format::dequant_rows_h.
         constexpr int D = 256, V = 128, S = 3;
         constexpr int nh = 4, hd = 128, ih = 2, id = 64, topk = 8;
         constexpr int gh = 2, gdk = 128, gdv = 64, gr = 3, ck = 4;
-        constexpr int Fd = 256, L = 128, Fe = 256, E = 8, K = 2;
+        constexpr int Fd = 768, L = 128, Fe = 256, E = 8, K = 2;
 
-        // Write MistralLarge5ForCausalLM config.json (flat HF keys, no n_layers, no mtp).
-        {
-            std::ofstream out(exl3_dir / "config.json");
+        auto write_exl3_config = [](const fs::path & dst, const char * pattern, int fd, int l_dim, int fe, int n_e, int n_h) {
+            std::ofstream out(dst / "config.json");
             CHECK(out.good());
             out << "{\n"
                 << "  \"architectures\": [\"MistralLarge5ForCausalLM\"],\n"
@@ -896,10 +897,10 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 << "  \"vocab_size\": " << V << ",\n"
                 << "  \"rms_norm_eps\": 1e-05,\n"
                 << "  \"max_position_embeddings\": 256,\n"
-                << "  \"hybrid_layer_pattern\": \"M-M*E\",\n"
-                << "  \"intermediate_size\": " << Fd << ",\n"
+                << "  \"hybrid_layer_pattern\": \"" << pattern << "\",\n"
+                << "  \"intermediate_size\": " << fd << ",\n"
                 << "  \"activation_tanh_clamp_scale\": 16.0,\n"
-                << "  \"num_attention_heads\": " << nh << ",\n"
+                << "  \"num_attention_heads\": " << n_h << ",\n"
                 << "  \"num_key_value_heads\": 1,\n"
                 << "  \"head_dim\": " << hd << ",\n"
                 << "  \"index_topk\": " << topk << ",\n"
@@ -913,10 +914,10 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 << "  \"linear_conv_kernel_dim\": " << ck << ",\n"
                 << "  \"linear_num_householder\": " << gr << ",\n"
                 << "  \"linear_decay_lower_bound\": -20.0,\n"
-                << "  \"n_routed_experts\": " << E << ",\n"
+                << "  \"n_routed_experts\": " << n_e << ",\n"
                 << "  \"num_experts_per_tok\": " << K << ",\n"
-                << "  \"moe_intermediate_size\": " << Fe << ",\n"
-                << "  \"moe_latent_size\": " << L << ",\n"
+                << "  \"moe_intermediate_size\": " << fe << ",\n"
+                << "  \"moe_latent_size\": " << l_dim << ",\n"
                 << "  \"n_shared_experts\": 1,\n"
                 << "  \"routed_scaling_factor\": 3.16,\n"
                 << "  \"router_bias_space\": \"logit\",\n"
@@ -924,37 +925,32 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 << "  \"wide_residual_max_forget\": 0.1\n"
                 << "}\n";
             CHECK(out.good());
-        }
+        };
+        write_exl3_config(exl3_dir, "M-M*E", Fd, L, Fe, E, nh);
 
         SafeWriter sw;
-        auto to_f16_bytes = [](const std::vector<float> & v) {
-            std::vector<char> out(v.size() * 2u);
-            for (size_t i = 0; i < v.size(); ++i) {
-                const uint16_t h = f32_to_f16_bits(v[i]);
-                std::memcpy(out.data() + 2u * i, &h, 2u);
-            }
-            return out;
-        };
-        auto add_bf16 = [&](const std::string & name, std::vector<uint64_t> shape, float scale = 0.2f, float bias = 0.0f) {
+        auto add_bf16 = [&](SafeWriter & w, const std::string & name, std::vector<uint64_t> shape,
+                            float scale = 0.2f, float bias = 0.0f) {
             uint64_t ne = 1;
             for (uint64_t d : shape) ne *= d;
             auto v = xrng.vec(size_t(ne), scale);
             for (float & x : v) x += bias;
-            sw.add(name, "BF16", std::move(shape), to_bf16_bytes(v));
+            w.add(name, "BF16", std::move(shape), to_bf16_bytes(v));
         };
-        auto add_f16 = [&](const std::string & name, std::vector<uint64_t> shape, float scale = 0.15f) {
+        auto add_f16 = [&](SafeWriter & w, const std::string & name, std::vector<uint64_t> shape, float scale = 0.15f) {
             uint64_t ne = 1;
             for (uint64_t d : shape) ne *= d;
-            sw.add(name, "F16", std::move(shape), to_f16_bytes(xrng.vec(size_t(ne), scale)));
+            w.add(name, "F16", std::move(shape), to_f16_bytes(xrng.vec(size_t(ne), scale)));
         };
-        auto add_f32 = [&](const std::string & name, std::vector<uint64_t> shape, float scale = 0.1f, float bias = 0.0f) {
+        auto add_f32 = [&](SafeWriter & w, const std::string & name, std::vector<uint64_t> shape,
+                           float scale = 0.1f, float bias = 0.0f) {
             uint64_t ne = 1;
             for (uint64_t d : shape) ne *= d;
             auto v = xrng.vec(size_t(ne), scale);
             for (float & x : v) x += bias;
-            sw.add(name, "F32", std::move(shape), to_f32_bytes(v));
+            w.add(name, "F32", std::move(shape), to_f32_bytes(v));
         };
-        auto add_x3 = [&](const std::string & mod, int rows, int cols, int kh, float sc_mag = 0.06f) {
+        auto add_x3 = [&](SafeWriter & w, const std::string & mod, int rows, int cols, int kh, float sc_mag = 0.06f) {
             CHECK((rows % 128) == 0 && (cols % 128) == 0);
             const uint64_t words = uint64_t(8 * kh);
             const size_t n_u16 = size_t(cols / 16) * size_t(rows / 16) * size_t(words);
@@ -966,124 +962,132 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             std::vector<float> su(static_cast<size_t>(cols)), sv(static_cast<size_t>(rows));
             for (float & x : su) x = sc_mag + std::fabs(xrng.uniform(sc_mag * 0.5f));
             for (float & x : sv) x = sc_mag + std::fabs(xrng.uniform(sc_mag * 0.5f));
-            sw.add(mod + ".trellis", "I16", {uint64_t(cols / 16), uint64_t(rows / 16), words}, std::move(tr));
-            sw.add(mod + ".suh", "F16", {uint64_t(cols)}, to_f16_bytes(su));
-            sw.add(mod + ".svh", "F16", {uint64_t(rows)}, to_f16_bytes(sv));
-            sw.add(mod + ".mul1", "I32", {}, std::vector<char>{'\x2d', '\xd1', '\xdc', '\x83'});
+            w.add(mod + ".trellis", "I16", {uint64_t(cols / 16), uint64_t(rows / 16), words}, std::move(tr));
+            w.add(mod + ".suh", "F16", {uint64_t(cols)}, to_f16_bytes(su));
+            w.add(mod + ".svh", "F16", {uint64_t(rows)}, to_f16_bytes(sv));
+            w.add(mod + ".mul1", "I32", {}, std::vector<char>{'\x2d', '\xd1', '\xdc', '\x83'});
         };
-        auto add_hc_hf = [&](const std::string & p) {
-            add_f32(p + ".reader.read_logit", {uint64_t(S)}, 0.1f, 0.0f);
-            add_f32(p + ".writer.write_logit", {uint64_t(S)}, 0.1f, 0.0f);
-            add_f32(p + ".writer.discount.retention_logit", {uint64_t(S)}, 0.1f, 2.0f);
+        auto add_hc_hf = [&](SafeWriter & w, const std::string & p) {
+            add_f32(w, p + ".reader.read_logit", {uint64_t(S)}, 0.1f, 0.0f);
+            add_f32(w, p + ".writer.write_logit", {uint64_t(S)}, 0.1f, 0.0f);
+            add_f32(w, p + ".writer.discount.retention_logit", {uint64_t(S)}, 0.1f, 2.0f);
         };
-
-        add_bf16("tok_embeddings.weight", {uint64_t(V), uint64_t(D)}, 0.25f);
-        add_bf16("norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
-        add_x3("output", V, D, /*kh=*/12, 0.08f);  // 6.0 bpw LM head
-        add_f32("wide_residual_readout.read_logit", {uint64_t(S)}, 0.1f, 0.0f);
-
-        // Megatron 0: GDP ('M') -> blk.0 mixer
-        // Megatron 1: Dense FFN ('-') -> blk.0 FFN
-        // Megatron 2: GDP ('M') -> blk.1 mixer
-        // Megatron 3: DSA ('*') -> blk.2 mixer
-        // Megatron 4: MoE ('E') -> blk.2 MoE (mounted on Megatron 3 in parse_nemochonk_hybrid_pattern!)
-        for (int ml : {0, 2}) {
+        auto add_gdp_hf = [&](SafeWriter & w, int ml) {
             const std::string sm = "layers." + std::to_string(ml) + ".";
-            add_bf16(sm + "attention_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
-            add_hc_hf(sm + "attention_connection");
-            add_x3(sm + "attention.wq", gh * gdk, D, /*kh=*/10);
-            add_x3(sm + "attention.wk", gh * gr * gdk, D, /*kh=*/10);
-            add_x3(sm + "attention.wv", gh * gr * gdv, D, /*kh=*/10);
-            add_x3(sm + "attention.wo_gate", gh * gdv, D, /*kh=*/10);
-            add_x3(sm + "attention.wo", D, gh * gdv, /*kh=*/10);
-            add_f16(sm + "attention.w_decay.weight", {uint64_t(gh), uint64_t(D)});
-            add_f16(sm + "attention.w_beta.weight", {uint64_t(gh * gr), uint64_t(D)});
-            add_f32(sm + "attention.decay.A_log", {uint64_t(gh)}, 0.2f, 0.3f);
-            add_f32(sm + "attention.decay.dt_bias", {uint64_t(gh)}, 0.3f, 0.5f);
-            add_bf16(sm + "attention.o_norm.weight", {uint64_t(gh * gdv)}, 0.05f, 1.0f);
-            add_f32(sm + "attention.q_conv1d.weight", {uint64_t(gh * gdk), uint64_t(ck)}, 0.2f);
-            add_f32(sm + "attention.k_conv1d.weight", {uint64_t(gh * gr * gdk), uint64_t(ck)}, 0.2f);
-            add_f32(sm + "attention.v_conv1d.weight", {uint64_t(gh * gr * gdv), uint64_t(ck)}, 0.2f);
-        }
+            add_bf16(w, sm + "attention_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
+            add_hc_hf(w, sm + "attention_connection");
+            add_x3(w, sm + "attention.wq", gh * gdk, D, /*kh=*/10);
+            add_x3(w, sm + "attention.wk", gh * gr * gdk, D, /*kh=*/10);
+            add_x3(w, sm + "attention.wv", gh * gr * gdv, D, /*kh=*/10);
+            add_x3(w, sm + "attention.wo_gate", gh * gdv, D, /*kh=*/10);
+            add_x3(w, sm + "attention.wo", D, gh * gdv, /*kh=*/10);
+            add_f16(w, sm + "attention.w_decay.weight", {uint64_t(gh), uint64_t(D)});
+            add_f16(w, sm + "attention.w_beta.weight", {uint64_t(gh * gr), uint64_t(D)});
+            add_f32(w, sm + "attention.decay.A_log", {uint64_t(gh)}, 0.2f, 0.3f);
+            add_f32(w, sm + "attention.decay.dt_bias", {uint64_t(gh)}, 0.3f, 0.5f);
+            add_bf16(w, sm + "attention.o_norm.weight", {uint64_t(gh * gdv)}, 0.05f, 1.0f);
+            add_f32(w, sm + "attention.q_conv1d.weight", {uint64_t(gh * gdk), uint64_t(ck)}, 0.2f);
+            add_f32(w, sm + "attention.k_conv1d.weight", {uint64_t(gh * gr * gdk), uint64_t(ck)}, 0.2f);
+            add_f32(w, sm + "attention.v_conv1d.weight", {uint64_t(gh * gr * gdv), uint64_t(ck)}, 0.2f);
+        };
+        auto add_dsa_moe_hf = [&](SafeWriter & w, int ml, int n_h, int l_dim, int fe, int n_e) {
+            const std::string sm = "layers." + std::to_string(ml) + ".";
+            add_bf16(w, sm + "attention_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
+            add_hc_hf(w, sm + "attention_connection");
+            add_x3(w, sm + "attention.wq", n_h * hd, D, /*kh=*/10);
+            add_x3(w, sm + "attention.wk", hd, D, /*kh=*/10);
+            add_x3(w, sm + "attention.wv", hd, D, /*kh=*/10);
+            add_x3(w, sm + "attention.wo", D, n_h * hd, /*kh=*/10);
+            add_bf16(w, sm + "attention.indexer.q_input_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
+            add_bf16(w, sm + "attention.indexer.q_input_norm.bias", {uint64_t(D)}, 0.05f);
+            add_bf16(w, sm + "attention.indexer.k_norm.weight", {uint64_t(id)}, 0.05f, 1.0f);
+            add_bf16(w, sm + "attention.indexer.k_norm.bias", {uint64_t(id)}, 0.05f);
+            add_x3(w, sm + "attention.indexer.wq_b", ih * id, D, /*kh=*/12);
+            add_f16(w, sm + "attention.indexer.wk.weight", {uint64_t(id), uint64_t(D)});
+            add_f16(w, sm + "attention.indexer.weights_proj.weight", {uint64_t(ih), uint64_t(D)});
+
+            add_bf16(w, sm + "ffn_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
+            add_hc_hf(w, sm + "ffn_connection");
+            add_f32(w, sm + "shortcut_moe_reader.read_logit", {uint64_t(S)}, 0.1f, 0.0f);
+            add_bf16(w, sm + "shortcut_moe_pre_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
+            add_f16(w, sm + "gate.weight", {uint64_t(n_e), uint64_t(D)});
+            add_f32(w, sm + "router_biases", {uint64_t(n_e)}, 0.5f);
+            add_x3(w, sm + "routed_expert_down_proj", l_dim, D, /*kh=*/10);
+            add_x3(w, sm + "routed_expert_up_proj", D, l_dim, /*kh=*/10);
+            add_bf16(w, sm + "routed_expert_norm.weight", {uint64_t(l_dim)}, 0.05f, 1.0f);
+            add_x3(w, sm + "shared_experts.w1", fe, D, /*kh=*/10);
+            add_x3(w, sm + "shared_experts.w2", D, fe, /*kh=*/10);
+            for (int e = 0; e < n_e; ++e) {
+                const std::string ep = sm + "experts." + std::to_string(e) + ".";
+                add_x3(w, ep + "w1", fe, l_dim, /*kh=*/6, 0.07f);
+                add_x3(w, ep + "w2", l_dim, fe, /*kh=*/6, 0.07f);
+            }
+        };
+
+        add_bf16(sw, "tok_embeddings.weight", {uint64_t(V), uint64_t(D)}, 0.25f);
+        add_bf16(sw, "norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
+        add_x3(sw, "output", V, D, /*kh=*/12, 0.08f);  // 6.0 bpw LM head
+        add_f32(sw, "wide_residual_readout.read_logit", {uint64_t(S)}, 0.1f, 0.0f);
+        for (int ml : {0, 2}) add_gdp_hf(sw, ml);
         {
             const std::string sf = "layers.1.";
-            add_bf16(sf + "ffn_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
-            add_hc_hf(sf + "ffn_connection");
-            add_x3(sf + "ffn.ffn.w1", Fd, D, /*kh=*/10);
-            add_x3(sf + "ffn.ffn.w2", D, Fd, /*kh=*/10);
+            add_bf16(sw, sf + "ffn_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
+            add_hc_hf(sw, sf + "ffn_connection");
+            add_x3(sw, sf + "ffn.ffn.w1", Fd, D, /*kh=*/10);
+            add_x3(sw, sf + "ffn.ffn.w2", D, Fd, /*kh=*/10);
         }
-        {
-            const std::string sm = "layers.3.";
-            add_bf16(sm + "attention_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
-            add_hc_hf(sm + "attention_connection");
-            add_x3(sm + "attention.wq", nh * hd, D, /*kh=*/10);
-            add_x3(sm + "attention.wk", hd, D, /*kh=*/10);
-            add_x3(sm + "attention.wv", hd, D, /*kh=*/10);
-            add_x3(sm + "attention.wo", D, nh * hd, /*kh=*/10);
-            add_bf16(sm + "attention.indexer.q_input_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
-            add_bf16(sm + "attention.indexer.q_input_norm.bias", {uint64_t(D)}, 0.05f);
-            add_bf16(sm + "attention.indexer.k_norm.weight", {uint64_t(id)}, 0.05f, 1.0f);
-            add_bf16(sm + "attention.indexer.k_norm.bias", {uint64_t(id)}, 0.05f);
-            add_x3(sm + "attention.indexer.wq_b", ih * id, D, /*kh=*/12);
-            add_f16(sm + "attention.indexer.wk.weight", {uint64_t(id), uint64_t(D)});
-            add_f16(sm + "attention.indexer.weights_proj.weight", {uint64_t(ih), uint64_t(D)});
-
-            add_bf16(sm + "ffn_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
-            add_hc_hf(sm + "ffn_connection");
-            add_f32(sm + "shortcut_moe_reader.read_logit", {uint64_t(S)}, 0.1f, 0.0f);
-            add_bf16(sm + "shortcut_moe_pre_norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
-            add_f16(sm + "gate.weight", {uint64_t(E), uint64_t(D)});
-            add_f32(sm + "router_biases", {uint64_t(E)}, 0.5f);
-            add_x3(sm + "routed_expert_down_proj", L, D, /*kh=*/10);
-            add_x3(sm + "routed_expert_up_proj", D, L, /*kh=*/10);
-            add_bf16(sm + "routed_expert_norm.weight", {uint64_t(L)}, 0.05f, 1.0f);
-            add_x3(sm + "shared_experts.w1", Fe, D, /*kh=*/10);
-            add_x3(sm + "shared_experts.w2", D, Fe, /*kh=*/10);
-            for (int e = 0; e < E; ++e) {
-                const std::string ep = sm + "experts." + std::to_string(e) + ".";
-                add_x3(ep + "w1", Fe, L, /*kh=*/6, 0.07f);
-                add_x3(ep + "w2", L, Fe, /*kh=*/6, 0.07f);
-            }
-        }
+        add_dsa_moe_hf(sw, 3, nh, L, Fe, E);
         sw.write(exl3_dir / "model.safetensors");
+
+        // Incomplete tokenizer pair (tokenizer.json without tokenizer_config.json) must not break token-ID loading.
+        {
+            std::ofstream dummy_tok(exl3_dir / "tokenizer.json");
+            dummy_tok << "{}\n";
+            dummy_tok.close();
+            GgufFile g_notok = gguf_open(exl3_dir.string());
+            CHECK(!g_notok.has("tokenizer.ggml.tokens"));
+            fs::remove(exl3_dir / "tokenizer.json");
+        }
 
         // 1) Auto-discovery: 0 sidecars -> empty string.
         CHECK(nemochonk_discover_mtp_sidecar(exl3_dir.string()).empty());
 
-        // Write sibling MXFP4 MTP sidecar GGUF (blk.3.*, BF16 dense + MXFP4 routed experts, no ffn_pre_exp_norm).
-        auto write_mtp_sidecar = [&](const fs::path & path, int hidden_dim) {
+        // Write sibling MXFP4 MTP sidecar GGUF (configurable block index, dims, optional missing norm / MXFP4 dense).
+        auto write_mtp_sidecar = [&](const fs::path & path, int blk_idx, int hidden_dim, int n_h,
+                                     int l_dim, int fe, int n_e,
+                                     bool omit_final_norm = false, bool mxfp4_latent_down = false) {
             GgufWriter mg;
             mg.kv_str("general.architecture", "nemochonk");
-            mg.kv_u32("nemochonk.block_count", 4);
+            mg.kv_u32("nemochonk.block_count", uint32_t(blk_idx + 1));
             mg.kv_u32("nemochonk.nextn_predict_layers", 1);
             mg.kv_u32("nemochonk.embedding_length", uint32_t(hidden_dim));
             mg.kv_u32("nemochonk.vocab_size", uint32_t(V));
-            mg.kv_u32("nemochonk.attention.head_count", uint32_t(nh));
+            mg.kv_u32("nemochonk.attention.head_count", uint32_t(n_h));
             mg.kv_u32("nemochonk.attention.key_length", uint32_t(hd));
             mg.kv_u32("nemochonk.attention.value_length", uint32_t(hd));
             mg.kv_u32("nemochonk.attention.indexer.head_count", uint32_t(ih));
             mg.kv_u32("nemochonk.attention.indexer.key_length", uint32_t(id));
             mg.kv_u32("nemochonk.attention.indexer.top_k", uint32_t(topk));
-            mg.kv_u32("nemochonk.expert_count", uint32_t(E));
+            mg.kv_u32("nemochonk.expert_count", uint32_t(n_e));
             mg.kv_u32("nemochonk.expert_used_count", uint32_t(K));
             mg.kv_u32("nemochonk.expert_shared_count", 1);
-            mg.kv_u32("nemochonk.moe_latent_size", uint32_t(L));
+            mg.kv_u32("nemochonk.moe_latent_size", uint32_t(l_dim));
             auto m_bf16 = [&](const std::string & name, int rows, int cols, float sc = 0.15f, float bias = 0.0f) {
                 auto v = xrng.vec(size_t(rows) * size_t(cols), sc);
                 for (float & x : v) x += bias;
                 if (cols == 1) mg.add_tensor(name, GGML_BF16, {uint64_t(rows)}, to_bf16_bytes(v));
                 else mg.add_tensor(name, GGML_BF16, {uint64_t(cols), uint64_t(rows)}, to_bf16_bytes(v));
             };
-            const std::string p = "blk.3.";
+            const std::string p = "blk." + std::to_string(blk_idx) + ".";
             m_bf16(p + "nextn.enorm.weight", hidden_dim, 1, 0.05f, 1.0f);
             m_bf16(p + "nextn.hnorm.weight", hidden_dim, 1, 0.05f, 1.0f);
             m_bf16(p + "nextn.eh_proj.weight", hidden_dim, 2 * hidden_dim, 0.1f);
-            m_bf16(p + "nextn.shared_head_norm.weight", hidden_dim, 1, 0.05f, 1.0f);
+            if (!omit_final_norm) m_bf16(p + "nextn.shared_head_norm.weight", hidden_dim, 1, 0.05f, 1.0f);
             m_bf16(p + "attn_norm.weight", hidden_dim, 1, 0.05f, 1.0f);
-            m_bf16(p + "attn_q.weight", nh * hd, hidden_dim);
+            m_bf16(p + "attn_q.weight", n_h * hd, hidden_dim);
             m_bf16(p + "attn_k.weight", hd, hidden_dim);
             m_bf16(p + "attn_v.weight", hd, hidden_dim);
-            m_bf16(p + "attn_output.weight", hidden_dim, nh * hd);
+            m_bf16(p + "attn_output.weight", hidden_dim, n_h * hd);
             m_bf16(p + "indexer.q_norm.weight", hidden_dim, 1, 0.05f, 1.0f);
             m_bf16(p + "indexer.q_norm.bias", hidden_dim, 1, 0.05f);
             m_bf16(p + "indexer.k_norm.weight", id, 1, 0.05f, 1.0f);
@@ -1092,32 +1096,37 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             m_bf16(p + "indexer.attn_k.weight", id, hidden_dim);
             m_bf16(p + "indexer.proj.weight", ih, hidden_dim);
             m_bf16(p + "ffn_norm.weight", hidden_dim, 1, 0.05f, 1.0f);
-            m_bf16(p + "ffn_gate_inp.weight", E, hidden_dim);
-            mg.add_tensor(p + "exp_probs_b.bias", GGML_F32, {uint64_t(E)}, to_f32_bytes(xrng.vec(E, 0.4f)));
-            m_bf16(p + "ffn_latent_down.weight", L, hidden_dim);
-            m_bf16(p + "ffn_latent_up.weight", hidden_dim, L);
-            m_bf16(p + "ffn_routed_norm.weight", L, 1, 0.05f, 1.0f);
-            m_bf16(p + "ffn_up_shexp.weight", Fe, hidden_dim);
-            m_bf16(p + "ffn_down_shexp.weight", hidden_dim, Fe);
+            m_bf16(p + "ffn_gate_inp.weight", n_e, hidden_dim);
+            mg.add_tensor(p + "exp_probs_b.bias", GGML_F32, {uint64_t(n_e)}, to_f32_bytes(xrng.vec(n_e, 0.4f)));
+            if (mxfp4_latent_down) {
+                const auto q = quantize_mxfp4_both(xrng.vec(size_t(l_dim) * size_t(hidden_dim), 0.15f), l_dim, hidden_dim);
+                mg.add_tensor(p + "ffn_latent_down.weight", GGML_MXFP4, {uint64_t(hidden_dim), uint64_t(l_dim)}, q.ggml_bytes);
+            } else {
+                m_bf16(p + "ffn_latent_down.weight", l_dim, hidden_dim);
+            }
+            m_bf16(p + "ffn_latent_up.weight", hidden_dim, l_dim);
+            m_bf16(p + "ffn_routed_norm.weight", l_dim, 1, 0.05f, 1.0f);
+            m_bf16(p + "ffn_up_shexp.weight", fe, hidden_dim);
+            m_bf16(p + "ffn_down_shexp.weight", hidden_dim, fe);
             std::vector<char> up_all, dn_all;
-            for (int e = 0; e < E; ++e) {
-                const auto q1 = quantize_mxfp4_both(xrng.vec(size_t(Fe) * size_t(L), 0.15f), Fe, L);
-                const auto q2 = quantize_mxfp4_both(xrng.vec(size_t(L) * size_t(Fe), 0.15f), L, Fe);
+            for (int e = 0; e < n_e; ++e) {
+                const auto q1 = quantize_mxfp4_both(xrng.vec(size_t(fe) * size_t(l_dim), 0.15f), fe, l_dim);
+                const auto q2 = quantize_mxfp4_both(xrng.vec(size_t(l_dim) * size_t(fe), 0.15f), l_dim, fe);
                 up_all.insert(up_all.end(), q1.ggml_bytes.begin(), q1.ggml_bytes.end());
                 dn_all.insert(dn_all.end(), q2.ggml_bytes.begin(), q2.ggml_bytes.end());
             }
-            mg.add_tensor(p + "ffn_up_exps.weight", GGML_MXFP4, {uint64_t(L), uint64_t(Fe), uint64_t(E)}, up_all);
-            mg.add_tensor(p + "ffn_down_exps.weight", GGML_MXFP4, {uint64_t(Fe), uint64_t(L), uint64_t(E)}, dn_all);
+            mg.add_tensor(p + "ffn_up_exps.weight", GGML_MXFP4, {uint64_t(l_dim), uint64_t(fe), uint64_t(n_e)}, up_all);
+            mg.add_tensor(p + "ffn_down_exps.weight", GGML_MXFP4, {uint64_t(fe), uint64_t(l_dim), uint64_t(n_e)}, dn_all);
             mg.write(path);
         };
 
         const fs::path mtp_sidecar = exl3_dir / "NemoChonk-Test-MTP.gguf";
-        write_mtp_sidecar(mtp_sidecar, D);
+        write_mtp_sidecar(mtp_sidecar, 3, D, nh, L, Fe, E);
         CHECK(nemochonk_discover_mtp_sidecar(exl3_dir.string()) == mtp_sidecar.string());
 
         // Ambiguous >1 sidecar must throw cleanly.
         const fs::path dup_sidecar = exl3_dir / "mtp.gguf";
-        write_mtp_sidecar(dup_sidecar, D);
+        write_mtp_sidecar(dup_sidecar, 3, D, nh, L, Fe, E);
         {
             bool threw = false;
             try { (void)nemochonk_discover_mtp_sidecar(exl3_dir.string()); } catch (const std::runtime_error &) { threw = true; }
@@ -1125,7 +1134,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         }
         fs::remove(dup_sidecar);
 
-        // Open HF EXL3 folder, verify metadata + read_slice_body + incompatible sidecar rejection + valid overlay.
+        // Open HF EXL3 folder, verify metadata + read_slice_body + error guards + valid overlay.
         GgufFile gx = gguf_open(exl3_dir.string());
         const NemoChonkConfig cfg_base = nemochonk_parse_config(gx);
         nemochonk_validate_schema(gx, cfg_base);
@@ -1134,7 +1143,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         CHECK(bool(gx.tensors.at("blk.2.ffn_down_exps.weight").read_slice_body));
 
         const fs::path bad_mtp = dir / "nemochonk_bad_mtp.gguf";
-        write_mtp_sidecar(bad_mtp, D + 64);
+        write_mtp_sidecar(bad_mtp, 3, D + 64, nh, L, Fe, E);
         {
             GgufFile gx_bad = gx;
             bool threw = false;
@@ -1147,17 +1156,81 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         nemochonk_validate_schema(gx, cfg_x);
         CHECK(cfg_x.has_mtp && cfg_x.mtp_blk_layout && cfg_x.n_layer == 3 && cfg_x.gdp_v_hr_order);
 
-        // CPU reference forward on EXL3 HF folder (tests x3_dequant_f32 + v_hr_order!).
+        // Exception safety on failed override: original embedded MTP must remain intact!
+        const fs::path incomplete_mtp = dir / "nemochonk_incomplete_mtp.gguf";
+        write_mtp_sidecar(incomplete_mtp, 3, D, nh, L, Fe, E, /*omit_final_norm=*/true);
+        {
+            GgufFile gx_safe = gx;
+            const size_t n_tensors_before = gx_safe.tensors.size();
+            const double blk_cnt_before = gx_safe.num("nemochonk.block_count");
+            bool threw = false;
+            try { nemochonk_overlay_mtp_gguf(gx_safe, incomplete_mtp.string()); } catch (const std::runtime_error &) { threw = true; }
+            CHECK(threw);
+            CHECK(gx_safe.tensors.size() == n_tensors_before && gx_safe.num("nemochonk.block_count") == blk_cnt_before);
+            nemochonk_validate_schema(gx_safe, nemochonk_parse_config(gx_safe));
+        }
+
+        // Physical GGUF X3 expert tensor (without make_slice) must be rejected at schema validation.
+        {
+            GgufFile gx_phys = gx;
+            gx_phys.tensors.at("blk.3.ffn_up_exps.weight").type = GGML_X3;
+            gx_phys.tensors.at("blk.3.ffn_up_exps.weight").make_slice = nullptr;
+            bool threw = false;
+            try { nemochonk_validate_schema(gx_phys, cfg_x); } catch (const std::runtime_error &) { threw = true; }
+            CHECK(threw);
+        }
+
+        // Maya dialect must reject v_hr_order / beta_hr_order flags.
+        {
+            GgufFile g_maya;
+            g_maya.kv["general.architecture"].str = "nemochonk";
+            g_maya.kv["nemochonk.block_count"].num = 1.0;
+            g_maya.kv["nemochonk.ssm.v_hr_order"].num = 1.0;
+            g_maya.tensors["layers.0.attention_norm.weight"] = {};
+            bool threw = false;
+            try { (void)nemochonk_parse_config(g_maya); } catch (const std::runtime_error &) { threw = true; }
+            CHECK(threw);
+        }
+
+        // Valid override of an already-embedded MTP head (also builds mixed MXFP4-dense + EXL3 fixture for P1 #1).
+        const fs::path mtp_mix_mxfp4 = dir / "nemochonk_mix_mxfp4_mtp.gguf";
+        write_mtp_sidecar(mtp_mix_mxfp4, 3, D, nh, L, Fe, E, /*omit_final_norm=*/false, /*mxfp4_latent_down=*/true);
+        GgufFile gx_mix = gx;
+        nemochonk_overlay_mtp_gguf(gx_mix, mtp_mix_mxfp4.string());
+        const NemoChonkConfig cfg_mix = nemochonk_parse_config(gx_mix);
+        nemochonk_validate_schema(gx_mix, cfg_mix);
+        CHECK(gx_mix.tensors.at("blk.3.ffn_latent_down.weight").type == GGML_MXFP4);
+
+        // CPU reference forward on EXL3 HF folder (tests x3_dequant_records_f32 + v_hr_order + beta_hr_order!).
         NemoChonkCpuRef cpu_x(gx, cfg_x);
         std::vector<int32_t> x_ids{3, 7, 15, 23, 31, 41};
         const auto ref_seq = cpu_x.forward_sequence(x_ids);
         CHECK(ref_seq.size() == x_ids.size() * size_t(V));
         std::vector<float> ref_last(ref_seq.end() - ptrdiff_t(V), ref_seq.end());
         for (float v : ref_last) CHECK(std::isfinite(v));
-        std::fprintf(stderr, "nemochonk-ref [EXL3 HF + v_hr_order + sidecar MTP]: CPU ref OK\n");
+
+        GgufFile gx_beta = gx;
+        gx_beta.kv["nemochonk.ssm.beta_hr_order"].num = 1.0;
+        const NemoChonkConfig cfg_beta = nemochonk_parse_config(gx_beta);
+        CHECK(cfg_beta.gdp_v_hr_order && cfg_beta.gdp_beta_hr_order);
+        NemoChonkCpuRef cpu_beta(gx_beta, cfg_beta);
+        const auto ref_beta_seq = cpu_beta.forward_sequence(x_ids);
+        std::vector<float> ref_beta_last(ref_beta_seq.end() - ptrdiff_t(V), ref_beta_seq.end());
+        for (float v : ref_beta_last) CHECK(std::isfinite(v));
+        std::fprintf(stderr, "nemochonk-ref [EXL3 HF + v_hr_order/beta_hr_order + sidecar MTP]: CPU ref OK\n");
 
 #ifdef NEMOCHONK_TEST_CUDA
-        // CLI factory modes: auto sidecar, --no-mtp, explicit -md, and -md + --no-mtp rejection.
+        auto check_logits_parity = [&](const char * tag, const std::vector<float> & ref,
+                                       const std::vector<float> & got, double max_tol, double cos_tol) {
+            const double d = max_abs_diff(ref, got);
+            const double c = cosine_sim(ref, got);
+            const int ar = int(std::max_element(ref.begin(), ref.end()) - ref.begin());
+            const int ag = int(std::max_element(got.begin(), got.end()) - got.begin());
+            std::fprintf(stderr, "nemochonk-parity %s: max_abs=%.6f cos=%.7f argmax=%d/%d\n", tag, d, c, ag, ar);
+            CHECK(d < max_tol && c > cos_tol && ag == ar);
+        };
+
+        // CLI factory modes: auto sidecar, --no-mtp, explicit -md, -md + --no-mtp rejection, and --prefill-int8 off.
         {
             std::vector<uint32_t> u_ids(x_ids.begin(), x_ids.end());
             EngineOptions o_auto, o_nomtp, o_md, o_bad;
@@ -1194,27 +1267,51 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                          (unsigned long long)st_auto[1]);
         }
 
-        // CPU-ref vs CUDA parity: step(), prefill n=20 & n=64, partial-VRAM HostTier + AVX2 KH=6 CPU-lane + verify rollback!
+        // CPU-ref vs CUDA parity: fusion assertions, Int8Gemm + 2-slab FP16 down, beta_hr_order, and P1 #1 mixed scratch.
         {
             auto eng_full = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
                                                   size_t(64) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
             eng_full->set_ignore_eos(true);
+            const auto * nc_full = dynamic_cast<const NemoChonkCuda *>(eng_full.get());
+            CHECK(nc_full != nullptr);
+            CHECK(nc_full->local[0].gdp_vg_fused.p != nullptr);
+            CHECK(nc_full->local[2].dsa_qkv_fused.p != nullptr);
+            CHECK(nc_full->local[2].dsa_idx_fused.p != nullptr);
+            CHECK(nc_full->x3_dedup_groups_h != nullptr);
+            if (tqllm_cuda::Int8Gemm::supported() && tqllm_cuda::Int8Gemm::default_on()) {
+                // i8_max_w == D * Fd == 196608 => cap_rows = 128 < 256 => 2-slab FP16 dequant_rows_h on ffn_down!
+                CHECK(nc_full->i8_gemm != nullptr && nc_full->i8_max_w == size_t(D) * size_t(Fd));
+            }
 
-            // 1) Step-by-step CUDA vs CPU-ref parity (validates EXL3 dense fusion, v_hr_order 128x64 GDP, and EXL3 experts)
             for (size_t t = 0; t < x_ids.size(); ++t) {
                 (void)eng_full->step(uint32_t(x_ids[t]), uint32_t(t), t + 1 == x_ids.size(), nullptr);
             }
             std::vector<float> gpu_last(static_cast<size_t>(V));
             CHECK(cudaMemcpy(gpu_last.data(), eng_full->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
-            const double d_cpu = max_abs_diff(ref_last, gpu_last);
-            const double c_cpu = cosine_sim(ref_last, gpu_last);
-            const int arg_cpu = int(std::max_element(ref_last.begin(), ref_last.end()) - ref_last.begin());
-            const int arg_gpu = int(std::max_element(gpu_last.begin(), gpu_last.end()) - gpu_last.begin());
-            std::fprintf(stderr, "nemochonk-parity [EXL3 HF] CUDA vs CPU-ref: max_abs=%.6f cos=%.7f argmax=%d/%d\n",
-                         d_cpu, c_cpu, arg_gpu, arg_cpu);
-            CHECK(d_cpu < 0.08 && c_cpu > 0.999 && arg_gpu == arg_cpu);
+            check_logits_parity("[EXL3 HF] CUDA vs CPU-ref", ref_last, gpu_last, 0.08, 0.999);
 
-            // 2) Prefill n=64 vs step-by-step parity (exercises dense EXL3 prefill GEMM + split_2/3_f32 + expert_gemm)
+            // End-to-end beta_hr_order == true parity (CPU-ref vs CUDA step + MTP verify/commit rollback).
+            {
+                auto eng_beta = make_nemochonk_engine(gx_beta, cfg_beta, 128, {0, uint32_t(cfg_beta.n_layer)}, {},
+                                                      size_t(64) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+                eng_beta->set_ignore_eos(true);
+                for (size_t t = 0; t < x_ids.size(); ++t) {
+                    (void)eng_beta->step(uint32_t(x_ids[t]), uint32_t(t), t + 1 == x_ids.size(), nullptr);
+                }
+                std::vector<float> gb_last(static_cast<size_t>(V));
+                CHECK(cudaMemcpy(gb_last.data(), eng_beta->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                check_logits_parity("[EXL3 HF beta_hr_order] CUDA vs CPU-ref", ref_beta_last, gb_last, 0.08, 0.999);
+                std::vector<uint32_t> u_ids(x_ids.begin(), x_ids.end());
+                eng_beta->spec_begin(u_ids, 6, -1);
+                while (eng_beta->spec_advance()) {}
+                const auto g_plain = eng_beta->spec_finish(nullptr);
+                eng_beta->spec_begin(u_ids, 6, 3);
+                while (eng_beta->spec_advance()) {}
+                const auto g_spec = eng_beta->spec_finish(nullptr);
+                CHECK(g_spec == g_plain);
+            }
+
+            // Prefill n=20 and n=64 vs step-by-step parity (exercises Int8Gemm + 2-slab FP16 dequant_rows_h + split_2/3_f32).
             std::vector<uint32_t> pf64(64);
             for (size_t i = 0; i < pf64.size(); ++i) pf64[i] = uint32_t(3 + (i * 7) % (V - 3));
             std::vector<float> l_step(static_cast<size_t>(V)), l_pf64;
@@ -1225,15 +1322,9 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             eng_full->spec_begin(pf64, 1, -1);
             CHECK(eng_full->first_logits(l_pf64));
             (void)eng_full->spec_finish(nullptr);
-            const double d_pf = max_abs_diff(l_step, l_pf64);
-            const double c_pf = cosine_sim(l_step, l_pf64);
-            const int a_step = int(std::max_element(l_step.begin(), l_step.end()) - l_step.begin());
-            const int a_pf = int(std::max_element(l_pf64.begin(), l_pf64.end()) - l_pf64.begin());
-            std::fprintf(stderr, "nemochonk-parity [EXL3 HF] 64-tok prefill vs step: max_abs=%.6f cos=%.7f argmax=%d/%d\n",
-                         d_pf, c_pf, a_pf, a_step);
-            CHECK(d_pf < 0.12 && c_pf > 0.999 && a_pf == a_step);
+            check_logits_parity("[EXL3 HF] 64-tok prefill vs step", l_step, l_pf64, 0.12, 0.999);
 
-            // 2b) --prefill-int8 off (prefill_int8=0) guard: disables Int8Gemm and falls back to exact FP16 dequant_h.
+            // --prefill-int8 off (prefill_int8=0) guard: disables Int8Gemm and falls back to exact FP16 dequant_h.
             {
                 auto eng_fp16 = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
                                                       size_t(64) << 20, size_t(64) << 20, nullptr, 0,
@@ -1244,16 +1335,36 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 eng_fp16->spec_begin(pf64, 1, -1);
                 CHECK(eng_fp16->first_logits(l_fp16));
                 (void)eng_fp16->spec_finish(nullptr);
-                const double d_fp16 = max_abs_diff(l_step, l_fp16);
-                const double c_fp16 = cosine_sim(l_step, l_fp16);
-                const int a_fp16 = int(std::max_element(l_fp16.begin(), l_fp16.end()) - l_fp16.begin());
-                std::fprintf(stderr, "nemochonk-parity [EXL3 HF --prefill-int8 off] 64-tok FP16 vs step: max_abs=%.6f cos=%.7f argmax=%d/%d\n",
-                             d_fp16, c_fp16, a_fp16, a_step);
-                CHECK(d_fp16 < 0.08 && c_fp16 > 0.9995 && a_fp16 == a_step);
+                check_logits_parity("[EXL3 HF --prefill-int8 off] 64-tok FP16 vs step", l_step, l_fp16, 0.08, 0.9995);
             }
 
-            // 3) Partial-VRAM (4/8 slots) + O_DIRECT read_slice_body + 2-class HostTier (X3 trunk + MXFP4 MTP)
-            //    + AVX2 KH=6 ClampedReluSqr CPU-lane + verify()/commit() GDP v_hr_order rollback parity!
+            // P1 #1 regression: coexistence of i8_gemm (EXL3 trunk) + smaller dequant_half (MXFP4 dense in MTP)
+            // at BOTH n=20 (<64) and n=64 (>=64, including allow_i8=false 2-slab FP16 ffn_down).
+            {
+                auto eng_mix = make_nemochonk_engine(gx_mix, cfg_mix, 128, {0, uint32_t(cfg_mix.n_layer)}, {},
+                                                     size_t(64) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+                const auto * nc_mix = dynamic_cast<const NemoChonkCuda *>(eng_mix.get());
+                CHECK(nc_mix != nullptr && nc_mix->dequant_half != nullptr);
+                if (tqllm_cuda::Int8Gemm::supported() && tqllm_cuda::Int8Gemm::default_on()) {
+                    CHECK(nc_mix->i8_gemm != nullptr && nc_mix->dequant_half_elems < nc_mix->i8_max_w);
+                }
+                std::vector<uint32_t> pf20(pf64.begin(), pf64.begin() + 20);
+                std::vector<float> l_mix20, l_mix64, l_step20(static_cast<size_t>(V));
+                for (size_t t = 0; t < pf20.size(); ++t) {
+                    (void)eng_mix->step(pf20[t], uint32_t(t), t + 1 == pf20.size(), nullptr);
+                }
+                CHECK(cudaMemcpy(l_step20.data(), eng_mix->logits(), size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                eng_mix->spec_begin(pf20, 1, -1);
+                CHECK(eng_mix->first_logits(l_mix20));
+                (void)eng_mix->spec_finish(nullptr);
+                check_logits_parity("[EXL3+MXFP4 mixed scratch] 20-tok prefill vs step", l_step20, l_mix20, 0.08, 0.999);
+                eng_mix->spec_begin(pf64, 1, -1);
+                CHECK(eng_mix->first_logits(l_mix64));
+                (void)eng_mix->spec_finish(nullptr);
+                check_logits_parity("[EXL3+MXFP4 mixed scratch] 64-tok prefill vs step", l_step, l_mix64, 0.12, 0.999);
+            }
+
+            // Partial-VRAM bank (4/8 slots) + MTP verify/commit GDP v_hr_order rollback parity (no HostTier on tiny <1MiB slots).
             const size_t x3_slot_b = (gx.tensors.at("blk.2.ffn_up_exps.weight").bytes +
                                       gx.tensors.at("blk.2.ffn_down_exps.weight").bytes) / size_t(E);
             const size_t mx_slot_b = (gx.tensors.at("blk.3.ffn_up_exps.weight").bytes +
@@ -1261,8 +1372,6 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             const size_t partial_b = (x3_slot_b + mx_slot_b) * 4u;
             auto eng_part = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
                                                   partial_b, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
-            nemochonk_calibrate_cpu_lane(*eng_part);
-            nemochonk_fit_host_tier(*eng_part);
             eng_part->set_ignore_eos(true);
 
             std::vector<uint32_t> pf20(pf64.begin(), pf64.begin() + 20);
@@ -1280,11 +1389,107 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             CHECK(gf_out.size() == 8u && gp_out.size() == 8u && stp[1] > 0);
             CHECK(max_abs_diff(lf, lp) < 0.08 && cosine_sim(lf, lp) > 0.999);
             CHECK(gp_out == gf_out);
-            std::fprintf(stderr, "nemochonk-parity [EXL3 HF] partial-VRAM + O_DIRECT + AVX2 KH=6 + MTP verify: EXACT (drafted=%llu)\n",
+            std::fprintf(stderr, "nemochonk-parity [EXL3 HF] partial-VRAM bank (4/8) + MTP verify: EXACT (drafted=%llu)\n",
                          (unsigned long long)stp[1]);
         }
+
+        // Real integration test: >= 1 MiB slot_total + >= 64 KiB X3 trellises (O_DIRECT read_slice_body)
+        // + 2-class HostExpertTier (X3 trunk + MXFP4 MTP) + AVX2 KH=6 CPU-lane + XW_PMOE_COLS=512 + dedup ring wrap!
+        {
+            const fs::path ht_dir = dir / "nemochonk_exl3_hosttier_hf";
+            fs::remove_all(ht_dir);
+            fs::create_directories(ht_dir);
+            constexpr int ht_nh = 2, ht_L = 512, ht_Fe = 1536, ht_E = 40;
+            write_exl3_config(ht_dir, "M*E", 256, ht_L, ht_Fe, ht_E, ht_nh);
+
+            SafeWriter hsw;
+            add_bf16(hsw, "tok_embeddings.weight", {uint64_t(V), uint64_t(D)}, 0.25f);
+            add_bf16(hsw, "norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
+            add_x3(hsw, "output", V, D, /*kh=*/12, 0.08f);
+            add_f32(hsw, "wide_residual_readout.read_logit", {uint64_t(S)}, 0.1f, 0.0f);
+            add_gdp_hf(hsw, 0);
+            add_dsa_moe_hf(hsw, 1, ht_nh, ht_L, ht_Fe, ht_E);
+            hsw.write(ht_dir / "model.safetensors");
+
+            const fs::path ht_mtp = ht_dir / "NemoChonk-HT-MTP.gguf";
+            write_mtp_sidecar(ht_mtp, 2, D, ht_nh, ht_L, ht_Fe, ht_E);
+
+            GgufFile gh_f = gguf_open(ht_dir.string());
+            nemochonk_overlay_mtp_gguf(gh_f, ht_mtp.string());
+            const NemoChonkConfig cfg_ht = nemochonk_parse_config(gh_f);
+            nemochonk_validate_schema(gh_f, cfg_ht);
+
+            // Verify real O_DIRECT threshold (each X3 trellis is 294,912 B >= 65,536 B).
+            const size_t x3_slot_b = (gh_f.tensors.at("blk.1.ffn_up_exps.weight").bytes +
+                                      gh_f.tensors.at("blk.1.ffn_down_exps.weight").bytes) / size_t(ht_E);
+            const size_t mx_slot_b = (gh_f.tensors.at("blk.2.ffn_up_exps.weight").bytes +
+                                      gh_f.tensors.at("blk.2.ffn_down_exps.weight").bytes) / size_t(ht_E);
+            CHECK(x3_slot_b / 2u >= 65536u && (x3_slot_b + mx_slot_b) >= (size_t(1) << 20));
+
+            auto eng_ref = make_nemochonk_engine(gh_f, cfg_ht, 128, {0, uint32_t(cfg_ht.n_layer)}, {},
+                                                 size_t(128) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+            eng_ref->set_ignore_eos(true);
+
+            const size_t ht_partial_b = (x3_slot_b + mx_slot_b) * 6u;  // 6/36 slots/layer -> partial VRAM
+            auto eng_ht = make_nemochonk_engine(gh_f, cfg_ht, 128, {0, uint32_t(cfg_ht.n_layer)}, {},
+                                                ht_partial_b, size_t(64) << 20, nullptr, 0,
+                                                /*enable_mtp=*/true);
+            nemochonk_calibrate_cpu_lane(*eng_ht);
+            nemochonk_fit_host_tier(*eng_ht);
+            eng_ht->set_ignore_eos(true);
+
+            const auto * nc_ht = dynamic_cast<const NemoChonkCuda *>(eng_ht.get());
+            CHECK(nc_ht != nullptr && nc_ht->host_tier != nullptr && nc_ht->host_tier_enabled_in_bank);
+            CHECK(nc_ht->cpu_exec != nullptr && nc_ht->moe_cpu_eligible.size() == 2u &&
+                  nc_ht->moe_cpu_eligible[0] == 1 && nc_ht->moe_cpu_eligible[1] == 1);
+
+            std::vector<uint32_t> hp(24);
+            for (size_t i = 0; i < hp.size(); ++i) hp[i] = uint32_t(3 + (i * 11) % (V - 3));
+            std::vector<float> lr, lh;
+            eng_ref->spec_begin(hp, 12, 3);
+            CHECK(eng_ref->first_logits(lr));
+            while (eng_ref->spec_advance()) {}
+            const auto gr_out = eng_ref->spec_finish(nullptr);
+
+            eng_ht->spec_begin(hp, 12, 3);
+            CHECK(eng_ht->first_logits(lh));
+            while (eng_ht->spec_advance()) {}
+            uint64_t sht[5] = {};
+            const auto gh_out = eng_ht->spec_finish(sht);
+
+            // Turn 2: warm HostTier + AVX2 KH=6 CPU-lane prefill & decode parity + dedup ring wrap-around.
+            std::vector<uint32_t> hp2(24);
+            for (size_t i = 0; i < hp2.size(); ++i) hp2[i] = uint32_t(5 + (i * 13) % (V - 5));
+            std::vector<float> lr2, lh2;
+            eng_ref->spec_begin(hp2, 12, 3);
+            CHECK(eng_ref->first_logits(lr2));
+            while (eng_ref->spec_advance()) {}
+            const auto gr2 = eng_ref->spec_finish(nullptr);
+
+            eng_ht->spec_begin(hp2, 12, 3);
+            CHECK(eng_ht->first_logits(lh2));
+            while (eng_ht->spec_advance()) {}
+            uint64_t sht2[5] = {};
+            const auto gh2 = eng_ht->spec_finish(sht2);
+
+            const auto hs = nc_ht->host_tier->stats();
+            const auto hi_s = nc_ht->host_tier->index_stats();
+            CHECK(gr_out.size() == 12u && gh_out.size() == 12u && sht[1] > 0 && sht2[1] > 0);
+            CHECK(hs.loads > 0 && hi_s.hits > 0 && hi_s.misses > 0);
+            check_logits_parity("[EXL3 HF HostTier+O_DIRECT+AVX2 KH=6] cold 24-tok prefill", lr, lh, 0.08, 0.999);
+            check_logits_parity("[EXL3 HF HostTier+O_DIRECT+AVX2 KH=6] warm 24-tok prefill", lr2, lh2, 0.08, 0.999);
+            CHECK(gh_out == gr_out && gh2 == gr2);
+            std::fprintf(stderr, "nemochonk-parity [EXL3 HF HostTier+O_DIRECT+AVX2 KH=6+MTP]: EXACT "
+                                 "(loads=%llu hits=%llu misses=%llu x3_dedup_seq=%u drafted=%llu)\n",
+                         (unsigned long long)hs.loads,
+                         (unsigned long long)hi_s.hits,
+                         (unsigned long long)hi_s.misses,
+                         nc_ht->x3_dedup_seq,
+                         (unsigned long long)(sht[1] + sht2[1]));
+        }
 #endif
-    }
+    };
+    run_nemochonk_exl3_ref_tests();
 }
 
 }  // namespace nemochonk_test

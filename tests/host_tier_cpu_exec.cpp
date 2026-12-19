@@ -33,6 +33,13 @@ uint16_t f32_to_fp16(float f) {
     return uint16_t(sign | (uint32_t(exp) << 10) | mant);
 }
 
+float bf2f(uint16_t b) {
+    const uint32_t u = uint32_t(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
 void check(bool cond, const std::string & msg) {
     if (!cond) throw std::runtime_error("host_tier_cpu_exec FAIL: " + msg);
 }
@@ -649,22 +656,6 @@ void test_calibrate() {
 void test_clamped_relu_sqr_down_col_major() {
     uint32_t s = 0x9E3779B9u;
     auto lcg = [&]() -> uint32_t { s = s * 1664525u + 1013904223u; return s; };
-    auto bf2f = [](uint16_t b) {
-        const uint32_t u = uint32_t(b) << 16;
-        float f = 0.0f;
-        std::memcpy(&f, &u, 4);
-        return f;
-    };
-    auto f32_to_f16 = [](float f) -> uint16_t {
-        uint32_t u = 0;
-        std::memcpy(&u, &f, 4);
-        const uint32_t sign = (u >> 16) & 0x8000u;
-        int exp = int((u >> 23) & 0xFFu) - 127 + 15;
-        const uint32_t frac = (u >> 13) & 0x3FFu;
-        if (exp <= 0) return uint16_t(sign);
-        if (exp >= 31) return uint16_t(sign | 0x7C00u);
-        return uint16_t(sign | (uint32_t(exp) << 10) | frac);
-    };
 
     // Negative supports_layer guards: down_col_major requires ClampedReluSqr + split MXFP4 down.
     {
@@ -747,7 +738,7 @@ void test_clamped_relu_sqr_down_col_major() {
         }
 
         std::vector<uint16_t> x_f16(size_t(N_TOK) * size_t(H));
-        for (uint16_t & v : x_f16) v = f32_to_f16(float(int(lcg() & 511u) - 256) * 0.008f);
+        for (uint16_t & v : x_f16) v = f32_to_fp16(float(int(lcg() & 511u) - 256) * 0.008f);
         std::vector<float> x_f32(size_t(N_TOK) * size_t(H));
         HostTierCpuExec::f16_to_f32(x_f16.data(), x_f32.data(), x_f16.size());
 
@@ -803,22 +794,6 @@ void test_clamped_relu_sqr_down_col_major() {
 void test_x3_clamped_relu_sqr() {
     uint32_t s = 0x243F6A88u;
     auto lcg = [&]() -> uint32_t { s = s * 1664525u + 1013904223u; return s; };
-    auto f2h = [](float f) -> uint16_t {
-        uint32_t u = 0;
-        std::memcpy(&u, &f, 4);
-        const uint32_t sign = (u >> 16) & 0x8000u;
-        int exp = int((u >> 23) & 0xFFu) - 127 + 15;
-        const uint32_t frac = (u >> 13) & 0x3FFu;
-        if (exp <= 0) return uint16_t(sign);
-        if (exp >= 31) return uint16_t(sign | 0x7C00u);
-        return uint16_t(sign | (uint32_t(exp) << 10) | frac);
-    };
-    auto bf2f = [](uint16_t b) {
-        const uint32_t u = uint32_t(b) << 16;
-        float f = 0.0f;
-        std::memcpy(&f, &u, 4);
-        return f;
-    };
     auto fill_x3 = [&](int rows, int cols, int kh) {
         const size_t tb = size_t(rows / 16) * size_t(cols / 16) * size_t(8 * kh) * 2u;
         const size_t bb = tb + (size_t(rows) + size_t(cols)) * 2u;
@@ -826,7 +801,7 @@ void test_x3_clamped_relu_sqr() {
         auto * u16 = reinterpret_cast<uint16_t *>(out.data());
         for (size_t i = 0; i < tb / 2u; ++i) u16[i] = uint16_t(lcg() >> 16);
         for (size_t i = tb / 2u; i < bb / 2u; ++i)
-            u16[i] = f2h(0.20f + float(lcg() & 255u) * (0.60f / 255.0f));
+            u16[i] = f32_to_fp16(0.20f + float(lcg() & 255u) * (0.60f / 255.0f));
         return out;
     };
 

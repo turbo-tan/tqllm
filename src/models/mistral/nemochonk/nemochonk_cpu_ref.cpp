@@ -1,5 +1,6 @@
 #include "nemochonk_cpu_ref.hpp"
 
+#include "cpu_x3.hpp"
 #include "dequant.hpp"
 
 #include <algorithm>
@@ -167,13 +168,17 @@ std::vector<float> NemoChonkCpuRef::read_expert_f32(int blk, NemoChonkRole role,
         const size_t cols = size_t(t.ne[0]);
         const size_t rows = size_t(t.ne[1]);
         std::vector<float> out(rows * cols);
-        nemochonk_dequant_x3_records(raw.data(), raw.size(), out.data(), int64_t(rows), int64_t(cols), name);
+        cpu::x3_dequant_records_f32(raw.data(), raw.size(), out.data(), int64_t(rows), int64_t(cols), name);
         return out;
     }
     const GgufTensor sl = gguf_expert_slice(t, uint64_t(expert), name);
     const auto raw = g_.read(sl);
     const size_t ne = size_t(sl.ne[0]) * size_t(sl.ne[1]);
     std::vector<float> out(ne);
+    if (sl.type == GGML_X3) {
+        cpu::x3_dequant_records_f32(raw.data(), raw.size(), out.data(), int64_t(sl.ne[1]), int64_t(sl.ne[0]), name);
+        return out;
+    }
     dequantize_host_rows(sl.type, raw.data(), raw.size(), out.data(), int64_t(sl.ne[1]), int64_t(sl.ne[0]));
     return out;
 }

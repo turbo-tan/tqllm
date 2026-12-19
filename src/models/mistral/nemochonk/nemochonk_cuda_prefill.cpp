@@ -130,9 +130,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
 
     const size_t max_slot_b = max_moe_slot_bytes;
     const size_t stride_est = max_slot_b ? ((max_slot_b + 4095u) & ~size_t(4095u)) : 0u;
-    const int scr_half_est = (bank && host_tier_partial_ram && host_tier_enabled_in_bank && host_tier)
-                                 ? (effective_sw_transient_slots() / 2)
-                                 : 0;
+    const int scr_half_est = sw_nvme_wave_slots();
     const int target_wave = (scr_half_est > 0 && stride_est > 0)
                                 ? std::max(scr_half_est, 24)
                                 : 0;
@@ -205,9 +203,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         const int E = cfg.n_expert, K = cfg.n_expert_used, F = cfg.ff_exp_default;
         const size_t h_stride = size_t(S) * size_t(H);
         const size_t max_slot_b = max_moe_slot_bytes;
-        const int nvme_wave_slots = (bank && host_tier_partial_ram && host_tier_enabled_in_bank && host_tier)
-                                        ? (effective_sw_transient_slots() / 2)
-                                        : 0;
+        const int nvme_wave_slots = sw_nvme_wave_slots();
 
         // Mid-super-window prefix snapshot offsets (captured on-the-fly during Pass A / Finalize so
         // `[INST]` / `[/INST]` boundaries never split a super-window into two NVMe scans).

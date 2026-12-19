@@ -167,53 +167,51 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
     }
 
     if (u.type == GGML_X3 && d.type == GGML_X3 && u.fmt && d.fmt &&
-        x3_dedup_groups_h && x3_dedup_groups_d &&
+        x3_dedup_groups_h && moe_slot_groups &&
         u.rows > 0 && d.rows > 0 && (u.rows % F) == 0 && (d.rows % L) == 0 && (u.rows / F) == (d.rows / L)) {
         const int n_slots = u.rows / F;
-        std::vector<int> h_counts(size_t(n_slots), 0);
+        x3_dedup_counts.assign(size_t(n_slots), 0);
         int max_cnt = 0, max_asg = -1;
         bool valid_idx = true;
         for (int i = 0; i < ng; ++i) {
             const int slot = slot_ids[size_t(i)];
             const int asg = asg_ids[size_t(i)];
             if (slot < 0 || slot >= n_slots || asg < 0 || asg >= chunk * topk) { valid_idx = false; break; }
-            max_cnt = std::max(max_cnt, ++h_counts[size_t(slot)]);
+            max_cnt = std::max(max_cnt, ++x3_dedup_counts[size_t(slot)]);
             max_asg = std::max(max_asg, asg);
         }
-        if (valid_idx && max_cnt > 0 && size_t(n_slots) * size_t(max_cnt) <= x3_dedup_slice_ints) {
-            const int r = (x3_dedup_seq++) % kX3DedupRing;
+        const size_t max_grp_ints = std::min(x3_dedup_slice_ints, size_t(cfg.n_expert) * size_t(chunk));
+        if (valid_idx && size_t(n_slots) * size_t(max_cnt) <= max_grp_ints) {
+            const int r = int((x3_dedup_seq++) & uint32_t(kX3DedupRing - 1));
             if (x3_dedup_pending[size_t(r)] && x3_dedup_ev[size_t(r)]) {
                 nemochonk_check(cudaEventSynchronize(x3_dedup_ev[size_t(r)].get()),
                                 "waiting for prior X3 dedup group ring slot");
                 x3_dedup_pending[size_t(r)] = false;
             }
             int * hg = x3_dedup_groups_h + size_t(r) * x3_dedup_slice_ints;
-            int * dg = x3_dedup_groups_d + size_t(r) * x3_dedup_slice_ints;
-            std::vector<int> cursor(size_t(n_slots), 0);
+            x3_dedup_cursor.assign(size_t(n_slots), 0);
             for (int i = 0; i < ng; ++i) {
                 const int slot = slot_ids[size_t(i)];
-                hg[size_t(slot) * size_t(max_cnt) + size_t(cursor[size_t(slot)]++)] = asg_ids[size_t(i)];
+                hg[size_t(slot) * size_t(max_cnt) + size_t(x3_dedup_cursor[size_t(slot)]++)] = asg_ids[size_t(i)];
             }
             const size_t grp_bytes = size_t(n_slots) * size_t(max_cnt) * sizeof(int);
-            nemochonk_check(cudaMemcpyAsync(dg, hg, grp_bytes, cudaMemcpyHostToDevice, s()),
+            nemochonk_check(cudaMemcpyAsync(moe_slot_groups, hg, grp_bytes, cudaMemcpyHostToDevice, s()),
                             "uploading X3 dedup expert groups");
+            if (x3_dedup_ev[size_t(r)]) {
+                nemochonk_check(cudaEventRecord(x3_dedup_ev[size_t(r)].get(), s()),
+                                "recording X3 dedup group H2D done");
+                x3_dedup_pending[size_t(r)] = true;
+            }
             const bool u_ok = u.fmt->expert_gemm_with_host_counts(
-                u, xh, expert_up_b, F, nullptr, h_counts.data(), dg, max_cnt, n_slots, topk,
+                u, xh, expert_up_b, F, nullptr, x3_dedup_counts.data(), moe_slot_groups, max_cnt, n_slots, topk,
                 /*per_slot_input=*/false, s());
             if (u_ok) {
                 nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
                                                               (max_asg + 1) * F, cfg.relu_clamp, s());
                 const bool d_ok = d.fmt->expert_gemm_with_host_counts(
-                    d, expert_act_h, out_b, L, nullptr, h_counts.data(), dg, max_cnt, n_slots, topk,
+                    d, expert_act_h, out_b, L, nullptr, x3_dedup_counts.data(), moe_slot_groups, max_cnt, n_slots, topk,
                     /*per_slot_input=*/true, s());
-                if (d_ok) {
-                    if (x3_dedup_ev[size_t(r)]) {
-                        nemochonk_check(cudaEventRecord(x3_dedup_ev[size_t(r)].get(), s()),
-                                        "recording X3 dedup group ring done");
-                        x3_dedup_pending[size_t(r)] = true;
-                    }
-                    return;
-                }
+                if (d_ok) return;
             }
         }
     }
@@ -276,12 +274,7 @@ void NemoChonkCuda::run_full_bank_experts(int mi, int n) {
     const Mat d = bank->bank_mat(mi, 2);
     const int * dev_tbl = moe_full_slot_of_dev[size_t(mi)];
     const int groups = n * K;
-    if (n == 1) {
-        tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, K, K, full_dev_slots, nullptr, nullptr, 0, s());
-        project_2mat_experts(u, d, expert_lat_h, full_dev_slots, 1, K, expert_down_b);
-        return;
-    }
-    if (n <= kNemoChonkCpuSmallMax && groups <= 1024 &&
+    if (n > 1 && n <= kNemoChonkCpuSmallMax && groups <= 1024 &&
         u.fmt && d.fmt && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup() && dmap_gu && dmap_dn) {
         tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, dmap_gu, dmap_dn, groups, s());
         u.fmt->expert_matvec_dedup(u, expert_lat_h, expert_up_b, F, dmap_gu, groups, s());
@@ -289,12 +282,11 @@ void NemoChonkCuda::run_full_bank_experts(int mi, int n) {
         d.fmt->expert_matvec_dedup(d, expert_act_h, expert_down_b, L, dmap_dn, groups, s());
         return;
     }
-    if (u.type == GGML_X3 && d.type == GGML_X3 && n <= kNemoChonkCpuSmallMax && groups <= 128) {
-        tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, nullptr, nullptr, 0, s());
+    tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, nullptr, nullptr, 0, s());
+    if (n == 1 || (u.type == GGML_X3 && d.type == GGML_X3 && n <= kNemoChonkCpuSmallMax && groups <= 128)) {
         project_2mat_experts(u, d, expert_lat_h, full_dev_slots, n, K, expert_down_b);
         return;
     }
-    tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, nullptr, nullptr, 0, s());
     project_2mat_experts_gemm(u, d, expert_lat_h, full_dev_slots, n, K, E, expert_down_b);
 }
 
@@ -1084,9 +1076,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         const auto lot_slots = bank->prepare_prefill_lot(mi, lot_experts, 0, protect);
                         bank->wait_misses();
                         const Mat u = bank->up(), d = bank->down();
-                        if (!u.fmt || !d.fmt ||
-                            (u.type != GGML_MXFP4 && u.type != GGML_X3 && u.fmt->expert_kernel_id() < 0) ||
-                            (d.type != GGML_MXFP4 && d.type != GGML_X3 && d.fmt->expert_kernel_id() < 0)) return false;
+                        if (!expert_gemm_eligible(u.type, u.fmt) || !expert_gemm_eligible(d.type, d.fmt)) return false;
                         std::vector<int> slot_of(size_t(E), -1);
                         for (size_t i = 0; i < lot_experts.size(); ++i) slot_of[size_t(lot_experts[i])] = lot_slots[i];
                         upload_lot_slots(slot_of, bank_cap);

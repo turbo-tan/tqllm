@@ -6,6 +6,7 @@
 // quantization). Single-threaded per 128-row output block: callers parallelize across (expert, blk128).
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace tqllm { namespace cpu {
@@ -68,5 +69,9 @@ void x3_matmul_block_scalar(const X3BodyView & w, const X3PackedInput & xp, int 
 
 // Reconstructs a uniform X3 mul1 body into row-major FP32 [rows, cols] (exact against x3_matmul_block_scalar).
 void x3_dequant_f32(const X3BodyView & w, float * out_row_major);
+
+// Decodes a concatenated X3Record stream (GGML_X3 tensor payload) into row-major FP32 [rows, cols].
+void x3_dequant_records_f32(const void * raw, size_t raw_bytes, float * dst, int64_t rows, int64_t cols,
+                            const std::string & name);
 
 }}  // namespace tqllm::cpu

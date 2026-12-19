@@ -161,8 +161,6 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg);
 
 // Shared load-time normalization helpers (handle both Maya raw weights and LlamaCpp pre-transformed weights).
 std::vector<float> nemochonk_read_f32_tensor(const GgufFile & g, const std::string & name);
-void nemochonk_dequant_x3_records(const void * raw, size_t raw_bytes, float * dst, int64_t rows, int64_t cols,
-                                  const std::string & name);
 std::vector<float> nemochonk_load_hc_read(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
 std::vector<float> nemochonk_load_hc_write(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
 std::vector<float> nemochonk_load_hc_mix(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role);

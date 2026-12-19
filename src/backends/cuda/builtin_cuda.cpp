@@ -585,7 +585,17 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
     add_u32(nemochonk_prompt_reuse(o) ? 1u : 0u);
     add_u32(cfg.has_mtp ? 1u : 0u);
     add_u32(uint32_t(cfg.mtp_depth));
-    add_u32(!o.draft_model.empty() ? 1u : 0u);
+    if (cfg.has_mtp) {
+        for (NemoChonkRole r : {NemoChonkRole::MtpEhProj, NemoChonkRole::AttnQ,
+                                NemoChonkRole::FfnUpExps, NemoChonkRole::FfnDownExps}) {
+            const auto it = g.tensors.find(nemochonk_mtp_tensor_name(cfg, r));
+            if (it != g.tensors.end()) {
+                add_u32(it->second.type);
+                add_u32(uint32_t(it->second.bytes & 0xffffffffu));
+                add_u32(uint32_t(it->second.bytes >> 32));
+            }
+        }
+    }
     add_u32(uint32_t(o.prefill_int8 + 2));
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
     std::vector<uint64_t> ranks(mine.size() * size_t(comm.world()));

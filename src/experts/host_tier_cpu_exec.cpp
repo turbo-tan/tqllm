@@ -771,9 +771,10 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
                     for (size_t pos = seed_n; pos < tb; pos += seed_n) {
                         std::memcpy(dst_t + pos, dst_t, std::min(seed_n, tb - pos));
                     }
-                    uint16_t * sc = reinterpret_cast<uint16_t *>(ring.data() + off + tb);
+                    const uint16_t half05 = 0x3800u;  // 0.5f FP16
+                    char * sc = ring.data() + off + tb;
                     const size_t n_sc = rows_p + cols_p;
-                    for (size_t i = 0; i < n_sc; ++i) sc[i] = 0x3800u;  // 0.5f FP16
+                    for (size_t i = 0; i < n_sc; ++i) std::memcpy(sc + i * 2u, &half05, 2u);
                 }
             }
             off += wb + ab;
@@ -1124,17 +1125,23 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             throw std::runtime_error("HostTierCpuExec: invalid X3 down block");
     }
 
+    using SClock = std::chrono::steady_clock;
+    auto sms = [](SClock::time_point a, SClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const bool do_prof = (stage_prof_ != nullptr);
+
     // Fast contiguous K-sliced streaming path when all active projections use vectorized K-slice widths (KH in {4,5,6}):
     // walks trellis[kt][0..tiles_n-1] linearly in memory (100% hardware stream prefetcher hit rate,
     // zero cache-line waste), fuses input packing into Stage 1, and fuses SwiGLU / ClampedReluSqr + down packing
     // per 128-row band. Other X3 widths (e.g. KH=3,7,8,9 -> 1.5,3.5,4.0,4.5 bpw) fall back to x3_matmul_block.
     auto kslice_ok = [](int kh) { return kh >= 4 && kh <= 6; };
-    const bool kslice_swiglu = desc.activation == HostTierMoeAct::SwiGLU &&
-                               rg.kind == ProjKind::X3 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3 && ne > 0 &&
-                               kslice_ok(groups[0].x3_g.kh) && kslice_ok(groups[0].x3_u.kh) && kslice_ok(groups[0].x3_d.kh);
-    const bool kslice_relu_sqr = desc.activation == HostTierMoeAct::ClampedReluSqr &&
-                                 rg.kind == ProjKind::None && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3 && ne > 0 &&
-                                 kslice_ok(groups[0].x3_u.kh) && kslice_ok(groups[0].x3_d.kh);
+    const bool x3_ud_kslice = ne > 0 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3 &&
+                              kslice_ok(groups[0].x3_u.kh) && kslice_ok(groups[0].x3_d.kh);
+    const bool kslice_swiglu = x3_ud_kslice && desc.activation == HostTierMoeAct::SwiGLU &&
+                               rg.kind == ProjKind::X3 && kslice_ok(groups[0].x3_g.kh);
+    const bool kslice_relu_sqr = x3_ud_kslice && desc.activation == HostTierMoeAct::ClampedReluSqr &&
+                                 rg.kind == ProjKind::None;
     if (kslice_swiglu || kslice_relu_sqr) {
         // Choose K-slice step dynamically per batch to balance work across `threads_` without tail waste.
         // Gate/up slices must be multiples of 8 tile-rows (128 inputs = 1 H128 block); down reads already-packed xh.
@@ -1146,11 +1153,6 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         const int h_blks = H_ / 128;
         const float limit = desc.swiglu_limit;
         const float rclamp = desc.relu_clamp;
-        using KClock = std::chrono::steady_clock;
-        auto kms = [](KClock::time_point a, KClock::time_point b) {
-            return std::chrono::duration<double, std::milli>(b - a).count();
-        };
-        const bool do_prof = (stage_prof_ != nullptr);
 
         // Bound scratch memory to <= 128 flat assignments per wave while keeping every distinct expert
         // intact so its weights are read from RAM exactly once across all n_tokens <= 64.
@@ -1202,7 +1204,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                 return x3_acc_dn_.data() + (size_t(idx) * size_t(n_s_dn) + size_t(s)) * size_t(H_);
             };
 
-            const auto t_s1 = do_prof ? KClock::now() : KClock::time_point{};
+            const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
             // Stage 1: pack slice inputs on stack + contiguous K-slice streaming for gate (optional) and up.
             const int gu_per = n_gu * n_s_gu;
             dispatch_stage(b_ne * gu_per, [&](int item) {
@@ -1238,8 +1240,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                 }
                 for (int k = 0; k < grp.nt; ++k) xsum_gu_ref(loc_off + k, slot_p, s) = ssum[k];
             });
-            const auto t_s2 = do_prof ? KClock::now() : KClock::time_point{};
-            if (do_prof) stage_prof_->s1_up_ms += kms(t_s1, t_s2);
+            const auto t_s2 = do_prof ? SClock::now() : SClock::time_point{};
+            if (do_prof) stage_prof_->s1_up_ms += sms(t_s1, t_s2);
 
             // Stage 2: reduce K-slices per 128-row band, apply SwiGLU or ClampedReluSqr, and pack down input block.
             dispatch_stage(b_ne * f_blks, [&](int item) {
@@ -1247,49 +1249,33 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                 const int b = item % f_blks;
                 const auto & grp = groups[size_t(g)];
                 const int loc_off = grp.off - base_off;
-                const float * g_slices[kMaxKslice];
-                const float * u_slices[kMaxKslice];
+                const float * slices[kMaxKslice];
                 alignas(32) float gv128[128], uv128[128], act128[128];
+                auto finalize_gu = [&](int idx, int slot_p, const cpu::X3BodyView & wv, float * dst128) {
+                    float xs = 0.0f;
+                    for (int s = 0; s < n_s_gu; ++s) {
+                        slices[s] = acc_gu_ptr(idx, slot_p, s);
+                        xs += xsum_gu_ref(idx, slot_p, s);
+                    }
+                    cpu::x3_finalize_band(wv, b, slices, n_s_gu, xs, dst128);
+                };
                 for (int k = 0; k < grp.nt; ++k) {
                     const int idx = loc_off + k;
                     if (has_gate_k) {
-                        float xsg = 0.0f, xsu = 0.0f;
-                        for (int s = 0; s < n_s_gu; ++s) {
-                            g_slices[s] = acc_gu_ptr(idx, 0, s);
-                            u_slices[s] = acc_gu_ptr(idx, 1, s);
-                            xsg += xsum_gu_ref(idx, 0, s);
-                            xsu += xsum_gu_ref(idx, 1, s);
-                        }
-                        cpu::x3_finalize_band(grp.x3_g, b, g_slices, n_s_gu, xsg, gv128);
-                        cpu::x3_finalize_band(grp.x3_u, b, u_slices, n_s_gu, xsu, uv128);
+                        finalize_gu(idx, 0, grp.x3_g, gv128);
+                        finalize_gu(idx, 1, grp.x3_u, uv128);
                         swiglu_range(gv128, uv128, act128, 128, limit);
                     } else {
-                        float xsu = 0.0f;
-                        for (int s = 0; s < n_s_gu; ++s) {
-                            u_slices[s] = acc_gu_ptr(idx, 0, s);
-                            xsu += xsum_gu_ref(idx, 0, s);
-                        }
-                        cpu::x3_finalize_band(grp.x3_u, b, u_slices, n_s_gu, xsu, uv128);
+                        finalize_gu(idx, 0, grp.x3_u, uv128);
                         clamped_relu_sqr_range(uv128, act128, 128, rclamp);
                     }
                     float * dst_pack = x3_down_pack_.data() + size_t(idx) * size_t(F_) + size_t(b) * 128u;
-                    bool any_nz = has_gate_k;
-                    if (!any_nz) {
-                        for (int j = 0; j < 128; ++j) {
-                            if (act128[j] != 0.0f) { any_nz = true; break; }
-                        }
-                    }
-                    if (!any_nz) {
-                        std::fill_n(dst_pack, 128, 0.0f);
-                        x3_xsum_dn_[size_t(idx) * size_t(f_blks) + size_t(b)] = 0.0f;
-                    } else {
-                        x3_xsum_dn_[size_t(idx) * size_t(f_blks) + size_t(b)] =
-                            cpu::x3_pack_block128(act128, grp.x3_d.suh + size_t(b) * 128u, dst_pack);
-                    }
+                    x3_xsum_dn_[size_t(idx) * size_t(f_blks) + size_t(b)] =
+                        cpu::x3_pack_block128(act128, grp.x3_d.suh + size_t(b) * 128u, dst_pack);
                 }
             });
-            const auto t_s3 = do_prof ? KClock::now() : KClock::time_point{};
-            if (do_prof) stage_prof_->s2_act_ms += kms(t_s2, t_s3);
+            const auto t_s3 = do_prof ? SClock::now() : SClock::time_point{};
+            if (do_prof) stage_prof_->s2_act_ms += sms(t_s2, t_s3);
 
             // Stage 3: contiguous K-slice streaming for down projection.
             dispatch_stage(b_ne * n_s_dn, [&](int item) {
@@ -1327,7 +1313,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                     f2bf_row(y128, dst, 128);
                 }
             });
-            if (do_prof) stage_prof_->s3_dn_ms += kms(t_s3, KClock::now());
+            if (do_prof) stage_prof_->s3_dn_ms += sms(t_s3, SClock::now());
             g_begin = g_end;
         }
         return;
@@ -1381,11 +1367,6 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         });
     }
 
-    using SClock = std::chrono::steady_clock;
-    auto sms = [](SClock::time_point a, SClock::time_point b) {
-        return std::chrono::duration<double, std::milli>(b - a).count();
-    };
-    const bool do_prof = (stage_prof_ != nullptr);
     const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
     // Stage 1: gate (optional) + up projections across all distinct experts (fusing ClampedReluSqr in L1D when eligible).
     const int g_blks = !has_gate ? 0 : (rg.kind == ProjKind::X3 ? (F_ / 128) : ((F_ + kKqRows1 - 1) / kKqRows1));

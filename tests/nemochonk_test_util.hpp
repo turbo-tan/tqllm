@@ -81,6 +81,15 @@ inline uint16_t f32_to_f16_bits(float x) {
     return uint16_t(sign | ((uint32_t(exp) << 10) + ((mant + 0x1000u) >> 13)));
 }
 
+inline std::vector<char> to_f16_bytes(const std::vector<float> & v) {
+    std::vector<char> out(v.size() * 2u);
+    for (size_t i = 0; i < v.size(); ++i) {
+        const uint16_t h = f32_to_f16_bits(v[i]);
+        std::memcpy(out.data() + 2u * i, &h, 2u);
+    }
+    return out;
+}
+
 // Quantize a float matrix [rows, cols] (cols % 32 == 0) into GGML_Q8_0 (FP16 scale + 32 int8 per 32 weights).
 inline std::vector<char> to_q8_0_bytes(const std::vector<float> & v, int rows, int cols) {
     CHECK(cols % 32 == 0);

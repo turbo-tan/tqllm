@@ -44,18 +44,8 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
 
     // KV-only fast path (prefill & live-resume catchup): only K/V/indexer-K are persistent in the 1-layer MTP head;
     // when neither hidden output nor logits are requested, skip MQA, indexer top-K, shared expert, and all routed experts!
-    auto mtp_attn_wants_half = [&]() {
-        if (mw.dsa_fused.p) return mat_wants_half(mw.dsa_fused, n);
-        const bool qkv_h = mw.dsa_qkv_fused.p
-                               ? mat_wants_half(mw.dsa_qkv_fused, n)
-                               : (mat_wants_half(mw.wq, n) || mat_wants_half(mw.wk, n) || mat_wants_half(mw.wv, n));
-        const bool idx_h = mw.dsa_idx_fused.p
-                               ? mat_wants_half(mw.dsa_idx_fused, n)
-                               : (mat_wants_half(mw.idx_wk, n) || mat_wants_half(mw.idx_proj, n));
-        return qkv_h || idx_h;
-    };
     if (!h_out && !compute_logits) {
-        const bool attn_h = mtp_attn_wants_half();
+        const bool attn_h = dsa_wants_half(mw, n);
         common::rmsnorm(mtp.x_buf, mw.attn_norm, x_buf, attn_h ? input_half : nullptr, H, cfg.rms_eps, s(), n);
         run_dsa_layer(mw, kv_pos, n, attn_h ? input_half : nullptr, /*kv_only=*/true);
         return;
@@ -107,7 +97,7 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
     }
 
     // 3. DSA NoPE Sparse MQA (KV written for all n rows; attention computed only for row n - 1) + residual add
-    const bool attn_h = mtp_attn_wants_half();
+    const bool attn_h = dsa_wants_half(mw, n);
     common::rmsnorm(mtp.x_buf, mw.attn_norm, x_buf, attn_h ? input_half : nullptr, H, cfg.rms_eps, s(), n);
     run_dsa_layer(mw, kv_pos, n, attn_h ? input_half : nullptr, /*kv_only=*/false, /*last_row_only=*/true);
     common::add(last_h, y_buf, H, s());

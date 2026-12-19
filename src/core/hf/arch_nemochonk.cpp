@@ -126,80 +126,96 @@ const Json * opt_obj(const Json & parent, const char * key) {
     return (v && v->kind == Json::Object) ? v : nullptr;
 }
 
-double req_num(const Json & parent, const char * key) {
-    const Json * v = parent.get(key);
-    if (!v || v->kind != Json::Number || !std::isfinite(v->num))
-        throw std::runtime_error(std::string("nemochonk hf: missing/invalid number ") + key);
-    return v->num;
-}
+// Dual-schema JSON accessor: when `sub` is a distinct nested object (Mistral params.json), reads only `ks`
+// from `*sub`; when `sub == nullptr` (flat HF config.json), reads only `kf` from `flat`; when `sub == &flat`
+// (top-level alias), tries `ks` then `kf` on `flat`. Prevents nested/flat key collisions (e.g. dsa.head_dim).
+struct CfgView {
+    const Json * sub;
+    const Json & flat;
 
-double req_num_any(const Json & a, const char * ka, const Json & b, const char * kb) {
-    if (const Json * v = a.get(ka); v && v->kind == Json::Number && std::isfinite(v->num)) return v->num;
-    if (const Json * v = b.get(kb); v && v->kind == Json::Number && std::isfinite(v->num)) return v->num;
-    throw std::runtime_error(std::string("nemochonk hf: missing/invalid number ") + ka + " / " + kb);
-}
+    const Json * find(const char * ks, const char * kf, const char *& key) const {
+        if (sub && sub != &flat) {
+            key = ks;
+            const Json * v = sub->get(ks);
+            return (v && v->kind != Json::Null) ? v : nullptr;
+        }
+        if (sub == &flat) {
+            if (const Json * v = flat.get(ks); v && v->kind != Json::Null) {
+                key = ks;
+                return v;
+            }
+        }
+        if (kf) {
+            key = kf;
+            const Json * v = flat.get(kf);
+            return (v && v->kind != Json::Null) ? v : nullptr;
+        }
+        key = ks;
+        return nullptr;
+    }
 
-float req_f32(const Json & parent, const char * key) {
-    const double d = req_num(parent, key);
-    if (std::fabs(d) > double(std::numeric_limits<float>::max()))
-        throw std::runtime_error(std::string("nemochonk hf: float out of range for ") + key);
-    return float(d);
-}
+    double req_num(const char * ks, const char * kf, const char *& key) const {
+        const Json * v = find(ks, kf, key);
+        if (!v || v->kind != Json::Number || !std::isfinite(v->num))
+            throw std::runtime_error(std::string("nemochonk hf: missing/invalid number ") + key);
+        return v->num;
+    }
 
-float req_f32_any(const Json & a, const char * ka, const Json & b, const char * kb) {
-    const double d = req_num_any(a, ka, b, kb);
-    if (std::fabs(d) > double(std::numeric_limits<float>::max()))
-        throw std::runtime_error(std::string("nemochonk hf: float out of range for ") + ka);
-    return float(d);
-}
+    int req_int(const char * ks, const char * kf, int min_v, int max_v) const {
+        const char * key = ks;
+        const double d = req_num(ks, kf, key);
+        if (std::floor(d) != d || d < double(min_v) || d > double(max_v))
+            throw std::runtime_error(std::string("nemochonk hf: integer out of range for ") + key);
+        return int(d);
+    }
 
-float opt_f32(const Json & parent, const char * key, float def_v) {
-    const Json * v = parent.get(key);
-    if (!v || v->kind == Json::Null) return def_v;
-    if (v->kind != Json::Number || !std::isfinite(v->num) || std::fabs(v->num) > double(std::numeric_limits<float>::max()))
-        throw std::runtime_error(std::string("nemochonk hf: invalid float ") + key);
-    return float(v->num);
-}
+    uint64_t req_u64(const char * ks, const char * kf, uint64_t min_v, uint64_t max_v) const {
+        const char * key = ks;
+        const double d = req_num(ks, kf, key);
+        if (std::floor(d) != d || d < double(min_v) || d > double(max_v))
+            throw std::runtime_error(std::string("nemochonk hf: unsigned integer out of range for ") + key);
+        return uint64_t(d);
+    }
 
-float opt_f32_any(const Json & a, const char * ka, const Json & b, const char * kb, float def_v) {
-    if (const Json * v = a.get(ka); v && v->kind != Json::Null) return opt_f32(a, ka, def_v);
-    if (const Json * v = b.get(kb); v && v->kind != Json::Null) return opt_f32(b, kb, def_v);
-    return def_v;
-}
+    float req_f32(const char * ks, const char * kf = nullptr) const {
+        const char * key = ks;
+        const double d = req_num(ks, kf, key);
+        if (std::fabs(d) > double(std::numeric_limits<float>::max()))
+            throw std::runtime_error(std::string("nemochonk hf: float out of range for ") + key);
+        return float(d);
+    }
 
-int checked_int(double d, const char * key, int min_v, int max_v) {
-    if (std::floor(d) != d || d < double(min_v) || d > double(max_v))
-        throw std::runtime_error(std::string("nemochonk hf: integer out of range for ") + key);
-    return int(d);
-}
+    float opt_f32(const char * ks, const char * kf, float def_v, bool * present = nullptr) const {
+        const char * key = ks;
+        const Json * v = find(ks, kf, key);
+        if (!v) {
+            if (present) *present = false;
+            return def_v;
+        }
+        if (v->kind != Json::Number || !std::isfinite(v->num) ||
+            std::fabs(v->num) > double(std::numeric_limits<float>::max()))
+            throw std::runtime_error(std::string("nemochonk hf: invalid float ") + key);
+        if (present) *present = true;
+        return float(v->num);
+    }
 
-int req_int(const Json & parent, const char * key, int min_v, int max_v) {
-    return checked_int(req_num(parent, key), key, min_v, max_v);
-}
+    std::string req_str(const char * ks, const char * kf = nullptr) const {
+        const char * key = ks;
+        const Json * v = find(ks, kf, key);
+        if (!v || v->kind != Json::String)
+            throw std::runtime_error(std::string("nemochonk hf: missing string ") + key);
+        return v->str;
+    }
 
-int req_int_any(const Json & a, const char * ka, const Json & b, const char * kb, int min_v, int max_v) {
-    return checked_int(req_num_any(a, ka, b, kb), ka, min_v, max_v);
-}
-
-uint64_t req_u64(const Json & parent, const char * key, uint64_t min_v, uint64_t max_v) {
-    const double d = req_num(parent, key);
-    if (std::floor(d) != d || d < double(min_v) || d > double(max_v))
-        throw std::runtime_error(std::string("nemochonk hf: unsigned integer out of range for ") + key);
-    return uint64_t(d);
-}
-
-std::string req_str(const Json & parent, const char * key) {
-    const Json * v = parent.get(key);
-    if (!v || v->kind != Json::String) throw std::runtime_error(std::string("nemochonk hf: missing string ") + key);
-    return v->str;
-}
-
-std::string opt_str(const Json & parent, const char * key, const char * def_v) {
-    const Json * v = parent.get(key);
-    if (!v || v->kind == Json::Null) return def_v;
-    if (v->kind != Json::String) throw std::runtime_error(std::string("nemochonk hf: invalid string ") + key);
-    return v->str;
-}
+    std::string opt_str(const char * ks, const char * kf, const char * def_v) const {
+        const char * key = ks;
+        const Json * v = find(ks, kf, key);
+        if (!v) return def_v;
+        if (v->kind != Json::String)
+            throw std::runtime_error(std::string("nemochonk hf: invalid string ") + key);
+        return v->str;
+    }
+};
 
 float fn_sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 float fn_two_sigmoid(float x) { return 2.0f / (1.0f + std::exp(-x)); }
@@ -243,20 +259,18 @@ HfBlockOrder householder_order(int H, int R, uint64_t block) {
     return o;
 }
 
-// Merge q_conv1d [H*d, k], reordered k_conv1d [H*R*d, k], and v_conv1d [H*R*v, k] (reordered iff reorder_v)
+// Merge q_conv1d [H*d, k], k_conv1d [H*R*d, k], and v_conv1d [H*R*v, k] with their chosen block orders
 // -> F32 [k, total_channels].
 GgufTensor make_merged_conv1d(const HfFolder & h, const std::string & q_name, const std::string & k_name,
                               const std::string & v_name, int H, int d, int v_dim, int R, int conv_k,
-                              bool reorder_v) {
+                              const HfBlockOrder & k_order, const HfBlockOrder & v_order) {
     const uint64_t ch_q = uint64_t(H) * uint64_t(d);
     const uint64_t ch_k = uint64_t(H) * uint64_t(R) * uint64_t(d);
     const uint64_t ch_v = uint64_t(H) * uint64_t(R) * uint64_t(v_dim);
     const uint64_t total_ch = ch_q + ch_k + ch_v;
     const GgufTensor qt = h.values(q_name, GGML_F32, {ch_q, uint64_t(conv_k)});
-    const GgufTensor kt = h.values(k_name, GGML_F32, {ch_k, uint64_t(conv_k)}, nullptr, householder_order(H, R, uint64_t(d)));
-    const GgufTensor vt = reorder_v
-                              ? h.values(v_name, GGML_F32, {ch_v, uint64_t(conv_k)}, nullptr, householder_order(H, R, uint64_t(v_dim)))
-                              : h.values(v_name, GGML_F32, {ch_v, uint64_t(conv_k)});
+    const GgufTensor kt = h.values(k_name, GGML_F32, {ch_k, uint64_t(conv_k)}, nullptr, k_order);
+    const GgufTensor vt = h.values(v_name, GGML_F32, {ch_v, uint64_t(conv_k)}, nullptr, v_order);
     GgufTensor t;
     t.type = GGML_F32;
     t.ne = {uint64_t(conv_k), total_ch};
@@ -273,7 +287,10 @@ GgufTensor make_merged_conv1d(const HfFolder & h, const std::string & q_name, co
     return t;
 }
 
-GgufTensor map_routed_experts(const HfFolder & h, const std::vector<std::string> & mods) {
+GgufTensor map_routed_experts(const HfFolder & h, const std::string & prefix, int n_expert, const char * suffix) {
+    std::vector<std::string> mods;
+    mods.reserve(size_t(n_expert));
+    for (int e = 0; e < n_expert; ++e) mods.push_back(prefix + "experts." + std::to_string(e) + "." + suffix);
     if (!mods.empty() && h.has(mods[0] + ".trellis")) {
         return h.stack(mods, /*require_uniform=*/true);
     }
@@ -284,10 +301,11 @@ GgufTensor map_routed_experts(const HfFolder & h, const std::vector<std::string>
 
 void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     const Json & root = h.config();
-    const std::string pattern = req_str(root, "hybrid_layer_pattern");
+    const CfgView top{&root, root};
+    const std::string pattern = top.req_str("hybrid_layer_pattern");
     int n_megatron = int(pattern.size());
     if (const Json * nl = root.get("n_layers"); nl && nl->kind != Json::Null) {
-        n_megatron = req_int(root, "n_layers", 1, 4096);
+        n_megatron = top.req_int("n_layers", nullptr, 1, 4096);
         if (int(pattern.size()) != n_megatron)
             throw std::runtime_error("nemochonk hf: hybrid_layer_pattern length does not match n_layers");
     } else if (n_megatron < 1 || n_megatron > 4096) {
@@ -296,81 +314,55 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
 
     const auto blocks = parse_nemochonk_hybrid_pattern(pattern, "nemochonk hf");
     const int n_blocks = int(blocks.size());
-    const uint64_t vocab = req_u64(root, "vocab_size", 1, uint64_t(1) << 24);
-    const int dim = req_int_any(root, "dim", root, "hidden_size", 1, 65536);
-    const int head_dim = req_int(root, "head_dim", 1, 512);
-    const int n_heads = req_int_any(root, "n_heads", root, "num_attention_heads", 1, 1024);
-    const int n_kv_heads = req_int_any(root, "n_kv_heads", root, "num_key_value_heads", 1, 1);
-    const int hidden_dim = req_int_any(root, "hidden_dim", root, "intermediate_size", 1, 262144);
-    const float norm_eps = req_f32_any(root, "norm_eps", root, "rms_norm_eps");
-    const float rope_theta = opt_f32(root, "rope_theta", 0.0f);
-    const uint64_t ctx_len = req_u64(root, "max_position_embeddings", 1, uint64_t(1) << 24);
-    const float relu_clamp = opt_f32_any(root, "squared_relu_tanh_clamp_scale", root, "activation_tanh_clamp_scale", 16.0f);
+    const uint64_t vocab = top.req_u64("vocab_size", nullptr, 1, uint64_t(1) << 24);
+    const int dim = top.req_int("dim", "hidden_size", 1, 65536);
+    const int head_dim = top.req_int("head_dim", nullptr, 1, 512);
+    const int n_heads = top.req_int("n_heads", "num_attention_heads", 1, 1024);
+    const int n_kv_heads = top.req_int("n_kv_heads", "num_key_value_heads", 1, 1);
+    const int hidden_dim = top.req_int("hidden_dim", "intermediate_size", 1, 262144);
+    const float norm_eps = top.req_f32("norm_eps", "rms_norm_eps");
+    const float rope_theta = top.opt_f32("rope_theta", nullptr, 0.0f);
+    const uint64_t ctx_len = top.req_u64("max_position_embeddings", nullptr, 1, uint64_t(1) << 24);
+    const float relu_clamp = top.opt_f32("squared_relu_tanh_clamp_scale", "activation_tanh_clamp_scale", 16.0f);
 
-    const Json * dsa_obj = opt_obj(root, "dsa");
-    const int idx_heads = dsa_obj ? req_int(*dsa_obj, "n_heads", 1, 256)
-                                  : req_int(root, "index_n_heads", 1, 256);
-    const int idx_head_dim = dsa_obj ? req_int(*dsa_obj, "head_dim", 1, 512)
-                                     : req_int(root, "index_head_dim", 1, 512);
-    const int idx_topk = dsa_obj ? req_int(*dsa_obj, "topk", 1, 1 << 20)
-                                 : req_int(root, "index_topk", 1, 1 << 20);
-    const float idx_norm_eps = dsa_obj ? req_f32(*dsa_obj, "norm_eps")
-                                       : req_f32(root, "indexer_norm_eps");
+    const CfgView dsa{opt_obj(root, "dsa"), root};
+    const int idx_heads = dsa.req_int("n_heads", "index_n_heads", 1, 256);
+    const int idx_head_dim = dsa.req_int("head_dim", "index_head_dim", 1, 512);
+    const int idx_topk = dsa.req_int("topk", "index_topk", 1, 1 << 20);
+    const float idx_norm_eps = dsa.req_f32("norm_eps", "indexer_norm_eps");
 
-    const Json * moe_obj = opt_obj(root, "moe");
-    const int n_expert = moe_obj ? req_int(*moe_obj, "num_experts", 1, 2048)
-                                 : req_int(root, "n_routed_experts", 1, 2048);
-    const int n_expert_used = moe_obj ? req_int(*moe_obj, "num_experts_per_tok", 1, std::min(n_expert, 64))
-                                      : req_int(root, "num_experts_per_tok", 1, std::min(n_expert, 64));
-    const int n_expert_shared = moe_obj ? req_int(*moe_obj, "num_shared_experts", 0, 1)
-                                        : req_int(root, "n_shared_experts", 0, 1);
-    const int exp_ff = moe_obj ? req_int(*moe_obj, "expert_hidden_dim", 1, 262144)
-                               : req_int(root, "moe_intermediate_size", 1, 262144);
-    const int latent_dim = moe_obj ? req_int(*moe_obj, "expert_latent_dim", 1, 65536)
-                                   : req_int(root, "moe_latent_size", 1, 65536);
-    const float routed_scale = moe_obj ? req_f32(*moe_obj, "routed_scale")
-                                       : req_f32(root, "routed_scaling_factor");
-    const std::string renorm = moe_obj ? opt_str(*moe_obj, "renorm_strategy", "NORMALIZED_SIGMOID")
-                                       : opt_str(root, "renorm_strategy", "NORMALIZED_SIGMOID");
+    const CfgView moe{opt_obj(root, "moe"), root};
+    const int n_expert = moe.req_int("num_experts", "n_routed_experts", 1, 2048);
+    const int n_expert_used = moe.req_int("num_experts_per_tok", "num_experts_per_tok", 1, std::min(n_expert, 64));
+    const int n_expert_shared = moe.req_int("num_shared_experts", "n_shared_experts", 0, 1);
+    const int exp_ff = moe.req_int("expert_hidden_dim", "moe_intermediate_size", 1, 262144);
+    const int latent_dim = moe.req_int("expert_latent_dim", "moe_latent_size", 1, 65536);
+    const float routed_scale = moe.req_f32("routed_scale", "routed_scaling_factor");
+    const std::string renorm = moe.opt_str("renorm_strategy", "renorm_strategy", "NORMALIZED_SIGMOID");
     if (renorm != "NORMALIZED_SIGMOID" && renorm != "NONE" && renorm != "SIGMOID")
         throw std::runtime_error("nemochonk hf: unsupported moe.renorm_strategy '" + renorm + "'");
-    const std::string bias_space = moe_obj ? req_str(*moe_obj, "router_bias_space")
-                                           : req_str(root, "router_bias_space");
+    const std::string bias_space = moe.req_str("router_bias_space", "router_bias_space");
 
     const Json * gdp_obj = opt_obj(root, "gdp");
-    const int gdp_h = gdp_obj ? req_int(*gdp_obj, "n_qk_heads", 1, 1024)
-                              : req_int(root, "linear_num_key_heads", 1, 1024);
-    const int gdp_vh = gdp_obj ? req_int(*gdp_obj, "n_v_heads", 1, 1024)
-                               : req_int(root, "linear_num_value_heads", 1, 1024);
-    const int gdp_dk = gdp_obj ? req_int(*gdp_obj, "qk_head_dim", 1, 4096)
-                               : req_int(root, "linear_key_head_dim", 1, 4096);
-    const int gdp_dv = gdp_obj ? req_int(*gdp_obj, "v_head_dim", 1, 4096)
-                               : req_int(root, "linear_value_head_dim", 1, 4096);
-    const int gdp_conv = gdp_obj ? req_int(*gdp_obj, "conv_kernel_size", 4, 4)
-                                 : req_int(root, "linear_conv_kernel_dim", 4, 4);
-    const int gdp_r = gdp_obj ? req_int(*gdp_obj, "num_householder", 3, 3)
-                              : req_int(root, "linear_num_householder", 3, 3);
+    const CfgView gdp{gdp_obj, root};
+    const int gdp_h = gdp.req_int("n_qk_heads", "linear_num_key_heads", 1, 1024);
+    const int gdp_vh = gdp.req_int("n_v_heads", "linear_num_value_heads", 1, 1024);
+    const int gdp_dk = gdp.req_int("qk_head_dim", "linear_key_head_dim", 1, 4096);
+    const int gdp_dv = gdp.req_int("v_head_dim", "linear_value_head_dim", 1, 4096);
+    const int gdp_conv = gdp.req_int("conv_kernel_size", "linear_conv_kernel_dim", 4, 4);
+    const int gdp_r = gdp.req_int("num_householder", "linear_num_householder", 3, 3);
     if (gdp_h != gdp_vh)
         throw std::runtime_error("nemochonk hf: unsupported GDP configuration (n_qk_heads != n_v_heads)");
-    float decay_min = 0.0f;
     bool has_decay_min = false;
-    if (const Json * dec = gdp_obj ? opt_obj(*gdp_obj, "decay") : nullptr) {
-        if (const Json * lb = dec->get("lower_bound"); lb && lb->kind != Json::Null) {
-            decay_min = opt_f32(*dec, "lower_bound", 0.0f);
-            has_decay_min = true;
-        }
-    } else if (const Json * lb = root.get("linear_decay_lower_bound"); lb && lb->kind != Json::Null) {
-        decay_min = opt_f32(root, "linear_decay_lower_bound", 0.0f);
-        has_decay_min = true;
-    }
+    const CfgView dec{gdp_obj ? opt_obj(*gdp_obj, "decay") : nullptr, root};
+    const float decay_min = dec.opt_f32("lower_bound", "linear_decay_lower_bound", 0.0f, &has_decay_min);
 
     const Json * res_obj = opt_obj(root, "residual");
     const Json * wr_obj = res_obj ? opt_obj(*res_obj, "wide_residual") : nullptr;
-    const int n_stream = wr_obj ? req_int(*wr_obj, "num_residuals", 3, 3)
-                                : req_int(root, "num_residual_streams", 3, 3);
-    const Json * ret_obj = wr_obj ? opt_obj(*wr_obj, "retention") : nullptr;
-    const float max_forget = ret_obj ? req_f32(*ret_obj, "max_forget")
-                                     : req_f32(root, "wide_residual_max_forget");
+    const CfgView wr{wr_obj, root};
+    const int n_stream = wr.req_int("num_residuals", "num_residual_streams", 3, 3);
+    const CfgView ret{wr_obj ? opt_obj(*wr_obj, "retention") : nullptr, root};
+    const float max_forget = ret.req_f32("max_forget", "wide_residual_max_forget");
 
     // Detect model-wide GDP (H, R) layout when EXL3 projections cannot be row-permuted offline by 128-blocks.
     bool v_hr_order = false;
@@ -437,8 +429,38 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     T["hc_head_read.weight"] = h.values("wide_residual_readout.read_logit", GGML_F32, {uint64_t(n_stream)}, fn_sigmoid);
 
     const HfBlockOrder k_order = householder_order(gdp_h, gdp_r, uint64_t(gdp_dk));
-    const HfBlockOrder v_order = householder_order(gdp_h, gdp_r, uint64_t(gdp_dv));
-    const HfBlockOrder beta_order = householder_order(gdp_h, gdp_r, 1u);
+    const HfBlockOrder v_order = v_hr_order ? HfBlockOrder{} : householder_order(gdp_h, gdp_r, uint64_t(gdp_dv));
+    const HfBlockOrder beta_order = beta_hr_order ? HfBlockOrder{} : householder_order(gdp_h, gdp_r, 1u);
+
+    auto map_dsa = [&](const std::string & sm, const std::string & d) {
+        T[d + "attn_q.weight"] = h.matrix(sm + "attention.wq");
+        T[d + "attn_k.weight"] = h.matrix(sm + "attention.wk");
+        T[d + "attn_v.weight"] = h.matrix(sm + "attention.wv");
+        T[d + "attn_output.weight"] = h.matrix(sm + "attention.wo");
+        T[d + "indexer.q_norm.weight"] = h.norm(sm + "attention.indexer.q_input_norm.weight", false);
+        T[d + "indexer.q_norm.bias"] = h.norm(sm + "attention.indexer.q_input_norm.bias", false);
+        T[d + "indexer.k_norm.weight"] = h.norm(sm + "attention.indexer.k_norm.weight", false);
+        T[d + "indexer.k_norm.bias"] = h.norm(sm + "attention.indexer.k_norm.bias", false);
+        T[d + "indexer.attn_q_b.weight"] = h.matrix(sm + "attention.indexer.wq_b");
+        T[d + "indexer.attn_k.weight"] = h.matrix(sm + "attention.indexer.wk");
+        T[d + "indexer.proj.weight"] = h.matrix(sm + "attention.indexer.weights_proj");
+    };
+    auto map_moe = [&](const std::string & sm, const std::string & d, bool require_pre_norm) {
+        if (require_pre_norm || h.has(sm + "shortcut_moe_pre_norm.weight")) {
+            T[d + "ffn_pre_exp_norm.weight"] = h.norm(sm + "shortcut_moe_pre_norm.weight", false);
+        }
+        T[d + "ffn_gate_inp.weight"] = h.matrix(sm + "gate");
+        T[d + "exp_probs_b.bias"] = h.norm(sm + "router_biases", false);
+        T[d + "ffn_latent_down.weight"] = h.matrix(sm + "routed_expert_down_proj");
+        T[d + "ffn_latent_up.weight"] = h.matrix(sm + "routed_expert_up_proj");
+        T[d + "ffn_routed_norm.weight"] = h.norm(sm + "routed_expert_norm.weight", false);
+        if (n_expert_shared > 0) {
+            T[d + "ffn_up_shexp.weight"] = h.matrix(sm + "shared_experts.w1");
+            T[d + "ffn_down_shexp.weight"] = h.matrix(sm + "shared_experts.w2");
+        }
+        T[d + "ffn_up_exps.weight"] = map_routed_experts(h, sm, n_expert, "w1");
+        T[d + "ffn_down_exps.weight"] = map_routed_experts(h, sm, n_expert, "w2");
+    };
 
     for (int b = 0; b < n_blocks; ++b) {
         const auto & blk = blocks[size_t(b)];
@@ -453,32 +475,19 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
         if (blk.is_gdp) {
             T[d + "attn_q.weight"] = h.matrix(sm + "attention.wq");
             T[d + "attn_k.weight"] = h.matrix(sm + "attention.wk", k_order, {});
-            T[d + "attn_v.weight"] = v_hr_order ? h.matrix(sm + "attention.wv")
-                                                : h.matrix(sm + "attention.wv", v_order, {});
+            T[d + "attn_v.weight"] = h.matrix(sm + "attention.wv", v_order, {});
             T[d + "attn_output.weight"] = h.matrix(sm + "attention.wo");
             T[d + "attn_gate.weight"] = h.matrix(sm + "attention.wo_gate");
             T[d + "ssm_alpha.weight"] = h.matrix(sm + "attention.w_decay");
-            T[d + "ssm_beta.weight"] = beta_hr_order ? h.matrix(sm + "attention.w_beta")
-                                                     : h.matrix(sm + "attention.w_beta", beta_order, {});
+            T[d + "ssm_beta.weight"] = h.matrix(sm + "attention.w_beta", beta_order, {});
             T[d + "ssm_a.weight"] = h.values(sm + "attention.decay.A_log", GGML_F32, {uint64_t(gdp_h)}, fn_neg_exp);
             T[d + "ssm_dt.bias"] = h.norm(sm + "attention.decay.dt_bias", false);
             T[d + "ssm_norm.weight"] = h.norm(sm + "attention.o_norm.weight", false);
             T[d + "ssm_conv1d.weight"] = make_merged_conv1d(
                 h, sm + "attention.q_conv1d.weight", sm + "attention.k_conv1d.weight",
-                sm + "attention.v_conv1d.weight", gdp_h, gdp_dk, gdp_dv, gdp_r, gdp_conv,
-                /*reorder_v=*/!v_hr_order);
+                sm + "attention.v_conv1d.weight", gdp_h, gdp_dk, gdp_dv, gdp_r, gdp_conv, k_order, v_order);
         } else {
-            T[d + "attn_q.weight"] = h.matrix(sm + "attention.wq");
-            T[d + "attn_k.weight"] = h.matrix(sm + "attention.wk");
-            T[d + "attn_v.weight"] = h.matrix(sm + "attention.wv");
-            T[d + "attn_output.weight"] = h.matrix(sm + "attention.wo");
-            T[d + "indexer.q_norm.weight"] = h.norm(sm + "attention.indexer.q_input_norm.weight", false);
-            T[d + "indexer.q_norm.bias"] = h.norm(sm + "attention.indexer.q_input_norm.bias", false);
-            T[d + "indexer.k_norm.weight"] = h.norm(sm + "attention.indexer.k_norm.weight", false);
-            T[d + "indexer.k_norm.bias"] = h.norm(sm + "attention.indexer.k_norm.bias", false);
-            T[d + "indexer.attn_q_b.weight"] = h.matrix(sm + "attention.indexer.wq_b");
-            T[d + "indexer.attn_k.weight"] = h.matrix(sm + "attention.indexer.wk");
-            T[d + "indexer.proj.weight"] = h.matrix(sm + "attention.indexer.weights_proj");
+            map_dsa(sm, d);
         }
 
         if (blk.has_dense || blk.has_moe) {
@@ -492,27 +501,7 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
                 T[d + "ffn_down.weight"] = h.matrix(sf + "ffn.ffn.w2");
             } else {
                 T[d + "hc_moe_read.weight"] = h.values(sm + "shortcut_moe_reader.read_logit", GGML_F32, {uint64_t(n_stream)}, fn_sigmoid);
-                T[d + "ffn_pre_exp_norm.weight"] = h.norm(sm + "shortcut_moe_pre_norm.weight", false);
-                T[d + "ffn_gate_inp.weight"] = h.matrix(sm + "gate");
-                T[d + "exp_probs_b.bias"] = h.norm(sm + "router_biases", false);
-                T[d + "ffn_latent_down.weight"] = h.matrix(sm + "routed_expert_down_proj");
-                T[d + "ffn_latent_up.weight"] = h.matrix(sm + "routed_expert_up_proj");
-                T[d + "ffn_routed_norm.weight"] = h.norm(sm + "routed_expert_norm.weight", false);
-                if (n_expert_shared > 0) {
-                    T[d + "ffn_up_shexp.weight"] = h.matrix(sm + "shared_experts.w1");
-                    T[d + "ffn_down_shexp.weight"] = h.matrix(sm + "shared_experts.w2");
-                }
-
-                std::vector<std::string> w1_mods, w2_mods;
-                w1_mods.reserve(size_t(n_expert));
-                w2_mods.reserve(size_t(n_expert));
-                for (int e = 0; e < n_expert; ++e) {
-                    const std::string ep = sm + "experts." + std::to_string(e) + ".";
-                    w1_mods.push_back(ep + "w1");
-                    w2_mods.push_back(ep + "w2");
-                }
-                T[d + "ffn_up_exps.weight"] = map_routed_experts(h, w1_mods);
-                T[d + "ffn_down_exps.weight"] = map_routed_experts(h, w2_mods);
+                map_moe(sm, d, /*require_pre_norm=*/true);
             }
         }
     }
@@ -521,10 +510,11 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
     if (mtp && mtp->kind != Json::Null && mtp->kind != Json::Object)
         throw std::runtime_error("nemochonk hf: 'mtp' must be an object or null");
     if (h.has("mtp_linear.weight") || h.has("mtp_linear.trellis") || h.has("mtp_layers.0.attention_norm.weight")) {
+        const CfgView mtp_v{mtp && mtp->kind == Json::Object ? mtp : nullptr, root};
         const Json * nl = (mtp && mtp->kind == Json::Object) ? mtp->get("n_layers") : nullptr;
         const Json * dp = (mtp && mtp->kind == Json::Object) ? mtp->get("depth") : nullptr;
-        const int mtp_layers = (nl && nl->kind != Json::Null) ? req_int(*mtp, "n_layers", 1, 1) : 1;
-        const int mtp_depth = (dp && dp->kind != Json::Null) ? req_int(*mtp, "depth", 1, 8) : 3;
+        const int mtp_layers = (nl && nl->kind != Json::Null) ? mtp_v.req_int("n_layers", nullptr, 1, 1) : 1;
+        const int mtp_depth = (dp && dp->kind != Json::Null) ? mtp_v.req_int("depth", nullptr, 1, 8) : 3;
         f.kv[A + "mtp.layer_count"].num = double(mtp_layers);
         f.kv[A + "mtp.depth"].num = double(mtp_depth);
         f.kv[A + "mtp.expert_feed_forward_length"].num = double(exp_ff);
@@ -537,46 +527,15 @@ void hf_map_nemochonk(const HfFolder & h, GgufFile & f) {
         const std::string sm = "mtp_layers.0.";
         const std::string d = "mtp.0.";
         T[d + "attn_norm.weight"] = h.norm(sm + "attention_norm.weight", false);
-        T[d + "attn_q.weight"] = h.matrix(sm + "attention.wq");
-        T[d + "attn_k.weight"] = h.matrix(sm + "attention.wk");
-        T[d + "attn_v.weight"] = h.matrix(sm + "attention.wv");
-        T[d + "attn_output.weight"] = h.matrix(sm + "attention.wo");
-        T[d + "indexer.q_norm.weight"] = h.norm(sm + "attention.indexer.q_input_norm.weight", false);
-        T[d + "indexer.q_norm.bias"] = h.norm(sm + "attention.indexer.q_input_norm.bias", false);
-        T[d + "indexer.k_norm.weight"] = h.norm(sm + "attention.indexer.k_norm.weight", false);
-        T[d + "indexer.k_norm.bias"] = h.norm(sm + "attention.indexer.k_norm.bias", false);
-        T[d + "indexer.attn_q_b.weight"] = h.matrix(sm + "attention.indexer.wq_b");
-        T[d + "indexer.attn_k.weight"] = h.matrix(sm + "attention.indexer.wk");
-        T[d + "indexer.proj.weight"] = h.matrix(sm + "attention.indexer.weights_proj");
-
+        map_dsa(sm, d);
         T[d + "ffn_norm.weight"] = h.norm(sm + "ffn_norm.weight", false);
-        if (h.has(sm + "shortcut_moe_pre_norm.weight")) {
-            T[d + "ffn_pre_exp_norm.weight"] = h.norm(sm + "shortcut_moe_pre_norm.weight", false);
-        }
-        T[d + "ffn_gate_inp.weight"] = h.matrix(sm + "gate");
-        T[d + "exp_probs_b.bias"] = h.norm(sm + "router_biases", false);
-        T[d + "ffn_latent_down.weight"] = h.matrix(sm + "routed_expert_down_proj");
-        T[d + "ffn_latent_up.weight"] = h.matrix(sm + "routed_expert_up_proj");
-        T[d + "ffn_routed_norm.weight"] = h.norm(sm + "routed_expert_norm.weight", false);
-        if (n_expert_shared > 0) {
-            T[d + "ffn_up_shexp.weight"] = h.matrix(sm + "shared_experts.w1");
-            T[d + "ffn_down_shexp.weight"] = h.matrix(sm + "shared_experts.w2");
-        }
-        std::vector<std::string> w1_mods, w2_mods;
-        w1_mods.reserve(size_t(n_expert));
-        w2_mods.reserve(size_t(n_expert));
-        for (int e = 0; e < n_expert; ++e) {
-            const std::string ep = sm + "experts." + std::to_string(e) + ".";
-            w1_mods.push_back(ep + "w1");
-            w2_mods.push_back(ep + "w2");
-        }
-        T[d + "ffn_up_exps.weight"] = map_routed_experts(h, w1_mods);
-        T[d + "ffn_down_exps.weight"] = map_routed_experts(h, w2_mods);
+        map_moe(sm, d, /*require_pre_norm=*/false);
     }
 
     if (std::filesystem::exists(h.dir() / "tekken.json")) {
         h.tekken_tokenizer(f, vocab);
-    } else if (std::filesystem::exists(h.dir() / "tokenizer.json")) {
+    } else if (std::filesystem::exists(h.dir() / "tokenizer.json") &&
+               std::filesystem::exists(h.dir() / "tokenizer_config.json")) {
         h.tokenizer(f, "tekken", vocab);
     }
     if (!f.has("tokenizer.chat_template")) {

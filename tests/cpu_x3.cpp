@@ -1,4 +1,5 @@
 #include "cpu_x3.hpp"
+#include "x3_record.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -51,15 +52,20 @@ void test_body_parse() {
     check(!x3_body_parse(nullptr, 10000, 128, 128, bad), "rejects null body");
 }
 
-void test_kh_vs_scalar(int kh, int m) {
-    constexpr int R = 256, C = 256;
-    const size_t words = size_t(8 * kh);
-    const size_t tb = size_t(R / 16) * size_t(C / 16) * words * 2u;
-    const size_t body_bytes = tb + (size_t(R) + size_t(C)) * 2u;
+std::vector<uint16_t> make_random_x3_body(int rows, int cols, int kh) {
+    const size_t tb = size_t(rows / 16) * size_t(cols / 16) * size_t(8 * kh) * 2u;
+    const size_t body_bytes = tb + (size_t(rows) + size_t(cols)) * 2u;
     std::vector<uint16_t> buf(body_bytes / 2u);
     for (size_t i = 0; i < tb / 2u; ++i) buf[i] = uint16_t(lcg() >> 16);
     for (size_t i = tb / 2u; i < buf.size(); ++i)
         buf[i] = f32_to_fp16(0.25f + float(lcg() & 255u) * (0.75f / 255.0f));
+    return buf;
+}
+
+void test_kh_vs_scalar(int kh, int m) {
+    constexpr int R = 256, C = 256;
+    const auto buf = make_random_x3_body(R, C, kh);
+    const size_t body_bytes = buf.size() * 2u;
 
     X3BodyView view;
     check(x3_body_parse(buf.data(), body_bytes, R, C, view), "parse body");
@@ -144,13 +150,8 @@ void test_kh_vs_scalar(int kh, int m) {
 
 void test_dequant_f32(int kh) {
     constexpr int R = 256, C = 256;
-    const size_t words = size_t(8 * kh);
-    const size_t tb = size_t(R / 16) * size_t(C / 16) * words * 2u;
-    const size_t body_bytes = tb + (size_t(R) + size_t(C)) * 2u;
-    std::vector<uint16_t> buf(body_bytes / 2u);
-    for (size_t i = 0; i < tb / 2u; ++i) buf[i] = uint16_t(lcg() >> 16);
-    for (size_t i = tb / 2u; i < buf.size(); ++i)
-        buf[i] = f32_to_fp16(0.25f + float(lcg() & 255u) * (0.75f / 255.0f));
+    const auto buf = make_random_x3_body(R, C, kh);
+    const size_t body_bytes = buf.size() * 2u;
 
     X3BodyView view;
     check(x3_body_parse(buf.data(), body_bytes, R, C, view), "dequant parse body");
@@ -184,6 +185,57 @@ void test_dequant_f32(int kh) {
     }
 }
 
+void test_dequant_records_f32() {
+    constexpr int R0 = 128, R1 = 128, R = R0 + R1, C = 256;
+    const auto b0 = make_random_x3_body(R0, C, /*kh=*/6);
+    const auto b1 = make_random_x3_body(R1, C, /*kh=*/8);
+    auto append_rec = [](std::vector<char> & dst, const std::vector<uint16_t> & body,
+                         uint32_t rows, uint32_t cols, uint32_t words, uint16_t flags = 0) {
+        const tqllm::X3Record rec = tqllm::x3_record_make(rows, cols, words, tqllm::X3_CODEC_MUL1, flags);
+        const size_t at = dst.size();
+        dst.resize(at + sizeof(rec) + body.size() * 2u);
+        std::memcpy(dst.data() + at, &rec, sizeof(rec));
+        std::memcpy(dst.data() + at + sizeof(rec), body.data(), body.size() * 2u);
+    };
+    std::vector<char> multi;
+    append_rec(multi, b0, R0, C, 48);
+    append_rec(multi, b1, R1, C, 64);
+
+    std::vector<float> got(size_t(R) * size_t(C), 0.0f), ref(size_t(R) * size_t(C), 0.0f);
+    x3_dequant_records_f32(multi.data(), multi.size(), got.data(), R, C, "test_multi");
+
+    X3BodyView v0{}, v1{};
+    check(x3_body_parse(b0.data(), b0.size() * 2u, R0, C, v0), "parse rec 0");
+    check(x3_body_parse(b1.data(), b1.size() * 2u, R1, C, v1), "parse rec 1");
+    x3_dequant_f32(v0, ref.data());
+    x3_dequant_f32(v1, ref.data() + size_t(R0) * size_t(C));
+    check(got == ref, "multi-record x3_dequant_records_f32 exact match");
+
+    auto expect_throw = [&](const std::vector<char> & bad, int64_t rows, int64_t cols, const char * msg) {
+        std::vector<float> tmp(size_t(std::max<int64_t>(1, rows * cols)), 0.0f);
+        bool threw = false;
+        try { x3_dequant_records_f32(bad.data(), bad.size(), tmp.data(), rows, cols, msg); }
+        catch (const std::runtime_error &) { threw = true; }
+        check(threw, msg);
+    };
+
+    // Reject nonzero flags, invalid words, truncated payload, row overrun, and row total mismatch.
+    std::vector<char> bad_flags;
+    append_rec(bad_flags, b0, R0, C, 48, /*flags=*/1);
+    expect_throw(bad_flags, R0, C, "rejects nonzero X3Record flags");
+
+    std::vector<char> bad_words;
+    append_rec(bad_words, b0, R0, C, 8);
+    expect_throw(bad_words, R0, C, "rejects out-of-range X3Record words");
+
+    std::vector<char> trunc = multi;
+    trunc.pop_back();
+    expect_throw(trunc, R, C, "rejects truncated X3Record payload");
+
+    expect_throw(multi, R0, C, "rejects X3Record rows exceeding tensor rows");
+    expect_throw(multi, R + 128, C, "rejects X3Record row total mismatch");
+}
+
 }  // namespace
 
 int main() try {
@@ -192,6 +244,7 @@ int main() try {
         for (int m : {1, 2, 3, 4, 5, 6, 7}) test_kh_vs_scalar(kh, m);
         test_dequant_f32(kh);
     }
+    test_dequant_records_f32();
     std::puts("cpu_x3: ok");
     return 0;
 } catch (const std::exception & e) {

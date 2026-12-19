@@ -1,5 +1,6 @@
 // CPU exact matvec / matmul for X3 (EXL3 mul1 trellis) expert projections (see cpu_x3.hpp).
 #include "cpu_x3.hpp"
+#include "x3_record.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1244,7 +1245,7 @@ void x3_dequant_f32(const X3BodyView & w, float * out_row_major) {
                 for (int ntl = 0; ntl < 8; ++ntl) {
                     const int nt = rb * 8 + ntl;
                     const uint32_t * tile = reinterpret_cast<const uint32_t *>(
-                        w.trellis + size_t(kt * tiles_n + nt) * size_t(words));
+                        w.trellis + (size_t(kt) * size_t(tiles_n) + size_t(nt)) * size_t(words));
                     for (int lane = 0; lane < 32; ++lane) {
                         uint32_t win[8];
                         mul1_extract8_generic(tile, w.kh, lane * 8, win);
@@ -1283,6 +1284,38 @@ void x3_dequant_f32(const X3BodyView & w, float * out_row_major) {
             }
         }
     }
+}
+
+void x3_dequant_records_f32(const void * raw, size_t raw_bytes, float * dst, int64_t rows, int64_t cols,
+                            const std::string & name) {
+    if (!raw || !dst || rows <= 0 || cols <= 0)
+        throw std::runtime_error("cpu_x3: invalid X3 decode arguments for " + name);
+    const auto * bytes = static_cast<const uint8_t *>(raw);
+    size_t pos = 0;
+    int64_t row_off = 0;
+    while (pos < raw_bytes) {
+        if (raw_bytes - pos < sizeof(X3Record))
+            throw std::runtime_error("cpu_x3: truncated X3Record in " + name);
+        X3Record rec{};
+        std::memcpy(&rec, bytes + pos, sizeof(rec));
+        if (!x3_record_valid(rec) || rec.codec != X3_CODEC_MUL1 || rec.flags != 0u)
+            throw std::runtime_error("cpu_x3: unsupported X3Record in " + name);
+        if (int64_t(rec.cols) != cols || (rec.rows % 128u) != 0u || (rec.cols % 128u) != 0u ||
+            rec.rows > uint32_t(rows - row_off) || rec.words < 16u || rec.words > 96u || (rec.words % 8u) != 0u)
+            throw std::runtime_error("cpu_x3: X3Record shape mismatch in " + name);
+        const size_t tb = size_t(rec.rows / 16u) * size_t(rec.cols / 16u) * size_t(rec.words) * 2u;
+        const size_t body_bytes = tb + (size_t(rec.rows) + size_t(rec.cols)) * 2u;
+        if (body_bytes > raw_bytes - pos - sizeof(X3Record))
+            throw std::runtime_error("cpu_x3: X3Record payload overrun in " + name);
+        X3BodyView view{};
+        if (!x3_body_parse(bytes + pos + sizeof(X3Record), body_bytes, int(rec.rows), int(rec.cols), view))
+            throw std::runtime_error("cpu_x3: invalid X3 mul1 body in " + name);
+        x3_dequant_f32(view, dst + size_t(row_off) * size_t(cols));
+        row_off += int64_t(rec.rows);
+        pos += sizeof(X3Record) + body_bytes;
+    }
+    if (row_off != rows)
+        throw std::runtime_error("cpu_x3: X3Record total rows mismatch for " + name);
 }
 
 }}  // namespace tqllm::cpu

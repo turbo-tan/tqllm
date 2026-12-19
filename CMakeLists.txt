@@ -176,7 +176,7 @@ target_include_directories(test-cpu-kquant PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/s
 add_test(NAME cpu-kquant COMMAND test-cpu-kquant)
 set_tests_properties(cpu-kquant PROPERTIES LABELS cpu)
 add_executable(test-cpu-x3 tests/cpu_x3.cpp src/experts/cpu_x3.cpp)  # X3 mul1 experts on the CPU (EXL3)
-target_include_directories(test-cpu-x3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts)
+target_include_directories(test-cpu-x3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 add_test(NAME cpu-x3 COMMAND test-cpu-x3)
 set_tests_properties(cpu-x3 PROPERTIES LABELS cpu)
 add_executable(test-cpu-iq tests/cpu_iq.cpp $<TARGET_OBJECTS:tqllm-cpu-experts-host> $<TARGET_OBJECTS:tqllm-dequant-host>)  # bank-packed IQ/Q2_K/Q3_K/NVFP4G experts on the CPU

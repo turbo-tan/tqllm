@@ -3,7 +3,6 @@
 #include "cpu_x3.hpp"
 #include "dequant.hpp"
 #include "nemochonk_pattern.hpp"
-#include "x3_record.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -179,6 +178,8 @@ NemoChonkConfig nemochonk_parse_config(const GgufFile & g) {
     }
     cfg.gdp_v_hr_order = g.has("nemochonk.ssm.v_hr_order") && g.num("nemochonk.ssm.v_hr_order") != 0.0;
     cfg.gdp_beta_hr_order = g.has("nemochonk.ssm.beta_hr_order") && g.num("nemochonk.ssm.beta_hr_order") != 0.0;
+    if (cfg.dialect == NemoChonkDialect::Maya && (cfg.gdp_v_hr_order || cfg.gdp_beta_hr_order))
+        throw std::runtime_error("nemochonk: ssm.v_hr_order/beta_hr_order are unsupported in Maya dialect");
 
     cfg.hc_mult = int_any({"nemochonk.hyper_connection.count", "nemochonk.params.residual.wide_residual.num_residuals"}, 3, false, 1, 16);
     cfg.hc_max_forget = f32_any({"nemochonk.params.residual.wide_residual.retention.max_forget"}, 0.1);
@@ -550,6 +551,15 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
     const bool maya = cfg.dialect == NemoChonkDialect::Maya;
     const std::vector<uint64_t> mix_ne = maya ? std::vector<uint64_t>{S} : std::vector<uint64_t>{S, S};
 
+    auto check_expert_tensor = [&](const std::string & name, const std::vector<uint64_t> & expect) {
+        check_tensor(g, name, expect);
+        const auto & t = g.tensors.at(name);
+        if (t.type == GGML_X3 && !t.make_slice) {
+            throw std::runtime_error("nemochonk: physical GGUF X3 expert tensor " + name +
+                                     " is unsupported (use an HF EXL3 folder or non-X3 GGUF sidecar)");
+        }
+    };
+
     check_tensor(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd), {H, V});
     check_tensor(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output), {H, V});
     check_tensor(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::OutputNorm), {H});
@@ -623,8 +633,8 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
                 check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnLatentDown), {H, L});
                 check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnLatentUp), {L, H});
                 check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnRoutedNorm), {L});
-                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps), {L, F, E});
-                check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps), {F, L, E});
+                check_expert_tensor(nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps), {L, F, E});
+                check_expert_tensor(nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps), {F, L, E});
                 if (cfg.n_expert_shared > 0) {
                     check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpShexp), {H, F});
                     check_tensor(g, nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownShexp), {F, H});
@@ -665,46 +675,13 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg) 
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnLatentDown), {H, L});
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnLatentUp), {L, H});
         check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnRoutedNorm), {L});
-        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps), {L, F, E});
-        check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps), {F, L, E});
+        check_expert_tensor(nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps), {L, F, E});
+        check_expert_tensor(nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps), {F, L, E});
         if (cfg.n_expert_shared > 0) {
             check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpShexp), {H, F});
             check_tensor(g, nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownShexp), {F, H});
         }
     }
-}
-
-void nemochonk_dequant_x3_records(const void * raw, size_t raw_bytes, float * dst, int64_t rows, int64_t cols,
-                                  const std::string & name) {
-    if (!raw || !dst || rows <= 0 || cols <= 0)
-        throw std::runtime_error("nemochonk: invalid X3 decode arguments for " + name);
-    const auto * bytes = static_cast<const uint8_t *>(raw);
-    size_t pos = 0;
-    int64_t row_off = 0;
-    while (pos < raw_bytes) {
-        if (raw_bytes - pos < sizeof(X3Record))
-            throw std::runtime_error("nemochonk: truncated X3Record in " + name);
-        X3Record rec{};
-        std::memcpy(&rec, bytes + pos, sizeof(rec));
-        if (!x3_record_valid(rec) || rec.codec != X3_CODEC_MUL1)
-            throw std::runtime_error("nemochonk: unsupported X3Record in " + name);
-        if (int64_t(rec.cols) != cols || (rec.rows % 128u) != 0u || (rec.cols % 128u) != 0u)
-            throw std::runtime_error("nemochonk: X3Record shape mismatch in " + name);
-        const size_t tb = size_t(rec.rows / 16u) * size_t(rec.cols / 16u) * size_t(rec.words) * 2u;
-        const size_t body_bytes = tb + (size_t(rec.rows) + size_t(rec.cols)) * 2u;
-        if (pos + sizeof(X3Record) + body_bytes > raw_bytes)
-            throw std::runtime_error("nemochonk: X3Record payload overrun in " + name);
-        if (row_off + int64_t(rec.rows) > rows)
-            throw std::runtime_error("nemochonk: X3Record rows exceed tensor shape in " + name);
-        cpu::X3BodyView view{};
-        if (!cpu::x3_body_parse(bytes + pos + sizeof(X3Record), body_bytes, int(rec.rows), int(rec.cols), view))
-            throw std::runtime_error("nemochonk: invalid X3 mul1 body in " + name);
-        cpu::x3_dequant_f32(view, dst + size_t(row_off) * size_t(cols));
-        row_off += int64_t(rec.rows);
-        pos += sizeof(X3Record) + body_bytes;
-    }
-    if (row_off != rows)
-        throw std::runtime_error("nemochonk: X3Record total rows mismatch for " + name);
 }
 
 std::vector<float> nemochonk_read_f32_tensor(const GgufFile & g, const std::string & name) {
@@ -722,7 +699,7 @@ std::vector<float> nemochonk_read_f32_tensor(const GgufFile & g, const std::stri
             throw std::runtime_error("nemochonk: X3 tensor must be >= 2D: " + name);
         const int64_t cols = int64_t(t.ne[0]);
         const int64_t rows = int64_t(ne / t.ne[0]);
-        nemochonk_dequant_x3_records(raw.data(), raw.size(), out.data(), rows, cols, name);
+        cpu::x3_dequant_records_f32(raw.data(), raw.size(), out.data(), rows, cols, name);
         return out;
     }
     if (t.ne.size() >= 2 && t.ne[0] > 0) {
@@ -856,26 +833,30 @@ void nemochonk_overlay_mtp_gguf(GgufFile & base, const std::string & mtp_path) {
     if (!sidecar.has("general.architecture") || !nemochonk_is_arch(sidecar.str("general.architecture")))
         throw std::runtime_error("nemochonk: MTP sidecar GGUF is not a nemochonk model: " + mtp_path);
 
-    auto check_eq = [&](const char * key, int expect) {
-        if (!sidecar.has(key)) return;
-        const double v = sidecar.num(key);
-        if (!std::isfinite(v) || std::floor(v) != v || int(v) != expect) {
+    const std::pair<const char *, int> checks[] = {
+        {"nemochonk.embedding_length", base_cfg.hidden},
+        {"nemochonk.vocab_size", base_cfg.vocab},
+        {"nemochonk.attention.head_count", base_cfg.n_head},
+        {"nemochonk.attention.key_length", base_cfg.head_dim},
+        {"nemochonk.attention.value_length", base_cfg.head_dim},
+        {"nemochonk.attention.indexer.head_count", base_cfg.idx_n_head},
+        {"nemochonk.attention.indexer.key_length", base_cfg.idx_head_dim},
+        {"nemochonk.attention.indexer.top_k", base_cfg.idx_top_k},
+        {"nemochonk.expert_count", base_cfg.n_expert},
+        {"nemochonk.expert_used_count", base_cfg.n_expert_used},
+        {"nemochonk.expert_shared_count", base_cfg.n_expert_shared},
+        {"nemochonk.moe_latent_size", base_cfg.moe_latent_dim},
+    };
+    for (const auto & [key, expect] : checks) {
+        const auto it = sidecar.kv.find(key);
+        if (it == sidecar.kv.end()) continue;
+        const double v = it->second.num;
+        if (!it->second.str.empty() || !it->second.arr.empty() || !it->second.strs.empty() ||
+            !std::isfinite(v) || v != double(expect)) {
             throw std::runtime_error(std::string("nemochonk: MTP sidecar mismatch for ") + key +
                                      " (expected " + std::to_string(expect) + "): " + mtp_path);
         }
-    };
-    check_eq("nemochonk.embedding_length", base_cfg.hidden);
-    check_eq("nemochonk.vocab_size", base_cfg.vocab);
-    check_eq("nemochonk.attention.head_count", base_cfg.n_head);
-    check_eq("nemochonk.attention.key_length", base_cfg.head_dim);
-    check_eq("nemochonk.attention.value_length", base_cfg.head_dim);
-    check_eq("nemochonk.attention.indexer.head_count", base_cfg.idx_n_head);
-    check_eq("nemochonk.attention.indexer.key_length", base_cfg.idx_head_dim);
-    check_eq("nemochonk.attention.indexer.top_k", base_cfg.idx_top_k);
-    check_eq("nemochonk.expert_count", base_cfg.n_expert);
-    check_eq("nemochonk.expert_used_count", base_cfg.n_expert_used);
-    check_eq("nemochonk.expert_shared_count", base_cfg.n_expert_shared);
-    check_eq("nemochonk.moe_latent_size", base_cfg.moe_latent_dim);
+    }
 
     const std::string blk_prefix = "blk." + std::to_string(base_cfg.n_layer) + ".";
     const bool sidecar_blk = sidecar.tensors.count(blk_prefix + "nextn.eh_proj.weight") > 0;
@@ -911,60 +892,57 @@ void nemochonk_overlay_mtp_gguf(GgufFile & base, const std::string & mtp_path) {
                                  std::to_string(base_cfg.ff_exp_default) + ")");
     }
 
+    // Stage mutations into a local copy so validation errors never leave `base` partially mutated.
+    GgufFile staged = base;
+
     // Strip any pre-existing MTP tensors so -md cleanly overrides an embedded MTP head.
-    for (auto it = base.tensors.begin(); it != base.tensors.end();) {
+    for (auto it = staged.tensors.begin(); it != staged.tensors.end();) {
         if (it->first.rfind("mtp.", 0) == 0 || it->first.rfind(blk_prefix, 0) == 0) {
-            it = base.tensors.erase(it);
+            it = staged.tensors.erase(it);
         } else {
             ++it;
         }
     }
 
-    size_t copied = 0;
     for (const auto & kv : sidecar.tensors) {
         if (kv.first.rfind(src_prefix, 0) != 0) continue;
         GgufTensor t = kv.second;
         if (t.file.empty() && !t.built()) t.file = sidecar.path;
-        base.tensors[kv.first] = std::move(t);
-        ++copied;
+        staged.tensors[kv.first] = std::move(t);
     }
-    if (copied == 0)
-        throw std::runtime_error("nemochonk: no MTP tensors copied from sidecar " + mtp_path);
 
-    auto set_layer_arr = [&](const char * key, auto base_val_fn, double mtp_val, bool append_mtp) {
-        std::vector<double> arr(size_t(base_cfg.n_layer) + (append_mtp ? 1u : 0u), 0.0);
+    auto set_layer_arr = [&](const char * key, auto base_val_fn, double mtp_val) {
+        std::vector<double> arr(size_t(base_cfg.n_layer) + (sidecar_blk ? 1u : 0u), 0.0);
         for (int i = 0; i < base_cfg.n_layer; ++i) arr[size_t(i)] = double(base_val_fn(base_cfg.layers[size_t(i)]));
-        if (append_mtp) arr[size_t(base_cfg.n_layer)] = mtp_val;
+        if (sidecar_blk) arr[size_t(base_cfg.n_layer)] = mtp_val;
         GgufValue v{};
         v.arr = std::move(arr);
-        base.kv[key] = std::move(v);
+        staged.kv[key] = std::move(v);
     };
 
     if (sidecar_blk) {
-        base.kv["nemochonk.block_count"].num = double(base_cfg.n_layer + 1);
-        base.kv["nemochonk.nextn_predict_layers"].num = 1.0;
-        base.kv.erase("nemochonk.mtp.layer_count");
-        base.kv.erase("nemochonk.mtp.expert_feed_forward_length");
-        set_layer_arr("nemochonk.attention.head_count_kv", [](const NemoChonkLayerCfg & l) { return l.n_kv_heads; }, 1.0, true);
-        set_layer_arr("nemochonk.feed_forward_length", [](const NemoChonkLayerCfg & l) { return l.ff_dense; }, 0.0, true);
-        set_layer_arr("nemochonk.expert_feed_forward_length", [](const NemoChonkLayerCfg & l) { return l.ff_exp; }, double(mtp_ff_exp), true);
+        staged.kv["nemochonk.block_count"].num = double(base_cfg.n_layer + 1);
+        staged.kv["nemochonk.nextn_predict_layers"].num = 1.0;
+        staged.kv.erase("nemochonk.mtp.layer_count");
+        staged.kv.erase("nemochonk.mtp.expert_feed_forward_length");
     } else {
-        base.kv["nemochonk.block_count"].num = double(base_cfg.n_layer);
-        base.kv["nemochonk.nextn_predict_layers"].num = 0.0;
-        base.kv["nemochonk.mtp.layer_count"].num = 1.0;
-        base.kv["nemochonk.mtp.expert_feed_forward_length"].num = double(mtp_ff_exp);
-        set_layer_arr("nemochonk.attention.head_count_kv", [](const NemoChonkLayerCfg & l) { return l.n_kv_heads; }, 0.0, false);
-        set_layer_arr("nemochonk.feed_forward_length", [](const NemoChonkLayerCfg & l) { return l.ff_dense; }, 0.0, false);
-        set_layer_arr("nemochonk.expert_feed_forward_length", [](const NemoChonkLayerCfg & l) { return l.ff_exp; }, 0.0, false);
+        staged.kv["nemochonk.block_count"].num = double(base_cfg.n_layer);
+        staged.kv["nemochonk.nextn_predict_layers"].num = 0.0;
+        staged.kv["nemochonk.mtp.layer_count"].num = 1.0;
+        staged.kv["nemochonk.mtp.expert_feed_forward_length"].num = double(mtp_ff_exp);
     }
+    set_layer_arr("nemochonk.attention.head_count_kv", [](const NemoChonkLayerCfg & l) { return l.n_kv_heads; }, 1.0);
+    set_layer_arr("nemochonk.feed_forward_length", [](const NemoChonkLayerCfg & l) { return l.ff_dense; }, 0.0);
+    set_layer_arr("nemochonk.expert_feed_forward_length", [](const NemoChonkLayerCfg & l) { return l.ff_exp; }, double(mtp_ff_exp));
     if (sidecar.has("nemochonk.mtp.depth")) {
-        base.kv["nemochonk.mtp.depth"].num = sidecar.num("nemochonk.mtp.depth");
-    } else if (!base.has("nemochonk.mtp.depth")) {
-        base.kv["nemochonk.mtp.depth"].num = 3.0;
+        staged.kv["nemochonk.mtp.depth"].num = sidecar.num("nemochonk.mtp.depth");
+    } else if (!staged.has("nemochonk.mtp.depth")) {
+        staged.kv["nemochonk.mtp.depth"].num = 3.0;
     }
 
-    const NemoChonkConfig merged = nemochonk_parse_config(base);
-    nemochonk_validate_schema(base, merged);
+    const NemoChonkConfig merged = nemochonk_parse_config(staged);
+    nemochonk_validate_schema(staged, merged);
+    base = std::move(staged);
 }
 
 }  // namespace tqllm
