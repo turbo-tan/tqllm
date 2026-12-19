@@ -2,6 +2,18 @@
 
 [Documentation](README.md) / [Project home](../README.md)
 
+## tqLLM 3.5.0 (2026-12-19) - Muse-Glimmer-1.5-30B
+
+Single RTX 3090 (`sm_86`, `--context 8192 --np 1 --mmproj`). Held-out KLD vs BF16 is measured across `16,112` positions on GB10 (`BF16 (ref)` PPL `7.7986`).
+
+| Variant | Size (file bpw) | KLD vs BF16 (mean / med) | Top1 | GSM8K-200 | 3090 warm dec | 5.2K prefill | Peak VRAM (w/ mmproj) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `BF16 (ref)` | - | `0.00385 / 0.00012` | `98.92%` | - | - | - | - |
+| `TQ_XS` | `11.80 GB` (`3.39`) | `0.10554 / 0.01577` | `89.85%` | `98.0% (196/200)` | `46.9 tok/s` (`152.1` w/ DFlash2) | `2,473.8 tok/s` | `14,606 MiB` |
+| `TQ_S` | `11.97 GB` (`3.44`) | `0.10399 / 0.01483` | `89.94%` | `98.0% (196/200)` | `46.8 tok/s` (`155.9` w/ DFlash2) | `2,482.9 tok/s` | `14,726 MiB` |
+| `TQ_M` | `12.52 GB` (`3.60`) | `0.07286 / 0.00988` | `92.18%` | `98.0% (196/200)` | `46.4 tok/s` (`122.8` w/ DFlash2) | `2,469.2 tok/s` | `15,248 MiB` |
+| `TQ_L` | `15.12 GB` (`4.34`) | `0.03788 / 0.00353` | `95.20%` | `98.0% (196/200)` | `45.5 tok/s` (`273.9` text w/ DFlash2) | `2,436.9 tok/s` | `17,744 MiB` |
+
 ## tqLLM 3.0.0 (2026-12-08) - Qwen4-35B-A3B
 
 Every cell reports **`Prefill (TTFT s) | Decode (tok/s) | Total Execution Time (wall s)`**.

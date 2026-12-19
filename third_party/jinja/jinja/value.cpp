@@ -510,9 +510,26 @@ const func_builtins & global_builtins() {
             return mk_val<value_bool>(res);
         }},
         {"test_is_sameas", [](const func_args & args) -> value {
-            // Check if an object points to the same memory address as another object
-            (void)args;
-            throw not_implemented_exception("sameas test not implemented");
+            args.ensure_count(2);
+            const value a = args.get_pos(0);
+            const value b = args.get_pos(1);
+            bool res = false;
+            if (a.get() == b.get()) {
+                res = true;
+            } else if (a->is_none() && b->is_none()) {
+                res = true;
+            } else if (a->is_undefined() && b->is_undefined()) {
+                res = true;
+            } else if (is_val<value_bool>(a) && is_val<value_bool>(b)) {
+                res = a->as_bool() == b->as_bool();
+            } else if (is_val<value_int>(a) && is_val<value_int>(b)) {
+                res = a->as_int() == b->as_int();
+            } else if (is_val<value_float>(a) && is_val<value_float>(b)) {
+                res = a->as_float() == b->as_float();
+            } else if (is_val<value_string>(a) && is_val<value_string>(b)) {
+                res = a->val_str.str() == b->val_str.str();
+            }
+            return mk_val<value_bool>(res);
         }},
         {"test_is_escaped", [](const func_args & args) -> value {
             (void)args;
@@ -953,8 +970,65 @@ const func_builtins & value_bool_t::get_builtins() const {
     return builtins;
 }
 
-[[noreturn]] static value array_unique_not_implemented(const func_args &) {
-    throw not_implemented_exception("Array unique builtin not implemented");
+static value array_unique(const func_args & args) {
+    args.ensure_count(1, 3);
+    if (!is_val<value_array>(args.get_pos(0))) {
+        throw raised_exception("unique: first argument must be an array");
+    }
+    const value val = args.get_pos(0);
+    const value val_case = args.get_kwarg_or_pos("case_sensitive", 1);
+    const value attribute = args.get_kwarg_or_pos("attribute", 2);
+    const bool case_sensitive = !val_case->is_undefined() && val_case->as_bool();
+    const bool has_attr = !attribute->is_undefined();
+    const bool attr_is_int = is_val<value_int>(attribute);
+    if (has_attr && !is_val<value_string>(attribute) && !attr_is_int) {
+        throw raised_exception("unique: attribute must be string or integer");
+    }
+    const int64_t attr_int = attr_is_int ? attribute->as_int() : 0;
+    auto norm_key = [&](const value & k) -> value {
+        if (!case_sensitive && is_val<value_string>(k)) {
+            std::string s = k->val_str.str();
+            for (char & c : s) {
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            }
+            return mk_val<value_string>(s);
+        }
+        return k;
+    };
+    auto keys_equal = [&](const value & a, const value & b) -> bool {
+        if (a->is_undefined() && b->is_undefined()) return true;
+        if (a->is_undefined() || b->is_undefined()) return false;
+        return *a == *b;
+    };
+    std::vector<value> seen;
+    std::vector<value> out;
+    for (const auto & item : val->as_array()) {
+        value key = item;
+        if (has_attr) {
+            if (attr_is_int && is_val<value_array>(item)) {
+                value def = mk_val<value_undefined>();
+                key = item->at(attr_int, def);
+            } else if (!attr_is_int && is_val<value_object>(item)) {
+                value def = mk_val<value_undefined>();
+                key = item->at(attribute, def);
+            } else {
+                key = mk_val<value_undefined>();
+            }
+        }
+        key = norm_key(key);
+        bool dup = false;
+        for (const auto & s : seen) {
+            if (keys_equal(key, s)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            seen.push_back(std::move(key));
+            out.push_back(item);
+        }
+    }
+    return mk_val<value_array>(std::move(out));
 }
 
 const func_builtins & value_array_t::get_builtins() const {
@@ -1200,7 +1274,7 @@ const func_builtins & value_array_t::get_builtins() const {
             }
             return result;
         }},
-        {"unique", array_unique_not_implemented},
+        {"unique", array_unique},
     };
     return builtins;
 }

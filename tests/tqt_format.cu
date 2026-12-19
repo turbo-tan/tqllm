@@ -30,6 +30,11 @@
 #include <string>
 #include <vector>
 
+namespace tqllm_cuda {
+void tqt3_matvec_variant(const uint8_t * w, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols,
+                           int variant, cudaStream_t s);
+}  // namespace tqllm_cuda
+
 namespace {
 __global__ void ref_swiglu_bf16_h_k(const __nv_bfloat16 * g, const __nv_bfloat16 * u, __half * o, int64_t n) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -61,16 +66,20 @@ template <class T> std::vector<T> host(const T * d, size_t n) {
     cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
     return h;
 }
-// random TQT file blocks: FP16 scale (some blocks 20x larger), random stream bytes
-std::vector<char> make_blocks(int rows, int k, std::mt19937 & rng) {
-    std::vector<char> raw(size_t(rows) * k / 128 * 66);
+// random TQT / TQT3 file blocks: FP16 scale (some blocks 20x larger), random stream bytes
+std::vector<char> make_blocks_kb(int kb, int rows, int k, std::mt19937 & rng) {
+    const size_t gb = 2u + size_t(kb) * 8u;
+    std::vector<char> raw(size_t(rows) * k / 128 * gb);
     std::uniform_real_distribution<float> du(0.0002f, 0.0012f);
-    for (size_t b = 0; b < raw.size() / 66; ++b) {
+    for (size_t b = 0; b < raw.size() / gb; ++b) {
         const uint16_t h = __half_as_ushort(__float2half(du(rng) * (b % 37 == 5 ? 20.f : 1.f)));
-        std::memcpy(&raw[b * 66], &h, 2);
-        for (int i = 2; i < 66; ++i) raw[b * 66 + i] = char(rng());
+        std::memcpy(&raw[b * gb], &h, 2);
+        for (size_t i = 2; i < gb; ++i) raw[b * gb + i] = char(rng());
     }
     return raw;
+}
+std::vector<char> make_blocks(int rows, int k, std::mt19937 & rng) {
+    return make_blocks_kb(8, rows, k, rng);
 }
 int ulps(__half a, __half b) {
     const uint16_t x = __half_as_ushort(a), y = __half_as_ushort(b);
@@ -369,7 +378,7 @@ int main(int argc, char ** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") return bench();
     if (argc > 1 && std::string(argv[1]) == "--bench-experts") return bench_experts();
     std::mt19937 rng(7);
-    // 1. GGUF type mapping
+    // 1. GGUF type mapping (TQT 306 and TQT3 308)
     {
         const std::string dir = std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp";
         std::vector<char> data(2 * 66, 0);
@@ -382,10 +391,18 @@ int main(int argc, char ** argv) {
         try { tqllm::gguf_open(write_gguf(dir + "/tqt_c.gguf", nullptr, nullptr, 306, data)); } catch (const std::exception &) { refused = true; }
         check(refused, "gguf: 306 without the code tag is refused");
         std::remove((dir + "/tqt_a.gguf").c_str()); std::remove((dir + "/tqt_b.gguf").c_str()); std::remove((dir + "/tqt_c.gguf").c_str());
+
+        std::vector<char> data3(2 * 50, 0);
+        const auto a3 = tqllm::gguf_open(write_gguf(dir + "/tqt3_a.gguf", "tqllm.tqt3.code", "tqt3-c1-v1", 308, data3));
+        check(a3.tensors.at("w").type == tqllm::GGML_TQT3 && a3.tensors.at("w").bytes == 100, "gguf: 308 + tqt3-c1-v1 -> TQT3, 100 bytes");
+        refused = false;
+        try { tqllm::gguf_open(write_gguf(dir + "/tqt3_b.gguf", "tqllm.tqt3.code", "tqt3-c2-v1", 308, data3)); } catch (const std::exception &) { refused = true; }
+        check(refused, "gguf: 308 with another code tag is refused");
+        refused = false;
+        try { tqllm::gguf_open(write_gguf(dir + "/tqt3_c.gguf", nullptr, nullptr, 308, data3)); } catch (const std::exception &) { refused = true; }
+        check(refused, "gguf: 308 without the code tag is refused");
+        std::remove((dir + "/tqt3_a.gguf").c_str()); std::remove((dir + "/tqt3_b.gguf").c_str()); std::remove((dir + "/tqt3_c.gguf").c_str());
     }
-    const tqllm::WeightFormat * fmt = tqllm::weight_format(tqllm::GGML_TQT);
-    check(fmt && fmt->basis() == tqllm::Basis::Tq4Rot128 && fmt->max_matvec_cols() == 16, "registry: TQT registered, TQ4 basis, 16 columns");
-    if (!fmt) return 1;
     tqllm::Upload up = [](const void * h, size_t n) {
         void * p = nullptr;
         cudaMalloc(&p, n);
@@ -393,109 +410,125 @@ int main(int argc, char ** argv) {
         allocs.push_back(p);
         return static_cast<const void *>(p);
     };
-    struct Shape { int rows, k; };
-    for (const Shape sh : {Shape{1000, 5120}, Shape{77, 640}, Shape{520, 17408}}) {
-        const int R = sh.rows, K = sh.k;
-        const std::string tag = "[" + std::to_string(R) + " x " + std::to_string(K) + "] ";
-        const auto raw = make_blocks(R, K, rng);
-        std::vector<float> ref(size_t(R) * K);
-        tqllm::dequantize_host_rows(tqllm::GGML_TQT, raw.data(), ref.data(), R, K);
-        const tqllm::Mat m = fmt->load(raw, R, K, up, nullptr);
-        // 2. dequant_h vs CPU reference
-        auto * dh = dalloc<__half>(size_t(R) * K);
-        fmt->dequant_h(m, dh, nullptr);
-        const auto h = host(dh, size_t(R) * K);
-        int worst = 0;
-        for (size_t i = 0; i < h.size(); ++i) worst = std::max(worst, ulps(h[i], __float2half(ref[i])));
-        check(worst <= 1, tag + "dequant_h == CPU reference (worst FP16 ulp)", worst);
-        // 3. matvec vs double dot; variants and widths identical
-        const int NC = 16;
-        std::vector<__half> x(size_t(NC) * K);
-        std::normal_distribution<float> nd(0.f, 1.f);
-        for (auto & v : x) v = __float2half(nd(rng));
-        auto * dx = dev(x);
-        auto * y0 = dalloc<float>(size_t(NC) * R);
-        auto * y1 = dalloc<float>(size_t(NC) * R);
-        fmt->matvec_f32(m, dx, y0, NC, nullptr);
-        const auto base = host(y0, size_t(NC) * R);
-        double se = 0, sr = 0;
-        for (int n = 0; n < NC; ++n)
-            for (int r = 0; r < R; ++r) {
-                double d = 0;
-                for (int c = 0; c < K; ++c) d += double(ref[size_t(r) * K + c]) * __half2float(x[size_t(n) * K + c]);
-                const double e = base[size_t(n) * R + r] - d;
-                se += e * e, sr += d * d;
-            }
-        check(std::sqrt(se / sr) < 1e-5, tag + "matvec_f32 (16 columns) vs double dot over the CPU reference (rel-rms)", std::sqrt(se / sr));
-        size_t diff = 0;
-        for (int v = 0; v <= 8; ++v)
-            for (const int nc : {1, 3, 8, 9, 16}) {
-                tqllm_cuda::tqt_matvec_variant(static_cast<const uint8_t *>(m.p), static_cast<const __half *>(m.aux), dx, y1, R, K, nc, v, nullptr);
-                const auto got = host(y1, size_t(nc) * R);
-                diff += std::memcmp(got.data(), base.data(), got.size() * 4) != 0;
-            }
-        check(diff == 0, tag + "every variant / column count: identical bits per column (differing runs)", double(diff));
-        // matvec (BF16) == BF16(matvec_f32); matvec_ld into a wider layout, gap untouched
-        auto * yb = dalloc<__nv_bfloat16>(size_t(NC) * (R + 8));
-        cudaMemset(yb, 0x7F, size_t(NC) * (R + 8) * 2);
-        fmt->matvec_ld(m, dx, yb, NC, R + 8, nullptr);
-        const auto gb = host(yb, size_t(NC) * (R + 8));
-        size_t bad = 0;
-        for (int n = 0; n < NC; ++n) {
-            for (int r = 0; r < R; ++r) bad += __bfloat16_as_ushort(gb[size_t(n) * (R + 8) + r]) != __bfloat16_as_ushort(__float2bfloat16_rn(base[size_t(n) * R + r]));
-            for (int r = R; r < R + 8; ++r) bad += __bfloat16_as_ushort(gb[size_t(n) * (R + 8) + r]) != 0x7F7F;
-        }
-        fmt->matvec(m, dx, yb, 5, nullptr);
-        const auto g5 = host(yb, size_t(5) * R);
-        for (int n = 0; n < 5; ++n)
-            for (int r = 0; r < R; ++r) bad += __bfloat16_as_ushort(g5[size_t(n) * R + r]) != __bfloat16_as_ushort(__float2bfloat16_rn(base[size_t(n) * R + r]));
-        check(bad == 0, tag + "matvec / matvec_ld (BF16) == BF16(matvec_f32), ld gap untouched", double(bad));
-        // 4. dequant (FP16 weights) x activations vs matvec
-        se = sr = 0;
-        for (int n = 0; n < NC; n += 5)
-            for (int r = 0; r < R; ++r) {
-                double d = 0;
-                for (int c = 0; c < K; ++c) d += double(__half2float(h[size_t(r) * K + c])) * __half2float(x[size_t(n) * K + c]);
-                const double e = base[size_t(n) * R + r] - d;
-                se += e * e, sr += d * d;
-            }
-        check(std::sqrt(se / sr) < 1e-3, tag + "dequant_h product vs matvec (rel-rms)", std::sqrt(se / sr));
-        // native prefill GEMM (FP16 accumulation per 128-block) vs the double product of the dequant_h weights
-        {
-            const int NG = 70;
-            std::vector<__half> xg(size_t(NG) * K);
-            for (auto & v : xg) v = __float2half(nd(rng));
-            auto * dxg = dev(xg);
-            auto * yg = dalloc<__nv_bfloat16>(size_t(NG) * R);
-            const bool ran = fmt->gemm(m, dxg, yg, NG, nullptr);
-            const auto gy = host(yg, size_t(NG) * R);
-            double ge = 0, gr = 0;
-            for (int n = 0; n < NG; n += 3)
+    struct DenseSpec { uint32_t ty; int kb; const char * label; };
+    for (const DenseSpec ds : {DenseSpec{tqllm::GGML_TQT, 8, "TQT"}, DenseSpec{tqllm::GGML_TQT3, 6, "TQT3"}}) {
+        const tqllm::WeightFormat * fmt = tqllm::weight_format(ds.ty);
+        check(fmt && fmt->basis() == tqllm::Basis::Tq4Rot128 && fmt->max_matvec_cols() == 16 &&
+                  fmt->expert_format() && fmt->expert_format()->basis() == tqllm::Basis::Plain &&
+                  fmt->expert_format() == tqllm::expert_weight_format(ds.ty),
+              std::string("registry: ") + ds.label + " dense TQ4 basis, 16 cols, Plain expert_format()");
+        if (!fmt) return 1;
+        struct Shape { int rows, k; };
+        for (const Shape sh : {Shape{1000, 5120}, Shape{77, 640}, Shape{520, 17408}}) {
+            const int R = sh.rows, K = sh.k;
+            const std::string tag = std::string(ds.label) + " [" + std::to_string(R) + " x " + std::to_string(K) + "] ";
+            check(fmt->row_bytes(K) == size_t(K / 128) * size_t(ds.kb) * 8u &&
+                      fmt->aux_row_bytes(K) == size_t(K / 128) * 2u,
+                  tag + "row_bytes / aux_row_bytes");
+            const auto raw = make_blocks_kb(ds.kb, R, K, rng);
+            std::vector<float> ref(size_t(R) * K);
+            tqllm::dequantize_host_rows(ds.ty, raw.data(), ref.data(), R, K);
+            const tqllm::Mat m = fmt->load(raw, R, K, up, nullptr);
+            // 2. dequant_h vs CPU reference
+            auto * dh = dalloc<__half>(size_t(R) * K);
+            fmt->dequant_h(m, dh, nullptr);
+            const auto h = host(dh, size_t(R) * K);
+            int worst = 0;
+            for (size_t i = 0; i < h.size(); ++i) worst = std::max(worst, ulps(h[i], __float2half(ref[i])));
+            check(worst <= 1, tag + "dequant_h == CPU reference (worst FP16 ulp)", worst);
+            // 3. matvec vs double dot; variants and widths identical
+            const int NC = 16;
+            std::vector<__half> x(size_t(NC) * K);
+            std::normal_distribution<float> nd(0.f, 1.f);
+            for (auto & v : x) v = __float2half(nd(rng));
+            auto * dx = dev(x);
+            auto * y0 = dalloc<float>(size_t(NC) * R);
+            auto * y1 = dalloc<float>(size_t(NC) * R);
+            fmt->matvec_f32(m, dx, y0, NC, nullptr);
+            const auto base = host(y0, size_t(NC) * R);
+            double se = 0, sr = 0;
+            for (int n = 0; n < NC; ++n)
                 for (int r = 0; r < R; ++r) {
                     double d = 0;
-                    for (int c = 0; c < K; ++c) d += double(__half2float(h[size_t(r) * K + c])) * __half2float(xg[size_t(n) * K + c]);
-                    const double e = __bfloat162float(gy[size_t(n) * R + r]) - d;
-                    ge += e * e, gr += d * d;
+                    for (int c = 0; c < K; ++c) d += double(ref[size_t(r) * K + c]) * __half2float(x[size_t(n) * K + c]);
+                    const double e = base[size_t(n) * R + r] - d;
+                    se += e * e, sr += d * d;
                 }
-            check(ran && std::sqrt(ge / gr) < 5e-3, tag + "gemm (70 columns) vs double product of dequant_h (rel-rms)", std::sqrt(ge / gr));
+            check(std::sqrt(se / sr) < 1e-5, tag + "matvec_f32 (16 columns) vs double dot over the CPU reference (rel-rms)", std::sqrt(se / sr));
+            size_t diff = 0;
+            for (int v = 0; v <= 8; ++v)
+                for (const int nc : {1, 3, 8, 9, 16}) {
+                    if (ds.kb == 8) {
+                        tqllm_cuda::tqt_matvec_variant(static_cast<const uint8_t *>(m.p), static_cast<const __half *>(m.aux), dx, y1, R, K, nc, v, nullptr);
+                    } else {
+                        tqllm_cuda::tqt3_matvec_variant(static_cast<const uint8_t *>(m.p), static_cast<const __half *>(m.aux), dx, y1, R, K, nc, v, nullptr);
+                    }
+                    const auto got = host(y1, size_t(nc) * R);
+                    diff += std::memcmp(got.data(), base.data(), got.size() * 4) != 0;
+                }
+            check(diff == 0, tag + "every variant / column count: identical bits per column (differing runs)", double(diff));
+            // matvec (BF16) == BF16(matvec_f32); matvec_ld into a wider layout, gap untouched
+            auto * yb = dalloc<__nv_bfloat16>(size_t(NC) * (R + 8));
+            cudaMemset(yb, 0x7F, size_t(NC) * (R + 8) * 2);
+            fmt->matvec_ld(m, dx, yb, NC, R + 8, nullptr);
+            const auto gb = host(yb, size_t(NC) * (R + 8));
+            size_t bad = 0;
+            for (int n = 0; n < NC; ++n) {
+                for (int r = 0; r < R; ++r) bad += __bfloat16_as_ushort(gb[size_t(n) * (R + 8) + r]) != __bfloat16_as_ushort(__float2bfloat16_rn(base[size_t(n) * R + r]));
+                for (int r = R; r < R + 8; ++r) bad += __bfloat16_as_ushort(gb[size_t(n) * (R + 8) + r]) != 0x7F7F;
+            }
+            fmt->matvec(m, dx, yb, 5, nullptr);
+            const auto g5 = host(yb, size_t(5) * R);
+            for (int n = 0; n < 5; ++n)
+                for (int r = 0; r < R; ++r) bad += __bfloat16_as_ushort(g5[size_t(n) * R + r]) != __bfloat16_as_ushort(__float2bfloat16_rn(base[size_t(n) * R + r]));
+            check(bad == 0, tag + "matvec / matvec_ld (BF16) == BF16(matvec_f32), ld gap untouched", double(bad));
+            // 4. dequant (FP16 weights) x activations vs matvec
+            se = sr = 0;
+            for (int n = 0; n < NC; n += 5)
+                for (int r = 0; r < R; ++r) {
+                    double d = 0;
+                    for (int c = 0; c < K; ++c) d += double(__half2float(h[size_t(r) * K + c])) * __half2float(x[size_t(n) * K + c]);
+                    const double e = base[size_t(n) * R + r] - d;
+                    se += e * e, sr += d * d;
+                }
+            check(std::sqrt(se / sr) < 1e-3, tag + "dequant_h product vs matvec (rel-rms)", std::sqrt(se / sr));
+            // native prefill GEMM (FP16 accumulation per 128-block) vs the double product of the dequant_h weights
+            {
+                const int NG = 70;
+                std::vector<__half> xg(size_t(NG) * K);
+                for (auto & v : xg) v = __float2half(nd(rng));
+                auto * dxg = dev(xg);
+                auto * yg = dalloc<__nv_bfloat16>(size_t(NG) * R);
+                const bool ran = fmt->gemm(m, dxg, yg, NG, nullptr);
+                const auto gy = host(yg, size_t(NG) * R);
+                double ge = 0, gr = 0;
+                for (int n = 0; n < NG; n += 3)
+                    for (int r = 0; r < R; ++r) {
+                        double d = 0;
+                        for (int c = 0; c < K; ++c) d += double(__half2float(h[size_t(r) * K + c])) * __half2float(xg[size_t(n) * K + c]);
+                        const double e = __bfloat162float(gy[size_t(n) * R + r]) - d;
+                        ge += e * e, gr += d * d;
+                    }
+                check(ran && std::sqrt(ge / gr) < 5e-3, tag + "gemm (70 columns) vs double product of dequant_h (rel-rms)", std::sqrt(ge / gr));
+            }
+            // 5. dequant_i8 == dequant_h + int8_quant_rows; dequant_rows_h == slice
+            if (tqllm_cuda::Int8Gemm::supported()) {
+                auto * qa = dalloc<int8_t>(size_t(R) * K);
+                auto * qb = dalloc<int8_t>(size_t(R) * K);
+                auto * sa = dalloc<float>(R);
+                auto * sb = dalloc<float>(R);
+                tqllm_cuda::int8_quant_rows(dh, R, K, K, qa, sa, nullptr);
+                check(fmt->has_dequant_i8() && fmt->dequant_i8(m, qb, sb, nullptr), tag + "dequant_i8 available");
+                const auto A = host(qa, size_t(R) * K), B = host(qb, size_t(R) * K);
+                const auto SA = host(sa, R), SB = host(sb, R);
+                check(A == B && std::memcmp(SA.data(), SB.data(), R * 4) == 0, tag + "dequant_i8 == dequant_h + int8_quant_rows (operand, row scales)");
+            }
+            const int r0 = R / 3, nr = R / 2;
+            auto * ds = dalloc<__half>(size_t(nr) * K);
+            fmt->dequant_rows_h(m, ds, r0, nr, nullptr);
+            const auto hs = host(ds, size_t(nr) * K);
+            check(std::memcmp(hs.data(), h.data() + size_t(r0) * K, hs.size() * 2) == 0, tag + "dequant_rows_h == rows of dequant_h");
         }
-        // 5. dequant_i8 == dequant_h + int8_quant_rows; dequant_rows_h == slice
-        if (tqllm_cuda::Int8Gemm::supported()) {
-            auto * qa = dalloc<int8_t>(size_t(R) * K);
-            auto * qb = dalloc<int8_t>(size_t(R) * K);
-            auto * sa = dalloc<float>(R);
-            auto * sb = dalloc<float>(R);
-            tqllm_cuda::int8_quant_rows(dh, R, K, K, qa, sa, nullptr);
-            check(fmt->has_dequant_i8() && fmt->dequant_i8(m, qb, sb, nullptr), tag + "dequant_i8 available");
-            const auto A = host(qa, size_t(R) * K), B = host(qb, size_t(R) * K);
-            const auto SA = host(sa, R), SB = host(sb, R);
-            check(A == B && std::memcmp(SA.data(), SB.data(), R * 4) == 0, tag + "dequant_i8 == dequant_h + int8_quant_rows (operand, row scales)");
-        }
-        const int r0 = R / 3, nr = R / 2;
-        auto * ds = dalloc<__half>(size_t(nr) * K);
-        fmt->dequant_rows_h(m, ds, r0, nr, nullptr);
-        const auto hs = host(ds, size_t(nr) * K);
-        check(std::memcmp(hs.data(), h.data() + size_t(r0) * K, hs.size() * 2) == 0, tag + "dequant_rows_h == rows of dequant_h");
     }
     // 6. TQT routed-expert pre-rotated vs unrotated grouped GEMM + in-place / out-of-place rot128_rows
     //    (Qwen4-35B-A3B shapes: K=2048 N=512, K=2048 N=1024, K=512 N=2048, plus K=640 tail; ntok=1..256)

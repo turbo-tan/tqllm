@@ -39,11 +39,9 @@ struct DfProj {
     mx::array apply(const mx::array& x) const {
         if (nax) return nax_affine_matmul(*nax, x, true, false);
         if (scales) {
-            auto y = mx::quantized_matmul(mx::astype(x, scales->dtype()), w, *scales, biases, true, 64, 8, "affine");
-            return y.dtype() == mx::float32 ? y : mx::astype(y, mx::float32);
+            return mx::quantized_matmul(mx::astype(x, scales->dtype()), w, *scales, biases, true, 64, 8, "affine");
         }
-        auto y = mx::matmul(mx::astype(x, w.dtype()), mx::swapaxes(w, -1, -2));
-        return y.dtype() == mx::float32 ? y : mx::astype(y, mx::float32);
+        return mx::matmul(mx::astype(x, w.dtype()), mx::swapaxes(w, -1, -2));
     }
 };
 
@@ -148,14 +146,14 @@ struct Qwen4DFlash2::Impl {
             return v;
         };
         const bool use_q4 = !tqllm::debug_on("df_q8");
-        auto proj = [&](const std::vector<std::string>& names, bool quantize_proj) {
+        auto proj = [&](const std::vector<std::string>& names, bool quantize_proj, bool allow_q4 = true) {
             std::vector<mx::array> parts;
             parts.reserve(names.size());
             for (const auto& n : names) parts.push_back(get(n));
             auto w = parts.size() == 1 ? parts[0] : mx::concatenate(parts, 0);
             w = tqllm::mlx_backend::contig_rc(w);
             if (quantize_proj && w.shape(1) % 64 == 0) {
-                if (use_q4 && m5_matrix_unit() && w.shape(0) % 128 == 0) {
+                if (allow_q4 && use_q4 && m5_matrix_unit() && w.shape(0) % 128 == 0) {
                     auto q = mx::quantize(w, 64, 4, "affine");
                     auto nx = nax_affine_from_quantized(q[0], q[1], q[2], 64);
                     mx::eval({nx.words, nx.scales, nx.biases});
@@ -192,7 +190,7 @@ struct Qwen4DFlash2::Impl {
         fc = proj({"fc.weight"}, true);
         fc_norm = vec("hidden_norm.weight");
         norm = vec("norm.weight");
-        selector = proj({"candidate_selector.hidden_projection.weight"}, false);
+        selector = proj({"candidate_selector.hidden_projection.weight"}, true, false);
         predecessor = get("candidate_selector.predecessor_codebook");
         successor = get("candidate_selector.successor_codebook");
         if (predecessor.shape(1) != rank || predecessor.shape(0) < V || successor.shape() != predecessor.shape())
@@ -212,7 +210,8 @@ struct Qwen4DFlash2::Impl {
 
     void alloc_cache(DfLayer& c) const {
         if (!c.k) {
-            const int cap = window + 1;
+            // Slots [0, block) = draft scratch; [block, block + window) = ring; block + window = sink.
+            const int cap = block + window + 1;
             c.k = mx::zeros({1, G, cap, HD}, mx::bfloat16);
             c.v = mx::zeros({1, G, cap, HD}, mx::bfloat16);
         }
@@ -240,8 +239,12 @@ struct Qwen4DFlash2::Impl {
             auto input = dflash_conv(normed, kernel, Y.attn_base, group, 0);
             auto qkv = Y.qkv.apply(input);
             auto [q, k, v] = dflash_qkv_heads(qkv, Y.q_norm, Y.k_norm, H, G, pos, eps, theta);
-            auto ks = bound > 0 ? mx::concatenate({k, mx::slice(*Y.k, {0, 0, 0, 0}, {1, G, bound, HD})}, 2) : k;
-            auto vs = bound > 0 ? mx::concatenate({v, mx::slice(*Y.v, {0, 0, 0, 0}, {1, G, bound, HD})}, 2) : v;
+            auto ks = bound > 0
+                ? mx::slice(mx::slice_update(*Y.k, k, {0, 0, 0, 0}, {1, G, n, HD}), {0, 0, 0, 0}, {1, G, span, HD})
+                : k;
+            auto vs = bound > 0
+                ? mx::slice(mx::slice_update(*Y.v, v, {0, 0, 0, 0}, {1, G, n, HD}), {0, 0, 0, 0}, {1, G, span, HD})
+                : v;
             auto att = mask ? mx::fast::scaled_dot_product_attention(q, ks, vs, scale, "array", *mask)
                             : mx::fast::scaled_dot_product_attention(q, ks, vs, scale);
             att = mx::reshape(mx::transpose(mx::squeeze(att, 0), {1, 0, 2}), {n, qn});
@@ -351,15 +354,15 @@ void Qwen4DFlash2::inject(const mx::array& features, int position) {
         auto [k, v] = dflash_kv_heads(kv, Y.k_norm, i.G, pos0, i.eps, i.theta);
         const int n1 = std::min(m, i.window - i.head);
         Y.k = mx::slice_update(*Y.k, mx::slice(k, {0, 0, 0, 0}, {1, i.G, n1, i.HD}),
-                               {0, 0, i.head, 0}, {1, i.G, i.head + n1, i.HD});
+                               {0, 0, i.block + i.head, 0}, {1, i.G, i.block + i.head + n1, i.HD});
         Y.v = mx::slice_update(*Y.v, mx::slice(v, {0, 0, 0, 0}, {1, i.G, n1, i.HD}),
-                               {0, 0, i.head, 0}, {1, i.G, i.head + n1, i.HD});
+                               {0, 0, i.block + i.head, 0}, {1, i.G, i.block + i.head + n1, i.HD});
         if (n1 < m) {
             const int n2 = m - n1;
             Y.k = mx::slice_update(*Y.k, mx::slice(k, {0, 0, n1, 0}, {1, i.G, m, i.HD}),
-                                   {0, 0, 0, 0}, {1, i.G, n2, i.HD});
+                                   {0, 0, i.block, 0}, {1, i.G, i.block + n2, i.HD});
             Y.v = mx::slice_update(*Y.v, mx::slice(v, {0, 0, n1, 0}, {1, i.G, m, i.HD}),
-                                   {0, 0, 0, 0}, {1, i.G, n2, i.HD});
+                                   {0, 0, i.block, 0}, {1, i.G, i.block + n2, i.HD});
         }
         live.push_back(*Y.k);
         live.push_back(*Y.v);
@@ -394,8 +397,9 @@ void Qwen4DFlash2::inject_device(const mx::array& features, const mx::array& cou
     auto j = mx::arange(rows, mx::int32);
     auto slot = mx::where(
         mx::less(j, live),
-        mx::remainder(mx::add(*i.head_dev, j), mx::array(i.window, mx::int32)),
-        mx::array(i.window, mx::int32));
+        mx::add(mx::array(i.block, mx::int32),
+                mx::remainder(mx::add(*i.head_dev, j), mx::array(i.window, mx::int32))),
+        mx::array(i.block + i.window, mx::int32));
     auto index = mx::broadcast_to(mx::reshape(slot, {1, 1, rows, 1}), {1, i.G, rows, i.HD});
     for (auto& Y : i.layers) {
         i.alloc_cache(Y);

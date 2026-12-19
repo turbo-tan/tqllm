@@ -1,10 +1,15 @@
 #include "muse_arch.hpp"
 #include "muse_cpu.hpp"
+#include "hf_folder.hpp"
+#include "platform/os_file.hpp"
 
 #include <cassert>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -235,6 +240,56 @@ const MuseTierFit & find_tier(const MuseMemoryPlan & plan, const std::string & n
     return plan.tiers[0];
 }
 
+uint16_t f32_to_bf16(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+struct StTensor {
+    std::string dtype;
+    std::vector<uint64_t> shape;
+    std::vector<char> bytes;
+};
+
+void write_safetensors_file(const std::filesystem::path & path, const std::map<std::string, StTensor> & ts) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    bool first = true;
+    for (const auto & [name, t] : ts) {
+        if (!first) hdr += ",";
+        first = false;
+        const uint64_t end = off + t.bytes.size();
+        hdr += "\"" + name + "\":{\"dtype\":\"" + t.dtype + "\",\"shape\":[";
+        for (size_t i = 0; i < t.shape.size(); ++i) {
+            if (i) hdr += ",";
+            hdr += std::to_string(t.shape[i]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end) + "]}";
+        off = end;
+    }
+    hdr += "}";
+    while ((hdr.size() % 8u) != 0u) hdr.push_back(' ');
+    const uint64_t hlen = hdr.size();
+    std::ofstream out(path, std::ios::binary);
+    assert(out.good());
+    out.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
+    out.write(hdr.data(), std::streamsize(hdr.size()));
+    for (const auto & [name, t] : ts) {
+        (void) name;
+        out.write(t.bytes.data(), std::streamsize(t.bytes.size()));
+    }
+    out.flush();
+    assert(out.good());
+}
+
+StTensor st_bf16(const std::vector<uint64_t> & shape, const std::vector<float> & vals) {
+    std::vector<char> b(vals.size() * 2u);
+    auto * p = reinterpret_cast<uint16_t *>(b.data());
+    for (size_t i = 0; i < vals.size(); ++i) p[i] = f32_to_bf16(vals[i]);
+    return {"BF16", shape, std::move(b)};
+}
+
 }  // namespace
 
 int main() {
@@ -296,7 +351,7 @@ int main() {
         assert(hp.has_moe());
         assert(hp.moe_latent_size == 4096);
         assert(hp.n_expert == 256 && hp.n_expert_used == 8);
-        assert(muse_required_tensors(hp, false).size() == 3u + 62u * 22u);
+        assert(muse_required_tensors(hp, false).size() == 3u + 62u * 23u);
     }
 
     // 4. Memory-budget planner across 16 GB / 24 GB / GB10 / Mac tiers.
@@ -470,6 +525,162 @@ int main() {
         GgufFile bad = make_synthetic_spark(4, 512, 256, 8, 4, 128);
         bad.kv["muse-spark.expert_used_count"] = num_val(16);
         expect_throws([&] { (void) muse_parse_hparams(bad); });
+    }
+
+    // 7. Muse-Glimmer-1.5-30B parameters: H=6656, FF=19968, NH=32, NKV=2 (16:1), V=202048,
+    // 1M context, NeoX RoPE (interleaved=0), post_norm_eps=1e-8, logit_scale=0.196116..., softcap=20.
+    {
+        GgufFile g15 = make_synthetic_glimmer(52, 6656, 32, 2, 128, 19968, 202048, 2048, false, true);
+        g15.kv["muse-glimmer.context_length"] = num_val(1048576);
+        g15.kv["muse-glimmer.attention.layer_norm_rms_epsilon"] = num_val(1e-5);
+        g15.kv["muse-glimmer.post_norm_eps"] = num_val(1e-8);
+        g15.kv["muse-glimmer.rope.freq_base"] = num_val(0.0);
+        g15.kv["muse-glimmer.rope.freq_base_swa"] = num_val(500000.0);
+        g15.kv["muse-glimmer.rope.interleaved"] = num_val(0);
+        g15.kv["muse-glimmer.logit_scale"] = num_val(0.19611613513818404);
+        g15.kv["muse-glimmer.final_logit_softcapping"] = num_val(20.0);
+        muse_validate_gguf(g15);
+
+        const MuseHparams hp = muse_parse_hparams(g15);
+        assert(hp.variant == MuseVariant::Glimmer30B);
+        assert(hp.n_embd == 6656 && hp.n_ff == 19968);
+        assert(hp.n_head == 32 && hp.n_head_kv == 2 && hp.n_embd_head_k == 128);
+        assert(hp.vocab_size == 202048 && hp.n_ctx == 1048576);
+        assert(!hp.interleaved_rope);
+        assert(std::fabs(hp.attn_scale() - 1.0f / std::sqrt(128.0f)) < 1e-7f);
+        assert(std::fabs(hp.f_norm_rms_eps - 1e-5f) < 1e-10f);
+        assert(std::fabs(hp.f_post_norm_eps - 1e-8f) < 1e-12f);
+        assert(std::fabs(hp.f_logit_scale - 0.19611613513818404f) < 1e-7f);
+        assert(std::fabs(hp.f_final_logit_softcapping - 20.0f) < 1e-6f);
+        assert(hp.rope_freq_base == 0.0f && std::fabs(hp.rope_freq_base_swa - 500000.0f) < 1e-2f);
+
+        // TQT3-3090 (~11.96 GB) @ 32K ctx fits 24 GB RTX 3090 with > 10 GiB headroom.
+        const uint64_t tqt3_bytes = 12ull * 1000ull * 1000ull * 1000ull;
+        const MuseMemoryPlan plan32k = muse_plan_memory(hp, tqt3_bytes, 32768, 1, 2, true, 0);
+        assert(find_tier(plan32k, "24gb_3090").fits);
+        assert(find_tier(plan32k, "24gb_3090").headroom_bytes > int64_t(10ull << 30));
+    }
+
+    // 8. MuseCpu NeoX rotate_half (interleaved_rope=false) vs interleaved (true).
+    {
+        GgufFile neox = make_runnable_mini_glimmer(false, 4, 20.0f);
+        neox.kv["muse-glimmer.rope.interleaved"] = num_val(0);
+        GgufFile inter = make_runnable_mini_glimmer(false, 4, 20.0f);
+        inter.kv["muse-glimmer.rope.interleaved"] = num_val(1);
+        MuseCpu c_neox(neox);
+        MuseCpu c_inter(inter);
+        assert(!c_neox.hparams().interleaved_rope);
+        assert(c_inter.hparams().interleaved_rope);
+        // At pos=0 (cos=1, sin=0), both match; at pos=1, NeoX diverges from interleaved.
+        const auto l0_n = c_neox.step(1);
+        const auto l0_i = c_inter.step(1);
+        for (size_t i = 0; i < l0_n.size(); ++i) {
+            assert(std::fabs(l0_n[i] - l0_i[i]) < 1e-6f);
+        }
+        const auto l1_n = c_neox.step(2);
+        const auto l1_i = c_inter.step(2);
+        float max_d = 0.0f;
+        for (size_t i = 0; i < l1_n.size(); ++i) {
+            max_d = std::max(max_d, std::fabs(l1_n[i] - l1_i[i]));
+        }
+        assert(max_d > 1e-4f);
+    }
+
+    // 9. HF MuseGlimmerForConditionalGeneration folder mapping (arch_muse_glimmer.cpp):
+    //    unfolded output_norm, +1 folded per-layer norms, qk_scale=3.87 single absorption,
+    //    NeoX RoPE, layer_types, layer_rope_theta, and MuseCpu parity.
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / ("tqllm_muse_hf_" + std::to_string(tqllm::os::process_id()));
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        struct Cleanup {
+            fs::path p;
+            ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
+        } cleanup{dir};
+
+        const uint64_t L = 4, H = 16, NH = 2, NKV = 1, HD = 8, FF = 24, V = 16;
+        const uint64_t QD = NH * HD, KD = NKV * HD;
+        {
+            std::ofstream cfg(dir / "config.json");
+            cfg << R"({
+                "architectures": ["MuseGlimmerForConditionalGeneration"],
+                "text_config": {
+                    "num_hidden_layers": 4,
+                    "vocab_size": 16,
+                    "max_position_embeddings": 1048576,
+                    "hidden_size": 16,
+                    "intermediate_size": 24,
+                    "num_attention_heads": 2,
+                    "num_key_value_heads": 1,
+                    "head_dim": 8,
+                    "rms_norm_eps": 1e-5,
+                    "post_norm_eps": 1e-8,
+                    "sliding_window": 2048,
+                    "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                    "layer_rope_theta": {"sliding_attention": 500000.0, "full_attention": 0},
+                    "qk_scale_factor": 3.87,
+                    "output_multiplier": 0.19611613513818404,
+                    "final_logit_softcapping": 20.0
+                }
+            })";
+        }
+        std::map<std::string, StTensor> ts;
+        const std::string P = "model.language_model.";
+        ts[P + "embed_tokens.weight"] = st_bf16({V, H}, det_values(V * H, 11, 0.3f));
+        ts[P + "norm.weight"] = st_bf16({H}, std::vector<float>(H, 0.25f));
+        ts["lm_head.weight"] = st_bf16({V, H}, det_values(V * H, 12, 0.25f));
+        for (uint64_t l = 0; l < L; ++l) {
+            const std::string s = P + "layers." + std::to_string(l) + ".";
+            const uint32_t b = 200u + uint32_t(l) * 20u;
+            ts[s + "input_layernorm.weight"] = st_bf16({H}, std::vector<float>(H, 0.1f));
+            ts[s + "post_attention_layernorm.weight"] = st_bf16({H}, std::vector<float>(H, -0.05f));
+            ts[s + "pre_feedforward_layernorm.weight"] = st_bf16({H}, std::vector<float>(H, 0.0f));
+            ts[s + "post_feedforward_layernorm.weight"] = st_bf16({H}, std::vector<float>(H, -0.1f));
+            ts[s + "self_attn.q_proj.weight"] = st_bf16({QD, H}, det_values(QD * H, b + 1, 0.15f));
+            ts[s + "self_attn.k_proj.weight"] = st_bf16({KD, H}, det_values(KD * H, b + 2, 0.15f));
+            ts[s + "self_attn.v_proj.weight"] = st_bf16({KD, H}, det_values(KD * H, b + 3, 0.15f));
+            ts[s + "self_attn.gate_proj.weight"] = st_bf16({QD, H}, det_values(QD * H, b + 4, 0.15f));
+            ts[s + "self_attn.o_proj.weight"] = st_bf16({H, QD}, det_values(H * QD, b + 5, 0.15f));
+            ts[s + "mlp.gate_proj.weight"] = st_bf16({FF, H}, det_values(FF * H, b + 6, 0.15f));
+            ts[s + "mlp.up_proj.weight"] = st_bf16({FF, H}, det_values(FF * H, b + 7, 0.15f));
+            ts[s + "mlp.down_proj.weight"] = st_bf16({H, FF}, det_values(H * FF, b + 8, 0.15f));
+        }
+        write_safetensors_file(dir / "model.safetensors", ts);
+
+        assert(hf_folder_arch(dir.string()) == "muse-glimmer");
+        assert(is_muse_gguf(dir.string()));
+        const GgufFile f = gguf_open(dir.string());
+        muse_validate_gguf(f);
+        const MuseHparams hp = muse_parse_hparams(f);
+        assert(!hp.interleaved_rope);
+        assert(hp.n_ctx == 1048576);
+        assert(std::fabs(hp.f_norm_rms_eps - 1e-5f) < 1e-10f);
+        assert(std::fabs(hp.f_post_norm_eps - 1e-8f) < 1e-12f);
+        assert(std::fabs(hp.f_logit_scale - 0.19611613513818404f) < 1e-7f);
+        assert(std::fabs(hp.f_final_logit_softcapping - 20.0f) < 1e-6f);
+        assert(std::fabs(hp.rope_freq_base_swa - 500000.0f) < 1e-2f);
+        assert(hp.rope_freq_base == 0.0f);
+
+        // Verify unfolded output_norm (0.25) vs +1 folded layer norms (1.10, 0.95) and qk_scale (3.87, 1.0).
+        auto read_f0 = [&](const std::string & name) {
+            const auto raw = f.read(f.tensors.at(name));
+            float v = 0.0f;
+            std::memcpy(&v, raw.data(), sizeof(v));
+            return v;
+        };
+        assert(std::fabs(read_f0("output_norm.weight") - 0.25f) < 1e-5f);
+        assert(std::fabs(read_f0("blk.0.attn_norm.weight") - 1.1f) < 2e-2f);
+        assert(std::fabs(read_f0("blk.0.attn_post_norm.weight") - 0.95f) < 2e-2f);
+        assert(std::fabs(read_f0("blk.0.attn_q_norm.weight") - 3.87f) < 1e-6f);
+        assert(std::fabs(read_f0("blk.0.attn_k_norm.weight") - 1.0f) < 1e-6f);
+
+        MuseCpu cpu(f);
+        const auto lg = cpu.step(3);
+        assert(lg.size() == V);
+        for (float v : lg) {
+            assert(std::isfinite(v) && std::fabs(v) < 20.0f);
+        }
     }
 
     std::printf("test-muse-arch: ALL PASS\n");

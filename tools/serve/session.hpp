@@ -7,6 +7,7 @@
 #include <src/core/debug.hpp>
 #include "json_out.hpp"
 #include "mistral_tools.hpp"
+#include "muse_channels.hpp"
 #include "thinking_budget.hpp"
 #include "readouts.hpp"
 #include "tool_opener.hpp"
@@ -55,6 +56,8 @@ struct ServeOptions {
     bool verbatim_effort = false;  // template has its own reasoning_effort levels (e.g. DeepSeek-V4.1 low/medium/high/max/1..100, no xhigh): pass verbatim without changing tool-call parsing
     bool mistral_tools = false;   // Mistral Tekken v15: [TOOL_CALLS]<name>[ARGS]<json> special-token tool calls
     bool mistral_effort = false;  // Mistral NemoChonk: low/high/max effort mapping + validation
+    bool effort_no_off = false;   // Jinja template handles off via enable_thinking=false and rejects reasoning_effort="off"
+    bool muse_channels = false;   // Muse-Glimmer-1.5: <|start|>role to=channel<|message|>...<|eom|>/<|eot|>
 };
 inline ServeOptions & serve_options() {  // set by tqserve's main before the first request
     static ServeOptions o;
@@ -287,12 +290,34 @@ inline bool read_content(const tqllm::Json & content, std::string & out, std::ve
         const auto * text = part.get("text");
         if (type && type->kind == tqllm::Json::String && type->str == "text" && text && text->kind == tqllm::Json::String)
             out += text->str;
+        auto image_placeholder = []() -> std::string {
+#if TQLLM_WITH_CUDA
+            if (auto * v = vision(); v && v->enc) {
+                const char * pad = v->enc->pad_token();
+                if (std::strcmp(pad, "<|image_pad|>") != 0) {
+                    const char * st = v->enc->image_start_token();
+                    const char * et = v->enc->image_end_token();
+                    return std::string(st ? st : "") + pad + std::string(et ? et : "");
+                }
+            }
+#endif
+            return "<|vision_start|><|image_pad|><|vision_end|>";
+        };
         const auto * iu = part.get("image_url");
         if (type && type->kind == tqllm::Json::String && type->str == "image_url" && iu) {
             const auto * url = iu->kind == tqllm::Json::Object ? iu->get("url") : iu;
             if (!images || !url || url->kind != tqllm::Json::String) return false;
             images->push_back(url->str);
-            out += "<|vision_start|><|image_pad|><|vision_end|>";
+            out += image_placeholder();
+        } else if (type && type->kind == tqllm::Json::String &&
+                   (type->str == "input_image" || type->str == "image")) {
+            const tqllm::Json * url = nullptr;
+            if (iu) url = (iu->kind == tqllm::Json::Object) ? iu->get("url") : iu;
+            else if (const auto * u = part.get("url")) url = u;
+            else if (const auto * im = part.get("image")) url = im;
+            if (!url || url->kind != tqllm::Json::String || !images) return false;
+            images->push_back(url->str);
+            out += image_placeholder();
         }
     }
     return true;
@@ -559,7 +584,8 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     put("reasoning_effort", *req_eff);
                 } else if (serve_options().mistral_effort ||
                            ((effort_named || (!server_kwargs_effort && req.thinking)) &&
-                            (verbatim || !(effort_named && effort == "medium")) && (req.thinking || effort == "off"))) {
+                            (verbatim || !(effort_named && effort == "medium")) &&
+                            (req.thinking || (effort == "off" && !serve_options().effort_no_off)))) {
                     tqllm::Json ev;
                     ev.kind = tqllm::Json::String;
                     ev.str = effort;
@@ -567,11 +593,12 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 }
                 // the request's chat_template_kwargs were copied above as they came, so its "medium" is still there: drop
                 // it too, or Qwen4's template raises "Unexpected reasoning effort medium" (tqChat sends the level there)
-                if (!verbatim && effort_named && effort == "medium") {
+                if ((!verbatim && effort_named && effort == "medium") ||
+                    (serve_options().effort_no_off && (effort == "off" || effort == "none"))) {
                     kw.obj.erase(std::remove_if(kw.obj.begin(), kw.obj.end(), [](const auto & p) { return p.first == "reasoning_effort"; }),
                                  kw.obj.end());
                     // only the request's medium is dropped: the operator's --chat-template-kwargs effort stays the default
-                    if (default_kwargs && default_kwargs->kind == tqllm::Json::Object)
+                    if (!serve_options().effort_no_off && default_kwargs && default_kwargs->kind == tqllm::Json::Object)
                         if (const auto * d = default_kwargs->get("reasoning_effort")) put("reasoning_effort", *d);
                 }
                 tqllm::Json th;
@@ -609,8 +636,17 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 req.prompt_text = std::move(rendered.text);
                 req.literal_ranges = std::move(rendered.literal_ranges);
                 if (!req.thinking && !(req.tools && serve_options().think_off_without_tools)) {
-                    req.prompt_text += serve_options().think_off.empty() ? close_open_thinking(req.prompt_text) : serve_options().think_off;
-                    req.answer_open = !serve_options().think_off.empty() && serve_options().think_off_ends_at_close;
+                    if (serve_options().muse_channels) {
+                        static constexpr std::string_view kMsgTok = "<|message|>";
+                        if (!serve_options().think_off.empty() &&
+                            (req.prompt_text.size() < kMsgTok.size() ||
+                             req.prompt_text.compare(req.prompt_text.size() - kMsgTok.size(), kMsgTok.size(), kMsgTok) != 0)) {
+                            req.prompt_text += serve_options().think_off;
+                        }
+                    } else {
+                        req.prompt_text += serve_options().think_off.empty() ? close_open_thinking(req.prompt_text) : serve_options().think_off;
+                        req.answer_open = !serve_options().think_off.empty() && serve_options().think_off_ends_at_close;
+                    }
                 }
                 if (serve_options().mistral_tools && close_open_thinking(req.prompt_text).empty())
                     req.mistral_may_think = req.thinking || (serve_options().mistral_effort && effort != "low"), req.thinking = false;
@@ -1064,6 +1100,10 @@ struct AnswerEnd {  // spec loops: the answer message ended (answer_open), so de
 };
 inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & output,
                             DecodeResult & result) {
+    if (serve_options().muse_channels) {
+        split_muse_channels_impl(tokenizer, req, output, result);
+        return;
+    }
     if (!req.thinking && (req.continuation == 2 || !opens_thinking(tokenizer, output))) return;
     result.think_opened = true;
     const auto think_end = tokenizer.encode(serve_options().think_close);
@@ -1561,14 +1601,25 @@ public:
         plain_.tools = false;
         plain_.return_token_ids = true;  // the reference detects thinking after finish() filters ignored EOS tokens
         for (const auto & st : req.stop) hold_ = std::max(hold_, st.empty() ? size_t(0) : st.size() - 1);
-        const auto te = tok_.encode(serve_options().think_close);  // finish() splits on this id only when it is one token
-        think_id_ = te.size() == 1 ? int64_t(te[0]) : -1;
         end_id_ = answer_end_id(tok_, req);
         thinking_ = req.thinking;
-        if (!serve_options().think_open.empty())
-            if (const auto to = tok_.encode(serve_options().think_open); to.size() == 1) open_id_ = int64_t(to[0]);
-        if (req.tools && serve_options().mistral_tools && tok_.special_id("[ARGS]") != ~0u)
-            if (const uint32_t tcid = tok_.special_id("[TOOL_CALLS]"); tcid != ~0u) tool_calls_id_ = int64_t(tcid);
+        muse_channels_ = serve_options().muse_channels;
+        if (muse_channels_) {
+            mc_start_id_ = tok_.special_id("<|start|>");
+            mc_msg_id_ = tok_.special_id("<|message|>");
+            mc_eom_id_ = tok_.special_id("<|eom|>");
+            mc_in_header_ = req_.thinking;
+            mc_is_reasoning_ = false;
+        } else {
+            if (!serve_options().think_close.empty()) {
+                const auto te = tok_.encode(serve_options().think_close);  // finish() splits on this id only when it is one token
+                think_id_ = te.size() == 1 ? int64_t(te[0]) : -1;
+            }
+            if (!serve_options().think_open.empty())
+                if (const auto to = tok_.encode(serve_options().think_open); to.size() == 1) open_id_ = int64_t(to[0]);
+            if (req.tools && serve_options().mistral_tools && tok_.special_id("[ARGS]") != ~0u)
+                if (const uint32_t tcid = tok_.special_id("[TOOL_CALLS]"); tcid != ~0u) tool_calls_id_ = int64_t(tcid);
+        }
     }
     // Feed `n` new raw tokens incrementally (O(n) total across Phase 1, forced-close tokens, and Phase 2).
     bool append(const uint32_t * ids, size_t n) {
@@ -1689,6 +1740,70 @@ private:
     void take(uint32_t t) {  // the same token handling as finish(): stop at EOS, split reasoning at </think>
         if (done_) return;
         if (tok_.is_eog(t)) {if (!req_.ignore_eos) done_ = true; return;}  // ignore_eos: counted, not printed
+        if (muse_channels_) {
+            ++taken_;
+            if ((mc_start_id_ != ~0u && t == mc_start_id_) || (mc_eom_id_ != ~0u && t == mc_eom_id_)) {
+                if (mc_is_reasoning_) {
+                    if (rlead_ == std::string::npos) {
+                        rraw_.clear();
+                        rlast_ = 0;
+                    } else {
+                        if (rlead_ > 0) {
+                            rraw_.erase(0, rlead_);
+                            rlast_ -= rlead_;
+                            rlead_ = 0;
+                        }
+                        rraw_.resize(rlast_);
+                    }
+                    mc_r_seg_started_ = false;
+                    mc_r_pending_nl_ = false;
+                }
+                mc_in_header_ = true;
+                mc_header_.clear();
+                mc_is_reasoning_ = false;
+                return;
+            }
+            if (mc_msg_id_ != ~0u && t == mc_msg_id_) {
+                mc_in_header_ = false;
+                mc_is_reasoning_ = (mc_header_.find("to=self") != std::string::npos ||
+                                    mc_header_.find("to=commentary") != std::string::npos);
+                if (mc_is_reasoning_) {
+                    thinking_ = true;
+                    mc_r_seg_started_ = false;
+                    mc_r_pending_nl_ = !rraw_.empty();
+                }
+                return;
+            }
+            if (mc_in_header_) {
+                mc_header_ += tok_.decode({t});
+                return;
+            }
+            const std::string piece = tok_.decode({t});
+            if (mc_is_reasoning_) {
+                if (!mc_r_seg_started_) {
+                    size_t a = 0;
+                    while (a < piece.size() && ws(piece[a])) ++a;
+                    if (a == piece.size()) return;
+                    mc_r_seg_started_ = true;
+                    if (mc_r_pending_nl_) {
+                        rraw_.push_back('\n');
+                        mc_r_pending_nl_ = false;
+                    }
+                    const size_t from = rraw_.size();
+                    rraw_.append(piece, a, std::string::npos);
+                    extend_trim(rraw_, from, rlead_, rlast_);
+                } else {
+                    const size_t from = rraw_.size();
+                    rraw_ += piece;
+                    extend_trim(rraw_, from, rlead_, rlast_);
+                }
+            } else {
+                const size_t from = araw_.size();
+                araw_ += piece;
+                extend_trim(araw_, from, alead_, alast_);
+            }
+            return;
+        }
         // the reply opens a thinking message (opens_thinking(): within its first 3 tokens, nothing printed before it)
         if (!thinking_ && req_.continuation != 2 && taken_ < 3 && open_id_ >= 0 && int64_t(t) == open_id_ && araw_.empty()) thinking_ = true;
         if (!thinking_ && int64_t(t) == end_id_) {done_ = true; return;}  // answer_open: the answer message ended
@@ -1712,11 +1827,11 @@ private:
             stop_scan_ = raw.size();
             if (stop_at_ != std::string::npos) {
                 done_ = true;
-                if (thinking_) alast_ = rstrip(raw, std::min(alast_, stop_at_));
+                if (thinking_ || muse_channels_) alast_ = rstrip(raw, std::min(alast_, stop_at_));
             }
         }
         const size_t end = std::min(raw.size(), stop_at_);
-        if (thinking_) return view(araw_, alead_, alast_);
+        if (thinking_ || muse_channels_) return view(araw_, alead_, alast_);
         if (req_.tools) return view(araw_, alead_, end);
         return raw.substr(0, end);
     }
@@ -1746,7 +1861,7 @@ private:
     }
     size_t answer_delta_end(std::string_view full, size_t end) const {
         const size_t stable = req_.tools ? end : end - std::min(end, hold_);
-        return req_.tools || thinking_ ? rstrip(full, stable) : stable;
+        return req_.tools || thinking_ || muse_channels_ ? rstrip(full, stable) : stable;
     }
     bool emit_view(std::string_view full, std::string & sent, bool reasoning) {
         if (full.size() <= sent.size()) return true;
@@ -1796,6 +1911,10 @@ private:
     // incremental update() state
     int64_t think_id_ = -1, end_id_ = -1, tool_calls_id_ = -1;
     bool done_ = false, in_answer_ = false, thinking_ = false, in_tool_calls_ = false;  // thinking_: the request thinks, or the reply opened a thinking message
+    bool muse_channels_ = false, mc_in_header_ = false, mc_is_reasoning_ = false;
+    bool mc_r_seg_started_ = false, mc_r_pending_nl_ = false;
+    uint32_t mc_start_id_ = ~0u, mc_msg_id_ = ~0u, mc_eom_id_ = ~0u;
+    std::string mc_header_;
     int64_t open_id_ = -1;
     size_t taken_ = 0;
     std::string rraw_, araw_;

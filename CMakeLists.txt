@@ -95,12 +95,12 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/fitq)
 # host sources that many host-only tests and tools compile in (GGUF / HF readers, dequant, the Flash-Next config):
 # built once each and linked as objects (build budget, AGENTS.md rule 12)
 set(TQLLM_FITQ_SOURCES src/core/fitq_file.cpp src/core/fitq_json.cpp src/core/fitq_codec.cpp src/core/fitq_sha256.cpp src/core/image_cache_key.cpp src/core/hf/fitq_qwen4_exp.cpp)
-add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/safetensors.cpp ${TQLLM_FITQ_SOURCES} ${TQLLM_OS_SOURCE})
+add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/safetensors.cpp ${TQLLM_FITQ_SOURCES} ${TQLLM_OS_SOURCE})
 add_library(tqllm-dequant-host OBJECT src/formats/weight/dequant.cpp)
 add_library(tqllm-qwen4exp-host OBJECT src/models/qwen/qwen4exp/qwen4exp.cpp)
 add_library(tqllm-cpu-experts-host OBJECT src/experts/cpu_kquant.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp)
 add_library(tqllm src/core/runtime.cpp ${TQLLM_OS_SOURCE})
-target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp src/models/muse/glimmer/muse_arch.cpp)
+target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp src/models/muse/glimmer/muse_arch.cpp)
 target_sources(tqllm PRIVATE src/core/ctl_star.cpp)  # the multi-GPU control star (POSIX sockets or Winsock)
 target_sources(tqllm PRIVATE ${TQLLM_FITQ_SOURCES})
 if(WIN32)
@@ -254,6 +254,11 @@ add_executable(test-muse-arch tests/muse_arch.cpp src/models/muse/glimmer/muse_a
 target_include_directories(test-muse-arch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
 add_test(NAME muse-arch COMMAND test-muse-arch)
 set_tests_properties(muse-arch PROPERTIES LABELS cpu)
+add_executable(test-muse-tokenizer tests/muse_tokenizer.cpp)
+target_include_directories(test-muse-tokenizer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf)
+target_link_libraries(test-muse-tokenizer PRIVATE tqllm)
+add_test(NAME muse-tokenizer COMMAND test-muse-tokenizer)
+set_tests_properties(muse-tokenizer PROPERTIES LABELS cpu)
 add_executable(test-dspine-schema tests/dspine_schema.cpp)
 target_link_libraries(test-dspine-schema PRIVATE tqllm)
 add_test(NAME dspine-schema COMMAND test-dspine-schema)
@@ -488,12 +493,12 @@ if(TQLLM_CUDA)
   target_sources(tqllm PRIVATE ${TQLLM_FORMAT_SOURCES})
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
   target_sources(tqllm PRIVATE src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/builtin_cuda.cpp
-    src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/models/nemotron/nemotron_h/nemotron_h_engine.cpp src/models/nemotron/nemotron_h/mamba2_scan.cu src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_kernels.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
+    src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/models/nemotron/nemotron_h/nemotron_h_engine.cpp src/models/nemotron/nemotron_h/mamba2_scan.cu src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_multigpu.cpp src/models/muse/glimmer/muse_kernels.cu src/models/muse/glimmer/muse_kv_quant.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
     src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_x3.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_qsa_gather.cu src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu src/models/qwen/qwen35/readout_lse.cu
-    src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision_ds41.cpp src/vision/vision_nemochonk.cpp src/vision/vision.cu
+    src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision_ds41.cpp src/vision/vision_nemochonk.cpp src/vision/vision_muse.cpp src/vision/vision.cu
     src/core/fp8_gemm.cu src/core/int8_gemm.cu src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu src/experts/mmq_experts_iq2xs.cu
     src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k2.cu src/experts/mmq_experts_k3.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_k6.cu src/experts/mmq_experts_iq1_q8.cu src/experts/mmq_runtime.cpp src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_prompt_attn.cu
     src/models/inkling2/loop/inkling2_model.cpp src/models/inkling2/loop/inkling2_kernels.cu src/models/inkling2/loop/inkling2_expert_dedup.cu
@@ -502,6 +507,10 @@ if(TQLLM_CUDA)
     src/models/inkling2/loop/inkling2_gguf.cpp src/spec/head_sampler.cu src/spec/gumbel_gpu.cu
     src/models/gemma/gemma4/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_layout.cpp
     src/models/gemma/gemma4/gemma4_engine.cpp src/models/gemma/gemma4/gemma4_kernels.cu)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer/muse_input.cpp")
+    target_sources(tqllm PRIVATE src/models/muse/glimmer/muse_input.cpp)
+    set_source_files_properties(src/models/muse/glimmer/muse_engine.cpp PROPERTIES COMPILE_DEFINITIONS TQLLM_MUSE_HAS_INPUT=1)
+  endif()
   # GLM-5.3-Flash (src/models/glm/glm5next): Model dispatch opens it by its GGUF arch, so the engine is in the library; it reads
   # weights through MappedGguf, which moves here from the per-tool source lists (tqserve, tqfn-stage).
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
@@ -628,6 +637,11 @@ if(TQLLM_CUDA)
   target_link_libraries(test-vision-nemochonk PRIVATE tqllm CUDA::cudart)
   add_test(NAME vision-nemochonk COMMAND test-vision-nemochonk)
   set_tests_properties(vision-nemochonk PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
+  add_executable(test-vision-muse tests/vision_muse.cpp)
+  target_include_directories(test-vision-muse PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
+  target_link_libraries(test-vision-muse PRIVATE tqllm CUDA::cudart)
+  add_test(NAME vision-muse COMMAND test-vision-muse)
+  set_tests_properties(vision-muse PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
     target_compile_definitions(test-vision-workspace PRIVATE TQLLM_WRAP_VISION_ALLOCATIONS)
     target_link_options(test-vision-workspace PRIVATE "LINKER:--wrap=cudaMalloc" "LINKER:--wrap=cudaFree")

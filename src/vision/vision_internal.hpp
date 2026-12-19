@@ -16,5 +16,7 @@ std::vector<uint8_t> vis_resize_pil_bicubic(const uint8_t * rgb, int in_w, int i
 std::unique_ptr<VisionEncoder> make_deepseek41_vision(const GgufFile & f, cudaStream_t stream);
 std::unique_ptr<VisionEncoder> make_nemochonk_vision_hf(const std::string & dir, cudaStream_t stream);
 std::unique_ptr<VisionEncoder> make_nemochonk_vision_gguf(const GgufFile & f, cudaStream_t stream);
+std::unique_ptr<VisionEncoder> make_muse_vision_hf(const std::string & dir, cudaStream_t stream);
+std::unique_ptr<VisionEncoder> make_muse_vision_gguf(const GgufFile & f, cudaStream_t stream);
 
 }  // namespace tqllm

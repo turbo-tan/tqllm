@@ -10,8 +10,10 @@ namespace tqllm_cuda {
 
 // y = LayerNorm(x) * w + b per row of d
 void vis_layer_norm(const float * x, const float * w, const float * b, float * y, int n, int d, float eps, cudaStream_t);
-// y = RMSNorm(x) * w per row of d
+// y = RMSNorm(x) * (w ? w : 1) per row of d
 void vis_rms_norm(const float * x, const float * w, float * y, int n, int d, float eps, cudaStream_t);
+// dst[r] = src[idx[r]] for r in [0, n)
+void vis_gather_rows(const float * src, const int * idx, float * dst, int n, int d, cudaStream_t);
 // y[i][j] += (b ? b[j] : 0); with gelu: y = gelu_tanh(y + (b ? b : 0))
 void vis_bias(float * y, const float * b, int n, int d, bool gelu, cudaStream_t);
 // y[i][j] = gelu_erf(y[i][j] + (b ? b[j] : 0))

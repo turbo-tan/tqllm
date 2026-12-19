@@ -91,21 +91,31 @@ def _lib():
             os.replace(tmp, so)
         _LIB = ctypes.CDLL(str(so))
         _LIB.tqt3_viterbi.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        _LIB.tqt3_viterbi_stream.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                             ctypes.c_void_p]
     return _LIB
 
 
-def viterbi(X, wt=None):
-    """X [n, 128] float32 CUDA tensor in code-value units -> stream bytes uint8 [n, 32] (CUDA tensor)"""
+def viterbi_async(X, wt=None):
+    """Stream-ordered Viterbi: X [n, 128] float32 CUDA tensor -> (stream uint8 [n, 48], cost float32 [n]), zero sync."""
     import torch  # noqa: PLC0415
     assert wt is None
     X = X.contiguous().float()
     n = X.shape[0]
     out = torch.empty(n, STREAM_BYTES, dtype=torch.uint8, device=X.device)
     cost = torch.empty(n, dtype=torch.float32, device=X.device)
-    torch.cuda.synchronize(X.device)
-    r = _lib().tqt3_viterbi(ctypes.c_void_p(X.data_ptr()), n, ctypes.c_void_p(out.data_ptr()), ctypes.c_void_p(cost.data_ptr()), *PASS1)
+    stream = torch.cuda.current_stream(X.device).cuda_stream
+    with torch.cuda.device(X.device):
+        r = _lib().tqt3_viterbi_stream(ctypes.c_void_p(X.data_ptr()), n, ctypes.c_void_p(out.data_ptr()),
+                                       ctypes.c_void_p(cost.data_ptr()), *PASS1, ctypes.c_void_p(stream))
     if r != 0:
-        raise RuntimeError(f"tqt3_viterbi: CUDA error {r}")
+        raise RuntimeError(f"tqt3_viterbi_stream: CUDA error {r}")
+    return out, cost
+
+
+def viterbi(X, wt=None):
+    """X [n, 128] float32 CUDA tensor in code-value units -> stream bytes uint8 [n, 48] (CUDA tensor)"""
+    out, cost = viterbi_async(X, wt)
     if not bool((cost > -1e38).all()):
         raise RuntimeError("tqt3_viterbi: tail-biting path inconsistent")
     return out
