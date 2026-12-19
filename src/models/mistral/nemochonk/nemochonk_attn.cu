@@ -1,5 +1,7 @@
 #include "nemochonk_kernels.cuh"
+#include "common.cuh"
 #include "common_kernels.cuh"
+#include "device_caps.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -434,6 +436,165 @@ __global__ void __launch_bounds__(128) dsa_indexer_scores_128_k(
     }
 }
 
+// BF16 Tensor-Core (sm_80+ mma.sync.aligned.m16n8k16, FP32 accumulate) indexer scoring for idx_dim == 128,
+// idx_n_head in {4, 8}. Keeps one [64, 128] BF16 key tile stationary in SMEM while streaming up to 32 query tokens
+// (256 rows for Flash idx_n_head=8, 128 rows for Nano idx_n_head=4), reading ik_cache once per 32 tokens (8x less
+// DRAM traffic and ~20-30x higher math throughput than scalar warp_sum at long contexts).
+template <int kIdxH>
+__global__ void __launch_bounds__(256) dsa_indexer_scores_tc128_k(
+        const float * __restrict__ iq, const float * __restrict__ iw,
+        const __nv_bfloat16 * __restrict__ ik_cache, float * __restrict__ scores_buf,
+        int pos, int n, int seq_len) {
+#if TQLLM_SM70_PATH
+    (void)iq; (void)iw; (void)ik_cache; (void)scores_buf; (void)pos; (void)n; (void)seq_len;
+    tqllm_dev::sm70::no_tensor_mma();
+#else
+    static_assert(kIdxH == 4 || kIdxH == 8, "dsa_indexer_scores_tc128_k supports kIdxH in {4, 8}");
+    constexpr int kWarps = 8;
+    constexpr int BM = kWarps * 16;          // 128 flattened (token, head) rows per pass
+    constexpr int kPassT = BM / kIdxH;       // 16 tokens/pass (Flash) or 32 tokens/pass (Nano)
+    constexpr int kTileT = 32;               // 32 tokens per block (matches kNemoChonkIdxChunk)
+    constexpr int BN = 64;                   // 64 keys per block (8 MMA N-tiles)
+    constexpr int LDS_K = 128 + 8;           // 136 bf16 (272 B, bank-conflict-free)
+    constexpr int LDS_Q = 64 + 8;            // 72 bf16 per 64-dim half (144 B, bank-conflict-free)
+
+    const int j0 = int(blockIdx.x) * BN;
+    const int t0 = int(blockIdx.y) * kTileT;
+    const int nt = min(kTileT, n - t0);
+    const int jn = min(BN, seq_len - j0);
+    if (nt <= 0 || jn <= 0) return;
+
+    const int tid = int(threadIdx.x);
+    if (j0 > pos + t0 + nt - 1) {
+        const int total_out = nt * jn;
+        for (int idx = tid; idx < total_out; idx += 256) {
+            const int lt = idx / jn;
+            const int lj = idx % jn;
+            scores_buf[size_t(t0 + lt) * size_t(seq_len) + size_t(j0 + lj)] = kNegInf;
+        }
+        return;
+    }
+
+    __shared__ __align__(16) __nv_bfloat16 sk[BN][LDS_K];   // 17,408 B
+    __shared__ __align__(16) __nv_bfloat16 sq[BM][LDS_Q];   // 18,432 B  (total 35.0 KiB <= 48 KiB)
+
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    for (int idx = tid; idx < (BN * 128) / 8; idx += 256) {
+        const int lj = idx >> 4;          // 0..63
+        const int c8 = (idx & 15) << 3;   // 0, 8, ..., 120
+        uint4 v = zero4;
+        if (lj < jn) {
+            v = __ldg(reinterpret_cast<const uint4 *>(ik_cache + size_t(j0 + lj) * 128u + size_t(c8)));
+        }
+        *reinterpret_cast<uint4 *>(&sk[lj][c8]) = v;
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;   // 0..7
+    const int tl = lane & 3;   // 0..3
+    const int wm = warp * 16;
+    const int r0 = wm + g;
+    const int r1 = wm + g + 8;
+    const int lt0 = r0 / kIdxH;
+    const int h0 = r0 % kIdxH;
+    const int lt1 = r1 / kIdxH;
+    const float w_scale = rsqrtf(float(kIdxH * 128));
+
+    const int q_passes = (nt + kPassT - 1) / kPassT;
+    for (int qp = 0; qp < q_passes; ++qp) {
+        const int pt0 = t0 + qp * kPassT;
+        const int pnt = min(kPassT, t0 + nt - pt0);
+        const int p_q_rows = pnt * kIdxH;
+
+        float acc[8][4] = {};
+#pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            const int d_base = kh * 64;
+            for (int idx = tid; idx < (BM * 64) / 8; idx += 256) {
+                const int r = idx >> 3;          // 0..127
+                const int c8 = (idx & 7) << 3;   // 0, 8, ..., 56
+                uint4 v = zero4;
+                if (r < p_q_rows) {
+                    const float * p = iq + (size_t(pt0) * size_t(kIdxH) + size_t(r)) * 128u + size_t(d_base + c8);
+                    const float4 f0 = __ldg(reinterpret_cast<const float4 *>(p));
+                    const float4 f1 = __ldg(reinterpret_cast<const float4 *>(p + 4));
+                    const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x, f0.y);
+                    const __nv_bfloat162 b1 = __floats2bfloat162_rn(f0.z, f0.w);
+                    const __nv_bfloat162 b2 = __floats2bfloat162_rn(f1.x, f1.y);
+                    const __nv_bfloat162 b3 = __floats2bfloat162_rn(f1.z, f1.w);
+                    v = make_uint4(*reinterpret_cast<const uint32_t *>(&b0),
+                                   *reinterpret_cast<const uint32_t *>(&b1),
+                                   *reinterpret_cast<const uint32_t *>(&b2),
+                                   *reinterpret_cast<const uint32_t *>(&b3));
+                }
+                *reinterpret_cast<uint4 *>(&sq[r][c8]) = v;
+            }
+            __syncthreads();
+
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int kk_q = ks * 16;
+                const int kk_k = d_base + ks * 16;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t *>(&sq[wm + g][kk_q + 2 * tl]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t *>(&sq[wm + g + 8][kk_q + 2 * tl]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t *>(&sq[wm + g][kk_q + 8 + 2 * tl]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t *>(&sq[wm + g + 8][kk_q + 8 + 2 * tl]);
+#pragma unroll
+                for (int ni = 0; ni < 8; ++ni) {
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t *>(&sk[ni * 8 + g][kk_k + 2 * tl]);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t *>(&sk[ni * 8 + g][kk_k + 8 + 2 * tl]);
+                    tqllm_dev::mma_bf16(acc[ni], a0, a1, a2, a3, b0, b1);
+                }
+            }
+            if (kh == 0 || qp + 1 < q_passes) __syncthreads();
+        }
+
+        const float w0 = (lt0 < pnt) ? (__ldg(iw + size_t(pt0 + lt0) * size_t(kIdxH) + size_t(h0)) * w_scale) : 0.0f;
+        const float w1 = (lt1 < pnt) ? (__ldg(iw + size_t(pt0 + lt1) * size_t(kIdxH) + size_t(h0)) * w_scale) : 0.0f;
+
+#pragma unroll
+        for (int ni = 0; ni < 8; ++ni) {
+            float v0 = (acc[ni][0] > 0.0f) ? (acc[ni][0] * w0) : 0.0f;
+            float v1 = (acc[ni][1] > 0.0f) ? (acc[ni][1] * w0) : 0.0f;
+            float v2 = (acc[ni][2] > 0.0f) ? (acc[ni][2] * w1) : 0.0f;
+            float v3 = (acc[ni][3] > 0.0f) ? (acc[ni][3] * w1) : 0.0f;
+            if constexpr (kIdxH == 8) {
+                v0 += __shfl_xor_sync(0xffffffffu, v0, 16);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 16);
+                v2 += __shfl_xor_sync(0xffffffffu, v2, 16);
+                v3 += __shfl_xor_sync(0xffffffffu, v3, 16);
+            }
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 8);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, 8);
+            v2 += __shfl_xor_sync(0xffffffffu, v2, 8);
+            v3 += __shfl_xor_sync(0xffffffffu, v3, 8);
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 4);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, 4);
+            v2 += __shfl_xor_sync(0xffffffffu, v2, 4);
+            v3 += __shfl_xor_sync(0xffffffffu, v3, 4);
+
+            if (h0 == 0) {
+                const int j_a = j0 + ni * 8 + 2 * tl;
+                const int j_b = j_a + 1;
+                if (lt0 < pnt) {
+                    const int max_j0 = pos + pt0 + lt0;
+                    float * row0 = scores_buf + size_t(pt0 + lt0) * size_t(seq_len);
+                    if (j_a < seq_len) row0[j_a] = (j_a <= max_j0) ? v0 : kNegInf;
+                    if (j_b < seq_len) row0[j_b] = (j_b <= max_j0) ? v1 : kNegInf;
+                }
+                if (lt1 < pnt) {
+                    const int max_j1 = pos + pt0 + lt1;
+                    float * row1 = scores_buf + size_t(pt0 + lt1) * size_t(seq_len);
+                    if (j_a < seq_len) row1[j_a] = (j_a <= max_j1) ? v2 : kNegInf;
+                    if (j_b < seq_len) row1[j_b] = (j_b <= max_j1) ? v3 : kNegInf;
+                }
+            }
+        }
+    }
+#endif
+}
+
 // Coalesced warp-per-key generic indexer scoring for arbitrary (idx_n_head, idx_dim <= 512).
 __global__ void dsa_indexer_scores_generic_k(const float * __restrict__ iq, const float * __restrict__ iw,
                                              const __nv_bfloat16 * __restrict__ ik_cache, float * __restrict__ scores_buf,
@@ -861,7 +1022,16 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
                       uint32_t * topk_scratch) {
     if (n <= 0 || top_k <= 0) return;
     const int seq_len = pos + n;
-    if (idx_dim == 128 && idx_n_head == 4) {
+    const bool use_tc = (n >= 8) && (idx_dim == 128) && (idx_n_head == 4 || idx_n_head == 8) && tqllm::has_mma_m16n8();
+    if (use_tc && idx_n_head == 4) {
+        const dim3 grid(unsigned((seq_len + 63) / 64), unsigned((n + 31) / 32));
+        dsa_indexer_scores_tc128_k<4><<<grid, 256, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len);
+        check_attn_launch("dsa_indexer_scores_tc128x4");
+    } else if (use_tc && idx_n_head == 8) {
+        const dim3 grid(unsigned((seq_len + 63) / 64), unsigned((n + 31) / 32));
+        dsa_indexer_scores_tc128_k<8><<<grid, 256, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len);
+        check_attn_launch("dsa_indexer_scores_tc128x8");
+    } else if (idx_dim == 128 && idx_n_head == 4) {
         const int nt_max = (n < 8) ? n : 8;
         const size_t smem = size_t(nt_max * (4 * 128 + 4)) * sizeof(float);
         const dim3 grid(unsigned((seq_len + 3) / 4), unsigned((n + 7) / 8));

@@ -795,6 +795,107 @@ void test_dsa_flash_32x256_and_128x8() {
     std::fprintf(stderr, "nemochonk-cuda: Flash DSA 5K multi-block topk (n=1,8,9)=EXACT\n");
 }
 
+void test_dsa_indexer_tensor_core() {
+    // Verifies BF16 Tensor-Core dsa_indexer_scores_tc128_k for both idx_h=4 (Nano) and idx_h=8 (Flash),
+    // odd seq_len, partial/multi-pass n in {8, 17, 32}, causal mask, and multi-block 20K top-K parity.
+    Rng rng;
+    auto round_bf16 = [](float x) -> float { return __bfloat162float(__float2bfloat16_rn(x)); };
+    constexpr int idx_d = 128;
+
+    for (int idx_h : {4, 8}) {
+        const float w_scale = 1.0f / std::sqrt(float(idx_h * idx_d));
+        for (int n_tok : {8, 17, 32}) {
+            const int seq = 197;  // odd, crosses 3x64 key tiles and straddles causal diagonal
+            const int pos = seq - n_tok;
+            const int top_k = 32;
+            auto ik_all = rng.vec(size_t(seq * idx_d), 0.35f);
+            for (int j = 60; j < 72; ++j) std::fill_n(ik_all.data() + size_t(j * idx_d), idx_d, 0.0f);
+            const auto iq = rng.vec(size_t(n_tok * idx_h * idx_d), 0.35f);
+            const auto iw = rng.vec(size_t(n_tok * idx_h), 0.6f);
+
+            std::vector<float> ik_bf(ik_all.size()), iq_bf(iq.size());
+            for (size_t i = 0; i < ik_all.size(); ++i) ik_bf[i] = round_bf16(ik_all[i]);
+            for (size_t i = 0; i < iq.size(); ++i) iq_bf[i] = round_bf16(iq[i]);
+
+            std::vector<float> ref_sc(size_t(n_tok * seq));
+            std::vector<int> ref_topk(size_t(n_tok * top_k));
+            for (int t = 0; t < n_tok; ++t) {
+                const int vlen = pos + t + 1;
+                std::vector<std::pair<float, int>> scored(static_cast<size_t>(vlen));
+                for (int j = 0; j < seq; ++j) {
+                    if (j >= vlen) {
+                        ref_sc[size_t(t * seq + j)] = -3.402823466e+38f;
+                        continue;
+                    }
+                    float tot = 0.0f;
+                    for (int h = 0; h < idx_h; ++h) {
+                        float dot = 0.0f;
+                        for (int d = 0; d < idx_d; ++d)
+                            dot += iq_bf[size_t((t * idx_h + h) * idx_d + d)] * ik_bf[size_t(j * idx_d + d)];
+                        if (dot > 0.0f) tot += dot * (iw[size_t(t * idx_h + h)] * w_scale);
+                    }
+                    ref_sc[size_t(t * seq + j)] = tot;
+                    scored[size_t(j)] = {tot, j};
+                }
+                std::stable_sort(scored.begin(), scored.end(), [](const auto & a, const auto & b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                int * rk = ref_topk.data() + size_t(t * top_k);
+                for (int i = 0; i < top_k; ++i) rk[i] = scored[size_t(i)].second;
+                std::sort(rk, rk + top_k);
+            }
+
+            DevBuf<float> d_ik(ik_all.size()), d_iq(iq.size()), d_iw(iw.size()), d_sc(ref_sc.size());
+            DevBuf<__nv_bfloat16> d_ikc(ik_all.size());
+            DevBuf<int> d_topk(ref_topk.size());
+            d_ik.upload(ik_all); d_iq.upload(iq); d_iw.upload(iw);
+            dsa_kv_write(d_ik.p, d_ik.p, d_ik.p, d_ikc.p, d_ikc.p, d_ikc.p, idx_d, idx_d, 0, seq, nullptr);
+            dsa_indexer_topk(d_iq.p, d_iw.p, d_ikc.p, d_sc.p, d_topk.p, idx_h, idx_d, pos, n_tok, top_k, nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+            const auto got_sc = d_sc.download(ref_sc.size());
+            double max_valid_diff = 0.0;
+            for (int t = 0; t < n_tok; ++t) {
+                const int vlen = pos + t + 1;
+                for (int j = 0; j < seq; ++j) {
+                    const float a = got_sc[size_t(t * seq + j)];
+                    const float b = ref_sc[size_t(t * seq + j)];
+                    if (j >= vlen) {
+                        CHECK(a == b);
+                    } else {
+                        max_valid_diff = std::max(max_valid_diff, std::fabs(double(a) - double(b)));
+                    }
+                }
+            }
+            CHECK(max_valid_diff < 1e-5);
+            CHECK(d_topk.download(ref_topk.size()) == ref_topk);
+        }
+        std::fprintf(stderr, "nemochonk-cuda: DSA TC128x%d (n=8,17,32, odd seq=197) EXACT\n", idx_h);
+    }
+
+    // Long-context 20003-token multi-block top-K with n=32 on Flash TC128x8
+    const int long_seq = 20003, ln = 32, lk = 2048;
+    std::vector<float> l_ik(size_t(long_seq * idx_d));
+    for (int j = 0; j < long_seq; ++j) {
+        const bool z = (j >= 2000 && j < 4500);
+        for (int d = 0; d < idx_d; ++d) l_ik[size_t(j * idx_d + d)] = z ? 0.0f : (0.3f * std::sin(float(j * 5 + d * 11) * 0.01f));
+    }
+    const auto l_iq = rng.vec(size_t(ln * 8 * idx_d), 0.3f);
+    const auto l_iw = rng.vec(size_t(ln * 8), 0.5f);
+    DevBuf<float> dl_ik(l_ik.size()), dl_iq(l_iq.size()), dl_iw(l_iw.size()), dl_sc(size_t(ln * long_seq));
+    DevBuf<__nv_bfloat16> dl_ikc(l_ik.size());
+    DevBuf<int> dl_1b(size_t(ln * lk)), dl_mb(size_t(ln * lk));
+    DevBuf<uint32_t> dl_scr(size_t(ln * kDsaTopkScratchStride));
+    dl_ik.upload(l_ik); dl_iq.upload(l_iq); dl_iw.upload(l_iw);
+    dsa_kv_write(dl_ik.p, dl_ik.p, dl_ik.p, dl_ikc.p, dl_ikc.p, dl_ikc.p, idx_d, idx_d, 0, long_seq, nullptr);
+    dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_sc.p, dl_1b.p, 8, idx_d, long_seq - ln, ln, lk, nullptr, nullptr);
+    dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_sc.p, dl_mb.p, 8, idx_d, long_seq - ln, ln, lk, nullptr, dl_scr.p);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(dl_1b.download(size_t(ln * lk)) == dl_mb.download(size_t(ln * lk)));
+    std::fprintf(stderr, "nemochonk-cuda: DSA TC128x8 20K (n=32) multi-block topk=EXACT\n");
+}
+
 void test_2mat_host_tier_cpu_exec_mxfp4() {
     // Directly verifies our 2-matrix ClampedReluSqr extension in HostTierCpuExec on GGML_MXFP4 split blocks!
     Rng rng;
@@ -1748,6 +1849,7 @@ int main() {
     test_gdp_hr_order();
     test_dsa_indexer_and_sparse_mqa();
     test_dsa_flash_32x256_and_128x8();
+    test_dsa_indexer_tensor_core();
     test_2mat_host_tier_cpu_exec_mxfp4();
     test_mtp_cat_norms_and_hc_raw_out();
     test_mtp_draft_prob_kernels();
