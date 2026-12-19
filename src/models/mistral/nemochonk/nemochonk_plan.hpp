@@ -510,4 +510,15 @@ inline size_t nemochonk_idle_drip_batch_bytes(size_t max_slot_bytes, double pcie
     const size_t clamped = std::clamp(target, size_t(16) << 20, size_t(256) << 20);
     return std::max(max_slot_bytes, clamped);
 }
+
+// Dense EXL3 INT8 prefill policy (--prefill-int8 on|off):
+//   0  -> force OFF (100% FP16 dequant_h prefill)
+//   1  -> force ON when hardware supports Int8Gemm (sm_80+)
+//  -1  -> default ON on GPUs where Int8Gemm::default_on() is true (RTX 30/40/50)
+inline bool nemochonk_use_prefill_int8(int prefill_int8, bool i8_supported, bool i8_default_on) noexcept {
+    if (!i8_supported) return false;
+    if (prefill_int8 == 0) return false;
+    if (prefill_int8 == 1) return true;
+    return i8_default_on;
+}
 }  // namespace tqllm

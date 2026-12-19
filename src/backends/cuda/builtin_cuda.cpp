@@ -586,6 +586,7 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
     add_u32(cfg.has_mtp ? 1u : 0u);
     add_u32(uint32_t(cfg.mtp_depth));
     add_u32(!o.draft_model.empty() ? 1u : 0u);
+    add_u32(uint32_t(o.prefill_int8 + 2));
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
     std::vector<uint64_t> ranks(mine.size() * size_t(comm.world()));
     comm.ctl_all_gather(mine.data(), ranks.data(), sizeof mine);
@@ -644,7 +645,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         auto load = [&](uint32_t ctx) {
             expert_bytes = 0;
             return make_nemochonk_engine(g, cfg, ctx, range, comm, 0, margin, &expert_bytes, shared_host_avail,
-                                         use_mtp, reuse);
+                                         use_mtp, reuse, o.prefill_int8);
         };
         auto finish_rank_tier = [&](Engine & e) {
             int32_t ready = 1;
@@ -738,7 +739,8 @@ void register_builtin_engines() {
                          return run_single_fit("NemoChonk", c, margin, o,
                                                [&](uint32_t ctx, size_t * planned) {
                                                    return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin,
-                                                                                planned, 0, use_mtp, reuse);
+                                                                                planned, 0, use_mtp, reuse,
+                                                                                o.prefill_int8);
                                                },
                                                [](Engine & e) {
                                                    nemochonk_calibrate_cpu_lane(e);

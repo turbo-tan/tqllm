@@ -173,10 +173,10 @@ void NemoChonkCuda::synchronize_blocking(const char * what) {
 NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_t ctx, LayerRange range,
                              std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                              size_t * planned_experts, size_t shared_host_avail, bool enable_mtp,
-                             bool prompt_cache)
+                             bool prompt_cache, int prefill_int8)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_default_chunk(cfg.hidden))))),
-      mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache) {
+      mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache), prefill_int8_opt(prefill_int8) {
     if (ctx == 0 || ctx > uint32_t(std::numeric_limits<int>::max() / 2))
         throw std::invalid_argument("nemochonk: invalid context length " + std::to_string(ctx));
     if (lo < 0 || hi > cfg.n_layer || lo >= hi)
@@ -306,7 +306,8 @@ NemoChonkCuda::~NemoChonkCuda() {
 void NemoChonkCuda::load_weights(const GgufFile & g) {
     const Upload put = [this](const void * data, size_t bytes) { return upload(data, bytes); };
     size_t max_dq = 0;
-    const bool use_i8_dense = tqllm_cuda::Int8Gemm::supported() && tqllm_cuda::Int8Gemm::default_on();
+    const bool use_i8_dense = nemochonk_use_prefill_int8(
+        prefill_int8_opt, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
 
     auto load_f32_vec = [&](const std::vector<float> & v) -> const float * {
         return static_cast<const float *>(upload(v.data(), v.size() * sizeof(float)));
@@ -869,7 +870,12 @@ void NemoChonkCuda::allocate_state() {
     input_half_elems = C * max_in_cols;
     input_half = alloc<__half>(input_half_elems);
     if (any_bf16_dense) input_bf16 = alloc<__nv_bfloat16>(input_half_elems);
-    if (dequant_half_elems > 0) dequant_half = alloc<__half>(dequant_half_elems);
+    if (dequant_half_elems > 0) {
+        dequant_half = alloc<__half>(dequant_half_elems);
+        if (prefill_int8_opt == 0 && (!tp || tp->rank() == 0)) {
+            std::fprintf(stderr, "nemochonk: dense INT8 prefill disabled (--prefill-int8 off); using FP16 dequant_h\n");
+        }
+    }
     if (i8_max_w > 0 && i8_max_rows > 0) {
         i8_gemm = std::make_unique<tqllm_cuda::Int8Gemm>();
         i8_gemm->init(i8_max_w, C * max_in_cols, i8_max_rows, int(C));

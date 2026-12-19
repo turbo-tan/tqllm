@@ -425,6 +425,13 @@ int main() {
               "plan_vram: max_dq_b added for non-native MXFP4 dense mat, omitted for native Q8_0/Q6_K");
     }
 
+    // Dense EXL3 INT8 prefill policy (--prefill-int8 on|off).
+    check(nemochonk_use_prefill_int8(-1, true, true), "prefill_int8 default: ON when supported and default_on");
+    check(!nemochonk_use_prefill_int8(-1, true, false), "prefill_int8 default: OFF when default_on is false");
+    check(!nemochonk_use_prefill_int8(0, true, true), "prefill_int8=0: forces OFF even on default_on GPU");
+    check(nemochonk_use_prefill_int8(1, true, false), "prefill_int8=1: forces ON on supported non-default GPU");
+    check(!nemochonk_use_prefill_int8(1, false, true), "prefill_int8=1: stays OFF when unsupported");
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

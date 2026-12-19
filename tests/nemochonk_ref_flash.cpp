@@ -1184,7 +1184,13 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             const auto g_md = m_md.generate_spec(u_ids, 6, 3, st_md);
             CHECK(st_auto[1] > 0 && st_md[1] > 0);
             CHECK(g_auto == g_nomtp && g_md == g_nomtp);
-            std::fprintf(stderr, "nemochonk-parity [EXL3 HF + sidecar MTP] auto/-md/--no-mtp greedy: EXACT (drafted=%llu)\n",
+
+            EngineOptions o_no_i8 = o_auto;
+            o_no_i8.prefill_int8 = 0;
+            Model m_no_i8(exl3_dir.string(), "", 128, 1, o_no_i8);
+            m_no_i8.set_ignore_eos(true);
+            CHECK(m_no_i8.generate_spec(u_ids, 6, 3, nullptr) == g_nomtp);
+            std::fprintf(stderr, "nemochonk-parity [EXL3 HF + sidecar MTP] auto/-md/--no-mtp/--prefill-int8 off greedy: EXACT (drafted=%llu)\n",
                          (unsigned long long)st_auto[1]);
         }
 
@@ -1226,6 +1232,25 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             std::fprintf(stderr, "nemochonk-parity [EXL3 HF] 64-tok prefill vs step: max_abs=%.6f cos=%.7f argmax=%d/%d\n",
                          d_pf, c_pf, a_pf, a_step);
             CHECK(d_pf < 0.12 && c_pf > 0.999 && a_pf == a_step);
+
+            // 2b) --prefill-int8 off (prefill_int8=0) guard: disables Int8Gemm and falls back to exact FP16 dequant_h.
+            {
+                auto eng_fp16 = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
+                                                      size_t(64) << 20, size_t(64) << 20, nullptr, 0,
+                                                      /*enable_mtp=*/true, /*prompt_cache=*/true, /*prefill_int8=*/0);
+                const auto * nc_fp16 = dynamic_cast<const NemoChonkCuda *>(eng_fp16.get());
+                CHECK(nc_fp16 != nullptr && !nc_fp16->i8_gemm && nc_fp16->dequant_half != nullptr);
+                std::vector<float> l_fp16;
+                eng_fp16->spec_begin(pf64, 1, -1);
+                CHECK(eng_fp16->first_logits(l_fp16));
+                (void)eng_fp16->spec_finish(nullptr);
+                const double d_fp16 = max_abs_diff(l_step, l_fp16);
+                const double c_fp16 = cosine_sim(l_step, l_fp16);
+                const int a_fp16 = int(std::max_element(l_fp16.begin(), l_fp16.end()) - l_fp16.begin());
+                std::fprintf(stderr, "nemochonk-parity [EXL3 HF --prefill-int8 off] 64-tok FP16 vs step: max_abs=%.6f cos=%.7f argmax=%d/%d\n",
+                             d_fp16, c_fp16, a_fp16, a_step);
+                CHECK(d_fp16 < 0.08 && c_fp16 > 0.9995 && a_fp16 == a_step);
+            }
 
             // 3) Partial-VRAM (4/8 slots) + O_DIRECT read_slice_body + 2-class HostTier (X3 trunk + MXFP4 MTP)
             //    + AVX2 KH=6 ClampedReluSqr CPU-lane + verify()/commit() GDP v_hr_order rollback parity!
