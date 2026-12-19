@@ -174,7 +174,7 @@ struct MixedExpertCache::State {
     char * staging_alt = nullptr; size_t staging_alt_bytes = 0;
     cudaEvent_t staging_ready = nullptr, staging_alt_ready = nullptr, staging_join = nullptr;
     // Shared double-buffered transient GPU scratch bank (reusable across layers without evicting VRAM banks).
-    char * scratch_dev = nullptr; size_t scratch_bytes = 0; int scratch_slots = 0;
+    char * scratch_dev = nullptr; size_t scratch_bytes = 0; int scratch_slots = 0; bool scratch_external = false;
     cudaEvent_t scratch_ready[2]{}, scratch_done[2]{};
     bool scratch_done_valid[2]{};
     std::array<size_t, 3> scratch_last_stride{}, scratch_last_aux{};
@@ -259,6 +259,74 @@ struct MixedExpertCache::State {
     std::deque<TierEpochEv> tier_evs;
     std::vector<cudaEvent_t> tier_spare_evs;
     bool tier_prefetch = true, tier_copy_back = true, tier_scan_bypass = false, tier_decode_exclusive = false;
+    bool tier_down_col_major = false;
+    char * down_trans_dev = nullptr;
+    size_t down_trans_bytes = 0;
+    cudaEvent_t down_trans_ev = nullptr;
+    bool down_trans_used = false;
+    struct DownH2dJob {
+        const char * src_w = nullptr;
+        const char * src_aux = nullptr;
+        char * dst_w = nullptr;
+        char * dst_aux = nullptr;
+        size_t w_bytes = 0, aux_bytes = 0;
+    };
+    struct DownD2hJob {
+        const char * src_w = nullptr;
+        const char * src_aux = nullptr;
+        char * dst_w = nullptr;
+        char * dst_aux = nullptr;
+        size_t w_bytes = 0, aux_bytes = 0;
+    };
+    bool layer_down_col_major(const Bank & b) const noexcept {
+        return tier_down_col_major && b.stride[2] > 0 && b.aux_stride[2] > 0 && b.types[2] == GGML_MXFP4 &&
+               (hidden & 31) == 0 && (ff & 31) == 0;
+    }
+    void ensure_down_trans_buf(size_t need) {
+        if (need <= down_trans_bytes && down_trans_dev && down_trans_ev) return;
+        if (down_trans_used && down_trans_ev) {
+            checked(cudaEventSynchronize(down_trans_ev));
+            down_trans_used = false;
+        }
+        if (need > down_trans_bytes) {
+            if (down_trans_dev) { cudaFree(down_trans_dev); down_trans_dev = nullptr; down_trans_bytes = 0; }
+            void * p = nullptr;
+            checked(cudaMalloc(&p, need));
+            down_trans_dev = static_cast<char *>(p);
+            down_trans_bytes = need;
+        }
+        if (!down_trans_ev) checked(cudaEventCreateWithFlags(&down_trans_ev, cudaEventDisableTiming));
+    }
+    void h2d_col_down_batch(const std::vector<DownH2dJob> & jobs, cudaStream_t st) {
+        if (jobs.empty()) return;
+        size_t max_need = 0;
+        for (const auto & j : jobs) max_need = std::max(max_need, j.w_bytes + j.aux_bytes);
+        ensure_down_trans_buf(max_need);
+        if (down_trans_used) checked(cudaStreamWaitEvent(st, down_trans_ev, 0));
+        for (const auto & j : jobs) {
+            checked(cudaMemcpyAsync(down_trans_dev, j.src_w, j.w_bytes, cudaMemcpyHostToDevice, st));
+            checked(cudaMemcpyAsync(down_trans_dev + j.w_bytes, j.src_aux, j.aux_bytes, cudaMemcpyHostToDevice, st));
+            tqllm_cuda::mxfp4_col_to_row(down_trans_dev, down_trans_dev + j.w_bytes, j.dst_w, j.dst_aux,
+                                         hidden, ff, st);
+        }
+        checked(cudaEventRecord(down_trans_ev, st));
+        down_trans_used = true;
+    }
+    void d2h_col_down_batch(const std::vector<DownD2hJob> & jobs, cudaStream_t st) {
+        if (jobs.empty()) return;
+        size_t max_need = 0;
+        for (const auto & j : jobs) max_need = std::max(max_need, j.w_bytes + j.aux_bytes);
+        ensure_down_trans_buf(max_need);
+        if (down_trans_used) checked(cudaStreamWaitEvent(st, down_trans_ev, 0));
+        for (const auto & j : jobs) {
+            tqllm_cuda::mxfp4_row_to_col(j.src_w, j.src_aux, down_trans_dev, down_trans_dev + j.w_bytes,
+                                         hidden, ff, st);
+            checked(cudaMemcpyAsync(j.dst_w, down_trans_dev, j.w_bytes, cudaMemcpyDeviceToHost, st));
+            checked(cudaMemcpyAsync(j.dst_aux, down_trans_dev + j.w_bytes, j.aux_bytes, cudaMemcpyDeviceToHost, st));
+        }
+        checked(cudaEventRecord(down_trans_ev, st));
+        down_trans_used = true;
+    }
     std::vector<std::vector<uint8_t>> prefill_admit_mask;  // per-layer HostTier admission tags from begin_prefill_window
     std::vector<int> prefill_admit_rem;                    // per-layer cold-evict admission budget during prefill
     void populate_prefill_admit_mask(int layer, const std::vector<int> & tc, const std::vector<int> & tot,
@@ -431,7 +499,9 @@ struct MixedExpertCache::State {
             if (scratch_ready[g]) cudaEventDestroy(scratch_ready[g]);
             if (scratch_done[g]) cudaEventDestroy(scratch_done[g]);
         }
-        if (scratch_dev) cudaFree(scratch_dev);
+        if (scratch_dev && !scratch_external) cudaFree(scratch_dev);
+        if (down_trans_ev) cudaEventDestroy(down_trans_ev);
+        if (down_trans_dev) cudaFree(down_trans_dev);
         if (staging_alt) cudaFreeHost(staging_alt);
         if (staging) cudaFreeHost(staging);
         if (device_staging) cudaFree(device_staging);
@@ -509,10 +579,17 @@ struct MixedExpertCache::State {
                     const auto & mat = bank.matrices[p];
                     const size_t data = bank.stride[p], aux = bank.aux_stride[p];
                     if (!data) continue;
-                    checked(cudaMemcpyAsync(home, static_cast<const char *>(mat.p) + size_t(j) * data, data, cudaMemcpyDeviceToHost, stream));
+                    const char * src_w = static_cast<const char *>(mat.p) + size_t(j) * data;
+                    const char * src_a = aux ? (static_cast<const char *>(mat.aux) + size_t(j) * aux) : nullptr;
+                    if (p == 2 && layer_down_col_major(bank)) {
+                        d2h_col_down_batch({{src_w, src_a, home, home + data, data, aux}}, stream);
+                        home += data + aux;
+                        continue;
+                    }
+                    checked(cudaMemcpyAsync(home, src_w, data, cudaMemcpyDeviceToHost, stream));
                     home += data;
                     if (aux) {
-                        checked(cudaMemcpyAsync(home, static_cast<const char *>(mat.aux) + size_t(j) * aux, aux, cudaMemcpyDeviceToHost, stream));
+                        checked(cudaMemcpyAsync(home, src_a, aux, cudaMemcpyDeviceToHost, stream));
                         home += aux;
                     }
                 }
@@ -822,10 +899,14 @@ template <class B> inline double slot_value(const B & bank, int j, uint64_t freq
     return double(freq) / (1.0 + kValueDecay * double(clock - bank.ages[j])) + (clock - bank.pf_age[j] < 50 && bank.pf_age[j] ? 1.0 : 0.0);
 }
 template <class Bank, class F>
-inline size_t for_each_bank_plane(const Bank & bank, int slot, F && fn) {
+inline size_t for_each_bank_plane(const Bank & bank, int slot, F && fn, bool skip_down = false) {
     size_t off = 0;
     for (int p = 0; p < 3; ++p) {
         if (!bank.stride[p]) continue;
+        if (skip_down && p == 2) {
+            off += bank.stride[p] + bank.aux_stride[p];
+            continue;
+        }
         const auto & d = bank.matrices[p];
         fn(static_cast<char *>(const_cast<void *>(d.p)) + size_t(slot) * bank.stride[p], off, bank.stride[p]);
         off += bank.stride[p];
@@ -835,5 +916,9 @@ inline size_t for_each_bank_plane(const Bank & bank, int slot, F && fn) {
         }
     }
     return off;
+}
+template <class Bank>
+inline size_t bank_down_plane_offset(const Bank & bank) noexcept {
+    return bank.stride[0] + bank.aux_stride[0] + bank.stride[1] + bank.aux_stride[1];
 }
 }  // namespace tqllm

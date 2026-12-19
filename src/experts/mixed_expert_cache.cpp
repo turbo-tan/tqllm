@@ -325,6 +325,10 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     size_t read_at = 0;
     std::vector<void *> batch_dst; std::vector<const void *> batch_src; std::vector<size_t> batch_bytes;
     std::vector<void *> back_dst; std::vector<const void *> back_src; std::vector<size_t> back_bytes;  // evicted experts back to the host tier
+    std::vector<State::DownD2hJob> back_col_down;
+    std::vector<State::DownH2dJob> h2d_col_down;
+    const bool col_down_tier = s.tier != nullptr && s.layer_down_col_major(*bank);
+    const size_t down_po = col_down_tier ? bank_down_plane_offset(*bank) : 0u;
     std::vector<int> demoted;
     if (s.tier) demoted.reserve(incoming.size());
     const bool tier_copy_back = s.tier_copies_back() && !scan_bypass && !temporary_slots && !bank->temporary;
@@ -357,10 +361,19 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             checked(tqllm_cuda::memcpy_batch_async(back_dst.data(), back_src.data(), back_bytes.data(), back_dst.size(), up, overlap));
             back_dst.clear(); back_src.clear(); back_bytes.clear();
         }
-        if (batch_dst.empty()) return;
-        if (s.park) { s.reap(); s.counters.demand_behind_max = std::max<uint64_t>(s.counters.demand_behind_max, s.flights.size()); }
-        checked(tqllm_cuda::memcpy_batch_async(batch_dst.data(), batch_src.data(), batch_bytes.data(), batch_dst.size(), up, overlap));
-        batch_dst.clear(); batch_src.clear(); batch_bytes.clear();
+        if (!back_col_down.empty()) {
+            s.d2h_col_down_batch(back_col_down, up);
+            back_col_down.clear();
+        }
+        if (!batch_dst.empty()) {
+            if (s.park) { s.reap(); s.counters.demand_behind_max = std::max<uint64_t>(s.counters.demand_behind_max, s.flights.size()); }
+            checked(tqllm_cuda::memcpy_batch_async(batch_dst.data(), batch_src.data(), batch_bytes.data(), batch_dst.size(), up, overlap));
+            batch_dst.clear(); batch_src.clear(); batch_bytes.clear();
+        }
+        if (!h2d_col_down.empty()) {
+            s.h2d_col_down_batch(h2d_col_down, up);
+            h2d_col_down.clear();
+        }
     };
     // Misses that need the loader (a format conversion) are converted on the persistent worker pool first, each
     // (expert, projection) straight into its disjoint slice of the pinned staging buffer via zero-alloc load_into()
@@ -542,7 +555,13 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                 demoted.push_back(bank->ids[target]);
                 const size_t d2h_b = for_each_bank_plane(*bank, target, [&](char * dev, size_t po, size_t bytes) {
                     back_dst.push_back(home + po); back_src.push_back(dev); back_bytes.push_back(bytes);
-                });
+                }, col_down_tier);
+                if (col_down_tier) {
+                    const char * dw = static_cast<const char *>(bank->matrices[2].p) + size_t(target) * bank->stride[2];
+                    const char * da = static_cast<const char *>(bank->matrices[2].aux) + size_t(target) * bank->aux_stride[2];
+                    back_col_down.push_back({dw, da, home + down_po, home + down_po + bank->stride[2],
+                                             bank->stride[2], bank->aux_stride[2]});
+                }
                 ++s.counters.demote_copies;
                 s.counters.demote_bytes += d2h_b;
                 dma_issued = true;
@@ -584,7 +603,14 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             const size_t off = for_each_bank_plane(*bank, target, [&](char * dev, size_t po, size_t bytes) {
                 batch_dst.push_back(dev); batch_src.push_back(packed_src + po); batch_bytes.push_back(bytes);
                 ++s.counters.miss_copies;
-            });
+            }, col_down_tier);
+            if (col_down_tier) {
+                char * dw = static_cast<char *>(const_cast<void *>(bank->matrices[2].p)) + size_t(target) * bank->stride[2];
+                char * da = static_cast<char *>(const_cast<void *>(bank->matrices[2].aux)) + size_t(target) * bank->aux_stride[2];
+                h2d_col_down.push_back({packed_src + down_po, packed_src + down_po + bank->stride[2],
+                                        dw, da, bank->stride[2], bank->aux_stride[2]});
+                s.counters.miss_copies += 2;
+            }
             s.counters.transfer_bytes += off; s.counters.miss_copy_bytes += off; dma_issued = true;
             if (tier_streamed_staging) used_staging_up = true;
             batch_commit.push_back({id, target});
@@ -594,7 +620,14 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             // Kernel reads straight from pinned host memory: demand misses skip the H2D DMA queue behind prefetches.
             const size_t off = for_each_bank_plane(*bank, target, [&](char * dev, size_t po, size_t bytes) {
                 direct.push_back({packed_src + po, dev, bytes});
-            });
+            }, col_down_tier);
+            if (col_down_tier) {
+                char * dw = static_cast<char *>(const_cast<void *>(bank->matrices[2].p)) + size_t(target) * bank->stride[2];
+                char * da = static_cast<char *>(const_cast<void *>(bank->matrices[2].aux)) + size_t(target) * bank->aux_stride[2];
+                h2d_col_down.push_back({packed_src + down_po, packed_src + down_po + bank->stride[2],
+                                        dw, da, bank->stride[2], bank->aux_stride[2]});
+                dma_issued = true;
+            }
             if (tier_streamed_staging) {
                 if (split) used_staging_up = true;
                 else used_staging_stream = true;

@@ -33,6 +33,7 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #endif
 
 namespace tqllm {
@@ -102,6 +103,9 @@ public:
     void credit(int layer, int expert, uint16_t weight = 1) { cls(layer).index.credit(layer, expert, weight); }
     uint16_t frequency(int layer, int expert) const { return cls(layer).index.frequency(layer, expert); }
     int layer_resident(int layer) const { return cls(layer).index.layer_resident(layer); }
+    void set_layer_floor(int layer, int floor) {
+        if (has_layer(layer)) cls(layer).index.set_layer_floor(layer, floor);
+    }
     int layer_blocks_share(int layer) const {
         const auto & c = cls(layer);
         return c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
@@ -175,9 +179,18 @@ public:
     // Side-effect-free pointer lookup for an already-ensured expert (no hit-stat increment).
     const char * peek_ptr(int layer, int expert) const { const auto & c = cls(layer); const int b = c.index.peek(layer, expert); return b < 0 ? nullptr : block(c, b); }
     void set_part_loader(int parts, LoadPart fn) {
-        if (parts <= 1 || !fn) { parts_ = 1; part_load_ = nullptr; return; }
+        if (parts <= 1 || !fn) { parts_ = 1; part_load_ = nullptr; raw_part_load_ = nullptr; return; }
         parts_ = parts;
         part_load_ = std::move(fn);
+    }
+    // Optional fast row-major part loader used ONLY for unstored/staged/bypassed reads (`miss_blocks < 0`),
+    // skipping CPU column-major transpose for GPU-only prefill waves and 1-shot decode bypass misses.
+    void set_raw_part_loader(LoadPart fn) {
+        raw_part_load_ = std::move(fn);
+    }
+    // Optional per-worker logical CPU pin list for background ReadPool threads (must be called before first read).
+    void set_reader_affinity(std::vector<int> cpus) {
+        reader_cpus_ = std::move(cpus);
     }
     // every id held and pinned until unpin_all(): the missing ones read from the drive in parallel. An id that finds no
     // block (every block pinned) stays missing: find() returns null for it and the caller takes its own path.
@@ -237,6 +250,7 @@ public:
             std::condition_variable cv;
             std::vector<int> miss_ids;
             std::vector<char *> miss_dsts;
+            std::vector<uint8_t> miss_row_major;
             std::vector<int> parts_done;
             std::vector<uint8_t> failed;
             std::vector<size_t> ready_m;
@@ -247,6 +261,7 @@ public:
         int layer = -1;
         std::vector<int> ids;
         std::vector<const char *> ptrs;       // non-null for RAM hits immediately; populated as misses stream or finish()
+        std::vector<uint8_t> ptr_row_major;   // 1 iff ptrs[i] was loaded via raw_part_load_ (row-major down)
         std::vector<size_t> miss_pos;         // first index in `ids` per unique disk miss
         std::vector<int> miss_blocks;         // >= 0: admitted HostTier block; -1: streamed into scratch
         std::vector<char *> miss_dsts;        // destination pointer per unique disk miss
@@ -264,6 +279,7 @@ public:
         out.layer = layer;
         out.ids = ids;
         out.ptrs.assign(ids.size(), nullptr);
+        out.ptr_row_major.assign(ids.size(), 0u);
         if (ids.empty()) return;
         for (int id : ids)
             if (id < 0 || id >= experts_) throw std::out_of_range("host tier: expert out of range");
@@ -289,6 +305,7 @@ public:
                 for (int b : fetch->miss_blocks) if (b >= 0) idx->drop(b);
                 for (int b : *hits) idx->unpin_one_noexcept(b);
                 std::fill(fetch->ptrs.begin(), fetch->ptrs.end(), nullptr);
+                std::fill(fetch->ptr_row_major.begin(), fetch->ptr_row_major.end(), uint8_t(0));
                 fetch->miss_pos.clear();
                 fetch->miss_blocks.clear();
                 fetch->miss_dsts.clear();
@@ -367,7 +384,11 @@ public:
             const size_t total_jobs = n_miss * P;
             auto st = std::make_shared<CpuLaneFetch::StreamState>();
             st->miss_ids.resize(n_miss);
-            for (size_t m = 0; m < n_miss; ++m) st->miss_ids[m] = out.ids[out.miss_pos[m]];
+            st->miss_row_major.resize(n_miss, 0u);
+            for (size_t m = 0; m < n_miss; ++m) {
+                st->miss_ids[m] = out.ids[out.miss_pos[m]];
+                st->miss_row_major[m] = (out.miss_blocks[m] < 0 && P > 1 && raw_part_load_) ? 1u : 0u;
+            }
             st->miss_dsts = out.miss_dsts;
             st->parts_done.assign(n_miss, 0);
             st->failed.assign(n_miss, 0);
@@ -378,8 +399,12 @@ public:
                 const int id = st->miss_ids[m];
                 char * dst = st->miss_dsts[m];
                 try {
-                    if (P > 1) part_load_(layer, id, int(t % P), dst);
-                    else load_(layer, id, dst);
+                    if (P > 1) {
+                        if (st->miss_row_major[m] && raw_part_load_) raw_part_load_(layer, id, int(t % P), dst);
+                        else part_load_(layer, id, int(t % P), dst);
+                    } else {
+                        load_(layer, id, dst);
+                    }
                 } catch (...) {
                     {
                         std::lock_guard<std::mutex> slk(st->mu);
@@ -473,10 +498,15 @@ public:
         if (batch_m.empty()) return false;
         ready_u.reserve(batch_m.size());
         for (size_t m : batch_m) {
+            const uint8_t rm = (m < st.miss_row_major.size()) ? st.miss_row_major[m] : 0u;
             out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
+            out.ptr_row_major[out.miss_pos[m]] = rm;
             ready_u.push_back(out.miss_pos[m]);
             for (const auto & [idx, dm] : out.dup_miss) {
-                if (dm == m) out.ptrs[idx] = out.miss_dsts[m];
+                if (dm == m) {
+                    out.ptrs[idx] = out.miss_dsts[m];
+                    out.ptr_row_major[idx] = rm;
+                }
             }
         }
         return true;
@@ -524,8 +554,12 @@ public:
                     const size_t m = t / P;
                     const int id = out.ids[out.miss_pos[m]];
                     char * dst = out.miss_dsts[m];
-                    if (P > 1) part_load_(out.layer, id, int(t % P), dst);
-                    else load_(out.layer, id, dst);
+                    if (P > 1) {
+                        if (out.miss_blocks[m] < 0 && raw_part_load_) raw_part_load_(out.layer, id, int(t % P), dst);
+                        else part_load_(out.layer, id, int(t % P), dst);
+                    } else {
+                        load_(out.layer, id, dst);
+                    }
                 } catch (...) {
                     if (!error) error = std::current_exception();
                     failed[t] = 1u;
@@ -549,11 +583,15 @@ public:
                 continue;
             }
             out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
+            out.ptr_row_major[out.miss_pos[m]] = (out.miss_blocks[m] < 0 && P > 1 && raw_part_load_) ? 1u : 0u;
             if (out.miss_blocks[m] >= 0) ++n_admit;
             else ++n_stream;
         }
         for (const auto & [idx, m] : out.dup_miss) {
-            if (!miss_failed(m)) out.ptrs[idx] = out.miss_dsts[m];
+            if (!miss_failed(m)) {
+                out.ptrs[idx] = out.miss_dsts[m];
+                out.ptr_row_major[idx] = (out.miss_blocks[m] < 0 && P > 1 && raw_part_load_) ? 1u : 0u;
+            }
         }
         if (cpu_lane_fetch_owner_ == &out) cpu_lane_fetch_owner_ = nullptr;
         std::vector<size_t> done_pos = std::move(out.miss_pos);
@@ -725,6 +763,7 @@ public:
         int layer = -1;
         std::vector<int> ids;
         std::vector<const char *> ptrs;                  // populated on finish_read_into (and RAM hits on begin)
+        std::vector<uint8_t> ptr_row_major;              // 1 iff ptrs[i] was loaded via raw_part_load_ (row-major down)
         std::vector<int> ext_blocks;                     // ext-pinned HostTier blocks (hits + admitted)
         std::vector<size_t> miss_pos;                    // first index in `ids` per unique disk read
         std::vector<int> miss_blocks;                    // >= 0: reserved HostTier block (unpublished, ext-pinned); -1: caller staging
@@ -752,6 +791,7 @@ public:
         out.layer = layer;
         out.ids = ids;
         out.ptrs.assign(ids.size(), nullptr);
+        out.ptr_row_major.assign(ids.size(), 0u);
         if (ids.empty()) return;
         auto & c = cls(layer);
         const size_t stride = stage_stride ? stage_stride : c.bytes;
@@ -775,6 +815,7 @@ public:
                     if (b >= 0) idx->cancel_reserved_admit(b);
                 }
                 job->ptrs.clear();
+                job->ptr_row_major.clear();
                 job->ext_blocks.clear();
                 job->miss_pos.clear();
                 job->miss_blocks.clear();
@@ -862,17 +903,26 @@ public:
             struct Payload {
                 std::vector<int> ids;
                 std::vector<char *> dsts;
+                std::vector<uint8_t> row_major;
             };
             auto pay = std::make_shared<Payload>();
             pay->ids.resize(n_miss);
-            for (size_t m = 0; m < n_miss; ++m) pay->ids[m] = out.ids[out.miss_pos[m]];
+            pay->row_major.resize(n_miss, 0u);
+            for (size_t m = 0; m < n_miss; ++m) {
+                pay->ids[m] = out.ids[out.miss_pos[m]];
+                pay->row_major[m] = (out.miss_blocks[m] < 0 && P > 1 && raw_part_load_) ? 1u : 0u;
+            }
             pay->dsts = out.miss_dsts;
             auto done_ns = std::make_shared<std::atomic<int64_t>>(0);
             p.failed.assign(total_jobs, 0u);
             std::function<void(size_t)> job = [this, layer, P, pay](size_t t) {
                 const size_t m = t / P;
-                if (P > 1) part_load_(layer, pay->ids[m], int(t % P), pay->dsts[m]);
-                else load_(layer, pay->ids[m], pay->dsts[m]);
+                if (P > 1) {
+                    if (pay->row_major[m] && raw_part_load_) raw_part_load_(layer, pay->ids[m], int(t % P), pay->dsts[m]);
+                    else part_load_(layer, pay->ids[m], int(t % P), pay->dsts[m]);
+                } else {
+                    load_(layer, pay->ids[m], pay->dsts[m]);
+                }
             };
             std::function<void()> on_done = [done_ns]() {
                 done_ns->store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
@@ -924,6 +974,7 @@ public:
         out.active = false;
         out.ids.clear();
         out.ptrs.clear();
+        out.ptr_row_major.clear();
         out.ext_blocks.clear();
         out.miss_pos.clear();
         out.miss_blocks.clear();
@@ -978,8 +1029,12 @@ public:
                     const size_t m = t / P;
                     const int id = out.ids[out.miss_pos[m]];
                     char * dst = out.miss_dsts[m];
-                    if (P > 1) part_load_(out.layer, id, int(t % P), dst);
-                    else load_(out.layer, id, dst);
+                    if (P > 1) {
+                        if (out.miss_blocks[m] < 0 && raw_part_load_) raw_part_load_(out.layer, id, int(t % P), dst);
+                        else part_load_(out.layer, id, int(t % P), dst);
+                    } else {
+                        load_(out.layer, id, dst);
+                    }
                 } catch (...) {
                     if (!error) error = std::current_exception();
                     failed[t] = 1u;
@@ -1025,11 +1080,15 @@ public:
                 }
             } else {
                 out.ptrs[out.miss_pos[m]] = out.miss_dsts[m];
+                out.ptr_row_major[out.miss_pos[m]] = (P > 1 && raw_part_load_) ? 1u : 0u;
                 ++n_stream;
             }
         }
         for (const auto & [idx, m] : out.dup_miss) {
-            if (!miss_failed(m)) out.ptrs[idx] = out.miss_dsts[m];
+            if (!miss_failed(m)) {
+                out.ptrs[idx] = out.miss_dsts[m];
+                out.ptr_row_major[idx] = (out.miss_blocks[m] < 0 && P > 1 && raw_part_load_) ? 1u : 0u;
+            }
         }
         if (n_admit > 0) c.index.mark_layer_seen(out.layer);
         if (error) {
@@ -1155,6 +1214,8 @@ public:
     int blocks() const { int n = 0; for (const auto & c : classes_) n += c->index.active(); return n; }
     // blocks of layer's size class still free (taking one evicts nothing)
     int room(int layer) const { const auto & c = cls(layer); return c.index.active() - c.index.resident(); }
+    // blocks of layer's size class immediately free and safe to reserve with zero GPU fence
+    int safe_free_blocks(int layer) const { return cls(layer).index.safe_free_blocks(); }
     // blocks of layer's size class that are free or released (VRAM duplicates; taking one evicts no useful resident)
     int free_or_released(int layer) const {
         const auto & c = cls(layer);
@@ -1277,11 +1338,25 @@ private:
 #if defined(__linux__)
         const bool restore_aff = has_init_affinity_;
         const cpu_set_t init_aff = init_affinity_;
+        const auto pin_list = reader_cpus_;
 #endif
         for (int w = 0; w < n_bg; ++w) {
 #if defined(__linux__)
-            p->workers.emplace_back([rp = p.get(), restore_aff, init_aff] {
-                if (restore_aff) (void) pthread_setaffinity_np(pthread_self(), sizeof(init_aff), &init_aff);
+            const int pin_cpu = (size_t(w) < pin_list.size() && pin_list[size_t(w)] >= 0 && pin_list[size_t(w)] < CPU_SETSIZE)
+                                    ? pin_list[size_t(w)]
+                                    : -1;
+            p->workers.emplace_back([rp = p.get(), restore_aff, init_aff, pin_cpu] {
+                // Lower CFS CPU priority of background I/O + transpose threads so they yield physical cores to
+                // HostTierCpuExec mid-barrier while still submitting NVMe pread() promptly on wake.
+                (void) setpriority(PRIO_PROCESS, 0, 10);
+                if (pin_cpu >= 0) {
+                    cpu_set_t one;
+                    CPU_ZERO(&one);
+                    CPU_SET(pin_cpu, &one);
+                    (void) pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
+                } else if (restore_aff) {
+                    (void) pthread_setaffinity_np(pthread_self(), sizeof(init_aff), &init_aff);
+                }
 #else
             p->workers.emplace_back([rp = p.get()] {
 #endif
@@ -1394,6 +1469,7 @@ private:
     int layers_, experts_;
     Load load_;
     LoadPart part_load_;
+    LoadPart raw_part_load_;
     int parts_ = 1;
     int readers_;
     bool freq_mode_ = false;
@@ -1431,6 +1507,7 @@ private:
     std::atomic<bool> pool_busy_{false};
     std::function<void(size_t)> async_job_;
     std::unique_ptr<ReadPool> pool_;
+    std::vector<int> reader_cpus_;
 #if defined(__linux__)
     bool has_init_affinity_ = false;
     cpu_set_t init_affinity_{};

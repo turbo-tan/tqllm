@@ -1508,6 +1508,8 @@ void async_read_into_cold_evict_admission() {
     tier.complete(tier.mark() + 1);
     tier.begin_read_into(1, {8}, stage.data(), kBlk, /*admit_free=*/true, job3, &budget3, &mask3);
     tier.abort_read_into(job3);
+    require(tier.safe_free_blocks(1) == 1 && tier.room(1) == 1,
+            "T25: safe_free_blocks matches unfenced free block after abort_read_into");
     require(tier.peek(1, 8) < 0 && !tier.read_into_active() && tier.room(1) == 1,
             "T25: abort_read_into returns unpublished cold-evicted block cleanly to free list");
     require(tier.detach(0) == c0.data() && tier.detach(1) == c1.data(),
@@ -1536,6 +1538,54 @@ void async_read_into_cold_evict_admission() {
             "T25: final detach succeeds with zero leaked pins");
 }
 
+static void per_layer_floor_protects_priority_layer() {
+    // 2 layers sharing 6 blocks; layer 1 gets an explicit floor of 4 blocks (e.g., MTP protection).
+    constexpr size_t kBlk = 128;
+    std::vector<char> mem(6 * kBlk);
+    HostExpertTier tier(2, 16, {kBlk, kBlk}, mem.data(), mem.size(),
+                        [](int l, int e, char * dst) { std::memset(dst, char(l * 32 + e + 1), kBlk); }, 2);
+    tier.set_frequency_admission(true);
+    tier.set_layer_floor(1, 4);
+    tier.ensure(1, {0, 1, 2, 3}, {});
+    tier.ensure(0, {0, 1}, {});
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    require(tier.layer_resident(1) == 4 && tier.layer_resident(0) == 2, "T26: initial split 4+2");
+    // Credit layer 0 experts heavily so layer 1's residents have much lower frequency.
+    for (int e : {0, 1}) tier.credit(0, e, 20);
+    for (int e : {2, 3, 4}) {
+        tier.credit(0, e, 25);
+        tier.ensure(0, {e}, {});
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+    }
+    require(tier.layer_resident(1) == 4, "T26: layer 1 floor (4) never stolen by higher-freq layer 0");
+    for (int e = 0; e < 4; ++e) require(tier.peek(1, e) >= 0, "T26: layer 1 floor residents intact");
+    // Layer 1 itself can still replace its own residents when above/at floor without deadlock.
+    tier.credit(1, 4, 10);
+    tier.ensure(1, {4}, {});
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    require(tier.layer_resident(1) == 4 && tier.peek(1, 4) >= 0, "T26: same-layer replacement works at floor");
+
+    // Below-floor warmup: layer 1 starts with 2 blocks (< floor 4) while layer 0 holds 4 hot blocks.
+    // Even a first-time cold miss on layer 1 admits toward its explicit floor by reclaiming from above-floor layer 0.
+    HostExpertTier tier2(2, 16, {kBlk, kBlk}, mem.data(), mem.size(),
+                         [](int l, int e, char * dst) { std::memset(dst, char(l * 32 + e + 1), kBlk); }, 2);
+    tier2.set_frequency_admission(true);
+    tier2.set_layer_floor(1, 4);
+    tier2.ensure(0, {0, 1, 2, 3}, {});
+    tier2.ensure(1, {0, 1}, {});
+    tier2.unpin_all();
+    tier2.complete(tier2.mark() + 1);
+    for (int e = 0; e < 4; ++e) tier2.credit(0, e, 20);
+    tier2.ensure(1, {2, 3}, {});
+    tier2.unpin_all();
+    tier2.complete(tier2.mark() + 1);
+    require(tier2.layer_resident(1) == 4 && tier2.layer_resident(0) == 2,
+            "T26: below-floor priority layer warms up to its explicit floor on first miss");
+}
+
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
@@ -1545,7 +1595,7 @@ int main() {
         exception_safety_and_abort_cleanup(); multiclass_freq_aging_and_find_pinned();
         unique_storage_read_tracking(); deficit_weighted_class_packing(); async_read_into_and_admit();
         cpu_lane_fetch_two_pass_protects_same_batch_hits(); surplus_free_and_released_reclamation();
-        async_read_into_cold_evict_admission();
+        async_read_into_cold_evict_admission(); per_layer_floor_protects_priority_layer();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;

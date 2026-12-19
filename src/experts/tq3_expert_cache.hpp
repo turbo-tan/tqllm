@@ -186,9 +186,12 @@ public:
         int group = 0;
     };
     size_t init_transient_scratch(int num_slots, size_t max_slot_bytes);
+    void attach_external_transient_scratch(void * dev_ptr, size_t bytes, int num_slots);
+    void detach_external_transient_scratch() noexcept;
     int transient_scratch_slots() const;
     TransientScratchBatch stage_transient_scratch(int layer, const std::vector<int> & expert_ids,
-                                                  const std::vector<const char *> & ptrs, int group);
+                                                  const std::vector<const char *> & ptrs, int group,
+                                                  const uint8_t * ptr_row_major = nullptr);
     void wait_transient_scratch(int group);
     void release_transient_scratch(int group);
     // Order miss uploads before subsequent work on the compute stream.
@@ -202,6 +205,9 @@ public:
     // Demand-only users disable speculative staging and use DMA. prepare() requires a bound miss stream in this mode.
     void set_host_tier(HostExpertTier * tier, bool prefetch = true, bool copy_back = true,
                        bool scan_bypass = false, bool decode_exclusive = false);
+    // Opt in when HostExpertTier stores MXFP4 down projections (p == 2) in column-major layout for sparse CPU
+    // execution: GPU H2D/D2H transfers transpose down transparently on the copy stream (~15 us/expert).
+    void set_host_tier_down_col_major(bool enabled);
     HostExpertTier * host_tier() const;
     bool scan_bypass() const;
     bool decode_exclusive() const;

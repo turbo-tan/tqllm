@@ -109,9 +109,17 @@ bool resolve_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff,
     } else {
         ok_g = resolve_proj(desc.gate_type, desc.piece[0], desc.piece[1], ff, hidden, rg);
     }
-    return ok_g &&
-           resolve_proj(desc.up_type, desc.piece[2], desc.piece[3], ff, hidden, ru) &&
-           resolve_proj(desc.down_type, desc.piece[4], desc.piece[5], hidden, ff, rd);
+    const bool ok = ok_g &&
+                    resolve_proj(desc.up_type, desc.piece[2], desc.piece[3], ff, hidden, ru) &&
+                    resolve_proj(desc.down_type, desc.piece[4], desc.piece[5], hidden, ff, rd);
+    if (!ok) return false;
+    if (desc.down_col_major) {
+        if (desc.activation != HostTierMoeAct::ClampedReluSqr || rd.kind != ProjKind::KQuant ||
+            rd.type != cpu::kMxfp4Split || (hidden & 31) != 0 || (ff & 31) != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int choose_kslice_step(int tiles_k, int init_step, int min_step, int step_dec,
@@ -464,6 +472,19 @@ private:
 template <class GetX, class GetY>
 void run_kq_rows(uint32_t type, const uint8_t * W, const uint8_t * A, int cols,
                  int r0, int r1, int nt, GetX && get_x, GetY && get_y) {
+    if (type == cpu::kMxfp4Split && A && (cols & 255) == 0) {
+        const cpu::Xq * xs[HostTierCpuExec::kMaxTokens];
+        float * ys[HostTierCpuExec::kMaxTokens];
+        for (int k0 = 0; k0 < nt; k0 += HostTierCpuExec::kMaxTokens) {
+            const int m = std::min(HostTierCpuExec::kMaxTokens, nt - k0);
+            for (int j = 0; j < m; ++j) {
+                xs[j] = get_x(k0 + j);
+                ys[j] = get_y(k0 + j);
+            }
+            cpu::mxfp4_split_matmul_fma(W, A, cols, xs, m, r0, r1, ys);
+        }
+        return;
+    }
     if (nt > 1) {
         const cpu::Xq * xs[HostTierCpuExec::kMaxTokens];
         float * ys[HostTierCpuExec::kMaxTokens];
@@ -511,6 +532,28 @@ int HostTierCpuExec::default_threads() {
         phys = std::max(1, hw / smt);
     }
     return std::clamp(phys, 1, 32);
+}
+
+std::vector<int> HostTierCpuExec::io_reader_pin_order(int max_readers) {
+    if (max_readers <= 0) return {};
+    int phys = 0;
+    auto order = discover_cpu_pin_order(phys);
+    if (order.empty() || phys <= 0) return {};
+    std::vector<int> out;
+    out.reserve(size_t(max_readers));
+    // Prefer the last 2 physical cores (yielded by cpu_exec when disk I/O is active), then SMT
+    // siblings in reverse core order so ReadPool stays maximally disjoint from compute cores 0..phys-3.
+    const int n_tail = std::min(2, phys);
+    for (int i = phys - n_tail; i < phys && int(out.size()) < max_readers; ++i) {
+        out.push_back(order[size_t(i)]);
+    }
+    for (int i = int(order.size()) - 1; i >= phys && int(out.size()) < max_readers; --i) {
+        out.push_back(order[size_t(i)]);
+    }
+    for (int i = phys - n_tail - 1; i >= 0 && int(out.size()) < max_readers; --i) {
+        out.push_back(order[size_t(i)]);
+    }
+    return out;
 }
 
 bool HostTierCpuExec::supports_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff) {
@@ -595,32 +638,37 @@ HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads)
         }
     }
     const int n_bg = threads_ - 1;
+    wsync_.reserve(size_t(n_bg));
+    for (int w = 0; w < n_bg; ++w) wsync_.push_back(std::make_unique<WorkerSync>());
     workers_.reserve(size_t(n_bg));
     try {
         for (int w = 0; w < n_bg; ++w) {
             const int pin_cpu = !pin_cpus_.empty() ? pin_cpus_[size_t(w + 1)] : -1;
-            workers_.emplace_back([this, pin_cpu] {
+            WorkerSync * ws = wsync_[size_t(w)].get();
+            workers_.emplace_back([this, pin_cpu, ws] {
                 pin_this_thread(pin_cpu);
                 uint64_t seen = 0;
+                int spins = 0;
                 for (;;) {
-                    int spins = 0;
-                    while (stage_gen_.load(std::memory_order_acquire) == seen) {
+                    while (ws->gen.load(std::memory_order_acquire) == seen) {
                         if (stop_.load(std::memory_order_acquire)) return;
-                        if (!park_requested_.load(std::memory_order_acquire) && ++spins < kSpinIters) {
+                        if (!park_requested_.load(std::memory_order_acquire) &&
+                            !ws->park.load(std::memory_order_acquire) && spins < kSpinIters) {
+                            ++spins;
                             TQ_CPU_PAUSE();
                         } else {
-                            std::unique_lock<std::mutex> lk(mu_);
-                            sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
-                            cv_work_.wait(lk, [&] {
+                            std::unique_lock<std::mutex> lk(ws->mu);
+                            ws->sleeping.store(true, std::memory_order_seq_cst);
+                            ws->cv.wait(lk, [&] {
                                 return stop_.load(std::memory_order_acquire) ||
-                                       stage_gen_.load(std::memory_order_seq_cst) != seen;
+                                       ws->gen.load(std::memory_order_seq_cst) != seen;
                             });
-                            sleeping_workers_.fetch_sub(1, std::memory_order_seq_cst);
+                            ws->sleeping.store(false, std::memory_order_relaxed);
                             if (stop_.load(std::memory_order_acquire)) return;
                             spins = 0;
                         }
                     }
-                    seen = stage_gen_.load(std::memory_order_acquire);
+                    seen = ws->gen.load(std::memory_order_acquire);
                     const int total = stage_items_;
                     const auto * fn = stage_fn_;
                     for (int item; (item = next_item_.fetch_add(1, std::memory_order_relaxed)) < total;) {
@@ -631,15 +679,16 @@ HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads)
                             if (!stage_err_) stage_err_ = std::current_exception();
                         }
                     }
+                    spins = 0;
                     workers_done_.fetch_add(1, std::memory_order_release);
                 }
             });
         }
     } catch (...) {
-        stop_.store(true, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            cv_work_.notify_all();
+        stop_.store(true, std::memory_order_seq_cst);
+        for (auto & ws : wsync_) {
+            std::lock_guard<std::mutex> lk(ws->mu);
+            ws->cv.notify_one();
         }
         for (auto & t : workers_) {
             if (t.joinable()) t.join();
@@ -658,10 +707,10 @@ HostTierCpuExec::~HostTierCpuExec() noexcept {
         async_cv_.notify_all();
         async_thread_.join();
     }
-    stop_.store(true, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        cv_work_.notify_all();
+    stop_.store(true, std::memory_order_seq_cst);
+    for (auto & ws : wsync_) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ws->cv.notify_one();
     }
     for (auto & t : workers_) {
         if (t.joinable()) t.join();
@@ -692,17 +741,16 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
     for (size_t i = 0; i < 6; ++i) total_b += desc.piece[i];
     if (total_b == 0) return out;
 
-    const int vec_w_ud = std::min(
-        proj_vec_width(ru, desc.piece[2], F_, H_),
-        proj_vec_width(rd, desc.piece[4], H_, F_));
+    const int vec_w_d = desc.down_col_major ? cpu::SparseMxfp4Act::kMaxN : proj_vec_width(rd, desc.piece[4], H_, F_);
+    const int vec_w_ud = std::min(proj_vec_width(ru, desc.piece[2], F_, H_), vec_w_d);
     const int vec_w = (rg.kind == ProjKind::None)
                           ? vec_w_ud
                           : std::min(vec_w_ud, proj_vec_width(rg, desc.piece[0], F_, H_));
     const int m_hi = std::min(vec_w > 1 ? 4 : 2, kMaxTokens);
 
-    // Cycle a ring exceeding L3 (>= 64 MiB for real-sized experts) at ne = 2 so calibration reflects
+    // Cycle a ring exceeding L3 (>= 128 MiB for real-sized experts) at ne = 2 so calibration reflects
     // steady-state cold-RAM bandwidth and multi-expert parallel efficiency rather than L3-hot single-expert latency.
-    const size_t min_ring = (total_b >= (size_t(1) << 20)) ? (size_t(64) << 20) : (size_t(4) * total_b);
+    const size_t min_ring = (total_b >= (size_t(1) << 20)) ? (size_t(128) << 20) : (size_t(4) * total_b);
     const int n_ring = std::clamp(int((min_ring + total_b - 1) / total_b), 4, 16);
     std::vector<char> ring(size_t(n_ring) * total_b, 0);
     // Touch every 4 KiB page so OS allocates distinct physical pages instead of sharing the zero page,
@@ -718,6 +766,18 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             const size_t wb = desc.piece[size_t(2 * p)];
             const size_t ab = desc.piece[size_t(2 * p + 1)];
             if (rps[p].kind == ProjKind::KQuant && rps[p].type == cpu::kMxfp4Split && ab > 0) {
+                if (desc.down_col_major && desc.activation == HostTierMoeAct::ClampedReluSqr) {
+                    if (p == 1) {
+                        // Seed ~75% ClampedReluSqr sparsity (25% positive rows, 75% negative rows) so sparse
+                        // down calibration measures realistic NemoChonk active-column density instead of 100% zeros.
+                        const size_t rb = size_t(H_ >> 1);
+                        for (int r = 0; r < F_; ++r) {
+                            std::memset(ring.data() + off + size_t(r) * rb, (r & 3) == 0 ? 0x11 : 0x99, rb);
+                        }
+                    } else if (p == 2) {
+                        std::memset(ring.data() + off, 0x37, wb);
+                    }
+                }
                 std::memset(ring.data() + off + wb, 127, ab);
             } else if (rps[p].kind == ProjKind::KQuant && rps[p].type == GGML_MXFP4) {
                 for (size_t b = 0; b + 17 <= wb; b += 17) ring[off + b] = char(127);
@@ -810,7 +870,7 @@ double HostTierCpuExec::measure_ddr_gbps() {
 }
 
 void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const uint16_t * x_f16, int n_tokens,
-                                      std::vector<HostTierCpuAssignment> asgs, uint16_t * out_bf16) {
+                                      std::vector<HostTierCpuAssignment> asgs, uint16_t * out_bf16, int max_threads) {
     if (async_active_) throw std::logic_error("HostTierCpuExec: start_async_f16 while previous async job is active");
     if (asgs.empty()) return;
     if (!async_thread_.joinable()) {
@@ -828,6 +888,11 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
                 }
                 std::exception_ptr err;
                 const auto t0 = std::chrono::steady_clock::now();
+                struct CapGuard {
+                    int & ref;
+                    ~CapGuard() noexcept { ref = 0; }
+                } cap_guard{active_threads_cap_};
+                active_threads_cap_ = job.max_threads > 0 ? std::clamp(job.max_threads, 1, threads_) : 0;
                 try {
                     if (!job.x_f16 || job.n_tokens <= 0)
                         throw std::invalid_argument("HostTierCpuExec: null input in start_async_f16");
@@ -901,7 +966,7 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
     }
     {
         std::lock_guard<std::mutex> lk(async_mu_);
-        async_job_ = {desc, x_f16, n_tokens, std::move(asgs), out_bf16};
+        async_job_ = {desc, x_f16, n_tokens, std::move(asgs), out_bf16, max_threads};
         async_err_ = nullptr;
         async_last_ms_ = 0.0;
         async_done_ = false;
@@ -929,7 +994,14 @@ double HostTierCpuExec::wait_async() {
 
 void HostTierCpuExec::dispatch_stage(int n_items, const std::function<void(int)> & fn) {
     if (n_items <= 0) return;
-    if (workers_.empty() || n_items == 1) {
+    const int n_bg = int(workers_.size());
+    const int active_bg = (active_threads_cap_ > 0)
+                              ? std::min(n_bg, std::max(0, active_threads_cap_ - 1))
+                              : n_bg;
+    for (int w = active_bg; w < n_bg; ++w) {
+        wsync_[size_t(w)]->park.store(true, std::memory_order_release);
+    }
+    if (active_bg == 0 || n_items == 1) {
         for (int i = 0; i < n_items; ++i) fn(i);
         return;
     }
@@ -939,11 +1011,15 @@ void HostTierCpuExec::dispatch_stage(int n_items, const std::function<void(int)>
     next_item_.store(0, std::memory_order_relaxed);
     workers_done_.store(0, std::memory_order_relaxed);
     park_requested_.store(false, std::memory_order_relaxed);
-    const uint64_t next_gen = stage_gen_.load(std::memory_order_relaxed) + 1;
-    stage_gen_.store(next_gen, std::memory_order_seq_cst);
-    if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
-        std::lock_guard<std::mutex> lk(mu_);
-        cv_work_.notify_all();
+    const uint64_t next_gen = ++dispatch_seq_;
+    for (int w = 0; w < active_bg; ++w) {
+        WorkerSync & ws = *wsync_[size_t(w)];
+        ws.park.store(false, std::memory_order_relaxed);
+        ws.gen.store(next_gen, std::memory_order_seq_cst);
+        if (ws.sleeping.load(std::memory_order_seq_cst)) {
+            std::lock_guard<std::mutex> lk(ws.mu);
+            ws.cv.notify_one();
+        }
     }
     // Calling thread participates as worker 0.
     std::exception_ptr main_err;
@@ -954,15 +1030,14 @@ void HostTierCpuExec::dispatch_stage(int n_items, const std::function<void(int)>
             if (!main_err) main_err = std::current_exception();
         }
     }
-    const int need = int(workers_.size());
-    while (workers_done_.load(std::memory_order_acquire) < need) TQ_CPU_PAUSE();
+    while (workers_done_.load(std::memory_order_acquire) < active_bg) TQ_CPU_PAUSE();
     stage_fn_ = nullptr;
     if (main_err) std::rethrow_exception(main_err);
     if (stage_err_) std::rethrow_exception(stage_err_);
 }
 
 void HostTierCpuExec::run(const HostTierCpuLayerDesc & desc, const float * x_f32, int n_tokens,
-                          const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16) {
+                          const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16, int max_threads) {
     if (async_active_) throw std::logic_error("HostTierCpuExec: run while async job is active");
     if (n_asg <= 0) return;
     int pin_cpu = -1;
@@ -974,6 +1049,12 @@ void HostTierCpuExec::run(const HostTierCpuLayerDesc & desc, const float * x_f32
     }
 #endif
     const ScopedCorePin pin(pin_cpu);
+    struct CapGuard {
+        int & ref;
+        int prev;
+        ~CapGuard() noexcept { ref = prev; }
+    } cap_guard{active_threads_cap_, active_threads_cap_};
+    active_threads_cap_ = max_threads > 0 ? std::clamp(max_threads, 1, threads_) : 0;
     run_impl(desc, x_f32, n_tokens, asgs, n_asg, out_bf16);
 }
 
@@ -1225,7 +1306,15 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         return;
     }
 
-    if (gu_.size() < size_t(total_flat) * 2u * size_t(F_)) gu_.resize(size_t(total_flat) * 2u * size_t(F_));
+    const bool has_gate = (rg.kind != ProjKind::None);
+    const float limit = desc.swiglu_limit;
+    const float rclamp = desc.relu_clamp;
+    const bool relu_sqr = (desc.activation == HostTierMoeAct::ClampedReluSqr);
+    const bool use_sparse_down = desc.down_col_major && relu_sqr && rd.kind == ProjKind::KQuant &&
+                                 rd.type == cpu::kMxfp4Split;
+    const bool fuse_relu_s1 = !has_gate && relu_sqr && ru.kind == ProjKind::KQuant;
+
+    if (!fuse_relu_s1 && gu_.size() < size_t(total_flat) * 2u * size_t(F_)) gu_.resize(size_t(total_flat) * 2u * size_t(F_));
     if (act_.size() < size_t(total_flat) * size_t(F_)) act_.resize(size_t(total_flat) * size_t(F_));
 
     // Stage 0: pack / quantize inputs (Q8_K Xq for KQuant + Q8-capable IqBank; X3 pack for X3).
@@ -1261,8 +1350,13 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         });
     }
 
-    const bool has_gate = (rg.kind != ProjKind::None);
-    // Stage 1: gate (optional) + up projections across all distinct experts.
+    using SClock = std::chrono::steady_clock;
+    auto sms = [](SClock::time_point a, SClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const bool do_prof = (stage_prof_ != nullptr);
+    const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
+    // Stage 1: gate (optional) + up projections across all distinct experts (fusing ClampedReluSqr in L1D when eligible).
     const int g_blks = !has_gate ? 0 : (rg.kind == ProjKind::X3 ? (F_ / 128) : ((F_ + kKqRows1 - 1) / kKqRows1));
     const int u_blks = ru.kind == ProjKind::X3 ? (F_ / 128) : ((F_ + kKqRows1 - 1) / kKqRows1);
     const int gu_per = g_blks + u_blks;
@@ -1287,20 +1381,114 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             const auto * A = aux_b ? reinterpret_cast<const uint8_t *>(grp.block + (is_up ? off_u_a : off_g_a)) : nullptr;
             const int x_base = is_up ? up_x_base : 0;
             auto get_xq = [&](int k) { return &kq_x_[size_t(x_base + grp.tok[k])]; };
-            auto get_y = [&](int k) { return gu_.data() + size_t(grp.off + k) * 2u * size_t(F_) + size_t(half_off + r0); };
-            if (rp.kind == ProjKind::IqBank) {
-                run_iq_bank_rows(rp, W, A, H_, r0, r1, grp.nt, get_xq,
-                                 [&](int k) { return x_f32 + size_t(grp.tok[k]) * size_t(H_); }, get_y);
+            if (fuse_relu_s1) {
+                auto get_act = [&](int k) { return act_.data() + size_t(grp.off + k) * size_t(F_) + size_t(r0); };
+                run_kq_rows(rp.type, W, A, H_, r0, r1, grp.nt, get_xq, get_act);
+                for (int k = 0; k < grp.nt; ++k) {
+                    float * dst = get_act(k);
+                    clamped_relu_sqr_range(dst, dst, r1 - r0, rclamp);
+                }
             } else {
-                run_kq_rows(rp.type, W, A, H_, r0, r1, grp.nt, get_xq, get_y);
+                auto get_y = [&](int k) { return gu_.data() + size_t(grp.off + k) * 2u * size_t(F_) + size_t(half_off + r0); };
+                if (rp.kind == ProjKind::IqBank) {
+                    run_iq_bank_rows(rp, W, A, H_, r0, r1, grp.nt, get_xq,
+                                     [&](int k) { return x_f32 + size_t(grp.tok[k]) * size_t(H_); }, get_y);
+                } else {
+                    run_kq_rows(rp.type, W, A, H_, r0, r1, grp.nt, get_xq, get_y);
+                }
             }
         }
     });
+    const auto t_s2 = do_prof ? SClock::now() : SClock::time_point{};
+    if (do_prof) stage_prof_->s1_up_ms += sms(t_s1, t_s2);
 
     // Stage 2: SwiGLU (+ optional DS41 clamp) or ClampedReluSqr (NemoChonk) and down-projection input pack/quantize.
-    const float limit = desc.swiglu_limit;
-    const float rclamp = desc.relu_clamp;
-    const bool relu_sqr = (desc.activation == HostTierMoeAct::ClampedReluSqr);
+    if (use_sparse_down) {
+        std::vector<int> sparse_off(size_t(ne), 0);
+        struct SpBuildJob { int g, k0, m; };
+        std::vector<SpBuildJob> sp_jobs;
+        sp_jobs.reserve(size_t(total_flat));
+        for (int g = 0; g < ne; ++g) {
+            sparse_off[size_t(g)] = int(sp_jobs.size());
+            const int nt = groups[size_t(g)].nt;
+            for (int k0 = 0; k0 < nt; k0 += cpu::SparseMxfp4Act::kMaxN) {
+                sp_jobs.push_back({g, k0, std::min(cpu::SparseMxfp4Act::kMaxN, nt - k0)});
+            }
+        }
+        const int total_sparse = int(sp_jobs.size());
+        if (int(sparse_dn_.size()) < total_sparse) sparse_dn_.resize(size_t(total_sparse));
+        if (!fuse_relu_s1) {
+            if (total_flat <= threads_ && F_ >= 512 && (F_ % 256) == 0) {
+                const int s2_blks = F_ / 256;
+                dispatch_stage(total_flat * s2_blks, [&](int item) {
+                    const int idx = item / s2_blks;
+                    const int j0 = (item % s2_blks) * 256;
+                    const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
+                    float * dst = act_.data() + size_t(idx) * size_t(F_) + size_t(j0);
+                    clamped_relu_sqr_range(gu + F_ + j0, dst, 256, rclamp);
+                });
+            } else {
+                dispatch_stage(ne, [&](int g) {
+                    const auto & grp = groups[size_t(g)];
+                    for (int k = 0; k < grp.nt; ++k) {
+                        const int idx = grp.off + k;
+                        const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
+                        float * dst = act_.data() + size_t(idx) * size_t(F_);
+                        clamped_relu_sqr_range(gu + F_, dst, F_, rclamp);
+                    }
+                });
+            }
+        }
+        dispatch_stage(total_sparse, [&](int si) {
+            const auto & jb = sp_jobs[size_t(si)];
+            const auto & grp = groups[size_t(jb.g)];
+            const float * ap[cpu::SparseMxfp4Act::kMaxN];
+            for (int j = 0; j < jb.m; ++j) ap[j] = act_.data() + size_t(grp.off + jb.k0 + j) * size_t(F_);
+            cpu::build_sparse_mxfp4_act(jb.m, F_, ap, sparse_dn_[size_t(si)]);
+        });
+
+        if (do_prof) {
+            const auto t_s3 = SClock::now();
+            stage_prof_->s2_act_ms += sms(t_s2, t_s3);
+            for (int si = 0; si < total_sparse; ++si) {
+                stage_prof_->sp_act_cols += uint64_t(sparse_dn_[size_t(si)].n_tot);
+                stage_prof_->sp_tot_cols += uint64_t(F_);
+            }
+        }
+        const auto t_s3_0 = do_prof ? SClock::now() : SClock::time_point{};
+        // Stage 3 (sparse column-major MXFP4 down): skip zero ClampedReluSqr columns completely.
+        // Keep sp_row_blk = 256 whenever ne >= 3 so mxfp4_col_sparse_avx2_n1 hits its 128B adjacent-line NTA fast path.
+        const int eff_th = (active_threads_cap_ > 0) ? std::min(threads_, active_threads_cap_) : threads_;
+        int sp_row_blk = 256;
+        if (eff_th > 1 && (ne <= 2 || (ne * ((H_ + 255) / 256)) < eff_th * 2)) {
+            sp_row_blk = 128;
+        }
+        const int sp_blks = (H_ + sp_row_blk - 1) / sp_row_blk;
+        dispatch_stage(ne * sp_blks, [&](int item) {
+            const int g = item / sp_blks;
+            const int blk = item % sp_blks;
+            const auto & grp = groups[size_t(g)];
+            const int r0 = blk * sp_row_blk;
+            const int rc = std::min(sp_row_blk, H_ - r0);
+            const auto * W = reinterpret_cast<const uint8_t *>(grp.block + off_d_w);
+            const auto * A = reinterpret_cast<const uint8_t *>(grp.block + off_d_a);
+            alignas(32) float ytmp[cpu::SparseMxfp4Act::kMaxN][256];
+            for (int k0 = 0, ci = 0; k0 < grp.nt; k0 += cpu::SparseMxfp4Act::kMaxN, ++ci) {
+                const int m = std::min(cpu::SparseMxfp4Act::kMaxN, grp.nt - k0);
+                float * yp[cpu::SparseMxfp4Act::kMaxN];
+                for (int j = 0; j < m; ++j) yp[j] = ytmp[j];
+                cpu::mxfp4_col_sparse_matmul(W, A, H_, F_, sparse_dn_[size_t(sparse_off[size_t(g)] + ci)],
+                                             r0, r0 + rc, yp);
+                for (int j = 0; j < m; ++j) {
+                    uint16_t * dst = out_bf16 + size_t(grp.out_row[k0 + j]) * size_t(H_) + size_t(r0);
+                    f2bf_row(ytmp[j], dst, rc);
+                }
+            }
+        });
+        if (do_prof) stage_prof_->s3_dn_ms += sms(t_s3_0, SClock::now());
+        return;
+    }
+
     if (rd.uses_q8 && int(kq_a_.size()) < total_flat) kq_a_.resize(size_t(total_flat));
     if (rd.kind != ProjKind::X3 && !rd.needs_qk && total_flat <= threads_ && F_ >= 512 && (F_ % 256) == 0) {
         const int s2_blks = F_ / 256;
@@ -1310,10 +1498,12 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         dispatch_stage(total_flat * s2_blks, [&](int item) {
             const int idx = item / s2_blks;
             const int j0 = (item % s2_blks) * 256;
-            const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
             float * dst = act_.data() + size_t(idx) * size_t(F_) + size_t(j0);
-            if (relu_sqr) clamped_relu_sqr_range(gu + F_ + j0, dst, 256, rclamp);
-            else swiglu_range(gu + j0, gu + F_ + j0, dst, 256, limit);
+            if (!fuse_relu_s1) {
+                const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
+                if (relu_sqr) clamped_relu_sqr_range(gu + F_ + j0, dst, 256, rclamp);
+                else swiglu_range(gu + j0, gu + F_ + j0, dst, 256, limit);
+            }
             if (rd.uses_q8) cpu::quantize_x_range(dst, j0, 256, kq_a_[size_t(idx)]);
         });
     } else {
@@ -1322,16 +1512,20 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             const float * ap[kMaxTokens];
             for (int k = 0; k < grp.nt; ++k) {
                 const int idx = grp.off + k;
-                const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
                 float * dst = act_.data() + size_t(idx) * size_t(F_);
-                if (relu_sqr) clamped_relu_sqr_range(gu + F_, dst, F_, rclamp);
-                else swiglu_range(gu, gu + F_, dst, F_, limit);
+                if (!fuse_relu_s1) {
+                    const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
+                    if (relu_sqr) clamped_relu_sqr_range(gu + F_, dst, F_, rclamp);
+                    else swiglu_range(gu, gu + F_, dst, F_, limit);
+                }
                 if (rd.uses_q8) cpu::quantize_x(dst, F_, kq_a_[size_t(idx)], rd.act_block, rd.needs_qk);
                 ap[k] = dst;
             }
             if (rd.kind == ProjKind::X3) cpu::x3_pack_inputs(ap, grp.nt, grp.x3_d.suh, F_, x3_pd_[size_t(g)]);
         });
     }
+    const auto t_ns3_0 = do_prof ? SClock::now() : SClock::time_point{};
+    if (do_prof) stage_prof_->s2_act_ms += sms(t_s2, t_ns3_0);
 
     // Stage 3: down projection -> BF16 rows written directly to `out_bf16[out_row * H]`.
     int dn_row_blk = kKqRows3;
@@ -1373,6 +1567,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             f2bf_row(ytmp[k], dst, rc);
         }
     });
+    if (do_prof) stage_prof_->s3_dn_ms += sms(t_ns3_0, SClock::now());
 }
 
 }  // namespace tqllm
