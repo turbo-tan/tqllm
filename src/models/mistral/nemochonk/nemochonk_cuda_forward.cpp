@@ -24,7 +24,8 @@ bool NemoChonkCuda::mat_wants_half(const Mat & m, int n) const {
     return m.fmt && n <= m.fmt->max_matvec_cols() && size_t(n) * size_t(m.cols) <= input_half_elems;
 }
 
-void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n) {
+void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
+                            bool allow_i8) {
     if (n <= 0) return;
     const float one = 1.0f, zero = 0.0f;
     cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
@@ -97,6 +98,84 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
                     }
                 }
                 if (ok) return;
+            }
+        }
+    }
+
+    // Dense INT8 prefill GEMM (e.g. EXL3 via dequant_i8 on Ampere+/RTX 30-50): ~2x Tensor Core throughput and
+    // half the weight scratch vs FP16 dequant_half. Small batches (16 < n < 64) stay on chunked matvec_f32, and
+    // ClampedReluSqr down projections (allow_i8 == false) alias i8_gemm->w8() as 128-row FP16 slabs (0 extra VRAM).
+    constexpr int kDenseI8MinN = 64;
+    if (i8_gemm && w.fmt->has_dequant_i8() && (w.cols % 128) == 0 && (w.rows % 128) == 0 &&
+        size_t(w.rows) * size_t(w.cols) <= i8_max_w && (!dequant_half || allow_i8)) {
+        if (n < kDenseI8MinN && !dequant_half) {
+            const int step = std::max(1, w.fmt->max_matvec_cols());
+            for (int d = 0; d < n; d += step) {
+                const int nd = std::min(step, n - d);
+                const __half * xh = input_h
+                                        ? (input_h + size_t(d) * size_t(w.cols))
+                                        : (common::f32_to_half(input_f32 + size_t(d) * size_t(w.cols),
+                                                               input_half, nd * w.cols, s()),
+                                           input_half);
+                w.fmt->matvec_f32(w, xh, output + size_t(d) * size_t(w.rows), nd, s());
+            }
+            return;
+        }
+        if (allow_i8 && n >= kDenseI8MinN && w.rows <= i8_max_rows) {
+            if (w.fmt->dequant_i8(w, i8_gemm->w8(), i8_sw, s())) {
+                const int step = int(std::min<size_t>(
+                    size_t(chunk),
+                    std::min<size_t>(input_half_elems / size_t(std::max(1, w.cols)),
+                                     size_t(std::numeric_limits<int>::max() / std::max(1, w.cols)))));
+                if (step <= 0) throw std::runtime_error("nemochonk: projection width exceeds input_half buffer");
+                for (int d = 0; d < n; d += step) {
+                    const int nd = std::min(step, n - d);
+                    const __half * xh = input_h
+                                            ? (input_h + size_t(d) * size_t(w.cols))
+                                            : (common::f32_to_half(input_f32 + size_t(d) * size_t(w.cols),
+                                                                   input_half, nd * w.cols, s()),
+                                               input_half);
+                    float * out_d = output + size_t(d) * size_t(w.rows);
+                    i8_gemm->quant_x(xh, w.cols, nd, w.cols, s());
+                    i8_gemm->gemm_prequant(w.rows, w.cols, nd, reinterpret_cast<int32_t *>(out_d), w.rows, s());
+                    tqllm_cuda::int8_i32_to_f32_scaled(reinterpret_cast<const int32_t *>(out_d), out_d,
+                                                       nd, w.rows, i8_sw, i8_gemm->sx(), s());
+                }
+                return;
+            }
+        }
+        if (!allow_i8 && !dequant_half) {
+            auto * dq_h = reinterpret_cast<__half *>(i8_gemm->w8());
+            const size_t cap_h = i8_max_w / sizeof(__half);
+            const int step = int(std::min<size_t>(input_half_elems / size_t(std::max(1, w.cols)),
+                                                  size_t(std::numeric_limits<int>::max() / std::max(1, w.cols))));
+            if (step <= 0) throw std::runtime_error("nemochonk: projection width exceeds input_half buffer");
+            const int cap_rows = int((cap_h / size_t(w.cols)) & ~size_t(127));
+            if (cap_rows >= 128) {
+                for (int r0 = 0; r0 < w.rows; r0 += cap_rows) {
+                    const int nr = std::min(cap_rows, w.rows - r0);
+                    if (r0 == 0 && nr == w.rows) {
+                        w.fmt->dequant_h(w, dq_h, s());
+                    } else if (!w.fmt->dequant_rows_h(w, dq_h, r0, nr, s())) {
+                        throw std::runtime_error("nemochonk: dequant_rows_h refused FP16 down slab");
+                    }
+                    for (int d = 0; d < n; d += step) {
+                        const int nd = std::min(step, n - d);
+                        const __half * xh = input_h
+                                                ? (input_h + size_t(d) * size_t(w.cols))
+                                                : (common::f32_to_half(input_f32 + size_t(d) * size_t(w.cols),
+                                                                       input_half, nd * w.cols, s()),
+                                                   input_half);
+                        st = cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, nr, nd, w.cols,
+                                          &one, dq_h, CUDA_R_16F, w.cols, xh, CUDA_R_16F, w.cols,
+                                          &zero, output + size_t(d) * size_t(w.rows) + r0, CUDA_R_32F, w.rows,
+                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                        if (st != CUBLAS_STATUS_SUCCESS)
+                            throw std::runtime_error("nemochonk: FP16 slab cublasGemmEx failed with status " +
+                                                     std::to_string(st));
+                    }
+                }
+                return;
             }
         }
     }
@@ -388,7 +467,7 @@ void NemoChonkCuda::run_2mat_ffn(const Mat & up, const Mat & down, float * out, 
     const bool dn_half = mat_wants_half(down, n);
     nemochonk_cuda::clamped_relu_sqr_f32(ffn_hid_buf, ffn_hid_buf, dn_half ? input_half : nullptr,
                                          n * F, cfg.relu_clamp, s());
-    project(down, ffn_hid_buf, dn_half ? input_half : nullptr, out, n);
+    project(down, ffn_hid_buf, dn_half ? input_half : nullptr, out, n, /*allow_i8=*/false);
 }
 
 void NemoChonkCuda::overlay_prompt_images(const std::vector<NemoChonkPendingImage> & imgs,

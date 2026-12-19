@@ -289,6 +289,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     dsa_kv.reset();
     dsa_ik_kv.reset();
     kv_memory.reset();
+    i8_gemm.reset();
     blas.reset();
     for (auto & ev : x3_dedup_ev) ev.reset();
     for (auto & ev : lot_slots_ev) ev.reset();
@@ -305,6 +306,7 @@ NemoChonkCuda::~NemoChonkCuda() {
 void NemoChonkCuda::load_weights(const GgufFile & g) {
     const Upload put = [this](const void * data, size_t bytes) { return upload(data, bytes); };
     size_t max_dq = 0;
+    const bool use_i8_dense = tqllm_cuda::Int8Gemm::supported() && tqllm_cuda::Int8Gemm::default_on();
 
     auto load_f32_vec = [&](const std::vector<float> & v) -> const float * {
         return static_cast<const float *>(upload(v.data(), v.size() * sizeof(float)));
@@ -372,13 +374,21 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         }
         if (type == GGML_BF16) any_bf16_dense = true;
         if (!is_lm_head && type != GGML_BF16 && type != GGML_F16) {
-            max_dq = std::max(max_dq, size_t(rows) * size_t(cols));
             bool dt = false;
             const int uid = m.fmt->u4h_id();
             const int pid = m.fmt->pair_matvec_id(dt);
             const bool can_gemm = m.fmt->has_gemm() && (cols % 64) == 0 &&
                                   ((uid >= 0 && uid != 3) || (dt && pid >= 0));
-            if (!can_gemm) need_perm_dequant = true;
+            const bool can_i8 = !can_gemm && use_i8_dense && m.fmt->has_dequant_i8() &&
+                                (rows % 128) == 0 && (cols % 128) == 0;
+            if (can_i8) {
+                i8_max_w = std::max({i8_max_w, size_t(rows) * size_t(cols),
+                                     size_t(128) * size_t(cols) * sizeof(__half)});
+                i8_max_rows = std::max(i8_max_rows, rows);
+            } else {
+                max_dq = std::max(max_dq, size_t(rows) * size_t(cols));
+                if (!can_gemm) need_perm_dequant = true;
+            }
         }
         return m;
     };
@@ -860,6 +870,11 @@ void NemoChonkCuda::allocate_state() {
     input_half = alloc<__half>(input_half_elems);
     if (any_bf16_dense) input_bf16 = alloc<__nv_bfloat16>(input_half_elems);
     if (dequant_half_elems > 0) dequant_half = alloc<__half>(dequant_half_elems);
+    if (i8_max_w > 0 && i8_max_rows > 0) {
+        i8_gemm = std::make_unique<tqllm_cuda::Int8Gemm>();
+        i8_gemm->init(i8_max_w, C * max_in_cols, i8_max_rows, int(C));
+        i8_sw = alloc<float>(size_t(i8_max_rows));
+    }
 
     if (n_local_moe > 0) {
         layer_scratch_b = std::max(layer_scratch_b, C * K * F_exp * sizeof(__nv_bfloat16));

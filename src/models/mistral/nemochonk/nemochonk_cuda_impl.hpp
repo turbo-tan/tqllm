@@ -6,6 +6,7 @@
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "image_cache_key.hpp"
+#include "int8_gemm.cuh"
 #include "kv_store.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
@@ -602,6 +603,10 @@ struct NemoChonkCuda final : Engine {
     __half * dequant_half = nullptr;
     size_t dequant_half_elems = 0;
     size_t dequant_half_max_elems = 0;
+    std::unique_ptr<tqllm_cuda::Int8Gemm> i8_gemm;
+    float * i8_sw = nullptr;
+    size_t i8_max_w = 0;
+    int i8_max_rows = 0;
     __half * expert_lat_h = nullptr;      // [chunk, latent_dim]
     __nv_bfloat16 * expert_up_b = nullptr;    // [chunk * K, ff_exp]
     __half * expert_act_h = nullptr;          // [chunk * K, ff_exp]
@@ -709,7 +714,8 @@ struct NemoChonkCuda final : Engine {
     void require_usable() const;
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
     bool mat_wants_half(const Mat & m, int n) const;
-    void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n);
+    void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
+                 bool allow_i8 = true);
     void project_head_rows(const float * x_in, const __half * x_h, float * out, int n);
     void run_gdp_layer(const NemoChonkLayer & w, int n, const __half * x_h, bool save_verify);
     void run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h,

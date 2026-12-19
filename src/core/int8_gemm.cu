@@ -127,7 +127,8 @@ __global__ void i32_scaled_k(const int32_t * c, T * out, int ldo, const float * 
     if (n >= ldo) return;
     const size_t i = size_t(m) * ldo + n;
     const float v = float(c[i]) * sw[n] * sx[m];
-    if constexpr (sizeof(T) == 2 && std::is_same_v<T, __half>) out[i] = __float2half(v);
+    if constexpr (std::is_same_v<T, float>) out[i] = v;
+    else if constexpr (sizeof(T) == 2 && std::is_same_v<T, __half>) out[i] = __float2half(v);
     else out[i] = __float2bfloat16(v);
 }
 }  // namespace
@@ -147,6 +148,9 @@ void int8_i32_to_bf16_scaled(const int32_t * c, __nv_bfloat16 * out, int ntok, i
 }
 void int8_i32_to_h_scaled(const int32_t * c, __half * out, int ntok, int ldo, const float * sw, const float * sx, cudaStream_t s) {
     if (ntok > 0 && ldo > 0) i32_scaled_k<__half><<<dim3((ldo + 255) / 256, ntok), 256, 0, s>>>(c, out, ldo, sw, sx);
+}
+void int8_i32_to_f32_scaled(const int32_t * c, float * out, int ntok, int ldo, const float * sw, const float * sx, cudaStream_t s) {
+    if (ntok > 0 && ldo > 0) i32_scaled_k<float><<<dim3((ldo + 255) / 256, ntok), 256, 0, s>>>(c, out, ldo, sw, sx);
 }
 
 bool Int8Gemm::supported() { return tqllm::has_mma_m16n8(); }
