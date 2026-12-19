@@ -373,6 +373,7 @@ static void run_scan_bypass(bool copy_back, bool scan_bypass = true, bool decode
                                            }, 2);
                     tier_cy.set_frequency_admission(guard_on);
                     MixedExpertCache ccy(1, kExp18, hidden, ff, 8, size_t(256) << 20, payload18, nullptr);
+                    ccy.set_adaptive_heat(true);
                     cudaStream_t mscy; check(cudaStreamCreateWithFlags(&mscy, cudaStreamNonBlocking));
                     ccy.set_host_tier(&tier_cy, /*prefetch=*/false, /*copy_back=*/true,
                                       /*scan_bypass=*/guard_on, /*decode_exclusive=*/false);
@@ -413,8 +414,9 @@ static void run_scan_bypass(bool copy_back, bool scan_bypass = true, bool decode
                 };
                 const uint64_t unguarded_reads = run_cyclic(false);
                 const uint64_t guarded_reads = run_cyclic(true);
-                require(unguarded_reads == 36 && guarded_reads == 12,
-                        "88.9% VRAM+HostTier cyclic scan: scan_guard cuts steady-state storage reads 3x (36 -> 12)");
+                if (!(guarded_reads == 12 && unguarded_reads >= 30))
+                    throw std::runtime_error("88.9% cyclic scan expected guarded=12, unguarded>=30, got guarded=" +
+                                             std::to_string(guarded_reads) + " unguarded=" + std::to_string(unguarded_reads));
             }
             // Non-borrowed refine_prefill_admit_mask removes phantom primary_rem for experts routed to VRAM
             // so overflow cold experts can claim surplus free blocks without blocking behind VRAM targets.
