@@ -19,9 +19,9 @@ class Monitor {
         uint64_t id;
         std::string phase = "queued";
         std::optional<uint32_t> prompt, output, context, prefill_done;
-        uint32_t cached = 0;
+        uint32_t cached = 0, first_cached = 0;
         Clock::time_point prefill_start = Clock::now();
-        uint32_t previous_output = 0, passes = 1;
+        uint32_t previous_output = 0, previous_prefill_tokens = 0, passes = 1;
         double previous_prefill = 0, previous_decode = 0;
         uint64_t previous_drafted = 0, previous_accepted = 0;
         std::optional<double> first_ms, prefill_ms, decode_ms;
@@ -75,6 +75,7 @@ public:
         void prefill(uint32_t total) { update([&](Entry & e) {
             if (e.decode_ms) {
                 e.previous_output = e.output.value_or(0); e.previous_prefill = e.prefill_ms.value_or(0);
+                if (e.prompt && *e.prompt > e.cached) e.previous_prefill_tokens += (*e.prompt - e.cached);
                 e.previous_decode = *e.decode_ms; e.previous_drafted = e.drafted; e.previous_accepted = e.accepted;
                 e.decode_ms.reset(); e.prefill_ms.reset(); ++e.passes;
             }
@@ -84,16 +85,21 @@ public:
         void progress(uint32_t done, uint32_t total, uint32_t cached=0) { update([&](Entry & e) {
             if (e.phase!="prefill" || !e.prompt || total!=*e.prompt || done>total || cached>done) return;
             e.prefill_done=std::max(e.prefill_done.value_or(0),done); e.cached=cached;
+            if (e.passes == 1) e.first_cached = cached;
         }); }
         void decoding() { update([](Entry & e) {
             e.phase = "decode"; e.decode = Clock::now();
             e.prefill_ms=e.previous_prefill+milliseconds(e.decode-e.prefill_start);
         }); }
-        void tokens(uint32_t count) {
+        void tokens(uint32_t count, uint64_t drafted = 0, uint64_t accepted = 0) {
             update([&](Entry & e) {
                 if (count && !e.first_ms) e.first_ms = milliseconds(Clock::now() - e.start);
                 e.output = e.previous_output + count;
                 if (e.prompt) e.context = *e.prompt + count;
+                if (drafted > 0 || accepted > 0) {
+                    e.drafted = e.previous_drafted + drafted;
+                    e.accepted = e.previous_accepted + accepted;
+                }
             });
         }
         void timings(uint32_t prompt, uint32_t output, double prefill, double decode, uint64_t drafted, uint64_t accepted) {
@@ -158,12 +164,14 @@ public:
             field(out, "first_output_ms", e.first_ms); field(out, "prefill_ms", e.prefill_ms);
             field(out, "decode_ms", e.decode_ms);
             field(out, "prefill_processed_tokens", e.prefill_done);
-            out += ",\"prefill_cached_tokens\":" + std::to_string(e.cached);
-            const double prefill_time=e.phase=="prefill" ? milliseconds(now-e.prefill_start) : e.prefill_ms.value_or(0)-e.previous_prefill;
+            out += ",\"prefill_cached_tokens\":" + std::to_string(e.passes > 1 ? e.first_cached : e.cached);
+            const double prefill_time = e.phase == "prefill" ? milliseconds(now - e.prefill_start) : e.prefill_ms.value_or(0);
             std::optional<double> prefill_rate;
-            if (prefill_time>0 && e.prompt) {
-                const auto processed=e.phase=="prefill" ? e.prefill_done : e.prompt;
-                if(processed && *processed>e.cached) prefill_rate=(*processed-e.cached)*1000.0/prefill_time;
+            if (prefill_time > 0 && e.prompt) {
+                const auto processed = e.phase == "prefill" ? e.prefill_done : e.prompt;
+                const uint32_t cur_new = (processed && *processed > e.cached) ? (*processed - e.cached) : 0u;
+                const uint32_t tot_new = e.phase == "prefill" ? cur_new : (e.previous_prefill_tokens + cur_new);
+                if (tot_new > 0) prefill_rate = double(tot_new) * 1000.0 / prefill_time;
             }
             field(out, "prefill_tokens_per_second", prefill_rate);
             const auto n = e.output.value_or(0);

@@ -432,6 +432,23 @@ int main() {
     check(nemochonk_use_prefill_int8(1, true, false), "prefill_int8=1: forces ON on supported non-default GPU");
     check(!nemochonk_use_prefill_int8(1, false, true), "prefill_int8=1: stays OFF when unsupported");
 
+    // 3-tier NVMe-spill classification & adaptive MTP tau (full RAM / light partial-RAM / deep NVMe spill).
+    check(nemochonk_nvme_spill_tier(false, 50 * kGiB, 100 * kGiB) == 0, "spill_tier: no bypass -> tier 0");
+    check(nemochonk_nvme_spill_tier(true, 90 * kGiB, 100 * kGiB) == 1, "spill_tier: 90% cov -> light tier 1");
+    check(nemochonk_nvme_spill_tier(true, 75 * kGiB, 100 * kGiB) == 1, "spill_tier: 75% cov boundary -> light tier 1");
+    check(nemochonk_nvme_spill_tier(true, 60 * kGiB, 100 * kGiB) == 2, "spill_tier: 60% cov -> deep tier 2");
+    check(nemochonk_nvme_spill_tier(true, 0, 0) == 2, "spill_tier: unknown total -> safe deep tier 2");
+    for (int d = 0; d <= 4; ++d) {
+        check(nemochonk_mtp_draft_tau_tier(d, 1) < nemochonk_mtp_draft_tau_tier(d, 2),
+              "mtp_tau: light partial-RAM softer than deep NVMe spill at every depth");
+    }
+    check(nemochonk_mtp_should_continue_tier(1, 0.61f, 0.70f, true, 1),
+          "mtp_continue: cum=0.61 continues in light tier 1");
+    check(!nemochonk_mtp_should_continue_tier(1, 0.61f, 0.70f, true, 2),
+          "mtp_continue: cum=0.61 stops in deep tier 2");
+    check(!nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 1),
+          "mtp_continue: cum=0.45 (<0.55) stops even in light tier 1");
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

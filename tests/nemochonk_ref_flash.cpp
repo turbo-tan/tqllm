@@ -464,6 +464,8 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         CHECK(cudaSetDevice(0) == cudaSuccess);
         CHECK(cudaMalloc(&d_img.p, img_emb.size() * sizeof(float)) == cudaSuccess);
         CHECK(cudaMemcpy(d_img.p, img_emb.data(), img_emb.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        // Pageable H2D <= 64 KiB may return after staging before DMA finishes on stream 0; sync before non-blocking s().
+        CHECK(cudaStreamSynchronize(nullptr) == cudaSuccess);
         std::vector<uint32_t> img_ids = {1, 4, 10, 10, 12, 13, 8, 17};
         const std::vector<Model::PromptImage> ims = {{2u, 2, 2, d_img.p, 0x123456789abcdef0ull}};
         uint64_t st_ref_img[5] = {}, st_ip_img[5] = {};

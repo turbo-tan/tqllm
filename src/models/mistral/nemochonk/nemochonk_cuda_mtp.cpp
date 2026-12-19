@@ -250,19 +250,20 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
             mtp.kv_pos += bn;
             mtp.pending_toks.clear();
             const bool adaptive_tau = !spec_draft_explicit;
-            const bool nvme_spill = cluster_nvme_spill;
+            const int spill_tier = cluster_nvme_spill_tier;
+            const bool nvme_spill = (spill_tier > 0);
             float prob = 1.0f;
             const bool want_p0 = (adaptive_tau && (nvme_spill || count > 1)) || prof_mtp;
             const uint32_t d0 = pick_draft(position + 1u, {}, want_p0, prob);
             float cum_prob = prob;
-            if (nemochonk_mtp_should_continue(0, cum_prob, prob, adaptive_tau, nvme_spill)) {
+            if (nemochonk_mtp_should_continue_tier(0, cum_prob, prob, adaptive_tau, spill_tier)) {
                 drafted.push_back(d0);
                 mtp.last_draft_probs.push_back(cum_prob);
                 // Steps d = 1 .. count - 1: autoregressive MTP rollout (speculative KV positions overwritten next step).
                 // Under NVMe spill, gate on depth-escalating cumulative joint probability BEFORE rolling out or pushing `dk`
                 // so low-confidence trailing drafts never trigger wasted trunk CPU/NVMe expert loads.
                 for (int d = 1; d < count; ++d) {
-                    if (!nemochonk_mtp_should_continue(d, cum_prob, prob, adaptive_tau, nvme_spill)) break;
+                    if (!nemochonk_mtp_should_continue_tier(d, cum_prob, prob, adaptive_tau, spill_tier)) break;
                     const uint32_t prev_tok = drafted.back();
                     if (!ignore_eos && prev_tok == eos()) break;
                     const int tmp_kv = mtp.kv_pos + (d - 1);
@@ -272,7 +273,7 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
                     const bool want_p = (adaptive_tau && (nvme_spill || (d + 1 < count))) || prof_mtp;
                     const uint32_t dk = pick_draft(position + 1u + uint32_t(d), drafted, want_p, prob);
                     if (want_p) cum_prob *= prob;
-                    if (adaptive_tau && nvme_spill && !nemochonk_mtp_should_continue(d, cum_prob, prob, true, true)) break;
+                    if (adaptive_tau && nvme_spill && !nemochonk_mtp_should_continue_tier(d, cum_prob, prob, true, spill_tier)) break;
                     drafted.push_back(dk);
                     mtp.last_draft_probs.push_back(cum_prob);
                 }

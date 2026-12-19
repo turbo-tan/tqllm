@@ -96,6 +96,8 @@ public:
     bool spec_cut(int slot) const;  // the engine ended this slot's answer early (out of K / V pages): finish_reason "length"
     // ids generated so far by a begun slot (streaming); a reference into the engine, valid until its next step / begin
     const std::vector<uint32_t> & spec_tokens(int slot = 0) const;
+    // live speculative decoding counters (drafted, accepted) for a begun slot during decode
+    void spec_live_stats(int slot, uint64_t & drafted, uint64_t & accepted) const;
     uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const;  // prompt tokens the slot would reuse
     uint32_t prefix_reuse(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const;
     bool share_kept(int slot, const std::vector<uint32_t> & prompt);  // slot's kept prompt state lent to the park (Engine::share_kept)

@@ -280,6 +280,10 @@ struct NemoChonkCuda final : Engine {
     std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & ids, uint32_t limit,
                                         int drafts, uint64_t * stats) override;
     const std::vector<uint32_t> & spec_tokens(int) const override { return generated; }
+    void spec_live_stats(int, uint64_t & drafted, uint64_t & accepted) const override {
+        drafted = spec_drafted;
+        accepted = spec_accepted;
+    }
     bool first_logits(std::vector<float> & out) const override;
     bool available() const noexcept override { return !unusable; }
     void drain_idle() override;
@@ -487,6 +491,7 @@ struct NemoChonkCuda final : Engine {
     bool host_tier_scan_bypass = false;
     bool host_tier_copy_back = false;
     bool cluster_nvme_spill = false;  // cluster-agreed OR of host_tier_scan_bypass across ranks (synced per request)
+    int cluster_nvme_spill_tier = 0;  // 0=full RAM, 1=light partial-RAM (>=75% cov), 2=deep NVMe spill (<75% cov)
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
@@ -645,6 +650,13 @@ struct NemoChonkCuda final : Engine {
         std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> h_in_ev, h_out_ev;
         size_t h_stage_bytes = 0;
 
+        NemoChonkHostAlloc pinned_ids_mem;
+        int * pinned_ids = nullptr;
+        size_t pinned_ids_bytes = 0;
+        std::array<NemoChonkHostAlloc, 2> h_meta_mem;
+        std::array<int *, 2> h_meta{nullptr, nullptr};
+        size_t h_meta_bytes = 0;
+
         NemoChonkHostAlloc cpu_lat_mem;
         __half * cpu_lat = nullptr;
         size_t cpu_lat_bytes = 0;
@@ -670,10 +682,14 @@ struct NemoChonkCuda final : Engine {
                 h_out_mem[size_t(b)].reset();
                 h_in[size_t(b)] = nullptr;
                 h_out[size_t(b)] = nullptr;
+                h_meta_mem[size_t(b)].reset();
+                h_meta[size_t(b)] = nullptr;
             }
             nvme_stride = 0;
             nvme_cap = 0;
             h_stage_bytes = 0;
+            pinned_ids_mem.reset(); pinned_ids = nullptr; pinned_ids_bytes = 0;
+            h_meta_bytes = 0;
             cpu_out_ev.reset();
             cpu_lat_mem.reset(); cpu_lat = nullptr; cpu_lat_bytes = 0;
             cpu_out_mem.reset(); cpu_out = nullptr; cpu_out_bytes = 0;

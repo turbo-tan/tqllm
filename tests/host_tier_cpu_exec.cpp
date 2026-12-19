@@ -893,6 +893,59 @@ void test_x3_clamped_relu_sqr() {
             check(sr > 0.0 && std::sqrt(se / sr) < 8e-3, "2-mat X3 ClampedReluSqr matches scalar reference");
         }
 
+        if (kh == 6) {
+            // Exercise both fused per-expert waves (ne >= 4 * threads, mixed nt including nt > 6)
+            // and hybrid fused-wave + N-band parallel tail (F = 1024, f_blks = 8, ne = 5 & ne = 7 on 4 threads).
+            std::vector<HostTierCpuAssignment> big_asgs;
+            const int nts[16] = {7, 2, 1, 1, 6, 3, 1, 1, 4, 2, 1, 1, 1, 1, 1, 1};
+            int brow = 0;
+            for (int e = 0; e < 16; ++e) {
+                const char * bptr = (e & 1) ? blk1.data() : blk0.data();
+                for (int t = 0; t < nts[e]; ++t) big_asgs.push_back({t, brow++, e, bptr});
+            }
+            std::vector<uint16_t> bo1(size_t(brow) * size_t(H), 0xA5A5u);
+            std::vector<uint16_t> bo4(size_t(brow) * size_t(H), 0x5A5Au);
+            exec1.run(desc, x.data(), N_TOK, big_asgs.data(), brow, bo1.data());
+            exec4.run(desc, x.data(), N_TOK, big_asgs.data(), brow, bo4.data());
+            check(bo1 == bo4, "2-mat X3 fused per-expert (ne>=4*threads, nt>6) 1t == 4t bit-identical");
+
+            // N-band fused Stage 1+2 + fused-wave tail split (F = 1024 -> f_blks = 8, divisible by 4 threads).
+            constexpr int F_NB = 1024;
+            const auto unb = fill_x3(F_NB, H, 6), dnb = fill_x3(H, F_NB, 6);
+            std::vector<char> bnb;
+            bnb.insert(bnb.end(), unb.begin(), unb.end());
+            bnb.insert(bnb.end(), dnb.begin(), dnb.end());
+            HostTierCpuLayerDesc d_nb{};
+            d_nb.up_type = GGML_X3;
+            d_nb.down_type = GGML_X3;
+            d_nb.piece[2] = unb.size();
+            d_nb.piece[4] = dnb.size();
+            d_nb.activation = HostTierMoeAct::ClampedReluSqr;
+            d_nb.relu_clamp = 16.0f;
+            HostTierCpuExec exec1_nb(H, F_NB, 1);
+            HostTierCpuExec exec4_nb(H, F_NB, 4);
+            for (int ne_case : {1, 3, 5, 7}) {
+                std::vector<HostTierCpuAssignment> nasgs;
+                int nrow = 0;
+                for (int e = 0; e < ne_case; ++e) {
+                    const int nt_e = (e == 0 && ne_case == 7) ? 7 : 1;
+                    for (int t = 0; t < nt_e; ++t) nasgs.push_back({t, nrow++, e, bnb.data()});
+                }
+                std::vector<uint16_t> no1(size_t(nrow) * size_t(H), 0);
+                std::vector<uint16_t> no4(size_t(nrow) * size_t(H), 0);
+                exec1_nb.run(d_nb, x.data(), N_TOK, nasgs.data(), nrow, no1.data());
+                exec4_nb.run(d_nb, x.data(), N_TOK, nasgs.data(), nrow, no4.data());
+                double e2 = 0.0, r2 = 0.0;
+                for (size_t i = 0; i < no1.size(); ++i) {
+                    const double a = bf2f(no1[i]), b = bf2f(no4[i]);
+                    e2 += (a - b) * (a - b);
+                    r2 += a * a;
+                }
+                check(std::sqrt(e2 / std::max(1e-12, r2)) < 1e-3,
+                      "2-mat X3 N-band fused Stage 1+2 + fused-wave tail matches 1t");
+            }
+        }
+
         // Edge relu_clamp checks: tiny clamp suppresses magnitude; huge clamp preserves non-zero finite output.
         for (float rc : {1e-6f, 1e8f}) {
             HostTierCpuLayerDesc d_rc = desc;

@@ -142,9 +142,53 @@ void test_kh_vs_scalar(int kh, int m) {
         }
     }
     const double krel = std::sqrt(ke2 / std::max(r2, 1e-30));
-    if (krel >= 1e-5) {
+    // K-sliced AVX2 (KH in 4..6) uses 15-bit signed int16 xh with exact 510-mean bias compensation
+    // (rel_rms ~1.8e-5, ~16x tighter than GPU FP16 and ~128x tighter than BF16).
+    const double ktol = (kh >= 4 && kh <= 6) ? 5e-5 : 1e-5;
+    if (krel >= ktol) {
         throw std::runtime_error("cpu_x3 kslice mismatch kh=" + std::to_string(kh) + " m=" + std::to_string(m) +
                                  " rel_rms=" + std::to_string(krel));
+    }
+    if (kh == 6 && m == 2) {
+        // Verify accumulate=true across two half-K calls matches the single-call result.
+        std::vector<std::vector<float>> xfull(2, std::vector<float>(size_t(C)));
+        std::vector<std::vector<float>> acc_full(2, std::vector<float>(size_t(R), 0.0f));
+        std::vector<std::vector<float>> acc_split(2, std::vector<float>(size_t(R), 0.0f));
+        const float * xfp[2] = {xfull[0].data(), xfull[1].data()};
+        const float * xhp[2] = {xfull[0].data() + C / 2, xfull[1].data() + C / 2};
+        float * afp[2] = {acc_full[0].data(), acc_full[1].data()};
+        float * asp[2] = {acc_split[0].data(), acc_split[1].data()};
+        for (int t = 0; t < 2; ++t) {
+            for (int b = 0; b < C / 128; ++b)
+                (void)x3_pack_block128(xs[size_t(t)].data() + b * 128, view.suh + b * 128, xfull[size_t(t)].data() + b * 128);
+        }
+        x3_matmul_kslice(view, xfp, 2, 0, C / 16, afp, /*accumulate=*/false);
+        x3_matmul_kslice(view, xfp, 2, 0, C / 32, asp, /*accumulate=*/false);
+        x3_matmul_kslice(view, xhp, 2, C / 32, C / 16, asp, /*accumulate=*/true);
+        double ae2 = 0.0, ar2 = 0.0;
+        for (int t = 0; t < 2; ++t) {
+            for (int r = 0; r < R; ++r) {
+                const double d = double(acc_full[size_t(t)][size_t(r)]) - double(acc_split[size_t(t)][size_t(r)]);
+                ae2 += d * d;
+                ar2 += double(acc_full[size_t(t)][size_t(r)]) * double(acc_full[size_t(t)][size_t(r)]);
+            }
+        }
+        check(std::sqrt(ae2 / std::max(ar2, 1e-30)) < 1e-6, "kslice accumulate=true parity");
+
+        // Verify nt_lo..nt_hi N-band sub-range + acc_blk finalize matches full-matrix kslice bit-identically.
+        std::vector<float> sub_acc(size_t(R / 2), 0.0f);
+        float * sub_ptr = sub_acc.data();
+        const float * xh0 = xfull[0].data();
+        x3_matmul_kslice(view, &xh0, 1, 0, C / 16, &sub_ptr, /*accumulate=*/false,
+                         /*nt_lo=*/(R / 2) / 16, /*nt_hi=*/R / 16);
+        std::vector<float> y_sub(128, 0.0f), y_full(128, 0.0f);
+        const float * sub_c = sub_acc.data();
+        const float * full_c = acc_full[0].data();
+        x3_finalize_band(view, /*blk128=*/(R / 2) / 128, &sub_c, 1, xsum[0], y_sub.data(), /*acc_blk=*/0);
+        x3_finalize_band(view, /*blk128=*/(R / 2) / 128, &full_c, 1, xsum[0], y_full.data());
+        for (int i = 0; i < 128; ++i) {
+            check(y_sub[size_t(i)] == y_full[size_t(i)], "kslice nt_lo..nt_hi + acc_blk exact match");
+        }
     }
 }
 

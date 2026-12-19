@@ -224,29 +224,64 @@ inline size_t nemochonk_indexer_shrink_keep(size_t bank_keep_free, size_t min_de
 inline constexpr float kNemoChonkMtpDraftTau1 = 0.35f;   // adaptive MTP early-stop confidence (full RAM, d=1)
 inline constexpr float kNemoChonkMtpDraftTau2 = 0.50f;   // adaptive MTP early-stop confidence (full RAM, d=2)
 inline constexpr float kNemoChonkMtpDraftTau3 = 0.65f;   // adaptive MTP early-stop confidence (full RAM, d>=3)
+// Light partial-RAM spill (>= 75% VRAM+RAM coverage, e.g. EXL3 3.0 bpw with <4% NVMe miss rate):
+// calibrated against live EXL3 MTP acceptance (bins <55% accept ~34%, 55-65% ~55%, >=65% 57-95%).
+inline constexpr float kNemoChonkMtpLightSpillTau0 = 0.55f;
+inline constexpr float kNemoChonkMtpLightSpillTau1 = 0.60f;
+inline constexpr float kNemoChonkMtpLightSpillTau2 = 0.64f;
+inline constexpr float kNemoChonkMtpLightSpillTau3 = 0.68f;
+inline constexpr float kNemoChonkMtpLightSpillTau4 = 0.71f;
+// Deep NVMe spill (< 75% VRAM+RAM coverage, e.g. MXFP4_MOE ~60%): strict cumulative-prob gating avoids NVMe thrash.
 inline constexpr float kNemoChonkMtpSpillTau0 = 0.62f;   // min prob to keep d=0 (cuts <45% empirical acceptance bin)
 inline constexpr float kNemoChonkMtpSpillTau1 = 0.66f;   // min cumulative joint prob to roll out/keep d=1 under NVMe spill
 inline constexpr float kNemoChonkMtpSpillTau2 = 0.68f;
 inline constexpr float kNemoChonkMtpSpillTau3 = 0.70f;
 inline constexpr float kNemoChonkMtpSpillTau4 = 0.72f;
 
-inline constexpr float nemochonk_mtp_draft_tau(int d, bool nvme_spill) noexcept {
-    if (nvme_spill) {
+// Classify rank NVMe-spill regime for adaptive MTP drafting:
+//   0 = full VRAM+RAM residency (no scan bypass)
+//   1 = light partial-RAM (>= 75% VRAM+RAM coverage, rare NVMe misses)
+//   2 = deep NVMe spill (< 75% VRAM+RAM coverage, frequent NVMe misses)
+inline constexpr int nemochonk_nvme_spill_tier(bool scan_bypass, uint64_t covered_bytes,
+                                               uint64_t total_expert_bytes) noexcept {
+    if (!scan_bypass) return 0;
+    if (total_expert_bytes > 0 && covered_bytes >= (total_expert_bytes * 3u) / 4u) return 1;
+    return 2;
+}
+
+inline constexpr float nemochonk_mtp_draft_tau_tier(int d, int spill_tier) noexcept {
+    if (spill_tier >= 2) {
         if (d <= 0) return kNemoChonkMtpSpillTau0;
         if (d == 1) return kNemoChonkMtpSpillTau1;
         if (d == 2) return kNemoChonkMtpSpillTau2;
         if (d == 3) return kNemoChonkMtpSpillTau3;
         return kNemoChonkMtpSpillTau4;
     }
+    if (spill_tier == 1) {
+        if (d <= 0) return kNemoChonkMtpLightSpillTau0;
+        if (d == 1) return kNemoChonkMtpLightSpillTau1;
+        if (d == 2) return kNemoChonkMtpLightSpillTau2;
+        if (d == 3) return kNemoChonkMtpLightSpillTau3;
+        return kNemoChonkMtpLightSpillTau4;
+    }
     if (d <= 0) return 0.0f;
     return (d == 1) ? kNemoChonkMtpDraftTau1 : (d == 2 ? kNemoChonkMtpDraftTau2 : kNemoChonkMtpDraftTau3);
 }
 
+inline constexpr float nemochonk_mtp_draft_tau(int d, bool nvme_spill) noexcept {
+    return nemochonk_mtp_draft_tau_tier(d, nvme_spill ? 2 : 0);
+}
+
+inline constexpr bool nemochonk_mtp_should_continue_tier(int d, float cum_prob, float step_prob,
+                                                         bool adaptive_tau, int spill_tier) noexcept {
+    if (!adaptive_tau) return true;
+    const float tau = nemochonk_mtp_draft_tau_tier(d, spill_tier);
+    return (spill_tier > 0) ? (cum_prob >= tau) : (step_prob >= tau);
+}
+
 inline constexpr bool nemochonk_mtp_should_continue(int d, float cum_prob, float step_prob,
                                                     bool adaptive_tau, bool nvme_spill) noexcept {
-    if (!adaptive_tau) return true;
-    const float tau = nemochonk_mtp_draft_tau(d, nvme_spill);
-    return nvme_spill ? (cum_prob >= tau) : (step_prob >= tau);
+    return nemochonk_mtp_should_continue_tier(d, cum_prob, step_prob, adaptive_tau, nvme_spill ? 2 : 0);
 }
 
 inline constexpr int nemochonk_mtp_max_depth(int limit, bool nvme_spill) noexcept {

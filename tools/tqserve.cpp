@@ -65,8 +65,8 @@ constexpr uint64_t MAX_BODY = 64 * 1024 * 1024;  // base64 images
 volatile std::sig_atomic_t running = 1;
 int listener = -1;
 
-// first INT / TERM: stop accepting, let the running request finish; a second one exits at once (a 64K prompt on a
-// 16 GB card can run for an hour and the server could not be stopped without SIGKILL)
+// first INT / TERM: cancel active prefill/decode and drain cleanly while keeping the listen socket bound until
+// all GPU/host memory is released (so a restart cannot bind the port with half VRAM); a second signal exits at once.
 void stop_server(int) {
     if (!running) {
         static const char msg[] = "tqserve: second stop signal, exiting now\n";
@@ -74,9 +74,8 @@ void stop_server(int) {
         std::_Exit(130);
     }
     running = 0;
-    static const char msg[] = "tqserve: stopping after the running requests finish; press Ctrl+C again to exit now\n";
+    static const char msg[] = "tqserve: stopping cleanly (cancelling in-flight work); press Ctrl+C again to exit now\n";
     std::fwrite(msg, 1, sizeof msg - 1, stderr);
-    if (listener >= 0) tqnet::close(listener);
 }
 
 bool receive_request(int fd, tqserve::Request & request, std::string & error, int & status) {
@@ -1136,12 +1135,12 @@ int main(int argc, char ** argv) {
                 break;
             }
             const bool kv_idle = !scheduler && inflight == 0 && !tqserve::context_lost() && model.kv_idle_pending();
-            if (kv_idle || idle.enabled()) {  // idle: compact one old block or wake at idle-exit deadline
+            {  // always poll with a short timeout so SIGINT/SIGTERM wakes the loop cleanly without closing `listener` early
                 auto pf = tqnet::poll_entry(listener, POLLIN);
-                const int wait_ms = kv_idle ? 20 : idle.poll_ms(inflight.load());
+                const int wait_ms = kv_idle ? 20 : (idle.enabled() ? std::min(200, idle.poll_ms(inflight.load())) : 200);
                 const int pr = tqnet::poll(&pf, 1, wait_ms);
                 if (pr == 0) {
-                    if (kv_idle) model.kv_idle_step();
+                    if (kv_idle && running) model.kv_idle_step();
                     continue;
                 }
                 if (pr < 0) {
@@ -1149,6 +1148,7 @@ int main(int argc, char ** argv) {
                     if (!running || tqnet::interrupted(e)) break;
                     continue;
                 }
+                if (!running) break;
             }
             const int client = tqnet::accept(listener);
             if (client < 0) {
@@ -1420,7 +1420,7 @@ int main(int argc, char ** argv) {
                         return ok;
                     });
                     parsed.is_cancelled = [client_gone, client] {
-                        return client_gone->load(std::memory_order_relaxed) || tqnet::peer_closed(client);
+                        return !running || client_gone->load(std::memory_order_relaxed) || tqnet::peer_closed(client);
                     };
                     auto send = [&](const std::string & d) {
                         std::lock_guard<std::mutex> lk(heartbeat.lock());
@@ -1508,12 +1508,13 @@ int main(int argc, char ** argv) {
                     tqnet::close(client);
                     return;
                 } else {
-                    parsed.is_cancelled = [client] { return tqnet::peer_closed(client); };
+                    parsed.is_cancelled = [client] { return !running || tqnet::peer_closed(client); };
                     auto run = [&](const tqserve::ChatRequest & r) {
                         bool slot_started = false;
                         auto result = guarded([&] {
                             // a client that hung up (pi cancelled, a peer's proxy closed) cancels its request, as a stream's does
                             auto alive = [client] {
+                                if (!running) return false;
                                 tqnet::pollfd_t pf[1] = {tqnet::poll_entry(client, POLLRDHUP)};
                                 return tqnet::poll(pf, 1, 0) <= 0 || !(pf[0].revents & (POLLRDHUP | POLLHUP | POLLERR));
                             };

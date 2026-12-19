@@ -170,17 +170,62 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
         x3_dedup_groups_h && moe_slot_groups &&
         u.rows > 0 && d.rows > 0 && (u.rows % F) == 0 && (d.rows % L) == 0 && (u.rows / F) == (d.rows / L)) {
         const int n_slots = u.rows / F;
-        x3_dedup_counts.assign(size_t(n_slots), 0);
-        int max_cnt = 0, max_asg = -1;
+        int min_tok = std::numeric_limits<int>::max(), max_tok = -1;
+        int max_asg = -1;
         bool valid_idx = true;
         for (int i = 0; i < ng; ++i) {
             const int slot = slot_ids[size_t(i)];
             const int asg = asg_ids[size_t(i)];
             if (slot < 0 || slot >= n_slots || asg < 0 || asg >= chunk * topk) { valid_idx = false; break; }
-            max_cnt = std::max(max_cnt, ++x3_dedup_counts[size_t(slot)]);
-            max_asg = std::max(max_asg, asg);
+            const int tok = asg / topk;
+            if (tok < min_tok) min_tok = tok;
+            if (tok > max_tok) max_tok = tok;
+            if (asg > max_asg) max_asg = asg;
         }
         const size_t max_grp_ints = std::min(x3_dedup_slice_ints, size_t(cfg.n_expert) * size_t(chunk));
+        // For verify-sized spans (n_loc * topk <= 64, matching X3's XW_MOE_MAX_PARTS), dispatch exact-width
+        // expert_matvec (xw_moe_build / xw_moe_build_dedup) with -1 masks for omitted slots: avoids x3_mul1_pmoe's
+        // fixed 16-column padding (4-8x less GPU compute/partials) while keeping bit-exact decode parity.
+        const int n_loc = (valid_idx && max_tok >= min_tok) ? (max_tok - min_tok + 1) : 0;
+        const int slots_cnt = n_loc * topk;
+        const int max_exact_n = std::min(u.fmt->max_matvec_cols(), 64 / std::max(1, topk));
+        if (valid_idx && n_loc >= 1 && n_loc <= max_exact_n && size_t(slots_cnt) <= max_grp_ints) {
+            const int r = int((x3_dedup_seq++) & uint32_t(kX3DedupRing - 1));
+            if (x3_dedup_pending[size_t(r)] && x3_dedup_ev[size_t(r)]) {
+                nemochonk_check(cudaEventSynchronize(x3_dedup_ev[size_t(r)].get()),
+                                "waiting for prior X3 dedup ring slot");
+                x3_dedup_pending[size_t(r)] = false;
+            }
+            int * hg = x3_dedup_groups_h + size_t(r) * x3_dedup_slice_ints;
+            std::fill_n(hg, size_t(slots_cnt), -1);
+            const int asg_base = min_tok * topk;
+            for (int i = 0; i < ng; ++i) {
+                hg[size_t(asg_ids[size_t(i)] - asg_base)] = slot_ids[size_t(i)];
+            }
+            nemochonk_check(cudaMemcpyAsync(moe_slot_groups, hg, size_t(slots_cnt) * sizeof(int),
+                                            cudaMemcpyHostToDevice, s()),
+                            "uploading X3 exact-width dedup slot IDs");
+            if (x3_dedup_ev[size_t(r)]) {
+                nemochonk_check(cudaEventRecord(x3_dedup_ev[size_t(r)].get(), s()),
+                                "recording X3 exact-width dedup H2D done");
+                x3_dedup_pending[size_t(r)] = true;
+            }
+            u.fmt->expert_matvec(u, xh + size_t(min_tok) * size_t(L), expert_up_b, F,
+                                 moe_slot_groups, n_loc, topk, /*per_slot_input=*/false, s());
+            nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
+                                                          slots_cnt * F, cfg.relu_clamp, s());
+            d.fmt->expert_matvec(d, expert_act_h, out_b + size_t(asg_base) * size_t(L), L,
+                                 moe_slot_groups, n_loc, topk, /*per_slot_input=*/true, s());
+            return;
+        }
+        // Wider spans (e.g. prefill subsets with n_loc * topk > 64): grouped x3_mul1_pmoe launch.
+        x3_dedup_counts.assign(size_t(n_slots), 0);
+        int max_cnt = 0;
+        if (valid_idx) {
+            for (int i = 0; i < ng; ++i) {
+                max_cnt = std::max(max_cnt, ++x3_dedup_counts[size_t(slot_ids[size_t(i)])]);
+            }
+        }
         if (valid_idx && size_t(n_slots) * size_t(max_cnt) <= max_grp_ints) {
             const int r = int((x3_dedup_seq++) & uint32_t(kX3DedupRing - 1));
             if (x3_dedup_pending[size_t(r)] && x3_dedup_ev[size_t(r)]) {
@@ -542,7 +587,9 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
             std::vector<int> counts(ram_u.size());
             for (size_t i = 0; i < ram_u.size(); ++i) counts[i] = int(asgs_of_u[ram_u[i]].size());
             const double prom_ms = double(sync_prom.size()) * (double(slot_b) / (pcie_gbps * 1.0e6));
-            const double gpu_pre_ms = (gpu_ids.empty() ? 0.0 : 0.35) + prom_ms;
+            // stage_transient_scratch DMAs on bank_miss_stream concurrently with VRAM hits on s(), so only
+            // minimal launch/event latency (~0.03 ms) precedes PCIe H2D rather than full VRAM-hit compute.
+            const double gpu_pre_ms = (gpu_ids.empty() ? 0.0 : 0.03) + prom_ms;
             const auto part = host_tier_partition_cpu_gpu_misses(
                 counts, slot_b, cpu_exec->threads(), pcie_gbps, gpu_pre_ms, 0.0, 64, cpu_cost, host_ddr_gbps);
             gpu_scr_u.reserve(part.gpu_idx.size());

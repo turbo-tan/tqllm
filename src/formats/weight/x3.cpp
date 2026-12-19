@@ -58,6 +58,12 @@ struct Scratch {
     float* moe_p = nullptr; size_t moe_p_cap = 0;
     x3::XwMoeList* moe_l = nullptr; size_t moe_l_cap = 0;
     x3::XwMoeList* moe_pl = nullptr; size_t moe_pl_cap = 0;  // prompt path: the batched (expert, pass) lists and
+    static constexpr unsigned kMoePlRing = 16;
+    x3::XwMoeList* moe_pl_h[kMoePlRing] = {};
+    size_t moe_pl_h_cap[kMoePlRing] = {};
+    cudaEvent_t moe_pl_ev[kMoePlRing] = {};
+    bool moe_pl_pending[kMoePlRing] = {};
+    unsigned moe_pl_seq = 0;
     half*  pm_a = nullptr; size_t pm_a_cap = 0;                // their own A / partial sums (decode graphs hold moe_a / moe_p)
     float* pm_p = nullptr; size_t pm_p_cap = 0;
     int*   moe_ai = nullptr; size_t moe_ai_cap = 0;    // aindex[part][t] = the assignment of token t at that part
@@ -646,9 +652,52 @@ private:
                 }
             }
             if (lists.empty()) return true;
-            auto* dl = static_cast<x3::XwMoeList*>(grow(reinterpret_cast<void**>(&sc.moe_pl), sc.moe_pl_cap, lists.size() * sizeof(x3::XwMoeList)));
-            if (cudaMemcpyAsync(dl, lists.data(), lists.size() * sizeof(x3::XwMoeList), cudaMemcpyHostToDevice, s) != cudaSuccess)
-                throw std::runtime_error("x3: prompt expert list upload failed");
+            const size_t list_bytes = lists.size() * sizeof(x3::XwMoeList);
+            auto* dl = static_cast<x3::XwMoeList*>(grow(reinterpret_cast<void**>(&sc.moe_pl), sc.moe_pl_cap, list_bytes));
+            bool used_pinned = false;
+            // CUDA stages pageable H2D <= 64 KiB asynchronously inside the driver with zero GPU wait;
+            // only use our 16-slot pinned ring for larger prompt lists that would otherwise stall the host.
+            if (!on_stream.captured && list_bytes > 32768u) {
+                const unsigned slot = (sc.moe_pl_seq++) & (Scratch::kMoePlRing - 1u);
+                if (sc.moe_pl_pending[slot] && sc.moe_pl_ev[slot]) {
+                    if (cudaEventSynchronize(sc.moe_pl_ev[slot]) != cudaSuccess)
+                        throw std::runtime_error("x3: prompt expert list event sync failed");
+                    sc.moe_pl_pending[slot] = false;
+                }
+                if (sc.moe_pl_h_cap[slot] < list_bytes) {
+                    if (sc.moe_pl_h[slot]) {
+                        cudaFreeHost(sc.moe_pl_h[slot]);
+                        sc.moe_pl_h[slot] = nullptr;
+                        sc.moe_pl_h_cap[slot] = 0;
+                    }
+                    void* hp = nullptr;
+                    if (cudaMallocHost(&hp, list_bytes) == cudaSuccess && hp) {
+                        sc.moe_pl_h[slot] = static_cast<x3::XwMoeList*>(hp);
+                        sc.moe_pl_h_cap[slot] = list_bytes;
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
+                if (sc.moe_pl_h[slot] && sc.moe_pl_h_cap[slot] >= list_bytes) {
+                    if (!sc.moe_pl_ev[slot] &&
+                        cudaEventCreateWithFlags(&sc.moe_pl_ev[slot], cudaEventDisableTiming) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
+                    if (sc.moe_pl_ev[slot]) {
+                        std::memcpy(sc.moe_pl_h[slot], lists.data(), list_bytes);
+                        if (cudaMemcpyAsync(dl, sc.moe_pl_h[slot], list_bytes, cudaMemcpyHostToDevice, s) != cudaSuccess)
+                            throw std::runtime_error("x3: prompt expert list upload failed");
+                        if (cudaEventRecord(sc.moe_pl_ev[slot], s) != cudaSuccess)
+                            throw std::runtime_error("x3: prompt expert list event record failed");
+                        sc.moe_pl_pending[slot] = true;
+                        used_pinned = true;
+                    }
+                }
+            }
+            if (!used_pinned) {
+                if (cudaMemcpyAsync(dl, lists.data(), list_bytes, cudaMemcpyHostToDevice, s) != cudaSuccess)
+                    throw std::runtime_error("x3: prompt expert list upload failed");
+            }
             // the lists share the A / P scratch: launches in stream order, each list's outputs written before the next
             for (size_t i = 0; i < lists.size(); ++i)
                 codecs_ptr[size_t(list_codec[i])]->pmoe(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);

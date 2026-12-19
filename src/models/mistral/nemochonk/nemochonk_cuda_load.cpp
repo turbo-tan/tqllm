@@ -1089,7 +1089,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     host_tier_total_experts_b = total_all_experts_b;
 
     size_t model_all_experts_b = 0;
-    auto add_model_experts = [&](const std::string & up_name, const std::string & dn_name) {
+    size_t first_trunk_slot_b = 0, mtp_slot_b = 0;
+    auto add_model_experts = [&](const std::string & up_name, const std::string & dn_name, bool is_mtp) {
         const auto itu = g.tensors.find(up_name);
         const auto itd = g.tensors.find(dn_name);
         if (itu == g.tensors.end() || itd == g.tensors.end()) return;
@@ -1098,17 +1099,20 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const WeightFormat * wfd = nullptr;
         size_t stu = 0, axu = 0, std_ = 0, axd = 0;
         if (expert_proj_layout(itu->second, wfu, stu, axu) && expert_proj_layout(itd->second, wfd, std_, axd)) {
-            model_all_experts_b += (stu + axu + std_ + axd) * size_t(cfg.n_expert);
+            const size_t sb = stu + axu + std_ + axd;
+            model_all_experts_b += sb * size_t(cfg.n_expert);
+            if (is_mtp) mtp_slot_b = sb;
+            else if (first_trunk_slot_b == 0) first_trunk_slot_b = sb;
         }
     };
     for (int blk = 0; blk < cfg.n_layer; ++blk) {
         if (!cfg.layers[size_t(blk)].has_moe) continue;
         add_model_experts(nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnUpExps),
-                          nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnDownExps));
+                          nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnDownExps), false);
     }
     if (mtp_enabled && cfg.has_mtp) {
         add_model_experts(nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps),
-                          nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps));
+                          nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps), true);
     }
     size_t model_total_b = 0;
     for (const auto & kv : g.tensors) model_total_b += size_t(kv.second.bytes);
@@ -1217,24 +1221,27 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, avail_for_bank_full, local_ranks,
                                   rank_tier_w, total_tier_w);
         // On multi-GPU single-node NVMe-spill splits (e.g. Flash 422B), modulate each rank's actual
-        // non-VRAM expert deficit by its relative early-layer routing entropy (first half ~1.18x, MTP ~0.58x
-        // due to 3.4x VRAM spread) while preserving heterogeneous-VRAM deficit balancing.
+        // non-VRAM expert deficit by its relative early-layer routing entropy while keeping enough RAM
+        // on the MTP rank when MTP has its own larger size class (e.g. MXFP4 MTP beside EXL3 trunk).
         if (local_ranks > 1 && local_ranks == world_ranks && model_exceeds_ram && cfg.n_layer > 0) {
             const int mid_layer = cfg.n_layer / 2;
+            const bool mtp_distinct_cls =
+                mtp_enabled && cfg.has_mtp && mtp_slot_b > 0 && first_trunk_slot_b > 0 && mtp_slot_b != first_trunk_slot_b;
+            const double early_w = mtp_distinct_cls ? 1.00 : 1.18;
+            const double mtp_w = mtp_distinct_cls ? 1.00 : 0.58;
             double my_w = 0.0, all_w = 0.0;
             int my_moe_n = 0, all_moe_n = 0;
             for (int blk = 0; blk < cfg.n_layer; ++blk) {
                 if (!cfg.layers[size_t(blk)].has_moe) continue;
-                const double lw = (blk < mid_layer) ? 1.18 : 1.00;
+                const double lw = (blk < mid_layer) ? early_w : 1.00;
                 all_w += lw;
                 ++all_moe_n;
                 if (blk >= lo && blk < hi) { my_w += lw; ++my_moe_n; }
             }
             if (mtp_enabled && cfg.has_mtp) {
-                const double mw = 0.58;
-                all_w += mw;
+                all_w += mtp_w;
                 ++all_moe_n;
-                if (mtp.loaded) { my_w += mw; ++my_moe_n; }
+                if (mtp.loaded) { my_w += mtp_w; ++my_moe_n; }
             }
             if (my_w > 0.0 && all_w > my_w && my_moe_n > 0 && all_moe_n > my_moe_n &&
                 rank_tier_w > 0.0 && total_tier_w > rank_tier_w) {
@@ -1334,9 +1341,10 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         // Under partial-RAM NVMe spill (e.g. Flash 422B), prioritize MTP VRAM residency so drafting avoids SSD stalls.
         const bool expect_nvme_spill =
             likely_partial &&
-            (ht_plan.want_bytes > 0
-                 ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, floor_budget)
-                 : (model_all_experts_b > host_avail));
+            (model_exceeds_ram ||
+             (ht_plan.want_bytes > 0
+                  ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, floor_budget)
+                  : (model_all_experts_b > host_avail)));
         spread[size_t(mtp.layer.moe_idx)] = nemochonk_mtp_vram_spread(expect_nvme_spill);
     }
     moe_vram_spread = spread;
@@ -1408,18 +1416,29 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         }
     }
 
-    // Optional elastic pinned HostExpertTier + HostTierCpuExec when VRAM holds a partial expert set
+    // Optional elastic pinned HostExpertTier + HostTierCpuExec when VRAM holds a partial expert set.
+    // Boost a dedicated-size-class MTP layer (e.g. MXFP4 MTP beside EXL3 trunk) so HostExpertTier covers
+    // 100% of its non-VRAM experts (3 blocks/chunk >= 256 remaining slots) without wasting RAM on excess slots.
+    std::vector<int> tier_vram_slots = plan.slots;
+    if (mtp.loaded && mtp.layer.has_moe && mtp.layer.moe_idx >= 0 &&
+        size_t(mtp.layer.moe_idx) < slot_bytes.size() && slot_bytes[size_t(mtp.layer.moe_idx)] > 0 &&
+        tier_vram_slots[size_t(mtp.layer.moe_idx)] < cfg.n_expert) {
+        const size_t mtp_sb = slot_bytes[size_t(mtp.layer.moe_idx)];
+        int same_cls = 0;
+        for (size_t sb : slot_bytes) if (sb == mtp_sb) ++same_cls;
+        if (same_cls == 1) tier_vram_slots[size_t(mtp.layer.moe_idx)] /= 2;
+    }
     bool use_deficit_class_weights = false;
     if (tier_ok && ht_plan.elastic_chunks > 0) {
         const auto weighted_per_chunk = HostExpertTier::class_blocks_for(
-            slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, plan.slots);
+            slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, tier_vram_slots);
         bool ok = true;
         for (size_t mi = 0; mi < slot_bytes.size(); ++mi) {
             if (slot_bytes[mi] && weighted_per_chunk[mi] <= 0) { ok = false; break; }
         }
         if (ok) {
             const size_t weighted_tot = size_t(HostExpertTier::blocks_for(
-                slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, plan.slots));
+                slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, tier_vram_slots));
             const int weighted_min_chunks = host_tier_min_chunks(
                 min_total_blocks, weighted_tot, slot_bytes, weighted_per_chunk, min_class_blocks);
             if (weighted_min_chunks <= ht_plan.elastic_chunks) {
@@ -1442,7 +1461,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             const int blk_per_chunk = std::max(1, HostExpertTier::blocks_for(
                 slot_bytes, ht_plan.chunk_bytes,
                 use_deficit_class_weights ? cfg.n_expert : 0,
-                use_deficit_class_weights ? plan.slots : std::vector<int>{}));
+                use_deficit_class_weights ? tier_vram_slots : std::vector<int>{}));
             size_t total_rank_blocks = 0;
             for (size_t sb : slot_bytes) {
                 if (sb) total_rank_blocks += size_t(cfg.n_expert);
@@ -1481,8 +1500,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const int n_parts = up_parts + dn_parts;
         const bool multi_part = (n_parts > 2);
         const int hw_conc = std::max(1, int(std::thread::hardware_concurrency()));
-        const int max_readers = use_14part ? 12 : (use_6part ? 10 : (direct_io_ok ? 6 : 8));
-        const int readers = multi_part
+        const int max_readers = use_14part ? 12 : (use_6part ? 10 : 8);
+        const int readers = (multi_part || direct_io_ok)
                                 ? std::max(1, std::min(max_readers, hw_conc))
                                 : std::max(1, std::min(max_readers, hw_conc / local_ranks));
         auto load_part_impl = [projs, discard = host_tier_discard_pages, multi_part, up_parts, dn_parts](
@@ -1589,7 +1608,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             nullptr, 0, std::move(load_fn), readers,
             ht_plan.chunk_bytes, tier_meta_chunks,
             use_deficit_class_weights ? cfg.n_expert : 0,
-            use_deficit_class_weights ? plan.slots : std::vector<int>{});
+            use_deficit_class_weights ? tier_vram_slots : std::vector<int>{});
         host_tier_chunk_registered.assign(size_t(tier_meta_chunks), 0u);
         host_tier->set_reader_low_priority(cpu_threads > 0);
         host_tier->set_part_loader(n_parts, std::move(load_part_fn));

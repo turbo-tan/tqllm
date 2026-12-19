@@ -99,6 +99,7 @@ void NemoChonkCuda::drain_idle() {
 
 void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
     require_usable();
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     pending_images.clear();
     if (images.empty()) {
         if (active_images.empty() && !mm_img_host.empty()) {
@@ -528,15 +529,21 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         if (host_tier && !host_tier_fitted_once) fit_host_tier();
         rebalance_host_tier_across_ranks();
         {
-            int32_t local_spill = host_tier_scan_bypass ? 1 : 0;
+            const uint64_t ht_att_b = (host_tier && host_tier_enabled_in_bank)
+                                          ? uint64_t(host_tier->attached_chunks()) * uint64_t(host_tier->chunk_bytes())
+                                          : 0u;
+            int32_t local_spill = nemochonk_nvme_spill_tier(
+                host_tier_scan_bypass, uint64_t(host_tier_vram_bank_b) + ht_att_b,
+                uint64_t(host_tier_total_experts_b));
             if (tp) {
                 std::vector<int32_t> all_spill(size_t(tp->world()), 0);
                 tp->ctl_all_gather(&local_spill, all_spill.data(), sizeof(local_spill));
                 if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
                 local_spill = 0;
-                for (int32_t v : all_spill) if (v != 0) local_spill = 1;
+                for (int32_t v : all_spill) local_spill = std::max(local_spill, v);
             }
-            cluster_nvme_spill = (local_spill != 0);
+            cluster_nvme_spill_tier = int(local_spill);
+            cluster_nvme_spill = (cluster_nvme_spill_tier > 0);
         }
         clear_pending_verify();
         active_images = std::move(staged_images);

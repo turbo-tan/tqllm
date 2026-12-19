@@ -89,6 +89,9 @@ std::vector<uint32_t> Model::spec_finish(uint64_t * stats) { return impl_->e->sp
 bool Model::spec_cut(int slot) const { return impl_->e->spec_cut(slot); }
 void Model::spec_stop() { impl_->e->spec_stop(); }
 const std::vector<uint32_t> & Model::spec_tokens(int slot) const { return impl_->e->spec_tokens(slot); }
+void Model::spec_live_stats(int slot, uint64_t & drafted, uint64_t & accepted) const {
+    impl_->e->spec_live_stats(slot, drafted, accepted);
+}
 uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const { return impl_->e->prefix_reuse(slot, prompt); }
 uint32_t Model::prefix_reuse(int slot, const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) const {
     return impl_->e->prefix_reuse(slot, prompt, images);

@@ -182,7 +182,6 @@ void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
     if (!drain_streams()) {
         throw std::runtime_error(std::string("nemochonk: CUDA stream drain failed ") + what);
     }
-    sw_cache.release();
     if (host_tier_enabled_in_bank) {
         // Clear policy flags before calling set_host_tier(nullptr) because MixedExpertCache resets
         // s.tier = nullptr even if cudaStreamSynchronize() fails and throws.
@@ -287,6 +286,7 @@ void NemoChonkCuda::fit_host_tier() {
         detach_host_tier_from_bank("before fitting host expert tier");
 
         if (want_detach) {
+            sw_cache.release();
             const size_t target = host_tier_reserve_b + chunk_b;
             for (int k = host_tier->chunks() - 1; k >= 0 && host_available_ram_bytes() < target; --k) {
                 if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
@@ -335,9 +335,10 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
     const NemoChonkScopedDevice dev_guard(owner_dev);
     const bool has_tier = (host_tier && bank && host_tier_enabled_in_bank && host_tier->attached_chunks() > 0);
     // Page-table VRAM for +12 host chunks (~6 GiB) is only ~24 MiB; guard >= 448 MiB decode reserve +
-    // lazy pads rather than bank_keep_free + 128 MiB so rebalancing stays active under default `--fit`.
+    // lazy pads + 64 MiB headroom (matching Phase 2's vram_floor so planner never triggers an unpinnable shift).
     const size_t rebal_vram_keep =
         kNemoChonkMinDecodeReserve + remaining_lazy_vram_pad() + unbuilt_floor_bytes();
+    const size_t rebal_vram_floor = rebal_vram_keep + (size_t(64) << 20);
     NemoChonkRebalanceRank mine{};
     mine.attached = has_tier ? int32_t(host_tier->attached_chunks()) : 0;
     mine.max_chunks = has_tier ? int32_t(host_tier->chunks()) : 0;
@@ -345,7 +346,7 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
     mine.decode_misses = decode_disk_misses;
     mine.chunk_bytes = has_tier ? uint64_t(host_tier->chunk_bytes()) : 0u;
     mine.vram_free = uint64_t(device_free_bytes());
-    mine.vram_keep = uint64_t(rebal_vram_keep);
+    mine.vram_keep = uint64_t(rebal_vram_floor);
 
     std::vector<NemoChonkRebalanceRank> all(size_t(tp->world()));
     tp->ctl_all_gather(&mine, all.data(), sizeof(mine));
@@ -367,8 +368,8 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
     }
 
     const int my_delta = deltas[size_t(tp->rank())];
-    // Free persistent super-window pinned buffers on all ranks before checking host RAM in Phase 1/2.
-    if (drain_streams()) sw_cache.release();
+    const size_t pre_avail = host_available_ram_bytes();
+    const size_t rebal_ram_floor = std::min(host_tier_reserve_b, pre_avail);
 
     // Phase 1: donor rank detaches chunks and frees pinned RAM BEFORE receiver allocates.
     uint64_t freed_bytes = 0;
@@ -402,12 +403,12 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
         const int before = host_tier->attached_chunks();
         const size_t chunk_b = host_tier->chunk_bytes();
         const int can_add = std::min(my_delta, int(total_freed / chunk_b));
-        const size_t vram_floor = rebal_vram_keep + (size_t(64) << 20);
+        const size_t vram_floor = rebal_vram_floor;
         if (can_add > 0 &&
-            host_available_ram_bytes() >= host_tier_reserve_b + chunk_b &&
+            host_available_ram_bytes() >= rebal_ram_floor + chunk_b &&
             device_free_bytes() > vram_floor) {
             detach_host_tier_from_bank("during host-tier rebalance (receiver)");
-            const int added = attach_host_tier_chunks(can_add, host_tier_reserve_b, vram_floor, /*allow_thp=*/false);
+            const int added = attach_host_tier_chunks(can_add, rebal_ram_floor, vram_floor, /*allow_thp=*/false);
             pinned_bytes = uint64_t(added) * uint64_t(chunk_b);
             const int attached = host_tier->attached_chunks();
             if (apply_host_tier_bank_policy(attached, before) && added > 0) {
@@ -431,10 +432,10 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
         const size_t chunk_b = host_tier->chunk_bytes();
         const uint64_t unpinned = freed_bytes > total_pinned ? (freed_bytes - total_pinned) : 0u;
         const int reclaim = int(unpinned / chunk_b);
-        if (reclaim > 0 && host_available_ram_bytes() >= host_tier_reserve_b + chunk_b) {
+        if (reclaim > 0 && host_available_ram_bytes() >= rebal_ram_floor + chunk_b) {
             const int cur_before = host_tier->attached_chunks();
             detach_host_tier_from_bank("during host-tier rebalance (donor reclaim)");
-            (void) attach_host_tier_chunks(reclaim, host_tier_reserve_b, /*vram_floor=*/0, /*allow_thp=*/false);
+            (void) attach_host_tier_chunks(reclaim, rebal_ram_floor, /*vram_floor=*/0, /*allow_thp=*/false);
             const int attached = host_tier->attached_chunks();
             (void) apply_host_tier_bank_policy(attached, cur_before);
             host_tier_target_chunks = host_tier->attached_chunks();
@@ -451,10 +452,8 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
 
     // Lockstep across all ranks so the step counter, cooldown, and miss window stay identical cluster-wide.
     decode_disk_misses = 0;
-    if (total_pinned > 0) {
-        ++host_tier_rebalance_steps;
-        host_tier_rebalance_cooldown = 1;
-    }
+    if (total_pinned > 0) ++host_tier_rebalance_steps;
+    host_tier_rebalance_cooldown = 2;
 }
 
 }  // namespace tqllm

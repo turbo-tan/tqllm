@@ -60,10 +60,8 @@ struct NemoChonkSuperWork {
     std::array<int, 2> h_out_woff{0, 0};
     std::array<int, 2> h_out_nw{0, 0};
     bool h_stage_ready = false;
-    NemoChonkHostAlloc pinned_ids_mem;     // pinned [W, K]
-    int * pinned_ids = nullptr;
-    std::array<NemoChonkHostAlloc, 2> h_meta_mem;
-    std::array<int *, 2> h_meta{nullptr, nullptr};
+    int * pinned_ids = nullptr;                   // borrowed from sw_cache [W, K]
+    std::array<int *, 2> h_meta{nullptr, nullptr};  // borrowed from sw_cache
 
     NemoChonkAlloc whole_lat_h_mem;        // device [W, L] FP16
     NemoChonkAlloc whole_lat_acc_mem;      // device [W, L] FP32
@@ -278,8 +276,15 @@ struct NemoChonkSuperWork {
             }
         }
 
-        pinned_ids = static_cast<int *>(host_alloc(pinned_ids_mem, size_t(W) * size_t(K) * sizeof(int),
-                                                   "allocating super-window pinned routed IDs"));
+        const size_t ids_bytes = size_t(W) * size_t(K) * sizeof(int);
+        if (cache.pinned_ids_bytes < ids_bytes || !cache.pinned_ids) {
+            NemoChonkHostAlloc tmp;
+            int * p = static_cast<int *>(host_alloc(tmp, ids_bytes, "allocating super-window pinned routed IDs"));
+            cache.pinned_ids_mem = std::move(tmp);
+            cache.pinned_ids = p;
+            cache.pinned_ids_bytes = ids_bytes;
+        }
+        pinned_ids = cache.pinned_ids;
 
         whole_lat_h = static_cast<__half *>(dev_alloc(whole_lat_h_mem, size_t(W) * size_t(L) * sizeof(__half),
                                                       "allocating super-window latent inputs"));
@@ -296,9 +301,22 @@ struct NemoChonkSuperWork {
                         "uploading super-window identity mix");
 
         const size_t meta_ints = size_t(E) + max_group_ints + 2u * size_t(batch_cap);
+        const size_t meta_bytes = meta_ints * sizeof(int);
+        if (cache.h_meta_bytes < meta_bytes || !cache.h_meta[0] || !cache.h_meta[1]) {
+            std::array<NemoChonkHostAlloc, 2> tmp_m;
+            std::array<int *, 2> ptrs{nullptr, nullptr};
+            for (int b = 0; b < 2; ++b) {
+                ptrs[size_t(b)] = static_cast<int *>(host_alloc(tmp_m[size_t(b)], meta_bytes,
+                                                                "allocating super-window pinned metadata"));
+            }
+            for (int b = 0; b < 2; ++b) {
+                cache.h_meta_mem[size_t(b)] = std::move(tmp_m[size_t(b)]);
+                cache.h_meta[size_t(b)] = ptrs[size_t(b)];
+            }
+            cache.h_meta_bytes = meta_bytes;
+        }
         for (int b = 0; b < 2; ++b) {
-            h_meta[size_t(b)] = static_cast<int *>(host_alloc(h_meta_mem[size_t(b)], meta_ints * sizeof(int),
-                                                              "allocating super-window pinned metadata"));
+            h_meta[size_t(b)] = cache.h_meta[size_t(b)];
             d_counts[size_t(b)] = static_cast<int *>(dev_alloc(d_counts_mem[size_t(b)], size_t(E) * sizeof(int),
                                                                "allocating super-window counts"));
             d_groups[size_t(b)] = static_cast<int *>(dev_alloc(d_groups_mem[size_t(b)], max_group_ints * sizeof(int),
@@ -374,7 +392,8 @@ struct NemoChonkSuperWork {
         }
 
         if (want_cpu_stage && batch_cap > 0) {
-            const size_t cap_asg = std::min<size_t>(size_t(batch_cap), 4096u);
+            const size_t total_asg = size_t(W) * size_t(K);
+            const size_t cap_asg = std::min<size_t>(total_asg, 16384u);
             const size_t need_out = cap_asg * size_t(L) * sizeof(uint16_t);
             const size_t need_asg = cap_asg * sizeof(int);
             const bool reuse_lat = (W <= chunk && shared_pinned_cpu_x != nullptr);

@@ -1218,13 +1218,16 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         }
         RepeatGuard guard;
         AnswerEnd end{answer_end_id(tokenizer, req)};
+        bool cancelled_mid = false;
         while (model.spec_advance()) {
             const auto & ids = model.spec_tokens(0);  // used before the next advance only
-            if (req.observation) req.observation->tokens(static_cast<uint32_t>(ids.size()));
+            if (req.observation) { uint64_t dr = 0, ac = 0; model.spec_live_stats(0, dr, ac); req.observation->tokens(static_cast<uint32_t>(ids.size()), dr, ac); }
             if (guard.check(ids) || end.reached(tokenizer, ids)) break;
+            if (req.is_cancelled && req.is_cancelled()) { model.spec_stop(); cancelled_mid = true; break; }
         }
         uint64_t st[5] = {};
         finish(tokenizer, req, model.spec_finish(st), result);
+        if (cancelled_mid) { if (req.observation) req.observation->finish("cancelled"); result.finish_reason = "cancelled"; }
         set_timings(result, st);
         return result;
     }
@@ -1972,11 +1975,12 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     send_first();
     while (live && model.spec_advance()) {
         const auto & ids = model.spec_tokens(0);  // used before the next advance only
-        if (req.observation) req.observation->tokens(static_cast<uint32_t>(ids.size()));
+        if (req.observation) { uint64_t dr = 0, ac = 0; model.spec_live_stats(0, dr, ac); req.observation->tokens(static_cast<uint32_t>(ids.size()), dr, ac); }
         if (guard.check(ids)) break;
         const bool ended = end.reached(tokenizer, ids);
         if (!on_tokens(ids)) { if (req.observation) req.observation->finish("cancelled"); aborted = true; break; }
         if (ended) break;
+        if (req.is_cancelled && req.is_cancelled()) { if (req.observation) req.observation->finish("cancelled"); model.spec_stop(); aborted = true; break; }
     }
     uint64_t st[5] = {};
     finish(tokenizer, req, model.spec_finish(st), result);

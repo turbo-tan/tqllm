@@ -339,8 +339,8 @@ inline std::vector<int> host_tier_select_prefill_cpu_experts(
     };
 
     // Double-buffered prefill lots overlap NVMe reads for lot li+1 with PCIe H2D + GEMM for lot li, leaving
-    // only first/last-lot serial exposure (~0.25 * min(nvme, pcie)). Keep async CPU safely under 75% of the
-    // remaining GPU makespan so CPU never delays layer completion even under concurrent DDR traffic.
+    // only first/last-lot serial exposure (~0.25 * min(nvme, pcie)). Keep async CPU under 90% of the
+    // remaining GPU makespan so CPU finishes ahead of GPU/NVMe without delaying layer completion.
     auto gpu_layer_ms = [](double nvme, double pcie, double mmq) {
         return std::max(nvme, pcie + 0.15 * mmq) + 0.25 * std::min(nvme, pcie);
     };
@@ -362,7 +362,7 @@ inline std::vector<int> host_tier_select_prefill_cpu_experts(
         const double next_pcie = std::max(0.0, gpu_pcie_ms - t_exp_pcie);
         const double next_mmq = std::max(0.0, gpu_mmq_ms - 0.015 * double(cnt));
         const double next_gpu = gpu_layer_ms(gpu_nvme_ms, next_pcie, next_mmq);
-        if (next_cpu > next_gpu * 0.75) break;
+        if (next_cpu > next_gpu * 0.90) break;
         const double cur_mk = std::max(cur_cpu_ms, cur_gpu_ms);
         const double next_mk = std::max(next_cpu, next_gpu);
         if (next_mk >= cur_mk - min_gain) break;
