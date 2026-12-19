@@ -708,8 +708,9 @@ void test_adaptive_heat_policy() {
         ds41_host_tier_deficit_weights(84 * GiB, 151 * GiB, 18 * GiB, 2, rw1, tw1);
         const auto d0 = ds41_plan_host_tier(120 * GiB, 125 * GiB, 67 * GiB, 151 * GiB, 2, 2, 2 * GiB, {}, false, rw0, tw0);
         const auto d1 = ds41_plan_host_tier(120 * GiB, 125 * GiB, 84 * GiB, 151 * GiB, 2, 2, 2 * GiB, {}, false, rw1, tw1);
-        check(d0.want_bytes >= 46 * GiB && d1.want_bytes <= 64 * GiB && d0.want_bytes < d1.want_bytes,
-              "deficit weighting stops over-allocating rank 1 past 100% while lifting rank 0 coverage above 93%");
+        check(d0.reserve_bytes == 11 * GiB + 256 * MiB &&
+              d0.want_bytes >= 45 * GiB && d1.want_bytes <= 64 * GiB && d0.want_bytes < d1.want_bytes,
+              "deficit weighting stops over-allocating rank 1 past 100% while keeping >=11.25 GiB memguard-safe reserve");
         check(ds41_host_tier_disjoint_copy_back(46 * GiB, 67 * GiB, 17 * GiB),
               "68.7% HostTier + 25% VRAM (94% combined) uses disjoint copy-back + scan bypass");
         check(!ds41_host_tier_disjoint_copy_back(60 * GiB, 67 * GiB, 17 * GiB),
@@ -729,10 +730,18 @@ void test_adaptive_heat_policy() {
         check(!m_starved.disjoint_cb && m_starved.copy_back && m_starved.true_partial_ram &&
                   m_starved.partial_ram && m_starved.scan_guard && !m_starved.decode_exclusive,
               "18+17/56 GiB (tier 32.1% < 40%) enables copy_back + true_partial_ram + scan_guard");
-        const auto m_disjoint = ds41_host_tier_mode(32 * GiB, 56 * GiB, 17 * GiB);
-        check(m_disjoint.disjoint_cb && m_disjoint.copy_back && !m_disjoint.true_partial_ram &&
-                  m_disjoint.partial_ram && !m_disjoint.scan_guard && !m_disjoint.decode_exclusive,
-              "32+17/56 GiB (tier 57.1% < 85%, combined 87.5% >= 85%) selects disjoint copy-back with scan_guard off");
+        const auto m_disjoint_partial = ds41_host_tier_mode(32 * GiB, 56 * GiB, 17 * GiB);
+        check(m_disjoint_partial.disjoint_cb && m_disjoint_partial.copy_back && !m_disjoint_partial.true_partial_ram &&
+                  m_disjoint_partial.partial_ram && m_disjoint_partial.scan_guard && !m_disjoint_partial.decode_exclusive,
+              "32+17/56 GiB (tier 57.1% < 85%, combined 87.5% in [85%, 98%)) keeps scan_guard ON alongside disjoint copy-back");
+        const auto m_disjoint_96 = ds41_host_tier_mode(55500 * MiB, 78000 * MiB, 13300 * MiB);
+        check(m_disjoint_96.disjoint_cb && m_disjoint_96.copy_back && m_disjoint_96.scan_guard &&
+                  !m_disjoint_96.decode_exclusive,
+              ".11 TQLLM_HOST_TIER=96 (88.2% combined VRAM+HostTier) keeps scan_guard ON to prevent 84 GB/pass cyclic Belady thrash");
+        const auto m_disjoint_full = ds41_host_tier_mode(38 * GiB, 56 * GiB, 17 * GiB);
+        check(m_disjoint_full.disjoint_cb && m_disjoint_full.copy_back && !m_disjoint_full.true_partial_ram &&
+                  m_disjoint_full.partial_ram && !m_disjoint_full.scan_guard && !m_disjoint_full.decode_exclusive,
+              "38+17/56 GiB (tier 67.9% < 85%, combined 98.2% >= 98%) disables scan_guard when disjoint L1+L2 covers rank");
         const auto m_guard = ds41_host_tier_mode(48 * GiB, 56 * GiB, 17 * GiB);
         check(!m_guard.disjoint_cb && !m_guard.copy_back && !m_guard.true_partial_ram &&
                   !m_guard.partial_ram && m_guard.scan_guard && !m_guard.decode_exclusive,
@@ -803,19 +812,43 @@ void test_adaptive_heat_policy() {
         check(run_cut(0) == 20 && run_cut(dspark_b) == 20,
               "elastic split-slot headroom lets prefer_clean_cuts land on clean cut 20 with and without DSpark");
     }
-    // 9f3. Large model (> host_total) raises auto HostTier cap from 60% to 88%, still bounded by avail - reserve:
+    // 9f3. Large model (> host_total) raises auto HostTier cap from 60% to memguard-safe 84% with 9% reserve:
     {
         const auto tp_big_free = ds41_plan_host_tier(120 * GiB, 128 * GiB, 84 * GiB, 168 * GiB, 2, 2, 2 * GiB);
-        check(tp_big_free.want_bytes == 56 * GiB, "large model (> host_total) with ample free RAM uses 88% auto cap (56 GiB/rank)");
+        check(tp_big_free.want_bytes == 53 * GiB + 512 * MiB,
+              "large model (> host_total) with ample free RAM uses 84% auto cap (53.5 GiB/rank)");
         const auto tp_big_tight = ds41_plan_host_tier(96 * GiB, 128 * GiB, 84 * GiB, 168 * GiB, 2, 2, 2 * GiB);
-        check(tp_big_tight.want_bytes == 45 * GiB + 512 * MiB, "large model 88% auto cap still respects host_avail - reserve_bytes");
+        check(tp_big_tight.want_bytes == 42 * GiB,
+              "large model 84% auto cap still respects host_avail - 9% reserve_bytes");
         const auto tp_full_exceeds =
             ds41_plan_host_tier(120 * GiB, 125 * GiB, 56 * GiB, 112 * GiB, 2, 2, 2 * GiB,
                                 {}, false, 0.0, 0.0, 0, true, /*model_exceeds_ram=*/true);
-        check(tp_full_exceeds.want_bytes == 55 * GiB,
-              "full model (> host RAM with dense/Engram even if experts <= RAM) uses 88% auto cap");
-        check(ds41_host_tier_should_discard_pages(false, 55 * GiB, 56 * GiB, 112 * GiB, 125 * GiB, true),
+        check(tp_full_exceeds.want_bytes == 52 * GiB + 512 * MiB,
+              "full model (> host RAM with dense/Engram even if experts <= RAM) uses 84% auto cap");
+        check(ds41_host_tier_should_discard_pages(false, 52 * GiB + 512 * MiB, 56 * GiB, 112 * GiB, 125 * GiB, true),
               "model_exceeds_ram enables discard_pages even when tier covers >= 85% of experts");
+        // .11 (128,668 MiB = 125.65 GiB total RAM, 120.3 GiB post-load avail, 280 GB DS41 UD-IQ2_XXS, 2x 512 MiB Engram):
+        // default auto mode leaves >= 14.5 GiB unpinned RAM (safely above tq-memguard's 10,240 MiB floor) while
+        // pinning >= 103.5 GiB across 2 ranks (~99.5-100% combined VRAM+HostTier residency).
+        const size_t total_11 = 128668ull * MiB;
+        const size_t avail_11 = 123187ull * MiB;  // ~120.30 GiB post-load before Pass-2 attach
+        double w0_11 = 0.0, tw_11 = 0.0, w1_11 = 0.0;
+        ds41_host_tier_deficit_weights(68 * GiB, 135 * GiB, 16 * GiB, 2, w0_11, tw_11);
+        ds41_host_tier_deficit_weights(67 * GiB, 135 * GiB, 15 * GiB, 2, w1_11, tw_11);
+        const auto p0_11 = ds41_plan_host_tier(avail_11, total_11, 68 * GiB, 135 * GiB, 2, 2, 2 * GiB,
+                                               {}, false, w0_11, tw_11, 512 * MiB, true, true);
+        const auto p1_11 = ds41_plan_host_tier(avail_11, total_11, 67 * GiB, 135 * GiB, 2, 2, 2 * GiB,
+                                               {}, false, w1_11, tw_11, 512 * MiB, true, true);
+        std::vector<Ds41HostTierBudget> b_11 = {
+            {p0_11.elastic_chunks, 4, uint64_t(avail_11), p0_11.reserve_bytes, uint64_t(512 * MiB), p0_11.chunk_bytes, p0_11.host_cap_bytes},
+            {p1_11.elastic_chunks, 4, uint64_t(avail_11), p1_11.reserve_bytes, uint64_t(512 * MiB), p1_11.chunk_bytes, p1_11.host_cap_bytes},
+        };
+        const auto sc_11 = ds41_host_tier_startup_caps(b_11);
+        const size_t pinned_11 = size_t(sc_11[0] + sc_11[1]) * (512 * MiB);
+        check(p0_11.reserve_bytes >= 11 * GiB &&
+                  pinned_11 >= 103 * GiB + 512 * MiB && pinned_11 <= 104 * GiB + 512 * MiB &&
+                  avail_11 - pinned_11 >= 15 * GiB,
+              ".11 default auto HostTier pins ~104 GiB while leaving >= 15 GiB post-load headroom above 10 GiB memguard");
     }
     check(ds41_balanced_prefill_window(8318, 4096, 64, 8192) == 4159 &&
           ds41_balanced_prefill_window(8318, 8192, 64, 8192) == 4159 &&
@@ -1181,7 +1214,7 @@ void test_adaptive_heat_policy() {
         const auto p_base = ds41_plan_host_tier(110 * GiB, 128 * GiB, 90 * GiB, 180 * GiB, 2, 2, 1 * GiB);
         const auto p_res = ds41_plan_host_tier(110 * GiB, 128 * GiB, 90 * GiB, 180 * GiB, 2, 2, 1 * GiB,
                                                {}, false, 0.0, 0.0, 4 * GiB);
-        check(p_base.want_bytes == 52 * GiB + 512 * MiB && p_res.want_bytes == 48 * GiB + 512 * MiB,
+        check(p_base.want_bytes == 49 * GiB && p_res.want_bytes == 45 * GiB,
               "extra_host_reserved deducts rank-local Engram/DSpark RAM cleanly from per-rank HostTier share");
         const auto p_zero = ds41_plan_host_tier(110 * GiB, 128 * GiB, 90 * GiB, 180 * GiB, 2, 2, 1 * GiB,
                                                 {}, false, 0.0, 0.0, 60 * GiB);

@@ -251,6 +251,9 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
     // groups 371 -> 330 us, the paired gate / up launch below stays at MT 1: IQ3_XXS 572 -> 611 us with MT 2)
     // groups beyond the grid are walked by its blocks (a device-built map is padded with slot -1 after its groups)
     // row tiles per block: dedup_mt (per format, default 2)
+    if (expert_mt(fmt) == 2 &&
+        k_iq_vec_matvec_dedup(fmt, w, aux, x, y, rows, cols, dmap, groups, current_dev_tiled_experts(), stream))
+        return;
     if (dedup_fast_launch(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, stream)) return;
     const int mt = dedup_mt(fmt, false);
     const dim3 grid(unsigned((rows + 16 * mt - 1) / (16 * mt)), unsigned(std::min(groups, kDedupGridGroups)));
@@ -405,6 +408,9 @@ void k_expert_matvec2(int fmt, const uint8_t * wa, const void * auxa, const uint
 // paired dedup launch with the prefetching variant on or off (both bit-identical, test-expert-dedup)
 static void dedup2_launch(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, const __half * x,
                           __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols, const int * dmap, int groups, bool pf, cudaStream_t stream) {
+    if (expert_mt(fmt) == 2 &&
+        k_iq_vec_matvec_dedup2(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, current_dev_tiled_experts(), stream))
+        return;
     if (!pf && dedup_fast_launch(fmt, wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, stream)) return;
     const int mt = pf ? 1 : dedup_mt(fmt, true);  // the prefetching variant is MT 1 only
     const dim3 grid(unsigned((rows + 16 * mt - 1) / (16 * mt)), unsigned(std::min(groups, kDedupGridGroups)), 2u);

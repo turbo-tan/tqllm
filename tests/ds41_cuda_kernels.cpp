@@ -1129,10 +1129,10 @@ void test_iq_dedup_matvec() {
         tqllm::Mat mat_a{d_wa, rt_type, rows, cols, d_auxa, rt_fmt};
         tqllm::Mat mat_b{d_wb, rt_type, rows, cols, d_auxb, rt_fmt};
 
-        auto run_and_compare = [&](bool tiled) {
+        auto run_and_compare = [&](bool tiled, int mt_mode) {
             TiledGuard tg(tiled);
-            ExpertMtGuard mt_def(u4h_fmt, 1);
-            // Reference: non-dedup u4h_matvec_k writes row a = 0..total_asg-1 directly.
+            ExpertMtGuard mt_def(u4h_fmt, mt_mode);
+            // Reference: non-dedup matvec writes row a = 0..total_asg-1 directly (u4h_matvec_k for mt=1, iq_vec for mt=2).
             rt_fmt->expert_matvec(mat_a, d_x, d_ref_a, rows, d_ids, n_tok, K, false, nullptr);
             rt_fmt->expert_matvec(mat_b, d_x, d_ref_b, rows, d_ids, n_tok, K, false, nullptr);
             // Dedup single & paired write to compact index `idx = gu_map[2 + 8 + c]`.
@@ -1167,11 +1167,23 @@ void test_iq_dedup_matvec() {
             }
         };
 
-        run_and_compare(false);
+        run_and_compare(false, 1);
+        run_and_compare(false, 2);
+        // Mixed-range token activations under mt=2 (|x| <= 1.5 on tokens 0,1,3,4 and |x| ~ 512 > 256 on token 2)
+        // verify warp-shuffled per-token prescaling inside iq2xxs_vec_dedup_k stays bitwise exact.
+        {
+            std::vector<__half> hx_mix = hx;
+            for (int c = 0; c < cols; ++c)
+                hx_mix[2u * size_t(cols) + size_t(c)] = __float2half_rn(((c & 1) ? -1.0f : 1.0f) * (300.0f + float(c % 256)));
+            check(cudaMemcpy(d_x, hx_mix.data(), hx_mix.size() * sizeof(__half), cudaMemcpyHostToDevice));
+            run_and_compare(false, 2);
+            check(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        }
         if (test_tiled) {
             tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(d_wa), n_exp, rows, cols, bpb, nullptr);
             tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(d_wb), n_exp, rows, cols, bpb, nullptr);
-            run_and_compare(true);
+            run_and_compare(true, 1);
+            run_and_compare(true, 2);
         }
 
         check(cudaFree(d_wa)); check(cudaFree(d_wb)); check(cudaFree(d_auxa)); check(cudaFree(d_auxb));

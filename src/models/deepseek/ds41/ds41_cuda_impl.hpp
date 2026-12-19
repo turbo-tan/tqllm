@@ -93,6 +93,9 @@ struct Ds41PrefillWork {
     uint8_t *dq_slab = nullptr;
     uint8_t *batch_slab = nullptr;
     std::vector<Ds41Allocation> owned;
+    Ds41Allocation ckv_f16_alloc;
+    __half *ckv_f16 = nullptr;
+    int ckv_f16_cap_rows = 0;
     Ds41Allocation groups_alloc[2];
     int *d_groups[2]{};
     size_t groups_cap[2]{};
@@ -132,6 +135,26 @@ struct Ds41PrefillWork {
         ds41_check(cudaMalloc(&p, count * sizeof(T)), "allocating layer-major prefill buffer");
         owned.emplace_back(p);
         return static_cast<T *>(p);
+    }
+    __half *try_ensure_ckv_f16(int need_rows, int head_dim) {
+        if (need_rows <= 0 || head_dim <= 0) return nullptr;
+        if (need_rows <= ckv_f16_cap_rows && ckv_f16) return ckv_f16;
+        if (stream) ds41_check(cudaStreamSynchronize(stream), "growing layer-major ckv_f16 cache");
+        const size_t need_bytes = size_t(need_rows) * size_t(head_dim) * sizeof(__half);
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_bytes + kDs41AllocSlack) {
+            (void) cudaGetLastError();
+            return ckv_f16;
+        }
+        void *p = nullptr;
+        if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return ckv_f16;
+        }
+        ckv_f16_alloc.reset(p);
+        ckv_f16 = static_cast<__half *>(p);
+        ckv_f16_cap_rows = need_rows;
+        return ckv_f16;
     }
     void ensure_groups(int buf, size_t need) {
         if (need <= groups_cap[buf]) return;

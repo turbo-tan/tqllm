@@ -61,6 +61,13 @@ bool k_iq_vec_matvec2(int fmt, const uint8_t * wa, const void * auxa,
                       const uint8_t * wb, const void * auxb, const __half * x,
                       __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols,
                       const int * ids, int n, int topk, bool tiled, cudaStream_t stream);
+bool k_iq_vec_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const __half * x,
+                           __nv_bfloat16 * y, int rows, int cols, const int * dmap, int groups,
+                           bool tiled, cudaStream_t stream);
+bool k_iq_vec_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa,
+                            const uint8_t * wb, const void * auxb, const __half * x,
+                            __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols,
+                            const int * dmap, int groups, bool tiled, cudaStream_t stream);
 
 template <int ITEMS>
 __device__ __forceinline__ void u4h_topk16_merge_body(const float * cv, const uint32_t * ci, int ncand, int row,

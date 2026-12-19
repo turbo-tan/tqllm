@@ -911,7 +911,9 @@ int Ds41Cuda::host_tier_layer_max_miss(int local_layer) const {
     if (!host_tier_enabled_in_bank || !host_tier || size_t(local_layer) >= layer_tier_per_chunk.size() ||
         layer_tier_per_chunk[size_t(local_layer)] <= 0)
         return 0;
-    const size_t cls_blocks = size_t(host_tier->attached_chunks()) * size_t(layer_tier_per_chunk[size_t(local_layer)]);
+    const size_t cls_blocks = host_tier->has_layer(local_layer)
+        ? size_t(std::max(0, host_tier->class_active_blocks(local_layer)))
+        : (size_t(host_tier->attached_chunks()) * size_t(layer_tier_per_chunk[size_t(local_layer)]));
     return int(std::max<size_t>(size_t(cfg.n_experts_used), cls_blocks / (host_tier_copy_back ? 2u : 1u)));
 }
 

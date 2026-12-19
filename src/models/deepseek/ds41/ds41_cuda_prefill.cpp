@@ -1347,6 +1347,24 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                                       cudaMemcpyHostToDevice, s()), "uploading layer-major Engram image skip mask");
         }
 
+        Ds41CkvF16Cache ckv_f16_cache{};
+        if (compact_ckv && reference_quant && D == 512) {
+            int need_ckv_rows = 0;
+            for (int l = lo; l < hi; ++l) {
+                if (cfg.kv_src_of[size_t(l)] >= 0 && cfg.compress_ratios[size_t(l)] > 0) {
+                    const int rows = std::min<int>(max_compressed, (wpos + n) / cfg.compress_ratios[size_t(l)]);
+                    need_ckv_rows = std::max(need_ckv_rows, rows);
+                }
+            }
+            if (need_ckv_rows > 0) {
+                const int alloc_rows = std::min<int>(max_compressed, ((need_ckv_rows + 1023) / 1024) * 1024);
+                if (pf.try_ensure_ckv_f16(alloc_rows, D) && pf.ckv_f16_cap_rows >= need_ckv_rows) {
+                    ckv_f16_cache.buf = pf.ckv_f16;
+                    ckv_f16_cache.cap_rows = pf.ckv_f16_cap_rows;
+                }
+            }
+        }
+
         for (int l = lo; l < hi; ++l) {
             gate.check();
             const auto &w = local[l - lo];
@@ -1405,7 +1423,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             }
             // Prefetch upcoming Engram layer while this layer's GPU/CPU attention + MoE run.
             maybe_prefetch_engram(l);
-            run_prefill_attn_sublayer(*this, w, l, local_layer, wpos, n, attn_chunk, pf);
+            run_prefill_attn_sublayer(*this, w, l, local_layer, wpos, n, attn_chunk, pf, nullptr,
+                                      ckv_f16_cache.buf ? &ckv_f16_cache : nullptr);
             }
 
             // FFN sublayer: mHC prepare, router, shared expert, and routed experts.
@@ -1416,7 +1435,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 // Full-window FFN prepare, router, pinned routed-ID D2H overlapped with shared expert GEMMs.
                 const size_t total_asg = size_t(n) * K;
                 const bool layer_borrowed = size_t(local_layer) < borrow.is_borrowed.size() && borrow.is_borrowed[size_t(local_layer)];
-                const bool want_cpu_pf_xh = n <= kDs41PlanPrefillMax && !layer_borrowed &&
+                // Large layer-major windows (n >= 512) run faster and 100% cache-deterministically on GPU MMQ
+                // without copying n*H*2 activations D2H over PCIe on bank_miss_stream; keep CPU-lane co-execution
+                // for short (< 512-token) incremental multi-turn prefills.
+                const bool allow_window_cpu_lane = (n < 512);
+                const bool want_cpu_pf_xh = allow_window_cpu_lane && n <= kDs41PlanPrefillMax && !layer_borrowed &&
                                             cpu_lane_active(local_layer) && !route_trace.on &&
                                             bank && bank->bank_ready(local_layer) && bank->host_tier() != nullptr &&
                                             bank->host_tier()->has_layer(local_layer) &&
@@ -1517,7 +1540,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     moe_common::moe_sum(pf.down_b, pf.weights, cfg.n_expert_shared ? pf.y : nullptr, pf.y, K, H, s(), n);
                 } else {
                     run_prefill_routed_moe_lots(*this, l, local_layer, wpos, n, cached,
-                                                /*allow_cpu_lane=*/(n <= kDs41PlanPrefillMax), pf.pinned_all_ids,
+                                                /*allow_cpu_lane=*/allow_window_cpu_lane, pf.pinned_all_ids,
                                                 pf.xh, pf.down_b, pf.y, pf.weights, pf, borrow, gate, xh_d2h_pending);
                 }
                 hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);

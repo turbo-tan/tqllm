@@ -372,6 +372,389 @@ iq2xxs_vec_k(const uint8_t * __restrict__ wa, const void * __restrict__ auxa,
 #endif
 }
 
+#if !TQLLM_SM70_PATH
+
+__device__ __forceinline__ void iq1s_unpack_h2(uint32_t qs, uint32_t qh, const uint2 * grid64, uint32_t wh2[16]) {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t idx = ((qs >> (8 * l)) & 0xFFu) | (((qh >> (3 * l)) & 7u) << 8);
+        const uint2 g2 = __ldg(grid64 + idx);
+        const uint32_t h0 = ((g2.x & 0x01010101u) * 0x3Cu) | (g2.x & 0x80808080u);
+        const uint32_t h1 = ((g2.y & 0x01010101u) * 0x3Cu) | (g2.y & 0x80808080u);
+        wh2[4 * l + 0] = __byte_perm(h0, 0u, 0x1404u);
+        wh2[4 * l + 1] = __byte_perm(h0, 0u, 0x3424u);
+        wh2[4 * l + 2] = __byte_perm(h1, 0u, 0x1404u);
+        wh2[4 * l + 3] = __byte_perm(h1, 0u, 0x3424u);
+    }
+}
+
+__device__ __forceinline__ float iq1s_dot32_unpacked(const uint32_t wh2[16], uint32_t qs, uint32_t qh, float d,
+                                                     const uint32_t xp[16], float xsum, const uint2 * grid64) {
+    const float dl = d * float(2 * ((qh >> 12) & 7u) + 1);
+    const float delta = (qh & 0x8000u) ? -0.125f : 0.125f;
+    float dot = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        __half2 gacc = __hmul2(iq_u2h2(wh2[4 * l + 0]), iq_u2h2(xp[4 * l + 0]));
+        gacc = __hfma2(iq_u2h2(wh2[4 * l + 1]), iq_u2h2(xp[4 * l + 1]), gacc);
+        gacc = __hfma2(iq_u2h2(wh2[4 * l + 2]), iq_u2h2(xp[4 * l + 2]), gacc);
+        gacc = __hfma2(iq_u2h2(wh2[4 * l + 3]), iq_u2h2(xp[4 * l + 3]), gacc);
+        const float2 a2 = __half22float2(gacc);
+        dot += a2.x + a2.y;
+    }
+    if (!isfinite(dot)) {
+        dot = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t idx = ((qs >> (8 * l)) & 0xFFu) | (((qh >> (3 * l)) & 7u) << 8);
+            const uint2 g2 = __ldg(grid64 + idx);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 xf = __half22float2(iq_u2h2(xp[4 * l + j]));
+                const uint32_t gw = (j < 2) ? g2.x : g2.y;
+                const int sh = (j & 1) * 16;
+                dot = fmaf(float(int8_t((gw >> sh) & 0xFFu)), xf.x, dot);
+                dot = fmaf(float(int8_t((gw >> (sh + 8)) & 0xFFu)), xf.y, dot);
+            }
+        }
+    }
+    return dl * fmaf(delta, xsum, dot);
+}
+
+__device__ __forceinline__ void iq2xxs_unpack_h2(uint2 w01, const uint2 * grid64, uint32_t wh2[16]) {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint2 raw = __ldg(grid64 + ((w01.x >> (8 * l)) & 0xFFu));
+        const uint2 lo = iqh_mag_pairs(raw.x);
+        const uint2 hi = iqh_mag_pairs(raw.y);
+        const uint32_t i7 = (w01.y >> (7 * l)) & 127u;
+        const uint32_t sg = i7 | ((__popc(i7) & 1u) << 7);
+        const uint32_t m0 = (((sg & 0x0Fu) * ((1u << 15) + (1u << 30))) & 0x80008000u);
+        const uint32_t m1 = (((sg & 0x0Fu) * ((1u << 13) + (1u << 28))) & 0x80008000u);
+        const uint32_t m2 = (((sg & 0xF0u) * ((1u << 11) + (1u << 26))) & 0x80008000u);
+        const uint32_t m3 = (((sg & 0xF0u) * ((1u <<  9) + (1u << 24))) & 0x80008000u);
+        wh2[4 * l + 0] = lo.x ^ m0;
+        wh2[4 * l + 1] = lo.y ^ m1;
+        wh2[4 * l + 2] = hi.x ^ m2;
+        wh2[4 * l + 3] = hi.y ^ m3;
+    }
+}
+
+__device__ __forceinline__ float iq2xxs_dot32_unpacked(const uint32_t wh2[16], uint2 w01, float d,
+                                                       const uint32_t xp[16], float scale_back,
+                                                       const __half * xg_block, const uint2 * grid64) {
+    const float db = d * (0.5f + float(w01.y >> 28)) * 0.25f;
+    float dot = 0.0f;
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        __half2 gacc = __hmul2(iq_u2h2(wh2[4 * l + 0]), iq_u2h2(xp[4 * l + 0]));
+        gacc = __hfma2(iq_u2h2(wh2[4 * l + 1]), iq_u2h2(xp[4 * l + 1]), gacc);
+        gacc = __hfma2(iq_u2h2(wh2[4 * l + 2]), iq_u2h2(xp[4 * l + 2]), gacc);
+        gacc = __hfma2(iq_u2h2(wh2[4 * l + 3]), iq_u2h2(xp[4 * l + 3]), gacc);
+        const float2 a2 = __half22float2(gacc);
+        dot += a2.x + a2.y;
+    }
+    dot *= scale_back;
+    if (!isfinite(dot)) {
+        dot = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 raw = __ldg(grid64 + ((w01.x >> (8 * l)) & 0xFFu));
+            const uint32_t i7 = (w01.y >> (7 * l)) & 127u;
+            const uint32_t sg = i7 | ((__popc(i7) & 1u) << 7);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t word = (j < 4) ? raw.x : raw.y;
+                const float mag = float((word >> (8 * (j & 3))) & 0xFFu);
+                const float signed_mag = (sg & (1u << j)) ? -mag : mag;
+                dot = fmaf(signed_mag, __half2float(__ldg(xg_block + 8 * l + j)), dot);
+            }
+        }
+    }
+    return db * dot;
+}
+
+#endif
+
+template <int NW, bool PAIR_FUSED>
+__global__ void __launch_bounds__(NW * 32)
+iq1s_vec_dedup_k(const uint8_t * __restrict__ wa, const void * __restrict__ auxa,
+                 const uint8_t * __restrict__ wb, const void * __restrict__ auxb,
+                 const __half * __restrict__ xh,
+                 __nv_bfloat16 * __restrict__ ya, __nv_bfloat16 * __restrict__ yb,
+                 int rows, int k, const int * __restrict__ dmaps, int ngroups, int tiled) {
+#if TQLLM_SM70_PATH
+    __trap();
+#else
+    if (dmaps[int64_t(blockIdx.y) * kDedupStride] < 0) return;
+    __shared__ float red_a[NW][kDedupCols][16];
+    __shared__ float red_b[PAIR_FUSED ? NW : 1][PAIR_FUSED ? kDedupCols : 1][PAIR_FUSED ? 16 : 1];
+
+    const uint8_t * aux = static_cast<const uint8_t *>(auxa);
+    const uint8_t * aux2 = static_cast<const uint8_t *>(auxb);
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int row0 = int(blockIdx.x) * 16;
+    const int nb = k >> 5;
+    const int nq = nb >> 2;
+    const int nsb = k >> 8;
+    const uint2 * grid64 = reinterpret_cast<const uint2 *>(kIq1sGridVec);
+
+    for (int gi = int(blockIdx.y); gi < ngroups; gi += int(gridDim.y)) {
+        const int * dmap = dmaps + int64_t(gi) * kDedupStride;
+        const int e = dmap[0];
+        if (e < 0) return;
+        if (gi != int(blockIdx.y)) __syncthreads();
+        const int nc = min(dmap[1], kDedupCols);
+        if (nc <= 0) continue;
+
+        const __half * my_xg = (g < nc) ? (xh + int64_t(dmap[2 + g]) * k) : nullptr;
+        float acc_a[kDedupCols][2] = {};
+        float acc_b[PAIR_FUSED ? kDedupCols : 1][2] = {};
+
+        const int ra = e * rows + min(row0 + g, rows - 1);
+        const int rb = e * rows + min(row0 + g + 8, rows - 1);
+
+        for (int q = warp; q < nq; q += NW) {
+            const int s = (q << 2) + t;
+            uint4 my_x[4] = {};
+            float my_xsum = 0.0f;
+            if (g < nc) {
+                const uint4 * xp4 = reinterpret_cast<const uint4 *>(my_xg + int64_t(s) * 32);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) my_x[i] = __ldg(xp4 + i);
+                my_xsum = iq_sum32_h(my_x);
+            }
+            const uint32_t * my_xp = reinterpret_cast<const uint32_t *>(my_x);
+            const int sb = s >> 3;
+            const int ib = s & 7;
+
+            const uint32_t qsa = __ldg(reinterpret_cast<const uint32_t *>(wa + iq_block_off(ra, s, nb, 4, tiled)));
+            const uint32_t qsb = __ldg(reinterpret_cast<const uint32_t *>(wa + iq_block_off(rb, s, nb, 4, tiled)));
+            const uint8_t * rca = aux + (int64_t(ra) * nsb + sb) * 20;
+            const uint8_t * rcb = aux + (int64_t(rb) * nsb + sb) * 20;
+            const float da = __half2float(__ldg(reinterpret_cast<const __half *>(rca)));
+            const float db = __half2float(__ldg(reinterpret_cast<const __half *>(rcb)));
+            const uint32_t qha = __ldg(reinterpret_cast<const uint16_t *>(rca + 2) + ib);
+            const uint32_t qhb = __ldg(reinterpret_cast<const uint16_t *>(rcb + 2) + ib);
+            uint32_t wa_h2[16], wb_h2[16];
+            iq1s_unpack_h2(qsa, qha, grid64, wa_h2);
+            iq1s_unpack_h2(qsb, qhb, grid64, wb_h2);
+
+            uint32_t qsa2 = 0, qsb2 = 0, qha2 = 0, qhb2 = 0;
+            float da2 = 0.0f, db2 = 0.0f;
+            uint32_t wa2_h2[PAIR_FUSED ? 16 : 1], wb2_h2[PAIR_FUSED ? 16 : 1];
+            if constexpr (PAIR_FUSED) {
+                qsa2 = __ldg(reinterpret_cast<const uint32_t *>(wb + iq_block_off(ra, s, nb, 4, tiled)));
+                qsb2 = __ldg(reinterpret_cast<const uint32_t *>(wb + iq_block_off(rb, s, nb, 4, tiled)));
+                const uint8_t * rca2 = aux2 + (int64_t(ra) * nsb + sb) * 20;
+                const uint8_t * rcb2 = aux2 + (int64_t(rb) * nsb + sb) * 20;
+                da2 = __half2float(__ldg(reinterpret_cast<const __half *>(rca2)));
+                db2 = __half2float(__ldg(reinterpret_cast<const __half *>(rcb2)));
+                qha2 = __ldg(reinterpret_cast<const uint16_t *>(rca2 + 2) + ib);
+                qhb2 = __ldg(reinterpret_cast<const uint16_t *>(rcb2 + 2) + ib);
+                iq1s_unpack_h2(qsa2, qha2, grid64, wa2_h2);
+                iq1s_unpack_h2(qsb2, qhb2, grid64, wb2_h2);
+            }
+
+            for (int c = 0; c < nc; ++c) {
+                const int src_lane = (c << 2) | t;
+                uint32_t xp[16];
+#pragma unroll
+                for (int i = 0; i < 16; ++i) xp[i] = __shfl_sync(0xffffffffu, my_xp[i], src_lane);
+                const float xsum = __shfl_sync(0xffffffffu, my_xsum, src_lane);
+                acc_a[c][0] += iq1s_dot32_unpacked(wa_h2, qsa, qha, da, xp, xsum, grid64);
+                acc_a[c][1] += iq1s_dot32_unpacked(wb_h2, qsb, qhb, db, xp, xsum, grid64);
+                if constexpr (PAIR_FUSED) {
+                    acc_b[c][0] += iq1s_dot32_unpacked(wa2_h2, qsa2, qha2, da2, xp, xsum, grid64);
+                    acc_b[c][1] += iq1s_dot32_unpacked(wb2_h2, qsb2, qhb2, db2, xp, xsum, grid64);
+                }
+            }
+        }
+
+        for (int c = 0; c < nc; ++c) {
+            float v0 = acc_a[c][0], v1 = acc_a[c][1];
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 2); v0 += __shfl_xor_sync(0xffffffffu, v0, 1);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, 2); v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
+            if (t == 0) { red_a[warp][c][g] = v0; red_a[warp][c][g + 8] = v1; }
+            if constexpr (PAIR_FUSED) {
+                float u0 = acc_b[c][0], u1 = acc_b[c][1];
+                u0 += __shfl_xor_sync(0xffffffffu, u0, 2); u0 += __shfl_xor_sync(0xffffffffu, u0, 1);
+                u1 += __shfl_xor_sync(0xffffffffu, u1, 2); u1 += __shfl_xor_sync(0xffffffffu, u1, 1);
+                if (t == 0) { red_b[warp][c][g] = u0; red_b[warp][c][g + 8] = u1; }
+            }
+        }
+        __syncthreads();
+        if (tid < nc * 16) {
+            const int c = tid >> 4;
+            const int rr = tid & 15;
+            const int r = row0 + rr;
+            if (r < rows) {
+                const int64_t out_row = dmap[2 + kDedupCols + c];
+                float va = 0.0f;
+#pragma unroll
+                for (int w2 = 0; w2 < NW; ++w2) va += red_a[w2][c][rr];
+                ya[out_row * rows + r] = __float2bfloat16_rn(va);
+                if constexpr (PAIR_FUSED) {
+                    float vb = 0.0f;
+#pragma unroll
+                    for (int w2 = 0; w2 < NW; ++w2) vb += red_b[w2][c][rr];
+                    yb[out_row * rows + r] = __float2bfloat16_rn(vb);
+                }
+            }
+        }
+    }
+#endif
+}
+
+template <int NW, bool PAIR_FUSED>
+__global__ void __launch_bounds__(NW * 32)
+iq2xxs_vec_dedup_k(const uint8_t * __restrict__ wa, const void * __restrict__ auxa,
+                   const uint8_t * __restrict__ wb, const void * __restrict__ auxb,
+                   const __half * __restrict__ xh,
+                   __nv_bfloat16 * __restrict__ ya, __nv_bfloat16 * __restrict__ yb,
+                   int rows, int k, const int * __restrict__ dmaps, int ngroups, int tiled) {
+#if TQLLM_SM70_PATH
+    __trap();
+#else
+    if (dmaps[int64_t(blockIdx.y) * kDedupStride] < 0) return;
+    __shared__ float red_a[NW][kDedupCols][16];
+    __shared__ float red_b[PAIR_FUSED ? NW : 1][PAIR_FUSED ? kDedupCols : 1][PAIR_FUSED ? 16 : 1];
+
+    const uint8_t * aux = static_cast<const uint8_t *>(auxa);
+    const uint8_t * aux2 = static_cast<const uint8_t *>(auxb);
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int row0 = int(blockIdx.x) * 16;
+    const int nb = k >> 5;
+    const int nq = nb >> 2;
+    const int nsb = k >> 8;
+    const uint2 * grid64 = reinterpret_cast<const uint2 *>(kIq2xxsGridVec);
+    const __half2 sc64 = __floats2half2_rn(0.015625f, 0.015625f);
+
+    for (int gi = int(blockIdx.y); gi < ngroups; gi += int(gridDim.y)) {
+        const int * dmap = dmaps + int64_t(gi) * kDedupStride;
+        const int e = dmap[0];
+        if (e < 0) return;
+        if (gi != int(blockIdx.y)) __syncthreads();
+        const int nc = min(dmap[1], kDedupCols);
+        if (nc <= 0) continue;
+
+        const __half * my_xg = (g < nc) ? (xh + int64_t(dmap[2 + g]) * k) : nullptr;
+        float acc_a[kDedupCols][2] = {};
+        float acc_b[PAIR_FUSED ? kDedupCols : 1][2] = {};
+
+        const int ra = e * rows + min(row0 + g, rows - 1);
+        const int rb = e * rows + min(row0 + g + 8, rows - 1);
+
+        for (int q = warp; q < nq; q += NW) {
+            const int s = (q << 2) + t;
+            uint4 my_x[4] = {};
+            float my_scale_back = 1.0f;
+            if (g < nc) {
+                const uint4 * xp4 = reinterpret_cast<const uint4 *>(my_xg + int64_t(s) * 32);
+                __half2 vmax2 = __floats2half2_rn(0.0f, 0.0f);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    my_x[i] = __ldg(xp4 + i);
+                    vmax2 = __hmax2(vmax2, __habs2(iq_u2h2(my_x[i].x)));
+                    vmax2 = __hmax2(vmax2, __habs2(iq_u2h2(my_x[i].y)));
+                    vmax2 = __hmax2(vmax2, __habs2(iq_u2h2(my_x[i].z)));
+                    vmax2 = __hmax2(vmax2, __habs2(iq_u2h2(my_x[i].w)));
+                }
+                const float2 vm = __half22float2(vmax2);
+                const bool need_scale = fmaxf(vm.x, vm.y) > 256.0f;
+                my_scale_back = need_scale ? 64.0f : 1.0f;
+                if (need_scale) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        my_x[i].x = iq_h2u2(__hmul2(iq_u2h2(my_x[i].x), sc64));
+                        my_x[i].y = iq_h2u2(__hmul2(iq_u2h2(my_x[i].y), sc64));
+                        my_x[i].z = iq_h2u2(__hmul2(iq_u2h2(my_x[i].z), sc64));
+                        my_x[i].w = iq_h2u2(__hmul2(iq_u2h2(my_x[i].w), sc64));
+                    }
+                }
+            }
+            const uint32_t * my_xp = reinterpret_cast<const uint32_t *>(my_x);
+            const int sb = s >> 3;
+
+            const uint2 w01a = __ldg(reinterpret_cast<const uint2 *>(wa + iq_block_off(ra, s, nb, 8, tiled)));
+            const uint2 w01b = __ldg(reinterpret_cast<const uint2 *>(wa + iq_block_off(rb, s, nb, 8, tiled)));
+            const float da = __half2float(__ldg(reinterpret_cast<const __half *>(aux + (int64_t(ra) * nsb + sb) * 4)));
+            const float db = __half2float(__ldg(reinterpret_cast<const __half *>(aux + (int64_t(rb) * nsb + sb) * 4)));
+            uint32_t wa_h2[16], wb_h2[16];
+            iq2xxs_unpack_h2(w01a, grid64, wa_h2);
+            iq2xxs_unpack_h2(w01b, grid64, wb_h2);
+
+            uint2 w01a2{}, w01b2{};
+            float da2 = 0.0f, db2 = 0.0f;
+            uint32_t wa2_h2[PAIR_FUSED ? 16 : 1], wb2_h2[PAIR_FUSED ? 16 : 1];
+            if constexpr (PAIR_FUSED) {
+                w01a2 = __ldg(reinterpret_cast<const uint2 *>(wb + iq_block_off(ra, s, nb, 8, tiled)));
+                w01b2 = __ldg(reinterpret_cast<const uint2 *>(wb + iq_block_off(rb, s, nb, 8, tiled)));
+                da2 = __half2float(__ldg(reinterpret_cast<const __half *>(aux2 + (int64_t(ra) * nsb + sb) * 4)));
+                db2 = __half2float(__ldg(reinterpret_cast<const __half *>(aux2 + (int64_t(rb) * nsb + sb) * 4)));
+                iq2xxs_unpack_h2(w01a2, grid64, wa2_h2);
+                iq2xxs_unpack_h2(w01b2, grid64, wb2_h2);
+            }
+
+            for (int c = 0; c < nc; ++c) {
+                const int src_lane = (c << 2) | t;
+                uint32_t xp[16];
+#pragma unroll
+                for (int i = 0; i < 16; ++i) xp[i] = __shfl_sync(0xffffffffu, my_xp[i], src_lane);
+                const float sb_c = __shfl_sync(0xffffffffu, my_scale_back, src_lane);
+                const __half * xg_blk_c = xh + int64_t(dmap[2 + c]) * k + int64_t(s) * 32;
+                acc_a[c][0] += iq2xxs_dot32_unpacked(wa_h2, w01a, da, xp, sb_c, xg_blk_c, grid64);
+                acc_a[c][1] += iq2xxs_dot32_unpacked(wb_h2, w01b, db, xp, sb_c, xg_blk_c, grid64);
+                if constexpr (PAIR_FUSED) {
+                    acc_b[c][0] += iq2xxs_dot32_unpacked(wa2_h2, w01a2, da2, xp, sb_c, xg_blk_c, grid64);
+                    acc_b[c][1] += iq2xxs_dot32_unpacked(wb2_h2, w01b2, db2, xp, sb_c, xg_blk_c, grid64);
+                }
+            }
+        }
+
+        for (int c = 0; c < nc; ++c) {
+            float v0 = acc_a[c][0], v1 = acc_a[c][1];
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 2); v0 += __shfl_xor_sync(0xffffffffu, v0, 1);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, 2); v1 += __shfl_xor_sync(0xffffffffu, v1, 1);
+            if (t == 0) { red_a[warp][c][g] = v0; red_a[warp][c][g + 8] = v1; }
+            if constexpr (PAIR_FUSED) {
+                float u0 = acc_b[c][0], u1 = acc_b[c][1];
+                u0 += __shfl_xor_sync(0xffffffffu, u0, 2); u0 += __shfl_xor_sync(0xffffffffu, u0, 1);
+                u1 += __shfl_xor_sync(0xffffffffu, u1, 2); u1 += __shfl_xor_sync(0xffffffffu, u1, 1);
+                if (t == 0) { red_b[warp][c][g] = u0; red_b[warp][c][g + 8] = u1; }
+            }
+        }
+        __syncthreads();
+        if (tid < nc * 16) {
+            const int c = tid >> 4;
+            const int rr = tid & 15;
+            const int r = row0 + rr;
+            if (r < rows) {
+                const int64_t out_row = dmap[2 + kDedupCols + c];
+                float va = 0.0f;
+#pragma unroll
+                for (int w2 = 0; w2 < NW; ++w2) va += red_a[w2][c][rr];
+                ya[out_row * rows + r] = __float2bfloat16_rn(va);
+                if constexpr (PAIR_FUSED) {
+                    float vb = 0.0f;
+#pragma unroll
+                    for (int w2 = 0; w2 < NW; ++w2) vb += red_b[w2][c][rr];
+                    yb[out_row * rows + r] = __float2bfloat16_rn(vb);
+                }
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 bool k_iq_vec_matvec(int fmt, const uint8_t * w, const void * aux, const __half * x,
@@ -416,6 +799,43 @@ bool k_iq_vec_matvec2(int fmt, const uint8_t * wa, const void * auxa,
     } else {
         iq2xxs_vec_k<8, 1, true><<<grid, 256, 0, stream>>>(
             wa, auxa, wb, auxb, x, ya, yb, rows, cols, ids, topk, false, use_tiled);
+    }
+    return true;
+}
+
+bool k_iq_vec_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const __half * x,
+                           __nv_bfloat16 * y, int rows, int cols, const int * dmap, int groups,
+                           bool tiled, cudaStream_t stream) {
+    if ((fmt != 11 && fmt != 8) || groups <= 0 || groups > 65535 ||
+        cols < 1024 || (cols % 256) != 0 || !tqllm::has_mma_m16n8())
+        return false;
+    const int use_tiled = (tiled && (rows % 16) == 0) ? 1 : 0;
+    const dim3 grid(unsigned((rows + 15) / 16), unsigned(std::min(groups, kDedupGridGroups)));
+    if (fmt == 11) {
+        iq1s_vec_dedup_k<8, false><<<grid, 256, 0, stream>>>(
+            w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, use_tiled);
+        return true;
+    }
+    iq2xxs_vec_dedup_k<8, false><<<grid, 256, 0, stream>>>(
+        w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, use_tiled);
+    return true;
+}
+
+bool k_iq_vec_matvec_dedup2(int fmt, const uint8_t * wa, const void * auxa,
+                            const uint8_t * wb, const void * auxb, const __half * x,
+                            __nv_bfloat16 * ya, __nv_bfloat16 * yb, int rows, int cols,
+                            const int * dmap, int groups, bool tiled, cudaStream_t stream) {
+    if ((fmt != 11 && fmt != 8) || groups <= 0 || groups > 65535 ||
+        cols < 1024 || (cols % 256) != 0 || !tqllm::has_mma_m16n8())
+        return false;
+    const int use_tiled = (tiled && (rows % 16) == 0) ? 1 : 0;
+    const dim3 grid(unsigned((rows + 15) / 16), unsigned(std::min(groups, kDedupGridGroups)));
+    if (fmt == 11) {
+        iq1s_vec_dedup_k<8, true><<<grid, 256, 0, stream>>>(
+            wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, use_tiled);
+    } else {
+        iq2xxs_vec_dedup_k<8, true><<<grid, 256, 0, stream>>>(
+            wa, auxa, wb, auxb, x, ya, yb, rows, cols, dmap, groups, use_tiled);
     }
     return true;
 }

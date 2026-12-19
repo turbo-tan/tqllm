@@ -359,6 +359,19 @@ inline bool ds41_host_tier_disjoint_copy_back(size_t tier_bytes, size_t rank_exp
     return host_tier_disjoint_copy_back(tier_bytes, rank_experts_bytes, vram_bank_bytes);
 }
 
+// Whether disjoint VRAM + HostTier combined cover virtually all (>= 98%) of this rank's routed experts,
+// leaving no cyclic-eviction cliff on full 384-expert prefill scans even with scan_guard disabled.
+inline bool ds41_host_tier_disjoint_covers_rank(size_t tier_bytes, size_t rank_experts_bytes,
+                                                size_t vram_bank_bytes) {
+    if (!tier_bytes || !rank_experts_bytes) return true;
+    const size_t covered = vram_bank_bytes >= rank_experts_bytes - tier_bytes
+                               ? rank_experts_bytes
+                               : (tier_bytes + vram_bank_bytes);
+    // Overflow-safe ceil(98%): rank - floor(rank / 50), so 88-97% stays scan-guarded while >= 98% clears.
+    const size_t thresh98 = rank_experts_bytes - (rank_experts_bytes / 50u);
+    return covered >= thresh98;
+}
+
 // Effective HostTier residency and scan-guard policy for one rank, composed in one place so callers and tests
 // never diverge on the disjoint copy-back vs inclusive scan-guard boundary.
 struct Ds41HostTierMode {
@@ -378,11 +391,14 @@ inline Ds41HostTierMode ds41_host_tier_mode(size_t attached_bytes, size_t rank_e
     m.true_partial_ram = ds41_host_tier_partial_ram(attached_bytes, rank_experts_bytes,
                                                     m.copy_back ? vram_bank_bytes : 0u);
     m.partial_ram = m.disjoint_cb || m.true_partial_ram;
-    // When VRAM + HostTier combined cover the rank via disjoint copy-back (`disjoint_cb && !true_partial_ram`),
-    // keep frequency admission and scan_bypass OFF so cold prefill experts populate HostTier on pass 1 (~0 disk reads later).
-    // Otherwise enable scan_guard whenever HostTier alone covers < 95% (preventing VRAM duplicates and scans from
-    // collapsing unique L1+L2 coverage while non-partial ranks keep decode residency inclusive with zero D2H demotes).
-    m.scan_guard = m.true_partial_ram || (!m.disjoint_cb && ds41_host_tier_needs_scan_guard(attached_bytes, rank_experts_bytes));
+    // Only disable scan_guard under disjoint copy-back when VRAM + HostTier combined cover >= 98% of the rank
+    // (where full 384-expert prefill scans cannot trigger Belady cyclic LRU eviction). At 85-97% combined
+    // coverage (e.g. TQLLM_HOST_TIER=96 at 88.2%), keep scan_guard ON alongside disjoint copy-back so cold
+    // prefill tail misses stream via read_into() without evicting warm HostTier residents.
+    const bool disjoint_full =
+        m.disjoint_cb && ds41_host_tier_disjoint_covers_rank(attached_bytes, rank_experts_bytes, vram_bank_bytes);
+    m.scan_guard = m.true_partial_ram ||
+                   (!disjoint_full && ds41_host_tier_needs_scan_guard(attached_bytes, rank_experts_bytes));
     m.decode_exclusive = m.true_partial_ram && !m.copy_back;
     return m;
 }

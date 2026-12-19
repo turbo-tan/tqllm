@@ -1077,8 +1077,10 @@ public:
         if (jobs.empty()) {
             guard.armed = false;
             c.index.unpin_all();
+            c.index.mark_layer_seen(layer);
             return false;
         }
+        c.index.mark_layer_seen(layer);
         start_pool_locked();
         ReadPool & p = *pool_;
         const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;

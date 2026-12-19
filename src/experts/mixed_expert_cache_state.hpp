@@ -626,7 +626,7 @@ struct MixedExpertCache::State {
             for (int j = 0; j < bank.cap; ++j) {
                 const int id = bank.ids[j];
                 if (id < 0) continue;
-                char * home = tier->demote(layer, id, tier_fence);
+                char * home = tier->demote(layer, id, tier_fence, demote_freq_hint(layer, id));
                 if (!home) continue;
                 demoted.push_back(id);
                 for (int p = 0; p < 3; ++p) {

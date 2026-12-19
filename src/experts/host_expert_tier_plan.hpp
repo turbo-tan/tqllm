@@ -103,8 +103,12 @@ inline int host_tier_attach_chunks(int attached_now, int max_chunks, int min_via
 
 // Shared elastic pinned host expert-tier sizing policy (DeepSeek-V4.1, NemoChonk):
 // - Disabled when TQLLM_HOST_TIER=off or in auto mode under WSL2.
-// - Reserves clamp(host_total / 20, min_reserve, max_reserve), capping host-wide pinned RAM in auto mode
-//   at <= 60 % (or <= 88 % with direct I/O / 75 % without when model tensors or routed experts exceed host_total).
+// - Reserves clamp(host_total / 20, min_reserve, max_reserve) on in-RAM models, or clamp(9% of host_total,
+//   min_reserve, max_reserve * 3) on oversized models (> host_total) with direct I/O when
+//   oversized_memguard_reserve is true so post-load + lazy runtime allocations keep >= 14 GiB MemAvailable
+//   safely above OS / memguard floors.
+// - Caps host-wide pinned RAM in auto mode at <= 60 % (or <= oversized_dio_cap_pct % with direct I/O / 75 %
+//   without when model tensors or routed experts exceed host_total).
 // - Splits usable RAM proportionally to each rank's expert bytes/weight on single-node multi-GPU.
 inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
                                    size_t rank_experts_bytes, size_t model_experts_bytes,
@@ -115,16 +119,26 @@ inline HostTierPlan plan_host_tier(size_t host_avail, size_t host_total,
                                    double rank_tier_weight = 0.0, double total_tier_weight = 0.0,
                                    size_t extra_host_reserved = 0,
                                    bool direct_io_supported = true,
-                                   bool model_exceeds_ram = false) {
+                                   bool model_exceeds_ram = false,
+                                   size_t oversized_dio_cap_pct = 84u,
+                                   bool oversized_memguard_reserve = true) {
     HostTierPlan plan{};
     plan.chunk_bytes = chunk_bytes;
     if (!chunk_bytes || env.mode == HostTierEnv::Off || (env.mode == HostTierEnv::Auto && wsl)) return plan;
-    plan.reserve_bytes = host_total ? std::clamp(host_total / 20, min_reserve, max_reserve) : max_reserve;
+    const bool oversized = host_total > 0 && (model_exceeds_ram || model_experts_bytes > host_total);
+    if (oversized && direct_io_supported && oversized_memguard_reserve) {
+        const size_t pct9 = (host_total / 100u) * 9u + ((host_total % 100u) * 9u) / 100u;
+        const size_t hi_res = max_reserve <= std::numeric_limits<size_t>::max() / 3u
+                                  ? max_reserve * 3u
+                                  : std::numeric_limits<size_t>::max();
+        plan.reserve_bytes = std::clamp(pct9, min_reserve, std::max(min_reserve, hi_res));
+    } else {
+        plan.reserve_bytes = host_total ? std::clamp(host_total / 20, min_reserve, max_reserve) : max_reserve;
+    }
     if (!rank_experts_bytes || host_avail <= plan.reserve_bytes) return plan;
     size_t usable = host_avail - plan.reserve_bytes;
     if (env.mode == HostTierEnv::Auto && host_total > 0) {
-        const size_t cap_pct =
-            (model_exceeds_ram || model_experts_bytes > host_total) ? (direct_io_supported ? 88u : 75u) : 60u;
+        const size_t cap_pct = oversized ? (direct_io_supported ? oversized_dio_cap_pct : 75u) : 60u;
         const size_t cap_bytes = (host_total / 100u) * cap_pct + ((host_total % 100u) * cap_pct) / 100u;
         plan.host_cap_bytes = cap_bytes;
         usable = std::min(usable, cap_bytes);

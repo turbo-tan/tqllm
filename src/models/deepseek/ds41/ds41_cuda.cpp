@@ -25,11 +25,6 @@ using Clock = std::chrono::steady_clock;
 uint64_t elapsed_us(Clock::time_point start, Clock::time_point end) {
     return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
 }
-bool ds41_uses_iq_vec(const Mat &m) {
-    if (!m.fmt || !tqllm::has_mma_m16n8() || m.cols < 1024 || (m.cols % 256) != 0) return false;
-    const int k = m.fmt->expert_kernel_id();
-    return (k == 8 || k == 11) && tqllm_cuda::get_expert_mt(k) == 2;
-}
 
 }  // namespace
 
@@ -853,7 +848,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
     const int bank_cap = bank->slots(local_layer);
     if (n > 1 && !is_prefill_chunk) {
         const int tier_cap = host_tier_layer_max_miss(local_layer);
-        if (tier_cap > 0 && tier_cap < bank_cap) return false;
+        if (tier_cap > 0 && tier_cap < std::min(bank_cap, total_asg)) return false;
     }
 
     auto & sc = cpu_lane_scratch;
@@ -969,8 +964,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                 any_gp |= (gpu_missed[i] != 0);
             }
             has_gpu_prom = any_gp;
-            can_dedup = !ds41_uses_iq_vec(g) && !ds41_uses_iq_vec(u) && !ds41_uses_iq_vec(d) &&
-                        g.fmt && u.fmt && d.fmt &&
+            can_dedup = g.fmt && u.fmt && d.fmt &&
                         g.fmt->has_expert_dedup() && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup();
             if (can_dedup) {
                 const size_t slice_stride = 2u * size_t(kDs41VerifyMax) * size_t(K) * size_t(kDs41VerifyDedupStride);
@@ -1104,6 +1098,10 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
             }
             const auto tb = bank->stage_transient_scratch(local_layer, we, wp, grp);
             bank->wait_transient_scratch(grp);
+            const bool scr_dedup = tb.gate.fmt && tb.up.fmt && tb.down.fmt &&
+                                   tb.gate.fmt->has_expert_dedup() &&
+                                   tb.up.fmt->has_expert_dedup() &&
+                                   tb.down.fmt->has_expert_dedup();
             if (single_asg_each && cw <= K) {
                 const size_t off = alloc_scr_ids(size_t(2 * cw));
                 int *h_sl = pinned_scr_ids + off;
@@ -1116,6 +1114,53 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
                                           cudaMemcpyHostToDevice, s()), "uploading transient scratch slot IDs");
                 project_experts(tb.gate, tb.up, tb.down, xh, dev_scr_ids + off, 1, cw, limit, decode_tmp_b);
                 ds41_scatter_rows_bf16(decode_tmp_b, dev_scr_ids + off + cw, down_b, cw, H, s());
+            } else if (scr_dedup) {
+                // Build deduplicated group maps across all tokens in the wave so each scratch expert is read once
+                // and down writes directly into down_b[a] with zero gather/scatter kernel launches.
+                int grp_cnt = 0;
+                int wave_asgs = 0;
+                for (int j = 0; j < cw; ++j) {
+                    const int m = int(asgs_of_u[scr_u[wi + size_t(j)]].size());
+                    grp_cnt += (m + kDs41VerifyDedupCols - 1) / kDs41VerifyDedupCols;
+                    wave_asgs += m;
+                }
+                if (grp_cnt > 0 && wave_asgs > 0) {
+                    const size_t map_ints = size_t(grp_cnt) * size_t(kDs41VerifyDedupStride);
+                    const size_t off = alloc_scr_ids(2u * map_ints);
+                    int *h_gu = pinned_scr_ids + off;
+                    int *h_dn = h_gu + map_ints;
+                    std::fill_n(h_gu, 2u * map_ints, 0);
+                    int gi = 0, compact = 0;
+                    for (int j = 0; j < cw; ++j) {
+                        const int slot = tb.slot_base + j;
+                        const auto &asgs = asgs_of_u[scr_u[wi + size_t(j)]];
+                        for (size_t ao = 0; ao < asgs.size(); ao += size_t(kDs41VerifyDedupCols)) {
+                            const int cnt = int(std::min<size_t>(size_t(kDs41VerifyDedupCols), asgs.size() - ao));
+                            int *gu = h_gu + size_t(gi) * size_t(kDs41VerifyDedupStride);
+                            int *dn = h_dn + size_t(gi) * size_t(kDs41VerifyDedupStride);
+                            gu[0] = slot;
+                            gu[1] = cnt;
+                            dn[0] = slot;
+                            dn[1] = cnt;
+                            for (int c = 0; c < cnt; ++c) {
+                                const int a = asgs[ao + size_t(c)];
+                                const int idx = compact++;
+                                gu[2 + c] = a / K;
+                                gu[2 + kDs41VerifyDedupCols + c] = idx;
+                                dn[2 + c] = idx;
+                                dn[2 + kDs41VerifyDedupCols + c] = a;
+                            }
+                            ++gi;
+                        }
+                    }
+                    ds41_check(cudaMemcpyAsync(dev_scr_ids + off, h_gu, 2u * map_ints * sizeof(int),
+                                              cudaMemcpyHostToDevice, s()),
+                               "uploading transient scratch dedup maps");
+                    const int *d_gu = dev_scr_ids + off;
+                    const int *d_dn = d_gu + map_ints;
+                    run_verify_dedup_phase(tb.gate, tb.up, tb.down, xh, d_gu, d_dn,
+                                           0, grp_cnt, 0, wave_asgs, limit, down_b);
+                }
             } else {
                 // Compact the wave's distinct tokens into [mt][cw] so X3 dedup reads each scratch expert once.
                 std::vector<int> toks;
@@ -1423,8 +1468,7 @@ void Ds41Cuda::run_verify_moe_routed(const Ds41Layer &w, int layer, int pos, int
             ? prepare_traced_experts(layer, pos, req_ids, false, n, defer_heat)
             : bank->prepare_verify(local_layer, req_ids, n, defer_heat);
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
-        const bool can_dedup = !ds41_uses_iq_vec(g) && !ds41_uses_iq_vec(u) && !ds41_uses_iq_vec(d) &&
-                               g.fmt && u.fmt && d.fmt &&
+        const bool can_dedup = g.fmt && u.fmt && d.fmt &&
                                g.fmt->has_expert_dedup() && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup();
         if (can_dedup) {
             const auto dp = ds41_build_verify_dedup_maps(slots, bank->last_missed(), n, K);
