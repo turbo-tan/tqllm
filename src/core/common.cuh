@@ -275,6 +275,7 @@ __host__ __device__ inline int tq_split_point(int qpos) {
 // function: a kernel that also serves 1-column decode gets a second instance for this.
 inline void prefer_l1(const void * kern, int threads, size_t dyn_smem = 0) {
     int dev = 0;
+    // Per-device memoization caps at 64 GPUs; skipping dev >= 64 is safe because prefer_l1 is an advisory hint only.
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void)cudaGetLastError();
         return;

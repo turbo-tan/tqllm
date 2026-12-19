@@ -254,35 +254,27 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
             const bool adaptive_tau = !spec_draft_explicit;
             const bool nvme_spill = cluster_nvme_spill;
             float prob = 1.0f;
-            const uint32_t d0 = pick_draft(position + 1u, {}, adaptive_tau && (nvme_spill || count > 1), prob);
+            const bool want_p0 = (adaptive_tau && (nvme_spill || count > 1)) || prof_mtp;
+            const uint32_t d0 = pick_draft(position + 1u, {}, want_p0, prob);
             float cum_prob = prob;
-            const float keep_tau = nemochonk_mtp_draft_tau(0, true);
-            if (!adaptive_tau || !nvme_spill || cum_prob >= keep_tau) {
+            if (nemochonk_mtp_should_continue(0, cum_prob, prob, adaptive_tau, nvme_spill)) {
                 drafted.push_back(d0);
                 mtp.last_draft_probs.push_back(cum_prob);
                 // Steps d = 1 .. count - 1: autoregressive MTP rollout (speculative KV positions overwritten next step).
                 // Under NVMe spill, gate on depth-escalating cumulative joint probability BEFORE rolling out or pushing `dk`
-                // so low-confidence trailing drafts never trigger wasted 422B trunk CPU/NVMe expert loads.
+                // so low-confidence trailing drafts never trigger wasted trunk CPU/NVMe expert loads.
                 for (int d = 1; d < count; ++d) {
-                    if (adaptive_tau) {
-                        if (nvme_spill) {
-                            if (cum_prob < nemochonk_mtp_draft_tau(d, true)) break;
-                        } else if (prob < nemochonk_mtp_draft_tau(d, false)) {
-                            break;
-                        }
-                    }
+                    if (!nemochonk_mtp_should_continue(d, cum_prob, prob, adaptive_tau, nvme_spill)) break;
                     const uint32_t prev_tok = drafted.back();
                     if (!ignore_eos && prev_tok == eos()) break;
                     const int tmp_kv = mtp.kv_pos + (d - 1);
                     if (tmp_kv >= int(capacity)) break;
                     run_mtp_layer(mtp.h_cur, &prev_tok, tmp_kv, 1, /*is_prefill=*/false,
                                   mtp.h_cur, /*compute_logits=*/true);
-                    const bool want_p = adaptive_tau && (nvme_spill || (d + 1 < count));
+                    const bool want_p = (adaptive_tau && (nvme_spill || (d + 1 < count))) || prof_mtp;
                     const uint32_t dk = pick_draft(position + 1u + uint32_t(d), drafted, want_p, prob);
-                    if (adaptive_tau && nvme_spill) {
-                        cum_prob *= prob;
-                        if (cum_prob < nemochonk_mtp_draft_tau(d, true)) break;
-                    }
+                    if (want_p) cum_prob *= prob;
+                    if (adaptive_tau && nvme_spill && !nemochonk_mtp_should_continue(d, cum_prob, prob, true, true)) break;
                     drafted.push_back(dk);
                     mtp.last_draft_probs.push_back(cum_prob);
                 }

@@ -548,7 +548,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         spec_steps = spec_drafted = spec_accepted = 0;
         spec_reject_streak = 0;
         // MTP (when enabled) or SuffixCopy speculative drafting when drafts >= 0.
-        // Default MTP adapts between 1 and 4 tokens with confidence early-stop (override fixed depth with --draft-max N).
+        // Default MTP adapts 1..7 on full-RAM or 0..6 under NVMe spill (override fixed depth with --draft-max N).
         spec_draft_explicit = (drafts > 0);
         const int def_draft = mtp_enabled ? (kNemoChonkVerifyMax - 1) : 4;
         spec_draft_limit = (drafts < 0) ? 0
@@ -861,7 +861,7 @@ bool NemoChonkCuda::spec_advance() {
             }
         }
         spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
-        if (mtp_enabled && !spec_draft_explicit && spec_draft_limit >= 2) {
+        if (mtp_enabled && !spec_draft_explicit && !cluster_nvme_spill && spec_draft_limit >= 2) {
             const int max_d = nemochonk_mtp_max_depth(spec_draft_limit, cluster_nvme_spill);
             const int d_used = int(draft.size());
             if (accepted == d_used && d_used == mtp_cur_depth) {

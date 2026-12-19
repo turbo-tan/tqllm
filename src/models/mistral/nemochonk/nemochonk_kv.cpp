@@ -194,16 +194,20 @@ void NemoChonkKv::init(KvMemory & mem, int layers, int rows, size_t key_row, siz
     if (!store->reserve(rows)) throw std::runtime_error("nemochonk: could not reserve flat KV");
 }
 
-size_t NemoChonkCuda::remaining_lazy_vram_pad() const noexcept {
+size_t NemoChonkCuda::remaining_lazy_vram_pad(uint32_t horizon) const noexcept {
     size_t pad = 0;
     if (!gdp_states.empty() && !verify_snapshots_ready) {
         pad += gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
     }
     if (!attn_caches.empty() && capacity > uint32_t(cfg.idx_top_k)) {
-        const size_t idx_horizon = (dsa_kv.lazy() || dsa_ik_kv.lazy())
-            ? size_t(std::min<uint32_t>(capacity, std::max<uint32_t>(uint32_t(kNemoChonkLazyKvInitRows), position)))
-            : size_t(capacity);
-        const size_t want_b = size_t(std::min(chunk, kNemoChonkIdxChunk)) * idx_horizon * sizeof(float);
+        const bool lazy_kv = dsa_kv.lazy() || dsa_ik_kv.lazy();
+        const uint32_t seq_h = std::min<uint32_t>(capacity, std::max(position, horizon));
+        const size_t want_elems = lazy_kv
+            ? nemochonk_indexer_scores_elems(std::min(chunk, kNemoChonkIdxChunk),
+                                             int(std::max<uint32_t>(1u, seq_h)),
+                                             capacity, chunk, kNemoChonkIdxChunk, true)
+            : (size_t(std::min(chunk, kNemoChonkIdxChunk)) * size_t(capacity));
+        const size_t want_b = want_elems * sizeof(float);
         const size_t have_b = dsa_idx_scores_cap * sizeof(float);
         if (want_b > have_b) pad += want_b - have_b;
     }
@@ -229,6 +233,17 @@ size_t NemoChonkCuda::unbuilt_floor_bytes() const noexcept {
         if (size_t(mi) < moe_slot_bytes.size() && size_t(mi) < moe_floor_slots.size() &&
             moe_slot_bytes[size_t(mi)] > 0 && !bank->bank_ready(mi)) {
             bytes += moe_slot_bytes[size_t(mi)] * size_t(moe_floor_slots[size_t(mi)]);
+        }
+    }
+    return bytes;
+}
+
+size_t NemoChonkCuda::unbuilt_planned_bytes() const noexcept {
+    if (!bank || moe_slot_bytes.empty()) return 0u;
+    size_t bytes = 0;
+    for (int mi = 0; mi < n_local_moe; ++mi) {
+        if (size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0 && !bank->bank_ready(mi)) {
+            bytes += moe_slot_bytes[size_t(mi)] * size_t(bank->slots(mi));
         }
     }
     return bytes;

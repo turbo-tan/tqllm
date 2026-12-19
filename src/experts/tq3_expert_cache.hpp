@@ -175,6 +175,7 @@ public:
                                    int * cold_evict_budget = nullptr,
                                    const std::vector<uint8_t> * admit_mask = nullptr);
     bool host_tier_read_into_done(const HostExpertTier::ReadIntoJob & out) const noexcept;
+    // On throw, `out.ext_blocks` has already been unpinned and cleared; callers must not unpin again on error.
     void finish_host_tier_read_into(HostExpertTier::ReadIntoJob & out);
     void abort_host_tier_read_into(HostExpertTier::ReadIntoJob & out) noexcept;
     // Shared double-buffered transient GPU scratch bank for co-executing RAM-hit misses on GPU in parallel

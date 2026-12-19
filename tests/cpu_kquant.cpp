@@ -362,23 +362,37 @@ int main() {
                 tqllm::cpu::kq_matmul(tqllm::cpu::kMxfp4Split, w.data(), nullptr, C, xp.data(), 1, r0, r1, &yp0);
             } catch (const std::invalid_argument &) { threw = true; }
             if (!threw) { std::fprintf(stderr, "FAIL kMxfp4Split null aux did not throw\n"); ++failures; }
-            // Verify fast AVX2+FMA mxfp4_split_matmul_fma matches bit-exact kMxfp4Split within 1e-5 across m=1..7.
-            for (int m = 1; m <= M; ++m) {
-                std::vector<std::vector<float>> y_ref(size_t(m), std::vector<float>(size_t(r1 - r0)));
-                std::vector<std::vector<float>> y_fma(size_t(m), std::vector<float>(size_t(r1 - r0)));
-                std::vector<float *> yrp(static_cast<size_t>(m), nullptr), yfp(static_cast<size_t>(m), nullptr);
-                for (int j = 0; j < m; ++j) { yrp[size_t(j)] = y_ref[size_t(j)].data(); yfp[size_t(j)] = y_fma[size_t(j)].data(); }
-                tqllm::cpu::kq_matmul(tqllm::cpu::kMxfp4Split, w.data(), aux.data(), C, xp.data(), m, r0, r1, yrp.data());
-                tqllm::cpu::mxfp4_split_matmul_fma(w.data(), aux.data(), C, xp.data(), m, r0, r1, yfp.data());
-                for (int j = 0; j < m; ++j) {
-                    for (int r = 0; r < r1 - r0; ++r) {
-                        const float ref_v = y_ref[size_t(j)][size_t(r)];
-                        const float got_v = y_fma[size_t(j)][size_t(r)];
-                        if (!std::isfinite(got_v) || std::fabs(got_v - ref_v) > 1e-5f * std::max(1.0f, std::fabs(ref_v))) {
-                            std::fprintf(stderr, "FAIL mxfp4_split_matmul_fma m=%d tok=%d r=%d: got=%g ref=%g\n",
-                                         m, j, r, got_v, ref_v);
-                            ++failures;
-                            break;
+            // Verify fast AVX2+FMA mxfp4_split_matmul_fma matches bit-exact kMxfp4Split within 1e-5 across m=1..7,
+            // testing BOTH unpacked Xq (thread_local fallback) and pack_mxfp4=true, plus a non-4-multiple row tail (37).
+            std::vector<tqllm::cpu::Xq> xs_packed(M);
+            std::vector<const tqllm::cpu::Xq *> xpp(M);
+            for (int j = 0; j < M; ++j) {
+                std::vector<float> x(C);
+                for (int c = 0; c < C; ++c) x[size_t(c)] = float(xs[size_t(j)].q[size_t(c)]) * xs[size_t(j)].d[size_t(c / 32)];
+                tqllm::cpu::quantize_x(x.data(), C, xs_packed[size_t(j)], 32, /*fill_qk=*/false, /*pack_mxfp4=*/true);
+                xpp[size_t(j)] = &xs_packed[size_t(j)];
+            }
+            const int r1_tail = r0 + 37;  // 37 % 4 == 1 exercises 4-row loop + scalar tail
+            for (int use_packed = 0; use_packed <= 1; ++use_packed) {
+                const auto & cur_xp = use_packed ? xpp : xp;
+                const int cur_r1 = use_packed ? r1_tail : r1;
+                for (int m = 1; m <= M; ++m) {
+                    std::vector<std::vector<float>> y_ref(size_t(m), std::vector<float>(size_t(cur_r1 - r0)));
+                    std::vector<std::vector<float>> y_fma(size_t(m), std::vector<float>(size_t(cur_r1 - r0)));
+                    std::vector<float *> yrp(static_cast<size_t>(m), nullptr), yfp(static_cast<size_t>(m), nullptr);
+                    for (int j = 0; j < m; ++j) { yrp[size_t(j)] = y_ref[size_t(j)].data(); yfp[size_t(j)] = y_fma[size_t(j)].data(); }
+                    tqllm::cpu::kq_matmul(tqllm::cpu::kMxfp4Split, w.data(), aux.data(), C, cur_xp.data(), m, r0, cur_r1, yrp.data());
+                    tqllm::cpu::mxfp4_split_matmul_fma(w.data(), aux.data(), C, cur_xp.data(), m, r0, cur_r1, yfp.data());
+                    for (int j = 0; j < m; ++j) {
+                        for (int r = 0; r < cur_r1 - r0; ++r) {
+                            const float ref_v = y_ref[size_t(j)][size_t(r)];
+                            const float got_v = y_fma[size_t(j)][size_t(r)];
+                            if (!std::isfinite(got_v) || std::fabs(got_v - ref_v) > 1e-5f * std::max(1.0f, std::fabs(ref_v))) {
+                                std::fprintf(stderr, "FAIL mxfp4_split_matmul_fma packed=%d m=%d tok=%d r=%d: got=%g ref=%g\n",
+                                             use_packed, m, j, r, got_v, ref_v);
+                                ++failures;
+                                break;
+                            }
                         }
                     }
                 }
@@ -672,6 +686,92 @@ int main() {
                     std::fprintf(stderr, "FAIL mxfp4_col_sparse_matmul non-finite on edge act r=%d\n", r);
                     ++failures;
                     break;
+                }
+            }
+        }
+        // Verify unaligned 128-row slice [32, 160) and 128+32 combined R=160 in mxfp4_raw_to_col_rows.
+        {
+            constexpr int R160 = 160;
+            std::vector<uint8_t> raw160(raw.begin(), raw.begin() + ptrdiff_t(size_t(R160) * size_t(nb) * 17u));
+            std::vector<uint8_t> wc_ref(size_t(C) * size_t(R160 / 2), 0x11u);
+            std::vector<uint8_t> ac_ref(size_t(nb) * size_t(R160), 0x22u);
+            tqllm::cpu::mxfp4_raw_to_col(raw160.data(), R160, C, wc_ref.data(), ac_ref.data());
+
+            std::vector<uint8_t> wc_sl(wc_ref.size(), 0x77u), ac_sl(ac_ref.size(), 0x88u);
+            tqllm::cpu::mxfp4_raw_to_col_rows(raw160.data(), R160, C, 0, 32, wc_sl.data(), ac_sl.data());
+            tqllm::cpu::mxfp4_raw_to_col_rows(raw160.data() + size_t(32) * size_t(nb) * 17u, R160, C, 32, 160,
+                                              wc_sl.data(), ac_sl.data());
+            if (wc_sl != wc_ref || ac_sl != ac_ref) {
+                std::fprintf(stderr, "FAIL mxfp4_raw_to_col_rows unaligned [32, 160) mismatch vs full R=160\n");
+                ++failures;
+            }
+        }
+
+        // Verify N=1 sparse matmul across 256-row + 128-row + 32-row tail combinations, unaligned [32, 288),
+        // and odd g.cnt at prefetch boundaries (n_tot in {8, 9, 10, 16, 17, 18}).
+        {
+            constexpr int R448 = 448;
+            std::vector<uint8_t> raw448(size_t(R448) * size_t(nb) * 17u);
+            for (int r = 0; r < R448; ++r) {
+                for (int b = 0; b < nb; ++b) {
+                    uint8_t * dst = raw448.data() + (size_t(r) * size_t(nb) + size_t(b)) * 17u;
+                    dst[0] = uint8_t(125 + int(rng() % 5));
+                    for (int k = 0; k < 16; ++k) dst[1 + k] = uint8_t(rng() & 255u);
+                }
+            }
+            std::vector<uint8_t> wc448(size_t(C) * size_t(R448 / 2));
+            std::vector<uint8_t> ac448(size_t(nb) * size_t(R448));
+            tqllm::cpu::mxfp4_raw_to_col(raw448.data(), R448, C, wc448.data(), ac448.data());
+
+            std::vector<float> Wf448(size_t(R448) * size_t(C));
+            for (int r = 0; r < R448; ++r) {
+                for (int f = 0; f < C; ++f) {
+                    const int fb = f >> 5, fi = f & 31;
+                    const uint8_t * blk = raw448.data() + (size_t(r) * size_t(nb) + size_t(fb)) * 17u;
+                    const uint8_t b = blk[1 + (fi & 15)];
+                    const uint8_t nib = (fi < 16) ? (b & 0xFu) : (b >> 4);
+                    Wf448[size_t(r) * size_t(C) + size_t(f)] = (2.0f * kE2m1[nib]) * e8m0_f32(blk[0]);
+                }
+            }
+            const std::pair<int, int> slices[] = {{0, 32}, {0, 288}, {0, 384}, {0, 416}, {32, 288}};
+            for (int n_tot : {8, 9, 10, 16, 17, 18}) {
+                std::vector<float> act(size_t(C), 0.0f);
+                // Place n_tot active columns across groups with odd counts to stress pair+tail+prefetch bounds.
+                for (int k = 0; k < n_tot; ++k) {
+                    const int f = (k < 5) ? k : (32 + (k - 5) * 3);
+                    if (f < C) act[size_t(f)] = 0.25f + 0.17f * float(k);
+                }
+                const float * ap0 = act.data();
+                tqllm::cpu::SparseMxfp4Act sa;
+                tqllm::cpu::build_sparse_mxfp4_act(1, C, &ap0, sa);
+                std::vector<float> y_all(size_t(R448), 0.0f);
+                float * yall_p = y_all.data();
+                tqllm::cpu::mxfp4_col_sparse_matmul(wc448.data(), ac448.data(), R448, C, sa, 0, R448, &yall_p);
+                for (const auto & [sr0, sr1] : slices) {
+                    std::vector<float> y_sl(size_t(sr1 - sr0), 99.0f);
+                    float * ysl_p = y_sl.data();
+                    tqllm::cpu::mxfp4_col_sparse_matmul(wc448.data(), ac448.data(), R448, C, sa, sr0, sr1, &ysl_p);
+                    if (std::memcmp(y_sl.data(), y_all.data() + sr0, size_t(sr1 - sr0) * 4u) != 0) {
+                        std::fprintf(stderr, "FAIL mxfp4_col_sparse_matmul n=1 slice [%d,%d) n_tot=%d != full\n",
+                                     sr0, sr1, n_tot);
+                        ++failures;
+                    }
+                    double se = 0.0, sref = 0.0;
+                    for (int r = sr0; r < sr1; ++r) {
+                        double ref = 0.0;
+                        for (int f = 0; f < C; ++f) {
+                            if (act[size_t(f)] > 0.0f) ref += double(Wf448[size_t(r) * size_t(C) + size_t(f)]) * double(act[size_t(f)]);
+                        }
+                        const double d = double(y_sl[size_t(r - sr0)]) - ref;
+                        se += d * d;
+                        sref += ref * ref;
+                    }
+                    const double rel = sref > 0.0 ? std::sqrt(se / sref) : 0.0;
+                    if (rel > 5e-3) {
+                        std::fprintf(stderr, "FAIL mxfp4_col_sparse_matmul n=1 slice [%d,%d) n_tot=%d rel=%.4e\n",
+                                     sr0, sr1, n_tot, rel);
+                        ++failures;
+                    }
                 }
             }
         }

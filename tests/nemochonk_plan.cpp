@@ -322,6 +322,102 @@ int main() {
               "single-chunk SW: respects 256 MiB VRAM spare floor");
     }
 
+    // 8. Pure indexer-score sizing, shrink-keep cap, MTP continuation gate, and nemochonk_plan_vram union/conditionals.
+    {
+        check(nemochonk_indexer_scores_elems(0, 8192, 65536, 512, 32, true) == 0u,
+              "indexer_scores_elems: zero n returns 0");
+        check(nemochonk_indexer_scores_elems(1, 4000, 400000, 512, 32, true) == size_t(kNemoChonkLazyKvInitRows),
+              "indexer_scores_elems: n=1 lazy_kv caps at kNemoChonkLazyKvInitRows (16384)");
+        check(nemochonk_indexer_scores_elems(6, 4000, 400000, 512, 32, true) == 32u * size_t(kNemoChonkLazyKvInitRows),
+              "indexer_scores_elems: n=6 pads to max_idx_rows (32) x 16384");
+        check(nemochonk_indexer_scores_elems(64, 20000, 400000, 512, 32, true) == 64u * 40000u,
+              "indexer_scores_elems: n>32 above 16K doubles seq_len cleanly");
+        check(nemochonk_indexer_scores_elems(6, 20000, 30000, 512, 32, false) == 32u * 30000u,
+              "indexer_scores_elems: clamps doubled seq_len to capacity");
+
+        check(nemochonk_indexer_shrink_keep(384 * kMiB, 384 * kMiB) == 64 * kMiB,
+              "indexer_shrink_keep: caps 384 MiB decode reserve at 64 MiB borrow pad");
+        check(nemochonk_indexer_shrink_keep(32 * kMiB, 16 * kMiB) == 32 * kMiB,
+              "indexer_shrink_keep: preserves smaller keep_free below 64 MiB");
+
+        // MTP continuation gating across full-RAM (step_prob) and NVMe-spill (cum_prob).
+        check(nemochonk_mtp_should_continue(4, 0.01f, 0.01f, /*adaptive_tau=*/false, /*nvme_spill=*/true),
+              "mtp_should_continue: fixed depth (!adaptive_tau) always continues");
+        check(nemochonk_mtp_should_continue(0, 0.05f, 0.05f, true, false),
+              "mtp_should_continue: full-RAM d=0 always continues");
+        check(!nemochonk_mtp_should_continue(1, 0.90f, 0.34f, true, false) &&
+              nemochonk_mtp_should_continue(1, 0.20f, 0.35f, true, false),
+              "mtp_should_continue: full-RAM d=1 gates on step_prob >= 0.35");
+        check(!nemochonk_mtp_should_continue(3, 0.90f, 0.64f, true, false) &&
+              nemochonk_mtp_should_continue(3, 0.10f, 0.65f, true, false),
+              "mtp_should_continue: full-RAM d=3 gates on step_prob >= 0.65");
+        check(!nemochonk_mtp_should_continue(0, 0.61f, 0.99f, true, true) &&
+              nemochonk_mtp_should_continue(0, 0.62f, 0.62f, true, true),
+              "mtp_should_continue: NVMe-spill d=0 gates on cum_prob >= 0.62");
+        check(!nemochonk_mtp_should_continue(2, 0.67f, 0.99f, true, true) &&
+              nemochonk_mtp_should_continue(2, 0.68f, 0.68f, true, true),
+              "mtp_should_continue: NVMe-spill d=2 gates on cum_prob >= 0.68");
+        check(!nemochonk_mtp_should_continue(4, 0.71f, 0.99f, true, true) &&
+              nemochonk_mtp_should_continue(4, 0.72f, 0.72f, true, true),
+              "mtp_should_continue: NVMe-spill d=4 gates on cum_prob >= 0.72");
+
+        // nemochonk_plan_vram: mixer union (max not sum), conditional input_bf16, and conditional max_dq_b.
+        NemoChonkConfig cfg{};
+        cfg.n_layer = 2;
+        cfg.hidden = 512;
+        cfg.vocab = 1024;
+        cfg.n_head = 8;
+        cfg.n_kv_head = 1;
+        cfg.head_dim = 64;
+        cfg.idx_n_head = 4;
+        cfg.idx_head_dim = 64;
+        cfg.gdp_n_head = 8;
+        cfg.gdp_dk = 64;
+        cfg.gdp_dv = 64;
+        cfg.gdp_inner = 512;
+        cfg.gdp_r = 3;
+        cfg.gdp_conv_k = 4;
+        cfg.ff_dense_default = 1024;
+        cfg.ff_exp_default = 512;
+        cfg.moe_latent_dim = 128;
+        cfg.n_expert = 16;
+        cfg.n_expert_used = 2;
+        cfg.n_expert_shared = 1;
+        cfg.layers.resize(2);
+        cfg.layers[0].is_gdp = true;
+        cfg.layers[0].has_dense_ffn = true;
+        cfg.layers[1].is_gdp = false;
+        cfg.layers[1].has_moe = true;
+
+        auto make_tensor = [](uint32_t type, uint64_t ne0, uint64_t ne1, uint64_t bytes) {
+            GgufTensor t{};
+            t.type = type;
+            t.ne = {ne0, ne1};
+            t.bytes = bytes;
+            return t;
+        };
+        GgufFile g_q8;
+        g_q8.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::AttnQ)] =
+            make_tensor(GGML_Q8_0, 512, 512, (512u * 512u / 32u) * 34u);
+        const auto p_q8 = nemochonk_plan_vram(g_q8, cfg, 2048, false);
+
+        GgufFile g_bf16 = g_q8;
+        g_bf16.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::AttnK)] =
+            make_tensor(GGML_BF16, 512, 512, 512u * 512u * 2u);
+        const auto p_bf16 = nemochonk_plan_vram(g_bf16, cfg, 2048, false);
+        const uint64_t C = uint64_t(nemochonk_default_chunk(cfg.hidden));
+        const uint64_t expect_bf16_delta = C * std::max<uint64_t>(2u * 512u, 1024u) * 2u;
+        check(p_bf16.scratch_per_rank_bytes - p_q8.scratch_per_rank_bytes == expect_bf16_delta,
+              "plan_vram: input_bf16 charged only when BF16 dense mats exist");
+
+        GgufFile g_q6k = g_q8;
+        g_q6k.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::FfnUp)] =
+            make_tensor(GGML_Q6_K, 512, 1024, (512u * 1024u / 256u) * 210u);
+        const auto p_q6k = nemochonk_plan_vram(g_q6k, cfg, 2048, false);
+        check(p_q6k.scratch_per_rank_bytes - p_q8.scratch_per_rank_bytes == 512u * 1024u * 2u,
+              "plan_vram: max_dq_b added for non-native Q6_K dense mat, omitted for native Q8_0");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

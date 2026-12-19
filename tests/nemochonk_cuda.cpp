@@ -14,6 +14,7 @@
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_plan.hpp"
+#include "nemochonk_super_work.hpp"
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
 
@@ -773,6 +774,25 @@ void test_dsa_flash_32x256_and_128x8() {
     const double d_split = max_diff(dl_out_nosplit.download(l_q.size()), dl_out_split.download(l_q.size()));
     std::fprintf(stderr, "nemochonk-cuda: Flash DSA 20K multi-block 128x8 topk=EXACT, Split-K 32x256 MQA diff=%.7f\n", d_split);
     CHECK(d_split < 1e-5);
+
+    // Mid-context (4096 < seq_len <= 16384) multi-block top-K threshold at n in {1, 8, 9} with ties.
+    const int mid_seq = 5000, mid_k = 2048;
+    for (int mn : {1, 8, 9}) {
+        const auto m_iq = rng.vec(size_t(mn * idx_h * idx_d), 0.3f);
+        const auto m_iw = rng.vec(size_t(mn * idx_h), 0.5f);
+        DevBuf<float> dm_iq(m_iq.size()), dm_iw(m_iw.size()), dm_scores(size_t(mn) * size_t(mid_seq));
+        DevBuf<int> dm_1b(size_t(mn * mid_k)), dm_mb(size_t(mn * mid_k));
+        DevBuf<uint32_t> dm_scr(size_t(mn) * size_t(kDsaTopkScratchStride));
+        dm_iq.upload(m_iq);
+        dm_iw.upload(m_iw);
+        dsa_indexer_topk(dm_iq.p, dm_iw.p, dl_ikc.p, dm_scores.p, dm_1b.p, idx_h, idx_d,
+                         mid_seq - mn, mn, mid_k, nullptr, nullptr);
+        dsa_indexer_topk(dm_iq.p, dm_iw.p, dl_ikc.p, dm_scores.p, dm_mb.p, idx_h, idx_d,
+                         mid_seq - mn, mn, mid_k, nullptr, dm_scr.p);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(dm_1b.download(size_t(mn * mid_k)) == dm_mb.download(size_t(mn * mid_k)));
+    }
+    std::fprintf(stderr, "nemochonk-cuda: Flash DSA 5K multi-block topk (n=1,8,9)=EXACT\n");
 }
 
 void test_2mat_host_tier_cpu_exec_mxfp4() {
@@ -1549,6 +1569,105 @@ void test_lazy_vmm_kv_grow_rollback_and_shrink() {
     std::fprintf(stderr, "nemochonk-cuda: lazy VMM KV grow/rollback/shrink OK\n");
 }
 
+void test_mxfp4_large_load_into_and_borrow_scratch() {
+    // 1) Large MXFP4 load_into (>= 64 KiB -> NT-store AVX2 path) exact byte verification.
+    const WeightFormat * wf = expert_weight_format(GGML_MXFP4);
+    CHECK(wf && wf->has_load_into());
+    constexpr int R = 512, C = 512;
+    const int nb = C / 32;
+    Rng rng(1337u);
+    std::vector<uint8_t> raw(size_t(R) * size_t(nb) * 17u);
+    for (uint8_t & b : raw) b = uint8_t(rng.next() & 0xffu);
+    const size_t w_b = wf->row_bytes(C) * size_t(R);
+    const size_t a_b = wf->aux_row_bytes(C) * size_t(R);
+    CHECK(w_b == size_t(R) * size_t(C / 2) && w_b >= 65536u && a_b == size_t(R) * size_t(nb));
+    std::vector<uint8_t> w_out(w_b, 0x55u), a_out(a_b, 0xAAu);
+    Mat m{};
+    CHECK(wf->load_into(reinterpret_cast<const char *>(raw.data()), raw.size(), R, C,
+                        reinterpret_cast<char *>(w_out.data()), w_b,
+                        reinterpret_cast<char *>(a_out.data()), a_b, m));
+    for (int blk = 0; blk < R * nb; ++blk) {
+        CHECK(a_out[size_t(blk)] == raw[size_t(blk) * 17u]);
+        CHECK(std::memcmp(w_out.data() + size_t(blk) * 16u, raw.data() + size_t(blk) * 17u + 1u, 16u) == 0);
+    }
+
+    // 2) NemoChonkSuperWork::borrow_dequant_and_scratch: null bank, odd sw_slots, separate vs aliased vs OOM.
+    constexpr int E = 8, H = 128, F = 128, slots = 4;
+    const size_t up_raw_b = size_t(F) * size_t(H / 32) * 17u;
+    std::vector<char> dummy(up_raw_b, 0);
+    auto payload = [&](int, int) {
+        std::array<ExpertPayload, 3> pl{};
+        pl[1] = {GGML_MXFP4, {dummy.data(), dummy.size()}};
+        pl[2] = {GGML_MXFP4, {dummy.data(), dummy.size()}};
+        return pl;
+    };
+    MixedExpertCache bank(1, E, H, F, slots, size_t(64) << 20, payload, nullptr);
+    const size_t slot_b = 2u * (size_t(F) * size_t(H / 2) + size_t(F) * size_t(H / 32));
+    const size_t dq_elems = 1u << 20;  // 2 MiB FP16
+    const size_t dq_b = dq_elems * sizeof(__half);
+    const size_t scr4_b = slot_b * 4u + 6u * (size_t(65536) + 256u);
+    const size_t pad = size_t(4) << 20;
+
+    // 2a) Null bank disables scratch cleanly while still borrowing dequant_half.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        __half * dq = nullptr;
+        size_t dq_n = 0;
+        bool att = true;
+        const bool aliased = sp.borrow_dequant_and_scratch(true, dq_elems, true, 4, slot_b,
+                                                           pad + dq_b + scr4_b + (size_t(1) << 20), pad,
+                                                           dq, dq_n, nullptr, att);
+        CHECK(!aliased && !att && dq != nullptr && dq_n == dq_elems);
+    }
+    // 2b) Odd sw_slots=5 normalizes to 4 (separate buffers); sw_slots=1 disables scratch.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        __half * dq = nullptr;
+        size_t dq_n = 0;
+        bool att = false;
+        const bool aliased = sp.borrow_dequant_and_scratch(true, dq_elems, true, 5, slot_b,
+                                                           pad + dq_b + scr4_b + (size_t(1) << 20), pad,
+                                                           dq, dq_n, &bank, att);
+        CHECK(!aliased && att && dq != nullptr && dq_n == dq_elems && bank.transient_scratch_slots() == 4);
+        bank.detach_external_transient_scratch();
+        CHECK(bank.transient_scratch_slots() == 0);
+    }
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        __half * dq = nullptr;
+        size_t dq_n = 0;
+        bool att = true;
+        const bool aliased = sp.borrow_dequant_and_scratch(false, 0, true, 1, slot_b,
+                                                           pad + scr4_b + (size_t(1) << 20), pad,
+                                                           dq, dq_n, &bank, att);
+        CHECK(!aliased && !att && dq == nullptr && bank.transient_scratch_slots() == 0);
+    }
+    // 2c) Tight free_v (fits max(dq, scr4) but not dq + scr4) aliases into one shared buffer.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        __half * dq = nullptr;
+        size_t dq_n = 0;
+        bool att = false;
+        const size_t tight_free = pad + std::max(dq_b, scr4_b) + 4096u;
+        CHECK(tight_free < pad + dq_b + scr4_b);
+        const bool aliased = sp.borrow_dequant_and_scratch(true, dq_elems, true, 4, slot_b,
+                                                           tight_free, pad, dq, dq_n, &bank, att);
+        CHECK(aliased && att && dq != nullptr && dq_n == dq_elems && bank.transient_scratch_slots() == 4);
+        bank.detach_external_transient_scratch();
+    }
+    // 2d) Insufficient free_v (<= pad) is a clean no-op.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        __half * dq = nullptr;
+        size_t dq_n = 0;
+        bool att = true;
+        const bool aliased = sp.borrow_dequant_and_scratch(true, dq_elems, true, 4, slot_b,
+                                                           pad, pad, dq, dq_n, &bank, att);
+        CHECK(!aliased && !att && dq == nullptr && dq_n == 0 && bank.transient_scratch_slots() == 0);
+    }
+    std::fprintf(stderr, "nemochonk-cuda: MXFP4 large load_into & borrow_dequant_and_scratch OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1571,6 +1690,7 @@ int main() {
     test_mxfp4_subwarp_tail_rows();
     test_mxfp4_expert_gemm();
     test_lazy_vmm_kv_grow_rollback_and_shrink();
+    test_mxfp4_large_load_into_and_borrow_scratch();
 
     std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);
     return 0;

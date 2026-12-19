@@ -103,9 +103,6 @@ public:
     void credit(int layer, int expert, uint16_t weight = 1) { cls(layer).index.credit(layer, expert, weight); }
     uint16_t frequency(int layer, int expert) const { return cls(layer).index.frequency(layer, expert); }
     int layer_resident(int layer) const { return cls(layer).index.layer_resident(layer); }
-    void set_layer_floor(int layer, int floor) {
-        if (has_layer(layer)) cls(layer).index.set_layer_floor(layer, floor);
-    }
     int layer_blocks_share(int layer) const {
         const auto & c = cls(layer);
         return c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
@@ -188,9 +185,10 @@ public:
     void set_raw_part_loader(LoadPart fn) {
         raw_part_load_ = std::move(fn);
     }
-    // Optional per-worker logical CPU pin list for background ReadPool threads (must be called before first read).
-    void set_reader_affinity(std::vector<int> cpus) {
-        reader_cpus_ = std::move(cpus);
+    // Opt in to lower CFS CPU priority (nice +10 on Linux) for background ReadPool threads when a concurrent
+    // CPU-lane executor shares physical cores (must be set before the first read spawns the pool).
+    void set_reader_low_priority(bool on) noexcept {
+        reader_low_prio_ = on;
     }
     // every id held and pinned until unpin_all(): the missing ones read from the drive in parallel. An id that finds no
     // block (every block pinned) stays missing: find() returns null for it and the caller takes its own path.
@@ -399,12 +397,7 @@ public:
                 const int id = st->miss_ids[m];
                 char * dst = st->miss_dsts[m];
                 try {
-                    if (P > 1) {
-                        if (st->miss_row_major[m] && raw_part_load_) raw_part_load_(layer, id, int(t % P), dst);
-                        else part_load_(layer, id, int(t % P), dst);
-                    } else {
-                        load_(layer, id, dst);
-                    }
+                    load_miss_part(layer, id, P, t % P, dst, st->miss_row_major[m] != 0u);
                 } catch (...) {
                     {
                         std::lock_guard<std::mutex> slk(st->mu);
@@ -554,12 +547,7 @@ public:
                     const size_t m = t / P;
                     const int id = out.ids[out.miss_pos[m]];
                     char * dst = out.miss_dsts[m];
-                    if (P > 1) {
-                        if (out.miss_blocks[m] < 0 && raw_part_load_) raw_part_load_(out.layer, id, int(t % P), dst);
-                        else part_load_(out.layer, id, int(t % P), dst);
-                    } else {
-                        load_(out.layer, id, dst);
-                    }
+                    load_miss_part(out.layer, id, P, t % P, dst, out.miss_blocks[m] < 0);
                 } catch (...) {
                     if (!error) error = std::current_exception();
                     failed[t] = 1u;
@@ -917,12 +905,7 @@ public:
             p.failed.assign(total_jobs, 0u);
             std::function<void(size_t)> job = [this, layer, P, pay](size_t t) {
                 const size_t m = t / P;
-                if (P > 1) {
-                    if (pay->row_major[m] && raw_part_load_) raw_part_load_(layer, pay->ids[m], int(t % P), pay->dsts[m]);
-                    else part_load_(layer, pay->ids[m], int(t % P), pay->dsts[m]);
-                } else {
-                    load_(layer, pay->ids[m], pay->dsts[m]);
-                }
+                load_miss_part(layer, pay->ids[m], P, t % P, pay->dsts[m], pay->row_major[m] != 0u);
             };
             std::function<void()> on_done = [done_ns]() {
                 done_ns->store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
@@ -982,6 +965,8 @@ public:
         out.dup_miss.clear();
         out.done_ns.reset();
     }
+    // Wait for `out` to finish and commit admitted blocks. On throw, `out.ext_blocks` has already been
+    // unpinned and cleared; callers must not unpin `out.ext_blocks` again on the error path.
     void finish_read_into(ReadIntoJob & out) {
         if (!out.active) {
             if (read_into_owner_ == &out) read_into_owner_ = nullptr;
@@ -1029,12 +1014,7 @@ public:
                     const size_t m = t / P;
                     const int id = out.ids[out.miss_pos[m]];
                     char * dst = out.miss_dsts[m];
-                    if (P > 1) {
-                        if (out.miss_blocks[m] < 0 && raw_part_load_) raw_part_load_(out.layer, id, int(t % P), dst);
-                        else part_load_(out.layer, id, int(t % P), dst);
-                    } else {
-                        load_(out.layer, id, dst);
-                    }
+                    load_miss_part(out.layer, id, P, t % P, dst, out.miss_blocks[m] < 0);
                 } catch (...) {
                     if (!error) error = std::current_exception();
                     failed[t] = 1u;
@@ -1330,6 +1310,14 @@ private:
             for (auto & t : workers) if (t.joinable()) t.join();
         }
     };
+    void load_miss_part(int layer, int id, size_t P, size_t part, char * dst, bool use_raw) const {
+        if (P > 1) {
+            if (use_raw && raw_part_load_) raw_part_load_(layer, id, int(part), dst);
+            else part_load_(layer, id, int(part), dst);
+        } else {
+            load_(layer, id, dst);
+        }
+    }
     void start_pool_locked() {
         if (pool_ || readers_ <= 1) return;
         auto p = std::make_unique<ReadPool>();
@@ -1338,23 +1326,13 @@ private:
 #if defined(__linux__)
         const bool restore_aff = has_init_affinity_;
         const cpu_set_t init_aff = init_affinity_;
-        const auto pin_list = reader_cpus_;
+        const bool low_prio = reader_low_prio_;
 #endif
         for (int w = 0; w < n_bg; ++w) {
 #if defined(__linux__)
-            const int pin_cpu = (size_t(w) < pin_list.size() && pin_list[size_t(w)] >= 0 && pin_list[size_t(w)] < CPU_SETSIZE)
-                                    ? pin_list[size_t(w)]
-                                    : -1;
-            p->workers.emplace_back([rp = p.get(), restore_aff, init_aff, pin_cpu] {
-                // Lower CFS CPU priority of background I/O + transpose threads so they yield physical cores to
-                // HostTierCpuExec mid-barrier while still submitting NVMe pread() promptly on wake.
-                (void) setpriority(PRIO_PROCESS, 0, 10);
-                if (pin_cpu >= 0) {
-                    cpu_set_t one;
-                    CPU_ZERO(&one);
-                    CPU_SET(pin_cpu, &one);
-                    (void) pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
-                } else if (restore_aff) {
+            p->workers.emplace_back([rp = p.get(), restore_aff, init_aff, low_prio] {
+                if (low_prio) (void) setpriority(PRIO_PROCESS, 0, 10);
+                if (restore_aff) {
                     (void) pthread_setaffinity_np(pthread_self(), sizeof(init_aff), &init_aff);
                 }
 #else
@@ -1507,7 +1485,7 @@ private:
     std::atomic<bool> pool_busy_{false};
     std::function<void(size_t)> async_job_;
     std::unique_ptr<ReadPool> pool_;
-    std::vector<int> reader_cpus_;
+    bool reader_low_prio_ = false;
 #if defined(__linux__)
     bool has_init_affinity_ = false;
     cpu_set_t init_affinity_{};

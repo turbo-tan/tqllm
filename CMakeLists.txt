@@ -513,7 +513,7 @@ if(TQLLM_CUDA)
     src/models/deepseek/ds41/ds41_dspark.cpp src/models/deepseek/ds41/ds41_dspark_attn.cu
     src/models/deepseek/ds41/ds41_dspark_kernels.cu)
   target_sources(tqllm PRIVATE src/models/mistral/nemochonk/nemochonk_cuda.cpp src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
-    src/models/mistral/nemochonk/nemochonk_kv.cpp src/models/mistral/nemochonk/nemochonk_cuda_mtp.cpp
+    src/models/mistral/nemochonk/nemochonk_kv.cpp src/models/mistral/nemochonk/nemochonk_host_tier.cpp src/models/mistral/nemochonk/nemochonk_cuda_mtp.cpp
     src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
     src/models/mistral/nemochonk/nemochonk_kernels.cu
     src/models/mistral/nemochonk/nemochonk_gdp.cu src/models/mistral/nemochonk/nemochonk_attn.cu)

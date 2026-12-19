@@ -738,33 +738,67 @@ void NemoChonkCuda::allocate_state() {
     if (need_ffn_hid) layer_scratch_b = std::max(layer_scratch_b, C * F_hid * sizeof(float));
     // Union mutually-exclusive GDP and DSA per-layer mixer activations into one 256B-aligned buffer (+50 MiB/GPU).
     auto align256 = [](size_t n) noexcept { return (n + 255u) & ~size_t(255u); };
-    size_t gdp_mix_b = 0, dsa_mix_b = 0;
-    if (!gdp_states.empty()) {
+    auto layout_gdp = [&](char * base) -> size_t {
+        if (gdp_states.empty()) return 0u;
         const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
-        const size_t kd = size_t(cfg.gdp_r) * qd;
-        const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
-        gdp_mix_b = align256(C * qd * 4u) * 2u + align256(C * kd * 4u) * 2u + align256(C * vd * 4u) * 2u +
-                    align256(C * size_t(cfg.gdp_inner) * 4u) * 2u + align256(C * size_t(cfg.gdp_n_head) * 4u) +
-                    align256(C * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head) * 4u);
-        if (any_gdp_fused) {
-            const size_t gdp_v_w = vd + size_t(cfg.gdp_inner) + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head);
-            const size_t gdp_full_w = qd + kd + gdp_v_w;
-            const size_t need_el = any_gdp_full_fused
-                ? (C * gdp_full_w)
-                : std::max(gdp_full_w, C * std::max(qd + kd, gdp_v_w));
-            layer_scratch_b = std::max(layer_scratch_b, need_el * sizeof(float));
+        const size_t kd = size_t(cfg.gdp_r) * qd, vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
+        size_t off = 0;
+        auto take_f = [&](size_t n) -> float * {
+            float * p = base ? reinterpret_cast<float *>(base + off) : nullptr;
+            off += align256(n * sizeof(float));
+            return p;
+        };
+        float * q_raw = take_f(C * qd), * k_raw = take_f(C * kd), * v_raw = take_f(C * vd);
+        float * q_act = take_f(C * qd), * k_act = take_f(C * kd), * v_act = take_f(C * vd);
+        float * gate = take_f(C * size_t(cfg.gdp_inner)), * alpha = take_f(C * size_t(cfg.gdp_n_head));
+        float * beta = take_f(C * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head)), * out = take_f(C * size_t(cfg.gdp_inner));
+        if (base) {
+            gdp_q_raw = q_raw; gdp_k_raw = k_raw; gdp_v_raw = v_raw;
+            gdp_q_act = q_act; gdp_k_act = k_act; gdp_v_act = v_act;
+            gdp_gate = gate; gdp_alpha = alpha; gdp_beta = beta; gdp_out = out;
         }
+        return off;
+    };
+    auto layout_dsa = [&](char * base) -> size_t {
+        if (attn_caches.empty()) return 0u;
+        const size_t qd = size_t(cfg.n_head) * size_t(cfg.head_dim);
+        const size_t hd = size_t(cfg.head_dim), id = size_t(cfg.idx_head_dim), ih = size_t(cfg.idx_n_head);
+        size_t off = 0;
+        auto take_f = [&](size_t n) -> float * {
+            float * p = base ? reinterpret_cast<float *>(base + off) : nullptr;
+            off += align256(n * sizeof(float));
+            return p;
+        };
+        float * q = take_f(C * qd), * k = take_f(C * hd), * v = take_f(C * hd), * out = take_f(C * qd);
+        float * x_ln = take_f(C * H), * ik_raw = take_f(C * id), * ik = take_f(C * id);
+        float * iq = take_f(C * ih * id), * iw = take_f(C * ih);
+        int * topk = base ? reinterpret_cast<int *>(base + off) : nullptr;
+        off += align256(C * size_t(cfg.idx_top_k) * sizeof(int));
+        if (base) {
+            dsa_q = q; dsa_k = k; dsa_v = v; dsa_out = out;
+            dsa_x_ln = x_ln; dsa_ik_raw = ik_raw; dsa_ik = ik;
+            dsa_iq = iq; dsa_iw = iw; dsa_topk_ids = topk;
+        }
+        return off;
+    };
+    if (!gdp_states.empty() && any_gdp_fused) {
+        const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
+        const size_t kd = size_t(cfg.gdp_r) * qd, vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
+        const size_t gdp_v_w = vd + size_t(cfg.gdp_inner) + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head);
+        const size_t gdp_full_w = qd + kd + gdp_v_w;
+        const size_t need_el = any_gdp_full_fused
+            ? (C * gdp_full_w)
+            : std::max(gdp_full_w, C * std::max(qd + kd, gdp_v_w));
+        layer_scratch_b = std::max(layer_scratch_b, need_el * sizeof(float));
     }
     if (!attn_caches.empty()) {
         const size_t qd = size_t(cfg.n_head) * size_t(cfg.head_dim);
         const size_t hd = size_t(cfg.head_dim), id = size_t(cfg.idx_head_dim), ih = size_t(cfg.idx_n_head);
-        dsa_mix_b = align256(C * qd * 4u) * 2u + align256(C * hd * 4u) * 2u + align256(C * H * 4u) +
-                    align256(C * id * 4u) * 2u + align256(C * ih * id * 4u) + align256(C * ih * 4u) +
-                    align256(C * size_t(cfg.idx_top_k) * sizeof(int));
         if (any_dsa_fused) layer_scratch_b = std::max(layer_scratch_b, C * (qd + 2u * hd + id + ih) * sizeof(float));
         const size_t idx_rows = size_t(std::min(chunk, kNemoChonkIdxChunk));
-        if (capacity > 16384u) {
-            dsa_topk_scratch = alloc<uint32_t>(idx_rows * size_t(nemochonk_cuda::kDsaTopkScratchStride));
+        if (capacity > 4096u) {
+            const size_t topk_rows = (capacity > 16384u) ? idx_rows : std::min<size_t>(idx_rows, 8u);
+            dsa_topk_scratch = alloc<uint32_t>(topk_rows * size_t(nemochonk_cuda::kDsaTopkScratchStride));
         }
         if ((cfg.n_head % 16) == 0 && cfg.head_dim == 256) {
             dsa_mqa_split_scratch = alloc<float>(size_t(nemochonk_cuda::kDsaMqaMaxSplitTokens) *
@@ -772,26 +806,11 @@ void NemoChonkCuda::allocate_state() {
                                                  size_t(nemochonk_cuda::kDsaMqaSplitStride));
         }
     }
-    char * mixer_base = static_cast<char *>(allocate(std::max(gdp_mix_b, dsa_mix_b)));
-    if (!gdp_states.empty()) {
-        const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
-        const size_t kd = size_t(cfg.gdp_r) * qd, vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
-        size_t off = 0;
-        auto take_f = [&](size_t n) { auto * p = reinterpret_cast<float *>(mixer_base + off); off += align256(n * 4u); return p; };
-        gdp_q_raw = take_f(C * qd); gdp_k_raw = take_f(C * kd); gdp_v_raw = take_f(C * vd);
-        gdp_q_act = take_f(C * qd); gdp_k_act = take_f(C * kd); gdp_v_act = take_f(C * vd);
-        gdp_gate = take_f(C * size_t(cfg.gdp_inner)); gdp_alpha = take_f(C * size_t(cfg.gdp_n_head));
-        gdp_beta = take_f(C * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head)); gdp_out = take_f(C * size_t(cfg.gdp_inner));
-    }
-    if (!attn_caches.empty()) {
-        const size_t qd = size_t(cfg.n_head) * size_t(cfg.head_dim);
-        const size_t hd = size_t(cfg.head_dim), id = size_t(cfg.idx_head_dim), ih = size_t(cfg.idx_n_head);
-        size_t off = 0;
-        auto take_f = [&](size_t n) { auto * p = reinterpret_cast<float *>(mixer_base + off); off += align256(n * 4u); return p; };
-        dsa_q = take_f(C * qd); dsa_k = take_f(C * hd); dsa_v = take_f(C * hd); dsa_out = take_f(C * qd);
-        dsa_x_ln = take_f(C * H); dsa_ik_raw = take_f(C * id); dsa_ik = take_f(C * id);
-        dsa_iq = take_f(C * ih * id); dsa_iw = take_f(C * ih);
-        dsa_topk_ids = reinterpret_cast<int *>(mixer_base + off);
+    const size_t mixer_b = std::max(layout_gdp(nullptr), layout_dsa(nullptr));
+    char * mixer_base = mixer_b ? static_cast<char *>(allocate(mixer_b)) : nullptr;
+    if (mixer_base) {
+        (void) layout_gdp(mixer_base);
+        (void) layout_dsa(mixer_base);
     }
 
     // Matmul input conversion buffers (max dense projection input width across chunk tokens)
@@ -895,20 +914,14 @@ void NemoChonkCuda::ensure_verify_snapshots() {
 void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     const size_t need = size_t(n) * size_t(seq_len);
     if (need <= dsa_idx_scores_cap) return;
-    const size_t max_idx_rows = size_t(std::min(chunk, kNemoChonkIdxChunk));
-    const size_t rows = (n == 1) ? 1u : std::max(size_t(n), max_idx_rows);
     const bool lazy_kv = dsa_kv.lazy() || dsa_ik_kv.lazy();
-    const uint64_t target_seq = (lazy_kv && seq_len <= kNemoChonkLazyKvInitRows)
-                                    ? std::min<uint64_t>(capacity, uint64_t(kNemoChonkLazyKvInitRows))
-                                    : std::min<uint64_t>(capacity, uint64_t(seq_len) * 2u);
-    const size_t alloc_n = std::max(need, rows * size_t(target_seq));
+    const size_t alloc_n = nemochonk_indexer_scores_elems(n, seq_len, capacity, chunk, kNemoChonkIdxChunk, lazy_kv);
     if (dsa_idx_scores_mem) {
         synchronize();
         dsa_idx_scores_mem.reset(); dsa_idx_scores = nullptr; dsa_idx_scores_cap = 0;
     }
     const size_t need_b = alloc_n * sizeof(float);
-    // Guard against OOM without shrinking banks on transient prefill borrows when plenty of VRAM remains.
-    const size_t keep = std::min(std::max(bank_keep_free, kNemoChonkMinDecodeReserve), size_t(128) << 20);
+    const size_t keep = nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve);
     if (bank && lazy_kv && device_free_bytes() < need_b + keep) {
         synchronize();
         const size_t fr = device_free_bytes();
@@ -1188,26 +1201,33 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         double rank_tier_w = 0.0, total_tier_w = 0.0;
         host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, avail_for_bank_full, local_ranks,
                                   rank_tier_w, total_tier_w);
-        // On multi-GPU single-node NVMe-spill splits (e.g. Flash 422B), pre-weight HostTier RAM by actual
-        // non-VRAM expert deficit + early-layer routing entropy (trunk layers in first half ~1.18x, MTP ~0.58x
-        // due to 3.5x VRAM spread) so ranks start at miss-balanced equilibrium without a T1->T3 rebalance dip.
+        // On multi-GPU single-node NVMe-spill splits (e.g. Flash 422B), modulate each rank's actual
+        // non-VRAM expert deficit by its relative early-layer routing entropy (first half ~1.18x, MTP ~0.58x
+        // due to 3.4x VRAM spread) while preserving heterogeneous-VRAM deficit balancing.
         if (local_ranks > 1 && local_ranks == world_ranks && model_exceeds_ram && cfg.n_layer > 0) {
             const int mid_layer = cfg.n_layer / 2;
             double my_w = 0.0, all_w = 0.0;
+            int my_moe_n = 0, all_moe_n = 0;
             for (int blk = 0; blk < cfg.n_layer; ++blk) {
                 if (!cfg.layers[size_t(blk)].has_moe) continue;
                 const double lw = (blk < mid_layer) ? 1.18 : 1.00;
                 all_w += lw;
-                if (blk >= lo && blk < hi) my_w += lw;
+                ++all_moe_n;
+                if (blk >= lo && blk < hi) { my_w += lw; ++my_moe_n; }
             }
             if (mtp_enabled && cfg.has_mtp) {
                 const double mw = 0.58;
                 all_w += mw;
-                if (mtp.loaded) my_w += mw;
+                ++all_moe_n;
+                if (mtp.loaded) { my_w += mw; ++my_moe_n; }
             }
-            if (my_w > 0.0 && all_w > my_w) {
-                rank_tier_w = my_w;
-                total_tier_w = all_w;
+            if (my_w > 0.0 && all_w > my_w && my_moe_n > 0 && all_moe_n > my_moe_n &&
+                rank_tier_w > 0.0 && total_tier_w > rank_tier_w) {
+                const double my_ent_mult = (my_w / all_w) / (double(my_moe_n) / double(all_moe_n));
+                const double other_ent_mult = ((all_w - my_w) / all_w) / (double(all_moe_n - my_moe_n) / double(all_moe_n));
+                const double other_def = total_tier_w - rank_tier_w;
+                rank_tier_w *= my_ent_mult;
+                total_tier_w = rank_tier_w + other_def * other_ent_mult;
             }
         }
         // Leave ~8 GiB host-OS headroom when model exceeds RAM (e.g. Flash 422B on 128 GiB) so embeddings,
@@ -1216,11 +1236,10 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const size_t min_host_reserve = model_exceeds_ram
                                             ? std::clamp(host_ram_bytes() / 16u, size_t(4) << 30, max_host_reserve)
                                             : (size_t(4) << 30);
-#if defined(__linux__)
-        constexpr size_t kPtBytesPerGib = size_t(2) << 20;  // 2 MiB THP + cudaHostRegister (~1.94 MiB/GiB)
-#else
-        constexpr size_t kPtBytesPerGib = size_t(4) << 20;
-#endif
+        const size_t kPtBytesPerGib =
+            (nemochonk_linux_thp_available() && host_ram_bytes() > (size_t(32) << 30))
+                ? (size_t(2) << 20)   // 2 MiB THP + cudaHostRegister (~1.94 MiB/GiB)
+                : (size_t(4) << 20);
         ht_plan = plan_host_tier(host_avail, host_ram_bytes(), total_all_experts_b, model_all_experts_b,
                                  local_ranks, world_ranks, min_bytes, tier_chunk_b,
                                  min_host_reserve, max_host_reserve, kPtBytesPerGib,
@@ -1270,6 +1289,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.vram_overhead = 0;
             cpu_lane_dev_vram = 0;
             down_trans_vram = 0;
+            sw_transient_slots = 0;
             padding_with_tier = padding + kPostPlanVramSlack;
         }
         if (free_vram <= keep_free + padding_with_tier + lazy_kv_unmapped_b + min_bank)
@@ -1408,7 +1428,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             tier_meta_chunks = std::max(ht_plan.elastic_chunks, grown);
         }
 
-        const bool use_col_down = want_col_down && cpu_threads > 0;
+        const bool use_col_down = want_col_down;
         bool use_6part = use_col_down && direct_io_ok;
         bool use_14part = use_6part;
         if (use_col_down) {
@@ -1543,6 +1563,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             use_deficit_class_weights ? cfg.n_expert : 0,
             use_deficit_class_weights ? plan.slots : std::vector<int>{});
         host_tier_chunk_registered.assign(size_t(tier_meta_chunks), 0u);
+        host_tier->set_reader_low_priority(cpu_threads > 0);
         host_tier->set_part_loader(n_parts, std::move(load_part_fn));
         if (use_col_down && multi_part) {
             host_tier->set_raw_part_loader([load_part_impl](int mi, int expert, int part_idx, char * dst) {
@@ -1615,376 +1636,6 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                      lo, hi - 1, n_local_moe, min_slots, max_slots, cfg.n_expert, double(plan.bytes) / double(size_t(1) << 30));
     }
     return planned_exp;
-}
-
-void NemoChonkCuda::calibrate_cpu_lane_once() {
-    if (cpu_lane_calibrated || (!cpu_exec && !host_tier)) return;
-    cpu_lane_calibrated = true;
-    const NemoChonkScopedDevice dev_guard(owner_dev);
-
-    // 1) Measure actual pinned-host -> device PCIe H2D link speed (~15 ms on discrete GPUs).
-    cudaStream_t ps = bank_miss_stream ? bank_miss_stream : (miss_stream ? miss_stream.get() : s());
-    pcie_h2d_gbps = measure_pcie_h2d_gbps(ps);
-
-    if (!cpu_exec) return;
-
-    struct CalParkGuard {
-        HostTierCpuExec * exec;
-        ~CalParkGuard() noexcept {
-            if (exec) exec->park();
-        }
-    } park_guard{cpu_exec.get()};
-
-    // 2) Measure sustained host DDR streaming read bandwidth (~5 ms).
-    host_ddr_gbps = cpu_exec->measure_ddr_gbps();
-
-    // 3) Cold-RAM per-class CPU kernel calibration (~10 ms/class).
-    using CalKey = std::tuple<uint32_t, uint32_t, uint32_t, uint8_t, uint32_t,
-                              size_t, size_t, size_t, size_t, size_t, size_t>;
-    std::map<CalKey, HostTierCpuTiming> cal_cache;
-    double cpu_bw_sum = 0.0;
-    int cpu_bw_n = 0;
-    int eligible_n = 0;
-    for (int mi = 0; mi < n_local_moe; ++mi) {
-        if (size_t(mi) >= moe_cpu_eligible.size() || !moe_cpu_eligible[size_t(mi)]) continue;
-        ++eligible_n;
-        const auto & d = moe_cpu_desc[size_t(mi)];
-        uint32_t clamp_bits = 0;
-        std::memcpy(&clamp_bits, &d.relu_clamp, sizeof(clamp_bits));
-        const CalKey key{d.gate_type, d.up_type, d.down_type, uint8_t(d.activation), clamp_bits,
-                         d.piece[0], d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5]};
-        auto it = cal_cache.find(key);
-        if (it == cal_cache.end()) {
-            it = cal_cache.emplace(key, cpu_exec->calibrate(d)).first;
-        }
-        moe_cpu_cost[size_t(mi)] = it->second;
-        if (it->second.valid() && size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
-            cpu_bw_sum += double(moe_slot_bytes[size_t(mi)]) / (it->second.estimate_ms(1) * 1.0e6);
-            ++cpu_bw_n;
-        }
-    }
-    const double avg_cpu_gbps = cpu_bw_n > 0 ? (cpu_bw_sum / double(cpu_bw_n)) : 0.0;
-    const size_t scr_b = (bank && bank->transient_scratch_slots() > 0 && max_moe_slot_bytes > 0)
-                             ? (max_moe_slot_bytes * size_t(bank->transient_scratch_slots()))
-                             : 0u;
-    std::fprintf(stderr,
-                 "nemochonk: blocks %d..%d, host-tier CPU lane calibrated (%d/%d MoE, %d threads, %.1f MiB GPU scratch, %.1f GB/s PCIe, %.1f GB/s DDR, %.1f GB/s CPU)\n",
-                 lo, hi - 1, eligible_n, n_local_moe, cpu_exec->threads(),
-                 double(scr_b) / double(size_t(1) << 20), pcie_h2d_gbps, host_ddr_gbps, avg_cpu_gbps);
-}
-
-void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
-    if (!drain_streams()) {
-        throw std::runtime_error(std::string("nemochonk: CUDA stream drain failed ") + what);
-    }
-    sw_cache.release();
-    if (host_tier_enabled_in_bank) {
-        // Clear policy flags before calling set_host_tier(nullptr) because MixedExpertCache resets
-        // s.tier = nullptr even if cudaStreamSynchronize() fails and throws.
-        host_tier_enabled_in_bank = false;
-        host_tier_partial_ram = false;
-        host_tier_scan_bypass = false;
-        host_tier_copy_back = false;
-        host_tier_discard_pages->store(false, std::memory_order_relaxed);
-        bank->set_host_tier(nullptr);
-    }
-    nemochonk_check(cudaDeviceSynchronize(), what);
-    host_tier->complete(host_tier->mark() + 1);
-}
-
-bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
-    const size_t chunk_b = host_tier->chunk_bytes();
-    const int min_blocks = std::max(cfg.n_expert_used * 2, 32);
-    bool class_ok = attached >= host_tier_min_viable_chunks;
-    for (const auto & lw : local) {
-        if (!lw.has_moe || lw.float_experts[0].p) continue;
-        if (!host_tier->has_layer(lw.moe_idx) || host_tier->class_active_blocks(lw.moe_idx) < min_blocks) {
-            class_ok = false;
-            break;
-        }
-    }
-    if (class_ok && mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p) {
-        if (!host_tier->has_layer(mtp.layer.moe_idx) || host_tier->class_active_blocks(mtp.layer.moe_idx) < min_blocks) {
-            class_ok = false;
-        }
-    }
-    if (!class_ok) {
-        for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
-        }
-        host_tier_partial_ram = false;
-        host_tier_scan_bypass = false;
-        host_tier_copy_back = false;
-        host_tier_discard_pages->store(false, std::memory_order_relaxed);
-        if (before > 0) {
-            std::fprintf(stderr, "nemochonk: blocks %d..%d, pinned host expert tier detached under RAM pressure\n",
-                         lo, hi - 1);
-        }
-        return false;
-    }
-
-    const size_t attached_bytes = size_t(attached) * chunk_b;
-    const bool disjoint_cb = host_tier_disjoint_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
-    const bool cb = disjoint_cb || host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
-    const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, host_tier_total_experts_b,
-                                                               cb ? host_tier_vram_bank_b : 0u);
-    const bool partial_ram = disjoint_cb || true_partial_ram;
-    const bool model_exceeds_ram =
-        host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
-    const bool discard_pages = host_tier_should_discard_pages(
-        partial_ram, attached_bytes, host_tier_total_experts_b,
-        host_tier_model_experts_b, host_ram_bytes(), model_exceeds_ram);
-
-    // Commit tier + bank state BEFORE exposing policy flags so a throw never leaves stale flags active.
-    host_tier->set_frequency_admission(true_partial_ram);
-    bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/cb,
-                        /*scan_bypass=*/true_partial_ram, /*decode_exclusive=*/true_partial_ram && !cb);
-    host_tier_partial_ram = partial_ram;
-    host_tier_scan_bypass = true_partial_ram;
-    host_tier_copy_back = cb;
-    host_tier_discard_pages->store(discard_pages, std::memory_order_relaxed);
-    host_tier_enabled_in_bank = true;
-    return true;
-}
-
-void NemoChonkCuda::fit_host_tier() {
-    if (!host_tier || !bank || host_tier->chunks() <= 0 || host_tier_min_viable_chunks > host_tier->chunks()) return;
-    const NemoChonkScopedDevice dev_guard(owner_dev);
-    const size_t chunk_b = host_tier->chunk_bytes();
-    const size_t local_ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
-    const int before = host_tier->attached_chunks();
-    const int max_target = (host_tier_target_chunks > 0)
-                               ? std::min(host_tier->chunks(), host_tier_target_chunks)
-                               : host_tier->chunks();
-    const size_t cur_avail = host_available_ram_bytes();
-    const bool want_detach = before > 0 && cur_avail < host_tier_reserve_b;
-    // Leave per-rank headroom on initial fit (preventing downstream ranks from starving upstream ranks or lazy
-    // host buffers) and 1 extra chunk of hysteresis on later re-attaches so drain_idle never oscillates.
-    const size_t attach_reserve = host_tier_fitted_once
-        ? (host_tier_reserve_b + chunk_b)
-        : (host_tier_reserve_b + (local_ranks > 1u ? local_ranks * chunk_b : size_t(0)));
-    const int target_add = !want_detach
-        ? host_tier_attach_chunks(before, max_target, host_tier_min_viable_chunks,
-                                  uint64_t(cur_avail), uint64_t(attach_reserve), uint64_t(chunk_b),
-                                  !host_tier_fitted_once, int(local_ranks))
-        : 0;
-    const bool first_fit = !host_tier_fitted_once;
-    const bool want_attach = target_add > 0;
-    host_tier_fitted_once = true;
-    if (!want_detach && !want_attach) return;
-
-    try {
-        detach_host_tier_from_bank("before fitting host expert tier");
-
-        if (want_detach) {
-            const size_t target = host_tier_reserve_b + chunk_b;
-            for (int k = host_tier->chunks() - 1; k >= 0 && host_available_ram_bytes() < target; --k) {
-                if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
-            }
-        } else {
-            // Reclaim clean GGUF page cache left over from load_weights() before faulting GiBs of 2 MiB THP
-            // chunks so Linux allocates contiguous hugepages immediately without synchronous compaction or swap.
-            const bool model_exceeds_ram =
-                host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
-            if (first_fit && model_exceeds_ram) {
-                for (const auto & m : maps) {
-                    if (m) (void)m->discard_pages();
-                }
-            }
-            // Calibrate PCIe/DDR/CPU before pinning GiBs of host RAM to avoid page-compaction jitter.
-            calibrate_cpu_lane_once();
-            int added = 0;
-            for (int k = 0; k < host_tier->chunks() && added < target_add; ++k) {
-                if (host_tier->attached(k)) continue;
-                if (host_available_ram_bytes() < attach_reserve + chunk_b) break;
-                char * m = alloc_host_tier_chunk(k, chunk_b);
-                if (!m) break;
-                try {
-                    host_tier->attach(k, m);
-                } catch (...) {
-                    free_host_tier_chunk(k, m);
-                    throw;
-                }
-                ++added;
-            }
-        }
-
-        const int attached = host_tier->attached_chunks();
-        if (!apply_host_tier_bank_policy(attached, before)) return;
-        const size_t attached_bytes = size_t(attached) * chunk_b;
-        if (attached != before) {
-            std::fprintf(stderr, "nemochonk: blocks %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s)\n",
-                         lo, hi - 1, attached, max_target, host_tier->blocks(),
-                         double(attached_bytes) / double(size_t(1) << 30),
-                         host_tier_copy_back ? ", copy-back" : (host_tier_partial_ram ? ", partial-RAM" : ""));
-        }
-    } catch (...) {
-        fail();
-        throw;
-    }
-}
-
-void NemoChonkCuda::rebalance_host_tier_across_ranks() {
-    if (!tp || tp->world() <= 1 || tp->local_ranks() != tp->world()) return;
-    const int max_steps = std::max(4, tp->world() * 2);
-    if (host_tier_rebalance_steps >= max_steps) return;
-    // Skip one post-rebalance request to let donor & receiver caches warm up before measuring misses again,
-    // preventing donor cold-start eviction spikes from triggering false reverse shifts.
-    if (host_tier_rebalance_cooldown > 0) {
-        --host_tier_rebalance_cooldown;
-        decode_disk_misses = 0;
-        return;
-    }
-    const NemoChonkScopedDevice dev_guard(owner_dev);
-    const bool has_tier = (host_tier && bank && host_tier_enabled_in_bank && host_tier->attached_chunks() > 0);
-    // Page-table VRAM for +12 host chunks (~6 GiB) is only ~24 MiB; guard >= 448 MiB decode reserve +
-    // lazy pads rather than bank_keep_free + 128 MiB so rebalancing stays active under default `--fit`.
-    const size_t rebal_vram_keep =
-        kNemoChonkMinDecodeReserve + remaining_lazy_vram_pad() + unbuilt_floor_bytes();
-    NemoChonkRebalanceRank mine{};
-    mine.attached = has_tier ? int32_t(host_tier->attached_chunks()) : 0;
-    mine.max_chunks = has_tier ? int32_t(host_tier->chunks()) : 0;
-    mine.min_viable = has_tier ? int32_t(host_tier_min_viable_chunks) : 0;
-    mine.decode_misses = decode_disk_misses;
-    mine.chunk_bytes = has_tier ? uint64_t(host_tier->chunk_bytes()) : 0u;
-    mine.vram_free = uint64_t(device_free_bytes());
-    mine.vram_keep = uint64_t(rebal_vram_keep);
-
-    std::vector<NemoChonkRebalanceRank> all(size_t(tp->world()));
-    tp->ctl_all_gather(&mine, all.data(), sizeof(mine));
-    if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
-
-    const std::vector<int> deltas = nemochonk_plan_host_tier_rebalance(all);
-    const bool any_shift = std::any_of(deltas.begin(), deltas.end(), [](int d) { return d != 0; });
-    if (!any_shift) {
-        // Decay steady-state miss counters once a large balanced window accumulates so later workload shifts
-        // are not drowned out by unbounded historical counts.
-        uint64_t tot_m = 0;
-        for (const auto & r : all) {
-            tot_m = (r.decode_misses > std::numeric_limits<uint64_t>::max() - tot_m)
-                        ? std::numeric_limits<uint64_t>::max()
-                        : (tot_m + r.decode_misses);
-        }
-        if (tot_m >= 2000u) decode_disk_misses >>= 1;
-        return;
-    }
-
-    const int my_delta = deltas[size_t(tp->rank())];
-    // Free persistent super-window pinned buffers on all ranks before checking host RAM in Phase 1/2.
-    if (drain_streams()) sw_cache.release();
-
-    // Phase 1: donor rank detaches chunks and frees pinned RAM BEFORE receiver allocates.
-    uint64_t freed_bytes = 0;
-    int donor_before = 0;
-    if (my_delta < 0) {
-        donor_before = host_tier->attached_chunks();
-        const size_t chunk_b = host_tier->chunk_bytes();
-        detach_host_tier_from_bank("during host-tier rebalance (donor)");
-        int detached = 0;
-        for (int k = host_tier->chunks() - 1; k >= 0 && detached < -my_delta; --k) {
-            if (!host_tier->attached(k)) continue;
-            free_host_tier_chunk(k, host_tier->detach(k));
-            freed_bytes += uint64_t(chunk_b);
-            ++detached;
-        }
-        const int attached = host_tier->attached_chunks();
-        (void)apply_host_tier_bank_policy(attached, donor_before);
-        host_tier_target_chunks = host_tier->attached_chunks();
-    }
-
-    // Barrier 1: confirm exact bytes freed by donor before receiver pins them.
-    std::vector<uint64_t> all_freed(size_t(tp->world()), 0);
-    tp->ctl_all_gather(&freed_bytes, all_freed.data(), sizeof(freed_bytes));
-    if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
-    uint64_t total_freed = 0;
-    for (uint64_t b : all_freed) total_freed += b;
-
-    // Phase 2: receiver rank pins up to the freed byte budget while guarding host RAM and VRAM page-table headroom.
-    uint64_t pinned_bytes = 0;
-    if (my_delta > 0 && total_freed >= host_tier->chunk_bytes()) {
-        const int before = host_tier->attached_chunks();
-        const size_t chunk_b = host_tier->chunk_bytes();
-        const int can_add = std::min(my_delta, int(total_freed / chunk_b));
-        const size_t vram_floor = rebal_vram_keep + (size_t(64) << 20);
-        if (can_add > 0 &&
-            host_available_ram_bytes() >= host_tier_reserve_b + chunk_b &&
-            device_free_bytes() > vram_floor) {
-            detach_host_tier_from_bank("during host-tier rebalance (receiver)");
-            int added = 0;
-            for (int k = 0; k < host_tier->chunks() && added < can_add; ++k) {
-                if (host_tier->attached(k)) continue;
-                if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;
-                if (device_free_bytes() <= vram_floor) break;
-                char * m = alloc_host_tier_chunk(k, chunk_b);
-                if (!m) break;
-                try {
-                    host_tier->attach(k, m);
-                } catch (...) {
-                    free_host_tier_chunk(k, m);
-                    throw;
-                }
-                pinned_bytes += uint64_t(chunk_b);
-                ++added;
-            }
-            const int attached = host_tier->attached_chunks();
-            if (apply_host_tier_bank_policy(attached, before) && added > 0) {
-                std::fprintf(stderr,
-                             "nemochonk: blocks %d..%d, host-tier rebalance receiver %d -> %d chunks (+%.2f GiB; misses=%llu)\n",
-                             lo, hi - 1, before, attached, double(pinned_bytes) / double(size_t(1) << 30),
-                             static_cast<unsigned long long>(mine.decode_misses));
-            }
-            host_tier_target_chunks = std::max(host_tier_target_chunks, host_tier->attached_chunks());
-        }
-    }
-
-    // Barrier 2: report exact bytes pinned by receiver so donor reclaims any unpinned remainder (zero net loss).
-    std::vector<uint64_t> all_pinned(size_t(tp->world()), 0);
-    tp->ctl_all_gather(&pinned_bytes, all_pinned.data(), sizeof(pinned_bytes));
-    if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
-    uint64_t total_pinned = 0;
-    for (uint64_t b : all_pinned) total_pinned += b;
-
-    if (my_delta < 0 && freed_bytes > 0) {
-        const size_t chunk_b = host_tier->chunk_bytes();
-        const uint64_t unpinned = freed_bytes > total_pinned ? (freed_bytes - total_pinned) : 0u;
-        const int reclaim = int(unpinned / chunk_b);
-        if (reclaim > 0 && host_available_ram_bytes() >= host_tier_reserve_b + chunk_b) {
-            const int cur_before = host_tier->attached_chunks();
-            detach_host_tier_from_bank("during host-tier rebalance (donor reclaim)");
-            int added = 0;
-            for (int k = 0; k < host_tier->chunks() && added < reclaim; ++k) {
-                if (host_tier->attached(k)) continue;
-                if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;
-                char * m = alloc_host_tier_chunk(k, chunk_b);
-                if (!m) break;
-                try {
-                    host_tier->attach(k, m);
-                } catch (...) {
-                    free_host_tier_chunk(k, m);
-                    throw;
-                }
-                ++added;
-            }
-            const int attached = host_tier->attached_chunks();
-            (void)apply_host_tier_bank_policy(attached, cur_before);
-            host_tier_target_chunks = host_tier->attached_chunks();
-        }
-        const int final_attached = host_tier->attached_chunks();
-        if (final_attached < donor_before) {
-            std::fprintf(stderr,
-                         "nemochonk: blocks %d..%d, host-tier rebalance donor %d -> %d chunks (-%.2f GiB; misses=%llu)\n",
-                         lo, hi - 1, donor_before, final_attached,
-                         double(size_t(donor_before - final_attached) * chunk_b) / double(size_t(1) << 30),
-                         static_cast<unsigned long long>(mine.decode_misses));
-        }
-    }
-
-    // Lockstep across all ranks so the step counter, cooldown, and miss window stay identical cluster-wide.
-    decode_disk_misses = 0;
-    if (total_pinned > 0) {
-        ++host_tier_rebalance_steps;
-        host_tier_rebalance_cooldown = 1;
-    }
 }
 
 int NemoChonkCuda::bank_capacity_for_layer(int layer) const {

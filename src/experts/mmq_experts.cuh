@@ -28,6 +28,7 @@ namespace tqllm_cuda {
 namespace {
 struct DevInfo { int id = 0, cc = 0, nsm = 0; size_t smpbo = 0; };
 const DevInfo & dev_info() {
+    // Cache and 64-bit raised_mask below assume <= 64 GPUs per host; dev >= 64 (or query failure) falls back to slot 0.
     static thread_local DevInfo d[64];
     int id = 0;
     if (cudaGetDevice(&id) != cudaSuccess || id < 0 || id >= 64) { (void) cudaGetLastError(); id = 0; }

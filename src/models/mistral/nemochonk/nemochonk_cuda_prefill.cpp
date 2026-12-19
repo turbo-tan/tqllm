@@ -258,13 +258,14 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         // Any window with W <= chunk stays resident in GPU `streams_buf` (zero h_host, zero D2H/H2D bounce).
         // For medium windows (chunk < W <= 4096), keep streams resident in a temporary VRAM allocation when
         // free VRAM has >= 320 MiB headroom above unbuilt banks + lazy KV pads (eliminates 100% of PCIe/CPU
-        // stream bounce across all 52 layers on T2/T3).
+        // stream bounce across all 52 layers on incremental prefills).
+        const uint32_t sw_horizon = uint32_t(wpos + W);
         bool in_vram_streams = (W <= chunk);
         if (!in_vram_streams && W <= 4096) {
             const size_t stream_vram_b = size_t(W) * h_stride * sizeof(float);
             const size_t free_v = device_free_bytes();
-            const size_t unbuilt_b = unbuilt_floor_bytes();
-            const size_t lazy_b = remaining_lazy_vram_pad();
+            const size_t unbuilt_b = unbuilt_planned_bytes();
+            const size_t lazy_b = remaining_lazy_vram_pad(sw_horizon);
             const size_t keep_pad = std::max(size_t(320) << 20, unbuilt_b + lazy_b + (size_t(256) << 20));
             if (free_v > keep_pad + stream_vram_b) {
                 void * p = nullptr;
@@ -288,17 +289,16 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 }
             }
         }
-        const size_t local_ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
         cudaStream_t copy_s = bank_miss_stream ? bank_miss_stream : (miss_stream ? miss_stream.get() : s());
         bool allow_streams_alt = false;
         if (!in_vram_streams && copy_s != s() && M >= 2) {
             const size_t alt_b = size_t(chunk) * h_stride * sizeof(float);
             const size_t free_v = device_free_bytes();
-            const size_t need_pad = unbuilt_floor_bytes() + remaining_lazy_vram_pad() + (size_t(160) << 20);
+            const size_t need_pad = unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) + (size_t(160) << 20);
             if (free_v > need_pad + alt_b) allow_streams_alt = true;
         }
         sp.allocate(W, chunk, H, S, L, E, K, s(), sw_cache, nvme_wave_slots, max_slot_b,
-                    in_vram_streams, any_cpu_layer, pinned_cpu_x, local_ranks, M, allow_streams_alt);
+                    in_vram_streams, any_cpu_layer, pinned_cpu_x, M, allow_streams_alt);
         struct TempDequantScratchGuard {
             __half *& ptr; size_t & elems; __half * orig_ptr; size_t orig_elems;
             MixedExpertCache * cache = nullptr; bool attached_scratch = false;
@@ -310,14 +310,16 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         const bool want_dq = (!dequant_half && dequant_half_max_elems > 0 && W > 288);
         const bool want_ext_scr = (bank && bank->transient_scratch_slots() == 0 && sw_transient_slots >= 2 &&
                                    max_slot_b > 0 && host_tier_enabled_in_bank && host_tier);
-        size_t sw_lazy_pad = remaining_lazy_vram_pad();
+        size_t sw_lazy_pad = remaining_lazy_vram_pad(sw_horizon);
         if (!gdp_states.empty() && !verify_snapshots_ready) {
             const size_t snap_b = gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
             sw_lazy_pad = (sw_lazy_pad > snap_b) ? (sw_lazy_pad - snap_b) : 0u;
         }
+        const size_t borrow_pad = unbuilt_planned_bytes() + sw_lazy_pad +
+                                  nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve);
         const bool shared_dq_scratch = sp.borrow_dequant_and_scratch(
             want_dq, dequant_half_max_elems, want_ext_scr, sw_transient_slots, max_slot_b,
-            device_free_bytes(), unbuilt_floor_bytes() + sw_lazy_pad + (size_t(64) << 20),
+            device_free_bytes(), borrow_pad,
             dequant_half, dequant_half_elems, bank.get(), temp_dq_guard.attached_scratch);
         const bool async_stream_io =
             (!in_vram_streams && sp.streams_alt != nullptr && (sp.h_host_reg || sp.h_stage_ready) && copy_s != s());
@@ -364,6 +366,20 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                              pm.hc_ffn_write, H, nw, s());
         };
 
+        auto sync_event_polling = [](cudaEvent_t ev, const char * what, const std::function<void()> & poll_fn) {
+            if (!poll_fn) {
+                nemochonk_check(cudaEventSynchronize(ev), what);
+                return;
+            }
+            for (;;) {
+                const cudaError_t st = cudaEventQuery(ev);
+                if (st == cudaSuccess) return;
+                if (st != cudaErrorNotReady) nemochonk_check(st, what);
+                poll_fn();
+                std::this_thread::sleep_for(std::chrono::microseconds(25));
+            }
+        };
+
         auto flush_h_out = [&]() {
             if (sp.h_host_reg) {
                 for (int b = 0; b < 2; ++b) {
@@ -395,18 +411,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             }
             const size_t b = size_t(slot_idx & 1);
             if (sp.h_in_pending[b]) {
-                if (poll_fn) {
-                    for (;;) {
-                        const cudaError_t st = cudaEventQuery(sp.h_in_ev[b]);
-                        if (st == cudaSuccess) break;
-                        if (st != cudaErrorNotReady) nemochonk_check(st, "polling super-window stream H2D staging");
-                        poll_fn();
-                        std::this_thread::sleep_for(std::chrono::microseconds(25));
-                    }
-                } else {
-                    nemochonk_check(cudaEventSynchronize(sp.h_in_ev[b]),
-                                    "waiting for prior super-window stream H2D staging");
-                }
+                sync_event_polling(sp.h_in_ev[b], "waiting for prior super-window stream H2D staging", poll_fn);
                 sp.h_in_pending[b] = false;
             }
             std::memcpy(sp.h_in_stage[b], sp.h_host + size_t(woff) * h_stride, bytes);
@@ -427,18 +432,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             }
             const size_t b = size_t(slot_idx & 1);
             if (sp.h_out_pending[b]) {
-                if (poll_fn) {
-                    for (;;) {
-                        const cudaError_t st = cudaEventQuery(sp.h_out_ev[b]);
-                        if (st == cudaSuccess) break;
-                        if (st != cudaErrorNotReady) nemochonk_check(st, "polling super-window stream D2H staging");
-                        poll_fn();
-                        std::this_thread::sleep_for(std::chrono::microseconds(25));
-                    }
-                } else {
-                    nemochonk_check(cudaEventSynchronize(sp.h_out_ev[b]),
-                                    "waiting for prior super-window stream D2H staging");
-                }
+                sync_event_polling(sp.h_out_ev[b], "waiting for prior super-window stream D2H staging", poll_fn);
                 std::memcpy(sp.h_host + size_t(sp.h_out_woff[b]) * h_stride,
                             sp.h_out_stage[b],
                             size_t(sp.h_out_nw[b]) * h_stride * sizeof(float));
@@ -453,8 +447,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         };
 
         // Router-guided Pass-A NVMe overlap state: once sub-chunk 0's router IDs land in sp.pinned_ids,
-        // reads ONLY confirmed-active cold experts of the current MoE layer into free HostTier blocks (T1)
-        // and both nvme_stage[0..1] pre-wave buffers (T1/T2/T3) in parallel with Pass A (mixer + shared FFN).
+        // reads ONLY confirmed-active cold experts of the current MoE layer into free HostTier blocks
+        // and both nvme_stage[0..1] pre-wave buffers in parallel with Pass A (mixer + shared FFN).
         // Zero blind reads, zero wasted NVMe I/O, and multi-GPU NVMe stays strictly serialized after R0 relay.
         const bool can_pass_a_nvme = sp.nvme_stage_ready && host_tier_scan_bypass &&
                                      host_tier_enabled_in_bank && host_tier && bank &&
@@ -498,12 +492,14 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         };
 
         int bg_cold_mi = -1, bg_cold_e = 0;
+        std::vector<uint8_t> bg_cold_exhausted(size_t(std::max(1, n_local_moe)), 0u);
         auto pick_cold_target_mi = [&](int start_blk) -> int {
             for (int blk2 = start_blk; blk2 < hi; ++blk2) {
                 const auto & lw2 = local[size_t(blk2 - lo)];
                 if (!lw2.has_moe || lw2.float_experts[0].p) continue;
                 const int mi2 = lw2.moe_idx;
-                if (mi2 >= 0 && host_tier->has_layer(mi2) &&
+                if (mi2 >= 0 && size_t(mi2) < bg_cold_exhausted.size() && !bg_cold_exhausted[size_t(mi2)] &&
+                    host_tier->has_layer(mi2) &&
                     host_tier->layer_resident(mi2) < host_tier->layer_blocks_share(mi2) &&
                     host_tier->safe_free_blocks(mi2) > 0) {
                     return mi2;
@@ -511,7 +507,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             }
             if (mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p) {
                 const int mi2 = mtp.layer.moe_idx;
-                if (mi2 >= 0 && host_tier->has_layer(mi2) &&
+                if (mi2 >= 0 && size_t(mi2) < bg_cold_exhausted.size() && !bg_cold_exhausted[size_t(mi2)] &&
+                    host_tier->has_layer(mi2) &&
                     host_tier->layer_resident(mi2) < host_tier->layer_blocks_share(mi2) &&
                     host_tier->safe_free_blocks(mi2) > 0) {
                     return mi2;
@@ -545,7 +542,11 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     if (host_tier->peek(bg_cold_mi, bg_cold_e) >= 0) continue;
                     fill_ids.push_back(bg_cold_e);
                 }
-                if (fill_ids.empty()) { bg_cold_mi = -1; return; }
+                if (fill_ids.empty()) {
+                    if (size_t(bg_cold_mi) < bg_cold_exhausted.size()) bg_cold_exhausted[size_t(bg_cold_mi)] = 1u;
+                    bg_cold_mi = -1;
+                    continue;
+                }
                 if (prof_sw) sw_pass_a_nvme_exps += uint64_t(fill_ids.size());
                 bank->begin_host_tier_read_into(bg_cold_mi, fill_ids, nullptr, 0, /*admit_free=*/true, pass_a_guard.job);
                 pass_a_target_mi = bg_cold_mi;
@@ -661,7 +662,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 }
 
                 // Case B: Confirmed-active pre-wave into sp.nvme_stage[0] and sp.nvme_stage[1] (up to 48 experts
-                // completely hidden behind Pass A on T1/T2/T3 with zero wasted reads and zero pa_wait!).
+                // overlapped behind Pass A with zero wasted reads and zero Pass-A wait stalls).
                 // On cold layers (`!b_ready`), skip launching a brand-new pre-wave in the final 2 sub-chunks
                 // so `seed_lot` does not stall waiting for it to finish.
                 if (!b_ready && pa_gpu_wi + 2 >= M) return;
@@ -690,17 +691,10 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             };
 
             auto sync_event_with_pass_a_poll = [&](cudaEvent_t ev) {
-                if (!layer_pa_nvme || !nvme_rank_turn) {
-                    nemochonk_check(cudaEventSynchronize(ev), "waiting for super-window event");
-                    return;
-                }
-                for (;;) {
-                    const cudaError_t st = cudaEventQuery(ev);
-                    if (st == cudaSuccess) return;
-                    if (st != cudaErrorNotReady) nemochonk_check(st, "polling super-window event");
-                    poll_pass_a_router_nvme();
-                    std::this_thread::sleep_for(std::chrono::microseconds(25));
-                }
+                const std::function<void()> fn =
+                    (layer_pa_nvme && nvme_rank_turn) ? std::function<void()>([&]() { poll_pass_a_router_nvme(); })
+                                                      : std::function<void()>{};
+                sync_event_polling(ev, "waiting for super-window event", fn);
             };
 
             // On non-MoE dense/DSA layers during large cold prefills (W >= 4096), keep NVMe continuously
@@ -735,17 +729,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     return;
                 }
                 if (sp.h_in_pending[slot]) {
-                    if (poll_fn) {
-                        for (;;) {
-                            const cudaError_t st = cudaEventQuery(sp.h_in_ev[slot]);
-                            if (st == cudaSuccess) break;
-                            if (st != cudaErrorNotReady) nemochonk_check(st, "polling async Pass-A H2D stage");
-                            poll_fn();
-                            std::this_thread::sleep_for(std::chrono::microseconds(25));
-                        }
-                    } else {
-                        nemochonk_check(cudaEventSynchronize(sp.h_in_ev[slot]), "waiting for async Pass-A H2D stage");
-                    }
+                    sync_event_polling(sp.h_in_ev[slot], "waiting for async Pass-A H2D stage", poll_fn);
                     sp.h_in_pending[slot] = false;
                 }
                 std::memcpy(sp.h_in_stage[slot], sp.h_host + size_t(woff_t) * h_stride, bytes);
@@ -914,18 +898,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             sp.dev_d2h_pending[cur_slot] = true;
                         } else {
                             if (sp.h_out_pending[cur_slot]) {
-                                if (pa_poll) {
-                                    for (;;) {
-                                        const cudaError_t st = cudaEventQuery(sp.h_out_ev[cur_slot]);
-                                        if (st == cudaSuccess) break;
-                                        if (st != cudaErrorNotReady) nemochonk_check(st, "polling async Pass-A D2H stage");
-                                        pa_poll();
-                                        std::this_thread::sleep_for(std::chrono::microseconds(25));
-                                    }
-                                } else {
-                                    nemochonk_check(cudaEventSynchronize(sp.h_out_ev[cur_slot]),
-                                                    "waiting for async Pass-A D2H stage");
-                                }
+                                sync_event_polling(sp.h_out_ev[cur_slot], "waiting for async Pass-A D2H stage", pa_poll);
                                 std::memcpy(sp.h_host + size_t(sp.h_out_woff[cur_slot]) * h_stride,
                                             sp.h_out_stage[cur_slot],
                                             size_t(sp.h_out_nw[cur_slot]) * h_stride * sizeof(float));
@@ -1215,8 +1188,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
 
                     // On a freshly-bootstrapped cold layer (only 8/bank_cap slots filled), fill the remaining
                     // empty VRAM bank slots directly from already-RAM-resident hottest experts (0 extra NVMe reads,
-                    // 0 extra H2D/compute, and releases those HostTier blocks back for subsequent NVMe admissions!),
-                    // eliminating Turn-1 decode cold-bank sync_prom stalls and ~4000 cold misses.
+                    // 0 extra H2D/compute, and releases those HostTier blocks back for subsequent NVMe admissions),
+                    // avoiding immediate cold-bank decode stalls and promotion misses.
                     std::vector<int> warm_ram_lot;
                     if (bootstrapped_cold && use_nvme_pipe && host_tier && bank_cap > seed_lot_n && !cold_uniq.empty()) {
                         std::vector<int> ram_pool;
@@ -1288,8 +1261,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     // Sort NVMe cold experts by ascending expert ID for sequential GGUF file offsets.
                     std::sort(lot_cold_ids.begin(), lot_cold_ids.end());
 
-                    // Concurrent CPU-lane offload for lightest RAM-resident cold experts (runs completely in
-                    // parallel with GPU VRAM hits + PCIe scratch waves + NVMe reads; cuts T2/T3/T4 ram_gpu 2x-3x).
+                    // Concurrent CPU-lane offload for lightest RAM-resident cold experts (runs in parallel with
+                    // GPU VRAM hits, PCIe scratch waves, and NVMe reads to reduce RAM-hit GPU staging latency).
                     // Leave 2 physical cores free for ReadPool when NVMe is active and account for shared DDR4
                     // contention so CPU finishes ahead of GPU/NVMe (cpu_wait ~ 0 ms, zero ReadPool starvation).
                     // Declared AFTER `pin_guard` so unwinding waits for CPU threads BEFORE unpinning HostTier blocks.
@@ -1797,10 +1770,10 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         }
                         // Join CPU-lane offload BEFORE unpinning HostTier blocks!
                         finish_cpu_offload();
-                        if (n_scr_waves > 0 || !pin_guard.ext_blocks.empty()) pin_guard.unpin_now();
+                        pin_guard.unpin_now();
 
                         const int rem_blocks = (host_tier_enabled_in_bank && host_tier)
-                            ? std::max(0, host_tier->class_active_blocks(mi) - int(pin_guard.ext_blocks.size()))
+                            ? std::max(0, host_tier->class_active_blocks(mi))
                             : cold_wave;
                         const int avail_blocks = (host_tier_enabled_in_bank && host_tier)
                             ? std::max(1, rem_blocks / ((!host_tier_scan_bypass && host_tier_copy_back) ? 2 : 1))

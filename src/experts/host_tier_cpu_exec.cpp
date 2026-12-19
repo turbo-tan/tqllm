@@ -534,28 +534,6 @@ int HostTierCpuExec::default_threads() {
     return std::clamp(phys, 1, 32);
 }
 
-std::vector<int> HostTierCpuExec::io_reader_pin_order(int max_readers) {
-    if (max_readers <= 0) return {};
-    int phys = 0;
-    auto order = discover_cpu_pin_order(phys);
-    if (order.empty() || phys <= 0) return {};
-    std::vector<int> out;
-    out.reserve(size_t(max_readers));
-    // Prefer the last 2 physical cores (yielded by cpu_exec when disk I/O is active), then SMT
-    // siblings in reverse core order so ReadPool stays maximally disjoint from compute cores 0..phys-3.
-    const int n_tail = std::min(2, phys);
-    for (int i = phys - n_tail; i < phys && int(out.size()) < max_readers; ++i) {
-        out.push_back(order[size_t(i)]);
-    }
-    for (int i = int(order.size()) - 1; i >= phys && int(out.size()) < max_readers; --i) {
-        out.push_back(order[size_t(i)]);
-    }
-    for (int i = phys - n_tail - 1; i >= 0 && int(out.size()) < max_readers; --i) {
-        out.push_back(order[size_t(i)]);
-    }
-    return out;
-}
-
 bool HostTierCpuExec::supports_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff) {
     ResolvedProj rg, ru, rd;
     return resolve_layer(desc, hidden, ff, rg, ru, rd);
@@ -1037,7 +1015,7 @@ void HostTierCpuExec::dispatch_stage(int n_items, const std::function<void(int)>
 }
 
 void HostTierCpuExec::run(const HostTierCpuLayerDesc & desc, const float * x_f32, int n_tokens,
-                          const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16, int max_threads) {
+                          const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16) {
     if (async_active_) throw std::logic_error("HostTierCpuExec: run while async job is active");
     if (n_asg <= 0) return;
     int pin_cpu = -1;
@@ -1049,12 +1027,6 @@ void HostTierCpuExec::run(const HostTierCpuLayerDesc & desc, const float * x_f32
     }
 #endif
     const ScopedCorePin pin(pin_cpu);
-    struct CapGuard {
-        int & ref;
-        int prev;
-        ~CapGuard() noexcept { ref = prev; }
-    } cap_guard{active_threads_cap_, active_threads_cap_};
-    active_threads_cap_ = max_threads > 0 ? std::clamp(max_threads, 1, threads_) : 0;
     run_impl(desc, x_f32, n_tokens, asgs, n_asg, out_bf16);
 }
 
@@ -1328,6 +1300,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         if (int(x3_pd_.size()) < ne) x3_pd_.resize(size_t(ne));
     }
     const bool share_gu = rg.uses_q8 && ru.uses_q8 && (ru.act_block == rg.act_block);
+    const bool g_mxfp4 = rg.kind == ProjKind::KQuant && rg.type == cpu::kMxfp4Split;
+    const bool u_mxfp4 = ru.kind == ProjKind::KQuant && ru.type == cpu::kMxfp4Split;
     const int up_x_base = (ru.uses_q8 && !share_gu) ? n_tokens : 0;
     if (rg.uses_q8 || ru.uses_q8) {
         if (int(kq_x_.size()) < n_tokens * 2) kq_x_.resize(size_t(n_tokens) * 2u);
@@ -1335,9 +1309,11 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             if (!tok_used[size_t(t)]) continue;
             if (rg.uses_q8)
                 cpu::quantize_x(x_f32 + size_t(t) * size_t(H_), H_, kq_x_[size_t(t)], rg.act_block,
-                                share_gu ? (rg.needs_qk || ru.needs_qk) : rg.needs_qk);
+                                share_gu ? (rg.needs_qk || ru.needs_qk) : rg.needs_qk,
+                                share_gu ? (g_mxfp4 || u_mxfp4) : g_mxfp4);
             if (ru.uses_q8 && !share_gu)
-                cpu::quantize_x(x_f32 + size_t(t) * size_t(H_), H_, kq_x_[size_t(n_tokens + t)], ru.act_block, ru.needs_qk);
+                cpu::quantize_x(x_f32 + size_t(t) * size_t(H_), H_, kq_x_[size_t(n_tokens + t)], ru.act_block,
+                                ru.needs_qk, u_mxfp4);
         }
     }
     if (rg.kind == ProjKind::X3 || ru.kind == ProjKind::X3) {

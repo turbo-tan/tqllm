@@ -1538,52 +1538,85 @@ void async_read_into_cold_evict_admission() {
             "T25: final detach succeeds with zero leaked pins");
 }
 
-static void per_layer_floor_protects_priority_layer() {
-    // 2 layers sharing 6 blocks; layer 1 gets an explicit floor of 4 blocks (e.g., MTP protection).
-    constexpr size_t kBlk = 128;
-    std::vector<char> mem(6 * kBlk);
-    HostExpertTier tier(2, 16, {kBlk, kBlk}, mem.data(), mem.size(),
-                        [](int l, int e, char * dst) { std::memset(dst, char(l * 32 + e + 1), kBlk); }, 2);
-    tier.set_frequency_admission(true);
-    tier.set_layer_floor(1, 4);
-    tier.ensure(1, {0, 1, 2, 3}, {});
-    tier.ensure(0, {0, 1}, {});
-    tier.unpin_all();
-    tier.complete(tier.mark() + 1);
-    require(tier.layer_resident(1) == 4 && tier.layer_resident(0) == 2, "T26: initial split 4+2");
-    // Credit layer 0 experts heavily so layer 1's residents have much lower frequency.
-    for (int e : {0, 1}) tier.credit(0, e, 20);
-    for (int e : {2, 3, 4}) {
-        tier.credit(0, e, 25);
-        tier.ensure(0, {e}, {});
+static void raw_part_loader_and_row_major_flags() {
+    // Verify set_raw_part_loader + ptr_row_major for both inline (readers=1) and ReadPool (readers=4) paths,
+    // plus opt-in set_reader_low_priority(true) smoke coverage.
+    constexpr size_t kPart = 100;
+    constexpr size_t kBlk = 3 * kPart;
+    for (int readers : {1, 4}) {
+        std::vector<char> mem(3 * kBlk, 0);
+        std::atomic<int> col_calls{0}, raw_calls{0};
+        HostExpertTier tier(1, 16, {kBlk}, mem.data(), mem.size(),
+                            [](int, int, char *) { throw std::logic_error("whole loader unused when part loader set"); },
+                            readers);
+        tier.set_frequency_admission(true);
+        tier.set_reader_low_priority(true);
+        tier.set_part_loader(3, [&](int, int e, int p, char * dst) {
+            col_calls.fetch_add(1, std::memory_order_relaxed);
+            std::memset(dst + size_t(p) * kPart, char(0x10 + e * 3 + p), kPart);
+        });
+        tier.set_raw_part_loader([&](int, int e, int p, char * dst) {
+            raw_calls.fetch_add(1, std::memory_order_relaxed);
+            std::memset(dst + size_t(p) * kPart, char(0x80 + e * 3 + p), kPart);
+        });
+
+        // 1) begin_read_into: 3 free blocks admit {0,1,2} via part_load_ (row_major=0); overflow {3,4,3}
+        //    streams into staging via raw_part_load_ (row_major=1) with duplicate ID 3 deduplicated.
+        std::vector<char> stage(6 * kBlk, 0);
+        HostExpertTier::ReadIntoJob job{};
+        tier.begin_read_into(0, {0, 1, 2, 3, 4, 3}, stage.data(), kBlk, /*admit_free=*/true, job);
+        tier.finish_read_into(job);
+        require(job.ptrs.size() == 6 && job.ptr_row_major.size() == 6, "T26: read_into vector sizes");
+        require(job.ptr_row_major[0] == 0 && job.ptr_row_major[1] == 0 && job.ptr_row_major[2] == 0,
+                "T26: admitted read_into experts marked col-major (0)");
+        require(job.ptr_row_major[3] == 1 && job.ptr_row_major[4] == 1 && job.ptr_row_major[5] == 1,
+                "T26: staged overflow read_into experts marked row-major (1)");
+        require(job.ptrs[3] == job.ptrs[5], "T26: duplicate staged ID shares single pointer");
+        for (int e : {0, 1, 2}) {
+            require(tier.peek(0, e) >= 0, "T26: admitted expert present in HostTier");
+            for (int p = 0; p < 3; ++p) {
+                require(job.ptrs[size_t(e)][size_t(p) * kPart] == char(0x10 + e * 3 + p),
+                        "T26: admitted read_into bytes came from part_load_");
+            }
+        }
+        for (size_t idx : {size_t(3), size_t(4), size_t(5)}) {
+            const int e = (idx == 4) ? 4 : 3;
+            require(tier.peek(0, e) < 0, "T26: staged expert not admitted");
+            for (int p = 0; p < 3; ++p) {
+                require(job.ptrs[idx][size_t(p) * kPart] == char(0x80 + e * 3 + p),
+                        "T26: staged read_into bytes came from raw_part_load_");
+            }
+        }
+        require(col_calls.load() == 9 && raw_calls.load() == 6,
+                "T26: 3 admitted x 3 parts (col) + 2 unique staged x 3 parts (raw)");
+        tier.unpin_ext_blocks(0, job.ext_blocks);
+        tier.complete(tier.mark() + 1);
+
+        // 2) begin_cpu_lane_fetch: {0} RAM hit (row_major=0), {5} 1-shot cold miss bypassed into scratch
+        //    (raw_part_load_, row_major=1), {6} hot miss admitted (part_load_, row_major=0), duplicate {5} (1).
+        for (int e : {0, 1, 2}) tier.credit(0, e, 5);
+        tier.credit(0, 6, 10);
+        col_calls.store(0);
+        raw_calls.store(0);
+        HostExpertTier::CpuLaneFetch f{};
+        tier.begin_cpu_lane_fetch(0, {0, 5, 6, 5}, {}, f);
+        tier.finish_cpu_lane_fetch(f);
+        require(f.ptrs.size() == 4 && f.ptr_row_major.size() == 4, "T26: cpu_lane_fetch sizes");
+        require(f.ptr_row_major[0] == 0 && f.ptr_row_major[1] == 1 &&
+                f.ptr_row_major[2] == 0 && f.ptr_row_major[3] == 1,
+                "T26: cpu_lane_fetch ptr_row_major flags exact for hit/bypass/admit/dup");
+        require(f.ptrs[1] == f.ptrs[3], "T26: duplicate bypassed miss shares scratch pointer");
+        require(tier.peek(0, 5) < 0 && tier.peek(0, 6) >= 0, "T26: cold 5 bypassed, hot 6 admitted");
+        for (int p = 0; p < 3; ++p) {
+            require(f.ptrs[0][size_t(p) * kPart] == char(0x10 + 0 * 3 + p), "T26: hit 0 bytes col-major");
+            require(f.ptrs[1][size_t(p) * kPart] == char(0x80 + 5 * 3 + p), "T26: bypassed 5 bytes raw row-major");
+            require(f.ptrs[2][size_t(p) * kPart] == char(0x10 + 6 * 3 + p), "T26: admitted 6 bytes col-major");
+        }
+        require(col_calls.load() == 3 && raw_calls.load() == 3,
+                "T26: 1 admitted x 3 parts (col) + 1 unique bypassed x 3 parts (raw)");
         tier.unpin_all();
         tier.complete(tier.mark() + 1);
     }
-    require(tier.layer_resident(1) == 4, "T26: layer 1 floor (4) never stolen by higher-freq layer 0");
-    for (int e = 0; e < 4; ++e) require(tier.peek(1, e) >= 0, "T26: layer 1 floor residents intact");
-    // Layer 1 itself can still replace its own residents when above/at floor without deadlock.
-    tier.credit(1, 4, 10);
-    tier.ensure(1, {4}, {});
-    tier.unpin_all();
-    tier.complete(tier.mark() + 1);
-    require(tier.layer_resident(1) == 4 && tier.peek(1, 4) >= 0, "T26: same-layer replacement works at floor");
-
-    // Below-floor warmup: layer 1 starts with 2 blocks (< floor 4) while layer 0 holds 4 hot blocks.
-    // Even a first-time cold miss on layer 1 admits toward its explicit floor by reclaiming from above-floor layer 0.
-    HostExpertTier tier2(2, 16, {kBlk, kBlk}, mem.data(), mem.size(),
-                         [](int l, int e, char * dst) { std::memset(dst, char(l * 32 + e + 1), kBlk); }, 2);
-    tier2.set_frequency_admission(true);
-    tier2.set_layer_floor(1, 4);
-    tier2.ensure(0, {0, 1, 2, 3}, {});
-    tier2.ensure(1, {0, 1}, {});
-    tier2.unpin_all();
-    tier2.complete(tier2.mark() + 1);
-    for (int e = 0; e < 4; ++e) tier2.credit(0, e, 20);
-    tier2.ensure(1, {2, 3}, {});
-    tier2.unpin_all();
-    tier2.complete(tier2.mark() + 1);
-    require(tier2.layer_resident(1) == 4 && tier2.layer_resident(0) == 2,
-            "T26: below-floor priority layer warms up to its explicit floor on first miss");
 }
 
 int main() {
@@ -1595,7 +1628,7 @@ int main() {
         exception_safety_and_abort_cleanup(); multiclass_freq_aging_and_find_pinned();
         unique_storage_read_tracking(); deficit_weighted_class_packing(); async_read_into_and_admit();
         cpu_lane_fetch_two_pass_protects_same_batch_hits(); surplus_free_and_released_reclamation();
-        async_read_into_cold_evict_admission(); per_layer_floor_protects_priority_layer();
+        async_read_into_cold_evict_admission(); raw_part_loader_and_row_major_flags();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;

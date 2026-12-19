@@ -1078,10 +1078,10 @@ void quantize_x_range(const float * x, int col0, int len, Xq & out) {
     }
 }
 
-void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk) {
+void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk, bool pack_mxfp4) {
     quantize_x_prepare(out, cols, block);
     quantize_x_range(x, 0, cols, out);
-    if (block == 32 && cols > 0 && (cols & 63) == 0) {
+    if (pack_mxfp4 && block == 32 && cols > 0 && (cols & 63) == 0) {
         const size_t half = size_t(cols >> 1);
         out.mx_slo.resize(half);
         out.mx_shi.resize(half);
@@ -1107,6 +1107,12 @@ void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk) {
             }
         }
         return;
+    }
+    if (!out.mx_slo.empty()) {
+        out.mx_slo.clear();
+        out.mx_shi.clear();
+        out.mx_alo.clear();
+        out.mx_ahi.clear();
     }
     if (!fill_qk || block != 256) return;
     // K order (kpack.hpp): per 64 values, byte i of each 32-value group's nibbles holds element P(i) (low) and P(i) + 4

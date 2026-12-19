@@ -775,14 +775,18 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                 const size_t cnt = std::min(size_t(scr_half), gpu_u.size() - beg);
                 std::vector<int> we;
                 std::vector<const char *> wp;
+                std::vector<uint8_t> wrm;
                 we.reserve(cnt);
                 wp.reserve(cnt);
+                const bool has_rm = !fetch.ptr_row_major.empty();
+                if (has_rm) wrm.reserve(cnt);
                 for (size_t i = 0; i < cnt; ++i) {
                     const size_t u = gpu_u[beg + i];
                     we.push_back(miss_uniq_ids[u]);
                     wp.push_back(fetch.ptrs[u]);
+                    if (has_rm) wrm.push_back(u < fetch.ptr_row_major.size() ? fetch.ptr_row_major[u] : 0u);
                 }
-                return bank->stage_transient_scratch(mi, we, wp, grp);
+                return bank->stage_transient_scratch(mi, we, wp, grp, has_rm ? wrm.data() : nullptr);
             };
             int cur_grp = (scr_wave_seq++) & 1;
             MixedExpertCache::TransientScratchBatch cur_b = stage_wave(0, cur_grp);

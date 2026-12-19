@@ -553,7 +553,7 @@ __global__ void __launch_bounds__(128) mxfp4_col_to_row_k(
         const uint8_t * __restrict__ src_w, const uint8_t * __restrict__ src_aux,
         uint8_t * __restrict__ dst_w, uint8_t * __restrict__ dst_aux,
         int rows, int cols) {
-    __shared__ uint8_t smem[32][68];
+    alignas(16) __shared__ uint8_t smem[32][68];
     const int fb = int(blockIdx.x);
     const int r0 = int(blockIdx.y) * 128;
     const int n_r = min(128, rows - r0);
@@ -602,7 +602,7 @@ __global__ void __launch_bounds__(128) mxfp4_row_to_col_k(
         const uint8_t * __restrict__ src_w, const uint8_t * __restrict__ src_aux,
         uint8_t * __restrict__ dst_w, uint8_t * __restrict__ dst_aux,
         int rows, int cols) {
-    __shared__ uint8_t smem[128][20];
+    alignas(16) __shared__ uint8_t smem[128][20];
     const int fb = int(blockIdx.x);
     const int r0 = int(blockIdx.y) * 128;
     const int n_r = min(128, rows - r0);
@@ -650,7 +650,8 @@ namespace tqllm_cuda {
 
 void mxfp4_col_to_row(const void * src_w, const void * src_aux, void * dst_w, void * dst_aux,
                       int rows, int cols, cudaStream_t s) {
-    if (!src_w || !src_aux || !dst_w || !dst_aux || rows <= 0 || cols <= 0 || (rows & 31) || (cols & 31))
+    if (!src_w || !src_aux || !dst_w || !dst_aux || src_w == dst_w || src_aux == dst_aux ||
+        rows <= 0 || cols <= 0 || (rows & 31) || (cols & 31))
         throw std::invalid_argument("mxfp4_col_to_row: invalid shape");
     if ((reinterpret_cast<uintptr_t>(src_w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(dst_w) & 15u) != 0)
         throw std::invalid_argument("mxfp4_col_to_row: w pointers must be 16-byte aligned");
@@ -662,7 +663,8 @@ void mxfp4_col_to_row(const void * src_w, const void * src_aux, void * dst_w, vo
 
 void mxfp4_row_to_col(const void * src_w, const void * src_aux, void * dst_w, void * dst_aux,
                       int rows, int cols, cudaStream_t s) {
-    if (!src_w || !src_aux || !dst_w || !dst_aux || rows <= 0 || cols <= 0 || (rows & 31) || (cols & 31))
+    if (!src_w || !src_aux || !dst_w || !dst_aux || src_w == dst_w || src_aux == dst_aux ||
+        rows <= 0 || cols <= 0 || (rows & 31) || (cols & 31))
         throw std::invalid_argument("mxfp4_row_to_col: invalid shape");
     if ((reinterpret_cast<uintptr_t>(src_w) & 15u) != 0 || (reinterpret_cast<uintptr_t>(dst_w) & 15u) != 0)
         throw std::invalid_argument("mxfp4_row_to_col: w pointers must be 16-byte aligned");

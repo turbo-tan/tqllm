@@ -71,9 +71,6 @@ public:
     // Hardware-agnostic default worker count: physical core count (detects SMT on Linux), clamped to [1, 32].
     // Respects TQLLM_DEBUG=moe_cpu_threads:N (0 disables CPU-lane execution).
     static int default_threads();
-    // Preferred logical CPU pin order for background HostExpertTier ReadPool threads so disk I/O
-    // avoids preempting HostTierCpuExec's primary compute cores (last 2 physical cores + reverse SMT).
-    static std::vector<int> io_reader_pin_order(int max_readers);
 
     // True when all 3 projections of `desc` are supported by CPU kernels (cpu_x3, cpu_kquant, or cpu_iq).
     static bool supports_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff);
@@ -93,9 +90,8 @@ public:
     // Execute `asgs[0..n_asg-1]` synchronously on the persistent worker pool (calling thread participates as worker 0).
     // Non-reentrant: concurrent run() calls on the same instance are not supported (shared mutable scratch buffers).
     // `x_f32` holds [n_tokens][hidden]; writes bf16 rows at `out_bf16[asgs[i].out_row * hidden .. +hidden]`.
-    // Optional `max_threads > 0` caps active threads for this call (leaving tail physical cores idle for disk ReadPool).
     void run(const HostTierCpuLayerDesc & desc, const float * x_f32, int n_tokens,
-             const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16, int max_threads = 0);
+             const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16);
 
     // Optional per-stage profiling counters (enabled only under TQLLM_DEBUG=profile; nullptr = zero overhead).
     struct StageProf {
@@ -218,8 +214,7 @@ inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
     int cpu_threads, double pcie_gbps, double gpu_busy_ms,
     double gpu_overlap_credit_ms, int max_gpu_experts = 64,
     const HostTierCpuTiming * cpu_cost = nullptr,
-    double ddr_gbps = 0.0,
-    double cpu_ddr_frac = 1.0) {
+    double ddr_gbps = 0.0) {
     HostTierMissPartition out;
     const int n = int(tok_counts.size());
     if (n <= 0) return out;
@@ -230,7 +225,6 @@ inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
     }
     const double eff_pcie = std::clamp(pcie_gbps > 0.0 ? pcie_gbps : 13.0, 4.0, 128.0);
     const double eff_ddr = ddr_gbps > 0.0 ? std::clamp(ddr_gbps, 4.0, 2000.0) : 0.0;
-    const double ddr_frac = std::clamp(cpu_ddr_frac, 0.25, 1.0);
     const double bytes_mb = double(slot_bytes) / 1.0e6;
     const double cpu_scale = (double(slot_bytes) / 12.0e6) * (8.0 / double(std::max(1, cpu_threads)));
     const bool use_cal = cpu_cost && cpu_cost->valid();
@@ -257,13 +251,12 @@ inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
     int best_k = 0;
     double cur_gpu = base_gpu + 0.05 - std::max(0.0, gpu_overlap_credit_ms);
     double cur_cpu = cpu_rem;
+    const double ddr_floor = eff_ddr > 0.0 ? ((double(n) * bytes_mb) / eff_ddr + 0.04) : 0.0;
     const int lim = std::min(n, max_gpu_experts);
     for (int k = 1; k <= lim; ++k) {
         const int nt = tok_counts[size_t(order[size_t(k - 1)])];
         cur_gpu += t_gpu(nt);
         cur_cpu = std::max(0.0, cur_cpu - t_cpu(nt));
-        const double ddr_mb = (double(k) + double(n - k) * ddr_frac) * bytes_mb;
-        const double ddr_floor = eff_ddr > 0.0 ? (ddr_mb / eff_ddr + 0.04) : 0.0;
         const double mk = std::max(std::max(std::max(0.0, cur_gpu), cur_cpu), ddr_floor);
         if (mk < best_mk - 0.02) {
             best_mk = mk;

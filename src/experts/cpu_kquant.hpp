@@ -17,12 +17,13 @@ struct Xq {
     std::vector<int8_t> q, qk;
     std::vector<float> d;
     std::vector<int16_t> sum16;
-    // Pre-packed 2-block MXFP4 activation layout (populated for block == 32 when cols % 64 == 0):
+    // Pre-packed 2-block MXFP4 activation layout (populated when pack_mxfp4 && block == 32 && cols % 64 == 0):
     // avoids re-packing xs_lo/xs_hi/xa_lo/xa_hi on every 64-row work tile in mxfp4_split_matmul_fma.
     std::vector<int8_t> mx_slo, mx_shi;
     std::vector<uint8_t> mx_alo, mx_ahi;
 };
-void quantize_x(const float * x, int cols, Xq & out, int block = 256, bool fill_qk = true);  // block 32 only for Q8_0/MXFP4/NVFP4/IQ4_NL
+void quantize_x(const float * x, int cols, Xq & out, int block = 256, bool fill_qk = true,
+                bool pack_mxfp4 = false);  // block 32 only for Q8_0/MXFP4/NVFP4/IQ4_NL
 // Split preparation + disjoint range quantization for multi-threaded callers (e.g. parallel SwiGLU + quantize).
 void quantize_x_prepare(Xq & out, int cols, int block = 256);
 void quantize_x_range(const float * x, int col0, int len, Xq & out);

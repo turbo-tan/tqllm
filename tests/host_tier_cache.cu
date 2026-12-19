@@ -1409,17 +1409,65 @@ static void run_mxfp4_down_col_major() {
             cache.release_host_tier_pins();
         }
 
-        // C) D2H demotion during prepare() (copy_back=true) writes exact column-major down back to HostTier.
+        // C) Mixed ptr_row_major wave in stage_transient_scratch(): expert 4 col-major (0) + expert 5 row-major (1)
+        //    in a single wave must both match the row-major GPU reference bitwise.
         {
-            // Evict {0,1,2,3} from HostTier first by filling tier with other blocks? Tier has 10 blocks = all experts,
-            // so shrink to a 4-block tier for strict D2H copy-back + promote_async_batch roundtrip verification.
+            std::vector<char> packed_row5 = packed_col[5];
+            auto * dn_base = reinterpret_cast<uint8_t *>(packed_row5.data()) + up_w_b + up_a_b;
+            const int nb_dn = ff / 32;
+            for (int r = 0; r < hidden; ++r) {
+                for (int b = 0; b < nb_dn; ++b) {
+                    const uint8_t * blk = raw_dn[5].data() + (size_t(r) * size_t(nb_dn) + size_t(b)) * 17u;
+                    dn_base[dn_w_b + size_t(r) * size_t(nb_dn) + size_t(b)] = blk[0];
+                    std::memcpy(dn_base + (size_t(r) * size_t(nb_dn) + size_t(b)) * 16u, blk + 1, 16u);
+                }
+            }
+            char * pinned_row5 = nullptr;
+            check(cudaMallocHost(reinterpret_cast<void **>(&pinned_row5), block));
+            std::memcpy(pinned_row5, packed_row5.data(), block);
+            HostExpertTier::CpuLaneFetch f4{};
+            cache.begin_cpu_lane_fetch(0, {4}, f4);
+            cache.finish_cpu_lane_fetch(f4);
+            const uint8_t rm[2] = {0u, 1u};
+            const auto tb = cache.stage_transient_scratch(0, {4, 5}, {f4.ptrs[0], pinned_row5}, 0, rm);
+            cache.wait_transient_scratch(0);
+            const int hslots[2] = {tb.slot_base, tb.slot_base + 1};
+            check(cudaMemcpyAsync(dids, hslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+            tb.down.fmt->expert_matvec(tb.down, dx, dy, hidden, dids, 1, 2, false, nullptr);
+            cache.release_transient_scratch(0);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got(2u * size_t(hidden));
+            check(cudaMemcpy(got.data(), dy, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got.data(), ref_dn.data() + 4u * size_t(hidden),
+                                2u * size_t(hidden) * sizeof(uint16_t)) == 0,
+                    "down_col_major: mixed ptr_row_major (col+row) wave matches reference bitwise");
+            cache.release_host_tier_pins();
+            check(cudaFreeHost(pinned_row5));
         }
+
         cache.set_miss_stream(nullptr);
         check(cudaStreamDestroy(ms));
     }
 
-    // D) Strict D2H demote roundtrip (both prepare copy_back and promote_async_batch) using a small 5-block tier
-    //    so evicted VRAM residents are NOT already in HostTier and MUST undergo GPU row->col + D2H copy.
+    // D) Invariant rejection: set_host_tier_down_col_major(true) cannot pair with tier_prefetch=true (either order).
+    {
+        MixedExpertCache c1(layers, experts, hidden, ff, slots, size_t(128) << 20, payload, nullptr);
+        c1.set_host_tier_down_col_major(true);
+        bool threw1 = false;
+        try { c1.set_host_tier(&tier, /*prefetch=*/true, /*copy_back=*/true, /*scan_bypass=*/false); }
+        catch (const std::invalid_argument &) { threw1 = true; }
+        require(threw1, "down_col_major: set_host_tier(prefetch=true) rejected when col_major set first");
+
+        MixedExpertCache c2(layers, experts, hidden, ff, slots, size_t(128) << 20, payload, nullptr);
+        c2.set_host_tier(&tier, /*prefetch=*/true, /*copy_back=*/true, /*scan_bypass=*/false);
+        bool threw2 = false;
+        try { c2.set_host_tier_down_col_major(true); }
+        catch (const std::invalid_argument &) { threw2 = true; }
+        require(threw2, "down_col_major: set_host_tier_down_col_major(true) rejected when prefetch=true set first");
+    }
+
+    // E) Strict D2H demote roundtrip + cross-stream s.drip / attach_external_transient_scratch interleaving
+    //    using a small 5-block tier so evicted VRAM residents MUST undergo GPU row->col + D2H copy.
     {
         char * small_mem = nullptr;
         check(cudaMallocHost(reinterpret_cast<void **>(&small_mem), 5u * block));
@@ -1446,7 +1494,8 @@ static void run_mxfp4_down_col_major() {
         }
         require(small_tier.peek(0, 0) < 0, "down_col_major D2H: expert 0 only in VRAM before demote");
 
-        // 1) promote_async_batch promotes expert 8 (from small_tier) and D2H-demotes one resident from {0..3}.
+        // 1) Interleave live async promote_async_batch on s.drip with immediate attach_external_transient_scratch +
+        //    stage_transient_scratch on s.miss_stream (no quiesce_drip between them): exercises down_trans_ev sync.
         int dev = 0, coherent = 0; check(cudaGetDevice(&dev));
         if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
         if (!coherent) {
@@ -1454,6 +1503,33 @@ static void run_mxfp4_down_col_major() {
             const uint64_t dem_before = cache.stats().demote_copies;
             require(cache.promote_async_batch({{0, 8, false}}, 0) == 1, "down_col_major: promote_async_batch issued 1");
             require(cache.stats().demote_copies > dem_before, "down_col_major: promote_async_batch executed live D2H demote");
+
+            // Immediately attach external transient scratch while s.drip may still be transposing in down_trans_dev.
+            // Use {6, 7} (MRU in small_tier; LRU 4 may have just been evicted to receive the D2H-demoted resident).
+            void * ext_dev = nullptr;
+            const size_t ext_bytes = 4u * block + 6u * (size_t(65536) + 256u);
+            check(cudaMalloc(&ext_dev, ext_bytes));
+            cache.attach_external_transient_scratch(ext_dev, ext_bytes, 4);
+            std::vector<const char *> ext_ptrs;
+            std::vector<int> ext_blks;
+            cache.pin_host_tier_ram_hits_ext(0, {6, 7}, ext_ptrs, ext_blks);
+            require(ext_ptrs.size() == 2 && ext_ptrs[0] && ext_ptrs[1], "down_col_major: pinned {6,7} during live drip");
+            const auto tb = cache.stage_transient_scratch(0, {6, 7}, ext_ptrs, 0);
+            cache.wait_transient_scratch(0);
+            const int hslots[2] = {tb.slot_base, tb.slot_base + 1};
+            check(cudaMemcpyAsync(dids, hslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+            tb.down.fmt->expert_matvec(tb.down, dx, dy, hidden, dids, 1, 2, false, nullptr);
+            cache.release_transient_scratch(0);
+            cache.unpin_host_tier_ext(0, ext_blks);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got67(2u * size_t(hidden));
+            check(cudaMemcpy(got67.data(), dy, got67.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got67.data(), ref_dn.data() + 6u * size_t(hidden),
+                                got67.size() * sizeof(uint16_t)) == 0,
+                    "down_col_major: interleaved external transient scratch matches reference bitwise");
+            cache.detach_external_transient_scratch();
+            check(cudaFree(ext_dev));
+
             require(cache.quiesce_drip_noexcept(), "down_col_major: quiesce_drip_noexcept");
             int ev = -1;
             for (int id : before_res) if (!cache.resident(0, id)) { ev = id; break; }

@@ -325,9 +325,11 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     size_t read_at = 0;
     std::vector<void *> batch_dst; std::vector<const void *> batch_src; std::vector<size_t> batch_bytes;
     std::vector<void *> back_dst; std::vector<const void *> back_src; std::vector<size_t> back_bytes;  // evicted experts back to the host tier
-    std::vector<State::DownD2hJob> back_col_down;
-    std::vector<State::DownH2dJob> h2d_col_down;
+    std::vector<State::DownTransJob> back_col_down;
+    std::vector<State::DownTransJob> h2d_col_down;
     const bool col_down_tier = s.tier != nullptr && s.layer_down_col_major(*bank);
+    if (col_down_tier && (!s.registered || s.tier_prefetch))
+        throw std::logic_error("mixed cache: down_col_major requires registered demand-only host tier");
     const size_t down_po = col_down_tier ? bank_down_plane_offset(*bank) : 0u;
     std::vector<int> demoted;
     if (s.tier) demoted.reserve(incoming.size());
@@ -557,10 +559,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                     back_dst.push_back(home + po); back_src.push_back(dev); back_bytes.push_back(bytes);
                 }, col_down_tier);
                 if (col_down_tier) {
-                    const char * dw = static_cast<const char *>(bank->matrices[2].p) + size_t(target) * bank->stride[2];
-                    const char * da = static_cast<const char *>(bank->matrices[2].aux) + size_t(target) * bank->aux_stride[2];
-                    back_col_down.push_back({dw, da, home + down_po, home + down_po + bank->stride[2],
-                                             bank->stride[2], bank->aux_stride[2]});
+                    back_col_down.push_back(State::make_bank_down_d2h_job(*bank, target, home, down_po));
                 }
                 ++s.counters.demote_copies;
                 s.counters.demote_bytes += d2h_b;
@@ -605,10 +604,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                 ++s.counters.miss_copies;
             }, col_down_tier);
             if (col_down_tier) {
-                char * dw = static_cast<char *>(const_cast<void *>(bank->matrices[2].p)) + size_t(target) * bank->stride[2];
-                char * da = static_cast<char *>(const_cast<void *>(bank->matrices[2].aux)) + size_t(target) * bank->aux_stride[2];
-                h2d_col_down.push_back({packed_src + down_po, packed_src + down_po + bank->stride[2],
-                                        dw, da, bank->stride[2], bank->aux_stride[2]});
+                h2d_col_down.push_back(State::make_bank_down_h2d_job(*bank, target, packed_src, down_po));
                 s.counters.miss_copies += 2;
             }
             s.counters.transfer_bytes += off; s.counters.miss_copy_bytes += off; dma_issued = true;
@@ -622,10 +618,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                 direct.push_back({packed_src + po, dev, bytes});
             }, col_down_tier);
             if (col_down_tier) {
-                char * dw = static_cast<char *>(const_cast<void *>(bank->matrices[2].p)) + size_t(target) * bank->stride[2];
-                char * da = static_cast<char *>(const_cast<void *>(bank->matrices[2].aux)) + size_t(target) * bank->aux_stride[2];
-                h2d_col_down.push_back({packed_src + down_po, packed_src + down_po + bank->stride[2],
-                                        dw, da, bank->stride[2], bank->aux_stride[2]});
+                h2d_col_down.push_back(State::make_bank_down_h2d_job(*bank, target, packed_src, down_po));
                 dma_issued = true;
             }
             if (tier_streamed_staging) {

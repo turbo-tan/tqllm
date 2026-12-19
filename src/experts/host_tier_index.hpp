@@ -22,7 +22,7 @@ public:
     HostTierIndex(int layers, int experts, int blocks, int class_layers = 0)
         : layers_(layers), class_layers_(class_layers > 0 && class_layers < layers ? class_layers : layers),
           experts_(experts), where_(size_t(layers) * size_t(experts), -1),
-          layer_resident_(size_t(layers), 0), layer_floor_(size_t(layers), 0), layer_seen_(size_t(layers), 0u), unseen_layers_(class_layers_),
+          layer_resident_(size_t(layers), 0), layer_seen_(size_t(layers), 0u), unseen_layers_(class_layers_),
           blocks_(size_t(blocks)), free_buf_(size_t(blocks)) {
         if (layers < 1 || experts < 1 || blocks < 0) throw std::invalid_argument("host tier: invalid shape");
         age_period_ = std::max<uint64_t>(1024, uint64_t(class_layers_) * uint64_t(experts_) * 2u);
@@ -55,9 +55,6 @@ public:
         return freq_[key(layer, expert)];
     }
     int layer_resident(int layer) const { return layer_resident_.at(size_t(layer)); }
-    void set_layer_floor(int layer, int floor) {
-        if (layer >= 0 && layer < layers_) layer_floor_[size_t(layer)] = std::max(0, floor);
-    }
     int blocks() const { return int(blocks_.size()); }
     int active() const { return int(blocks_.size()) - off_; }
     int resident() const { return resident_; }
@@ -186,12 +183,12 @@ public:
     int take(int layer, int expert, const std::function<void()> & fence) {
         const size_t k = key(layer, expert);
         if (where_[k] >= 0) throw std::logic_error("host tier: take of a held expert");
-        int b = take_safe(layer);
+        int b = take_safe();
         if (b < 0 && any_unpinned()) {
             if (!fence) throw std::logic_error("host tier: a block needs a fence and none was given");
             // the fence drains the copies submitted so far: the epochs before the open one (the open epoch's copies may
             // still be queued on the host, unsubmitted: a block released in it stays unsafe)
-            fence(); complete(epoch_); ++stats_.fences; b = take_safe(layer);
+            fence(); complete(epoch_); ++stats_.fences; b = take_safe();
         }
         if (b < 0) { ++stats_.refused; return -1; }
         assign_block(b, layer, k);
@@ -224,7 +221,7 @@ public:
                 return b;
             }
         }
-        int vic = pick_freq_victim_safe(layer);
+        int vic = pick_freq_victim_safe();
         if (vic < 0 && !for_cpu && any_unpinned()) {
             if (!fence) throw std::logic_error("host tier: a block needs a fence and none was given");
             fence(); complete(epoch_); ++stats_.fences;
@@ -232,20 +229,16 @@ public:
                 assign_block(b, layer, k, for_cpu);
                 return b;
             }
-            vic = pick_freq_victim_safe(layer);
+            vic = pick_freq_victim_safe();
         }
         if (vic < 0) {
             if (for_cpu) ++stats_.bypassed;
             else ++stats_.refused;
             return -1;
         }
-        const int vic_l = int(blocks_[size_t(vic)].key / experts_);
-        const bool below_explicit_floor = (layer >= 0 && layer < layers_ &&
-                                           layer_resident_[size_t(layer)] < layer_floor_[size_t(layer)] &&
-                                           vic_l != layer);
         const uint16_t cand_f = freq_[k];
         const uint16_t vic_f = freq_[size_t(blocks_[size_t(vic)].key)];
-        if (!below_explicit_floor && (cand_f < 2 || (vic_f >= 2 && cand_f < vic_f))) {
+        if (cand_f < 2 || (vic_f >= 2 && cand_f < vic_f)) {
             ++stats_.bypassed;
             return -1;
         }
@@ -302,18 +295,14 @@ public:
             assign_block(b, layer, k, /*for_cpu=*/false);
             return b;
         }
-        const int vic = pick_freq_victim_safe(layer);
+        const int vic = pick_freq_victim_safe();
         if (vic < 0) {
             ++stats_.bypassed;
             return -1;
         }
-        const int vic_l = int(blocks_[size_t(vic)].key / experts_);
-        const bool below_explicit_floor = (layer >= 0 && layer < layers_ &&
-                                           layer_resident_[size_t(layer)] < layer_floor_[size_t(layer)] &&
-                                           vic_l != layer);
         const uint16_t cand_f = freq_[k];
         const uint16_t vic_f = freq_[size_t(blocks_[size_t(vic)].key)];
-        if (!below_explicit_floor && (cand_f < 2 || cand_f < vic_f)) {
+        if (cand_f < 2 || cand_f < vic_f) {
             ++stats_.bypassed;
             return -1;
         }
@@ -563,7 +552,7 @@ private:
         }
         return best;
     }
-    int pick_freq_victim_safe(int target_layer = -1) const {
+    int pick_freq_victim_safe() const {
         int active_layers = 0;
         for (int c : layer_resident_) active_layers += (c > 0);
         const int floor = active_layers > 1 ? std::max(1, active() / (2 * active_layers)) : 0;
@@ -582,20 +571,17 @@ private:
                 best_any_f = f;
             }
             const int l = int(x.key / experts_);
-            const int l_floor = std::max(floor, layer_floor_[size_t(l)]);
-            const bool eligible = (layer_resident_[size_t(l)] > l_floor) ||
-                                  (l == target_layer && layer_resident_[size_t(l)] >= l_floor);
-            if (eligible && (best_above < 0 || f < best_above_f)) {
+            if (layer_resident_[size_t(l)] > floor && (best_above < 0 || f < best_above_f)) {
                 best_above = b;
                 best_above_f = f;
             }
         }
         return best_above >= 0 ? best_above : best_any;
     }
-    int take_safe(int target_layer = -1) {
+    int take_safe() {
         if (freq_mode_) {
             if (int b = take_free_or_released_safe(); b >= 0) return b;
-            const int vic = pick_freq_victim_safe(target_layer);
+            const int vic = pick_freq_victim_safe();
             if (vic >= 0) { evict_block(vic); return vic; }
             return -1;
         }
@@ -629,7 +615,6 @@ private:
     int layers_, class_layers_, experts_;
     std::vector<int> where_;
     std::vector<int> layer_resident_;
-    std::vector<int> layer_floor_;
     std::vector<uint8_t> layer_seen_;
     int unseen_layers_ = 0;
     std::vector<Block> blocks_;

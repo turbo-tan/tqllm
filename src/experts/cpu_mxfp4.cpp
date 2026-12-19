@@ -9,7 +9,7 @@
 #include <limits>
 #include <stdexcept>
 
-#if defined(__x86_64__)
+#if defined(__x86_64__) && !defined(_MSC_VER)
 #include <immintrin.h>
 #define TQ_KQ_X86 1
 #endif
@@ -286,11 +286,48 @@ inline __m128i mxfp4_dot4_preabs(const uint8_t * row, int b,
     return _mm_unpacklo_epi32(_mm256_castsi256_si128(hh), _mm256_extracti128_si256(hh, 1));
 }
 
+__attribute__((target("avx2,fma"), always_inline))
+inline void resolve_mxfp4_xq_pack(const Xq & x, int blocks, int half_cols,
+                                  int8_t * xs_lo_buf, int8_t * xs_hi_buf,
+                                  uint8_t * xa_lo_buf, uint8_t * xa_hi_buf,
+                                  const int8_t *& xs_lo, const int8_t *& xs_hi,
+                                  const uint8_t *& xa_lo, const uint8_t *& xa_hi) {
+    if (int(x.mx_slo.size()) >= half_cols && int(x.mx_shi.size()) >= half_cols &&
+        int(x.mx_alo.size()) >= half_cols && int(x.mx_ahi.size()) >= half_cols) {
+        xs_lo = x.mx_slo.data();
+        xs_hi = x.mx_shi.data();
+        xa_lo = x.mx_alo.data();
+        xa_hi = x.mx_ahi.data();
+        return;
+    }
+    const int8_t * xq = x.q.data();
+    for (int b = 0; b < blocks; b += 2) {
+        const __m128i x0l = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + b * 32));
+        const __m128i x0h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + b * 32 + 16));
+        const __m128i x1l = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + (b + 1) * 32));
+        const __m128i x1h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + (b + 1) * 32 + 16));
+        const __m256i xl = _mm256_set_m128i(x1l, x0l);
+        const __m256i xh = _mm256_set_m128i(x1h, x0h);
+        _mm256_store_si256(reinterpret_cast<__m256i *>(xs_lo_buf + b * 16), xl);
+        _mm256_store_si256(reinterpret_cast<__m256i *>(xs_hi_buf + b * 16), xh);
+        _mm256_store_si256(reinterpret_cast<__m256i *>(xa_lo_buf + b * 16), _mm256_abs_epi8(xl));
+        _mm256_store_si256(reinterpret_cast<__m256i *>(xa_hi_buf + b * 16), _mm256_abs_epi8(xh));
+    }
+    xs_lo = xs_lo_buf; xs_hi = xs_hi_buf; xa_lo = xa_lo_buf; xa_hi = xa_hi_buf;
+}
+
 template <int N>
 __attribute__((target("avx2,fma")))
 void mxfp4_split_rows_fma_avx2(const uint8_t * W, const uint8_t * aux, int cols,
                                const Xq * const * x, int r0, int r1, float * const * y) {
     constexpr int kMaxPackCols = 8192;
+    struct FallbackPack {
+        alignas(32) int8_t xs_lo[6][kMaxPackCols / 2];
+        alignas(32) int8_t xs_hi[6][kMaxPackCols / 2];
+        alignas(32) uint8_t xa_lo[6][kMaxPackCols / 2];
+        alignas(32) uint8_t xa_hi[6][kMaxPackCols / 2];
+    };
+    static thread_local FallbackPack fb_pack;
     const int blocks = cols / 32;
     const int half_cols = blocks * 16;
     const int64_t rb = int64_t(blocks) * 16;
@@ -300,35 +337,14 @@ void mxfp4_split_rows_fma_avx2(const uint8_t * W, const uint8_t * aux, int cols,
     const __m256i one8 = _mm256_set1_epi32(1);
 
     if constexpr (N == 1) {
-        alignas(32) int8_t xs_lo_buf[kMaxPackCols / 2], xs_hi_buf[kMaxPackCols / 2];
-        alignas(32) uint8_t xa_lo_buf[kMaxPackCols / 2], xa_hi_buf[kMaxPackCols / 2];
         const int8_t * xs_lo = nullptr;
         const int8_t * xs_hi = nullptr;
         const uint8_t * xa_lo = nullptr;
         const uint8_t * xa_hi = nullptr;
         const float * xd = x[0]->d.data();
-        if (int(x[0]->mx_slo.size()) >= half_cols && int(x[0]->mx_shi.size()) >= half_cols &&
-            int(x[0]->mx_alo.size()) >= half_cols && int(x[0]->mx_ahi.size()) >= half_cols) {
-            xs_lo = x[0]->mx_slo.data();
-            xs_hi = x[0]->mx_shi.data();
-            xa_lo = x[0]->mx_alo.data();
-            xa_hi = x[0]->mx_ahi.data();
-        } else {
-            const int8_t * xq = x[0]->q.data();
-            for (int b = 0; b < blocks; b += 2) {
-                const __m128i x0l = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + b * 32));
-                const __m128i x0h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + b * 32 + 16));
-                const __m128i x1l = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + (b + 1) * 32));
-                const __m128i x1h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + (b + 1) * 32 + 16));
-                const __m256i xl = _mm256_set_m128i(x1l, x0l);
-                const __m256i xh = _mm256_set_m128i(x1h, x0h);
-                _mm256_store_si256(reinterpret_cast<__m256i *>(xs_lo_buf + b * 16), xl);
-                _mm256_store_si256(reinterpret_cast<__m256i *>(xs_hi_buf + b * 16), xh);
-                _mm256_store_si256(reinterpret_cast<__m256i *>(xa_lo_buf + b * 16), _mm256_abs_epi8(xl));
-                _mm256_store_si256(reinterpret_cast<__m256i *>(xa_hi_buf + b * 16), _mm256_abs_epi8(xh));
-            }
-            xs_lo = xs_lo_buf; xs_hi = xs_hi_buf; xa_lo = xa_lo_buf; xa_hi = xa_hi_buf;
-        }
+        resolve_mxfp4_xq_pack(*x[0], blocks, half_cols,
+                              fb_pack.xs_lo[0], fb_pack.xs_hi[0], fb_pack.xa_lo[0], fb_pack.xa_hi[0],
+                              xs_lo, xs_hi, xa_lo, xa_hi);
         int r = r0;
         // 4-row unroll + NTA prefetch saturates independent DRAM channels without L3 pollution (~44.3 GB/s on DDR4).
         for (; r + 4 <= r1; r += 4) {
@@ -395,8 +411,6 @@ void mxfp4_split_rows_fma_avx2(const uint8_t * W, const uint8_t * aux, int cols,
         return;
     }
 
-    alignas(32) int8_t xs_lo_buf[N][kMaxPackCols / 2], xs_hi_buf[N][kMaxPackCols / 2];
-    alignas(32) uint8_t xa_lo_buf[N][kMaxPackCols / 2], xa_hi_buf[N][kMaxPackCols / 2];
     const int8_t * xs_lo[N];
     const int8_t * xs_hi[N];
     const uint8_t * xa_lo[N];
@@ -404,29 +418,9 @@ void mxfp4_split_rows_fma_avx2(const uint8_t * W, const uint8_t * aux, int cols,
     const float * xd[N];
     for (int j = 0; j < N; ++j) {
         xd[j] = x[j]->d.data();
-        if (int(x[j]->mx_slo.size()) >= half_cols && int(x[j]->mx_shi.size()) >= half_cols &&
-            int(x[j]->mx_alo.size()) >= half_cols && int(x[j]->mx_ahi.size()) >= half_cols) {
-            xs_lo[j] = x[j]->mx_slo.data();
-            xs_hi[j] = x[j]->mx_shi.data();
-            xa_lo[j] = x[j]->mx_alo.data();
-            xa_hi[j] = x[j]->mx_ahi.data();
-        } else {
-            const int8_t * xq = x[j]->q.data();
-            for (int b = 0; b < blocks; b += 2) {
-                const __m128i x0l = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + b * 32));
-                const __m128i x0h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + b * 32 + 16));
-                const __m128i x1l = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + (b + 1) * 32));
-                const __m128i x1h = _mm_loadu_si128(reinterpret_cast<const __m128i *>(xq + (b + 1) * 32 + 16));
-                const __m256i xl = _mm256_set_m128i(x1l, x0l);
-                const __m256i xh = _mm256_set_m128i(x1h, x0h);
-                _mm256_store_si256(reinterpret_cast<__m256i *>(xs_lo_buf[j] + b * 16), xl);
-                _mm256_store_si256(reinterpret_cast<__m256i *>(xs_hi_buf[j] + b * 16), xh);
-                _mm256_store_si256(reinterpret_cast<__m256i *>(xa_lo_buf[j] + b * 16), _mm256_abs_epi8(xl));
-                _mm256_store_si256(reinterpret_cast<__m256i *>(xa_hi_buf[j] + b * 16), _mm256_abs_epi8(xh));
-            }
-            xs_lo[j] = xs_lo_buf[j]; xs_hi[j] = xs_hi_buf[j];
-            xa_lo[j] = xa_lo_buf[j]; xa_hi[j] = xa_hi_buf[j];
-        }
+        resolve_mxfp4_xq_pack(*x[j], blocks, half_cols,
+                              fb_pack.xs_lo[j], fb_pack.xs_hi[j], fb_pack.xa_lo[j], fb_pack.xa_hi[j],
+                              xs_lo[j], xs_hi[j], xa_lo[j], xa_hi[j]);
     }
     for (int r = r0; r < r1; ++r) {
         const uint8_t * row = W + int64_t(r) * rb;
@@ -514,9 +508,8 @@ inline void sparse_flush64_f32(float * out, const uint8_t * ap, __m256 asc, __m2
 }
 
 __attribute__((target("avx2,fma")))
-void mxfp4_col_sparse_avx2_n1(const uint8_t * W_col, const uint8_t * A_col, int rows, int cols,
+void mxfp4_col_sparse_avx2_n1(const uint8_t * W_col, const uint8_t * A_col, int rows,
                               const SparseMxfp4Act & sa, int r0, int r1, float * y0) {
-    (void) cols;
     const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kMxfp4Codes)));
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     const __m256i one_i = _mm256_set1_epi32(1);
@@ -1158,7 +1151,7 @@ void mxfp4_col_sparse_matmul(const uint8_t * W_col, const uint8_t * A_col, int r
 #ifdef TQ_KQ_X86
     if (have_avx2()) {
         switch (sa.n) {
-            case 1: mxfp4_col_sparse_avx2_n1(W_col, A_col, rows, cols, sa, r0, r1, y[0]); return;
+            case 1: mxfp4_col_sparse_avx2_n1(W_col, A_col, rows, sa, r0, r1, y[0]); return;
             case 2: mxfp4_col_sparse_avx2<2>(W_col, A_col, rows, cols, sa, r0, r1, y); return;
             case 3: mxfp4_col_sparse_avx2<3>(W_col, A_col, rows, cols, sa, r0, r1, y); return;
             case 4: mxfp4_col_sparse_avx2<4>(W_col, A_col, rows, cols, sa, r0, r1, y); return;
