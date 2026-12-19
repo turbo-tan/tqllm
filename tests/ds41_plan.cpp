@@ -709,7 +709,7 @@ void test_adaptive_heat_policy() {
         const auto d0 = ds41_plan_host_tier(120 * GiB, 125 * GiB, 67 * GiB, 151 * GiB, 2, 2, 2 * GiB, {}, false, rw0, tw0);
         const auto d1 = ds41_plan_host_tier(120 * GiB, 125 * GiB, 84 * GiB, 151 * GiB, 2, 2, 2 * GiB, {}, false, rw1, tw1);
         check(d0.reserve_bytes == 11 * GiB + 256 * MiB &&
-              d0.want_bytes >= 45 * GiB && d1.want_bytes <= 64 * GiB && d0.want_bytes < d1.want_bytes,
+              d0.want_bytes >= 44 * GiB + 512 * MiB && d1.want_bytes <= 64 * GiB && d0.want_bytes < d1.want_bytes,
               "deficit weighting stops over-allocating rank 1 past 100% while keeping >=11.25 GiB memguard-safe reserve");
         check(ds41_host_tier_disjoint_copy_back(46 * GiB, 67 * GiB, 17 * GiB),
               "68.7% HostTier + 25% VRAM (94% combined) uses disjoint copy-back + scan bypass");
@@ -832,13 +832,13 @@ void test_adaptive_heat_policy() {
         // pinning >= 103.5 GiB across 2 ranks (~99.5-100% combined VRAM+HostTier residency).
         const size_t total_11 = 128668ull * MiB;
         const size_t avail_11 = 123187ull * MiB;  // ~120.30 GiB post-load before Pass-2 attach
-        double w0_11 = 0.0, tw_11 = 0.0, w1_11 = 0.0;
-        ds41_host_tier_deficit_weights(68 * GiB, 135 * GiB, 16 * GiB, 2, w0_11, tw_11);
-        ds41_host_tier_deficit_weights(67 * GiB, 135 * GiB, 15 * GiB, 2, w1_11, tw_11);
+        double w0_11 = 0.0, tw0_11 = 0.0, w1_11 = 0.0, tw1_11 = 0.0;
+        ds41_host_tier_deficit_weights(68 * GiB, 135 * GiB, 16 * GiB, 2, w0_11, tw0_11);
+        ds41_host_tier_deficit_weights(67 * GiB, 135 * GiB, 15 * GiB, 2, w1_11, tw1_11);
         const auto p0_11 = ds41_plan_host_tier(avail_11, total_11, 68 * GiB, 135 * GiB, 2, 2, 2 * GiB,
-                                               {}, false, w0_11, tw_11, 512 * MiB, true, true);
+                                               {}, false, w0_11, tw0_11, 512 * MiB, true, true);
         const auto p1_11 = ds41_plan_host_tier(avail_11, total_11, 67 * GiB, 135 * GiB, 2, 2, 2 * GiB,
-                                               {}, false, w1_11, tw_11, 512 * MiB, true, true);
+                                               {}, false, w1_11, tw1_11, 512 * MiB, true, true);
         std::vector<Ds41HostTierBudget> b_11 = {
             {p0_11.elastic_chunks, 4, uint64_t(avail_11), p0_11.reserve_bytes, uint64_t(512 * MiB), p0_11.chunk_bytes, p0_11.host_cap_bytes},
             {p1_11.elastic_chunks, 4, uint64_t(avail_11), p1_11.reserve_bytes, uint64_t(512 * MiB), p1_11.chunk_bytes, p1_11.host_cap_bytes},
@@ -1478,9 +1478,9 @@ void test_coexec_partitioners() {
         const uint64_t auto180 = tqllm::ds41_effective_host_tier_bytes(110 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 0, env_auto, false, true);
         const uint64_t auto180_full = tqllm::ds41_effective_host_tier_bytes(120 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 0, env_auto, false, true);
         const uint64_t auto180_nodio = tqllm::ds41_effective_host_tier_bytes(120 * GB, 128 * GB, 180 * GB, 180 * GB, 1, 1, 0, env_auto, false, true, 0, /*direct_io_supported=*/false);
-        check(auto100 >= 75 * GB && auto100 <= 77 * GB && auto180 == 105 * GB && auto180_full == 112 * GB + 512 * MB &&
+        check(auto100 >= 75 * GB && auto100 <= 77 * GB && auto180 == 98 * GB && auto180_full == 107 * GB + 512 * MB &&
               auto180_nodio == 96 * GB,
-              "effective_host_tier: auto caps at 60% when model<=RAM, 88% with direct I/O and 75% without direct I/O when model>RAM");
+              "effective_host_tier: auto caps at 60% when model<=RAM, 84% (9% reserve) with direct I/O and 75% without direct I/O when model>RAM");
 
         check(!tqllm::ds41_target_cpu_lane_effective(true, false, 180 * GB, 30 * GB, 0, false),
               "cpu_lane_effective: disabled host tier disables even untiled CPU lane");

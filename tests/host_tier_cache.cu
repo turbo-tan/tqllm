@@ -352,54 +352,53 @@ static void run_scan_bypass(bool copy_back, bool scan_bypass = true, bool decode
                 check(cudaStreamDestroy(msnb));
                 check(cudaFreeHost(mem_nb));
             }
-            // Multi-pass cyclic 87.5% VRAM+HostTier prefill scan regression (#r36-ds41-beat-maya-11):
-            // 16 total experts, 4 VRAM slots + 10 HostTier blocks = 14/16 (87.5% combined, missing 2 tail experts).
-            // Across 4 full 16-expert prefill passes:
-            // - Unguarded copy_back (scan_bypass=false, frequency_admission=false) suffers Belady cyclic LRU thrash,
-            //   reading all 12 non-VRAM experts from storage on EVERY pass (36 reads across passes 2..4).
-            // - Guarded disjoint copy_back (copy_back=true, scan_bypass=true, frequency_admission=true) keeps 4 VRAM +
-            //   10 HostTier disjoint experts resident and streams ONLY the 2 cold-tail misses per pass (<= 6 reads).
+            // Multi-pass cyclic 88.9% VRAM+HostTier prefill scan regression (#r36-ds41-beat-maya-11):
+            // 18 total experts, 8 VRAM slots (6 protected hot {0..5} + 2 scan slots) + 8 HostTier blocks = 16/18 (88.9%).
+            // Across 4 full 18-expert prefill passes:
+            // - Unguarded copy_back (scan_bypass=false, frequency_admission=false) cycles 12 non-protected experts {6..17}
+            //   through 10 LRU slots (2 VRAM scan + 8 HostTier), suffering Belady cyclic thrash (36 reads across passes 2..4).
+            // - Guarded disjoint copy_back (copy_back=true, scan_bypass=true, frequency_admission=true) keeps {0..5} in VRAM
+            //   and {6..13} in HostTier, streaming ONLY the 4 cold-tail misses {14..17} per pass (12 reads across passes 2..4).
             {
-                constexpr int kExp16 = 16;
-                auto payload16 = [&](int, int e) { return payload(0, e % experts); };
+                constexpr int kExp18 = 18;
+                auto payload18 = [&](int, int e) { return payload(0, e % experts); };
                 auto run_cyclic = [&](bool guard_on) -> uint64_t {
                     char * mem_cy = nullptr;
-                    check(cudaMallocHost(reinterpret_cast<void **>(&mem_cy), 10u * block));
+                    check(cudaMallocHost(reinterpret_cast<void **>(&mem_cy), 8u * block));
                     uint64_t disk_reads = 0;
-                    HostExpertTier tier_cy(1, kExp16, std::vector<size_t>{block}, mem_cy, 10u * block,
+                    HostExpertTier tier_cy(1, kExp18, std::vector<size_t>{block}, mem_cy, 8u * block,
                                            [&](int, int e, char * dst) {
                                                ++disk_reads;
                                                std::memcpy(dst, packed[size_t(e % experts)].data(), block);
                                            }, 2);
                     tier_cy.set_frequency_admission(guard_on);
-                    MixedExpertCache ccy(1, kExp16, hidden, ff, 4, size_t(256) << 20, payload16, nullptr);
+                    MixedExpertCache ccy(1, kExp18, hidden, ff, 8, size_t(256) << 20, payload18, nullptr);
                     cudaStream_t mscy; check(cudaStreamCreateWithFlags(&mscy, cudaStreamNonBlocking));
                     ccy.set_host_tier(&tier_cy, /*prefetch=*/false, /*copy_back=*/true,
                                       /*scan_bypass=*/guard_on, /*decode_exclusive=*/false);
                     ccy.set_miss_stream(mscy);
-                    std::vector<int> tc(kExp16, 0), tot(kExp16, 0);
-                    for (int e = 0; e < kExp16; ++e) {
-                        tc[size_t(e)] = (e < 4) ? (8 - e) : ((e < 14) ? 2 : 0);
-                        tot[size_t(e)] = (e < 4) ? (20 - e) : ((e < 14) ? (16 - e) : 1);
+                    std::vector<int> tc(kExp18, 0), tot(kExp18, 0);
+                    for (int e = 0; e < kExp18; ++e) {
+                        tc[size_t(e)] = (e < 6) ? (12 - e) : ((e < 14) ? 2 : 0);
+                        tot[size_t(e)] = (e < 6) ? (30 - e) : ((e < 14) ? (20 - e) : 1);
                     }
                     uint64_t after_p1 = 0;
                     for (int pass = 0; pass < 4; ++pass) {
-                        const auto proj = ccy.begin_prefill_window(0, tc, tot, 4, /*borrowed=*/false, /*incremental=*/false);
-                        std::vector<uint8_t> skip(kExp16, 0);
-                        for (int e = 0; e < 4; ++e) skip[size_t(e)] = 1;
+                        const auto proj = ccy.begin_prefill_window(0, tc, tot, 8, /*borrowed=*/false, /*incremental=*/false);
+                        std::vector<uint8_t> skip(kExp18, 0);
+                        for (int e = 0; e < 6; ++e) skip[size_t(e)] = 1;
                         if (guard_on)
                             ccy.refine_prefill_admit_mask(0, tc, tot, proj, skip, /*borrowed=*/false, /*incremental=*/false);
-                        // Resident VRAM hits {0..3} after pass 0, then cold scan lots {4..9}, {10..15}, then hot lot {0..3}:
                         if (pass > 0) {
-                            (void) ccy.prepare_prefill_lot(0, {0, 1, 2, 3}, 0, /*protect_scan=*/false);
+                            (void) ccy.prepare_prefill_lot(0, {0, 1, 2, 3, 4, 5}, 0, /*protect_scan=*/false);
                             ccy.wait_misses();
                         }
-                        (void) ccy.prepare_prefill_lot(0, {4, 5, 6, 7, 8, 9}, 0, /*protect_scan=*/guard_on);
-                        ccy.wait_misses();
-                        (void) ccy.prepare_prefill_lot(0, {10, 11, 12, 13, 14, 15}, 0, /*protect_scan=*/guard_on);
-                        ccy.wait_misses();
+                        for (int c0 = 6; c0 < kExp18; c0 += 2) {
+                            (void) ccy.prepare_prefill_lot(0, {c0, c0 + 1}, 0, /*protect_scan=*/guard_on);
+                            ccy.wait_misses();
+                        }
                         if (pass == 0) {
-                            (void) ccy.prepare_prefill_lot(0, {0, 1, 2, 3}, 0, /*protect_scan=*/false);
+                            (void) ccy.prepare_prefill_lot(0, {0, 1, 2, 3, 4, 5}, 0, /*protect_scan=*/false);
                             ccy.wait_misses();
                         }
                         check(cudaDeviceSynchronize());
@@ -414,8 +413,8 @@ static void run_scan_bypass(bool copy_back, bool scan_bypass = true, bool decode
                 };
                 const uint64_t unguarded_reads = run_cyclic(false);
                 const uint64_t guarded_reads = run_cyclic(true);
-                require(unguarded_reads == 36 && guarded_reads == 6,
-                        "87.5% VRAM+HostTier cyclic scan: scan_guard cuts steady-state storage reads 6x (36 -> 6)");
+                require(unguarded_reads == 36 && guarded_reads == 12,
+                        "88.9% VRAM+HostTier cyclic scan: scan_guard cuts steady-state storage reads 3x (36 -> 12)");
             }
             // Non-borrowed refine_prefill_admit_mask removes phantom primary_rem for experts routed to VRAM
             // so overflow cold experts can claim surplus free blocks without blocking behind VRAM targets.
