@@ -3,6 +3,14 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### New
+- **NemoChonk-Flash-422B-A24B (`mistralai/NemoChonk-Flash-422B-A24B-Preview`)**: full native engine and multimodal Pixtral `--mmproj` support alongside NemoChonk-Nano-95B-A7B (#265). Docs: `docs/models/nemochonk.md`.
+  - **Flash geometry & formats:** `52` blocks (`H=40` GDP `decay_min=-20.0`, `32x256` Split-K DSA MQA, `128x8` indexer, `logit`-space router biases, post-attention MTP on `blk.52`, 4-D GGUF expert stacks), compact `Q8E` dense/head loading, `tile_dense()`, `IQ4_NL`/`Q6_K` GDP fusion, and `llama.cpp` `pixtral` PatchMerger `mmproj` support.
+  - **Single-process in-process `--split layer`:** unified multi-GPU layer split without NCCL for `nemochonk` and `deepseek41` (explicit `--tp-rank`/`--tp-world` still selects NCCL/TCP), with cross-rank `HostExpertTier` chunk rebalancing.
+  - **NVMe-spilling prefill & decode performance (lossless MXFP4):** layer-outer super-window prefill up to `32K` tokens with 3-stage async NVMe/RAM/PCIe/GPU pipelining, double-buffered Ampere+ MXFP4 grouped MMA GEMM, lazy CUDA VMM KV (`16K` initial rows, `16K` growth steps), permanent/transient VRAM reclamation, Linux 2 MiB THP `HostExpertTier`, column-major sparse AVX2+FMA MXFP4 CPU lane with transparent GPU col<->row transpose, parallel multi-part `O_DIRECT` `ReadPool`, and cumulative joint-probability MTP gating (depth `1..7` full-RAM, `0..6` under NVMe spill).
+
 ## 3.5.0 (2026-12-19)
 
 ### New
