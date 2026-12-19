@@ -1359,7 +1359,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
 }
 
 void MixedExpertCache::begin_cpu_lane_fetch(int layer, const std::vector<int> & expert_ids,
-                                            HostExpertTier::CpuLaneFetch & out) {
+                                            HostExpertTier::CpuLaneFetch & out, bool is_decode) {
     auto & s = *state_;
     if (out.async_active || !out.miss_pos.empty() ||
         (s.tier && (s.tier->cpu_lane_fetch_active() || s.tier->read_into_active())))
@@ -1374,7 +1374,7 @@ void MixedExpertCache::begin_cpu_lane_fetch(int layer, const std::vector<int> & 
     s.sync_layer_ready_host(layer);
     s.tier_epoch();
     try {
-        s.tier->begin_cpu_lane_fetch(layer, expert_ids, s.tier_fence, out);
+        s.tier->begin_cpu_lane_fetch(layer, expert_ids, s.tier_fence, out, is_decode);
     } catch (...) {
         if (!s.tier->cpu_lane_fetch_active()) s.tier->unpin_all();
         throw;

@@ -284,7 +284,7 @@ inline size_t ds41_peer_async_promote_budget(bool multi_gpu, double relay_wait_u
                                              double pcie_h2d_gbps, double drip_bw_bpus,
                                              size_t max_slot_bytes) {
     return host_tier_peer_async_promote_budget(multi_gpu, relay_wait_us, pcie_h2d_gbps, drip_bw_bpus,
-                                               max_slot_bytes, /*max_peer_promotes=*/8,
+                                               max_slot_bytes, /*max_peer_promotes=*/4,
                                                /*unknown_peer_promotes=*/3);
 }
 

@@ -1156,17 +1156,17 @@ void test_adaptive_heat_policy() {
         const float c_high[4] = {0.95f, 0.95f, 0.95f, 0.95f};
         check(p_part.choose_depth(c_high, 4) == 4, "high-confidence chain keeps full depth");
 
-        // HostTier co-exec auto (`partial_vram=true, fast_host_tier=true`): slot 0 >= 0.55, tail cum >= 0.38.
+        // HostTier co-exec auto (`partial_vram=true, fast_host_tier=true`): slot 0 >= 0.50, tail cum >= 0.34.
         DsparkSpecPolicy p_ht(/*partial_vram=*/true, -1.0f, /*fast_host_tier=*/true);
         check(p_ht.is_auto() && p_ht.is_fast_host_tier() &&
-              std::fabs(p_ht.slot0_threshold() - 0.55f) < 1e-6f &&
-              std::fabs(p_ht.active_threshold() - 0.38f) < 1e-6f,
-              "host-tier coexec auto policy uses 0.55 slot0 + 0.38 cumulative survival");
-        check(!p_ht.admit_slot0(0.54f, 5) && p_ht.admit_slot0(0.55f, 5),
-              "host-tier coexec admit_slot0 admits mid-confidence 0.55..0.64 drafts");
-        const float c_mid[4] = {0.72f, 0.70f, 0.65f, 0.90f};  // surv = [0.72, 0.504, 0.328, ...]
+              std::fabs(p_ht.slot0_threshold() - 0.50f) < 1e-6f &&
+              std::fabs(p_ht.active_threshold() - 0.34f) < 1e-6f,
+              "host-tier coexec auto policy uses 0.50 slot0 + 0.34 cumulative survival");
+        check(!p_ht.admit_slot0(0.49f, 5) && p_ht.admit_slot0(0.50f, 5),
+              "host-tier coexec admit_slot0 admits mid-confidence 0.50..0.64 drafts");
+        const float c_mid[4] = {0.70f, 0.68f, 0.65f, 0.90f};  // surv = [0.70, 0.476, 0.309, ...]
         check(p_ht.choose_depth(c_mid, 4) == 2,
-              "host-tier coexec keeps 2-token streak (0.504 >= 0.38) and prunes noisy tail (0.328 < 0.38)");
+              "host-tier coexec keeps 2-token streak (0.476 >= 0.34) and prunes noisy tail (0.309 < 0.34)");
 
         // Full-VRAM auto: slot 0 >= 0.25, tail cumulative survival >= 0.15.
         DsparkSpecPolicy p_full(/*partial_vram=*/false, -1.0f);
@@ -1553,8 +1553,8 @@ void test_coexec_partitioners() {
               "async_promote_budget: medium relay wait scales within [1, 3] slots using measured PCIe BW");
         const size_t drip_fb = tqllm::ds41_peer_async_promote_budget(true, 10000.0, 0.0, 13400.0, kSlot);
         check(drip_fb == mid, "async_promote_budget: falls back to drip_bw_bpus when pcie_h2d_gbps is unset");
-        check(tqllm::ds41_peer_async_promote_budget(true, 50000.0, 13.4, 0.0, kSlot) == 8 * kSlot,
-              "async_promote_budget: long relay wait scales up to 8-slot peer-wait ceiling");
+        check(tqllm::ds41_peer_async_promote_budget(true, 50000.0, 13.4, 0.0, kSlot) == 4 * kSlot,
+              "async_promote_budget: long relay wait scales up to 4-slot peer-wait ceiling");
 
         // 12) Shared FP32 small-row split-K factor (ds41_f32_mv_splits) matches across mhc_split_cap and main_split_cap
         //     for every GPU SM count (including 36-SM RTX 5060 Ti and <=24-SM GPUs).

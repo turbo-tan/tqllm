@@ -463,7 +463,11 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
     const int tail_start = std::max(0, n_tokens - kDs41PlanTailTokens) * K;
     std::vector<int> tail_cnt, total_cnt;
     ds41_bucket_counts(buckets, tail_start, tail_cnt, total_cnt);
-    const bool incremental_warm = (cached > 0) && ready && !layer_borrowed;
+    // Only preserve prior-turn VRAM residents when the new prefill is a short incremental turn (`<= 1024` tokens)
+    // or shorter than the cached conversation prefix; a long unrelated document sharing only a small chat-template
+    // header (`cached == 28 << n_tokens == 8300`) must adapt VRAM to the new document's hot tail.
+    const bool incremental_warm =
+        (cached > 0) && (n_tokens <= 1024 || n_tokens < cached) && ready && !layer_borrowed;
     const auto proj = e.bank->begin_prefill_window(local_layer, tail_cnt, total_cnt, planned_slots,
                                                    layer_borrowed, incremental_warm);
     const int max_miss_lot = e.host_tier_layer_max_miss(local_layer);
@@ -517,6 +521,12 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
             const size_t keep = std::min(act.size(), size_t(planned_slots));
             for (size_t i = 0; i < keep; ++i) vram_target_mask[size_t(act[i])] = 1;
         }
+        // Always keep experts routed by the final 8 prompt tokens on GPU MMQ (`Q8_1`) rather than CPU FP32
+        // so first-token logits stay consistent across cold and warm HostTier states.
+        const int final_asg_start = std::max(0, n_tokens - 8) * K;
+        if (vram_target_mask.empty()) vram_target_mask.assign(size_t(E), 0);
+        for (size_t a = size_t(final_asg_start); a < total_asg; ++a)
+            vram_target_mask[size_t(routed_ids[a])] = 1;
         cpu_cold_ids = ds41_select_prefill_cpu_experts(
             buckets, res_mask, in_tier_mask, slot_b, e.cpu_exec->threads(), pcie_gbps,
             nvme_gbps, /*max_tok_per_expert=*/16, /*max_total_asgs=*/4096, cpu_cost,

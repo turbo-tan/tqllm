@@ -275,7 +275,7 @@ public:
     };
     bool cpu_lane_fetch_active() const noexcept { return cpu_lane_fetch_owner_ != nullptr; }
     void begin_cpu_lane_fetch(int layer, const std::vector<int> & ids, const std::function<void()> & fence,
-                              CpuLaneFetch & out) {
+                              CpuLaneFetch & out, bool is_decode = false) {
         if (cpu_lane_fetch_owner_ != nullptr || read_into_owner_ != nullptr || prefill_admit_.active ||
             out.async_active || !out.miss_pos.empty())
             throw std::logic_error("host tier: overlapping cpu lane fetch");
@@ -332,7 +332,7 @@ public:
             }
             const int b = c.index.find_cpu(layer, id);
             if (b >= 0) {
-                c.index.ensure_min_freq(layer, id, 4);
+                if (is_decode) c.index.ensure_min_freq(layer, id, 4);
                 c.index.pin(b);
                 hit_blocks.push_back(b);
                 out.ptrs[i] = block(c, b);
@@ -352,7 +352,7 @@ public:
             miss_map.push_back({id, m_idx});
             out.miss_pos.push_back(i);
             if (b >= 0) {
-                c.index.ensure_min_freq(layer, id, 4);
+                if (is_decode) c.index.ensure_min_freq(layer, id, 4);
                 out.miss_blocks.push_back(b);
                 out.miss_dsts.push_back(block(c, b));
             } else {

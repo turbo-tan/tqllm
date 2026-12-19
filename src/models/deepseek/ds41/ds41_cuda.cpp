@@ -868,9 +868,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
 
     // On small incremental prefill chunks (n <= 64), fill empty slots only (max_promote=0) so hot VRAM
     // residents are never evicted or D2H-demoted across interactive follow-up turns.
-    const int max_promote = (!is_prefill_chunk && int(hit_uniq.size()) < bank_cap)
-                                ? ((tp && tp->world() > 1) ? 2 : 1)
-                                : 0;
+    const int max_promote = (!is_prefill_chunk && int(hit_uniq.size()) < bank_cap) ? 1 : 0;
     auto & async_promote = sc.async_promote;
     async_promote.clear();
     float async_promote_gain = 0.0f;
@@ -1047,7 +1045,7 @@ bool Ds41Cuda::run_moe_cpu_lane(int local_layer, int layer, int n, const __half 
         HostExpertTier::CpuLaneFetch &f;
         ~CpuFetchGuard() { if (c) c->abort_cpu_lane_fetch(f); }
     } fetch_guard{bank.get(), fetch};
-    bank->begin_cpu_lane_fetch(local_layer, cpu_uniq_ids, fetch);
+    bank->begin_cpu_lane_fetch(local_layer, cpu_uniq_ids, fetch, /*is_decode=*/!is_prefill_chunk);
 
     const size_t n_uniq = cpu_uniq_ids.size();
     auto & asgs_of_u = sc.asgs_of_u;

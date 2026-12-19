@@ -159,7 +159,8 @@ public:
     // storage reads for disk misses (with 1-shot frequency bypass into temporary scratch when enabled).
     // Caller must call finish_cpu_lane_fetch(out) (or abort_cpu_lane_fetch(out) on error) and
     // release_host_tier_pins() before leaving scope.
-    void begin_cpu_lane_fetch(int layer, const std::vector<int> & expert_ids, HostExpertTier::CpuLaneFetch & out);
+    void begin_cpu_lane_fetch(int layer, const std::vector<int> & expert_ids, HostExpertTier::CpuLaneFetch & out,
+                              bool is_decode = false);
     bool take_ready_cpu_lane_misses(HostExpertTier::CpuLaneFetch & out, std::vector<size_t> & ready_u);
     void finish_cpu_lane_fetch(HostExpertTier::CpuLaneFetch & out);
     void abort_cpu_lane_fetch(HostExpertTier::CpuLaneFetch & out) noexcept;

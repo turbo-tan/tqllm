@@ -145,7 +145,7 @@ private:
 //   keeping strong multi-slot streaks (e.g. 0.75 * 0.78 = 0.585) while pruning low-survival deep tails (0.68^3 = 0.31)
 //   and remaining 100% deterministic across repeated requests (no wall-clock or cross-request drift).
 //   - Partial-VRAM (`partial_vram == true, fast_host_tier == false`): slot 0 >= 0.65, tail cumulative survival >= 0.48.
-//   - HostTier Co-Exec (`partial_vram == true, fast_host_tier == true`): slot 0 >= 0.55, tail cumulative survival >= 0.38
+//   - HostTier Co-Exec (`partial_vram == true, fast_host_tier == true`): slot 0 >= 0.50, tail cumulative survival >= 0.34
 //     (disjoint VRAM+HostTier >= 85% + calibrated CPU lane + deduplicated GPU verify matvec eliminate disk-bound verify penalty).
 //   - Full-VRAM (`partial_vram == false`): slot 0 >= 0.25, tail cumulative survival >= 0.15.
 // - Supports pre-LM-head early-exit on slot 0 (`admit_slot0`) to skip target LM head + Markov projections.
@@ -154,8 +154,8 @@ class DsparkSpecPolicy {
 public:
     static constexpr float kAutoSlot0Partial = 0.65f;
     static constexpr float kAutoCumPartial = 0.48f;
-    static constexpr float kAutoSlot0HostTier = 0.55f;
-    static constexpr float kAutoCumHostTier = 0.38f;
+    static constexpr float kAutoSlot0HostTier = 0.50f;
+    static constexpr float kAutoCumHostTier = 0.34f;
     static constexpr float kAutoSlot0Full = 0.25f;
     static constexpr float kAutoCumFull = 0.15f;
 
