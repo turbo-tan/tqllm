@@ -882,7 +882,7 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
         check_attn_launch("dsa_indexer_scores");
     }
 
-    if (topk_scratch != nullptr && seq_len > 16384 && pos + 1 > top_k) {
+    if (topk_scratch != nullptr && pos + 1 > top_k && (seq_len > 16384 || (n <= 8 && seq_len > 4096))) {
         const dim3 mb_grid{unsigned(kDsaTopkBlocks), unsigned(n)};
         dsa_topk_zero_hist_k<<<unsigned(n), 256, 0, s>>>(topk_scratch);
         dsa_topk_mb_hist_k<0><<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, pos, seq_len);

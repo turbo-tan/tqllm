@@ -901,11 +901,13 @@ void test_2mat_host_tier_cpu_exec_mxfp4() {
     CHECK(nemochonk_mtp_draft_tau(0, false) == 0.0f);
     CHECK(nemochonk_mtp_draft_tau(1, false) < nemochonk_mtp_draft_tau(2, false));
     CHECK(nemochonk_mtp_draft_tau(2, false) < nemochonk_mtp_draft_tau(3, false));
-    CHECK(nemochonk_mtp_draft_tau(0, true) > 0.4f);
+    CHECK(nemochonk_mtp_draft_tau(0, true) > 0.15f);
     CHECK(nemochonk_mtp_draft_tau(1, true) > nemochonk_mtp_draft_tau(0, true));
     CHECK(nemochonk_mtp_draft_tau(2, true) > nemochonk_mtp_draft_tau(1, true));
-    CHECK(nemochonk_mtp_max_depth(4, false) == 4);
-    CHECK(nemochonk_mtp_max_depth(4, true) == 3);
+    CHECK(nemochonk_mtp_draft_tau(3, true) > nemochonk_mtp_draft_tau(2, true));
+    CHECK(nemochonk_mtp_draft_tau(4, true) > nemochonk_mtp_draft_tau(3, true));
+    CHECK(nemochonk_mtp_max_depth(5, false) == 5);
+    CHECK(nemochonk_mtp_max_depth(8, true) == 6);
     CHECK(nemochonk_mtp_vram_spread(false) < nemochonk_mtp_vram_spread(true));
     CHECK(kNemoChonkSuperMaxPartialRam == 32768);
     CHECK(nemochonk_super_prefill_host_bytes(32768, 5632, 3, 10, 512) > (uint64_t(2) << 30));

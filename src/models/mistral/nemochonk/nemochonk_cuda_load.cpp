@@ -269,10 +269,11 @@ NemoChonkCuda::~NemoChonkCuda() {
     if (host_tier) {
         (void)cudaDeviceSynchronize();
         for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (char * m = host_tier->release_chunk_noexcept(k)) (void)cudaFreeHost(m);
+            if (char * m = host_tier->release_chunk_noexcept(k)) free_host_tier_chunk(k, m);
         }
     }
     // Destroy all CUDA resources while owner_dev is still active (member dtors run after dev_guard unwinds).
+    sw_cache.release();
     bank.reset();
     host_tier.reset();
     pc_snap = PrefixSnap{};
@@ -361,8 +362,15 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
                 (void)tile_dense(m, s());
             }
         }
+        if (type == GGML_BF16) any_bf16_dense = true;
         if (!is_lm_head && type != GGML_BF16 && type != GGML_F16) {
             max_dq = std::max(max_dq, size_t(rows) * size_t(cols));
+            bool dt = false;
+            const int uid = m.fmt->u4h_id();
+            const int pid = m.fmt->pair_matvec_id(dt);
+            const bool can_gemm = m.fmt->has_gemm() && (cols % 64) == 0 &&
+                                  ((uid >= 0 && uid != 3) || (dt && pid >= 0));
+            if (!can_gemm) need_perm_dequant = true;
         }
         return m;
     };
@@ -639,7 +647,8 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
     n_local_moe = moe_count;
     gdp_states.resize(size_t(gdp_count));
     attn_caches.resize(size_t(attn_count));
-    dequant_half_elems = max_dq;
+    dequant_half_max_elems = max_dq;
+    dequant_half_elems = need_perm_dequant ? max_dq : 0u;
 }
 
 void NemoChonkCuda::allocate_state() {
@@ -727,20 +736,16 @@ void NemoChonkCuda::allocate_state() {
 
     size_t layer_scratch_b = 0;
     if (need_ffn_hid) layer_scratch_b = std::max(layer_scratch_b, C * F_hid * sizeof(float));
+    // Union mutually-exclusive GDP and DSA per-layer mixer activations into one 256B-aligned buffer (+50 MiB/GPU).
+    auto align256 = [](size_t n) noexcept { return (n + 255u) & ~size_t(255u); };
+    size_t gdp_mix_b = 0, dsa_mix_b = 0;
     if (!gdp_states.empty()) {
         const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
         const size_t kd = size_t(cfg.gdp_r) * qd;
         const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
-        gdp_q_raw = alloc<float>(C * qd);
-        gdp_k_raw = alloc<float>(C * kd);
-        gdp_v_raw = alloc<float>(C * vd);
-        gdp_q_act = alloc<float>(C * qd);
-        gdp_k_act = alloc<float>(C * kd);
-        gdp_v_act = alloc<float>(C * vd);
-        gdp_gate = alloc<float>(C * size_t(cfg.gdp_inner));
-        gdp_alpha = alloc<float>(C * size_t(cfg.gdp_n_head));
-        gdp_beta = alloc<float>(C * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head));
-        gdp_out = alloc<float>(C * size_t(cfg.gdp_inner));
+        gdp_mix_b = align256(C * qd * 4u) * 2u + align256(C * kd * 4u) * 2u + align256(C * vd * 4u) * 2u +
+                    align256(C * size_t(cfg.gdp_inner) * 4u) * 2u + align256(C * size_t(cfg.gdp_n_head) * 4u) +
+                    align256(C * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head) * 4u);
         if (any_gdp_fused) {
             const size_t gdp_v_w = vd + size_t(cfg.gdp_inner) + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head);
             const size_t gdp_full_w = qd + kd + gdp_v_w;
@@ -750,23 +755,13 @@ void NemoChonkCuda::allocate_state() {
             layer_scratch_b = std::max(layer_scratch_b, need_el * sizeof(float));
         }
     }
-
     if (!attn_caches.empty()) {
         const size_t qd = size_t(cfg.n_head) * size_t(cfg.head_dim);
-        const size_t hd = size_t(cfg.head_dim);
-        const size_t id = size_t(cfg.idx_head_dim);
-        const size_t ih = size_t(cfg.idx_n_head);
-        dsa_q = alloc<float>(C * qd);
-        dsa_k = alloc<float>(C * hd);
-        dsa_v = alloc<float>(C * hd);
-        dsa_out = alloc<float>(C * qd);
-        dsa_x_ln = alloc<float>(C * H);
-        dsa_ik_raw = alloc<float>(C * id);
-        dsa_ik = alloc<float>(C * id);
-        dsa_iq = alloc<float>(C * ih * id);
-        dsa_iw = alloc<float>(C * ih);
+        const size_t hd = size_t(cfg.head_dim), id = size_t(cfg.idx_head_dim), ih = size_t(cfg.idx_n_head);
+        dsa_mix_b = align256(C * qd * 4u) * 2u + align256(C * hd * 4u) * 2u + align256(C * H * 4u) +
+                    align256(C * id * 4u) * 2u + align256(C * ih * id * 4u) + align256(C * ih * 4u) +
+                    align256(C * size_t(cfg.idx_top_k) * sizeof(int));
         if (any_dsa_fused) layer_scratch_b = std::max(layer_scratch_b, C * (qd + 2u * hd + id + ih) * sizeof(float));
-        dsa_topk_ids = alloc<int>(C * size_t(cfg.idx_top_k));
         const size_t idx_rows = size_t(std::min(chunk, kNemoChonkIdxChunk));
         if (capacity > 16384u) {
             dsa_topk_scratch = alloc<uint32_t>(idx_rows * size_t(nemochonk_cuda::kDsaTopkScratchStride));
@@ -776,6 +771,27 @@ void NemoChonkCuda::allocate_state() {
                                                  size_t(nemochonk_cuda::kDsaMqaMaxSplits) * size_t(cfg.n_head) *
                                                  size_t(nemochonk_cuda::kDsaMqaSplitStride));
         }
+    }
+    char * mixer_base = static_cast<char *>(allocate(std::max(gdp_mix_b, dsa_mix_b)));
+    if (!gdp_states.empty()) {
+        const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
+        const size_t kd = size_t(cfg.gdp_r) * qd, vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
+        size_t off = 0;
+        auto take_f = [&](size_t n) { auto * p = reinterpret_cast<float *>(mixer_base + off); off += align256(n * 4u); return p; };
+        gdp_q_raw = take_f(C * qd); gdp_k_raw = take_f(C * kd); gdp_v_raw = take_f(C * vd);
+        gdp_q_act = take_f(C * qd); gdp_k_act = take_f(C * kd); gdp_v_act = take_f(C * vd);
+        gdp_gate = take_f(C * size_t(cfg.gdp_inner)); gdp_alpha = take_f(C * size_t(cfg.gdp_n_head));
+        gdp_beta = take_f(C * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head)); gdp_out = take_f(C * size_t(cfg.gdp_inner));
+    }
+    if (!attn_caches.empty()) {
+        const size_t qd = size_t(cfg.n_head) * size_t(cfg.head_dim);
+        const size_t hd = size_t(cfg.head_dim), id = size_t(cfg.idx_head_dim), ih = size_t(cfg.idx_n_head);
+        size_t off = 0;
+        auto take_f = [&](size_t n) { auto * p = reinterpret_cast<float *>(mixer_base + off); off += align256(n * 4u); return p; };
+        dsa_q = take_f(C * qd); dsa_k = take_f(C * hd); dsa_v = take_f(C * hd); dsa_out = take_f(C * qd);
+        dsa_x_ln = take_f(C * H); dsa_ik_raw = take_f(C * id); dsa_ik = take_f(C * id);
+        dsa_iq = take_f(C * ih * id); dsa_iw = take_f(C * ih);
+        dsa_topk_ids = reinterpret_cast<int *>(mixer_base + off);
     }
 
     // Matmul input conversion buffers (max dense projection input width across chunk tokens)
@@ -789,10 +805,8 @@ void NemoChonkCuda::allocate_state() {
     });
     input_half_elems = C * max_in_cols;
     input_half = alloc<__half>(input_half_elems);
-    input_bf16 = alloc<__nv_bfloat16>(input_half_elems);
-    if (dequant_half_elems > 0) {
-        dequant_half = alloc<__half>(dequant_half_elems);
-    }
+    if (any_bf16_dense) input_bf16 = alloc<__nv_bfloat16>(input_half_elems);
+    if (dequant_half_elems > 0) dequant_half = alloc<__half>(dequant_half_elems);
 
     if (n_local_moe > 0) {
         layer_scratch_b = std::max(layer_scratch_b, C * K * F_exp * sizeof(__nv_bfloat16));
@@ -808,39 +822,27 @@ void NemoChonkCuda::allocate_state() {
 
     if (n_local_moe > 0) {
         if (any_moe_fused) moe_pre_out = alloc<float>(C * (E + L));
-        moe_slot_counts = alloc<int>(E);
-        moe_slot_groups = alloc<int>(E * C);
-        full_dev_slots = alloc<int>(C * K);
+        moe_slot_counts = alloc<int>(E); moe_slot_groups = alloc<int>(E * C); full_dev_slots = alloc<int>(C * K);
         const size_t max_small_asg = size_t(kNemoChonkCpuSmallMax) * K;
         const size_t dmap_elems = max_small_asg * size_t(tqllm_cuda::kDedupStride);
-        dmap_gu = alloc<int>(dmap_elems);
-        dmap_dn = alloc<int>(dmap_elems);
+        dmap_gu = alloc<int>(dmap_elems); dmap_dn = alloc<int>(dmap_elems);
         expert_lat_h = alloc<__half>(C * L);
-        expert_up_b = static_cast<__nv_bfloat16 *>(layer_scratch);
-        expert_act_h = static_cast<__half *>(layer_scratch);
-        expert_down_b = alloc<__nv_bfloat16>(C * K * L);
-        expert_tmp_b = alloc<__nv_bfloat16>(K * L);
+        expert_up_b = static_cast<__nv_bfloat16 *>(layer_scratch); expert_act_h = static_cast<__half *>(layer_scratch);
+        expert_down_b = alloc<__nv_bfloat16>(C * K * L); expert_tmp_b = alloc<__nv_bfloat16>(K * L);
         pinned_experts = alloc_host<int>(C * K);
         pinned_slots = alloc_host<int>(std::max(size_t(2) * C * K, max_small_asg));
         pinned_asg = alloc_host<int>(max_small_asg);
-        pinned_dmap_gu = alloc_host<int>(dmap_elems);
-        pinned_dmap_dn = alloc_host<int>(dmap_elems);
+        pinned_dmap_gu = alloc_host<int>(dmap_elems); pinned_dmap_dn = alloc_host<int>(dmap_elems);
     }
     if (mtp.loaded) {
-        mtp.h_trunk_buf = alloc<float>(C * H);
-        mtp.h_prev_last = alloc<float>(H);
-        mtp.x_buf = alloc<float>(C * H);
-        mtp.cat_buf = alloc<float>(C * 2u * H);
-        mtp.emb_buf = alloc<float>(C * H);
-        mtp.h_cur = alloc<float>(H);
+        mtp.h_trunk_buf = alloc<float>(C * H); mtp.h_prev_last = alloc<float>(H);
+        mtp.x_buf = alloc<float>(C * H); mtp.cat_buf = alloc<float>(C * 2u * H);
+        mtp.emb_buf = alloc<float>(C * H); mtp.h_cur = alloc<float>(H);
         mtp.h_in = alloc<float>(size_t(kNemoChonkVerifyMax) * H);
         mtp.pinned_embed = alloc_host<float>(C * H);
-        mtp.d_draft_prob = alloc<float>(1);
-        mtp.h_draft_prob = alloc_host<float>(1);
+        mtp.d_draft_prob = alloc<float>(1); mtp.h_draft_prob = alloc_host<float>(1);
     }
-    if (lo == 0) {
-        pinned_embed = alloc_host<float>(C * H);
-    }
+    if (lo == 0) pinned_embed = alloc_host<float>(C * H);
 }
 
 void NemoChonkCuda::reset_recurrent_state() {
@@ -883,13 +885,8 @@ void NemoChonkCuda::ensure_verify_snapshots() {
     }
     for (size_t i = 0; i < gdp_states.size(); ++i) {
         auto & gs = gdp_states[i];
-        gs.snap_conv = ptrs[i].sc;
-        gs.snap_s = ptrs[i].ss;
-        gs.ver_q_raw = ptrs[i].vq;
-        gs.ver_k_raw = ptrs[i].vk;
-        gs.ver_v_raw = ptrs[i].vv;
-        gs.ver_alpha = ptrs[i].va;
-        gs.ver_beta = ptrs[i].vb;
+        gs.snap_conv = ptrs[i].sc; gs.snap_s = ptrs[i].ss; gs.ver_q_raw = ptrs[i].vq;
+        gs.ver_k_raw = ptrs[i].vk; gs.ver_v_raw = ptrs[i].vv; gs.ver_alpha = ptrs[i].va; gs.ver_beta = ptrs[i].vb;
     }
     for (auto & a : staged) memory.push_back(std::move(a));
     verify_snapshots_ready = true;
@@ -900,35 +897,42 @@ void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     if (need <= dsa_idx_scores_cap) return;
     const size_t max_idx_rows = size_t(std::min(chunk, kNemoChonkIdxChunk));
     const size_t rows = (n == 1) ? 1u : std::max(size_t(n), max_idx_rows);
-    const uint64_t doubled = uint64_t(seq_len) * 2u;
-    const size_t alloc_n = std::max(need, rows * size_t(std::min<uint64_t>(capacity, doubled)));
+    const bool lazy_kv = dsa_kv.lazy() || dsa_ik_kv.lazy();
+    const uint64_t target_seq = (lazy_kv && seq_len <= kNemoChonkLazyKvInitRows)
+                                    ? std::min<uint64_t>(capacity, uint64_t(kNemoChonkLazyKvInitRows))
+                                    : std::min<uint64_t>(capacity, uint64_t(seq_len) * 2u);
+    const size_t alloc_n = std::max(need, rows * size_t(target_seq));
     if (dsa_idx_scores_mem) {
-        // Ensure prior indexer kernels on stream s() finish before releasing the old buffer.
         synchronize();
-        dsa_idx_scores_mem.reset();
-        dsa_idx_scores = nullptr;
-        dsa_idx_scores_cap = 0;
+        dsa_idx_scores_mem.reset(); dsa_idx_scores = nullptr; dsa_idx_scores_cap = 0;
+    }
+    const size_t need_b = alloc_n * sizeof(float);
+    // Guard against OOM without shrinking banks on transient prefill borrows when plenty of VRAM remains.
+    const size_t keep = std::min(std::max(bank_keep_free, kNemoChonkMinDecodeReserve), size_t(128) << 20);
+    if (bank && lazy_kv && device_free_bytes() < need_b + keep) {
+        synchronize();
+        const size_t fr = device_free_bytes();
+        if (fr < need_b + keep && bank->shrink_to_free((need_b + keep) - fr, std::max(cfg.n_expert_used, kv_bank_floor_slots), true) > 0)
+            std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
     }
     void * ptr = nullptr;
-    nemochonk_check(cudaMalloc(&ptr, alloc_n * sizeof(float)), "allocating DSA indexer scores");
-    dsa_idx_scores_mem.reset(ptr);
-    dsa_idx_scores = static_cast<float *>(ptr);
-    dsa_idx_scores_cap = alloc_n;
+    nemochonk_check(cudaMalloc(&ptr, need_b), "allocating DSA indexer scores");
+    dsa_idx_scores_mem.reset(ptr); dsa_idx_scores = static_cast<float *>(ptr); dsa_idx_scores_cap = alloc_n;
 }
 
 size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail) {
-    // Account for mandatory lazy runtime buffers (GDP verify snapshots + max DSA indexer scores)
-    // so both expert bank budgeting and --fit reserve them upfront.
-    size_t lazy_vram_reserve = 0;
-    if (!gdp_states.empty()) {
-        lazy_vram_reserve += gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
-    }
+    // Account for mandatory lazy runtime buffers (GDP verify snapshots + initial DSA indexer scores) upfront;
+    // indexer growth above kNemoChonkLazyKvInitRows shares lazy_kv_unmapped_b (+47 MiB/GPU permanent bank VRAM).
+    size_t lazy_vram_reserve = 0, lazy_idx_unmapped_b = 0;
+    if (!gdp_states.empty()) lazy_vram_reserve += gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
     if (!attn_caches.empty() && capacity > uint32_t(cfg.idx_top_k)) {
         const size_t max_idx_rows = size_t(std::min(chunk, kNemoChonkIdxChunk));
-        lazy_vram_reserve += max_idx_rows * size_t(capacity) * sizeof(float);
+        const uint32_t init_r = (dsa_kv.lazy() || dsa_ik_kv.lazy()) ? std::min<uint32_t>(capacity, uint32_t(kNemoChonkLazyKvInitRows)) : capacity;
+        lazy_vram_reserve += max_idx_rows * size_t(init_r) * sizeof(float);
+        if (capacity > init_r) lazy_idx_unmapped_b = max_idx_rows * size_t(capacity - init_r) * sizeof(float);
     }
     const size_t lazy_kv_unmapped_b =
-        (dsa_kv.full_bytes() - dsa_kv.mapped_bytes()) + (dsa_ik_kv.full_bytes() - dsa_ik_kv.mapped_bytes());
+        (dsa_kv.full_bytes() - dsa_kv.mapped_bytes()) + (dsa_ik_kv.full_bytes() - dsa_ik_kv.mapped_bytes()) + lazy_idx_unmapped_b;
     if (n_local_moe == 0) return lazy_vram_reserve + lazy_kv_unmapped_b;
 
     struct ExpertProj {
@@ -940,6 +944,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const WeightFormat * wf = nullptr;
         int rows = 0, cols = 0;
         size_t stride = 0, aux_stride = 0, dst_off = 0;
+        bool down_col_major = false;
     };
 
     std::vector<size_t> slot_bytes(size_t(n_local_moe), 0);
@@ -1160,26 +1165,65 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     HostTierPlan ht_plan{};
     size_t cpu_lane_dev_vram = 0;
     size_t transient_scratch_vram = 0;
+    size_t down_trans_vram = 0;
     int transient_slots = 0;
     cpu_pf_max_asg = nemochonk_cpu_pf_max_asg(chunk, cfg.n_expert_used, kNemoChonkCpuSmallMax);
     // Reserve 16 MiB post-plan CUDA allocator/stream slack so bank/CPU-lane/scratch allocations below
     // never push device_free_bytes() - planned_exp below keep_free and trigger false --fit retries.
     constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
     const size_t min_bank = slot_total * size_t(cfg.n_expert_used);
+    const int cpu_threads = HostTierCpuExec::default_threads();
+    bool want_col_down = false;
+    if (cpu_threads > 0) {
+        for (int mi = 0; mi < n_local_moe; ++mi) {
+            const auto & pr = (*projs)[size_t(mi)][2];
+            if (pr.type == GGML_MXFP4 && pr.aux_stride > 0 && (pr.rows & 31) == 0 && (pr.cols & 31) == 0) {
+                want_col_down = true;
+                break;
+            }
+        }
+    }
     if (!coherent && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
         const size_t min_bytes = min_total_blocks * max_slot_b;
         double rank_tier_w = 0.0, total_tier_w = 0.0;
         host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, avail_for_bank_full, local_ranks,
                                   rank_tier_w, total_tier_w);
+        // On multi-GPU single-node NVMe-spill splits (e.g. Flash 422B), pre-weight HostTier RAM by actual
+        // non-VRAM expert deficit + early-layer routing entropy (trunk layers in first half ~1.18x, MTP ~0.58x
+        // due to 3.5x VRAM spread) so ranks start at miss-balanced equilibrium without a T1->T3 rebalance dip.
+        if (local_ranks > 1 && local_ranks == world_ranks && model_exceeds_ram && cfg.n_layer > 0) {
+            const int mid_layer = cfg.n_layer / 2;
+            double my_w = 0.0, all_w = 0.0;
+            for (int blk = 0; blk < cfg.n_layer; ++blk) {
+                if (!cfg.layers[size_t(blk)].has_moe) continue;
+                const double lw = (blk < mid_layer) ? 1.18 : 1.00;
+                all_w += lw;
+                if (blk >= lo && blk < hi) my_w += lw;
+            }
+            if (mtp_enabled && cfg.has_mtp) {
+                const double mw = 0.58;
+                all_w += mw;
+                if (mtp.loaded) my_w += mw;
+            }
+            if (my_w > 0.0 && all_w > my_w) {
+                rank_tier_w = my_w;
+                total_tier_w = all_w;
+            }
+        }
         // Leave ~8 GiB host-OS headroom when model exceeds RAM (e.g. Flash 422B on 128 GiB) so embeddings,
         // page tables, and client processes stay out of swap; chunk-tail packing recovers ~1.95 GiB back.
         const size_t max_host_reserve = model_exceeds_ram ? (size_t(8) << 30) : (size_t(5) << 30);
         const size_t min_host_reserve = model_exceeds_ram
                                             ? std::clamp(host_ram_bytes() / 16u, size_t(4) << 30, max_host_reserve)
                                             : (size_t(4) << 30);
+#if defined(__linux__)
+        constexpr size_t kPtBytesPerGib = size_t(2) << 20;  // 2 MiB THP + cudaHostRegister (~1.94 MiB/GiB)
+#else
+        constexpr size_t kPtBytesPerGib = size_t(4) << 20;
+#endif
         ht_plan = plan_host_tier(host_avail, host_ram_bytes(), total_all_experts_b, model_all_experts_b,
                                  local_ranks, world_ranks, min_bytes, tier_chunk_b,
-                                 min_host_reserve, max_host_reserve, size_t(4) << 20,
+                                 min_host_reserve, max_host_reserve, kPtBytesPerGib,
                                  ht_env, is_wsl(), rank_tier_w, total_tier_w, 0,
                                  direct_io_ok, model_exceeds_ram);
         if (ht_plan.elastic_chunks < host_tier_min_viable_chunks) {
@@ -1187,11 +1231,12 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.want_bytes = 0;
             ht_plan.vram_overhead = 0;
         } else {
-            if (HostTierCpuExec::default_threads() > 0 && cpu_pf_max_asg > 0) {
+            if (cpu_threads > 0 && cpu_pf_max_asg > 0) {
                 cpu_lane_dev_vram = cpu_pf_max_asg * (size_t(cfg.moe_latent_dim) * sizeof(__nv_bfloat16) + sizeof(int));
             }
+            if (want_col_down) down_trans_vram = max_slot_b;
             const size_t base_overhead =
-                keep_free + padding + lazy_kv_unmapped_b + ht_plan.vram_overhead + cpu_lane_dev_vram + kPostPlanVramSlack;
+                keep_free + padding + lazy_kv_unmapped_b + ht_plan.vram_overhead + cpu_lane_dev_vram + down_trans_vram + kPostPlanVramSlack;
             const size_t bank_floor = budget > 0 ? budget : min_bank;
             const size_t spare_after_banks =
                 (free_vram > base_overhead && (free_vram - base_overhead) > bank_floor)
@@ -1199,19 +1244,24 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                     : 0;
             transient_slots = nemochonk_transient_scratch_slots(
                 spare_after_banks, max_slot_b, kExpertBankMaxPadding, cfg.n_expert, cfg.n_expert_used);
-            if (transient_slots >= 2) {
+            if (want_col_down && transient_slots >= 2) {
+                // Sparse col-major decode uses 0 transient scratch slots; borrow them transiently during super-window
+                // prefill (unioned with temp_dequant) so +178.5 MiB/GPU goes to permanent VRAM expert banks.
+                sw_transient_slots = transient_slots;
+                transient_slots = 0;
+            } else if (transient_slots >= 2) {
                 transient_scratch_vram = max_slot_b * size_t(transient_slots) + kExpertBankMaxPadding;
             }
         }
     }
 
-    size_t padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram + transient_scratch_vram + kPostPlanVramSlack;
+    size_t padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram + transient_scratch_vram + down_trans_vram + kPostPlanVramSlack;
     size_t floor_budget = budget;
     if (budget == 0) {
         if (free_vram <= keep_free + padding_with_tier + lazy_kv_unmapped_b + min_bank && transient_scratch_vram > 0) {
             transient_slots = 0;
             transient_scratch_vram = 0;
-            padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram + kPostPlanVramSlack;
+            padding_with_tier = padding + ht_plan.vram_overhead + cpu_lane_dev_vram + down_trans_vram + kPostPlanVramSlack;
         }
         if (free_vram <= keep_free + padding_with_tier + lazy_kv_unmapped_b + min_bank && ht_plan.elastic_chunks > 0) {
             // Drop optional host tier before failing VRAM fit on tight GPUs.
@@ -1219,6 +1269,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.want_bytes = 0;
             ht_plan.vram_overhead = 0;
             cpu_lane_dev_vram = 0;
+            down_trans_vram = 0;
             padding_with_tier = padding + kPostPlanVramSlack;
         }
         if (free_vram <= keep_free + padding_with_tier + lazy_kv_unmapped_b + min_bank)
@@ -1357,14 +1408,57 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             tier_meta_chunks = std::max(ht_plan.elastic_chunks, grown);
         }
 
-        const int readers = std::max(1, std::min(8, int(std::max(1u, std::thread::hardware_concurrency()) / size_t(local_ranks))));
-        auto load_part_fn = [projs, discard = host_tier_discard_pages](int mi, int expert, int part_idx, char * dst) {
-            const int p = part_idx + 1;  // 0 -> up (1), 1 -> down (2)
+        const bool use_col_down = want_col_down && cpu_threads > 0;
+        bool use_6part = use_col_down && direct_io_ok;
+        bool use_14part = use_6part;
+        if (use_col_down) {
+            for (int mi = 0; mi < n_local_moe; ++mi) {
+                if (!slot_bytes[size_t(mi)]) continue;
+                const auto & pr_u = (*projs)[size_t(mi)][1];
+                auto & pr_d = (*projs)[size_t(mi)][2];
+                if (pr_d.type == GGML_MXFP4 && pr_d.aux_stride > 0 && (pr_d.rows & 31) == 0 && (pr_d.cols & 31) == 0) {
+                    pr_d.down_col_major = true;
+                }
+                if (!(pr_u.type == GGML_MXFP4 && pr_u.aux_stride > 0 && (pr_u.rows % 64) == 0 && (pr_u.cols % 32) == 0 &&
+                      pr_d.down_col_major && (pr_d.rows % 128) == 0 && (pr_d.cols % 32) == 0 &&
+                      !pr_u.make_slice && !pr_d.make_slice)) {
+                    use_6part = false;
+                    use_14part = false;
+                } else if ((pr_u.rows % 8) != 0 || ((size_t(pr_u.rows / 8) * size_t(pr_u.cols >> 1)) & 31u) != 0 ||
+                           (pr_d.rows % (6 * 128)) != 0) {
+                    use_14part = false;
+                }
+            }
+            bank->set_host_tier_down_col_major(true);
+        }
+
+        const int up_parts = use_14part ? 8 : (use_6part ? 2 : 1);
+        const int dn_parts = use_14part ? 6 : (use_6part ? 4 : 1);
+        const int n_parts = up_parts + dn_parts;
+        const bool multi_part = (n_parts > 2);
+        const int hw_conc = std::max(1, int(std::thread::hardware_concurrency()));
+        const int max_readers = use_14part ? 12 : (use_6part ? 10 : (direct_io_ok ? 6 : 8));
+        const int readers = multi_part
+                                ? std::max(1, std::min(max_readers, hw_conc))
+                                : std::max(1, std::min(max_readers, hw_conc / local_ranks));
+        auto load_part_impl = [projs, discard = host_tier_discard_pages, multi_part, up_parts, dn_parts](
+                                  int mi, int expert, int part_idx, char * dst, bool allow_col_major) {
+            // 2-part: 0=up, 1=down.
+            // Multi-part (MXFP4): 0..up_parts-1=up row slices, up_parts..=down row slices
+            // (14-part 8u+6d saturates NVMe QD on 1-2 decode misses and 6-way parallelizes col-major down transpose).
+            const int p = (part_idx < up_parts) ? 1 : 2;
+            const int slice_idx = (part_idx < up_parts) ? part_idx : (part_idx - up_parts);
+            const int slice_cnt = (part_idx < up_parts) ? up_parts : dn_parts;
             thread_local std::vector<char> slice_buf;
             const bool drop_pages = discard && discard->load(std::memory_order_relaxed);
             const auto & pr = (*projs)[size_t(mi)][size_t(p)];
             char * dst_p = dst + pr.dst_off;
             char * dst_aux = pr.aux_stride ? (dst_p + pr.stride) : nullptr;
+            const int r_step = pr.rows / slice_cnt;
+            const int r0 = slice_idx * r_step;
+            const int r1 = r0 + r_step;
+            const size_t sub_raw_off = multi_part ? (size_t(r0) * size_t(pr.cols >> 5) * 17u) : 0u;
+            const size_t sub_raw_len = multi_part ? (size_t(r_step) * size_t(pr.cols >> 5) * 17u) : 0u;
             GgufBytes raw{};
             bool used_direct = false;
             if (pr.make_slice) {
@@ -1376,38 +1470,71 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                     uint64_t foff = 0;
                     size_t fbytes = 0;
                     if (pr.map->expert_range(pr.name, uint64_t(expert), fpath, foff, fbytes) && fbytes > 0) {
-                        // Align file offset, length, and host pointer to 4 KiB to hit O_DIRECT zero-copy fast path.
-                        constexpr size_t kAlign = 4096;
-                        const uint64_t a_off = foff & ~uint64_t(kAlign - 1);
-                        const size_t head = size_t(foff - a_off);
-                        if (fbytes <= std::numeric_limits<size_t>::max() - head - 2u * kAlign) {
-                            const size_t a_len = (head + fbytes + kAlign - 1) & ~(kAlign - 1);
-                            const size_t need_buf = a_len + kAlign;
-                            if (slice_buf.size() < need_buf) slice_buf.resize(need_buf);
-                            const uintptr_t base = reinterpret_cast<uintptr_t>(slice_buf.data());
-                            const size_t pad = (kAlign - (base & (kAlign - 1))) & (kAlign - 1);
-                            char * aligned_dst = slice_buf.data() + pad;
-                            const int64_t got = pr.raw_file->read_direct_at(aligned_dst, a_len, a_off);
-                            if (got >= 0 && size_t(got) >= head + fbytes) {
-                                raw = {aligned_dst + head, fbytes};
-                                used_direct = true;
+                        const uint64_t req_off = foff + uint64_t(sub_raw_off);
+                        const size_t req_len = multi_part ? sub_raw_len : fbytes;
+                        if (sub_raw_off + req_len <= fbytes) {
+                            constexpr size_t kAlign = 4096;
+                            const uint64_t a_off = req_off & ~uint64_t(kAlign - 1);
+                            const size_t head = size_t(req_off - a_off);
+                            if (req_len <= std::numeric_limits<size_t>::max() - head - 2u * kAlign) {
+                                const size_t a_len = (head + req_len + kAlign - 1) & ~(kAlign - 1);
+                                const size_t need_buf = a_len + kAlign;
+                                if (slice_buf.size() < need_buf) slice_buf.resize(need_buf);
+                                const uintptr_t base = reinterpret_cast<uintptr_t>(slice_buf.data());
+                                const size_t pad = (kAlign - (base & (kAlign - 1))) & (kAlign - 1);
+                                char * aligned_dst = slice_buf.data() + pad;
+                                const int64_t got = pr.raw_file->read_direct_at(aligned_dst, a_len, a_off);
+                                if (got >= 0 && size_t(got) >= head + req_len) {
+                                    raw = {aligned_dst + head, req_len};
+                                    used_direct = true;
+                                }
                             }
                         }
                     }
                 }
-                if (!raw.data && pr.map) raw = pr.map->expert(pr.name, uint64_t(expert));
+                if (!raw.data && pr.map) {
+                    const GgufBytes full_raw = pr.map->expert(pr.name, uint64_t(expert));
+                    if (full_raw.data) {
+                        if (multi_part && sub_raw_off + sub_raw_len <= full_raw.size) {
+                            raw = {full_raw.data + sub_raw_off, sub_raw_len};
+                        } else {
+                            raw = full_raw;
+                        }
+                    }
+                }
             }
             if (!raw.data) throw std::logic_error("nemochonk: host tier missing expert payload for " + pr.name);
-            Mat m{};
-            if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols,
-                                  dst_p, pr.stride, dst_aux, pr.aux_stride, m)) {
-                throw std::logic_error("nemochonk: host tier load_into refused " + pr.name);
+            if (p == 2 && pr.down_col_major && allow_col_major) {
+                const size_t need_raw = size_t(r_step) * size_t(pr.cols >> 5) * 17u;
+                if (raw.size != need_raw || !dst_aux) {
+                    throw std::logic_error("nemochonk: host tier MXFP4 col-major raw size mismatch for " + pr.name);
+                }
+                cpu::mxfp4_raw_to_col_rows(reinterpret_cast<const uint8_t *>(raw.data), pr.rows, pr.cols, r0, r1,
+                                           reinterpret_cast<uint8_t *>(dst_p), reinterpret_cast<uint8_t *>(dst_aux));
+            } else if (multi_part) {
+                const size_t sub_w_off = size_t(r0) * size_t(pr.cols >> 1);
+                const size_t sub_w_b = size_t(r_step) * size_t(pr.cols >> 1);
+                const size_t sub_a_off = size_t(r0) * size_t(pr.cols >> 5);
+                const size_t sub_a_b = size_t(r_step) * size_t(pr.cols >> 5);
+                Mat m{};
+                if (!pr.wf->load_into(raw.data, raw.size, r_step, pr.cols,
+                                      dst_p + sub_w_off, sub_w_b, dst_aux ? (dst_aux + sub_a_off) : nullptr, sub_a_b, m)) {
+                    throw std::logic_error("nemochonk: host tier load_into refused slice for " + pr.name);
+                }
+            } else {
+                Mat m{};
+                if (!pr.wf->load_into(raw.data, raw.size, pr.rows, pr.cols,
+                                      dst_p, pr.stride, dst_aux, pr.aux_stride, m)) {
+                    throw std::logic_error("nemochonk: host tier load_into refused " + pr.name);
+                }
             }
             if (drop_pages && !used_direct && pr.map) (void)pr.map->discard_pages(raw);
         };
-        auto load_fn = [load_part_fn](int mi, int expert, char * dst) {
-            load_part_fn(mi, expert, 0, dst);
-            load_part_fn(mi, expert, 1, dst);
+        auto load_part_fn = [load_part_impl](int mi, int expert, int part_idx, char * dst) {
+            load_part_impl(mi, expert, part_idx, dst, /*allow_col_major=*/true);
+        };
+        auto load_fn = [load_part_fn, n_parts](int mi, int expert, char * dst) {
+            for (int pt = 0; pt < n_parts; ++pt) load_part_fn(mi, expert, pt, dst);
         };
         host_tier = std::make_unique<HostExpertTier>(
             n_local_moe, cfg.n_expert, slot_bytes,
@@ -1415,7 +1542,13 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.chunk_bytes, tier_meta_chunks,
             use_deficit_class_weights ? cfg.n_expert : 0,
             use_deficit_class_weights ? plan.slots : std::vector<int>{});
-        host_tier->set_part_loader(2, std::move(load_part_fn));
+        host_tier_chunk_registered.assign(size_t(tier_meta_chunks), 0u);
+        host_tier->set_part_loader(n_parts, std::move(load_part_fn));
+        if (use_col_down && multi_part) {
+            host_tier->set_raw_part_loader([load_part_impl](int mi, int expert, int part_idx, char * dst) {
+                load_part_impl(mi, expert, part_idx, dst, /*allow_col_major=*/false);
+            });
+        }
         if (transient_scratch_vram > 0 && transient_slots >= 2 && max_slot_b > 0) {
             try {
                 (void)bank->init_transient_scratch(transient_slots, max_slot_b);
@@ -1429,7 +1562,6 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     moe_cpu_desc.assign(size_t(n_local_moe), HostTierCpuLayerDesc{});
     moe_cpu_cost.assign(size_t(n_local_moe), HostTierCpuTiming{});
     moe_cpu_eligible.assign(size_t(n_local_moe), 0);
-    const int cpu_threads = HostTierCpuExec::default_threads();
     if (host_tier && cpu_threads > 0) {
         int n_cpu = 0;
         for (int mi = 0; mi < n_local_moe; ++mi) {
@@ -1448,6 +1580,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             d.piece[5] = pr[2].aux_stride;
             d.activation = HostTierMoeAct::ClampedReluSqr;
             d.relu_clamp = cfg.relu_clamp;
+            d.down_col_major = pr[2].down_col_major;
             if (HostTierCpuExec::supports_layer(d, cfg.moe_latent_dim, cfg.ff_exp_default)) {
                 moe_cpu_desc[size_t(mi)] = d;
                 moe_cpu_eligible[size_t(mi)] = 1;
@@ -1544,6 +1677,7 @@ void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
     if (!drain_streams()) {
         throw std::runtime_error(std::string("nemochonk: CUDA stream drain failed ") + what);
     }
+    sw_cache.release();
     if (host_tier_enabled_in_bank) {
         // Clear policy flags before calling set_host_tier(nullptr) because MixedExpertCache resets
         // s.tier = nullptr even if cudaStreamSynchronize() fails and throws.
@@ -1576,7 +1710,7 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     }
     if (!class_ok) {
         for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (host_tier->attached(k)) (void)cudaFreeHost(host_tier->detach(k));
+            if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
         }
         host_tier_partial_ram = false;
         host_tier_scan_bypass = false;
@@ -1634,6 +1768,7 @@ void NemoChonkCuda::fit_host_tier() {
                                   uint64_t(cur_avail), uint64_t(attach_reserve), uint64_t(chunk_b),
                                   !host_tier_fitted_once, int(local_ranks))
         : 0;
+    const bool first_fit = !host_tier_fitted_once;
     const bool want_attach = target_add > 0;
     host_tier_fitted_once = true;
     if (!want_detach && !want_attach) return;
@@ -1644,23 +1779,32 @@ void NemoChonkCuda::fit_host_tier() {
         if (want_detach) {
             const size_t target = host_tier_reserve_b + chunk_b;
             for (int k = host_tier->chunks() - 1; k >= 0 && host_available_ram_bytes() < target; --k) {
-                if (host_tier->attached(k)) (void)cudaFreeHost(host_tier->detach(k));
+                if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
             }
         } else {
+            // Reclaim clean GGUF page cache left over from load_weights() before faulting GiBs of 2 MiB THP
+            // chunks so Linux allocates contiguous hugepages immediately without synchronous compaction or swap.
+            const bool model_exceeds_ram =
+                host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
+            if (first_fit && model_exceeds_ram) {
+                for (const auto & m : maps) {
+                    if (m) (void)m->discard_pages();
+                }
+            }
             // Calibrate PCIe/DDR/CPU before pinning GiBs of host RAM to avoid page-compaction jitter.
             calibrate_cpu_lane_once();
             int added = 0;
             for (int k = 0; k < host_tier->chunks() && added < target_add; ++k) {
                 if (host_tier->attached(k)) continue;
                 if (host_available_ram_bytes() < attach_reserve + chunk_b) break;
-                char * m = nullptr;
-                if (cudaMallocHost(reinterpret_cast<void **>(&m), chunk_b) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    break;
+                char * m = alloc_host_tier_chunk(k, chunk_b);
+                if (!m) break;
+                try {
+                    host_tier->attach(k, m);
+                } catch (...) {
+                    free_host_tier_chunk(k, m);
+                    throw;
                 }
-                NemoChonkHostAlloc guard(m);
-                host_tier->attach(k, m);
-                (void)guard.release();
                 ++added;
             }
         }
@@ -1726,6 +1870,8 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
     }
 
     const int my_delta = deltas[size_t(tp->rank())];
+    // Free persistent super-window pinned buffers on all ranks before checking host RAM in Phase 1/2.
+    if (drain_streams()) sw_cache.release();
 
     // Phase 1: donor rank detaches chunks and frees pinned RAM BEFORE receiver allocates.
     uint64_t freed_bytes = 0;
@@ -1737,7 +1883,7 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
         int detached = 0;
         for (int k = host_tier->chunks() - 1; k >= 0 && detached < -my_delta; --k) {
             if (!host_tier->attached(k)) continue;
-            (void)cudaFreeHost(host_tier->detach(k));
+            free_host_tier_chunk(k, host_tier->detach(k));
             freed_bytes += uint64_t(chunk_b);
             ++detached;
         }
@@ -1769,14 +1915,14 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
                 if (host_tier->attached(k)) continue;
                 if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;
                 if (device_free_bytes() <= vram_floor) break;
-                char * m = nullptr;
-                if (cudaMallocHost(reinterpret_cast<void **>(&m), chunk_b) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    break;
+                char * m = alloc_host_tier_chunk(k, chunk_b);
+                if (!m) break;
+                try {
+                    host_tier->attach(k, m);
+                } catch (...) {
+                    free_host_tier_chunk(k, m);
+                    throw;
                 }
-                NemoChonkHostAlloc guard(m);
-                host_tier->attach(k, m);
-                (void)guard.release();
                 pinned_bytes += uint64_t(chunk_b);
                 ++added;
             }
@@ -1809,14 +1955,14 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
             for (int k = 0; k < host_tier->chunks() && added < reclaim; ++k) {
                 if (host_tier->attached(k)) continue;
                 if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;
-                char * m = nullptr;
-                if (cudaMallocHost(reinterpret_cast<void **>(&m), chunk_b) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    break;
+                char * m = alloc_host_tier_chunk(k, chunk_b);
+                if (!m) break;
+                try {
+                    host_tier->attach(k, m);
+                } catch (...) {
+                    free_host_tier_chunk(k, m);
+                    throw;
                 }
-                NemoChonkHostAlloc guard(m);
-                host_tier->attach(k, m);
-                (void)guard.release();
                 ++added;
             }
             const int attached = host_tier->attached_chunks();

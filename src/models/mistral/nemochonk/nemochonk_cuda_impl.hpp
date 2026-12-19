@@ -1,5 +1,6 @@
 #pragma once
 // Internal CUDA engine state for NemoChonk (not part of the public header surface).
+#include "device_free.hpp"
 #include "engine.hpp"
 #include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
@@ -19,12 +20,16 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <type_traits>
 #include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace tqllm {
 
@@ -240,6 +245,7 @@ struct NemoChonkMtp {
     int kv_pos = 0;                    // committed MTP KV cursor
     bool has_prev_h = false;
     std::vector<uint32_t> pending_toks;  // [accepted_toks..., pending_token] matching h_in
+    std::vector<float> last_draft_probs; // cumulative joint prob of each drafted token (for profile calibration)
 };
 
 struct NemoChonkCuda final : Engine {
@@ -450,6 +456,29 @@ struct NemoChonkCuda final : Engine {
     int host_tier_rebalance_cooldown = 0;
     uint64_t decode_disk_misses = 0;
     uint64_t decode_disk_misses_total = 0;
+    struct DecodeProf {
+        double vram_submit_ms = 0.0;
+        double cpu_ram_ms = 0.0;
+        double cpu_ram_nodisk_ms = 0.0;
+        double cpu_ram_withdisk_ms = 0.0;
+        double cpu_x_sync_ms = 0.0;
+        double disk_wait_ms = 0.0;
+        double disk_exec_ms = 0.0;
+        double route_wait_ms = 0.0;
+        double mtp_ms = 0.0;
+        double relay_ms = 0.0;
+        uint64_t ram_exps = 0;
+        uint64_t ram_nodisk_exps = 0;
+        uint64_t ram_withdisk_exps = 0;
+        uint64_t disk_exps = 0;
+        uint64_t vram_exps = 0;
+        uint64_t gpu_scr_exps = 0;
+        std::array<uint64_t, 5> nt_hist{};  // index 1..4 (4 = 4+)
+        std::array<uint64_t, 6> mtp_bin_draft{}, mtp_bin_acc{};  // cum_prob bins: <.55,.65,.75,.85,.95,1.0
+        std::array<uint64_t, 6> mtp_d_draft{}, mtp_d_acc{};      // by draft depth d=0..5
+        std::vector<uint64_t> disk_by_mi;
+        HostTierCpuExec::StageProf cpu_stage{};
+    } dec_prof;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_partial_ram = false;
@@ -459,12 +488,71 @@ struct NemoChonkCuda final : Engine {
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
+    std::vector<uint8_t> host_tier_chunk_registered;  // 1 iff chunk k was allocated with THP + cudaHostRegister
+    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes) noexcept {
+        if (chunk_idx < 0 || bytes == 0) return nullptr;
+        if (size_t(chunk_idx) >= host_tier_chunk_registered.size()) {
+            try { host_tier_chunk_registered.resize(size_t(chunk_idx) + 1u, 0u); } catch (...) { return nullptr; }
+        }
+        host_tier_chunk_registered[size_t(chunk_idx)] = 0u;
+#if defined(__linux__)
+        constexpr size_t kThpAlign = size_t(2) << 20;
+        // Request 2 MiB THP while unfragmented RAM remains (>= reserve + 4 GiB) so both ranks get ~100%
+        // 2 MiB huge pages (-7.7% CPU latency vs 4 KiB) without triggering compaction stalls or OS swap.
+        bool want_thp = false;
+        if (bytes >= kThpAlign) {
+            try {
+                want_thp = host_available_ram_bytes() >= host_tier_reserve_b + (size_t(4) << 30);
+            } catch (...) {
+                want_thp = false;
+            }
+        }
+        if (want_thp) {
+            const size_t aligned_b = (bytes + kThpAlign - 1u) & ~(kThpAlign - 1u);
+            void * p = nullptr;
+            if (posix_memalign(&p, kThpAlign, aligned_b) == 0 && p) {
+                (void)madvise(p, aligned_b, MADV_HUGEPAGE);
+                // Fault 1 byte per 2 MiB stride so Linux backs the VMA with 2 MiB THP before CUDA pins it.
+                auto * cp = static_cast<volatile char *>(p);
+                for (size_t off = 0; off < aligned_b; off += kThpAlign) cp[off] = 0;
+                if (cudaHostRegister(p, aligned_b, cudaHostRegisterPortable) == cudaSuccess) {
+                    host_tier_chunk_registered[size_t(chunk_idx)] = 1u;
+                    return static_cast<char *>(p);
+                }
+                (void)cudaGetLastError();
+                std::free(p);
+            }
+        }
+#endif
+        char * m = nullptr;
+        if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return nullptr;
+        }
+        return m;
+    }
+    void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept {
+        if (!ptr) return;
+        const bool reg = chunk_idx >= 0 && size_t(chunk_idx) < host_tier_chunk_registered.size() &&
+                         host_tier_chunk_registered[size_t(chunk_idx)] != 0u;
+        if (reg) {
+            host_tier_chunk_registered[size_t(chunk_idx)] = 0u;
+            (void)cudaHostUnregister(ptr);
+            std::free(ptr);
+        } else {
+            (void)cudaFreeHost(ptr);
+        }
+    }
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
     std::vector<size_t> moe_slot_bytes;
     size_t max_moe_slot_bytes = 0;
     size_t cpu_pf_max_asg = 0;
+    int sw_transient_slots = 0;  // super-window borrowed scratch slots when permanent decode scratch is omitted
+    int effective_sw_transient_slots() const {
+        return std::max(bank ? bank->transient_scratch_slots() : 0, sw_transient_slots);
+    }
     std::vector<HostTierCpuLayerDesc> moe_cpu_desc;
     std::vector<HostTierCpuTiming> moe_cpu_cost;
     std::vector<uint8_t> moe_cpu_eligible;
@@ -553,8 +641,11 @@ struct NemoChonkCuda final : Engine {
     __half * input_half = nullptr;
     size_t input_half_elems = 0;
     __nv_bfloat16 * input_bf16 = nullptr;
+    bool any_bf16_dense = false;
+    bool need_perm_dequant = false;
     __half * dequant_half = nullptr;
     size_t dequant_half_elems = 0;
+    size_t dequant_half_max_elems = 0;
     __half * expert_lat_h = nullptr;      // [chunk, latent_dim]
     __nv_bfloat16 * expert_up_b = nullptr;    // [chunk * K, ff_exp]
     __half * expert_act_h = nullptr;          // [chunk * K, ff_exp]
@@ -574,6 +665,106 @@ struct NemoChonkCuda final : Engine {
     __nv_bfloat16 * cpu_out_dev_b = nullptr;  // [cpu_pf_max_asg, latent_dim]
     int * cpu_asg_dev_ids = nullptr;          // [cpu_pf_max_asg]
     int * pinned_next_tokens = nullptr;       // [kNemoChonkVerifyMax]
+
+    // Persistent pinned staging cache for prefill_super_window() (avoids ~300 ms/turn cudaMallocHost churn;
+    // released automatically in detach_host_tier_from_bank() and ~NemoChonkCuda() so host-tier fit/rebalance
+    // always observe full host RAM headroom).
+    struct SuperStageCache {
+        std::array<NemoChonkHostAlloc, 2> nvme_mem;
+        std::array<char *, 2> nvme{nullptr, nullptr};
+        std::array<bool, 2> nvme_thp{false, false};
+        std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> nvme_ev;
+        size_t nvme_stride = 0;
+        int nvme_cap = 0;
+
+        std::array<NemoChonkHostAlloc, 2> h_in_mem, h_out_mem;
+        std::array<float *, 2> h_in{nullptr, nullptr};
+        std::array<float *, 2> h_out{nullptr, nullptr};
+        std::array<bool, 2> h_in_thp{false, false};
+        std::array<bool, 2> h_out_thp{false, false};
+        std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> h_in_ev, h_out_ev;
+        size_t h_stage_bytes = 0;
+
+        NemoChonkHostAlloc cpu_lat_mem;
+        __half * cpu_lat = nullptr;
+        size_t cpu_lat_bytes = 0;
+        NemoChonkHostAlloc cpu_out_mem;
+        uint16_t * cpu_out = nullptr;
+        size_t cpu_out_bytes = 0;
+        NemoChonkHostAlloc cpu_asg_mem;
+        int * cpu_asg = nullptr;
+        size_t cpu_asg_bytes = 0;
+        std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> cpu_out_ev;
+
+        float * h_host = nullptr;
+        size_t h_host_bytes = 0;
+        bool h_host_pinned = false;
+
+        static void * alloc_fast_pinned(size_t bytes, bool & out_thp) noexcept {
+            out_thp = false;
+            if (bytes == 0) return nullptr;
+            // Avoid MADV_HUGEPAGE on runtime super-window staging buffers (can trigger ~1.6 s synchronous
+            // compaction when HostExpertTier has already pinned most of host RAM).
+            void * p = nullptr;
+            if (cudaMallocHost(&p, bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return nullptr;
+            }
+            return p;
+        }
+        static void free_fast_pinned(void * p, bool thp) noexcept {
+            if (!p) return;
+            if (thp) {
+                (void)cudaHostUnregister(p);
+                std::free(p);
+            } else {
+                (void)cudaFreeHost(p);
+            }
+        }
+
+        void release() noexcept {
+            for (int b = 0; b < 2; ++b) {
+                nvme_ev[size_t(b)].reset();
+                if (nvme_thp[size_t(b)]) {
+                    free_fast_pinned(nvme[size_t(b)], true);
+                    nvme_thp[size_t(b)] = false;
+                } else {
+                    nvme_mem[size_t(b)].reset();
+                }
+                nvme[size_t(b)] = nullptr;
+                h_in_ev[size_t(b)].reset();
+                h_out_ev[size_t(b)].reset();
+                if (h_in_thp[size_t(b)]) {
+                    free_fast_pinned(h_in[size_t(b)], true);
+                    h_in_thp[size_t(b)] = false;
+                } else {
+                    h_in_mem[size_t(b)].reset();
+                }
+                if (h_out_thp[size_t(b)]) {
+                    free_fast_pinned(h_out[size_t(b)], true);
+                    h_out_thp[size_t(b)] = false;
+                } else {
+                    h_out_mem[size_t(b)].reset();
+                }
+                h_in[size_t(b)] = nullptr;
+                h_out[size_t(b)] = nullptr;
+            }
+            nvme_stride = 0;
+            nvme_cap = 0;
+            h_stage_bytes = 0;
+            cpu_out_ev.reset();
+            cpu_lat_mem.reset(); cpu_lat = nullptr; cpu_lat_bytes = 0;
+            cpu_out_mem.reset(); cpu_out = nullptr; cpu_out_bytes = 0;
+            cpu_asg_mem.reset(); cpu_asg = nullptr; cpu_asg_bytes = 0;
+            if (h_host) {
+                if (h_host_pinned) (void)cudaFreeHost(h_host);
+                else std::free(h_host);
+                h_host = nullptr;
+                h_host_bytes = 0;
+                h_host_pinned = false;
+            }
+        }
+    } sw_cache;
 
     // Setup helpers
     void load_weights(const GgufFile & g);

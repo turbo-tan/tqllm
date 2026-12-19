@@ -660,9 +660,9 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                 int32_t t_id = turn;
                 comm->ctl_all_gather(&t_id, bar.data(), sizeof t_id);
             }
-            // Pass 2: attach elastic host-tier chunks one rank at a time (heaviest downstream rank first)
-            // so concurrent local ranks do not race on cudaMallocHost or starve the downstream rank.
-            for (int turn = comm->world() - 1; turn >= 0; --turn) {
+            // Pass 2: attach elastic host-tier chunks one rank at a time (rank 0 first so early higher-density
+            // MoE layers get 100% 2 MiB THP without racing on cudaHostRegister/cudaMallocHost).
+            for (int turn = 0; turn < comm->world(); ++turn) {
                 if (comm->rank() == turn) nemochonk_fit_host_tier(e);
                 int32_t t_id = turn;
                 comm->ctl_all_gather(&t_id, bar.data(), sizeof t_id);

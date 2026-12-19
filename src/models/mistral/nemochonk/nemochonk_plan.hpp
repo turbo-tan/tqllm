@@ -13,8 +13,8 @@ namespace tqllm {
 
 inline constexpr int kNemoChonkChunk = 1024;
 inline constexpr int kNemoChonkLargeChunk = 512;  // caps per-rank activation scratch on wide models (Flash H=5632)
-inline constexpr int kNemoChonkLazyKvInitRows = 65536;  // initial VMM-mapped KV rows when capacity > 64K
-inline constexpr int kNemoChonkLazyKvStepRows = 32768;  // VMM KV growth quantum above initial rows
+inline constexpr int kNemoChonkLazyKvInitRows = 16384;  // initial VMM-mapped KV rows when capacity > 16K
+inline constexpr int kNemoChonkLazyKvStepRows = 16384;  // VMM KV growth quantum above initial rows
 inline constexpr int kNemoChonkIdleDrainMs = 250;  // drain_idle refill time budget between requests (matches DS41)
 
 inline constexpr int nemochonk_default_chunk(int hidden) noexcept {
@@ -194,24 +194,30 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
 inline constexpr float kNemoChonkMtpDraftTau1 = 0.35f;   // adaptive MTP early-stop confidence (full RAM, d=1)
 inline constexpr float kNemoChonkMtpDraftTau2 = 0.50f;   // adaptive MTP early-stop confidence (full RAM, d=2)
 inline constexpr float kNemoChonkMtpDraftTau3 = 0.65f;   // adaptive MTP early-stop confidence (full RAM, d>=3)
-inline constexpr float kNemoChonkMtpSpillTau0 = 0.48f;   // skip verify on low-confidence draft[0] under NVMe spill
-inline constexpr float kNemoChonkMtpSpillTau1 = 0.72f;   // adaptive MTP early-stop confidence (NVMe spill, d=1)
-inline constexpr float kNemoChonkMtpSpillTau2 = 0.86f;   // adaptive MTP early-stop confidence (NVMe spill, d>=2)
+inline constexpr float kNemoChonkMtpSpillTau0 = 0.62f;   // min prob to keep d=0 (cuts <45% empirical acceptance bin)
+inline constexpr float kNemoChonkMtpSpillTau1 = 0.66f;   // min cumulative joint prob to roll out/keep d=1 under NVMe spill
+inline constexpr float kNemoChonkMtpSpillTau2 = 0.68f;
+inline constexpr float kNemoChonkMtpSpillTau3 = 0.70f;
+inline constexpr float kNemoChonkMtpSpillTau4 = 0.72f;
 
 inline constexpr float nemochonk_mtp_draft_tau(int d, bool nvme_spill) noexcept {
     if (nvme_spill) {
-        return (d <= 0) ? kNemoChonkMtpSpillTau0 : (d == 1 ? kNemoChonkMtpSpillTau1 : kNemoChonkMtpSpillTau2);
+        if (d <= 0) return kNemoChonkMtpSpillTau0;
+        if (d == 1) return kNemoChonkMtpSpillTau1;
+        if (d == 2) return kNemoChonkMtpSpillTau2;
+        if (d == 3) return kNemoChonkMtpSpillTau3;
+        return kNemoChonkMtpSpillTau4;
     }
     if (d <= 0) return 0.0f;
     return (d == 1) ? kNemoChonkMtpDraftTau1 : (d == 2 ? kNemoChonkMtpDraftTau2 : kNemoChonkMtpDraftTau3);
 }
 
 inline constexpr int nemochonk_mtp_max_depth(int limit, bool nvme_spill) noexcept {
-    return nvme_spill ? std::min(limit, 3) : limit;
+    return nvme_spill ? std::min(limit, 6) : limit;
 }
 
 inline constexpr double nemochonk_mtp_vram_spread(bool expect_nvme_spill) noexcept {
-    return expect_nvme_spill ? 3.5 : 1.6;
+    return expect_nvme_spill ? 3.4 : 1.6;
 }
 
 // Per-layer split weights for `--split layer`: balances dense + KV + proportional expert share across ranks.

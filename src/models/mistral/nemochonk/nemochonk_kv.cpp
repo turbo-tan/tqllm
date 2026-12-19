@@ -200,7 +200,10 @@ size_t NemoChonkCuda::remaining_lazy_vram_pad() const noexcept {
         pad += gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
     }
     if (!attn_caches.empty() && capacity > uint32_t(cfg.idx_top_k)) {
-        const size_t want_b = size_t(std::min(chunk, kNemoChonkIdxChunk)) * size_t(capacity) * sizeof(float);
+        const size_t idx_horizon = (dsa_kv.lazy() || dsa_ik_kv.lazy())
+            ? size_t(std::min<uint32_t>(capacity, std::max<uint32_t>(uint32_t(kNemoChonkLazyKvInitRows), position)))
+            : size_t(capacity);
+        const size_t want_b = size_t(std::min(chunk, kNemoChonkIdxChunk)) * idx_horizon * sizeof(float);
         const size_t have_b = dsa_idx_scores_cap * sizeof(float);
         if (want_b > have_b) pad += want_b - have_b;
     }

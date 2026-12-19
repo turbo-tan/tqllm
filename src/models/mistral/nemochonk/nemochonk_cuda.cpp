@@ -550,7 +550,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         // MTP (when enabled) or SuffixCopy speculative drafting when drafts >= 0.
         // Default MTP adapts between 1 and 4 tokens with confidence early-stop (override fixed depth with --draft-max N).
         spec_draft_explicit = (drafts > 0);
-        const int def_draft = mtp_enabled ? std::min(4, kNemoChonkVerifyMax - 1) : 4;
+        const int def_draft = mtp_enabled ? (kNemoChonkVerifyMax - 1) : 4;
         spec_draft_limit = (drafts < 0) ? 0
                          : (drafts == 0) ? def_draft
                          : std::min(drafts, kNemoChonkVerifyMax - 1);
@@ -772,7 +772,11 @@ bool NemoChonkCuda::spec_advance() {
     try {
         const size_t rem_gen = size_t(generation_limit) - generated.size();
         const size_t rem_ctx = size_t(capacity - position);
-        const int target_draft = (mtp_enabled && !spec_draft_explicit) ? mtp_cur_depth : spec_draft_limit;
+        const int target_draft = (mtp_enabled && !spec_draft_explicit)
+                                     ? (cluster_nvme_spill
+                                            ? nemochonk_mtp_max_depth(spec_draft_limit, true)
+                                            : mtp_cur_depth)
+                                     : spec_draft_limit;
         const int max_draft = (target_draft > 0 && rem_gen > 1 && rem_ctx > 1)
                                   ? int(std::min<size_t>({size_t(target_draft), rem_gen - 1, rem_ctx - 1}))
                                   : 0;
@@ -843,6 +847,19 @@ bool NemoChonkCuda::spec_advance() {
         ++spec_steps;
         spec_drafted += uint64_t(draft.size());
         spec_accepted += uint64_t(accepted);
+        if (mtp_enabled && mtp.loaded && debug_on("profile")) {
+            for (size_t i = 0; i < draft.size() && i < mtp.last_draft_probs.size(); ++i) {
+                const float p = mtp.last_draft_probs[i];
+                const size_t bi = p < 0.55f ? 0u : (p < 0.65f ? 1u : (p < 0.75f ? 2u : (p < 0.85f ? 3u : (p < 0.95f ? 4u : 5u))));
+                const size_t di = std::min<size_t>(i, 5u);
+                ++dec_prof.mtp_bin_draft[bi];
+                ++dec_prof.mtp_d_draft[di];
+                if (int(i) < accepted) {
+                    ++dec_prof.mtp_bin_acc[bi];
+                    ++dec_prof.mtp_d_acc[di];
+                }
+            }
+        }
         spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
         if (mtp_enabled && !spec_draft_explicit && spec_draft_limit >= 2) {
             const int max_d = nemochonk_mtp_max_depth(spec_draft_limit, cluster_nvme_spill);
@@ -893,6 +910,58 @@ void NemoChonkCuda::log_host_tier_profile() const {
                  static_cast<unsigned long long>(ix.evictions),
                  static_cast<unsigned long long>(ix.bypassed),
                  static_cast<unsigned long long>(decode_disk_misses_total), io_gib);
+    if (dec_prof.ram_exps > 0 || dec_prof.disk_exps > 0) {
+        std::fprintf(stderr,
+                     "nemochonk[dec_prof]: blocks %d..%d vram_sub=%.0fms cpu_ram=%.0fms disk_wait=%.0fms disk_exec=%.0fms "
+                     "route_w=%.0fms mtp=%.0fms relay=%.0fms | "
+                     "exps vram=%llu ram=%llu disk=%llu scr=%llu | nt[1..4+]=%llu/%llu/%llu/%llu\n",
+                     lo, hi - 1, dec_prof.vram_submit_ms, dec_prof.cpu_ram_ms, dec_prof.disk_wait_ms, dec_prof.disk_exec_ms,
+                     dec_prof.route_wait_ms, dec_prof.mtp_ms, dec_prof.relay_ms,
+                     static_cast<unsigned long long>(dec_prof.vram_exps),
+                     static_cast<unsigned long long>(dec_prof.ram_exps),
+                     static_cast<unsigned long long>(dec_prof.disk_exps),
+                     static_cast<unsigned long long>(dec_prof.gpu_scr_exps),
+                     static_cast<unsigned long long>(dec_prof.nt_hist[1]),
+                     static_cast<unsigned long long>(dec_prof.nt_hist[2]),
+                     static_cast<unsigned long long>(dec_prof.nt_hist[3]),
+                     static_cast<unsigned long long>(dec_prof.nt_hist[4]));
+        const double nd_per = dec_prof.ram_nodisk_exps ? (dec_prof.cpu_ram_nodisk_ms / double(dec_prof.ram_nodisk_exps)) : 0.0;
+        const double wd_per = dec_prof.ram_withdisk_exps ? (dec_prof.cpu_ram_withdisk_ms / double(dec_prof.ram_withdisk_exps)) : 0.0;
+        const double act_pct = dec_prof.cpu_stage.sp_tot_cols
+            ? (100.0 * double(dec_prof.cpu_stage.sp_act_cols) / double(dec_prof.cpu_stage.sp_tot_cols))
+            : 0.0;
+        std::fprintf(stderr,
+                     "nemochonk[cpu_xray]: blocks %d..%d nodisk=%.0fms(%llu, %.3fms) withdisk=%.0fms(%llu, %.3fms) "
+                     "x_sync=%.0fms | s1_up=%.0fms s2_act=%.0fms s3_dn=%.0fms active_cols=%.1f%%\n",
+                     lo, hi - 1, dec_prof.cpu_ram_nodisk_ms,
+                     static_cast<unsigned long long>(dec_prof.ram_nodisk_exps), nd_per,
+                     dec_prof.cpu_ram_withdisk_ms,
+                     static_cast<unsigned long long>(dec_prof.ram_withdisk_exps), wd_per,
+                     dec_prof.cpu_x_sync_ms, dec_prof.cpu_stage.s1_up_ms, dec_prof.cpu_stage.s2_act_ms,
+                     dec_prof.cpu_stage.s3_dn_ms, act_pct);
+        if (!dec_prof.disk_by_mi.empty()) {
+            std::fprintf(stderr, "nemochonk[dec_disk_mi]: blocks %d..%d:", lo, hi - 1);
+            for (size_t mi = 0; mi < dec_prof.disk_by_mi.size(); ++mi) {
+                std::fprintf(stderr, " m%zu=%llu", mi, static_cast<unsigned long long>(dec_prof.disk_by_mi[mi]));
+            }
+            std::fprintf(stderr, "\n");
+        }
+        if (mtp.loaded && dec_prof.mtp_d_draft[0] > 0) {
+            std::fprintf(stderr, "nemochonk[mtp_cal]: bins[<55,55-65,65-75,75-85,85-95,95+]=");
+            for (size_t i = 0; i < 6; ++i) {
+                std::fprintf(stderr, "%s%llu/%llu", i ? " " : "",
+                             static_cast<unsigned long long>(dec_prof.mtp_bin_acc[i]),
+                             static_cast<unsigned long long>(dec_prof.mtp_bin_draft[i]));
+            }
+            std::fprintf(stderr, " | d[0..5]=");
+            for (size_t i = 0; i < 6; ++i) {
+                std::fprintf(stderr, "%s%llu/%llu", i ? " " : "",
+                             static_cast<unsigned long long>(dec_prof.mtp_d_acc[i]),
+                             static_cast<unsigned long long>(dec_prof.mtp_d_draft[i]));
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
 }
 
 std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
