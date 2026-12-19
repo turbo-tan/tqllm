@@ -148,6 +148,45 @@ inline void mul1_extract8_generic(const uint32_t * ptr, int kh, int t_offset, ui
     }
 }
 
+void x3_matmul_kslice_scalar_range(const X3BodyView & w, const float * const * xh_slice, int tok0, int m,
+                                   int kt0_all, int kt_beg, int kt_end, int nt_lo, int nt_hi,
+                                   float * const * acc_ptrs, bool zero_first) {
+    const int words = 8 * w.kh;
+    const int tiles_n = w.rows / 16;
+    const size_t tstride = size_t(tiles_n) * size_t(words);
+    const size_t n_rows = size_t(nt_hi - nt_lo) * 16u;
+    if (zero_first) {
+        for (int t = 0; t < m; ++t) std::fill_n(acc_ptrs[tok0 + t], n_rows, 0.0f);
+    }
+    for (int kt = kt_beg; kt < kt_end; ++kt) {
+        const uint16_t * tptr = w.trellis + size_t(kt) * tstride + size_t(nt_lo) * size_t(words);
+        for (int nt = nt_lo; nt < nt_hi; ++nt) {
+            const uint32_t * tile = reinterpret_cast<const uint32_t *>(tptr);
+            const size_t dst_off = size_t(nt - nt_lo) * 16u;
+            for (int lane = 0; lane < 32; ++lane) {
+                uint32_t win[8];
+                mul1_extract8_generic(tile, w.kh, lane * 8, win);
+                const int c = lane >> 2;
+                const int rp = lane & 3;
+                const int r0 = rp * 2, r1 = rp * 2 + 1, r2 = rp * 2 + 8, r3 = rp * 2 + 9;
+                float bs[8];
+                for (int q = 0; q < 8; ++q) {
+                    const uint32_t p = win[q] * kMul1Const;
+                    bs[q] = float((p & 255u) + ((p >> 8) & 255u) + ((p >> 16) & 255u) + (p >> 24));
+                }
+                for (int t = 0; t < m; ++t) {
+                    const float * xk = xh_slice[tok0 + t] + size_t(kt - kt0_all) * 16u;
+                    const float s0 = bs[0] * xk[r0] + bs[1] * xk[r1] + bs[2] * xk[r2] + bs[3] * xk[r3];
+                    const float s1 = bs[4] * xk[r0] + bs[5] * xk[r1] + bs[6] * xk[r2] + bs[7] * xk[r3];
+                    acc_ptrs[tok0 + t][dst_off + size_t(c)] += s0;
+                    acc_ptrs[tok0 + t][dst_off + size_t(c + 8)] += s1;
+                }
+            }
+            tptr += words;
+        }
+    }
+}
+
 #ifdef TQ_X3_X86
 
 bool have_avx2() {
@@ -658,45 +697,6 @@ inline bool quantize_xh16_slice(const float * xh, int32_t q_pairs[8], float & sc
     }
     bias_corr = 510.0f * delta_sum;
     return true;
-}
-
-void x3_matmul_kslice_scalar_range(const X3BodyView & w, const float * const * xh_slice, int tok0, int m,
-                                   int kt0_all, int kt_beg, int kt_end, int nt_lo, int nt_hi,
-                                   float * const * acc_ptrs, bool zero_first) {
-    const int words = 8 * w.kh;
-    const int tiles_n = w.rows / 16;
-    const size_t tstride = size_t(tiles_n) * size_t(words);
-    const size_t n_rows = size_t(nt_hi - nt_lo) * 16u;
-    if (zero_first) {
-        for (int t = 0; t < m; ++t) std::fill_n(acc_ptrs[tok0 + t], n_rows, 0.0f);
-    }
-    for (int kt = kt_beg; kt < kt_end; ++kt) {
-        const uint16_t * tptr = w.trellis + size_t(kt) * tstride + size_t(nt_lo) * size_t(words);
-        for (int nt = nt_lo; nt < nt_hi; ++nt) {
-            const uint32_t * tile = reinterpret_cast<const uint32_t *>(tptr);
-            const size_t dst_off = size_t(nt - nt_lo) * 16u;
-            for (int lane = 0; lane < 32; ++lane) {
-                uint32_t win[8];
-                mul1_extract8_generic(tile, w.kh, lane * 8, win);
-                const int c = lane >> 2;
-                const int rp = lane & 3;
-                const int r0 = rp * 2, r1 = rp * 2 + 1, r2 = rp * 2 + 8, r3 = rp * 2 + 9;
-                float bs[8];
-                for (int q = 0; q < 8; ++q) {
-                    const uint32_t p = win[q] * kMul1Const;
-                    bs[q] = float((p & 255u) + ((p >> 8) & 255u) + ((p >> 16) & 255u) + (p >> 24));
-                }
-                for (int t = 0; t < m; ++t) {
-                    const float * xk = xh_slice[tok0 + t] + size_t(kt - kt0_all) * 16u;
-                    const float s0 = bs[0] * xk[r0] + bs[1] * xk[r1] + bs[2] * xk[r2] + bs[3] * xk[r3];
-                    const float s1 = bs[4] * xk[r0] + bs[5] * xk[r1] + bs[6] * xk[r2] + bs[7] * xk[r3];
-                    acc_ptrs[tok0 + t][dst_off + size_t(c)] += s0;
-                    acc_ptrs[tok0 + t][dst_off + size_t(c + 8)] += s1;
-                }
-            }
-            tptr += words;
-        }
-    }
 }
 
 // Column-vectorized row-outer tile kernel for KH in {4, 5, 6} with 16-wide int16 mul1 + vpmaddwd:
