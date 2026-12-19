@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -185,8 +186,8 @@ public:
     void set_raw_part_loader(LoadPart fn) {
         raw_part_load_ = std::move(fn);
     }
-    // Opt in to lower CFS CPU priority (nice +10 on Linux) for background ReadPool threads when a concurrent
-    // CPU-lane executor shares physical cores (must be set before the first read spawns the pool).
+    // Opt in to lower CFS CPU priority (+10 relative nice, capped at 19, on Linux) for background ReadPool threads
+    // when a concurrent CPU-lane executor shares physical cores (must be set before the first read spawns the pool).
     void set_reader_low_priority(bool on) noexcept {
         reader_low_prio_ = on;
     }
@@ -1331,7 +1332,12 @@ private:
         for (int w = 0; w < n_bg; ++w) {
 #if defined(__linux__)
             p->workers.emplace_back([rp = p.get(), restore_aff, init_aff, low_prio] {
-                if (low_prio) (void) setpriority(PRIO_PROCESS, 0, 10);
+                if (low_prio) {
+                    errno = 0;
+                    const int cur = getpriority(PRIO_PROCESS, 0);
+                    const int target = (cur == -1 && errno != 0) ? 10 : std::min(19, cur + 10);
+                    (void) setpriority(PRIO_PROCESS, 0, target);
+                }
                 if (restore_aff) {
                     (void) pthread_setaffinity_np(pthread_self(), sizeof(init_aff), &init_aff);
                 }

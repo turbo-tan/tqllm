@@ -1546,6 +1546,12 @@ static void raw_part_loader_and_row_major_flags() {
     for (int readers : {1, 4}) {
         std::vector<char> mem(3 * kBlk, 0);
         std::atomic<int> col_calls{0}, raw_calls{0};
+#if defined(__linux__)
+        errno = 0;
+        const int caller_nice = getpriority(PRIO_PROCESS, 0);
+        const bool have_caller_nice = !(caller_nice == -1 && errno != 0);
+        std::atomic<int> seen_worker_nice{-100};
+#endif
         HostExpertTier tier(1, 16, {kBlk}, mem.data(), mem.size(),
                             [](int, int, char *) { throw std::logic_error("whole loader unused when part loader set"); },
                             readers);
@@ -1553,6 +1559,11 @@ static void raw_part_loader_and_row_major_flags() {
         tier.set_reader_low_priority(true);
         tier.set_part_loader(3, [&](int, int e, int p, char * dst) {
             col_calls.fetch_add(1, std::memory_order_relaxed);
+#if defined(__linux__)
+            errno = 0;
+            const int wn = getpriority(PRIO_PROCESS, 0);
+            if (!(wn == -1 && errno != 0)) seen_worker_nice.store(wn, std::memory_order_relaxed);
+#endif
             std::memset(dst + size_t(p) * kPart, char(0x10 + e * 3 + p), kPart);
         });
         tier.set_raw_part_loader([&](int, int e, int p, char * dst) {
@@ -1565,7 +1576,21 @@ static void raw_part_loader_and_row_major_flags() {
         std::vector<char> stage(6 * kBlk, 0);
         HostExpertTier::ReadIntoJob job{};
         tier.begin_read_into(0, {0, 1, 2, 3, 4, 3}, stage.data(), kBlk, /*admit_free=*/true, job);
+#if defined(__linux__)
+        if (readers > 1) {
+            // Let background ReadPool workers complete the batch (without main-thread helping) so we observe
+            // their lowered thread priority directly.
+            while (!tier.read_into_done(job)) std::this_thread::yield();
+        }
+#endif
         tier.finish_read_into(job);
+#if defined(__linux__)
+        if (readers > 1 && have_caller_nice) {
+            const int expected_nice = std::min(19, caller_nice + 10);
+            require(seen_worker_nice.load() == expected_nice,
+                    "T26: ReadPool worker lowered priority relatively to min(19, caller_nice + 10)");
+        }
+#endif
         require(job.ptrs.size() == 6 && job.ptr_row_major.size() == 6, "T26: read_into vector sizes");
         require(job.ptr_row_major[0] == 0 && job.ptr_row_major[1] == 0 && job.ptr_row_major[2] == 0,
                 "T26: admitted read_into experts marked col-major (0)");
