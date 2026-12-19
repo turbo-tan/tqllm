@@ -240,6 +240,9 @@ public:
     void mark_layer_seen(int layer) {
         if (has_layer(layer)) cls(layer).index.mark_layer_seen(layer);
     }
+    int unseen_other_layers(int layer) const {
+        return has_layer(layer) ? cls(layer).index.unseen_other_layers(layer) : 0;
+    }
     // Async CPU-lane fetch: immediately pins & returns pointers for RAM-resident hits so the CPU
     // can execute them in parallel with GPU VRAM hits while ReadPool loads disk misses asynchronously.
     // Cold 1-shot misses rejected by frequency admission stream into aligned temporary scratch without
