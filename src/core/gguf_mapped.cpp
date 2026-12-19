@@ -169,8 +169,11 @@ std::pair<GgufBytes, std::shared_ptr<const void>> MappedGguf::expert_owned(const
     const auto & t = file_.tensors.at(name);
     if (folder_ && t.make_slice) {
         const uint64_t n_exp = gguf_expert_count(t);
-        if (!n_exp || index >= n_exp || (t.bytes % n_exp) != 0)
-            throw std::runtime_error("hf: " + name + ": invalid expert slice layout or index");
+        if (!n_exp || (t.bytes % n_exp) != 0)
+            throw std::runtime_error("hf: " + name + ": invalid expert slice layout");
+        if (index >= n_exp)
+            throw std::runtime_error("hf: " + name + ": expert index " + std::to_string(index) +
+                                     " out of range (" + std::to_string(n_exp) + " experts)");
         auto buf = std::make_shared<std::vector<char>>(t.make_slice(index));
         if (buf->size() != t.bytes / n_exp) throw std::runtime_error("hf: " + name + ": expert slice size");
         return {{buf->data(), buf->size()}, buf};
