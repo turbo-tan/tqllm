@@ -98,7 +98,7 @@ set(TQLLM_FITQ_SOURCES src/core/fitq_file.cpp src/core/fitq_json.cpp src/core/fi
 add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/safetensors.cpp ${TQLLM_FITQ_SOURCES} ${TQLLM_OS_SOURCE})
 add_library(tqllm-dequant-host OBJECT src/formats/weight/dequant.cpp)
 add_library(tqllm-qwen4exp-host OBJECT src/models/qwen/qwen4exp/qwen4exp.cpp)
-add_library(tqllm-cpu-experts-host OBJECT src/experts/cpu_kquant.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp)
+add_library(tqllm-cpu-experts-host OBJECT src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp)
 add_library(tqllm src/core/runtime.cpp ${TQLLM_OS_SOURCE})
 target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp src/models/muse/glimmer/muse_arch.cpp)
 target_sources(tqllm PRIVATE src/core/ctl_star.cpp)  # the multi-GPU control star (POSIX sockets or Winsock)
@@ -447,7 +447,7 @@ endif()
 add_executable(nemochonk-ref tools/nemochonk_ref.cpp)
 target_link_libraries(nemochonk-ref PRIVATE tqllm-nemochonk-host tqllm)
 if(BUILD_TESTING)
-  add_executable(test-nemochonk-ref tests/nemochonk_ref.cpp)
+  add_executable(test-nemochonk-ref tests/nemochonk_ref.cpp tests/nemochonk_ref_flash.cpp)
   target_link_libraries(test-nemochonk-ref PRIVATE tqllm-nemochonk-host tqllm)
   add_test(NAME nemochonk-ref COMMAND test-nemochonk-ref)
   set_tests_properties(nemochonk-ref PROPERTIES LABELS cpu)
@@ -494,7 +494,7 @@ if(TQLLM_CUDA)
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
   target_sources(tqllm PRIVATE src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/builtin_cuda.cpp
     src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/models/nemotron/nemotron_h/nemotron_h_engine.cpp src/models/nemotron/nemotron_h/mamba2_scan.cu src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_multigpu.cpp src/models/muse/glimmer/muse_kernels.cu src/models/muse/glimmer/muse_kv_quant.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
-    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_x3.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/moe_cpu_pool.cpp
+    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_x3.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_qsa_gather.cu src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu src/models/qwen/qwen35/readout_lse.cu
@@ -522,14 +522,16 @@ if(TQLLM_CUDA)
     src/models/deepseek/ds41/ds41_dspark.cpp src/models/deepseek/ds41/ds41_dspark_attn.cu
     src/models/deepseek/ds41/ds41_dspark_kernels.cu)
   target_sources(tqllm PRIVATE src/models/mistral/nemochonk/nemochonk_cuda.cpp src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
-    src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp src/models/mistral/nemochonk/nemochonk_kernels.cu
+    src/models/mistral/nemochonk/nemochonk_kv.cpp src/models/mistral/nemochonk/nemochonk_host_tier.cpp src/models/mistral/nemochonk/nemochonk_cuda_mtp.cpp
+    src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
+    src/models/mistral/nemochonk/nemochonk_kernels.cu
     src/models/mistral/nemochonk/nemochonk_gdp.cu src/models/mistral/nemochonk/nemochonk_attn.cu)
   if(BUILD_TESTING)
     add_executable(test-nemochonk-cuda tests/nemochonk_cuda.cpp)
     target_link_libraries(test-nemochonk-cuda PRIVATE tqllm CUDA::cudart)
     add_test(NAME nemochonk-cuda COMMAND test-nemochonk-cuda)
     set_tests_properties(nemochonk-cuda PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)
-    add_executable(test-nemochonk-cuda-parity tests/nemochonk_ref.cpp)
+    add_executable(test-nemochonk-cuda-parity tests/nemochonk_ref.cpp tests/nemochonk_ref_flash.cpp)
     target_compile_definitions(test-nemochonk-cuda-parity PRIVATE NEMOCHONK_TEST_CUDA)
     target_link_libraries(test-nemochonk-cuda-parity PRIVATE tqllm-nemochonk-host tqllm CUDA::cudart Threads::Threads)
     add_test(NAME nemochonk-cuda-parity COMMAND test-nemochonk-cuda-parity)

@@ -692,8 +692,8 @@ int main(int argc, char ** argv) {
                 return enc[0];
             };
             vis.pad_id = resolve_vis_tok(vis.enc->pad_token());
-            if (const char * st = vis.enc->image_start_token()) vis.start_id = resolve_vis_tok(st);
-            if (const char * et = vis.enc->image_end_token()) vis.end_id = resolve_vis_tok(et);
+            if (const char * st = vis.enc->image_start_token(); st && *st) vis.start_id = resolve_vis_tok(st);
+            if (const char * et = vis.enc->image_end_token(); et && *et) vis.end_id = resolve_vis_tok(et);
             tqserve::vision() = &vis;
             std::cerr << "tqserve: vision encoder " << mmproj << " (" << vis.enc->min_tokens() << ".." << vis.enc->max_tokens()
                       << " tokens per image)\n";

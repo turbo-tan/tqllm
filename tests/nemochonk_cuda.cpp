@@ -11,7 +11,10 @@
 #include "gguf.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "moe_common.cuh"
+#include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
+#include "nemochonk_plan.hpp"
+#include "nemochonk_super_work.hpp"
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
 
@@ -26,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <vector>
 
@@ -400,6 +404,100 @@ void test_gdp_128x64_production_shape() {
     }
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     CHECK(max_diff(ref_out, d_out.download(ref_out.size())) < 1e-4);
+
+    // 3) Flash GDP shape (H=40, dk=128, dv=64) with decay_min = -20.0f lower-bound clamp
+    {
+        const int FH = 40, FT = 3;
+        const int fq = FH * dk, fk = FH * R * dk, fv = FH * R * dv, fch = fq + fk + fv;
+        const auto fq_r = rng.vec(size_t(FT * fq), 0.3f);
+        const auto fk_r = rng.vec(size_t(FT * fk), 0.3f);
+        const auto fv_r = rng.vec(size_t(FT * fv), 0.3f);
+        const auto fg = rng.vec(size_t(FT * FH * dv), 0.4f);
+        auto fal = rng.vec(size_t(FT * FH), 0.5f);
+        for (float & v : fal) v += 15.0f;  // force softplus(al + dt) * ssm_a < -20.0f on several heads
+        const auto fbe = rng.vec(size_t(FT * R * FH), 0.5f);
+        const auto fcw = rng.vec(size_t(fch * ck), 0.25f);
+        auto fa = rng.vec(FH, 0.5f);
+        for (float & v : fa) v = -2.0f - std::fabs(v);
+        const auto fdt = rng.vec(FH, 0.3f);
+        auto fsn = rng.vec(size_t(FH * dv), 0.1f);
+        for (float & v : fsn) v += 1.0f;
+        const float decay_min = -20.0f;
+
+        std::vector<float> fcs(size_t(fch * (ck - 1)), 0.0f), fS(size_t(FH * dk * dv), 0.0f);
+        std::vector<float> fref(size_t(FT * FH * dv), 0.0f);
+        std::vector<float> fqkv(static_cast<size_t>(fch)), fact(static_cast<size_t>(fch));
+        for (int t = 0; t < FT; ++t) {
+            std::memcpy(fqkv.data(), fq_r.data() + size_t(t * fq), size_t(fq) * 4);
+            std::memcpy(fqkv.data() + fq, fk_r.data() + size_t(t * fk), size_t(fk) * 4);
+            std::memcpy(fqkv.data() + fq + fk, fv_r.data() + size_t(t * fv), size_t(fv) * 4);
+            for (int c = 0; c < fch; ++c) {
+                float * st = fcs.data() + size_t(c * (ck - 1));
+                const float * w = fcw.data() + size_t(c * ck);
+                float acc = fqkv[size_t(c)] * w[ck - 1];
+                for (int j = 0; j < ck - 1; ++j) acc += st[j] * w[j];
+                for (int j = 0; j + 1 < ck - 1; ++j) st[j] = st[j + 1];
+                st[ck - 2] = fqkv[size_t(c)];
+                fact[size_t(c)] = silu(acc);
+            }
+            for (int h = 0; h < FH; ++h) {
+                float * sh = fS.data() + size_t(h * dk * dv);
+                float log_d = sp(fal[size_t(t * FH + h)] + fdt[size_t(h)]) * fa[size_t(h)];
+                if (log_d < decay_min) log_d = decay_min;
+                const float decay = std::exp(log_d);
+                for (int idx = 0; idx < dk * dv; ++idx) sh[idx] *= decay;
+                for (int r = 0; r < R; ++r) {
+                    const float * kr = fact.data() + fq + size_t((r * FH + h) * dk);
+                    const float * vr = fact.data() + fq + fk + size_t((r * FH + h) * dv);
+                    double ss = 0.0;
+                    for (int i = 0; i < dk; ++i) ss += double(kr[i]) * double(kr[i]);
+                    const float ik = float(1.0 / std::sqrt(ss + 1e-6));
+                    for (int i = 0; i < dk; ++i) kn[size_t(i)] = kr[i] * ik;
+                    const float b = sig(fbe[size_t((t * R + r) * FH + h)]);
+                    std::fill(mem.begin(), mem.end(), 0.0f);
+                    for (int i = 0; i < dk; ++i)
+                        for (int j = 0; j < dv; ++j) mem[size_t(j)] += sh[i * dv + j] * kn[size_t(i)];
+                    for (int j = 0; j < dv; ++j) mem[size_t(j)] = b * (vr[j] - mem[size_t(j)]);
+                    for (int i = 0; i < dk; ++i)
+                        for (int j = 0; j < dv; ++j) sh[i * dv + j] += kn[size_t(i)] * mem[size_t(j)];
+                }
+                const float * qh = fact.data() + size_t(h * dk);
+                double qss = 0.0;
+                for (int i = 0; i < dk; ++i) qss += double(qh[i]) * double(qh[i]);
+                const float iq = float(1.0 / std::sqrt(qss + 1e-6)) * q_scale;
+                for (int i = 0; i < dk; ++i) qn[size_t(i)] = qh[i] * iq;
+                float * oh = fref.data() + size_t((t * FH + h) * dv);
+                double oss = 0.0;
+                for (int j = 0; j < dv; ++j) {
+                    double acc = 0.0;
+                    for (int i = 0; i < dk; ++i) acc += double(sh[i * dv + j]) * double(qn[size_t(i)]);
+                    oh[j] = float(acc) * silu(fg[size_t((t * FH + h) * dv + j)]);
+                    oss += double(oh[j]) * double(oh[j]);
+                }
+                const float io = float(1.0 / std::sqrt(oss / double(dv) + 1e-5));
+                for (int j = 0; j < dv; ++j) oh[j] *= io * fsn[size_t(h * dv + j)];
+            }
+        }
+        DevBuf<float> df_qr(fq_r.size()), df_kr(fk_r.size()), df_vr(fv_r.size());
+        DevBuf<float> df_qa(fq_r.size()), df_ka(fk_r.size()), df_va(fv_r.size());
+        DevBuf<float> df_g(fg.size()), df_al(fal.size()), df_be(fbe.size());
+        DevBuf<float> df_cw(fcw.size()), df_cs(size_t(fch * (ck - 1))), df_a(FH), df_dt(FH), df_sn(fsn.size());
+        DevBuf<float> df_s(fS.size()), df_out(fref.size());
+        df_qr.upload(fq_r); df_kr.upload(fk_r); df_vr.upload(fv_r);
+        df_g.upload(fg); df_al.upload(fal); df_be.upload(fbe);
+        df_cw.upload(fcw); df_a.upload(fa); df_dt.upload(fdt); df_sn.upload(fsn);
+        CHECK(cudaMemset(df_cs.p, 0, df_cs.n * 4) == cudaSuccess);
+        CHECK(cudaMemset(df_s.p, 0, df_s.n * 4) == cudaSuccess);
+        gdp_conv1d_silu(df_qr.p, df_kr.p, df_vr.p, df_cw.p, df_cs.p, df_qa.p, df_ka.p, df_va.p, FH, dk, dv, R, ck, FT, nullptr);
+        gdp_recurrence_mamba2(df_qa.p, df_ka.p, df_va.p, df_g.p, df_al.p, df_be.p, df_a.p, df_dt.p, df_sn.p,
+                              df_s.p, df_out.p, FH, dk, dv, R, decay_min, 1e-5f, FT, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const double df_diff = max_diff(fref, df_out.download(fref.size()));
+        const double dfs_diff = max_diff(fS, df_s.download(fS.size()));
+        std::fprintf(stderr, "nemochonk-cuda: Flash GDP 40x128x64 (decay_min=-20) max_diff=%.7f state_diff=%.7f\n", df_diff, dfs_diff);
+        CHECK(df_diff < 1e-4);
+        CHECK(dfs_diff < 1e-4);
+    }
 }
 
 void test_dsa_indexer_and_sparse_mqa() {
@@ -528,6 +626,175 @@ void test_dsa_indexer_and_sparse_mqa() {
     CHECK(d_split < 1e-5);
 }
 
+void test_dsa_flash_32x256_and_128x8() {
+    // Flash 422B specialized kernels: n_head = 32, head_dim = 256 (2x16 head groups) + idx_h = 8, idx_d = 128 (tile_t = 4).
+    Rng rng;
+    auto round_bf16 = [](float x) -> float {
+        return __bfloat162float(__float2bfloat16_rn(x));
+    };
+
+    const int n_head = 32, head_dim = 256, idx_h = 8, idx_d = 128, top_k = 16, seq = 48, n_tok = 6;  // n_tok=6 > tile 4
+    const int pos = seq - n_tok;
+    const auto k_all = rng.vec(size_t(seq * head_dim), 0.3f);
+    const auto v_all = rng.vec(size_t(seq * head_dim), 0.3f);
+    auto ik_all = rng.vec(size_t(seq * idx_d), 0.3f);
+    for (int j = 8; j <= 13; ++j) std::fill_n(ik_all.data() + size_t(j * idx_d), idx_d, 0.0f);
+    std::vector<float> ik_bf16(ik_all.size());
+    for (size_t i = 0; i < ik_all.size(); ++i) ik_bf16[i] = round_bf16(ik_all[i]);
+
+    const auto q = rng.vec(size_t(n_tok * n_head * head_dim), 0.3f);
+    const auto iq = rng.vec(size_t(n_tok * idx_h * idx_d), 0.3f);
+    const auto iw = rng.vec(size_t(n_tok * idx_h), 0.5f);
+
+    const float w_scale = 1.0f / std::sqrt(float(idx_h * idx_d));
+    const float scale = 1.0f / std::sqrt(float(head_dim));
+    std::vector<int> ref_topk(size_t(n_tok * top_k));
+    std::vector<float> ref_sparse(size_t(n_tok * n_head * head_dim), 0.0f);
+    std::vector<float> ref_dense(size_t(n_tok * n_head * head_dim), 0.0f);
+    for (int t = 0; t < n_tok; ++t) {
+        const int vlen = pos + t + 1;
+        std::vector<std::pair<float, int>> scored(vlen);
+        for (int j = 0; j < vlen; ++j) {
+            float s = 0.0f;
+            for (int h = 0; h < idx_h; ++h) {
+                float dot = 0.0f;
+                for (int d = 0; d < idx_d; ++d)
+                    dot += iq[size_t((t * idx_h + h) * idx_d + d)] * ik_bf16[size_t(j * idx_d + d)];
+                if (dot > 0.0f) s += dot * (iw[size_t(t * idx_h + h)] * w_scale);
+            }
+            scored[size_t(j)] = {s, j};
+        }
+        std::stable_sort(scored.begin(), scored.end(), [](const auto & a, const auto & b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        int * row_k = ref_topk.data() + size_t(t * top_k);
+        for (int i = 0; i < top_k; ++i) row_k[i] = scored[size_t(i)].second;
+        std::sort(row_k, row_k + top_k);
+
+        for (int h = 0; h < n_head; ++h) {
+            const float * qh = q.data() + size_t((t * n_head + h) * head_dim);
+            // Sparse MQA
+            std::vector<float> sc(top_k);
+            float mx = -1e30f;
+            for (int i = 0; i < top_k; ++i) {
+                const int j = row_k[i];
+                float dot = 0.0f;
+                for (int d = 0; d < head_dim; ++d) dot += qh[d] * k_all[size_t(j * head_dim + d)];
+                sc[size_t(i)] = dot * scale;
+                mx = std::max(mx, sc[size_t(i)]);
+            }
+            float sum = 0.0f;
+            for (float & v : sc) { v = std::exp(v - mx); sum += v; }
+            for (int i = 0; i < top_k; ++i) {
+                const float p = sc[size_t(i)] / sum;
+                const int j = row_k[i];
+                for (int d = 0; d < head_dim; ++d)
+                    ref_sparse[size_t((t * n_head + h) * head_dim + d)] += p * v_all[size_t(j * head_dim + d)];
+            }
+            // Dense MQA
+            std::vector<float> dsc(vlen);
+            float dmx = -1e30f;
+            for (int j = 0; j < vlen; ++j) {
+                float dot = 0.0f;
+                for (int d = 0; d < head_dim; ++d) dot += qh[d] * k_all[size_t(j * head_dim + d)];
+                dsc[size_t(j)] = dot * scale;
+                dmx = std::max(dmx, dsc[size_t(j)]);
+            }
+            float dsum = 0.0f;
+            for (float & v : dsc) { v = std::exp(v - dmx); dsum += v; }
+            for (int j = 0; j < vlen; ++j) {
+                const float p = dsc[size_t(j)] / dsum;
+                for (int d = 0; d < head_dim; ++d)
+                    ref_dense[size_t((t * n_head + h) * head_dim + d)] += p * v_all[size_t(j * head_dim + d)];
+            }
+        }
+    }
+
+    DevBuf<float> d_k(k_all.size()), d_v(v_all.size()), d_ik(ik_all.size());
+    DevBuf<__nv_bfloat16> d_kc(k_all.size()), d_vc(v_all.size()), d_ikc(ik_all.size());
+    DevBuf<float> d_q(q.size()), d_iq(iq.size()), d_iw(iw.size());
+    DevBuf<float> d_scores(size_t(n_tok * seq)), d_out_s(ref_sparse.size()), d_out_d(ref_dense.size());
+    DevBuf<int> d_topk(ref_topk.size());
+    d_k.upload(k_all); d_v.upload(v_all); d_ik.upload(ik_all);
+    d_q.upload(q); d_iq.upload(iq); d_iw.upload(iw);
+
+    dsa_kv_write(d_k.p, d_v.p, d_ik.p, d_kc.p, d_vc.p, d_ikc.p, head_dim, idx_d, 0, seq, nullptr);
+    dsa_indexer_topk(d_iq.p, d_iw.p, d_ikc.p, d_scores.p, d_topk.p, idx_h, idx_d, pos, n_tok, top_k, nullptr);
+    dsa_sparse_mqa(d_q.p, d_kc.p, d_vc.p, d_topk.p, d_out_s.p, n_head, head_dim, pos, n_tok, top_k, scale, nullptr);
+    dsa_dense_mqa(d_q.p, d_kc.p, d_vc.p, d_out_d.p, n_head, head_dim, pos, n_tok, scale, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    CHECK(d_topk.download(ref_topk.size()) == ref_topk);
+    const double ds = max_diff(ref_sparse, d_out_s.download(ref_sparse.size()));
+    const double dd = max_diff(ref_dense, d_out_d.download(ref_dense.size()));
+    std::fprintf(stderr, "nemochonk-cuda: Flash DSA 32x256 + 128x8 (n=%d) sparse_diff=%.6f dense_diff=%.6f\n", n_tok, ds, dd);
+    CHECK(ds < 5e-3 && dd < 5e-3);
+
+    // Long-context (>16K) multi-block top-K + Split-K 32x256 sparse MQA parity (n=5 > tile 4)
+    const int long_seq = 20000, long_k = 2048, ln = 5;
+    std::vector<float> l_k(size_t(long_seq * head_dim)), l_v(size_t(long_seq * head_dim)), l_ik(size_t(long_seq * idx_d));
+    for (size_t i = 0; i < l_k.size(); ++i) {
+        l_k[i] = 0.25f * std::sin(float(i % 257) * 0.13f + float(i / 256) * 0.01f);
+        l_v[i] = 0.25f * std::cos(float(i % 257) * 0.11f + float(i / 256) * 0.02f);
+    }
+    for (int j = 0; j < long_seq; ++j) {
+        const bool tie_band = (j >= 1000 && j < 4000);
+        for (int d = 0; d < idx_d; ++d) {
+            l_ik[size_t(j * idx_d + d)] = tie_band ? 0.0f : (0.3f * std::sin(float(j * 7 + d * 13) * 0.01f));
+        }
+    }
+    const auto l_q = rng.vec(size_t(ln * n_head * head_dim), 0.3f);
+    const auto l_iq = rng.vec(size_t(ln * idx_h * idx_d), 0.3f);
+    const auto l_iw = rng.vec(size_t(ln * idx_h), 0.5f);
+
+    DevBuf<float> dl_k(l_k.size()), dl_v(l_v.size()), dl_ik(l_ik.size());
+    DevBuf<__nv_bfloat16> dl_kc(l_k.size()), dl_vc(l_v.size()), dl_ikc(l_ik.size());
+    DevBuf<float> dl_q(l_q.size()), dl_iq(l_iq.size()), dl_iw(l_iw.size());
+    DevBuf<float> dl_scores(size_t(ln) * size_t(long_seq));
+    DevBuf<int> dl_topk_1b(size_t(ln * long_k)), dl_topk_mb(size_t(ln * long_k));
+    DevBuf<uint32_t> dl_topk_scr(size_t(ln) * size_t(kDsaTopkScratchStride));
+    DevBuf<float> dl_out_nosplit(l_q.size()), dl_out_split(l_q.size());
+    DevBuf<float> dl_mqa_scr(size_t(ln) * size_t(kDsaMqaMaxSplits) * size_t(n_head) * size_t(kDsaMqaSplitStride));
+    dl_k.upload(l_k); dl_v.upload(l_v); dl_ik.upload(l_ik);
+    dl_q.upload(l_q); dl_iq.upload(l_iq); dl_iw.upload(l_iw);
+
+    dsa_kv_write(dl_k.p, dl_v.p, dl_ik.p, dl_kc.p, dl_vc.p, dl_ikc.p, head_dim, idx_d, 0, long_seq, nullptr);
+    dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_scores.p, dl_topk_1b.p, idx_h, idx_d,
+                     long_seq - ln, ln, long_k, nullptr, nullptr);
+    dsa_indexer_topk(dl_iq.p, dl_iw.p, dl_ikc.p, dl_scores.p, dl_topk_mb.p, idx_h, idx_d,
+                     long_seq - ln, ln, long_k, nullptr, dl_topk_scr.p);
+    dsa_sparse_mqa(dl_q.p, dl_kc.p, dl_vc.p, dl_topk_mb.p, dl_out_nosplit.p,
+                   n_head, head_dim, long_seq - ln, ln, long_k, scale, nullptr, nullptr);
+    dsa_sparse_mqa(dl_q.p, dl_kc.p, dl_vc.p, dl_topk_mb.p, dl_out_split.p,
+                   n_head, head_dim, long_seq - ln, ln, long_k, scale, nullptr, dl_mqa_scr.p);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    CHECK(dl_topk_1b.download(size_t(ln * long_k)) == dl_topk_mb.download(size_t(ln * long_k)));
+    const double d_split = max_diff(dl_out_nosplit.download(l_q.size()), dl_out_split.download(l_q.size()));
+    std::fprintf(stderr, "nemochonk-cuda: Flash DSA 20K multi-block 128x8 topk=EXACT, Split-K 32x256 MQA diff=%.7f\n", d_split);
+    CHECK(d_split < 1e-5);
+
+    // Mid-context (4096 < seq_len <= 16384) multi-block top-K threshold at n in {1, 8, 9} with ties.
+    const int mid_seq = 5000, mid_k = 2048;
+    for (int mn : {1, 8, 9}) {
+        const auto m_iq = rng.vec(size_t(mn * idx_h * idx_d), 0.3f);
+        const auto m_iw = rng.vec(size_t(mn * idx_h), 0.5f);
+        DevBuf<float> dm_iq(m_iq.size()), dm_iw(m_iw.size()), dm_scores(size_t(mn) * size_t(mid_seq));
+        DevBuf<int> dm_1b(size_t(mn * mid_k)), dm_mb(size_t(mn * mid_k));
+        DevBuf<uint32_t> dm_scr(size_t(mn) * size_t(kDsaTopkScratchStride));
+        dm_iq.upload(m_iq);
+        dm_iw.upload(m_iw);
+        dsa_indexer_topk(dm_iq.p, dm_iw.p, dl_ikc.p, dm_scores.p, dm_1b.p, idx_h, idx_d,
+                         mid_seq - mn, mn, mid_k, nullptr, nullptr);
+        dsa_indexer_topk(dm_iq.p, dm_iw.p, dl_ikc.p, dm_scores.p, dm_mb.p, idx_h, idx_d,
+                         mid_seq - mn, mn, mid_k, nullptr, dm_scr.p);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(dm_1b.download(size_t(mn * mid_k)) == dm_mb.download(size_t(mn * mid_k)));
+    }
+    std::fprintf(stderr, "nemochonk-cuda: Flash DSA 5K multi-block topk (n=1,8,9)=EXACT\n");
+}
+
 void test_2mat_host_tier_cpu_exec_mxfp4() {
     // Directly verifies our 2-matrix ClampedReluSqr extension in HostTierCpuExec on GGML_MXFP4 split blocks!
     Rng rng;
@@ -619,6 +886,51 @@ void test_2mat_host_tier_cpu_exec_mxfp4() {
         std::memcpy(&v, &u, 4);
         CHECK(std::isfinite(v) && std::fabs(v) < 1e-6f);
     }
+
+    // Large rclamp (1e8f): exercises small-t blend in clamped_relu_sqr_avx2 without catastrophic cancellation to 0.
+    desc.relu_clamp = 1e8f;
+    exec.run(desc, x.data(), 1, &asg, 1, out_bf16.data());
+    float max_large_c = 0.0f;
+    for (int i = 0; i < L; ++i) {
+        const uint32_t u = uint32_t(out_bf16[size_t(i)]) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &u, 4);
+        CHECK(std::isfinite(v));
+        max_large_c = std::max(max_large_c, std::fabs(v));
+    }
+    CHECK(max_large_c > 1e-3f);
+
+    // Multi-token batch (nt=10 > old kKqMatChunk=8): verifies 6-wide MXFP4 batching matches solo row-0.
+    desc.relu_clamp = 16.0f;
+    const int n_batch = 10;
+    std::vector<float> xb(size_t(n_batch * L));
+    std::copy(x.begin(), x.end(), xb.begin());
+    for (int t = 1; t < n_batch; ++t) {
+        const auto xt = rng.vec(L, 0.5f);
+        std::copy(xt.begin(), xt.end(), xb.begin() + ptrdiff_t(t * L));
+    }
+    std::vector<HostTierCpuAssignment> basgs;
+    for (int t = 0; t < n_batch; ++t) basgs.push_back({t, t, 0, asg.block});
+    std::vector<uint16_t> bout(size_t(n_batch * L), 0);
+    std::vector<uint16_t> solo_out(size_t(L), 0);
+    exec.run(desc, xb.data(), n_batch, basgs.data(), n_batch, bout.data());
+    exec.run(desc, xb.data(), 1, &basgs[0], 1, solo_out.data());
+    for (int i = 0; i < L; ++i) CHECK(bout[size_t(i)] == solo_out[size_t(i)]);
+
+    // Planner policy checks: MTP tau/depth/spread & 32K partial-RAM super-window host bytes.
+    CHECK(nemochonk_mtp_draft_tau(0, false) == 0.0f);
+    CHECK(nemochonk_mtp_draft_tau(1, false) < nemochonk_mtp_draft_tau(2, false));
+    CHECK(nemochonk_mtp_draft_tau(2, false) < nemochonk_mtp_draft_tau(3, false));
+    CHECK(nemochonk_mtp_draft_tau(0, true) > 0.15f);
+    CHECK(nemochonk_mtp_draft_tau(1, true) > nemochonk_mtp_draft_tau(0, true));
+    CHECK(nemochonk_mtp_draft_tau(2, true) > nemochonk_mtp_draft_tau(1, true));
+    CHECK(nemochonk_mtp_draft_tau(3, true) > nemochonk_mtp_draft_tau(2, true));
+    CHECK(nemochonk_mtp_draft_tau(4, true) > nemochonk_mtp_draft_tau(3, true));
+    CHECK(nemochonk_mtp_max_depth(5, false) == 5);
+    CHECK(nemochonk_mtp_max_depth(8, true) == 6);
+    CHECK(nemochonk_mtp_vram_spread(false) < nemochonk_mtp_vram_spread(true));
+    CHECK(kNemoChonkSuperMaxPartialRam == 32768);
+    CHECK(nemochonk_super_prefill_host_bytes(32768, 5632, 3, 10, 512) > (uint64_t(2) << 30));
 }
 
 void test_mtp_cat_norms_and_hc_raw_out() {
@@ -705,13 +1017,13 @@ void test_mtp_cat_norms_and_hc_raw_out() {
 }
 
 void test_mxfp4_subwarp_tail_rows() {
-    // Regression guard for kW=8 sub-warp specialization (k <= 768) when rows % 4 != 0:
-    // trailing warp has active and exited 8-lane sub-warps; verifies zero warp-shuffle UB
-    // and bit-exact matvec == dedup across nc = 1, 2, 3.
+    // Regression guard for kW=8 (k=768, nb=24) and kW=16 (k=1536, nb=48) sub-warp specializations
+    // when rows % 8 != 0: verifies zero warp-shuffle UB and bit-exact matvec == dedup across nc = 1, 2, 3.
     const WeightFormat * wf = expert_weight_format(GGML_MXFP4);
     CHECK(wf != nullptr && wf->has_expert_dedup());
 
-    const int E = 3, rows = 13, k = 768;  // rows % 4 == 1, nb = 24 <= 24 -> kW = 8
+    for (int k : {768, 1536}) {
+    const int E = 3, rows = 13;  // odd rows exercises trailing sub-warp exit path
     const size_t raw_exp_b = size_t(rows) * size_t(k / 32) * 17u;
     const size_t st_b = wf->row_bytes(k) * size_t(rows);
     const size_t ax_b = wf->aux_row_bytes(k) * size_t(rows);
@@ -799,6 +1111,7 @@ void test_mxfp4_subwarp_tail_rows() {
             }
             CHECK(std::fabs(__bfloat162float(got_mv[idx]) - ref) < 0.05f * (1.0f + std::fabs(ref)));
         }
+    }
     }
 }
 
@@ -891,6 +1204,470 @@ void test_mtp_draft_prob_kernels() {
     std::fprintf(stderr, "nemochonk-cuda: argmax_top1_prob + token_softmax_prob OK\n");
 }
 
+void test_super_window_kernels() {
+    Rng rng(9911);
+    const int W = 37, L = 192, K = 4, count = 29;
+    std::vector<float> src_f = rng.vec(size_t(W * L), 0.7f);
+    std::vector<__half> src_h(src_f.size());
+    for (size_t i = 0; i < src_f.size(); ++i) src_h[i] = __float2half(src_f[i]);
+    std::vector<int> gather_idx(count);
+    for (int r = 0; r < count; ++r) gather_idx[size_t(r)] = (r == 3) ? -1 : ((r * 7) % W);
+
+    DevBuf<__half> d_src(src_h.size()), d_gout(size_t(count * L));
+    DevBuf<int> d_gidx(count);
+    d_src.upload(src_h);
+    d_gidx.upload(gather_idx);
+    gather_rows_h(d_src.p, d_gidx.p, d_gout.p, count, L, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const auto gout = d_gout.download(size_t(count * L));
+    for (int r = 0; r < count; ++r) {
+        const int src_r = gather_idx[size_t(r)];
+        for (int d = 0; d < L; ++d) {
+            const float want = (src_r < 0) ? 0.0f : __half2float(src_h[size_t(src_r * L + d)]);
+            CHECK(__half2float(gout[size_t(r * L + d)]) == want);
+        }
+    }
+
+    // Weighted scatter-add: multiple assignments map to the same token, plus a skipped -1 row
+    const std::vector<float> weights = rng.vec(size_t(W * K), 0.6f);
+    const std::vector<float> rows_f = rng.vec(size_t(count * L), 0.5f);
+    std::vector<__nv_bfloat16> rows_b(rows_f.size());
+    for (size_t i = 0; i < rows_f.size(); ++i) rows_b[i] = __float2bfloat16(rows_f[i]);
+    std::vector<int> asg_idx(count);
+    for (int r = 0; r < count; ++r) asg_idx[size_t(r)] = (r == 5) ? -1 : ((r * 3) % (W * K));
+
+    std::vector<float> ref_acc(size_t(W * L), 0.0f);
+    for (int r = 0; r < count; ++r) {
+        const int a = asg_idx[size_t(r)];
+        if (a < 0) continue;
+        const int tok = a / K;
+        const float w = weights[size_t(a)];
+        for (int d = 0; d < L; ++d) {
+            ref_acc[size_t(tok * L + d)] += w * __bfloat162float(rows_b[size_t(r * L + d)]);
+        }
+    }
+
+    DevBuf<__nv_bfloat16> d_rows(rows_b.size());
+    DevBuf<int> d_aidx(count);
+    DevBuf<float> d_w(weights.size()), d_acc(ref_acc.size());
+    d_rows.upload(rows_b);
+    d_aidx.upload(asg_idx);
+    d_w.upload(weights);
+    CHECK(cudaMemset(d_acc.p, 0, ref_acc.size() * sizeof(float)) == cudaSuccess);
+    weighted_scatter_add_bf16_f32(d_rows.p, d_aidx.p, d_w.p, d_acc.p, count, L, K, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const double diff = max_diff(ref_acc, d_acc.download(ref_acc.size()));
+    std::fprintf(stderr, "nemochonk-cuda: gather_rows_h + weighted_scatter_add_bf16_f32 max_diff=%.7f\n", diff);
+    CHECK(diff < 1e-5);
+}
+
+void test_mxfp4_expert_gemm() {
+    Rng rng;
+    static constexpr float kE2m1[16] = {
+        0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f,
+        0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f,
+    };
+    auto e8m0_cpu = [](uint8_t e) -> float {
+        return std::ldexp(1.0f, int(e) - 128);
+    };
+
+    struct Case { int rows, k, experts, topk; bool per_expert; bool exhaustive; };
+    const Case cases[] = {
+        {195, 96, 6, 2, false, true},      // non-128-multiple & odd rows (scalar epilogue, exhaustive oracle over all warps)
+        {132, 32, 4, 1, false, true},      // nb == 1 (k=32) + mixed vectorized/scalar M-tiles + pure subnormal/overflow E8M0 rows
+        {256, 1536, 8, 1, true, false},    // Flash latent dim k=1536 (vectorized uint2 epilogue, multi-tile)
+    };
+    for (const auto & tc : cases) {
+        const int nb = tc.k / 32;
+        const size_t total_rows = size_t(tc.experts) * size_t(tc.rows);
+        std::vector<uint8_t> h_w(total_rows * size_t(tc.k / 2));
+        std::vector<uint8_t> h_aux(total_rows * size_t(nb));
+        for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = uint8_t(rng.next() & 0xFFu);
+        for (size_t r = 0; r < total_rows; ++r) {
+            const int local_r = int(r % size_t(tc.rows));
+            for (int b = 0; b < nb; ++b) {
+                uint8_t sc = uint8_t(120 + (rng.next() % 9));
+                // Dedicated all-subnormal / FP16-underflowing rows and FP16-overflowing rows (scale applied in FP32)
+                if (local_r == 1) sc = uint8_t(100 + (b % 5));       // 2^-28 .. 2^-24 (would underflow to 0 in FP16)
+                else if (local_r == 2) sc = uint8_t(b & 1);          // true FP32 subnormal e8m0 (0 -> 2^-128, 1 -> 2^-127)
+                else if (local_r == 3) sc = 142u;                    // 2^+14 (would overflow FP16 with E2M1=12 -> 196608)
+                h_aux[r * size_t(nb) + size_t(b)] = sc;
+            }
+        }
+
+        // Counts include 0 (empty expert), 1, 17, 64, and 79 (> BN=64 -> 2 tiles for same expert)
+        std::vector<int> counts(size_t(tc.experts), 0);
+        const int pattern[] = {0, 79, 1, 64, 0, 17, 5, 65};
+        int total_asg = 0;
+        int cap = 0;
+        for (int e = 0; e < tc.experts; ++e) {
+            counts[size_t(e)] = pattern[e % 8];
+            total_asg += counts[size_t(e)];
+            cap = std::max(cap, counts[size_t(e)]);
+        }
+        const int n_xrows = tc.per_expert ? total_asg : ((total_asg + tc.topk - 1) / tc.topk + 1);
+        std::vector<int> groups(size_t(tc.experts) * size_t(cap), -1);
+        int next_a = 0;
+        for (int e = 0; e < tc.experts; ++e) {
+            for (int j = 0; j < counts[size_t(e)]; ++j) {
+                groups[size_t(e) * size_t(cap) + size_t(j)] = next_a++;
+            }
+        }
+        // Inject a negative sentinel entry inside an active expert group to test `a < 0` handling
+        int skip_a = -1;
+        if (tc.experts >= 2 && counts[1] > 10) {
+            skip_a = groups[size_t(cap) + 5u];
+            groups[size_t(cap) + 5u] = -1;
+        }
+        std::vector<__half> h_x(size_t(n_xrows) * size_t(tc.k));
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            const float v = (float(int(rng.next() % 2001) - 1000) / 1000.0f) * 0.5f;
+            h_x[i] = __float2half_rn(v);
+        }
+
+        DevBuf<uint8_t> d_w(h_w.size()), d_aux(h_aux.size());
+        DevBuf<__half> d_x(h_x.size());
+        DevBuf<int> d_counts(counts.size()), d_groups(groups.size());
+        DevBuf<__nv_bfloat16> d_y_std(size_t(total_asg) * size_t(tc.rows));
+        DevBuf<__nv_bfloat16> d_y_cmp(size_t(total_asg) * size_t(tc.rows));
+        d_w.upload(h_w); d_aux.upload(h_aux); d_x.upload(h_x);
+        d_counts.upload(counts); d_groups.upload(groups);
+        CHECK(cudaMemset(d_y_std.p, 0, size_t(total_asg) * size_t(tc.rows) * sizeof(__nv_bfloat16)) == cudaSuccess);
+        CHECK(cudaMemset(d_y_cmp.p, 0, size_t(total_asg) * size_t(tc.rows) * sizeof(__nv_bfloat16)) == cudaSuccess);
+
+        // Compact path must work with counts == nullptr when host_counts != nullptr
+        tqllm_cuda::mxfp4_expert_gemm(d_w.p, d_aux.p, d_x.p, d_y_std.p, tc.rows, tc.k,
+                                      d_counts.p, d_groups.p, cap, tc.experts, tc.topk, tc.per_expert, nullptr);
+        tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_aux.p, d_x.p, d_y_cmp.p, tc.rows, tc.k,
+                                                       nullptr, counts.data(), d_groups.p, cap,
+                                                       tc.experts, tc.topk, tc.per_expert, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        const auto y_std = d_y_std.download(size_t(total_asg) * size_t(tc.rows));
+        const auto y_cmp = d_y_cmp.download(size_t(total_asg) * size_t(tc.rows));
+        for (size_t i = 0; i < y_std.size(); ++i) {
+            CHECK(std::memcmp(&y_std[i], &y_cmp[i], sizeof(__nv_bfloat16)) == 0);
+        }
+        if (skip_a >= 0) {
+            for (int r = 0; r < tc.rows; ++r) {
+                CHECK(__bfloat162float(y_cmp[size_t(skip_a) * size_t(tc.rows) + size_t(r)]) == 0.0f);
+            }
+        }
+
+        double max_rel = 0.0;
+        double max_sub_rel = 0.0;
+        for (int e = 0; e < tc.experts; ++e) {
+            const int cnt = counts[size_t(e)];
+            for (int j = 0; j < cnt; ++j) {
+                if (!tc.exhaustive && j != 0 && j != 1 && j != 33 && j != 63 && j != 64 && j != cnt - 1) continue;
+                const int a = groups[size_t(e) * size_t(cap) + size_t(j)];
+                if (a < 0) continue;
+                const int xr = tc.per_expert ? a : (a / tc.topk);
+                for (int r = 0; r < tc.rows; ++r) {
+                    if (!tc.exhaustive && r != 0 && r != 1 && r != 2 && r != 3 && r != 37 && r != 127 && r != 128 && r != tc.rows - 1) continue;
+                    const size_t ridx = size_t(e) * size_t(tc.rows) + size_t(r);
+                    double ref = 0.0;
+                    for (int b = 0; b < nb; ++b) {
+                        const float sc = e8m0_cpu(h_aux[ridx * size_t(nb) + size_t(b)]);
+                        double bsum = 0.0;
+                        const uint8_t * wp = h_w.data() + ridx * size_t(tc.k / 2) + size_t(b) * 16u;
+                        const __half * xp = h_x.data() + size_t(xr) * size_t(tc.k) + size_t(b) * 32u;
+                        for (int q = 0; q < 16; ++q) {
+                            bsum += double(kE2m1[wp[q] & 0xFu]) * double(__half2float(xp[q]));
+                            bsum += double(kE2m1[wp[q] >> 4]) * double(__half2float(xp[16 + q]));
+                        }
+                        ref += double(sc) * bsum;
+                    }
+                    const float got = __bfloat162float(y_cmp[size_t(a) * size_t(tc.rows) + size_t(r)]);
+                    if (r == 1 || r == 2) {
+                        // Subnormal / FP16-underflow rows: check true relative error against ref (not clamped at 1.0)
+                        const double s_err = std::fabs(double(got) - ref) / std::max(1e-36, std::fabs(ref));
+                        if (std::fabs(ref) > 1e-35) max_sub_rel = std::max(max_sub_rel, s_err);
+                    } else {
+                        const double err = std::fabs(double(got) - ref) / std::max(1.0, std::fabs(ref));
+                        max_rel = std::max(max_rel, err);
+                    }
+                }
+            }
+        }
+        std::fprintf(stderr, "nemochonk-cuda: mxfp4_expert_gemm [%dx%d per_exp=%d] exact std==compact, max_rel=%.6f sub_rel=%.6f\n",
+                     tc.rows, tc.k, tc.per_expert ? 1 : 0, max_rel, max_sub_rel);
+        CHECK(max_rel < 1e-2);
+        CHECK(max_sub_rel < 2e-2);
+    }
+
+    // Multi-batch flush test (> 256 active tiles) + counts > capacity clamping + 16-byte alignment rejection
+    {
+        const int E = 300, rows = 32, k = 32, cap = 1;
+        std::vector<uint8_t> h_w(size_t(E) * size_t(rows) * size_t(k / 2), 0x11u);  // all +1.0 E2M1
+        std::vector<uint8_t> h_aux(size_t(E) * size_t(rows), 128u);                 // scale 1.0
+        std::vector<__half> h_x(size_t(E) * size_t(k), __float2half_rn(0.5f));
+        std::vector<int> counts(size_t(E), 5);  // > cap=1 to test clamping
+        std::vector<int> groups(size_t(E), 0);
+        for (int e = 0; e < E; ++e) groups[size_t(e)] = e;
+        DevBuf<uint8_t> d_w(h_w.size()), d_aux(h_aux.size());
+        DevBuf<__half> d_x(h_x.size());
+        DevBuf<int> d_counts(counts.size()), d_groups(groups.size());
+        DevBuf<__nv_bfloat16> d_y(size_t(E) * size_t(rows));
+        d_w.upload(h_w); d_aux.upload(h_aux); d_x.upload(h_x);
+        d_counts.upload(counts); d_groups.upload(groups);
+        tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_aux.p, d_x.p, d_y.p, rows, k,
+                                                       nullptr, counts.data(), d_groups.p, cap, E, 1, true, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto y_mb = d_y.download(size_t(E) * size_t(rows));
+        for (int e = 0; e < E; ++e) {
+            // 32 elements of 1.0 * 0.5 = 16.0
+            CHECK(std::fabs(__bfloat162float(y_mb[size_t(e) * size_t(rows)]) - 16.0f) < 0.25f);
+        }
+        bool caught_align = false;
+        try {
+            tqllm_cuda::mxfp4_expert_gemm_with_host_counts(d_w.p, d_aux.p, d_x.p + 1, d_y.p, rows, k,
+                                                           nullptr, counts.data(), d_groups.p, cap, E, 1, true, nullptr);
+        } catch (const std::invalid_argument &) {
+            caught_align = true;
+        }
+        CHECK(caught_align);
+    }
+}
+
+void test_lazy_vmm_kv_grow_rollback_and_shrink() {
+    struct MockVmmKvMemory final : KvMemory {
+        size_t gran = 16384;
+        int fail_after = -1;
+        uintptr_t next_va = 0x10000000u;
+        std::map<void *, size_t> reserved;
+        std::map<void *, size_t> active_maps;
+
+        void * device_alloc(size_t) override { return nullptr; }
+        void device_free(void *) override {}
+        void * host_alloc(size_t) override { return nullptr; }
+        void host_free(void *) override {}
+        void copy(void *, const void *, size_t) override {}
+        size_t granule() const override { return gran; }
+        void * reserve(size_t n) override {
+            CHECK(n > 0 && (n % gran) == 0);
+            void * p = reinterpret_cast<void *>(next_va);
+            next_va += n + gran;
+            reserved[p] = n;
+            return p;
+        }
+        bool map(void * at, size_t n, KvTier tier) override {
+            CHECK(tier == KvTier::device && n == gran);
+            if (fail_after == 0) return false;
+            if (fail_after > 0) --fail_after;
+            CHECK(active_maps.find(at) == active_maps.end());
+            active_maps[at] = n;
+            return true;
+        }
+        void unmap(void * at, size_t n) override {
+            auto it = active_maps.find(at);
+            CHECK(it != active_maps.end() && it->second == n);
+            active_maps.erase(it);
+        }
+        void unreserve(void * base, size_t n) override {
+            auto rit = reserved.find(base);
+            CHECK(rit != reserved.end() && rit->second == n);
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
+            const uintptr_t hi = lo + n;
+            for (auto it = active_maps.begin(); it != active_maps.end();) {
+                const uintptr_t a = reinterpret_cast<uintptr_t>(it->first);
+                if (a >= lo && a + it->second <= hi) it = active_maps.erase(it);
+                else ++it;
+            }
+            reserved.erase(rit);
+        }
+    };
+
+    MockVmmKvMemory mock;
+    NemoChonkKv kv;
+    kv.init(mock, /*layers=*/2, /*rows=*/128, /*key_row=*/512, /*value_row=*/512, /*init_rows=*/32);
+    CHECK(kv.lazy());
+    CHECK(kv.mapped_bytes() == 2u * 2u * 16384u);
+    CHECK(kv.full_bytes() == 2u * 8u * 16384u);
+    CHECK(kv.bytes_needed_for(32) == 0u);
+    CHECK(kv.bytes_needed_for(96) == 2u * 4u * 16384u);
+    void * const k0 = kv.base(0, true);
+    void * const v1 = kv.base(1, false);
+    CHECK(k0 != nullptr && v1 != nullptr);
+
+    // Grow 32 -> 96 rows (adds 2 granules per layer/side = 8 maps)
+    kv.ensure_mapped(96);
+    CHECK(kv.mapped_bytes() == 2u * 6u * 16384u);
+    CHECK(mock.active_maps.size() == 12u);
+    CHECK(kv.base(0, true) == k0 && kv.base(1, false) == v1);
+
+    // Inject mid-grow OOM on 96 -> 128 rows: must roll back atomically to exact prior state
+    mock.fail_after = 2;
+    bool threw_oom = false;
+    try {
+        kv.ensure_mapped(128);
+    } catch (const std::runtime_error &) {
+        threw_oom = true;
+    }
+    CHECK(threw_oom);
+    CHECK(kv.mapped_bytes() == 2u * 6u * 16384u);
+    CHECK(mock.active_maps.size() == 12u);
+
+    // Clear OOM fault and finish growing to 128 rows
+    mock.fail_after = -1;
+    kv.ensure_mapped(128);
+    CHECK(kv.mapped_bytes() == kv.full_bytes());
+    CHECK(kv.bytes_needed_for(128) == 0u);
+    CHECK(mock.active_maps.size() == 16u);
+
+    // Shrink back to 32 rows (unmaps exact granules, preserves base pointers)
+    CHECK(kv.can_shrink_to(32));
+    const size_t freed = kv.shrink_to_rows(32);
+    CHECK(freed == 2u * 6u * 16384u);
+    CHECK(kv.mapped_bytes() == 2u * 2u * 16384u);
+    CHECK(mock.active_maps.size() == 4u);
+    CHECK(!kv.can_shrink_to(32));
+    CHECK(kv.base(0, true) == k0 && kv.base(1, false) == v1);
+
+    kv.reset();
+    CHECK(!kv.lazy());
+    CHECK(mock.active_maps.empty());
+    CHECK(mock.reserved.empty());
+
+    // RAII destructor cleanup without explicit reset() + value_row == 0 (dsa_ik_kv) + flat fallback (init_rows == rows).
+    {
+        NemoChonkKv ik_kv;
+        ik_kv.init(mock, /*layers=*/2, /*rows=*/128, /*key_row=*/256, /*value_row=*/0, /*init_rows=*/64);
+        CHECK(ik_kv.lazy());
+        CHECK(ik_kv.base(0, true) != nullptr && ik_kv.base(0, false) == nullptr);
+        CHECK(ik_kv.mapped_bytes() == 2u * 16384u && ik_kv.full_bytes() == 4u * 16384u);
+        ik_kv.ensure_mapped(128);
+        CHECK(ik_kv.mapped_bytes() == ik_kv.full_bytes());
+        // Intentionally omit ik_kv.reset(): ~NemoChonkKv() must unreserve all VA/maps cleanly!
+    }
+    CHECK(mock.active_maps.empty());
+    CHECK(mock.reserved.empty());
+
+    // Real CUDA VMM smoke check (grow, write/read sentinel past init_rows, shrink, reset)
+    auto cu_mem = make_cuda_kv_memory(nullptr);
+    if (cu_mem && cu_mem->granule() > 0) {
+        const size_t gran = cu_mem->granule();
+        const size_t row_b = 512u;
+        const int init_r = int((gran + row_b - 1u) / row_b);
+        const int max_r = init_r * 3;
+        NemoChonkKv rkv;
+        rkv.init(*cu_mem, /*layers=*/1, max_r, row_b, row_b, init_r);
+        CHECK(rkv.lazy());
+        CHECK(rkv.mapped_bytes() == 2u * gran);
+        rkv.ensure_mapped(init_r * 2);
+        CHECK(rkv.mapped_bytes() == 4u * gran);
+        const uint32_t pat = 0x5A3C96E1u;
+        uint32_t got = 0u;
+        char * dst = static_cast<char *>(rkv.base(0, true)) + size_t(init_r + 17) * row_b;
+        CHECK(cudaMemcpy(dst, &pat, sizeof(pat), cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaMemcpy(&got, dst, sizeof(got), cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(got == pat);
+        CHECK(rkv.shrink_to_rows(init_r) == 2u * gran);
+        CHECK(rkv.mapped_bytes() == 2u * gran);
+        rkv.reset();
+    }
+    std::fprintf(stderr, "nemochonk-cuda: lazy VMM KV grow/rollback/shrink OK\n");
+}
+
+void test_mxfp4_large_load_into_and_borrow_scratch() {
+    // 1) Large MXFP4 load_into (>= 64 KiB -> NT-store AVX2 path) exact byte verification.
+    const WeightFormat * wf = expert_weight_format(GGML_MXFP4);
+    CHECK(wf && wf->has_load_into());
+    constexpr int R = 512, C = 512;
+    const int nb = C / 32;
+    Rng rng(1337u);
+    std::vector<uint8_t> raw(size_t(R) * size_t(nb) * 17u);
+    for (uint8_t & b : raw) b = uint8_t(rng.next() & 0xffu);
+    const size_t w_b = wf->row_bytes(C) * size_t(R);
+    const size_t a_b = wf->aux_row_bytes(C) * size_t(R);
+    CHECK(w_b == size_t(R) * size_t(C / 2) && w_b >= 65536u && a_b == size_t(R) * size_t(nb));
+    std::vector<uint8_t> w_out(w_b, 0x55u), a_out(a_b, 0xAAu);
+    Mat m{};
+    CHECK(wf->load_into(reinterpret_cast<const char *>(raw.data()), raw.size(), R, C,
+                        reinterpret_cast<char *>(w_out.data()), w_b,
+                        reinterpret_cast<char *>(a_out.data()), a_b, m));
+    for (int blk = 0; blk < R * nb; ++blk) {
+        CHECK(a_out[size_t(blk)] == raw[size_t(blk) * 17u]);
+        CHECK(std::memcmp(w_out.data() + size_t(blk) * 16u, raw.data() + size_t(blk) * 17u + 1u, 16u) == 0);
+    }
+
+    // 2) NemoChonkSuperWork::borrow_dequant_and_scratch: null bank, odd sw_slots, separate vs aliased vs OOM.
+    constexpr int E = 8, H = 128, F = 128, slots = 4;
+    const size_t up_raw_b = size_t(F) * size_t(H / 32) * 17u;
+    std::vector<char> dummy(up_raw_b, 0);
+    auto payload = [&](int, int) {
+        std::array<ExpertPayload, 3> pl{};
+        pl[1] = {GGML_MXFP4, {dummy.data(), dummy.size()}};
+        pl[2] = {GGML_MXFP4, {dummy.data(), dummy.size()}};
+        return pl;
+    };
+    MixedExpertCache bank(1, E, H, F, slots, size_t(64) << 20, payload, nullptr);
+    const size_t slot_b = 2u * (size_t(F) * size_t(H / 2) + size_t(F) * size_t(H / 32));
+    const size_t dq_elems = 1u << 20;  // 2 MiB FP16
+    const size_t dq_b = dq_elems * sizeof(__half);
+    const size_t scr4_b = slot_b * 4u + 6u * (size_t(65536) + 256u);
+    const size_t pad = size_t(4) << 20;
+
+    // 2a) Null bank disables scratch cleanly while still borrowing dequant_half.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        __half * dq = nullptr;
+        size_t dq_n = 0;
+        bool att = true;
+        const bool aliased = sp.borrow_dequant_and_scratch(true, dq_elems, true, 4, slot_b,
+                                                           pad + dq_b + scr4_b + (size_t(1) << 20), pad,
+                                                           dq, dq_n, nullptr, att);
+        CHECK(!aliased && !att && dq != nullptr && dq_n == dq_elems);
+    }
+    // 2b) Odd sw_slots=5 normalizes to 4 (separate buffers); sw_slots=1 disables scratch.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        __half * dq = nullptr;
+        size_t dq_n = 0;
+        bool att = false;
+        const bool aliased = sp.borrow_dequant_and_scratch(true, dq_elems, true, 5, slot_b,
+                                                           pad + dq_b + scr4_b + (size_t(1) << 20), pad,
+                                                           dq, dq_n, &bank, att);
+        CHECK(!aliased && att && dq != nullptr && dq_n == dq_elems && bank.transient_scratch_slots() == 4);
+        bank.detach_external_transient_scratch();
+        CHECK(bank.transient_scratch_slots() == 0);
+    }
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        __half * dq = nullptr;
+        size_t dq_n = 0;
+        bool att = true;
+        const bool aliased = sp.borrow_dequant_and_scratch(false, 0, true, 1, slot_b,
+                                                           pad + scr4_b + (size_t(1) << 20), pad,
+                                                           dq, dq_n, &bank, att);
+        CHECK(!aliased && !att && dq == nullptr && bank.transient_scratch_slots() == 0);
+    }
+    // 2c) Tight free_v (fits max(dq, scr4) but not dq + scr4) aliases into one shared buffer.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        __half * dq = nullptr;
+        size_t dq_n = 0;
+        bool att = false;
+        const size_t tight_free = pad + std::max(dq_b, scr4_b) + 4096u;
+        CHECK(tight_free < pad + dq_b + scr4_b);
+        const bool aliased = sp.borrow_dequant_and_scratch(true, dq_elems, true, 4, slot_b,
+                                                           tight_free, pad, dq, dq_n, &bank, att);
+        CHECK(aliased && att && dq != nullptr && dq_n == dq_elems && bank.transient_scratch_slots() == 4);
+        bank.detach_external_transient_scratch();
+    }
+    // 2d) Insufficient free_v (<= pad) is a clean no-op.
+    {
+        nemochonk_detail::NemoChonkSuperWork sp;
+        __half * dq = nullptr;
+        size_t dq_n = 0;
+        bool att = true;
+        const bool aliased = sp.borrow_dequant_and_scratch(true, dq_elems, true, 4, slot_b,
+                                                           pad, pad, dq, dq_n, &bank, att);
+        CHECK(!aliased && !att && dq == nullptr && dq_n == 0 && bank.transient_scratch_slots() == 0);
+    }
+    std::fprintf(stderr, "nemochonk-cuda: MXFP4 large load_into & borrow_dequant_and_scratch OK\n");
+}
+
 }  // namespace
 
 int main() {
@@ -905,10 +1682,15 @@ int main() {
     test_layernorm_production_dim();
     test_gdp_128x64_production_shape();
     test_dsa_indexer_and_sparse_mqa();
+    test_dsa_flash_32x256_and_128x8();
     test_2mat_host_tier_cpu_exec_mxfp4();
     test_mtp_cat_norms_and_hc_raw_out();
     test_mtp_draft_prob_kernels();
+    test_super_window_kernels();
     test_mxfp4_subwarp_tail_rows();
+    test_mxfp4_expert_gemm();
+    test_lazy_vmm_kv_grow_rollback_and_shrink();
+    test_mxfp4_large_load_into_and_borrow_scratch();
 
     std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);
     return 0;

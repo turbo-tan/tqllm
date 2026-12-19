@@ -763,6 +763,40 @@ __attribute__((target("avx2"))) inline __m256i mxfp4_weights32(const uint8_t * c
     const auto lo = _mm_and_si128(q, mask), hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
     return _mm256_set_m128i(_mm_shuffle_epi8(lut, hi), _mm_shuffle_epi8(lut, lo));
 }
+__attribute__((target("avx2"))) inline __m128i hsum4_epi32(__m256i p0, __m256i p1, __m256i p2, __m256i p3) {
+    const __m256i h01 = _mm256_hadd_epi32(p0, p1);
+    const __m256i h23 = _mm256_hadd_epi32(p2, p3);
+    const __m256i h = _mm256_hadd_epi32(h01, h23);
+    return _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+}
+template <bool Split>
+__attribute__((target("avx2"), always_inline)) inline void mxfp4_eval4_row(
+        const uint8_t * row, const uint8_t * arow, int b,
+        __m256i xv0, __m256i xv1, __m256i xv2, __m256i xv3,
+        __m128 xd4, __m128i lut, __m128i m4, __m256i ones, float & sum) {
+    constexpr int kBlkBytes = Split ? 16 : 17;
+    constexpr int kCodeOff = Split ? 0 : 1;
+    const auto w0 = mxfp4_weights32(row + int64_t(b + 0) * kBlkBytes + kCodeOff, lut, m4);
+    const auto w1 = mxfp4_weights32(row + int64_t(b + 1) * kBlkBytes + kCodeOff, lut, m4);
+    const auto w2 = mxfp4_weights32(row + int64_t(b + 2) * kBlkBytes + kCodeOff, lut, m4);
+    const auto w3 = mxfp4_weights32(row + int64_t(b + 3) * kBlkBytes + kCodeOff, lut, m4);
+    const auto p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(xv0, w0)), ones);
+    const auto p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(xv1, w1)), ones);
+    const auto p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w2), _mm256_sign_epi8(xv2, w2)), ones);
+    const auto p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w3), _mm256_sign_epi8(xv3, w3)), ones);
+    const __m128i dots = hsum4_epi32(p0, p1, p2, p3);
+    const __m128 d4 = _mm_set_ps(
+        mxfp4_scales[Split ? arow[b + 3] : row[int64_t(b + 3) * 17]],
+        mxfp4_scales[Split ? arow[b + 2] : row[int64_t(b + 2) * 17]],
+        mxfp4_scales[Split ? arow[b + 1] : row[int64_t(b + 1) * 17]],
+        mxfp4_scales[Split ? arow[b + 0] : row[int64_t(b + 0) * 17]]);
+    alignas(16) float terms[4];
+    _mm_store_ps(terms, _mm_mul_ps(_mm_mul_ps(d4, xd4), _mm_cvtepi32_ps(dots)));
+    sum += terms[0];
+    sum += terms[1];
+    sum += terms[2];
+    sum += terms[3];
+}
 template <int N, bool Split>
 __attribute__((target("avx2"))) void mxfp4_rows_avx2(const uint8_t * W, const uint8_t * aux, int cols, const Xq * const * x, int r0, int r1, float * const * y) {
     const int blocks = cols / 32;
@@ -770,12 +804,80 @@ __attribute__((target("avx2"))) void mxfp4_rows_avx2(const uint8_t * W, const ui
     const int d_shift = x[0]->block == 32 ? 0 : 3;
     const __m128i lut = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kNvfp4Codes)), m4 = _mm_set1_epi8(0x0F);
     const __m256i ones = _mm256_set1_epi16(1);
-    for (int r = r0; r < r1; ++r) {
+    constexpr int kBlkBytes = Split ? 16 : 17;
+    constexpr int kCodeOff = Split ? 0 : 1;
+    int r = r0;
+    if constexpr (N == 1) {
+        const int8_t * xq = x[0]->q.data();
+        const float * xd = x[0]->d.data();
+        for (; r + 2 <= r1; r += 2) {
+            const uint8_t * row0 = W + int64_t(r) * rb;
+            const uint8_t * row1 = row0 + rb;
+            const uint8_t * arow0 = Split ? (aux + int64_t(r) * blocks) : nullptr;
+            const uint8_t * arow1 = Split ? (arow0 + blocks) : nullptr;
+            float sum0 = 0.f, sum1 = 0.f;
+            int b = 0;
+            for (; b + 4 <= blocks; b += 4) {
+                const auto xv0 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + (b + 0) * 32));
+                const auto xv1 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + (b + 1) * 32));
+                const auto xv2 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + (b + 2) * 32));
+                const auto xv3 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + (b + 3) * 32));
+                const __m128 xd4 = _mm_set_ps(xd[size_t((b + 3) >> d_shift)], xd[size_t((b + 2) >> d_shift)],
+                                              xd[size_t((b + 1) >> d_shift)], xd[size_t((b + 0) >> d_shift)]);
+                mxfp4_eval4_row<Split>(row0, arow0, b, xv0, xv1, xv2, xv3, xd4, lut, m4, ones, sum0);
+                mxfp4_eval4_row<Split>(row1, arow1, b, xv0, xv1, xv2, xv3, xd4, lut, m4, ones, sum1);
+            }
+            for (; b < blocks; ++b) {
+                const auto xv = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + b * 32));
+                const float xscale = xd[size_t(b >> d_shift)];
+                const auto w0 = mxfp4_weights32(row0 + int64_t(b) * kBlkBytes + kCodeOff, lut, m4);
+                const auto w1 = mxfp4_weights32(row1 + int64_t(b) * kBlkBytes + kCodeOff, lut, m4);
+                const auto p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w0), _mm256_sign_epi8(xv, w0)), ones);
+                const auto p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w1), _mm256_sign_epi8(xv, w1)), ones);
+                sum0 += (mxfp4_scales[Split ? arow0[b] : row0[int64_t(b) * 17]] * xscale) * float(hsum_epi32(p0));
+                sum1 += (mxfp4_scales[Split ? arow1[b] : row1[int64_t(b) * 17]] * xscale) * float(hsum_epi32(p1));
+            }
+            y[0][r - r0] = sum0;
+            y[0][r + 1 - r0] = sum1;
+        }
+    }
+    for (; r < r1; ++r) {
         const uint8_t * row = W + int64_t(r) * rb;
         const uint8_t * arow = Split ? (aux + int64_t(r) * blocks) : nullptr;
         float sum[N]{};
-        for (int b = 0; b < blocks; ++b) {
-            const uint8_t * codes = Split ? (row + int64_t(b) * 16) : (row + int64_t(b) * 17 + 1);
+        int b = 0;
+        for (; b + 4 <= blocks; b += 4) {
+            const auto w0 = mxfp4_weights32(row + int64_t(b + 0) * kBlkBytes + kCodeOff, lut, m4);
+            const auto w1 = mxfp4_weights32(row + int64_t(b + 1) * kBlkBytes + kCodeOff, lut, m4);
+            const auto w2 = mxfp4_weights32(row + int64_t(b + 2) * kBlkBytes + kCodeOff, lut, m4);
+            const auto w3 = mxfp4_weights32(row + int64_t(b + 3) * kBlkBytes + kCodeOff, lut, m4);
+            const auto a0 = _mm256_abs_epi8(w0), a1 = _mm256_abs_epi8(w1);
+            const auto a2 = _mm256_abs_epi8(w2), a3 = _mm256_abs_epi8(w3);
+            const __m128 d4 = _mm_set_ps(
+                mxfp4_scales[Split ? arow[b + 3] : row[int64_t(b + 3) * 17]],
+                mxfp4_scales[Split ? arow[b + 2] : row[int64_t(b + 2) * 17]],
+                mxfp4_scales[Split ? arow[b + 1] : row[int64_t(b + 1) * 17]],
+                mxfp4_scales[Split ? arow[b + 0] : row[int64_t(b + 0) * 17]]);
+            for (int j = 0; j < N; ++j) {
+                const int8_t * xq = x[j]->q.data() + b * 32;
+                const float * xd = x[j]->d.data();
+                const auto p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(a0, _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + 0)), w0)), ones);
+                const auto p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(a1, _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + 32)), w1)), ones);
+                const auto p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(a2, _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + 64)), w2)), ones);
+                const auto p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(a3, _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i *>(xq + 96)), w3)), ones);
+                const __m128i dots = hsum4_epi32(p0, p1, p2, p3);
+                const __m128 xd4 = _mm_set_ps(xd[size_t((b + 3) >> d_shift)], xd[size_t((b + 2) >> d_shift)],
+                                              xd[size_t((b + 1) >> d_shift)], xd[size_t((b + 0) >> d_shift)]);
+                alignas(16) float terms[4];
+                _mm_store_ps(terms, _mm_mul_ps(_mm_mul_ps(d4, xd4), _mm_cvtepi32_ps(dots)));
+                sum[j] += terms[0];
+                sum[j] += terms[1];
+                sum[j] += terms[2];
+                sum[j] += terms[3];
+            }
+        }
+        for (; b < blocks; ++b) {
+            const uint8_t * codes = row + int64_t(b) * kBlkBytes + kCodeOff;
             const auto w = mxfp4_weights32(codes, lut, m4);
             const auto abs_w = _mm256_abs_epi8(w);
             const float d = mxfp4_scales[Split ? arow[b] : row[int64_t(b) * 17]];
@@ -938,7 +1040,7 @@ void quantize_x_block_impl(const float * xb, int len, float & delta, int8_t * qu
 }
 }  // namespace
 
-void quantize_x_prepare(Xq & out, int cols, int block) {
+void quantize_x_prepare(Xq & out, int cols, int block, bool pack_mxfp4) {
     if (cols < 0 || (block != 32 && block != 256))
         throw std::invalid_argument("unsupported expert activation block");
     const int nb = (cols + block - 1) / block;
@@ -949,6 +1051,18 @@ void quantize_x_prepare(Xq & out, int cols, int block) {
     out.d.resize(size_t(nb));
     out.sum16.resize(size_t(nb) * size_t(sum_count));
     out.qk.clear();
+    if (pack_mxfp4 && block == 32 && cols > 0 && (cols & 63) == 0) {
+        const size_t half = size_t(cols >> 1);
+        out.mx_slo.resize(half);
+        out.mx_shi.resize(half);
+        out.mx_alo.resize(half);
+        out.mx_ahi.resize(half);
+    } else {
+        out.mx_slo.clear();
+        out.mx_shi.clear();
+        out.mx_alo.clear();
+        out.mx_ahi.clear();
+    }
 }
 
 void quantize_x_range(const float * x, int col0, int len, Xq & out) {
@@ -958,6 +1072,8 @@ void quantize_x_range(const float * x, int col0, int len, Xq & out) {
         throw std::invalid_argument("cpu_kquant: invalid quantize_x_range bounds");
     if (len == 0) return;
     if (!x) throw std::invalid_argument("cpu_kquant: null activation pointer");
+    if (!out.mx_slo.empty() && (out.block != 32 || (col0 & 63) != 0 || (len & 63) != 0))
+        throw std::invalid_argument("cpu_kquant: MXFP4 packed range requires 64-col alignment");
     const int block = out.block;
     const int sum_count = block / 16;
     const int k0 = col0 / block;
@@ -970,10 +1086,32 @@ void quantize_x_range(const float * x, int col0, int len, Xq & out) {
                               out.q.data() + size_t(col0 + off),
                               out.sum16.data() + size_t(k) * size_t(sum_count), sum_count);
     }
+    if (!out.mx_slo.empty()) {
+        const int8_t * q = out.q.data();
+        const int b0 = col0 >> 5;
+        const int b1 = (col0 + len) >> 5;
+        for (int b = b0; b < b1; b += 2) {
+            const int8_t * p0 = q + b * 32;
+            const int8_t * p1 = p0 + 32;
+            const int dst = b * 16;
+            for (int i = 0; i < 16; ++i) {
+                const int8_t v0l = p0[i], v0h = p0[16 + i];
+                const int8_t v1l = p1[i], v1h = p1[16 + i];
+                out.mx_slo[size_t(dst + i)] = v0l;
+                out.mx_slo[size_t(dst + 16 + i)] = v1l;
+                out.mx_shi[size_t(dst + i)] = v0h;
+                out.mx_shi[size_t(dst + 16 + i)] = v1h;
+                out.mx_alo[size_t(dst + i)] = uint8_t(v0l < 0 ? -int(v0l) : int(v0l));
+                out.mx_alo[size_t(dst + 16 + i)] = uint8_t(v1l < 0 ? -int(v1l) : int(v1l));
+                out.mx_ahi[size_t(dst + i)] = uint8_t(v0h < 0 ? -int(v0h) : int(v0h));
+                out.mx_ahi[size_t(dst + 16 + i)] = uint8_t(v1h < 0 ? -int(v1h) : int(v1h));
+            }
+        }
+    }
 }
 
-void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk) {
-    quantize_x_prepare(out, cols, block);
+void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk, bool pack_mxfp4) {
+    quantize_x_prepare(out, cols, block, pack_mxfp4);
     quantize_x_range(x, 0, cols, out);
     if (!fill_qk || block != 256) return;
     // K order (kpack.hpp): per 64 values, byte i of each 32-value group's nibbles holds element P(i) (low) and P(i) + 4
@@ -1089,9 +1227,10 @@ void kq_matmul(uint32_t type, const uint8_t * W, const uint8_t * aux, int cols, 
         if (type == kMxfp4Split && !aux) throw std::invalid_argument("MXFP4 split weights require aux scales");
         auto dispatch = [&](auto split_tag) {
             constexpr bool S = decltype(split_tag)::value;
-            if (m == 5) { mxfp4_rows_avx2<5, S>(W, aux, cols, x, r0, r1, y); return; }
             int j = 0;
-            for (; j + 4 <= m; j += 4) mxfp4_rows_avx2<4, S>(W, aux, cols, x + j, r0, r1, y + j);
+            for (; j + 6 <= m; j += 6) mxfp4_rows_avx2<6, S>(W, aux, cols, x + j, r0, r1, y + j);
+            if (m - j == 5) { mxfp4_rows_avx2<5, S>(W, aux, cols, x + j, r0, r1, y + j); return; }
+            if (m - j == 4) { mxfp4_rows_avx2<4, S>(W, aux, cols, x + j, r0, r1, y + j); return; }
             if (m - j == 3) { mxfp4_rows_avx2<3, S>(W, aux, cols, x + j, r0, r1, y + j); return; }
             if (m - j == 2) { mxfp4_rows_avx2<2, S>(W, aux, cols, x + j, r0, r1, y + j); return; }
             if (j < m) mxfp4_rows_avx2<1, S>(W, aux, cols, x + j, r0, r1, y + j);

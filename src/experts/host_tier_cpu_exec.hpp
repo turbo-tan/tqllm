@@ -39,6 +39,7 @@ struct HostTierCpuLayerDesc {
     float swiglu_limit = 0.0f;
     HostTierMoeAct activation = HostTierMoeAct::SwiGLU;
     float relu_clamp = 0.0f;
+    bool down_col_major = false;  // ClampedReluSqr + split MXFP4 down stored column-major for sparse CPU execution
 };
 
 struct HostTierCpuAssignment {
@@ -92,6 +93,16 @@ public:
     void run(const HostTierCpuLayerDesc & desc, const float * x_f32, int n_tokens,
              const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16);
 
+    // Optional per-stage profiling counters (enabled only under TQLLM_DEBUG=profile; nullptr = zero overhead).
+    struct StageProf {
+        double s1_up_ms = 0.0;
+        double s2_act_ms = 0.0;
+        double s3_dn_ms = 0.0;
+        uint64_t sp_act_cols = 0;
+        uint64_t sp_tot_cols = 0;
+    };
+    void set_stage_prof(StageProf * p) noexcept { stage_prof_ = p; }
+
     // Measure actual per-expert cold-RAM execution latency on this CPU and thread count for `desc` (~8-12 ms once per
     // weight class at startup) so CPU/GPU makespan partitioners adapt dynamically across CPUs, RAM speeds, and formats.
     HostTierCpuTiming calibrate(const HostTierCpuLayerDesc & desc);
@@ -120,7 +131,7 @@ public:
     // the distinct tokens referenced by `asgs` in parallel across the worker pool. Caller must keep
     // `x_f16`, weight blocks, and `out_bf16` alive and call wait_async() before run(), start_async_f16(), or park().
     void start_async_f16(const HostTierCpuLayerDesc & desc, const uint16_t * x_f16, int n_tokens,
-                         std::vector<HostTierCpuAssignment> asgs, uint16_t * out_bf16);
+                         std::vector<HostTierCpuAssignment> asgs, uint16_t * out_bf16, int max_threads = 0);
     // Wait for an active start_async_f16() call to finish; returns elapsed wall ms and rethrows any error.
     double wait_async();
     bool async_active() const noexcept { return async_active_; }
@@ -139,22 +150,31 @@ private:
     std::vector<cpu::X3PackedInput> x3_pg_, x3_pu_, x3_pd_;
     std::vector<float> x3_acc_gu_, x3_xsum_gu_, x3_down_pack_, x3_xsum_dn_, x3_acc_dn_;
     std::vector<cpu::Xq> kq_x_, kq_a_;
+    std::vector<cpu::SparseMxfp4Act> sparse_dn_;
     std::vector<float> gu_;   // [n_asg][2 * F]
     std::vector<float> act_;  // [n_asg][F]
 
-    // Persistent spin-then-sleep stage barrier (calling thread = worker 0, workers_ = 1..threads_-1).
-    std::mutex mu_;
-    std::condition_variable cv_work_;
+    // Per-worker spin-then-sleep wakeup slot so capped runs (`active_threads_cap_ < threads_`) never wake
+    // excluded tail workers or spin-contend with background ReadPool threads on those physical cores.
+    struct alignas(64) WorkerSync {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<uint64_t> gen{0};
+        std::atomic<bool> sleeping{false};
+        std::atomic<bool> park{false};
+    };
     std::atomic<bool> stop_{false};
     std::atomic<bool> park_requested_{false};
-    alignas(64) std::atomic<int> sleeping_workers_{0};
-    alignas(64) std::atomic<uint64_t> stage_gen_{0};
+    uint64_t dispatch_seq_ = 0;
     alignas(64) std::atomic<int> next_item_{0};
     alignas(64) std::atomic<int> workers_done_{0};
     int stage_items_ = 0;
+    int active_threads_cap_ = 0;
+    StageProf * stage_prof_ = nullptr;
     const std::function<void(int)> * stage_fn_ = nullptr;
     std::mutex err_mu_;
     std::exception_ptr stage_err_;
+    std::vector<std::unique_ptr<WorkerSync>> wsync_;
     // Declared last so synchronization primitives outlive worker threads even if construction throws.
     std::vector<std::thread> workers_;
 
@@ -165,6 +185,7 @@ private:
         int n_tokens = 0;
         std::vector<HostTierCpuAssignment> asgs;
         uint16_t * out_bf16 = nullptr;
+        int max_threads = 0;
     };
     std::vector<float> async_x_f32_;
     std::mutex async_mu_;
@@ -230,7 +251,7 @@ inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
     int best_k = 0;
     double cur_gpu = base_gpu + 0.05 - std::max(0.0, gpu_overlap_credit_ms);
     double cur_cpu = cpu_rem;
-    const double ddr_floor = eff_ddr > 0.0 ? (double(n) * bytes_mb / eff_ddr + 0.04) : 0.0;
+    const double ddr_floor = eff_ddr > 0.0 ? ((double(n) * bytes_mb) / eff_ddr + 0.04) : 0.0;
     const int lim = std::min(n, max_gpu_experts);
     for (int k = 1; k <= lim; ++k) {
         const int nt = tok_counts[size_t(order[size_t(k - 1)])];
@@ -245,6 +266,25 @@ inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
     out.gpu_idx.assign(order.begin(), order.begin() + best_k);
     out.cpu_idx.assign(order.begin() + best_k, order.end());
     return out;
+}
+
+// Time-budgeted async VRAM promotion byte cap:
+// - Single-GPU (!multi_gpu): returns 1 (promote_async_batch admits at most 1 valid item per step).
+// - Multi-GPU (multi_gpu): keeps total DMA (up to ~2x slot bytes for D2H demote + H2D promote)
+//   within 35% of the measured peer relay wait window, clamped to [1, 3] * max_slot_bytes.
+inline size_t host_tier_peer_async_promote_budget(bool multi_gpu, double relay_wait_us,
+                                                  double pcie_h2d_gbps, double drip_bw_bpus,
+                                                  size_t max_slot_bytes) {
+    if (!multi_gpu || !max_slot_bytes) return 1;
+    constexpr size_t kMaxPeerPromotes = 3;
+    const size_t ceiling = kMaxPeerPromotes * max_slot_bytes;
+    if (!std::isfinite(relay_wait_us) || relay_wait_us <= 0.0) return ceiling;
+    const double bw_bpus = (std::isfinite(pcie_h2d_gbps) && pcie_h2d_gbps > 0.0)
+                               ? (pcie_h2d_gbps * 1000.0)
+                               : ((std::isfinite(drip_bw_bpus) && drip_bw_bpus > 0.0) ? drip_bw_bpus : 12000.0);
+    const double raw_b = 0.35 * relay_wait_us * bw_bpus * 0.5;
+    if (!std::isfinite(raw_b) || raw_b >= double(ceiling)) return ceiling;
+    return std::max(max_slot_bytes, size_t(std::max(0.0, raw_b)));
 }
 
 // Select lightest RAM-resident cold experts to offload to the concurrent CPU lane during prefill

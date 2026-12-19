@@ -1,0 +1,485 @@
+#pragma once
+// Internal RAII staging & guard helpers for NemoChonk layer-outer super-window prefill.
+#include "nemochonk_cuda_impl.hpp"
+
+#include "device_free.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <exception>
+#include <memory>
+#include <new>
+#include <utility>
+#include <vector>
+
+namespace tqllm {
+namespace nemochonk_detail {
+
+struct SuperExtPinGuard {
+    MixedExpertCache * cache = nullptr;
+    int layer = -1;
+    std::vector<int> ext_blocks;
+    ~SuperExtPinGuard() {
+        if (cache && !ext_blocks.empty()) {
+            try { cache->unpin_host_tier_ext(layer, ext_blocks); } catch (...) {}
+        }
+    }
+    void unpin_now() {
+        if (cache && !ext_blocks.empty()) {
+            cache->unpin_host_tier_ext(layer, ext_blocks);
+            ext_blocks.clear();
+        }
+    }
+};
+
+struct SuperReadIntoGuard {
+    MixedExpertCache * cache = nullptr;
+    HostExpertTier::ReadIntoJob job;
+    ~SuperReadIntoGuard() noexcept {
+        if (cache && job.active) cache->abort_host_tier_read_into(job);
+    }
+};
+
+struct NemoChonkSuperWork {
+    struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
+    using EventPtr = std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>;
+
+    int batch_cap = 0;
+    size_t max_group_ints = 0;
+
+    float * h_host = nullptr;  // pinned or pageable [W, hc_mult, hidden]
+    bool h_host_reg = false;   // true iff h_host is temporarily cudaHostRegister'd for this super-window
+    cudaStream_t owner_stream = nullptr;
+    std::array<float *, 2> h_in_stage{nullptr, nullptr};
+    std::array<float *, 2> h_out_stage{nullptr, nullptr};
+    std::array<cudaEvent_t, 2> h_in_ev{nullptr, nullptr};
+    std::array<cudaEvent_t, 2> h_out_ev{nullptr, nullptr};
+    std::array<bool, 2> h_in_pending{false, false};
+    std::array<bool, 2> h_out_pending{false, false};
+    std::array<int, 2> h_out_woff{0, 0};
+    std::array<int, 2> h_out_nw{0, 0};
+    bool h_stage_ready = false;
+    NemoChonkHostAlloc pinned_ids_mem;     // pinned [W, K]
+    int * pinned_ids = nullptr;
+    std::array<NemoChonkHostAlloc, 2> h_meta_mem;
+    std::array<int *, 2> h_meta{nullptr, nullptr};
+
+    NemoChonkAlloc whole_lat_h_mem;        // device [W, L] FP16
+    NemoChonkAlloc whole_lat_acc_mem;      // device [W, L] FP32
+    NemoChonkAlloc whole_weights_mem;      // device [W, K] FP32
+    NemoChonkAlloc d_batch_xh_mem;         // device [batch_cap, L] FP16
+    NemoChonkAlloc d_eye3_mem;             // device [9] FP32 identity 3x3
+    std::array<NemoChonkAlloc, 2> d_counts_mem, d_groups_mem, d_gather_tok_mem, d_scatter_asg_mem;
+
+    __half * whole_lat_h = nullptr;
+    float * whole_lat_acc = nullptr;
+    float * whole_weights = nullptr;
+    __half * d_batch_xh = nullptr;
+    float * d_eye3 = nullptr;
+    std::array<int *, 2> d_counts{nullptr, nullptr};
+    std::array<int *, 2> d_groups{nullptr, nullptr};
+    std::array<int *, 2> d_gather_tok{nullptr, nullptr};
+    std::array<int *, 2> d_scatter_asg{nullptr, nullptr};
+
+    std::array<EventPtr, 2> meta_ev;
+    std::array<bool, 2> meta_pending{false, false};
+    EventPtr embed_ev;
+    std::vector<EventPtr> sub_done_ev;
+
+    // Double-buffered pinned host staging ring (borrowed from NemoChonkCuda::sw_cache) for 3-stage
+    // async NVMe -> PCIe -> GPU super-window waves (up to max(scr_half, 24) experts per NVMe wave).
+    std::array<char *, 2> nvme_stage{nullptr, nullptr};
+    std::array<cudaEvent_t, 2> nvme_h2d_ev{nullptr, nullptr};
+    std::array<bool, 2> nvme_h2d_pending{false, false};
+    size_t nvme_slot_stride = 0;
+    int nvme_wave_cap = 0;
+    bool nvme_stage_ready = false;
+
+    // Concurrent CPU-lane prefill staging (borrowed from pinned_cpu_x / NemoChonkCuda::sw_cache).
+    __half * h_lat_h = nullptr;
+    uint16_t * h_cpu_out = nullptr;
+    int * h_cpu_asg = nullptr;
+    cudaEvent_t cpu_out_ev = nullptr;
+    bool cpu_out_pending = false;
+    size_t sw_cpu_cap = 0;
+
+    // Optional temporary VRAM streams buffer when W > chunk fits safely in free VRAM (eliminates all PCIe
+    // and host-RAM stream D2H/H2D bounce on medium incremental prefills).
+    NemoChonkAlloc vram_streams_mem;
+    float * vram_streams = nullptr;
+
+    // Optional single-chunk alternate device streams buffer (34.6 MiB on Flash) when `!in_vram_streams`,
+    // enabling async `miss_stream` H2D/D2H ping-pong completely overlapped with Pass-A GPU compute.
+    NemoChonkAlloc streams_alt_mem;
+    float * streams_alt = nullptr;
+    std::array<EventPtr, 2> dev_h2d_ev, dev_comp_ev, dev_d2h_ev;
+    std::array<bool, 2> dev_h2d_pending{false, false};
+    std::array<bool, 2> dev_d2h_pending{false, false};
+    EventPtr pass_a_done_ev;
+
+    // Optional transient FP16 dequant + borrowed Pass-B transient-scratch buffers (separate whenever VRAM
+    // allows so Pass-A dequant and Pass-B scratch never serialize `copy_s`; freed at end of prefill).
+    NemoChonkAlloc temp_dequant_mem;
+    NemoChonkAlloc temp_ext_scr_mem;
+
+    ~NemoChonkSuperWork() noexcept {
+        if (cpu_out_pending && cpu_out_ev) (void)cudaEventSynchronize(cpu_out_ev);
+        for (int b = 0; b < 2; ++b) {
+            if (nvme_h2d_pending[size_t(b)] && nvme_h2d_ev[size_t(b)])
+                (void)cudaEventSynchronize(nvme_h2d_ev[size_t(b)]);
+            if (h_in_pending[size_t(b)] && h_in_ev[size_t(b)])
+                (void)cudaEventSynchronize(h_in_ev[size_t(b)]);
+            if (h_out_pending[size_t(b)] && h_out_ev[size_t(b)])
+                (void)cudaEventSynchronize(h_out_ev[size_t(b)]);
+            if (dev_h2d_pending[size_t(b)] && dev_h2d_ev[size_t(b)])
+                (void)cudaEventSynchronize(dev_h2d_ev[size_t(b)].get());
+            if (dev_d2h_pending[size_t(b)] && dev_d2h_ev[size_t(b)])
+                (void)cudaEventSynchronize(dev_d2h_ev[size_t(b)].get());
+            if (meta_pending[size_t(b)] && meta_ev[size_t(b)])
+                (void)cudaEventSynchronize(meta_ev[size_t(b)].get());
+        }
+        if (owner_stream && (h_host_reg || std::uncaught_exceptions() > 0)) {
+            (void)cudaStreamSynchronize(owner_stream);
+        }
+        if (h_host_reg && h_host) {
+            (void)cudaHostUnregister(h_host);
+            h_host_reg = false;
+        }
+    }
+
+    static EventPtr make_opt_event(unsigned flags) noexcept {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, flags) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return {};
+        }
+        return EventPtr(ev);
+    }
+
+    void allocate(int tokens, int chunk, int H, int S, int L, int E, int K, cudaStream_t stream,
+                  NemoChonkCuda::SuperStageCache & cache,
+                  int scr_half, size_t max_expert_slot_bytes,
+                  bool in_vram_streams, bool want_cpu_stage, __half * shared_pinned_cpu_x,
+                  int n_subs, bool allow_streams_alt = false) {
+        const int W = tokens;
+        owner_stream = stream;
+        const int eff_chunk = std::min(chunk, W);
+        batch_cap = eff_chunk * K;
+        max_group_ints = size_t(E) * size_t(eff_chunk);
+
+        auto dev_alloc = [](NemoChonkAlloc & owner, size_t bytes, const char * what) -> void * {
+            void * p = nullptr;
+            nemochonk_check(cudaMalloc(&p, bytes), what);
+            owner.reset(p);
+            return p;
+        };
+        auto host_alloc = [](NemoChonkHostAlloc & owner, size_t bytes, const char * what) -> void * {
+            void * p = nullptr;
+            nemochonk_check(cudaMallocHost(&p, bytes), what);
+            owner.reset(p);
+            return p;
+        };
+        auto opt_pinned = [](NemoChonkHostAlloc & owner, size_t bytes) noexcept -> void * {
+            if (bytes == 0) return nullptr;
+            void * p = nullptr;
+            if (cudaMallocHost(&p, bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return nullptr;
+            }
+            owner.reset(p);
+            return p;
+        };
+
+        if (!in_vram_streams) {
+            const size_t h_bytes = (size_t(W) * size_t(S) * size_t(H) * sizeof(float) + 4095u) & ~size_t(4095u);
+            if (cache.h_host_bytes < h_bytes || !cache.h_host) {
+                float * p = nullptr;
+#if defined(__linux__)
+                void * mp = nullptr;
+                if (posix_memalign(&mp, 4096u, h_bytes) == 0 && mp) p = static_cast<float *>(mp);
+#else
+                p = static_cast<float *>(std::malloc(h_bytes));
+#endif
+                if (!p) throw std::bad_alloc();
+                if (cache.h_host) std::free(cache.h_host);
+                cache.h_host = p;
+                cache.h_host_bytes = h_bytes;
+            }
+            h_host = cache.h_host;
+#if defined(__linux__)
+            // Temporarily page-lock only the active h_bytes prefix for this super-window (~50 ms reg / ~7 ms unreg),
+            // eliminating Pass-A CPU memcpy bounce without consuming permanent HostTier RAM.
+            if ((reinterpret_cast<uintptr_t>(h_host) & 4095u) == 0 &&
+                cudaHostRegister(h_host, h_bytes, cudaHostRegisterPortable) == cudaSuccess) {
+                h_host_reg = true;
+            } else {
+                (void)cudaGetLastError();
+            }
+#endif
+            const size_t stage_bytes = size_t(chunk) * size_t(S) * size_t(H) * sizeof(float);
+            // Only allocate double-buffered pinned H2D/D2H staging ring when h_host is pageable and unregistered.
+            if (!h_host_reg) {
+                if (cache.h_stage_bytes < stage_bytes || !cache.h_in[0] || !cache.h_out[0]) {
+                    std::array<NemoChonkHostAlloc, 2> tmp_in, tmp_out;
+                    std::array<EventPtr, 2> tmp_iev, tmp_oev;
+                    bool ok = true;
+                    for (int b = 0; b < 2 && ok; ++b) {
+                        if (!opt_pinned(tmp_in[size_t(b)], stage_bytes) ||
+                            !opt_pinned(tmp_out[size_t(b)], stage_bytes)) { ok = false; break; }
+                        tmp_iev[size_t(b)] = make_opt_event(cudaEventBlockingSync | cudaEventDisableTiming);
+                        tmp_oev[size_t(b)] = make_opt_event(cudaEventBlockingSync | cudaEventDisableTiming);
+                        if (!tmp_iev[size_t(b)] || !tmp_oev[size_t(b)]) { ok = false; break; }
+                    }
+                    if (ok) {
+                        for (int b = 0; b < 2; ++b) {
+                            cache.h_in_mem[size_t(b)] = std::move(tmp_in[size_t(b)]);
+                            cache.h_out_mem[size_t(b)] = std::move(tmp_out[size_t(b)]);
+                            cache.h_in[size_t(b)] = static_cast<float *>(cache.h_in_mem[size_t(b)].get());
+                            cache.h_out[size_t(b)] = static_cast<float *>(cache.h_out_mem[size_t(b)].get());
+                            cache.h_in_ev[size_t(b)].reset(tmp_iev[size_t(b)].release());
+                            cache.h_out_ev[size_t(b)].reset(tmp_oev[size_t(b)].release());
+                        }
+                        cache.h_stage_bytes = stage_bytes;
+                    }
+                }
+                if (cache.h_stage_bytes >= stage_bytes && cache.h_in[0] && cache.h_out[0]) {
+                    for (int b = 0; b < 2; ++b) {
+                        h_in_stage[size_t(b)] = cache.h_in[size_t(b)];
+                        h_out_stage[size_t(b)] = cache.h_out[size_t(b)];
+                        h_in_ev[size_t(b)] = cache.h_in_ev[size_t(b)].get();
+                        h_out_ev[size_t(b)] = cache.h_out_ev[size_t(b)].get();
+                    }
+                    h_stage_ready = true;
+                }
+            }
+            if ((h_host_reg || h_stage_ready) && allow_streams_alt && n_subs >= 2) {
+                void * p_alt = nullptr;
+                if (cudaMalloc(&p_alt, stage_bytes) == cudaSuccess && p_alt) {
+                    NemoChonkAlloc tmp_alt(p_alt);
+                    std::array<EventPtr, 2> e_h2d, e_comp, e_d2h;
+                    bool ev_ok = true;
+                    for (int b = 0; b < 2 && ev_ok; ++b) {
+                        e_h2d[size_t(b)] = make_opt_event(cudaEventDisableTiming);
+                        e_comp[size_t(b)] = make_opt_event(cudaEventDisableTiming);
+                        e_d2h[size_t(b)] = make_opt_event(cudaEventDisableTiming);
+                        if (!e_h2d[size_t(b)] || !e_comp[size_t(b)] || !e_d2h[size_t(b)]) ev_ok = false;
+                    }
+                    if (ev_ok) {
+                        streams_alt_mem = std::move(tmp_alt);
+                        streams_alt = static_cast<float *>(streams_alt_mem.get());
+                        dev_h2d_ev = std::move(e_h2d);
+                        dev_comp_ev = std::move(e_comp);
+                        dev_d2h_ev = std::move(e_d2h);
+                    }
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
+
+        pinned_ids = static_cast<int *>(host_alloc(pinned_ids_mem, size_t(W) * size_t(K) * sizeof(int),
+                                                   "allocating super-window pinned routed IDs"));
+
+        whole_lat_h = static_cast<__half *>(dev_alloc(whole_lat_h_mem, size_t(W) * size_t(L) * sizeof(__half),
+                                                      "allocating super-window latent inputs"));
+        whole_lat_acc = static_cast<float *>(dev_alloc(whole_lat_acc_mem, size_t(W) * size_t(L) * sizeof(float),
+                                                       "allocating super-window latent accumulator"));
+        whole_weights = static_cast<float *>(dev_alloc(whole_weights_mem, size_t(W) * size_t(K) * sizeof(float),
+                                                       "allocating super-window router weights"));
+        d_batch_xh = static_cast<__half *>(dev_alloc(d_batch_xh_mem, size_t(batch_cap) * size_t(L) * sizeof(__half),
+                                                     "allocating super-window gathered latent batch"));
+        d_eye3 = static_cast<float *>(dev_alloc(d_eye3_mem, 9u * sizeof(float),
+                                                "allocating super-window identity mix"));
+        static constexpr float kEye3[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+        nemochonk_check(cudaMemcpyAsync(d_eye3, kEye3, sizeof(kEye3), cudaMemcpyHostToDevice, stream),
+                        "uploading super-window identity mix");
+
+        const size_t meta_ints = size_t(E) + max_group_ints + 2u * size_t(batch_cap);
+        for (int b = 0; b < 2; ++b) {
+            h_meta[size_t(b)] = static_cast<int *>(host_alloc(h_meta_mem[size_t(b)], meta_ints * sizeof(int),
+                                                              "allocating super-window pinned metadata"));
+            d_counts[size_t(b)] = static_cast<int *>(dev_alloc(d_counts_mem[size_t(b)], size_t(E) * sizeof(int),
+                                                               "allocating super-window counts"));
+            d_groups[size_t(b)] = static_cast<int *>(dev_alloc(d_groups_mem[size_t(b)], max_group_ints * sizeof(int),
+                                                               "allocating super-window groups"));
+            d_gather_tok[size_t(b)] = static_cast<int *>(dev_alloc(d_gather_tok_mem[size_t(b)],
+                                                                   size_t(batch_cap) * sizeof(int),
+                                                                   "allocating super-window gather map"));
+            d_scatter_asg[size_t(b)] = static_cast<int *>(dev_alloc(d_scatter_asg_mem[size_t(b)],
+                                                                    size_t(batch_cap) * sizeof(int),
+                                                                    "allocating super-window scatter map"));
+            cudaEvent_t ev = nullptr;
+            nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventBlockingSync | cudaEventDisableTiming),
+                            "creating super-window metadata event");
+            meta_ev[size_t(b)].reset(ev);
+        }
+        cudaEvent_t eev = nullptr;
+        nemochonk_check(cudaEventCreateWithFlags(&eev, cudaEventBlockingSync | cudaEventDisableTiming),
+                        "creating super-window embed event");
+        embed_ev.reset(eev);
+        cudaEvent_t pev = nullptr;
+        nemochonk_check(cudaEventCreateWithFlags(&pev, cudaEventDisableTiming),
+                        "creating super-window pass-a done event");
+        pass_a_done_ev.reset(pev);
+        sub_done_ev.clear();
+        sub_done_ev.reserve(size_t(std::max(0, n_subs)));
+        for (int si = 0; si < n_subs; ++si) {
+            cudaEvent_t rsev = nullptr;
+            nemochonk_check(cudaEventCreateWithFlags(&rsev, cudaEventDisableTiming),
+                            "creating super-window sub-chunk route event");
+            sub_done_ev.emplace_back(rsev);
+        }
+
+        if (scr_half > 0 && max_expert_slot_bytes > 0) {
+            const size_t stride = (max_expert_slot_bytes + 4095u) & ~size_t(4095u);
+            const int target_wave = std::max(scr_half, 24);
+            if (cache.nvme_cap < target_wave || cache.nvme_stride < stride || !cache.nvme[0] || !cache.nvme[1]) {
+                const std::array<int, 3> cands{target_wave, std::max(scr_half, target_wave / 2), scr_half};
+                int prev_cap = -1;
+                for (int cap : cands) {
+                    if (cap == prev_cap) continue;
+                    prev_cap = cap;
+                    if (cache.nvme[0] && cache.nvme[1] && cache.nvme_stride >= stride && cap <= cache.nvme_cap) break;
+                    const size_t buf_b = size_t(cap) * stride;
+                    std::array<NemoChonkHostAlloc, 2> tmp_mem;
+                    std::array<EventPtr, 2> tmp_ev;
+                    bool ok = true;
+                    for (int b = 0; b < 2 && ok; ++b) {
+                        if (!opt_pinned(tmp_mem[size_t(b)], buf_b)) { ok = false; break; }
+                        tmp_ev[size_t(b)] = make_opt_event(cudaEventBlockingSync | cudaEventDisableTiming);
+                        if (!tmp_ev[size_t(b)]) { ok = false; break; }
+                    }
+                    if (ok) {
+                        for (int b = 0; b < 2; ++b) {
+                            cache.nvme_mem[size_t(b)] = std::move(tmp_mem[size_t(b)]);
+                            cache.nvme[size_t(b)] = static_cast<char *>(cache.nvme_mem[size_t(b)].get());
+                            cache.nvme_ev[size_t(b)].reset(tmp_ev[size_t(b)].release());
+                        }
+                        cache.nvme_stride = stride;
+                        cache.nvme_cap = cap;
+                        break;
+                    }
+                }
+            }
+            if (cache.nvme[0] && cache.nvme[1] && cache.nvme_stride >= stride && cache.nvme_cap >= scr_half) {
+                for (int b = 0; b < 2; ++b) {
+                    nvme_stage[size_t(b)] = cache.nvme[size_t(b)];
+                    nvme_h2d_ev[size_t(b)] = cache.nvme_ev[size_t(b)].get();
+                }
+                nvme_slot_stride = cache.nvme_stride;
+                nvme_wave_cap = cache.nvme_cap;
+                nvme_stage_ready = true;
+            }
+        }
+
+        if (want_cpu_stage && batch_cap > 0) {
+            const size_t cap_asg = std::min<size_t>(size_t(batch_cap), 4096u);
+            const size_t need_out = cap_asg * size_t(L) * sizeof(uint16_t);
+            const size_t need_asg = cap_asg * sizeof(int);
+            const bool reuse_lat = (W <= chunk && shared_pinned_cpu_x != nullptr);
+            const size_t need_lat = reuse_lat ? 0u : size_t(W) * size_t(L) * sizeof(__half);
+            auto ensure_host_buf = [&](NemoChonkHostAlloc & owner, auto *& ptr, size_t & cur_b, size_t need_b) -> bool {
+                if (cur_b >= need_b) return true;
+                NemoChonkHostAlloc tmp;
+                void * p = opt_pinned(tmp, need_b);
+                if (!p) return false;
+                owner = std::move(tmp);
+                ptr = static_cast<std::remove_reference_t<decltype(ptr)>>(p);
+                cur_b = need_b;
+                return true;
+            };
+            bool ok = (reuse_lat || ensure_host_buf(cache.cpu_lat_mem, cache.cpu_lat, cache.cpu_lat_bytes, need_lat)) &&
+                      ensure_host_buf(cache.cpu_out_mem, cache.cpu_out, cache.cpu_out_bytes, need_out) &&
+                      ensure_host_buf(cache.cpu_asg_mem, cache.cpu_asg, cache.cpu_asg_bytes, need_asg);
+            if (ok && !cache.cpu_out_ev) {
+                EventPtr ev = make_opt_event(cudaEventBlockingSync | cudaEventDisableTiming);
+                if (ev) cache.cpu_out_ev.reset(ev.release());
+                else ok = false;
+            }
+            if (ok && cache.cpu_out && cache.cpu_asg && cache.cpu_out_ev) {
+                h_lat_h = reuse_lat ? shared_pinned_cpu_x : cache.cpu_lat;
+                h_cpu_out = cache.cpu_out;
+                h_cpu_asg = cache.cpu_asg;
+                cpu_out_ev = cache.cpu_out_ev.get();
+                sw_cpu_cap = cap_asg;
+            }
+        }
+    }
+
+    // Borrow transient Pass-A FP16 dequant_half and/or Pass-B external transient scratch (separate buffers
+    // whenever free VRAM fits both so copy_s never serializes behind Pass A; aliased fallback on tight VRAM).
+    bool borrow_dequant_and_scratch(bool want_dq, size_t dq_elems, bool want_ext_scr, int sw_slots,
+                                    size_t max_slot_b, size_t free_v, size_t need_pad,
+                                    __half *& dequant_half, size_t & dequant_half_elems,
+                                    MixedExpertCache * bank, bool & attached_scratch) {
+        attached_scratch = false;
+        sw_slots &= ~1;
+        if (!bank || sw_slots < 2 || max_slot_b == 0) want_ext_scr = false;
+        if (dq_elems == 0) want_dq = false;
+        if (!want_dq && !want_ext_scr) return false;
+        const size_t dq_b = want_dq ? (dq_elems * sizeof(__half)) : 0u;
+        auto scr_bytes_for = [&](int slots) -> size_t {
+            return max_slot_b * size_t(slots) + 6u * (size_t(65536) + 256u);
+        };
+        int ext_slots = want_ext_scr ? sw_slots : 0;
+        const size_t full_scr_b = want_ext_scr ? scr_bytes_for(ext_slots) : 0u;
+        if (want_dq && want_ext_scr && free_v > need_pad + dq_b + full_scr_b) {
+            void *p_dq = nullptr, *p_scr = nullptr;
+            if (cudaMalloc(&p_dq, dq_b) == cudaSuccess && p_dq &&
+                cudaMalloc(&p_scr, full_scr_b) == cudaSuccess && p_scr) {
+                temp_dequant_mem.reset(p_dq);
+                temp_ext_scr_mem.reset(p_scr);
+                bank->attach_external_transient_scratch(p_scr, full_scr_b, ext_slots);
+                attached_scratch = bank->transient_scratch_slots() >= 2;
+                dequant_half = static_cast<__half *>(p_dq);
+                dequant_half_elems = dq_elems;
+                return false;  // separate buffers -> no Pass-A/Pass-B aliasing
+            }
+            (void)cudaGetLastError();
+            if (p_dq) (void)cudaFree(p_dq);
+            if (p_scr) (void)cudaFree(p_scr);
+        }
+        size_t alloc_b = 0;
+        bool enable_dq = false;
+        if (want_dq && want_ext_scr && free_v > need_pad + std::max(dq_b, full_scr_b)) {
+            alloc_b = std::max(dq_b, full_scr_b);
+            enable_dq = true;
+        } else if (want_dq && !want_ext_scr && free_v > need_pad + dq_b) {
+            alloc_b = dq_b;
+            enable_dq = true;
+        }
+        if (alloc_b == 0 && want_ext_scr) {
+            for (int sl = sw_slots; sl >= 2; sl -= 2) {
+                const size_t sb = scr_bytes_for(sl);
+                if (free_v > need_pad + sb) {
+                    alloc_b = sb;
+                    ext_slots = sl;
+                    enable_dq = want_dq && (sb >= dq_b);
+                    break;
+                }
+            }
+        }
+        if (alloc_b > 0) {
+            void * p_dq = nullptr;
+            if (cudaMalloc(&p_dq, alloc_b) == cudaSuccess && p_dq) {
+                temp_dequant_mem.reset(p_dq);
+                if (enable_dq) {
+                    dequant_half = static_cast<__half *>(p_dq);
+                    dequant_half_elems = dq_elems;
+                }
+                if (want_ext_scr && ext_slots >= 2) {
+                    bank->attach_external_transient_scratch(p_dq, alloc_b, ext_slots);
+                    attached_scratch = bank->transient_scratch_slots() >= 2;
+                    return attached_scratch && enable_dq;  // aliased iff both dequant_half and scratch use p_dq
+                }
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+        return false;
+    }
+};
+
+}  // namespace nemochonk_detail
+}  // namespace tqllm

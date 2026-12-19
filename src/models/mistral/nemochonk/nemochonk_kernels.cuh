@@ -51,8 +51,19 @@ void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
 void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bfloat16 * dst,
                        int count, int width, cudaStream_t s);
 
+// Gather [count, width] FP16 rows: dst[r, :] = src[src_idx[r], :].
+void gather_rows_h(const __half * src, const int * src_idx, __half * dst,
+                   int count, int width, cudaStream_t s);
+
+// Weighted atomic scatter-add of [count, width] BF16 expert outputs into FP32 [tokens, width] accumulator:
+//   a = asg_idx[r]; tok = a / top_k; dst[tok, d] += weights[a] * float(src[r, d]).
+void weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_idx, const float * weights,
+                                   float * dst, int count, int width, int top_k, cudaStream_t s);
+
 // Unpack row-fused projection outputs [n, sum(w_i)] into separate contiguous buffers [n, w_i] (for n > 1).
 void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s);
+void split_4_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
+                 float * d3, int w3, int n, cudaStream_t s);
 void split_5_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
                  float * d3, int w3, float * d4, int w4, int n, cudaStream_t s);
 void split_6_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,

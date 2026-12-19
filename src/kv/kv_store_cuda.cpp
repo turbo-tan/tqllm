@@ -25,6 +25,12 @@ struct CudaKvMemory : KvMemory {
                 gran = std::max(gd, gh);
         }
     }
+    ~CudaKvMemory() override {
+        while (!ranges.empty()) {
+            const auto it = ranges.begin();
+            unreserve(reinterpret_cast<void *>(it->first), it->second.size);
+        }
+    }
     void * device_alloc(size_t n) override {
         void * p = nullptr;
         if (tqllm_cuda::dev_malloc_v(&p, n) != cudaSuccess) {  // counted: the memory fit reads dev_bytes() on WSL
@@ -54,7 +60,8 @@ struct CudaKvMemory : KvMemory {
     size_t gran = 0;
     struct Mapping { CUdeviceptr at; size_t bytes; CUmemGenericAllocationHandle h; bool owned; bool device; };
     struct Phys { CUmemGenericAllocationHandle h; size_t bytes; };
-    std::map<CUdeviceptr, std::vector<Mapping>> ranges;  // reserved base -> its mappings
+    struct Range { size_t size = 0; std::vector<Mapping> maps; };
+    std::map<CUdeviceptr, Range> ranges;  // reserved base -> size + its mappings
     CUmemAllocationProp prop(KvTier where) const {
         CUmemAllocationProp p{};
         p.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -66,7 +73,7 @@ struct CudaKvMemory : KvMemory {
     void * reserve(size_t n) override {
         CUdeviceptr va = 0;
         if (cuMemAddressReserve(&va, n, gran, 0, 0) != CUDA_SUCCESS) return nullptr;
-        ranges[va];
+        ranges[va].size = n;
         return reinterpret_cast<void *>(va);
     }
     bool map(void * at, size_t n, KvTier where) override {
@@ -90,7 +97,7 @@ struct CudaKvMemory : KvMemory {
             cuMemRelease(h);
             return false;
         }
-        it->second.push_back({a, n, h, true, where == KvTier::device});
+        it->second.maps.push_back({a, n, h, true, where == KvTier::device});
         if (where == KvTier::device) tqllm_cuda::dev_bytes_counter() += n;  // the memory fit counts device granules
         return true;
     }
@@ -120,7 +127,7 @@ struct CudaKvMemory : KvMemory {
         d.location.id = dev;
         d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         if (cuMemSetAccess(a, n, &d, 1) != CUDA_SUCCESS) { cuMemUnmap(a, n); return false; }  // as in map()
-        it->second.push_back({a, n, P->h, false, true});
+        it->second.maps.push_back({a, n, P->h, false, true});
         return true;
     }
     void unmap(void * at, size_t n) override {
@@ -128,7 +135,7 @@ struct CudaKvMemory : KvMemory {
         auto it = ranges.upper_bound(a);
         if (it == ranges.begin()) return;
         --it;
-        auto & v = it->second;
+        auto & v = it->second.maps;
         for (size_t i = 0; i < v.size(); ++i)
             if (v[i].at == a && v[i].bytes == n) {
                 cuMemUnmap(a, n);
@@ -142,14 +149,18 @@ struct CudaKvMemory : KvMemory {
     void unreserve(void * base, size_t n) override {
         const auto it = ranges.find(reinterpret_cast<CUdeviceptr>(base));
         if (it == ranges.end()) return;
+        int prev_dev = -1;
+        const bool switch_dev = (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev);
+        if (switch_dev && cudaSetDevice(dev) != cudaSuccess) (void)cudaGetLastError();
         cudaDeviceSynchronize();  // not the stream: the engine may have destroyed it already (WSL then loses the context)
-        for (const auto & m : it->second) {
+        for (const auto & m : it->second.maps) {
             cuMemUnmap(m.at, m.bytes);
             if (m.owned) cuMemRelease(m.h);
             if (m.owned && m.device) tqllm_cuda::dev_bytes_counter() -= m.bytes;
         }
         cuMemAddressFree(it->first, n);
         ranges.erase(it);
+        if (switch_dev && prev_dev >= 0 && cudaSetDevice(prev_dev) != cudaSuccess) (void)cudaGetLastError();
     }
 };
 }  // namespace

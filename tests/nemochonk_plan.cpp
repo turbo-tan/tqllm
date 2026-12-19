@@ -128,6 +128,303 @@ int main() {
               "prefill cpu select: INT_MAX max_total_asgs handles addition without signed overflow");
     }
 
+    // 6. Closed-loop cross-rank HostExpertTier RAM rebalancing (P1): zero net RAM growth, damped shift.
+    {
+        constexpr uint64_t kChunk502 = uint64_t(502) << 20;
+        // Live Flash 422B imbalance: Rank 0 = 68.5% misses (93 chunks), Rank 1 = 31.5% misses (90 chunks).
+        // gap = 0.685 - 93/183 = 0.1768 -> 0.35 * 0.1768 * 183 = 11.32 -> 11 chunks (damped).
+        std::vector<NemoChonkRebalanceRank> r2 = {
+            {93, 140, 1, 685, kChunk502, 750 * kMiB, 384 * kMiB},
+            {90, 135, 1, 315, kChunk502, 770 * kMiB, 384 * kMiB},
+        };
+        const auto d_live = nemochonk_plan_host_tier_rebalance(r2);
+        check(d_live.size() == 2 && d_live[0] == 11 && d_live[1] == -11,
+              "rebalance: 68.5/31.5 imbalance shifts damped 11 chunks from rank 1 to rank 0");
+
+        // Severe imbalance (80/20 on 90/90 -> gap 0.30 -> 0.35 * 0.30 * 180 = 18.9 -> clamped to max 12).
+        std::vector<NemoChonkRebalanceRank> r_sev = {
+            {90, 140, 1, 800, kChunk502, 750 * kMiB, 384 * kMiB},
+            {90, 140, 1, 200, kChunk502, 750 * kMiB, 384 * kMiB},
+        };
+        const auto d_sev = nemochonk_plan_host_tier_rebalance(r_sev);
+        check(d_sev[0] == 12 && d_sev[1] == -12,
+              "rebalance: severe imbalance clamps cleanly at max_shift_chunks (12)");
+
+        // Smaller imbalance (60/40 vs 50/50 -> gap 0.10 -> 0.35 * 0.10 * 180 = 6.3 -> 6 chunks).
+        std::vector<NemoChonkRebalanceRank> r_mild = {
+            {90, 140, 1, 600, kChunk502, 750 * kMiB, 384 * kMiB},
+            {90, 140, 1, 400, kChunk502, 750 * kMiB, 384 * kMiB},
+        };
+        const auto d_mild = nemochonk_plan_host_tier_rebalance(r_mild);
+        check(d_mild[0] == 6 && d_mild[1] == -6,
+              "rebalance: 60/40 imbalance applies 0.35-damped shift (6 chunks)");
+
+        // Already balanced (54/46 vs 50/50 -> gap 0.04 < 0.08) -> no-op.
+        std::vector<NemoChonkRebalanceRank> r_bal = {
+            {90, 140, 1, 540, kChunk502, 750 * kMiB, 384 * kMiB},
+            {90, 140, 1, 460, kChunk502, 750 * kMiB, 384 * kMiB},
+        };
+        const auto d_bal = nemochonk_plan_host_tier_rebalance(r_bal);
+        check(d_bal[0] == 0 && d_bal[1] == 0, "rebalance: balanced ranks stay unchanged");
+
+        // Insufficient miss sample (< 400 default) -> no-op.
+        std::vector<NemoChonkRebalanceRank> r_low = r2;
+        r_low[0].decode_misses = 300;
+        r_low[1].decode_misses = 50;
+        const auto d_low = nemochonk_plan_host_tier_rebalance(r_low);
+        check(d_low[0] == 0 && d_low[1] == 0, "rebalance: below min_total_misses (400) is a no-op");
+
+        // Tight receiver VRAM page-table headroom (<= vram_keep + 64 MiB = 448 MiB) -> no-op;
+        // default `--fit` headroom (750 MiB vs 384 MiB decode reserve) -> active!
+        std::vector<NemoChonkRebalanceRank> r_tight_vram = r2;
+        r_tight_vram[0].vram_free = 448 * kMiB;
+        const auto d_tv = nemochonk_plan_host_tier_rebalance(r_tight_vram);
+        check(d_tv[0] == 0 && d_tv[1] == 0, "rebalance: tight receiver VRAM (<= keep+64MiB) blocks growth");
+
+        // Receiver capped at max_chunks -> no-op.
+        std::vector<NemoChonkRebalanceRank> r_full = r2;
+        r_full[0].max_chunks = r_full[0].attached;
+        const auto d_full = nemochonk_plan_host_tier_rebalance(r_full);
+        check(d_full[0] == 0 && d_full[1] == 0, "rebalance: receiver at max_chunks is a no-op");
+
+        // Donor respects min_viable floor AND attached/3 floor.
+        std::vector<NemoChonkRebalanceRank> r_floor = {
+            {20, 40, 1, 900, kChunk502, 750 * kMiB, 384 * kMiB},
+            {12, 40, 9, 100, kChunk502, 750 * kMiB, 384 * kMiB},
+        };
+        const auto d_fl = nemochonk_plan_host_tier_rebalance(r_floor);
+        check(d_fl[0] == 3 && d_fl[1] == -3, "rebalance: donor respects min_viable floor (12 - 9 = 3)");
+
+        std::vector<NemoChonkRebalanceRank> r_third = {
+            {20, 40, 1, 950, kChunk502, 750 * kMiB, 384 * kMiB},
+            {9, 40, 1, 50, kChunk502, 750 * kMiB, 384 * kMiB},
+        };
+        const auto d_th = nemochonk_plan_host_tier_rebalance(r_third, /*max_shift_chunks=*/12);
+        check(d_th[0] == 2 && d_th[1] == -2, "rebalance: donor respects attached/3 floor (9 -> >= 3)");
+
+        // 3-GPU fallthrough: rank 0 has highest gap but only 1 free slot -> rank 1 (with headroom) wins `hot`,
+        // and rank 2 (cold donor) supplies it instead of returning a spurious no-op.
+        std::vector<NemoChonkRebalanceRank> r_3gpu = {
+            {60, 61, 1, 600, kChunk502, 750 * kMiB, 384 * kMiB},  // gap ~0.27, but max_chunks - attached == 1
+            {60, 90, 1, 350, kChunk502, 750 * kMiB, 384 * kMiB},  // gap ~0.02? Make rank 1 clearly hot too:
+            {60, 90, 1, 50, kChunk502, 750 * kMiB, 384 * kMiB},
+        };
+        r_3gpu[0].decode_misses = 520;  // 52% - 33.3% = +18.7% (ineligible: only 1 slot free)
+        r_3gpu[1].decode_misses = 450;  // 45% - 33.3% = +11.7% (eligible!)
+        r_3gpu[2].decode_misses = 30;   // 3%  - 33.3% = -30.3% (donor!)
+        const auto d_3g = nemochonk_plan_host_tier_rebalance(r_3gpu);
+        check(d_3g[0] == 0 && d_3g[1] > 0 && d_3g[2] == -d_3g[1],
+              "rebalance: 3-GPU skips 1-slot hot rank and transfers to eligible hot peer");
+
+        // 3-GPU heterogeneous donor fallthrough: coldest rank only has 1 small spare chunk (< 2*rh.chunk_bytes),
+        // so Pass 2 selects the second-coldest donor with ample bytes.
+        std::vector<NemoChonkRebalanceRank> r_3het = {
+            {40, 80, 1, 900, 512 * kMiB, 750 * kMiB, 384 * kMiB},  // hot receiver (512 MiB chunks)
+            {10, 40, 9, 0, 256 * kMiB, 750 * kMiB, 384 * kMiB},    // only 1*256 MiB spare (< 2*512 MiB!)
+            {40, 80, 1, 100, 512 * kMiB, 750 * kMiB, 384 * kMiB},  // ample spare!
+        };
+        const auto d_3h = nemochonk_plan_host_tier_rebalance(r_3het);
+        check(d_3h[0] > 0 && d_3h[1] == 0 && d_3h[2] < 0,
+              "rebalance: 3-GPU heterogeneous donor pass skips undersized donor");
+
+        // Heterogeneous chunk_bytes (both directions): strict byte conservation (d_recv * recv_b <= d_donor * donor_b).
+        std::vector<NemoChonkRebalanceRank> r_het = {
+            {40, 80, 1, 800, 256 * kMiB, 750 * kMiB, 384 * kMiB},
+            {40, 80, 1, 200, 512 * kMiB, 750 * kMiB, 384 * kMiB},
+        };
+        const auto d_het = nemochonk_plan_host_tier_rebalance(r_het);
+        check(d_het[0] > 0 && d_het[1] < 0 &&
+              uint64_t(d_het[0]) * (256 * kMiB) <= uint64_t(-d_het[1]) * (512 * kMiB),
+              "rebalance: heterogeneous chunk sizes (recv < donor) conserve total RAM bytes");
+
+        std::vector<NemoChonkRebalanceRank> r_het_rev = {
+            {40, 80, 1, 800, 512 * kMiB, 750 * kMiB, 384 * kMiB},
+            {80, 120, 1, 200, 256 * kMiB, 750 * kMiB, 384 * kMiB},
+        };
+        const auto d_hrev = nemochonk_plan_host_tier_rebalance(r_het_rev);
+        check(d_hrev[0] >= 2 && d_hrev[1] == -2 * d_hrev[0] &&
+              uint64_t(d_hrev[0]) * (512 * kMiB) <= uint64_t(-d_hrev[1]) * (256 * kMiB),
+              "rebalance: heterogeneous chunk sizes (donor < recv) conserve total RAM bytes");
+
+        // Zero-tier rank mixed with tiered ranks does not crash or block transfer.
+        std::vector<NemoChonkRebalanceRank> r_zero = {
+            {0, 0, 0, 0, 0, 750 * kMiB, 384 * kMiB},
+            r2[0],
+            r2[1],
+        };
+        const auto d_z = nemochonk_plan_host_tier_rebalance(r_zero);
+        check(d_z[0] == 0 && d_z[1] == 11 && d_z[2] == -11, "rebalance: zero-tier rank ignored cleanly");
+
+        // Single rank & max_shift_chunks < 2 -> no-op.
+        const auto d_one = nemochonk_plan_host_tier_rebalance({r2[0]});
+        check(d_one.size() == 1 && d_one[0] == 0, "rebalance: single rank is a no-op");
+        const auto d_small_cap = nemochonk_plan_host_tier_rebalance(r2, /*max_shift_chunks=*/1);
+        check(d_small_cap[0] == 0 && d_small_cap[1] == 0, "rebalance: max_shift_chunks < 2 is a no-op");
+
+        // Exact 58/42 boundary (0.08 gap -> 0.35 * 0.08 * 180 = 5.04 -> 5 chunks) and overflow-safe fields.
+        std::vector<NemoChonkRebalanceRank> r_edge = {
+            {90, 140, 1, 580, kChunk502, 750 * kMiB, 384 * kMiB},
+            {90, 140, 1, 420, kChunk502, 750 * kMiB, 384 * kMiB},
+        };
+        const auto d_edge = nemochonk_plan_host_tier_rebalance(r_edge);
+        check(d_edge[0] == 5 && d_edge[1] == -5, "rebalance: exact 58/42 boundary triggers damped shift (5 chunks)");
+
+        std::vector<NemoChonkRebalanceRank> r_ovf = r2;
+        r_ovf[0].vram_keep = std::numeric_limits<uint64_t>::max() - 1024u;
+        const auto d_ovf = nemochonk_plan_host_tier_rebalance(r_ovf);
+        check(d_ovf[0] == 0 && d_ovf[1] == 0, "rebalance: overflowing vram_keep fails closed");
+    }
+
+    // 7. Single-chunk super-window planner: in-VRAM streams mode for [64..chunk] NVMe-spill deltas.
+    {
+        const uint64_t nvme_ring = uint64_t(180) << 20;
+        check(nemochonk_choose_super_window(431, 512, 32768, 5632, 3, 1536, 10,
+                                            uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
+                                            /*allow_single_chunk=*/false) == 0,
+              "single-chunk SW: disabled when allow_single_chunk=false");
+        check(nemochonk_choose_super_window(63, 512, 32768, 5632, 3, 1536, 10,
+                                            uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 0,
+              "single-chunk SW: below kNemoChonkSuperMinSingleChunk (64) returns 0");
+        check(nemochonk_choose_super_window(64, 512, 32768, 5632, 3, 1536, 10,
+                                            uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 64,
+              "single-chunk SW: accepts exact boundary 64 tokens");
+        check(nemochonk_choose_super_window(512, 512, 32768, 5632, 3, 1536, 10,
+                                            uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 512,
+              "single-chunk SW: accepts exact upper boundary total == chunk (512)");
+        check(nemochonk_choose_super_window(431, 512, 256, 5632, 3, 1536, 10,
+                                            uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 0,
+              "single-chunk SW: rejects total > max_win cleanly");
+        check(nemochonk_choose_super_window(431, 512, 32768, 5632, 3, 1536, 10,
+                                            uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 431,
+              "single-chunk SW: accepts 431-token incremental delta");
+        // Tight host RAM (~750 MiB): in-VRAM streams mode fits (512 + 16 + 180 = 708 MiB), host-bounce mode does not.
+        check(nemochonk_choose_super_window(431, 512, 32768, 5632, 3, 1536, 10,
+                                            uint64_t(1) << 30, uint64_t(750) << 20, 512, nvme_ring,
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 431,
+              "single-chunk SW: in-VRAM mode skips h_host + stream staging ring on tight host RAM");
+        check(nemochonk_choose_super_window(431, 512, 32768, 5632, 3, 1536, 10,
+                                            uint64_t(1) << 30, uint64_t(750) << 20, 512, nvme_ring,
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/false) == 0,
+              "single-chunk SW: host-bounce mode rejects tight host RAM cleanly");
+        check(nemochonk_choose_super_window(431, 512, 32768, 5632, 3, 1536, 10,
+                                            uint64_t(1) << 30, uint64_t(2) << 30, 512,
+                                            std::numeric_limits<uint64_t>::max(),
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 0,
+              "single-chunk SW: saturates UINT64_MAX nvme_stage_bytes safely in in-VRAM mode");
+        check(nemochonk_choose_super_window(431, 512, 32768, 5632, 3, 1536, 10,
+                                            uint64_t(250) << 20, uint64_t(2) << 30, 512, nvme_ring,
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 0,
+              "single-chunk SW: respects 256 MiB VRAM spare floor");
+    }
+
+    // 8. Pure indexer-score sizing, shrink-keep cap, MTP continuation gate, and nemochonk_plan_vram union/conditionals.
+    {
+        check(nemochonk_indexer_scores_elems(0, 8192, 65536, 512, 32, true) == 0u,
+              "indexer_scores_elems: zero n returns 0");
+        check(nemochonk_indexer_scores_elems(1, 4000, 400000, 512, 32, true) == size_t(kNemoChonkLazyKvInitRows),
+              "indexer_scores_elems: n=1 lazy_kv caps at kNemoChonkLazyKvInitRows (16384)");
+        check(nemochonk_indexer_scores_elems(6, 4000, 400000, 512, 32, true) == 32u * size_t(kNemoChonkLazyKvInitRows),
+              "indexer_scores_elems: n=6 pads to max_idx_rows (32) x 16384");
+        check(nemochonk_indexer_scores_elems(64, 20000, 400000, 512, 32, true) == 64u * 40000u,
+              "indexer_scores_elems: n>32 above 16K doubles seq_len cleanly");
+        check(nemochonk_indexer_scores_elems(6, 20000, 30000, 512, 32, false) == 32u * 30000u,
+              "indexer_scores_elems: clamps doubled seq_len to capacity");
+
+        check(nemochonk_indexer_shrink_keep(384 * kMiB, 384 * kMiB) == 64 * kMiB,
+              "indexer_shrink_keep: caps 384 MiB decode reserve at 64 MiB borrow pad");
+        check(nemochonk_indexer_shrink_keep(32 * kMiB, 16 * kMiB) == 32 * kMiB,
+              "indexer_shrink_keep: preserves smaller keep_free below 64 MiB");
+
+        // MTP continuation gating across full-RAM (step_prob) and NVMe-spill (cum_prob).
+        check(nemochonk_mtp_should_continue(4, 0.01f, 0.01f, /*adaptive_tau=*/false, /*nvme_spill=*/true),
+              "mtp_should_continue: fixed depth (!adaptive_tau) always continues");
+        check(nemochonk_mtp_should_continue(0, 0.05f, 0.05f, true, false),
+              "mtp_should_continue: full-RAM d=0 always continues");
+        check(!nemochonk_mtp_should_continue(1, 0.90f, 0.34f, true, false) &&
+              nemochonk_mtp_should_continue(1, 0.20f, 0.35f, true, false),
+              "mtp_should_continue: full-RAM d=1 gates on step_prob >= 0.35");
+        check(!nemochonk_mtp_should_continue(3, 0.90f, 0.64f, true, false) &&
+              nemochonk_mtp_should_continue(3, 0.10f, 0.65f, true, false),
+              "mtp_should_continue: full-RAM d=3 gates on step_prob >= 0.65");
+        check(!nemochonk_mtp_should_continue(0, 0.61f, 0.99f, true, true) &&
+              nemochonk_mtp_should_continue(0, 0.62f, 0.62f, true, true),
+              "mtp_should_continue: NVMe-spill d=0 gates on cum_prob >= 0.62");
+        check(!nemochonk_mtp_should_continue(2, 0.67f, 0.99f, true, true) &&
+              nemochonk_mtp_should_continue(2, 0.68f, 0.68f, true, true),
+              "mtp_should_continue: NVMe-spill d=2 gates on cum_prob >= 0.68");
+        check(!nemochonk_mtp_should_continue(4, 0.71f, 0.99f, true, true) &&
+              nemochonk_mtp_should_continue(4, 0.72f, 0.72f, true, true),
+              "mtp_should_continue: NVMe-spill d=4 gates on cum_prob >= 0.72");
+
+        // nemochonk_plan_vram: mixer union (max not sum), conditional input_bf16, and conditional max_dq_b.
+        NemoChonkConfig cfg{};
+        cfg.n_layer = 2;
+        cfg.hidden = 512;
+        cfg.vocab = 1024;
+        cfg.n_head = 8;
+        cfg.n_kv_head = 1;
+        cfg.head_dim = 64;
+        cfg.idx_n_head = 4;
+        cfg.idx_head_dim = 64;
+        cfg.gdp_n_head = 8;
+        cfg.gdp_dk = 64;
+        cfg.gdp_dv = 64;
+        cfg.gdp_inner = 512;
+        cfg.gdp_r = 3;
+        cfg.gdp_conv_k = 4;
+        cfg.ff_dense_default = 1024;
+        cfg.ff_exp_default = 512;
+        cfg.moe_latent_dim = 128;
+        cfg.n_expert = 16;
+        cfg.n_expert_used = 2;
+        cfg.n_expert_shared = 1;
+        cfg.layers.resize(2);
+        cfg.layers[0].is_gdp = true;
+        cfg.layers[0].has_dense_ffn = true;
+        cfg.layers[1].is_gdp = false;
+        cfg.layers[1].has_moe = true;
+
+        auto make_tensor = [](uint32_t type, uint64_t ne0, uint64_t ne1, uint64_t bytes) {
+            GgufTensor t{};
+            t.type = type;
+            t.ne = {ne0, ne1};
+            t.bytes = bytes;
+            return t;
+        };
+        GgufFile g_q8;
+        g_q8.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::AttnQ)] =
+            make_tensor(GGML_Q8_0, 512, 512, (512u * 512u / 32u) * 34u);
+        const auto p_q8 = nemochonk_plan_vram(g_q8, cfg, 2048, false);
+
+        GgufFile g_bf16 = g_q8;
+        g_bf16.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::AttnK)] =
+            make_tensor(GGML_BF16, 512, 512, 512u * 512u * 2u);
+        const auto p_bf16 = nemochonk_plan_vram(g_bf16, cfg, 2048, false);
+        const uint64_t C = uint64_t(nemochonk_default_chunk(cfg.hidden));
+        const uint64_t expect_bf16_delta = C * std::max<uint64_t>(2u * 512u, 1024u) * 2u;
+        check(p_bf16.scratch_per_rank_bytes - p_q8.scratch_per_rank_bytes == expect_bf16_delta,
+              "plan_vram: input_bf16 charged only when BF16 dense mats exist");
+
+        GgufFile g_q6k = g_q8;
+        g_q6k.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::FfnUp)] =
+            make_tensor(GGML_Q6_K, 512, 1024, (512u * 1024u / 256u) * 210u);
+        const auto p_q6k = nemochonk_plan_vram(g_q6k, cfg, 2048, false);
+        check(p_q6k.scratch_per_rank_bytes == p_q8.scratch_per_rank_bytes,
+              "plan_vram: max_dq_b omitted for native-GEMM Q6_K dense mat");
+
+        GgufFile g_mxfp4 = g_q8;
+        g_mxfp4.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::FfnUp)] =
+            make_tensor(GGML_MXFP4, 512, 1024, (512u * 1024u / 32u) * 17u);
+        const auto p_mxfp4 = nemochonk_plan_vram(g_mxfp4, cfg, 2048, false);
+        check(p_mxfp4.scratch_per_rank_bytes - p_q8.scratch_per_rank_bytes == 512u * 1024u * 2u,
+              "plan_vram: max_dq_b added for non-native MXFP4 dense mat, omitted for native Q8_0/Q6_K");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

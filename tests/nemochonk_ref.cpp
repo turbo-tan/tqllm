@@ -7,6 +7,7 @@
 #include "nemochonk_config.hpp"
 #include "nemochonk_cpu_ref.hpp"
 #include "nemochonk_plan.hpp"
+#include "nemochonk_test_util.hpp"
 #include "os_file.hpp"
 
 #ifdef NEMOCHONK_TEST_CUDA
@@ -30,273 +31,10 @@
 #include <string>
 #include <vector>
 
-#define CHECK(cond)                                                                             \
-    do {                                                                                        \
-        if (!(cond)) {                                                                          \
-            std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
-            std::abort();                                                                       \
-        }                                                                                       \
-    } while (0)
-
 using namespace tqllm;
+using namespace nemochonk_test;
 
 namespace {
-
-// Deterministic pseudo-random float generator in [-scale, +scale]
-struct Rng {
-    uint64_t state = 0x9e3779b97f4a7c15ull;
-    uint32_t next_u32() {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        return uint32_t((state * 2685821657736338717ull) >> 32);
-    }
-    float uniform(float scale) {
-        return (float(next_u32()) / float(0xffffffffu) * 2.0f - 1.0f) * scale;
-    }
-    std::vector<float> vec(size_t n, float scale = 0.25f) {
-        std::vector<float> v(n);
-        for (float & x : v) x = uniform(scale);
-        return v;
-    }
-};
-
-uint16_t f32_to_bf16(float x) {
-    uint32_t u = 0;
-    std::memcpy(&u, &x, 4);
-    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
-float bf16_to_f32(uint16_t b) {
-    const uint32_t u = uint32_t(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, 4);
-    return f;
-}
-
-std::vector<char> to_bf16_bytes(const std::vector<float> & v) {
-    std::vector<char> out(v.size() * 2);
-    for (size_t i = 0; i < v.size(); ++i) {
-        const uint16_t b = f32_to_bf16(v[i]);
-        std::memcpy(out.data() + 2 * i, &b, 2);
-    }
-    return out;
-}
-
-std::vector<char> to_f32_bytes(const std::vector<float> & v) {
-    std::vector<char> out(v.size() * 4);
-    std::memcpy(out.data(), v.data(), out.size());
-    return out;
-}
-
-// Quantize a float matrix [rows, cols] (cols % 32 == 0) into BOTH:
-//   - ggml split-half MXFP4 bytes (1B E8M0 scale + 16B split-half nibbles per 32)
-//   - Mistral HF interleaved MXFP4 U8 weight [rows, cols/2] + U8 E8M0 weight_scale [rows, cols/32]
-// Guarantees BIT-EXACT identical dequantized weights across GGUF and HF!
-struct Mxfp4Pair {
-    std::vector<char> ggml_bytes;
-    std::vector<uint8_t> hf_packed;
-    std::vector<uint8_t> hf_scales;
-};
-
-uint8_t quant_e2m1(float x) {
-    static constexpr float kGrid[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
-    const uint8_t sign = (x < 0.0f) ? 8u : 0u;
-    const float ax = std::fabs(x);
-    int best = 0;
-    float best_d = std::fabs(ax - kGrid[0]);
-    for (int i = 1; i < 8; ++i) {
-        const float d = std::fabs(ax - kGrid[i]);
-        if (d < best_d) { best = i; best_d = d; }
-    }
-    return uint8_t(sign | uint8_t(best));
-}
-
-Mxfp4Pair quantize_mxfp4_both(const std::vector<float> & w, int rows, int cols) {
-    CHECK(cols % 32 == 0);
-    const int nb = cols / 32;
-    Mxfp4Pair out;
-    out.ggml_bytes.resize(size_t(rows) * size_t(nb) * 17u);
-    out.hf_packed.resize(size_t(rows) * size_t(cols / 2));
-    out.hf_scales.resize(size_t(rows) * size_t(nb));
-
-    for (int r = 0; r < rows; ++r) {
-        for (int b = 0; b < nb; ++b) {
-            const float * src = w.data() + size_t(r) * size_t(cols) + size_t(b) * 32u;
-            float amax = 0.0f;
-            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(src[i]));
-            int exp = 0;
-            if (amax > 0.0f) {
-                (void)std::frexp(amax / 6.0f, &exp);
-            }
-            const int e8m0 = std::clamp(exp + 127, 1, 254);
-            // ggml MXFP4 dequant uses scale = 2^(e8m0 - 127) (exact half-ulps via kvalues_mxfp4 * 0.5)
-            const float scale = std::ldexp(1.0f, e8m0 - 127);
-            const float inv = (scale > 0.0f) ? (1.0f / scale) : 0.0f;
-
-            uint8_t q[32];
-            for (int i = 0; i < 32; ++i) q[i] = quant_e2m1(src[i] * inv);
-
-            // 1) ggml split-half: low nibble = j (0..15), high nibble = j + 16
-            char * dst_g = out.ggml_bytes.data() + (size_t(r) * size_t(nb) + size_t(b)) * 17u;
-            dst_g[0] = char(uint8_t(e8m0));
-            for (int j = 0; j < 16; ++j) {
-                dst_g[1 + j] = char(uint8_t((q[j] & 0x0fu) | ((q[j + 16] & 0x0fu) << 4)));
-            }
-
-            // 2) HF Mistral interleaved: low nibble = 2*j, high nibble = 2*j + 1
-            out.hf_scales[size_t(r) * size_t(nb) + size_t(b)] = uint8_t(e8m0);
-            uint8_t * dst_h = out.hf_packed.data() + size_t(r) * size_t(cols / 2) + size_t(b) * 16u;
-            for (int j = 0; j < 16; ++j) {
-                dst_h[j] = uint8_t((q[2 * j] & 0x0fu) | ((q[2 * j + 1] & 0x0fu) << 4));
-            }
-        }
-    }
-    return out;
-}
-
-// Minimal GGUF v3 writer supporting F32, BF16, and MXFP4 tensors + metadata arrays
-struct GgufWriter {
-    struct Entry {
-        std::string name;
-        uint32_t type;
-        std::vector<uint64_t> ne;
-        std::vector<char> bytes;
-    };
-    std::vector<char> kv_buf;
-    uint64_t n_kv = 0;
-    std::vector<Entry> tensors;
-
-    template <typename T>
-    static void append(std::vector<char> & dst, T v) {
-        const size_t at = dst.size();
-        dst.resize(at + sizeof(T));
-        std::memcpy(dst.data() + at, &v, sizeof(T));
-    }
-    static void append_str(std::vector<char> & dst, const std::string & s) {
-        append<uint64_t>(dst, s.size());
-        dst.insert(dst.end(), s.begin(), s.end());
-    }
-    void kv_str(const std::string & k, const std::string & v) {
-        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 8); append_str(kv_buf, v);
-    }
-    void kv_u32(const std::string & k, uint32_t v) {
-        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 4); append<uint32_t>(kv_buf, v);
-    }
-    void kv_f32(const std::string & k, float v) {
-        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 6); append<float>(kv_buf, v);
-    }
-    void kv_bool(const std::string & k, bool v) {
-        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 7); append<uint8_t>(kv_buf, v ? 1 : 0);
-    }
-    void kv_u32_arr(const std::string & k, const std::vector<uint32_t> & arr) {
-        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 9); append<uint32_t>(kv_buf, 4);
-        append<uint64_t>(kv_buf, arr.size());
-        for (uint32_t v : arr) append<uint32_t>(kv_buf, v);
-    }
-    void add_tensor(const std::string & name, uint32_t type, std::vector<uint64_t> ne, std::vector<char> bytes) {
-        tensors.push_back({name, type, std::move(ne), std::move(bytes)});
-    }
-    void write(const std::filesystem::path & path) const {
-        constexpr uint64_t kAlign = 32;
-        std::vector<char> hdr;
-        append<uint32_t>(hdr, 0x46554747u);
-        append<uint32_t>(hdr, 3u);
-        append<uint64_t>(hdr, tensors.size());
-        append<uint64_t>(hdr, n_kv);
-        hdr.insert(hdr.end(), kv_buf.begin(), kv_buf.end());
-
-        uint64_t off = 0;
-        for (const auto & t : tensors) {
-            append_str(hdr, t.name);
-            append<uint32_t>(hdr, uint32_t(t.ne.size()));
-            for (uint64_t d : t.ne) append<uint64_t>(hdr, d);
-            append<uint32_t>(hdr, t.type);
-            append<uint64_t>(hdr, off);
-            off = ((off + t.bytes.size() + kAlign - 1) / kAlign) * kAlign;
-        }
-        while (hdr.size() % kAlign != 0) hdr.push_back(0);
-
-        std::ofstream out(path, std::ios::binary);
-        CHECK(out.good());
-        out.write(hdr.data(), std::streamsize(hdr.size()));
-        for (const auto & t : tensors) {
-            out.write(t.bytes.data(), std::streamsize(t.bytes.size()));
-            const size_t pad = (kAlign - (t.bytes.size() % kAlign)) % kAlign;
-            for (size_t i = 0; i < pad; ++i) out.put(0);
-        }
-        CHECK(out.good());
-    }
-};
-
-// Minimal single-file Safetensors writer
-struct SafeWriter {
-    struct Entry {
-        std::string name;
-        std::string dtype;
-        std::vector<uint64_t> shape;  // PyTorch order [rows, cols]
-        std::vector<char> bytes;
-    };
-    std::vector<Entry> items;
-
-    void add(const std::string & name, const std::string & dtype, std::vector<uint64_t> shape, std::vector<char> bytes) {
-        items.push_back({name, dtype, std::move(shape), std::move(bytes)});
-    }
-    void write(const std::filesystem::path & path) const {
-        std::string json = "{";
-        uint64_t off = 0;
-        for (size_t i = 0; i < items.size(); ++i) {
-            const auto & e = items[i];
-            if (i) json += ",";
-            json += "\"" + e.name + "\":{\"dtype\":\"" + e.dtype + "\",\"shape\":[";
-            for (size_t j = 0; j < e.shape.size(); ++j) {
-                if (j) json += ",";
-                json += std::to_string(e.shape[j]);
-            }
-            json += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + e.bytes.size()) + "]}";
-            off += e.bytes.size();
-        }
-        json += "}";
-        while (json.size() % 8 != 0) json.push_back(' ');
-        const uint64_t hlen = json.size();
-        std::ofstream out(path, std::ios::binary);
-        CHECK(out.good());
-        out.write(reinterpret_cast<const char *>(&hlen), 8);
-        out.write(json.data(), std::streamsize(json.size()));
-        for (const auto & e : items) out.write(e.bytes.data(), std::streamsize(e.bytes.size()));
-        CHECK(out.good());
-    }
-};
-
-// Tiny NemoChonk dimensions exercising ALL 4 block types: "M-M*EM" (6 Megatron entries -> 4 blocks)
-// All matrix widths are multiples of 32 so MXFP4 GPU banks + BF16 dense kernels run natively!
-struct TinyDims {
-    static constexpr int vocab = 64;
-    static constexpr int hidden = 64;
-    static constexpr int hc_mult = 3;
-    static constexpr float hc_max_forget = 0.1f;
-    static constexpr int n_head = 4;
-    static constexpr int n_kv_head = 1;
-    static constexpr int head_dim = 32;
-    static constexpr int idx_n_head = 2;
-    static constexpr int idx_head_dim = 16;
-    static constexpr int idx_top_k = 4;  // T = 7 > 4 -> exercises BOTH dense (pos<4) & sparse (pos>=4)!
-    static constexpr int gdp_h = 4;
-    static constexpr int gdp_dk = 16;
-    static constexpr int gdp_dv = 8;
-    static constexpr int gdp_inner = gdp_h * gdp_dv;  // 32
-    static constexpr int gdp_r = 3;
-    static constexpr int gdp_conv_k = 4;
-    static constexpr int ff_dense = 64;
-    static constexpr int n_expert = 6;
-    static constexpr int n_expert_used = 2;
-    static constexpr int latent = 64;
-    static constexpr int ff_exp = 64;
-    static constexpr float routed_scale = 3.16f;
-    static constexpr float relu_clamp = 16.0f;
-    static constexpr float rms_eps = 1e-5f;
-    static constexpr float idx_eps = 1e-6f;
-};
 
 std::vector<float> reorder_hh_f32(const std::vector<float> & raw, int cols, int H, int R, int block) {
     const auto b = nemochonk_reorder_householder_bytes(to_f32_bytes(raw), size_t(cols) * 4u, H, R, block);
@@ -690,28 +428,6 @@ TripleFixtures build_triple_fixtures(const std::filesystem::path & root, bool wi
     return {p_llama, p_maya, hf_dir};
 }
 
-double max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
-    CHECK(a.size() == b.size());
-    double m = 0.0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        CHECK(std::isfinite(a[i]) && std::isfinite(b[i]));
-        m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
-    }
-    return m;
-}
-
-double cosine_sim(const std::vector<float> & a, const std::vector<float> & b) {
-    CHECK(a.size() == b.size());
-    double dot = 0.0, na = 0.0, nb = 0.0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        CHECK(std::isfinite(a[i]) && std::isfinite(b[i]));
-        dot += double(a[i]) * double(b[i]);
-        na += double(a[i]) * double(a[i]);
-        nb += double(b[i]) * double(b[i]);
-    }
-    return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
-}
-
 void test_plan_math(const GgufFile & g, const NemoChonkConfig & cfg) {
     const auto plan = nemochonk_plan_vram(g, cfg, 64);
     CHECK(plan.non_expert_bytes > 0);
@@ -769,17 +485,36 @@ void test_config_bounds_rejection(const GgufFile & base) {
         expect_throw(bad);
     }
     {
-        // 4D routed expert stack must be rejected by exact_rank validation.
-        GgufFile bad = base;
-        bad.tensors["blk.2.ffn_up_exps.weight"].ne.push_back(1);
-        bool threw = false;
+        // Trailing singleton 4D routed expert stack [L, F, E, 1] (ggml-org / lmstudio GGUF) must be accepted,
+        // while non-singleton 4D [L, F, E, 2] and interior singleton [L, 1, F, E] must be rejected.
+        GgufFile ok4d = base;
+        ok4d.tensors["blk.2.ffn_up_exps.weight"].ne.push_back(1);
+        const NemoChonkConfig cfg_ok = nemochonk_parse_config(ok4d);
+        nemochonk_validate_schema(ok4d, cfg_ok);
+        CHECK(gguf_expert_count(ok4d.tensors["blk.2.ffn_up_exps.weight"]) == uint64_t(TinyDims::n_expert));
+
+        GgufFile bad_extra = base;
+        bad_extra.tensors["blk.2.ffn_up_exps.weight"].ne.push_back(2);
+        bool threw_extra = false;
         try {
-            const NemoChonkConfig cfg = nemochonk_parse_config(bad);
-            nemochonk_validate_schema(bad, cfg);
+            const NemoChonkConfig cfg = nemochonk_parse_config(bad_extra);
+            nemochonk_validate_schema(bad_extra, cfg);
         } catch (const std::exception &) {
-            threw = true;
+            threw_extra = true;
         }
-        CHECK(threw);
+        CHECK(threw_extra);
+
+        GgufFile bad_inner = base;
+        auto & ne = bad_inner.tensors["blk.2.ffn_up_exps.weight"].ne;
+        ne.insert(ne.begin() + 1, 1);
+        bool threw_inner = false;
+        try {
+            const NemoChonkConfig cfg = nemochonk_parse_config(bad_inner);
+            nemochonk_validate_schema(bad_inner, cfg);
+        } catch (const std::exception &) {
+            threw_inner = true;
+        }
+        CHECK(threw_inner);
     }
     {
         // Non-block-aligned quantized tensor row (Q8_0 requires ne[0] % 32 == 0) must be rejected.
@@ -1945,6 +1680,9 @@ int main() {
         CHECK(p1.non_expert_bytes > p0.non_expert_bytes);
         CHECK(p1.routed_expert_bytes > p0.routed_expert_bytes);
     }
+
+    // 5. Flash-style canonical GGUF (4-D experts, Q8_0 dense + fusion, logit bias, decay_min=-20, post-attention MTP)
+    run_nemochonk_flash_ref_tests(dir, ids);
 
 #ifdef NEMOCHONK_TEST_CUDA
     // Non-MTP checkpoint must reject --mtp cleanly; --mtp + --no-mtp together must also be refused.

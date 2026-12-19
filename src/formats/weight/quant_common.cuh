@@ -13,6 +13,7 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -20,8 +21,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -71,12 +74,24 @@ inline void tune_done(__half * x, __nv_bfloat16 * y, const char * who) {
 // Time of one launch with the weights out of L2, as decode reads them (each weight once per step, hundreds of MB apart).
 template <class F>
 inline float timed_cold(F && launch, int reps, cudaStream_t s) {
-    static size_t bytes = [] {
-        int dev = 0, l2 = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-        return std::max<size_t>(size_t(2) * size_t(l2), size_t(8) << 20);
-    }();
+    static std::atomic<size_t> cached_bytes[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = -1;
+    }
+    size_t bytes = (dev >= 0 && dev < 64) ? cached_bytes[dev].load(std::memory_order_relaxed) : 0u;
+    if (!bytes) {
+        int l2 = 0;
+        if (dev >= 0) {
+            if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                l2 = 0;
+            }
+        }
+        bytes = std::max<size_t>(size_t(2) * size_t(l2), size_t(8) << 20);
+        if (dev >= 0 && dev < 64) cached_bytes[dev].store(bytes, std::memory_order_relaxed);
+    }
     void * evict = nullptr;
     if (cudaMalloc(&evict, bytes) != cudaSuccess) {
         cudaGetLastError();

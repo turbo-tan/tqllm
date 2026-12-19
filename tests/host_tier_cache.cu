@@ -6,6 +6,8 @@
 #include "tq3_expert_cache.hpp"
 #include "host_expert_tier.hpp"
 #include "packed_experts.hpp"
+#include "cpu_kquant.hpp"
+#include "quant_kernels.cuh"
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -723,6 +725,42 @@ static void run_transient_scratch() {
         }
         require(cache.stats().evictions == ev_before, "scratch: zero VRAM bank evictions across 8 ping-pong waves");
         cache.set_miss_stream(nullptr);
+
+        // External borrowed transient scratch (attach -> stage/compute bit-exact -> detach -> caller cudaFree).
+        {
+            MixedExpertCache ext_cache(layers, experts, hidden, ff, slots, size_t(256) << 20, payload, nullptr);
+            ext_cache.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true);
+            ext_cache.set_miss_stream(ms);
+            (void) ext_cache.prepare(0, {0, 1, 2, 3});
+            ext_cache.wait_misses();
+            void * ext_dev = nullptr;
+            const size_t ext_bytes = 4u * max_blk + 6u * (size_t(65536) + 256u);
+            check(cudaMalloc(&ext_dev, ext_bytes));
+            ext_cache.attach_external_transient_scratch(ext_dev, ext_bytes, 4);
+            require(ext_cache.transient_scratch_slots() == 4,
+                    "ext_scratch: attached 4 borrowed slots");
+            std::vector<const char *> ext_ptrs;
+            std::vector<int> ext_blks;
+            ext_cache.pin_host_tier_ram_hits_ext(0, {4, 5}, ext_ptrs, ext_blks);
+            require(ext_ptrs.size() == 2 && ext_ptrs[0] && ext_ptrs[1], "ext_scratch: pinned {4, 5}");
+            const auto tb = ext_cache.stage_transient_scratch(0, {4, 5}, ext_ptrs, 0);
+            ext_cache.wait_transient_scratch(0);
+            const int hslots[2] = {tb.slot_base, tb.slot_base + 1};
+            check(cudaMemcpyAsync(dids, hslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+            tb.gate.fmt->expert_matvec(tb.gate, dx, dy_scr, ff, dids, 1, 2, false, nullptr);
+            ext_cache.release_transient_scratch(0);
+            ext_cache.unpin_host_tier_ext(0, ext_blks);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got_ext(size_t(2) * ff);
+            check(cudaMemcpy(got_ext.data(), dy_scr, size_t(2) * ff * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got_ext.data(), ref_y[0].data() + size_t(4) * ff, size_t(ff) * sizeof(uint16_t)) == 0 &&
+                    std::memcmp(got_ext.data() + ff, ref_y[0].data() + size_t(5) * ff, size_t(ff) * sizeof(uint16_t)) == 0,
+                    "ext_scratch: borrowed transient scratch output matches reference bitwise");
+            ext_cache.detach_external_transient_scratch();
+            require(ext_cache.transient_scratch_slots() == 0, "ext_scratch: detached cleanly");
+            ext_cache.set_miss_stream(nullptr);
+            check(cudaFree(ext_dev));
+        }
         check(cudaStreamDestroy(ms));
     }
     check(cudaFree(dids)); check(cudaFree(dy_scr)); check(cudaFree(dy_ref)); check(cudaFree(dx));
@@ -1216,8 +1254,355 @@ static void run_promote_async_batch() {
     check(cudaFreeHost(c1));
 }
 
+static void run_mxfp4_down_col_major() {
+    // 1) Direct GPU mxfp4_col_to_row / mxfp4_row_to_col bit-exactness against CPU mxfp4_raw_to_col
+    //    across small shape (256x160) and Flash-422B down shape (7168x1536).
+    std::mt19937 rng(4220);
+    for (auto [R, C] : {std::pair<int, int>{256, 160}, std::pair<int, int>{7168, 1536}}) {
+        const size_t w_b = size_t(R) * size_t(C / 2);
+        const size_t a_b = size_t(R) * size_t(C / 32);
+        const int nb = C / 32;
+        std::vector<uint8_t> raw(size_t(R) * size_t(nb) * 17u);
+        for (uint8_t & b : raw) b = uint8_t(rng() & 255u);
+        std::vector<uint8_t> row_w(w_b), row_a(a_b), col_w(w_b), col_a(a_b);
+        for (int r = 0; r < R; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t * blk = raw.data() + (size_t(r) * size_t(nb) + size_t(b)) * 17u;
+                row_a[size_t(r) * size_t(nb) + size_t(b)] = blk[0];
+                std::memcpy(row_w.data() + (size_t(r) * size_t(nb) + size_t(b)) * 16u, blk + 1, 16u);
+            }
+        }
+        cpu::mxfp4_raw_to_col(raw.data(), R, C, col_w.data(), col_a.data());
+
+        void * d_in_w = nullptr; void * d_in_a = nullptr;
+        void * d_out_w = nullptr; void * d_out_a = nullptr;
+        void * d_rt_w = nullptr; void * d_rt_a = nullptr;
+        check(cudaMalloc(&d_in_w, w_b)); check(cudaMalloc(&d_in_a, a_b));
+        check(cudaMalloc(&d_out_w, w_b)); check(cudaMalloc(&d_out_a, a_b));
+        check(cudaMalloc(&d_rt_w, w_b)); check(cudaMalloc(&d_rt_a, a_b));
+        check(cudaMemcpy(d_in_w, col_w.data(), w_b, cudaMemcpyHostToDevice));
+        check(cudaMemcpy(d_in_a, col_a.data(), a_b, cudaMemcpyHostToDevice));
+        tqllm_cuda::mxfp4_col_to_row(d_in_w, d_in_a, d_out_w, d_out_a, R, C, nullptr);
+        tqllm_cuda::mxfp4_row_to_col(d_out_w, d_out_a, d_rt_w, d_rt_a, R, C, nullptr);
+        check(cudaDeviceSynchronize());
+        std::vector<uint8_t> got_row_w(w_b), got_row_a(a_b), got_col_w(w_b), got_col_a(a_b);
+        check(cudaMemcpy(got_row_w.data(), d_out_w, w_b, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got_row_a.data(), d_out_a, a_b, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got_col_w.data(), d_rt_w, w_b, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got_col_a.data(), d_rt_a, a_b, cudaMemcpyDeviceToHost));
+        check(cudaFree(d_rt_a)); check(cudaFree(d_rt_w));
+        check(cudaFree(d_out_a)); check(cudaFree(d_out_w));
+        check(cudaFree(d_in_a)); check(cudaFree(d_in_w));
+        require(got_row_w == row_w && got_row_a == row_a,
+                "mxfp4_col_to_row bit-exact vs row-major for " + std::to_string(R) + "x" + std::to_string(C));
+        require(got_col_w == col_w && got_col_a == col_a,
+                "mxfp4_row_to_col bit-exact roundtrip for " + std::to_string(R) + "x" + std::to_string(C));
+    }
+
+    // 2) MixedExpertCache transparent down_col_major across prepare, transient scratch, promote_async_batch, and D2H demote.
+    const int layers = 1, experts = 10, slots = 4, hidden = 256, ff = 128;
+    const size_t up_raw_b = size_t(ff) * size_t(hidden / 32) * 17u;
+    const size_t dn_raw_b = size_t(hidden) * size_t(ff / 32) * 17u;
+    const size_t up_w_b = size_t(ff) * size_t(hidden / 2), up_a_b = size_t(ff) * size_t(hidden / 32);
+    const size_t dn_w_b = size_t(hidden) * size_t(ff / 2), dn_a_b = size_t(hidden) * size_t(ff / 32);
+    const size_t block = up_w_b + up_a_b + dn_w_b + dn_a_b;
+
+    std::vector<std::vector<uint8_t>> raw_up(static_cast<size_t>(experts)), raw_dn(static_cast<size_t>(experts));
+    std::vector<std::vector<char>> packed_col(static_cast<size_t>(experts), std::vector<char>(block));
+    for (int e = 0; e < experts; ++e) {
+        raw_up[size_t(e)].resize(up_raw_b);
+        raw_dn[size_t(e)].resize(dn_raw_b);
+        for (uint8_t & b : raw_up[size_t(e)]) b = uint8_t(rng() & 255u);
+        for (uint8_t & b : raw_dn[size_t(e)]) b = uint8_t(rng() & 255u);
+        for (size_t o = 0; o < up_raw_b; o += 17u) raw_up[size_t(e)][o] = uint8_t(124 + (rng() % 5));
+        for (size_t o = 0; o < dn_raw_b; o += 17u) raw_dn[size_t(e)][o] = uint8_t(124 + (rng() % 5));
+        // Pack HostTier block: up row-major split, down column-major split.
+        auto * base = reinterpret_cast<uint8_t *>(packed_col[size_t(e)].data());
+        const int nb_up = hidden / 32;
+        for (int r = 0; r < ff; ++r) {
+            for (int b = 0; b < nb_up; ++b) {
+                const uint8_t * blk = raw_up[size_t(e)].data() + (size_t(r) * size_t(nb_up) + size_t(b)) * 17u;
+                base[up_w_b + size_t(r) * size_t(nb_up) + size_t(b)] = blk[0];
+                std::memcpy(base + (size_t(r) * size_t(nb_up) + size_t(b)) * 16u, blk + 1, 16u);
+            }
+        }
+        cpu::mxfp4_raw_to_col(raw_dn[size_t(e)].data(), hidden, ff,
+                              base + up_w_b + up_a_b, base + up_w_b + up_a_b + dn_w_b);
+    }
+    auto payload = [&](int, int e) {
+        std::array<ExpertPayload, 3> pl{};
+        pl[0] = {0u, {nullptr, 0}};
+        pl[1] = {GGML_MXFP4, {reinterpret_cast<const char *>(raw_up[size_t(e)].data()), raw_up[size_t(e)].size()}};
+        pl[2] = {GGML_MXFP4, {reinterpret_cast<const char *>(raw_dn[size_t(e)].data()), raw_dn[size_t(e)].size()}};
+        return pl;
+    };
+
+    __half * dx = nullptr; __nv_bfloat16 * dy = nullptr; int * dids = nullptr;
+    check(cudaMalloc(reinterpret_cast<void **>(&dx), size_t(ff) * sizeof(__half)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dy), size_t(experts) * size_t(hidden) * sizeof(__nv_bfloat16)));
+    check(cudaMalloc(reinterpret_cast<void **>(&dids), size_t(experts) * sizeof(int)));
+    std::vector<__half> hx(static_cast<size_t>(ff));
+    for (int i = 0; i < ff; ++i) hx[size_t(i)] = __float2half_rn(0.05f * float((i % 13) - 6));
+    check(cudaMemcpy(dx, hx.data(), size_t(ff) * sizeof(__half), cudaMemcpyHostToDevice));
+
+    // Ground truth down matvec from standard row-major full-bank MixedExpertCache (no HostTier).
+    std::vector<uint16_t> ref_dn(size_t(experts) * size_t(hidden));
+    {
+        MixedExpertCache ref(layers, experts, hidden, ff, experts, size_t(128) << 20, payload, nullptr);
+        std::vector<int> all_ids(static_cast<size_t>(experts));
+        for (int e = 0; e < experts; ++e) all_ids[size_t(e)] = e;
+        const auto sl = ref.prepare(0, all_ids);
+        ref.wait_misses();
+        check(cudaMemcpy(dids, sl.data(), size_t(experts) * sizeof(int), cudaMemcpyHostToDevice));
+        const auto dn = ref.down();
+        dn.fmt->expert_matvec(dn, dx, dy, hidden, dids, 1, experts, false, nullptr);
+        check(cudaDeviceSynchronize());
+        check(cudaMemcpy(ref_dn.data(), dy, ref_dn.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    }
+
+    char * mem = nullptr;
+    check(cudaMallocHost(reinterpret_cast<void **>(&mem), size_t(experts) * block));
+    HostExpertTier tier(layers, experts, std::vector<size_t>{block}, mem, size_t(experts) * block,
+                        [&](int, int e, char * dst) { std::memcpy(dst, packed_col[size_t(e)].data(), block); }, 2);
+    {
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(128) << 20, payload, nullptr);
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        cache.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false);
+        cache.set_host_tier_down_col_major(true);
+        cache.set_miss_stream(ms);
+        require(cache.init_transient_scratch(4, block) > 0, "down_col_major: init transient scratch");
+
+        // A) prepare() from HostTier column-major -> GPU row-major bank (split miss_stream).
+        {
+            const auto sl = cache.prepare(0, {0, 1, 2, 3});
+            cache.wait_misses();
+            check(cudaMemcpy(dids, sl.data(), 4 * sizeof(int), cudaMemcpyHostToDevice));
+            const auto dn = cache.down();
+            dn.fmt->expert_matvec(dn, dx, dy, hidden, dids, 1, 4, false, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got(4u * size_t(hidden));
+            check(cudaMemcpy(got.data(), dy, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got.data(), ref_dn.data(), got.size() * sizeof(uint16_t)) == 0,
+                    "down_col_major: prepare() GPU down matvec matches row-major reference bitwise");
+        }
+
+        // B) stage_transient_scratch() on experts {4,5} (group 0) and {6,7} (group 1).
+        {
+            HostExpertTier::CpuLaneFetch fc{};
+            cache.begin_cpu_lane_fetch(0, {4, 5, 6, 7}, fc);
+            cache.finish_cpu_lane_fetch(fc);
+            for (int w = 0; w < 2; ++w) {
+                const auto tb = cache.stage_transient_scratch(
+                    0, {4 + 2 * w, 5 + 2 * w}, {fc.ptrs[size_t(2 * w)], fc.ptrs[size_t(2 * w + 1)]}, w);
+                cache.wait_transient_scratch(w);
+                const int hslots[2] = {tb.slot_base, tb.slot_base + 1};
+                check(cudaMemcpyAsync(dids, hslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+                tb.down.fmt->expert_matvec(tb.down, dx, dy, hidden, dids, 1, 2, false, nullptr);
+                cache.release_transient_scratch(w);
+                check(cudaDeviceSynchronize());
+                std::vector<uint16_t> got(2u * size_t(hidden));
+                check(cudaMemcpy(got.data(), dy, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                require(std::memcmp(got.data(), ref_dn.data() + size_t(4 + 2 * w) * size_t(hidden),
+                                    got.size() * sizeof(uint16_t)) == 0,
+                        "down_col_major: transient scratch GPU down matvec matches reference bitwise");
+            }
+            cache.release_host_tier_pins();
+        }
+
+        // C) Mixed ptr_row_major wave in stage_transient_scratch(): expert 4 col-major (0) + expert 5 row-major (1)
+        //    in a single wave must both match the row-major GPU reference bitwise.
+        {
+            std::vector<char> packed_row5 = packed_col[5];
+            auto * dn_base = reinterpret_cast<uint8_t *>(packed_row5.data()) + up_w_b + up_a_b;
+            const int nb_dn = ff / 32;
+            for (int r = 0; r < hidden; ++r) {
+                for (int b = 0; b < nb_dn; ++b) {
+                    const uint8_t * blk = raw_dn[5].data() + (size_t(r) * size_t(nb_dn) + size_t(b)) * 17u;
+                    dn_base[dn_w_b + size_t(r) * size_t(nb_dn) + size_t(b)] = blk[0];
+                    std::memcpy(dn_base + (size_t(r) * size_t(nb_dn) + size_t(b)) * 16u, blk + 1, 16u);
+                }
+            }
+            char * pinned_row5 = nullptr;
+            check(cudaMallocHost(reinterpret_cast<void **>(&pinned_row5), block));
+            std::memcpy(pinned_row5, packed_row5.data(), block);
+            HostExpertTier::CpuLaneFetch f4{};
+            cache.begin_cpu_lane_fetch(0, {4}, f4);
+            cache.finish_cpu_lane_fetch(f4);
+            const uint8_t rm[2] = {0u, 1u};
+            const auto tb = cache.stage_transient_scratch(0, {4, 5}, {f4.ptrs[0], pinned_row5}, 0, rm);
+            cache.wait_transient_scratch(0);
+            const int hslots[2] = {tb.slot_base, tb.slot_base + 1};
+            check(cudaMemcpyAsync(dids, hslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+            tb.down.fmt->expert_matvec(tb.down, dx, dy, hidden, dids, 1, 2, false, nullptr);
+            cache.release_transient_scratch(0);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got(2u * size_t(hidden));
+            check(cudaMemcpy(got.data(), dy, got.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got.data(), ref_dn.data() + 4u * size_t(hidden),
+                                2u * size_t(hidden) * sizeof(uint16_t)) == 0,
+                    "down_col_major: mixed ptr_row_major (col+row) wave matches reference bitwise");
+            cache.release_host_tier_pins();
+            check(cudaFreeHost(pinned_row5));
+        }
+
+        cache.set_miss_stream(nullptr);
+        check(cudaStreamDestroy(ms));
+    }
+
+    // D) Invariant rejection: set_host_tier_down_col_major(true) cannot pair with tier_prefetch=true (either order).
+    {
+        MixedExpertCache c1(layers, experts, hidden, ff, slots, size_t(128) << 20, payload, nullptr);
+        c1.set_host_tier_down_col_major(true);
+        bool threw1 = false;
+        try { c1.set_host_tier(&tier, /*prefetch=*/true, /*copy_back=*/true, /*scan_bypass=*/false); }
+        catch (const std::invalid_argument &) { threw1 = true; }
+        require(threw1, "down_col_major: set_host_tier(prefetch=true) rejected when col_major set first");
+
+        MixedExpertCache c2(layers, experts, hidden, ff, slots, size_t(128) << 20, payload, nullptr);
+        c2.set_host_tier(&tier, /*prefetch=*/true, /*copy_back=*/true, /*scan_bypass=*/false);
+        bool threw2 = false;
+        try { c2.set_host_tier_down_col_major(true); }
+        catch (const std::invalid_argument &) { threw2 = true; }
+        require(threw2, "down_col_major: set_host_tier_down_col_major(true) rejected when prefetch=true set first");
+    }
+
+    // E) Strict D2H demote roundtrip + cross-stream s.drip / attach_external_transient_scratch interleaving
+    //    using a small 5-block tier so evicted VRAM residents MUST undergo GPU row->col + D2H copy.
+    {
+        char * small_mem = nullptr;
+        check(cudaMallocHost(reinterpret_cast<void **>(&small_mem), 5u * block));
+        HostExpertTier small_tier(layers, experts, std::vector<size_t>{block}, small_mem, 5u * block,
+                                  [&](int, int e, char * dst) { std::memcpy(dst, packed_col[size_t(e)].data(), block); }, 2);
+        MixedExpertCache cache(layers, experts, hidden, ff, slots, size_t(128) << 20, payload, nullptr);
+        cudaStream_t ms; check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking));
+        cache.set_host_tier(&small_tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false);
+        cache.set_host_tier_down_col_major(true);
+        cache.set_miss_stream(ms);
+
+        (void) cache.prepare(0, {0, 1, 2, 3});
+        cache.wait_misses();
+        check(cudaDeviceSynchronize());
+        small_tier.complete(small_tier.mark() + 1);
+        // Overwrite all 5 small_tier blocks with {4, 5, 6, 7, 8} so {0, 1, 2, 3} are ONLY in VRAM.
+        {
+            HostExpertTier::CpuLaneFetch ffill{};
+            cache.begin_cpu_lane_fetch(0, {4, 5, 6, 7, 8}, ffill);
+            cache.finish_cpu_lane_fetch(ffill);
+            cache.release_host_tier_pins();
+            check(cudaDeviceSynchronize());
+            small_tier.complete(small_tier.mark() + 1);
+        }
+        require(small_tier.peek(0, 0) < 0, "down_col_major D2H: expert 0 only in VRAM before demote");
+
+        // 1) Interleave live async promote_async_batch on s.drip with immediate attach_external_transient_scratch +
+        //    stage_transient_scratch on s.miss_stream (no quiesce_drip between them): exercises down_trans_ev sync.
+        int dev = 0, coherent = 0; check(cudaGetDevice(&dev));
+        if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
+        if (!coherent) {
+            const auto before_res = cache.resident_experts(0);
+            const uint64_t dem_before = cache.stats().demote_copies;
+            require(cache.promote_async_batch({{0, 8, false}}, 0) == 1, "down_col_major: promote_async_batch issued 1");
+            require(cache.stats().demote_copies > dem_before, "down_col_major: promote_async_batch executed live D2H demote");
+
+            // Immediately attach external transient scratch while s.drip may still be transposing in down_trans_dev.
+            // Use {6, 7} (MRU in small_tier; LRU 4 may have just been evicted to receive the D2H-demoted resident).
+            void * ext_dev = nullptr;
+            const size_t ext_bytes = 4u * block + 6u * (size_t(65536) + 256u);
+            check(cudaMalloc(&ext_dev, ext_bytes));
+            cache.attach_external_transient_scratch(ext_dev, ext_bytes, 4);
+            std::vector<const char *> ext_ptrs;
+            std::vector<int> ext_blks;
+            cache.pin_host_tier_ram_hits_ext(0, {6, 7}, ext_ptrs, ext_blks);
+            require(ext_ptrs.size() == 2 && ext_ptrs[0] && ext_ptrs[1], "down_col_major: pinned {6,7} during live drip");
+            const auto tb = cache.stage_transient_scratch(0, {6, 7}, ext_ptrs, 0);
+            cache.wait_transient_scratch(0);
+            const int hslots[2] = {tb.slot_base, tb.slot_base + 1};
+            check(cudaMemcpyAsync(dids, hslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+            tb.down.fmt->expert_matvec(tb.down, dx, dy, hidden, dids, 1, 2, false, nullptr);
+            cache.release_transient_scratch(0);
+            cache.unpin_host_tier_ext(0, ext_blks);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got67(2u * size_t(hidden));
+            check(cudaMemcpy(got67.data(), dy, got67.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got67.data(), ref_dn.data() + 6u * size_t(hidden),
+                                got67.size() * sizeof(uint16_t)) == 0,
+                    "down_col_major: interleaved external transient scratch matches reference bitwise");
+            cache.detach_external_transient_scratch();
+            check(cudaFree(ext_dev));
+
+            require(cache.quiesce_drip_noexcept(), "down_col_major: quiesce_drip_noexcept");
+            int ev = -1;
+            for (int id : before_res) if (!cache.resident(0, id)) { ev = id; break; }
+            require(ev >= 0, "down_col_major: found evicted resident");
+            const char * dem_ptr = small_tier.peek_ptr(0, ev);
+            require(dem_ptr != nullptr && std::memcmp(dem_ptr, packed_col[size_t(ev)].data(), block) == 0,
+                    "down_col_major: promote_async D2H demoted exact column-major down bytes");
+            // Verify promoted expert 8 produces bit-exact GPU down output.
+            const auto sl8 = cache.prepare(0, {8});
+            check(cudaMemcpy(dids, sl8.data(), sizeof(int), cudaMemcpyHostToDevice));
+            const auto dn = cache.down();
+            dn.fmt->expert_matvec(dn, dx, dy, hidden, dids, 1, 1, false, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got8(static_cast<size_t>(hidden));
+            check(cudaMemcpy(got8.data(), dy, got8.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got8.data(), ref_dn.data() + 8u * size_t(hidden), got8.size() * sizeof(uint16_t)) == 0,
+                    "down_col_major: promoted expert 8 GPU down matvec matches reference bitwise");
+        }
+
+        // 2) prepare() D2H demote on miss_stream writes exact column-major down bytes.
+        const auto res_now = cache.resident_experts(0);
+        int victim_cand = -1;
+        for (int id : res_now) if (small_tier.peek(0, id) < 0) { victim_cand = id; break; }
+        if (victim_cand >= 0) {
+            (void) cache.prepare(0, {4, 5, 6, 7});
+            cache.wait_misses();
+            const char * p = small_tier.peek_ptr(0, victim_cand);
+            require(p != nullptr && std::memcmp(p, packed_col[size_t(victim_cand)].data(), block) == 0,
+                    "down_col_major: prepare() D2H demoted exact column-major down bytes");
+        }
+        // 3) clear() rejects active async tier fetches and safely drains in-flight transient scratch on miss_stream.
+        {
+            std::vector<char> rstage(block, 0);
+            HostExpertTier::ReadIntoJob rjob{};
+            cache.begin_host_tier_read_into(0, {0}, rstage.data(), block, /*admit_free=*/false, rjob);
+            bool clear_threw = false;
+            try { cache.clear(); } catch (const std::logic_error &) { clear_threw = true; }
+            require(clear_threw, "down_col_major: clear() refuses active async ReadIntoJob");
+            cache.finish_host_tier_read_into(rjob);
+            cache.unpin_host_tier_ext(0, rjob.ext_blocks);
+
+            (void) cache.init_transient_scratch(4, block);
+            std::vector<const char *> st_ptrs;
+            std::vector<int> st_blks;
+            cache.pin_host_tier_ram_hits_ext(0, {4, 5}, st_ptrs, st_blks);
+            require(st_ptrs.size() == 2 && st_ptrs[0] && st_ptrs[1], "down_col_major clear: pinned {4,5}");
+            (void) cache.stage_transient_scratch(0, {4, 5}, st_ptrs, 0);
+            // Intentionally skip wait_transient_scratch(): clear() must synchronize miss_stream + down_trans_ev.
+            cache.clear();
+            cache.unpin_host_tier_ext(0, st_blks);
+            // Cache remains usable after clear() and rebuilds banks with bit-exact down output.
+            const auto sl_post = cache.prepare(0, {4});
+            cache.wait_misses();
+            check(cudaMemcpy(dids, sl_post.data(), sizeof(int), cudaMemcpyHostToDevice));
+            const auto dn = cache.down();
+            dn.fmt->expert_matvec(dn, dx, dy, hidden, dids, 1, 1, false, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got4(static_cast<size_t>(hidden));
+            check(cudaMemcpy(got4.data(), dy, got4.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got4.data(), ref_dn.data() + 4u * size_t(hidden), got4.size() * sizeof(uint16_t)) == 0,
+                    "down_col_major: prepare after clear() matches reference bitwise");
+        }
+        cache.set_miss_stream(nullptr);
+        check(cudaStreamDestroy(ms));
+        check(cudaFreeHost(small_mem));
+    }
+
+    check(cudaFreeHost(mem));
+    check(cudaFree(dids)); check(cudaFree(dy)); check(cudaFree(dx));
+}
+
 int main() {
-    try { run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); run_promote_async_batch(); }
+    try { run(48, 40, false); run(8, 60, true); run(8, 60, true, false); run_scan_bypass(false, true); run_scan_bypass(true, true); run_scan_bypass(false, true, true); run_scan_bypass(false, false); run_cpu_lane_api(); run_transient_scratch(); run_promote_async(); run_promote_async_batch(); run_mxfp4_down_col_major(); }
     catch (const std::exception & e) { std::fprintf(stderr, "host_tier_cache: FAIL %s\n", e.what()); return 1; }
     std::printf("host_tier_cache: ok\n");
     return 0;

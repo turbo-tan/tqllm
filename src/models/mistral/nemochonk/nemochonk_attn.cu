@@ -179,17 +179,18 @@ __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __
     }
 }
 
-// Shared-KV 16-head x 256-dim MQA with optional Split-K (NemoChonk Nano & Flash geometry).
-// 8 warps (256 threads) per block: each warp handles 2 Q heads; all 16 Q heads share one coalesced
+// Shared-KV 16-head-group x 256-dim MQA with optional Split-K (NemoChonk Nano n_head=16 & Flash n_head=32).
+// 8 warps (256 threads) per block: each warp handles 2 Q heads; 16 Q heads share one coalesced
 // 8-key BF16 SMEM tile (16x less K/V global DRAM bandwidth than 1-block-per-head).
 template <bool kSparse, bool kSplit>
 __global__ void __launch_bounds__(256) dsa_mqa_16x256_k(
         const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k_cache,
         const __nv_bfloat16 * __restrict__ v_cache, const int * __restrict__ topk_ids,
         float * __restrict__ out, float * __restrict__ split_buf,
-        int pos, int top_k, int splits, float scale) {
+        int n_head, int pos, int top_k, int splits, float scale) {
     const int sp = kSplit ? int(blockIdx.x) : 0;
-    const int t = kSplit ? int(blockIdx.y) : int(blockIdx.x);
+    const int t = int(blockIdx.y);
+    const int hg = kSplit ? int(blockIdx.z) : int(blockIdx.x);
     const int warp = threadIdx.x >> 5;  // 0..7
     const int lane = threadIdx.x & 31;  // 0..31
 
@@ -202,10 +203,10 @@ __global__ void __launch_bounds__(256) dsa_mqa_16x256_k(
     const int split_lo = sp * chunk_k;
     const int split_hi = min(n_sel, split_lo + chunk_k);
 
-    const int h0 = warp * 2;
+    const int h0 = hg * 16 + warp * 2;
     const int h1 = h0 + 1;
-    const float * q0_p = q + (size_t(t) * 16u + size_t(h0)) * 256u + lane * 8;
-    const float * q1_p = q + (size_t(t) * 16u + size_t(h1)) * 256u + lane * 8;
+    const float * q0_p = q + (size_t(t) * size_t(n_head) + size_t(h0)) * 256u + lane * 8;
+    const float * q1_p = q + (size_t(t) * size_t(n_head) + size_t(h1)) * 256u + lane * 8;
 
     const float4 q0a = *reinterpret_cast<const float4 *>(q0_p);
     const float4 q0b = *reinterpret_cast<const float4 *>(q0_p + 4);
@@ -302,15 +303,15 @@ __global__ void __launch_bounds__(256) dsa_mqa_16x256_k(
         const bool nan1 = isnan(m1) || isnan(l1);
         const float inv0 = nan0 ? NAN : ((l0 > 0.0f) ? (1.0f / l0) : 0.0f);
         const float inv1 = nan1 ? NAN : ((l1 > 0.0f) ? (1.0f / l1) : 0.0f);
-        float * out0 = out + (size_t(t) * 16u + size_t(h0)) * 256u + lane * 8;
-        float * out1 = out + (size_t(t) * 16u + size_t(h1)) * 256u + lane * 8;
+        float * out0 = out + (size_t(t) * size_t(n_head) + size_t(h0)) * 256u + lane * 8;
+        float * out1 = out + (size_t(t) * size_t(n_head) + size_t(h1)) * 256u + lane * 8;
         *reinterpret_cast<float4 *>(out0)     = make_float4(o0[0] * inv0, o0[1] * inv0, o0[2] * inv0, o0[3] * inv0);
         *reinterpret_cast<float4 *>(out0 + 4) = make_float4(o0[4] * inv0, o0[5] * inv0, o0[6] * inv0, o0[7] * inv0);
         *reinterpret_cast<float4 *>(out1)     = make_float4(o1[0] * inv1, o1[1] * inv1, o1[2] * inv1, o1[3] * inv1);
         *reinterpret_cast<float4 *>(out1 + 4) = make_float4(o1[4] * inv1, o1[5] * inv1, o1[6] * inv1, o1[7] * inv1);
     } else {
-        float * dst0 = split_buf + ((size_t(t) * size_t(splits) + size_t(sp)) * 16u + size_t(h0)) * size_t(kDsaMqaSplitStride);
-        float * dst1 = split_buf + ((size_t(t) * size_t(splits) + size_t(sp)) * 16u + size_t(h1)) * size_t(kDsaMqaSplitStride);
+        float * dst0 = split_buf + ((size_t(t) * size_t(splits) + size_t(sp)) * size_t(n_head) + size_t(h0)) * size_t(kDsaMqaSplitStride);
+        float * dst1 = split_buf + ((size_t(t) * size_t(splits) + size_t(sp)) * size_t(n_head) + size_t(h1)) * size_t(kDsaMqaSplitStride);
         *reinterpret_cast<float4 *>(dst0 + lane * 8)     = make_float4(o0[0], o0[1], o0[2], o0[3]);
         *reinterpret_cast<float4 *>(dst0 + lane * 8 + 4) = make_float4(o0[4], o0[5], o0[6], o0[7]);
         *reinterpret_cast<float4 *>(dst1 + lane * 8)     = make_float4(o1[0], o1[1], o1[2], o1[3]);
@@ -322,7 +323,8 @@ __global__ void __launch_bounds__(256) dsa_mqa_16x256_k(
     }
 }
 
-__global__ void dsa_mqa_16x256_merge_k(const float * __restrict__ split_buf, float * __restrict__ out, int splits) {
+__global__ void dsa_mqa_16x256_merge_k(const float * __restrict__ split_buf, float * __restrict__ out,
+                                       int n_head, int splits) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int d = threadIdx.x;  // 0..255
@@ -333,9 +335,10 @@ __global__ void dsa_mqa_16x256_merge_k(const float * __restrict__ split_buf, flo
     __shared__ float s_inv_l;
     __shared__ int s_any_nan;
 
-    const size_t t_base = size_t(t) * size_t(splits) * 16u * size_t(kDsaMqaSplitStride);
+    const size_t nh = size_t(n_head);
+    const size_t t_base = size_t(t) * size_t(splits) * nh * size_t(kDsaMqaSplitStride);
     if (d < splits) {
-        const float * sb = split_buf + t_base + (size_t(d) * 16u + size_t(h)) * size_t(kDsaMqaSplitStride);
+        const float * sb = split_buf + t_base + (size_t(d) * nh + size_t(h)) * size_t(kDsaMqaSplitStride);
         s_m[d] = sb[256];
         s_l[d] = sb[257];
     }
@@ -366,36 +369,37 @@ __global__ void dsa_mqa_16x256_merge_k(const float * __restrict__ split_buf, flo
     for (int sp = 0; sp < splits; ++sp) {
         const float w = s_w[sp];
         if (w != 0.0f) {
-            const float * sb = split_buf + t_base + (size_t(sp) * 16u + size_t(h)) * size_t(kDsaMqaSplitStride);
+            const float * sb = split_buf + t_base + (size_t(sp) * nh + size_t(h)) * size_t(kDsaMqaSplitStride);
             acc += w * sb[d];
         }
     }
-    out[(size_t(t) * 16u + size_t(h)) * 256u + size_t(d)] = s_any_nan ? NAN : (acc * s_inv_l);
+    out[(size_t(t) * nh + size_t(h)) * 256u + size_t(d)] = s_any_nan ? NAN : (acc * s_inv_l);
 }
 
-// Fast coalesced warp-per-key indexer scoring for NemoChonk Nano & Flash (idx_dim=128, idx_n_head=4).
-// Reads each BF16 ik_cache row ONCE via 64-bit coalesced loads and scores up to 8 query tokens x 4 heads.
-__global__ void __launch_bounds__(128) dsa_indexer_scores_128x4_k(
+// Fast coalesced warp-per-key indexer scoring for NemoChonk Nano (idx_n_head=4, tile=8) & Flash (idx_n_head=8, tile=4).
+// Reads each BF16 ik_cache row ONCE via 64-bit coalesced loads and scores up to kTileT query tokens x kIdxH heads.
+template <int kIdxH, int kTileT>
+__global__ void __launch_bounds__(128) dsa_indexer_scores_128_k(
         const float * __restrict__ iq, const float * __restrict__ iw,
         const __nv_bfloat16 * __restrict__ ik_cache, float * __restrict__ scores_buf,
         int pos, int n, int seq_len) {
-    const int t0 = int(blockIdx.y) * 8;
-    const int nt = min(8, n - t0);
+    const int t0 = int(blockIdx.y) * kTileT;
+    const int nt = min(kTileT, n - t0);
     const int warp = threadIdx.x >> 5;  // 0..3
     const int lane = threadIdx.x & 31;  // 0..31
     const int j = int(blockIdx.x) * 4 + warp;
 
     extern __shared__ __align__(16) float sh[];
-    float * s_iq = sh;                   // [nt * 4 * 128] (<= 16 KiB)
-    float * s_iw = s_iq + nt * 4 * 128;  // [nt * 4]
+    float * s_iq = sh;                        // [nt * kIdxH * 128] (<= 16 KiB)
+    float * s_iw = s_iq + nt * kIdxH * 128;   // [nt * kIdxH]
 
-    constexpr float kWScale = 0.04419417382415922f;  // rsqrtf(4 * 128) = 1 / (16 * sqrt(2))
-    const int q_elems = nt * 512;
-    const float * iq_base = iq + size_t(t0) * 512u;
+    const float w_scale = rsqrtf(float(kIdxH * 128));
+    const int q_elems = nt * (kIdxH * 128);
+    const float * iq_base = iq + size_t(t0) * size_t(kIdxH * 128);
     for (int i = threadIdx.x; i < q_elems; i += 128) s_iq[i] = iq_base[i];
-    const int w_elems = nt * 4;
-    const float * iw_base = iw + size_t(t0) * 4u;
-    for (int i = threadIdx.x; i < w_elems; i += 128) s_iw[i] = iw_base[i] * kWScale;
+    const int w_elems = nt * kIdxH;
+    const float * iw_base = iw + size_t(t0) * size_t(kIdxH);
+    for (int i = threadIdx.x; i < w_elems; i += 128) s_iw[i] = iw_base[i] * w_scale;
     __syncthreads();
 
     if (j >= seq_len) return;
@@ -417,22 +421,14 @@ __global__ void __launch_bounds__(128) dsa_indexer_scores_128x4_k(
             if (lane == 0) scores_buf[size_t(t0 + t) * size_t(seq_len) + size_t(j)] = kNegInf;
             continue;
         }
-        const float4 q0 = reinterpret_cast<const float4 *>(s_iq + (t * 4 + 0) * 128)[lane];
-        const float4 q1 = reinterpret_cast<const float4 *>(s_iq + (t * 4 + 1) * 128)[lane];
-        const float4 q2 = reinterpret_cast<const float4 *>(s_iq + (t * 4 + 2) * 128)[lane];
-        const float4 q3 = reinterpret_cast<const float4 *>(s_iq + (t * 4 + 3) * 128)[lane];
-
-        const float d0 = warp_sum(q0.x * f01.x + q0.y * f01.y + q0.z * f23.x + q0.w * f23.y);
-        const float d1 = warp_sum(q1.x * f01.x + q1.y * f01.y + q1.z * f23.x + q1.w * f23.y);
-        const float d2 = warp_sum(q2.x * f01.x + q2.y * f01.y + q2.z * f23.x + q2.w * f23.y);
-        const float d3 = warp_sum(q3.x * f01.x + q3.y * f01.y + q3.z * f23.x + q3.w * f23.y);
-
+        float total = 0.0f;
+#pragma unroll
+        for (int h = 0; h < kIdxH; ++h) {
+            const float4 qv = reinterpret_cast<const float4 *>(s_iq + (t * kIdxH + h) * 128)[lane];
+            const float dh = warp_sum(qv.x * f01.x + qv.y * f01.y + qv.z * f23.x + qv.w * f23.y);
+            if (lane == 0 && dh > 0.0f) total += dh * s_iw[t * kIdxH + h];
+        }
         if (lane == 0) {
-            float total = 0.0f;
-            if (d0 > 0.0f) total += d0 * s_iw[t * 4 + 0];
-            if (d1 > 0.0f) total += d1 * s_iw[t * 4 + 1];
-            if (d2 > 0.0f) total += d2 * s_iw[t * 4 + 2];
-            if (d3 > 0.0f) total += d3 * s_iw[t * 4 + 3];
             scores_buf[size_t(t0 + t) * size_t(seq_len) + size_t(j)] = total;
         }
     }
@@ -810,23 +806,25 @@ void launch_dsa_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
     if (head_dim < 1 || head_dim > 512)
         throw std::invalid_argument(std::string("nemochonk: ") + tag + " head_dim out of range [1, 512]");
 
-    if (n_head == 16 && head_dim == 256) {
+    if ((n_head % 16) == 0 && head_dim == 256) {
+        const unsigned n_groups = unsigned(n_head / 16);
         const int max_sel = kSparse ? ((pos + n > top_k) ? top_k : (pos + n)) : (pos + n);
         const bool use_split = (split_scratch != nullptr && n <= kDsaMqaMaxSplitTokens && max_sel >= 512);
         if (use_split) {
             int splits = (n <= 2) ? 16 : (n <= 4) ? 12 : 8;
             splits = std::min(splits, kDsaMqaMaxSplits);
             splits = std::max(2, std::min(splits, max_sel / 64));
-            const dim3 grid{unsigned(splits), unsigned(n)};
+            const dim3 grid{unsigned(splits), unsigned(n), n_groups};
             dsa_mqa_16x256_k<kSparse, true><<<grid, 256, 0, s>>>(
-                q, k_cache, v_cache, topk_ids, out, split_scratch, pos, top_k, splits, scale);
+                q, k_cache, v_cache, topk_ids, out, split_scratch, n_head, pos, top_k, splits, scale);
             check_attn_launch(tag);
-            dsa_mqa_16x256_merge_k<<<dim3(16u, unsigned(n)), 256, 0, s>>>(split_scratch, out, splits);
+            dsa_mqa_16x256_merge_k<<<dim3(unsigned(n_head), unsigned(n)), 256, 0, s>>>(
+                split_scratch, out, n_head, splits);
             check_attn_launch("dsa_mqa_16x256_merge");
             return;
         }
-        dsa_mqa_16x256_k<kSparse, false><<<unsigned(n), 256, 0, s>>>(
-            q, k_cache, v_cache, topk_ids, out, nullptr, pos, top_k, 1, scale);
+        dsa_mqa_16x256_k<kSparse, false><<<dim3(n_groups, unsigned(n)), 256, 0, s>>>(
+            q, k_cache, v_cache, topk_ids, out, nullptr, n_head, pos, top_k, 1, scale);
         check_attn_launch(tag);
         return;
     }
@@ -867,8 +865,14 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
         const int nt_max = (n < 8) ? n : 8;
         const size_t smem = size_t(nt_max * (4 * 128 + 4)) * sizeof(float);
         const dim3 grid(unsigned((seq_len + 3) / 4), unsigned((n + 7) / 8));
-        dsa_indexer_scores_128x4_k<<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len);
+        dsa_indexer_scores_128_k<4, 8><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len);
         check_attn_launch("dsa_indexer_scores_128x4");
+    } else if (idx_dim == 128 && idx_n_head == 8) {
+        const int nt_max = (n < 4) ? n : 4;
+        const size_t smem = size_t(nt_max * (8 * 128 + 8)) * sizeof(float);
+        const dim3 grid(unsigned((seq_len + 3) / 4), unsigned((n + 3) / 4));
+        dsa_indexer_scores_128_k<8, 4><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len);
+        check_attn_launch("dsa_indexer_scores_128x8");
     } else {
         const size_t smem = size_t(idx_n_head * idx_dim + idx_n_head) * sizeof(float);
         if (smem > 48u * 1024u)
@@ -878,7 +882,7 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
         check_attn_launch("dsa_indexer_scores");
     }
 
-    if (topk_scratch != nullptr && seq_len > 16384 && pos + 1 > top_k) {
+    if (topk_scratch != nullptr && pos + 1 > top_k && (seq_len > 16384 || (n <= 8 && seq_len > 4096))) {
         const dim3 mb_grid{unsigned(kDsaTopkBlocks), unsigned(n)};
         dsa_topk_zero_hist_k<<<unsigned(n), 256, 0, s>>>(topk_scratch);
         dsa_topk_mb_hist_k<0><<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, pos, seq_len);

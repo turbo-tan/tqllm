@@ -463,8 +463,8 @@ uint64_t MixedExpertCache::prefetch_used() const { return state_->prefetch_used;
 void MixedExpertCache::set_prepacked(Prepacked p, bool registered) { state_->prepacked = std::move(p); state_->registered = registered; }
 void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool copy_back, bool scan_bypass, bool decode_exclusive) {
     auto & s = *state_;
-    if (s.tier && s.tier->cpu_lane_fetch_active())
-        throw std::logic_error("mixed cache: cannot replace host tier during active cpu lane fetch");
+    if (s.tier && (s.tier->cpu_lane_fetch_active() || s.tier->read_into_active()))
+        throw std::logic_error("mixed cache: cannot replace host tier during active async fetch");
     cudaError_t err = cudaSuccess;
     auto record = [&](cudaError_t e) { if (err == cudaSuccess && e != cudaSuccess) err = e; };
     if (s.drip_flying && s.drip) record(cudaStreamSynchronize(s.drip));
@@ -476,6 +476,10 @@ void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool 
         if (s.tier && err == cudaSuccess) s.tier->complete(s.tier->mark() + 1);
     }
     s.tier_clear_evs();
+    if (s.down_trans_used && s.down_trans_ev) {
+        record(cudaEventSynchronize(s.down_trans_ev));
+        s.down_trans_used = false;
+    }
     if (err != cudaSuccess) tier = nullptr;
     if (!tier) {
         s.scratch_done_valid[0] = s.scratch_done_valid[1] = false;
@@ -484,6 +488,8 @@ void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool 
     } else {
         s.prepacked = [tier](int layer, int id) -> const char * { return tier->find(layer, id); };
     }
+    if (tier && prefetch && s.tier_down_col_major)
+        throw std::invalid_argument("mixed cache: down_col_major is incompatible with tier prefetch");
     s.registered = tier != nullptr;
     s.tier = tier;
     s.tier_prefetch = tier && prefetch;
@@ -493,6 +499,24 @@ void MixedExpertCache::set_host_tier(HostExpertTier * tier, bool prefetch, bool 
     s.prefill_admit_mask.clear();
     s.prefill_admit_rem.clear();
     checked(err);
+}
+void MixedExpertCache::set_host_tier_down_col_major(bool enabled) {
+    auto & s = *state_;
+    if (enabled && s.tier && (s.tier_prefetch || !s.registered))
+        throw std::invalid_argument("mixed cache: down_col_major requires registered demand-only host tier");
+    if (s.drip_flying && s.drip) checked(cudaStreamSynchronize(s.drip));
+    if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
+    checked(cudaStreamSynchronize(s.stream));
+    s.down_trans_used = false;
+    s.tier_down_col_major = enabled;
+    if (enabled) {
+        size_t max_need = 0;
+        for (const auto & kv : s.banks) {
+            if (s.layer_down_col_major(*kv.second))
+                max_need = std::max(max_need, kv.second->stride[2] + kv.second->aux_stride[2]);
+        }
+        if (max_need > 0) (void) s.ensure_down_trans_buf(max_need, /*allow_fail=*/true);
+    }
 }
 HostExpertTier * MixedExpertCache::host_tier() const { return state_->tier; }
 bool MixedExpertCache::scan_bypass() const { return state_->tier != nullptr && state_->tier_scan_bypass; }
@@ -562,6 +586,23 @@ bool MixedExpertCache::needs_regrow() const {
     }
     return false;
 }
+namespace {
+void refill_released_bank(MixedExpertCache & cache, HostExpertTier * tier, int l, const std::vector<int> & held) {
+    if (held.empty()) return;
+    size_t seed_n = held.size();
+    if (tier) {
+        const int act = tier->class_active_blocks(l);
+        if (act > 0 && seed_n > size_t(act)) seed_n = size_t(act);
+    }
+    std::vector<int> seed(held.begin(), held.begin() + ptrdiff_t(seed_n));
+    (void) cache.prepare(l, seed);
+    cache.wait_misses();
+    if (seed_n < held.size()) {
+        cache.queue_refill(l, std::vector<int>(held.begin() + ptrdiff_t(seed_n), held.end()));
+    }
+}
+}  // namespace
+
 int MixedExpertCache::regrow(size_t keep_free) {
     auto & s = *state_; s.drip_quiesce(); if (s.layer_target.empty()) return 0;
     // the targets go back to the plan: a shrink_to_free for an earlier request's state (a kept K/V grown for a longer
@@ -573,7 +614,12 @@ int MixedExpertCache::regrow(size_t keep_free) {
     // let the bank refill take the freed memory first, and decode then built those layers' banks by evicting others
     for (int l = 0; l < s.layers; ++l) {
         const auto it = s.banks.find(l);
-        if (it == s.banks.end() || it->second->cap >= s.layer_target[size_t(l)]) continue;
+        if (it == s.banks.end()) {
+            if (!s.layer_cap.empty()) s.layer_cap[size_t(l)] = s.layer_target[size_t(l)];
+            if (l < int(s.planned.size())) s.planned[size_t(l)] = 0;
+            continue;
+        }
+        if (it->second->cap >= s.layer_target[size_t(l)]) continue;
         size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
         const size_t grow = size_t(s.layer_target[size_t(l)] - it->second->cap) * s.slot_bytes(l);
         if (fr < keep_free + grow) continue;
@@ -584,7 +630,7 @@ int MixedExpertCache::regrow(size_t keep_free) {
         s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = s.layer_target[size_t(l)];
         if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
         s.planned[size_t(l)] = 1;  // built at the target, not sized again by choose_cap
-        if (!held.empty()) { (void) prepare(l, held); wait_misses(); }
+        refill_released_bank(*this, s.tier, l, held);
     }
     return n;
 }
@@ -614,9 +660,23 @@ int MixedExpertCache::shrink_to_free(size_t need, int floor_slots, bool preserve
         s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = next[size_t(l)];
         if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
         s.planned[size_t(l)] = 1;  // built at this size, not sized again by choose_cap
-        if (!held.empty()) { (void) prepare(l, held); wait_misses(); }
+        refill_released_bank(*this, s.tier, l, held);
     }
     return n;
+}
+void MixedExpertCache::cap_unbuilt_layers(const std::vector<int> & caps) {
+    auto & s = *state_;
+    if (int(caps.size()) != s.layers) throw std::invalid_argument("mixed cache: unbuilt caps need one count per layer");
+    if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);
+    for (int l = 0; l < s.layers; ++l) {
+        if (s.banks.count(l)) continue;
+        const int hi_c = !s.layer_plan.empty() ? s.layer_plan[size_t(l)] : s.experts;
+        const int lo_c = !s.layer_floor.empty() ? s.layer_floor[size_t(l)] : 1;
+        const int c = std::clamp(caps[size_t(l)], lo_c, hi_c);
+        s.layer_cap[size_t(l)] = std::min(s.layer_cap[size_t(l)], c);
+        if (!s.layer_target.empty()) s.layer_target[size_t(l)] = std::min(s.layer_target[size_t(l)], c);
+        if (l < int(s.planned.size())) s.planned[size_t(l)] = 0;
+    }
 }
 int MixedExpertCache::grow_into(size_t keep_free, int max_slots) {
     auto & s = *state_; s.drip_quiesce();
@@ -1053,6 +1113,8 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
         std::vector<void *> back_dst, h2d_dst;
         std::vector<const void *> back_src, h2d_src;
         std::vector<size_t> back_bytes, h2d_bytes;
+        std::vector<State::DownTransJob> back_col_down;
+        std::vector<State::DownTransJob> h2d_col_down;
         std::vector<Commit> commits;
         bool h2d_started = false;
     };
@@ -1151,6 +1213,8 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                 }
                 if (target < 0) continue;
                 const int old_id = bank.ids[size_t(target)];
+                const bool col_down = s.layer_down_col_major(bank);
+                const size_t down_po = col_down ? bank_down_plane_offset(bank) : 0u;
                 if (tier_do_demote && old_id >= 0) {
                     const uint16_t hint = s.demote_freq_hint(layer, old_id);
                     if (char * home = s.tier->demote(layer, old_id, s.tier_fence, hint)) {
@@ -1159,7 +1223,10 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                             grp.back_dst.push_back(home + po);
                             grp.back_src.push_back(dev);
                             grp.back_bytes.push_back(bytes);
-                        });
+                        }, col_down);
+                        if (col_down) {
+                            grp.back_col_down.push_back(State::make_bank_down_d2h_job(bank, target, home, down_po));
+                        }
                         ++s.counters.demote_copies;
                         s.counters.demote_bytes += d2h_b;
                     } else if (s.tier->peek(layer, old_id) >= 0) {
@@ -1173,7 +1240,11 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                     grp.h2d_src.push_back(sel.packed_src + po);
                     grp.h2d_bytes.push_back(bytes);
                     ++s.counters.miss_copies;
-                });
+                }, col_down);
+                if (col_down) {
+                    grp.h2d_col_down.push_back(State::make_bank_down_h2d_job(bank, target, sel.packed_src, down_po));
+                    s.counters.miss_copies += 2;
+                }
                 s.counters.transfer_bytes += off;
                 s.counters.miss_copy_bytes += off;
                 if (old_id >= 0) ++s.counters.evictions;
@@ -1217,10 +1288,15 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                 checked(tqllm_cuda::memcpy_batch_async(grp.back_dst.data(), grp.back_src.data(), grp.back_bytes.data(),
                                                        grp.back_dst.size(), s.drip, true));
             }
+            if (!grp.back_col_down.empty()) s.d2h_col_down_batch(grp.back_col_down, s.drip);
             if (!grp.h2d_dst.empty()) {
                 grp.h2d_started = true;
                 checked(tqllm_cuda::memcpy_batch_async(grp.h2d_dst.data(), grp.h2d_src.data(), grp.h2d_bytes.data(),
                                                        grp.h2d_dst.size(), s.drip, true));
+            }
+            if (!grp.h2d_col_down.empty()) {
+                grp.h2d_started = true;
+                s.h2d_col_down_batch(grp.h2d_col_down, s.drip);
             }
             if (!bank.ready) checked(cudaEventCreateWithFlags(&bank.ready, cudaEventDisableTiming));
             checked(cudaEventRecord(bank.ready, s.drip));
@@ -1270,7 +1346,8 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
 void MixedExpertCache::begin_cpu_lane_fetch(int layer, const std::vector<int> & expert_ids,
                                             HostExpertTier::CpuLaneFetch & out) {
     auto & s = *state_;
-    if (out.async_active || !out.miss_pos.empty() || (s.tier && s.tier->cpu_lane_fetch_active()))
+    if (out.async_active || !out.miss_pos.empty() ||
+        (s.tier && (s.tier->cpu_lane_fetch_active() || s.tier->read_into_active())))
         throw std::logic_error("mixed cache: overlapping cpu lane fetch");
     out = HostExpertTier::CpuLaneFetch{};
     if (!s.tier || layer < 0 || layer >= s.layers || expert_ids.empty()) {
@@ -1332,18 +1409,48 @@ void MixedExpertCache::unpin_host_tier_ext(int layer, const std::vector<int> & b
     if (s.tier && layer >= 0 && layer < s.layers && !blocks.empty()) s.tier->unpin_ext_blocks(layer, blocks);
 }
 
+void MixedExpertCache::begin_host_tier_read_into(int layer, const std::vector<int> & expert_ids,
+                                                 char * stage_buf, size_t stage_stride, bool admit_free,
+                                                 HostExpertTier::ReadIntoJob & out,
+                                                 int * cold_evict_budget,
+                                                 const std::vector<uint8_t> * admit_mask) {
+    auto & s = *state_;
+    if (out.active || out.async_active ||
+        (s.tier && (s.tier->read_into_active() || s.tier->cpu_lane_fetch_active())))
+        throw std::logic_error("mixed cache: overlapping host tier read_into");
+    if (!s.tier || layer < 0 || layer >= s.layers || expert_ids.empty()) {
+        out = HostExpertTier::ReadIntoJob{};
+        out.layer = layer;
+        out.ids = expert_ids;
+        out.ptrs.assign(expert_ids.size(), nullptr);
+        return;
+    }
+    s.sync_layer_ready_host(layer);
+    s.tier_poll();
+    s.tier->begin_read_into(layer, expert_ids, stage_buf, stage_stride, admit_free, out,
+                            cold_evict_budget, admit_mask);
+}
+
+bool MixedExpertCache::host_tier_read_into_done(const HostExpertTier::ReadIntoJob & out) const noexcept {
+    auto & s = *state_;
+    return s.tier ? s.tier->read_into_done(out) : false;
+}
+
+void MixedExpertCache::finish_host_tier_read_into(HostExpertTier::ReadIntoJob & out) {
+    auto & s = *state_;
+    if (s.tier) s.tier->finish_read_into(out);
+}
+
+void MixedExpertCache::abort_host_tier_read_into(HostExpertTier::ReadIntoJob & out) noexcept {
+    auto & s = *state_;
+    if (s.tier) s.tier->abort_read_into(out);
+}
+
 size_t MixedExpertCache::init_transient_scratch(int num_slots, size_t max_slot_bytes) {
     auto & s = *state_;
-    if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
-    checked(cudaStreamSynchronize(s.stream));
-    s.scratch_done_valid[0] = s.scratch_done_valid[1] = false;
-    s.scratch_has_layout = false;
-    if (num_slots < 2 || (num_slots & 1) != 0 || max_slot_bytes == 0) {
-        if (s.scratch_dev) { cudaFree(s.scratch_dev); s.scratch_dev = nullptr; }
-        s.scratch_bytes = 0;
-        s.scratch_slots = 0;
-        return 0;
-    }
+    const bool drop = (num_slots < 2 || (num_slots & 1) != 0 || max_slot_bytes == 0);
+    s.reset_transient_scratch(/*free_owned=*/drop, /*throwing=*/true);
+    if (drop) return 0;
     const size_t need = max_slot_bytes * size_t(num_slots) + 6u * (size_t(65536) + 256u);
     if (need > s.scratch_bytes) {
         if (s.scratch_dev) { cudaFree(s.scratch_dev); s.scratch_dev = nullptr; s.scratch_bytes = 0; }
@@ -1356,10 +1463,27 @@ size_t MixedExpertCache::init_transient_scratch(int num_slots, size_t max_slot_b
     return s.scratch_bytes;
 }
 
+void MixedExpertCache::attach_external_transient_scratch(void * dev_ptr, size_t bytes, int num_slots) {
+    auto & s = *state_;
+    s.reset_transient_scratch(/*free_owned=*/true, /*throwing=*/true);
+    if (!dev_ptr || bytes == 0 || num_slots < 2 || (num_slots & 1) != 0) return;
+    s.scratch_dev = static_cast<char *>(dev_ptr);
+    s.scratch_bytes = bytes;
+    s.scratch_slots = num_slots;
+    s.scratch_external = true;
+}
+
+void MixedExpertCache::detach_external_transient_scratch() noexcept {
+    auto & s = *state_;
+    if (!s.scratch_external) return;
+    s.reset_transient_scratch(/*free_owned=*/false, /*throwing=*/false);
+}
+
 int MixedExpertCache::transient_scratch_slots() const { return state_->scratch_slots; }
 
 MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratch(
-    int layer, const std::vector<int> & expert_ids, const std::vector<const char *> & ptrs, int group) {
+    int layer, const std::vector<int> & expert_ids, const std::vector<const char *> & ptrs, int group,
+    const uint8_t * ptr_row_major) {
     auto & s = *state_;
     if (group < 0 || group > 1) throw std::invalid_argument("mixed cache: invalid transient scratch group");
     if (!s.scratch_dev || s.scratch_slots < 2)
@@ -1421,21 +1545,31 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
     s.scratch_has_layout = true;
 
     const int slot_base = group * half;
+    const bool col_down = s.layer_down_col_major(bank);
     std::vector<void *> dsts;
     std::vector<const void *> srcs;
     std::vector<size_t> bytes;
+    std::vector<State::DownTransJob> down_jobs;
     dsts.reserve(size_t(count) * 6u);
     srcs.reserve(size_t(count) * 6u);
     bytes.reserve(size_t(count) * 6u);
+    if (col_down) down_jobs.reserve(size_t(count));
     size_t total_b = 0;
     for (int i = 0; i < count; ++i) {
         const char * src = ptrs[size_t(i)];
         if (s.tier && expert_ids[size_t(i)] >= 0) s.tier->touch_for_dma(layer, expert_ids[size_t(i)]);
+        const bool col_down_i = col_down && !(ptr_row_major && ptr_row_major[i]);
         const int slot = slot_base + i;
         size_t po = 0;
         for (int p = 0; p < 3; ++p) {
             if (!bank.stride[p]) continue;
             char * dp = static_cast<char *>(const_cast<void *>(mats[size_t(p)].p)) + size_t(slot) * bank.stride[p];
+            if (p == 2 && col_down_i) {
+                char * da = static_cast<char *>(const_cast<void *>(mats[size_t(p)].aux)) + size_t(slot) * bank.aux_stride[p];
+                down_jobs.push_back({src + po, src + po + bank.stride[p], dp, da, bank.stride[p], bank.aux_stride[p]});
+                po += bank.stride[p] + bank.aux_stride[p];
+                continue;
+            }
             dsts.push_back(dp);
             srcs.push_back(src + po);
             bytes.push_back(bank.stride[p]);
@@ -1450,10 +1584,13 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
         }
         total_b += po;
     }
-    checked(tqllm_cuda::memcpy_batch_async(dsts.data(), srcs.data(), bytes.data(), dsts.size(), up, split));
+    if (!dsts.empty()) {
+        checked(tqllm_cuda::memcpy_batch_async(dsts.data(), srcs.data(), bytes.data(), dsts.size(), up, split));
+    }
+    if (!down_jobs.empty()) s.h2d_col_down_batch(down_jobs, up);
     s.counters.transfer_bytes += total_b;
     s.counters.miss_copy_bytes += total_b;
-    s.counters.miss_copies += dsts.size();
+    s.counters.miss_copies += dsts.size() + down_jobs.size() * 2u;
     if (split) {
         if (!s.scratch_ready[group]) checked(cudaEventCreateWithFlags(&s.scratch_ready[group], cudaEventDisableTiming));
         checked(cudaEventRecord(s.scratch_ready[group], up));
@@ -1499,12 +1636,22 @@ void apply_layer_slots(MixedExpertCache & cache, const std::string & experts_pat
 uint64_t MixedExpertCache::clock() const { return state_->clock; }
 void MixedExpertCache::set_clock(uint64_t c) { state_->clock = c; }
 void MixedExpertCache::clear() {
-    auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.drip_quiesce();
+    auto & s = *state_;
+    if (s.tier && (s.tier->cpu_lane_fetch_active() || s.tier->read_into_active()))
+        throw std::logic_error("mixed cache: cannot clear during active async fetch");
+    s.wait_misses_impl();
+    checked(cudaStreamSynchronize(s.stream));
+    if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
+    s.drip_quiesce();
     checked(s.raw_repack.sync_split());
+    if (s.down_trans_used && s.down_trans_ev) checked(cudaEventSynchronize(s.down_trans_ev));
+    if (s.tier) s.tier->complete(s.tier->mark() + 1);
+    s.tier_clear_evs();
     s.active = -1; s.banks.clear(); s.refill_queue.clear();
     s.prefill_admit_mask.clear(); s.prefill_admit_rem.clear();
     s.scratch_done_valid[0] = s.scratch_done_valid[1] = false;
     s.scratch_has_layout = false;
+    s.down_trans_used = false;
     std::fill(s.frequency.begin(), s.frequency.end(), 0); std::fill(s.heat.begin(), s.heat.end(), 0.f); if (s.policy.layers) s.policy.reset(); s.counters = {}; s.peak = s.clock = 0;
 }
 }

@@ -300,8 +300,9 @@ public:
     }
 
     void load_gguf(const GgufFile & f) {
-        if (f.kv.count("clip.projector_type") == 0 || f.kv.at("clip.projector_type").str != "nemochonk_pixtral")
-            throw std::runtime_error("mmproj: expected projector_type nemochonk_pixtral");
+        const auto pt_it = f.kv.find("clip.projector_type");
+        if (pt_it == f.kv.end() || (pt_it->second.str != "nemochonk_pixtral" && pt_it->second.str != "pixtral"))
+            throw std::runtime_error("mmproj: expected projector_type nemochonk_pixtral or pixtral");
         auto req_i = [&](const char * k, int lo, int hi) -> int {
             return int(check_i64(f.num(k), lo, hi, k));
         };
@@ -314,8 +315,12 @@ public:
         merge = int(check_i64(f.num("clip.vision.spatial_merge_size", 2.0), 1, 16, "spatial_merge_size"));
         max_image_size = int(check_i64(f.num("clip.vision.image_size", 1540.0), patch * merge, 16384, "image_size"));
         eps = float(f.num("clip.vision.attention.layer_norm_epsilon", 1e-5));
-        rope_theta = float(f.num("clip.vision.rope_theta", 10000.0));
-        add_pre_mm_norm = (f.tensors.count("v.post_ln.weight") > 0);
+        rope_theta = float(f.has("clip.vision.rope_theta") ? f.num("clip.vision.rope_theta", 10000.0)
+                                                           : f.num("clip.rope.freq_base", 10000.0));
+        const std::string pre_mm_name = f.tensors.count("v.post_ln.weight") > 0
+                                            ? "v.post_ln.weight"
+                                            : (f.tensors.count("mm.input_norm.weight") > 0 ? "mm.input_norm.weight" : "");
+        add_pre_mm_norm = !pre_mm_name.empty();
         gelu_tanh = (f.num("clip.vision.projector_gelu_tanh", 1.0) != 0.0);
         validate_hyperparams();
 
@@ -339,12 +344,14 @@ public:
             const auto it = f.tensors.find(name);
             if (it == f.tensors.end()) throw std::runtime_error("mmproj: missing tensor " + name);
             const GgufTensor & t = it->second;
-            if (t.ne.size() != expect_ne.size())
+            std::vector<uint64_t> norm_ne = t.ne;
+            while (norm_ne.size() > expect_ne.size() && norm_ne.back() == 1) norm_ne.pop_back();
+            if (norm_ne.size() != expect_ne.size())
                 throw std::runtime_error("mmproj: rank mismatch for " + name);
             uint64_t elems = 1;
             size_t di = 0;
             for (uint64_t d : expect_ne) {
-                if (t.ne[di++] != d || d == 0 || elems > std::numeric_limits<uint64_t>::max() / d)
+                if (norm_ne[di++] != d || d == 0 || elems > std::numeric_limits<uint64_t>::max() / d)
                     throw std::runtime_error("mmproj: shape mismatch for " + name);
                 elems *= d;
             }
@@ -367,6 +374,14 @@ public:
             return sl;
         };
 
+        // Fail closed if any unsupported bias tensor is present (NemoChonk Pixtral ViT, PatchMerger, and adapter are bias-free).
+        for (const auto & kv : f.tensors) {
+            const std::string & nm = kv.first;
+            if (nm.size() >= 5 && nm.compare(nm.size() - 5, 5, ".bias") == 0) {
+                throw std::runtime_error("mmproj: unsupported bias tensor '" + nm + "' in bias-free NemoChonk Pixtral vision encoder");
+            }
+        }
+
         patch_conv_ref = req_g("v.patch_embd.weight",
                                {uint64_t(patch), uint64_t(patch), 3u, uint64_t(n_embd)});
         ln_pre_ref = req_g("v.pre_ln.weight", {uint64_t(n_embd)});
@@ -386,20 +401,27 @@ public:
             L.w2 = req_g(p + "ffn_down.weight", {uint64_t(n_ff), uint64_t(n_embd)});
         }
 
-        if (add_pre_mm_norm) pre_mm_norm_ref = req_g("v.post_ln.weight", {uint64_t(n_embd)});
+        if (add_pre_mm_norm) pre_mm_norm_ref = req_g(pre_mm_name, {uint64_t(n_embd)});
         const uint64_t m2d = uint64_t(n_embd) * uint64_t(merge) * uint64_t(merge);
         merger_ref = req_g("mm.patch_merger.weight", {m2d, uint64_t(n_embd)});
-        adapter_in_ref = req_g("mm.w_in.weight", {uint64_t(n_embd), uint64_t(proj)});
-        adapter_out_ref = req_g("mm.w_out.weight", {uint64_t(proj), uint64_t(proj)});
+        const std::string ad_in = f.tensors.count("mm.w_in.weight") > 0 ? "mm.w_in.weight" : "mm.1.weight";
+        const std::string ad_out = f.tensors.count("mm.w_out.weight") > 0 ? "mm.w_out.weight" : "mm.2.weight";
+        adapter_in_ref = req_g(ad_in, {uint64_t(n_embd), uint64_t(proj)});
+        adapter_out_ref = req_g(ad_out, {uint64_t(proj), uint64_t(proj)});
 
         img_break_f32 = read_f32(req_g("v.token_embd.img_break", {uint64_t(proj)}));
-        img_end_f32 = read_f32(req_g("v.token_embd.img_end", {uint64_t(proj)}));
+        if (f.tensors.count("v.token_embd.img_end") > 0) {
+            img_end_f32 = read_f32(req_g("v.token_embd.img_end", {uint64_t(proj)}));
+        } else {
+            img_end_f32.clear();
+        }
         init_default_limits();
     }
 
     int embd() const override { return proj; }
     int align() const override { return patch * merge; }
     const char * pad_token() const override { return "[IMG]"; }
+    const char * image_end_token() const override { return img_end_f32.empty() ? "[IMG_END]" : nullptr; }
     int min_tokens() const override { return min_tok; }
     int max_tokens() const override { return max_tok; }
 
@@ -623,7 +645,8 @@ private:
         const int D = n_embd, FF = n_ff, P = proj, hd = D / n_head;
         const int nx_grid = pw / merge, ny_grid = ph / merge;
         const int n_grid = nx_grid * ny_grid;
-        const int n_out = ny_grid * (nx_grid + 1);
+        const bool has_end = !img_end_f32.empty();
+        const int n_out = ny_grid * (nx_grid + 1) - (has_end ? 0 : 1);
         const int m2 = merge * merge;
 
         // Extract patches in row-major order: t = py * pw + px, pos = (py, px), layout [c][ky][kx]
@@ -678,7 +701,9 @@ private:
                 ck(cudaMemcpyAsync(d_pre_mm, pmn_f.data(), pmn_f.size() * sizeof(float), cudaMemcpyHostToDevice, st));
             }
             ck(cudaMemcpyAsync(d_break, img_break_f32.data(), size_t(P) * sizeof(float), cudaMemcpyHostToDevice, st));
-            ck(cudaMemcpyAsync(d_end, img_end_f32.data(), size_t(P) * sizeof(float), cudaMemcpyHostToDevice, st));
+            if (has_end) {
+                ck(cudaMemcpyAsync(d_end, img_end_f32.data(), size_t(P) * sizeof(float), cudaMemcpyHostToDevice, st));
+            }
             ck(cudaMemcpyAsync(d_cols.p, cols.data(), cols.size() * sizeof(float), cudaMemcpyHostToDevice, st));
             ck(cudaMemcpyAsync(d_pos.p, pos.data(), pos.size() * sizeof(int), cudaMemcpyHostToDevice, st));
             // Wait before pw_f / lnp_f / pmn_f locals go out of scope!
@@ -770,7 +795,7 @@ private:
         run_proj_mat(adapter_in_ref, D, P, U, G, /*gelu=*/true);
         run_proj_mat(adapter_out_ref, P, P, G, U, /*gelu=*/false);
 
-        tqllm_cuda::vis_assemble_pixtral(U, d_break, d_end, d_out.as<float>(), nx_grid, ny_grid, P, st);
+        tqllm_cuda::vis_assemble_pixtral(U, d_break, has_end ? d_end : nullptr, d_out.as<float>(), nx_grid, ny_grid, P, st);
         ck(cudaGetLastError());
         ck(cudaStreamSynchronize(st));
         release_scratch();

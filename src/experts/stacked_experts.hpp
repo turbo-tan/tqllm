@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -74,13 +75,16 @@ inline bool expert_proj_layout(const GgufTensor & t, const WeightFormat *& wf, s
     stride = 0;
     aux_stride = 0;
     wf = expert_weight_format(t.type);
-    if (!wf || wf->basis() != Basis::Plain || t.ne.size() < 2) return false;
+    const uint64_t n_exp = gguf_expert_count(t);
+    if (!wf || wf->basis() != Basis::Plain || !n_exp) return false;
     const WeightFormat * rf = wf->runtime_expert_format();
     if (!rf || !rf->has_expert_matvec()) return false;
+    if (t.ne[0] == 0 || t.ne[1] == 0 ||
+        t.ne[0] > uint64_t(std::numeric_limits<int>::max()) ||
+        t.ne[1] > uint64_t(std::numeric_limits<int>::max())) return false;
     const int cols = int(t.ne[0]), rows = int(t.ne[1]);
-    if (rows <= 0 || cols <= 0) return false;
-    if (t.ne.size() == 3 && t.ne[2] && (t.bytes % t.ne[2]) == 0 &&
-        wf->expert_slot_layout(t.type, rows, cols, size_t(t.bytes / t.ne[2]), stride))
+    if ((t.bytes % n_exp) == 0 &&
+        wf->expert_slot_layout(t.type, rows, cols, size_t(t.bytes / n_exp), stride))
         return stride != 0;
     if (!wf->has_load_into()) return false;
     const int kid = rf->expert_kernel_id();

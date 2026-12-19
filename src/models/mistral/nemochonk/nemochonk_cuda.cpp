@@ -1,5 +1,6 @@
 #include "nemochonk_cuda_impl.hpp"
 
+#include "debug.hpp"
 #include "device_free_cuda.hpp"
 #include "prefill_observer.hpp"
 #include "tp_comm.hpp"
@@ -67,6 +68,7 @@ void NemoChonkCuda::set_continuation(int phase) {
 
 void NemoChonkCuda::drain_idle() {
     if (unusable) return;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     if (!mm_img_host.empty() && active_images.empty() && pending_images.empty()) {
         mm_img_host.clear();
         mm_img_host.shrink_to_fit();
@@ -206,6 +208,7 @@ void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
 
 int NemoChonkCuda::lend_device_memory(size_t bytes) {
     if (!bytes || unusable) return 0;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     synchronize();
     if (device_free_bytes() >= bytes || !bank) return 0;
     int lent = 0;
@@ -226,6 +229,7 @@ void NemoChonkCuda::return_device_memory() noexcept {
         vision_lent.clear();
         return;
     }
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     try {
         (void)cudaDeviceSynchronize();
         for (const auto & kv : vision_lent) {
@@ -247,9 +251,12 @@ void NemoChonkCuda::return_device_memory() noexcept {
 
 bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
     if (!first_logits_ready || !scores) return false;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
     out.resize(size_t(cfg.vocab));
-    if (cudaMemcpy(out.data(), scores, out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (cudaMemcpy(out.data(), scores, out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
         return false;
+    }
     return mask_nonfinite_logits(out.data(), int(out.size()));
 }
 
@@ -260,6 +267,12 @@ uint32_t NemoChonkCuda::step(uint32_t id, uint32_t pos, bool sample, float * cap
         throw std::logic_error("nemochonk: step() called with an uncommitted verify()");
     pc_drop_all();
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
+    try {
+        if (pos == 0) shrink_kv_and_regrow(1);
+    } catch (...) {
+        fail();
+        throw;
+    }
     first_logits_ready = false;
     return forward(&id, int(pos), 1, sample, capture, /*is_prefill=*/false, /*need_logits_on_rank0=*/true,
                    /*client=*/false);
@@ -274,6 +287,12 @@ void NemoChonkCuda::verify(const uint32_t * tokens, int n, uint32_t pos, uint32_
         throw std::logic_error("nemochonk: verify() called before committing prior verify()");
     pc_drop_all();
     if (host_tier && !host_tier_fitted_once) fit_host_tier();
+    try {
+        if (pos == 0) shrink_kv_and_regrow(n);
+    } catch (...) {
+        fail();
+        throw;
+    }
     first_logits_ready = false;
     forward_verify(tokens, int(pos), n, next, /*client=*/false);
 }
@@ -299,7 +318,10 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
     first_logits_ready = false;
     active_images = std::move(staged_images);
     try {
-        for (size_t i = 0; i < ids.size(); i += size_t(chunk)) {
+        if (pos == 0) shrink_kv_and_regrow(int(ids.size()));
+        ensure_kv_mapped(int(pos + ids.size()));
+        const bool allow_super = prompt_wants_super_window(int(ids.size()));
+        for (size_t i = 0; i < ids.size();) {
             if (!tp && prefill_cancelled()) {
                 active_images.clear();
                 mm_img_host.clear();
@@ -307,11 +329,22 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
                 valid = false;
                 throw PrefillCancelled();
             }
-            const int n = int(std::min<size_t>(size_t(chunk), ids.size() - i));
-            (void)forward(ids.data() + i, int(pos + i), n, /*sample=*/false, nullptr, /*is_prefill=*/true,
-                          /*need_logits_on_rank0=*/false, /*client=*/false);
+            const int rem = int(ids.size() - i);
+            const int super_w = allow_super ? choose_super_window(rem) : 0;
+            int step_n = 0;
+            if (super_w > 0) {
+                (void)prefill_super_window(ids.data() + i, int(pos + i), super_w, /*do_sample=*/false,
+                                           /*need_logits_on_rank0=*/false, /*client=*/false, /*ingest_mtp=*/false,
+                                           uint32_t(pos + ids.size()), pos);
+                step_n = super_w;
+            } else {
+                step_n = std::min(chunk, rem);
+                (void)forward(ids.data() + i, int(pos + i), step_n, /*sample=*/false, nullptr, /*is_prefill=*/true,
+                              /*need_logits_on_rank0=*/false, /*client=*/false);
+            }
+            i += size_t(step_n);
             if ((!tp || tp->rank() == 0) && prefill_observer) {
-                try { prefill_observer(uint32_t(i + size_t(n)), uint32_t(ids.size()), 0); } catch (...) {}
+                try { prefill_observer(uint32_t(pos + i), uint32_t(pos + ids.size()), pos); } catch (...) {}
             }
         }
         active_images.clear();
@@ -320,12 +353,20 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
             mm_img_host.shrink_to_fit();
         }
         return true;
+    } catch (const PrefillCancelled &) {
+        active_images.clear();
+        if (!mm_img_host.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
+        throw;
     } catch (...) {
         active_images.clear();
         if (!mm_img_host.empty()) {
             mm_img_host.clear();
             mm_img_host.shrink_to_fit();
         }
+        fail();
         throw;
     }
 }
@@ -465,6 +506,7 @@ void NemoChonkCuda::spec_abort(int) {
     mtp.kv_pos = 0;
     mtp.has_prev_h = false;
     mtp.pending_toks.clear();
+    pending_async_promotes.clear();
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;
     first_logits_ready = false;
@@ -484,6 +526,18 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
     }
     try {
         if (host_tier && !host_tier_fitted_once) fit_host_tier();
+        rebalance_host_tier_across_ranks();
+        {
+            int32_t local_spill = host_tier_scan_bypass ? 1 : 0;
+            if (tp) {
+                std::vector<int32_t> all_spill(size_t(tp->world()), 0);
+                tp->ctl_all_gather(&local_spill, all_spill.data(), sizeof(local_spill));
+                if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+                local_spill = 0;
+                for (int32_t v : all_spill) if (v != 0) local_spill = 1;
+            }
+            cluster_nvme_spill = (local_spill != 0);
+        }
         clear_pending_verify();
         active_images = std::move(staged_images);
         std::vector<ImageSpanKey> cur_imgs;
@@ -494,9 +548,9 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         spec_steps = spec_drafted = spec_accepted = 0;
         spec_reject_streak = 0;
         // MTP (when enabled) or SuffixCopy speculative drafting when drafts >= 0.
-        // Default MTP adapts between 1 and 4 tokens with confidence early-stop (override fixed depth with --draft-max N).
+        // Default MTP adapts 1..7 on full-RAM or 0..6 under NVMe spill (override fixed depth with --draft-max N).
         spec_draft_explicit = (drafts > 0);
-        const int def_draft = mtp_enabled ? std::min(4, kNemoChonkVerifyMax - 1) : 4;
+        const int def_draft = mtp_enabled ? (kNemoChonkVerifyMax - 1) : 4;
         spec_draft_limit = (drafts < 0) ? 0
                          : (drafts == 0) ? def_draft
                          : std::min(drafts, kNemoChonkVerifyMax - 1);
@@ -552,6 +606,9 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
                 std::fprintf(stderr, "nemochonk: prompt cache: %u of %zu prompt tokens reused\n", resume, ids.size());
             }
         }
+        // Safe for resume > 0 too: snapshots above `resume` were invalidated above and `ids.size() > resume`,
+        // so reclaiming unused >16K KV granules never touches [0, resume) and regrows banks on shared-system prompts.
+        shrink_kv_and_regrow(int(ids.size()));
         pc_live = false;
         mtp_live_ok = false;
         mtp_pending_count = 0;
@@ -598,6 +655,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         generated.clear();
         first_logits_ready = false;
         generation_limit = uint32_t(std::min<size_t>(size_t(limit), size_t(capacity) - ids.size() + 1u));
+        ensure_kv_mapped(int(ids.size()));
         pf_session = PrefillSession{};
         pf_session.active = true;
         pf_session.prompt = ids;
@@ -606,6 +664,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         pf_session.cached = size_t(resume);
         pf_session.sys_target = sys_target;
         pf_session.anchor_target = anchor_target;
+        pf_session.allow_super = prompt_wants_super_window(int(ids.size() - size_t(resume)));
         pf_session.start = Clock::now();
     } catch (...) {
         fail();
@@ -622,17 +681,31 @@ bool NemoChonkCuda::spec_prefill_step() {
     }
     try {
         const size_t total = pf_session.prompt.size();
-        size_t end = std::min<size_t>(pf_session.offset + size_t(chunk), total);
-        if (pf_session.sys_target > pf_session.offset && pf_session.sys_target < end) end = pf_session.sys_target;
-        if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < end) end = pf_session.anchor_target;
-        const int n = int(end - pf_session.offset);
         const int pos = int(pf_session.offset);
+        const int rem_total = int(total - pf_session.offset);
+        const int super_w = pf_session.allow_super ? choose_super_window(rem_total) : 0;
+        int n = 0;
+        if (super_w > 0) {
+            n = super_w;
+        } else {
+            size_t next_stop = total;
+            if (pf_session.sys_target > pf_session.offset && pf_session.sys_target < next_stop) next_stop = pf_session.sys_target;
+            if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < next_stop) next_stop = pf_session.anchor_target;
+            n = std::min(chunk, int(next_stop - pf_session.offset));
+        }
+        const size_t end = pf_session.offset + size_t(n);
         const bool is_last = (end == total);
 
-        const uint32_t tok = forward(pf_session.prompt.data() + pf_session.offset, pos, n,
-                                     /*sample=*/is_last, nullptr, /*is_prefill=*/true,
-                                     /*need_logits_on_rank0=*/is_last, /*client=*/true,
-                                     /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0);
+        const uint32_t tok = (super_w > 0)
+            ? prefill_super_window(pf_session.prompt.data() + pf_session.offset, pos, n,
+                                   /*do_sample=*/is_last, /*need_logits_on_rank0=*/is_last, /*client=*/true,
+                                   /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0,
+                                   uint32_t(total), uint32_t(pf_session.cached),
+                                   pf_session.sys_target, pf_session.anchor_target)
+            : forward(pf_session.prompt.data() + pf_session.offset, pos, n,
+                      /*sample=*/is_last, nullptr, /*is_prefill=*/true,
+                      /*need_logits_on_rank0=*/is_last, /*client=*/true,
+                      /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0);
         pf_session.offset = end;
         if (end == pf_session.sys_target) save_prefix_snap(pc_sys, uint32_t(end));
         if (end == pf_session.anchor_target) save_prefix_snap(pc_anchor, uint32_t(end));
@@ -675,6 +748,9 @@ bool NemoChonkCuda::spec_prefill_step() {
         }
         if (first_token_hook) first_token_hook();
         return false;
+    } catch (const PrefillCancelled &) {
+        spec_abort(0);
+        throw;
     } catch (...) {
         fail();
         throw;
@@ -696,7 +772,11 @@ bool NemoChonkCuda::spec_advance() {
     try {
         const size_t rem_gen = size_t(generation_limit) - generated.size();
         const size_t rem_ctx = size_t(capacity - position);
-        const int target_draft = (mtp_enabled && !spec_draft_explicit) ? mtp_cur_depth : spec_draft_limit;
+        const int target_draft = (mtp_enabled && !spec_draft_explicit)
+                                     ? (cluster_nvme_spill
+                                            ? nemochonk_mtp_max_depth(spec_draft_limit, true)
+                                            : mtp_cur_depth)
+                                     : spec_draft_limit;
         const int max_draft = (target_draft > 0 && rem_gen > 1 && rem_ctx > 1)
                                   ? int(std::min<size_t>({size_t(target_draft), rem_gen - 1, rem_ctx - 1}))
                                   : 0;
@@ -767,11 +847,25 @@ bool NemoChonkCuda::spec_advance() {
         ++spec_steps;
         spec_drafted += uint64_t(draft.size());
         spec_accepted += uint64_t(accepted);
+        if (mtp_enabled && mtp.loaded && debug_on("profile")) {
+            for (size_t i = 0; i < draft.size() && i < mtp.last_draft_probs.size(); ++i) {
+                const float p = mtp.last_draft_probs[i];
+                const size_t bi = p < 0.55f ? 0u : (p < 0.65f ? 1u : (p < 0.75f ? 2u : (p < 0.85f ? 3u : (p < 0.95f ? 4u : 5u))));
+                const size_t di = std::min<size_t>(i, 5u);
+                ++dec_prof.mtp_bin_draft[bi];
+                ++dec_prof.mtp_d_draft[di];
+                if (int(i) < accepted) {
+                    ++dec_prof.mtp_bin_acc[bi];
+                    ++dec_prof.mtp_d_acc[di];
+                }
+            }
+        }
         spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
-        if (mtp_enabled && !spec_draft_explicit && spec_draft_limit >= 2) {
+        if (mtp_enabled && !spec_draft_explicit && !cluster_nvme_spill && spec_draft_limit >= 2) {
+            const int max_d = nemochonk_mtp_max_depth(spec_draft_limit, cluster_nvme_spill);
             const int d_used = int(draft.size());
             if (accepted == d_used && d_used == mtp_cur_depth) {
-                mtp_cur_depth = std::min(spec_draft_limit, mtp_cur_depth + 1);
+                mtp_cur_depth = std::min(max_d, mtp_cur_depth + 1);
             } else if (accepted == 0 && spec_reject_streak >= 2) {
                 mtp_cur_depth = std::max(1, mtp_cur_depth - 1);
             } else if (accepted + 2 <= d_used) {
@@ -797,6 +891,79 @@ bool NemoChonkCuda::spec_advance() {
     }
 }
 
+void NemoChonkCuda::log_host_tier_profile() const {
+    if (!debug_on("profile") || !host_tier || !host_tier_enabled_in_bank) return;
+    const auto ix = host_tier->index_stats();
+    const auto st = host_tier->stats();
+    const double total_lookups = double(ix.hits + ix.misses);
+    const double hit_pct = total_lookups > 0.0 ? (100.0 * double(ix.hits) / total_lookups) : 0.0;
+    const double io_gib = double(st.load_bytes + st.stream_read_bytes) / double(size_t(1) << 30);
+    const int attached = host_tier->attached_chunks();
+    const int target = (host_tier_target_chunks > 0) ? std::max(attached, host_tier_target_chunks) : host_tier->chunks();
+    std::fprintf(stderr,
+                 "nemochonk[profile]: blocks %d..%d host_tier=%d/%d chunks (%.2f GiB) "
+                 "hits=%llu misses=%llu (%.1f%%) evict=%llu bypass=%llu dec_disk=%llu io=%.2f GiB\n",
+                 lo, hi - 1, attached, target,
+                 double(host_tier->usable_bytes()) / double(size_t(1) << 30),
+                 static_cast<unsigned long long>(ix.hits),
+                 static_cast<unsigned long long>(ix.misses), hit_pct,
+                 static_cast<unsigned long long>(ix.evictions),
+                 static_cast<unsigned long long>(ix.bypassed),
+                 static_cast<unsigned long long>(decode_disk_misses_total), io_gib);
+    if (dec_prof.ram_exps > 0 || dec_prof.disk_exps > 0) {
+        std::fprintf(stderr,
+                     "nemochonk[dec_prof]: blocks %d..%d vram_sub=%.0fms cpu_ram=%.0fms disk_wait=%.0fms disk_exec=%.0fms "
+                     "route_w=%.0fms mtp=%.0fms relay=%.0fms | "
+                     "exps vram=%llu ram=%llu disk=%llu scr=%llu | nt[1..4+]=%llu/%llu/%llu/%llu\n",
+                     lo, hi - 1, dec_prof.vram_submit_ms, dec_prof.cpu_ram_ms, dec_prof.disk_wait_ms, dec_prof.disk_exec_ms,
+                     dec_prof.route_wait_ms, dec_prof.mtp_ms, dec_prof.relay_ms,
+                     static_cast<unsigned long long>(dec_prof.vram_exps),
+                     static_cast<unsigned long long>(dec_prof.ram_exps),
+                     static_cast<unsigned long long>(dec_prof.disk_exps),
+                     static_cast<unsigned long long>(dec_prof.gpu_scr_exps),
+                     static_cast<unsigned long long>(dec_prof.nt_hist[1]),
+                     static_cast<unsigned long long>(dec_prof.nt_hist[2]),
+                     static_cast<unsigned long long>(dec_prof.nt_hist[3]),
+                     static_cast<unsigned long long>(dec_prof.nt_hist[4]));
+        const double nd_per = dec_prof.ram_nodisk_exps ? (dec_prof.cpu_ram_nodisk_ms / double(dec_prof.ram_nodisk_exps)) : 0.0;
+        const double wd_per = dec_prof.ram_withdisk_exps ? (dec_prof.cpu_ram_withdisk_ms / double(dec_prof.ram_withdisk_exps)) : 0.0;
+        const double act_pct = dec_prof.cpu_stage.sp_tot_cols
+            ? (100.0 * double(dec_prof.cpu_stage.sp_act_cols) / double(dec_prof.cpu_stage.sp_tot_cols))
+            : 0.0;
+        std::fprintf(stderr,
+                     "nemochonk[cpu_xray]: blocks %d..%d nodisk=%.0fms(%llu, %.3fms) withdisk=%.0fms(%llu, %.3fms) "
+                     "x_sync=%.0fms | s1_up=%.0fms s2_act=%.0fms s3_dn=%.0fms active_cols=%.1f%%\n",
+                     lo, hi - 1, dec_prof.cpu_ram_nodisk_ms,
+                     static_cast<unsigned long long>(dec_prof.ram_nodisk_exps), nd_per,
+                     dec_prof.cpu_ram_withdisk_ms,
+                     static_cast<unsigned long long>(dec_prof.ram_withdisk_exps), wd_per,
+                     dec_prof.cpu_x_sync_ms, dec_prof.cpu_stage.s1_up_ms, dec_prof.cpu_stage.s2_act_ms,
+                     dec_prof.cpu_stage.s3_dn_ms, act_pct);
+        if (!dec_prof.disk_by_mi.empty()) {
+            std::fprintf(stderr, "nemochonk[dec_disk_mi]: blocks %d..%d:", lo, hi - 1);
+            for (size_t mi = 0; mi < dec_prof.disk_by_mi.size(); ++mi) {
+                std::fprintf(stderr, " m%zu=%llu", mi, static_cast<unsigned long long>(dec_prof.disk_by_mi[mi]));
+            }
+            std::fprintf(stderr, "\n");
+        }
+        if (mtp.loaded && dec_prof.mtp_d_draft[0] > 0) {
+            std::fprintf(stderr, "nemochonk[mtp_cal]: bins[<55,55-65,65-75,75-85,85-95,95+]=");
+            for (size_t i = 0; i < 6; ++i) {
+                std::fprintf(stderr, "%s%llu/%llu", i ? " " : "",
+                             static_cast<unsigned long long>(dec_prof.mtp_bin_acc[i]),
+                             static_cast<unsigned long long>(dec_prof.mtp_bin_draft[i]));
+            }
+            std::fprintf(stderr, " | d[0..5]=");
+            for (size_t i = 0; i < 6; ++i) {
+                std::fprintf(stderr, "%s%llu/%llu", i ? " " : "",
+                             static_cast<unsigned long long>(dec_prof.mtp_d_acc[i]),
+                             static_cast<unsigned long long>(dec_prof.mtp_d_draft[i]));
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+}
+
 std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
     if (stats) {
         stats[0] = spec_steps;
@@ -805,6 +972,7 @@ std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
         stats[3] = elapsed_us(prefill_done, Clock::now());
         stats[4] = prefill_us;
     }
+    log_host_tier_profile();
     return generated;
 }
 

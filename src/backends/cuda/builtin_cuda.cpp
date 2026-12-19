@@ -408,19 +408,27 @@ struct InProcSplitState {
     }
 };
 
-std::unique_ptr<Engine> split_engine_inproc(const std::string & m, const std::string & t, uint32_t c, int slots,
-                                            const EngineOptions & o_in, const GgufFile & ds,
-                                            const std::vector<int> & devices) {
+template <class MakeRank>
+std::unique_ptr<Engine> run_inproc_split(const char * label, const std::vector<int> & devices, MakeRank && make_rank) {
     const int world = int(devices.size());
     std::fprintf(stderr, "tqllm: --split layer: in-process across %d local GPUs (no NCCL)\n", world);
     auto comms = TpComm::make_inproc(devices);
-    auto state = std::make_shared<InProcSplitState>();
-    state->root_comm = comms[0];
 
+    // Declared BEFORE `state` so if spawning follower r >= 2 throws, `~InProcSplitState` joins earlier followers
+    // before these stack locals are destroyed.
     std::mutex init_mu;
     std::condition_variable init_cv;
     int init_done = 0;
     std::vector<std::exception_ptr> errs{static_cast<size_t>(world)};
+    std::exception_ptr first_err;
+    auto record_err = [&](int r, std::exception_ptr ep) {
+        std::lock_guard<std::mutex> lk(init_mu);
+        errs[size_t(r)] = ep;
+        if (!first_err) first_err = ep;
+    };
+
+    auto state = std::make_shared<InProcSplitState>();
+    state->root_comm = comms[0];
 
     for (int r = 1; r < world; ++r) {
         auto comm_r = comms[size_t(r)];
@@ -428,27 +436,26 @@ std::unique_ptr<Engine> split_engine_inproc(const std::string & m, const std::st
         state->followers.emplace_back([&, r, dev_r, comm_r] {
             std::unique_ptr<LockstepEngine> rank_engine;
             try {
-                if (cudaSetDevice(dev_r) != cudaSuccess)
-                    throw std::runtime_error("deepseek41: cudaSetDevice failed for GPU " + std::to_string(dev_r));
-                EngineOptions ro = o_in;
-                ro.tp_rank = r;
-                ro.tp_world = world;
-                rank_engine = split_engine_rank(m, t, c, slots, ro, comm_r, &ds);
+                if (cudaSetDevice(dev_r) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    throw std::runtime_error(std::string(label) + ": cudaSetDevice failed for GPU " + std::to_string(dev_r));
+                }
+                rank_engine = make_rank(r, world, comm_r);
             } catch (...) {
-                errs[size_t(r)] = std::current_exception();
+                record_err(r, std::current_exception());
                 if (comm_r) comm_r->shutdown();
                 {
                     std::lock_guard<std::mutex> lk(init_mu);
                     ++init_done;
+                    init_cv.notify_all();
                 }
-                init_cv.notify_all();
                 return;
             }
             {
                 std::lock_guard<std::mutex> lk(init_mu);
                 ++init_done;
+                init_cv.notify_all();
             }
-            init_cv.notify_all();
             try {
                 rank_engine->follow();
             } catch (const std::exception & ex) {
@@ -466,37 +473,71 @@ std::unique_ptr<Engine> split_engine_inproc(const std::string & m, const std::st
     int saved_dev = -1;
     const bool restore_dev = (cudaGetDevice(&saved_dev) == cudaSuccess && saved_dev != devices[0]);
     if (cudaSetDevice(devices[0]) != cudaSuccess) {
+        (void) cudaGetLastError();
         comms[0]->shutdown();
         state->stop_and_join();
-        throw std::runtime_error("deepseek41: cudaSetDevice failed for GPU " + std::to_string(devices[0]));
+        throw std::runtime_error(std::string(label) + ": cudaSetDevice failed for GPU " + std::to_string(devices[0]));
     }
     std::unique_ptr<LockstepEngine> e0;
-    std::exception_ptr err0;
     try {
-        EngineOptions r0 = o_in;
-        r0.tp_rank = 0;
-        r0.tp_world = world;
-        e0 = split_engine_rank(m, t, c, slots, r0, comms[0], &ds);
+        e0 = make_rank(0, world, comms[0]);
     } catch (...) {
-        err0 = std::current_exception();
+        record_err(0, std::current_exception());
+        if (comms[0]) comms[0]->shutdown();
     }
     {
         std::unique_lock<std::mutex> lk(init_mu);
         init_cv.wait(lk, [&] { return init_done == world - 1; });
     }
-    std::exception_ptr follower_err;
-    for (int r = 1; r < world; ++r) {
-        if (errs[size_t(r)]) { follower_err = errs[size_t(r)]; break; }
-    }
-    if (err0 || follower_err) {
+    if (first_err) {
         comms[0]->shutdown();
-        e0.reset();
         state->stop_and_join();
+        e0.reset();
         if (restore_dev && saved_dev >= 0) (void) cudaSetDevice(saved_dev);
-        std::rethrow_exception(err0 ? err0 : follower_err);
+        auto is_peer_abort = [](const std::exception_ptr & ep) {
+            if (!ep) return false;
+            try { std::rethrow_exception(ep); }
+            catch (const std::exception & ex) { return std::string_view(ex.what()).find("another rank went away") != std::string_view::npos; }
+            catch (...) { return false; }
+        };
+        std::exception_ptr root_err;
+        if (!is_peer_abort(first_err)) root_err = first_err;
+        if (!root_err) {
+            for (const auto & ep : errs) {
+                if (ep && !is_peer_abort(ep)) { root_err = ep; break; }
+            }
+        }
+        std::rethrow_exception(root_err ? root_err : first_err);
     }
     e0->attach_cleanup([state] { state->stop_and_join(); });
     return e0;
+}
+
+template <class RunMultiProc, class RunInProc>
+std::unique_ptr<Engine> launch_layer_split(const EngineOptions & o, RunMultiProc && run_mp, RunInProc && run_ip) {
+    int visible = 0;
+    if (cudaGetDeviceCount(&visible) != cudaSuccess) {
+        (void) cudaGetLastError();
+        visible = 0;
+    }
+    const SplitLaunchMode mode = select_split_launch_mode(o.split_layers, o.tp_explicit, o.tp_world, visible);
+    if (mode == SplitLaunchMode::MultiProcess) return run_mp();
+    const int world = inproc_split_world(visible, o.split_at.size());
+    std::vector<int> devices;
+    devices.reserve(size_t(world));
+    for (int r = 0; r < world; ++r) devices.push_back(r);
+    return run_ip(devices);
+}
+
+std::unique_ptr<Engine> split_engine_inproc(const std::string & m, const std::string & t, uint32_t c, int slots,
+                                            const EngineOptions & o_in, const GgufFile & ds,
+                                            const std::vector<int> & devices) {
+    return run_inproc_split("deepseek41", devices, [&](int r, int world, std::shared_ptr<TpComm> comm_r) {
+        EngineOptions ro = o_in;
+        ro.tp_rank = r;
+        ro.tp_world = world;
+        return split_engine_rank(m, t, c, slots, ro, std::move(comm_r), &ds);
+    });
 }
 void one_slot(int slots, const char * what) {
     if (slots != 1) throw std::invalid_argument(std::string(what) + " runs one slot (--np 1)");
@@ -552,23 +593,18 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
     }
 }
 
-std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t c,
-                                               int slots, const EngineOptions & o_in) {
-    if (o_in.tp_world < 2)
-        throw std::invalid_argument("--split layer: two or more GPUs (--tp-rank R, --tp-world N)");
-    if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
-        throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer");
-    auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
-                                         o_in.tp_port, "nemochonk-v2");
+std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t c,
+                                                            int slots, const EngineOptions & o,
+                                                            std::shared_ptr<TpComm> comm) {
     try {
-        EngineOptions o = o_in;
         const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);
         check_nemochonk_split(*comm, g, cfg, c, o, margin);
 
         const size_t fr = device_free_bytes();
-        const uint64_t fixed = std::max(uint64_t(1) << 30, margin);
         const bool use_mtp = nemochonk_use_mtp(cfg, o);
         const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp);
+        const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
+        const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
         const bool is_last = (comm->rank() == comm->world() - 1);
         const uint64_t my_fixed = fixed + (is_last ? plan.head_bytes : 0u);
         const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0u;
@@ -587,10 +623,18 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
         }
         const size_t shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
 
-        std::vector<uint64_t> cost = nemochonk_split_costs(plan, total_budget);
+        const size_t est_vram_exp = total_budget > plan.non_expert_bytes ? size_t(total_budget - plan.non_expert_bytes) : 0u;
+        const size_t est_host_tier = size_t(double(shared_host_avail) * 0.60);
+        const bool expect_nvme_spill =
+            plan.routed_expert_bytes > 0 && est_vram_exp < size_t(plan.routed_expert_bytes) &&
+            (est_host_tier > 0
+                 ? host_tier_partial_ram(est_host_tier, size_t(plan.routed_expert_bytes), est_vram_exp)
+                 : (size_t(plan.routed_expert_bytes) > shared_host_avail));
+        std::vector<uint64_t> cost =
+            nemochonk_split_costs(plan, total_budget, nemochonk_mtp_vram_spread(expect_nvme_spill));
         if (!cost.empty()) cost.back() += plan.head_bytes;
         const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at);
-        const LayerRange range = ranges[size_t(o.tp_rank)];
+        const LayerRange range = ranges[size_t(comm->rank())];
 
         size_t expert_bytes = 0;
         const bool reuse = nemochonk_prompt_reuse(o);
@@ -610,22 +654,44 @@ std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoCho
                 int32_t t_id = turn;
                 comm->ctl_all_gather(&t_id, bar.data(), sizeof t_id);
             }
-            // Pass 2: attach elastic host-tier chunks one rank at a time (heaviest downstream rank first)
-            // so concurrent local ranks do not race on cudaMallocHost or starve the downstream rank.
-            for (int turn = comm->world() - 1; turn >= 0; --turn) {
+            // Pass 2: attach elastic host-tier chunks one rank at a time (rank 0 first so early higher-density
+            // MoE layers get 100% 2 MiB THP without racing on cudaHostRegister/cudaMallocHost).
+            for (int turn = 0; turn < comm->world(); ++turn) {
                 if (comm->rank() == turn) nemochonk_fit_host_tier(e);
                 int32_t t_id = turn;
                 comm->ctl_all_gather(&t_id, bar.data(), sizeof t_id);
             }
         };
         auto wrap = [&](std::unique_ptr<Engine> e) {
-            return std::make_unique<LockstepEngine>(std::move(e), std::make_shared<TpChannel>(comm), o.tp_rank);
+            return std::make_unique<LockstepEngine>(std::move(e), std::make_shared<TpChannel>(comm), comm->rank());
         };
         return wrap(run_split_fit(*comm, c, margin, slots, o, load, expert_bytes, finish_rank_tier));
     } catch (...) {
         comm->shutdown();
         throw;
     }
+}
+
+std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t c,
+                                               int slots, const EngineOptions & o_in) {
+    if (o_in.tp_world < 2)
+        throw std::invalid_argument("--split layer: two or more GPUs (--tp-rank R, --tp-world N)");
+    if (o_in.tp_rank > 0 && o_in.tp_peer.empty())
+        throw std::invalid_argument("--split layer: rank " + std::to_string(o_in.tp_rank) + " needs --tp-peer");
+    auto comm = std::make_shared<TpComm>(o_in.tp_rank, o_in.tp_world, o_in.tp_peer.empty() ? "127.0.0.1" : o_in.tp_peer,
+                                         o_in.tp_port, "nemochonk-v2");
+    return split_nemochonk_engine_rank(g, cfg, c, slots, o_in, std::move(comm));
+}
+
+std::unique_ptr<Engine> split_nemochonk_engine_inproc(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t c,
+                                                      int slots, const EngineOptions & o_in,
+                                                      const std::vector<int> & devices) {
+    return run_inproc_split("nemochonk", devices, [&](int r, int world, std::shared_ptr<TpComm> comm_r) {
+        EngineOptions ro = o_in;
+        ro.tp_rank = r;
+        ro.tp_world = world;
+        return split_nemochonk_engine_rank(g, cfg, c, slots, ro, std::move(comm_r));
+    });
 }
 }  // namespace
 
@@ -644,7 +710,14 @@ void register_builtin_engines() {
                          const NemoChonkConfig cfg = nemochonk_parse_config(g);
                          nemochonk_validate_schema(g, cfg);
                          const bool use_mtp = nemochonk_use_mtp(cfg, o);
-                         if (o.split_layers) return split_nemochonk_engine(g, cfg, c, slots, o);
+                         if (o.split_layers) {
+                             return launch_layer_split(
+                                 o,
+                                 [&] { return split_nemochonk_engine(g, cfg, c, slots, o); },
+                                 [&](const std::vector<int> & devices) {
+                                     return split_nemochonk_engine_inproc(g, cfg, c, slots, o, devices);
+                                 });
+                         }
                          const uint32_t layers = uint32_t(cfg.n_layer);
                          const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);
                          const bool reuse = nemochonk_prompt_reuse(o);
@@ -670,19 +743,12 @@ void register_builtin_engines() {
                              throw std::invalid_argument("DeepSeek-V4.1 uses --split layer for multiple GPUs");
                          const auto g = gguf_open(m);
                          if (o.split_layers) {
-                             int visible = 0;
-                             if (cudaGetDeviceCount(&visible) != cudaSuccess) {
-                                 (void) cudaGetLastError();
-                                 visible = 0;
-                             }
-                             const SplitLaunchMode mode =
-                                 select_split_launch_mode(o.split_layers, o.tp_explicit, o.tp_world, visible);
-                             if (mode == SplitLaunchMode::MultiProcess) return split_engine(m, t, c, slots, o, &g);
-                             const int world = inproc_split_world(visible, o.split_at.size());
-                             std::vector<int> devices;
-                             devices.reserve(size_t(world));
-                             for (int r = 0; r < world; ++r) devices.push_back(r);
-                             return split_engine_inproc(m, t, c, slots, o, g, devices);
+                             return launch_layer_split(
+                                 o,
+                                 [&] { return split_engine(m, t, c, slots, o, &g); },
+                                 [&](const std::vector<int> & devices) {
+                                     return split_engine_inproc(m, t, c, slots, o, g, devices);
+                                 });
                          }
                          const auto cfg = ds41_parse_config(g);
                          const uint32_t layers = cfg.n_layer;
