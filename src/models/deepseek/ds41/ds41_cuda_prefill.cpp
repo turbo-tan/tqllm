@@ -540,11 +540,17 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
     };
     int active_miss_lot = miss_lot_for_pins(int(cpu_cold_ids.size()));
     const auto &plan_buckets = cpu_cold_ids.empty() ? buckets : gpu_buckets;
+    // Under disjoint copy-back HostTier (`disjoint_tier`), target all `planned_slots` for exclusive VRAM
+    // residency (`eff_prob_slots = 0`) so cold-start and warm passes never leave 25% of VRAM holding
+    // HostTier duplicates, and run all VRAM-resident `res_ids` upfront in Lot 0 (`interleave_res = false`)
+    // before cold scan lots recycle scan slots (overlapping Lot 0 GPU MMQ with async CPU-lane execution).
+    const bool disjoint_tier = ht != nullptr && e.host_tier_copy_back;
+    const int eff_prob_slots = disjoint_tier ? 0 : ExpertHeatPolicy::probation_slots_for(planned_slots);
     const auto planned = ds41_plan_prefill_lots(
         plan_buckets, tail_start, res_mask, planned_slots, pf.batch_cap, layer_borrowed, temp_slots,
         proj.empty() ? nullptr : &proj, ExpertHeatPolicy::scan_slots_for(planned_slots),
-        ExpertHeatPolicy::probation_slots_for(planned_slots), &tail_cnt, active_miss_lot,
-        incremental_warm, /*interleave_res=*/true, stream_lot_cap,
+        eff_prob_slots, &tail_cnt, active_miss_lot,
+        incremental_warm, /*interleave_res=*/!disjoint_tier, stream_lot_cap,
         in_tier_mask.empty() ? nullptr : &in_tier_mask);
     if (ht && ht->frequency_admission() && !layer_borrowed) {
         // Align HostTier primary admission slots with the actual non-VRAM cold lots so experts routed to VRAM
@@ -1435,10 +1441,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 // Full-window FFN prepare, router, pinned routed-ID D2H overlapped with shared expert GEMMs.
                 const size_t total_asg = size_t(n) * K;
                 const bool layer_borrowed = size_t(local_layer) < borrow.is_borrowed.size() && borrow.is_borrowed[size_t(local_layer)];
-                // Large layer-major windows (n >= 512) run faster and 100% cache-deterministically on GPU MMQ
-                // without copying n*H*2 activations D2H over PCIe on bank_miss_stream; keep CPU-lane co-execution
-                // for short (< 512-token) incremental multi-turn prefills.
-                const bool allow_window_cpu_lane = (n < 512);
+                const bool allow_window_cpu_lane = (n <= kDs41PlanPrefillMax);
                 const bool want_cpu_pf_xh = allow_window_cpu_lane && n <= kDs41PlanPrefillMax && !layer_borrowed &&
                                             cpu_lane_active(local_layer) && !route_trace.on &&
                                             bank && bank->bank_ready(local_layer) && bank->host_tier() != nullptr &&

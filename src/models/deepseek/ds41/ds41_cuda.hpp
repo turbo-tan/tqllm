@@ -40,7 +40,8 @@ int ds41_prefill_window(const Engine &engine);
 void ds41_set_prefill_window(Engine &engine, int window);
 // True when any local banked MoE layer has fewer VRAM slots than n_experts; used to resolve DSpark auto conf across ranks.
 bool ds41_has_partial_experts(const Engine &engine);
-void ds41_sync_dspark_conf(Engine &engine, bool cluster_any_partial);
+bool ds41_has_fast_host_tier(const Engine &engine);
+void ds41_sync_dspark_conf(Engine &engine, bool cluster_any_partial, bool cluster_fast_host_tier = false);
 // Calibrate CPU-lane / DDR / PCIe speeds once before any local rank pins HostTier RAM chunks.
 void ds41_calibrate_cpu_lane(Engine &engine);
 // Planned HostTier budget summary for coordinating fair startup chunk caps across local multi-GPU ranks.

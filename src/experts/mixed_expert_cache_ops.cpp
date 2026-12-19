@@ -95,7 +95,7 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
         });
         ++staged;
         s.counters.transfer_bytes += off; ++s.prefetch_count;
-        bank->ids[target] = id; bank->ages[target] = ++s.clock; bank->speculative[target] = 1; bank->inflight[target] = 1; bank->pf_age[target] = s.clock;
+        bank->ids[target] = id; bank->ages[target] = ++s.clock; bank->speculative[target] = 1; bank->inflight[target] = 1; bank->scan_transient[size_t(target)] = 0; bank->pf_age[target] = s.clock;
         ++s.frequency[size_t(layer) * s.experts + id];
         keep.insert(id);
     }
@@ -183,7 +183,7 @@ int MixedExpertCache::drip_refill(size_t budget) {
                 batch_dst.push_back(dev); batch_src.push_back(src + po); batch_bytes.push_back(bytes);
             });
             // age 0: a queued expert the answer does not route to is the first victim, never one it uses
-            bank->ids[size_t(slot)] = id; bank->ages[size_t(slot)] = 0;
+            bank->ids[size_t(slot)] = id; bank->ages[size_t(slot)] = 0; bank->scan_transient[size_t(slot)] = 0;
             if (s.drip_slots) { bank->dripping[size_t(slot)] = 1; s.drip_marked.push_back({layer, slot}); }
             else bank->inflight[size_t(slot)] = 1;
             s.counters.transfer_bytes += off; s.counters.pf_copy_bytes += off; ++s.prefetch_count;
@@ -1093,12 +1093,12 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
 
     const bool use_adaptive = s.adaptive_heat && !host_coherent() && s.policy.layers > 0;
     const bool tier_do_demote = s.tier_copy_back || s.tier_decode_exclusive;
-    const bool tier_do_release = s.tier_decode_exclusive;
+    const bool tier_do_release = s.tier_copy_back || s.tier_decode_exclusive;
 
     struct Commit {
         int slot, old_id, id;
         uint64_t old_age, old_pf_age;
-        uint8_t old_spec;
+        uint8_t old_spec, old_transient;
     };
     struct Selected {
         int id = -1;
@@ -1213,9 +1213,10 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                 }
                 if (target < 0) continue;
                 const int old_id = bank.ids[size_t(target)];
+                const uint8_t old_transient = bank.scan_transient[size_t(target)];
                 const bool col_down = s.layer_down_col_major(bank);
                 const size_t down_po = col_down ? bank_down_plane_offset(bank) : 0u;
-                if (tier_do_demote && old_id >= 0) {
+                if (tier_do_demote && old_id >= 0 && !old_transient) {
                     const uint16_t hint = s.demote_freq_hint(layer, old_id);
                     if (char * home = s.tier->demote(layer, old_id, s.tier_fence, hint)) {
                         demoted.push_back({layer, old_id});
@@ -1251,13 +1252,14 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                 ++s.counters.misses;
 
                 grp.commits.push_back({target, old_id, sel.id, bank.ages[size_t(target)], bank.pf_age[size_t(target)],
-                                       bank.speculative[size_t(target)]});
+                                       bank.speculative[size_t(target)], old_transient});
                 s.note_evict(layer, bank, target);
                 s.note_fetch(layer, sel.id, grp.exp_b);
                 bank.ids[size_t(target)] = sel.id;
                 bank.ages[size_t(target)] = sel.defer_heat ? 0 : ++s.clock;
                 bank.pf_age[size_t(target)] = 0;
                 bank.speculative[size_t(target)] = 0;
+                bank.scan_transient[size_t(target)] = tier_do_release ? 0u : 1u;
                 bank.inflight[size_t(target)] = 1;
                 ++total_commits;
             }
@@ -1324,11 +1326,13 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                         bank.ages[size_t(c.slot)] = 0;
                         bank.pf_age[size_t(c.slot)] = 0;
                         bank.speculative[size_t(c.slot)] = 0;
+                        bank.scan_transient[size_t(c.slot)] = 0;
                     } else {
                         bank.ids[size_t(c.slot)] = c.old_id;
                         bank.ages[size_t(c.slot)] = c.old_age;
                         bank.pf_age[size_t(c.slot)] = c.old_pf_age;
                         bank.speculative[size_t(c.slot)] = c.old_spec;
+                        bank.scan_transient[size_t(c.slot)] = c.old_transient;
                     }
                     bank.inflight[size_t(c.slot)] = 0;
                 }

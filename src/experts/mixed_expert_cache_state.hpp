@@ -62,9 +62,9 @@ struct MixedExpertCache::State {
         bool miss_d2h_pending = false;
         cudaEvent_t released = nullptr, prev_released = nullptr; bool used = false, prev_used = false;
         bool synced = false, temporary = false;
-        std::vector<uint8_t> speculative, inflight, dripping, in_use;  // prefetch / drip / last-compute slot masks
+        std::vector<uint8_t> speculative, inflight, dripping, in_use, scan_transient;  // prefetch / drip / last-compute / transient-scan slot masks
         std::vector<uint64_t> pf_age;      // clock of the slot's last prefetch fill (TQFN_VALUE_VICTIM)
-        Bank(State & s, int l, int c) : owner(s), layer(l), cap(c), ids(c, -1), ages(c), speculative(c, 0), inflight(c, 0), dripping(c, 0), in_use(c, 0), pf_age(c, 0) {
+        Bank(State & s, int l, int c) : owner(s), layer(l), cap(c), ids(c, -1), ages(c), speculative(c, 0), inflight(c, 0), dripping(c, 0), in_use(c, 0), scan_transient(c, 0), pf_age(c, 0) {
             if (layer >= 0 && size_t(layer) < owner.layer_gen.size()) ++owner.layer_gen[size_t(layer)];
         }
         ~Bank() {
@@ -625,7 +625,7 @@ struct MixedExpertCache::State {
         try {
             for (int j = 0; j < bank.cap; ++j) {
                 const int id = bank.ids[j];
-                if (id < 0) continue;
+                if (id < 0 || bank.scan_transient[size_t(j)]) continue;
                 char * home = tier->demote(layer, id, tier_fence, demote_freq_hint(layer, id));
                 if (!home) continue;
                 demoted.push_back(id);
@@ -786,7 +786,11 @@ struct MixedExpertCache::State {
                     checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(bank->matrices[p].aux)) + k * bank->aux_stride[p],
                                             static_cast<const char *>(old.matrices[p].aux) + j * old.aux_stride[p], run * old.aux_stride[p], cudaMemcpyDeviceToDevice, stream));
             }
-            for (size_t r = 0; r < run; ++r) { bank->ids[k + r] = keep[k + r]; bank->ages[k + r] = old.ages[j + r]; }
+            for (size_t r = 0; r < run; ++r) {
+                bank->ids[k + r] = keep[k + r];
+                bank->ages[k + r] = old.ages[j + r];
+                bank->scan_transient[k + r] = old.scan_transient[j + r];
+            }
             k += run;
         }
         checked(cudaStreamSynchronize(stream));

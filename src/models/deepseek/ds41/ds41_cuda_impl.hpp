@@ -500,7 +500,8 @@ struct Ds41Cuda final : Engine {
     float dspark_conf_env = -1.0f;
     bool dspark_probe_log = false;
     DsparkSpecPolicy dspark_policy{};
-    void apply_dspark_conf(bool any_partial, bool log_threshold);
+    bool has_fast_host_tier() const;
+    void apply_dspark_conf(bool any_partial, bool log_threshold, bool fast_host_tier = false);
     SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
     bool ngram_draft = false;
     Ds41NgramDrafter ngram_spec;

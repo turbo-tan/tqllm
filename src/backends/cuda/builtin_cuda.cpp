@@ -353,18 +353,24 @@ std::unique_ptr<LockstepEngine> split_engine_rank(const std::string & m, const s
             std::vector<int32_t> bars(static_cast<size_t>(comm->world()), 0);
             comm->ctl_all_gather(&bar, bars.data(), sizeof bar);
         }
-        struct WinSync { int32_t win; int32_t any_partial; };
-        const WinSync mine{int32_t(ds41_prefill_window(e)), ds41_has_partial_experts(e) ? 1 : 0};
+        struct WinSync { int32_t win; int32_t any_partial; int32_t fast_tier; };
+        const WinSync mine{
+            int32_t(ds41_prefill_window(e)),
+            ds41_has_partial_experts(e) ? 1 : 0,
+            ds41_has_fast_host_tier(e) ? 1 : 0,
+        };
         std::vector<WinSync> all(static_cast<size_t>(comm->world()));
         comm->ctl_all_gather(&mine, all.data(), sizeof mine);
         int agreed = mine.win;
         bool cluster_partial = false;
+        bool cluster_fast_tier = true;
         for (const auto &r : all) {
             agreed = std::min(agreed, int(r.win));
             if (r.any_partial) cluster_partial = true;
+            if (!r.fast_tier) cluster_fast_tier = false;
         }
         ds41_set_prefill_window(e, agreed);
-        ds41_sync_dspark_conf(e, cluster_partial);
+        ds41_sync_dspark_conf(e, cluster_partial, cluster_fast_tier);
     };
     auto wrap = [&](std::unique_ptr<Engine> e) {
         return std::make_unique<LockstepEngine>(std::move(e), std::make_shared<TpChannel>(comm), comm->rank());

@@ -1156,6 +1156,18 @@ void test_adaptive_heat_policy() {
         const float c_high[4] = {0.95f, 0.95f, 0.95f, 0.95f};
         check(p_part.choose_depth(c_high, 4) == 4, "high-confidence chain keeps full depth");
 
+        // HostTier co-exec auto (`partial_vram=true, fast_host_tier=true`): slot 0 >= 0.45, tail cum >= 0.28.
+        DsparkSpecPolicy p_ht(/*partial_vram=*/true, -1.0f, /*fast_host_tier=*/true);
+        check(p_ht.is_auto() && p_ht.is_fast_host_tier() &&
+              std::fabs(p_ht.slot0_threshold() - 0.45f) < 1e-6f &&
+              std::fabs(p_ht.active_threshold() - 0.28f) < 1e-6f,
+              "host-tier coexec auto policy uses 0.45 slot0 + 0.28 cumulative survival");
+        check(!p_ht.admit_slot0(0.44f, 5) && p_ht.admit_slot0(0.45f, 5),
+              "host-tier coexec admit_slot0 admits mid-confidence 0.45..0.64 drafts");
+        const float c_mid[4] = {0.69f, 0.67f, 0.66f, 0.48f};  // surv = [0.69, 0.462, 0.305, 0.146]
+        check(p_ht.choose_depth(c_mid, 4) == 3,
+              "host-tier coexec keeps 3-token streak (0.305 >= 0.28) and prunes slot 3 (0.146 < 0.28)");
+
         // Full-VRAM auto: slot 0 >= 0.25, tail cumulative survival >= 0.15.
         DsparkSpecPolicy p_full(/*partial_vram=*/false, -1.0f);
         check(p_full.admit_slot0(0.25f, 4) && !p_full.admit_slot0(0.24f, 4),
@@ -1347,6 +1359,28 @@ void test_adaptive_heat_policy() {
         }
         check(max_cold_sz <= 8 && max_hot_sz <= 10 && n_hot_lots >= 3,
               "stream_lot_cap=8 caps both cold scan lots (<=8) and hot-miss fill lots (<=10) on cold start");
+
+        // Disjoint copy-back HostTier (`prob_slots=0, interleave_res=false`) fills 100% of VRAM slots on cold
+        // start and executes all active VRAM residents in Lot 0 before any cold scan lot can evict them.
+        std::vector<float> dj_proj(E, 1.f);
+        for (int e = 0; e < E; ++e) dj_proj[size_t(e)] = float(E - e);
+        const auto dj_cold = ds41_plan_prefill_lots(cold_b, 0, no_res, 64, 512, false, 8, &dj_proj, 8, /*prob_slots=*/0,
+                                                    &cold_t, 0, /*preserve_residents=*/false, /*interleave_res=*/false,
+                                                    /*stream_lot_cap=*/8);
+        int dj_hot_total = 0;
+        for (size_t i = 0; i < dj_cold.lots.size(); ++i)
+            if (!dj_cold.is_cold_lot[i]) dj_hot_total += int(dj_cold.lots[i].size());
+        check(dj_hot_total == 64, "disjoint tier cold-start targets all 64/64 VRAM slots (0 duplicate scan leftovers)");
+
+        std::vector<uint8_t> dj_res(E, 0);
+        for (int e = 0; e < 64; ++e) dj_res[size_t(e)] = 1;
+        // Shift top-8 scores to 64..71 so 8 new hot misses replace 56..63 while 64 active residents all run in Lot 0.
+        for (int e = 64; e < 72; ++e) dj_proj[size_t(e)] = float(E + 50 - e);
+        const auto dj_warm = ds41_plan_prefill_lots(cold_b, 0, dj_res, 64, 512, false, 8, &dj_proj, 8, /*prob_slots=*/0,
+                                                    &cold_t, 0, /*preserve_residents=*/false, /*interleave_res=*/false,
+                                                    /*stream_lot_cap=*/8);
+        check(!dj_warm.lots.empty() && !dj_warm.is_cold_lot.front() && int(dj_warm.lots.front().size()) == 64,
+              "disjoint tier warm prefill executes all 64 VRAM residents upfront in Lot 0 before cold scan lots");
     }
 }
 

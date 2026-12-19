@@ -261,7 +261,8 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     }
     setup_experts(g, expert_budget, keep_free);
     if (dspark && cpu_exec) dspark->set_shared_cpu_exec(cpu_exec.get());
-    apply_dspark_conf(any_partial_experts, !tp || tp->world() <= 1);
+    apply_dspark_conf(any_partial_experts, (!tp || tp->world() <= 1) && host_tier_plan.elastic_chunks <= 0,
+                      has_fast_host_tier());
     plan_layer_major(keep_free);
     synchronize();
     route_trace.open(debug_cstr("ds41_route_trace"),
@@ -397,15 +398,28 @@ Ds41Matrix ds41_load_grouped_matrix(const GgufFile &g, const std::string &prefix
     return ds41_load_matrix(g, prefix + ".weight", groups, allow_tile_dense, put, stream, err_prefix);
 }
 
-void Ds41Cuda::apply_dspark_conf(bool any_partial, bool log_threshold) {
+bool Ds41Cuda::has_fast_host_tier() const {
+    if (!any_partial_experts) return true;
+    if (!host_tier_enabled_in_bank || !host_tier_copy_back || !cpu_exec) return false;
+    for (size_t ll = 0; ll < local.size(); ++ll) {
+        if (!local[ll].float_experts[0].p && layer_slot_bytes[ll] > 0 && !cpu_lane_active(int(ll)))
+            return false;
+    }
+    return true;
+}
+
+void Ds41Cuda::apply_dspark_conf(bool any_partial, bool log_threshold, bool fast_host_tier) {
     if (!dspark) return;
-    dspark_policy.configure(any_partial, dspark_conf_env);
+    dspark_policy.configure(any_partial, dspark_conf_env, fast_host_tier);
     dspark->set_policy(dspark_policy);
     if (log_threshold) {
         if (dspark_policy.is_auto()) {
+            const char * mode_str = !any_partial
+                ? "auto/full-VRAM"
+                : (dspark_policy.is_fast_host_tier() ? "auto/host-tier-coexec" : "auto/partial-VRAM");
             std::fprintf(stderr, "deepseek41 dspark: survival policy slot0>=%.2f cum>=%.2f (%s)\n",
                          double(dspark_policy.slot0_threshold()), double(dspark_policy.active_threshold()),
-                         any_partial ? "auto/partial-VRAM" : "auto/full-VRAM");
+                         mode_str);
         } else {
             std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (explicit)\n",
                          double(dspark_policy.slot0_threshold()));
@@ -1002,6 +1016,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         if (before > 0)
             std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier detached under RAM pressure (%.1f GiB reserve)\n",
                          lo, hi - 1, double(need) / double(size_t(1) << 30));
+        if (!tp || tp->world() <= 1) apply_dspark_conf(any_partial_experts, first_fit, false);
         return;
     }
     if (first_fit && local_ranks > 1) {
@@ -1023,6 +1038,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
                         /*scan_bypass=*/mode.scan_guard, /*decode_exclusive=*/mode.decode_exclusive);
     host_tier_enabled_in_bank = true;
     calibrate_cpu_lane_once();
+    if (!tp || tp->world() <= 1) apply_dspark_conf(any_partial_experts, first_fit, has_fast_host_tier());
     if (now != before)
         std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s, %.1f GiB reserve)\n",
                      lo, hi - 1, now, host_tier->chunks(), host_tier->blocks(),
@@ -1415,10 +1431,16 @@ bool ds41_has_partial_experts(const Engine &engine) {
     return ds->any_partial_experts;
 }
 
-void ds41_sync_dspark_conf(Engine &engine, bool cluster_any_partial) {
+bool ds41_has_fast_host_tier(const Engine &engine) {
+    const auto *ds = dynamic_cast<const Ds41Cuda *>(&engine);
+    if (!ds) throw std::logic_error("deepseek41: ds41_has_fast_host_tier called on non-ds41 engine");
+    return ds->has_fast_host_tier();
+}
+
+void ds41_sync_dspark_conf(Engine &engine, bool cluster_any_partial, bool cluster_fast_host_tier) {
     auto *ds = dynamic_cast<Ds41Cuda *>(&engine);
     if (!ds) throw std::logic_error("deepseek41: ds41_sync_dspark_conf called on non-ds41 engine");
-    ds->apply_dspark_conf(cluster_any_partial, /*log_threshold=*/true);
+    ds->apply_dspark_conf(cluster_any_partial, /*log_threshold=*/true, cluster_fast_host_tier);
 }
 
 void ds41_set_prefill_window(Engine &engine, int window) {
