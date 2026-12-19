@@ -1,5 +1,6 @@
 #include "nemochonk_cuda_impl.hpp"
 
+#include "debug.hpp"
 #include "device_free_cuda.hpp"
 #include "prefill_observer.hpp"
 #include "tp_comm.hpp"
@@ -331,7 +332,7 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
             const int rem = int(ids.size() - i);
             const int super_w = allow_super ? choose_super_window(rem) : 0;
             int step_n = 0;
-            if (super_w > chunk) {
+            if (super_w > 0) {
                 (void)prefill_super_window(ids.data() + i, int(pos + i), super_w, /*do_sample=*/false,
                                            /*need_logits_on_rank0=*/false, /*client=*/false, /*ingest_mtp=*/false,
                                            uint32_t(pos + ids.size()), pos);
@@ -525,6 +526,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
     }
     try {
         if (host_tier && !host_tier_fitted_once) fit_host_tier();
+        rebalance_host_tier_across_ranks();
         {
             int32_t local_spill = host_tier_scan_bypass ? 1 : 0;
             if (tp) {
@@ -679,21 +681,27 @@ bool NemoChonkCuda::spec_prefill_step() {
     }
     try {
         const size_t total = pf_session.prompt.size();
-        size_t next_stop = total;
-        if (pf_session.sys_target > pf_session.offset && pf_session.sys_target < next_stop) next_stop = pf_session.sys_target;
-        if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < next_stop) next_stop = pf_session.anchor_target;
-        const int rem = int(next_stop - pf_session.offset);
-        const int super_w = pf_session.allow_super ? choose_super_window(rem) : 0;
-        const int n = (super_w > chunk) ? super_w : std::min(chunk, rem);
-        const size_t end = pf_session.offset + size_t(n);
         const int pos = int(pf_session.offset);
+        const int rem_total = int(total - pf_session.offset);
+        const int super_w = pf_session.allow_super ? choose_super_window(rem_total) : 0;
+        int n = 0;
+        if (super_w > 0) {
+            n = super_w;
+        } else {
+            size_t next_stop = total;
+            if (pf_session.sys_target > pf_session.offset && pf_session.sys_target < next_stop) next_stop = pf_session.sys_target;
+            if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < next_stop) next_stop = pf_session.anchor_target;
+            n = std::min(chunk, int(next_stop - pf_session.offset));
+        }
+        const size_t end = pf_session.offset + size_t(n);
         const bool is_last = (end == total);
 
-        const uint32_t tok = (super_w > chunk)
+        const uint32_t tok = (super_w > 0)
             ? prefill_super_window(pf_session.prompt.data() + pf_session.offset, pos, n,
                                    /*do_sample=*/is_last, /*need_logits_on_rank0=*/is_last, /*client=*/true,
                                    /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0,
-                                   uint32_t(total), uint32_t(pf_session.cached))
+                                   uint32_t(total), uint32_t(pf_session.cached),
+                                   pf_session.sys_target, pf_session.anchor_target)
             : forward(pf_session.prompt.data() + pf_session.offset, pos, n,
                       /*sample=*/is_last, nullptr, /*is_prefill=*/true,
                       /*need_logits_on_rank0=*/is_last, /*client=*/true,
@@ -866,6 +874,27 @@ bool NemoChonkCuda::spec_advance() {
     }
 }
 
+void NemoChonkCuda::log_host_tier_profile() const {
+    if (!debug_on("profile") || !host_tier || !host_tier_enabled_in_bank) return;
+    const auto ix = host_tier->index_stats();
+    const auto st = host_tier->stats();
+    const double total_lookups = double(ix.hits + ix.misses);
+    const double hit_pct = total_lookups > 0.0 ? (100.0 * double(ix.hits) / total_lookups) : 0.0;
+    const double io_gib = double(st.load_bytes + st.stream_read_bytes) / double(size_t(1) << 30);
+    const int attached = host_tier->attached_chunks();
+    const int target = (host_tier_target_chunks > 0) ? std::max(attached, host_tier_target_chunks) : host_tier->chunks();
+    std::fprintf(stderr,
+                 "nemochonk[profile]: blocks %d..%d host_tier=%d/%d chunks (%.2f GiB) "
+                 "hits=%llu misses=%llu (%.1f%%) evict=%llu bypass=%llu dec_disk=%llu io=%.2f GiB\n",
+                 lo, hi - 1, attached, target,
+                 double(host_tier->usable_bytes()) / double(size_t(1) << 30),
+                 static_cast<unsigned long long>(ix.hits),
+                 static_cast<unsigned long long>(ix.misses), hit_pct,
+                 static_cast<unsigned long long>(ix.evictions),
+                 static_cast<unsigned long long>(ix.bypassed),
+                 static_cast<unsigned long long>(decode_disk_misses_total), io_gib);
+}
+
 std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
     if (stats) {
         stats[0] = spec_steps;
@@ -874,6 +903,7 @@ std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
         stats[3] = elapsed_us(prefill_done, Clock::now());
         stats[4] = prefill_us;
     }
+    log_host_tier_profile();
     return generated;
 }
 

@@ -202,6 +202,11 @@ struct GgufWriter {
         append<uint64_t>(kv_buf, arr.size());
         for (uint32_t v : arr) append<uint32_t>(kv_buf, v);
     }
+    void kv_str_arr(const std::string & k, const std::vector<std::string> & arr) {
+        ++n_kv; append_str(kv_buf, k); append<uint32_t>(kv_buf, 9); append<uint32_t>(kv_buf, 8);
+        append<uint64_t>(kv_buf, arr.size());
+        for (const auto & s : arr) append_str(kv_buf, s);
+    }
     void add_tensor(const std::string & name, uint32_t type, std::vector<uint64_t> ne, std::vector<char> bytes) {
         tensors.push_back({name, type, std::move(ne), std::move(bytes)});
     }

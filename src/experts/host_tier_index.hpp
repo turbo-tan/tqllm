@@ -132,6 +132,25 @@ public:
         if (b >= 0) ++blocks_[size_t(b)].ext_pins;
         return b;
     }
+    // Extended unpublished reservation that also supports bounded same-layer cold-resident eviction
+    // under frequency admission (never evicts active/protected experts in `active_mask`, never steals
+    // blocks from other layers when `allow_released == false`, and keeps x.key == -1 until commit_reserved_admit()).
+    int reserve_prefill_admit(int layer, int expert, bool allow_free, bool allow_released,
+                              bool allow_cold_evict, bool & evicted_live,
+                              const std::vector<uint8_t> * active_mask = nullptr) {
+        evicted_live = false;
+        const size_t k = key(layer, expert);
+        if (where_[k] >= 0) return -1;
+        int b = -1;
+        if (allow_free) b = take_free_safe();
+        if (b < 0 && allow_released) b = take_released_safe();
+        if (b < 0 && allow_cold_evict && freq_mode_) {
+            b = take_cold_prefill_victim_safe(layer, k, active_mask);
+            if (b >= 0) evicted_live = true;
+        }
+        if (b >= 0) ++blocks_[size_t(b)].ext_pins;
+        return b;
+    }
     // Publish a reserved block once its async read completes cleanly; keeps ext_pins unchanged.
     // Returns false if (layer, expert) became resident via another path in the meantime.
     bool commit_reserved_admit(int b, int layer, int expert) {
@@ -255,13 +274,8 @@ public:
             }
         }
         if (!allow_cold_evict || !freq_mode_) return -1;
-        const uint16_t cand_f = freq_[k];
-        if (cand_f < 2) return -1;
-        const int vic = pick_prefill_victim_safe(layer, admit_mask);
+        const int vic = take_cold_prefill_victim_safe(layer, k, admit_mask);
         if (vic < 0) return -1;
-        const uint16_t vic_f = freq_[size_t(blocks_[size_t(vic)].key)];
-        if (vic_f >= 2 && cand_f <= vic_f) return -1;
-        evict_block(vic);
         assign_block(vic, layer, k, /*for_cpu=*/false);
         evicted_live = true;
         return vic;
@@ -497,6 +511,16 @@ private:
     int take_free_or_released_safe() {
         if (int b = take_free_safe(); b >= 0) return b;
         return take_released_safe();
+    }
+    int take_cold_prefill_victim_safe(int layer, size_t k, const std::vector<uint8_t> * active_mask) {
+        const uint16_t cand_f = freq_[k];
+        if (cand_f < 2) return -1;
+        const int vic = pick_prefill_victim_safe(layer, active_mask);
+        if (vic < 0) return -1;
+        const uint16_t vic_f = freq_[size_t(blocks_[size_t(vic)].key)];
+        if (vic_f >= 2 && cand_f <= vic_f) return -1;
+        evict_block(vic);
+        return vic;
     }
     int pick_prefill_victim_safe(int layer, const std::vector<uint8_t> * active_mask) const {
         int best = -1;

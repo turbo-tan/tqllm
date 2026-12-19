@@ -12,6 +12,7 @@
 #include "device_caps.hpp"
 #include "engine.hpp"
 #include "nemochonk_cuda.hpp"
+#include "nemochonk_cuda_impl.hpp"
 #include "tqllm/model.hpp"
 #include <cuda_runtime.h>
 #endif
@@ -65,6 +66,13 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
     gf.kv_u32_arr("nemochonk.feed_forward_length", {uint32_t(Fd), 0, 0, 0, 0});
     gf.kv_u32_arr("nemochonk.expert_feed_forward_length", {0, 0, uint32_t(Fe), 0, uint32_t(Fe)});
     gf.kv_u32("tokenizer.ggml.eos_token_id", 2);
+    {
+        std::vector<std::string> toks(static_cast<size_t>(V));
+        for (int i = 0; i < V; ++i) toks[static_cast<size_t>(i)] = "t" + std::to_string(i);
+        toks[3] = "[INST]";
+        toks[4] = "[/INST]";
+        gf.kv_str_arr("tokenizer.ggml.tokens", toks);
+    }
 
     auto add_q8 = [&](const std::string & name, int rows, int cols, float scale = 0.15f) {
         const auto w = frng.vec(size_t(rows) * size_t(cols), scale);
@@ -262,12 +270,15 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                  (unsigned long long)st_fl[1], (unsigned long long)st_fl[2]);
 
     // Live layer-outer super-window prefill parity: partial-bank (3/6 slots -> super-window W=2100 > 2*chunk=2048)
-    // vs full-bank (6/6 slots -> chunked prefill), including MTP KV-only fast path across 3 sub-chunks.
+    // vs full-bank (6/6 slots -> chunked prefill), including MTP KV-only fast path AND mid-super-window
+    // `[INST]` (pc_sys @ 300) / `[/INST]` (pc_anchor @ 1501) snapshot capture & prefix reuse (B.1).
     {
         const uint32_t sw_len = 2100;
         const uint32_t sw_ctx = 2200;
         std::vector<uint32_t> long_ids(sw_len);
-        for (uint32_t i = 0; i < sw_len; ++i) long_ids[i] = uint32_t(3 + (i % 50));
+        for (uint32_t i = 0; i < sw_len; ++i) long_ids[i] = uint32_t(5 + (i % 48));
+        long_ids[300] = 3u;   // [INST] -> mid-SW sys_target = 300
+        long_ids[1500] = 4u;  // [/INST] -> mid-SW anchor_target = 1501
 
         const size_t one_slot_b = (g_fl.tensors.at("blk.2.ffn_up_exps.weight").bytes +
                                    g_fl.tensors.at("blk.2.ffn_down_exps.weight").bytes) / size_t(E);
@@ -295,12 +306,103 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         const auto out_super = eng_super->spec_finish(st_sw);
         const double d_sw = max_abs_diff(l_full, l_super);
         const double c_sw = cosine_sim(l_full, l_super);
-        std::fprintf(stderr, "nemochonk-parity [flash-super-window 2100t + MTP KV-only]: max_abs=%.6f cos=%.7f drafted=%llu/%llu acc=%llu/%llu\n",
+        std::fprintf(stderr, "nemochonk-parity [flash-super-window 2100t + mid-SW snaps + MTP]: max_abs=%.6f cos=%.7f drafted=%llu/%llu acc=%llu/%llu\n",
                      d_sw, c_sw, (unsigned long long)st_sw[1], (unsigned long long)st_full[1],
                      (unsigned long long)st_sw[2], (unsigned long long)st_full[2]);
         CHECK(st_sw[1] > 0 && st_sw[1] == st_full[1] && st_sw[2] == st_full[2]);
         CHECK(d_sw < 0.05 && c_sw > 0.9999);
         CHECK(out_super == out_full);
+
+        // Verify mid-SW pc_anchor (1501) and pc_sys (300) snapshots captured inside the single 2100t
+        // super-window match chunked exactness on trunk logits, generated tokens, AND MTP draft/accept counts.
+        auto check_snap_reuse = [&](size_t prefix_len, uint32_t suffix_base, const char * label) -> double {
+            std::vector<uint32_t> p(long_ids.begin(), long_ids.begin() + ptrdiff_t(prefix_len));
+            for (uint32_t i = 0; i < 24; ++i) p.push_back(uint32_t(suffix_base + (i % 30)));
+            CHECK(eng_full->prefix_reuse(0, p) == uint32_t(prefix_len));
+            CHECK(eng_super->prefix_reuse(0, p) == uint32_t(prefix_len));
+            eng_full->spec_begin(p, 6, 2);
+            std::vector<float> lf_s, ls_s;
+            CHECK(eng_full->first_logits(lf_s));
+            while (eng_full->spec_advance()) {}
+            uint64_t sf[5] = {}, ss[5] = {};
+            const auto of_s = eng_full->spec_finish(sf);
+            eng_super->spec_begin(p, 6, 2);
+            CHECK(eng_super->first_logits(ls_s));
+            while (eng_super->spec_advance()) {}
+            const auto os_s = eng_super->spec_finish(ss);
+            const double d = max_abs_diff(lf_s, ls_s);
+            CHECK(sf[1] > 0 && ss[1] == sf[1] && ss[2] == sf[2]);
+            CHECK(d < 0.05 && cosine_sim(lf_s, ls_s) > 0.9999 && os_s == of_s);
+            (void)label;
+            return d;
+        };
+        const double da = check_snap_reuse(1501, 10u, "anchor");
+        const double ds = check_snap_reuse(300, 15u, "sys");
+        std::fprintf(stderr, "nemochonk-parity [flash-super-window mid-SW snaps reuse + MTP]: anchor(1501)=%.6f sys(300)=%.6f EXACT\n", da, ds);
+
+        // Live single-chunk super-window parity (`in_vram_streams == true`, W = 96 <= chunk):
+        // exercises ScopedStreamSlice with M=3 mid-SW cuts (sys=30, anchor=75), MTP ingest + snap capture,
+        // AND the !ingest_mtp && do_sample last_stream apply_pending_moe path!
+        {
+            const uint32_t sc_len = 96;
+            std::vector<uint32_t> sc_ids(sc_len);
+            for (uint32_t i = 0; i < sc_len; ++i) sc_ids[i] = uint32_t(5 + ((i * 7u) % 45u));
+            sc_ids[30] = 3u;
+            sc_ids[74] = 4u;
+
+            // Reference via chunked full-bank engine
+            eng_full->spec_begin(sc_ids, 1, 2);
+            std::vector<float> lsc_full;
+            CHECK(eng_full->first_logits(lsc_full));
+            (void)eng_full->spec_finish(nullptr);
+
+            auto * nc_sw = dynamic_cast<NemoChonkCuda *>(eng_super.get());
+            CHECK(nc_sw != nullptr);
+
+            // (a) in_vram_streams with M=3 mid-SW cuts (sys=30, anchor=75) + ingest_mtp=true + do_sample=true
+            nc_sw->spec_draft_limit = 2;
+            const uint32_t tok_a = nc_sw->prefill_super_window(
+                sc_ids.data(), 0, int(sc_len), /*do_sample=*/true, /*need_logits_on_rank0=*/true,
+                /*client=*/true, /*ingest_mtp=*/true, sc_len, 0u, /*sys_target=*/30u, /*anchor_target=*/75u);
+            std::vector<float> lsc_a(static_cast<size_t>(V));
+            CHECK(cudaMemcpy(lsc_a.data(), nc_sw->scores, size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            const double d_sca = max_abs_diff(lsc_full, lsc_a);
+            CHECK(d_sca < 0.05 && cosine_sim(lsc_full, lsc_a) > 0.9999);
+            CHECK(nc_sw->pc_sys.pos == 30u && nc_sw->pc_sys.mtp_valid);
+            CHECK(nc_sw->pc_anchor.pos == 75u && nc_sw->pc_anchor.mtp_valid);
+            // Verify the mid-SW pc_anchor(75) snapshot captured inside in_vram_streams restores exact continuation!
+            nc_sw->pc_seq = sc_ids;
+            nc_sw->pc_imgs.clear();
+            nc_sw->pc_live = false;
+            nc_sw->pc_snap.pos = 0;
+            std::vector<uint32_t> sc_cont(sc_ids.begin(), sc_ids.begin() + 75);
+            for (uint32_t i = 0; i < 12; ++i) sc_cont.push_back(uint32_t(9 + i));
+            CHECK(nc_sw->prefix_reuse(0, sc_cont) == 75u);
+            eng_full->spec_begin(sc_cont, 4, 2);
+            std::vector<float> lsc_cf, lsc_cs;
+            CHECK(eng_full->first_logits(lsc_cf));
+            while (eng_full->spec_advance()) {}
+            uint64_t sc_sf[5] = {}, sc_ss[5] = {};
+            const auto o_scf = eng_full->spec_finish(sc_sf);
+            nc_sw->spec_begin(sc_cont, 4, 2);
+            CHECK(nc_sw->first_logits(lsc_cs));
+            while (nc_sw->spec_advance()) {}
+            const auto o_scs = nc_sw->spec_finish(sc_ss);
+            CHECK(sc_sf[1] > 0 && sc_ss[1] == sc_sf[1] && sc_ss[2] == sc_sf[2]);
+            CHECK(max_abs_diff(lsc_cf, lsc_cs) < 0.05 && cosine_sim(lsc_cf, lsc_cs) > 0.9999 && o_scs == o_scf);
+
+            // (b) in_vram_streams with M=1, ingest_mtp=false, do_sample=true (exercises last_stream apply_pending_moe)
+            const uint32_t tok_b = nc_sw->prefill_super_window(
+                sc_ids.data(), 0, int(sc_len), /*do_sample=*/true, /*need_logits_on_rank0=*/true,
+                /*client=*/true, /*ingest_mtp=*/false, sc_len, 0u, 0u, 0u);
+            std::vector<float> lsc_b(static_cast<size_t>(V));
+            CHECK(cudaMemcpy(lsc_b.data(), nc_sw->scores, size_t(V) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            const double d_scb = max_abs_diff(lsc_full, lsc_b);
+            CHECK(tok_a == tok_b && d_scb < 0.05 && cosine_sim(lsc_full, lsc_b) > 0.9999);
+            nc_sw->pc_drop_all();
+            std::fprintf(stderr, "nemochonk-parity [flash-super-window in_vram_streams 96t M=3+MTP & M=1]: max_abs=%.6f/%.6f EXACT\n",
+                         d_sca, d_scb);
+        }
 
         // Live 2-chunk super-window parity (chunk < W < 2*chunk, e.g. 1025 = 1024 + 1 sub-chunk!)
         const uint32_t sw2_len = 1025;

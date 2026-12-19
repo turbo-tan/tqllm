@@ -445,6 +445,11 @@ struct NemoChonkCuda final : Engine {
     size_t host_tier_vram_bank_b = 0;
     size_t host_tier_reserve_b = 0;
     int host_tier_min_viable_chunks = 0;
+    int host_tier_target_chunks = 0;
+    int host_tier_rebalance_steps = 0;
+    int host_tier_rebalance_cooldown = 0;
+    uint64_t decode_disk_misses = 0;
+    uint64_t decode_disk_misses_total = 0;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_partial_ram = false;
@@ -573,6 +578,10 @@ struct NemoChonkCuda final : Engine {
     // Setup helpers
     void load_weights(const GgufFile & g);
     size_t setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail);
+    void detach_host_tier_from_bank(const char * what);
+    bool apply_host_tier_bank_policy(int attached, int before);
+    void rebalance_host_tier_across_ranks();
+    void log_host_tier_profile() const;
     void allocate_state();
     void ensure_verify_snapshots();
     void ensure_indexer_scores(int n, int seq_len);
@@ -619,7 +628,8 @@ struct NemoChonkCuda final : Engine {
     int choose_super_window(int total) const;
     uint32_t prefill_super_window(const uint32_t * ids, int wpos, int W, bool do_sample,
                                   bool need_logits_on_rank0, bool client, bool ingest_mtp,
-                                  uint32_t full_total = 0, uint32_t cached_tokens = 0);
+                                  uint32_t full_total = 0, uint32_t cached_tokens = 0,
+                                  size_t sys_target = 0, size_t anchor_target = 0);
     void run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
                                 bool is_prefill, bool save_verify, bool overlap_ready, bool full_gpu = false);
     void run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify);

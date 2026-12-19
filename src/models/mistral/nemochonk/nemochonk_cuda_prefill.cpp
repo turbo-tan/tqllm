@@ -119,10 +119,12 @@ struct NemoChonkSuperWork {
     }
 
     void allocate(int tokens, int chunk, int H, int S, int L, int E, int K, cudaStream_t stream,
-                  int nvme_wave_slots = 0, size_t max_expert_slot_bytes = 0) {
+                  int nvme_wave_slots = 0, size_t max_expert_slot_bytes = 0,
+                  bool in_vram_streams = false) {
         W = tokens;
-        batch_cap = chunk * K;
-        max_group_ints = size_t(E) * size_t(chunk);
+        const int eff_chunk = std::min(chunk, W);
+        batch_cap = eff_chunk * K;
+        max_group_ints = size_t(E) * size_t(eff_chunk);
 
         auto dev_alloc = [](NemoChonkAlloc & owner, size_t bytes, const char * what) -> void * {
             void * p = nullptr;
@@ -137,53 +139,55 @@ struct NemoChonkSuperWork {
             return p;
         };
 
-        const size_t h_bytes = size_t(W) * size_t(S) * size_t(H) * sizeof(float);
-        h_host = static_cast<float *>(std::malloc(h_bytes));
-        if (!h_host) throw std::bad_alloc();
+        if (!in_vram_streams) {
+            const size_t h_bytes = size_t(W) * size_t(S) * size_t(H) * sizeof(float);
+            h_host = static_cast<float *>(std::malloc(h_bytes));
+            if (!h_host) throw std::bad_alloc();
 
-        // Double-buffered pinned H2D/D2H staging ring (4 * chunk * S * H * 4 B, ~132 MiB on Flash):
-        // upgrades pageable sp.h_host traffic from ~7-8 GB/s synchronous bounce to 13.4 GB/s async pinned DMA.
-        const size_t stage_bytes = size_t(chunk) * size_t(S) * size_t(H) * sizeof(float);
-        bool stage_ok = true;
-        for (int b = 0; b < 2 && stage_ok; ++b) {
-            void * pin_in = nullptr;
-            void * pin_out = nullptr;
-            if (cudaMallocHost(&pin_in, stage_bytes) != cudaSuccess) {
-                (void)cudaGetLastError();
-                stage_ok = false;
-                break;
+            // Double-buffered pinned H2D/D2H staging ring (4 * eff_chunk * S * H * 4 B, ~132 MiB on Flash):
+            // upgrades pageable sp.h_host traffic from ~7-8 GB/s synchronous bounce to 13.4 GB/s async pinned DMA.
+            const size_t stage_bytes = size_t(eff_chunk) * size_t(S) * size_t(H) * sizeof(float);
+            bool stage_ok = true;
+            for (int b = 0; b < 2 && stage_ok; ++b) {
+                void * pin_in = nullptr;
+                void * pin_out = nullptr;
+                if (cudaMallocHost(&pin_in, stage_bytes) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    stage_ok = false;
+                    break;
+                }
+                h_in_stage_mem[size_t(b)].reset(pin_in);
+                h_in_stage[size_t(b)] = static_cast<float *>(pin_in);
+                if (cudaMallocHost(&pin_out, stage_bytes) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    stage_ok = false;
+                    break;
+                }
+                h_out_stage_mem[size_t(b)].reset(pin_out);
+                h_out_stage[size_t(b)] = static_cast<float *>(pin_out);
+                cudaEvent_t iev = nullptr, oev = nullptr;
+                if (cudaEventCreateWithFlags(&iev, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&oev, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    if (iev) cudaEventDestroy(iev);
+                    if (oev) cudaEventDestroy(oev);
+                    stage_ok = false;
+                    break;
+                }
+                h_in_ev[size_t(b)].reset(iev);
+                h_out_ev[size_t(b)].reset(oev);
             }
-            h_in_stage_mem[size_t(b)].reset(pin_in);
-            h_in_stage[size_t(b)] = static_cast<float *>(pin_in);
-            if (cudaMallocHost(&pin_out, stage_bytes) != cudaSuccess) {
-                (void)cudaGetLastError();
-                stage_ok = false;
-                break;
-            }
-            h_out_stage_mem[size_t(b)].reset(pin_out);
-            h_out_stage[size_t(b)] = static_cast<float *>(pin_out);
-            cudaEvent_t iev = nullptr, oev = nullptr;
-            if (cudaEventCreateWithFlags(&iev, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&oev, cudaEventBlockingSync | cudaEventDisableTiming) != cudaSuccess) {
-                (void)cudaGetLastError();
-                if (iev) cudaEventDestroy(iev);
-                if (oev) cudaEventDestroy(oev);
-                stage_ok = false;
-                break;
-            }
-            h_in_ev[size_t(b)].reset(iev);
-            h_out_ev[size_t(b)].reset(oev);
-        }
-        if (stage_ok) {
-            h_stage_ready = true;
-        } else {
-            for (int b = 0; b < 2; ++b) {
-                h_in_ev[size_t(b)].reset();
-                h_out_ev[size_t(b)].reset();
-                h_in_stage_mem[size_t(b)].reset();
-                h_out_stage_mem[size_t(b)].reset();
-                h_in_stage[size_t(b)] = nullptr;
-                h_out_stage[size_t(b)] = nullptr;
+            if (stage_ok) {
+                h_stage_ready = true;
+            } else {
+                for (int b = 0; b < 2; ++b) {
+                    h_in_ev[size_t(b)].reset();
+                    h_out_ev[size_t(b)].reset();
+                    h_in_stage_mem[size_t(b)].reset();
+                    h_out_stage_mem[size_t(b)].reset();
+                    h_in_stage[size_t(b)] = nullptr;
+                    h_out_stage[size_t(b)] = nullptr;
+                }
             }
         }
 
@@ -267,7 +271,7 @@ struct NemoChonkSuperWork {
 }  // namespace
 
 bool NemoChonkCuda::prompt_wants_super_window(int total) const {
-    if (total <= chunk || !has_mma_m16n8()) return false;
+    if (total < kNemoChonkSuperMinSingleChunk || !has_mma_m16n8()) return false;
     bool can_super = true;
     bool local_has_partial = false;
     for (int blk = lo; blk < hi; ++blk) {
@@ -284,7 +288,10 @@ bool NemoChonkCuda::prompt_wants_super_window(int total) const {
         }
         if (bank->slots(mi) < cfg.n_expert) local_has_partial = true;
     }
-    const bool local_want = local_has_partial && (!host_tier_enabled_in_bank || host_tier_scan_bypass);
+    const bool local_want_multi = local_has_partial && (!host_tier_enabled_in_bank || host_tier_scan_bypass);
+    const bool local_want_single = local_has_partial && host_tier_scan_bypass && host_tier_enabled_in_bank &&
+                                   host_tier && bank && bank->transient_scratch_slots() >= 2;
+    const bool local_want = (total > chunk) ? local_want_multi : local_want_single;
     if (!tp || tp->world() <= 1) return can_super && local_want;
     struct Vote { int32_t can; int32_t want; };
     const Vote mine{can_super ? 1 : 0, local_want ? 1 : 0};
@@ -299,7 +306,7 @@ bool NemoChonkCuda::prompt_wants_super_window(int total) const {
 }
 
 int NemoChonkCuda::choose_super_window(int total) const {
-    if (total <= chunk || !has_mma_m16n8()) return 0;
+    if (total < kNemoChonkSuperMinSingleChunk || !has_mma_m16n8()) return 0;
 
     bool can_super = true;
     bool local_has_partial = false;
@@ -356,15 +363,19 @@ int NemoChonkCuda::choose_super_window(int total) const {
     const uint64_t nvme_ring_b = (scr_half_est > 0 && max_slot_b > 0)
                                      ? 2u * uint64_t(scr_half_est) * uint64_t((max_slot_b + 4095u) & ~size_t(4095u))
                                      : 0u;
+    const bool single_mode = (total <= chunk);
+    const bool local_wants_single = single_mode && local_has_partial && host_tier_scan_bypass && scr_half_est > 0;
 
     int local_w = can_super
         ? nemochonk_choose_super_window(total, chunk, max_win, cfg.hidden, cfg.hc_mult,
                                         cfg.moe_latent_dim, cfg.n_expert_used,
                                         uint64_t(eff_free_vram), uint64_t(avail_host),
-                                        cfg.n_expert, nvme_ring_b)
+                                        cfg.n_expert, nvme_ring_b,
+                                        /*allow_single_chunk=*/single_mode,
+                                        /*single_chunk_in_vram=*/single_mode)
         : 0;
-    if (can_super && local_w == 0 && nvme_ring_b > 0) {
-        // Optional NVMe staging falls back cleanly on OOM; never force tight-RAM hosts out of super-window.
+    if (can_super && local_w == 0 && nvme_ring_b > 0 && !single_mode) {
+        // Optional NVMe staging falls back cleanly on OOM; never force tight-RAM hosts out of multi-chunk super-window.
         local_w = nemochonk_choose_super_window(total, chunk, max_win, cfg.hidden, cfg.hc_mult,
                                                 cfg.moe_latent_dim, cfg.n_expert_used,
                                                 uint64_t(eff_free_vram), uint64_t(avail_host),
@@ -372,25 +383,30 @@ int NemoChonkCuda::choose_super_window(int total) const {
     }
 
     if (!multi_gpu) {
+        if (single_mode) return (local_wants_single && local_w >= kNemoChonkSuperMinSingleChunk) ? local_w : 0;
         return (local_needs_super && local_w > chunk) ? local_w : 0;
     }
 
-    struct SuperVote { int32_t max_w; int32_t want; };
-    const SuperVote mine{int32_t(local_w), local_needs_super ? 1 : 0};
+    struct SuperVote { int32_t max_w; int32_t want; int32_t want_single; };
+    const SuperVote mine{int32_t(local_w), local_needs_super ? 1 : 0, local_wants_single ? 1 : 0};
     std::vector<SuperVote> all(size_t(tp->world()));
     tp->ctl_all_gather(&mine, all.data(), sizeof(SuperVote));
     int agreed_w = total;
     bool any_want = false;
+    bool any_want_single = false;
     for (const auto & v : all) {
         agreed_w = std::min(agreed_w, int(v.max_w));
         if (v.want != 0) any_want = true;
+        if (v.want_single != 0) any_want_single = true;
     }
+    if (single_mode) return (any_want_single && agreed_w >= kNemoChonkSuperMinSingleChunk) ? agreed_w : 0;
     return (any_want && agreed_w > chunk) ? agreed_w : 0;
 }
 
 uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int W, bool do_sample,
                                              bool need_logits_on_rank0, bool client, bool ingest_mtp,
-                                             uint32_t full_total, uint32_t cached_tokens) {
+                                             uint32_t full_total, uint32_t cached_tokens,
+                                             size_t sys_target, size_t anchor_target) {
     require_usable();
     if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
     valid = false;
@@ -408,23 +424,82 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         const int nvme_wave_slots = (bank && host_tier_scan_bypass && host_tier_enabled_in_bank && host_tier)
                                         ? (bank->transient_scratch_slots() / 2)
                                         : 0;
-        sp.allocate(W, chunk, H, S, L, E, K, s(), nvme_wave_slots, max_slot_b);
+
+        // Mid-super-window prefix snapshot offsets (captured on-the-fly during Pass A / Finalize so
+        // `[INST]` / `[/INST]` boundaries never split a super-window into two NVMe scans).
+        const int sys_rel = (prompt_cache_on && sys_target > size_t(wpos) && sys_target < size_t(wpos + W))
+                                ? int(sys_target - size_t(wpos))
+                                : 0;
+        const int anchor_rel = (prompt_cache_on && anchor_target > size_t(wpos) && anchor_target < size_t(wpos + W))
+                                   ? int(anchor_target - size_t(wpos))
+                                   : 0;
+        if (sys_rel > 0) {
+            ensure_prefix_snap_buf(pc_sys);
+            pc_sys.pos = 0;
+            pc_sys.mtp_valid = false;
+        }
+        if (anchor_rel > 0) {
+            ensure_prefix_snap_buf(pc_anchor);
+            pc_anchor.pos = 0;
+            pc_anchor.mtp_valid = false;
+        }
+
+        std::vector<int> cuts;
+        if (sys_rel > 0) cuts.push_back(sys_rel);
+        if (anchor_rel > 0 && anchor_rel != sys_rel) cuts.push_back(anchor_rel);
+        std::sort(cuts.begin(), cuts.end());
+        cuts.push_back(W);
+        std::vector<std::pair<int, int>> subs;
+        int cur_off = 0;
+        for (int cut : cuts) {
+            while (cur_off < cut) {
+                const int nw = std::min(chunk, cut - cur_off);
+                subs.emplace_back(cur_off, nw);
+                cur_off += nw;
+            }
+        }
+        const int M = int(subs.size());
+        // Any window with W <= chunk stays resident in GPU `streams_buf` (zero h_host, zero D2H/H2D bounce),
+        // even when mid-window `[INST]`/`[/INST]` cuts produce M > 1 disjoint sub-slices inside [0, W).
+        const bool in_vram_streams = (W <= chunk);
+        sp.allocate(W, chunk, H, S, L, E, K, s(), nvme_wave_slots, max_slot_b, in_vram_streams);
+        struct ScopedStreamSlice {
+            float *& ref;
+            float * orig;
+            ScopedStreamSlice(float *& r, float * next) noexcept : ref(r), orig(r) { ref = next; }
+            ~ScopedStreamSlice() noexcept { ref = orig; }
+        };
+        float * const streams_base = streams_buf;
 
         if (wpos == 0) reset_recurrent_state();
 
-        std::vector<std::pair<int, int>> subs;
-        for (int off = 0; off < W; off += chunk) {
-            subs.emplace_back(off, std::min(chunk, W - off));
-        }
-        const int M = int(subs.size());
+        const size_t gdp_conv_elems = !gdp_states.empty()
+                                          ? size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1)
+                                          : 0u;
+        const size_t gdp_s_elems = !gdp_states.empty()
+                                       ? size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv)
+                                       : 0u;
+        auto save_gdp_layer_snap = [&](PrefixSnap & snap, int gdp_idx) {
+            if (gdp_idx < 0 || size_t(gdp_idx) >= gdp_states.size()) return;
+            const auto & gs = gdp_states[size_t(gdp_idx)];
+            float * dst = snap.gdp_ptr() + size_t(gdp_idx) * (gdp_conv_elems + gdp_s_elems);
+            nemochonk_check(cudaMemcpyAsync(dst, gs.conv, gdp_conv_elems * sizeof(float),
+                                            cudaMemcpyDeviceToHost, s()),
+                            "saving mid-SW GDP conv snapshot");
+            nemochonk_check(cudaMemcpyAsync(dst + gdp_conv_elems, gs.s, gdp_s_elems * sizeof(float),
+                                            cudaMemcpyDeviceToHost, s()),
+                            "saving mid-SW GDP state snapshot");
+        };
+
         uint64_t slice_seq = 0;
 
-        auto apply_pending_moe = [&](const NemoChonkLayer & pm, int woff, int nw) {
+        auto apply_pending_moe = [&](const NemoChonkLayer & pm, int woff, int nw, float * dst_streams = nullptr) {
+            float * target_streams = dst_streams ? dst_streams : streams_buf;
             const bool lu_h = mat_wants_half(pm.latent_up, nw);
             common::rmsnorm(sp.whole_lat_acc + size_t(woff) * size_t(L), pm.routed_norm, routed_norm_buf,
                             lu_h ? input_half : nullptr, L, cfg.rms_eps, s(), nw);
             project(pm.latent_up, routed_norm_buf, lu_h ? input_half : nullptr, routed_out_buf, nw);
-            nemochonk_cuda::hc_write_inplace(streams_buf, routed_out_buf,
+            nemochonk_cuda::hc_write_inplace(target_streams, routed_out_buf,
                                              cfg.n_expert_shared > 0 ? sp.d_eye3 : pm.hc_ffn_mix,
                                              pm.hc_ffn_write, H, nw, s());
         };
@@ -497,18 +572,21 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 valid = false;
                 throw PrefillCancelled();
             }
-            if (blk > lo) flush_h_out();
+            if (blk > lo && !in_vram_streams) flush_h_out();
             const auto & w = local[size_t(blk - lo)];
             const bool is_banked_moe = w.has_moe && w.float_experts[0].p == nullptr && bank != nullptr;
             const bool skip_final_moe = is_banked_moe && (blk + 1 == hi) && (hi == cfg.n_layer) &&
                                         !do_sample && !(mtp.loaded && ingest_mtp);
-            const bool need_full_h_d2h = (blk + 1 < hi) || (hi < cfg.n_layer) || (mtp.loaded && ingest_mtp);
+            const bool need_full_h_d2h = !in_vram_streams &&
+                                         ((blk + 1 < hi) || (hi < cfg.n_layer) || (mtp.loaded && ingest_mtp));
 
             // ---------------- Pass A: sub-chunked Mixer + Shortcut Router + Shared Expert ----------------
             for (int wi = 0; wi < M; ++wi) {
                 const int woff = subs[size_t(wi)].first;
                 const int nw = subs[size_t(wi)].second;
                 const int sub_pos = wpos + woff;
+                ScopedStreamSlice stream_slice(
+                    streams_buf, in_vram_streams ? (streams_base + size_t(woff) * h_stride) : streams_base);
 
                 if (blk == lo) {
                     if (lo == 0) {
@@ -531,7 +609,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         if (wi == 0) synchronize_blocking("waiting for super-window peer relay");
                     }
                 } else {
-                    upload_h_sub(woff, nw, wi);
+                    if (!in_vram_streams) upload_h_sub(woff, nw, wi);
                     if (pending_moe) apply_pending_moe(*pending_moe, woff, nw);
                 }
 
@@ -594,9 +672,14 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     }
                 }
 
+                if (w.is_gdp) {
+                    if (sys_rel > 0 && woff + nw == sys_rel) save_gdp_layer_snap(pc_sys, w.gdp_idx);
+                    if (anchor_rel > 0 && woff + nw == anchor_rel) save_gdp_layer_snap(pc_anchor, w.gdp_idx);
+                }
+
                 if (need_full_h_d2h) {
                     save_h_sub(woff, nw, wi);
-                } else if (do_sample && wi + 1 == M) {
+                } else if (!in_vram_streams && do_sample && wi + 1 == M) {
                     save_h_sub(W - 1, 1, 0, nw - 1);
                 }
             }
@@ -777,6 +860,33 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         return buckets[size_t(a)].size() > buckets[size_t(b)].size();
                     });
 
+                    auto pick_hot_cands = [&](const std::vector<int> & pool, size_t max_n,
+                                              bool require_hot, bool inc_warm) {
+                        std::vector<std::pair<int64_t, int>> cands;
+                        cands.reserve(pool.size());
+                        for (int e : pool) {
+                            if (require_hot) {
+                                const bool hot = inc_warm ? (tail_cnt[size_t(e)] >= 2 || total_cnt[size_t(e)] >= 4)
+                                                          : (tail_cnt[size_t(e)] > 0 || total_cnt[size_t(e)] >= 4);
+                                if (!hot) continue;
+                            }
+                            const int64_t sc = int64_t(tail_cnt[size_t(e)]) * 4 + int64_t(total_cnt[size_t(e)]);
+                            cands.push_back({sc, e});
+                        }
+                        const size_t n_pick = std::min(cands.size(), max_n);
+                        if (n_pick > 0) {
+                            std::partial_sort(cands.begin(), cands.begin() + ptrdiff_t(n_pick),
+                                              cands.end(), [](const auto & a, const auto & b) {
+                                                  if (a.first != b.first) return a.first > b.first;
+                                                  return a.second < b.second;
+                                              });
+                        }
+                        std::vector<int> picked;
+                        picked.reserve(n_pick);
+                        for (size_t i = 0; i < n_pick; ++i) picked.push_back(cands[i].second);
+                        return picked;
+                    };
+
                     // On the very first cold super-window (lazy bank not yet built), bootstrap the VRAM bank
                     // with up to min(bank_cap, 8) hottest tail+total experts so `bank_ready(mi)` flips true
                     // and the remaining ~E-8 cold experts run through the 3-stage NVMe||RAM||PCIe||GPU pipeline.
@@ -784,25 +894,10 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     if (!ready && sp.nvme_stage_ready && host_tier_scan_bypass &&
                         host_tier_enabled_in_bank && host_tier && bank->transient_scratch_slots() >= 2 &&
                         !cold_uniq.empty()) {
-                        const size_t n_seed = std::min<size_t>(cold_uniq.size(), size_t(std::min(bank_cap, 8)));
-                        std::vector<std::pair<int64_t, int>> seed_cands;
-                        seed_cands.reserve(cold_uniq.size());
-                        for (int e : cold_uniq) {
-                            const int64_t sc = int64_t(tail_cnt[size_t(e)]) * 4 + int64_t(total_cnt[size_t(e)]);
-                            seed_cands.push_back({sc, e});
-                        }
-                        std::partial_sort(seed_cands.begin(), seed_cands.begin() + ptrdiff_t(n_seed),
-                                          seed_cands.end(), [](const auto & a, const auto & b) {
-                                              if (a.first != b.first) return a.first > b.first;
-                                              return a.second < b.second;
-                                          });
-                        std::vector<int> seed_lot;
+                        const auto seed_lot = pick_hot_cands(cold_uniq, size_t(std::min(bank_cap, 8)),
+                                                             /*require_hot=*/false, /*inc_warm=*/false);
                         std::vector<uint8_t> in_seed(size_t(E), 0u);
-                        seed_lot.reserve(n_seed);
-                        for (size_t i = 0; i < n_seed; ++i) {
-                            seed_lot.push_back(seed_cands[i].second);
-                            in_seed[size_t(seed_cands[i].second)] = 1u;
-                        }
+                        for (int e : seed_lot) in_seed[size_t(e)] = 1u;
                         cold_uniq.erase(std::remove_if(cold_uniq.begin(), cold_uniq.end(),
                                                        [&](int e) { return in_seed[size_t(e)] != 0u; }),
                                         cold_uniq.end());
@@ -834,27 +929,11 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     // VRAM banks warm up for immediate decode with zero duplicate reads or compute.
                     std::vector<int> hot_lot;
                     if (use_nvme_pipe && !incremental_warm && !bootstrapped_cold && protect_vram && !cold_uniq.empty()) {
-                        std::vector<std::pair<int64_t, int>> tail_cands;
-                        tail_cands.reserve(cold_uniq.size());
-                        for (int e : cold_uniq) {
-                            if (tail_cnt[size_t(e)] > 0 || total_cnt[size_t(e)] >= 4) {
-                                const int64_t sc = int64_t(tail_cnt[size_t(e)]) * 4 + int64_t(total_cnt[size_t(e)]);
-                                tail_cands.push_back({sc, e});
-                            }
-                        }
-                        const size_t n_hot = std::min<size_t>(tail_cands.size(), size_t(std::min(8, scan_slots)));
-                        if (n_hot > 0) {
-                            std::partial_sort(tail_cands.begin(), tail_cands.begin() + ptrdiff_t(n_hot),
-                                              tail_cands.end(), [](const auto & a, const auto & b) {
-                                                  if (a.first != b.first) return a.first > b.first;
-                                                  return a.second < b.second;
-                                              });
+                        hot_lot = pick_hot_cands(cold_uniq, size_t(std::min(8, scan_slots)),
+                                                 /*require_hot=*/true, /*inc_warm=*/false);
+                        if (!hot_lot.empty()) {
                             std::vector<uint8_t> in_hot(size_t(E), 0u);
-                            hot_lot.reserve(n_hot);
-                            for (size_t i = 0; i < n_hot; ++i) {
-                                hot_lot.push_back(tail_cands[i].second);
-                                in_hot[size_t(tail_cands[i].second)] = 1u;
-                            }
+                            for (int e : hot_lot) in_hot[size_t(e)] = 1u;
                             cold_uniq.erase(std::remove_if(cold_uniq.begin(), cold_uniq.end(),
                                                            [&](int e) { return in_hot[size_t(e)] != 0u; }),
                                             cold_uniq.end());
@@ -902,9 +981,26 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     if (use_nvme_pipe && !lot_cold_ids.empty()) {
                         // 3-stage interleaved NVMe -> PCIe -> GPU pipeline:
                         // - Keep 1 NVMe wave reading asynchronously on ReadPool into pinned nvme_stage[0..1]
-                        //   (or directly into free/released HostTier blocks during cold startup).
+                        //   (or directly into free/released HostTier blocks during cold startup, plus bounded
+                        //   same-layer cold-eviction admission for the hottest tail experts on warm turns).
                         // - Overlap NVMe reads with res_uniq AND interleave RAM-cold waves (scr_cold_ids)
                         //   into the PCIe/GPU gaps while NVMe reads, double-buffering GPU transient scratch (8+8).
+                        // Reuse the frequency credits already applied by `bank->begin_prefill_window()` (zero
+                        // double-crediting) and bound same-layer cold-eviction admission to a small share-scaled budget.
+                        std::vector<uint8_t> admit_mask(size_t(E), HostExpertTier::kAdmitInactive);
+                        int cold_evict_budget = 0;
+                        if (host_tier->frequency_admission()) {
+                            for (int e = 0; e < E; ++e) {
+                                if (!buckets[size_t(e)].empty()) admit_mask[size_t(e)] = HostExpertTier::kAdmitProtected;
+                            }
+                            const int layer_share = std::max(1, host_tier->layer_blocks_share(mi));
+                            const size_t max_ev = std::clamp<size_t>(size_t(layer_share / 8), 4u, 16u);
+                            const auto ev_ids = pick_hot_cands(lot_cold_ids, max_ev,
+                                                               /*require_hot=*/true, /*inc_warm=*/incremental_warm);
+                            for (int e : ev_ids) admit_mask[size_t(e)] = HostExpertTier::kAdmitHotEvict;
+                            cold_evict_budget = int(ev_ids.size());
+                        }
+
                         const size_t n_nvme_waves = (lot_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half);
                         cudaStream_t h2d_stream = bank_miss_stream ? bank_miss_stream : s();
                         SuperReadIntoGuard nvme_guard{bank.get(), {}};
@@ -921,7 +1017,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             std::vector<int> we(lot_cold_ids.begin() + ptrdiff_t(beg),
                                                 lot_cold_ids.begin() + ptrdiff_t(beg + cnt));
                             bank->begin_host_tier_read_into(mi, we, sp.nvme_stage[size_t(slot)],
-                                                            sp.nvme_slot_stride, /*admit_free=*/true, nvme_guard.job);
+                                                            sp.nvme_slot_stride, /*admit_free=*/true, nvme_guard.job,
+                                                            &cold_evict_budget, &admit_mask);
                         };
 
                         // Start NVMe wave 0 immediately so it overlaps with res_uniq!
@@ -1068,12 +1165,14 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         }
 
         // ---------------- Finalize: Peer Relay Send OR Final Logits + MTP KV-Only Ingest ----------------
-        flush_h_out();
+        if (!in_vram_streams) flush_h_out();
         if (hi < cfg.n_layer) {
             for (int wi = 0; wi < M; ++wi) {
                 const int woff = subs[size_t(wi)].first;
                 const int nw = subs[size_t(wi)].second;
-                upload_h_sub(woff, nw, wi);
+                ScopedStreamSlice stream_slice(
+                    streams_buf, in_vram_streams ? (streams_base + size_t(woff) * h_stride) : streams_base);
+                if (!in_vram_streams) upload_h_sub(woff, nw, wi);
                 if (pending_moe) apply_pending_moe(*pending_moe, woff, nw);
                 relay_streams(/*send=*/true, nw);
                 if (wi + 1 < M) synchronize_blocking("waiting for super-window peer relay send");
@@ -1086,7 +1185,9 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 for (int wi = 0; wi < M; ++wi) {
                     const int woff = subs[size_t(wi)].first;
                     const int nw = subs[size_t(wi)].second;
-                    upload_h_sub(woff, nw, wi);
+                    ScopedStreamSlice stream_slice(
+                        streams_buf, in_vram_streams ? (streams_base + size_t(woff) * h_stride) : streams_base);
+                    if (!in_vram_streams) upload_h_sub(woff, nw, wi);
                     if (pending_moe) apply_pending_moe(*pending_moe, woff, nw);
                     nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, nullptr, nullptr, nullptr,
                                                     H, cfg.rms_eps, nw, s(), mtp.h_trunk_buf);
@@ -1098,12 +1199,23 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
                     }
                     mtp_ingest_prefill(ids + woff, wpos + woff, nw);
+                    if (sys_rel > 0 && woff + nw == sys_rel) {
+                        nemochonk_check(cudaMemcpyAsync(pc_sys.mtp_h_ptr(), mtp.h_prev_last,
+                                                        size_t(H) * sizeof(float), cudaMemcpyDeviceToHost, s()),
+                                        "saving mid-SW MTP sys snapshot");
+                    }
+                    if (anchor_rel > 0 && woff + nw == anchor_rel) {
+                        nemochonk_check(cudaMemcpyAsync(pc_anchor.mtp_h_ptr(), mtp.h_prev_last,
+                                                        size_t(H) * sizeof(float), cudaMemcpyDeviceToHost, s()),
+                                        "saving mid-SW MTP anchor snapshot");
+                    }
                 }
             } else if (do_sample) {
-                upload_h_sub(W - 1, 1, 0);
-                if (pending_moe) apply_pending_moe(*pending_moe, W - 1, 1);
+                float * last_stream = in_vram_streams ? (streams_base + size_t(W - 1) * h_stride) : streams_base;
+                if (!in_vram_streams) upload_h_sub(W - 1, 1, 0);
+                if (pending_moe) apply_pending_moe(*pending_moe, W - 1, 1, last_stream);
                 const bool head_h = mat_wants_half(head, 1);
-                nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, output_norm, x_buf,
+                nemochonk_cuda::hc_read_rmsnorm(last_stream, hc_head_read, output_norm, x_buf,
                                                 head_h ? input_half : nullptr, H, cfg.rms_eps, 1, s());
                 project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
             }
@@ -1116,6 +1228,15 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             synchronize();
         }
         if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+        const bool snap_mtp_ok = mtp_enabled && spec_draft_limit > 0 && (!mtp.loaded || ingest_mtp);
+        if (sys_rel > 0) {
+            pc_sys.pos = uint32_t(sys_target);
+            pc_sys.mtp_valid = snap_mtp_ok;
+        }
+        if (anchor_rel > 0) {
+            pc_anchor.pos = uint32_t(anchor_target);
+            pc_anchor.mtp_valid = snap_mtp_ok;
+        }
         position = uint32_t(wpos + W);
         valid = true;
         return next;

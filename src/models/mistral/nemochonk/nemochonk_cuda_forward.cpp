@@ -980,6 +980,10 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                          n * K <= HostTierCpuExec::kMaxAssign && bank != nullptr &&
                          cpu_lane_active(mi) && bank->bank_ready(mi);
     const bool lu_h = mat_wants_half(w.latent_up, n);
+    const bool track_decode_disk = !is_prefill && host_tier_enabled_in_bank && host_tier;
+    const uint64_t disk_before = track_decode_disk
+                                     ? (host_tier->stats().loads + host_tier->stats().stream_reads)
+                                     : 0u;
 
     if (unbanked) {
         moe_common::expert_matvec_f32(static_cast<const float *>(w.float_experts[0].p), lat_p, expert_up_f,
@@ -1387,6 +1391,15 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
 
         nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
                                                  lu_h ? input_half : nullptr, K, L, cfg.rms_eps, n, s());
+    }
+    if (track_decode_disk) {
+        const auto & st = host_tier->stats();
+        const uint64_t disk_after = st.loads + st.stream_reads;
+        if (disk_after > disk_before) {
+            const uint64_t d = disk_after - disk_before;
+            decode_disk_misses += d;
+            decode_disk_misses_total += d;
+        }
     }
     project(w.latent_up, routed_norm_buf, lu_h ? input_half : nullptr, routed_out_buf, n);
 }

@@ -3,6 +3,7 @@
 #include "nemochonk_config.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -238,6 +239,7 @@ inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & pla
 }
 
 inline constexpr int kNemoChonkSuperMaxPartialRam = 32768;
+inline constexpr int kNemoChonkSuperMinSingleChunk = 64;
 
 // Transient GPU VRAM required for a layer-outer super-window of `tokens` tokens with sub-batch `batch_cap`:
 // whole_lat_h [tokens, L] FP16 + whole_lat_acc [tokens, L] FP32 + whole_weights [tokens, K] FP32 +
@@ -253,14 +255,19 @@ inline uint64_t nemochonk_super_prefill_dev_bytes(int tokens, int latent_dim, in
 }
 
 // Transient host RAM required for a layer-outer super-window of `tokens` tokens:
-// h_host [tokens, hc_mult, hidden] FP32 + pinned_ids [tokens, K] int + 4-slot pinned staging ring + optional NVMe ring.
+// - Standard mode (`!in_vram_streams`): h_host [tokens, hc_mult, hidden] FP32 + pinned_ids [tokens, K] int
+//   + 4-slot pinned staging ring + optional NVMe ring.
+// - In-VRAM single-chunk mode (`in_vram_streams`): pinned_ids [tokens, K] int + metadata slack + optional NVMe ring
+//   (all `W <= chunk` tokens stay resident in GPU `streams_buf` with zero stream D2H/H2D bounce).
 inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int hc_mult, int top_k, int chunk = 512,
-                                                   uint64_t nvme_stage_bytes = 0) {
+                                                   uint64_t nvme_stage_bytes = 0, bool in_vram_streams = false) {
     if (tokens <= 0 || hidden <= 0 || hc_mult <= 0 || top_k <= 0) return 0;
     const uint64_t t = uint64_t(tokens);
-    const uint64_t stage_b = 4u * uint64_t(std::max(1, chunk)) * uint64_t(hc_mult) * uint64_t(hidden) * 4u;
-    const uint64_t base = t * (uint64_t(hc_mult) * uint64_t(hidden) * 4u + uint64_t(top_k) * 4u) + stage_b +
-                          (uint64_t(16) << 20);
+    const uint64_t base = in_vram_streams
+        ? (t * uint64_t(top_k) * 4u + (uint64_t(16) << 20))
+        : (t * (uint64_t(hc_mult) * uint64_t(hidden) * 4u + uint64_t(top_k) * 4u) +
+           4u * uint64_t(std::max(1, chunk)) * uint64_t(hc_mult) * uint64_t(hidden) * 4u +
+           (uint64_t(16) << 20));
     return (nvme_stage_bytes > std::numeric_limits<uint64_t>::max() - base)
                ? std::numeric_limits<uint64_t>::max()
                : (base + nvme_stage_bytes);
@@ -268,20 +275,34 @@ inline uint64_t nemochonk_super_prefill_host_bytes(int tokens, int hidden, int h
 
 // Pick the largest layer-outer super-window in [chunk + 1 .. min(total, max_win)] that fits within
 // free VRAM (leaving >= 256 MiB spare) and available host RAM (leaving >= 512 MiB/rank spare).
+// When `allow_single_chunk` is true (NVMe-spill models), also allows single-chunk windows in
+// [kNemoChonkSuperMinSingleChunk .. chunk] so incremental prefills reuse the 3-stage async NVMe pipeline
+// while staying resident in GPU `streams_buf` (`single_chunk_in_vram = true`).
 // For 2-chunk prompts (chunk < total < 2 * chunk), only the full `total` window avoids a second pass.
 // Returns 0 if chunked prefill should be used instead.
 inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
                                          int hidden, int hc_mult, int latent_dim, int top_k,
                                          uint64_t free_vram, uint64_t avail_host_ram,
-                                         int n_expert = 512, uint64_t nvme_stage_bytes = 0) {
-    if (chunk <= 0 || total <= chunk || max_win <= chunk) return 0;
-    const int capped = std::min(total, max_win);
-    const int batch_cap = chunk * std::max(1, top_k);
+                                         int n_expert = 512, uint64_t nvme_stage_bytes = 0,
+                                         bool allow_single_chunk = false,
+                                         bool single_chunk_in_vram = true) {
+    if (chunk <= 0 || total <= 0 || max_win <= 0) return 0;
     constexpr uint64_t kVramSpare = uint64_t(256) << 20;
     constexpr uint64_t kHostSpare = uint64_t(512) << 20;
     if (free_vram <= kVramSpare || avail_host_ram <= kHostSpare) return 0;
     const uint64_t v_lim = free_vram - kVramSpare;
     const uint64_t h_lim = avail_host_ram - kHostSpare;
+    if (total <= chunk) {
+        if (!allow_single_chunk || total < kNemoChonkSuperMinSingleChunk || total > max_win) return 0;
+        const int batch_cap = total * std::max(1, top_k);
+        if (nemochonk_super_prefill_dev_bytes(total, latent_dim, top_k, batch_cap, n_expert, total) > v_lim) return 0;
+        const uint64_t host_need = nemochonk_super_prefill_host_bytes(
+            total, hidden, hc_mult, top_k, total, nvme_stage_bytes, single_chunk_in_vram);
+        return host_need <= h_lim ? total : 0;
+    }
+    if (max_win <= chunk) return 0;
+    const int capped = std::min(total, max_win);
+    const int batch_cap = chunk * std::max(1, top_k);
     auto fits = [&](int w) {
         return nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk) <= v_lim &&
                nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes) <= h_lim;
@@ -296,6 +317,117 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
         w = std::max(2 * chunk, half_w);
     }
     return 0;
+}
+
+// Per-rank snapshot for closed-loop cross-rank HostExpertTier RAM rebalancing on multi-GPU `--split layer`.
+struct NemoChonkRebalanceRank {
+    int32_t attached = 0;
+    int32_t max_chunks = 0;
+    int32_t min_viable = 0;
+    uint64_t decode_misses = 0;
+    uint64_t chunk_bytes = 0;
+    uint64_t vram_free = 0;
+    uint64_t vram_keep = 0;
+};
+
+// Plan a single damped cross-rank HostExpertTier chunk transfer (zero net RAM growth) from the most
+// over-provisioned rank (ram_share > miss_share) to the most miss-heavy rank (miss_share > ram_share).
+// Under Zipf/power-law miss curves M_i ~ C_i * R_i^(-alpha), minimizing sum_i M_i has equilibrium
+// M_i / R_i = const (miss_share == ram_share); step gain 0.35 keeps Jacobian |1 - 0.35*(1 + alpha)| < 1
+// even across steep cache knees (alpha up to 4.5).
+// Returns per-rank chunk deltas (negative = donor detaches, positive = receiver attaches; all zeros = no-op).
+inline std::vector<int> nemochonk_plan_host_tier_rebalance(const std::vector<NemoChonkRebalanceRank> & ranks,
+                                                           int max_shift_chunks = 12,
+                                                           uint64_t min_total_misses = 400) {
+    std::vector<int> out(ranks.size(), 0);
+    if (ranks.size() < 2u || max_shift_chunks < 2) return out;
+
+    uint64_t total_misses = 0;
+    uint64_t total_ram = 0;
+    for (const auto & r : ranks) {
+        if (r.attached < 0 || r.max_chunks < r.attached) return out;
+        if (r.attached > 0 && r.chunk_bytes == 0) return out;
+        if (r.decode_misses > std::numeric_limits<uint64_t>::max() - total_misses) return out;
+        total_misses += r.decode_misses;
+        if (r.chunk_bytes > 0 && uint64_t(r.attached) > std::numeric_limits<uint64_t>::max() / r.chunk_bytes) return out;
+        const uint64_t rb = uint64_t(r.attached) * r.chunk_bytes;
+        if (rb > std::numeric_limits<uint64_t>::max() - total_ram) return out;
+        total_ram += rb;
+    }
+    if (total_misses < min_total_misses || total_ram == 0) return out;
+
+    constexpr uint64_t kVramPtSpare = uint64_t(64) << 20;
+    auto vram_pt_cap = [&](const NemoChonkRebalanceRank & r) -> int {
+        if (r.chunk_bytes == 0) return 0;
+        if (r.vram_keep > std::numeric_limits<uint64_t>::max() - kVramPtSpare) return 0;
+        const uint64_t floor_b = r.vram_keep + kVramPtSpare;
+        if (r.vram_free <= floor_b) return 0;
+        // ~4 MiB CUDA host-mapping page-table VRAM per GiB of pinned host tier (min 1 MiB/chunk).
+        const uint64_t pt_per_chunk = std::max<uint64_t>(uint64_t(1) << 20, r.chunk_bytes / 256u + ((r.chunk_bytes % 256u) != 0u ? 1u : 0u));
+        const uint64_t cap = (r.vram_free - floor_b) / pt_per_chunk;
+        return int(std::min<uint64_t>(cap, uint64_t(std::numeric_limits<int>::max())));
+    };
+    auto donor_floor = [](const NemoChonkRebalanceRank & r) -> int {
+        return std::max(std::max(1, int(r.min_viable)), int(r.attached / 3));
+    };
+
+    // Pass 1: select the most miss-heavy eligible receiver with >= 2 chunks of metadata and VRAM PT headroom.
+    int hot = -1;
+    double hot_gap = 0.0;
+    for (size_t i = 0; i < ranks.size(); ++i) {
+        const auto & r = ranks[i];
+        const double miss_share = double(r.decode_misses) / double(total_misses);
+        const double ram_share = double(uint64_t(r.attached) * r.chunk_bytes) / double(total_ram);
+        const double gap = miss_share - ram_share;
+        if (r.chunk_bytes > 0 && (r.max_chunks - r.attached) >= 2 && vram_pt_cap(r) >= 2 && gap > hot_gap) {
+            hot_gap = gap;
+            hot = int(i);
+        }
+    }
+    if (hot < 0 || hot_gap < 0.08 - 1e-9) return out;
+    const auto & rh = ranks[size_t(hot)];
+
+    // Pass 2: select the most over-provisioned eligible donor that can supply >= 2 receiver chunks.
+    int cold = -1;
+    double cold_surplus = 0.0;
+    for (size_t i = 0; i < ranks.size(); ++i) {
+        if (int(i) == hot) continue;
+        const auto & r = ranks[i];
+        const double miss_share = double(r.decode_misses) / double(total_misses);
+        const double ram_share = double(uint64_t(r.attached) * r.chunk_bytes) / double(total_ram);
+        const double surplus = ram_share - miss_share;
+        const int slack = std::min(max_shift_chunks, int(r.attached) - donor_floor(r));
+        if (r.chunk_bytes > 0 && slack >= 1 &&
+            (uint64_t(slack) * r.chunk_bytes) / rh.chunk_bytes >= 2u &&
+            surplus > cold_surplus) {
+            cold_surplus = surplus;
+            cold = int(i);
+        }
+    }
+    if (cold < 0 || cold_surplus < 0.06 - 1e-9) return out;
+
+    const auto & rc = ranks[size_t(cold)];
+    const int recv_cap = std::min({max_shift_chunks, int(rh.max_chunks - rh.attached), vram_pt_cap(rh)});
+    const int donor_cap = std::min(max_shift_chunks, int(rc.attached) - donor_floor(rc));
+
+    const double shift_frac = 0.35 * std::min(hot_gap, cold_surplus);
+    const double raw_recv = std::floor((shift_frac * double(total_ram)) / double(rh.chunk_bytes) + 1e-9);
+    int d_recv = (raw_recv >= double(recv_cap)) ? recv_cap : int(std::max(0.0, raw_recv));
+    if (d_recv < 2) return out;
+
+    const uint64_t max_donor_bytes = uint64_t(donor_cap) * rc.chunk_bytes;
+    const uint64_t max_recv_by_donor = max_donor_bytes / rh.chunk_bytes;
+    if (uint64_t(d_recv) > max_recv_by_donor) {
+        d_recv = int(max_recv_by_donor);
+    }
+    if (d_recv < 2) return out;
+
+    const uint64_t recv_bytes = uint64_t(d_recv) * rh.chunk_bytes;
+    const int d_donor = int(recv_bytes / rc.chunk_bytes + ((recv_bytes % rc.chunk_bytes) != 0u ? 1u : 0u));
+
+    out[size_t(cold)] = -d_donor;
+    out[size_t(hot)] = d_recv;
+    return out;
 }
 
 // Maximum concurrent CPU-lane assignments staged per prefill chunk, derived from chunk * K

@@ -1380,7 +1380,9 @@ void MixedExpertCache::unpin_host_tier_ext(int layer, const std::vector<int> & b
 
 void MixedExpertCache::begin_host_tier_read_into(int layer, const std::vector<int> & expert_ids,
                                                  char * stage_buf, size_t stage_stride, bool admit_free,
-                                                 HostExpertTier::ReadIntoJob & out) {
+                                                 HostExpertTier::ReadIntoJob & out,
+                                                 int * cold_evict_budget,
+                                                 const std::vector<uint8_t> * admit_mask) {
     auto & s = *state_;
     if (out.active || out.async_active ||
         (s.tier && (s.tier->read_into_active() || s.tier->cpu_lane_fetch_active())))
@@ -1394,7 +1396,8 @@ void MixedExpertCache::begin_host_tier_read_into(int layer, const std::vector<in
     }
     s.sync_layer_ready_host(layer);
     s.tier_poll();
-    s.tier->begin_read_into(layer, expert_ids, stage_buf, stage_stride, admit_free, out);
+    s.tier->begin_read_into(layer, expert_ids, stage_buf, stage_stride, admit_free, out,
+                            cold_evict_budget, admit_mask);
 }
 
 bool MixedExpertCache::host_tier_read_into_done(const HostExpertTier::ReadIntoJob & out) const noexcept {

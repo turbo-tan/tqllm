@@ -171,7 +171,9 @@ public:
     // Async NVMe read-into staging through HostExpertTier, synchronized with prior bank D2H demotions and epochs.
     void begin_host_tier_read_into(int layer, const std::vector<int> & expert_ids,
                                    char * stage_buf, size_t stage_stride, bool admit_free,
-                                   HostExpertTier::ReadIntoJob & out);
+                                   HostExpertTier::ReadIntoJob & out,
+                                   int * cold_evict_budget = nullptr,
+                                   const std::vector<uint8_t> * admit_mask = nullptr);
     bool host_tier_read_into_done(const HostExpertTier::ReadIntoJob & out) const noexcept;
     void finish_host_tier_read_into(HostExpertTier::ReadIntoJob & out);
     void abort_host_tier_read_into(HostExpertTier::ReadIntoJob & out) noexcept;

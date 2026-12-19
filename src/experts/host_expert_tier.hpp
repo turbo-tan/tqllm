@@ -743,7 +743,9 @@ public:
         return pool_->remaining_workers.load(std::memory_order_acquire) == 0;
     }
     void begin_read_into(int layer, const std::vector<int> & ids, char * stage_buf, size_t stage_stride,
-                         bool admit_free, ReadIntoJob & out) {
+                         bool admit_free, ReadIntoJob & out,
+                         int * cold_evict_budget = nullptr,
+                         const std::vector<uint8_t> * admit_mask = nullptr) {
         if (read_into_owner_ != nullptr || cpu_lane_fetch_owner_ != nullptr || out.active || out.async_active)
             throw std::logic_error("host tier: overlapping async read_into");
         out = ReadIntoJob{};
@@ -797,9 +799,12 @@ public:
                 out.ptrs[i] = block(c, b);
             }
         }
-        // Pass 2: deduplicate misses and reserve unpublished free/released blocks (committed only on finish_read_into).
+        // Pass 2: deduplicate misses and reserve unpublished free/released (or bounded cold same-layer) blocks
+        // (committed only on finish_read_into).
         const int share = c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
         int n_reserved = 0;
+        int cold_used = 0;
+        const int cold_budget = (cold_evict_budget && *cold_evict_budget > 0) ? *cold_evict_budget : 0;
         size_t staged_i = 0;
         for (size_t i = 0; i < ids.size(); ++i) {
             if (out.ptrs[i]) continue;
@@ -813,6 +818,17 @@ public:
             if (admit_free && (c.layer_count <= 1 || c.index.layer_resident(layer) + n_reserved < share)) {
                 admitted_b = c.index.reserve_prefill_admit(/*allow_free=*/true, /*allow_released=*/true);
                 if (admitted_b >= 0) ++n_reserved;
+            }
+            if (admitted_b < 0 && cold_used < cold_budget && admit_mask &&
+                size_t(id) < admit_mask->size() && (*admit_mask)[size_t(id)] == kAdmitHotEvict) {
+                bool evicted_live = false;
+                admitted_b = c.index.reserve_prefill_admit(
+                    layer, id, /*allow_free=*/false, /*allow_released=*/false,
+                    /*allow_cold_evict=*/true, evicted_live, admit_mask);
+                if (admitted_b >= 0) {
+                    ++n_reserved;
+                    if (evicted_live) ++cold_used;
+                }
             }
             const size_t m_idx = out.miss_pos.size();
             miss_map.push_back({id, m_idx});
@@ -878,6 +894,7 @@ public:
             out.async_active = true;
             pool_guard.armed = false;
         }
+        if (cold_evict_budget && cold_used > 0) *cold_evict_budget = std::max(0, *cold_evict_budget - cold_used);
         read_into_owner_ = &out;
         guard.armed = false;
     }
@@ -1014,6 +1031,7 @@ public:
         for (const auto & [idx, m] : out.dup_miss) {
             if (!miss_failed(m)) out.ptrs[idx] = out.miss_dsts[m];
         }
+        if (n_admit > 0) c.index.mark_layer_seen(out.layer);
         if (error) {
             // Roll back all ext pins so callers don't leak pins on rethrow.
             for (int b : out.ext_blocks) c.index.unpin_ext_noexcept(b);

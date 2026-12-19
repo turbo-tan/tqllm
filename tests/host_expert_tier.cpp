@@ -1387,6 +1387,155 @@ static void surplus_free_and_released_reclamation() {
     }
 }
 
+// T25: begin_read_into bounded same-layer cold-eviction admission (P4b):
+// replaces inactive cold same-layer residents within budget without stealing from other layers,
+// protects active/warm residents, and rolls back cleanly on abort_read_into.
+void async_read_into_cold_evict_admission() {
+    constexpr size_t kBlk = 64;
+    const std::vector<size_t> sizes{kBlk, kBlk};
+    std::vector<char> c0(4 * kBlk, 0), c1(4 * kBlk, 0);
+    HostExpertTier tier(2, 16, sizes, nullptr, 0,
+                        [](int l, int e, char * dst) { std::memset(dst, char(1 + l * 32 + e), kBlk); },
+                        2, 4 * kBlk, 2);
+    tier.set_frequency_admission(true);
+    tier.attach(0, c0.data());
+    tier.attach(1, c1.data());
+
+    // Fill both layers to their exact fair share (4 blocks each; all at freq = 1).
+    tier.ensure(0, {0, 1, 2, 3}, [] {});
+    tier.unpin_all();
+    tier.ensure(1, {0, 1, 2, 3}, [] {});
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    require(tier.layer_resident(0) == 4 && tier.layer_resident(1) == 4 && tier.room(0) == 0,
+            "T25: initial tier full at 4/4 per layer");
+
+    // 1) Protected active experts (0, 1) stay untouched; hot tail candidates (4, 5) evict cold inactive
+    //    same-layer residents (2, 3) within budget=2; candidate (6) overflows to caller staging.
+    std::vector<uint8_t> mask(16, HostExpertTier::kAdmitInactive);
+    mask[0] = HostExpertTier::kAdmitProtected;
+    mask[1] = HostExpertTier::kAdmitProtected;
+    mask[4] = HostExpertTier::kAdmitHotEvict;
+    mask[5] = HostExpertTier::kAdmitHotEvict;
+    mask[6] = HostExpertTier::kAdmitHotEvict;
+    tier.credit(0, 4, 2);
+    tier.credit(0, 5, 2);
+    tier.credit(0, 6, 2);
+    int budget = 2;
+    std::vector<char> stage(4 * kBlk, 0);
+    HostExpertTier::ReadIntoJob job{};
+    tier.begin_read_into(0, {0, 4, 5, 6}, stage.data(), kBlk, /*admit_free=*/true, job, &budget, &mask);
+    tier.finish_read_into(job);
+    require(budget == 0 && job.ptrs.size() == 4 && job.ptrs[0] && job.ptrs[1] && job.ptrs[2] && job.ptrs[3],
+            "T25: cold-evict admission consumes exact budget and returns all 4 pointers");
+    require(job.ptrs[1][0] == char(1 + 4) && job.ptrs[2][0] == char(1 + 5) && job.ptrs[3][0] == char(1 + 6),
+            "T25: admitted and staged experts have exact bytes");
+    require(tier.peek(0, 0) >= 0 && tier.peek(0, 1) >= 0 &&
+            tier.peek(0, 4) >= 0 && tier.peek(0, 5) >= 0 && tier.peek(0, 6) < 0,
+            "T25: protected (0,1) preserved, hot (4,5) admitted, over-budget (6) streamed");
+    require(tier.layer_resident(0) == 4 && tier.layer_resident(1) == 4,
+            "T25: same-layer eviction never steals blocks from layer 1");
+    tier.unpin_ext_blocks(0, job.ext_blocks);
+    tier.complete(tier.mark() + 1);
+
+    // 2) Exact frequency floor/tie/dominance boundaries & no cross-layer released stealing:
+    //    - Release a block on Layer 1 -> Layer 0 (at fair share 4) must NOT steal Layer 1's released block!
+    //    - cand_f == 1 vs vic_f == 1 -> no eviction; cand_f == 2 vs vic_f == 2 (tie) -> no eviction;
+    //    - cand_f == 4 vs vic_f == 2 -> strictly hotter evicts!
+    tier.release(1, 0);
+    tier.complete(tier.mark() + 1);
+    for (int e : {0, 1, 4, 5}) tier.credit(0, e, 1);  // Layer 0 residents now have freq >= 2 (0,1: 2; 4,5: 3)
+    std::vector<uint8_t> mask2(16, HostExpertTier::kAdmitInactive);
+    mask2[7] = HostExpertTier::kAdmitHotEvict;
+    mask2[9] = HostExpertTier::kAdmitHotEvict;
+    mask2[10] = HostExpertTier::kAdmitHotEvict;
+    tier.credit(0, 7, 1);   // cand_f == 1 (< 2) -> must NOT evict
+    tier.credit(0, 9, 2);   // cand_f == 2 == vic_f(0)=2 -> tie must NOT evict
+    tier.credit(0, 10, 4);  // cand_f == 4 > vic_f(0)=2 -> strictly hotter MUST evict!
+    int budget2 = 2;
+    HostExpertTier::ReadIntoJob job2{};
+    tier.begin_read_into(0, {7, 9, 10}, stage.data(), kBlk, /*admit_free=*/true, job2, &budget2, &mask2);
+    tier.finish_read_into(job2);
+    require(budget2 == 1 && tier.peek(0, 7) < 0 && tier.peek(0, 9) < 0 && tier.peek(0, 10) >= 0 &&
+                tier.peek(1, 0) >= 0 && tier.layer_resident(0) == 4 && tier.layer_resident(1) == 4,
+            "T25: respects freq floor/tie/dominance and never steals Layer 1's released block");
+    tier.unpin_ext_blocks(0, job2.ext_blocks);
+    tier.complete(tier.mark() + 1);
+
+    // 3) Unfenced (used >= safe_) and ext-pinned cold residents are skipped; transactional budget rollback on throw.
+    tier.release(1, 0);  // clean up L1's earlier release by restoring via ensure below or touching:
+    tier.complete(tier.mark() + 1);
+    // Pin all Layer 1 residents via ext_pins -> cold-evict on Layer 1 must stream (0 evictions).
+    std::vector<const char *> pin_ptrs;
+    std::vector<int> pin_blks;
+    tier.pin_ram_hits_ext(1, {0, 1, 2, 3}, pin_ptrs, pin_blks);
+    std::vector<uint8_t> mask_pin(16, HostExpertTier::kAdmitInactive);
+    mask_pin[8] = HostExpertTier::kAdmitHotEvict;
+    tier.credit(1, 8, 5);
+    int budget_pin = 1;
+    HostExpertTier::ReadIntoJob job_pin{};
+    tier.begin_read_into(1, {8}, stage.data(), kBlk, /*admit_free=*/true, job_pin, &budget_pin, &mask_pin);
+    tier.finish_read_into(job_pin);
+    require(budget_pin == 1 && tier.peek(1, 8) < 0 && job_pin.ptrs[0] == stage.data(),
+            "T25: ext-pinned cold residents are never evicted");
+    tier.unpin_ext_blocks(1, job_pin.ext_blocks);
+    tier.unpin_ext_blocks(1, pin_blks);
+    tier.complete(tier.mark() + 1);
+
+    // Transactional rollback: null stage_buf throws on a later over-budget expert -> budget unchanged and block returned.
+    std::vector<uint8_t> mask_err(16, HostExpertTier::kAdmitInactive);
+    mask_err[11] = HostExpertTier::kAdmitHotEvict;
+    tier.credit(1, 11, 5);
+    int budget_err = 1;
+    HostExpertTier::ReadIntoJob job_err{};
+    bool threw_null = false;
+    try {
+        tier.begin_read_into(1, {11, 12}, nullptr, kBlk, /*admit_free=*/true, job_err, &budget_err, &mask_err);
+    } catch (const std::invalid_argument &) {
+        threw_null = true;
+    }
+    require(threw_null && budget_err == 1 && !tier.read_into_active() && tier.peek(1, 11) < 0 && tier.room(1) == 1,
+            "T25: throw inside begin_read_into leaves cold_evict_budget unchanged and rolls back reserved block");
+
+    // 4) abort_read_into rolls back unpublished cold-evicted reservation without leaking ext_pins.
+    std::vector<uint8_t> mask3(16, HostExpertTier::kAdmitInactive);
+    mask3[8] = HostExpertTier::kAdmitHotEvict;
+    int budget3 = 1;
+    HostExpertTier::ReadIntoJob job3{};
+    // Refill the freed block on Layer 1 first so cold-evict runs cleanly.
+    tier.ensure(1, {13}, [] {});
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    tier.begin_read_into(1, {8}, stage.data(), kBlk, /*admit_free=*/true, job3, &budget3, &mask3);
+    tier.abort_read_into(job3);
+    require(tier.peek(1, 8) < 0 && !tier.read_into_active() && tier.room(1) == 1,
+            "T25: abort_read_into returns unpublished cold-evicted block cleanly to free list");
+    require(tier.detach(0) == c0.data() && tier.detach(1) == c1.data(),
+            "T25: zero leaked ext_pins after cold-evict admission and abort");
+
+    // 5) finish_read_into marks layer seen only when n_admit > 0 (integrates cleanly with prepare_scan_lot unseen reserve).
+    tier.attach(0, c0.data());
+    tier.attach(1, c1.data());
+    HostExpertTier::ReadIntoJob job_seen{};
+    tier.begin_read_into(0, {0, 1, 2, 3}, stage.data(), kBlk, /*admit_free=*/true, job_seen);
+    tier.finish_read_into(job_seen);
+    tier.unpin_ext_blocks(0, job_seen.ext_blocks);
+    tier.complete(tier.mark() + 1);
+    std::vector<uint8_t> m1_seen(16, HostExpertTier::kAdmitInactive);
+    for (int e = 0; e < 4; ++e) m1_seen[size_t(e)] = HostExpertTier::kAdmitFree;
+    std::vector<const char *> ps_ptrs;
+    int ps_bud = 0;
+    const bool ps_staged = tier.prepare_scan_lot(
+        1, {0, 1, 2, 3}, &m1_seen, true, ps_bud,
+        [&](size_t) { return stage.data(); }, ps_ptrs);
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    require(!ps_staged && tier.layer_resident(0) == 4 && tier.layer_resident(1) == 4,
+            "T25: finish_read_into marked layer 0 seen so layer 1 claims all 4 remaining free blocks");
+    require(tier.detach(0) == c0.data() && tier.detach(1) == c1.data(),
+            "T25: final detach succeeds with zero leaked pins");
+}
+
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
@@ -1396,6 +1545,7 @@ int main() {
         exception_safety_and_abort_cleanup(); multiclass_freq_aging_and_find_pinned();
         unique_storage_read_tracking(); deficit_weighted_class_packing(); async_read_into_and_admit();
         cpu_lane_fetch_two_pass_protects_same_batch_hits(); surplus_free_and_released_reclamation();
+        async_read_into_cold_evict_admission();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;

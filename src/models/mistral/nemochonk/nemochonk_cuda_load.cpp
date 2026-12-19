@@ -1337,6 +1337,25 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     if (any_partial && ht_plan.elastic_chunks >= host_tier_min_viable_chunks && ht_plan.elastic_chunks > 0) {
         planned_exp += ht_plan.vram_overhead;
         host_tier_reserve_b = ht_plan.reserve_bytes;
+        host_tier_target_chunks = ht_plan.elastic_chunks;
+
+        // On multi-GPU single-host partial-RAM splits, size HostExpertTier chunk metadata with +50%
+        // elastic slot headroom (costs ~100 KiB of host metadata, zero pinned RAM until attached) so
+        // closed-loop cross-rank rebalancing can transfer chunks from cold ranks to miss-heavy ranks.
+        int tier_meta_chunks = ht_plan.elastic_chunks;
+        if (local_ranks > 1 && local_ranks == world_ranks && ht_plan.chunk_bytes > 0) {
+            const int blk_per_chunk = std::max(1, HostExpertTier::blocks_for(
+                slot_bytes, ht_plan.chunk_bytes,
+                use_deficit_class_weights ? cfg.n_expert : 0,
+                use_deficit_class_weights ? plan.slots : std::vector<int>{}));
+            size_t total_rank_blocks = 0;
+            for (size_t sb : slot_bytes) {
+                if (sb) total_rank_blocks += size_t(cfg.n_expert);
+            }
+            const int rank_full_chunks = int((total_rank_blocks + size_t(blk_per_chunk) - 1u) / size_t(blk_per_chunk));
+            const int grown = std::min(rank_full_chunks, (ht_plan.elastic_chunks * 3) / 2);
+            tier_meta_chunks = std::max(ht_plan.elastic_chunks, grown);
+        }
 
         const int readers = std::max(1, std::min(8, int(std::max(1u, std::thread::hardware_concurrency()) / size_t(local_ranks))));
         auto load_part_fn = [projs, discard = host_tier_discard_pages](int mi, int expert, int part_idx, char * dst) {
@@ -1393,7 +1412,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         host_tier = std::make_unique<HostExpertTier>(
             n_local_moe, cfg.n_expert, slot_bytes,
             nullptr, 0, std::move(load_fn), readers,
-            ht_plan.chunk_bytes, ht_plan.elastic_chunks,
+            ht_plan.chunk_bytes, tier_meta_chunks,
             use_deficit_class_weights ? cfg.n_expert : 0,
             use_deficit_class_weights ? plan.slots : std::vector<int>{});
         host_tier->set_part_loader(2, std::move(load_part_fn));
@@ -1521,12 +1540,88 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
                  double(scr_b) / double(size_t(1) << 20), pcie_h2d_gbps, host_ddr_gbps, avg_cpu_gbps);
 }
 
+void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
+    if (!drain_streams()) {
+        throw std::runtime_error(std::string("nemochonk: CUDA stream drain failed ") + what);
+    }
+    if (host_tier_enabled_in_bank) {
+        // Clear policy flags before calling set_host_tier(nullptr) because MixedExpertCache resets
+        // s.tier = nullptr even if cudaStreamSynchronize() fails and throws.
+        host_tier_enabled_in_bank = false;
+        host_tier_partial_ram = false;
+        host_tier_scan_bypass = false;
+        host_tier_copy_back = false;
+        host_tier_discard_pages->store(false, std::memory_order_relaxed);
+        bank->set_host_tier(nullptr);
+    }
+    nemochonk_check(cudaDeviceSynchronize(), what);
+    host_tier->complete(host_tier->mark() + 1);
+}
+
+bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
+    const size_t chunk_b = host_tier->chunk_bytes();
+    const int min_blocks = std::max(cfg.n_expert_used * 2, 32);
+    bool class_ok = attached >= host_tier_min_viable_chunks;
+    for (const auto & lw : local) {
+        if (!lw.has_moe || lw.float_experts[0].p) continue;
+        if (!host_tier->has_layer(lw.moe_idx) || host_tier->class_active_blocks(lw.moe_idx) < min_blocks) {
+            class_ok = false;
+            break;
+        }
+    }
+    if (class_ok && mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p) {
+        if (!host_tier->has_layer(mtp.layer.moe_idx) || host_tier->class_active_blocks(mtp.layer.moe_idx) < min_blocks) {
+            class_ok = false;
+        }
+    }
+    if (!class_ok) {
+        for (int k = host_tier->chunks() - 1; k >= 0; --k) {
+            if (host_tier->attached(k)) (void)cudaFreeHost(host_tier->detach(k));
+        }
+        host_tier_partial_ram = false;
+        host_tier_scan_bypass = false;
+        host_tier_copy_back = false;
+        host_tier_discard_pages->store(false, std::memory_order_relaxed);
+        if (before > 0) {
+            std::fprintf(stderr, "nemochonk: blocks %d..%d, pinned host expert tier detached under RAM pressure\n",
+                         lo, hi - 1);
+        }
+        return false;
+    }
+
+    const size_t attached_bytes = size_t(attached) * chunk_b;
+    const bool disjoint_cb = host_tier_disjoint_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
+    const bool cb = disjoint_cb || host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
+    const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, host_tier_total_experts_b,
+                                                               cb ? host_tier_vram_bank_b : 0u);
+    const bool partial_ram = disjoint_cb || true_partial_ram;
+    const bool model_exceeds_ram =
+        host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
+    const bool discard_pages = host_tier_should_discard_pages(
+        partial_ram, attached_bytes, host_tier_total_experts_b,
+        host_tier_model_experts_b, host_ram_bytes(), model_exceeds_ram);
+
+    // Commit tier + bank state BEFORE exposing policy flags so a throw never leaves stale flags active.
+    host_tier->set_frequency_admission(true_partial_ram);
+    bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/cb,
+                        /*scan_bypass=*/true_partial_ram, /*decode_exclusive=*/true_partial_ram && !cb);
+    host_tier_partial_ram = partial_ram;
+    host_tier_scan_bypass = true_partial_ram;
+    host_tier_copy_back = cb;
+    host_tier_discard_pages->store(discard_pages, std::memory_order_relaxed);
+    host_tier_enabled_in_bank = true;
+    return true;
+}
+
 void NemoChonkCuda::fit_host_tier() {
     if (!host_tier || !bank || host_tier->chunks() <= 0 || host_tier_min_viable_chunks > host_tier->chunks()) return;
     const NemoChonkScopedDevice dev_guard(owner_dev);
     const size_t chunk_b = host_tier->chunk_bytes();
     const size_t local_ranks = size_t(std::max(1, tp ? tp->local_ranks() : 1));
     const int before = host_tier->attached_chunks();
+    const int max_target = (host_tier_target_chunks > 0)
+                               ? std::min(host_tier->chunks(), host_tier_target_chunks)
+                               : host_tier->chunks();
     const size_t cur_avail = host_available_ram_bytes();
     const bool want_detach = before > 0 && cur_avail < host_tier_reserve_b;
     // Leave per-rank headroom on initial fit (preventing downstream ranks from starving upstream ranks or lazy
@@ -1535,7 +1630,7 @@ void NemoChonkCuda::fit_host_tier() {
         ? (host_tier_reserve_b + chunk_b)
         : (host_tier_reserve_b + (local_ranks > 1u ? local_ranks * chunk_b : size_t(0)));
     const int target_add = !want_detach
-        ? host_tier_attach_chunks(before, host_tier->chunks(), host_tier_min_viable_chunks,
+        ? host_tier_attach_chunks(before, max_target, host_tier_min_viable_chunks,
                                   uint64_t(cur_avail), uint64_t(attach_reserve), uint64_t(chunk_b),
                                   !host_tier_fitted_once, int(local_ranks))
         : 0;
@@ -1544,19 +1639,7 @@ void NemoChonkCuda::fit_host_tier() {
     if (!want_detach && !want_attach) return;
 
     try {
-        if (!drain_streams()) {
-            throw std::runtime_error("nemochonk: CUDA stream drain failed before fitting host expert tier");
-        }
-        if (host_tier_enabled_in_bank) {
-            bank->set_host_tier(nullptr);
-            host_tier_enabled_in_bank = false;
-            host_tier_partial_ram = false;
-            host_tier_scan_bypass = false;
-            host_tier_copy_back = false;
-            host_tier_discard_pages->store(false, std::memory_order_relaxed);
-        }
-        nemochonk_check(cudaDeviceSynchronize(), "draining CUDA before fitting host expert tier");
-        host_tier->complete(host_tier->mark() + 1);
+        detach_host_tier_from_bank("before fitting host expert tier");
 
         if (want_detach) {
             const size_t target = host_tier_reserve_b + chunk_b;
@@ -1583,63 +1666,178 @@ void NemoChonkCuda::fit_host_tier() {
         }
 
         const int attached = host_tier->attached_chunks();
-        const int min_blocks = std::max(cfg.n_expert_used * 2, 32);
-        bool class_ok = attached >= host_tier_min_viable_chunks;
-        for (const auto & lw : local) {
-            if (!lw.has_moe || lw.float_experts[0].p) continue;
-            if (!host_tier->has_layer(lw.moe_idx) || host_tier->class_active_blocks(lw.moe_idx) < min_blocks) {
-                class_ok = false;
-                break;
-            }
-        }
-        if (class_ok && mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p) {
-            if (!host_tier->has_layer(mtp.layer.moe_idx) || host_tier->class_active_blocks(mtp.layer.moe_idx) < min_blocks) {
-                class_ok = false;
-            }
-        }
-        if (!class_ok) {
-            for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-                if (host_tier->attached(k)) (void)cudaFreeHost(host_tier->detach(k));
-            }
-            host_tier_partial_ram = false;
-            host_tier_scan_bypass = false;
-            host_tier_copy_back = false;
-            host_tier_discard_pages->store(false, std::memory_order_relaxed);
-            if (before > 0) {
-                std::fprintf(stderr, "nemochonk: blocks %d..%d, pinned host expert tier detached under RAM pressure\n",
-                             lo, hi - 1);
-            }
-            return;
-        }
-
+        if (!apply_host_tier_bank_policy(attached, before)) return;
         const size_t attached_bytes = size_t(attached) * chunk_b;
-        const bool disjoint_cb = host_tier_disjoint_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
-        const bool cb = disjoint_cb || host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
-        const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, host_tier_total_experts_b,
-                                                                   cb ? host_tier_vram_bank_b : 0u);
-        const bool partial_ram = disjoint_cb || true_partial_ram;
-        const bool model_exceeds_ram =
-            host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
-        host_tier_partial_ram = partial_ram;
-        host_tier_scan_bypass = true_partial_ram;
-        host_tier_copy_back = cb;
-        host_tier->set_frequency_admission(true_partial_ram);
-        host_tier_discard_pages->store(
-            host_tier_should_discard_pages(partial_ram, attached_bytes, host_tier_total_experts_b,
-                                           host_tier_model_experts_b, host_ram_bytes(), model_exceeds_ram),
-            std::memory_order_relaxed);
-        bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/cb,
-                            /*scan_bypass=*/true_partial_ram, /*decode_exclusive=*/true_partial_ram && !cb);
-        host_tier_enabled_in_bank = true;
         if (attached != before) {
             std::fprintf(stderr, "nemochonk: blocks %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s)\n",
-                         lo, hi - 1, attached, host_tier->chunks(), host_tier->blocks(),
+                         lo, hi - 1, attached, max_target, host_tier->blocks(),
                          double(attached_bytes) / double(size_t(1) << 30),
-                         cb ? ", copy-back" : (partial_ram ? ", partial-RAM" : ""));
+                         host_tier_copy_back ? ", copy-back" : (host_tier_partial_ram ? ", partial-RAM" : ""));
         }
     } catch (...) {
         fail();
         throw;
+    }
+}
+
+void NemoChonkCuda::rebalance_host_tier_across_ranks() {
+    if (!tp || tp->world() <= 1 || tp->local_ranks() != tp->world()) return;
+    const int max_steps = std::max(4, tp->world() * 2);
+    if (host_tier_rebalance_steps >= max_steps) return;
+    // Skip one post-rebalance request to let donor & receiver caches warm up before measuring misses again,
+    // preventing donor cold-start eviction spikes from triggering false reverse shifts.
+    if (host_tier_rebalance_cooldown > 0) {
+        --host_tier_rebalance_cooldown;
+        decode_disk_misses = 0;
+        return;
+    }
+    const NemoChonkScopedDevice dev_guard(owner_dev);
+    const bool has_tier = (host_tier && bank && host_tier_enabled_in_bank && host_tier->attached_chunks() > 0);
+    // Page-table VRAM for +12 host chunks (~6 GiB) is only ~24 MiB; guard >= 448 MiB decode reserve +
+    // lazy pads rather than bank_keep_free + 128 MiB so rebalancing stays active under default `--fit`.
+    const size_t rebal_vram_keep =
+        kNemoChonkMinDecodeReserve + remaining_lazy_vram_pad() + unbuilt_floor_bytes();
+    NemoChonkRebalanceRank mine{};
+    mine.attached = has_tier ? int32_t(host_tier->attached_chunks()) : 0;
+    mine.max_chunks = has_tier ? int32_t(host_tier->chunks()) : 0;
+    mine.min_viable = has_tier ? int32_t(host_tier_min_viable_chunks) : 0;
+    mine.decode_misses = decode_disk_misses;
+    mine.chunk_bytes = has_tier ? uint64_t(host_tier->chunk_bytes()) : 0u;
+    mine.vram_free = uint64_t(device_free_bytes());
+    mine.vram_keep = uint64_t(rebal_vram_keep);
+
+    std::vector<NemoChonkRebalanceRank> all(size_t(tp->world()));
+    tp->ctl_all_gather(&mine, all.data(), sizeof(mine));
+    if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+
+    const std::vector<int> deltas = nemochonk_plan_host_tier_rebalance(all);
+    const bool any_shift = std::any_of(deltas.begin(), deltas.end(), [](int d) { return d != 0; });
+    if (!any_shift) {
+        // Decay steady-state miss counters once a large balanced window accumulates so later workload shifts
+        // are not drowned out by unbounded historical counts.
+        uint64_t tot_m = 0;
+        for (const auto & r : all) {
+            tot_m = (r.decode_misses > std::numeric_limits<uint64_t>::max() - tot_m)
+                        ? std::numeric_limits<uint64_t>::max()
+                        : (tot_m + r.decode_misses);
+        }
+        if (tot_m >= 2000u) decode_disk_misses >>= 1;
+        return;
+    }
+
+    const int my_delta = deltas[size_t(tp->rank())];
+
+    // Phase 1: donor rank detaches chunks and frees pinned RAM BEFORE receiver allocates.
+    uint64_t freed_bytes = 0;
+    int donor_before = 0;
+    if (my_delta < 0) {
+        donor_before = host_tier->attached_chunks();
+        const size_t chunk_b = host_tier->chunk_bytes();
+        detach_host_tier_from_bank("during host-tier rebalance (donor)");
+        int detached = 0;
+        for (int k = host_tier->chunks() - 1; k >= 0 && detached < -my_delta; --k) {
+            if (!host_tier->attached(k)) continue;
+            (void)cudaFreeHost(host_tier->detach(k));
+            freed_bytes += uint64_t(chunk_b);
+            ++detached;
+        }
+        const int attached = host_tier->attached_chunks();
+        (void)apply_host_tier_bank_policy(attached, donor_before);
+        host_tier_target_chunks = host_tier->attached_chunks();
+    }
+
+    // Barrier 1: confirm exact bytes freed by donor before receiver pins them.
+    std::vector<uint64_t> all_freed(size_t(tp->world()), 0);
+    tp->ctl_all_gather(&freed_bytes, all_freed.data(), sizeof(freed_bytes));
+    if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+    uint64_t total_freed = 0;
+    for (uint64_t b : all_freed) total_freed += b;
+
+    // Phase 2: receiver rank pins up to the freed byte budget while guarding host RAM and VRAM page-table headroom.
+    uint64_t pinned_bytes = 0;
+    if (my_delta > 0 && total_freed >= host_tier->chunk_bytes()) {
+        const int before = host_tier->attached_chunks();
+        const size_t chunk_b = host_tier->chunk_bytes();
+        const int can_add = std::min(my_delta, int(total_freed / chunk_b));
+        const size_t vram_floor = rebal_vram_keep + (size_t(64) << 20);
+        if (can_add > 0 &&
+            host_available_ram_bytes() >= host_tier_reserve_b + chunk_b &&
+            device_free_bytes() > vram_floor) {
+            detach_host_tier_from_bank("during host-tier rebalance (receiver)");
+            int added = 0;
+            for (int k = 0; k < host_tier->chunks() && added < can_add; ++k) {
+                if (host_tier->attached(k)) continue;
+                if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;
+                if (device_free_bytes() <= vram_floor) break;
+                char * m = nullptr;
+                if (cudaMallocHost(reinterpret_cast<void **>(&m), chunk_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                NemoChonkHostAlloc guard(m);
+                host_tier->attach(k, m);
+                (void)guard.release();
+                pinned_bytes += uint64_t(chunk_b);
+                ++added;
+            }
+            const int attached = host_tier->attached_chunks();
+            if (apply_host_tier_bank_policy(attached, before) && added > 0) {
+                std::fprintf(stderr,
+                             "nemochonk: blocks %d..%d, host-tier rebalance receiver %d -> %d chunks (+%.2f GiB; misses=%llu)\n",
+                             lo, hi - 1, before, attached, double(pinned_bytes) / double(size_t(1) << 30),
+                             static_cast<unsigned long long>(mine.decode_misses));
+            }
+            host_tier_target_chunks = std::max(host_tier_target_chunks, host_tier->attached_chunks());
+        }
+    }
+
+    // Barrier 2: report exact bytes pinned by receiver so donor reclaims any unpinned remainder (zero net loss).
+    std::vector<uint64_t> all_pinned(size_t(tp->world()), 0);
+    tp->ctl_all_gather(&pinned_bytes, all_pinned.data(), sizeof(pinned_bytes));
+    if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+    uint64_t total_pinned = 0;
+    for (uint64_t b : all_pinned) total_pinned += b;
+
+    if (my_delta < 0 && freed_bytes > 0) {
+        const size_t chunk_b = host_tier->chunk_bytes();
+        const uint64_t unpinned = freed_bytes > total_pinned ? (freed_bytes - total_pinned) : 0u;
+        const int reclaim = int(unpinned / chunk_b);
+        if (reclaim > 0 && host_available_ram_bytes() >= host_tier_reserve_b + chunk_b) {
+            const int cur_before = host_tier->attached_chunks();
+            detach_host_tier_from_bank("during host-tier rebalance (donor reclaim)");
+            int added = 0;
+            for (int k = 0; k < host_tier->chunks() && added < reclaim; ++k) {
+                if (host_tier->attached(k)) continue;
+                if (host_available_ram_bytes() < host_tier_reserve_b + chunk_b) break;
+                char * m = nullptr;
+                if (cudaMallocHost(reinterpret_cast<void **>(&m), chunk_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    break;
+                }
+                NemoChonkHostAlloc guard(m);
+                host_tier->attach(k, m);
+                (void)guard.release();
+                ++added;
+            }
+            const int attached = host_tier->attached_chunks();
+            (void)apply_host_tier_bank_policy(attached, cur_before);
+            host_tier_target_chunks = host_tier->attached_chunks();
+        }
+        const int final_attached = host_tier->attached_chunks();
+        if (final_attached < donor_before) {
+            std::fprintf(stderr,
+                         "nemochonk: blocks %d..%d, host-tier rebalance donor %d -> %d chunks (-%.2f GiB; misses=%llu)\n",
+                         lo, hi - 1, donor_before, final_attached,
+                         double(size_t(donor_before - final_attached) * chunk_b) / double(size_t(1) << 30),
+                         static_cast<unsigned long long>(mine.decode_misses));
+        }
+    }
+
+    // Lockstep across all ranks so the step counter, cooldown, and miss window stay identical cluster-wide.
+    decode_disk_misses = 0;
+    if (total_pinned > 0) {
+        ++host_tier_rebalance_steps;
+        host_tier_rebalance_cooldown = 1;
     }
 }
 
