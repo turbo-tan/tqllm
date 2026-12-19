@@ -1191,11 +1191,22 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                 if (std::find(bank.ids.begin(), bank.ids.end(), sel.id) != bank.ids.end()) continue;
                 int target = -1;
                 bool skipped_drip = false;
-                if (use_adaptive) {
+                for (int pass = 0; pass < 2 && target < 0; ++pass) {
+                    for (int j = 0; j < bank.cap; ++j) {
+                        const int old = bank.ids[size_t(j)];
+                        if (is_protected(old) || bank.dripping[size_t(j)]) continue;
+                        if (pass == 0 && bank.in_use[size_t(j)]) continue;
+                        if (old < 0) { target = j; break; }
+                        if (bank.scan_transient[size_t(j)] != 0) {
+                            if (target < 0 || bank.ages[size_t(j)] < bank.ages[size_t(target)]) target = j;
+                        }
+                    }
+                }
+                if (target < 0 && use_adaptive) {
                     static const std::vector<uint8_t> no_protected;
                     target = s.policy.pick_victim(layer, bank.ids, bank.ages, bank.dripping, is_protected,
                                                   no_protected, false, skipped_drip, &bank.in_use);
-                } else {
+                } else if (target < 0) {
                     double vt = 0.0;
                     for (int pass = 0; pass < 2 && target < 0; ++pass) {
                         for (int j = 0; j < bank.cap; ++j) {

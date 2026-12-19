@@ -531,10 +531,25 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         double vt = 0;  // value of the current target (computed when it changes, not on every slot)
         const bool by_heat = !host_coherent();
         bool skipped_drip = false;
-        if (use_adaptive) {
+        // Reclaim empty or transient scan-bypass slots (`bank->scan_transient != 0`) before evicting any
+        // VRAM-exclusive resident on non-scan promotions (`!protect_scan`), preferring idle slots first.
+        if (!protect_scan) {
+            for (int pass = 0; pass < (disjoint_overlap ? 2 : 1) && target < 0; ++pass) {
+                for (int j = 0; j < bank->cap; ++j) {
+                    const int old = bank->ids[j];
+                    if (is_needed(old) || (j < int(bank->dripping.size()) && bank->dripping[size_t(j)])) continue;
+                    if (pass == 0 && disjoint_overlap && bank->in_use[size_t(j)]) continue;
+                    if (old < 0) { target = j; break; }
+                    if (bank->scan_transient[size_t(j)] != 0) {
+                        if (target < 0 || bank->ages[j] < bank->ages[target]) target = j;
+                    }
+                }
+            }
+        }
+        if (target < 0 && use_adaptive) {
             target = s.policy.pick_victim(layer, bank->ids, bank->ages, bank->dripping, is_needed, protected_slots, use_prob_lru, skipped_drip,
                                           disjoint_overlap ? &bank->in_use : nullptr);
-        } else for (int pass = 0; pass < (disjoint_overlap ? 2 : 1) && target < 0; ++pass) for (int j = 0; j < bank->cap; ++j) {
+        } else if (target < 0) for (int pass = 0; pass < (disjoint_overlap ? 2 : 1) && target < 0; ++pass) for (int j = 0; j < bank->cap; ++j) {
             const int old = bank->ids[j]; if (is_needed(old)) continue;
             if (bank->dripping[size_t(j)]) { skipped_drip = true; continue; }  // the drip batch still writes it
             if (disjoint_overlap && pass == 0 && bank->in_use[size_t(j)]) continue;

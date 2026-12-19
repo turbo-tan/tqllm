@@ -1362,22 +1362,27 @@ void test_adaptive_heat_policy() {
 
         // Disjoint copy-back HostTier (`prob_slots=0, interleave_res=false`) fills 100% of VRAM slots on cold
         // start and executes all active VRAM residents in Lot 0 before any cold scan lot can evict them.
-        std::vector<float> dj_proj(E, 1.f);
-        for (int e = 0; e < E; ++e) dj_proj[size_t(e)] = float(E - e);
-        const auto dj_cold = ds41_plan_prefill_lots(cold_b, 0, no_res, 64, 512, false, 8, &dj_proj, 8, /*prob_slots=*/0,
-                                                    &cold_t, 0, /*preserve_residents=*/false, /*interleave_res=*/false,
+        const int E_dj = 128;
+        std::vector<uint8_t> dj_no_res(E_dj, 0);
+        std::vector<std::vector<int>> dj_b(E_dj);
+        std::vector<int> dj_t(E_dj, 1);
+        for (int e = 0; e < E_dj; ++e) dj_b[size_t(e)] = {e, e + E_dj, e + 2 * E_dj, e + 3 * E_dj};
+        std::vector<float> dj_proj(E_dj, 1.f);
+        for (int e = 0; e < E_dj; ++e) dj_proj[size_t(e)] = float(E_dj - e);
+        const auto dj_cold = ds41_plan_prefill_lots(dj_b, 0, dj_no_res, 64, 512, false, 8, &dj_proj, 8, /*prob_slots=*/0,
+                                                    &dj_t, 0, /*preserve_residents=*/false, /*interleave_res=*/false,
                                                     /*stream_lot_cap=*/8);
         int dj_hot_total = 0;
         for (size_t i = 0; i < dj_cold.lots.size(); ++i)
             if (!dj_cold.is_cold_lot[i]) dj_hot_total += int(dj_cold.lots[i].size());
         check(dj_hot_total == 64, "disjoint tier cold-start targets all 64/64 VRAM slots (0 duplicate scan leftovers)");
 
-        std::vector<uint8_t> dj_res(E, 0);
+        std::vector<uint8_t> dj_res(E_dj, 0);
         for (int e = 0; e < 64; ++e) dj_res[size_t(e)] = 1;
         // Shift top-8 scores to 64..71 so 8 new hot misses replace 56..63 while 64 active residents all run in Lot 0.
-        for (int e = 64; e < 72; ++e) dj_proj[size_t(e)] = float(E + 50 - e);
-        const auto dj_warm = ds41_plan_prefill_lots(cold_b, 0, dj_res, 64, 512, false, 8, &dj_proj, 8, /*prob_slots=*/0,
-                                                    &cold_t, 0, /*preserve_residents=*/false, /*interleave_res=*/false,
+        for (int e = 64; e < 72; ++e) dj_proj[size_t(e)] = float(E_dj + 50 - e);
+        const auto dj_warm = ds41_plan_prefill_lots(dj_b, 0, dj_res, 64, 512, false, 8, &dj_proj, 8, /*prob_slots=*/0,
+                                                    &dj_t, 0, /*preserve_residents=*/false, /*interleave_res=*/false,
                                                     /*stream_lot_cap=*/8);
         check(!dj_warm.lots.empty() && !dj_warm.is_cold_lot.front() && int(dj_warm.lots.front().size()) == 64,
               "disjoint tier warm prefill executes all 64 VRAM residents upfront in Lot 0 before cold scan lots");
