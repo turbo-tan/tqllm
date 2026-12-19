@@ -226,10 +226,34 @@ void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half 
                 nemochonk_cuda::split_4_f32(v_dst, gdp_v_raw, vd, gdp_gate, gd, gdp_alpha, ad, gdp_beta, bd, n, s());
             }
         } else {
-            project(w.wv, x_buf, x_h, gdp_v_raw, n);
-            project(w.wg, x_buf, x_h, gdp_gate, n);
-            project(w.w_alpha, x_buf, x_h, gdp_alpha, n);
-            project(w.w_beta, x_buf, x_h, gdp_beta, n);
+            if (w.gdp_vg_fused.p) {
+                float * vg_dst = (n == 1 && w.gdp_qk_fused.p) ? (gdp_fused_out + qd + kd) : gdp_fused_out;
+                project(w.gdp_vg_fused, x_buf, x_h, vg_dst, n);
+                if (n == 1) {
+                    v_p = vg_dst;
+                    g_p = v_p + vd;
+                } else {
+                    nemochonk_cuda::split_2_f32(vg_dst, gdp_v_raw, vd, gdp_gate, gd, n, s());
+                }
+            } else {
+                project(w.wv, x_buf, x_h, gdp_v_raw, n);
+                project(w.wg, x_buf, x_h, gdp_gate, n);
+            }
+            if (w.gdp_ab_fused.p) {
+                float * ab_dst = (n == 1 && (w.gdp_qk_fused.p || w.gdp_vg_fused.p))
+                                     ? (gdp_fused_out + qd + kd + vd + gd)
+                                     : gdp_fused_out;
+                project(w.gdp_ab_fused, x_buf, x_h, ab_dst, n);
+                if (n == 1) {
+                    a_p = ab_dst;
+                    b_p = a_p + ad;
+                } else {
+                    nemochonk_cuda::split_2_f32(ab_dst, gdp_alpha, ad, gdp_beta, bd, n, s());
+                }
+            } else {
+                project(w.w_alpha, x_buf, x_h, gdp_alpha, n);
+                project(w.w_beta, x_buf, x_h, gdp_beta, n);
+            }
         }
     }
 
@@ -335,9 +359,26 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
 }
 
 void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify) {
-    const Mat & m_in = w.is_gdp ? (w.gdp_fused.p ? w.gdp_fused : (w.gdp_qk_fused.p ? w.gdp_qk_fused : w.wq))
-                                : (w.dsa_fused.p ? w.dsa_fused : w.wq);
-    const bool attn_h = mat_wants_half(m_in, n);
+    bool attn_h = false;
+    if (w.is_gdp) {
+        if (w.gdp_fused.p) {
+            attn_h = mat_wants_half(w.gdp_fused, n);
+        } else {
+            attn_h = (w.gdp_qk_fused.p ? mat_wants_half(w.gdp_qk_fused, n)
+                                       : (mat_wants_half(w.wq, n) || mat_wants_half(w.wk, n))) ||
+                     (w.gdp_v_fused.p
+                          ? mat_wants_half(w.gdp_v_fused, n)
+                          : ((w.gdp_vg_fused.p ? mat_wants_half(w.gdp_vg_fused, n)
+                                               : (mat_wants_half(w.wv, n) || mat_wants_half(w.wg, n))) ||
+                             (w.gdp_ab_fused.p ? mat_wants_half(w.gdp_ab_fused, n)
+                                               : (mat_wants_half(w.w_alpha, n) || mat_wants_half(w.w_beta, n)))));
+        }
+    } else {
+        attn_h = w.dsa_fused.p
+                     ? mat_wants_half(w.dsa_fused, n)
+                     : (mat_wants_half(w.wq, n) || mat_wants_half(w.wk, n) || mat_wants_half(w.wv, n) ||
+                        mat_wants_half(w.idx_wk, n) || mat_wants_half(w.idx_proj, n));
+    }
     nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_attn_read, w.attn_norm, x_buf,
                                     attn_h ? input_half : nullptr, cfg.hidden, cfg.rms_eps, n, s());
     if (w.is_gdp) run_gdp_layer(w, n, attn_h ? input_half : nullptr, save_verify);

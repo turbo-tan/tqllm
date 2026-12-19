@@ -142,11 +142,13 @@ struct NemoChonkLayer {
     const float * hc_attn_write = nullptr;
     const float * hc_attn_mix = nullptr;
 
-    // Mixer projections (GDP or DSA-MQA) + optional row-fused BF16/F16/F32/Q8_0 super-matrices (zero extra VRAM)
+    // Mixer projections (GDP or DSA-MQA) + optional row-fused super-matrices (BF16/F16/F32/Q8_0/IQ4_NL/Q6_K)
     Mat wq{}, wk{}, wv{}, wo{};
     Mat gdp_fused{};     // [q_dim + k_dim + v_dim + inner + H_gdp + R*H_gdp, hidden]
-    Mat gdp_qk_fused{};  // 2-way Q8_0 fallback when 6-way exceeds q8_fuse_max_rows: [q_dim + k_dim, hidden]
-    Mat gdp_v_fused{};   // 2-way Q8_0 fallback: [v_dim + inner + H_gdp + R*H_gdp, hidden]
+    Mat gdp_qk_fused{};  // 2-way fallback: [q_dim + k_dim, hidden]
+    Mat gdp_v_fused{};   // 4-way fallback: [v_dim + inner + H_gdp + R*H_gdp, hidden]
+    Mat gdp_vg_fused{};  // 2-way mixed-type fallback: [v_dim + inner, hidden] (e.g. IQ4_NL attn_v + attn_gate)
+    Mat gdp_ab_fused{};  // 2-way mixed-type fallback: [H_gdp + R*H_gdp, hidden] (e.g. BF16 ssm_alpha + ssm_beta)
     Mat dsa_fused{};     // [n_head*D + D + D + idx_dim + idx_n_head, hidden]
 
     // GDP weights

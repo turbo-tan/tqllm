@@ -39,8 +39,10 @@ inline uint64_t nemochonk_tensor_bytes_safe(const GgufFile & g, const std::strin
     return it == g.tensors.end() ? 0u : it->second.bytes;
 }
 
-// Runtime GPU bytes of a dense matrix (Q8_0 loads as compact Q8E 34 B/32 weights when cols % 64 == 0,
-// else expands 34->36 B/32 weights as I8H: 1 int8 + 1 FP16 scale per 16).
+// Runtime GPU bytes of a dense matrix:
+// - Q8_0 loads as compact Q8E (34 B/32) when cols % 64 == 0, else expands 34->36 B/32 as I8H.
+// - IQ4_NL loads as native IQ4L (18 B/32) when cols % 128 == 0, else expands 18->36 B/32 via Q8_0/I8H.
+// - Q6_K repacks 210 B/256 into 192 B codes + 20 B padded aux = 212 B/256 (K6 / K6T).
 inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string & name,
                                            uint64_t * max_dequant_half_bytes = nullptr) {
     const auto it = g.tensors.find(name);
@@ -49,6 +51,10 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
     uint64_t b = t.bytes;
     if (t.type == GGML_Q8_0 && (t.ne.empty() || (t.ne[0] % 64u) != 0u)) {
         b = (t.bytes / 34u) * 36u + (t.bytes % 34u);
+    } else if (t.type == GGML_IQ4_NL && (t.ne.empty() || (t.ne[0] % 128u) != 0u)) {
+        b = (t.bytes / 18u) * 36u + (t.bytes % 18u);
+    } else if (t.type == GGML_Q6_K) {
+        b = (t.bytes / 210u) * 212u + (t.bytes % 210u);
     }
     if (max_dequant_half_bytes && t.type != GGML_F32 && t.type != GGML_BF16 && t.type != GGML_F16 &&
         t.ne.size() >= 2 && t.ne[0] > 0) {

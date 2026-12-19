@@ -319,6 +319,20 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         }
         return raw;
     };
+    int mempool_ok = 0;
+    if (cudaDeviceGetAttribute(&mempool_ok, cudaDevAttrMemoryPoolsSupported, owner_dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        mempool_ok = 0;
+    }
+    auto trim_default_mempool = [&]() noexcept {
+        if (!mempool_ok) return;
+        cudaMemPool_t pool = nullptr;
+        if (cudaDeviceGetDefaultMemPool(&pool, owner_dev) != cudaSuccess || !pool) {
+            (void)cudaGetLastError();
+            return;
+        }
+        if (cudaMemPoolTrimTo(pool, 0) != cudaSuccess) (void)cudaGetLastError();
+    };
     auto upload_mat = [&](const std::vector<char> & raw, uint32_t type, int rows, int cols,
                           const std::string & name, bool is_lm_head) -> Mat {
         if (type == GGML_F32) {
@@ -333,6 +347,20 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         Mat m = fmt->load(raw, rows, cols, put, s());
         if (!m.fmt || m.fmt->basis() != Basis::Plain)
             throw std::runtime_error("nemochonk: unsupported CUDA weight basis for " + name);
+        // Rewrite eligible resident dense / LM-head matrices into 16x4 tiles (K6T/K5T/Q8ET/I8HT/...) for +15-20% decode BW.
+        // Gate on CUDA memory-pool support + staging headroom and trim immediately (including on throw) so
+        // cudaFreeAsync's cached slab never shrinks device_free_bytes() for later matrices, --fit retries, or setup_experts().
+        const int bpb = tqllm_cuda::dense_tiled_block_bytes(m.fmt->u4h_id());
+        if (mempool_ok && bpb > 0 && (m.rows % 16) == 0 && (m.cols % 128) == 0 && tqllm::has_mma_m16n8()) {
+            const size_t tmp_need = size_t(m.rows) * size_t(m.cols / 32) * size_t(bpb);
+            if (device_free_bytes() > tmp_need + (size_t(128) << 20)) {
+                struct PoolTrimGuard {
+                    decltype(trim_default_mempool) & fn;
+                    ~PoolTrimGuard() noexcept { fn(); }
+                } trim_guard{trim_default_mempool};
+                (void)tile_dense(m, s());
+            }
+        }
         if (!is_lm_head && type != GGML_BF16 && type != GGML_F16) {
             max_dq = std::max(max_dq, size_t(rows) * size_t(cols));
         }
@@ -347,7 +375,14 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         return upload_mat(raw, type, rows, cols, name, is_lm_head);
     };
 
-    const int q8_fuse_max_rows = std::max({cfg.ff_dense_default, cfg.n_head * cfg.head_dim, cfg.ff_exp_default});
+    const int quant_fuse_max_rows = std::max({cfg.ff_dense_default, cfg.n_head * cfg.head_dim, cfg.ff_exp_default});
+    auto can_fuse_type = [](uint32_t ty, int cols) {
+        if (ty == GGML_BF16 || ty == GGML_F16 || ty == GGML_F32) return true;
+        if (ty == GGML_Q8_0) return (cols % 32) == 0;
+        if (ty == GGML_IQ4_NL) return (cols % 128) == 0;
+        if (ty == GGML_Q6_K) return (cols % 256) == 0;
+        return false;
+    };
     struct FusedPart {
         NemoChonkRole role;
         bool reorder_hh = false;
@@ -360,17 +395,17 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         bool first = true;
         for (const auto & p : parts) {
             const auto & t = g.tensors.at(nemochonk_tensor_name(cfg, blk, p.role));
-            if (t.type != GGML_BF16 && t.type != GGML_F16 && t.type != GGML_F32 && t.type != GGML_Q8_0) return {};
             const int cols = int(t.ne[0]);
-            if (t.type == GGML_Q8_0 && (cols % 32) != 0) return {};
+            if (!can_fuse_type(t.type, cols)) return {};
             const int rows = int(elements(t) / size_t(cols));
             if (first) { common_type = t.type; common_cols = cols; first = false; }
             else if (t.type != common_type || cols != common_cols) return {};
             total_rows += rows;
             total_bytes += size_t(t.bytes);
         }
-        // Keep Q8_0 fused projections within the unfused dense row bound so dequant_half never grows.
-        if (common_type == GGML_Q8_0 && total_rows > q8_fuse_max_rows) return {};
+        // Keep quantized fused projections within the unfused dense row bound so dequant_half never grows.
+        const bool is_quant = (common_type != GGML_BF16 && common_type != GGML_F16 && common_type != GGML_F32);
+        if (is_quant && total_rows > quant_fuse_max_rows) return {};
         std::vector<char> combined;
         combined.reserve(total_bytes);
         for (const auto & p : parts) {
@@ -434,10 +469,22 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
                     w.wk = load_role_mat(blk, NemoChonkRole::AttnK, /*reorder_hh=*/true, cfg.gdp_dk);
                 }
                 if (!w.gdp_v_fused.p) {
-                    w.wv = load_role_mat(blk, NemoChonkRole::AttnV, /*reorder_hh=*/true, cfg.gdp_dv);
-                    w.wg = load_role_mat(blk, NemoChonkRole::AttnGate);
-                    w.w_alpha = load_role_mat(blk, NemoChonkRole::SsmAlpha);
-                    w.w_beta = load_role_mat(blk, NemoChonkRole::SsmBeta, /*reorder_hh=*/true, 1);
+                    w.gdp_vg_fused = try_load_fused(blk, {
+                        {NemoChonkRole::AttnV, true, cfg.gdp_dv},
+                        {NemoChonkRole::AttnGate, false, 0},
+                    });
+                    w.gdp_ab_fused = try_load_fused(blk, {
+                        {NemoChonkRole::SsmAlpha, false, 0},
+                        {NemoChonkRole::SsmBeta, true, 1},
+                    });
+                    if (!w.gdp_vg_fused.p) {
+                        w.wv = load_role_mat(blk, NemoChonkRole::AttnV, /*reorder_hh=*/true, cfg.gdp_dv);
+                        w.wg = load_role_mat(blk, NemoChonkRole::AttnGate);
+                    }
+                    if (!w.gdp_ab_fused.p) {
+                        w.w_alpha = load_role_mat(blk, NemoChonkRole::SsmAlpha);
+                        w.w_beta = load_role_mat(blk, NemoChonkRole::SsmBeta, /*reorder_hh=*/true, 1);
+                    }
                 }
             }
             w.wo = load_role_mat(blk, NemoChonkRole::AttnOut);
@@ -519,16 +566,16 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
             bool first = true;
             for (NemoChonkRole r : roles) {
                 const auto & t = g.tensors.at(nemochonk_mtp_tensor_name(cfg, r));
-                if (t.type != GGML_BF16 && t.type != GGML_F16 && t.type != GGML_F32 && t.type != GGML_Q8_0) return {};
                 const int cols = int(t.ne[0]);
-                if (t.type == GGML_Q8_0 && (cols % 32) != 0) return {};
+                if (!can_fuse_type(t.type, cols)) return {};
                 const int rows = int(elements(t) / size_t(cols));
                 if (first) { common_type = t.type; common_cols = cols; first = false; }
                 else if (t.type != common_type || cols != common_cols) return {};
                 total_rows += rows;
                 total_bytes += size_t(t.bytes);
             }
-            if (common_type == GGML_Q8_0 && total_rows > q8_fuse_max_rows) return {};
+            const bool is_quant = (common_type != GGML_BF16 && common_type != GGML_F16 && common_type != GGML_F32);
+            if (is_quant && total_rows > quant_fuse_max_rows) return {};
             std::vector<char> combined;
             combined.reserve(total_bytes);
             for (NemoChonkRole r : roles) {
@@ -640,7 +687,8 @@ void NemoChonkCuda::allocate_state() {
     // Activation scratch (gate optional buffers on local layer presence to save VRAM)
     const bool any_dense = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.has_dense_ffn; });
     const bool any_gdp_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) {
-        return l.gdp_fused.p != nullptr || l.gdp_qk_fused.p != nullptr || l.gdp_v_fused.p != nullptr;
+        return l.gdp_fused.p != nullptr || l.gdp_qk_fused.p != nullptr || l.gdp_v_fused.p != nullptr ||
+               l.gdp_vg_fused.p != nullptr || l.gdp_ab_fused.p != nullptr;
     });
     const bool any_gdp_full_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) {
         return l.gdp_fused.p != nullptr;
