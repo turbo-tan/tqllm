@@ -1,4 +1,5 @@
 #include "muse_kernels.cuh"
+#include "common.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -17,6 +18,42 @@ __device__ __constant__ float kMuseTq3Signs[32] = {
     -1.0f, -1.0f, +1.0f, -1.0f, +1.0f, -1.0f, -1.0f, +1.0f,
     -1.0f, +1.0f, +1.0f, -1.0f, +1.0f, -1.0f, -1.0f, +1.0f,
 };
+
+// Exact TQ4 128-element Hadamard sign pattern (matching tq4_rotate_h_k / trellis_common.cuh).
+__device__ __constant__ uint32_t kMuseTq4S1[4] = {0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u};
+
+__device__ __forceinline__ float muse_tq4_sign(int d) {
+    return ((kMuseTq4S1[d >> 5] >> (d & 31)) & 1u) ? -1.0f : 1.0f;
+}
+
+// 256-thread block helper: two independent 128-element TQ4 rotations per step (i = i0 + threadIdx.x).
+// All 256 threads in the CTA must execute this helper together; sm_rot has 512 floats (ping-ponged across stages 32/64).
+__device__ __forceinline__ void emit_prep_tq4_256(
+    __half * out, size_t base, int i0, int n, float val, float * sm_rot
+) {
+    const int tid = int(threadIdx.x);
+    const int i = i0 + tid;
+    const int d = tid & 127;
+    float v = 0.0f;
+    if (i < n) {
+        const bf16 b = __float2bfloat16_rn(val);
+        v = __bfloat162float(b) * muse_tq4_sign(d);
+    }
+#pragma unroll
+    for (int s = 1; s < 32; s <<= 1) {
+        const float o = __shfl_xor_sync(0xffffffffu, v, s);
+        v = (d & s) ? (o - v) : (v + o);
+    }
+    sm_rot[tid] = v;
+    __syncthreads();
+    v = (d & 32) ? (sm_rot[tid ^ 32] - v) : (v + sm_rot[tid ^ 32]);
+    sm_rot[256 + tid] = v;
+    __syncthreads();
+    v = (d & 64) ? (sm_rot[256 + (tid ^ 64)] - v) : (v + sm_rot[256 + (tid ^ 64)]);
+    if (i < n) {
+        out[base + size_t(i)] = __float2half_rn(v * 0.08838834764831845f);
+    }
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -108,6 +145,7 @@ __global__ void __launch_bounds__(256) muse_rms_scaleless_and_prenorm_k(
     bf16 * x, const float * attn_norm_w, void * prenorm_out, int n, float eps, float offset
 ) {
     __shared__ float smem[8];
+    __shared__ float sm_rot[MODE == PrepOut::F16Tq4Rot128 ? 512 : 1];
     const size_t base = size_t(blockIdx.x) * size_t(n);
     bf16 * xr = x + base;
     const int lane = threadIdx.x & 31;
@@ -135,9 +173,17 @@ __global__ void __launch_bounds__(256) muse_rms_scaleless_and_prenorm_k(
         const float inv1 = rsqrtf(block_sum_256(sum1, smem) / float(n) + eps);
 
         c = 0;
-        for (int i = threadIdx.x; i < n; i += 256) {
-            const float scaled = (attn_norm_w[i] + offset) * (cache[c++] * inv1);
-            emit_prep_elem<MODE>(prenorm_out, base + size_t(i), scaled, lane);
+        if constexpr (MODE == PrepOut::F16Tq4Rot128) {
+            for (int i0 = 0; i0 < n; i0 += 256) {
+                const int i = i0 + int(threadIdx.x);
+                const float scaled = (i < n) ? ((attn_norm_w[i] + offset) * (cache[c++] * inv1)) : 0.0f;
+                emit_prep_tq4_256(static_cast<__half *>(prenorm_out), base, i0, n, scaled, sm_rot);
+            }
+        } else {
+            for (int i = threadIdx.x; i < n; i += 256) {
+                const float scaled = (attn_norm_w[i] + offset) * (cache[c++] * inv1);
+                emit_prep_elem<MODE>(prenorm_out, base + size_t(i), scaled, lane);
+            }
         }
         return;
     }
@@ -158,9 +204,17 @@ __global__ void __launch_bounds__(256) muse_rms_scaleless_and_prenorm_k(
     }
     const float inv1 = rsqrtf(block_sum_256(sum1, smem) / float(n) + eps);
 
-    for (int i = threadIdx.x; i < n; i += 256) {
-        const float scaled = (attn_norm_w[i] + offset) * (__bfloat162float(xr[i]) * inv1);
-        emit_prep_elem<MODE>(prenorm_out, base + size_t(i), scaled, lane);
+    if constexpr (MODE == PrepOut::F16Tq4Rot128) {
+        for (int i0 = 0; i0 < n; i0 += 256) {
+            const int i = i0 + int(threadIdx.x);
+            const float scaled = (i < n) ? ((attn_norm_w[i] + offset) * (__bfloat162float(xr[i]) * inv1)) : 0.0f;
+            emit_prep_tq4_256(static_cast<__half *>(prenorm_out), base, i0, n, scaled, sm_rot);
+        }
+    } else {
+        for (int i = threadIdx.x; i < n; i += 256) {
+            const float scaled = (attn_norm_w[i] + offset) * (__bfloat162float(xr[i]) * inv1);
+            emit_prep_elem<MODE>(prenorm_out, base + size_t(i), scaled, lane);
+        }
     }
 }
 
@@ -169,6 +223,7 @@ __global__ void __launch_bounds__(256) muse_rms_centered_prep_k(
     const bf16 * x, const float * w, void * out, int n, float eps, float offset
 ) {
     __shared__ float smem[8];
+    __shared__ float sm_rot[MODE == PrepOut::F16Tq4Rot128 ? 512 : 1];
     const size_t base = size_t(blockIdx.x) * size_t(n);
     const bf16 * xr = x + base;
     const int lane = threadIdx.x & 31;
@@ -184,9 +239,17 @@ __global__ void __launch_bounds__(256) muse_rms_centered_prep_k(
         }
         const float inv = rsqrtf(block_sum_256(sum, smem) / float(n) + eps);
         c = 0;
-        for (int i = threadIdx.x; i < n; i += 256) {
-            const float scaled = (w[i] + offset) * (cache[c++] * inv);
-            emit_prep_elem<MODE>(out, base + size_t(i), scaled, lane);
+        if constexpr (MODE == PrepOut::F16Tq4Rot128) {
+            for (int i0 = 0; i0 < n; i0 += 256) {
+                const int i = i0 + int(threadIdx.x);
+                const float scaled = (i < n) ? ((w[i] + offset) * (cache[c++] * inv)) : 0.0f;
+                emit_prep_tq4_256(static_cast<__half *>(out), base, i0, n, scaled, sm_rot);
+            }
+        } else {
+            for (int i = threadIdx.x; i < n; i += 256) {
+                const float scaled = (w[i] + offset) * (cache[c++] * inv);
+                emit_prep_elem<MODE>(out, base + size_t(i), scaled, lane);
+            }
         }
         return;
     }
@@ -197,9 +260,17 @@ __global__ void __launch_bounds__(256) muse_rms_centered_prep_k(
         sum += a * a;
     }
     const float inv = rsqrtf(block_sum_256(sum, smem) / float(n) + eps);
-    for (int i = threadIdx.x; i < n; i += 256) {
-        const float scaled = (w[i] + offset) * (__bfloat162float(xr[i]) * inv);
-        emit_prep_elem<MODE>(out, base + size_t(i), scaled, lane);
+    if constexpr (MODE == PrepOut::F16Tq4Rot128) {
+        for (int i0 = 0; i0 < n; i0 += 256) {
+            const int i = i0 + int(threadIdx.x);
+            const float scaled = (i < n) ? ((w[i] + offset) * (__bfloat162float(xr[i]) * inv)) : 0.0f;
+            emit_prep_tq4_256(static_cast<__half *>(out), base, i0, n, scaled, sm_rot);
+        }
+    } else {
+        for (int i = threadIdx.x; i < n; i += 256) {
+            const float scaled = (w[i] + offset) * (__bfloat162float(xr[i]) * inv);
+            emit_prep_elem<MODE>(out, base + size_t(i), scaled, lane);
+        }
     }
 }
 
@@ -390,6 +461,7 @@ __global__ void __launch_bounds__(256) muse_attn_prefill_hd128_k(
 ) {
     __shared__ uint2 sk[BK * 32];
     __shared__ uint2 sv[BK * 32];
+    __shared__ float ss[8][BK];
 
     const int kv_h = int(blockIdx.x);
     const int gqa = n_head / n_head_kv;
@@ -440,11 +512,14 @@ __global__ void __launch_bounds__(256) muse_attn_prefill_hd128_k(
     for (int k0 = blk_k_start; k0 < blk_k_end; k0 += BK) {
         const int k_tile = min(BK, blk_k_end - k0);
         const int total_u2 = k_tile * 32;
+        const int slot0 = (ring > 0) ? (k0 % ring) : k0;
         for (int idx = int(threadIdx.x); idx < total_u2; idx += 256) {
             const int j = idx >> 5;
             const int u = idx & 31;
-            const int kpos = k0 + j;
-            const int slot = (ring > 0) ? (kpos % ring) : kpos;
+            int slot = slot0 + j;
+            if (ring > 0 && slot >= ring) {
+                slot -= ring;
+            }
             const size_t base = (size_t(slot) * size_t(n_head_kv) + size_t(kv_h)) * 32u + size_t(u);
             sk[idx] = __ldg(kc_u2 + base);
             sv[idx] = __ldg(vc_u2 + base);
@@ -455,28 +530,43 @@ __global__ void __launch_bounds__(256) muse_attn_prefill_hd128_k(
             const bool full_valid = (k0 >= my_k_start) && (k0 + k_tile - 1 <= my_q_pos);
             const int j_beg = full_valid ? 0 : max(0, my_k_start - k0);
             const int j_end = full_valid ? k_tile : min(k_tile, my_q_pos - k0 + 1);
-            for (int j = j_beg; j < j_end; ++j) {
-                const uint2 kraw = sk[j * 32 + lane];
-                const __nv_bfloat162 * k2 = reinterpret_cast<const __nv_bfloat162 *>(&kraw);
-                const float2 kf0 = __bfloat1622float2(k2[0]);
-                const float2 kf1 = __bfloat1622float2(k2[1]);
-                const float dot = qv[0] * kf0.x + qv[1] * kf0.y + qv[2] * kf1.x + qv[3] * kf1.y;
-                const float score = warp_sum(dot) * scale;
+            if (j_beg < j_end) {
+                float m_tile = -FLT_MAX;
+                for (int j = j_beg; j < j_end; ++j) {
+                    const uint2 kraw = sk[j * 32 + lane];
+                    const __nv_bfloat162 * k2 = reinterpret_cast<const __nv_bfloat162 *>(&kraw);
+                    const float2 kf0 = __bfloat1622float2(k2[0]);
+                    const float2 kf1 = __bfloat1622float2(k2[1]);
+                    const float dot = qv[0] * kf0.x + qv[1] * kf0.y + qv[2] * kf1.x + qv[3] * kf1.y;
+                    const float score = warp_sum(dot) * scale;
+                    if (lane == 0) {
+                        ss[warp][j] = score;
+                    }
+                    m_tile = fmaxf(m_tile, score);
+                }
+                __syncwarp();
 
-                const float m_new = fmaxf(m, score);
-                const float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
-                const float beta = expf(score - m_new);
-                l = l * alpha + beta;
+                const float m_new = fmaxf(m, m_tile);
+                const float alpha = (l > 0.0f) ? __expf(m - m_new) : 0.0f;
+                l *= alpha;
+                acc[0] *= alpha;
+                acc[1] *= alpha;
+                acc[2] *= alpha;
+                acc[3] *= alpha;
                 m = m_new;
 
-                const uint2 vraw = sv[j * 32 + lane];
-                const __nv_bfloat162 * v2 = reinterpret_cast<const __nv_bfloat162 *>(&vraw);
-                const float2 vf0 = __bfloat1622float2(v2[0]);
-                const float2 vf1 = __bfloat1622float2(v2[1]);
-                acc[0] = acc[0] * alpha + beta * vf0.x;
-                acc[1] = acc[1] * alpha + beta * vf0.y;
-                acc[2] = acc[2] * alpha + beta * vf1.x;
-                acc[3] = acc[3] * alpha + beta * vf1.y;
+                for (int j = j_beg; j < j_end; ++j) {
+                    const float beta = __expf(ss[warp][j] - m_new);
+                    l += beta;
+                    const uint2 vraw = sv[j * 32 + lane];
+                    const __nv_bfloat162 * v2 = reinterpret_cast<const __nv_bfloat162 *>(&vraw);
+                    const float2 vf0 = __bfloat1622float2(v2[0]);
+                    const float2 vf1 = __bfloat1622float2(v2[1]);
+                    acc[0] += beta * vf0.x;
+                    acc[1] += beta * vf0.y;
+                    acc[2] += beta * vf1.x;
+                    acc[3] += beta * vf1.y;
+                }
             }
         }
         __syncthreads();
@@ -515,6 +605,40 @@ __global__ void __launch_bounds__(256) muse_attn_prefill_hd128_k(
         o2[0] = __floats2half2_rn(gated[0], gated[1]);
         o2[1] = __floats2half2_rn(gated[2], gated[3]);
         reinterpret_cast<uint2 *>(static_cast<__half *>(out) + out_off)[lane] = outv;
+    } else if constexpr (MODE == PrepOut::F16Tq4Rot128) {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            v[j] = gated[j] * muse_tq4_sign(4 * lane + j);
+        }
+        float a = v[0], b = v[1];
+        v[0] = a + b;
+        v[1] = a - b;
+        a = v[2];
+        b = v[3];
+        v[2] = a + b;
+        v[3] = a - b;
+        a = v[0];
+        b = v[2];
+        v[0] = a + b;
+        v[2] = a - b;
+        a = v[1];
+        b = v[3];
+        v[1] = a + b;
+        v[3] = a - b;
+#pragma unroll
+        for (int m = 1; m < 32; m <<= 1) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float other = __shfl_xor_sync(0xffffffffu, v[j], m);
+                v[j] = (lane & m) ? (other - v[j]) : (v[j] + other);
+            }
+        }
+        uint2 outv;
+        __half2 * o2 = reinterpret_cast<__half2 *>(&outv);
+        o2[0] = __floats2half2_rn(v[0] * 0.08838834764831845f, v[1] * 0.08838834764831845f);
+        o2[1] = __floats2half2_rn(v[2] * 0.08838834764831845f, v[3] * 0.08838834764831845f);
+        reinterpret_cast<uint2 *>(static_cast<__half *>(out) + out_off)[lane] = outv;
     } else {
         float (*sm_warp)[128] = reinterpret_cast<float (*)[128]>(sk);
 #pragma unroll
@@ -531,6 +655,8 @@ __global__ void __launch_bounds__(256) muse_attn_prefill_hd128_k(
         }
     }
 }
+
+#include "muse_attn_tc.cuh"
 
 // Warp-GQA split-K decode attention (rows == 1, HD == 128).
 // Grid: dim3(n_splits, n_head_kv * gqa_chunks), blockDim.x = min(gqa, 16) * 32.
@@ -559,8 +685,9 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
         return;
     }
     const int h = kv_h * gqa + h_local;
+    const int row = int(blockIdx.z);
 
-    const int q_pos = *dpos;
+    const int q_pos = *dpos + row;
     const int k_start = (window > 0 && q_pos + 1 > window) ? (q_pos + 1 - window) : 0;
     const int k_end = q_pos + 1;
     const int k_len = k_end - k_start;
@@ -568,7 +695,7 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     const int s_beg = k_start + split_id * chunk;
     const int s_end = min(k_end, s_beg + chunk);
 
-    float * rec = part + (size_t(h) * size_t(n_splits) + size_t(split_id)) * size_t(kAttnDecodeSplitStride);
+    float * rec = part + ((size_t(row) * size_t(n_head) + size_t(h)) * size_t(n_splits) + size_t(split_id)) * size_t(kAttnDecodeSplitStride);
     if (s_beg >= s_end) {
         if (lane == 0) {
             rec[0] = -FLT_MAX;
@@ -577,7 +704,7 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
         return;
     }
 
-    const uint2 qraw = reinterpret_cast<const uint2 *>(q + size_t(h) * 128u)[lane];
+    const uint2 qraw = reinterpret_cast<const uint2 *>(q + (size_t(row) * size_t(n_head) + size_t(h)) * 128u)[lane];
     const __nv_bfloat162 * q2 = reinterpret_cast<const __nv_bfloat162 *>(&qraw);
     const float2 qf0 = __bfloat1622float2(q2[0]);
     const float2 qf1 = __bfloat1622float2(q2[1]);
@@ -694,7 +821,9 @@ template <PrepOut MODE>
 __global__ void __launch_bounds__(512) muse_attn_decode_merge_gate_hd128_k(
     const float * __restrict__ part,
     const bf16 * __restrict__ gate,
+    size_t gate_stride,
     void * __restrict__ out,
+    int n_head,
     int n_splits
 ) {
     __shared__ float sm_m[4];
@@ -702,9 +831,10 @@ __global__ void __launch_bounds__(512) muse_attn_decode_merge_gate_hd128_k(
     __shared__ float sm_acc[4][128];
 
     const int h = int(blockIdx.x);
+    const int row = int(blockIdx.y);
     const int d = int(threadIdx.x);
     const int p = int(threadIdx.y);
-    const float * h_part = part + size_t(h) * size_t(n_splits) * size_t(kAttnDecodeSplitStride);
+    const float * h_part = part + (size_t(row) * size_t(n_head) + size_t(h)) * size_t(n_splits) * size_t(kAttnDecodeSplitStride);
 
     float m = -FLT_MAX;
     float l = 0.0f;
@@ -731,35 +861,63 @@ __global__ void __launch_bounds__(512) muse_attn_decode_merge_gate_hd128_k(
     sm_acc[p][d] = acc;
     __syncthreads();
 
-    if (p != 0) {
-        return;
-    }
-
-    float gm = -FLT_MAX;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        if (sm_l[q] > 0.0f) {
-            gm = fmaxf(gm, sm_m[q]);
-        }
-    }
-    float gl = 0.0f;
-    float gacc = 0.0f;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        const float lq = sm_l[q];
-        if (lq > 0.0f) {
-            const float w = __expf(sm_m[q] - gm);
-            gl += w * lq;
-            gacc += w * sm_acc[q][d];
+    if constexpr (MODE != PrepOut::F16Tq4Rot128) {
+        if (p != 0) {
+            return;
         }
     }
 
-    const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
-    const float a_bf16 = __bfloat162float(__float2bfloat16_rn(gacc * inv_l));
-    const size_t idx = size_t(h) * 128u + size_t(d);
-    const float g = __bfloat162float(gate[idx]);
-    const float sig = 1.0f / (1.0f + expf(-g));
-    emit_prep_elem<MODE>(out, idx, a_bf16 * sig, d & 31);
+    float tq4_v = 0.0f;
+    const size_t idx = size_t(row) * size_t(n_head) * 128u + size_t(h) * 128u + size_t(d);
+    const size_t g_idx = size_t(row) * gate_stride + size_t(h) * 128u + size_t(d);
+    if (p == 0) {
+        float gm = -FLT_MAX;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            if (sm_l[q] > 0.0f) {
+                gm = fmaxf(gm, sm_m[q]);
+            }
+        }
+        float gl = 0.0f;
+        float gacc = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const float lq = sm_l[q];
+            if (lq > 0.0f) {
+                const float w = __expf(sm_m[q] - gm);
+                gl += w * lq;
+                gacc += w * sm_acc[q][d];
+            }
+        }
+
+        const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        const float a_bf16 = __bfloat162float(__float2bfloat16_rn(gacc * inv_l));
+        const float g = __bfloat162float(gate[g_idx]);
+        const float sig = 1.0f / (1.0f + expf(-g));
+        if constexpr (MODE == PrepOut::F16Tq4Rot128) {
+            tq4_v = __bfloat162float(__float2bfloat16_rn(a_bf16 * sig)) * muse_tq4_sign(d);
+#pragma unroll
+            for (int s = 1; s < 32; s <<= 1) {
+                const float o = __shfl_xor_sync(0xffffffffu, tq4_v, s);
+                tq4_v = (d & s) ? (o - tq4_v) : (tq4_v + o);
+            }
+            sm_acc[0][d] = tq4_v;
+        } else {
+            emit_prep_elem<MODE>(out, idx, a_bf16 * sig, d & 31);
+        }
+    }
+    if constexpr (MODE == PrepOut::F16Tq4Rot128) {
+        __syncthreads();
+        if (p == 0) {
+            tq4_v = (d & 32) ? (sm_acc[0][d ^ 32] - tq4_v) : (tq4_v + sm_acc[0][d ^ 32]);
+            sm_acc[1][d] = tq4_v;
+        }
+        __syncthreads();
+        if (p == 0) {
+            tq4_v = (d & 64) ? (sm_acc[1][d ^ 64] - tq4_v) : (tq4_v + sm_acc[1][d ^ 64]);
+            static_cast<__half *>(out)[idx] = __float2half_rn(tq4_v * 0.08838834764831845f);
+        }
+    }
 }
 
 __global__ void muse_attn_sigmoid_gate_k(const bf16 * attn_out, const bf16 * gate, bf16 * y, size_t n) {
@@ -828,6 +986,7 @@ __global__ void __launch_bounds__(256) muse_post_resid_prenorm_prep_k(
     int n
 ) {
     __shared__ float smem[8];
+    __shared__ float sm_rot[MODE == PrepOut::F16Tq4Rot128 ? 512 : 1];
     const size_t base = size_t(blockIdx.x) * size_t(n);
     const bf16 * prr = pr + base;
     bf16 * xr = x + base;
@@ -857,9 +1016,17 @@ __global__ void __launch_bounds__(256) muse_post_resid_prenorm_prep_k(
         const float inv_next = rsqrtf(block_sum_256(sum_x, smem) / float(n) + next_eps);
 
         c = 0;
-        for (int i = threadIdx.x; i < n; i += 256) {
-            const float scaled = (next_w[i] + next_offset) * (cache[c++] * inv_next);
-            emit_prep_elem<MODE>(next_out, base + size_t(i), scaled, lane);
+        if constexpr (MODE == PrepOut::F16Tq4Rot128) {
+            for (int i0 = 0; i0 < n; i0 += 256) {
+                const int i = i0 + int(threadIdx.x);
+                const float scaled = (i < n) ? ((next_w[i] + next_offset) * (cache[c++] * inv_next)) : 0.0f;
+                emit_prep_tq4_256(static_cast<__half *>(next_out), base, i0, n, scaled, sm_rot);
+            }
+        } else {
+            for (int i = threadIdx.x; i < n; i += 256) {
+                const float scaled = (next_w[i] + next_offset) * (cache[c++] * inv_next);
+                emit_prep_elem<MODE>(next_out, base + size_t(i), scaled, lane);
+            }
         }
         return;
     }
@@ -881,9 +1048,17 @@ __global__ void __launch_bounds__(256) muse_post_resid_prenorm_prep_k(
     }
     const float inv_next = rsqrtf(block_sum_256(sum_x, smem) / float(n) + next_eps);
 
-    for (int i = threadIdx.x; i < n; i += 256) {
-        const float scaled = (next_w[i] + next_offset) * (__bfloat162float(xr[i]) * inv_next);
-        emit_prep_elem<MODE>(next_out, base + size_t(i), scaled, lane);
+    if constexpr (MODE == PrepOut::F16Tq4Rot128) {
+        for (int i0 = 0; i0 < n; i0 += 256) {
+            const int i = i0 + int(threadIdx.x);
+            const float scaled = (i < n) ? ((next_w[i] + next_offset) * (__bfloat162float(xr[i]) * inv_next)) : 0.0f;
+            emit_prep_tq4_256(static_cast<__half *>(next_out), base, i0, n, scaled, sm_rot);
+        }
+    } else {
+        for (int i = threadIdx.x; i < n; i += 256) {
+            const float scaled = (next_w[i] + next_offset) * (__bfloat162float(xr[i]) * inv_next);
+            emit_prep_elem<MODE>(next_out, base + size_t(i), scaled, lane);
+        }
     }
 }
 
@@ -904,23 +1079,33 @@ __global__ void __launch_bounds__(256) muse_swiglu_prep_k(
     void * __restrict__ out,
     int ff
 ) {
+    __shared__ float sm_rot[MODE == PrepOut::F16Tq4Rot128 ? 512 : 1];
     const int row = int(blockIdx.y);
-    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int i0 = int(blockIdx.x) * 256;
+    const int i = i0 + int(threadIdx.x);
     if constexpr (MODE == PrepOut::F16Tq3Rot32) {
-        const int warp_base = int(blockIdx.x) * 256 + (int(threadIdx.x) & ~31);
+        const int warp_base = i0 + (int(threadIdx.x) & ~31);
         if (warp_base >= ff) {
             return;
         }
-    } else {
+    } else if constexpr (MODE != PrepOut::F16Tq4Rot128) {
         if (i >= ff) {
             return;
         }
     }
-    const size_t in_off = size_t(row) * in_stride + size_t(i);
-    const float a = __bfloat162float(gate_in[in_off]);
-    const float u = __bfloat162float(up_in[in_off]);
-    const float silu = a / (1.0f + expf(-a));
-    emit_prep_elem<MODE>(out, size_t(row) * size_t(ff) + size_t(i), silu * u, int(threadIdx.x) & 31);
+    float val = 0.0f;
+    if (i < ff) {
+        const size_t in_off = size_t(row) * in_stride + size_t(i);
+        const float a = __bfloat162float(gate_in[in_off]);
+        const float u = __bfloat162float(up_in[in_off]);
+        const float silu = a / (1.0f + expf(-a));
+        val = silu * u;
+    }
+    if constexpr (MODE == PrepOut::F16Tq4Rot128) {
+        emit_prep_tq4_256(static_cast<__half *>(out), size_t(row) * size_t(ff), i0, ff, val, sm_rot);
+    } else {
+        emit_prep_elem<MODE>(out, size_t(row) * size_t(ff) + size_t(i), val, int(threadIdx.x) & 31);
+    }
 }
 
 __global__ void muse_residual_add_k(bf16 * x, const bf16 * y, size_t n) {
@@ -1143,6 +1328,10 @@ void rms_scaleless_and_prenorm(bf16 * x, const float * attn_norm_w, void * preno
             muse_rms_scaleless_and_prenorm_k<PrepOut::F16Tq3Rot32><<<rows, 256, 0, s>>>(
                 x, attn_norm_w, prenorm_out, n, eps, offset);
             break;
+        case PrepOut::F16Tq4Rot128:
+            muse_rms_scaleless_and_prenorm_k<PrepOut::F16Tq4Rot128><<<rows, 256, 0, s>>>(
+                x, attn_norm_w, prenorm_out, n, eps, offset);
+            break;
     }
 }
 
@@ -1157,6 +1346,9 @@ void rms_centered_prep(const bf16 * x, const float * w, void * out,
             break;
         case PrepOut::F16Tq3Rot32:
             muse_rms_centered_prep_k<PrepOut::F16Tq3Rot32><<<rows, 256, 0, s>>>(x, w, out, n, eps, offset);
+            break;
+        case PrepOut::F16Tq4Rot128:
+            muse_rms_centered_prep_k<PrepOut::F16Tq4Rot128><<<rows, 256, 0, s>>>(x, w, out, n, eps, offset);
             break;
     }
 }
@@ -1193,13 +1385,84 @@ void prep_qkv(const bf16 * q_in, size_t q_in_stride,
         do_rope ? 1 : 0, theta, interleaved ? 1 : 0, ring);
 }
 
+void prep_qkv_q4(const bf16 * q_in, size_t q_in_stride,
+                 const bf16 * k_in, size_t k_in_stride,
+                 const bf16 * v_in, size_t v_in_stride,
+                 const float * q_norm_w, const float * k_norm_w,
+                 bf16 * q_out, uint8_t * kc_q, uint8_t * vc_q,
+                 __half * kc_s, __half * vc_s,
+                 int rows, int n_head, int n_head_kv, int head_dim, int rot_dim,
+                 float eps, const int * dpos, bool do_rope, float theta, bool interleaved,
+                 cudaStream_t s) {
+    (void)rot_dim;
+    (void)do_rope;
+    (void)theta;
+    (void)interleaved;
+    prep_qkv_quant(q_in, q_in_stride, k_in, k_in_stride, v_in, v_in_stride,
+                   q_norm_w, k_norm_w, q_out, kc_q, vc_q, kc_s, vc_s,
+                   4, 4, rows, n_head, n_head_kv, head_dim, eps, dpos, s);
+}
+
+void attention_hd128_merge_gate(const float * part, const bf16 * gate, size_t gate_stride,
+                                void * out, int rows, int n_head, int n_splits,
+                                PrepOut mode, cudaStream_t s) {
+    const dim3 merge_grid{unsigned(n_head), unsigned(rows)};
+    const dim3 merge_block(128u, 4u);
+    switch (mode) {
+        case PrepOut::Bf16:
+            muse_attn_decode_merge_gate_hd128_k<PrepOut::Bf16><<<merge_grid, merge_block, 0, s>>>(
+                part, gate, gate_stride, out, n_head, n_splits);
+            break;
+        case PrepOut::F16Plain:
+            muse_attn_decode_merge_gate_hd128_k<PrepOut::F16Plain><<<merge_grid, merge_block, 0, s>>>(
+                part, gate, gate_stride, out, n_head, n_splits);
+            break;
+        case PrepOut::F16Tq3Rot32:
+            muse_attn_decode_merge_gate_hd128_k<PrepOut::F16Tq3Rot32><<<merge_grid, merge_block, 0, s>>>(
+                part, gate, gate_stride, out, n_head, n_splits);
+            break;
+        case PrepOut::F16Tq4Rot128:
+            muse_attn_decode_merge_gate_hd128_k<PrepOut::F16Tq4Rot128><<<merge_grid, merge_block, 0, s>>>(
+                part, gate, gate_stride, out, n_head, n_splits);
+            break;
+    }
+}
+
 void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
                            const bf16 * gate, size_t gate_stride,
                            void * out, float * part, const int * dpos,
                            int rows, int seq_hint, int n_head, int n_head_kv,
                            float scale, int window, int ring, PrepOut mode, cudaStream_t s) {
     const int gqa = n_head / n_head_kv;
-    if (rows > 1) {
+    if (rows > 16) {
+        static const bool tc_ok = [] {
+            int dev = 0, maj = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+            return maj >= 8;
+        }();
+        if (tc_ok) {
+            const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>((rows * gqa + 63) / 64), 1u);
+            switch (mode) {
+                case PrepOut::Bf16:
+                    muse_attn_prefill_tc_hd128_k<PrepOut::Bf16><<<grid, 128, 0, s>>>(
+                        q, kc, vc, nullptr, nullptr, gate, gate_stride, out, dpos, rows, n_head, n_head_kv, scale, window, ring);
+                    break;
+                case PrepOut::F16Plain:
+                    muse_attn_prefill_tc_hd128_k<PrepOut::F16Plain><<<grid, 128, 0, s>>>(
+                        q, kc, vc, nullptr, nullptr, gate, gate_stride, out, dpos, rows, n_head, n_head_kv, scale, window, ring);
+                    break;
+                case PrepOut::F16Tq3Rot32:
+                    muse_attn_prefill_tc_hd128_k<PrepOut::F16Tq3Rot32><<<grid, 128, 0, s>>>(
+                        q, kc, vc, nullptr, nullptr, gate, gate_stride, out, dpos, rows, n_head, n_head_kv, scale, window, ring);
+                    break;
+                case PrepOut::F16Tq4Rot128:
+                    muse_attn_prefill_tc_hd128_k<PrepOut::F16Tq4Rot128><<<grid, 128, 0, s>>>(
+                        q, kc, vc, nullptr, nullptr, gate, gate_stride, out, dpos, rows, n_head, n_head_kv, scale, window, ring);
+                    break;
+            }
+            return;
+        }
         const dim3 grid(unsigned(n_head_kv), unsigned((rows * gqa + 7) / 8));
         switch (mode) {
             case PrepOut::Bf16:
@@ -1214,6 +1477,10 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
                 muse_attn_prefill_hd128_k<PrepOut::F16Tq3Rot32><<<grid, 256, 0, s>>>(
                     q, kc, vc, gate, gate_stride, out, dpos, rows, n_head, n_head_kv, scale, window, ring);
                 break;
+            case PrepOut::F16Tq4Rot128:
+                muse_attn_prefill_hd128_k<PrepOut::F16Tq4Rot128><<<grid, 256, 0, s>>>(
+                    q, kc, vc, gate, gate_stride, out, dpos, rows, n_head, n_head_kv, scale, window, ring);
+                break;
         }
         return;
     }
@@ -1222,25 +1489,22 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
     const int n_splits = std::clamp((eff_seq + 15) / 16, 4, 40);
     const int gqa_chunks = (gqa + 15) / 16;
     const int threads = std::min(gqa, 16) * 32;
-    const dim3 split_grid(unsigned(n_splits), unsigned(n_head_kv * gqa_chunks));
+    const dim3 split_grid(unsigned(n_splits), unsigned(n_head_kv * gqa_chunks), unsigned(rows));
     muse_attn_decode_split_hd128_k<<<split_grid, unsigned(threads), 0, s>>>(
         q, kc, vc, part, dpos, n_head, n_head_kv, gqa_chunks, n_splits, scale, window, ring);
 
-    const dim3 merge_block(128u, 4u);
-    switch (mode) {
-        case PrepOut::Bf16:
-            muse_attn_decode_merge_gate_hd128_k<PrepOut::Bf16><<<unsigned(n_head), merge_block, 0, s>>>(
-                part, gate, out, n_splits);
-            break;
-        case PrepOut::F16Plain:
-            muse_attn_decode_merge_gate_hd128_k<PrepOut::F16Plain><<<unsigned(n_head), merge_block, 0, s>>>(
-                part, gate, out, n_splits);
-            break;
-        case PrepOut::F16Tq3Rot32:
-            muse_attn_decode_merge_gate_hd128_k<PrepOut::F16Tq3Rot32><<<unsigned(n_head), merge_block, 0, s>>>(
-                part, gate, out, n_splits);
-            break;
-    }
+    attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
+}
+
+void attention_hd128_gated_q4(const bf16 * q, const uint8_t * kc_q, const uint8_t * vc_q,
+                              const __half * kc_s, const __half * vc_s,
+                              const bf16 * gate, size_t gate_stride,
+                              void * out, float * part, const int * dpos,
+                              int rows, int seq_hint, int n_head, int n_head_kv,
+                              float scale, PrepOut mode, cudaStream_t s) {
+    attention_hd128_gated_quant(q, kc_q, vc_q, kc_s, vc_s, 4, 4,
+                                gate, gate_stride, out, part, dpos,
+                                rows, seq_hint, n_head, n_head_kv, scale, mode, s);
 }
 
 void attn_sigmoid_gate(const bf16 * attn_out, const bf16 * gate, bf16 * y, size_t n, cudaStream_t s) {
@@ -1267,6 +1531,10 @@ void post_resid_prenorm_prep(const bf16 * pr, const float * post_w, float post_e
             muse_post_resid_prenorm_prep_k<PrepOut::F16Tq3Rot32><<<rows, 256, 0, s>>>(
                 pr, post_w, post_eps, post_offset, x, next_w, next_eps, next_offset, next_out, n);
             break;
+        case PrepOut::F16Tq4Rot128:
+            muse_post_resid_prenorm_prep_k<PrepOut::F16Tq4Rot128><<<rows, 256, 0, s>>>(
+                pr, post_w, post_eps, post_offset, x, next_w, next_eps, next_offset, next_out, n);
+            break;
     }
 }
 
@@ -1287,6 +1555,9 @@ void swiglu_prep(const bf16 * gate_in, const bf16 * up_in, size_t in_stride,
         case PrepOut::F16Tq3Rot32:
             muse_swiglu_prep_k<PrepOut::F16Tq3Rot32><<<grid, 256, 0, s>>>(gate_in, up_in, in_stride, out, ff);
             break;
+        case PrepOut::F16Tq4Rot128:
+            muse_swiglu_prep_k<PrepOut::F16Tq4Rot128><<<grid, 256, 0, s>>>(gate_in, up_in, in_stride, out, ff);
+            break;
     }
 }
 
@@ -1304,11 +1575,138 @@ void logit_scale_softcap(float * logits, size_t n, float logit_scale, float soft
     muse_logit_scale_softcap_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(logits, n, logit_scale, softcap);
 }
 
+__global__ void __launch_bounds__(256) muse_logit_scale_softcap_argmax1_rows_k(
+    float * __restrict__ logits,
+    size_t n,
+    float logit_scale,
+    float softcap,
+    float * __restrict__ part_v,
+    uint32_t * __restrict__ part_i
+) {
+    __shared__ float smem_v[8];
+    __shared__ uint32_t smem_i[8];
+
+    const int row = int(blockIdx.y);
+    float * lr = logits + size_t(row) * n;
+    float best_v = -FLT_MAX;
+    uint32_t best_i = 0xffffffffu;
+    const size_t stride = size_t(gridDim.x) * 256u;
+    for (size_t i = size_t(blockIdx.x) * 256u + size_t(threadIdx.x); i < n; i += stride) {
+        float v = lr[i] * logit_scale;
+        if (softcap > 0.0f) {
+            v = softcap * tanhf(v / softcap);
+        }
+        lr[i] = v;
+        const uint32_t ui = uint32_t(i);
+        if (v > best_v || (v == best_v && ui < best_i)) {
+            best_v = v;
+            best_i = ui;
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        const uint32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    const int lane = int(threadIdx.x) & 31;
+    const int warp = int(threadIdx.x) >> 5;
+    if (lane == 0) {
+        smem_v[warp] = best_v;
+        smem_i[warp] = best_i;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        float gv = smem_v[0];
+        uint32_t gi = smem_i[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float wv = smem_v[w];
+            const uint32_t wi = smem_i[w];
+            if (wv > gv || (wv == gv && wi < gi)) {
+                gv = wv;
+                gi = wi;
+            }
+        }
+        const size_t out_off = size_t(row) * size_t(gridDim.x) + size_t(blockIdx.x);
+        part_v[out_off] = gv;
+        part_i[out_off] = gi;
+    }
+}
+
+__global__ void __launch_bounds__(256) muse_argmax2_rows_k(
+    const float * __restrict__ part_v,
+    const uint32_t * __restrict__ part_i,
+    uint32_t * __restrict__ out_amax
+) {
+    __shared__ float smem_v[8];
+    __shared__ uint32_t smem_i[8];
+
+    const int row = int(blockIdx.x);
+    const size_t base = size_t(row) * size_t(kArgmaxBlocks);
+    float best_v = part_v[base + size_t(threadIdx.x)];
+    uint32_t best_i = part_i[base + size_t(threadIdx.x)];
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        const uint32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+
+    const int lane = int(threadIdx.x) & 31;
+    const int warp = int(threadIdx.x) >> 5;
+    if (lane == 0) {
+        smem_v[warp] = best_v;
+        smem_i[warp] = best_i;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        float gv = smem_v[0];
+        uint32_t gi = smem_i[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float wv = smem_v[w];
+            const uint32_t wi = smem_i[w];
+            if (wv > gv || (wv == gv && wi < gi)) {
+                gv = wv;
+                gi = wi;
+            }
+        }
+        out_amax[row] = (gi == 0xffffffffu) ? 0u : gi;
+    }
+}
+
 void logit_scale_softcap_argmax(float * logits, size_t n, float logit_scale, float softcap,
                                 float * part_v, uint32_t * part_i, uint32_t * out_amax, cudaStream_t s) {
     muse_logit_scale_softcap_argmax1_k<<<kArgmaxBlocks, 256, 0, s>>>(
         logits, n, logit_scale, softcap, part_v, part_i);
     muse_argmax2_k<<<1, kArgmaxBlocks, 0, s>>>(part_v, part_i, out_amax);
+}
+
+void logit_scale_softcap_argmax_rows(float * logits, int rows, size_t n, float logit_scale, float softcap,
+                                     float * part_v, uint32_t * part_i, uint32_t * out_amax, cudaStream_t s) {
+    if (rows <= 0) {
+        return;
+    }
+    if (rows == 1) {
+        logit_scale_softcap_argmax(logits, n, logit_scale, softcap, part_v, part_i, out_amax, s);
+        return;
+    }
+    const dim3 grid1(static_cast<unsigned>(kArgmaxBlocks), static_cast<unsigned>(rows), 1u);
+    muse_logit_scale_softcap_argmax1_rows_k<<<grid1, 256, 0, s>>>(
+        logits, n, logit_scale, softcap, part_v, part_i);
+    muse_argmax2_rows_k<<<unsigned(rows), kArgmaxBlocks, 0, s>>>(part_v, part_i, out_amax);
 }
 
 void bf16_to_f16(const bf16 * x, __half * y, size_t n, cudaStream_t s) {

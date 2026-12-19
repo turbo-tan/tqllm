@@ -421,7 +421,7 @@ public:
     int embd() const override { return proj; }
     int align() const override { return patch * merge; }
     const char * pad_token() const override { return "[IMG]"; }
-    const char * end_token() const override { return img_end_f32.empty() ? "[IMG_END]" : nullptr; }
+    const char * image_end_token() const override { return img_end_f32.empty() ? "[IMG_END]" : nullptr; }
     int min_tokens() const override { return min_tok; }
     int max_tokens() const override { return max_tok; }
 

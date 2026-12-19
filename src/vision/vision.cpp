@@ -485,6 +485,7 @@ private:
 
 std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string & mmproj, cudaStream_t stream) {
     if (has_nemochonk_embedded_vision(mmproj)) return make_nemochonk_vision_hf(mmproj, stream);
+    if (has_muse_embedded_vision(mmproj)) return make_muse_vision_hf(mmproj, stream);
     const GgufFile f = fitq::is_fitq_source(mmproj) ? fitq_open_vision(mmproj) : gguf_open(mmproj);
     const auto it = f.kv.find("clip.projector_type");
     if (it == f.kv.end()) throw std::runtime_error("mmproj: missing clip.projector_type");
@@ -496,8 +497,9 @@ std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string & mmproj, c
             throw std::runtime_error("mmproj: pixtral checkpoint missing mm.patch_merger.weight (only PatchMerger pixtral/NemoChonk mmproj is supported)");
         return make_nemochonk_vision_gguf(f, stream);
     }
+    if (it->second.str == "muse_glimmer") return make_muse_vision_gguf(f, stream);
     throw std::runtime_error("mmproj: unsupported projector_type '" + it->second.str +
-                             "' (supported: qwen3vl_merger, deepseek41v, nemochonk_pixtral, pixtral with mm.patch_merger.weight)");
+                             "' (supported: qwen3vl_merger, deepseek41v, nemochonk_pixtral, pixtral with mm.patch_merger.weight, muse_glimmer)");
 }
 
 }  // namespace tqllm

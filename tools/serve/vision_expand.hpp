@@ -38,8 +38,9 @@ struct Vision {
     size_t cache_bytes = 0;
     uint64_t cache_tick = 0;
     std::mutex mu;
-    uint32_t pad_id = 0;     // <|image_pad|> / [IMG]
-    uint32_t end_id = ~0u;   // optional trailing text sentinel (e.g. [IMG_END] for llama.cpp Pixtral mmproj)
+    uint32_t pad_id = 0;       // <|image_pad|> / <|patch|> / [IMG]
+    uint32_t start_id = ~0u;   // optional <|image_start|>
+    uint32_t end_id = ~0u;     // optional <|image_end|> / [IMG_END]
 };
 inline Vision *& vision() {
     static Vision * v = nullptr;
@@ -233,9 +234,14 @@ inline std::string expand_image_urls(const std::vector<std::string> & urls, std:
     for (size_t i = 0; i < prompt.size(); ++i) {
         if (k < pads.size() && i == pads[k]) {
             const auto & e = enc[k++];
+            const bool has_start = (v->start_id != ~0u);
+            const bool has_end = (v->end_id != ~0u);
+            const bool already_has_start = has_start && i > 0 && prompt[i - 1] == v->start_id;
+            const bool already_has_end = has_end && i + 1 < prompt.size() && prompt[i + 1] == v->end_id;
+            if (has_start && !already_has_start) out.push_back(v->start_id);
             images.spans.push_back({uint32_t(out.size()), e.nx, e.ny, e.d, e.key});
             out.insert(out.end(), size_t(e.nx) * size_t(e.ny), v->pad_id);
-            if (v->end_id != ~0u) out.push_back(v->end_id);
+            if (has_end && !already_has_end) out.push_back(v->end_id);
         } else {
             out.push_back(prompt[i]);
         }

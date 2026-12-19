@@ -88,7 +88,7 @@ private:
     };
     void mm(const Mat & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n);  // y [n][rows] = W x, x [n][cols]
     void mm(const Rows & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n);
-    void run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head);
+    void run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head, int max_head_rows = 0);
     void * dev(size_t bytes);  // owned device allocation
     void free_dev(void * p, size_t bytes);
     template <class T> void realloc_dev(T *& ptr, size_t & cap_elems, size_t need_elems);

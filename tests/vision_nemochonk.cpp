@@ -280,7 +280,7 @@ void write_gguf_mmproj(const fs::path & path, const SynthWeights & sw,
     add_bf16(pixtral_compat ? "mm.1.weight" : "mm.w_in.weight", {kD, kProj}, sw.adapter_in);
     if (pixtral_compat) {
         add_bf16("mm.2.weight", {kProj, kProj, 1}, sw.adapter_out);  // exercises trailing singleton dim
-        add_bf16("v.token_embd.img_break", {kProj}, sw.img_break);   // no img_end -> end_token() == "[IMG_END]"
+        add_bf16("v.token_embd.img_break", {kProj}, sw.img_break);   // no img_end -> image_end_token() == "[IMG_END]"
     } else {
         add_bf16("mm.w_out.weight", {kProj, kProj}, sw.adapter_out);
         add_bf16("v.token_embd.img_break", {kProj}, sw.img_break);
@@ -535,9 +535,9 @@ int main() {
         check(enc->align() == kPatch * kMerge, "encoder align == patch * merge");
         check(std::string(enc->pad_token()) == "[IMG]", "pad_token is [IMG]");
         if (external_end) {
-            check(enc->end_token() && std::string(enc->end_token()) == "[IMG_END]", "pixtral compat end_token is [IMG_END]");
+            check(enc->image_end_token() && std::string(enc->image_end_token()) == "[IMG_END]", "pixtral compat image_end_token is [IMG_END]");
         } else {
-            check(enc->end_token() == nullptr, "embedded-sentinel encoder has null end_token");
+            check(enc->image_end_token() == nullptr, "embedded-sentinel encoder has null image_end_token");
         }
 
         const VisionImage im = enc->preprocess(rgb.data(), W, H);

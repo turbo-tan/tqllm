@@ -782,10 +782,19 @@ void register_builtin_engines() {
                          return make_nanbeige_engine(m, t, c);
                      },
                      false});  // exact: the gate against the CPU reference is pending
-    register_engine({"muse", [](const std::filesystem::path & p) { return p.extension() == ".gguf" && is_muse_gguf(p.string()); },
-                     [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions &) {
+    register_engine({"muse", [](const std::filesystem::path & p) {
+                         return (p.extension() == ".gguf" && is_muse_gguf(p.string())) ||
+                                hf_folder_arch(p.string()) == "muse-glimmer";
+                     },
+                     [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
                          one_slot(slots, "Muse");
-                         return make_muse_engine(m, t, c);
+                         if (o.split_experts || (o.tp_world > 1 && !o.split_layers))
+                             throw std::invalid_argument("Muse uses --split layer for multiple GPUs");
+                         if (o.tp_explicit && o.split_layers)
+                             throw std::invalid_argument("Muse --split layer runs in-process across local GPUs (omit --tp-rank/--tp-world)");
+                         const std::string kv_fmt =
+                             (!o.kv.empty() || !o.cache_k.empty() || !o.cache_v.empty()) ? o.kv_format() : std::string{};
+                         return make_muse_engine(m, t, c, o.draft_model, kv_fmt, o.split_layers, o.split_at);
                      },
                      false});  // exact: GPU golden parity against CPU reference / llama.cpp pending
     register_engine({"minimax", [](const std::filesystem::path & p) { return gguf_like(p) && is_minimax_gguf(p.string()); },

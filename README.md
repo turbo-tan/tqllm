@@ -18,13 +18,10 @@ Qwen4-35B-A3B (Unsloth UD-IQ4_XS) on one RTX 3090, exact mode, MTP drafting: sho
 code and **300 tok/s** on prose, and a **261K-token** prompt gets its first token in **48 s**
 ([method, every length, and Strata beside it](docs/BENCHMARKS.md)).
 
-**New in [3.4.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.4.0)** ([all changes](CHANGELOG.md)): NemoChonk Nano
-95B-A7B with MTP and Pixtral vision (engine by @fdematos) runs on one RTX 3090 at 77 tok/s; DeepSeek-V4.1-Flash is 12 %
-faster than 3.3 on two RTX 3090s with the new 4.4 GB DSpark drafter and no longer hangs on long two-GPU prompts;
-Flash-Next is back to full speed on 16 GB cards (reported by @Biblejustin); image cache keys use SHA-256.
+**New in [3.5.0](https://github.com/turbo-tan/tqllm/releases/tag/v3.5.0)** ([all changes](CHANGELOG.md)): **Muse-Glimmer-1.5-30B** text, **DFlash2** speculative decoding (`-md`, **274 tok/s** code and **203 tok/s** reasoning on one RTX 3090 with byte-identical greedy output; **90.91 %** GPQA Diamond `180/198`; **289 tok/s** on two RTX 3090s), and 50-layer multimodal vision (`--mmproj`) across CUDA (1-GPU & multi-GPU `--split layer` / auto-split, Tensor-Core FlashAttention-2 + INT8 prefill at **2,536 tok/s**, independent `-ctk`/`-ctv` `q8_0`/`q4_0` global NoPE KV up to **1M context** on one 24 GB RTX 3090, Tesla V100 `sm_70` up to 288K context) and Apple Silicon Metal/MLX (M5 NAX `Q4-g64` + `DFlash2`, [guide](docs/models/muse-glimmer-15.md)).
 
 <p align="center">
-  <img src="https://tqllm.com/assets/tqllm-3.4.0.png" alt="tqLLM 3.4.0" width="860">
+  <img src="https://tqllm.com/assets/tqllm-3.5.0.png" alt="tqLLM 3.5.0" width="860">
 </p>
 
 ## Install and run
@@ -78,6 +75,7 @@ Also: [Docker, source build and your own GGUF](docs/guides/quickstart.md) | [Win
 | Qwen4-35B-A3B FITQ | NVIDIA 24 GB and up, two GPUs with `--split layer` | a `.fitq` file or FITQ folder; [guide](docs/models/qwen4exp-fitq.md) |
 | Gemma 4 E4B / E2B | NVIDIA (RTX 3090 tested) | a GGUF of `gemma-4-E4B-it` or `gemma-4-E2B-it` (Q8_0 tested) |
 | Nemotron-H (Nemotron-3-Nano-30B-A3B) | GB10, NVIDIA 24 GB | a GGUF of the model (Q4_K_M tested) |
+| Muse Glimmer 1.5 30B | 1x / 2x RTX 3090, GB10, Tesla V100 16 GB (source build), Apple Silicon (48 GB tested) | [TQ_XS..TQ_L GGUFs](https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQ) + DFlash2 (`-md`) + `--mmproj`, HF BF16, or MLX `Q4-g64`; [guide](docs/models/muse-glimmer-15.md) |
 | Muse Glimmer 30B | RTX 3090 | [Unsloth GGUF](https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF) (UD-Q4_K_XL), TQ3_4S |
 | Nanbeige4.3-3B | RTX 3090, Tesla V100 (source build) | [guide](docs/models/nanbeige.md) |
 

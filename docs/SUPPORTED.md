@@ -6,6 +6,7 @@ Checked on the release build: the model loads and answers fixed questions correc
 
 | Model | Files tqLLM loads | Hardware | Last check |
 |---|---|---|---|
+| Muse Glimmer 1.5 30B (3.5.0) | [YTan2000/Muse-Glimmer-1.5-30B-TQ](https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQ) (`TQ_XS`, `TQ_S`, `TQ_M`, `TQ_L`, `Q8_0`), DFlash2 drafters (`Q8_0`/`Q4_0`, `-md`), `mmproj-BF16.gguf` (`--mmproj`), HF BF16 folder, MLX `Q4-g64` ([guide](models/muse-glimmer-15.md)) | 1x / 2x RTX 3090 (`sm_86`); DGX Spark / GB10 (`sm_121`); Tesla V100 16 GB (`sm_70`); Apple Silicon (48 GB M5 Pro) | BF16 parity (mean KLD `0.000355`, top1 `1.000`), vision parity (`cos_sim 0.999542`), GPQA Diamond `180/198 = 90.91%`, GSM8K-200 `196/200 = 98.0%`, 1-GPU vs 2-GPU bit-exact parity, V100 `360/360` & Mac `49/49` ctest |
 | Qwen4-35B-A3B | Unsloth UD-IQ4_XS; TQ_XS; MLX MXFP4 on a Mac | RTX 3090 (UD-IQ4_XS); Tesla V100 16 GB (TQ_XS); Apple Silicon (MXFP4) | gate rows for 3090 and V100; M5 Pro, MXFP4: 5/5 known answers (2.1.0). RTX 5060 Ti and GB10: speeds in [Benchmarks](BENCHMARKS.md), no gate row listed |
 | Qwen3.8-27B and fine-tunes (e.g. Qwopus3.8) | TQ3_4S, TQ_L / TQ4, K-quant and IQ GGUFs; EXL3 folders; DFlash2 and MTP drafters | NVIDIA, 16 GB and up; DGX Spark / GB10 | unit tests; model check from 1.6.0 |
 | Qwen3.8-27B on a Mac | mlx-community 4-bit, TQ_L, QSA files ([Mac guide](guides/mac.md)) | Apple Silicon (48 GB tested) | unit tests; model check from 1.6.0 |

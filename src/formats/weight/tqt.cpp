@@ -7,6 +7,17 @@
 #include <stdexcept>
 #include <string>
 
+namespace tqllm_cuda {
+void tqt3_matvec_bf16(const uint8_t * w, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols,
+                        int ldy, cudaStream_t s);
+void tqt3_matvec(const uint8_t * w, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols, cudaStream_t s);
+void tqt3_dequant_h(const uint8_t * w, const __half * sc, __half * out, int rows, int k, cudaStream_t s);
+void tqt3_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k, int n, int ldy,
+                   cudaStream_t s);
+void tqt3_dequant_i8(const uint8_t * w, const __half * sc, int8_t * out, float * scale, int rows, int k, cudaStream_t s,
+                       const float * cm = nullptr);
+}  // namespace tqllm_cuda
+
 namespace tqllm::formats {
 namespace {
 // TQT (docs/reference/formats.md; files: GGUF type 306 + tqllm.tqt.code = "tqt-c2-v1"): TQ4's rotated basis, per 128
@@ -176,10 +187,61 @@ struct Tqt final : WeightFormat {
         return true;
     }
 };
+
+// Dense TQT3 (GGUF 308 + tqllm.tqt3.code = "tqt3-c1-v1"): TQ4's rotated basis for dense models; routed experts
+// use expert_format() -> Tqt3Experts (Basis::Plain) so MoE engines stay unchanged.
+struct Tqt3 final : WeightFormat {
+    const char * name() const override { return "TQT3"; }
+    Basis basis() const override { return Basis::Tq4Rot128; }
+    int max_matvec_cols() const override { return 16; }
+    Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
+        return load_tqt_kb<6>(raw, rows, cols, GGML_TQT3, up, this);
+    }
+    const WeightFormat * expert_format() const override { static const Tqt3Experts e; return &e; }
+    static const uint8_t * w(const Mat & m) { return static_cast<const uint8_t *>(m.p); }
+    static const __half * s(const Mat & m) { return static_cast<const __half *>(m.aux); }
+    bool has_matvec_ld() const override { return true; }
+    bool matvec_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t st) const override {
+        tqllm_cuda::tqt3_matvec_bf16(w(m), s(m), x, y, m.rows, m.cols, n, ldy, st);
+        return true;
+    }
+    void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t st) const override {
+        tqllm_cuda::tqt3_matvec_bf16(w(m), s(m), x, y, m.rows, m.cols, n, m.rows, st);
+    }
+    void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t st) const override {
+        tqllm_cuda::tqt3_matvec(w(m), s(m), x, y, m.rows, m.cols, n, st);
+    }
+    size_t row_bytes(int cols) const override { return size_t(cols / 128) * 48u; }
+    size_t aux_row_bytes(int cols) const override { return size_t(cols / 128) * 2u; }
+    void dequant_h(const Mat & m, __half * out, cudaStream_t st) const override {
+        tqllm_cuda::tqt3_dequant_h(w(m), s(m), out, m.rows, m.cols, st);
+    }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t st) const override {
+        tqllm_cuda::tqt3_dequant_h(w(m) + size_t(row0) * row_bytes(m.cols),
+                                   s(m) + size_t(row0) * size_t(m.cols / 128),
+                                   out, nrows, m.cols, st);
+        return true;
+    }
+    bool has_gemm() const override { return tqllm::has_mma_m16n8(); }
+    bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t st) const override {
+        tqllm_cuda::tqt3_gemm_h(w(m), s(m), x, y, m.rows, m.cols, n, m.rows, st);
+        return true;
+    }
+    bool has_dequant_i8() const override { return true; }
+    bool dequant_i8(const Mat & m, int8_t * w8, float * row_scale, cudaStream_t st) const override {
+        tqllm_cuda::tqt3_dequant_i8(w(m), s(m), w8, row_scale, m.rows, m.cols, st);
+        return true;
+    }
+    bool has_dequant_i8_cm() const override { return true; }
+    bool dequant_i8_cm(const Mat & m, const float * cm, int8_t * w8, float * row_scale, cudaStream_t st) const override {
+        tqllm_cuda::tqt3_dequant_i8(w(m), s(m), w8, row_scale, m.rows, m.cols, st, cm);
+        return true;
+    }
+};
 }  // namespace
 void register_tqt() {
     register_weight_format(GGML_TQT, std::make_unique<Tqt>());
-    register_weight_format(GGML_TQT3, std::make_unique<Tqt3Experts>());
+    register_weight_format(GGML_TQT3, std::make_unique<Tqt3>());
     register_weight_format(GGML_TQT2, std::make_unique<Tqt2Experts>());
 }
 }  // namespace tqllm::formats

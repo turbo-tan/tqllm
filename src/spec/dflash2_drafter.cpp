@@ -90,7 +90,7 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
     theta_ = float(f.num(A + "rope.freq_base"));
     mask_id_ = uint32_t(f.num("tokenizer.ggml.mask_token_id"));
     if (f.has(A + "tap_mode") && f.str(A + "tap_mode") == "next_attn_mix") next_attn_mix_ = true;
-    if (hd_ != 128 || int(f.num(A + "selector_top_k")) != 16 || int(f.num(A + "conv_kernel_size")) != 2 || block_ > 8 || window_ <= 0)
+    if (hd_ != 128 || int(f.num(A + "selector_top_k")) != 16 || int(f.num(A + "conv_kernel_size")) != 2 || block_ > 16 || window_ <= 0)
         throw std::runtime_error("DFlash2 drafter: unsupported shape");
     for (double v : f.kv.at(A + "target_layers").arr) layers_.push_back(int(v) - 1);  // one-based in the GGUF
     const int H = hidden_, nf = int(layers_.size()), qd = heads_ * hd_, kd = kvheads_ * hd_, nl = int(f.num(A + "block_count"));
@@ -603,8 +603,10 @@ std::vector<std::vector<uint32_t>> Dflash2Drafter::draft_multi(
     return res;
 }
 
-void Dflash2Drafter::run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head) {
+void Dflash2Drafter::run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head, int max_head_rows) {
     const int H = hidden_, B = block_, qd = heads_ * hd_, kd = kvheads_ * hd_;
+    const int n_head = (max_head_rows > 0 && max_head_rows < B - 1) ? max_head_rows : (B - 1);
+    const int B_lat = n_head + 1;
     std::vector<uint32_t> blk(size_t(B), mask_id_); blk[0] = anchor;
     ck(cudaMemcpyAsync(anchor_dev_, &anchor, sizeof(uint32_t), cudaMemcpyHostToDevice, s_));
     const int p = int(pos);
@@ -641,20 +643,20 @@ void Dflash2Drafter::run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & 
         }
         tqllm_cuda::dflash_rms(x_, H, 0, out_norm_, te_, H, 0, H, 1, B, eps_, s_);
         if (head_topk_) {
-            head_topk_(te_ + H, B - 1, vals_ + 16, idx_ + 16, topk_scratch_, s_);
+            head_topk_(te_ + H, n_head, vals_ + 16, idx_ + 16, topk_scratch_, s_);
         } else {
-            head(te_ + H, B - 1, logits_, s_);
-            tqllm_cuda::topk16_big(logits_, hv, B - 1, vals_ + 16, idx_ + 16, topk_scratch_, s_);
+            head(te_ + H, n_head, logits_, s_);
+            tqllm_cuda::topk16_big(logits_, hv, n_head, vals_ + 16, idx_ + 16, topk_scratch_, s_);
         }
-        if (shortlist_map_) tqllm_cuda::map_ids(idx_ + 16, shortlist_map_, (B - 1) * 16, s_);
-        mm(sel_hidden_, te_, gate_, B);
-        tqllm_cuda::dflash_lattice(idx_, vals_, gate_, rank_, tqllm_cuda::SelTable{sel_next_}, tqllm_cuda::SelTable{sel_prev_}, 0, B, rank_, score_, s_, anchor_dev_);
+        if (shortlist_map_) tqllm_cuda::map_ids(idx_ + 16, shortlist_map_, n_head * 16, s_);
+        mm(sel_hidden_, te_, gate_, B_lat);
+        tqllm_cuda::dflash_lattice(idx_, vals_, gate_, rank_, tqllm_cuda::SelTable{sel_next_}, tqllm_cuda::SelTable{sel_prev_}, 0, B_lat, rank_, score_, s_, anchor_dev_);
     };
     if (!warmed_) {
         warmed_ = true;
         run_body();
     } else {
-        const std::tuple<const void *, int, int> gkey{L_[0].kc, bucket, 0};
+        const std::tuple<const void *, int, int> gkey{L_[0].kc, bucket, n_head};
         auto it = graphs_.find(gkey);
         if (it == graphs_.end()) {
             cudaGraph_t cg = nullptr;
@@ -674,7 +676,7 @@ std::vector<uint32_t> Dflash2Drafter::draft(uint32_t anchor, uint32_t pos, int w
     const int B = block_;
     want = std::min(want, B - 1);
     if (want <= 0) return {};
-    run_lattice(anchor, pos, embed, head);
+    run_lattice(anchor, pos, embed, head, want);
     if (noise_on_)
         tqllm_cuda::dflash_chain_coupled(idx_, score_, want, tok_, noise_seed_, noise_base_, noise_inv_temp_, noise_log_cut_, s_);
     else

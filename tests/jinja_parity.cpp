@@ -56,6 +56,26 @@ int main(int argc, char ** argv) {
             std::fprintf(stderr, "kwargs unpack + chained cmp: got %s\n", got.c_str());
             return 1;
         }
+        // Bare-arg tests (is not sameas false, is eq 3) + sameas semantics + unique filter
+        {
+            tqserve::JinjaTemplate tm(
+                R"({%- set flags = namespace(t=false) -%}
+{%- set d = messages[0].flag -%}
+{%- set flags.t = flags.t or d is not sameas false -%}
+{{ flags.t }}|{{ undefined_var is not sameas false }}|{{ false is sameas false }}|{{ 0 is sameas false }}|{{ 3 is eq 3 }}|{{ "x" is not eq "y" }}|{{ (["B", "a", "b", "A", "a"] | unique(case_sensitive=true) | sort(case_sensitive=true)) | join(",") }}|{{ (["B", "a", "b", "A"] | unique) | join(",") }})");
+            const auto msgs_f = tqllm::parse_json(R"([{"flag":false}])");
+            const auto msgs_u = tqllm::parse_json(R"([{}])");
+            const std::string gf = tm.render(msgs_f, nullptr, false, nullptr);
+            if (gf != "False|True|True|False|True|True|A,B,a,b|B,a") {
+                std::fprintf(stderr, "bare test + sameas + unique (flag=false): got %s\n", gf.c_str());
+                return 1;
+            }
+            const std::string gu = tm.render(msgs_u, nullptr, false, nullptr);
+            if (gu != "True|True|True|False|True|True|A,B,a,b|B,a") {
+                std::fprintf(stderr, "bare test + sameas + unique (flag=undef): got %s\n", gu.c_str());
+                return 1;
+            }
+        }
         // Single evaluation of middle operand in chained comparison:
         {
             tqserve::JinjaTemplate tm(R"({% set c = namespace(n=0) -%}
