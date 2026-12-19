@@ -253,6 +253,7 @@ MuseHparams muse_parse_hparams(const GgufFile & gguf) {
     if (hp.swa_layer_count() > 0 && !(hp.rope_freq_base_swa > 1.0f)) {
         throw std::runtime_error("muse: rope.freq_base_swa must be > 1 for SWA layers");
     }
+    hp.interleaved_rope = opt_u32(gguf, prefix + "rope.interleaved", 1u) != 0u;
 
     if (hp.arch_kind == MuseArchKind::Glimmer) {
         hp.n_ff = req_u32(gguf, prefix + "feed_forward_length");
@@ -294,7 +295,7 @@ std::vector<MuseTensorSpec> muse_expected_tensors(const MuseHparams & hp, bool f
     const uint64_t KD = hp.kv_dim();
 
     std::vector<MuseTensorSpec> specs;
-    const size_t per_layer = (hp.arch_kind == MuseArchKind::Glimmer ? 14u : 22u) - (fused_qkv ? 2u : 0u);
+    const size_t per_layer = (hp.arch_kind == MuseArchKind::Glimmer ? 14u : 23u) - (fused_qkv ? 2u : 0u);
     specs.reserve(3u + size_t(hp.n_layer) * per_layer);
 
     specs.push_back({"token_embd.weight", {H, V}});

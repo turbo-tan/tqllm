@@ -439,8 +439,27 @@ private:
             bool negate = false;
             if (is_identifier("not")) { ++current; negate = true; }
             auto test_id = parse_primary_expression();
-            // FIXME: tests can also be expressed like this: if x is eq 3
-            if (is(token::open_paren)) test_id = parse_call_expression(std::move(test_id));
+            if (is(token::open_paren)) {
+                test_id = parse_call_expression(std::move(test_id));
+            } else {
+                // Support bare test argument without parentheses, e.g. `x is eq 3`, `d is not sameas false`.
+                const auto & nt = peek();
+                const bool is_kw_stop = nt.t == token::identifier &&
+                    (nt.value == "and" || nt.value == "or" || nt.value == "not" ||
+                     nt.value == "if" || nt.value == "else" || nt.value == "is" ||
+                     nt.value == "in");
+                const bool starts_primary = !is_kw_stop && (
+                    nt.t == token::identifier ||
+                    nt.t == token::numeric_literal ||
+                    nt.t == token::string_literal ||
+                    nt.t == token::open_square_bracket ||
+                    nt.t == token::open_curly_bracket);
+                if (starts_primary) {
+                    statements args;
+                    args.push_back(parse_call_member_expression());
+                    test_id = mk_stmt<call_expression>(start_pos, std::move(test_id), std::move(args));
+                }
+            }
             operand = mk_stmt<test_expression>(start_pos, std::move(operand), negate, std::move(test_id));
         }
         return operand;

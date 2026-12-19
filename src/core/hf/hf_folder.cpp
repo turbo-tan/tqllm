@@ -674,12 +674,36 @@ GgufTensor HfFolder::plain(const std::string & n) const {
     return range(s, type_of(s), std::move(ne));
 }
 
+bool post_processor_adds_bos(const Json * pp, const std::string & bos_str) {
+    if (!pp || pp->kind != Json::Object || bos_str.empty()) return false;
+    const Json * tp = pp->get("type");
+    if (!tp || tp->kind != Json::String) return false;
+    if (tp->str == "Sequence") {
+        const Json * procs = pp->get("processors");
+        if (!procs || procs->kind != Json::Array) return false;
+        for (const Json & p : procs->arr) {
+            if (post_processor_adds_bos(&p, bos_str)) return true;
+        }
+        return false;
+    }
+    if (tp->str == "TemplateProcessing") {
+        const Json * single = pp->get("single");
+        if (!single || single->kind != Json::Array || single->arr.empty()) return false;
+        const Json * st = single->arr[0].get("SpecialToken");
+        if (!st || st->kind != Json::Object) return false;
+        const Json * id = st->get("id");
+        return id && id->kind == Json::String && id->str == bos_str;
+    }
+    return false;
+}
+
 void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, const fitq::File * fitq) const {
     auto read = [&](const char * name) { return hf_read_sidecar(dir_, fitq, name); };
     std::vector<std::string> tokens(vocab);
     std::vector<double> types(vocab, 5);  // unused
     std::vector<std::string> merges;
     bool tiktoken_ranks = false;
+    bool pp_adds_bos = false;
     Json c;
     const bool listed_tt = fitq && fitq->source_files().contains("tiktoken.model") &&
                            !fitq->source_files().contains("tokenizer.json");
@@ -700,6 +724,13 @@ void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, 
             if (m.kind == Json::String) merges.push_back(m.str);
             else if (m.kind == Json::Array && m.arr.size() == 2) merges.push_back(m.arr[0].str + " " + m.arr[1].str);
         }
+        std::string bos_str;
+        if (const Json * bv = c.get("bos_token")) {
+            if (bv->kind == Json::String) bos_str = bv->str;
+            else if (bv->kind == Json::Object && bv->get("content") && bv->get("content")->kind == Json::String)
+                bos_str = bv->get("content")->str;
+        }
+        pp_adds_bos = post_processor_adds_bos(t.get("post_processor"), bos_str);
     } else {
         const std::string tt = read("tiktoken.model"), cj = read("tokenizer_config.json");
         c = Parser(cj).parse();
@@ -741,6 +772,17 @@ void HfFolder::tokenizer(GgufFile & f, const std::string & pre, uint64_t vocab, 
     special("eos_token", "tokenizer.ggml.eos_token_id");
     special("bos_token", "tokenizer.ggml.bos_token_id");
     special("pad_token", "tokenizer.ggml.padding_token_id");
+    special("eot_token", "tokenizer.ggml.eot_token_id");
+    special("eom_token", "tokenizer.ggml.eom_token_id");
+    if (const Json * ab = c.get("add_bos_token")) {
+        if (ab->kind == Json::Bool) {
+            f.kv["tokenizer.ggml.add_bos_token"].num = ab->num != 0 ? 1.0 : 0.0;
+        } else if (ab->kind == Json::Null) {
+            f.kv["tokenizer.ggml.add_bos_token"].num = pp_adds_bos ? 1.0 : 0.0;
+        }
+    } else if (pp_adds_bos) {
+        f.kv["tokenizer.ggml.add_bos_token"].num = 1.0;
+    }
     if (hf_has_sidecar(dir_, fitq, "chat_template.jinja"))
         f.kv["tokenizer.chat_template"].str = read("chat_template.jinja");
     else if (const Json * ct = c.get("chat_template"); ct && ct->kind == Json::String)

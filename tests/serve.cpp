@@ -149,6 +149,29 @@ void test_jinja_images() {
         512, "", true, false, "xhigh", &stub);
     check(tool_img.ok && tool_img.images.size() == 1 && tool_img.images[0].find("TTT") != std::string::npos,
           "jinja path collects image_url parts from tool messages");
+    {   // Muse chat_template.jinja accepts image, input_image, image_url; read_content must collect all three.
+        const tqserve::PromptRenderer muse_stub = [](const tqllm::Json & msgs, const tqllm::Json *, const tqllm::Json &) {
+            std::string out;
+            for (const auto & m : msgs.arr)
+                if (const auto * c = m.get("content"); c && c->kind == tqllm::Json::Array)
+                    for (const auto & part : c->arr)
+                        if (const auto * t = part.get("type");
+                            t && (t->str == "image" || t->str == "input_image" || t->str == "image_url"))
+                            out += "<|patch|>";
+            return out + "<|start|>assistant<|message|>";
+        };
+        const auto mreq = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":[)"
+            R"({"type":"image","image":"data:image/png;base64,AAA"},)"
+            R"({"type":"input_image","image_url":"data:image/png;base64,BBB"},)"
+            R"({"type":"image_url","image_url":{"url":"data:image/png;base64,CCC"}}]}]})",
+            512, "", true, false, "xhigh", &muse_stub);
+        check(mreq.ok && mreq.images.size() == 3 &&
+              mreq.images[0].find("AAA") != std::string::npos &&
+              mreq.images[1].find("BBB") != std::string::npos &&
+              mreq.images[2].find("CCC") != std::string::npos,
+              "jinja path collects image, input_image, and image_url in order");
+    }
     {   // reasoning_effort without enable_thinking (Hermes 12-07): a thinking level turns thinking on; off turns it off
         check(tqserve::effort_thinks(false, false, true, "high") && tqserve::effort_thinks(false, false, true, "low") &&
               tqserve::effort_thinks(false, false, true, "xhigh"), "a named level thinks when enable_thinking is not given");
@@ -356,6 +379,40 @@ void test_jinja_reasoning_effort() {
         check(ds.tool_calls.size() == 1 && ds.tool_calls[0].name == "write",
               "verbatim_effort: DSML tool calls still parsed");
         so.verbatim_effort = ve;
+    }
+    {  // effort_no_off: templates that handle off via enable_thinking=false and reject reasoning_effort="off"
+        auto & so = tqserve::serve_options();
+        const bool saved = so.effort_no_off;
+        so.effort_no_off = true;
+        seen.clear();
+        const auto r_none = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"none"})", 512, "", true, true, "xhigh", &stub);
+        check(r_none.ok && !r_none.thinking && seen == "<unset>",
+              "effort_no_off: reasoning_effort=none disables thinking without passing off: " + seen);
+        seen.clear();
+        const auto r_off = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"off"})", 512, "", true, true, "xhigh", &stub);
+        check(r_off.ok && !r_off.thinking && seen == "<unset>",
+              "effort_no_off: reasoning_effort=off disables thinking without passing off: " + seen);
+        seen.clear();
+        const auto r_def = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}]})", 512, "", true, true, "xhigh", &stub);
+        check(r_def.ok && r_def.thinking && seen == "xhigh",
+              "effort_no_off: default thinking request still receives xhigh: " + seen);
+        const bool saved_ve = so.verbatim_effort;
+        so.verbatim_effort = true;
+        seen.clear();
+        const auto r_voff = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"off"})", 512, "", true, true, "low", &stub);
+        check(r_voff.ok && !r_voff.thinking && seen == "<unset>",
+              "effort_no_off + verbatim_effort: reasoning_effort=off does not pass off: " + seen);
+        seen.clear();
+        const auto r_vlow = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"low"})", 512, "", true, true, "low", &stub);
+        check(r_vlow.ok && r_vlow.thinking && seen == "low",
+              "effort_no_off + verbatim_effort: reasoning_effort=low passes low: " + seen);
+        so.verbatim_effort = saved_ve;
+        so.effort_no_off = saved;
     }
     check(effort_kw(R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"xhigh"})") == "xhigh",
           "jinja: request effort beats the server chat_template_kwargs");
@@ -723,6 +780,40 @@ int main(int argc, char ** argv) {
         const auto cj = tqllm::parse_json(tqserve::completion_json("m", dr, true));
         const auto * det = cj.get("usage") ? cj.get("usage")->get("prompt_tokens_details") : nullptr;
         check(det && det->get("cached_tokens") && det->get("cached_tokens")->num == 129116, "completion_json emits prompt_tokens_details.cached_tokens");
+    }
+    {  // muse_channels: think_off appends " to=user<|message|>" when !thinking unless prompt already ends with <|message|>
+        auto & so = tqserve::serve_options();
+        const bool saved_mc = so.muse_channels;
+        const std::string saved_to = so.think_off;
+        so.muse_channels = true;
+        so.think_off = " to=user<|message|>";
+
+        const tqserve::PromptRenderer open_assistant = [](const tqllm::Json &, const tqllm::Json *, const tqllm::Json &) {
+            return std::string("<|start|>user<|message|>hi<|eot|><|start|>assistant");
+        };
+        const auto off1 = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}})",
+            512, "", true, true, "xhigh", &open_assistant);
+        check(off1.ok && off1.prompt_text.ends_with("<|start|>assistant to=user<|message|>"),
+              "muse_channels: think_off opens to=user<|message|> when !thinking");
+
+        const tqserve::PromptRenderer already_open = [](const tqllm::Json &, const tqllm::Json *, const tqllm::Json &) {
+            return std::string("<|start|>user<|message|>hi<|eot|><|start|>assistant to=user<|message|>");
+        };
+        const auto off2 = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}})",
+            512, "", true, true, "xhigh", &already_open);
+        check(off2.ok && off2.prompt_text == "<|start|>user<|message|>hi<|eot|><|start|>assistant to=user<|message|>",
+              "muse_channels: think_off does not double-append <|message|>");
+
+        const auto on1 = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}]})",
+            512, "", true, true, "xhigh", &open_assistant);
+        check(on1.ok && on1.prompt_text.ends_with("<|start|>assistant"),
+              "muse_channels: thinking=true leaves <|start|>assistant open for channel header");
+
+        so.muse_channels = saved_mc;
+        so.think_off = saved_to;
     }
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     test_jinja_images();

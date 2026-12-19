@@ -323,6 +323,111 @@ int main() {
         eog_ok = eog_ok && r.reasoning == "think it over" && r.text == "answer";
     }
     std::printf("STREAM_EOG end of turn + reasoning split: %s\n", eog_ok ? "PASS" : "FAIL");
+    // Muse-Glimmer-1.5 multi-channel streaming vs finish() regression checks:
+    // 1) stop string inside to=user when thinking=false must not leak into streamed output.
+    // 2) multiple to=self segments with leading/trailing whitespace must trim per segment like finish().
+    {
+        std::vector<int> bs;
+        for (int b = 33; b < 127; ++b) bs.push_back(b);
+        for (int b = 161; b < 173; ++b) bs.push_back(b);
+        for (int b = 174; b < 256; ++b) bs.push_back(b);
+        std::vector<uint32_t> code(256);
+        for (int b : bs) code[b] = uint32_t(b);
+        int extra = 0;
+        for (int b = 0; b < 256; ++b) if (std::find(bs.begin(), bs.end(), b) == bs.end()) code[b] = 256 + extra++;
+        std::vector<std::string> mtoks;
+        std::vector<int32_t> mtypes;
+        for (int b = 0; b < 256; ++b) {mtoks.push_back(utf8(code[b])); mtypes.push_back(1);}
+        mtoks.push_back("<|end_of_text|>"); mtypes.push_back(3);  // 256: EOS
+        mtoks.push_back("<|eot|>"); mtypes.push_back(3);          // 257: EOT
+        mtoks.push_back("<|eom|>"); mtypes.push_back(3);          // 258: EOM
+        mtoks.push_back("<|start|>"); mtypes.push_back(3);        // 259
+        mtoks.push_back("<|message|>"); mtypes.push_back(3);      // 260
+        GgufWriter mw;
+        mw.kv_str("general.architecture", "muse-glimmer");
+        mw.kv_str("tokenizer.ggml.model", "gpt2");
+        mw.kv_str("tokenizer.ggml.pre", "llama4");
+        mw.kv_strs("tokenizer.ggml.tokens", mtoks);
+        mw.kv_i32s("tokenizer.ggml.token_type", mtypes);
+        mw.kv_strs("tokenizer.ggml.merges", {});
+        mw.kv_u32("tokenizer.ggml.eos_token_id", 256);
+        mw.kv_u32("tokenizer.ggml.eot_token_id", 257);
+        const auto mpath = dir.string() + "/mock_muse_stream.gguf";
+        mw.write(mpath);
+        tqllm::Tokenizer mtok;
+        mtok.load(mpath);
+
+        auto & so = tqserve::serve_options();
+        const bool saved_mc = so.muse_channels;
+        const std::string saved_to = so.think_open, saved_tc = so.think_close, saved_toff = so.think_off;
+        so.muse_channels = true;
+        so.think_open.clear();
+        so.think_close.clear();
+        so.think_off = " to=user<|message|>";
+
+        auto check_muse_stream = [&](const char * label, bool thinking, const std::vector<std::string> & stops,
+                                     const std::vector<uint32_t> & gen) {
+            tqserve::ChatRequest req;
+            req.chat = true;
+            req.thinking = thinking;
+            req.stop = stops;
+            req.max_tokens = uint32_t(gen.size() + 16);
+            tqserve::DecodeResult fin;
+            tqserve::finish(mtok, req, gen, fin);
+            std::string sse_reasoning, sse_content;
+            tqserve::StreamWriter w(mtok, req, "muse", [&](const std::string & s) {
+                if (s.rfind("data: {", 0) != 0) return true;
+                const auto j = tqllm::parse_json(s.substr(6));
+                const auto * ch = j.get("choices");
+                if (!ch || ch->arr.empty()) return true;
+                if (const auto * d = ch->arr[0].get("delta"); d && d->kind == tqllm::Json::Object) {
+                    if (const auto * rc = d->get("reasoning_content"); rc && rc->kind == tqllm::Json::String) sse_reasoning += rc->str;
+                    if (const auto * ct = d->get("content"); ct && ct->kind == tqllm::Json::String) sse_content += ct->str;
+                }
+                return true;
+            });
+            std::vector<uint32_t> fed;
+            for (uint32_t id : gen) {
+                fed.push_back(id);
+                w.update(fed);
+            }
+            w.close(fin);
+            if (sse_reasoning != fin.reasoning || sse_content != fin.text) {
+                std::printf("MUSE_CHANNEL_REGRESSION [%s]: stream (reasoning='%s', text='%s') != finish (reasoning='%s', text='%s')\n",
+                            label, sse_reasoning.c_str(), sse_content.c_str(), fin.reasoning.c_str(), fin.text.c_str());
+                ++final_failures;
+            }
+        };
+
+        // 1) Stop string in to=user when thinking=false
+        {
+            std::vector<uint32_t> gen = bytes("hello STOP world");
+            gen.push_back(257);
+            check_muse_stream("stop_in_to_user_thinking_off", false, {"STOP"}, gen);
+        }
+        // 2) Multi-segment to=self with whitespace around <|eom|>
+        {
+            std::vector<uint32_t> gen;
+            for (auto b : bytes("to=self")) gen.push_back(b);
+            gen.push_back(260);
+            for (auto b : bytes("alpha   ")) gen.push_back(b);
+            gen.push_back(258); gen.push_back(259);
+            for (auto b : bytes("assistant to=self")) gen.push_back(b);
+            gen.push_back(260);
+            for (auto b : bytes("   beta")) gen.push_back(b);
+            gen.push_back(258); gen.push_back(259);
+            for (auto b : bytes("assistant to=user")) gen.push_back(b);
+            gen.push_back(260);
+            for (auto b : bytes("ok")) gen.push_back(b);
+            gen.push_back(257);
+            check_muse_stream("multi_to_self_whitespace", true, {}, gen);
+        }
+
+        so.muse_channels = saved_mc;
+        so.think_open = saved_to;
+        so.think_close = saved_tc;
+        so.think_off = saved_toff;
+    }
     std::filesystem::remove_all(dir);
     const bool ok = failures == 0 && final_failures == 0 && linear && eog_ok;
     std::puts(ok ? "STREAM_INCREMENTAL_PASS" : "STREAM_INCREMENTAL_FAIL");

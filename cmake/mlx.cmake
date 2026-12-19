@@ -19,6 +19,7 @@ target_sources(tqmlx PRIVATE src/backends/metal/mlx_qwen35.cpp src/backends/meta
                src/models/inkling2/loop/inkling2_mlx.cpp src/models/inkling2/loop/inkling2_mlx_draft.cpp src/backends/metal/floatx_nax.cpp
                src/backends/metal/engine_inkling2_mlx.cpp
                src/backends/metal/mlx_qwen4.cpp src/backends/metal/qwen4_metal_decode.cpp src/backends/metal/qwen4_dflash2.cpp src/backends/metal/engine_qwen4_mlx.cpp
+               src/backends/metal/muse15_mlx.cpp src/backends/metal/muse15_dflash2.cpp src/backends/metal/engine_muse15_mlx.cpp
                src/formats/weight/dequant.cpp src/formats/weight/tqsense.cpp src/backends/metal/draft_head.cpp src/backends/metal/prefill.cpp
                src/backends/metal/nax_affine.cpp src/backends/metal/matrix_unit_check.cpp src/backends/metal/prefill_fused.cpp src/backends/metal/ane_program.mm)
 set_source_files_properties(src/backends/metal/ane_program.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")

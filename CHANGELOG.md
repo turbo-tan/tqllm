@@ -3,6 +3,25 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## 3.5.0 (2026-12-19)
+
+### New
+- **Muse-Glimmer-1.5-30B (`meta-models/Muse-Glimmer-1.5-30B`)**: full native text and multimodal vision-language support across Hugging Face BF16 folders (`--model-dir`) and standalone TQT v2 GGUFs + `--mmproj` (`Muse-Glimmer-1.5-30B-mmproj-BF16.gguf`, with sibling `mmproj*.gguf` auto-detection). Docs: `docs/models/muse-glimmer-15.md`.
+  - **52-layer text engine:** alternating sliding-window attention and NoPE layers, `qk_scale_factor=3.87`, `self_attn.gate_proj`, sandwich norms, and logit softcapping (`mean KLD 0.000355`, `top1 1.000` BF16 parity; Tesla V100 `sm_70` ctest clean).
+  - **50-layer ViT + adapter + projector:** native-resolution `smart_resize`, windowing + axial 2D RoPE, 2x2 pixel shuffle, GELU adapter, linear projector, and weightless `perception_emb_norm` streaming layer-by-layer (`cos_sim 0.999542` vs FP32 reference), with `<|patch|>` -> `<|image_start|>` / `nx*ny` `<|patch|>` / `<|image_end|>` expansion and chunked-prefill image injection.
+  - **Dense `TQT3` weight support:** `Basis::Tq4Rot128` and `PrepOut::F16Tq4Rot128` kernels for dense Muse-Glimmer-1.5 linear projections.
+  - **DFlash2 speculative decoding (`-md`), Tensor-Core FA2 + INT8 prefill, 1M KV & multi-GPU:** supports `Muse-Glimmer-1.5-30B-assistant` (`block_size=16`, `Q8_0`/`Q4_0` GGUF) with split-K verify CUDA Graphs, `sm_80+` BF16 Tensor-Core FlashAttention-2 + INT8 Tensor-Core prefill (`>2,400-2,500 tok/s` prefill and `273.9 tok/s` `TQ_L + DFlash2 Q8_0` decode on one RTX 3090), independent `-ctk`/`-ctv` `q8_0` and `q4_0` global NoPE KV compression (up to `1,048,576` context on one 24 GB RTX 3090), and in-process multi-GPU layer sharding (`--split layer` / auto-split with cross-GPU DFlash2 feature taps).
+  - **Apple Silicon Metal / MLX (`muse15-mlx`):** native M5 NAX `Q4-g64` + `Q8-g64` `lm_head` backend (raw BF16 or pre-quantized MLX affine safetensors) with fused Metal kernels, contiguous scratch-ring SWA KV, and `block_size=16` `DFlash2` speculative decoding; plus scratch-ring KV and `Q8-g64` selector improvements for `Qwen4` `DFlash2` on Mac.
+  - **Verified GGUF release line (`YTan2000/Muse-Glimmer-1.5-30B-TQ`, single RTX 3090 `--context 8192 --np 1 --mmproj`, GB10 held-out 16,112-pos KLD vs BF16, all `196/200 = 98.0%` on GSM8K-200; `TQ_L + DFlash2 Q8_0` scores `180/198 = 90.91%` on GPQA Diamond):**
+    - `TQ_XS` (`11.80 GB`, `3.39` bpw): KLD `0.10554` / `0.01577`, top1 `89.85%`, `46.9 tok/s` warm (`152.1` w/ DFlash2), `2,473.8 tok/s` 5.2K prefill, `14,606 MiB` snapshot VRAM.
+    - `TQ_S` (`11.97 GB`, `3.44` bpw): KLD `0.10399` / `0.01483`, top1 `89.94%`, `46.8 tok/s` warm (`155.9` w/ DFlash2), `2,482.9 tok/s` prefill, `14,726 MiB` snapshot VRAM.
+    - `TQ_M` (`12.52 GB`, `3.60` bpw): KLD `0.07286` / `0.00988`, top1 `92.18%`, `46.4 tok/s` warm (`122.8` w/ DFlash2), `2,469.2 tok/s` prefill, `15,248 MiB` snapshot VRAM.
+    - `TQ_L` (`15.12 GB`, `4.34` bpw): KLD `0.03788` / `0.00353`, top1 `95.20%`, `45.5 tok/s` warm (`273.9 tok/s` text w/ DFlash2), `2,436.9 tok/s` prefill, `17,744 MiB` snapshot VRAM.
+
+### Fixed
+- **Muse multi-channel serving (`to=self` / `to=user`):** `<|eom|>` treated as non-EOG while `<|eot|>` stays EOG; `StreamWriter` and `finish()` split channels cleanly without header leaks, trim per-segment whitespace on `to=self`, clamp `req.stop` sequences when `thinking=false`, and honor `enable_thinking: false` (`think_off = " to=user<|message|>"`).
+- **Jinja & effort compatibility:** added bare test argument parsing (`d is not sameas false`), `sameas` test, and `unique` filter (`case_sensitive`, `attribute`) in `third_party/jinja`; enabled `effort_no_off` detection for verbatim templates that omit `'off'` so `"off"` / `"none"` never reaches `reasoning_effort`.
+
 ## 3.4.0 (2026-12-18)
 
 ### New

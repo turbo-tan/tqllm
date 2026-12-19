@@ -18,9 +18,15 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "qwen35"))
+_CONVERT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(_CONVERT_DIR / "qwen35"))
+sys.path.insert(0, str(_CONVERT_DIR / "inkling2"))
+sys.path.insert(0, str(_CONVERT_DIR))
 import tqt  # noqa: E402
+import tqt3  # noqa: E402, F401
 import tqv12  # noqa: E402
+from muse import MUSE_PRESETS, is_muse_config, quantize_muse  # noqa: E402
+from muse.muse_tqt import assemble_muse_work, dump_muse_work, quant_muse_work  # noqa: E402
 
 DAMP = {"qkv": 0.1, "o": 0.1, "gu": 0.3, "down": 0.3, "head": 0.1}
 
@@ -131,29 +137,144 @@ def write_overlay(path, tensors):
     os.replace(tmp, path)
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", required=True)
-    ap.add_argument("--calib", required=True, help="calibration text")
-    ap.add_argument("--out", default="", help="overlay path (default: <model>/tqt_dense.gguf)")
-    ap.add_argument("--seqs", type=int, default=128)
+    ap.add_argument("--model", default="", help="HF checkpoint dir (not required for --quant-work / --assemble-work)")
+    ap.add_argument("--arch", choices=("auto", "nanbeige", "muse_glimmer"), default="auto",
+                    help="model architecture (auto-detected from config.json by default)")
+    ap.add_argument("--calib", default="", help="calibration text")
+    ap.add_argument("--calib-manifest", default="", help="JSON calibration sequence manifest (Muse)")
+    ap.add_argument("--wiki", default="", help="WikiText-2 train text path for balanced calibration (Muse)")
+    ap.add_argument("--srcdir", default="", help="repository source dir for balanced calibration (Muse)")
+    ap.add_argument("--out", default="", help="output GGUF path (default: <model>/tqt_dense.gguf or muse-glimmer-<preset>.gguf)")
+    ap.add_argument("--multi-out", default="",
+                    help="comma-separated PRESET=PATH list for single-pass multi-preset Muse export")
+    ap.add_argument("--dump-work", default="", help="Muse step 1: run BF16 forward only and dump work_*.pt to DIR")
+    ap.add_argument("--quant-work", default="", help="Muse step 2: quantize dumped work_*.pt in DIR to quant_*.pt")
+    ap.add_argument("--assemble-work", default="", help="Muse step 3: assemble quant_*.pt in DIR into GGUF(s)")
+    ap.add_argument("--quant-head", action="store_true", help="quantize work_head.pt during --quant-work")
+    ap.add_argument("--preset", "--bitrate", dest="preset", choices=tuple(MUSE_PRESETS), default="tqt3-3090",
+                    help="Muse-Glimmer bitrate preset (default: tqt3-3090)")
+    ap.add_argument("--mode", choices=("standalone", "overlay"), default="standalone",
+                    help="Muse-Glimmer export mode: standalone GGUF or overlay GGUF")
+    ap.add_argument("--single-pass", dest="single_pass", action="store_true", default=None,
+                    help="Muse layer-by-layer single pass (default for full standalone export)")
+    ap.add_argument("--no-single-pass", dest="single_pass", action="store_false",
+                    help="use multi-group MuseRef forward path instead of single-pass")
+    ap.add_argument("--seqs", type=int, default=None, help="calibration sequences (default: 128 Nanbeige, 256 Muse)")
     ap.add_argument("--seqlen", type=int, default=1024)
-    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--batch", type=int, default=None, help="calibration batch size (default: 8)")
     ap.add_argument("--group", type=int, default=6, help="layers whose Hessians are held at once")
     ap.add_argument("--layers", default="", help="a-b (default: all)")
-    ap.add_argument("--head", action="store_true", help="also quantise lm_head")
+    ap.add_argument("--head", action="store_true", help="also quantise lm_head (always on for standalone Muse)")
     ap.add_argument("--scales", type=int, default=3)
     ap.add_argument("--device", default="cuda")
-    a = ap.parse_args()
+    ap.add_argument("--weight-device", choices=("auto", "cpu", "cuda"), default="auto",
+                    help="where Muse BF16 weights reside during calibration (auto streams from CPU when VRAM < 64 GiB)")
+    ap.add_argument("--head-fmt", choices=("auto", "tqt", "tqt3"), default="auto",
+                    help="override Muse lm_head format (auto uses preset default: tqt for tqt3-3090/tqt4/tqt3-mix, tqt3 for tqt3)")
+    ap.add_argument("--mmproj-out", default="", help="optional standalone Muse vision mmproj GGUF output path")
+    ap.add_argument("--mmproj-dtype", choices=("bf16", "f16", "f32", "q8_0"), default="bf16",
+                    help="tensor dtype for optional Muse vision mmproj GGUF")
+    a = ap.parse_args(argv)
     import torch  # noqa: PLC0415
-    cfg = json.loads((Path(a.model) / "config.json").read_text())
+
+    work_modes = [m for m in (a.dump_work, a.quant_work, a.assemble_work) if m]
+    if len(work_modes) > 1:
+        ap.error("--dump-work, --quant-work, and --assemble-work are mutually exclusive")
+    if work_modes and a.arch == "nanbeige":
+        ap.error("--dump-work / --quant-work / --assemble-work are only supported for muse_glimmer")
+
+    if a.quant_work:
+        quant_muse_work(
+            work_dir=a.quant_work,
+            layers_spec=a.layers,
+            quant_head=a.quant_head,
+            preset=a.preset,
+            multi_out=a.multi_out,
+            head_fmt=a.head_fmt,
+            scales=a.scales,
+            device=a.device,
+        )
+        return
+    if a.assemble_work:
+        out = "" if a.multi_out else (Path(a.out) if a.out else Path(a.assemble_work) / f"muse-glimmer-{a.preset}.gguf")
+        assemble_muse_work(
+            work_dir=a.assemble_work,
+            out_path=out,
+            preset=a.preset,
+            multi_out=a.multi_out,
+            head_fmt=a.head_fmt,
+            model_dir=a.model,
+        )
+        return
+    if not a.model:
+        ap.error("--model is required")
+
+    cfg = json.loads((Path(a.model) / "config.json").read_text(encoding="utf-8"))
+    arch = ("muse_glimmer" if is_muse_config(cfg) else "nanbeige") if a.arch == "auto" else a.arch
+
+    if arch == "muse_glimmer":
+        seqs = 256 if a.seqs is None else a.seqs
+        batch = 8 if a.batch is None else a.batch
+        if a.dump_work:
+            dump_muse_work(
+                model_dir=a.model,
+                work_dir=a.dump_work,
+                calib_path=a.calib,
+                calib_manifest=a.calib_manifest,
+                wiki_path=a.wiki,
+                srcdir=a.srcdir,
+                seqs=seqs,
+                seqlen=a.seqlen,
+                batch=batch,
+                device=a.device,
+                weight_device=a.weight_device,
+                mmproj_out=a.mmproj_out,
+                mmproj_dtype=a.mmproj_dtype,
+                raw_cfg=cfg,
+            )
+            return
+        out = "" if a.multi_out else (Path(a.out) if a.out else Path(a.model) / f"muse-glimmer-{a.preset}.gguf")
+        include_head = True if a.mode == "standalone" else a.head
+        quantize_muse(
+            model_dir=a.model,
+            out_path=out,
+            preset=a.preset,
+            mode=a.mode,
+            calib_path=a.calib,
+            calib_manifest=a.calib_manifest,
+            wiki_path=a.wiki,
+            srcdir=a.srcdir,
+            seqs=seqs,
+            seqlen=a.seqlen,
+            batch=batch,
+            group=a.group,
+            layers_spec=a.layers,
+            include_head=include_head,
+            scales=a.scales,
+            device=a.device,
+            weight_device=a.weight_device,
+            head_fmt=a.head_fmt,
+            single_pass=a.single_pass,
+            multi_out=a.multi_out,
+            mmproj_out=a.mmproj_out,
+            mmproj_dtype=a.mmproj_dtype,
+            raw_cfg=cfg,
+        )
+        return
+
+    if not a.calib:
+        ap.error("--calib is required for nanbeige")
+    seqs = 128 if a.seqs is None else a.seqs
+    batch = 8 if a.batch is None else a.batch
     L = cfg["num_hidden_layers"]
     lo, hi = (int(x) for x in a.layers.split("-")) if a.layers else (0, L - 1)
     dev = a.device
     torch.backends.cuda.matmul.allow_tf32 = False
     log("loading weights")
     W = load_weights(a.model, dev)
-    ids = torch.from_numpy(calib_tokens(a.model, a.calib, a.seqs, a.seqlen)).to(dev)
+    ids = torch.from_numpy(calib_tokens(a.model, a.calib, seqs, a.seqlen)).to(dev)
     ref = Ref(W, cfg)
     out_t = []
     rolls = {"qkv": ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"), "o": ("self_attn.o_proj",),
@@ -178,9 +299,9 @@ def main():
             H[key].addmm_(X.T, X)
 
         with torch.no_grad():
-            for b in range(0, a.seqs, a.batch):
-                ref.forward(ids[b:b + a.batch], hook)
-        log(f"layers {grp[0]}..{grp[-1]}: Hessians over {a.seqs * a.seqlen} tokens x passes in {time.time() - t0:.0f} s")
+            for b in range(0, seqs, batch):
+                ref.forward(ids[b:b + batch], hook)
+        log(f"layers {grp[0]}..{grp[-1]}: Hessians over {seqs * a.seqlen} tokens x passes in {time.time() - t0:.0f} s")
         for (l, role), Hn in sorted(H.items()):
             t1 = time.time()
             Hr = tqv12.rotate_h((Hn + Hn.T) / 2)

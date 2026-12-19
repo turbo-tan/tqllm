@@ -25,6 +25,9 @@ public:
     virtual int align() const = 0;  // patch * merge: input pixels per output token along each axis
     // Placeholder special token emitted by the model's chat template (single token ID in the tokenizer).
     virtual const char * pad_token() const { return "<|image_pad|>"; }
+    // Optional wrapper tokens inserted around the expanded pad_token() run when not already present.
+    virtual const char * image_start_token() const { return nullptr; }
+    virtual const char * image_end_token() const { return nullptr; }
     virtual int min_tokens() const { return 0; }
     virtual int max_tokens() const { return 0; }
     // token budget per image (llama.cpp image_min_tokens / image_max_tokens; <= 0 keeps the current/model default)
@@ -45,5 +48,8 @@ bool decode_image(const void * data, size_t bytes, std::vector<uint8_t> & rgb, i
 
 // True when `path` is a NemoChonk HF checkpoint directory containing embedded Pixtral vision weights.
 bool has_nemochonk_embedded_vision(const std::string & path);
+
+// True when `path` is a Muse-Glimmer-1.5 HF checkpoint directory containing embedded vision weights.
+bool has_muse_embedded_vision(const std::string & path);
 
 }  // namespace tqllm

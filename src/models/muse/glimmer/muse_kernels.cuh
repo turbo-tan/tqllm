@@ -15,6 +15,7 @@ enum class PrepOut : int {
     Bf16 = 0,
     F16Plain = 1,
     F16Tq3Rot32 = 2,
+    F16Tq4Rot128 = 3,
 };
 
 static constexpr int kAttnDecodeMaxSplits = 64;
@@ -37,7 +38,7 @@ void rms_centered(const bf16 * x, const float * w, bf16 * y, int rows, int n, fl
 void rms_scaleless_and_prenorm(bf16 * x, const float * attn_norm_w, void * prenorm_out,
                                int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s);
 
-// Centered RMSNorm with direct basis conversion (Bf16 / F16Plain / F16Tq3Rot32).
+// Centered RMSNorm with direct basis conversion (Bf16 / F16Plain / F16Tq3Rot32 / F16Tq4Rot128).
 void rms_centered_prep(const bf16 * x, const float * w, void * out,
                        int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s);
 
@@ -65,12 +66,59 @@ void prep_qkv(const bf16 * q_in, size_t q_in_stride,
               float eps, const int * dpos, bool do_rope, float theta, bool interleaved,
               int ring, cudaStream_t s);
 
+// Same as prep_qkv for HD = 128 global layers (ring == 0), writing symmetric Q4-g32 K/V planes:
+// kc_q/vc_q: [pos][n_head_kv][64 bytes], kc_s/vc_s: [pos][n_head_kv][4 half scales].
+void prep_qkv_q4(const bf16 * q_in, size_t q_in_stride,
+                 const bf16 * k_in, size_t k_in_stride,
+                 const bf16 * v_in, size_t v_in_stride,
+                 const float * q_norm_w, const float * k_norm_w,
+                 bf16 * q_out, uint8_t * kc_q, uint8_t * vc_q,
+                 __half * kc_s, __half * vc_s,
+                 int rows, int n_head, int n_head_kv, int head_dim, int rot_dim,
+                 float eps, const int * dpos, bool do_rope, float theta, bool interleaved,
+                 cudaStream_t s);
+
+// Generalized global NoPE KV writer (HD = 128, ring == 0) with independent k_bits and v_bits in {16, 8, 4}:
+// 16: BF16 [pos][n_head_kv][128 bf16], 8: symmetric Q8-g32 [pos][n_head_kv][128 int8] + [4 half],
+// 4: symmetric Q4-g32 [pos][n_head_kv][64 uint8] + [4 half].
+void prep_qkv_quant(const bf16 * q_in, size_t q_in_stride,
+                    const bf16 * k_in, size_t k_in_stride,
+                    const bf16 * v_in, size_t v_in_stride,
+                    const float * q_norm_w, const float * k_norm_w,
+                    bf16 * q_out, void * kc, void * vc,
+                    __half * kc_s, __half * vc_s,
+                    int k_bits, int v_bits,
+                    int rows, int n_head, int n_head_kv, int head_dim,
+                    float eps, const int * dpos, cudaStream_t s);
+
 // Fused causal / SWA GQA attention (HD = 128) + sigmoid output gate + basis preparation for o_proj.
 void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
                            const bf16 * gate, size_t gate_stride,
                            void * out, float * part, const int * dpos,
                            int rows, int seq_hint, int n_head, int n_head_kv,
                            float scale, int window, int ring, PrepOut mode, cudaStream_t s);
+
+// Same as attention_hd128_gated for Q4-g32 K/V planes (global NoPE layers, ring == 0).
+void attention_hd128_gated_q4(const bf16 * q, const uint8_t * kc_q, const uint8_t * vc_q,
+                              const __half * kc_s, const __half * vc_s,
+                              const bf16 * gate, size_t gate_stride,
+                              void * out, float * part, const int * dpos,
+                              int rows, int seq_hint, int n_head, int n_head_kv,
+                              float scale, PrepOut mode, cudaStream_t s);
+
+// Generalized global NoPE GQA attention (HD = 128, ring == 0) with independent k_bits and v_bits in {16, 8, 4}.
+void attention_hd128_gated_quant(const bf16 * q, const void * kc, const void * vc,
+                                 const __half * kc_s, const __half * vc_s,
+                                 int k_bits, int v_bits,
+                                 const bf16 * gate, size_t gate_stride,
+                                 void * out, float * part, const int * dpos,
+                                 int rows, int seq_hint, int n_head, int n_head_kv,
+                                 float scale, PrepOut mode, cudaStream_t s);
+
+// Shared split-K partial merge + sigmoid output gate + basis prep for HD = 128 decode/verify.
+void attention_hd128_merge_gate(const float * part, const bf16 * gate, size_t gate_stride,
+                                void * out, int rows, int n_head, int n_splits,
+                                PrepOut mode, cudaStream_t s);
 
 // Muse attention output gate before o_proj: y[i] = attn_out[i] * sigmoid(gate[i]).
 void attn_sigmoid_gate(const bf16 * attn_out, const bf16 * gate, bf16 * y, size_t n, cudaStream_t s);
@@ -101,6 +149,11 @@ void logit_scale_softcap(float * logits, size_t n, float logit_scale, float soft
 // Fused logit scale + tanh softcap (in-place on logits) + deterministic greedy argmax into *out_amax.
 void logit_scale_softcap_argmax(float * logits, size_t n, float logit_scale, float softcap,
                                 float * part_v, uint32_t * part_i, uint32_t * out_amax, cudaStream_t s);
+
+// Batched fused logit scale + tanh softcap + deterministic greedy argmax across `rows` contiguous rows.
+// part_v and part_i must hold rows * kArgmaxBlocks elements; out_amax must hold rows elements.
+void logit_scale_softcap_argmax_rows(float * logits, int rows, size_t n, float logit_scale, float softcap,
+                                     float * part_v, uint32_t * part_i, uint32_t * out_amax, cudaStream_t s);
 
 // Volta (sm_70) FP16 GEMM interop helpers.
 void bf16_to_f16(const bf16 * x, __half * y, size_t n, cudaStream_t s);

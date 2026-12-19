@@ -69,6 +69,14 @@ flags:
     default: "-"
     doc: "removed"
     replaced_by: "-md / --model-draft FILE"
+  - name: TQLLM_DFLASH_DRAFTS
+    kind: debug
+    default: "-"
+    doc: "Muse DFlash2: override max draft tokens per speculative round (0..block-1)"
+  - name: TQLLM_DFLASH_TAU
+    kind: debug
+    default: "0"
+    doc: "Muse DFlash2: confidence threshold among top-16 candidates to truncate draft chain"
   - name: TQLLM_DRAFT_D
     kind: retired
     default: "-"

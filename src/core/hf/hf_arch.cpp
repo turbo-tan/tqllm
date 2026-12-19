@@ -13,6 +13,7 @@ constexpr HfArch kArches[] = {
     {"Inkling2LoopForConditionalGeneration", "inkling2-loop", hf_map_inkling2_loop},
     {"NanbeigeForCausalLM", "nanbeige", hf_map_nanbeige},
     {"NemoChonkMistral", "nemochonk", hf_map_nemochonk},
+    {"MuseGlimmerForConditionalGeneration", "muse-glimmer", hf_map_muse_glimmer},
 };
 }  // namespace
 

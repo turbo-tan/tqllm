@@ -37,14 +37,64 @@
 namespace tqllm_cuda {
 using namespace tqllm_dev;
 
+namespace {
+template <int KB>
+struct TqtSeg {
+    uint32_t e[KB == 8 ? 5 : 4];
+};
 
+template <int KB>
+__device__ __forceinline__ TqtSeg<KB> tqt_load_seg_idx(const void * w, int64_t seg_idx) {
+    TqtSeg<KB> s;
+    const int64_t nx_idx = (seg_idx & ~int64_t(3)) | ((seg_idx + 1) & 3);
+    if constexpr (KB == 8) {
+        const uint4 * w4 = static_cast<const uint4 *>(w);
+        const uint4 v = __ldg(w4 + seg_idx);
+        s.e[0] = v.x;
+        s.e[1] = v.y;
+        s.e[2] = v.z;
+        s.e[3] = v.w;
+        s.e[4] = __ldg(reinterpret_cast<const uint32_t *>(w4 + nx_idx));
+    } else {
+        static_assert(KB == 6, "TQT dense supports KB=8 or KB=6");
+        const uint32_t * w3 = static_cast<const uint32_t *>(w);
+        const int64_t b0 = seg_idx * 3;
+        s.e[0] = __ldg(w3 + b0);
+        s.e[1] = __ldg(w3 + b0 + 1);
+        s.e[2] = __ldg(w3 + b0 + 2);
+        s.e[3] = __ldg(w3 + nx_idx * 3);
+    }
+    return s;
+}
+
+template <int KB>
+__device__ __forceinline__ uint32_t tqt_seg_pair(const TqtSeg<KB> & s, int p) {
+    if constexpr (KB == 8) {
+        return tqtk::pair(s.e, p);
+    } else {
+        const int o = 6 * p, i = o >> 5, sh = o & 31;
+        return tqtk::pair_win(sh == 0 ? s.e[i] : __funnelshift_r(s.e[i], s.e[i + 1], sh));
+    }
+}
+
+template <int KB>
+__device__ __forceinline__ void tqt_segment_h(const TqtSeg<KB> & seg, __half s, __half (&o)[32]) {
+    const __half2 s2 = __half2half2(s);
+#pragma unroll
+    for (int p = 0; p < 16; ++p) {
+        const uint32_t h = tqllm_dev::hmul2u(tqt_seg_pair<KB>(seg, p), *reinterpret_cast<const uint32_t *>(&s2));
+        o[2 * p] = __ushort_as_half((unsigned short)(h & 0xFFFFu));
+        o[2 * p + 1] = __ushort_as_half((unsigned short)(h >> 16));
+    }
+}
+}  // namespace
 
 // y[n][r] (row stride ldy) = sum_k W[r][k] xh[n][k]; NCOL 8 / 16 column capacity, nc <= NCOL present.
 // Grid: any number of CTAs; each loops over the 16 x MT row tiles blockIdx.x, + gridDim.x, ... (persistent when the grid
 // is smaller than the tile count). L1: the same code as a second instance that prefers L1 over shared memory (prefer_l1,
 // 5-8 columns); the carveout is per function, so 1-column decode keeps the driver default on the plain instance.
-template <int NCOL, int MT, int PF, class OUT, bool L1 = false>
-__global__ void __launch_bounds__(256, (MT == 1 && PF == 0) ? 3 : 2) tqt_matvec_k(const uint4 * __restrict__ w, const __half * __restrict__ sc,
+template <int KB, int NCOL, int MT, int PF, class OUT, bool L1 = false>
+__global__ void __launch_bounds__(256, (MT == 1 && PF == 0) ? 3 : 2) tqt_matvec_k(const void * __restrict__ w, const __half * __restrict__ sc,
                                                          const __half * __restrict__ xh, OUT * __restrict__ y, int rows,
                                                          int k, int nc, int ldy) {
     constexpr int NACC = NCOL > 8 ? 8 : 4;
@@ -56,7 +106,7 @@ __global__ void __launch_bounds__(256, (MT == 1 && PF == 0) ? 3 : 2) tqt_matvec_
     // nx: the first word of the next segment of the block (another lane's load: an L1 hit). A quad shuffle instead
     // costs 5-10 % here: in this library's relocatable-device-code build the shuffle's divergent-warp fallback is a call
     // and the kernel needs 24 more registers.
-    struct Q { uint4 q[MT][2]; float s[MT][2]; uint32_t nx[MT][2]; };
+    struct Q { TqtSeg<KB> q[MT][2]; float s[MT][2]; };
     for (int tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
         const int row0 = tile * 16 * MT;
         int rr[MT][2];
@@ -71,57 +121,13 @@ __global__ void __launch_bounds__(256, (MT == 1 && PF == 0) ? 3 : 2) tqt_matvec_
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
                     const int64_t r = rr[m][h];
-                    q.q[m][h] = __ldg(w + r * nb + b);
-                    q.nx[m][h] = __ldg(reinterpret_cast<const uint32_t *>(w + r * nb + ((b & ~3) | ((b + 1) & 3))));
+                    q.q[m][h] = tqt_load_seg_idx<KB>(w, r * nb + b);
                     q.s[m][h] = __half2float(sc[r * ng + b / 4]);
                 }
         };
-        auto loadx = [&](int b, uint4 * x4, uint4 * x42) {
-#pragma unroll
-            for (int i = 0; i < 4; ++i) x4[i] = x42[i] = make_uint4(0, 0, 0, 0);
-            if (g < nc) {
-                const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(g) * k + int64_t(b) * 32);
-#pragma unroll
-                for (int i = 0; i < 4; ++i) x4[i] = __ldg(&xp[i]);
-            }
-            if constexpr (NCOL > 8) {
-                if (g + 8 < nc) {
-                    const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(g + 8) * k + int64_t(b) * 32);
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) x42[i] = __ldg(&xp[i]);
-                }
-            }
-        };
-        auto step = [&](const Q & cur, const uint4 * x4, const uint4 * x42) {
-            const uint32_t * xw = reinterpret_cast<const uint32_t *>(x4);
-            const uint32_t * xw2 = reinterpret_cast<const uint32_t *>(x42);
-#pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                float tmp[NACC] = {};
-                const uint4 qa = cur.q[m][0], qb = cur.q[m][1];
-                const uint32_t Ea[5] = {qa.x, qa.y, qa.z, qa.w, cur.nx[m][0]};
-                const uint32_t Eb[5] = {qb.x, qb.y, qb.z, qb.w, cur.nx[m][1]};
-#pragma unroll
-                for (int u = 0; u < 8; ++u) {
-                    const uint32_t a01 = tqtk::pair(Ea, 2 * u), a23 = tqtk::pair(Ea, 2 * u + 1);
-                    const uint32_t b01 = tqtk::pair(Eb, 2 * u), b23 = tqtk::pair(Eb, 2 * u + 1);
-                    mma_f16(tmp, a01, b01, a23, b23, xw[2 * u], xw[2 * u + 1]);
-                    if constexpr (NCOL > 8) mma_f16(tmp + 4, a01, b01, a23, b23, xw2[2 * u], xw2[2 * u + 1]);
-                }
-#pragma unroll
-                for (int hh = 0; hh < NACC / 4; ++hh) {
-                    c[m][4 * hh + 0] = fmaf(cur.s[m][0], tmp[4 * hh + 0], c[m][4 * hh + 0]);
-                    c[m][4 * hh + 1] = fmaf(cur.s[m][0], tmp[4 * hh + 1], c[m][4 * hh + 1]);
-                    c[m][4 * hh + 2] = fmaf(cur.s[m][1], tmp[4 * hh + 2], c[m][4 * hh + 2]);
-                    c[m][4 * hh + 3] = fmaf(cur.s[m][1], tmp[4 * hh + 3], c[m][4 * hh + 3]);
-                }
-            }
-        };
         auto step_mt1 = [&](const Q & cur, int b) {
             float tmp[NACC] = {};
-            const uint4 qa = cur.q[0][0], qb = cur.q[0][1];
-            const uint32_t Ea[5] = {qa.x, qa.y, qa.z, qa.w, cur.nx[0][0]};
-            const uint32_t Eb[5] = {qb.x, qb.y, qb.z, qb.w, cur.nx[0][1]};
+            const TqtSeg<KB> & qa = cur.q[0][0], & qb = cur.q[0][1];
             const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(g) * k + int64_t(b) * 32);
             const uint4 * xp2 = reinterpret_cast<const uint4 *>(xh + int64_t(g + 8) * k + int64_t(b) * 32);
 #pragma unroll
@@ -133,15 +139,15 @@ __global__ void __launch_bounds__(256, (MT == 1 && PF == 0) ? 3 : 2) tqt_matvec_
                 }
                 {
                     const int u = 2 * i;
-                    const uint32_t a01 = tqtk::pair(Ea, 2 * u), a23 = tqtk::pair(Ea, 2 * u + 1);
-                    const uint32_t b01 = tqtk::pair(Eb, 2 * u), b23 = tqtk::pair(Eb, 2 * u + 1);
+                    const uint32_t a01 = tqt_seg_pair<KB>(qa, 2 * u), a23 = tqt_seg_pair<KB>(qa, 2 * u + 1);
+                    const uint32_t b01 = tqt_seg_pair<KB>(qb, 2 * u), b23 = tqt_seg_pair<KB>(qb, 2 * u + 1);
                     mma_f16(tmp, a01, b01, a23, b23, x0.x, x0.y);
                     if constexpr (NCOL > 8) mma_f16(tmp + 4, a01, b01, a23, b23, x1.x, x1.y);
                 }
                 {
                     const int u = 2 * i + 1;
-                    const uint32_t a01 = tqtk::pair(Ea, 2 * u), a23 = tqtk::pair(Ea, 2 * u + 1);
-                    const uint32_t b01 = tqtk::pair(Eb, 2 * u), b23 = tqtk::pair(Eb, 2 * u + 1);
+                    const uint32_t a01 = tqt_seg_pair<KB>(qa, 2 * u), a23 = tqt_seg_pair<KB>(qa, 2 * u + 1);
+                    const uint32_t b01 = tqt_seg_pair<KB>(qb, 2 * u), b23 = tqt_seg_pair<KB>(qb, 2 * u + 1);
                     mma_f16(tmp, a01, b01, a23, b23, x0.z, x0.w);
                     if constexpr (NCOL > 8) mma_f16(tmp + 4, a01, b01, a23, b23, x1.z, x1.w);
                 }
@@ -152,6 +158,55 @@ __global__ void __launch_bounds__(256, (MT == 1 && PF == 0) ? 3 : 2) tqt_matvec_
                 c[0][4 * hh + 1] = fmaf(cur.s[0][0], tmp[4 * hh + 1], c[0][4 * hh + 1]);
                 c[0][4 * hh + 2] = fmaf(cur.s[0][1], tmp[4 * hh + 2], c[0][4 * hh + 2]);
                 c[0][4 * hh + 3] = fmaf(cur.s[0][1], tmp[4 * hh + 3], c[0][4 * hh + 3]);
+            }
+        };
+        auto step_mt2 = [&](const Q & cur, int b) {
+            float tmp0[NACC] = {};
+            float tmp1[NACC] = {};
+            const TqtSeg<KB> & qa0 = cur.q[0][0], & qb0 = cur.q[0][1];
+            const TqtSeg<KB> & qa1 = cur.q[1][0], & qb1 = cur.q[1][1];
+            const uint4 * xp = reinterpret_cast<const uint4 *>(xh + int64_t(g) * k + int64_t(b) * 32);
+            const uint4 * xp2 = reinterpret_cast<const uint4 *>(xh + int64_t(g + 8) * k + int64_t(b) * 32);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint4 x0 = g < nc ? __ldg(&xp[i]) : make_uint4(0, 0, 0, 0);
+                uint4 x1 = make_uint4(0, 0, 0, 0);
+                if constexpr (NCOL > 8) {
+                    if (g + 8 < nc) x1 = __ldg(&xp2[i]);
+                }
+                {
+                    const int u = 2 * i;
+                    const uint32_t a01 = tqt_seg_pair<KB>(qa0, 2 * u), a23 = tqt_seg_pair<KB>(qa0, 2 * u + 1);
+                    const uint32_t b01 = tqt_seg_pair<KB>(qb0, 2 * u), b23 = tqt_seg_pair<KB>(qb0, 2 * u + 1);
+                    mma_f16(tmp0, a01, b01, a23, b23, x0.x, x0.y);
+                    if constexpr (NCOL > 8) mma_f16(tmp0 + 4, a01, b01, a23, b23, x1.x, x1.y);
+                    const uint32_t c01 = tqt_seg_pair<KB>(qa1, 2 * u), c23 = tqt_seg_pair<KB>(qa1, 2 * u + 1);
+                    const uint32_t d01 = tqt_seg_pair<KB>(qb1, 2 * u), d23 = tqt_seg_pair<KB>(qb1, 2 * u + 1);
+                    mma_f16(tmp1, c01, d01, c23, d23, x0.x, x0.y);
+                    if constexpr (NCOL > 8) mma_f16(tmp1 + 4, c01, d01, c23, d23, x1.x, x1.y);
+                }
+                {
+                    const int u = 2 * i + 1;
+                    const uint32_t a01 = tqt_seg_pair<KB>(qa0, 2 * u), a23 = tqt_seg_pair<KB>(qa0, 2 * u + 1);
+                    const uint32_t b01 = tqt_seg_pair<KB>(qb0, 2 * u), b23 = tqt_seg_pair<KB>(qb0, 2 * u + 1);
+                    mma_f16(tmp0, a01, b01, a23, b23, x0.z, x0.w);
+                    if constexpr (NCOL > 8) mma_f16(tmp0 + 4, a01, b01, a23, b23, x1.z, x1.w);
+                    const uint32_t c01 = tqt_seg_pair<KB>(qa1, 2 * u), c23 = tqt_seg_pair<KB>(qa1, 2 * u + 1);
+                    const uint32_t d01 = tqt_seg_pair<KB>(qb1, 2 * u), d23 = tqt_seg_pair<KB>(qb1, 2 * u + 1);
+                    mma_f16(tmp1, c01, d01, c23, d23, x0.z, x0.w);
+                    if constexpr (NCOL > 8) mma_f16(tmp1 + 4, c01, d01, c23, d23, x1.z, x1.w);
+                }
+            }
+#pragma unroll
+            for (int hh = 0; hh < NACC / 4; ++hh) {
+                c[0][4 * hh + 0] = fmaf(cur.s[0][0], tmp0[4 * hh + 0], c[0][4 * hh + 0]);
+                c[0][4 * hh + 1] = fmaf(cur.s[0][0], tmp0[4 * hh + 1], c[0][4 * hh + 1]);
+                c[0][4 * hh + 2] = fmaf(cur.s[0][1], tmp0[4 * hh + 2], c[0][4 * hh + 2]);
+                c[0][4 * hh + 3] = fmaf(cur.s[0][1], tmp0[4 * hh + 3], c[0][4 * hh + 3]);
+                c[1][4 * hh + 0] = fmaf(cur.s[1][0], tmp1[4 * hh + 0], c[1][4 * hh + 0]);
+                c[1][4 * hh + 1] = fmaf(cur.s[1][0], tmp1[4 * hh + 1], c[1][4 * hh + 1]);
+                c[1][4 * hh + 2] = fmaf(cur.s[1][1], tmp1[4 * hh + 2], c[1][4 * hh + 2]);
+                c[1][4 * hh + 3] = fmaf(cur.s[1][1], tmp1[4 * hh + 3], c[1][4 * hh + 3]);
             }
         };
         Q nxt;
@@ -165,9 +220,7 @@ __global__ void __launch_bounds__(256, (MT == 1 && PF == 0) ? 3 : 2) tqt_matvec_
             if constexpr (MT == 1) {
                 step_mt1(cur, b);
             } else {
-                uint4 x4[4], x42[4];
-                loadx(b, x4, x42);
-                step(cur, x4, x42);
+                step_mt2(cur, b);
             }
             if constexpr (PF == 0) {
                 if (b0 + 32 < nb) loadq(b + 32, nxt);
@@ -206,20 +259,19 @@ TqtPick tqt_pick(int rows, int k, int nc, int variant) {
         const int v = variant - 1;
         return {(v >> 2) & 1 ? 2 : 1, (v >> 1) & 1, v & 1};
     }
-    // 3090 (cc 8.6): 1-8 columns MT=1; 9-16 columns MT=2 (180.5 / 92.2 / 92.4 / 36.0 vs MT=1 205.8 / 113.6 / 100.9 / 41.9).
-    // Ada / Blackwell (cc 8.9 / 12.0, e.g. 36-SM RTX 5060 Ti): MT=1 with streaming x (80 regs, 3 CTAs/SM) wins every shape
-    // at 9-16 columns (252.8 / 134.3 / 120.1 / 106.1 / 38.9 us vs MT=2 318.9 / 183.3 / 154.7 / 135.1 / 49.4 us).
-    (void)rows, (void)k;
-    return (tqllm::device_caps().cc == 86 && nc > 8) ? TqtPick{2, 0, 0} : TqtPick{1, 0, 0};
+    // 3090 (cc 8.6): 1-8 columns MT=1; 9-16 columns MT=2 for tall matrices (gu/qkvg),
+    // but MT=1 for rows <= 8192 (e.g. down 6656x19968: MT=1 121 us vs MT=2 158 us tail-wave cliff).
+    (void)k;
+    return (tqllm::device_caps().cc == 86 && nc > 8 && rows > 8192) ? TqtPick{2, 0, 0} : TqtPick{1, 0, 0};
 }
 
-template <int NCOL, int MT, int PF, class OUT>
-void tqt_go(const uint4 * w, const __half * sc, const __half * xh, OUT * y, int rows, int k, int nc, int ldy, bool persist,
+template <int KB, int NCOL, int MT, int PF, class OUT>
+void tqt_go(const void * w, const __half * sc, const __half * xh, OUT * y, int rows, int k, int nc, int ldy, bool persist,
               cudaStream_t s) {
-    auto kern = tqt_matvec_k<NCOL, MT, PF, OUT>;
+    auto kern = tqt_matvec_k<KB, NCOL, MT, PF, OUT>;
     // 5-16 columns: keep the activations every 16-row block re-reads in L1 (for MT=1, red is 4-8 KB)
     const bool l1 = nc > 4 && (NCOL <= 8 || MT == 1);
-    if (l1) prefer_l1(reinterpret_cast<const void *>(tqt_matvec_k<NCOL, MT, PF, OUT, true>), 256);
+    if (l1) prefer_l1(reinterpret_cast<const void *>(tqt_matvec_k<KB, NCOL, MT, PF, OUT, true>), 256);
     static const int cap = [&] {
         int per_sm = 0, nsm = 0, dev = 0;
         cudaGetDevice(&dev);
@@ -229,30 +281,36 @@ void tqt_go(const uint4 * w, const __half * sc, const __half * xh, OUT * y, int 
     }();
     const int ntiles = (rows + 16 * MT - 1) / (16 * MT);
     const int grid = persist ? std::min(ntiles, cap) : ntiles;
-    if (l1) tqt_matvec_k<NCOL, MT, PF, OUT, true><<<grid, 256, 0, s>>>(w, sc, xh, y, rows, k, nc, ldy);
+    if (l1) tqt_matvec_k<KB, NCOL, MT, PF, OUT, true><<<grid, 256, 0, s>>>(w, sc, xh, y, rows, k, nc, ldy);
     else kern<<<grid, 256, 0, s>>>(w, sc, xh, y, rows, k, nc, ldy);
 }
 
-template <class OUT>
+template <int KB, class OUT>
 void tqt_launch(const uint8_t * w, const __half * sc, const __half * xh, OUT * y, int rows, int k, int nc, int ldy, int variant,
                   cudaStream_t s) {
     if (k % 128) throw std::invalid_argument("tqt_matvec: k must be a multiple of 128");
     if (nc < 1 || nc > 16) throw std::invalid_argument("tqt_matvec: 1..16 columns");
     if (ldy == 0) ldy = rows;
     if (!tqllm::has_mma_m16n8()) {
-        volta_trellis::tqt_mv<OUT>(w, sc, xh, y, rows, k, nc, ldy, s);
+        if constexpr (KB == 8) {
+            volta_trellis::tqt_mv<OUT>(w, sc, xh, y, rows, k, nc, ldy, s);
+        } else {
+            const dim3 grid(unsigned((rows + 3) / 4), unsigned((nc + 7) / 8), 1u);
+            volta_trellis::ex_simt_mv_k<fntk::Tqt3Code, 0, OUT, false, true, false, false><<<grid, 128, 0, s>>>(
+                reinterpret_cast<const uint32_t *>(w), sc, nullptr, nullptr, xh, y, nullptr,
+                rows, k, ldy, 1, nullptr, nc, 1, 1, nullptr, 0);
+        }
         return;
     }
     const TqtPick p = tqt_pick(rows, k, nc, variant);
-    const auto * w4 = reinterpret_cast<const uint4 *>(w);
     auto by = [&](auto ncol_c) {
         constexpr int NC = decltype(ncol_c)::value;
         if (p.mt == 2) {
-            if (p.pf) tqt_go<NC, 2, 1>(w4, sc, xh, y, rows, k, nc, ldy, p.persist, s);
-            else tqt_go<NC, 2, 0>(w4, sc, xh, y, rows, k, nc, ldy, p.persist, s);
+            if (p.pf) tqt_go<KB, NC, 2, 1>(w, sc, xh, y, rows, k, nc, ldy, p.persist, s);
+            else tqt_go<KB, NC, 2, 0>(w, sc, xh, y, rows, k, nc, ldy, p.persist, s);
         } else {
-            if (p.pf) tqt_go<NC, 1, 1>(w4, sc, xh, y, rows, k, nc, ldy, p.persist, s);
-            else tqt_go<NC, 1, 0>(w4, sc, xh, y, rows, k, nc, ldy, p.persist, s);
+            if (p.pf) tqt_go<KB, NC, 1, 1>(w, sc, xh, y, rows, k, nc, ldy, p.persist, s);
+            else tqt_go<KB, NC, 1, 0>(w, sc, xh, y, rows, k, nc, ldy, p.persist, s);
         }
     };
     if (nc <= 8) by(std::integral_constant<int, 8>{});
@@ -260,11 +318,12 @@ void tqt_launch(const uint8_t * w, const __half * sc, const __half * xh, OUT * y
 }
 
 // FP16 [rows][k]: one thread per 32-weight segment, four 16-byte stores
-__global__ void tqt_dequant_h_k(const uint4 * w, const __half * sc, __half * out, int64_t nseg) {
+template <int KB>
+__global__ void tqt_dequant_h_k(const void * w, const __half * sc, __half * out, int64_t nseg) {
     const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= nseg) return;
     __align__(16) __half v[32];
-    tqtk::segment_h(__ldg(w + i), tqtk::next_x(w, i), sc[i / 4], v);
+    tqt_segment_h<KB>(tqt_load_seg_idx<KB>(w, i), sc[i / 4], v);
 #pragma unroll
     for (int j = 0; j < 4; ++j) reinterpret_cast<uint4 *>(out)[i * 4 + j] = reinterpret_cast<const uint4 *>(v)[j];
 }
@@ -272,14 +331,14 @@ __global__ void tqt_dequant_h_k(const uint4 * w, const __half * sc, __half * out
 // int8 [rows][k] + row scales: one block per row, the row scale amax/127 of the FP16 row tqt_dequant_h writes (1 for a
 // zero row), then the values int8_quant_rows makes of it (src/core/int8_gemm.cu): the dequant_h + int8_quant_rows
 // operand without the FP16 round trip. cm (optional): FP16 values times cm[column] first.
-template <bool CM>
-__global__ void __launch_bounds__(128) tqt_dequant_i8_k(const uint4 * w, const __half * sc, int k, int8_t * out, float * scale,
+template <int KB, bool CM>
+__global__ void __launch_bounds__(128) tqt_dequant_i8_k(const void * w, const __half * sc, int k, int8_t * out, float * scale,
                                                           const float * cm) {
     const int64_t r = blockIdx.x, s0 = r * (k / 32);
     const int nseg = k / 32;
     auto seg = [&](int j, float (&f)[32]) {
         __half v[32];
-        tqtk::segment_h(__ldg(w + s0 + j), tqtk::next_x(w, s0 + j), sc[(s0 + j) / 4], v);
+        tqt_segment_h<KB>(tqt_load_seg_idx<KB>(w, s0 + j), sc[(s0 + j) / 4], v);
 #pragma unroll
         for (int e = 0; e < 32; ++e) f[e] = __half2float(v[e]);
         if constexpr (CM) {
@@ -323,7 +382,8 @@ __device__ __forceinline__ void mma16816(uint32_t (&d)[2], const uint32_t (&a)[4
 }
 }  // namespace tqtg
 
-__global__ void __launch_bounds__(256) tqt_gemm_h_k(const uint4 * w, const __half * sc, const __half * xh, __nv_bfloat16 * y,
+template <int KB>
+__global__ void __launch_bounds__(256) tqt_gemm_h_k(const void * w, const __half * sc, const __half * xh, __nv_bfloat16 * y,
                                                       int rows, int k, int n, int ldy) {
     using namespace tqtg;
     extern __shared__ __align__(16) __half smem[];
@@ -332,16 +392,19 @@ __global__ void __launch_bounds__(256) tqt_gemm_h_k(const uint4 * w, const __hal
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN, nb128 = k / BK, nb = k / 32;
     const int wm = (warp & 3) * 32, wn = (warp >> 2) * 32;
-    uint4 wraw[2], xraw[4];
-    uint32_t wnx[2];
+    TqtSeg<KB> wseg[2];
+    uint4 xraw[4];
     __half wsc[2];
     auto load = [&](int kb) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const int u = tid + 256 * j, r = u >> 2, seg = u & 3, row = m0 + r;
             wsc[j] = row < rows ? sc[size_t(row) * nb128 + kb] : __float2half(0.f);
-            wraw[j] = row < rows ? __ldg(w + size_t(row) * nb + size_t(kb) * 4 + seg) : make_uint4(0, 0, 0, 0);
-            wnx[j] = row < rows ? tqtk::next_x(w, int64_t(row) * nb + int64_t(kb) * 4 + seg) : 0u;
+            if (row < rows) {
+                wseg[j] = tqt_load_seg_idx<KB>(w, int64_t(row) * nb + int64_t(kb) * 4 + seg);
+            } else {
+                wseg[j] = {};
+            }
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -355,7 +418,7 @@ __global__ void __launch_bounds__(256) tqt_gemm_h_k(const uint4 * w, const __hal
         for (int j = 0; j < 2; ++j) {
             const int u = tid + 256 * j, r = u >> 2, seg = u & 3;
             __align__(16) __half v[32];
-            tqtk::segment_h(wraw[j], wnx[j], wsc[j], v);
+            tqt_segment_h<KB>(wseg[j], wsc[j], v);
             uint4 * dst = reinterpret_cast<uint4 *>(Ws + r * LDS + seg * 32);
 #pragma unroll
             for (int q = 0; q < 4; ++q) dst[q] = reinterpret_cast<const uint4 *>(v)[q];
@@ -423,18 +486,18 @@ __global__ void __launch_bounds__(256) tqt_gemm_h_k(const uint4 * w, const __hal
 
 void tqt_matvec_bf16(const uint8_t * w, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols,
                        int ldy, cudaStream_t s) {
-    tqt_launch(w, sc, xh, y, rows, k, ncols, ldy, 0, s);
+    tqt_launch<8>(w, sc, xh, y, rows, k, ncols, ldy, 0, s);
 }
 void tqt_matvec(const uint8_t * w, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols, cudaStream_t s) {
-    tqt_launch(w, sc, xh, y, rows, k, ncols, rows, 0, s);
+    tqt_launch<8>(w, sc, xh, y, rows, k, ncols, rows, 0, s);
 }
 void tqt_matvec_variant(const uint8_t * w, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols, int variant,
                           cudaStream_t s) {
-    tqt_launch(w, sc, xh, y, rows, k, ncols, rows, variant, s);
+    tqt_launch<8>(w, sc, xh, y, rows, k, ncols, rows, variant, s);
 }
 void tqt_dequant_h(const uint8_t * w, const __half * sc, __half * out, int rows, int k, cudaStream_t s) {
     const int64_t n = int64_t(rows) * (k / 32);
-    if (n > 0) tqt_dequant_h_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(reinterpret_cast<const uint4 *>(w), sc, out, n);
+    if (n > 0) tqt_dequant_h_k<8><<<unsigned((n + 255) / 256), 256, 0, s>>>(w, sc, out, n);
 }
 void tqt_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k, int n, int ldy,
                   cudaStream_t s) {
@@ -444,19 +507,58 @@ void tqt_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, __nv_bf
         return;
     }
     static const bool attr = [] {
-        tqllm_dev::set_dyn_smem(tqt_gemm_h_k, int(tqtg::kSmem), "tqt_gemm_h_k");
+        tqllm_dev::set_dyn_smem(tqt_gemm_h_k<8>, int(tqtg::kSmem), "tqt_gemm_h_k");
         return true;
     }();
     (void)attr;
     const dim3 grid(unsigned((rows + tqtg::BM - 1) / tqtg::BM), unsigned((n + tqtg::BN - 1) / tqtg::BN));
-    tqt_gemm_h_k<<<grid, 256, tqtg::kSmem, s>>>(reinterpret_cast<const uint4 *>(w), sc, xh, y, rows, k, n, ldy);
+    tqt_gemm_h_k<8><<<grid, 256, tqtg::kSmem, s>>>(w, sc, xh, y, rows, k, n, ldy);
 }
 void tqt_dequant_i8(const uint8_t * w, const __half * sc, int8_t * out, float * scale, int rows, int k, cudaStream_t s,
                       const float * cm) {
     if (rows < 1) return;
-    const auto * w4 = reinterpret_cast<const uint4 *>(w);
-    if (cm) tqt_dequant_i8_k<true><<<rows, 128, 0, s>>>(w4, sc, k, out, scale, cm);
-    else tqt_dequant_i8_k<false><<<rows, 128, 0, s>>>(w4, sc, k, out, scale, nullptr);
+    if (cm) tqt_dequant_i8_k<8, true><<<rows, 128, 0, s>>>(w, sc, k, out, scale, cm);
+    else tqt_dequant_i8_k<8, false><<<rows, 128, 0, s>>>(w, sc, k, out, scale, nullptr);
+}
+
+void tqt3_matvec_bf16(const uint8_t * w, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols,
+                        int ldy, cudaStream_t s) {
+    tqt_launch<6>(w, sc, xh, y, rows, k, ncols, ldy, 0, s);
+}
+void tqt3_matvec(const uint8_t * w, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols, cudaStream_t s) {
+    tqt_launch<6>(w, sc, xh, y, rows, k, ncols, rows, 0, s);
+}
+void tqt3_matvec_variant(const uint8_t * w, const __half * sc, const __half * xh, float * y, int rows, int k, int ncols,
+                           int variant, cudaStream_t s) {
+    tqt_launch<6>(w, sc, xh, y, rows, k, ncols, rows, variant, s);
+}
+void tqt3_dequant_h(const uint8_t * w, const __half * sc, __half * out, int rows, int k, cudaStream_t s) {
+    const int64_t n = int64_t(rows) * (k / 32);
+    if (n > 0) tqt_dequant_h_k<6><<<unsigned((n + 255) / 256), 256, 0, s>>>(w, sc, out, n);
+}
+void tqt3_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, __nv_bfloat16 * y, int rows, int k, int n, int ldy,
+                   cudaStream_t s) {
+    if (k % 128 || n < 1 || rows < 1) throw std::invalid_argument("tqt3_gemm_h: k % 128 == 0, n >= 1");
+    if (!tqllm::has_mma_m16n8()) {
+        const dim3 grid(unsigned((rows + 3) / 4), unsigned((n + 7) / 8), 1u);
+        volta_trellis::ex_simt_mv_k<fntk::Tqt3Code, 0, __nv_bfloat16, false, true, false, false><<<grid, 128, 0, s>>>(
+            reinterpret_cast<const uint32_t *>(w), sc, nullptr, nullptr, xh, y, nullptr,
+            rows, k, ldy ? ldy : rows, 1, nullptr, n, 1, 1, nullptr, 0);
+        return;
+    }
+    static const bool attr = [] {
+        tqllm_dev::set_dyn_smem(tqt_gemm_h_k<6>, int(tqtg::kSmem), "tqt3_gemm_h_k");
+        return true;
+    }();
+    (void)attr;
+    const dim3 grid(unsigned((rows + tqtg::BM - 1) / tqtg::BM), unsigned((n + tqtg::BN - 1) / tqtg::BN));
+    tqt_gemm_h_k<6><<<grid, 256, tqtg::kSmem, s>>>(w, sc, xh, y, rows, k, n, ldy);
+}
+void tqt3_dequant_i8(const uint8_t * w, const __half * sc, int8_t * out, float * scale, int rows, int k, cudaStream_t s,
+                       const float * cm) {
+    if (rows < 1) return;
+    if (cm) tqt_dequant_i8_k<6, true><<<rows, 128, 0, s>>>(w, sc, k, out, scale, cm);
+    else tqt_dequant_i8_k<6, false><<<rows, 128, 0, s>>>(w, sc, k, out, scale, nullptr);
 }
 
 }  // namespace tqllm_cuda

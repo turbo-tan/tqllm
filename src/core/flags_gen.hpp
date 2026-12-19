@@ -28,6 +28,8 @@ inline constexpr Flag ALL[] = {
     {"TQLLM_DS41_ENGRAM_CACHE_MB", Kind::User, "auto", "DeepSeek-V4.1: bounded in-RAM exact FP32 Engram row cache in MiB (auto: 512 MiB on >= 32 GiB hosts, 128 MiB on >= 16 GiB, else off; 0 / off: disable; N: MiB clamped to 0..4096)", ""},
     {"TQLLM_DEBUG_DRAFT", Kind::Retired, "-", "removed", "TQLLM_DEBUG=draft"},
     {"TQLLM_DFLASH", Kind::Retired, "-", "removed", "-md / --model-draft FILE"},
+    {"TQLLM_DFLASH_DRAFTS", Kind::Debug, "-", "Muse DFlash2: override max draft tokens per speculative round (0..block-1)", ""},
+    {"TQLLM_DFLASH_TAU", Kind::Debug, "0", "Muse DFlash2: confidence threshold among top-16 candidates to truncate draft chain", ""},
     {"TQLLM_DRAFT_D", Kind::Retired, "-", "removed", "tqserve --draft-max N"},
     {"TQLLM_DRAFT_VOCAB", Kind::Retired, "-", "removed", "--draft-vocab FILE"},
     {"TQLLM_FAKEQ_K", Kind::Retired, "-", "removed", "TQLLM_DEBUG=fakeq_k:N"},

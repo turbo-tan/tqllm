@@ -613,6 +613,17 @@ int main(int argc, char ** argv) {
             so.think_close = "[/THINK]";
             so.mistral_tools = true;
         }
+        if (tokenizer.special_id("<|start|>") != ~0u &&
+            tokenizer.special_id("<|message|>") != ~0u &&
+            tokenizer.special_id("<|eom|>") != ~0u &&
+            tokenizer.special_id("<|eot|>") != ~0u &&
+            tokenizer.special_id("<|patch|>") != ~0u) {  // Muse-Glimmer-1.5: to=self / to=user channel tokens
+            auto & so = tqserve::serve_options();
+            so.muse_channels = true;
+            so.think_open.clear();
+            so.think_close.clear();
+            so.think_off = " to=user<|message|>";
+        }
         std::string plugins_json;  // /health "plugins" (only when --plugin was given)
 #if !TQLLM_WITH_CUDA
         if (!engine.plugins.empty()) throw std::runtime_error("--plugin (weight-format plugins) needs a CUDA build");
@@ -631,9 +642,41 @@ int main(int argc, char ** argv) {
 #if !TQLLM_WITH_CUDA
         if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) needs a CUDA build");
 #else
-        if (mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0) &&
-            tqllm::has_nemochonk_embedded_vision(model_path)) {
-            mmproj = model_path;
+        if (mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) {
+            if (tqllm::has_nemochonk_embedded_vision(model_path) ||
+                tqllm::has_muse_embedded_vision(model_path)) {
+                mmproj = model_path;
+            } else {
+                const std::filesystem::path mp(model_path);
+                if (mp.extension() == ".gguf") {
+                    std::error_code ec;
+                    const std::filesystem::path dir = mp.parent_path();
+                    if (!dir.empty() && std::filesystem::is_directory(dir, ec)) {
+                        try {
+                            const auto hdr = tqllm::gguf_open(model_path, tqllm::GgufDialect::Metadata);
+                            if (hdr.has("general.architecture") && hdr.str("general.architecture") == "muse-glimmer") {
+                                std::vector<std::filesystem::path> cands;
+                                for (const auto & ent : std::filesystem::directory_iterator(dir, ec)) {
+                                    if (!ent.is_regular_file(ec)) continue;
+                                    const std::string fn = ent.path().filename().string();
+                                    if (fn.rfind("mmproj", 0) == 0 && ent.path().extension() == ".gguf")
+                                        cands.push_back(ent.path());
+                                }
+                                std::sort(cands.begin(), cands.end());
+                                for (const auto & c : cands) {
+                                    try {
+                                        const auto chdr = tqllm::gguf_open(c.string(), tqllm::GgufDialect::Metadata);
+                                        if (chdr.has("clip.projector_type") && chdr.str("clip.projector_type") == "muse_glimmer") {
+                                            mmproj = c.string();
+                                            break;
+                                        }
+                                    } catch (...) {}
+                                }
+                            }
+                        } catch (...) {}
+                    }
+                }
+            }
         }
         if (!mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) {  // only the serving rank encodes; fit after its allocation
             if (cudaStreamCreateWithFlags(&vis.stream, cudaStreamNonBlocking) != cudaSuccess)
@@ -641,15 +684,16 @@ int main(int argc, char ** argv) {
             vis.enc = tqllm::VisionEncoder::load(mmproj, vis.stream);
             if (image_min_tokens > 0 || image_max_tokens > 0)
                 vis.enc->set_token_limits(image_min_tokens, image_max_tokens);
-            const std::string pad_tok = vis.enc->pad_token();
-            const uint32_t sid = tokenizer.special_id(pad_tok);
-            if (sid != ~0u) {
-                vis.pad_id = sid;
-            } else {
-                const auto pad = tokenizer.encode(pad_tok);
-                if (pad.size() != 1) throw std::runtime_error("tokenizer has no " + pad_tok + " token");
-                vis.pad_id = pad[0];
-            }
+            auto resolve_vis_tok = [&](const char * tok_str) -> uint32_t {
+                const uint32_t sid = tokenizer.special_id(tok_str);
+                if (sid != ~0u) return sid;
+                const auto enc = tokenizer.encode(tok_str);
+                if (enc.size() != 1) throw std::runtime_error(std::string("tokenizer has no ") + tok_str + " token");
+                return enc[0];
+            };
+            vis.pad_id = resolve_vis_tok(vis.enc->pad_token());
+            if (const char * st = vis.enc->image_start_token()) vis.start_id = resolve_vis_tok(st);
+            if (const char * et = vis.enc->image_end_token()) vis.end_id = resolve_vis_tok(et);
             tqserve::vision() = &vis;
             std::cerr << "tqserve: vision encoder " << mmproj << " (" << vis.enc->min_tokens() << ".." << vis.enc->max_tokens()
                       << " tokens per image)\n";
@@ -1043,6 +1087,10 @@ int main(int argc, char ** argv) {
                     src.find("'medium'") == std::string::npos && src.find("\"medium\"") == std::string::npos) {
                     tqserve::serve_options().mistral_effort = true;
                 }
+            }
+            if (te.has_effort && !tqserve::serve_options().mistral_effort &&
+                src.find("'off'") == std::string::npos && src.find("\"off\"") == std::string::npos) {
+                tqserve::serve_options().effort_no_off = true;
             }
             // Match Hugging Face / vLLM / llama.cpp defaults when --reasoning is not passed explicitly: templates
             // with <think> or enable_thinking think by default unless a request disables it.

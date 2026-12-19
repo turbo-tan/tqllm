@@ -2,6 +2,7 @@
 #include "../../engine/registry.hpp"
 #include "engine_mlx.hpp"
 #include "engine_inkling2_mlx.hpp"
+#include "engine_muse15_mlx.hpp"
 #include "engine_qwen4_mlx.hpp"
 #include "hf_folder.hpp"
 #include "gguf.hpp"
@@ -11,6 +12,9 @@ void register_builtin_engines() {
     register_engine({"inkling2-mlx", [](const std::filesystem::path& p) {
                          return hf_folder_arch(p.string())=="inkling2-loop";
                      }, &make_mlx_inkling2_engine});
+    register_engine({"muse15-mlx", [](const std::filesystem::path& p) {
+                         return hf_folder_arch(p.string())=="muse-glimmer";
+                     }, &make_mlx_muse15_engine});
     register_engine({"qwen4-mlx", [](const std::filesystem::path& p) {
                          return hf_folder_arch(p.string())=="qwen4exp" ||
                                 (p.extension()==".gguf" && gguf_architecture(p.string())=="qwen4exp");

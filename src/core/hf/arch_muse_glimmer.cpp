@@ -1,0 +1,282 @@
+// Muse-Glimmer-1.5 (MuseGlimmerForConditionalGeneration): native Hugging Face folder loader.
+// Maps text_config / root config + safetensors shards in place as a "muse-glimmer" GgufFile:
+// - 4 per-layer centered norms are folded (+1.0 in F32), while final norm.weight stays unfolded (offset 0.0).
+// - qk_scale_factor (3.87) is absorbed once into synthesized F32 attn_q_norm.weight (attn_k_norm.weight = 1.0).
+// - NeoX rotate_half RoPE is flagged via muse-glimmer.rope.interleaved = 0.
+// - Optional tqt_dense.gguf overlay replaces dense matrices in place (TQT / TQT3 / Q8_0).
+#include "hf_arch.hpp"
+
+#include "gguf.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace tqllm {
+namespace {
+
+const Json * find_cfg(const HfFolder & h, const char * key) {
+    if (const Json * v = h.config().get(key)) return v;
+    return h.root().get(key);
+}
+
+double req_cfg_num(const HfFolder & h, const char * key) {
+    const Json * v = find_cfg(h, key);
+    if (!v || v->kind != Json::Number || !std::isfinite(v->num)) {
+        throw std::runtime_error(std::string("hf: muse-glimmer missing/invalid ") + key);
+    }
+    return v->num;
+}
+
+double opt_cfg_num(const HfFolder & h, const char * key, double fallback) {
+    const Json * v = find_cfg(h, key);
+    if (!v || v->kind == Json::Null) return fallback;
+    if (v->kind != Json::Number || !std::isfinite(v->num)) {
+        throw std::runtime_error(std::string("hf: muse-glimmer invalid number for ") + key);
+    }
+    return v->num;
+}
+
+bool extract_theta_entry(const Json * v, double & out) {
+    if (!v) return false;
+    if (v->kind == Json::Number && std::isfinite(v->num)) {
+        out = v->num;
+        return true;
+    }
+    if (v->kind == Json::Object) {
+        const Json * rt = v->get("rope_theta");
+        if (rt && rt->kind == Json::Number && std::isfinite(rt->num)) {
+            out = rt->num;
+            return true;
+        }
+    }
+    return false;
+}
+
+GgufTensor make_const_f32(uint64_t n, float val) {
+    GgufTensor t;
+    t.type = GGML_F32;
+    t.ne = {n};
+    t.bytes = n * sizeof(float);
+    t.make = [n, val]() {
+        std::vector<char> raw(size_t(n) * sizeof(float));
+        for (uint64_t i = 0; i < n; ++i) {
+            std::memcpy(raw.data() + size_t(i) * sizeof(float), &val, sizeof(float));
+        }
+        return raw;
+    };
+    return t;
+}
+
+void set_special_id_from_tokens(GgufFile & f, const std::string & token_str, const char * kv_key) {
+    if (f.has(kv_key)) return;
+    const auto it = f.kv.find("tokenizer.ggml.tokens");
+    if (it == f.kv.end()) return;
+    const auto & toks = it->second.strs;
+    for (size_t i = 0; i < toks.size(); ++i) {
+        if (toks[i] == token_str) {
+            f.kv[kv_key].num = double(i);
+            return;
+        }
+    }
+}
+
+}  // namespace
+
+void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
+    const std::string A = "muse-glimmer.";
+    auto key = [&](const std::string & k, double v) { f.kv[A + k].num = v; };
+
+    const uint32_t n_layer = uint32_t(req_cfg_num(h, "num_hidden_layers"));
+    const uint64_t vocab = uint64_t(req_cfg_num(h, "vocab_size"));
+    const uint64_t n_embd = uint64_t(req_cfg_num(h, "hidden_size"));
+    const uint64_t n_ff = uint64_t(req_cfg_num(h, "intermediate_size"));
+    const uint64_t n_head = uint64_t(req_cfg_num(h, "num_attention_heads"));
+    const uint64_t n_head_kv = uint64_t(req_cfg_num(h, "num_key_value_heads"));
+    const uint64_t head_dim = uint64_t(opt_cfg_num(h, "head_dim", double(n_embd / n_head)));
+    const uint64_t n_ctx = uint64_t(opt_cfg_num(h, "max_position_embeddings", 1048576.0));
+    const double rms_eps = req_cfg_num(h, "rms_norm_eps");
+    const double post_eps = opt_cfg_num(h, "post_norm_eps", 1e-8);
+    const uint64_t n_swa = uint64_t(opt_cfg_num(h, "sliding_window", 2048.0));
+    const double qk_scale = opt_cfg_num(h, "qk_scale_factor", 3.87);
+    const double out_mult = opt_cfg_num(h, "output_multiplier", opt_cfg_num(h, "logit_scale", 1.0));
+    const double softcap = opt_cfg_num(h, "final_logit_softcapping", 0.0);
+
+    std::vector<double> swa_pat(n_layer, 0.0);
+    if (const Json * lt = find_cfg(h, "layer_types"); lt && lt->kind == Json::Array) {
+        if (lt->arr.size() != n_layer) {
+            throw std::runtime_error("hf: muse-glimmer layer_types length mismatch");
+        }
+        for (uint32_t i = 0; i < n_layer; ++i) {
+            if (lt->arr[i].kind != Json::String) {
+                throw std::runtime_error("hf: muse-glimmer layer_types entry must be string");
+            }
+            const std::string & s = lt->arr[i].str;
+            if (s == "sliding_attention" || s == "sliding_window") {
+                swa_pat[i] = 1.0;
+            } else if (s == "full_attention") {
+                swa_pat[i] = 0.0;
+            } else {
+                throw std::runtime_error("hf: muse-glimmer unknown layer_types value '" + s + "'");
+            }
+        }
+    } else {
+        for (uint32_t i = 0; i < n_layer; ++i) {
+            swa_pat[i] = ((i % 4u) < 3u) ? 1.0 : 0.0;
+        }
+    }
+
+    double rope_theta_global = 0.0;
+    double rope_theta_swa = 500000.0;
+    bool have_swa_theta = false;
+    bool have_global_theta = false;
+    if (const Json * lrt = find_cfg(h, "layer_rope_theta")) {
+        if (lrt->kind == Json::Object) {
+            have_swa_theta = extract_theta_entry(lrt->get("sliding_attention"), rope_theta_swa);
+            have_global_theta = extract_theta_entry(lrt->get("full_attention"), rope_theta_global);
+        } else if (lrt->kind == Json::Array) {
+            if (lrt->arr.size() != n_layer) {
+                throw std::runtime_error("hf: muse-glimmer layer_rope_theta length mismatch");
+            }
+            for (uint32_t i = 0; i < n_layer; ++i) {
+                double val = 0.0;
+                if (!extract_theta_entry(&lrt->arr[i], val)) continue;
+                if (swa_pat[i] != 0.0 && !have_swa_theta) {
+                    rope_theta_swa = val;
+                    have_swa_theta = true;
+                } else if (swa_pat[i] == 0.0 && !have_global_theta) {
+                    rope_theta_global = val;
+                    have_global_theta = true;
+                }
+            }
+        } else if (lrt->kind == Json::Number && std::isfinite(lrt->num)) {
+            rope_theta_swa = lrt->num;
+            rope_theta_global = lrt->num;
+            have_swa_theta = true;
+            have_global_theta = true;
+        }
+    }
+    if (!have_swa_theta) {
+        if (const Json * rp = find_cfg(h, "rope_parameters"); rp && rp->kind == Json::Object) {
+            have_swa_theta = extract_theta_entry(rp->get("sliding_attention"), rope_theta_swa);
+            if (!have_swa_theta) {
+                have_swa_theta = extract_theta_entry(rp, rope_theta_swa);
+            }
+            if (!have_global_theta) {
+                have_global_theta = extract_theta_entry(rp->get("full_attention"), rope_theta_global);
+            }
+        }
+    }
+    if (!have_swa_theta) {
+        rope_theta_swa = opt_cfg_num(h, "rope_theta", 500000.0);
+    }
+    if (!have_global_theta) {
+        rope_theta_global = 0.0;
+    }
+
+    f.kv["general.name"].str = "Muse-Glimmer-1.5";
+    key("block_count", double(n_layer));
+    key("vocab_size", double(vocab));
+    key("context_length", double(n_ctx));
+    key("embedding_length", double(n_embd));
+    key("feed_forward_length", double(n_ff));
+    key("attention.head_count", double(n_head));
+    key("attention.head_count_kv", double(n_head_kv));
+    key("attention.key_length", double(head_dim));
+    key("attention.value_length", double(head_dim));
+    key("attention.layer_norm_rms_epsilon", rms_eps);
+    key("post_norm_eps", post_eps);
+    key("attention.sliding_window", double(n_swa));
+    f.kv[A + "attention.sliding_window_pattern"].arr = std::move(swa_pat);
+    key("rope.dimension_count", double(head_dim));
+    key("rope.freq_base", rope_theta_global);
+    key("rope.freq_base_swa", rope_theta_swa);
+    key("rope.interleaved", 0.0);
+    key("logit_scale", out_mult);
+    key("final_logit_softcapping", softcap);
+
+    if (std::filesystem::exists(h.dir() / "tokenizer.json")) {
+        h.tokenizer(f, "llama4", vocab);
+        // Muse generation_config.json specifies EOG = [eos_token_id (200001), <|eot|> (200008)];
+        // <|eom|> (200007) separates internal messages (e.g. to=self...<|eom|><|start|>assistant to=user) and must NOT stop generation.
+        f.kv.erase("tokenizer.ggml.eom_token_id");
+        set_special_id_from_tokens(f, "<|eot|>", "tokenizer.ggml.eot_token_id");
+        if (!f.has("tokenizer.ggml.add_bos_token")) {
+            f.kv["tokenizer.ggml.add_bos_token"].num = 0.0;
+        }
+    }
+
+    const std::string P = h.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+    // Pre-quantized MLX affine/MXFP4 checkpoints store U32 packed weights + .scales/.biases;
+    // Metal muse15-mlx reads safetensors directly, while Tokenizer/tqserve only need f.kv + tokenizer above.
+    const std::string lm_w = h.has("lm_head.weight") ? "lm_head.weight" : (P + "embed_tokens.weight");
+    const std::string q0_w = P + "layers.0.self_attn.q_proj.weight";
+    if ((h.has(lm_w) && h.at(lm_w).dtype == "U32") || (h.has(q0_w) && h.at(q0_w).dtype == "U32")) {
+        return;
+    }
+    auto & T = f.tensors;
+    T["token_embd.weight"] = h.plain(P + "embed_tokens.weight");
+    // Final norm is unfolded MuseGlimmerRMSNorm (w, NOT 1 + w).
+    T["output_norm.weight"] = h.norm(P + "norm.weight", false);
+    T["output.weight"] = h.has("lm_head.weight") ? h.matrix("lm_head") : h.matrix(P + "embed_tokens");
+
+    const GgufTensor q_norm_synth = make_const_f32(head_dim, float(qk_scale));
+    const GgufTensor k_norm_synth = make_const_f32(head_dim, 1.0f);
+
+    for (uint32_t l = 0; l < n_layer; ++l) {
+        const std::string s = P + "layers." + std::to_string(l) + ".";
+        const std::string d = "blk." + std::to_string(l) + ".";
+
+        // Per-layer norms are CenteredRMSNorm: fold +1.0 once in F32.
+        T[d + "attn_norm.weight"] = h.norm(s + "input_layernorm.weight", true);
+        T[d + "attn_post_norm.weight"] = h.norm(s + "post_attention_layernorm.weight", true);
+        T[d + "ffn_norm.weight"] = h.norm(s + "pre_feedforward_layernorm.weight", true);
+        T[d + "ffn_post_norm.weight"] = h.norm(s + "post_feedforward_layernorm.weight", true);
+
+        T[d + "attn_q.weight"] = h.matrix(s + "self_attn.q_proj");
+        T[d + "attn_k.weight"] = h.matrix(s + "self_attn.k_proj");
+        T[d + "attn_v.weight"] = h.matrix(s + "self_attn.v_proj");
+        T[d + "attn_gate.weight"] = h.matrix(s + "self_attn.gate_proj");
+        T[d + "attn_output.weight"] = h.matrix(s + "self_attn.o_proj");
+
+        // Single-absorption invariant: qk_scale_factor absorbed once into attn_q_norm.weight.
+        T[d + "attn_q_norm.weight"] = h.has(s + "self_attn.q_norm.weight")
+            ? h.norm(s + "self_attn.q_norm.weight", false)
+            : q_norm_synth;
+        T[d + "attn_k_norm.weight"] = h.has(s + "self_attn.k_norm.weight")
+            ? h.norm(s + "self_attn.k_norm.weight", false)
+            : k_norm_synth;
+
+        T[d + "ffn_gate.weight"] = h.matrix(s + "mlp.gate_proj");
+        T[d + "ffn_up.weight"] = h.matrix(s + "mlp.up_proj");
+        T[d + "ffn_down.weight"] = h.matrix(s + "mlp.down_proj");
+    }
+
+    const std::filesystem::path overlay = h.dir() / "tqt_dense.gguf";
+    if (std::filesystem::exists(overlay)) {
+        const GgufFile o = gguf_open(overlay.string());
+        for (const auto & [name, t] : o.tensors) {
+            auto it = T.find(name);
+            if (it == T.end()) {
+                throw std::runtime_error("hf: muse-glimmer tqt_dense.gguf tensor " + name + " is not a tensor of the model");
+            }
+            if (t.type != GGML_TQT && t.type != GGML_TQT3 && t.type != GGML_Q8_0) {
+                throw std::runtime_error("hf: muse-glimmer tqt_dense.gguf tensor " + name + " has unexpected type " + std::to_string(t.type));
+            }
+            if (t.ne != it->second.ne) {
+                throw std::runtime_error("hf: muse-glimmer tqt_dense.gguf tensor " + name + " shape mismatch");
+            }
+            GgufTensor g = t;
+            g.file = overlay.string();
+            it->second = std::move(g);
+        }
+        for (const char * k : {"tqllm.tqt.code", "tqllm.tqt3.code"}) {
+            if (o.kv.count(k)) f.kv[k] = o.kv.at(k);
+        }
+    }
+}
+
+}  // namespace tqllm
