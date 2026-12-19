@@ -153,6 +153,8 @@ struct NemoChonkLayer {
     Mat gdp_vg_fused{};  // 2-way mixed-type fallback: [v_dim + inner, hidden] (e.g. IQ4_NL attn_v + attn_gate)
     Mat gdp_ab_fused{};  // 2-way mixed-type fallback: [H_gdp + R*H_gdp, hidden] (e.g. BF16 ssm_alpha + ssm_beta)
     Mat dsa_fused{};     // [n_head*D + D + D + idx_dim + idx_n_head, hidden]
+    Mat dsa_qkv_fused{}; // 3-way mixed-type fallback: [n_head*D + D + D, hidden] (e.g. EXL3 Q+K+V)
+    Mat dsa_idx_fused{}; // 2-way mixed-type fallback: [idx_dim + idx_n_head, hidden] (e.g. F16 idx_wk+idx_proj)
 
     // GDP weights
     Mat wg{}, w_alpha{}, w_beta{};
@@ -583,6 +585,13 @@ struct NemoChonkCuda final : Engine {
     int * dmap_dn = nullptr;           // [kNemoChonkCpuSmallMax * K * kDedupStride]
     int * pinned_dmap_gu = nullptr;    // [kNemoChonkCpuSmallMax * K * kDedupStride]
     int * pinned_dmap_dn = nullptr;    // [kNemoChonkCpuSmallMax * K * kDedupStride]
+    static constexpr int kX3DedupRing = 4;
+    int * x3_dedup_groups_h = nullptr; // pinned [kX3DedupRing * E * kNemoChonkCpuSmallMax]
+    int * x3_dedup_groups_d = nullptr; // device [kX3DedupRing * E * kNemoChonkCpuSmallMax]
+    size_t x3_dedup_slice_ints = 0;
+    std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, kX3DedupRing> x3_dedup_ev;
+    std::array<bool, kX3DedupRing> x3_dedup_pending{false, false, false, false};
+    int x3_dedup_seq = 0;
 
     // Quantized matmul & expert scratch
     __half * input_half = nullptr;

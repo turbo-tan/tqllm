@@ -496,6 +496,12 @@ void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int 
     launch_split_n(src, p, n, s);
 }
 
+void split_3_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2, int n, cudaStream_t s) {
+    const int o1 = w0, o2 = o1 + w1, o3 = o2 + w2;
+    SplitPlan<3> p{{d0, d1, d2}, {w0, w1, w2}, {0, o1, o2, o3}};
+    launch_split_n(src, p, n, s);
+}
+
 void split_4_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
                  float * d3, int w3, int n, cudaStream_t s) {
     const int o1 = w0, o2 = o1 + w1, o3 = o2 + w2, o4 = o3 + w3;

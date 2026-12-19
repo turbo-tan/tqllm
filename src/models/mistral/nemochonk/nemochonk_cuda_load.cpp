@@ -127,6 +127,7 @@ bool NemoChonkCuda::drain_streams() noexcept {
     cpu_out_pending = false;
     mtp_embed_pending = false;
     lot_slots_pending = {false, false};
+    x3_dedup_pending.fill(false);
     return main_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
 }
 
@@ -231,6 +232,12 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
                         "creating prefill lot slot CUDA event");
         lot_slots_ev[size_t(b)].reset(lev);
     }
+    for (int b = 0; b < kX3DedupRing; ++b) {
+        cudaEvent_t xev = nullptr;
+        nemochonk_check(cudaEventCreateWithFlags(&xev, cudaEventBlockingSync | cudaEventDisableTiming),
+                        "creating X3 dedup groups CUDA event");
+        x3_dedup_ev[size_t(b)].reset(xev);
+    }
 
     cublasHandle_t new_blas = nullptr;
     const cublasStatus_t blas_st = cublasCreate(&new_blas);
@@ -283,6 +290,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     dsa_ik_kv.reset();
     kv_memory.reset();
     blas.reset();
+    for (auto & ev : x3_dedup_ev) ev.reset();
     for (auto & ev : lot_slots_ev) ev.reset();
     mtp_embed_ev.reset();
     cpu_out_ev.reset();
@@ -389,6 +397,7 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         if (ty == GGML_Q8_0) return (cols % 32) == 0;
         if (ty == GGML_IQ4_NL) return (cols % 128) == 0;
         if (ty == GGML_Q6_K) return (cols % 256) == 0;
+        if (ty == GGML_X3) return (cols % 128) == 0;
         return false;
     };
     struct FusedPart {
@@ -406,11 +415,13 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
             const int cols = int(t.ne[0]);
             if (!can_fuse_type(t.type, cols)) return {};
             const int rows = int(elements(t) / size_t(cols));
+            if (t.type == GGML_X3 && (rows % 128) != 0) return {};
             if (first) { common_type = t.type; common_cols = cols; first = false; }
             else if (t.type != common_type || cols != common_cols) return {};
             total_rows += rows;
             total_bytes += size_t(t.bytes);
         }
+        if (common_type == GGML_X3 && parts.size() > 4u) return {};
         // Keep quantized fused projections within the unfused dense row bound so dequant_half never grows.
         const bool is_quant = (common_type != GGML_BF16 && common_type != GGML_F16 && common_type != GGML_F32);
         if (is_quant && total_rows > quant_fuse_max_rows) return {};
@@ -510,11 +521,24 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
                 {NemoChonkRole::IdxProj, false, 0},
             });
             if (!w.dsa_fused.p) {
-                w.wq = load_role_mat(blk, NemoChonkRole::AttnQ);
-                w.wk = load_role_mat(blk, NemoChonkRole::AttnK);
-                w.wv = load_role_mat(blk, NemoChonkRole::AttnV);
-                w.idx_wk = load_role_mat(blk, NemoChonkRole::IdxAttnK);
-                w.idx_proj = load_role_mat(blk, NemoChonkRole::IdxProj);
+                w.dsa_qkv_fused = try_load_fused(blk, {
+                    {NemoChonkRole::AttnQ, false, 0},
+                    {NemoChonkRole::AttnK, false, 0},
+                    {NemoChonkRole::AttnV, false, 0},
+                });
+                w.dsa_idx_fused = try_load_fused(blk, {
+                    {NemoChonkRole::IdxAttnK, false, 0},
+                    {NemoChonkRole::IdxProj, false, 0},
+                });
+                if (!w.dsa_qkv_fused.p) {
+                    w.wq = load_role_mat(blk, NemoChonkRole::AttnQ);
+                    w.wk = load_role_mat(blk, NemoChonkRole::AttnK);
+                    w.wv = load_role_mat(blk, NemoChonkRole::AttnV);
+                }
+                if (!w.dsa_idx_fused.p) {
+                    w.idx_wk = load_role_mat(blk, NemoChonkRole::IdxAttnK);
+                    w.idx_proj = load_role_mat(blk, NemoChonkRole::IdxProj);
+                }
             }
             w.wo = load_role_mat(blk, NemoChonkRole::AttnOut);
             w.idx_q_norm_w = load_role_vec(blk, NemoChonkRole::IdxQNormW);
@@ -577,11 +601,13 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
                 const int cols = int(t.ne[0]);
                 if (!can_fuse_type(t.type, cols)) return {};
                 const int rows = int(elements(t) / size_t(cols));
+                if (t.type == GGML_X3 && (rows % 128) != 0) return {};
                 if (first) { common_type = t.type; common_cols = cols; first = false; }
                 else if (t.type != common_type || cols != common_cols) return {};
                 total_rows += rows;
                 total_bytes += size_t(t.bytes);
             }
+            if (common_type == GGML_X3 && roles.size() > 4u) return {};
             const bool is_quant = (common_type != GGML_BF16 && common_type != GGML_F16 && common_type != GGML_F32);
             if (is_quant && total_rows > quant_fuse_max_rows) return {};
             std::vector<char> combined;
@@ -613,11 +639,17 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
             NemoChonkRole::IdxAttnK, NemoChonkRole::IdxProj,
         });
         if (!mw.dsa_fused.p) {
-            mw.wq = load_mtp_mat(NemoChonkRole::AttnQ);
-            mw.wk = load_mtp_mat(NemoChonkRole::AttnK);
-            mw.wv = load_mtp_mat(NemoChonkRole::AttnV);
-            mw.idx_wk = load_mtp_mat(NemoChonkRole::IdxAttnK);
-            mw.idx_proj = load_mtp_mat(NemoChonkRole::IdxProj);
+            mw.dsa_qkv_fused = try_load_mtp_fused({NemoChonkRole::AttnQ, NemoChonkRole::AttnK, NemoChonkRole::AttnV});
+            mw.dsa_idx_fused = try_load_mtp_fused({NemoChonkRole::IdxAttnK, NemoChonkRole::IdxProj});
+            if (!mw.dsa_qkv_fused.p) {
+                mw.wq = load_mtp_mat(NemoChonkRole::AttnQ);
+                mw.wk = load_mtp_mat(NemoChonkRole::AttnK);
+                mw.wv = load_mtp_mat(NemoChonkRole::AttnV);
+            }
+            if (!mw.dsa_idx_fused.p) {
+                mw.idx_wk = load_mtp_mat(NemoChonkRole::IdxAttnK);
+                mw.idx_proj = load_mtp_mat(NemoChonkRole::IdxProj);
+            }
         }
         mw.wo = load_mtp_mat(NemoChonkRole::AttnOut);
         mw.idx_q_norm_w = load_mtp_vec(NemoChonkRole::IdxQNormW);
@@ -702,8 +734,10 @@ void NemoChonkCuda::allocate_state() {
     const bool any_gdp_full_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) {
         return l.gdp_fused.p != nullptr;
     });
-    const bool any_dsa_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.dsa_fused.p != nullptr; }) ||
-                               (mtp.loaded && mtp.layer.dsa_fused.p != nullptr);
+    const bool any_dsa_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) {
+        return l.dsa_fused.p != nullptr || l.dsa_qkv_fused.p != nullptr || l.dsa_idx_fused.p != nullptr;
+    }) || (mtp.loaded && (mtp.layer.dsa_fused.p != nullptr || mtp.layer.dsa_qkv_fused.p != nullptr ||
+                          mtp.layer.dsa_idx_fused.p != nullptr));
     const bool any_moe_fused = std::any_of(local.begin(), local.end(), [](const NemoChonkLayer & l) { return l.moe_pre_fused.p != nullptr; }) ||
                                (mtp.loaded && mtp.layer.moe_pre_fused.p != nullptr);
     const bool need_ffn_hid = any_dense || (n_local_moe > 0 && cfg.n_expert_shared > 0);
@@ -852,6 +886,10 @@ void NemoChonkCuda::allocate_state() {
         pinned_slots = alloc_host<int>(std::max(size_t(2) * C * K, max_small_asg));
         pinned_asg = alloc_host<int>(max_small_asg);
         pinned_dmap_gu = alloc_host<int>(dmap_elems); pinned_dmap_dn = alloc_host<int>(dmap_elems);
+        x3_dedup_slice_ints = E * size_t(kNemoChonkCpuSmallMax);
+        const size_t x3_ring_ints = size_t(kX3DedupRing) * x3_dedup_slice_ints;
+        x3_dedup_groups_h = alloc_host<int>(x3_ring_ints);
+        x3_dedup_groups_d = (E * C >= x3_ring_ints) ? moe_slot_groups : alloc<int>(x3_ring_ints);
     }
     if (mtp.loaded) {
         mtp.h_trunk_buf = alloc<float>(C * H); mtp.h_prev_last = alloc<float>(H);
@@ -952,6 +990,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const MappedGguf * map = nullptr;
         std::shared_ptr<os::ReadFile> raw_file;
         std::function<std::vector<char>(uint64_t)> make_slice;
+        std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
         std::string name;
         uint32_t type = 0;
         const WeightFormat * wf = nullptr;
@@ -968,7 +1007,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     std::vector<std::tuple<const WeightFormat *, int, int>> warmed;
     bool tier_ok = true;
     bool any_float_experts = false;
-    bool any_make_slice = false;
+    bool any_unbuffered_make_slice = false;
 
     auto setup_one_moe = [&](NemoChonkLayer & lw, const std::string & up_name, const std::string & dn_name) {
         const int mi = lw.moe_idx;
@@ -1012,9 +1051,11 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             const MappedGguf * mapping = nullptr;
             std::shared_ptr<os::ReadFile> raw_file;
             std::function<std::vector<char>(uint64_t)> make_slice;
+            std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
             if (t.make_slice) {
                 make_slice = t.make_slice;
-                any_make_slice = true;
+                read_slice_body = t.read_slice_body;
+                if (!read_slice_body) any_unbuffered_make_slice = true;
             } else {
                 const std::string & path = t.file.empty() ? g.path : t.file;
                 auto & m = shard[path];
@@ -1033,7 +1074,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             if (!wf->has_load_into() || (!mapping && !make_slice)) tier_ok = false;
             const size_t dst_off = slot_bytes[size_t(mi)];
             (*projs)[size_t(mi)][size_t(p)] = {
-                mapping, std::move(raw_file), std::move(make_slice), tname, t.type, wf, rows, cols, st, ax, dst_off};
+                mapping, std::move(raw_file), std::move(make_slice), std::move(read_slice_body),
+                tname, t.type, wf, rows, cols, st, ax, dst_off};
             slot_bytes[size_t(mi)] += st + ax;
         };
 
@@ -1044,8 +1086,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const WeightFormat * rfd = wfd ? wfd->runtime_expert_format() : nullptr;
         moe_res_first_eligible[size_t(mi)] =
             (rfu && rfd &&
-             (tu.type == GGML_MXFP4 || rfu->expert_kernel_id() >= 0) &&
-             (td.type == GGML_MXFP4 || rfd->expert_kernel_id() >= 0)) ? 1 : 0;
+             (tu.type == GGML_MXFP4 || tu.type == GGML_X3 || rfu->expert_kernel_id() >= 0) &&
+             (td.type == GGML_MXFP4 || td.type == GGML_X3 || rfd->expert_kernel_id() >= 0)) ? 1 : 0;
     };
 
     for (int blk = lo; blk < hi; ++blk) {
@@ -1167,7 +1209,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
 
     const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
     const int world_ranks = std::max(local_ranks, tp ? tp->world() : 1);
-    const bool direct_io_ok = host_tier_os_direct_io_supported() && !any_make_slice;
+    const bool direct_io_ok = host_tier_os_direct_io_supported() && !any_unbuffered_make_slice;
     const bool model_exceeds_ram =
         host_ram_bytes() > 0 && std::max(model_all_experts_b, model_total_b) > host_ram_bytes();
     HostTierPlan ht_plan{};
@@ -1200,12 +1242,15 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         return HostTierCpuExec::supports_layer(d, cfg.moe_latent_dim, cfg.ff_exp_default);
     };
     bool want_col_down = false;
+    bool all_col_down = true;
+    bool any_banked_layer = false;
     for (int mi = 0; mi < n_local_moe; ++mi) {
-        if (layer_col_down_eligible(mi)) {
-            want_col_down = true;
-            break;
-        }
+        if (!slot_bytes[size_t(mi)]) continue;
+        any_banked_layer = true;
+        if (layer_col_down_eligible(mi)) want_col_down = true;
+        else all_col_down = false;
     }
+    if (!any_banked_layer) all_col_down = false;
     if (!coherent && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
         const size_t min_bytes = min_total_blocks * max_slot_b;
         double rank_tier_w = 0.0, total_tier_w = 0.0;
@@ -1280,7 +1325,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 (ht_plan.want_bytes > 0
                      ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, est_floor_budget)
                      : (model_all_experts_b > host_avail));
-            if (want_col_down && est_nvme_spill && transient_slots >= 2) {
+            if (all_col_down && est_nvme_spill && transient_slots >= 2) {
                 // Sparse col-major decode under NVMe spill uses 0 transient scratch slots; borrow them transiently
                 // during super-window prefill so +178.5 MiB/GPU goes to permanent VRAM expert banks (full-RAM
                 // chunked-prefill models like Nano 95B retain permanent 8+8 transient scratch waves).
@@ -1493,6 +1538,10 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             const auto & pr = (*projs)[size_t(mi)][size_t(p)];
             char * dst_p = dst + pr.dst_off;
             char * dst_aux = pr.aux_stride ? (dst_p + pr.stride) : nullptr;
+            if (pr.read_slice_body && !pr.aux_stride) {
+                pr.read_slice_body(uint64_t(expert), dst_p, pr.stride, drop_pages);
+                return;
+            }
             const int r_step = pr.rows / slice_cnt;
             const int r0 = slice_idx * r_step;
             const int r1 = r0 + r_step;
@@ -1584,7 +1633,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         host_tier_chunk_registered.assign(size_t(tier_meta_chunks), 0u);
         host_tier->set_reader_low_priority(cpu_threads > 0);
         host_tier->set_part_loader(n_parts, std::move(load_part_fn));
-        if (use_col_down && multi_part) {
+        if (use_col_down) {
             host_tier->set_raw_part_loader([load_part_impl](int mi, int expert, int part_idx, char * dst) {
                 load_part_impl(mi, expert, part_idx, dst, /*allow_col_major=*/false);
             });

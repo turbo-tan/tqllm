@@ -1668,6 +1668,70 @@ void test_mxfp4_large_load_into_and_borrow_scratch() {
     std::fprintf(stderr, "nemochonk-cuda: MXFP4 large load_into & borrow_dequant_and_scratch OK\n");
 }
 
+void test_gdp_hr_order() {
+    Rng rng;
+    rng.s = 0xCAFEBABE12345678ull;
+    auto run_case = [&](int H, int dk, int dv, const char * tag) {
+        constexpr int R = 3, N = 4;
+        const float decay_min = -20.0f, eps = 1e-5f;
+        const auto q = rng.vec(size_t(N * H * dk), 0.3f);
+        const auto k = rng.vec(size_t(N * R * H * dk), 0.3f);
+        const auto v_rh = rng.vec(size_t(N * R * H * dv), 0.3f);
+        const auto g = rng.vec(size_t(N * H * dv), 0.3f);
+        const auto alpha = rng.vec(size_t(N * H), 0.5f);
+        const auto beta_rh = rng.vec(size_t(N * R * H), 0.5f);
+        auto a = rng.vec(size_t(H), 0.2f);
+        for (float & x : a) x -= 1.5f;
+        const auto dt = rng.vec(size_t(H), 0.5f);
+        auto norm = rng.vec(size_t(H * dv), 0.1f);
+        for (float & x : norm) x += 1.0f;
+        const auto s0 = rng.vec(size_t(H * dk * dv), 0.1f);
+
+        // Permute v_rh [N, R, H, dv] -> v_hr [N, H, R, dv] and beta_rh [N, R, H] -> beta_hr [N, H, R].
+        std::vector<float> v_hr(v_rh.size()), beta_hr(beta_rh.size());
+        for (int t = 0; t < N; ++t) {
+            for (int r = 0; r < R; ++r) {
+                for (int h = 0; h < H; ++h) {
+                    const size_t rh = (size_t(t) * size_t(R) + size_t(r)) * size_t(H) + size_t(h);
+                    const size_t hr = (size_t(t) * size_t(H) + size_t(h)) * size_t(R) + size_t(r);
+                    std::memcpy(v_hr.data() + hr * size_t(dv), v_rh.data() + rh * size_t(dv), size_t(dv) * sizeof(float));
+                    beta_hr[hr] = beta_rh[rh];
+                }
+            }
+        }
+
+        DevBuf<float> dq(q.size()), dk_b(k.size()), dv_rh(v_rh.size()), dv_hr(v_hr.size()), dg(g.size());
+        DevBuf<float> dal(alpha.size()), dbe_rh(beta_rh.size()), dbe_hr(beta_hr.size());
+        DevBuf<float> da(a.size()), ddt(dt.size()), dnm(norm.size());
+        DevBuf<float> ds_ref(s0.size()), ds_got(s0.size()), do_ref(size_t(N * H * dv)), do_got(size_t(N * H * dv));
+        dq.upload(q); dk_b.upload(k); dv_rh.upload(v_rh); dv_hr.upload(v_hr); dg.upload(g);
+        dal.upload(alpha); dbe_rh.upload(beta_rh); dbe_hr.upload(beta_hr);
+        da.upload(a); ddt.upload(dt); dnm.upload(norm);
+
+        ds_ref.upload(s0);
+        gdp_recurrence_mamba2(dq.p, dk_b.p, dv_rh.p, dg.p, dal.p, dbe_rh.p, da.p, ddt.p, dnm.p,
+                              ds_ref.p, do_ref.p, H, dk, dv, R, decay_min, eps, N, nullptr, false, false);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto ref_o = do_ref.download(size_t(N * H * dv));
+        const auto ref_s = ds_ref.download(s0.size());
+
+        for (bool b_hr : {false, true}) {
+            ds_got.upload(s0);
+            gdp_recurrence_mamba2(dq.p, dk_b.p, dv_hr.p, dg.p, dal.p, b_hr ? dbe_hr.p : dbe_rh.p,
+                                  da.p, ddt.p, dnm.p, ds_got.p, do_got.p,
+                                  H, dk, dv, R, decay_min, eps, N, nullptr, /*v_hr_order=*/true, b_hr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto got_o = do_got.download(size_t(N * H * dv));
+            const auto got_s = ds_got.download(s0.size());
+            CHECK(max_diff(got_o, ref_o) < 1e-6);
+            CHECK(max_diff(got_s, ref_s) < 1e-6);
+        }
+        std::fprintf(stderr, "nemochonk-cuda: GDP HR-order (%s %dx%dx%d) EXACT\n", tag, H, dk, dv);
+    };
+    run_case(40, 128, 64, "128x64");
+    run_case(4, 32, 16, "generic");
+}
+
 }  // namespace
 
 int main() {
@@ -1681,6 +1745,7 @@ int main() {
     test_argmax_finite_rows();
     test_layernorm_production_dim();
     test_gdp_128x64_production_shape();
+    test_gdp_hr_order();
     test_dsa_indexer_and_sparse_mqa();
     test_dsa_flash_32x256_and_128x8();
     test_2mat_host_tier_cpu_exec_mxfp4();

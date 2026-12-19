@@ -566,6 +566,8 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
                   cfg.gdp_conv_k, cfg.gdp_r, cfg.n_expert, cfg.n_expert_used, cfg.n_expert_shared,
                   cfg.moe_latent_dim, cfg.ff_dense_default, cfg.ff_exp_default, cfg.vocab,
                   cfg.expert_weights_norm ? 1 : 0, cfg.router_bias_on_logits ? 1 : 0,
+                  cfg.gdp_v_hr_order ? 1 : 0, cfg.gdp_beta_hr_order ? 1 : 0,
+                  cfg.mtp_blk_layout ? 1 : 0,
                   int(nemochonk_eos_id(g, cfg))}) {
         add_u32(uint32_t(v));
     }
@@ -583,6 +585,7 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
     add_u32(nemochonk_prompt_reuse(o) ? 1u : 0u);
     add_u32(cfg.has_mtp ? 1u : 0u);
     add_u32(uint32_t(cfg.mtp_depth));
+    add_u32(!o.draft_model.empty() ? 1u : 0u);
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
     std::vector<uint64_t> ranks(mine.size() * size_t(comm.world()));
     comm.ctl_all_gather(mine.data(), ranks.data(), sizeof mine);
@@ -704,9 +707,20 @@ void register_builtin_engines() {
                          tqllm::require_mma("NemoChonk (CUDA engine)");
                          if (o.split_experts || (o.tp_world > 1 && !o.split_layers))
                              throw std::invalid_argument("NemoChonk uses --split layer for multiple GPUs");
-                         if (!o.draft_model.empty() || !o.lora.empty())
-                             throw std::invalid_argument("NemoChonk does not support -md or --lora yet");
-                         const GgufFile g = gguf_open(m);
+                         if (!o.lora.empty())
+                             throw std::invalid_argument("NemoChonk does not support --lora yet");
+                         if (!o.draft_model.empty() && o.no_mtp)
+                             throw std::invalid_argument("NemoChonk: -md and --no-mtp are exclusive");
+                         GgufFile g = gguf_open(m);
+                         std::string sidecar = o.draft_model;
+                         if (sidecar.empty() && !o.no_mtp) {
+                             const NemoChonkConfig base_cfg = nemochonk_parse_config(g);
+                             if (!base_cfg.has_mtp) sidecar = nemochonk_discover_mtp_sidecar(m);
+                         }
+                         if (!sidecar.empty()) {
+                             nemochonk_overlay_mtp_gguf(g, sidecar);
+                             std::fprintf(stderr, "nemochonk: loaded MTP sidecar %s\n", sidecar.c_str());
+                         }
                          const NemoChonkConfig cfg = nemochonk_parse_config(g);
                          nemochonk_validate_schema(g, cfg);
                          const bool use_mtp = nemochonk_use_mtp(cfg, o);

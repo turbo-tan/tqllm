@@ -1216,4 +1216,73 @@ void x3_matmul_block(const X3BodyView & w, const X3PackedInput & xp, int blk128,
     x3_matmul_block_scalar(w, xp, blk128, y_blk_ptrs);
 }
 
+void x3_dequant_f32(const X3BodyView & w, float * out_row_major) {
+    if (!w.trellis || !w.suh || !w.svh || !out_row_major || w.kh < 2 || w.kh > 12 ||
+        w.rows <= 0 || w.cols <= 0 || (w.rows & 127) != 0 || (w.cols & 127) != 0) {
+        throw std::invalid_argument("cpu_x3: invalid x3_dequant_f32 arguments");
+    }
+    const int words = 8 * w.kh;
+    const int tiles_n = w.rows / 16;
+    const int r_blks = w.rows / 128;
+    const int c_blks = w.cols / 128;
+    const float kinv = k_mul1_inv();
+    const float bias = 1024.0f * kinv + k_mul1_bias();
+
+    std::vector<float> blk(128u * 128u);
+    float col_tmp[128];
+    float su_blk[128], sv_blk[128];
+
+    for (int rb = 0; rb < r_blks; ++rb) {
+        const int r_base = rb * 128;
+        for (int r = 0; r < 128; ++r) sv_blk[r] = h2f(w.svh[size_t(r_base + r)]);
+        for (int cb = 0; cb < c_blks; ++cb) {
+            const int c_base = cb * 128;
+            for (int c = 0; c < 128; ++c) su_blk[c] = h2f(w.suh[size_t(c_base + c)]);
+
+            for (int ktl = 0; ktl < 8; ++ktl) {
+                const int kt = cb * 8 + ktl;
+                for (int ntl = 0; ntl < 8; ++ntl) {
+                    const int nt = rb * 8 + ntl;
+                    const uint32_t * tile = reinterpret_cast<const uint32_t *>(
+                        w.trellis + size_t(kt * tiles_n + nt) * size_t(words));
+                    for (int lane = 0; lane < 32; ++lane) {
+                        uint32_t win[8];
+                        mul1_extract8_generic(tile, w.kh, lane * 8, win);
+                        const int c = lane >> 2;
+                        const int rp = lane & 3;
+                        const int k_idx[4] = {rp * 2, rp * 2 + 1, rp * 2 + 8, rp * 2 + 9};
+                        float vals[8];
+                        for (int q = 0; q < 8; ++q) {
+                            const uint32_t p = win[q] * kMul1Const;
+                            const float bs = float((p & 255u) + ((p >> 8) & 255u) + ((p >> 16) & 255u) + (p >> 24));
+                            vals[q] = bs * kinv + bias;
+                        }
+                        float * row0 = blk.data() + size_t(ntl * 16 + c) * 128u + size_t(ktl * 16);
+                        float * row1 = blk.data() + size_t(ntl * 16 + c + 8) * 128u + size_t(ktl * 16);
+                        for (int q = 0; q < 4; ++q) {
+                            row0[k_idx[q]] = vals[q];
+                            row1[k_idx[q]] = vals[q + 4];
+                        }
+                    }
+                }
+            }
+
+            // Right-multiply by H128 (along each row of the 128x128 block).
+            for (int r = 0; r < 128; ++r) {
+                had128_scalar(blk.data() + size_t(r) * 128u);
+            }
+            // Left-multiply by H128 (along each column) and apply diag(svh) * (.) * diag(suh).
+            for (int c = 0; c < 128; ++c) {
+                for (int r = 0; r < 128; ++r) col_tmp[r] = blk[size_t(r) * 128u + size_t(c)];
+                had128_scalar(col_tmp);
+                const float su = su_blk[c];
+                for (int r = 0; r < 128; ++r) {
+                    out_row_major[size_t(r_base + r) * size_t(w.cols) + size_t(c_base + c)] =
+                        col_tmp[r] * sv_blk[r] * su;
+                }
+            }
+        }
+    }
+}
+
 }}  // namespace tqllm::cpu

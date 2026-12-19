@@ -119,6 +119,8 @@ struct NemoChonkConfig {
     int gdp_conv_k = 4;       // ssm.conv_kernel
     int gdp_r = 3;            // num_householder
     float gdp_decay_min = 0.0f;  // < 0 clamps decay g to [gdp_decay_min, 0]
+    bool gdp_v_hr_order = false;     // true when attn_v + v_conv1d stay in Mistral (H, R, dv) order (e.g. EXL3 dv=64)
+    bool gdp_beta_hr_order = false;  // true when ssm_beta stays in Mistral (H, R) order (e.g. EXL3 w_beta)
 
     // Wide Residual (Hyper-Connections)
     int hc_mult = 3;
@@ -159,11 +161,19 @@ void nemochonk_validate_schema(const GgufFile & g, const NemoChonkConfig & cfg);
 
 // Shared load-time normalization helpers (handle both Maya raw weights and LlamaCpp pre-transformed weights).
 std::vector<float> nemochonk_read_f32_tensor(const GgufFile & g, const std::string & name);
+void nemochonk_dequant_x3_records(const void * raw, size_t raw_bytes, float * dst, int64_t rows, int64_t cols,
+                                  const std::string & name);
 std::vector<float> nemochonk_load_hc_read(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
 std::vector<float> nemochonk_load_hc_write(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
 std::vector<float> nemochonk_load_hc_mix(const GgufFile & g, const NemoChonkConfig & cfg, int blk, NemoChonkRole role);
 std::vector<float> nemochonk_load_ssm_a(const GgufFile & g, const NemoChonkConfig & cfg, int blk);
 std::vector<float> nemochonk_load_conv1d(const GgufFile & g, const NemoChonkConfig & cfg, int blk);
+
+// Auto-discover a single sibling *-MTP.gguf / mtp.gguf in a HF folder ("" if none; throws if >1 match).
+std::string nemochonk_discover_mtp_sidecar(const std::string & model_path);
+
+// Overlay an external sidecar MTP GGUF (single or split) onto an open LlamaCpp-dialect NemoChonk GgufFile.
+void nemochonk_overlay_mtp_gguf(GgufFile & base, const std::string & mtp_path);
 
 // Permute rows from Mistral (H, R, block_rows) -> canonical (R, H, block_rows) on raw row-major bytes.
 std::vector<char> nemochonk_reorder_householder_bytes(const std::vector<char> & raw, size_t row_bytes,

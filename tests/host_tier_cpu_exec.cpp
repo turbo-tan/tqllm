@@ -800,6 +800,150 @@ void test_clamped_relu_sqr_down_col_major() {
     }
 }
 
+void test_x3_clamped_relu_sqr() {
+    uint32_t s = 0x243F6A88u;
+    auto lcg = [&]() -> uint32_t { s = s * 1664525u + 1013904223u; return s; };
+    auto f2h = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, 4);
+        const uint32_t sign = (u >> 16) & 0x8000u;
+        int exp = int((u >> 23) & 0xFFu) - 127 + 15;
+        const uint32_t frac = (u >> 13) & 0x3FFu;
+        if (exp <= 0) return uint16_t(sign);
+        if (exp >= 31) return uint16_t(sign | 0x7C00u);
+        return uint16_t(sign | (uint32_t(exp) << 10) | frac);
+    };
+    auto bf2f = [](uint16_t b) {
+        const uint32_t u = uint32_t(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    };
+    auto fill_x3 = [&](int rows, int cols, int kh) {
+        const size_t tb = size_t(rows / 16) * size_t(cols / 16) * size_t(8 * kh) * 2u;
+        const size_t bb = tb + (size_t(rows) + size_t(cols)) * 2u;
+        std::vector<char> out(bb);
+        auto * u16 = reinterpret_cast<uint16_t *>(out.data());
+        for (size_t i = 0; i < tb / 2u; ++i) u16[i] = uint16_t(lcg() >> 16);
+        for (size_t i = tb / 2u; i < bb / 2u; ++i)
+            u16[i] = f2h(0.20f + float(lcg() & 255u) * (0.60f / 255.0f));
+        return out;
+    };
+
+    constexpr int H = 256, F = 512, N_TOK = 10;
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.008f;
+
+    HostTierCpuExec exec1(H, F, 1);
+    HostTierCpuExec exec4(H, F, 4);
+
+    // Test both KH=6 (3.0 bpw K-sliced streaming fast path) and KH=8 (4.0 bpw non-K-slice fallback).
+    for (int kh : {6, 8}) {
+        const auto u0 = fill_x3(F, H, kh), d0 = fill_x3(H, F, kh);
+        const auto u1 = fill_x3(F, H, kh), d1 = fill_x3(H, F, kh);
+        std::vector<char> blk0, blk1;
+        blk0.insert(blk0.end(), u0.begin(), u0.end());
+        blk0.insert(blk0.end(), d0.begin(), d0.end());
+        blk1.insert(blk1.end(), u1.begin(), u1.end());
+        blk1.insert(blk1.end(), d1.begin(), d1.end());
+
+        HostTierCpuLayerDesc desc{};
+        desc.gate_type = 0;
+        desc.up_type = GGML_X3;
+        desc.down_type = GGML_X3;
+        desc.piece[2] = u0.size();
+        desc.piece[4] = d0.size();
+        desc.activation = HostTierMoeAct::ClampedReluSqr;
+        desc.relu_clamp = 16.0f;
+        check(HostTierCpuExec::supports_layer(desc, H, F), "supports 2-mat ClampedReluSqr GGML_X3");
+
+        for (int nt : {1, 4, 10}) {
+            std::vector<HostTierCpuAssignment> asgs;
+            int row = 0;
+            for (int t = 0; t < nt; ++t) asgs.push_back({t, row++, 0, blk0.data()});
+            asgs.push_back({0, row++, 1, blk1.data()});
+
+            std::vector<uint16_t> o1(size_t(row) * size_t(H), 0xA5A5u);
+            std::vector<uint16_t> o4(size_t(row) * size_t(H), 0x5A5Au);
+            std::vector<uint16_t> o4b(size_t(row) * size_t(H), 0x3C3Cu);
+            exec1.run(desc, x.data(), N_TOK, asgs.data(), row, o1.data());
+            exec4.run(desc, x.data(), N_TOK, asgs.data(), row, o4.data());
+            exec4.run(desc, x.data(), N_TOK, asgs.data(), row, o4b.data());
+            check(o4 == o4b, "2-mat X3 ClampedReluSqr repeated 4t bit-identical");
+            if (kh < 4 || kh > 6) {
+                check(o1 == o4, "2-mat X3 ClampedReluSqr 1t == 4t bit-identical");
+            } else {
+                double e2 = 0.0, r2 = 0.0;
+                for (size_t i = 0; i < o1.size(); ++i) {
+                    const double a = bf2f(o1[i]), b = bf2f(o4[i]);
+                    e2 += (a - b) * (a - b);
+                    r2 += a * a;
+                }
+                check(std::sqrt(e2 / std::max(1e-12, r2)) < 1e-3,
+                      "2-mat X3 ClampedReluSqr 4t matches 1t within FP32 K-slice tolerance");
+            }
+
+            // Scalar reference for expert 0, token 0.
+            cpu::X3BodyView vu{}, vd{};
+            check(cpu::x3_body_parse(u0.data(), u0.size(), F, H, vu), "parse u0");
+            check(cpu::x3_body_parse(d0.data(), d0.size(), H, F, vd), "parse d0");
+            const float * x0p = x.data();
+            cpu::X3PackedInput xu;
+            cpu::x3_pack_inputs(&x0p, 1, vu.suh, H, xu);
+            std::vector<float> hid(F, 0.0f);
+            for (int b = 0; b < F / 128; ++b) {
+                float * yp = hid.data() + b * 128;
+                cpu::x3_matmul_block_scalar(vu, xu, b, &yp);
+            }
+            for (float & v : hid) {
+                if (v <= 0.0f) v = 0.0f;
+                else { const float c = 16.0f * std::tanh(v / 16.0f); v = c * c; }
+            }
+            const float * hp = hid.data();
+            cpu::X3PackedInput xd;
+            cpu::x3_pack_inputs(&hp, 1, vd.suh, F, xd);
+            std::vector<float> ref(H, 0.0f);
+            for (int b = 0; b < H / 128; ++b) {
+                float * yp = ref.data() + b * 128;
+                cpu::x3_matmul_block_scalar(vd, xd, b, &yp);
+            }
+            double se = 0.0, sr = 0.0;
+            for (int i = 0; i < H; ++i) {
+                const double g = bf2f(o4[size_t(i)]);
+                const double r = ref[size_t(i)];
+                check(std::isfinite(g) && std::isfinite(r), "2-mat X3 outputs finite");
+                se += (g - r) * (g - r);
+                sr += r * r;
+            }
+            check(sr > 0.0 && std::sqrt(se / sr) < 8e-3, "2-mat X3 ClampedReluSqr matches scalar reference");
+        }
+
+        // Edge relu_clamp checks: tiny clamp suppresses magnitude; huge clamp preserves non-zero finite output.
+        for (float rc : {1e-6f, 1e8f}) {
+            HostTierCpuLayerDesc d_rc = desc;
+            d_rc.relu_clamp = rc;
+            HostTierCpuAssignment a0{0, 0, 0, blk0.data()};
+            std::vector<uint16_t> out(H, 0);
+            exec4.run(d_rc, x.data(), 1, &a0, 1, out.data());
+            float max_v = 0.0f;
+            for (int i = 0; i < H; ++i) {
+                const float v = bf2f(out[size_t(i)]);
+                check(std::isfinite(v), "2-mat X3 edge rclamp finite");
+                max_v = std::max(max_v, std::fabs(v));
+            }
+            if (rc < 1e-4f) check(max_v < 1e-6f, "2-mat X3 tiny rclamp clamps output");
+            else check(max_v > 1e-4f, "2-mat X3 large rclamp avoids underflow");
+        }
+
+        if (kh == 6) {
+            const auto tc = exec4.calibrate(desc);
+            check(tc.valid() && tc.vec_width == 6 && tc.estimate_ms(1) > 0.0 &&
+                      tc.estimate_ms(6) >= tc.estimate_ms(1) && tc.estimate_ms(7) > tc.estimate_ms(6),
+                  "calibrate valid & monotonic for 2-mat X3 KH=6 ClampedReluSqr");
+        }
+    }
+}
+
 }  // namespace
 
 int main() try {
@@ -813,6 +957,7 @@ int main() try {
     test_heterogeneous_bank_formats();
     test_calibrate();
     test_clamped_relu_sqr_down_col_major();
+    test_x3_clamped_relu_sqr();
     std::puts("host_tier_cpu_exec: ok");
     return 0;
 } catch (const std::exception & e) {

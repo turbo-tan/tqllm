@@ -162,6 +162,14 @@ std::vector<float> NemoChonkCpuRef::read_matrix_f32(int blk, NemoChonkRole role,
 std::vector<float> NemoChonkCpuRef::read_expert_f32(int blk, NemoChonkRole role, int expert) const {
     const std::string name = nemochonk_tensor_name(cfg_, blk, role);
     const auto & t = g_.tensors.at(name);
+    if (t.type == GGML_X3 && t.make_slice) {
+        const auto raw = t.make_slice(uint64_t(expert));
+        const size_t cols = size_t(t.ne[0]);
+        const size_t rows = size_t(t.ne[1]);
+        std::vector<float> out(rows * cols);
+        nemochonk_dequant_x3_records(raw.data(), raw.size(), out.data(), int64_t(rows), int64_t(cols), name);
+        return out;
+    }
     const GgufTensor sl = gguf_expert_slice(t, uint64_t(expert), name);
     const auto raw = g_.read(sl);
     const size_t ne = size_t(sl.ne[0]) * size_t(sl.ne[1]);
@@ -186,7 +194,7 @@ std::vector<float> NemoChonkCpuRef::load_embed_rows(const std::vector<int32_t> &
         t.gather(ids, out.data());
         return out;
     }
-    if (!t.built()) {
+    if (!t.built() && t.type != GGML_X3) {
         for (size_t i = 0; i < T; ++i) {
             read_rows_from_file(g_, t, size_t(tokens[i]), 1, H, out.data() + i * H);
         }
@@ -205,7 +213,7 @@ std::vector<float> NemoChonkCpuRef::apply_output_head(const float * x_norm, size
     const size_t H = size_t(cfg_.hidden);
     const size_t V = size_t(cfg_.vocab);
     std::vector<float> logits(T * V);
-    if (!t.built()) {
+    if (!t.built() && t.type != GGML_X3) {
         constexpr size_t kChunk = 4096;
         std::vector<float> chunk_w(std::min(V, kChunk) * H);
         std::vector<float> chunk_y(T * std::min(V, kChunk));
@@ -333,14 +341,16 @@ void NemoChonkCpuRef::run_gdp(int blk, const float * x, size_t T, GdpState & st,
 
             // R Householder delta updates
             for (size_t r = 0; r < R; ++r) {
-                const float * kr = k_act + (r * H + h) * dk;
-                const float * vr = v_act + (r * H + h) * dv;
+                const size_t rh = r * H + h;
+                const size_t hr = h * R + r;
+                const float * kr = k_act + rh * dk;
+                const float * vr = v_act + (cfg_.gdp_v_hr_order ? hr : rh) * dv;
                 double ss = 0.0;
                 for (size_t i = 0; i < dk; ++i) ss += double(kr[i]) * double(kr[i]);
                 const float inv_k = float(1.0 / std::sqrt(ss + double(kGdpL2Eps)));
                 for (size_t i = 0; i < dk; ++i) k_norm[i] = kr[i] * inv_k;
 
-                const float beta = fn_sigmoid(beta_raw[t * R * H + r * H + h]);
+                const float beta = fn_sigmoid(beta_raw[t * R * H + (cfg_.gdp_beta_hr_order ? hr : rh)]);
                 std::fill(mem.begin(), mem.end(), 0.0f);
                 for (size_t i = 0; i < dk; ++i) {
                     const float ki = k_norm[i];

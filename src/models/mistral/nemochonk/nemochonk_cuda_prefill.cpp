@@ -80,8 +80,8 @@ bool NemoChonkCuda::prompt_wants_super_window(int total) const {
     if (total < kNemoChonkSuperMinSingleChunk || !has_mma_m16n8()) return false;
     bool local_has_partial = false;
     const bool can_super = scan_super_moe(local_has_partial);
-    const bool local_want_multi = local_has_partial && (!host_tier_enabled_in_bank || host_tier_scan_bypass);
-    const bool local_want_single = local_has_partial && host_tier_scan_bypass && host_tier_enabled_in_bank &&
+    const bool local_want_multi = local_has_partial && (!host_tier_enabled_in_bank || host_tier_partial_ram);
+    const bool local_want_single = local_has_partial && host_tier_partial_ram && host_tier_enabled_in_bank &&
                                    host_tier && bank && effective_sw_transient_slots() >= 2;
     const bool local_want = (total > chunk) ? local_want_multi : local_want_single;
     if (!tp || tp->world() <= 1) return can_super && local_want;
@@ -113,10 +113,11 @@ int NemoChonkCuda::choose_super_window(int total) const {
         if (dsa_idx_scores_cap < want_idx) lazy_idx_b = want_idx * sizeof(float);
     }
 
-    // Activate layer-outer super-window only when cold experts spill to NVMe/disk (no HostExpertTier or
-    // partial-RAM scan-bypass). When 100% of experts already live in pinned RAM (e.g. Nano 95B on 128 GiB),
-    // chunked prefill with concurrent async CPU-lane offload + zero streams_buf D2H/H2D is ~2x faster.
-    const bool local_needs_super = local_has_partial && (!host_tier_enabled_in_bank || host_tier_scan_bypass);
+    // Activate layer-outer super-window when cold experts spill to NVMe/disk (no HostExpertTier or
+    // partial-RAM, including disjoint L1+L2 copy-back where HostTier alone covers < 85% of experts).
+    // When 100% of experts already live in pinned RAM (e.g. Nano 95B on 128 GiB), chunked prefill
+    // with concurrent async CPU-lane offload + zero streams_buf D2H/H2D is ~2x faster.
+    const bool local_needs_super = local_has_partial && (!host_tier_enabled_in_bank || host_tier_partial_ram);
 
     const size_t free_vram = device_free_bytes();
     const size_t eff_free_vram = free_vram > (unbuilt_bank_b + lazy_idx_b)
@@ -129,7 +130,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
 
     const size_t max_slot_b = max_moe_slot_bytes;
     const size_t stride_est = max_slot_b ? ((max_slot_b + 4095u) & ~size_t(4095u)) : 0u;
-    const int scr_half_est = (bank && host_tier_scan_bypass && host_tier_enabled_in_bank && host_tier)
+    const int scr_half_est = (bank && host_tier_partial_ram && host_tier_enabled_in_bank && host_tier)
                                  ? (effective_sw_transient_slots() / 2)
                                  : 0;
     const int target_wave = (scr_half_est > 0 && stride_est > 0)
@@ -146,7 +147,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
                                          ? 2u * uint64_t(scr_half_est) * uint64_t(stride_est)
                                          : 0u;
     const bool single_mode = (total <= chunk);
-    const bool local_wants_single = single_mode && local_has_partial && host_tier_scan_bypass && scr_half_est > 0;
+    const bool local_wants_single = single_mode && local_has_partial && host_tier_partial_ram && scr_half_est > 0;
 
     auto try_win = [&](uint64_t ring_b, bool single) {
         return nemochonk_choose_super_window(total, chunk, max_win, cfg.hidden, cfg.hc_mult,
@@ -204,7 +205,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         const int E = cfg.n_expert, K = cfg.n_expert_used, F = cfg.ff_exp_default;
         const size_t h_stride = size_t(S) * size_t(H);
         const size_t max_slot_b = max_moe_slot_bytes;
-        const int nvme_wave_slots = (bank && host_tier_scan_bypass && host_tier_enabled_in_bank && host_tier)
+        const int nvme_wave_slots = (bank && host_tier_partial_ram && host_tier_enabled_in_bank && host_tier)
                                         ? (effective_sw_transient_slots() / 2)
                                         : 0;
 
@@ -443,7 +444,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         // reads ONLY confirmed-active cold experts of the current MoE layer into free HostTier blocks
         // and both nvme_stage[0..1] pre-wave buffers in parallel with Pass A (mixer + shared FFN).
         // Zero blind reads, zero wasted NVMe I/O, and multi-GPU NVMe stays strictly serialized after R0 relay.
-        const bool can_pass_a_nvme = sp.nvme_stage_ready && host_tier_scan_bypass &&
+        const bool can_pass_a_nvme = sp.nvme_stage_ready && host_tier_partial_ram &&
                                      host_tier_enabled_in_bank && host_tier && bank &&
                                      (bank->transient_scratch_slots() >= 2);
         SuperReadIntoGuard pass_a_guard{bank.get(), {}};
@@ -1117,7 +1118,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     bool bootstrapped_cold = false;
                     int seed_lot_n = 0;
                     std::vector<uint8_t> in_seed(size_t(E), 0u);
-                    if (!ready && sp.nvme_stage_ready && host_tier_scan_bypass &&
+                    if (!ready && sp.nvme_stage_ready && host_tier_partial_ram &&
                         host_tier_enabled_in_bank && host_tier && bank->transient_scratch_slots() >= 2 &&
                         !cold_uniq.empty()) {
                         if (pass_a_guard.job.active) finish_pass_a_job(/*record_wait=*/true, /*preserve_pre_slot=*/true);
@@ -1145,7 +1146,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                               ? bank->transient_scratch_slots()
                                               : 0;
                     const int scr_half = scr_slots / 2;
-                    const bool use_nvme_pipe = sp.nvme_stage_ready && host_tier_scan_bypass &&
+                    const bool use_nvme_pipe = sp.nvme_stage_ready && host_tier_partial_ram &&
                                                scr_half > 0 && sp.nvme_wave_cap >= scr_half &&
                                                size_t(mi) < moe_slot_bytes.size() &&
                                                moe_slot_bytes[size_t(mi)] > 0 &&

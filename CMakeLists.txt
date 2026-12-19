@@ -442,6 +442,7 @@ if(OpenMP_CXX_FOUND)
   target_link_libraries(tqllm-nemochonk-host PUBLIC OpenMP::OpenMP_CXX)
 endif()
 if(NOT TQLLM_CUDA)
+  target_sources(tqllm-nemochonk-host PRIVATE src/experts/cpu_x3.cpp)
   target_sources(tqllm-nemochonk-host INTERFACE $<TARGET_OBJECTS:tqllm-dequant-host>)
 endif()
 add_executable(nemochonk-ref tools/nemochonk_ref.cpp)
@@ -523,7 +524,8 @@ if(TQLLM_CUDA)
     src/models/deepseek/ds41/ds41_dspark_kernels.cu)
   target_sources(tqllm PRIVATE src/models/mistral/nemochonk/nemochonk_cuda.cpp src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
     src/models/mistral/nemochonk/nemochonk_kv.cpp src/models/mistral/nemochonk/nemochonk_host_tier.cpp src/models/mistral/nemochonk/nemochonk_cuda_mtp.cpp
-    src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
+    src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp src/models/mistral/nemochonk/nemochonk_cuda_moe.cpp
+    src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
     src/models/mistral/nemochonk/nemochonk_kernels.cu
     src/models/mistral/nemochonk/nemochonk_gdp.cu src/models/mistral/nemochonk/nemochonk_attn.cu)
   if(BUILD_TESTING)

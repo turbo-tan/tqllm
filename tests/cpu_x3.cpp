@@ -142,12 +142,55 @@ void test_kh_vs_scalar(int kh, int m) {
     }
 }
 
+void test_dequant_f32(int kh) {
+    constexpr int R = 256, C = 256;
+    const size_t words = size_t(8 * kh);
+    const size_t tb = size_t(R / 16) * size_t(C / 16) * words * 2u;
+    const size_t body_bytes = tb + (size_t(R) + size_t(C)) * 2u;
+    std::vector<uint16_t> buf(body_bytes / 2u);
+    for (size_t i = 0; i < tb / 2u; ++i) buf[i] = uint16_t(lcg() >> 16);
+    for (size_t i = tb / 2u; i < buf.size(); ++i)
+        buf[i] = f32_to_fp16(0.25f + float(lcg() & 255u) * (0.75f / 255.0f));
+
+    X3BodyView view;
+    check(x3_body_parse(buf.data(), body_bytes, R, C, view), "dequant parse body");
+    std::vector<float> w_f32(size_t(R) * size_t(C), 0.0f);
+    x3_dequant_f32(view, w_f32.data());
+
+    std::vector<float> x(C);
+    for (int k = 0; k < C; ++k) x[size_t(k)] = float(int(lcg() & 511u) - 256) * 0.01f;
+    const float * xp_ptr = x.data();
+    X3PackedInput xp;
+    x3_pack_inputs(&xp_ptr, 1, view.suh, C, xp);
+
+    std::vector<float> y_ref(R, 0.0f);
+    for (int blk = 0; blk < R / 128; ++blk) {
+        float * rp = y_ref.data() + blk * 128;
+        x3_matmul_block_scalar(view, xp, blk, &rp);
+    }
+    double e2 = 0.0, r2 = 0.0;
+    for (int r = 0; r < R; ++r) {
+        double acc = 0.0;
+        for (int c = 0; c < C; ++c) acc += double(w_f32[size_t(r) * size_t(C) + size_t(c)]) * double(x[size_t(c)]);
+        check(std::isfinite(acc), "dequant matvec finite");
+        const double d = acc - double(y_ref[size_t(r)]);
+        e2 += d * d;
+        r2 += double(y_ref[size_t(r)]) * double(y_ref[size_t(r)]);
+    }
+    const double rel = std::sqrt(e2 / std::max(r2, 1e-30));
+    if (rel >= 1e-5) {
+        throw std::runtime_error("cpu_x3 dequant_f32 mismatch kh=" + std::to_string(kh) +
+                                 " rel_rms=" + std::to_string(rel));
+    }
+}
+
 }  // namespace
 
 int main() try {
     test_body_parse();
     for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) {
         for (int m : {1, 2, 3, 4, 5, 6, 7}) test_kh_vs_scalar(kh, m);
+        test_dequant_f32(kh);
     }
     std::puts("cpu_x3: ok");
     return 0;

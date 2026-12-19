@@ -66,4 +66,7 @@ void x3_matmul_block(const X3BodyView & w, const X3PackedInput & xp, int blk128,
 // Portable scalar reference for one 128-row output block (also used on CPUs without AVX2+FMA).
 void x3_matmul_block_scalar(const X3BodyView & w, const X3PackedInput & xp, int blk128, float * const * y_blk_ptrs);
 
+// Reconstructs a uniform X3 mul1 body into row-major FP32 [rows, cols] (exact against x3_matmul_block_scalar).
+void x3_dequant_f32(const X3BodyView & w, float * out_row_major);
+
 }}  // namespace tqllm::cpu
