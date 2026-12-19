@@ -1051,6 +1051,10 @@ void quantize_x_prepare(Xq & out, int cols, int block) {
     out.d.resize(size_t(nb));
     out.sum16.resize(size_t(nb) * size_t(sum_count));
     out.qk.clear();
+    out.mx_slo.clear();
+    out.mx_shi.clear();
+    out.mx_alo.clear();
+    out.mx_ahi.clear();
 }
 
 void quantize_x_range(const float * x, int col0, int len, Xq & out) {
@@ -1077,6 +1081,33 @@ void quantize_x_range(const float * x, int col0, int len, Xq & out) {
 void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk) {
     quantize_x_prepare(out, cols, block);
     quantize_x_range(x, 0, cols, out);
+    if (block == 32 && cols > 0 && (cols & 63) == 0) {
+        const size_t half = size_t(cols >> 1);
+        out.mx_slo.resize(half);
+        out.mx_shi.resize(half);
+        out.mx_alo.resize(half);
+        out.mx_ahi.resize(half);
+        const int8_t * q = out.q.data();
+        const int blocks = cols >> 5;
+        for (int b = 0; b < blocks; b += 2) {
+            const int8_t * p0 = q + b * 32;
+            const int8_t * p1 = p0 + 32;
+            const int dst = b * 16;
+            for (int i = 0; i < 16; ++i) {
+                const int8_t v0l = p0[i], v0h = p0[16 + i];
+                const int8_t v1l = p1[i], v1h = p1[16 + i];
+                out.mx_slo[size_t(dst + i)] = v0l;
+                out.mx_slo[size_t(dst + 16 + i)] = v1l;
+                out.mx_shi[size_t(dst + i)] = v0h;
+                out.mx_shi[size_t(dst + 16 + i)] = v1h;
+                out.mx_alo[size_t(dst + i)] = uint8_t(v0l < 0 ? -int(v0l) : int(v0l));
+                out.mx_alo[size_t(dst + 16 + i)] = uint8_t(v1l < 0 ? -int(v1l) : int(v1l));
+                out.mx_ahi[size_t(dst + i)] = uint8_t(v0h < 0 ? -int(v0h) : int(v0h));
+                out.mx_ahi[size_t(dst + 16 + i)] = uint8_t(v1h < 0 ? -int(v1h) : int(v1h));
+            }
+        }
+        return;
+    }
     if (!fill_qk || block != 256) return;
     // K order (kpack.hpp): per 64 values, byte i of each 32-value group's nibbles holds element P(i) (low) and P(i) + 4
     out.qk.resize(size_t(cols));

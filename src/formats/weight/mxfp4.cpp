@@ -7,6 +7,9 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
+#if defined(__x86_64__) && !defined(_MSC_VER)
+#include <immintrin.h>
+#endif
 
 namespace tqllm::formats {
 namespace {
@@ -32,6 +35,54 @@ void split_mxfp4_row(const char * src, int nb, char * wd, char * ad) {
     }
 }
 
+#if defined(__x86_64__) && !defined(_MSC_VER)
+__attribute__((target("avx2")))
+void split_mxfp4_blocks_nt_avx2(const char * raw, int rows, int cols, char * dst_w, char * dst_aux) {
+    const int nb = cols >> 5;
+    const size_t row_raw = size_t(nb) * 17u;
+    const size_t row_w = size_t(nb) * 16u;
+    const size_t row_a = size_t(nb);
+    const bool stream_w = ((reinterpret_cast<uintptr_t>(dst_w) & 31u) == 0) && ((row_w & 31u) == 0);
+    if (!stream_w) {
+        for (int r = 0; r < rows; ++r)
+            split_mxfp4_row(raw + size_t(r) * row_raw, nb, dst_w + size_t(r) * row_w, dst_aux + size_t(r) * row_a);
+        return;
+    }
+    for (int r = 0; r < rows; ++r) {
+        const char * src = raw + size_t(r) * row_raw;
+        char * wd = dst_w + size_t(r) * row_w;
+        char * ad = dst_aux + size_t(r) * row_a;
+        int b = 0;
+        for (; b + 4 <= nb; b += 4) {
+            const char * s0 = src + size_t(b) * 17u;
+            const char sc[4] = {s0[0], s0[17], s0[34], s0[51]};
+            std::memcpy(ad + b, sc, 4);
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 1));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 18));
+            const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 35));
+            const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 52));
+            char * w0 = wd + size_t(b) * 16u;
+            _mm256_stream_si256(reinterpret_cast<__m256i *>(w0), _mm256_set_m128i(v1, v0));
+            _mm256_stream_si256(reinterpret_cast<__m256i *>(w0 + 32), _mm256_set_m128i(v3, v2));
+        }
+        for (; b + 2 <= nb; b += 2) {
+            const char * s0 = src + size_t(b) * 17u;
+            ad[b] = s0[0];
+            ad[b + 1] = s0[17];
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 1));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s0 + 18));
+            _mm256_stream_si256(reinterpret_cast<__m256i *>(wd + size_t(b) * 16u), _mm256_set_m128i(v1, v0));
+        }
+        for (; b < nb; ++b) {
+            const char * blk = src + size_t(b) * 17u;
+            ad[b] = blk[0];
+            std::memcpy(wd + size_t(b) * 16u, blk + 1, 16);
+        }
+    }
+    _mm_sfence();
+}
+#endif
+
 void split_mxfp4_blocks(const char * raw, int rows, int cols, char * dst_w, char * dst_aux) {
     const int nb = cols >> 5;
     const size_t row_raw = size_t(nb) * 17u;
@@ -43,6 +94,13 @@ void split_mxfp4_blocks(const char * raw, int rows, int cols, char * dst_w, char
 }
 
 void split_mxfp4_blocks_serial(const char * raw, int rows, int cols, char * dst_w, char * dst_aux) {
+#if defined(__x86_64__) && !defined(_MSC_VER)
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2 && size_t(rows) * size_t(cols >> 1) >= 65536u) {
+        split_mxfp4_blocks_nt_avx2(raw, rows, cols, dst_w, dst_aux);
+        return;
+    }
+#endif
     const int nb = cols >> 5;
     const size_t row_raw = size_t(nb) * 17u;
     const size_t row_w = size_t(nb) * 16u;

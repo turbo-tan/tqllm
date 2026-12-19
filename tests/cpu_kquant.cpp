@@ -362,6 +362,27 @@ int main() {
                 tqllm::cpu::kq_matmul(tqllm::cpu::kMxfp4Split, w.data(), nullptr, C, xp.data(), 1, r0, r1, &yp0);
             } catch (const std::invalid_argument &) { threw = true; }
             if (!threw) { std::fprintf(stderr, "FAIL kMxfp4Split null aux did not throw\n"); ++failures; }
+            // Verify fast AVX2+FMA mxfp4_split_matmul_fma matches bit-exact kMxfp4Split within 1e-5 across m=1..7.
+            for (int m = 1; m <= M; ++m) {
+                std::vector<std::vector<float>> y_ref(size_t(m), std::vector<float>(size_t(r1 - r0)));
+                std::vector<std::vector<float>> y_fma(size_t(m), std::vector<float>(size_t(r1 - r0)));
+                std::vector<float *> yrp(static_cast<size_t>(m), nullptr), yfp(static_cast<size_t>(m), nullptr);
+                for (int j = 0; j < m; ++j) { yrp[size_t(j)] = y_ref[size_t(j)].data(); yfp[size_t(j)] = y_fma[size_t(j)].data(); }
+                tqllm::cpu::kq_matmul(tqllm::cpu::kMxfp4Split, w.data(), aux.data(), C, xp.data(), m, r0, r1, yrp.data());
+                tqllm::cpu::mxfp4_split_matmul_fma(w.data(), aux.data(), C, xp.data(), m, r0, r1, yfp.data());
+                for (int j = 0; j < m; ++j) {
+                    for (int r = 0; r < r1 - r0; ++r) {
+                        const float ref_v = y_ref[size_t(j)][size_t(r)];
+                        const float got_v = y_fma[size_t(j)][size_t(r)];
+                        if (!std::isfinite(got_v) || std::fabs(got_v - ref_v) > 1e-5f * std::max(1.0f, std::fabs(ref_v))) {
+                            std::fprintf(stderr, "FAIL mxfp4_split_matmul_fma m=%d tok=%d r=%d: got=%g ref=%g\n",
+                                         m, j, r, got_v, ref_v);
+                            ++failures;
+                            break;
+                        }
+                    }
+                }
+            }
         }
         // kQ8e vs Q8_0 (8)
         {
@@ -480,6 +501,181 @@ int main() {
                 ++failures;
             }
         }
+    }
+    {  // Column-major split MXFP4: mxfp4_raw_to_col bit-exactness + build_sparse_mxfp4_act + mxfp4_col_sparse_matmul.
+        static constexpr float kE2m1[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+        };
+        auto e8m0_f32 = [](uint8_t e) -> float {
+            const uint32_t bits = (e >= 2u) ? (uint32_t(e - 1u) << 23) : (uint32_t(e + 1u) << 21);
+            float f = 0.0f;
+            std::memcpy(&f, &bits, 4);
+            return f;
+        };
+        const int R = 256, C = 160;
+        const int nb = C / 32;
+        std::vector<uint8_t> raw(size_t(R) * size_t(nb) * 17u);
+        for (uint8_t & b : raw) b = uint8_t(rng() & 255u);
+        // Exercise normal scales and edge scales (0, 1, 2, 127, 254, 255).
+        const uint8_t edge_sc[6] = {0u, 1u, 2u, 127u, 254u, 255u};
+        for (int r = 0; r < R; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                uint8_t sc = uint8_t(124 + int(rng() % 7));
+                if (r < 6 && b == 0) sc = edge_sc[r];
+                raw[(size_t(r) * size_t(nb) + size_t(b)) * 17u] = sc;
+            }
+        }
+        std::vector<uint8_t> w_col(size_t(C) * size_t(R / 2), 0xA5u);
+        std::vector<uint8_t> a_col(size_t(nb) * size_t(R), 0x5Au);
+        tqllm::cpu::mxfp4_raw_to_col(raw.data(), R, C, w_col.data(), a_col.data());
+
+        // Verify 4-quarter row-sliced mxfp4_raw_to_col_rows produces bit-identical output to full mxfp4_raw_to_col.
+        {
+            std::vector<uint8_t> w_q(w_col.size(), 0x33u), a_q(a_col.size(), 0xCCu);
+            const int rq = R / 4;
+            for (int q = 0; q < 4; ++q) {
+                const int r0 = q * rq;
+                const uint8_t * sub_raw = raw.data() + size_t(r0) * size_t(nb) * 17u;
+                tqllm::cpu::mxfp4_raw_to_col_rows(sub_raw, R, C, r0, r0 + rq, w_q.data(), a_q.data());
+            }
+            if (w_q != w_col || a_q != a_col) {
+                std::fprintf(stderr, "FAIL mxfp4_raw_to_col_rows 4-quarter mismatch vs full mxfp4_raw_to_col\n");
+                ++failures;
+            }
+        }
+
+        // Verify bit-exact nibble and scale placement for every (r, f) in [R, C].
+        bool transpose_ok = true;
+        for (int r = 0; r < R && transpose_ok; ++r) {
+            const int rb = r >> 5, ri = r & 31;
+            for (int f = 0; f < C && transpose_ok; ++f) {
+                const int fb = f >> 5, fi = f & 31;
+                const uint8_t * raw_blk = raw.data() + (size_t(r) * size_t(nb) + size_t(fb)) * 17u;
+                const uint8_t raw_byte = raw_blk[1 + (fi & 15)];
+                const uint8_t raw_nib = (fi < 16) ? (raw_byte & 0xFu) : (raw_byte >> 4);
+                const uint8_t col_byte = w_col[size_t(f) * size_t(R / 2) + size_t(rb) * 16u + size_t(ri & 15)];
+                const uint8_t col_nib = (ri < 16) ? (col_byte & 0xFu) : (col_byte >> 4);
+                if (raw_nib != col_nib || raw_blk[0] != a_col[size_t(fb) * size_t(R) + size_t(r)]) {
+                    std::fprintf(stderr, "FAIL mxfp4_raw_to_col mismatch at r=%d f=%d\n", r, f);
+                    transpose_ok = false;
+                    ++failures;
+                }
+            }
+        }
+
+        // Replace extreme edge scales 254/255 with finite-product scales before FP32 matmul reference check,
+        // while keeping e=0, 1, 2, 127 active (and keeping e=255 in a zero-weight row to check 0*large=0).
+        for (int r = 0; r < 6; ++r) {
+            uint8_t * raw_blk = raw.data() + (size_t(r) * size_t(nb)) * 17u;
+            if (r == 4) raw_blk[0] = 128u;
+            if (r == 5) {
+                raw_blk[0] = 255u;
+                std::memset(raw_blk + 1, 0, 16);  // weight=0 with scale=2^127 -> exact 0, never NaN
+            }
+        }
+        tqllm::cpu::mxfp4_raw_to_col(raw.data(), R, C, w_col.data(), a_col.data());
+
+        // Dequantize full [R, C] FP32 matrix for exact reference dots (e8m0_f32 already includes the /2 for 2*E2M1).
+        std::vector<float> Wf(size_t(R) * size_t(C));
+        for (int r = 0; r < R; ++r) {
+            for (int f = 0; f < C; ++f) {
+                const int fb = f >> 5, fi = f & 31;
+                const uint8_t * raw_blk = raw.data() + (size_t(r) * size_t(nb) + size_t(fb)) * 17u;
+                const uint8_t b = raw_blk[1 + (fi & 15)];
+                const uint8_t nib = (fi < 16) ? (b & 0xFu) : (b >> 4);
+                Wf[size_t(r) * size_t(C) + size_t(f)] = (2.0f * kE2m1[nib]) * e8m0_f32(raw_blk[0]);
+            }
+        }
+
+        // Test N = 1..4 across 0%, 75%, and 100% sparsity, on both full rows and sliced [32, 224).
+        const int r0 = 32, r1 = 224;
+        for (int sparsity_pct : {0, 75, 100}) {
+            for (int N = 1; N <= 4; ++N) {
+                std::vector<std::vector<float>> act(size_t(N), std::vector<float>(size_t(C), 0.0f));
+                std::vector<const float *> ap(static_cast<size_t>(N), nullptr);
+                for (int j = 0; j < N; ++j) {
+                    for (int f = 0; f < C; ++f) {
+                        const int roll = int(rng() % 100u);
+                        if (roll >= sparsity_pct) act[size_t(j)][size_t(f)] = std::uniform_real_distribution<float>(0.01f, 4.0f)(rng);
+                        else if ((roll & 1) == 0) act[size_t(j)][size_t(f)] = -0.5f;  // negative must be ignored
+                    }
+                    ap[size_t(j)] = act[size_t(j)].data();
+                }
+                tqllm::cpu::SparseMxfp4Act sa;
+                tqllm::cpu::build_sparse_mxfp4_act(N, C, ap.data(), sa);
+                std::vector<std::vector<float>> y_full(size_t(N), std::vector<float>(size_t(R), 77.0f));
+                std::vector<std::vector<float>> y_sub(size_t(N), std::vector<float>(size_t(r1 - r0), 77.0f));
+                std::vector<float *> yfp(static_cast<size_t>(N), nullptr), ysp(static_cast<size_t>(N), nullptr);
+                for (int j = 0; j < N; ++j) {
+                    yfp[size_t(j)] = y_full[size_t(j)].data();
+                    ysp[size_t(j)] = y_sub[size_t(j)].data();
+                }
+                tqllm::cpu::mxfp4_col_sparse_matmul(w_col.data(), a_col.data(), R, C, sa, 0, R, yfp.data());
+                tqllm::cpu::mxfp4_col_sparse_matmul(w_col.data(), a_col.data(), R, C, sa, r0, r1, ysp.data());
+
+                for (int j = 0; j < N; ++j) {
+                    // Sliced rows [r0, r1) must be bit-identical to full [0, R).
+                    if (std::memcmp(y_sub[size_t(j)].data(), y_full[size_t(j)].data() + r0, size_t(r1 - r0) * 4u) != 0) {
+                        std::fprintf(stderr, "FAIL mxfp4_col_sparse_matmul slice mismatch (sp=%d N=%d j=%d)\n",
+                                     sparsity_pct, N, j);
+                        ++failures;
+                    }
+                    double se = 0.0, sref = 0.0;
+                    for (int r = 0; r < R; ++r) {
+                        double ref = 0.0;
+                        for (int f = 0; f < C; ++f) {
+                            const float a = act[size_t(j)][size_t(f)];
+                            if (a > 0.0f) ref += double(Wf[size_t(r) * size_t(C) + size_t(f)]) * double(a);
+                        }
+                        const float got = y_full[size_t(j)][size_t(r)];
+                        if (!std::isfinite(got)) {
+                            std::fprintf(stderr, "FAIL mxfp4_col_sparse_matmul non-finite (sp=%d N=%d r=%d)\n",
+                                         sparsity_pct, N, r);
+                            ++failures;
+                            break;
+                        }
+                        if (sparsity_pct == 100 && got != 0.0f) {
+                            std::fprintf(stderr, "FAIL mxfp4_col_sparse_matmul 100%% sparse non-zero\n");
+                            ++failures;
+                            break;
+                        }
+                        const double d = double(got) - ref;
+                        se += d * d;
+                        sref += ref * ref;
+                    }
+                    const double rel = sref > 0.0 ? std::sqrt(se / sref) : 0.0;
+                    if (rel > 5e-3) {
+                        std::fprintf(stderr, "FAIL mxfp4_col_sparse_matmul rel=%.4e (sp=%d N=%d j=%d)\n",
+                                     rel, sparsity_pct, N, j);
+                        ++failures;
+                    }
+                }
+            }
+        }
+
+        // Edge cases in build_sparse_mxfp4_act: subnormals, NaN, +Inf must produce finite zero-safe results.
+        {
+            std::vector<float> a_edge(size_t(C), 0.0f);
+            a_edge[0] = 1e-37f;  // subnormal group scale
+            a_edge[33] = std::numeric_limits<float>::quiet_NaN();
+            a_edge[65] = std::numeric_limits<float>::infinity();
+            a_edge[97] = 1.5f;
+            const float * ap0 = a_edge.data();
+            tqllm::cpu::SparseMxfp4Act sa;
+            tqllm::cpu::build_sparse_mxfp4_act(1, C, &ap0, sa);
+            std::vector<float> y(size_t(R), 0.0f);
+            float * yp0 = y.data();
+            tqllm::cpu::mxfp4_col_sparse_matmul(w_col.data(), a_col.data(), R, C, sa, 0, R, &yp0);
+            for (int r = 0; r < R; ++r) {
+                if (!std::isfinite(y[size_t(r)])) {
+                    std::fprintf(stderr, "FAIL mxfp4_col_sparse_matmul non-finite on edge act r=%d\n", r);
+                    ++failures;
+                    break;
+                }
+            }
+        }
+        std::puts("mxfp4_raw_to_col & mxfp4_col_sparse_matmul: ok");
     }
     if (failures) return 1;
     std::puts("cpu_kquant: ok");

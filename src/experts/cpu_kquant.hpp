@@ -17,6 +17,10 @@ struct Xq {
     std::vector<int8_t> q, qk;
     std::vector<float> d;
     std::vector<int16_t> sum16;
+    // Pre-packed 2-block MXFP4 activation layout (populated for block == 32 when cols % 64 == 0):
+    // avoids re-packing xs_lo/xs_hi/xa_lo/xa_hi on every 64-row work tile in mxfp4_split_matmul_fma.
+    std::vector<int8_t> mx_slo, mx_shi;
+    std::vector<uint8_t> mx_alo, mx_ahi;
 };
 void quantize_x(const float * x, int cols, Xq & out, int block = 256, bool fill_qk = true);  // block 32 only for Q8_0/MXFP4/NVFP4/IQ4_NL
 // Split preparation + disjoint range quantization for multi-threaded callers (e.g. parallel SwiGLU + quantize).
@@ -73,5 +77,45 @@ inline void kq_matvec(uint32_t type, const uint8_t * W, int cols, const Xq & x, 
 inline void kq_matvec_scalar(uint32_t type, const uint8_t * W, int cols, const Xq & x, int r0, int r1, float * y) {
     kq_matvec_scalar(type, W, nullptr, cols, x, r0, r1, y);
 }
+
+// Column-major split MXFP4 helpers for sparse non-negative activations (e.g. ClampedReluSqr down projection):
+//   W_col [cols][rows/2]: per column f and 32-row chunk rb, 16 B with low nibbles = rows rb*32..+15, high = +16..+31.
+//   A_col [cols/32][rows]: E8M0 scale byte per (fb = f/32, row r), contiguous along r.
+// Exact same total byte size as row-major split MXFP4 (bit-exact lossless layout transpose).
+void mxfp4_raw_to_col(const uint8_t * raw, int rows, int cols, uint8_t * dst_w, uint8_t * dst_aux);
+// Row-slice variant for parallel part-loaders: `raw_slice` starts at row `r0` (length (r1 - r0) * (cols / 32) * 17 B),
+// writing disjoint rows [r0, r1) (multiples of 32) into full-matrix `dst_w` / `dst_aux` of height `total_rows`.
+void mxfp4_raw_to_col_rows(const uint8_t * raw_slice, int total_rows, int cols, int r0, int r1,
+                           uint8_t * dst_w, uint8_t * dst_aux);
+
+struct SparseMxfp4Act {
+    static constexpr int kMaxN = 4;
+    struct Grp {
+        int fb = 0;
+        int beg = 0;
+        int cnt = 0;
+        float a_sc[kMaxN] = {};
+    };
+    int n = 0;
+    int cols = 0;
+    int n_grp = 0;
+    int n_tot = 0;
+    std::vector<Grp> grps;
+    std::vector<int> acols;
+    std::vector<uint8_t> aq;  // [kMaxN * cols], token j at j * cols + ai
+};
+
+// Pre-scan & quantize n (1..4) non-negative activation vectors [cols] per 32-col MXFP4 group to uint8 [0..255],
+// recording only columns with at least one positive value across the n tokens.
+void build_sparse_mxfp4_act(int n, int cols, const float * const * act, SparseMxfp4Act & out);
+
+// Compute y[j][r - r0] = sum_{active f} dequant(W_col, A_col)[r, f] * act[j][f] for r in [r0, r1) (r0, r1 % 32 == 0).
+void mxfp4_col_sparse_matmul(const uint8_t * W_col, const uint8_t * A_col, int rows, int cols,
+                             const SparseMxfp4Act & sa, int r0, int r1, float * const * y);
+
+// Fast AVX2+FMA split MXFP4 matmul (256-bit 2-block loads, vector E8M0, vector FP32 FMA accumulation).
+// Within ~1e-6 relative FP32 rounding of kq_matmul(kMxfp4Split, ...); falls back to kq_matmul for unsupported shapes.
+void mxfp4_split_matmul_fma(const uint8_t * W, const uint8_t * aux, int cols, const Xq * const * x,
+                            int m, int r0, int r1, float * const * y);
 
 }}  // namespace tqllm::cpu
