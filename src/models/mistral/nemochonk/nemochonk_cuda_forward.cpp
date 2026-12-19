@@ -1599,6 +1599,16 @@ void NemoChonkCuda::overlay_prompt_images(const std::vector<NemoChonkPendingImag
     }
 }
 
+namespace {
+void record_relay_wait(std::chrono::steady_clock::time_point t_wait0, bool profile,
+                       double & relay_ms, double & ewma_us) {
+    const double dt_us = std::chrono::duration<double, std::micro>(
+        std::chrono::steady_clock::now() - t_wait0).count();
+    if (profile) relay_ms += dt_us * 1.0e-3;
+    if (dt_us > 10.0) ewma_us = ewma_us > 0.0 ? (0.75 * ewma_us + 0.25 * dt_us) : dt_us;
+}
+}  // namespace
+
 void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_prefill, bool save_verify, float * capture) {
     const int H = cfg.hidden, S = cfg.hc_mult;
     if (is_prefill || pos == 0) pending_async_promotes.clear();
@@ -1621,14 +1631,7 @@ void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_pref
         if (cpu_exec || n <= kNemoChonkCpuSmallMax) {
             synchronize_blocking("waiting for incoming peer relay");
             if (!is_prefill) {
-                const double dt_us = std::chrono::duration<double, std::micro>(
-                    std::chrono::steady_clock::now() - t_wait0).count();
-                if (debug_on("profile")) dec_prof.relay_ms += dt_us * 1.0e-3;
-                if (dt_us > 10.0) {
-                    last_relay_wait_us = last_relay_wait_us > 0.0
-                                             ? (0.75 * last_relay_wait_us + 0.25 * dt_us)
-                                             : dt_us;
-                }
+                record_relay_wait(t_wait0, debug_on("profile"), dec_prof.relay_ms, last_relay_wait_us);
             }
         }
     }
@@ -1748,14 +1751,7 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
         if (hi < cfg.n_layer) {
             if (send_logits && tp->rank() == 0) synchronize_blocking("waiting for peer logits");
             if (!is_prefill) {
-                const double dt_us = std::chrono::duration<double, std::micro>(
-                    std::chrono::steady_clock::now() - t_wait0).count();
-                if (debug_on("profile")) dec_prof.relay_ms += dt_us * 1.0e-3;
-                if (dt_us > 10.0) {
-                    last_relay_wait_us = last_relay_wait_us > 0.0
-                                             ? (0.75 * last_relay_wait_us + 0.25 * dt_us)
-                                             : dt_us;
-                }
+                record_relay_wait(t_wait0, debug_on("profile"), dec_prof.relay_ms, last_relay_wait_us);
             }
             const int * src = all.data() + size_t(last) * size_t(n);
             for (int t = 0; t < n; ++t) pinned_next_tokens[t] = src[t];

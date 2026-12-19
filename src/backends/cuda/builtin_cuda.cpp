@@ -479,23 +479,17 @@ std::unique_ptr<Engine> run_inproc_split(const char * label, const std::vector<i
         throw std::runtime_error(std::string(label) + ": cudaSetDevice failed for GPU " + std::to_string(devices[0]));
     }
     std::unique_ptr<LockstepEngine> e0;
-    std::exception_ptr err0;
     try {
         e0 = make_rank(0, world, comms[0]);
     } catch (...) {
-        err0 = std::current_exception();
-        record_err(0, err0);
+        record_err(0, std::current_exception());
         if (comms[0]) comms[0]->shutdown();
     }
     {
         std::unique_lock<std::mutex> lk(init_mu);
         init_cv.wait(lk, [&] { return init_done == world - 1; });
     }
-    std::exception_ptr follower_err;
-    for (int r = 1; r < world; ++r) {
-        if (errs[size_t(r)]) { follower_err = errs[size_t(r)]; break; }
-    }
-    if (err0 || follower_err) {
+    if (first_err) {
         comms[0]->shutdown();
         state->stop_and_join();
         e0.reset();
@@ -507,13 +501,13 @@ std::unique_ptr<Engine> run_inproc_split(const char * label, const std::vector<i
             catch (...) { return false; }
         };
         std::exception_ptr root_err;
-        if (first_err && !is_peer_abort(first_err)) root_err = first_err;
+        if (!is_peer_abort(first_err)) root_err = first_err;
         if (!root_err) {
             for (const auto & ep : errs) {
                 if (ep && !is_peer_abort(ep)) { root_err = ep; break; }
             }
         }
-        std::rethrow_exception(root_err ? root_err : (first_err ? first_err : (err0 ? err0 : follower_err)));
+        std::rethrow_exception(root_err ? root_err : first_err);
     }
     e0->attach_cleanup([state] { state->stop_and_join(); });
     return e0;

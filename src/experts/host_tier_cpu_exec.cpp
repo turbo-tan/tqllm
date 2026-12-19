@@ -1466,10 +1466,12 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     }
 
     if (rd.uses_q8 && int(kq_a_.size()) < total_flat) kq_a_.resize(size_t(total_flat));
+    const bool d_mxfp4 = (rd.kind == ProjKind::KQuant && rd.type == cpu::kMxfp4Split && (F_ & 63) == 0);
     if (rd.kind != ProjKind::X3 && !rd.needs_qk && total_flat <= threads_ && F_ >= 512 && (F_ % 256) == 0) {
         const int s2_blks = F_ / 256;
         if (rd.uses_q8) {
-            for (int idx = 0; idx < total_flat; ++idx) cpu::quantize_x_prepare(kq_a_[size_t(idx)], F_, rd.act_block);
+            for (int idx = 0; idx < total_flat; ++idx)
+                cpu::quantize_x_prepare(kq_a_[size_t(idx)], F_, rd.act_block, d_mxfp4);
         }
         dispatch_stage(total_flat * s2_blks, [&](int item) {
             const int idx = item / s2_blks;
@@ -1494,7 +1496,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                     if (relu_sqr) clamped_relu_sqr_range(gu + F_, dst, F_, rclamp);
                     else swiglu_range(gu, gu + F_, dst, F_, limit);
                 }
-                if (rd.uses_q8) cpu::quantize_x(dst, F_, kq_a_[size_t(idx)], rd.act_block, rd.needs_qk);
+                if (rd.uses_q8) cpu::quantize_x(dst, F_, kq_a_[size_t(idx)], rd.act_block, rd.needs_qk, d_mxfp4);
                 ap[k] = dst;
             }
             if (rd.kind == ProjKind::X3) cpu::x3_pack_inputs(ap, grp.nt, grp.x3_d.suh, F_, x3_pd_[size_t(g)]);

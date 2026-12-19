@@ -95,7 +95,6 @@ struct NemoChonkKv {
     size_t vmm_gran = 0;
     size_t vmm_row[2] = {0, 0};
     size_t vmm_total_grans[2] = {0, 0};
-    size_t vmm_init_grans[2] = {0, 0};
     size_t vmm_mapped_grans[2] = {0, 0};
     std::vector<void *> vmm_base;
 
@@ -721,6 +720,7 @@ struct NemoChonkCuda final : Engine {
     void run_full_bank_experts(int mi, int n);
     bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify, bool is_prefill);
     void flush_deferred_async_promotes(bool committed_only = false, int max_promotes = 0);
+    bool scan_super_moe(bool & local_has_partial, size_t * unbuilt_bank_b = nullptr) const;
     bool prompt_wants_super_window(int total) const;
     int choose_super_window(int total) const;
     uint32_t prefill_super_window(const uint32_t * ids, int wpos, int W, bool do_sample,

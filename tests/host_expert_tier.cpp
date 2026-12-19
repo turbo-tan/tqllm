@@ -1387,7 +1387,7 @@ static void surplus_free_and_released_reclamation() {
     }
 }
 
-// T25: begin_read_into bounded same-layer cold-eviction admission (P4b):
+// T25: begin_read_into bounded same-layer cold-eviction admission:
 // replaces inactive cold same-layer residents within budget without stealing from other layers,
 // protects active/warm residents, and rolls back cleanly on abort_read_into.
 void async_read_into_cold_evict_admission() {

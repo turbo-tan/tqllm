@@ -36,7 +36,6 @@ void NemoChonkKv::reset() noexcept {
     vmm_gran = 0;
     vmm_row[0] = vmm_row[1] = 0;
     vmm_total_grans[0] = vmm_total_grans[1] = 0;
-    vmm_init_grans[0] = vmm_init_grans[1] = 0;
     vmm_mapped_grans[0] = vmm_mapped_grans[1] = 0;
 }
 
@@ -80,8 +79,7 @@ bool NemoChonkKv::can_shrink_to(int keep_rows) const noexcept {
     const size_t rows = size_t(std::clamp(keep_rows, vmm_init_rows, vmm_max_rows));
     for (int side = 0; side < 2; ++side) {
         if (!vmm_row[side]) continue;
-        const size_t target = std::max(vmm_init_grans[side], grans_for(side, rows));
-        if (vmm_mapped_grans[side] > target) return true;
+        if (vmm_mapped_grans[side] > grans_for(side, rows)) return true;
     }
     return false;
 }
@@ -138,12 +136,7 @@ size_t NemoChonkKv::shrink_to_rows(int keep_rows) noexcept {
     if (!vmm_mem) return 0u;
     const size_t before = mapped_bytes();
     const size_t rows = size_t(std::clamp(keep_rows, vmm_init_rows, vmm_max_rows));
-    size_t target[2] = {0, 0};
-    for (int side = 0; side < 2; ++side) {
-        if (!vmm_row[side]) continue;
-        target[side] = std::max(vmm_init_grans[side], grans_for(side, rows));
-    }
-    unmap_above(target[0], target[1]);
+    unmap_above(grans_for(0, rows), grans_for(1, rows));
     return before - mapped_bytes();
 }
 
@@ -168,8 +161,6 @@ void NemoChonkKv::init(KvMemory & mem, int layers, int rows, size_t key_row, siz
             vmm_row[1] = row_sz[1];
             vmm_total_grans[0] = tot_g[0];
             vmm_total_grans[1] = tot_g[1];
-            vmm_init_grans[0] = ini_g[0];
-            vmm_init_grans[1] = ini_g[1];
             vmm_mapped_grans[0] = vmm_mapped_grans[1] = 0;
             try {
                 vmm_base.assign(size_t(layers) * 2u, nullptr);

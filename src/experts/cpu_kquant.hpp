@@ -25,7 +25,7 @@ struct Xq {
 void quantize_x(const float * x, int cols, Xq & out, int block = 256, bool fill_qk = true,
                 bool pack_mxfp4 = false);  // block 32 only for Q8_0/MXFP4/NVFP4/IQ4_NL
 // Split preparation + disjoint range quantization for multi-threaded callers (e.g. parallel SwiGLU + quantize).
-void quantize_x_prepare(Xq & out, int cols, int block = 256);
+void quantize_x_prepare(Xq & out, int cols, int block = 256, bool pack_mxfp4 = false);
 void quantize_x_range(const float * x, int col0, int len, Xq & out);
 
 // GGML type ids: Q8_0 8, Q2_K 10, Q3_K 11, Q4_K 12, Q5_K 13, Q6_K 14, MXFP4 39 (per 32: 1 B E8M0 + 16 B E2M1),

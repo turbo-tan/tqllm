@@ -1560,6 +1560,38 @@ static void run_mxfp4_down_col_major() {
             require(p != nullptr && std::memcmp(p, packed_col[size_t(victim_cand)].data(), block) == 0,
                     "down_col_major: prepare() D2H demoted exact column-major down bytes");
         }
+        // 3) clear() rejects active async tier fetches and safely drains in-flight transient scratch on miss_stream.
+        {
+            std::vector<char> rstage(block, 0);
+            HostExpertTier::ReadIntoJob rjob{};
+            cache.begin_host_tier_read_into(0, {0}, rstage.data(), block, /*admit_free=*/false, rjob);
+            bool clear_threw = false;
+            try { cache.clear(); } catch (const std::logic_error &) { clear_threw = true; }
+            require(clear_threw, "down_col_major: clear() refuses active async ReadIntoJob");
+            cache.finish_host_tier_read_into(rjob);
+            cache.unpin_host_tier_ext(0, rjob.ext_blocks);
+
+            (void) cache.init_transient_scratch(4, block);
+            std::vector<const char *> st_ptrs;
+            std::vector<int> st_blks;
+            cache.pin_host_tier_ram_hits_ext(0, {4, 5}, st_ptrs, st_blks);
+            require(st_ptrs.size() == 2 && st_ptrs[0] && st_ptrs[1], "down_col_major clear: pinned {4,5}");
+            (void) cache.stage_transient_scratch(0, {4, 5}, st_ptrs, 0);
+            // Intentionally skip wait_transient_scratch(): clear() must synchronize miss_stream + down_trans_ev.
+            cache.clear();
+            cache.unpin_host_tier_ext(0, st_blks);
+            // Cache remains usable after clear() and rebuilds banks with bit-exact down output.
+            const auto sl_post = cache.prepare(0, {4});
+            cache.wait_misses();
+            check(cudaMemcpy(dids, sl_post.data(), sizeof(int), cudaMemcpyHostToDevice));
+            const auto dn = cache.down();
+            dn.fmt->expert_matvec(dn, dx, dy, hidden, dids, 1, 1, false, nullptr);
+            check(cudaDeviceSynchronize());
+            std::vector<uint16_t> got4(static_cast<size_t>(hidden));
+            check(cudaMemcpy(got4.data(), dy, got4.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            require(std::memcmp(got4.data(), ref_dn.data() + 4u * size_t(hidden), got4.size() * sizeof(uint16_t)) == 0,
+                    "down_col_major: prepare after clear() matches reference bitwise");
+        }
         cache.set_miss_stream(nullptr);
         check(cudaStreamDestroy(ms));
         check(cudaFreeHost(small_mem));

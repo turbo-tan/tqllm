@@ -1040,7 +1040,7 @@ void quantize_x_block_impl(const float * xb, int len, float & delta, int8_t * qu
 }
 }  // namespace
 
-void quantize_x_prepare(Xq & out, int cols, int block) {
+void quantize_x_prepare(Xq & out, int cols, int block, bool pack_mxfp4) {
     if (cols < 0 || (block != 32 && block != 256))
         throw std::invalid_argument("unsupported expert activation block");
     const int nb = (cols + block - 1) / block;
@@ -1051,10 +1051,18 @@ void quantize_x_prepare(Xq & out, int cols, int block) {
     out.d.resize(size_t(nb));
     out.sum16.resize(size_t(nb) * size_t(sum_count));
     out.qk.clear();
-    out.mx_slo.clear();
-    out.mx_shi.clear();
-    out.mx_alo.clear();
-    out.mx_ahi.clear();
+    if (pack_mxfp4 && block == 32 && cols > 0 && (cols & 63) == 0) {
+        const size_t half = size_t(cols >> 1);
+        out.mx_slo.resize(half);
+        out.mx_shi.resize(half);
+        out.mx_alo.resize(half);
+        out.mx_ahi.resize(half);
+    } else {
+        out.mx_slo.clear();
+        out.mx_shi.clear();
+        out.mx_alo.clear();
+        out.mx_ahi.clear();
+    }
 }
 
 void quantize_x_range(const float * x, int col0, int len, Xq & out) {
@@ -1064,6 +1072,8 @@ void quantize_x_range(const float * x, int col0, int len, Xq & out) {
         throw std::invalid_argument("cpu_kquant: invalid quantize_x_range bounds");
     if (len == 0) return;
     if (!x) throw std::invalid_argument("cpu_kquant: null activation pointer");
+    if (!out.mx_slo.empty() && (out.block != 32 || (col0 & 63) != 0 || (len & 63) != 0))
+        throw std::invalid_argument("cpu_kquant: MXFP4 packed range requires 64-col alignment");
     const int block = out.block;
     const int sum_count = block / 16;
     const int k0 = col0 / block;
@@ -1076,20 +1086,11 @@ void quantize_x_range(const float * x, int col0, int len, Xq & out) {
                               out.q.data() + size_t(col0 + off),
                               out.sum16.data() + size_t(k) * size_t(sum_count), sum_count);
     }
-}
-
-void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk, bool pack_mxfp4) {
-    quantize_x_prepare(out, cols, block);
-    quantize_x_range(x, 0, cols, out);
-    if (pack_mxfp4 && block == 32 && cols > 0 && (cols & 63) == 0) {
-        const size_t half = size_t(cols >> 1);
-        out.mx_slo.resize(half);
-        out.mx_shi.resize(half);
-        out.mx_alo.resize(half);
-        out.mx_ahi.resize(half);
+    if (!out.mx_slo.empty()) {
         const int8_t * q = out.q.data();
-        const int blocks = cols >> 5;
-        for (int b = 0; b < blocks; b += 2) {
+        const int b0 = col0 >> 5;
+        const int b1 = (col0 + len) >> 5;
+        for (int b = b0; b < b1; b += 2) {
             const int8_t * p0 = q + b * 32;
             const int8_t * p1 = p0 + 32;
             const int dst = b * 16;
@@ -1106,14 +1107,12 @@ void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk, bo
                 out.mx_ahi[size_t(dst + 16 + i)] = uint8_t(v1h < 0 ? -int(v1h) : int(v1h));
             }
         }
-        return;
     }
-    if (!out.mx_slo.empty()) {
-        out.mx_slo.clear();
-        out.mx_shi.clear();
-        out.mx_alo.clear();
-        out.mx_ahi.clear();
-    }
+}
+
+void quantize_x(const float * x, int cols, Xq & out, int block, bool fill_qk, bool pack_mxfp4) {
+    quantize_x_prepare(out, cols, block, pack_mxfp4);
+    quantize_x_range(x, 0, cols, out);
     if (!fill_qk || block != 256) return;
     // K order (kpack.hpp): per 64 values, byte i of each 32-value group's nibbles holds element P(i) (low) and P(i) + 4
     out.qk.resize(size_t(cols));

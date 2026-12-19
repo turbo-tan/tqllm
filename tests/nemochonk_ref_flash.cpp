@@ -271,7 +271,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
 
     // Live layer-outer super-window prefill parity: partial-bank (3/6 slots -> super-window W=2100 > 2*chunk=2048)
     // vs full-bank (6/6 slots -> chunked prefill), including MTP KV-only fast path AND mid-super-window
-    // `[INST]` (pc_sys @ 300) / `[/INST]` (pc_anchor @ 1501) snapshot capture & prefix reuse (B.1).
+    // `[INST]` (pc_sys @ 300) / `[/INST]` (pc_anchor @ 1501) snapshot capture & prefix reuse.
     {
         const uint32_t sw_len = 2100;
         const uint32_t sw_ctx = 2200;

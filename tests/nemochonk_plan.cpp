@@ -275,7 +275,7 @@ int main() {
         check(d_ovf[0] == 0 && d_ovf[1] == 0, "rebalance: overflowing vram_keep fails closed");
     }
 
-    // 7. Single-chunk super-window planner (B.2): in-VRAM streams mode for [64..chunk] NVMe-spill deltas.
+    // 7. Single-chunk super-window planner: in-VRAM streams mode for [64..chunk] NVMe-spill deltas.
     {
         const uint64_t nvme_ring = uint64_t(180) << 20;
         check(nemochonk_choose_super_window(431, 512, 32768, 5632, 3, 1536, 10,
@@ -414,8 +414,15 @@ int main() {
         g_q6k.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::FfnUp)] =
             make_tensor(GGML_Q6_K, 512, 1024, (512u * 1024u / 256u) * 210u);
         const auto p_q6k = nemochonk_plan_vram(g_q6k, cfg, 2048, false);
-        check(p_q6k.scratch_per_rank_bytes - p_q8.scratch_per_rank_bytes == 512u * 1024u * 2u,
-              "plan_vram: max_dq_b added for non-native Q6_K dense mat, omitted for native Q8_0");
+        check(p_q6k.scratch_per_rank_bytes == p_q8.scratch_per_rank_bytes,
+              "plan_vram: max_dq_b omitted for native-GEMM Q6_K dense mat");
+
+        GgufFile g_mxfp4 = g_q8;
+        g_mxfp4.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::FfnUp)] =
+            make_tensor(GGML_MXFP4, 512, 1024, (512u * 1024u / 32u) * 17u);
+        const auto p_mxfp4 = nemochonk_plan_vram(g_mxfp4, cfg, 2048, false);
+        check(p_mxfp4.scratch_per_rank_bytes - p_q8.scratch_per_rank_bytes == 512u * 1024u * 2u,
+              "plan_vram: max_dq_b added for non-native MXFP4 dense mat, omitted for native Q8_0/Q6_K");
     }
 
     if (fails) {

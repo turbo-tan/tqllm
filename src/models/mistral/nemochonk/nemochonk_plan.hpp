@@ -59,9 +59,9 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
         b = (t.bytes / 210u) * 212u + (t.bytes % 210u);
     }
     if (any_bf16 && t.type == GGML_BF16 && t.ne.size() >= 2) *any_bf16 = true;
-    // Permanent dequant_half is omitted when dense projections have native fused GEMM (Q8_0/IQ4_NL/MXFP4/float).
+    // Permanent dequant_half is omitted when dense projections have native fused GEMM (Q8_0/IQ4_NL/Q6_K/float).
     const bool needs_perm_dq = (t.type != GGML_F32 && t.type != GGML_BF16 && t.type != GGML_F16 &&
-                                t.type != GGML_Q8_0 && t.type != GGML_IQ4_NL && t.type != GGML_MXFP4);
+                                t.type != GGML_Q8_0 && t.type != GGML_IQ4_NL && t.type != GGML_Q6_K);
     if (max_dequant_half_bytes && needs_perm_dq && t.ne.size() >= 2 && t.ne[0] > 0) {
         uint64_t elems = 1;
         for (uint64_t d : t.ne) elems *= d;

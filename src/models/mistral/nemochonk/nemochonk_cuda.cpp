@@ -607,7 +607,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
             }
         }
         // Safe for resume > 0 too: snapshots above `resume` were invalidated above and `ids.size() > resume`,
-        // so reclaiming unused >64K KV granules never touches [0, resume) and regrows banks on shared-system prompts.
+        // so reclaiming unused >16K KV granules never touches [0, resume) and regrows banks on shared-system prompts.
         shrink_kv_and_regrow(int(ids.size()));
         pc_live = false;
         mtp_live_ok = false;

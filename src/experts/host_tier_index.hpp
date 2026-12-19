@@ -115,14 +115,6 @@ public:
         auto & p = blocks_[size_t(b)].ext_pins;
         if (p > 0) --p;
     }
-    void promote_pin_to_ext(int b) {
-        auto & x = blocks_.at(size_t(b));
-        if (x.pins > 0) {
-            --x.pins;
-            if (x.pins == 0) pinned_.erase(std::remove(pinned_.begin(), pinned_.end(), b), pinned_.end());
-        }
-        ++x.ext_pins;
-    }
     // Reserve a safe free or released block with ext_pins = 1 WITHOUT publishing where_[k] = b yet,
     // so concurrent readers/caches never observe half-filled async ReadPool buffers before commit.
     int reserve_prefill_admit(bool allow_free, bool allow_released) {

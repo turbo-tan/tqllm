@@ -514,6 +514,29 @@ int main() {
                 std::fprintf(stderr, "FAIL quantize_x_range bounds/alignment validation\n");
                 ++failures;
             }
+            // Parallel sliced quantize_x_prepare(..., pack_mxfp4=true) + quantize_x_range must match quantize_x bitwise.
+            std::vector<float> xm(256);
+            for (float & v : xm) v = std::uniform_real_distribution<float>(-3.0f, 3.0f)(rng);
+            tqllm::cpu::Xq ref_mx, slice_mx;
+            tqllm::cpu::quantize_x(xm.data(), 256, ref_mx, 32, false, /*pack_mxfp4=*/true);
+            tqllm::cpu::quantize_x_prepare(slice_mx, 256, 32, /*pack_mxfp4=*/true);
+            for (int off = 0; off < 256; off += 64) {
+                tqllm::cpu::quantize_x_range(xm.data() + off, off, 64, slice_mx);
+            }
+            if (slice_mx.q != ref_mx.q || slice_mx.d != ref_mx.d ||
+                slice_mx.mx_slo != ref_mx.mx_slo || slice_mx.mx_shi != ref_mx.mx_shi ||
+                slice_mx.mx_alo != ref_mx.mx_alo || slice_mx.mx_ahi != ref_mx.mx_ahi ||
+                slice_mx.mx_slo.size() != 128u) {
+                std::fprintf(stderr, "FAIL quantize_x_range pack_mxfp4=true mismatch vs quantize_x\n");
+                ++failures;
+            }
+            bool threw_mx_align = false;
+            try { tqllm::cpu::quantize_x_range(xm.data(), 32, 32, slice_mx); }
+            catch (const std::invalid_argument &) { threw_mx_align = true; }
+            if (!threw_mx_align) {
+                std::fprintf(stderr, "FAIL quantize_x_range did not reject 32-col slice with pack_mxfp4=true\n");
+                ++failures;
+            }
         }
     }
     {  // Column-major split MXFP4: mxfp4_raw_to_col bit-exactness + build_sparse_mxfp4_act + mxfp4_col_sparse_matmul.

@@ -45,7 +45,6 @@ struct NemoChonkSuperWork {
     struct EventFree { void operator()(cudaEvent_t e) const { cudaEventDestroy(e); } };
     using EventPtr = std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>;
 
-    int W = 0;
     int batch_cap = 0;
     size_t max_group_ints = 0;
 
@@ -89,7 +88,7 @@ struct NemoChonkSuperWork {
     std::vector<EventPtr> sub_done_ev;
 
     // Double-buffered pinned host staging ring (borrowed from NemoChonkCuda::sw_cache) for 3-stage
-    // async NVMe -> PCIe -> GPU super-window waves (up to 3 * scr_half = 24 experts per NVMe wave).
+    // async NVMe -> PCIe -> GPU super-window waves (up to max(scr_half, 24) experts per NVMe wave).
     std::array<char *, 2> nvme_stage{nullptr, nullptr};
     std::array<cudaEvent_t, 2> nvme_h2d_ev{nullptr, nullptr};
     std::array<bool, 2> nvme_h2d_pending{false, false};
@@ -163,7 +162,7 @@ struct NemoChonkSuperWork {
                   int scr_half, size_t max_expert_slot_bytes,
                   bool in_vram_streams, bool want_cpu_stage, __half * shared_pinned_cpu_x,
                   int n_subs, bool allow_streams_alt = false) {
-        W = tokens;
+        const int W = tokens;
         owner_stream = stream;
         const int eff_chunk = std::min(chunk, W);
         batch_cap = eff_chunk * K;

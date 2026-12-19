@@ -586,6 +586,23 @@ bool MixedExpertCache::needs_regrow() const {
     }
     return false;
 }
+namespace {
+void refill_released_bank(MixedExpertCache & cache, HostExpertTier * tier, int l, const std::vector<int> & held) {
+    if (held.empty()) return;
+    size_t seed_n = held.size();
+    if (tier) {
+        const int act = tier->class_active_blocks(l);
+        if (act > 0 && seed_n > size_t(act)) seed_n = size_t(act);
+    }
+    std::vector<int> seed(held.begin(), held.begin() + ptrdiff_t(seed_n));
+    (void) cache.prepare(l, seed);
+    cache.wait_misses();
+    if (seed_n < held.size()) {
+        cache.queue_refill(l, std::vector<int>(held.begin() + ptrdiff_t(seed_n), held.end()));
+    }
+}
+}  // namespace
+
 int MixedExpertCache::regrow(size_t keep_free) {
     auto & s = *state_; s.drip_quiesce(); if (s.layer_target.empty()) return 0;
     // the targets go back to the plan: a shrink_to_free for an earlier request's state (a kept K/V grown for a longer
@@ -595,20 +612,6 @@ int MixedExpertCache::regrow(size_t keep_free) {
     int n = 0;
     // a bank below its target is rebuilt at the target now, with the experts it held: releasing it for a later prepare
     // let the bank refill take the freed memory first, and decode then built those layers' banks by evicting others
-    auto refill_released = [&](int l, const std::vector<int> & held) {
-        if (held.empty()) return;
-        size_t seed_n = held.size();
-        if (s.tier) {
-            const int act = s.tier->class_active_blocks(l);
-            if (act > 0 && seed_n > size_t(act)) seed_n = size_t(act);
-        }
-        std::vector<int> seed(held.begin(), held.begin() + ptrdiff_t(seed_n));
-        (void) prepare(l, seed);
-        wait_misses();
-        if (seed_n < held.size()) {
-            queue_refill(l, std::vector<int>(held.begin() + ptrdiff_t(seed_n), held.end()));
-        }
-    };
     for (int l = 0; l < s.layers; ++l) {
         const auto it = s.banks.find(l);
         if (it == s.banks.end()) {
@@ -627,7 +630,7 @@ int MixedExpertCache::regrow(size_t keep_free) {
         s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = s.layer_target[size_t(l)];
         if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
         s.planned[size_t(l)] = 1;  // built at the target, not sized again by choose_cap
-        refill_released(l, held);
+        refill_released_bank(*this, s.tier, l, held);
     }
     return n;
 }
@@ -657,19 +660,7 @@ int MixedExpertCache::shrink_to_free(size_t need, int floor_slots, bool preserve
         s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = next[size_t(l)];
         if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
         s.planned[size_t(l)] = 1;  // built at this size, not sized again by choose_cap
-        if (!held.empty()) {
-            size_t seed_n = held.size();
-            if (s.tier) {
-                const int act = s.tier->class_active_blocks(l);
-                if (act > 0 && seed_n > size_t(act)) seed_n = size_t(act);
-            }
-            std::vector<int> seed(held.begin(), held.begin() + ptrdiff_t(seed_n));
-            (void) prepare(l, seed);
-            wait_misses();
-            if (seed_n < held.size()) {
-                queue_refill(l, std::vector<int>(held.begin() + ptrdiff_t(seed_n), held.end()));
-            }
-        }
+        refill_released_bank(*this, s.tier, l, held);
     }
     return n;
 }
@@ -1645,8 +1636,17 @@ void apply_layer_slots(MixedExpertCache & cache, const std::string & experts_pat
 uint64_t MixedExpertCache::clock() const { return state_->clock; }
 void MixedExpertCache::set_clock(uint64_t c) { state_->clock = c; }
 void MixedExpertCache::clear() {
-    auto & s = *state_; s.wait_misses_impl(); checked(cudaStreamSynchronize(s.stream)); s.drip_quiesce();
+    auto & s = *state_;
+    if (s.tier && (s.tier->cpu_lane_fetch_active() || s.tier->read_into_active()))
+        throw std::logic_error("mixed cache: cannot clear during active async fetch");
+    s.wait_misses_impl();
+    checked(cudaStreamSynchronize(s.stream));
+    if (s.miss_stream) checked(cudaStreamSynchronize(s.miss_stream));
+    s.drip_quiesce();
     checked(s.raw_repack.sync_split());
+    if (s.down_trans_used && s.down_trans_ev) checked(cudaEventSynchronize(s.down_trans_ev));
+    if (s.tier) s.tier->complete(s.tier->mark() + 1);
+    s.tier_clear_evs();
     s.active = -1; s.banks.clear(); s.refill_queue.clear();
     s.prefill_admit_mask.clear(); s.prefill_admit_rem.clear();
     s.scratch_done_valid[0] = s.scratch_done_valid[1] = false;

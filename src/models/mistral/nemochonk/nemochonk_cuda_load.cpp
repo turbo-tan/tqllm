@@ -674,7 +674,7 @@ void NemoChonkCuda::allocate_state() {
     kv_bytes_total = gdp_state_bytes_total;
 
     // Per-DSA-layer persistent KV + indexer K caches via src/kv KvMemory (AGENTS.md Rule 4).
-    // On VMM-capable GPUs with capacity > 64K, reserve full contiguous VA and map 64K initially so
+    // On VMM-capable GPUs with capacity > 16K, reserve full contiguous VA and map 16K initially so
     // short/medium prompts devote the spare VRAM (~5.2 GiB at 400K) to MoE expert banks.
     if (!attn_caches.empty()) {
         kv_memory = make_cuda_kv_memory(s());
@@ -1088,31 +1088,26 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     host_tier_total_experts_b = total_all_experts_b;
 
     size_t model_all_experts_b = 0;
-    for (int blk = 0; blk < cfg.n_layer; ++blk) {
-        if (!cfg.layers[size_t(blk)].has_moe) continue;
-        const auto itu = g.tensors.find(nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnUpExps));
-        const auto itd = g.tensors.find(nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnDownExps));
-        if (itu == g.tensors.end() || itd == g.tensors.end()) continue;
-        if (itu->second.type == GGML_F32 && itd->second.type == GGML_F32) continue;
+    auto add_model_experts = [&](const std::string & up_name, const std::string & dn_name) {
+        const auto itu = g.tensors.find(up_name);
+        const auto itd = g.tensors.find(dn_name);
+        if (itu == g.tensors.end() || itd == g.tensors.end()) return;
+        if (itu->second.type == GGML_F32 && itd->second.type == GGML_F32) return;
         const WeightFormat * wfu = nullptr;
         const WeightFormat * wfd = nullptr;
         size_t stu = 0, axu = 0, std_ = 0, axd = 0;
         if (expert_proj_layout(itu->second, wfu, stu, axu) && expert_proj_layout(itd->second, wfd, std_, axd)) {
             model_all_experts_b += (stu + axu + std_ + axd) * size_t(cfg.n_expert);
         }
+    };
+    for (int blk = 0; blk < cfg.n_layer; ++blk) {
+        if (!cfg.layers[size_t(blk)].has_moe) continue;
+        add_model_experts(nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnUpExps),
+                          nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnDownExps));
     }
-
     if (mtp_enabled && cfg.has_mtp) {
-        const auto itu = g.tensors.find(nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps));
-        const auto itd = g.tensors.find(nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps));
-        if (itu != g.tensors.end() && itd != g.tensors.end() && !(itu->second.type == GGML_F32 && itd->second.type == GGML_F32)) {
-            const WeightFormat * wfu = nullptr;
-            const WeightFormat * wfd = nullptr;
-            size_t stu = 0, axu = 0, std_ = 0, axd = 0;
-            if (expert_proj_layout(itu->second, wfu, stu, axu) && expert_proj_layout(itd->second, wfd, std_, axd)) {
-                model_all_experts_b += (stu + axu + std_ + axd) * size_t(cfg.n_expert);
-            }
-        }
+        add_model_experts(nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps),
+                          nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps));
     }
     size_t model_total_b = 0;
     for (const auto & kv : g.tensors) model_total_b += size_t(kv.second.bytes);
@@ -1186,14 +1181,29 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
     const size_t min_bank = slot_total * size_t(cfg.n_expert_used);
     const int cpu_threads = HostTierCpuExec::default_threads();
+    auto layer_col_down_eligible = [&](int mi) -> bool {
+        if (cpu_threads <= 0 || !slot_bytes[size_t(mi)]) return false;
+        const auto & pr = (*projs)[size_t(mi)];
+        const auto & pr_d = pr[2];
+        if (!(pr_d.type == GGML_MXFP4 && pr_d.aux_stride > 0 && (pr_d.rows & 31) == 0 && (pr_d.cols & 31) == 0))
+            return false;
+        HostTierCpuLayerDesc d{};
+        d.up_type = pr[1].type;
+        d.down_type = pr_d.type;
+        d.piece[2] = pr[1].stride;
+        d.piece[3] = pr[1].aux_stride;
+        d.piece[4] = pr_d.stride;
+        d.piece[5] = pr_d.aux_stride;
+        d.activation = HostTierMoeAct::ClampedReluSqr;
+        d.relu_clamp = cfg.relu_clamp;
+        d.down_col_major = true;
+        return HostTierCpuExec::supports_layer(d, cfg.moe_latent_dim, cfg.ff_exp_default);
+    };
     bool want_col_down = false;
-    if (cpu_threads > 0) {
-        for (int mi = 0; mi < n_local_moe; ++mi) {
-            const auto & pr = (*projs)[size_t(mi)][2];
-            if (pr.type == GGML_MXFP4 && pr.aux_stride > 0 && (pr.rows & 31) == 0 && (pr.cols & 31) == 0) {
-                want_col_down = true;
-                break;
-            }
+    for (int mi = 0; mi < n_local_moe; ++mi) {
+        if (layer_col_down_eligible(mi)) {
+            want_col_down = true;
+            break;
         }
     }
     if (!coherent && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
@@ -1263,9 +1273,17 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                     : 0;
             transient_slots = nemochonk_transient_scratch_slots(
                 spare_after_banks, max_slot_b, kExpertBankMaxPadding, cfg.n_expert, cfg.n_expert_used);
-            if (want_col_down && transient_slots >= 2) {
-                // Sparse col-major decode uses 0 transient scratch slots; borrow them transiently during super-window
-                // prefill (unioned with temp_dequant) so +178.5 MiB/GPU goes to permanent VRAM expert banks.
+            const size_t est_floor_budget =
+                budget > 0 ? budget : (free_vram > base_overhead ? free_vram - base_overhead : 0);
+            const bool est_nvme_spill =
+                likely_partial &&
+                (ht_plan.want_bytes > 0
+                     ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, est_floor_budget)
+                     : (model_all_experts_b > host_avail));
+            if (want_col_down && est_nvme_spill && transient_slots >= 2) {
+                // Sparse col-major decode under NVMe spill uses 0 transient scratch slots; borrow them transiently
+                // during super-window prefill so +178.5 MiB/GPU goes to permanent VRAM expert banks (full-RAM
+                // chunked-prefill models like Nano 95B retain permanent 8+8 transient scratch waves).
                 sw_transient_slots = transient_slots;
                 transient_slots = 0;
             } else if (transient_slots >= 2) {
@@ -1328,8 +1346,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         if (slot_bytes[mi] > 0) min_floor = std::min(min_floor, floor_plan.slots[mi]);
     }
     kv_bank_floor_slots = std::max(cfg.n_expert_used, min_floor);
-    // Charge lazy/unallocated VRAM in planned_exp, guaranteeing full-context fit even when lazy KV grows to capacity.
-    size_t planned_exp = std::max(plan.bytes, floor_plan.bytes + lazy_kv_unmapped_b) + padding;
+    // Charge lazy/unallocated VRAM in planned_exp, guaranteeing full-context fit even when lazy KV or
+    // down_trans_dev allocates after setup_experts().
+    size_t planned_exp = std::max(plan.bytes, floor_plan.bytes + lazy_kv_unmapped_b) + padding + down_trans_vram;
     host_tier_vram_bank_b = floor_plan.bytes;
     const int max_slots = *std::max_element(plan.slots.begin(), plan.slots.end());
 
@@ -1436,7 +1455,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 if (!slot_bytes[size_t(mi)]) continue;
                 const auto & pr_u = (*projs)[size_t(mi)][1];
                 auto & pr_d = (*projs)[size_t(mi)][2];
-                if (pr_d.type == GGML_MXFP4 && pr_d.aux_stride > 0 && (pr_d.rows & 31) == 0 && (pr_d.cols & 31) == 0) {
+                if (layer_col_down_eligible(mi)) {
                     pr_d.down_col_major = true;
                 }
                 if (!(pr_u.type == GGML_MXFP4 && pr_u.aux_stride > 0 && (pr_u.rows % 64) == 0 && (pr_u.cols % 32) == 0 &&
@@ -1444,7 +1463,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                       !pr_u.make_slice && !pr_d.make_slice)) {
                     use_6part = false;
                     use_14part = false;
-                } else if ((pr_u.rows % 8) != 0 || ((size_t(pr_u.rows / 8) * size_t(pr_u.cols >> 1)) & 31u) != 0 ||
+                } else if ((((size_t(pr_u.rows / 8) * size_t(pr_u.cols >> 1)) & 31u) != 0) ||
                            (pr_d.rows % (6 * 128)) != 0) {
                     use_14part = false;
                 }

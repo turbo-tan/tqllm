@@ -420,19 +420,7 @@ public:
             };
             // No-throw publication: transfer pool ownership and work to ReadPool atomically.
             out.stream = std::move(st);
-            async_job_ = std::move(job);
-            p.on_all_done = std::move(on_done);
-            p.total_jobs = total_jobs;
-            p.next.store(0, std::memory_order_relaxed);
-            p.remaining_workers.store(p.workers.size(), std::memory_order_relaxed);
-            p.job = &async_job_;
-            p.error = nullptr;
-            {
-                std::lock_guard<std::mutex> plk(p.mu);
-                p.active = p.workers.size();
-                ++p.gen;
-            }
-            p.cv_work.notify_all();
+            publish_pool_job(p, total_jobs, std::move(job), std::move(on_done));
             out.async_active = true;
             pool_guard.armed = false;
         }
@@ -445,17 +433,8 @@ public:
         if (cpu_lane_fetch_owner_ != nullptr && cpu_lane_fetch_owner_ != &out) return;
         const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
         if (out.async_active && pool_) {
-            ReadPool & p = *pool_;
-            p.next.store(p.total_jobs, std::memory_order_relaxed);
-            {
-                std::unique_lock<std::mutex> lk(p.mu);
-                p.cv_done.wait(lk, [&] { return p.active == 0; });
-            }
-            p.job = nullptr;
-            p.on_all_done = nullptr;
-            async_job_ = nullptr;
+            abort_pool_job(*pool_);
             out.async_active = false;
-            release_pool();
             if (has_layer(out.layer)) {
                 auto & c = cls(out.layer);
                 const auto & st = out.stream;
@@ -519,27 +498,8 @@ public:
         std::vector<uint8_t> failed;
         bool main_helped = false;
         if (out.async_active) {
-            ReadPool & p = *pool_;
-            // Help drain any remaining unclaimed I/O jobs before waiting on background readers.
-            for (size_t i; (i = p.next.fetch_add(1, std::memory_order_relaxed)) < p.total_jobs;) {
-                main_helped = true;
-                try { async_job_(i); } catch (...) {
-                    std::lock_guard<std::mutex> g(p.err_mu);
-                    if (!p.error) p.error = std::current_exception();
-                    p.failed[i] = 1u;
-                }
-            }
-            {
-                std::unique_lock<std::mutex> lk(p.mu);
-                p.cv_done.wait(lk, [&] { return p.active == 0; });
-            }
-            p.job = nullptr;
-            p.on_all_done = nullptr;
-            error = p.error;
-            failed = std::move(p.failed);
-            async_job_ = nullptr;
+            join_pool_with_help(*pool_, error, failed, main_helped);
             out.async_active = false;
-            release_pool();
         } else {
             const size_t total_jobs = n_miss * P;
             failed.assign(total_jobs, 0u);
@@ -559,12 +519,7 @@ public:
                                ? out.stream->done_t
                                : std::chrono::steady_clock::now();
         const double ms = std::chrono::duration<double, std::milli>(t_end - out.t0).count();
-        auto miss_failed = [&](size_t m) noexcept -> bool {
-            const size_t beg = m * P;
-            const size_t end = std::min(failed.size(), beg + P);
-            for (size_t t = beg; t < end; ++t) if (failed[t]) return true;
-            return false;
-        };
+        auto miss_failed = [&](size_t m) noexcept -> bool { return any_part_failed(failed, m, P); };
         uint64_t n_admit = 0, n_stream = 0;
         for (size_t m = 0; m < n_miss; ++m) {
             if (miss_failed(m)) {
@@ -912,19 +867,7 @@ public:
                 done_ns->store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
             };
             out.done_ns = std::move(done_ns);
-            async_job_ = std::move(job);
-            p.on_all_done = std::move(on_done);
-            p.total_jobs = total_jobs;
-            p.next.store(0, std::memory_order_relaxed);
-            p.remaining_workers.store(p.workers.size(), std::memory_order_relaxed);
-            p.job = &async_job_;
-            p.error = nullptr;
-            {
-                std::lock_guard<std::mutex> plk(p.mu);
-                p.active = p.workers.size();
-                ++p.gen;
-            }
-            p.cv_work.notify_all();
+            publish_pool_job(p, total_jobs, std::move(job), std::move(on_done));
             out.async_active = true;
             pool_guard.armed = false;
         }
@@ -935,17 +878,8 @@ public:
     void abort_read_into(ReadIntoJob & out) noexcept {
         if (!out.active || read_into_owner_ != &out) return;
         if (out.async_active && pool_) {
-            ReadPool & p = *pool_;
-            p.next.store(p.total_jobs, std::memory_order_relaxed);
-            {
-                std::unique_lock<std::mutex> lk(p.mu);
-                p.cv_done.wait(lk, [&] { return p.active == 0; });
-            }
-            p.job = nullptr;
-            p.on_all_done = nullptr;
-            async_job_ = nullptr;
+            abort_pool_job(*pool_);
             out.async_active = false;
-            release_pool();
         }
         if (has_layer(out.layer)) {
             auto & c = cls(out.layer);
@@ -987,26 +921,8 @@ public:
         std::vector<uint8_t> failed;
         bool main_helped = false;
         if (out.async_active) {
-            ReadPool & p = *pool_;
-            for (size_t i; (i = p.next.fetch_add(1, std::memory_order_relaxed)) < p.total_jobs;) {
-                main_helped = true;
-                try { async_job_(i); } catch (...) {
-                    std::lock_guard<std::mutex> g(p.err_mu);
-                    if (!p.error) p.error = std::current_exception();
-                    p.failed[i] = 1u;
-                }
-            }
-            {
-                std::unique_lock<std::mutex> lk(p.mu);
-                p.cv_done.wait(lk, [&] { return p.active == 0; });
-            }
-            p.job = nullptr;
-            p.on_all_done = nullptr;
-            error = p.error;
-            failed = std::move(p.failed);
-            async_job_ = nullptr;
+            join_pool_with_help(*pool_, error, failed, main_helped);
             out.async_active = false;
-            release_pool();
         } else {
             const size_t total_jobs = n_miss * P;
             failed.assign(total_jobs, 0u);
@@ -1029,12 +945,7 @@ public:
                                ? std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(end_ns))
                                : std::chrono::steady_clock::now();
         const double ms = std::max(0.0, std::chrono::duration<double, std::milli>(t_end - out.t0).count());
-        auto miss_failed = [&](size_t m) noexcept -> bool {
-            const size_t beg = m * P;
-            const size_t end = std::min(failed.size(), beg + P);
-            for (size_t t = beg; t < end; ++t) if (failed[t]) return true;
-            return false;
-        };
+        auto miss_failed = [&](size_t m) noexcept -> bool { return any_part_failed(failed, m, P); };
         uint64_t n_admit = 0, n_stream = 0;
         for (size_t m = 0; m < n_miss; ++m) {
             if (miss_failed(m)) {
@@ -1318,6 +1229,60 @@ private:
         } else {
             load_(layer, id, dst);
         }
+    }
+    void publish_pool_job(ReadPool & p, size_t total_jobs, std::function<void(size_t)> job,
+                          std::function<void()> on_done) noexcept {
+        async_job_ = std::move(job);
+        p.on_all_done = std::move(on_done);
+        p.total_jobs = total_jobs;
+        p.next.store(0, std::memory_order_relaxed);
+        p.remaining_workers.store(p.workers.size(), std::memory_order_relaxed);
+        p.job = &async_job_;
+        p.error = nullptr;
+        {
+            std::lock_guard<std::mutex> plk(p.mu);
+            p.active = p.workers.size();
+            ++p.gen;
+        }
+        p.cv_work.notify_all();
+    }
+    void abort_pool_job(ReadPool & p) noexcept {
+        p.next.store(p.total_jobs, std::memory_order_relaxed);
+        {
+            std::unique_lock<std::mutex> lk(p.mu);
+            p.cv_done.wait(lk, [&] { return p.active == 0; });
+        }
+        p.job = nullptr;
+        p.on_all_done = nullptr;
+        async_job_ = nullptr;
+        release_pool();
+    }
+    void join_pool_with_help(ReadPool & p, std::exception_ptr & error,
+                             std::vector<uint8_t> & failed, bool & main_helped) {
+        for (size_t i; (i = p.next.fetch_add(1, std::memory_order_relaxed)) < p.total_jobs;) {
+            main_helped = true;
+            try { async_job_(i); } catch (...) {
+                std::lock_guard<std::mutex> g(p.err_mu);
+                if (!p.error) p.error = std::current_exception();
+                p.failed[i] = 1u;
+            }
+        }
+        {
+            std::unique_lock<std::mutex> lk(p.mu);
+            p.cv_done.wait(lk, [&] { return p.active == 0; });
+        }
+        p.job = nullptr;
+        p.on_all_done = nullptr;
+        error = p.error;
+        failed = std::move(p.failed);
+        async_job_ = nullptr;
+        release_pool();
+    }
+    static bool any_part_failed(const std::vector<uint8_t> & failed, size_t m, size_t P) noexcept {
+        const size_t beg = m * P;
+        const size_t end = std::min(failed.size(), beg + P);
+        for (size_t t = beg; t < end; ++t) if (failed[t]) return true;
+        return false;
     }
     void start_pool_locked() {
         if (pool_ || readers_ <= 1) return;
