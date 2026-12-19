@@ -464,19 +464,22 @@ static void run_scan_bypass(bool copy_back, bool scan_bypass = true, bool decode
                     check(cudaDeviceSynchronize());
                     tier_dj.complete(tier_dj.mark() + 1);
                     // Verify all 8 experts reside in VRAM U HostTier ({0,1,4,5} in VRAM, {2,3,6,7} in HostTier)
-                    // so Pass 3 scanning all 8 experts incurs ZERO disk reads (old code destroyed {2,3} without D2H demote!).
+                    // so Pass 3 serving {0,1,4,5} from VRAM and {2,3,6,7} from HostTier incurs ZERO disk reads
+                    // (old code destroyed {2,3} without D2H demote, leaving covered == 6 and 2 disk misses!).
                     int covered = 0;
                     for (int e = 0; e < 8; ++e)
                         if (cdj.resident(0, e) || tier_dj.peek(0, e) >= 0) ++covered;
                     const uint64_t reads_after_p2 = dj_reads;
-                    const auto p3 = cdj.begin_prefill_window(0, tc2, tot2, 4, false, false);
-                    cdj.refine_prefill_admit_mask(0, tc2, tot2, p3, sk2, false, false);
                     (void) cdj.prepare_prefill_lot(0, {0, 1, 4, 5}, 0, /*protect_scan=*/false); cdj.wait_misses();
-                    (void) cdj.prepare_prefill_lot(0, {2, 3}, 0, /*protect_scan=*/true); cdj.wait_misses();
-                    (void) cdj.prepare_prefill_lot(0, {6, 7}, 0, /*protect_scan=*/true); cdj.wait_misses();
+                    HostExpertTier::CpuLaneFetch f_p3{};
+                    cdj.begin_cpu_lane_fetch(0, {2, 3, 6, 7}, f_p3);
+                    cdj.finish_cpu_lane_fetch(f_p3);
+                    const bool all_ram_hits = f_p3.miss_pos.empty() && f_p3.ptrs.size() == 4 &&
+                                              f_p3.ptrs[0] && f_p3.ptrs[1] && f_p3.ptrs[2] && f_p3.ptrs[3];
+                    cdj.release_host_tier_pins();
                     check(cudaDeviceSynchronize());
                     tier_dj.complete(tier_dj.mark() + 1);
-                    require(covered == 8 && dj_reads == reads_after_p2,
+                    require(covered == 8 && all_ram_hits && dj_reads == reads_after_p2,
                             "disjoint conservation: warm VRAM-exclusive residents demote to HostTier with 0 disk re-reads on Pass 3");
                     cdj.set_miss_stream(nullptr);
                     check(cudaStreamDestroy(msdj));
