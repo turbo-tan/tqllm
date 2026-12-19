@@ -332,6 +332,7 @@ public:
             }
             const int b = c.index.find_cpu(layer, id);
             if (b >= 0) {
+                c.index.ensure_min_freq(layer, id, 4);
                 c.index.pin(b);
                 hit_blocks.push_back(b);
                 out.ptrs[i] = block(c, b);
@@ -351,6 +352,7 @@ public:
             miss_map.push_back({id, m_idx});
             out.miss_pos.push_back(i);
             if (b >= 0) {
+                c.index.ensure_min_freq(layer, id, 4);
                 out.miss_blocks.push_back(b);
                 out.miss_dsts.push_back(block(c, b));
             } else {

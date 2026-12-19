@@ -275,11 +275,14 @@ inline HostTierMissPartition host_tier_partition_cpu_gpu_misses(
 //   within 35% of the measured peer relay wait window, clamped to [1, 3] * max_slot_bytes.
 inline size_t host_tier_peer_async_promote_budget(bool multi_gpu, double relay_wait_us,
                                                   double pcie_h2d_gbps, double drip_bw_bpus,
-                                                  size_t max_slot_bytes) {
+                                                  size_t max_slot_bytes,
+                                                  size_t max_peer_promotes = 3,
+                                                  size_t unknown_peer_promotes = 3) {
     if (!multi_gpu || !max_slot_bytes) return 1;
-    constexpr size_t kMaxPeerPromotes = 3;
-    const size_t ceiling = kMaxPeerPromotes * max_slot_bytes;
-    if (!std::isfinite(relay_wait_us) || relay_wait_us <= 0.0) return ceiling;
+    const size_t ceiling = std::max<size_t>(1, max_peer_promotes) * max_slot_bytes;
+    if (!std::isfinite(relay_wait_us) || relay_wait_us <= 0.0) {
+        return std::max<size_t>(1, unknown_peer_promotes) * max_slot_bytes;
+    }
     const double bw_bpus = (std::isfinite(pcie_h2d_gbps) && pcie_h2d_gbps > 0.0)
                                ? (pcie_h2d_gbps * 1000.0)
                                : ((std::isfinite(drip_bw_bpus) && drip_bw_bpus > 0.0) ? drip_bw_bpus : 12000.0);

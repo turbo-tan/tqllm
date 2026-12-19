@@ -519,7 +519,8 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
         }
         cpu_cold_ids = ds41_select_prefill_cpu_experts(
             buckets, res_mask, in_tier_mask, slot_b, e.cpu_exec->threads(), pcie_gbps,
-            nvme_gbps, /*max_tok_per_expert=*/16, /*max_total_asgs=*/4096, cpu_cost,
+            nvme_gbps, /*max_tok_per_expert=*/(cpu_cost ? 0 : 16),
+            /*max_total_asgs=*/std::max(4096, n_tokens), cpu_cost,
             vram_target_mask.empty() ? nullptr : &vram_target_mask);
         if (!cpu_cold_ids.empty() && e.host_tier_enabled_in_bank && e.host_tier) {
             const int cls_active = e.host_tier->class_active_blocks(local_layer);
