@@ -692,9 +692,11 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
     uint32_t thresh = 0u;
     int eq_take = 0;
     radix_topk_threshold(sc, scan_N, k_take, hist, thresh, eq_take, use_active, cand_blk_size, valid_len);
-    if (use_active && thresh == float_to_sortable_u32(-INFINITY)) {
+    if (use_active && thresh <= float_to_sortable_u32(-INFINITY)) {
         use_active = nullptr;
         scan_N = valid_len;
+        // The retry reinitializes the radix helper's shared state.
+        __syncthreads();
         radix_topk_threshold(sc, scan_N, k_take, hist, thresh, eq_take);
     }
 

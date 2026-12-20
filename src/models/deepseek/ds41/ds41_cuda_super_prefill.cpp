@@ -605,7 +605,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             }
         }
         if (alloc_ok) {
-            if (prof.on || (std::getenv("TQLLM_DEBUG") && std::getenv("TQLLM_DEBUG")[0] != '\0')) {
+            if (prof.on) {
                 const double ckv_f16_mb = double(size_t(sp->ckv_f16_cap_rows) * size_t(cfg.head_dim) * sizeof(__half)) /
                                           (1024.0 * 1024.0);
                 const double cand_vram_mb =

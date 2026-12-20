@@ -43,6 +43,18 @@ class SuperPrefillTest(unittest.TestCase):
         self.assertIn("if (!w.shared_gate.mat.fmt || !w.shared_up.mat.fmt)", before_project)
         self.assertIn("common::half_to_f32(pf.xh, pf.y, nd * H, e.s())", before_project)
 
+    def test_radix_retry_waits_for_all_threads_to_read_shared_threshold(self):
+        src = (DS41 / "ds41_attn.cu").read_text()
+        retry = src.split("uint32_t thresh = 0u;", 2)[-1].split("const bool fallback_blk8", 1)[0]
+        self.assertRegex(retry, r"(?s)thresh <= float_to_sortable_u32\(-INFINITY\).*"
+                                 r"__syncthreads\(\);\s*radix_topk_threshold\(")
+
+    def test_workspace_diagnostics_follow_the_profiler(self):
+        src = (DS41 / "ds41_cuda_super_prefill.cpp").read_text()
+        allocation = src.split("if (alloc_ok) {")[-1].split("super_pf_work = std::move(sp);", 1)[0]
+        self.assertRegex(allocation, r"\s*if \(prof\.on\) \{")
+        self.assertNotIn('getenv("TQLLM_DEBUG")', allocation)
+
 
 if __name__ == "__main__":
     unittest.main()

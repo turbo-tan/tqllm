@@ -171,14 +171,15 @@ void test_sqrt_softplus_epsilon() {
     if (!correct) throw std::runtime_error("sqrt-softplus router lost its sum-plus-epsilon normalization");
 }
 
-enum class IndexCase { Plain, All, Sparse, Source, Ties };
+enum class IndexCase { Plain, All, Sparse, Source, Ties, NegativeInfinityTies };
 
-template<int T, int pos0, int ratio, int stride, int blocks>
+template<int T, int pos0, int ratio, int stride, int blocks, int K = 512>
 void test_indexer(IndexCase mode) {
-    constexpr int H = 32, D = 128, B = 8, K = 512, guard = 16, rows = (pos0 + T) / ratio;
+    constexpr int H = 32, D = 128, B = 8, guard = 16, rows = (pos0 + T) / ratio;
     constexpr int max_blocks = (stride + B - 1) / B;
     constexpr float canary = -0x1p100f;
-    const bool masked = mode == IndexCase::All || mode == IndexCase::Sparse;
+    const bool neg_inf_ties = mode == IndexCase::NegativeInfinityTies;
+    const bool masked = mode == IndexCase::All || mode == IndexCase::Sparse || neg_inf_ties;
     const bool ties = mode == IndexCase::Ties;
     struct Result {
         float scores[size_t(T) * stride + 2 * guard], maxima[size_t(T) * max_blocks];
@@ -196,7 +197,11 @@ void test_indexer(IndexCase mode) {
         for (size_t i = 0; i < size_t(T) * H * D; ++i) x->q[i] = ties ? 0.f : std::cos(float(i));
         for (size_t i = 0; i < size_t(T) * H; ++i) x->w[i] = ties ? 0.f : std::sin(float(i + 1)) / 64;
         for (size_t i = 0; i < size_t(rows) * D; ++i) x->keys[i] = ties ? 0.f : std::sin(float(i + 7));
-        if (ties) {
+        if (neg_inf_ties) {
+            std::fill_n(x->q, size_t(T) * H * D, 1.f);
+            std::fill_n(x->keys, size_t(rows) * D, 1.f);
+            std::fill_n(x->w, size_t(T) * H, -INFINITY);
+        } else if (ties) {
             // A +0, a +inf, a tie spanning rank 512, then one ULP above it in lane 31's last term.
             x->q[H * D - 1] = x->w[H - 1] = 1.f;
             for (int k = 1; k < rows; ++k) x->keys[size_t(k) * D + D - 1] = 1.f;
@@ -219,6 +224,7 @@ void test_indexer(IndexCase mode) {
         }
         auto keep = [&](int t, int b) {
             if (b >= blocks || b * B >= (pos0 + t + 1) / ratio) return false;
+            if (neg_inf_ties) return b >= blocks / 2;
             return mode == IndexCase::All || (mode == IndexCase::Sparse && t && (b + t) % 3);
         };
         auto run = [&](Result &r, float *q, float *w, int heads) {
@@ -252,6 +258,8 @@ void test_indexer(IndexCase mode) {
                     if (row[k] != canary) throw std::runtime_error("index row padding overwritten");
                 } else if (masked && !keep(t, k / B)) {
                     if (row[k] != -INFINITY) throw std::runtime_error("wrong masked index score");
+                } else if (neg_inf_ties) {
+                    if (row[k] != -INFINITY) throw std::runtime_error("wrong negative infinity index score");
                 } else if (ties) {
                     const float want = k == 0 ? 0.f : k == 1 ? INFINITY : k == n - 1 ? 1.f + 0x1p-23f : 1.f;
                     if (std::memcmp(row + k, &want, sizeof(float))) throw std::runtime_error("wrong tied index score");
@@ -262,6 +270,9 @@ void test_indexer(IndexCase mode) {
             if (ties) for (int i = 0; i < K; ++i)
                 if (a.ids[size_t(t) * K + i] != (i == K - 1 ? n - 1 : i + 1))
                     throw std::runtime_error("wrong index tie order");
+            if (neg_inf_ties) for (int i = 0; i < K; ++i)
+                if (a.ids[size_t(t) * K + i] != i)
+                    throw std::runtime_error("negative infinity ties must retry the full index");
         }
         for (int i = 0; i < guard; ++i)
             if (a.scores[i] != canary || a.scores[guard + size_t(T) * stride + i] != canary)
@@ -1198,6 +1209,7 @@ int main() {
         test_indexer<16, 1529, 3, 519, 64>(IndexCase::Sparse);  // all dropped, short mask, crosses K
         test_indexer<33, 0, 2, 19, 3>(IndexCase::Source);  // empty first row, scores even below K
         test_indexer<1, 518, 1, 519, 65>(IndexCase::Ties);
+        test_indexer<1, 31, 1, 32, 4, 16>(IndexCase::NegativeInfinityTies);
         test_mqa_sparse_attn_512();
         test_partial_warp_fp4();
         test_sqrt_softplus_epsilon();
