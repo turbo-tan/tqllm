@@ -584,7 +584,10 @@ struct Ds41Cuda final : Engine {
     bool host_tier_enabled_in_bank = false;
     bool host_tier_copy_back = false;
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
+    std::vector<size_t> host_tier_chunk_mmap_bytes;
     std::unique_ptr<HostExpertTier> host_tier;
+    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp) noexcept;
+    void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
     int host_tier_layer_max_miss(int local_layer) const;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
     std::vector<HostTierCpuLayerDesc> layer_cpu_desc;
