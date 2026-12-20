@@ -247,7 +247,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                 const bool fast_fp16 = nsub >= 256 && e.reference_quant && e.compact_ckv && e.cfg.hidden >= 1024;
                 ds41_swa_write_ring(pf.kv + size_t(d + sub) * D, ring, D, e.ring_rows, wpos + d + sub, nsub, e.s(),
                                     e.compact_ckv);
-                if (fast_fp16 && comp_f16 && D == 512 && e.compact_ckv &&
+                if (fast_fp16 && comp_f16 &&
                     ds41_sparse_attn_mqa_tc(pf.q + size_t(sub) * heads * D, w.sinks, ring, comp,
                                             tk_ids + size_t(d + sub) * e.cfg.indexer_top_k,
                                             tk_counts + d + sub, pf.attended + size_t(sub) * heads * D, heads, D,
@@ -313,11 +313,8 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
                                         Ds41PrefillWork &pf, const float *x_f32, const __half *x_h,
                                         float *y_out) {
     if (!e.cfg.n_expert_shared) return;
-    if (!x_f32 && (!w.shared_gate.mat.fmt || !w.shared_up.mat.fmt))
+    if (!x_f32 && (!x_h || !w.shared_gate.mat.fmt || !w.shared_up.mat.fmt))
         throw std::logic_error("deepseek41: run_prefill_shared_expert_sublayer requires x_f32 for unquantized shared gate/up");
-    const __half *src_xh = x_h;
-    const float *src_f32 = x_f32;
-    float *dst_y = y_out;
     const int H = e.cfg.hidden, F = e.cfg.ff_exp, D = e.cfg.head_dim, heads = e.cfg.n_heads;
     const int sh_w = F * e.cfg.n_expert_shared;
     const size_t eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
@@ -329,8 +326,9 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
     float *a_buf = use_q ? pf.q : e.act_f;
     for (int d = 0; d < n; d += step) {
         const int nd = std::min(step, n - d);
+        const __half *xh_d = x_h ? (x_h + size_t(d) * H) : nullptr;
         const bool fast_sh_f16 =
-            use_q && w.shared_gate.mat.fmt && w.shared_up.mat.fmt && w.shared_down.mat.fmt &&
+            use_q && xh_d && w.shared_gate.mat.fmt && w.shared_up.mat.fmt && w.shared_down.mat.fmt &&
             tqllm::has_mma_m16n8() && e.reference_quant && H >= 1024 &&
             e.dequant_half != nullptr && size_t(sh_w) * size_t(H) <= e.dequant_half_elems &&
             size_t(nd) * size_t(sh_w) <= e.input_half_elems &&
@@ -341,32 +339,31 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
         if (fast_sh_f16) {
             __half *g_h = reinterpret_cast<__half *>(pf.q);
             __half *u_h = reinterpret_cast<__half *>(pf.attended);
-            const __half *x_h = src_xh + size_t(d) * H;
             const float one = 1.f, zero = 0.f;
             e.dequant_once(w.shared_gate.mat);
             cublasStatus_t st = cublasGemmEx(e.blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, sh_w, nd, H, &one,
-                                             e.dequant_half, CUDA_R_16F, H, x_h, CUDA_R_16F, H, &zero,
+                                             e.dequant_half, CUDA_R_16F, H, xh_d, CUDA_R_16F, H, &zero,
                                              g_h, CUDA_R_16F, sh_w, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             if (st != CUBLAS_STATUS_SUCCESS)
                 throw std::runtime_error("deepseek41: shared gate GEMM failed with status " + std::to_string(st));
             e.dequant_once(w.shared_up.mat);
             st = cublasGemmEx(e.blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, sh_w, nd, H, &one,
-                              e.dequant_half, CUDA_R_16F, H, x_h, CUDA_R_16F, H, &zero,
+                              e.dequant_half, CUDA_R_16F, H, xh_d, CUDA_R_16F, H, &zero,
                               u_h, CUDA_R_16F, sh_w, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             if (st != CUBLAS_STATUS_SUCCESS)
                 throw std::runtime_error("deepseek41: shared up GEMM failed with status " + std::to_string(st));
             moe_common::swiglu_clamp_f16(g_h, u_h, e.input_half, nd * sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
-            e.project_with_half_in(w.shared_down.mat, nullptr, e.input_half, dst_y + size_t(d) * H, nd);
+            e.project_with_half_in(w.shared_down.mat, nullptr, e.input_half, y_out + size_t(d) * H, nd);
         } else {
-            const float *in_f32 = src_f32 ? (src_f32 + size_t(d) * H) : nullptr;
-            e.project_with_half_in(w.shared_gate.mat, in_f32, src_xh + size_t(d) * H, g_buf, nd);
-            e.project_with_half_in(w.shared_up.mat, in_f32, src_xh + size_t(d) * H, u_buf, nd);
+            const float *in_f32 = x_f32 ? (x_f32 + size_t(d) * H) : nullptr;
+            e.project_with_half_in(w.shared_gate.mat, in_f32, xh_d, g_buf, nd);
+            e.project_with_half_in(w.shared_up.mat, in_f32, xh_d, u_buf, nd);
             if (w.shared_down.mat.fmt && size_t(nd) * size_t(sh_w) <= e.input_half_elems) {
                 swiglu_clamp_rows_half(g_buf, u_buf, e.input_half, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
-                e.project_with_half_in(w.shared_down.mat, nullptr, e.input_half, dst_y + size_t(d) * H, nd);
+                e.project_with_half_in(w.shared_down.mat, nullptr, e.input_half, y_out + size_t(d) * H, nd);
             } else {
                 swiglu_clamp_rows(g_buf, u_buf, a_buf, nd, sh_w, e.cfg.swiglu_clamp_shexp[l], e.s());
-                e.project(w.shared_down.mat, a_buf, dst_y + size_t(d) * H, nd);
+                e.project(w.shared_down.mat, a_buf, y_out + size_t(d) * H, nd);
             }
         }
     }

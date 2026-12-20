@@ -410,16 +410,24 @@ void test_idx_score_tc_fp4() {
         for (float &v : h_iw) v = std::fabs(dist(rng)) + 0.05f;
         for (float &v : h_ik) v = dist(rng);
         std::vector<uint8_t> h_mask(size_t(T) * stride_blk, 1);
-        for (size_t i = 0; i < h_mask.size(); ++i) h_mask[i] = uint8_t((i % 3) != 1);
+        for (int t = 0; t < T; ++t) {
+            for (int b = 0; b < stride_blk; ++b) {
+                // Keep sparse blocks plus full 4-block zero groups (b in [8..11], [28..31], ...) to cover
+                // both partial-mask and blk_active==0 early-skip paths in k_idx_score_tc_f16_t4<true>.
+                h_mask[size_t(t) * stride_blk + b] = uint8_t(((b % 3) != 1) && (((b / 4) % 5) != 2));
+            }
+        }
 
         float *d_iq = nullptr, *d_iw = nullptr, *d_ik = nullptr;
         uint8_t *d_ik4 = nullptr, *d_m0 = nullptr, *d_m1 = nullptr;
+        __half *d_ik_h = nullptr;
         float *d_sc0 = nullptr, *d_sc1 = nullptr, *d_bm0 = nullptr, *d_bm1 = nullptr;
         int *d_id0 = nullptr, *d_id1 = nullptr, *d_c0 = nullptr, *d_c1 = nullptr;
         check(cudaMalloc(&d_iq, h_iq.size() * sizeof(float)));
         check(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)));
         check(cudaMalloc(&d_ik, h_ik.size() * sizeof(float)));
         check(cudaMalloc(&d_ik4, size_t(max_valid) * ik_rb));
+        check(cudaMalloc(&d_ik_h, size_t(max_valid) * idx_d * sizeof(__half)));
         check(cudaMalloc(&d_sc0, size_t(T) * max_valid * sizeof(float)));
         check(cudaMalloc(&d_sc1, size_t(T) * max_valid * sizeof(float)));
         check(cudaMalloc(&d_bm0, size_t(T) * stride_blk * sizeof(float)));
@@ -434,50 +442,59 @@ void test_idx_score_tc_fp4() {
         check(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice));
         check(cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * sizeof(float), cudaMemcpyHostToDevice));
         check(cudaMemcpy(d_m0, h_mask.data(), h_mask.size(), cudaMemcpyHostToDevice));
-        check(cudaMemcpy(d_m1, h_mask.data(), h_mask.size(), cudaMemcpyHostToDevice));
 
         tqllm_cuda::ds41_fp4_round(d_iq, T * idx_h, idx_d, 32, false, nullptr);
         tqllm_cuda::ds41_ckv_write_fp4(nullptr, d_ik, nullptr, d_ik4, 0, idx_d, 0, max_valid, nullptr);
         tqllm_cuda::ds41_fp4_round(d_ik, max_valid, idx_d, 32, false, nullptr);
+        if (!tqllm_cuda::ds41_dequant_ik_fp4_to_f16(d_ik4, d_ik_h, max_valid, idx_d, nullptr))
+            throw std::runtime_error("ds41_dequant_ik_fp4_to_f16 returned false");
 
         const int cand_top_k = std::max(1, stride_blk / 2);
         tqllm_cuda::ds41_indexer_select(d_iq, d_iw, d_ik, d_m0, d_m0, d_id0, d_c0, d_sc0, d_bm0,
                                         idx_h, idx_d, top_k, cand_blk, cand_top_k, src, mask, ratio, pos0,
                                         max_valid, stride_blk, T, nullptr, stride_blk, false, false);
-        tqllm_cuda::ds41_indexer_select(d_iq, d_iw, d_ik4, d_m1, d_m1, d_id1, d_c1, d_sc1, d_bm1,
-                                        idx_h, idx_d, top_k, cand_blk, cand_top_k, src, mask, ratio, pos0,
-                                        max_valid, stride_blk, T, nullptr, stride_blk, true, true);
         check(cudaDeviceSynchronize());
 
         std::vector<float> sc0(size_t(T) * max_valid), sc1(size_t(T) * max_valid);
         std::vector<int> id0(size_t(T) * top_k), id1(size_t(T) * top_k), c0(T), c1(T);
         std::vector<uint8_t> m0(h_mask.size()), m1(h_mask.size());
         check(cudaMemcpy(sc0.data(), d_sc0, sc0.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(sc1.data(), d_sc1, sc1.size() * sizeof(float), cudaMemcpyDeviceToHost));
         check(cudaMemcpy(id0.data(), d_id0, id0.size() * sizeof(int), cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(id1.data(), d_id1, id1.size() * sizeof(int), cudaMemcpyDeviceToHost));
         check(cudaMemcpy(c0.data(), d_c0, c0.size() * sizeof(int), cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(c1.data(), d_c1, c1.size() * sizeof(int), cudaMemcpyDeviceToHost));
         check(cudaMemcpy(m0.data(), d_m0, m0.size(), cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(m1.data(), d_m1, m1.size(), cudaMemcpyDeviceToHost));
-        check(cudaFree(d_iq)); check(cudaFree(d_iw)); check(cudaFree(d_ik)); check(cudaFree(d_ik4));
-        check(cudaFree(d_sc0)); check(cudaFree(d_sc1)); check(cudaFree(d_bm0)); check(cudaFree(d_bm1));
-        check(cudaFree(d_m0)); check(cudaFree(d_m1)); check(cudaFree(d_id0)); check(cudaFree(d_id1));
-        check(cudaFree(d_c0)); check(cudaFree(d_c1));
 
-        for (int t = 0; t < T; ++t) {
-            const int vlen = (pos0 + t + 1) / ratio;
-            for (int k = 0; k < vlen; ++k) {
-                const float a = sc0[size_t(t) * max_valid + k];
-                const float b = sc1[size_t(t) * max_valid + k];
-                if (std::isinf(a) && std::isinf(b) && (a < 0) == (b < 0)) continue;
-                if (!std::isfinite(b) || std::fabs(a - b) > 1e-4f)
-                    throw std::runtime_error("idx_score_tc_fp4 score mismatch: ref=" + std::to_string(a) +
-                                             " got=" + std::to_string(b));
+        // Check both inline FP4 TC (ik_f16=nullptr) and pre-dequantized FP16 TC (ik_f16=d_ik_h, hits t4 for T>=4).
+        for (const __half *ik_h : {static_cast<const __half *>(nullptr), static_cast<const __half *>(d_ik_h)}) {
+            check(cudaMemcpy(d_m1, h_mask.data(), h_mask.size(), cudaMemcpyHostToDevice));
+            check(cudaMemset(d_sc1, 0xff, sc1.size() * sizeof(float)));
+            check(cudaMemset(d_id1, 0xff, id1.size() * sizeof(int)));
+            tqllm_cuda::ds41_indexer_select(d_iq, d_iw, d_ik4, d_m1, d_m1, d_id1, d_c1, d_sc1, d_bm1,
+                                            idx_h, idx_d, top_k, cand_blk, cand_top_k, src, mask, ratio, pos0,
+                                            max_valid, stride_blk, T, nullptr, stride_blk, true, true,
+                                            nullptr, 0, ik_h);
+            check(cudaDeviceSynchronize());
+            check(cudaMemcpy(sc1.data(), d_sc1, sc1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(id1.data(), d_id1, id1.size() * sizeof(int), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(c1.data(), d_c1, c1.size() * sizeof(int), cudaMemcpyDeviceToHost));
+            check(cudaMemcpy(m1.data(), d_m1, m1.size(), cudaMemcpyDeviceToHost));
+            for (int t = 0; t < T; ++t) {
+                const int vlen = (pos0 + t + 1) / ratio;
+                for (int k = 0; k < vlen; ++k) {
+                    const float a = sc0[size_t(t) * max_valid + k];
+                    const float b = sc1[size_t(t) * max_valid + k];
+                    if (std::isinf(a) && std::isinf(b) && (a < 0) == (b < 0)) continue;
+                    if (!std::isfinite(b) || std::fabs(a - b) > 1e-4f)
+                        throw std::runtime_error("idx_score_tc_fp4 score mismatch: ref=" + std::to_string(a) +
+                                                 " got=" + std::to_string(b));
+                }
             }
+            if (id0 != id1 || c0 != c1 || m0 != m1)
+                throw std::runtime_error("idx_score_tc_fp4 topk/mask mismatch");
         }
-        if (id0 != id1 || c0 != c1 || m0 != m1)
-            throw std::runtime_error("idx_score_tc_fp4 topk/mask mismatch");
+        check(cudaFree(d_iq)); check(cudaFree(d_iw)); check(cudaFree(d_ik)); check(cudaFree(d_ik4));
+        check(cudaFree(d_ik_h)); check(cudaFree(d_sc0)); check(cudaFree(d_sc1)); check(cudaFree(d_bm0));
+        check(cudaFree(d_bm1)); check(cudaFree(d_m0)); check(cudaFree(d_m1)); check(cudaFree(d_id0));
+        check(cudaFree(d_id1)); check(cudaFree(d_c0)); check(cudaFree(d_c1));
     };
     run_case(1, 1036, 1, true, false);    // decode T=1, non-multiple-of-8 valid_len=1037
     run_case(9, 1029, 1, true, false);    // prefill T=9, source + multi-block per warp

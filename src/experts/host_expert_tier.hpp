@@ -1112,10 +1112,10 @@ public:
         ReadPool & p = *pool_;
         const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
         std::exception_ptr error;
-        std::vector<uint8_t> failed;
         if (abort_unclaimed) {
-            abort_pool_job(p, &failed);
+            abort_pool_job(p);
         } else {
+            std::vector<uint8_t> failed;
             bool main_helped = false;
             join_pool_with_help(p, error, failed, main_helped);
         }
@@ -1123,12 +1123,14 @@ public:
             std::chrono::steady_clock::now() - prefill_admit_.t0).count();
         const int layer = prefill_admit_.layer;
         auto & c = cls(layer);
+        // done[t] is written only after load_/part_load_ returns without throwing, so it distinguishes
+        // completed jobs from both failed and unclaimed jobs.
         auto job_ok = [&](size_t m) noexcept -> bool {
             const size_t beg = m * P;
             const size_t end = std::min(prefill_admit_.done.size(), beg + P);
             if ((end - beg) != P) return false;
             for (size_t t = beg; t < end; ++t) {
-                if (prefill_admit_.done[t] == 0u || (t < failed.size() && failed[t] != 0u)) return false;
+                if (prefill_admit_.done[t] == 0u) return false;
             }
             return true;
         };
@@ -1377,7 +1379,7 @@ private:
         }
         p.cv_work.notify_all();
     }
-    void abort_pool_job(ReadPool & p, std::vector<uint8_t> * failed_out = nullptr) noexcept {
+    void abort_pool_job(ReadPool & p) noexcept {
         p.next.store(p.total_jobs, std::memory_order_relaxed);
         {
             std::unique_lock<std::mutex> lk(p.mu);
@@ -1386,7 +1388,6 @@ private:
         p.job = nullptr;
         p.on_all_done = nullptr;
         p.error = nullptr;
-        if (failed_out) *failed_out = std::move(p.failed);
         async_job_ = nullptr;
         release_pool();
     }

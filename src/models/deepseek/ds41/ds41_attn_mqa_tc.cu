@@ -65,7 +65,7 @@ __device__ __forceinline__ void dequant_ckv_fp4_32(const uint8_t * row_ptr, int 
 }
 
 template <bool SWA_FP16>
-__device__ __forceinline__ void load_swa_row_32(const void * swa_ring, int slot, int col0, __half * dst_h) {
+__device__ __forceinline__ void load_kv_row_32(const void * swa_ring, int slot, int col0, __half * dst_h) {
     if constexpr (SWA_FP16) {
         const uint4 * src = reinterpret_cast<const uint4 *>(
             static_cast<const __half *>(swa_ring) + size_t(slot) * kTcDim + col0);
@@ -277,7 +277,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
             if (k_idx < n_swa) {
                 int slot = first + k_idx;
                 if (slot >= ring_cap) slot -= ring_cap;
-                load_swa_row_32<SWA_FP16>(swa_ring, slot, col0, &kv_s[r_load][col0]);
+                load_kv_row_32<SWA_FP16>(swa_ring, slot, col0, &kv_s[r_load][col0]);
             } else {
                 const int cid = ids_s[k_idx - n_swa];
                 const unsigned half_mask = 0xffffu << (lane & 16);  // branch is uniform per half-warp
@@ -431,7 +431,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
             if (k_idx < n_swa) {
                 int slot = first + k_idx;
                 if (slot >= ring_cap) slot -= ring_cap;
-                load_swa_row_32<SWA_FP16>(swa_ring, slot, col0, &kv_s[r_load][col0]);
+                load_kv_row_32<SWA_FP16>(swa_ring, slot, col0, &kv_s[r_load][col0]);
             } else {
                 const int cid = __ldg(tids + (k_idx - n_swa));
                 const unsigned half_mask = 0xffffu << (lane & 16);
@@ -616,11 +616,11 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_h32(
             if (k_idx < n_swa) {
                 int slot = first + k_idx;
                 if (slot >= ring_cap) slot -= ring_cap;
-                load_swa_row_32<true>(swa_ring, slot, col0, &kv_s[r_load][col0]);
+                load_kv_row_32<true>(swa_ring, slot, col0, &kv_s[r_load][col0]);
             } else {
                 const int cid = ids_s[k_idx - n_swa];
                 if constexpr (CKV_IS_F16) {
-                    load_swa_row_32<true>(ckv_ptr, cid, col0, &kv_s[r_load][col0]);
+                    load_kv_row_32<true>(ckv_ptr, cid, col0, &kv_s[r_load][col0]);
                 } else {
                     const unsigned half_mask = 0xffffu << (lane & 16);
                     const uint8_t * row_ptr = static_cast<const uint8_t *>(ckv_ptr) + size_t(cid) * kCkvFp4RowBytes;

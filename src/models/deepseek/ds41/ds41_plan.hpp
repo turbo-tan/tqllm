@@ -1306,9 +1306,11 @@ inline size_t ds41_super_prefill_pipe_dev_bytes(const Ds41SuperPrefillShape &s, 
     return 2u * ((raw + 255u) & ~size_t(255u));         // dev_h_in + dev_h_out (BF16)
 }
 
+constexpr int kDs41SuperPipeStripeToks = 512;
+
 inline size_t ds41_super_prefill_pipe_host_bytes(const Ds41SuperPrefillShape &s, int win_cap) {
     if (win_cap <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return 0;
-    const size_t stripe_toks = size_t(std::min(win_cap, 512));
+    const size_t stripe_toks = size_t(std::min(win_cap, kDs41SuperPipeStripeToks));
     const size_t slot_b = (stripe_toks * size_t(s.hc_mult) * size_t(s.hidden) * 2u + 255u) & ~size_t(255u);
     return 4u * slot_b;                                 // h2d_pin[0..1] + d2h_pin[0..1] (BF16)
 }

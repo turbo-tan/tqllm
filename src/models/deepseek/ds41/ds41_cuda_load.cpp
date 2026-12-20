@@ -280,11 +280,18 @@ bool Ds41Cuda::drain_streams() noexcept {
     const auto main = cudaStreamSynchronize(s());
     const auto side = mhc_stream ? cudaStreamSynchronize(mhc_stream.get()) : cudaSuccess;
     const auto miss = bank_miss_stream ? cudaStreamSynchronize(bank_miss_stream) : cudaSuccess;
+    const auto sh2d = (super_pf_work && super_pf_work->h2d_stream)
+                          ? cudaStreamSynchronize(super_pf_work->h2d_stream.get()) : cudaSuccess;
+    const auto sd2h = (super_pf_work && super_pf_work->d2h_stream)
+                          ? cudaStreamSynchronize(super_pf_work->d2h_stream.get()) : cudaSuccess;
     const bool drip = bank ? bank->quiesce_drip_noexcept() : true;
-    if (main == cudaSuccess && side == cudaSuccess && miss == cudaSuccess && drip) return true;
-    std::fprintf(stderr, "deepseek41: stream drain failed (main: %s, mHC: %s, miss: %s, drip: %s)\n",
+    if (main == cudaSuccess && side == cudaSuccess && miss == cudaSuccess &&
+        sh2d == cudaSuccess && sd2h == cudaSuccess && drip)
+        return true;
+    std::fprintf(stderr,
+                 "deepseek41: stream drain failed (main: %s, mHC: %s, miss: %s, super_h2d: %s, super_d2h: %s, drip: %s)\n",
                  cudaGetErrorString(main), cudaGetErrorString(side), cudaGetErrorString(miss),
-                 drip ? "ok" : "error");
+                 cudaGetErrorString(sh2d), cudaGetErrorString(sd2h), drip ? "ok" : "error");
     return false;
 }
 

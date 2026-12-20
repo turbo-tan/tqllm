@@ -1636,7 +1636,9 @@ void test_super_prefill_plan() {
     }
     // 4. Pipelined BF16 host staging: exact whole_down_b vs streaming, mandatory pipe_host boundary, tight RAM/VRAM.
     {
-        const size_t host32_pipe = tqllm::ds41_super_prefill_host_bytes(s, 32768, false, false, 4096);
+        // Independent expected budget: non-pipe host staging + 64 MiB mandatory pipeline staging.
+        const size_t host32_pipe =
+            tqllm::ds41_super_prefill_host_bytes(s, 32768, false, false, 0) + 64 * MiB;
         const auto sel_exact = tqllm::ds41_choose_super_prefill_selection(
             s, 32768, 4096, 8 * GiB, 1 * GiB, host32_pipe);
         check(sel_exact.super_cap == 32768 && sel_exact.use_down_b && !sel_exact.h_in_vram &&

@@ -1647,45 +1647,70 @@ static void raw_part_loader_and_row_major_flags() {
 
 void async_prefill_admit_free() {
     constexpr size_t kBlk = 64;
-    // 2 layers, 4 blocks per layer fair share (8 total blocks); readers=2 (1 background worker) makes
-    // unclaimed-job cancellation deterministic when the sole worker is parked on job 0.
+    struct SyncGate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hit = false;
+        bool go = false;
+        void signal() {
+            { std::lock_guard<std::mutex> lk(mu); hit = true; }
+            cv.notify_all();
+        }
+        void signal_and_wait(std::chrono::milliseconds limit) {
+            std::unique_lock<std::mutex> lk(mu);
+            hit = true;
+            cv.notify_all();
+            cv.wait_for(lk, limit, [&] { return go; });
+        }
+        bool wait_hit() {
+            std::unique_lock<std::mutex> lk(mu);
+            return cv.wait_for(lk, std::chrono::seconds(5), [&] { return hit; });
+        }
+        void release() {
+            { std::lock_guard<std::mutex> lk(mu); go = true; }
+            cv.notify_all();
+        }
+        void reset() {
+            std::lock_guard<std::mutex> lk(mu);
+            hit = false;
+            go = false;
+        }
+    };
+    struct GateRelease {
+        SyncGate & g;
+        ~GateRelease() { g.release(); }
+    };
+
+    // 1. Normal free-block admission respects per-layer share (4/8 blocks), deduplicates IDs, zero evictions.
     std::vector<char> mem(8 * kBlk);
     std::atomic<int> loads{0};
     std::atomic<bool> block_abort{false};
-    std::mutex mu;
-    std::condition_variable cv;
-    bool hit_slow = false;
-    bool release_slow = false;
+    SyncGate abort_gate;
     tqllm::HostExpertTier tier(
         2, 16, {kBlk, kBlk}, mem.data(), mem.size(),
         [&](int layer, int expert, char * dst) {
-            if (block_abort.load() && expert == 9) {
-                std::unique_lock<std::mutex> lk(mu);
-                hit_slow = true;
-                cv.notify_all();
-                cv.wait_for(lk, std::chrono::milliseconds(80), [&] { return release_slow; });
-            }
+            // Bounded wait on every layer-1 job during abort test gives 3x preemption margin across {9..12}.
+            if (block_abort.load()) abort_gate.signal_and_wait(std::chrono::milliseconds(40));
             std::memset(dst, char((layer * 32) + expert + 1), kBlk);
             ++loads;
         },
         /*readers=*/2);
 
-    // 1. Normal free-block admission respects per-layer share (4 blocks), ignores duplicates, zero evictions.
     require(tier.start_prefill_admit_free(0, {1, 2, 1, 3, 4, 5}), "async free-block admit started");
     tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
     require(tier.layer_resident(0) == 4 && tier.safe_free_blocks(0) == 4,
             "layer 0 capped at fair share (4/8 blocks, 4 safe free remaining)");
-    require(loads.load() == 4, "4 unique blocks loaded");
-    require(tier.stats().loads == 4 && tier.index_stats().evictions == 0, "no evictions during free admit");
+    require(loads.load() == 4 && tier.stats().loads == 4 && tier.index_stats().evictions == 0,
+            "4 unique blocks loaded with zero evictions");
     require(tier.room(0) == 4 && tier.peek(0, 5) < 0, "excess expert beyond share skipped");
     for (int e : {1, 2, 3, 4}) {
-        require(tier.peek(0, e) >= 0, "admitted expert present");
-        require(static_cast<unsigned char>(tier.peek_ptr(0, e)[0]) == static_cast<unsigned char>(e + 1),
-                "admitted payload bytes intact");
+        require(tier.peek(0, e) >= 0 &&
+                static_cast<unsigned char>(tier.peek_ptr(0, e)[0]) == static_cast<unsigned char>(e + 1),
+                "admitted expert present with intact payload");
     }
 
-    // 2. Deadlock-safe deferred publication + pin isolation + deterministic abort_unclaimed rollback:
-    //    Pin layer-0 expert 1 BEFORE layer-1 prefill admit; finish_prefill_admit_free must NOT clobber pins.
+    // 2. Deadlock-safe deferred publication + pin isolation + abort_unclaimed cancellation:
+    //    Pin layer-0 expert 1 BEFORE layer-1 admit; finish_prefill_admit_free must NOT clobber unrelated pins.
     const char * pinned_l0_e1 = tier.find_pinned(0, 1);
     require(pinned_l0_e1 != nullptr, "layer 0 expert 1 pinned");
     block_abort.store(true);
@@ -1693,71 +1718,59 @@ void async_prefill_admit_free() {
     int safe_free_in_flight = -1;
     bool hit_slow_ok = false;
     {
-        struct ReleaseGuard {
-            std::mutex & m;
-            std::condition_variable & c;
-            bool & flag;
-            ~ReleaseGuard() {
-                {
-                    std::lock_guard<std::mutex> lk(m);
-                    flag = true;
-                }
-                c.notify_all();
-            }
-        } rel_guard{mu, cv, release_slow};
+        GateRelease rel{abort_gate};
         require(tier.start_prefill_admit_free(1, {9, 10, 11, 12}), "layer 1 free-block admit started");
-        {
-            std::unique_lock<std::mutex> lk(mu);
-            hit_slow_ok = cv.wait_for(lk, std::chrono::seconds(5), [&] { return hit_slow; });
-        }
-        // Capture visibility BEFORE any assertion so a failure can never throw while the worker is blocked.
+        hit_slow_ok = abort_gate.wait_hit();
+        // Capture visibility BEFORE any assertion so a failure can never unwind while the worker is blocked.
         peek_in_flight = tier.peek(1, 9);
         safe_free_in_flight = tier.safe_free_blocks(1);
-        // Immediately mark all remaining jobs unclaimed while the sole worker is parked inside expert 9.
         tier.finish_prefill_admit_free(/*abort_unclaimed=*/true);
     }
-    require(hit_slow_ok, "slow worker entered expert 9 loader");
+    const int done_n = tier.layer_resident(1);
+    require(hit_slow_ok, "slow worker entered layer-1 loader");
     require(peek_in_flight < 0 && safe_free_in_flight == 0,
             "in-flight prefill admit blocks stay unpublished and reserved until read completes");
-    require(tier.layer_resident(1) == 1 && tier.safe_free_blocks(1) == 3,
-            "abort_unclaimed commits completed expert 9 and returns 3 unclaimed blocks cleanly");
-    require(tier.peek(1, 9) >= 0 && static_cast<unsigned char>(tier.peek_ptr(1, 9)[0]) == static_cast<unsigned char>(32 + 10),
-            "completed expert 9 committed with intact payload");
-    require(tier.peek(1, 10) < 0 && tier.peek(1, 11) < 0 && tier.peek(1, 12) < 0,
-            "unclaimed experts were cancelled cleanly");
+    require(done_n >= 1 && done_n < 4 && tier.safe_free_blocks(1) == 4 - done_n,
+            "abort_unclaimed commits in-flight jobs and returns unclaimed blocks cleanly");
+    for (int i = 0; i < 4; ++i) {
+        const int eid = 9 + i;
+        if (i < done_n) {
+            require(tier.peek(1, eid) >= 0 &&
+                    static_cast<unsigned char>(tier.peek_ptr(1, eid)[0]) == static_cast<unsigned char>(32 + eid + 1),
+                    "completed job committed with intact payload");
+        } else {
+            require(tier.peek(1, eid) < 0, "unclaimed job cancelled cleanly");
+        }
+    }
     block_abort.store(false);
     require(tier.start_prefill_admit_free(1, {10, 11, 12, 13, 14}), "refill layer 1 after abort");
     tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
     require(tier.layer_resident(1) == 4 && tier.safe_free_blocks(1) == 0,
             "layer 1 fills cleanly to share after abort with zero leaked blocks");
-
-    // Verify layer-0 expert 1's pin survived both start/finish_prefill_admit_free cycles by forcing evictions.
     tier.complete(tier.mark() + 1);
     tier.ensure(0, {6, 7, 8, 9, 10, 11, 12}, [] {});
     require(tier.peek(0, 1) >= 0 && tier.peek_ptr(0, 1) == pinned_l0_e1,
-            "pre-existing find_pinned block survived start/finish_prefill_admit_free without unpin_all clobber");
+            "pre-existing find_pinned block survived prefill admit cycles without unpin_all clobber");
     tier.unpin_all();
 
-    // 3. Loader exception rollback (normal throw propagation + deterministic abort error suppression).
-    std::vector<char> mem_err(4 * kBlk);
+    // 3. Consolidated error rollback, abort error suppression, concurrent demote collision, and multipart failure.
+    std::vector<char> mem_err(6 * kBlk);
     std::atomic<int> throw_expert{7};
-    std::mutex emu;
-    std::condition_variable ecv;
-    bool saw_throw_in_loader = false;
+    std::atomic<int> pause_expert{-1};
+    SyncGate err_gate;
     tqllm::HostExpertTier err_tier(
         1, 16, {kBlk}, mem_err.data(), mem_err.size(),
         [&](int, int expert, char * dst) {
             if (expert == throw_expert.load()) {
-                {
-                    std::lock_guard<std::mutex> lk(emu);
-                    saw_throw_in_loader = true;
-                }
-                ecv.notify_all();
+                err_gate.signal();
                 throw std::runtime_error("injected prefill admit error");
             }
+            if (expert == pause_expert.load()) err_gate.signal_and_wait(std::chrono::seconds(5));
             std::memset(dst, char(expert + 5), kBlk);
         },
         /*readers=*/2);
+
+    // 3a. Normal finish propagates loader error while committing siblings and returning cancelled block.
     require(err_tier.start_prefill_admit_free(0, {6, 7, 8}), "err_tier admit started");
     bool threw_err = false;
     try {
@@ -1765,110 +1778,62 @@ void async_prefill_admit_free() {
     } catch (const std::runtime_error &) {
         threw_err = true;
     }
-    require(threw_err, "failed prefill-admit surfaces loader exception on normal finish");
-    require(err_tier.peek(0, 7) < 0 && err_tier.peek(0, 6) >= 0 && err_tier.peek(0, 8) >= 0,
-            "failed prefill-admit expert is never published while siblings commit");
-    require(err_tier.safe_free_blocks(0) == 2, "failed prefill-admit returns cancelled block with zero ext-pin leak");
+    require(threw_err && err_tier.peek(0, 7) < 0 && err_tier.peek(0, 6) >= 0 && err_tier.peek(0, 8) >= 0 &&
+            err_tier.safe_free_blocks(0) == 4,
+            "failed prefill-admit propagates throw, keeps siblings, and leaks zero blocks");
 
-    // Abort path must swallow loader errors (safe in destructors / unwind) after loader actually ran and threw.
-    {
-        std::lock_guard<std::mutex> lk(emu);
-        saw_throw_in_loader = false;
-    }
+    // 3b. Abort finish swallows loader exception after deterministically observing the throw inside the worker.
+    err_gate.reset();
     require(err_tier.start_prefill_admit_free(0, {7}), "err_tier abort admit started");
-    bool observed_throw = false;
-    {
-        std::unique_lock<std::mutex> lk(emu);
-        observed_throw = ecv.wait_for(lk, std::chrono::seconds(5), [&] { return saw_throw_in_loader; });
-    }
+    const bool observed_throw = err_gate.wait_hit();
     err_tier.finish_prefill_admit_free(/*abort_unclaimed=*/true);
-    require(observed_throw, "abort error-suppression test actually executed throwing loader");
-    require(err_tier.peek(0, 7) < 0 && err_tier.safe_free_blocks(0) == 2,
-            "abort prefill-admit suppresses throw and returns cancelled block cleanly");
+    require(observed_throw && err_tier.peek(0, 7) < 0 && err_tier.safe_free_blocks(0) == 4,
+            "abort prefill-admit ran throwing loader, suppressed throw, and leaked zero blocks");
 
-    // 4. Concurrent admission collision: if (layer, id) is demoted into the index while prefill-admit is in flight,
-    //    commit_reserved_admit returns false and cancels the duplicate reserved block without leaking pins.
-    {
-        std::mutex cmu;
-        std::condition_variable ccv;
-        bool in_loader = false;
-        bool go_loader = false;
-        std::vector<char> mem_col(4 * kBlk);
-        tqllm::HostExpertTier col_tier(
-            1, 16, {kBlk}, mem_col.data(), mem_col.size(),
-            [&](int, int expert, char * dst) {
-                if (expert == 3) {
-                    std::unique_lock<std::mutex> lk(cmu);
-                    in_loader = true;
-                    ccv.notify_all();
-                    ccv.wait_for(lk, std::chrono::seconds(5), [&] { return go_loader; });
-                }
-                std::memset(dst, char(0x40 + expert), kBlk);
-            },
-            /*readers=*/2);
-        bool entered = false;
-        char * demoted_ptr = nullptr;
-        {
-            struct GoGuard {
-                std::mutex & m;
-                std::condition_variable & c;
-                bool & g;
-                ~GoGuard() {
-                    {
-                        std::lock_guard<std::mutex> lk(m);
-                        g = true;
-                    }
-                    c.notify_all();
-                }
-            } gg{cmu, ccv, go_loader};
-            require(col_tier.start_prefill_admit_free(0, {3}), "collision admit started");
-            {
-                std::unique_lock<std::mutex> lk(cmu);
-                entered = ccv.wait_for(lk, std::chrono::seconds(5), [&] { return in_loader; });
-            }
-            // Admit expert 3 via demote() while prefill-admit is still reading it.
-            demoted_ptr = col_tier.demote(0, 3, [] {});
-            if (demoted_ptr) std::memset(demoted_ptr, char(0x7A), kBlk);
-            {
-                std::lock_guard<std::mutex> lk(cmu);
-                go_loader = true;
-            }
-            ccv.notify_all();
-            col_tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
-        }
-        require(entered && demoted_ptr != nullptr, "concurrent demote succeeded while admit was in flight");
-        require(col_tier.layer_resident(0) == 1 && col_tier.safe_free_blocks(0) == 3,
-                "duplicate prefill-admit reservation cancelled cleanly with zero block leak");
-        require(col_tier.peek_ptr(0, 3) == demoted_ptr && static_cast<unsigned char>(col_tier.peek_ptr(0, 3)[0]) == 0x7Au,
-                "existing demoted block preserved on commit collision");
-    }
-
-    // 5. Multi-part partial failure: part 0 succeeds, part 1 throws -> block is rolled back with zero leak.
-    {
-        std::vector<char> mem_mp(4 * kBlk);
-        tqllm::HostExpertTier mp_tier(
-            1, 16, {kBlk}, mem_mp.data(), mem_mp.size(),
-            [](int, int, char *) {}, /*readers=*/2);
-        mp_tier.set_part_loader(2, [&](int, int expert, int part, char * dst) {
-            if (expert == 5 && part == 1) throw std::runtime_error("injected part-1 failure");
-            std::memset(dst + size_t(part) * (kBlk / 2), char(expert + part + 1), kBlk / 2);
-        });
-        require(mp_tier.start_prefill_admit_free(0, {4, 5}), "multipart admit started");
-        bool threw_mp = false;
-        try {
-            mp_tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
-        } catch (const std::runtime_error &) {
-            threw_mp = true;
-        }
-        require(threw_mp && mp_tier.peek(0, 4) >= 0 && mp_tier.peek(0, 5) < 0 && mp_tier.safe_free_blocks(0) == 3,
-                "multipart partial failure rolls back failed block and keeps sibling + 3 safe free blocks");
-    }
-
+    // 4. Concurrent demote() collision while admit is in flight cancels duplicate block and preserves demoted data.
     throw_expert.store(-1);
-    require(err_tier.start_prefill_admit_free(0, {7, 9, 10, 11}), "err_tier retry after failure succeeds");
+    pause_expert.store(3);
+    err_gate.reset();
+    bool entered_col = false;
+    char * demoted_ptr = nullptr;
+    {
+        GateRelease rel{err_gate};
+        require(err_tier.start_prefill_admit_free(0, {3}), "collision admit started");
+        entered_col = err_gate.wait_hit();
+        demoted_ptr = err_tier.demote(0, 3, [] {});
+        if (demoted_ptr) std::memset(demoted_ptr, char(0x7A), kBlk);
+        err_gate.release();
+        err_tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
+    }
+    require(entered_col && demoted_ptr != nullptr && err_tier.layer_resident(0) == 3 &&
+            err_tier.safe_free_blocks(0) == 3 && err_tier.peek_ptr(0, 3) == demoted_ptr &&
+            static_cast<unsigned char>(err_tier.peek_ptr(0, 3)[0]) == 0x7Au,
+            "commit collision preserves demoted block and cancels duplicate reservation cleanly");
+
+    // 5. Multi-part partial failure rolls back failed block and subsequent retry fills to full capacity.
+    pause_expert.store(-1);
+    std::atomic<bool> fail_part{true};
+    err_tier.set_part_loader(2, [&](int, int expert, int part, char * dst) {
+        if (fail_part.load() && expert == 5 && part == 1) throw std::runtime_error("injected part-1 failure");
+        std::memset(dst + size_t(part) * (kBlk / 2), char(expert + part + 1), kBlk / 2);
+    });
+    require(err_tier.start_prefill_admit_free(0, {4, 5}), "multipart admit started");
+    bool threw_mp = false;
+    try {
+        err_tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
+    } catch (const std::runtime_error &) {
+        threw_mp = true;
+    }
+    require(threw_mp && err_tier.peek(0, 4) >= 0 && err_tier.peek(0, 5) < 0 && err_tier.safe_free_blocks(0) == 2 &&
+            static_cast<unsigned char>(err_tier.peek_ptr(0, 4)[0]) == 5u &&
+            static_cast<unsigned char>(err_tier.peek_ptr(0, 4)[kBlk / 2]) == 6u,
+            "multipart partial failure rolls back failed block while keeping both parts of sibling");
+    fail_part.store(false);
+    require(err_tier.start_prefill_admit_free(0, {5, 7}), "err_tier retry after failures succeeds");
     err_tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
-    require(err_tier.layer_resident(0) == 4 && err_tier.peek(0, 7) >= 0 && err_tier.safe_free_blocks(0) == 0,
-            "err_tier fills cleanly to full capacity after loader failure");
+    require(err_tier.layer_resident(0) == 6 && err_tier.peek(0, 5) >= 0 && err_tier.peek(0, 7) >= 0 &&
+            err_tier.safe_free_blocks(0) == 0,
+            "err_tier fills cleanly to full capacity after loader failures");
 }
 
 static void prefill_vs_decode_cpu_lane_freq_isolation() {

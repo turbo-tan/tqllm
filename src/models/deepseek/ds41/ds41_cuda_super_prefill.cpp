@@ -327,7 +327,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                          try_dev(sp->dev_tk_ids, t * size_t(std::max(0, cfg.indexer_top_k)))));
         } else if (alloc_ok) {
             const size_t pipe_elems = size_t(win_cap) * hc * H;
-            const int stripe_toks = std::min(win_cap, 512);
+            const int stripe_toks = std::min(win_cap, kDs41SuperPipeStripeToks);
             const size_t slot_b = align256(size_t(stripe_toks) * hc * H * sizeof(__nv_bfloat16));
             alloc_ok = try_dev(sp->dev_h_in, pipe_elems) && try_dev(sp->dev_h_out, pipe_elems) &&
                        try_stream(sp->h2d_stream) && try_stream(sp->d2h_stream) &&
@@ -371,11 +371,10 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             if (host_used_bytes > fitted_host_bytes) {
                 alloc_ok = false;
             } else {
-                const size_t pageable_bytes = std::max<size_t>(256u, pageable_raw);
                 std::unique_ptr<uint8_t[], Ds41SuperPrefillWork::PageableFree> hp(
-                    static_cast<uint8_t *>(std::malloc(pageable_bytes)));
+                    pageable_raw ? static_cast<uint8_t *>(std::malloc(pageable_raw)) : nullptr);
                 Ds41HostAllocation ids_p;
-                if (!hp || !try_host(ids_p, pinned_bytes)) {
+                if ((pageable_raw && !hp) || !try_host(ids_p, pinned_bytes)) {
                     alloc_ok = false;
                 } else {
                     sp->host_slab = std::move(hp);
@@ -493,14 +492,6 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
 
     uint32_t next_out = 0;
     Ds41CancelGate gate{tp.get(), true};
-    auto sync_super_streams = [&]() noexcept -> bool {
-        if (!super_pf_work) return true;
-        const cudaError_t h =
-            super_pf_work->h2d_stream ? cudaStreamSynchronize(super_pf_work->h2d_stream.get()) : cudaSuccess;
-        const cudaError_t d =
-            super_pf_work->d2h_stream ? cudaStreamSynchronize(super_pf_work->d2h_stream.get()) : cudaSuccess;
-        return h == cudaSuccess && d == cudaSuccess;
-    };
     try {
         std::vector<uint8_t> img_mask;
         const bool has_img = pf_session.active && build_window_image_mask(pf_session.images, wpos, total, img_mask);
@@ -829,7 +820,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             d2h_worker->start([&, wi_idx] { run_d2h_job(wi_idx); });
         };
 
-        auto load_residual = [&](int woff, int nw, bool apply_post, bool use_pipe, int wi) {
+        auto load_residual = [&](int woff, int nw, bool apply_post, bool use_pipe, int wi = -1) {
             if (sp.h_in_vram) {
                 if (apply_post) {
                     ds41_hc_post_from_bf16(sp.whole_y + size_t(woff) * size_t(H),
@@ -1273,7 +1264,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         }
 
         if (hi == cfg.n_layer && do_sample) {
-            load_residual(total - 1, 1, pending_ffn_post, /*use_pipe=*/false, M - 1);
+            load_residual(total - 1, 1, pending_ffn_post, /*use_pipe=*/false);
         }
         next_out = finish_prefill_window_tail(ids, wpos, total, do_sample, cached, full_total, /*last_h_row=*/0,
                                               dspark_keep_start, dspark_keep_n);
@@ -1287,7 +1278,6 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                          sub_prof.shared_exp_ms, sub_prof.super_d2h_ms, sub_prof.routed_moe_ms);
         }
     } catch (const PrefillCancelled &) {
-        if (!sync_super_streams()) unusable = true;
         finish_prefill_cancel(gate.broadcast);
         throw;
     } catch (...) {
@@ -1295,8 +1285,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         first_logits_ready = false;
         clear_session_state();
         if (tp) tp->shutdown();
-        const bool super_drained = sync_super_streams();
-        const bool drained = super_drained && drain_streams();
+        const bool drained = drain_streams();
         if (pf_work) pf_work->cpu_out_pending = false;
         super_pf_work.reset();
         if (!drained || tp) unusable = true;
