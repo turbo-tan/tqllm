@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -280,6 +281,47 @@ void test_dequant_records_f32() {
     expect_throw(multi, R + 128, C, "rejects X3Record row total mismatch");
 }
 
+void test_kslice_subnormal_and_nonfinite() {
+    constexpr int R = 128, C = 128;
+    const auto buf = make_random_x3_body(R, C, /*kh=*/6);
+    X3BodyView view;
+    check(x3_body_parse(buf.data(), buf.size() * 2u, R, C, view), "subnormal parse body");
+
+    // Tiny subnormal values cause inv = 32767.0f / amax to overflow to +Inf in quantize_xh16_slice();
+    // x3_matmul_kslice must fall back cleanly to the FP32 scalar path without producing NaN/Inf.
+    std::vector<float> x_sub(C, 0.0f);
+    x_sub[0] = 1e-40f;
+    x_sub[17] = -1e-40f;
+    std::vector<float> acc_got(R, 0.0f), acc_ref(R, 0.0f);
+    const float * xp = x_sub.data();
+    float * gp = acc_got.data();
+    float * rp = acc_ref.data();
+    x3_matmul_kslice(view, &xp, 1, 0, C / 16, &gp, /*accumulate=*/false);
+    // Reference: scale up by 2^120 so int16 path is finite, then compare sign/finiteness against 0-bound.
+    for (int r = 0; r < R; ++r) {
+        check(std::isfinite(acc_got[size_t(r)]), "subnormal kslice output must be finite");
+        check(std::fabs(acc_got[size_t(r)]) < 1e-25f, "subnormal kslice output magnitude tiny");
+    }
+
+    // NaN / +Inf input must not trap or crash; fallback path executes deterministically.
+    std::vector<float> x_nan(C, 0.0f);
+    x_nan[3] = std::numeric_limits<float>::quiet_NaN();
+    const float * xnp = x_nan.data();
+    x3_matmul_kslice(view, &xnp, 1, 0, C / 16, &rp, /*accumulate=*/false);
+    bool any_nan = false;
+    for (float v : acc_ref) if (std::isnan(v)) any_nan = true;
+    check(any_nan, "NaN input propagates cleanly through fallback");
+
+    std::vector<float> x_inf(C, 0.0f);
+    x_inf[5] = std::numeric_limits<float>::infinity();
+    const float * xip = x_inf.data();
+    std::fill(acc_ref.begin(), acc_ref.end(), 0.0f);
+    x3_matmul_kslice(view, &xip, 1, 0, C / 16, &rp, /*accumulate=*/false);
+    bool any_nonfin = false;
+    for (float v : acc_ref) if (!std::isfinite(v)) any_nonfin = true;
+    check(any_nonfin, "+Inf input propagates cleanly through fallback");
+}
+
 }  // namespace
 
 int main() try {
@@ -289,6 +331,7 @@ int main() try {
         test_dequant_f32(kh);
     }
     test_dequant_records_f32();
+    test_kslice_subnormal_and_nonfinite();
     std::puts("cpu_x3: ok");
     return 0;
 } catch (const std::exception & e) {

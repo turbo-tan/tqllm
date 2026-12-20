@@ -135,9 +135,9 @@ int NemoChonkCuda::choose_super_window(int total) const {
                                 ? std::max(scr_half_est, 24)
                                 : 0;
     const bool have_nvme_ring = (target_wave > 0 && sw_cache.nvme_cap >= target_wave &&
-                                 sw_cache.nvme_stride >= stride_est && sw_cache.nvme[0] && sw_cache.nvme[1]);
+                                 sw_cache.nvme_stride >= stride_est && sw_cache.nvme[0].get() && sw_cache.nvme[1].get());
     const bool have_min_nvme_ring = (scr_half_est > 0 && sw_cache.nvme_cap >= scr_half_est &&
-                                     sw_cache.nvme_stride >= stride_est && sw_cache.nvme[0] && sw_cache.nvme[1]);
+                                     sw_cache.nvme_stride >= stride_est && sw_cache.nvme[0].get() && sw_cache.nvme[1].get());
     const uint64_t nvme_ring_b = (target_wave > 0 && !have_nvme_ring)
                                      ? 2u * uint64_t(target_wave) * uint64_t(stride_est)
                                      : 0u;
@@ -291,7 +291,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             const size_t need_pad = unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) + (size_t(160) << 20);
             if (free_v > need_pad + alt_b) allow_streams_alt = true;
         }
-        sp.allocate(W, chunk, H, S, L, E, K, s(), sw_cache, nvme_wave_slots, max_slot_b,
+        sp.allocate(W, chunk, H, S, L, E, K, s(), copy_s, sw_cache, nvme_wave_slots, max_slot_b,
                     in_vram_streams, any_cpu_layer, pinned_cpu_x, M, allow_streams_alt);
         struct TempDequantScratchGuard {
             __half *& ptr; size_t & elems; __half * orig_ptr; size_t orig_elems;

@@ -1,7 +1,7 @@
 // Wide K-tiled prompt-chunk MoE GEMV for X3 codecs (split into its own TU per AGENTS.md rule 12).
 // Processes N = XW_PMOE_WIDE_N (64) assignments per decoded trellis tile (WNT = 1, 8 warps = 128 output cols/item)
 // by tiling K in 16-slice (256-half) SMEM slabs (33.9 KiB static SMEM -> 2 blocks/SM on sm_86, 0 register spills).
-// Preserves the exact FOLD = 2 FP32 accumulation order of xw_pmoe_gemv (bit-level parity with expert_matvec) while
+// Preserves the exact FOLD = 2 FP32 accumulation order of xw_pmoe_gemv (bit-level parity with narrow pmoe) while
 // cutting trellis global reads and mul1 decode ALU by 4x on heavy prefill experts.
 #include "x3_dispatch_internal.cuh"
 #include "codec_mul1.cuh"

@@ -685,6 +685,7 @@ inline bool quantize_xh16_slice(const float * xh, int32_t q_pairs[8], float & sc
         return true;
     }
     const float inv = 32767.0f / amax;
+    if (!std::isfinite(inv)) return false;
     scale = amax * (1.0f / 32767.0f);
     float delta_sum = 0.0f;
     for (int p = 0; p < 8; ++p) {

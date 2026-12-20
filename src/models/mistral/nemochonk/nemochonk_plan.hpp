@@ -221,23 +221,6 @@ inline size_t nemochonk_indexer_shrink_keep(size_t bank_keep_free, size_t min_de
     return std::min(std::max(bank_keep_free, min_decode_reserve), size_t(64) << 20);
 }
 
-inline constexpr float kNemoChonkMtpDraftTau1 = 0.35f;   // adaptive MTP early-stop confidence (full RAM, d=1)
-inline constexpr float kNemoChonkMtpDraftTau2 = 0.50f;   // adaptive MTP early-stop confidence (full RAM, d=2)
-inline constexpr float kNemoChonkMtpDraftTau3 = 0.65f;   // adaptive MTP early-stop confidence (full RAM, d>=3)
-// Light partial-RAM spill (>= 75% VRAM+RAM coverage, e.g. EXL3 3.0 bpw with <4% NVMe miss rate):
-// calibrated against live EXL3 MTP acceptance (bins <55% accept ~34%, 55-65% ~55%, >=65% 57-95%).
-inline constexpr float kNemoChonkMtpLightSpillTau0 = 0.55f;
-inline constexpr float kNemoChonkMtpLightSpillTau1 = 0.60f;
-inline constexpr float kNemoChonkMtpLightSpillTau2 = 0.64f;
-inline constexpr float kNemoChonkMtpLightSpillTau3 = 0.68f;
-inline constexpr float kNemoChonkMtpLightSpillTau4 = 0.71f;
-// Deep NVMe spill (< 75% VRAM+RAM coverage, e.g. MXFP4_MOE ~60%): strict cumulative-prob gating avoids NVMe thrash.
-inline constexpr float kNemoChonkMtpSpillTau0 = 0.62f;   // min prob to keep d=0 (cuts <45% empirical acceptance bin)
-inline constexpr float kNemoChonkMtpSpillTau1 = 0.66f;   // min cumulative joint prob to roll out/keep d=1 under NVMe spill
-inline constexpr float kNemoChonkMtpSpillTau2 = 0.68f;
-inline constexpr float kNemoChonkMtpSpillTau3 = 0.70f;
-inline constexpr float kNemoChonkMtpSpillTau4 = 0.72f;
-
 // Classify rank NVMe-spill regime for adaptive MTP drafting:
 //   0 = full VRAM+RAM residency (no scan bypass)
 //   1 = light partial-RAM (>= 75% VRAM+RAM coverage, rare NVMe misses)
@@ -250,22 +233,15 @@ inline constexpr int nemochonk_nvme_spill_tier(bool scan_bypass, uint64_t covere
 }
 
 inline constexpr float nemochonk_mtp_draft_tau_tier(int d, int spill_tier) noexcept {
-    if (spill_tier >= 2) {
-        if (d <= 0) return kNemoChonkMtpSpillTau0;
-        if (d == 1) return kNemoChonkMtpSpillTau1;
-        if (d == 2) return kNemoChonkMtpSpillTau2;
-        if (d == 3) return kNemoChonkMtpSpillTau3;
-        return kNemoChonkMtpSpillTau4;
-    }
-    if (spill_tier == 1) {
-        if (d <= 0) return kNemoChonkMtpLightSpillTau0;
-        if (d == 1) return kNemoChonkMtpLightSpillTau1;
-        if (d == 2) return kNemoChonkMtpLightSpillTau2;
-        if (d == 3) return kNemoChonkMtpLightSpillTau3;
-        return kNemoChonkMtpLightSpillTau4;
-    }
-    if (d <= 0) return 0.0f;
-    return (d == 1) ? kNemoChonkMtpDraftTau1 : (d == 2 ? kNemoChonkMtpDraftTau2 : kNemoChonkMtpDraftTau3);
+    // Rows: 0=full RAM (step prob), 1=light partial-RAM (>=75% cov, cum prob), 2=deep NVMe spill (<75% cov, cum prob).
+    constexpr float kTau[3][5] = {
+        {0.00f, 0.35f, 0.50f, 0.65f, 0.65f},
+        {0.55f, 0.60f, 0.64f, 0.68f, 0.71f},
+        {0.62f, 0.66f, 0.68f, 0.70f, 0.72f},
+    };
+    const int tier = (spill_tier >= 2) ? 2 : (spill_tier == 1 ? 1 : 0);
+    const int idx = (d <= 0) ? 0 : (d >= 4 ? 4 : d);
+    return kTau[tier][idx];
 }
 
 inline constexpr float nemochonk_mtp_draft_tau(int d, bool nvme_spill) noexcept {
@@ -407,6 +383,13 @@ struct NemoChonkRebalanceRank {
     uint64_t vram_free = 0;
     uint64_t vram_keep = 0;
 };
+
+// Decaying per-step chunk shift cap (12 -> 6 -> 3 -> 2) so successive multi-rank HostExpertTier
+// rebalance steps converge smoothly instead of oscillating +/-12 chunks (~6 GiB) between ranks.
+inline constexpr int nemochonk_rebalance_max_shift(int step) noexcept {
+    const int s = (step <= 0) ? 0 : (step >= 3 ? 3 : step);
+    return std::max(2, 12 >> s);
+}
 
 // Plan a single damped cross-rank HostExpertTier chunk transfer (zero net RAM growth) from the most
 // over-provisioned rank (ram_share > miss_share) to the most miss-heavy rank (miss_share > ram_share).

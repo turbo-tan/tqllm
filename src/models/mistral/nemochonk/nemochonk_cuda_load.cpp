@@ -1221,14 +1221,14 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, avail_for_bank_full, local_ranks,
                                   rank_tier_w, total_tier_w);
         // On multi-GPU single-node NVMe-spill splits (e.g. Flash 422B), modulate each rank's actual
-        // non-VRAM expert deficit by its relative early-layer routing entropy while keeping enough RAM
-        // on the MTP rank when MTP has its own larger size class (e.g. MXFP4 MTP beside EXL3 trunk).
-        if (local_ranks > 1 && local_ranks == world_ranks && model_exceeds_ram && cfg.n_layer > 0) {
+        // non-VRAM expert deficit by its relative early-layer routing entropy, skipping the skew when
+        // MTP has its own larger size class (e.g. MXFP4 MTP beside EXL3 trunk).
+        const bool mtp_distinct_cls =
+            mtp_enabled && cfg.has_mtp && mtp_slot_b > 0 && first_trunk_slot_b > 0 && mtp_slot_b != first_trunk_slot_b;
+        if (local_ranks > 1 && local_ranks == world_ranks && model_exceeds_ram && cfg.n_layer > 0 && !mtp_distinct_cls) {
             const int mid_layer = cfg.n_layer / 2;
-            const bool mtp_distinct_cls =
-                mtp_enabled && cfg.has_mtp && mtp_slot_b > 0 && first_trunk_slot_b > 0 && mtp_slot_b != first_trunk_slot_b;
-            const double early_w = mtp_distinct_cls ? 1.00 : 1.18;
-            const double mtp_w = mtp_distinct_cls ? 1.00 : 0.58;
+            constexpr double early_w = 1.18;
+            constexpr double mtp_w = 0.58;
             double my_w = 0.0, all_w = 0.0;
             int my_moe_n = 0, all_moe_n = 0;
             for (int blk = 0; blk < cfg.n_layer; ++blk) {

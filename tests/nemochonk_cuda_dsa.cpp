@@ -1,6 +1,8 @@
 // Tensor-Core DSA kernel unit tests for NemoChonk (split from tests/nemochonk_cuda.cpp):
-//   - BF16 Tensor-Core Lightning Indexer (idx_h in {4, 8}, prefill n>=8 & 32K+ verify n in {2, 4})
+//   - BF16 Tensor-Core Lightning Indexer (idx_h in {4, 8}, prefill n > 8)
+//   - Exact FP32-query verify == single-token decode parity at 32K+ context (n in {2, 4, 8} vs n == 1)
 //   - BF16 Tensor-Core Sparse & Dense NoPE MQA (n_head in {16, 32}, head_dim=256, masked -1 slots, NaN safety)
+#include "nemochonk_cuda_test_util.hpp"
 #include "nemochonk_kernels.cuh"
 
 #include <cuda_bf16.h>
@@ -15,69 +17,21 @@
 #include <utility>
 #include <vector>
 
-#define CHECK(cond)                                                                             \
-    do {                                                                                        \
-        if (!(cond)) {                                                                          \
-            std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
-            std::abort();                                                                       \
-        }                                                                                       \
-    } while (0)
-
 using namespace tqllm::nemochonk_cuda;
+using nemochonk_cuda_test::DevBuf;
+using nemochonk_cuda_test::max_diff;
+using nemochonk_cuda_test::Rng;
+using nemochonk_cuda_test::round_bf16;
 
 namespace {
 
-struct Rng {
-    uint64_t s = 0x9e3779b97f4a7c15ull;
-    uint32_t next() {
-        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
-        return uint32_t((s * 2685821657736338717ull) >> 32);
-    }
-    float u(float scale = 1.0f) { return (float(next()) / float(0xffffffffu) * 2.0f - 1.0f) * scale; }
-    std::vector<float> vec(size_t n, float scale = 0.5f) {
-        std::vector<float> v(n);
-        for (float & x : v) x = u(scale);
-        return v;
-    }
-};
-
-template <typename T>
-struct DevBuf {
-    T * p = nullptr;
-    size_t n = 0;
-    explicit DevBuf(size_t count) : n(count) {
-        CHECK(cudaMalloc(&p, count * sizeof(T)) == cudaSuccess);
-    }
-    ~DevBuf() { if (p) cudaFree(p); }
-    void upload(const std::vector<T> & v) {
-        CHECK(v.size() <= n);
-        CHECK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
-    }
-    std::vector<T> download(size_t count) const {
-        std::vector<T> out(count);
-        CHECK(cudaMemcpy(out.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
-        return out;
-    }
-};
-
-double max_diff(const std::vector<float> & a, const std::vector<float> & b) {
-    CHECK(a.size() == b.size());
-    double m = 0.0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        CHECK(std::isfinite(a[i]) && std::isfinite(b[i]));
-        m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
-    }
-    return m;
-}
-
 void test_dsa_indexer_tensor_core() {
-    Rng rng;
-    auto round_bf16 = [](float x) -> float { return __bfloat162float(__float2bfloat16_rn(x)); };
+    Rng rng{0x9e3779b97f4a7c15ull};
     constexpr int idx_d = 128;
 
     for (int idx_h : {4, 8}) {
         const float w_scale = 1.0f / std::sqrt(float(idx_h * idx_d));
-        for (int n_tok : {8, 17, 32}) {
+        for (int n_tok : {9, 17, 32}) {
             const int seq = 197;  // odd, crosses 3x64 key tiles and straddles causal diagonal
             const int pos = seq - n_tok;
             const int top_k = 32;
@@ -144,7 +98,7 @@ void test_dsa_indexer_tensor_core() {
             CHECK(max_valid_diff < 1e-5);
             CHECK(d_topk.download(ref_topk.size()) == ref_topk);
         }
-        std::fprintf(stderr, "nemochonk-cuda: DSA TC128x%d (n=8,17,32, odd seq=197) EXACT\n", idx_h);
+        std::fprintf(stderr, "nemochonk-cuda: DSA TC128x%d (n=9,17,32, odd seq=197) EXACT\n", idx_h);
     }
 
     // Long-context 20003-token multi-block top-K with n=32 on Flash TC128x8
@@ -168,22 +122,45 @@ void test_dsa_indexer_tensor_core() {
     CHECK(dl_1b.download(size_t(ln * lk)) == dl_mb.download(size_t(ln * lk)));
     std::fprintf(stderr, "nemochonk-cuda: DSA TC128x8 20K (n=32) multi-block topk=EXACT\n");
 
-    // Long-context verify path (seq_len >= 32768, n in {2, 4}): verifies TC128x8 exact parity.
+    // Long-context verify path (seq_len >= 32768, n in {2, 4, 8}): batched verify MUST match independent n=1
+    // single-token decode BIT-IDENTICALLY (including a BF16-sensitive near-tie pair right at the top-K cutoff).
     const int v_seq = 32773, v_k = 2048;
-    std::vector<float> v_ik(size_t(v_seq * idx_d));
+    std::vector<float> v_ik(size_t(v_seq * idx_d), 0.0f);
     for (int j = 0; j < v_seq; ++j) {
-        const bool z = (j >= 10000 && j < 13000);
-        for (int d = 0; d < idx_d; ++d) v_ik[size_t(j * idx_d + d)] = z ? 0.0f : (0.3f * std::sin(float(j * 3 + d * 7) * 0.01f));
+        if (j < v_k - 1) {
+            v_ik[size_t(j * idx_d)] = 2.0f;  // guaranteed top-(k-1) keys
+        } else if (j == v_k - 1) {
+            v_ik[size_t(j * idx_d + 0)] = 1.0f;  // k1 = (1, 0): FP32 > k2, BF16-q < k2
+        } else if (j == v_k) {
+            v_ik[size_t(j * idx_d + 0)] = 1.0f / 512.0f;  // k2 = (1/512, 1)
+            v_ik[size_t(j * idx_d + 1)] = 1.0f;
+        } else if (j >= 10000 && j < 13000) {
+            // zero block
+        } else {
+            for (int d = 0; d < idx_d; ++d) v_ik[size_t(j * idx_d + d)] = 0.01f * std::sin(float(j * 3 + d * 7) * 0.01f);
+        }
     }
     DevBuf<float> dv_ik(v_ik.size());
     DevBuf<__nv_bfloat16> dv_ikc(v_ik.size());
     dv_ik.upload(v_ik);
     dsa_kv_write(dv_ik.p, dv_ik.p, dv_ik.p, dv_ikc.p, dv_ikc.p, dv_ikc.p, idx_d, idx_d, 0, v_seq, nullptr);
-    const float w_sc8 = 1.0f / std::sqrt(float(8 * idx_d));
-    for (int vn : {2, 4}) {
+    for (int vn : {2, 4, 8}) {
         const int v_pos = v_seq - vn;
-        const auto v_iq = rng.vec(size_t(vn * 8 * idx_d), 0.3f);
-        const auto v_iw = rng.vec(size_t(vn * 8), 0.5f);
+        std::vector<float> v_iq(size_t(vn * 8 * idx_d), 0.0f);
+        std::vector<float> v_iw(size_t(vn * 8), 0.0f);
+        for (int t = 0; t < vn; ++t) {
+            // Token 0 uses exact BF16-reversal probe q=(1 + 3/1024, 1); others use randomized FP32 queries.
+            if (t == 0) {
+                v_iq[size_t((t * 8 + 0) * idx_d + 0)] = 1.0f + 3.0f / 1024.0f;
+                v_iq[size_t((t * 8 + 0) * idx_d + 1)] = 1.0f;
+                v_iw[size_t(t * 8 + 0)] = 1.0f;
+            } else {
+                const auto qt = rng.vec(8 * idx_d, 0.3f);
+                const auto wt = rng.vec(8, 0.5f);
+                std::copy(qt.begin(), qt.end(), v_iq.begin() + ptrdiff_t(t * 8 * idx_d));
+                std::copy(wt.begin(), wt.end(), v_iw.begin() + ptrdiff_t(t * 8));
+            }
+        }
         DevBuf<float> dv_iq(v_iq.size()), dv_iw(v_iw.size()), dv_sc(size_t(vn * v_seq));
         DevBuf<int> dv_1b(size_t(vn * v_k)), dv_mb(size_t(vn * v_k));
         DevBuf<uint32_t> dv_scr(size_t(vn * kDsaTopkScratchStride));
@@ -191,33 +168,34 @@ void test_dsa_indexer_tensor_core() {
         dsa_indexer_topk(dv_iq.p, dv_iw.p, dv_ikc.p, dv_sc.p, dv_1b.p, 8, idx_d, v_pos, vn, v_k, nullptr, nullptr);
         dsa_indexer_topk(dv_iq.p, dv_iw.p, dv_ikc.p, dv_sc.p, dv_mb.p, 8, idx_d, v_pos, vn, v_k, nullptr, dv_scr.p);
         CHECK(cudaDeviceSynchronize() == cudaSuccess);
-        CHECK(dv_1b.download(size_t(vn * v_k)) == dv_mb.download(size_t(vn * v_k)));
+        const auto got_mb = dv_mb.download(size_t(vn * v_k));
+        CHECK(dv_1b.download(size_t(vn * v_k)) == got_mb);
         const auto got_sc = dv_sc.download(size_t(vn * v_seq));
+        // Compare every token t of the batched verify call bit-identically against independent n=1 decode!
+        DevBuf<float> ds_sc{size_t(v_seq)};
+        DevBuf<int> ds_tk{size_t(v_k)};
+        DevBuf<uint32_t> ds_scr{size_t(kDsaTopkScratchStride)};
         for (int t = 0; t < vn; ++t) {
-            const int vlen = v_pos + t + 1;
-            for (int j : {0, 63, 10050, 32767, vlen - 1, v_seq - 1}) {
-                const float g_val = got_sc[size_t(t * v_seq + j)];
-                if (j >= vlen) {
-                    CHECK(g_val == -3.402823466e+38f);
-                } else {
-                    float ref = 0.0f;
-                    for (int h = 0; h < 8; ++h) {
-                        float dot = 0.0f;
-                        for (int d = 0; d < idx_d; ++d)
-                            dot += round_bf16(v_iq[size_t((t * 8 + h) * idx_d + d)]) * round_bf16(v_ik[size_t(j * idx_d + d)]);
-                        if (dot > 0.0f) ref += dot * (v_iw[size_t(t * 8 + h)] * w_sc8);
-                    }
-                    CHECK(std::fabs(double(g_val) - double(ref)) < 1e-5);
-                }
+            const int single_len = v_pos + t + 1;
+            dsa_indexer_topk(dv_iq.p + size_t(t * 8 * idx_d), dv_iw.p + size_t(t * 8),
+                             dv_ikc.p, ds_sc.p, ds_tk.p, 8, idx_d, v_pos + t, 1, v_k, nullptr, ds_scr.p);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto solo_tk = ds_tk.download(size_t(v_k));
+            const auto solo_sc = ds_sc.download(size_t(single_len));
+            for (int i = 0; i < v_k; ++i) CHECK(got_mb[size_t(t * v_k + i)] == solo_tk[size_t(i)]);
+            for (int j = 0; j < single_len; ++j) CHECK(got_sc[size_t(t * v_seq + j)] == solo_sc[size_t(j)]);
+            if (t == 0) {
+                // Cutoff-sensitive check: FP32 query must select k1 (v_k - 1), NOT k2 (v_k)!
+                CHECK(std::binary_search(solo_tk.begin(), solo_tk.end(), v_k - 1));
+                CHECK(!std::binary_search(solo_tk.begin(), solo_tk.end(), v_k));
             }
         }
     }
-    std::fprintf(stderr, "nemochonk-cuda: DSA TC128x8 32K+ verify (n=2,4) EXACT\n");
+    std::fprintf(stderr, "nemochonk-cuda: DSA 32K+ verify (n=2,4,8) == n=1 decode BIT-EXACT\n");
 }
 
 void test_dsa_mqa_tensor_core() {
-    Rng rng;
-    auto round_bf16 = [](float x) -> float { return __bfloat162float(__float2bfloat16_rn(x)); };
+    Rng rng{0x9e3779b97f4a7c15ull};
     constexpr int head_dim = 256;
     const float scale = 1.0f / std::sqrt(float(head_dim));
     const int seq = 97, n_tok = 11, top_k = 73;

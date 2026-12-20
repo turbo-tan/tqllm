@@ -11,6 +11,7 @@
 #include "gguf.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "moe_common.cuh"
+#include "nemochonk_cuda_test_util.hpp"
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_plan.hpp"
@@ -38,61 +39,13 @@
 #include <malloc.h>
 #endif
 
-#define CHECK(cond)                                                                             \
-    do {                                                                                        \
-        if (!(cond)) {                                                                          \
-            std::fprintf(stderr, "CHECK FAILED at %s:%d: %s\n", __FILE__, __LINE__, #cond);     \
-            std::abort();                                                                       \
-        }                                                                                       \
-    } while (0)
-
 using namespace tqllm;
 using namespace tqllm::nemochonk_cuda;
+using nemochonk_cuda_test::DevBuf;
+using nemochonk_cuda_test::max_diff;
+using nemochonk_cuda_test::Rng;
 
 namespace {
-
-struct Rng {
-    uint64_t s = 0x123456789abcdef0ull;
-    uint32_t next() {
-        s ^= s >> 12; s ^= s << 25; s ^= s >> 27;
-        return uint32_t((s * 2685821657736338717ull) >> 32);
-    }
-    float u(float scale = 1.0f) { return (float(next()) / float(0xffffffffu) * 2.0f - 1.0f) * scale; }
-    std::vector<float> vec(size_t n, float scale = 0.5f) {
-        std::vector<float> v(n);
-        for (float & x : v) x = u(scale);
-        return v;
-    }
-};
-
-template <typename T>
-struct DevBuf {
-    T * p = nullptr;
-    size_t n = 0;
-    explicit DevBuf(size_t count) : n(count) {
-        CHECK(cudaMalloc(&p, count * sizeof(T)) == cudaSuccess);
-    }
-    ~DevBuf() { if (p) cudaFree(p); }
-    void upload(const std::vector<T> & v) {
-        CHECK(v.size() <= n);
-        CHECK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
-    }
-    std::vector<T> download(size_t count) const {
-        std::vector<T> out(count);
-        CHECK(cudaMemcpy(out.data(), p, count * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess);
-        return out;
-    }
-};
-
-double max_diff(const std::vector<float> & a, const std::vector<float> & b) {
-    CHECK(a.size() == b.size());
-    double m = 0.0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        CHECK(std::isfinite(a[i]) && std::isfinite(b[i]));
-        m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
-    }
-    return m;
-}
 
 void test_wide_residual_and_clamped_relu() {
     Rng rng;
@@ -1800,7 +1753,7 @@ void test_host_chunk_mmap_returns_ram_under_mallopt() {
         {
             nemochonk_detail::NemoChonkSuperWork sp;
             sp.allocate(/*tokens=*/2048, /*chunk=*/512, /*H=*/4096, /*S=*/3, /*L=*/128, /*E=*/16, /*K=*/2,
-                        st, sw_cache, /*scr_half=*/0, /*max_expert_slot_bytes=*/0,
+                        st, nullptr, sw_cache, /*scr_half=*/0, /*max_expert_slot_bytes=*/0,
                         /*in_vram_streams=*/false, /*want_cpu_stage=*/false, nullptr, /*n_subs=*/4, false);
             CHECK(sp.h_host != nullptr && sp.h_host_bytes >= (size_t(96) << 20));
             std::memset(sp.h_host, 0x3C, sp.h_host_bytes);

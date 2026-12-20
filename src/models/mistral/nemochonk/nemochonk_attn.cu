@@ -1251,7 +1251,9 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
                       uint32_t * topk_scratch) {
     if (n <= 0 || top_k <= 0) return;
     const int seq_len = pos + n;
-    const bool use_tc = ((n >= 8) || (n >= 2 && seq_len >= 32768)) &&
+    // Keep decode & speculative verify (n <= kDsaMqaMaxSplitTokens = 8) on FP32 query scoring so verify
+    // selects bit-identical top-K keys to single-token decode; use BF16 Tensor Cores for prefill (n > 8).
+    const bool use_tc = (n > kDsaMqaMaxSplitTokens) &&
                         (idx_dim == 128) && (idx_n_head == 4 || idx_n_head == 8) && tqllm::has_mma_m16n8();
     if (use_tc && idx_n_head == 4) {
         const dim3 grid(unsigned((seq_len + 63) / 64), unsigned((n + 31) / 32));

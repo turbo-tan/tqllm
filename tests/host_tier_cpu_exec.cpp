@@ -909,8 +909,9 @@ void test_x3_clamped_relu_sqr() {
             exec4.run(desc, x.data(), N_TOK, big_asgs.data(), brow, bo4.data());
             check(bo1 == bo4, "2-mat X3 fused per-expert (ne>=4*threads, nt>6) 1t == 4t bit-identical");
 
-            // N-band fused Stage 1+2 + fused-wave tail split (F = 1024 -> f_blks = 8, divisible by 4 threads).
-            constexpr int F_NB = 1024;
+            // N-band fused Stage 1+2 + fused-wave tail split (F = 2048 -> f_blks = 16: nc in {2, 4} satisfies
+            // f_blks / nc >= 4 for every odd & even ne_case in {1, 2, 3, 5, 6, 7} on 4 threads).
+            constexpr int F_NB = 2048;
             const auto unb = fill_x3(F_NB, H, 6), dnb = fill_x3(H, F_NB, 6);
             std::vector<char> bnb;
             bnb.insert(bnb.end(), unb.begin(), unb.end());
@@ -924,7 +925,7 @@ void test_x3_clamped_relu_sqr() {
             d_nb.relu_clamp = 16.0f;
             HostTierCpuExec exec1_nb(H, F_NB, 1);
             HostTierCpuExec exec4_nb(H, F_NB, 4);
-            for (int ne_case : {1, 3, 5, 7}) {
+            for (int ne_case : {1, 2, 3, 5, 6, 7}) {
                 std::vector<HostTierCpuAssignment> nasgs;
                 int nrow = 0;
                 for (int e = 0; e < ne_case; ++e) {
@@ -943,6 +944,26 @@ void test_x3_clamped_relu_sqr() {
                 }
                 check(std::sqrt(e2 / std::max(1e-12, r2)) < 1e-3,
                       "2-mat X3 N-band fused Stage 1+2 + fused-wave tail matches 1t");
+            }
+
+            // Capped async -> synchronous transition: active_threads_cap_ must reset before wait_async() returns.
+            std::vector<uint16_t> x16(x.size());
+            for (size_t i = 0; i < x.size(); ++i) x16[i] = f32_to_fp16(x[i]);
+            std::vector<HostTierCpuAssignment> asg2 = {{0, 0, 0, bnb.data()}, {1, 1, 1, bnb.data()}};
+            std::vector<uint16_t> aout(size_t(2 * H), 0), sout(size_t(2 * H), 0), ref_s(size_t(2 * H), 0);
+            exec1_nb.run(d_nb, x.data(), N_TOK, asg2.data(), 2, ref_s.data());
+            for (int iter = 0; iter < 8; ++iter) {
+                exec4_nb.start_async_f16(d_nb, x16.data(), N_TOK, asg2, aout.data(), /*max_threads=*/2);
+                exec4_nb.wait_async();
+                exec4_nb.run(d_nb, x.data(), N_TOK, asg2.data(), 2, sout.data());
+                double e2 = 0.0, r2 = 0.0;
+                for (size_t i = 0; i < ref_s.size(); ++i) {
+                    const double a = bf2f(ref_s[i]), b = bf2f(sout[i]);
+                    e2 += (a - b) * (a - b);
+                    r2 += a * a;
+                }
+                check(std::sqrt(e2 / std::max(1e-12, r2)) < 1e-3,
+                      "capped async -> sync transition matches 1t cleanly");
             }
         }
 

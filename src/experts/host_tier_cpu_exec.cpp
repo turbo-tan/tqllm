@@ -900,69 +900,73 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
                 }
                 std::exception_ptr err;
                 const auto t0 = std::chrono::steady_clock::now();
-                struct CapGuard {
-                    int & ref;
-                    ~CapGuard() noexcept { ref = 0; }
-                } cap_guard{active_threads_cap_};
-                active_threads_cap_ = job.max_threads > 0 ? std::clamp(job.max_threads, 1, threads_) : 0;
-                try {
-                    if (!job.x_f16 || job.n_tokens <= 0)
-                        throw std::invalid_argument("HostTierCpuExec: null input in start_async_f16");
-                    const size_t need = size_t(job.n_tokens) * size_t(H_);
-                    if (async_x_f32_.size() < need) async_x_f32_.resize(need);
-                    std::vector<uint8_t> seen(size_t(job.n_tokens), 0u);
-                    std::vector<int> used_toks;
-                    used_toks.reserve(std::min<size_t>(size_t(job.n_tokens), job.asgs.size()));
-                    for (const auto & a : job.asgs) {
-                        if (a.token < 0 || a.token >= job.n_tokens)
-                            throw std::invalid_argument("HostTierCpuExec: invalid assignment token in start_async_f16");
-                        if (!seen[size_t(a.token)]) {
-                            seen[size_t(a.token)] = 1u;
-                            used_toks.push_back(a.token);
-                        }
-                    }
-                    const int n_used = int(used_toks.size());
-                    const int rows_per_item = std::max(1, (n_used + threads_ * 4 - 1) / (threads_ * 4));
-                    const int n_items = (n_used + rows_per_item - 1) / rows_per_item;
-                    dispatch_stage(n_items, [&](int item) {
-                        const int b0 = item * rows_per_item;
-                        const int b1 = std::min(n_used, b0 + rows_per_item);
-                        for (int bi = b0; bi < b1; ++bi) {
-                            const size_t t = size_t(used_toks[size_t(bi)]);
-                            f16_to_f32(job.x_f16 + t * size_t(H_), async_x_f32_.data() + t * size_t(H_), size_t(H_));
-                        }
-                    });
-                    const float * x_ptr = async_x_f32_.data();
-                    // Group by expert_id so each distinct expert stays intact in one wave (<= kMaxTokens / <= kMaxAssign).
-                    std::vector<int> order(job.asgs.size());
-                    for (size_t i = 0; i < order.size(); ++i) order[i] = int(i);
-                    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-                        return job.asgs[size_t(a)].expert_id < job.asgs[size_t(b)].expert_id;
-                    });
-                    std::vector<HostTierCpuAssignment> wave;
-                    wave.reserve(size_t(std::min<int>(int(job.asgs.size()), kMaxAssign)));
-                    size_t idx = 0;
-                    while (idx < order.size()) {
-                        const int eid = job.asgs[size_t(order[idx])].expert_id;
-                        size_t end = idx + 1;
-                        while (end < order.size() && job.asgs[size_t(order[end])].expert_id == eid) ++end;
-                        size_t cur = idx;
-                        while (cur < end) {
-                            const size_t take = std::min<size_t>(size_t(kMaxTokens), end - cur);
-                            if (!wave.empty() && (cur > idx || int(wave.size() + take) > kMaxAssign)) {
-                                run_impl(job.desc, x_ptr, job.n_tokens, wave.data(), int(wave.size()), job.out_bf16);
-                                wave.clear();
+                {
+                    // Reset active_threads_cap_ BEFORE publishing async_done_ so a caller that returns from
+                    // wait_async() and immediately invokes synchronous run() never races on active_threads_cap_.
+                    struct CapGuard {
+                        int & ref;
+                        ~CapGuard() noexcept { ref = 0; }
+                    } cap_guard{active_threads_cap_};
+                    active_threads_cap_ = job.max_threads > 0 ? std::clamp(job.max_threads, 1, threads_) : 0;
+                    try {
+                        if (!job.x_f16 || job.n_tokens <= 0)
+                            throw std::invalid_argument("HostTierCpuExec: null input in start_async_f16");
+                        const size_t need = size_t(job.n_tokens) * size_t(H_);
+                        if (async_x_f32_.size() < need) async_x_f32_.resize(need);
+                        std::vector<uint8_t> seen(size_t(job.n_tokens), 0u);
+                        std::vector<int> used_toks;
+                        used_toks.reserve(std::min<size_t>(size_t(job.n_tokens), job.asgs.size()));
+                        for (const auto & a : job.asgs) {
+                            if (a.token < 0 || a.token >= job.n_tokens)
+                                throw std::invalid_argument("HostTierCpuExec: invalid assignment token in start_async_f16");
+                            if (!seen[size_t(a.token)]) {
+                                seen[size_t(a.token)] = 1u;
+                                used_toks.push_back(a.token);
                             }
-                            for (size_t k = 0; k < take; ++k) wave.push_back(job.asgs[size_t(order[cur + k])]);
-                            cur += take;
                         }
-                        idx = end;
+                        const int n_used = int(used_toks.size());
+                        const int rows_per_item = std::max(1, (n_used + threads_ * 4 - 1) / (threads_ * 4));
+                        const int n_items = (n_used + rows_per_item - 1) / rows_per_item;
+                        dispatch_stage(n_items, [&](int item) {
+                            const int b0 = item * rows_per_item;
+                            const int b1 = std::min(n_used, b0 + rows_per_item);
+                            for (int bi = b0; bi < b1; ++bi) {
+                                const size_t t = size_t(used_toks[size_t(bi)]);
+                                f16_to_f32(job.x_f16 + t * size_t(H_), async_x_f32_.data() + t * size_t(H_), size_t(H_));
+                            }
+                        });
+                        const float * x_ptr = async_x_f32_.data();
+                        // Group by expert_id so each distinct expert stays intact in one wave (<= kMaxTokens / <= kMaxAssign).
+                        std::vector<int> order(job.asgs.size());
+                        for (size_t i = 0; i < order.size(); ++i) order[i] = int(i);
+                        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                            return job.asgs[size_t(a)].expert_id < job.asgs[size_t(b)].expert_id;
+                        });
+                        std::vector<HostTierCpuAssignment> wave;
+                        wave.reserve(size_t(std::min<int>(int(job.asgs.size()), kMaxAssign)));
+                        size_t idx = 0;
+                        while (idx < order.size()) {
+                            const int eid = job.asgs[size_t(order[idx])].expert_id;
+                            size_t end = idx + 1;
+                            while (end < order.size() && job.asgs[size_t(order[end])].expert_id == eid) ++end;
+                            size_t cur = idx;
+                            while (cur < end) {
+                                const size_t take = std::min<size_t>(size_t(kMaxTokens), end - cur);
+                                if (!wave.empty() && (cur > idx || int(wave.size() + take) > kMaxAssign)) {
+                                    run_impl(job.desc, x_ptr, job.n_tokens, wave.data(), int(wave.size()), job.out_bf16);
+                                    wave.clear();
+                                }
+                                for (size_t k = 0; k < take; ++k) wave.push_back(job.asgs[size_t(order[cur + k])]);
+                                cur += take;
+                            }
+                            idx = end;
+                        }
+                        if (!wave.empty()) {
+                            run_impl(job.desc, x_ptr, job.n_tokens, wave.data(), int(wave.size()), job.out_bf16);
+                        }
+                    } catch (...) {
+                        err = std::current_exception();
                     }
-                    if (!wave.empty()) {
-                        run_impl(job.desc, x_ptr, job.n_tokens, wave.data(), int(wave.size()), job.out_bf16);
-                    }
-                } catch (...) {
-                    err = std::current_exception();
                 }
                 const double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
@@ -1197,65 +1201,87 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             for (int i = 0; i < ne; ++i) par_idx.push_back(i);
         }
 
+        // Shared Stage 1+2 executor for an N-band [b_lo, b_hi) of one expert (single per-worker TLS scratch).
+        auto run_x3_gu_band = [&](const Group & grp, int b_lo, int b_hi,
+                                  auto && pack_dst_fn, auto && record_xsum_fn) {
+            constexpr int kSubM = 6;
+            const int nt = grp.nt;
+            const int chunk_rows = (b_hi - b_lo) * 128;
+            const int nt_lo = b_lo * 8;
+            const int nt_hi = b_hi * 8;
+            thread_local std::vector<float> tl_g, tl_u;
+            const size_t need = size_t(nt) * size_t(chunk_rows);
+            if (has_gate_k && tl_g.size() < need) tl_g.resize(need);
+            if (tl_u.size() < need) tl_u.resize(need);
+
+            alignas(32) float xh_loc[kSubM][512];  // up to 32 * 16 = 512 floats (4 H128 blocks)
+            alignas(32) float gv128[128], uv128[128], act128[128];
+            float gsum[kMaxTokens] = {}, usum[kMaxTokens] = {};
+            const float * xp[kSubM];
+            float * yp[kSubM];
+            const int gu_step = (nt <= kSubM) ? 32 : 8;
+            auto run_proj = [&](const cpu::X3BodyView & wv, float * dst_base, float * sum_arr) {
+                for (int sub0 = 0; sub0 < tiles_k_gu; sub0 += gu_step) {
+                    const int sub1 = std::min(tiles_k_gu, sub0 + gu_step);
+                    const int nb = (sub1 - sub0) / 8;
+                    for (int k0 = 0; k0 < nt; k0 += kSubM) {
+                        const int m = std::min(kSubM, nt - k0);
+                        for (int k = 0; k < m; ++k) {
+                            const float * xr = x_f32 + size_t(grp.tok[k0 + k]) * size_t(H_);
+                            for (int b = 0; b < nb; ++b) {
+                                const int col0 = (sub0 + b * 8) * 16;
+                                sum_arr[k0 + k] +=
+                                    cpu::x3_pack_block128(xr + col0, wv.suh + col0, xh_loc[k] + b * 128);
+                            }
+                            xp[k] = xh_loc[k];
+                            yp[k] = dst_base + size_t(k0 + k) * size_t(chunk_rows);
+                        }
+                        cpu::x3_matmul_kslice(wv, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0, nt_lo, nt_hi);
+                    }
+                }
+            };
+            if (has_gate_k) run_proj(grp.x3_g, tl_g.data(), gsum);
+            run_proj(grp.x3_u, tl_u.data(), usum);
+            for (int k = 0; k < nt; ++k) {
+                const float * gp1 = has_gate_k ? (tl_g.data() + size_t(k) * size_t(chunk_rows)) : nullptr;
+                const float * up1 = tl_u.data() + size_t(k) * size_t(chunk_rows);
+                for (int b = b_lo; b < b_hi; ++b) {
+                    const int lb = b - b_lo;
+                    if (has_gate_k) {
+                        cpu::x3_finalize_band(grp.x3_g, b, &gp1, 1, gsum[k], gv128, lb);
+                        cpu::x3_finalize_band(grp.x3_u, b, &up1, 1, usum[k], uv128, lb);
+                        swiglu_range(gv128, uv128, act128, 128, limit);
+                    } else {
+                        cpu::x3_finalize_band(grp.x3_u, b, &up1, 1, usum[k], uv128, lb);
+                        clamped_relu_sqr_range(uv128, act128, 128, rclamp);
+                    }
+                    const float xs = cpu::x3_pack_block128(act128, grp.x3_d.suh + size_t(b) * 128u, pack_dst_fn(k, b));
+                    record_xsum_fn(k, b, xs);
+                }
+            }
+        };
+
         if (!fused_idx.empty()) {
             const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
             dispatch_stage(int(fused_idx.size()), [&](int item) {
                 constexpr int kSubM = 6;
                 const auto & grp = groups[size_t(fused_idx[size_t(item)])];
-                thread_local std::vector<float> tl_g, tl_u, tl_dn_pack, tl_dn;
+                thread_local std::vector<float> tl_dn_pack, tl_dn;
                 const int nt = grp.nt;
                 const size_t need_gu = size_t(nt) * size_t(F_);
                 const size_t need_dn = size_t(nt) * size_t(H_);
-                if (has_gate_k && tl_g.size() < need_gu) tl_g.resize(need_gu);
-                if (tl_u.size() < need_gu) tl_u.resize(need_gu);
                 if (tl_dn_pack.size() < need_gu) tl_dn_pack.resize(need_gu);
                 if (tl_dn.size() < need_dn) tl_dn.resize(need_dn);
 
-                alignas(32) float xh_loc[kSubM][512];  // up to 32 * 16 = 512 floats (4 H128 blocks)
-                alignas(32) float gv128[128], uv128[128], act128[128], y128[128];
-                float gsum[kMaxTokens] = {}, usum[kMaxTokens] = {}, dsum[kMaxTokens] = {};
+                float dsum[kMaxTokens] = {};
+                run_x3_gu_band(
+                    grp, 0, f_blks,
+                    [&](int k, int b) { return tl_dn_pack.data() + size_t(k) * size_t(F_) + size_t(b) * 128u; },
+                    [&](int k, int, float xs) { dsum[k] += xs; });
+
+                alignas(32) float y128[128];
                 const float * xp[kSubM];
                 float * yp[kSubM];
-                const int gu_step = (nt <= kSubM) ? 32 : 8;
-                auto run_gu_proj = [&](const cpu::X3BodyView & wv, float * dst_base, float * sum_arr) {
-                    for (int sub0 = 0; sub0 < tiles_k_gu; sub0 += gu_step) {
-                        const int sub1 = std::min(tiles_k_gu, sub0 + gu_step);
-                        const int nb = (sub1 - sub0) / 8;
-                        for (int k0 = 0; k0 < nt; k0 += kSubM) {
-                            const int m = std::min(kSubM, nt - k0);
-                            for (int k = 0; k < m; ++k) {
-                                const float * xr = x_f32 + size_t(grp.tok[k0 + k]) * size_t(H_);
-                                for (int b = 0; b < nb; ++b) {
-                                    const int col0 = (sub0 + b * 8) * 16;
-                                    sum_arr[k0 + k] +=
-                                        cpu::x3_pack_block128(xr + col0, wv.suh + col0, xh_loc[k] + b * 128);
-                                }
-                                xp[k] = xh_loc[k];
-                                yp[k] = dst_base + size_t(k0 + k) * size_t(F_);
-                            }
-                            cpu::x3_matmul_kslice(wv, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0);
-                        }
-                    }
-                };
-                if (has_gate_k) run_gu_proj(grp.x3_g, tl_g.data(), gsum);
-                run_gu_proj(grp.x3_u, tl_u.data(), usum);
-                for (int k = 0; k < nt; ++k) {
-                    const float * gp1 = has_gate_k ? (tl_g.data() + size_t(k) * size_t(F_)) : nullptr;
-                    const float * up1 = tl_u.data() + size_t(k) * size_t(F_);
-                    float * pack_dst = tl_dn_pack.data() + size_t(k) * size_t(F_);
-                    for (int b = 0; b < f_blks; ++b) {
-                        if (has_gate_k) {
-                            cpu::x3_finalize_band(grp.x3_g, b, &gp1, 1, gsum[k], gv128);
-                            cpu::x3_finalize_band(grp.x3_u, b, &up1, 1, usum[k], uv128);
-                            swiglu_range(gv128, uv128, act128, 128, limit);
-                        } else {
-                            cpu::x3_finalize_band(grp.x3_u, b, &up1, 1, usum[k], uv128);
-                            clamped_relu_sqr_range(uv128, act128, 128, rclamp);
-                        }
-                        dsum[k] += cpu::x3_pack_block128(act128, grp.x3_d.suh + size_t(b) * 128u,
-                                                         pack_dst + size_t(b) * 128u);
-                    }
-                }
                 const int dn_step = (nt <= kSubM) ? tiles_k_dn : 32;
                 for (int sub0 = 0; sub0 < tiles_k_dn; sub0 += dn_step) {
                     const int sub1 = std::min(tiles_k_dn, sub0 + dn_step);
@@ -1313,17 +1339,15 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             // exact multiple of `eff_threads`: eliminates all K-slice reduction buffers and Stage 2 barrier,
             // and gives 0% idle cores on odd `b_ne` (e.g. b_ne=1,3,5,7 with H=1536, F=7168).
             int n_chunks = 0;
-            if (eff_threads > 1) {
-                for (int nc : {1, 2, 4, 8, 16}) {
-                    if (nc > f_blks || (f_blks % nc) != 0) continue;
-                    const int items = b_ne * nc;
-                    if (items >= eff_threads && (items % eff_threads) == 0 && (f_blks / nc) >= 4) {
-                        if (hetero && items < 2 * eff_threads && nc * 2 <= f_blks && (f_blks % (nc * 2)) == 0 &&
-                            (f_blks / (nc * 2)) >= 4)
-                            continue;
-                        n_chunks = nc;
-                        break;
-                    }
+            for (int nc : {1, 2, 4, 8, 16}) {
+                if (nc > f_blks || (f_blks % nc) != 0) continue;
+                const int items = b_ne * nc;
+                if (items >= eff_threads && (items % eff_threads) == 0 && (f_blks / nc) >= 4) {
+                    if (hetero && items < 2 * eff_threads && nc * 2 <= f_blks && (f_blks % (nc * 2)) == 0 &&
+                        (f_blks / (nc * 2)) >= 4)
+                        continue;
+                    n_chunks = nc;
+                    break;
                 }
             }
 
@@ -1342,71 +1366,20 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             if (n_chunks > 0) {
                 // Fused Stage 1+2 over disjoint N-band chunks: zero K-slice reduction buffer, zero Stage 2 barrier.
                 const int blks_per_chunk = f_blks / n_chunks;
-                const int chunk_rows = blks_per_chunk * 128;
                 dispatch_stage(b_ne * n_chunks, [&](int item) {
-                    constexpr int kSubM = 6;
                     const int pi = p_begin + item / n_chunks;
                     const int ci = item % n_chunks;
                     const auto & grp = groups[size_t(par_idx[size_t(pi)])];
                     const int loc_off = loc_offs[size_t(pi)];
-                    const int nt = grp.nt;
                     const int b_lo = ci * blks_per_chunk;
-                    const int b_hi = b_lo + blks_per_chunk;
-                    const int nt_lo = b_lo * 8;
-                    const int nt_hi = b_hi * 8;
-
-                    thread_local std::vector<float> tl_g, tl_u;
-                    const size_t need_c = size_t(nt) * size_t(chunk_rows);
-                    if (has_gate_k && tl_g.size() < need_c) tl_g.resize(need_c);
-                    if (tl_u.size() < need_c) tl_u.resize(need_c);
-
-                    alignas(32) float xh_loc[kSubM][512];
-                    alignas(32) float gv128[128], uv128[128], act128[128];
-                    float gsum[kMaxTokens] = {}, usum[kMaxTokens] = {};
-                    const float * xp[kSubM];
-                    float * yp[kSubM];
-                    const int gu_step = (nt <= kSubM) ? 32 : 8;
-                    auto run_gu_chunk = [&](const cpu::X3BodyView & wv, float * dst_base, float * sum_arr) {
-                        for (int sub0 = 0; sub0 < tiles_k_gu; sub0 += gu_step) {
-                            const int sub1 = std::min(tiles_k_gu, sub0 + gu_step);
-                            const int nb = (sub1 - sub0) / 8;
-                            for (int k0 = 0; k0 < nt; k0 += kSubM) {
-                                const int m = std::min(kSubM, nt - k0);
-                                for (int k = 0; k < m; ++k) {
-                                    const float * xr = x_f32 + size_t(grp.tok[k0 + k]) * size_t(H_);
-                                    for (int b = 0; b < nb; ++b) {
-                                        const int col0 = (sub0 + b * 8) * 16;
-                                        sum_arr[k0 + k] +=
-                                            cpu::x3_pack_block128(xr + col0, wv.suh + col0, xh_loc[k] + b * 128);
-                                    }
-                                    xp[k] = xh_loc[k];
-                                    yp[k] = dst_base + size_t(k0 + k) * size_t(chunk_rows);
-                                }
-                                cpu::x3_matmul_kslice(wv, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0, nt_lo, nt_hi);
-                            }
-                        }
-                    };
-                    if (has_gate_k) run_gu_chunk(grp.x3_g, tl_g.data(), gsum);
-                    run_gu_chunk(grp.x3_u, tl_u.data(), usum);
-                    for (int k = 0; k < nt; ++k) {
-                        const int idx = loc_off + k;
-                        const float * gp1 = has_gate_k ? (tl_g.data() + size_t(k) * size_t(chunk_rows)) : nullptr;
-                        const float * up1 = tl_u.data() + size_t(k) * size_t(chunk_rows);
-                        for (int b = b_lo; b < b_hi; ++b) {
-                            const int lb = b - b_lo;
-                            if (has_gate_k) {
-                                cpu::x3_finalize_band(grp.x3_g, b, &gp1, 1, gsum[k], gv128, lb);
-                                cpu::x3_finalize_band(grp.x3_u, b, &up1, 1, usum[k], uv128, lb);
-                                swiglu_range(gv128, uv128, act128, 128, limit);
-                            } else {
-                                cpu::x3_finalize_band(grp.x3_u, b, &up1, 1, usum[k], uv128, lb);
-                                clamped_relu_sqr_range(uv128, act128, 128, rclamp);
-                            }
-                            float * dst_pack = x3_down_pack_.data() + size_t(idx) * size_t(F_) + size_t(b) * 128u;
-                            x3_xsum_dn_[size_t(idx) * size_t(f_blks) + size_t(b)] =
-                                cpu::x3_pack_block128(act128, grp.x3_d.suh + size_t(b) * 128u, dst_pack);
-                        }
-                    }
+                    run_x3_gu_band(
+                        grp, b_lo, b_lo + blks_per_chunk,
+                        [&](int k, int b) {
+                            return x3_down_pack_.data() + size_t(loc_off + k) * size_t(F_) + size_t(b) * 128u;
+                        },
+                        [&](int k, int b, float xs) {
+                            x3_xsum_dn_[size_t(loc_off + k) * size_t(f_blks) + size_t(b)] = xs;
+                        });
                 });
                 if (do_prof) stage_prof_->s1_up_ms += sms(t_s1, SClock::now());
             } else {

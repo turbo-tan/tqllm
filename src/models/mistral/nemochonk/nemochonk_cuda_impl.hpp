@@ -492,8 +492,8 @@ struct NemoChonkCuda final : Engine {
     bool host_tier_partial_ram = false;
     bool host_tier_scan_bypass = false;
     bool host_tier_copy_back = false;
-    bool cluster_nvme_spill = false;  // cluster-agreed OR of host_tier_scan_bypass across ranks (synced per request)
     int cluster_nvme_spill_tier = 0;  // 0=full RAM, 1=light partial-RAM (>=75% cov), 2=deep NVMe spill (<75% cov)
+    bool has_cluster_nvme_spill() const noexcept { return cluster_nvme_spill_tier > 0; }
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
@@ -640,59 +640,60 @@ struct NemoChonkCuda final : Engine {
     // released automatically in detach_host_tier_from_bank() and ~NemoChonkCuda() so host-tier fit/rebalance
     // always observe full host RAM headroom).
     struct SuperStageCache {
-        std::array<NemoChonkHostAlloc, 2> nvme_mem;
-        std::array<char *, 2> nvme{nullptr, nullptr};
+        template <typename T>
+        struct PinnedBuf {
+            NemoChonkHostAlloc mem;
+            size_t bytes = 0;
+            T * get() const noexcept { return static_cast<T *>(mem.get()); }
+            void reset() noexcept { mem.reset(); bytes = 0; }
+            bool ensure(size_t need_b, bool throw_on_fail, const char * what = nullptr) {
+                if (need_b == 0 || (bytes >= need_b && mem)) return true;
+                void * p = nullptr;
+                const cudaError_t err = cudaMallocHost(&p, need_b);
+                if (err != cudaSuccess || !p) {
+                    if (throw_on_fail) nemochonk_check(err != cudaSuccess ? err : cudaErrorMemoryAllocation, what);
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                mem.reset(p);
+                bytes = need_b;
+                return true;
+            }
+        };
+
+        std::array<PinnedBuf<char>, 2> nvme;
         std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> nvme_ev;
         size_t nvme_stride = 0;
         int nvme_cap = 0;
 
-        std::array<NemoChonkHostAlloc, 2> h_in_mem, h_out_mem;
-        std::array<float *, 2> h_in{nullptr, nullptr};
-        std::array<float *, 2> h_out{nullptr, nullptr};
+        std::array<PinnedBuf<float>, 2> h_in, h_out;
         std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> h_in_ev, h_out_ev;
-        size_t h_stage_bytes = 0;
 
-        NemoChonkHostAlloc pinned_ids_mem;
-        int * pinned_ids = nullptr;
-        size_t pinned_ids_bytes = 0;
-        std::array<NemoChonkHostAlloc, 2> h_meta_mem;
-        std::array<int *, 2> h_meta{nullptr, nullptr};
-        size_t h_meta_bytes = 0;
+        PinnedBuf<int> pinned_ids;
+        std::array<PinnedBuf<int>, 2> h_meta;
 
-        NemoChonkHostAlloc cpu_lat_mem;
-        __half * cpu_lat = nullptr;
-        size_t cpu_lat_bytes = 0;
-        NemoChonkHostAlloc cpu_out_mem;
-        uint16_t * cpu_out = nullptr;
-        size_t cpu_out_bytes = 0;
-        NemoChonkHostAlloc cpu_asg_mem;
-        int * cpu_asg = nullptr;
-        size_t cpu_asg_bytes = 0;
+        PinnedBuf<__half> cpu_lat;
+        PinnedBuf<uint16_t> cpu_out;
+        PinnedBuf<int> cpu_asg;
         std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> cpu_out_ev;
 
         void release() noexcept {
             for (int b = 0; b < 2; ++b) {
                 nvme_ev[size_t(b)].reset();
-                nvme_mem[size_t(b)].reset();
-                nvme[size_t(b)] = nullptr;
+                nvme[size_t(b)].reset();
                 h_in_ev[size_t(b)].reset();
                 h_out_ev[size_t(b)].reset();
-                h_in_mem[size_t(b)].reset();
-                h_out_mem[size_t(b)].reset();
-                h_in[size_t(b)] = nullptr;
-                h_out[size_t(b)] = nullptr;
-                h_meta_mem[size_t(b)].reset();
-                h_meta[size_t(b)] = nullptr;
+                h_in[size_t(b)].reset();
+                h_out[size_t(b)].reset();
+                h_meta[size_t(b)].reset();
             }
             nvme_stride = 0;
             nvme_cap = 0;
-            h_stage_bytes = 0;
-            pinned_ids_mem.reset(); pinned_ids = nullptr; pinned_ids_bytes = 0;
-            h_meta_bytes = 0;
+            pinned_ids.reset();
             cpu_out_ev.reset();
-            cpu_lat_mem.reset(); cpu_lat = nullptr; cpu_lat_bytes = 0;
-            cpu_out_mem.reset(); cpu_out = nullptr; cpu_out_bytes = 0;
-            cpu_asg_mem.reset(); cpu_asg = nullptr; cpu_asg_bytes = 0;
+            cpu_lat.reset();
+            cpu_out.reset();
+            cpu_asg.reset();
         }
     } sw_cache;
 

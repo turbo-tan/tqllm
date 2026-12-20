@@ -183,13 +183,7 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
             if (asg > max_asg) max_asg = asg;
         }
         const size_t max_grp_ints = std::min(x3_dedup_slice_ints, size_t(cfg.n_expert) * size_t(chunk));
-        // For verify-sized spans (n_loc * topk <= 64, matching X3's XW_MOE_MAX_PARTS), dispatch exact-width
-        // expert_matvec (xw_moe_build / xw_moe_build_dedup) with -1 masks for omitted slots: avoids x3_mul1_pmoe's
-        // fixed 16-column padding (4-8x less GPU compute/partials) while keeping bit-exact decode parity.
-        const int n_loc = (valid_idx && max_tok >= min_tok) ? (max_tok - min_tok + 1) : 0;
-        const int slots_cnt = n_loc * topk;
-        const int max_exact_n = std::min(u.fmt->max_matvec_cols(), 64 / std::max(1, topk));
-        if (valid_idx && n_loc >= 1 && n_loc <= max_exact_n && size_t(slots_cnt) <= max_grp_ints) {
+        auto upload_x3_ring = [&](auto && fill_fn, size_t n_ints, const char * what) {
             const int r = int((x3_dedup_seq++) & uint32_t(kX3DedupRing - 1));
             if (x3_dedup_pending[size_t(r)] && x3_dedup_ev[size_t(r)]) {
                 nemochonk_check(cudaEventSynchronize(x3_dedup_ev[size_t(r)].get()),
@@ -197,25 +191,29 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
                 x3_dedup_pending[size_t(r)] = false;
             }
             int * hg = x3_dedup_groups_h + size_t(r) * x3_dedup_slice_ints;
-            std::fill_n(hg, size_t(slots_cnt), -1);
-            const int asg_base = min_tok * topk;
-            for (int i = 0; i < ng; ++i) {
-                hg[size_t(asg_ids[size_t(i)] - asg_base)] = slot_ids[size_t(i)];
-            }
-            nemochonk_check(cudaMemcpyAsync(moe_slot_groups, hg, size_t(slots_cnt) * sizeof(int),
-                                            cudaMemcpyHostToDevice, s()),
-                            "uploading X3 exact-width dedup slot IDs");
+            fill_fn(hg);
+            nemochonk_check(cudaMemcpyAsync(moe_slot_groups, hg, n_ints * sizeof(int),
+                                            cudaMemcpyHostToDevice, s()), what);
             if (x3_dedup_ev[size_t(r)]) {
                 nemochonk_check(cudaEventRecord(x3_dedup_ev[size_t(r)].get(), s()),
-                                "recording X3 exact-width dedup H2D done");
+                                "recording X3 dedup H2D done");
                 x3_dedup_pending[size_t(r)] = true;
             }
-            u.fmt->expert_matvec(u, xh + size_t(min_tok) * size_t(L), expert_up_b, F,
-                                 moe_slot_groups, n_loc, topk, /*per_slot_input=*/false, s());
-            nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
-                                                          slots_cnt * F, cfg.relu_clamp, s());
-            d.fmt->expert_matvec(d, expert_act_h, out_b + size_t(asg_base) * size_t(L), L,
-                                 moe_slot_groups, n_loc, topk, /*per_slot_input=*/true, s());
+        };
+        // For verify-sized spans (n_loc * topk <= 64, matching X3's XW_MOE_MAX_PARTS), dispatch exact-width
+        // expert_matvec (xw_moe_build / xw_moe_build_dedup) with -1 masks for omitted slots: avoids x3_mul1_pmoe's
+        // fixed 16-column padding (4-8x less GPU compute/partials) while keeping bit-exact decode parity.
+        const int n_loc = (valid_idx && max_tok >= min_tok) ? (max_tok - min_tok + 1) : 0;
+        const int slots_cnt = n_loc * topk;
+        const int max_exact_n = std::min(u.fmt->max_matvec_cols(), 64 / std::max(1, topk));
+        if (valid_idx && n_loc >= 1 && n_loc <= max_exact_n && size_t(slots_cnt) <= max_grp_ints) {
+            const int asg_base = min_tok * topk;
+            upload_x3_ring([&](int * hg) {
+                std::fill_n(hg, size_t(slots_cnt), -1);
+                for (int i = 0; i < ng; ++i) hg[size_t(asg_ids[size_t(i)] - asg_base)] = slot_ids[size_t(i)];
+            }, size_t(slots_cnt), "uploading X3 exact-width dedup slot IDs");
+            project_2mat_experts(u, d, xh + size_t(min_tok) * size_t(L), moe_slot_groups, n_loc, topk,
+                                 out_b + size_t(asg_base) * size_t(L));
             return;
         }
         // Wider spans (e.g. prefill subsets with n_loc * topk > 64): grouped x3_mul1_pmoe launch.
@@ -227,26 +225,13 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
             }
         }
         if (valid_idx && size_t(n_slots) * size_t(max_cnt) <= max_grp_ints) {
-            const int r = int((x3_dedup_seq++) & uint32_t(kX3DedupRing - 1));
-            if (x3_dedup_pending[size_t(r)] && x3_dedup_ev[size_t(r)]) {
-                nemochonk_check(cudaEventSynchronize(x3_dedup_ev[size_t(r)].get()),
-                                "waiting for prior X3 dedup group ring slot");
-                x3_dedup_pending[size_t(r)] = false;
-            }
-            int * hg = x3_dedup_groups_h + size_t(r) * x3_dedup_slice_ints;
-            x3_dedup_cursor.assign(size_t(n_slots), 0);
-            for (int i = 0; i < ng; ++i) {
-                const int slot = slot_ids[size_t(i)];
-                hg[size_t(slot) * size_t(max_cnt) + size_t(x3_dedup_cursor[size_t(slot)]++)] = asg_ids[size_t(i)];
-            }
-            const size_t grp_bytes = size_t(n_slots) * size_t(max_cnt) * sizeof(int);
-            nemochonk_check(cudaMemcpyAsync(moe_slot_groups, hg, grp_bytes, cudaMemcpyHostToDevice, s()),
-                            "uploading X3 dedup expert groups");
-            if (x3_dedup_ev[size_t(r)]) {
-                nemochonk_check(cudaEventRecord(x3_dedup_ev[size_t(r)].get(), s()),
-                                "recording X3 dedup group H2D done");
-                x3_dedup_pending[size_t(r)] = true;
-            }
+            upload_x3_ring([&](int * hg) {
+                x3_dedup_cursor.assign(size_t(n_slots), 0);
+                for (int i = 0; i < ng; ++i) {
+                    const int slot = slot_ids[size_t(i)];
+                    hg[size_t(slot) * size_t(max_cnt) + size_t(x3_dedup_cursor[size_t(slot)]++)] = asg_ids[size_t(i)];
+                }
+            }, size_t(n_slots) * size_t(max_cnt), "uploading X3 dedup expert groups");
             const bool u_ok = u.fmt->expert_gemm_with_host_counts(
                 u, xh, expert_up_b, F, nullptr, x3_dedup_counts.data(), moe_slot_groups, max_cnt, n_slots, topk,
                 /*per_slot_input=*/false, s());

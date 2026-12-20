@@ -466,6 +466,72 @@ int main(int argc, char ** argv) try {
     run_bank(512, 1024);   // rows: one 512-column item of the prompt lists
     run_bank(512, 3072);   // 192 k slices: the routed part splits its k range (kparts 2), P sums in another order
 
+    {   // All 8 wide-pmoe codecs KH in {3,4,5,6,7,8,10,12}: bitwise parity between wide pmoe (count=65 -> 64 wide +
+        // 1 narrow) and narrow pmoe (32 + 32 + 1), plus 18 consecutive large-list uploads wrapping the 16-slot pinned ring.
+        const int kh_all[8] = {3, 4, 5, 6, 7, 8, 10, 12};
+        const int rows = 512, cols = 1024, E8 = 8, cap = 65;
+        std::vector<char> raw8;
+        for (int e = 0; e < E8; ++e) {
+            const uint32_t words = uint32_t(8 * kh_all[e]);
+            const X3Record rec = x3_record_make(rows, cols, words, X3_CODEC_MUL1);
+            raw8.insert(raw8.end(), reinterpret_cast<const char *>(&rec), reinterpret_cast<const char *>(&rec) + sizeof rec);
+            for (size_t i = 0; i < size_t(rows / 16) * (cols / 16) * words; ++i) {
+                const uint16_t w = uint16_t(lcg() >> 16);
+                raw8.insert(raw8.end(), reinterpret_cast<const char *>(&w), reinterpret_cast<const char *>(&w) + 2);
+            }
+            for (int i = 0; i < cols + rows; ++i) {
+                const __half h = __float2half(0.5f + std::fabs(rnd()));
+                raw8.insert(raw8.end(), reinterpret_cast<const char *>(&h), reinterpret_cast<const char *>(&h) + 2);
+            }
+        }
+        const Mat m8 = wf->load(raw8, rows * E8, cols, upload, s);
+        const int total_a = E8 * cap;
+        std::vector<__half> x8(size_t(total_a) * cols);
+        for (auto & v : x8) v = __float2half(rnd());
+        std::vector<int> cnt_wide(E8, cap), grp_wide(size_t(E8) * cap, -1);
+        std::vector<int> cnt_a(E8, 32), cnt_b(E8, 32), cnt_c(E8, 1);
+        std::vector<int> grp_a(size_t(E8) * 32), grp_b(size_t(E8) * 32), grp_c(E8);
+        for (int e = 0; e < E8; ++e) {
+            for (int i = 0; i < cap; ++i) grp_wide[size_t(e) * cap + i] = e * cap + i;
+            for (int i = 0; i < 32; ++i) {
+                grp_a[size_t(e) * 32 + i] = e * cap + i;
+                grp_b[size_t(e) * 32 + i] = e * cap + 32 + i;
+            }
+            grp_c[size_t(e)] = e * cap + 64;
+        }
+        __half * dx8 = up(x8);
+        int * dgw = up(grp_wide), * dga = up(grp_a), * dgb = up(grp_b), * dgc = up(grp_c);
+        __nv_bfloat16 * dy_narrow = nullptr, * dy_wide = nullptr;
+        ck(cudaMalloc(&dy_narrow, size_t(total_a) * rows * 2));
+        ck(cudaMalloc(&dy_wide, size_t(total_a) * rows * 2));
+        ck(cudaMemsetAsync(dy_narrow, 0xA5, size_t(total_a) * rows * 2, s));
+        check(wf->expert_gemm_with_host_counts(m8, dx8, dy_narrow, rows, nullptr, cnt_a.data(), dga, 32, E8, 1, true, s),
+              "all-8 codecs narrow pass a");
+        check(wf->expert_gemm_with_host_counts(m8, dx8, dy_narrow, rows, nullptr, cnt_b.data(), dgb, 32, E8, 1, true, s),
+              "all-8 codecs narrow pass b");
+        check(wf->expert_gemm_with_host_counts(m8, dx8, dy_narrow, rows, nullptr, cnt_c.data(), dgc, 1, E8, 1, true, s),
+              "all-8 codecs narrow pass c");
+        ck(cudaStreamSynchronize(s));
+        const auto ref_narrow = down(dy_narrow, size_t(total_a) * rows);
+        int ring_diff = 0;
+        for (int round = 0; round < 18; ++round) {  // 16 lists/call (~80 KiB > 32 KiB) wraps 16-slot pinned ring
+            ck(cudaMemsetAsync(dy_wide, 0x5A, size_t(total_a) * rows * 2, s));
+            check(wf->expert_gemm_with_host_counts(m8, dx8, dy_wide, rows, nullptr, cnt_wide.data(), dgw, cap, E8, 1, true, s),
+                  "all-8 codecs wide+narrow pass");
+            if (round == 0 || round == 17) {
+                ck(cudaStreamSynchronize(s));
+                const auto got_wide = down(dy_wide, size_t(total_a) * rows);
+                if (std::memcmp(got_wide.data(), ref_narrow.data(), ref_narrow.size() * 2) != 0) ++ring_diff;
+            }
+        }
+        ck(cudaStreamSynchronize(s));
+        std::printf("x3_moe all-8 codecs KH={3,4,5,6,7,8,10,12} wide==narrow bitwise + 18-round ring wrap: %d diffs\n",
+                    ring_diff);
+        check(ring_diff == 0, "all-8 wide codecs bitwise equal to narrow pmoe across pinned ring wrap");
+        cudaFree(dx8); cudaFree(dgw); cudaFree(dga); cudaFree(dgb); cudaFree(dgc);
+        cudaFree(dy_narrow); cudaFree(dy_wide);
+    }
+
     std::printf(ok ? "x3_moe: OK\n" : "x3_moe: FAILED\n");
     return ok ? 0 : 1;
 } catch (const std::exception & e) { std::fprintf(stderr, "x3_moe: %s\n", e.what()); return 1; }

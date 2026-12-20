@@ -543,7 +543,6 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
                 for (int32_t v : all_spill) local_spill = std::max(local_spill, v);
             }
             cluster_nvme_spill_tier = int(local_spill);
-            cluster_nvme_spill = (cluster_nvme_spill_tier > 0);
         }
         clear_pending_verify();
         active_images = std::move(staged_images);
@@ -780,7 +779,7 @@ bool NemoChonkCuda::spec_advance() {
         const size_t rem_gen = size_t(generation_limit) - generated.size();
         const size_t rem_ctx = size_t(capacity - position);
         const int target_draft = (mtp_enabled && !spec_draft_explicit)
-                                     ? (cluster_nvme_spill
+                                     ? (has_cluster_nvme_spill()
                                             ? nemochonk_mtp_max_depth(spec_draft_limit, true)
                                             : mtp_cur_depth)
                                      : spec_draft_limit;
@@ -868,8 +867,8 @@ bool NemoChonkCuda::spec_advance() {
             }
         }
         spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
-        if (mtp_enabled && !spec_draft_explicit && !cluster_nvme_spill && spec_draft_limit >= 2) {
-            const int max_d = nemochonk_mtp_max_depth(spec_draft_limit, cluster_nvme_spill);
+        if (mtp_enabled && !spec_draft_explicit && !has_cluster_nvme_spill() && spec_draft_limit >= 2) {
+            const int max_d = nemochonk_mtp_max_depth(spec_draft_limit, false);
             const int d_used = int(draft.size());
             if (accepted == d_used && d_used == mtp_cur_depth) {
                 mtp_cur_depth = std::min(max_d, mtp_cur_depth + 1);

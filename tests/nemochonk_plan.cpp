@@ -273,6 +273,15 @@ int main() {
         r_ovf[0].vram_keep = std::numeric_limits<uint64_t>::max() - 1024u;
         const auto d_ovf = nemochonk_plan_host_tier_rebalance(r_ovf);
         check(d_ovf[0] == 0 && d_ovf[1] == 0, "rebalance: overflowing vram_keep fails closed");
+
+        // Decaying rebalance step cap prevents +/-12 chunk ping-pong across successive turns.
+        check(nemochonk_rebalance_max_shift(-1) == 12 &&
+              nemochonk_rebalance_max_shift(0) == 12 &&
+              nemochonk_rebalance_max_shift(1) == 6 &&
+              nemochonk_rebalance_max_shift(2) == 3 &&
+              nemochonk_rebalance_max_shift(3) == 2 &&
+              nemochonk_rebalance_max_shift(10) == 2,
+              "rebalance_max_shift: decays 12 -> 6 -> 3 -> 2 cleanly");
     }
 
     // 7. Single-chunk super-window planner: in-VRAM streams mode for [64..chunk] NVMe-spill deltas.
