@@ -528,23 +528,6 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
     try {
         if (host_tier && !host_tier_fitted_once) fit_host_tier();
         rebalance_host_tier_across_ranks();
-        {
-            const uint64_t vram_b = current_vram_bank_bytes();
-            const uint64_t ht_att_b = (host_tier && host_tier_enabled_in_bank)
-                                          ? uint64_t(host_tier->attached_chunks()) * uint64_t(host_tier->chunk_bytes())
-                                          : 0u;
-            int32_t local_spill = nemochonk_nvme_spill_tier(
-                host_tier_scan_bypass, vram_b + ht_att_b,
-                uint64_t(host_tier_total_experts_b), vram_b, /*host_tier_active=*/ht_att_b > 0);
-            if (tp) {
-                std::vector<int32_t> all_spill(size_t(tp->world()), 0);
-                tp->ctl_all_gather(&local_spill, all_spill.data(), sizeof(local_spill));
-                if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
-                local_spill = 0;
-                for (int32_t v : all_spill) local_spill = std::max(local_spill, v);
-            }
-            cluster_nvme_spill_tier = int(local_spill);
-        }
         clear_pending_verify();
         active_images = std::move(staged_images);
         std::vector<ImageSpanKey> cur_imgs;
@@ -555,7 +538,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         spec_steps = spec_drafted = spec_accepted = 0;
         spec_reject_streak = 0;
         // MTP (when enabled) or SuffixCopy speculative drafting when drafts >= 0.
-        // Default MTP adapts 1..7 on full-RAM or 0..6 under NVMe spill (override fixed depth with --draft-max N).
+        // Default MTP adapts 1..7 on VRAM-heavy full-RAM (tier 0) or 0..6 with cumulative-prob gating (tiers 1..3; override with --draft-max N).
         spec_draft_explicit = (drafts > 0);
         const int def_draft = mtp_enabled ? (kNemoChonkVerifyMax - 1) : 4;
         spec_draft_limit = (drafts < 0) ? 0
@@ -663,6 +646,25 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         first_logits_ready = false;
         generation_limit = uint32_t(std::min<size_t>(size_t(limit), size_t(capacity) - ids.size() + 1u));
         ensure_kv_mapped(int(ids.size()));
+        // Classify cluster offload tier AFTER shrink_kv_and_regrow() + ensure_kv_mapped() so live VRAM bank
+        // residency reflects the exact post-KV-resize capacities used during prefill and decode.
+        {
+            const uint64_t vram_b = current_vram_bank_bytes();
+            const uint64_t ht_att_b = (host_tier && host_tier_enabled_in_bank)
+                                          ? uint64_t(host_tier->attached_chunks()) * uint64_t(host_tier->chunk_bytes())
+                                          : 0u;
+            int32_t local_spill = nemochonk_nvme_spill_tier(
+                host_tier_scan_bypass, vram_b + ht_att_b,
+                uint64_t(host_tier_total_experts_b), vram_b, /*host_tier_active=*/ht_att_b > 0);
+            if (tp) {
+                std::vector<int32_t> all_spill(size_t(tp->world()), 0);
+                tp->ctl_all_gather(&local_spill, all_spill.data(), sizeof(local_spill));
+                if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+                local_spill = 0;
+                for (int32_t v : all_spill) local_spill = std::max(local_spill, v);
+            }
+            cluster_nvme_spill_tier = int(local_spill);
+        }
         pf_session = PrefillSession{};
         pf_session.active = true;
         pf_session.prompt = ids;
@@ -780,7 +782,7 @@ bool NemoChonkCuda::spec_advance() {
         const size_t rem_gen = size_t(generation_limit) - generated.size();
         const size_t rem_ctx = size_t(capacity - position);
         const int target_draft = (mtp_enabled && !spec_draft_explicit)
-                                     ? (has_cluster_nvme_spill()
+                                     ? (uses_cum_prob_mtp_gate()
                                             ? nemochonk_mtp_max_depth(spec_draft_limit, true)
                                             : mtp_cur_depth)
                                      : spec_draft_limit;
@@ -868,7 +870,7 @@ bool NemoChonkCuda::spec_advance() {
             }
         }
         spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
-        if (mtp_enabled && !spec_draft_explicit && !has_cluster_nvme_spill() && spec_draft_limit >= 2) {
+        if (mtp_enabled && !spec_draft_explicit && !uses_cum_prob_mtp_gate() && spec_draft_limit >= 2) {
             const int max_d = nemochonk_mtp_max_depth(spec_draft_limit, false);
             const int d_used = int(draft.size());
             if (accepted == d_used && d_used == mtp_cur_depth) {

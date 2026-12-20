@@ -932,7 +932,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                     CHECK(d_dq < 1e-4 && d_gemm < 0.02 && c_gemm > 0.9999);
                 }
 
-                // Verify full-RAM heavy-offload super-window agreement (sw_nvme_wave_slots > 0 & prompt_wants == choose).
+                // Verify full-RAM heavy-offload super-window agreement on both single-chunk (64) and multi-chunk (128).
                 if (auto * nc_p = dynamic_cast<NemoChonkCuda *>(eng_part.get());
                     nc_p && nc_p->host_tier && nc_p->host_tier_enabled_in_bank) {
                     const bool saved_pr = nc_p->host_tier_partial_ram;
@@ -942,6 +942,8 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                     nc_p->host_tier_total_experts_b = size_t(nc_p->current_vram_bank_bytes()) * 3u;
                     nc_p->sw_transient_slots = std::max(nc_p->sw_transient_slots, 4);
                     CHECK(nc_p->host_tier_heavy_ram() && nc_p->sw_nvme_wave_slots() >= 2);
+                    CHECK(nc_p->prompt_wants_super_window(64));
+                    CHECK(nc_p->choose_super_window(64) == 64);
                     CHECK(nc_p->prompt_wants_super_window(128) == (nc_p->choose_super_window(128) > 0));
                     nc_p->host_tier_partial_ram = saved_pr;
                     nc_p->host_tier_total_experts_b = saved_tot;

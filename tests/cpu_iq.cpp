@@ -443,6 +443,184 @@ int main(int argc, char ** argv) {
         check(threw, "null aux throws invalid_argument");
     }
 
+    // Dynamic zero-row / zero-block d == +/-0.0 skip (Piste 1) & IQ2_XXS tail/prefetch boundary sweep:
+    // verifies 0.0 bit-exactness across 0%, 50%, 75%, 100% dead rows, partial-zero blocks, -0.0 (0x8000) scales,
+    // and Q2_K d == 0 with dmin != 0 (must not skip).
+    {
+        auto put16 = [](uint8_t * p, uint16_t v) { std::memcpy(p, &v, 2); };
+        auto zero_block = [&](uint32_t ty, uint8_t * raw_row, uint8_t * aux_row, int b, uint16_t zbits, bool keep_dmin = false) {
+            switch (ty) {
+                case tqllm::GGML_IQ2_XXS:
+                    put16(raw_row + size_t(b) * 66u, zbits);
+                    put16(aux_row + size_t(b) * 4u, zbits);
+                    break;
+                case tqllm::GGML_IQ3_XXS:
+                    put16(raw_row + size_t(b) * 98u, zbits);
+                    put16(aux_row + size_t(b) * 4u, zbits);
+                    break;
+                case tqllm::GGML_IQ1_M:
+                    for (int s = 0; s < 4; ++s) {
+                        uint16_t v = 0;
+                        std::memcpy(&v, raw_row + size_t(b) * 56u + 48u + size_t(s) * 2u, 2);
+                        v = uint16_t((v & 0x0FFFu) | (((zbits >> (4 * s)) & 0xFu) << 12));
+                        put16(raw_row + size_t(b) * 56u + 48u + size_t(s) * 2u, v);
+                        put16(aux_row + size_t(b) * 24u + 16u + size_t(s) * 2u, v);
+                    }
+                    break;
+                case tqllm::GGML_Q2_K:
+                    put16(raw_row + size_t(b) * 84u + 80u, zbits);
+                    put16(aux_row + size_t(b) * 20u + 16u, zbits);
+                    if (!keep_dmin) {
+                        put16(raw_row + size_t(b) * 84u + 82u, zbits);
+                        put16(aux_row + size_t(b) * 20u + 18u, zbits);
+                    }
+                    break;
+                case tqllm::GGML_Q3_K:
+                    put16(raw_row + size_t(b) * 110u + 108u, zbits);
+                    put16(aux_row + size_t(b) * 20u + 16u, zbits);
+                    break;
+                case tqllm::GGML_IQ4_NL:
+                    put16(raw_row + size_t(b) * 18u, zbits);
+                    put16(aux_row + size_t(b) * 2u, zbits);
+                    break;
+                default:
+                    break;
+            }
+        };
+
+        const uint32_t ztypes[] = {
+            tqllm::GGML_IQ2_XXS, tqllm::GGML_IQ3_XXS, tqllm::GGML_IQ1_M,
+            tqllm::GGML_Q2_K, tqllm::GGML_Q3_K, tqllm::GGML_IQ4_NL,
+        };
+        constexpr int zrows = 48;
+        for (uint32_t ty : ztypes) {
+            const int cols = (ty == tqllm::GGML_IQ4_NL) ? 384 : 1024;
+            const int blk_elems = (ty == tqllm::GGML_IQ4_NL) ? 32 : 256;
+            const int nb = cols / blk_elems;
+            const int64_t ab = tqllm::cpu::iq_bank_aux_row_bytes(ty, cols);
+            std::vector<uint8_t> raw_base, W_base, aux_base;
+            make_raw_and_bank(ty, zrows, cols, rng, raw_base, W_base, aux_base);
+            const size_t raw_rb = raw_base.size() / size_t(zrows);
+
+            constexpr int kZM = 6;
+            std::vector<std::vector<float>> xs(kZM, std::vector<float>(size_t(cols)));
+            std::vector<tqllm::cpu::Xq> xqs(kZM);
+            const int act_blk = tqllm::cpu::iq_bank_q8_act_block(ty);
+            for (int t = 0; t < kZM; ++t) {
+                for (float & v : xs[size_t(t)]) v = nd(rng);
+                // Zero one full activation block on token 0 to exercise xd[b] == 0 skip.
+                if (t == 0) std::fill_n(xs[0].data() + blk_elems, blk_elems, 0.0f);
+                tqllm::cpu::quantize_x(xs[size_t(t)].data(), cols, xqs[size_t(t)], act_blk, false);
+            }
+
+            for (int dead_pct : {0, 50, 75, 100}) {
+                std::vector<uint8_t> raw = raw_base, W = W_base, aux = aux_base;
+                std::vector<uint8_t> is_dead_row(size_t(zrows), 0u);
+                for (int r = 0; r < zrows; ++r) {
+                    const bool dead = (dead_pct == 100) || (dead_pct > 0 && ((r * 17 + 3) % 100) < dead_pct);
+                    const uint16_t zbits = (r & 1) ? 0x8000u : 0x0000u;  // mix -0.0 and +0.0
+                    if (dead) {
+                        is_dead_row[size_t(r)] = 1u;
+                        for (int b = 0; b < nb; ++b)
+                            zero_block(ty, raw.data() + size_t(r) * raw_rb, aux.data() + size_t(r) * size_t(ab), b, zbits);
+                    } else if (dead_pct == 50 && (r % 4) == 0) {
+                        // Single-block partial zero row (remaining blocks stay live).
+                        zero_block(ty, raw.data() + size_t(r) * raw_rb, aux.data() + size_t(r) * size_t(ab),
+                                   r % nb, 0x8000u, /*keep_dmin=*/false);
+                    } else if (ty == tqllm::GGML_Q2_K && dead_pct == 50 && (r % 4) == 2) {
+                        // Q2_K block with d == -0.0 and dmin != 0 must NOT be skipped.
+                        zero_block(ty, raw.data() + size_t(r) * raw_rb, aux.data() + size_t(r) * size_t(ab),
+                                   0, 0x8000u, /*keep_dmin=*/true);
+                    }
+                }
+
+                // 1) Scalar FP32 path vs independent dequantize_host() reference.
+                std::vector<float> wrow(size_t(cols), 0.f);
+                std::vector<const float *> xp_f(kZM);
+                std::vector<std::vector<float>> ys(kZM, std::vector<float>(size_t(zrows), -77.f));
+                std::vector<float *> ysp(kZM);
+                for (int t = 0; t < kZM; ++t) { xp_f[size_t(t)] = xs[size_t(t)].data(); ysp[size_t(t)] = ys[size_t(t)].data(); }
+                tqllm::cpu::iq_bank_matmul_scalar(ty, W.data(), aux.data(), cols, xp_f.data(), kZM, 0, zrows, ysp.data());
+                for (int r = 0; r < zrows; ++r) {
+                    tqllm::dequantize_host(ty, raw.data() + size_t(r) * raw_rb, wrow.data(), cols);
+                    for (int t = 0; t < kZM; ++t) {
+                        double ref = 0.0;
+                        for (int c = 0; c < cols; ++c) ref += double(wrow[size_t(c)]) * double(xs[size_t(t)][size_t(c)]);
+                        const float got = ys[size_t(t)][size_t(r)];
+                        if (is_dead_row[size_t(r)]) {
+                            uint32_t bits = 1u;
+                            std::memcpy(&bits, &got, 4);
+                            check(bits == 0u, "dead row scalar output is exact +0.0f");
+                        } else {
+                            check(std::fabs(double(got) - ref) <= 1e-4 * std::max(1.0, std::fabs(ref)),
+                                  "zero-skip scalar matches dequantize_host oracle");
+                        }
+                    }
+                }
+
+                // 2) Q8_K AVX2 path: singleton m=1 vs batched m in {1,2,3,4,6} bit-identical + exact +0.0f on dead rows
+                //    + exact 0.0 diff vs unskipped equivalent (zeroing corresponding x columns instead of weight d).
+                if (tqllm::cpu::iq_bank_q8_supported(ty)) {
+                    std::vector<std::vector<float>> y_solo(kZM, std::vector<float>(size_t(zrows), -99.f));
+                    for (int t = 0; t < kZM; ++t) {
+                        const tqllm::cpu::Xq * sxp = &xqs[size_t(t)];
+                        float * syp = y_solo[size_t(t)].data();
+                        tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, &sxp, 1, 0, zrows, &syp);
+                    }
+                    for (int m : {1, 2, 3, 4, 6}) {
+                        std::vector<const tqllm::cpu::Xq *> xqp(static_cast<size_t>(m), nullptr);
+                        std::vector<std::vector<float>> yq(static_cast<size_t>(m), std::vector<float>(size_t(zrows), -99.f));
+                        std::vector<float *> yqp(static_cast<size_t>(m), nullptr);
+                        for (int t = 0; t < m; ++t) { xqp[size_t(t)] = &xqs[size_t(t)]; yqp[size_t(t)] = yq[size_t(t)].data(); }
+                        tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, xqp.data(), m, 0, zrows, yqp.data());
+                        for (int t = 0; t < m; ++t) {
+                            check(std::memcmp(yq[size_t(t)].data(), y_solo[size_t(t)].data(), size_t(zrows) * 4u) == 0,
+                                  "zero-skip q8 batched matches m=1 bit-identically");
+                            for (int r = 0; r < zrows; ++r) {
+                                if (is_dead_row[size_t(r)]) {
+                                    uint32_t bits = 1u;
+                                    std::memcpy(&bits, &yq[size_t(t)][size_t(r)], 4);
+                                    check(bits == 0u, "dead row q8 output is exact +0.0f");
+                                }
+                            }
+                        }
+                    }
+                    // On dead_pct == 50, verify partial-zero row 0 (block 0 zeroed) equals live W_base with x block 0 zeroed bit-for-bit.
+                    if (dead_pct == 50 && !is_dead_row[0]) {
+                        std::vector<float> xm = xs[1];
+                        std::fill_n(xm.data(), blk_elems, 0.0f);
+                        tqllm::cpu::Xq xqm;
+                        tqllm::cpu::quantize_x(xm.data(), cols, xqm, act_blk, false);
+                        const tqllm::cpu::Xq * px = &xqm;
+                        float y_ref0 = -1.f;
+                        float * py = &y_ref0;
+                        tqllm::cpu::iq_bank_matmul_q8(ty, W_base.data(), aux_base.data(), cols, &px, 1, 0, 1, &py);
+                        check(std::memcmp(&y_solo[1][0], &y_ref0, 4) == 0,
+                              "partial-zero block q8 output matches bit-identically (0.0 diff)");
+                    }
+                    // For IQ2_XXS, sweep nr in {1..8} ending right at zrows (r1 == zrows) across m in {1,2,3,4}
+                    // to stress 4-row / 2-row / 1-row tails and prefetch boundary guards.
+                    if (ty == tqllm::GGML_IQ2_XXS) {
+                        for (int nr = 1; nr <= 8; ++nr) {
+                            const int sr0 = zrows - nr, sr1 = zrows;
+                            for (int m : {1, 2, 3, 4}) {
+                                std::vector<const tqllm::cpu::Xq *> xqp(static_cast<size_t>(m), nullptr);
+                                std::vector<std::vector<float>> yq(static_cast<size_t>(m), std::vector<float>(size_t(nr), -55.f));
+                                std::vector<float *> yqp(static_cast<size_t>(m), nullptr);
+                                for (int t = 0; t < m; ++t) { xqp[size_t(t)] = &xqs[size_t(t)]; yqp[size_t(t)] = yq[size_t(t)].data(); }
+                                tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, xqp.data(), m, sr0, sr1, yqp.data());
+                                for (int t = 0; t < m; ++t) {
+                                    check(std::memcmp(yq[size_t(t)].data(), y_solo[size_t(t)].data() + sr0, size_t(nr) * 4u) == 0,
+                                          "IQ2_XXS tail/prefetch boundary matches full-range bit-identically");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Optional single-thread throughput sweep on DS41-shaped gate/up matrices (2304 x 5120); pass `--bench`.
     if (run_bench) {
         for (uint32_t ty : {tqllm::GGML_IQ1_S, tqllm::GGML_IQ2_XXS, tqllm::GGML_IQ2_XS, tqllm::GGML_IQ2_S,

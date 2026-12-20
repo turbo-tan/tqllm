@@ -36,6 +36,16 @@ float h2f(uint16_t h) {
     return out;
 }
 uint16_t rd16(const uint8_t * p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
+inline bool fp16_is_zero(const uint8_t * p) { return (rd16(p) & 0x7FFFu) == 0u; }
+inline bool fp16_pair_is_zero(const uint8_t * p0, const uint8_t * p1) {
+    return ((rd16(p0) | rd16(p1)) & 0x7FFFu) == 0u;
+}
+inline bool q8_row_all_zero_d(const uint8_t * arow, int blocks) {
+    for (int b = 0; b < blocks; ++b) {
+        if ((rd16(arow + int64_t(b) * 2) & 0x7FFFu) != 0u) return false;
+    }
+    return true;
+}
 
 void scale_min_k4(int j, const uint8_t * q, int & d, int & m) {
     if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
@@ -55,6 +65,7 @@ void q3k_scales(const uint8_t * p, int8_t * sc) {
 
 // one 256-value block of each format against x block b (q: 256 int8, s16: 16 sums), scalar
 float q2k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
+    if (fp16_pair_is_zero(b + 80, b + 82)) return 0.f;
     const uint8_t * qs = b + 16;
     int32_t isum = 0, msum = 0;
     for (int n = 0; n < 2; ++n)
@@ -69,6 +80,7 @@ float q2k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
     return h2f(rd16(b + 80)) * float(isum) - h2f(rd16(b + 82)) * float(msum);
 }
 float q3k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
+    if (fp16_is_zero(b + 108)) return 0.f;
     int8_t sc[16];
     q3k_scales(b + 96, sc);
     int32_t isum = 0;
@@ -87,6 +99,7 @@ float q3k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
     return h2f(rd16(b + 108)) * float(isum);
 }
 float q4k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
+    if (fp16_pair_is_zero(b, b + 2)) return 0.f;
     const uint8_t * sc = b + 4, * qs = b + 16;
     int32_t isum = 0, msum = 0;
     for (int jj = 0; jj < 4; ++jj) {
@@ -105,6 +118,7 @@ float q4k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
 }
 // Q5_K (176 bytes): d, dmin, 12 scale bytes, qh[32], qs[128]; code = nibble + 16 * bit (2 jj / 2 jj + 1 of qh[l])
 float q5k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
+    if (fp16_pair_is_zero(b, b + 2)) return 0.f;
     const uint8_t * sc = b + 4, * qh = b + 16, * qs = b + 48;
     int32_t isum = 0, msum = 0;
     for (int jj = 0; jj < 4; ++jj) {
@@ -123,6 +137,7 @@ float q5k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
 }
 // Q6_K (210 bytes): ql[128], qh[64], int8 scales[16], d; code = 6 bits - 32, one scale per 16 values
 float q6k_block(const uint8_t * b, const int8_t * q, const int16_t * s16) {
+    if (fp16_is_zero(b + 208)) return 0.f;
     const uint8_t * ql = b, * qh = b + 128;
     const int8_t * sc = reinterpret_cast<const int8_t *>(b + 192);
     int32_t isum = 0;
@@ -226,15 +241,20 @@ void q8_rows_scalar(const uint8_t * W, const uint8_t * aux, int cols, const Xq &
     const int blocks = cols / 32;
     const int64_t rb = int64_t(blocks) * (Split ? 32 : 34);
     for (int r = r0; r < r1; ++r) {
+        const uint8_t * arow = Split ? (aux + int64_t(r) * blocks * 2) : nullptr;
+        if constexpr (Split) {
+            if (q8_row_all_zero_d(arow, blocks)) { y[r - r0] = 0.f; continue; }
+        }
         float sum = 0.f;
         const uint8_t * row = W + int64_t(r) * rb;
-        const uint8_t * arow = Split ? (aux + int64_t(r) * blocks * 2) : nullptr;
         for (int b = 0; b < blocks; ++b) {
-            const uint8_t * qs = Split ? (row + int64_t(b) * 32) : (row + int64_t(b) * 34 + 2);
             const uint8_t * dp = Split ? (arow + int64_t(b) * 2) : (row + int64_t(b) * 34);
+            const float xd = x.d[size_t(b / (ActivationBlock / 32))];
+            if (fp16_is_zero(dp) || xd == 0.f) continue;
+            const uint8_t * qs = Split ? (row + int64_t(b) * 32) : (row + int64_t(b) * 34 + 2);
             int dot = 0;
             for (int i = 0; i < 32; ++i) dot += int(int8_t(qs[i])) * x.q[b * 32 + i];
-            sum += (h2f(rd16(dp)) * x.d[b / (ActivationBlock / 32)]) * float(dot);
+            sum += (h2f(rd16(dp)) * xd) * float(dot);
         }
         y[r - r0] = sum;
     }
@@ -248,6 +268,7 @@ int knib(const uint8_t * c16, int k) {  // K order: the nibble of element k (0..
     return (c16[8 * (k / 16) + (u / 2) * 4 + ei % 4] >> ((u % 2) * 4)) & 0xF;
 }
 float k4_block(const uint8_t * c, const uint8_t * h, const int8_t * q, const int16_t * s16) {
+    if (fp16_pair_is_zero(h, h + 2)) return 0.f;
     const uint8_t * sc = h + 4;
     int32_t isum = 0, msum = 0;
     for (int jj = 0; jj < 4; ++jj) {
@@ -265,6 +286,7 @@ float k4_block(const uint8_t * c, const uint8_t * h, const int8_t * q, const int
     return h2f(rd16(h)) * float(isum) - h2f(rd16(h + 2)) * float(msum);
 }
 float k5_block(const uint8_t * c, const uint8_t * h, const int8_t * q, const int16_t * s16) {
+    if (fp16_pair_is_zero(h, h + 2)) return 0.f;
     const uint8_t * sc = h + 4;
     int32_t isum = 0, msum = 0;
     for (int j = 0; j < 8; ++j) {
@@ -280,6 +302,7 @@ float k5_block(const uint8_t * c, const uint8_t * h, const int8_t * q, const int
     return h2f(rd16(h)) * float(isum) - h2f(rd16(h + 2)) * float(msum);
 }
 float k6_block(const uint8_t * c, const uint8_t * h, const int8_t * q, const int16_t * s16) {
+    if (fp16_is_zero(h + 16)) return 0.f;
     const int8_t * sc = reinterpret_cast<const int8_t *>(h);
     int32_t isum = 0;
     for (int j = 0; j < 8; ++j) {
@@ -307,6 +330,7 @@ __attribute__((target("avx2,fma,f16c"))) inline __m256i halves(int a, int b) {
 }
 __attribute__((target("avx2,fma,f16c"))) inline float f16(const uint8_t * p) { return _cvtsh_ss(rd16(p)); }
 __attribute__((target("avx2,fma,f16c"))) inline float q2k_block_avx2(const uint8_t * b, const int8_t * q, const int16_t * s16) {
+    if (fp16_pair_is_zero(b + 80, b + 82)) return 0.f;
     const __m256i m3 = _mm256_set1_epi8(3);
     __m256i acc = _mm256_setzero_si256();
     for (int n = 0; n < 2; ++n) {
@@ -325,6 +349,7 @@ __attribute__((target("avx2,fma,f16c"))) inline float q2k_block_avx2(const uint8
     return f16(b + 80) * float(hsum_epi32(acc)) - f16(b + 82) * float(msum);
 }
 __attribute__((target("avx2,fma,f16c"))) inline float q3k_block_avx2(const uint8_t * b, const int8_t * q, const int16_t * s16) {
+    if (fp16_is_zero(b + 108)) return 0.f;
     int8_t sc[16];
     q3k_scales(b + 96, sc);
     const __m256i m3 = _mm256_set1_epi8(3), m1 = _mm256_set1_epi8(1);
@@ -346,6 +371,7 @@ __attribute__((target("avx2,fma,f16c"))) inline float q3k_block_avx2(const uint8
     return f16(b + 108) * float(hsum_epi32(acc) - 4 * corr);
 }
 __attribute__((target("avx2,fma,f16c"))) inline float q4k_block_avx2(const uint8_t * b, const int8_t * q, const int16_t * s16) {
+    if (fp16_pair_is_zero(b, b + 2)) return 0.f;
     const uint8_t * sc = b + 4;
     const __m256i m4 = _mm256_set1_epi8(0xF);
     __m256i acc = _mm256_setzero_si256();
@@ -365,6 +391,7 @@ __attribute__((target("avx2,fma,f16c"))) inline float q4k_block_avx2(const uint8
     return f16(b) * float(hsum_epi32(acc)) - f16(b + 2) * float(msum);
 }
 __attribute__((target("avx2,fma,f16c"))) inline float q5k_block_avx2(const uint8_t * b, const int8_t * q, const int16_t * s16) {
+    if (fp16_pair_is_zero(b, b + 2)) return 0.f;
     const uint8_t * sc = b + 4;
     const __m256i m4 = _mm256_set1_epi8(0xF), m1 = _mm256_set1_epi8(1);
     const __m256i qh = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + 16));
@@ -388,6 +415,7 @@ __attribute__((target("avx2,fma,f16c"))) inline float q5k_block_avx2(const uint8
     return f16(b) * float(hsum_epi32(acc)) - f16(b + 2) * float(msum);
 }
 __attribute__((target("avx2,fma,f16c"))) inline float q6k_block_avx2(const uint8_t * b, const int8_t * q, const int16_t * s16) {
+    if (fp16_is_zero(b + 208)) return 0.f;
     const int8_t * sc = reinterpret_cast<const int8_t *>(b + 192);
     const __m256i m4 = _mm256_set1_epi8(0xF), m3 = _mm256_set1_epi8(3);
     __m256i acc = _mm256_setzero_si256();
@@ -434,6 +462,7 @@ __attribute__((target("avx2,fma,f16c"))) inline __m256i two16(const uint8_t * a,
 }
 __attribute__((target("avx2,fma,f16c"))) inline float k4_block_avx2(const uint8_t * c, const uint8_t * h, const int8_t * qk,
                                                                     const int16_t * s16) {
+    if (fp16_pair_is_zero(h, h + 2)) return 0.f;
     const uint8_t * sc = h + 4;
     const __m256i m4 = _mm256_set1_epi8(0xF);
     __m256i acc = _mm256_setzero_si256();
@@ -455,6 +484,7 @@ __attribute__((target("avx2,fma,f16c"))) inline float k4_block_avx2(const uint8_
 }
 __attribute__((target("avx2,fma,f16c"))) inline float k5_block_avx2(const uint8_t * c, const uint8_t * h, const int8_t * q,
                                                                     const int8_t * qk, const int16_t * s16) {
+    if (fp16_pair_is_zero(h, h + 2)) return 0.f;
     const uint8_t * sc = h + 4;
     const __m256i m4 = _mm256_set1_epi8(0xF);
     __m256i acc = _mm256_setzero_si256();
@@ -481,6 +511,7 @@ __attribute__((target("avx2,fma,f16c"))) inline float k5_block_avx2(const uint8_
 }
 __attribute__((target("avx2,fma,f16c"))) inline float k6_block_avx2(const uint8_t * c, const uint8_t * h, const int8_t * q,
                                                                     const int8_t * qk, const int16_t * s16) {
+    if (fp16_is_zero(h + 16)) return 0.f;
     const int8_t * sc = reinterpret_cast<const int8_t *>(h);
     const __m256i m4 = _mm256_set1_epi8(0xF);
     __m256i acc = _mm256_setzero_si256();
@@ -512,8 +543,11 @@ __attribute__((target("avx2,fma,f16c"))) void k4_rows_avx2(const uint8_t * W, co
     for (int r = r0; r < r1; ++r) {
         const uint8_t * row = W + int64_t(r) * nb * 128, * ar = A + int64_t(r) * nb * 16;
         float s = 0.f;
-        for (int k = 0; k < nb; ++k)
-            s += x.d[size_t(k)] * k4_block_avx2(row + int64_t(k) * 128, ar + int64_t(k) * 16, x.qk.data() + 256 * k, x.sum16.data() + 16 * k);
+        for (int k = 0; k < nb; ++k) {
+            const float xd = x.d[size_t(k)];
+            if (xd == 0.f) continue;
+            s += xd * k4_block_avx2(row + int64_t(k) * 128, ar + int64_t(k) * 16, x.qk.data() + 256 * k, x.sum16.data() + 16 * k);
+        }
         y[r - r0] = s;
     }
 }
@@ -523,9 +557,12 @@ __attribute__((target("avx2,fma,f16c"))) void k4_rows_avx2(const uint8_t * W, co
         for (int r = r0; r < r1; ++r) {                                                                                 \
             const uint8_t * row = W + int64_t(r) * nb * CB, * ar = A + int64_t(r) * nb * AB;                            \
             float s = 0.f;                                                                                              \
-            for (int k = 0; k < nb; ++k)                                                                                \
-                s += x.d[size_t(k)] * BLOCK(row + int64_t(k) * CB, ar + int64_t(k) * AB, x.q.data() + 256 * k,         \
-                                            x.qk.data() + 256 * k, x.sum16.data() + 16 * k);                            \
+            for (int k = 0; k < nb; ++k) {                                                                              \
+                const float xd = x.d[size_t(k)];                                                                        \
+                if (xd == 0.f) continue;                                                                                \
+                s += xd * BLOCK(row + int64_t(k) * CB, ar + int64_t(k) * AB, x.q.data() + 256 * k,                     \
+                                x.qk.data() + 256 * k, x.sum16.data() + 16 * k);                                        \
+            }                                                                                                           \
             y[r - r0] = s;                                                                                              \
         }                                                                                                               \
     }
@@ -538,7 +575,11 @@ TQ_KQ_ROWS_K(k6_rows_avx2, k6_block_avx2, 192, 20)
         for (int r = r0; r < r1; ++r) {                                                                                 \
             const uint8_t * row = W + int64_t(r) * nb * BB;                                                             \
             float s = 0.f;                                                                                              \
-            for (int k = 0; k < nb; ++k) s += x.d[size_t(k)] * BLOCK(row + int64_t(k) * BB, x.q.data() + 256 * k, x.sum16.data() + 16 * k); \
+            for (int k = 0; k < nb; ++k) {                                                                              \
+                const float xd = x.d[size_t(k)];                                                                        \
+                if (xd == 0.f) continue;                                                                                \
+                s += xd * BLOCK(row + int64_t(k) * BB, x.q.data() + 256 * k, x.sum16.data() + 16 * k);                  \
+            }                                                                                                           \
             y[r - r0] = s;                                                                                              \
         }                                                                                                               \
     }
@@ -558,7 +599,9 @@ __attribute__((target("avx2,fma,f16c"))) void q45k_rows_mm_avx2(bool q5, const u
         const uint8_t * row = W + int64_t(r) * nb * bb;
         std::fill(s.begin(), s.end(), 0.f);
         for (int k = 0; k < nb; ++k) {
-            const uint8_t * b = row + int64_t(k) * bb, * sc = b + 4;
+            const uint8_t * b = row + int64_t(k) * bb;
+            if (fp16_pair_is_zero(b, b + 2)) continue;
+            const uint8_t * sc = b + 4;
             __m256i c[8], sv[8];
             int mn[8];
             const __m256i qh = q5 ? _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + 16)) : _mm256_setzero_si256();
@@ -633,6 +676,7 @@ __attribute__((target("avx2,fma,f16c"))) void q6k_rows_mm_avx2(const uint8_t * W
         std::fill(s.begin(), s.end(), 0.f);
         for (int k = 0; k < nb; ++k) {
             const uint8_t * b = row + int64_t(k) * 210;
+            if (fp16_is_zero(b + 208)) continue;
             const int8_t * sc = reinterpret_cast<const int8_t *>(b + 192);
             __m256i c[8], sv[8];
             for (int n = 0; n < 2; ++n) {
@@ -897,16 +941,26 @@ __attribute__((target("avx2,fma,f16c"))) void q8_rows_avx2(const uint8_t * W, co
     const int64_t rb = int64_t(blocks) * (Split ? 32 : 34);
     const __m256i ones = _mm256_set1_epi16(1);
     for (int r = r0; r < r1; ++r) {
+        const uint8_t * arow = Split ? (aux + int64_t(r) * blocks * 2) : nullptr;
+        if constexpr (Split) {
+            if (q8_row_all_zero_d(arow, blocks)) {
+                for (int j = 0; j < N; ++j) y[j][r - r0] = 0.f;
+                continue;
+            }
+        }
         float sum[N]{};
         const uint8_t * row = W + int64_t(r) * rb;
-        const uint8_t * arow = Split ? (aux + int64_t(r) * blocks * 2) : nullptr;
         for (int b = 0; b < blocks; ++b) {
-            const uint8_t * qs = Split ? (row + int64_t(b) * 32) : (row + int64_t(b) * 34 + 2);
             const uint8_t * dp = Split ? (arow + int64_t(b) * 2) : (row + int64_t(b) * 34);
+            if (fp16_is_zero(dp)) continue;
+            const size_t xdi = size_t(b / (ActivationBlock / 32));
+            bool any_x = false;
+            for (int j = 0; j < N; ++j) any_x |= (x[j]->d[xdi] != 0.f);
+            if (!any_x) continue;
+            const uint8_t * qs = Split ? (row + int64_t(b) * 32) : (row + int64_t(b) * 34 + 2);
             const auto w = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(qs));
             const auto abs_w = _mm256_sign_epi8(w, w);
             const float d = _cvtsh_ss(rd16(dp));
-            const size_t xdi = size_t(b / (ActivationBlock / 32));
             for (int j = 0; j < N; ++j) {
                 const auto q = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(x[j]->q.data() + b * 32));
                 const auto products = _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(q, w));
@@ -985,7 +1039,11 @@ void matvec(BlockFn f, int bb, const uint8_t * W, int cols, const Xq & x, int r0
     for (int r = r0; r < r1; ++r) {
         const uint8_t * row = W + int64_t(r) * nb * bb;
         float s = 0.f;
-        for (int k = 0; k < nb; ++k) s += x.d[size_t(k)] * f(row + int64_t(k) * bb, x.q.data() + 256 * k, x.sum16.data() + 16 * k);
+        for (int k = 0; k < nb; ++k) {
+            const float xd = x.d[size_t(k)];
+            if (xd == 0.f) continue;
+            s += xd * f(row + int64_t(k) * bb, x.q.data() + 256 * k, x.sum16.data() + 16 * k);
+        }
         y[r - r0] = s;
     }
 }
@@ -1169,8 +1227,11 @@ void kq_matvec_scalar(uint32_t type, const uint8_t * W, const uint8_t * aux, int
         for (int r = r0; r < r1; ++r) {
             const uint8_t * row = W + int64_t(r) * nb * cb, * ar = aux + int64_t(r) * nb * ab;
             float s = 0.f;
-            for (int k = 0; k < nb; ++k)
-                s += x.d[size_t(k)] * f(row + int64_t(k) * cb, ar + int64_t(k) * ab, x.q.data() + 256 * k, x.sum16.data() + 16 * k);
+            for (int k = 0; k < nb; ++k) {
+                const float xd = x.d[size_t(k)];
+                if (xd == 0.f) continue;
+                s += xd * f(row + int64_t(k) * cb, ar + int64_t(k) * ab, x.q.data() + 256 * k, x.sum16.data() + 16 * k);
+            }
             y[r - r0] = s;
         }
         return;

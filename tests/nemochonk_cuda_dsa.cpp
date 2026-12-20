@@ -1,7 +1,8 @@
-// Tensor-Core DSA kernel unit tests for NemoChonk (split from tests/nemochonk_cuda.cpp):
+// Tensor-Core DSA & quantized slab/MMQ kernel unit tests for NemoChonk (split from tests/nemochonk_cuda.cpp):
 //   - BF16 Tensor-Core Lightning Indexer (idx_h in {4, 8}, prefill n > 8)
 //   - Exact FP32-query verify == single-token decode parity at 32K+ context (n in {2, 4, 8} vs n == 1)
 //   - BF16 Tensor-Core Sparse & Dense NoPE MQA (n_head in {16, 32}, head_dim=256, masked -1 slots, NaN safety)
+//   - WeightFormat::dequant_rows_h() bit-exactness/validation + IQ2_XXS MMQ GEMM + attach_mmq_scratch()
 #include "nemochonk_cuda_test_util.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_super_work.hpp"
@@ -327,6 +328,7 @@ void test_dequant_rows_h_and_iq2xxs_mmq() {
         CHECK(cudaMalloc(&p, bytes) == cudaSuccess);
         dev_ptrs.push_back(p);
         CHECK(cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
         return p;
     };
 
@@ -391,6 +393,14 @@ void test_dequant_rows_h_and_iq2xxs_mmq() {
         }
         Mat m = weight_format(GGML_Q6_K)->load(raw, R, C, upload, st);
         check_dq_rows(m, 1);
+        // Malformed narrow width (cols=128 on 256-col K6) with null aux must be rejected cleanly.
+        {
+            Mat bad_w = m;
+            bad_w.cols = 128;
+            bad_w.aux = nullptr;
+            DevBuf<__half> tmp(size_t(16) * 128u);
+            CHECK(!m.fmt->dequant_rows_h(bad_w, tmp.p, 0, 16, st));
+        }
         CHECK(tile_dense(m, st));
         check_dq_rows(m, 16);
     }
@@ -479,6 +489,7 @@ void test_dequant_rows_h_and_iq2xxs_mmq() {
     DevBuf<__nv_bfloat16> d_up_ref(size_t(A_TOT) * size_t(F)), d_up_mmq(size_t(A_TOT) * size_t(F));
     DevBuf<__nv_bfloat16> d_dn_ref(size_t(A_TOT) * size_t(L)), d_dn_mmq(size_t(A_TOT) * size_t(L));
     d_counts.upload(h_counts); d_groups.upload(h_groups); d_x.upload(h_x);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);  // order default-stream pageable uploads before non-blocking `st`
 
     CHECK(mu.fmt->expert_gemm_with_host_counts(mu, d_x.p, d_up_ref.p, F, d_counts.p, h_counts.data(),
                                                d_groups.p, kCap, E, 1, true, st));

@@ -1757,15 +1757,16 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     if (do_prof) stage_prof_->s2_act_ms += sms(t_s2, t_ns3_0);
 
     // Stage 3: down projection -> BF16 rows written directly to `out_bf16[out_row * H]`.
+    const int eff_th = (active_threads_cap_ > 0) ? std::min(threads_, active_threads_cap_) : threads_;
     int dn_row_blk = kKqRows3;
-    if (rd.kind != ProjKind::X3 && threads_ > 1) {
+    if (rd.kind != ProjKind::X3 && eff_th > 1) {
         const int base_blks = (H_ + kKqRows3 - 1) / kKqRows3;
-        if (ne == 1 && rd.kind == ProjKind::IqBank && threads_ >= 16) {
-            dn_row_blk = std::clamp(((H_ + threads_ - 1) / threads_ + 3) & ~3, 32, kKqRows3);
-        } else if (ne * base_blks < threads_ * 2) {
-            const int target = (H_ * ne + threads_ * 2 - 1) / (threads_ * 2);
+        if (ne == 1 && rd.kind == ProjKind::IqBank && eff_th >= 16) {
+            dn_row_blk = std::clamp(((H_ + eff_th - 1) / eff_th + 3) & ~3, 32, kKqRows3);
+        } else if (ne * base_blks < eff_th * 2) {
+            const int target = (H_ * ne + eff_th * 2 - 1) / (eff_th * 2);
             dn_row_blk = std::clamp((target + 15) & ~15, 32, kKqRows3);
-        } else if ((ne * base_blks) % threads_ != 0 && (H_ % 64) == 0 && (ne * (H_ / 64)) % threads_ == 0) {
+        } else if ((ne * base_blks) % eff_th != 0 && (H_ % 64) == 0 && (ne * (H_ / 64)) % eff_th == 0) {
             dn_row_blk = 64;
         }
     }

@@ -15,7 +15,9 @@
 #include "nemochonk_config.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
+#include "host_expert_tier_plan.hpp"
 #include "host_tier_cpu_exec.hpp"
+#include "int8_gemm.cuh"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "hf_folder.hpp"
@@ -616,7 +618,9 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
 
         const size_t fr = device_free_bytes();
         const bool use_mtp = nemochonk_use_mtp(cfg, o);
-        const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp);
+        const bool use_i8_pf = nemochonk_use_prefill_int8(
+            o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
+        const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf);
         const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
         const bool is_last = (comm->rank() == comm->world() - 1);
@@ -638,7 +642,12 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const size_t shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
 
         const size_t est_vram_exp = total_budget > plan.non_expert_bytes ? size_t(total_budget - plan.non_expert_bytes) : 0u;
-        const size_t est_host_tier = size_t(double(shared_host_avail) * 0.60);
+        const uint64_t est_model_total =
+            plan.non_expert_bytes + plan.routed_expert_bytes + plan.head_bytes + plan.tok_embd_bytes;
+        const bool high_cap =
+            nemochonk_host_tier_high_cap(plan.routed_expert_bytes, est_model_total, uint64_t(host_ram_bytes()));
+        const double ht_cap_frac = high_cap ? (host_tier_os_direct_io_supported() ? 0.88 : 0.75) : 0.60;
+        const size_t est_host_tier = size_t(double(shared_host_avail) * ht_cap_frac);
         const bool expect_nvme_spill =
             plan.routed_expert_bytes > 0 && est_vram_exp < size_t(plan.routed_expert_bytes) &&
             (est_host_tier > 0

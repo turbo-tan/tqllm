@@ -282,8 +282,11 @@ struct WeightFormat {
 };
 
 // Base for WeightFormat implementations with contiguous row-major storage (p + r0 * row_bytes, aux + r0 * aux_row_bytes):
-// inherits 1-row-aligned dequant_rows_h() with overflow-safe range and aux-pointer validation.
+// inherits 1-row-aligned dequant_rows_h() with overflow-safe range, column-alignment, and aux-pointer validation.
 struct ContiguousRowsWeightFormat : WeightFormat {
+    static bool dequant_rows_strided(const WeightFormat & wf, const WeightFormat & stride_src,
+                                     const Mat & m, __half * out, int row0, int nrows,
+                                     int row_align, int min_col_align, cudaStream_t s);
     int dequant_rows_h_align() const override { return 1; }
     bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override;
 };

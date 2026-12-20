@@ -1194,18 +1194,7 @@ struct DenseTiled final : WeightFormat {
     }
     int dequant_rows_h_align() const override { return 16; }
     bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
-        if (!m.p || !out || m.rows <= 0 || m.cols <= 0 || row0 < 0 || nrows <= 0 ||
-            row0 >= m.rows || nrows > m.rows - row0 || (row0 % 16) != 0 || (nrows % 16) != 0)
-            return false;
-        const size_t rb = base->row_bytes(m.cols);
-        const size_t ab = base->aux_row_bytes(m.cols);
-        if (!rb || (ab && !m.aux) || (m.aux && !ab)) return false;
-        Mat sub = m;
-        sub.p = static_cast<const uint8_t *>(m.p) + size_t(row0) * rb;
-        sub.aux = m.aux ? (static_cast<const uint8_t *>(m.aux) + size_t(row0) * ab) : nullptr;
-        sub.rows = nrows;
-        dequant_h(sub, out, s);
-        return true;
+        return ContiguousRowsWeightFormat::dequant_rows_strided(*this, *base, m, out, row0, nrows, 16, 128, s);
     }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override { return gemm_ld(m, x, y, n, m.rows, s); }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {

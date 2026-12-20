@@ -432,6 +432,23 @@ int main() {
         const auto p_mxfp4 = nemochonk_plan_vram(g_mxfp4, cfg, 2048, false);
         check(p_mxfp4.scratch_per_rank_bytes - p_q8.scratch_per_rank_bytes == 512u * 1024u * 2u,
               "plan_vram: max_dq_b added for non-native MXFP4 dense mat, omitted for native Q8_0/Q6_K");
+
+        // use_prefill_int8=true budgets permanent Int8Gemm (w8 + x8 + 32 MiB ws + slab for Q6_K),
+        // while replacing EXL3's 2x FP16 dequant_half with 1x w8 + 32 MiB ws + x8.
+        const auto p_q6k_i8 = nemochonk_plan_vram(g_q6k, cfg, 2048, false, /*use_prefill_int8=*/true);
+        const uint64_t expected_i8_delta =
+            512u * 1024u + C * std::max<uint64_t>(2u * 512u, 1024u) + (uint64_t(32) << 20) + (512u * 1024u) * 2u;
+        check(p_q6k_i8.scratch_per_rank_bytes - p_q6k.scratch_per_rank_bytes == expected_i8_delta,
+              "plan_vram: use_prefill_int8=true accounts for Int8Gemm + slab on Q6_K dense");
+
+        GgufFile g_x3;
+        g_x3.tensors[nemochonk_tensor_name(cfg, 0, NemoChonkRole::FfnUp)] =
+            make_tensor(GGML_X3, 512, 1024, 512u * 1024u / 2u);
+        const auto p_x3_fp16 = nemochonk_plan_vram(g_x3, cfg, 2048, false, false);
+        const auto p_x3_i8 = nemochonk_plan_vram(g_x3, cfg, 2048, false, true);
+        const uint64_t x3_i8_scr = 512u * 1024u + C * std::max<uint64_t>(2u * 512u, 1024u) + (uint64_t(32) << 20);
+        check(p_x3_i8.scratch_per_rank_bytes + 512u * 1024u * 2u == p_x3_fp16.scratch_per_rank_bytes + x3_i8_scr,
+              "plan_vram: use_prefill_int8=true swaps EXL3 dequant_half for direct Int8Gemm (no slab)");
     }
 
     // Dense EXL3 INT8 prefill policy (--prefill-int8 on|off).
@@ -449,23 +466,35 @@ int main() {
     check(nemochonk_nvme_spill_tier(true, 60 * kGiB, 100 * kGiB) == 3, "spill_tier: 60% cov -> deep tier 3");
     check(nemochonk_nvme_spill_tier(true, 0, 0) == 3, "spill_tier: unknown total -> safe deep tier 3");
     for (int d = 0; d <= 4; ++d) {
-        check(nemochonk_mtp_draft_tau_tier(d, 2) < nemochonk_mtp_draft_tau_tier(d, 3),
-              "mtp_tau: light partial-RAM softer than deep NVMe spill at every depth");
+        check(nemochonk_mtp_draft_tau_tier(d, 1) <= nemochonk_mtp_draft_tau_tier(d, 2) &&
+              nemochonk_mtp_draft_tau_tier(d, 2) < nemochonk_mtp_draft_tau_tier(d, 3),
+              "mtp_tau: monotonic nondecreasing across tiers 1 <= 2 < 3 at every depth");
     }
     check(nemochonk_mtp_draft_tau_tier(0, 1) < nemochonk_mtp_draft_tau_tier(0, 2),
           "mtp_tau: full-RAM CPU-lane d=0 softer than light NVMe spill");
+    check(nemochonk_mtp_draft_tau_tier(2, -5) == nemochonk_mtp_draft_tau_tier(2, 0) &&
+          nemochonk_mtp_draft_tau_tier(2, 99) == nemochonk_mtp_draft_tau_tier(2, 3),
+          "mtp_tau: clamps out-of-range tier indices");
     check(nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 1),
           "mtp_continue: cum=0.45 captures sunk d=0 in full-RAM CPU-lane tier 1");
     check(!nemochonk_mtp_should_continue_tier(0, 0.35f, 0.35f, true, 1),
           "mtp_continue: cum=0.35 (<0.40) stops d=0 in tier 1");
-    check(nemochonk_mtp_keep_after_rollout_tier(1, 0.50f, 0.70f, true, 1) &&
-          !nemochonk_mtp_keep_after_rollout_tier(1, 0.35f, 0.50f, true, 1),
+    check(nemochonk_mtp_keep_after_rollout_tier(1, 0.50f, true, 1) &&
+          !nemochonk_mtp_keep_after_rollout_tier(1, 0.35f, true, 1),
           "mtp_keep: tier 1 keeps sunk rollout above d=0 trunk break-even");
-    check(!nemochonk_mtp_keep_after_rollout_tier(1, 0.50f, 0.70f, true, 2) &&
-          nemochonk_mtp_keep_after_rollout_tier(1, 0.61f, 0.70f, true, 2),
+    check(!nemochonk_mtp_keep_after_rollout_tier(1, 0.50f, true, 2) &&
+          nemochonk_mtp_keep_after_rollout_tier(1, 0.61f, true, 2),
           "mtp_keep: tier 2 enforces depth tau after rollout");
-    check(nemochonk_mtp_keep_after_rollout_tier(2, 0.10f, 0.10f, true, 0),
-          "mtp_keep: tier 0 always keeps after rollout");
+    check(!nemochonk_mtp_keep_after_rollout_tier(1, 0.61f, true, 3) &&
+          nemochonk_mtp_keep_after_rollout_tier(1, 0.67f, true, 3),
+          "mtp_keep: tier 3 enforces deep-NVMe depth tau after rollout");
+    check(nemochonk_mtp_keep_after_rollout_tier(2, 0.10f, true, 0) &&
+          nemochonk_mtp_keep_after_rollout_tier(2, 0.10f, false, 1) &&
+          nemochonk_mtp_keep_after_rollout_tier(2, 0.10f, false, 3),
+          "mtp_keep: tier 0 and non-adaptive always keep after rollout");
+    check(nemochonk_nvme_spill_tier(true, 80 * kGiB, 100 * kGiB, 10 * kGiB, true) == 2 &&
+          nemochonk_nvme_spill_tier(true, 50 * kGiB, 100 * kGiB, 10 * kGiB, true) == 3,
+          "spill_tier: scan_bypass tiers 2/3 supersede full-RAM tier 1");
     check(nemochonk_mtp_should_continue_tier(1, 0.61f, 0.70f, true, 2),
           "mtp_continue: cum=0.61 continues in light tier 2");
     check(!nemochonk_mtp_should_continue_tier(1, 0.61f, 0.70f, true, 3),
@@ -518,8 +547,10 @@ int main() {
     check(nemochonk_dense_i8_path(64, 128, 0, false) == NemoChonkDenseI8Path::None &&
           nemochonk_dense_i8_path(6, 128, 1, false) == NemoChonkDenseI8Path::None &&
           nemochonk_dense_i8_path(64, 6, 1, false) == NemoChonkDenseI8Path::None &&
-          nemochonk_dense_i8_path(0, 128, 1, false) == NemoChonkDenseI8Path::None,
-          "dense_i8_path: rejects unsupported/unaligned/zero shapes");
+          nemochonk_dense_i8_path(0, 128, 1, false) == NemoChonkDenseI8Path::None &&
+          nemochonk_dense_i8_path(64, 133148, 1, false) == NemoChonkDenseI8Path::None &&
+          nemochonk_dense_i8_path(64, 133144, 1, false) == NemoChonkDenseI8Path::Slab,
+          "dense_i8_path: rejects unsupported/unaligned/zero/int32-overflow shapes");
     check(nemochonk_mul_div_u64(100u, 3u, 5u) == 60u &&
           nemochonk_mul_div_u64(std::numeric_limits<uint64_t>::max(), 3u, 5u) > (uint64_t(1) << 62),
           "mul_div_u64: exact and overflow-safe");

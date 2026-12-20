@@ -46,7 +46,9 @@ inline uint64_t nemochonk_tensor_bytes_safe(const GgufFile & g, const std::strin
 // - Q6_K repacks 210 B/256 into 192 B codes + 20 B padded aux = 212 B/256 (K6 / K6T).
 inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string & name,
                                            uint64_t * max_dequant_half_bytes = nullptr,
-                                           bool * any_bf16 = nullptr) {
+                                           bool * any_bf16 = nullptr,
+                                           uint64_t * max_i8_w_bytes = nullptr,
+                                           bool * need_i8_slab = nullptr) {
     const auto it = g.tensors.find(name);
     if (it == g.tensors.end()) return 0u;
     const auto & t = it->second;
@@ -59,19 +61,29 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
         b = (t.bytes / 210u) * 212u + (t.bytes % 210u);
     }
     if (any_bf16 && t.type == GGML_BF16 && t.ne.size() >= 2) *any_bf16 = true;
-    // Permanent dequant_half is omitted when dense projections have native fused GEMM (Q8_0/IQ4_NL/Q6_K/float).
-    const bool needs_perm_dq = (t.type != GGML_F32 && t.type != GGML_BF16 && t.type != GGML_F16 &&
-                                t.type != GGML_Q8_0 && t.type != GGML_IQ4_NL && t.type != GGML_Q6_K);
-    if (max_dequant_half_bytes && needs_perm_dq && t.ne.size() >= 2 && t.ne[0] > 0) {
+    const bool is_float = (t.type == GGML_F32 || t.type == GGML_BF16 || t.type == GGML_F16);
+    if (!is_float && t.ne.size() >= 2 && t.ne[0] > 0) {
         uint64_t elems = 1;
         for (uint64_t d : t.ne) elems *= d;
-        *max_dequant_half_bytes = std::max(*max_dequant_half_bytes, elems * 2u);
+        const bool direct_i8 = (t.type == GGML_X3 || t.type == GGML_IQ4_XS);
+        if (max_i8_w_bytes) {
+            *max_i8_w_bytes = std::max(*max_i8_w_bytes, elems);
+            if (need_i8_slab && !direct_i8) *need_i8_slab = true;
+        }
+        // Permanent dequant_half is omitted when dense projections have native fused GEMM (Q8_0/IQ4_NL/Q6_K)
+        // or run via INT8 prefill (EXL3 aliases w8_ for FP16 slabs when INT8 is enabled).
+        const bool needs_perm_dq =
+            (t.type != GGML_Q8_0 && t.type != GGML_IQ4_NL && t.type != GGML_Q6_K) &&
+            !(max_i8_w_bytes && t.type == GGML_X3);
+        if (max_dequant_half_bytes && needs_perm_dq) {
+            *max_dequant_half_bytes = std::max(*max_dequant_half_bytes, elems * 2u);
+        }
     }
     return b;
 }
 
 inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
-                                             bool with_mtp = false) {
+                                             bool with_mtp = false, bool use_prefill_int8 = false) {
     NemoChonkVramPlan plan;
     plan.layer_non_expert_bytes.assign(size_t(cfg.n_layer), 0);
     plan.layer_expert_bytes.assign(size_t(cfg.n_layer), 0);
@@ -80,6 +92,10 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
     plan.head_bytes = nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output),
                                                  nullptr, &any_bf16_dense);
     uint64_t max_dq_b = 0;
+    uint64_t max_i8_w_b = 0;
+    bool need_i8_slab = false;
+    uint64_t * i8_w_ptr = use_prefill_int8 ? &max_i8_w_b : nullptr;
+    bool * i8_slab_ptr = use_prefill_int8 ? &need_i8_slab : nullptr;
 
     const uint64_t kv_per_attn = uint64_t(context) *
                                  (uint64_t(cfg.n_kv_head) * uint64_t(cfg.head_dim) * 4u +  // K (BF16) + V (BF16)
@@ -91,7 +107,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         const auto & lc = cfg.layers[size_t(i)];
         uint64_t dense = 0;
         auto add_r = [&](NemoChonkRole r) {
-            dense += nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, i, r), &max_dq_b, &any_bf16_dense);
+            dense += nemochonk_dense_vram_bytes(g, nemochonk_tensor_name(cfg, i, r),
+                                                &max_dq_b, &any_bf16_dense, i8_w_ptr, i8_slab_ptr);
         };
         add_r(NemoChonkRole::AttnNorm);
         add_r(NemoChonkRole::AttnQ);
@@ -140,7 +157,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         const size_t last = size_t(cfg.n_layer - 1);
         uint64_t mtp_dense = kv_per_attn;
         auto add_m = [&](NemoChonkRole r) {
-            mtp_dense += nemochonk_dense_vram_bytes(g, nemochonk_mtp_tensor_name(cfg, r), &max_dq_b, &any_bf16_dense);
+            mtp_dense += nemochonk_dense_vram_bytes(g, nemochonk_mtp_tensor_name(cfg, r),
+                                                    &max_dq_b, &any_bf16_dense, i8_w_ptr, i8_slab_ptr);
         };
         add_m(NemoChonkRole::MtpEnorm);
         add_m(NemoChonkRole::MtpHnorm);
@@ -195,10 +213,18 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
     const uint64_t idx_scr = std::min<uint64_t>(C, 32u) * uint64_t(context) * 4u;
     const uint64_t layer_union = std::max({C * F_max * 4u, C * gdp_fused_w * 4u,
                                            C * K * uint64_t(std::max(1, cfg.ff_exp_default)) * 2u});
-    const uint64_t in_conv_b = C * std::max(2u * H, F_max) * (any_bf16_dense ? 4u : 2u);
+    const uint64_t max_in_cols = std::max(2u * H, F_max);
+    const uint64_t in_conv_b = C * max_in_cols * (any_bf16_dense ? 4u : 2u);
     const uint64_t core_scr = C * (8u * H + 2u * L + uint64_t(cfg.n_expert) + K) * 4u +
                               C * K * L * 2u + in_conv_b;
-    plan.scratch_per_rank_bytes = core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b;
+    uint64_t i8_scr = 0;
+    if (use_prefill_int8 && max_i8_w_b > 0) {
+        const uint64_t slab_b = need_i8_slab
+                                    ? std::min(max_i8_w_b, std::max<uint64_t>(uint64_t(4) << 20, 128u * max_in_cols)) * 2u
+                                    : 0u;
+        i8_scr = max_i8_w_b + C * max_in_cols + (uint64_t(32) << 20) + slab_b;
+    }
+    plan.scratch_per_rank_bytes = core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b + i8_scr;
     return plan;
 }
 
@@ -230,8 +256,7 @@ inline constexpr uint64_t nemochonk_mul_div_u64(uint64_t x, uint64_t num, uint64
 inline constexpr bool nemochonk_host_tier_high_cap(uint64_t model_experts_bytes, uint64_t model_total_bytes,
                                                    uint64_t host_total_ram) noexcept {
     if (host_total_ram == 0) return false;
-    const uint64_t peak = model_experts_bytes > model_total_bytes ? model_experts_bytes : model_total_bytes;
-    return peak > host_total_ram || model_experts_bytes > nemochonk_mul_div_u64(host_total_ram, 3u, 5u);
+    return model_total_bytes > host_total_ram || model_experts_bytes > nemochonk_mul_div_u64(host_total_ram, 3u, 5u);
 }
 
 // Whether VRAM covers < 60% of a rank's routed experts (heavy HostTier RAM offload):
@@ -268,7 +293,7 @@ inline constexpr float nemochonk_mtp_draft_tau_tier(int d, int spill_tier) noexc
     //   3 = deep NVMe spill (<75% cov, cum prob)
     constexpr float kTau[4][5] = {
         {0.00f, 0.35f, 0.50f, 0.65f, 0.65f},
-        {0.40f, 0.58f, 0.64f, 0.70f, 0.74f},
+        {0.40f, 0.58f, 0.64f, 0.68f, 0.70f},
         {0.55f, 0.60f, 0.64f, 0.68f, 0.71f},
         {0.62f, 0.66f, 0.68f, 0.70f, 0.72f},
     };
@@ -292,11 +317,10 @@ inline constexpr bool nemochonk_mtp_should_continue_tier(int d, float cum_prob, 
 //   - Tier 0 / non-adaptive: always keep.
 //   - Tier 1 (full-RAM CPU-lane): MTP rollout cost is sunk, so keep if cum_prob beats trunk-only d=0 break-even.
 //   - Tier 2/3 (NVMe spill): keep only if cum_prob meets the depth tau (avoids expensive NVMe trunk misses).
-inline constexpr bool nemochonk_mtp_keep_after_rollout_tier(int d, float cum_prob, float step_prob,
+inline constexpr bool nemochonk_mtp_keep_after_rollout_tier(int d, float cum_prob,
                                                             bool adaptive_tau, int spill_tier) noexcept {
     if (!adaptive_tau || spill_tier <= 0) return true;
-    if (spill_tier == 1) return cum_prob >= nemochonk_mtp_draft_tau_tier(0, 1);
-    return nemochonk_mtp_should_continue_tier(d, cum_prob, step_prob, true, spill_tier);
+    return cum_prob >= nemochonk_mtp_draft_tau_tier(spill_tier == 1 ? 0 : d, spill_tier);
 }
 
 inline constexpr bool nemochonk_mtp_should_continue(int d, float cum_prob, float step_prob,
@@ -591,7 +615,9 @@ enum class NemoChonkDenseI8Path { None, Direct, Slab };
 //   Slab   -> format implements aligned dequant_rows_h() for L2-warm slab -> int8_quant_rows (e.g. IQ4L, K6T, Q8ET)
 inline constexpr NemoChonkDenseI8Path nemochonk_dense_i8_path(
     int rows, int cols, int dq_align, bool has_direct_i8) noexcept {
-    if (rows <= 0 || cols <= 0 || (rows % 4) != 0 || (cols % 4) != 0) return NemoChonkDenseI8Path::None;
+    constexpr int kMaxI8Cols = std::numeric_limits<int32_t>::max() / (127 * 127);
+    if (rows <= 0 || cols <= 0 || cols > kMaxI8Cols || (rows % 4) != 0 || (cols % 4) != 0)
+        return NemoChonkDenseI8Path::None;
     if (has_direct_i8) {
         const bool ok = dq_align > 0 ? ((rows % dq_align) == 0) : ((rows % 128) == 0 && (cols % 128) == 0);
         return ok ? NemoChonkDenseI8Path::Direct : NemoChonkDenseI8Path::None;
