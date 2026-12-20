@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -832,6 +833,18 @@ void test_x3_clamped_relu_sqr() {
         desc.relu_clamp = 16.0f;
         check(HostTierCpuExec::supports_layer(desc, H, F), "supports 2-mat ClampedReluSqr GGML_X3");
 
+        auto rel_err_bf16 = [](const std::vector<uint16_t> & ref_v, const std::vector<uint16_t> & got_v) {
+            double e2 = 0.0, r2 = 0.0;
+            for (size_t i = 0; i < ref_v.size(); ++i) {
+                const double a = bf2f(ref_v[i]), b = bf2f(got_v[i]);
+                check(std::isfinite(a) && std::isfinite(b), "X3 BF16 output finite");
+                e2 += (a - b) * (a - b);
+                r2 += a * a;
+            }
+            check(r2 > 0.0, "X3 BF16 reference non-zero");
+            return std::sqrt(e2 / r2);
+        };
+
         for (int nt : {1, 4, 10}) {
             std::vector<HostTierCpuAssignment> asgs;
             int row = 0;
@@ -848,13 +861,7 @@ void test_x3_clamped_relu_sqr() {
             if (kh < 4 || kh > 6) {
                 check(o1 == o4, "2-mat X3 ClampedReluSqr 1t == 4t bit-identical");
             } else {
-                double e2 = 0.0, r2 = 0.0;
-                for (size_t i = 0; i < o1.size(); ++i) {
-                    const double a = bf2f(o1[i]), b = bf2f(o4[i]);
-                    e2 += (a - b) * (a - b);
-                    r2 += a * a;
-                }
-                check(std::sqrt(e2 / std::max(1e-12, r2)) < 1e-3,
+                check(rel_err_bf16(o1, o4) < 1e-3,
                       "2-mat X3 ClampedReluSqr 4t matches 1t within FP32 K-slice tolerance");
             }
 
@@ -909,61 +916,119 @@ void test_x3_clamped_relu_sqr() {
             exec4.run(desc, x.data(), N_TOK, big_asgs.data(), brow, bo4.data());
             check(bo1 == bo4, "2-mat X3 fused per-expert (ne>=4*threads, nt>6) 1t == 4t bit-identical");
 
-            // N-band fused Stage 1+2 + fused-wave tail split (F = 2048 -> f_blks = 16: nc in {2, 4} satisfies
-            // f_blks / nc >= 4 for every odd & even ne_case in {1, 2, 3, 5, 6, 7} on 4 threads).
-            constexpr int F_NB = 2048;
-            const auto unb = fill_x3(F_NB, H, 6), dnb = fill_x3(H, F_NB, 6);
-            std::vector<char> bnb;
-            bnb.insert(bnb.end(), unb.begin(), unb.end());
-            bnb.insert(bnb.end(), dnb.begin(), dnb.end());
-            HostTierCpuLayerDesc d_nb{};
-            d_nb.up_type = GGML_X3;
-            d_nb.down_type = GGML_X3;
-            d_nb.piece[2] = unb.size();
-            d_nb.piece[4] = dnb.size();
-            d_nb.activation = HostTierMoeAct::ClampedReluSqr;
-            d_nb.relu_clamp = 16.0f;
-            HostTierCpuExec exec1_nb(H, F_NB, 1);
-            HostTierCpuExec exec4_nb(H, F_NB, 4);
-            for (int ne_case : {1, 2, 3, 5, 6, 7}) {
-                std::vector<HostTierCpuAssignment> nasgs;
-                int nrow = 0;
-                for (int e = 0; e < ne_case; ++e) {
-                    const int nt_e = (e == 0 && ne_case == 7) ? 7 : 1;
-                    for (int t = 0; t < nt_e; ++t) nasgs.push_back({t, nrow++, e, bnb.data()});
+            // Exact (F=2048, f_blks=16) and uneven (F=1792, f_blks=14) N-band fused Stage 1+2 + fused-wave tail:
+            // verifies parity vs 1t, repeated-run bit-determinism, and zero Stage 2 K-slice fallback (s2_act_ms == 0)
+            // across odd, even, hetero, and nt > 6 batches on 4 threads (mirrors F=7168, f_blks=56 on 16 cores).
+            for (int F_nb : {2048, 1792}) {
+                auto make_2mat = [&]() {
+                    auto u = fill_x3(F_nb, H, 6), d = fill_x3(H, F_nb, 6);
+                    std::vector<char> b;
+                    b.insert(b.end(), u.begin(), u.end());
+                    b.insert(b.end(), d.begin(), d.end());
+                    return std::pair{std::move(b), std::pair{u.size(), d.size()}};
+                };
+                const auto [bnb0, sz0] = make_2mat();
+                const auto [bnb1, sz1] = make_2mat();
+                (void) sz1;
+                HostTierCpuLayerDesc d_nb = desc;
+                d_nb.piece[2] = sz0.first;
+                d_nb.piece[4] = sz0.second;
+                HostTierCpuExec exec1_nb(H, F_nb, 1);
+                HostTierCpuExec exec4_nb(H, F_nb, 4);
+                HostTierCpuExec::StageProf prof_nb{};
+                exec4_nb.set_stage_prof(&prof_nb);
+                for (int ne_case : {1, 2, 3, 5, 6, 7}) {
+                    std::vector<HostTierCpuAssignment> nasgs;
+                    int nrow = 0;
+                    for (int e = 0; e < ne_case; ++e) {
+                        const int nt_e = (e == 0 && ne_case == 7) ? 7
+                                         : (e == 0 && (ne_case == 2 || ne_case == 5)) ? 4 : 1;
+                        const char * bp = (e & 1) ? bnb1.data() : bnb0.data();
+                        for (int t = 0; t < nt_e; ++t) nasgs.push_back({(e + t) % N_TOK, nrow++, e, bp});
+                    }
+                    std::vector<uint16_t> no1(size_t(nrow) * size_t(H), 0xA5A5u);
+                    std::vector<uint16_t> no4(size_t(nrow) * size_t(H), 0x5A5Au);
+                    std::vector<uint16_t> no4b(size_t(nrow) * size_t(H), 0x3C3Cu);
+                    exec1_nb.run(d_nb, x.data(), N_TOK, nasgs.data(), nrow, no1.data());
+                    exec4_nb.run(d_nb, x.data(), N_TOK, nasgs.data(), nrow, no4.data());
+                    exec4_nb.run(d_nb, x.data(), N_TOK, nasgs.data(), nrow, no4b.data());
+                    check(no4 == no4b, "2-mat X3 N-band repeated 4t bit-identical");
+                    check(rel_err_bf16(no1, no4) < 1e-3,
+                          "2-mat X3 N-band (F=" + std::to_string(F_nb) + ") matches 1t");
                 }
-                std::vector<uint16_t> no1(size_t(nrow) * size_t(H), 0);
-                std::vector<uint16_t> no4(size_t(nrow) * size_t(H), 0);
-                exec1_nb.run(d_nb, x.data(), N_TOK, nasgs.data(), nrow, no1.data());
-                exec4_nb.run(d_nb, x.data(), N_TOK, nasgs.data(), nrow, no4.data());
-                double e2 = 0.0, r2 = 0.0;
-                for (size_t i = 0; i < no1.size(); ++i) {
-                    const double a = bf2f(no1[i]), b = bf2f(no4[i]);
-                    e2 += (a - b) * (a - b);
-                    r2 += a * a;
+                exec4_nb.set_stage_prof(nullptr);
+                check(prof_nb.s1_up_ms > 0.0 && prof_nb.s2_act_ms == 0.0,
+                      "2-mat X3 N-band (F=" + std::to_string(F_nb) + ") avoids Stage 2 K-slice fallback");
+
+                if (F_nb == 2048) {
+                    // Capped async -> synchronous transition: active_threads_cap_ must reset before wait_async() returns.
+                    std::vector<uint16_t> x16(x.size());
+                    for (size_t i = 0; i < x.size(); ++i) x16[i] = f32_to_fp16(x[i]);
+                    std::vector<HostTierCpuAssignment> asg2 = {{0, 0, 0, bnb0.data()}, {1, 1, 1, bnb1.data()}};
+                    std::vector<uint16_t> aout(size_t(2 * H), 0xA5A5u), sout(size_t(2 * H), 0x5A5Au),
+                        ref_s(size_t(2 * H), 0x3C3Cu);
+                    exec1_nb.run(d_nb, x.data(), N_TOK, asg2.data(), 2, ref_s.data());
+                    for (int iter = 0; iter < 8; ++iter) {
+                        exec4_nb.start_async_f16(d_nb, x16.data(), N_TOK, asg2, aout.data(), /*max_threads=*/2);
+                        exec4_nb.wait_async();
+                        exec4_nb.run(d_nb, x.data(), N_TOK, asg2.data(), 2, sout.data());
+                        check(rel_err_bf16(ref_s, sout) < 1e-3,
+                              "capped async -> sync transition matches 1t cleanly");
+                    }
                 }
-                check(std::sqrt(e2 / std::max(1e-12, r2)) < 1e-3,
-                      "2-mat X3 N-band fused Stage 1+2 + fused-wave tail matches 1t");
             }
 
-            // Capped async -> synchronous transition: active_threads_cap_ must reset before wait_async() returns.
-            std::vector<uint16_t> x16(x.size());
-            for (size_t i = 0; i < x.size(); ++i) x16[i] = f32_to_fp16(x[i]);
-            std::vector<HostTierCpuAssignment> asg2 = {{0, 0, 0, bnb.data()}, {1, 1, 1, bnb.data()}};
-            std::vector<uint16_t> aout(size_t(2 * H), 0), sout(size_t(2 * H), 0), ref_s(size_t(2 * H), 0);
-            exec1_nb.run(d_nb, x.data(), N_TOK, asg2.data(), 2, ref_s.data());
-            for (int iter = 0; iter < 8; ++iter) {
-                exec4_nb.start_async_f16(d_nb, x16.data(), N_TOK, asg2, aout.data(), /*max_threads=*/2);
-                exec4_nb.wait_async();
-                exec4_nb.run(d_nb, x.data(), N_TOK, asg2.data(), 2, sout.data());
-                double e2 = 0.0, r2 = 0.0;
-                for (size_t i = 0; i < ref_s.size(); ++i) {
-                    const double a = bf2f(ref_s[i]), b = bf2f(sout[i]);
-                    e2 += (a - b) * (a - b);
-                    r2 += a * a;
+            // 3-matrix SwiGLU uneven N-band parity (F=2304 -> f_blks=18 on 4t -> nc=4, [5,5,4,4] bands,
+            // exercising tl_g and gate finalize_band) + K-slice fallback boundary (F=1408 -> f_blks=11 on 4t).
+            for (int F_sw : {2304, 1408}) {
+                auto make_3mat = [&]() {
+                    auto g = fill_x3(F_sw, H, 6), u = fill_x3(F_sw, H, 6), d = fill_x3(H, F_sw, 6);
+                    std::vector<char> b;
+                    b.insert(b.end(), g.begin(), g.end());
+                    b.insert(b.end(), u.begin(), u.end());
+                    b.insert(b.end(), d.begin(), d.end());
+                    return std::pair{std::move(b), std::pair{g.size(), d.size()}};
+                };
+                const auto [bs0, ssz0] = make_3mat();
+                const auto [bs1, ssz1] = make_3mat();
+                (void) ssz1;
+                HostTierCpuLayerDesc d_sw{};
+                d_sw.gate_type = GGML_X3;
+                d_sw.up_type = GGML_X3;
+                d_sw.down_type = GGML_X3;
+                d_sw.piece[0] = ssz0.first;
+                d_sw.piece[2] = ssz0.first;
+                d_sw.piece[4] = ssz0.second;
+                d_sw.activation = HostTierMoeAct::SwiGLU;
+                HostTierCpuExec s1(H, F_sw, 1), s4(H, F_sw, 4);
+                HostTierCpuExec::StageProf prof_sw{};
+                s4.set_stage_prof(&prof_sw);
+                for (int ne_case : {1, 2, 3}) {
+                    std::vector<HostTierCpuAssignment> sasgs;
+                    int srow = 0;
+                    for (int e = 0; e < ne_case; ++e) {
+                        const int nt_e = (e == 0 && ne_case == 2) ? 4 : 1;
+                        const char * bp = (e & 1) ? bs1.data() : bs0.data();
+                        for (int t = 0; t < nt_e; ++t) sasgs.push_back({(e + t) % N_TOK, srow++, e, bp});
+                    }
+                    std::vector<uint16_t> so1(size_t(srow) * size_t(H), 0xA5A5u);
+                    std::vector<uint16_t> so4(size_t(srow) * size_t(H), 0x5A5Au);
+                    std::vector<uint16_t> so4b(size_t(srow) * size_t(H), 0x3C3Cu);
+                    s1.run(d_sw, x.data(), N_TOK, sasgs.data(), srow, so1.data());
+                    s4.run(d_sw, x.data(), N_TOK, sasgs.data(), srow, so4.data());
+                    s4.run(d_sw, x.data(), N_TOK, sasgs.data(), srow, so4b.data());
+                    check(so4 == so4b, "3-mat X3 SwiGLU uneven N-band repeated 4t bit-identical");
+                    check(rel_err_bf16(so1, so4) < 1e-3,
+                          "3-mat X3 SwiGLU (F=" + std::to_string(F_sw) + ") matches 1t");
                 }
-                check(std::sqrt(e2 / std::max(1e-12, r2)) < 1e-3,
-                      "capped async -> sync transition matches 1t cleanly");
+                s4.set_stage_prof(nullptr);
+                if (F_sw == 2304) {
+                    check(prof_sw.s1_up_ms > 0.0 && prof_sw.s2_act_ms == 0.0,
+                          "3-mat X3 SwiGLU F=2304 uneven N-band avoids Stage 2 fallback");
+                } else {
+                    check(prof_sw.s2_act_ms > 0.0,
+                          "3-mat X3 SwiGLU F=1408 (f_blks=11, 4t) falls back to K-slice Stage 2");
+                }
             }
         }
 
@@ -1167,11 +1232,49 @@ void test_iq2xxs_clamped_relu_sqr_fused_q8() {
           "calibrate valid & monotonic for 2-mat IQ2_XXS ClampedReluSqr");
 }
 
+void test_x3_nband_chunks() {
+    struct Case { int f_blks, b_ne, threads; bool hetero; int want; };
+    const int imax = std::numeric_limits<int>::max();
+    const Case cases[] = {
+        // Degenerate / single-thread / overflow boundaries
+        {0, 1, 8, false, 0}, {2, 1, 8, false, 0}, {56, 0, 8, false, 0}, {56, 1, 1, false, 0},
+        {imax, 1, imax, false, 0}, {imax, 2, imax, true, 0}, {imax, 2, imax - 1, true, 0},
+        // 8-core exact-divisor preservation (F=7168 -> f_blks=56)
+        {56, 1, 8, false, 8}, {56, 1, 8, true, 8}, {56, 2, 8, false, 4}, {56, 2, 8, true, 8},
+        {56, 3, 8, false, 8}, {56, 4, 8, false, 2}, {56, 4, 8, true, 4}, {56, 8, 8, true, 2},
+        {56, 12, 8, true, 2}, {56, 16, 8, true, 1},
+        // 16-core uneven + hetero upgrade (f_blks=56)
+        {56, 1, 16, false, 16}, {56, 2, 16, false, 8}, {56, 2, 16, true, 16},
+        {56, 3, 16, false, 16}, {56, 4, 16, false, 4}, {56, 4, 16, true, 8},
+        // 12-core uneven & 14-thread capped prefill (f_blks=56)
+        {56, 1, 12, false, 12}, {56, 2, 12, false, 6}, {56, 2, 12, true, 12},
+        {56, 3, 12, false, 4}, {56, 3, 12, true, 8}, {56, 4, 12, false, 3},
+        {56, 1, 14, false, 14}, {56, 2, 14, false, 7}, {56, 2, 14, true, 14},
+        // 3-matrix SwiGLU geometry (F=2304 -> f_blks=18)
+        {18, 1, 8, false, 0}, {18, 2, 8, false, 4}, {18, 4, 8, false, 2}, {18, 4, 8, true, 4},
+        {18, 1, 16, false, 0}, {18, 4, 16, false, 4},
+        // K-slice fallback (floor < 3) & hetero doubling (floor < 6) boundaries
+        {56, 1, 24, false, 0}, {56, 2, 24, true, 12}, {56, 1, 32, false, 0}, {56, 2, 32, false, 16},
+        {11, 1, 4, false, 0}, {11, 2, 4, true, 2},
+        {12, 1, 4, false, 4}, {12, 2, 4, true, 4},
+        {14, 2, 4, false, 2}, {14, 2, 4, true, 4},
+        {19, 2, 6, false, 3}, {19, 2, 6, true, 6},
+    };
+    for (const auto & c : cases) {
+        const int got = host_tier_x3_nband_chunks(c.f_blks, c.b_ne, c.threads, c.hetero);
+        check(got == c.want,
+              "x3_nband_chunks(" + std::to_string(c.f_blks) + "," + std::to_string(c.b_ne) + "," +
+              std::to_string(c.threads) + "," + std::to_string(int(c.hetero)) + ")=" +
+              std::to_string(got) + " != " + std::to_string(c.want));
+    }
+}
+
 }  // namespace
 
 int main() try {
     test_supports();
     test_f16_to_f32();
+    test_x3_nband_chunks();
     for (int kh : {4, 5, 6, 7, 8}) test_x3_multithread_dedup(kh);
     test_x3_prefill_chunk_multibatch();
     test_x3_wide_prefill_token_indices();

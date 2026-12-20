@@ -1353,21 +1353,10 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                                                       b_ne, 1, eff_threads, min_items);
             const int n_s_dn = tiles_k_dn / kt_dn_step;
 
-            // Prefer N-band splitting for Stage 1+2 when `f_blks` divides cleanly into `n_chunks` yielding an
-            // exact multiple of `eff_threads`: eliminates all K-slice reduction buffers and Stage 2 barrier,
-            // and gives 0% idle cores on odd `b_ne` (e.g. b_ne=1,3,5,7 with H=1536, F=7168).
-            int n_chunks = 0;
-            for (int nc : {1, 2, 4, 8, 16}) {
-                if (nc > f_blks || (f_blks % nc) != 0) continue;
-                const int items = b_ne * nc;
-                if (items >= eff_threads && (items % eff_threads) == 0 && (f_blks / nc) >= 4) {
-                    if (hetero && items < 2 * eff_threads && nc * 2 <= f_blks && (f_blks % (nc * 2)) == 0 &&
-                        (f_blks / (nc * 2)) >= 4)
-                        continue;
-                    n_chunks = nc;
-                    break;
-                }
-            }
+            // Prefer N-band splitting for Stage 1+2 when `f_blks` splits into `n_chunks` yielding an exact
+            // multiple of `eff_threads` (band sizes differ by at most one 128-row block): eliminates K-slice
+            // reduction buffers and Stage 2 barrier across 8/12/14/16-core CPUs.
+            const int n_chunks = host_tier_x3_nband_chunks(f_blks, b_ne, eff_threads, hetero);
 
             const size_t dn_pack_need = size_t(batch_flat) * size_t(F_);  // H128(act * suh) [batch_flat][F]
             const size_t xsum_dn_need = size_t(batch_flat) * size_t(f_blks);
@@ -1382,16 +1371,19 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
 
             const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
             if (n_chunks > 0) {
-                // Fused Stage 1+2 over disjoint N-band chunks: zero K-slice reduction buffer, zero Stage 2 barrier.
-                const int blks_per_chunk = f_blks / n_chunks;
+                // Fused Stage 1+2 over disjoint N-band chunks (ceil chunks first for LPT tail balance):
+                // zero K-slice reduction buffer, zero Stage 2 barrier.
+                const int q_blks = f_blks / n_chunks;
+                const int rem_blks = f_blks % n_chunks;
                 dispatch_stage(b_ne * n_chunks, [&](int item) {
                     const int pi = p_begin + item / n_chunks;
                     const int ci = item % n_chunks;
                     const auto & grp = groups[size_t(par_idx[size_t(pi)])];
                     const int loc_off = loc_offs[size_t(pi)];
-                    const int b_lo = ci * blks_per_chunk;
+                    const int b_lo = ci * q_blks + std::min(ci, rem_blks);
+                    const int b_hi = b_lo + q_blks + (ci < rem_blks ? 1 : 0);
                     run_x3_gu_band(
-                        grp, b_lo, b_lo + blks_per_chunk,
+                        grp, b_lo, b_hi,
                         [&](int k, int b) {
                             return x3_down_pack_.data() + size_t(loc_off + k) * size_t(F_) + size_t(b) * 128u;
                         },

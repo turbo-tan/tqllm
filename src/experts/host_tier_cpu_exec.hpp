@@ -14,6 +14,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <numeric>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -374,6 +375,17 @@ inline std::vector<int> host_tier_select_prefill_cpu_experts(
         cpu_asgs += cnt;
     }
     return picked;
+}
+
+// Choose Stage 1+2 X3 N-band chunk count `nc` so `b_ne * nc` is an exact multiple of `eff_threads` and
+// floor(f_blks / nc) >= 3 (returns 0 for K-slice fallback). Exact divisors of `f_blks` are picked automatically;
+// when `f_blks % nc != 0`, band sizes differ by at most one 128-row block.
+inline int host_tier_x3_nband_chunks(int f_blks, int b_ne, int eff_threads, bool hetero) noexcept {
+    if (f_blks < 3 || b_ne <= 0 || eff_threads <= 1) return 0;
+    const int g = std::gcd(b_ne, eff_threads);
+    int nc = eff_threads / g;
+    if (hetero && b_ne > 1 && b_ne == g && nc <= f_blks / 6) nc *= 2;  // 2 waves when b_ne * nc == eff_threads
+    return (nc <= f_blks / 3) ? nc : 0;
 }
 
 }  // namespace tqllm
