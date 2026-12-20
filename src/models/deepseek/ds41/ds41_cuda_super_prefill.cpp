@@ -694,6 +694,15 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         int row_pref_wi = -1;
         int row_pref_slot = 0;
         bool row_ev_used[2] = {false, false};
+        auto record_row_upload = [&](int slot) {
+            if (slot == 0) {
+                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording pinned row upload");
+            }
+            if (sp.row_ev[slot]) {
+                ds41_check(cudaEventRecord(sp.row_ev[slot].get(), s()), "recording super-window row slot event");
+                row_ev_used[slot] = true;
+            }
+        };
 
         bool h2d_slot_used[2] = {false, false};
         int h2d_slot_cur = 0;
@@ -992,11 +1001,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                             ds41_check(cudaMemcpyAsync(pf.y, row_buf[b], emb_elems * sizeof(float),
                                                        cudaMemcpyHostToDevice, s()),
                                        "uploading super-window embeddings");
-                            ds41_check(cudaEventRecord(sp.row_ev[b].get(), s()), "recording super-window row slot event");
-                            row_ev_used[b] = true;
-                            if (b == 0) {
-                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window embedding upload");
-                            }
+                            record_row_upload(b);
                             if (wi + 1 < M) {
                                 kick_embed_pref(wi + 1, 1 - b);
                             } else if (l + 1 < hi && local[size_t(l + 1 - lo)].engram_gate) {
@@ -1009,7 +1014,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                             ds41_check(cudaMemcpyAsync(pf.y, emb_buf, emb_elems * sizeof(float),
                                                        cudaMemcpyHostToDevice, s()),
                                        "uploading super-window embeddings");
-                            ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window embedding upload");
+                            record_row_upload(0);
                         }
                         if (has_img) inject_window_image_embeddings(pf_session.images, sub_wpos, nw, pf.y);
                         ds41_broadcast_embed(pf.y, pf.h, hc, H, nw, s());
@@ -1157,13 +1162,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                 ds41_check(cudaMemcpyAsync(pf.q, row_buf[b], eng_elems * sizeof(float),
                                                            cudaMemcpyHostToDevice, s()),
                                            "uploading super-window Engram rows");
-                                ds41_check(cudaEventRecord(sp.row_ev[b].get(), s()),
-                                           "recording super-window Engram slot event");
-                                row_ev_used[b] = true;
-                                if (b == 0) {
-                                    ds41_check(cudaEventRecord(rows_done.get(), s()),
-                                               "recording super-window Engram upload");
-                                }
+                                record_row_upload(b);
                                 if (wi + 1 < M) kick_engram_pref(l, wi + 1, 1 - b);
                             } else if (row_buf[0] && row_buf[1] && eng_elems <= row_cap_elems) {
                                 wait_row_pref();
@@ -1176,10 +1175,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                 ds41_check(cudaMemcpyAsync(pf.q, row_buf[0], eng_elems * sizeof(float),
                                                            cudaMemcpyHostToDevice, s()),
                                            "uploading super-window Engram rows");
-                                ds41_check(cudaEventRecord(sp.row_ev[0].get(), s()),
-                                           "recording super-window Engram slot event");
-                                row_ev_used[0] = true;
-                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window Engram upload");
+                                record_row_upload(0);
                                 if (wi + 1 < M) kick_engram_pref(l, wi + 1, 1);
                             } else {
                                 wait_row_pref();
@@ -1188,7 +1184,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                 ds41_check(cudaMemcpyAsync(pf.q, eng_buf, eng_elems * sizeof(float),
                                                            cudaMemcpyHostToDevice, s()),
                                            "uploading super-window Engram rows");
-                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window Engram upload");
+                                record_row_upload(0);
                             }
                             const int eng_step = int(std::min<size_t>(size_t(nw), eff_q / (size_t(hc + 1) * H)));
                             for (int d = 0; d < nw; d += eng_step) {
@@ -1207,7 +1203,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                 ds41_check(cudaMemcpyAsync(engram_input, eng_buf, elems * sizeof(float),
                                                            cudaMemcpyHostToDevice, s()),
                                            "uploading super-window Engram rows");
-                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window Engram upload");
+                                record_row_upload(0);
                                 project_with_dequant(w.engram.mat, engram_input, engram_output, nd, pre_dq);
                                 ds41_engram_apply(pf.h + size_t(d) * h_stride, engram_output, w.engram_gate, hc, H,
                                                   cfg.rms_eps, nd, s(), d_engram_skip ? d_engram_skip + d : nullptr);
