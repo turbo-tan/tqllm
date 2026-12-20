@@ -616,39 +616,87 @@ private:
         // registers, nothing is written back. reconstruct + cuBLAS remains for codecs without a window kernel.
         if (can_pmoe) {
             constexpr int N = x3::XW_MAX_N;
+            constexpr int WN = x3::XW_PMOE_WIDE_N;
             // 16 parts per list: at 64 the lists' partial sums (12-25 MB) evicted the weights from L2 between an
             // expert's passes (GB10 8.1K prefill 310 vs 256 tok/s)
             constexpr int MP = 16;
             const int kp = x3::xw_pmoe_kparts(m.cols);
             half* A = static_cast<half*>(grow(reinterpret_cast<void**>(&sc.pm_a), sc.pm_a_cap, size_t(MP) * N * m.cols * sizeof(half)));
             float* P = static_cast<float*>(grow(reinterpret_cast<void**>(&sc.pm_p), sc.pm_p_cap, size_t(MP) * kp * N * rows * sizeof(float)));
+
+            // Wide K-tiled pmoe (64 tokens/pass) for heavy prefill experts (> 2*N = 32 tokens remaining):
+            // reuses sc.moe_a/sc.moe_p (idle here) when they fit more 64-token parts (up to 8 on Flash), else pm_a/pm_p
+            // (always >= 4 parts), adding zero extra VRAM while cutting trellis reads & decodes by 4x.
+            const bool can_wide = (rows % x3::XW_PMOE_WIDE_COLS) == 0 &&
+                                  std::all_of(codecs_ptr, codecs_ptr + ncodecs,
+                                              [](const x3::X3Codec* c) { return c->pmoe_wide != nullptr; });
+            half* A_wide = A;
+            float* P_wide = P;
+            int mp_wide = 0;
+            if (can_wide) {
+                const size_t part_a_b = size_t(WN) * size_t(m.cols) * sizeof(half);
+                const size_t part_p_b = size_t(kp) * size_t(WN) * size_t(rows) * sizeof(float);
+                const int cap_pm = int(std::min(sc.pm_a_cap / part_a_b, sc.pm_p_cap / part_p_b));
+                const int cap_moe = (sc.moe_a && sc.moe_p)
+                                        ? int(std::min(sc.moe_a_cap / part_a_b, sc.moe_p_cap / part_p_b))
+                                        : 0;
+                if (cap_moe > cap_pm) {
+                    A_wide = sc.moe_a;
+                    P_wide = sc.moe_p;
+                    mp_wide = std::min(8, std::min(cap_moe, x3::XW_MOE_MAX_PARTS));
+                } else {
+                    mp_wide = std::min(8, std::min(cap_pm, x3::XW_MOE_MAX_PARTS));
+                }
+            }
+
             std::vector<x3::XwMoeList> lists;
             std::vector<int> list_codec;
-            std::vector<int> open(ncodecs, -1);  // the codec's list still taking parts
-            for (int e = 0; e < experts; ++e) {
-                if (!cnt_ptr[size_t(e)]) continue;
-                const BankPart p = part_of(e);
+            std::vector<uint8_t> list_wide;
+            std::vector<int> open_narrow(ncodecs, -1);
+            std::vector<int> open_wide(ncodecs, -1);
+            auto push_part = [&](const BankPart& p, int e, int t0, int nv, bool wide) {
                 const int ci = p.codec_idx;
-                for (int t0 = 0; t0 < cnt_ptr[size_t(e)]; t0 += N) {
-                    if (open[size_t(ci)] < 0 || lists[size_t(open[size_t(ci)])].count == MP) {
-                        open[size_t(ci)] = int(lists.size());
-                        lists.emplace_back();
-                        x3::XwMoeList& L = lists.back();
-                        L.count = 0; L.cols = m.cols; L.n = N; L.items = 0;
-                        list_codec.push_back(ci);
+                auto& open = wide ? open_wide : open_narrow;
+                const int lim = wide ? mp_wide : MP;
+                const int pass_n = wide ? WN : N;
+                const int col_blk = wide ? x3::XW_PMOE_WIDE_COLS : x3::XW_PMOE_COLS;
+                half* a_base = wide ? A_wide : A;
+                float* p_base = wide ? P_wide : P;
+                if (open[size_t(ci)] < 0 || lists[size_t(open[size_t(ci)])].count == lim) {
+                    open[size_t(ci)] = int(lists.size());
+                    lists.emplace_back();
+                    x3::XwMoeList& L = lists.back();
+                    L.count = 0; L.cols = m.cols; L.n = pass_n; L.items = 0;
+                    list_codec.push_back(ci);
+                    list_wide.push_back(wide ? 1u : 0u);
+                }
+                x3::XwMoeList& L = lists[size_t(open[size_t(ci)])];
+                const int u = L.count++;
+                x3::XwPart& q = L.p[u];
+                q.B = reinterpret_cast<const uint32_t*>(p.trellis); q.suh = p.suh; q.svh = p.svh;
+                q.rows = rows; q.kparts = kp; q.item0 = L.items; q.out_off = 0; q.x = nullptr;
+                q.A = a_base + size_t(u) * size_t(pass_n) * size_t(m.cols);
+                q.P = p_base + size_t(u) * size_t(kp) * size_t(pass_n) * size_t(rows);
+                q.gsrc = groups + size_t(e) * capacity + t0;
+                q.nv = nv;
+                q.sdiv = per_slot_input ? 1 : topk;
+                q.aidx = nullptr; q.xaidx = nullptr;
+                L.items += (rows / col_blk) * kp;
+            };
+            for (int e = 0; e < experts; ++e) {
+                const int c = cnt_ptr[size_t(e)];
+                if (!c) continue;
+                const BankPart p = part_of(e);
+                int t0 = 0;
+                if (mp_wide > 0) {
+                    while (c - t0 > 2 * N) {
+                        const int nv = std::min(WN, c - t0);
+                        push_part(p, e, t0, nv, /*wide=*/true);
+                        t0 += nv;
                     }
-                    x3::XwMoeList& L = lists[size_t(open[size_t(ci)])];
-                    const int u = L.count++;
-                    x3::XwPart& q = L.p[u];
-                    q.B = reinterpret_cast<const uint32_t*>(p.trellis); q.suh = p.suh; q.svh = p.svh;
-                    q.rows = rows; q.kparts = kp; q.item0 = L.items; q.out_off = 0; q.x = nullptr;
-                    q.A = A + size_t(u) * N * m.cols;
-                    q.P = P + size_t(u) * kp * N * rows;
-                    q.gsrc = groups + size_t(e) * capacity + t0;
-                    q.nv = std::min(N, cnt_ptr[size_t(e)] - t0);
-                    q.sdiv = per_slot_input ? 1 : topk;
-                    q.aidx = nullptr; q.xaidx = nullptr;
-                    L.items += (rows / x3::XW_PMOE_COLS) * kp;
+                }
+                for (; t0 < c; t0 += N) {
+                    push_part(p, e, t0, std::min(N, c - t0), /*wide=*/false);
                 }
             }
             if (lists.empty()) return true;
@@ -699,8 +747,12 @@ private:
                     throw std::runtime_error("x3: prompt expert list upload failed");
             }
             // the lists share the A / P scratch: launches in stream order, each list's outputs written before the next
-            for (size_t i = 0; i < lists.size(); ++i)
-                codecs_ptr[size_t(list_codec[i])]->pmoe(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+            for (size_t i = 0; i < lists.size(); ++i) {
+                if (list_wide[i])
+                    codecs_ptr[size_t(list_codec[i])]->pmoe_wide(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+                else
+                    codecs_ptr[size_t(list_codec[i])]->pmoe(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+            }
             return true;
         }
         half* w = nullptr;  // reconstruct path only (below)

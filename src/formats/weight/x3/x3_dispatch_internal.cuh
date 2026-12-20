@@ -59,6 +59,9 @@ void x3_mul1_moe(const XwMoeList* L, int parts, int n, int rows, int cols, int k
 template <int KH>
 void x3_mul1_pmoe(const XwMoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
                   cudaStream_t stream);
+template <int KH>
+void x3_mul1_pmoe_wide(const XwMoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
+                       cudaStream_t stream);
 
 }  // namespace x3
 }  // namespace tqllm

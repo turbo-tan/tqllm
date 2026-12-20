@@ -529,7 +529,7 @@ if(TQLLM_CUDA)
     src/models/mistral/nemochonk/nemochonk_kernels.cu
     src/models/mistral/nemochonk/nemochonk_gdp.cu src/models/mistral/nemochonk/nemochonk_attn.cu)
   if(BUILD_TESTING)
-    add_executable(test-nemochonk-cuda tests/nemochonk_cuda.cpp)
+    add_executable(test-nemochonk-cuda tests/nemochonk_cuda.cpp tests/nemochonk_cuda_dsa.cpp)
     target_link_libraries(test-nemochonk-cuda PRIVATE tqllm CUDA::cudart)
     add_test(NAME nemochonk-cuda COMMAND test-nemochonk-cuda)
     set_tests_properties(nemochonk-cuda PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)

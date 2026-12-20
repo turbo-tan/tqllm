@@ -297,6 +297,46 @@ int main(int argc, char ** argv) try {
                 cudaFree(dx); cudaFree(di); cudaFree(dy); cudaFree(dc); cudaFree(dg); cudaFree(dyg);
             }
         }
+        {   // deterministic wide/narrow pmoe boundary counts: {1, 32} -> narrow, {33, 45} -> partial wide,
+            // {64} -> exact full wide, {75} -> 64 wide + 11 narrow remainder (poisoned output checks full coverage).
+            const int bcnt[E] = {1, 32, 33, 45, 64, 75};
+            const int cap_b = 75;
+            int total_a = 0;
+            for (int e = 0; e < E; ++e) total_a += bcnt[e];
+            std::vector<int> counts(bcnt, bcnt + E), groups(size_t(E) * cap_b, -1);
+            std::vector<int> ids_b(static_cast<size_t>(total_a), 0);
+            int cur_a = 0;
+            for (int e = 0; e < E; ++e) {
+                for (int i = 0; i < bcnt[e]; ++i) {
+                    groups[size_t(e) * cap_b + i] = cur_a;
+                    ids_b[size_t(cur_a)] = e;
+                    ++cur_a;
+                }
+            }
+            std::vector<__half> xb(size_t(total_a) * cols);
+            for (auto & v : xb) v = __float2half(rnd());
+            __half * dxb = up(xb);
+            int * dgb = up(groups), * dib = up(ids_b);
+            __nv_bfloat16 * dy_ref, * dy_b;
+            ck(cudaMalloc(&dy_ref, size_t(total_a) * rows * 2));
+            ck(cudaMalloc(&dy_b, size_t(total_a) * rows * 2));
+            ck(cudaMemsetAsync(dy_b, 0xA5, size_t(total_a) * rows * 2, s));
+            for (int a = 0; a < total_a; ++a)
+                wf->expert_matvec(m, dxb + size_t(a) * cols, dy_ref + size_t(a) * rows, rows, dib + a, 1, 1, true, s);
+            check(wf->expert_gemm_with_host_counts(m, dxb, dy_b, rows, nullptr, counts.data(), dgb, cap_b, E, 1, true, s),
+                  "wide/narrow boundary expert_gemm_with_host_counts");
+            ck(cudaStreamSynchronize(s));
+            const auto r_ref = down(dy_ref, size_t(total_a) * rows), r_got = down(dy_b, size_t(total_a) * rows);
+            double e2 = 0, r2 = 0;
+            for (size_t i = 0; i < r_ref.size(); ++i) {
+                const double u = __bfloat162float(r_ref[i]), v = __bfloat162float(r_got[i]);
+                e2 += (u - v) * (u - v); r2 += u * u;
+            }
+            const double rel = std::sqrt(e2 / std::max(r2, 1e-30));
+            std::printf("x3_moe pmoe wide/narrow boundary {1,32,33,45,64,75}: rel_rms %.2e\n", rel);
+            check(rel < 1e-4, "wide/narrow boundary exact vs expert_matvec");
+            cudaFree(dxb); cudaFree(dgb); cudaFree(dib); cudaFree(dy_ref); cudaFree(dy_b);
+        }
         {   // a verify block wider than the engine's default 8 (a DSpark block past 7 is verified in one forward, 4c):
             // every column of a 12-column block is still that token's own bits, both input modes.
             const int NW = 12;

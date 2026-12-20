@@ -378,6 +378,224 @@ __global__ void dsa_mqa_16x256_merge_k(const float * __restrict__ split_buf, flo
     out[(size_t(t) * nh + size_t(h)) * 256u + size_t(d)] = s_any_nan ? NAN : (acc * s_inv_l);
 }
 
+#if !TQLLM_SM70_PATH
+__device__ __forceinline__ float max_nan(float a, float b) {
+    return (isnan(a) || isnan(b)) ? NAN : fmaxf(a, b);
+}
+#endif
+
+// BF16 Tensor-Core NoPE MQA for prefill (n > kDsaMqaMaxSplitTokens, head_dim == 256, n_head % 16 == 0).
+// Processes kHeads in {16, 32} Q heads of one token per block over 32-key tiles:
+//   - Q @ K^T: mma.m16n8k16 (FP32 accum), 2x4 warp grid (kHeads=32) or 1x4 warp grid (kHeads=16).
+//   - Online softmax in FP32 with exact NaN preservation and masked-key handling.
+//   - P @ V: mma.m16n8k16 (FP32 accum) via transposed ldmatrix.x2 on shared V tile.
+// For Flash (kHeads=32), all 32 Q heads share ONE K/V load (2x less KV bandwidth vs 16-head groups).
+template <bool kSparse, int kHeads>
+__global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_tc_k(
+        const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k_cache,
+        const __nv_bfloat16 * __restrict__ v_cache, const int * __restrict__ topk_ids,
+        float * __restrict__ out, int n_head, int pos, int top_k, float scale) {
+#if TQLLM_SM70_PATH
+    (void)q; (void)k_cache; (void)v_cache; (void)topk_ids; (void)out;
+    (void)n_head; (void)pos; (void)top_k; (void)scale;
+    tqllm_dev::sm70::no_tensor_mma();
+#else
+    static_assert(kHeads == 16 || kHeads == 32, "dsa_mqa_16x256_tc_k supports kHeads in {16, 32}");
+    constexpr int kMGroups = kHeads / 16;          // 1 (Nano) or 2 (Flash)
+    constexpr int kWarps = kMGroups * 4;           // 4 (128 threads) or 8 (256 threads)
+    constexpr int kThreads = kWarps * 32;
+    constexpr int BN = 32;                         // 32 keys per tile (4 N-warps x 8 keys)
+    constexpr int kLoadIters = BN / kWarps;        // 8 (kHeads=16) or 4 (kHeads=32)
+    constexpr int LDS_D = 256 + 8;                 // 264 bf16 (528 B: 16B-aligned, 0 bank conflicts)
+    constexpr int LDS_P = BN + 8;                  // 40 bf16 (80 B: 16B-aligned, 0 bank conflicts)
+
+    const int hg = int(blockIdx.x);
+    const int t = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wm = warp >> 2;                      // 0..kMGroups-1
+    const int wn = warp & 3;                       // 0..3
+    const int g = lane >> 2;                       // 0..7
+    const int tl = lane & 3;                       // 0..3
+    const int r0 = wm * 16 + g;
+    const int r1 = r0 + 8;
+
+    const int valid_len = pos + t + 1;
+    const bool use_sparse = kSparse && (valid_len > top_k);
+    const int n_sel = use_sparse ? top_k : valid_len;
+    const int * sel_row = use_sparse ? (topk_ids + size_t(t) * size_t(top_k)) : nullptr;
+
+    __shared__ __align__(16) __nv_bfloat16 s_q[kHeads][LDS_D];   // 8,448 B (16) or 16,896 B (32)
+    __shared__ __align__(16) __nv_bfloat16 s_kv[BN][LDS_D];      // 16,896 B (reused for K then V)
+    __shared__ __align__(16) __nv_bfloat16 s_p[kHeads][LDS_P];   // 1,280 B (16) or 2,560 B (32)
+    __shared__ float s_m_tile[kMGroups][16][4];                  // 256 B (16) or 512 B (32)
+    __shared__ float s_l_tile[kMGroups][16][4];                  // 256 B (16) or 512 B (32)
+    __shared__ uint8_t s_valid[BN];                              // 32 B
+
+    // Load Q[kHeads, 256] once into BF16 SMEM, prescaled by scale.
+    for (int idx = tid; idx < kHeads * 32; idx += kThreads) {
+        const int h_loc = idx >> 5;
+        const int c8 = (idx & 31) << 3;
+        const float * qp = q + (size_t(t) * size_t(n_head) + size_t(hg * kHeads + h_loc)) * 256u + size_t(c8);
+        const float4 f0 = __ldg(reinterpret_cast<const float4 *>(qp));
+        const float4 f1 = __ldg(reinterpret_cast<const float4 *>(qp + 4));
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x * scale, f0.y * scale);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(f0.z * scale, f0.w * scale);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(f1.x * scale, f1.y * scale);
+        const __nv_bfloat162 b3 = __floats2bfloat162_rn(f1.z * scale, f1.w * scale);
+        *reinterpret_cast<uint4 *>(&s_q[h_loc][c8]) = make_uint4(
+            *reinterpret_cast<const uint32_t *>(&b0),
+            *reinterpret_cast<const uint32_t *>(&b1),
+            *reinterpret_cast<const uint32_t *>(&b2),
+            *reinterpret_cast<const uint32_t *>(&b3));
+    }
+    __syncthreads();
+
+    float o_acc[8][4] = {};
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    const int k_a = wn * 8 + 2 * tl;
+    const int k_b = k_a + 1;
+    const int d_warp = wn * 64;
+
+    for (int ti = 0; ti < n_sel; ti += BN) {
+        int j_reg[kLoadIters];
+#pragma unroll
+        for (int it = 0; it < kLoadIters; ++it) {
+            const int r = warp + it * kWarps;
+            const int idx = ti + r;
+            const int j = (idx < n_sel) ? (use_sparse ? __ldg(sel_row + idx) : idx) : -1;
+            j_reg[it] = j;
+            if (lane == 0) s_valid[r] = (j >= 0) ? 1u : 0u;
+            uint4 k4 = zero4;
+            if (j >= 0) k4 = __ldg(reinterpret_cast<const uint4 *>(k_cache + size_t(j) * 256u) + lane);
+            reinterpret_cast<uint4 *>(&s_kv[r][0])[lane] = k4;
+        }
+        __syncthreads();
+
+        // Step 1: S[16, 8] = Q[wm*16..+16, 256] @ K[wn*8..+8, 256]^T
+        float s_acc[4] = {};
+#pragma unroll
+        for (int ks = 0; ks < 16; ++ks) {
+            const int kk = ks * 16;
+            uint32_t aq[4], bk[2];
+            tqllm_dev::ldsm<4, false>(aq, &s_q[wm * 16 + (lane & 15)][kk + ((lane & 16) ? 8 : 0)]);
+            tqllm_dev::ldsm<2, false>(bk, &s_kv[wn * 8 + (lane & 7)][kk + ((lane & 8) ? 8 : 0)]);
+            tqllm_dev::mma_bf16(s_acc, aq[0], aq[1], aq[2], aq[3], bk[0], bk[1]);
+        }
+
+        const bool va = (s_valid[k_a] != 0u);
+        const bool vb = (s_valid[k_b] != 0u);
+        const float sc0 = va ? s_acc[0] : -INFINITY;
+        const float sc1 = vb ? s_acc[1] : -INFINITY;
+        const float sc2 = va ? s_acc[2] : -INFINITY;
+        const float sc3 = vb ? s_acc[3] : -INFINITY;
+
+        float m0_w = max_nan(sc0, sc1);
+        float m1_w = max_nan(sc2, sc3);
+        m0_w = max_nan(m0_w, __shfl_xor_sync(0xffffffffu, m0_w, 1));
+        m0_w = max_nan(m0_w, __shfl_xor_sync(0xffffffffu, m0_w, 2));
+        m1_w = max_nan(m1_w, __shfl_xor_sync(0xffffffffu, m1_w, 1));
+        m1_w = max_nan(m1_w, __shfl_xor_sync(0xffffffffu, m1_w, 2));
+        if (tl == 0) {
+            s_m_tile[wm][g][wn] = m0_w;
+            s_m_tile[wm][g + 8][wn] = m1_w;
+        }
+        __syncthreads();
+
+        // Step 2: Online softmax weights P -> BF16 s_p, rescale o_acc, and stage V into s_kv.
+        const float m_tile0 = max_nan(max_nan(s_m_tile[wm][g][0], s_m_tile[wm][g][1]),
+                                      max_nan(s_m_tile[wm][g][2], s_m_tile[wm][g][3]));
+        const float m_tile1 = max_nan(max_nan(s_m_tile[wm][g + 8][0], s_m_tile[wm][g + 8][1]),
+                                      max_nan(s_m_tile[wm][g + 8][2], s_m_tile[wm][g + 8][3]));
+        const float m0_new = max_nan(m0, m_tile0);
+        const float m1_new = max_nan(m1, m_tile1);
+        const float a0 = (l0 > 0.0f || isnan(l0) || isnan(m0_new)) ? expf(m0 - m0_new) : 0.0f;
+        const float a1 = (l1 > 0.0f || isnan(l1) || isnan(m1_new)) ? expf(m1 - m1_new) : 0.0f;
+        const float p0 = va ? (isnan(m0_new) ? NAN : ((m0_new == -INFINITY) ? 0.0f : expf(sc0 - m0_new))) : 0.0f;
+        const float p1 = vb ? (isnan(m0_new) ? NAN : ((m0_new == -INFINITY) ? 0.0f : expf(sc1 - m0_new))) : 0.0f;
+        const float p2 = va ? (isnan(m1_new) ? NAN : ((m1_new == -INFINITY) ? 0.0f : expf(sc2 - m1_new))) : 0.0f;
+        const float p3 = vb ? (isnan(m1_new) ? NAN : ((m1_new == -INFINITY) ? 0.0f : expf(sc3 - m1_new))) : 0.0f;
+        m0 = m0_new;
+        m1 = m1_new;
+
+        const __nv_bfloat162 pb0 = __floats2bfloat162_rn(p0, p1);
+        const __nv_bfloat162 pb1 = __floats2bfloat162_rn(p2, p3);
+        *reinterpret_cast<uint32_t *>(&s_p[r0][k_a]) = *reinterpret_cast<const uint32_t *>(&pb0);
+        *reinterpret_cast<uint32_t *>(&s_p[r1][k_a]) = *reinterpret_cast<const uint32_t *>(&pb1);
+
+        float lp0 = p0 + p1;
+        float lp1 = p2 + p3;
+        lp0 += __shfl_xor_sync(0xffffffffu, lp0, 1);
+        lp0 += __shfl_xor_sync(0xffffffffu, lp0, 2);
+        lp1 += __shfl_xor_sync(0xffffffffu, lp1, 1);
+        lp1 += __shfl_xor_sync(0xffffffffu, lp1, 2);
+        if (tl == 0) {
+            s_l_tile[wm][g][wn] = lp0;
+            s_l_tile[wm][g + 8][wn] = lp1;
+        }
+
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+            o_acc[nt][0] *= a0;
+            o_acc[nt][1] *= a0;
+            o_acc[nt][2] *= a1;
+            o_acc[nt][3] *= a1;
+        }
+
+#pragma unroll
+        for (int it = 0; it < kLoadIters; ++it) {
+            const int r = warp + it * kWarps;
+            const int j = j_reg[it];
+            uint4 v4 = zero4;
+            if (j >= 0) v4 = __ldg(reinterpret_cast<const uint4 *>(v_cache + size_t(j) * 256u) + lane);
+            reinterpret_cast<uint4 *>(&s_kv[r][0])[lane] = v4;
+        }
+        __syncthreads();
+
+        // Step 3: Accumulate denominator and O[16, 64] += P[16, 32] @ V[32, 64].
+        const float l_tile0 = (s_l_tile[wm][g][0] + s_l_tile[wm][g][1]) +
+                              (s_l_tile[wm][g][2] + s_l_tile[wm][g][3]);
+        const float l_tile1 = (s_l_tile[wm][g + 8][0] + s_l_tile[wm][g + 8][1]) +
+                              (s_l_tile[wm][g + 8][2] + s_l_tile[wm][g + 8][3]);
+        l0 = l0 * a0 + l_tile0;
+        l1 = l1 * a1 + l_tile1;
+
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int k0 = ks * 16;
+            uint32_t ap[4];
+            tqllm_dev::ldsm<4, false>(ap, &s_p[wm * 16 + (lane & 15)][k0 + ((lane & 16) ? 8 : 0)]);
+#pragma unroll
+            for (int nt = 0; nt < 8; ++nt) {
+                uint32_t bv[2];
+                tqllm_dev::ldsm<2, true>(bv, &s_kv[k0 + (lane & 15)][d_warp + nt * 8]);
+                tqllm_dev::mma_bf16(o_acc[nt], ap[0], ap[1], ap[2], ap[3], bv[0], bv[1]);
+            }
+        }
+        if (ti + BN < n_sel) __syncthreads();
+    }
+
+    const bool nan0 = isnan(m0) || isnan(l0);
+    const bool nan1 = isnan(m1) || isnan(l1);
+    const float inv0 = nan0 ? NAN : ((l0 > 0.0f) ? (1.0f / l0) : 0.0f);
+    const float inv1 = nan1 ? NAN : ((l1 > 0.0f) ? (1.0f / l1) : 0.0f);
+    float * out0 = out + (size_t(t) * size_t(n_head) + size_t(hg * kHeads + r0)) * 256u + size_t(d_warp);
+    float * out1 = out + (size_t(t) * size_t(n_head) + size_t(hg * kHeads + r1)) * 256u + size_t(d_warp);
+#pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int c = nt * 8 + 2 * tl;
+        out0[c]     = o_acc[nt][0] * inv0;
+        out0[c + 1] = o_acc[nt][1] * inv0;
+        out1[c]     = o_acc[nt][2] * inv1;
+        out1[c + 1] = o_acc[nt][3] * inv1;
+    }
+#endif
+}
+
 // Fast coalesced warp-per-key indexer scoring for NemoChonk Nano (idx_n_head=4, tile=8) & Flash (idx_n_head=8, tile=4).
 // Reads each BF16 ik_cache row ONCE via 64-bit coalesced loads and scores up to kTileT query tokens x kIdxH heads.
 template <int kIdxH, int kTileT>
@@ -984,6 +1202,17 @@ void launch_dsa_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
             check_attn_launch("dsa_mqa_16x256_merge");
             return;
         }
+        if (n > kDsaMqaMaxSplitTokens && tqllm::has_mma_m16n8()) {
+            if ((n_head % 32) == 0) {
+                dsa_mqa_16x256_tc_k<kSparse, 32><<<dim3(unsigned(n_head / 32), unsigned(n)), 256, 0, s>>>(
+                    q, k_cache, v_cache, topk_ids, out, n_head, pos, top_k, scale);
+            } else {
+                dsa_mqa_16x256_tc_k<kSparse, 16><<<dim3(n_groups, unsigned(n)), 128, 0, s>>>(
+                    q, k_cache, v_cache, topk_ids, out, n_head, pos, top_k, scale);
+            }
+            check_attn_launch(tag);
+            return;
+        }
         dsa_mqa_16x256_k<kSparse, false><<<dim3(n_groups, unsigned(n)), 256, 0, s>>>(
             q, k_cache, v_cache, topk_ids, out, nullptr, n_head, pos, top_k, 1, scale);
         check_attn_launch(tag);
@@ -1022,7 +1251,8 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
                       uint32_t * topk_scratch) {
     if (n <= 0 || top_k <= 0) return;
     const int seq_len = pos + n;
-    const bool use_tc = (n >= 8) && (idx_dim == 128) && (idx_n_head == 4 || idx_n_head == 8) && tqllm::has_mma_m16n8();
+    const bool use_tc = ((n >= 8) || (n >= 2 && seq_len >= 32768)) &&
+                        (idx_dim == 128) && (idx_n_head == 4 || idx_n_head == 8) && tqllm::has_mma_m16n8();
     if (use_tc && idx_n_head == 4) {
         const dim3 grid(unsigned((seq_len + 63) / 64), unsigned((n + 31) / 32));
         dsa_indexer_scores_tc128_k<4><<<grid, 256, 0, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len);
