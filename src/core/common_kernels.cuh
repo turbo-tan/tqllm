@@ -47,6 +47,7 @@ void mv_f32_splitk(const float * w, const float * x, float * y, float * partial,
 // out[t][j] = in[t * stride + off + j], j < width, t < n
 void gather_cols(const float * in, int stride, int off, int width, int n, float * out, cudaStream_t s);
 void bf16_to_f32(const __nv_bfloat16 * x, float * y, int n, cudaStream_t s);
+void half_to_f32(const __half * x, float * y, int n, cudaStream_t s);
 void f32_to_half(const float * x, __half * y, int n, cudaStream_t s);
 // y = x / sqrt(mean(x^2) + eps) * w (w may be null); writes FP32 and / or FP16 copies (either may be null)
 void rmsnorm(const float * x, const float * w, float * y, __half * yh, int n, float eps, cudaStream_t s, int rows = 1);

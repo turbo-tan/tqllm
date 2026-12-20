@@ -1,0 +1,60 @@
+"""Check ordering invariants that would otherwise require timing a DMA race."""
+
+from pathlib import Path
+import re
+import unittest
+
+
+DS41 = Path(__file__).resolve().parents[1] / "src/models/deepseek/ds41"
+
+
+class SuperPrefillTest(unittest.TestCase):
+    def test_each_synchronous_gather_fences_pinned_slot_zero(self):
+        src = (DS41 / "ds41_cuda_super_prefill.cpp").read_text()
+        uploads = re.findall(
+            r"cudaMemcpyAsync\((?:pf\.y|pf\.q|engram_input), (?:emb_buf|eng_buf),[^;]+;\s*([^\n]+)",
+            src,
+        )
+        self.assertEqual(len(uploads), 3)
+        self.assertEqual(uploads, ["record_row_upload(0);"] * 3)
+        helper = src.split("auto record_row_upload =", 1)[1].split("};", 1)[0]
+        self.assertIn("cudaEventRecord(sp.row_ev[slot].get(), s())", helper)
+        self.assertIn("row_ev_used[slot] = true;", helper)
+        self.assertIn("cudaEventRecord(rows_done.get(), s())", helper)
+
+    def test_workers_join_before_jobs_die_and_catch_uses_live_workspace(self):
+        src = (DS41 / "ds41_cuda_super_prefill.cpp").read_text()
+        body = src.split("uint32_t Ds41Cuda::prefill_layer_major_super", 1)[1]
+        for worker, job in (("h2d_worker", "run_h2d_job"), ("d2h_worker", "run_d2h_job")):
+            with self.subTest(worker=worker):
+                self.assertRegex(body, rf"(?s)auto {job} = .*std::optional<SuperPipeWorker> {worker}")
+                self.assertIn(f"if (!{worker}) {worker}.emplace(dev_id);", body)
+        self.assertIn("if (!row_worker) row_worker.emplace(dev_id);", body)
+        cleanup = body.split("} catch (const PrefillCancelled &)", 1)[1]
+        self.assertNotRegex(cleanup, r"\bsp\.(?:h2d|d2h)_stream")
+        self.assertEqual(cleanup.count("drain_super_streams();"), 2)
+        drain = body.split("auto drain_super_streams =", 1)[1].split("};", 1)[0]
+        self.assertIn("if (const auto *live = super_pf_work.get())", drain)
+
+    def test_shared_expert_fallback_stages_float_input(self):
+        src = (DS41 / "ds41_cuda_prefill.cpp").read_text()
+        fallback = src.split("const int fb_step = std::min(e.chunk, pf.win_cap);", 1)[1]
+        before_project = fallback.split("run_prefill_shared_expert_sublayer(", 1)[0]
+        self.assertIn("if (!w.shared_gate.mat.fmt || !w.shared_up.mat.fmt)", before_project)
+        self.assertIn("common::half_to_f32(pf.xh, pf.y, nd * H, e.s())", before_project)
+
+    def test_radix_retry_waits_for_all_threads_to_read_shared_threshold(self):
+        src = (DS41 / "ds41_attn.cu").read_text()
+        retry = src.split("uint32_t thresh = 0u;", 2)[-1].split("const bool fallback_blk8", 1)[0]
+        self.assertRegex(retry, r"(?s)thresh <= float_to_sortable_u32\(-INFINITY\).*"
+                                 r"__syncthreads\(\);\s*radix_topk_threshold\(")
+
+    def test_workspace_diagnostics_follow_the_profiler(self):
+        src = (DS41 / "ds41_cuda_super_prefill.cpp").read_text()
+        allocation = src.split("if (alloc_ok) {")[-1].split("super_pf_work = std::move(sp);", 1)[0]
+        self.assertRegex(allocation, r"\s*if \(prof\.on\) \{")
+        self.assertNotIn('getenv("TQLLM_DEBUG")', allocation)
+
+
+if __name__ == "__main__":
+    unittest.main()

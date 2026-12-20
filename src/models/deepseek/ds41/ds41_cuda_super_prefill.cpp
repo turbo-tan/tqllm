@@ -15,6 +15,7 @@
 #include <exception>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <type_traits>
 
@@ -604,7 +605,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             }
         }
         if (alloc_ok) {
-            if (prof.on || (std::getenv("TQLLM_DEBUG") && std::getenv("TQLLM_DEBUG")[0] != '\0')) {
+            if (prof.on) {
                 const double ckv_f16_mb = double(size_t(sp->ckv_f16_cap_rows) * size_t(cfg.head_dim) * sizeof(__half)) /
                                           (1024.0 * 1024.0);
                 const double cand_vram_mb =
@@ -648,6 +649,13 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
 
     uint32_t next_out = 0;
     Ds41CancelGate gate{tp.get(), true};
+    auto drain_super_streams = [&]() noexcept {
+        // release_prefill_borrow can destroy the workspace before an exception reaches here.
+        if (const auto *live = super_pf_work.get()) {
+            if (live->h2d_stream) (void)cudaStreamSynchronize(live->h2d_stream.get());
+            if (live->d2h_stream) (void)cudaStreamSynchronize(live->d2h_stream.get());
+        }
+    };
     try {
         std::vector<uint8_t> img_mask;
         const bool has_img = pf_session.active && build_window_image_mask(pf_session.images, wpos, total, img_mask);
@@ -694,6 +702,15 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         int row_pref_wi = -1;
         int row_pref_slot = 0;
         bool row_ev_used[2] = {false, false};
+        auto record_row_upload = [&](int slot) {
+            if (slot == 0) {
+                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording pinned row upload");
+            }
+            if (sp.row_ev[slot]) {
+                ds41_check(cudaEventRecord(sp.row_ev[slot].get(), s()), "recording super-window row slot event");
+                row_ev_used[slot] = true;
+            }
+        };
 
         bool h2d_slot_used[2] = {false, false};
         int h2d_slot_cur = 0;
@@ -706,7 +723,6 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         bool h2d_pending = false;
         int dev_id = 0;
         ds41_check(cudaGetDevice(&dev_id), "querying CUDA device");
-        SuperPipeWorker h2d_worker(dev_id), d2h_worker(dev_id), row_worker(dev_id);
         std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, Ds41PipeEventFree> wi0_route_ev;
         {
             cudaEvent_t ev = nullptr;
@@ -716,67 +732,9 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         struct PrefillAdmitGuard {
             HostExpertTier *ht = nullptr;
             ~PrefillAdmitGuard() {
-                if (ht) ht->finish_prefill_admit_free(/*abort_unclaimed=*/true);
+                if (ht) ht->abort_prefill_admit_free();
             }
         } admit_guard{host_tier_enabled_in_bank ? host_tier.get() : nullptr};
-
-        auto wait_row_pref = [&]() {
-            if (row_pref_kind != RowPrefKind::None) {
-                row_worker.wait();
-                row_pref_kind = RowPrefKind::None;
-                row_pref_layer = -1;
-                row_pref_wi = -1;
-            }
-        };
-
-        auto kick_embed_pref = [&](int wi_idx, int slot) {
-            if (!row_buf[0] || !row_buf[1] || lo != 0 || wi_idx < 0 || wi_idx >= M) return;
-            const int target_woff = subs[size_t(wi_idx)].first;
-            const int target_nw = subs[size_t(wi_idx)].second;
-            if (size_t(target_nw) * size_t(H) > row_cap_elems) return;
-            wait_row_pref();
-            const bool wait_ev = row_ev_used[slot];
-            row_ev_used[slot] = false;
-            row_pref_kind = RowPrefKind::Embed;
-            row_pref_layer = 0;
-            row_pref_wi = wi_idx;
-            row_pref_slot = slot;
-            row_worker.start([&, target_woff, target_nw, slot, wait_ev] {
-                if (wait_ev) ds41_check(cudaEventSynchronize(sp.row_ev[slot].get()), "waiting for embed row slot");
-                embedding.gather_f32(emb_rows.data() + size_t(target_woff), size_t(target_nw), row_buf[slot],
-                                     reference_quant);
-            });
-        };
-
-        auto kick_engram_pref = [&](int target_l, int wi_idx, int slot) {
-            if (!row_buf[0] || !row_buf[1] || !engram.is_open() || hashes.empty()) return;
-            if (target_l < lo || target_l >= hi || wi_idx < 0 || wi_idx >= M) return;
-            if (!local[size_t(target_l - lo)].engram_gate) return;
-            const int target_woff = subs[size_t(wi_idx)].first;
-            const int target_nw = subs[size_t(wi_idx)].second;
-            const int target_attn_chunk = std::min(target_nw, pf.attn_chunk);
-            const size_t target_eff_q = size_t(std::min(target_nw, target_attn_chunk)) * size_t(heads) * size_t(D);
-            const size_t target_eng_elems = size_t(target_nw) * engram_w_cfg;
-            if (target_eng_elems > row_cap_elems || target_eng_elems > target_eff_q ||
-                size_t(hc + 1) * size_t(H) > target_eff_q) {
-                return;
-            }
-            const int eidx = cfg.engram_index(target_l);
-            const int cols = cfg.engram_cols;
-            const int64_t *layer_hashes =
-                hashes.data() + (size_t(eidx) * size_t(total) + size_t(target_woff)) * size_t(cols);
-            wait_row_pref();
-            const bool wait_ev = row_ev_used[slot];
-            row_ev_used[slot] = false;
-            row_pref_kind = RowPrefKind::Engram;
-            row_pref_layer = target_l;
-            row_pref_wi = wi_idx;
-            row_pref_slot = slot;
-            row_worker.start([&, layer_hashes, target_nw, cols, slot, wait_ev] {
-                if (wait_ev) ds41_check(cudaEventSynchronize(sp.row_ev[slot].get()), "waiting for engram row slot");
-                engram.gather_f32(layer_hashes, size_t(target_nw) * size_t(cols), row_buf[slot], reference_quant);
-            });
-        };
 
         auto upload_topk_ids = [&](const int *src, int nw, const char *what) {
             const size_t total_elems = size_t(nw) * size_t(cfg.indexer_top_k);
@@ -868,20 +826,87 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             }
         };
 
+        // Join the workers before destroying the closures and state their jobs reference.
+        std::optional<SuperPipeWorker> h2d_worker;
+        std::optional<SuperPipeWorker> d2h_worker;
+        std::optional<SuperPipeWorker> row_worker;
+
+        auto wait_row_pref = [&]() {
+            if (row_pref_kind != RowPrefKind::None) {
+                row_worker->wait();
+                row_pref_kind = RowPrefKind::None;
+                row_pref_layer = -1;
+                row_pref_wi = -1;
+            }
+        };
+
+        auto kick_embed_pref = [&](int wi_idx, int slot) {
+            if (!row_buf[0] || !row_buf[1] || lo != 0 || wi_idx < 0 || wi_idx >= M) return;
+            const int target_woff = subs[size_t(wi_idx)].first;
+            const int target_nw = subs[size_t(wi_idx)].second;
+            if (size_t(target_nw) * size_t(H) > row_cap_elems) return;
+            wait_row_pref();
+            const bool wait_ev = row_ev_used[slot];
+            row_ev_used[slot] = false;
+            row_pref_kind = RowPrefKind::Embed;
+            row_pref_layer = 0;
+            row_pref_wi = wi_idx;
+            row_pref_slot = slot;
+            if (!row_worker) row_worker.emplace(dev_id);
+            row_worker->start([&, target_woff, target_nw, slot, wait_ev] {
+                if (wait_ev) ds41_check(cudaEventSynchronize(sp.row_ev[slot].get()), "waiting for embed row slot");
+                embedding.gather_f32(emb_rows.data() + size_t(target_woff), size_t(target_nw), row_buf[slot],
+                                     reference_quant);
+            });
+        };
+
+        auto kick_engram_pref = [&](int target_l, int wi_idx, int slot) {
+            if (!row_buf[0] || !row_buf[1] || !engram.is_open() || hashes.empty()) return;
+            if (target_l < lo || target_l >= hi || wi_idx < 0 || wi_idx >= M) return;
+            if (!local[size_t(target_l - lo)].engram_gate) return;
+            const int target_woff = subs[size_t(wi_idx)].first;
+            const int target_nw = subs[size_t(wi_idx)].second;
+            const int target_attn_chunk = std::min(target_nw, pf.attn_chunk);
+            const size_t target_eff_q = size_t(std::min(target_nw, target_attn_chunk)) * size_t(heads) * size_t(D);
+            const size_t target_eng_elems = size_t(target_nw) * engram_w_cfg;
+            if (target_eng_elems > row_cap_elems || target_eng_elems > target_eff_q ||
+                size_t(hc + 1) * size_t(H) > target_eff_q) {
+                return;
+            }
+            const int eidx = cfg.engram_index(target_l);
+            const int cols = cfg.engram_cols;
+            const int64_t *layer_hashes =
+                hashes.data() + (size_t(eidx) * size_t(total) + size_t(target_woff)) * size_t(cols);
+            wait_row_pref();
+            const bool wait_ev = row_ev_used[slot];
+            row_ev_used[slot] = false;
+            row_pref_kind = RowPrefKind::Engram;
+            row_pref_layer = target_l;
+            row_pref_wi = wi_idx;
+            row_pref_slot = slot;
+            if (!row_worker) row_worker.emplace(dev_id);
+            row_worker->start([&, layer_hashes, target_nw, cols, slot, wait_ev] {
+                if (wait_ev) ds41_check(cudaEventSynchronize(sp.row_ev[slot].get()), "waiting for engram row slot");
+                engram.gather_f32(layer_hashes, size_t(target_nw) * size_t(cols), row_buf[slot], reference_quant);
+            });
+        };
+
         auto kick_h2d = [&](int wi_idx) {
             if (d2h_active_wi == wi_idx) {
-                d2h_worker.wait();
+                d2h_worker->wait();
                 d2h_active_wi = -1;
             }
             const bool wait_free = in_free_pending;
             in_free_pending = false;
-            h2d_worker.start([&, wi_idx, wait_free] { run_h2d_job(wi_idx, wait_free); });
+            if (!h2d_worker) h2d_worker.emplace(dev_id);
+            h2d_worker->start([&, wi_idx, wait_free] { run_h2d_job(wi_idx, wait_free); });
             h2d_pending = true;
         };
 
         auto kick_d2h = [&](int wi_idx) {
             d2h_active_wi = wi_idx;
-            d2h_worker.start([&, wi_idx] { run_d2h_job(wi_idx); });
+            if (!d2h_worker) d2h_worker.emplace(dev_id);
+            d2h_worker->start([&, wi_idx] { run_d2h_job(wi_idx); });
         };
 
         Ds41CkvF16Cache ckv_f16_cache{sp.ckv_f16, sp.ckv_f16_cap_rows, -1, 0};
@@ -992,11 +1017,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                             ds41_check(cudaMemcpyAsync(pf.y, row_buf[b], emb_elems * sizeof(float),
                                                        cudaMemcpyHostToDevice, s()),
                                        "uploading super-window embeddings");
-                            ds41_check(cudaEventRecord(sp.row_ev[b].get(), s()), "recording super-window row slot event");
-                            row_ev_used[b] = true;
-                            if (b == 0) {
-                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window embedding upload");
-                            }
+                            record_row_upload(b);
                             if (wi + 1 < M) {
                                 kick_embed_pref(wi + 1, 1 - b);
                             } else if (l + 1 < hi && local[size_t(l + 1 - lo)].engram_gate) {
@@ -1009,7 +1030,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                             ds41_check(cudaMemcpyAsync(pf.y, emb_buf, emb_elems * sizeof(float),
                                                        cudaMemcpyHostToDevice, s()),
                                        "uploading super-window embeddings");
-                            ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window embedding upload");
+                            record_row_upload(0);
                         }
                         if (has_img) inject_window_image_embeddings(pf_session.images, sub_wpos, nw, pf.y);
                         ds41_broadcast_embed(pf.y, pf.h, hc, H, nw, s());
@@ -1072,7 +1093,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                     } else {
                         if (sp.pipe_ready) {
                             if (h2d_pending) {
-                                h2d_worker.wait();
+                                h2d_worker->wait();
                                 h2d_pending = false;
                             }
                             ds41_check(cudaStreamWaitEvent(s(), sp.pipe_ev_in_done.get(), 0),
@@ -1157,13 +1178,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                 ds41_check(cudaMemcpyAsync(pf.q, row_buf[b], eng_elems * sizeof(float),
                                                            cudaMemcpyHostToDevice, s()),
                                            "uploading super-window Engram rows");
-                                ds41_check(cudaEventRecord(sp.row_ev[b].get(), s()),
-                                           "recording super-window Engram slot event");
-                                row_ev_used[b] = true;
-                                if (b == 0) {
-                                    ds41_check(cudaEventRecord(rows_done.get(), s()),
-                                               "recording super-window Engram upload");
-                                }
+                                record_row_upload(b);
                                 if (wi + 1 < M) kick_engram_pref(l, wi + 1, 1 - b);
                             } else if (row_buf[0] && row_buf[1] && eng_elems <= row_cap_elems) {
                                 wait_row_pref();
@@ -1176,10 +1191,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                 ds41_check(cudaMemcpyAsync(pf.q, row_buf[0], eng_elems * sizeof(float),
                                                            cudaMemcpyHostToDevice, s()),
                                            "uploading super-window Engram rows");
-                                ds41_check(cudaEventRecord(sp.row_ev[0].get(), s()),
-                                           "recording super-window Engram slot event");
-                                row_ev_used[0] = true;
-                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window Engram upload");
+                                record_row_upload(0);
                                 if (wi + 1 < M) kick_engram_pref(l, wi + 1, 1);
                             } else {
                                 wait_row_pref();
@@ -1188,7 +1200,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                 ds41_check(cudaMemcpyAsync(pf.q, eng_buf, eng_elems * sizeof(float),
                                                            cudaMemcpyHostToDevice, s()),
                                            "uploading super-window Engram rows");
-                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window Engram upload");
+                                record_row_upload(0);
                             }
                             const int eng_step = int(std::min<size_t>(size_t(nw), eff_q / (size_t(hc + 1) * H)));
                             for (int d = 0; d < nw; d += eng_step) {
@@ -1207,7 +1219,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                                 ds41_check(cudaMemcpyAsync(engram_input, eng_buf, elems * sizeof(float),
                                                            cudaMemcpyHostToDevice, s()),
                                            "uploading super-window Engram rows");
-                                ds41_check(cudaEventRecord(rows_done.get(), s()), "recording super-window Engram upload");
+                                record_row_upload(0);
                                 project_with_dequant(w.engram.mat, engram_input, engram_output, nd, pre_dq);
                                 ds41_engram_apply(pf.h + size_t(d) * h_stride, engram_output, w.engram_gate, hc, H,
                                                   cfg.rms_eps, nd, s(), d_engram_skip ? d_engram_skip + d : nullptr);
@@ -1265,7 +1277,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         } else {
                             if (sp.pipe_ready) {
                                 if (d2h_active_wi >= 0) {
-                                    d2h_worker.wait();
+                                    d2h_worker->wait();
                                     d2h_active_wi = -1;
                                 }
                                 ds41_f32_to_bf16(pf.h, sp.dev_h_out, size_t(nw) * h_stride, s());
@@ -1295,7 +1307,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         } else {
                             if (sp.h_bf16) {
                                 if (sp.pipe_ready && d2h_active_wi >= 0) {
-                                    d2h_worker.wait();
+                                    d2h_worker->wait();
                                     d2h_active_wi = -1;
                                 }
                                 ds41_f32_to_bf16(pf.h + size_t(nw - 1) * h_stride, sp.dev_h_out, h_stride, s());
@@ -1349,7 +1361,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         } else {
                             if (sp.pipe_ready) {
                                 if (d2h_active_wi >= 0) {
-                                    d2h_worker.wait();
+                                    d2h_worker->wait();
                                     d2h_active_wi = -1;
                                 }
                                 ds41_f32_to_bf16(pf.h, sp.dev_h_out, size_t(nw) * h_stride, s());
@@ -1395,7 +1407,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         } else {
                             if (sp.h_bf16) {
                                 if (sp.pipe_ready && d2h_active_wi >= 0) {
-                                    d2h_worker.wait();
+                                    d2h_worker->wait();
                                     d2h_active_wi = -1;
                                 }
                                 ds41_f32_to_bf16(pf.h + size_t(nw - 1) * h_stride, sp.dev_h_out, h_stride, s());
@@ -1467,7 +1479,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 }
                 sub_tick(sub_prof.shared_exp_ms, t_sh);
             }
-            if (admit_kicked) host_tier->finish_prefill_admit_free(/*abort_unclaimed=*/false);
+            if (admit_kicked) host_tier->finish_prefill_admit_free();
             if (layer_banked) {
                 if (row_pref_kind == RowPrefKind::None && l + 1 < hi && local[size_t(l + 1 - lo)].engram_gate) {
                     const int slot = (row_ev_used[0] && !row_ev_used[1]) ? 1 : 0;
@@ -1498,11 +1510,11 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
 
         wait_row_pref();
         if (d2h_active_wi >= 0) {
-            d2h_worker.wait();
+            d2h_worker->wait();
             d2h_active_wi = -1;
         }
         if (h2d_pending) {
-            h2d_worker.wait();
+            h2d_worker->wait();
             h2d_pending = false;
         }
 
@@ -1676,8 +1688,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                          sub_prof.shared_exp_ms, sub_prof.super_d2h_ms, sub_prof.routed_moe_ms);
         }
     } catch (const PrefillCancelled &) {
-        if (sp.h2d_stream) (void)cudaStreamSynchronize(sp.h2d_stream.get());
-        if (sp.d2h_stream) (void)cudaStreamSynchronize(sp.d2h_stream.get());
+        drain_super_streams();
         finish_prefill_cancel(gate.broadcast);
         throw;
     } catch (...) {
@@ -1685,8 +1696,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         first_logits_ready = false;
         clear_session_state();
         if (tp) tp->shutdown();
-        if (sp.h2d_stream) (void)cudaStreamSynchronize(sp.h2d_stream.get());
-        if (sp.d2h_stream) (void)cudaStreamSynchronize(sp.d2h_stream.get());
+        drain_super_streams();
         const bool drained = drain_streams();
         if (pf_work) pf_work->cpu_out_pending = false;
         super_pf_work.reset();

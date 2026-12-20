@@ -410,6 +410,9 @@ void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int
         ds41_check(cudaMemcpyAsync(pf.xh, whole_xh + size_t(d) * H, size_t(nd) * H * sizeof(__half),
                                    cudaMemcpyDeviceToDevice, e.s()),
                    "staging shared expert activations");
+        if (!w.shared_gate.mat.fmt || !w.shared_up.mat.fmt) {
+            common::half_to_f32(pf.xh, pf.y, nd * H, e.s());
+        }
         run_prefill_shared_expert_sublayer(e, w, l, nd, pf.attn_chunk, pf);
         ds41_check(cudaMemcpyAsync(whole_y + size_t(d) * H, pf.y, size_t(nd) * H * sizeof(float),
                                    cudaMemcpyDeviceToDevice, e.s()),
