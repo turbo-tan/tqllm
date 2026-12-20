@@ -732,11 +732,13 @@ int main(int argc, char ** argv) {
         // header first; only a tqSense file needs the tensor table here (an RCO type-42 GGUF has none of its keys, #225)
         std::unique_ptr<tqllm::GgufFile> gf_opt;
         bool is_tqsense_file = false;
+        std::string model_arch;
         if (is_gguf) {
             const auto hdr = tqllm::gguf_open(model_path, tqllm::GgufDialect::Metadata);
             is_tqsense_file = tqllm::is_tqsense(hdr);
             if (is_tqsense_file) gf_opt = std::make_unique<tqllm::GgufFile>(tqllm::gguf_open(model_path));
             const std::string arch = hdr.has("general.architecture") ? hdr.str("general.architecture") : std::string{};
+            model_arch = arch;
             if (tqllm::auto_drafter_wanted(arch, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np,
                                            tqllm::fitq::is_fitq_source(model_path))) {
                 const auto & f = *tqllm::auto_drafter_for(arch);
@@ -756,7 +758,19 @@ int main(int argc, char ** argv) {
             std::ifstream mi("/proc/meminfo");
             const std::string meminfo((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
             if (integrated && !meminfo.empty()) {
-                const uint64_t need = tqllm::model_files_bytes(model_path) + tqllm::model_files_bytes(engine.draft_model);
+                uint64_t need = tqllm::model_files_bytes(model_path) + tqllm::model_files_bytes(engine.draft_model);
+                if (model_arch == "deepseek41") {  // streams Engram + banks experts: count only what must stay resident
+                    const auto full = tqllm::gguf_open(model_path);
+                    uint64_t nvme_streamed = 0, banked_routed = 0;
+                    for (const auto & [name, t] : full.tensors) {
+                        const int c = tqllm::ds41_stream_class(name, uint32_t(t.type));
+                        if (c == 1) nvme_streamed += t.bytes;
+                        else if (c == 2) banked_routed += t.bytes;
+                    }
+                    need = tqllm::streaming_resident_need(tqllm::model_files_bytes(model_path), nvme_streamed,
+                                                        banked_routed) +
+                           tqllm::model_files_bytes(engine.draft_model);
+                }
                 const std::string why = tqllm::unified_memory_refusal(tqllm::meminfo_available(meminfo), need);
                 if (!why.empty()) throw std::runtime_error(why);
             }

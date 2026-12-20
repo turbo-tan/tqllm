@@ -47,6 +47,11 @@ int main() {
     check(!tqllm::unified_memory_refusal(20 * G, tqllm::streaming_resident_need(216 * G, 103 * G, 111 * G, 32 * G)).empty(),
           "crowded GB10, 32 GB DeepSeek budget: refused");
 
+    check(tqllm::ds41_stream_class("per_layer_token_embd.weight", 12) == 1, "ds41: Engram table is NVMe-streamed");
+    check(tqllm::ds41_stream_class("blk.3.ffn_down_exps.weight", 29) == 2, "ds41: quantised routed experts are banked");
+    check(tqllm::ds41_stream_class("blk.3.ffn_up_exps.weight", 0) == 0, "ds41: F32 experts stay resident");
+    check(tqllm::ds41_stream_class("blk.3.ffn_down_shexp.weight", 29) == 0, "ds41: shared expert stays resident");
+
     fs::remove_all(d);
     if (failures) return 1;
     std::puts("load_guard: ok");
