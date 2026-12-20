@@ -1636,6 +1636,60 @@ void test_super_prefill_plan() {
                       tqllm::ds41_super_prefill_host_bytes(s, 65536, false),
               "super prefill plan: h_bf16 shrinks host_bytes and unlocks 128K single-sweep");
     }
+    // 6. Super-borrowable bank bytes and unified VRAM-state / pipelined BF16 selection planner.
+    {
+        check(tqllm::ds41_super_borrowable_bank_bytes({GiB}, 256 * MiB) == 0,
+              "super borrowable: <2 active banks returns 0");
+        check(tqllm::ds41_super_borrowable_bank_bytes(std::vector<size_t>(10, GiB), 256 * MiB) == 9 * GiB - 256 * MiB,
+              "super borrowable: 10 active banks keeps 1 and lends 9 minus temp bank");
+        check(tqllm::ds41_super_borrowable_bank_bytes(std::vector<size_t>(25, GiB), 256 * MiB) == 23 * GiB - 256 * MiB,
+              "super borrowable: 25 active banks keeps 2 and lends 23 minus temp bank");
+
+        const size_t dev32_stream = tqllm::ds41_super_prefill_dev_bytes(s, 32768, false);
+        const size_t vram32_notk = tqllm::ds41_super_prefill_vram_state_bytes(s, 32768, false);
+        const size_t vram32_tk = tqllm::ds41_super_prefill_vram_state_bytes(s, 32768, true);
+        const size_t pipe_dev = tqllm::ds41_super_prefill_pipe_dev_bytes(s, 4096);
+        check(vram32_tk > vram32_notk && pipe_dev == 256 * MiB,
+              "super selection sizing: topk adds VRAM bytes and pipe_dev equals 2 * win_cap * hc * H * 2B");
+
+        // Ample avail_h_vram selects VRAM-resident BF16 state + topk in VRAM.
+        const auto sel_vram_tk = tqllm::ds41_choose_super_prefill_selection(
+            s, 32768, 4096, 8 * GiB, dev32_stream + vram32_tk + tqllm::kDs41AllocSlack, 40 * GiB, false);
+        check(sel_vram_tk.super_cap == 32768 && sel_vram_tk.h_in_vram && sel_vram_tk.topk_in_vram &&
+                  sel_vram_tk.dev_bytes == dev32_stream + vram32_tk &&
+                  sel_vram_tk.host_bytes == tqllm::ds41_super_prefill_host_bytes_vram_state(s, 32768, true),
+              "super selection: fits h_in_vram + topk_in_vram when avail_h_vram covers both");
+
+        // Tighter avail_h_vram drops topk to host while keeping h_in_vram.
+        const auto sel_vram_only = tqllm::ds41_choose_super_prefill_selection(
+            s, 32768, 4096, 8 * GiB, dev32_stream + vram32_notk + tqllm::kDs41AllocSlack, 40 * GiB, false);
+        check(sel_vram_only.super_cap == 32768 && sel_vram_only.h_in_vram && !sel_vram_only.topk_in_vram &&
+                  sel_vram_only.host_bytes == tqllm::ds41_super_prefill_host_bytes_vram_state(s, 32768, false),
+              "super selection: keeps h_in_vram and spills topk to host when VRAM is tight for topk");
+
+        // Insufficient avail_h_vram falls back to pipelined BF16 host staging with pipe_dev accounted in dev_bytes.
+        const auto sel_pipe = tqllm::ds41_choose_super_prefill_selection(
+            s, 32768, 4096, 4 * GiB, 1 * GiB, 40 * GiB, false);
+        check(sel_pipe.super_cap == 32768 && !sel_pipe.h_in_vram && !sel_pipe.topk_in_vram &&
+                  sel_pipe.dev_bytes == tqllm::ds41_super_prefill_dev_bytes(s, 32768, sel_pipe.use_down_b) + pipe_dev &&
+                  sel_pipe.host_bytes == tqllm::ds41_super_prefill_host_bytes(s, 32768, true),
+              "super selection: falls back to pipelined BF16 host staging and budgets pipe_dev");
+
+        // If avail_extra_vram cannot fit dev_stream + pipe_dev + slack, declines cleanly to win_cap.
+        const size_t min_8k_no_pipe = tqllm::ds41_super_prefill_dev_bytes(s, 8192, false) + tqllm::kDs41AllocSlack;
+        const auto sel_decline = tqllm::ds41_choose_super_prefill_selection(
+            s, 32768, 4096, min_8k_no_pipe, min_8k_no_pipe, 40 * GiB, false);
+        check(sel_decline.super_cap == 4096 && sel_decline.dev_bytes == 0 && sel_decline.host_bytes == 0,
+              "super selection: declines cleanly when pipe_dev does not fit in VRAM");
+
+        // TP agreed re-plan upgrades from host-staged to h_in_vram when agreed cap is smaller.
+        const size_t dev16_vram = tqllm::ds41_super_prefill_dev_bytes(s, 16384, false) +
+                                  tqllm::ds41_super_prefill_vram_state_bytes(s, 16384, true) + tqllm::kDs41AllocSlack;
+        const auto sel_agreed = tqllm::ds41_plan_super_prefill_for_cap(
+            s, 16384, 4096, 4 * GiB, dev16_vram, 40 * GiB, false);
+        check(sel_agreed.super_cap == 16384 && sel_agreed.h_in_vram && sel_agreed.topk_in_vram,
+              "super selection: TP agreed re-plan upgrades smaller cap to VRAM-resident state");
+    }
 }
 
 void test_super_prefill_dspark_and_subwin() {

@@ -1043,23 +1043,244 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
     check(cudaDeviceSynchronize());
 
     std::vector<uint16_t> b0(h_q.size()), b1(h_q.size()), bref(h_q.size());
+    std::vector<float> got_f(h_q.size());
+    std::vector<uint16_t> h_swa_q(h_swa.size()), h_ckv_q(h_ckv.size());
     check(cudaMemcpy(b0.data(), d_out_h0, b0.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
     check(cudaMemcpy(b1.data(), d_out_h1, b1.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
     check(cudaMemcpy(bref.data(), d_ref_h, bref.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(got_f.data(), d_ref_f, got_f.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(h_swa_q.data(), d_swa_h, h_swa_q.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(h_ckv_q.data(), d_ckv_h, h_ckv_q.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    auto h16_to_f = [](uint16_t bits) -> float {
+        __half h;
+        std::memcpy(&h, &bits, 2);
+        return __half2float(h);
+    };
     if (b0 != b1) throw std::runtime_error("h32 fused fp8 ckv_f16 != inline fp4");
     for (size_t i = 0; i < b1.size(); ++i) {
-        if (b1[i] != bref[i]) {
-            __half h1, hr;
-            std::memcpy(&h1, &b1[i], 2);
-            std::memcpy(&hr, &bref[i], 2);
-            if (std::fabs(__half2float(h1) - __half2float(hr)) > 1e-4f)
-                throw std::runtime_error("h32 fused fp8 mismatch vs reference");
+        const float f1 = h16_to_f(b1[i]), fr = h16_to_f(bref[i]);
+        if (!std::isfinite(got_f[i]) || !std::isfinite(f1) || !std::isfinite(fr))
+            throw std::runtime_error("h32 fused fp8 produced non-finite output");
+        if (b1[i] != bref[i] && std::fabs(f1 - fr) > 1e-4f)
+            throw std::runtime_error("h32 fused fp8 mismatch vs reference");
+    }
+
+    // Independent CPU FP64 attention + inverse RoPE oracle against both float MQA output and fused E4M3FN FP16 output.
+    double dot_h = 0.0, na_h = 0.0, nb_h = 0.0;
+    for (int t = 0; t < T; ++t) {
+        const int pos = pos0 + t;
+        const int n_swa = std::min(pos + 1, win);
+        const int p_start = pos + 1 - n_swa;
+        const int n_comp = std::min(h_cnt[t], max_topk);
+        const int total_kv = n_swa + n_comp;
+        std::vector<double> scores(static_cast<size_t>(total_kv));
+        std::vector<double> cpu_out(D);
+        for (int h = 0; h < nh; ++h) {
+            const float *qh = h_q.data() + (size_t(t) * nh + h) * D;
+            double m = double(h_sinks[h]);
+            for (int i = 0; i < n_swa; ++i) {
+                const uint16_t *row = h_swa_q.data() + size_t((p_start + i) % ring_cap) * D;
+                double acc = 0.0;
+                for (int d = 0; d < D; ++d) acc += double(qh[d]) * double(h16_to_f(row[d]));
+                scores[size_t(i)] = acc * double(scale);
+                m = std::max(m, scores[size_t(i)]);
+            }
+            for (int j = 0; j < n_comp; ++j) {
+                const uint16_t *row = h_ckv_q.data() + size_t(h_ids[size_t(t) * max_topk + j]) * D;
+                double acc = 0.0;
+                for (int d = 0; d < D; ++d) acc += double(qh[d]) * double(h16_to_f(row[d]));
+                scores[size_t(n_swa + j)] = acc * double(scale);
+                m = std::max(m, scores[size_t(n_swa + j)]);
+            }
+            double den = std::exp(double(h_sinks[h]) - m);
+            std::fill(cpu_out.begin(), cpu_out.end(), 0.0);
+            for (int i = 0; i < n_swa; ++i) {
+                const double w = std::exp(scores[size_t(i)] - m);
+                den += w;
+                const uint16_t *row = h_swa_q.data() + size_t((p_start + i) % ring_cap) * D;
+                for (int d = 0; d < D; ++d) cpu_out[d] += w * double(h16_to_f(row[d]));
+            }
+            for (int j = 0; j < n_comp; ++j) {
+                const double w = std::exp(scores[size_t(n_swa + j)] - m);
+                den += w;
+                const uint16_t *row = h_ckv_q.data() + size_t(h_ids[size_t(t) * max_topk + j]) * D;
+                for (int d = 0; d < D; ++d) cpu_out[d] += w * double(h16_to_f(row[d]));
+            }
+            const size_t base = (size_t(t) * nh + h) * D;
+            for (int d = 0; d < D; ++d) cpu_out[d] /= den;
+            // Inverse RoPE on tail [D - rd .. D) (d_ref_f had ds41_rope_tail applied in-place above).
+            for (int i = 0; i < rd / 2; ++i) {
+                const double ang = double(pos) * double(h_freqs[i]);
+                const double cv = std::cos(ang), sv = -std::sin(ang);
+                const int d0 = D - rd + 2 * i;
+                const double x0 = cpu_out[d0], x1 = cpu_out[d0 + 1];
+                cpu_out[d0] = x0 * cv - x1 * sv;
+                cpu_out[d0 + 1] = x0 * sv + x1 * cv;
+            }
+            for (int d = 0; d < D; ++d) {
+                if (std::fabs(double(got_f[base + d]) - cpu_out[d]) > 3e-3)
+                    throw std::runtime_error("h32 ckv_f16 MQA output diverges from CPU FP64 oracle");
+            }
+            for (int blk = 0; blk < D; blk += 32) {
+                double amax = 0.0;
+                for (int d = blk; d < blk + 32; ++d) amax = std::max(amax, std::fabs(cpu_out[d]));
+                const double tol = std::max(3e-3, 0.08 * amax);
+                for (int d = blk; d < blk + 32; ++d) {
+                    const double gv = double(h16_to_f(b1[base + d]));
+                    if (std::fabs(gv - cpu_out[d]) > tol)
+                        throw std::runtime_error("h32 fused inverse-RoPE+FP8 diverges from CPU FP64 oracle");
+                    dot_h += gv * cpu_out[d];
+                    na_h += gv * gv;
+                    nb_h += cpu_out[d] * cpu_out[d];
+                }
+            }
         }
     }
+    if (!(na_h > 0.0 && nb_h > 0.0 && dot_h / std::sqrt(na_h * nb_h) > 0.998))
+        throw std::runtime_error("h32 fused inverse-RoPE+FP8 low cosine vs CPU FP64 oracle");
     check(cudaFree(d_q)); check(cudaFree(d_s)); check(cudaFree(d_swa_f)); check(cudaFree(d_ckv_f));
     check(cudaFree(d_freqs)); check(cudaFree(d_ref_f)); check(cudaFree(d_swa_h)); check(cudaFree(d_ckv_h));
     check(cudaFree(d_out_h0)); check(cudaFree(d_out_h1)); check(cudaFree(d_ref_h)); check(cudaFree(d_ckv4));
     check(cudaFree(d_ids)); check(cudaFree(d_cnt));
+}
+
+void test_idx_score_tc_f16_t4() {
+    if (!tqllm::has_mma_m16n8()) return;
+    constexpr int T = 5, idx_h = 32, idx_d = 128, ratio = 2, pos0 = 250, B = 8;
+    const int max_valid = (pos0 + T) / ratio;
+    const int stride = ((max_valid + 15) / 16) * 16;
+    const int n_blk = (max_valid + B - 1) / B;
+    std::mt19937 rng(20261220);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> h_iq(size_t(T) * idx_h * idx_d), h_iw(size_t(T) * idx_h), h_ik(size_t(max_valid) * idx_d);
+    for (float &v : h_iq) v = dist(rng);
+    for (float &v : h_iw) v = dist(rng) * 0.25f;
+    for (float &v : h_ik) v = dist(rng);
+    std::vector<uint8_t> h_cand(size_t(T) * size_t(n_blk), 0);
+    for (int t = 0; t < T; ++t)
+        for (int b = 0; b < n_blk; ++b) h_cand[size_t(t) * n_blk + b] = ((b + t) % 3 != 0) ? 1u : 0u;
+
+    float *d_iq = nullptr, *d_iw = nullptr, *d_ik_f = nullptr, *d_sc_f16 = nullptr, *d_sc_fp4 = nullptr;
+    uint8_t *d_ik4 = nullptr, *d_cand = nullptr;
+    __half *d_ik_h = nullptr;
+    check(cudaMalloc(&d_iq, h_iq.size() * sizeof(float)));
+    check(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)));
+    check(cudaMalloc(&d_ik_f, h_ik.size() * sizeof(float)));
+    check(cudaMalloc(&d_ik4, size_t(max_valid) * tqllm_cuda::ds41_fp4_row_bytes(idx_d, 16)));
+    check(cudaMalloc(&d_ik_h, size_t(max_valid) * idx_d * sizeof(__half)));
+    check(cudaMalloc(&d_cand, h_cand.size()));
+    check(cudaMalloc(&d_sc_f16, size_t(T) * stride * sizeof(float)));
+    check(cudaMalloc(&d_sc_fp4, size_t(T) * stride * sizeof(float)));
+
+    check(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_ik_f, h_ik.data(), h_ik.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_cand, h_cand.data(), h_cand.size(), cudaMemcpyHostToDevice));
+
+    tqllm_cuda::ds41_ckv_write_fp4(nullptr, d_ik_f, nullptr, d_ik4, 0, idx_d, 0, max_valid, nullptr);
+    if (!tqllm_cuda::ds41_dequant_ik_fp4_to_f16(d_ik4, d_ik_h, max_valid, idx_d, nullptr))
+        throw std::runtime_error("ds41_dequant_ik_fp4_to_f16 returned false");
+
+    std::vector<uint16_t> h_ik_q(size_t(max_valid) * idx_d);
+    check(cudaMemcpy(h_ik_q.data(), d_ik_h, h_ik_q.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    auto h16_to_f = [](uint16_t bits) -> float {
+        __half h;
+        std::memcpy(&h, &bits, 2);
+        return __half2float(h);
+    };
+
+    for (bool masked : {false, true}) {
+        if (!tqllm_cuda::ds41_idx_score_tc_fp4(d_iq, d_iw, d_ik4, masked ? d_cand : nullptr, d_sc_f16,
+                                               idx_h, idx_d, B, masked, ratio, pos0, max_valid, stride, n_blk,
+                                               T, nullptr, nullptr, d_ik_h) ||
+            !tqllm_cuda::ds41_idx_score_tc_fp4(d_iq, d_iw, d_ik4, masked ? d_cand : nullptr, d_sc_fp4,
+                                               idx_h, idx_d, B, masked, ratio, pos0, max_valid, stride, n_blk,
+                                               T, nullptr, nullptr, nullptr))
+            throw std::runtime_error("ds41_idx_score_tc_fp4 returned false");
+        check(cudaDeviceSynchronize());
+        std::vector<float> got_f16(size_t(T) * stride), got_fp4(size_t(T) * stride);
+        check(cudaMemcpy(got_f16.data(), d_sc_f16, got_f16.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(got_fp4.data(), d_sc_fp4, got_fp4.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            const int n = (pos0 + t + 1) / ratio;
+            for (int k = 0; k < n; ++k) {
+                const float a = got_f16[size_t(t) * stride + k];
+                const float b = got_fp4[size_t(t) * stride + k];
+                if (masked && h_cand[size_t(t) * n_blk + (k / B)] == 0) {
+                    if (a != -INFINITY || b != -INFINITY)
+                        throw std::runtime_error("idx_score_tc_f16_t4 masked score != -INFINITY");
+                    continue;
+                }
+                if (!std::isfinite(a) || !std::isfinite(b))
+                    throw std::runtime_error("idx_score_tc_f16_t4 non-finite score");
+                if (std::fabs(a - b) > 1e-4f)
+                    throw std::runtime_error("idx_score_tc_f16_t4 mismatch vs inline FP4 TC");
+                // Cross-check against CPU ReLU dot oracle (bounded for FP4 iq quantization).
+                double cpu_s = 0.0;
+                for (int h = 0; h < idx_h; ++h) {
+                    const float *qh = h_iq.data() + (size_t(t) * idx_h + h) * idx_d;
+                    const uint16_t *kr = h_ik_q.data() + size_t(k) * idx_d;
+                    double dot = 0.0;
+                    for (int d = 0; d < idx_d; ++d) dot += double(qh[d]) * double(h16_to_f(kr[d]));
+                    if (dot > 0.0) cpu_s += dot * double(h_iw[size_t(t) * idx_h + h]);
+                }
+                if (std::fabs(double(a) - cpu_s) > std::max(0.75, 0.35 * std::fabs(cpu_s)))
+                    throw std::runtime_error("idx_score_tc_f16_t4 diverges wildly from CPU oracle");
+            }
+        }
+    }
+    check(cudaFree(d_iq)); check(cudaFree(d_iw)); check(cudaFree(d_ik_f)); check(cudaFree(d_ik4));
+    check(cudaFree(d_ik_h)); check(cudaFree(d_cand)); check(cudaFree(d_sc_f16)); check(cudaFree(d_sc_fp4));
+}
+
+void test_radix_neg_inf_tie_fallback() {
+    // Regression for masked radix top-k early-exit returning prefix < float_to_sortable_u32(-INFINITY):
+    // 64 active blocks (512 keys = K) with 500 keys at 0.0f and 12 active keys at -INFINITY while
+    // masked-out block 0 (indices 0..7) also has -INFINITY. Exact lowest-index tie-breaking must
+    // fall back to dense scan and select 0..7 + 8..507 + 508..511 (i.e. 0..511), not 8..519.
+    constexpr int T = 1, H = 32, D = 128, B = 8, K = 512, ratio = 1, pos0 = 799;
+    constexpr int n = (pos0 + T) / ratio;  // 800 (100 blocks of 8)
+    constexpr int blocks = n / B;          // 100
+    std::vector<float> h_q(size_t(H) * D, 0.0f), h_w(H, 0.0f), h_keys(size_t(n) * D, 0.0f);
+    h_q[0] = 1.0f;
+    h_w[0] = -1e25f;
+    for (int k = 508; k < 520; ++k) h_keys[size_t(k) * D] = 1e20f;  // -> score = -INFINITY
+    std::vector<uint8_t> h_mask(blocks, 0u);
+    for (int b = 1; b <= 64; ++b) h_mask[b] = 1u;  // 64 active blocks = 512 active keys; block 0 masked out
+
+    float *d_q = nullptr, *d_w = nullptr, *d_k = nullptr, *d_sc = nullptr;
+    uint8_t *d_mask = nullptr;
+    int *d_ids = nullptr, *d_cnt = nullptr;
+    check(cudaMalloc(&d_q, h_q.size() * sizeof(float)));
+    check(cudaMalloc(&d_w, h_w.size() * sizeof(float)));
+    check(cudaMalloc(&d_k, h_keys.size() * sizeof(float)));
+    check(cudaMalloc(&d_sc, size_t(n) * sizeof(float)));
+    check(cudaMalloc(&d_mask, h_mask.size()));
+    check(cudaMalloc(&d_ids, size_t(K) * sizeof(int)));
+    check(cudaMalloc(&d_cnt, sizeof(int)));
+    check(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_k, h_keys.data(), h_keys.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(d_mask, h_mask.data(), h_mask.size(), cudaMemcpyHostToDevice));
+
+    tqllm_cuda::ds41_indexer_select(d_q, d_w, d_k, d_mask, nullptr, d_ids, d_cnt, d_sc, nullptr,
+                                    H, D, K, B, 2048, /*is_cand_src=*/false, /*use_cand_mask=*/true,
+                                    ratio, pos0, n, blocks, T, nullptr);
+    check(cudaDeviceSynchronize());
+
+    int cnt = 0;
+    std::vector<int> ids(K, -1);
+    check(cudaMemcpy(&cnt, d_cnt, sizeof(int), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(ids.data(), d_ids, size_t(K) * sizeof(int), cudaMemcpyDeviceToHost));
+    check(cudaFree(d_q)); check(cudaFree(d_w)); check(cudaFree(d_k)); check(cudaFree(d_sc));
+    check(cudaFree(d_mask)); check(cudaFree(d_ids)); check(cudaFree(d_cnt));
+
+    if (cnt != K) throw std::runtime_error("radix -INF tie fallback: wrong count");
+    for (int i = 0; i < K; ++i) {
+        if (ids[size_t(i)] != i)
+            throw std::runtime_error("radix -INF tie fallback missed dense lowest-index tie-break at i=" +
+                                     std::to_string(i) + " got=" + std::to_string(ids[size_t(i)]));
+    }
 }
 
 void test_pack_unpack_cand_bits() {
@@ -1215,6 +1436,8 @@ int main() {
         test_dspark_kernels();
         test_dspark_gpu_experts_supported();
         test_mqa_tc_h32_ckv_f16_and_fused_fp8();
+        test_idx_score_tc_f16_t4();
+        test_radix_neg_inf_tie_fallback();
         test_pack_unpack_cand_bits();
         test_hc_pre_rmsnorm_ss_and_mixes();
     } catch (const std::exception &e) {

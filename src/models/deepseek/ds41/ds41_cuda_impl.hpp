@@ -259,7 +259,6 @@ struct Ds41SuperPrefillWork {
     int win_cap = 0;
     int cand_stride = 0;
     bool use_down_b = false;
-    bool h_bf16 = false;
     bool h_in_vram = false;
     bool topk_in_vram = false;
     bool cand_in_vram = false;
@@ -295,7 +294,6 @@ struct Ds41SuperPrefillWork {
     __nv_bfloat16 *dev_h_in = nullptr;
     __nv_bfloat16 *dev_h_out = nullptr;
 
-    float *h_host = nullptr;
     __nv_bfloat16 *h_bf16_host = nullptr;
     float *pre_host = nullptr;
     float *post_host = nullptr;
@@ -893,6 +891,9 @@ struct Ds41Cuda final : Engine {
                           bool is_prefill_chunk = false);
     uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr,
                      bool is_prefill = false, bool need_logits_on_rank0 = true, bool client = false);
+    uint32_t finish_prefill_window_tail(const uint32_t *ids, int wpos, int tokens, bool do_sample,
+                                        uint32_t cached, uint32_t full_total, int last_h_row,
+                                        int dspark_keep_start, int dspark_keep_n, Ds41PrefillWork &pf);
     uint32_t prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,
                                         uint32_t cached, uint32_t full_total, Ds41PrefillWork &pf,
                                         Ds41PrefillBorrow &borrow);

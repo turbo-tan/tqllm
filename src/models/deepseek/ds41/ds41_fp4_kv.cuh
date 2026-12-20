@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #ifdef __CUDACC__
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #endif
 
@@ -28,6 +29,58 @@ DS41_FP4_HD constexpr size_t ds41_fp4_row_bytes(int dim, int blk) {
 #undef DS41_FP4_HD
 
 #ifdef __CUDACC__
+
+__device__ __forceinline__ float ds41_round_e4m3fn_dev(float x) {
+    const uint32_t u = __float_as_uint(x);
+    const uint32_t au = u & 0x7FFFFFFFu;
+    if (au >= 0x7F800000u) return x;  // NaN / Inf
+    const uint32_t sign = u & 0x80000000u;
+    if (au >= 0x43E00000u) return __uint_as_float(sign | 0x43E00000u);  // clamp to +-448.0f
+    if (au >= 0x3C800000u) {
+        // Normal E4M3 range [2^-6, 448): round mantissa to 3 bits (ties-to-even); carry increments exponent cleanly.
+        uint32_t rounded = (au + 0x0007FFFFu + ((au >> 20) & 1u)) & 0xFFF00000u;
+        if (rounded > 0x43E00000u) rounded = 0x43E00000u;
+        return __uint_as_float(sign | rounded);
+    }
+    const float best = rintf(__uint_as_float(au) * 512.0f) * 0.001953125f;
+    return __uint_as_float(sign | __float_as_uint(best));
+}
+
+// Exact E8M0 power-of-2 ceiling scale s = 2^ceil(log2(q)) and exact reciprocal inv_s = 1/s
+// for finite positive normal floats q in [2^-126, 2^126).
+__device__ __forceinline__ void ds41_ceil_pow2_scale_inv(float q, float & s, float & inv_s) {
+    const uint32_t qu = __float_as_uint(q);
+    if (qu >= 0x00800000u && qu < 0x7E800000u) {
+        const uint32_t su = (qu + 0x007FFFFFu) & 0x7F800000u;
+        s = __uint_as_float(su);
+        inv_s = __uint_as_float(0x7F000000u - su);
+    } else {
+        s = exp2f(ceilf(log2f(q)));
+        inv_s = 1.0f / s;
+    }
+}
+
+// Clamp finite values to the FP16 representable range so outlier inputs never convert to +/-Inf
+// and trigger Inf * 0 -> NaN in Tensor Core MMA. Preserves non-finite sentinels if already present.
+__device__ __forceinline__ float ds41_clamp_h16(float x) {
+    return isfinite(x) ? fminf(fmaxf(x, -65504.0f), 65504.0f) : x;
+}
+
+// Positive E4M3FN scale decode to exact FP16 (codes 1..126 are exact FP16 normals; 127 is +Inf sentinel).
+__device__ __forceinline__ __half ds41_decode_e4m3_pos_h(uint32_t u) {
+    u &= 0x7fu;
+    if (u == 127u) {
+        const uint16_t inf_h = 0x7c00u;
+        return *reinterpret_cast<const __half *>(&inf_h);
+    }
+    const uint32_t e = u >> 3;
+    const uint32_t m = u & 7u;
+    if (e != 0u) {
+        const uint16_t bits = uint16_t(((e + 8u) << 10) | (m << 7));
+        return *reinterpret_cast<const __half *>(&bits);
+    }
+    return __float2half_rn(float(m) * (1.0f / 512.0f));
+}
 
 // Exact branchless E2M1 decode for all 16 4-bit codes, preserving -0.0f for code 8.
 __device__ __forceinline__ float ds41_decode_e2m1_f32(uint32_t c) {

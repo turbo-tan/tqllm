@@ -90,7 +90,7 @@ public:
         if (bytes && !memory) throw std::invalid_argument("host tier: no memory");
     }
     ~HostExpertTier() noexcept {
-        finish_prefill_admit_free(/*abort_unclaimed=*/true);
+        try { finish_prefill_admit_free(/*abort_unclaimed=*/true); } catch (...) {}
         pool_.reset();
         free_scratch();
     }
@@ -1042,7 +1042,8 @@ public:
         }
     }
     // Asynchronously admit missing experts into safe free blocks up to the layer's fair share using ReadPool,
-    // without blocking the caller thread. Returns true iff at least one background read was launched.
+    // without blocking the caller thread. Reserved blocks remain unpublished (ext-pinned) until commit in
+    // finish_prefill_admit_free(), so concurrent lookups never observe half-filled buffers and unrelated pins stay intact.
     bool start_prefill_admit_free(int layer, const std::vector<int> & ids) {
         if (prefill_admit_.active || cpu_lane_fetch_owner_ != nullptr || read_into_owner_ != nullptr ||
             !has_layer(layer) || ids.empty() || readers_ <= 1) {
@@ -1058,42 +1059,36 @@ public:
         const int share = c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
         std::vector<PrefillAdmitJob> jobs;
         jobs.reserve(ids.size());
+        std::vector<uint8_t> seen(size_t(experts_), 0u);
         struct AdmitGuard {
             HostTierIndex * idx;
             std::vector<PrefillAdmitJob> * jobs;
             bool armed = true;
             ~AdmitGuard() noexcept {
                 if (!armed) return;
-                for (const auto & j : *jobs) idx->drop(j.block);
-                idx->unpin_all();
+                for (const auto & j : *jobs) idx->cancel_reserved_admit(j.block);
             }
         } guard{&c.index, &jobs, true};
         for (int id : ids) {
-            if (id < 0 || id >= experts_) continue;
-            if (c.layer_count > 1 && c.index.layer_resident(layer) >= share) break;
+            if (id < 0 || id >= experts_ || seen[size_t(id)]) continue;
+            if (c.layer_count > 1 && c.index.layer_resident(layer) + int(jobs.size()) >= share) break;
             if (c.index.peek(layer, id) >= 0) continue;
-            bool evicted_live = false;
-            const int b = c.index.try_take_prefill_admit(
-                layer, id, /*allow_free=*/true, /*allow_released=*/false,
-                /*allow_cold_evict=*/false, evicted_live);
+            const int b = c.index.reserve_prefill_admit(/*allow_free=*/true, /*allow_released=*/false);
             if (b < 0) break;
+            seen[size_t(id)] = 1u;
             jobs.push_back({id, b, block(c, b)});
         }
         if (jobs.empty()) {
             guard.armed = false;
-            c.index.unpin_all();
             c.index.mark_layer_seen(layer);
             return false;
         }
-        c.index.mark_layer_seen(layer);
         start_pool_locked();
         ReadPool & p = *pool_;
         const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
         const size_t total_jobs = jobs.size() * P;
-        prefill_admit_.layer = layer;
-        prefill_admit_.jobs = std::move(jobs);
-        prefill_admit_.done.assign(total_jobs, 0u);
-        prefill_admit_.t0 = std::chrono::steady_clock::now();
+        // Allocate all potentially-throwing state BEFORE moving `jobs` so AdmitGuard always rolls back cleanly on throw.
+        std::vector<uint8_t> done(total_jobs, 0u);
         p.failed.assign(total_jobs, 0u);
         std::function<void(size_t)> job = [this, layer, P](size_t t) {
             const size_t m = t / P;
@@ -1102,6 +1097,10 @@ public:
             else load_(layer, j.id, j.dst);
             prefill_admit_.done[t] = 1u;
         };
+        prefill_admit_.layer = layer;
+        prefill_admit_.jobs = std::move(jobs);
+        prefill_admit_.done = std::move(done);
+        prefill_admit_.t0 = std::chrono::steady_clock::now();
         publish_pool_job(p, total_jobs, std::move(job), nullptr);
         prefill_admit_.active = true;
         guard.armed = false;
@@ -1112,58 +1111,59 @@ public:
         if (!prefill_admit_.active) return;
         ReadPool & p = *pool_;
         const size_t P = (part_load_ && parts_ > 1) ? size_t(parts_) : 1u;
+        std::exception_ptr error;
+        std::vector<uint8_t> failed;
         if (abort_unclaimed) {
             p.next.store(p.total_jobs, std::memory_order_relaxed);
-        } else {
-            for (size_t i; (i = p.next.fetch_add(1, std::memory_order_relaxed)) < p.total_jobs;) {
-                try { async_job_(i); } catch (...) {
-                    std::lock_guard<std::mutex> g(p.err_mu);
-                    if (!p.error) p.error = std::current_exception();
-                    p.failed[i] = 1u;
-                }
+            {
+                std::unique_lock<std::mutex> lk(p.mu);
+                p.cv_done.wait(lk, [&] { return p.active == 0; });
             }
+            p.job = nullptr;
+            p.on_all_done = nullptr;
+            failed = std::move(p.failed);
+            async_job_ = nullptr;
+            release_pool();
+        } else {
+            bool main_helped = false;
+            join_pool_with_help(p, error, failed, main_helped);
         }
-        {
-            std::unique_lock<std::mutex> lk(p.mu);
-            p.cv_done.wait(lk, [&] { return p.active == 0; });
-        }
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefill_admit_.t0).count();
-        p.job = nullptr;
-        p.on_all_done = nullptr;
-        std::exception_ptr error = p.error;
-        std::vector<uint8_t> failed = std::move(p.failed);
-        async_job_ = nullptr;
-        release_pool();
-        auto & c = cls(prefill_admit_.layer);
-        uint64_t n_admit = 0;
-        for (size_t m = 0; m < prefill_admit_.jobs.size(); ++m) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - prefill_admit_.t0).count();
+        const int layer = prefill_admit_.layer;
+        auto & c = cls(layer);
+        auto job_ok = [&](size_t m) noexcept -> bool {
             const size_t beg = m * P;
             const size_t end = std::min(prefill_admit_.done.size(), beg + P);
-            bool ok = (end - beg) == P;
-            for (size_t t = beg; t < end && ok; ++t) {
-                if (prefill_admit_.done[t] == 0u || (t < failed.size() && failed[t] != 0u)) ok = false;
+            if ((end - beg) != P) return false;
+            for (size_t t = beg; t < end; ++t) {
+                if (prefill_admit_.done[t] == 0u || (t < failed.size() && failed[t] != 0u)) return false;
             }
-            if (!ok) {
-                c.index.drop(prefill_admit_.jobs[m].block);
-            } else {
+            return true;
+        };
+        uint64_t n_admit = 0;
+        for (size_t m = 0; m < prefill_admit_.jobs.size(); ++m) {
+            const auto & j = prefill_admit_.jobs[m];
+            if (job_ok(m) && c.index.commit_reserved_admit(j.block, layer, j.id)) {
+                c.index.unpin_ext_noexcept(j.block);
                 ++n_admit;
+            } else {
+                c.index.cancel_reserved_admit(j.block);
             }
         }
-        c.index.unpin_all();
+        if (n_admit > 0) c.index.mark_layer_seen(layer);
         {
             std::lock_guard<std::mutex> hold(stat_lock_);
             stats_.loads += n_admit;
             stats_.load_bytes += n_admit * uint64_t(c.bytes);
             stats_.load_ms += ms;
             if (track_unique_reads_) {
-                for (size_t m = 0; m < prefill_admit_.jobs.size(); ++m) {
-                    const size_t beg = m * P;
-                    const size_t end = std::min(prefill_admit_.done.size(), beg + P);
-                    bool ok = (end - beg) == P;
-                    for (size_t t = beg; t < end && ok; ++t) {
-                        if (prefill_admit_.done[t] == 0u || (t < failed.size() && failed[t] != 0u)) ok = false;
+                try {
+                    for (size_t m = 0; m < prefill_admit_.jobs.size(); ++m) {
+                        if (job_ok(m)) note_storage_read_locked(layer, prefill_admit_.jobs[m].id, c.bytes);
                     }
-                    if (ok) note_storage_read_locked(prefill_admit_.layer, prefill_admit_.jobs[m].id, c.bytes);
+                } catch (...) {
+                    // Best-effort unique read stats; never throw during abort/destructor cleanup.
                 }
             }
         }

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace tqllm_cuda {
 namespace {
@@ -27,36 +28,6 @@ __device__ __forceinline__ double block_sum_f64(double v, double * red) {
     __syncthreads();
     double t = lane < nw ? red[lane] : 0.0;
     return warp_sum_f64(t);
-}
-
-__device__ __forceinline__ float round_e4m3fn_dev(float x) {
-    const uint32_t u = __float_as_uint(x);
-    const uint32_t au = u & 0x7FFFFFFFu;
-    if (au >= 0x7F800000u) return x;  // NaN / Inf
-    const uint32_t sign = u & 0x80000000u;
-    if (au >= 0x43E00000u) return __uint_as_float(sign | 0x43E00000u);  // clamp to +-448.0f
-    if (au >= 0x3C800000u) {
-        // Normal E4M3 range [2^-6, 448): round mantissa to 3 bits (ties-to-even); carry increments exponent cleanly.
-        uint32_t rounded = (au + 0x0007FFFFu + ((au >> 20) & 1u)) & 0xFFF00000u;
-        if (rounded > 0x43E00000u) rounded = 0x43E00000u;
-        return __uint_as_float(sign | rounded);
-    }
-    const float best = rintf(__uint_as_float(au) * 512.0f) * 0.001953125f;
-    return __uint_as_float(sign | __float_as_uint(best));
-}
-
-// Exact E8M0 power-of-2 ceiling scale s = 2^ceil(log2(q)) and exact reciprocal inv_s = 1/s
-// for finite positive normal floats q in [2^-126, 2^126) (covers every finite amax in FP8/FP4 quantization).
-__device__ __forceinline__ void ceil_pow2_scale_inv(float q, float & s, float & inv_s) {
-    const uint32_t qu = __float_as_uint(q);
-    if (qu >= 0x00800000u && qu < 0x7E800000u) {
-        const uint32_t su = (qu + 0x007FFFFFu) & 0x7F800000u;
-        s = __uint_as_float(su);
-        inv_s = __uint_as_float(0x7F000000u - su);
-    } else {
-        s = exp2f(ceilf(log2f(q)));
-        inv_s = 1.0f / s;
-    }
 }
 
 // Branchless nearest-even E2M1 magnitude index for a = |x| on {0, 0.5, 1, 1.5, 2, 3, 4, 6}.
@@ -282,8 +253,8 @@ __global__ void k_hc_post_fixed(const float * y, const float * res, const float 
     }
 }
 
-template <int HC>
-__global__ void k_hc_post_fixed_f4(const float4 * y, const float4 * res, const float * __restrict__ post,
+template <int HC, bool BF16_RES>
+__global__ void k_hc_post_fixed_f4(const float4 * y, const void * res_ptr, const float * __restrict__ post,
                                    const float * __restrict__ comb, float4 * out, int H4) {
     const int d4 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
     if (d4 >= H4) return;
@@ -291,10 +262,23 @@ __global__ void k_hc_post_fixed_f4(const float4 * y, const float4 * res, const f
     const float4 yd = y[size_t(t) * size_t(H4) + size_t(d4)];
     const float * pt = post + size_t(t) * HC;
     const float * ct = comb + size_t(t) * HC * HC;
-    const float4 * rt = res + size_t(t) * HC * size_t(H4) + size_t(d4);
     float4 rv[HC];
+    if constexpr (BF16_RES) {
+        const uint2 * rt = static_cast<const uint2 *>(res_ptr) + size_t(t) * HC * size_t(H4) + size_t(d4);
 #pragma unroll
-    for (int r = 0; r < HC; ++r) rv[r] = rt[size_t(r) * size_t(H4)];
+        for (int r = 0; r < HC; ++r) {
+            const uint2 packed = rt[size_t(r) * size_t(H4)];
+            const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162 *>(&packed.x);
+            const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162 *>(&packed.y);
+            const float2 f0 = __bfloat1622float2(lo);
+            const float2 f1 = __bfloat1622float2(hi);
+            rv[r] = make_float4(f0.x, f0.y, f1.x, f1.y);
+        }
+    } else {
+        const float4 * rt = static_cast<const float4 *>(res_ptr) + size_t(t) * HC * size_t(H4) + size_t(d4);
+#pragma unroll
+        for (int r = 0; r < HC; ++r) rv[r] = rt[size_t(r) * size_t(H4)];
+    }
     float4 * ot = out + size_t(t) * HC * size_t(H4) + size_t(d4);
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
@@ -312,7 +296,8 @@ __global__ void k_hc_post_fixed_f4(const float4 * y, const float4 * res, const f
     }
 }
 
-__global__ void k_hc_post_gen(const float * y, const float * res, const float * post, const float * comb,
+template <bool BF16_RES>
+__global__ void k_hc_post_gen(const float * y, const void * res_ptr, const float * post, const float * comb,
                               float * out, int hc, int H, int T) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const size_t total = size_t(T) * size_t(H);
@@ -322,69 +307,14 @@ __global__ void k_hc_post_gen(const float * y, const float * res, const float * 
     const float yd = y[idx];
     const float * pt = post + size_t(t) * size_t(hc);
     const float * ct = comb + size_t(t) * size_t(hc) * size_t(hc);
-    const float * rt = res + size_t(t) * size_t(hc) * size_t(H) + d;
     float rv[kMaxHc];
-    for (int r = 0; r < hc; ++r) rv[r] = rt[size_t(r) * size_t(H)];
-    float * ot = out + size_t(t) * size_t(hc) * size_t(H) + d;
-    for (int c = 0; c < hc; ++c) {
-        float acc = pt[c] * yd;
-        for (int r = 0; r < hc; ++r) acc += ct[r * hc + c] * rv[r];
-        ot[size_t(c) * size_t(H)] = acc;
+    if constexpr (BF16_RES) {
+        const __nv_bfloat16 * rt = static_cast<const __nv_bfloat16 *>(res_ptr) + size_t(t) * size_t(hc) * size_t(H) + d;
+        for (int r = 0; r < hc; ++r) rv[r] = __bfloat162float(rt[size_t(r) * size_t(H)]);
+    } else {
+        const float * rt = static_cast<const float *>(res_ptr) + size_t(t) * size_t(hc) * size_t(H) + d;
+        for (int r = 0; r < hc; ++r) rv[r] = rt[size_t(r) * size_t(H)];
     }
-}
-
-template <int HC>
-__global__ void k_hc_post_from_bf16_fixed_f4(const float4 * y, const uint2 * res_bf16,
-                                             const float * __restrict__ post,
-                                             const float * __restrict__ comb, float4 * out, int H4) {
-    const int d4 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
-    if (d4 >= H4) return;
-    const int t = int(blockIdx.y);
-    const float4 yd = y[size_t(t) * size_t(H4) + size_t(d4)];
-    const float * pt = post + size_t(t) * HC;
-    const float * ct = comb + size_t(t) * HC * HC;
-    const uint2 * rt = res_bf16 + size_t(t) * HC * size_t(H4) + size_t(d4);
-    float4 rv[HC];
-#pragma unroll
-    for (int r = 0; r < HC; ++r) {
-        const uint2 packed = rt[size_t(r) * size_t(H4)];
-        const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162 *>(&packed.x);
-        const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162 *>(&packed.y);
-        const float2 f0 = __bfloat1622float2(lo);
-        const float2 f1 = __bfloat1622float2(hi);
-        rv[r] = make_float4(f0.x, f0.y, f1.x, f1.y);
-    }
-    float4 * ot = out + size_t(t) * HC * size_t(H4) + size_t(d4);
-#pragma unroll
-    for (int c = 0; c < HC; ++c) {
-        const float pc = pt[c];
-        float ax = pc * yd.x, ay = pc * yd.y, az = pc * yd.z, aw = pc * yd.w;
-#pragma unroll
-        for (int r = 0; r < HC; ++r) {
-            const float cr = ct[r * HC + c];
-            ax += cr * rv[r].x;
-            ay += cr * rv[r].y;
-            az += cr * rv[r].z;
-            aw += cr * rv[r].w;
-        }
-        ot[size_t(c) * size_t(H4)] = make_float4(ax, ay, az, aw);
-    }
-}
-
-__global__ void k_hc_post_from_bf16_gen(const float * y, const __nv_bfloat16 * res_bf16,
-                                        const float * post, const float * comb,
-                                        float * out, int hc, int H, int T) {
-    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    const size_t total = size_t(T) * size_t(H);
-    if (idx >= total) return;
-    const int t = int(idx / size_t(H));
-    const int d = int(idx - size_t(t) * size_t(H));
-    const float yd = y[idx];
-    const float * pt = post + size_t(t) * size_t(hc);
-    const float * ct = comb + size_t(t) * size_t(hc) * size_t(hc);
-    const __nv_bfloat16 * rt = res_bf16 + size_t(t) * size_t(hc) * size_t(H) + d;
-    float rv[kMaxHc];
-    for (int r = 0; r < hc; ++r) rv[r] = __bfloat162float(rt[size_t(r) * size_t(H)]);
     float * ot = out + size_t(t) * size_t(hc) * size_t(H) + d;
     for (int c = 0; c < hc; ++c) {
         float acc = pt[c] * yd;
@@ -424,8 +354,8 @@ __global__ void k_fp8_round(float * data, size_t total_blocks) {
     for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     amax = fmaxf(amax, 1e-4f);
     float s = 0.0f, inv_s = 0.0f;
-    ceil_pow2_scale_inv(amax / 448.0f, s, inv_s);
-    p[lane] = round_e4m3fn_dev(fminf(fmaxf(x * inv_s, -448.0f), 448.0f)) * s;
+    ds41_ceil_pow2_scale_inv(amax / 448.0f, s, inv_s);
+    p[lane] = ds41_round_e4m3fn_dev(fminf(fmaxf(x * inv_s, -448.0f), 448.0f)) * s;
 }
 
 __global__ void k_fp8_round_to_half(const float * __restrict__ in, __half * __restrict__ out, size_t total_blocks) {
@@ -439,8 +369,8 @@ __global__ void k_fp8_round_to_half(const float * __restrict__ in, __half * __re
     for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     amax = fmaxf(amax, 1e-4f);
     float s = 0.0f, inv_s = 0.0f;
-    ceil_pow2_scale_inv(amax / 448.0f, s, inv_s);
-    out[idx] = __float2half_rn(round_e4m3fn_dev(fminf(fmaxf(x * inv_s, -448.0f), 448.0f)) * s);
+    ds41_ceil_pow2_scale_inv(amax / 448.0f, s, inv_s);
+    out[idx] = __float2half_rn(ds41_round_e4m3fn_dev(fminf(fmaxf(x * inv_s, -448.0f), 448.0f)) * s);
 }
 
 __global__ void k_fp4_round(float * data, size_t total_blocks, int blk, bool e4m3_scale) {
@@ -458,11 +388,11 @@ __global__ void k_fp4_round(float * data, size_t total_blocks, int blk, bool e4m
     for (int o = blk >> 1; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(active, amax, o, blk));
     float s = 0.0f, scaled = 0.0f;
     if (e4m3_scale) {
-        s = round_e4m3fn_dev(fmaxf(amax, ldexpf(6.0f, -9)) / 6.0f);
+        s = ds41_round_e4m3fn_dev(fmaxf(amax, ldexpf(6.0f, -9)) / 6.0f);
         scaled = x / s;
     } else {
         float inv_s = 0.0f;
-        ceil_pow2_scale_inv(fmaxf(amax, ldexpf(6.0f, -126)) / 6.0f, s, inv_s);
+        ds41_ceil_pow2_scale_inv(fmaxf(amax, ldexpf(6.0f, -126)) / 6.0f, s, inv_s);
         scaled = x * inv_s;
     }
     p[off] = round_e2m1_dev(fminf(fmaxf(scaled, -6.0f), 6.0f)) * s;
@@ -491,11 +421,11 @@ __global__ void k_fp4_pack_rows(const float * __restrict__ src, uint8_t * __rest
 
     float s = 0.0f, scaled = 0.0f;
     if constexpr (E4M3) {
-        s = round_e4m3fn_dev(fmaxf(amax, ldexpf(6.0f, -9)) / 6.0f);
+        s = ds41_round_e4m3fn_dev(fmaxf(amax, ldexpf(6.0f, -9)) / 6.0f);
         scaled = x / s;
     } else {
         float inv_s = 0.0f;
-        ceil_pow2_scale_inv(fmaxf(amax, ldexpf(6.0f, -126)) / 6.0f, s, inv_s);
+        ds41_ceil_pow2_scale_inv(fmaxf(amax, ldexpf(6.0f, -126)) / 6.0f, s, inv_s);
         scaled = x * inv_s;
     }
     const uint8_t scale_byte = E4M3 ? encode_e4m3_pos_dev(s) : uint8_t(__float_as_uint(s) >> 23);
@@ -667,31 +597,21 @@ __global__ void k_scatter_rows_f16x8_to_bf16x8(const uint4 * src, const int * ro
     dst[size_t(dst_r) * width8 + c] = *reinterpret_cast<const uint4 *>(b);
 }
 
-__global__ void k_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * __restrict__ src,
-                                              const int * __restrict__ asg_ids,
-                                              const float * __restrict__ weights,
-                                              float * __restrict__ dst, int rows, int width, int top_k) {
+template <typename SrcT>
+__global__ void k_weighted_scatter_add_f32(const SrcT * __restrict__ src,
+                                           const int * __restrict__ asg_ids,
+                                           const float * __restrict__ weights,
+                                           float * __restrict__ dst, int rows, int width, int top_k) {
     const int c = int(blockIdx.x) * blockDim.x + threadIdx.x;
     if (c >= width) return;
     for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
         const int a = asg_ids[r];
         if (a < 0) continue;
         const int tok = a / top_k;
-        atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __bfloat162float(src[size_t(r) * width + c]));
-    }
-}
-
-__global__ void k_weighted_scatter_add_f16_f32(const __half * __restrict__ src,
-                                             const int * __restrict__ asg_ids,
-                                             const float * __restrict__ weights,
-                                             float * __restrict__ dst, int rows, int width, int top_k) {
-    const int c = int(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (c >= width) return;
-    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
-        const int a = asg_ids[r];
-        if (a < 0) continue;
-        const int tok = a / top_k;
-        atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __half2float(src[size_t(r) * width + c]));
+        float val;
+        if constexpr (std::is_same_v<SrcT, __nv_bfloat16>) val = __bfloat162float(src[size_t(r) * width + c]);
+        else val = __half2float(src[size_t(r) * width + c]);
+        atomicAdd(&dst[size_t(tok) * width + c], weights[a] * val);
     }
 }
 
@@ -867,9 +787,8 @@ void ds41_hc_post(const float * y, const float * res, const float * post, const 
         const size_t n4 = size_t(T) * size_t(H4);
         const unsigned blk = n4 <= 16384u ? 64u : 256u;
         const dim3 grd(unsigned((size_t(H4) + blk - 1u) / blk), unsigned(T));
-        k_hc_post_fixed_f4<4><<<grd, blk, 0, s>>>(reinterpret_cast<const float4 *>(y),
-                                                  reinterpret_cast<const float4 *>(res),
-                                                  post, comb, reinterpret_cast<float4 *>(out), H4);
+        k_hc_post_fixed_f4<4, false><<<grd, blk, 0, s>>>(reinterpret_cast<const float4 *>(y), res,
+                                                         post, comb, reinterpret_cast<float4 *>(out), H4);
         return;
     }
     const unsigned blk = n <= 16384u ? 64u : 256u;
@@ -877,7 +796,7 @@ void ds41_hc_post(const float * y, const float * res, const float * post, const 
     if (hc == 4) {
         k_hc_post_fixed<4><<<grd, blk, 0, s>>>(y, res, post, comb, out, H, T);
     } else {
-        k_hc_post_gen<<<grd, blk, 0, s>>>(y, res, post, comb, out, hc, H, T);
+        k_hc_post_gen<false><<<grd, blk, 0, s>>>(y, res, post, comb, out, hc, H, T);
     }
 }
 
@@ -894,14 +813,14 @@ void ds41_hc_post_from_bf16(const float * y, const __nv_bfloat16 * res_bf16, con
         const size_t n4 = size_t(T) * size_t(H4);
         const unsigned blk = n4 <= 16384u ? 64u : 256u;
         const dim3 grd(unsigned((size_t(H4) + blk - 1u) / blk), unsigned(T));
-        k_hc_post_from_bf16_fixed_f4<4><<<grd, blk, 0, s>>>(
-            reinterpret_cast<const float4 *>(y), reinterpret_cast<const uint2 *>(res_bf16),
+        k_hc_post_fixed_f4<4, true><<<grd, blk, 0, s>>>(
+            reinterpret_cast<const float4 *>(y), res_bf16,
             post, comb, reinterpret_cast<float4 *>(out), H4);
         return;
     }
     const unsigned blk = n <= 16384u ? 64u : 256u;
     const unsigned grd = unsigned((n + blk - 1u) / blk);
-    k_hc_post_from_bf16_gen<<<grd, blk, 0, s>>>(y, res_bf16, post, comb, out, hc, H, T);
+    k_hc_post_gen<true><<<grd, blk, 0, s>>>(y, res_bf16, post, comb, out, hc, H, T);
 }
 
 void ds41_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
@@ -1048,14 +967,14 @@ void ds41_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * a
                                         float * dst, int rows, int width, int top_k, cudaStream_t s) {
     if (rows <= 0 || width <= 0 || top_k <= 0) return;
     const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min(rows, 65535)));
-    k_weighted_scatter_add_bf16_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
+    k_weighted_scatter_add_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
 }
 
 void ds41_weighted_scatter_add_f16_f32(const __half * src, const int * asg_ids, const float * weights,
                                        float * dst, int rows, int width, int top_k, cudaStream_t s) {
     if (rows <= 0 || width <= 0 || top_k <= 0) return;
     const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min(rows, 65535)));
-    k_weighted_scatter_add_f16_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
+    k_weighted_scatter_add_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
 }
 
 void ds41_weighted_scatter_add_f16_f32_unique(const __half * src, const int * asg_ids, const float * weights,
