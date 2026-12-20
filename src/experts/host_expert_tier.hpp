@@ -1114,16 +1114,7 @@ public:
         std::exception_ptr error;
         std::vector<uint8_t> failed;
         if (abort_unclaimed) {
-            p.next.store(p.total_jobs, std::memory_order_relaxed);
-            {
-                std::unique_lock<std::mutex> lk(p.mu);
-                p.cv_done.wait(lk, [&] { return p.active == 0; });
-            }
-            p.job = nullptr;
-            p.on_all_done = nullptr;
-            failed = std::move(p.failed);
-            async_job_ = nullptr;
-            release_pool();
+            abort_pool_job(p, &failed);
         } else {
             bool main_helped = false;
             join_pool_with_help(p, error, failed, main_helped);
@@ -1386,7 +1377,7 @@ private:
         }
         p.cv_work.notify_all();
     }
-    void abort_pool_job(ReadPool & p) noexcept {
+    void abort_pool_job(ReadPool & p, std::vector<uint8_t> * failed_out = nullptr) noexcept {
         p.next.store(p.total_jobs, std::memory_order_relaxed);
         {
             std::unique_lock<std::mutex> lk(p.mu);
@@ -1394,6 +1385,8 @@ private:
         }
         p.job = nullptr;
         p.on_all_done = nullptr;
+        p.error = nullptr;
+        if (failed_out) *failed_out = std::move(p.failed);
         async_job_ = nullptr;
         release_pool();
     }

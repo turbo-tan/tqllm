@@ -206,19 +206,26 @@ inline Ds41BudgetDecision ds41_choose_expert_budget(size_t free_bytes, size_t ke
     return {budget, reserve, fits};
 }
 
-// Maximum device bytes we can reclaim during prefill by lending up to half of the banked layers
-// (keeping at least one layer unborrowed and leaving room for one temporary bank of `temp_slots`).
-inline size_t ds41_borrowable_bank_bytes(const std::vector<size_t> &bank_bytes, size_t max_temp_bank_bytes) {
+// Maximum device bytes we can reclaim during prefill by lending banked layers
+// (leaving room for one temporary bank of `temp_slots`).
+inline size_t ds41_borrowable_bank_bytes_for_mode(const std::vector<size_t> &bank_bytes,
+                                                  size_t max_temp_bank_bytes, bool super_mode) {
     std::vector<size_t> active;
     active.reserve(bank_bytes.size());
     for (size_t b : bank_bytes)
         if (b > 0) active.push_back(b);
     if (active.size() < 2) return 0;
     std::sort(active.begin(), active.end(), std::greater<size_t>());
-    const size_t max_lend = std::max<size_t>(1, active.size() / 2);
+    const size_t max_lend = super_mode
+        ? (active.size() - std::max<size_t>(1, active.size() / 10))
+        : std::max<size_t>(1, active.size() / 2);
     size_t sum = 0;
     for (size_t i = 0; i < max_lend; ++i) sum += active[i];
     return sum > max_temp_bank_bytes ? sum - max_temp_bank_bytes : 0;
+}
+
+inline size_t ds41_borrowable_bank_bytes(const std::vector<size_t> &bank_bytes, size_t max_temp_bank_bytes) {
+    return ds41_borrowable_bank_bytes_for_mode(bank_bytes, max_temp_bank_bytes, /*super_mode=*/false);
 }
 
 // Pick the largest layer-major prefill window in [2 * chunk, max_win] fitting within `avail_bytes`.
@@ -1275,13 +1282,6 @@ struct Ds41SuperPrefillShape {
     bool need_cand = false;
 };
 
-struct Ds41SuperPrefillPlan {
-    int super_cap = 0;
-    bool use_down_b = false;
-    size_t dev_bytes = 0;
-    size_t host_bytes = 0;
-};
-
 inline size_t ds41_super_prefill_dev_bytes(const Ds41SuperPrefillShape &s, int tokens, bool use_down_b) {
     if (tokens <= 0 || s.hidden <= 0) return 0;
     auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
@@ -1293,73 +1293,24 @@ inline size_t ds41_super_prefill_dev_bytes(const Ds41SuperPrefillShape &s, int t
     return bytes;
 }
 
-inline size_t ds41_super_prefill_host_bytes(const Ds41SuperPrefillShape &s, int tokens, bool h_bf16 = false) {
-    if (tokens <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return 0;
-    auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
-    const size_t t = size_t(tokens), H = size_t(s.hidden), hc = size_t(s.hc_mult);
-    const size_t K = size_t(std::max(0, s.top_k));
-    const size_t h_elem = h_bf16 ? 2u : sizeof(float);
-    size_t bytes = align256(t * hc * H * h_elem) +             // h_host (BF16 or FP32)
-                   align256(t * hc * sizeof(float)) +           // pre_host
-                   align256(t * hc * sizeof(float)) +           // post_host
-                   align256(t * hc * hc * sizeof(float)) +      // comb_host
-                   align256(t * K * sizeof(int));               // pinned_ids
-    if (s.need_topk) {
-        bytes += align256(t * sizeof(int)) +                    // tk_counts_host
-                 align256(t * size_t(std::max(0, s.indexer_top_k)) * sizeof(int));  // tk_ids_host
-    }
-    if (s.need_cand && s.cand_stride > 0) {
-        bytes += align256(t * size_t(s.cand_stride));           // cand_host
-    }
-    return bytes;
-}
-
-// Plan the largest multi-window layer-outer super-window `super_cap in [2 * win_cap .. total]`
-// fitting both extra VRAM and extra pinned host RAM. Prefers `use_down_b = true` (exact fixed-k
-// reduction via moe_sum); when `!exact`, falls back to streaming FP32 weighted scatter-add into
-// `whole_y` so 64K-128K prompts still sweep every expert once when `whole_down_b` exceeds VRAM.
-inline Ds41SuperPrefillPlan ds41_choose_super_prefill_plan(const Ds41SuperPrefillShape &s,
-                                                           int total, int win_cap,
-                                                           size_t avail_extra_vram,
-                                                           size_t avail_extra_host,
-                                                           bool exact,
-                                                           bool h_bf16 = false) {
-    if (win_cap <= 0 || total <= win_cap) return {std::max(0, win_cap), false, 0, 0};
-    const int max_mult = (total + win_cap - 1) / win_cap;
-    for (int mult = max_mult; mult >= 2; --mult) {
-        const int s_try = int(std::min<int64_t>(total, int64_t(mult) * int64_t(win_cap)));
-        if (s_try <= win_cap) break;
-        const size_t host_b = ds41_super_prefill_host_bytes(s, s_try, h_bf16);
-        if (host_b > avail_extra_host) continue;
-        const size_t dev_exact = ds41_super_prefill_dev_bytes(s, s_try, true);
-        if (dev_exact <= avail_extra_vram && avail_extra_vram - dev_exact >= kDs41AllocSlack) {
-            return {s_try, true, dev_exact, host_b};
-        }
-        if (!exact) {
-            const size_t dev_stream = ds41_super_prefill_dev_bytes(s, s_try, false);
-            if (dev_stream <= avail_extra_vram && avail_extra_vram - dev_stream >= kDs41AllocSlack) {
-                return {s_try, false, dev_stream, host_b};
-            }
-        }
-    }
-    return {win_cap, false, 0, 0};
-}
-
 // Maximum device bytes borrowable for VRAM-resident super-window hidden state:
 // leaves at least max(1, active/10) banked layers unborrowed plus one temp bank.
 inline size_t ds41_super_borrowable_bank_bytes(const std::vector<size_t> &bank_bytes,
                                                size_t max_temp_bank_bytes) {
-    std::vector<size_t> active;
-    active.reserve(bank_bytes.size());
-    for (size_t b : bank_bytes)
-        if (b > 0) active.push_back(b);
-    if (active.size() < 2) return 0;
-    std::sort(active.begin(), active.end(), std::greater<size_t>());
-    const size_t keep = std::max<size_t>(1, active.size() / 10);
-    const size_t max_lend = active.size() > keep ? (active.size() - keep) : 0;
-    size_t sum = 0;
-    for (size_t i = 0; i < max_lend; ++i) sum += active[i];
-    return sum > max_temp_bank_bytes ? sum - max_temp_bank_bytes : 0;
+    return ds41_borrowable_bank_bytes_for_mode(bank_bytes, max_temp_bank_bytes, /*super_mode=*/true);
+}
+
+inline size_t ds41_super_prefill_pipe_dev_bytes(const Ds41SuperPrefillShape &s, int win_cap) {
+    if (win_cap <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return 0;
+    const size_t raw = size_t(win_cap) * size_t(s.hc_mult) * size_t(s.hidden) * 2u;
+    return 2u * ((raw + 255u) & ~size_t(255u));         // dev_h_in + dev_h_out (BF16)
+}
+
+inline size_t ds41_super_prefill_pipe_host_bytes(const Ds41SuperPrefillShape &s, int win_cap) {
+    if (win_cap <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return 0;
+    const size_t stripe_toks = size_t(std::min(win_cap, 512));
+    const size_t slot_b = (stripe_toks * size_t(s.hc_mult) * size_t(s.hidden) * 2u + 255u) & ~size_t(255u);
+    return 4u * slot_b;                                 // h2d_pin[0..1] + d2h_pin[0..1] (BF16)
 }
 
 inline size_t ds41_super_prefill_vram_state_bytes(const Ds41SuperPrefillShape &s, int tokens, bool include_topk) {
@@ -1377,12 +1328,21 @@ inline size_t ds41_super_prefill_vram_state_bytes(const Ds41SuperPrefillShape &s
     return b;
 }
 
-inline size_t ds41_super_prefill_host_bytes_vram_state(const Ds41SuperPrefillShape &s, int tokens,
-                                                       bool topk_in_vram) {
-    if (tokens <= 0) return 0;
+inline size_t ds41_super_prefill_host_bytes(const Ds41SuperPrefillShape &s, int tokens,
+                                            bool h_in_vram = false, bool topk_in_vram = false,
+                                            int pipe_win_cap = 0) {
+    if (tokens <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return 0;
     auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
-    const size_t t = size_t(tokens), K = size_t(std::max(0, s.top_k));
+    const size_t t = size_t(tokens), H = size_t(s.hidden), hc = size_t(s.hc_mult);
+    const size_t K = size_t(std::max(0, s.top_k));
     size_t b = align256(t * K * sizeof(int));           // pinned_ids
+    if (!h_in_vram) {
+        b += align256(t * hc * H * 2u) +                // h_bf16_host
+             align256(t * hc * sizeof(float)) +         // pre_host
+             align256(t * hc * sizeof(float)) +         // post_host
+             align256(t * hc * hc * sizeof(float)) +    // comb_host
+             ds41_super_prefill_pipe_host_bytes(s, pipe_win_cap);
+    }
     if (!topk_in_vram && s.need_topk) {
         b += align256(t * sizeof(int)) +                // tk_counts_host
              align256(t * size_t(std::max(0, s.indexer_top_k)) * sizeof(int));  // tk_ids_host
@@ -1391,12 +1351,6 @@ inline size_t ds41_super_prefill_host_bytes_vram_state(const Ds41SuperPrefillSha
         b += align256(t * size_t(s.cand_stride));       // cand_host
     }
     return b;
-}
-
-inline size_t ds41_super_prefill_pipe_dev_bytes(const Ds41SuperPrefillShape &s, int win_cap) {
-    if (win_cap <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return 0;
-    const size_t raw = size_t(win_cap) * size_t(s.hc_mult) * size_t(s.hidden) * 2u;
-    return 2u * ((raw + 255u) & ~size_t(255u));         // dev_h_in + dev_h_out (BF16)
 }
 
 struct Ds41SuperPrefillSelection {
@@ -1410,21 +1364,20 @@ struct Ds41SuperPrefillSelection {
 
 // Plan super-window layout for a specific candidate token count `cap > win_cap`:
 // prefers VRAM-resident BF16 state (with topk in VRAM when it fits), otherwise pipelined
-// host-staged BF16 (requiring the 2 * win_cap BF16 staging buffers to fit in avail_extra_vram).
+// host-staged BF16 (accounting for the 2 * win_cap BF16 device buffers and 4 pinned stripe slabs).
 inline Ds41SuperPrefillSelection ds41_plan_super_prefill_for_cap(const Ds41SuperPrefillShape &s,
                                                                  int cap, int win_cap,
                                                                  size_t avail_extra_vram,
                                                                  size_t avail_h_vram,
-                                                                 size_t avail_extra_host,
-                                                                 bool exact) {
+                                                                 size_t avail_extra_host) {
     if (win_cap <= 0 || cap <= win_cap) return {std::max(0, win_cap), false, false, false, 0, 0};
-    const size_t dev_vram_base = ds41_super_prefill_dev_bytes(s, cap, exact);
+    const size_t dev_stream_base = ds41_super_prefill_dev_bytes(s, cap, false);
     auto try_vram = [&](bool inc_tk, Ds41SuperPrefillSelection &out) -> bool {
-        const size_t dev_b = dev_vram_base + ds41_super_prefill_vram_state_bytes(s, cap, inc_tk);
-        const size_t host_b = ds41_super_prefill_host_bytes_vram_state(s, cap, inc_tk);
+        const size_t dev_b = dev_stream_base + ds41_super_prefill_vram_state_bytes(s, cap, inc_tk);
+        const size_t host_b = ds41_super_prefill_host_bytes(s, cap, /*h_in_vram=*/true, inc_tk);
         if (host_b > avail_extra_host) return false;
         if (dev_b <= avail_h_vram && avail_h_vram - dev_b >= kDs41AllocSlack) {
-            out = {cap, exact, true, inc_tk, dev_b, host_b};
+            out = {cap, false, true, inc_tk, dev_b, host_b};
             return true;
         }
         return false;
@@ -1433,36 +1386,32 @@ inline Ds41SuperPrefillSelection ds41_plan_super_prefill_for_cap(const Ds41Super
     if (s.need_topk && try_vram(true, sel)) return sel;
     if (try_vram(false, sel)) return sel;
 
-    const size_t host_b = ds41_super_prefill_host_bytes(s, cap, /*h_bf16=*/true);
+    const size_t host_b = ds41_super_prefill_host_bytes(s, cap, /*h_in_vram=*/false, /*topk_in_vram=*/false, win_cap);
     if (host_b > avail_extra_host) return {win_cap, false, false, false, 0, 0};
     const size_t pipe_dev = ds41_super_prefill_pipe_dev_bytes(s, win_cap);
     const size_t dev_exact = ds41_super_prefill_dev_bytes(s, cap, true) + pipe_dev;
     if (dev_exact <= avail_extra_vram && avail_extra_vram - dev_exact >= kDs41AllocSlack) {
         return {cap, true, false, false, dev_exact, host_b};
     }
-    if (!exact) {
-        const size_t dev_stream = ds41_super_prefill_dev_bytes(s, cap, false) + pipe_dev;
-        if (dev_stream <= avail_extra_vram && avail_extra_vram - dev_stream >= kDs41AllocSlack) {
-            return {cap, false, false, false, dev_stream, host_b};
-        }
+    const size_t dev_stream = dev_stream_base + pipe_dev;
+    if (dev_stream <= avail_extra_vram && avail_extra_vram - dev_stream >= kDs41AllocSlack) {
+        return {cap, false, false, false, dev_stream, host_b};
     }
     return {win_cap, false, false, false, 0, 0};
 }
 
-// Choose the largest super-window `super_cap in [2 * win_cap .. total]` and its storage mode.
+// Choose the largest super-window `super_cap in (win_cap .. total]` and its storage mode.
 inline Ds41SuperPrefillSelection ds41_choose_super_prefill_selection(const Ds41SuperPrefillShape &s,
                                                                      int total, int win_cap,
                                                                      size_t avail_extra_vram,
                                                                      size_t avail_h_vram,
-                                                                     size_t avail_extra_host,
-                                                                     bool exact) {
+                                                                     size_t avail_extra_host) {
     if (win_cap <= 0 || total <= win_cap) return {std::max(0, win_cap), false, false, false, 0, 0};
     const int max_mult = (total + win_cap - 1) / win_cap;
     for (int mult = max_mult; mult >= 2; --mult) {
         const int s_try = int(std::min<int64_t>(total, int64_t(mult) * int64_t(win_cap)));
-        if (s_try <= win_cap) break;
         const auto sel = ds41_plan_super_prefill_for_cap(s, s_try, win_cap, avail_extra_vram, avail_h_vram,
-                                                         avail_extra_host, exact);
+                                                         avail_extra_host);
         if (sel.super_cap > win_cap) return sel;
     }
     return {win_cap, false, false, false, 0, 0};

@@ -524,10 +524,7 @@ __global__ void k_idx_topk(const float * scores, int * topk_out, int * topk_coun
                 for (int sub = 0; sub < 4; ++sub) {
                     const int idx = base + (sub << 8) + tid;
                     if (idx < scan_N) {
-                        const int k = use_active
-                            ? (blk8 ? ((use_active[idx >> 3] << 3) | (idx & 7))
-                                    : (use_active[idx / cand_blk_size] * cand_blk_size + (idx % cand_blk_size)))
-                            : idx;
+                        const int k = map_active_idx(idx, use_active, cand_blk_size, blk8);
                         if (k < valid_len) {
                             const uint32_t u = float_to_sortable_u32(sc[k]);
                             const uint32_t b12 = u >> 20;

@@ -262,15 +262,14 @@ struct Ds41SuperPrefillWork {
     bool h_in_vram = false;
     bool topk_in_vram = false;
     bool cand_in_vram = false;
-    bool pipe_ready = false;
     int cand_bits_stride = 0;
     int pipe_stripe_toks = 0;
-    size_t pipe_slot_bytes = 0;
     __half *ckv_f16 = nullptr;
     int ckv_f16_cap_rows = 0;
     std::vector<Ds41Allocation> dev_owned;
-    // Large multi-GB super-window activation/metadata buffers stay pageable so long-context prefills
-    // never mlock multi-GB slabs on top of HostExpertTier and starve the OS; only pinned_ids + small pipe_pin stay pinned.
+    // Large multi-GB super-window arrays (h_bf16_host, tk_ids_host, cand_host) stay pageable so long-context
+    // prefills never mlock multi-GB slabs on top of HostExpertTier; only compact metadata (pinned_ids, mHC
+    // scalars, tk_counts_host) and stripe/row staging rings stay pinned.
     std::unique_ptr<uint8_t[], PageableFree> host_slab;
     Ds41HostAllocation pinned_ids_slab;
     Ds41HostAllocation h2d_pin_slab[2];
@@ -891,9 +890,11 @@ struct Ds41Cuda final : Engine {
                           bool is_prefill_chunk = false);
     uint32_t forward(const uint32_t *ids, int pos, int n, bool sample, float *capture = nullptr,
                      bool is_prefill = false, bool need_logits_on_rank0 = true, bool client = false);
+    bool can_cache_ckv_f16() const;
+    int ckv_f16_rows_for(int end_pos) const;
     uint32_t finish_prefill_window_tail(const uint32_t *ids, int wpos, int tokens, bool do_sample,
                                         uint32_t cached, uint32_t full_total, int last_h_row,
-                                        int dspark_keep_start, int dspark_keep_n, Ds41PrefillWork &pf);
+                                        int dspark_keep_start, int dspark_keep_n);
     uint32_t prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,
                                         uint32_t cached, uint32_t full_total, Ds41PrefillWork &pf,
                                         Ds41PrefillBorrow &borrow);

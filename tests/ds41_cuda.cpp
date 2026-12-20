@@ -973,6 +973,12 @@ void test_dspark_gpu_experts_supported() {
     check_case({tqllm::GGML_Q4_K, tqllm::GGML_NVFP4}, false, "mixed Q4_K + NVFP4");
 }
 
+float h16_bits_to_f32(uint16_t bits) {
+    __half h;
+    std::memcpy(&h, &bits, 2);
+    return __half2float(h);
+}
+
 void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
     if (!tqllm::has_mma_m16n8()) return;
     constexpr int nh = 64, D = 512, rd = 64, T = 4, win = 11, ring_cap = 23, pos0 = 19, max_topk = 29, n_ckv = 41;
@@ -1042,8 +1048,13 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
         throw std::runtime_error("ds41_sparse_attn_mqa_tc_f16_fp8 returned false");
     check(cudaDeviceSynchronize());
 
+    // Cross-check k_dequant_ckv_fp4_to_f16 against independent ds41_fp4_round so the CPU oracle
+    // does not depend solely on dequant_ckv_fp4_32.
+    tqllm_cuda::ds41_fp4_round(d_ckv_f, n_ckv, D, 16, true, nullptr);
+    check(cudaDeviceSynchronize());
+
     std::vector<uint16_t> b0(h_q.size()), b1(h_q.size()), bref(h_q.size());
-    std::vector<float> got_f(h_q.size());
+    std::vector<float> got_f(h_q.size()), h_ckv_fp4_ref(h_ckv.size());
     std::vector<uint16_t> h_swa_q(h_swa.size()), h_ckv_q(h_ckv.size());
     check(cudaMemcpy(b0.data(), d_out_h0, b0.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
     check(cudaMemcpy(b1.data(), d_out_h1, b1.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
@@ -1051,19 +1062,39 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
     check(cudaMemcpy(got_f.data(), d_ref_f, got_f.size() * sizeof(float), cudaMemcpyDeviceToHost));
     check(cudaMemcpy(h_swa_q.data(), d_swa_h, h_swa_q.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
     check(cudaMemcpy(h_ckv_q.data(), d_ckv_h, h_ckv_q.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-    auto h16_to_f = [](uint16_t bits) -> float {
-        __half h;
-        std::memcpy(&h, &bits, 2);
-        return __half2float(h);
-    };
+    check(cudaMemcpy(h_ckv_fp4_ref.data(), d_ckv_f, h_ckv_fp4_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < h_ckv_q.size(); ++i) {
+        if (std::fabs(h16_bits_to_f32(h_ckv_q[i]) - h_ckv_fp4_ref[i]) > 1e-4f)
+            throw std::runtime_error("k_dequant_ckv_fp4_to_f16 disagrees with ds41_fp4_round");
+    }
     if (b0 != b1) throw std::runtime_error("h32 fused fp8 ckv_f16 != inline fp4");
     for (size_t i = 0; i < b1.size(); ++i) {
-        const float f1 = h16_to_f(b1[i]), fr = h16_to_f(bref[i]);
+        const float f1 = h16_bits_to_f32(b1[i]), fr = h16_bits_to_f32(bref[i]);
         if (!std::isfinite(got_f[i]) || !std::isfinite(f1) || !std::isfinite(fr))
             throw std::runtime_error("h32 fused fp8 produced non-finite output");
         if (b1[i] != bref[i] && std::fabs(f1 - fr) > 1e-4f)
             throw std::runtime_error("h32 fused fp8 mismatch vs reference");
     }
+
+    // Mixed-pointer alignment dispatch regression: fallback k_mqa_tc_512 reads ckv_cache, so an aligned
+    // ckv_f16 MUST NOT bypass the 16-byte alignment / non-null check on ckv_cache when h32 is not chosen.
+    if (tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_h, d_ckv4 + 1, d_ids, d_cnt, d_ref_f,
+                                            nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true,
+                                            true, /*fast_fp16=*/false, d_ckv_h))
+        throw std::runtime_error("mqa_tc accepted misaligned ckv_cache on !fast_fp16 fallback");
+    if (tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_f, d_ckv4 + 1, d_ids, d_cnt, d_ref_f,
+                                            nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true,
+                                            /*swa_fp16=*/false, /*fast_fp16=*/true, d_ckv_h))
+        throw std::runtime_error("mqa_tc accepted misaligned ckv_cache on !swa_fp16 fallback");
+    if (tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_h, nullptr, d_ids, d_cnt, d_ref_f,
+                                            nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true,
+                                            true, /*fast_fp16=*/false, d_ckv_h))
+        throw std::runtime_error("mqa_tc accepted null ckv_cache on !fast_fp16 fallback");
+    if (!tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_h, d_ckv4 + 1, d_ids, d_cnt, d_ref_f,
+                                             nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true,
+                                             true, /*fast_fp16=*/true, d_ckv_h))
+        throw std::runtime_error("mqa_tc rejected aligned ckv_f16 on h32 fast_fp16 path");
+    check(cudaDeviceSynchronize());
 
     // Independent CPU FP64 attention + inverse RoPE oracle against both float MQA output and fused E4M3FN FP16 output.
     double dot_h = 0.0, na_h = 0.0, nb_h = 0.0;
@@ -1081,14 +1112,14 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
             for (int i = 0; i < n_swa; ++i) {
                 const uint16_t *row = h_swa_q.data() + size_t((p_start + i) % ring_cap) * D;
                 double acc = 0.0;
-                for (int d = 0; d < D; ++d) acc += double(qh[d]) * double(h16_to_f(row[d]));
+                for (int d = 0; d < D; ++d) acc += double(qh[d]) * double(h16_bits_to_f32(row[d]));
                 scores[size_t(i)] = acc * double(scale);
                 m = std::max(m, scores[size_t(i)]);
             }
             for (int j = 0; j < n_comp; ++j) {
                 const uint16_t *row = h_ckv_q.data() + size_t(h_ids[size_t(t) * max_topk + j]) * D;
                 double acc = 0.0;
-                for (int d = 0; d < D; ++d) acc += double(qh[d]) * double(h16_to_f(row[d]));
+                for (int d = 0; d < D; ++d) acc += double(qh[d]) * double(h16_bits_to_f32(row[d]));
                 scores[size_t(n_swa + j)] = acc * double(scale);
                 m = std::max(m, scores[size_t(n_swa + j)]);
             }
@@ -1098,13 +1129,13 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
                 const double w = std::exp(scores[size_t(i)] - m);
                 den += w;
                 const uint16_t *row = h_swa_q.data() + size_t((p_start + i) % ring_cap) * D;
-                for (int d = 0; d < D; ++d) cpu_out[d] += w * double(h16_to_f(row[d]));
+                for (int d = 0; d < D; ++d) cpu_out[d] += w * double(h16_bits_to_f32(row[d]));
             }
             for (int j = 0; j < n_comp; ++j) {
                 const double w = std::exp(scores[size_t(n_swa + j)] - m);
                 den += w;
                 const uint16_t *row = h_ckv_q.data() + size_t(h_ids[size_t(t) * max_topk + j]) * D;
-                for (int d = 0; d < D; ++d) cpu_out[d] += w * double(h16_to_f(row[d]));
+                for (int d = 0; d < D; ++d) cpu_out[d] += w * double(h16_bits_to_f32(row[d]));
             }
             const size_t base = (size_t(t) * nh + h) * D;
             for (int d = 0; d < D; ++d) cpu_out[d] /= den;
@@ -1126,7 +1157,7 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
                 for (int d = blk; d < blk + 32; ++d) amax = std::max(amax, std::fabs(cpu_out[d]));
                 const double tol = std::max(3e-3, 0.08 * amax);
                 for (int d = blk; d < blk + 32; ++d) {
-                    const double gv = double(h16_to_f(b1[base + d]));
+                    const double gv = double(h16_bits_to_f32(b1[base + d]));
                     if (std::fabs(gv - cpu_out[d]) > tol)
                         throw std::runtime_error("h32 fused inverse-RoPE+FP8 diverges from CPU FP64 oracle");
                     dot_h += gv * cpu_out[d];
@@ -1146,7 +1177,8 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
 
 void test_idx_score_tc_f16_t4() {
     if (!tqllm::has_mma_m16n8()) return;
-    constexpr int T = 5, idx_h = 32, idx_d = 128, ratio = 2, pos0 = 250, B = 8;
+    // pos0=290, T=5, ratio=2 -> max_valid=147 (19 candidate blocks > 16 blocks/CTA -> grid.x == 2).
+    constexpr int T = 5, idx_h = 32, idx_d = 128, ratio = 2, pos0 = 290, B = 8;
     const int max_valid = (pos0 + T) / ratio;
     const int stride = ((max_valid + 15) / 16) * 16;
     const int n_blk = (max_valid + B - 1) / B;
@@ -1166,7 +1198,7 @@ void test_idx_score_tc_f16_t4() {
     check(cudaMalloc(&d_iq, h_iq.size() * sizeof(float)));
     check(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)));
     check(cudaMalloc(&d_ik_f, h_ik.size() * sizeof(float)));
-    check(cudaMalloc(&d_ik4, size_t(max_valid) * tqllm_cuda::ds41_fp4_row_bytes(idx_d, 16)));
+    check(cudaMalloc(&d_ik4, size_t(max_valid) * tqllm_cuda::ds41_fp4_row_bytes(idx_d, 32)));
     check(cudaMalloc(&d_ik_h, size_t(max_valid) * idx_d * sizeof(__half)));
     check(cudaMalloc(&d_cand, h_cand.size()));
     check(cudaMalloc(&d_sc_f16, size_t(T) * stride * sizeof(float)));
@@ -1183,11 +1215,6 @@ void test_idx_score_tc_f16_t4() {
 
     std::vector<uint16_t> h_ik_q(size_t(max_valid) * idx_d);
     check(cudaMemcpy(h_ik_q.data(), d_ik_h, h_ik_q.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-    auto h16_to_f = [](uint16_t bits) -> float {
-        __half h;
-        std::memcpy(&h, &bits, 2);
-        return __half2float(h);
-    };
 
     for (bool masked : {false, true}) {
         if (!tqllm_cuda::ds41_idx_score_tc_fp4(d_iq, d_iw, d_ik4, masked ? d_cand : nullptr, d_sc_f16,
@@ -1215,17 +1242,20 @@ void test_idx_score_tc_f16_t4() {
                     throw std::runtime_error("idx_score_tc_f16_t4 non-finite score");
                 if (std::fabs(a - b) > 1e-4f)
                     throw std::runtime_error("idx_score_tc_f16_t4 mismatch vs inline FP4 TC");
-                // Cross-check against CPU ReLU dot oracle (bounded for FP4 iq quantization).
+                // Cross-check against CPU ReLU dot oracle with FP16-rounded queries and block-32 FP4 keys.
                 double cpu_s = 0.0;
                 for (int h = 0; h < idx_h; ++h) {
                     const float *qh = h_iq.data() + (size_t(t) * idx_h + h) * idx_d;
                     const uint16_t *kr = h_ik_q.data() + size_t(k) * idx_d;
                     double dot = 0.0;
-                    for (int d = 0; d < idx_d; ++d) dot += double(qh[d]) * double(h16_to_f(kr[d]));
+                    for (int d = 0; d < idx_d; ++d) {
+                        const float q16 = __half2float(__float2half_rn(qh[d]));
+                        dot += double(q16) * double(h16_bits_to_f32(kr[d]));
+                    }
                     if (dot > 0.0) cpu_s += dot * double(h_iw[size_t(t) * idx_h + h]);
                 }
-                if (std::fabs(double(a) - cpu_s) > std::max(0.75, 0.35 * std::fabs(cpu_s)))
-                    throw std::runtime_error("idx_score_tc_f16_t4 diverges wildly from CPU oracle");
+                if (std::fabs(double(a) - cpu_s) > std::max(2e-2, 2e-2 * std::fabs(cpu_s)))
+                    throw std::runtime_error("idx_score_tc_f16_t4 diverges from CPU FP16/FP4 oracle");
             }
         }
     }

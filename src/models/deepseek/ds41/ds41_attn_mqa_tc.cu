@@ -114,6 +114,86 @@ __device__ __forceinline__ void online_softmax_update_16(
     }
 }
 
+__device__ __forceinline__ void load_q_dual_f16_64(
+        const float * __restrict__ q, int t, int nh, int h0, int d_warp, int group, int tg,
+        uint32_t q_hi[4][4], uint32_t q_lo[4][4]) {
+    const int h_lo = h0 + group;
+    const int h_hi = h0 + group + 8;
+    const float * p_lo = (h_lo < nh) ? (q + (size_t(t) * nh + h_lo) * kTcDim) : nullptr;
+    const float * p_hi = (h_hi < nh) ? (q + (size_t(t) * nh + h_hi) * kTcDim) : nullptr;
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int d0 = d_warp + ks * 16 + tg * 2;
+        split_f32_to_h2(p_lo ? p_lo[d0] : 0.0f, p_lo ? p_lo[d0 + 1] : 0.0f, q_hi[ks][0], q_lo[ks][0]);
+        split_f32_to_h2(p_hi ? p_hi[d0] : 0.0f, p_hi ? p_hi[d0 + 1] : 0.0f, q_hi[ks][1], q_lo[ks][1]);
+        split_f32_to_h2(p_lo ? p_lo[d0 + 8] : 0.0f, p_lo ? p_lo[d0 + 9] : 0.0f, q_hi[ks][2], q_lo[ks][2]);
+        split_f32_to_h2(p_hi ? p_hi[d0 + 8] : 0.0f, p_hi ? p_hi[d0 + 9] : 0.0f, q_hi[ks][3], q_lo[ks][3]);
+    }
+}
+
+__device__ __forceinline__ void mqa_qk_mma_dual_f16(
+        const __half (&kv_s)[kTcTileN][kTcLdKv], const uint32_t q_hi[4][4], const uint32_t q_lo[4][4],
+        float (&s_part)[8][16][16], int warp, int lane, int group, int tg, int d_warp) {
+    float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+        const int d0 = d_warp + ks * 16;
+        uint32_t b[2];
+        {
+            const int r_ld = lane & 7;
+            const int c_ld = d0 + ((lane & 8) ? 8 : 0);
+            tqllm_dev::ldsm<2, false>(b, &kv_s[r_ld][c_ld]);
+            tqllm_dev::mma_f16(s0, q_hi[ks][0], q_hi[ks][1], q_hi[ks][2], q_hi[ks][3], b[0], b[1]);
+            tqllm_dev::mma_f16(s0, q_lo[ks][0], q_lo[ks][1], q_lo[ks][2], q_lo[ks][3], b[0], b[1]);
+        }
+        {
+            const int r_ld = 8 + (lane & 7);
+            const int c_ld = d0 + ((lane & 8) ? 8 : 0);
+            tqllm_dev::ldsm<2, false>(b, &kv_s[r_ld][c_ld]);
+            tqllm_dev::mma_f16(s1, q_hi[ks][0], q_hi[ks][1], q_hi[ks][2], q_hi[ks][3], b[0], b[1]);
+            tqllm_dev::mma_f16(s1, q_lo[ks][0], q_lo[ks][1], q_lo[ks][2], q_lo[ks][3], b[0], b[1]);
+        }
+    }
+    s_part[warp][group][2 * tg] = s0[0];
+    s_part[warp][group][2 * tg + 1] = s0[1];
+    s_part[warp][group + 8][2 * tg] = s0[2];
+    s_part[warp][group + 8][2 * tg + 1] = s0[3];
+    s_part[warp][group][8 + 2 * tg] = s1[0];
+    s_part[warp][group][8 + 2 * tg + 1] = s1[1];
+    s_part[warp][group + 8][8 + 2 * tg] = s1[2];
+    s_part[warp][group + 8][8 + 2 * tg + 1] = s1[3];
+}
+
+__device__ __forceinline__ void mqa_pv_mma_dual_f16(
+        const __half (&kv_s)[kTcTileN][kTcLdKv], const __half (&p_s_hi)[16][16], const __half (&p_s_lo)[16][16],
+        const float (&alpha_s)[16], float acc[8][4], int lane, int group, int d_warp) {
+    const float a_lo = alpha_s[group];
+    const float a_hi = alpha_s[group + 8];
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        acc[nt][0] *= a_lo;
+        acc[nt][1] *= a_lo;
+        acc[nt][2] *= a_hi;
+        acc[nt][3] *= a_hi;
+    }
+    uint32_t ph[4], pl[4];
+    {
+        const int r_ld = lane & 15;
+        const int c_ld = (lane & 16) ? 8 : 0;
+        tqllm_dev::ldsm<4, false>(ph, &p_s_hi[r_ld][c_ld]);
+        tqllm_dev::ldsm<4, false>(pl, &p_s_lo[r_ld][c_ld]);
+    }
+    #pragma unroll
+    for (int nt = 0; nt < 8; ++nt) {
+        const int col_n = d_warp + nt * 8;
+        uint32_t v[2];
+        tqllm_dev::ldsm<2, true>(v, &kv_s[lane & 15][col_n]);
+        tqllm_dev::mma_f16(acc[nt], ph[0], ph[1], ph[2], ph[3], v[0], v[1]);
+        tqllm_dev::mma_f16(acc[nt], pl[0], pl[1], pl[2], pl[3], v[0], v[1]);
+    }
+}
+
 #endif
 
 // Dual-FP16 residual-split Tensor Core FlashAttention MQA prefill kernel for D == 512, FP4 CKV:
@@ -165,18 +245,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
     // Load Q[h0..h0+15, warp*64..warp*64+63] into hi + lo FP16 MMA A-fragments (2x16 regs).
     uint32_t q_hi[4][4], q_lo[4][4];
     const int d_warp = warp * 64;
-    #pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-        const int d0 = d_warp + ks * 16 + tg * 2;
-        const int h_lo = h0 + group;
-        const int h_hi = h0 + group + 8;
-        const float * p_lo = (h_lo < nh) ? (q + (size_t(t) * nh + h_lo) * kTcDim) : nullptr;
-        const float * p_hi = (h_hi < nh) ? (q + (size_t(t) * nh + h_hi) * kTcDim) : nullptr;
-        split_f32_to_h2(p_lo ? p_lo[d0] : 0.0f, p_lo ? p_lo[d0 + 1] : 0.0f, q_hi[ks][0], q_lo[ks][0]);
-        split_f32_to_h2(p_hi ? p_hi[d0] : 0.0f, p_hi ? p_hi[d0 + 1] : 0.0f, q_hi[ks][1], q_lo[ks][1]);
-        split_f32_to_h2(p_lo ? p_lo[d0 + 8] : 0.0f, p_lo ? p_lo[d0 + 9] : 0.0f, q_hi[ks][2], q_lo[ks][2]);
-        split_f32_to_h2(p_hi ? p_hi[d0 + 8] : 0.0f, p_hi ? p_hi[d0 + 9] : 0.0f, q_hi[ks][3], q_lo[ks][3]);
-    }
+    load_q_dual_f16_64(q, t, nh, h0, d_warp, group, tg, q_hi, q_lo);
 
     float acc[8][4];
     #pragma unroll
@@ -224,35 +293,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
         __syncthreads();
 
         // QK^T partial: S_w[16, 16] = (Q_hi + Q_lo)[16, 64] * K_w[16, 64]^T
-        float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            const int d0 = d_warp + ks * 16;
-            uint32_t b[2];
-            {
-                const int r_ld = lane & 7;
-                const int c_ld = d0 + ((lane & 8) ? 8 : 0);
-                tqllm_dev::ldsm<2, false>(b, &kv_s[r_ld][c_ld]);
-                tqllm_dev::mma_f16(s0, q_hi[ks][0], q_hi[ks][1], q_hi[ks][2], q_hi[ks][3], b[0], b[1]);
-                tqllm_dev::mma_f16(s0, q_lo[ks][0], q_lo[ks][1], q_lo[ks][2], q_lo[ks][3], b[0], b[1]);
-            }
-            {
-                const int r_ld = 8 + (lane & 7);
-                const int c_ld = d0 + ((lane & 8) ? 8 : 0);
-                tqllm_dev::ldsm<2, false>(b, &kv_s[r_ld][c_ld]);
-                tqllm_dev::mma_f16(s1, q_hi[ks][0], q_hi[ks][1], q_hi[ks][2], q_hi[ks][3], b[0], b[1]);
-                tqllm_dev::mma_f16(s1, q_lo[ks][0], q_lo[ks][1], q_lo[ks][2], q_lo[ks][3], b[0], b[1]);
-            }
-        }
-        s_part[warp][group][2 * tg] = s0[0];
-        s_part[warp][group][2 * tg + 1] = s0[1];
-        s_part[warp][group + 8][2 * tg] = s0[2];
-        s_part[warp][group + 8][2 * tg + 1] = s0[3];
-        s_part[warp][group][8 + 2 * tg] = s1[0];
-        s_part[warp][group][8 + 2 * tg + 1] = s1[1];
-        s_part[warp][group + 8][8 + 2 * tg] = s1[2];
-        s_part[warp][group + 8][8 + 2 * tg + 1] = s1[3];
+        mqa_qk_mma_dual_f16(kv_s, q_hi, q_lo, s_part, warp, lane, group, tg, d_warp);
         __syncthreads();
 
         // Reduce 16 heads x 16 keys across 8 warps and compute split softmax weights P = P_hi + P_lo.
@@ -268,30 +309,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512(
         __syncthreads();
 
         // Rescale O accumulators and accumulate PV: O[16, 64] += (P_hi + P_lo)[16, 16] * V[16, 64].
-        const float a_lo = alpha_s[group];
-        const float a_hi = alpha_s[group + 8];
-        #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            acc[nt][0] *= a_lo;
-            acc[nt][1] *= a_lo;
-            acc[nt][2] *= a_hi;
-            acc[nt][3] *= a_hi;
-        }
-        uint32_t ph[4], pl[4];
-        {
-            const int r_ld = lane & 15;
-            const int c_ld = (lane & 16) ? 8 : 0;
-            tqllm_dev::ldsm<4, false>(ph, &p_s_hi[r_ld][c_ld]);
-            tqllm_dev::ldsm<4, false>(pl, &p_s_lo[r_ld][c_ld]);
-        }
-        #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            const int col_n = d_warp + nt * 8;
-            uint32_t v[2];
-            tqllm_dev::ldsm<2, true>(v, &kv_s[lane & 15][col_n]);
-            tqllm_dev::mma_f16(acc[nt], ph[0], ph[1], ph[2], ph[3], v[0], v[1]);
-            tqllm_dev::mma_f16(acc[nt], pl[0], pl[1], pl[2], pl[3], v[0], v[1]);
-        }
+        mqa_pv_mma_dual_f16(kv_s, p_s_hi, p_s_lo, alpha_s, acc, lane, group, d_warp);
         __syncthreads();
     }
 
@@ -383,18 +401,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
 
     uint32_t q_hi[4][4], q_lo[4][4];
     const int d_warp = warp * 64;
-    #pragma unroll
-    for (int ks = 0; ks < 4; ++ks) {
-        const int d0 = d_warp + ks * 16 + tg * 2;
-        const int h_lo = h0 + group;
-        const int h_hi = h0 + group + 8;
-        const float * p_lo = (h_lo < nh) ? (q + (size_t(t) * nh + h_lo) * kTcDim) : nullptr;
-        const float * p_hi = (h_hi < nh) ? (q + (size_t(t) * nh + h_hi) * kTcDim) : nullptr;
-        split_f32_to_h2(p_lo ? p_lo[d0] : 0.0f, p_lo ? p_lo[d0 + 1] : 0.0f, q_hi[ks][0], q_lo[ks][0]);
-        split_f32_to_h2(p_hi ? p_hi[d0] : 0.0f, p_hi ? p_hi[d0 + 1] : 0.0f, q_hi[ks][1], q_lo[ks][1]);
-        split_f32_to_h2(p_lo ? p_lo[d0 + 8] : 0.0f, p_lo ? p_lo[d0 + 9] : 0.0f, q_hi[ks][2], q_lo[ks][2]);
-        split_f32_to_h2(p_hi ? p_hi[d0 + 8] : 0.0f, p_hi ? p_hi[d0 + 9] : 0.0f, q_hi[ks][3], q_lo[ks][3]);
-    }
+    load_q_dual_f16_64(q, t, nh, h0, d_warp, group, tg, q_hi, q_lo);
 
     float acc[8][4];
     #pragma unroll
@@ -439,35 +446,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
         }
         __syncthreads();
 
-        float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            const int d0 = d_warp + ks * 16;
-            uint32_t b[2];
-            {
-                const int r_ld = lane & 7;
-                const int c_ld = d0 + ((lane & 8) ? 8 : 0);
-                tqllm_dev::ldsm<2, false>(b, &kv_s[r_ld][c_ld]);
-                tqllm_dev::mma_f16(s0, q_hi[ks][0], q_hi[ks][1], q_hi[ks][2], q_hi[ks][3], b[0], b[1]);
-                tqllm_dev::mma_f16(s0, q_lo[ks][0], q_lo[ks][1], q_lo[ks][2], q_lo[ks][3], b[0], b[1]);
-            }
-            {
-                const int r_ld = 8 + (lane & 7);
-                const int c_ld = d0 + ((lane & 8) ? 8 : 0);
-                tqllm_dev::ldsm<2, false>(b, &kv_s[r_ld][c_ld]);
-                tqllm_dev::mma_f16(s1, q_hi[ks][0], q_hi[ks][1], q_hi[ks][2], q_hi[ks][3], b[0], b[1]);
-                tqllm_dev::mma_f16(s1, q_lo[ks][0], q_lo[ks][1], q_lo[ks][2], q_lo[ks][3], b[0], b[1]);
-            }
-        }
-        s_part[warp][group][2 * tg] = s0[0];
-        s_part[warp][group][2 * tg + 1] = s0[1];
-        s_part[warp][group + 8][2 * tg] = s0[2];
-        s_part[warp][group + 8][2 * tg + 1] = s0[3];
-        s_part[warp][group][8 + 2 * tg] = s1[0];
-        s_part[warp][group][8 + 2 * tg + 1] = s1[1];
-        s_part[warp][group + 8][8 + 2 * tg] = s1[2];
-        s_part[warp][group + 8][8 + 2 * tg + 1] = s1[3];
+        mqa_qk_mma_dual_f16(kv_s, q_hi, q_lo, s_part, warp, lane, group, tg, d_warp);
         __syncthreads();
 
         {
@@ -481,30 +460,7 @@ __global__ void __launch_bounds__(256, 2) k_mqa_tc_512_split_fp4(
         }
         __syncthreads();
 
-        const float a_lo = alpha_s[group];
-        const float a_hi = alpha_s[group + 8];
-        #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            acc[nt][0] *= a_lo;
-            acc[nt][1] *= a_lo;
-            acc[nt][2] *= a_hi;
-            acc[nt][3] *= a_hi;
-        }
-        uint32_t ph[4], pl[4];
-        {
-            const int r_ld = lane & 15;
-            const int c_ld = (lane & 16) ? 8 : 0;
-            tqllm_dev::ldsm<4, false>(ph, &p_s_hi[r_ld][c_ld]);
-            tqllm_dev::ldsm<4, false>(pl, &p_s_lo[r_ld][c_ld]);
-        }
-        #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) {
-            const int col_n = d_warp + nt * 8;
-            uint32_t v[2];
-            tqllm_dev::ldsm<2, true>(v, &kv_s[lane & 15][col_n]);
-            tqllm_dev::mma_f16(acc[nt], ph[0], ph[1], ph[2], ph[3], v[0], v[1]);
-            tqllm_dev::mma_f16(acc[nt], pl[0], pl[1], pl[2], pl[3], v[0], v[1]);
-        }
+        mqa_pv_mma_dual_f16(kv_s, p_s_hi, p_s_lo, alpha_s, acc, lane, group, d_warp);
         __syncthreads();
     }
 
@@ -549,7 +505,7 @@ __global__ void __launch_bounds__(256, 4) k_dequant_ckv_fp4_to_f16(
     const uint32_t e2m1_lut = make_e2m1_lut(lane);
     constexpr size_t kCkvFp4RowBytes = ds41_fp4_row_bytes(kTcDim, 16);
     const uint8_t * row_ptr = static_cast<const uint8_t *>(ckv_cache) + row * kCkvFp4RowBytes;
-    __half2 out_h2[16];
+    alignas(16) __half2 out_h2[16];
     dequant_ckv_fp4_32(row_ptr, c_blk, e2m1_lut, 0xffffffffu, out_h2);
     if (rel_row < size_t(n_rows)) {
         const uint4 * src_u4 = reinterpret_cast<const uint4 *>(out_h2);
@@ -884,16 +840,17 @@ bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const void * 
                              int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                              float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4, bool swa_fp16,
                              bool fast_fp16, const __half * ckv_f16) {
-    const void * active_ckv = ckv_f16 ? static_cast<const void *>(ckv_f16) : ckv_cache;
-    const bool ckv_is_f16 = ckv_f16 != nullptr;
+    const bool use_h32 = fast_fp16 && swa_fp16 && (nh % kTcHeads32) == 0;
+    const void * active_ckv = (use_h32 && ckv_f16) ? static_cast<const void *>(ckv_f16) : ckv_cache;
+    const bool ckv_is_f16 = use_h32 && ckv_f16 != nullptr;
     const bool aligned16 = (reinterpret_cast<uintptr_t>(swa_ring) & 15) == 0 &&
                            (!active_ckv || (reinterpret_cast<uintptr_t>(active_ckv) & 15) == 0);
-    if (D != kTcDim || nh < kTcHeads || T <= 1 || T > 65535 || pos0 < 0 || pos0 > INT_MAX - T ||
+    if (!ckv_fp4 || D != kTcDim || nh < kTcHeads || T <= 1 || T > 65535 || pos0 < 0 || pos0 > INT_MAX - T ||
         win <= 0 || ring_cap < win || ring_cap < T || ring_cap > INT_MAX / 2 ||
         max_topk < 0 || max_topk > kTcMaxIds || !aligned16 || !tqllm::has_mma_m16n8())
         return false;
-    if (!ckv_fp4) return false;
-    if (fast_fp16 && swa_fp16 && (nh % kTcHeads32) == 0) {
+    if (has_ckv && !active_ckv) return false;
+    if (use_h32) {
         const dim3 grid32(unsigned(nh / kTcHeads32), unsigned(T));
         if (ckv_is_f16) {
             k_mqa_tc_512_h32<true, false><<<grid32, 256, 0, s>>>(
@@ -906,7 +863,6 @@ bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const void * 
         }
         return true;
     }
-    if (has_ckv && !ckv_cache) return false;
     const dim3 grid(unsigned((nh + kTcHeads - 1) / kTcHeads), unsigned(T));
     if (swa_fp16) {
         k_mqa_tc_512<true><<<grid, 256, 0, s>>>(
@@ -933,7 +889,7 @@ bool ds41_sparse_attn_mqa_tc_f16_fp8(const float * q, const float * sinks, const
     if (!ckv_fp4 || !swa_fp16 || D != kTcDim || rd != 64 || nh < kTcHeads32 || (nh % kTcHeads32) != 0 ||
         T <= 1 || T > 65535 || pos0 < 0 || pos0 > INT_MAX - T || win <= 0 || ring_cap < win ||
         ring_cap < T || ring_cap > INT_MAX / 2 || max_topk < 0 || max_topk > kTcMaxIds ||
-        !rope_freqs || !out_h || !aligned16 || !tqllm::has_mma_m16n8())
+        !rope_freqs || !out_h || !aligned16 || (has_ckv && !active_ckv) || !tqllm::has_mma_m16n8())
         return false;
     const dim3 grid32(unsigned(nh / kTcHeads32), unsigned(T));
     if (ckv_is_f16) {

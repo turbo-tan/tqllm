@@ -159,8 +159,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                               pf.cand_stride, pf.xh, nullptr, 0, (pf.q && pf.attended) ? &idx_sc : nullptr);
     }
     const __half *comp_f16 = nullptr;
-    if (source >= 0 && ckv_f16 && ckv_f16->buf && e.compact_ckv && e.reference_quant && D == 512 &&
-        e.cfg.indexer_top_k <= 512 && has_mma_m16n8() && (heads % 32) == 0) {
+    if (source >= 0 && ckv_f16 && ckv_f16->buf && e.can_cache_ckv_f16()) {
         const int need_rows = ratio > 0 ? (wpos + n) / ratio : 0;
         if (need_rows > 0 && need_rows <= ckv_f16->cap_rows) {
             if (ckv_f16->src != source) {
@@ -248,7 +247,7 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                 const bool fast_fp16 = nsub >= 256 && e.reference_quant && e.compact_ckv && e.cfg.hidden >= 1024;
                 ds41_swa_write_ring(pf.kv + size_t(d + sub) * D, ring, D, e.ring_rows, wpos + d + sub, nsub, e.s(),
                                     e.compact_ckv);
-                if (comp_f16 && D == 512 && e.compact_ckv &&
+                if (fast_fp16 && comp_f16 && D == 512 && e.compact_ckv &&
                     ds41_sparse_attn_mqa_tc(pf.q + size_t(sub) * heads * D, w.sinks, ring, comp,
                                             tk_ids + size_t(d + sub) * e.cfg.indexer_top_k,
                                             tk_counts + d + sub, pf.attended + size_t(sub) * heads * D, heads, D,
@@ -311,12 +310,14 @@ void run_prefill_float_moe_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int 
 }
 
 void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int n, int attn_chunk,
-                                        Ds41PrefillWork &pf, const __half *xh_in, float *y_out,
-                                        const float *x_f32) {
+                                        Ds41PrefillWork &pf, const float *x_f32, const __half *x_h,
+                                        float *y_out) {
     if (!e.cfg.n_expert_shared) return;
-    const __half *src_xh = xh_in ? xh_in : pf.xh;
-    const float *src_f32 = x_f32 ? x_f32 : (y_out ? nullptr : pf.y);
-    float *dst_y = y_out ? y_out : pf.y;
+    if (!x_f32 && (!w.shared_gate.mat.fmt || !w.shared_up.mat.fmt))
+        throw std::logic_error("deepseek41: run_prefill_shared_expert_sublayer requires x_f32 for unquantized shared gate/up");
+    const __half *src_xh = x_h;
+    const float *src_f32 = x_f32;
+    float *dst_y = y_out;
     const int H = e.cfg.hidden, F = e.cfg.ff_exp, D = e.cfg.head_dim, heads = e.cfg.n_heads;
     const int sh_w = F * e.cfg.n_expert_shared;
     const size_t eff_q = size_t(std::min(n, attn_chunk)) * heads * D;
@@ -431,7 +432,7 @@ void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int
     for (int d = 0; d < total; d += fb_step) {
         const int nd = std::min(fb_step, total - d);
         run_prefill_shared_expert_sublayer(e, w, l, nd, pf.attn_chunk, pf,
-                                           whole_xh + size_t(d) * H, whole_y + size_t(d) * H);
+                                           /*x_f32=*/nullptr, whole_xh + size_t(d) * H, whole_y + size_t(d) * H);
     }
 }
 
@@ -1293,11 +1294,29 @@ void Ds41Cuda::seed_refill(int l, const std::vector<int> &experts) {
     if (seed_n < experts.size()) bank->queue_refill(l, std::vector<int>(experts.begin() + long(seed_n), experts.end()));
 }
 
+bool Ds41Cuda::can_cache_ckv_f16() const {
+    return compact_ckv && reference_quant && cfg.hidden >= 1024 && cfg.head_dim == 512 &&
+           cfg.indexer_top_k <= 512 && has_mma_m16n8() && (cfg.n_heads % 32) == 0;
+}
+
+int Ds41Cuda::ckv_f16_rows_for(int end_pos) const {
+    if (!can_cache_ckv_f16() || end_pos <= 0) return 0;
+    int max_rows = 0;
+    for (int l = lo; l < hi; ++l) {
+        if (cfg.kv_src_of[size_t(l)] >= 0 && cfg.compress_ratios[size_t(l)] > 0) {
+            const int rows = std::min<int>(max_compressed, end_pos / cfg.compress_ratios[size_t(l)]);
+            max_rows = std::max(max_rows, rows);
+        }
+    }
+    return max_rows;
+}
+
 uint32_t Ds41Cuda::finish_prefill_window_tail(const uint32_t *ids, int wpos, int tokens, bool do_sample,
                                               uint32_t cached, uint32_t full_total, int last_h_row,
-                                              int dspark_keep_start, int dspark_keep_n, Ds41PrefillWork &pf) {
+                                              int dspark_keep_start, int dspark_keep_n) {
     const int H = cfg.hidden, hc = cfg.hc_mult, K = cfg.n_experts_used;
     if (hi == cfg.n_layer && do_sample) {
+        Ds41PrefillWork &pf = *pf_work;
         ds41_hc_pre(pf.h + size_t(last_h_row) * size_t(hc) * size_t(H),
                     pf.pre + size_t(last_h_row) * size_t(hc), x, hc, H, 1, s());
         const bool head_half = head.mat.fmt && 1 <= head.mat.fmt->max_matvec_cols() &&
@@ -1311,6 +1330,7 @@ uint32_t Ds41Cuda::finish_prefill_window_tail(const uint32_t *ids, int wpos, int
     if (do_sample) next_out = pick_next_token(uint32_t(wpos + tokens), /*need_logits_on_rank0=*/true, /*client=*/true);
     // Ingest retained prefill taps after pick_next_token so TTFT / Rank-0 broadcast is never delayed.
     if (dspark_keep_n > 0) {
+        Ds41PrefillWork &pf = *pf_work;
         Ds41DsparkIngestScratch isc{};
         isc.blas = blas.get();
         isc.w_buf = reinterpret_cast<__half *>(pf.down_b);
@@ -1426,15 +1446,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         }
 
         Ds41CkvF16Cache ckv_f16_cache{};
-        if (compact_ckv && reference_quant && D == 512 && cfg.indexer_top_k <= 512 &&
-            has_mma_m16n8() && (heads % 32) == 0) {
-            int need_ckv_rows = 0;
-            for (int l = lo; l < hi; ++l) {
-                if (cfg.kv_src_of[size_t(l)] >= 0 && cfg.compress_ratios[size_t(l)] > 0) {
-                    const int rows = std::min<int>(max_compressed, (wpos + n) / cfg.compress_ratios[size_t(l)]);
-                    need_ckv_rows = std::max(need_ckv_rows, rows);
-                }
-            }
+        if (n >= 256) {
+            const int need_ckv_rows = ckv_f16_rows_for(wpos + n);
             if (need_ckv_rows > 0) {
                 const int alloc_rows = std::min<int>(max_compressed, ((need_ckv_rows + 1023) / 1024) * 1024);
                 if (pf.try_ensure_ckv_f16(alloc_rows, D) && pf.ckv_f16_cap_rows >= need_ckv_rows) {
@@ -1547,7 +1560,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     ds41_check(cudaEventRecord(pf.xh_done_ev, d2h_s), "recording layer-major CPU activation D2H event");
                     xh_d2h_pending = true;
                 }
-                run_prefill_shared_expert_sublayer(*this, w, l, n, attn_chunk, pf);
+                run_prefill_shared_expert_sublayer(*this, w, l, n, attn_chunk, pf, pf.y, pf.xh, pf.y);
                 }
 
                 // v3 full-bank fast path: 100% GPU resident routing + MMQ device tiles (zero D2H sync, zero CPU bucketing).
@@ -1648,7 +1661,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         }
 
         next_out = finish_prefill_window_tail(ids, wpos, n, do_sample, cached, full_total, /*last_h_row=*/n - 1,
-                                              dspark_keep_start, dspark_keep_n, pf);
+                                              dspark_keep_start, dspark_keep_n);
         if (prof.on) prof.end_chunk(tp ? tp->rank() : 0, widx, wpos, n, cache_stats(), bank ? bank->host_tier() : nullptr);
     } catch (const PrefillCancelled &) {
         finish_prefill_cancel(gate.broadcast);

@@ -774,53 +774,44 @@ void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, 
     }
 }
 
-void ds41_hc_post(const float * y, const float * res, const float * post, const float * comb,
-                  float * out, int hc, int H, int T, cudaStream_t s) {
+template <bool BF16_RES>
+void hc_post_dispatch(const float * y, const void * res, const float * post, const float * comb,
+                      float * out, int hc, int H, int T, cudaStream_t s, const char * tag) {
     const size_t n = size_t(T) * size_t(H);
     if (!n || hc <= 0) return;
-    if (hc > kMaxHc) throw std::runtime_error("ds41_hc_post: hc out of range");
+    if (hc > kMaxHc) throw std::runtime_error(std::string(tag) + ": hc out of range");
+    const uintptr_t res_align = BF16_RES ? 7u : 15u;
     if (hc == 4 && T <= 65535 && (H & 3) == 0 &&
         (reinterpret_cast<uintptr_t>(y) & 15u) == 0u &&
-        (reinterpret_cast<uintptr_t>(res) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(res) & res_align) == 0u &&
         (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
         const int H4 = H >> 2;
         const size_t n4 = size_t(T) * size_t(H4);
         const unsigned blk = n4 <= 16384u ? 64u : 256u;
         const dim3 grd(unsigned((size_t(H4) + blk - 1u) / blk), unsigned(T));
-        k_hc_post_fixed_f4<4, false><<<grd, blk, 0, s>>>(reinterpret_cast<const float4 *>(y), res,
-                                                         post, comb, reinterpret_cast<float4 *>(out), H4);
+        k_hc_post_fixed_f4<4, BF16_RES><<<grd, blk, 0, s>>>(
+            reinterpret_cast<const float4 *>(y), res, post, comb, reinterpret_cast<float4 *>(out), H4);
         return;
     }
     const unsigned blk = n <= 16384u ? 64u : 256u;
     const unsigned grd = unsigned((n + blk - 1u) / blk);
-    if (hc == 4) {
-        k_hc_post_fixed<4><<<grd, blk, 0, s>>>(y, res, post, comb, out, H, T);
-    } else {
-        k_hc_post_gen<false><<<grd, blk, 0, s>>>(y, res, post, comb, out, hc, H, T);
+    if constexpr (!BF16_RES) {
+        if (hc == 4) {
+            k_hc_post_fixed<4><<<grd, blk, 0, s>>>(y, static_cast<const float *>(res), post, comb, out, H, T);
+            return;
+        }
     }
+    k_hc_post_gen<BF16_RES><<<grd, blk, 0, s>>>(y, res, post, comb, out, hc, H, T);
+}
+
+void ds41_hc_post(const float * y, const float * res, const float * post, const float * comb,
+                  float * out, int hc, int H, int T, cudaStream_t s) {
+    hc_post_dispatch<false>(y, res, post, comb, out, hc, H, T, s, "ds41_hc_post");
 }
 
 void ds41_hc_post_from_bf16(const float * y, const __nv_bfloat16 * res_bf16, const float * post,
                             const float * comb, float * out, int hc, int H, int T, cudaStream_t s) {
-    const size_t n = size_t(T) * size_t(H);
-    if (!n || hc <= 0) return;
-    if (hc > kMaxHc) throw std::runtime_error("ds41_hc_post_from_bf16: hc out of range");
-    if (hc == 4 && T <= 65535 && (H & 3) == 0 &&
-        (reinterpret_cast<uintptr_t>(y) & 15u) == 0u &&
-        (reinterpret_cast<uintptr_t>(res_bf16) & 7u) == 0u &&
-        (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
-        const int H4 = H >> 2;
-        const size_t n4 = size_t(T) * size_t(H4);
-        const unsigned blk = n4 <= 16384u ? 64u : 256u;
-        const dim3 grd(unsigned((size_t(H4) + blk - 1u) / blk), unsigned(T));
-        k_hc_post_fixed_f4<4, true><<<grd, blk, 0, s>>>(
-            reinterpret_cast<const float4 *>(y), res_bf16,
-            post, comb, reinterpret_cast<float4 *>(out), H4);
-        return;
-    }
-    const unsigned blk = n <= 16384u ? 64u : 256u;
-    const unsigned grd = unsigned((n + blk - 1u) / blk);
-    k_hc_post_gen<true><<<grd, blk, 0, s>>>(y, res_bf16, post, comb, out, hc, H, T);
+    hc_post_dispatch<true>(y, res_bf16, post, comb, out, hc, H, T, s, "ds41_hc_post_from_bf16");
 }
 
 void ds41_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
@@ -970,13 +961,6 @@ void ds41_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * a
     k_weighted_scatter_add_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
 }
 
-void ds41_weighted_scatter_add_f16_f32(const __half * src, const int * asg_ids, const float * weights,
-                                       float * dst, int rows, int width, int top_k, cudaStream_t s) {
-    if (rows <= 0 || width <= 0 || top_k <= 0) return;
-    const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min(rows, 65535)));
-    k_weighted_scatter_add_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
-}
-
 void ds41_weighted_scatter_add_f16_f32_unique(const __half * src, const int * asg_ids, const float * weights,
                                               float * dst, int rows, int width, int top_k, cudaStream_t s) {
     if (rows <= 0 || width <= 0 || top_k <= 0) return;
@@ -988,7 +972,8 @@ void ds41_weighted_scatter_add_f16_f32_unique(const __half * src, const int * as
             reinterpret_cast<const uint2 *>(src), asg_ids, weights, reinterpret_cast<float4 *>(dst), rows, w4, top_k);
         return;
     }
-    ds41_weighted_scatter_add_f16_f32(src, asg_ids, weights, dst, rows, width, top_k, s);
+    const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min(rows, 65535)));
+    k_weighted_scatter_add_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
 }
 
 void ds41_f32_to_bf16(const float * src, __nv_bfloat16 * dst, size_t n, cudaStream_t s) {

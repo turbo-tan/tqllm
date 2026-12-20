@@ -60,8 +60,8 @@ void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local
                                const Ds41AttnLayerCache *layer_cache = nullptr);
 void run_prefill_float_moe_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int wpos, int n, Ds41PrefillWork &pf);
 void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int n, int attn_chunk,
-                                        Ds41PrefillWork &pf, const __half *xh_in = nullptr,
-                                        float *y_out = nullptr, const float *x_f32 = nullptr);
+                                        Ds41PrefillWork &pf, const float *x_f32, const __half *x_h,
+                                        float *y_out);
 void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int total,
                                      const __half *whole_xh, float *whole_y, Ds41PrefillWork &pf);
 void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, int n_tokens, uint32_t cached,

@@ -177,7 +177,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
 
     Ds41SuperPrefillSelection plan =
         ds41_choose_super_prefill_selection(shape, super_total, win_cap, avail_extra_vram, avail_h_vram,
-                                            avail_extra_host, /*exact=*/false);
+                                            avail_extra_host);
     if (keep_dspark_last_win &&
         !ds41_super_prefill_dspark_fits_last(0, plan.super_cap, win_cap, chunk, total, cluster_dspark_ring_cap)) {
         plan = {win_cap, false, false, false, 0, 0};
@@ -193,21 +193,12 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             plan = {win_cap, false, false, false, 0, 0};
         } else if (agreed_super != plan.super_cap) {
             plan = ds41_plan_super_prefill_for_cap(shape, agreed_super, win_cap, avail_extra_vram, avail_h_vram,
-                                                   avail_extra_host, /*exact=*/false);
+                                                   avail_extra_host);
         }
     }
 
-    int max_ckv_rows = 0;
-    if (plan.super_cap > win_cap && compact_ckv && reference_quant && cfg.head_dim == 512 &&
-        has_mma_m16n8() && (cfg.n_heads % 32) == 0 && cfg.indexer_top_k <= 512) {
-        const int end_pos = max_end_pos > 0 ? max_end_pos : total;
-        for (int l = lo; l < hi; ++l) {
-            if (cfg.kv_src_of[size_t(l)] >= 0 && cfg.compress_ratios[size_t(l)] > 0) {
-                const int rows = std::min<int>(max_compressed, end_pos / cfg.compress_ratios[size_t(l)]);
-                max_ckv_rows = std::max(max_ckv_rows, rows);
-            }
-        }
-    }
+    const int max_ckv_rows =
+        plan.super_cap > win_cap ? ckv_f16_rows_for(max_end_pos > 0 ? max_end_pos : total) : 0;
     const size_t ckv_f16_bytes =
         max_ckv_rows > 0 ? align256(size_t(max_ckv_rows) * size_t(cfg.head_dim) * sizeof(__half)) : 0u;
     const int cand_bits_stride = (plan.super_cap > win_cap && shape.need_cand && cand_stride > 0)
@@ -256,6 +247,15 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     const bool fit_layer_dq =
         layer_dq_bytes > 0 && head_avail >= extra_vram_ask + layer_dq_bytes + kDs41AllocSlack;
     if (fit_layer_dq) extra_vram_ask += layer_dq_bytes;
+
+    const size_t tk_pin_elems_want =
+        (plan.super_cap > win_cap && shape.need_topk && !plan.topk_in_vram && cfg.indexer_top_k > 0)
+            ? std::min(size_t(win_cap) * size_t(cfg.indexer_top_k), (16u * 1024u * 1024u) / sizeof(int))
+            : 0u;
+    const size_t tk_pin_slab_bytes = tk_pin_elems_want > 0 ? align256(tk_pin_elems_want * sizeof(int)) : 0u;
+    const bool fit_tk_pin =
+        tk_pin_slab_bytes > 0 && plan.host_bytes + 2u * tk_pin_slab_bytes <= avail_extra_host;
+    if (fit_tk_pin) plan.host_bytes += 2u * tk_pin_slab_bytes;
 
     const size_t fitted_host_bytes = plan.super_cap > win_cap ? plan.host_bytes : 0u;
     fit_host_tier_for_request(base_scratch + local_ranks * fitted_host_bytes);
@@ -338,29 +338,11 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                        try_host(sp->h2d_pin_slab[0], slot_b) && try_host(sp->h2d_pin_slab[1], slot_b) &&
                        try_host(sp->d2h_pin_slab[0], slot_b) && try_host(sp->d2h_pin_slab[1], slot_b);
             if (alloc_ok) {
-                sp->pipe_ready = true;
                 sp->pipe_stripe_toks = stripe_toks;
-                sp->pipe_slot_bytes = slot_b;
                 for (int b = 0; b < 2; ++b) {
                     sp->h2d_pin[b] = static_cast<uint8_t *>(sp->h2d_pin_slab[b].get());
                     sp->d2h_pin[b] = static_cast<uint8_t *>(sp->d2h_pin_slab[b].get());
                 }
-            }
-        }
-        if (alloc_ok && shape.need_topk && !sp->topk_in_vram && cfg.indexer_top_k > 0) {
-            const size_t tk_elems = std::min(size_t(win_cap) * size_t(cfg.indexer_top_k),
-                                             (16u * 1024u * 1024u) / sizeof(int));
-            const size_t tk_bytes = align256(tk_elems * sizeof(int));
-            std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, Ds41PipeEventFree> te0, te1;
-            Ds41HostAllocation tp0, tp1;
-            if (try_event(te0) && try_event(te1) && try_host(tp0, tk_bytes) && try_host(tp1, tk_bytes)) {
-                sp->tk_pin_elems = tk_elems;
-                sp->tk_pin_ev[0] = std::move(te0);
-                sp->tk_pin_ev[1] = std::move(te1);
-                sp->tk_pin_slab[0] = std::move(tp0);
-                sp->tk_pin_slab[1] = std::move(tp1);
-                sp->tk_pin[0] = static_cast<int *>(sp->tk_pin_slab[0].get());
-                sp->tk_pin[1] = static_cast<int *>(sp->tk_pin_slab[1].get());
             }
         }
         if (alloc_ok && fit_cand_vram &&
@@ -368,10 +350,12 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             sp->cand_in_vram = true;
             sp->cand_bits_stride = cand_bits_stride;
         }
+        size_t host_used_bytes = 0;
         if (alloc_ok) {
             const bool host_h = !sp->h_in_vram;
             const bool host_tk = shape.need_topk && !sp->topk_in_vram;
             const bool host_cand = shape.need_cand && cand_stride > 0 && !sp->cand_in_vram;
+            const size_t pipe_host_bytes = host_h ? ds41_super_prefill_pipe_host_bytes(shape, win_cap) : 0u;
             const size_t pinned_bytes =
                 align256(t * K * sizeof(int)) +
                 (host_h ? (align256(t * hc * sizeof(float)) +
@@ -382,8 +366,9 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                 (host_h ? align256(t * hc * H * sizeof(__nv_bfloat16)) : 0u) +
                 (host_tk ? align256(t * size_t(cfg.indexer_top_k) * sizeof(int)) : 0u) +
                 (host_cand ? align256(t * size_t(cand_stride)) : 0u);
+            host_used_bytes = pinned_bytes + pageable_raw + pipe_host_bytes;
             // Never exceed the host RAM budget passed to fit_host_tier_for_request() (e.g. if dev_cand_bits failed).
-            if (pinned_bytes + pageable_raw > fitted_host_bytes) {
+            if (host_used_bytes > fitted_host_bytes) {
                 alloc_ok = false;
             } else {
                 const size_t pageable_bytes = std::max<size_t>(256u, pageable_raw);
@@ -419,6 +404,19 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                     if (host_tk) take(sp->tk_ids_host, t * size_t(cfg.indexer_top_k));
                     if (host_cand) take(sp->cand_host, t * size_t(cand_stride));
                 }
+            }
+        }
+        if (alloc_ok && fit_tk_pin && host_used_bytes + 2u * tk_pin_slab_bytes <= fitted_host_bytes) {
+            std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, Ds41PipeEventFree> te0, te1;
+            Ds41HostAllocation tp0, tp1;
+            if (try_event(te0) && try_event(te1) && try_host(tp0, tk_pin_slab_bytes) && try_host(tp1, tk_pin_slab_bytes)) {
+                sp->tk_pin_elems = tk_pin_elems_want;
+                sp->tk_pin_ev[0] = std::move(te0);
+                sp->tk_pin_ev[1] = std::move(te1);
+                sp->tk_pin_slab[0] = std::move(tp0);
+                sp->tk_pin_slab[1] = std::move(tp1);
+                sp->tk_pin[0] = static_cast<int *>(sp->tk_pin_slab[0].get());
+                sp->tk_pin[1] = static_cast<int *>(sp->tk_pin_slab[1].get());
             }
         }
         if (alloc_ok) {
@@ -460,10 +458,10 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                 const double layer_dq_mb = double(sp->layer_dq_halfs * sizeof(__half)) / (1024.0 * 1024.0);
                 std::fprintf(stderr,
                              "deepseek41: super_prefill super_cap=%d win_cap=%d h_in_vram=%d topk_in_vram=%d "
-                             "cand_vram=%d pipe_ready=%d row_async=%d use_down_b=%d ckv_f16_mb=%.1f cand_vram_mb=%.1f "
+                             "cand_vram=%d row_async=%d use_down_b=%d ckv_f16_mb=%.1f cand_vram_mb=%.1f "
                              "layer_dq_mb=%.1f host_mb=%.1f dev_mb=%.1f\n",
                              sp->super_cap, win_cap, sp->h_in_vram ? 1 : 0, sp->topk_in_vram ? 1 : 0,
-                             sp->cand_in_vram ? 1 : 0, sp->pipe_ready ? 1 : 0, sp->row_pin_alt ? 1 : 0,
+                             sp->cand_in_vram ? 1 : 0, sp->row_pin_alt ? 1 : 0,
                              sp->use_down_b ? 1 : 0, ckv_f16_mb, cand_vram_mb, layer_dq_mb,
                              double(fitted_host_bytes) / (1024.0 * 1024.0), double(plan.dev_bytes) / (1024.0 * 1024.0));
             }
@@ -495,10 +493,13 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
 
     uint32_t next_out = 0;
     Ds41CancelGate gate{tp.get(), true};
-    auto sync_super_streams = [&]() noexcept {
-        if (!super_pf_work) return;
-        if (super_pf_work->h2d_stream) (void)cudaStreamSynchronize(super_pf_work->h2d_stream.get());
-        if (super_pf_work->d2h_stream) (void)cudaStreamSynchronize(super_pf_work->d2h_stream.get());
+    auto sync_super_streams = [&]() noexcept -> bool {
+        if (!super_pf_work) return true;
+        const cudaError_t h =
+            super_pf_work->h2d_stream ? cudaStreamSynchronize(super_pf_work->h2d_stream.get()) : cudaSuccess;
+        const cudaError_t d =
+            super_pf_work->d2h_stream ? cudaStreamSynchronize(super_pf_work->d2h_stream.get()) : cudaSuccess;
+        return h == cudaSuccess && d == cudaSuccess;
     };
     try {
         std::vector<uint8_t> img_mask;
@@ -561,7 +562,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         // Spawn only the workers actually needed by this super-window; JoinWorkersGuard below
         // joins them before any captured lambda or local state unwinds on cancel/exception.
         std::optional<SuperPipeWorker> h2d_worker, d2h_worker, row_worker;
-        if (sp.pipe_ready) {
+        if (!sp.h_in_vram) {
             h2d_worker.emplace(dev_id);
             d2h_worker.emplace(dev_id);
         }
@@ -956,7 +957,6 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             bool wi0_route_recorded = false;
             bool admit_kicked = false;
 
-            if (sp.pipe_ready && l > lo && !h2d_pending) kick_h2d(0);
             if (l == lo && lo == 0 && M > 0 && row_worker &&
                 size_t(subs[0].second) * size_t(H) <= row_cap_elems) {
                 kick_embed_pref(0, 0);
@@ -1041,7 +1041,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         if (incoming.candidates) save_cand(woff, nw);
                     }
                 } else {
-                    load_residual(woff, nw, pending_ffn_post, sp.pipe_ready, wi);
+                    load_residual(woff, nw, pending_ffn_post, /*use_pipe=*/true, wi);
                     if (!cfg.is_topk_source(l) && cfg.topk_src_of[l] >= 0) load_topk(woff, nw, /*for_relay=*/false);
                     if (cfg.is_topk_source(l) && cfg.candidate_source_layer >= 0 && l > cfg.candidate_source_layer)
                         load_cand(woff, nw);
@@ -1135,11 +1135,6 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
 
                 if (!layer_banked) {
                     run_prefill_float_moe_sublayer(*this, w, l, sub_wpos, nw, pf);
-                    if (need_full_h_d2h) {
-                        save_residual(0, woff, nw, /*save_mhc=*/false, sp.pipe_ready, wi, wi + 1 == M && l + 1 < hi);
-                    } else if (do_sample && wi + 1 == M) {
-                        save_residual(nw - 1, total - 1, 1, /*save_mhc=*/false, /*use_pipe=*/false, wi, false);
-                    }
                 } else {
                     __half *ffn_xh = sp.whole_xh + size_t(woff) * size_t(H);
                     prepare_into(w.ffn, pf.h, pf.pre, pf.y, pf.mix, pf.post, pf.comb, nw, false, ffn_xh, pf.h_ss);
@@ -1159,21 +1154,23 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                     if (shared_needs_f32) {
                         Ds41Prof::Clock::time_point t_sh = prof.on ? Ds41Prof::Clock::now() : Ds41Prof::Clock::time_point{};
                         ScopedInputHalf big_in(input_half, input_half_elems, pf.batch_xh, big_in_elems);
-                        run_prefill_shared_expert_sublayer(*this, w, l, nw, sub_attn_chunk, pf, ffn_xh,
-                                                           sp.whole_y + size_t(woff) * size_t(H), pf.y);
+                        run_prefill_shared_expert_sublayer(*this, w, l, nw, sub_attn_chunk, pf, pf.y, ffn_xh,
+                                                           sp.whole_y + size_t(woff) * size_t(H));
                         sub_tick(sub_prof.shared_exp_ms, t_sh);
                         if (prof.on) t_wi = Ds41Prof::Clock::now();
                     }
-                    if (need_full_h_d2h) {
-                        save_residual(0, woff, nw, /*save_mhc=*/true, sp.pipe_ready, wi, wi + 1 == M && l + 1 < hi);
-                    } else if (do_sample && wi + 1 == M) {
-                        save_residual(nw - 1, total - 1, 1, /*save_mhc=*/true, /*use_pipe=*/false, wi, false);
-                    }
-                    sub_tick(sub_prof.super_d2h_ms, t_wi);
                 }
+                if (need_full_h_d2h) {
+                    save_residual(0, woff, nw, /*save_mhc=*/layer_banked, /*use_pipe=*/true, wi,
+                                  wi + 1 == M && l + 1 < hi);
+                } else if (do_sample && wi + 1 == M) {
+                    save_residual(nw - 1, total - 1, 1, /*save_mhc=*/layer_banked, /*use_pipe=*/false, wi, false);
+                }
+                if (layer_banked) sub_tick(sub_prof.super_d2h_ms, t_wi);
 
-                if (wi0_route_recorded && !admit_kicked &&
+                if (wi0_route_recorded &&
                     (wi >= 2 || (wi == 1 && cudaEventQuery(wi0_route_ev.get()) == cudaSuccess))) {
+                    wi0_route_recorded = false;
                     if (wi >= 2) {
                         ds41_check(cudaEventSynchronize(wi0_route_ev.get()), "waiting for wi0 routed experts");
                     }
@@ -1199,8 +1196,6 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                         miss_ids.reserve(miss.size());
                         for (const auto &p : miss) miss_ids.push_back(p.second);
                         admit_kicked = host_tier->start_prefill_admit_free(local_layer, miss_ids);
-                    } else {
-                        admit_kicked = true;
                     }
                 }
             }
@@ -1281,7 +1276,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
             load_residual(total - 1, 1, pending_ffn_post, /*use_pipe=*/false, M - 1);
         }
         next_out = finish_prefill_window_tail(ids, wpos, total, do_sample, cached, full_total, /*last_h_row=*/0,
-                                              dspark_keep_start, dspark_in_last ? dspark_keep_n : 0, pf);
+                                              dspark_keep_start, dspark_keep_n);
         if (prof.on) {
             prof.end_chunk(tp ? tp->rank() : 0, 0, wpos, total, cache_stats(), bank ? bank->host_tier() : nullptr);
             std::fprintf(stderr,
@@ -1292,7 +1287,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                          sub_prof.shared_exp_ms, sub_prof.super_d2h_ms, sub_prof.routed_moe_ms);
         }
     } catch (const PrefillCancelled &) {
-        sync_super_streams();
+        if (!sync_super_streams()) unusable = true;
         finish_prefill_cancel(gate.broadcast);
         throw;
     } catch (...) {
@@ -1300,8 +1295,8 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         first_logits_ready = false;
         clear_session_state();
         if (tp) tp->shutdown();
-        sync_super_streams();
-        const bool drained = drain_streams();
+        const bool super_drained = sync_super_streams();
+        const bool drained = super_drained && drain_streams();
         if (pf_work) pf_work->cpu_out_pending = false;
         super_pf_work.reset();
         if (!drained || tp) unusable = true;
