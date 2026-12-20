@@ -87,7 +87,8 @@ __global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const 
                                         const float * __restrict__ ssm_a, const float * __restrict__ dt_bias,
                                         const float * __restrict__ ssm_norm, float * __restrict__ state,
                                         float * __restrict__ gdp_out,
-                                        int H, int R, float decay_min, float rms_eps, int n) {
+                                        int H, int R, float decay_min, float rms_eps, int n,
+                                        bool v_hr_order, bool beta_hr_order) {
     const int h = blockIdx.x;
     const int tx = threadIdx.x;
     const int j = tx & 63;
@@ -122,10 +123,13 @@ __global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const 
         // R Householder updates
         for (int r = 0; r < R; ++r) {
             const size_t rh = (size_t(t) * size_t(R) + size_t(r)) * size_t(H) + size_t(h);
+            const size_t hr = (size_t(t) * size_t(H) + size_t(h)) * size_t(R) + size_t(r);
+            const size_t v_idx = v_hr_order ? hr : rh;
+            const size_t b_idx = beta_hr_order ? hr : rh;
             const float kv = k_act[rh * 128u + size_t(tx)];
             const float kss = block_sum(kv * kv, s_red);
             s_qk[tx] = kv * rsqrtf(kss + kGdpL2Eps);
-            if (tx < 64) s_v[tx] = v_act[rh * 64u + size_t(tx)];
+            if (tx < 64) s_v[tx] = v_act[v_idx * 64u + size_t(tx)];
             __syncthreads();
 
             float acc = 0.0f;
@@ -134,7 +138,7 @@ __global__ void gdp_recurrence_128x64_k(const float * __restrict__ q_act, const 
             s_part[half * 64 + j] = acc;
             __syncthreads();
 
-            const float beta = tqllm_cuda::common::sigm(beta_raw[rh]);
+            const float beta = tqllm_cuda::common::sigm(beta_raw[b_idx]);
             const float delta = beta * (s_v[j] - (s_part[j] + s_part[64 + j]));
 #pragma unroll
             for (int m = 0; m < 64; ++m) s_reg[m] += s_qk[row0 + m] * delta;
@@ -184,7 +188,8 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
                                          const float * __restrict__ ssm_a, const float * __restrict__ dt_bias,
                                          const float * __restrict__ ssm_norm, float * __restrict__ state,
                                          float * __restrict__ gdp_out,
-                                         int H, int dk, int dv, int R, float decay_min, float rms_eps, int n) {
+                                         int H, int dk, int dv, int R, float decay_min, float rms_eps, int n,
+                                         bool v_hr_order, bool beta_hr_order) {
     const int h = blockIdx.x;
     const int tx = threadIdx.x;
     extern __shared__ float sh[];
@@ -207,6 +212,9 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
 
         for (int r = 0; r < R; ++r) {
             const size_t rh = (size_t(t) * size_t(R) + size_t(r)) * size_t(H) + size_t(h);
+            const size_t hr = (size_t(t) * size_t(H) + size_t(h)) * size_t(R) + size_t(r);
+            const size_t v_idx = v_hr_order ? hr : rh;
+            const size_t b_idx = beta_hr_order ? hr : rh;
             float kss_p = 0.0f;
             for (int i = tx; i < dk; i += blockDim.x) {
                 const float kv = k_act[rh * size_t(dk) + size_t(i)];
@@ -217,11 +225,11 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
             for (int i = tx; i < dk; i += blockDim.x) s_qk[i] *= inv_k;
             __syncthreads();
 
-            const float beta = tqllm_cuda::common::sigm(beta_raw[rh]);
+            const float beta = tqllm_cuda::common::sigm(beta_raw[b_idx]);
             for (int j = tx; j < dv; j += blockDim.x) {
                 float mem = 0.0f;
                 for (int i = 0; i < dk; ++i) mem += sh_ptr[i * dv + j] * s_qk[i];
-                s_delta[j] = beta * (v_act[rh * size_t(dv) + size_t(j)] - mem);
+                s_delta[j] = beta * (v_act[v_idx * size_t(dv) + size_t(j)] - mem);
             }
             __syncthreads();
 
@@ -287,12 +295,13 @@ void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float
                            const float * ssm_a, const float * dt_bias, const float * ssm_norm,
                            float * state, float * gdp_out,
                            int H, int dk, int dv, int R, float decay_min, float rms_eps,
-                           int n, cudaStream_t s) {
+                           int n, cudaStream_t s,
+                           bool v_hr_order, bool beta_hr_order) {
     if (n <= 0 || H <= 0) return;
     if (dk == 128 && dv == 64) {
         gdp_recurrence_128x64_k<<<H, 128, 0, s>>>(q_act, k_act, v_act, gate_raw, alpha_raw, beta_raw,
                                                   ssm_a, dt_bias, ssm_norm, state, gdp_out,
-                                                  H, R, decay_min, rms_eps, n);
+                                                  H, R, decay_min, rms_eps, n, v_hr_order, beta_hr_order);
         check_gdp_launch("gdp_recurrence_128x64");
     } else {
         const size_t smem = size_t(dk + 2 * dv) * sizeof(float);
@@ -300,7 +309,7 @@ void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float
             throw std::invalid_argument("nemochonk: gdp_recurrence_generic shared memory exceeds 48 KiB");
         gdp_recurrence_generic_k<<<H, 128, smem, s>>>(q_act, k_act, v_act, gate_raw, alpha_raw, beta_raw,
                                                       ssm_a, dt_bias, ssm_norm, state, gdp_out,
-                                                      H, dk, dv, R, decay_min, rms_eps, n);
+                                                      H, dk, dv, R, decay_min, rms_eps, n, v_hr_order, beta_hr_order);
         check_gdp_launch("gdp_recurrence_generic");
     }
 }

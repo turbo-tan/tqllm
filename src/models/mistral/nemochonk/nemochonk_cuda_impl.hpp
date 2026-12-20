@@ -1,10 +1,12 @@
 #pragma once
 // Internal CUDA engine state for NemoChonk (not part of the public header surface).
+#include "device_free.hpp"
 #include "engine.hpp"
 #include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "image_cache_key.hpp"
+#include "int8_gemm.cuh"
 #include "kv_store.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
@@ -19,6 +21,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -28,10 +31,13 @@
 
 namespace tqllm {
 
+bool nemochonk_linux_thp_available() noexcept;
+void * nemochonk_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept;
+void nemochonk_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept;
+
 inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
 inline constexpr int kNemoChonkCpuSmallMax = 16;       // decode/verify + small incremental prefill CPU-lane threshold
-inline constexpr float kNemoChonkMtpDraftTau = 0.35f;  // adaptive MTP early-stop confidence threshold
 inline constexpr size_t kNemoChonkHostTierChunk = size_t(512) << 20;  // 512 MiB elastic chunks
 inline constexpr size_t kNemoChonkMinDecodeReserve = size_t(384) << 20;
 
@@ -43,14 +49,70 @@ struct NemoChonkDeviceFree {
 struct NemoChonkHostFree {
     void operator()(void * p) const { cudaFreeHost(p); }
 };
+struct NemoChonkScopedDevice {
+    int prev = -1;
+    bool switched = false;
+    explicit NemoChonkScopedDevice(int target) noexcept {
+        if (target < 0) return;
+        if (cudaGetDevice(&prev) == cudaSuccess && prev != target) {
+            if (cudaSetDevice(target) == cudaSuccess) switched = true;
+            else (void)cudaGetLastError();
+        }
+    }
+    ~NemoChonkScopedDevice() noexcept {
+        if (switched && prev >= 0 && cudaSetDevice(prev) != cudaSuccess) (void)cudaGetLastError();
+    }
+    NemoChonkScopedDevice(const NemoChonkScopedDevice &) = delete;
+    NemoChonkScopedDevice & operator=(const NemoChonkScopedDevice &) = delete;
+};
 using NemoChonkAlloc = std::unique_ptr<void, NemoChonkDeviceFree>;
 using NemoChonkHostAlloc = std::unique_ptr<void, NemoChonkHostFree>;
 
+inline size_t gdp_verify_snapshot_bytes_per_layer(const NemoChonkConfig & cfg) {
+    const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+    const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+    const size_t V = size_t(kNemoChonkVerifyMax);
+    const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
+    const size_t kd = size_t(cfg.gdp_r) * qd;
+    const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
+    return (conv_elems + s_elems +
+            V * (qd + kd + vd + size_t(cfg.gdp_n_head) + size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head))) *
+           sizeof(float);
+}
+
 struct NemoChonkKv {
+    NemoChonkKv() = default;
+    ~NemoChonkKv() noexcept { reset(); }
+    NemoChonkKv(const NemoChonkKv &) = delete;
+    NemoChonkKv & operator=(const NemoChonkKv &) = delete;
+
     std::unique_ptr<KvPool> pool;
     std::unique_ptr<KvStore> store;
-    void init(KvMemory & mem, int layers, int rows, size_t key_row, size_t value_row = 0);
-    void * base(int layer, bool key) const { return store ? store->base(layer, key) : nullptr; }
+    // Optional CUDA VMM lazy-growing mode (active when capacity > init_rows and KvMemory::granule() > 0):
+    // reserves contiguous full-capacity VA per (layer, side) so attention pointers stay fixed forever while
+    // mapping physical device granules on demand and unmapping on reset so expert banks reuse spare VRAM.
+    KvMemory * vmm_mem = nullptr;
+    int vmm_layers = 0;
+    int vmm_max_rows = 0;
+    int vmm_init_rows = 0;
+    size_t vmm_gran = 0;
+    size_t vmm_row[2] = {0, 0};
+    size_t vmm_total_grans[2] = {0, 0};
+    size_t vmm_mapped_grans[2] = {0, 0};
+    std::vector<void *> vmm_base;
+
+    size_t grans_for(int side, size_t rows) const noexcept;
+    void init(KvMemory & mem, int layers, int rows, size_t key_row, size_t value_row = 0, int init_rows = 0);
+    void reset() noexcept;
+    bool lazy() const noexcept { return vmm_mem != nullptr; }
+    void * base(int layer, bool key) const;
+    size_t mapped_bytes() const noexcept;
+    size_t full_bytes() const noexcept;
+    size_t bytes_needed_for(int end_rows) const noexcept;
+    bool can_shrink_to(int keep_rows) const noexcept;
+    void unmap_above(size_t target_g0, size_t target_g1) noexcept;
+    void ensure_mapped(int end_rows);
+    size_t shrink_to_rows(int keep_rows) noexcept;
 };
 
 // Lightweight host-side streaming row reader for token_embd.weight (supports GGUF and HF safetensors).
@@ -86,10 +148,16 @@ struct NemoChonkLayer {
     const float * hc_attn_write = nullptr;
     const float * hc_attn_mix = nullptr;
 
-    // Mixer projections (GDP or DSA-MQA) + optional row-fused BF16/F16/F32 super-matrices (zero extra VRAM)
+    // Mixer projections (GDP or DSA-MQA) + optional row-fused super-matrices (BF16/F16/F32/Q8_0/IQ4_NL/Q6_K)
     Mat wq{}, wk{}, wv{}, wo{};
-    Mat gdp_fused{};  // [q_dim + k_dim + v_dim + inner + H_gdp + R*H_gdp, hidden]
-    Mat dsa_fused{};  // [n_head*D + D + D + idx_dim + idx_n_head, hidden]
+    Mat gdp_fused{};     // [q_dim + k_dim + v_dim + inner + H_gdp + R*H_gdp, hidden]
+    Mat gdp_qk_fused{};  // 2-way fallback: [q_dim + k_dim, hidden]
+    Mat gdp_v_fused{};   // 4-way fallback: [v_dim + inner + H_gdp + R*H_gdp, hidden]
+    Mat gdp_vg_fused{};  // 2-way mixed-type fallback: [v_dim + inner, hidden] (e.g. IQ4_NL attn_v + attn_gate)
+    Mat gdp_ab_fused{};  // 2-way mixed-type fallback: [H_gdp + R*H_gdp, hidden] (e.g. BF16 ssm_alpha + ssm_beta)
+    Mat dsa_fused{};     // [n_head*D + D + D + idx_dim + idx_n_head, hidden]
+    Mat dsa_qkv_fused{}; // 3-way mixed-type fallback: [n_head*D + D + D, hidden] (e.g. EXL3 Q+K+V)
+    Mat dsa_idx_fused{}; // 2-way mixed-type fallback: [idx_dim + idx_n_head, hidden] (e.g. F16 idx_wk+idx_proj)
 
     // GDP weights
     Mat wg{}, w_alpha{}, w_beta{};
@@ -180,13 +248,14 @@ struct NemoChonkMtp {
     int kv_pos = 0;                    // committed MTP KV cursor
     bool has_prev_h = false;
     std::vector<uint32_t> pending_toks;  // [accepted_toks..., pending_token] matching h_in
+    std::vector<float> last_draft_probs; // cumulative joint prob of each drafted token (for profile calibration)
 };
 
 struct NemoChonkCuda final : Engine {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
-                  bool prompt_cache = true);
+                  bool prompt_cache = true, int prefill_int8 = -1);
     ~NemoChonkCuda() override;
 
     // Engine interface
@@ -213,6 +282,10 @@ struct NemoChonkCuda final : Engine {
     std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & ids, uint32_t limit,
                                         int drafts, uint64_t * stats) override;
     const std::vector<uint32_t> & spec_tokens(int) const override { return generated; }
+    void spec_live_stats(int, uint64_t & drafted, uint64_t & accepted) const override {
+        drafted = spec_drafted;
+        accepted = spec_accepted;
+    }
     bool first_logits(std::vector<float> & out) const override;
     bool available() const noexcept override { return !unusable; }
     void drain_idle() override;
@@ -232,7 +305,8 @@ struct NemoChonkCuda final : Engine {
     uint32_t context() const override { return capacity; }
     size_t kv_device_bytes() const override { return kv_bytes_total; }
 
-    // Host-tier attachment (called from builtin_cuda.cpp after --fit settles)
+    // Host-tier attachment & CPU-lane calibration (called from builtin_cuda.cpp after --fit settles)
+    void calibrate_cpu_lane_once();
     void fit_host_tier();
     int bank_capacity_for_layer(int layer) const;
 
@@ -243,6 +317,8 @@ struct NemoChonkCuda final : Engine {
     const int chunk;
     const bool mtp_enabled;
     const bool prompt_cache_on;
+    const int prefill_int8_opt;
+    int owner_dev = 0;
 
     uint32_t eos_id = 2;
     uint32_t position = 0;
@@ -281,6 +357,7 @@ struct NemoChonkCuda final : Engine {
         size_t cached = 0;
         size_t sys_target = 0;
         size_t anchor_target = 0;
+        bool allow_super = false;
         std::chrono::steady_clock::time_point start;
     } pf_session;
 
@@ -330,9 +407,10 @@ struct NemoChonkCuda final : Engine {
     struct EventFree { void operator()(cudaEvent_t ev) const { cudaEventDestroy(ev); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev, cpu_out_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev, cpu_out_ev, mtp_embed_ev;
     std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> lot_slots_ev;
     bool cpu_out_pending = false;
+    bool mtp_embed_pending = false;
     std::array<bool, 2> lot_slots_pending{false, false};
     int lot_slots_buf = 0;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
@@ -363,26 +441,77 @@ struct NemoChonkCuda final : Engine {
     NemoChonkMtp mtp;
     std::vector<NemoChonkGdpState> gdp_states;
     std::vector<NemoChonkAttnCache> attn_caches;
+    size_t gdp_state_bytes_total = 0;
     size_t kv_bytes_total = 0;
+    size_t bank_keep_free = 0;
+    size_t host_tier_vram_overhead_b = 0;
+    int kv_bank_floor_slots = 1;
+    bool bank_budget_explicit = false;
+    std::vector<int> moe_floor_slots;
+    std::vector<double> moe_vram_spread;
 
     // Expert banks + HostExpertTier + HostTierCpuExec (indexed by moe_idx in 0..n_local_moe-1)
     int n_local_moe = 0;
     std::vector<std::unique_ptr<MappedGguf>> maps;
     size_t host_tier_total_experts_b = 0;
+    size_t host_tier_model_experts_b = 0;
+    size_t host_tier_model_total_b = 0;
     size_t host_tier_vram_bank_b = 0;
     size_t host_tier_reserve_b = 0;
     int host_tier_min_viable_chunks = 0;
+    int host_tier_target_chunks = 0;
+    int host_tier_rebalance_steps = 0;
+    int host_tier_rebalance_cooldown = 0;
+    uint64_t decode_disk_misses = 0;
+    uint64_t decode_disk_misses_total = 0;
+    struct DecodeProf {
+        double vram_submit_ms = 0.0;
+        double cpu_ram_ms = 0.0;
+        double cpu_ram_nodisk_ms = 0.0;
+        double cpu_ram_withdisk_ms = 0.0;
+        double cpu_x_sync_ms = 0.0;
+        double disk_wait_ms = 0.0;
+        double disk_exec_ms = 0.0;
+        double route_wait_ms = 0.0;
+        double mtp_ms = 0.0;
+        double relay_ms = 0.0;
+        uint64_t ram_exps = 0;
+        uint64_t ram_nodisk_exps = 0;
+        uint64_t ram_withdisk_exps = 0;
+        uint64_t disk_exps = 0;
+        uint64_t vram_exps = 0;
+        uint64_t gpu_scr_exps = 0;
+        std::array<uint64_t, 5> nt_hist{};  // index 1..4 (4 = 4+)
+        std::array<uint64_t, 6> mtp_bin_draft{}, mtp_bin_acc{};  // cum_prob bins: <.55,.65,.75,.85,.95,1.0
+        std::array<uint64_t, 6> mtp_d_draft{}, mtp_d_acc{};      // by draft depth d=0..5
+        std::vector<uint64_t> disk_by_mi;
+        HostTierCpuExec::StageProf cpu_stage{};
+    } dec_prof;
     bool host_tier_fitted_once = false;
     bool host_tier_enabled_in_bank = false;
     bool host_tier_partial_ram = false;
+    bool host_tier_scan_bypass = false;
+    bool host_tier_copy_back = false;
+    // 0=VRAM-heavy (>=60% VRAM), 1=full-RAM heavy CPU-lane (<60% VRAM), 2=light partial-RAM (>=75% cov), 3=deep NVMe spill
+    int cluster_nvme_spill_tier = 0;
+    bool uses_cum_prob_mtp_gate() const noexcept { return cluster_nvme_spill_tier > 0; }
+    std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
+    std::vector<size_t> host_tier_chunk_mmap_bytes;  // >0 iff chunk k was allocated with mmap + cudaHostRegister
+    char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp = true) noexcept;
+    void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
+    int attach_host_tier_chunks(int max_add, size_t ram_floor, size_t vram_floor = 0, bool allow_thp = true);
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
     std::vector<size_t> moe_slot_bytes;
     size_t max_moe_slot_bytes = 0;
     size_t cpu_pf_max_asg = 0;
+    int sw_transient_slots = 0;  // super-window borrowed scratch slots when permanent decode scratch is omitted
+    int effective_sw_transient_slots() const {
+        return std::max(bank ? bank->transient_scratch_slots() : 0, sw_transient_slots);
+    }
     std::vector<HostTierCpuLayerDesc> moe_cpu_desc;
     std::vector<HostTierCpuTiming> moe_cpu_cost;
     std::vector<uint8_t> moe_cpu_eligible;
@@ -392,6 +521,15 @@ struct NemoChonkCuda final : Engine {
     bool cpu_lane_calibrated = false;
     std::vector<int *> moe_full_slot_of_dev;   // [n_local_moe] device slot_of[E] for 100%-resident E/E layers
     std::vector<uint64_t> moe_full_gen;        // [n_local_moe] bank_gen(mi) last uploaded to moe_full_slot_of_dev (0 = inactive)
+    struct PendingAsyncPromote {
+        int moe_idx = -1;
+        int expert_id = -1;
+        float gain = 0.0f;
+        bool defer_heat = false;
+        bool committed_row0 = false;
+    };
+    std::vector<PendingAsyncPromote> pending_async_promotes;
+    double last_relay_wait_us = 0.0;
     std::vector<float> cpu_x_f32;
 
     bool cpu_lane_active(int moe_idx) const {
@@ -446,7 +584,7 @@ struct NemoChonkCuda final : Engine {
     size_t dsa_idx_scores_cap = 0;
     int * dsa_topk_ids = nullptr;             // [chunk, idx_top_k]
     uint32_t * dsa_topk_scratch = nullptr;    // [kNemoChonkIdxChunk, kDsaTopkScratchStride]
-    float * dsa_mqa_split_scratch = nullptr;  // [kNemoChonkVerifyMax, kDsaMqaMaxSplits, 16, kDsaMqaSplitStride]
+    float * dsa_mqa_split_scratch = nullptr;  // [kDsaMqaMaxSplitTokens, kDsaMqaMaxSplits, n_head, kDsaMqaSplitStride]
 
     // MoE fused pre-projection + grouped GEMM + dedup maps
     float * moe_pre_out = nullptr;     // [chunk, n_expert + latent_dim]
@@ -457,13 +595,32 @@ struct NemoChonkCuda final : Engine {
     int * dmap_dn = nullptr;           // [kNemoChonkCpuSmallMax * K * kDedupStride]
     int * pinned_dmap_gu = nullptr;    // [kNemoChonkCpuSmallMax * K * kDedupStride]
     int * pinned_dmap_dn = nullptr;    // [kNemoChonkCpuSmallMax * K * kDedupStride]
+    static constexpr int kX3DedupRing = 4;
+    int * x3_dedup_groups_h = nullptr; // pinned [kX3DedupRing * E * kNemoChonkCpuSmallMax] (allocated iff any X3 experts)
+    size_t x3_dedup_slice_ints = 0;
+    std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, kX3DedupRing> x3_dedup_ev;
+    std::array<bool, kX3DedupRing> x3_dedup_pending{};
+    uint32_t x3_dedup_seq = 0;
+    std::vector<int> x3_dedup_counts, x3_dedup_cursor;
 
     // Quantized matmul & expert scratch
     __half * input_half = nullptr;
     size_t input_half_elems = 0;
     __nv_bfloat16 * input_bf16 = nullptr;
+    bool any_bf16_dense = false;
+    bool need_perm_dequant = false;
+    bool any_i8_eligible_dense = false;
+    bool need_i8_dq_slab = false;
+    bool any_mmq_experts = false;
     __half * dequant_half = nullptr;
     size_t dequant_half_elems = 0;
+    size_t dequant_half_max_elems = 0;
+    std::unique_ptr<tqllm_cuda::Int8Gemm> i8_gemm;
+    float * i8_sw = nullptr;
+    __half * i8_dq_slab = nullptr;
+    size_t i8_dq_slab_elems = 0;
+    size_t i8_max_w = 0;
+    int i8_max_rows = 0;
     __half * expert_lat_h = nullptr;      // [chunk, latent_dim]
     __nv_bfloat16 * expert_up_b = nullptr;    // [chunk * K, ff_exp]
     __half * expert_act_h = nullptr;          // [chunk * K, ff_exp]
@@ -484,13 +641,83 @@ struct NemoChonkCuda final : Engine {
     int * cpu_asg_dev_ids = nullptr;          // [cpu_pf_max_asg]
     int * pinned_next_tokens = nullptr;       // [kNemoChonkVerifyMax]
 
+    // Persistent pinned staging cache for prefill_super_window() (avoids ~300 ms/turn cudaMallocHost churn;
+    // released automatically in detach_host_tier_from_bank() and ~NemoChonkCuda() so host-tier fit/rebalance
+    // always observe full host RAM headroom).
+    struct SuperStageCache {
+        template <typename T>
+        struct PinnedBuf {
+            NemoChonkHostAlloc mem;
+            size_t bytes = 0;
+            T * get() const noexcept { return static_cast<T *>(mem.get()); }
+            void reset() noexcept { mem.reset(); bytes = 0; }
+            bool ensure(size_t need_b, bool throw_on_fail, const char * what = nullptr) {
+                if (need_b == 0 || (bytes >= need_b && mem)) return true;
+                void * p = nullptr;
+                const cudaError_t err = cudaMallocHost(&p, need_b);
+                if (err != cudaSuccess || !p) {
+                    if (throw_on_fail) nemochonk_check(err != cudaSuccess ? err : cudaErrorMemoryAllocation, what);
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                mem.reset(p);
+                bytes = need_b;
+                return true;
+            }
+        };
+
+        std::array<PinnedBuf<char>, 2> nvme;
+        std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> nvme_ev;
+        size_t nvme_stride = 0;
+        int nvme_cap = 0;
+
+        std::array<PinnedBuf<float>, 2> h_in, h_out;
+        std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> h_in_ev, h_out_ev;
+
+        PinnedBuf<int> pinned_ids;
+        std::array<PinnedBuf<int>, 2> h_meta;
+
+        PinnedBuf<__half> cpu_lat;
+        PinnedBuf<uint16_t> cpu_out;
+        PinnedBuf<int> cpu_asg;
+        std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> cpu_out_ev;
+
+        void release() noexcept {
+            for (int b = 0; b < 2; ++b) {
+                nvme_ev[size_t(b)].reset();
+                nvme[size_t(b)].reset();
+                h_in_ev[size_t(b)].reset();
+                h_out_ev[size_t(b)].reset();
+                h_in[size_t(b)].reset();
+                h_out[size_t(b)].reset();
+                h_meta[size_t(b)].reset();
+            }
+            nvme_stride = 0;
+            nvme_cap = 0;
+            pinned_ids.reset();
+            cpu_out_ev.reset();
+            cpu_lat.reset();
+            cpu_out.reset();
+            cpu_asg.reset();
+        }
+    } sw_cache;
+
     // Setup helpers
     void load_weights(const GgufFile & g);
     size_t setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail);
-    void calibrate_cpu_lane_once();
+    void detach_host_tier_from_bank(const char * what);
+    bool apply_host_tier_bank_policy(int attached, int before);
+    void rebalance_host_tier_across_ranks();
+    void log_host_tier_profile() const;
     void allocate_state();
     void ensure_verify_snapshots();
     void ensure_indexer_scores(int n, int seq_len);
+    size_t remaining_lazy_vram_pad(uint32_t horizon = 0) const noexcept;
+    size_t unbuilt_floor_bytes() const noexcept;
+    size_t unbuilt_planned_bytes() const noexcept;
+    void cap_unbuilt_to_free();
+    void ensure_kv_mapped(int end_rows);
+    void shrink_kv_and_regrow(int keep_rows);
     void reset_recurrent_state();
     void pc_drop_all() noexcept;
     void ensure_prefix_snap_buf(PrefixSnap & snap);
@@ -502,19 +729,48 @@ struct NemoChonkCuda final : Engine {
                                   bool need_mtp) const;
 
     // Forward helpers
+    static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {
+        return fmt && (type == GGML_MXFP4 || type == GGML_X3 || fmt->expert_kernel_id() >= 0);
+    }
+    uint64_t current_vram_bank_bytes() const {
+        if (!bank) return uint64_t(host_tier_vram_bank_b);
+        uint64_t bytes = 0;
+        const size_t n = std::min(moe_slot_bytes.size(), size_t(n_local_moe));
+        for (size_t mi = 0; mi < n; ++mi) {
+            const int sl = bank->slots(int(mi));
+            if (sl > 0 && moe_slot_bytes[mi] > 0) bytes += uint64_t(sl) * uint64_t(moe_slot_bytes[mi]);
+        }
+        return bytes > 0 ? bytes : uint64_t(host_tier_vram_bank_b);
+    }
+    bool host_tier_heavy_ram() const {
+        return host_tier_enabled_in_bank &&
+               nemochonk_heavy_ram_offload(current_vram_bank_bytes(), uint64_t(host_tier_total_experts_b));
+    }
+    bool sw_host_tier_offload() const {
+        return host_tier_partial_ram || host_tier_heavy_ram();
+    }
+    int sw_nvme_wave_slots() const {
+        return (bank && sw_host_tier_offload() && host_tier_enabled_in_bank && host_tier)
+                   ? (effective_sw_transient_slots() / 2)
+                   : 0;
+    }
     void require_usable() const;
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
     bool mat_wants_half(const Mat & m, int n) const;
-    void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n);
+    bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
+    void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
+                 bool allow_i8 = true);
     void project_head_rows(const float * x_in, const __half * x_h, float * out, int n);
     void run_gdp_layer(const NemoChonkLayer & w, int n, const __half * x_h, bool save_verify);
-    void run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h);
+    void run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h,
+                       bool kv_only = false, bool last_row_only = false);
     void run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify);
     void run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h);
     void project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
                               int n, int topk, __nv_bfloat16 * out_b);
     void project_2mat_experts_gemm(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
-                                   int n, int topk, int n_slots, __nv_bfloat16 * out_b);
+                                   int n, int topk, int n_slots, __nv_bfloat16 * out_b,
+                                   const int * host_counts = nullptr);
     void project_2mat_experts_dedup(const Mat & u, const Mat & d, const __half * xh,
                                     const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                     int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
@@ -522,6 +778,14 @@ struct NemoChonkCuda final : Engine {
     bool try_activate_full_bank(int mi);
     void run_full_bank_experts(int mi, int n);
     bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify, bool is_prefill);
+    void flush_deferred_async_promotes(bool committed_only = false, int max_promotes = 0);
+    bool scan_super_moe(bool & local_has_partial, size_t * unbuilt_bank_b = nullptr) const;
+    bool prompt_wants_super_window(int total) const;
+    int choose_super_window(int total) const;
+    uint32_t prefill_super_window(const uint32_t * ids, int wpos, int W, bool do_sample,
+                                  bool need_logits_on_rank0, bool client, bool ingest_mtp,
+                                  uint32_t full_total = 0, uint32_t cached_tokens = 0,
+                                  size_t sys_target = 0, size_t anchor_target = 0);
     void run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
                                 bool is_prefill, bool save_verify, bool overlap_ready, bool full_gpu = false);
     void run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify);
@@ -534,7 +798,7 @@ struct NemoChonkCuda final : Engine {
     void run_trunk(const uint32_t * ids, int pos, int n, bool is_prefill, bool save_verify, float * capture);
     void relay_streams(bool send, int n);
     void sample_tokens(int n, uint32_t first_pos, const uint32_t * verify_ids, uint32_t * out,
-                       bool need_logits_on_rank0, bool client);
+                       bool need_logits_on_rank0, bool client, bool is_prefill = false);
     uint32_t forward(const uint32_t * ids, int pos, int n, bool sample, float * capture,
                      bool is_prefill, bool need_logits_on_rank0, bool client, bool ingest_mtp = false);
     void forward_verify(const uint32_t * ids, int pos, int n, uint32_t * next_out, bool client);

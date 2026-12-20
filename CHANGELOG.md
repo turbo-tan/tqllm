@@ -3,6 +3,16 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### New
+- **NemoChonk-Flash-422B-A24B (`mistralai/NemoChonk-Flash-422B-A24B-Preview`)**: full native engine and multimodal Pixtral `--mmproj` support alongside NemoChonk-Nano-95B-A7B (#265). Docs: `docs/models/nemochonk.md`.
+  - **Flash geometry & formats:** `52` blocks (`H=40` GDP `decay_min=-20.0`, `32x256` Split-K DSA MQA, `128x8` indexer, `logit`-space router biases, post-attention MTP on `blk.52`, 4-D GGUF expert stacks), compact `Q8E` dense/head loading, `tile_dense()`, `IQ4_NL`/`Q6_K` GDP fusion, and `llama.cpp` `pixtral` PatchMerger `mmproj` support.
+  - **Single-process in-process `--split layer`:** unified multi-GPU layer split without NCCL for `nemochonk` and `deepseek41` (explicit `--tp-rank`/`--tp-world` still selects NCCL/TCP), with cross-rank `HostExpertTier` chunk rebalancing.
+  - **NVMe-spilling prefill & decode performance (lossless MXFP4):** layer-outer super-window prefill up to `32K` tokens with 3-stage async NVMe/RAM/PCIe/GPU pipelining, double-buffered Ampere+ MXFP4 grouped MMA GEMM, lazy CUDA VMM KV (`16K` initial rows, `16K` growth steps), permanent/transient VRAM reclamation, Linux 2 MiB THP `HostExpertTier`, column-major sparse AVX2+FMA MXFP4 CPU lane with transparent GPU col<->row transpose, parallel multi-part `O_DIRECT` `ReadPool`, and cumulative joint-probability MTP gating (depth `1..7` full-RAM, `0..6` under NVMe spill).
+  - **Native EXL3 (`GGML_X3`) support, sidecar MTP & long-context Tensor-Core acceleration:** direct Hugging Face `MistralLarge5ForCausalLM` EXL3 folder loading with `O_DIRECT` coalesced `read_slice_body`, runtime GDP `v_hr_order`/`beta_hr_order`, auto-discovered sibling `*-MTP.gguf` / `-md` sidecar MTP overlay (mixed EXL3 trunk + MXFP4 MTP), hybrid `Int8Gemm` dense EXL3 prefill with FP16 `ClampedReluSqr` down slabs (guarded by `--prefill-int8 on|off`), 64-token K-tiled `x3_mul1_pmoe_wide` expert prefill, AVX2 K-sliced 2-matrix `ClampedReluSqr` CPU lane (`KH=4..6`), `sm_80+` BF16 Tensor-Core DSA Lightning Indexer (`n>=8` prefill and `n>=2` verify at `>=32K` ctx) + BF16 TC NoPE MQA prefill, synchronous Linux `mmap`/`munmap` HostTier chunks & transient super-window `h_host`, live decode MTP stats in `/monitor`, and graceful `SIGTERM` shutdown.
+  - **Quantized GGUF (`IQ2_XXS` / IQ / K-quant) prefill & decode acceleration:** `WeightFormat::dequant_rows_h()` slabbed `Int8Gemm` dense prefill (with zero-extra-VRAM FP16 `ClampedReluSqr` down slabs), MMQ INT8 grouped expert prefill in super-window `run_loaded_lot`, fused Stage 1+2 `ClampedReluSqr` + `Q8_K` quantization and integer-domain multi-row prefetched AVX2 `IQ2_XXS` matmul in `HostTierCpuExec` for `IqBank`/`KQuant` experts, plus 88% `HostExpertTier` RAM cap and dedicated full-RAM CPU-lane super-window/MTP tier.
+
 ## 3.5.0 (2026-12-19)
 
 ### New

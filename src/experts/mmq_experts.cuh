@@ -18,6 +18,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
@@ -25,12 +26,15 @@
 
 namespace tqllm_cuda {
 namespace {
-struct DevInfo { int cc = 0, nsm = 0; size_t smpbo = 0; };
+struct DevInfo { int id = 0, cc = 0, nsm = 0; size_t smpbo = 0; };
 const DevInfo & dev_info() {
-    static thread_local DevInfo d[16];
-    int id = 0; cudaGetDevice(&id);
+    // Cache and 64-bit raised_mask below assume <= 64 GPUs per host; dev >= 64 (or query failure) falls back to slot 0.
+    static thread_local DevInfo d[64];
+    int id = 0;
+    if (cudaGetDevice(&id) != cudaSuccess || id < 0 || id >= 64) { (void) cudaGetLastError(); id = 0; }
     if (!d[id].cc) {
         cudaDeviceProp p; cudaGetDeviceProperties(&p, id);
+        d[id].id = id;
         d[id].cc = 100 * p.major + 10 * p.minor; d[id].nsm = p.multiProcessorCount; d[id].smpbo = p.sharedMemPerBlockOptin;
     }
     return d[id];
@@ -41,8 +45,12 @@ void launch(const mmq_args & a, cudaStream_t s) {
     const DevInfo & di = dev_info();
     const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, di.cc);
     const int nbytes_shared = int(mmq_get_nbytes_shared(config, di.cc));
-    static bool raised = false;
-    if (!raised) { cudaFuncSetAttribute(mul_mat_q<type, J, fallback>, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared); raised = true; }
+    static std::atomic<uint64_t> raised_mask{0};
+    const uint64_t bit = uint64_t(1) << unsigned(di.id);
+    if ((raised_mask.load(std::memory_order_acquire) & bit) == 0) {
+        cudaFuncSetAttribute(mul_mat_q<type, J, fallback>, cudaFuncAttributeMaxDynamicSharedMemorySize, nbytes_shared);
+        raised_mask.fetch_or(bit, std::memory_order_release);
+    }
     const dim3 block_dims(32, config.nthreads / 32, 1);
     const int nty = int((a.nrows_x + config.I - 1) / config.I);
     const uint3 bpr = init_fastdiv_values(uint32_t(a.ncols_x / ggml_cuda_type_traits<type>::qk));

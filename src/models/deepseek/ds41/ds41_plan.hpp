@@ -283,15 +283,7 @@ inline size_t ds41_peer_drip_budget(double relay_wait_us, double bytes_per_us,
 inline size_t ds41_peer_async_promote_budget(bool multi_gpu, double relay_wait_us,
                                              double pcie_h2d_gbps, double drip_bw_bpus,
                                              size_t max_slot_bytes) {
-    if (!multi_gpu || !max_slot_bytes) return 1;
-    constexpr size_t kMaxPeerPromotes = 3;
-    const size_t ceiling = kMaxPeerPromotes * max_slot_bytes;
-    if (relay_wait_us <= 0.0) return ceiling;
-    const double bw_bpus = (pcie_h2d_gbps > 0.0)
-                               ? (pcie_h2d_gbps * 1000.0)
-                               : (drip_bw_bpus > 0.0 ? drip_bw_bpus : 12000.0);
-    const size_t window_b = size_t(std::max(0.0, 0.35 * relay_wait_us * bw_bpus * 0.5));
-    return std::min(ceiling, std::max(max_slot_bytes, window_b));
+    return host_tier_peer_async_promote_budget(multi_gpu, relay_wait_us, pcie_h2d_gbps, drip_bw_bpus, max_slot_bytes);
 }
 
 // Estimate average resident expert slots per layer for multi-GPU layer-split cost balancing from real
@@ -342,12 +334,7 @@ inline int ds41_balanced_prefill_window(int total, int pf_window, int chunk, int
 
 inline bool ds41_host_tier_partial_ram(size_t tier_bytes, size_t rank_experts_bytes,
                                        size_t vram_bank_bytes = 0) {
-    if (!tier_bytes || !rank_experts_bytes) return false;
-    if (tier_bytes >= rank_experts_bytes) return false;
-    const size_t covered = vram_bank_bytes <= rank_experts_bytes - tier_bytes
-                               ? (tier_bytes + vram_bank_bytes)
-                               : rank_experts_bytes;
-    return covered < ds41_pct_of(rank_experts_bytes, 85u);
+    return host_tier_partial_ram(tier_bytes, rank_experts_bytes, vram_bank_bytes);
 }
 
 // Whether HostTier alone covers less than 95% of this rank's routed experts and therefore needs
@@ -362,28 +349,14 @@ inline bool ds41_host_tier_needs_scan_guard(size_t tier_bytes, size_t rank_exper
     return tier_bytes < thresh95;
 }
 
-// Whether a pinned host expert tier should copy evicted VRAM experts back to host RAM (exclusive L2):
-// - When combined VRAM banks + pinned host tier cover >= 85% (not partial_ram), inclusive MRU keeps everything
-//   warm with zero D2H demotes.
-// - When partial_ram is true AND HostTier alone covers >= 40% of this rank's routed experts, inclusive MRU still
-//   holds the active decode working set (~25-35%) in pinned RAM with zero D2H demotes and zero release()-induced
-//   LRU thrashing (scan-bypass streaming protects it from 1-pass prefill scans).
-// - Only when HostTier covers < 40% of this rank's experts (e.g. 32-64 GB RAM boxes or low TQLLM_HOST_TIER cap)
-//   does exclusive copy-back keep VRAM-evicted warm experts in pinned host RAM instead of dropping to NVMe.
 inline bool ds41_host_tier_needs_copy_back(size_t tier_bytes, size_t rank_experts_bytes,
                                            size_t vram_bank_bytes = 0) {
-    if (!ds41_host_tier_partial_ram(tier_bytes, rank_experts_bytes, vram_bank_bytes)) return false;
-    return tier_bytes < ds41_pct_of(rank_experts_bytes, 40u);
+    return host_tier_needs_copy_back(tier_bytes, rank_experts_bytes, vram_bank_bytes);
 }
 
-// Whether HostTier alone holds < 85% of this rank's routed experts while VRAM banks + HostTier combined
-// reach >= 85%: enabling disjoint D2H copy-back alongside prefill scan_bypass lets VRAM and HostTier store
-// disjoint experts (90-98% combined coverage) without dropping VRAM-evicted hot experts onto NVMe.
 inline bool ds41_host_tier_disjoint_copy_back(size_t tier_bytes, size_t rank_experts_bytes,
                                               size_t vram_bank_bytes) {
-    if (!tier_bytes || !rank_experts_bytes || !vram_bank_bytes || tier_bytes >= rank_experts_bytes) return false;
-    return ds41_host_tier_partial_ram(tier_bytes, rank_experts_bytes, 0) &&
-           !ds41_host_tier_partial_ram(tier_bytes, rank_experts_bytes, vram_bank_bytes);
+    return host_tier_disjoint_copy_back(tier_bytes, rank_experts_bytes, vram_bank_bytes);
 }
 
 // Effective HostTier residency and scan-guard policy for one rank, composed in one place so callers and tests
@@ -420,44 +393,19 @@ inline Ds41HostTierMode ds41_host_tier_mode(size_t attached_bytes, size_t rank_e
 inline void ds41_host_tier_deficit_weights(size_t rank_experts_bytes, size_t model_experts_bytes,
                                            size_t rank_vram_est_bytes, int local_ranks,
                                            double &rank_weight, double &total_weight) {
-    rank_weight = double(rank_experts_bytes);
-    total_weight = double(model_experts_bytes);
-    if (local_ranks <= 1 || model_experts_bytes <= rank_experts_bytes) return;
-    const size_t my_def = rank_experts_bytes > rank_vram_est_bytes ? (rank_experts_bytes - rank_vram_est_bytes) : 0;
-    const size_t cluster_vram = std::min(model_experts_bytes, size_t(local_ranks) * rank_vram_est_bytes);
-    const size_t tot_def = model_experts_bytes > cluster_vram ? (model_experts_bytes - cluster_vram) : 0;
-    if (tot_def > 0 && my_def > 0 && my_def <= tot_def) {
-        rank_weight = double(my_def);
-        total_weight = double(tot_def);
-    }
+    host_tier_deficit_weights(rank_experts_bytes, model_experts_bytes, rank_vram_est_bytes, local_ranks,
+                              rank_weight, total_weight);
 }
 
-// Whether HostExpertTier loads should bypass/drop OS page cache (`O_DIRECT` + `fadvise DONTNEED`):
-// - Always true under partial_ram so evicted experts never double-buffer in page cache.
-// - Also true whenever caching the model's routed experts in OS page cache alongside the estimated
-//   host-wide pinned tier would exceed host RAM, preventing kswapd/swap storms even when every rank
-//   fits 100% of its experts in pinned RAM (e.g. 104 GiB pinned + 148 GiB GGUF on a 125 GiB host).
 inline bool ds41_host_tier_should_discard_pages(bool partial_ram, size_t attached_bytes,
                                                 size_t rank_experts_bytes, size_t model_experts_bytes,
                                                 uint64_t host_total_ram, bool model_exceeds_ram = false) {
-    if (partial_ram) return true;
-    if (!attached_bytes || !host_total_ram) return false;
-    if (model_exceeds_ram || model_experts_bytes > host_total_ram) return true;
-    const double scale = (rank_experts_bytes > 0 && model_experts_bytes > rank_experts_bytes)
-        ? (double(model_experts_bytes) / double(rank_experts_bytes))
-        : 1.0;
-    const double est_all_pinned = double(attached_bytes) * scale;
-    return (est_all_pinned + double(model_experts_bytes)) > double(host_total_ram);
+    return host_tier_should_discard_pages(partial_ram, attached_bytes, rank_experts_bytes, model_experts_bytes,
+                                          host_total_ram, model_exceeds_ram);
 }
 
-// Whether the host OS supports direct/page-cache-dropping expert reads (O_DIRECT / FADV_DONTNEED).
-// Windows falls back to buffered reads and retains the tighter 75 % auto HostTier cap.
 inline constexpr bool ds41_os_direct_io_supported() noexcept {
-#if defined(_WIN32)
-    return false;
-#else
-    return true;
-#endif
+    return host_tier_os_direct_io_supported();
 }
 
 // ASCII trim + lowercase helper shared by DS41 environment parsers.

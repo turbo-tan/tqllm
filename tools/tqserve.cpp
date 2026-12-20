@@ -58,25 +58,46 @@
 #include <vector>
 
 #include <cstdlib>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 namespace {
 constexpr uint64_t MAX_HEADER = 64 * 1024;
 constexpr uint64_t MAX_BODY = 64 * 1024 * 1024;  // base64 images
-volatile std::sig_atomic_t running = 1;
-int listener = -1;
+std::atomic<int> running{1};
+static_assert(std::atomic<int>::is_always_lock_free, "running flag must be lock-free for signal handler safety");
 
-// first INT / TERM: stop accepting, let the running request finish; a second one exits at once (a 64K prompt on a
-// 16 GB card can run for an hour and the server could not be stopped without SIGKILL)
+void write_signal_msg(const char * msg, size_t len) noexcept {
+#if !defined(_WIN32)
+    const ssize_t ignored = ::write(STDERR_FILENO, msg, len);
+    (void) ignored;
+#else
+    std::fwrite(msg, 1, len, stderr);
+#endif
+}
+
+struct ListenerGuard {
+    int fd = -1;
+    ~ListenerGuard() noexcept { close(); }
+    void close() noexcept {
+        if (fd >= 0) {
+            tqnet::close(fd);
+            fd = -1;
+        }
+    }
+};
+
+// first INT / TERM: cancel active prefill/decode and drain cleanly while keeping the listen socket bound until
+// all GPU/host memory is released (so a restart cannot bind the port with half VRAM); a second signal exits at once.
 void stop_server(int) {
-    if (!running) {
+    if (running.exchange(0, std::memory_order_relaxed) == 0) {
         static const char msg[] = "tqserve: second stop signal, exiting now\n";
-        std::fwrite(msg, 1, sizeof msg - 1, stderr);
+        write_signal_msg(msg, sizeof msg - 1);
         std::_Exit(130);
     }
-    running = 0;
-    static const char msg[] = "tqserve: stopping after the running requests finish; press Ctrl+C again to exit now\n";
-    std::fwrite(msg, 1, sizeof msg - 1, stderr);
-    if (listener >= 0) tqnet::close(listener);
+    static const char msg[] = "tqserve: stopping cleanly (cancelling in-flight work); press Ctrl+C again to exit now\n";
+    write_signal_msg(msg, sizeof msg - 1);
 }
 
 bool receive_request(int fd, tqserve::Request & request, std::string & error, int & status) {
@@ -298,6 +319,7 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
                      uint64_t idle_exit_seconds) {
     if (engine.exact && engine.prefill_fp8 == 1)
         std::cerr << "tqserve: WARN --exact on with --prefill-fp8 on: keeping BF16 prefill (pass --exact off --prefill-fp8 on for FP8)\n";
+    ListenerGuard listener;  // declared before model so the port stays bound until GPU memory is released
     const tqllm::PplxEmbedOptions eopt{engine.exact, engine.prefill_fp8};
     auto model = tqllm::PplxEmbedder::load(model_path, 0, tqllm::PplxEmbedder::Mode::fast, nullptr, &eopt);
     {
@@ -316,8 +338,8 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
         model->embed_many(warm);
         std::cerr << "tqserve: embedder warmed (" << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s)\n";
     }
-    listener = bind_socket(host, static_cast<uint16_t>(port));
-    if (listener < 0) throw std::runtime_error("socket bind/listen failed (error " + std::to_string(tqnet::last_error()) + ")");
+    listener.fd = bind_socket(host, static_cast<uint16_t>(port));
+    if (listener.fd < 0) throw std::runtime_error("socket bind/listen failed (error " + std::to_string(tqnet::last_error()) + ")");
     std::signal(SIGINT, stop_server);
     std::signal(SIGTERM, stop_server);
 #ifdef SIGPIPE
@@ -360,26 +382,27 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
         tqnet::close(client);
     };
     IdleWatch idle{idle_exit_seconds};
-    while (running) {
+    while (running.load(std::memory_order_relaxed)) {
         if (idle.expired(inflight.load())) {
             std::cerr << "tqserve: idle for " << idle.limit_s << " s with no request in flight; exiting cleanly\n";
-            running = 0;
+            running.store(0, std::memory_order_relaxed);
             break;
         }
-        if (idle.enabled()) {
-            auto pf = tqnet::poll_entry(listener, POLLIN);
-            const int pr = tqnet::poll(&pf, 1, idle.poll_ms(inflight.load()));
+        {  // always poll with a short timeout so SIGINT/SIGTERM wakes the loop cleanly without closing `listener` early
+            auto pf = tqnet::poll_entry(listener.fd, POLLIN);
+            const int pr = tqnet::poll(&pf, 1, idle.poll_ms(inflight.load(), 200));
             if (pr == 0) continue;
             if (pr < 0) {
                 const int e = tqnet::last_error();
-                if (!running || tqnet::interrupted(e)) break;
+                if (!running.load(std::memory_order_relaxed) || tqnet::interrupted(e)) break;
                 continue;
             }
+            if (!running.load(std::memory_order_relaxed)) break;
         }
-        const int client = tqnet::accept(listener);
+        const int client = tqnet::accept(listener.fd);
         if (client < 0) {
             const int e = tqnet::last_error();
-            if (!running || tqnet::interrupted(e)) break;
+            if (!running.load(std::memory_order_relaxed) || tqnet::interrupted(e)) break;
             continue;
         }
         idle.touch();
@@ -404,9 +427,7 @@ int serve_embeddings(const std::string & model_path, const tqllm::Tokenizer & to
         } catch (...) { idle.touch(); --inflight; tqnet::close(client); }
     }
     for (; inflight > 0;) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    if (listener >= 0) tqnet::close(listener);
-    listener = -1;
-    return 0;
+    return 0;  // unwinds model first, then listener closes last
 }
 #endif
 
@@ -638,6 +659,7 @@ int main(int argc, char ** argv) {
                       << (info.skipped.empty() ? "" : ", " + std::to_string(info.skipped.size()) + " skipped (another GPU)") << "\n";
         }
 #endif
+        ListenerGuard listener;  // declared before vis/model/embedders so the port stays bound until GPU/RAM teardown finishes
         tqserve::Vision vis;
 #if !TQLLM_WITH_CUDA
         if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) needs a CUDA build");
@@ -692,8 +714,8 @@ int main(int argc, char ** argv) {
                 return enc[0];
             };
             vis.pad_id = resolve_vis_tok(vis.enc->pad_token());
-            if (const char * st = vis.enc->image_start_token()) vis.start_id = resolve_vis_tok(st);
-            if (const char * et = vis.enc->image_end_token()) vis.end_id = resolve_vis_tok(et);
+            if (const char * st = vis.enc->image_start_token(); st && *st) vis.start_id = resolve_vis_tok(st);
+            if (const char * et = vis.enc->image_end_token(); et && *et) vis.end_id = resolve_vis_tok(et);
             tqserve::vision() = &vis;
             std::cerr << "tqserve: vision encoder " << mmproj << " (" << vis.enc->min_tokens() << ".." << vis.enc->max_tokens()
                       << " tokens per image)\n";
@@ -900,7 +922,7 @@ int main(int argc, char ** argv) {
             std::thread([sfd, &scheduler] {
                 for (;;) {
                     const int c = tqnet::accept(sfd);
-                    if (c < 0) { if (!running) return; continue; }
+                    if (c < 0) { if (!running.load(std::memory_order_relaxed)) return; continue; }
                     std::thread([c, &scheduler] {
                         tqnet::set_recv_timeout(c, 10);
                         tqserve::Request rq; std::string err; int st = 400;
@@ -1014,7 +1036,7 @@ int main(int argc, char ** argv) {
                         next = nullptr;
                         drain = false;
                     }
-                    if (tqserve::context_lost()) continue;
+                    if (!running.load(std::memory_order_relaxed) || tqserve::context_lost()) continue;
                     try {
                         model.select_slot(0);
                         if (do_drain) model.drain_idle();
@@ -1026,8 +1048,8 @@ int main(int argc, char ** argv) {
                 }
             }
         } ahead_worker{model, generation_mutex};
-        listener = bind_socket(host, static_cast<uint16_t>(port));
-        if (listener < 0) throw std::runtime_error("socket bind/listen failed (error " + std::to_string(tqnet::last_error()) + ")");
+        listener.fd = bind_socket(host, static_cast<uint16_t>(port));
+        if (listener.fd < 0) throw std::runtime_error("socket bind/listen failed (error " + std::to_string(tqnet::last_error()) + ")");
         std::signal(SIGINT, stop_server);
         std::signal(SIGTERM, stop_server);
 #ifdef SIGPIPE
@@ -1129,31 +1151,32 @@ int main(int argc, char ** argv) {
                   << ")\n";
 
         IdleWatch idle{idle_exit_seconds};
-        while (running) {
+        while (running.load(std::memory_order_relaxed)) {
             if (idle.expired(inflight.load())) {
                 std::cerr << "tqserve: idle for " << idle.limit_s << " s with no request in flight; exiting cleanly\n";
-                running = 0;
+                running.store(0, std::memory_order_relaxed);
                 break;
             }
             const bool kv_idle = !scheduler && inflight == 0 && !tqserve::context_lost() && model.kv_idle_pending();
-            if (kv_idle || idle.enabled()) {  // idle: compact one old block or wake at idle-exit deadline
-                auto pf = tqnet::poll_entry(listener, POLLIN);
-                const int wait_ms = kv_idle ? 20 : idle.poll_ms(inflight.load());
+            {  // always poll with a short timeout so SIGINT/SIGTERM wakes the loop cleanly without closing `listener` early
+                auto pf = tqnet::poll_entry(listener.fd, POLLIN);
+                const int wait_ms = kv_idle ? 20 : idle.poll_ms(inflight.load(), 200);
                 const int pr = tqnet::poll(&pf, 1, wait_ms);
                 if (pr == 0) {
-                    if (kv_idle) model.kv_idle_step();
+                    if (kv_idle && running.load(std::memory_order_relaxed)) model.kv_idle_step();
                     continue;
                 }
                 if (pr < 0) {
                     const int e = tqnet::last_error();
-                    if (!running || tqnet::interrupted(e)) break;
+                    if (!running.load(std::memory_order_relaxed) || tqnet::interrupted(e)) break;
                     continue;
                 }
+                if (!running.load(std::memory_order_relaxed)) break;
             }
-            const int client = tqnet::accept(listener);
+            const int client = tqnet::accept(listener.fd);
             if (client < 0) {
                 const int e = tqnet::last_error();
-                if (!running || tqnet::interrupted(e)) break;
+                if (!running.load(std::memory_order_relaxed) || tqnet::interrupted(e)) break;
                 std::cerr << "tqserve: accept failed (error " << e << ")\n";
                 continue;
             }
@@ -1420,7 +1443,7 @@ int main(int argc, char ** argv) {
                         return ok;
                     });
                     parsed.is_cancelled = [client_gone, client] {
-                        return client_gone->load(std::memory_order_relaxed) || tqnet::peer_closed(client);
+                        return !running.load(std::memory_order_relaxed) || client_gone->load(std::memory_order_relaxed) || tqnet::peer_closed(client);
                     };
                     auto send = [&](const std::string & d) {
                         std::lock_guard<std::mutex> lk(heartbeat.lock());
@@ -1508,12 +1531,13 @@ int main(int argc, char ** argv) {
                     tqnet::close(client);
                     return;
                 } else {
-                    parsed.is_cancelled = [client] { return tqnet::peer_closed(client); };
+                    parsed.is_cancelled = [client] { return !running.load(std::memory_order_relaxed) || tqnet::peer_closed(client); };
                     auto run = [&](const tqserve::ChatRequest & r) {
                         bool slot_started = false;
                         auto result = guarded([&] {
                             // a client that hung up (pi cancelled, a peer's proxy closed) cancels its request, as a stream's does
                             auto alive = [client] {
+                                if (!running.load(std::memory_order_relaxed)) return false;
                                 tqnet::pollfd_t pf[1] = {tqnet::poll_entry(client, POLLRDHUP)};
                                 return tqnet::poll(pf, 1, 0) <= 0 || !(pf[0].revents & (POLLRDHUP | POLLHUP | POLLERR));
                             };
@@ -1640,12 +1664,10 @@ int main(int argc, char ** argv) {
             }
         }
         scheduler.reset();  // fails queued and running requests so their connection threads can answer
+        ahead_worker.cancel();
         for (; inflight > 0;) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        if (listener >= 0) tqnet::close(listener);
-        listener = -1;
-        return 0;
+        return 0;  // unwinds ahead_worker, scheduler, embedders, model, vis before listener closes last
     } catch (const std::exception & e) {
-        if (listener >= 0) tqnet::close(listener);
         std::cerr << "tqserve: " << e.what() << "\n";
         return 1;
     }

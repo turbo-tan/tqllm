@@ -61,7 +61,7 @@ constexpr uint32_t ID_U4H = 1001, ID_W4S = 1002, ID_K4 = 1003, ID_K3 = 1004, /* 
 
 // u4h (engine id 1001): 4-bit codes in 16-groups (element 4u + j -> byte (u / 2) * 4 + j, nibble u % 2),
 // FP16 (scale, min) per 32. Produced from Q4_K (drafter) or non-uniform Q4_0.
-struct U4h : WeightFormat {
+struct U4h : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     const char * name() const override { return "U4H"; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
@@ -112,7 +112,7 @@ struct U4h : WeightFormat {
 
 // K4 (engine id 1003): native Q4_K, u4h codes + the raw 16-byte Q4_K superblock header (d, dmin, 6-bit scales / mins)
 // per 256 weights: 4.5 bpw on the device instead of u4h's 5.0.
-struct K4 final : WeightFormat {
+struct K4 final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
@@ -166,7 +166,7 @@ struct K4 final : WeightFormat {
 };
 
 // IQ3X (engine id 1007): native IQ3_XXS, per 32 weights 12 B (grid-index bytes + scale/sign word) + 4 B per 256 (d).
-struct Iq3x final : WeightFormat {
+struct Iq3x final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 5; }
     bool has_expert_matvec() const override { return true; }
@@ -267,7 +267,7 @@ struct IQ3_XXS final : WeightFormat {
 
 // IQ3 (engine id 1006): native IQ3_S, per 32 weights 12 B (grid-index low bytes, sign bytes) + per 256 a 16-byte record
 // (d, qh[8], scales[4], pad): 3.5 bpw on the device.
-struct Iq3 final : WeightFormat {
+struct Iq3 final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 4; }
     bool has_expert_matvec() const override { return true; }
@@ -386,7 +386,7 @@ struct IQ3_S final : WeightFormat {
 // IQ4N (engine id 1008): IQ4_XS in natural nibble order (byte j of a 32-weight block = weights 2j, 2j + 1) + the
 // unchanged 8-byte record per 256 weights (d, scales_h, scales_l), on the 16-row split-K kernel (<= 16 columns; wider
 // batches dequantise to FP16). 4.25 bpw on the device, same as the file.
-struct Iq4n final : WeightFormat {
+struct Iq4n final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 13; }
     bool has_expert_matvec() const override { return true; }
@@ -464,7 +464,7 @@ struct Iq4n final : WeightFormat {
 };
 
 // IQ4L (engine id 1009): IQ4_NL in natural nibble order (16 B per 32 weights) + one FP16 scale per 32 weights (aux).
-struct Iq4l final : WeightFormat {
+struct Iq4l final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 14; }
     bool has_expert_matvec() const override { return true; }
@@ -515,7 +515,7 @@ struct Iq4l final : WeightFormat {
 // NVF4 (engine id 1018, u4h FMT 16): NVFP4 E2M1 nibbles in IQ4L's 32-weight blocks (16 B, low nibble = even weight); aux per
 // row: the cols / 16 E4M3 group scales, then the row's F32 global scale (NVIDIA's bytes: 4.5 bits per weight with the codes).
 // Experts and dense matrices (prefill through dequant_h).
-struct Nvf4 final : WeightFormat {
+struct Nvf4 final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return 16; }
     bool has_expert_matvec() const override { return true; }
@@ -572,10 +572,6 @@ struct Nvf4 final : WeightFormat {
     // dense NVF4 matrices (modelopt shared expert, LM head): prefill through dequant + cuBLAS
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::nvf4_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, 0, m.rows, m.cols, s);
-    }
-    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
-        tqllm_cuda::nvf4_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, row0, nrows, m.cols, s);
-        return true;
     }
 };
 // NVFP4G (GGUF 323) loader -> NVF4: per 128 weights F32 global, 8 E4M3 group scales, 64 bytes of codes. The codes go as they are
@@ -760,7 +756,7 @@ struct IQ4_XS final : WeightFormat {
 
 // K3 (engine id 1004): native Q3_K, 3-bit planes (12 B per 32 weights) + per 256 weights a 20-byte record (16 int8
 // scales, FP16 d): 3.6 bpw on the device. Matvec / dequant: the u4h kernels with FMT 2.
-struct K3 final : WeightFormat {
+struct K3 final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int expert_kernel_id() const override { return 2; }
     int gemm_f32_id() const override { return 2; }
@@ -879,7 +875,7 @@ struct Q3_K final : WeightFormat {
 };
 
 // W4S (engine id 1002): symmetric 4-bit in the u4h code layout, FP16 scale per 128 (the W4A16 group-128 layout).
-struct W4s final : WeightFormat {
+struct W4s final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 32; }
     const char * name() const override { return "W4S"; }
     size_t row_bytes(int cols) const override { return size_t(cols) / 2; }
@@ -1024,7 +1020,7 @@ struct Q4_K final : WeightFormat {
 
 // K6 (engine id 1011): native Q6_K. Per 32 weights 16 nibble bytes in K4 order + 2 words of 2-bit highs; aux = per 256
 // weights the 20-byte K3 record (16 int8 scales, FP16 d); value d * scale * (code - 32).
-struct K6 final : WeightFormat {
+struct K6 final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
@@ -1115,7 +1111,7 @@ struct Q6_K final : WeightFormat {
 };
 // K5 (engine id 1010): native Q5_K. Per 32 weights 16 nibble bytes in K4 order + one word of high code bits; aux = the
 // 16-byte Q5_K header (d, dmin, scales) per 256 weights per row.
-struct K5 final : WeightFormat {
+struct K5 final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
@@ -1196,6 +1192,10 @@ struct DenseTiled final : WeightFormat {
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::u4h_dense_tiled_dequant_h(id, static_cast<const uint8_t *>(m.p), m.aux, out, m.rows, m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 16; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return ContiguousRowsWeightFormat::dequant_rows_strided(*this, *base, m, out, row0, nrows, 16, 128, s);
+    }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override { return gemm_ld(m, x, y, n, m.rows, s); }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
         tqllm_cuda::u4h_dense_tiled_gemm(id, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
@@ -1208,7 +1208,7 @@ struct DenseTiled final : WeightFormat {
 };
 // U5H (engine id 1021, u4h FMT 19): native 5-bit per-32 affine format (16 B low-4-bit codes + 8 B (qh, FP16 (scale, min)) aux per 32).
 // Split 16 B + 8 B layout enables 128-bit uint4 + 64-bit uint2 vectorized loads and 16-row x 4-block tiling on dense and MoE banks.
-struct U5h final : WeightFormat {
+struct U5h final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int max_batch_cols() const override { return 32; }
     const char * name() const override { return "U5H"; }
@@ -1260,7 +1260,7 @@ struct U5h final : WeightFormat {
 
 // U5S (engine id 1022, u4h FMT 20): compact 22 B/block symmetric Q5_0 format (16 B low-4-bit codes + per-row (uint32_t qh[nb], FP16 d[nb])).
 // Saves 2 B/block (-8.33% weight DRAM traffic) vs U5H on Q5_0 matrices with cols % 64 == 0 while producing bit-identical FP16/MMA values.
-struct U5s final : WeightFormat {
+struct U5s final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int max_batch_cols() const override { return 32; }
     const char * name() const override { return "U5S"; }
@@ -1456,7 +1456,7 @@ struct Q5_K final : WeightFormat {
 };
 // UD low-bit types (engine ids 1012..1016, kernel fmt 8..12) on the u4h kernel: per 32 weights the GGUF block's code
 // bytes, per row and 256 weights a record of its scalars (src/formats/weight/quant_kernels.cuh, udq_*).
-struct Udq final : WeightFormat {
+struct Udq final : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int u4h_id() const override { return fmt == 10 ? 10 : -1; }
     int expert_kernel_id() const override { return fmt; }  // expert_matvec / expert_gemm below run fmt

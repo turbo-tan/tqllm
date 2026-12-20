@@ -228,6 +228,8 @@ struct WeightFormat {
     // Rows [row0, row0 + nrows) of dequant_h into out [nrows][cols], for an engine that has no whole-matrix FP16 scratch
     // (the target's 200K-row lm_head is dumped in 2048-row chunks for the drafter's trainer). false: no row-range kernel.
     virtual bool dequant_rows_h(const Mat &, __half * /*out*/, int /*row0*/, int /*nrows*/, cudaStream_t) const { return false; }
+    // Required row alignment for dequant_rows_h (0 = unsupported; 1 = any row, 16 = 16-row tiles, 128 = X3 blocks).
+    virtual int dequant_rows_h_align() const { return 0; }
     // int8 prefill without an FP16 round trip: weights quantised straight to int8 [rows][cols] (row-major) plus the
     // per-row scales row_scale[r] = amax/127 (1 for a zero row), the same rule as int8_quant_rows. false: use the
     // dequant_h + per-chunk quantise path (the default for every format).
@@ -277,6 +279,16 @@ struct WeightFormat {
     virtual void warm_expert_bank(int /*rows*/, int /*cols*/) const {}
     // Row blocks of a composite matrix (non-null only for composite_format); each is a matrix of its own format.
     virtual const std::vector<Mat> * parts() const { return nullptr; }
+};
+
+// Base for WeightFormat implementations with contiguous row-major storage (p + r0 * row_bytes, aux + r0 * aux_row_bytes):
+// inherits 1-row-aligned dequant_rows_h() with overflow-safe range, column-alignment, and aux-pointer validation.
+struct ContiguousRowsWeightFormat : WeightFormat {
+    static bool dequant_rows_strided(const WeightFormat & wf, const WeightFormat & stride_src,
+                                     const Mat & m, __half * out, int row0, int nrows,
+                                     int row_align, int min_col_align, cudaStream_t s);
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override;
 };
 
 // Format that loads GGUF type `gguf_type`, or null. The loaded Mat may point at a different (runtime) format,

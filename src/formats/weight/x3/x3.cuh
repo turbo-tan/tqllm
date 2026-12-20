@@ -57,6 +57,10 @@ struct X3Codec {
     // n = XW_MAX_N reading x through each pass's assignment ids, writing y [assignment][rows]; nullptr: none.
     void (*pmoe)(const XwMoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
                  cudaStream_t stream);
+    // Wide K-tiled prompt-chunk routed experts (x3_pmoe_wide.cu): n = XW_PMOE_WIDE_N (64) per pass for heavy
+    // prefill experts (4x fewer trellis reads/decodes, exact FOLD=2 fp32 parity with pmoe); nullptr: none.
+    void (*pmoe_wide)(const XwMoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
+                      cudaStream_t stream);
 };
 
 // Verify blocks: one part per distinct expert with all n columns; aindex[u * n + t] = the assignment of token t routed

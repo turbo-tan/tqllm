@@ -51,8 +51,20 @@ void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
 void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bfloat16 * dst,
                        int count, int width, cudaStream_t s);
 
+// Gather [count, width] FP16 rows: dst[r, :] = src[src_idx[r], :].
+void gather_rows_h(const __half * src, const int * src_idx, __half * dst,
+                   int count, int width, cudaStream_t s);
+
+// Weighted atomic scatter-add of [count, width] BF16 expert outputs into FP32 [tokens, width] accumulator:
+//   a = asg_idx[r]; tok = a / top_k; dst[tok, d] += weights[a] * float(src[r, d]).
+void weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_idx, const float * weights,
+                                   float * dst, int count, int width, int top_k, cudaStream_t s);
+
 // Unpack row-fused projection outputs [n, sum(w_i)] into separate contiguous buffers [n, w_i] (for n > 1).
 void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s);
+void split_3_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2, int n, cudaStream_t s);
+void split_4_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
+                 float * d3, int w3, int n, cudaStream_t s);
 void split_5_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
                  float * d3, int w3, float * d4, int w4, int n, cudaStream_t s);
 void split_6_f32(const float * src, float * d0, int w0, float * d1, int w1, float * d2, int w2,
@@ -76,12 +88,15 @@ void gdp_conv1d_silu(const float * q_raw, const float * k_raw, const float * v_r
 
 // Fused 3-Householder rectangular recurrence (S [H, dk, dv] FP32) + Mamba2 gate + per-head RMSNorm.
 // Updates state in place. When `gdp_out == nullptr` (verify rollback replay), skips readout/gate/norm.
+// `v_hr_order` / `beta_hr_order`: true when v_act / beta_raw stay in Mistral (H, R) head-major order
+// (e.g. EXL3 wv with dv=64 not 128-aligned for offline Hadamard row permutation).
 void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float * v_act,
                            const float * gate_raw, const float * alpha_raw, const float * beta_raw,
                            const float * ssm_a, const float * dt_bias, const float * ssm_norm,
                            float * state, float * gdp_out,
                            int H, int dk, int dv, int R, float decay_min, float rms_eps,
-                           int n, cudaStream_t s);
+                           int n, cudaStream_t s,
+                           bool v_hr_order = false, bool beta_hr_order = false);
 
 // ---- DSA Lightning Indexer + NoPE Sparse MQA ----
 inline constexpr int kDsaTopkBlocks = 32;

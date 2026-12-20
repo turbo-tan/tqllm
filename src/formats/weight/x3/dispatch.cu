@@ -15,36 +15,19 @@ bool x3_use_x3v() {
 }
 
 template <int KH>
-constexpr auto mul1_window_fn() -> void (*)(const XwList&, const half*, __nv_bfloat16*, int, cudaStream_t) {
-    if constexpr (KH != 2) return &x3_mul1_window<KH>;
-    else return nullptr;
-}
-
-template <int KH>
-constexpr auto mul1_window_f32_fn() -> void (*)(const XwList&, const half*, float*, int, cudaStream_t) {
-    if constexpr (KH != 2) return &x3_mul1_window_f32<KH>;
-    else return nullptr;
-}
-
-template <int KH>
-constexpr auto mul1_moe_fn() -> void (*)(const XwMoeList*, int, int, int, int, int, __nv_bfloat16*, int, cudaStream_t) {
-    if constexpr (KH != 2) return &x3_mul1_moe<KH>;
-    else return nullptr;
-}
-
-template <int KH>
-constexpr auto mul1_pmoe_fn() -> void (*)(const XwMoeList*, int, int, int, int, const half*, __nv_bfloat16*, cudaStream_t) {
-    if constexpr (KH != 2) return &x3_mul1_pmoe<KH>;
-    else return nullptr;
-}
-
-template <int KH>
 constexpr X3Codec mul1_row(const char* name) {
-    return {X3_CODEC_MUL1, 8 * KH, name, true, KH != 2,
-            &x3_mul1_gemv<KH>, &x3_mul1_dequant<KH>, &x3_mul1_dequant_rows<KH>,
-            &x3_mul1_dequant_rows_range<KH>, &x3_mul1_dequant_rows_i8<KH>, &x3_mul1_ws_bytes<KH>,
-            mul1_window_fn<KH>(), mul1_window_f32_fn<KH>(),
-            mul1_moe_fn<KH>(), mul1_pmoe_fn<KH>()};
+    if constexpr (KH != 2) {
+        return {X3_CODEC_MUL1, 8 * KH, name, true, true,
+                &x3_mul1_gemv<KH>, &x3_mul1_dequant<KH>, &x3_mul1_dequant_rows<KH>,
+                &x3_mul1_dequant_rows_range<KH>, &x3_mul1_dequant_rows_i8<KH>, &x3_mul1_ws_bytes<KH>,
+                &x3_mul1_window<KH>, &x3_mul1_window_f32<KH>,
+                &x3_mul1_moe<KH>, &x3_mul1_pmoe<KH>, &x3_mul1_pmoe_wide<KH>};
+    } else {
+        return {X3_CODEC_MUL1, 8 * KH, name, true, false,
+                &x3_mul1_gemv<KH>, &x3_mul1_dequant<KH>, &x3_mul1_dequant_rows<KH>,
+                &x3_mul1_dequant_rows_range<KH>, &x3_mul1_dequant_rows_i8<KH>, &x3_mul1_ws_bytes<KH>,
+                nullptr, nullptr, nullptr, nullptr, nullptr};
+    }
 }
 
 const X3Codec kTable[] = {
@@ -54,7 +37,7 @@ const X3Codec kTable[] = {
     {2, 128, "testscalar-K8.0", false, true,
      &x3_testscalar_gemv, &x3_testscalar_dequant, &x3_testscalar_dequant_rows,
      &x3_testscalar_dequant_rows_range, &x3_testscalar_dequant_rows_i8, &x3_testscalar_ws_bytes,
-     nullptr, nullptr, nullptr, nullptr},
+     nullptr, nullptr, nullptr, nullptr, nullptr},
 };
 
 __global__ void x3_cast_h_f32_kernel(const half* __restrict__ src, float* __restrict__ dst, int n) {

@@ -1177,6 +1177,11 @@ inline void finish_cancelled(tqllm::Model * model, const ChatRequest & req, Deco
     result.finish_reason = "cancelled";
 }
 
+inline void observe_spec_tokens(const std::shared_ptr<Monitor::Request> & obs, const tqllm::Model & model, int slot, size_t n) {
+    if (!obs) return;
+    uint64_t dr = 0, ac = 0; model.spec_live_stats(slot, dr, ac); obs->tokens(static_cast<uint32_t>(n), dr, ac);
+}
+
 inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, const ChatRequest & req,
                             uint32_t context, bool & slot_started) {
     DecodeResult result;
@@ -1218,13 +1223,16 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         }
         RepeatGuard guard;
         AnswerEnd end{answer_end_id(tokenizer, req)};
+        bool cancelled_mid = false;
         while (model.spec_advance()) {
             const auto & ids = model.spec_tokens(0);  // used before the next advance only
-            if (req.observation) req.observation->tokens(static_cast<uint32_t>(ids.size()));
+            observe_spec_tokens(req.observation, model, 0, ids.size());
             if (guard.check(ids) || end.reached(tokenizer, ids)) break;
+            if (req.is_cancelled && req.is_cancelled()) { model.spec_stop(); cancelled_mid = true; break; }
         }
         uint64_t st[5] = {};
         finish(tokenizer, req, model.spec_finish(st), result);
+        if (cancelled_mid) { if (req.observation) req.observation->finish("cancelled"); result.finish_reason = "cancelled"; }
         set_timings(result, st);
         return result;
     }
@@ -1282,6 +1290,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
                 break;
             }
         }
+        if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(nullptr, req, result, false); return result; }
         if (i + 1 < count) next = model.forward(next, static_cast<uint32_t>(prompt.size()) + i, true);
     }
     if (req.return_token_ids) result.token_ids = output;
@@ -1972,11 +1981,12 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     send_first();
     while (live && model.spec_advance()) {
         const auto & ids = model.spec_tokens(0);  // used before the next advance only
-        if (req.observation) req.observation->tokens(static_cast<uint32_t>(ids.size()));
+        observe_spec_tokens(req.observation, model, 0, ids.size());
         if (guard.check(ids)) break;
         const bool ended = end.reached(tokenizer, ids);
-        if (!on_tokens(ids)) { if (req.observation) req.observation->finish("cancelled"); aborted = true; break; }
+        if (!on_tokens(ids)) { if (req.observation) req.observation->finish("cancelled"); model.spec_stop(); aborted = true; break; }
         if (ended) break;
+        if (req.is_cancelled && req.is_cancelled()) { if (req.observation) req.observation->finish("cancelled"); model.spec_stop(); aborted = true; break; }
     }
     uint64_t st[5] = {};
     finish(tokenizer, req, model.spec_finish(st), result);

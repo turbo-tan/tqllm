@@ -6,6 +6,7 @@
 // quantization). Single-threaded per 128-row output block: callers parallelize across (expert, blk128).
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace tqllm { namespace cpu {
@@ -48,16 +49,19 @@ void x3_pack_inputs(const float * const * x_ptrs, int m, const uint16_t * suh, i
 // and returning sum(xh128) for xbias accumulation. Thread-safe, zero heap allocation.
 float x3_pack_block128(const float * x128, const uint16_t * suh128, float * xh128);
 
-// Contiguous K-sliced matmul streaming over trellis[kt0..kt1-1][0..rows/16-1] in linear memory order.
-// `xh_slice[t]` points to `(kt1 - kt0) * 16` Hadamard-transformed floats for token `t` (`0 <= t < m`).
-// Writes (or accumulates when `accumulate` is true) unscaled natural-order partial sums `[rows]` to `acc_ptrs[t]`.
+// Contiguous K-sliced matmul streaming over trellis[kt0..kt1-1][nt_lo..nt_hi-1] in linear memory order
+// (nt_hi < 0 defaults to rows / 16). `xh_slice[t]` points to `(kt1 - kt0) * 16` Hadamard-transformed floats
+// for token `t` (`0 <= t < m`). Writes (or accumulates when `accumulate` is true) unscaled natural-order
+// partial sums `[(nt_hi - nt_lo) * 16]` to `acc_ptrs[t]`.
 void x3_matmul_kslice(const X3BodyView & w, const float * const * xh_slice, int m,
-                      int kt0, int kt1, float * const * acc_ptrs, bool accumulate = false);
+                      int kt0, int kt1, float * const * acc_ptrs, bool accumulate = false,
+                      int nt_lo = 0, int nt_hi = -1);
 
 // Reduces `n_slices` partial K-slice buffers for 128-row output band `blk128`, applies mul1 scale/bias,
-// H128, and `svh`, writing 128 floats into `y_blk`.
+// H128, and `svh`, writing 128 floats into `y_blk`. `acc_blk` (< 0 defaults to `blk128`) selects the
+// 128-float band offset inside each `slice_accs[s]` buffer (for N-sliced accumulators starting at `blk0`).
 void x3_finalize_band(const X3BodyView & w, int blk128, const float * const * slice_accs, int n_slices,
-                      float xsum_total, float * y_blk);
+                      float xsum_total, float * y_blk, int acc_blk = -1);
 
 // Computes one 128-row output block `blk128` (rows [blk128*128, (blk128+1)*128)) for `xp.m` tokens.
 // Each `y_blk_ptrs[j]` points to 128 floats for token `j`'s output block (applies H128 + svh).
@@ -65,5 +69,12 @@ void x3_matmul_block(const X3BodyView & w, const X3PackedInput & xp, int blk128,
 
 // Portable scalar reference for one 128-row output block (also used on CPUs without AVX2+FMA).
 void x3_matmul_block_scalar(const X3BodyView & w, const X3PackedInput & xp, int blk128, float * const * y_blk_ptrs);
+
+// Reconstructs a uniform X3 mul1 body into row-major FP32 [rows, cols] (exact against x3_matmul_block_scalar).
+void x3_dequant_f32(const X3BodyView & w, float * out_row_major);
+
+// Decodes a concatenated X3Record stream (GGML_X3 tensor payload) into row-major FP32 [rows, cols].
+void x3_dequant_records_f32(const void * raw, size_t raw_bytes, float * dst, int64_t rows, int64_t cols,
+                            const std::string & name);
 
 }}  // namespace tqllm::cpu

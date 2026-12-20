@@ -376,6 +376,31 @@ int main(int argc, char ** argv) {
                 std::fprintf(stderr, "FAIL type %u: q8 rel_rms=%.3e > 1.5e-2\n", ty, q8_rel_rms);
                 ++g_failures;
             }
+            // For IQ2_XXS, sweep nr in {1..8} ending at r1 == rows across m in {1..4} to stress
+            // 4-row / 2-row / 1-row tails and prefetch boundary guards.
+            if (ty == tqllm::GGML_IQ2_XXS) {
+                std::vector<std::vector<float>> y_full(4, std::vector<float>(size_t(rows), -77.f));
+                for (int t = 0; t < 4; ++t) {
+                    const tqllm::cpu::Xq * sxp = &xqs[size_t(t)];
+                    float * syp = y_full[size_t(t)].data();
+                    tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, &sxp, 1, 0, rows, &syp);
+                }
+                for (int nr = 1; nr <= 8; ++nr) {
+                    const int sr0 = rows - nr, sr1 = rows;
+                    for (int m : {1, 2, 3, 4}) {
+                        std::vector<const tqllm::cpu::Xq *> xqp(static_cast<size_t>(m), nullptr);
+                        std::vector<std::vector<float>> yq(static_cast<size_t>(m), std::vector<float>(static_cast<size_t>(nr), -55.f));
+                        std::vector<float *> yqp(static_cast<size_t>(m), nullptr);
+                        for (int t = 0; t < m; ++t) { xqp[size_t(t)] = &xqs[size_t(t)]; yqp[size_t(t)] = yq[size_t(t)].data(); }
+                        tqllm::cpu::iq_bank_matmul_q8(ty, W.data(), aux.data(), cols, xqp.data(), m, sr0, sr1, yqp.data());
+                        for (int t = 0; t < m; ++t) {
+                            check(std::memcmp(yq[size_t(t)].data(), y_full[size_t(t)].data() + sr0,
+                                              size_t(nr) * sizeof(float)) == 0,
+                                  "IQ2_XXS tail/prefetch boundary matches full-range bit-identically");
+                        }
+                    }
+                }
+            }
 
             // All-zero input vector must produce exact zero outputs.
             {

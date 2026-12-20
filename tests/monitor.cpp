@@ -210,6 +210,16 @@ int main(int argc, char ** argv) {
         auto cached=m.begin(); cached->prefill(4096); cached->progress(4096,4096,3072);
         cached->decoding(); cached->timings(4096,1,1000,0,0,0);
         check(latest(snapshot(m)).get("prefill_tokens_per_second")->num==1024, "cached tokens excluded from rate");
+        // Thinking-budget Pass 2 (1 closing token cached at 4096/4097): preserve Pass-1 cache count & cumulative rate.
+        cached->prefill(4097); cached->progress(4097,4097,4096);
+        cached->decoding(); cached->timings(4097,5,25,50,4,3);
+        {
+            const auto snap = latest(snapshot(m));
+            check(snap.get("prefill_cached_tokens")->num == 3072, "multi-pass preserves Pass-1 cached count");
+            const double expect_pf = (1024.0 + 1.0) * 1000.0 / 1025.0;
+            check(std::fabs(snap.get("prefill_tokens_per_second")->num - expect_pf) < 0.01,
+                  "multi-pass cumulative prefill rate");
+        }
         cached->finish();
         // Tickets can outlive the monitor owner safely.
         std::shared_ptr<Monitor::Request> orphan;
@@ -260,7 +270,13 @@ int main(int argc, char ** argv) {
         const auto response = get(server.port(), "/api/monitor/v1/snapshot", "test-key");
         check(response.find("200 OK") != std::string::npos && response.find("prefill") != std::string::npos, "responsive during prefill");
         check(std::chrono::steady_clock::now() - before < std::chrono::milliseconds(400), "monitor blocked by inference");
-        blocked.join(); long_prefill->finish();
+        blocked.join();
+        // Verify live speculative counters (drafted/accepted) surface during active decode before finish().
+        long_prefill->decoding();
+        long_prefill->tokens(12, 10, 8);
+        const auto live_dec = get(server.port(), "/api/monitor/v1/snapshot", "test-key");
+        check(live_dec.find("\"drafted\":10,\"accepted\":8") != std::string::npos, "live MTP counters during decode");
+        long_prefill->finish();
         check(get(server.port(), "/health", "test-key").find("200 OK") != std::string::npos, "monitor health");
         check(get(server.port(), "/api/monitor/v1/snapshot?key=test-key").find("401 Unauthorized") != std::string::npos, "query keys rejected");
         check(get(server.port(), "/api/monitor/v1/snapshot", "test-key", "POST").find("405") != std::string::npos, "read only");

@@ -32,7 +32,6 @@ namespace {
 
 constexpr int kKqRows1 = 64;
 constexpr int kKqRows3 = 128;
-constexpr int kKqMatChunk = 8;
 constexpr int kMaxKslice = 64;
 constexpr int kSpinIters = 80000;
 
@@ -110,9 +109,17 @@ bool resolve_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff,
     } else {
         ok_g = resolve_proj(desc.gate_type, desc.piece[0], desc.piece[1], ff, hidden, rg);
     }
-    return ok_g &&
-           resolve_proj(desc.up_type, desc.piece[2], desc.piece[3], ff, hidden, ru) &&
-           resolve_proj(desc.down_type, desc.piece[4], desc.piece[5], hidden, ff, rd);
+    const bool ok = ok_g &&
+                    resolve_proj(desc.up_type, desc.piece[2], desc.piece[3], ff, hidden, ru) &&
+                    resolve_proj(desc.down_type, desc.piece[4], desc.piece[5], hidden, ff, rd);
+    if (!ok) return false;
+    if (desc.down_col_major) {
+        if (desc.activation != HostTierMoeAct::ClampedReluSqr || rd.kind != ProjKind::KQuant ||
+            rd.type != cpu::kMxfp4Split || (hidden & 31) != 0 || (ff & 31) != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int choose_kslice_step(int tiles_k, int init_step, int min_step, int step_dec,
@@ -150,9 +157,9 @@ int proj_vec_width(const ResolvedProj & rp, size_t w_bytes, int rows, int cols) 
     }
     if (rp.kind == ProjKind::IqBank) return 6;
     if (rp.type == cpu::kK4 || rp.type == cpu::kK5 || rp.type == cpu::kK6) return 1;
-    if (rp.type == GGML_MXFP4 || rp.type == cpu::kMxfp4Split) return 5;
+    if (rp.type == GGML_MXFP4 || rp.type == cpu::kMxfp4Split) return 6;
     if (rp.type == GGML_Q8_0 || rp.type == cpu::kQ8e) return 4;
-    return kKqMatChunk;
+    return 8;
 }
 
 inline uint16_t f2bf(float v) {  // round-to-nearest-even FP32 -> BF16
@@ -182,18 +189,6 @@ inline void swiglu_range(const float * gate, const float * up, float * dst, int 
     }
 }
 
-inline void clamped_relu_sqr_range(const float * up, float * dst, int n, float rclamp) {
-    for (int j = 0; j < n; ++j) {
-        const float uv = bf_round(up[j]);
-        if (uv <= 0.0f) {
-            dst[j] = 0.0f;
-        } else {
-            const float c = (rclamp > 0.0f) ? (rclamp * std::tanh(uv / rclamp)) : uv;
-            dst[j] = c * c;
-        }
-    }
-}
-
 #if defined(__x86_64__) && !defined(_MSC_VER)
 __attribute__((target("avx2"), always_inline))
 inline __m256i f2bf_cvt8_avx2(__m256i u, __m256i exp_mask, __m256i low_mask, __m256i round_base,
@@ -204,6 +199,71 @@ inline __m256i f2bf_cvt8_avx2(__m256i u, __m256i exp_mask, __m256i low_mask, __m
     const __m256i rounded = _mm256_srli_epi32(_mm256_add_epi32(u, _mm256_add_epi32(round_base, lsb)), 16);
     const __m256i spec_val = _mm256_or_si256(_mm256_srli_epi32(u, 16), _mm256_and_si256(is_nan, qnan_bit));
     return _mm256_blendv_epi8(rounded, spec_val, is_spec);
+}
+
+__attribute__((target("avx2,fma")))
+void clamped_relu_sqr_avx2(const float * up, float * dst, int n, float rclamp) {
+    const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+    const __m256i low_mask = _mm256_set1_epi32(0x0000FFFF);
+    const __m256i round_base = _mm256_set1_epi32(0x00007FFF);
+    const __m256i one_i = _mm256_set1_epi32(1);
+    const __m256i qnan_bit = _mm256_set1_epi32(0x0040);
+    const __m256i zero_i = _mm256_setzero_si256();
+    const __m256 zero_f = _mm256_setzero_ps();
+    const __m256 one_f = _mm256_set1_ps(1.0f);
+    const __m256 clamp_v = _mm256_set1_ps(rclamp);
+    const __m256 inv_clamp = _mm256_set1_ps(rclamp > 0.0f ? (1.0f / rclamp) : 0.0f);
+    const __m256 max_t = _mm256_set1_ps(10.0f);
+    const __m256 small_thresh = _mm256_set1_ps(1e-3f);
+    const __m256 neg2 = _mm256_set1_ps(-2.0f);
+    const __m256 inv_ln2 = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 ln2 = _mm256_set1_ps(0.6931471805599453f);
+    const __m256 c5 = _mm256_set1_ps(1.0f / 120.0f);
+    const __m256 c4 = _mm256_set1_ps(1.0f / 24.0f);
+    const __m256 c3 = _mm256_set1_ps(1.0f / 6.0f);
+    const __m256 c2 = _mm256_set1_ps(0.5f);
+    const __m256i bias = _mm256_set1_epi32(127);
+
+    int j = 0;
+    for (; j + 8 <= n; j += 8) {
+        const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(up + j));
+        const __m256i bf16 = f2bf_cvt8_avx2(raw, exp_mask, low_mask, round_base, one_i, qnan_bit, zero_i);
+        const __m256 uv = _mm256_castsi256_ps(_mm256_slli_epi32(bf16, 16));
+        const __m256 pos_mask = _mm256_cmp_ps(uv, zero_f, _CMP_GT_OQ);
+        if (_mm256_movemask_ps(pos_mask) == 0) {
+            _mm256_storeu_ps(dst + j, zero_f);
+            continue;
+        }
+        __m256 c = uv;
+        if (rclamp > 0.0f) {
+            const __m256 t = _mm256_min_ps(_mm256_max_ps(_mm256_mul_ps(uv, inv_clamp), zero_f), max_t);
+            const __m256 z = _mm256_mul_ps(neg2, t);
+            const __m256 kf = _mm256_round_ps(_mm256_mul_ps(z, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            const __m256 r = _mm256_fnmadd_ps(kf, ln2, z);
+            __m256 p = _mm256_fmadd_ps(c5, r, c4);
+            p = _mm256_fmadd_ps(p, r, c3);
+            p = _mm256_fmadd_ps(p, r, c2);
+            p = _mm256_fmadd_ps(p, r, one_f);
+            p = _mm256_fmadd_ps(p, r, one_f);
+            const __m256i ki = _mm256_cvtps_epi32(kf);
+            const __m256 pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, bias), 23));
+            const __m256 em2x = _mm256_mul_ps(p, pow2);
+            __m256 th = _mm256_div_ps(_mm256_sub_ps(one_f, em2x), _mm256_add_ps(one_f, em2x));
+            th = _mm256_blendv_ps(th, t, _mm256_cmp_ps(t, small_thresh, _CMP_LT_OQ));
+            c = _mm256_mul_ps(clamp_v, th);
+        }
+        const __m256 sq = _mm256_mul_ps(c, c);
+        _mm256_storeu_ps(dst + j, _mm256_and_ps(sq, pos_mask));
+    }
+    for (; j < n; ++j) {
+        const float uv = bf_round(up[j]);
+        if (!(uv > 0.0f)) {
+            dst[j] = 0.0f;
+        } else {
+            const float c = (rclamp > 0.0f) ? (rclamp * std::tanh(uv / rclamp)) : uv;
+            dst[j] = c * c;
+        }
+    }
 }
 
 __attribute__((target("avx2")))
@@ -227,6 +287,25 @@ void f2bf_row_avx2(const float * src, uint16_t * dst, int n) {
     for (; i < n; ++i) dst[i] = f2bf(src[i]);
 }
 #endif
+
+inline void clamped_relu_sqr_range(const float * up, float * dst, int n, float rclamp) {
+#if defined(__x86_64__) && !defined(_MSC_VER)
+    static const bool avx2_fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    if (avx2_fma && n >= 8) {
+        clamped_relu_sqr_avx2(up, dst, n, rclamp);
+        return;
+    }
+#endif
+    for (int j = 0; j < n; ++j) {
+        const float uv = bf_round(up[j]);
+        if (!(uv > 0.0f)) {
+            dst[j] = 0.0f;
+        } else {
+            const float c = (rclamp > 0.0f) ? (rclamp * std::tanh(uv / rclamp)) : uv;
+            dst[j] = c * c;
+        }
+    }
+}
 
 inline void f2bf_row(const float * src, uint16_t * dst, int n) {
 #if defined(__x86_64__) && !defined(_MSC_VER)
@@ -393,11 +472,24 @@ private:
 template <class GetX, class GetY>
 void run_kq_rows(uint32_t type, const uint8_t * W, const uint8_t * A, int cols,
                  int r0, int r1, int nt, GetX && get_x, GetY && get_y) {
+    if (type == cpu::kMxfp4Split && A && (cols & 255) == 0) {
+        const cpu::Xq * xs[HostTierCpuExec::kMaxTokens];
+        float * ys[HostTierCpuExec::kMaxTokens];
+        for (int k0 = 0; k0 < nt; k0 += HostTierCpuExec::kMaxTokens) {
+            const int m = std::min(HostTierCpuExec::kMaxTokens, nt - k0);
+            for (int j = 0; j < m; ++j) {
+                xs[j] = get_x(k0 + j);
+                ys[j] = get_y(k0 + j);
+            }
+            cpu::mxfp4_split_matmul_fma(W, A, cols, xs, m, r0, r1, ys);
+        }
+        return;
+    }
     if (nt > 1) {
-        const cpu::Xq * xs[kKqMatChunk];
-        float * ys[kKqMatChunk];
-        for (int k0 = 0; k0 < nt; k0 += kKqMatChunk) {
-            const int m = std::min(kKqMatChunk, nt - k0);
+        const cpu::Xq * xs[HostTierCpuExec::kMaxTokens];
+        float * ys[HostTierCpuExec::kMaxTokens];
+        for (int k0 = 0; k0 < nt; k0 += HostTierCpuExec::kMaxTokens) {
+            const int m = std::min(HostTierCpuExec::kMaxTokens, nt - k0);
             for (int j = 0; j < m; ++j) {
                 xs[j] = get_x(k0 + j);
                 ys[j] = get_y(k0 + j);
@@ -524,32 +616,37 @@ HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads)
         }
     }
     const int n_bg = threads_ - 1;
+    wsync_.reserve(size_t(n_bg));
+    for (int w = 0; w < n_bg; ++w) wsync_.push_back(std::make_unique<WorkerSync>());
     workers_.reserve(size_t(n_bg));
     try {
         for (int w = 0; w < n_bg; ++w) {
             const int pin_cpu = !pin_cpus_.empty() ? pin_cpus_[size_t(w + 1)] : -1;
-            workers_.emplace_back([this, pin_cpu] {
+            WorkerSync * ws = wsync_[size_t(w)].get();
+            workers_.emplace_back([this, pin_cpu, ws] {
                 pin_this_thread(pin_cpu);
                 uint64_t seen = 0;
+                int spins = 0;
                 for (;;) {
-                    int spins = 0;
-                    while (stage_gen_.load(std::memory_order_acquire) == seen) {
+                    while (ws->gen.load(std::memory_order_acquire) == seen) {
                         if (stop_.load(std::memory_order_acquire)) return;
-                        if (!park_requested_.load(std::memory_order_acquire) && ++spins < kSpinIters) {
+                        if (!park_requested_.load(std::memory_order_acquire) &&
+                            !ws->park.load(std::memory_order_acquire) && spins < kSpinIters) {
+                            ++spins;
                             TQ_CPU_PAUSE();
                         } else {
-                            std::unique_lock<std::mutex> lk(mu_);
-                            sleeping_workers_.fetch_add(1, std::memory_order_seq_cst);
-                            cv_work_.wait(lk, [&] {
+                            std::unique_lock<std::mutex> lk(ws->mu);
+                            ws->sleeping.store(true, std::memory_order_seq_cst);
+                            ws->cv.wait(lk, [&] {
                                 return stop_.load(std::memory_order_acquire) ||
-                                       stage_gen_.load(std::memory_order_seq_cst) != seen;
+                                       ws->gen.load(std::memory_order_seq_cst) != seen;
                             });
-                            sleeping_workers_.fetch_sub(1, std::memory_order_seq_cst);
+                            ws->sleeping.store(false, std::memory_order_relaxed);
                             if (stop_.load(std::memory_order_acquire)) return;
                             spins = 0;
                         }
                     }
-                    seen = stage_gen_.load(std::memory_order_acquire);
+                    seen = ws->gen.load(std::memory_order_acquire);
                     const int total = stage_items_;
                     const auto * fn = stage_fn_;
                     for (int item; (item = next_item_.fetch_add(1, std::memory_order_relaxed)) < total;) {
@@ -560,15 +657,16 @@ HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads)
                             if (!stage_err_) stage_err_ = std::current_exception();
                         }
                     }
+                    spins = 0;
                     workers_done_.fetch_add(1, std::memory_order_release);
                 }
             });
         }
     } catch (...) {
-        stop_.store(true, std::memory_order_release);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            cv_work_.notify_all();
+        stop_.store(true, std::memory_order_seq_cst);
+        for (auto & ws : wsync_) {
+            std::lock_guard<std::mutex> lk(ws->mu);
+            ws->cv.notify_one();
         }
         for (auto & t : workers_) {
             if (t.joinable()) t.join();
@@ -587,10 +685,10 @@ HostTierCpuExec::~HostTierCpuExec() noexcept {
         async_cv_.notify_all();
         async_thread_.join();
     }
-    stop_.store(true, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        cv_work_.notify_all();
+    stop_.store(true, std::memory_order_seq_cst);
+    for (auto & ws : wsync_) {
+        std::lock_guard<std::mutex> lk(ws->mu);
+        ws->cv.notify_one();
     }
     for (auto & t : workers_) {
         if (t.joinable()) t.join();
@@ -621,18 +719,17 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
     for (size_t i = 0; i < 6; ++i) total_b += desc.piece[i];
     if (total_b == 0) return out;
 
-    const int vec_w_ud = std::min(
-        proj_vec_width(ru, desc.piece[2], F_, H_),
-        proj_vec_width(rd, desc.piece[4], H_, F_));
+    const int vec_w_d = desc.down_col_major ? cpu::SparseMxfp4Act::kMaxN : proj_vec_width(rd, desc.piece[4], H_, F_);
+    const int vec_w_ud = std::min(proj_vec_width(ru, desc.piece[2], F_, H_), vec_w_d);
     const int vec_w = (rg.kind == ProjKind::None)
                           ? vec_w_ud
                           : std::min(vec_w_ud, proj_vec_width(rg, desc.piece[0], F_, H_));
     const int m_hi = std::min(vec_w > 1 ? 4 : 2, kMaxTokens);
 
-    // Cycle a ring exceeding L3 (>= 64 MiB for real-sized experts) at ne = 2 so calibration reflects
+    // Cycle a ring exceeding L3 (>= 160 MiB for real-sized experts) at ne = 2 so calibration reflects
     // steady-state cold-RAM bandwidth and multi-expert parallel efficiency rather than L3-hot single-expert latency.
-    const size_t min_ring = (total_b >= (size_t(1) << 20)) ? (size_t(64) << 20) : (size_t(4) * total_b);
-    const int n_ring = std::clamp(int((min_ring + total_b - 1) / total_b), 4, 16);
+    const size_t min_ring = (total_b >= (size_t(1) << 20)) ? (size_t(160) << 20) : (size_t(4) * total_b);
+    const int n_ring = std::clamp(int((min_ring + total_b - 1) / total_b), 4, 24);
     std::vector<char> ring(size_t(n_ring) * total_b, 0);
     // Touch every 4 KiB page so OS allocates distinct physical pages instead of sharing the zero page,
     // while keeping values valid and denormal/NaN-free across all formats (MXFP4 E8M0=127 -> 0.5f normal).
@@ -647,15 +744,79 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             const size_t wb = desc.piece[size_t(2 * p)];
             const size_t ab = desc.piece[size_t(2 * p + 1)];
             if (rps[p].kind == ProjKind::KQuant && rps[p].type == cpu::kMxfp4Split && ab > 0) {
+                if (desc.down_col_major && desc.activation == HostTierMoeAct::ClampedReluSqr) {
+                    if (p == 1) {
+                        // Seed ~75% ClampedReluSqr sparsity (25% positive rows, 75% negative rows) so sparse
+                        // down calibration measures realistic NemoChonk active-column density instead of 100% zeros.
+                        const size_t rb = size_t(H_ >> 1);
+                        for (int r = 0; r < F_; ++r) {
+                            std::memset(ring.data() + off + size_t(r) * rb, (r & 3) == 0 ? 0x11 : 0x99, rb);
+                        }
+                    } else if (p == 2) {
+                        std::memset(ring.data() + off, 0x37, wb);
+                    }
+                }
                 std::memset(ring.data() + off + wb, 127, ab);
             } else if (rps[p].kind == ProjKind::KQuant && rps[p].type == GGML_MXFP4) {
                 for (size_t b = 0; b + 17 <= wb; b += 17) ring[off + b] = char(127);
+            } else if (rps[p].kind == ProjKind::X3 && wb > 0) {
+                const size_t rows_p = size_t(p == 2 ? H_ : F_);
+                const size_t cols_p = size_t(p == 2 ? F_ : H_);
+                const size_t scale_b = (rows_p + cols_p) * 2u;
+                if (wb > scale_b) {
+                    const size_t tb = wb - scale_b;
+                    char * dst_t = ring.data() + off;
+                    const size_t seed_n = std::min<size_t>(tb, 4096u);
+                    for (size_t i = 0; i < seed_n; ++i)
+                        dst_t[i] = char(uint8_t(((i * 131u + size_t(e) * 37u + 17u) ^ (i >> 5)) & 0xffu));
+                    for (size_t pos = seed_n; pos < tb; pos += seed_n) {
+                        std::memcpy(dst_t + pos, dst_t, std::min(seed_n, tb - pos));
+                    }
+                    // Alternating +/-0.5f FP16 scales keep Hadamard inputs/outputs zero-mean and dense.
+                    const uint16_t h_pos = 0x3800u, h_neg = 0xB800u;
+                    char * sc = ring.data() + off + tb;
+                    const size_t n_sc = rows_p + cols_p;
+                    for (size_t i = 0; i < n_sc; ++i) {
+                        const uint16_t hv = ((i + size_t(e)) & 1u) ? h_neg : h_pos;
+                        std::memcpy(sc + i * 2u, &hv, 2u);
+                    }
+                }
+            } else if ((rps[p].kind == ProjKind::IqBank || rps[p].kind == ProjKind::KQuant) && wb > 0) {
+                // Seed non-zero normal scales and dense pseudo-random quants so dynamic d==0 / xd==0 skips do not
+                // short-circuit calibration and inflate measured CPU bandwidth.
+                char * dst_w = ring.data() + off;
+                const size_t seed_n = std::min<size_t>(wb, 4096u);
+                if (ab > 0) {
+                    for (size_t i = 0; i < seed_n; ++i)
+                        dst_w[i] = char(uint8_t(((i * 131u + size_t(e) * 37u + 17u) ^ (i >> 5)) & 0xffu));
+                    for (size_t pos = seed_n; pos < wb; pos += seed_n)
+                        std::memcpy(dst_w + pos, dst_w, std::min(seed_n, wb - pos));
+                    std::memset(ring.data() + off + wb, 0x34, ab);
+                } else {
+                    // Unsplit KQuant: bytes in [0x24..0x3B] keep every embedded FP16 d/dmin positive, normal, non-zero.
+                    for (size_t i = 0; i < seed_n; ++i)
+                        dst_w[i] = char(uint8_t(0x24u + (((i * 131u + size_t(e) * 37u + 17u) ^ (i >> 5)) % 24u)));
+                    for (size_t pos = seed_n; pos < wb; pos += seed_n)
+                        std::memcpy(dst_w + pos, dst_w, std::min(seed_n, wb - pos));
+                }
             }
             off += wb + ab;
         }
     }
     constexpr int kCalNe = 2;
-    std::vector<float> x(size_t(m_hi) * size_t(H_), 0.01f);
+    std::vector<float> x(size_t(m_hi) * size_t(H_), 0.0f);
+    // Full-period xorshift32 zero-mean input ensures H128(x * suh) is dense across all 128 frequencies
+    // (periodic inputs collapse to sparse Hadamard spectra and falsely trigger zero-slice skipping).
+    uint32_t xs = 0x9E3779B9u;
+    for (int t = 0; t < m_hi; ++t) {
+        for (int i = 0; i < H_; ++i) {
+            xs ^= xs << 13;
+            xs ^= xs >> 17;
+            xs ^= xs << 5;
+            const float v = (float(int32_t(xs & 0xFFFFu) - 32768) / 32768.0f) * 0.1f;
+            x[size_t(t) * size_t(H_) + size_t(i)] = (v == 0.0f) ? 0.001f : v;
+        }
+    }
     std::vector<uint16_t> y(size_t(kCalNe * m_hi) * size_t(H_), 0);
     const ScopedCorePin pin(caller_pin_cpu());
     int cursor = 0;
@@ -679,7 +840,7 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
                           double(kCalNe);
         }
         std::sort(samples, samples + 9);
-        return samples[2];  // lower-quartile cold-RAM run (rejects startup OS interrupts without cherry-picking min)
+        return samples[4];  // median cold-RAM run (matches steady-state decode/prefill DRAM latency)
     };
 
     const double t1 = std::clamp(measure_m(1), 0.005, 50.0);
@@ -739,7 +900,7 @@ double HostTierCpuExec::measure_ddr_gbps() {
 }
 
 void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const uint16_t * x_f16, int n_tokens,
-                                      std::vector<HostTierCpuAssignment> asgs, uint16_t * out_bf16) {
+                                      std::vector<HostTierCpuAssignment> asgs, uint16_t * out_bf16, int max_threads) {
     if (async_active_) throw std::logic_error("HostTierCpuExec: start_async_f16 while previous async job is active");
     if (asgs.empty()) return;
     if (!async_thread_.joinable()) {
@@ -757,64 +918,73 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
                 }
                 std::exception_ptr err;
                 const auto t0 = std::chrono::steady_clock::now();
-                try {
-                    if (!job.x_f16 || job.n_tokens <= 0)
-                        throw std::invalid_argument("HostTierCpuExec: null input in start_async_f16");
-                    const size_t need = size_t(job.n_tokens) * size_t(H_);
-                    if (async_x_f32_.size() < need) async_x_f32_.resize(need);
-                    std::vector<uint8_t> seen(size_t(job.n_tokens), 0u);
-                    std::vector<int> used_toks;
-                    used_toks.reserve(std::min<size_t>(size_t(job.n_tokens), job.asgs.size()));
-                    for (const auto & a : job.asgs) {
-                        if (a.token < 0 || a.token >= job.n_tokens)
-                            throw std::invalid_argument("HostTierCpuExec: invalid assignment token in start_async_f16");
-                        if (!seen[size_t(a.token)]) {
-                            seen[size_t(a.token)] = 1u;
-                            used_toks.push_back(a.token);
-                        }
-                    }
-                    const int n_used = int(used_toks.size());
-                    const int rows_per_item = std::max(1, (n_used + threads_ * 4 - 1) / (threads_ * 4));
-                    const int n_items = (n_used + rows_per_item - 1) / rows_per_item;
-                    dispatch_stage(n_items, [&](int item) {
-                        const int b0 = item * rows_per_item;
-                        const int b1 = std::min(n_used, b0 + rows_per_item);
-                        for (int bi = b0; bi < b1; ++bi) {
-                            const size_t t = size_t(used_toks[size_t(bi)]);
-                            f16_to_f32(job.x_f16 + t * size_t(H_), async_x_f32_.data() + t * size_t(H_), size_t(H_));
-                        }
-                    });
-                    const float * x_ptr = async_x_f32_.data();
-                    // Group by expert_id so each distinct expert stays intact in one wave (<= kMaxTokens / <= kMaxAssign).
-                    std::vector<int> order(job.asgs.size());
-                    for (size_t i = 0; i < order.size(); ++i) order[i] = int(i);
-                    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-                        return job.asgs[size_t(a)].expert_id < job.asgs[size_t(b)].expert_id;
-                    });
-                    std::vector<HostTierCpuAssignment> wave;
-                    wave.reserve(size_t(std::min<int>(int(job.asgs.size()), kMaxAssign)));
-                    size_t idx = 0;
-                    while (idx < order.size()) {
-                        const int eid = job.asgs[size_t(order[idx])].expert_id;
-                        size_t end = idx + 1;
-                        while (end < order.size() && job.asgs[size_t(order[end])].expert_id == eid) ++end;
-                        size_t cur = idx;
-                        while (cur < end) {
-                            const size_t take = std::min<size_t>(size_t(kMaxTokens), end - cur);
-                            if (!wave.empty() && (cur > idx || int(wave.size() + take) > kMaxAssign)) {
-                                run_impl(job.desc, x_ptr, job.n_tokens, wave.data(), int(wave.size()), job.out_bf16);
-                                wave.clear();
+                {
+                    // Reset active_threads_cap_ BEFORE publishing async_done_ so a caller that returns from
+                    // wait_async() and immediately invokes synchronous run() never races on active_threads_cap_.
+                    struct CapGuard {
+                        int & ref;
+                        ~CapGuard() noexcept { ref = 0; }
+                    } cap_guard{active_threads_cap_};
+                    active_threads_cap_ = job.max_threads > 0 ? std::clamp(job.max_threads, 1, threads_) : 0;
+                    try {
+                        if (!job.x_f16 || job.n_tokens <= 0)
+                            throw std::invalid_argument("HostTierCpuExec: null input in start_async_f16");
+                        const size_t need = size_t(job.n_tokens) * size_t(H_);
+                        if (async_x_f32_.size() < need) async_x_f32_.resize(need);
+                        std::vector<uint8_t> seen(size_t(job.n_tokens), 0u);
+                        std::vector<int> used_toks;
+                        used_toks.reserve(std::min<size_t>(size_t(job.n_tokens), job.asgs.size()));
+                        for (const auto & a : job.asgs) {
+                            if (a.token < 0 || a.token >= job.n_tokens)
+                                throw std::invalid_argument("HostTierCpuExec: invalid assignment token in start_async_f16");
+                            if (!seen[size_t(a.token)]) {
+                                seen[size_t(a.token)] = 1u;
+                                used_toks.push_back(a.token);
                             }
-                            for (size_t k = 0; k < take; ++k) wave.push_back(job.asgs[size_t(order[cur + k])]);
-                            cur += take;
                         }
-                        idx = end;
+                        const int n_used = int(used_toks.size());
+                        const int rows_per_item = std::max(1, (n_used + threads_ * 4 - 1) / (threads_ * 4));
+                        const int n_items = (n_used + rows_per_item - 1) / rows_per_item;
+                        dispatch_stage(n_items, [&](int item) {
+                            const int b0 = item * rows_per_item;
+                            const int b1 = std::min(n_used, b0 + rows_per_item);
+                            for (int bi = b0; bi < b1; ++bi) {
+                                const size_t t = size_t(used_toks[size_t(bi)]);
+                                f16_to_f32(job.x_f16 + t * size_t(H_), async_x_f32_.data() + t * size_t(H_), size_t(H_));
+                            }
+                        });
+                        const float * x_ptr = async_x_f32_.data();
+                        // Group by expert_id so each distinct expert stays intact in one wave (<= kMaxTokens / <= kMaxAssign).
+                        std::vector<int> order(job.asgs.size());
+                        for (size_t i = 0; i < order.size(); ++i) order[i] = int(i);
+                        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+                            return job.asgs[size_t(a)].expert_id < job.asgs[size_t(b)].expert_id;
+                        });
+                        std::vector<HostTierCpuAssignment> wave;
+                        wave.reserve(size_t(std::min<int>(int(job.asgs.size()), kMaxAssign)));
+                        size_t idx = 0;
+                        while (idx < order.size()) {
+                            const int eid = job.asgs[size_t(order[idx])].expert_id;
+                            size_t end = idx + 1;
+                            while (end < order.size() && job.asgs[size_t(order[end])].expert_id == eid) ++end;
+                            size_t cur = idx;
+                            while (cur < end) {
+                                const size_t take = std::min<size_t>(size_t(kMaxTokens), end - cur);
+                                if (!wave.empty() && (cur > idx || int(wave.size() + take) > kMaxAssign)) {
+                                    run_impl(job.desc, x_ptr, job.n_tokens, wave.data(), int(wave.size()), job.out_bf16);
+                                    wave.clear();
+                                }
+                                for (size_t k = 0; k < take; ++k) wave.push_back(job.asgs[size_t(order[cur + k])]);
+                                cur += take;
+                            }
+                            idx = end;
+                        }
+                        if (!wave.empty()) {
+                            run_impl(job.desc, x_ptr, job.n_tokens, wave.data(), int(wave.size()), job.out_bf16);
+                        }
+                    } catch (...) {
+                        err = std::current_exception();
                     }
-                    if (!wave.empty()) {
-                        run_impl(job.desc, x_ptr, job.n_tokens, wave.data(), int(wave.size()), job.out_bf16);
-                    }
-                } catch (...) {
-                    err = std::current_exception();
                 }
                 const double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
@@ -830,7 +1000,7 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
     }
     {
         std::lock_guard<std::mutex> lk(async_mu_);
-        async_job_ = {desc, x_f16, n_tokens, std::move(asgs), out_bf16};
+        async_job_ = {desc, x_f16, n_tokens, std::move(asgs), out_bf16, max_threads};
         async_err_ = nullptr;
         async_last_ms_ = 0.0;
         async_done_ = false;
@@ -858,7 +1028,14 @@ double HostTierCpuExec::wait_async() {
 
 void HostTierCpuExec::dispatch_stage(int n_items, const std::function<void(int)> & fn) {
     if (n_items <= 0) return;
-    if (workers_.empty() || n_items == 1) {
+    const int n_bg = int(workers_.size());
+    const int active_bg = (active_threads_cap_ > 0)
+                              ? std::min(n_bg, std::max(0, active_threads_cap_ - 1))
+                              : n_bg;
+    for (int w = active_bg; w < n_bg; ++w) {
+        wsync_[size_t(w)]->park.store(true, std::memory_order_release);
+    }
+    if (active_bg == 0 || n_items == 1) {
         for (int i = 0; i < n_items; ++i) fn(i);
         return;
     }
@@ -868,11 +1045,15 @@ void HostTierCpuExec::dispatch_stage(int n_items, const std::function<void(int)>
     next_item_.store(0, std::memory_order_relaxed);
     workers_done_.store(0, std::memory_order_relaxed);
     park_requested_.store(false, std::memory_order_relaxed);
-    const uint64_t next_gen = stage_gen_.load(std::memory_order_relaxed) + 1;
-    stage_gen_.store(next_gen, std::memory_order_seq_cst);
-    if (sleeping_workers_.load(std::memory_order_seq_cst) > 0) {
-        std::lock_guard<std::mutex> lk(mu_);
-        cv_work_.notify_all();
+    const uint64_t next_gen = ++dispatch_seq_;
+    for (int w = 0; w < active_bg; ++w) {
+        WorkerSync & ws = *wsync_[size_t(w)];
+        ws.park.store(false, std::memory_order_relaxed);
+        ws.gen.store(next_gen, std::memory_order_seq_cst);
+        if (ws.sleeping.load(std::memory_order_seq_cst)) {
+            std::lock_guard<std::mutex> lk(ws.mu);
+            ws.cv.notify_one();
+        }
     }
     // Calling thread participates as worker 0.
     std::exception_ptr main_err;
@@ -883,8 +1064,7 @@ void HostTierCpuExec::dispatch_stage(int n_items, const std::function<void(int)>
             if (!main_err) main_err = std::current_exception();
         }
     }
-    const int need = int(workers_.size());
-    while (workers_done_.load(std::memory_order_acquire) < need) TQ_CPU_PAUSE();
+    while (workers_done_.load(std::memory_order_acquire) < active_bg) TQ_CPU_PAUSE();
     stage_fn_ = nullptr;
     if (main_err) std::rethrow_exception(main_err);
     if (stage_err_) std::rethrow_exception(stage_err_);
@@ -984,141 +1164,327 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             throw std::runtime_error("HostTierCpuExec: invalid X3 down block");
     }
 
-    // Fast contiguous K-sliced streaming path when all 3 projections use vectorized K-slice widths (KH in {4,5,6}):
+    using SClock = std::chrono::steady_clock;
+    auto sms = [](SClock::time_point a, SClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    const bool do_prof = (stage_prof_ != nullptr);
+
+    // Fast contiguous K-sliced streaming path when all active projections use vectorized K-slice widths (KH in {4,5,6}):
     // walks trellis[kt][0..tiles_n-1] linearly in memory (100% hardware stream prefetcher hit rate,
-    // zero cache-line waste), fuses input packing into Stage 1, and fuses SwiGLU + down packing per 128-row band.
-    // Other X3 widths (e.g. KH=3,7,8,9 -> 1.5,3.5,4.0,4.5 bpw) fall through to the AVX2 x3_matmul_block path.
+    // zero cache-line waste), fuses input packing into Stage 1, and fuses SwiGLU / ClampedReluSqr + down packing
+    // per 128-row band. Other X3 widths (e.g. KH=3,7,8,9 -> 1.5,3.5,4.0,4.5 bpw) fall back to x3_matmul_block.
     auto kslice_ok = [](int kh) { return kh >= 4 && kh <= 6; };
-    const bool use_kslice = desc.activation == HostTierMoeAct::SwiGLU &&
-                            rg.kind == ProjKind::X3 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3 && ne > 0 &&
-                            kslice_ok(groups[0].x3_g.kh) && kslice_ok(groups[0].x3_u.kh) && kslice_ok(groups[0].x3_d.kh);
-    if (use_kslice) {
+    const bool x3_ud_kslice = ne > 0 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3 &&
+                              kslice_ok(groups[0].x3_u.kh) && kslice_ok(groups[0].x3_d.kh);
+    const bool kslice_swiglu = x3_ud_kslice && desc.activation == HostTierMoeAct::SwiGLU &&
+                               rg.kind == ProjKind::X3 && kslice_ok(groups[0].x3_g.kh);
+    const bool kslice_relu_sqr = x3_ud_kslice && desc.activation == HostTierMoeAct::ClampedReluSqr &&
+                                 rg.kind == ProjKind::None;
+    if (kslice_swiglu || kslice_relu_sqr) {
         // Choose K-slice step dynamically per batch to balance work across `threads_` without tail waste.
         // Gate/up slices must be multiples of 8 tile-rows (128 inputs = 1 H128 block); down reads already-packed xh.
+        const bool has_gate_k = kslice_swiglu;
+        const int n_gu = has_gate_k ? 2 : 1;
         const int tiles_k_gu = H_ / 16;
         const int tiles_k_dn = F_ / 16;
         const int f_blks = F_ / 128;
         const int h_blks = H_ / 128;
         const float limit = desc.swiglu_limit;
+        const float rclamp = desc.relu_clamp;
+
+        // Partition `groups` (already sorted descending by `nt`) into:
+        //   - `fused_idx`: exact `eff_threads`-aligned uniform-`nt` waves (or all experts when `ne >= 4 * eff_threads`
+        //     or `eff_threads == 1`), running Stage 1..4 per expert in L2-hot thread-local scratch (0 barriers, 0 tail).
+        //   - `par_idx`: leftover tail / small heterogeneous experts, parallelized across all `eff_threads` cores.
+        // This avoids the catastrophic `ne % eff_threads` tail cliff (e.g. ne=9..12 leaving up to 7/8 cores idle).
+        const int eff_threads = (active_threads_cap_ > 0) ? std::min(threads_, active_threads_cap_) : threads_;
+        std::vector<int> fused_idx, par_idx;
+        fused_idx.reserve(size_t(ne));
+        par_idx.reserve(size_t(ne));
+        if (eff_threads <= 1 || ne >= 4 * eff_threads) {
+            for (int i = 0; i < ne; ++i) fused_idx.push_back(i);
+        } else if (ne >= eff_threads) {
+            int i = 0;
+            while (i < ne) {
+                int j = i + 1;
+                while (j < ne && groups[size_t(j)].nt == groups[size_t(i)].nt) ++j;
+                const int run_n = j - i;
+                const int take = (run_n / eff_threads) * eff_threads;
+                for (int k = 0; k < take; ++k) fused_idx.push_back(i + k);
+                for (int k = take; k < run_n; ++k) par_idx.push_back(i + k);
+                i = j;
+            }
+        } else {
+            for (int i = 0; i < ne; ++i) par_idx.push_back(i);
+        }
+
+        // Shared Stage 1+2 executor for an N-band [b_lo, b_hi) of one expert (single per-worker TLS scratch).
+        auto run_x3_gu_band = [&](const Group & grp, int b_lo, int b_hi,
+                                  auto && pack_dst_fn, auto && record_xsum_fn) {
+            constexpr int kSubM = 6;
+            const int nt = grp.nt;
+            const int chunk_rows = (b_hi - b_lo) * 128;
+            const int nt_lo = b_lo * 8;
+            const int nt_hi = b_hi * 8;
+            thread_local std::vector<float> tl_g, tl_u;
+            const size_t need = size_t(nt) * size_t(chunk_rows);
+            if (has_gate_k && tl_g.size() < need) tl_g.resize(need);
+            if (tl_u.size() < need) tl_u.resize(need);
+
+            alignas(32) float xh_loc[kSubM][512];  // up to 32 * 16 = 512 floats (4 H128 blocks)
+            alignas(32) float gv128[128], uv128[128], act128[128];
+            float gsum[kMaxTokens] = {}, usum[kMaxTokens] = {};
+            const float * xp[kSubM];
+            float * yp[kSubM];
+            const int gu_step = (nt <= kSubM) ? 32 : 8;
+            auto run_proj = [&](const cpu::X3BodyView & wv, float * dst_base, float * sum_arr) {
+                for (int sub0 = 0; sub0 < tiles_k_gu; sub0 += gu_step) {
+                    const int sub1 = std::min(tiles_k_gu, sub0 + gu_step);
+                    const int nb = (sub1 - sub0) / 8;
+                    for (int k0 = 0; k0 < nt; k0 += kSubM) {
+                        const int m = std::min(kSubM, nt - k0);
+                        for (int k = 0; k < m; ++k) {
+                            const float * xr = x_f32 + size_t(grp.tok[k0 + k]) * size_t(H_);
+                            for (int b = 0; b < nb; ++b) {
+                                const int col0 = (sub0 + b * 8) * 16;
+                                sum_arr[k0 + k] +=
+                                    cpu::x3_pack_block128(xr + col0, wv.suh + col0, xh_loc[k] + b * 128);
+                            }
+                            xp[k] = xh_loc[k];
+                            yp[k] = dst_base + size_t(k0 + k) * size_t(chunk_rows);
+                        }
+                        cpu::x3_matmul_kslice(wv, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0, nt_lo, nt_hi);
+                    }
+                }
+            };
+            if (has_gate_k) run_proj(grp.x3_g, tl_g.data(), gsum);
+            run_proj(grp.x3_u, tl_u.data(), usum);
+            for (int k = 0; k < nt; ++k) {
+                const float * gp1 = has_gate_k ? (tl_g.data() + size_t(k) * size_t(chunk_rows)) : nullptr;
+                const float * up1 = tl_u.data() + size_t(k) * size_t(chunk_rows);
+                for (int b = b_lo; b < b_hi; ++b) {
+                    const int lb = b - b_lo;
+                    if (has_gate_k) {
+                        cpu::x3_finalize_band(grp.x3_g, b, &gp1, 1, gsum[k], gv128, lb);
+                        cpu::x3_finalize_band(grp.x3_u, b, &up1, 1, usum[k], uv128, lb);
+                        swiglu_range(gv128, uv128, act128, 128, limit);
+                    } else {
+                        cpu::x3_finalize_band(grp.x3_u, b, &up1, 1, usum[k], uv128, lb);
+                        clamped_relu_sqr_range(uv128, act128, 128, rclamp);
+                    }
+                    const float xs = cpu::x3_pack_block128(act128, grp.x3_d.suh + size_t(b) * 128u, pack_dst_fn(k, b));
+                    record_xsum_fn(k, b, xs);
+                }
+            }
+        };
+
+        if (!fused_idx.empty()) {
+            const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
+            dispatch_stage(int(fused_idx.size()), [&](int item) {
+                constexpr int kSubM = 6;
+                const auto & grp = groups[size_t(fused_idx[size_t(item)])];
+                thread_local std::vector<float> tl_dn_pack, tl_dn;
+                const int nt = grp.nt;
+                const size_t need_gu = size_t(nt) * size_t(F_);
+                const size_t need_dn = size_t(nt) * size_t(H_);
+                if (tl_dn_pack.size() < need_gu) tl_dn_pack.resize(need_gu);
+                if (tl_dn.size() < need_dn) tl_dn.resize(need_dn);
+
+                float dsum[kMaxTokens] = {};
+                run_x3_gu_band(
+                    grp, 0, f_blks,
+                    [&](int k, int b) { return tl_dn_pack.data() + size_t(k) * size_t(F_) + size_t(b) * 128u; },
+                    [&](int k, int, float xs) { dsum[k] += xs; });
+
+                alignas(32) float y128[128];
+                const float * xp[kSubM];
+                float * yp[kSubM];
+                const int dn_step = (nt <= kSubM) ? tiles_k_dn : 32;
+                for (int sub0 = 0; sub0 < tiles_k_dn; sub0 += dn_step) {
+                    const int sub1 = std::min(tiles_k_dn, sub0 + dn_step);
+                    for (int k0 = 0; k0 < nt; k0 += kSubM) {
+                        const int m = std::min(kSubM, nt - k0);
+                        for (int k = 0; k < m; ++k) {
+                            xp[k] = tl_dn_pack.data() + size_t(k0 + k) * size_t(F_) + size_t(sub0) * 16u;
+                            yp[k] = tl_dn.data() + size_t(k0 + k) * size_t(H_);
+                        }
+                        cpu::x3_matmul_kslice(grp.x3_d, xp, m, sub0, sub1, yp, /*accumulate=*/sub0 > 0);
+                    }
+                }
+                for (int k = 0; k < nt; ++k) {
+                    const float * dp1 = tl_dn.data() + size_t(k) * size_t(H_);
+                    uint16_t * dst_row = out_bf16 + size_t(grp.out_row[k]) * size_t(H_);
+                    for (int b = 0; b < h_blks; ++b) {
+                        cpu::x3_finalize_band(grp.x3_d, b, &dp1, 1, dsum[k], y128);
+                        f2bf_row(y128, dst_row + size_t(b) * 128u, 128);
+                    }
+                }
+            });
+            if (do_prof) stage_prof_->s1_up_ms += sms(t_s1, SClock::now());
+        }
+        if (par_idx.empty()) return;
 
         // Bound scratch memory to <= 128 flat assignments per wave while keeping every distinct expert
         // intact so its weights are read from RAM exactly once across all n_tokens <= 64.
         constexpr int kKsliceBatchFlat = 128;
-        for (int g_begin = 0; g_begin < ne;) {
-            int g_end = g_begin;
+        const int par_ne = int(par_idx.size());
+        std::vector<int> loc_offs(size_t(par_ne), 0);
+        for (int p_begin = 0; p_begin < par_ne;) {
+            int p_end = p_begin;
             int batch_flat = 0;
             int min_nt = kMaxTokens + 1, max_nt = 0;
-            while (g_end < ne && (batch_flat == 0 || batch_flat + groups[size_t(g_end)].nt <= kKsliceBatchFlat)) {
-                const int nt = groups[size_t(g_end)].nt;
+            while (p_end < par_ne &&
+                   (batch_flat == 0 || batch_flat + groups[size_t(par_idx[size_t(p_end)])].nt <= kKsliceBatchFlat)) {
+                loc_offs[size_t(p_end)] = batch_flat;
+                const int nt = groups[size_t(par_idx[size_t(p_end)])].nt;
                 batch_flat += nt;
                 min_nt = std::min(min_nt, nt);
                 max_nt = std::max(max_nt, nt);
-                ++g_end;
+                ++p_end;
             }
-            const int b_ne = g_end - g_begin;
-            const int base_off = groups[size_t(g_begin)].off;
+            const int b_ne = p_end - p_begin;
             const bool hetero = (b_ne > 1 && max_nt > min_nt);
 
-            // Target >= 2*threads_ dynamic work items when heterogeneous or when b_ne is in [threads_, 2*threads_)
-            // so transient per-core jitter never stalls the pool on a 1-item-per-core straggler (e.g. b_ne == threads_)
-            // without over-slicing small b_ne < threads_ batches into excessive K-slice reduction buffers.
-            const int min_items = (hetero || (b_ne >= threads_ && b_ne < 2 * threads_)) ? (2 * threads_) : threads_;
-            const int kt_gu_step = choose_kslice_step(tiles_k_gu, ((H_ % 256) == 0) ? 16 : 8, 8, 8,
-                                                      b_ne, 2, threads_, min_items);
+            const int min_items = (hetero || (b_ne >= eff_threads && b_ne < 2 * eff_threads))
+                                      ? (2 * eff_threads)
+                                      : eff_threads;
             const int kt_dn_step = choose_kslice_step(tiles_k_dn, 8, 4, 1,
-                                                      b_ne, 1, threads_, min_items);
-            const int n_s_gu = tiles_k_gu / kt_gu_step;
+                                                      b_ne, 1, eff_threads, min_items);
             const int n_s_dn = tiles_k_dn / kt_dn_step;
 
-            const size_t acc_gu_need = size_t(batch_flat) * 2u * size_t(n_s_gu) * size_t(F_);
-            const size_t xsum_gu_need = size_t(batch_flat) * 2u * size_t(n_s_gu);
+            // Prefer N-band splitting for Stage 1+2 when `f_blks` splits into `n_chunks` yielding an exact
+            // multiple of `eff_threads` (band sizes differ by at most one 128-row block): eliminates K-slice
+            // reduction buffers and Stage 2 barrier across 8/12/14/16-core CPUs.
+            const int n_chunks = host_tier_x3_nband_chunks(f_blks, b_ne, eff_threads, hetero);
+
             const size_t dn_pack_need = size_t(batch_flat) * size_t(F_);  // H128(act * suh) [batch_flat][F]
             const size_t xsum_dn_need = size_t(batch_flat) * size_t(f_blks);
             const size_t acc_dn_need = size_t(batch_flat) * size_t(n_s_dn) * size_t(H_);
-            if (x3_acc_gu_.size() < acc_gu_need) x3_acc_gu_.resize(acc_gu_need);
-            if (x3_xsum_gu_.size() < xsum_gu_need) x3_xsum_gu_.resize(xsum_gu_need);
             if (x3_down_pack_.size() < dn_pack_need) x3_down_pack_.resize(dn_pack_need);
             if (x3_xsum_dn_.size() < xsum_dn_need) x3_xsum_dn_.resize(xsum_dn_need);
             if (x3_acc_dn_.size() < acc_dn_need) x3_acc_dn_.resize(acc_dn_need);
 
-            auto acc_gu_ptr = [&](int idx, int is_up, int s) -> float * {
-                return x3_acc_gu_.data() + ((size_t(idx) * 2u + size_t(is_up)) * size_t(n_s_gu) + size_t(s)) * size_t(F_);
-            };
-            auto xsum_gu_ref = [&](int idx, int is_up, int s) -> float & {
-                return x3_xsum_gu_[(size_t(idx) * 2u + size_t(is_up)) * size_t(n_s_gu) + size_t(s)];
-            };
             auto acc_dn_ptr = [&](int idx, int s) -> float * {
                 return x3_acc_dn_.data() + (size_t(idx) * size_t(n_s_dn) + size_t(s)) * size_t(H_);
             };
 
-            // Stage 1: pack slice inputs on stack + contiguous K-slice streaming for gate and up.
-            const int gu_per = 2 * n_s_gu;
-            dispatch_stage(b_ne * gu_per, [&](int item) {
-                const int g = g_begin + item / gu_per;
-                const int rem = item % gu_per;
-                const int is_up = rem / n_s_gu;
-                const int s = rem % n_s_gu;
-                const auto & grp = groups[size_t(g)];
-                const int loc_off = grp.off - base_off;
-                const auto & wv = is_up ? grp.x3_u : grp.x3_g;
-                const int kt0 = s * kt_gu_step;
-                const int kt1 = kt0 + kt_gu_step;
-                alignas(32) float xh_loc[kMaxTokens][256];  // up to 16 * 16 = 256 floats/token
-                const float * xp_ptrs[kMaxTokens];
-                float * ap_ptrs[kMaxTokens];
-                float ssum[kMaxTokens] = {};
-                for (int k = 0; k < grp.nt; ++k) {
-                    xp_ptrs[k] = xh_loc[k];
-                    ap_ptrs[k] = acc_gu_ptr(loc_off + k, is_up, s);
-                }
-                for (int sub0 = kt0; sub0 < kt1; sub0 += 16) {
-                    const int sub1 = std::min(kt1, sub0 + 16);
-                    const int n_b128 = (sub1 - sub0) / 8;  // 1 or 2
+            const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
+            if (n_chunks > 0) {
+                // Fused Stage 1+2 over disjoint N-band chunks (ceil chunks first for LPT tail balance):
+                // zero K-slice reduction buffer, zero Stage 2 barrier.
+                const int q_blks = f_blks / n_chunks;
+                const int rem_blks = f_blks % n_chunks;
+                dispatch_stage(b_ne * n_chunks, [&](int item) {
+                    const int pi = p_begin + item / n_chunks;
+                    const int ci = item % n_chunks;
+                    const auto & grp = groups[size_t(par_idx[size_t(pi)])];
+                    const int loc_off = loc_offs[size_t(pi)];
+                    const int b_lo = ci * q_blks + std::min(ci, rem_blks);
+                    const int b_hi = b_lo + q_blks + (ci < rem_blks ? 1 : 0);
+                    run_x3_gu_band(
+                        grp, b_lo, b_hi,
+                        [&](int k, int b) {
+                            return x3_down_pack_.data() + size_t(loc_off + k) * size_t(F_) + size_t(b) * 128u;
+                        },
+                        [&](int k, int b, float xs) {
+                            x3_xsum_dn_[size_t(loc_off + k) * size_t(f_blks) + size_t(b)] = xs;
+                        });
+                });
+                if (do_prof) stage_prof_->s1_up_ms += sms(t_s1, SClock::now());
+            } else {
+                const int kt_gu_step = choose_kslice_step(tiles_k_gu, ((H_ % 256) == 0) ? 16 : 8, 8, 8,
+                                                          b_ne, n_gu, eff_threads, min_items);
+                const int n_s_gu = tiles_k_gu / kt_gu_step;
+                const size_t acc_gu_need = size_t(batch_flat) * size_t(n_gu) * size_t(n_s_gu) * size_t(F_);
+                const size_t xsum_gu_need = size_t(batch_flat) * size_t(n_gu) * size_t(n_s_gu);
+                if (x3_acc_gu_.size() < acc_gu_need) x3_acc_gu_.resize(acc_gu_need);
+                if (x3_xsum_gu_.size() < xsum_gu_need) x3_xsum_gu_.resize(xsum_gu_need);
+                auto acc_gu_ptr = [&](int idx, int slot_p, int s) -> float * {
+                    return x3_acc_gu_.data() + ((size_t(idx) * size_t(n_gu) + size_t(slot_p)) * size_t(n_s_gu) + size_t(s)) * size_t(F_);
+                };
+                auto xsum_gu_ref = [&](int idx, int slot_p, int s) -> float & {
+                    return x3_xsum_gu_[(size_t(idx) * size_t(n_gu) + size_t(slot_p)) * size_t(n_s_gu) + size_t(s)];
+                };
+                // Stage 1: pack slice inputs on stack + contiguous K-slice streaming for gate (optional) and up.
+                const int gu_per = n_gu * n_s_gu;
+                dispatch_stage(b_ne * gu_per, [&](int item) {
+                    const int pi = p_begin + item / gu_per;
+                    const int rem = item % gu_per;
+                    const int slot_p = has_gate_k ? (rem / n_s_gu) : 0;
+                    const bool is_up = !has_gate_k || (slot_p != 0);
+                    const int s = rem % n_s_gu;
+                    const auto & grp = groups[size_t(par_idx[size_t(pi)])];
+                    const int loc_off = loc_offs[size_t(pi)];
+                    const auto & wv = is_up ? grp.x3_u : grp.x3_g;
+                    const int kt0 = s * kt_gu_step;
+                    const int kt1 = kt0 + kt_gu_step;
+                    alignas(32) float xh_loc[kMaxTokens][512];  // up to 32 * 16 = 512 floats/token
+                    const float * xp_ptrs[kMaxTokens];
+                    float * ap_ptrs[kMaxTokens];
+                    float ssum[kMaxTokens] = {};
                     for (int k = 0; k < grp.nt; ++k) {
-                        const float * xr = x_f32 + size_t(grp.tok[k]) * size_t(H_);
-                        for (int b = 0; b < n_b128; ++b) {
-                            const int col0 = (sub0 + b * 8) * 16;
-                            ssum[k] += cpu::x3_pack_block128(xr + col0, wv.suh + col0, xh_loc[k] + b * 128);
+                        xp_ptrs[k] = xh_loc[k];
+                        ap_ptrs[k] = acc_gu_ptr(loc_off + k, slot_p, s);
+                    }
+                    for (int sub0 = kt0; sub0 < kt1; sub0 += 32) {
+                        const int sub1 = std::min(kt1, sub0 + 32);
+                        const int n_b128 = (sub1 - sub0) / 8;  // 1..4
+                        for (int k = 0; k < grp.nt; ++k) {
+                            const float * xr = x_f32 + size_t(grp.tok[k]) * size_t(H_);
+                            for (int b = 0; b < n_b128; ++b) {
+                                const int col0 = (sub0 + b * 8) * 16;
+                                ssum[k] += cpu::x3_pack_block128(xr + col0, wv.suh + col0, xh_loc[k] + b * 128);
+                            }
                         }
+                        cpu::x3_matmul_kslice(wv, xp_ptrs, grp.nt, sub0, sub1, ap_ptrs, /*accumulate=*/sub0 > kt0);
                     }
-                    cpu::x3_matmul_kslice(wv, xp_ptrs, grp.nt, sub0, sub1, ap_ptrs, /*accumulate=*/sub0 > kt0);
-                }
-                for (int k = 0; k < grp.nt; ++k) xsum_gu_ref(loc_off + k, is_up, s) = ssum[k];
-            });
+                    for (int k = 0; k < grp.nt; ++k) xsum_gu_ref(loc_off + k, slot_p, s) = ssum[k];
+                });
+                const auto t_s2 = do_prof ? SClock::now() : SClock::time_point{};
+                if (do_prof) stage_prof_->s1_up_ms += sms(t_s1, t_s2);
 
-            // Stage 2: reduce gate & up K-slices per 128-row band, apply SwiGLU (+ clamp), and pack down input block.
-            dispatch_stage(b_ne * f_blks, [&](int item) {
-                const int g = g_begin + item / f_blks;
-                const int b = item % f_blks;
-                const auto & grp = groups[size_t(g)];
-                const int loc_off = grp.off - base_off;
-                const float * g_slices[kMaxKslice];
-                const float * u_slices[kMaxKslice];
-                alignas(32) float gv128[128], uv128[128], act128[128];
-                for (int k = 0; k < grp.nt; ++k) {
-                    const int idx = loc_off + k;
-                    float xsg = 0.0f, xsu = 0.0f;
-                    for (int s = 0; s < n_s_gu; ++s) {
-                        g_slices[s] = acc_gu_ptr(idx, 0, s);
-                        u_slices[s] = acc_gu_ptr(idx, 1, s);
-                        xsg += xsum_gu_ref(idx, 0, s);
-                        xsu += xsum_gu_ref(idx, 1, s);
+                // Stage 2: reduce K-slices per 128-row band, apply SwiGLU or ClampedReluSqr, and pack down input block.
+                dispatch_stage(b_ne * f_blks, [&](int item) {
+                    const int pi = p_begin + item / f_blks;
+                    const int b = item % f_blks;
+                    const auto & grp = groups[size_t(par_idx[size_t(pi)])];
+                    const int loc_off = loc_offs[size_t(pi)];
+                    const float * slices[kMaxKslice];
+                    alignas(32) float gv128[128], uv128[128], act128[128];
+                    auto finalize_gu = [&](int idx, int slot_p, const cpu::X3BodyView & wv, float * dst128) {
+                        float xs = 0.0f;
+                        for (int s = 0; s < n_s_gu; ++s) {
+                            slices[s] = acc_gu_ptr(idx, slot_p, s);
+                            xs += xsum_gu_ref(idx, slot_p, s);
+                        }
+                        cpu::x3_finalize_band(wv, b, slices, n_s_gu, xs, dst128);
+                    };
+                    for (int k = 0; k < grp.nt; ++k) {
+                        const int idx = loc_off + k;
+                        if (has_gate_k) {
+                            finalize_gu(idx, 0, grp.x3_g, gv128);
+                            finalize_gu(idx, 1, grp.x3_u, uv128);
+                            swiglu_range(gv128, uv128, act128, 128, limit);
+                        } else {
+                            finalize_gu(idx, 0, grp.x3_u, uv128);
+                            clamped_relu_sqr_range(uv128, act128, 128, rclamp);
+                        }
+                        float * dst_pack = x3_down_pack_.data() + size_t(idx) * size_t(F_) + size_t(b) * 128u;
+                        x3_xsum_dn_[size_t(idx) * size_t(f_blks) + size_t(b)] =
+                            cpu::x3_pack_block128(act128, grp.x3_d.suh + size_t(b) * 128u, dst_pack);
                     }
-                    cpu::x3_finalize_band(grp.x3_g, b, g_slices, n_s_gu, xsg, gv128);
-                    cpu::x3_finalize_band(grp.x3_u, b, u_slices, n_s_gu, xsu, uv128);
-                    swiglu_range(gv128, uv128, act128, 128, limit);
-                    float * dst_pack = x3_down_pack_.data() + size_t(idx) * size_t(F_) + size_t(b) * 128u;
-                    x3_xsum_dn_[size_t(idx) * size_t(f_blks) + size_t(b)] =
-                        cpu::x3_pack_block128(act128, grp.x3_d.suh + size_t(b) * 128u, dst_pack);
-                }
-            });
+                });
+                if (do_prof) stage_prof_->s2_act_ms += sms(t_s2, SClock::now());
+            }
 
+            const auto t_s3 = do_prof ? SClock::now() : SClock::time_point{};
             // Stage 3: contiguous K-slice streaming for down projection.
             dispatch_stage(b_ne * n_s_dn, [&](int item) {
-                const int g = g_begin + item / n_s_dn;
+                const int pi = p_begin + item / n_s_dn;
                 const int s = item % n_s_dn;
-                const auto & grp = groups[size_t(g)];
-                const int loc_off = grp.off - base_off;
+                const auto & grp = groups[size_t(par_idx[size_t(pi)])];
+                const int loc_off = loc_offs[size_t(pi)];
                 const int kt0 = s * kt_dn_step;
                 const int kt1 = kt0 + kt_dn_step;
                 const float * xp_ptrs[kMaxTokens];
@@ -1133,10 +1499,10 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
 
             // Stage 4: reduce down K-slices per 128-row band and write BF16 rows directly to out_bf16.
             dispatch_stage(b_ne * h_blks, [&](int item) {
-                const int g = g_begin + item / h_blks;
+                const int pi = p_begin + item / h_blks;
                 const int b = item % h_blks;
-                const auto & grp = groups[size_t(g)];
-                const int loc_off = grp.off - base_off;
+                const auto & grp = groups[size_t(par_idx[size_t(pi)])];
+                const int loc_off = loc_offs[size_t(pi)];
                 const float * d_slices[kMaxKslice];
                 alignas(32) float y128[128];
                 for (int k = 0; k < grp.nt; ++k) {
@@ -1149,13 +1515,32 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                     f2bf_row(y128, dst, 128);
                 }
             });
-            g_begin = g_end;
+            if (do_prof) stage_prof_->s3_dn_ms += sms(t_s3, SClock::now());
+            p_begin = p_end;
         }
         return;
     }
 
-    if (gu_.size() < size_t(total_flat) * 2u * size_t(F_)) gu_.resize(size_t(total_flat) * 2u * size_t(F_));
-    if (act_.size() < size_t(total_flat) * size_t(F_)) act_.resize(size_t(total_flat) * size_t(F_));
+    const bool has_gate = (rg.kind != ProjKind::None);
+    const float limit = desc.swiglu_limit;
+    const float rclamp = desc.relu_clamp;
+    const bool relu_sqr = (desc.activation == HostTierMoeAct::ClampedReluSqr);
+    // resolve_layer() already validates down_col_major (sparse MXFP4 + ClampedReluSqr) and gate-free ClampedReluSqr.
+    const bool use_sparse_down = desc.down_col_major;
+    const bool fuse_relu_s1 = relu_sqr && (ru.kind == ProjKind::KQuant || ru.kind == ProjKind::IqBank);
+    const bool d_mxfp4 = (rd.kind == ProjKind::KQuant && rd.type == cpu::kMxfp4Split && (F_ & 63) == 0);
+    // Fuse Stage 2 ClampedReluSqr + Q8 activation quantization directly into Stage 1 while activations stay hot in L1D,
+    // avoiding gu_/act_ DRAM traffic and eliminating the Stage 2 barrier completely.
+    const bool fuse_q8_s1 = fuse_relu_s1 && !use_sparse_down && rd.uses_q8 && !rd.needs_qk &&
+                            rd.act_block > 0 && (F_ % rd.act_block) == 0;
+
+    if (!fuse_relu_s1 && gu_.size() < size_t(total_flat) * 2u * size_t(F_)) gu_.resize(size_t(total_flat) * 2u * size_t(F_));
+    if (!fuse_q8_s1 && act_.size() < size_t(total_flat) * size_t(F_)) act_.resize(size_t(total_flat) * size_t(F_));
+    if (fuse_q8_s1) {
+        if (int(kq_a_.size()) < total_flat) kq_a_.resize(size_t(total_flat));
+        for (int idx = 0; idx < total_flat; ++idx)
+            cpu::quantize_x_prepare(kq_a_[size_t(idx)], F_, rd.act_block, d_mxfp4);
+    }
 
     // Stage 0: pack / quantize inputs (Q8_K Xq for KQuant + Q8-capable IqBank; X3 pack for X3).
     if (rg.kind == ProjKind::X3) {
@@ -1168,6 +1553,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         if (int(x3_pd_.size()) < ne) x3_pd_.resize(size_t(ne));
     }
     const bool share_gu = rg.uses_q8 && ru.uses_q8 && (ru.act_block == rg.act_block);
+    const bool g_mxfp4 = rg.kind == ProjKind::KQuant && rg.type == cpu::kMxfp4Split;
+    const bool u_mxfp4 = ru.kind == ProjKind::KQuant && ru.type == cpu::kMxfp4Split;
     const int up_x_base = (ru.uses_q8 && !share_gu) ? n_tokens : 0;
     if (rg.uses_q8 || ru.uses_q8) {
         if (int(kq_x_.size()) < n_tokens * 2) kq_x_.resize(size_t(n_tokens) * 2u);
@@ -1175,9 +1562,11 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             if (!tok_used[size_t(t)]) continue;
             if (rg.uses_q8)
                 cpu::quantize_x(x_f32 + size_t(t) * size_t(H_), H_, kq_x_[size_t(t)], rg.act_block,
-                                share_gu ? (rg.needs_qk || ru.needs_qk) : rg.needs_qk);
+                                share_gu ? (rg.needs_qk || ru.needs_qk) : rg.needs_qk,
+                                share_gu ? (g_mxfp4 || u_mxfp4) : g_mxfp4);
             if (ru.uses_q8 && !share_gu)
-                cpu::quantize_x(x_f32 + size_t(t) * size_t(H_), H_, kq_x_[size_t(n_tokens + t)], ru.act_block, ru.needs_qk);
+                cpu::quantize_x(x_f32 + size_t(t) * size_t(H_), H_, kq_x_[size_t(n_tokens + t)], ru.act_block,
+                                ru.needs_qk, u_mxfp4);
         }
     }
     if (rg.kind == ProjKind::X3 || ru.kind == ProjKind::X3) {
@@ -1190,10 +1579,11 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         });
     }
 
-    const bool has_gate = (rg.kind != ProjKind::None);
-    // Stage 1: gate (optional) + up projections across all distinct experts.
-    const int g_blks = !has_gate ? 0 : (rg.kind == ProjKind::X3 ? (F_ / 128) : ((F_ + kKqRows1 - 1) / kKqRows1));
-    const int u_blks = ru.kind == ProjKind::X3 ? (F_ / 128) : ((F_ + kKqRows1 - 1) / kKqRows1);
+    const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
+    // Stage 1: gate (optional) + up projections across all distinct experts (fusing ClampedReluSqr + Q8 in L1D when eligible).
+    const int s1_rows = fuse_q8_s1 ? std::max(kKqRows1, rd.act_block) : kKqRows1;
+    const int g_blks = !has_gate ? 0 : (rg.kind == ProjKind::X3 ? (F_ / 128) : ((F_ + s1_rows - 1) / s1_rows));
+    const int u_blks = ru.kind == ProjKind::X3 ? (F_ / 128) : ((F_ + s1_rows - 1) / s1_rows);
     const int gu_per = g_blks + u_blks;
     dispatch_stage(ne * gu_per, [&](int item) {
         const int g = item / gu_per;
@@ -1209,63 +1599,187 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                 yp[k] = gu_.data() + size_t(grp.off + k) * 2u * size_t(F_) + size_t(half_off + blk * 128);
             cpu::x3_matmul_block(is_up ? grp.x3_u : grp.x3_g, is_up ? x3_pu_[size_t(g)] : x3_pg_[size_t(g)], blk, yp);
         } else {
-            const int r0 = blk * kKqRows1;
-            const int r1 = std::min(F_, r0 + kKqRows1);
+            const int r0 = blk * s1_rows;
+            const int r1 = std::min(F_, r0 + s1_rows);
             const auto * W = reinterpret_cast<const uint8_t *>(grp.block + (is_up ? off_u_w : off_g_w));
             const size_t aux_b = is_up ? desc.piece[3] : desc.piece[1];
             const auto * A = aux_b ? reinterpret_cast<const uint8_t *>(grp.block + (is_up ? off_u_a : off_g_a)) : nullptr;
             const int x_base = is_up ? up_x_base : 0;
             auto get_xq = [&](int k) { return &kq_x_[size_t(x_base + grp.tok[k])]; };
-            auto get_y = [&](int k) { return gu_.data() + size_t(grp.off + k) * 2u * size_t(F_) + size_t(half_off + r0); };
-            if (rp.kind == ProjKind::IqBank) {
-                run_iq_bank_rows(rp, W, A, H_, r0, r1, grp.nt, get_xq,
-                                 [&](int k) { return x_f32 + size_t(grp.tok[k]) * size_t(H_); }, get_y);
+            auto get_xf = [&](int k) { return x_f32 + size_t(grp.tok[k]) * size_t(H_); };
+            const int rc = r1 - r0;
+            float * dst_base = nullptr;
+            size_t dst_stride = 0;
+            if (fuse_q8_s1) {
+                thread_local std::vector<float> tl_act;
+                const size_t need = size_t(grp.nt) * size_t(rc);
+                if (tl_act.size() < need) tl_act.resize(need);
+                dst_base = tl_act.data();
+                dst_stride = size_t(rc);
+            } else if (fuse_relu_s1) {
+                dst_base = act_.data() + size_t(grp.off) * size_t(F_) + size_t(r0);
+                dst_stride = size_t(F_);
             } else {
-                run_kq_rows(rp.type, W, A, H_, r0, r1, grp.nt, get_xq, get_y);
+                dst_base = gu_.data() + size_t(grp.off) * 2u * size_t(F_) + size_t(half_off + r0);
+                dst_stride = 2u * size_t(F_);
+            }
+            auto get_dst = [&](int k) { return dst_base + size_t(k) * dst_stride; };
+            if (rp.kind == ProjKind::IqBank) run_iq_bank_rows(rp, W, A, H_, r0, r1, grp.nt, get_xq, get_xf, get_dst);
+            else run_kq_rows(rp.type, W, A, H_, r0, r1, grp.nt, get_xq, get_dst);
+            if (fuse_relu_s1) {
+                for (int k = 0; k < grp.nt; ++k) {
+                    float * dst = get_dst(k);
+                    clamped_relu_sqr_range(dst, dst, rc, rclamp);
+                    if (fuse_q8_s1) cpu::quantize_x_range(dst, r0, rc, kq_a_[size_t(grp.off + k)]);
+                }
             }
         }
     });
+    const auto t_s2 = do_prof ? SClock::now() : SClock::time_point{};
+    if (do_prof) stage_prof_->s1_up_ms += sms(t_s1, t_s2);
 
     // Stage 2: SwiGLU (+ optional DS41 clamp) or ClampedReluSqr (NemoChonk) and down-projection input pack/quantize.
-    const float limit = desc.swiglu_limit;
-    const float rclamp = desc.relu_clamp;
-    const bool relu_sqr = (desc.activation == HostTierMoeAct::ClampedReluSqr);
-    if (rd.uses_q8 && int(kq_a_.size()) < total_flat) kq_a_.resize(size_t(total_flat));
-    if (rd.kind != ProjKind::X3 && !rd.needs_qk && total_flat <= threads_ && F_ >= 512 && (F_ % 256) == 0) {
-        const int s2_blks = F_ / 256;
-        if (rd.uses_q8) {
-            for (int idx = 0; idx < total_flat; ++idx) cpu::quantize_x_prepare(kq_a_[size_t(idx)], F_, rd.act_block);
-        }
-        dispatch_stage(total_flat * s2_blks, [&](int item) {
-            const int idx = item / s2_blks;
-            const int j0 = (item % s2_blks) * 256;
-            const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
-            float * dst = act_.data() + size_t(idx) * size_t(F_) + size_t(j0);
-            if (relu_sqr) clamped_relu_sqr_range(gu + F_ + j0, dst, 256, rclamp);
-            else swiglu_range(gu + j0, gu + F_ + j0, dst, 256, limit);
-            if (rd.uses_q8) cpu::quantize_x_range(dst, j0, 256, kq_a_[size_t(idx)]);
-        });
-    } else {
-        dispatch_stage(ne, [&](int g) {
-            const auto & grp = groups[size_t(g)];
-            const float * ap[kMaxTokens];
-            for (int k = 0; k < grp.nt; ++k) {
-                const int idx = grp.off + k;
-                const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
-                float * dst = act_.data() + size_t(idx) * size_t(F_);
-                if (relu_sqr) clamped_relu_sqr_range(gu + F_, dst, F_, rclamp);
-                else swiglu_range(gu, gu + F_, dst, F_, limit);
-                if (rd.uses_q8) cpu::quantize_x(dst, F_, kq_a_[size_t(idx)], rd.act_block, rd.needs_qk);
-                ap[k] = dst;
+    if (use_sparse_down) {
+        std::vector<int> sparse_off(size_t(ne), 0);
+        struct SpBuildJob { int g, k0, m; };
+        std::vector<SpBuildJob> sp_jobs;
+        sp_jobs.reserve(size_t(total_flat));
+        for (int g = 0; g < ne; ++g) {
+            sparse_off[size_t(g)] = int(sp_jobs.size());
+            const int nt = groups[size_t(g)].nt;
+            for (int k0 = 0; k0 < nt; k0 += cpu::SparseMxfp4Act::kMaxN) {
+                sp_jobs.push_back({g, k0, std::min(cpu::SparseMxfp4Act::kMaxN, nt - k0)});
             }
-            if (rd.kind == ProjKind::X3) cpu::x3_pack_inputs(ap, grp.nt, grp.x3_d.suh, F_, x3_pd_[size_t(g)]);
+        }
+        const int total_sparse = int(sp_jobs.size());
+        if (int(sparse_dn_.size()) < total_sparse) sparse_dn_.resize(size_t(total_sparse));
+        if (!fuse_relu_s1) {
+            if (total_flat <= threads_ && F_ >= 512 && (F_ % 256) == 0) {
+                const int s2_blks = F_ / 256;
+                dispatch_stage(total_flat * s2_blks, [&](int item) {
+                    const int idx = item / s2_blks;
+                    const int j0 = (item % s2_blks) * 256;
+                    const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
+                    float * dst = act_.data() + size_t(idx) * size_t(F_) + size_t(j0);
+                    clamped_relu_sqr_range(gu + F_ + j0, dst, 256, rclamp);
+                });
+            } else {
+                dispatch_stage(ne, [&](int g) {
+                    const auto & grp = groups[size_t(g)];
+                    for (int k = 0; k < grp.nt; ++k) {
+                        const int idx = grp.off + k;
+                        const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
+                        float * dst = act_.data() + size_t(idx) * size_t(F_);
+                        clamped_relu_sqr_range(gu + F_, dst, F_, rclamp);
+                    }
+                });
+            }
+        }
+        dispatch_stage(total_sparse, [&](int si) {
+            const auto & jb = sp_jobs[size_t(si)];
+            const auto & grp = groups[size_t(jb.g)];
+            const float * ap[cpu::SparseMxfp4Act::kMaxN];
+            for (int j = 0; j < jb.m; ++j) ap[j] = act_.data() + size_t(grp.off + jb.k0 + j) * size_t(F_);
+            cpu::build_sparse_mxfp4_act(jb.m, F_, ap, sparse_dn_[size_t(si)]);
         });
+
+        if (do_prof) {
+            const auto t_s3 = SClock::now();
+            stage_prof_->s2_act_ms += sms(t_s2, t_s3);
+            for (int si = 0; si < total_sparse; ++si) {
+                stage_prof_->sp_act_cols += uint64_t(sparse_dn_[size_t(si)].n_tot);
+                stage_prof_->sp_tot_cols += uint64_t(F_);
+            }
+        }
+        const auto t_s3_0 = do_prof ? SClock::now() : SClock::time_point{};
+        // Stage 3 (sparse column-major MXFP4 down): skip zero ClampedReluSqr columns completely.
+        // Keep sp_row_blk = 256 whenever ne >= 3 so mxfp4_col_sparse_avx2_n1 hits its 128B adjacent-line NTA fast path.
+        const int eff_th = (active_threads_cap_ > 0) ? std::min(threads_, active_threads_cap_) : threads_;
+        int sp_row_blk = 256;
+        if (eff_th > 1 && (ne <= 2 || (ne * ((H_ + 255) / 256)) < eff_th * 2)) {
+            sp_row_blk = 128;
+        }
+        const int sp_blks = (H_ + sp_row_blk - 1) / sp_row_blk;
+        dispatch_stage(ne * sp_blks, [&](int item) {
+            const int g = item / sp_blks;
+            const int blk = item % sp_blks;
+            const auto & grp = groups[size_t(g)];
+            const int r0 = blk * sp_row_blk;
+            const int rc = std::min(sp_row_blk, H_ - r0);
+            const auto * W = reinterpret_cast<const uint8_t *>(grp.block + off_d_w);
+            const auto * A = reinterpret_cast<const uint8_t *>(grp.block + off_d_a);
+            alignas(32) float ytmp[cpu::SparseMxfp4Act::kMaxN][256];
+            for (int k0 = 0, ci = 0; k0 < grp.nt; k0 += cpu::SparseMxfp4Act::kMaxN, ++ci) {
+                const int m = std::min(cpu::SparseMxfp4Act::kMaxN, grp.nt - k0);
+                float * yp[cpu::SparseMxfp4Act::kMaxN];
+                for (int j = 0; j < m; ++j) yp[j] = ytmp[j];
+                cpu::mxfp4_col_sparse_matmul(W, A, H_, F_, sparse_dn_[size_t(sparse_off[size_t(g)] + ci)],
+                                             r0, r0 + rc, yp);
+                for (int j = 0; j < m; ++j) {
+                    uint16_t * dst = out_bf16 + size_t(grp.out_row[k0 + j]) * size_t(H_) + size_t(r0);
+                    f2bf_row(ytmp[j], dst, rc);
+                }
+            }
+        });
+        if (do_prof) stage_prof_->s3_dn_ms += sms(t_s3_0, SClock::now());
+        return;
     }
 
+    if (!fuse_q8_s1 && (!fuse_relu_s1 || rd.uses_q8 || rd.kind == ProjKind::X3)) {
+        if (rd.uses_q8 && int(kq_a_.size()) < total_flat) kq_a_.resize(size_t(total_flat));
+        if (rd.kind != ProjKind::X3 && !rd.needs_qk && total_flat <= threads_ && F_ >= 512 && (F_ % 256) == 0) {
+            const int s2_blks = F_ / 256;
+            if (rd.uses_q8) {
+                for (int idx = 0; idx < total_flat; ++idx)
+                    cpu::quantize_x_prepare(kq_a_[size_t(idx)], F_, rd.act_block, d_mxfp4);
+            }
+            dispatch_stage(total_flat * s2_blks, [&](int item) {
+                const int idx = item / s2_blks;
+                const int j0 = (item % s2_blks) * 256;
+                float * dst = act_.data() + size_t(idx) * size_t(F_) + size_t(j0);
+                if (!fuse_relu_s1) {
+                    const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
+                    if (relu_sqr) clamped_relu_sqr_range(gu + F_ + j0, dst, 256, rclamp);
+                    else swiglu_range(gu + j0, gu + F_ + j0, dst, 256, limit);
+                }
+                if (rd.uses_q8) cpu::quantize_x_range(dst, j0, 256, kq_a_[size_t(idx)]);
+            });
+        } else {
+            dispatch_stage(ne, [&](int g) {
+                const auto & grp = groups[size_t(g)];
+                const float * ap[kMaxTokens];
+                for (int k = 0; k < grp.nt; ++k) {
+                    const int idx = grp.off + k;
+                    float * dst = act_.data() + size_t(idx) * size_t(F_);
+                    if (!fuse_relu_s1) {
+                        const float * gu = gu_.data() + size_t(idx) * 2u * size_t(F_);
+                        if (relu_sqr) clamped_relu_sqr_range(gu + F_, dst, F_, rclamp);
+                        else swiglu_range(gu, gu + F_, dst, F_, limit);
+                    }
+                    if (rd.uses_q8) cpu::quantize_x(dst, F_, kq_a_[size_t(idx)], rd.act_block, rd.needs_qk, d_mxfp4);
+                    ap[k] = dst;
+                }
+                if (rd.kind == ProjKind::X3) cpu::x3_pack_inputs(ap, grp.nt, grp.x3_d.suh, F_, x3_pd_[size_t(g)]);
+            });
+        }
+    }
+    const auto t_ns3_0 = do_prof ? SClock::now() : SClock::time_point{};
+    if (do_prof) stage_prof_->s2_act_ms += sms(t_s2, t_ns3_0);
+
     // Stage 3: down projection -> BF16 rows written directly to `out_bf16[out_row * H]`.
-    const int dn_row_blk = (ne == 1 && rd.kind == ProjKind::IqBank && threads_ >= 16)
-        ? std::clamp(((H_ + threads_ - 1) / threads_ + 3) & ~3, 32, kKqRows3)
-        : kKqRows3;
+    const int eff_th = (active_threads_cap_ > 0) ? std::min(threads_, active_threads_cap_) : threads_;
+    int dn_row_blk = kKqRows3;
+    if (rd.kind != ProjKind::X3 && eff_th > 1) {
+        const int base_blks = (H_ + kKqRows3 - 1) / kKqRows3;
+        if (ne == 1 && rd.kind == ProjKind::IqBank && eff_th >= 16) {
+            dn_row_blk = std::clamp(((H_ + eff_th - 1) / eff_th + 3) & ~3, 32, kKqRows3);
+        } else if (ne * base_blks < eff_th * 2) {
+            const int target = (H_ * ne + eff_th * 2 - 1) / (eff_th * 2);
+            dn_row_blk = std::clamp((target + 15) & ~15, 32, kKqRows3);
+        } else if ((ne * base_blks) % eff_th != 0 && (H_ % 64) == 0 && (ne * (H_ / 64)) % eff_th == 0) {
+            dn_row_blk = 64;
+        }
+    }
     const int dn_blks = rd.kind == ProjKind::X3 ? (H_ / 128) : ((H_ + dn_row_blk - 1) / dn_row_blk);
     dispatch_stage(ne * dn_blks, [&](int item) {
         const int g = item / dn_blks;
@@ -1286,7 +1800,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             auto get_y = [&](int k) { return ytmp[k]; };
             if (rd.kind == ProjKind::IqBank) {
                 run_iq_bank_rows(rd, W, A, F_, r0, r0 + rc, grp.nt, get_xq,
-                                 [&](int k) { return act_.data() + size_t(grp.off + k) * size_t(F_); }, get_y);
+                                 [&](int k) { return rd.uses_q8 ? nullptr : (act_.data() + size_t(grp.off + k) * size_t(F_)); },
+                                 get_y);
             } else {
                 run_kq_rows(rd.type, W, A, F_, r0, r0 + rc, grp.nt, get_xq, get_y);
             }
@@ -1296,6 +1811,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             f2bf_row(ytmp[k], dst, rc);
         }
     });
+    if (do_prof) stage_prof_->s3_dn_ms += sms(t_ns3_0, SClock::now());
 }
 
 }  // namespace tqllm

@@ -27,7 +27,7 @@ inline void expert_matvec_u4h(int fmt, const Mat & m, const __half * x, __nv_bfl
 }
 constexpr uint32_t ID_Q8E = 1020;
 
-struct I8Common : WeightFormat {
+struct I8Common : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int max_batch_cols() const override { return 32; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,

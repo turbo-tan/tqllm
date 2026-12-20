@@ -123,6 +123,8 @@ struct Engine {
     virtual bool spec_cut(int) const { return false; }
     // slot's ids so far (streaming), by reference: valid until the slot's next step / begin
     virtual const std::vector<uint32_t> & spec_tokens(int) const { static const std::vector<uint32_t> none; return none; }
+    // live speculative decoding counters (drafted, accepted) for slot s during active decode
+    virtual void spec_live_stats(int, uint64_t & drafted, uint64_t & accepted) const { drafted = 0; accepted = 0; }
     // prompt tokens slot s would reuse from its previous request (0: none); the scheduler routes a request to the free
     // slot with the longest reuse
     virtual uint32_t prefix_reuse(int, const std::vector<uint32_t> &) const { return 0; }

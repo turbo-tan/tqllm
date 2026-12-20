@@ -64,6 +64,8 @@ struct XwList {
 // memory from the routing ids, so decode never waits for the host). n = 1 per part; the k split depends on the shape only.
 constexpr int XW_MOE_MAX_PARTS = XW_MAX_N * 4;   // tokens x top-k (MiniMax: top-4)
 constexpr int XW_PMOE_COLS = 8 * XwGeom::COLS;  // prompt expert lists: output columns per item (8 warps x 64)
+constexpr int XW_PMOE_WIDE_N = 64;              // wide K-tiled prompt expert pass (8 MMA batch halves)
+constexpr int XW_PMOE_WIDE_COLS = 128;          // wide prompt expert output columns per item (8 warps x 16)
 struct XwMoeList {
     XwPart p[XW_MOE_MAX_PARTS];
     int count;

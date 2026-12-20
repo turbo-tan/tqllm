@@ -12,7 +12,7 @@ namespace {
 // 305): TQ4's rotated basis, per 128 weights an FP16 scale + 32 groups of 4 weights, each a 12-bit index into the official
 // int8 codebook (tqv12_codebook.inc) + 4 sign bits; 66 bytes as TQ4. Split at load into codes [rows][cols / 2] (the file's
 // 16-byte units unchanged) and scales [rows][cols / 128], the TQ4 layout, so row ranges and the scale handling match TQ4.
-struct Tqv12 final : WeightFormat {
+struct Tqv12 final : ContiguousRowsWeightFormat {
     const char * name() const override { return "TQV12"; }
     Basis basis() const override { return Basis::Tq4Rot128; }
     int max_matvec_cols() const override { return 16; }  // single-request tree verify up to 16 nodes (as TQ4)
@@ -47,11 +47,6 @@ struct Tqv12 final : WeightFormat {
     size_t aux_row_bytes(int cols) const override { return size_t(cols) / 128 * 2; }
     void dequant_h(const Mat & m, __half * out, cudaStream_t st) const override {
         tqllm_cuda::tqv12_dequant_h(w(m), s(m), out, m.rows, m.cols, st);
-    }
-    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t st) const override {
-        tqllm_cuda::tqv12_dequant_h(w(m) + size_t(row0) * row_bytes(m.cols), s(m) + size_t(row0) * (m.cols / 128), out, nrows,
-                                    m.cols, st);
-        return true;
     }
     // native prefill GEMM (as TQ4): chunks below the cuBLAS crossover and the FP16 path without an FP16 weight copy
     bool has_gemm() const override { return tqllm::has_mma_m16n8(); }

@@ -148,7 +148,20 @@ int main(int argc, char ** argv) try {
         if (imf.mem != nullptr || !imf.spans.empty())
             throw std::runtime_error("partial-failure expand_images leaked images.mem");
 
-        // 4) max_cache_bytes == 0 disables both lookups (even with existing entries) and insertions
+        // 4) Optional end_id (e.g. llama.cpp pixtral mmproj [IMG_END]) is appended right after each image span
+        vision.end_id = 13;
+        tqserve::ChatRequest req_end;
+        req_end.images = {png_a, png_c};
+        std::vector<uint32_t> pe = {1, 2, 3, 2, 4};
+        tqserve::PreparedImages ime;
+        const std::string ee = tqserve::expand_images(req_end, pe, ime, nullptr);
+        if (!ee.empty()) throw std::runtime_error("expand_images with end_id failed: " + ee);
+        const std::vector<uint32_t> want_pe = {1, 2, 13, 3, 2, 13, 4};
+        if (pe != want_pe || ime.spans.size() != 2 || ime.spans[0].at != 1 || ime.spans[1].at != 4)
+            throw std::runtime_error("expand_images with end_id produced wrong prompt or span positions");
+        vision.end_id = ~0u;
+
+        // 5) max_cache_bytes == 0 disables both lookups (even with existing entries) and insertions
         vision.max_cache_bytes = 0;
         const int calls_before_off = enc_raw->encode_calls;
         std::vector<uint32_t> po0 = {1, 2, 3}, po1 = {1, 2, 3}, po2 = {1, 2, 3};
@@ -165,7 +178,7 @@ int main(int argc, char ** argv) try {
         if (enc_raw->encode_calls != calls_before_off + 3 || !vision.cache.empty() || vision.cache_bytes != 0)
             throw std::runtime_error("max_cache_bytes=0 must disable caching");
 
-        std::puts("PASS: vision host-RAM LRU cache (hit, whitespace, dup, LRU eviction, partial-fail cleanup, off)");
+        std::puts("PASS: vision host-RAM LRU cache + end_id (hit, whitespace, dup, LRU eviction, partial-fail cleanup, off)");
         return 0;
     }
     const bool attach = mode == "attach" || mode == "attach-stream";

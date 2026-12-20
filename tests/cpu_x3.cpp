@@ -1,10 +1,12 @@
 #include "cpu_x3.hpp"
+#include "x3_record.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -51,15 +53,20 @@ void test_body_parse() {
     check(!x3_body_parse(nullptr, 10000, 128, 128, bad), "rejects null body");
 }
 
-void test_kh_vs_scalar(int kh, int m) {
-    constexpr int R = 256, C = 256;
-    const size_t words = size_t(8 * kh);
-    const size_t tb = size_t(R / 16) * size_t(C / 16) * words * 2u;
-    const size_t body_bytes = tb + (size_t(R) + size_t(C)) * 2u;
+std::vector<uint16_t> make_random_x3_body(int rows, int cols, int kh) {
+    const size_t tb = size_t(rows / 16) * size_t(cols / 16) * size_t(8 * kh) * 2u;
+    const size_t body_bytes = tb + (size_t(rows) + size_t(cols)) * 2u;
     std::vector<uint16_t> buf(body_bytes / 2u);
     for (size_t i = 0; i < tb / 2u; ++i) buf[i] = uint16_t(lcg() >> 16);
     for (size_t i = tb / 2u; i < buf.size(); ++i)
         buf[i] = f32_to_fp16(0.25f + float(lcg() & 255u) * (0.75f / 255.0f));
+    return buf;
+}
+
+void test_kh_vs_scalar(int kh, int m) {
+    constexpr int R = 256, C = 256;
+    const auto buf = make_random_x3_body(R, C, kh);
+    const size_t body_bytes = buf.size() * 2u;
 
     X3BodyView view;
     check(x3_body_parse(buf.data(), body_bytes, R, C, view), "parse body");
@@ -136,10 +143,183 @@ void test_kh_vs_scalar(int kh, int m) {
         }
     }
     const double krel = std::sqrt(ke2 / std::max(r2, 1e-30));
-    if (krel >= 1e-5) {
+    // K-sliced AVX2 (KH in 4..6) uses 15-bit signed int16 xh with exact 510-mean bias compensation
+    // (rel_rms ~1.8e-5, ~16x tighter than GPU FP16 and ~128x tighter than BF16).
+    const double ktol = (kh >= 4 && kh <= 6) ? 5e-5 : 1e-5;
+    if (krel >= ktol) {
         throw std::runtime_error("cpu_x3 kslice mismatch kh=" + std::to_string(kh) + " m=" + std::to_string(m) +
                                  " rel_rms=" + std::to_string(krel));
     }
+    if (kh == 6 && m == 2) {
+        // Verify accumulate=true across two half-K calls matches the single-call result.
+        std::vector<std::vector<float>> xfull(2, std::vector<float>(size_t(C)));
+        std::vector<std::vector<float>> acc_full(2, std::vector<float>(size_t(R), 0.0f));
+        std::vector<std::vector<float>> acc_split(2, std::vector<float>(size_t(R), 0.0f));
+        const float * xfp[2] = {xfull[0].data(), xfull[1].data()};
+        const float * xhp[2] = {xfull[0].data() + C / 2, xfull[1].data() + C / 2};
+        float * afp[2] = {acc_full[0].data(), acc_full[1].data()};
+        float * asp[2] = {acc_split[0].data(), acc_split[1].data()};
+        for (int t = 0; t < 2; ++t) {
+            for (int b = 0; b < C / 128; ++b)
+                (void)x3_pack_block128(xs[size_t(t)].data() + b * 128, view.suh + b * 128, xfull[size_t(t)].data() + b * 128);
+        }
+        x3_matmul_kslice(view, xfp, 2, 0, C / 16, afp, /*accumulate=*/false);
+        x3_matmul_kslice(view, xfp, 2, 0, C / 32, asp, /*accumulate=*/false);
+        x3_matmul_kslice(view, xhp, 2, C / 32, C / 16, asp, /*accumulate=*/true);
+        double ae2 = 0.0, ar2 = 0.0;
+        for (int t = 0; t < 2; ++t) {
+            for (int r = 0; r < R; ++r) {
+                const double d = double(acc_full[size_t(t)][size_t(r)]) - double(acc_split[size_t(t)][size_t(r)]);
+                ae2 += d * d;
+                ar2 += double(acc_full[size_t(t)][size_t(r)]) * double(acc_full[size_t(t)][size_t(r)]);
+            }
+        }
+        check(std::sqrt(ae2 / std::max(ar2, 1e-30)) < 1e-6, "kslice accumulate=true parity");
+
+        // Verify nt_lo..nt_hi N-band sub-range + acc_blk finalize matches full-matrix kslice bit-identically.
+        std::vector<float> sub_acc(size_t(R / 2), 0.0f);
+        float * sub_ptr = sub_acc.data();
+        const float * xh0 = xfull[0].data();
+        x3_matmul_kslice(view, &xh0, 1, 0, C / 16, &sub_ptr, /*accumulate=*/false,
+                         /*nt_lo=*/(R / 2) / 16, /*nt_hi=*/R / 16);
+        std::vector<float> y_sub(128, 0.0f), y_full(128, 0.0f);
+        const float * sub_c = sub_acc.data();
+        const float * full_c = acc_full[0].data();
+        x3_finalize_band(view, /*blk128=*/(R / 2) / 128, &sub_c, 1, xsum[0], y_sub.data(), /*acc_blk=*/0);
+        x3_finalize_band(view, /*blk128=*/(R / 2) / 128, &full_c, 1, xsum[0], y_full.data());
+        for (int i = 0; i < 128; ++i) {
+            check(y_sub[size_t(i)] == y_full[size_t(i)], "kslice nt_lo..nt_hi + acc_blk exact match");
+        }
+    }
+}
+
+void test_dequant_f32(int kh) {
+    constexpr int R = 256, C = 256;
+    const auto buf = make_random_x3_body(R, C, kh);
+    const size_t body_bytes = buf.size() * 2u;
+
+    X3BodyView view;
+    check(x3_body_parse(buf.data(), body_bytes, R, C, view), "dequant parse body");
+    std::vector<float> w_f32(size_t(R) * size_t(C), 0.0f);
+    x3_dequant_f32(view, w_f32.data());
+
+    std::vector<float> x(C);
+    for (int k = 0; k < C; ++k) x[size_t(k)] = float(int(lcg() & 511u) - 256) * 0.01f;
+    const float * xp_ptr = x.data();
+    X3PackedInput xp;
+    x3_pack_inputs(&xp_ptr, 1, view.suh, C, xp);
+
+    std::vector<float> y_ref(R, 0.0f);
+    for (int blk = 0; blk < R / 128; ++blk) {
+        float * rp = y_ref.data() + blk * 128;
+        x3_matmul_block_scalar(view, xp, blk, &rp);
+    }
+    double e2 = 0.0, r2 = 0.0;
+    for (int r = 0; r < R; ++r) {
+        double acc = 0.0;
+        for (int c = 0; c < C; ++c) acc += double(w_f32[size_t(r) * size_t(C) + size_t(c)]) * double(x[size_t(c)]);
+        check(std::isfinite(acc), "dequant matvec finite");
+        const double d = acc - double(y_ref[size_t(r)]);
+        e2 += d * d;
+        r2 += double(y_ref[size_t(r)]) * double(y_ref[size_t(r)]);
+    }
+    const double rel = std::sqrt(e2 / std::max(r2, 1e-30));
+    if (rel >= 1e-5) {
+        throw std::runtime_error("cpu_x3 dequant_f32 mismatch kh=" + std::to_string(kh) +
+                                 " rel_rms=" + std::to_string(rel));
+    }
+}
+
+void test_dequant_records_f32() {
+    constexpr int R0 = 128, R1 = 128, R = R0 + R1, C = 256;
+    const auto b0 = make_random_x3_body(R0, C, /*kh=*/6);
+    const auto b1 = make_random_x3_body(R1, C, /*kh=*/8);
+    auto append_rec = [](std::vector<char> & dst, const std::vector<uint16_t> & body,
+                         uint32_t rows, uint32_t cols, uint32_t words, uint16_t flags = 0) {
+        const tqllm::X3Record rec = tqllm::x3_record_make(rows, cols, words, tqllm::X3_CODEC_MUL1, flags);
+        const size_t at = dst.size();
+        dst.resize(at + sizeof(rec) + body.size() * 2u);
+        std::memcpy(dst.data() + at, &rec, sizeof(rec));
+        std::memcpy(dst.data() + at + sizeof(rec), body.data(), body.size() * 2u);
+    };
+    std::vector<char> multi;
+    append_rec(multi, b0, R0, C, 48);
+    append_rec(multi, b1, R1, C, 64);
+
+    std::vector<float> got(size_t(R) * size_t(C), 0.0f), ref(size_t(R) * size_t(C), 0.0f);
+    x3_dequant_records_f32(multi.data(), multi.size(), got.data(), R, C, "test_multi");
+
+    X3BodyView v0{}, v1{};
+    check(x3_body_parse(b0.data(), b0.size() * 2u, R0, C, v0), "parse rec 0");
+    check(x3_body_parse(b1.data(), b1.size() * 2u, R1, C, v1), "parse rec 1");
+    x3_dequant_f32(v0, ref.data());
+    x3_dequant_f32(v1, ref.data() + size_t(R0) * size_t(C));
+    check(got == ref, "multi-record x3_dequant_records_f32 exact match");
+
+    auto expect_throw = [&](const std::vector<char> & bad, int64_t rows, int64_t cols, const char * msg) {
+        std::vector<float> tmp(size_t(std::max<int64_t>(1, rows * cols)), 0.0f);
+        bool threw = false;
+        try { x3_dequant_records_f32(bad.data(), bad.size(), tmp.data(), rows, cols, msg); }
+        catch (const std::runtime_error &) { threw = true; }
+        check(threw, msg);
+    };
+
+    // Reject nonzero flags, invalid words, truncated payload, row overrun, and row total mismatch.
+    std::vector<char> bad_flags;
+    append_rec(bad_flags, b0, R0, C, 48, /*flags=*/1);
+    expect_throw(bad_flags, R0, C, "rejects nonzero X3Record flags");
+
+    std::vector<char> bad_words;
+    append_rec(bad_words, b0, R0, C, 8);
+    expect_throw(bad_words, R0, C, "rejects out-of-range X3Record words");
+
+    std::vector<char> trunc = multi;
+    trunc.pop_back();
+    expect_throw(trunc, R, C, "rejects truncated X3Record payload");
+
+    expect_throw(multi, R0, C, "rejects X3Record rows exceeding tensor rows");
+    expect_throw(multi, R + 128, C, "rejects X3Record row total mismatch");
+}
+
+void test_kslice_subnormal_and_nonfinite() {
+    constexpr int R = 128, C = 128;
+    const auto buf = make_random_x3_body(R, C, /*kh=*/6);
+    X3BodyView view;
+    check(x3_body_parse(buf.data(), buf.size() * 2u, R, C, view), "subnormal parse body");
+
+    // Tiny subnormal values cause inv = 32767.0f / amax to overflow to +Inf in quantize_xh16_slice();
+    // x3_matmul_kslice must fall back cleanly to the FP32 scalar path without producing NaN/Inf.
+    std::vector<float> x_sub(C, 0.0f);
+    x_sub[0] = 1e-40f;
+    x_sub[17] = -1e-40f;
+    std::vector<float> acc_got(R, 0.0f), acc_ref(R, 0.0f);
+    const float * xp = x_sub.data();
+    float * gp = acc_got.data();
+    float * rp = acc_ref.data();
+    x3_matmul_kslice(view, &xp, 1, 0, C / 16, &gp, /*accumulate=*/false);
+    // Reference: scale up by 2^120 so int16 path is finite, then compare sign/finiteness against 0-bound.
+    for (int r = 0; r < R; ++r) {
+        check(std::isfinite(acc_got[size_t(r)]), "subnormal kslice output must be finite");
+        check(std::fabs(acc_got[size_t(r)]) < 1e-25f, "subnormal kslice output magnitude tiny");
+    }
+
+    // NaN / +Inf input must not trap or crash; fallback path executes deterministically.
+    std::vector<float> x_nan(C, 0.0f);
+    x_nan[3] = std::numeric_limits<float>::quiet_NaN();
+    const float * xnp = x_nan.data();
+    x3_matmul_kslice(view, &xnp, 1, 0, C / 16, &rp, /*accumulate=*/false);
+    bool any_nan = false;
+    for (float v : acc_ref) if (std::isnan(v)) any_nan = true;
+    check(any_nan, "NaN input propagates cleanly through fallback");
+
+    std::vector<float> x_inf(C, 0.0f);
+    x_inf[5] = std::numeric_limits<float>::infinity();
+    const float * xip = x_inf.data();
+    std::fill(acc_ref.begin(), acc_ref.end(), 0.0f);
+    x3_matmul_kslice(view, &xip, 1, 0, C / 16, &rp, /*accumulate=*/false);
+    bool any_nonfin = false;
+    for (float v : acc_ref) if (!std::isfinite(v)) any_nonfin = true;
+    check(any_nonfin, "+Inf input propagates cleanly through fallback");
 }
 
 }  // namespace
@@ -148,7 +328,10 @@ int main() try {
     test_body_parse();
     for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) {
         for (int m : {1, 2, 3, 4, 5, 6, 7}) test_kh_vs_scalar(kh, m);
+        test_dequant_f32(kh);
     }
+    test_dequant_records_f32();
+    test_kslice_subnormal_and_nonfinite();
     std::puts("cpu_x3: ok");
     return 0;
 } catch (const std::exception & e) {

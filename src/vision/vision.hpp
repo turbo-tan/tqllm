@@ -25,7 +25,8 @@ public:
     virtual int align() const = 0;  // patch * merge: input pixels per output token along each axis
     // Placeholder special token emitted by the model's chat template (single token ID in the tokenizer).
     virtual const char * pad_token() const { return "<|image_pad|>"; }
-    // Optional wrapper tokens inserted around the expanded pad_token() run when not already present.
+    // Optional wrapper tokens inserted around the expanded pad_token() run when not already present
+    // (e.g. "<|image_start|>"/"<|image_end|>" for Muse, or trailing "[IMG_END]" for llama.cpp Pixtral mmproj).
     virtual const char * image_start_token() const { return nullptr; }
     virtual const char * image_end_token() const { return nullptr; }
     virtual int min_tokens() const { return 0; }

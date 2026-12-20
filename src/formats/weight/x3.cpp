@@ -58,6 +58,15 @@ struct Scratch {
     float* moe_p = nullptr; size_t moe_p_cap = 0;
     x3::XwMoeList* moe_l = nullptr; size_t moe_l_cap = 0;
     x3::XwMoeList* moe_pl = nullptr; size_t moe_pl_cap = 0;  // prompt path: the batched (expert, pass) lists and
+    static constexpr unsigned kMoePlRing = 16;
+    struct PromptSlot {
+        x3::XwMoeList* h = nullptr;
+        size_t cap = 0;
+        cudaEvent_t ev = nullptr;
+        bool pending = false;
+    };
+    PromptSlot moe_pl_ring[kMoePlRing] = {};
+    unsigned moe_pl_seq = 0;
     half*  pm_a = nullptr; size_t pm_a_cap = 0;                // their own A / partial sums (decode graphs hold moe_a / moe_p)
     float* pm_p = nullptr; size_t pm_p_cap = 0;
     int*   moe_ai = nullptr; size_t moe_ai_cap = 0;    // aindex[part][t] = the assignment of token t at that part
@@ -550,7 +559,7 @@ private:
     bool expert_gemm_impl(const Mat& m, const __half* x, __nv_bfloat16* y, int rows, const int* counts,
                           const int* host_counts, const int* groups, int capacity, int experts, int topk,
                           bool per_slot_input, cudaStream_t s) const {
-        if (experts <= 0 || rows <= 0) return false;
+        if (experts <= 0 || rows <= 0 || (!per_slot_input && topk <= 0)) return false;
         struct BankPart {
             const x3::X3Codec* codec;
             const uint16_t* trellis;
@@ -610,48 +619,141 @@ private:
         // registers, nothing is written back. reconstruct + cuBLAS remains for codecs without a window kernel.
         if (can_pmoe) {
             constexpr int N = x3::XW_MAX_N;
+            constexpr int WN = x3::XW_PMOE_WIDE_N;
             // 16 parts per list: at 64 the lists' partial sums (12-25 MB) evicted the weights from L2 between an
             // expert's passes (GB10 8.1K prefill 310 vs 256 tok/s)
             constexpr int MP = 16;
             const int kp = x3::xw_pmoe_kparts(m.cols);
             half* A = static_cast<half*>(grow(reinterpret_cast<void**>(&sc.pm_a), sc.pm_a_cap, size_t(MP) * N * m.cols * sizeof(half)));
             float* P = static_cast<float*>(grow(reinterpret_cast<void**>(&sc.pm_p), sc.pm_p_cap, size_t(MP) * kp * N * rows * sizeof(float)));
+
+            // Wide K-tiled pmoe (64 tokens/pass) for heavy prefill experts (> 2*N = 32 tokens remaining):
+            // reuses sc.moe_a/sc.moe_p (serialized by ScratchStream on the active stream and never live during
+            // prompt chunks) when they fit more 64-token parts (up to 8 on Flash), else pm_a/pm_p (>= 4 parts),
+            // adding zero extra VRAM while cutting trellis reads & decodes by 4x.
+            static_assert(x3::XW_PMOE_COLS % x3::XW_PMOE_WIDE_COLS == 0,
+                          "wide pmoe column group must divide narrow pmoe column group");
+            const bool can_wide = std::all_of(codecs_ptr, codecs_ptr + ncodecs,
+                                              [](const x3::X3Codec* c) { return c->pmoe_wide != nullptr; });
+            half* A_wide = A;
+            float* P_wide = P;
+            int mp_wide = 0;
+            if (can_wide) {
+                const size_t part_a_b = size_t(WN) * size_t(m.cols) * sizeof(half);
+                const size_t part_p_b = size_t(kp) * size_t(WN) * size_t(rows) * sizeof(float);
+                const int cap_pm = int(std::min(sc.pm_a_cap / part_a_b, sc.pm_p_cap / part_p_b));
+                const int cap_moe = (sc.moe_a && sc.moe_p)
+                                        ? int(std::min(sc.moe_a_cap / part_a_b, sc.moe_p_cap / part_p_b))
+                                        : 0;
+                if (cap_moe > cap_pm) {
+                    A_wide = sc.moe_a;
+                    P_wide = sc.moe_p;
+                }
+                mp_wide = std::min({8, std::max(cap_moe, cap_pm), x3::XW_MOE_MAX_PARTS});
+            }
+
             std::vector<x3::XwMoeList> lists;
             std::vector<int> list_codec;
-            std::vector<int> open(ncodecs, -1);  // the codec's list still taking parts
-            for (int e = 0; e < experts; ++e) {
-                if (!cnt_ptr[size_t(e)]) continue;
-                const BankPart p = part_of(e);
+            std::vector<int> open_narrow(ncodecs, -1);
+            std::vector<int> open_wide(ncodecs, -1);
+            auto push_part = [&](const BankPart& p, int e, int t0, int nv, bool wide) {
                 const int ci = p.codec_idx;
-                for (int t0 = 0; t0 < cnt_ptr[size_t(e)]; t0 += N) {
-                    if (open[size_t(ci)] < 0 || lists[size_t(open[size_t(ci)])].count == MP) {
-                        open[size_t(ci)] = int(lists.size());
-                        lists.emplace_back();
-                        x3::XwMoeList& L = lists.back();
-                        L.count = 0; L.cols = m.cols; L.n = N; L.items = 0;
-                        list_codec.push_back(ci);
-                    }
-                    x3::XwMoeList& L = lists[size_t(open[size_t(ci)])];
-                    const int u = L.count++;
-                    x3::XwPart& q = L.p[u];
-                    q.B = reinterpret_cast<const uint32_t*>(p.trellis); q.suh = p.suh; q.svh = p.svh;
-                    q.rows = rows; q.kparts = kp; q.item0 = L.items; q.out_off = 0; q.x = nullptr;
-                    q.A = A + size_t(u) * N * m.cols;
-                    q.P = P + size_t(u) * kp * N * rows;
-                    q.gsrc = groups + size_t(e) * capacity + t0;
-                    q.nv = std::min(N, cnt_ptr[size_t(e)] - t0);
-                    q.sdiv = per_slot_input ? 1 : topk;
-                    q.aidx = nullptr; q.xaidx = nullptr;
-                    L.items += (rows / x3::XW_PMOE_COLS) * kp;
+                auto& open = wide ? open_wide : open_narrow;
+                const int lim = wide ? mp_wide : MP;
+                const int pass_n = wide ? WN : N;
+                const int col_blk = wide ? x3::XW_PMOE_WIDE_COLS : x3::XW_PMOE_COLS;
+                half* a_base = wide ? A_wide : A;
+                float* p_base = wide ? P_wide : P;
+                if (open[size_t(ci)] < 0 || lists[size_t(open[size_t(ci)])].count == lim) {
+                    open[size_t(ci)] = int(lists.size());
+                    lists.emplace_back();
+                    x3::XwMoeList& L = lists.back();
+                    L.count = 0; L.cols = m.cols; L.n = pass_n; L.items = 0;
+                    list_codec.push_back(ci);
+                }
+                x3::XwMoeList& L = lists[size_t(open[size_t(ci)])];
+                const int u = L.count++;
+                x3::XwPart& q = L.p[u];
+                q.B = reinterpret_cast<const uint32_t*>(p.trellis); q.suh = p.suh; q.svh = p.svh;
+                q.rows = rows; q.kparts = kp; q.item0 = L.items; q.out_off = 0; q.x = nullptr;
+                q.A = a_base + size_t(u) * size_t(pass_n) * size_t(m.cols);
+                q.P = p_base + size_t(u) * size_t(kp) * size_t(pass_n) * size_t(rows);
+                q.gsrc = groups + size_t(e) * capacity + t0;
+                q.nv = nv;
+                q.sdiv = per_slot_input ? 1 : topk;
+                q.aidx = nullptr; q.xaidx = nullptr;
+                L.items += (rows / col_blk) * kp;
+            };
+            for (int e = 0; e < experts; ++e) {
+                const int c = cnt_ptr[size_t(e)];
+                if (!c) continue;
+                const BankPart p = part_of(e);
+                for (int t0 = 0; t0 < c;) {
+                    const bool wide = (mp_wide > 0 && (c - t0) > 2 * N);
+                    const int nv = std::min(wide ? WN : N, c - t0);
+                    push_part(p, e, t0, nv, wide);
+                    t0 += nv;
                 }
             }
             if (lists.empty()) return true;
-            auto* dl = static_cast<x3::XwMoeList*>(grow(reinterpret_cast<void**>(&sc.moe_pl), sc.moe_pl_cap, lists.size() * sizeof(x3::XwMoeList)));
-            if (cudaMemcpyAsync(dl, lists.data(), lists.size() * sizeof(x3::XwMoeList), cudaMemcpyHostToDevice, s) != cudaSuccess)
-                throw std::runtime_error("x3: prompt expert list upload failed");
+            const size_t list_bytes = lists.size() * sizeof(x3::XwMoeList);
+            auto* dl = static_cast<x3::XwMoeList*>(grow(reinterpret_cast<void**>(&sc.moe_pl), sc.moe_pl_cap, list_bytes));
+            bool used_pinned = false;
+            // CUDA stages pageable H2D <= 64 KiB asynchronously inside the driver with zero GPU wait;
+            // only use our 16-slot pinned ring for larger prompt lists that would otherwise stall the host.
+            if (!on_stream.captured && list_bytes > 32768u) {
+                auto& ps = sc.moe_pl_ring[(sc.moe_pl_seq++) & (Scratch::kMoePlRing - 1u)];
+                if (ps.pending && ps.ev) {
+                    if (cudaEventSynchronize(ps.ev) != cudaSuccess)
+                        throw std::runtime_error("x3: prompt expert list event sync failed");
+                    ps.pending = false;
+                }
+                if (ps.cap < list_bytes) {
+                    if (ps.h) {
+                        cudaFreeHost(ps.h);
+                        ps.h = nullptr;
+                        ps.cap = 0;
+                    }
+                    void* hp = nullptr;
+                    if (cudaMallocHost(&hp, list_bytes) == cudaSuccess && hp) {
+                        ps.h = static_cast<x3::XwMoeList*>(hp);
+                        ps.cap = list_bytes;
+                    } else {
+                        (void)cudaGetLastError();
+                    }
+                }
+                if (ps.h && ps.cap >= list_bytes) {
+                    if (!ps.ev && cudaEventCreateWithFlags(&ps.ev, cudaEventDisableTiming) != cudaSuccess) {
+                        (void)cudaGetLastError();
+                    }
+                    if (ps.ev) {
+                        std::memcpy(ps.h, lists.data(), list_bytes);
+                        if (cudaMemcpyAsync(dl, ps.h, list_bytes, cudaMemcpyHostToDevice, s) != cudaSuccess)
+                            throw std::runtime_error("x3: prompt expert list upload failed");
+                        if (cudaEventRecord(ps.ev, s) != cudaSuccess) {
+                            // Ensure DMA from ps.h has completed before allowing slot reuse; if stream sync also
+                            // fails, quarantine the pinned buffer rather than overwriting an in-flight source.
+                            if (cudaStreamSynchronize(s) != cudaSuccess) {
+                                ps.h = nullptr;
+                                ps.cap = 0;
+                            }
+                            throw std::runtime_error("x3: prompt expert list event record failed");
+                        }
+                        ps.pending = true;
+                        used_pinned = true;
+                    }
+                }
+            }
+            if (!used_pinned) {
+                if (cudaMemcpyAsync(dl, lists.data(), list_bytes, cudaMemcpyHostToDevice, s) != cudaSuccess)
+                    throw std::runtime_error("x3: prompt expert list upload failed");
+            }
             // the lists share the A / P scratch: launches in stream order, each list's outputs written before the next
-            for (size_t i = 0; i < lists.size(); ++i)
-                codecs_ptr[size_t(list_codec[i])]->pmoe(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+            for (size_t i = 0; i < lists.size(); ++i) {
+                const auto* codec = codecs_ptr[size_t(list_codec[i])];
+                const auto fn = (lists[i].n == WN) ? codec->pmoe_wide : codec->pmoe;
+                fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
+            }
             return true;
         }
         half* w = nullptr;  // reconstruct path only (below)
@@ -801,9 +903,11 @@ public:
 
     // A row range of it: the same walk, clipped to the parts the range touches. Record rows are multiples of 128
     // (checked at load), so a range whose own bounds are multiples of 128 clips to whole 128-row kernel tiles.
+    int dequant_rows_h_align() const override { return 128; }
     bool dequant_rows_h(const Mat& m, __half* out, int row0, int nrows, cudaStream_t s) const override {
         const auto* d = static_cast<const X3Desc*>(m.aux);
-        if (!d || row0 < 0 || nrows <= 0 || row0 + nrows > m.rows || row0 % 128 || nrows % 128) return false;
+        if (!d || !out || m.rows <= 0 || m.cols <= 0 || row0 < 0 || nrows <= 0 || row0 >= m.rows || nrows > m.rows - row0 ||
+            (row0 % 128) != 0 || (nrows % 128) != 0) return false;
         int off = 0;
         for (const X3Part& p : d->parts) {
             const int a = std::max(row0, off), b = std::min(row0 + nrows, off + p.rows);

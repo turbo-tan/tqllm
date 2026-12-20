@@ -168,6 +168,16 @@ public:
     void pin_host_tier_ram_hits_ext(int layer, const std::vector<int> & expert_ids,
                                     std::vector<const char *> & out_ptrs, std::vector<int> & out_blocks);
     void unpin_host_tier_ext(int layer, const std::vector<int> & blocks);
+    // Async NVMe read-into staging through HostExpertTier, synchronized with prior bank D2H demotions and epochs.
+    void begin_host_tier_read_into(int layer, const std::vector<int> & expert_ids,
+                                   char * stage_buf, size_t stage_stride, bool admit_free,
+                                   HostExpertTier::ReadIntoJob & out,
+                                   int * cold_evict_budget = nullptr,
+                                   const std::vector<uint8_t> * admit_mask = nullptr);
+    bool host_tier_read_into_done(const HostExpertTier::ReadIntoJob & out) const noexcept;
+    // On throw, `out.ext_blocks` has already been unpinned and cleared; callers must not unpin again on error.
+    void finish_host_tier_read_into(HostExpertTier::ReadIntoJob & out);
+    void abort_host_tier_read_into(HostExpertTier::ReadIntoJob & out) noexcept;
     // Shared double-buffered transient GPU scratch bank for co-executing RAM-hit misses on GPU in parallel
     // with the CPU lane without evicting or demoting hot VRAM bank residents.
     struct TransientScratchBatch {
@@ -177,9 +187,12 @@ public:
         int group = 0;
     };
     size_t init_transient_scratch(int num_slots, size_t max_slot_bytes);
+    void attach_external_transient_scratch(void * dev_ptr, size_t bytes, int num_slots);
+    void detach_external_transient_scratch() noexcept;
     int transient_scratch_slots() const;
     TransientScratchBatch stage_transient_scratch(int layer, const std::vector<int> & expert_ids,
-                                                  const std::vector<const char *> & ptrs, int group);
+                                                  const std::vector<const char *> & ptrs, int group,
+                                                  const uint8_t * ptr_row_major = nullptr);
     void wait_transient_scratch(int group);
     void release_transient_scratch(int group);
     // Order miss uploads before subsequent work on the compute stream.
@@ -193,6 +206,9 @@ public:
     // Demand-only users disable speculative staging and use DMA. prepare() requires a bound miss stream in this mode.
     void set_host_tier(HostExpertTier * tier, bool prefetch = true, bool copy_back = true,
                        bool scan_bypass = false, bool decode_exclusive = false);
+    // Opt in when HostExpertTier stores MXFP4 down projections (p == 2) in column-major layout for sparse CPU
+    // execution: GPU H2D/D2H transfers transpose down transparently on the copy stream (~15 us/expert).
+    void set_host_tier_down_col_major(bool enabled);
     HostExpertTier * host_tier() const;
     bool scan_bypass() const;
     bool decode_exclusive() const;
@@ -285,6 +301,7 @@ public:
     bool needs_regrow() const;
     int regrow(size_t keep_free);
     int shrink_to_free(size_t need, int floor_slots, bool preserve_full = false);  // gives back slots until need bytes are free; banks rebuilt with their most-used experts
+    void cap_unbuilt_layers(const std::vector<int> & caps);  // lowers layer_cap/layer_target for not-yet-built banks without altering layer_plan
     int experts() const; int layers() const;
     bool bank_ready(int layer) const;
     uint64_t bank_gen(int layer) const;
