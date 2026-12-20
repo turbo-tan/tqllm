@@ -37,6 +37,20 @@ inline bool pack_fixed_blocks(const char * raw, size_t raw_bytes, int rows, int 
     return true;
 }
 
+inline bool dequant_rows_contiguous(const WeightFormat & wf, const Mat & m, __half * out,
+                                    int row0, int nrows, cudaStream_t s) {
+    if (!m.p || row0 < 0 || nrows <= 0 || row0 + nrows > m.rows) return false;
+    const size_t rb = wf.row_bytes(m.cols);
+    const size_t ab = wf.aux_row_bytes(m.cols);
+    if (!rb || (m.aux && !ab)) return false;
+    Mat sub = m;
+    sub.p = static_cast<const uint8_t *>(m.p) + size_t(row0) * rb;
+    sub.aux = m.aux ? (static_cast<const uint8_t *>(m.aux) + size_t(row0) * ab) : nullptr;
+    sub.rows = nrows;
+    wf.dequant_h(sub, out, s);
+    return true;
+}
+
 namespace {
 // Grouped-expert entry points of the u4h kernel family. `fmt` is the family index
 // (0 u4h, 1 k4, 2 k3, 4 iq3, 5 iq3x, 6 k5, 7 k6, 8-12 UD types, 13 iq4n, 14 iq4l, 15 i8h) --
@@ -108,6 +122,10 @@ struct U4h : WeightFormat {
         tqllm_cuda::u4h_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const __half2 *>(m.aux), out, m.rows,
                                   m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
+    }
 };
 
 // K4 (engine id 1003): native Q4_K, u4h codes + the raw 16-byte Q4_K superblock header (d, dmin, 6-bit scales / mins)
@@ -163,6 +181,10 @@ struct K4 final : WeightFormat {
         tqllm_cuda::k4_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), out, m.rows,
                                  m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
+    }
 };
 
 // IQ3X (engine id 1007): native IQ3_XXS, per 32 weights 12 B (grid-index bytes + scale/sign word) + 4 B per 256 (d).
@@ -214,6 +236,10 @@ struct Iq3x final : WeightFormat {
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::iq3x_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), out, m.rows,
                                    m.cols, s);
+    }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
     }
 };
 
@@ -331,6 +357,10 @@ struct Iq3 final : WeightFormat {
         tqllm_cuda::iq3_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), out, m.rows,
                                   m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
+    }
 };
 
 // IQ3_S (GGUF 21) loader -> IQ3: block d, qs[64], qh[8], signs[32], scales[4] regrouped per 32 weights.
@@ -442,6 +472,10 @@ struct Iq4n final : WeightFormat {
         tqllm_cuda::iq4n_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), out, m.rows,
                                    m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
+    }
     // int8 prefill: the int8 operand and row scales of dequant_h + int8_quant_rows in one pass over the 4-bit data
     static bool twopass() {
         static const bool v = tqllm::debug_on("iq4_i8_twopass");  // A/B: dequant_h + int8_quant_rows
@@ -511,6 +545,10 @@ struct Iq4l final : WeightFormat {
         tqllm_cuda::iq4l_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const __half *>(m.aux), out, m.rows,
                                    m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
+    }
 };
 // NVF4 (engine id 1018, u4h FMT 16): NVFP4 E2M1 nibbles in IQ4L's 32-weight blocks (16 B, low nibble = even weight); aux per
 // row: the cols / 16 E4M3 group scales, then the row's F32 global scale (NVIDIA's bytes: 4.5 bits per weight with the codes).
@@ -573,7 +611,9 @@ struct Nvf4 final : WeightFormat {
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::nvf4_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, 0, m.rows, m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 1; }
     bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        if (!m.p || row0 < 0 || nrows <= 0 || row0 + nrows > m.rows) return false;
         tqllm_cuda::nvf4_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, row0, nrows, m.cols, s);
         return true;
     }
@@ -821,6 +861,10 @@ struct K3 final : WeightFormat {
         tqllm_cuda::k3_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), out, m.rows,
                                  m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
+    }
 };
 
 // Q3_K (GGUF 11) loader -> K3: codes value + 4 regrouped into the K3 planes, scales and d copied.
@@ -899,6 +943,10 @@ struct W4s final : WeightFormat {
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::w4s_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const __half *>(m.aux), out, m.rows,
                                   m.cols, s);
+    }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
     }
 };
 
@@ -1075,6 +1123,10 @@ struct K6 final : WeightFormat {
         tqllm_cuda::k6_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), out, m.rows,
                                  m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
+    }
 };
 // Q6_K (GGUF 14) loader -> K6: block ql[128], qh[64], scales[16], d; per 128 weights (h) element l + 32 q of ql / qh.
 struct Q6_K final : WeightFormat {
@@ -1166,6 +1218,10 @@ struct K5 final : WeightFormat {
         tqllm_cuda::k5_dequant_h(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), out, m.rows,
                                  m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
+    }
 };
 
 // K6 / K5 stored as 16-row x 4-block tiles (tile_dense): the base format's kernels with tiled loads, same bits
@@ -1195,6 +1251,23 @@ struct DenseTiled final : WeightFormat {
     }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::u4h_dense_tiled_dequant_h(id, static_cast<const uint8_t *>(m.p), m.aux, out, m.rows, m.cols, s);
+    }
+    int dequant_rows_h_align() const override { return 16; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        if (!m.p || row0 < 0 || nrows <= 0 || row0 + nrows > m.rows || (row0 % 16) != 0 || (nrows % 16) != 0)
+            return false;
+        if (id == 16) {
+            tqllm_cuda::nvf4_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, row0, nrows, m.cols, s, true);
+            return true;
+        }
+        const size_t rb = base->row_bytes(m.cols);
+        const size_t ab = base->aux_row_bytes(m.cols);
+        if (!rb || (m.aux && !ab)) return false;
+        tqllm_cuda::u4h_dense_tiled_dequant_h(
+            id, static_cast<const uint8_t *>(m.p) + size_t(row0) * rb,
+            m.aux ? (static_cast<const uint8_t *>(m.aux) + size_t(row0) * ab) : nullptr,
+            out, nrows, m.cols, s);
+        return true;
     }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override { return gemm_ld(m, x, y, n, m.rows, s); }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
@@ -1256,6 +1329,10 @@ struct U5h final : WeightFormat {
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::u5h_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, m.rows, m.cols, s);
     }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
+    }
 };
 
 // U5S (engine id 1022, u4h FMT 20): compact 22 B/block symmetric Q5_0 format (16 B low-4-bit codes + per-row (uint32_t qh[nb], FP16 d[nb])).
@@ -1307,6 +1384,10 @@ struct U5s final : WeightFormat {
     }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::u5s_dequant_h(static_cast<const uint8_t *>(m.p), m.aux, out, m.rows, m.cols, s);
+    }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
     }
 };
 
@@ -1525,6 +1606,10 @@ struct Udq final : WeightFormat {
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override {
         tqllm_cuda::udq_dequant_h(fmt, static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), out, m.rows,
                                   m.cols, s);
+    }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        return dequant_rows_contiguous(*this, m, out, row0, nrows, s);
     }
 };
 // GGUF loaders for the UD types: split each 256-weight block into per-32 code bytes and the record.

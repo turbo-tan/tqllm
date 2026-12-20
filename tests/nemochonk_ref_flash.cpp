@@ -848,6 +848,39 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                          tag, c_pw, c_dec, d_dec, (unsigned long long)stp[1]);
             CHECK(d_dec < 0.08 && c_dec > 0.999);
 
+            // 3b) n=128 slabbed Int8Gemm (IQ4L + K6T) + super-window MMQ INT8 expert GEMM parity vs full-VRAM step.
+            if (trunk_exp_type == GGML_IQ2_XXS) {
+                auto eng_sw_ref = make_nemochonk_engine(gm, cfg_m, 256, {0, uint32_t(cfg_m.n_layer)}, {},
+                                                        size_t(96) << 20, size_t(64) << 20, nullptr, 0,
+                                                        /*enable_mtp=*/false, /*prompt_cache=*/true,
+                                                        /*prefill_int8=*/0);
+                auto eng_sw_i8 = make_nemochonk_engine(gm, cfg_m, 256, {0, uint32_t(cfg_m.n_layer)}, {},
+                                                       partial_budget, size_t(64) << 20, nullptr, 0,
+                                                       /*enable_mtp=*/false, /*prompt_cache=*/true,
+                                                       /*prefill_int8=*/-1);
+                auto * nc_i8 = dynamic_cast<NemoChonkCuda *>(eng_sw_i8.get());
+                CHECK(nc_i8 != nullptr && nc_i8->any_mmq_experts);
+                if (tqllm_cuda::Int8Gemm::supported() && tqllm_cuda::Int8Gemm::default_on()) {
+                    CHECK(nc_i8->i8_gemm != nullptr && nc_i8->i8_dq_slab != nullptr);
+                }
+                std::vector<uint32_t> pf128(128);
+                for (size_t i = 0; i < pf128.size(); ++i) pf128[i] = uint32_t(3 + (i * 13) % (MV - 3));
+                std::vector<float> l_fp16, l_sw(static_cast<size_t>(MV));
+                eng_sw_ref->spec_begin(pf128, 1, -1);
+                CHECK(eng_sw_ref->first_logits(l_fp16));
+                (void)eng_sw_ref->spec_finish(nullptr);
+
+                (void)nc_i8->prefill_super_window(pf128.data(), 0, int(pf128.size()),
+                                                  /*do_sample=*/true, /*need_logits_on_rank0=*/true,
+                                                  /*client=*/true, /*ingest_mtp=*/false, uint32_t(pf128.size()));
+                CHECK(cudaMemcpy(l_sw.data(), nc_i8->scores, size_t(MV) * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                const double d_sw_i8 = max_abs_diff(l_fp16, l_sw);
+                const double c_sw_i8 = cosine_sim(l_fp16, l_sw);
+                std::fprintf(stderr, "nemochonk-parity [mixed-quant-iq2xxs 128t slab-Int8 + SW-MMQ]: max_abs=%.6f cos=%.7f\n",
+                             d_sw_i8, c_sw_i8);
+                CHECK(d_sw_i8 < 0.12 && c_sw_i8 > 0.998);
+            }
+
             // 4) 2-GPU in-process --split layer parity on mixed IQ4_NL + Q6_K(K6T) + IQ2_XXS/MXFP4
             int n_dev = 0;
             if (test_2gpu && cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev >= 2 && device_caps(1).mma_m16n8) {

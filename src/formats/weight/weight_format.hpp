@@ -228,6 +228,8 @@ struct WeightFormat {
     // Rows [row0, row0 + nrows) of dequant_h into out [nrows][cols], for an engine that has no whole-matrix FP16 scratch
     // (the target's 200K-row lm_head is dumped in 2048-row chunks for the drafter's trainer). false: no row-range kernel.
     virtual bool dequant_rows_h(const Mat &, __half * /*out*/, int /*row0*/, int /*nrows*/, cudaStream_t) const { return false; }
+    // Required row alignment for dequant_rows_h (0 = unsupported; 1 = any row, 16 = 16-row tiles, 128 = X3 blocks).
+    virtual int dequant_rows_h_align() const { return 0; }
     // int8 prefill without an FP16 round trip: weights quantised straight to int8 [rows][cols] (row-major) plus the
     // per-row scales row_scale[r] = amax/127 (1 for a zero row), the same rule as int8_quant_rows. false: use the
     // dequant_h + per-chunk quantise path (the default for every format).

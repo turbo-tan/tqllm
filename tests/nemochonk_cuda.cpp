@@ -1771,6 +1771,183 @@ void test_host_chunk_mmap_returns_ram_under_mallopt() {
 #endif
 }
 
+void test_dequant_rows_h_and_iq2xxs_mmq() {
+    Rng rng;
+    rng.s = 0xDEADBEEF42421234ull;
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+    std::vector<void *> dev_ptrs;
+    struct FreeAll {
+        std::vector<void *> & ptrs;
+        cudaStream_t s;
+        ~FreeAll() {
+            for (void * p : ptrs) cudaFree(p);
+            if (s) cudaStreamDestroy(s);
+        }
+    } guard{dev_ptrs, st};
+    auto upload = [&](const void * src, size_t bytes) -> const void * {
+        void * p = nullptr;
+        CHECK(cudaMalloc(&p, bytes) == cudaSuccess);
+        dev_ptrs.push_back(p);
+        CHECK(cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+        return p;
+    };
+
+    // 1. dequant_rows_h bit-exactness vs dequant_h on IQ4L, K6, K6T (DenseTiled), Q8E, Q8ET (DenseTiled).
+    constexpr int R = 64, C = 256;
+    auto check_dq_rows = [&](Mat m, int expect_align, const char * tag) {
+        CHECK(m.fmt && m.fmt->dequant_rows_h_align() == expect_align);
+        DevBuf<__half> full(size_t(R) * size_t(C));
+        m.fmt->dequant_h(m, full.p, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        std::vector<uint16_t> h_full(size_t(R) * size_t(C));
+        CHECK(cudaMemcpy(h_full.data(), full.p, h_full.size() * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+
+        const int slab = std::max(16, expect_align);
+        DevBuf<__half> part(size_t(slab) * size_t(C));
+        std::vector<uint16_t> h_part(size_t(slab) * size_t(C));
+        for (int r0 = 0; r0 < R; r0 += slab) {
+            CHECK(m.fmt->dequant_rows_h(m, part.p, r0, slab, st));
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            CHECK(cudaMemcpy(h_part.data(), part.p, h_part.size() * 2u, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(std::memcmp(h_part.data(), h_full.data() + size_t(r0) * size_t(C), h_part.size() * 2u) == 0);
+        }
+        // Reject invalid ranges and unaligned tiled ranges cleanly.
+        CHECK(!m.fmt->dequant_rows_h(m, part.p, -1, slab, st));
+        CHECK(!m.fmt->dequant_rows_h(m, part.p, R, slab, st));
+        CHECK(!m.fmt->dequant_rows_h(m, part.p, R - slab + 1, slab, st));
+        if (expect_align == 16) {
+            CHECK(!m.fmt->dequant_rows_h(m, part.p, 8, 16, st));
+            CHECK(!m.fmt->dequant_rows_h(m, part.p, 0, 8, st));
+        }
+        (void)tag;
+    };
+
+    const uint16_t dh = __half_as_ushort(__float2half(0.015f));
+    {  // IQ4_NL -> IQ4L
+        const size_t nb = size_t(R) * size_t(C / 32);
+        std::vector<char> raw(nb * 18u);
+        for (size_t b = 0; b < nb; ++b) {
+            std::memcpy(raw.data() + b * 18u, &dh, 2);
+            for (size_t j = 2; j < 18u; ++j) raw[b * 18u + j] = char(rng.next() & 0xffu);
+        }
+        Mat m = weight_format(GGML_IQ4_NL)->load(raw, R, C, upload, st);
+        check_dq_rows(m, 1, "IQ4L");
+    }
+    {  // Q6_K -> K6 & K6T (DenseTiled)
+        const size_t nb = size_t(R) * size_t(C / 256);
+        std::vector<char> raw(nb * 210u);
+        for (size_t b = 0; b < nb; ++b) {
+            for (size_t j = 0; j < 208u; ++j) raw[b * 210u + j] = char(rng.next() & 0xffu);
+            std::memcpy(raw.data() + b * 210u + 208u, &dh, 2);
+        }
+        Mat m = weight_format(GGML_Q6_K)->load(raw, R, C, upload, st);
+        check_dq_rows(m, 1, "K6");
+        if (tile_dense(m, st)) check_dq_rows(m, 16, "K6T");
+    }
+    {  // Q8_0 -> Q8E & Q8ET (DenseTiled)
+        const size_t nb = size_t(R) * size_t(C / 32);
+        std::vector<char> raw(nb * 34u);
+        for (size_t b = 0; b < nb; ++b) {
+            std::memcpy(raw.data() + b * 34u, &dh, 2);
+            for (size_t j = 2; j < 34u; ++j) raw[b * 34u + j] = char(int(rng.next() % 127u) - 63);
+        }
+        Mat m = weight_format(GGML_Q8_0)->expert_format()->load(raw, R, C, upload, st);
+        check_dq_rows(m, 1, "Q8E");
+        if (tile_dense(m, st)) check_dq_rows(m, 16, "Q8ET");
+    }
+
+    // 2. MMQ INT8 expert GEMM on IQ2_XXS (up + ClampedReluSqr + down) vs FP16 k_expert_gemm + attach_mmq_scratch.
+    constexpr int E = 6, L = 256, F = 512, A_TOT = 48;
+    const WeightFormat * wf_iq2 = expert_weight_format(GGML_IQ2_XXS);
+    CHECK(wf_iq2 && wf_iq2->has_load_into());
+    const WeightFormat * rf_iq2 = wf_iq2->runtime_expert_format();
+    CHECK(rf_iq2 && tqllm_cuda::mmq_supports(rf_iq2->gemm_f32_id(), L) &&
+          tqllm_cuda::mmq_supports(rf_iq2->gemm_f32_id(), F));
+    tqllm_cuda::mmq_warm();
+
+    auto pack_iq2_bank = [&](int rows, int cols) {
+        const size_t raw_exp = size_t(rows) * size_t(cols / 256) * 66u;
+        const size_t st_b = wf_iq2->row_bytes(cols) * size_t(rows);
+        const size_t ax_b = wf_iq2->aux_row_bytes(cols) * size_t(rows);
+        std::vector<char> raw(raw_exp), w_all(size_t(E) * st_b), a_all(size_t(E) * ax_b);
+        for (int e = 0; e < E; ++e) {
+            for (size_t b = 0; b < size_t(rows) * size_t(cols / 256); ++b) {
+                std::memcpy(raw.data() + b * 66u, &dh, 2);
+                for (size_t j = 2; j < 66u; ++j) raw[b * 66u + j] = char(rng.next() & 0xffu);
+            }
+            Mat tmp{};
+            CHECK(wf_iq2->load_into(raw.data(), raw.size(), rows, cols,
+                                    w_all.data() + size_t(e) * st_b, st_b,
+                                    a_all.data() + size_t(e) * ax_b, ax_b, tmp));
+        }
+        return Mat{upload(w_all.data(), w_all.size()), GGML_IQ2_XXS, E * rows, cols,
+                   upload(a_all.data(), a_all.size()), rf_iq2};
+    };
+    const Mat mu = pack_iq2_bank(F, L), md = pack_iq2_bank(L, F);
+
+    std::vector<int> h_counts(E, 0);
+    constexpr int kCap = 16;
+    std::vector<int> h_groups(size_t(E) * size_t(kCap), 0);
+    for (int a = 0; a < A_TOT; ++a) {
+        const int e = (a * 5) % E;
+        h_groups[size_t(e) * size_t(kCap) + size_t(h_counts[size_t(e)]++)] = a;
+    }
+    const auto h_xf = rng.vec(size_t(A_TOT) * size_t(L), 0.8f);
+    std::vector<__half> h_x(h_xf.size());
+    for (size_t i = 0; i < h_xf.size(); ++i) h_x[i] = __float2half(h_xf[i]);
+
+    DevBuf<int> d_counts(E), d_groups(h_groups.size());
+    DevBuf<__half> d_x(h_x.size()), d_act_ref(size_t(A_TOT) * size_t(F)), d_act_mmq(size_t(A_TOT) * size_t(F));
+    DevBuf<__nv_bfloat16> d_up_ref(size_t(A_TOT) * size_t(F)), d_up_mmq(size_t(A_TOT) * size_t(F));
+    DevBuf<__nv_bfloat16> d_dn_ref(size_t(A_TOT) * size_t(L)), d_dn_mmq(size_t(A_TOT) * size_t(L));
+    d_counts.upload(h_counts); d_groups.upload(h_groups); d_x.upload(h_x);
+
+    CHECK(mu.fmt->expert_gemm_with_host_counts(mu, d_x.p, d_up_ref.p, F, d_counts.p, h_counts.data(),
+                                               d_groups.p, kCap, E, 1, true, st));
+    clamped_relu_sqr_bf16_to_half(d_up_ref.p, d_act_ref.p, A_TOT * F, 16.0f, st);
+    CHECK(md.fmt->expert_gemm_with_host_counts(md, d_act_ref.p, d_dn_ref.p, L, d_counts.p, h_counts.data(),
+                                               d_groups.p, kCap, E, 1, true, st));
+
+    // Exercise attach_mmq_scratch (both transient allocation and alias path).
+    const size_t need_mq = std::max(tqllm_cuda::mmq_act_bytes(A_TOT, L), tqllm_cuda::mmq_act_bytes(A_TOT, F));
+    const int need_tiles = std::max(E, tqllm_cuda::mmq_device_tiles_bound(A_TOT, E, 8));
+    nemochonk_detail::NemoChonkSuperWork sp;
+    sp.attach_mmq_scratch(need_mq, need_tiles, nullptr, 0, need_mq + (size_t(16) << 20), size_t(1) << 20);
+    CHECK(sp.mq_act != nullptr && sp.d_tiles != nullptr && sp.mq_act_bytes == need_mq && sp.tiles_cap == need_tiles);
+
+    const int fid = rf_iq2->gemm_f32_id();
+    const int mode = tqllm_cuda::mmq_act_layout(fid);
+    tqllm_cuda::mmq_quantize_act(d_x.p, A_TOT, L, sp.mq_act, st, mode);
+    CHECK(tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(mu.p), mu.aux, false, F, L,
+                                      d_counts.p, h_counts.data(), d_groups.p, kCap, E, 1,
+                                      sp.mq_act, A_TOT, d_up_mmq.p, sp.d_tiles, sp.tiles_cap, st));
+    clamped_relu_sqr_bf16_to_half(d_up_mmq.p, d_act_mmq.p, A_TOT * F, 16.0f, st);
+    tqllm_cuda::mmq_quantize_act(d_act_mmq.p, A_TOT, F, sp.mq_act, st, mode);
+    CHECK(tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(md.p), md.aux, false, L, F,
+                                      d_counts.p, h_counts.data(), d_groups.p, kCap, E, 1,
+                                      sp.mq_act, A_TOT, d_dn_mmq.p, sp.d_tiles, sp.tiles_cap, st));
+    CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+
+    auto dn_ref = d_dn_ref.download(size_t(A_TOT) * size_t(L));
+    auto dn_mmq = d_dn_mmq.download(size_t(A_TOT) * size_t(L));
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < dn_ref.size(); ++i) {
+        const double a = __bfloat162float(dn_ref[i]), b = __bfloat162float(dn_mmq[i]);
+        CHECK(std::isfinite(a) && std::isfinite(b));
+        dot += a * b; na += a * a; nb += b * b;
+    }
+    const double cos = dot / (std::sqrt(na) * std::sqrt(nb));
+    CHECK(na > 0.0 && nb > 0.0 && cos > 0.998);
+    // Aliasing branch (0 extra mq_act_mem allocation).
+    {
+        nemochonk_detail::NemoChonkSuperWork sp_alias;
+        sp_alias.attach_mmq_scratch(need_mq, need_tiles, sp.mq_act, need_mq, 0, size_t(64) << 20);
+        CHECK(sp_alias.mq_act == sp.mq_act && !sp_alias.mq_act_mem && sp_alias.d_tiles != nullptr);
+    }
+    std::fprintf(stderr, "nemochonk-cuda: dequant_rows_h (IQ4L/K6/K6T/Q8E/Q8ET) & IQ2_XXS MMQ GEMM cos=%.6f OK\n", cos);
+}
+
 }  // namespace
 
 void run_nemochonk_dsa_tc_tests();
@@ -1799,6 +1976,7 @@ int main() {
     test_lazy_vmm_kv_grow_rollback_and_shrink();
     test_mxfp4_large_load_into_and_borrow_scratch();
     test_host_chunk_mmap_returns_ram_under_mallopt();
+    test_dequant_rows_h_and_iq2xxs_mmq();
 
     std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);
     return 0;

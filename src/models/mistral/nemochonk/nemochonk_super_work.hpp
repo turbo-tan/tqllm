@@ -123,6 +123,15 @@ struct NemoChonkSuperWork {
     NemoChonkAlloc temp_dequant_mem;
     NemoChonkAlloc temp_ext_scr_mem;
 
+    // Optional transient MMQ INT8 expert GEMM buffers (Pass B only, disjoint from Pass A / Pass C on s()).
+    // Aliases `i8_gemm->w8()` when large enough (0 extra VRAM), else allocates transiently when free VRAM allows.
+    NemoChonkAlloc mq_act_mem;
+    NemoChonkAlloc d_tiles_mem;
+    void * mq_act = nullptr;
+    size_t mq_act_bytes = 0;
+    int2 * d_tiles = nullptr;
+    int tiles_cap = 0;
+
     ~NemoChonkSuperWork() noexcept {
         if (cpu_out_pending && cpu_out_ev) (void)cudaEventSynchronize(cpu_out_ev);
         for (int b = 0; b < 2; ++b) {
@@ -466,6 +475,37 @@ struct NemoChonkSuperWork {
             }
         }
         return false;
+    }
+
+    // Attach MMQ INT8 activation + tile-list scratch for Pass B (0 extra VRAM when aliasing i8_gemm->w8()).
+    void attach_mmq_scratch(size_t need_mq_b, int need_tiles, void * alias_mq_buf, size_t alias_mq_bytes,
+                            size_t free_v, size_t need_pad) noexcept {
+        if (need_mq_b == 0 || need_tiles <= 0) return;
+        const size_t tiles_b = size_t(need_tiles) * sizeof(int2);
+        void * p_act = nullptr;
+        NemoChonkAlloc tmp_act;
+        if (alias_mq_buf && alias_mq_bytes >= need_mq_b) {
+            p_act = alias_mq_buf;
+        } else if (free_v > need_pad + need_mq_b + tiles_b) {
+            if (cudaMalloc(&p_act, need_mq_b) == cudaSuccess && p_act) {
+                tmp_act.reset(p_act);
+            } else {
+                (void)cudaGetLastError();
+                p_act = nullptr;
+            }
+        }
+        if (!p_act) return;
+        void * p_tiles = nullptr;
+        if (cudaMalloc(&p_tiles, tiles_b) == cudaSuccess && p_tiles) {
+            mq_act_mem = std::move(tmp_act);
+            d_tiles_mem.reset(p_tiles);
+            mq_act = p_act;
+            mq_act_bytes = need_mq_b;
+            d_tiles = static_cast<int2 *>(p_tiles);
+            tiles_cap = need_tiles;
+        } else {
+            (void)cudaGetLastError();
+        }
     }
 };
 

@@ -458,6 +458,35 @@ int main() {
     check(!nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 1),
           "mtp_continue: cum=0.45 (<0.55) stops even in light tier 1");
 
+    // High-cap HostTier trigger (88% cap for models whose experts exceed 60% of host RAM, e.g. IQ2_XXS on 128 GiB)
+    // and heavy-RAM full-fit Tier-1 MTP gating.
+    check(nemochonk_host_tier_high_cap(106 * kGiB, 116 * kGiB, 125 * kGiB),
+          "high_cap: IQ2_XXS 116 GiB (106 GiB experts) on 125 GiB RAM lifts cap to 88%");
+    check(nemochonk_host_tier_high_cap(148 * kGiB, 159 * kGiB, 125 * kGiB),
+          "high_cap: EXL3 159 GiB on 125 GiB RAM lifts cap to 88%");
+    check(!nemochonk_host_tier_high_cap(55 * kGiB, 62 * kGiB, 125 * kGiB),
+          "high_cap: Nano 95B (~62 GiB) on 125 GiB RAM stays at default 60% cap");
+    check(!nemochonk_host_tier_high_cap(0, 100 * kGiB, 125 * kGiB) &&
+          !nemochonk_host_tier_high_cap(100 * kGiB, 100 * kGiB, 0),
+          "high_cap: zero inputs fail closed");
+    check(nemochonk_host_tier_high_cap(std::numeric_limits<uint64_t>::max(),
+                                       std::numeric_limits<uint64_t>::max(), 125 * kGiB),
+          "high_cap: overflow-safe at UINT64_MAX");
+
+    check(nemochonk_heavy_ram_offload(16 * kGiB, 53 * kGiB),
+          "heavy_ram_offload: 30% VRAM residency is heavy RAM offload");
+    check(nemochonk_heavy_ram_offload(59 * kGiB, 100 * kGiB) &&
+          !nemochonk_heavy_ram_offload(60 * kGiB, 100 * kGiB),
+          "heavy_ram_offload: exact 60% VRAM boundary");
+    check(!nemochonk_heavy_ram_offload(0, 0), "heavy_ram_offload: zero total returns false");
+
+    check(nemochonk_nvme_spill_tier(false, 53 * kGiB, 53 * kGiB, 16 * kGiB, /*host_tier_active=*/true) == 1,
+          "spill_tier: full-RAM heavy CPU-lane offload (30% VRAM) uses soft tier 1 MTP gate");
+    check(nemochonk_nvme_spill_tier(false, 53 * kGiB, 53 * kGiB, 16 * kGiB, /*host_tier_active=*/false) == 0,
+          "spill_tier: inactive host tier stays at tier 0");
+    check(nemochonk_nvme_spill_tier(false, 100 * kGiB, 100 * kGiB, 75 * kGiB, /*host_tier_active=*/true) == 0,
+          "spill_tier: 75% VRAM residency stays at tier 0");
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

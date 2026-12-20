@@ -903,6 +903,7 @@ public:
 
     // A row range of it: the same walk, clipped to the parts the range touches. Record rows are multiples of 128
     // (checked at load), so a range whose own bounds are multiples of 128 clips to whole 128-row kernel tiles.
+    int dequant_rows_h_align() const override { return 128; }
     bool dequant_rows_h(const Mat& m, __half* out, int row0, int nrows, cudaStream_t s) const override {
         const auto* d = static_cast<const X3Desc*>(m.aux);
         if (!d || row0 < 0 || nrows <= 0 || row0 + nrows > m.rows || row0 % 128 || nrows % 128) return false;

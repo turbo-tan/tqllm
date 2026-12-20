@@ -993,6 +993,102 @@ void test_x3_clamped_relu_sqr() {
     }
 }
 
+void test_iq2xxs_clamped_relu_sqr_fused_q8() {
+    // Exercises fused Stage 1+2 (fuse_relu_s1 + fuse_q8_s1) on 2-matrix IQ2_XXS ClampedReluSqr
+    // (F = 768 = 3 * 256, H = 256): verifies 1t == 4t bit-identity, multi-token batching,
+    // edge relu_clamp values, and parity against scalar iq_bank_matmul + ClampedReluSqr.
+    constexpr int H = 256, F = 768, N_TOK = 7;
+    const size_t uw = size_t(cpu::iq_bank_row_bytes(GGML_IQ2_XXS, H)) * size_t(F);
+    const size_t ua = size_t(cpu::iq_bank_aux_row_bytes(GGML_IQ2_XXS, H)) * size_t(F);
+    const size_t dw = size_t(cpu::iq_bank_row_bytes(GGML_IQ2_XXS, F)) * size_t(H);
+    const size_t da = size_t(cpu::iq_bank_aux_row_bytes(GGML_IQ2_XXS, F)) * size_t(H);
+    HostTierCpuLayerDesc desc{};
+    desc.up_type = GGML_IQ2_XXS;
+    desc.down_type = GGML_IQ2_XXS;
+    desc.piece[2] = uw; desc.piece[3] = ua;
+    desc.piece[4] = dw; desc.piece[5] = da;
+    desc.activation = HostTierMoeAct::ClampedReluSqr;
+    desc.relu_clamp = 16.0f;
+    check(HostTierCpuExec::supports_layer(desc, H, F), "supports 2-mat IQ2_XXS ClampedReluSqr");
+
+    auto make_blk = [&]() {
+        std::vector<char> blk(uw + ua + dw + da, 0);
+        auto fill_iq2 = [&](uint8_t * w, size_t wb, uint8_t * a, size_t ab) {
+            for (size_t i = 0; i < wb; ++i) w[i] = uint8_t(lcg() >> 24);
+            const uint16_t d = f32_to_fp16(0.03f);
+            for (size_t off = 0; off + 4u <= ab; off += 4u) std::memcpy(a + off, &d, 2);
+        };
+        auto * p = reinterpret_cast<uint8_t *>(blk.data());
+        fill_iq2(p, uw, p + uw, ua);
+        fill_iq2(p + uw + ua, dw, p + uw + ua + dw, da);
+        return blk;
+    };
+    const auto blk0 = make_blk(), blk1 = make_blk();
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.01f;
+
+    HostTierCpuExec exec1(H, F, 1), exec4(H, F, 4);
+    auto bf2f = [](uint16_t b) { const uint32_t u = uint32_t(b) << 16; float f; std::memcpy(&f, &u, 4); return f; };
+
+    for (int ne_case : {1, 3, 6}) {
+        std::vector<HostTierCpuAssignment> asgs;
+        int row = 0;
+        for (int e = 0; e < ne_case; ++e) {
+            const int nt = (e == 0) ? N_TOK : ((e & 1) ? 3 : 1);
+            const char * bp = (e & 1) ? blk1.data() : blk0.data();
+            for (int t = 0; t < nt; ++t) asgs.push_back({t, row++, e, bp});
+        }
+        std::vector<uint16_t> o1(size_t(row) * size_t(H), 0xA5A5u);
+        std::vector<uint16_t> o4(size_t(row) * size_t(H), 0x5A5Au);
+        exec1.run(desc, x.data(), N_TOK, asgs.data(), row, o1.data());
+        exec4.run(desc, x.data(), N_TOK, asgs.data(), row, o4.data());
+        check(o1 == o4, "2-mat IQ2_XXS fused Stage 1+2 1t == 4t bit-identical");
+
+        if (ne_case == 1) {
+            // Check row 0 against FP32 iq_bank_matmul + scalar ClampedReluSqr oracle.
+            const auto * up_w = reinterpret_cast<const uint8_t *>(blk0.data());
+            const auto * up_a = up_w + uw;
+            const auto * dn_w = up_a + ua;
+            const auto * dn_a = dn_w + dw;
+            std::vector<float> hid(F, 0.0f), ref(H, 0.0f);
+            const float * xp0 = x.data();
+            float * hp0 = hid.data();
+            cpu::iq_bank_matmul(GGML_IQ2_XXS, up_w, up_a, H, &xp0, 1, 0, F, &hp0);
+            for (float & v : hid) {
+                if (v <= 0.0f) v = 0.0f;
+                else { const float c = 16.0f * std::tanh(v / 16.0f); v = c * c; }
+            }
+            const float * hcp = hid.data();
+            float * rp0 = ref.data();
+            cpu::iq_bank_matmul(GGML_IQ2_XXS, dn_w, dn_a, F, &hcp, 1, 0, H, &rp0);
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int i = 0; i < H; ++i) {
+                const double g = bf2f(o4[size_t(i)]), r = ref[size_t(i)];
+                check(std::isfinite(g) && std::isfinite(r), "2-mat IQ2_XXS fused output finite");
+                dot += g * r; na += g * g; nb += r * r;
+            }
+            check(na > 0.0 && nb > 0.0 && (dot / (std::sqrt(na) * std::sqrt(nb))) > 0.995,
+                  "2-mat IQ2_XXS fused Stage 1+2 matches FP32 oracle");
+        }
+    }
+    // Edge relu_clamp checks
+    for (float rc : {1e-6f, 1e8f}) {
+        HostTierCpuLayerDesc d_rc = desc;
+        d_rc.relu_clamp = rc;
+        HostTierCpuAssignment a0{0, 0, 0, blk0.data()};
+        std::vector<uint16_t> out(H, 0);
+        exec4.run(d_rc, x.data(), 1, &a0, 1, out.data());
+        float max_v = 0.0f;
+        for (int i = 0; i < H; ++i) {
+            const float v = bf2f(out[size_t(i)]);
+            check(std::isfinite(v), "2-mat IQ2_XXS edge rclamp finite");
+            max_v = std::max(max_v, std::fabs(v));
+        }
+        if (rc < 1e-4f) check(max_v < 1e-6f, "2-mat IQ2_XXS tiny rclamp clamps output");
+        else check(max_v > 1e-4f, "2-mat IQ2_XXS large rclamp preserves signal");
+    }
+}
+
 }  // namespace
 
 int main() try {
@@ -1007,6 +1103,7 @@ int main() try {
     test_calibrate();
     test_clamped_relu_sqr_down_col_major();
     test_x3_clamped_relu_sqr();
+    test_iq2xxs_clamped_relu_sqr_fused_q8();
     std::puts("host_tier_cpu_exec: ok");
     return 0;
 } catch (const std::exception & e) {

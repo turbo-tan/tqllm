@@ -28,8 +28,7 @@ namespace tqllm {
 namespace {
 
 bool host_model_exceeds_ram(size_t model_experts_b, size_t model_total_b) noexcept {
-    const size_t ram = host_ram_bytes();
-    return ram > 0 && std::max(model_experts_b, model_total_b) > ram;
+    return nemochonk_host_tier_high_cap(uint64_t(model_experts_b), uint64_t(model_total_b), uint64_t(host_ram_bytes()));
 }
 
 }  // namespace

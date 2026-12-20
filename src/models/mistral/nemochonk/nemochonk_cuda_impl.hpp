@@ -609,11 +609,15 @@ struct NemoChonkCuda final : Engine {
     bool any_bf16_dense = false;
     bool need_perm_dequant = false;
     bool any_i8_eligible_dense = false;
+    bool need_i8_dq_slab = false;
+    bool any_mmq_experts = false;
     __half * dequant_half = nullptr;
     size_t dequant_half_elems = 0;
     size_t dequant_half_max_elems = 0;
     std::unique_ptr<tqllm_cuda::Int8Gemm> i8_gemm;
     float * i8_sw = nullptr;
+    __half * i8_dq_slab = nullptr;
+    size_t i8_dq_slab_elems = 0;
     size_t i8_max_w = 0;
     int i8_max_rows = 0;
     __half * expert_lat_h = nullptr;      // [chunk, latent_dim]

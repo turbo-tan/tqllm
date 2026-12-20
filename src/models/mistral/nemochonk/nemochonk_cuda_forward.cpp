@@ -106,12 +106,60 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
 
     const size_t w_elems = size_t(w.rows) * size_t(w.cols);
     const bool fits_dq = (dequant_half != nullptr) && (w_elems <= dequant_half_elems);
+    const int dq_align = w.fmt->dequant_rows_h_align();
+    const bool can_i8_fp16_slab =
+        (i8_gemm != nullptr) && (dq_align > 0) && ((w.rows % dq_align) == 0) &&
+        (size_t(dq_align) * size_t(w.cols) * sizeof(__half) <= i8_max_w);
+
+    // Dense INT8 prefill GEMM (Ampere+/RTX 30-50): ~2x Tensor Core throughput and half the weight scratch
+    // vs FP16 dequant_half. Direct dequant_i8 (EXL3, IQ4N) runs at n >= 64 (128 if native GEMM exists);
+    // slabbed dequant_rows_h -> int8_quant_rows (IQ4L, K6T, K5T, K4, Q8ET, ...) runs at n >= 128 before
+    // slower FP16 fused GEMM kernels. ClampedReluSqr down projections pass allow_i8 == false.
+    const int min_i8_n = w.fmt->has_gemm() ? 128 : 64;
+    if (i8_gemm && allow_i8 && n >= min_i8_n && (w.cols % 4) == 0 && (w.rows % 4) == 0 &&
+        w_elems <= i8_max_w && w.rows <= i8_max_rows) {
+        bool w8_ready = false;
+        if (w.fmt->has_dequant_i8() &&
+            (dq_align > 0 ? ((w.rows % dq_align) == 0) : ((w.rows % 128) == 0 && (w.cols % 128) == 0))) {
+            w8_ready = w.fmt->dequant_i8(w, i8_gemm->w8(), i8_sw, s());
+        } else if (i8_dq_slab && dq_align > 0 && (w.rows % dq_align) == 0) {
+            const int slab_rows = int((i8_dq_slab_elems / size_t(w.cols)) / size_t(dq_align) * size_t(dq_align));
+            if (slab_rows >= dq_align) {
+                w8_ready = true;
+                for (int r0 = 0; r0 < w.rows; r0 += slab_rows) {
+                    const int nr = std::min(slab_rows, w.rows - r0);
+                    if (r0 == 0 && nr == w.rows) {
+                        w.fmt->dequant_h(w, i8_dq_slab, s());
+                    } else if (!w.fmt->dequant_rows_h(w, i8_dq_slab, r0, nr, s())) {
+                        w8_ready = false;
+                        break;
+                    }
+                    tqllm_cuda::int8_quant_rows(i8_dq_slab, nr, w.cols, w.cols,
+                                                i8_gemm->w8() + size_t(r0) * size_t(w.cols),
+                                                i8_sw + r0, s());
+                }
+            }
+        }
+        if (w8_ready) {
+            const int step = max_half_step(chunk);
+            if (step <= 0) throw std::runtime_error("nemochonk: projection width exceeds input_half buffer");
+            for (int d = 0; d < n; d += step) {
+                const int nd = std::min(step, n - d);
+                float * out_d = output + size_t(d) * size_t(w.rows);
+                i8_gemm->quant_x(slice_half(d, nd), w.cols, nd, w.cols, s());
+                i8_gemm->gemm_prequant(w.rows, w.cols, nd, reinterpret_cast<int32_t *>(out_d), w.rows, s());
+                tqllm_cuda::int8_i32_to_f32_scaled(reinterpret_cast<const int32_t *>(out_d), out_d,
+                                                   nd, w.rows, i8_sw, i8_gemm->sx(), s());
+            }
+            return;
+        }
+    }
 
     if (w.cols % 64 == 0 && w.fmt->has_gemm()) {
         const int fuse_lim = std::max(1, w.fmt->fused_gemm_cols());
         if (n <= fuse_lim && need <= input_half_elems) {
             if (w.fmt->gemm_f32(w, ensure_half(), output, n, s())) return;
-        } else if (!fits_dq) {
+        } else if (!fits_dq && !can_i8_fp16_slab) {
             const int step = max_half_step(fuse_lim);
             if (step > 0) {
                 bool ok = true;
@@ -127,46 +175,28 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
         }
     }
 
-    // Dense INT8 prefill GEMM (e.g. EXL3 via dequant_i8 on Ampere+/RTX 30-50): ~2x Tensor Core throughput and
-    // half the weight scratch vs FP16 dequant_half. Small batches (n < 64), ClampedReluSqr down projections
-    // (allow_i8 == false), or fallback cases alias i8_gemm->w8() as 128-row FP16 slabs (0 extra VRAM) when !fits_dq.
-    constexpr int kDenseI8MinN = 64;
-    if (i8_gemm && w.fmt->has_dequant_i8() && (w.cols % 128) == 0 && (w.rows % 128) == 0 && w_elems <= i8_max_w) {
-        if (allow_i8 && n >= kDenseI8MinN && w.rows <= i8_max_rows &&
-            w.fmt->dequant_i8(w, i8_gemm->w8(), i8_sw, s())) {
-            const int step = max_half_step(chunk);
-            if (step <= 0) throw std::runtime_error("nemochonk: projection width exceeds input_half buffer");
-            for (int d = 0; d < n; d += step) {
-                const int nd = std::min(step, n - d);
-                float * out_d = output + size_t(d) * size_t(w.rows);
-                i8_gemm->quant_x(slice_half(d, nd), w.cols, nd, w.cols, s());
-                i8_gemm->gemm_prequant(w.rows, w.cols, nd, reinterpret_cast<int32_t *>(out_d), w.rows, s());
-                tqllm_cuda::int8_i32_to_f32_scaled(reinterpret_cast<const int32_t *>(out_d), out_d,
-                                                   nd, w.rows, i8_sw, i8_gemm->sx(), s());
+    // FP16 slab path aliasing i8_gemm->w8() (0 extra VRAM): handles ClampedReluSqr down projections
+    // (allow_i8 == false), small-batch EXL3 (n < 64), and large-n K6T/Q8ET when !fits_dq.
+    if (!fits_dq && can_i8_fp16_slab) {
+        auto * dq_h = reinterpret_cast<__half *>(i8_gemm->w8());
+        const int cap_rows = int(((i8_max_w / sizeof(__half)) / size_t(w.cols)) / size_t(dq_align) * size_t(dq_align));
+        if (cap_rows >= dq_align) {
+            // Convert input_f32 -> input_half once before multi-slab FP16 GEMM when all n rows fit.
+            const __half * pre_xh = input_h;
+            if (!pre_xh && cap_rows < w.rows && n <= max_half_step(n)) {
+                common::f32_to_half(input_f32, input_half, n * w.cols, s());
+                pre_xh = input_half;
+            }
+            for (int r0 = 0; r0 < w.rows; r0 += cap_rows) {
+                const int nr = std::min(cap_rows, w.rows - r0);
+                if (r0 == 0 && nr == w.rows) {
+                    w.fmt->dequant_h(w, dq_h, s());
+                } else if (!w.fmt->dequant_rows_h(w, dq_h, r0, nr, s())) {
+                    throw std::runtime_error("nemochonk: dequant_rows_h refused FP16 slab");
+                }
+                gemm_f16_rows(dq_h, r0, nr, pre_xh, "FP16 slab");
             }
             return;
-        }
-        if (!fits_dq) {
-            auto * dq_h = reinterpret_cast<__half *>(i8_gemm->w8());
-            const int cap_rows = int(((i8_max_w / sizeof(__half)) / size_t(w.cols)) & ~size_t(127));
-            if (cap_rows >= 128) {
-                // Convert input_f32 -> input_half once before multi-slab FP16 GEMM when all n rows fit.
-                const __half * pre_xh = input_h;
-                if (!pre_xh && cap_rows < w.rows && n <= max_half_step(n)) {
-                    common::f32_to_half(input_f32, input_half, n * w.cols, s());
-                    pre_xh = input_half;
-                }
-                for (int r0 = 0; r0 < w.rows; r0 += cap_rows) {
-                    const int nr = std::min(cap_rows, w.rows - r0);
-                    if (r0 == 0 && nr == w.rows) {
-                        w.fmt->dequant_h(w, dq_h, s());
-                    } else if (!w.fmt->dequant_rows_h(w, dq_h, r0, nr, s())) {
-                        throw std::runtime_error("nemochonk: dequant_rows_h refused FP16 slab");
-                    }
-                    gemm_f16_rows(dq_h, r0, nr, pre_xh, "FP16 slab");
-                }
-                return;
-            }
         }
     }
 
