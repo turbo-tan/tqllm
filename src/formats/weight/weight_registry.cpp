@@ -221,4 +221,17 @@ bool WeightFormat::gemm_i8_f32(const Mat & m, const int8_t * xq, const float * x
     if (id < 0 || m.cols % 64) return false;
     return tqllm_cuda::u4h_family_gemm_i8_f32(id, static_cast<const uint8_t *>(m.p), m.aux, xq, xs, xsum, y, m.rows, m.cols, n, s, m.rows, mode);
 }
+bool ContiguousRowsWeightFormat::dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const {
+    if (!m.p || !out || m.rows <= 0 || m.cols <= 0 || row0 < 0 || nrows <= 0 ||
+        row0 >= m.rows || nrows > m.rows - row0) return false;
+    const size_t rb = row_bytes(m.cols);
+    const size_t ab = aux_row_bytes(m.cols);
+    if (!rb || (ab && !m.aux) || (m.aux && !ab)) return false;
+    Mat sub = m;
+    sub.p = static_cast<const uint8_t *>(m.p) + size_t(row0) * rb;
+    sub.aux = m.aux ? (static_cast<const uint8_t *>(m.aux) + size_t(row0) * ab) : nullptr;
+    sub.rows = nrows;
+    dequant_h(sub, out, s);
+    return true;
+}
 }  // namespace tqllm

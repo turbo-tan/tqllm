@@ -487,6 +487,28 @@ int main() {
     check(nemochonk_nvme_spill_tier(false, 100 * kGiB, 100 * kGiB, 75 * kGiB, /*host_tier_active=*/true) == 0,
           "spill_tier: 75% VRAM residency stays at tier 0");
 
+    // Dense INT8 path planner shared by load_weights() and project().
+    check(nemochonk_dense_i8_path(256, 256, 128, true) == NemoChonkDenseI8Path::Direct,
+          "dense_i8_path: X3 256x256 align=128 -> Direct");
+    check(nemochonk_dense_i8_path(192, 256, 128, true) == NemoChonkDenseI8Path::None,
+          "dense_i8_path: X3 non-128 rows -> None");
+    check(nemochonk_dense_i8_path(256, 256, 0, true) == NemoChonkDenseI8Path::Direct &&
+          nemochonk_dense_i8_path(256, 64, 0, true) == NemoChonkDenseI8Path::None,
+          "dense_i8_path: align=0 direct requires 128x128");
+    check(nemochonk_dense_i8_path(64, 128, 1, false) == NemoChonkDenseI8Path::Slab,
+          "dense_i8_path: IQ4L align=1 -> Slab");
+    check(nemochonk_dense_i8_path(64, 128, 16, false) == NemoChonkDenseI8Path::Slab &&
+          nemochonk_dense_i8_path(20, 128, 16, false) == NemoChonkDenseI8Path::None,
+          "dense_i8_path: DenseTiled align=16 enforces row alignment");
+    check(nemochonk_dense_i8_path(64, 128, 0, false) == NemoChonkDenseI8Path::None &&
+          nemochonk_dense_i8_path(6, 128, 1, false) == NemoChonkDenseI8Path::None &&
+          nemochonk_dense_i8_path(64, 6, 1, false) == NemoChonkDenseI8Path::None &&
+          nemochonk_dense_i8_path(0, 128, 1, false) == NemoChonkDenseI8Path::None,
+          "dense_i8_path: rejects unsupported/unaligned/zero shapes");
+    check(nemochonk_mul_div_u64(100u, 3u, 5u) == 60u &&
+          nemochonk_mul_div_u64(std::numeric_limits<uint64_t>::max(), 3u, 5u) > (uint64_t(1) << 62),
+          "mul_div_u64: exact and overflow-safe");
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

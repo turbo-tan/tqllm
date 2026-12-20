@@ -221,15 +221,17 @@ inline size_t nemochonk_indexer_shrink_keep(size_t bank_keep_free, size_t min_de
     return std::min(std::max(bank_keep_free, min_decode_reserve), size_t(64) << 20);
 }
 
+inline constexpr uint64_t nemochonk_mul_div_u64(uint64_t x, uint64_t num, uint64_t den) noexcept {
+    return (x / den) * num + ((x % den) * num) / den;
+}
+
 // Whether the model cannot coexist cleanly in OS page cache alongside a 60%-capped HostExpertTier
 // (lifting the auto HostTier cap from 60% to 88% with O_DIRECT / 75% without, while keeping reserve_bytes free).
 inline constexpr bool nemochonk_host_tier_high_cap(uint64_t model_experts_bytes, uint64_t model_total_bytes,
                                                    uint64_t host_total_ram) noexcept {
     if (host_total_ram == 0) return false;
     const uint64_t peak = model_experts_bytes > model_total_bytes ? model_experts_bytes : model_total_bytes;
-    if (peak > host_total_ram) return true;
-    const uint64_t cap60 = (host_total_ram / 100u) * 60u + ((host_total_ram % 100u) * 60u) / 100u;
-    return model_experts_bytes > cap60 && peak > (host_total_ram - cap60);
+    return peak > host_total_ram || model_experts_bytes > nemochonk_mul_div_u64(host_total_ram, 3u, 5u);
 }
 
 // Whether VRAM covers < 60% of a rank's routed experts (heavy HostTier RAM offload):
@@ -237,8 +239,7 @@ inline constexpr bool nemochonk_host_tier_high_cap(uint64_t model_experts_bytes,
 // - Uses Tier-1 cumulative MTP probability gating even at 0% NVMe spill (avoiding wasted CPU-lane drafts).
 inline constexpr bool nemochonk_heavy_ram_offload(uint64_t vram_bytes, uint64_t total_expert_bytes) noexcept {
     if (total_expert_bytes == 0) return false;
-    const uint64_t thresh60 = (total_expert_bytes / 5u) * 3u + ((total_expert_bytes % 5u) * 3u) / 5u;
-    return vram_bytes < thresh60;
+    return vram_bytes < nemochonk_mul_div_u64(total_expert_bytes, 3u, 5u);
 }
 
 // Classify rank decode-offload regime for adaptive MTP drafting:
@@ -253,7 +254,7 @@ inline constexpr int nemochonk_nvme_spill_tier(bool scan_bypass, uint64_t covere
         if (host_tier_active && nemochonk_heavy_ram_offload(vram_bytes, total_expert_bytes)) return 1;
         return 0;
     }
-    if (total_expert_bytes > 0 && covered_bytes >= (total_expert_bytes / 4u) * 3u + ((total_expert_bytes % 4u) * 3u) / 4u)
+    if (total_expert_bytes > 0 && covered_bytes >= nemochonk_mul_div_u64(total_expert_bytes, 3u, 4u))
         return 1;
     return 2;
 }
@@ -555,7 +556,7 @@ inline size_t nemochonk_idle_drip_batch_bytes(size_t max_slot_bytes, double pcie
     return std::max(max_slot_bytes, clamped);
 }
 
-// Dense EXL3 INT8 prefill policy (--prefill-int8 on|off):
+// Dense INT8 prefill policy (--prefill-int8 on|off):
 //   0  -> force OFF (100% FP16 dequant_h prefill)
 //   1  -> force ON when hardware supports Int8Gemm (sm_80+)
 //  -1  -> default ON on GPUs where Int8Gemm::default_on() is true (RTX 30/40/50)
@@ -564,5 +565,20 @@ inline bool nemochonk_use_prefill_int8(int prefill_int8, bool i8_supported, bool
     if (prefill_int8 == 0) return false;
     if (prefill_int8 == 1) return true;
     return i8_default_on;
+}
+
+enum class NemoChonkDenseI8Path { None, Direct, Slab };
+
+// Format/shape eligibility shared between load_weights() scratch planning and project() dispatch:
+//   Direct -> format implements straight-to-INT8 dequant_i8() (e.g. EXL3, IQ4N)
+//   Slab   -> format implements aligned dequant_rows_h() for L2-warm slab -> int8_quant_rows (e.g. IQ4L, K6T, Q8ET)
+inline constexpr NemoChonkDenseI8Path nemochonk_dense_i8_path(
+    int rows, int cols, int dq_align, bool has_direct_i8) noexcept {
+    if (rows <= 0 || cols <= 0 || (rows % 4) != 0 || (cols % 4) != 0) return NemoChonkDenseI8Path::None;
+    if (has_direct_i8) {
+        const bool ok = dq_align > 0 ? ((rows % dq_align) == 0) : ((rows % 128) == 0 && (cols % 128) == 0);
+        return ok ? NemoChonkDenseI8Path::Direct : NemoChonkDenseI8Path::None;
+    }
+    return (dq_align > 0 && (rows % dq_align) == 0) ? NemoChonkDenseI8Path::Slab : NemoChonkDenseI8Path::None;
 }
 }  // namespace tqllm

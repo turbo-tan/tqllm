@@ -81,11 +81,9 @@ bool NemoChonkCuda::prompt_wants_super_window(int total) const {
     if (total < kNemoChonkSuperMinSingleChunk || !has_mma_m16n8()) return false;
     bool local_has_partial = false;
     const bool can_super = scan_super_moe(local_has_partial);
-    const bool heavy_ram = host_tier_enabled_in_bank &&
-                           nemochonk_heavy_ram_offload(uint64_t(host_tier_vram_bank_b), uint64_t(host_tier_total_experts_b));
-    const bool local_want_multi = local_has_partial && (!host_tier_enabled_in_bank || host_tier_partial_ram || heavy_ram);
-    const bool local_want_single = local_has_partial && (host_tier_partial_ram || heavy_ram) && host_tier_enabled_in_bank &&
-                                   host_tier && bank && effective_sw_transient_slots() >= 2;
+    const bool offload = sw_host_tier_offload();
+    const bool local_want_multi = local_has_partial && (!host_tier_enabled_in_bank || offload);
+    const bool local_want_single = local_has_partial && sw_nvme_wave_slots() > 0;
     const bool local_want = (total > chunk) ? local_want_multi : local_want_single;
     if (!tp || tp->world() <= 1) return can_super && local_want;
     struct Vote { int32_t can; int32_t want; };
@@ -119,9 +117,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
     // Activate layer-outer super-window when cold experts spill to NVMe/disk OR when VRAM holds < 60% of
     // experts under HostTier (avoiding M-fold PCIe/CPU expert re-transfers across multi-chunk prompts).
     // When VRAM holds >= 60% and 100% live in pinned RAM (e.g. Nano 95B on 2x 3090), chunked prefill stays faster.
-    const bool heavy_ram = host_tier_enabled_in_bank &&
-                           nemochonk_heavy_ram_offload(uint64_t(host_tier_vram_bank_b), uint64_t(host_tier_total_experts_b));
-    const bool local_needs_super = local_has_partial && (!host_tier_enabled_in_bank || host_tier_partial_ram || heavy_ram);
+    const bool local_needs_super = local_has_partial && (!host_tier_enabled_in_bank || sw_host_tier_offload());
 
     const size_t free_vram = device_free_bytes();
     const size_t eff_free_vram = free_vram > (unbuilt_bank_b + lazy_idx_b)
@@ -149,7 +145,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
                                          ? 2u * uint64_t(scr_half_est) * uint64_t(stride_est)
                                          : 0u;
     const bool single_mode = (total <= chunk);
-    const bool local_wants_single = single_mode && local_has_partial && (host_tier_partial_ram || heavy_ram) && scr_half_est > 0;
+    const bool local_wants_single = single_mode && local_has_partial && scr_half_est > 0;
 
     auto try_win = [&](uint64_t ring_b, bool single) {
         return nemochonk_choose_super_window(total, chunk, max_win, cfg.hidden, cfg.hc_mult,
@@ -453,9 +449,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         // reads ONLY confirmed-active cold experts of the current MoE layer into free HostTier blocks
         // and both nvme_stage[0..1] pre-wave buffers in parallel with Pass A (mixer + shared FFN).
         // Zero blind reads, zero wasted NVMe I/O, and multi-GPU NVMe stays strictly serialized after R0 relay.
-        const bool heavy_ram = host_tier_enabled_in_bank &&
-                               nemochonk_heavy_ram_offload(uint64_t(host_tier_vram_bank_b), uint64_t(host_tier_total_experts_b));
-        const bool sw_nvme_eligible = host_tier_partial_ram || heavy_ram;
+        const bool sw_nvme_eligible = sw_host_tier_offload();
         const bool can_pass_a_nvme = sp.nvme_stage_ready && sw_nvme_eligible &&
                                      host_tier_enabled_in_bank && host_tier && bank &&
                                      (bank->transient_scratch_slots() >= 2);
@@ -955,6 +949,14 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         throw std::runtime_error("nemochonk: super-window routed experts missing WeightFormat");
                     const int max_cap = std::max(1, int(sp.max_group_ints / size_t(slots_bank)));
                     const int single_step = std::min(sp.batch_cap, max_cap);
+                    const bool mmq_buf_ok = sp.mq_act && sp.d_tiles &&
+                                            tqllm_cuda::mmq_device_tiles_bound(sp.batch_cap, slots_bank, 8) <= sp.tiles_cap;
+                    auto can_mmq = [&](const Mat & m, int cols) {
+                        return mmq_buf_ok && tqllm_cuda::mmq_supports(m.fmt->expert_kernel_id(), cols) &&
+                               tqllm_cuda::mmq_act_bytes(sp.batch_cap, cols) <= sp.mq_act_bytes;
+                    };
+                    const bool u_mmq = can_mmq(u, L);
+                    const bool d_mmq = can_mmq(d, F);
 
                     struct Entry { int slot; int exp_id; size_t beg; size_t end; };
                     bool first_slice = true;
@@ -1011,36 +1013,34 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         }
                         nemochonk_cuda::gather_rows_h(sp.whole_lat_h, sp.d_gather_tok[size_t(buf)],
                                                       sp.d_batch_xh, a_batch, L, s());
-                        auto run_mmq_or_gemm = [&](const Mat & m, int rows, int cols, const __half * xin,
-                                                   __nv_bfloat16 * yout, const char * tag) {
-                            const int fid = m.fmt->gemm_f32_id();
-                            if (sp.mq_act && sp.d_tiles && tqllm_cuda::mmq_supports(fid, cols) &&
-                                tqllm_cuda::mmq_act_bytes(a_batch, cols) <= sp.mq_act_bytes &&
-                                tqllm_cuda::mmq_device_tiles_bound(a_batch, slots_bank, 8) <= sp.tiles_cap) {
-                                const int mode = tqllm_cuda::mmq_act_layout(fid);
-                                tqllm_cuda::mmq_quantize_act(xin, a_batch, cols, sp.mq_act, s(), mode);
-                                if (!tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux,
+                        auto run_proj = [&](const Mat & m, int rows, int cols, const __half * xin,
+                                            __nv_bfloat16 * yout, bool use_mmq, const char * tag) {
+                            bool ok = false;
+                            if (use_mmq) {
+                                const int fid = m.fmt->expert_kernel_id();
+                                tqllm_cuda::mmq_quantize_act(xin, a_batch, cols, sp.mq_act, s(),
+                                                             tqllm_cuda::mmq_act_layout(fid));
+                                ok = tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux,
                                                                  /*tiled=*/false, rows, cols,
                                                                  sp.d_counts[size_t(buf)], h_counts,
                                                                  sp.d_groups[size_t(buf)], cap, slots_bank, /*div=*/1,
-                                                                 sp.mq_act, a_batch, yout, sp.d_tiles, sp.tiles_cap, s())) {
-                                    throw std::runtime_error(std::string("nemochonk: super-window MMQ ") + tag +
-                                                             " GEMM refused " + m.fmt->name());
-                                }
-                                return;
+                                                                 sp.mq_act, a_batch, yout, sp.d_tiles, sp.tiles_cap, s());
+                            } else {
+                                ok = m.fmt->expert_gemm_with_host_counts(m, xin, yout, rows,
+                                                                         sp.d_counts[size_t(buf)], h_counts,
+                                                                         sp.d_groups[size_t(buf)], cap, slots_bank, 1,
+                                                                         /*per_slot_input=*/true, s());
                             }
-                            if (!m.fmt->expert_gemm_with_host_counts(m, xin, yout, rows,
-                                                                     sp.d_counts[size_t(buf)], h_counts,
-                                                                     sp.d_groups[size_t(buf)], cap, slots_bank, 1,
-                                                                     /*per_slot_input=*/true, s())) {
-                                throw std::runtime_error(std::string("nemochonk: super-window ") + tag +
+                            if (!ok) {
+                                throw std::runtime_error(std::string("nemochonk: super-window ") +
+                                                         (use_mmq ? "MMQ " : "") + tag +
                                                          " GEMM refused " + m.fmt->name());
                             }
                         };
-                        run_mmq_or_gemm(u, F, L, sp.d_batch_xh, expert_up_b, "up");
+                        run_proj(u, F, L, sp.d_batch_xh, expert_up_b, u_mmq, "up");
                         nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
                                                                       a_batch * F, cfg.relu_clamp, s());
-                        run_mmq_or_gemm(d, L, F, expert_act_h, expert_down_b, "down");
+                        run_proj(d, L, F, expert_act_h, expert_down_b, d_mmq, "down");
                         nemochonk_cuda::weighted_scatter_add_bf16_f32(expert_down_b, sp.d_scatter_asg[size_t(buf)],
                                                                       sp.whole_weights, sp.whole_lat_acc,
                                                                       a_batch, L, K, s());

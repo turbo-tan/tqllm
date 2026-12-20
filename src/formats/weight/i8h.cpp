@@ -27,7 +27,7 @@ inline void expert_matvec_u4h(int fmt, const Mat & m, const __half * x, __nv_bfl
 }
 constexpr uint32_t ID_Q8E = 1020;
 
-struct I8Common : WeightFormat {
+struct I8Common : ContiguousRowsWeightFormat {
     int max_exact_cols() const override { return 64; }
     int max_batch_cols() const override { return 32; }
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
@@ -54,19 +54,6 @@ struct I8Common : WeightFormat {
     int fused_gemm_cols() const override { return 288; }  // (cols % 64 == 0; checked in gemm_ld)
     size_t row_bytes(int cols) const override { return size_t(cols); }
     Basis basis() const override { return Basis::Plain; }
-    int dequant_rows_h_align() const override { return 1; }
-    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
-        if (!m.p || row0 < 0 || nrows <= 0 || row0 + nrows > m.rows) return false;
-        const size_t rb = row_bytes(m.cols);
-        const size_t ab = aux_row_bytes(m.cols);
-        if (!rb || (m.aux && !ab)) return false;
-        Mat sub = m;
-        sub.p = static_cast<const uint8_t *>(m.p) + size_t(row0) * rb;
-        sub.aux = m.aux ? (static_cast<const uint8_t *>(m.aux) + size_t(row0) * ab) : nullptr;
-        sub.rows = nrows;
-        dequant_h(sub, out, s);
-        return true;
-    }
 };
 
 // I8H (engine id 1000): int8 + FP16 scale per 16 (drafter matrices, int8 LM-head copy, dense Q8_0).

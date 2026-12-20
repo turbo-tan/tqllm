@@ -377,25 +377,19 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
             const bool can_gemm = m.fmt->has_gemm() && (cols % 64) == 0 &&
                                   ((uid >= 0 && uid != 3) || (dt && pid >= 0));
             const int dq_align = m.fmt->dequant_rows_h_align();
-            const bool direct_i8 = m.fmt->has_dequant_i8() && (cols % 4) == 0 && (rows % 4) == 0 &&
-                                   (dq_align > 0 ? ((rows % dq_align) == 0) : ((rows % 128) == 0 && (cols % 128) == 0));
-            // Slabbed INT8 prefill (dequant_rows_h -> int8_quant_rows -> Int8Gemm) brings full-rate Ampere+ IMMA
-            // to dense quant formats without direct dequant_i8 (IQ4L, K6T, K5T, K4, Q8ET, ...).
-            const bool slab_i8 = !direct_i8 && dq_align > 0 && (cols % 4) == 0 && (rows % 4) == 0 &&
-                                 (rows % dq_align) == 0;
-            const bool i8_eligible = direct_i8 || slab_i8;
+            const bool can_slab = dq_align > 0 && (rows % dq_align) == 0;
+            const auto i8_path = nemochonk_dense_i8_path(rows, cols, dq_align, m.fmt->has_dequant_i8());
+            const bool i8_eligible = (i8_path != NemoChonkDenseI8Path::None);
             if (i8_eligible) any_i8_eligible_dense = true;
-            if (i8_eligible && use_i8_dense) {
+            const bool use_i8 = i8_eligible && use_i8_dense;
+            if (use_i8) {
                 const int min_slab = std::max(dq_align, 16);
                 i8_max_w = std::max({i8_max_w, size_t(rows) * size_t(cols),
                                      size_t(min_slab) * size_t(cols) * sizeof(__half)});
                 i8_max_rows = std::max(i8_max_rows, rows);
-                if (slab_i8) need_i8_dq_slab = true;
-                if (dq_align == 0) {
-                    max_dq = std::max(max_dq, size_t(rows) * size_t(cols));
-                    if (!can_gemm) need_perm_dequant = true;
-                }
-            } else {
+                if (i8_path == NemoChonkDenseI8Path::Slab) need_i8_dq_slab = true;
+            }
+            if (!use_i8 || !can_slab) {
                 max_dq = std::max(max_dq, size_t(rows) * size_t(cols));
                 if (!can_gemm) need_perm_dequant = true;
             }
@@ -824,7 +818,7 @@ void NemoChonkCuda::allocate_state() {
         i8_gemm->init(i8_max_w, C * max_in_cols, i8_max_rows, int(C));
         i8_sw = alloc<float>(size_t(i8_max_rows));
         if (need_i8_dq_slab) {
-            // <= 8 MiB FP16 slab stays L2-warm during dequant_rows_h -> int8_quant_rows.
+            // Compact L2-warm FP16 slab (~8 MiB for typical hidden widths) for dequant_rows_h -> int8_quant_rows.
             i8_dq_slab_elems = std::min(i8_max_w, std::max(size_t(4) << 20, size_t(128) * max_in_cols));
             i8_dq_slab = alloc<__half>(i8_dq_slab_elems);
         }
@@ -1051,10 +1045,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         if (tu.type == GGML_X3 || td.type == GGML_X3) any_x3_experts = true;
         const WeightFormat * rfu = wfu ? wfu->runtime_expert_format() : nullptr;
         const WeightFormat * rfd = wfd ? wfd->runtime_expert_format() : nullptr;
-        const int u_mmq_id = rfu ? (rfu->gemm_f32_id() >= 0 ? rfu->gemm_f32_id() : rfu->expert_kernel_id()) : -1;
-        const int d_mmq_id = rfd ? (rfd->gemm_f32_id() >= 0 ? rfd->gemm_f32_id() : rfd->expert_kernel_id()) : -1;
-        if ((u_mmq_id >= 0 && tqllm_cuda::mmq_supports(u_mmq_id, int(tu.ne[0]))) ||
-            (d_mmq_id >= 0 && tqllm_cuda::mmq_supports(d_mmq_id, int(td.ne[0])))) {
+        if (prefill_int8_opt != 0 &&
+            ((rfu && tqllm_cuda::mmq_supports(rfu->expert_kernel_id(), int(tu.ne[0]))) ||
+             (rfd && tqllm_cuda::mmq_supports(rfd->expert_kernel_id(), int(td.ne[0]))))) {
             any_mmq_experts = true;
         }
         moe_res_first_eligible[size_t(mi)] =
@@ -1199,9 +1192,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
     const int world_ranks = std::max(local_ranks, tp ? tp->world() : 1);
     const bool direct_io_ok = host_tier_os_direct_io_supported() && !any_unbuffered_make_slice;
-    const bool true_exceeds_ram =
-        host_ram_bytes() > 0 && std::max(model_all_experts_b, model_total_b) > host_ram_bytes();
     const bool model_exceeds_ram =
+        host_ram_bytes() > 0 && std::max(model_all_experts_b, model_total_b) > host_ram_bytes();
+    const bool high_ht_cap =
         nemochonk_host_tier_high_cap(uint64_t(model_all_experts_b), uint64_t(model_total_b), uint64_t(host_ram_bytes()));
     HostTierPlan ht_plan{};
     size_t cpu_lane_dev_vram = 0;
@@ -1253,7 +1246,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         // MTP has its own larger size class (e.g. MXFP4 MTP beside EXL3 trunk).
         const bool mtp_distinct_cls =
             mtp_enabled && cfg.has_mtp && mtp_slot_b > 0 && first_trunk_slot_b > 0 && mtp_slot_b != first_trunk_slot_b;
-        if (local_ranks > 1 && local_ranks == world_ranks && true_exceeds_ram && cfg.n_layer > 0 && !mtp_distinct_cls) {
+        if (local_ranks > 1 && local_ranks == world_ranks && model_exceeds_ram && cfg.n_layer > 0 && !mtp_distinct_cls) {
             const int mid_layer = cfg.n_layer / 2;
             constexpr double early_w = 1.18;
             constexpr double mtp_w = 0.58;
@@ -1282,8 +1275,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         }
         // Leave ~8 GiB host-OS headroom when model exceeds RAM (e.g. Flash 422B on 128 GiB) so embeddings,
         // page tables, and client processes stay out of swap; chunk-tail packing recovers ~1.95 GiB back.
-        const size_t max_host_reserve = model_exceeds_ram ? (size_t(8) << 30) : (size_t(5) << 30);
-        const size_t min_host_reserve = model_exceeds_ram
+        const size_t max_host_reserve = high_ht_cap ? (size_t(8) << 30) : (size_t(5) << 30);
+        const size_t min_host_reserve = high_ht_cap
                                             ? std::clamp(host_ram_bytes() / 16u, size_t(4) << 30, max_host_reserve)
                                             : (size_t(4) << 30);
         const size_t kPtBytesPerGib =
@@ -1294,7 +1287,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                                  local_ranks, world_ranks, min_bytes, tier_chunk_b,
                                  min_host_reserve, max_host_reserve, kPtBytesPerGib,
                                  ht_env, is_wsl(), rank_tier_w, total_tier_w, 0,
-                                 direct_io_ok, model_exceeds_ram);
+                                 direct_io_ok, high_ht_cap);
         if (ht_plan.elastic_chunks < host_tier_min_viable_chunks) {
             ht_plan.elastic_chunks = 0;
             ht_plan.want_bytes = 0;

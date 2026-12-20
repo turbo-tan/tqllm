@@ -492,7 +492,8 @@ struct NemoChonkCuda final : Engine {
     bool host_tier_partial_ram = false;
     bool host_tier_scan_bypass = false;
     bool host_tier_copy_back = false;
-    int cluster_nvme_spill_tier = 0;  // 0=full RAM, 1=light partial-RAM (>=75% cov), 2=deep NVMe spill (<75% cov)
+    // 0=full RAM (>=60% VRAM), 1=light partial-RAM (>=75% cov) or full-RAM heavy CPU-lane (<60% VRAM), 2=deep NVMe spill
+    int cluster_nvme_spill_tier = 0;
     bool has_cluster_nvme_spill() const noexcept { return cluster_nvme_spill_tier > 0; }
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
@@ -731,8 +732,25 @@ struct NemoChonkCuda final : Engine {
     static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {
         return fmt && (type == GGML_MXFP4 || type == GGML_X3 || fmt->expert_kernel_id() >= 0);
     }
-    int sw_nvme_wave_slots() const noexcept {
-        return (bank && host_tier_partial_ram && host_tier_enabled_in_bank && host_tier)
+    uint64_t current_vram_bank_bytes() const {
+        if (!bank) return uint64_t(host_tier_vram_bank_b);
+        uint64_t bytes = 0;
+        const size_t n = std::min(moe_slot_bytes.size(), size_t(n_local_moe));
+        for (size_t mi = 0; mi < n; ++mi) {
+            const int sl = bank->slots(int(mi));
+            if (sl > 0 && moe_slot_bytes[mi] > 0) bytes += uint64_t(sl) * uint64_t(moe_slot_bytes[mi]);
+        }
+        return bytes > 0 ? bytes : uint64_t(host_tier_vram_bank_b);
+    }
+    bool host_tier_heavy_ram() const {
+        return host_tier_enabled_in_bank &&
+               nemochonk_heavy_ram_offload(current_vram_bank_bytes(), uint64_t(host_tier_total_experts_b));
+    }
+    bool sw_host_tier_offload() const {
+        return host_tier_partial_ram || host_tier_heavy_ram();
+    }
+    int sw_nvme_wave_slots() const {
+        return (bank && sw_host_tier_offload() && host_tier_enabled_in_bank && host_tier)
                    ? (effective_sw_transient_slots() / 2)
                    : 0;
     }

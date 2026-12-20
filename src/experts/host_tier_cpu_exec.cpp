@@ -1515,10 +1515,9 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     const float limit = desc.swiglu_limit;
     const float rclamp = desc.relu_clamp;
     const bool relu_sqr = (desc.activation == HostTierMoeAct::ClampedReluSqr);
-    const bool use_sparse_down = desc.down_col_major && relu_sqr && rd.kind == ProjKind::KQuant &&
-                                 rd.type == cpu::kMxfp4Split;
-    const bool fuse_relu_s1 = !has_gate && relu_sqr &&
-                              (ru.kind == ProjKind::KQuant || ru.kind == ProjKind::IqBank);
+    // resolve_layer() already validates down_col_major (sparse MXFP4 + ClampedReluSqr) and gate-free ClampedReluSqr.
+    const bool use_sparse_down = desc.down_col_major;
+    const bool fuse_relu_s1 = relu_sqr && (ru.kind == ProjKind::KQuant || ru.kind == ProjKind::IqBank);
     const bool d_mxfp4 = (rd.kind == ProjKind::KQuant && rd.type == cpu::kMxfp4Split && (F_ & 63) == 0);
     // Fuse Stage 2 ClampedReluSqr + Q8 activation quantization directly into Stage 1 while activations stay hot in L1D,
     // avoiding gu_/act_ DRAM traffic and eliminating the Stage 2 barrier completely.
@@ -1598,31 +1597,31 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             const int x_base = is_up ? up_x_base : 0;
             auto get_xq = [&](int k) { return &kq_x_[size_t(x_base + grp.tok[k])]; };
             auto get_xf = [&](int k) { return x_f32 + size_t(grp.tok[k]) * size_t(H_); };
+            const int rc = r1 - r0;
+            float * dst_base = nullptr;
+            size_t dst_stride = 0;
             if (fuse_q8_s1) {
-                const int rc = r1 - r0;
                 thread_local std::vector<float> tl_act;
                 const size_t need = size_t(grp.nt) * size_t(rc);
                 if (tl_act.size() < need) tl_act.resize(need);
-                auto get_tmp = [&](int k) { return tl_act.data() + size_t(k) * size_t(rc); };
-                if (rp.kind == ProjKind::IqBank) run_iq_bank_rows(rp, W, A, H_, r0, r1, grp.nt, get_xq, get_xf, get_tmp);
-                else run_kq_rows(rp.type, W, A, H_, r0, r1, grp.nt, get_xq, get_tmp);
-                for (int k = 0; k < grp.nt; ++k) {
-                    float * dst = get_tmp(k);
-                    clamped_relu_sqr_range(dst, dst, rc, rclamp);
-                    cpu::quantize_x_range(dst, r0, rc, kq_a_[size_t(grp.off + k)]);
-                }
+                dst_base = tl_act.data();
+                dst_stride = size_t(rc);
             } else if (fuse_relu_s1) {
-                auto get_act = [&](int k) { return act_.data() + size_t(grp.off + k) * size_t(F_) + size_t(r0); };
-                if (rp.kind == ProjKind::IqBank) run_iq_bank_rows(rp, W, A, H_, r0, r1, grp.nt, get_xq, get_xf, get_act);
-                else run_kq_rows(rp.type, W, A, H_, r0, r1, grp.nt, get_xq, get_act);
-                for (int k = 0; k < grp.nt; ++k) {
-                    float * dst = get_act(k);
-                    clamped_relu_sqr_range(dst, dst, r1 - r0, rclamp);
-                }
+                dst_base = act_.data() + size_t(grp.off) * size_t(F_) + size_t(r0);
+                dst_stride = size_t(F_);
             } else {
-                auto get_y = [&](int k) { return gu_.data() + size_t(grp.off + k) * 2u * size_t(F_) + size_t(half_off + r0); };
-                if (rp.kind == ProjKind::IqBank) run_iq_bank_rows(rp, W, A, H_, r0, r1, grp.nt, get_xq, get_xf, get_y);
-                else run_kq_rows(rp.type, W, A, H_, r0, r1, grp.nt, get_xq, get_y);
+                dst_base = gu_.data() + size_t(grp.off) * 2u * size_t(F_) + size_t(half_off + r0);
+                dst_stride = 2u * size_t(F_);
+            }
+            auto get_dst = [&](int k) { return dst_base + size_t(k) * dst_stride; };
+            if (rp.kind == ProjKind::IqBank) run_iq_bank_rows(rp, W, A, H_, r0, r1, grp.nt, get_xq, get_xf, get_dst);
+            else run_kq_rows(rp.type, W, A, H_, r0, r1, grp.nt, get_xq, get_dst);
+            if (fuse_relu_s1) {
+                for (int k = 0; k < grp.nt; ++k) {
+                    float * dst = get_dst(k);
+                    clamped_relu_sqr_range(dst, dst, rc, rclamp);
+                    if (fuse_q8_s1) cpu::quantize_x_range(dst, r0, rc, kq_a_[size_t(grp.off + k)]);
+                }
             }
         }
     });
@@ -1716,7 +1715,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         return;
     }
 
-    if (!fuse_q8_s1) {
+    if (!fuse_q8_s1 && (!fuse_relu_s1 || rd.uses_q8 || rd.kind == ProjKind::X3)) {
         if (rd.uses_q8 && int(kq_a_.size()) < total_flat) kq_a_.resize(size_t(total_flat));
         if (rd.kind != ProjKind::X3 && !rd.needs_qk && total_flat <= threads_ && F_ >= 512 && (F_ % 256) == 0) {
             const int s2_blks = F_ / 256;
@@ -1787,7 +1786,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             auto get_y = [&](int k) { return ytmp[k]; };
             if (rd.kind == ProjKind::IqBank) {
                 run_iq_bank_rows(rd, W, A, F_, r0, r0 + rc, grp.nt, get_xq,
-                                 [&](int k) { return act_.empty() ? nullptr : (act_.data() + size_t(grp.off + k) * size_t(F_)); },
+                                 [&](int k) { return rd.uses_q8 ? nullptr : (act_.data() + size_t(grp.off + k) * size_t(F_)); },
                                  get_y);
             } else {
                 run_kq_rows(rd.type, W, A, F_, r0, r0 + rc, grp.nt, get_xq, get_y);

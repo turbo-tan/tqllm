@@ -529,13 +529,13 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         if (host_tier && !host_tier_fitted_once) fit_host_tier();
         rebalance_host_tier_across_ranks();
         {
+            const uint64_t vram_b = current_vram_bank_bytes();
             const uint64_t ht_att_b = (host_tier && host_tier_enabled_in_bank)
                                           ? uint64_t(host_tier->attached_chunks()) * uint64_t(host_tier->chunk_bytes())
                                           : 0u;
-            const bool ht_active = (host_tier != nullptr && host_tier_enabled_in_bank && ht_att_b > 0);
             int32_t local_spill = nemochonk_nvme_spill_tier(
-                host_tier_scan_bypass, uint64_t(host_tier_vram_bank_b) + ht_att_b,
-                uint64_t(host_tier_total_experts_b), uint64_t(host_tier_vram_bank_b), ht_active);
+                host_tier_scan_bypass, vram_b + ht_att_b,
+                uint64_t(host_tier_total_experts_b), vram_b, /*host_tier_active=*/ht_att_b > 0);
             if (tp) {
                 std::vector<int32_t> all_spill(size_t(tp->world()), 0);
                 tp->ctl_all_gather(&local_spill, all_spill.data(), sizeof(local_spill));

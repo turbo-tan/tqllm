@@ -906,7 +906,8 @@ public:
     int dequant_rows_h_align() const override { return 128; }
     bool dequant_rows_h(const Mat& m, __half* out, int row0, int nrows, cudaStream_t s) const override {
         const auto* d = static_cast<const X3Desc*>(m.aux);
-        if (!d || row0 < 0 || nrows <= 0 || row0 + nrows > m.rows || row0 % 128 || nrows % 128) return false;
+        if (!d || !out || m.rows <= 0 || row0 < 0 || nrows <= 0 || row0 >= m.rows || nrows > m.rows - row0 ||
+            (row0 % 128) != 0 || (nrows % 128) != 0) return false;
         int off = 0;
         for (const X3Part& p : d->parts) {
             const int a = std::max(row0, off), b = std::min(row0 + nrows, off + p.rows);

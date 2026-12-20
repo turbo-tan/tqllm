@@ -1028,7 +1028,6 @@ void test_iq2xxs_clamped_relu_sqr_fused_q8() {
     for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.01f;
 
     HostTierCpuExec exec1(H, F, 1), exec4(H, F, 4);
-    auto bf2f = [](uint16_t b) { const uint32_t u = uint32_t(b) << 16; float f; std::memcpy(&f, &u, 4); return f; };
 
     for (int ne_case : {1, 3, 6}) {
         std::vector<HostTierCpuAssignment> asgs;
@@ -1086,6 +1085,43 @@ void test_iq2xxs_clamped_relu_sqr_fused_q8() {
         }
         if (rc < 1e-4f) check(max_v < 1e-6f, "2-mat IQ2_XXS tiny rclamp clamps output");
         else check(max_v > 1e-4f, "2-mat IQ2_XXS large rclamp preserves signal");
+    }
+
+    // Also cover act_block == 32 fused Stage 1+2 (non-sparse MXFP4 down) with both (F & 63) == 0 (d_mxfp4=true)
+    // and (F & 63) == 32 (d_mxfp4=false), ensuring 1t == 4t bit-identity and finite signal.
+    for (int f_mx : {512, 544}) {
+        const size_t muw = size_t(f_mx) * size_t(H / 2), mua = size_t(f_mx) * size_t(H / 32);
+        const size_t mdw = size_t(H) * size_t(f_mx / 2), mda = size_t(H) * size_t(f_mx / 32);
+        std::vector<char> mblk(muw + mua + mdw + mda, 0);
+        auto fill_mx = [&](uint8_t * w, size_t wb, uint8_t * a, size_t ab) {
+            for (size_t i = 0; i < wb; ++i) w[i] = uint8_t(lcg() >> 24);
+            std::memset(a, 125, ab);
+        };
+        auto * mp = reinterpret_cast<uint8_t *>(mblk.data());
+        fill_mx(mp, muw, mp + muw, mua);
+        fill_mx(mp + muw + mua, mdw, mp + muw + mua + mdw, mda);
+        HostTierCpuLayerDesc d_mx{};
+        d_mx.up_type = GGML_MXFP4;
+        d_mx.down_type = GGML_MXFP4;
+        d_mx.piece[2] = muw; d_mx.piece[3] = mua;
+        d_mx.piece[4] = mdw; d_mx.piece[5] = mda;
+        d_mx.activation = HostTierMoeAct::ClampedReluSqr;
+        d_mx.relu_clamp = 16.0f;
+        d_mx.down_col_major = false;
+        check(HostTierCpuExec::supports_layer(d_mx, H, f_mx), "supports non-sparse 2-mat MXFP4 ClampedReluSqr");
+        HostTierCpuExec mx1(H, f_mx, 1), mx4(H, f_mx, 4);
+        std::vector<HostTierCpuAssignment> masg{{0, 0, 0, mblk.data()}, {1, 1, 0, mblk.data()}, {2, 2, 0, mblk.data()}};
+        std::vector<uint16_t> mo1(3u * size_t(H), 0xA5A5u), mo4(3u * size_t(H), 0x5A5Au);
+        mx1.run(d_mx, x.data(), N_TOK, masg.data(), 3, mo1.data());
+        mx4.run(d_mx, x.data(), N_TOK, masg.data(), 3, mo4.data());
+        check(mo1 == mo4, "2-mat MXFP4 act_block=32 fused Stage 1+2 1t == 4t bit-identical");
+        float max_mx = 0.0f;
+        for (uint16_t v : mo4) {
+            const float f = bf2f(v);
+            check(std::isfinite(f), "2-mat MXFP4 act_block=32 fused output finite");
+            max_mx = std::max(max_mx, std::fabs(f));
+        }
+        check(max_mx > 1e-4f, "2-mat MXFP4 act_block=32 fused output non-trivial");
     }
 }
 

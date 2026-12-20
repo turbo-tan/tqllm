@@ -27,7 +27,7 @@ namespace tqllm {
 
 namespace {
 
-bool host_model_exceeds_ram(size_t model_experts_b, size_t model_total_b) noexcept {
+bool host_tier_high_cap(size_t model_experts_b, size_t model_total_b) noexcept {
     return nemochonk_host_tier_high_cap(uint64_t(model_experts_b), uint64_t(model_total_b), uint64_t(host_ram_bytes()));
 }
 
@@ -292,10 +292,10 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, host_tier_total_experts_b,
                                                                cb ? host_tier_vram_bank_b : 0u);
     const bool partial_ram = disjoint_cb || true_partial_ram;
-    const bool model_exceeds_ram = host_model_exceeds_ram(host_tier_model_experts_b, host_tier_model_total_b);
+    const bool high_ht_cap = host_tier_high_cap(host_tier_model_experts_b, host_tier_model_total_b);
     const bool discard_pages = host_tier_should_discard_pages(
         partial_ram, attached_bytes, host_tier_total_experts_b,
-        host_tier_model_experts_b, host_ram_bytes(), model_exceeds_ram);
+        host_tier_model_experts_b, host_ram_bytes(), high_ht_cap);
 
     // Commit tier + bank state BEFORE exposing policy flags so a throw never leaves stale flags active.
     host_tier->set_frequency_admission(true_partial_ram);
@@ -351,8 +351,8 @@ void NemoChonkCuda::fit_host_tier() {
         } else {
             // Reclaim clean GGUF page cache left over from load_weights() before faulting GiBs of 2 MiB THP
             // chunks so Linux allocates contiguous hugepages immediately without synchronous compaction or swap.
-            const bool model_exceeds_ram = host_model_exceeds_ram(host_tier_model_experts_b, host_tier_model_total_b);
-            if (first_fit && model_exceeds_ram) {
+            const bool high_ht_cap = host_tier_high_cap(host_tier_model_experts_b, host_tier_model_total_b);
+            if (first_fit && high_ht_cap) {
                 for (const auto & m : maps) {
                     if (m) (void) m->discard_pages();
                 }

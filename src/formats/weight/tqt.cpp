@@ -139,7 +139,7 @@ using TqtExperts = TqtExpertsTmpl<8, GGML_TQT>;
 using Tqt3Experts = TqtExpertsTmpl<6, GGML_TQT3>;
 using Tqt2Experts = TqtExpertsTmpl<4, GGML_TQT2>;
 
-struct Tqt final : WeightFormat {
+struct Tqt final : ContiguousRowsWeightFormat {
     const char * name() const override { return "TQT"; }
     Basis basis() const override { return Basis::Tq4Rot128; }
     int max_matvec_cols() const override { return 16; }  // single-request tree verify up to 16 nodes (as TQ4)
@@ -165,11 +165,6 @@ struct Tqt final : WeightFormat {
     void dequant_h(const Mat & m, __half * out, cudaStream_t st) const override {
         tqllm_cuda::tqt_dequant_h(w(m), s(m), out, m.rows, m.cols, st);
     }
-    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t st) const override {
-        tqllm_cuda::tqt_dequant_h(w(m) + size_t(row0) * row_bytes(m.cols), s(m) + size_t(row0) * (m.cols / 128), out, nrows,
-                                    m.cols, st);
-        return true;
-    }
     // native prefill GEMM (as TQ4): chunks below the cuBLAS crossover and the FP16 path without an FP16 weight copy
     bool has_gemm() const override { return tqllm::has_mma_m16n8(); }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t st) const override {
@@ -190,7 +185,7 @@ struct Tqt final : WeightFormat {
 
 // Dense TQT3 (GGUF 308 + tqllm.tqt3.code = "tqt3-c1-v1"): TQ4's rotated basis for dense models; routed experts
 // use expert_format() -> Tqt3Experts (Basis::Plain) so MoE engines stay unchanged.
-struct Tqt3 final : WeightFormat {
+struct Tqt3 final : ContiguousRowsWeightFormat {
     const char * name() const override { return "TQT3"; }
     Basis basis() const override { return Basis::Tq4Rot128; }
     int max_matvec_cols() const override { return 16; }
@@ -215,12 +210,6 @@ struct Tqt3 final : WeightFormat {
     size_t aux_row_bytes(int cols) const override { return size_t(cols / 128) * 2u; }
     void dequant_h(const Mat & m, __half * out, cudaStream_t st) const override {
         tqllm_cuda::tqt3_dequant_h(w(m), s(m), out, m.rows, m.cols, st);
-    }
-    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t st) const override {
-        tqllm_cuda::tqt3_dequant_h(w(m) + size_t(row0) * row_bytes(m.cols),
-                                   s(m) + size_t(row0) * size_t(m.cols / 128),
-                                   out, nrows, m.cols, st);
-        return true;
     }
     bool has_gemm() const override { return tqllm::has_mma_m16n8(); }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t st) const override {

@@ -281,6 +281,13 @@ struct WeightFormat {
     virtual const std::vector<Mat> * parts() const { return nullptr; }
 };
 
+// Base for WeightFormat implementations with contiguous row-major storage (p + r0 * row_bytes, aux + r0 * aux_row_bytes):
+// inherits 1-row-aligned dequant_rows_h() with overflow-safe range and aux-pointer validation.
+struct ContiguousRowsWeightFormat : WeightFormat {
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override;
+};
+
 // Format that loads GGUF type `gguf_type`, or null. The loaded Mat may point at a different (runtime) format,
 // e.g. Q4_0 loads as W4S when every 128-group shares one scale.
 const WeightFormat * weight_format(uint32_t gguf_type);

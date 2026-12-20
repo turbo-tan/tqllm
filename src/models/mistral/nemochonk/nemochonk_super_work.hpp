@@ -477,35 +477,48 @@ struct NemoChonkSuperWork {
         return false;
     }
 
-    // Attach MMQ INT8 activation + tile-list scratch for Pass B (0 extra VRAM when aliasing i8_gemm->w8()).
+    // Attach MMQ INT8 activation + tile-list scratch for Pass B.
+    // Sub-aliases both mq_act and d_tiles inside alias_mq_buf (e.g. i8_gemm->w8()) when large enough (0 extra VRAM).
     void attach_mmq_scratch(size_t need_mq_b, int need_tiles, void * alias_mq_buf, size_t alias_mq_bytes,
                             size_t free_v, size_t need_pad) noexcept {
         if (need_mq_b == 0 || need_tiles <= 0) return;
         const size_t tiles_b = size_t(need_tiles) * sizeof(int2);
+        const size_t aligned_mq = (need_mq_b <= std::numeric_limits<size_t>::max() - 255u)
+                                      ? ((need_mq_b + 255u) & ~size_t(255u))
+                                      : 0u;
+        if (alias_mq_buf && aligned_mq > 0 && alias_mq_bytes >= aligned_mq &&
+            (alias_mq_bytes - aligned_mq) >= tiles_b) {
+            mq_act = alias_mq_buf;
+            mq_act_bytes = need_mq_b;
+            d_tiles = reinterpret_cast<int2 *>(static_cast<char *>(alias_mq_buf) + aligned_mq);
+            tiles_cap = need_tiles;
+            return;
+        }
+        const size_t headroom = (free_v > need_pad) ? (free_v - need_pad) : 0u;
         void * p_act = nullptr;
         NemoChonkAlloc tmp_act;
         if (alias_mq_buf && alias_mq_bytes >= need_mq_b) {
+            if (headroom < tiles_b) return;
             p_act = alias_mq_buf;
-        } else if (free_v > need_pad + need_mq_b + tiles_b) {
-            if (cudaMalloc(&p_act, need_mq_b) == cudaSuccess && p_act) {
-                tmp_act.reset(p_act);
-            } else {
-                (void)cudaGetLastError();
-                p_act = nullptr;
-            }
-        }
-        if (!p_act) return;
-        void * p_tiles = nullptr;
-        if (cudaMalloc(&p_tiles, tiles_b) == cudaSuccess && p_tiles) {
-            mq_act_mem = std::move(tmp_act);
-            d_tiles_mem.reset(p_tiles);
-            mq_act = p_act;
-            mq_act_bytes = need_mq_b;
-            d_tiles = static_cast<int2 *>(p_tiles);
-            tiles_cap = need_tiles;
         } else {
-            (void)cudaGetLastError();
+            if (headroom < need_mq_b || (headroom - need_mq_b) < tiles_b) return;
+            if (cudaMalloc(&p_act, need_mq_b) != cudaSuccess || !p_act) {
+                (void)cudaGetLastError();
+                return;
+            }
+            tmp_act.reset(p_act);
         }
+        void * p_tiles = nullptr;
+        if (cudaMalloc(&p_tiles, tiles_b) != cudaSuccess || !p_tiles) {
+            (void)cudaGetLastError();
+            return;
+        }
+        mq_act_mem = std::move(tmp_act);
+        d_tiles_mem.reset(p_tiles);
+        mq_act = p_act;
+        mq_act_bytes = need_mq_b;
+        d_tiles = static_cast<int2 *>(p_tiles);
+        tiles_cap = need_tiles;
     }
 };
 
