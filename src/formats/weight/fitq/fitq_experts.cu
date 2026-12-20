@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "device_caps.hpp"
+#include "fitq_kernels.cuh"
 #include "fitq_act.cuh"
 #include "quant_kernels.cuh"
 
@@ -13,8 +14,7 @@ using tqllm_cuda::kDedupCols;
 using tqllm_cuda::kDedupStride;
 
 void require_fitq_mma() {
-    if (!has_mma_m16n8())
-        throw std::runtime_error("FITQ experts require sm_80 or newer; use the TQ_XS GGUF");
+    require_fitq_s8("FITQ experts");
 }
 
 __device__ __forceinline__ void load_scales4(const __half * scale, int r0, float (&sc)[4]) {
@@ -306,7 +306,7 @@ __device__ __forceinline__ void dedup_mma_warp(
         loader.load(k, lane, a0, a1, a2, a3);
         const uint32_t b0 = col_ok ? __ldg(x_row + (k << 3)) : 0u;
         const uint32_t b1 = col_ok ? __ldg(x_row + (k << 3) + 4) : 0u;
-        tqllm_dev::mma_s8(sums, a0, a1, a2, a3, b0, b1);
+        fitq_mma_s8(sums, a0, a1, a2, a3, b0, b1);
     }
 }
 
@@ -675,7 +675,7 @@ __device__ __forceinline__ void grouped_mma_warp(const Mat & m, A8Act act, const
         for (int j = 0; j < expert_tile / 8; ++j) {
             const uint32_t b0 = x_col[j] ? __ldg(x_col[j] + (k << 3)) : 0u;
             const uint32_t b1 = x_col[j] ? __ldg(x_col[j] + (k << 3) + 4) : 0u;
-            tqllm_dev::mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
+            fitq_mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
         }
     }
 }

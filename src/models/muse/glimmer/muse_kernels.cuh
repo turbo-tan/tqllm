@@ -18,6 +18,7 @@ enum class PrepOut : int {
     F16Tq4Rot128 = 3,
 };
 
+static constexpr int kAttnSplitScratchRows = 16;
 static constexpr int kAttnDecodeMaxSplits = 64;
 static constexpr int kAttnDecodeSplitStride = 132;
 static constexpr int kArgmaxBlocks = 256;

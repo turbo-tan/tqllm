@@ -33,6 +33,7 @@ inline bool returns_reasoning(const std::string & body) {
 inline size_t orphan_tool_tail(std::string_view t, bool partial = false) {
     static constexpr std::string_view closers[] = {
         "</" "parameter>", "</" "function>", "</" "tool_call>",
+        "</atem:parameter>", "</atem:invoke>", "</atem:function_calls>",
         "</ parameter>", "</ invoke>", "</ calls>",
         "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C parameter>",
         "</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke>",

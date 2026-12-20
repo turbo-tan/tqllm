@@ -644,6 +644,7 @@ int main(int argc, char ** argv) {
             so.think_open.clear();
             so.think_close.clear();
             so.think_off = " to=user<|message|>";
+            so.think_off_without_tools = true;
         }
         std::string plugins_json;  // /health "plugins" (only when --plugin was given)
 #if !TQLLM_WITH_CUDA

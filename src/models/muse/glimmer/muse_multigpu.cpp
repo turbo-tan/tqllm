@@ -183,6 +183,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     std::vector<size_t> dev_free(size_t(W), 0);
     std::map<int, int> dev_dup_count;
     for (int d : chosen_devs) ++dev_dup_count[d];
+    const bool allow_volta_kv = (W == 1);
 
     for (int r = 0; r < W; ++r) {
         const int d = chosen_devs[size_t(r)];
@@ -193,7 +194,8 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         if (prop.major < 7) {
             throw std::runtime_error("muse: GPU " + std::to_string(d) + " requires compute capability 7.0+");
         }
-        if ((k_bits_ != 16 || v_bits_ != 16) && prop.major < 8) {
+        const bool volta_kv_trial = allow_volta_kv && prop.major == 7 && prop.minor == 0;
+        if ((k_bits_ != 16 || v_bits_ != 16) && prop.major < 8 && !volta_kv_trial) {
             throw std::runtime_error("muse: KV format '" + kv_format_opt_ +
                                      "' requires head_dim=128 on sm_80+ (use -ctk bf16 -ctv bf16)");
         }

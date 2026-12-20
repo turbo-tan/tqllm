@@ -91,7 +91,7 @@ void p8_gemv(const Mat & m, A8Act act, int tokens, int * accum, void * out, A8Ou
 }
 
 void mma_p8(const Mat & m, A8Act a, int n, int tile, int splits, int * out, cudaStream_t s) {
-    tqllm::require_mma("FITQ mma");
+    require_fitq_s8("FITQ mma");
     const bool aligned_k = (m.cols & 31) == 0;
     const dim3 grid((m.rows + 63) / 64, (n + tile - 1) / tile, splits);
     if (tile == 8) {

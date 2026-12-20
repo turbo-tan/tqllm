@@ -44,6 +44,7 @@ __device__ __forceinline__ float muse_wht32(float v, int lane) {
 
 #include "muse_kv_q4.cuh"
 #include "muse_attn_tc.cuh"
+#include "muse_attn_tc_volta.cuh"
 
 template <int K_BITS, int V_BITS>
 void launch_prep_qkv_quant(const bf16 * q_in, size_t q_in_stride,
@@ -93,14 +94,40 @@ void launch_attn_hd128_quant(const bf16 * q, const void * kc, const void * vc,
     }
 
     const int eff_seq = std::max(1, seq_hint);
+    if (muse_dev_is_sm70()) {
+        const int n_splits = std::clamp((eff_seq + 63) / 64, 4, 24);
+        constexpr int scratch_rows = tqllm_muse::kAttnSplitScratchRows;
+        const size_t row_elems = size_t(n_head) * 128u;
+        for (int row_offset = 0; row_offset < rows; row_offset += scratch_rows) {
+            const int chunk_rows = std::min(rows - row_offset, scratch_rows);
+            const size_t offset = size_t(row_offset) * row_elems;
+            const int q_blocks = (chunk_rows * gqa + 31) / 32;
+            const dim3 tc_grid{unsigned(n_splits), unsigned(n_head_kv), unsigned(q_blocks)};
+            muse_attn_decode_tc_volta_split_hd128_k<K_BITS, V_BITS><<<tc_grid, 128, 0, s>>>(
+                q + offset, kc, vc, kc_s, vc_s, part, dpos, chunk_rows, n_head, n_head_kv,
+                n_splits, row_offset, scale, 0, 0);
+            tqllm_muse::attention_hd128_merge_gate(part, gate + size_t(row_offset) * gate_stride, gate_stride,
+                                                 static_cast<char *>(out) + offset * sizeof(bf16),
+                                                 chunk_rows, n_head, n_splits, mode, s);
+        }
+        return;
+    }
     const int n_splits = std::clamp((eff_seq + 15) / 16, 4, kAttnDecodeMaxSplits);
     const int gqa_chunks = (gqa + 15) / 16;
     const int threads = std::min(gqa, 16) * 32;
-    const dim3 split_grid(unsigned(n_splits), unsigned(n_head_kv * gqa_chunks), unsigned(rows));
-    muse_attn_decode_split_hd128_quant_k<K_BITS, V_BITS><<<split_grid, unsigned(threads), 0, s>>>(
-        q, kc, vc, kc_s, vc_s, part, dpos, n_head, n_head_kv, gqa_chunks, n_splits, scale);
-
-    tqllm_muse::attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
+    constexpr int scratch_rows = tqllm_muse::kAttnSplitScratchRows;
+    const size_t row_elems = size_t(n_head) * 128u;
+    for (int row_offset = 0; row_offset < rows; row_offset += scratch_rows) {
+        const int chunk_rows = std::min(rows - row_offset, scratch_rows);
+        const size_t offset = size_t(row_offset) * row_elems;
+        const dim3 split_grid(unsigned(n_splits), unsigned(n_head_kv * gqa_chunks), unsigned(chunk_rows));
+        muse_attn_decode_split_hd128_quant_k<K_BITS, V_BITS><<<split_grid, unsigned(threads), 0, s>>>(
+            q + offset, kc, vc, kc_s, vc_s, part, dpos, n_head, n_head_kv, gqa_chunks,
+            n_splits, row_offset, scale);
+        tqllm_muse::attention_hd128_merge_gate(part, gate + size_t(row_offset) * gate_stride, gate_stride,
+                                             static_cast<char *>(out) + offset * sizeof(bf16),
+                                             chunk_rows, n_head, n_splits, mode, s);
+    }
 }
 
 }  // namespace

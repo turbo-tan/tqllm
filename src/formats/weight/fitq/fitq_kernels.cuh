@@ -1,9 +1,53 @@
 #pragma once
 
+#include "common.cuh"
+#include "device_caps.hpp"
 #include "fitq.hpp"
 #include "fitq_codes.cuh"
 
 namespace tqllm::fitq {
+
+inline bool fitq_s8_supported() {
+    const auto caps = tqllm::device_caps();
+    return caps.mma_m16n8 || caps.dp4a;
+}
+
+inline void require_fitq_s8(const char * what) {
+    if (!fitq_s8_supported()) {
+        throw std::runtime_error(std::string(what) + " requires sm_61+ (dp4a or INT8 MMA)");
+    }
+}
+
+// Exact bit-for-bit INT32 emulation of mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+// using hardware __dp4a + warp shuffles on Volta/Turing (cc < 80).
+// On sm_80+, dispatches directly to tqllm_dev::mma_s8.
+__device__ __forceinline__ void fitq_mma_s8(
+    int (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1
+) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const int t = int(threadIdx.x) & 3;
+    const int c_lo = t * 2;
+    const int c_hi = c_lo + 1;
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        const int src = n * 4 + t;
+        const uint32_t bn0 = __shfl_sync(0xffffffffu, b0, src);
+        const uint32_t bn1 = __shfl_sync(0xffffffffu, b1, src);
+        int s0 = __dp4a(int(a0), int(bn0), 0);
+        s0 = __dp4a(int(a2), int(bn1), s0);
+        int s1 = __dp4a(int(a1), int(bn0), 0);
+        s1 = __dp4a(int(a3), int(bn1), s1);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+        s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+        if (n == c_lo) { c[0] += s0; c[2] += s1; }
+        if (n == c_hi) { c[1] += s0; c[3] += s1; }
+    }
+#else
+    tqllm_dev::mma_s8(c, a0, a1, a2, a3, b0, b1);
+#endif
+}
 
 __device__ __forceinline__ const uint8_t * in_signs(const FitqSlot & h) {
     return reinterpret_cast<const uint8_t *>(&h + 1);

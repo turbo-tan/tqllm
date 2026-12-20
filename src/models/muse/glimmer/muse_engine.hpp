@@ -41,6 +41,7 @@ namespace mk = tqllm_muse;
 
 static constexpr int kGraphBucketStep = 256;
 static constexpr int kMaxVerifyN = 16;
+static_assert(kMaxVerifyN >= mk::kAttnSplitScratchRows);
 
 inline void ck(cudaError_t e) {
     if (e != cudaSuccess) {

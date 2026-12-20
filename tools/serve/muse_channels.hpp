@@ -1,6 +1,7 @@
 #pragma once
 // Muse-Glimmer-1.5 multi-channel output parsing:
 //   <|start|>assistant to=self<|message|>...<|eom|><|start|>assistant to=user<|message|>...<|eot|>
+#include "atem_tools.hpp"
 #include "tqllm/tokenizer.hpp"
 
 #include <algorithm>
@@ -77,6 +78,12 @@ inline void split_muse_channels_impl(const tqllm::Tokenizer & tokenizer, const R
         result.finish_reason = "stop";
     }
     result.text = muse_trim(result.text);
+}
+
+inline bool muse_init_in_header(bool chat, std::string_view prompt, bool thinking, bool tools, bool think_off_without_tools) {
+    static constexpr std::string_view kMsgTok = "<|message|>", kOpenHdr = "<|start|>assistant";
+    return chat ? (!prompt.empty() ? !prompt.ends_with(kMsgTok) : (thinking || (tools && think_off_without_tools)))
+                : prompt.ends_with(kOpenHdr);
 }
 
 }  // namespace tqserve

@@ -54,7 +54,7 @@ __global__ void __launch_bounds__(256) fitq_mma8_k(Mat m, A8Act act, int tokens,
         }
         const uint32_t b0 = tok_ok ? __ldg(x_row + (k << 3)) : 0u;
         const uint32_t b1 = tok_ok ? __ldg(x_row + (k << 3) + 4) : 0u;
-        tqllm_dev::mma_s8(sums, a0, a1, a2, a3, b0, b1);
+        fitq_mma_s8(sums, a0, a1, a2, a3, b0, b1);
     }
     if (total_k & 3) {
         const int k = k0 + (full_k << 2) + int(kp);
@@ -73,7 +73,7 @@ __global__ void __launch_bounds__(256) fitq_mma8_k(Mat m, A8Act act, int tokens,
         }
         const uint32_t b0 = (ok && tok_ok) ? __ldg(x_row + (sk << 3)) : 0u;
         const uint32_t b1 = (ok && tok_ok) ? __ldg(x_row + (sk << 3) + 4) : 0u;
-        tqllm_dev::mma_s8(sums, a0, a1, a2, a3, b0, b1);
+        fitq_mma_s8(sums, a0, a1, a2, a3, b0, b1);
     }
 
     __shared__ int red[2][4][32][4];
@@ -136,7 +136,7 @@ __global__ void fitq_mma_k(Mat m, A8Act act, int tokens, int * accum) {
                 const size_t addr = size_t(token) * words + c4;
                 const uint32_t b0 = token < tokens ? __ldg(x + addr) : 0u;
                 const uint32_t b1 = token < tokens ? __ldg(x + addr + 4) : 0u;
-                tqllm_dev::mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
+                fitq_mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
             }
         }
     } else {
@@ -166,7 +166,7 @@ __global__ void fitq_mma_k(Mat m, A8Act act, int tokens, int * accum) {
                 const size_t addr = size_t(token) * words + c4;
                 const uint32_t b0 = token < tokens ? __ldg(x + addr) : 0u;
                 const uint32_t b1 = token < tokens ? __ldg(x + addr + 4) : 0u;
-                tqllm_dev::mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
+                fitq_mma_s8(sums[j], a0, a1, a2, a3, b0, b1);
             }
         }
     }
@@ -188,7 +188,7 @@ __global__ void fitq_mma_k(Mat m, A8Act act, int tokens, int * accum) {
 
 template<int Code>
 void launch_mma(const Mat & m, A8Act act, int tokens, int tile, int splits, int * accum, cudaStream_t s) {
-    tqllm::require_mma("FITQ mma");
+    require_fitq_s8("FITQ mma");
     const bool aligned_k = (m.cols & 31) == 0;
     if (tile == 8) {
         const dim3 grid((m.rows + 31) / 32, (tokens + 7) / 8, splits);

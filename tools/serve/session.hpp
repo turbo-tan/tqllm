@@ -1449,6 +1449,7 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
 
 inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params) {
     if (serve_options().keep_high) { extract_inkling_tool_calls(r); return; }
+    if (extract_atem_tool_calls_impl<DecodeResult, ToolCall>(r, string_params, [](std::string & o, const std::string & s) { jstr(o, s); })) return;
     const auto opener = ToolOpenerScan{}.scan(r.text);
     if (opener.invocation != std::string_view::npos) { extract_dsml_tool_calls(r, opener); return; }
     // <tool_call> / </tool_call> are special tokens the detokenizer drops, so blocks are found by <function=...>.
@@ -1617,7 +1618,7 @@ public:
             mc_start_id_ = tok_.special_id("<|start|>");
             mc_msg_id_ = tok_.special_id("<|message|>");
             mc_eom_id_ = tok_.special_id("<|eom|>");
-            mc_in_header_ = req_.thinking;
+            mc_in_header_ = muse_init_in_header(req_.chat, req_.prompt_text, req_.thinking, req_.tools, serve_options().think_off_without_tools);
             mc_is_reasoning_ = false;
         } else {
             if (!serve_options().think_close.empty()) {

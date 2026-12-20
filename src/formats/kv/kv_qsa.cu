@@ -1371,8 +1371,8 @@ template<int G> static void qsa_tc_attr_g() {
                          tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G, QsaKvKind::Q8, QsaKvKind::Q8>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k<q8>");
                          tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G, QsaKvKind::Q8, QsaKvKind::Q4>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k<q8q4>");
                      }
-                     if constexpr (G == 8) qsa_grp_attr_g8();
                  }
+                 if constexpr (G == 8) qsa_grp_attr_g8();
                  attr = true; }
 }
 template<int G> static void launch_qsa_tc(int tc, const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
@@ -1382,7 +1382,9 @@ template<int G> static void launch_qsa_tc(int tc, const float * query, const __n
     if constexpr (G == 8) {
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
         const bool capturing = cudaStreamIsCapturing(stream, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone;
-        if (allow_cp_async && tc == 4 && tokens >= 32 && !capturing && !tqllm_dev::attn_volta()) {
+        if (!capturing && allow_cp_async &&
+            ((tc == 4 && tokens >= 32 && !tqllm_dev::attn_volta()) ||
+             (tc >= 2 && tokens >= 16 && tqllm_dev::attn_volta()))) {
             if (qsa_launch_grp_g8(4, query, keys, values, positions, valid, output, width, first_cells, kv_heads, tokens, stream)) return;
         }
     }

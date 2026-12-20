@@ -228,8 +228,8 @@ FitqMat checked_header(std::span<const char> raw, uint32_t type, int rows, int c
 
 Mat load_matrix(const WeightFormat & format, uint32_t type, const std::vector<char> & raw,
                 int rows, int cols, const Upload & up) {
-    if (!has_mma_m16n8())
-        throw std::runtime_error(std::string(format.name()) + " requires sm_80 or newer; use the TQ_XS GGUF");
+    if (!has_mma_m16n8() && !device_caps().dp4a)
+        throw std::runtime_error(std::string(format.name()) + " requires sm_61+ (dp4a or INT8 MMA)");
     const auto hdr = checked_header(raw, type, rows, cols);
     const bool expert = type == GGML_FITQ_EXPS;
     const size_t scales = sizeof hdr + hdr.sign_bytes;
@@ -267,8 +267,8 @@ class FitqExperts final : public WeightFormat {
 public:
     const char * name() const override { return "FITQ experts"; }
     Basis basis() const override { return Basis::Plain; }
-    bool has_expert_matvec() const override { return has_mma_m16n8(); }
-    bool has_expert_a8() const override { return has_mma_m16n8(); }
+    bool has_expert_matvec() const override { return has_mma_m16n8() || device_caps().dp4a; }
+    bool has_expert_a8() const override { return has_mma_m16n8() || device_caps().dp4a; }
 
     bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t & slot) const override {
         if (type != GGML_FITQ_EXPS || rows <= 0 || rows % 16 || cols <= 0 || cols % 16 || cols > 8192 ||
@@ -280,8 +280,8 @@ public:
         (void) checked_header({slot, bytes}, GGML_FITQ_EXPS, rows, cols);
     }
     void check_expert_support() const override {
-        if (!has_mma_m16n8())
-            throw std::runtime_error(std::string(name()) + " require sm_80 or newer; use the TQ_XS GGUF");
+        if (!has_mma_m16n8() && !device_caps().dp4a)
+            throw std::runtime_error(std::string(name()) + " require sm_61+ (dp4a or INT8 MMA)");
     }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
         return load_matrix(*this, GGML_FITQ_EXPS, raw, rows, cols, up);
@@ -348,7 +348,7 @@ public:
     bool expert_gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int rows,
                      const int * counts, const int * groups, int capacity, int experts,
                      int topk, bool per_assignment, cudaStream_t s) const override {
-        if (!has_mma_m16n8()) return false;
+        if (!has_mma_m16n8() && !device_caps().dp4a) return false;
         if (capacity < 0 || experts < 0) throw std::invalid_argument("FITQ experts: negative capacity or experts");
         if (capacity == 0 || experts == 0) return true;
         const int64_t cap_total = int64_t(capacity) * experts;
@@ -401,7 +401,7 @@ public:
     explicit FitqFormat(uint32_t type) : type_(type) {}
     const char * name() const override { return kNames[code()]; }
     Basis basis() const override { return Basis::Plain; }
-    bool has_a8() const override { return has_mma_m16n8(); }
+    bool has_a8() const override { return has_mma_m16n8() || device_caps().dp4a; }
     const WeightFormat * expert_format() const override { return nullptr; }
     int max_exact_cols() const override { return 32; }
     int max_batch_cols() const override { return 32; }

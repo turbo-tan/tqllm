@@ -1238,7 +1238,7 @@ void check_review_regressions() {
 } // namespace
 
 int main() try {
-    skip_test_without_mma("FITQ mixed expert banks");
+    if (!tqllm::device_caps().mma_m16n8 && !tqllm::device_caps().dp4a) skip_test_without_mma("FITQ mixed expert banks");
     check_bank();
     check_edge_shapes();
     check_review_regressions();

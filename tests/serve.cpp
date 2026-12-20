@@ -815,6 +815,123 @@ int main(int argc, char ** argv) {
         so.muse_channels = saved_mc;
         so.think_off = saved_to;
     }
+    {  // ATEM XML tool-call parsing (single, parallel, nested JSON, escaping, string_params, streaming opener, orphan tail)
+        auto & so = tqserve::serve_options();
+        const bool saved_mc = so.muse_channels, saved_towt = so.think_off_without_tools;
+        const std::string saved_to = so.think_off;
+        so.muse_channels = true;
+        so.think_off = " to=user<|message|>";
+        so.think_off_without_tools = true;
+        const tqserve::PromptRenderer open_assistant = [](const tqllm::Json &, const tqllm::Json *, const tqllm::Json &) {
+            return std::string("<|start|>assistant");
+        };
+        const auto with_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}],"chat_template_kwargs":{"enable_thinking":false}})",
+            512, "", true, true, "xhigh", &open_assistant);
+        check(with_tools.ok && with_tools.prompt_text.ends_with("<|start|>assistant"),
+              "muse_channels + think_off_without_tools: tools leave <|start|>assistant open");
+
+        tqserve::DecodeResult r1;
+        r1.text = "Reading now.<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/STATUS.md</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        tqserve::extract_tool_calls(r1, nullptr);
+        check(r1.finish_reason == "tool_calls" && r1.tool_calls.size() == 1 && r1.text == "Reading now." &&
+              r1.tool_calls[0].name == "read_file" && r1.tool_calls[0].arguments == R"({"path": "docs/STATUS.md"})",
+              "atem: single tool call with prose prefix");
+
+        tqserve::DecodeResult r2;
+        std::map<std::string, std::set<std::string>> sp2 = {{"host_status", {"host"}}};
+        r2.text = "<atem:function_calls>\n<atem:invoke name=\"host_status\">\n<atem:parameter name=\"host\">node-a</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n"
+                  "<atem:function_calls>\n<atem:invoke name=\"host_status\">\n<atem:parameter name=\"host\">node-b</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        tqserve::extract_tool_calls(r2, &sp2);
+        check(r2.finish_reason == "tool_calls" && r2.tool_calls.size() == 2 && r2.text.empty() &&
+              r2.tool_calls[0].arguments == R"({"host": "node-a"})" && r2.tool_calls[1].arguments == R"({"host": "node-b"})",
+              "atem: parallel function_calls blocks");
+
+        tqserve::DecodeResult r3;
+        r3.text = "<atem:function_calls>\n<atem:invoke name=\"create_ticket\">\n"
+                  "<atem:parameter name=\"title\">Node &amp; \"gate\" failed</atem:parameter>\n"
+                  "<atem:parameter name=\"labels\">[\"alpha\", \"release\"]</atem:parameter>\n"
+                  "<atem:parameter name=\"owner\">{\"name\": \"Alice\", \"team\": \"infra\"}</atem:parameter>\n"
+                  "<atem:parameter name=\"priority\">2</atem:parameter>\n"
+                  "</atem:invoke>\n</atem:function_calls>";
+        tqserve::extract_tool_calls(r3, nullptr);
+        check(r3.tool_calls.size() == 1 && r3.tool_calls[0].name == "create_ticket", "atem: nested ticket parsed");
+        const auto args3 = tqllm::parse_json(r3.tool_calls[0].arguments);
+        check(args3.kind == tqllm::Json::Object &&
+              args3.get("title")->str == "Node &amp; \"gate\" failed" &&
+              args3.get("labels")->kind == tqllm::Json::Array && args3.get("labels")->arr.size() == 2 &&
+              args3.get("owner")->kind == tqllm::Json::Object && args3.get("owner")->get("name")->str == "Alice" &&
+              args3.get("priority")->kind == tqllm::Json::Number,
+              "atem: nested JSON/object/array/number and escaping preserved");
+
+        tqserve::DecodeResult r4;
+        std::map<std::string, std::set<std::string>> sp = {{"host_status", {"host"}}};
+        r4.text = "<atem:function_calls>\n<atem:invoke name=\"host_status\">\n<atem:parameter name=\"host\">0.44</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        tqserve::extract_tool_calls(r4, &sp);
+        check(r4.tool_calls.size() == 1 && r4.tool_calls[0].arguments == R"({"host": "0.44"})",
+              "atem: string_params keeps numeric-looking text as string");
+
+        tqserve::DecodeResult r5;
+        r5.text = "No tool needed: 391";
+        r5.finish_reason = "stop";
+        tqserve::extract_tool_calls(r5, nullptr);
+        check(r5.tool_calls.empty() && r5.finish_reason == "stop" && r5.text == "No tool needed: 391",
+              "atem: plain text produces no invented tool");
+
+        tqserve::DecodeResult r6;
+        r6.text = "<atem:function_calls>\n<atem:invoke name=\"write_file\">\n<atem:parameter name=\"path\">notes/todo.txt</atem:parameter>\n"
+                  "<atem:parameter name=\"content\">line1\n  indented line2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+        tqserve::extract_tool_calls(r6, nullptr);
+        const auto args6 = tqllm::parse_json(r6.tool_calls[0].arguments);
+        check(args6.get("content")->str == "line1\n  indented line2",
+              "atem: multiline and leading spaces preserved");
+
+        // Truncated XML at max_tokens: no fabricated partial call, raw XML stripped, finish_reason preserved.
+        tqserve::DecodeResult r7;
+        r7.finish_reason = "length";
+        r7.text = "Checking.<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/A";
+        tqserve::extract_tool_calls(r7, nullptr);
+        check(r7.tool_calls.empty() && r7.finish_reason == "length" && r7.text == "Checking.",
+              "atem: truncated parameter keeps length finish and strips raw XML");
+
+        tqserve::DecodeResult r8;
+        r8.finish_reason = "length";
+        r8.text = "<atem:function_calls>\n<atem:invoke name=\"read_file\">\n<atem:parameter name=\"path\">docs/A</atem:parameter>";
+        tqserve::extract_tool_calls(r8, nullptr);
+        check(r8.tool_calls.empty() && r8.finish_reason == "length" && r8.text.empty(),
+              "atem: truncated invoke keeps length finish and fabricates no call");
+
+        // Self-closing invoke and parameter followed by a normal invoke.
+        tqserve::DecodeResult r9;
+        r9.text = "<atem:function_calls>\n<atem:invoke name=\"ping\"/>\n"
+                  "<atem:invoke name=\"read_file\"><atem:parameter name=\"q\"/><atem:parameter name=\"path\">a.txt</atem:parameter></atem:invoke>\n</atem:function_calls>";
+        tqserve::extract_tool_calls(r9, nullptr);
+        check(r9.finish_reason == "tool_calls" && r9.tool_calls.size() == 2 &&
+              r9.tool_calls[0].name == "ping" && r9.tool_calls[0].arguments == "{}" &&
+              r9.tool_calls[1].name == "read_file" && r9.tool_calls[1].arguments == R"({"q": "", "path": "a.txt"})",
+              "atem: self-closing invoke and parameter do not cross boundaries");
+
+        // Literal </atem:invoke> inside parameter body and tool_name= attribute before name=.
+        tqserve::DecodeResult r10;
+        r10.text = "<atem:function_calls>\n<atem:invoke tool_name=\"ignored\" name=\"write_file\">\n"
+                   "<atem:parameter param_name=\"skip\" name=\"content\">literal </atem:invoke> text</atem:parameter>\n"
+                   "</atem:invoke>\n</atem:function_calls>";
+        tqserve::extract_tool_calls(r10, nullptr);
+        check(r10.finish_reason == "tool_calls" && r10.tool_calls.size() == 1 &&
+              r10.tool_calls[0].name == "write_file" &&
+              tqllm::parse_json(r10.tool_calls[0].arguments).get("content")->str == "literal </atem:invoke> text",
+              "atem: word-boundary name= and literal </atem:invoke> inside parameter");
+
+        tqserve::ToolOpenerScan sc;
+        check(sc.scan("Hello <atem:fun", true).at == 6, "atem stream: partial opener held back");
+        check(sc.scan("Hello <atem:function_calls>\n", true).at == 6, "atem stream: full opener held back");
+        check(tqserve::orphan_tool_tail("Done.\n</atem:function_calls>", false) == 5, "atem: orphan closing tag stripped");
+        check(tqserve::orphan_tool_tail("Done.\n</atem:inv", true) == 6, "atem stream: partial orphan closer held back");
+
+        so.muse_channels = saved_mc;
+        so.think_off = saved_to;
+        so.think_off_without_tools = saved_towt;
+    }
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     test_jinja_images();
     std::cout << "PASS\n";
