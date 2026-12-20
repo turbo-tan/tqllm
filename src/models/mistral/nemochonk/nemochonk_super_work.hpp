@@ -48,7 +48,8 @@ struct NemoChonkSuperWork {
     int batch_cap = 0;
     size_t max_group_ints = 0;
 
-    float * h_host = nullptr;  // pinned or pageable [W, hc_mult, hidden]
+    float * h_host = nullptr;  // transient mmap/malloc [W, hc_mult, hidden] freed on super-window exit
+    size_t h_host_bytes = 0;
     bool h_host_reg = false;   // true iff h_host is temporarily cudaHostRegister'd for this super-window
     cudaStream_t owner_stream = nullptr;
     std::array<float *, 2> h_in_stage{nullptr, nullptr};
@@ -137,12 +138,21 @@ struct NemoChonkSuperWork {
             if (meta_pending[size_t(b)] && meta_ev[size_t(b)])
                 (void)cudaEventSynchronize(meta_ev[size_t(b)].get());
         }
-        if (owner_stream && (h_host_reg || std::uncaught_exceptions() > 0)) {
+        if (owner_stream && (h_host != nullptr || std::uncaught_exceptions() > 0)) {
             (void)cudaStreamSynchronize(owner_stream);
         }
         if (h_host_reg && h_host) {
             (void)cudaHostUnregister(h_host);
             h_host_reg = false;
+        }
+        if (h_host) {
+#if defined(__linux__)
+            nemochonk_munmap_host_chunk(h_host, h_host_bytes);
+#else
+            std::free(h_host);
+#endif
+            h_host = nullptr;
+            h_host_bytes = 0;
         }
     }
 
@@ -190,30 +200,26 @@ struct NemoChonkSuperWork {
         };
 
         if (!in_vram_streams) {
-            const size_t h_bytes = (size_t(W) * size_t(S) * size_t(H) * sizeof(float) + 4095u) & ~size_t(4095u);
-            if (cache.h_host_bytes < h_bytes || !cache.h_host) {
-                float * p = nullptr;
+            const size_t raw_h_bytes = size_t(W) * size_t(S) * size_t(H) * sizeof(float);
 #if defined(__linux__)
-                void * mp = nullptr;
-                if (posix_memalign(&mp, 4096u, h_bytes) == 0 && mp) p = static_cast<float *>(mp);
-#else
-                p = static_cast<float *>(std::malloc(h_bytes));
-#endif
-                if (!p) throw std::bad_alloc();
-                if (cache.h_host) std::free(cache.h_host);
-                cache.h_host = p;
-                cache.h_host_bytes = h_bytes;
-            }
-            h_host = cache.h_host;
-#if defined(__linux__)
-            // Temporarily page-lock only the active h_bytes prefix for this super-window (~50 ms reg / ~7 ms unreg),
-            // eliminating Pass-A CPU memcpy bounce without consuming permanent HostTier RAM.
-            if ((reinterpret_cast<uintptr_t>(h_host) & 4095u) == 0 &&
-                cudaHostRegister(h_host, h_bytes, cudaHostRegisterPortable) == cudaSuccess) {
+            size_t mapped_b = 0;
+            void * mp = nemochonk_mmap_host_chunk(raw_h_bytes, /*align_2m=*/false, mapped_b);
+            if (!mp || mapped_b == 0) throw std::bad_alloc();
+            h_host = static_cast<float *>(mp);
+            h_host_bytes = mapped_b;
+            // Temporarily page-lock h_host for this super-window (~50 ms reg / ~15 ms unreg+munmap),
+            // eliminating Pass-A CPU memcpy bounce and releasing all physical RAM immediately on exit.
+            if (cudaHostRegister(h_host, h_host_bytes, cudaHostRegisterPortable) == cudaSuccess) {
                 h_host_reg = true;
             } else {
                 (void)cudaGetLastError();
             }
+#else
+            const size_t h_bytes = (raw_h_bytes + 4095u) & ~size_t(4095u);
+            auto * mp = static_cast<float *>(std::malloc(h_bytes));
+            if (!mp) throw std::bad_alloc();
+            h_host = mp;
+            h_host_bytes = h_bytes;
 #endif
             const size_t stage_bytes = size_t(chunk) * size_t(S) * size_t(H) * sizeof(float);
             // Only allocate double-buffered pinned H2D/D2H staging ring when h_host is pageable and unregistered.

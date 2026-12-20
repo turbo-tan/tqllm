@@ -1609,7 +1609,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.chunk_bytes, tier_meta_chunks,
             use_deficit_class_weights ? cfg.n_expert : 0,
             use_deficit_class_weights ? tier_vram_slots : std::vector<int>{});
-        host_tier_chunk_registered.assign(size_t(tier_meta_chunks), 0u);
+        host_tier_chunk_mmap_bytes.assign(size_t(tier_meta_chunks), 0u);
         host_tier->set_reader_low_priority(cpu_threads > 0);
         host_tier->set_part_loader(n_parts, std::move(load_part_fn));
         if (use_col_down) {

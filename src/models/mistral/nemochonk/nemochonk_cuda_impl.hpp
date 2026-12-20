@@ -32,6 +32,8 @@
 namespace tqllm {
 
 bool nemochonk_linux_thp_available() noexcept;
+void * nemochonk_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept;
+void nemochonk_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept;
 
 inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
@@ -495,7 +497,7 @@ struct NemoChonkCuda final : Engine {
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
-    std::vector<uint8_t> host_tier_chunk_registered;  // 1 iff chunk k was allocated with THP + cudaHostRegister
+    std::vector<size_t> host_tier_chunk_mmap_bytes;  // >0 iff chunk k was allocated with mmap + cudaHostRegister
     char * alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp = true) noexcept;
     void free_host_tier_chunk(int chunk_idx, char * ptr) noexcept;
     int attach_host_tier_chunks(int max_add, size_t ram_floor, size_t vram_floor = 0, bool allow_thp = true);
@@ -668,9 +670,6 @@ struct NemoChonkCuda final : Engine {
         size_t cpu_asg_bytes = 0;
         std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> cpu_out_ev;
 
-        float * h_host = nullptr;
-        size_t h_host_bytes = 0;
-
         void release() noexcept {
             for (int b = 0; b < 2; ++b) {
                 nvme_ev[size_t(b)].reset();
@@ -694,11 +693,6 @@ struct NemoChonkCuda final : Engine {
             cpu_lat_mem.reset(); cpu_lat = nullptr; cpu_lat_bytes = 0;
             cpu_out_mem.reset(); cpu_out = nullptr; cpu_out_bytes = 0;
             cpu_asg_mem.reset(); cpu_asg = nullptr; cpu_asg_bytes = 0;
-            if (h_host) {
-                std::free(h_host);
-                h_host = nullptr;
-                h_host_bytes = 0;
-            }
         }
     } sw_cache;
 

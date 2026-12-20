@@ -20,9 +20,53 @@
 #include <vector>
 #if defined(__linux__)
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace tqllm {
+
+void * nemochonk_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept {
+    mapped_bytes = 0;
+#if defined(__linux__)
+    constexpr size_t kThpAlign = size_t(2) << 20;
+    const long raw_ps = sysconf(_SC_PAGESIZE);
+    const size_t page_sz = (raw_ps > 0) ? size_t(raw_ps) : size_t(4096);
+    const size_t align = align_2m ? std::max(kThpAlign, page_sz) : page_sz;
+    if (bytes == 0 || bytes > std::numeric_limits<size_t>::max() - (2u * align)) return nullptr;
+    const size_t aligned_b = (bytes + align - 1u) & ~(align - 1u);
+    void * raw = mmap(nullptr, aligned_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return nullptr;
+    if (!align_2m || (reinterpret_cast<uintptr_t>(raw) & (align - 1u)) == 0) {
+        mapped_bytes = aligned_b;
+        return raw;
+    }
+    (void) munmap(raw, aligned_b);
+    const size_t total = aligned_b + align;
+    raw = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return nullptr;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(raw);
+    const uintptr_t aligned = (base + align - 1u) & ~(align - 1u);
+    const size_t head = size_t(aligned - base);
+    const size_t tail = align - head;
+    if (head > 0) (void) munmap(raw, head);
+    if (tail > 0) (void) munmap(reinterpret_cast<void *>(aligned + aligned_b), tail);
+    mapped_bytes = aligned_b;
+    return reinterpret_cast<void *>(aligned);
+#else
+    (void) bytes;
+    (void) align_2m;
+    return nullptr;
+#endif
+}
+
+void nemochonk_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept {
+#if defined(__linux__)
+    if (ptr && mapped_bytes > 0) (void) munmap(ptr, mapped_bytes);
+#else
+    (void) ptr;
+    (void) mapped_bytes;
+#endif
+}
 
 bool nemochonk_linux_thp_available() noexcept {
 #if defined(__linux__)
@@ -44,10 +88,10 @@ bool nemochonk_linux_thp_available() noexcept {
 
 char * NemoChonkCuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp) noexcept {
     if (chunk_idx < 0 || bytes == 0) return nullptr;
-    if (size_t(chunk_idx) >= host_tier_chunk_registered.size()) {
-        try { host_tier_chunk_registered.resize(size_t(chunk_idx) + 1u, 0u); } catch (...) { return nullptr; }
+    if (size_t(chunk_idx) >= host_tier_chunk_mmap_bytes.size()) {
+        try { host_tier_chunk_mmap_bytes.resize(size_t(chunk_idx) + 1u, 0u); } catch (...) { return nullptr; }
     }
-    host_tier_chunk_registered[size_t(chunk_idx)] = 0u;
+    host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = 0u;
 #if defined(__linux__)
     constexpr size_t kThpAlign = size_t(2) << 20;
     // Request 2 MiB THP while unfragmented RAM remains (>= reserve + bytes + 4 GiB) on hosts > 32 GiB
@@ -61,21 +105,23 @@ char * NemoChonkCuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool al
             want_thp = false;
         }
     }
-    if (want_thp) {
-        const size_t aligned_b = (bytes + kThpAlign - 1u) & ~(kThpAlign - 1u);
-        void * p = nullptr;
-        if (posix_memalign(&p, kThpAlign, aligned_b) == 0 && p) {
-            (void) madvise(p, aligned_b, MADV_HUGEPAGE);
+    // Always back Linux HostTier chunks with anonymous mmap + cudaHostRegister (2 MiB THP when eligible,
+    // plain 4 KiB pages otherwise) so free_host_tier_chunk() returns physical RAM synchronously to Linux
+    // via munmap() instead of retaining freed chunks inside glibc's heap under tqserve's 1 GiB mallopt.
+    size_t mapped_b = 0;
+    if (void * p = nemochonk_mmap_host_chunk(bytes, want_thp, mapped_b); p && mapped_b > 0) {
+        if (want_thp) {
+            (void) madvise(p, mapped_b, MADV_HUGEPAGE);
             // Fault 1 byte per 2 MiB stride so Linux backs the VMA with 2 MiB THP before CUDA pins it.
             auto * cp = static_cast<volatile char *>(p);
-            for (size_t off = 0; off < aligned_b; off += kThpAlign) cp[off] = 0;
-            if (cudaHostRegister(p, aligned_b, cudaHostRegisterPortable) == cudaSuccess) {
-                host_tier_chunk_registered[size_t(chunk_idx)] = 1u;
-                return static_cast<char *>(p);
-            }
-            (void) cudaGetLastError();
-            std::free(p);
+            for (size_t off = 0; off < mapped_b; off += kThpAlign) cp[off] = 0;
         }
+        if (cudaHostRegister(p, mapped_b, cudaHostRegisterPortable) == cudaSuccess) {
+            host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = mapped_b;
+            return static_cast<char *>(p);
+        }
+        (void) cudaGetLastError();
+        nemochonk_munmap_host_chunk(p, mapped_b);
     }
 #else
     (void) allow_thp;
@@ -90,12 +136,14 @@ char * NemoChonkCuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool al
 
 void NemoChonkCuda::free_host_tier_chunk(int chunk_idx, char * ptr) noexcept {
     if (!ptr) return;
-    const bool reg = chunk_idx >= 0 && size_t(chunk_idx) < host_tier_chunk_registered.size() &&
-                     host_tier_chunk_registered[size_t(chunk_idx)] != 0u;
-    if (reg) {
-        host_tier_chunk_registered[size_t(chunk_idx)] = 0u;
+    const size_t mapped_b =
+        (chunk_idx >= 0 && size_t(chunk_idx) < host_tier_chunk_mmap_bytes.size())
+            ? host_tier_chunk_mmap_bytes[size_t(chunk_idx)]
+            : 0u;
+    if (mapped_b > 0) {
+        host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = 0u;
         (void) cudaHostUnregister(ptr);
-        std::free(ptr);
+        nemochonk_munmap_host_chunk(ptr, mapped_b);
     } else {
         (void) cudaFreeHost(ptr);
     }
@@ -194,6 +242,7 @@ void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
     }
     nemochonk_check(cudaDeviceSynchronize(), what);
     host_tier->complete(host_tier->mark() + 1);
+    sw_cache.release();
 }
 
 bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
@@ -286,7 +335,6 @@ void NemoChonkCuda::fit_host_tier() {
         detach_host_tier_from_bank("before fitting host expert tier");
 
         if (want_detach) {
-            sw_cache.release();
             const size_t target = host_tier_reserve_b + chunk_b;
             for (int k = host_tier->chunks() - 1; k >= 0 && host_available_ram_bytes() < target; --k) {
                 if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));

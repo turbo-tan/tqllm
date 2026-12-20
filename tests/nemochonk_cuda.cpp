@@ -28,10 +28,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <numeric>
+#include <string>
 #include <vector>
+#if defined(__linux__) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #define CHECK(cond)                                                                             \
     do {                                                                                        \
@@ -1732,6 +1737,87 @@ void test_gdp_hr_order() {
     run_case(4, 32, 16, "generic");
 }
 
+void test_host_chunk_mmap_returns_ram_under_mallopt() {
+    size_t mapped = 123;
+    CHECK(nemochonk_mmap_host_chunk(0, true, mapped) == nullptr && mapped == 0);
+    CHECK(nemochonk_mmap_host_chunk(std::numeric_limits<size_t>::max() - 1024u, true, mapped) == nullptr && mapped == 0);
+
+#if defined(__linux__)
+    auto read_vm_rss_bytes = []() -> size_t {
+        std::ifstream f("/proc/self/status");
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.rfind("VmRSS:", 0) == 0) {
+                const char * p = line.c_str() + 6;
+                while (*p == ' ' || *p == '\t') ++p;
+                const unsigned long long kb = std::strtoull(p, nullptr, 10);
+                return size_t(kb) * 1024u;
+            }
+        }
+        return 0u;
+    };
+
+#if defined(__GLIBC__)
+    // Reproduce tqserve's 1 GiB load-time heap thresholds: posix_memalign/free retained freed
+    // 512 MiB chunks inside glibc's arena; mmap/munmap must return pages to Linux synchronously.
+    (void) mallopt(M_MMAP_THRESHOLD, 1 << 30);
+    (void) mallopt(M_TRIM_THRESHOLD, 1 << 30);
+#endif
+
+    constexpr size_t kChunkB = size_t(64) << 20;
+    constexpr size_t kThpAlign = size_t(2) << 20;
+    const size_t rss0 = read_vm_rss_bytes();
+    void * p = nemochonk_mmap_host_chunk(kChunkB, /*align_2m=*/true, mapped);
+    CHECK(p != nullptr && mapped == kChunkB);
+    CHECK((reinterpret_cast<uintptr_t>(p) & (kThpAlign - 1u)) == 0);
+    std::memset(p, 0x5A, mapped);
+    CHECK(cudaHostRegister(p, mapped, cudaHostRegisterPortable) == cudaSuccess);
+    const size_t rss_peak = read_vm_rss_bytes();
+    CHECK(cudaHostUnregister(p) == cudaSuccess);
+    nemochonk_munmap_host_chunk(p, mapped);
+    const size_t rss_after = read_vm_rss_bytes();
+    if (rss0 > 0) {
+        CHECK(rss_peak >= rss0 + (size_t(48) << 20));
+        CHECK(rss_after <= rss0 + (size_t(16) << 20));
+    }
+
+    // Non-2M page-aligned chunk check
+    const size_t odd_b = (size_t(5) << 20) + 123u;
+    void * p2 = nemochonk_mmap_host_chunk(odd_b, /*align_2m=*/false, mapped);
+    CHECK(p2 != nullptr && mapped >= odd_b && (mapped % 4096u) == 0);
+    std::memset(p2, 0xA5, odd_b);
+    nemochonk_munmap_host_chunk(p2, mapped);
+
+    // Super-window h_host (96 MiB) must be released back to Linux on ~NemoChonkSuperWork(),
+    // even while SuperStageCache remains alive across decode/rebalance.
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+    NemoChonkCuda::SuperStageCache sw_cache;
+    // Warm SuperStageCache pinned metadata once so only transient h_host changes RSS in the second scope.
+    for (int iter = 0; iter < 2; ++iter) {
+        const size_t sw_rss0 = read_vm_rss_bytes();
+        size_t sw_rss_peak = 0;
+        {
+            nemochonk_detail::NemoChonkSuperWork sp;
+            sp.allocate(/*tokens=*/2048, /*chunk=*/512, /*H=*/4096, /*S=*/3, /*L=*/128, /*E=*/16, /*K=*/2,
+                        st, sw_cache, /*scr_half=*/0, /*max_expert_slot_bytes=*/0,
+                        /*in_vram_streams=*/false, /*want_cpu_stage=*/false, nullptr, /*n_subs=*/4, false);
+            CHECK(sp.h_host != nullptr && sp.h_host_bytes >= (size_t(96) << 20));
+            std::memset(sp.h_host, 0x3C, sp.h_host_bytes);
+            sw_rss_peak = read_vm_rss_bytes();
+        }
+        const size_t sw_rss_after = read_vm_rss_bytes();
+        if (iter == 1 && sw_rss0 > 0) {
+            CHECK(sw_rss_peak >= sw_rss0 + (size_t(72) << 20));
+            CHECK(sw_rss_after <= sw_rss0 + (size_t(24) << 20));
+        }
+    }
+    sw_cache.release();
+    CHECK(cudaStreamDestroy(st) == cudaSuccess);
+    std::fprintf(stderr, "nemochonk-cuda: mmap HostTier chunk & transient h_host RSS release under mallopt OK\n");
+#endif
+}
+
 }  // namespace
 
 void run_nemochonk_dsa_tc_tests();
@@ -1759,6 +1845,7 @@ int main() {
     test_mxfp4_expert_gemm();
     test_lazy_vmm_kv_grow_rollback_and_shrink();
     test_mxfp4_large_load_into_and_borrow_scratch();
+    test_host_chunk_mmap_returns_ram_under_mallopt();
 
     std::printf("nemochonk-cuda: PASS (%d GPU(s) detected)\n", ndev);
     return 0;
