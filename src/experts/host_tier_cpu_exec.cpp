@@ -781,6 +781,24 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
                         std::memcpy(sc + i * 2u, &hv, 2u);
                     }
                 }
+            } else if ((rps[p].kind == ProjKind::IqBank || rps[p].kind == ProjKind::KQuant) && wb > 0) {
+                // Seed non-zero normal scales and dense pseudo-random quants so dynamic d==0 / xd==0 skips do not
+                // short-circuit calibration and inflate measured CPU bandwidth.
+                char * dst_w = ring.data() + off;
+                const size_t seed_n = std::min<size_t>(wb, 4096u);
+                if (ab > 0) {
+                    for (size_t i = 0; i < seed_n; ++i)
+                        dst_w[i] = char(uint8_t(((i * 131u + size_t(e) * 37u + 17u) ^ (i >> 5)) & 0xffu));
+                    for (size_t pos = seed_n; pos < wb; pos += seed_n)
+                        std::memcpy(dst_w + pos, dst_w, std::min(seed_n, wb - pos));
+                    std::memset(ring.data() + off + wb, 0x34, ab);
+                } else {
+                    // Unsplit KQuant: bytes in [0x24..0x3B] keep every embedded FP16 d/dmin positive, normal, non-zero.
+                    for (size_t i = 0; i < seed_n; ++i)
+                        dst_w[i] = char(uint8_t(0x24u + (((i * 131u + size_t(e) * 37u + 17u) ^ (i >> 5)) % 24u)));
+                    for (size_t pos = seed_n; pos < wb; pos += seed_n)
+                        std::memcpy(dst_w + pos, dst_w, std::min(seed_n, wb - pos));
+                }
             }
             off += wb + ab;
         }
