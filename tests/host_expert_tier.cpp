@@ -1672,7 +1672,9 @@ void async_prefill_admit_free() {
 
     // Normal free-block admission respects per-layer share (4 blocks), ignores duplicates, zero evictions
     require(tier.start_prefill_admit_free(0, {1, 2, 1, 3, 4, 5}), "async free-block admit started");
-    tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
+    require(tier.peek(0, 1) < 0 && tier.layer_resident(0) == 0,
+            "pending read reservations are invisible to cache lookups");
+    tier.finish_prefill_admit_free();
     require(tier.layer_resident(0) == 4, "layer 0 capped at fair share (4/8 blocks)");
     require(loads.load() == 4, "4 unique blocks loaded");
     require(tier.stats().loads == 4 && tier.index_stats().evictions == 0, "no evictions during free admit");
@@ -1683,22 +1685,19 @@ void async_prefill_admit_free() {
                 "admitted payload bytes intact");
     }
 
-    // Abort unclaimed drops unstarted blocks without leaking pins or overrunning share
+    // Cancelling the wave discards its unpublished reservations.
     block_abort.store(true);
     require(tier.start_prefill_admit_free(1, {9, 10, 11, 12}), "layer 1 free-block admit started");
     {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return hit_slow; });
     }
-    tier.finish_prefill_admit_free(/*abort_unclaimed=*/true);
-    require(tier.layer_resident(1) >= 1 && tier.layer_resident(1) <= 4,
-            "layer 1 retains only completed free-admitted blocks after abort");
-    // Unclaimed blocks were dropped cleanly, so layer 1 can still admit up to 4 cleanly
+    tier.abort_prefill_admit_free();
+    require(tier.layer_resident(1) == 0 && tier.peek(1, 9) < 0,
+            "cancelled prefetch leaves no published or partially read block");
     block_abort.store(false);
-    if (tier.layer_resident(1) < 4) {
-        require(tier.start_prefill_admit_free(1, {10, 11, 12, 13, 14}), "refill layer 1 after abort");
-        tier.finish_prefill_admit_free(/*abort_unclaimed=*/false);
-    }
+    require(tier.start_prefill_admit_free(1, {10, 11, 12, 13, 14}), "refill layer 1 after abort");
+    tier.finish_prefill_admit_free();
     require(tier.layer_resident(1) == 4, "layer 1 fills cleanly to share after abort");
 }
 

@@ -732,7 +732,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
         struct PrefillAdmitGuard {
             HostExpertTier *ht = nullptr;
             ~PrefillAdmitGuard() {
-                if (ht) ht->finish_prefill_admit_free(/*abort_unclaimed=*/true);
+                if (ht) ht->abort_prefill_admit_free();
             }
         } admit_guard{host_tier_enabled_in_bank ? host_tier.get() : nullptr};
 
@@ -1479,7 +1479,7 @@ uint32_t Ds41Cuda::prefill_layer_major_super(const uint32_t *ids, int wpos, int 
                 }
                 sub_tick(sub_prof.shared_exp_ms, t_sh);
             }
-            if (admit_kicked) host_tier->finish_prefill_admit_free(/*abort_unclaimed=*/false);
+            if (admit_kicked) host_tier->finish_prefill_admit_free();
             if (layer_banked) {
                 if (row_pref_kind == RowPrefKind::None && l + 1 < hi && local[size_t(l + 1 - lo)].engram_gate) {
                     const int slot = (row_ev_used[0] && !row_ev_used[1]) ? 1 : 0;
