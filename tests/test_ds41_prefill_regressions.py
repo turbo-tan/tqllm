@@ -22,6 +22,20 @@ class SuperPrefillTest(unittest.TestCase):
         self.assertIn("row_ev_used[slot] = true;", helper)
         self.assertIn("cudaEventRecord(rows_done.get(), s())", helper)
 
+    def test_workers_join_before_jobs_die_and_catch_uses_live_workspace(self):
+        src = (DS41 / "ds41_cuda_super_prefill.cpp").read_text()
+        body = src.split("uint32_t Ds41Cuda::prefill_layer_major_super", 1)[1]
+        for worker, job in (("h2d_worker", "run_h2d_job"), ("d2h_worker", "run_d2h_job")):
+            with self.subTest(worker=worker):
+                self.assertRegex(body, rf"(?s)auto {job} = .*std::optional<SuperPipeWorker> {worker}")
+                self.assertIn(f"if (!{worker}) {worker}.emplace(dev_id);", body)
+        self.assertIn("if (!row_worker) row_worker.emplace(dev_id);", body)
+        cleanup = body.split("} catch (const PrefillCancelled &)", 1)[1]
+        self.assertNotRegex(cleanup, r"\bsp\.(?:h2d|d2h)_stream")
+        self.assertEqual(cleanup.count("drain_super_streams();"), 2)
+        drain = body.split("auto drain_super_streams =", 1)[1].split("};", 1)[0]
+        self.assertIn("if (const auto *live = super_pf_work.get())", drain)
+
 
 if __name__ == "__main__":
     unittest.main()
