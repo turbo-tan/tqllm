@@ -273,7 +273,7 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
                     const bool want_p = (adaptive_tau && (nvme_spill || (d + 1 < count))) || prof_mtp;
                     const uint32_t dk = pick_draft(position + 1u + uint32_t(d), drafted, want_p, prob);
                     if (want_p) cum_prob *= prob;
-                    if (adaptive_tau && nvme_spill && !nemochonk_mtp_should_continue_tier(d, cum_prob, prob, true, spill_tier)) break;
+                    if (!nemochonk_mtp_keep_after_rollout_tier(d, cum_prob, prob, adaptive_tau, spill_tier)) break;
                     drafted.push_back(dk);
                     mtp.last_draft_probs.push_back(cum_prob);
                 }

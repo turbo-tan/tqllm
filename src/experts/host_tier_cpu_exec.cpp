@@ -1759,11 +1759,14 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     // Stage 3: down projection -> BF16 rows written directly to `out_bf16[out_row * H]`.
     int dn_row_blk = kKqRows3;
     if (rd.kind != ProjKind::X3 && threads_ > 1) {
+        const int base_blks = (H_ + kKqRows3 - 1) / kKqRows3;
         if (ne == 1 && rd.kind == ProjKind::IqBank && threads_ >= 16) {
             dn_row_blk = std::clamp(((H_ + threads_ - 1) / threads_ + 3) & ~3, 32, kKqRows3);
-        } else if (ne * ((H_ + kKqRows3 - 1) / kKqRows3) < threads_ * 2) {
+        } else if (ne * base_blks < threads_ * 2) {
             const int target = (H_ * ne + threads_ * 2 - 1) / (threads_ * 2);
             dn_row_blk = std::clamp((target + 15) & ~15, 32, kKqRows3);
+        } else if ((ne * base_blks) % threads_ != 0 && (H_ % 64) == 0 && (ne * (H_ / 64)) % threads_ == 0) {
+            dn_row_blk = 64;
         }
     }
     const int dn_blks = rd.kind == ProjKind::X3 ? (H_ / 128) : ((H_ + dn_row_blk - 1) / dn_row_blk);

@@ -441,22 +441,37 @@ int main() {
     check(nemochonk_use_prefill_int8(1, true, false), "prefill_int8=1: forces ON on supported non-default GPU");
     check(!nemochonk_use_prefill_int8(1, false, true), "prefill_int8=1: stays OFF when unsupported");
 
-    // 3-tier NVMe-spill classification & adaptive MTP tau (full RAM / light partial-RAM / deep NVMe spill).
+    // 4-tier offload classification & adaptive MTP tau:
+    //   0 = VRAM-heavy, 1 = full-RAM heavy CPU-lane, 2 = light partial-RAM (>=75% cov), 3 = deep NVMe spill (<75% cov).
     check(nemochonk_nvme_spill_tier(false, 50 * kGiB, 100 * kGiB) == 0, "spill_tier: no bypass -> tier 0");
-    check(nemochonk_nvme_spill_tier(true, 90 * kGiB, 100 * kGiB) == 1, "spill_tier: 90% cov -> light tier 1");
-    check(nemochonk_nvme_spill_tier(true, 75 * kGiB, 100 * kGiB) == 1, "spill_tier: 75% cov boundary -> light tier 1");
-    check(nemochonk_nvme_spill_tier(true, 60 * kGiB, 100 * kGiB) == 2, "spill_tier: 60% cov -> deep tier 2");
-    check(nemochonk_nvme_spill_tier(true, 0, 0) == 2, "spill_tier: unknown total -> safe deep tier 2");
+    check(nemochonk_nvme_spill_tier(true, 90 * kGiB, 100 * kGiB) == 2, "spill_tier: 90% cov -> light tier 2");
+    check(nemochonk_nvme_spill_tier(true, 75 * kGiB, 100 * kGiB) == 2, "spill_tier: 75% cov boundary -> light tier 2");
+    check(nemochonk_nvme_spill_tier(true, 60 * kGiB, 100 * kGiB) == 3, "spill_tier: 60% cov -> deep tier 3");
+    check(nemochonk_nvme_spill_tier(true, 0, 0) == 3, "spill_tier: unknown total -> safe deep tier 3");
     for (int d = 0; d <= 4; ++d) {
-        check(nemochonk_mtp_draft_tau_tier(d, 1) < nemochonk_mtp_draft_tau_tier(d, 2),
+        check(nemochonk_mtp_draft_tau_tier(d, 2) < nemochonk_mtp_draft_tau_tier(d, 3),
               "mtp_tau: light partial-RAM softer than deep NVMe spill at every depth");
     }
-    check(nemochonk_mtp_should_continue_tier(1, 0.61f, 0.70f, true, 1),
-          "mtp_continue: cum=0.61 continues in light tier 1");
-    check(!nemochonk_mtp_should_continue_tier(1, 0.61f, 0.70f, true, 2),
-          "mtp_continue: cum=0.61 stops in deep tier 2");
-    check(!nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 1),
-          "mtp_continue: cum=0.45 (<0.55) stops even in light tier 1");
+    check(nemochonk_mtp_draft_tau_tier(0, 1) < nemochonk_mtp_draft_tau_tier(0, 2),
+          "mtp_tau: full-RAM CPU-lane d=0 softer than light NVMe spill");
+    check(nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 1),
+          "mtp_continue: cum=0.45 captures sunk d=0 in full-RAM CPU-lane tier 1");
+    check(!nemochonk_mtp_should_continue_tier(0, 0.35f, 0.35f, true, 1),
+          "mtp_continue: cum=0.35 (<0.40) stops d=0 in tier 1");
+    check(nemochonk_mtp_keep_after_rollout_tier(1, 0.50f, 0.70f, true, 1) &&
+          !nemochonk_mtp_keep_after_rollout_tier(1, 0.35f, 0.50f, true, 1),
+          "mtp_keep: tier 1 keeps sunk rollout above d=0 trunk break-even");
+    check(!nemochonk_mtp_keep_after_rollout_tier(1, 0.50f, 0.70f, true, 2) &&
+          nemochonk_mtp_keep_after_rollout_tier(1, 0.61f, 0.70f, true, 2),
+          "mtp_keep: tier 2 enforces depth tau after rollout");
+    check(nemochonk_mtp_keep_after_rollout_tier(2, 0.10f, 0.10f, true, 0),
+          "mtp_keep: tier 0 always keeps after rollout");
+    check(nemochonk_mtp_should_continue_tier(1, 0.61f, 0.70f, true, 2),
+          "mtp_continue: cum=0.61 continues in light tier 2");
+    check(!nemochonk_mtp_should_continue_tier(1, 0.61f, 0.70f, true, 3),
+          "mtp_continue: cum=0.61 stops in deep tier 3");
+    check(!nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 2),
+          "mtp_continue: cum=0.45 (<0.55) stops even in light tier 2");
 
     // High-cap HostTier trigger (88% cap for models whose experts exceed 60% of host RAM, e.g. IQ2_XXS on 128 GiB)
     // and heavy-RAM full-fit Tier-1 MTP gating.

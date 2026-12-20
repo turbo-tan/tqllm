@@ -242,10 +242,11 @@ inline constexpr bool nemochonk_heavy_ram_offload(uint64_t vram_bytes, uint64_t 
     return vram_bytes < nemochonk_mul_div_u64(total_expert_bytes, 3u, 5u);
 }
 
-// Classify rank decode-offload regime for adaptive MTP drafting:
+// Classify rank decode-offload regime for adaptive MTP drafting (strictly ordered for cross-rank std::max):
 //   0 = VRAM-heavy residency (no scan bypass AND >= 60% of experts resident in VRAM, or no HostTier)
-//   1 = light partial-RAM (>= 75% VRAM+RAM coverage) OR full-RAM CPU-lane (< 60% VRAM coverage)
-//   2 = deep NVMe spill (< 75% VRAM+RAM coverage, frequent NVMe misses)
+//   1 = full-RAM heavy CPU-lane offload (no scan bypass AND < 60% VRAM coverage, 0% NVMe spill)
+//   2 = light partial-RAM NVMe spill (scan bypass AND >= 75% VRAM+RAM coverage)
+//   3 = deep NVMe spill (scan bypass AND < 75% VRAM+RAM coverage, frequent NVMe misses)
 inline constexpr int nemochonk_nvme_spill_tier(bool scan_bypass, uint64_t covered_bytes,
                                                uint64_t total_expert_bytes,
                                                uint64_t vram_bytes = 0,
@@ -255,24 +256,29 @@ inline constexpr int nemochonk_nvme_spill_tier(bool scan_bypass, uint64_t covere
         return 0;
     }
     if (total_expert_bytes > 0 && covered_bytes >= nemochonk_mul_div_u64(total_expert_bytes, 3u, 4u))
-        return 1;
-    return 2;
+        return 2;
+    return 3;
 }
 
 inline constexpr float nemochonk_mtp_draft_tau_tier(int d, int spill_tier) noexcept {
-    // Rows: 0=full RAM (step prob), 1=light partial-RAM (>=75% cov, cum prob), 2=deep NVMe spill (<75% cov, cum prob).
-    constexpr float kTau[3][5] = {
+    // Rows:
+    //   0 = VRAM-heavy (step prob)
+    //   1 = full-RAM heavy CPU-lane (cum prob: softer d=0 captures sunk catch-up; higher d>=1 covers rollout+trunk)
+    //   2 = light partial-RAM NVMe spill (>=75% cov, cum prob)
+    //   3 = deep NVMe spill (<75% cov, cum prob)
+    constexpr float kTau[4][5] = {
         {0.00f, 0.35f, 0.50f, 0.65f, 0.65f},
+        {0.40f, 0.58f, 0.64f, 0.70f, 0.74f},
         {0.55f, 0.60f, 0.64f, 0.68f, 0.71f},
         {0.62f, 0.66f, 0.68f, 0.70f, 0.72f},
     };
-    const int tier = (spill_tier >= 2) ? 2 : (spill_tier == 1 ? 1 : 0);
+    const int tier = (spill_tier <= 0) ? 0 : (spill_tier >= 3 ? 3 : spill_tier);
     const int idx = (d <= 0) ? 0 : (d >= 4 ? 4 : d);
     return kTau[tier][idx];
 }
 
 inline constexpr float nemochonk_mtp_draft_tau(int d, bool nvme_spill) noexcept {
-    return nemochonk_mtp_draft_tau_tier(d, nvme_spill ? 2 : 0);
+    return nemochonk_mtp_draft_tau_tier(d, nvme_spill ? 3 : 0);
 }
 
 inline constexpr bool nemochonk_mtp_should_continue_tier(int d, float cum_prob, float step_prob,
@@ -282,9 +288,20 @@ inline constexpr bool nemochonk_mtp_should_continue_tier(int d, float cum_prob, 
     return (spill_tier > 0) ? (cum_prob >= tau) : (step_prob >= tau);
 }
 
+// Post-rollout keep gate for d >= 1 after run_mtp_layer + lm_head already ran:
+//   - Tier 0 / non-adaptive: always keep.
+//   - Tier 1 (full-RAM CPU-lane): MTP rollout cost is sunk, so keep if cum_prob beats trunk-only d=0 break-even.
+//   - Tier 2/3 (NVMe spill): keep only if cum_prob meets the depth tau (avoids expensive NVMe trunk misses).
+inline constexpr bool nemochonk_mtp_keep_after_rollout_tier(int d, float cum_prob, float step_prob,
+                                                            bool adaptive_tau, int spill_tier) noexcept {
+    if (!adaptive_tau || spill_tier <= 0) return true;
+    if (spill_tier == 1) return cum_prob >= nemochonk_mtp_draft_tau_tier(0, 1);
+    return nemochonk_mtp_should_continue_tier(d, cum_prob, step_prob, true, spill_tier);
+}
+
 inline constexpr bool nemochonk_mtp_should_continue(int d, float cum_prob, float step_prob,
                                                     bool adaptive_tau, bool nvme_spill) noexcept {
-    return nemochonk_mtp_should_continue_tier(d, cum_prob, step_prob, adaptive_tau, nvme_spill ? 2 : 0);
+    return nemochonk_mtp_should_continue_tier(d, cum_prob, step_prob, adaptive_tau, nvme_spill ? 3 : 0);
 }
 
 inline constexpr int nemochonk_mtp_max_depth(int limit, bool nvme_spill) noexcept {

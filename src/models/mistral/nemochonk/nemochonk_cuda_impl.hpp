@@ -492,7 +492,7 @@ struct NemoChonkCuda final : Engine {
     bool host_tier_partial_ram = false;
     bool host_tier_scan_bypass = false;
     bool host_tier_copy_back = false;
-    // 0=full RAM (>=60% VRAM), 1=light partial-RAM (>=75% cov) or full-RAM heavy CPU-lane (<60% VRAM), 2=deep NVMe spill
+    // 0=VRAM-heavy (>=60% VRAM), 1=full-RAM heavy CPU-lane (<60% VRAM), 2=light partial-RAM (>=75% cov), 3=deep NVMe spill
     int cluster_nvme_spill_tier = 0;
     bool has_cluster_nvme_spill() const noexcept { return cluster_nvme_spill_tier > 0; }
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
