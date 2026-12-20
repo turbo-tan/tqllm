@@ -283,7 +283,9 @@ inline size_t ds41_peer_drip_budget(double relay_wait_us, double bytes_per_us,
 inline size_t ds41_peer_async_promote_budget(bool multi_gpu, double relay_wait_us,
                                              double pcie_h2d_gbps, double drip_bw_bpus,
                                              size_t max_slot_bytes) {
-    return host_tier_peer_async_promote_budget(multi_gpu, relay_wait_us, pcie_h2d_gbps, drip_bw_bpus, max_slot_bytes);
+    return host_tier_peer_async_promote_budget(multi_gpu, relay_wait_us, pcie_h2d_gbps, drip_bw_bpus,
+                                               max_slot_bytes, /*max_peer_promotes=*/4,
+                                               /*unknown_peer_promotes=*/3);
 }
 
 // Estimate average resident expert slots per layer for multi-GPU layer-split cost balancing from real
@@ -359,6 +361,19 @@ inline bool ds41_host_tier_disjoint_copy_back(size_t tier_bytes, size_t rank_exp
     return host_tier_disjoint_copy_back(tier_bytes, rank_experts_bytes, vram_bank_bytes);
 }
 
+// Whether disjoint VRAM + HostTier combined cover virtually all (>= 98%) of this rank's routed experts,
+// leaving no cyclic-eviction cliff on full 384-expert prefill scans even with scan_guard disabled.
+inline bool ds41_host_tier_disjoint_covers_rank(size_t tier_bytes, size_t rank_experts_bytes,
+                                                size_t vram_bank_bytes) {
+    if (!tier_bytes || !rank_experts_bytes) return true;
+    const size_t covered = vram_bank_bytes >= rank_experts_bytes - tier_bytes
+                               ? rank_experts_bytes
+                               : (tier_bytes + vram_bank_bytes);
+    // Overflow-safe ceil(98%): rank - floor(rank / 50), so 88-97% stays scan-guarded while >= 98% clears.
+    const size_t thresh98 = rank_experts_bytes - (rank_experts_bytes / 50u);
+    return covered >= thresh98;
+}
+
 // Effective HostTier residency and scan-guard policy for one rank, composed in one place so callers and tests
 // never diverge on the disjoint copy-back vs inclusive scan-guard boundary.
 struct Ds41HostTierMode {
@@ -378,11 +393,14 @@ inline Ds41HostTierMode ds41_host_tier_mode(size_t attached_bytes, size_t rank_e
     m.true_partial_ram = ds41_host_tier_partial_ram(attached_bytes, rank_experts_bytes,
                                                     m.copy_back ? vram_bank_bytes : 0u);
     m.partial_ram = m.disjoint_cb || m.true_partial_ram;
-    // When VRAM + HostTier combined cover the rank via disjoint copy-back (`disjoint_cb && !true_partial_ram`),
-    // keep frequency admission and scan_bypass OFF so cold prefill experts populate HostTier on pass 1 (~0 disk reads later).
-    // Otherwise enable scan_guard whenever HostTier alone covers < 95% (preventing VRAM duplicates and scans from
-    // collapsing unique L1+L2 coverage while non-partial ranks keep decode residency inclusive with zero D2H demotes).
-    m.scan_guard = m.true_partial_ram || (!m.disjoint_cb && ds41_host_tier_needs_scan_guard(attached_bytes, rank_experts_bytes));
+    // Only disable scan_guard under disjoint copy-back when VRAM + HostTier combined cover >= 98% of the rank
+    // (where full 384-expert prefill scans cannot trigger Belady cyclic LRU eviction). At 85-97% combined
+    // coverage (e.g. TQLLM_HOST_TIER=96 at 88.2%), keep scan_guard ON alongside disjoint copy-back so cold
+    // prefill tail misses stream via read_into() without evicting warm HostTier residents.
+    const bool disjoint_full =
+        m.disjoint_cb && ds41_host_tier_disjoint_covers_rank(attached_bytes, rank_experts_bytes, vram_bank_bytes);
+    m.scan_guard = m.true_partial_ram ||
+                   (!disjoint_full && ds41_host_tier_needs_scan_guard(attached_bytes, rank_experts_bytes));
     m.decode_exclusive = m.true_partial_ram && !m.copy_back;
     return m;
 }
@@ -1275,12 +1293,13 @@ inline size_t ds41_super_prefill_dev_bytes(const Ds41SuperPrefillShape &s, int t
     return bytes;
 }
 
-inline size_t ds41_super_prefill_host_bytes(const Ds41SuperPrefillShape &s, int tokens) {
+inline size_t ds41_super_prefill_host_bytes(const Ds41SuperPrefillShape &s, int tokens, bool h_bf16 = false) {
     if (tokens <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return 0;
     auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
     const size_t t = size_t(tokens), H = size_t(s.hidden), hc = size_t(s.hc_mult);
     const size_t K = size_t(std::max(0, s.top_k));
-    size_t bytes = align256(t * hc * H * sizeof(float)) +       // h_host
+    const size_t h_elem = h_bf16 ? 2u : sizeof(float);
+    size_t bytes = align256(t * hc * H * h_elem) +             // h_host (BF16 or FP32)
                    align256(t * hc * sizeof(float)) +           // pre_host
                    align256(t * hc * sizeof(float)) +           // post_host
                    align256(t * hc * hc * sizeof(float)) +      // comb_host
@@ -1303,13 +1322,14 @@ inline Ds41SuperPrefillPlan ds41_choose_super_prefill_plan(const Ds41SuperPrefil
                                                            int total, int win_cap,
                                                            size_t avail_extra_vram,
                                                            size_t avail_extra_host,
-                                                           bool exact) {
+                                                           bool exact,
+                                                           bool h_bf16 = false) {
     if (win_cap <= 0 || total <= win_cap) return {std::max(0, win_cap), false, 0, 0};
     const int max_mult = (total + win_cap - 1) / win_cap;
     for (int mult = max_mult; mult >= 2; --mult) {
         const int s_try = int(std::min<int64_t>(total, int64_t(mult) * int64_t(win_cap)));
         if (s_try <= win_cap) break;
-        const size_t host_b = ds41_super_prefill_host_bytes(s, s_try);
+        const size_t host_b = ds41_super_prefill_host_bytes(s, s_try, h_bf16);
         if (host_b > avail_extra_host) continue;
         const size_t dev_exact = ds41_super_prefill_dev_bytes(s, s_try, true);
         if (dev_exact <= avail_extra_vram && avail_extra_vram - dev_exact >= kDs41AllocSlack) {

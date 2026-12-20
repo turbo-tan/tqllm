@@ -1287,7 +1287,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                                  local_ranks, world_ranks, min_bytes, tier_chunk_b,
                                  min_host_reserve, max_host_reserve, kPtBytesPerGib,
                                  ht_env, is_wsl(), rank_tier_w, total_tier_w, 0,
-                                 direct_io_ok, high_ht_cap);
+                                 direct_io_ok, high_ht_cap, /*oversized_dio_cap_pct=*/88u,
+                                 /*oversized_memguard_reserve=*/false);
         if (ht_plan.elastic_chunks < host_tier_min_viable_chunks) {
             ht_plan.elastic_chunks = 0;
             ht_plan.want_bytes = 0;

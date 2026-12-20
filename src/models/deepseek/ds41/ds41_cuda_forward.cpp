@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <numeric>
@@ -103,8 +104,14 @@ void Ds41Cuda::project_with_dequant(const Mat &w, const float *input, float *out
             common::mv_f32(weights, input, output, w.rows, w.cols, n, s());
             return;
         }
-        status = cublasSgemm(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols,
-                             &one, weights, w.cols, input, w.cols, &zero, output, w.rows);
+        if (n >= 256 && reference_quant && w.rows >= 128 && w.cols >= 1024 && tqllm::has_mma_m16n8()) {
+            status = cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols, &one,
+                                  weights, CUDA_R_32F, w.cols, input, CUDA_R_32F, w.cols, &zero,
+                                  output, CUDA_R_32F, w.rows, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT);
+        } else {
+            status = cublasSgemm(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols,
+                                 &one, weights, w.cols, input, w.cols, &zero, output, w.rows);
+        }
     } else {
         if (size_t(w.cols) > input_half_elems)
             throw std::runtime_error("deepseek41: projection width exceeds input_half buffer");
@@ -218,15 +225,23 @@ void Ds41Cuda::project_pair_half(const Mat &a, const Mat &b, const float *input_
 }
 
 void Ds41Cuda::prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, float *x_out, float *mix_out,
-                            float *post_out, float *comb_out, int n, bool overlap, __half *x_h_out) {
-    ds41_hc_pre(h_in, pre_io, x_out, cfg.hc_mult, cfg.hidden, n, s());
+                            float *post_out, float *comb_out, int n, bool overlap, __half *x_h_out,
+                            double *h_ss_buf) {
+    const bool fused_ss = !overlap && h_ss_buf != nullptr &&
+                          ds41_hc_pre_rmsnorm_ss(h_in, pre_io, w.norm, x_out, x_h_out, h_ss_buf,
+                                                 cfg.hc_mult, cfg.hidden, cfg.rms_eps, n, s());
+    if (!fused_ss) {
+        ds41_hc_pre(h_in, pre_io, x_out, cfg.hc_mult, cfg.hidden, n, s());
+    }
     const auto mix_stream = overlap ? mhc_stream.get() : s();
     if (overlap) {
         // The previous post has produced h and this pre has consumed the lagged pre_io.
         ds41_check(cudaEventRecord(mhc_ready.get(), s()), "recording mHC input");
         ds41_check(cudaStreamWaitEvent(mix_stream, mhc_ready.get(), 0), "waiting for mHC input");
     }
-    common::rmsnorm(x_out, w.norm, x_out, x_h_out, cfg.hidden, cfg.rms_eps, s(), n);
+    if (!fused_ss) {
+        common::rmsnorm(x_out, w.norm, x_out, x_h_out, cfg.hidden, cfg.rms_eps, s(), n);
+    }
     const auto &fn = w.fn.mat;
     if (overlap) {
         const int sp = (mhc_split_buf && n <= kDs41VerifyMax)
@@ -240,7 +255,8 @@ void Ds41Cuda::prepare_into(const Ds41Mhc &w, const float *h_in, float *pre_io, 
         project(fn, h_in, mix_out, n);
     }
     ds41_hc_mixes(h_in, mix_out, w.scale, w.base, pre_io, post_out, comb_out, cfg.hc_mult, cfg.hidden,
-                  cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, n, mix_stream);
+                  cfg.hc_sinkhorn_iters, cfg.rms_eps, cfg.hc_eps, n, mix_stream,
+                  fused_ss ? h_ss_buf : nullptr);
     if (overlap) {
         ds41_check(cudaGetLastError(), "launching mHC mixes");
         ds41_check(cudaEventRecord(mhc_done.get(), mix_stream), "recording mHC mixes");
@@ -326,7 +342,8 @@ void Ds41Cuda::compress(const Ds41Layer &w, int layer, const float *freq, int po
 void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *freq, int wpos, int n,
                                    const float *x_in, const float *qr_in, float *iw_out,
                                    int *tk_ids, int *tk_counts, uint8_t *cand, int cand_stride,
-                                   const __half *x_in_h, const int *pos_dev, int max_valid_cap) {
+                                   const __half *x_in_h, const int *pos_dev, int max_valid_cap,
+                                   const Ds41IndexScratch *pf_idx) {
     const int ratio = cfg.compress_ratios[layer], source = cfg.kv_src_of[layer], rd = cfg.rope_dim;
     const bool candidate_source = layer == cfg.candidate_source_layer;
     const bool masked = cfg.candidate_source_layer >= 0 && layer > cfg.candidate_source_layer;
@@ -343,6 +360,52 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
         pre_dq = w.iq.mat.fmt && n > w.iq.mat.fmt->max_matvec_cols() && dequant_once(w.iq.mat);
     }
     ds41_check(cudaMemsetAsync(tk_ids, 0, size_t(n) * cfg.indexer_top_k * sizeof(int), s()), "clearing indexer IDs");
+
+    if (pf_idx && pf_idx->scores_buf && pf_idx->aux_buf && !pos_dev && need_iq && n >= 256 &&
+        max_visible <= max_compressed) {
+        auto align64 = [](size_t v) { return (v + 63u) & ~size_t(63u); };
+        const int scores_stride = int((size_t(max_visible) + 7u) & ~size_t(7u));
+        const int bmax_stride_win = candidate_source
+            ? int(((size_t(max_visible) - 1u) / size_t(cfg.candidate_block_size) + 1u + 7u) & ~size_t(7u))
+            : 0;
+        const size_t per_tok_aux = size_t(ih) * size_t(id) + size_t(bmax_stride_win);
+        const void *ik_ptr = compressed[source].row_raw(0, false, 0);
+        const size_t max_t_scores = pf_idx->scores_floats / size_t(scores_stride);
+        const size_t max_t_aux = (pf_idx->aux_floats > 64u) ? ((pf_idx->aux_floats - 64u) / per_tok_aux) : 0u;
+        const int big_T = int(std::min<size_t>({size_t(n), size_t(512), max_t_scores, max_t_aux}));
+        if (big_T > index_group) {
+            float *ext_iq = pf_idx->aux_buf;
+            const size_t iq_floats = align64(size_t(big_T) * size_t(ih) * size_t(id));
+            float *ext_bmax = candidate_source ? (pf_idx->aux_buf + iq_floats) : nullptr;
+            const __half *ik_f16_ptr = nullptr;
+            if (compact_ckv && reference_quant && pf_idx->ik_f16_buf &&
+                size_t(max_visible) * size_t(id) <= pf_idx->ik_f16_halfs &&
+                ds41_dequant_ik_fp4_to_f16(ik_ptr, pf_idx->ik_f16_buf, max_visible, id, s())) {
+                ik_f16_ptr = pf_idx->ik_f16_buf;
+            }
+            for (int d = 0; d < n; d += big_T) {
+                const int nd = std::min(big_T, n - d);
+                const int mv = (wpos + d + nd) / ratio;
+                if (mv && (candidate_source || mv > cfg.indexer_top_k)) {
+                    project_with_dequant(w.iq.mat, qr_in + size_t(d) * cfg.q_lora_rank, ext_iq, nd, pre_dq);
+                    ds41_rope_tail(ext_iq, ih, id, rd, freq, wpos + d, 1, false, nd, s(), pos_dev, 0);
+                    if (reference_quant) ds41_fp4_round(ext_iq, nd * ih, id, 32, false, s());
+                }
+                uint8_t *cand_d = cand ? cand + size_t(d) * size_t(cand_stride) : nullptr;
+                ds41_indexer_select(ext_iq, iw_out + size_t(d) * ih, ik_ptr, cand_d, cand_d,
+                                    tk_ids + size_t(d) * cfg.indexer_top_k, tk_counts + d,
+                                    pf_idx->scores_buf, ext_bmax, ih, id, cfg.indexer_top_k,
+                                    cfg.candidate_block_size, cfg.candidate_top_k_blocks,
+                                    candidate_source, masked, ratio, wpos + d,
+                                    scores_stride, cand_stride, nd, s(), bmax_stride_win,
+                                    compact_ckv, compact_ckv && reference_quant, pos_dev, max_visible,
+                                    ik_f16_ptr);
+            }
+            lap(Ds41Prof::index);
+            return;
+        }
+    }
+
     for (int d = 0; d < n; d += chunk) {
         const int nd = std::min(chunk, n - d);
         const int mv = (wpos + d + nd) / ratio;
@@ -370,15 +433,16 @@ void Ds41Cuda::index_select_window(const Ds41Layer &w, int layer, const float *f
 void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int pos, int n,
                                    float *att, float *mid, float *gin, float *gout, float *y_out,
                                    const __half *const *oa_dq, const __half *ob_dq, bool oa_dq_contiguous,
-                                   const int *pos_dev) {
+                                   const int *pos_dev, bool att_is_half_fp8) {
     const int D = cfg.head_dim, heads = cfg.n_heads, rd = cfg.rope_dim;
-    ds41_rope_tail(att, heads, D, rd, freq, pos, 1, true, n, s(), pos_dev, 0);
+    if (!att_is_half_fp8) ds41_rope_tail(att, heads, D, rd, freq, pos, 1, true, n, s(), pos_dev, 0);
     const int groups = cfg.o_groups, width = heads * D / groups, rank = cfg.o_lora_rank;
     const int att_stride = heads * D, mid_stride = groups * rank;
     const int oa_step = att_stride > 0
                             ? int(std::min<size_t>(input_half_elems / size_t(att_stride),
                                                    size_t(std::numeric_limits<int>::max() / att_stride)))
                             : 0;
+    bool mid_is_half = false;
     bool has_quant_oa = false, all_quant_oa = (groups > 1);
     int oa_max_mv = std::numeric_limits<int>::max();
     if (groups > 1) {
@@ -417,10 +481,35 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
         for (int group = 0; group < groups; ++group)
             project_half(w.oa.groups[size_t(group)], att + size_t(group) * width,
                          input_half + size_t(group) * width, mid + size_t(group) * rank);
+    } else if (n > 1 && att_is_half_fp8 && oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0]) {
+        const bool mid_f16 = ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols() &&
+                             w.ob.mat.cols == mid_stride;
+        mid_is_half = mid_f16;
+        const float one = 1.f, zero = 0.f;
+        const long long stride_a = (long long)(rank) * (long long)(width);
+        const __half * att_h = reinterpret_cast<const __half *>(att);
+        const cublasStatus_t status = mid_f16
+            ? cublasGemmStridedBatchedEx(
+                  blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, n, width, &one,
+                  oa_dq[0], CUDA_R_16F, width, stride_a,
+                  att_h, CUDA_R_16F, att_stride, (long long)(width),
+                  &zero, reinterpret_cast<__half *>(mid), CUDA_R_16F, mid_stride,
+                  (long long)(rank), groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+            : cublasGemmStridedBatchedEx(
+                  blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, n, width, &one,
+                  oa_dq[0], CUDA_R_16F, width, stride_a,
+                  att_h, CUDA_R_16F, att_stride, (long long)(width),
+                  &zero, mid, CUDA_R_32F, mid_stride, (long long)(rank),
+                  groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("deepseek41: strided batched OA GEMM failed with status " + std::to_string(status));
     } else if (n > 1 && oa_step >= 1 && (!has_quant_oa || n > oa_max_mv)) {
         // Strided direct cuBLAS GEMM on att -> mid: avoids 8x gather_cols, 8x scatter_cols, and 7x f32_to_half.
         const bool fused_fp8 = reference_quant && all_quant_oa;
         if (reference_quant && !fused_fp8) ds41_fp8_round(att, n * groups, width, s());
+        const bool mid_f16 = oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0] && ob_dq && w.ob.mat.fmt &&
+                             n > w.ob.mat.fmt->max_matvec_cols() && w.ob.mat.cols == mid_stride;
+        mid_is_half = mid_f16;
         const float one = 1.f, zero = 0.f;
         for (int d = 0; d < n; d += oa_step) {
             const int nd = std::min(oa_step, n - d);
@@ -428,12 +517,19 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
             else if (has_quant_oa) common::f32_to_half(att + size_t(d) * att_stride, input_half, nd * att_stride, s());
             if (oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0]) {
                 const long long stride_a = (long long)(rank) * (long long)(width);
-                const cublasStatus_t status = cublasGemmStridedBatchedEx(
-                    blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, nd, width, &one,
-                    oa_dq[0], CUDA_R_16F, width, stride_a,
-                    input_half, CUDA_R_16F, att_stride, (long long)(width),
-                    &zero, mid + size_t(d) * mid_stride, CUDA_R_32F, mid_stride, (long long)(rank),
-                    groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                const cublasStatus_t status = mid_f16
+                    ? cublasGemmStridedBatchedEx(
+                          blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, nd, width, &one,
+                          oa_dq[0], CUDA_R_16F, width, stride_a,
+                          input_half, CUDA_R_16F, att_stride, (long long)(width),
+                          &zero, reinterpret_cast<__half *>(mid) + size_t(d) * mid_stride, CUDA_R_16F, mid_stride,
+                          (long long)(rank), groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+                    : cublasGemmStridedBatchedEx(
+                          blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rank, nd, width, &one,
+                          oa_dq[0], CUDA_R_16F, width, stride_a,
+                          input_half, CUDA_R_16F, att_stride, (long long)(width),
+                          &zero, mid + size_t(d) * mid_stride, CUDA_R_32F, mid_stride, (long long)(rank),
+                          groups, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
                 if (status != CUBLAS_STATUS_SUCCESS)
                     throw std::runtime_error("deepseek41: strided batched OA GEMM failed with status " + std::to_string(status));
                 continue;
@@ -473,10 +569,21 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
             ds41_scatter_cols(gout, rank, groups * rank, group * rank, n, mid, s());
         }
     }
-    if (ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols())
+    if (mid_is_half) {
+        const float one = 1.f, zero = 0.f;
+        const cublasStatus_t status = cublasGemmEx(
+            blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.ob.mat.rows, n, w.ob.mat.cols, &one,
+            ob_dq, CUDA_R_16F, w.ob.mat.cols,
+            reinterpret_cast<const __half *>(mid), CUDA_R_16F, w.ob.mat.cols,
+            &zero, y_out, CUDA_R_32F, w.ob.mat.rows,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (status != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("deepseek41: projection GEMM failed with status " + std::to_string(status));
+    } else if (ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols()) {
         project_with_half_weights(w.ob.mat, ob_dq, mid, y_out, n);
-    else
+    } else {
         project(w.ob.mat, mid, y_out, n);
+    }
 }
 
 void Ds41Cuda::hc_post_window(const float *y_in, float *h_io, const float *post_in, const float *comb_in, int n) {

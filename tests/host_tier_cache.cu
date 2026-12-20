@@ -352,6 +352,140 @@ static void run_scan_bypass(bool copy_back, bool scan_bypass = true, bool decode
                 check(cudaStreamDestroy(msnb));
                 check(cudaFreeHost(mem_nb));
             }
+            // Multi-pass cyclic 88.9% VRAM+HostTier prefill scan regression (#r36-ds41-beat-maya-11):
+            // 18 total experts, 8 VRAM slots (6 protected hot {0..5} + 2 scan slots) + 8 HostTier blocks = 16/18 (88.9%).
+            // Across 4 full 18-expert prefill passes:
+            // - Unguarded copy_back (scan_bypass=false, frequency_admission=false) cycles 12 non-protected experts {6..17}
+            //   through 10 LRU slots (2 VRAM scan + 8 HostTier), suffering Belady cyclic thrash (36 reads across passes 2..4).
+            // - Guarded disjoint copy_back (copy_back=true, scan_bypass=true, frequency_admission=true) keeps {0..5} in VRAM
+            //   and {6..13} in HostTier, streaming ONLY the 4 cold-tail misses {14..17} per pass (12 reads across passes 2..4).
+            {
+                constexpr int kExp18 = 18;
+                auto payload18 = [&](int, int e) { return payload(0, e % experts); };
+                auto run_cyclic = [&](bool guard_on) -> uint64_t {
+                    char * mem_cy = nullptr;
+                    check(cudaMallocHost(reinterpret_cast<void **>(&mem_cy), 8u * block));
+                    uint64_t disk_reads = 0;
+                    HostExpertTier tier_cy(1, kExp18, std::vector<size_t>{block}, mem_cy, 8u * block,
+                                           [&](int, int e, char * dst) {
+                                               ++disk_reads;
+                                               std::memcpy(dst, packed[size_t(e % experts)].data(), block);
+                                           }, 2);
+                    tier_cy.set_frequency_admission(guard_on);
+                    MixedExpertCache ccy(1, kExp18, hidden, ff, 8, size_t(256) << 20, payload18, nullptr);
+                    ccy.set_adaptive_heat(true);
+                    cudaStream_t mscy; check(cudaStreamCreateWithFlags(&mscy, cudaStreamNonBlocking));
+                    ccy.set_host_tier(&tier_cy, /*prefetch=*/false, /*copy_back=*/true,
+                                      /*scan_bypass=*/guard_on, /*decode_exclusive=*/false);
+                    ccy.set_miss_stream(mscy);
+                    std::vector<int> tc(kExp18, 0), tot(kExp18, 0);
+                    for (int e = 0; e < kExp18; ++e) {
+                        tc[size_t(e)] = (e < 6) ? (12 - e) : ((e < 14) ? 2 : 0);
+                        tot[size_t(e)] = (e < 6) ? (30 - e) : ((e < 14) ? (20 - e) : 1);
+                    }
+                    uint64_t after_p1 = 0;
+                    for (int pass = 0; pass < 4; ++pass) {
+                        const auto proj = ccy.begin_prefill_window(0, tc, tot, 8, /*borrowed=*/false, /*incremental=*/false);
+                        std::vector<uint8_t> skip(kExp18, 0);
+                        for (int e = 0; e < 6; ++e) skip[size_t(e)] = 1;
+                        if (guard_on)
+                            ccy.refine_prefill_admit_mask(0, tc, tot, proj, skip, /*borrowed=*/false, /*incremental=*/false);
+                        if (pass > 0) {
+                            (void) ccy.prepare_prefill_lot(0, {0, 1, 2, 3, 4, 5}, 0, /*protect_scan=*/false);
+                            ccy.wait_misses();
+                        }
+                        for (int c0 = 6; c0 < kExp18; c0 += 2) {
+                            (void) ccy.prepare_prefill_lot(0, {c0, c0 + 1}, 0, /*protect_scan=*/guard_on);
+                            ccy.wait_misses();
+                        }
+                        if (pass == 0) {
+                            (void) ccy.prepare_prefill_lot(0, {0, 1, 2, 3, 4, 5}, 0, /*protect_scan=*/false);
+                            ccy.wait_misses();
+                        }
+                        check(cudaDeviceSynchronize());
+                        tier_cy.complete(tier_cy.mark() + 1);
+                        if (pass == 0) after_p1 = disk_reads;
+                    }
+                    const uint64_t steady_reads = disk_reads - after_p1;
+                    ccy.set_miss_stream(nullptr);
+                    check(cudaStreamDestroy(mscy));
+                    check(cudaFreeHost(mem_cy));
+                    return steady_reads;
+                };
+                const uint64_t unguarded_reads = run_cyclic(false);
+                const uint64_t guarded_reads = run_cyclic(true);
+                if (!(guarded_reads == 12 && unguarded_reads >= 30))
+                    throw std::runtime_error("88.9% cyclic scan expected guarded=12, unguarded>=30, got guarded=" +
+                                             std::to_string(guarded_reads) + " unguarded=" + std::to_string(unguarded_reads));
+            }
+            // Disjoint VRAM-exclusive resident conservation under copy_back+scan_guard (#r36-ds41-beat-maya-11):
+            // Pass 1 fills all 4 VRAM slots exclusively ({0..3}, scan_transient=0) + 4 HostTier blocks ({4..7}).
+            // Pass 2 runs {0..3} in Lot 0, streams {4..7} as cold scan lots (evicting {2,3} from VRAM -> D2H-demoted
+            // into HostTier!), and promotes {4,5} as new hot VRAM residents (releasing {4,5} from HostTier).
+            // All 8 experts {0..7} must remain resident across VRAM U HostTier with 0 disk re-reads on Pass 3!
+            {
+                int dev = 0, coherent = 0; check(cudaGetDevice(&dev));
+                if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess) coherent = 0;
+                if (!coherent) {
+                    char * mem_dj = nullptr;
+                    check(cudaMallocHost(reinterpret_cast<void **>(&mem_dj), 4u * block));
+                    uint64_t dj_reads = 0;
+                    HostExpertTier tier_dj(1, 8, std::vector<size_t>{block}, mem_dj, 4u * block,
+                                           [&](int, int e, char * dst) {
+                                               ++dj_reads;
+                                               std::memcpy(dst, packed[size_t(e % experts)].data(), block);
+                                           }, 2);
+                    tier_dj.set_frequency_admission(true);
+                    MixedExpertCache cdj(1, 8, hidden, ff, 4, size_t(256) << 20, payload, nullptr);
+                    cdj.set_adaptive_heat(true);
+                    cudaStream_t msdj; check(cudaStreamCreateWithFlags(&msdj, cudaStreamNonBlocking));
+                    cdj.set_host_tier(&tier_dj, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/true, /*decode_exclusive=*/false);
+                    cdj.set_miss_stream(msdj);
+                    // Pass 1: {4..7} cold scan -> admitted to HostTier; {0..3} hot -> fill all 4 VRAM slots exclusively.
+                    std::vector<int> tc1{8, 7, 6, 5, 1, 1, 1, 1}, tot1{16, 15, 14, 13, 4, 4, 4, 4};
+                    const auto p1 = cdj.begin_prefill_window(0, tc1, tot1, 4, false, false);
+                    std::vector<uint8_t> sk1{1, 1, 1, 1, 0, 0, 0, 0};
+                    cdj.refine_prefill_admit_mask(0, tc1, tot1, p1, sk1, false, false);
+                    (void) cdj.prepare_prefill_lot(0, {4, 5}, 0, /*protect_scan=*/true); cdj.wait_misses();
+                    (void) cdj.prepare_prefill_lot(0, {6, 7}, 0, /*protect_scan=*/true); cdj.wait_misses();
+                    (void) cdj.prepare_prefill_lot(0, {0, 1, 2, 3}, 0, /*protect_scan=*/false); cdj.wait_misses();
+                    check(cudaDeviceSynchronize());
+                    tier_dj.complete(tier_dj.mark() + 1);
+                    const uint64_t reads_after_p1 = dj_reads;
+                    require(reads_after_p1 == 8, "disjoint conservation: Pass 1 reads each of 8 experts once");
+                    // Pass 2: {0,1,4,5} become top-4; Lot 0 runs {0..3}, cold scan {6,7} evicts {2,3} (D2H-demoted!), hot {4,5} promotes.
+                    std::vector<int> tc2{9, 8, 1, 1, 7, 6, 1, 1}, tot2{18, 17, 3, 3, 15, 14, 3, 3};
+                    const auto p2 = cdj.begin_prefill_window(0, tc2, tot2, 4, false, false);
+                    std::vector<uint8_t> sk2{1, 1, 1, 1, 1, 1, 0, 0};
+                    cdj.refine_prefill_admit_mask(0, tc2, tot2, p2, sk2, false, false);
+                    (void) cdj.prepare_prefill_lot(0, {0, 1, 2, 3}, 0, /*protect_scan=*/false); cdj.wait_misses();
+                    (void) cdj.prepare_prefill_lot(0, {6, 7}, 0, /*protect_scan=*/true); cdj.wait_misses();
+                    (void) cdj.prepare_prefill_lot(0, {4, 5}, 0, /*protect_scan=*/false); cdj.wait_misses();
+                    check(cudaDeviceSynchronize());
+                    tier_dj.complete(tier_dj.mark() + 1);
+                    // Verify all 8 experts reside in VRAM U HostTier ({0,1,4,5} in VRAM, {2,3,6,7} in HostTier)
+                    // so Pass 3 serving {0,1,4,5} from VRAM and {2,3,6,7} from HostTier incurs ZERO disk reads
+                    // (old code destroyed {2,3} without D2H demote, leaving covered == 6 and 2 disk misses!).
+                    int covered = 0;
+                    for (int e = 0; e < 8; ++e)
+                        if (cdj.resident(0, e) || tier_dj.peek(0, e) >= 0) ++covered;
+                    const uint64_t reads_after_p2 = dj_reads;
+                    (void) cdj.prepare_prefill_lot(0, {0, 1, 4, 5}, 0, /*protect_scan=*/false); cdj.wait_misses();
+                    HostExpertTier::CpuLaneFetch f_p3{};
+                    cdj.begin_cpu_lane_fetch(0, {2, 3, 6, 7}, f_p3);
+                    cdj.finish_cpu_lane_fetch(f_p3);
+                    const bool all_ram_hits = f_p3.miss_pos.empty() && f_p3.ptrs.size() == 4 &&
+                                              f_p3.ptrs[0] && f_p3.ptrs[1] && f_p3.ptrs[2] && f_p3.ptrs[3];
+                    cdj.release_host_tier_pins();
+                    check(cudaDeviceSynchronize());
+                    tier_dj.complete(tier_dj.mark() + 1);
+                    require(covered == 8 && all_ram_hits && dj_reads == reads_after_p2,
+                            "disjoint conservation: warm VRAM-exclusive residents demote to HostTier with 0 disk re-reads on Pass 3");
+                    cdj.set_miss_stream(nullptr);
+                    check(cudaStreamDestroy(msdj));
+                    check(cudaFreeHost(mem_dj));
+                }
+            }
             // Non-borrowed refine_prefill_admit_mask removes phantom primary_rem for experts routed to VRAM
             // so overflow cold experts can claim surplus free blocks without blocking behind VRAM targets.
             {
@@ -1556,6 +1690,7 @@ static void run_mxfp4_down_col_major() {
         if (victim_cand >= 0) {
             (void) cache.prepare(0, {4, 5, 6, 7});
             cache.wait_misses();
+            check(cudaDeviceSynchronize());
             const char * p = small_tier.peek_ptr(0, victim_cand);
             require(p != nullptr && std::memcmp(p, packed_col[size_t(victim_cand)].data(), block) == 0,
                     "down_col_major: prepare() D2H demoted exact column-major down bytes");

@@ -17,11 +17,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <numeric>
 #include <thread>
 #include <tuple>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace tqllm {
 namespace {
@@ -261,7 +266,8 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     }
     setup_experts(g, expert_budget, keep_free);
     if (dspark && cpu_exec) dspark->set_shared_cpu_exec(cpu_exec.get());
-    apply_dspark_conf(any_partial_experts, !tp || tp->world() <= 1);
+    apply_dspark_conf(any_partial_experts, (!tp || tp->world() <= 1) && host_tier_plan.elastic_chunks <= 0,
+                      has_fast_host_tier());
     plan_layer_major(keep_free);
     synchronize();
     route_trace.open(debug_cstr("ds41_route_trace"),
@@ -302,8 +308,135 @@ Ds41Cuda::~Ds41Cuda() {
     if (host_tier) {
         (void) cudaDeviceSynchronize();
         for (int k = host_tier->chunks() - 1; k >= 0; --k) {
-            if (char *m = host_tier->release_chunk_noexcept(k)) (void) cudaFreeHost(m);
+            if (char *m = host_tier->release_chunk_noexcept(k)) free_host_tier_chunk(k, m);
         }
+    }
+}
+
+namespace {
+
+void * ds41_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept {
+    mapped_bytes = 0;
+#if defined(__linux__)
+    constexpr size_t kThpAlign = size_t(2) << 20;
+    const long raw_ps = sysconf(_SC_PAGESIZE);
+    const size_t page_sz = (raw_ps > 0) ? size_t(raw_ps) : size_t(4096);
+    const size_t align = align_2m ? std::max(kThpAlign, page_sz) : page_sz;
+    if (bytes == 0 || bytes > std::numeric_limits<size_t>::max() - (2u * align)) return nullptr;
+    const size_t aligned_b = (bytes + align - 1u) & ~(align - 1u);
+    void * raw = mmap(nullptr, aligned_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return nullptr;
+    if (!align_2m || (reinterpret_cast<uintptr_t>(raw) & (align - 1u)) == 0) {
+        mapped_bytes = aligned_b;
+        return raw;
+    }
+    (void) munmap(raw, aligned_b);
+    const size_t total = aligned_b + align;
+    raw = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) return nullptr;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(raw);
+    const uintptr_t aligned = (base + align - 1u) & ~(align - 1u);
+    const size_t head = size_t(aligned - base);
+    const size_t tail = align - head;
+    if (head > 0) (void) munmap(raw, head);
+    if (tail > 0) (void) munmap(reinterpret_cast<void *>(aligned + aligned_b), tail);
+    mapped_bytes = aligned_b;
+    return reinterpret_cast<void *>(aligned);
+#else
+    (void) bytes;
+    (void) align_2m;
+    return nullptr;
+#endif
+}
+
+void ds41_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept {
+#if defined(__linux__)
+    if (ptr && mapped_bytes > 0) (void) munmap(ptr, mapped_bytes);
+#else
+    (void) ptr;
+    (void) mapped_bytes;
+#endif
+}
+
+bool ds41_linux_thp_available() noexcept {
+#if defined(__linux__)
+    static const bool enabled = []() noexcept -> bool {
+        try {
+            std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
+            std::string s;
+            if (!f || !std::getline(f, s)) return false;
+            return s.find("[never]") == std::string::npos;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+}  // namespace
+
+char * Ds41Cuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool allow_thp) noexcept {
+    if (chunk_idx < 0 || bytes == 0) return nullptr;
+    if (size_t(chunk_idx) >= host_tier_chunk_mmap_bytes.size()) {
+        try { host_tier_chunk_mmap_bytes.resize(size_t(chunk_idx) + 1u, 0u); } catch (...) { return nullptr; }
+    }
+    host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = 0u;
+#if defined(__linux__)
+    constexpr size_t kThpAlign = size_t(2) << 20;
+    bool want_thp = false;
+    if (allow_thp && ds41_linux_thp_available() && bytes >= kThpAlign && host_ram_bytes() > (size_t(32) << 30)) {
+        try {
+            const size_t min_avail = host_tier_plan.reserve_bytes + bytes + (size_t(12) << 30);
+            want_thp = host_available_ram_bytes() >= min_avail;
+        } catch (...) {
+            want_thp = false;
+        }
+    }
+    // Back Linux HostTier chunks with anonymous mmap + cudaHostRegister(cudaHostRegisterPortable) so
+    // multi-GPU processes never hit CUDA's cudaMallocHost UVA aperture limit and free_host_tier_chunk()
+    // returns physical RAM synchronously via munmap().
+    size_t mapped_b = 0;
+    if (void * p = ds41_mmap_host_chunk(bytes, want_thp, mapped_b); p && mapped_b > 0) {
+        if (want_thp) {
+            (void) madvise(p, mapped_b, MADV_HUGEPAGE);
+            auto * cp = static_cast<volatile char *>(p);
+            for (size_t off = 0; off < mapped_b; off += kThpAlign) cp[off] = 0;
+        }
+        if (cudaHostRegister(p, mapped_b, cudaHostRegisterPortable) == cudaSuccess) {
+            host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = mapped_b;
+            return static_cast<char *>(p);
+        }
+        (void) cudaGetLastError();
+        ds41_munmap_host_chunk(p, mapped_b);
+    }
+#else
+    (void) allow_thp;
+#endif
+    char * m = nullptr;
+    if (cudaMallocHost(reinterpret_cast<void **>(&m), bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    return m;
+}
+
+void Ds41Cuda::free_host_tier_chunk(int chunk_idx, char * ptr) noexcept {
+    if (!ptr) return;
+    const size_t mapped_b =
+        (chunk_idx >= 0 && size_t(chunk_idx) < host_tier_chunk_mmap_bytes.size())
+            ? host_tier_chunk_mmap_bytes[size_t(chunk_idx)]
+            : 0u;
+    if (mapped_b > 0) {
+        host_tier_chunk_mmap_bytes[size_t(chunk_idx)] = 0u;
+        (void) cudaHostUnregister(ptr);
+        (void) cudaGetLastError();
+        ds41_munmap_host_chunk(ptr, mapped_b);
+    } else {
+        (void) cudaFreeHost(ptr);
+        (void) cudaGetLastError();
     }
 }
 
@@ -397,15 +530,28 @@ Ds41Matrix ds41_load_grouped_matrix(const GgufFile &g, const std::string &prefix
     return ds41_load_matrix(g, prefix + ".weight", groups, allow_tile_dense, put, stream, err_prefix);
 }
 
-void Ds41Cuda::apply_dspark_conf(bool any_partial, bool log_threshold) {
+bool Ds41Cuda::has_fast_host_tier() const {
+    if (!any_partial_experts) return true;
+    if (!host_tier_enabled_in_bank || !host_tier_copy_back || !cpu_exec) return false;
+    for (size_t ll = 0; ll < local.size(); ++ll) {
+        if (!local[ll].float_experts[0].p && layer_slot_bytes[ll] > 0 && !cpu_lane_active(int(ll)))
+            return false;
+    }
+    return true;
+}
+
+void Ds41Cuda::apply_dspark_conf(bool any_partial, bool log_threshold, bool fast_host_tier) {
     if (!dspark) return;
-    dspark_policy.configure(any_partial, dspark_conf_env);
+    dspark_policy.configure(any_partial, dspark_conf_env, fast_host_tier);
     dspark->set_policy(dspark_policy);
     if (log_threshold) {
         if (dspark_policy.is_auto()) {
+            const char * mode_str = !any_partial
+                ? "auto/full-VRAM"
+                : (dspark_policy.is_fast_host_tier() ? "auto/host-tier-coexec" : "auto/partial-VRAM");
             std::fprintf(stderr, "deepseek41 dspark: survival policy slot0>=%.2f cum>=%.2f (%s)\n",
                          double(dspark_policy.slot0_threshold()), double(dspark_policy.active_threshold()),
-                         any_partial ? "auto/partial-VRAM" : "auto/full-VRAM");
+                         mode_str);
         } else {
             std::fprintf(stderr, "deepseek41 dspark: confidence threshold = %.2f (explicit)\n",
                          double(dspark_policy.slot0_threshold()));
@@ -822,6 +968,22 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             use_deficit_class_weights ? plan.slots : std::vector<int>{});
         host_tier->set_part_loader(3, std::move(load_part_fn));
         host_tier_target_chunks = host_tier->chunks();
+        if (host_ram_bytes() > 0 && std::max(model_all_experts_b, host_tier_model_total_b) > host_ram_bytes()) {
+            // Reclaim clean GGUF page cache populated during load_weights() across all shards before any rank
+            // faults and pins tens of GiB of HostTier chunks, preventing Linux kswapd from pushing anonymous RAM to swap.
+            for (const auto & m : maps) {
+                if (m) (void) m->discard_pages();
+            }
+            for (const auto & kv : shard_files) {
+                if (kv.second && kv.second->ok()) (void) kv.second->drop_cache(0, 0);
+            }
+            if (!g.path.empty()) {
+                for (const auto & sp : gguf_split_paths(g.path)) {
+                    os::ReadFile rf(sp);
+                    if (rf.ok()) (void) rf.drop_cache(0, 0);
+                }
+            }
+        }
     } else {
         host_tier_plan = Ds41HostTierPlan{};
         host_tier_target_chunks = 0;
@@ -911,7 +1073,9 @@ int Ds41Cuda::host_tier_layer_max_miss(int local_layer) const {
     if (!host_tier_enabled_in_bank || !host_tier || size_t(local_layer) >= layer_tier_per_chunk.size() ||
         layer_tier_per_chunk[size_t(local_layer)] <= 0)
         return 0;
-    const size_t cls_blocks = size_t(host_tier->attached_chunks()) * size_t(layer_tier_per_chunk[size_t(local_layer)]);
+    const size_t cls_blocks = host_tier->has_layer(local_layer)
+        ? size_t(std::max(0, host_tier->class_active_blocks(local_layer)))
+        : (size_t(host_tier->attached_chunks()) * size_t(layer_tier_per_chunk[size_t(local_layer)]));
     return int(std::max<size_t>(size_t(cfg.n_experts_used), cls_blocks / (host_tier_copy_back ? 2u : 1u)));
 }
 
@@ -968,19 +1132,28 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
         // Use a single-chunk target above `need` so concurrent multi-rank detaches do not over-evict warm residents.
         const uint64_t detach_target = need + chunk_b;
         for (int k = host_tier->chunks() - 1; k >= 0 && avail_now() < detach_target; --k)
-            if (host_tier->attached(k)) (void) cudaFreeHost(host_tier->detach(k));
+            if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
         now = host_tier->attached_chunks();
     } else {
+        const bool model_exceeds_ram =
+            host_ram_bytes() > 0 && std::max(host_tier_model_experts_b, host_tier_model_total_b) > host_ram_bytes();
+        if (first_fit && model_exceeds_ram) {
+            for (const auto & m : maps) {
+                if (m) (void) m->discard_pages();
+            }
+        }
         int added = 0;
         for (int k = 0; k < cap_chunks && added < target_add; ++k) {
             if (host_tier->attached(k)) continue;
             if (avail_now() < fit_need + chunk_b) break;
-            char *m = nullptr;
-            if (cudaMallocHost(reinterpret_cast<void **>(&m), host_tier->chunk_bytes()) != cudaSuccess) {
-                (void) cudaGetLastError();
-                break;
+            char *m = alloc_host_tier_chunk(k, host_tier->chunk_bytes(), /*allow_thp=*/false);
+            if (!m) break;
+            try {
+                host_tier->attach(k, m);
+            } catch (...) {
+                free_host_tier_chunk(k, m);
+                throw;
             }
-            host_tier->attach(k, m);
             ++added;
         }
         now = host_tier->attached_chunks();
@@ -993,13 +1166,14 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     }
     if (!class_ok) {
         for (int k = host_tier->chunks() - 1; k >= 0; --k)
-            if (host_tier->attached(k)) (void) cudaFreeHost(host_tier->detach(k));
+            if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
         host_tier_enabled_in_bank = false;
         host_tier_copy_back = false;
         host_tier_discard_pages->store(false, std::memory_order_relaxed);
         if (before > 0)
             std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier detached under RAM pressure (%.1f GiB reserve)\n",
                          lo, hi - 1, double(need) / double(size_t(1) << 30));
+        if (!tp || tp->world() <= 1) apply_dspark_conf(any_partial_experts, first_fit, false);
         return;
     }
     if (first_fit && local_ranks > 1) {
@@ -1021,6 +1195,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
                         /*scan_bypass=*/mode.scan_guard, /*decode_exclusive=*/mode.decode_exclusive);
     host_tier_enabled_in_bank = true;
     calibrate_cpu_lane_once();
+    if (!tp || tp->world() <= 1) apply_dspark_conf(any_partial_experts, first_fit, has_fast_host_tier());
     if (now != before)
         std::fprintf(stderr, "deepseek41: layers %d..%d, pinned host expert tier %d/%d chunks (%d blocks, %.2f GiB%s, %.1f GiB reserve)\n",
                      lo, hi - 1, now, host_tier->chunks(), host_tier->blocks(),
@@ -1226,6 +1401,9 @@ void Ds41Cuda::allocate_state() {
         for (const Mat &gm : w.oa.groups)
             if (gm.fmt) dequant = std::max(dequant, size_t(gm.rows) * gm.cols);
     }
+    if (cfg.n_experts > 0 && cfg.hidden >= 1024 && cfg.ff_exp >= 1024)
+        dequant = std::max(dequant, size_t(cfg.hidden) * size_t(cfg.ff_exp));
+    dequant_half_elems = dequant;
     dequant_half = alloc<__half>(dequant);
     if (hi == cfg.n_layer) scores = alloc(size_t(kDs41VerifyMax) * size_t(cfg.vocab));
     else if (lo == 0) scores = alloc(cfg.vocab);
@@ -1410,10 +1588,16 @@ bool ds41_has_partial_experts(const Engine &engine) {
     return ds->any_partial_experts;
 }
 
-void ds41_sync_dspark_conf(Engine &engine, bool cluster_any_partial) {
+bool ds41_has_fast_host_tier(const Engine &engine) {
+    const auto *ds = dynamic_cast<const Ds41Cuda *>(&engine);
+    if (!ds) throw std::logic_error("deepseek41: ds41_has_fast_host_tier called on non-ds41 engine");
+    return ds->has_fast_host_tier();
+}
+
+void ds41_sync_dspark_conf(Engine &engine, bool cluster_any_partial, bool cluster_fast_host_tier) {
     auto *ds = dynamic_cast<Ds41Cuda *>(&engine);
     if (!ds) throw std::logic_error("deepseek41: ds41_sync_dspark_conf called on non-ds41 engine");
-    ds->apply_dspark_conf(cluster_any_partial, /*log_threshold=*/true);
+    ds->apply_dspark_conf(cluster_any_partial, /*log_threshold=*/true, cluster_fast_host_tier);
 }
 
 void ds41_set_prefill_window(Engine &engine, int window) {

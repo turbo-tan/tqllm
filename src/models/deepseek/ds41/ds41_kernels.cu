@@ -3,6 +3,7 @@
 #include "common_kernels.cuh"
 
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -332,6 +333,66 @@ __global__ void k_hc_post_gen(const float * y, const float * res, const float * 
     }
 }
 
+template <int HC>
+__global__ void k_hc_post_from_bf16_fixed_f4(const float4 * y, const uint2 * res_bf16,
+                                             const float * __restrict__ post,
+                                             const float * __restrict__ comb, float4 * out, int H4) {
+    const int d4 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (d4 >= H4) return;
+    const int t = int(blockIdx.y);
+    const float4 yd = y[size_t(t) * size_t(H4) + size_t(d4)];
+    const float * pt = post + size_t(t) * HC;
+    const float * ct = comb + size_t(t) * HC * HC;
+    const uint2 * rt = res_bf16 + size_t(t) * HC * size_t(H4) + size_t(d4);
+    float4 rv[HC];
+#pragma unroll
+    for (int r = 0; r < HC; ++r) {
+        const uint2 packed = rt[size_t(r) * size_t(H4)];
+        const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162 *>(&packed.x);
+        const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162 *>(&packed.y);
+        const float2 f0 = __bfloat1622float2(lo);
+        const float2 f1 = __bfloat1622float2(hi);
+        rv[r] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
+    float4 * ot = out + size_t(t) * HC * size_t(H4) + size_t(d4);
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float pc = pt[c];
+        float ax = pc * yd.x, ay = pc * yd.y, az = pc * yd.z, aw = pc * yd.w;
+#pragma unroll
+        for (int r = 0; r < HC; ++r) {
+            const float cr = ct[r * HC + c];
+            ax += cr * rv[r].x;
+            ay += cr * rv[r].y;
+            az += cr * rv[r].z;
+            aw += cr * rv[r].w;
+        }
+        ot[size_t(c) * size_t(H4)] = make_float4(ax, ay, az, aw);
+    }
+}
+
+__global__ void k_hc_post_from_bf16_gen(const float * y, const __nv_bfloat16 * res_bf16,
+                                        const float * post, const float * comb,
+                                        float * out, int hc, int H, int T) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t total = size_t(T) * size_t(H);
+    if (idx >= total) return;
+    const int t = int(idx / size_t(H));
+    const int d = int(idx - size_t(t) * size_t(H));
+    const float yd = y[idx];
+    const float * pt = post + size_t(t) * size_t(hc);
+    const float * ct = comb + size_t(t) * size_t(hc) * size_t(hc);
+    const __nv_bfloat16 * rt = res_bf16 + size_t(t) * size_t(hc) * size_t(H) + d;
+    float rv[kMaxHc];
+    for (int r = 0; r < hc; ++r) rv[r] = __bfloat162float(rt[size_t(r) * size_t(H)]);
+    float * ot = out + size_t(t) * size_t(hc) * size_t(H) + d;
+    for (int c = 0; c < hc; ++c) {
+        float acc = pt[c] * yd;
+        for (int r = 0; r < hc; ++r) acc += ct[r * hc + c] * rv[r];
+        ot[size_t(c) * size_t(H)] = acc;
+    }
+}
+
 __global__ void k_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
                             int pos0, int pos_step, float sgn, int T, const int * d_pos, int div_ratio) {
     const int half = rd / 2;
@@ -576,16 +637,165 @@ __global__ void k_scatter_rows_bf16x8(const uint4 * src, const int * row_ids, ui
     dst[size_t(dst_r) * width8 + c] = src[idx];
 }
 
-__global__ void k_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_ids, const float * weights,
-                                              float * dst, int rows, int width, int top_k) {
+__global__ void k_scatter_rows_f16_to_bf16(const __half * src, const int * row_ids, __nv_bfloat16 * dst,
+                                           int rows, int width) {
     const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= size_t(rows) * width) return;
     const int r = int(idx / size_t(width));
-    const int a = asg_ids[r];
-    if (a < 0) return;
-    const int tok = a / top_k;
+    const int dst_r = row_ids[r];
+    if (dst_r < 0) return;
     const int c = int(idx % size_t(width));
-    atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __bfloat162float(src[idx]));
+    dst[size_t(dst_r) * width + c] = __float2bfloat16_rn(__half2float(src[idx]));
+}
+
+__global__ void k_scatter_rows_f16x8_to_bf16x8(const uint4 * src, const int * row_ids, uint4 * dst,
+                                               int rows, int width8) {
+    const size_t idx = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= size_t(rows) * width8) return;
+    const int r = int(idx / size_t(width8));
+    const int dst_r = row_ids[r];
+    if (dst_r < 0) return;
+    const int c = int(idx % size_t(width8));
+    const uint4 v = src[idx];
+    const __half2 * h = reinterpret_cast<const __half2 *>(&v);
+    __nv_bfloat162 b[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float2 f = __half22float2(h[k]);
+        b[k] = __floats2bfloat162_rn(f.x, f.y);
+    }
+    dst[size_t(dst_r) * width8 + c] = *reinterpret_cast<const uint4 *>(b);
+}
+
+__global__ void k_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * __restrict__ src,
+                                              const int * __restrict__ asg_ids,
+                                              const float * __restrict__ weights,
+                                              float * __restrict__ dst, int rows, int width, int top_k) {
+    const int c = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+        const int a = asg_ids[r];
+        if (a < 0) continue;
+        const int tok = a / top_k;
+        atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __bfloat162float(src[size_t(r) * width + c]));
+    }
+}
+
+__global__ void k_weighted_scatter_add_f16_f32(const __half * __restrict__ src,
+                                             const int * __restrict__ asg_ids,
+                                             const float * __restrict__ weights,
+                                             float * __restrict__ dst, int rows, int width, int top_k) {
+    const int c = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+        const int a = asg_ids[r];
+        if (a < 0) continue;
+        const int tok = a / top_k;
+        atomicAdd(&dst[size_t(tok) * width + c], weights[a] * __half2float(src[size_t(r) * width + c]));
+    }
+}
+
+__global__ void k_weighted_scatter_add_f16_f32_unique_f4(const uint2 * __restrict__ src4,
+                                                         const int * __restrict__ asg_ids,
+                                                         const float * __restrict__ weights,
+                                                         float4 * __restrict__ dst4,
+                                                         int rows, int width4, int top_k) {
+    const int c4 = int(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c4 >= width4) return;
+    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+        const int a = asg_ids[r];
+        if (a < 0) continue;
+        const int tok = a / top_k;
+        const float w = weights[a];
+        const uint2 u = src4[size_t(r) * width4 + c4];
+        const __half2 * h = reinterpret_cast<const __half2 *>(&u);
+        const float2 f0 = __half22float2(h[0]);
+        const float2 f1 = __half22float2(h[1]);
+        const size_t di = size_t(tok) * width4 + c4;
+        float4 cur = dst4[di];
+        cur.x += w * f0.x;
+        cur.y += w * f0.y;
+        cur.z += w * f1.x;
+        cur.w += w * f1.y;
+        dst4[di] = cur;
+    }
+}
+
+__global__ void k_f32_to_bf16_vec4(const float4 * __restrict__ src, uint2 * __restrict__ dst, size_t n4) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < n4; i += stride) {
+        const float4 v = src[i];
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+        uint2 out;
+        out.x = *reinterpret_cast<const unsigned int *>(&lo);
+        out.y = *reinterpret_cast<const unsigned int *>(&hi);
+        dst[i] = out;
+    }
+}
+
+__global__ void k_f32_to_bf16(const float * __restrict__ src, __nv_bfloat16 * __restrict__ dst, size_t n) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < n; i += stride) {
+        dst[i] = __float2bfloat16_rn(src[i]);
+    }
+}
+
+__global__ void k_bf16_to_f32_vec4(const uint2 * __restrict__ src, float4 * __restrict__ dst, size_t n4) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < n4; i += stride) {
+        const uint2 in = src[i];
+        const __nv_bfloat162 lo = *reinterpret_cast<const __nv_bfloat162 *>(&in.x);
+        const __nv_bfloat162 hi = *reinterpret_cast<const __nv_bfloat162 *>(&in.y);
+        const float2 f0 = __bfloat1622float2(lo);
+        const float2 f1 = __bfloat1622float2(hi);
+        dst[i] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    }
+}
+
+__global__ void k_bf16_to_f32(const __nv_bfloat16 * __restrict__ src, float * __restrict__ dst, size_t n) {
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    for (size_t i = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x); i < n; i += stride) {
+        dst[i] = __bfloat162float(src[i]);
+    }
+}
+
+__global__ void k_hc_mixes_hc4_pre_ss(const double * __restrict__ h_ss, const float * __restrict__ raw_mix,
+                                      const float * __restrict__ scale, const float * __restrict__ base,
+                                      float * __restrict__ pre_out, float * __restrict__ post_out,
+                                      float * __restrict__ comb_out, int hc_dim, int iters, float rms_eps,
+                                      float hc_eps, int T) {
+    const int warp = int(threadIdx.x) >> 5;
+    const int k = int(threadIdx.x) & 31;
+    const int t = int(blockIdx.x) * 8 + warp;
+    if (t >= T || k >= 16) return;
+    const float inv = float(1.0 / sqrt(h_ss[t] / double(hc_dim) + double(rms_eps)));
+    const float * mt = raw_mix + size_t(t) * 24u;
+    float * pre = pre_out + size_t(t) * 4u;
+    float * post = post_out + size_t(t) * 4u;
+    float * comb = comb_out + size_t(t) * 16u;
+    const float s0 = scale[0], s1 = scale[1], s2 = scale[2];
+    if (k < 4) {
+        pre[k] = common::sigm(mt[k] * inv * s0 + base[k]) + hc_eps;
+        post[k] = 2.0f * common::sigm(mt[4 + k] * inv * s1 + base[4 + k]);
+    }
+    const int col = k & 3, row = k - col;
+    float v = mt[8 + k] * inv * s2 + base[8 + k];
+    float m = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float u = __shfl_sync(kHc4Mask, v, row + j);
+        if (u > m) m = u;
+    }
+    v = expf(v - m);
+    v = v / hc_sum4(v, row, 1, 0.0f) + hc_eps;
+    v /= hc_sum4(v, col, 4, hc_eps);
+#pragma unroll 1
+    for (int it = 1; it < iters; ++it) {
+        v /= hc_sum4(v, row, 1, hc_eps);
+        v /= hc_sum4(v, col, 4, hc_eps);
+    }
+    comb[k] = v;
 }
 
 }  // namespace
@@ -626,9 +836,15 @@ void ds41_hc_pre(const float * h, const float * pre, float * out, int hc, int H,
 
 void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, const float * base,
                    float * pre_out, float * post_out, float * comb_out,
-                   int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s) {
+                   int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s,
+                   const double * h_ss_in) {
     if (T <= 0) return;
     if (hc < 1 || hc > kMaxHc) throw std::runtime_error("ds41_hc_mixes: hc out of range");
+    if (hc == 4 && h_ss_in != nullptr) {
+        k_hc_mixes_hc4_pre_ss<<<unsigned((T + 7) / 8), 256, 0, s>>>(
+            h_ss_in, raw_mix, scale, base, pre_out, post_out, comb_out, hc * H, iters, rms_eps, hc_eps, T);
+        return;
+    }
     if (hc == 4) {
         k_hc_mixes<true><<<unsigned(T), 256, 0, s>>>(h, raw_mix, scale, base, pre_out, post_out, comb_out,
                                                      hc, H, iters, rms_eps, hc_eps);
@@ -663,6 +879,29 @@ void ds41_hc_post(const float * y, const float * res, const float * post, const 
     } else {
         k_hc_post_gen<<<grd, blk, 0, s>>>(y, res, post, comb, out, hc, H, T);
     }
+}
+
+void ds41_hc_post_from_bf16(const float * y, const __nv_bfloat16 * res_bf16, const float * post,
+                            const float * comb, float * out, int hc, int H, int T, cudaStream_t s) {
+    const size_t n = size_t(T) * size_t(H);
+    if (!n || hc <= 0) return;
+    if (hc > kMaxHc) throw std::runtime_error("ds41_hc_post_from_bf16: hc out of range");
+    if (hc == 4 && T <= 65535 && (H & 3) == 0 &&
+        (reinterpret_cast<uintptr_t>(y) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(res_bf16) & 7u) == 0u &&
+        (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
+        const int H4 = H >> 2;
+        const size_t n4 = size_t(T) * size_t(H4);
+        const unsigned blk = n4 <= 16384u ? 64u : 256u;
+        const dim3 grd(unsigned((size_t(H4) + blk - 1u) / blk), unsigned(T));
+        k_hc_post_from_bf16_fixed_f4<4><<<grd, blk, 0, s>>>(
+            reinterpret_cast<const float4 *>(y), reinterpret_cast<const uint2 *>(res_bf16),
+            post, comb, reinterpret_cast<float4 *>(out), H4);
+        return;
+    }
+    const unsigned blk = n <= 16384u ? 64u : 256u;
+    const unsigned grd = unsigned((n + blk - 1u) / blk);
+    k_hc_post_from_bf16_gen<<<grd, blk, 0, s>>>(y, res_bf16, post, comb, out, hc, H, T);
 }
 
 void ds41_rope_tail(float * v, int rows_per_tok, int stride_d, int rd, const float * freqs,
@@ -791,12 +1030,250 @@ void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv
     k_scatter_rows_bf16<<<unsigned((n + 255) / 256), 256, 0, s>>>(src, row_ids, dst, rows, width);
 }
 
+void ds41_scatter_rows_f16_to_bf16(const __half * src, const int * row_ids, __nv_bfloat16 * dst,
+                                   int rows, int width, cudaStream_t s) {
+    if (rows <= 0 || width <= 0) return;
+    if ((width & 7) == 0 && (reinterpret_cast<uintptr_t>(src) & 15) == 0 && (reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+        const int w8 = width / 8;
+        const size_t n = size_t(rows) * w8;
+        k_scatter_rows_f16x8_to_bf16x8<<<unsigned((n + 255) / 256), 256, 0, s>>>(
+            reinterpret_cast<const uint4 *>(src), row_ids, reinterpret_cast<uint4 *>(dst), rows, w8);
+        return;
+    }
+    const size_t n = size_t(rows) * width;
+    k_scatter_rows_f16_to_bf16<<<unsigned((n + 255) / 256), 256, 0, s>>>(src, row_ids, dst, rows, width);
+}
+
 void ds41_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_ids, const float * weights,
                                         float * dst, int rows, int width, int top_k, cudaStream_t s) {
     if (rows <= 0 || width <= 0 || top_k <= 0) return;
-    const size_t n = size_t(rows) * width;
-    k_weighted_scatter_add_bf16_f32<<<unsigned((n + 255) / 256), 256, 0, s>>>(
-        src, asg_ids, weights, dst, rows, width, top_k);
+    const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min(rows, 65535)));
+    k_weighted_scatter_add_bf16_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
+}
+
+void ds41_weighted_scatter_add_f16_f32(const __half * src, const int * asg_ids, const float * weights,
+                                       float * dst, int rows, int width, int top_k, cudaStream_t s) {
+    if (rows <= 0 || width <= 0 || top_k <= 0) return;
+    const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min(rows, 65535)));
+    k_weighted_scatter_add_f16_f32<<<grid, 256, 0, s>>>(src, asg_ids, weights, dst, rows, width, top_k);
+}
+
+void ds41_weighted_scatter_add_f16_f32_unique(const __half * src, const int * asg_ids, const float * weights,
+                                              float * dst, int rows, int width, int top_k, cudaStream_t s) {
+    if (rows <= 0 || width <= 0 || top_k <= 0) return;
+    if ((width & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & 7u) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+        const int w4 = width >> 2;
+        const dim3 grid(unsigned((w4 + 255) / 256), unsigned(std::min(rows, 65535)));
+        k_weighted_scatter_add_f16_f32_unique_f4<<<grid, 256, 0, s>>>(
+            reinterpret_cast<const uint2 *>(src), asg_ids, weights, reinterpret_cast<float4 *>(dst), rows, w4, top_k);
+        return;
+    }
+    ds41_weighted_scatter_add_f16_f32(src, asg_ids, weights, dst, rows, width, top_k, s);
+}
+
+void ds41_f32_to_bf16(const float * src, __nv_bfloat16 * dst, size_t n, cudaStream_t s) {
+    if (!n) return;
+    if ((n & 3u) == 0 && (reinterpret_cast<uintptr_t>(src) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 7u) == 0) {
+        const size_t n4 = n >> 2;
+        const unsigned grid = unsigned(std::min<size_t>((n4 + 255u) / 256u, 8192u));
+        k_f32_to_bf16_vec4<<<grid, 256, 0, s>>>(
+            reinterpret_cast<const float4 *>(src), reinterpret_cast<uint2 *>(dst), n4);
+        return;
+    }
+    const unsigned grid = unsigned(std::min<size_t>((n + 255u) / 256u, 8192u));
+    k_f32_to_bf16<<<grid, 256, 0, s>>>(src, dst, n);
+}
+
+void ds41_bf16_to_f32(const __nv_bfloat16 * src, float * dst, size_t n, cudaStream_t s) {
+    if (!n) return;
+    if ((n & 3u) == 0 && (reinterpret_cast<uintptr_t>(src) & 7u) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+        const size_t n4 = n >> 2;
+        const unsigned grid = unsigned(std::min<size_t>((n4 + 255u) / 256u, 8192u));
+        k_bf16_to_f32_vec4<<<grid, 256, 0, s>>>(
+            reinterpret_cast<const uint2 *>(src), reinterpret_cast<float4 *>(dst), n4);
+        return;
+    }
+    const unsigned grid = unsigned(std::min<size_t>((n + 255u) / 256u, 8192u));
+    k_bf16_to_f32<<<grid, 256, 0, s>>>(src, dst, n);
+}
+
+namespace {
+
+template <int MAX_ITERS>
+__global__ void k_hc_pre_rmsnorm_ss_hc4(const float4 * __restrict__ h, const float * __restrict__ pre,
+                                        const float4 * __restrict__ norm_w, float4 * __restrict__ x_out,
+                                        uint2 * __restrict__ x_h_out, double * __restrict__ h_ss_out,
+                                        int H, int H4, float rms_eps) {
+    __shared__ double red_d[32];
+    __shared__ float red_f[8];
+    const int tid = int(threadIdx.x);
+    const int t = int(blockIdx.x);
+    const float * pt = pre + size_t(t) * 4u;
+    const float p0 = pt[0], p1 = pt[1], p2 = pt[2], p3 = pt[3];
+    const float4 * ht = h + size_t(t) * 4u * size_t(H4);
+
+    float4 xv[MAX_ITERS];
+    float h_ss_f = 0.0f;
+    float x_ss_f = 0.0f;
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+        const int d4 = it * 256 + tid;
+        if (d4 < H4) {
+            const float4 v0 = ht[size_t(d4)];
+            const float4 v1 = ht[size_t(H4) + size_t(d4)];
+            const float4 v2 = ht[size_t(2) * size_t(H4) + size_t(d4)];
+            const float4 v3 = ht[size_t(3) * size_t(H4) + size_t(d4)];
+            h_ss_f = __fmaf_rn(v0.x, v0.x, h_ss_f);
+            h_ss_f = __fmaf_rn(v0.y, v0.y, h_ss_f);
+            h_ss_f = __fmaf_rn(v0.z, v0.z, h_ss_f);
+            h_ss_f = __fmaf_rn(v0.w, v0.w, h_ss_f);
+            h_ss_f = __fmaf_rn(v1.x, v1.x, h_ss_f);
+            h_ss_f = __fmaf_rn(v1.y, v1.y, h_ss_f);
+            h_ss_f = __fmaf_rn(v1.z, v1.z, h_ss_f);
+            h_ss_f = __fmaf_rn(v1.w, v1.w, h_ss_f);
+            h_ss_f = __fmaf_rn(v2.x, v2.x, h_ss_f);
+            h_ss_f = __fmaf_rn(v2.y, v2.y, h_ss_f);
+            h_ss_f = __fmaf_rn(v2.z, v2.z, h_ss_f);
+            h_ss_f = __fmaf_rn(v2.w, v2.w, h_ss_f);
+            h_ss_f = __fmaf_rn(v3.x, v3.x, h_ss_f);
+            h_ss_f = __fmaf_rn(v3.y, v3.y, h_ss_f);
+            h_ss_f = __fmaf_rn(v3.z, v3.z, h_ss_f);
+            h_ss_f = __fmaf_rn(v3.w, v3.w, h_ss_f);
+            float4 s;
+            s.x = p0 * v0.x + p1 * v1.x + p2 * v2.x + p3 * v3.x;
+            s.y = p0 * v0.y + p1 * v1.y + p2 * v2.y + p3 * v3.y;
+            s.z = p0 * v0.z + p1 * v1.z + p2 * v2.z + p3 * v3.z;
+            s.w = p0 * v0.w + p1 * v1.w + p2 * v2.w + p3 * v3.w;
+            xv[it] = s;
+            x_ss_f += s.x * s.x + s.y * s.y + s.z * s.z + s.w * s.w;
+        }
+    }
+    const double h_ss = block_sum_f64(double(h_ss_f), red_d);
+    if (tid == 0) h_ss_out[t] = h_ss;
+
+#pragma unroll
+    for (int o = 16; o; o >>= 1) x_ss_f += __shfl_xor_sync(0xffffffffu, x_ss_f, o);
+    if ((tid & 31) == 0) red_f[tid >> 5] = x_ss_f;
+    __syncthreads();
+    float x_ss = (tid < 8) ? red_f[tid] : 0.0f;
+    if (tid < 32) {
+#pragma unroll
+        for (int o = 4; o; o >>= 1) x_ss += __shfl_xor_sync(0xffffffffu, x_ss, o);
+        if (tid == 0) red_f[0] = rsqrtf(x_ss / float(H) + rms_eps);
+    }
+    __syncthreads();
+    const float inv_x = red_f[0];
+
+    float4 * xo4 = x_out ? (x_out + size_t(t) * size_t(H4)) : nullptr;
+    uint2 * xho4 = x_h_out ? (x_h_out + size_t(t) * size_t(H4)) : nullptr;
+#pragma unroll
+    for (int it = 0; it < MAX_ITERS; ++it) {
+        const int d4 = it * 256 + tid;
+        if (d4 < H4) {
+            const float4 wv = norm_w ? norm_w[d4] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            const float4 yv = make_float4(xv[it].x * inv_x * wv.x, xv[it].y * inv_x * wv.y,
+                                          xv[it].z * inv_x * wv.z, xv[it].w * inv_x * wv.w);
+            if (xo4) xo4[d4] = yv;
+            if (xho4) {
+                const __half2 lo = __floats2half2_rn(yv.x, yv.y);
+                const __half2 hi = __floats2half2_rn(yv.z, yv.w);
+                xho4[d4] = make_uint2(*reinterpret_cast<const unsigned int *>(&lo),
+                                      *reinterpret_cast<const unsigned int *>(&hi));
+            }
+        }
+    }
+}
+
+__global__ void k_pack_cand_bits(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst_bits,
+                                 int rows, int src_stride, int dst_stride, bool aligned_u64) {
+    const int c8 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (c8 >= dst_stride) return;
+    const int col0 = c8 * 8;
+    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+        const uint8_t * srow = src + size_t(r) * size_t(src_stride);
+        uint8_t out = 0u;
+        if (aligned_u64 && col0 + 8 <= src_stride) {
+            uint64_t v = *reinterpret_cast<const uint64_t *>(srow + col0);
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                if ((v & 0xffu) != 0u) out |= uint8_t(1u << b);
+                v >>= 8;
+            }
+        } else {
+            const int rem = min(8, src_stride - col0);
+            for (int b = 0; b < rem; ++b) {
+                if (srow[col0 + b] != 0u) out |= uint8_t(1u << b);
+            }
+        }
+        dst_bits[size_t(r) * size_t(dst_stride) + size_t(c8)] = out;
+    }
+}
+
+__global__ void k_unpack_cand_bits(const uint8_t * __restrict__ src_bits, uint8_t * __restrict__ dst,
+                                   int rows, int src_stride, int dst_stride, bool aligned_u64) {
+    const int c8 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (c8 >= src_stride) return;
+    const int col0 = c8 * 8;
+    if (col0 >= dst_stride) return;
+    for (int r = int(blockIdx.y); r < rows; r += int(gridDim.y)) {
+        const uint8_t byte = src_bits[size_t(r) * size_t(src_stride) + size_t(c8)];
+        uint8_t * drow = dst + size_t(r) * size_t(dst_stride);
+        if (aligned_u64 && col0 + 8 <= dst_stride) {
+            uint64_t out = 0u;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                out |= uint64_t((byte >> b) & 1u) << (b * 8);
+            }
+            *reinterpret_cast<uint64_t *>(drow + col0) = out;
+        } else {
+            const int rem = min(8, dst_stride - col0);
+            for (int b = 0; b < rem; ++b) drow[col0 + b] = uint8_t((byte >> b) & 1u);
+        }
+    }
+}
+
+}  // namespace
+
+bool ds41_hc_pre_rmsnorm_ss(const float * h, const float * pre, const float * norm_w,
+                            float * x_out, __half * x_h_out, double * h_ss_out,
+                            int hc, int H, float rms_eps, int T, cudaStream_t s) {
+    if (T <= 0 || H <= 0 || hc != 4 || !h_ss_out || (H & 3) != 0) return false;
+    const int H4 = H >> 2;
+    if (H4 > 2048) return false;
+    if ((reinterpret_cast<uintptr_t>(h) & 15u) != 0u ||
+        (norm_w && (reinterpret_cast<uintptr_t>(norm_w) & 15u) != 0u) ||
+        (x_out && (reinterpret_cast<uintptr_t>(x_out) & 15u) != 0u) ||
+        (x_h_out && (reinterpret_cast<uintptr_t>(x_h_out) & 7u) != 0u))
+        return false;
+    const auto * h4 = reinterpret_cast<const float4 *>(h);
+    const auto * w4 = reinterpret_cast<const float4 *>(norm_w);
+    auto * xo4 = reinterpret_cast<float4 *>(x_out);
+    auto * xho4 = reinterpret_cast<uint2 *>(x_h_out);
+    if (H4 <= 1280) {
+        k_hc_pre_rmsnorm_ss_hc4<5><<<unsigned(T), 256, 0, s>>>(h4, pre, w4, xo4, xho4, h_ss_out, H, H4, rms_eps);
+    } else {
+        k_hc_pre_rmsnorm_ss_hc4<8><<<unsigned(T), 256, 0, s>>>(h4, pre, w4, xo4, xho4, h_ss_out, H, H4, rms_eps);
+    }
+    return true;
+}
+
+void ds41_pack_cand_bits(const uint8_t * src, uint8_t * dst_bits, int rows, int src_stride, int dst_stride, cudaStream_t s) {
+    if (rows <= 0 || src_stride <= 0 || dst_stride <= 0) return;
+    if (dst_stride < (src_stride + 7) / 8)
+        throw std::runtime_error("ds41_pack_cand_bits: dst_stride smaller than packed row width");
+    const bool aligned_u64 = (src_stride % 8 == 0) && ((reinterpret_cast<uintptr_t>(src) & 7u) == 0u);
+    const dim3 grid(unsigned((dst_stride + 255) / 256), unsigned(std::min(rows, 65535)));
+    k_pack_cand_bits<<<grid, 256, 0, s>>>(src, dst_bits, rows, src_stride, dst_stride, aligned_u64);
+}
+
+void ds41_unpack_cand_bits(const uint8_t * src_bits, uint8_t * dst, int rows, int src_stride, int dst_stride, cudaStream_t s) {
+    if (rows <= 0 || src_stride <= 0 || dst_stride <= 0) return;
+    const bool aligned_u64 = (dst_stride % 8 == 0) && ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
+    const dim3 grid(unsigned((src_stride + 255) / 256), unsigned(std::min(rows, 65535)));
+    k_unpack_cand_bits<<<grid, 256, 0, s>>>(src_bits, dst, rows, src_stride, dst_stride, aligned_u64);
 }
 
 }  // namespace tqllm_cuda

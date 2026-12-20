@@ -144,7 +144,9 @@ private:
 //   and gates tail slots k >= 1 on the cumulative prefix survival product S(k) = prod_{j <= k} conf[j] >= cum_threshold,
 //   keeping strong multi-slot streaks (e.g. 0.75 * 0.78 = 0.585) while pruning low-survival deep tails (0.68^3 = 0.31)
 //   and remaining 100% deterministic across repeated requests (no wall-clock or cross-request drift).
-//   - Partial-VRAM (`partial_vram == true`): slot 0 >= 0.65, tail cumulative survival >= 0.48.
+//   - Partial-VRAM (`partial_vram == true, fast_host_tier == false`): slot 0 >= 0.65, tail cumulative survival >= 0.48.
+//   - HostTier Co-Exec (`partial_vram == true, fast_host_tier == true`): slot 0 >= 0.50, tail cumulative survival >= 0.34
+//     (disjoint VRAM+HostTier >= 85% + calibrated CPU lane + deduplicated GPU verify matvec eliminate disk-bound verify penalty).
 //   - Full-VRAM (`partial_vram == false`): slot 0 >= 0.25, tail cumulative survival >= 0.15.
 // - Supports pre-LM-head early-exit on slot 0 (`admit_slot0`) to skip target LM head + Markov projections.
 // - Explicit threshold override (`explicit_conf >= 0`) preserves per-slot marginal cutoff (`conf[k] >= explicit_conf`).
@@ -152,27 +154,33 @@ class DsparkSpecPolicy {
 public:
     static constexpr float kAutoSlot0Partial = 0.65f;
     static constexpr float kAutoCumPartial = 0.48f;
+    static constexpr float kAutoSlot0HostTier = 0.50f;
+    static constexpr float kAutoCumHostTier = 0.34f;
     static constexpr float kAutoSlot0Full = 0.25f;
     static constexpr float kAutoCumFull = 0.15f;
 
-    explicit DsparkSpecPolicy(bool partial_vram = true, float explicit_conf = -1.0f) {
-        configure(partial_vram, explicit_conf);
+    explicit DsparkSpecPolicy(bool partial_vram = true, float explicit_conf = -1.0f, bool fast_host_tier = false) {
+        configure(partial_vram, explicit_conf, fast_host_tier);
     }
 
-    void configure(bool partial_vram, float explicit_conf) {
+    void configure(bool partial_vram, float explicit_conf, bool fast_host_tier = false) {
         partial_ = partial_vram;
+        fast_host_tier_ = partial_vram && fast_host_tier;
         explicit_conf_ = (std::isfinite(explicit_conf) && explicit_conf >= 0.0f) ? explicit_conf : -1.0f;
     }
 
     bool is_auto() const { return explicit_conf_ < 0.0f; }
+    bool is_fast_host_tier() const { return fast_host_tier_; }
     bool needs_confidence() const { return slot0_threshold() > 0.0f || active_threshold() > 0.0f; }
     float slot0_threshold() const {
         if (explicit_conf_ >= 0.0f) return explicit_conf_;
-        return partial_ ? kAutoSlot0Partial : kAutoSlot0Full;
+        if (!partial_) return kAutoSlot0Full;
+        return fast_host_tier_ ? kAutoSlot0HostTier : kAutoSlot0Partial;
     }
     float active_threshold() const {
         if (explicit_conf_ >= 0.0f) return explicit_conf_;
-        return partial_ ? kAutoCumPartial : kAutoCumFull;
+        if (!partial_) return kAutoCumFull;
+        return fast_host_tier_ ? kAutoCumHostTier : kAutoCumPartial;
     }
 
     // Pre-LM-head early-exit check on slot 0 confidence (`conf0`).
@@ -209,6 +217,7 @@ public:
 
 private:
     bool partial_ = true;
+    bool fast_host_tier_ = false;
     float explicit_conf_ = -1.0f;
 };
 

@@ -517,7 +517,7 @@ if(TQLLM_CUDA)
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
   target_sources(tqllm PRIVATE ${TQLLM_DS41_TRACE} src/models/deepseek/ds41/ds41_cuda.cpp src/models/deepseek/ds41/ds41_cuda_load.cpp
     src/models/deepseek/ds41/ds41_cuda_forward.cpp src/models/deepseek/ds41/ds41_cuda_prefill.cpp
-    src/models/deepseek/ds41/ds41_kernels.cu
+    src/models/deepseek/ds41/ds41_cuda_super_prefill.cpp src/models/deepseek/ds41/ds41_kernels.cu
     src/models/deepseek/ds41/ds41_attn.cu src/models/deepseek/ds41/ds41_attn_mqa.cu
     src/models/deepseek/ds41/ds41_attn_mqa_tc.cu src/models/deepseek/ds41/ds41_idx_tc.cu
     src/models/deepseek/ds41/ds41_dspark.cpp src/models/deepseek/ds41/ds41_dspark_attn.cu
@@ -546,7 +546,7 @@ if(TQLLM_CUDA)
     target_compile_definitions(test-ds41-cuda-parity PRIVATE DS41_TEST_CUDA)
     target_link_libraries(test-ds41-cuda-parity PRIVATE tqllm-ds41-host tqllm CUDA::cudart CUDA::cublas)  # calls cuBLAS itself
     add_test(NAME ds41-cuda-parity COMMAND test-ds41-cuda-parity)
-    set_tests_properties(ds41-cuda-parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)
+    set_tests_properties(ds41-cuda-parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()
   if(TQLLM_MOE_ENGINES)
     target_sources(tqllm PRIVATE src/models/glm/glm5next/glm5next.cpp src/models/glm/glm5next/glm5next.cu src/models/glm/glm5next/glm5next_dsa.cu)

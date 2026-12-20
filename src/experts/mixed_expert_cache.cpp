@@ -335,10 +335,15 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     if (s.tier) demoted.reserve(incoming.size());
     const bool tier_copy_back = s.tier_copies_back() && !scan_bypass && !temporary_slots && !bank->temporary;
     // Under scan_bypass-guarded prefill (`s.tier_scan_bypass && prefill_lot`), never D2H-demote transient
-    // scan-overflow victims into HostTier (bypassing unseen-layer reservations); ordinary decode and
-    // non-guarded disjoint copy-back (`!s.tier_scan_bypass`) preserve full copy-back demotion.
+    // scan-overflow victims (`bank->scan_transient != 0`) into HostTier, and never demote while unseen layers
+    // still hold startup reservations; genuine VRAM-exclusive residents (`scan_transient == 0`) displaced on
+    // warm passes ARE D2H-demoted back to HostTier so disjoint L1+L2 capacity never leaks to NVMe.
     const bool tier_do_demote = (tier_copy_back && !(s.tier_scan_bypass && prefill_lot)) ||
         (s.tier != nullptr && s.tier_decode_exclusive && !prefill_lot && !temporary_slots && !bank->temporary && !host_coherent());
+    const bool tier_warm_scan_demote =
+        s.tier != nullptr && s.tier_copies_back() && s.tier_scan_bypass && prefill_lot &&
+        !temporary_slots && !bank->temporary && !host_coherent() &&
+        s.tier->unseen_other_layers(layer) == 0;
     // Under scan_bypass or temporary_slots, experts loaded into VRAM scan/temp slots are transient and will be
     // overwritten without D2H copy-back: never release their warm HostTier copies.
     // On hot prefill lots under tier_scan_bypass (even when decode stays inclusive with zero D2H demotes), release
@@ -346,6 +351,15 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     const bool tier_do_release = tier_copy_back ||
         (s.tier != nullptr && (s.tier_decode_exclusive || (s.tier_scan_bypass && prefill_lot)) &&
          !scan_bypass && !temporary_slots && !bank->temporary);
+    if (s.tier && tier_do_release) {
+        for (int id : needed) {
+            const int sl = s.where[id];
+            if (sl >= 0 && bank->scan_transient[size_t(sl)]) {
+                s.tier->release(layer, id);
+                bank->scan_transient[size_t(sl)] = 0;
+            }
+        }
+    }
     // (id, target) of every miss queued into the batch below: bank->ids / s.where are committed immediately, as for every
     // other miss path (victim selection within this call relies on bank->ids[target] reading as occupied right away, and
     // MixedExpertCache::resident() scans bank->ids directly - deferring the commit until the copy succeeds let two misses
@@ -517,10 +531,25 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         double vt = 0;  // value of the current target (computed when it changes, not on every slot)
         const bool by_heat = !host_coherent();
         bool skipped_drip = false;
-        if (use_adaptive) {
+        // Reclaim empty or transient scan-bypass slots (`bank->scan_transient != 0`) before evicting any
+        // VRAM-exclusive resident on non-scan promotions (`!protect_scan`), preferring idle slots first.
+        if (!protect_scan) {
+            for (int pass = 0; pass < (disjoint_overlap ? 2 : 1) && target < 0; ++pass) {
+                for (int j = 0; j < bank->cap; ++j) {
+                    const int old = bank->ids[j];
+                    if (is_needed(old) || (j < int(bank->dripping.size()) && bank->dripping[size_t(j)])) continue;
+                    if (pass == 0 && disjoint_overlap && bank->in_use[size_t(j)]) continue;
+                    if (old < 0) { target = j; break; }
+                    if (bank->scan_transient[size_t(j)] != 0) {
+                        if (target < 0 || bank->ages[j] < bank->ages[target]) target = j;
+                    }
+                }
+            }
+        }
+        if (target < 0 && use_adaptive) {
             target = s.policy.pick_victim(layer, bank->ids, bank->ages, bank->dripping, is_needed, protected_slots, use_prob_lru, skipped_drip,
                                           disjoint_overlap ? &bank->in_use : nullptr);
-        } else for (int pass = 0; pass < (disjoint_overlap ? 2 : 1) && target < 0; ++pass) for (int j = 0; j < bank->cap; ++j) {
+        } else if (target < 0) for (int pass = 0; pass < (disjoint_overlap ? 2 : 1) && target < 0; ++pass) for (int j = 0; j < bank->cap; ++j) {
             const int old = bank->ids[j]; if (is_needed(old)) continue;
             if (bank->dripping[size_t(j)]) { skipped_drip = true; continue; }  // the drip batch still writes it
             if (disjoint_overlap && pass == 0 && bank->in_use[size_t(j)]) continue;
@@ -551,10 +580,12 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         // a parked expert is in VRAM already: a hit with a device-to-device move, not a fetch
         const int pick_space = s.park && split && s.registered && !host_coherent() && State::expert_bytes(*bank) <= s.space_bytes
                              ? s.park->pickup({layer, id}) : -1;
-        if (tier_do_demote && split && bank->ids[target] >= 0) {
-            const uint16_t hint = s.demote_freq_hint(layer, bank->ids[target]);
-            if (char * home = s.tier->demote(layer, bank->ids[target], s.tier_fence, hint)) {
-                demoted.push_back(bank->ids[target]);
+        const int old_id = bank->ids[target];
+        const bool old_transient = bank->scan_transient[size_t(target)] != 0;
+        if (split && old_id >= 0 && !old_transient && (tier_do_demote || tier_warm_scan_demote)) {
+            const uint16_t hint = s.demote_freq_hint(layer, old_id);
+            if (char * home = s.tier->demote(layer, old_id, s.tier_fence, hint)) {
+                demoted.push_back(old_id);
                 const size_t d2h_b = for_each_bank_plane(*bank, target, [&](char * dev, size_t po, size_t bytes) {
                     back_dst.push_back(home + po); back_src.push_back(dev); back_bytes.push_back(bytes);
                 }, col_down_tier);
@@ -564,15 +595,16 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                 ++s.counters.demote_copies;
                 s.counters.demote_bytes += d2h_b;
                 dma_issued = true;
-            } else if (s.tier->peek(layer, bank->ids[target]) >= 0) {
+            } else if (s.tier->peek(layer, old_id) >= 0) {
                 ++s.counters.demote_skipped;
             }
-        } else if (s.tier && bank->ids[target] >= 0 && !temporary_slots && !bank->temporary) {
-            s.tier->restore_if_held(layer, bank->ids[target]);
+        } else if (s.tier && old_id >= 0 && !temporary_slots && !bank->temporary) {
+            s.tier->restore_if_held(layer, old_id);
         }
         s.note_evict(layer, *bank, target);
         if (demand_accounting && pick_space < 0) s.note_fetch(layer, id, State::expert_bytes(*bank));
         bank->ids[target] = -1; bank->speculative[target] = 0;
+        bank->scan_transient[size_t(target)] = (!tier_do_release && scan_bypass) ? 1u : 0u;
         const char * packed_src = item.prepacked;  // resolved and validated once before sizing and upload
         // a host tier lends its blocks to the copy path only (the loader would upload an untiled layout into tiled banks)
         if (s.tier && !packed_src && pick_space < 0) throw std::runtime_error("mixed cache: no host tier block for a miss (tier too small)");
@@ -795,7 +827,10 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     if (s.tier && (dma_issued || !direct.empty() || !picked.empty())) s.tier_epoch();
     } catch (...) {
         if (restore_policy_on_err) s.policy.restore_layer(layer, policy_snap);
-        for (auto [id, target] : batch_commit) { if (bank->ids[target] == id) bank->ids[target] = -1; if (s.where[id] == target) s.where[id] = -1; }
+        for (auto [id, target] : batch_commit) {
+            if (bank->ids[target] == id) { bank->ids[target] = -1; bank->scan_transient[size_t(target)] = 0; }
+            if (s.where[id] == target) s.where[id] = -1;
+        }
         // A later read or submission may fail after earlier records started DMA. Drain every submitted stream.
         if (!s.tier && !pipeline && !early_dma && !gpu_repack) try { flush_batch(); } catch (...) {}
         if (dma_issued || used_staging_up || !direct.empty() || !picked.empty()) cudaStreamSynchronize(up);

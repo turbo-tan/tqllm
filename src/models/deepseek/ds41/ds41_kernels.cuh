@@ -20,14 +20,25 @@ void ds41_broadcast_embed(const float * src, float * dst, int hc, int H, int T, 
 void ds41_hc_pre(const float * h, const float * pre, float * out, int hc, int H, int T, cudaStream_t s);
 
 // Compute next sublayer mHC pre[T, hc], post[T, hc], comb[T, hc, hc] from unmodified h[T, hc, H]
-// and raw_mix[T, (2+hc)*hc] = h @ hc_fn^T.
+// and raw_mix[T, (2+hc)*hc] = h @ hc_fn^T (or from precomputed h_ss_in[T] when non-null).
 void ds41_hc_mixes(const float * h, const float * raw_mix, const float * scale, const float * base,
                    float * pre_out, float * post_out, float * comb_out,
-                   int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s);
+                   int hc, int H, int iters, float rms_eps, float hc_eps, int T, cudaStream_t s,
+                   const double * h_ss_in = nullptr);
+
+// Fused mHC pre collapse + norm + h sum-of-squares for hc == 4, H <= 8192 (returns false to fall back).
+bool ds41_hc_pre_rmsnorm_ss(const float * h, const float * pre, const float * norm_w,
+                            float * x_out, __half * x_h_out, double * h_ss_out,
+                            int hc, int H, float rms_eps, int T, cudaStream_t s);
 
 // out[t, c, d] = post[t, c] * y[t, d] + sum_{r=0}^{hc-1} comb[t, r, c] * res[t, r, d] (safe in-place when out == res)
 void ds41_hc_post(const float * y, const float * res, const float * post, const float * comb,
                   float * out, int hc, int H, int T, cudaStream_t s);
+
+// Fused BF16 residual read + mHC post combine:
+// out[t, c, d] = post[t, c] * y[t, d] + sum_{r=0}^{hc-1} comb[t, r, c] * float(res_bf16[t, r, d])
+void ds41_hc_post_from_bf16(const float * y, const __nv_bfloat16 * res_bf16, const float * post,
+                            const float * comb, float * out, int hc, int H, int T, cudaStream_t s);
 
 // Apply forward or inverse RoPE on the tail [stride_d - rd, stride_d) of v[T, rows_per_tok, stride_d],
 // using position pos0 + t * pos_step for token t (or *d_pos with optional div_ratio floor when d_pos != nullptr).
@@ -77,11 +88,25 @@ void ds41_gather_rows_h(const __half * src, const int * row_ids, __half * dst, i
 // Scatter BF16 rows: dst[row_ids[r], c] = src[r, c] for r < rows, c < width.
 void ds41_scatter_rows_bf16(const __nv_bfloat16 * src, const int * row_ids, __nv_bfloat16 * dst,
                             int rows, int width, cudaStream_t s);
+void ds41_scatter_rows_f16_to_bf16(const __half * src, const int * row_ids, __nv_bfloat16 * dst,
+                                   int rows, int width, cudaStream_t s);
 
 // Weighted scatter-add BF16 expert rows into FP32 token accumulator:
 // dst[asg_ids[r] / top_k, c] += weights[asg_ids[r]] * float(src[r, c]) for r < rows, c < width.
 void ds41_weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_ids, const float * weights,
                                         float * dst, int rows, int width, int top_k, cudaStream_t s);
+void ds41_weighted_scatter_add_f16_f32(const __half * src, const int * asg_ids, const float * weights,
+                                       float * dst, int rows, int width, int top_k, cudaStream_t s);
+void ds41_weighted_scatter_add_f16_f32_unique(const __half * src, const int * asg_ids, const float * weights,
+                                              float * dst, int rows, int width, int top_k, cudaStream_t s);
+
+// Bulk FP32 <-> BF16 conversions for compact super-window residual staging.
+void ds41_f32_to_bf16(const float * src, __nv_bfloat16 * dst, size_t n, cudaStream_t s);
+void ds41_bf16_to_f32(const __nv_bfloat16 * src, float * dst, size_t n, cudaStream_t s);
+
+// Bit-pack/unpack 0/1 candidate block masks (8:1 VRAM savings across super-window layers).
+void ds41_pack_cand_bits(const uint8_t * src, uint8_t * dst_bits, int rows, int src_stride, int dst_stride, cudaStream_t s);
+void ds41_unpack_cand_bits(const uint8_t * src_bits, uint8_t * dst, int rows, int src_stride, int dst_stride, cudaStream_t s);
 
 // ---- ds41_attn.cu ----
 
@@ -104,9 +129,13 @@ void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cac
                          bool is_cand_src, bool use_cand_mask, int ratio, int pos0,
                          int max_valid_stride, int max_blocks_stride, int T, cudaStream_t s,
                          int bmax_stride = -1, bool ik_fp4 = false, bool iq_fp4 = false,
-                         const int * d_pos = nullptr, int max_valid_cap = 0);
+                         const int * d_pos = nullptr, int max_valid_cap = 0,
+                         const __half * ik_f16 = nullptr);
 
 // ---- ds41_idx_tc.cu ----
+
+// Pre-dequantize FP4 E2M1xE8M0 ik_cache[n_rows, 128] into FP16 ik_f16[n_rows, 128].
+bool ds41_dequant_ik_fp4_to_f16(const void * ik_cache, __half * ik_f16, int n_rows, int idx_d, cudaStream_t s);
 
 // Tensor-core FP16 MMA indexer scoring for FP4 E2M1xE8M0 ik & iq on sm_80+; returns false to fall back to ds41_attn.cu.
 bool ds41_idx_score_tc_fp4(const float * iq, const float * iw, const void * ik_cache,
@@ -114,7 +143,7 @@ bool ds41_idx_score_tc_fp4(const float * iq, const float * iw, const void * ik_c
                            int idx_h, int idx_d, int cand_blk_size, bool use_cand_mask,
                            int ratio, int pos0, int max_valid, int max_valid_stride,
                            int max_blocks_stride, int T, cudaStream_t s,
-                           const int * d_pos = nullptr);
+                           const int * d_pos = nullptr, const __half * ik_f16 = nullptr);
 
 // Sparse SWA + compressed attention for T tokens starting at pos0.
 // SWA window uses ring[(p) % ring_cap] for p in [max(0, pos - win + 1), pos].
@@ -124,7 +153,7 @@ void ds41_sparse_attn(const float * q, const float * sinks, const void * swa_rin
                       int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                       float scale, bool has_ckv, int T, cudaStream_t s,
                       float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false, bool swa_fp16 = false,
-                      const int * d_pos = nullptr);
+                      const int * d_pos = nullptr, bool fast_fp16 = false);
 
 // ---- ds41_attn_mqa.cu ----
 
@@ -134,15 +163,25 @@ bool ds41_sparse_attn_mqa(const float * q, const float * sinks, const void * swa
                           int nh, int D, int win, int ring_cap, int pos0, int max_topk,
                           float scale, bool has_ckv, int T, cudaStream_t s,
                           float * split_scratch = nullptr, int split_k = 0, bool ckv_fp4 = false, bool swa_fp16 = false,
-                          const int * d_pos = nullptr);
+                          const int * d_pos = nullptr, bool fast_fp16 = false);
 
 // ---- ds41_attn_mqa_tc.cu ----
+
+// Pre-dequantize FP4 E2M1xE4M3FN ckv_cache rows [row0, row0 + n_rows) into FP16 ckv_f16[n_rows, 512].
+bool ds41_dequant_ckv_fp4_to_f16(const void * ckv_cache, __half * ckv_f16, int row0, int n_rows, int D, cudaStream_t s);
 
 // Tensor-core FP16 MMA prefill MQA for D == 512, nh >= 16 on sm_80+; returns false to fall back to ds41_attn_mqa.cu.
 bool ds41_sparse_attn_mqa_tc(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                              const int * topk_ids, const int * topk_counts, float * out,
                              int nh, int D, int win, int ring_cap, int pos0, int max_topk,
-                             float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4 = false, bool swa_fp16 = false);
+                             float scale, bool has_ckv, int T, cudaStream_t s, bool ckv_fp4 = false, bool swa_fp16 = false,
+                             bool fast_fp16 = false, const __half * ckv_f16 = nullptr);
+// Fused 32-head/CTA FlashAttention + inverse RoPE + block-32 E4M3FN rounding directly to FP16 out_h[T, nh, 512].
+bool ds41_sparse_attn_mqa_tc_f16_fp8(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
+                                     const __half * ckv_f16, const int * topk_ids, const int * topk_counts,
+                                     __half * out_h, const float * rope_freqs, int nh, int D, int rd,
+                                     int win, int ring_cap, int pos0, int max_topk, float scale, bool has_ckv,
+                                     int T, cudaStream_t s, bool ckv_fp4 = true, bool swa_fp16 = true);
 bool ds41_sparse_attn_mqa_tc_split(const float * q, const float * sinks, const void * swa_ring, const void * ckv_cache,
                                    const int * topk_ids, const int * topk_counts, float * part_acc, float * part_md,
                                    int nh, int D, int win, int ring_cap, int pos0, int max_topk,

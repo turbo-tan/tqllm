@@ -31,6 +31,24 @@ bool host_tier_high_cap(size_t model_experts_b, size_t model_total_b) noexcept {
     return nemochonk_host_tier_high_cap(uint64_t(model_experts_b), uint64_t(model_total_b), uint64_t(host_ram_bytes()));
 }
 
+bool nemochonk_linux_thp_sync_defrag() noexcept {
+#if defined(__linux__)
+    static const bool sync_defrag = []() noexcept -> bool {
+        try {
+            std::ifstream f("/sys/kernel/mm/transparent_hugepage/defrag");
+            std::string s;
+            if (!f || !std::getline(f, s)) return false;
+            return s.find("[madvise]") != std::string::npos || s.find("[always]") != std::string::npos;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return sync_defrag;
+#else
+    return false;
+#endif
+}
+
 }  // namespace
 
 void * nemochonk_mmap_host_chunk(size_t bytes, bool align_2m, size_t & mapped_bytes) noexcept {
@@ -107,7 +125,12 @@ char * NemoChonkCuda::alloc_host_tier_chunk(int chunk_idx, size_t bytes, bool al
     bool want_thp = false;
     if (allow_thp && nemochonk_linux_thp_available() && bytes >= kThpAlign && host_ram_bytes() > (size_t(32) << 30)) {
         try {
-            const size_t min_avail = host_tier_reserve_b + bytes + (size_t(4) << 30);
+            size_t min_avail = host_tier_reserve_b + bytes + (size_t(4) << 30);
+            if (nemochonk_linux_thp_sync_defrag()) {
+                // Under synchronous THP compaction ([madvise]/[always]), switch to 4 KiB pages once >50% of
+                // host RAM is pinned with unmovable CUDA pages so direct reclaim never pushes anonymous RAM to swap.
+                min_avail = std::max(min_avail, host_ram_bytes() / 2u);
+            }
             want_thp = host_available_ram_bytes() >= min_avail;
         } catch (...) {
             want_thp = false;

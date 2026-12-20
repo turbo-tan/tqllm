@@ -67,6 +67,21 @@ inline uint64_t streaming_resident_need(uint64_t file_bytes, uint64_t nvme_strea
     return base + bank_need + ((banked_routed || nvme_streamed) ? (uint64_t(2) << 30) : 0);
 }
 
+// DeepSeek-V4.1 on a unified-memory GPU streams the Engram table from NVMe and banks routed experts in host memory,
+// so only part of its files must be resident (feb4a02ab; lost when tqserve.cpp moved on, rc36). 1 = NVMe-streamed,
+// 2 = banked routed expert, 0 = resident.
+inline int ds41_stream_class(const std::string & name, uint32_t ggml_type) {
+    const auto ends_with = [&](const char * suf) {
+        const size_t n = std::char_traits<char>::length(suf);
+        return name.size() >= n && name.compare(name.size() - n, n, suf) == 0;
+    };
+    if (name == "per_layer_token_embd.weight") return 1;
+    if (ggml_type != 0 && (ends_with("ffn_gate_exps.weight") || ends_with("ffn_up_exps.weight") ||
+                           ends_with("ffn_down_exps.weight")))
+        return 2;
+    return 0;
+}
+
 inline std::string unified_memory_refusal(uint64_t available, uint64_t need) {
     if (!need || available >= need) return {};
     const auto gb = [](uint64_t b) { return std::to_string((b + (uint64_t(1) << 29)) >> 30); };
