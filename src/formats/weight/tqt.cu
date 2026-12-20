@@ -292,6 +292,14 @@ void tqt_launch(const uint8_t * w, const __half * sc, const __half * xh, OUT * y
     if (nc < 1 || nc > 16) throw std::invalid_argument("tqt_matvec: 1..16 columns");
     if (ldy == 0) ldy = rows;
     if (!tqllm::has_mma_m16n8()) {
+        // Unconditional default on sm_70 (V100): verified bit-exact across nc/variants,
+        // zero FP16 overflow (max |xh|=18.2), 2.9x faster DFlash2. Variant 10 selects the
+        // SIMT reference for tqt-format parity checks.
+        if (tqllm::device_caps().cc == 70 && variant != 10) {
+            using Code = std::conditional_t<KB == 8, fntk::TqtCode, fntk::Tqt3Code>;
+            volta_trellis::dense_tqt_mma884<Code, OUT>(w, sc, xh, y, rows, k, nc, ldy, s);
+            return;
+        }
         if constexpr (KB == 8) {
             volta_trellis::tqt_mv<OUT>(w, sc, xh, y, rows, k, nc, ldy, s);
         } else {

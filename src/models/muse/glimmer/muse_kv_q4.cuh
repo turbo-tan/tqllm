@@ -170,6 +170,7 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_quant_k(
     int n_head_kv,
     int gqa_chunks,
     int n_splits,
+    int row_offset,
     float scale
 ) {
     const int split_id = int(blockIdx.x);
@@ -185,7 +186,7 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_quant_k(
     const int h = kv_h * gqa + h_local;
     const int row = int(blockIdx.z);
 
-    const int q_pos = *dpos + row;
+    const int q_pos = *dpos + row_offset + row;
     const int k_end = q_pos + 1;
     const int chunk = (k_end + n_splits - 1) / n_splits;
     const int s_beg = split_id * chunk;

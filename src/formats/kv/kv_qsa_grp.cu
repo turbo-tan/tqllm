@@ -1,5 +1,8 @@
 // Grouped-Q tensor-core QSA kernels for G == 8 (split from kv_qsa.cu).
+#include "attn_route.hpp"
+#include "attn_volta_common.cuh"
 #include "common.cuh"
+#include <math_constants.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -42,6 +45,17 @@ constexpr size_t grp32_smem_bytes() {
 constexpr int TK_G8 = 32, BK_G8 = 8;
 constexpr size_t grp8_smem_bytes() {
     return size_t(64 * 256 + 2 * TK_G8 * 256 + 64 * TK_G8) * 2 + size_t(3 * 64 + 4 * BK_G8) * 4;
+}
+constexpr int V70_TILE = 64, V70_BK = V70_TILE / 4;
+constexpr size_t v70_grp_smem_bytes(int q_grp, int g = 8) {
+    const int nr = q_grp * g, qs = 256 + 8, ks = 256 + 8, scs = V70_TILE + 4, ps = V70_TILE + 8;
+    const size_t off_t = size_t(nr) * qs * 2;
+    const size_t off_sc = off_t + size_t(V70_TILE) * ks * 2;
+    const size_t off_p = off_sc + size_t(nr) * scs * 4;
+    const size_t off_st = off_p + size_t(nr) * ps * 2;
+    const size_t off_cb = off_st + 3 * size_t(nr) * 4;
+    const size_t off_rid = off_cb + 4 * size_t(V70_BK) * 4;
+    return off_rid + 16 * 16 * 4;
 }
 }  // namespace qsagrp
 
@@ -140,6 +154,243 @@ __global__ void __launch_bounds__(256) qsa_group_union_k(
         om[i] = uint32_t(v);
     }
     if (tid == 0) out_len[g] = total_s;
+}
+
+// Volta (sm_70) grouped-Q WMMA QSA prefill kernel (G == 8, Q_GRP in {4, 8}, TILE = 64, DIM = 256, <= 96 KB SMEM).
+// Matches attn_prefill_v70_k architecture: FP16 WMMA m16n16k16 with FP32 accumulators in registers, overlapped K/V loads.
+template<int G = 8, int Q_GRP = 4>
+__global__ void __launch_bounds__(256, 1) qsa_prefill_v70_grp_k(
+    const float * __restrict__ query, const __nv_bfloat16 * __restrict__ keys,
+    const __nv_bfloat16 * __restrict__ values, const uint32_t * __restrict__ grp_blk,
+    const uint32_t * __restrict__ grp_mask, const int * __restrict__ grp_len, float * __restrict__ output,
+    int out_stride, int width, int first_cells, int kv_heads, int tokens) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    using namespace v70c;
+    using namespace qsagrp;
+    static_assert(G == 8 && (Q_GRP == 4 || Q_GRP == 8), "qsa_prefill_v70_grp_k supports G==8, Q_GRP in {4, 8}");
+    constexpr int NW = 8, ROWS = G * Q_GRP, MT = ROWS / 16, TILE = V70_TILE, BK = V70_BK, DIM = 256;
+    constexpr int QS = DIM + 8, KS = DIM + 8, SCS = TILE + 4, PS = TILE + 8, OS = DIM + 4;
+    constexpr size_t OFF_T = size_t(ROWS) * QS * 2;
+    constexpr size_t OFF_SC = OFF_T + size_t(TILE) * KS * 2;
+    constexpr size_t OFF_P = OFF_SC + size_t(ROWS) * SCS * 4;
+    constexpr size_t OFF_ST = OFF_P + size_t(ROWS) * PS * 2;
+    constexpr size_t OFF_CB = OFF_ST + 3 * size_t(ROWS) * 4;
+    constexpr size_t OFF_RID = OFF_CB + 4 * size_t(BK) * 4;
+    constexpr size_t SMEM = OFF_RID + 16 * 16 * 4;
+    static_assert(SMEM <= 96 * 1024, "V100: 96 KB shared memory limit");
+    static_assert(size_t(ROWS) * OS * 4 <= OFF_SC, "output staging fits in Q / tile buffers");
+    static_assert(OFF_T % 32 == 0 && OFF_SC % 32 == 0 && OFF_P % 32 == 0 && OFF_RID % 32 == 0, "WMMA alignment");
+
+    extern __shared__ __align__(128) unsigned char smem_raw[];
+    __half * qh = reinterpret_cast<__half *>(smem_raw);
+    __half * tb = reinterpret_cast<__half *>(smem_raw + OFF_T);
+    float * sc = reinterpret_cast<float *>(smem_raw + OFF_SC);
+    __half * ph = reinterpret_cast<__half *>(smem_raw + OFF_P);
+    float * mrow = reinterpret_cast<float *>(smem_raw + OFF_ST), * lrow = mrow + ROWS, * arow = lrow + ROWS;
+    uint32_t * cblk = reinterpret_cast<uint32_t *>(smem_raw + OFF_CB);
+    uint32_t * cmask = cblk + 2 * BK;
+    float * ridm = reinterpret_cast<float *>(smem_raw + OFF_RID);
+
+    const int g = blockIdx.x, kv_head = blockIdx.y, t = threadIdx.x, warp = t >> 5;
+    const int t0 = g * Q_GRP, nt = min(Q_GRP, tokens - t0), heads = G * kv_heads;
+    const bool dense = grp_blk == nullptr;
+    const float scale = rsqrtf(float(DIM));
+
+    for (int i = t; i < ROWS * (DIM / 8); i += NW * 32) {
+        const int r = i >> 5, c8 = (i & 31) << 3, qt = r / G, qh_i = r % G;
+        uint4 out_h = make_uint4(0u, 0u, 0u, 0u);
+        if (qt < nt) {
+            const float * qp = query + (int64_t(t0 + qt) * heads + kv_head * G + qh_i) * DIM + c8;
+            const float4 v0 = *reinterpret_cast<const float4 *>(qp);
+            const float4 v1 = *reinterpret_cast<const float4 *>(qp + 4);
+            out_h = make_uint4(h2bits(v0.x * scale, v0.y * scale), h2bits(v0.z * scale, v0.w * scale),
+                               h2bits(v1.x * scale, v1.y * scale), h2bits(v1.z * scale, v1.w * scale));
+        }
+        *reinterpret_cast<uint4 *>(qh + r * QS + c8) = out_h;
+    }
+    ridm[t] = float(t / 16);
+    if (t < ROWS) { mrow[t] = -CUDART_INF_F; lrow[t] = 0.f; arow[t] = 0.f; }
+
+    const int len = dense ? min(width, first_cells + t0 + nt - 1) : grp_len[g];
+    const uint32_t * blks = dense ? nullptr : grp_blk + int64_t(g) * out_stride;
+    const uint32_t * masks = dense ? nullptr : grp_mask + int64_t(g) * out_stride;
+    const int ntiles = len <= 0 ? 0 : (dense ? ((len + TILE - 1) / TILE) : ((len + BK - 1) / BK));
+    if (!dense && t < BK) {
+        cblk[t] = t < len ? blks[t] : 0xffffffffu;
+        cmask[t] = t < len ? masks[t] : 0u;
+    }
+
+    FragC o[MT][2];
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) wm::fill_fragment(o[m][j], 0.f);
+    __syncthreads();
+
+    FragC rid;
+    wm::load_matrix_sync(rid, ridm, 16, wm::mem_row_major);
+
+    constexpr uint32_t kSubMask = (Q_GRP == 8) ? 0x11111111u : 0x1111u;
+    auto load_tile = [&](uint4 (&reg)[8], const __nv_bfloat16 * src, int tile_u, int buf_idx) {
+        const uint32_t * cb = cblk + buf_idx * BK, * cm = cmask + buf_idx * BK;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = t + j * 256, p = i >> 5, x = i & 31;
+            bool on = false;
+            int pos = 0;
+            if (dense) {
+                pos = tile_u * TILE + p;
+                on = pos < len;
+            } else {
+                const int bi = p >> 2, sub = p & 3;
+                const uint32_t blk = cb[bi];
+                on = (blk != 0xffffffffu) && ((cm[bi] & (kSubMask << sub)) != 0u);
+                pos = on ? int(blk * 4 + sub) : 0;
+            }
+            reg[j] = on ? *reinterpret_cast<const uint4 *>(src + (int64_t(pos) * kv_heads + kv_head) * DIM + x * 8)
+                        : make_uint4(0u, 0u, 0u, 0u);
+        }
+    };
+    auto store_tile = [&](const uint4 (&reg)[8]) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = t + j * 256, p = i >> 5, x = i & 31;
+            *reinterpret_cast<uint4 *>(tb + p * KS + x * 8) = bf8_h8(reg[j], 1.f);
+        }
+    };
+
+    uint4 kr[8], vr[8];
+    if (ntiles > 0) load_tile(kr, keys, 0, 0);
+
+    for (int u = 0; u < ntiles; ++u) {
+        const int b = u & 1;
+        store_tile(kr);
+        __syncthreads();
+        load_tile(vr, values, u, b);
+        if (!dense && u + 1 < ntiles && t < BK) {
+            const int ni = (u + 1) * BK + t;
+            cblk[(b ^ 1) * BK + t] = ni < len ? blks[ni] : 0xffffffffu;
+            cmask[(b ^ 1) * BK + t] = ni < len ? masks[ni] : 0u;
+        }
+        if constexpr (MT == 2) {
+            const int m = warp >> 2, n = warp & 3;
+            FragC c0;
+            wm::fill_fragment(c0, 0.f);
+#pragma unroll 4
+            for (int k = 0; k < DIM / 16; ++k) {
+                FragA a;
+                FragBc b0;
+                wm::load_matrix_sync(a, qh + m * 16 * QS + k * 16, QS);
+                wm::load_matrix_sync(b0, tb + n * 16 * KS + k * 16, KS);
+                wm::mma_sync(c0, a, b0, c0);
+            }
+            wm::store_matrix_sync(sc + m * 16 * SCS + n * 16, c0, SCS, wm::mem_row_major);
+        } else {
+            const int m = warp >> 1, n0 = (warp & 1) * 2;
+            FragC c0, c1;
+            wm::fill_fragment(c0, 0.f);
+            wm::fill_fragment(c1, 0.f);
+#pragma unroll 4
+            for (int k = 0; k < DIM / 16; ++k) {
+                FragA a;
+                FragBc b0, b1;
+                wm::load_matrix_sync(a, qh + m * 16 * QS + k * 16, QS);
+                wm::load_matrix_sync(b0, tb + n0 * 16 * KS + k * 16, KS);
+                wm::load_matrix_sync(b1, tb + (n0 + 1) * 16 * KS + k * 16, KS);
+                wm::mma_sync(c0, a, b0, c0);
+                wm::mma_sync(c1, a, b1, c1);
+            }
+            wm::store_matrix_sync(sc + m * 16 * SCS + n0 * 16, c0, SCS, wm::mem_row_major);
+            wm::store_matrix_sync(sc + m * 16 * SCS + (n0 + 1) * 16, c1, SCS, wm::mem_row_major);
+        }
+        __syncthreads();  // S complete; K no longer read, next cblk/cmask visible
+        store_tile(vr);
+        {
+            constexpr int TPR = 256 / ROWS, KPT = TILE / TPR;
+            const int r = t / TPR, qn = t % TPR, qt = r / G;
+            const float * row = sc + r * SCS + qn;
+            const uint32_t * cb = cblk + b * BK, * cm = cmask + b * BK;
+            const int lim_q = first_cells + t0 + qt;
+            const uint32_t sub = uint32_t(qn & 3), bit_shift = uint32_t(qt * 4) + sub;
+            float v[KPT], mx = -CUDART_INF_F;
+#pragma unroll
+            for (int i = 0; i < KPT; ++i) {
+                const int k_col = qn + TPR * i;
+                bool hit = false;
+                if (dense) {
+                    const int dpos = u * TILE + k_col;
+                    hit = (qt < nt) && (dpos < lim_q) && (dpos < width);
+                } else {
+                    const int bi = k_col >> 2;
+                    hit = (qt < nt) && (cb[bi] != 0xffffffffu) && (((cm[bi] >> bit_shift) & 1u) != 0u);
+                }
+                v[i] = hit ? row[TPR * i] : -CUDART_INF_F;
+                mx = fmaxf(mx, v[i]);
+            }
+#pragma unroll
+            for (int off = 1; off < TPR; off <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
+            const float mold = mrow[r], mnew = fmaxf(mold, mx);
+            float sum = 0.f;
+#pragma unroll
+            for (int i = 0; i < KPT; ++i) {
+                const float e = v[i] > -CUDART_INF_F ? __expf(v[i] - mnew) : 0.f;
+                ph[r * PS + qn + TPR * i] = __float2half_rn(e);
+                sum += e;
+            }
+#pragma unroll
+            for (int off = 1; off < TPR; off <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+            __syncwarp();
+            if (qn == 0) {
+                const float alpha = mold > -CUDART_INF_F ? __expf(mold - mnew) : 0.f;
+                arow[r] = alpha;
+                lrow[r] = lrow[r] * alpha + sum;
+                mrow[r] = mnew;
+            }
+        }
+        __syncthreads();  // V and P complete
+        if (u + 1 < ntiles) load_tile(kr, keys, u + 1, b ^ 1);
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+#pragma unroll
+                for (int i = 0; i < rid.num_elements; ++i) o[m][j].x[i] *= arow[m * 16 + int(rid.x[i])];
+#pragma unroll
+        for (int kk = 0; kk < TILE / 16; ++kk) {
+            FragBr bfrag[2];
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wm::load_matrix_sync(bfrag[j], tb + kk * 16 * KS + (warp * 2 + j) * 16, KS);
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                FragA a;
+                wm::load_matrix_sync(a, ph + m * 16 * PS + kk * 16, PS);
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wm::mma_sync(o[m][j], a, bfrag[j], o[m][j]);
+            }
+        }
+        __syncthreads();  // tb and ph rewritten by next tile
+    }
+
+    if (t < ROWS) arow[t] = lrow[t] > 0.f ? 1.f / lrow[t] : 0.f;
+    __syncthreads();
+    float * obuf = reinterpret_cast<float *>(smem_raw);
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+#pragma unroll
+            for (int i = 0; i < rid.num_elements; ++i) o[m][j].x[i] *= arow[m * 16 + int(rid.x[i])];
+            wm::store_matrix_sync(obuf + m * 16 * OS + (warp * 2 + j) * 16, o[m][j], OS, wm::mem_row_major);
+        }
+    __syncthreads();
+    for (int i = t; i < ROWS * (DIM / 4); i += NW * 32) {
+        const int rr = i >> 6, d = (i & 63) << 2, qt = rr / G, qh_i = rr % G;
+        if (qt < nt) {
+            *reinterpret_cast<float4 *>(output + (int64_t(t0 + qt) * heads + kv_head * G + qh_i) * DIM + d) =
+                make_float4(obuf[rr * OS + d], obuf[rr * OS + d + 1], obuf[rr * OS + d + 2], obuf[rr * OS + d + 3]);
+        }
+    }
+#endif
 }
 
 template<int G = 8, int Q_GRP = 4>
@@ -686,8 +937,35 @@ __global__ void __launch_bounds__(Q_GRP * 64) qsa_prefill_tc_grp_k(
 template<int G, int Q_GRP> static bool launch_qsa_grp(const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                                                       const int32_t * positions, const uint8_t * valid, float * output, int width,
                                                       int first_cells, int kv_heads, int tokens, cudaStream_t stream) {
-    if (tqllm_dev::smem_optin() < qsagrp::grp_smem_bytes(Q_GRP)) return false;
     const int ng = (tokens + Q_GRP - 1) / Q_GRP;
+    if (tqllm_dev::attn_volta()) {
+        if constexpr (G == 8 && (Q_GRP == 4 || Q_GRP == 8)) {
+            constexpr size_t vsm = qsagrp::v70_grp_smem_bytes(Q_GRP, G);
+            if (tqllm_dev::smem_optin() < vsm) return false;
+            if (positions == nullptr) {
+                qsa_prefill_v70_grp_k<8, Q_GRP><<<dim3(ng, kv_heads), 256, vsm, stream>>>(
+                    query, keys, values, nullptr, nullptr, nullptr, output, 0, width, first_cells, kv_heads, tokens);
+                ck(cudaPeekAtLastError());
+                return true;
+            }
+            if (width > 2056 || int64_t(first_cells) + tokens > (1 << 27) || tqllm_dev::smem_optin() < qsagrp::union_smem_bytes()) return false;
+            const int stride = std::min(qsagrp::H_SZ, Q_GRP * width);
+            uint32_t * gblk = nullptr, * gmsk = nullptr; int * glen = nullptr;
+            ck(cudaMallocAsync(reinterpret_cast<void **>(&gblk), size_t(ng) * stride * sizeof(uint32_t), stream));
+            ck(cudaMallocAsync(reinterpret_cast<void **>(&gmsk), size_t(ng) * stride * sizeof(uint32_t), stream));
+            ck(cudaMallocAsync(reinterpret_cast<void **>(&glen), size_t(ng) * sizeof(int), stream));
+            qsa_group_union_k<Q_GRP><<<ng, 256, qsagrp::union_smem_bytes(), stream>>>(
+                positions, valid, width, first_cells, tokens, gblk, gmsk, glen, stride);
+            ck(cudaPeekAtLastError());
+            qsa_prefill_v70_grp_k<8, Q_GRP><<<dim3(ng, kv_heads), 256, vsm, stream>>>(
+                query, keys, values, gblk, gmsk, glen, output, stride, width, first_cells, kv_heads, tokens);
+            ck(cudaPeekAtLastError());
+            ck(cudaFreeAsync(gblk, stream)); ck(cudaFreeAsync(gmsk, stream)); ck(cudaFreeAsync(glen, stream));
+            return true;
+        }
+        return false;
+    }
+    if (tqllm_dev::smem_optin() < qsagrp::grp_smem_bytes(Q_GRP)) return false;
     if (positions == nullptr) {
         if constexpr (G == 8 && Q_GRP == 4) {
             if (tqllm_dev::smem_optin() >= qsagrp::grp32_smem_bytes()) {
@@ -751,6 +1029,13 @@ void qsa_grp_attr_g8() {
     if (tqllm_dev::smem_optin() >= qsagrp::union_smem_bytes()) {
         tqllm_dev::set_dyn_smem(qsa_group_union_k<4>, int(qsagrp::union_smem_bytes()), "qsa_group_union_k<4>");
         tqllm_dev::set_dyn_smem(qsa_group_union_k<8>, int(qsagrp::union_smem_bytes()), "qsa_group_union_k<8>");
+    }
+    if (tqllm_dev::attn_volta()) {
+        if (tqllm_dev::smem_optin() >= qsagrp::v70_grp_smem_bytes(4, 8))
+            tqllm_dev::set_dyn_smem(qsa_prefill_v70_grp_k<8, 4>, int(qsagrp::v70_grp_smem_bytes(4, 8)), "qsa_prefill_v70_grp_k<4>");
+        if (tqllm_dev::smem_optin() >= qsagrp::v70_grp_smem_bytes(8, 8))
+            tqllm_dev::set_dyn_smem(qsa_prefill_v70_grp_k<8, 8>, int(qsagrp::v70_grp_smem_bytes(8, 8)), "qsa_prefill_v70_grp_k<8>");
+        return;
     }
     if (tqllm_dev::smem_optin() >= qsagrp::grp_smem_bytes(4))
         tqllm_dev::set_dyn_smem(qsa_prefill_tc_grp_k<8, 4>, int(qsagrp::grp_smem_bytes(4)), "qsa_prefill_tc_grp_k<4>");

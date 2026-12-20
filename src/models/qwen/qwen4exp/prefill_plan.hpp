@@ -241,7 +241,7 @@ inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningF
     std::vector<int> blocks{block0};
     if (block0 > 1024) blocks.push_back(1024);
     if (block0 > 512) blocks.push_back(512);
-    bool probed = heads == 0;  // no resident LM heads to park: no probe
+    bool probed = heads == 0 || prompt_tokens > chunk0;  // parking only pays when chunk0 makes the whole prompt one chunk
     for (int chunk = chunk0;;) {
         if (!probed && prompt_tokens > chunk) {
             probed = true;

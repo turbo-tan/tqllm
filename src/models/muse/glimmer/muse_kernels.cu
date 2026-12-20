@@ -657,6 +657,7 @@ __global__ void __launch_bounds__(256) muse_attn_prefill_hd128_k(
 }
 
 #include "muse_attn_tc.cuh"
+#include "muse_attn_tc_volta.cuh"
 
 // Warp-GQA split-K decode attention (rows == 1, HD == 128).
 // Grid: dim3(n_splits, n_head_kv * gqa_chunks), blockDim.x = min(gqa, 16) * 32.
@@ -1486,6 +1487,18 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
     }
 
     const int eff_seq = (window > 0 && seq_hint > window) ? window : std::max(1, seq_hint);
+    if (muse_dev_is_sm70() && (rows >= 2 || eff_seq > 1024)) {
+        const int q_blocks = (rows * gqa + 31) / 32;
+        const int n_splits = (window > 0)
+            ? std::clamp((eff_seq + 63) / 64, 4, 20)
+            : std::clamp((eff_seq + 63) / 64, 4, 24);
+        const dim3 tc_grid{unsigned(n_splits), unsigned(n_head_kv), unsigned(q_blocks)};
+        muse_attn_decode_tc_volta_split_hd128_k<16, 16><<<tc_grid, 128, 0, s>>>(
+            q, kc, vc, nullptr, nullptr, part, dpos, rows, n_head, n_head_kv,
+            n_splits, 0, scale, window, ring);
+        attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
+        return;
+    }
     const int n_splits = std::clamp((eff_seq + 15) / 16, 4, 40);
     const int gqa_chunks = (gqa + 15) / 16;
     const int threads = std::min(gqa, 16) * 32;

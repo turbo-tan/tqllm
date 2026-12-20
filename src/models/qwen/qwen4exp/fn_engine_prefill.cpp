@@ -1257,7 +1257,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
         // experts read from the GGUF on demand: the chunks up to the snapshot run layer-outer when the device holds a whole
         // layer's streamed experts and every chunk's rows (the chunk and block above stay as chosen: the text follows them)
-        if (!(checkpoint.loop_adapter && checkpoint.loop_adapter->active()) && f_.cache->host_tier() && !f_.dfl_feat && !f_.cp->run.split && slots_.size() == 1 && T > chunk) {
+        const bool has_pinned_pack = f_.cache->has_layout(0) && f_.cache->bank_layout(0).src0 != nullptr;
+        const bool outer_ram = !f_.cache->host_tier() && !all_res && has_pinned_pack && f_.cp->run.small_card && !gsnap && !bsnap;
+        if (!(checkpoint.loop_adapter && checkpoint.loop_adapter->active()) && (f_.cache->host_tier() || outer_ram) && !f_.dfl_feat && !f_.cp->run.split && slots_.size() == 1 && T > chunk) {
             const int rows = prompt_step_rows(turn, live, P0 ? S().snap_rows_ : 0, T, chunk);
             for (int b = P0, e = 0; b < P; b = e) { e = chunk_end(b, rows); spans.push_back({b, e}); }
             if (const int n = tqllm::flashnext::layer_outer_chunks(spans, snap)) {
@@ -1267,9 +1269,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 // the groups run one after another
                 const size_t mtp_room = mtp_bank ? mtp_bank : (f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0);
                 const size_t room = room_for(mtp_room, heads_parked).room, free_b = std::max(room, banks_total) - banks_total;
-                const size_t per_token = size_t(W) * (sh.wide_bf16 ? 2 : 4) + size_t(c.hidden) * 4;
+                const size_t per_token = size_t(W) * (sh.wide_bf16 ? 2 : 4) + (checkpoint.run.owns_ple(c) ? size_t(c.hidden) * 4 : 0);
                 tqllm::PrefillPlan p2; int g = 0, k2 = 0;
                 for (const int k : {c.experts, tu.stage}) {
+                    if (outer_ram && k != c.experts) break;
                     tqllm::PrefillTuning t2 = tu; t2.stage = k; p2 = tqllm::prefill_plan(sh, t2, T, free_b);
                     for (g = n; g >= 2; --g) if (p2.need + size_t(spans[size_t(g) - 1].second - spans[0].first) * per_token <= room) break;
                     if (g >= 2) { k2 = k; break; }

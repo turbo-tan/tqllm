@@ -37,7 +37,7 @@ void ex_matvec_swiglu(int fmt_g, int fmt_u, const uint8_t * wg, const void * aux
 
 // Tensor-Core FP16->FP32 grouped MoE prefill pass for plain formats. Every GEMM has one shape (an expert's tokens in
 // column tiles of kVoltaTileN, kVoltaBatch tiles per call), so a token's output does not depend on the experts beside it.
-constexpr int kVoltaTileN = 128, kVoltaBatch = 16;
+constexpr int kVoltaTileN = 64, kVoltaBatch = 16;
 __host__ __device__ inline int volta_tile_cols(int count) { return (count + kVoltaTileN - 1) / kVoltaTileN * kVoltaTileN; }
 bool ex_volta_prefill_pass(void * cublas_handle,
                            int fg, const uint8_t * wg, const void * auxg,

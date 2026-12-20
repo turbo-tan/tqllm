@@ -467,6 +467,26 @@ int main(int argc, char ** argv) {
                     diff += std::memcmp(got.data(), base.data(), got.size() * 4) != 0;
                 }
             check(diff == 0, tag + "every variant / column count: identical bits per column (differing runs)", double(diff));
+            if (tqllm::device_caps().cc == 70) {
+                for (const int nc : {1, 3, 4, 8, 9, 16}) {
+                    const auto * weights = static_cast<const uint8_t *>(m.p);
+                    const auto * scales = static_cast<const __half *>(m.aux);
+                    if (ds.kb == 8) {
+                        tqllm_cuda::tqt_matvec_variant(weights, scales, dx, y1, R, K, nc, 10, nullptr);
+                    } else {
+                        tqllm_cuda::tqt3_matvec_variant(weights, scales, dx, y1, R, K, nc, 10, nullptr);
+                    }
+                    const auto got = host(y1, size_t(nc) * R);
+                    double err = 0, ref2 = 0;
+                    for (size_t j = 0; j < got.size(); ++j) {
+                        const double delta = double(got[j]) - base[j];
+                        err += delta * delta;
+                        ref2 += double(base[j]) * base[j];
+                    }
+                    const double rel_rms = std::sqrt(err / ref2);
+                    check(rel_rms < 1e-5, tag + "Volta MMA vs SIMT, columns=" + std::to_string(nc), rel_rms);
+                }
+            }
             // matvec (BF16) == BF16(matvec_f32); matvec_ld into a wider layout, gap untouched
             auto * yb = dalloc<__nv_bfloat16>(size_t(NC) * (R + 8));
             cudaMemset(yb, 0x7F, size_t(NC) * (R + 8) * 2);

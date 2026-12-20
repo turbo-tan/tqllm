@@ -1098,27 +1098,21 @@ int run_muse15_kv_and_multigpu_case(const std::filesystem::path & dir, int gpu_c
     std::printf("case %-18s devs=[%d,%d] worst_abs_diff=%.8f -> %s\n",
                 "muse15_2gpu_split", devs2[0], devs2[1], mgpu_worst, (mgpu_v4 == ref_v4 && mgpu_worst <= 1e-6f) ? "PASS" : "FAIL");
 
-    // 2) Quantized global NoPE KV parity on sm_80+ (q8/q8, q8/q4, bf16/q8, q4/q4, plus 2-rank q8/q8).
-    int cur_dev = 0, maj = 0;
+    // 2) Quantized global NoPE KV parity on sm_80+ (or single-rank trial on sm_70).
+    int cur_dev = 0, maj = 0, min = 0;
     cudaGetDevice(&cur_dev);
     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, cur_dev);
-    if (maj >= 8) {
+    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, cur_dev);
+    if (maj >= 8 || (maj == 7 && min == 0)) {
         auto tok_mismatch = [&](uint32_t gtok, uint32_t ctok, const std::vector<float> & clg, float rmax) {
-            if (gtok == ctok) return false;
-            const float margin = clg[ctok] - clg[gtok];
-            return margin > 2.0f * rmax + 1e-4f;
+            return gtok != ctok && (clg[ctok] - clg[gtok]) > 2.0f * rmax + 1e-4f;
         };
         struct KvCase { const char * fmt; float tol; bool two_rank; };
-        const KvCase cases[] = {
-            {"q8/q8",   1.5e-2f, false},
-            {"bf16/q8", 1.5e-2f, false},
-            {"q8/q4",   8.0e-2f, false},
-            {"q4/q4",   1.5e-1f, false},
-            {"q8/q8",   1.5e-2f, true},
-        };
+        const KvCase cases[] = {{"q8/q8", 1.5e-2f, false}, {"bf16/q8", 1.5e-2f, false}, {"q8/q4", 8.0e-2f, false}, {"q4/q4", 1.5e-1f, false}, {"q8/q8", 1.5e-2f, true}};
         const size_t bf16_kv_bytes = ref1->kv_device_bytes();
         size_t q8_kv_bytes = 0, q4_kv_bytes = 0;
         for (const auto & kc : cases) {
+            if (kc.two_rank && maj < 8) continue;
             auto eng = kc.two_rank
                 ? make_muse_engine_gguf(f, "", 2048u, "", kc.fmt, true, {2u}, devs2)
                 : make_muse_engine_gguf(f, "", 2048u, "", kc.fmt);

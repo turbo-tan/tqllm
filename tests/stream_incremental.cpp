@@ -423,6 +423,107 @@ int main() {
             check_muse_stream("multi_to_self_whitespace", true, {}, gen);
         }
 
+        // 3) thinking=false, tools=true with think_off_without_tools: prompt ends before <|message|>,
+        //    so StreamWriter starts in header mode and must not leak channel headers or to=self into content.
+        {
+            const bool saved_towt = so.think_off_without_tools;
+            so.think_off_without_tools = true;
+            auto check_tools_stream = [&](const char * label, const std::vector<uint32_t> & gen,
+                                          const std::string & exp_r, const std::string & exp_c,
+                                          size_t exp_calls) {
+                tqserve::ChatRequest req;
+                req.chat = true;
+                req.thinking = false;
+                req.tools = true;
+                req.prompt_text = "<|start|>assistant";
+                req.max_tokens = uint32_t(gen.size() + 16);
+                tqserve::DecodeResult fin;
+                tqserve::finish(mtok, req, gen, fin);
+                std::string sse_reasoning, sse_content;
+                tqserve::StreamWriter w(mtok, req, "muse", [&](const std::string & s) {
+                    if (s.rfind("data: {", 0) != 0) return true;
+                    const auto j = tqllm::parse_json(s.substr(6));
+                    const auto * ch = j.get("choices");
+                    if (!ch || ch->arr.empty()) return true;
+                    if (const auto * d = ch->arr[0].get("delta"); d && d->kind == tqllm::Json::Object) {
+                        if (const auto * rc = d->get("reasoning_content"); rc && rc->kind == tqllm::Json::String) sse_reasoning += rc->str;
+                        if (const auto * ct = d->get("content"); ct && ct->kind == tqllm::Json::String) sse_content += ct->str;
+                    }
+                    return true;
+                });
+                std::vector<uint32_t> fed;
+                for (uint32_t id : gen) {
+                    fed.push_back(id);
+                    w.update(fed);
+                }
+                w.close(fin);
+                if (sse_reasoning != exp_r || sse_content != exp_c || fin.tool_calls.size() != exp_calls) {
+                    std::printf("MUSE_TOOLS_STREAM_REGRESSION [%s]: stream (r='%s', c='%s') != exp (r='%s', c='%s', calls=%zu/%zu)\n",
+                                label, sse_reasoning.c_str(), sse_content.c_str(), exp_r.c_str(), exp_c.c_str(),
+                                fin.tool_calls.size(), exp_calls);
+                    ++final_failures;
+                }
+            };
+            {
+                std::vector<uint32_t> gen;
+                for (auto b : bytes(" to=self")) gen.push_back(b);
+                gen.push_back(260);
+                for (auto b : bytes("plan")) gen.push_back(b);
+                gen.push_back(258); gen.push_back(259);
+                for (auto b : bytes("assistant to=read_file")) gen.push_back(b);
+                gen.push_back(260);
+                for (auto b : bytes("<atem:function_calls><atem:invoke name=\"read_file\"><atem:parameter name=\"path\">a.txt</atem:parameter></atem:invoke></atem:function_calls>")) gen.push_back(b);
+                gen.push_back(257);
+                check_tools_stream("tools_self_then_atem", gen, "plan", "", 1);
+            }
+            {
+                std::vector<uint32_t> gen;
+                for (auto b : bytes(" to=user")) gen.push_back(b);
+                gen.push_back(260);
+                for (auto b : bytes("answer")) gen.push_back(b);
+                gen.push_back(257);
+                check_tools_stream("tools_direct_user", gen, "", "answer", 0);
+            }
+            so.think_off_without_tools = saved_towt;
+        }
+        // 4) /v1/completions (req.chat = false) with raw prompt text must emit incremental deltas before close().
+        {
+            tqserve::ChatRequest req;
+            req.chat = false;
+            req.thinking = false;
+            req.tools = false;
+            req.prompt_text = "def f():";
+            const std::vector<uint32_t> gen = bytes(" return 1");
+            req.max_tokens = uint32_t(gen.size() + 16);
+            tqserve::DecodeResult fin;
+            tqserve::finish(mtok, req, gen, fin);
+            std::string streamed_before_close;
+            size_t mid_chunks = 0;
+            tqserve::StreamWriter w(mtok, req, "muse", [&](const std::string & s) {
+                if (s.rfind("data: {", 0) != 0) return true;
+                const auto j = tqllm::parse_json(s.substr(6));
+                const auto * ch = j.get("choices");
+                if (!ch || ch->arr.empty()) return true;
+                if (const auto * tx = ch->arr[0].get("text"); tx && tx->kind == tqllm::Json::String && !tx->str.empty()) {
+                    streamed_before_close += tx->str;
+                    ++mid_chunks;
+                }
+                return true;
+            });
+            std::vector<uint32_t> fed;
+            for (uint32_t id : gen) {
+                fed.push_back(id);
+                w.update(fed);
+            }
+            const bool emitted_incrementally = (mid_chunks > 0 && !streamed_before_close.empty());
+            w.close(fin);
+            if (!emitted_incrementally || streamed_before_close != fin.text) {
+                std::printf("MUSE_COMPLETIONS_STREAM_REGRESSION: mid_chunks=%zu streamed='%s' fin='%s'\n",
+                            mid_chunks, streamed_before_close.c_str(), fin.text.c_str());
+                ++final_failures;
+            }
+        }
+
         so.muse_channels = saved_mc;
         so.think_open = saved_to;
         so.think_close = saved_tc;

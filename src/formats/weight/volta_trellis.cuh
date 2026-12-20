@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 
@@ -942,6 +943,253 @@ void launch_gemm(const void * w, const __half * sc, const __half * x, __nv_bfloa
     const dim3 grid(unsigned(row_tiles), unsigned((capacity + COLS - 1) / COLS), unsigned(experts));
     ex_gemm_k<C, MIX, PRE_ROT><<<grid, RG * 128, smem, s>>>(
         static_cast<const uint32_t *>(w), sc, x, y, rows, cols, counts, groups, capacity, topk, per_expert ? 1 : 0);
+}
+
+// Fast Volta (sm_70) dense TQT/TQT3 Tensor Core kernel (mma.sync.aligned.m8n8k4).
+// - Zero-bank-conflict shared activation layout: xs0/xs1[bi][tt][u][lane] (bank == lane).
+// - Coalesced row-major uint4 weight loads into shared memory with register prefetch.
+// - Single weight read and single trellis decode for all nc in 1..16 (NT=1 for 1..8, NT=2 for 9..16).
+// - Exact FP32 per-128-weight block scaling and FP32 accumulation.
+// - Bit-exact across all nc in 1..16 for a given matrix.
+template <class C, class OUT, int NT, int RWARPS, int BK, bool PREFETCH_W>
+__global__ void __launch_bounds__(RWARPS * 32) dense_tqt_mma884_k(
+    const uint32_t * __restrict__ w, const __half * __restrict__ sc,
+    const __half * __restrict__ x, OUT * __restrict__ y,
+    int rows, int cols, int ncols, int ldy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    constexpr int WBLK = 2 * C::KB;          // uint32_t per 128-weight block (12 for TQT3, 16 for TQT)
+    constexpr int WSEG = WBLK / 4;           // uint32_t per 32-weight segment (3 for TQT3, 4 for TQT)
+    constexpr int U4BLK = WBLK / 4;          // uint4 per 128-weight block (3 for TQT3, 4 for TQT)
+    constexpr int ROWS_CTA = RWARPS * 8;
+    constexpr int WS_STRIDE = BK * WBLK + 1;
+    constexpr int NP = (U4BLK * BK) / 4;     // uint4 loaded per thread per CTA tile
+    constexpr int NS = BK / 4;               // scales loaded per thread per CTA tile
+    static_assert((BK % 4) == 0 && (WBLK % 4) == 0, "dense_tqt_mma884_k alignment");
+
+    __shared__ uint32_t xs0[BK][NT][8][32];
+    __shared__ uint32_t xs1[BK][NT][8][32];
+    __shared__ uint32_t ws[ROWS_CTA][WS_STRIDE];
+    __shared__ __half scs[ROWS_CTA][BK + 1];
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int q = (lane >> 2) & 3;
+    const int frag = (lane & 3) + (lane >= 16 ? 4 : 0);
+    const int own = (lane & 1) + (lane & 28);
+    const int next_lane = (lane & ~12) | (((q + 1) & 3) << 2);
+
+    const int nblocks = cols >> 7;
+    const int nwords = nblocks * WBLK;
+    const int cta_row0 = int(blockIdx.x) * ROWS_CTA;
+    const int row_base = cta_row0 + warp * 8;
+    const int local_r = warp * 8 + frag;
+
+    auto load_w_regs = [&](int b0, uint4 (&wp)[NP], __half (&sp)[NS]) {
+        const int nb_here = min(BK, nblocks - b0);
+        const int nw4 = nb_here * U4BLK;
+#pragma unroll
+        for (int p = 0; p < NP; ++p) {
+            const int idx = p * (RWARPS * 32) + tid;
+            const int lr = idx / (BK * U4BLK);
+            const int c4 = idx % (BK * U4BLK);
+            if (c4 < nw4) {
+                const int gr = min(cta_row0 + lr, rows - 1);
+                const uint4 * wr4 = reinterpret_cast<const uint4 *>(w + int64_t(gr) * nwords + int64_t(b0) * WBLK);
+                wp[p] = __ldg(wr4 + c4);
+            } else {
+                wp[p] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+#pragma unroll
+        for (int si = 0; si < NS; ++si) {
+            const int idx = si * (RWARPS * 32) + tid;
+            const int lr = idx / BK;
+            const int sb = idx % BK;
+            if (sb < nb_here) {
+                const int gr = min(cta_row0 + lr, rows - 1);
+                sp[si] = __ldg(sc + int64_t(gr) * nblocks + b0 + sb);
+            } else {
+                sp[si] = __float2half(0.f);
+            }
+        }
+    };
+    auto store_w_smem = [&](const uint4 (&wp)[NP], const __half (&sp)[NS]) {
+#pragma unroll
+        for (int p = 0; p < NP; ++p) {
+            const int idx = p * (RWARPS * 32) + tid;
+            const int lr = idx / (BK * U4BLK);
+            const int c4 = idx % (BK * U4BLK);
+            uint32_t * dst = &ws[lr][c4 * 4];
+            dst[0] = wp[p].x;
+            dst[1] = wp[p].y;
+            dst[2] = wp[p].z;
+            dst[3] = wp[p].w;
+        }
+#pragma unroll
+        for (int si = 0; si < NS; ++si) {
+            const int idx = si * (RWARPS * 32) + tid;
+            const int lr = idx / BK;
+            const int sb = idx % BK;
+            scs[lr][sb] = sp[si];
+        }
+    };
+    auto load_x_smem = [&](int b0) {
+        const int nb_here = min(BK, nblocks - b0);
+        const int total_slots = nb_here * NT * 32;
+        for (int idx = tid; idx < total_slots; idx += RWARPS * 32) {
+            const int l = idx & 31;
+            const int tt = (idx >> 5) % NT;
+            const int bi = (idx >> 5) / NT;
+            const int lq = (l >> 2) & 3;
+            const int lf = (l & 3) + (l >= 16 ? 4 : 0);
+            const int gc = tt * 8 + lf;
+            if (gc < ncols) {
+                const uint4 * xp4 = reinterpret_cast<const uint4 *>(
+                    x + int64_t(gc) * cols + (b0 + bi) * 128 + lq * 32);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint4 v = __ldg(xp4 + i);
+                    xs0[bi][tt][2 * i + 0][l] = v.x;
+                    xs1[bi][tt][2 * i + 0][l] = v.y;
+                    xs0[bi][tt][2 * i + 1][l] = v.z;
+                    xs1[bi][tt][2 * i + 1][l] = v.w;
+                }
+            } else {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    xs0[bi][tt][u][l] = 0u;
+                    xs1[bi][tt][u][l] = 0u;
+                }
+            }
+        }
+    };
+
+    float acc[NT][8] = {};
+    uint4 wp_cur[NP];
+    __half sp_cur[NS];
+    if constexpr (PREFETCH_W) {
+        if (0 < nblocks) {
+            load_w_regs(0, wp_cur, sp_cur);
+            store_w_smem(wp_cur, sp_cur);
+            load_x_smem(0);
+        }
+        __syncthreads();
+    }
+
+    for (int b0 = 0; b0 < nblocks; b0 += BK) {
+        const int nb_here = min(BK, nblocks - b0);
+        uint4 wp_nxt[NP];
+        __half sp_nxt[NS];
+        if constexpr (PREFETCH_W) {
+            if (b0 + BK < nblocks) load_w_regs(b0 + BK, wp_nxt, sp_nxt);
+        } else {
+            load_w_regs(b0, wp_cur, sp_cur);
+            store_w_smem(wp_cur, sp_cur);
+            load_x_smem(b0);
+            __syncthreads();
+        }
+
+        for (int bi = 0; bi < nb_here; ++bi) {
+            const uint32_t * bp = &ws[local_r][bi * WBLK + q * WSEG];
+            uint32_t E[5] = {};
+#pragma unroll
+            for (int wi = 0; wi < WSEG; ++wi) E[wi] = bp[wi];
+            E[WSEG] = __shfl_sync(0xffffffffu, E[0], next_lane);
+            const float cur_sc = __half2float(scs[local_r][bi]);
+            const float sa = __shfl_sync(0xffffffffu, cur_sc, own);
+            const float sb = __shfl_sync(0xffffffffu, cur_sc, own + 2);
+            float t[NT][8] = {};
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const uint32_t a0 = fntk::seg_pair<C>(E, 2 * u);
+                const uint32_t a1 = fntk::seg_pair<C>(E, 2 * u + 1);
+#pragma unroll
+                for (int tt = 0; tt < NT; ++tt) {
+                    mma884(t[tt], a0, a1, xs0[bi][tt][u][lane], xs1[bi][tt][u][lane]);
+                }
+            }
+#pragma unroll
+            for (int tt = 0; tt < NT; ++tt) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    acc[tt][e] = fmaf(t[tt][e], ((e >> 1) & 1) ? sb : sa, acc[tt][e]);
+                }
+            }
+        }
+
+        if constexpr (PREFETCH_W) {
+            if (b0 + BK < nblocks) {
+                __syncthreads();
+                store_w_smem(wp_nxt, sp_nxt);
+                load_x_smem(b0 + BK);
+                __syncthreads();
+            }
+        } else {
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int tt = 0; tt < NT; ++tt) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            float v = acc[tt][e];
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            acc[tt][e] = v;
+        }
+    }
+    if (q == 0) {
+        const int r0 = (lane & 1) + (lane >= 16 ? 4 : 0);
+        const int c0 = lane & 2;
+#pragma unroll
+        for (int tt = 0; tt < NT; ++tt) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int gr = row_base + r0 + ((e >> 1) & 1) * 2;
+                const int gc = tt * 8 + c0 + (e & 1) + (e >= 4 ? 4 : 0);
+                if (gr < rows && gc < ncols)
+                    y[int64_t(gc) * ldy + gr] = fntk::out_cast<OUT>(acc[tt][e]);
+            }
+        }
+    }
+#endif
+}
+
+template <class C, class OUT, int NT, int RWARPS, int BK, bool PREFETCH_W>
+inline void launch_dense_tqt_mma884(const uint8_t * w, const __half * sc, const __half * x, OUT * y,
+                                    int rows, int cols, int ncols, int ldy, cudaStream_t stream) {
+    auto kern = dense_tqt_mma884_k<C, OUT, NT, RWARPS, BK, PREFETCH_W>;
+    static std::atomic<uint64_t> carved_devs{0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        const uint64_t bit = uint64_t(1) << dev;
+        if ((carved_devs.load(std::memory_order_acquire) & bit) == 0) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            const bool capturing = cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
+            if (!capturing) {
+                if (cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                         cudaSharedmemCarveoutMaxShared) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+                carved_devs.fetch_or(bit, std::memory_order_release);
+            }
+        }
+    }
+    const dim3 grid(unsigned((rows + RWARPS * 8 - 1) / (RWARPS * 8)), 1u);
+    kern<<<grid, RWARPS * 32, 0, stream>>>(
+        reinterpret_cast<const uint32_t *>(w), sc, x, y, rows, cols, ncols, ldy);
+}
+
+template <class C, class OUT>
+void dense_tqt_mma884(const uint8_t * w, const __half * sc, const __half * x, OUT * y,
+                      int rows, int cols, int ncols, int ldy, cudaStream_t stream) {
+    if (ncols <= 8) {
+        launch_dense_tqt_mma884<C, OUT, 1, 4, 4, true>(w, sc, x, y, rows, cols, ncols, ldy, stream);
+    } else {
+        launch_dense_tqt_mma884<C, OUT, 2, 4, 4, true>(w, sc, x, y, rows, cols, ncols, ldy, stream);
+    }
 }
 
 // Dense TQT (Basis::Tq4Rot128: xh already rotated, supports arbitrary n and output stride ldy)

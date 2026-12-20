@@ -10,9 +10,12 @@ inline constexpr std::string_view kDsmlCalls0 = "< calls>";
 inline constexpr std::string_view kDsmlCalls1 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C calls>";
 inline constexpr std::string_view kDsmlInvoke0 = "< invoke ";
 inline constexpr std::string_view kDsmlInvoke1 = "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C invoke ";
+inline constexpr std::string_view kAtemCalls = "<atem:function_calls>";
+inline constexpr std::string_view kAtemInvoke = "<atem:invoke ";
 inline constexpr std::string_view kToolOpenMarkers[] = {
     "<" "function=", "<" "tool_call>",
-    kDsmlCalls0, kDsmlCalls1
+    kDsmlCalls0, kDsmlCalls1,
+    kAtemCalls, kAtemInvoke
 };
 
 struct ToolOpener {
@@ -47,7 +50,8 @@ public:
             if (tail.starts_with(kDsmlCalls0) || tail.starts_with(kDsmlCalls1)) {
                 envelope_ = at;
                 next_ = at + (tail.starts_with(kDsmlCalls0) ? kDsmlCalls0.size() : kDsmlCalls1.size());
-            } else if (tail.starts_with("<function=") || tail.starts_with("<tool_call>")) {
+            } else if (tail.starts_with("<function=") || tail.starts_with("<tool_call>") ||
+                       tail.starts_with(kAtemCalls) || tail.starts_with(kAtemInvoke)) {
                 return opener_ = {at};
             } else if (streaming && std::any_of(std::begin(kToolOpenMarkers), std::end(kToolOpenMarkers),
                                                [&](std::string_view marker) { return marker.starts_with(tail); })) {

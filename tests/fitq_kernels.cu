@@ -867,7 +867,7 @@ void check_fitq_mtp_layer(const char *);
 #endif
 
 int main(int argc, char ** argv) try {
-    tqllm::skip_test_without_mma("FITQ dense kernels");
+    if (!tqllm::device_caps().mma_m16n8 && !tqllm::device_caps().dp4a) tqllm::skip_test_without_mma("FITQ dense kernels");
     check(argc <= 2, "usage: test-fitq-kernels [oracle-directory]");
     check_small_input_rotations();
     check_rings();
