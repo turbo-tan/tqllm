@@ -86,6 +86,11 @@ __global__ void f32_to_half_k(const float * x, __half * y, int n) {
     if (i < n) y[i] = __float2half(x[i]);
 }
 
+__global__ void half_to_f32_k(const __half * x, float * y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = __half2float(x[i]);
+}
+
 // one block per row
 __global__ void rmsnorm_k(const float * x, const float * w, float * y, __half * yh, int n, float eps) {
     __shared__ float red[32];
@@ -178,6 +183,10 @@ void bf16_to_f32(const __nv_bfloat16 * x, float * y, int n, cudaStream_t s) {
 void f32_to_half(const float * x, __half * y, int n, cudaStream_t s) {
     f32_to_half_k<<<blocks(n, 256), 256, 0, s>>>(x, y, n);
     check_launch("common kernel: ");
+}
+void half_to_f32(const __half * x, float * y, int n, cudaStream_t s) {
+    half_to_f32_k<<<blocks(n, 256), 256, 0, s>>>(x, y, n);
+    check_launch("common half_to_f32: ");
 }
 void rmsnorm(const float * x, const float * w, float * y, __half * yh, int n, float eps, cudaStream_t s, int rows) {
     if (n <= 256) rmsnorm_warp_k<<<(rows + 7) / 8, 256, 0, s>>>(x, w, y, yh, n, eps, rows);

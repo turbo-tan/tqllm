@@ -36,6 +36,13 @@ class SuperPrefillTest(unittest.TestCase):
         drain = body.split("auto drain_super_streams =", 1)[1].split("};", 1)[0]
         self.assertIn("if (const auto *live = super_pf_work.get())", drain)
 
+    def test_shared_expert_fallback_stages_float_input(self):
+        src = (DS41 / "ds41_cuda_prefill.cpp").read_text()
+        fallback = src.split("const int fb_step = std::min(e.chunk, pf.win_cap);", 1)[1]
+        before_project = fallback.split("run_prefill_shared_expert_sublayer(", 1)[0]
+        self.assertIn("if (!w.shared_gate.mat.fmt || !w.shared_up.mat.fmt)", before_project)
+        self.assertIn("common::half_to_f32(pf.xh, pf.y, nd * H, e.s())", before_project)
+
 
 if __name__ == "__main__":
     unittest.main()
