@@ -1690,6 +1690,7 @@ static void run_mxfp4_down_col_major() {
         if (victim_cand >= 0) {
             (void) cache.prepare(0, {4, 5, 6, 7});
             cache.wait_misses();
+            check(cudaDeviceSynchronize());
             const char * p = small_tier.peek_ptr(0, victim_cand);
             require(p != nullptr && std::memcmp(p, packed_col[size_t(victim_cand)].data(), block) == 0,
                     "down_col_major: prepare() D2H demoted exact column-major down bytes");

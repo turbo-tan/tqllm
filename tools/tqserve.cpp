@@ -1012,17 +1012,30 @@ int main(int argc, char ** argv) {
             bool stop = false;
             std::thread t;
             AheadWorker(tqllm::Model & mo, std::mutex & g) : model(mo), generation(g), t([this] { run(); }) {}
-            ~AheadWorker() {
-                { std::lock_guard<std::mutex> l(m); stop = true; }
+            void shutdown() {
+                { std::lock_guard<std::mutex> l(m); stop = true; next = nullptr; drain = false; ++posted; }
                 cv.notify_all();
-                t.join();
+                if (t.joinable()) t.join();
             }
+            ~AheadWorker() { shutdown(); }
             void post(std::function<std::vector<uint32_t>()> f) {
-                { std::lock_guard<std::mutex> l(m); next = std::move(f); drain = true; ++posted; }
+                {
+                    std::lock_guard<std::mutex> l(m);
+                    if (stop || !running.load(std::memory_order_relaxed)) return;
+                    next = std::move(f);
+                    drain = true;
+                    ++posted;
+                }
                 cv.notify_all();
             }
             void post_drain() {
-                { std::lock_guard<std::mutex> l(m); next = nullptr; drain = true; ++posted; }
+                {
+                    std::lock_guard<std::mutex> l(m);
+                    if (stop || !running.load(std::memory_order_relaxed)) return;
+                    next = nullptr;
+                    drain = true;
+                    ++posted;
+                }
                 cv.notify_all();
             }
             void cancel() { std::lock_guard<std::mutex> l(m); next = nullptr; drain = false; ++posted; }
@@ -1061,7 +1074,7 @@ int main(int argc, char ** argv) {
                     }
                 }
             }
-        } ahead_worker{model, generation_mutex};
+        };
         listener.fd = bind_socket(host, static_cast<uint16_t>(port));
         if (listener.fd < 0) throw std::runtime_error("socket bind/listen failed (error " + std::to_string(tqnet::last_error()) + ")");
         std::signal(SIGINT, stop_server);
@@ -1140,6 +1153,7 @@ int main(int argc, char ** argv) {
             }
         }
     }
+    AheadWorker ahead_worker{model, generation_mutex};
 
         if (monitor) {  // levels: the template's reasoning_effort, or the native Qwen layout where the server writes the effort text
             if (tqserve::serve_options().verbatim_effort) {
@@ -1680,7 +1694,8 @@ int main(int argc, char ** argv) {
         scheduler.reset();  // fails queued and running requests so their connection threads can answer
         ahead_worker.cancel();
         for (; inflight > 0;) std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        return 0;  // unwinds ahead_worker, scheduler, embedders, model, vis before listener closes last
+        ahead_worker.shutdown();
+        return 0;  // unwinds ahead_worker, default_kwargs, renderer, scheduler, embedders, model, vis before listener closes last
     } catch (const std::exception & e) {
         std::cerr << "tqserve: " << e.what() << "\n";
         return 1;

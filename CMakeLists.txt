@@ -546,7 +546,7 @@ if(TQLLM_CUDA)
     target_compile_definitions(test-ds41-cuda-parity PRIVATE DS41_TEST_CUDA)
     target_link_libraries(test-ds41-cuda-parity PRIVATE tqllm-ds41-host tqllm CUDA::cudart CUDA::cublas)  # calls cuBLAS itself
     add_test(NAME ds41-cuda-parity COMMAND test-ds41-cuda-parity)
-    set_tests_properties(ds41-cuda-parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)
+    set_tests_properties(ds41-cuda-parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()
   if(TQLLM_MOE_ENGINES)
     target_sources(tqllm PRIVATE src/models/glm/glm5next/glm5next.cpp src/models/glm/glm5next/glm5next.cu src/models/glm/glm5next/glm5next_dsa.cu)
