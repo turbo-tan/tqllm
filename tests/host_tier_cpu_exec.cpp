@@ -1124,51 +1124,6 @@ void test_iq2xxs_clamped_relu_sqr_fused_q8() {
         check(max_mx > 1e-4f, "2-mat MXFP4 act_block=32 fused output non-trivial");
     }
 
-    // 75% dead w1 rows (+0.0 and -0.0 FP16 scales) on 2-mat IQ2_XXS ClampedReluSqr: 1t == 4t bit-identical + oracle match.
-    {
-        std::vector<char> blk_dead = blk0;
-        auto * up_a_mut = reinterpret_cast<uint8_t *>(blk_dead.data()) + uw;
-        const int nb_u = H / 256;
-        for (int r = 0; r < F; ++r) {
-            if ((r & 3) != 0) {
-                const uint16_t z = (r & 1) ? 0x8000u : 0x0000u;
-                for (int b = 0; b < nb_u; ++b)
-                    std::memcpy(up_a_mut + size_t(r) * size_t(nb_u * 4) + size_t(b * 4), &z, 2);
-            }
-        }
-        std::vector<HostTierCpuAssignment> dasg;
-        for (int t = 0; t < N_TOK; ++t) dasg.push_back({t, t, 0, blk_dead.data()});
-        std::vector<uint16_t> do1(size_t(N_TOK) * size_t(H), 0xA5A5u), do4(size_t(N_TOK) * size_t(H), 0x5A5Au);
-        exec1.run(desc, x.data(), N_TOK, dasg.data(), N_TOK, do1.data());
-        exec4.run(desc, x.data(), N_TOK, dasg.data(), N_TOK, do4.data());
-        check(do1 == do4, "2-mat IQ2_XXS 75% dead w1 rows 1t == 4t bit-identical");
-
-        const auto * up_w = reinterpret_cast<const uint8_t *>(blk_dead.data());
-        const auto * up_a = up_w + uw;
-        const auto * dn_w = up_a + ua;
-        const auto * dn_a = dn_w + dw;
-        std::vector<float> hid(F, 0.0f), ref(H, 0.0f);
-        const float * xp0 = x.data();
-        float * hp0 = hid.data();
-        cpu::iq_bank_matmul_scalar(GGML_IQ2_XXS, up_w, up_a, H, &xp0, 1, 0, F, &hp0);
-        for (int r = 0; r < F; ++r) {
-            if ((r & 3) != 0) check(hid[size_t(r)] == 0.0f, "dead w1 row yields exact 0.0f");
-            if (hid[size_t(r)] <= 0.0f) hid[size_t(r)] = 0.0f;
-            else { const float c = 16.0f * std::tanh(hid[size_t(r)] / 16.0f); hid[size_t(r)] = c * c; }
-        }
-        const float * hcp = hid.data();
-        float * rp0 = ref.data();
-        cpu::iq_bank_matmul_scalar(GGML_IQ2_XXS, dn_w, dn_a, F, &hcp, 1, 0, H, &rp0);
-        double dot = 0.0, na = 0.0, nb = 0.0;
-        for (int i = 0; i < H; ++i) {
-            const double g = bf2f(do4[size_t(i)]), r = ref[size_t(i)];
-            check(std::isfinite(g) && std::isfinite(r), "2-mat IQ2_XXS 75% dead output finite");
-            dot += g * r; na += g * g; nb += r * r;
-        }
-        check(na > 0.0 && nb > 0.0 && (dot / (std::sqrt(na) * std::sqrt(nb))) > 0.995,
-              "2-mat IQ2_XXS 75% dead w1 rows matches scalar FP32 oracle");
-    }
-
     // Cover Stage 2 empty-barrier skip branch (fuse_relu_s1 && !fuse_q8_s1 && !rd.uses_q8): IQ2_XXS up + NVFP4G down.
     {
         const size_t n_dw = size_t(cpu::iq_bank_row_bytes(GGML_NVFP4G, F)) * size_t(H);
@@ -1206,6 +1161,10 @@ void test_iq2xxs_clamped_relu_sqr_fused_q8() {
         }
         check(max_nv > 1e-4f, "IQ2_XXS + NVFP4G output non-trivial");
     }
+
+    const HostTierCpuTiming tc_iq2 = exec4.calibrate(desc);
+    check(tc_iq2.valid() && tc_iq2.estimate_ms(1) > 0.0 && tc_iq2.estimate_ms(4) >= tc_iq2.estimate_ms(1),
+          "calibrate valid & monotonic for 2-mat IQ2_XXS ClampedReluSqr");
 }
 
 }  // namespace

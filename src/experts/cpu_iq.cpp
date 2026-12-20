@@ -149,9 +149,8 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
             case GGML_IQ2_XXS: {
                 const int nb = cols / 256;
                 for (int b = 0; b < nb; ++b) {
-                    const float d = h2f_scalar(rd16(ra + int64_t(b) * 4));
-                    if (d == 0.0f) continue;
                     const uint8_t * wb = rw + int64_t(b) * 64;
+                    const float d = h2f_scalar(rd16(ra + int64_t(b) * 4));
                     for (int ib = 0; ib < 8; ++ib) {
                         const uint32_t a0 = rd32(wb + ib * 8);
                         const uint32_t a1 = rd32(wb + ib * 8 + 4);
@@ -170,10 +169,9 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
             case GGML_IQ2_XS: {
                 const int nb = cols / 256;
                 for (int b = 0; b < nb; ++b) {
+                    const uint8_t * wb = rw + int64_t(b) * 64;
                     const uint8_t * ap = ra + int64_t(b) * 12;
                     const float d = h2f_scalar(rd16(ap));
-                    if (d == 0.0f) continue;
-                    const uint8_t * wb = rw + int64_t(b) * 64;
                     const uint8_t * sc = ap + 4;
                     for (int ib = 0; ib < 8; ++ib) {
                         const float db[2] = {d * (0.5f + float(sc[ib] & 0xFu)) * 0.25f,
@@ -194,10 +192,9 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
             case GGML_IQ2_S: {
                 const int nb = cols / 256;
                 for (int b = 0; b < nb; ++b) {
+                    const uint8_t * wb = rw + int64_t(b) * 64;
                     const uint8_t * ap = ra + int64_t(b) * 20;
                     const float d = h2f_scalar(rd16(ap));
-                    if (d == 0.0f) continue;
-                    const uint8_t * wb = rw + int64_t(b) * 64;
                     const uint8_t * qh = ap + 2, * sc = ap + 10;
                     for (int ib = 0; ib < 8; ++ib) {
                         const float db[2] = {d * (0.5f + float(sc[ib] & 0xFu)) * 0.25f,
@@ -221,9 +218,8 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
             case GGML_IQ3_XXS: {
                 const int nb = cols / 256;
                 for (int b = 0; b < nb; ++b) {
-                    const float d = h2f_scalar(rd16(ra + int64_t(b) * 4));
-                    if (d == 0.0f) continue;
                     const uint8_t * wb = rw + int64_t(b) * 96;
+                    const float d = h2f_scalar(rd16(ra + int64_t(b) * 4));
                     for (int ib = 0; ib < 8; ++ib) {
                         const uint8_t * qs = wb + ib * 12;
                         const uint32_t a = rd32(qs + 8);
@@ -243,10 +239,9 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
             case GGML_IQ3_S: {
                 const int nb = cols / 256;
                 for (int b = 0; b < nb; ++b) {
+                    const uint8_t * wb = rw + int64_t(b) * 96;
                     const uint8_t * ap = ra + int64_t(b) * 16;
                     const float d = h2f_scalar(rd16(ap));
-                    if (d == 0.0f) continue;
-                    const uint8_t * wb = rw + int64_t(b) * 96;
                     const uint8_t * qh = ap + 2, * sc = ap + 10;
                     for (int ib = 0; ib < 8; ++ib) {
                         const float db = d * float(1 + 2 * ((sc[ib >> 1] >> (4 * (ib & 1))) & 0xFu));
@@ -268,10 +263,9 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
             case GGML_IQ1_S: {
                 const int nb = cols / 256;
                 for (int b = 0; b < nb; ++b) {
+                    const uint8_t * wb = rw + int64_t(b) * 32;
                     const uint8_t * ap = ra + int64_t(b) * 20;
                     const float d = h2f_scalar(rd16(ap));
-                    if (d == 0.0f) continue;
-                    const uint8_t * wb = rw + int64_t(b) * 32;
                     for (int ib = 0; ib < 8; ++ib) {
                         const uint16_t qh = rd16(ap + 2 + 2 * ib);
                         const float dl = d * float(2 * ((qh >> 12) & 7) + 1);
@@ -290,13 +284,12 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
             case GGML_IQ1_M: {
                 const int nb = cols / 256;
                 for (int b = 0; b < nb; ++b) {
+                    const uint8_t * wb = rw + int64_t(b) * 32;
                     const uint8_t * ap = ra + int64_t(b) * 24;
                     const uint16_t sc[4] = {rd16(ap + 16), rd16(ap + 18), rd16(ap + 20), rd16(ap + 22)};
                     const uint16_t u = uint16_t((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0u) |
                                                 ((sc[2] >> 4) & 0x0F00u) | (sc[3] & 0xF000u));
                     const float d = h2f_scalar(u);
-                    if (d == 0.0f) continue;
-                    const uint8_t * wb = rw + int64_t(b) * 32;
                     for (int ib = 0; ib < 8; ++ib) {
                         const uint8_t * qs = wb + ib * 4;
                         const uint8_t * qh = ap + ib * 2;
@@ -324,11 +317,10 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
             case GGML_Q2_K: {
                 const int nb = cols / 256;
                 for (int b = 0; b < nb; ++b) {
+                    const uint8_t * wb = rw + int64_t(b) * 64;
                     const uint8_t * ap = ra + int64_t(b) * 20;
                     const float d = h2f_scalar(rd16(ap + 16));
                     const float dmin = h2f_scalar(rd16(ap + 18));
-                    if (d == 0.0f && dmin == 0.0f) continue;
-                    const uint8_t * wb = rw + int64_t(b) * 64;
                     for (int g = 0; g < 16; ++g) {
                         const uint32_t word = rd32(wb + g * 4);
                         const float dl = d * float(ap[g] & 0xFu);
@@ -352,11 +344,10 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
             case GGML_Q3_K: {
                 const int nb = cols / 256;
                 for (int b = 0; b < nb; ++b) {
-                    const uint8_t * ap = ra + int64_t(b) * 20;
-                    const float d = h2f_scalar(rd16(ap + 16));
-                    if (d == 0.0f) continue;
                     const uint8_t * wb = rw + int64_t(b) * 96;
+                    const uint8_t * ap = ra + int64_t(b) * 20;
                     const auto * sc = reinterpret_cast<const int8_t *>(ap);
+                    const float d = h2f_scalar(rd16(ap + 16));
                     for (int ib = 0; ib < 8; ++ib) {
                         const uint8_t * o = wb + ib * 12;
                         for (int g = 0; g < 2; ++g) {
@@ -384,7 +375,6 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
                 const int nb = cols / 32;
                 for (int b = 0; b < nb; ++b) {
                     const float d = h2f_scalar(rd16(ra + int64_t(b) * 2));
-                    if (d == 0.0f) continue;
                     const uint8_t * wb = rw + int64_t(b) * 16;
                     float sub[kScalarChunk] = {};
                     dot16_nib_scalar(wb, kValuesIq4Nl, x, m, b * 32, sub);
@@ -396,10 +386,9 @@ void scalar_chunk(uint32_t type, const uint8_t * W, const uint8_t * aux, int col
             case GGML_IQ4_XS: {
                 const int nb = cols / 256;
                 for (int b = 0; b < nb; ++b) {
+                    const uint8_t * wb = rw + int64_t(b) * 128;
                     const uint8_t * ap = ra + int64_t(b) * 8;
                     const float d = h2f_scalar(rd16(ap));
-                    if (d == 0.0f) continue;
-                    const uint8_t * wb = rw + int64_t(b) * 128;
                     const uint16_t sh = rd16(ap + 2);
                     const uint8_t * sl = ap + 4;
                     for (int ib = 0; ib < 8; ++ib) {
