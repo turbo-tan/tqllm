@@ -890,33 +890,57 @@ public:
     }
 
     // The engine wants [rows][cols] (cuBLAS OP_T, lda = cols): each part is reconstructed straight into its
-    // row block (dequant_rows, the out-major form of reconstruct; no scratch, no transpose pass).
+    // row block (dequant_rows, the out-major form of reconstruct; no scratch, no transpose pass). Also handles
+    // single uniform expert slots loaded via load_into() (m.aux == nullptr, m.layout == slot_bytes).
     void dequant_h(const Mat& m, __half* out, cudaStream_t s) const override {
-        const auto* d = static_cast<const X3Desc*>(m.aux);
-        if (!d) throw std::runtime_error("x3: missing descriptor for dequant_h");
-        int off = 0;
-        for (const X3Part& p : d->parts) {
-            p.codec->dequant_rows(out + size_t(off) * m.cols, m.cols, p.trellis, p.suh, p.svh, p.rows, p.cols, s);
-            off += p.rows;
+        if (const auto* d = static_cast<const X3Desc*>(m.aux)) {
+            int off = 0;
+            for (const X3Part& p : d->parts) {
+                p.codec->dequant_rows(out + size_t(off) * m.cols, m.cols, p.trellis, p.suh, p.svh, p.rows, p.cols, s);
+                off += p.rows;
+            }
+            return;
         }
+        const x3::X3Codec* codec = nullptr;
+        size_t tb = 0, sb = 0;
+        if (m.p && m.layout && decode_uniform_slot(m.rows, m.cols, m.layout, codec, tb, sb) && codec->dequant_rows) {
+            const auto* ep = static_cast<const char*>(m.p);
+            codec->dequant_rows(out, m.cols, reinterpret_cast<const uint16_t*>(ep),
+                                reinterpret_cast<const half*>(ep + tb),
+                                reinterpret_cast<const half*>(ep + tb + sb), m.rows, m.cols, s);
+            return;
+        }
+        throw std::runtime_error("x3: missing descriptor for dequant_h");
     }
 
     // A row range of it: the same walk, clipped to the parts the range touches. Record rows are multiples of 128
     // (checked at load), so a range whose own bounds are multiples of 128 clips to whole 128-row kernel tiles.
     int dequant_rows_h_align() const override { return 128; }
     bool dequant_rows_h(const Mat& m, __half* out, int row0, int nrows, cudaStream_t s) const override {
-        const auto* d = static_cast<const X3Desc*>(m.aux);
-        if (!d || !out || m.rows <= 0 || m.cols <= 0 || row0 < 0 || nrows <= 0 || row0 >= m.rows || nrows > m.rows - row0 ||
+        if (!out || m.rows <= 0 || m.cols <= 0 || row0 < 0 || nrows <= 0 || row0 >= m.rows || nrows > m.rows - row0 ||
             (row0 % 128) != 0 || (nrows % 128) != 0) return false;
-        int off = 0;
-        for (const X3Part& p : d->parts) {
-            const int a = std::max(row0, off), b = std::min(row0 + nrows, off + p.rows);
-            if (a < b)
-                p.codec->dequant_rows_range(out + size_t(a - row0) * m.cols, m.cols, p.trellis, p.suh, p.svh, p.rows,
-                                            p.cols, a - off, b - a, s);
-            off += p.rows;
+        if (const auto* d = static_cast<const X3Desc*>(m.aux)) {
+            int off = 0;
+            for (const X3Part& p : d->parts) {
+                const int a = std::max(row0, off), b = std::min(row0 + nrows, off + p.rows);
+                if (a < b)
+                    p.codec->dequant_rows_range(out + size_t(a - row0) * m.cols, m.cols, p.trellis, p.suh, p.svh, p.rows,
+                                                p.cols, a - off, b - a, s);
+                off += p.rows;
+            }
+            return true;
         }
-        return true;
+        const x3::X3Codec* codec = nullptr;
+        size_t tb = 0, sb = 0;
+        if (m.p && m.layout && decode_uniform_slot(m.rows, m.cols, m.layout, codec, tb, sb) &&
+            codec->dequant_rows_range) {
+            const auto* ep = static_cast<const char*>(m.p);
+            codec->dequant_rows_range(out, m.cols, reinterpret_cast<const uint16_t*>(ep),
+                                      reinterpret_cast<const half*>(ep + tb),
+                                      reinterpret_cast<const half*>(ep + tb + sb), m.rows, m.cols, row0, nrows, s);
+            return true;
+        }
+        return false;
     }
 
     // int8 prefill: each part reconstructed straight to int8 with the load-time row scales (no FP16 round trip, no
