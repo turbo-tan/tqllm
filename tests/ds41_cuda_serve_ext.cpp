@@ -11,6 +11,7 @@
 #include "hf_test_util.hpp"
 #include "lockstep.hpp"
 #include "platform/os_file.hpp"
+#include "prefill_observer.hpp"
 #include "quant_kernels.cuh"
 #include "tp_comm.hpp"
 #include "tqllm/model.hpp"
@@ -1387,6 +1388,155 @@ void test_cuda_long_reply_rewind(const std::string &iq_path) {
     std::fprintf(stderr, "ds41 test: rewind past a long reply OK\n");
 }
 
+void test_super_prefill_parity(const std::string &iq_path) {
+    const GgufFile g = gguf_open(iq_path);
+    const Ds41Config cfg = ds41_parse_config(g);
+    const uint32_t ctx = 12352, total = 12288, V = uint32_t(cfg.vocab);
+    const LayerRange full{0, uint32_t(cfg.n_layer)};
+    std::vector<uint32_t> prompt(total);
+    for (uint32_t i = 0; i < total; ++i) prompt[i] = (i * 11u + (i / 13u) * 7u + 3u) % V;
+
+    // Baseline: pf_window=2048 (< kDs41PlanPrefillBaseMax) stays on prefill_layer_major_window.
+    std::vector<float> ref_lg;
+    std::vector<uint32_t> ref_tok;
+    {
+        auto ref = make_ds41_engine(g, cfg, ctx, full, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        ref->set_ignore_eos(true);
+        ds41_set_prefill_window(*ref, 2048);
+        ref->spec_prefill_begin(prompt, 4, -1);
+        check(static_cast<const Ds41Cuda &>(*ref).super_pf_work == nullptr, "super prefill baseline stayed non-super");
+        while (ref->spec_prefill_step()) {}
+        check(ref->first_logits(ref_lg), "super prefill ref first_logits ready");
+        while (ref->spec_advance()) {}
+        ref_tok = ref->spec_finish(nullptr);
+    }
+
+    auto max_abs = [V](const std::vector<float> &a, const std::vector<float> &b) {
+        if (a.size() != size_t(V) || b.size() != size_t(V)) return std::numeric_limits<float>::infinity();
+        float md = 0.f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<float>::infinity();
+            md = std::max(md, std::fabs(a[i] - b[i]));
+        }
+        return md;
+    };
+
+    // 1-GPU super-prefill (pf_window=4096 -> super_cap=12288, M=3 sub-windows).
+    {
+        auto sup = make_ds41_engine(g, cfg, ctx, full, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        sup->set_ignore_eos(true);
+        ds41_set_prefill_window(*sup, 4096);
+        const bool can_super = ds41_prefill_window(*sup) >= 4096;
+        sup->spec_prefill_begin(prompt, 4, -1);
+        const auto &ds = static_cast<const Ds41Cuda &>(*sup);
+        if (can_super) {
+            check(ds.super_pf_work && ds.super_pf_work->super_cap > 4096,
+                  "1-GPU super prefill allocated super_pf_work (> 4096)");
+        }
+        while (sup->spec_prefill_step()) {}
+        check(ds.super_pf_work == nullptr, "1-GPU super prefill released super_pf_work after prefill");
+        std::vector<float> sup_lg;
+        check(sup->first_logits(sup_lg), "1-GPU super prefill first_logits ready");
+        while (sup->spec_advance()) {}
+        const auto sup_tok = sup->spec_finish(nullptr);
+        const float md = max_abs(ref_lg, sup_lg);
+        check(md < 5e-2f && sup_tok == ref_tok,
+              "1-GPU super prefill parity vs window baseline (max_abs=" + std::to_string(md) + ")");
+    }
+
+    // 2-rank in-process split at cut=4 (exercises outgoing/incoming topk + candidates relay, Engram, and super_cap agreement).
+    {
+        const uint32_t cut = 4;
+        auto comms = TpComm::make_inproc({0, 0});
+        const std::array<LayerRange, 2> ranges{{{0, cut}, {cut, uint32_t(cfg.n_layer)}}};
+        std::exception_ptr r1_err;
+        std::mutex init_mu;
+        std::condition_variable init_cv;
+        bool r1_ready = false;
+
+        std::thread th1([&] {
+            std::unique_ptr<LockstepEngine> r1;
+            try {
+                auto inner = make_ds41_engine(g, cfg, ctx, ranges[1], comms[1], 0, /*reference_quant=*/true, 0, nullptr, false);
+                const int32_t w_mine = int32_t(ds41_prefill_window(*inner));
+                std::array<int32_t, 2> w_all{};
+                comms[1]->ctl_all_gather(&w_mine, w_all.data(), sizeof w_mine);
+                ds41_set_prefill_window(*inner, std::min({int(w_all[0]), int(w_all[1]), 4096}));
+                r1 = std::make_unique<LockstepEngine>(std::move(inner), std::make_shared<TestTpChannel>(comms[1]), 1);
+                {
+                    std::lock_guard<std::mutex> lk(init_mu);
+                    r1_ready = true;
+                    init_cv.notify_all();
+                }
+            } catch (...) {
+                comms[1]->shutdown();
+                {
+                    std::lock_guard<std::mutex> lk(init_mu);
+                    r1_err = std::current_exception();
+                    r1_ready = true;
+                    init_cv.notify_all();
+                }
+                return;
+            }
+            try {
+                r1->follow();
+            } catch (...) {
+                comms[1]->shutdown();
+            }
+            r1.reset();
+        });
+        struct JoinGuard {
+            std::shared_ptr<TpComm> comm0;
+            std::thread *th = nullptr;
+            bool stopped = false;
+            ~JoinGuard() {
+                if (!stopped && comm0) comm0->shutdown();
+                if (th && th->joinable()) th->join();
+            }
+        } guard{comms[0], &th1};
+
+        auto inner0 = make_ds41_engine(g, cfg, ctx, ranges[0], comms[0], 0, /*reference_quant=*/true, 0, nullptr, false);
+        const int32_t w_mine = int32_t(ds41_prefill_window(*inner0));
+        std::array<int32_t, 2> w_all{};
+        comms[0]->ctl_all_gather(&w_mine, w_all.data(), sizeof w_mine);
+        const int agreed_win = std::min({int(w_all[0]), int(w_all[1]), 4096});
+        ds41_set_prefill_window(*inner0, agreed_win);
+        const bool can_super = ds41_prefill_window(*inner0) >= 4096;
+        auto *raw0 = static_cast<Ds41Cuda *>(inner0.get());
+        auto r0 = std::make_unique<LockstepEngine>(std::move(inner0), std::make_shared<TestTpChannel>(comms[0]), 0);
+        {
+            std::unique_lock<std::mutex> lk(init_mu);
+            init_cv.wait(lk, [&] { return r1_ready; });
+        }
+        if (r1_err) {
+            r0.reset();
+            std::rethrow_exception(r1_err);
+        }
+        r0->set_ignore_eos(true);
+        bool r0_super = false;
+        {
+            PrefillCancellation probe([&] {
+                if (raw0->super_pf_work && raw0->super_pf_work->super_cap > 4096) r0_super = true;
+                return false;
+            });
+            r0->spec_begin(prompt, 4, -1);
+        }
+        if (can_super) check(r0_super, "2-rank super prefill agreed and allocated super_pf_work (> 4096)");
+        check(raw0->super_pf_work == nullptr, "2-rank super prefill released super_pf_work after prefill");
+        std::vector<float> sp_lg;
+        check(r0->first_logits(sp_lg), "2-rank super prefill first_logits ready");
+        while (r0->spec_advance()) {}
+        const auto sp_tok = r0->spec_finish(nullptr);
+        r0->stop_followers();
+        guard.stopped = true;
+        r0.reset();
+        const float md = max_abs(ref_lg, sp_lg);
+        check(md < 5e-2f && sp_tok == ref_tok,
+              "2-rank super prefill parity vs window baseline (max_abs=" + std::to_string(md) + ")");
+    }
+    std::fprintf(stderr, "ds41 test: super prefill 1-GPU & 2-rank split parity OK\n");
+}
+
 int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     g_failures = 0;
     test_exl3_target_end_to_end(std::filesystem::path(iq_path).parent_path().string());
@@ -1395,6 +1545,7 @@ int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     test_gguf_cpu_lane_parity();
     test_mixed_gguf_routed_parity(iq_path);
     test_inproc_split_parity(iq_path);
+    test_super_prefill_parity(iq_path);
     test_gb10_short_prefill_2gram_suffix_and_large_slack(iq_path);
     test_cuda_long_reply_rewind(iq_path);
     return g_failures;
