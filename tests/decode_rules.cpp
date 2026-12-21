@@ -1109,6 +1109,24 @@ int main() {
                     check(prompt_step_rows(false, live, t, n, 9216) == reused_read_rows(live, t, n, 9216),
                           "other prompts: reused_read_rows, as before");
     }
+    {   // #271: a resumed turn whose start (24576) is not a multiple of the planned chunk (21504), while every chunk on
+        // the server's turn grid (24576) already fits in 21504: keeping the grid reads [24576, 45176) as one chunk instead
+        // of shifting to a 21504 grid and splitting at 43008 with a 2168-token tail.
+        const int P0 = 24576, P = 45176, grid = 24576, ch = 21504;
+        const std::vector<int> s;
+        auto pieces = [&](int from, int end, int c) {
+            std::vector<int> e; for (int b = from; b < end; b = e.back()) e.push_back(turn_piece_end(s, b, end, c)); return e; };
+        const int eff = turn_piece_chunk(s, P0, P, grid, ch);
+        check(eff == grid && pieces(P0, P, eff) == std::vector<int>({P}),
+              "#271: resumed at 24576 with grid 24576 and chunk 21504 reads [24576, 45176) in one chunk");
+        // with a message start inside the tail, both chunks still fit in 21504 and keep the grid without splitting at 43008
+        const std::vector<int> s2 = {45170};
+        check(turn_piece_chunk(s2, P0, P, grid, ch) == grid,
+              "#271: message start inside the tail still keeps the grid when every chunk fits");
+        // when a grid chunk genuinely exceeds ch, still cap at ch to respect VRAM budget
+        check(turn_piece_chunk(s, 0, 40000, grid, 16384) == 16384,
+              "#271: cap at ch when a grid chunk exceeds ch");
+    }
     {   // --turn-chunks fast: plain chunks from the read's start, cut at the kept message start; short pieces in decode steps
         auto pieces = [](int from, int P, int ch, int kept) {
             std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_fast_piece_end(from, b, P, ch, kept)); return e; };
