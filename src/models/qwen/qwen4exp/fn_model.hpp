@@ -127,12 +127,12 @@ struct DecodeModel {
     // Before a long prefill writes and re-reads its context: every host page back on the device (with its data, for a
     // reused prefix); returns the bytes moved. Pages that do not fit stay on the host (read over PCIe). Newest first, and
     // the first page that stays ends the walk: the host pages left are the oldest, a prefix (kv_host_is_prefix).
-    size_t kv_to_device() {
+    size_t kv_to_device(size_t keep_free = size_t(3072) << 20) {
         size_t moved = 0;
         auto back = [&](KvBuf & b, size_t written) {
             for (size_t i = std::min(b.on_host.size(), (written + b.page - 1) / b.page); i-- > 0;) {
                 if (!b.on_host[i]) continue;
-                if (!(tqllm::device_free_bytes() > (size_t(3072) << 20) && b.move(i, false))) break;
+                if (!(tqllm::device_free_bytes() > keep_free && b.move(i, false))) break;
                 moved += b.page;
             }
         };
