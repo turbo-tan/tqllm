@@ -1297,7 +1297,7 @@ struct NemoChonkDecodeGraphKey {
 
 // Bounded LRU state machine tracking decode/verify graph warmups, capture slots, and bank invalidation.
 struct NemoChonkDecodeGraphTracker {
-    static constexpr int kMaxDecodeGraphs = 8;
+    static constexpr int kMaxDecodeGraphs = 32;
 
     struct Slot {
         bool used = false;
