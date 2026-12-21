@@ -179,6 +179,7 @@ struct MuseEngine final : Engine {
     int k_bits_ = 16;
     int v_bits_ = 16;
     size_t kv_total_bytes_ = 0;
+    size_t kv_planned_bytes_ = 0;
 
     bool split_layers_ = false;
     bool split_tp_ = false;
@@ -384,6 +385,8 @@ struct MuseEngine final : Engine {
     uint32_t context() const override { return context_; }
     size_t kv_token_bytes() const override;
     size_t kv_device_bytes() const override { return kv_total_bytes_; }
+    // KV bytes the format and context call for (logical plane sizes), independent of VMM rounding and what is mapped now
+    size_t kv_planned_bytes() const { return kv_planned_bytes_; }
 };
 
 }  // namespace muse_detail

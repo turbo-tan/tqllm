@@ -857,6 +857,7 @@ void MuseEngine::allocate() {
 
     slot_.resize(size_t(slots_));
     kv_total_bytes_ = 0;
+    kv_planned_bytes_ = 0;
     bool any_vmm = false;
     for (int s = 0; s < slots_; ++s) {
         SlotState & st = slot_[size_t(s)];
@@ -872,6 +873,7 @@ void MuseEngine::allocate() {
                 st.kc[l].init(dev, size_t(swa_ring_), KD * 2u, size_t(swa_ring_), /*force_eager=*/true);
                 st.vc[l].init(dev, size_t(swa_ring_), KD * 2u, size_t(swa_ring_), /*force_eager=*/true);
                 kv_total_bytes_ += st.kc[l].mapped_bytes() + st.vc[l].mapped_bytes();
+                kv_planned_bytes_ += st.kc[l].logical_bytes() + st.vc[l].logical_bytes();
             } else {
                 auto init_global = [&](int bits, MuseVmmBuffer & plane, MuseVmmBuffer & sc_plane) {
                     if (bits == 8) {
@@ -885,6 +887,7 @@ void MuseEngine::allocate() {
                     }
                     any_vmm = any_vmm || plane.is_vmm() || sc_plane.is_vmm();
                     kv_total_bytes_ += plane.mapped_bytes() + sc_plane.mapped_bytes();
+                    kv_planned_bytes_ += plane.logical_bytes() + sc_plane.logical_bytes();
                 };
                 init_global(k_bits_, st.kc[l], st.kc_s[l]);
                 init_global(v_bits_, st.vc[l], st.vc_s[l]);
