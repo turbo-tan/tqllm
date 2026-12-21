@@ -195,6 +195,10 @@ your card when its state changes. Each status means exactly this:
 | Ready for release | Merged and tested, but not yet in a tagged release: it ships in the next one. |
 | Done | Released, or closed. |
 
+To claim a card, comment on the issue and assign yourself (or ask a maintainer to assign you), then move it to In
+progress. An assigned card is taken; pick another or ask the assignee. If you stop, unassign yourself so others can
+pick it up.
+
 Each card also has a Priority: **P0** blocks the next release, **P1** is planned for the next release, **P2** is later.
 Pick P0 and P1 work first; maintainers set the priority.
 
