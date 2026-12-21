@@ -56,6 +56,7 @@ the card keep their experts and older context in system memory.
 ```sh
 curl -fsSL https://tqllm.com/install.sh | bash   # or: brew install turbo-tan/tap/tqllm
 tqllm                                            # starts the server; the first run downloads Qwen3.8-27B
+tqllm models                                     # the downloaded models; tqllm asks which one to serve
 ```
 
 More: [Mac guide](docs/guides/mac.md)
