@@ -584,16 +584,16 @@ void MixedExpertCache::rollback_refill(int layer) noexcept {
         try { s.wait_misses_impl(); } catch (...) { (void) cudaGetLastError(); }
         try { s.drip_quiesce(); } catch (...) { (void) cudaGetLastError(); }
         try { s.restore_bank_host_tier(layer, *it->second); } catch (...) {}
-        if (cudaDeviceSynchronize() == cudaSuccess) {
-            for (int id : it->second->ids) if (id >= 0) ++s.counters.evictions;
-            s.refill_queue.erase(layer);
-            if (s.active == layer) s.active = -1;
-            ++s.counters.bank_drops;
-            it->second->synced = true;
-            s.banks.erase(it);
-        } else {
+        if (cudaDeviceSynchronize() != cudaSuccess) {
             (void) cudaGetLastError();
+            return;
         }
+        for (int id : it->second->ids) if (id >= 0) ++s.counters.evictions;
+        s.refill_queue.erase(layer);
+        if (s.active == layer) s.active = -1;
+        ++s.counters.bank_drops;
+        it->second->synced = true;
+        s.banks.erase(it);
     }
     unplan_slots(layer);
 }

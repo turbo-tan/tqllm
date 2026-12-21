@@ -318,8 +318,9 @@ int main() {
         ok(tqllm::can_refill_lent_bank(0, 0, 32, spare),
            "can_refill_lent_bank: zero slot_bytes with positive slots passes");
         ok(!tqllm::can_refill_lent_bank(SIZE_MAX, slot_b, 0, spare) &&
+           !tqllm::can_refill_lent_bank(SIZE_MAX, 0, 0, spare) &&
            !tqllm::can_refill_lent_bank(SIZE_MAX, slot_b, -1, spare),
-           "can_refill_lent_bank: non-positive planned_slots defers");
+           "can_refill_lent_bank: non-positive planned_slots defers even when slot_bytes is zero");
         ok(!tqllm::can_refill_lent_bank(SIZE_MAX, SIZE_MAX / 2, 4, spare),
            "can_refill_lent_bank: rejects slot*bytes overflow cleanly");
         ok(!tqllm::can_refill_lent_bank(SIZE_MAX, slot_b, 32, SIZE_MAX),

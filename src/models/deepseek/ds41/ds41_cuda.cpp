@@ -352,6 +352,10 @@ void Ds41Cuda::return_device_memory() noexcept {
             const int ps = (l >= 0 && size_t(l) < layer_planned_slots.size() && layer_planned_slots[size_t(l)] > 0)
                                ? layer_planned_slots[size_t(l)]
                                : ((l >= 0 && l < bank->layers()) ? bank->slots(l) : 0);
+            if (ps <= 0) {
+                it = vision_lent.erase(it);
+                continue;
+            }
             if (!can_refill_lent_bank(device_free_bytes(), sb, ps, kDs41BorrowSpare)) {
                 ++it;
                 continue;
