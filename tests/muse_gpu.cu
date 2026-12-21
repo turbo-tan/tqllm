@@ -1159,7 +1159,7 @@ int run_muse15_kv_and_multigpu_case(const std::filesystem::path & dir, int gpu_c
         // planned bytes, not mapped ones: mapped KV follows VMM granules and what the run touched, and failed the order once
         // on a GB10 with another server holding memory (#316)
         auto planned = [](const Engine & e) {
-            const auto * m = dynamic_cast<const MuseEngine *>(&e);
+            const auto * m = dynamic_cast<const muse_detail::MuseEngine *>(&e);
             return m ? m->kv_planned_bytes() : size_t(0);
         };
         const size_t bf16_kv_bytes = planned(*ref1);
