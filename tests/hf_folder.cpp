@@ -482,6 +482,13 @@ int main(int argc, char ** argv) try {
     check(dflash2_target_layers_from_hf({1, 13, 25, 37, 49}) == std::vector<double>({2, 14, 26, 38, 50}),
           "dflash2 HF target_layer_ids map to one-based dflash.target_layers");
     expect_throw([] { (void)dflash2_target_layers_from_hf({-1}); }, "dflash2 negative target_layer_ids rejected");
+    // #300: older Muse GGUF drafters stored the zero-based ids; Meta's file and other models stay as stored.
+    check(dflash2_target_layers_from_gguf({1, 13, 25, 37, 49}, 6656) == std::vector<double>({2, 14, 26, 38, 50}),
+          "dflash2 Muse GGUF with zero-based taps is corrected");
+    check(dflash2_target_layers_from_gguf({2, 14, 26, 38, 50}, 6656) == std::vector<double>({2, 14, 26, 38, 50}),
+          "dflash2 Muse GGUF with one-based taps is unchanged");
+    check(dflash2_target_layers_from_gguf({1, 13, 25, 37, 49}, 2048) == std::vector<double>({1, 13, 25, 37, 49}),
+          "dflash2 GGUF of another model is unchanged");
     const fs::path dir = fs::temp_directory_path() / ("tqllm-hf-folder-" + std::to_string(::getpid()));
     fs::create_directories(dir);
     const uint64_t H = 128, V = 128, hd = 128, ff = 128;

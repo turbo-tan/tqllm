@@ -4,6 +4,7 @@
 #include "dflash_kernels.cuh"
 #include "fp8_gemm.cuh"
 #include "gguf.hpp"
+#include "hf_arch.hpp"
 #include "quant_kernels.cuh"
 #include "attention_gen.cuh"
 
@@ -174,7 +175,8 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
     if (f.has(A + "tap_mode") && f.str(A + "tap_mode") == "next_attn_mix") next_attn_mix_ = true;
     if (hd_ != 128 || int(f.num(A + "selector_top_k")) != 16 || int(f.num(A + "conv_kernel_size")) != 2 || block_ > 16 || window_ <= 0)
         throw std::runtime_error("DFlash2 drafter: unsupported shape");
-    for (double v : f.kv.at(A + "target_layers").arr) layers_.push_back(int(v) - 1);  // one-based in the GGUF
+    for (double v : dflash2_target_layers_from_gguf(f.kv.at(A + "target_layers").arr, hidden_))
+        layers_.push_back(int(v) - 1);  // one-based in the GGUF
     const int H = hidden_, nf = int(layers_.size()), qd = heads_ * hd_, kd = kvheads_ * hd_, nl = int(f.num(A + "block_count"));
 
     const Upload up = [this](const void * h, size_t b) { void * d = dev(b); ck(cudaMemcpy(d, h, b, cudaMemcpyHostToDevice)); return static_cast<const void *>(d); };

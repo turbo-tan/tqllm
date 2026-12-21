@@ -32,5 +32,7 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f);   // arch_muse_glimm
 void hf_map_dflash2(const HfFolder & h, GgufFile & f);        // arch_dflash2.cpp
 // zero-based HF target_layer_ids -> one-based dflash.target_layers (arch_dflash2.cpp)
 std::vector<double> dflash2_target_layers_from_hf(const std::vector<double> & hf_ids);
+// one-based dflash.target_layers of a DFlash2 GGUF, with the known off-by-one Muse files corrected (arch_dflash2.cpp)
+std::vector<double> dflash2_target_layers_from_gguf(const std::vector<double> & stored, int hidden);
 
 }  // namespace tqllm
