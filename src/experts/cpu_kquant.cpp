@@ -763,14 +763,18 @@ __attribute__((target("avx2"))) inline __m256i mxfp4_weights32(const uint8_t * c
     const auto lo = _mm_and_si128(q, mask), hi = _mm_and_si128(_mm_srli_epi16(q, 4), mask);
     return _mm256_set_m128i(_mm_shuffle_epi8(lut, hi), _mm_shuffle_epi8(lut, lo));
 }
-__attribute__((target("avx2"))) inline __m128i hsum4_epi32(__m256i p0, __m256i p1, __m256i p2, __m256i p3) {
+TQ_TARGET("avx2") inline __m128i hsum4_epi32(__m256i p0, __m256i p1, __m256i p2, __m256i p3) {
     const __m256i h01 = _mm256_hadd_epi32(p0, p1);
     const __m256i h23 = _mm256_hadd_epi32(p2, p3);
     const __m256i h = _mm256_hadd_epi32(h01, h23);
     return _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
 }
 template <bool Split>
+#if defined(_MSC_VER) && !defined(__clang__)  // MSVC: no target attribute (cpu_isa.hpp), force-inline instead
+__forceinline void mxfp4_eval4_row(
+#else
 __attribute__((target("avx2"), always_inline)) inline void mxfp4_eval4_row(
+#endif
         const uint8_t * row, const uint8_t * arow, int b,
         __m256i xv0, __m256i xv1, __m256i xv2, __m256i xv3,
         __m128 xd4, __m128i lut, __m128i m4, __m256i ones, float & sum) {
