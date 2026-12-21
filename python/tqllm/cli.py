@@ -398,10 +398,9 @@ def cached_models(d=None):
     for root, dirs, files in os.walk(d):
         r = Path(root)
         dirs[:] = sorted(x for x in dirs if not x.startswith("."))
-        if r != d and mlx_folder(r):
-            dirs[:] = []
-            found.append((r.name, r, sum(f.stat().st_size for f in r.rglob("*") if f.is_file())))
-            continue
+        for x in [x for x in dirs if mlx_folder(r / x)]:  # checked here: os.walk does not enter a symlinked folder
+            dirs.remove(x)
+            found.append((x, r / x, sum(f.stat().st_size for f in (r / x).rglob("*") if f.is_file())))
         for f in sorted(files):
             if not f.endswith(".gguf") or any(x in f.lower() for x in NOT_MODELS):
                 continue
@@ -465,13 +464,13 @@ def model_lines(models, last, default):
     return rows
 
 
-def pick_args(e, mac):
-    """tqserve arguments for a picked model: --model and the paired drafter (-md), plus the TQ drafter's vocabulary on
-    Linux. serve_args adds no second drafter when -md is given."""
+def pick_args(e, mac, args=()):
+    """tqserve arguments for a picked model: --model and the paired drafter (-md, unless the user gave one), plus the TQ
+    drafter's vocabulary on Linux. serve_args adds no second drafter when -md is given."""
     if e is None:
         return []
     out = ["--model", str(e["path"])]
-    if e["drafter"]:
+    if e["drafter"] and not has_option(args, "-md", "--model-draft"):
         out += ["-md", str(e["drafter"])]
         vocab = models_dir() / TQ_VOCAB
         if not mac and e["drafter"] == models_dir() / TQ_DRAFTER and vocab.exists():
@@ -516,7 +515,9 @@ def choose_model(args, mac, ask=input, out=sys.stderr, tty=None, default=None):
         remember(str(e["path"]) if e else "default")
         if e and not mac and e["path"].name == default:  # Linux: the default file keeps linux_plan's drafter + vocab
             return []
-        return pick_args(e, mac)
+        if e and not mac and e["path"] == models_dir() / FN_FILES[0]:  # Flash-Next is served by its manifest
+            return ["--flash-next"]
+        return pick_args(e, mac, args)
     raise SystemExit("tqllm: no model chosen")
 
 

@@ -175,6 +175,24 @@ class Cli(unittest.TestCase):
         self.assertEqual(m["Qwen3.8-Flash-Next-tqLLM.gguf"]["size"], 20)
         self.assertEqual(m["Qwen3.8-Flash-Next-tqLLM.gguf"]["path"].name, "Qwen3.8-Flash-Next-tqLLM-00001-of-00002.gguf")
         self.assertEqual(m[cli.TQ34S]["drafter"], d / cli.TQ_DRAFTER)  # Linux layout: drafters/ subfolder
+        # Linux: picking Flash-Next serves it the way --flash-next does (manifest, tokenizer, 32K)
+        n = [e["name"] for e in cli.cached_models()].index("Qwen3.8-Flash-Next-tqLLM.gguf") + 1
+        a = cli.choose_model([], False, ask=lambda p: str(n), out=io.StringIO(), tty=True, default=cli.TQ_S)
+        self.assertEqual(a, ["--flash-next"])
+
+    def test_symlinked_model_folder_is_listed_and_given_drafter_kept(self):
+        d = self.mac_cache()
+        real = Path(self.tmp.name) / "elsewhere" / "Qwen4-35B-A3B-MLX-q8"
+        real.mkdir(parents=True)
+        (real / "config.json").write_text("{}"); (real / "model.safetensors").write_bytes(b"x")
+        (d / real.name).symlink_to(real)
+        m = {e["name"]: e for e in cli.cached_models()}
+        self.assertIn(real.name, m)
+        self.assertEqual(m[real.name]["drafter"], d / "Qwen4-35B-A3B-DFlash2")
+        # the user's own -md wins: no second one from the pick
+        a, _, _ = self.picker(["-md", "/my-drafter"], answers=("3",))
+        self.assertEqual(a.count("-md"), 0)
+        self.assertEqual(a[:1], ["--model"])
 
     def test_picker_in_a_terminal_passes_model_and_drafter_and_remembers(self):
         d = self.mac_cache()
