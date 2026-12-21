@@ -181,6 +181,23 @@ the PR. For changes that should not move speed, show that they do not.
 - ASCII in code and commit messages.
 - Keep a pull request to one change. Large or cross-cutting changes start as an issue.
 
+## Project board
+
+Open work is tracked on the project board: https://github.com/users/turbo-tan/projects/2. Pick work from it, and move
+your card when its state changes. Each status means exactly this:
+
+| Status | Meaning |
+|---|---|
+| Backlog | Open issue, not scoped yet. |
+| Ready | Scoped; anyone may pick it up. Comment on the issue and assign yourself first. |
+| In progress | Someone is working on it (the assignee). |
+| In review | Pull request open, waiting for review. |
+| Ready for release | Merged and tested, but not yet in a tagged release: it ships in the next one. |
+| Done | Released, or closed. |
+
+At each release tag the maintainers move every "Ready for release" card to Done and close the linked issues with the
+version.
+
 ## Branches and releases
 
 - `main` is the only integration branch. Base every branch on the current `main` and open every pull request against
@@ -213,6 +230,10 @@ AI tools are welcome as assistants. You remain the author: you must understand e
 explain and debug it without the tool, and answer review in your own words. Say in the PR when an AI tool wrote a
 meaningful part of the change. Pull requests that are mostly generated, with no evidence that the author ran and
 understood them, will be closed.
+
+AI coding agents working in this repository read [AGENTS.md](AGENTS.md) (layout and layering rules) and this file
+before changing anything. They follow the same rules as people: work from a board card, one branch and one pull
+request per issue, never merge, tag or release, and never remove, skip or weaken a CI job or test.
 
 ## Licence
 
