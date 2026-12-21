@@ -3,6 +3,26 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## 3.6.1 (2026-12-21)
+
+Bug fixes only.
+
+### Fixed
+- **DeepSeek-V4.1-Flash, long image chats:** prompt images are kept in host RAM, so a chat with many images no longer runs out of GPU memory and stops serving (#290, #292 by @fdematos).
+- **DeepSeek-V4.1-Flash, long replies:** when the next turn drops a long reply (for example its reasoning), the chat resumes from the last prompt instead of reading everything again (#294, #309).
+- **NemoChonk:** with thinking turned off the model answers directly, so a short `max_tokens` no longer ends with an empty answer (#304, #314).
+- **Muse-Glimmer-1.5:** older GGUF drafter files read the right target layers, so more draft tokens are accepted (#300, #308).
+- **Qwen3.8-Flash-Next:** a resumed turn no longer reads a short extra chunk when the rest fits in one (#271, #312).
+- **`tqllm stop`:** starting `tqllm` twice no longer hides the running server from `tqllm stop`, which now waits until the server is gone (#303, #307).
+- **Default drafter download:** works without curl (wget or python3), and says why a download failed (#313).
+
+### Known issues
+- Muse-Glimmer-1.5: with the drafter, prose stays much slower than code (#300).
+- NemoChonk-Nano at the 8 GB cap: the same request repeated to a running server can give a different greedy answer. `TQLLM_DEBUG=moe_cpu_threads:0` gives identical repeats, at lower speed.
+- NemoChonk-Flash 422B: one RTX 3090 at 131072 context is very slow (experts stream from NVMe); two RTX 3090s need `TQLLM_HOST_TIER=85` for prompts past 128K tokens; on GB10 use `--fit-target` with `--vram-budget`.
+- Muse-Glimmer-1.5: a wrong answer on my math recurrence prompt with one-GPU greedy decoding.
+- Mac M5 on macOS 27 can repeat one token on Qwen3.8-27B MLX 4-bit (#24). Workaround: `TQLLM_DEBUG=no_matrix_unit`.
+
 ## 3.6.0 (2026-12-21)
 
 ### New
