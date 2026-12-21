@@ -23,6 +23,13 @@ std::vector<double> dflash2_target_layers_from_hf(const std::vector<double> & hf
     return out;
 }
 
+// Muse-Glimmer-1.5-30B GGUF drafters converted before 3.6.1 hold the zero-based HF ids unchanged, so every tap was one
+// layer early (#279, #300). Only that exact list at Muse's width is corrected; Meta's own file already has {2,14,26,38,50}.
+std::vector<double> dflash2_target_layers_from_gguf(const std::vector<double> & stored, int hidden) {
+    static const std::vector<double> muse_hf_ids = {1, 13, 25, 37, 49};
+    return hidden == 6656 && stored == muse_hf_ids ? dflash2_target_layers_from_hf(stored) : stored;
+}
+
 namespace {
 
 double req_num(const Json & o, const char * k) {
