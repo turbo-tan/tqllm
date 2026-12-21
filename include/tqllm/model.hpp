@@ -85,6 +85,7 @@ public:
     void select_slot(int slot);
     // Image embeddings for the next spec_begin on the active slot: prompt tokens [at, at + nx * ny) are placeholders;
     // emb: device FP32 [nx * ny][hidden_size()], complete when called (vision models, mmproj encoders).
+    // Engines copy emb synchronously before returning, so callers may release emb immediately afterward.
     struct PromptImage {
         uint32_t at;
         int nx, ny;
