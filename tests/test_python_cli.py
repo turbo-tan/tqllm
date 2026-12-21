@@ -264,10 +264,11 @@ class Cli(unittest.TestCase):
         self.assertFalse(cli.pid_file(8086).exists())
 
     def test_stop_keeps_the_record_of_a_server_that_stays(self):
-        self.spawn("import signal,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint('up', flush=True)\ntime.sleep(60)")
+        p = self.spawn("import signal,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint('up', flush=True)\ntime.sleep(60)")
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.stop_server(wait=0.5), 1)
         self.assertIn("still stopping", out.getvalue())
+        self.assertIn(f"kill -9 -- -{p.pid}", out.getvalue())
         self.assertTrue(cli.pid_file(8086).exists())
 
     def test_stop_names_a_server_it_did_not_start(self):

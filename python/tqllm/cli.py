@@ -559,7 +559,7 @@ def stop_server(port=PORT, recorded=recorded_server, is_up=healthy, wait=30.0, p
     t0 = time.monotonic()
     while recorded(port) == pid:
         if time.monotonic() - t0 > wait:
-            print(f"tqllm: the server (pid {pid}) is still stopping after {wait:.0f} s; run tqllm stop again to end it at once")
+            print(f"tqllm: the server (pid {pid}) is still stopping after {wait:.0f} s; to end it at once: kill -9 -- -{pid}")
             return 1
         time.sleep(poll)
     pid_file(port).unlink(missing_ok=True)
