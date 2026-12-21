@@ -532,6 +532,62 @@ int main(int argc, char ** argv) try {
         cudaFree(dy_narrow); cudaFree(dy_wide);
     }
 
+    {   // Uniform-slot Mat from load_into() (m.aux == nullptr, m.layout == slot_bytes): dequant_h and
+        // dequant_rows_h must match descriptor-backed load() bit-for-bit (used by DS41 heavy-expert cuBLAS).
+        const int rows = 384, cols = 512;
+        const uint32_t words = 48;  // KH = 6
+        const X3Record rec = x3_record_make(rows, cols, words, X3_CODEC_MUL1);
+        std::vector<char> raw_u;
+        raw_u.insert(raw_u.end(), reinterpret_cast<const char *>(&rec),
+                     reinterpret_cast<const char *>(&rec) + sizeof rec);
+        for (size_t i = 0; i < size_t(rows / 16) * (cols / 16) * words; ++i) {
+            const uint16_t w = uint16_t(lcg() >> 16);
+            raw_u.insert(raw_u.end(), reinterpret_cast<const char *>(&w), reinterpret_cast<const char *>(&w) + 2);
+        }
+        for (int i = 0; i < cols + rows; ++i) {
+            const __half h = __float2half(0.5f + std::fabs(rnd()));
+            raw_u.insert(raw_u.end(), reinterpret_cast<const char *>(&h), reinterpret_cast<const char *>(&h) + 2);
+        }
+        const Mat m_desc = wf->load(raw_u, rows, cols, upload, s);
+        size_t slot_b = 0;
+        check(wf->expert_slot_layout(GGML_X3, rows, cols, raw_u.size(), slot_b) &&
+                  slot_b == raw_u.size() - sizeof(X3Record),
+              "uniform-slot layout size");
+        std::vector<char> host_slot(slot_b);
+        Mat m_slot{};
+        check(wf->load_into(raw_u.data(), raw_u.size(), rows, cols, host_slot.data(), slot_b, nullptr, 0, m_slot),
+              "uniform-slot load_into");
+        void * d_slot = nullptr;
+        ck(cudaMalloc(&d_slot, slot_b));
+        ck(cudaMemcpyAsync(d_slot, host_slot.data(), slot_b, cudaMemcpyHostToDevice, s));
+        m_slot.p = d_slot;
+        check(m_slot.aux == nullptr && m_slot.layout == uint32_t(slot_b), "uniform-slot Mat fields");
+
+        const size_t el = size_t(rows) * size_t(cols);
+        __half * dq_ref = nullptr, * dq_slot = nullptr, * dq_rng_ref = nullptr, * dq_rng_slot = nullptr;
+        ck(cudaMalloc(&dq_ref, el * 2));
+        ck(cudaMalloc(&dq_slot, el * 2));
+        const size_t rng_el = size_t(128) * size_t(cols);
+        ck(cudaMalloc(&dq_rng_ref, rng_el * 2));
+        ck(cudaMalloc(&dq_rng_slot, rng_el * 2));
+        wf->dequant_h(m_desc, dq_ref, s);
+        wf->dequant_h(m_slot, dq_slot, s);
+        check(wf->dequant_rows_h(m_desc, dq_rng_ref, 128, 128, s), "desc dequant_rows_h");
+        check(wf->dequant_rows_h(m_slot, dq_rng_slot, 128, 128, s), "uniform-slot dequant_rows_h");
+        ck(cudaStreamSynchronize(s));
+        std::vector<uint16_t> h_ref(el), h_slot(el), hr_ref(rng_el), hr_slot(rng_el);
+        ck(cudaMemcpy(h_ref.data(), dq_ref, el * 2, cudaMemcpyDeviceToHost));
+        ck(cudaMemcpy(h_slot.data(), dq_slot, el * 2, cudaMemcpyDeviceToHost));
+        ck(cudaMemcpy(hr_ref.data(), dq_rng_ref, rng_el * 2, cudaMemcpyDeviceToHost));
+        ck(cudaMemcpy(hr_slot.data(), dq_rng_slot, rng_el * 2, cudaMemcpyDeviceToHost));
+        check(std::memcmp(h_ref.data(), h_slot.data(), el * 2) == 0,
+              "uniform-slot dequant_h bitwise == descriptor dequant_h");
+        check(std::memcmp(hr_ref.data(), hr_slot.data(), rng_el * 2) == 0,
+              "uniform-slot dequant_rows_h bitwise == descriptor dequant_rows_h");
+        std::printf("x3_moe uniform-slot dequant_h + dequant_rows_h: bitwise OK\n");
+        cudaFree(dq_ref); cudaFree(dq_slot); cudaFree(dq_rng_ref); cudaFree(dq_rng_slot); cudaFree(d_slot);
+    }
+
     std::printf(ok ? "x3_moe: OK\n" : "x3_moe: FAILED\n");
     return ok ? 0 : 1;
 } catch (const std::exception & e) { std::fprintf(stderr, "x3_moe: %s\n", e.what()); return 1; }
