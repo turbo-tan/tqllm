@@ -955,7 +955,7 @@ struct TestTpChannel final : ByteChannel {
 void test_inproc_split_parity(const std::string & iq_path) {
     const GgufFile g = gguf_open(iq_path);
     const Ds41Config cfg = ds41_parse_config(g);
-    const uint32_t ctx = 256, V = uint32_t(cfg.vocab);
+    const uint32_t ctx = 1600, V = uint32_t(cfg.vocab);  // longer than the SWA ring, so a long reply wraps it
     const uint32_t mid = uint32_t(cfg.n_layer / 2);
 
     std::vector<uint32_t> p_txt(48);
@@ -1040,6 +1040,15 @@ void test_inproc_split_parity(const std::string & iq_path) {
         check(r0->prefix_reuse(0, p_t2) >= uint32_t(p_txt.size()), "2-rank in-process split prefix_reuse hits");
         const auto got_t2 = r0->generate_spec(p_t2, 6, -1, nullptr);
         check(got_t2 == ref_t2, "2-rank in-process split Turn-2 prefix reuse matches single-GPU token-for-token");
+
+        // #294: both ranks restore their save point after a long reply whose tokens the next turn drops.
+        r0->generate_spec(p_t2, 1200, -1, nullptr);
+        std::vector<uint32_t> p_t3 = p_t2;
+        for (int j = 0; j < 10; ++j) p_t3.push_back(uint32_t((j * 13 + 1) % V));
+        check(r0->prefix_reuse(0, p_t3) == uint32_t(p_t2.size()) / 2 * 2, "2-rank split keeps the prompt after a long reply");
+        ref->spec_abort(0);
+        check(r0->generate_spec(p_t3, 6, -1, nullptr) == ref->generate_spec(p_t3, 6, -1, nullptr),
+              "2-rank split after a dropped long reply matches a cold single GPU");
 
         r0->stop_followers();
         check(r1_joined.load(std::memory_order_acquire), "stop_followers joined in-process follower thread");
@@ -1220,6 +1229,57 @@ void test_gb10_short_prefill_2gram_suffix_and_large_slack(const std::string &iq_
     }
 }
 
+// #294: a reply longer than the SWA ring slack, whose tokens the next turn drops (stripped <think>), must not reset the
+// prefix cache: the next turn resumes at the end of the last prompt, or at the nearest earlier prompt end.
+void test_cuda_long_reply_rewind(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    for (int window : {0, 128}) {  // chunked and layer-major prefill
+        const std::string mode = window ? "layer-major " : "chunked ";
+        auto engine = make_ds41_engine(g, cfg, 4096, range, {}, 0, true);
+        auto cold = make_ds41_engine(g, cfg, 4096, range, {}, 0, true);
+        auto kept = make_ds41_engine(g, cfg, 4096, range, {}, 0, true);  // same turns, short replies: its ring never wraps
+        for (auto *e : {engine.get(), cold.get(), kept.get()}) {
+            e->set_ignore_eos(true);
+            ds41_set_prefill_window(*e, window);
+        }
+        std::vector<uint32_t> ids(200);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = uint32_t((i * 11 + i / 7 + 1) % cfg.vocab);
+        auto long_reply = [&] { while (engine->spec_advance()) {} };
+        auto turn = [&](uint32_t want, uint32_t limit, const std::string &label) {
+            const uint32_t reuse = engine->prefix_reuse(0, ids);
+            check(reuse == want, mode + label + " reuses " + std::to_string(reuse) + ", want " + std::to_string(want));
+            engine->spec_begin(ids, limit, -1);
+            cold->spec_abort(0);
+            cold->spec_begin(ids, 4, -1);
+            // The control resumes at the same position over rows that never left the ring: restored rows must be exact.
+            kept->spec_abort(0);
+            if (want) kept->spec_begin({ids.begin(), ids.begin() + want}, 2, -1);
+            kept->spec_begin(ids, 4, -1);
+            std::vector<float> got_logits, kept_logits;
+            check(engine->first_logits(got_logits) && kept->first_logits(kept_logits) && got_logits == kept_logits,
+                  mode + label + " logits equal a ring that never wrapped");
+            while (cold->spec_advance()) {}
+            const auto want_tok = cold->spec_tokens(0);
+            long_reply();
+            const auto got = engine->spec_tokens(0);
+            check(got.size() == limit && std::equal(want_tok.begin(), want_tok.end(), got.begin()), mode + label + " tokens vs cold");
+        };
+        auto say = [&](size_t n, uint32_t seed) { for (size_t i = 0; i < n; ++i) ids.push_back(uint32_t((i * 7 + seed) % cfg.vocab)); };
+        turn(0, 1200, "first turn");
+        say(700, 2);
+        turn(200, 1200, "turn after a dropped long reply");
+        ids.resize(600);
+        ids.back() = (ids.back() + 1) % uint32_t(cfg.vocab);
+        say(80, 5);
+        turn(200, 1200, "edit in the middle falls back to the earlier prompt end");
+        say(30, 9);
+        turn(680, 4, "third dropped long reply");
+    }
+    std::fprintf(stderr, "ds41 test: rewind past a long reply OK\n");
+}
+
 int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     g_failures = 0;
     test_exl3_target_end_to_end(std::filesystem::path(iq_path).parent_path().string());
@@ -1229,5 +1289,6 @@ int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     test_mixed_gguf_routed_parity(iq_path);
     test_inproc_split_parity(iq_path);
     test_gb10_short_prefill_2gram_suffix_and_large_slack(iq_path);
+    test_cuda_long_reply_rewind(iq_path);
     return g_failures;
 }

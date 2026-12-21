@@ -1,5 +1,6 @@
 // Pure CPU tests for DeepSeek-V4.1 VRAM budget, bank borrowing, and hot-preserving prefill lot planning.
 #include "ds41_plan.hpp"
+#include "ds41_swa_points.hpp"
 #include "expert_heat_policy.hpp"
 #include "layer_split.hpp"
 #include "spec_depth_policy.hpp"
@@ -22,6 +23,37 @@ void check(bool ok, const char *what) {
         std::fprintf(stderr, "FAIL: %s\n", what);
         ++failures;
     }
+}
+
+// #294: rows of recent prompt ends survive a reply longer than the SWA ring.
+void test_swa_points() {
+    using tqllm::Ds41SwaPoints;
+    const uint32_t win = 128;
+    Ds41SwaPoints s;
+    check(!s.find(500, win), "no save point, nothing to restore");
+    s.add(838, 1000);
+    check(s.find(1000, win) && s.find(970, win), "a point covers its end and a little before it");
+    check(!s.find(964, win) && !s.find(1001, win), "a point does not cover a window it lacks rows for");
+    s.truncate(980);
+    check(s.find(980, win) && !s.find(981, win), "a rewind clips the rows of dropped tokens");
+    s.truncate(838);
+    check(s.points().empty(), "a rewind before a point drops it");
+    s.add(0, 60);
+    check(s.find(60, win) && s.find(20, win), "a prompt shorter than the window is covered from the start");
+    s.clear();
+    for (uint32_t end = 1000; end <= 40000; end += 1000) {
+        s.add(end - 162, end);
+        std::set<int> slots;
+        uint32_t last = 0;
+        bool ascending = true;
+        for (const auto & p : s.points()) { slots.insert(p.slot); ascending &= p.end > last; last = p.end; }
+        check(int(s.points().size()) <= Ds41SwaPoints::kMax && slots.size() == s.points().size() && ascending &&
+                  *slots.rbegin() < Ds41SwaPoints::kMax && last == end, "points stay ordered with one buffer each");
+    }
+    check(s.points().front().end == 1000 && s.find(40000, win), "a full set keeps the first and the newest turn");
+    uint32_t gap = 0;
+    for (size_t i = 1; i < s.points().size(); ++i) gap = std::max(gap, s.points()[i].end - s.points()[i - 1].end);
+    check(gap <= 16000, "a full set stays spread over the conversation");
 }
 
 void test_budget_and_window() {
@@ -1779,6 +1811,7 @@ void test_gb10_unified_memory_and_prefix_rules() {
 
 int main() {
     test_budget_and_window();
+    test_swa_points();
     test_candidate_stride();
     test_unbuilt_borrow_selection();
     test_hot_preserving_prefill_lots();

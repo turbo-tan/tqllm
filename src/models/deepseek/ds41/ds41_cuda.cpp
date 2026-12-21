@@ -181,6 +181,7 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
 }
 
 void Ds41Cuda::record_cached(const uint32_t *ids, uint32_t pos, int n) {
+    swa_points.truncate(pos);
     if (pos == 0) {
         swa_retained_from = 0;
         cached_tokens.assign(ids, ids + n);
@@ -204,35 +205,81 @@ uint32_t Ds41Cuda::compute_resume(const std::vector<uint32_t> &ids,
     size_t match = 0;
     while (match < limit && cached_tokens[match] == ids[match]) ++match;
     match = image_prefix_limit(cached_images, cur_imgs, uint32_t(match));
+    const uint32_t align = compress_align();
+    // Round down to `align`, and never land mid-image (an image span may have odd token count).
+    auto settle = [&](uint32_t pos) {
+        uint32_t resume = pos / align * align;
+        for (bool adjusted = true; adjusted && resume > 0;) {
+            adjusted = false;
+            for (const auto *imgs : {&cur_imgs, &cached_images}) {
+                for (const auto &im : *imgs) {
+                    if (im.at < resume && resume < im.at + im.count) {
+                        resume = im.at / align * align;
+                        adjusted = true;
+                        break;
+                    }
+                }
+                if (adjusted) break;
+            }
+        }
+        return resume;
+    };
+    const uint32_t resume = settle(uint32_t(match));
+    if (!resume) return 0;
+    // Rewinding the logical position does not restore overwritten SWA rows: those come from a save point, the one at
+    // this position or the nearest earlier one.
+    const uint32_t win = uint32_t(cfg.sliding_window);
+    if (Ds41SwaPoints::oldest_needed(resume, win) >= swa_retained_from) return resume;
+    const auto &points = swa_points.points();
+    for (auto p = points.rbegin(); p != points.rend(); ++p) {
+        const uint32_t at = settle(std::min(resume, p->end));
+        if (at && swa_points.find(at, win)) return at;
+    }
+    return 0;
+}
+
+uint32_t Ds41Cuda::compress_align() const {
     uint32_t align = 1;
     for (int r : cfg.compress_ratios)
         if (r > 1) align = std::lcm(align, uint32_t(r));
-    uint32_t resume = uint32_t(match / align) * align;
-    // Never land mid-image after rounding down to `align` (an image span may have odd token count).
-    for (bool adjusted = true; adjusted && resume > 0;) {
-        adjusted = false;
-        for (const auto &im : cur_imgs) {
-            if (im.at < resume && resume < im.at + im.count) {
-                resume = (im.at / align) * align;
-                adjusted = true;
-                break;
-            }
-        }
-        if (adjusted) continue;
-        for (const auto &im : cached_images) {
-            if (im.at < resume && resume < im.at + im.count) {
-                resume = (im.at / align) * align;
-                adjusted = true;
-                break;
-            }
+    return align;
+}
+
+// Rows [from, end) of every local layer between the device ring and a host point (at most one ring wrap). The host
+// layers sit at a fixed pitch, so a point clipped by a rewind still finds each layer.
+void Ds41Cuda::copy_swa_rows(char *point, uint32_t from, uint32_t end, bool to_host) {
+    const size_t pitch = size_t(Ds41SwaPoints::rows(cfg.sliding_window, compress_align())) * swa_row_bytes;
+    for (int l = 0; l < hi - lo; ++l) {
+        char *host = point + size_t(l) * pitch;
+        for (uint32_t at = from; at < end;) {
+            const uint32_t slot = at % uint32_t(ring_rows);
+            const uint32_t n = std::min(end - at, uint32_t(ring_rows) - slot);
+            void *dev = static_cast<char *>(swa.row_raw(l, true, 0)) + size_t(slot) * swa_row_bytes;
+            const size_t bytes = size_t(n) * swa_row_bytes;
+            ds41_check(to_host ? cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost, s())
+                               : cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, s()), "copying SWA save point");
+            host += bytes;
+            at += n;
         }
     }
-    if (!resume) return 0;
-    // Rewinding the logical position does not restore overwritten SWA rows.
+    ds41_check(cudaStreamSynchronize(s()), "waiting for the SWA save point");
+}
+
+void Ds41Cuda::save_swa_point(uint32_t end) {
+    if (swa_point_rows.empty()) return;
+    const uint32_t rows = uint32_t(Ds41SwaPoints::rows(cfg.sliding_window, compress_align()));
+    const uint32_t from = std::max(swa_retained_from, end > rows ? end - rows : 0u);
+    if (from >= end) return;
+    copy_swa_rows(swa_point_rows[size_t(swa_points.add(from, end))].data(), from, end, /*to_host=*/true);
+}
+
+void Ds41Cuda::restore_swa_point(uint32_t resume) {
     const uint32_t win = uint32_t(cfg.sliding_window);
-    const uint32_t oldest_need = resume >= win ? resume - win + 1 : 0;
-    if (oldest_need < swa_retained_from) return 0;
-    return resume;
+    if (Ds41SwaPoints::oldest_needed(resume, win) >= swa_retained_from) return;
+    const auto *p = swa_points.find(resume, win);
+    if (!p) throw std::logic_error("deepseek41: no save point for the reused prefix");
+    copy_swa_rows(swa_point_rows[size_t(p->slot)].data(), p->from, p->end, /*to_host=*/false);
+    swa_retained_from = p->from;
 }
 
 void Ds41Cuda::set_prompt_images(const std::vector<PromptImage> &ims) {
@@ -452,6 +499,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         if (!ngram_draft && spec_suffix_limit > 0) copy_idx.append(ids.data(), ids.size());
         const uint32_t resume = compute_resume(ids, active_keys);
         if (resume) {
+            restore_swa_point(resume);
             // Rewind logical cursor and Engram n-gram history to exact state right before `resume`.
             position = resume;
             cached_tokens.resize(resume);
@@ -572,6 +620,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     prefill_us = elapsed_us(done.start, prefill_done);
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
     tier_log.end_prefill(tp ? tp->rank() : 0, cache_stats(), bank ? bank->host_tier() : nullptr);
+    save_swa_point(full_total);  // after the first token went out, before decode overwrites the ring
     if (hook_error && defer_hook_error) deferred_hook_error = hook_error;
     else if (hook_error) std::rethrow_exception(hook_error);
     return false;
