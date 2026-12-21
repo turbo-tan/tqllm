@@ -639,7 +639,8 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 auto rendered = (*renderer)(msgs, req.tools ? tools : nullptr, kw);
                 req.prompt_text = std::move(rendered.text);
                 req.literal_ranges = std::move(rendered.literal_ranges);
-                if (!req.thinking && !(req.tools && serve_options().think_off_without_tools)) {
+                const bool mistral_keep_thinking = serve_options().mistral_tools && serve_options().mistral_effort && effort != "low";
+                if (!req.thinking && !mistral_keep_thinking && !(req.tools && serve_options().think_off_without_tools)) {
                     if (serve_options().muse_channels) {
                         static constexpr std::string_view kMsgTok = "<|message|>";
                         if (!serve_options().think_off.empty() &&
@@ -653,7 +654,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     }
                 }
                 if (serve_options().mistral_tools && close_open_thinking(req.prompt_text).empty())
-                    req.mistral_may_think = req.thinking || (serve_options().mistral_effort && effort != "low"), req.thinking = false;
+                    req.mistral_may_think = req.thinking || mistral_keep_thinking, req.thinking = false;
                 req.ok = true;
                 return req;
             }
