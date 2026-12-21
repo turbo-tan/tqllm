@@ -822,7 +822,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     const bool turn_fast = f_.cp->run.turn_fast;  // --turn-chunks fast (decode_rules.hpp turn_fast_piece_end)
     auto chunk_end = [&](int b, int ch) {
         if (turn && turn_fast) return turn_fast_piece_end(P0, b, P, ch, snap);
-        if (turn) return turn_piece_end(starts, b, P, grid > 0 ? std::min(grid, ch) : ch);
+        if (turn) return turn_piece_end(starts, b, P, turn_piece_chunk(starts, P0, P, grid, ch));
         const int e = std::min(P, b + ch); return snap > b && snap < e ? snap : e; };
     int outer = 0, outer_group = 0;  // leading chunks run layer-outer (step_outer) in groups: experts read from the GGUF on demand
     std::vector<std::pair<int, int>> spans;
@@ -1411,10 +1411,17 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (bounded_need && borrowed.empty())
             std::fprintf(stderr, "tqllm: prefill of %d tokens, every expert resident: needs %.0f MB, %.0f MB free, no bank lent\n",
                          T, bounded_need / 1048576.0, free_now() / 1048576.0);
-        else if (!borrowed.empty() || tqllm::debug_on("mem"))
+        else if (!borrowed.empty() || tqllm::debug_on("mem")) {
+            int nchunks = plan.chunks;
+            if (turn && !turn_fast) {
+                nchunks = 0;
+                const int pc = turn_piece_chunk(starts, P0, P, grid, chunk);
+                for (int b = P0; b < P; b = turn_chunk_end(starts, b, P, pc)) ++nchunks;
+            }
             std::fprintf(stderr, "tqllm: prefill of %d tokens in %d chunks of %d%s: needs %.0f MB (chunk %.0f, catch-up %.0f), released %zu expert banks (%.0f MB), %.0f MB free, %.1f GB of experts to stream\n",
-                         T, plan.chunks, chunk, heads_parked ? " (heads parked)" : "", plan.need / 1048576.0, plan.trunk_peak / 1048576.0, plan.catchup_peak / 1048576.0, borrowed.size(),
+                         T, nchunks, chunk, heads_parked ? " (heads parked)" : "", plan.need / 1048576.0, plan.trunk_peak / 1048576.0, plan.catchup_peak / 1048576.0, borrowed.size(),
                          ledger.borrowed_bytes() / 1048576.0, free_now() / 1048576.0, plan.host_copies / 1e9);
+        }
     };
     bool host_res = false, kv_inline = false;
     int step_rows = 0;

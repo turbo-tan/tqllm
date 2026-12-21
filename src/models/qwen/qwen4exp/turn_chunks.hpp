@@ -93,6 +93,17 @@ inline int turn_piece_end(const std::vector<int> & starts, int t, int prompt, in
     const int seg = next == starts.begin() ? 0 : *(next - 1), cs = seg + (t - seg) / chunk * chunk;  // the chunk's start
     return e - cs < kTurnShort ? std::min(e, cs + ((t - cs) / kTurnStep + 1) * kTurnStep) : e;
 }
+// the effective grid size for turn_piece_end: when `grid` is known and every grid chunk from `from` to `prompt` already
+// fits in `ch`, keep `grid` so a smaller planned `ch` does not shift the grid and split a single chunk into two (#271).
+inline int turn_piece_chunk(const std::vector<int> & starts, int from, int prompt, int grid, int ch) {
+    if (grid <= 0) return ch;
+    if (ch >= grid) return grid;
+    for (int b = from, e; b < prompt; b = e) {
+        e = turn_chunk_end(starts, b, prompt, grid);
+        if (e - b > ch) return ch;
+    }
+    return grid;
+}
 // --turn-chunks fast: the piece of a turn prompt that begins at t is the plain chunk grid from where the read starts, cut at
 // the kept message start (the next turn resumes there). A read of under kTurnShort tokens in all (a follow-up message) runs as
 // kTurnStep-row decode steps, as in exact mode; a shorter piece of a longer read (the part before the kept start) in one.
