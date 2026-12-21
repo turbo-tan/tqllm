@@ -1,5 +1,6 @@
 // auto_drafter.hpp: when tqserve attaches the default DFlash2 drafter, and where it looks for it
 #include "auto_drafter.hpp"
+#include <fstream>
 #include <cstdio>
 
 static int fails = 0;
@@ -20,6 +21,31 @@ int main() {
     check(c.size() == 3 && c[0] == "/m/q/drafters/Qwen4-35B-A3B-DFlash2-Q8_0.gguf" &&
           c[1] == "/m/q/Qwen4-35B-A3B-DFlash2-Q8_0.gguf" && c[2] == "/c/drafters/Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
           "looks next to the model, then in the cache");
+#ifndef _WIN32  // a machine without curl still gets the drafter (a rented GPU box served without it, 2026-12-21)
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / ("tqllm_auto_drafter_" + std::to_string(getpid()));
+        fs::create_directories(dir / "py"); fs::create_directories(dir / "none");
+        std::ofstream(dir / "src file.bin") << "drafter bytes";
+        const std::string path = std::getenv("PATH") ? std::getenv("PATH") : "", url = "file://" + (dir / "src%20file.bin").string();
+        const auto got = [&](const char * name) {
+            std::string s; std::getline(std::ifstream(dir / name) >> std::ws, s); return s;
+        };
+        const bool have_py = std::system(("ln -s \"$(command -v python3)\" '" + (dir / "py" / "python3").string() + "' 2>/dev/null").c_str()) == 0
+                             && fs::exists(dir / "py" / "python3");
+        if (have_py) {
+            setenv("PATH", (dir / "py").c_str(), 1);
+            check(tqllm::auto_drafter_detail::fetch(url, (dir / "it's.bin").string()) == 0 && got("it's.bin") == "drafter bytes",
+                  "no curl or wget: python3 downloads it");
+            check(tqllm::auto_drafter_detail::fetch("file:///no/such/file", (dir / "bad").string()) != 0, "a failed download is reported");
+        }
+        setenv("PATH", (dir / "none").c_str(), 1);
+        const int rc = tqllm::auto_drafter_detail::fetch(url, (dir / "b").string());
+        check(WIFEXITED(rc) && WEXITSTATUS(rc) == 127, "no download tool at all: status 127");
+        setenv("PATH", path.c_str(), 1);
+        fs::remove_all(dir);
+    }
+#endif
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

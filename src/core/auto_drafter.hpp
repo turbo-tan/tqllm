@@ -13,6 +13,7 @@
 #include <vector>
 #ifndef _WIN32
 #include <pwd.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -56,12 +57,21 @@ inline std::filesystem::path auto_drafter_cache() {  // ~/.cache/tqllm of the us
     return std::filesystem::temp_directory_path() / "tqllm";
 }
 
-#ifndef _WIN32  // the download uses POSIX shell quoting, curl and sha256sum
+#ifndef _WIN32  // the download uses POSIX shell quoting, a download tool and sha256sum
 namespace auto_drafter_detail {
 inline std::string quote(const std::string & s) {  // single-quoted shell word
     std::string o = "'";
     for (char c : s) o += c == '\'' ? std::string("'\\''") : std::string(1, c);
     return o + "'";
+}
+// fetch url into out; returns the shell's exit status, 127 when no download tool is on PATH
+inline int fetch(const std::string & url, const std::string & out) {
+    const std::string u = quote(url), o = quote(out);
+    return std::system(("if command -v curl >/dev/null; then curl -fL --retry 3 --connect-timeout 15 -sS -o " + o + " " + u +
+                        "; elif command -v wget >/dev/null; then wget -q --tries=3 --connect-timeout=15 -O " + o + " " + u +
+                        "; elif command -v python3 >/dev/null; then python3 -I -c 'import shutil, sys, urllib.request as r; "
+                        "shutil.copyfileobj(r.urlopen(sys.argv[1], timeout=60), open(sys.argv[2], \"wb\"))' " + u + " " + o +
+                        "; else exit 127; fi").c_str());
 }
 inline bool sha256_ok(const std::filesystem::path & p, const char * want) {
     FILE * pipe = popen(("sha256sum " + quote(p.string()) + " 2>/dev/null").c_str(), "r");
@@ -94,13 +104,16 @@ inline std::string auto_drafter_path(const std::string & model, const AutoDrafte
     const std::string url = std::string("https://huggingface.co/") + f.repo + "/resolve/main/" + f.path;
     std::fprintf(stderr, "tqserve: downloading the DFlash2 drafter (%.0f MB, first run only)\n  %s\n  -> %s\n",
                  f.bytes / 1048576.0, url.c_str(), dst.string().c_str());
-    const std::string cmd = "curl -fL --retry 3 --connect-timeout 15 -sS -o " + auto_drafter_detail::quote(part.string()) + " " +
-                            auto_drafter_detail::quote(url);
-    if (std::system(cmd.c_str()) != 0 || !fs::is_regular_file(part, ec) || fs::file_size(part, ec) != f.bytes ||
-        !auto_drafter_detail::sha256_ok(part, f.sha256)) {
+    const int rc = auto_drafter_detail::fetch(url, part.string());
+    const char * why = WIFEXITED(rc) && WEXITSTATUS(rc) == 127 ? "it needs curl, wget or python3, and none of them is installed"
+                     : rc != 0                                  ? "the download failed; is this machine online?"
+                     : fs::file_size(part, ec) != f.bytes || ec ? "the download is incomplete"
+                     : !auto_drafter_detail::sha256_ok(part, f.sha256) ? "the sha256 check failed (a bad copy, or no sha256sum)"
+                                                                       : nullptr;
+    if (why) {
         fs::remove(part, ec);
-        std::fprintf(stderr, "tqserve: the DFlash2 drafter could not be downloaded (offline, no curl / sha256sum, or a bad "
-                             "copy): serving without it (--mtp uses the model's own MTP head). Put %s next to the model to use it.\n", f.path);
+        std::fprintf(stderr, "tqserve: WARN no DFlash2 drafter: %s. Serving with the slower built-in drafting. To fix it, put %s "
+                             "next to the model.\n", why, f.path);
         return {};
     }
     fs::rename(part, dst, ec);
