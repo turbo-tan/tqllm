@@ -748,15 +748,21 @@ int main(int argc, char ** argv) {
             if (is_tqsense_file) gf_opt = std::make_unique<tqllm::GgufFile>(tqllm::gguf_open(model_path));
             const std::string arch = hdr.has("general.architecture") ? hdr.str("general.architecture") : std::string{};
             model_arch = arch;
-            if (tqllm::auto_drafter_wanted(arch, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np,
+            const std::string hkey = arch + ".embedding_length";
+            const uint32_t hidden = hdr.has(hkey) ? uint32_t(hdr.num(hkey)) : 0;
+            if (tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np,
                                            tqllm::fitq::is_fitq_source(model_path))) {
-                const auto & f = *tqllm::auto_drafter_for(arch);
+                const auto & f = *tqllm::auto_drafter_for(arch, hidden);
                 if (auto d = tqllm::auto_drafter_path(model_path, f); !d.empty()) {
                     engine.draft_model = d;
                     engine.draft_keep_mtp = drafter_keep_mtp;
                     std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " for greedy requests, the MTP head for sampled ones" : "")
                               << " (--drafter auto|dflash2|mtp to change)\n";
                 }
+            } else if (engine.draft_model.empty() && !no_auto_draft && tqllm::auto_drafter_arch_known(arch) &&
+                       !tqllm::auto_drafter_for(arch, hidden)) {
+                std::cerr << "tqserve: no default DFlash2 drafter for this model size (" << arch << ", hidden " << hidden
+                          << "): serving with the model's own drafting\n";
             }
         } else {
             model_arch = tqllm::hf_folder_arch(model_path);
