@@ -1,0 +1,117 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Muse-Glimmer elementwise, basis-rotation, RoPE, ring-KV store, and softcap kernels.
+// MODE 1: Tq4Rot128 Walsh-Hadamard basis rotation on [rows][cols]
+// MODE 2: SwiGLU (silu(gate) * up) + optional Tq4Rot128 rotation on [rows][cols]
+// MODE 3: in-place residual add x[i] += a[i]
+// MODE 4: RoPE (NeoX rotate_half or interleaved) from host inv_freq table
+// MODE 5: FP16 KV cache write into linear or SWA ring slot
+// MODE 6: final logit scaling + tanh softcapping
+#include "common.glsl"
+
+#if MODE == 1 || MODE == 2
+layout(local_size_x = 128) in;
+const uint TQ4_S1[4] = uint[4](0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u);
+shared float sm_rot[128];
+
+float tq4_rot128(float v, uint d) {
+    if (((TQ4_S1[d >> 5] >> (d & 31u)) & 1u) != 0u) v = -v;
+    for (uint s = 1u; s < 128u; s <<= 1u) {
+        sm_rot[d] = v;
+        barrier();
+        const float o = sm_rot[d ^ s];
+        barrier();
+        v = ((d & s) != 0u) ? (o - v) : (v + o);
+    }
+    return v * 0.08838834764831845;
+}
+#endif
+
+#if MODE == 1
+layout(std430, binding = 0) readonly buffer In { float xi[]; };
+layout(std430, binding = 1) writeonly buffer Out { float xo[]; };
+layout(push_constant) uniform Push { uint cols, rows, pad0, pad1; } p;
+void main() {
+    const uint d = gl_LocalInvocationID.x;
+    const uint idx = gl_WorkGroupID.y * p.cols + gl_WorkGroupID.x * 128u + d;
+    xo[idx] = tq4_rot128(xi[idx], d);
+}
+#elif MODE == 2
+layout(std430, binding = 0) readonly buffer Gate { float g[]; };
+layout(std430, binding = 1) readonly buffer Up { float u[]; };
+layout(std430, binding = 2) writeonly buffer Out { float xo[]; };
+layout(push_constant) uniform Push { uint cols, rows, rot, pad0; } p;
+void main() {
+    const uint d = gl_LocalInvocationID.x;
+    const uint idx = gl_WorkGroupID.y * p.cols + gl_WorkGroupID.x * 128u + d;
+    const float gv = g[idx];
+    float v = (gv * sigmoid(gv)) * u[idx];
+    if (p.rot != 0u) v = tq4_rot128(v, d);
+    xo[idx] = v;
+}
+#elif MODE == 3
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer Add { float a[]; };
+layout(push_constant) uniform Push { uint n, pad0; } p;
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i < p.n) x[i] += a[i];
+}
+#elif MODE == 4
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer InvFreq { float inv_freq[]; };
+layout(std430, binding = 2) readonly buffer Step { uint token; uint pos; } s;
+layout(push_constant) uniform Push { uint heads, hd, rot, interleaved, tokens; } p;
+void main() {
+    const uint half_rot = p.rot / 2u, id = gl_GlobalInvocationID.x, tok = gl_WorkGroupID.y;
+    if (id >= p.heads * half_rot || tok >= p.tokens) return;
+    const uint h = id / half_rot, i = id % half_rot, pos = s.pos + tok;
+    const float ang = float(pos) * inv_freq[i];
+    const float c = cos(ang), sn = sin(ang);
+    const uint base = (tok * p.heads + h) * p.hd;
+    if (p.interleaved != 0u) {
+        const float a = x[base + 2u * i], b = x[base + 2u * i + 1u];
+        x[base + 2u * i] = a * c - b * sn;
+        x[base + 2u * i + 1u] = a * sn + b * c;
+    } else {
+        const float a = x[base + i], b = x[base + i + half_rot];
+        x[base + i] = a * c - b * sn;
+        x[base + i + half_rot] = a * sn + b * c;
+    }
+}
+#elif MODE == 5
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer K { float k[]; };
+layout(std430, binding = 1) readonly buffer V { float v[]; };
+layout(std430, binding = 2) writeonly buffer KC { float16_t kc[]; };
+layout(std430, binding = 3) writeonly buffer VC { float16_t vc[]; };
+layout(std430, binding = 4) readonly buffer Step { uint token; uint pos; } s;
+layout(push_constant) uniform Push { uint width, ring_cap, tokens; } p;
+void main() {
+    const uint i = gl_GlobalInvocationID.x, tok = gl_WorkGroupID.y;
+    if (i >= p.width || tok >= p.tokens) return;
+    const uint pos = s.pos + tok;
+    const uint slot = p.ring_cap != 0u ? (pos % p.ring_cap) : pos;
+    kc[slot * p.width + i] = float16_t(k[tok * p.width + i]);
+    vc[slot * p.width + i] = float16_t(v[tok * p.width + i]);
+}
+#elif MODE == 6
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer L { float logits[]; };
+layout(push_constant) uniform Push { uint n; float logit_scale, softcap; } p;
+float safe_tanh(float z) {
+    const float a = min(abs(z), 20.0);
+    const float e = exp(-2.0 * a);
+    const float t = (1.0 - e) / (1.0 + e);
+    return z < 0.0 ? -t : t;
+}
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    float v = logits[i] * p.logit_scale;
+    if (p.softcap > 0.0) v = p.softcap * safe_tanh(v / p.softcap);
+    logits[i] = v;
+}
+#endif

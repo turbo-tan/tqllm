@@ -26,8 +26,16 @@ void int8_colmax_h(const __half * a, int rows, int cols, int ld, float * out, cu
 void int8_smooth_scales(const float * ax, const float * aw, float * scale, int cols, float alpha, cudaStream_t s);
 void int8_i32_to_bf16_scaled(const int32_t * c, __nv_bfloat16 * out, int ntok, int ldo, const float * sw, const float * sx, cudaStream_t s);
 void int8_i32_to_h_scaled(const int32_t * c, __half * out, int ntok, int ldo, const float * sw, const float * sx, cudaStream_t s);
+struct Int8SplitDesc {
+    static constexpr int kMax = 6;
+    float * dst[kMax]{};
+    int width[kMax]{};
+    int count = 0;
+};
 // Safe both out-of-place and in-place when c == reinterpret_cast<const int32_t *>(out) (1:1 element mapping, 4 B each).
 void int8_i32_to_f32_scaled(const int32_t * c, float * out, int ntok, int ldo, const float * sw, const float * sx, cudaStream_t s);
+void int8_i32_to_f32_scaled_split(const int32_t * c, const Int8SplitDesc & splits, int ntok, int ldo,
+                                  const float * sw, const float * sx, cudaStream_t s);
 
 class Int8Gemm {
 public:

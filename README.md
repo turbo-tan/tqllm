@@ -27,6 +27,8 @@
 
 ## 🔥 News
 
+- **3.6.0** (2026-12-21): NemoChonk-Flash-422B on two RTX 3090s with prompts up to 256K tokens, NemoChonk-Nano-95B on 8 GB of VRAM, a faster
+  Muse-Glimmer-1.5-30B, and CPU-only serving. [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.6.0)
 - **3.5.0** (2026-12-19): Muse-Glimmer-1.5-30B, text and vision. [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.5.0)
 - **3.4.0** (2026-12-18): Mistral NemoChonk Nano 95B-A7B and fixes for Flash-Next on 16 GB cards. [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.4.0)
 - **3.3.0** (2026-12-17): DeepSeek-V4.1-Flash, and automatic drafter choice for Qwen4-35B-A3B. [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.3.0)
@@ -41,7 +43,7 @@ Every release: [CHANGELOG](CHANGELOG.md) | [all releases](https://github.com/tur
 ## 📢 Overview
 
 tqLLM runs large open models on the hardware you already have: one C++ program for NVIDIA (CUDA), Apple Silicon
-(Metal) and older AMD cards (Vulkan). It serves an OpenAI-compatible API, a chat page and a live monitor. Its own
+(Metal) and older AMD cards (Vulkan); small dense models also run on the CPU alone. It serves an OpenAI-compatible API, a chat page and a live monitor. Its own
 weight formats and speculative decoding make big models fit and answer fast on consumer cards, and models too big for
 the card keep their experts and older context in system memory.
 
@@ -165,8 +167,8 @@ covered are in [Supported models](docs/SUPPORTED.md).
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/meta.svg" width="20" height="20" alt="">&nbsp;<strong>Muse-Glimmer-1.5-30B</strong><br><sub>text + vision</sub></td>
-  <td><a href="https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQ">TQ_XS..TQ_L GGUFs</a>, HF BF16, MLX Q4-g64 (<a href="docs/models/muse-glimmer-15.md">guide</a>)</td>
-  <td align="center">✓<sup>V</sup></td><td></td><td align="center">✓</td><td align="center">✓</td><td></td><td></td>
+  <td><a href="https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQ">TQ_XS..TQ_L GGUFs</a>, HF BF16, FQ4, NVFP4, MLX Q4-g64 (<a href="docs/models/muse-glimmer-15.md">guide</a>)</td>
+  <td align="center">✓<sup>V</sup></td><td></td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td></td>
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/meta.svg" width="20" height="20" alt="">&nbsp;<strong>Muse Glimmer 30B</strong></td>
@@ -182,6 +184,16 @@ covered are in [Supported models](docs/SUPPORTED.md).
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/mistral.svg" width="20" height="20" alt="">&nbsp;<strong>NemoChonk Nano 95B-A7B</strong></td>
   <td>official HF folder, llama.cpp <code>nemochonk</code> GGUF + vision (<a href="docs/models/nemochonk.md">notes</a>)</td>
   <td align="center">✓</td><td></td><td></td><td></td><td></td><td></td>
+</tr>
+<tr>
+  <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/mistral.svg" width="20" height="20" alt="">&nbsp;<strong>NemoChonk Flash 422B-A24B</strong></td>
+  <td>official HF folder, llama.cpp <code>nemochonk</code> GGUF (MXFP4_MOE tested) (<a href="docs/models/nemochonk.md">notes</a>)</td>
+  <td align="center">✓</td><td></td><td></td><td align="center">✓</td><td></td><td></td>
+</tr>
+<tr>
+  <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/qwen.svg" width="20" height="20" alt="">&nbsp;<strong>Qwen3.5-architecture dense, small</strong></td>
+  <td>GGUF (2B Q8_0 tested), CPU-only source build (<a href="docs/SUPPORTED.md">details</a>)</td>
+  <td></td><td></td><td></td><td></td><td></td><td align="center">✓</td>
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/gemma.svg" width="20" height="20" alt="">&nbsp;<strong>Gemma 4 E4B / E2B</strong></td>
@@ -229,7 +241,8 @@ covered are in [Supported models](docs/SUPPORTED.md).
   ([Windows guide](docs/guides/windows.md)). The mixture-of-experts models do not run on native Windows yet; use WSL 2.
 - **AMD Vulkan:** RX 580 8 GB (Polaris) and newer, source build; mixture-of-experts models keep their routed experts
   in system RAM. Other GGUFs that run there: [Vulkan guide](docs/guides/vulkan.md#what-runs).
-- **CPU only:** [Supported models](docs/SUPPORTED.md) lists no CPU-only configuration.
+- **CPU only (3.6.0):** Qwen3.5-architecture dense GGUFs, from a source build with `-DTQLLM_CUDA=OFF -DTQLLM_CPU=ON`
+  on Linux or Windows (checked with a 2B Q8_0 file).
 - Not verified yet: Qwen3.5 / 3.6 mixture-of-experts GGUFs (`qwen35moe`).
 
 </details>
@@ -290,6 +303,21 @@ Start lines, files and measured speeds for each row: [Choose a setup](docs/guide
 
 Decode and prefill rates are tokens per second for the stated workload. Full tables, methods and reproduction:
 [Benchmarks](docs/BENCHMARKS.md).
+
+<details open>
+<summary><h3><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/mistral.svg" width="24" height="24" alt=""> NemoChonk Flash 422B and Nano 95B</h3></summary>
+
+One request at a time, greedy (3.6.0). Flash: one fresh launch per row, 256 output tokens, all of them reasoning. Nano:
+medians of 3 cold launches; prefill and chat decode are separate tests.
+
+| Model and setup | Context | Prompt tokens | Prefill | Decode |
+|---|---:|---:|---:|---:|
+| Flash 422B MXFP4_MOE, 2x RTX 3090 + 125 GB RAM, `--split layer`, `TQLLM_HOST_TIER=85`, MTP | 262144 | 259,304 | 609.8 tok/s | 15.5 tok/s |
+| Flash 422B MXFP4_MOE, 1x RTX 3090 + 125 GB RAM, MTP | 65536 | 63,701 | 641.6 tok/s | 14.1 tok/s |
+| Nano 95B, RTX 3090 capped at 8 GB | 32768 | 4K (prefill test) | 2,719 tok/s | 86.8 tok/s (chat) |
+| Nano 95B, RTX 3090 capped at 10 GB | 32768 | 4K (prefill test) | 2,810 tok/s | 90.8 tok/s (chat) |
+
+</details>
 
 <details open>
 <summary><h3><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/qwen.svg" width="24" height="24" alt=""> Qwen4-35B-A3B</h3></summary>
@@ -412,7 +440,7 @@ Built on work from Qwen, ggml/llama.cpp, Google Research, z-lab, Tom Turney,
 spiritbuun, turboderp ([ExLlamaV3](https://github.com/turboderp-org/exllamav3): the trellis format and kernels behind
 X3 and our EXL3 support), [@Scoobylolo](https://github.com/Scoobylolo) (the TQV-12, TQT and FNT weight formats with their
 quantisers, and a large part of the Flash-Next and Qwen3.8 engine work: 32 merged pull requests, see
-[Credits](docs/CREDITS.md)), [@Robinlovelace](https://github.com/Robinlovelace) (Robin Lovelace: Qwen4-35B-A3B on 16 GB RTX 5060 Ti cards), [@fdematos](https://github.com/fdematos) (Qwen4 UD-Q8_K_XL with MTP) and the contributors listed in [Credits](docs/CREDITS.md).
+[Credits](docs/CREDITS.md)), [@Robinlovelace](https://github.com/Robinlovelace) (Robin Lovelace: Qwen4-35B-A3B on 16 GB RTX 5060 Ti cards), [@fdematos](https://github.com/fdematos) (NemoChonk Flash 422B, DeepSeek-V4.1 reviews, Qwen4 UD-Q8_K_XL with MTP) and the contributors listed in [Credits](docs/CREDITS.md).
 Third-party notices remain in [NOTICE](NOTICE). Thank you to our community testers.
 
 tqLLM is created by David Y. Tan and licensed under Apache-2.0: if you copy or redistribute it, keep the

@@ -382,6 +382,109 @@ int main() {
         expect_throws([&]() { nemotron_h_validate_gguf(bad_shape); }, "wrong ffn_up_exps shape");
     }
 
+    // 5. Nemotron-Cascade-3-30B-A3B mixed-format TQT/TQT3/TQT2 + TQ3_4S/Q5_0 Best-3-Quants validation & tier fit
+    {
+        auto make_cascade3_mixed = [](uint32_t up_edge_ty, uint32_t up_mid_ty, uint32_t dn_edge_ty, uint32_t dn_mid_ty,
+                                      uint32_t mamba_in_ty, uint32_t mamba_out_ty, uint32_t head_ty) {
+            const std::string pat = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME";
+            assert(pat.size() == 52);
+
+            GgufFile f;
+            f.kv["general.architecture"] = str_val("nemotron_h_moe");
+            f.kv["nemotron_h_moe.block_count"] = num_val(52);
+            f.kv["nemotron_h_moe.vocab_size"] = num_val(131072);
+            f.kv["nemotron_h_moe.context_length"] = num_val(1048576);
+            f.kv["nemotron_h_moe.embedding_length"] = num_val(2688);
+            f.kv["nemotron_h_moe.attention.key_length"] = num_val(128);
+            f.kv["nemotron_h_moe.attention.value_length"] = num_val(128);
+            f.kv["nemotron_h_moe.attention.layer_norm_rms_epsilon"] = num_val(1e-5);
+
+            std::vector<double> head_q(52, 0.0), head_kv(52, 0.0), ff(52, 0.0);
+            for (size_t i = 0; i < 52; ++i) {
+                if (pat[i] == '*') {
+                    head_q[i] = 32.0;
+                    head_kv[i] = 2.0;
+                } else if (pat[i] == 'E') {
+                    ff[i] = 1856.0;
+                }
+            }
+            f.kv["nemotron_h_moe.attention.head_count"] = arr_val(head_q);
+            f.kv["nemotron_h_moe.attention.head_count_kv"] = arr_val(head_kv);
+            f.kv["nemotron_h_moe.feed_forward_length"] = arr_val(ff);
+
+            f.kv["nemotron_h_moe.ssm.conv_kernel"] = num_val(4);
+            f.kv["nemotron_h_moe.ssm.inner_size"] = num_val(4096);
+            f.kv["nemotron_h_moe.ssm.state_size"] = num_val(128);
+            f.kv["nemotron_h_moe.ssm.time_step_rank"] = num_val(64);
+            f.kv["nemotron_h_moe.ssm.group_count"] = num_val(8);
+
+            f.kv["nemotron_h_moe.expert_count"] = num_val(128);
+            f.kv["nemotron_h_moe.expert_used_count"] = num_val(6);
+            f.kv["nemotron_h_moe.expert_feed_forward_length"] = num_val(1856);
+            f.kv["nemotron_h_moe.expert_shared_feed_forward_length"] = num_val(3712);
+            f.kv["nemotron_h_moe.expert_shared_count"] = num_val(1);
+            f.kv["nemotron_h_moe.expert_weights_norm"] = num_val(1);
+            f.kv["nemotron_h_moe.expert_weights_scale"] = num_val(2.5);
+
+            const NemotronHHparams hp = nemotron_h_parse_hparams(f);
+            uint32_t moe_ord = 0;
+            for (const auto & spec : nemotron_h_tensor_inventory(hp, /*include_mtp=*/false)) {
+                if (!spec.required && spec.name != "output.weight" && spec.name.find("ssm_conv1d.bias") == std::string::npos) {
+                    continue;
+                }
+                uint32_t ty = GGML_F32;
+                if (spec.name == "token_embd.weight") ty = GGML_Q8_0;
+                else if (spec.name == "output.weight") ty = head_ty;
+                else if (spec.name.find(".ssm_in.weight") != std::string::npos) ty = mamba_in_ty;
+                else if (spec.name.find(".ssm_out.weight") != std::string::npos) ty = mamba_out_ty;
+                else if (spec.name.find(".attn_q.weight") != std::string::npos ||
+                         spec.name.find(".attn_k.weight") != std::string::npos ||
+                         spec.name.find(".attn_v.weight") != std::string::npos ||
+                         spec.name.find(".attn_output.weight") != std::string::npos) ty = GGML_Q8_0;
+                else if (spec.name.find(".ffn_gate_inp.weight") != std::string::npos) ty = GGML_BF16;
+                else if (spec.name.find(".ffn_up_shexp.weight") != std::string::npos ||
+                         spec.name.find(".ffn_down_shexp.weight") != std::string::npos) ty = GGML_TQT;
+                else if (spec.name.find(".ffn_up_exps.weight") != std::string::npos) {
+                    const bool is_edge = (moe_ord < 3 || moe_ord >= 20);
+                    ty = is_edge ? up_edge_ty : up_mid_ty;
+                } else if (spec.name.find(".ffn_down_exps.weight") != std::string::npos) {
+                    const bool is_edge = (moe_ord < 4 || moe_ord >= 20);
+                    ty = is_edge ? dn_edge_ty : dn_mid_ty;
+                    ++moe_ord;
+                }
+                add_tensor(f, spec.name, spec.ne, ty);
+            }
+            return f;
+        };
+
+        constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        // TQ_S (~12.2 GiB): fits 16 GB GPU full VRAM at 64K ctx and 24 GB GPU full VRAM at 1M ctx
+        GgufFile tq_s = make_cascade3_mixed(GGML_TQT3, GGML_TQT2, GGML_TQ3_4S, GGML_TQ3_4S, GGML_TQT3, GGML_TQT, GGML_TQT);
+        nemotron_h_validate_gguf(tq_s, /*validate_shapes=*/true, /*include_mtp=*/false);
+        const auto hp_s = nemotron_h_parse_hparams(tq_s);
+        const auto bg_s_64k = nemotron_h_memory_budget_from_gguf(tq_s, 65536, 1);
+        const auto bg_s_1m = nemotron_h_memory_budget_from_gguf(tq_s, 1048576, 1);
+        assert(bg_s_64k.total_weight_bytes > 11ull * GiB && bg_s_64k.total_weight_bytes < 13ull * GiB);
+        assert(nemotron_h_plan_tier(hp_s, bg_s_64k, "16GB", 16 * GiB, 1536ull * 1024ull * 1024ull).fits_full_vram);
+        assert(nemotron_h_plan_tier(hp_s, bg_s_1m, "24GB", 24 * GiB, 2 * GiB).fits_full_vram);
+
+        // TQ_M (~13.7 GiB): fits 16 GB GPU full VRAM at 4K ctx and 24 GB GPU full VRAM at 1M ctx
+        GgufFile tq_m = make_cascade3_mixed(GGML_TQT3, GGML_TQT3, GGML_TQ3_4S, GGML_TQ3_4S, GGML_TQT, GGML_TQT, GGML_Q8_0);
+        nemotron_h_validate_gguf(tq_m, /*validate_shapes=*/true, /*include_mtp=*/false);
+        const auto bg_m_4k = nemotron_h_memory_budget_from_gguf(tq_m, 4096, 1);
+        const auto bg_m_1m = nemotron_h_memory_budget_from_gguf(tq_m, 1048576, 1);
+        assert(bg_m_4k.total_weight_bytes > 13ull * GiB && bg_m_4k.total_weight_bytes < 14ull * GiB + 512ull * 1024ull * 1024ull);
+        assert(nemotron_h_plan_tier(hp_s, bg_m_4k, "16GB", 16 * GiB, 1536ull * 1024ull * 1024ull).fits_full_vram);
+        assert(nemotron_h_plan_tier(hp_s, bg_m_1m, "24GB", 24 * GiB, 2 * GiB).fits_full_vram);
+
+        // TQ_L (~16.3 GiB): fits 24 GB GPU full VRAM at 800K+ ctx (and 24 GB w/ 1.5 GiB margin at full 1M ctx)
+        GgufFile tq_l = make_cascade3_mixed(GGML_TQT, GGML_TQT, GGML_Q5_0, GGML_TQ3_4S, GGML_TQT, GGML_Q8_0, GGML_Q8_0);
+        nemotron_h_validate_gguf(tq_l, /*validate_shapes=*/true, /*include_mtp=*/false);
+        const auto bg_l_1m = nemotron_h_memory_budget_from_gguf(tq_l, 1048576, 1);
+        assert(bg_l_1m.total_weight_bytes > 15ull * GiB && bg_l_1m.total_weight_bytes < 17ull * GiB);
+        assert(nemotron_h_plan_tier(hp_s, bg_l_1m, "24GB-1M", 24 * GiB, 1280ull * 1024ull * 1024ull).fits_full_vram);
+    }
+
     std::printf("test-nemotron-h-arch: ALL PASS\n");
     return 0;
 }

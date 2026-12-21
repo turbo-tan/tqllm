@@ -58,7 +58,7 @@ struct MixedExpertCache::State {
         std::vector<int> ids;
         std::vector<uint64_t> ages;
         uint64_t touched = 0;
-        cudaEvent_t ready = nullptr; bool pending = false;
+        cudaEvent_t ready = nullptr; bool pending = false; uint64_t ready_epoch = 0;  // ready_epoch: det_epoch at record
         bool miss_d2h_pending = false;
         cudaEvent_t released = nullptr, prev_released = nullptr; bool used = false, prev_used = false;
         bool synced = false, temporary = false;
@@ -148,7 +148,7 @@ struct MixedExpertCache::State {
     uint16_t demote_freq_hint(int layer, int id) const {
         if (layer < 0 || layer >= layers || id < 0 || id >= experts) return 0;
         const float h = heat_of(layer, id);
-        const float b = (adaptive_heat && !host_coherent() && policy.layers > 0) ? policy.blended(layer, id) : h;
+        const float b = (adaptive_heat && policy.layers > 0) ? policy.blended(layer, id) : h;
         const float w = std::max(h, b);
         if (w < 0.5f) return 0;
         return uint16_t(std::clamp(int(w * 2.0f + 0.5f), 1, 8));
@@ -220,7 +220,24 @@ struct MixedExpertCache::State {
     int pf_strict_from = 1 << 30;  // set_prefetch_strict: caller index from which prefetches are admitted strictly
     Prepacked prepacked; bool registered = false; uint64_t prefetch_count = 0, prefetch_used = 0;
     std::map<int, std::deque<int>> refill_queue;  // queue_refill / drip_refill
-    cudaStream_t drip = nullptr; cudaEvent_t drip_done = nullptr; bool drip_flying = false;
+    cudaStream_t drip = nullptr; cudaEvent_t drip_done = nullptr; bool drip_flying = false; uint64_t drip_epoch = 0;
+    // det (turned on by det_tick): an async copy (bank ready, drip flight, tier epoch) counts as landed only once the logical epoch
+    // that issued it has ended (det_tick, one per routed-MoE call), and then the host waits for it. Without this the
+    // residency the next placement reads depends on whether a DMA happened to finish, i.e. on wall-clock timing.
+    bool det = false; uint64_t det_epoch = 1;
+    // true when the copy recorded on `ev` in epoch `rec_epoch` counts as complete now (blocks in det mode once `lag`
+    // epochs have ended since the record; a larger lag gives the copy stream time to pass it, so the wait is free)
+    bool copy_landed(cudaEvent_t ev, uint64_t rec_epoch, uint64_t lag = 1) const {
+        if (det) {
+            if (rec_epoch + lag > det_epoch) return false;
+            checked(cudaEventSynchronize(ev));
+            return true;
+        }
+        const cudaError_t q = cudaEventQuery(ev);
+        if (q == cudaErrorNotReady) return false;
+        checked(q);
+        return true;
+    }
     // set_drip_slot_waits: the drip marks the slots it writes instead of the bank's ready event; a prepare waits for the
     // batch only when it reads one of them, and never picks one as a victim while the batch flies
     bool drip_slots = false; std::vector<std::pair<int, int>> drip_marked;
@@ -254,7 +271,7 @@ struct MixedExpertCache::State {
     }
     // experts read from the GGUF on demand: the host RAM tier is the prepacked source (host_expert_tier.hpp). Its blocks
     // are reused once the copy stream has passed the epoch that last read/wrote them (tier_evs), or after a fence.
-    struct TierEpochEv { uint64_t mark; cudaEvent_t ev; };
+    struct TierEpochEv { uint64_t mark; cudaEvent_t ev; uint64_t epoch; };
     HostExpertTier * tier = nullptr;
     std::deque<TierEpochEv> tier_evs;
     std::vector<cudaEvent_t> tier_spare_evs;
@@ -385,9 +402,10 @@ struct MixedExpertCache::State {
     void tier_poll() {
         if (!tier) return;
         while (!tier_evs.empty()) {
-            const cudaError_t q = cudaEventQuery(tier_evs.front().ev);
-            if (q == cudaErrorNotReady) break;
-            checked(q);
+            // Tier epochs only gate host-block reuse (completion is conservative), so in det mode they land one decode
+            // step (one epoch per routed-MoE layer) after their record: by then the copy stream is long past them and
+            // the host never stalls on a DMA that the previous layer queued behind GPU work.
+            if (!copy_landed(tier_evs.front().ev, tier_evs.front().epoch, uint64_t(std::max(1, layers)))) break;
             tier->complete(tier_evs.front().mark + 1);
             tier_spare_evs.push_back(tier_evs.front().ev);
             tier_evs.pop_front();
@@ -417,23 +435,21 @@ struct MixedExpertCache::State {
         cudaStream_t rec_s = copy_stream ? copy_stream : (miss_stream ? miss_stream : stream);
         const cudaError_t rec = cudaEventRecord(ev, rec_s);
         if (rec != cudaSuccess) { tier_spare_evs.push_back(ev); checked(rec); }
-        tier_evs.push_back({closed, ev});
+        tier_evs.push_back({closed, ev, det_epoch});
     }
     bool async_promote_capable() const {
         return tier && registered && miss_stream && !host_coherent();
     }
     // Non-blocking reap of a bank's `ready` event: returns true when the bank is not pending (or just completed),
     // returns false only on cudaErrorNotReady, and throws on real CUDA errors via checked().
-    static bool reap_ready(Bank & bank) {
+    bool reap_ready(Bank & bank) const {
         if (!bank.pending) return true;
         if (!bank.ready) {
             bank.pending = false;
             std::fill(bank.inflight.begin(), bank.inflight.end(), 0);
             return true;
         }
-        const cudaError_t q = cudaEventQuery(bank.ready);
-        if (q == cudaErrorNotReady) return false;
-        checked(q);
+        if (!copy_landed(bank.ready, bank.ready_epoch)) return false;
         bank.pending = false;
         std::fill(bank.inflight.begin(), bank.inflight.end(), 0);
         return true;

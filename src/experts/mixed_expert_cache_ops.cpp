@@ -101,7 +101,7 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
     }
     flush();
     if (!bank->ready) checked(cudaEventCreateWithFlags(&bank->ready, cudaEventDisableTiming));
-    checked(cudaEventRecord(bank->ready, copy)); bank->pending = true;
+    checked(cudaEventRecord(bank->ready, copy)); bank->pending = true; bank->ready_epoch = s.det_epoch;
 }
 void MixedExpertCache::queue_refill(int layer, const std::vector<int> & ids) {
     auto & s = *state_;
@@ -121,9 +121,8 @@ int MixedExpertCache::drip_refill(size_t budget) {
     if ((!s.prepacked || s.tier) && s.loader_drip) return drip_from_loader(budget);
     if (!s.prepacked || !s.registered || s.tier) { s.refill_queue.clear(); return 0; }  // pageable pack or tiered source: misses only
     if (s.drip_flying) {
-        const cudaError_t q = cudaEventQuery(s.drip_done);
-        if (q == cudaErrorNotReady) return 0;
-        checked(q); s.drip_flying = false;
+        if (!s.copy_landed(s.drip_done, s.drip_epoch)) return 0;
+        s.drip_flying = false;
     }
     s.drip_unmark();
     if (!s.drip) {
@@ -143,7 +142,7 @@ int MixedExpertCache::drip_refill(size_t budget) {
     size_t used = 0; int issued = 0; bool recorded = false;
     struct DripFinish {
         State & s; int & issued; bool & recorded;
-        ~DripFinish() { if (issued && !recorded) { (void) cudaEventRecord(s.drip_done, s.drip); s.drip_flying = true; } }
+        ~DripFinish() { if (issued && !recorded) { (void) cudaEventRecord(s.drip_done, s.drip); s.drip_flying = true; s.drip_epoch = s.det_epoch; } }
     } drip_finish{s, issued, recorded};
     std::vector<void *> batch_dst; std::vector<const void *> batch_src; std::vector<size_t> batch_bytes;
     struct Planned { int slot, id; const char * src; };
@@ -193,7 +192,7 @@ int MixedExpertCache::drip_refill(size_t budget) {
             checked(tqllm_cuda::memcpy_batch_async(batch_dst.data(), batch_src.data(), batch_bytes.data(), batch_dst.size(), s.drip, true));
         if (here && !s.drip_slots) {
             if (!bank->ready) checked(cudaEventCreateWithFlags(&bank->ready, cudaEventDisableTiming));
-            checked(cudaEventRecord(bank->ready, s.drip)); bank->pending = true;
+            checked(cudaEventRecord(bank->ready, s.drip)); bank->pending = true; bank->ready_epoch = s.det_epoch;
         }
         if (!bank || q.empty()) it = s.refill_queue.erase(it); else ++it;
     }
@@ -201,7 +200,7 @@ int MixedExpertCache::drip_refill(size_t budget) {
         size_t left = 0; for (const auto & [l, q] : s.refill_queue) left += q.size();
         std::fprintf(stderr, "DRIP %d experts %.1f MB, %zu layers / %zu experts still queued\n", issued, used / 1048576.0, s.refill_queue.size(), left);
     }
-    if (issued) { checked(cudaEventRecord(s.drip_done, s.drip)); s.drip_flying = true; recorded = true; }
+    if (issued) { checked(cudaEventRecord(s.drip_done, s.drip)); s.drip_flying = true; s.drip_epoch = s.det_epoch; recorded = true; }
     return issued;
 }
 // GGUF loader source (DS41, set_loader_drip): no pinned pack to copy from, so the queued experts take the miss path (CPU
@@ -236,7 +235,7 @@ int MixedExpertCache::drip_from_loader(size_t budget) {
             s.prefetch_count += batch.size();
             cudaStream_t copies = s.miss_stream ? s.miss_stream : s.stream;
             if (!bank.ready) checked(cudaEventCreateWithFlags(&bank.ready, cudaEventDisableTiming));
-            checked(cudaEventRecord(bank.ready, copies)); bank.pending = true;
+            checked(cudaEventRecord(bank.ready, copies)); bank.pending = true; bank.ready_epoch = s.det_epoch;
             used += per * batch.size(); issued += int(batch.size());
         }
         if (q.empty() || std::count(bank.ids.begin(), bank.ids.end(), -1) == 0) it = s.refill_queue.erase(it); else ++it;
@@ -286,7 +285,7 @@ std::vector<int> MixedExpertCache::hot_resident_experts(int layer) const {
     for (int j = 0; j < it->second->cap; ++j) {
         const int id = it->second->ids[size_t(j)];
         if (id < 0) continue;
-        rows.push_back({id, (s.adaptive_heat && !host_coherent()) ? s.policy.blended(layer, id) : s.heat_of(layer, id),
+        rows.push_back({id, s.adaptive_heat ? s.policy.blended(layer, id) : s.heat_of(layer, id),
                         s.frequency[size_t(layer) * s.experts + size_t(id)], it->second->ages[size_t(j)]});
     }
     std::sort(rows.begin(), rows.end(), [](const Entry & a, const Entry & b) {
@@ -413,7 +412,7 @@ void MixedExpertCache::State::populate_prefill_admit_mask(int layer, const std::
 }
 
 std::vector<float> MixedExpertCache::begin_prefill_window(int layer, const std::vector<int> & tc, const std::vector<int> & tot, int cap, bool borrowed, bool incremental) {
-    std::vector<float> proj = (state_->adaptive_heat && !host_coherent())
+    std::vector<float> proj = state_->adaptive_heat
         ? state_->policy.begin_prefill_window(layer, tc, tot, cap, borrowed, incremental)
         : std::vector<float>{};
     if (layer >= 0 && layer < state_->layers) {
@@ -758,7 +757,7 @@ MixedExpertCache::RouteState MixedExpertCache::route_state(int layer) const {
     RouteState st{present ? it->second->ids : std::vector<int>(cap, -1),
                   present ? it->second->ages : std::vector<uint64_t>(cap, 0),
                   std::vector<ExpertRouteHistory>(s.experts),
-                  present ? State::expert_bytes(*it->second) : 0, !host_coherent(), s.clock};
+                  present ? State::expert_bytes(*it->second) : 0, s.adaptive_heat || !host_coherent(), s.clock};
     for (int id = 0; id < s.experts; ++id) {
         const size_t k = size_t(layer) * s.experts + id;
         const uint32_t elapsed = s.layer_uses[layer] - s.heat_at[k];
@@ -860,7 +859,7 @@ void MixedExpertCache::commit_verify_heat(int layer, const int * committed_ids, 
         return;
     }
     auto & bank = *it->second;
-    const bool use_adaptive = s.adaptive_heat && !host_coherent();
+    const bool use_adaptive = s.adaptive_heat;
     if (++s.gen == 0) { std::fill(s.mark.begin(), s.mark.end(), 0u); s.gen = 1; }
     std::vector<int> uniq;
     uniq.reserve(count);
@@ -926,7 +925,7 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
     const auto it = s.banks.find(layer);
     if (it == s.banks.end()) return cpu_miss_ids;  // bank not built yet: let GPU prepare() initialize it
     auto & bank = *it->second;
-    (void) State::reap_ready(bank);
+    (void) s.reap_ready(bank);
 
     // Deduplicate incoming CPU misses while preserving order.
     std::vector<int> uniq;
@@ -937,7 +936,7 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
     }
     if (uniq.empty()) return promote;
 
-    const bool use_adaptive = s.adaptive_heat && !host_coherent() && s.policy.layers > 0;
+    const bool use_adaptive = s.adaptive_heat && s.policy.layers > 0;
 
     // 1) Decide promotions BEFORE accounting so eagerly promoted IDs are accounted solely by the caller's prepare()
     //    (zero double-counting and zero double-decay). Full-bank async promotions stay in `stay_uniq` so they are
@@ -1044,12 +1043,17 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
     return promote;
 }
 
+void MixedExpertCache::det_tick() {
+    state_->det = true;
+    ++state_->det_epoch;
+}
+
 bool MixedExpertCache::can_promote_async(int layer) const {
     const auto & s = *state_;
     if (!s.async_promote_capable()) return false;
     const auto it = s.banks.find(layer);
     if (it == s.banks.end()) return false;
-    return State::reap_ready(*it->second);
+    return s.reap_ready(*it->second);
 }
 
 bool MixedExpertCache::quiesce_drip_noexcept() noexcept {
@@ -1076,9 +1080,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
     auto & s = *state_;
     if (items.empty() || !s.async_promote_capable()) return 0;
     if (s.drip_flying) {
-        const cudaError_t q = cudaEventQuery(s.drip_done);
-        if (q == cudaErrorNotReady) return 0;  // keep at most 1 async promotion flight across the rank
-        checked(q);
+        if (!s.copy_landed(s.drip_done, s.drip_epoch)) return 0;  // keep at most 1 async promotion flight across the rank
         s.drip_flying = false;
         s.drip_unmark();
     }
@@ -1091,7 +1093,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
     s.tier_poll();
     struct UnpinTier { HostExpertTier * t; ~UnpinTier() { if (t) t->unpin_all(); } } unpin_tier{s.tier};
 
-    const bool use_adaptive = s.adaptive_heat && !host_coherent() && s.policy.layers > 0;
+    const bool use_adaptive = s.adaptive_heat && s.policy.layers > 0;
     const bool tier_do_demote = s.tier_copy_back || s.tier_decode_exclusive;
     const bool tier_do_release = s.tier_copy_back || s.tier_decode_exclusive;
 
@@ -1130,7 +1132,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
         const auto bit = s.banks.find(item.layer);
         if (bit == s.banks.end()) continue;
         State::Bank & bank = *bit->second;
-        if (!State::reap_ready(bank)) continue;
+        if (!s.reap_ready(bank)) continue;
         if (std::find(bank.ids.begin(), bank.ids.end(), item.expert_id) != bank.ids.end()) continue;
         if (s.tier->peek(item.layer, item.expert_id) < 0) continue;
 
@@ -1314,9 +1316,11 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
             if (!bank.ready) checked(cudaEventCreateWithFlags(&bank.ready, cudaEventDisableTiming));
             checked(cudaEventRecord(bank.ready, s.drip));
             bank.pending = true;
+            bank.ready_epoch = s.det_epoch;
         }
         checked(cudaEventRecord(s.drip_done, s.drip));
         s.drip_flying = true;
+        s.drip_epoch = s.det_epoch;
         if (tier_do_release) {
             for (const auto & grp : groups) {
                 for (const auto & c : grp.commits) s.tier->release(grp.layer, c.id);

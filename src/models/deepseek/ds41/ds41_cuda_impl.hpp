@@ -495,6 +495,7 @@ struct Ds41Cuda final : Engine {
     int spec_suffix_limit = 0;
     int spec_reject_streak = 0;
     bool any_partial_experts = false;
+    bool high_residency_experts = false;
     int dspark_max_slots = 0;
     int cluster_dspark_ring_cap = 0;
     float dspark_conf_env = -1.0f;
@@ -817,6 +818,7 @@ struct Ds41Cuda final : Engine {
         pending_async_promotes.clear();
     }
     bool prefill_step(bool defer_hook_error);  // spec_prefill_step; generate_spec defers a first-token hook error
+    size_t engram_pin_toks() const noexcept { return size_t(std::max(chunk, kDs41VerifyMax)); }
     bool use_layer_major(size_t n) const { return n > size_t(chunk) && pf_window >= 2 * chunk; }
     void allocate_state();
     bool dequant_once(const Mat &w);

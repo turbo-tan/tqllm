@@ -1439,6 +1439,91 @@ int main() {
         failures += bad;
         for (void * p : {(void *) a, (void *) b, (void *) c, (void *) dp, (void *) dt, (void *) dt2}) cudaFree(p);
     }
+    if (tqllm::has_mma_m16n8()) {  // fp_matvec_bf16: m16n8k16 BF16 tensor-core matvec + column invariance
+        int bad = 0;
+        double worst = 0;
+        for (auto [qr, qc] : {std::pair{1280, 5120}, std::pair{37, 96}}) {
+            std::vector<bf16> w(size_t(qr) * qc), x(16 * size_t(qc));
+            for (auto & v : w) v = __float2bfloat16(nd(g) * 0.25f);
+            for (auto & v : x) v = __float2bfloat16(nd(g) * 0.25f);
+            auto * dw = dev(w), * dx = dev(x);
+            float * dyf = nullptr, * dy1 = nullptr;
+            bf16 * dyb = nullptr, * dyb1 = nullptr;
+            cudaMalloc(&dyf, 16 * size_t(qr) * sizeof(float));
+            cudaMalloc(&dy1, size_t(qr) * sizeof(float));
+            cudaMalloc(&dyb, 16 * size_t(qr) * sizeof(bf16));
+            cudaMalloc(&dyb1, size_t(qr) * sizeof(bf16));
+            tqllm_cuda::fp_matvec_bf16(dw, dx, dyf, true, qr, qc, 16, nullptr);
+            tqllm_cuda::fp_matvec_bf16(dw, dx, dyb, false, qr, qc, 16, nullptr);
+            const auto hf = host(dyf, 16 * size_t(qr));
+            const auto hb = host(dyb, 16 * size_t(qr));
+            for (int c = 0; c < 16; ++c) {
+                tqllm_cuda::fp_matvec_bf16(dw, dx + size_t(c) * qc, dy1, true, qr, qc, 1, nullptr);
+                tqllm_cuda::fp_matvec_bf16(dw, dx + size_t(c) * qc, dyb1, false, qr, qc, 1, nullptr);
+                const auto s1 = host(dy1, qr);
+                const auto sb1 = host(dyb1, qr);
+                if (std::memcmp(s1.data(), hf.data() + size_t(c) * qr, size_t(qr) * sizeof(float)) != 0 ||
+                    std::memcmp(sb1.data(), hb.data() + size_t(c) * qr, size_t(qr) * sizeof(bf16)) != 0) ++bad;
+                for (int r = 0; r < qr; ++r) {
+                    double acc = 0;
+                    for (int i = 0; i < qc; ++i)
+                        acc += double(__bfloat162float(w[size_t(r) * qc + i])) * double(__bfloat162float(x[size_t(c) * qc + i]));
+                    worst = std::max(worst, std::fabs(double(hf[size_t(c) * qr + r]) - acc));
+                }
+            }
+            for (void * p : {(void *) dw, (void *) dx, (void *) dyf, (void *) dy1, (void *) dyb, (void *) dyb1}) cudaFree(p);
+        }
+        if (worst > 2e-3) ++bad;
+        std::printf("%s fp_matvec_bf16 (col-invariant, worst %.3g)\n", bad ? "FAIL" : "ok  ", worst);
+        failures += bad;
+    }
+    if (tqllm::has_mma_m16n8()) {  // fq4_gemm_h (GGML_FQ4 325): native group-256 prefill GEMM vs matvec + column invariance
+        int bad = 0;
+        double worst = 0;
+        const int qr = 144, qc = 768;
+        std::vector<char> raw(size_t(qr) * (qc / 256) * 132);
+        for (size_t b = 0; b < raw.size() / 132; ++b) {
+            char * blk = raw.data() + b * 132;
+            const __half sc = __float2half(0.01f * float(1 + (byte(g) % 20)));
+            const __half zo = __float2half(-7.0f + 0.25f * float(byte(g) % 8));
+            std::memcpy(blk, &sc, 2);
+            std::memcpy(blk + 2, &zo, 2);
+            for (int i = 4; i < 132; ++i) blk[i] = char(byte(g));
+        }
+        std::vector<void *> keep;
+        const tqllm::Upload up = [&](const void * h, size_t n) {
+            void * p = nullptr;
+            cudaMalloc(&p, n);
+            cudaMemcpy(p, h, n, cudaMemcpyHostToDevice);
+            keep.push_back(p);
+            return static_cast<const void *>(p);
+        };
+        const auto m = tqllm::weight_format(325)->load(raw, qr, qc, up, nullptr);
+        std::vector<__half> x(182 * size_t(qc));
+        for (auto & v : x) v = __float2half(nd(g) * 0.5f);
+        auto * dx = dev(x);
+        bf16 * dy182 = nullptr, * dy25 = nullptr, * dymv = nullptr;
+        cudaMalloc(&dy182, 182 * size_t(qr) * sizeof(bf16));
+        cudaMalloc(&dy25, 25 * size_t(qr) * sizeof(bf16));
+        cudaMalloc(&dymv, size_t(qr) * sizeof(bf16));
+        m.fmt->gemm(m, dx, dy182, 182, nullptr);
+        m.fmt->gemm(m, dx, dy25, 25, nullptr);
+        const auto h182 = host(dy182, 182 * size_t(qr));
+        const auto h25 = host(dy25, 25 * size_t(qr));
+        if (std::memcmp(h25.data(), h182.data(), 25 * size_t(qr) * sizeof(bf16)) != 0) ++bad;
+        for (int c : {0, 7, 16, 24, 63, 129, 181}) {
+            m.fmt->matvec(m, dx + size_t(c) * qc, dymv, 1, nullptr);
+            const auto hmv = host(dymv, qr);
+            for (int r = 0; r < qr; ++r)
+                worst = std::max(worst, std::fabs(double(__bfloat162float(h182[size_t(c) * qr + r])) -
+                                                  double(__bfloat162float(hmv[r]))));
+        }
+        if (worst > 2e-2) ++bad;
+        std::printf("%s fq4_gemm_h (col-invariant NG4==NG8, vs matvec worst %.3g)\n", bad ? "FAIL" : "ok  ", worst);
+        failures += bad;
+        for (void * p : {(void *) dx, (void *) dy182, (void *) dy25, (void *) dymv}) cudaFree(p);
+        for (void * p : keep) cudaFree(p);
+    }
     if (std::getenv("TQ_BENCH")) {  // micro-benchmark: n = 8 matvec, K4 vs IQ4 vs K3 (random blocks), two FFN shapes
         for (auto [rows, cols] : {std::pair{17408, 5120}, std::pair{5120, 17408}}) {
             for (auto [ty, bb] : {std::pair{46u, 128}, std::pair{300u, 132}, std::pair{12u, 144}, std::pair{23u, 136}, std::pair{11u, 110}, std::pair{21u, 110}, std::pair{18u, 98}}) {

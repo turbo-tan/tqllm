@@ -624,8 +624,10 @@ bool Ds41Cuda::spec_advance() {
                     !(copy_idx.last_match_count() >= 2 && copy_idx.last_match() >= 8)) {
                     draft.clear();
                 } else {
-                    const int budget = ds41_suffix_draft_budget(copy_idx.last_match(), copy_idx.last_match_count(),
-                                                                copy_idx.last_consensus(), suffix_cap, spec_reject_streak);
+                    const int budget = ds41_suffix_draft_budget(
+                        copy_idx.last_match(), copy_idx.last_match_count(),
+                        copy_idx.last_consensus(), suffix_cap, spec_reject_streak,
+                        !has_dspark() && high_residency_experts);
                     if (budget <= 0) draft.clear();
                     else if (int(draft.size()) > budget) draft.resize(size_t(budget));
                 }
@@ -1630,7 +1632,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
                 if (!local[size_t(l - lo)].engram_gate) continue;
                 const int eidx = cfg.engram_index(l);
                 if (eidx < 0) continue;
-                float *ebuf = pinned_engram + size_t(eidx) * size_t(kDs41VerifyMax) * engram_w;
+                float *ebuf = pinned_engram + size_t(eidx) * engram_pin_toks() * engram_w;
                 tasks.push_back({eidx, hashes.data() + size_t(eidx) * size_t(count), size_t(count), ebuf});
             }
             if (!tasks.empty()) engram_prefetch->start(std::move(tasks), reference_quant);
@@ -1656,7 +1658,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
                 const int cols = cfg.engram_cols, count = n * cols;
                 const int eidx = cfg.engram_index(l);
                 const size_t engram_w = size_t(cols) * size_t(cfg.engram_head_dim);
-                float *ebuf = pinned_engram + size_t(eidx) * size_t(kDs41VerifyMax) * engram_w;
+                float *ebuf = pinned_engram + size_t(eidx) * engram_pin_toks() * engram_w;
                 if (async_engram) engram_prefetch->wait(eidx);
                 else engram.gather_f32(hashes.data() + size_t(eidx) * count, size_t(count), ebuf, reference_quant);
                 ds41_check(cudaMemcpyAsync(engram_input, ebuf, size_t(n) * engram_w * sizeof(float),

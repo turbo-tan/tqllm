@@ -66,6 +66,58 @@ __global__ void hc_read_rmsnorm_k(const float * __restrict__ streams, const floa
     }
 }
 
+template <int MAX_V4>
+__global__ void __launch_bounds__(256) hc_read_rmsnorm_vec4_k(
+        const float * __restrict__ streams, const float * __restrict__ w_read,
+        const float * __restrict__ norm_w, float * __restrict__ out_f32,
+        __half * __restrict__ out_h, float * __restrict__ raw_out,
+        int hidden4, float eps) {
+    const int t = int(blockIdx.x);
+    const float4 * st4 = reinterpret_cast<const float4 *>(streams + size_t(t) * 3u * size_t(hidden4) * 4u);
+    float4 * yt4 = out_f32 ? reinterpret_cast<float4 *>(out_f32 + size_t(t) * size_t(hidden4) * 4u) : nullptr;
+    uint2 * yh2 = out_h ? reinterpret_cast<uint2 *>(out_h + size_t(t) * size_t(hidden4) * 4u) : nullptr;
+    float4 * rt4 = raw_out ? reinterpret_cast<float4 *>(raw_out + size_t(t) * size_t(hidden4) * 4u) : nullptr;
+    const float4 * nw4 = norm_w ? reinterpret_cast<const float4 *>(norm_w) : nullptr;
+
+    const float wr0 = w_read[0], wr1 = w_read[1], wr2 = w_read[2];
+    float4 reg[MAX_V4];
+    float ss = 0.0f;
+    int cnt = 0;
+    for (int d4 = int(threadIdx.x); d4 < hidden4; d4 += 256) {
+        const float4 a = st4[d4];
+        const float4 b = st4[hidden4 + d4];
+        const float4 c = st4[2 * hidden4 + d4];
+        const float4 acc = make_float4(
+            wr0 * a.x + wr1 * b.x + wr2 * c.x,
+            wr0 * a.y + wr1 * b.y + wr2 * c.y,
+            wr0 * a.z + wr1 * b.z + wr2 * c.z,
+            wr0 * a.w + wr1 * b.w + wr2 * c.w);
+        if (rt4) rt4[d4] = acc;
+        if (cnt < MAX_V4) reg[cnt++] = acc;
+        ss += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
+    }
+    if (!nw4 || (!yt4 && !yh2)) return;
+    __shared__ float smem[32];
+    const float total_ss = block_sum(ss, smem);
+    const float inv = rsqrtf(total_ss / float(hidden4 * 4) + eps);
+    int r_i = 0;
+    for (int d4 = int(threadIdx.x); d4 < hidden4; d4 += 256) {
+        const float4 raw = reg[r_i++];
+        const float4 nw = nw4[d4];
+        const float4 v = make_float4(raw.x * inv * nw.x, raw.y * inv * nw.y,
+                                     raw.z * inv * nw.z, raw.w * inv * nw.w);
+        if (yt4) yt4[d4] = v;
+        if (yh2) {
+            const __half2 h0 = __floats2half2_rn(v.x, v.y);
+            const __half2 h1 = __floats2half2_rn(v.z, v.w);
+            uint2 u;
+            u.x = *reinterpret_cast<const uint32_t *>(&h0);
+            u.y = *reinterpret_cast<const uint32_t *>(&h1);
+            yh2[d4] = u;
+        }
+    }
+}
+
 __global__ void mtp_cat_norms_f32_k(const float * __restrict__ emb, const float * __restrict__ h,
                                     const float * __restrict__ enorm_w, const float * __restrict__ hnorm_w,
                                     float * __restrict__ out_f32, __half * __restrict__ out_h,
@@ -118,6 +170,41 @@ __global__ void hc_write_inplace_k(float * __restrict__ streams, const float * _
     st[2 * hidden] = mix[6] * s0 + mix[7] * s1 + mix[8] * s2 + w_write[2] * u;
 }
 
+__global__ void __launch_bounds__(256) hc_write_inplace_vec4_k(
+        float * __restrict__ streams, const float * __restrict__ update,
+        const float * __restrict__ mix, const float * __restrict__ w_write,
+        int hidden4, int n) {
+    __shared__ float s_m[9], s_w[3];
+    if (threadIdx.x < 9) s_m[threadIdx.x] = mix[threadIdx.x];
+    if (threadIdx.x < 3) s_w[threadIdx.x] = w_write[threadIdx.x];
+    __syncthreads();
+
+    const int t = int(blockIdx.y);
+    const int d4 = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (t >= n || d4 >= hidden4) return;
+    float4 * __restrict__ st4 = reinterpret_cast<float4 *>(streams + size_t(t) * 3u * size_t(hidden4) * 4u) + d4;
+    const float4 u = __ldg(reinterpret_cast<const float4 *>(update) + size_t(t) * size_t(hidden4) + size_t(d4));
+    const float4 a = st4[0];
+    const float4 b = st4[hidden4];
+    const float4 c = st4[2 * hidden4];
+
+    st4[0] = make_float4(
+        s_m[0] * a.x + s_m[1] * b.x + s_m[2] * c.x + s_w[0] * u.x,
+        s_m[0] * a.y + s_m[1] * b.y + s_m[2] * c.y + s_w[0] * u.y,
+        s_m[0] * a.z + s_m[1] * b.z + s_m[2] * c.z + s_w[0] * u.z,
+        s_m[0] * a.w + s_m[1] * b.w + s_m[2] * c.w + s_w[0] * u.w);
+    st4[hidden4] = make_float4(
+        s_m[3] * a.x + s_m[4] * b.x + s_m[5] * c.x + s_w[1] * u.x,
+        s_m[3] * a.y + s_m[4] * b.y + s_m[5] * c.y + s_w[1] * u.y,
+        s_m[3] * a.z + s_m[4] * b.z + s_m[5] * c.z + s_w[1] * u.z,
+        s_m[3] * a.w + s_m[4] * b.w + s_m[5] * c.w + s_w[1] * u.w);
+    st4[2 * hidden4] = make_float4(
+        s_m[6] * a.x + s_m[7] * b.x + s_m[8] * c.x + s_w[2] * u.x,
+        s_m[6] * a.y + s_m[7] * b.y + s_m[8] * c.y + s_w[2] * u.y,
+        s_m[6] * a.z + s_m[7] * b.z + s_m[8] * c.z + s_w[2] * u.z,
+        s_m[6] * a.w + s_m[7] * b.w + s_m[8] * c.w + s_w[2] * u.w);
+}
+
 __global__ void layernorm_f32_k(const float * __restrict__ x, const float * __restrict__ w,
                                 const float * __restrict__ b, float * __restrict__ out_f32,
                                 __half * __restrict__ out_h, int dim, float eps) {
@@ -162,6 +249,46 @@ __global__ void clamped_relu_sqr_bf16_to_half_k(const __nv_bfloat16 * in, __half
     out[i] = __float2half(v);
 }
 
+__global__ void clamped_relu_sqr_bf16_to_half_grouped_k(const __nv_bfloat16 * in, __half * out,
+                                                        const int * __restrict__ counts,
+                                                        const int * __restrict__ groups,
+                                                        int group_cap, int width, float clamp_scale) {
+    const int slot = int(blockIdx.z);
+    const int cnt = counts[slot];
+    if (int(blockIdx.y) >= cnt) return;
+    const int d = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (d >= width) return;
+    for (int m = int(blockIdx.y); m < cnt; m += int(gridDim.y)) {
+        const int a = groups[size_t(slot) * size_t(group_cap) + size_t(m)];
+        if (a < 0) continue;
+        const size_t idx = size_t(a) * size_t(width) + size_t(d);
+        const float v = clamped_relu_sqr_dev(__bfloat162float(in[idx]), clamp_scale);
+        out[idx] = __float2half(v);
+    }
+}
+
+__global__ void gather_rows_half_k(const __half * __restrict__ src, const int * __restrict__ src_idx,
+                                   __half * __restrict__ dst, int count, int width) {
+    const int r = blockIdx.y;
+    if (r >= count) return;
+    const int in_r = src_idx[r];
+    if (in_r < 0) return;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= width) return;
+    dst[size_t(r) * size_t(width) + size_t(d)] = src[size_t(in_r) * size_t(width) + size_t(d)];
+}
+
+__global__ void gather_rows_half_vec8_k(const uint4 * __restrict__ src, const int * __restrict__ src_idx,
+                                        uint4 * __restrict__ dst, int count, int width8) {
+    const int r = blockIdx.y;
+    if (r >= count) return;
+    const int in_r = src_idx[r];
+    if (in_r < 0) return;
+    const int d8 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d8 >= width8) return;
+    dst[size_t(r) * size_t(width8) + size_t(d8)] = src[size_t(in_r) * size_t(width8) + size_t(d8)];
+}
+
 __global__ void scatter_rows_bf16_k(const __nv_bfloat16 * __restrict__ src, const int * __restrict__ dst_idx,
                                     __nv_bfloat16 * __restrict__ dst, int count, int width) {
     const int r = blockIdx.y;
@@ -199,6 +326,36 @@ __global__ void weighted_scatter_add_bf16_f32_k(const __nv_bfloat16 * __restrict
     atomicAdd(&dst[size_t(tok) * size_t(width) + size_t(d)], w * v);
 }
 
+// Deterministic merge: rows sorted by assignment id (token-major), one thread per (token run, column) adds the run's
+// rows in order, so the FP32 sum never depends on atomic arrival order.
+__global__ void weighted_sorted_add_bf16_f32_k(const __nv_bfloat16 * __restrict__ src, const int * __restrict__ sorted_asg,
+                                               const int * __restrict__ src_row, const float * __restrict__ weights,
+                                               float * __restrict__ dst, int count, int width, int top_k) {
+    const int i = blockIdx.y;
+    if (i >= count) return;
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= width) return;
+    const int tok = sorted_asg[i] / top_k;
+    if (i > 0 && sorted_asg[i - 1] / top_k == tok) return;  // not the first row of its token run
+    float acc = dst[size_t(tok) * size_t(width) + size_t(d)];
+    for (int j = i; j < count && sorted_asg[j] / top_k == tok; ++j) {
+        const int a = sorted_asg[j];
+        acc = __fadd_rn(acc, __fmul_rn(weights[a], __bfloat162float(src[size_t(src_row[j]) * size_t(width) + size_t(d)])));
+    }
+    dst[size_t(tok) * size_t(width) + size_t(d)] = acc;
+}
+
+__global__ void scatter_rows_bf16_vec8_k(const uint4 * __restrict__ src, const int * __restrict__ dst_idx,
+                                         uint4 * __restrict__ dst, int count, int width8) {
+    const int r = blockIdx.y;
+    if (r >= count) return;
+    const int out_r = dst_idx[r];
+    if (out_r < 0) return;
+    const int d8 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d8 >= width8) return;
+    dst[size_t(out_r) * size_t(width8) + size_t(d8)] = src[size_t(r) * size_t(width8) + size_t(d8)];
+}
+
 template <int N>
 struct SplitPlan {
     float * dst[N];
@@ -223,10 +380,44 @@ __global__ void split_n_f32_k(const float * __restrict__ src, SplitPlan<N> plan,
 }
 
 template <int N>
+__global__ void __launch_bounds__(256) split_n_f32_vec4_k(const float4 * __restrict__ src4, SplitPlan<N> plan, int n, int stride4) {
+    const int t = int(blockIdx.y);
+    if (t >= n) return;
+    const float4 * __restrict__ row4 = src4 + size_t(t) * size_t(stride4);
+    const int step4 = int(gridDim.x) * 256;
+    for (int i4 = int(blockIdx.x) * 256 + int(threadIdx.x); i4 < stride4; i4 += step4) {
+        const float4 v = __ldg(row4 + i4);
+#pragma unroll
+        for (int k = 0; k < N; ++k) {
+            const int end4 = plan.off[k + 1] >> 2;
+            if (i4 < end4) {
+                const int off4 = plan.off[k] >> 2;
+                const int w4 = plan.width[k] >> 2;
+                float4 * __restrict__ d4 = reinterpret_cast<float4 *>(plan.dst[k]);
+                d4[size_t(t) * size_t(w4) + size_t(i4 - off4)] = v;
+                break;
+            }
+        }
+    }
+}
+
+template <int N>
 void launch_split_n(const float * src, const SplitPlan<N> & plan, int n, cudaStream_t s) {
     const int stride = plan.off[N];
     if (n <= 0 || stride <= 0) return;
+    bool ok4 = ((stride & 3) == 0) && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u);
+    for (int k = 0; k < N && ok4; ++k) {
+        if ((plan.width[k] & 3) != 0 || (reinterpret_cast<uintptr_t>(plan.dst[k]) & 15u) != 0u) ok4 = false;
+    }
     const int threads = 256;
+    if (ok4) {
+        const int stride4 = stride >> 2;
+        const int gx = std::max(1, std::min(4, (stride4 + threads - 1) / threads));
+        const dim3 grid{unsigned(gx), unsigned(n)};
+        split_n_f32_vec4_k<N><<<grid, threads, 0, s>>>(reinterpret_cast<const float4 *>(src), plan, n, stride4);
+        check_launch("split_n_f32_vec4");
+        return;
+    }
     const dim3 grid((stride + threads - 1) / threads, n);
     split_n_f32_k<N><<<grid, threads, 0, s>>>(src, plan, n);
     check_launch("split_n_f32");
@@ -402,6 +593,21 @@ void hc_read_rmsnorm(const float * streams, const float * w_read, const float * 
                      float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s,
                      float * raw_out) {
     if (n <= 0 || hidden <= 0) return;
+    if ((hidden & 3) == 0 && hidden <= 8192 &&
+        (reinterpret_cast<uintptr_t>(streams) & 15u) == 0 &&
+        (!norm_w || (reinterpret_cast<uintptr_t>(norm_w) & 15u) == 0) &&
+        (!out_f32 || (reinterpret_cast<uintptr_t>(out_f32) & 15u) == 0) &&
+        (!raw_out || (reinterpret_cast<uintptr_t>(raw_out) & 15u) == 0) &&
+        (!out_h || (reinterpret_cast<uintptr_t>(out_h) & 7u) == 0)) {
+        const int hidden4 = hidden >> 2;
+        if (hidden4 <= 1024) {
+            hc_read_rmsnorm_vec4_k<4><<<n, 256, 0, s>>>(streams, w_read, norm_w, out_f32, out_h, raw_out, hidden4, eps);
+        } else {
+            hc_read_rmsnorm_vec4_k<8><<<n, 256, 0, s>>>(streams, w_read, norm_w, out_f32, out_h, raw_out, hidden4, eps);
+        }
+        check_launch("hc_read_rmsnorm_vec4");
+        return;
+    }
     const int threads = (hidden >= 512) ? 256 : 128;
     hc_read_rmsnorm_k<<<n, threads, 0, s>>>(streams, w_read, norm_w, out_f32, out_h, raw_out, hidden, eps);
     check_launch("hc_read_rmsnorm");
@@ -431,6 +637,14 @@ void token_softmax_prob(const float * logits, int vocab, const int * picked_id, 
 void hc_write_inplace(float * streams, const float * update, const float * mix, const float * w_write,
                       int hidden, int n, cudaStream_t s) {
     if (n <= 0 || hidden <= 0) return;
+    if ((hidden & 3) == 0 && (reinterpret_cast<uintptr_t>(streams) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(update) & 15u) == 0) {
+        const int hidden4 = hidden >> 2;
+        const dim3 grid{unsigned((hidden4 + 255) / 256), unsigned(n)};
+        hc_write_inplace_vec4_k<<<grid, 256, 0, s>>>(streams, update, mix, w_write, hidden4, n);
+        check_launch("hc_write_inplace_vec4");
+        return;
+    }
     const int total = n * hidden;
     const int threads = 256;
     const int blocks = (total + threads - 1) / threads;
@@ -464,12 +678,53 @@ void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
     check_launch("clamped_relu_sqr_bf16_to_half");
 }
 
+void clamped_relu_sqr_bf16_to_half_grouped(const __nv_bfloat16 * in, __half * out,
+                                           const int * counts, const int * groups,
+                                           int n_slots, int group_cap, int width,
+                                           float clamp_scale, cudaStream_t s) {
+    if (n_slots <= 0 || group_cap <= 0 || width <= 0) return;
+    const int threads = 256;
+    const unsigned gx = unsigned((width + threads - 1) / threads);
+    const unsigned gy = unsigned(group_cap < 1024 ? group_cap : 1024);
+    const dim3 grid(gx, gy, unsigned(n_slots));
+    clamped_relu_sqr_bf16_to_half_grouped_k<<<grid, threads, 0, s>>>(
+        in, out, counts, groups, group_cap, width, clamp_scale);
+    check_launch("clamped_relu_sqr_bf16_to_half_grouped");
+}
+
+void gather_rows_half(const __half * src, const int * src_idx, __half * dst,
+                      int count, int width, cudaStream_t s) {
+    if (count <= 0 || width <= 0) return;
+    if ((width & 7) == 0 && (reinterpret_cast<uintptr_t>(src) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+        const int width8 = width >> 3;
+        const int threads = (width8 >= 128) ? 256 : 128;
+        const dim3 grid((width8 + threads - 1) / threads, count);
+        gather_rows_half_vec8_k<<<grid, threads, 0, s>>>(
+            reinterpret_cast<const uint4 *>(src), src_idx, reinterpret_cast<uint4 *>(dst), count, width8);
+    } else {
+        const int threads = 256;
+        const dim3 grid((width + threads - 1) / threads, count);
+        gather_rows_half_k<<<grid, threads, 0, s>>>(src, src_idx, dst, count, width);
+    }
+    check_launch("gather_rows_half");
+}
+
 void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bfloat16 * dst,
                        int count, int width, cudaStream_t s) {
     if (count <= 0 || width <= 0) return;
-    const int threads = 256;
-    const dim3 grid((width + threads - 1) / threads, count);
-    scatter_rows_bf16_k<<<grid, threads, 0, s>>>(src, dst_idx, dst, count, width);
+    if ((width & 7) == 0 && (reinterpret_cast<uintptr_t>(src) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(dst) & 15u) == 0) {
+        const int width8 = width >> 3;
+        const int threads = (width8 >= 128) ? 256 : 128;
+        const dim3 grid((width8 + threads - 1) / threads, count);
+        scatter_rows_bf16_vec8_k<<<grid, threads, 0, s>>>(
+            reinterpret_cast<const uint4 *>(src), dst_idx, reinterpret_cast<uint4 *>(dst), count, width8);
+    } else {
+        const int threads = 256;
+        const dim3 grid((width + threads - 1) / threads, count);
+        scatter_rows_bf16_k<<<grid, threads, 0, s>>>(src, dst_idx, dst, count, width);
+    }
     check_launch("scatter_rows_bf16");
 }
 
@@ -489,6 +744,15 @@ void weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_id
     const dim3 grid((width + threads - 1) / threads, count);
     weighted_scatter_add_bf16_f32_k<<<grid, threads, 0, s>>>(src, asg_idx, weights, dst, count, width, top_k);
     check_launch("weighted_scatter_add_bf16_f32");
+}
+
+void weighted_sorted_add_bf16_f32(const __nv_bfloat16 * src, const int * sorted_asg, const int * src_row,
+                                  const float * weights, float * dst, int count, int width, int top_k, cudaStream_t s) {
+    if (count <= 0 || width <= 0 || top_k <= 0) return;
+    const int threads = 256;
+    const dim3 grid((width + threads - 1) / threads, count);
+    weighted_sorted_add_bf16_f32_k<<<grid, threads, 0, s>>>(src, sorted_asg, src_row, weights, dst, count, width, top_k);
+    check_launch("weighted_sorted_add_bf16_f32");
 }
 
 void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s) {

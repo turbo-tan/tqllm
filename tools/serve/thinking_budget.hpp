@@ -1,6 +1,7 @@
 #pragma once
 // Generic thinking-budget resolution and lossless token-ID Phase-2 continuation helpers
-// shared across all model families served by tqserve (Qwen, DeepSeek, MiniMax, Inkling, Mistral).
+// shared across all model families served by tqserve (Qwen, DeepSeek, MiniMax, Inkling, Mistral, Muse-1.5).
+#include "muse_channels.hpp"
 #include "tqllm/tokenizer.hpp"
 
 #include <algorithm>
@@ -14,16 +15,18 @@ template <class ReqT, class CloseThinkFn>
 inline void resolve_thinking_budget_impl(ReqT & parsed, int32_t server_budget, const std::string & server_message,
                                          uint32_t answer_reserve, bool may_think,
                                          const std::string & think_open, const std::string & think_close,
-                                         CloseThinkFn close_open) {
+                                         CloseThinkFn close_open, bool muse_channels = false) {
     if (!parsed.budget_set) parsed.thinking_budget = server_budget;
     if (!parsed.message_set) parsed.budget_message = server_message;
     if (parsed.thinking_budget > 0 && answer_reserve > 0) {  // keep room for the answer after the thinking budget
         const uint64_t want = static_cast<uint64_t>(parsed.thinking_budget) + answer_reserve;
         if (parsed.max_tokens < want) parsed.max_tokens = static_cast<uint32_t>(std::min<uint64_t>(want, 0xFFFFFFFFull));
     } else if (may_think && !parsed.budget_set && parsed.thinking_budget < 0 && answer_reserve > 0 &&
-               parsed.max_tokens > 256) {
-        const uint32_t reserve = std::min<uint32_t>(answer_reserve, std::max<uint32_t>(256u, parsed.max_tokens / 4u));
+               !think_close.empty() && parsed.max_tokens > 256) {
+        const uint32_t qtr = std::max<uint32_t>(256u, parsed.max_tokens / 4u);
+        const uint32_t reserve = std::min<uint32_t>(answer_reserve, muse_channels ? std::min<uint32_t>(512u, qtr) : qtr);
         parsed.thinking_budget = static_cast<int32_t>(parsed.max_tokens - reserve);
+        parsed.auto_budget = muse_channels;
     }
     if (parsed.thinking_budget == 0 && may_think) {  // budget 0: end thinking immediately (llama.cpp): force message + end tag
         if (close_open(parsed.prompt_text).empty()) parsed.prompt_text += think_open;
@@ -56,12 +59,104 @@ inline std::vector<uint32_t> encode_budget_force_close(const tqllm::Tokenizer & 
 }
 
 template <class ReqT>
-inline ReqT make_budget_phase1(const ReqT & parsed, const std::vector<uint32_t> & base_ids) {
+inline ReqT make_budget_phase1(const ReqT & parsed, const std::vector<uint32_t> & base_ids, bool muse_channels = false) {
     auto phase1 = parsed;
     phase1.prompt_ids = base_ids;
-    phase1.max_tokens = static_cast<uint32_t>(parsed.thinking_budget);
+    phase1.max_tokens = muse_channels ? parsed.max_tokens : static_cast<uint32_t>(parsed.thinking_budget);
     phase1.continuation = 1;
     return phase1;
+}
+
+// Muse-1.5 in-stream thinking-budget guard: lets Phase 1 decode seamlessly through `max_tokens` when `to=self`
+// already closed before `thinking_budget`, never disarms or cuts mid-header (`PendingHeader`), and cuts Phase 1
+// at a spec-invariant line break (`M=1` == `M=16`) only when `OpenBody` remains open past `thinking_budget`.
+struct ThinkingBudgetGuard {
+    uint32_t budget = 0;
+    uint32_t max_budget = 0;
+    uint32_t hard_cap = 0;
+    uint32_t next_k = 0;
+    uint32_t cut_at = 0;
+    bool armed = false;
+    bool tripped = false;
+
+    ThinkingBudgetGuard() = default;
+
+    template <class ReqT>
+    explicit ThinkingBudgetGuard(const ReqT & req, bool muse_channels = false) {
+        if (muse_channels && req.continuation == 1 && req.thinking_budget > 0 &&
+            static_cast<uint32_t>(req.thinking_budget) < req.max_tokens) {
+            budget = static_cast<uint32_t>(req.thinking_budget);
+            const uint32_t grace = (req.auto_budget && req.max_tokens > budget + 128u)
+                ? std::min<uint32_t>(64u, req.max_tokens - budget - 128u)
+                : 0u;
+            max_budget = budget + grace;
+            hard_cap = std::max<uint32_t>(budget, std::min<uint32_t>(req.max_tokens - 1u, max_budget + 16u));
+            next_k = budget;
+            armed = true;
+        }
+    }
+
+    template <class StateFn, class NewlineFn>
+    bool check(const std::vector<uint32_t> & ids, StateFn && state_fn, NewlineFn && has_nl) {
+        if (!armed || tripped || ids.size() < size_t(next_k)) return false;
+        const uint32_t hi = static_cast<uint32_t>(std::min<size_t>(ids.size(), size_t(hard_cap)));
+        while (next_k <= hi) {
+            const MuseThinkState st = state_fn(ids.data(), size_t(next_k));
+            if (st == MuseThinkState::Closed) {
+                armed = false;
+                return false;
+            }
+            if (st == MuseThinkState::OpenBody) {
+                if (next_k >= max_budget || has_nl(ids[size_t(next_k - 1u)])) {
+                    armed = false;
+                    tripped = true;
+                    cut_at = next_k;
+                    return true;
+                }
+            } else if (next_k >= hard_cap) {
+                armed = false;
+                return false;
+            }
+            ++next_k;
+        }
+        return false;
+    }
+};
+
+// The reply itself opens a thinking message when its first non-empty token (within first 3) is `think_open` (1 token).
+inline bool opens_thinking_tag(const tqllm::Tokenizer & tokenizer, const std::string & open_text,
+                               const uint32_t * ids, size_t n) {
+    if (open_text.empty() || n == 0) return false;
+    const auto open = tokenizer.encode(open_text);
+    if (open.size() != 1) return false;
+    for (size_t i = 0; i < n && i < 3; ++i) {
+        if (ids[i] == open[0]) return true;
+        if (!tokenizer.decode({ids[i]}).empty()) return false;
+    }
+    return false;
+}
+
+template <class ReqT, class OptT>
+inline bool check_thinking_budget(ThinkingBudgetGuard & guard, const tqllm::Tokenizer & tokenizer,
+                                  const ReqT & req, const OptT & so, const std::vector<uint32_t> & ids) {
+    if (!guard.armed || !so.muse_channels) return false;
+    const bool header_open = muse_prompt_left_header_open(tokenizer, req);
+    return guard.check(
+        ids,
+        [&](const uint32_t * p, size_t n) { return muse_thinking_state(tokenizer, header_open, p, n); },
+        [&](uint32_t id) { return tokenizer.decode({id}).find('\n') != std::string::npos; });
+}
+
+// A reply that ended before max_tokens with no EOS token in it: the engine stopped at end-of-sequence (or a stop rule),
+// not at the length limit. A trailing run of `limit` identical ids is the repeat guard's cut, which stays "length".
+inline bool stopped_without_eos(const std::vector<uint32_t> & gen, uint32_t max_tokens, bool ignore_eos, uint32_t limit) {
+    if (ignore_eos || gen.size() >= max_tokens) return false;
+    if (limit && gen.size() >= limit) {
+        uint32_t run = 1;
+        for (size_t i = gen.size() - 1; i > 0 && gen[i - 1] == gen.back(); --i) ++run;
+        if (run >= limit) return false;
+    }
+    return true;
 }
 
 // Check whether Phase 2 prompt (base + Phase 1 raw tokens + forced-close tokens) leaves room for at least 1 token
@@ -94,8 +189,8 @@ inline ReqT make_budget_phase2(const ReqT & parsed, const std::vector<uint32_t> 
     return phase2;
 }
 
-template <class ReqT, class ResultT, class FinishFn>
-inline ResultT combine_budget_phases(const tqllm::Tokenizer & tokenizer, const ReqT & parsed,
+template <class TokT, class ReqT, class ResultT, class FinishFn>
+inline ResultT combine_budget_phases(const TokT & tokenizer, const ReqT & parsed,
                                      const ResultT & first, const ResultT & more,
                                      const std::vector<uint32_t> & forced_ids, FinishFn finish_fn) {
     std::vector<uint32_t> all_raw = first.raw_token_ids;
@@ -119,8 +214,15 @@ inline ResultT combine_budget_phases(const tqllm::Tokenizer & tokenizer, const R
     combined.prompt_tokens = first.prompt_tokens;
     combined.cached_tokens = first.cached_tokens;
     combined.completion_tokens = first.completion_tokens + more.completion_tokens;
-    combined.prefill_ms = first.prefill_ms + more.prefill_ms;
-    combined.decode_ms = first.decode_ms + more.decode_ms;
+    if (more.cached_tokens >= first.prompt_tokens && first.prompt_tokens > 0) {
+        combined.prefill_ms = first.prefill_ms;
+        combined.decode_ms = first.decode_ms + more.prefill_ms + more.decode_ms;
+    } else {
+        combined.prefill_ms = first.prefill_ms + more.prefill_ms;
+        combined.decode_ms = first.decode_ms + more.decode_ms;
+    }
+    combined.queue_ms = (first.queue_ms >= 0.0 && more.queue_ms >= 0.0) ? (first.queue_ms + more.queue_ms) : -1.0;
+    combined.load_ms = (first.load_ms >= 0.0 && more.load_ms >= 0.0) ? (first.load_ms + more.load_ms) : -1.0;
     combined.draft_n = first.draft_n + more.draft_n;
     combined.draft_accepted = first.draft_accepted + more.draft_accepted;
     return combined;

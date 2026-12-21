@@ -1853,7 +1853,7 @@ int main() {
     test_cuda_prefix_ring_wrap(iq_path);
     test_cuda_prefix_options(iq_path);
     if (devices >= 2 && device_caps(1).mma_m16n8) {
-        const int base_port = 30000 + int(os::process_id() % 20000);
+        const int base_port = 20000 + int(os::process_id() % 10000);
         test_cuda_split(p1, 0, base_port);
         test_cuda_split(p1, 2, base_port + 1);
         test_cuda_split(p1, 4, base_port + 2);

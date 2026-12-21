@@ -26,10 +26,15 @@ class Dflash2Drafter {
 public:
     // host token ids -> out [n][hidden] BF16 on the device
     using EmbedFn = std::function<void(const std::vector<uint32_t> & tokens, __nv_bfloat16 * out, cudaStream_t)>;
+    // device token ids [n] -> out [n][hidden] BF16 on `rank` (0 on 1-GPU; 0 or 1 on TP=2), CUDA-Graph capturable
+    using EmbedDevFn = std::function<void(int rank, const uint32_t * d_tokens, int n, __nv_bfloat16 * out, cudaStream_t)>;
     // x [n][hidden] BF16 -> logits [n][vocab] FP32 (the target's full LM head)
     using HeadFn = std::function<void(const __nv_bfloat16 * x, int n, float * logits, cudaStream_t)>;
     // fused head matvec + per-column top-16 into vals [n][16], idx [n][16] (optional fast path)
     using HeadTopkFn = std::function<void(const __nv_bfloat16 * x, int n, float * vals, uint32_t * idx, void * scratch, cudaStream_t)>;
+    // TP=2 pre-replicated head top-16: x0 on rank 0 (s0), x1 already resident on rank 1 (s1), joins rank 1 -> s0
+    using HeadTopkTp2Fn = std::function<void(const __nv_bfloat16 * x0, const __nv_bfloat16 * x1, int n,
+                                             float * vals, uint32_t * idx, void * scratch0, cudaStream_t s0)>;
 
     Dflash2Drafter(const std::string & path, int target_hidden, int vocab, float eps, cudaStream_t stream,
                    int shortlist_k = 0, const uint32_t * shortlist_map = nullptr);
@@ -42,6 +47,8 @@ public:
     bool next_attn_mix() const { return next_attn_mix_; }
     int features() const { return int(layers_.size()) * hidden_; }  // per position
     int block() const { return block_; }
+    int ring() const { return ring_; }
+    int ring_capacity() const { return ring_; }
     size_t device_bytes() const { return bytes_; }
     // stop a chain at the first draft below this probability among its position's 16 best (0: always block - 1)
     void set_tau(float t) { tau_ = t; }
@@ -53,6 +60,11 @@ public:
     }
     void set_record_confs(bool on) { record_confs_ = on; }
     void set_head_topk(HeadTopkFn fn) { head_topk_ = std::move(fn); }
+    void set_embed_dev(EmbedDevFn fn) { embed_dev_ = std::move(fn); }
+    bool enable_tp2(const std::string & path, int dev0, int dev1, cudaStream_t s1, bool p2p_uva,
+                    EmbedDevFn embed_dev, HeadTopkTp2Fn head_topk_tp2);
+    bool is_tp2() const { return tp2_; }
+    size_t tp1_device_bytes() const { return tp1_.bytes; }
     const std::vector<float> & last_confs() const { return last_confs_; }
     // Several sequences (serving slots) share the weights; each has its own K/V ring. Sequence 0 exists from the start;
     // inject / draft run on the selected one.
@@ -67,6 +79,10 @@ public:
                       const std::vector<int> & ns, const std::vector<uint32_t> & pos0s);
     // a chain of up to `want` (< block) draft tokens after `anchor`, the token at position pos
     std::vector<uint32_t> draft(uint32_t anchor, uint32_t pos, int want, const EmbedFn & embed, const HeadFn & head);
+    bool can_draft_async() const { return static_cast<bool>(embed_dev_) && !noise_on_ && tau_ <= 0.f && !record_confs_; }
+    void draft_async(uint32_t anchor, uint32_t pos, int want, uint32_t * dst_block_dev0, uint32_t * dst_block_dev1,
+                     uint32_t * h_drafts_out, const EmbedFn & embed, const HeadFn & head,
+                     uint32_t * d_drafts_map0 = nullptr, uint32_t * d_block_sysmem_map0 = nullptr);
     // batched greedy chains for S sequences in one shared drafter forward + head pass
     std::vector<std::vector<uint32_t>> draft_multi(const std::vector<int> & seqs, const std::vector<uint32_t> & anchors,
                                                    const std::vector<uint32_t> & pos0s, int want,
@@ -88,11 +104,48 @@ private:
     };
     void mm(const Mat & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n);  // y [n][rows] = W x, x [n][cols]
     void mm(const Rows & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n);
+    void mm_preq(const Mat & m, __nv_bfloat16 * y, int n);
+    void mm_preq(const Rows & m, __nv_bfloat16 * y, int n);
+    void mm_tp1(const Mat & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n);
+    void mm_tp1(const Rows & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n);
     void run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head, int max_head_rows = 0);
     void * dev(size_t bytes);  // owned device allocation
+    void * dev_tp1(size_t bytes);
     void free_dev(void * p, size_t bytes);
     template <class T> void realloc_dev(T *& ptr, size_t & cap_elems, size_t need_elems);
     void inject_slice(const __nv_bfloat16 * feats, int n, uint32_t pos0);
+
+    struct PinnedIo {
+        uint32_t anchor = 0;
+        int pos[2]{0, 0};
+        uint32_t out[16]{};
+        uint32_t cand[16 * 16]{};
+        float val[16 * 16]{};
+    };
+
+    struct Tp1Rank {
+        int dev = -1;
+        cudaStream_t s = nullptr;
+        std::vector<void *> owned;
+        size_t bytes = 0;
+        std::vector<Layer> L;
+        std::vector<std::vector<__nv_bfloat16 *>> rings;
+        Rows w_kv_all;
+        const float * out_norm = nullptr;
+        __nv_bfloat16 * x = nullptr, * r = nullptr, * a = nullptr, * b = nullptr, * t = nullptr, * o = nullptr, * q = nullptr;
+        __nv_bfloat16 * act = nullptr, * dyn = nullptr, * dynf = nullptr, * te = nullptr;
+        __nv_bfloat16 * ar[2]{nullptr, nullptr};
+        __half * xh = nullptr; size_t xh_cap = 0;
+        __nv_bfloat16 * part_y = nullptr; size_t part_y_cap = 0;
+        __nv_bfloat16 * inj_g = nullptr, * inj_kv = nullptr; int inj_cap = 0;
+        float * part = nullptr;
+        uint32_t * blk_tok = nullptr;
+        int * pos = nullptr;
+        cudaEvent_t h2d_ev = nullptr, step_ev[2]{nullptr, nullptr};
+        __nv_bfloat16 * map_self[2]{nullptr, nullptr};
+        const __nv_bfloat16 * map_peer[2]{nullptr, nullptr};
+        const __nv_bfloat16 * map_inj_0 = nullptr;
+    };
 
     cudaStream_t s_;
     int hidden_ = 0, vocab_ = 0, ffn_ = 0, heads_ = 0, kvheads_ = 0, hd_ = 0, block_ = 0, group_ = 0, window_ = 0;
@@ -114,16 +167,32 @@ private:
     const __nv_bfloat16 * sel_prev_ = nullptr, * sel_next_ = nullptr;  // [vocab][rank]
     std::vector<void *> owned_;
     size_t bytes_ = 0;
+    size_t sharded_owned_begin_ = 0, sharded_owned_end_ = 0, sharded_owned_bytes_ = 0;
     // scratch
     __nv_bfloat16 * x_ = nullptr, * r_ = nullptr, * a_ = nullptr, * b_ = nullptr, * t_ = nullptr, * o_ = nullptr, * q_ = nullptr;
     __nv_bfloat16 * act_ = nullptr, * dyn_ = nullptr, * dynf_ = nullptr, * te_ = nullptr, * gate_ = nullptr;
+    __nv_bfloat16 * tp0_ar_[2]{nullptr, nullptr};
     __half * xh_ = nullptr; size_t xh_cap_ = 0;
+    void * fq4_xt_ = nullptr;
+    void * fq4_meta_ = nullptr;
     __nv_bfloat16 * part_y_ = nullptr; size_t part_y_cap_ = 0;
     float * part_ = nullptr, * logits_ = nullptr, * vals_ = nullptr, * score_ = nullptr; void * topk_scratch_ = nullptr;
     size_t topk_scratch_bytes_ = 0;
-    uint32_t * idx_ = nullptr, * tok_ = nullptr, * anchor_dev_ = nullptr, * tree_tok_ = nullptr;
+    uint32_t * idx_ = nullptr, * tok_ = nullptr, * anchor_dev_ = nullptr, * blk_tok_ = nullptr, * tree_tok_ = nullptr;
     int * pos_ = nullptr, * tree_par_ = nullptr, * tree_dep_ = nullptr;
+    PinnedIo * h_io_ = nullptr;
     HeadTopkFn head_topk_;
+    EmbedDevFn embed_dev_;
+    HeadTopkTp2Fn head_topk_tp2_;
+    bool tp2_ = false, tp2_p2p_ = false;
+    int tp_dev0_ = 0;
+    cudaEvent_t tp_fork_ev_ = nullptr, tp_join_ev_ = nullptr, tp0_step_ev_[2]{nullptr, nullptr};
+    void * h_tp_ar_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
+    void * h_tp_inj_ = nullptr;
+    __nv_bfloat16 * tp0_map_self_[2]{nullptr, nullptr};
+    const __nv_bfloat16 * tp0_map_peer_[2]{nullptr, nullptr};
+    __nv_bfloat16 * tp0_map_inj_ = nullptr;
+    Tp1Rank tp1_;
     __nv_bfloat16 * inj_g_ = nullptr, * inj_kv_ = nullptr; int inj_cap_ = 0;
     // batched multi-sequence scratch (grown on demand by draft_multi / inject_multi)
     int multi_cap_ = 0, mlogits_cap_ = 0;
@@ -144,6 +213,84 @@ private:
     __half * fp8_tmp_ = nullptr; size_t fp8_tmp_cap_ = 0;
     void * host_pin(void *& ptr, size_t & cap, size_t bytes);
     void ensure_multi(int seqs, bool need_logits);
+};
+
+// Adaptive narrow (7) vs wide (15) block-16 DFlash2 verify width selector by measured tokens / step_ms.
+class Dflash2WidthPolicy {
+public:
+    static constexpr int kNarrow = 7;
+    static constexpr int kWide = 15;
+
+    void begin(int context = 0) {
+        if (req_.served[0].n + req_.served[1].n > 0) {
+            served_.push_back({req_.context, {req_.served[0], req_.served[1]}});
+        }
+        req_ = {};
+        req_.context = context;
+        prior_[0] = prior_[1] = Mean{};
+        for (int w = 0; w < 2; ++w) {
+            long best = -1;
+            for (const auto & s : served_) {
+                const long d = s.context >= context ? long(s.context - context) : long(context - s.context);
+                if (s.time[w].n > 0 && (best < 0 || d < best)) {
+                    best = d;
+                    prior_[w] = s.time[w].one();
+                }
+            }
+        }
+    }
+
+    int choose() const {
+        const Mean t15 = req_.time[1] + prior_[1];
+        const Mean t7 = req_.time[0] + prior_[0];
+        if (t15.n == 0 || req_.steps == 0) return kWide;
+        if (t7.n == 0) return kNarrow;
+        const double e7 = 1.0 + req_.sum_min7 / req_.steps;
+        const double p7 = req_.full7 / req_.steps;
+        if (p7 > 0 && req_.tail.n == 0) return kWide;
+        if (req_.last_full_narrow && req_.tail.n * req_.tail.n < req_.full7) return kWide;
+        const double e15 = e7 + p7 * req_.tail.mean();
+        return (e15 / t15.mean() > e7 / t7.mean()) ? kWide : kNarrow;
+    }
+
+    void record(int width, int accepted, double ms) {
+        if (width != kNarrow && width != kWide) return;
+        const int wi = (width == kWide) ? 1 : 0;
+        if (req_.steps > 0) {
+            req_.time[wi].add(ms);
+            if (built_[wi]) req_.served[wi].add(ms);
+        }
+        built_[wi] = true;
+        const int m7 = accepted < kNarrow ? accepted : kNarrow;
+        req_.steps += 1.0;
+        req_.sum_min7 += m7;
+        req_.full7 += (m7 == kNarrow) ? 1.0 : 0.0;
+        if (width == kWide && accepted >= kNarrow) req_.tail.add(accepted - kNarrow);
+        req_.last_full_narrow = (width == kNarrow && accepted >= kNarrow);
+    }
+
+private:
+    struct Mean {
+        double n = 0.0, sum = 0.0;
+        void add(double v) { n += 1.0; sum += v; }
+        double mean() const { return n > 0.0 ? sum / n : 0.0; }
+        Mean operator+(const Mean & o) const { return {n + o.n, sum + o.sum}; }
+        Mean one() const { return n > 0.0 ? Mean{1.0, mean()} : Mean{}; }
+    };
+    struct Request {
+        int context = 0;
+        double steps = 0.0, sum_min7 = 0.0, full7 = 0.0;
+        Mean time[2], served[2], tail;
+        bool last_full_narrow = false;
+    };
+    struct Served {
+        int context = 0;
+        Mean time[2];
+    };
+    Request req_{};
+    Mean prior_[2]{};
+    bool built_[2]{};
+    std::vector<Served> served_;
 };
 
 }  // namespace tqllm

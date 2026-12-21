@@ -4,6 +4,7 @@
 // embedding as a BF16 range of the shard, the tokenizer keys; a folder of an unmapped architecture is not a checkpoint.
 #include "ds41_engram_norm.hpp"
 #include "gguf.hpp"
+#include "hf_arch.hpp"
 #include "hf_folder.hpp"
 #include "hf_test_util.hpp"
 #include "os_file.hpp"
@@ -477,6 +478,10 @@ int main(int argc, char ** argv) try {
     if (argc >= 3 && std::string(argv[1]) == "--real") {
         return run_real_check(argv[2], argc >= 4 ? argv[3] : "");
     }
+    // DFlash2 HF target_layer_ids are zero-based layer outputs; dflash.target_layers is one-based (Muse taps 1,13,25,37,49).
+    check(dflash2_target_layers_from_hf({1, 13, 25, 37, 49}) == std::vector<double>({2, 14, 26, 38, 50}),
+          "dflash2 HF target_layer_ids map to one-based dflash.target_layers");
+    expect_throw([] { (void)dflash2_target_layers_from_hf({-1}); }, "dflash2 negative target_layer_ids rejected");
     const fs::path dir = fs::temp_directory_path() / ("tqllm-hf-folder-" + std::to_string(::getpid()));
     fs::create_directories(dir);
     const uint64_t H = 128, V = 128, hd = 128, ff = 128;

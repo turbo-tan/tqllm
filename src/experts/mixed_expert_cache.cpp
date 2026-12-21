@@ -399,6 +399,18 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     size_t per_expert = 0;
     std::array<size_t, 3> proj_off{};
     if (all_loader) for (int p = 0; p < 3; ++p) { proj_off[size_t(p)] = per_expert; per_expert += bank->stride[p] + bank->aux_stride[p]; }
+    auto read_expert_slice = [](const ExpertPayload & pl, size_t sub_off, size_t sub_len) -> const char * {
+        if (pl.direct_file && pl.direct_file->ok() && sub_len > 0 && sub_off <= pl.bytes.size &&
+            sub_len <= pl.bytes.size - sub_off) {
+            thread_local std::vector<char> direct_buf;
+            if (direct_buf.size() < sub_len) direct_buf.resize(sub_len);
+            if (pl.direct_file->read_direct_at(direct_buf.data(), sub_len, pl.direct_offset + sub_off) ==
+                int64_t(sub_len)) {
+                return direct_buf.data();
+            }
+        }
+        return pl.bytes.data + sub_off;
+    };
     auto repack = [&](size_t first, size_t count, size_t stage_base = 0) {
         auto repack_one = [&](size_t k, int p) {
             const size_t stride = bank->stride[p], aux_stride = bank->aux_stride[p];
@@ -407,9 +419,10 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             char * dst_p = s.staging + (stage_base + k) * per_expert + proj_off[size_t(p)];
             char * dst_aux = aux_stride ? (dst_p + stride) : nullptr;
             const auto & payload = incoming[first + k].payload[p];
+            const char * raw_ptr = read_expert_slice(payload, 0, payload.bytes.size);
             const WeightFormat * wf = expert_weight_format(payload.type);
             Mat m{};
-            if (!wf->load_into(payload.bytes.data, payload.bytes.size, rows, cols, dst_p, stride, dst_aux, aux_stride, m)) {
+            if (!wf->load_into(raw_ptr, payload.bytes.size, rows, cols, dst_p, stride, dst_aux, aux_stride, m)) {
                 if (all_load_into) throw std::logic_error("mixed cache: load_into refused matching bank layout");
                 size_t at = (stage_base + k) * per_expert + proj_off[size_t(p)];
                 const size_t end = at + stride + aux_stride;
@@ -417,7 +430,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                     if (at + bytes > end) throw std::invalid_argument("mixed cache: repacked expert larger than its slot");
                     std::memcpy(s.staging + at, data, bytes); const void * where = s.staging + at; at += bytes; return where;
                 };
-                m = wf->load(std::vector<char>(payload.bytes.data, payload.bytes.data + payload.bytes.size), rows, cols, stage, nullptr);
+                m = wf->load(std::vector<char>(raw_ptr, raw_ptr + payload.bytes.size), rows, cols, stage, nullptr);
             }
             if (m.fmt != bank->matrices[p].fmt || m.type != bank->matrices[p].type)
                 throw std::invalid_argument("mixed cache: per-expert runtime format changed");
@@ -461,9 +474,10 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                 : nullptr;
             const auto & payload = incoming[idx].payload[p];
             const size_t half_raw = payload.bytes.size / 2;
+            const char * raw_ptr = read_expert_slice(payload, size_t(part) * half_raw, half_raw);
             const WeightFormat * wf = expert_weight_format(payload.type);
             Mat m{};
-            if (!wf->load_into(payload.bytes.data + size_t(part) * half_raw, half_raw, rows, cols,
+            if (!wf->load_into(raw_ptr, half_raw, rows, cols,
                                dst_p, half_w, dst_aux, half_aux, m))
                 throw std::logic_error("mixed cache: load_into refused matching bank layout");
             if (m.fmt != bank->matrices[p].fmt || m.type != bank->matrices[p].type || m.p != dst_p || m.aux != dst_aux)
@@ -478,7 +492,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         if (!pipeline && !early_dma) repack(0, incoming.size());
     }
     const bool defer_verify_heat = defer_heat && !prefill_lot && !temporary_slots;
-    const bool use_adaptive = demand_accounting && s.adaptive_heat && !host_coherent();
+    const bool use_adaptive = demand_accounting && s.adaptive_heat;
     const bool restore_policy_on_err = use_adaptive && !temporary_slots && !prefill_lot && !defer_verify_heat && !incoming.empty();
     std::vector<uint8_t> protected_slots; bool use_prob_lru = false; ExpertHeatPolicy::LayerSnapshot policy_snap;
     if (use_adaptive && !temporary_slots && !incoming.empty()) {
@@ -501,8 +515,9 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             auto * pool = s.start_repack_pool();
             if (!pool) throw std::logic_error("mixed cache: repack pool unavailable");
             pool->run(3, [&](int p) {
+                const char * raw_ptr = read_expert_slice(incoming[in_idx].payload[p], 0, gpu_raw_bytes[size_t(p)]);
                 std::memcpy(s.raw_repack.host[slot_h] + gpu_raw_off[size_t(p)],
-                            incoming[in_idx].payload[p].bytes.data, gpu_raw_bytes[size_t(p)]);
+                            raw_ptr, gpu_raw_bytes[size_t(p)]);
             });
         } else if (pipeline && in_idx % kLoaderLot == 0) {
             if (in_idx) {
@@ -529,7 +544,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         }
         int target = -1;
         double vt = 0;  // value of the current target (computed when it changes, not on every slot)
-        const bool by_heat = !host_coherent();
+        const bool by_heat = s.adaptive_heat || !host_coherent();
         bool skipped_drip = false;
         // Reclaim empty or transient scan-bypass slots (`bank->scan_transient != 0`) before evicting any
         // VRAM-exclusive resident on non-scan promotions (`!protect_scan`), preferring idle slots first.
@@ -752,15 +767,16 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             };
             if (s.staged_misses) {
                 const auto & destination = bank->matrices[p];
-                std::memcpy(s.staging + offset, payload[p].bytes.data, bank->stride[p]);
+                std::memcpy(s.staging + offset, read_expert_slice(payload[p], 0, bank->stride[p]), bank->stride[p]);
                 checked(cudaMemcpyAsync(static_cast<char *>(const_cast<void *>(destination.p)) + size_t(target) * bank->stride[p],
                         s.staging + offset, bank->stride[p], cudaMemcpyHostToDevice, up));
                 offset += bank->stride[p]; s.counters.transfer_bytes += bank->stride[p];
                 dma_issued = true; used_staging_up = true;
                 continue;
             }
+            const char * raw_ptr = read_expert_slice(payload[p], 0, payload[p].bytes.size);
             const auto m = expert_weight_format(payload[p].type)->load(
-                std::vector<char>(payload[p].bytes.data, payload[p].bytes.data + payload[p].bytes.size), rows, cols, stage, nullptr);
+                std::vector<char>(raw_ptr, raw_ptr + payload[p].bytes.size), rows, cols, stage, nullptr);
             const auto & destination = bank->matrices[p];
             if (m.fmt != destination.fmt || m.type != destination.type) throw std::invalid_argument("mixed cache: per-expert runtime format changed");
             State::tile_buf_if(s.tiled_experts, m.fmt, const_cast<char *>(static_cast<const char *>(m.p)), bank->stride[p], rows, cols);

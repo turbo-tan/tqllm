@@ -113,6 +113,14 @@ void MappedGguf::release_pages() const {
     if (folder_) return;
     mapping_->file.drop(0, mapping_->size);
 }
+void MappedGguf::prefetch_tensor(const std::string & name) const noexcept {
+    if (folder_ || replaced_.count(name)) return;
+    const auto it = file_.tensors.find(name);
+    if (it == file_.tensors.end()) return;
+    if (it->second.offset <= mapping_->size && it->second.bytes <= mapping_->size - it->second.offset) {
+        mapping_->file.prefetch(size_t(it->second.offset), size_t(it->second.bytes));
+    }
+}
 bool MappedGguf::discard_pages() const noexcept { return folder_ ? true : discard_pages({mapping_->data,mapping_->size}); }
 bool MappedGguf::discard_pages(GgufBytes bytes) const noexcept {
     if (folder_) return true;

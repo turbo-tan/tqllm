@@ -101,6 +101,15 @@ int main() {
     expect(!tqllm::exact_conflicts(parse({"--gdn-state", "f16"}), false, false, no_env).empty(), "--gdn-state f16 is not exact");
     expect(throws({"--prefill-reserve-mb", "-5"}), "negative --prefill-reserve-mb rejected");
     expect(throws({"--prefill-chunk"}), "missing value rejected");
+    expect(!d.reduced_context_consented && d.fit_lossy,
+           "reduced_context_consented defaults to false until explicitly consented");
+    expect(parse({"--allow-reduced-context"}).reduced_context_consented,
+           "--allow-reduced-context sets reduced_context_consented=true");
+    expect(parse({"-fitl", "on"}).reduced_context_consented &&
+           parse({"--fit-lossy", "on"}).reduced_context_consented,
+           "explicit -fitl on / --fit-lossy on sets reduced_context_consented=true");
+    expect(!parse({"--allow-reduced-context", "-fitl", "off"}).reduced_context_consented,
+           "-fitl off clears reduced_context_consented");
     std::printf(fail ? "ENGINE_OPTIONS FAIL\n" : "ENGINE_OPTIONS PASS\n");
     return fail ? 1 : 0;
 }

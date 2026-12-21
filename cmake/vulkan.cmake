@@ -61,7 +61,14 @@ set(TQ_VK_SHADERS
   "embed_q8_0|embed|FMT=8|3|8" "embed_q4_k|embed|FMT=12|3|8" "embed_q5_k|embed|FMT=13|3|8" "embed_q6_k|embed|FMT=14|3|8"
   "norm|norm||3|32" "rope|rope||2|16" "kv_store|kv_store||5|4" "attention|attention||5|20" "attention_split|attention_split||5|24" "attention_merge|attention_merge||4|16"
   "attention_split_qsa|attention_split|QSA=1|6|32" "attention_merge_qsa|attention_merge|QSA=1|4|20"
-  "gdn_conv|gdn_conv||4|8" "gdn_delta|gdn_delta||7|20" "gdn_out|gdn_out||3|8" "silu_mul|silu_mul||2|4" "moe_combine|moe_combine||6|8" "moe_combine_batch|moe_combine_batch||4|12" "kq_gemm_q4_k|kq_gemm|FMT=12|7|16" "kq_gemm_q5_k|kq_gemm|FMT=13|7|16" "kq_gemm_q6_k|kq_gemm|FMT=14|7|16" "kq_rows_q4_k|kq_rows|FMT=12|7|16" "kq_rows_q5_k|kq_rows|FMT=13|7|16" "kq_rows_q6_k|kq_rows|FMT=14|7|16" "argmax|argmax||4|12")
+  "gdn_conv|gdn_conv||4|8" "gdn_delta|gdn_delta||7|20" "gdn_out|gdn_out||3|8" "silu_mul|silu_mul||2|4" "moe_combine|moe_combine||6|8" "moe_combine_batch|moe_combine_batch||4|12" "kq_gemm_q4_k|kq_gemm|FMT=12|7|16" "kq_gemm_q5_k|kq_gemm|FMT=13|7|16" "kq_gemm_q6_k|kq_gemm|FMT=14|7|16" "kq_rows_q4_k|kq_rows|FMT=12|7|16" "kq_rows_q5_k|kq_rows|FMT=13|7|16" "kq_rows_q6_k|kq_rows|FMT=14|7|16" "argmax|argmax||4|12"
+  "mvtqt_r1|matvec_tqt|KB=8,ROWS=1|4|16" "mvtqt_r2|matvec_tqt|KB=8,ROWS=2|4|16" "mvtqt_r4|matvec_tqt|KB=8,ROWS=4|4|16"
+  "mvtqt3_r1|matvec_tqt|KB=6,ROWS=1|4|16" "mvtqt3_r2|matvec_tqt|KB=6,ROWS=2|4|16" "mvtqt3_r4|matvec_tqt|KB=6,ROWS=4|4|16"
+  "gemm_tqt|gemm|FMT=306,SMASK=7u,SMUL=4u|3|28" "gemm64_tqt|gemm|FMT=306,BNT=64,SMASK=7u,SMUL=4u|3|28"
+  "gemm_tqt3|gemm|FMT=308,SMASK=7u,SMUL=4u|3|28" "gemm64_tqt3|gemm|FMT=308,BNT=64,SMASK=7u,SMUL=4u|3|28"
+  "muse_rot128|muse_ops|MODE=1|2|16" "muse_swiglu|muse_ops|MODE=2|3|16" "muse_add|muse_ops|MODE=3|2|8"
+  "muse_rope|muse_ops|MODE=4|3|20" "muse_kv_store|muse_ops|MODE=5|5|12" "muse_softcap|muse_ops|MODE=6|1|12"
+  "muse_attn_split|muse_attn|MODE=1|5|28" "muse_attn_merge|muse_attn|MODE=2|4|16" "muse_attn_prefill|muse_attn|MODE=3|6|24")
 set(TQ_VK_HEADERS)
 set(TQ_VK_INCLUDES "")
 set(TQ_VK_TABLE "")
@@ -83,7 +90,7 @@ foreach(entry IN LISTS TQ_VK_SHADERS)
   add_custom_command(OUTPUT ${out}
     COMMAND ${TQLLM_GLSLANG} -V --target-env vulkan1.2 -S comp ${flags} -I${TQ_VK_SRC}/shaders --vn spv_${name} -o ${out}
             ${TQ_VK_SRC}/shaders/${source}.comp
-    DEPENDS ${TQ_VK_SRC}/shaders/${source}.comp ${TQ_VK_SRC}/shaders/common.glsl ${TQ_VK_SRC}/shaders/qsa_select.glsl ${TQ_VK_SRC}/shaders/quant.glsl ${TQ_VK_SRC}/shaders/iq.glsl
+    DEPENDS ${TQ_VK_SRC}/shaders/${source}.comp ${TQ_VK_SRC}/shaders/common.glsl ${TQ_VK_SRC}/shaders/qsa_select.glsl ${TQ_VK_SRC}/shaders/quant.glsl ${TQ_VK_SRC}/shaders/iq.glsl ${TQ_VK_SRC}/shaders/tqt.glsl
     COMMENT "SPIR-V ${name}" VERBATIM)
   list(APPEND TQ_VK_HEADERS ${out})
   string(APPEND TQ_VK_INCLUDES "#include \"${name}.spv.h\"\n")
@@ -94,7 +101,7 @@ file(CONFIGURE OUTPUT ${TQ_VK_GEN}/vk_shader_table.inc CONTENT "${TQ_VK_TABLE}")
 add_custom_target(tqvk_shaders DEPENDS ${TQ_VK_HEADERS})
 # the backend's sources go into tqllm itself: register_builtin_engines() (builtin_vulkan.cpp) is called by registry.cpp
 set(TQLLM_VULKAN_SOURCES src/models/inkling2/loop/inkling2_gguf.cpp src/experts/cpu_moe.cpp src/experts/cpu_kquant.cpp ${TQ_VK_SRC}/vk_device.cpp ${TQ_VK_SRC}/vk_shaders.cpp src/formats/weight/tqsense.cpp ${TQ_VK_SRC}/vk_iq.cpp ${TQ_VK_SRC}/engine_qwen4_vulkan.cpp ${TQ_VK_SRC}/engine_vulkan.cpp
-    ${TQ_VK_SRC}/builtin_vulkan.cpp ${TQ_VK_SRC}/engine_inkling_vulkan.cpp)
+    ${TQ_VK_SRC}/builtin_vulkan.cpp ${TQ_VK_SRC}/engine_inkling_vulkan.cpp ${TQ_VK_SRC}/engine_muse_vulkan.cpp)
 target_sources(tqllm PRIVATE ${TQLLM_VULKAN_SOURCES} src/engine/model.cpp src/engine/registry.cpp src/formats/weight/dequant.cpp
                src/core/gguf_mapped.cpp)
 add_dependencies(tqllm tqvk_shaders)
@@ -121,6 +128,14 @@ if(BUILD_TESTING)
   target_link_libraries(test-vulkan-qwen4-split-load PRIVATE tqllm)
   add_test(NAME vulkan-qwen4-split-load COMMAND test-vulkan-qwen4-split-load)
   set_tests_properties(vulkan-qwen4-split-load PROPERTIES SKIP_RETURN_CODE 77 LABELS vulkan)
+  # Muse-Glimmer-1.5 Vulkan engine (TQT3 / TQT / Q8_0, SWA ring + global NoPE, VRAM->GTT spill) vs MuseCpu FP32 oracle
+  add_executable(test-muse-vulkan tests/muse_vulkan.cpp src/models/muse/glimmer/muse_cpu.cpp)
+  target_include_directories(test-muse-vulkan PRIVATE ${TQ_VK_SRC} ${TQ_VK_GEN} ${CMAKE_CURRENT_SOURCE_DIR}/src
+                             ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight
+                             ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(test-muse-vulkan PRIVATE tqllm)
+  add_test(NAME muse-vulkan COMMAND test-muse-vulkan)
+  set_tests_properties(muse-vulkan PROPERTIES SKIP_RETURN_CODE 77 LABELS vulkan)
 endif()
 # the OpenAI-compatible server over the Vulkan engine (tools/tqserve.cpp: its CUDA parts are under TQLLM_WITH_CUDA)
 add_executable(tqserve tools/tqserve.cpp)

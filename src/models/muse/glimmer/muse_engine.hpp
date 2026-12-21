@@ -6,10 +6,13 @@
 #include "dev_alloc.cuh"
 #include "dflash2_drafter.hpp"
 #include "engine.hpp"
+#include "fp8_gemm.cuh"
 #include "int8_gemm.cuh"
 #include "layer_split.hpp"
 #include "muse_arch.hpp"
 #include "muse_kernels.cuh"
+#include "muse_vmm_kv.hpp"
+#include "nvfp4_dense_mma.cuh"
 #include "quant_kernels.cuh"
 #include "token_sampling.hpp"
 #include "tqllm/tokenizer.hpp"
@@ -112,16 +115,44 @@ struct DevCtx {
     cublasHandle_t blas = nullptr;
     cudaEvent_t ready_ev = nullptr;
     cudaEvent_t done_ev = nullptr;
+    cudaEvent_t step_ev[2]{nullptr, nullptr};
+    cudaEvent_t amax_ev[2]{nullptr, nullptr};
     std::vector<Buf> pool;
-    Buf x, norm, qkvg, q, attn, proj, gate_up, mlp;
+    Buf x, norm, qkvg, q, attn, proj, proj2, peer_proj, gate_up, mlp;
     Buf xh, gemm_w, gemm_c, part, dpos;
+    Buf fq4_xt, fq4_meta;
     std::unique_ptr<tqllm_cuda::Int8Gemm> i8;
+    std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8;
+    std::vector<std::unique_ptr<tqllm_cuda::Nvfp4LtMeta>> lt_meta;
     Buf i8_sw;
     size_t gemm_w_elems = 0;
-    int i8_min_n = 256;
+    int i8_min_n = 17;
     std::vector<uint32_t> local_tap_layers;
     Buf feat_stage;
     std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs;
+    std::set<std::tuple<int, int, int>> failed_graphs;
+
+    // TP=2 per-rank sharded weights, KV planes, and head/drafter scratch.
+    Mat tp_embd, tp_head;
+    Buf tp_out_norm, tp_tokens;
+    std::vector<LayerWeights> tp_layers;
+    std::vector<Buf> tp_kc, tp_vc, tp_kc_s, tp_vc_s;
+    Buf tp_hlog, tp_peer_hlog, tp_part_v, tp_part_i, tp_best_v, tp_best_i;
+    Buf tp_proj_f32[2], tp_amax_self[2];
+    Buf tp_dfl_x, tp_dfl_log, tp_dfl_v, tp_dfl_i, tp_dfl_scr;
+    bf16 * tp_map_self[2]{nullptr, nullptr};
+    const bf16 * tp_map_peer[2]{nullptr, nullptr};
+    float * tp_map_amax_self[2]{nullptr, nullptr};
+    const float * tp_map_amax_peer[2]{nullptr, nullptr};
+    int16_t * tp_map_q16_self[2]{nullptr, nullptr};
+    const int16_t * tp_map_q16_peer[2]{nullptr, nullptr};
+    float * tp_map_q16s_self[2]{nullptr, nullptr};
+    const float * tp_map_q16s_peer[2]{nullptr, nullptr};
+    float * tp_map_best_v = nullptr;
+    uint32_t * tp_map_best_i = nullptr;
+    bf16 * tp_map_dfl_x = nullptr;
+    float * tp_map_dfl_v1 = nullptr;
+    uint32_t * tp_map_dfl_i1 = nullptr;
 };
 
 struct MuseEngine;
@@ -140,6 +171,8 @@ struct ScopedRank {
 struct MuseEngine final : Engine {
     MuseHparams hp;
     uint32_t context_ = 0;
+    int slots_ = 1;
+    int cur_slot_ = 0;
     int rows_ = 512;
     int swa_ring_ = 0;
     std::string kv_format_opt_;
@@ -148,6 +181,10 @@ struct MuseEngine final : Engine {
     size_t kv_total_bytes_ = 0;
 
     bool split_layers_ = false;
+    bool split_tp_ = false;
+    bool tp_mode_ = false;
+    bool p2p_uva_ = false;
+    bool fast_greedy_head_ = false;
     std::vector<uint32_t> split_at_;
     std::vector<int> device_override_;
     std::vector<DevCtx> devs_;
@@ -160,8 +197,6 @@ struct MuseEngine final : Engine {
     Mat embd_, head_;
     Buf out_norm_;
     std::vector<LayerWeights> layer_;
-    std::vector<Buf> kc_, vc_;
-    std::vector<Buf> kc_s_, vc_s_;
     Buf tokens_;
     Buf xf_, logits_, vlog_;
     Buf amax_, amax_v_, amax_i_, verify_amax_;
@@ -169,11 +204,22 @@ struct MuseEngine final : Engine {
     uint32_t * h_tokens_ = nullptr;
     uint32_t * h_amax_ = nullptr;
     uint32_t * h_verify_amax_ = nullptr;
+    uint32_t * d_verify_amax_map_ = nullptr;
+    void * h_tp_proj_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
+    void * h_tp_amax_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
+    void * h_tp_q16_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
+    void * h_tp_q16s_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
+    float * h_tp_best_v_ = nullptr;
+    uint32_t * h_tp_best_i_ = nullptr;
+    float * h_tp_hlog1_ = nullptr;
+    void * h_tp_dfl_x_ = nullptr;
+    float * h_tp_dfl_v1_ = nullptr;
+    uint32_t * h_tp_dfl_i1_ = nullptr;
     bool host_stage_busy_ = false;
     bool decode_warmed_ = false;
     std::set<std::pair<int, int>> warmed_graphs_;
     std::string kernels_tag_;
-    std::vector<uint32_t> cached_;
+    int continuation_ = 0;
     struct Gen {
         uint32_t tok = 0, pos = 0, count = 0;
         std::vector<uint32_t> out;
@@ -181,10 +227,34 @@ struct MuseEngine final : Engine {
         std::chrono::steady_clock::time_point t1;
         uint64_t prefill_us = 0, steps = 0;
         uint64_t draft_proposed = 0, draft_accepted = 0;
-    } gen_;
-    SamplingParams sp_;
-    bool ignore_eos_ = false;
-    std::mt19937_64 rng_{0};
+    };
+    struct SlotState {
+        std::vector<MuseVmmBuffer> kc, vc;
+        std::vector<MuseVmmBuffer> kc_s, vc_s;
+        std::vector<uint32_t> cached;
+        std::vector<uint32_t> held_seq;
+        size_t held_plen = 0;
+        uint32_t cont_committed = 0;
+        Gen gen;
+        SamplingParams sp;
+        bool ignore_eos = false;
+        bool cut = false;
+        std::mt19937_64 rng{0};
+        Dflash2WidthPolicy width_policy;
+        std::vector<PendingImage> mm_pending;
+    };
+    std::vector<SlotState> slot_;
+    SlotState & sl() { return slot_[size_t(cur_slot_)]; }
+    const SlotState & sl() const { return slot_[size_t(cur_slot_)]; }
+    SlotState & sl(int s) { return slot_.at(size_t(s)); }
+    const SlotState & sl(int s) const { return slot_.at(size_t(s)); }
+
+    struct BatchSeg {
+        int slot = 0;
+        int off = 0;
+        int n = 0;
+        uint32_t pos = 0;
+    };
 
     // DFlash2 speculative decoding drafter (-md), hosted on last_rank().
     std::unique_ptr<Dflash2Drafter> drafter_;
@@ -194,35 +264,56 @@ struct MuseEngine final : Engine {
     Buf dfl_tok_;
     Buf dfl_emb_0_;
     uint32_t * h_dfl_tok_ = nullptr;
+    uint32_t * d_dfl_tok_map_ = nullptr;
     int max_drafts_ = 0;
+    bool fixed_drafts_ = false;
+    bool skip_feat_tap_ = false;
     int feat_rows_ = 0;
+    bool capture_feat_ = true;
 
     // Multimodal prompt-image seam (implemented in muse_input.cpp when TQLLM_MUSE_HAS_INPUT is set).
-    std::vector<PendingImage> mm_pending_;
     Buf mm_img_;
     size_t mm_img_rows_ = 0;
 
     DevCtx & cur() { return devs_[size_t(active_rank_)]; }
     const DevCtx & cur() const { return devs_[size_t(active_rank_)]; }
     int last_rank() const { return int(devs_.size()) - 1; }
+    int head_rank() const { return tp_mode_ ? 0 : last_rank(); }
+    int drafter_rank() const { return tp_mode_ ? 0 : last_rank(); }
 
     MuseEngine(const std::string & path, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
-               const std::vector<int> & device_override = {});
+               const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1);
     MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
-               const std::vector<int> & device_override = {});
+               const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1);
     ~MuseEngine() override;
 
     void init_from_gguf(const GgufFile & f, const std::string & draft = {});
     void plan_devices_and_kv(const GgufFile & f, const std::string & draft);
+    bool can_tp2(const GgufFile & f) const;
+    void load_tp(const GgufFile & f);
+    void allocate_tp();
+    Dflash2Drafter::HeadTopkFn dfl_head_topk_1gpu();
+    Dflash2Drafter::HeadTopkFn dfl_head_topk_tp();
+    Dflash2Drafter::HeadTopkTp2Fn dfl_head_topk_tp2();
+    Dflash2Drafter::EmbedDevFn dfl_embed_dev();
+    void embed_gather_mat(const Mat & emb, const uint32_t * dtok, int n, bf16 * out);
+    void forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, int seq_hint, bool head, bool all_rows,
+                               bool need_full_logits, uint32_t pos, bool load_rank1_tok = false);
+    void forward_tp_body(int n, int seq_hint, bool head, bool all_rows, bool need_full_logits, uint32_t pos,
+                         bool load_rank1_tok = false);
+    void forward_tp(const uint32_t * ids, int n, uint32_t pos, bool head, bool all_rows);
     void copy_rank_to_rank(int src_r, const void * src_ptr, int dst_r, void * dst_ptr, size_t bytes);
     void gather_remote_dflash_features(int n);
     void open_drafter(const std::string & path);
     Dflash2Drafter::EmbedFn dfl_embed();
     Dflash2Drafter::HeadFn dfl_head();
+    Dflash2Drafter::HeadTopkFn dfl_head_topk_nvf4();
+    void ensure_slot_kv(int s, uint32_t end_pos);
+    void shrink_slot_kv(int s, uint32_t keep_pos);
     void cleanup_cuda();
     const void * put_raw(const void * h, size_t bytes);
     Upload uploader();
@@ -239,14 +330,16 @@ struct MuseEngine final : Engine {
     void embed_gather(const uint32_t * dtok, int n, bf16 * out);
     void prep_input(Basis b, const bf16 * x, int cols, int n);
     void gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * output, int n);
-    void linear_prepared(const Mat & m, const bf16 * fallback_in, bf16 * output, int n, mk::PrepOut prepared_mode);
-    void linear(const Mat & m, const bf16 * input, bf16 * output, int n, const bf16 * & xh_src, Basis & xh_basis);
+    void linear_prepared(const Mat & m, const bf16 * fallback_in, bf16 * output, int n, mk::PrepOut prepared_mode, bool exact_verify = false);
+    void linear(const Mat & m, const bf16 * input, bf16 * output, int n, const bf16 * & xh_src, Basis & xh_basis, bool exact_verify = false);
     void linear_head_prepared(const bf16 * last_bf16, mk::PrepOut mode);
     void linear_head_verify_prepared(const bf16 * rows_bf16, mk::PrepOut mode, int n);
     void forward_rank_body(int r, int n, int seq_hint, bool head, bool all_rows, uint32_t pos);
     void forward(const uint32_t * ids, int n, uint32_t pos, bool head, bool all_rows = false);
+    void forward_batched(const uint32_t * ids, int total_n, const std::vector<BatchSeg> & segs);
     void run(const uint32_t * ids, int n, uint32_t pos, bool head);
     uint32_t read_greedy_amax();
+    uint32_t pick_host_logits(SlotState & st, const float * h, const std::vector<uint32_t> & recent);
     uint32_t pick(const std::vector<uint32_t> & recent);
 
     // Chunk-image injection seam for M2 muse_input.cpp.
@@ -258,21 +351,30 @@ struct MuseEngine final : Engine {
     const float * verify_logits() const override { return vlog_.p ? vlog_.as<float>() : nullptr; }
     bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) override;
     std::string kernels() const override { return kernels_tag_; }
+    int slots() const override { return slots_; }
+    bool has_drafter() const override { return drafter_ != nullptr; }
     bool incremental() const override { return true; }
-    bool has_chunked_prefill() const override { return true; }
-    void set_ignore_eos(bool on) override { ignore_eos_ = on; }
+    bool has_chunked_prefill() const override { return slots_ == 1; }
+    void select_slot(int s) override;
+    void set_ignore_eos(bool on) override { sl().ignore_eos = on; }
+    void set_continuation(int phase) override;
     void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override;
     void set_penalties(float repeat, float frequency) override;
-    uint32_t prefix_reuse(int, const std::vector<uint32_t> & p) const override;
+    uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const override;
     using Engine::share_kept;
     bool share_kept(const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
     void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override;
     bool spec_advance() override;
+    void spec_step(const int * ids, int n, bool * done) override;
+    void spec_abort(int s) override;
+    void spec_stop() override;
+    bool spec_cut(int s) const override { return s >= 0 && s < slots_ && slot_[size_t(s)].cut; }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override;
-    const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
+    const std::vector<uint32_t> & spec_tokens(int s) const override { return slot_.at(size_t(s)).gen.out; }
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override;
+    void verify_dev(int n, uint32_t pos, const uint32_t * h_drafts, uint32_t anchor, uint32_t * next);
     void commit(int) override {}
     void synchronize() override;
     uint32_t layers() const override { return hp.n_layer; }
@@ -289,6 +391,7 @@ struct MuseEngine final : Engine {
 std::unique_ptr<Engine> make_muse_engine_gguf(const GgufFile & f, const std::string & tokenizer, uint32_t context,
                                               const std::string & draft = {}, const std::string & kv_format = {},
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
-                                              const std::vector<int> & device_override = {});
+                                              const std::vector<int> & device_override = {}, bool split_tp = false,
+                                              int slots = 1);
 
 }  // namespace tqllm

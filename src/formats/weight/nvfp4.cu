@@ -168,4 +168,36 @@ void nvfp4_matvec(const uint8_t * w, const uint8_t * sc, float gscale, const __n
                 nvfp4_matvec_k<1><<<grid, 256, 0, s>>>(w, sc, gscale, x + int64_t(c0) * k, y + int64_t(c0) * rows, rows, k);
     }
 }
+
+namespace {
+__global__ void __launch_bounds__(64) embed_multi_nvfp4g_k(const uint8_t * __restrict__ w,
+                                                           const uint32_t * __restrict__ dtok,
+                                                           __nv_bfloat16 * __restrict__ y,
+                                                           int k) {
+    const int b = int(blockIdx.x);
+    const int tok_i = int(blockIdx.y);
+    const int tid = int(threadIdx.x);
+    const int nb = k >> 7;
+    const uint32_t row = dtok[tok_i];
+    const uint8_t * blk = w + (int64_t(row) * nb + b) * 76;
+    const float g = *reinterpret_cast<const float *>(blk);
+    __nv_fp8_e4m3 s8;
+    s8.__x = blk[4 + (tid >> 3)];
+    const float sc = float(s8) * g;
+    const uint8_t q = blk[12 + tid];
+    const float v0 = E2M1[q & 15u] * sc;
+    const float v1 = E2M1[q >> 4] * sc;
+    *reinterpret_cast<__nv_bfloat162 *>(y + int64_t(tok_i) * k + b * 128 + 2 * tid) =
+        __floats2bfloat162_rn(v0, v1);
+}
+}  // namespace
+
+void embed_multi_nvfp4g(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t s) {
+    if (n <= 0) return;
+    if (!w || !dtok || !y || k <= 0 || (k & 127)) {
+        throw std::invalid_argument("embed_multi_nvfp4g: invalid shape");
+    }
+    embed_multi_nvfp4g_k<<<dim3(unsigned(k >> 7), unsigned(n)), 64, 0, s>>>(
+        static_cast<const uint8_t *>(w), dtok, y, k);
+}
 }  // namespace tqllm_cuda

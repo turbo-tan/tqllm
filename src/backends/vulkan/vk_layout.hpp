@@ -39,4 +39,20 @@ inline uint32_t q8_d_word(size_t blocks) {
     if (blocks * 34 / 4 > UINT32_MAX) throw std::invalid_argument("Q8_0 split layout: block count");
     return uint32_t(blocks * 32 / 4);
 }
+// TQT / TQT3 / TQT2 (2 + sb bytes per 128 weights, sb = KB * 8 in {64, 48, 32}, all multiples of 16 bytes):
+// split into [blocks][sb] stream bytes (16-byte aligned), then [blocks] FP16 scales (padded to whole 32-bit words).
+inline std::vector<unsigned char> tqt_split(const unsigned char * src, size_t blocks, size_t sb) {
+    const size_t gb = 2 + sb;
+    std::vector<unsigned char> out((blocks * gb + 3) / 4 * 4);
+    unsigned char * qs = out.data(), * d = qs + blocks * sb;
+    for (size_t b = 0; b < blocks; ++b, src += gb) {
+        std::memcpy(d + b * 2, src, 2);
+        std::memcpy(qs + b * sb, src + 2, sb);
+    }
+    return out;
+}
+inline uint32_t tqt_d_word(size_t blocks, size_t sb) {
+    if ((blocks * (2 + sb) + 3) / 4 > UINT32_MAX) throw std::invalid_argument("TQT split layout: block count");
+    return uint32_t(blocks * sb / 4);
+}
 }  // namespace tqllm::vk

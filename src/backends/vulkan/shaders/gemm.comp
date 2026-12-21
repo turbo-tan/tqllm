@@ -11,8 +11,12 @@
 #define Q6S_SCALES p.q6_scales
 #define Q6S_D p.q6_d
 #define Q8S_D p.q6_d
+#define TQT_D p.q6_d
 layout(push_constant) uniform Push { uint cols, rows, row_words, n, accumulate, q6_scales, q6_d; } p;
 #include "common.glsl"
+#if FMT == 306 || FMT == 308
+#include "tqt.glsl"
+#endif
 layout(local_size_x = 256) in;
 layout(std430, binding = 0) readonly buffer W1 { uint w32[]; };
 layout(std430, binding = 0) readonly buffer W2 { uvec2 w64[]; };
@@ -107,6 +111,18 @@ void load_step(inout Raw r, uint base, uint c0) {
     r.h = w128[(base + c0) / 4u];
     r.e = w128[(base + c0) / 4u + 1u].xy;
     r.q = w128[(base + c0) / 4u + 1u].zw;
+#elif FMT == 306
+    const uint blk = base + (c0 >> 7), wi = (c0 & 127u) >> 3, wb = blk * 16u;
+    r.q.x = w32[wb + wi];
+    r.q.y = w32[wb + ((wi + 1u) & 15u)];
+    r.d = w32[TQT_D + (blk >> 1)];
+    r.dh = blk & 1u;
+#elif FMT == 308
+    const uint blk = base + (c0 >> 7), p0 = (c0 & 127u) >> 1, wi = (p0 * 6u) >> 5, wb = blk * 12u;
+    r.q.x = w32[wb + wi];
+    r.q.y = w32[wb + (wi + 1u < 12u ? wi + 1u : 0u)];
+    r.d = w32[TQT_D + (blk >> 1)];
+    r.dh = blk & 1u;
 #endif
 }
 // the raw data of the step at column kc (re-loading the block data when the step is among the first `ahead` of a block,
@@ -171,6 +187,25 @@ void decode(Raw r, uint c0, out float v[8]) {
         v[i] = uintBitsToFloat(r.h[i]);
         v[4u + i] = i < 2u ? uintBitsToFloat(r.e[i]) : uintBitsToFloat(r.q[i - 2u]);
     }
+#elif FMT == 306
+    const float d = unpackHalf2x16(r.d >> (16u * r.dh)).x;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint bit = 8u * i;
+        const uint win = (bit == 0u) ? r.q.x : ((r.q.x >> bit) | (r.q.y << (32u - bit)));
+        const vec2 pr = tqt_pair(win);
+        v[2u * i] = d * pr.x;
+        v[2u * i + 1u] = d * pr.y;
+    }
+#elif FMT == 308
+    const float d = unpackHalf2x16(r.d >> (16u * r.dh)).x;
+    const uint sh = (((c0 & 127u) >> 1) * 6u) & 31u;
+    for (uint i = 0u; i < 4u; ++i) {
+        const uint bit = sh + 6u * i;
+        const uint win = (bit == 0u) ? r.q.x : ((bit < 32u) ? ((r.q.x >> bit) | (r.q.y << (32u - bit))) : (r.q.y >> (bit - 32u)));
+        const vec2 pr = tqt_pair(win);
+        v[2u * i] = d * pr.x;
+        v[2u * i + 1u] = d * pr.y;
+    }
 #endif
 }
 
@@ -210,6 +245,8 @@ void main() {
     const uint base = lrow * p.cols;
 #elif FMT == 30
     const uint base = lrow * (p.cols / 2u);
+#elif FMT == 306 || FMT == 308
+    const uint base = lrow * (p.cols / 128u);
 #else
     const uint base = lrow * p.row_words;
 #endif

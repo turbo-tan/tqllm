@@ -23,6 +23,98 @@ inline size_t device_free_bytes(size_t * total_out = nullptr) {
     return usable_free_bytes(fr, tot, integrated != 0, text);
 }
 
+// Per-process GPU VRAM reported by NVML for this process on the active CUDA device (matching
+// `nvidia-smi --query-compute-apps=pid,used_gpu_memory`), or 0 when NVML / per-process accounting is unavailable.
+inline size_t device_process_used_bytes() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    char pci[64] = {};
+    if (cudaDeviceGetPCIBusId(pci, sizeof(pci), dev) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    struct NvmlApi {
+        void * lib = nullptr;
+        int (*get_handle)(const char *, void **) = nullptr;
+        int (*get_procs_v3)(void *, unsigned int *, void *) = nullptr;
+        int (*get_procs_v2)(void *, unsigned int *, void *) = nullptr;
+        bool ok = false;
+        NvmlApi() {
+            lib = os::load_library("libnvidia-ml.so.1");
+            if (!lib) lib = os::load_library("nvml.dll");
+            if (!lib) return;
+            auto init = reinterpret_cast<int (*)()>(os::library_symbol(lib, "nvmlInit_v2"));
+            if (!init) init = reinterpret_cast<int (*)()>(os::library_symbol(lib, "nvmlInit"));
+            get_handle = reinterpret_cast<int (*)(const char *, void **)>(
+                os::library_symbol(lib, "nvmlDeviceGetHandleByPciBusId_v2"));
+            get_procs_v3 = reinterpret_cast<int (*)(void *, unsigned int *, void *)>(
+                os::library_symbol(lib, "nvmlDeviceGetComputeRunningProcesses_v3"));
+            get_procs_v2 = reinterpret_cast<int (*)(void *, unsigned int *, void *)>(
+                os::library_symbol(lib, "nvmlDeviceGetComputeRunningProcesses_v2"));
+            if (!get_procs_v2) {
+                get_procs_v2 = reinterpret_cast<int (*)(void *, unsigned int *, void *)>(
+                    os::library_symbol(lib, "nvmlDeviceGetComputeRunningProcesses"));
+            }
+            ok = init && get_handle && (get_procs_v3 || get_procs_v2) && init() == 0;
+        }
+    };
+    static NvmlApi nvml;
+    if (!nvml.ok) return 0;
+    void * handle = nullptr;
+    if (nvml.get_handle(pci, &handle) != 0 || !handle) return 0;
+    const unsigned int self_pid = static_cast<unsigned int>(os::process_id());
+    constexpr unsigned long long kNotAvail = ~0ULL;
+    if (nvml.get_procs_v3) {
+        struct ProcV3 {
+            unsigned int pid;
+            unsigned long long used_bytes;
+            unsigned int gi;
+            unsigned int ci;
+        };
+        unsigned int count = 64;
+        std::vector<ProcV3> list(count);
+        int rc = nvml.get_procs_v3(handle, &count, list.data());
+        if (rc == 7 && count > list.size()) {  // NVML_ERROR_INSUFFICIENT_SIZE == 7
+            list.resize(count + 8);
+            count = static_cast<unsigned int>(list.size());
+            rc = nvml.get_procs_v3(handle, &count, list.data());
+        }
+        if (rc == 0) {
+            for (unsigned int i = 0; i < count && i < list.size(); ++i) {
+                if (list[i].pid == self_pid && list[i].used_bytes != kNotAvail) {
+                    return static_cast<size_t>(list[i].used_bytes);
+                }
+            }
+            return 0;
+        }
+    }
+    if (nvml.get_procs_v2) {
+        struct ProcV2 {
+            unsigned int pid;
+            unsigned long long used_bytes;
+        };
+        unsigned int count = 64;
+        std::vector<ProcV2> list(count);
+        int rc = nvml.get_procs_v2(handle, &count, list.data());
+        if (rc == 7 && count > list.size()) {
+            list.resize(count + 8);
+            count = static_cast<unsigned int>(list.size());
+            rc = nvml.get_procs_v2(handle, &count, list.data());
+        }
+        if (rc == 0) {
+            for (unsigned int i = 0; i < count && i < list.size(); ++i) {
+                if (list[i].pid == self_pid && list[i].used_bytes != kNotAvail) {
+                    return static_cast<size_t>(list[i].used_bytes);
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 // Measure sustained pinned-host -> device PCIe H2D bandwidth (~15 ms on discrete GPUs).
 // Returns fallback_gbps on host-coherent GPUs (e.g. GB10) or if any allocation/copy probe fails.
 // Always synchronizes `ps` before freeing temporary buffers so partial async copy failures never

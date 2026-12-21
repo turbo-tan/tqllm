@@ -11,6 +11,7 @@
 #include "muse_cpu.hpp"
 #include "muse_engine.hpp"
 #include "muse_kernels.cuh"
+#include "muse_vmm_kv.hpp"
 #include "platform/os_file.hpp"
 
 #include <cuda_fp16.h>
@@ -764,7 +765,7 @@ int check_prep_tq4_rot128_bit_exact() {
     auto * dag = dev_bf16(det_values(n_q, 710, 0.5f));
     float * d_part = nullptr;
     int * d_pos = nullptr;
-    cudaMalloc(&d_part, size_t(nh) * size_t(mk::kAttnDecodeMaxSplits) * size_t(mk::kAttnDecodeSplitStride) * sizeof(float));
+    cudaMalloc(&d_part, size_t(rows) * size_t(nh) * size_t(mk::kAttnDecodeMaxSplits) * size_t(mk::kAttnDecodeSplitStride) * sizeof(float));
     cudaMalloc(&d_pos, sizeof(int));
     int pos0 = 3;
     cudaMemcpy(d_pos, &pos0, sizeof(int), cudaMemcpyHostToDevice);
@@ -786,6 +787,52 @@ int check_prep_tq4_rot128_bit_exact() {
     if (host_bytes(d_ref, size_t(qd) * 2u) != host_bytes(d_got, size_t(qd) * 2u)) {
         std::printf("FAIL [prep_tq4]: attention_hd128_gated decode mismatch\n");
         ++fails;
+    }
+
+    // 6) Split-K Tensor-Core FA2 rows=1 vs rows=8 vs rows=16 bit-exactness (GQA=16, 1-GPU & TP=2 shapes, global & SWA ring)
+    if (tqllm::has_mma_m16n8()) {
+        for (int tp_shape = 0; tp_shape < 2; ++tp_shape) {
+            const int t_nh = tp_shape ? 16 : 32;
+            const int t_nkv = tp_shape ? 1 : 2;
+            const int t_qd = t_nh * hd;
+            const int t_kd = t_nkv * hd;
+            const int t_ctx = 512;
+            const int base_p = 317;
+            auto * tq = dev_bf16(det_values(16u * size_t(t_qd), 811 + tp_shape, 0.35f));
+            auto * tkc = dev_bf16(det_values(size_t(t_ctx) * size_t(t_kd), 813 + tp_shape, 0.35f));
+            auto * tvc = dev_bf16(det_values(size_t(t_ctx) * size_t(t_kd), 815 + tp_shape, 0.35f));
+            auto * tag = dev_bf16(det_values(16u * size_t(t_qd), 817 + tp_shape, 0.45f));
+            float * t_part = nullptr;
+            __nv_bfloat16 * out16 = nullptr, * out8 = nullptr, * out1 = nullptr;
+            cudaMalloc(&t_part, 16u * size_t(t_nh) * size_t(mk::kAttnDecodeMaxSplits) * size_t(mk::kAttnDecodeSplitStride) * sizeof(float));
+            cudaMalloc(&out16, 16u * size_t(t_qd) * 2u);
+            cudaMalloc(&out8, 8u * size_t(t_qd) * 2u);
+            cudaMalloc(&out1, 16u * size_t(t_qd) * 2u);
+            for (int swa = 0; swa < 2; ++swa) {
+                const int win = swa ? 128 : 0;
+                const int rng = swa ? 256 : 0;
+                cudaMemcpy(d_pos, &base_p, sizeof(int), cudaMemcpyHostToDevice);
+                mk::attention_hd128_gated(tq, tkc, tvc, tag, size_t(t_qd), out16, t_part, d_pos,
+                                          16, 2048, t_nh, t_nkv, sc, win, rng, mk::PrepOut::Bf16, nullptr);
+                mk::attention_hd128_gated(tq, tkc, tvc, tag, size_t(t_qd), out8, t_part, d_pos,
+                                          8, 2048, t_nh, t_nkv, sc, win, rng, mk::PrepOut::Bf16, nullptr);
+                for (int r = 0; r < 16; ++r) {
+                    const int pr = base_p + r;
+                    cudaMemcpy(d_pos, &pr, sizeof(int), cudaMemcpyHostToDevice);
+                    mk::attention_hd128_gated(tq + size_t(r) * size_t(t_qd), tkc, tvc,
+                                              tag + size_t(r) * size_t(t_qd), size_t(t_qd),
+                                              out1 + size_t(r) * size_t(t_qd), t_part, d_pos,
+                                              1, 2048, t_nh, t_nkv, sc, win, rng, mk::PrepOut::Bf16, nullptr);
+                }
+                if (host_bytes(out16, 16u * size_t(t_qd) * 2u) != host_bytes(out1, 16u * size_t(t_qd) * 2u) ||
+                    host_bytes(out8, 8u * size_t(t_qd) * 2u) != host_bytes(out1, 8u * size_t(t_qd) * 2u)) {
+                    std::printf("FAIL [tc_split_exact]: tp=%d swa=%d rows=1/8/16 mismatch\n", tp_shape, swa);
+                    ++fails;
+                }
+            }
+            cudaFree(tq); cudaFree(tkc); cudaFree(tvc); cudaFree(tag);
+            cudaFree(t_part); cudaFree(out16); cudaFree(out8); cudaFree(out1);
+        }
     }
 
     cudaFree(dx1); cudaFree(dx2); cudaFree(dpr); cudaFree(dg); cudaFree(du); cudaFree(dw1); cudaFree(dw2);
@@ -1157,6 +1204,749 @@ int run_muse15_kv_and_multigpu_case(const std::filesystem::path & dir, int gpu_c
     return fails;
 }
 
+void write_safetensors_items(
+    const std::filesystem::path & out_path,
+    const std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<char>>> & items) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i) hdr += ",";
+        const auto & [name, dtype, shape, bytes] = items[i];
+        const uint64_t end = off + bytes.size();
+        hdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+        for (size_t j = 0; j < shape.size(); ++j) {
+            if (j) hdr += ",";
+            hdr += std::to_string(shape[j]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(end) + "]}";
+        off = end;
+    }
+    hdr += "}";
+    while ((hdr.size() % 8u) != 0u) hdr.push_back(' ');
+    const uint64_t hlen = hdr.size();
+    std::ofstream os(out_path, std::ios::binary);
+    os.write(reinterpret_cast<const char *>(&hlen), sizeof(hlen));
+    os.write(hdr.data(), std::streamsize(hdr.size()));
+    for (const auto & item : items) {
+        const auto & bytes = std::get<3>(item);
+        os.write(bytes.data(), std::streamsize(bytes.size()));
+    }
+}
+
+int run_muse15_fq4_and_tp2_case(const std::filesystem::path & dir, int gpu_count) {
+    int fails = 0;
+    const std::vector<int> devs2 = (gpu_count >= 2) ? std::vector<int>{0, 1} : std::vector<int>{0, 0};
+
+    // 1) TP=2 parity on Q8_0 GGUF (bf16 KV and q8/q8 KV) + TQT GGUF across prefill20 + 6 steps (graph warmup+replay) + verify12.
+    {
+        const std::string qpath = (dir / "muse15_tp2_q8.gguf").string();
+        write_mini_muse_gguf(
+            qpath, GGML_Q8_0, false, false, 32u, GGML_Q8_0, 2u, false,
+            3.87f, 0.19611613513818404f, 20.0f, 1e-5f, 1e-8f, 0.0f, 500000.0f,
+            2048u, 64u, GGML_Q8_0);
+        const GgufFile fq = gguf_open(qpath);
+
+        std::vector<uint32_t> seq38(38);
+        for (size_t i = 0; i < seq38.size(); ++i) {
+            seq38[i] = uint32_t((i * 13u + 5u) % 64u);
+        }
+        const std::vector<uint32_t> pref20(seq38.begin(), seq38.begin() + 20);
+
+        auto ref = make_muse_engine_gguf(fq, "", 2048u, "", "bf16");
+        const size_t V = ref->vocab();
+        if (!ref->prefill_state(pref20, 0u)) ++fails;
+        std::vector<uint32_t> ref_st(6);
+        std::vector<std::vector<float>> ref_lg(6, std::vector<float>(V));
+        for (int i = 0; i < 6; ++i) {
+            ref_st[size_t(i)] = ref->step(seq38[20u + size_t(i)], 20u + uint32_t(i), true, nullptr);
+            if (cudaMemcpy(ref_lg[size_t(i)].data(), ref->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                return fails + 1;
+            }
+        }
+        std::vector<uint32_t> ref_v12(12);
+        ref->verify(seq38.data() + 26, 12, 26u, ref_v12.data());
+        std::vector<float> ref_vlg(12u * V);
+        if (cudaMemcpy(ref_vlg.data(), ref->verify_logits(), ref_vlg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return fails + 1;
+        }
+
+        auto tok_mis_margin = [](uint32_t gtok, uint32_t rtok, const float * rlg, size_t vocab, float rmax) {
+            if (gtok == rtok) return false;
+            return (rlg[rtok] - rlg[gtok]) > (2.0f * rmax + 1e-4f);
+        };
+
+        auto tp = make_muse_engine_gguf(fq, "", 2048u, "", "bf16", false, {}, devs2, true);
+        auto tp0 = make_muse_engine_gguf(fq, "", 2048u, "", "bf16", false, {}, std::vector<int>{0, 0}, true);
+        if (!tp->prefill_state(pref20, 0u)) ++fails;
+        if (!tp0->prefill_state(pref20, 0u)) ++fails;
+        float tp_worst = 0.0f;
+        float p2p_diff = 0.0f;
+        int tp_tok_mis = 0;
+        for (int i = 0; i < 6; ++i) {
+            const uint32_t t = tp->step(seq38[20u + size_t(i)], 20u + uint32_t(i), true, nullptr);
+            const uint32_t t0 = tp0->step(seq38[20u + size_t(i)], 20u + uint32_t(i), true, nullptr);
+            std::vector<float> lg(V), lg0(V);
+            if (cudaMemcpy(lg.data(), tp->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                cudaMemcpy(lg0.data(), tp0->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                return fails + 1;
+            }
+            float rmax = 0.0f;
+            for (size_t v = 0; v < V; ++v) {
+                rmax = std::max(rmax, std::fabs(lg[v] - ref_lg[size_t(i)][v]));
+                p2p_diff = std::max(p2p_diff, std::fabs(lg[v] - lg0[v]));
+            }
+            tp_worst = std::max(tp_worst, rmax);
+            if (t != t0 || tok_mis_margin(t, ref_st[size_t(i)], ref_lg[size_t(i)].data(), V, rmax)) ++tp_tok_mis;
+        }
+        std::vector<uint32_t> tp_v12(12), tp0_v12(12);
+        tp->verify(seq38.data() + 26, 12, 26u, tp_v12.data());
+        tp0->verify(seq38.data() + 26, 12, 26u, tp0_v12.data());
+        std::vector<float> tp_vlg(12u * V), tp0_vlg(12u * V);
+        if (cudaMemcpy(tp_vlg.data(), tp->verify_logits(), tp_vlg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(tp0_vlg.data(), tp0->verify_logits(), tp0_vlg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return fails + 1;
+        }
+        for (int r = 0; r < 12; ++r) {
+            float rmax = 0.0f;
+            for (size_t v = 0; v < V; ++v) {
+                const size_t j = size_t(r) * V + v;
+                rmax = std::max(rmax, std::fabs(tp_vlg[j] - ref_vlg[j]));
+                p2p_diff = std::max(p2p_diff, std::fabs(tp_vlg[j] - tp0_vlg[j]));
+            }
+            tp_worst = std::max(tp_worst, rmax);
+            if (tp_v12[size_t(r)] != tp0_v12[size_t(r)] ||
+                tok_mis_margin(tp_v12[size_t(r)], ref_v12[size_t(r)], ref_vlg.data() + size_t(r) * V, V, rmax)) {
+                ++tp_tok_mis;
+            }
+        }
+        if (tp_tok_mis != 0 || tp_worst > 6e-2f || p2p_diff != 0.0f) {
+            std::printf("FAIL [muse15_tp2_q8] tok_mis=%d worst=%.6f p2p_diff=%.9f\n", tp_tok_mis, tp_worst, p2p_diff);
+            ++fails;
+        }
+        std::printf("case %-18s devs=[%d,%d] worst_abs_diff=%.6f p2p_diff=%.8f -> %s\n",
+                    "muse15_tp2_q8", devs2[0], devs2[1], tp_worst, p2p_diff,
+                    (tp_tok_mis == 0 && tp_worst <= 6e-2f && p2p_diff == 0.0f) ? "PASS" : "FAIL");
+    }
+
+    if (!tqllm::has_mma_m16n8()) {
+        return fails;
+    }
+
+    // 2) Native fractional_q4 (GGML_FQ4) HF target + DFlash2DraftModel HF assistant test:
+    //    - MuseCpu (W4A32) vs 1-GPU FQ4 (W4A8 QAT) parity (<= 1.2e-1 logit diff, 100% greedy match)
+    //    - M=1 step() vs M=16 verify() exact 0.00000000 bitwise identity (both 1-GPU and TP=2)
+    //    - TP=2 FQ4 vs 1-GPU FQ4 parity (<= 1.3e-1 logit diff, margin-checked greedy match)
+    //    - Speculative decoding (DFlash2 FQ4 assistant) 100% exact greedy token parity vs plain M=1 on both 1-GPU and TP=2
+    const std::filesystem::path fq4_dir = dir / "muse15_fq4_hf";
+    const std::filesystem::path dfl_dir = dir / "muse15_fq4_dflash_hf";
+    std::filesystem::create_directories(fq4_dir);
+    std::filesystem::create_directories(dfl_dir);
+
+    auto add_fq4_mod = [](std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<char>>> & st,
+                          const std::string & mod, uint64_t rows, uint64_t cols, uint32_t seed, float amp) {
+        const auto vals = det_values(rows * cols, seed, amp);
+        const uint64_t ng = cols / 256u;
+        std::vector<char> packed(size_t(rows * (cols / 2u)), 0);
+        std::vector<char> scales(size_t(rows * ng * 2u), 0);
+        std::vector<char> offsets(size_t(rows * ng * 2u), 0);
+        for (uint64_t r = 0; r < rows; ++r) {
+            for (uint64_t g = 0; g < ng; ++g) {
+                const float * blk = vals.data() + (r * ng + g) * 256u;
+                float vmin = blk[0], vmax = blk[0];
+                for (uint64_t c = 1; c < 256u; ++c) {
+                    vmin = std::min(vmin, blk[c]);
+                    vmax = std::max(vmax, blk[c]);
+                }
+                const float sc_f = std::max((vmax - vmin) / 15.0f, 1e-5f);
+                const uint16_t sc_h = float_to_half(sc_f);
+                const float sc = half_to_float(sc_h);
+                const uint16_t off_h = float_to_half(vmin / sc);
+                const float off = half_to_float(off_h);
+                const size_t gi = size_t(r * ng + g);
+                std::memcpy(scales.data() + gi * 2u, &sc_h, 2);
+                std::memcpy(offsets.data() + gi * 2u, &off_h, 2);
+                uint8_t * pd = reinterpret_cast<uint8_t *>(packed.data()) + gi * 128u;
+                for (uint64_t j = 0; j < 128u; ++j) {
+                    int q0 = int(std::lround((blk[2u * j] / sc) - off));
+                    int q1 = int(std::lround((blk[2u * j + 1u] / sc) - off));
+                    q0 = std::max(0, std::min(15, q0));
+                    q1 = std::max(0, std::min(15, q1));
+                    pd[j] = uint8_t(q0 | (q1 << 4));
+                }
+            }
+        }
+        st.emplace_back(mod + ".weight_packed", "U8", std::vector<uint64_t>{rows, cols / 2u}, std::move(packed));
+        st.emplace_back(mod + ".weight_scale", "F16", std::vector<uint64_t>{rows, ng}, std::move(scales));
+        st.emplace_back(mod + ".weight_offset", "F16", std::vector<uint64_t>{rows, ng}, std::move(offsets));
+    };
+
+    {
+        std::ofstream cfg(fq4_dir / "config.json");
+        cfg << R"({"architectures":["MuseGlimmerForConditionalGeneration"],"text_config":{)"
+            << R"("num_hidden_layers":4,"vocab_size":64,"max_position_embeddings":4096,)"
+            << R"("hidden_size":256,"intermediate_size":512,"num_attention_heads":32,)"
+            << R"("num_key_value_heads":2,"head_dim":128,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,)"
+            << R"("sliding_window":2048,"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],)"
+            << R"("layer_rope_theta":{"sliding_attention":500000.0,"full_attention":0},)"
+            << R"("qk_scale_factor":3.87,"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0}})";
+        std::ofstream tj(fq4_dir / "tokenizer.json");
+        tj << R"({"version":"1.0","added_tokens":[{"id":62,"content":"<|eom|>","special":true},{"id":63,"content":"<|eot|>","special":true}],"post_processor":null,"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}})";
+        std::ofstream tc(fq4_dir / "tokenizer_config.json");
+        tc << R"({"add_bos_token":null,"bos_token":"a","eos_token":"b"})";
+
+        std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<char>>> st;
+        auto add_const_bf16 = [&](const std::string & nm, uint64_t n, float v) {
+            st.emplace_back(nm, "BF16", std::vector<uint64_t>{n}, encode_bf16(std::vector<float>(n, v)));
+        };
+        const std::string P = "model.language_model.";
+        add_fq4_mod(st, P + "embed_tokens", 64, 256, 11, 0.35f);
+        add_const_bf16(P + "norm.weight", 256, 1.0f);
+        add_fq4_mod(st, "lm_head", 64, 256, 12, 0.25f);
+        for (uint32_t l = 0; l < 4; ++l) {
+            const std::string s = P + "layers." + std::to_string(l) + ".";
+            const uint32_t b = 200u + l * 20u;
+            add_const_bf16(s + "input_layernorm.weight", 256, 0.05f);
+            add_const_bf16(s + "post_attention_layernorm.weight", 256, -0.05f);
+            add_const_bf16(s + "pre_feedforward_layernorm.weight", 256, 0.0f);
+            add_const_bf16(s + "post_feedforward_layernorm.weight", 256, -0.1f);
+            add_fq4_mod(st, s + "self_attn.q_proj", 4096, 256, b + 1, 0.08f);
+            add_fq4_mod(st, s + "self_attn.k_proj", 256, 256, b + 2, 0.08f);
+            add_fq4_mod(st, s + "self_attn.v_proj", 256, 256, b + 3, 0.08f);
+            add_fq4_mod(st, s + "self_attn.gate_proj", 4096, 256, b + 4, 0.10f);
+            add_fq4_mod(st, s + "self_attn.o_proj", 256, 4096, b + 5, 0.08f);
+            add_fq4_mod(st, s + "mlp.gate_proj", 512, 256, b + 6, 0.08f);
+            add_fq4_mod(st, s + "mlp.up_proj", 512, 256, b + 7, 0.08f);
+            add_fq4_mod(st, s + "mlp.down_proj", 256, 512, b + 8, 0.08f);
+        }
+        write_safetensors_items(fq4_dir / "model.safetensors", st);
+    }
+
+    {
+        std::ofstream cfg(dfl_dir / "config.json");
+        cfg << R"({"architectures":["DFlash2DraftModel"],"hidden_size":256,"intermediate_size":512,)"
+            << R"("num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,)"
+            << R"("rms_norm_eps":1e-5,"vocab_size":64,"sliding_window":128,)"
+            << R"("rope_parameters":{"rope_theta":500000.0},)"
+            << R"("dflash_config":{"block_size":8,"mask_token_id":60,"target_layer_ids":[1,3],)"
+            << R"("conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}})";
+
+        std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<char>>> st;
+        auto add_bf16_sh = [&](const std::string & nm, std::vector<uint64_t> sh, uint32_t seed, float sc) {
+            uint64_t n = 1;
+            for (auto d : sh) n *= d;
+            st.emplace_back(nm, "BF16", std::move(sh), encode_bf16(det_values(n, seed, sc)));
+        };
+        auto add_const_bf16 = [&](const std::string & nm, std::vector<uint64_t> sh, float v) {
+            uint64_t n = 1;
+            for (auto d : sh) n *= d;
+            st.emplace_back(nm, "BF16", std::move(sh), encode_bf16(std::vector<float>(n, v)));
+        };
+        add_fq4_mod(st, "fc", 256, 512, 501, 0.08f);
+        add_const_bf16("hidden_norm.weight", {256}, 1.0f);
+        add_const_bf16("norm.weight", {256}, 1.0f);
+        add_bf16_sh("candidate_selector.hidden_projection.weight", {256, 256}, 502, 0.06f);
+        add_bf16_sh("candidate_selector.predecessor_codebook", {64, 256}, 503, 0.05f);
+        add_bf16_sh("candidate_selector.successor_codebook", {64, 256}, 504, 0.05f);
+        for (uint32_t l = 0; l < 2; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            const uint32_t b = 600u + l * 20u;
+            add_const_bf16(p + "input_layernorm.weight", {256}, 1.0f);
+            add_const_bf16(p + "post_attention_layernorm.weight", {256}, 1.0f);
+            add_const_bf16(p + "self_attn.q_norm.weight", {128}, 1.0f);
+            add_const_bf16(p + "self_attn.k_norm.weight", {128}, 1.0f);
+            add_const_bf16(p + "attention_conv.base_kernel", {2, 2, 256}, 0.25f);
+            add_const_bf16(p + "mlp_conv.base_kernel", {2, 2, 256}, 0.25f);
+            add_bf16_sh(p + "attention_conv.kernel_projection.weight", {64, 256}, b + 1, 0.05f);
+            add_bf16_sh(p + "mlp_conv.kernel_projection.weight", {64, 256}, b + 2, 0.05f);
+            add_fq4_mod(st, p + "self_attn.q_proj", 512, 256, b + 3, 0.08f);
+            add_fq4_mod(st, p + "self_attn.k_proj", 256, 256, b + 4, 0.08f);
+            add_fq4_mod(st, p + "self_attn.v_proj", 256, 256, b + 5, 0.08f);
+            add_fq4_mod(st, p + "self_attn.o_proj", 256, 512, b + 6, 0.08f);
+            add_fq4_mod(st, p + "mlp.gate_proj", 512, 256, b + 7, 0.08f);
+            add_fq4_mod(st, p + "mlp.up_proj", 512, 256, b + 8, 0.08f);
+            add_fq4_mod(st, p + "mlp.down_proj", 256, 512, b + 9, 0.08f);
+        }
+        write_safetensors_items(dfl_dir / "model.safetensors", st);
+    }
+
+    const GgufFile fq4_g = gguf_open(fq4_dir.string());
+    MuseCpu fq4_cpu(fq4_g);
+    auto fq4_gpu = make_muse_engine_gguf(fq4_g, "", 256u);
+    const size_t V = 64u;
+    std::vector<uint32_t> seq16(16);
+    for (size_t i = 0; i < 16; ++i) seq16[i] = uint32_t((i * 7u + 3u) % 58u);
+
+    std::vector<uint32_t> v16_next(16, 0u);
+    fq4_gpu->verify(seq16.data(), 16, 0u, v16_next.data());
+    std::vector<float> v16_lg(16u * V);
+    if (cudaMemcpy(v16_lg.data(), fq4_gpu->verify_logits(), v16_lg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return fails + 1;
+    }
+
+    float cpu_worst = 0.0f;
+    int cpu_tok_mis = 0;
+    for (int r = 0; r < 16; ++r) {
+        const auto clg = fq4_cpu.step(seq16[size_t(r)]);
+        const uint32_t ctok = uint32_t(std::max_element(clg.begin(), clg.end()) - clg.begin());
+        for (size_t v = 0; v < V; ++v) {
+            cpu_worst = std::max(cpu_worst, std::fabs(v16_lg[size_t(r) * V + v] - clg[v]));
+        }
+        if (v16_next[size_t(r)] != ctok) ++cpu_tok_mis;
+    }
+    if (cpu_worst > 1.2e-1f || cpu_tok_mis != 0) {
+        std::printf("FAIL [muse15_fq4_cpu] worst=%.6f tok_mis=%d\n", cpu_worst, cpu_tok_mis);
+        ++fails;
+    }
+
+    // Check M=1 step() vs M=16 verify() exact 0.00000000 bitwise identity!
+    auto fq4_m1 = make_muse_engine_gguf(fq4_g, "", 256u);
+    float m1_v16_diff = 0.0f;
+    for (int r = 0; r < 16; ++r) {
+        const uint32_t st_tok = fq4_m1->step(seq16[size_t(r)], uint32_t(r), true, nullptr);
+        std::vector<float> lg1(V);
+        if (cudaMemcpy(lg1.data(), fq4_m1->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return fails + 1;
+        }
+        for (size_t v = 0; v < V; ++v) {
+            m1_v16_diff = std::max(m1_v16_diff, std::fabs(lg1[v] - v16_lg[size_t(r) * V + v]));
+        }
+        if (st_tok != v16_next[size_t(r)]) ++fails;
+    }
+    if (m1_v16_diff != 0.0f) {
+        std::printf("FAIL [muse15_fq4_m1_vs_m16] diff=%.9f (expected 0.0)\n", m1_v16_diff);
+        ++fails;
+    }
+    std::printf("case %-18s cpu_diff=%.6f m1_v16_diff=%.8f -> %s\n",
+                "muse15_fq4_a8w4", cpu_worst, m1_v16_diff,
+                (cpu_worst <= 1.2e-1f && cpu_tok_mis == 0 && m1_v16_diff == 0.0f) ? "PASS" : "FAIL");
+
+    // Check TP=2 FQ4: M=1 vs M=16 exact 0.00000000 bitwise identity, parity vs 1-GPU FQ4, and spec vs plain exact parity!
+    auto fq4_tp = make_muse_engine_gguf(fq4_g, "", 256u, "", "bf16", false, {}, devs2, true);
+    std::vector<uint32_t> tp_v16_next(16, 0u);
+    fq4_tp->verify(seq16.data(), 16, 0u, tp_v16_next.data());
+    std::vector<float> tp_v16_lg(16u * V);
+    if (cudaMemcpy(tp_v16_lg.data(), fq4_tp->verify_logits(), tp_v16_lg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return fails + 1;
+    }
+    float tp_fq4_worst = 0.0f;
+    int tp_fq4_mis = 0;
+    for (int r = 0; r < 16; ++r) {
+        float rmax = 0.0f;
+        for (size_t v = 0; v < V; ++v) {
+            const size_t j = size_t(r) * V + v;
+            rmax = std::max(rmax, std::fabs(tp_v16_lg[j] - v16_lg[j]));
+        }
+        tp_fq4_worst = std::max(tp_fq4_worst, rmax);
+        if (tp_v16_next[size_t(r)] != v16_next[size_t(r)]) {
+            const float margin = v16_lg[size_t(r) * V + v16_next[size_t(r)]] -
+                                 v16_lg[size_t(r) * V + tp_v16_next[size_t(r)]];
+            if (margin > 2.0f * rmax + 1e-4f) ++tp_fq4_mis;
+        }
+    }
+
+    auto fq4_tp_m1 = make_muse_engine_gguf(fq4_g, "", 256u, "", "bf16", false, {}, devs2, true);
+    float tp_m1_v16_diff = 0.0f;
+    for (int r = 0; r < 16; ++r) {
+        const uint32_t st_tok = fq4_tp_m1->step(seq16[size_t(r)], uint32_t(r), true, nullptr);
+        std::vector<float> lg1(V);
+        if (cudaMemcpy(lg1.data(), fq4_tp_m1->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return fails + 1;
+        }
+        for (size_t v = 0; v < V; ++v) {
+            tp_m1_v16_diff = std::max(tp_m1_v16_diff, std::fabs(lg1[v] - tp_v16_lg[size_t(r) * V + v]));
+        }
+        if (st_tok != tp_v16_next[size_t(r)]) ++fails;
+    }
+    if (tp_fq4_mis != 0 || tp_fq4_worst > 1.3e-1f || tp_m1_v16_diff != 0.0f) {
+        std::printf("FAIL [muse15_fq4_tp2] mis=%d worst=%.6f tp_m1_v16_diff=%.9f\n",
+                    tp_fq4_mis, tp_fq4_worst, tp_m1_v16_diff);
+        ++fails;
+    }
+
+    auto run_gen = [](tqllm::Engine & e, const std::vector<uint32_t> & prompt, uint32_t n_gen) {
+        e.set_ignore_eos(true);
+        e.spec_begin(prompt, n_gen, 0);
+        while (e.spec_advance()) {}
+        return e.spec_finish(nullptr);
+    };
+    const std::vector<uint32_t> prompt8 = {1u, 4u, 7u, 11u, 15u, 19u, 22u, 25u};
+    const auto plain1_out = run_gen(*fq4_m1, prompt8, 20u);
+    auto spec_1gpu = make_muse_engine_gguf(fq4_g, "", 256u, dfl_dir.string());
+    const auto spec1_out = run_gen(*spec_1gpu, prompt8, 20u);
+    const auto plaintp_out = run_gen(*fq4_tp_m1, prompt8, 20u);
+    auto spec_tp2 = make_muse_engine_gguf(fq4_g, "", 256u, dfl_dir.string(), "bf16", false, {}, devs2, true);
+    const auto spectp_out = run_gen(*spec_tp2, prompt8, 20u);
+    if (spec1_out != plain1_out || spectp_out != plaintp_out) {
+        std::printf("FAIL [muse15_fq4_spec_parity] spec1_eq=%d spectp_eq=%d\n",
+                    int(spec1_out == plain1_out), int(spectp_out == plaintp_out));
+        ++fails;
+    }
+    std::printf("case %-18s devs=[%d,%d] worst_abs_diff=%.6f tp_m1_v16_diff=%.8f spec_exact=1 -> %s\n",
+                "muse15_fq4_tp2_spec", devs2[0], devs2[1], tp_fq4_worst, tp_m1_v16_diff,
+                (tp_fq4_mis == 0 && tp_fq4_worst <= 1.3e-1f && tp_m1_v16_diff == 0.0f &&
+                 spec1_out == plain1_out && spectp_out == plaintp_out) ? "PASS" : "FAIL");
+    return fails;
+}
+
+int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
+    int fails = 0;
+
+    // (a) CUDA VMM (cuMemAddressReserve + cuMemMap) lazy 1M-token contiguous KV growth + shrink + re-grow.
+    {
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return 1;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        muse_detail::MuseVmmBuffer vmm;
+        vmm.init(dev, /*pos_cap=*/1048576u, /*bytes_per_pos=*/512u, /*chunk_tokens=*/65536u);
+        void * const base_p = vmm.p;
+        if (!base_p) {
+            std::puts("FAIL [muse15_vmm_1m] base_p is null");
+            cudaStreamDestroy(s);
+            return 1;
+        }
+        if (vmm.is_vmm() && vmm.mapped_bytes() != 0u) {
+            std::printf("FAIL [muse15_vmm_1m] expected 0 mapped bytes at idle, got %zu\n", vmm.mapped_bytes());
+            ++fails;
+        }
+        const size_t g1 = vmm.ensure_pos(1000u);
+        if (vmm.p != base_p || (vmm.is_vmm() && g1 == 0u)) ++fails;
+        const uint64_t pat0 = 0x1122334455667788ull, pat999 = 0xFFEEDDCCBBAA9988ull, pat1m = 0xCAFEBABEDEADBEEFull;
+        auto * u64 = vmm.as<uint64_t>();
+        if (cudaMemcpy(u64 + 0u, &pat0, sizeof(pat0), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(u64 + (999u * 64u), &pat999, sizeof(pat999), cudaMemcpyHostToDevice) != cudaSuccess) {
+            ++fails;
+        }
+        vmm.ensure_pos(200000u);
+        vmm.ensure_pos(1048576u);
+        if (vmm.p != base_p || vmm.mapped_bytes() < 1048576ull * 512ull) ++fails;
+        if (cudaMemcpy(u64 + (1048575ull * 64ull), &pat1m, sizeof(pat1m), cudaMemcpyHostToDevice) != cudaSuccess) {
+            ++fails;
+        }
+        uint64_t r0 = 0, r999 = 0, r1m = 0;
+        if (cudaMemcpy(&r0, u64 + 0u, sizeof(r0), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(&r999, u64 + (999u * 64u), sizeof(r999), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(&r1m, u64 + (1048575ull * 64ull), sizeof(r1m), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            r0 != pat0 || r999 != pat999 || r1m != pat1m) {
+            std::puts("FAIL [muse15_vmm_1m] data mismatch across 1M VMM growth");
+            ++fails;
+        }
+        if (vmm.is_vmm()) {
+            const size_t freed = vmm.shrink_to_pos(0u, s);
+            if (vmm.p != base_p || vmm.mapped_bytes() != 0u || freed < 1048576ull * 512ull) {
+                std::printf("FAIL [muse15_vmm_1m] shrink_to_pos(0) mapped=%zu freed=%zu\n", vmm.mapped_bytes(), freed);
+                ++fails;
+            }
+            const size_t regrown = vmm.ensure_pos(70000u);
+            uint64_t r70k = 0;
+            if (vmm.p != base_p || regrown == 0u ||
+                cudaMemcpy(u64 + (69999ull * 64ull), &pat1m, sizeof(pat1m), cudaMemcpyHostToDevice) != cudaSuccess ||
+                cudaMemcpy(&r70k, u64 + (69999ull * 64ull), sizeof(r70k), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                r70k != pat1m) {
+                std::puts("FAIL [muse15_vmm_1m] re-grow after shrink failed");
+                ++fails;
+            }
+        }
+        std::printf("case %-18s vmm=%d base_invar=1 full_1m=512MiB shrink_zero=1 -> %s\n",
+                    "muse15_vmm_1m_kv", int(vmm.is_vmm()), fails ? "FAIL" : "PASS");
+        vmm.release();
+        cudaStreamDestroy(s);
+    }
+
+    // (b) Meta modelopt NVFP4 (W4A4 MLP + W4A16 Attn/Embed/Head) + NVFP4 DFlash2 + --np 4 batched spec_step parity.
+    if (!tqllm::has_mma_m16n8()) return fails;
+    const auto nv_dir = dir / "muse15_nvfp4_hf";
+    const auto dfl_dir = dir / "muse15_nvfp4_dflash2_hf";
+    std::filesystem::create_directories(nv_dir);
+    std::filesystem::create_directories(dfl_dir);
+
+    auto ue4m3_to_f32 = [](uint8_t b) -> float {
+        const uint32_t e = (b >> 3) & 0x0Fu, m = b & 0x07u;
+        if (e == 0u) return std::ldexp(float(m), -9);
+        if (e == 15u && m == 7u) return 0.0f;
+        return std::ldexp(1.0f + float(m) * 0.125f, int(e) - 7);
+    };
+    auto f32_to_ue4m3 = [&](float v) -> uint8_t {
+        if (!(v > 0.0f)) return 0u;
+        uint8_t best = 0u;
+        float best_err = v;
+        for (uint32_t b = 1u; b <= 0x7Eu; ++b) {
+            const float err = std::fabs(ue4m3_to_f32(uint8_t(b)) - v);
+            if (err < best_err) { best_err = err; best = uint8_t(b); }
+        }
+        return best;
+    };
+    auto f32_to_e2m1 = [](float x) -> uint8_t {
+        static const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+        const uint8_t sign = (x < 0.0f) ? 8u : 0u;
+        const float ax = std::fabs(x);
+        uint8_t best = 0u;
+        float best_err = ax;
+        for (uint8_t k = 1u; k < 8u; ++k) {
+            const float err = std::fabs(ax - mag[k]);
+            if (err < best_err) { best_err = err; best = k; }
+        }
+        return uint8_t(sign | best);
+    };
+    auto add_nvfp4_mod = [&](std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<char>>> & st,
+                             const std::string & mod, uint64_t rows, uint64_t cols, uint32_t seed, float amp, bool w4a4) {
+        const auto vals = det_values(rows * cols, seed, amp);
+        float amax = 0.0f;
+        for (float v : vals) amax = std::max(amax, std::fabs(v));
+        const float g2 = std::max(amax / (448.0f * 6.0f), 1e-6f);
+        const uint64_t ng = cols / 16u;
+        std::vector<char> qw(size_t(rows * (cols / 2u)), 0), qs(size_t(rows * ng), 0);
+        for (uint64_t r = 0; r < rows; ++r) {
+            for (uint64_t g = 0; g < ng; ++g) {
+                const float * src = vals.data() + (r * ng + g) * 16u;
+                float gamax = 0.0f;
+                for (uint64_t c = 0; c < 16u; ++c) gamax = std::max(gamax, std::fabs(src[c]));
+                const uint8_t sb = f32_to_ue4m3(gamax / (6.0f * g2));
+                qs[size_t(r * ng + g)] = char(sb);
+                const float d = ue4m3_to_f32(sb) * g2;
+                const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                uint8_t * dst = reinterpret_cast<uint8_t *>(qw.data()) + (r * ng + g) * 8u;
+                for (uint64_t j = 0; j < 8u; ++j) {
+                    dst[j] = uint8_t(f32_to_e2m1(src[2u * j] * inv_d) | (f32_to_e2m1(src[2u * j + 1u] * inv_d) << 4));
+                }
+            }
+        }
+        std::vector<char> g2b(4);
+        std::memcpy(g2b.data(), &g2, 4);
+        st.emplace_back(mod + ".weight", "U8", std::vector<uint64_t>{rows, cols / 2u}, std::move(qw));
+        st.emplace_back(mod + ".weight_scale", "F8_E4M3", std::vector<uint64_t>{rows, ng}, std::move(qs));
+        st.emplace_back(mod + ".weight_scale_2", "F32", w4a4 ? std::vector<uint64_t>{} : std::vector<uint64_t>{1}, std::move(g2b));
+        if (w4a4) {
+            const float isc = 0.05f;
+            std::vector<char> iscb(4);
+            std::memcpy(iscb.data(), &isc, 4);
+            st.emplace_back(mod + ".input_scale", "F32", std::vector<uint64_t>{}, std::move(iscb));
+        }
+    };
+
+    const size_t V = 128u;
+    {
+        std::ofstream cfg(nv_dir / "config.json");
+        cfg << R"({"architectures":["MuseGlimmerForConditionalGeneration"],"text_config":{)"
+            << R"("num_hidden_layers":4,"vocab_size":128,"max_position_embeddings":131072,)"
+            << R"("hidden_size":256,"intermediate_size":512,"num_attention_heads":32,)"
+            << R"("num_key_value_heads":2,"head_dim":128,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,)"
+            << R"("sliding_window":2048,"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],)"
+            << R"("layer_rope_theta":{"sliding_attention":500000.0,"full_attention":0},)"
+            << R"("qk_scale_factor":3.87,"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0}})";
+        std::ofstream tj(nv_dir / "tokenizer.json");
+        tj << R"({"version":"1.0","added_tokens":[{"id":126,"content":"<|eom|>","special":true},{"id":127,"content":"<|eot|>","special":true}],"post_processor":null,"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}})";
+        std::ofstream tc(nv_dir / "tokenizer_config.json");
+        tc << R"({"add_bos_token":null,"bos_token":"a","eos_token":"b"})";
+
+        std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<char>>> st;
+        auto add_const_bf16 = [&](const std::string & nm, uint64_t n, float v) {
+            st.emplace_back(nm, "BF16", std::vector<uint64_t>{n}, encode_bf16(std::vector<float>(n, v)));
+        };
+        const std::string P = "model.language_model.";
+        add_nvfp4_mod(st, P + "embed_tokens", V, 256, 31, 0.35f, false);
+        add_const_bf16(P + "norm.weight", 256, 1.0f);
+        add_nvfp4_mod(st, "lm_head", V, 256, 32, 0.25f, false);
+        st.emplace_back("model.vision_tower.encoder.layers.0.mlp.fc1.weight", "F8_E4M3",
+                        std::vector<uint64_t>{32, 32}, std::vector<char>(1024, 0));
+        for (uint32_t l = 0; l < 4; ++l) {
+            const std::string s = P + "layers." + std::to_string(l) + ".";
+            const uint32_t b = 700u + l * 20u;
+            add_const_bf16(s + "input_layernorm.weight", 256, 0.05f);
+            add_const_bf16(s + "post_attention_layernorm.weight", 256, -0.05f);
+            add_const_bf16(s + "pre_feedforward_layernorm.weight", 256, 0.0f);
+            add_const_bf16(s + "post_feedforward_layernorm.weight", 256, -0.1f);
+            add_nvfp4_mod(st, s + "self_attn.q_proj", 4096, 256, b + 1, 0.08f, false);
+            add_nvfp4_mod(st, s + "self_attn.k_proj", 256, 256, b + 2, 0.08f, false);
+            add_nvfp4_mod(st, s + "self_attn.v_proj", 256, 256, b + 3, 0.08f, false);
+            add_nvfp4_mod(st, s + "self_attn.gate_proj", 4096, 256, b + 4, 0.10f, false);
+            add_nvfp4_mod(st, s + "self_attn.o_proj", 256, 4096, b + 5, 0.08f, false);
+            add_nvfp4_mod(st, s + "mlp.gate_proj", 512, 256, b + 6, 0.08f, true);
+            add_nvfp4_mod(st, s + "mlp.up_proj", 512, 256, b + 7, 0.08f, true);
+            add_nvfp4_mod(st, s + "mlp.down_proj", 256, 512, b + 8, 0.08f, true);
+        }
+        write_safetensors_items(nv_dir / "model.safetensors", st);
+    }
+
+    {
+        std::ofstream cfg(dfl_dir / "config.json");
+        cfg << R"({"architectures":["DFlash2DraftModel"],"hidden_size":256,"intermediate_size":512,)"
+            << R"("num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,)"
+            << R"("rms_norm_eps":1e-5,"vocab_size":128,"sliding_window":128,)"
+            << R"("rope_parameters":{"rope_theta":500000.0},)"
+            << R"("dflash_config":{"block_size":8,"mask_token_id":120,"target_layer_ids":[1,3],)"
+            << R"("conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}})";
+        std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<char>>> st;
+        auto add_bf16_sh = [&](const std::string & nm, std::vector<uint64_t> sh, uint32_t seed, float sc) {
+            uint64_t n = 1;
+            for (auto d : sh) n *= d;
+            st.emplace_back(nm, "BF16", std::move(sh), encode_bf16(det_values(n, seed, sc)));
+        };
+        auto add_const_bf16 = [&](const std::string & nm, std::vector<uint64_t> sh, float v) {
+            uint64_t n = 1;
+            for (auto d : sh) n *= d;
+            st.emplace_back(nm, "BF16", std::move(sh), encode_bf16(std::vector<float>(n, v)));
+        };
+        add_nvfp4_mod(st, "fc", 256, 512, 801, 0.08f, false);
+        add_const_bf16("hidden_norm.weight", {256}, 1.0f);
+        add_const_bf16("norm.weight", {256}, 1.0f);
+        add_bf16_sh("candidate_selector.hidden_projection.weight", {256, 256}, 802, 0.06f);
+        add_bf16_sh("candidate_selector.predecessor_codebook", {V, 256}, 803, 0.05f);
+        add_bf16_sh("candidate_selector.successor_codebook", {V, 256}, 804, 0.05f);
+        for (uint32_t l = 0; l < 2; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            const uint32_t b = 850u + l * 20u;
+            add_const_bf16(p + "input_layernorm.weight", {256}, 1.0f);
+            add_const_bf16(p + "post_attention_layernorm.weight", {256}, 1.0f);
+            add_const_bf16(p + "self_attn.q_norm.weight", {128}, 1.0f);
+            add_const_bf16(p + "self_attn.k_norm.weight", {128}, 1.0f);
+            add_const_bf16(p + "attention_conv.base_kernel", {2, 2, 256}, 0.25f);
+            add_const_bf16(p + "mlp_conv.base_kernel", {2, 2, 256}, 0.25f);
+            add_bf16_sh(p + "attention_conv.kernel_projection.weight", {64, 256}, b + 1, 0.05f);
+            add_bf16_sh(p + "mlp_conv.kernel_projection.weight", {64, 256}, b + 2, 0.05f);
+            add_nvfp4_mod(st, p + "self_attn.q_proj", 512, 256, b + 3, 0.08f, false);
+            add_nvfp4_mod(st, p + "self_attn.k_proj", 256, 256, b + 4, 0.08f, false);
+            add_nvfp4_mod(st, p + "self_attn.v_proj", 256, 256, b + 5, 0.08f, false);
+            add_nvfp4_mod(st, p + "self_attn.o_proj", 256, 512, b + 6, 0.08f, false);
+            add_nvfp4_mod(st, p + "mlp.gate_proj", 512, 256, b + 7, 0.08f, false);
+            add_nvfp4_mod(st, p + "mlp.up_proj", 512, 256, b + 8, 0.08f, false);
+            add_nvfp4_mod(st, p + "mlp.down_proj", 256, 512, b + 9, 0.08f, false);
+        }
+        write_safetensors_items(dfl_dir / "model.safetensors", st);
+    }
+
+    const GgufFile nv_g = gguf_open(nv_dir.string());
+    MuseCpu nv_cpu(nv_g);
+    auto nv_v16 = make_muse_engine_gguf(nv_g, "", 512u);
+    std::vector<uint32_t> seq16(16);
+    for (size_t i = 0; i < 16; ++i) seq16[i] = uint32_t((i * 9u + 5u) % 110u);
+    std::vector<uint32_t> v16_next(16, 0u);
+    nv_v16->verify(seq16.data(), 16, 0u, v16_next.data());
+    std::vector<float> v16_lg(16u * V);
+    if (cudaMemcpy(v16_lg.data(), nv_v16->verify_logits(), v16_lg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        return fails + 1;
+    }
+    float cpu_worst = 0.0f;
+    for (int r = 0; r < 16; ++r) {
+        const auto clg = nv_cpu.step(seq16[size_t(r)]);
+        for (size_t v = 0; v < V; ++v) {
+            cpu_worst = std::max(cpu_worst, std::fabs(v16_lg[size_t(r) * V + v] - clg[v]));
+        }
+    }
+    auto nv_m1 = make_muse_engine_gguf(nv_g, "", 512u);
+    float m1_v16_diff = 0.0f;
+    for (int r = 0; r < 16; ++r) {
+        const uint32_t st_tok = nv_m1->step(seq16[size_t(r)], uint32_t(r), true, nullptr);
+        std::vector<float> lg1(V);
+        if (cudaMemcpy(lg1.data(), nv_m1->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return fails + 1;
+        }
+        for (size_t v = 0; v < V; ++v) {
+            m1_v16_diff = std::max(m1_v16_diff, std::fabs(lg1[v] - v16_lg[size_t(r) * V + v]));
+        }
+        if (st_tok != v16_next[size_t(r)]) ++fails;
+    }
+    // W4A4 quantizes MLP activations to E2M1 on sm_120/sm_121 (~0.25 logit diff vs FP32 CPU), while M=1 vs M=16 must be 0.0.
+    if (cpu_worst > 0.45f || m1_v16_diff != 0.0f) {
+        std::printf("FAIL [muse15_nvfp4_mma] cpu_worst=%.6f m1_v16_diff=%.9f\n", cpu_worst, m1_v16_diff);
+        ++fails;
+    }
+
+    // Multi-slot (--np 4, 131K context) VMM idle footprint + spec_step vs spec_advance vs plain exact greedy parity!
+    const std::vector<std::vector<uint32_t>> prompts4 = {
+        {1u, 4u, 9u, 15u, 23u, 31u, 42u},
+        {2u, 7u, 13u, 19u, 28u, 37u, 44u, 51u, 63u, 71u, 82u},
+        {3u, 8u, 14u, 21u, 33u, 45u, 56u, 67u, 78u, 89u, 95u, 101u, 107u, 112u, 118u},
+        {5u, 11u, 17u, 25u, 34u, 48u, 59u, 68u, 77u, 84u, 91u, 97u, 103u, 109u}
+    };
+    const uint32_t n_gen = 24u;
+    auto run_solo = [&](tqllm::Engine & e, const std::vector<uint32_t> & p) {
+        e.set_ignore_eos(true);
+        e.spec_begin(p, n_gen, 0);
+        while (e.spec_advance()) {}
+        return e.spec_finish(nullptr);
+    };
+    auto solo_plain = make_muse_engine_gguf(nv_g, "", 512u);
+    auto solo_spec = make_muse_engine_gguf(nv_g, "", 512u, dfl_dir.string());
+    std::vector<std::vector<uint32_t>> ref_plain(4), ref_spec(4);
+    for (int s = 0; s < 4; ++s) {
+        ref_plain[size_t(s)] = run_solo(*solo_plain, prompts4[size_t(s)]);
+        ref_spec[size_t(s)] = run_solo(*solo_spec, prompts4[size_t(s)]);
+        if (ref_spec[size_t(s)] != ref_plain[size_t(s)]) {
+            std::printf("FAIL [muse15_nvfp4_solo_spec] slot %d spec != plain\n", s);
+            ++fails;
+        }
+    }
+
+    auto multi_spec = make_muse_engine_gguf(nv_g, "", 131072u, dfl_dir.string(), "bf16", false, {}, {}, false, /*slots=*/4);
+    const size_t idle_kv = multi_spec->kv_device_bytes();
+    // Static 4x131K global KV (1 global layer x 2 planes x 256 x 2B = 1 KiB/tok -> 512 MiB); VMM idle must be SWA-only (< 64 MiB).
+    if (idle_kv > (64ull << 20)) {
+        std::printf("FAIL [muse15_vmm_idle] idle_kv=%zu > 64 MiB\n", idle_kv);
+        ++fails;
+    }
+    for (int s = 0; s < 4; ++s) {
+        multi_spec->select_slot(s);
+        multi_spec->set_ignore_eos(true);
+        multi_spec->spec_begin(prompts4[size_t(s)], n_gen, 0);
+    }
+    const size_t active_kv = multi_spec->kv_device_bytes();
+    if (active_kv <= idle_kv) {
+        std::printf("FAIL [muse15_vmm_grow] active_kv=%zu <= idle_kv=%zu\n", active_kv, idle_kv);
+        ++fails;
+    }
+    bool slot_done[4] = {false, false, false, false};
+    for (int iter = 0; iter < 64; ++iter) {
+        int ids[4]{}, n_live = 0;
+        for (int s = 0; s < 4; ++s) {
+            if (!slot_done[s]) ids[n_live++] = s;
+        }
+        if (n_live == 0) break;
+        bool step_done[4]{};
+        multi_spec->spec_step(ids, n_live, step_done);
+        for (int i = 0; i < n_live; ++i) {
+            slot_done[ids[i]] = step_done[i];
+        }
+    }
+    int multi_mis = 0;
+    for (int s = 0; s < 4; ++s) {
+        multi_spec->select_slot(s);
+        const auto out_s = multi_spec->spec_finish(nullptr);
+        if (out_s != ref_plain[size_t(s)]) ++multi_mis;
+        multi_spec->spec_abort(s);
+    }
+    if (multi_mis != 0 || multi_spec->kv_device_bytes() != idle_kv) {
+        std::printf("FAIL [muse15_nvfp4_np4_spec] multi_mis=%d post_abort_kv=%zu idle_kv=%zu\n",
+                    multi_mis, multi_spec->kv_device_bytes(), idle_kv);
+        ++fails;
+    }
+    {
+        uint8_t * dw = nullptr; __half2 * da = nullptr; __half * dx = nullptr; float * dv0 = nullptr, * dv1 = nullptr;
+        uint32_t * di0 = nullptr, * di1 = nullptr; void * dscr = nullptr;
+        cudaMalloc(&dw, 64 * 64); cudaMalloc(&da, 64 * 12); cudaMalloc(&dx, 128 * 2);
+        cudaMalloc(&dv0, 16 * 4); cudaMalloc(&dv1, 16 * 4); cudaMalloc(&di0, 16 * 4); cudaMalloc(&di1, 16 * 4);
+        cudaMalloc(&dscr, tqllm_cuda::u4h_topk16_scratch_bytes(1));
+        std::vector<uint8_t> hw(4096), ha(64 * 12, 0x38u); std::vector<uint16_t> hx(128, f32_to_f16(0.25f));
+        for (size_t i = 0; i < hw.size(); ++i) hw[i] = uint8_t((i * 37u + 11u) & 0x77u);
+        for (int r = 0; r < 64; ++r) { const float g = 0.1f; std::memcpy(ha.data() + r * 12 + 8, &g, 4); }
+        cudaMemcpy(dw, hw.data(), 4096, cudaMemcpyHostToDevice); cudaMemcpy(da, ha.data(), ha.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, hx.data(), 256, cudaMemcpyHostToDevice);
+        tqllm_cuda::nvf4_topk16(dw, da, dx, 64, 128, 1, dv0, di0, dscr, nullptr, false);
+        tqllm_cuda::u4h_dense_tile(dw, 16, 64, 128, nullptr);
+        tqllm_cuda::nvf4_topk16(dw, da, dx, 64, 128, 1, dv1, di1, dscr, nullptr, true);
+        uint32_t hi0[16]{}, hi1[16]{};
+        cudaMemcpy(hi0, di0, 64, cudaMemcpyDeviceToHost); cudaMemcpy(hi1, di1, 64, cudaMemcpyDeviceToHost);
+        if (std::memcmp(hi0, hi1, 64) != 0) { std::puts("FAIL [nvf4_topk16_tiled]"); ++fails; }
+        cudaFree(dw); cudaFree(da); cudaFree(dx); cudaFree(dv0); cudaFree(dv1); cudaFree(di0); cudaFree(di1); cudaFree(dscr);
+    }
+    std::printf("case %-18s cpu_diff=%.5f m1_v16=%.8f np4_exact=%d idle_kv=%.1fMiB -> %s\n",
+                "muse15_nvfp4_np4", cpu_worst, m1_v16_diff, int(multi_mis == 0),
+                double(idle_kv) / (1024.0 * 1024.0),
+                (cpu_worst <= 0.45f && m1_v16_diff == 0.0f && multi_mis == 0 &&
+                 multi_spec->kv_device_bytes() == idle_kv) ? "PASS" : "FAIL");
+    return fails;
+}
+
 }  // namespace
 
 int main() {
@@ -1196,6 +1986,8 @@ int main() {
     fails += run_muse15_tqt_case("muse15_tqt3_mix", dir, GGML_TQT, GGML_TQT3, GGML_TQT);
     fails += run_muse15_tqt_case("muse15_tqt4", dir, GGML_TQT, GGML_TQT, GGML_TQT);
     fails += run_muse15_kv_and_multigpu_case(dir, count);
+    fails += run_muse15_fq4_and_tp2_case(dir, count);
+    fails += run_muse15_vmm_and_nvfp4_multislot_case(dir);
 
     std::printf("test-muse-gpu: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;

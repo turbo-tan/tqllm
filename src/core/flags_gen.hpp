@@ -15,6 +15,7 @@ inline constexpr Flag ALL[] = {
     {"TQLLM_MLX_CACHE_LIMIT_MIB", Kind::User, "-", "MiB: MLX buffer-cache limit for the Mac tools (default 512)", ""},
     {"TQLLM_MLX_PREFILL_CHUNK", Kind::User, "-", "N: prefill chunk rows for tqmlx-dflash (>= 128; 2048 is the measured best)", ""},
     {"TQLLM_VK_DEVICE", Kind::User, "-", "N: Vulkan builds use physical device N (vulkaninfo order) instead of the first discrete GPU", ""},
+    {"TQLLM_THREADS", Kind::User, "-", "N: CPU backend (src/backends/cpu) worker threads (default: the affinity count when the process is pinned, else the physical cores)", ""},
     {"TQLLM_VK_EXPERT_SLOTS", Kind::User, "-", "N: Vulkan qwen4exp keeps at most N routed experts per layer on the card (default: what the card has left)", ""},
     {"TQLLM_DEBUG", Kind::Debug, "off", "comma list of diagnostics, each key or key:value; every key is in config/debug_keys.yaml and the Debug keys table below", ""},
     {"TQLLM_MATVEC_RULE", Kind::User, "-", "override the matvec kernel rule table (src/formats/weight/matvec_rules.hpp) per format bits: \"BITS:KERNEL[:PF],... (KERNEL legacy or split16)\", e.g. \"3:split16:2,21:legacy\" (3 TQ3, 4 TQ4, 14 IQ4N, 21 IQ3)", ""},

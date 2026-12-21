@@ -544,6 +544,45 @@ GgufTensor HfFolder::matrix(const std::string & m, const HfBlockOrder & rows, co
 }
 
 GgufTensor HfFolder::matrix(const std::string & m) const {
+    if (has(m + ".weight_packed")) {
+        const auto & wp = at(m + ".weight_packed");
+        const auto & ws = at(m + ".weight_scale");
+        const auto & wo = at(m + ".weight_offset");
+        if (wp.dtype != "U8" || wp.shape.size() != 2 || wp.shape[0] == 0 || wp.shape[1] == 0 ||
+            (wp.shape[1] % 128u) != 0)
+            throw std::runtime_error("hf: " + m + ": invalid fractional_q4 weight_packed shape/dtype");
+        const uint64_t rows = wp.shape[0], cols = wp.shape[1] * 2u, ng = cols / 256u;
+        if (ws.dtype != "F16" || wo.dtype != "F16" ||
+            ws.shape.size() != 2 || ws.shape[0] != rows || ws.shape[1] != ng ||
+            wo.shape != ws.shape ||
+            wp.bytes != rows * (cols / 2u) || ws.bytes != rows * ng * 2u || wo.bytes != ws.bytes)
+            throw std::runtime_error("hf: " + m + ": fractional_q4 scale/offset shape mismatch");
+        GgufTensor t;
+        t.type = GGML_FQ4;
+        t.ne = {cols, rows};
+        t.bytes = rows * ng * 132u;
+        t.make = [wp, ws, wo, rows, ng] {
+            const auto qp = safetensors_read(wp);
+            const auto sc = safetensors_read(ws);
+            const auto of = safetensors_read(wo);
+            if (qp.size() != size_t(rows * ng * 128u) ||
+                sc.size() != size_t(rows * ng * 2u) ||
+                of.size() != size_t(rows * ng * 2u))
+                throw std::runtime_error("hf: fractional_q4 payload read size mismatch");
+            std::vector<char> out(size_t(rows * ng * 132u));
+            for (size_t r = 0; r < size_t(rows); ++r) {
+                for (size_t g = 0; g < size_t(ng); ++g) {
+                    const size_t bi = r * size_t(ng) + g;
+                    char * dst = out.data() + bi * 132u;
+                    std::memcpy(dst, sc.data() + bi * 2u, 2);
+                    std::memcpy(dst + 2u, of.data() + bi * 2u, 2);
+                    std::memcpy(dst + 4u, qp.data() + bi * 128u, 128);
+                }
+            }
+            return out;
+        };
+        return t;
+    }
     if (has(m + ".trellis")) {
         const X3SliceMeta s = make_x3_slice_meta(*this, m);
         GgufTensor t;
@@ -554,6 +593,48 @@ GgufTensor HfFolder::matrix(const std::string & m) const {
     }
     const auto & w = at(m + ".weight");
     if (w.shape.size() != 2) throw std::runtime_error("hf: " + m + ".weight is not a matrix");
+    if (w.dtype == "U8" && has(m + ".weight_scale") && has(m + ".weight_scale_2")) {
+        const auto & sc = at(m + ".weight_scale");
+        const auto & g2 = at(m + ".weight_scale_2");
+        if (w.shape[0] == 0 || w.shape[1] == 0 || (w.shape[1] % 64u) != 0 ||
+            w.shape[1] > (std::numeric_limits<uint64_t>::max() / 2u))
+            throw std::runtime_error("hf: " + m + ": invalid NVFP4 matrix shape");
+        const uint64_t rows = w.shape[0], cols = w.shape[1] * 2u, nb = cols / 128u;
+        if (sc.dtype != "F8_E4M3" || sc.shape.size() != 2 || sc.shape[0] != rows || sc.shape[1] != cols / 16u ||
+            g2.dtype != "F32" || g2.bytes != 4u ||
+            w.bytes != rows * (cols / 2u) || sc.bytes != rows * (cols / 16u))
+            throw std::runtime_error("hf: " + m + ": NVFP4 scale shape/dtype mismatch");
+        GgufTensor t;
+        t.type = GGML_NVFP4G;
+        t.ne = {cols, rows};
+        t.bytes = rows * nb * 76u;
+        t.make = [w, sc, g2, rows, cols, nb, m] {
+            const auto qw = safetensors_read(w);
+            const auto qs = safetensors_read(sc);
+            const auto qg = safetensors_read(g2);
+            if (qw.size() != size_t(rows * (cols / 2u)) ||
+                qs.size() != size_t(rows * (cols / 16u)) ||
+                qg.size() != 4u)
+                throw std::runtime_error("hf: " + m + ": NVFP4 payload read size mismatch");
+            float g = 0.0f;
+            std::memcpy(&g, qg.data(), 4);
+            if (!std::isfinite(g))
+                throw std::runtime_error("hf: " + m + ": NVFP4 weight_scale_2 is not finite");
+            std::vector<char> out(size_t(rows * nb * 76u));
+            for (size_t r = 0; r < size_t(rows); ++r) {
+                const char * wr = qw.data() + r * size_t(cols / 2u);
+                const char * sr = qs.data() + r * size_t(cols / 16u);
+                for (size_t b = 0; b < size_t(nb); ++b) {
+                    char * dst = out.data() + (r * size_t(nb) + b) * 76u;
+                    std::memcpy(dst, &g, 4);
+                    std::memcpy(dst + 4u, sr + b * 8u, 8);
+                    std::memcpy(dst + 12u, wr + b * 64u, 64);
+                }
+            }
+            return out;
+        };
+        return t;
+    }
     if (has(m + ".weight_scale_inv") && w.dtype == "F8_E4M3") {
         const auto & sc = at(m + ".weight_scale_inv");
         if (w.shape[0] == 0 || w.shape[1] == 0 || (w.shape[1] % 32) != 0)
@@ -1133,7 +1214,7 @@ GgufTensor HfFolder::mxfp4_expert_list(const std::vector<std::string> & modules)
         const Pair & p = (*pairs)[size_t(e)];
         std::vector<char> wbuf(size_t(p.w.bytes));
         std::vector<char> sbuf(size_t(p.sc.bytes));
-        maps->read_into(p.w, wbuf.data(), false);
+        maps->read_into(p.w, wbuf.data(), true);
         maps->read_into(p.sc, sbuf.data(), false);
         std::vector<char> out(static_cast<size_t>(per));
         const auto * wp = reinterpret_cast<const uint8_t *>(wbuf.data());

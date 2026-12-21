@@ -6,7 +6,7 @@
 #include <pthread.h>
 #include <sched.h>
 #endif
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 
@@ -24,7 +24,7 @@ void pin(int core) {
 #endif
 }
 inline void relax() {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
 #endif
 }

@@ -712,6 +712,60 @@ int main() {
         check(again.error.empty() && again.token_ids.size() == 3, "test 5: the slot serves the next request");
     }
 
+    // Test 6: Scheduler populates measured queue_ms and load_ms=0 (including positive queue_ms under slot contention).
+    {
+        MockConfig cfg;
+        cfg.chunked_enabled = true;
+        cfg.chunk_sz = 4;
+        cfg.slots = 2;
+        cfg.on_decode_step = [](int) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); };
+        g_cfg = &cfg;
+
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+        sched.set_limit(1);  // force second concurrent request to wait in queue
+
+        tqserve::ChatRequest r_first, r_second;
+        r_first.chat = false;
+        r_first.prompt_ids = make_prompt(4, 1);
+        r_first.max_tokens = 6;
+        r_first.return_token_ids = true;
+
+        r_second.chat = false;
+        r_second.prompt_ids = make_prompt(4, 2);
+        r_second.max_tokens = 3;
+        r_second.return_token_ids = true;
+
+        auto f_first = std::async(std::launch::async, [&] { return sched.submit(r_first); });
+        while (sched.status_json().find("\"busy\":1") == std::string::npos) {
+            std::this_thread::yield();
+        }
+        const auto res_second = sched.submit_stream(r_second, [](const std::vector<uint32_t> &) { return true; });
+        const auto res_first = f_first.get();
+        check(res_first.error.empty() && res_first.queue_ms >= 0.0 && res_first.load_ms == 0.0,
+              "test 6: immediate request records queue_ms >= 0 and load_ms == 0");
+        check(res_second.error.empty() && res_second.queue_ms >= 5.0 && res_second.load_ms == 0.0,
+              "test 6: queued request behind busy 1-slot limit records positive queue_ms and load_ms == 0");
+
+        // Verify SSE StreamWriter::close serializes queue_ms and load_ms in the final SSE chunk.
+        const std::string saved_tc = tqserve::serve_options().think_close;
+        tqserve::serve_options().think_close.clear();
+        tqserve::ChatRequest sse_req;
+        sse_req.chat = true;
+        sse_req.stream = true;
+        std::vector<std::string> frames;
+        tqserve::StreamWriter sw(tok, sse_req, "tqllm", [&](const std::string & f) { frames.push_back(f); return true; });
+        tqserve::serve_options().think_close = saved_tc;
+        check(sw.close(res_second) && frames.size() >= 2 && frames.back() == "data: [DONE]\n\n",
+              "test 6: StreamWriter::close ends with [DONE]");
+        const std::string & final_sse = frames[frames.size() - 2];
+        const auto jsse = tqllm::parse_json(final_sse.substr(6));
+        const auto * tsse = jsse.get("timings");
+        check(tsse && tsse->get("queue_ms") && tsse->get("queue_ms")->num >= 5.0 &&
+              tsse->get("load_ms") && tsse->get("load_ms")->num == 0.0,
+              "test 6: StreamWriter::close emits measured queue_ms and load_ms in final SSE chunk");
+    }
+
     std::filesystem::remove_all(dir);
     std::printf(fail ? "scheduler-chunked-prefill: FAIL (%d)\n" : "scheduler-chunked-prefill: PASS\n", fail);
     return fail ? 1 : 0;

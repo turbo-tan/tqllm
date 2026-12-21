@@ -32,7 +32,9 @@ bool NemoChonkCuda::dsa_wants_half(const NemoChonkLayer & w, int n) const {
 }
 
 void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
-                            bool allow_i8) {
+                            bool allow_i8, bool reuse_i8_x, bool reuse_bf16_x,
+                            const tqllm_cuda::Int8SplitDesc * splits, bool * split_done) {
+    if (split_done) *split_done = false;
     if (n <= 0) return;
     const float one = 1.0f, zero = 0.0f;
     cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
@@ -86,7 +88,7 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
 
     // Native BF16 / F16 cuBLAS GEMM without dequant_half scratch (saves 1.6 GiB on output.weight & speeds up prefill).
     if (w.type == GGML_BF16 && input_bf16 && need <= input_half_elems) {
-        tqllm_cuda::f32_to_bf16(input_f32, input_bf16, int64_t(need), s());
+        if (!reuse_bf16_x) tqllm_cuda::f32_to_bf16(input_f32, input_bf16, int64_t(need), s());
         st = cublasGemmEx(blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, w.rows, n, w.cols,
                           &one, w.p, CUDA_R_16BF, w.cols, input_bf16, CUDA_R_16BF, w.cols,
                           &zero, output, CUDA_R_32F, w.rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
@@ -147,14 +149,25 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
         if (w8_ready) {
             const int step = max_half_step(chunk);
             if (step <= 0) throw std::runtime_error("nemochonk: projection width exceeds input_half buffer");
+            const bool do_split = (splits != nullptr && splits->count >= 2);
             for (int d = 0; d < n; d += step) {
                 const int nd = std::min(step, n - d);
                 float * out_d = output + size_t(d) * size_t(w.rows);
-                i8_gemm->quant_x(slice_half(d, nd), w.cols, nd, w.cols, s());
+                if (!reuse_i8_x || n > step) {
+                    i8_gemm->quant_x(slice_half(d, nd), w.cols, nd, w.cols, s());
+                }
                 i8_gemm->gemm_prequant(w.rows, w.cols, nd, reinterpret_cast<int32_t *>(out_d), w.rows, s());
-                tqllm_cuda::int8_i32_to_f32_scaled(reinterpret_cast<const int32_t *>(out_d), out_d,
-                                                   nd, w.rows, i8_sw, i8_gemm->sx(), s());
+                if (do_split) {
+                    tqllm_cuda::Int8SplitDesc ds = *splits;
+                    for (int k = 0; k < ds.count; ++k) ds.dst[k] += size_t(d) * size_t(ds.width[k]);
+                    tqllm_cuda::int8_i32_to_f32_scaled_split(reinterpret_cast<const int32_t *>(out_d), ds,
+                                                             nd, w.rows, i8_sw, i8_gemm->sx(), s());
+                } else {
+                    tqllm_cuda::int8_i32_to_f32_scaled(reinterpret_cast<const int32_t *>(out_d), out_d,
+                                                       nd, w.rows, i8_sw, i8_gemm->sx(), s());
+                }
             }
+            if (do_split && split_done) *split_done = true;
             return;
         }
     }
@@ -256,13 +269,26 @@ void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half 
                                         gdp_gate, gd, gdp_alpha, ad, gdp_beta, bd, n, s());
         }
     } else {
+        if (!x_h && n > 16 && w.gdp_qk_fused.p &&
+            (w.gdp_v_fused.p || w.gdp_vg_fused.p || w.gdp_ab_fused.p) &&
+            size_t(n) * size_t(cfg.hidden) <= input_half_elems) {
+            common::f32_to_half(x_buf, input_half, n * cfg.hidden, s());
+            x_h = input_half;
+        }
+        bool qk_used_i8 = false;
         if (w.gdp_qk_fused.p) {
-            project(w.gdp_qk_fused, x_buf, x_h, gdp_fused_out, n);
             if (n == 1) {
+                project(w.gdp_qk_fused, x_buf, x_h, gdp_fused_out, n);
                 q_p = gdp_fused_out;
                 k_p = q_p + qd;
             } else {
-                nemochonk_cuda::split_2_f32(gdp_fused_out, gdp_q_raw, qd, gdp_k_raw, kd, n, s());
+                const tqllm_cuda::Int8SplitDesc sp{{gdp_q_raw, gdp_k_raw}, {qd, kd}, 2};
+                bool split_done = false;
+                project(w.gdp_qk_fused, x_buf, x_h, gdp_fused_out, n, true, false, false, &sp, &split_done);
+                qk_used_i8 = split_done;
+                if (!split_done) {
+                    nemochonk_cuda::split_2_f32(gdp_fused_out, gdp_q_raw, qd, gdp_k_raw, kd, n, s());
+                }
             }
         } else {
             project(w.wq, x_buf, x_h, gdp_q_raw, n);
@@ -270,14 +296,19 @@ void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half 
         }
         if (w.gdp_v_fused.p) {
             float * v_dst = (n == 1 && w.gdp_qk_fused.p) ? (gdp_fused_out + qd + kd) : gdp_fused_out;
-            project(w.gdp_v_fused, x_buf, x_h, v_dst, n);
             if (n == 1) {
+                project(w.gdp_v_fused, x_buf, x_h, v_dst, n, true, /*reuse_i8_x=*/qk_used_i8);
                 v_p = v_dst;
                 g_p = v_p + vd;
                 a_p = g_p + gd;
                 b_p = a_p + ad;
             } else {
-                nemochonk_cuda::split_4_f32(v_dst, gdp_v_raw, vd, gdp_gate, gd, gdp_alpha, ad, gdp_beta, bd, n, s());
+                const tqllm_cuda::Int8SplitDesc sp{{gdp_v_raw, gdp_gate, gdp_alpha, gdp_beta}, {vd, gd, ad, bd}, 4};
+                bool split_done = false;
+                project(w.gdp_v_fused, x_buf, x_h, v_dst, n, true, /*reuse_i8_x=*/qk_used_i8, false, &sp, &split_done);
+                if (!split_done) {
+                    nemochonk_cuda::split_4_f32(v_dst, gdp_v_raw, vd, gdp_gate, gd, gdp_alpha, ad, gdp_beta, bd, n, s());
+                }
             }
         } else {
             if (w.gdp_vg_fused.p) {
@@ -361,14 +392,26 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
                                         dsa_ik_raw, id, dsa_iw, ih, n, s());
         }
     } else {
+        if (!x_h && n > 16 && w.dsa_qkv_fused.p && w.dsa_idx_fused.p &&
+            size_t(n) * size_t(cfg.hidden) <= input_half_elems) {
+            common::f32_to_half(x_buf, input_half, n * cfg.hidden, s());
+            x_h = input_half;
+        }
+        bool qkv_used_i8 = false;
         if (w.dsa_qkv_fused.p) {
-            project(w.dsa_qkv_fused, x_buf, x_h, dsa_fused_out, n);
             if (n == 1) {
+                project(w.dsa_qkv_fused, x_buf, x_h, dsa_fused_out, n);
                 q_p = dsa_fused_out;
                 k_p = q_p + qd;
                 v_p = k_p + hd;
             } else {
-                nemochonk_cuda::split_3_f32(dsa_fused_out, dsa_q, qd, dsa_k, hd, dsa_v, hd, n, s());
+                const tqllm_cuda::Int8SplitDesc sp{{dsa_q, dsa_k, dsa_v}, {qd, hd, hd}, 3};
+                bool split_done = false;
+                project(w.dsa_qkv_fused, x_buf, x_h, dsa_fused_out, n, true, false, false, &sp, &split_done);
+                qkv_used_i8 = split_done;
+                if (!split_done) {
+                    nemochonk_cuda::split_3_f32(dsa_fused_out, dsa_q, qd, dsa_k, hd, dsa_v, hd, n, s());
+                }
             }
         } else {
             project(w.wk, x_buf, x_h, dsa_k, n);
@@ -376,12 +419,17 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
         }
         if (w.dsa_idx_fused.p) {
             float * idx_dst = (n == 1 && w.dsa_qkv_fused.p) ? (dsa_fused_out + qd + 2 * hd) : dsa_fused_out;
-            project(w.dsa_idx_fused, x_buf, x_h, idx_dst, n);
             if (n == 1) {
+                project(w.dsa_idx_fused, x_buf, x_h, idx_dst, n, true, /*reuse_i8_x=*/qkv_used_i8);
                 ik_raw_p = idx_dst;
                 iw_p = ik_raw_p + id;
             } else {
-                nemochonk_cuda::split_2_f32(idx_dst, dsa_ik_raw, id, dsa_iw, ih, n, s());
+                const tqllm_cuda::Int8SplitDesc sp{{dsa_ik_raw, dsa_iw}, {id, ih}, 2};
+                bool split_done = false;
+                project(w.dsa_idx_fused, x_buf, x_h, idx_dst, n, true, /*reuse_i8_x=*/qkv_used_i8, false, &sp, &split_done);
+                if (!split_done) {
+                    nemochonk_cuda::split_2_f32(idx_dst, dsa_ik_raw, id, dsa_iw, ih, n, s());
+                }
             }
         } else {
             project(w.idx_wk, x_buf, x_h, dsa_ik_raw, n);
@@ -464,7 +512,9 @@ void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool sav
 void NemoChonkCuda::run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h) {
     const int F = up.rows;
     project(up, x_buf, x_h, ffn_hid_buf, n);
-    const bool dn_half = mat_wants_half(down, n);
+    const bool dn_half = mat_wants_half(down, n) ||
+                         (down.fmt && down.type != GGML_BF16 &&
+                          size_t(n) * size_t(down.cols) <= input_half_elems);
     nemochonk_cuda::clamped_relu_sqr_f32(ffn_hid_buf, ffn_hid_buf, dn_half ? input_half : nullptr,
                                          n * F, cfg.relu_clamp, s());
     project(down, ffn_hid_buf, dn_half ? input_half : nullptr, out, n, /*allow_i8=*/false);

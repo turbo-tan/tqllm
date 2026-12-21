@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <stdexcept>
 #include <vector>
 
@@ -72,6 +73,26 @@ struct TransientScratchGuard {
         }
     }
 };
+
+bool nc_trace_on() {
+    static const bool on = debug_on("nc_place_trace");
+    return on;
+}
+
+uint64_t trace_hash(const void * p, size_t bytes) {
+    uint64_t h = 1469598103934665603ull;
+    const auto * b = static_cast<const unsigned char *>(p);
+    for (size_t i = 0; i < bytes; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+std::string trace_ids(std::vector<int> v) {
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    std::string o;
+    for (int id : v) { o += std::to_string(id); o += ','; }
+    return o;
+}
 
 }  // namespace
 
@@ -377,6 +398,8 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
     // 1) Queue VRAM hits + any synchronously promoted GPU miss FIRST so s() and miss_stream stay strictly FIFO
     //    when transient GPU scratch waves are queued next; flush GPU stream before CPU threads saturate cores.
     int dmap_off = 0;
+    int n_gpu_hit_1 = 0, n_gpu_prom_1 = 0;
+    std::vector<int> prom_slots, prom_asg;
     Mat gpu_u{}, gpu_d{};
     if (!gpu_ids.empty()) {
         const auto slots = (n > 1 || save_verify)
@@ -386,7 +409,6 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
         gpu_d = bank->down();
         const auto & gpu_missed = bank->last_missed();
         if (n == 1) {
-            int n_gpu_hit_1 = 0, n_gpu_prom_1 = 0;
             for (size_t i = 0; i < slots.size(); ++i) (gpu_missed[i] ? ++n_gpu_prom_1 : ++n_gpu_hit_1);
             int hi_i = 0, pi_i = n_gpu_hit_1;
             for (size_t i = 0; i < slots.size(); ++i) {
@@ -403,14 +425,9 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                 project_2mat_experts(gpu_u, gpu_d, expert_lat_h, expert_ids, 1, n_gpu_hit_1, expert_tmp_b);
                 nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids, expert_down_b, n_gpu_hit_1, L, s());
             }
-            if (n_gpu_prom_1 > 0) {
-                bank->wait_misses();
-                project_2mat_experts(gpu_u, gpu_d, expert_lat_h, expert_ids + n_gpu_hit_1, 1, n_gpu_prom_1, expert_tmp_b);
-                nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids + n_gpu_hit_1, expert_down_b, n_gpu_prom_1, L, s());
-            }
             dmap_off = ng;
         } else {
-            std::vector<int> hit_slots, hit_asg, prom_slots, prom_asg;
+            std::vector<int> hit_slots, hit_asg;
             hit_slots.reserve(slots.size());
             hit_asg.reserve(slots.size());
             for (size_t i = 0; i < slots.size(); ++i) {
@@ -426,13 +443,6 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                 project_2mat_experts_dedup(gpu_u, gpu_d, expert_lat_h, hit_slots, hit_asg, K,
                                            pinned_dmap_gu, pinned_dmap_dn, pinned_slots, pinned_asg, expert_down_b, 0);
                 dmap_off += int(hit_slots.size());
-            }
-            if (!prom_slots.empty()) {
-                bank->wait_misses();
-                project_2mat_experts_dedup(gpu_u, gpu_d, expert_lat_h, prom_slots, prom_asg, K,
-                                           pinned_dmap_gu, pinned_dmap_dn, pinned_slots + dmap_off,
-                                           pinned_asg + dmap_off, expert_down_b, dmap_off);
-                dmap_off += int(prom_slots.size());
             }
         }
         (void)cudaStreamQuery(s());
@@ -470,6 +480,8 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
     }
     std::vector<int> cpu_out_asg;
     cpu_out_asg.reserve(miss_ids.size());
+    const bool trace = nc_trace_on();
+    std::vector<int> tr_scr, tr_cpu;
     {
         HostExpertTier::CpuLaneFetch fetch;
         CpuLanePinGuard guard{bank.get(), &fetch, false};
@@ -561,8 +573,8 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
         };
 
         std::vector<size_t> gpu_scr_u, cpu_ram_u;
-        const size_t min_scr_ram = host_tier_partial_ram ? 2u : 5u;
         const bool sparse_down = (size_t(mi) < moe_cpu_desc.size() && moe_cpu_desc[size_t(mi)].down_col_major);
+        const size_t min_scr_ram = sparse_down ? (host_tier_partial_ram ? 2u : 5u) : 1u;
         // With sparse column-major down, moving an expert from sparse CPU (~6.7-8.0 MB DDR) to GPU scratch
         // (11.1 MB PCIe DMA from DDR) contends on DDR4 and slows CPU workers unless nt >= 4.
         int max_ram_nt = 0;
@@ -572,11 +584,14 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
             std::vector<int> counts(ram_u.size());
             for (size_t i = 0; i < ram_u.size(); ++i) counts[i] = int(asgs_of_u[ram_u[i]].size());
             const double prom_ms = double(sync_prom.size()) * (double(slot_b) / (pcie_gbps * 1.0e6));
-            // stage_transient_scratch DMAs on bank_miss_stream concurrently with VRAM hits on s(), so only
-            // minimal launch/event latency (~0.03 ms) precedes PCIe H2D rather than full VRAM-hit compute.
+            // In Shortcut-MoE, route_ev fires before Mixer + Shared (~0.10 ms), so transient-scratch
+            // PCIe H2D DMAs on bank_miss_stream overlap behind Mixer + Shared + VRAM Hits.
+            const double overlap_credit = (!sparse_down && !is_prefill)
+                ? std::min(0.24, 0.10 + 0.012 * double(n_uniq_hits) * (1.0 + 0.15 * double(std::max(0, n - 1))))
+                : 0.0;
             const double gpu_pre_ms = (gpu_ids.empty() ? 0.0 : 0.03) + prom_ms;
             const auto part = host_tier_partition_cpu_gpu_misses(
-                counts, slot_b, cpu_exec->threads(), pcie_gbps, gpu_pre_ms, 0.0, 64, cpu_cost, host_ddr_gbps);
+                counts, slot_b, cpu_exec->threads(), pcie_gbps, gpu_pre_ms, overlap_credit, 64, cpu_cost, host_ddr_gbps);
             gpu_scr_u.reserve(part.gpu_idx.size());
             cpu_ram_u.reserve(part.cpu_idx.size());
             for (int idx : part.gpu_idx) gpu_scr_u.push_back(ram_u[size_t(idx)]);
@@ -586,6 +601,11 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
         }
 
         // 2a) Launch GPU transient-scratch waves BEFORE CPU execution so PCIe H2D + GPU GEMV overlap with CPU!
+        if (trace) {
+            for (size_t u : gpu_scr_u) tr_scr.push_back(miss_uniq_ids[u]);
+            for (size_t u : cpu_ram_u) tr_cpu.push_back(miss_uniq_ids[u]);
+            for (size_t u : disk_u) tr_cpu.push_back(-1 - miss_uniq_ids[u]);
+        }
         if (prof_dec) dec_prof.gpu_scr_exps += uint64_t(gpu_scr_u.size());
         launch_gpu_scratch_waves(gpu_scr_u);
 
@@ -743,6 +763,18 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
         }
     }  // releases host-tier pins safely
 
+    if (n == 1 && n_gpu_prom_1 > 0) {
+        bank->wait_misses();
+        project_2mat_experts(gpu_u, gpu_d, expert_lat_h, expert_ids + n_gpu_hit_1, 1, n_gpu_prom_1, expert_tmp_b);
+        nemochonk_cuda::scatter_rows_bf16(expert_tmp_b, decode_asg_ids + n_gpu_hit_1, expert_down_b, n_gpu_prom_1, L, s());
+    } else if (n > 1 && !prom_slots.empty()) {
+        bank->wait_misses();
+        project_2mat_experts_dedup(gpu_u, gpu_d, expert_lat_h, prom_slots, prom_asg, K,
+                                   pinned_dmap_gu, pinned_dmap_dn, pinned_slots + dmap_off,
+                                   pinned_asg + dmap_off, expert_down_b, dmap_off);
+        dmap_off += int(prom_slots.size());
+    }
+
     if (!cpu_out_asg.empty()) {
         const int nc = int(cpu_out_asg.size());
         std::copy_n(cpu_out_asg.data(), nc, pinned_cpu_asg);
@@ -758,13 +790,26 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
         nemochonk_cuda::scatter_rows_bf16(cpu_out_dev_b, cpu_asg_dev_ids, expert_down_b, nc, L, s());
     }
 
+    if (trace) {
+        const uint64_t hx = trace_hash(pinned_cpu_x, size_t(n) * size_t(L) * 2u);
+        const uint64_t ho = trace_hash(pinned_cpu_out, cpu_out_asg.size() * size_t(L) * 2u);
+        const uint64_t hr = trace_hash(host_ids.data(), host_ids.size() * sizeof(int));
+        std::fprintf(stderr, "NCPT mi=%d n=%d pf=%d r=%016llx x=%016llx o=%016llx hit=%s prom=%s scr=%s cpu=%s aprom=%s\n",
+                     mi, n, int(is_prefill), (unsigned long long)hr, (unsigned long long)hx, (unsigned long long)ho,
+                     trace_ids(uniq_hit_ids).c_str(), trace_ids(sync_prom).c_str(), trace_ids(tr_scr).c_str(),
+                     trace_ids(tr_cpu).c_str(), trace_ids(async_prom).c_str());
+    }
     if (!is_prefill && !async_prom.empty() && bank->can_promote_async(mi)) {
-        const size_t row0_lim = std::min(host_ids.size(), size_t(K));
-        for (int pid : async_prom) {
-            const bool in_row0 = !save_verify ||
-                (std::find(host_ids.begin(), host_ids.begin() + ptrdiff_t(row0_lim), pid) !=
-                 host_ids.begin() + ptrdiff_t(row0_lim));
-            pending_async_promotes.push_back({mi, pid, async_gain, save_verify, in_row0});
+        if (!tp && !save_verify) {
+            (void)bank->promote_async(mi, async_prom, /*defer_heat=*/false);
+        } else {
+            const size_t row0_lim = std::min(host_ids.size(), size_t(K));
+            for (int pid : async_prom) {
+                const bool in_row0 = !save_verify ||
+                    (std::find(host_ids.begin(), host_ids.begin() + ptrdiff_t(row0_lim), pid) !=
+                     host_ids.begin() + ptrdiff_t(row0_lim));
+                pending_async_promotes.push_back({mi, pid, async_gain, save_verify, in_row0});
+            }
         }
     }
     return true;
@@ -813,6 +858,8 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const int mi = w.moe_idx;
     const bool unbanked = (w.float_experts[0].p != nullptr);
+    // The CPU lane and the GPU kernels round apart, so residency picks output bits: one deterministic epoch per call.
+    if (bank) bank->det_tick();
     const bool use_cpu = !unbanked && !full_gpu && overlap_ready && n <= kNemoChonkCpuSmallMax &&
                          n * K <= HostTierCpuExec::kMaxAssign && bank != nullptr &&
                          cpu_lane_active(mi) && bank->bank_ready(mi);
@@ -859,6 +906,12 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
         }
 
         const bool handled = use_cpu && run_cpu_lane_misses(mi, n, host_ids, save_verify, is_prefill);
+        if (!handled && nc_trace_on()) {
+            std::vector<int> res;
+            for (int id : host_ids) if (bank->bank_ready(mi) && bank->resident(mi, id)) res.push_back(id);
+            std::fprintf(stderr, "NCPT mi=%d n=%d pf=%d GPUONLY use_cpu=%d ready=%d res=%s all=%s\n", mi, n, int(is_prefill),
+                         int(use_cpu), int(bank->bank_ready(mi)), trace_ids(res).c_str(), trace_ids(host_ids).c_str());
+        }
         if (!handled) {
             if (n == 1 && !save_verify) {
                 const auto slots = is_prefill
@@ -983,7 +1036,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         const int max_cpu_asgs = int(std::min<size_t>(cpu_pf_max_asg, size_t(std::numeric_limits<int>::max())));
                         std::vector<int> cpu_cand = host_tier_select_prefill_cpu_experts(
                             buckets, res_mask, in_tier_mask, slot_b, cpu_exec->threads(), pcie_gbps, nvme_gbps,
-                            /*max_tok_per_expert=*/0, max_cpu_asgs, cpu_cost);
+                            /*max_tok_per_expert=*/0, max_cpu_asgs, cpu_cost, /*exclude_mask=*/nullptr, host_ddr_gbps);
                         const int active_blocks = host_tier->class_active_blocks(mi);
                         const int pin_budget = std::max(0, active_blocks - std::max(cold_wave, K));
                         if (int(cpu_cand.size()) > pin_budget) cpu_cand.resize(size_t(pin_budget));
@@ -1029,6 +1082,13 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         }
                     }
 
+                    if (nc_trace_on()) {
+                        std::vector<int> pf_cpu;
+                        for (int e : cold_uniq)
+                            if (std::find(gpu_cold_uniq.begin(), gpu_cold_uniq.end(), e) == gpu_cold_uniq.end()) pf_cpu.push_back(e);
+                        std::fprintf(stderr, "NCPF mi=%d n=%d res=%s gpucold=%s cpu=%s\n", mi, n, trace_ids(res_uniq).c_str(),
+                                     trace_ids(gpu_cold_uniq).c_str(), trace_ids(pf_cpu).c_str());
+                    }
                     // Double-buffered pinned_slots upload + host per-slot tally (eliminates empty GEMM CTAs).
                     std::vector<int> lot_h_counts;
                     auto upload_lot_slots = [&](const std::vector<int> & slot_of, int n_slots) {
@@ -1293,13 +1353,26 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
         }
     }
 
+    const bool trace_blk = nc_trace_on();
+    const size_t tr_off = size_t(n - 1) * size_t(cfg.hc_mult) * size_t(H);  // last token's streams
+    auto dev_hash = [&](const float * p, size_t count) -> unsigned long long {
+        std::vector<float> h(count);
+        nemochonk_check(cudaMemcpyAsync(h.data(), p, count * 4u, cudaMemcpyDeviceToHost, s()), "trace");
+        synchronize();
+        return (unsigned long long)trace_hash(h.data(), count * 4u);
+    };
+    const unsigned long long h_pre = trace_blk ? dev_hash(streams_buf + tr_off, size_t(cfg.hc_mult) * size_t(H)) : 0ull;
     // 2. Enqueue Mixer + residual write + Shared Expert on main GPU stream IMMEDIATELY
     run_mixer(w, pos, n, save_verify);
+    const unsigned long long h_mix = trace_blk ? dev_hash(streams_buf + tr_off, size_t(cfg.hc_mult) * size_t(H)) : 0ull;
     if (cfg.n_expert_shared > 0) {
         const bool sh_h = mat_wants_half(w.shared_up, n);
         nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
                                         sh_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
         run_2mat_ffn(w.shared_up, w.shared_down, shared_buf, n, sh_h ? input_half : nullptr);
+    }
+    if (trace_blk) {
+        std::fprintf(stderr, "NCPB mi=%d gdp=%d pos=%d n=%d pre=%016llx mix=%016llx\n", mi, int(w.is_gdp), pos, n, h_pre, h_mix);
     }
 
     // 3. Routed experts -> combine + RMSNorm -> latent_up
@@ -1312,6 +1385,24 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
         ffn_total = shared_buf;
     }
     nemochonk_cuda::hc_write_inplace(streams_buf, ffn_total, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
+    if (n == 1 && !is_prefill && nc_trace_on()) {
+        std::vector<uint16_t> db(size_t(K) * size_t(L));
+        std::vector<float> st(size_t(cfg.hc_mult) * size_t(H));
+        std::vector<float> ro(static_cast<size_t>(H));
+        nemochonk_check(cudaMemcpyAsync(db.data(), expert_down_b, db.size() * 2u, cudaMemcpyDeviceToHost, s()), "trace");
+        nemochonk_check(cudaMemcpyAsync(ro.data(), routed_out_buf, ro.size() * 4u, cudaMemcpyDeviceToHost, s()), "trace");
+        nemochonk_check(cudaMemcpyAsync(st.data(), streams_buf, st.size() * 4u, cudaMemcpyDeviceToHost, s()), "trace");
+        synchronize();
+        std::string per;
+        for (int k = 0; k < K; ++k) {
+            char b[8];
+            std::snprintf(b, sizeof(b), "%04x,", unsigned(trace_hash(db.data() + size_t(k) * size_t(L), size_t(L) * 2u) & 0xffffu));
+            per += b;
+        }
+        std::fprintf(stderr, "NCPD mi=%d down=%s routed=%016llx streams=%016llx\n", w.moe_idx, per.c_str(),
+                     (unsigned long long)trace_hash(ro.data(), ro.size() * 4u),
+                     (unsigned long long)trace_hash(st.data(), st.size() * 4u));
+    }
 }
 
 

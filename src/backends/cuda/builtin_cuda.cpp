@@ -134,6 +134,12 @@ std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uin
         auto e = fit_try_load([&] { return load(ctx, &planned_exp); }, [] { cudaGetLastError(); });
         size_t tot = 0;
         size_t fr = device_free_bytes(&tot);
+        if (opt.vram_budget_mb > 0) {
+            const size_t cap_b = size_t(opt.vram_budget_mb) << 20;
+            const size_t used_b = device_process_used_bytes();
+            if (used_b > 0) fr = std::min(fr, cap_b > used_b ? (cap_b - used_b) : 0u);
+            tot = tot > 0 ? std::min(tot, cap_b) : cap_b;
+        }
         fr = fr > planned_exp ? fr - planned_exp : 0;
         const SplitFitStep step = fit.next(ctx, {{e != nullptr, uint64_t(fr), uint64_t(tot)}});
         if (step.kind == SplitFitStep::keep) {
@@ -737,6 +743,7 @@ void register_builtin_engines() {
                              throw std::invalid_argument("NemoChonk does not support --lora yet");
                          if (!o.draft_model.empty() && o.no_mtp)
                              throw std::invalid_argument("NemoChonk: -md and --no-mtp are exclusive");
+                         const auto t_load_all0 = std::chrono::steady_clock::now();
                          GgufFile g = gguf_open(m);
                          std::string sidecar = o.draft_model;
                          if (sidecar.empty() && !o.no_mtp) {
@@ -749,28 +756,70 @@ void register_builtin_engines() {
                          }
                          const NemoChonkConfig cfg = nemochonk_parse_config(g);
                          nemochonk_validate_schema(g, cfg);
+                         const double gguf_open_ms =
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load_all0).count();
                          const bool use_mtp = nemochonk_use_mtp(cfg, o);
                          if (o.split_layers) {
-                             return launch_layer_split(
+                             auto sp = launch_layer_split(
                                  o,
                                  [&] { return split_nemochonk_engine(g, cfg, c, slots, o); },
                                  [&](const std::vector<int> & devices) {
                                      return split_nemochonk_engine_inproc(g, cfg, c, slots, o, devices);
                                  });
+                             if (sp) {
+                                 sp->load_timings.gguf_open_ms = gguf_open_ms;
+                                 sp->load_timings.total_load_ms = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - t_load_all0).count();
+                                 sp->load_timings.populated = true;
+                             }
+                             return sp;
                          }
                          const uint32_t layers = uint32_t(cfg.n_layer);
-                         const uint64_t margin = fit_margin(o.fit, o.fit_target_mb, false);
+                         size_t phys_tot = 0;
+                         (void)device_free_bytes(&phys_tot);
+                         const size_t vram_cap_b = o.vram_budget_mb > 0 ? (size_t(o.vram_budget_mb) << 20) : 0u;
+                         const uint64_t eff_cap_b = vram_cap_b > 0 ? uint64_t(vram_cap_b) : uint64_t(phys_tot);
+                         const uint64_t margin = (eff_cap_b > 0 && eff_cap_b <= kNemoChonkHostEmbdVramThreshold)
+                             ? nemochonk_keep_free_for_cap(eff_cap_b, o.fit_target_mb)
+                             : fit_margin(o.fit, o.fit_target_mb, false);
+                         uint32_t start_c = c;
+                         if (o.fit && o.fit_lossy && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {
+                             const auto bplan = nemochonk_plan_budget(
+                                 g, cfg, c, eff_cap_b, o.fit_target_mb, use_mtp, true, o.fit_min_ctx);
+                             if (bplan.chosen_context > 0 && bplan.chosen_context < start_c) {
+                                 start_c = bplan.chosen_context;
+                             }
+                         }
                          const bool reuse = nemochonk_prompt_reuse(o);
-                         return run_single_fit("NemoChonk", c, margin, o,
-                                               [&](uint32_t ctx, size_t * planned) {
-                                                   return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin,
-                                                                                planned, 0, use_mtp, reuse,
-                                                                                o.prefill_int8);
-                                               },
-                                               [](Engine & e) {
-                                                   nemochonk_calibrate_cpu_lane(e);
-                                                   nemochonk_fit_host_tier(e);
-                                               });
+                         auto eng = run_single_fit("NemoChonk", start_c, margin, o,
+                                                   [&](uint32_t ctx, size_t * planned) {
+                                                       return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin,
+                                                                                    planned, 0, use_mtp, reuse,
+                                                                                    o.prefill_int8, vram_cap_b);
+                                                   },
+                                                   [](Engine & e) {
+                                                       nemochonk_calibrate_cpu_lane(e);
+                                                       nemochonk_fit_host_tier(e);
+                                                   });
+                         if (eng) {
+                             eng->load_timings.gguf_open_ms = gguf_open_ms;
+                             eng->load_timings.total_load_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - t_load_all0).count();
+                             eng->load_timings.populated = true;
+                             const auto & lt = eng->load_timings;
+                             std::fprintf(stderr,
+                                          "nemochonk: load timings: total=%.1f ms (gguf_open=%.1f, file_read=%.1f, repack=%.1f, h2d_upload=%.1f, graph_setup=%.1f, host_tier_init=%.1f)\n",
+                                          lt.total_load_ms, lt.gguf_open_ms, lt.file_read_ms, lt.repack_ms,
+                                          lt.h2d_upload_ms, lt.graph_setup_ms, lt.host_tier_init_ms);
+                         }
+                         if (eng && eng->context() != c && eng->note.empty()) {
+                             eng->note = "to fit NemoChonk context " + std::to_string(c) + " within " +
+                                         std::to_string(eff_cap_b >> 20) + " MiB VRAM: context " +
+                                         std::to_string(eng->context());
+                             std::fprintf(stderr, "tqserve: fit: %s (choose yourself with a smaller --context)\n",
+                                          eng->note.c_str());
+                         }
+                         return eng;
                      }, false});
     register_engine({"deepseek41", [](const std::filesystem::path &p) {
                          return (p.extension() == ".gguf" && gguf_architecture(p.string()) == "deepseek41") ||
@@ -822,14 +871,19 @@ void register_builtin_engines() {
                                 hf_folder_arch(p.string()) == "muse-glimmer";
                      },
                      [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
-                         one_slot(slots, "Muse");
-                         if (o.split_experts || (o.tp_world > 1 && !o.split_layers))
-                             throw std::invalid_argument("Muse uses --split layer for multiple GPUs");
-                         if (o.tp_explicit && o.split_layers)
-                             throw std::invalid_argument("Muse --split layer runs in-process across local GPUs (omit --tp-rank/--tp-world)");
+                         if (slots < 1)
+                             throw std::invalid_argument("Muse: --np must be >= 1");
+                         if (o.split_layers && o.split_tp)
+                             throw std::invalid_argument("Muse: --split layer and --split tp are mutually exclusive");
+                         if (slots > 1 && o.split_tp)
+                             throw std::invalid_argument("Muse: --split tp currently supports --np 1");
+                         if (o.split_experts || (o.tp_world > 1 && !o.split_layers && !o.split_tp))
+                             throw std::invalid_argument("Muse uses --split tp or --split layer for multiple GPUs");
+                         if (o.tp_explicit && (o.split_layers || o.split_tp))
+                             throw std::invalid_argument("Muse --split tp/layer runs in-process across local GPUs (omit --tp-rank/--tp-world)");
                          const std::string kv_fmt =
                              (!o.kv.empty() || !o.cache_k.empty() || !o.cache_v.empty()) ? o.kv_format() : std::string{};
-                         return make_muse_engine(m, t, c, o.draft_model, kv_fmt, o.split_layers, o.split_at);
+                         return make_muse_engine(m, t, c, o.draft_model, kv_fmt, o.split_layers, o.split_at, o.split_tp, slots);
                      },
                      false});  // exact: GPU golden parity against CPU reference / llama.cpp pending
     register_engine({"minimax", [](const std::filesystem::path & p) { return gguf_like(p) && is_minimax_gguf(p.string()); },

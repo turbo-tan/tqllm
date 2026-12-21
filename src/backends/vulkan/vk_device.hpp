@@ -89,6 +89,7 @@ public:
     Device & operator=(const Device &) = delete;
     Buffer device_buffer(size_t bytes);               // device-local storage buffer
     Buffer host_buffer(size_t bytes);                 // host-visible, coherent, mapped (readback / per-step inputs)
+    Buffer gtt_buffer(size_t bytes);                  // write-combined host-visible GTT storage buffer (GPU-read weights, no CPU cache snoop)
     void release(Buffer & b);
     void upload(const Buffer & dst, size_t offset, const void * src, size_t bytes);  // chunked through a staging buffer
     struct CopyOp { size_t dst_offset; const void * src; size_t bytes; };

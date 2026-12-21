@@ -44,6 +44,7 @@ Long forms of short options: `-ctk` / `--cache-type-k`, `-ctv` / `--cache-type-v
 | `--monitor-port N` | the API port | serve the read-only dashboard on its own port |
 | `-fit on\|off` | on | fit the model, KV and buffers into GPU memory at load |
 | `-fitt MiB` | 768 (256 under WSL) | GPU memory to leave free after loading |
+| `--vram-budget MiB` | device capacity | hard per-process GPU memory ceiling for model, KV, scratch and expert slots |
 | `-fitc N` | 4096 | smallest context per slot the fit may choose |
 | `-fitl on\|off` | on | on: the fit may pick KV codec / context / prefill buffers and announces them; off: refuse to start instead |
 | `-ub N` | engine default | prefill micro-batch rows |
@@ -229,6 +230,7 @@ readout). Only the first generated token carries logprobs (a `max_tokens: 1` sco
 | `-fitt MiB` | 768 (256 under WSL) | free memory to leave on the GPU (64 MiB floor) |
 | `-fitc N` | 4096 | smallest context the fit may choose (with `--np`: the smallest context per slot) |
 | `-fitl on\|off` | on | on: when the requested context / users do not fit at full settings, pick a compact KV cache (q4/tcq2), smaller prefill buffers or weight blocks, or a shorter context, and say so at start-up (and in `/health`); off: refuse instead |
+| `--allow-reduced-context` | off | record explicit consent in the local server lease (`~/.local/state/tqllm/servers/<port>.json`) when the memory fit serves a shorter context than requested (also implied by an explicit `-fitl on`) |
 | `--gemm-rows N` | 0 (fit) | prefill FP16 weight blocks of N rows (less VRAM); the memory fit picks 2048 when needed and says so |
 | `--mtp` | off (on by default for NemoChonk) | draft with the model's own MTP (nextn) head instead of `-md` (greedy or sampled, `--np 1`; text-only on Qwen4, multimodal on NemoChonk; default depth 4, or adaptive `1..7` on NemoChonk (`0..6` under NVMe spill), `--draft-max N`) |
 | `--no-mtp` | off | disable native MTP drafting on engines that enable it by default (such as NemoChonk); refused together with `--mtp` |

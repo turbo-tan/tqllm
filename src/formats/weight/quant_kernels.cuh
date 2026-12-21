@@ -90,6 +90,8 @@ bool u4h_dense_tiled_gemm_f32(int fmt, const uint8_t * w, const void * aux, cons
 void u4h_dense_tiled_gemm(int fmt, const uint8_t * w, const void * aux, const __half * xh, __nv_bfloat16 * y, int rows, int k, int ncols,
                           cudaStream_t, int ldy);
 void u4h_dense_tiled_dequant_h(int fmt, const uint8_t * w, const void * aux, __half * out, int rows, int k, cudaStream_t);
+bool u4h_dense_tiled_dequant_i8(int fmt, const uint8_t * w, const void * aux, int8_t * w8, float * row_scale,
+                                int rows, int k, cudaStream_t);
 bool u4h_pair_matvec_f32(int fmt, bool dt, const uint8_t * wa, const void * auxa, int rows_a, float * ya,
                          const uint8_t * wb, const void * auxb, int rows_b, float * yb,
                          const __half * xh, int k, int ncols, cudaStream_t);
@@ -379,6 +381,8 @@ void embed_multi_bf16(const void * w, const uint32_t * dtok, int n, __nv_bfloat1
 void embed_multi_q4k(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t);
 void embed_multi_q3k(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t);
 void embed_multi_q5k(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t);
+void embed_multi_fq4(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t);
+void embed_multi_nvfp4g(const void * w, const uint32_t * dtok, int n, __nv_bfloat16 * y, int k, cudaStream_t);
 void f32_to_bf16(const float * x, __nv_bfloat16 * y, int64_t n, cudaStream_t);
 void h_to_bf16(const __half * x, __nv_bfloat16 * y, int64_t n, cudaStream_t);
 // Per-column two-stage argmax: out[n] = argmax(x[n][0..len)).
@@ -459,6 +463,8 @@ void u4h_topk16(const uint8_t * w4, const __half2 * sm, const __half * xh, int r
                 float * vals, uint32_t * idx, void * scratch, cudaStream_t, bool tiled = false);
 void k3_topk16(const uint8_t * w3, const uint8_t * kr, const __half * xh, int rows, int k, int ncols,
                float * vals, uint32_t * idx, void * scratch, cudaStream_t, bool tiled = false);
+void nvf4_topk16(const uint8_t * w4, const void * aux, const __half * xh, int rows, int k, int ncols,
+                 float * vals, uint32_t * idx, void * scratch, cudaStream_t, bool tiled = false);
 int u4h_topk16_chunks(const uint8_t * w4, const __half2 * sm, const __half * xh, int rows, int k, int ncols,
                       void * scratch, cudaStream_t, bool tiled = false);
 int k3_topk16_chunks(const uint8_t * w3, const uint8_t * kr, const __half * xh, int rows, int k, int ncols,
@@ -479,6 +485,8 @@ void bf16_to_f32(const __nv_bfloat16 * x, float * y, int n, cudaStream_t);
 // Dense BF16 (bf16 = true) or F16 matrices [rows, k]: y (BF16, or FP32 when f32_out) = W x for 1..8 columns.
 void fp_matvec(bool bf16, const void * w, const __half * x, void * y, bool f32_out, int rows, int k, int n, cudaStream_t,
                int ldy = 0);  // ldy: output column stride (0 = rows)
+void fp_matvec_bf16(const void * w, const __nv_bfloat16 * x, void * y, bool f32_out, int rows, int k, int n, cudaStream_t,
+                    int ldy = 0);
 void fp_dequant_h(bool bf16, const void * w, __half * out, size_t n, cudaStream_t);
 // MXFP8: rows of k E4M3 bytes then the row's k / 32 E8M0 scales (k % 512 == 0); ldy 0 = rows
 void mxfp8_matvec(const void * w, const __half * x, void * y, bool f32_out, int rows, int k, int n, cudaStream_t, int ldy);
@@ -523,4 +531,33 @@ void fp8t_matvec(const void * w, const float * scale, const __half * x, void * y
                  cudaStream_t, int ldy);
 void fp8t_dequant_h(const void * w, const float * scale, __half * out, int rows, int k, cudaStream_t);
 int fp8t_split_k(int rows);  // warps that split K for a matrix of this many rows (fixed per shape)
+// GGML_FQ4 (type 325, fractional_q4 group 256): m16n8k32 INT8 Tensor-Core A8W4 matvec + dequant_h / dequant_i8
+struct alignas(8) Fq4ActGrp {
+    float sx;
+    int32_t xsum;
+};
+void fq4_ensure_scratch(int max_cols, int max_tokens = 64, cudaStream_t s = nullptr);
+void fq4_row_amax_h(const __half * x, float * out_amax, int k, int n, cudaStream_t, bool sysmem_out = false);
+void fq4_quant_act_h(const __half * x, void * x_tiles, Fq4ActGrp * meta, int k, int n, uint32_t act_mode, cudaStream_t,
+                     const float * peer_amax = nullptr, bool sysmem_peer = false,
+                     const float * local_amax = nullptr, bool sysmem_local = false);
+void fq4_quant_act_bf16(const __nv_bfloat16 * x, void * x_tiles, Fq4ActGrp * meta, int k, int n, uint32_t act_mode, cudaStream_t);
+void fq4_matvec_prequant(const void * w, const void * aux, const void * x_tiles, const Fq4ActGrp * act_meta,
+                         void * y, bool f32_out, int rows, int k, int n, cudaStream_t, int ldy = 0);
+int fq4_argmax_blocks(int rows);
+void fq4_matvec_prequant_argmax(const void * w, const void * aux, const void * x_tiles, const Fq4ActGrp * act_meta,
+                                int rows, int k, int n, uint32_t vocab_offset, float logit_scale, float softcap,
+                                float * part_v, uint32_t * part_i, float * out_best_v, uint32_t * out_best_i,
+                                uint32_t * out_amax, bool sysmem_best, cudaStream_t);
+void fq4_matvec_prequant_topk16(const void * w, const void * aux, const void * x_tiles, const Fq4ActGrp * act_meta,
+                                int rows, int k, int n, float * vals, uint32_t * idx, void * scratch,
+                                bool sysmem_out, cudaStream_t);
+void fq4_matvec(const void * w, const void * aux, const __half * x, void * y, bool f32_out,
+                int rows, int k, int n, uint32_t act_mode, cudaStream_t, int ldy = 0);
+void fq4_matvec_bf16(const void * w, const void * aux, const __nv_bfloat16 * x, void * y, bool f32_out,
+                     int rows, int k, int n, uint32_t act_mode, cudaStream_t, int ldy = 0);
+void fq4_gemm_h(const void * w, const void * aux, const __half * x, __nv_bfloat16 * y,
+                int rows, int k, int n, uint32_t act_mode, cudaStream_t, int ldy = 0);
+void fq4_dequant_h(const void * w, const void * aux, __half * out, int rows, int k, cudaStream_t);
+void fq4_dequant_i8(const void * w, const void * aux, int8_t * w8, float * row_scale, int rows, int k, cudaStream_t);
 } // namespace tqllm_cuda

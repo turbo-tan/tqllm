@@ -43,6 +43,23 @@ void rms_scaleless_and_prenorm(bf16 * x, const float * attn_norm_w, void * preno
 void rms_centered_prep(const bf16 * x, const float * w, void * out,
                        int rows, int n, float eps, float offset, PrepOut mode, cudaStream_t s);
 
+// Fused norm / residual / SwiGLU -> FQ4 per-token INT8 B-fragment tiles + Fq4ActGrp metadata (1 <= rows <= 16, n <= 8192 / ff <= 20480).
+void rms_scaleless_and_prenorm_fq4(bf16 * x, const float * attn_norm_w, void * x_tiles, void * act_meta,
+                                   int rows, int n, float eps, float offset, cudaStream_t s);
+void rms_centered_prep_fq4(const bf16 * x, const float * w, void * x_tiles, void * act_meta,
+                           int rows, int n, float eps, float offset, cudaStream_t s);
+void post_resid_prenorm_prep_fq4(const bf16 * pr, const float * post_w, float post_eps, float post_offset,
+                                 bf16 * x, const float * next_w, float next_eps, float next_offset,
+                                 void * x_tiles, void * act_meta, int rows, int n, cudaStream_t s,
+                                 bf16 * feat_dst = nullptr, size_t feat_stride = 0);
+void swiglu_prep_fq4(const bf16 * gate_in, const bf16 * up_in, size_t in_stride,
+                     void * x_tiles, void * act_meta, void * scratch_f16, int rows, int ff, cudaStream_t s);
+void swiglu_prep_fq4_part1(const bf16 * gate_in, const bf16 * up_in, size_t in_stride,
+                           void * scratch_f16, float * local_amax_out, bool sysmem_out,
+                           int rows, int ff, cudaStream_t s);
+void swiglu_prep_fq4_part2(const void * scratch_f16, const float * peer_amax, bool sysmem_peer,
+                           void * x_tiles, void * act_meta, int rows, int ff, cudaStream_t s);
+
 // Per-head QK-norm on [rows][heads][head_dim] with per-dimension scale w[head_dim] (in-place or out-of-place).
 // In Muse GGUFs, attn_q_norm carries qk_scale_factor and attn_k_norm is ones.
 void qk_norm(const bf16 * x, const float * w, bf16 * y, int rows, int heads, int head_dim, float eps, cudaStream_t s);
@@ -160,5 +177,55 @@ void logit_scale_softcap_argmax_rows(float * logits, int rows, size_t n, float l
 void bf16_to_f16(const bf16 * x, __half * y, size_t n, cudaStream_t s);
 void f16_to_bf16(const __half * x, bf16 * y, size_t n, cudaStream_t s);
 void bf16_to_f32(const bf16 * x, float * y, size_t n, cudaStream_t s);
+
+// In-process 2-GPU Tensor Parallel (TP=2) zero-copy mapped host staging and fused all-reduce + norm + basis prep.
+void tp_stage_sysmem_bf16(const bf16 * src, bf16 * dst_sysmem, size_t n_bf16, cudaStream_t s);
+void tp_stage_sysmem_u32(const void * src, void * dst_sysmem, size_t n_u32, cudaStream_t s);
+void tp_sysmem_bf16_to_local(const bf16 * src_sysmem, bf16 * dst_local, size_t n_bf16, cudaStream_t s);
+void tp_stage_pos_and_tokens_u32(int * dpos, int pos_val, const uint32_t * src_tok,
+                                 uint32_t * dst_sysmem, size_t n_tok, cudaStream_t s);
+void tp_load_pos_and_tokens_u32(const uint32_t * src_sysmem, const int * src_dpos, const uint32_t * src_tok,
+                                int * dst_dpos, uint32_t * dst_tok, size_t n_tok, cudaStream_t s);
+void tp_stage_pair_sysmem_u2(const void * src_a, size_t bytes_a, const void * src_b, size_t bytes_b,
+                             void * dst_sysmem, cudaStream_t s);
+void tp_load_pair_sysmem_u2(const void * src_sysmem, void * dst_a, size_t bytes_a,
+                            void * dst_b, size_t bytes_b, cudaStream_t s);
+
+void tp_post_resid_prenorm_prep(const bf16 * pr0, const bf16 * pr1,
+                                const float * post_w, float post_eps, float post_offset,
+                                bf16 * x, const float * next_w, float next_eps, float next_offset,
+                                void * next_out, int rows, int n, PrepOut next_mode, cudaStream_t s,
+                                bool sysmem_p0 = false, bool sysmem_p1 = false);
+
+void tp_stage_sysmem_f16s(const float * src_f32, __half * dst_f16s, int rows, int n, cudaStream_t s);
+
+void tp_post_resid_prenorm_prep_f32q16(const float * local_f32, const float * peer_f32,
+                                       const __half * peer_f16s, bool use_sysmem_f16s,
+                                       const float * post_w, float post_eps, float post_offset,
+                                       bf16 * x, const float * next_w, float next_eps, float next_offset,
+                                       void * next_out, void * fq4_xt, void * fq4_meta, bool emit_fq4,
+                                       int rows, int n, PrepOut next_mode, cudaStream_t s,
+                                       bf16 * feat_dst = nullptr, size_t feat_stride = 0);
+
+// TP=2 sharded vocab logit scale + softcap + per-half argmax across `rows` rows.
+void tp_logit_scale_softcap_half_argmax_rows(float * logits_half, int rows, size_t v_half, uint32_t vocab_offset,
+                                             float logit_scale, float softcap,
+                                             float * part_v, uint32_t * part_i,
+                                             float * out_best_v, uint32_t * out_best_i, cudaStream_t s);
+
+// TP=2 merge of Rank 0 and Rank 1 per-row (best_v, best_i) into global greedy argmax indices.
+void tp_merge_argmax_rows(const float * v0, const uint32_t * i0,
+                          const float * v1, const uint32_t * i1,
+                          uint32_t * out_amax, int rows, cudaStream_t s,
+                          uint32_t * out_host_map = nullptr);
+
+// TP=2 full-vocab logit gather [rows][v_half] + [rows][v_full - v_half] -> [rows][v_full].
+void tp_gather_vocab_rows(const float * half0, const float * half1,
+                          float * full_out, int rows, size_t v_half, size_t v_full, cudaStream_t s);
+
+// TP=2 merge of Rank 0 and Rank 1 per-row top-16 candidates into global top-16 (for DFlash2 HeadTopkFn).
+void tp_merge_topk16_rows(const float * v0, const uint32_t * i0,
+                          const float * v1, const uint32_t * i1, uint32_t vocab_offset1,
+                          float * out_v, uint32_t * out_i, int rows, cudaStream_t s);
 
 }  // namespace tqllm_muse

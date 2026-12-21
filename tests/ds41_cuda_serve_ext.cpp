@@ -1159,6 +1159,67 @@ int ds41_check_verify_parity(const GgufFile &gx, const Ds41Config &cfg_x, uint32
     return fails;
 }
 
+void test_gb10_short_prefill_2gram_suffix_and_large_slack(const std::string &iq_path) {
+    const auto g = gguf_open(iq_path);
+    const auto cfg = ds41_parse_config(g);
+    const LayerRange range{0, uint32_t(cfg.n_layer)};
+    const int V = cfg.vocab;
+
+    // 1) High-residency unanimous 2-gram SuffixCopy: build a prompt where every [A, B] is followed by [C, D, E]
+    //    (with varied tokens before A so max match at the end [..., X, A, B] is strictly 2 tokens, where old
+    //    min_match=4 SuffixCopy proposed 0 drafts). Verify st_on[1] >= 2 and greedy output matches drafts=-1.
+    {
+        const uint32_t A = 1 % V, B = 2 % V, C = 3 % V, D = 4 % V, E = 5 % V;
+        std::vector<uint32_t> p2;
+        for (int k = 0; k < 4; ++k) {
+            p2.push_back(uint32_t((10 + k * 3) % V));
+            p2.push_back(A);
+            p2.push_back(B);
+            p2.push_back(C);
+            p2.push_back(D);
+            p2.push_back(E);
+        }
+        p2.push_back(uint32_t(29 % V));
+        p2.push_back(A);
+        p2.push_back(B);
+
+        auto off = make_ds41_engine(g, cfg, 512, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        auto on = make_ds41_engine(g, cfg, 512, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        off->set_ignore_eos(true);
+        on->set_ignore_eos(true);
+        uint64_t st_off[5] = {}, st_on[5] = {};
+        const auto t_off = off->generate_spec(p2, 8, -1, st_off);
+        const auto t_on = on->generate_spec(p2, 8, 4, st_on);
+        check(st_off[1] == 0 && st_on[1] >= 2, "high-residency SuffixCopy proposes drafts on unanimous 2-token suffix");
+        check(t_on == t_off, "high-residency 2-gram SuffixCopy matches baseline token-for-token");
+
+        // Incremental short-chunk continuation (n=20 <= 64, pos > 0, async Engram + split hit/miss + scan protect):
+        std::vector<uint32_t> turn2 = p2;
+        for (int i = 0; i < 20; ++i) turn2.push_back(uint32_t((i * 7 + 11) % V));
+        const auto c2_reused = on->generate_spec(turn2, 6, -1, nullptr);
+        auto cold = make_ds41_engine(g, cfg, 512, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        cold->set_ignore_eos(true);
+        const auto c2_cold = cold->generate_spec(turn2, 6, -1, nullptr);
+        check(c2_reused == c2_cold, "short incremental prefill (async Engram + pinned route) matches cold engine");
+    }
+
+    // 2) >=16K context SWA rewind slack (>1024 stripped <think> tokens):
+    //    Advance 1200 tokens past a 64-token prefix on a ctx=16384 prompt_reuse=true engine, then rewind to 64.
+    //    Old ring_rows (512 + 1024 = 1536) lost SWA rows < 1264 - 1536? At prefix=600, +1200 -> pos=1800:
+    //    old swa_retained_from = 1800 - 1536 = 264 > oldest_need (600 - 512 + 1 = 89) -> returned 0!
+    //    New ring_rows (512 + 4096 = 4608 at ctx=16384) retains from 0 -> returns full 600-token prefix!
+    {
+        auto eng16k = make_ds41_engine(g, cfg, 16384, range, {}, 0, /*reference_quant=*/true, 0, nullptr, true);
+        std::vector<uint32_t> full_hist(1800);
+        for (size_t i = 0; i < full_hist.size(); ++i) full_hist[i] = uint32_t((i * 5 + 1) % V);
+        eng16k->prefill_state(full_hist, 0);
+        std::vector<uint32_t> stripped_turn2(full_hist.begin(), full_hist.begin() + 600);
+        for (int i = 0; i < 16; ++i) stripped_turn2.push_back(uint32_t((i * 3 + 2) % V));
+        const uint32_t reused = eng16k->prefix_reuse(0, stripped_turn2);
+        check(reused == 600, ">=16K SWA slack preserves prefix KV cache across 1200-token stripped <think> rewind");
+    }
+}
+
 int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     g_failures = 0;
     test_exl3_target_end_to_end(std::filesystem::path(iq_path).parent_path().string());
@@ -1167,5 +1228,6 @@ int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     test_gguf_cpu_lane_parity();
     test_mixed_gguf_routed_parity(iq_path);
     test_inproc_split_parity(iq_path);
+    test_gb10_short_prefill_2gram_suffix_and_large_slack(iq_path);
     return g_failures;
 }

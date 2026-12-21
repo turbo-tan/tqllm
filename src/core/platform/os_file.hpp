@@ -76,4 +76,11 @@ int process_id();
 // the process environment as NAME=value strings (environ / _NSGetEnviron / _environ)
 char ** environment();
 
+// Atomically write `content` to `dir + "/" + filename`: creates `dir` (and parents) with mode 0700 on POSIX,
+// opens a unique temp file with O_CREAT | O_EXCL | O_WRONLY mode 0600, fsyncs, and renames into place.
+void write_user_only_atomic(const std::string & dir, const std::string & filename, const std::string & content);
+
+// Unlink a regular file if present; returns true when removed.
+bool unlink_file(const std::string & path) noexcept;
+
 }  // namespace tqllm::os

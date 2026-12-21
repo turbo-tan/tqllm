@@ -101,6 +101,18 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
             else if (ncols > 24 && ncols <= 32) u4h_matvec_k<32, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             // 33-64 columns (np 16 x 3-4 rows): two 32-column blocks per row block, side by side in the grid, so the weight rows
             // come from DRAM once instead of once per 32-column launch
+            else if constexpr (FMT == 16 && DT) {
+                if (ncols > 32 && ncols <= 64) {
+                    u4h_matvec_k<64, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+                } else if (ncols > 64 && ncols <= 128) {
+                    u4h_matvec_k<64, OUT, 1, FMT, 0, false, 2, DT><<<grid * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+                } else {
+                    const int64_t ld = ldy ? ldy : rows;
+                    for (int c0 = 0; c0 < ncols; c0 += 128)
+                        u4h_launch<OUT, FMT, DT>(w4, sm, xh + int64_t(c0) * k, y + int64_t(c0) * ld, rows, k,
+                                                 std::min(128, ncols - c0), s, mt, rid, int(ld));
+                }
+            }
             else if (ncols > 32 && ncols <= 64 && rows >= 2048) u4h_matvec_k<32, OUT, 2, FMT, 0, false, 2, DT><<<(rows + 31) / 32 * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             else if (ncols > 32 && ncols <= 64) u4h_matvec_k<32, OUT, 1, FMT, 0, false, 2, DT><<<grid * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             else {

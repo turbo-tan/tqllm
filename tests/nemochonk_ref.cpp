@@ -930,6 +930,22 @@ void test_cuda_parity_for(const std::string & label, const std::filesystem::path
         std::fprintf(stderr, "nemochonk-parity [%s] partial-bank (%d/%d slots) eviction: max_abs=%.6f\n",
                      label.c_str(), cap, cfg.n_expert, diff_evict);
         CHECK(diff_evict < 1e-5);
+
+        if (label == "llama.cpp-gguf") {
+            std::vector<uint32_t> win_p(1040);
+            for (size_t i = 0; i < win_p.size(); ++i) win_p[i] = uint32_t(3 + (i % 50));
+            auto eng_full_w = make_nemochonk_engine(g, cfg, 1080, {0, uint32_t(cfg.n_layer)}, {});
+            auto eng_part_w = make_nemochonk_engine(g, cfg, 1080, {0, uint32_t(cfg.n_layer)}, {},
+                                                    /*expert_budget=*/tight_budget, /*keep_free=*/size_t(64) << 20);
+            eng_full_w->spec_begin(win_p, 1, -1);
+            eng_part_w->spec_begin(win_p, 1, -1);
+            std::vector<float> lg_full(V), lg_part(V);
+            CHECK(cudaMemcpy(lg_full.data(), eng_full_w->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(cudaMemcpy(lg_part.data(), eng_part_w->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            const double diff_win = max_abs_diff(lg_full, lg_part);
+            std::fprintf(stderr, "nemochonk-parity [1040-tok 1-pass window vs full-bank]: max_abs=%.6f\n", diff_win);
+            CHECK(diff_win < 1e-4);
+        }
     }
 
     // 5. End-to-end tqllm::Model dispatch + spec_begin/first_logits/spec_advance/spec_finish (all 3 formats!)

@@ -56,6 +56,8 @@ public:
                 job->result.error = "server shutting down";
                 return job->result;
             }
+            job->queued_at = std::chrono::steady_clock::now();
+            job->in_queue_timing = true;
             queue_.push_back(job);
         }
         wake_.notify_all();
@@ -156,6 +158,8 @@ public:
                 job->result.error = "server shutting down";
                 return job->result;
             }
+            job->queued_at = std::chrono::steady_clock::now();
+            job->in_queue_timing = true;
             queue_.push_back(job);
         }
         wake_.notify_all();
@@ -203,12 +207,17 @@ private:
         bool stream = false;  // stream: partial / version updated after every step
         std::atomic<bool> cancel{false};
         std::chrono::steady_clock::time_point start;
+        std::chrono::steady_clock::time_point queued_at;
+        double queue_ms_accum = 0.0;
+        bool in_queue_timing = false;
         std::vector<uint32_t> partial;
         uint64_t version = 0;
         RepeatGuard repeat;
+        ThinkingBudgetGuard budget_guard;
     };
 
     void prepare_job(Job & job) {
+        job.budget_guard = ThinkingBudgetGuard(job.req, serve_options().muse_channels);
         auto prepare_prompt = [&](tqllm::Model & model) {
             job.prompt = prepare(tokenizer_, job.req, context_, job.result, job.count, &job.images, model.vocab_size(), &model);
         };
@@ -216,7 +225,10 @@ private:
             prepare_prompt(model_);
             return;
         }
+        const auto t_img_wait0 = std::chrono::steady_clock::now();
+        double img_exec_ms = 0.0;
         on_engine([&](tqllm::Model & model) {
+            const auto t_exec0 = std::chrono::steady_clock::now();
             auto recover = [&] {
                 job.images = {};
                 if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
@@ -224,15 +236,26 @@ private:
             try { prepare_prompt(model); }
             catch (...) { recover(); throw; }
             if (!job.result.error.empty()) recover();
+            img_exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_exec0).count();
         });
+        const double img_total_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_img_wait0).count();
+        job.queue_ms_accum += std::max(0.0, img_total_ms - img_exec_ms);
     }
 
-    // after a step: the slot's ids go to the stream and through the repeat guard (tripped -> the request ends)
+    // after a step: the slot's ids go to the stream and through the repeat / thinking-budget guards
     bool step_done(Job & job, int slot) {
         const auto & ids = model_.spec_tokens(slot);  // read now; publish() copies for the stream thread
         observe_spec_tokens(job.req.observation, model_, slot, ids.size());
-        const bool tripped = job.repeat.check(ids);
-        if (job.stream) publish(job, ids);
+        const bool cut = check_thinking_budget(job.budget_guard, tokenizer_, job.req, serve_options(), ids);
+        const bool tripped = job.repeat.check(ids) || cut;
+        if (job.stream) {
+            if (cut && ids.size() > size_t(job.budget_guard.cut_at)) {
+                publish(job, std::vector<uint32_t>(ids.begin(), ids.begin() + std::ptrdiff_t(job.budget_guard.cut_at)));
+            } else {
+                publish(job, ids);
+            }
+        }
         return tripped;
     }
 
@@ -249,13 +272,16 @@ private:
         auto & job = active_[size_t(s)];
         model_.select_slot(s);
         uint64_t st[5] = {};
-        finish(tokenizer_, job->req, model_.spec_finish(st), job->result);
+        finish(tokenizer_, job->req, model_.spec_finish(st), job->result,
+               job->budget_guard.tripped ? job->budget_guard.cut_at : 0u);
         if (model_.spec_cut(s)) {  // the engine ended this answer early (out of K / V pages): not a natural stop
             job->result.finish_reason = "length";
             std::fprintf(stderr, "tqserve: WARN slot %d: the answer was cut at %u tokens (out of K/V memory beside the other requests): finish_reason length\n", s, job->result.completion_tokens);
         }
         if (job->cancel.load(std::memory_order_relaxed)) job->result.finish_reason = "cancelled";
         set_timings(job->result, st);
+        job->result.queue_ms = std::max(0.0, job->queue_ms_accum);
+        job->result.load_ms = 0.0;
         job->result.cached_tokens = std::min<uint32_t>(job->reused, job->result.prompt_tokens);
         {  // what the router reads: this slot now holds the conversation; measured rates for the cost model
             std::lock_guard<std::mutex> lock(mutex_);
@@ -306,6 +332,11 @@ private:
     }
     void prepare_slot_prefill(int s) {
         auto & job = active_[size_t(s)];
+        if (job->in_queue_timing) {
+            job->queue_ms_accum += std::max(
+                0.0, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job->queued_at).count());
+            job->in_queue_timing = false;
+        }
         if (job->prompt.size() > kShareGain) {  // admission.hpp share_source
             const int from = share_source(int(active_.size()), s, model_.prefix_reuse(s, job->prompt, job->images.spans),
                                           [&](int o) { return model_.prefix_reuse(o, job->prompt, job->images.spans); });
@@ -348,6 +379,8 @@ private:
             phase_[size_t(s)] = SlotPhase::Idle;
             std::lock_guard<std::mutex> lock(mutex_);
             wait_until_ = finished_ + 1;
+            job->queued_at = std::chrono::steady_clock::now();
+            job->in_queue_timing = true;
             queue_.push_front(job);
             job.reset();
             return;

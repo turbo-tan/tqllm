@@ -32,16 +32,16 @@ int main() {
           "cpu_pf_max_asg: zero chunk or top-K returns 0");
 
     // 2. Derived transient scratch slots (#265.4): bounded to <= 10% of spare VRAM and steps down cleanly by 2.
-    check(nemochonk_transient_scratch_slots(10 * kGiB, 2400000u, 8 * kMiB, 512, 10) == 16,
-          "transient_scratch_slots: ample VRAM gives 8+8 ping-pong slots");
+    check(nemochonk_transient_scratch_slots(10 * kGiB, 2400000u, 8 * kMiB, 512, 10) == 40,
+          "transient_scratch_slots: ample VRAM gives 20+20 ping-pong slots (2*K)");
     check(nemochonk_transient_scratch_slots(1 * kGiB, 12 * kMiB, 8 * kMiB, 512, 10) == 6,
           "transient_scratch_slots: 1 GiB spare (102.4 MiB cap) with 12 MiB slots steps down to 3+3");
     check(nemochonk_transient_scratch_slots(1 * kGiB, 12000000u, 8 * kMiB, 512, 10) == 8,
           "transient_scratch_slots: 1 GiB spare with 12 MB decimal slots fits 4+4");
     check(nemochonk_transient_scratch_slots(200 * kMiB, 12 * kMiB, 8 * kMiB, 512, 10) == 0,
           "transient_scratch_slots: very tight VRAM disables scratch cleanly instead of starving banks");
-    check(nemochonk_transient_scratch_slots(10 * kGiB, 2400000u, 8 * kMiB, 6, 2) == 4,
-          "transient_scratch_slots: small K=2 caps at 2+2");
+    check(nemochonk_transient_scratch_slots(10 * kGiB, 2400000u, 8 * kMiB, 6, 2) == 6,
+          "transient_scratch_slots: small E=6, K=2 caps at E/2 = 3+3");
     check(nemochonk_transient_scratch_slots(10 * kGiB, 2400000u, 8 * kMiB, 3, 2) == 2,
           "transient_scratch_slots: odd n_expert=3 rounds down to even 2 slots");
     check(nemochonk_transient_scratch_slots(10 * kGiB, 0u, 8 * kMiB, 512, 10) == 0,
@@ -126,6 +126,249 @@ int main() {
             std::numeric_limits<int>::max(), &fast_nc);
         check(pick_max_asg.size() >= pick_heavy.size(),
               "prefill cpu select: INT_MAX max_total_asgs handles addition without signed overflow");
+        const auto pick_ddr_contended = host_tier_select_prefill_cpu_experts(
+            buckets, res, tier, 2400000u, 16, 26.3, 4.0, /*max_tok_per_expert=*/0,
+            /*max_total_asgs=*/8704, &fast_nc, /*exclude_mask=*/nullptr, /*ddr_gbps=*/28.0);
+        const auto pick_ddr_ample = host_tier_select_prefill_cpu_experts(
+            buckets, res, tier, 2400000u, 16, 26.3, 4.0, /*max_tok_per_expert=*/0,
+            /*max_total_asgs=*/8704, &fast_nc, /*exclude_mask=*/nullptr, /*ddr_gbps=*/200.0);
+        check(pick_ddr_contended.size() < pick_ddr_ample.size(),
+              "prefill cpu select: shared DDR bandwidth contention bounds CPU expert peeling");
+    }
+
+    // 6. Full-scale 95B-A7B 8 GiB (8,192 MiB) VRAM host-tier budget planner:
+    //    proves token_embd stays on host, context right-sizes <= 32,768, banks hold >= top-10 slots,
+    //    total planned VRAM stays strictly <= 8,192 MiB on TQ_Ultra & TQ_Compact, and stock BF16 is rejected.
+    {
+        NemoChonkConfig cfg;
+        cfg.dialect = NemoChonkDialect::LlamaCpp;
+        cfg.n_layer = 40;
+        cfg.has_mtp = true;
+        cfg.n_layer_nextn = 1;
+        cfg.mtp_depth = 3;
+        cfg.hidden = 3072;
+        cfg.vocab = 262144;
+        cfg.n_head = 16;
+        cfg.n_kv_head = 1;
+        cfg.head_dim = 256;
+        cfg.idx_n_head = 4;
+        cfg.idx_head_dim = 128;
+        cfg.idx_top_k = 2048;
+        cfg.gdp_n_head = 24;
+        cfg.gdp_dk = 128;
+        cfg.gdp_dv = 64;
+        cfg.gdp_inner = 1536;
+        cfg.gdp_conv_k = 4;
+        cfg.gdp_r = 3;
+        cfg.hc_mult = 3;
+        cfg.n_expert = 512;
+        cfg.n_expert_used = 10;
+        cfg.n_expert_shared = 1;
+        cfg.moe_latent_dim = 768;
+        cfg.ff_dense_default = 12288;
+        cfg.ff_exp_default = 4096;
+        cfg.layers.resize(40);
+        for (int i = 0; i < 40; ++i) {
+            auto & lc = cfg.layers[size_t(i)];
+            lc.is_gdp = ((i % 5) != 4);  // 32 GDP + 8 DSA
+            lc.n_kv_heads = lc.is_gdp ? 0 : 1;
+            if (i < 4) {
+                lc.has_dense_ffn = true;
+                lc.ff_dense = 12288;
+            } else if (i >= 12) {  // 28 MoE layers (blocks 12..39), 8 no-FFN / 4 dense FFN
+                lc.has_moe = true;
+                lc.ff_exp = 4096;
+            }
+        }
+
+        auto make_95b_desc = [&](uint32_t dense_t, uint32_t embd_t, uint32_t head_t,
+                                 uint32_t exp_up_t, uint32_t exp_dn_t, uint32_t mtp_exp_t) {
+            GgufFile g;
+            auto put = [&](const std::string & name, uint32_t type, std::vector<uint64_t> ne) {
+                GgufTensor t;
+                t.type = type;
+                t.ne = std::move(ne);
+                t.bytes = gguf_tensor_bytes(type, t.ne, name);
+                g.tensors[name] = std::move(t);
+            };
+            const uint64_t H = 3072, V = 262144, S = 3, E = 512, L = 768, Fe = 4096, Fd = 12288;
+            put("token_embd.weight", embd_t, {H, V});
+            put("output.weight", head_t, {H, V});
+            put("output_norm.weight", GGML_F32, {H});
+            put("hc_head_read.weight", GGML_F32, {S});
+            for (int i = 0; i < 40; ++i) {
+                const auto & lc = cfg.layers[size_t(i)];
+                const std::string p = "blk." + std::to_string(i) + ".";
+                put(p + "attn_norm.weight", GGML_F32, {H});
+                put(p + "hc_attn_read.weight", GGML_F32, {S});
+                put(p + "hc_attn_write.weight", GGML_F32, {S});
+                put(p + "hc_attn_mix.weight", GGML_F32, {S, S});
+                if (lc.is_gdp) {
+                    put(p + "attn_q.weight", dense_t, {H, 3072});
+                    put(p + "attn_k.weight", dense_t, {H, 9216});
+                    put(p + "attn_v.weight", dense_t, {H, 4608});
+                    put(p + "attn_output.weight", dense_t, {1536, H});
+                    put(p + "attn_gate.weight", dense_t, {H, 1536});
+                    put(p + "ssm_alpha.weight", dense_t, {H, 24});
+                    put(p + "ssm_beta.weight", dense_t, {H, 72});
+                    put(p + "ssm_a.weight", GGML_F32, {24});
+                    put(p + "ssm_dt.bias", GGML_F32, {24});
+                    put(p + "ssm_norm.weight", GGML_F32, {1536});
+                    put(p + "ssm_conv1d.weight", GGML_F32, {4, uint64_t(cfg.gdp_conv_channels())});
+                } else {
+                    put(p + "attn_q.weight", dense_t, {H, 4096});
+                    put(p + "attn_k.weight", dense_t, {H, 256});
+                    put(p + "attn_v.weight", dense_t, {H, 256});
+                    put(p + "attn_output.weight", dense_t, {4096, H});
+                    put(p + "indexer.q_norm.weight", GGML_F32, {H});
+                    put(p + "indexer.q_norm.bias", GGML_F32, {H});
+                    put(p + "indexer.k_norm.weight", GGML_F32, {128});
+                    put(p + "indexer.k_norm.bias", GGML_F32, {128});
+                    put(p + "indexer.attn_q_b.weight", dense_t, {H, 512});
+                    put(p + "indexer.attn_k.weight", dense_t, {H, 128});
+                    put(p + "indexer.proj.weight", dense_t, {H, 4});
+                }
+                if (lc.has_dense_ffn || lc.has_moe) {
+                    put(p + "ffn_norm.weight", GGML_F32, {H});
+                    put(p + "hc_ffn_read.weight", GGML_F32, {S});
+                    put(p + "hc_ffn_write.weight", GGML_F32, {S});
+                    put(p + "hc_ffn_mix.weight", GGML_F32, {S, S});
+                }
+                if (lc.has_dense_ffn) {
+                    put(p + "ffn_up.weight", dense_t, {H, Fd});
+                    put(p + "ffn_down.weight", dense_t, {Fd, H});
+                } else if (lc.has_moe) {
+                    put(p + "hc_moe_read.weight", GGML_F32, {S});
+                    put(p + "ffn_pre_exp_norm.weight", GGML_F32, {H});
+                    put(p + "ffn_gate_inp.weight", dense_t, {H, E});
+                    put(p + "exp_probs_b.bias", GGML_F32, {E});
+                    put(p + "ffn_latent_down.weight", dense_t, {H, L});
+                    put(p + "ffn_latent_up.weight", dense_t, {L, H});
+                    put(p + "ffn_routed_norm.weight", GGML_F32, {L});
+                    put(p + "ffn_up_shexp.weight", dense_t, {H, Fe});
+                    put(p + "ffn_down_shexp.weight", dense_t, {Fe, H});
+                    put(p + "ffn_up_exps.weight", exp_up_t, {L, Fe, E});
+                    put(p + "ffn_down_exps.weight", exp_dn_t, {Fe, L, E});
+                }
+            }
+            put("mtp.enorm.weight", GGML_F32, {H});
+            put("mtp.hnorm.weight", GGML_F32, {H});
+            put("mtp.eh_proj.weight", dense_t, {2 * H, H});
+            put("mtp.final_norm.weight", GGML_F32, {H});
+            put("mtp.0.attn_norm.weight", GGML_F32, {H});
+            put("mtp.0.attn_q.weight", dense_t, {H, 4096});
+            put("mtp.0.attn_k.weight", dense_t, {H, 256});
+            put("mtp.0.attn_v.weight", dense_t, {H, 256});
+            put("mtp.0.attn_output.weight", dense_t, {4096, H});
+            put("mtp.0.indexer.q_norm.weight", GGML_F32, {H});
+            put("mtp.0.indexer.q_norm.bias", GGML_F32, {H});
+            put("mtp.0.indexer.k_norm.weight", GGML_F32, {128});
+            put("mtp.0.indexer.k_norm.bias", GGML_F32, {128});
+            put("mtp.0.indexer.attn_q_b.weight", dense_t, {H, 512});
+            put("mtp.0.indexer.attn_k.weight", dense_t, {H, 128});
+            put("mtp.0.indexer.proj.weight", dense_t, {H, 4});
+            put("mtp.0.ffn_norm.weight", GGML_F32, {H});
+            put("mtp.0.ffn_pre_exp_norm.weight", GGML_F32, {H});
+            put("mtp.0.ffn_gate_inp.weight", dense_t, {H, E});
+            put("mtp.0.exp_probs_b.bias", GGML_F32, {E});
+            put("mtp.0.ffn_latent_down.weight", dense_t, {H, L});
+            put("mtp.0.ffn_latent_up.weight", dense_t, {L, H});
+            put("mtp.0.ffn_routed_norm.weight", GGML_F32, {L});
+            put("mtp.0.ffn_up_shexp.weight", dense_t, {H, Fe});
+            put("mtp.0.ffn_down_shexp.weight", dense_t, {Fe, H});
+            put("mtp.0.ffn_up_exps.weight", mtp_exp_t, {L, Fe, E});
+            put("mtp.0.ffn_down_exps.weight", mtp_exp_t, {Fe, L, E});
+            return g;
+        };
+
+        constexpr uint64_t kCap8GiB = 8192ull * uint64_t(kMiB);
+
+        // (a) Stock BF16 dense/head + MXFP4 routed experts exceeds 8,192 MiB before expert banks -> fails cleanly.
+        const auto g_bf16 = make_95b_desc(GGML_BF16, GGML_BF16, GGML_BF16, GGML_MXFP4, GGML_MXFP4, GGML_MXFP4);
+        const auto p_bf16 = nemochonk_plan_budget(g_bf16, cfg, 65536u, kCap8GiB);
+        check(!p_bf16.fits, "8 GiB plan: stock BF16 dense+head (> 8.5 GiB) cleanly fails 8,192 MiB cap");
+
+        // (b) TQ_Ultra (Q8_0 dense/head, Q6_K host token_embd, MXFP4 routed experts, Q2_K MTP experts).
+        const auto g_ultra = make_95b_desc(GGML_Q8_0, GGML_Q6_K, GGML_Q8_0, GGML_MXFP4, GGML_MXFP4, GGML_Q2_K);
+        const auto p_ultra = nemochonk_plan_budget(g_ultra, cfg, 65536u, kCap8GiB);
+        check(p_ultra.fits, "8 GiB plan: TQ_Ultra fits within 8,192 MiB with native MTP enabled");
+        check(p_ultra.embed_on_host && p_ultra.tok_embd_bytes > 600 * kMiB,
+              "8 GiB plan: TQ_Ultra places Q6_K token_embd on host RAM (0 GPU VRAM)");
+        check(p_ultra.chosen_context <= 32768u && p_ultra.chosen_context >= 16384u,
+              "8 GiB plan: TQ_Ultra right-sizes 65,536 default context into [16384, 32768]");
+        check(p_ultra.min_slots_per_layer >= cfg.n_expert_used,
+              "8 GiB plan: TQ_Ultra sizes every MoE bank >= 10 active top-K slots");
+        check(p_ultra.total_planned_vram + p_ultra.keep_free_bytes <= kCap8GiB &&
+              p_ultra.total_planned_vram <= 7880ull * uint64_t(kMiB),
+              "8 GiB plan: TQ_Ultra planned VRAM stays strictly <= 7,880 MiB (<= 8,192 MiB ceiling)");
+
+        // (c) TQ_Compact (Q8_0 dense/head, Q6_K host token_embd, IQ3_XXS up + Q2_K down routed experts).
+        const auto g_compact = make_95b_desc(GGML_Q8_0, GGML_Q6_K, GGML_Q8_0, GGML_IQ3_XXS, GGML_Q2_K, GGML_Q2_K);
+        const auto p_compact = nemochonk_plan_budget(g_compact, cfg, 65536u, kCap8GiB);
+        check(p_compact.fits, "8 GiB plan: TQ_Compact fits within 8,192 MiB with native MTP enabled");
+        check(p_compact.embed_on_host, "8 GiB plan: TQ_Compact places token_embd on host RAM");
+        check(p_compact.min_slots_per_layer > p_ultra.min_slots_per_layer && p_compact.min_slots_per_layer >= 20,
+              "8 GiB plan: TQ_Compact fits strictly more hot expert slots per layer (>= 20) than TQ_Ultra");
+        check(p_compact.total_planned_vram + p_compact.keep_free_bytes <= kCap8GiB &&
+              p_compact.total_planned_vram <= 7880ull * uint64_t(kMiB),
+              "8 GiB plan: TQ_Compact planned VRAM stays strictly <= 7,880 MiB (<= 8,192 MiB ceiling)");
+
+        // (d) Production TQ_Compact v2 (Q6_K dense, Q8_0 head, Q3_K up + Q2_K down, IQ2_XXS MTP) at 8 GiB and 10 GiB.
+        constexpr uint64_t kCap10GiB = 10240ull * uint64_t(kMiB);
+        const auto g_cv2 = make_95b_desc(GGML_Q6_K, GGML_Q6_K, GGML_Q8_0, GGML_Q3_K, GGML_Q2_K, GGML_IQ2_XXS);
+        const auto p_cv2_8 = nemochonk_plan_budget(g_cv2, cfg, 32768u, kCap8GiB, -1, /*with_mtp=*/false);
+        const auto p_cv2_10 = nemochonk_plan_budget(g_cv2, cfg, 32768u, kCap10GiB, -1, /*with_mtp=*/false);
+        check(p_cv2_8.fits && p_cv2_8.chosen_context == 32768u && p_cv2_8.min_slots_per_layer >= 30,
+              "8 GiB plan: TQ_Compact v2 (--no-mtp) fits full 32,768 ctx + 4,352 prefill window with >= 30 slots/layer");
+        check(p_cv2_10.fits && p_cv2_10.chosen_context == 32768u && p_cv2_10.min_slots_per_layer >= 60,
+              "10 GiB plan: TQ_Compact v2 (--no-mtp) fits full 32,768 ctx + 4,352 prefill window with >= 60 slots/layer");
+    }
+
+    // 7. Auto speculative draft depth policy: disables unguided SuffixCopy under partial VRAM MoE residency.
+    check(nemochonk_default_spec_drafts(/*mtp_enabled=*/false, /*any_partial_moe=*/true, /*requested_drafts=*/0, 8) == 0,
+          "spec_drafts: partial VRAM + --no-mtp + auto drafts disables SuffixCopy B=5 thrashing");
+    check(nemochonk_default_spec_drafts(/*mtp_enabled=*/false, /*any_partial_moe=*/true, /*requested_drafts=*/3, 8) == 3,
+          "spec_drafts: explicit --lookup 3 still honored under partial VRAM");
+    check(nemochonk_default_spec_drafts(/*mtp_enabled=*/true, /*any_partial_moe=*/true, /*requested_drafts=*/0, 8) == 4,
+          "spec_drafts: native --mtp auto drafts stays enabled (adaptive up to 4)");
+    check(nemochonk_default_spec_drafts(/*mtp_enabled=*/false, /*any_partial_moe=*/false, /*requested_drafts=*/0, 8) == 4,
+          "spec_drafts: 100%-resident full-VRAM --no-mtp keeps zero-miss SuffixCopy enabled");
+    check(nemochonk_default_spec_drafts(/*mtp_enabled=*/true, /*any_partial_moe=*/false, /*requested_drafts=*/-1, 8) == 0,
+          "spec_drafts: negative requested_drafts disables drafting");
+
+    // 8. Exclusive cold HostExpertTier sizing: holds 100% of disjoint cold experts + packing/swap slack
+    //    without duplicating hot GPU VRAM experts (beating Strata's runtime VRAM + VmRSS footprint).
+    {
+        const size_t chunk_b = 512 * kMiB;
+        const size_t compact_exp = size_t(31188) * kMiB;  // 30.457 GiB routed experts
+        const size_t ultra_exp = size_t(43200) * kMiB;    // 42.188 GiB routed experts
+        const size_t t_c8 = nemochonk_cold_host_tier_target_bytes(
+            compact_exp, size_t(2304) * kMiB, size_t(7680) * kMiB, chunk_b);
+        const size_t t_c10 = nemochonk_cold_host_tier_target_bytes(
+            compact_exp, size_t(4224) * kMiB, size_t(9664) * kMiB, chunk_b);
+        const size_t t_u8 = nemochonk_cold_host_tier_target_bytes(
+            ultra_exp, size_t(2304) * kMiB, size_t(7680) * kMiB, chunk_b);
+        check(t_c8 >= (compact_exp - size_t(2304) * kMiB) && t_c8 < compact_exp,
+              "cold_host_tier: TQ_Compact 8 GiB covers 100% of disjoint cold experts without duplicating VRAM banks");
+        check(t_c10 >= (compact_exp - size_t(4224) * kMiB) && t_c10 < t_c8,
+              "cold_host_tier: TQ_Compact 10 GiB reduces cold tier as VRAM banks grow");
+        check(t_u8 >= (ultra_exp - size_t(2304) * kMiB) && t_u8 < ultra_exp,
+              "cold_host_tier: TQ_Ultra 8 GiB covers 100% of disjoint cold experts without duplicating VRAM banks");
+    }
+
+    // 9. Static routing-frequency expert ranking for startup hot-VRAM pre-warming and cold-HostTier pre-population.
+    {
+        const auto ident = nemochonk_static_expert_order(nullptr, nullptr, 8);
+        check(ident.size() == 8 && ident[0] == 0 && ident[7] == 7,
+              "static_expert_order: null inputs preserve identity order");
+        const float bias[4] = {-0.20f, 0.45f, 0.05f, 0.45f};
+        const float l2[4] = {1.0f, 0.6f, 0.8f, 1.4f};
+        const auto ord0 = nemochonk_static_expert_order(bias, l2, 4, 2, /*router_bias_on_logits=*/false);
+        const auto ord1 = nemochonk_static_expert_order(bias, l2, 4, 2, /*router_bias_on_logits=*/true);
+        check(ord0.size() == 4 && ord0[0] == 3 && ord0[1] == 1 && ord0[2] == 2 && ord0[3] == 0,
+              "static_expert_order: ranks highest bias + row L2 first (post-sigmoid bias)");
+        check(ord1.size() == 4 && ord1[0] == 3 && ord1[3] == 0,
+              "static_expert_order: ranks highest bias + row L2 first (logit bias)");
     }
 
     // 6. Closed-loop cross-rank HostExpertTier RAM rebalancing (P1): zero net RAM growth, damped shift.
@@ -502,12 +745,12 @@ int main() {
     check(!nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 2),
           "mtp_continue: cum=0.45 (<0.55) stops even in light tier 2");
 
-    // High-cap HostTier trigger (88% cap for models whose experts exceed 60% of host RAM, e.g. IQ2_XXS on 128 GiB)
+    // High-cap HostTier trigger (84% cap for models whose experts exceed 60% of host RAM, e.g. IQ2_XXS on 128 GiB)
     // and heavy-RAM full-fit Tier-1 MTP gating.
     check(nemochonk_host_tier_high_cap(106 * kGiB, 116 * kGiB, 125 * kGiB),
-          "high_cap: IQ2_XXS 116 GiB (106 GiB experts) on 125 GiB RAM lifts cap to 88%");
+          "high_cap: IQ2_XXS 116 GiB (106 GiB experts) on 125 GiB RAM lifts cap to 84%");
     check(nemochonk_host_tier_high_cap(148 * kGiB, 159 * kGiB, 125 * kGiB),
-          "high_cap: EXL3 159 GiB on 125 GiB RAM lifts cap to 88%");
+          "high_cap: EXL3 159 GiB on 125 GiB RAM lifts cap to 84%");
     check(!nemochonk_host_tier_high_cap(55 * kGiB, 62 * kGiB, 125 * kGiB),
           "high_cap: Nano 95B (~62 GiB) on 125 GiB RAM stays at default 60% cap");
     check(!nemochonk_host_tier_high_cap(0, 100 * kGiB, 125 * kGiB) &&
@@ -516,6 +759,30 @@ int main() {
     check(nemochonk_host_tier_high_cap(std::numeric_limits<uint64_t>::max(),
                                        std::numeric_limits<uint64_t>::max(), 125 * kGiB),
           "high_cap: overflow-safe at UINT64_MAX");
+
+    // Pinned host tier for a model larger than RAM (Flash 422B MXFP4_MOE, ~212 GiB routed experts, on .11's
+    // 131,756,448 kB host with ~120 GiB available at load): the plan must keep the shared oversized-model reserve
+    // (9 % of host RAM) free after pinning. The earlier 88 % cap / 7.85 GiB reserve pinned 110.3 GiB and left
+    // < 10 GiB MemAvailable (host memguard SIGKILL, 12-21).
+    {
+        const size_t host_total = size_t(131756448) * 1024u;
+        const size_t host_avail = 120 * kGiB;
+        const size_t chunk = 512u << 20;
+        const auto p = nemochonk_plan_host_tier(host_avail, host_total, 212 * kGiB, 212 * kGiB, 1, 1, 8 * chunk, chunk,
+                                                size_t(2) << 20, /*high_cap=*/true);
+        const size_t pct9 = (host_total / 100u) * 9u;
+        check(p.elastic_chunks > 0, "host_tier_plan: Flash 422B on 125 GiB gets a pinned tier");
+        check(p.reserve_bytes >= pct9, "host_tier_plan: oversized reserve is >= 9% of host RAM");
+        check(host_avail >= p.want_bytes + p.reserve_bytes,
+              "host_tier_plan: pinned tier leaves the reserve free in MemAvailable");
+        check(p.want_bytes <= (host_total / 100u) * 84u, "host_tier_plan: oversized auto cap is 84% of host RAM");
+        HostTierEnv cap;
+        cap.mode = HostTierEnv::CapGiB;
+        cap.cap_bytes = 100 * kGiB;
+        const auto pc = nemochonk_plan_host_tier(host_avail, host_total, 212 * kGiB, 212 * kGiB, 1, 1, 8 * chunk, chunk,
+                                                 size_t(2) << 20, true, cap);
+        check(pc.want_bytes <= 100 * kGiB && pc.want_bytes > 90 * kGiB, "host_tier_plan: TQLLM_HOST_TIER=100 caps at 100 GiB");
+    }
 
     check(nemochonk_heavy_ram_offload(16 * kGiB, 53 * kGiB),
           "heavy_ram_offload: 30% VRAM residency is heavy RAM offload");
@@ -554,6 +821,121 @@ int main() {
     check(nemochonk_mul_div_u64(100u, 3u, 5u) == 60u &&
           nemochonk_mul_div_u64(std::numeric_limits<uint64_t>::max(), 3u, 5u) > (uint64_t(1) << 62),
           "mul_div_u64: exact and overflow-safe");
+
+    // 10. Bounded 2-slot pinned double-buffer staging cursor: coalesces small uploads,
+    //     fences slot rollover, waits before slot reuse, and slices multi-slot payloads.
+    {
+        NemoChonkStagingCursor cur(1024 * 1024, 256);  // 2 x 1 MiB slots, 256-byte aligned
+        check(!cur.any_in_flight(), "staging_cursor: initially idle");
+
+        const auto s1 = cur.next_slice(300);  // slot 0, [0..300)
+        check(s1.write_slot == 0 && s1.slot_offset == 0 && s1.take_bytes == 300 &&
+              s1.flush_slot == -1 && s1.wait_slot == -1,
+              "staging_cursor: first small upload takes slot 0 offset 0 without flush/wait");
+        check(cur.any_in_flight(), "staging_cursor: reports in-flight after staging");
+
+        const auto s2 = cur.next_slice(1000);  // coalesced into slot 0 at aligned offset 512
+        check(s2.write_slot == 0 && s2.slot_offset == 512 && s2.take_bytes == 1000 &&
+              s2.flush_slot == -1 && s2.wait_slot == -1,
+              "staging_cursor: second small upload coalesces into slot 0 at 256B alignment");
+
+        // Remaining space in slot 0 is 1048576 - 1536 = 1047040 >= 64 KiB, so a 2.5 MiB payload slices:
+        //   slice A: 1047040 B in slot 0
+        //   slice B: flushes slot 0, switches to slot 1 (no wait yet), takes 1048576 B
+        //   slice C: flushes slot 1, switches to slot 0, WAITS on slot 0's fence event, takes remainder
+        size_t rem = 2600000;
+        const auto a = cur.next_slice(rem);
+        rem -= a.take_bytes;
+        check(a.write_slot == 0 && a.slot_offset == 1536 && a.flush_slot == -1 && a.wait_slot == -1 && a.take_bytes == 1047040,
+              "staging_cursor: fills remaining tail of slot 0 when >= 64 KiB");
+
+        const auto b = cur.next_slice(rem);
+        rem -= b.take_bytes;
+        check(b.flush_slot == 0 && b.wait_slot == -1 && b.write_slot == 1 && b.slot_offset == 0 && b.take_bytes == 1048576,
+              "staging_cursor: flushes slot 0 and switches to clean slot 1");
+
+        const auto c = cur.next_slice(rem);
+        rem -= c.take_bytes;
+        check(c.flush_slot == 1 && c.wait_slot == 0 && c.write_slot == 0 && c.slot_offset == 0 && rem == 0,
+              "staging_cursor: flushes slot 1 and waits on slot 0 event before reusing slot 0");
+
+        cur.reset();
+        check(!cur.any_in_flight(), "staging_cursor: reset clears in-flight state");
+    }
+
+    // 11. Device arena slab sub-allocator cursor: batches small (<= 4 MiB) tensors into 256B-aligned slabs,
+    //     falls back to direct cudaMalloc on > 4 MiB tensors or tight VRAM headroom.
+    {
+        NemoChonkSlabCursor slab(32 * kMiB, 256);
+        const auto p1 = slab.plan_alloc(500);
+        check(!p1.direct && p1.new_slab_bytes == 32 * kMiB && p1.offset == 0,
+              "slab_cursor: opens initial 32 MiB slab for small tensor");
+        const auto p2 = slab.plan_alloc(1024);
+        check(!p2.direct && p2.new_slab_bytes == 0 && p2.offset == 512,
+              "slab_cursor: sub-allocates at 256B alignment without new cudaMalloc");
+        const auto p_4m = slab.plan_alloc(4 * kMiB);
+        check(!p_4m.direct && p_4m.new_slab_bytes == 0 && p_4m.offset == 1536,
+              "slab_cursor: 4 MiB tensor fits <= 4 MiB sub-allocation ceiling");
+        const auto p_6m = slab.plan_alloc(6 * kMiB);  // > 4 MiB cap
+        check(p_6m.direct && p_6m.new_slab_bytes == 0 && p_6m.charged_bytes == 6 * kMiB,
+              "slab_cursor: > 4 MiB tensor uses direct allocation without stranding slab space");
+        const auto p_big = slab.plan_alloc(20 * kMiB);
+        check(p_big.direct && p_big.new_slab_bytes == 0 && p_big.charged_bytes == 20 * kMiB,
+              "slab_cursor: 20 MiB tensor uses direct allocation without disturbing open slab");
+        const auto p3 = slab.plan_alloc(256);
+        check(!p3.direct && p3.new_slab_bytes == 0 && p3.offset == 1536 + 4 * kMiB,
+              "slab_cursor: open slab remains usable after direct allocations");
+        slab.close_slab();
+        const auto p_tight = slab.plan_alloc(2 * kMiB, /*max_headroom=*/12 * kMiB);
+        check(p_tight.direct && p_tight.charged_bytes == 2 * kMiB,
+              "slab_cursor: tight VRAM cap (< slab_cap) falls back to exact direct allocation");
+    }
+
+    // 12. Fair per-layer cold quotas & prefix-invariant multi-turn prefill boundaries.
+    {
+        const std::vector<int> cold_tot = {100, 100, 100, 100};
+        const std::vector<int> cls_of = {0, 0, 0, 0};
+        const auto q_full = nemochonk_fair_cold_quotas(cold_tot, cls_of, {500}, 32);
+        check(q_full == cold_tot, "fair_cold_quotas: full RAM grants 100% of cold experts to every layer");
+
+        const auto q_part = nemochonk_fair_cold_quotas(cold_tot, cls_of, {140}, 32);
+        check(q_part.size() == 4 && q_part[0] == 44 && q_part[1] == 32 && q_part[2] == 32 && q_part[3] == 32,
+              "fair_cold_quotas: partial RAM distributes 32-expert steps evenly across all layers");
+
+        // Turn boundaries: Turn 1 boundaries are an exact prefix of Turn 2 boundaries.
+        const uint32_t kInst = 3, kInstEnd = 4;
+        std::vector<uint32_t> t1(320, 10);
+        t1[280] = kInst;     // system prompt boundary >= 256
+        t1[319] = kInstEnd;  // end of Turn 1 user prompt -> boundary 320
+        std::vector<uint32_t> t2 = t1;
+        t2.insert(t2.end(), 25, 11);  // assistant reply
+        t2.push_back(kInst);
+        t2.insert(t2.end(), 18, 12);  // Turn 2 user question
+        t2.push_back(kInstEnd);
+        const auto b1 = nemochonk_turn_boundaries(t1, kInst, kInstEnd);
+        const auto b2 = nemochonk_turn_boundaries(t2, kInst, kInstEnd);
+        check(b1.size() == 2 && b1[0] == 280 && b1[1] == 320,
+              "turn_boundaries: Turn 1 captures system [INST] and Turn 1 [/INST]+1");
+        check(b2.size() == 3 && b2[0] == 280 && b2[1] == 320 && b2[2] == t2.size(),
+              "turn_boundaries: Turn 2 preserves Turn 1 boundaries identically as a prefix");
+
+        // Boundaries inside an image placeholder span are never split.
+        const std::vector<ImageSpanKey> img_spans = {{270u, 30u, 0x1234ull}};  // covers [270, 300), enclosing 280
+        const auto b_img = nemochonk_turn_boundaries(t1, kInst, kInstEnd, img_spans);
+        check(b_img.size() == 1 && b_img[0] == 320,
+              "turn_boundaries: excludes split points strictly inside an image token span");
+    }
+
+    // 13. Full-disjoint L1+L2 HostTier mode when 85% <= HostTier < 100% (e.g. 8/10 GiB TQ_Compact).
+    {
+        constexpr size_t kGiB = size_t(1) << 30;
+        check(nemochonk_host_tier_full_disjoint(30u * kGiB, 32u * kGiB, false),
+              "full_disjoint: enabled when attached < total and !true_partial_ram");
+        check(!nemochonk_host_tier_full_disjoint(32u * kGiB, 32u * kGiB, false),
+              "full_disjoint: disabled when 100% of experts fit in HostTier");
+        check(!nemochonk_host_tier_full_disjoint(10u * kGiB, 200u * kGiB, true),
+              "full_disjoint: disabled when true_partial_ram (NVMe spill)");
+    }
 
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);

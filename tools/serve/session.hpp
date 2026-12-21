@@ -6,6 +6,7 @@
 #include <third_party/nlohmann/json.hpp>
 #include <src/core/debug.hpp>
 #include "json_out.hpp"
+#include "logprobs_readouts.hpp"
 #include "mistral_tools.hpp"
 #include "muse_channels.hpp"
 #include "thinking_budget.hpp"
@@ -235,12 +236,14 @@ struct ChatRequest {
     std::map<std::string, std::set<std::string>> string_params;  // per tool: parameters the schema types as strings
     bool thinking = false;  // prompt opens a <think> block: split the output into reasoning_content / content
     bool mistral_may_think = false;  // Mistral [/INST] prompt where model may emit [THINK]...[/THINK]
+    std::string reasoning_effort;  // resolved reasoning effort ("low", "medium", "high", "xhigh", ...)
     bool answer_open = false;  // the prompt opened the answer message (think_off_ends_at_close): think_close ends the reply
     // reasoning budget, llama.cpp semantics: -1 unlimited, 0 end thinking immediately, N > 0 at most N thinking tokens, then the
     // message + end-of-thinking tag are forced and the answer continues. budget_set / message_set: the request named them
     // (otherwise the server defaults apply).
     int32_t thinking_budget = -1;
     bool budget_set = false;
+    bool auto_budget = false;
     std::string budget_message;
     bool message_set = false;
     float temperature = sampling_defaults().temperature;  // 0 = greedy (TQLLM samples from the exact top-16 logits)
@@ -545,6 +548,7 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                 if (effort == "none") effort = "off";
                 if (effort == "high" || effort == "max") effort = "xhigh";
             }
+            req.reasoning_effort = effort;
             std::string effort_text;
             if (req.thinking && !verbatim) {
                 if (effort == "xhigh")
@@ -857,95 +861,13 @@ struct DecodeResult {
     uint32_t completion_tokens = 0;
     std::vector<uint32_t> token_ids, raw_token_ids;  // visible ids (when return_token_ids) / raw ids (continuation phases)
     // engine timings (llama.cpp `timings` fields): prefill / decode wall time, speculative drafts proposed / accepted
-    double prefill_ms = 0, decode_ms = 0;
+    double prefill_ms = 0, decode_ms = 0, queue_ms = -1.0, load_ms = -1.0;
     uint64_t draft_n = 0, draft_accepted = 0;
     std::string finish_reason = "length";
     std::string error;
 };
 
 inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params = nullptr);
-
-// "logprobs":{...}, of the first generated token: chat {"content": [{token, logprob, bytes, top_logprobs}]}, completions
-// {"tokens", "token_logprobs", "top_logprobs", "text_offset"}; both with "tqllm_token_logprobs": [{id, token, logprob}] for
-// logprob_token_ids. Entries also carry the token "id" (tqLLM extension).
-inline void logprobs_json(std::string & out, const FirstLogprobs & f, bool chat) {
-    auto num = [](double v) { if (!std::isfinite(v)) return std::string("null"); char b[40]; std::snprintf(b, sizeof b, "%.9g", v); return std::string(b); };
-    auto entry = [&](const TokenLogprob & t, bool bytes) {
-        std::string e = "{\"id\":" + std::to_string(t.id) + ",\"token\":";
-        jstr(e, t.token);
-        e += ",\"logprob\":" + num(t.logprob);
-        if (bytes) {
-            e += ",\"bytes\":[";
-            for (size_t i = 0; i < t.token.size(); ++i) e += (i ? "," : "") + std::to_string(unsigned(static_cast<unsigned char>(t.token[i])));
-            e += "]";
-        }
-        return e;
-    };
-    out += "\"logprobs\":{";
-    if (chat) {
-        std::string c = entry(f.chosen, true) + ",\"top_logprobs\":[";
-        for (size_t i = 0; i < f.top.size(); ++i) c += (i ? "," : "") + entry(f.top[i], true) + "}";
-        out += "\"content\":[" + c + "]}]";
-    } else {
-        out += "\"tokens\":[";
-        jstr(out, f.chosen.token);
-        out += "],\"token_logprobs\":[" + num(f.chosen.logprob) + "],\"top_logprobs\":[{";
-        for (size_t i = 0; i < f.top.size(); ++i) {
-            if (i) out.push_back(',');
-            jstr(out, f.top[i].token);
-            out += ":" + num(f.top[i].logprob);
-        }
-        out += "}],\"text_offset\":[0]";
-    }
-    out += ",\"tqllm_token_logprobs\":[";
-    for (size_t i = 0; i < f.asked.size(); ++i) out += (i ? "," : "") + entry(f.asked[i], false) + "}";
-    out += "]},";
-}
-
-// the first generated token's logprobs (req.top_logprobs >= 0), on the engine thread right after spec_begin: log-softmax
-// over the full vocabulary of the logits the engine picked it from. An engine that cannot give them fails the request.
-inline void read_first_logprobs(const tqllm::Tokenizer & tokenizer, tqllm::Model & model, const ChatRequest & req, uint32_t chosen,
-                                DecodeResult & r) {
-    if (req.top_logprobs < 0) return;
-    std::vector<float> lg;
-    if (!model.first_logits(lg))
-        throw std::runtime_error("logprobs: this model cannot return its logits (it needs a full-vocabulary LM head and no drafter or MTP)");
-    double mx = -INFINITY;
-    for (float v : lg) mx = std::max(mx, double(v));
-    double z = 0;
-    for (float v : lg) z += std::exp(double(v) - mx);
-    const double lse = mx + std::log(z);
-    auto make = [&](uint32_t id) {
-        TokenLogprob t;
-        t.id = id;
-        t.logprob = id < lg.size() ? double(lg[id]) - lse : -INFINITY;
-        t.token = tokenizer.decode({id});
-        return t;
-    };
-    for (uint32_t id : req.logprob_ids)
-        if (id >= lg.size()) throw std::invalid_argument("logprob_token_ids: " + std::to_string(id) + " is outside the vocabulary");
-    r.first.chosen = make(chosen);
-    std::vector<uint32_t> order(lg.size());
-    for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
-    const size_t k = std::min<size_t>(size_t(req.top_logprobs), order.size());
-    std::partial_sort(order.begin(), order.begin() + long(k), order.end(), [&](uint32_t a, uint32_t b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
-    for (size_t i = 0; i < k; ++i) r.first.top.push_back(make(order[i]));
-    for (uint32_t id : req.logprob_ids) r.first.asked.push_back(make(id));
-    r.first.ok = true;
-}
-
-// readouts: hand them to the engine before spec_begin, read them right after it (engine thread)
-inline void begin_readouts(tqllm::Model & model, const ChatRequest & req) {
-    std::vector<uint32_t> pos;
-    std::vector<std::vector<uint32_t>> ids;
-    for (const auto & r : req.readouts) pos.push_back(r.pos), ids.push_back(r.ids);
-    if (!pos.empty() && !model.set_readouts(pos, ids)) throw std::runtime_error("readouts: this model cannot return them");
-}
-inline void read_readouts(tqllm::Model & model, const ChatRequest & req, DecodeResult & r) {
-    if (req.readouts.empty()) return;
-    if (!model.readout_logprobs(r.readout_lp)) throw std::runtime_error("readouts: the engine returned none");
-    r.readouts = req.readouts;
-}
 
 // The prompt a chat client's next request most likely begins with: this request's messages plus the reply as it comes
 // back (its content and tool calls; its reasoning too when the client returns reasoning), rendered as any request is, up to
@@ -1024,7 +946,8 @@ inline bool chat_budget_eligible(const ChatRequest & parsed) {
 }
 inline void resolve_thinking_budget(ChatRequest & parsed, int32_t server_budget, const std::string & server_message, uint32_t answer_reserve) {
     resolve_thinking_budget_impl(parsed, server_budget, server_message, answer_reserve, chat_budget_eligible(parsed),
-                                 serve_options().think_open, serve_options().think_close, close_open_thinking);
+                                 serve_options().think_open, muse_effective_think_close(serve_options(), parsed),
+                                 close_open_thinking, serve_options().muse_channels);
 }
 
 inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> & prompt, PreparedImages & images,
@@ -1067,19 +990,8 @@ inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const C
 // Generated ids of the speculative path -> text, finish reason, stop strings, reasoning split, tool calls.
 // like vLLM's reasoning parser: the answer is what follows </think>; truncated thinking -> empty answer. </think> is a
 // special token (decode() drops it), so the split is on its id. Both decode paths (speculative finish() and plain) use it.
-// The reply itself opens a thinking message: its first tokens, past role tokens that decode to nothing, are think_open
-// (one token). Inkling-2 writes a short thinking message even with thinking off or reasoning_effort "none"; vLLM's
-// reasoning parser moves it to reasoning_content, so the split follows the reply, not only the request.
 inline bool opens_thinking(const tqllm::Tokenizer & tokenizer, const std::vector<uint32_t> & output) {
-    const auto & open_text = serve_options().think_open;
-    if (open_text.empty()) return false;
-    const auto open = tokenizer.encode(open_text);
-    if (open.size() != 1) return false;
-    for (size_t i = 0; i < output.size() && i < 3; ++i) {
-        if (output[i] == open[0]) return true;
-        if (!tokenizer.decode({output[i]}).empty()) return false;
-    }
-    return false;
+    return opens_thinking_tag(tokenizer, serve_options().think_open, output.data(), output.size());
 }
 // answer_open: the id that ends the reply after the answer message (think_close as one token), -1 otherwise; not when the
 // reply opened a thinking message after all (then think_close ends the thinking, the answer follows)
@@ -1115,24 +1027,15 @@ inline void split_reasoning(const tqllm::Tokenizer & tokenizer, const ChatReques
         result.text.resize(p), result.finish_reason = "stop";
     result.text = trim(result.text);
 }
-// A reply that ended before max_tokens with no EOS token in it: the engine stopped at end-of-sequence (or a stop rule),
-// not at the length limit. A trailing run of `limit` identical ids is the repeat guard's cut, which stays "length".
-inline bool stopped_without_eos(const std::vector<uint32_t> & gen, uint32_t max_tokens, bool ignore_eos, uint32_t limit) {
-    if (ignore_eos || gen.size() >= max_tokens) return false;
-    if (limit && gen.size() >= limit) {
-        uint32_t run = 1;
-        for (size_t i = gen.size() - 1; i > 0 && gen[i - 1] == gen.back(); --i) ++run;
-        if (run >= limit) return false;
-    }
-    return true;
-}
 inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, const std::vector<uint32_t> & gen,
-                   DecodeResult & result) {
+                   DecodeResult & result, uint32_t budget_cut_at = 0) {
     {
+        const size_t lim = (budget_cut_at > 0 && size_t(budget_cut_at) < gen.size()) ? size_t(budget_cut_at) : gen.size();
         std::vector<uint32_t> output;
         result.finish_reason = "length";
         const int64_t end = opens_thinking(tokenizer, gen) ? -1 : answer_end_id(tokenizer, req);
-        for (const uint32_t tok : gen) {
+        for (size_t idx = 0; idx < lim; ++idx) {
+            const uint32_t tok = gen[idx];
             ++result.completion_tokens;
             if (int64_t(tok) == end) {
                 result.finish_reason = "stop";
@@ -1146,18 +1049,22 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
             output.push_back(tok);
         }
         // engines that stop at end-of-sequence do not hand the EOS token back: a reply shorter than max_tokens without
-        // one stopped there too, unless the repeat guard cut it (GB10 27B 11-18: such replies said "length")
-        if (result.finish_reason == "length" && stopped_without_eos(gen, req.max_tokens, req.ignore_eos, repeat_limit()))
+        // one stopped there too, unless the repeat guard or thinking-budget guard cut it (GB10 27B 11-18)
+        if (!budget_cut_at && result.finish_reason == "length" &&
+            stopped_without_eos(gen, req.max_tokens, req.ignore_eos, repeat_limit()))
             result.finish_reason = "stop";
         if (req.return_token_ids) result.token_ids = output;
-        if (req.continuation != 0) result.raw_token_ids = gen;
+        if (req.continuation != 0) result.raw_token_ids.assign(gen.begin(), gen.begin() + std::ptrdiff_t(lim));
         result.text = tokenizer.decode(output);
         const std::string pre_stop_finish = result.finish_reason;
         split_reasoning(tokenizer, req, output, result);
         if (!result.think_opened)
             if (const size_t at = mistral_find_earliest_stop(result.text, req.stop); at != std::string::npos)
                 result.text.resize(at), result.finish_reason = "stop";
-        const bool defer_tool = (req.continuation == 1 && pre_stop_finish == "length");
+        const bool in_stream_budget = serve_options().muse_channels && req.thinking_budget > 0 &&
+                                      static_cast<uint32_t>(req.thinking_budget) < req.max_tokens;
+        const bool defer_tool = (req.continuation == 1 && pre_stop_finish == "length" &&
+                                 (!in_stream_budget || budget_cut_at > 0));
         if (req.tools && (serve_options().mistral_tools || !defer_tool)) {
             if (serve_options().mistral_tools)
                 (void)apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, pre_stop_finish, defer_tool, result);
@@ -1224,14 +1131,18 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         RepeatGuard guard;
         AnswerEnd end{answer_end_id(tokenizer, req)};
         bool cancelled_mid = false;
-        while (model.spec_advance()) {
-            const auto & ids = model.spec_tokens(0);  // used before the next advance only
-            observe_spec_tokens(req.observation, model, 0, ids.size());
-            if (guard.check(ids) || end.reached(tokenizer, ids)) break;
-            if (req.is_cancelled && req.is_cancelled()) { model.spec_stop(); cancelled_mid = true; break; }
+        ThinkingBudgetGuard budget_guard(req, serve_options().muse_channels);
+        if (!check_thinking_budget(budget_guard, tokenizer, req, serve_options(), model.spec_tokens(0))) {
+            while (model.spec_advance()) {
+                const auto & ids = model.spec_tokens(0);  // used before the next advance only
+                observe_spec_tokens(req.observation, model, 0, ids.size());
+                if (guard.check(ids) || end.reached(tokenizer, ids) ||
+                    check_thinking_budget(budget_guard, tokenizer, req, serve_options(), ids)) break;
+                if (req.is_cancelled && req.is_cancelled()) { model.spec_stop(); cancelled_mid = true; break; }
+            }
         }
         uint64_t st[5] = {};
-        finish(tokenizer, req, model.spec_finish(st), result);
+        finish(tokenizer, req, model.spec_finish(st), result, budget_guard.tripped ? budget_guard.cut_at : 0u);
         if (cancelled_mid) { if (req.observation) req.observation->finish("cancelled"); result.finish_reason = "cancelled"; }
         set_timings(result, st);
         return result;
@@ -1267,6 +1178,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     std::vector<uint32_t> output;
     output.reserve(count);
     RepeatGuard guard;
+    ThinkingBudgetGuard budget_guard(req, serve_options().muse_channels);
     const int64_t end = answer_end_id(tokenizer, req);
     for (uint32_t i = 0; i < count; ++i) {
         ++result.completion_tokens;
@@ -1277,7 +1189,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
         }
         if (!tokenizer.is_eog(next)) output.push_back(next);
         if (req.observation) req.observation->tokens(static_cast<uint32_t>(output.size()));
-        if (guard.check(output)) break;
+        if (guard.check(output) || check_thinking_budget(budget_guard, tokenizer, req, serve_options(), result.raw_token_ids)) break;
         result.text = tokenizer.decode(output);
         if (!req.stop.empty()) {
             const bool th = req.thinking || (req.continuation != 2 && opens_thinking(tokenizer, output));
@@ -1296,7 +1208,10 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     if (req.return_token_ids) result.token_ids = output;
     const std::string pre_stop_finish = result.finish_reason;
     split_reasoning(tokenizer, req, output, result);
-    const bool defer_tool = (req.continuation == 1 && pre_stop_finish == "length");
+    const bool in_stream_budget = serve_options().muse_channels && req.thinking_budget > 0 &&
+                                  static_cast<uint32_t>(req.thinking_budget) < req.max_tokens;
+    const bool defer_tool = (req.continuation == 1 && pre_stop_finish == "length" &&
+                             (!in_stream_budget || budget_guard.tripped));
     if (req.tools && (serve_options().mistral_tools || !defer_tool)) {
         if (serve_options().mistral_tools)
             (void)apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, pre_stop_finish, defer_tool, result);
@@ -1553,6 +1468,8 @@ inline std::string completion_json(const std::string & model, const std::vector<
     jstr(out, model);
     out += ",\"choices\":[";
     DecodeResult sum;
+    bool all_q = !results.empty(), all_l = !results.empty();
+    double q_sum = 0.0, l_sum = 0.0;
     for (size_t k = 0; k < results.size(); ++k) {
         if (k) out.push_back(',');
         choice_json(out, results[k], chat, k);
@@ -1563,7 +1480,11 @@ inline std::string completion_json(const std::string & model, const std::vector<
         sum.decode_ms += results[k].decode_ms;
         sum.draft_n += results[k].draft_n;
         sum.draft_accepted += results[k].draft_accepted;
+        if (std::isfinite(results[k].queue_ms) && results[k].queue_ms >= 0.0) q_sum += results[k].queue_ms; else all_q = false;
+        if (std::isfinite(results[k].load_ms) && results[k].load_ms >= 0.0) l_sum += results[k].load_ms; else all_l = false;
     }
+    if (all_q) sum.queue_ms = q_sum;
+    if (all_l) sum.load_ms = l_sum;
     out += "]";
     usage_timings(out, results.size() == 1 ? results[0] : sum);
     out += "}";
@@ -1586,6 +1507,10 @@ inline void usage_timings(std::string & out, const DecodeResult & result) {
     out += ",\"prompt_per_second\":" + num(result.prefill_ms > 0 ? result.prompt_tokens * 1000.0 / result.prefill_ms : 0);
     out += ",\"predicted_n\":" + std::to_string(n) + ",\"predicted_ms\":" + num(result.decode_ms);
     out += ",\"predicted_per_second\":" + num(result.decode_ms > 0 && n > 1 ? (n - 1) * 1000.0 / result.decode_ms : 0);
+    if (std::isfinite(result.queue_ms) && result.queue_ms >= 0.0)
+        out += ",\"queue_ms\":" + (result.queue_ms == 0.0 ? std::string("0") : num(result.queue_ms));
+    if (std::isfinite(result.load_ms) && result.load_ms >= 0.0)
+        out += ",\"load_ms\":" + (result.load_ms == 0.0 ? std::string("0") : num(result.load_ms));
     out += ",\"draft_n\":" + std::to_string(result.draft_n) + ",\"draft_n_accepted\":" + std::to_string(result.draft_accepted) + "}";
     // TQLLM_DEBUG=reqlog: one line per finished request with the same tok/s the client gets (llama.cpp-style:
     // decode rate excludes the first token, which the prefill produced).
@@ -1618,7 +1543,7 @@ public:
             mc_start_id_ = tok_.special_id("<|start|>");
             mc_msg_id_ = tok_.special_id("<|message|>");
             mc_eom_id_ = tok_.special_id("<|eom|>");
-            mc_in_header_ = muse_init_in_header(req_.chat, req_.prompt_text, req_.thinking, req_.tools, serve_options().think_off_without_tools);
+            mc_in_header_ = muse_prompt_left_header_open(tok_, req_);
             mc_is_reasoning_ = false;
         } else {
             if (!serve_options().think_close.empty()) {
@@ -1979,18 +1904,27 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     if (req.observation) req.observation->decoding();
     RepeatGuard guard;
     AnswerEnd end{answer_end_id(tokenizer, req)};
+    ThinkingBudgetGuard budget_guard(req, serve_options().muse_channels);
     send_first();
-    while (live && model.spec_advance()) {
-        const auto & ids = model.spec_tokens(0);  // used before the next advance only
-        observe_spec_tokens(req.observation, model, 0, ids.size());
-        if (guard.check(ids)) break;
-        const bool ended = end.reached(tokenizer, ids);
-        if (!on_tokens(ids)) { if (req.observation) req.observation->finish("cancelled"); model.spec_stop(); aborted = true; break; }
-        if (ended) break;
-        if (req.is_cancelled && req.is_cancelled()) { if (req.observation) req.observation->finish("cancelled"); model.spec_stop(); aborted = true; break; }
+    if (live && !check_thinking_budget(budget_guard, tokenizer, req, serve_options(), model.spec_tokens(0))) {
+        while (live && model.spec_advance()) {
+            const auto & ids = model.spec_tokens(0);  // used before the next advance only
+            observe_spec_tokens(req.observation, model, 0, ids.size());
+            if (guard.check(ids)) break;
+            const bool ended = end.reached(tokenizer, ids);
+            const bool cut = check_thinking_budget(budget_guard, tokenizer, req, serve_options(), ids);
+            if (cut && ids.size() > size_t(budget_guard.cut_at)) {
+                std::vector<uint32_t> clipped(ids.begin(), ids.begin() + std::ptrdiff_t(budget_guard.cut_at));
+                if (!on_tokens(clipped)) { if (req.observation) req.observation->finish("cancelled"); model.spec_stop(); aborted = true; break; }
+                break;
+            }
+            if (!on_tokens(ids)) { if (req.observation) req.observation->finish("cancelled"); model.spec_stop(); aborted = true; break; }
+            if (ended || cut) break;
+            if (req.is_cancelled && req.is_cancelled()) { if (req.observation) req.observation->finish("cancelled"); model.spec_stop(); aborted = true; break; }
+        }
     }
     uint64_t st[5] = {};
-    finish(tokenizer, req, model.spec_finish(st), result);
+    finish(tokenizer, req, model.spec_finish(st), result, budget_guard.tripped ? budget_guard.cut_at : 0u);
     if (aborted) result.finish_reason = "cancelled";
     set_timings(result, st);
     return result;

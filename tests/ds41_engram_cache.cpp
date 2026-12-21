@@ -4,6 +4,8 @@
 
 #include <atomic>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -101,11 +103,90 @@ void test_row_cache_exact_and_concurrent() {
     check(ok.load(), "concurrent cached gather exact across threads");
 }
 
+void test_gather_threads_and_file_page_drop() {
+    check(ds41_engram_gather_threads(1, 20) == 1 &&
+          ds41_engram_gather_threads(7, 20) == 1 &&
+          ds41_engram_gather_threads(8, 1) == 1 &&
+          ds41_engram_gather_threads(8, 20) == 2 &&
+          ds41_engram_gather_threads(24, 20) == 3 &&
+          ds41_engram_gather_threads(64, 20) == 8 &&
+          ds41_engram_gather_threads(200, 20) == 16 &&
+          ds41_engram_gather_threads(1024, 48) == 32,
+          "ds41_engram_gather_threads parallelizes short gathers (>=8 rows) and scales up to 16..32 threads");
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto path = (tmp_dir / ("ds41_engram_test_" + std::to_string(os::process_id()) + ".bin")).string();
+    struct Cleanup {
+        std::string p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{path};
+
+    constexpr int cols = 32, nrows = 128;
+    std::vector<float> table(size_t(nrows) * size_t(cols));
+    for (int r = 0; r < nrows; ++r)
+        for (int c = 0; c < cols; ++c)
+            table[size_t(r) * size_t(cols) + size_t(c)] = float(r * 10 + c) + 0.125f;
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char *>(table.data()), std::streamsize(table.size() * sizeof(float)));
+    }
+
+    GgufFile g;
+    g.path = path;
+    GgufTensor t;
+    t.type = GGML_F32;
+    t.ne = {uint64_t(cols), uint64_t(nrows)};
+    t.offset = 0;
+    t.bytes = table.size() * sizeof(float);
+    g.tensors.emplace("per_layer_token_embd.weight", std::move(t));
+
+    Ds41RowReader rr;
+    rr.open(g, "per_layer_token_embd.weight");
+    rr.set_cache_bytes(16u * size_t(cols) * sizeof(float));
+    rr.set_drop_period_bytes(8u * 4096u);
+
+    // Gather 48 unsorted rows with duplicates and -1 sentinels (exercises persistent worker pool + periodic page drop).
+    std::vector<int64_t> query(48);
+    for (size_t i = 0; i < query.size(); ++i)
+        query[i] = (i % 7 == 0) ? -1 : int64_t((i * 19 + 5) % nrows);
+    std::vector<float> got(query.size() * size_t(cols));
+    rr.gather_f32(query.data(), query.size(), got.data(), false);
+    for (size_t i = 0; i < query.size(); ++i) {
+        const int64_t r = query[i];
+        for (int c = 0; c < cols; ++c) {
+            const float want = (r < 0) ? 0.0f : table[size_t(r) * size_t(cols) + size_t(c)];
+            check(got[i * size_t(cols) + size_t(c)] == want, "file-backed parallel gather exact match");
+        }
+    }
+#if defined(__linux__)
+    check(rr.cache_drops() >= 1, "periodic POSIX_FADV_DONTNEED page-cache drop fired on file-backed row reader");
+#endif
+
+    // Concurrent file-backed gathers from 3 threads (exercises pool try_lock + fallback concurrency).
+    std::atomic<bool> conc_ok{true};
+    auto worker = [&](int seed) {
+        for (int it = 0; it < 20; ++it) {
+            std::vector<int64_t> q(24);
+            for (size_t i = 0; i < q.size(); ++i) q[i] = int64_t((seed * 13 + it * 7 + int(i) * 5) % nrows);
+            std::vector<float> out(q.size() * size_t(cols));
+            rr.gather_f32(q.data(), q.size(), out.data(), false);
+            for (size_t i = 0; i < q.size(); ++i) {
+                if (out[i * size_t(cols)] != table[size_t(q[i]) * size_t(cols)])
+                    conc_ok.store(false, std::memory_order_relaxed);
+            }
+        }
+    };
+    std::thread w0(worker, 1), w1(worker, 2), w2(worker, 3);
+    w0.join(); w1.join(); w2.join();
+    check(conc_ok.load(), "concurrent file-backed parallel gathers exact across threads");
+}
+
 }  // namespace
 
 int main() {
     try {
         test_row_cache_exact_and_concurrent();
+        test_gather_threads_and_file_page_drop();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

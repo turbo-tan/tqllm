@@ -737,6 +737,20 @@ void dequantize_host(uint32_t type, const void * src, float * dst, int64_t n) {
             if (n % 256) break;
             for (int64_t b = 0; b < n / 256; ++b) q6k(s + b * 210, dst + b * 256);
             return;
+        case GGML_FQ4:
+            if (n < 0 || n % 256) break;
+            for (int64_t b = 0; b < n / 256; ++b) {
+                const uint8_t * blk = s + b * 132;
+                const float sc = half_to_float(uint16_t(blk[0] | (blk[1] << 8)));
+                const float off = half_to_float(uint16_t(blk[2] | (blk[3] << 8)));
+                float * out = dst + b * 256;
+                for (int j = 0; j < 128; ++j) {
+                    const uint8_t q = blk[4 + j];
+                    out[2 * j]     = (float(q & 0x0Fu) + off) * sc;
+                    out[2 * j + 1] = (float(q >> 4) + off) * sc;
+                }
+            }
+            return;
     }
     if (const auto it = host_dequants().find(type); it != host_dequants().end()) { it->second(src, dst, n); return; }
     throw std::runtime_error("dequantize_host: unsupported type " + std::to_string(type));

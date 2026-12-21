@@ -12,7 +12,9 @@ void tq3_quantize(const float * x, void * out, int64_t nblocks, cudaStream_t);
 // DFlash2 dynamic depthwise conv inside a block of n tokens (kernel 2, groups of `group` channels):
 // y[t][c] = sum_tap (dyn[t][g + G*(tap + 2*side)] + base[c + C*(tap + 2*side)]) * h[t - tap][c], h[-1] = 0.
 void dflash_conv(const __nv_bfloat16 * h, const __nv_bfloat16 * dyn, int dyn_stride, const float * base, int side,
-                 __nv_bfloat16 * y, int n, int channels, int group, cudaStream_t, int block = 0);
+                 __nv_bfloat16 * y, int n, int channels, int group, cudaStream_t, int block = 0,
+                 const __nv_bfloat16 * residual = nullptr,
+                 void * fq4_xt = nullptr, void * fq4_meta = nullptr);
 // Top-16 (value, index) per row of x [rows][len], descending; ties -> lower index.
 void topk16(const float * x, int len, int rows, float * vals, uint32_t * idx, cudaStream_t);
 // DFlash2 selector lattice for block positions 1..n-1 (n <= 8), ranks r = 256:
@@ -57,7 +59,8 @@ void dflash_lattice_multi(const uint32_t * cand, const float * unary, const __nv
 
 // DFlash2 drafter layer primitives (the drafter's own; same arithmetic as the 27B's, no RoPE scaling)
 void dflash_rms(const __nv_bfloat16 * x, int xts, int xrs, const float * w, __nv_bfloat16 * y, int yts, int yrs, int len,
-                int rows, int n, float eps, cudaStream_t);
+                int rows, int n, float eps, cudaStream_t,
+                void * fq4_xt = nullptr, void * fq4_meta = nullptr);
 void dflash_rope(__nv_bfloat16 * x, int ts, int n, int heads, int dim, int rot, const int * dpos0, float theta, cudaStream_t);
 void dflash_rope_multi(__nv_bfloat16 * x, int seq_stride, int ts, int max_n, int heads, int dim, int rot,
                        const int * dpos0, const int * doff, const int * dn, int S, float theta, cudaStream_t);
@@ -67,8 +70,21 @@ void dflash_cache_write_multi(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0
                               __nv_bfloat16 * const * kc_ptrs, __nv_bfloat16 * const * vc_ptrs,
                               const int * dpos0, const int * doff, const int * dn, int kvheads, int dim,
                               int S, cudaStream_t, int ring);
-void dflash_swiglu(const __nv_bfloat16 * gu, int n, int F, __nv_bfloat16 * act, cudaStream_t);
+void dflash_swiglu(const __nv_bfloat16 * gu, int n, int F, __nv_bfloat16 * act, cudaStream_t,
+                   void * fq4_xt = nullptr, void * fq4_meta = nullptr);
 void dflash_residual(__nv_bfloat16 * x, const __nv_bfloat16 * y, int n, cudaStream_t);
 void dflash_gather_multi(const __nv_bfloat16 * const * src_ptrs, const int * doff, const int * dn,
                          __nv_bfloat16 * dst, int width, int max_n, int S, cudaStream_t);
+void dflash_tp_stage_bf16(const __nv_bfloat16 * src, __nv_bfloat16 * dst_sysmem, int n_bf16, cudaStream_t);
+void dflash_tp_load_bf16(const __nv_bfloat16 * src_sysmem, __nv_bfloat16 * dst_local, int n_bf16, cudaStream_t);
+void dflash_tp_sum_bf16(const __nv_bfloat16 * a0, const __nv_bfloat16 * a1, __nv_bfloat16 * dst,
+                        int n_bf16, bool sys0, bool sys1, cudaStream_t);
+void dflash_tp_stage_bfp10(const __nv_bfloat16 * src, __nv_bfloat16 * dst_sysmem, int n_bf16, cudaStream_t);
+void dflash_tp_sum_bfp10(const __nv_bfloat16 * a0, const __nv_bfloat16 * a1, __nv_bfloat16 * dst,
+                         int n_bf16, bool sys0, bool sys1, cudaStream_t);
+void dflash_set_int(int * dst, int v, cudaStream_t);
+void dflash_set_anchor_pos(uint32_t * dst_anchor, uint32_t anchor, int * dst_pos, int pos, cudaStream_t);
+void dflash_pack_drafts(uint32_t anchor, const uint32_t * tok, int want,
+                        uint32_t * dst_block_dev0, uint32_t * dst_drafts_map,
+                        uint32_t * dst_block_sysmem_map, cudaStream_t);
 } // namespace tqllm_cuda

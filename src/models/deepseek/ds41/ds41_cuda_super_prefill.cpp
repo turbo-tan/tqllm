@@ -109,7 +109,7 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     const size_t base_scratch = size_t(win_cap) * size_t(std::max(cfg.hidden, engram_w)) * sizeof(float) * 2;
     auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
 
-    if (total <= win_cap || win_cap < kDs41PlanPrefillBaseMax || !bank) {
+    if (!ds41_super_prefill_eligible(total, win_cap, pf_window) || !bank) {
         fit_host_tier_for_request(base_scratch);
         borrow = acquire_prefill_work(win_cap, cand_stride);
         (void)ensure_prefill_work(win_cap, cand_stride);

@@ -57,7 +57,7 @@ __global__ void __launch_bounds__(256) u4h_topk16_k(const uint8_t * w4, const __
                 const int row0 = base_row0 + m * 16;
                 if (row0 >= rows) break;
                 const int ra = min(row0 + g, rows - 1), rb = min(row0 + g + 8, rows - 1);
-                U4hTile<FMT, false, false> q;
+                U4hTile<FMT, false, DT && (FMT == 16)> q;
                 if constexpr (DT && FMT == 0) {
                     if (ok) {
                         q.wa = __ldg(reinterpret_cast<const uint4 *>(w4 + u4h_block_off(ra, s, nb, 16, true)));
@@ -256,6 +256,13 @@ void k3_topk16(const uint8_t * w3, const uint8_t * kr, const __half * xh, int ro
     const auto * sm = reinterpret_cast<const __half2 *>(kr);
     if (tiled) launch_u4h_topk16_impl<2, true>(w3, sm, xh, rows, k, ncols, vals, idx, scratch, s);
     else launch_u4h_topk16_impl<2, false>(w3, sm, xh, rows, k, ncols, vals, idx, scratch, s);
+}
+
+void nvf4_topk16(const uint8_t * w4, const void * aux, const __half * xh, int rows, int k, int ncols,
+                 float * vals, uint32_t * idx, void * scratch, cudaStream_t s, bool tiled) {
+    const auto * sm = reinterpret_cast<const __half2 *>(aux);
+    if (tiled) launch_u4h_topk16_impl<16, true>(w4, sm, xh, rows, k, ncols, vals, idx, scratch, s);
+    else launch_u4h_topk16_impl<16, false>(w4, sm, xh, rows, k, ncols, vals, idx, scratch, s);
 }
 
 int u4h_topk16_chunks(const uint8_t * w4, const __half2 * sm, const __half * xh, int rows, int k, int ncols,

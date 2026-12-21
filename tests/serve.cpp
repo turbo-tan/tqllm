@@ -4,14 +4,21 @@
 // (spawns the listener on a loopback port, fires one request, checks the reply);
 // skipped silently when the flag is absent so a CI host can run the pure tests.
 #include "serve/http.hpp"
+#include "serve/server_lease.hpp"
+#include "src/models/muse/glimmer/muse_continuation.hpp"
 #include "tools/serve/session.hpp"
 
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 using namespace std::string_literals;
 
@@ -773,6 +780,16 @@ int main(int argc, char ** argv) {
         auto explicit_b = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024,"thinking_budget":500})", 4096, "", true, true);
         tqserve::resolve_thinking_budget(explicit_b, -1, "\nTime is up.\n", 8192);
         check(explicit_b.thinking_budget == 500 && explicit_b.max_tokens == 8692, "explicit budget raises max_tokens by reserve");
+
+        // F1: non-Muse models (!muse_channels) preserve full max_tokens/4 reserve (2048 at 8192 -> budget 6144),
+        // phase1.max_tokens == thinking_budget, and unarmed ThinkingBudgetGuard.
+        auto non_muse_8k = tqserve::parse_request(R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":8192})", 16384, "", true, true);
+        tqserve::resolve_thinking_budget(non_muse_8k, -1, "\nTime is up.\n", 8192);
+        const auto nm_p1 = tqserve::make_budget_phase1(non_muse_8k, {1u, 2u}, false);
+        const tqserve::ThinkingBudgetGuard nm_guard(nm_p1, false);
+        check(non_muse_8k.thinking_budget == 6144 && !non_muse_8k.auto_budget &&
+              nm_p1.max_tokens == 6144 && !nm_guard.armed,
+              "non-Muse max_tokens=8192 preserves reserve=2048, phase1.max_tokens=6144, unarmed ThinkingBudgetGuard");
     }
     {   // OpenAI usage.prompt_tokens_details.cached_tokens
         tqserve::DecodeResult dr;
@@ -806,11 +823,129 @@ int main(int argc, char ** argv) {
         check(off2.ok && off2.prompt_text == "<|start|>user<|message|>hi<|eot|><|start|>assistant to=user<|message|>",
               "muse_channels: think_off does not double-append <|message|>");
 
-        const auto on1 = tqserve::parse_request(
-            R"({"messages":[{"role":"user","content":"hi"}]})",
-            512, "", true, true, "xhigh", &open_assistant);
+        auto on1 = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024,"reasoning_effort":"low"})",
+            4096, "", true, true, "xhigh", &open_assistant);
         check(on1.ok && on1.prompt_text.ends_with("<|start|>assistant"),
               "muse_channels: thinking=true leaves <|start|>assistant open for channel header");
+        const std::string saved_tc = so.think_close;
+        const std::string saved_topen = so.think_open;
+        const bool saved_ve = so.verbatim_effort;
+        const bool saved_tow = so.think_off_without_tools;
+        so.think_close.clear();
+        tqserve::resolve_thinking_budget(on1, -1, "", 8192);
+        check(on1.max_tokens == 1024 && on1.thinking_budget == -1,
+              "muse_channels: empty think_close skips phantom Phase-2 answer_reserve split");
+
+        so.verbatim_effort = true;
+        so.think_off_without_tools = true;
+        so.think_open = " to=self<|message|>";
+        so.think_close = "<|eom|><|start|>assistant to=user<|message|>";
+
+        auto hi_req = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1024,"reasoning_effort":"high"})",
+            4096, "", true, true, "xhigh", &open_assistant);
+        check(hi_req.ok && hi_req.reasoning_effort == "high",
+              "muse_channels: verbatim_effort preserves reasoning_effort=high without rewriting to xhigh");
+
+        // F4: tools compatibility leaves channel header open on Phase-2 forced close.
+        auto tool_req = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"weather"}],"max_tokens":1024,"tools":[{"type":"function","function":{"name":"get_w","parameters":{"type":"object"}}}]})",
+            4096, "", true, true, "xhigh", &open_assistant);
+        tqserve::resolve_thinking_budget(tool_req, -1, "\nBudget reached; state final results in 5 brief lines.", 8192);
+        check(tool_req.tools &&
+              tqserve::muse_effective_think_close(so, tool_req) == "<|eom|><|start|>assistant" &&
+              tqserve::muse_effective_budget_message(so, tool_req, false) ==
+                  "\nBudget reached; proceed directly to the tool call or final response." &&
+              tqserve::muse_effective_think_close(so, hi_req) == so.think_close,
+              "muse_channels: req.tools leaves Phase-2 assistant channel open for <atem:function_calls>");
+
+        auto p2_req = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"recurrence"}],"max_tokens":3500,"reasoning_effort":"low"})",
+            4096, "", true, true, "xhigh", &open_assistant);
+        tqserve::resolve_thinking_budget(p2_req, -1, "\nBudget reached; state final results in 5 brief lines.", 8192);
+        check(p2_req.max_tokens == 3500 && p2_req.thinking_budget == 2988 && p2_req.auto_budget,
+              "muse_channels: max_tokens=3500 caps auto answer_reserve at 512 (budget=2988)");
+        const auto p2_phase1 = tqserve::make_budget_phase1(p2_req, {1u, 2u, 3u}, true);
+        check(p2_phase1.max_tokens == 3500 && p2_phase1.continuation == 1,
+              "make_budget_phase1 preserves full max_tokens under muse_channels");
+
+        // F1 & F3: ThinkingBudgetGuard 3-state (Closed, OpenBody, PendingHeader) + M=1 == M=16 parity.
+        {
+            tqserve::ThinkingBudgetGuard g_closed(p2_phase1, true);
+            std::vector<uint32_t> early_closed(3050, 7u);
+            const bool cut_closed = g_closed.check(
+                early_closed,
+                [](const uint32_t *, size_t n) {
+                    return n < 400u ? tqserve::MuseThinkState::OpenBody : tqserve::MuseThinkState::Closed;
+                },
+                [](uint32_t) { return true; });
+            check(!cut_closed && !g_closed.armed && !g_closed.tripped,
+                  "ThinkingBudgetGuard: disarms cleanly when thinking closed before budget");
+
+            // Multi-segment <|eom|><|start|>assistant to=self<|message|> across budget [2988..2992] (PendingHeader)
+            // must NOT disarm, and must cut cleanly at newline 3005 inside segment 2 OpenBody (M=1 == M=16).
+            std::vector<uint32_t> open_seq(3100, 7u);
+            open_seq[2990] = 10u;  // newline while PendingHeader -> must NOT cut mid-header!
+            open_seq[3004] = 10u;  // newline at 1-based token 3005 inside OpenBody -> cut here!
+            auto multi_state = [](const uint32_t *, size_t n) {
+                return (n >= 2988u && n <= 2993u) ? tqserve::MuseThinkState::PendingHeader
+                                                  : tqserve::MuseThinkState::OpenBody;
+            };
+            tqserve::ThinkingBudgetGuard g_plain(p2_phase1, true);
+            std::vector<uint32_t> plain_stream;
+            for (uint32_t id : open_seq) {
+                plain_stream.push_back(id);
+                if (g_plain.check(plain_stream, multi_state, [](uint32_t t) { return t == 10u; })) break;
+            }
+            tqserve::ThinkingBudgetGuard g_spec(p2_phase1, true);
+            std::vector<uint32_t> spec_stream;
+            for (size_t i = 0; i < open_seq.size(); i += 16) {
+                const size_t e = std::min(open_seq.size(), i + 16);
+                spec_stream.insert(spec_stream.end(), open_seq.begin() + std::ptrdiff_t(i), open_seq.begin() + std::ptrdiff_t(e));
+                if (g_spec.check(spec_stream, multi_state, [](uint32_t t) { return t == 10u; })) break;
+            }
+            check(g_plain.tripped && g_spec.tripped && g_plain.cut_at == 3005u && g_spec.cut_at == 3005u,
+                  "ThinkingBudgetGuard: holds across PendingHeader at budget and cuts M=1 == M=16 at OpenBody newline");
+
+            // Small explicit thinking_budget = 2: tokens 1..2 are PendingHeader (" to=", "self"), token 3 is OpenBody.
+            auto tiny_req = p2_req;
+            tiny_req.thinking_budget = 2;
+            tiny_req.max_tokens = 32;
+            tiny_req.auto_budget = false;
+            const auto tiny_p1 = tqserve::make_budget_phase1(tiny_req, {1u}, true);
+            tqserve::ThinkingBudgetGuard g_tiny(tiny_p1, true);
+            std::vector<uint32_t> tiny_ids = {11u, 12u, 13u, 14u, 15u};
+            const bool tiny_cut = g_tiny.check(
+                tiny_ids,
+                [](const uint32_t *, size_t n) {
+                    return n <= 2u ? tqserve::MuseThinkState::PendingHeader : tqserve::MuseThinkState::OpenBody;
+                },
+                [](uint32_t) { return false; });
+            check(tiny_cut && g_tiny.tripped && g_tiny.cut_at == 3u,
+                  "ThinkingBudgetGuard: thinking_budget=2 waits past PendingHeader and cuts at OpenBody token 3");
+        }
+
+        // F5: muse_continuation_prefix_reuse exact SWA ring wrap formula (n_swa=2048: swa_ring=2240 -> 3485u, swa_ring=2048 -> 0u).
+        {
+            std::vector<uint32_t> held(3492);
+            for (size_t i = 0; i < held.size(); ++i) held[i] = static_cast<uint32_t>(100u + i);
+            std::vector<uint32_t> phase2_prompt(held.begin(), held.begin() + 3485);  // 7 unkept spec tokens rolled back
+            phase2_prompt.insert(phase2_prompt.end(), {9001u, 9002u, 9003u});
+            check(tqllm::muse_continuation_prefix_reuse(held, 3492u, 2240, 2048, 16, phase2_prompt) == 3485u,
+                  "muse_continuation_prefix_reuse: swa_ring=2240 (n_swa=2048) safely reuses 3485 KV tokens");
+            check(tqllm::muse_continuation_prefix_reuse(held, 3492u, 2048, 2048, 16, phase2_prompt) == 0u,
+                  "muse_continuation_prefix_reuse: swa_ring=2048 (n_swa=2048) rejects wrapped SWA rollback");
+            std::vector<uint32_t> too_far(held.begin(), held.begin() + 3470);  // 22 > 16 rollback -> reject
+            too_far.push_back(9001u);
+            check(tqllm::muse_continuation_prefix_reuse(held, 3492u, 2240, 2048, 16, too_far) == 0u,
+                  "muse_continuation_prefix_reuse: rejects rollback larger than kMaxVerifyN");
+        }
+
+        so.think_off_without_tools = saved_tow;
+        so.verbatim_effort = saved_ve;
+        so.think_open = saved_topen;
+        so.think_close = saved_tc;
 
         so.muse_channels = saved_mc;
         so.think_off = saved_to;
@@ -931,6 +1066,155 @@ int main(int argc, char ** argv) {
         so.muse_channels = saved_mc;
         so.think_off = saved_to;
         so.think_off_without_tools = saved_towt;
+    }
+    {   // Codex tqArena contract: queue_ms / load_ms in JSON and SSE timings (0 for measured zero, omitted when unknown).
+        tqserve::DecodeResult unknown;
+        unknown.prompt_tokens = 12; unknown.completion_tokens = 4; unknown.prefill_ms = 5.0; unknown.decode_ms = 9.0;
+        unknown.finish_reason = "stop"; unknown.text = "ok";
+        const auto ju = tqllm::parse_json(tqserve::completion_json("tqllm", unknown, true));
+        const auto * tu = ju.get("timings");
+        check(tu && !tu->get("queue_ms") && !tu->get("load_ms"),
+              "timings: omits queue_ms and load_ms when unmeasured (< 0)");
+
+        tqserve::DecodeResult zero = unknown;
+        zero.queue_ms = 0.0; zero.load_ms = 0.0;
+        const std::string zero_raw = tqserve::completion_json("tqllm", zero, true);
+        const auto jz = tqllm::parse_json(zero_raw);
+        const auto * tz = jz.get("timings");
+        check(tz && tz->get("queue_ms") && tz->get("queue_ms")->kind == tqllm::Json::Number && tz->get("queue_ms")->num == 0.0 &&
+              tz->get("load_ms") && tz->get("load_ms")->kind == tqllm::Json::Number && tz->get("load_ms")->num == 0.0,
+              "timings: serializes measured zero queue_ms=0 and load_ms=0");
+        check(zero_raw.find("\"queue_ms\":0,") != std::string::npos && zero_raw.find("\"load_ms\":0,") != std::string::npos,
+              "timings: emits exact 0 literal for measured zero");
+
+        // usage_timings (shared by completion_json and StreamWriter::close) emits queue_ms and load_ms accurately.
+        tqserve::DecodeResult measured = unknown;
+        measured.queue_ms = 14.25; measured.load_ms = 0.0;
+        std::string ut_buf = "{\"ok\":true";
+        tqserve::usage_timings(ut_buf, measured);
+        ut_buf += "}";
+        const auto jsse = tqllm::parse_json(ut_buf);
+        const auto * tsse = jsse.get("timings");
+        check(tsse && tsse->get("queue_ms") && std::abs(tsse->get("queue_ms")->num - 14.25) < 1e-6 &&
+              tsse->get("load_ms") && tsse->get("load_ms")->num == 0.0,
+              "usage_timings includes measured queue_ms and load_ms");
+
+        // Multi-choice completion_json sums complete rounds and omits partial unknowns.
+        const auto jsum = tqllm::parse_json(tqserve::completion_json("tqllm", std::vector<tqserve::DecodeResult>{zero, measured}, true));
+        check(jsum.get("timings") && jsum.get("timings")->get("queue_ms") &&
+              std::abs(jsum.get("timings")->get("queue_ms")->num - 14.25) < 1e-6 &&
+              jsum.get("timings")->get("load_ms")->num == 0.0,
+              "multi-result completion_json sums queue_ms and load_ms when all items are measured");
+        const auto jpart = tqllm::parse_json(tqserve::completion_json("tqllm", std::vector<tqserve::DecodeResult>{unknown, measured}, true));
+        check(jpart.get("timings") && !jpart.get("timings")->get("queue_ms") && !jpart.get("timings")->get("load_ms"),
+              "multi-result completion_json omits queue_ms and load_ms when any item is unknown");
+
+        // combine_budget_phases sums complete phases and omits partial unknowns.
+        tqserve::ChatRequest breq; breq.chat = false; breq.max_tokens = 16;
+        const int dummy_tok = 0;
+        const auto c_ok = tqserve::combine_budget_phases(
+            dummy_tok, breq, measured, zero, {},
+            [](const auto &, const auto &, const auto &, auto & res) { res.finish_reason = "stop"; });
+        check(std::abs(c_ok.queue_ms - 14.25) < 1e-6 && c_ok.load_ms == 0.0,
+              "combine_budget_phases sums measured queue_ms and load_ms across phases");
+        const auto c_part = tqserve::combine_budget_phases(
+            dummy_tok, breq, measured, unknown, {},
+            [](const auto &, const auto &, const auto &, auto & res) { res.finish_reason = "stop"; });
+        check(c_part.queue_ms < 0.0 && c_part.load_ms < 0.0,
+              "combine_budget_phases marks queue_ms and load_ms unknown if either phase is unknown");
+    }
+    {   // Codex tqArena contract: ~/.local/state/tqllm/servers/<port>.json atomic 0600 lease lifecycle.
+        const auto tmp_base = std::filesystem::temp_directory_path() /
+                              ("tqllm_lease_test_" + std::to_string(tqllm::os::process_id()));
+        std::filesystem::remove_all(tmp_base);
+        const std::string lease_dir = (tmp_base / "nested" / "servers").string();
+        const int my_pid = tqllm::os::process_id();
+        const std::string expected_path = lease_dir + "/18086.json";
+        {
+            tqserve::ServerLease lease;
+            lease.write(lease_dir, tqserve::ServerLeaseInfo{
+                my_pid, "localhost", 18086, "tqllm", 32768, 16384, true});
+            check(lease.path() == expected_path && std::filesystem::is_regular_file(expected_path),
+                  "server_lease: writes regular file <port>.json");
+#ifndef _WIN32
+            struct stat st{}, dst{};
+            check(::lstat(expected_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600,
+                  "server_lease: file is regular (non-symlink) with strict mode 0600");
+            check(::lstat(lease_dir.c_str(), &dst) == 0 && S_ISDIR(dst.st_mode) && (dst.st_mode & 0777) == 0700,
+                  "server_lease: directory has strict mode 0700");
+#endif
+            // Ensure no leftover temporary files remain after atomic rename.
+            size_t count = 0;
+            for (const auto & ent : std::filesystem::directory_iterator(lease_dir)) {
+                (void) ent;
+                ++count;
+            }
+            check(count == 1, "server_lease: atomic rename leaves zero .tmp files");
+
+            std::ifstream in(expected_path, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            const auto j = tqllm::parse_json(text);
+            check(j.kind == tqllm::Json::Object && j.obj.size() == 7,
+                  "server_lease: contains exact 7 contract fields and zero credential/extra keys");
+            check(j.get("pid") && int(j.get("pid")->num) == my_pid &&
+                  j.get("host") && j.get("host")->str == "127.0.0.1" &&
+                  j.get("port") && int(j.get("port")->num) == 18086 &&
+                  j.get("model_id") && j.get("model_id")->str == "tqllm" &&
+                  j.get("requested_context") && int(j.get("requested_context")->num) == 32768 &&
+                  j.get("active_context") && int(j.get("active_context")->num) == 16384 &&
+                  j.get("reduced_context_consented") && j.get("reduced_context_consented")->kind == tqllm::Json::Bool &&
+                  j.get("reduced_context_consented")->num != 0,
+                  "server_lease: exact field names, types, values, and localhost -> 127.0.0.1 normalization");
+        }
+        check(!std::filesystem::exists(expected_path),
+              "server_lease: RAII destructor cleanly unlinks <port>.json on server exit");
+
+        // Loopback-only host guard: only 127.0.0.1 and localhost write local Arena discovery leases.
+        check(tqserve::server_lease_host_eligible("127.0.0.1") &&
+              tqserve::server_lease_host_eligible("localhost") &&
+              !tqserve::server_lease_host_eligible("0.0.0.0") &&
+              !tqserve::server_lease_host_eligible("192.0.2.1"),
+              "server_lease: host eligibility restricted to loopback (127.0.0.1 / localhost)");
+
+        // Async-safe first-signal unlink: removes active lease once and clears buffer so second signal cannot clobber replacement.
+        {
+            tqserve::ServerLease sig_lease;
+            sig_lease.write(lease_dir, tqserve::ServerLeaseInfo{
+                my_pid, "127.0.0.1", 18088, "tqllm", 8192, 8192, false});
+            const std::string p_sig = lease_dir + "/18088.json";
+            check(std::filesystem::exists(p_sig), "server_lease: active before first signal");
+            tqserve::ServerLease::unlink_active_async_safe();
+            check(!std::filesystem::exists(p_sig), "server_lease: first signal unlinks active lease immediately");
+            tqllm::os::write_user_only_atomic(
+                lease_dir, "18088.json",
+                tqserve::format_server_lease_json(tqserve::ServerLeaseInfo{
+                    my_pid + 99999, "127.0.0.1", 18088, "replacement", 8192, 8192, false}));
+            tqserve::ServerLease::unlink_active_async_safe();
+            check(std::filesystem::exists(p_sig),
+                  "server_lease: second signal is a no-op and preserves replacement server lease");
+            sig_lease.release();
+            check(std::filesystem::exists(p_sig),
+                  "server_lease: release() after first-signal unlink also preserves replacement server lease");
+            (void) tqllm::os::unlink_file(p_sig);
+        }
+
+        // PID ownership check on release: never delete a replacement server's lease on the same port.
+        {
+            tqserve::ServerLease first;
+            first.write(lease_dir, tqserve::ServerLeaseInfo{
+                my_pid, "127.0.0.1", 18087, "tqllm", 8192, 8192, false});
+            const std::string p2 = lease_dir + "/18087.json";
+            tqllm::os::write_user_only_atomic(
+                lease_dir, "18087.json",
+                tqserve::format_server_lease_json(tqserve::ServerLeaseInfo{
+                    my_pid + 99999, "127.0.0.1", 18087, "other-model", 8192, 8192, false}));
+            first.release();
+            check(std::filesystem::exists(p2),
+                  "server_lease: release() preserves lease if another PID already replaced it");
+            (void) tqllm::os::unlink_file(p2);
+        }
+        std::filesystem::remove_all(tmp_base);
     }
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     test_jinja_images();

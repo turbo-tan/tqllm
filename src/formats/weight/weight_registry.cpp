@@ -118,6 +118,7 @@ void register_fp();
 void register_mxfp8();
 void register_mxfp4();
 void register_fp8t();
+void register_fq4();
 void register_fitq();
 }
 
@@ -143,6 +144,7 @@ void builtins() {
         formats::register_mxfp8();
         formats::register_mxfp4();
         formats::register_fp8t();
+        formats::register_fq4();
         formats::register_fitq();
     });
 }

@@ -15,6 +15,7 @@ constexpr HfArch kArches[] = {
     {"NemoChonkMistral", "nemochonk", hf_map_nemochonk},
     {"MistralLarge5ForCausalLM", "nemochonk", hf_map_nemochonk},
     {"MuseGlimmerForConditionalGeneration", "muse-glimmer", hf_map_muse_glimmer},
+    {"DFlash2DraftModel", "dflash", hf_map_dflash2},
 };
 }  // namespace
 

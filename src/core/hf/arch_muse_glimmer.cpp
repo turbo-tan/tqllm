@@ -8,6 +8,7 @@
 
 #include "gguf.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -209,7 +210,10 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
         }
     }
 
-    const std::string P = h.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+    const std::string P = (h.has("model.language_model.embed_tokens.weight") ||
+                           h.has("model.language_model.embed_tokens.weight_packed"))
+        ? "model.language_model."
+        : "model.";
     // Pre-quantized MLX affine/MXFP4 checkpoints store U32 packed weights + .scales/.biases;
     // Metal muse15-mlx reads safetensors directly, while Tokenizer/tqserve only need f.kv + tokenizer above.
     const std::string lm_w = h.has("lm_head.weight") ? "lm_head.weight" : (P + "embed_tokens.weight");
@@ -218,10 +222,18 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
         return;
     }
     auto & T = f.tensors;
-    T["token_embd.weight"] = h.plain(P + "embed_tokens.weight");
+    T["token_embd.weight"] = (h.has(P + "embed_tokens.weight_packed") || h.has(P + "embed_tokens.weight_scale_2"))
+        ? h.matrix(P + "embed_tokens")
+        : h.plain(P + "embed_tokens.weight");
     // Final norm is unfolded MuseGlimmerRMSNorm (w, NOT 1 + w).
     T["output_norm.weight"] = h.norm(P + "norm.weight", false);
-    T["output.weight"] = h.has("lm_head.weight") ? h.matrix("lm_head") : h.matrix(P + "embed_tokens");
+    if (h.has("lm_head.weight") || h.has("lm_head.weight_packed")) {
+        T["output.weight"] = h.matrix("lm_head");
+    } else if (h.has(P + "lm_head.weight") || h.has(P + "lm_head.weight_packed")) {
+        T["output.weight"] = h.matrix(P + "lm_head");
+    } else {
+        T["output.weight"] = h.matrix(P + "embed_tokens");
+    }
 
     const GgufTensor q_norm_synth = make_const_f32(head_dim, float(qk_scale));
     const GgufTensor k_norm_synth = make_const_f32(head_dim, 1.0f);
@@ -253,6 +265,41 @@ void hf_map_muse_glimmer(const HfFolder & h, GgufFile & f) {
         T[d + "ffn_gate.weight"] = h.matrix(s + "mlp.gate_proj");
         T[d + "ffn_up.weight"] = h.matrix(s + "mlp.up_proj");
         T[d + "ffn_down.weight"] = h.matrix(s + "mlp.down_proj");
+        auto read_isc = [&](const std::string & nm) -> double {
+            if (!h.has(nm)) return 0.0;
+            const auto & st = h.at(nm);
+            if (st.dtype != "F32" || st.bytes != 4u) return 0.0;
+            const auto raw = safetensors_read(st);
+            if (raw.size() != 4u) return 0.0;
+            float v = 0.0f;
+            std::memcpy(&v, raw.data(), 4);
+            return (std::isfinite(v) && v > 0.0f) ? double(v) : 0.0;
+        };
+        if (h.has(s + "mlp.gate_proj.input_scale") && h.has(s + "mlp.up_proj.input_scale")) {
+            key("blk." + std::to_string(l) + ".ffn_gu_w4a4", 1.0);
+            const double isc = std::max(read_isc(s + "mlp.gate_proj.input_scale"),
+                                        read_isc(s + "mlp.up_proj.input_scale"));
+            if (isc > 0.0) key("blk." + std::to_string(l) + ".ffn_gu_isc", isc);
+        }
+        if (h.has(s + "mlp.down_proj.input_scale")) {
+            key("blk." + std::to_string(l) + ".ffn_down_w4a4", 1.0);
+            const double isc = read_isc(s + "mlp.down_proj.input_scale");
+            if (isc > 0.0) key("blk." + std::to_string(l) + ".ffn_down_isc", isc);
+        }
+        if (h.has(s + "self_attn.q_proj.input_scale") && h.has(s + "self_attn.k_proj.input_scale") &&
+            h.has(s + "self_attn.v_proj.input_scale") && h.has(s + "self_attn.gate_proj.input_scale")) {
+            key("blk." + std::to_string(l) + ".attn_qkvg_w4a4", 1.0);
+            const double isc = std::max({read_isc(s + "self_attn.q_proj.input_scale"),
+                                         read_isc(s + "self_attn.k_proj.input_scale"),
+                                         read_isc(s + "self_attn.v_proj.input_scale"),
+                                         read_isc(s + "self_attn.gate_proj.input_scale")});
+            if (isc > 0.0) key("blk." + std::to_string(l) + ".attn_qkvg_isc", isc);
+        }
+        if (h.has(s + "self_attn.o_proj.input_scale")) {
+            key("blk." + std::to_string(l) + ".attn_o_w4a4", 1.0);
+            const double isc = read_isc(s + "self_attn.o_proj.input_scale");
+            if (isc > 0.0) key("blk." + std::to_string(l) + ".attn_o_isc", isc);
+        }
     }
 
     const std::filesystem::path overlay = h.dir() / "tqt_dense.gguf";
