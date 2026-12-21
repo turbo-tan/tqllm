@@ -351,7 +351,7 @@ on GB10.
 | `TQ_L` | 15.12 GB (4.34) | 0.03788 / 0.00353 | 95.20 % | 98.0 % (196/200) | 45.5 tok/s (273.9 text with DFlash2) | 2,436.9 tok/s | 17,744 MiB |
 
 <p align="center">
-  <img src="https://tqllm.com/assets/tqllm-3.5.0.png" alt="tqLLM 3.5.0" width="760">
+  <img src="https://tqllm.com/assets/tqllm-3.6.0.png" alt="tqLLM 3.6.0" width="760">
 </p>
 
 </details>
