@@ -129,7 +129,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
                                : size_t(cfg.indexer_head_dim) * sizeof(float)),
       chunk(int(std::min<uint32_t>(ctx, kDs41Chunk))),
       // The window for the first query must survive bulk writes for the rest of the chunk, plus slack for prefix reuse.
-      ring_rows(std::min<int64_t>(ctx, int64_t(cfg.sliding_window) + std::max(chunk - 1, kDs41PrefixSlack))),
+      ring_rows(ds41_swa_ring_rows(ctx, cfg.sliding_window, chunk, reuse)),
       max_compressed(std::any_of(cfg.compress_ratios.begin(), cfg.compress_ratios.end(),
                                 [](int ratio) { return ratio == 1; }) ? int(ctx) : int(ctx / 2)),
       block_stride(cfg.candidate_block_size > 0 && max_compressed > 0
@@ -693,8 +693,12 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                     m = maps.back().get();
                 }
                 mapping = m;
+                m->advise_random(tname);
                 auto &rf = shard_files[path];
-                if (!rf) rf = std::make_shared<os::ReadFile>(path);
+                if (!rf) {
+                    rf = std::make_shared<os::ReadFile>(path);
+                    rf->advise_random();
+                }
                 raw_file = rf;
             }
             if (!wf->has_load_into() || (!mapping && !make_slice)) tier_ok = false;
@@ -736,12 +740,35 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         }
         model_all_experts_b += lb * size_t(cfg.n_experts);
     }
-    int coherent = 0;
+    int coherent = 0, integrated = 0;
     {
         int dev = 0;
-        if (cudaGetDevice(&dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess)
-            coherent = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess) {
+            if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) != cudaSuccess)
+                coherent = 0;
+            if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess)
+                integrated = 0;
+        }
+    }
+    const bool bypass_startup_cache = ds41_should_bypass_loader_page_cache(
+        coherent != 0 || integrated != 0, /*any_partial_experts=*/true,
+        model_all_experts_b, size_t(ds41_gguf_tensor_bytes(g)), host_ram_bytes());
+    if (bypass_startup_cache) {
+        // Reclaim dense-weight GGUF file pages cached by load_weights() BEFORE measuring free unified memory
+        // and sizing expert banks so startup page cache never steals bank slots or pushes the host into swap.
+        std::map<std::string, bool> dropped_paths;
+        auto drop_path = [&](const std::string &p) {
+            if (p.empty() || !dropped_paths.emplace(p, true).second) return;
+            os::ReadFile df(p);
+            if (df.ok()) (void) df.drop_cache(0, 0);
+        };
+        drop_path(g.path);
+        for (const auto &kv : g.tensors) drop_path(kv.second.file);
+        for (const auto &m : maps) m->release_pages();
+    }
+    if (!budget) {
+        keep_free = ds41_effective_keep_free(keep_free, integrated != 0, total_all_experts_b, engram.cache_bytes());
+        decode_keep_free = std::max(decode_keep_free, keep_free);
     }
     // Check per-size-class blocks inside one elastic chunk so no active layer class is ever empty.
     std::vector<int> class_per_chunk(local.size(), 0);
@@ -821,10 +848,19 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     const int max_slots = *std::max_element(plan.slots.begin(), plan.slots.end());
     max_layer_slot_bytes = max_slot_b;
     bool any_partial = false;
-    for (size_t ll = 0; ll < local.size(); ++ll)
-        if (layer_slot_bytes[ll] && plan.slots[ll] < cfg.n_experts) any_partial = true;
+    int min_planned_slots = 0;
+    for (size_t ll = 0; ll < local.size(); ++ll) {
+        if (!layer_slot_bytes[ll]) continue;
+        if (plan.slots[ll] < cfg.n_experts) any_partial = true;
+        min_planned_slots = min_planned_slots ? std::min(min_planned_slots, plan.slots[ll]) : plan.slots[ll];
+    }
     any_partial_experts = any_partial;
-    const MixedExpertCache::Source source = [projs](int l, int expert) {
+    high_residency_experts = !any_partial || ds41_is_high_residency_bank(min_planned_slots, cfg.n_experts);
+    if (high_residency_experts) copy_idx = SuffixCopy{SuffixCopyOptions{2, 2, 64, 64}};
+    const bool bypass_loader_cache = ds41_should_bypass_loader_page_cache(
+        coherent != 0 || integrated != 0, any_partial,
+        model_all_experts_b, host_tier_model_total_b, host_ram_bytes());
+    const MixedExpertCache::Source source = [projs, bypass_loader_cache](int l, int expert) {
         std::array<ExpertPayload, 3> out{};
         for (int p = 0; p < 3; ++p) {
             const auto &src = (*projs)[size_t(l)][size_t(p)];
@@ -832,7 +868,16 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                 auto buf = std::make_shared<std::vector<char>>(src.make_slice(uint64_t(expert)));
                 out[size_t(p)] = {src.type, {buf->data(), buf->size()}, std::move(buf)};
             } else {
-                out[size_t(p)] = {src.type, src.map->expert(src.name, uint64_t(expert)), {}};
+                const os::ReadFile *df = nullptr;
+                uint64_t foff = 0;
+                if (bypass_loader_cache && src.map && src.raw_file && src.raw_file->ok()) {
+                    std::string fpath;
+                    size_t fbytes = 0;
+                    if (src.map->expert_range(src.name, uint64_t(expert), fpath, foff, fbytes) && fbytes > 0) {
+                        df = src.raw_file.get();
+                    }
+                }
+                out[size_t(p)] = {src.type, src.map->expert(src.name, uint64_t(expert)), {}, false, df, foff};
             }
         }
         return out;
@@ -1352,7 +1397,7 @@ void Ds41Cuda::allocate_state() {
         engram_input = alloc(size_t(chunk) * engram_width);
         engram_output = alloc(size_t(chunk) * (hc + 1) * H);
         pinned_engram = alloc_host<float>(std::max<size_t>(1, cfg.engram_layers.size()) *
-                                          size_t(kDs41VerifyMax) * size_t(engram_width));
+                                          engram_pin_toks() * size_t(engram_width));
         engram_prefetch = std::make_unique<Ds41EngramPrefetcher>(&engram);
         history.reserve(cfg.engram_ngram_size - 1);
     }
@@ -1367,7 +1412,7 @@ void Ds41Cuda::allocate_state() {
     route_scores = alloc(chunk * cfg.n_experts); route_weights = alloc(assign);
     expert_ids = alloc<int>(assign); host_experts.resize(assign);
     decode_asg_ids = alloc<int>(cfg.n_experts_used);
-    pinned_experts = alloc_host<int>(size_t(kDs41VerifyMax) * size_t(cfg.n_experts_used));
+    pinned_experts = alloc_host<int>(size_t(std::max(chunk, kDs41VerifyMax)) * size_t(cfg.n_experts_used));
     pinned_slots = alloc_host<int>(std::max<size_t>(1, local.size()) * size_t(cfg.n_experts_used));
     pinned_asg = alloc_host<int>(std::max<size_t>(1, local.size()) * size_t(cfg.n_experts_used));
     const size_t dmap_tok = size_t(std::max(chunk, kDs41VerifyMax));
@@ -1435,7 +1480,7 @@ Ds41CostBreakdown ds41_cost_breakdown(const GgufFile &g, const Ds41Config &cfg, 
                                   ? uint64_t(tqllm_cuda::ds41_fp4_row_bytes(cfg.head_dim, 16) +
                                              tqllm_cuda::ds41_fp4_row_bytes(cfg.indexer_head_dim, 32))
                                   : row + sizeof(float) * uint64_t(cfg.indexer_head_dim);
-    const uint64_t swa_rows = std::min<uint64_t>(context, uint64_t(cfg.sliding_window) + std::max(kDs41Chunk - 1, kDs41PrefixSlack));
+    const uint64_t swa_rows = uint64_t(ds41_swa_ring_rows(context, cfg.sliding_window, kDs41Chunk, /*prompt_reuse=*/true));
     Ds41CostBreakdown out;
     out.non_expert.assign(cfg.n_layer, swa_row * swa_rows);
     out.exp_slot.assign(cfg.n_layer, 0);

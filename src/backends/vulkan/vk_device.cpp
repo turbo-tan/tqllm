@@ -172,6 +172,12 @@ Buffer Device::host_buffer(size_t bytes) {
     return make(bytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true);
 }
+Buffer Device::gtt_buffer(size_t bytes) {
+    // Write-combined (non-HOST_CACHED) GTT where available: on amdgpu/RADV this clears AMDGPU_PTE_SNOOPED so GPU
+    // weight reads burst directly from DRAM without snooping CPU caches over HyperTransport/PCIe.
+    return make(bytes, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true);
+}
 void Device::release(Buffer & b) {
     if (!b.buffer) return;
     for (size_t i = 0; i < live_.size(); ++i)

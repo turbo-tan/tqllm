@@ -11,6 +11,16 @@
 namespace tqllm {
 struct StateBlob;  // src/kv/conversation_state.hpp
 struct WeightInfo { std::string name; uint8_t dtype; std::vector<uint64_t> shape; uint64_t offset; uint64_t bytes; };
+struct LoadTimings {
+    bool populated = false;
+    double gguf_open_ms = 0.0;
+    double file_read_ms = 0.0;
+    double repack_ms = 0.0;
+    double h2d_upload_ms = 0.0;
+    double host_tier_init_ms = 0.0;
+    double graph_setup_ms = 0.0;
+    double total_load_ms = 0.0;
+};
 class Model {
 public:
     // `slots` > 1: independent sequences sharing the weights (qwen35 GGUF + DFlash drafter), `context` positions each.
@@ -67,6 +77,8 @@ public:
     bool adaptive_depth() const;   // depth 0 to spec_begin: the engine picks each step's drafts
     std::string fit_note() const;  // what the memory fit chose instead of the defaults (KV, context, buffers), or empty
     std::string kernels() const;   // the kernel families the load picked (Inkling-2-Mini CUDA: experts / dense), or empty
+    LoadTimings load_timings() const;
+    bool prompt_cache_enabled() const;
     bool incremental() const;  // spec_begin / spec_advance / spec_finish available (chunked prefill), with or without a drafter
     bool has_chunked_prefill() const;
     bool available() const noexcept;  // false if the engine has lost its layer-split transport

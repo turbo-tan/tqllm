@@ -11,7 +11,7 @@ namespace tqllm {
 namespace muse_detail {
 
 void MuseEngine::set_prompt_images(const std::vector<PromptImage> & images) {
-    mm_pending_.clear();
+    sl().mm_pending.clear();
     if (images.empty()) {
         return;
     }
@@ -74,31 +74,44 @@ void MuseEngine::set_prompt_images(const std::vector<PromptImage> & images) {
     }
     ck(cudaStreamSynchronize(cur().stream));
     host_stage_busy_ = false;
-    mm_pending_ = std::move(pending);
+    sl().mm_pending = std::move(pending);
+}
+
+void MuseEngine::set_continuation(int phase) {
+    continuation_ = phase;
+    if (phase == 0) {
+        for (auto & st : slot_) {
+            if (st.gen.done) {
+                st.held_seq.clear();
+                st.held_plen = 0;
+                st.cont_committed = 0;
+            }
+        }
+    }
 }
 
 uint32_t MuseEngine::prefix_reuse(int s, const std::vector<uint32_t> & p,
                                   const std::vector<PromptImage> & images) const {
-    if (!images.empty() || swa_ring_ > 0 || !mm_pending_.empty()) {
+    if (s < 0 || s >= slots_ || !images.empty() || !sl(s).mm_pending.empty()) {
         return 0u;
     }
     return prefix_reuse(s, p);
 }
 
 bool MuseEngine::share_kept(const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) {
-    if (!images.empty() || swa_ring_ > 0 || !mm_pending_.empty()) {
+    if (!images.empty() || swa_ring_ > 0 || !sl().mm_pending.empty()) {
         return false;
     }
     return Engine::share_kept(p, images);
 }
 
 bool MuseEngine::has_active_images_in_range(uint32_t pos, int n) const {
-    if (n <= 0 || mm_pending_.empty()) {
+    if (n <= 0 || sl().mm_pending.empty()) {
         return false;
     }
     const uint64_t beg = pos;
     const uint64_t end = beg + uint64_t(n);
-    for (const auto & im : mm_pending_) {
+    for (const auto & im : sl().mm_pending) {
         const uint64_t im_beg = im.at;
         const uint64_t im_end = im_beg + uint64_t(im.nx) * uint64_t(im.ny);
         if (beg < im_end && im_beg < end) {
@@ -109,13 +122,13 @@ bool MuseEngine::has_active_images_in_range(uint32_t pos, int n) const {
 }
 
 void MuseEngine::apply_chunk_images(uint32_t pos, int n, bf16 * x) {
-    if (n <= 0 || mm_pending_.empty() || !mm_img_.p || !x) {
+    if (n <= 0 || sl().mm_pending.empty() || !mm_img_.p || !x) {
         return;
     }
     const uint64_t chunk_beg = pos;
     const uint64_t chunk_end = chunk_beg + uint64_t(n);
     const size_t H = size_t(hp.n_embd);
-    for (const auto & im : mm_pending_) {
+    for (const auto & im : sl().mm_pending) {
         const uint64_t im_beg = im.at;
         const uint64_t im_end = im_beg + uint64_t(im.nx) * uint64_t(im.ny);
         const uint64_t ov_beg = std::max(chunk_beg, im_beg);

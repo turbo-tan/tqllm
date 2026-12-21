@@ -288,7 +288,11 @@ void NemoChonkCuda::ensure_kv_mapped(int end_rows) {
         try {
             const size_t reserve = std::max(bank_keep_free, kNemoChonkMinDecodeReserve) +
                                    remaining_lazy_vram_pad() + unbuilt_floor_bytes();
-            const size_t fr = device_free_bytes();
+            size_t fr = device_free_bytes();
+            if (fr < need_bytes + reserve) {
+                trim_cuda_mempool();
+                fr = device_free_bytes();
+            }
             if (bank && fr < need_bytes + reserve) {
                 synchronize();
                 const size_t deficit = (need_bytes + reserve) - fr;

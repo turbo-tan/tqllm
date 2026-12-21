@@ -27,6 +27,8 @@ struct Engine {
     // set by an engine that is one rank of --split layer: Model wraps it in a LockstepEngine over this channel
     std::shared_ptr<ByteChannel> lockstep_channel; int lockstep_rank = 0;
     std::string note;  // what the load chose instead of the defaults or the asked mode (empty: none); Model::fit_note, /health
+    LoadTimings load_timings{};
+    virtual bool prompt_cache_enabled() const { return false; }
     // step / verify / commit / logits: the token-by-token path. Speculative-only engines (Metal) decode through
     // spec_begin / spec_advance and keep these defaults.
     // One token at `pos`. With `sample`, runs the LM head and returns the greedy next token (one host sync);
@@ -209,11 +211,12 @@ std::unique_ptr<Engine> make_inkling2_engine(const std::string & dir, uint32_t c
                                             bool self_spec = false, const std::string & self_draft_adapter = {});
 // Nanbeige4.x (HF folder, NanbeigeForCausalLM), src/models/nanbeige/nanbeige4; BF16, one slot
 std::unique_ptr<Engine> make_nanbeige_engine(const std::string & path, const std::string & tokenizer, uint32_t context);
-// Muse family (GGUF arch muse-glimmer / muse-spark), src/models/muse/glimmer; BF16/FP16 dense path, one slot
+// Muse family (GGUF arch muse-glimmer / muse-spark), src/models/muse/glimmer; BF16/FP16/TQT/FQ4/NVFP4 dense path, --np slots
 bool is_muse_gguf(const std::string & path);
 std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
                                          const std::string & draft = {}, const std::string & kv_format = {},
-                                         bool split_layers = false, const std::vector<uint32_t> & split_at = {});
+                                         bool split_layers = false, const std::vector<uint32_t> & split_at = {},
+                                         bool split_tp = false, int slots = 1);
 // tensor parallelism over linked boxes: world ranks, rank 0 at peer:port (rank 0 listens there for the others)
 struct TpConfig { int rank = 0, world = 1; std::string peer; int port = 29600; };
 // draft: a DFlash2 GGUF (-md); slots: --np; tp: tensor parallel over boxes (rank 0 serves, rank 1 runs glm-gpu --tp-rank 1)

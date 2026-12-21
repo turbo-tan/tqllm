@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -237,6 +238,94 @@ char ** environment() {
 #else
     return environ;
 #endif
+}
+
+static void mkdirs_0700(const std::string & dir) {
+    if (dir.empty()) throw std::runtime_error("write_user_only_atomic: empty directory");
+    size_t pos = (dir[0] == '/') ? 1 : 0;
+    while (pos <= dir.size()) {
+        const size_t slash = dir.find('/', pos);
+        const std::string sub = (slash == std::string::npos) ? dir : dir.substr(0, slash);
+        if (!sub.empty()) {
+            struct stat pst{};
+            if (stat(sub.c_str(), &pst) != 0 || !S_ISDIR(pst.st_mode)) {
+                if (mkdir(sub.c_str(), 0700) != 0 && errno != EEXIST) {
+                    throw std::runtime_error("mkdir " + sub + ": " + std::string(std::strerror(errno)));
+                }
+            }
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    struct stat st{};
+    if (lstat(dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) {
+        throw std::runtime_error("not a directory (or symlink): " + dir);
+    }
+    if (chmod(dir.c_str(), 0700) != 0) {
+        throw std::runtime_error("chmod 0700 " + dir + ": " + std::string(std::strerror(errno)));
+    }
+}
+
+void write_user_only_atomic(const std::string & dir, const std::string & filename, const std::string & content) {
+    if (filename.empty() || filename.find('/') != std::string::npos) {
+        throw std::runtime_error("write_user_only_atomic: invalid filename " + filename);
+    }
+    mkdirs_0700(dir);
+    static std::atomic<uint64_t> seq{0};
+    const std::string target = dir + "/" + filename;
+    const std::string tmp = dir + "/." + filename + ".tmp." + std::to_string(getpid()) + "." +
+                            std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+    int flags = O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    const int fd = open(tmp.c_str(), flags, 0600);
+    if (fd < 0) {
+        throw std::runtime_error("open temp " + tmp + ": " + std::string(std::strerror(errno)));
+    }
+    if (fchmod(fd, 0600) != 0) {
+        const int err = errno;
+        close(fd);
+        unlink(tmp.c_str());
+        throw std::runtime_error("fchmod 0600 " + tmp + ": " + std::string(std::strerror(err)));
+    }
+    size_t done = 0;
+    while (done < content.size()) {
+        const ssize_t w = write(fd, content.data() + done, content.size() - done);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            const int err = errno;
+            close(fd);
+            unlink(tmp.c_str());
+            throw std::runtime_error("write " + tmp + ": " + std::string(std::strerror(err)));
+        }
+        done += size_t(w);
+    }
+    if (fsync(fd) != 0) {
+        const int err = errno;
+        close(fd);
+        unlink(tmp.c_str());
+        throw std::runtime_error("fsync " + tmp + ": " + std::string(std::strerror(err)));
+    }
+    if (close(fd) != 0) {
+        const int err = errno;
+        unlink(tmp.c_str());
+        throw std::runtime_error("close " + tmp + ": " + std::string(std::strerror(err)));
+    }
+    if (std::rename(tmp.c_str(), target.c_str()) != 0) {
+        const int err = errno;
+        unlink(tmp.c_str());
+        throw std::runtime_error("rename " + tmp + " -> " + target + ": " + std::string(std::strerror(err)));
+    }
+    const int dfd = open(dir.c_str(), O_RDONLY | O_CLOEXEC);
+    if (dfd >= 0) {
+        (void) fsync(dfd);
+        close(dfd);
+    }
+}
+
+bool unlink_file(const std::string & path) noexcept {
+    return !path.empty() && unlink(path.c_str()) == 0;
 }
 
 }  // namespace tqllm::os

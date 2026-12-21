@@ -20,7 +20,24 @@ __global__ void __launch_bounds__(256) quant_rows_k(const __half * in, int cols,
     const int r = blockIdx.x;
     const __half * row = in + size_t(r) * ld_in;
     float m = 0.f;
-    for (int c = threadIdx.x; c < cols; c += 256) m = fmaxf(m, fabsf(__half2float(row[c])));
+    const bool vec8 = ((cols & 7) == 0 && (ld_in & 7) == 0 &&
+                       (reinterpret_cast<uintptr_t>(in) & 15u) == 0u &&
+                       (reinterpret_cast<uintptr_t>(out) & 7u) == 0u);
+    if (vec8) {
+        const int c8 = cols >> 3;
+        const uint4 * row4 = reinterpret_cast<const uint4 *>(row);
+        for (int i = threadIdx.x; i < c8; i += 256) {
+            const uint4 u = row4[i];
+            const __half2 * h2 = reinterpret_cast<const __half2 *>(&u);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f = __half22float2(h2[e]);
+                m = fmaxf(m, fmaxf(fabsf(f.x), fabsf(f.y)));
+            }
+        }
+    } else {
+        for (int c = threadIdx.x; c < cols; c += 256) m = fmaxf(m, fabsf(__half2float(row[c])));
+    }
     __shared__ float red[8];
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
     if (threadIdx.x % 32 == 0) red[threadIdx.x / 32] = m;
@@ -34,7 +51,25 @@ __global__ void __launch_bounds__(256) quant_rows_k(const __half * in, int cols,
     const float sc = red[0] > 0.f ? red[0] / 127.f : 1.f, inv = 1.f / sc;
     if (threadIdx.x == 0) scale[r] = sc;
     int8_t * o = out + size_t(r) * cols;
-    for (int c = threadIdx.x; c < cols; c += 256) o[c] = int8_t(__float2int_rn(fminf(fmaxf(__half2float(row[c]) * inv, -127.f), 127.f)));
+    if (vec8) {
+        const int c8 = cols >> 3;
+        const uint4 * row4 = reinterpret_cast<const uint4 *>(row);
+        uint2 * o2 = reinterpret_cast<uint2 *>(o);
+        for (int i = threadIdx.x; i < c8; i += 256) {
+            const uint4 u = row4[i];
+            const __half2 * h2 = reinterpret_cast<const __half2 *>(&u);
+            int8_t q[8];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f = __half22float2(h2[e]);
+                q[e * 2 + 0] = int8_t(__float2int_rn(fminf(fmaxf(f.x * inv, -127.f), 127.f)));
+                q[e * 2 + 1] = int8_t(__float2int_rn(fminf(fmaxf(f.y * inv, -127.f), 127.f)));
+            }
+            o2[i] = *reinterpret_cast<const uint2 *>(q);
+        }
+    } else {
+        for (int c = threadIdx.x; c < cols; c += 256) o[c] = int8_t(__float2int_rn(fminf(fmaxf(__half2float(row[c]) * inv, -127.f), 127.f)));
+    }
 }
 
 // quant_rows_k with column factors: row r of in * cm (MUL) or / cm (!MUL), quantised with its own amax/127
@@ -131,6 +166,100 @@ __global__ void i32_scaled_k(const int32_t * c, T * out, int ldo, const float * 
     else if constexpr (sizeof(T) == 2 && std::is_same_v<T, __half>) out[i] = __float2half(v);
     else out[i] = __float2bfloat16(v);
 }
+
+__global__ void __launch_bounds__(256) i32_scaled_f32_vec4_k(
+        const int32_t * __restrict__ c, float * __restrict__ out, int ldo4,
+        const float * __restrict__ sw, const float * __restrict__ sx) {
+    const int n4 = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int m = int(blockIdx.y);
+    if (n4 >= ldo4) return;
+    const size_t idx4 = size_t(m) * size_t(ldo4) + size_t(n4);
+    const int4 cv = reinterpret_cast<const int4 *>(c)[idx4];
+    const float4 sv = reinterpret_cast<const float4 *>(sw)[n4];
+    const float xm = sx[m];
+    reinterpret_cast<float4 *>(out)[idx4] = make_float4(
+        float(cv.x) * sv.x * xm, float(cv.y) * sv.y * xm,
+        float(cv.z) * sv.z * xm, float(cv.w) * sv.w * xm);
+}
+
+__global__ void __launch_bounds__(256) i32_scaled_f32_split2_vec4_k(
+        const int32_t * __restrict__ c, float * __restrict__ d0, float * __restrict__ d1,
+        int w0_4, int w1_4, int ldo4, const float * __restrict__ sw, const float * __restrict__ sx) {
+    const int n4 = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int m = int(blockIdx.y);
+    if (n4 >= ldo4) return;
+    const size_t idx4 = size_t(m) * size_t(ldo4) + size_t(n4);
+    const int4 cv = reinterpret_cast<const int4 *>(c)[idx4];
+    const float4 sv = reinterpret_cast<const float4 *>(sw)[n4];
+    const float xm = sx[m];
+    const float4 v = make_float4(
+        float(cv.x) * sv.x * xm, float(cv.y) * sv.y * xm,
+        float(cv.z) * sv.z * xm, float(cv.w) * sv.w * xm);
+    if (n4 < w0_4) reinterpret_cast<float4 *>(d0)[size_t(m) * size_t(w0_4) + size_t(n4)] = v;
+    else reinterpret_cast<float4 *>(d1)[size_t(m) * size_t(w1_4) + size_t(n4 - w0_4)] = v;
+}
+
+__global__ void __launch_bounds__(256) i32_scaled_f32_split3_vec4_k(
+        const int32_t * __restrict__ c, float * __restrict__ d0, float * __restrict__ d1, float * __restrict__ d2,
+        int w0_4, int w1_4, int w2_4, int o1_4, int o2_4, int ldo4,
+        const float * __restrict__ sw, const float * __restrict__ sx) {
+    const int n4 = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int m = int(blockIdx.y);
+    if (n4 >= ldo4) return;
+    const size_t idx4 = size_t(m) * size_t(ldo4) + size_t(n4);
+    const int4 cv = reinterpret_cast<const int4 *>(c)[idx4];
+    const float4 sv = reinterpret_cast<const float4 *>(sw)[n4];
+    const float xm = sx[m];
+    const float4 v = make_float4(
+        float(cv.x) * sv.x * xm, float(cv.y) * sv.y * xm,
+        float(cv.z) * sv.z * xm, float(cv.w) * sv.w * xm);
+    if (n4 < o1_4) reinterpret_cast<float4 *>(d0)[size_t(m) * size_t(w0_4) + size_t(n4)] = v;
+    else if (n4 < o2_4) reinterpret_cast<float4 *>(d1)[size_t(m) * size_t(w1_4) + size_t(n4 - o1_4)] = v;
+    else reinterpret_cast<float4 *>(d2)[size_t(m) * size_t(w2_4) + size_t(n4 - o2_4)] = v;
+}
+
+__global__ void __launch_bounds__(256) i32_scaled_f32_split4_vec4_k(
+        const int32_t * __restrict__ c,
+        float * __restrict__ d0, float * __restrict__ d1, float * __restrict__ d2, float * __restrict__ d3,
+        int w0_4, int w1_4, int w2_4, int w3_4, int o1_4, int o2_4, int o3_4, int ldo4,
+        const float * __restrict__ sw, const float * __restrict__ sx) {
+    const int n4 = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const int m = int(blockIdx.y);
+    if (n4 >= ldo4) return;
+    const size_t idx4 = size_t(m) * size_t(ldo4) + size_t(n4);
+    const int4 cv = reinterpret_cast<const int4 *>(c)[idx4];
+    const float4 sv = reinterpret_cast<const float4 *>(sw)[n4];
+    const float xm = sx[m];
+    const float4 v = make_float4(
+        float(cv.x) * sv.x * xm, float(cv.y) * sv.y * xm,
+        float(cv.z) * sv.z * xm, float(cv.w) * sv.w * xm);
+    if (n4 < o1_4) reinterpret_cast<float4 *>(d0)[size_t(m) * size_t(w0_4) + size_t(n4)] = v;
+    else if (n4 < o2_4) reinterpret_cast<float4 *>(d1)[size_t(m) * size_t(w1_4) + size_t(n4 - o1_4)] = v;
+    else if (n4 < o3_4) reinterpret_cast<float4 *>(d2)[size_t(m) * size_t(w2_4) + size_t(n4 - o2_4)] = v;
+    else reinterpret_cast<float4 *>(d3)[size_t(m) * size_t(w3_4) + size_t(n4 - o3_4)] = v;
+}
+
+struct Int8SplitPlan {
+    float * dst[Int8SplitDesc::kMax]{};
+    int width[Int8SplitDesc::kMax]{};
+    int off[Int8SplitDesc::kMax + 1]{};
+    int count = 0;
+};
+
+__global__ void __launch_bounds__(256) i32_scaled_f32_split_k(
+        const int32_t * __restrict__ c, Int8SplitPlan plan, int ldo,
+        const float * __restrict__ sw, const float * __restrict__ sx) {
+    const int m = int(blockIdx.y);
+    const int n = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (n >= ldo) return;
+    const float v = float(c[size_t(m) * size_t(ldo) + size_t(n)]) * sw[n] * sx[m];
+    for (int k = 0; k < plan.count; ++k) {
+        if (n < plan.off[k + 1]) {
+            plan.dst[k][size_t(m) * size_t(plan.width[k]) + size_t(n - plan.off[k])] = v;
+            return;
+        }
+    }
+}
 }  // namespace
 
 void int8_quant_rows(const __half * in, int rows, int cols, int ld_in, int8_t * out, float * scale, cudaStream_t s) {
@@ -150,7 +279,56 @@ void int8_i32_to_h_scaled(const int32_t * c, __half * out, int ntok, int ldo, co
     if (ntok > 0 && ldo > 0) i32_scaled_k<__half><<<dim3((ldo + 255) / 256, ntok), 256, 0, s>>>(c, out, ldo, sw, sx);
 }
 void int8_i32_to_f32_scaled(const int32_t * c, float * out, int ntok, int ldo, const float * sw, const float * sx, cudaStream_t s) {
-    if (ntok > 0 && ldo > 0) i32_scaled_k<float><<<dim3((ldo + 255) / 256, ntok), 256, 0, s>>>(c, out, ldo, sw, sx);
+    if (ntok <= 0 || ldo <= 0) return;
+    if ((ldo & 3) == 0 && (reinterpret_cast<uintptr_t>(c) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(out) & 15u) == 0 && (reinterpret_cast<uintptr_t>(sw) & 15u) == 0) {
+        const int ldo4 = ldo >> 2;
+        i32_scaled_f32_vec4_k<<<dim3((ldo4 + 255) / 256, ntok), 256, 0, s>>>(c, out, ldo4, sw, sx);
+        return;
+    }
+    i32_scaled_k<float><<<dim3((ldo + 255) / 256, ntok), 256, 0, s>>>(c, out, ldo, sw, sx);
+}
+
+void int8_i32_to_f32_scaled_split(const int32_t * c, const Int8SplitDesc & splits, int ntok, int ldo,
+                                  const float * sw, const float * sx, cudaStream_t s) {
+    if (ntok <= 0 || ldo <= 0 || splits.count <= 0 || splits.count > Int8SplitDesc::kMax) return;
+    Int8SplitPlan plan;
+    plan.count = splits.count;
+    plan.off[0] = 0;
+    bool ok4 = ((ldo & 3) == 0) && ((reinterpret_cast<uintptr_t>(c) & 15u) == 0) &&
+               ((reinterpret_cast<uintptr_t>(sw) & 15u) == 0);
+    for (int k = 0; k < splits.count; ++k) {
+        plan.dst[k] = splits.dst[k];
+        plan.width[k] = splits.width[k];
+        plan.off[k + 1] = plan.off[k] + splits.width[k];
+        if ((splits.width[k] & 3) != 0 || (reinterpret_cast<uintptr_t>(splits.dst[k]) & 15u) != 0) ok4 = false;
+    }
+    if (plan.off[splits.count] != ldo)
+        throw std::invalid_argument("int8_i32_to_f32_scaled_split: split width sum != ldo");
+    if (ok4) {
+        const int ldo4 = ldo >> 2;
+        const dim3 grid{unsigned((ldo4 + 255) / 256), unsigned(ntok)};
+        if (splits.count == 2) {
+            i32_scaled_f32_split2_vec4_k<<<grid, 256, 0, s>>>(
+                c, plan.dst[0], plan.dst[1], plan.width[0] >> 2, plan.width[1] >> 2, ldo4, sw, sx);
+            return;
+        }
+        if (splits.count == 3) {
+            i32_scaled_f32_split3_vec4_k<<<grid, 256, 0, s>>>(
+                c, plan.dst[0], plan.dst[1], plan.dst[2],
+                plan.width[0] >> 2, plan.width[1] >> 2, plan.width[2] >> 2,
+                plan.off[1] >> 2, plan.off[2] >> 2, ldo4, sw, sx);
+            return;
+        }
+        if (splits.count == 4) {
+            i32_scaled_f32_split4_vec4_k<<<grid, 256, 0, s>>>(
+                c, plan.dst[0], plan.dst[1], plan.dst[2], plan.dst[3],
+                plan.width[0] >> 2, plan.width[1] >> 2, plan.width[2] >> 2, plan.width[3] >> 2,
+                plan.off[1] >> 2, plan.off[2] >> 2, plan.off[3] >> 2, ldo4, sw, sx);
+            return;
+        }
+    }
+    i32_scaled_f32_split_k<<<dim3((ldo + 255) / 256, ntok), 256, 0, s>>>(c, plan, ldo, sw, sx);
 }
 
 bool Int8Gemm::supported() { return tqllm::has_mma_m16n8(); }
@@ -224,7 +402,8 @@ void Int8Gemm::matmul(int rows, int k, int tok, int32_t * y, int ldo, cudaStream
         // inside a CUDA graph capture (verify steps) nothing may synchronise: keep the heuristic's first pick for this shape
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(s, &cap);
-        for (int i = 0; i < nh && cap == cudaStreamCaptureStatusNone; ++i) {
+        const int try_n = std::min(nh, 3);
+        for (int i = 0; i < try_n && cap == cudaStreamCaptureStatusNone; ++i) {
             if (cublasLtMatmul(lt_, op, &alpha, w8_, la, x8_, lb, &beta, y, lc, y, lc, &h[i].algo, ws_, ws_bytes_, s) != CUBLAS_STATUS_SUCCESS) continue;
             cudaEventRecord(e0, s);
             const bool ok = cublasLtMatmul(lt_, op, &alpha, w8_, la, x8_, lb, &beta, y, lc, y, lc, &h[i].algo, ws_, ws_bytes_, s) == CUBLAS_STATUS_SUCCESS;

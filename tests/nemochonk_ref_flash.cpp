@@ -1500,7 +1500,13 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
 
         // Real integration test: >= 1 MiB slot_total + >= 64 KiB X3 trellises (O_DIRECT read_slice_body)
         // + 2-class HostExpertTier (X3 trunk + MXFP4 MTP) + AVX2 KH=6 CPU-lane + XW_PMOE_COLS=512 + dedup ring wrap!
-        {
+        // HostExpertTier is intentionally disabled on host-coherent unified-memory GPUs (nemochonk_cuda_load.cpp).
+        int dev_ht = 0, coherent_ht = 0;
+        if (cudaGetDevice(&dev_ht) == cudaSuccess &&
+            cudaDeviceGetAttribute(&coherent_ht, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev_ht) != cudaSuccess) {
+            coherent_ht = 0;
+        }
+        if (!coherent_ht) {
             const fs::path ht_dir = dir / "nemochonk_exl3_hosttier_hf";
             fs::remove_all(ht_dir);
             fs::create_directories(ht_dir);

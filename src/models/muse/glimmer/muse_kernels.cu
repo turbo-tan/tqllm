@@ -1,5 +1,6 @@
 #include "muse_kernels.cuh"
 #include "common.cuh"
+#include "quant_kernels.cuh"
 
 #include <algorithm>
 #include <cfloat>
@@ -816,6 +817,104 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     *reinterpret_cast<float4 *>(rec + 4 + 4 * lane) = make_float4(acc0, acc1, acc2, acc3);
 }
 
+// Fast 128-thread float4-vectorized split-K merge + sigmoid gate for Bf16 / F16Plain (4x fewer threads & loads).
+template <bool IS_BF16>
+__global__ void __launch_bounds__(128) muse_attn_decode_merge_gate_plain_hd128_k(
+    const float * __restrict__ part,
+    const bf16 * __restrict__ gate,
+    size_t gate_stride,
+    void * __restrict__ out,
+    int n_head,
+    int n_splits
+) {
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ alignas(16) float sm_acc[4][128];
+
+    const int h = int(blockIdx.x);
+    const int row = int(blockIdx.y);
+    const int d4 = int(threadIdx.x);  // 0..31 -> d0 = 4 * d4
+    const int p = int(threadIdx.y);   // 0..3
+    const float * h_part = part + (size_t(row) * size_t(n_head) + size_t(h)) * size_t(n_splits) * size_t(kAttnDecodeSplitStride);
+
+    float m = -FLT_MAX;
+    float l = 0.0f;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int s = p; s < n_splits; s += 4) {
+        const float * rec = h_part + size_t(s) * size_t(kAttnDecodeSplitStride);
+        const float li = __ldg(rec + 1);
+        if (li <= 0.0f) continue;
+        const float mi = __ldg(rec);
+        const float m_new = fmaxf(m, mi);
+        const float alpha = (l > 0.0f) ? __expf(m - m_new) : 0.0f;
+        const float beta = __expf(mi - m_new);
+        const float4 v = __ldg(reinterpret_cast<const float4 *>(rec + 4 + 4 * d4));
+        acc.x = acc.x * alpha + beta * v.x;
+        acc.y = acc.y * alpha + beta * v.y;
+        acc.z = acc.z * alpha + beta * v.z;
+        acc.w = acc.w * alpha + beta * v.w;
+        l = l * alpha + beta * li;
+        m = m_new;
+    }
+
+    if (d4 == 0) {
+        sm_m[p] = m;
+        sm_l[p] = l;
+    }
+    *reinterpret_cast<float4 *>(&sm_acc[p][4 * d4]) = acc;
+    __syncthreads();
+
+    if (p != 0) return;
+
+    float gm = -FLT_MAX;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        if (sm_l[q] > 0.0f) gm = fmaxf(gm, sm_m[q]);
+    }
+    float gl = 0.0f;
+    float4 gacc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const float lq = sm_l[q];
+        if (lq > 0.0f) {
+            const float w = __expf(sm_m[q] - gm);
+            gl += w * lq;
+            const float4 sq = *reinterpret_cast<const float4 *>(&sm_acc[q][4 * d4]);
+            gacc.x += w * sq.x;
+            gacc.y += w * sq.y;
+            gacc.z += w * sq.z;
+            gacc.w += w * sq.w;
+        }
+    }
+
+    const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+    const size_t idx0 = (size_t(row) * size_t(n_head) + size_t(h)) * 128u + size_t(4 * d4);
+    const size_t g0 = size_t(row) * gate_stride + size_t(h) * 128u + size_t(4 * d4);
+    const uint2 gv = __ldg(reinterpret_cast<const uint2 *>(gate + g0));
+    const bf16 * gb = reinterpret_cast<const bf16 *>(&gv);
+    const float gs[4] = {gacc.x, gacc.y, gacc.z, gacc.w};
+    uint2 out_u2{};
+    if constexpr (IS_BF16) {
+        bf16 * ob = reinterpret_cast<bf16 *>(&out_u2);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float a = __bfloat162float(__float2bfloat16_rn(gs[j] * inv_l));
+            const float sig = 1.0f / (1.0f + expf(-__bfloat162float(gb[j])));
+            ob[j] = __float2bfloat16_rn(a * sig);
+        }
+        *reinterpret_cast<uint2 *>(static_cast<bf16 *>(out) + idx0) = out_u2;
+    } else {
+        __half * oh = reinterpret_cast<__half *>(&out_u2);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float a = __bfloat162float(__float2bfloat16_rn(gs[j] * inv_l));
+            const float sig = 1.0f / (1.0f + expf(-__bfloat162float(gb[j])));
+            oh[j] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(a * sig)));
+        }
+        *reinterpret_cast<uint2 *>(static_cast<__half *>(out) + idx0) = out_u2;
+    }
+}
+
 // Merges split-K partials in 4 parallel slices, applies sigmoid(gate), and outputs PrepOut directly for o_proj.
 // Grid: n_head CTAs, blockDim = dim3(128, 4) (512 threads).
 template <PrepOut MODE>
@@ -1409,13 +1508,14 @@ void attention_hd128_merge_gate(const float * part, const bf16 * gate, size_t ga
                                 PrepOut mode, cudaStream_t s) {
     const dim3 merge_grid{unsigned(n_head), unsigned(rows)};
     const dim3 merge_block(128u, 4u);
+    const dim3 plain_block(32u, 4u);
     switch (mode) {
         case PrepOut::Bf16:
-            muse_attn_decode_merge_gate_hd128_k<PrepOut::Bf16><<<merge_grid, merge_block, 0, s>>>(
+            muse_attn_decode_merge_gate_plain_hd128_k<true><<<merge_grid, plain_block, 0, s>>>(
                 part, gate, gate_stride, out, n_head, n_splits);
             break;
         case PrepOut::F16Plain:
-            muse_attn_decode_merge_gate_hd128_k<PrepOut::F16Plain><<<merge_grid, merge_block, 0, s>>>(
+            muse_attn_decode_merge_gate_plain_hd128_k<false><<<merge_grid, plain_block, 0, s>>>(
                 part, gate, gate_stride, out, n_head, n_splits);
             break;
         case PrepOut::F16Tq3Rot32:
@@ -1435,30 +1535,28 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
                            int rows, int seq_hint, int n_head, int n_head_kv,
                            float scale, int window, int ring, PrepOut mode, cudaStream_t s) {
     const int gqa = n_head / n_head_kv;
+    const bool tc_ok = muse_dev_has_tc_sm80();
     if (rows > 16) {
-        static const bool tc_ok = [] {
-            int dev = 0, maj = 0;
-            cudaGetDevice(&dev);
-            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-            return maj >= 8;
-        }();
         if (tc_ok) {
-            const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>((rows * gqa + 63) / 64), 1u);
+            const dim3 grid64(static_cast<unsigned>(n_head_kv), static_cast<unsigned>((rows * gqa + 63) / 64), 1u);
+            const dim3 grid128(static_cast<unsigned>(n_head_kv), static_cast<unsigned>((rows * gqa + 127) / 128), 1u);
             switch (mode) {
                 case PrepOut::Bf16:
-                    muse_attn_prefill_tc_hd128_k<PrepOut::Bf16><<<grid, 128, 0, s>>>(
+                    tqllm_dev::prefer_l1(reinterpret_cast<const void *>(muse_attn_prefill_tc_hd128_k<PrepOut::Bf16, 128>), 256);
+                    muse_attn_prefill_tc_hd128_k<PrepOut::Bf16, 128><<<grid128, 256, 0, s>>>(
                         q, kc, vc, nullptr, nullptr, gate, gate_stride, out, dpos, rows, n_head, n_head_kv, scale, window, ring);
                     break;
                 case PrepOut::F16Plain:
-                    muse_attn_prefill_tc_hd128_k<PrepOut::F16Plain><<<grid, 128, 0, s>>>(
+                    tqllm_dev::prefer_l1(reinterpret_cast<const void *>(muse_attn_prefill_tc_hd128_k<PrepOut::F16Plain, 128>), 256);
+                    muse_attn_prefill_tc_hd128_k<PrepOut::F16Plain, 128><<<grid128, 256, 0, s>>>(
                         q, kc, vc, nullptr, nullptr, gate, gate_stride, out, dpos, rows, n_head, n_head_kv, scale, window, ring);
                     break;
                 case PrepOut::F16Tq3Rot32:
-                    muse_attn_prefill_tc_hd128_k<PrepOut::F16Tq3Rot32><<<grid, 128, 0, s>>>(
+                    muse_attn_prefill_tc_hd128_k<PrepOut::F16Tq3Rot32><<<grid64, 128, 0, s>>>(
                         q, kc, vc, nullptr, nullptr, gate, gate_stride, out, dpos, rows, n_head, n_head_kv, scale, window, ring);
                     break;
                 case PrepOut::F16Tq4Rot128:
-                    muse_attn_prefill_tc_hd128_k<PrepOut::F16Tq4Rot128><<<grid, 128, 0, s>>>(
+                    muse_attn_prefill_tc_hd128_k<PrepOut::F16Tq4Rot128><<<grid64, 128, 0, s>>>(
                         q, kc, vc, nullptr, nullptr, gate, gate_stride, out, dpos, rows, n_head, n_head_kv, scale, window, ring);
                     break;
             }
@@ -1487,6 +1585,17 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
     }
 
     const int eff_seq = (window > 0 && seq_hint > window) ? window : std::max(1, seq_hint);
+    if (tc_ok) {
+        const int q_blocks = (rows * gqa + 63) / 64;
+        const int n_splits = (n_head >= 32)
+            ? ((window > 0) ? std::clamp((eff_seq + 63) / 64, 4, 20) : std::clamp((eff_seq + 63) / 64, 4, 24))
+            : ((window > 0) ? std::clamp((eff_seq + 255) / 256, 4, 8) : std::clamp((eff_seq + 63) / 64, 4, 24));
+        const dim3 tc_grid{static_cast<unsigned>(n_splits), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(q_blocks)};
+        muse_attn_decode_tc_split_hd128_k<64, 32, 16, 16><<<tc_grid, 128, 0, s>>>(
+            q, kc, vc, nullptr, nullptr, part, dpos, rows, n_head, n_head_kv, n_splits, scale, window, ring);
+        attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
+        return;
+    }
     if (muse_dev_is_sm70() && (rows >= 2 || eff_seq > 1024)) {
         const int q_blocks = (rows * gqa + 31) / 32;
         const int n_splits = (window > 0)

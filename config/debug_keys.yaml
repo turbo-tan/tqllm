@@ -302,6 +302,9 @@ keys:
   - name: prefill_path
     value: "old"
     doc: "Qwen3.5: the previous prefill weight path (A/B)"
+  - name: nc_place_trace
+    value: ""
+    doc: "NemoChonk: one stderr line per routed-MoE call with the expert placement (VRAM hit, sync promote, GPU scratch, CPU lane, async promote) for determinism diffs"
   - name: profile
     value: ""
     doc: "spec round phases"

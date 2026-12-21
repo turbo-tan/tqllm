@@ -1,0 +1,62 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// y[row] (+)= W[row] . xr for TQT (KB=8, type 306) and TQT3 (KB=6, type 308) in split layout (vk_layout.hpp),
+// ROWS rows per workgroup. `xr` is pre-rotated by Tq4Rot128. Lane t walks 32-weight segments t, t + 64, ...
+#include "common.glsl"
+#include "tqt.glsl"
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer W { uint w32[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer W4 { uvec4 w4[]; };
+layout(push_constant) uniform Push { uint cols, rows, d_word, accumulate; } p;
+shared float red[8];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+    const uint segs = p.cols / 32u, blocks = p.cols / 128u;
+    const uint row0 = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * ROWS;
+    float acc[ROWS];
+    for (uint r = 0u; r < ROWS; ++r) acc[r] = 0.0;
+    for (uint s = t; s < segs; s += 64u) {
+        vec4 xv[8];
+        for (uint k = 0u; k < 8u; ++k) xv[k] = x4[s * 8u + k];
+        const uint nx_s = (s & ~3u) | ((s + 1u) & 3u);
+        for (uint r = 0u; r < ROWS; ++r) {
+            const uint row = min(row0 + r, p.rows - 1u);
+            const uint blk = row * blocks + (s >> 2);
+            const float d = unpackHalf2x16(w32[p.d_word + (blk >> 1)] >> (16u * (blk & 1u))).x;
+            float sum = 0.0;
+#if KB == 8
+            const uvec4 q = w4[row * segs + s];
+            const uint nx = w32[(row * segs + nx_s) * 4u];
+            const uint e[5] = uint[5](q.x, q.y, q.z, q.w, nx);
+            for (uint k = 0u; k < 4u; ++k) {
+                const vec2 p0 = tqt_pair(e[k]);
+                const vec2 p1 = tqt_pair((e[k] >> 8u) | (e[k + 1u] << 24u));
+                const vec2 p2 = tqt_pair((e[k] >> 16u) | (e[k + 1u] << 16u));
+                const vec2 p3 = tqt_pair((e[k] >> 24u) | (e[k + 1u] << 8u));
+                sum += dot(vec4(p0, p1), xv[2u * k]);
+                sum += dot(vec4(p2, p3), xv[2u * k + 1u]);
+            }
+#else
+            const uint b0 = (row * segs + s) * 3u;
+            const uint e[4] = uint[4](w32[b0], w32[b0 + 1u], w32[b0 + 2u], w32[(row * segs + nx_s) * 3u]);
+            for (uint k = 0u; k < 8u; ++k) {
+                const uint oa = 12u * k, ia = oa >> 5, sha = oa & 31u;
+                const uint wa = (sha == 0u) ? e[ia] : ((e[ia] >> sha) | (e[ia + 1u] << (32u - sha)));
+                const uint ob = oa + 6u, ib = ob >> 5, shb = ob & 31u;
+                const uint wb = (shb == 0u) ? e[ib] : ((e[ib] >> shb) | (e[ib + 1u] << (32u - shb)));
+                sum += dot(vec4(tqt_pair(wa), tqt_pair(wb)), xv[k]);
+            }
+#endif
+            acc[r] = fma(d, sum, acc[r]);
+        }
+    }
+    for (uint r = 0u; r < ROWS; ++r) {
+        const uint row = row0 + r;
+        float total;
+        WG_SUM(acc[r], red, total);
+        if (t == 0u && row < p.rows) y[row] = p.accumulate != 0u ? y[row] + total : total;
+    }
+}

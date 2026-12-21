@@ -160,8 +160,9 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
     else if (a == "--split") {
         const std::string v = value();
         if (v == "layer") o.split_layers = true;
+        else if (v == "tp") o.split_tp = true;
         else if (v == "experts") o.split_experts = true;
-        else throw std::invalid_argument("--split: layer or experts");
+        else throw std::invalid_argument("--split: layer, tp, or experts");
     }
     else if (a == "--split-at") o.split_at = parse_split_at(value());
     else if (a == "--tp-port") { o.tp_port = std::stoi(value()); o.tp_explicit = true; }
@@ -218,11 +219,16 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
         if (v != "on" && v != "off") throw std::invalid_argument("--fit must be on or off");
         o.fit = v == "on";
     } else if (a == "-fitt" || a == "--fit-target") o.fit_target_mb = count(0);
+    else if (a == "--vram-budget") o.vram_budget_mb = count(256);
     else if (a == "-fitc" || a == "--fit-ctx") o.fit_min_ctx = uint32_t(count(256));
     else if (a == "-fitl" || a == "--fit-lossy") {
         const std::string v = value();
         if (v != "on" && v != "off") throw std::invalid_argument("--fit-lossy must be on or off");
         o.fit_lossy = v == "on";
+        o.reduced_context_consented = o.fit_lossy;
+    }
+    else if (a == "--allow-reduced-context") {
+        o.reduced_context_consented = true;
     }
     else if (a == "--slot-reserve") o.slot_reserve_mb = count(0);
     else if (a == "--graph-cache") o.graph_cache = count(1);
@@ -242,7 +248,7 @@ const char * engine_options_usage() {
            "          [--prefill-arena-mb N (3800)] [--dense-cache-mb N (600)] [--prefill-borrow auto|all|N (auto)]\n"
            "          Flash-Next: [--ablate FILE (directional ablation from a TQAB file; docs/reference/options.md)]\n"
            "          Looped models: [--loop-adapter FILE [--loop-passes N] [--loop-cd-omega F]] [--self-spec [--self-draft-adapter FILE]]\n"
-           "          [-fit on|off (on)] [-fitt MiB free after loading (768; 256 under WSL)] [-fitc smallest context the fit may set (4096)] [--mtp (draft with the model's own MTP head; text-only, greedy or sampled, --np 1) (not with -md)] [--no-mtp (disable native MTP where it defaults on, e.g. NemoChonk)] [-fitl on|off (on: pick KV / context / prefill buffers to fit and announce them; off: refuse instead)] [--gemm-rows N (prefill FP16 weight blocks of N rows; 0 whole matrices)]\n"
+           "          [-fit on|off (on)] [-fitt MiB free after loading (768; 256 under WSL)] [--vram-budget MiB hard per-process VRAM ceiling] [-fitc smallest context the fit may set (4096)] [--mtp (draft with the model's own MTP head; text-only, greedy or sampled, --np 1) (not with -md)] [--no-mtp (disable native MTP where it defaults on, e.g. NemoChonk)] [-fitl on|off (on: pick KV / context / prefill buffers to fit and announce them; off: refuse instead)] [--allow-reduced-context] [--gemm-rows N (prefill FP16 weight blocks of N rows; 0 whole matrices)]\n"
            "          [--slot-reserve MiB free per parallel slot (128)] [--graph-cache captured CUDA graphs kept (256)] [--graph-keep-mb MiB: a graph miss also evicts while less is free (384)]\n";
 }
 

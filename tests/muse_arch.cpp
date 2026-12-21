@@ -683,6 +683,232 @@ int main() {
         }
     }
 
+    // 10. Meta modelopt NVFP4 MuseGlimmerForConditionalGeneration + DFlash2DraftModel folder mapping:
+    //     W4A16_NVFP4 embed_tokens/self_attn/lm_head + W4A4 NVFP4 mlp (.input_scale), quantized ViT
+    //     skip when running text-only, GGML_NVFP4G packing, w4a4 KV metadata, and MuseCpu parity.
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / ("tqllm_muse_nvfp4_" + std::to_string(tqllm::os::process_id()));
+        const fs::path nv_dir = base / "target_nvfp4";
+        const fs::path bf_dir = base / "target_bf16_deq";
+        const fs::path df_dir = base / "assistant_nvfp4";
+        fs::remove_all(base);
+        fs::create_directories(nv_dir);
+        fs::create_directories(bf_dir);
+        fs::create_directories(df_dir);
+        struct Cleanup {
+            fs::path p;
+            ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
+        } cleanup{base};
+
+        auto ue4m3_to_f32 = [](uint8_t b) -> float {
+            const uint32_t e = (b >> 3) & 0x0Fu;
+            const uint32_t m = b & 0x07u;
+            if (e == 0u) return std::ldexp(float(m), -9);
+            if (e == 15u && m == 7u) return 0.0f;
+            return std::ldexp(1.0f + float(m) * 0.125f, int(e) - 7);
+        };
+        auto f32_to_ue4m3 = [&](float v) -> uint8_t {
+            if (!(v > 0.0f)) return 0u;
+            uint8_t best = 0u;
+            float best_err = v;
+            for (uint32_t b = 1u; b <= 0x7Eu; ++b) {
+                const float err = std::fabs(ue4m3_to_f32(uint8_t(b)) - v);
+                if (err < best_err) { best_err = err; best = uint8_t(b); }
+            }
+            return best;
+        };
+        auto f32_to_e2m1 = [](float x) -> uint8_t {
+            static const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+            const uint8_t sign = (x < 0.0f) ? 8u : 0u;
+            const float ax = std::fabs(x);
+            uint8_t best = 0u;
+            float best_err = ax;
+            for (uint8_t k = 1u; k < 8u; ++k) {
+                const float err = std::fabs(ax - mag[k]);
+                if (err < best_err) { best_err = err; best = k; }
+            }
+            return uint8_t(sign | best);
+        };
+        auto e2m1_to_f32 = [](uint8_t nib) -> float {
+            static const float tab[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+                                          -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+            return tab[nib & 15u];
+        };
+        auto add_nvfp4 = [&](std::map<std::string, StTensor> & nv,
+                             std::map<std::string, StTensor> * bf,
+                             const std::string & mod, uint64_t rows, uint64_t cols,
+                             uint32_t seed, float amp, bool w4a4) {
+            assert(cols % 128u == 0u);
+            const auto vals = det_values(rows * cols, seed, amp);
+            float amax = 0.0f;
+            for (float v : vals) amax = std::max(amax, std::fabs(v));
+            const float g2 = std::max(amax / (448.0f * 6.0f), 1e-6f);
+            const uint64_t ng = cols / 16u;
+            std::vector<char> qw(size_t(rows * (cols / 2u)), 0);
+            std::vector<char> qs(size_t(rows * ng), 0);
+            std::vector<float> deq(size_t(rows * cols), 0.0f);
+            for (uint64_t r = 0; r < rows; ++r) {
+                for (uint64_t g = 0; g < ng; ++g) {
+                    const float * src = vals.data() + (r * ng + g) * 16u;
+                    float gamax = 0.0f;
+                    for (uint64_t c = 0; c < 16u; ++c) gamax = std::max(gamax, std::fabs(src[c]));
+                    const uint8_t sb = f32_to_ue4m3(gamax / (6.0f * g2));
+                    qs[size_t(r * ng + g)] = char(sb);
+                    const float d = ue4m3_to_f32(sb) * g2;
+                    const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    uint8_t * dst = reinterpret_cast<uint8_t *>(qw.data()) + (r * ng + g) * 8u;
+                    float * dq = deq.data() + (r * ng + g) * 16u;
+                    for (uint64_t j = 0; j < 8u; ++j) {
+                        const uint8_t q0 = f32_to_e2m1(src[2u * j] * inv_d);
+                        const uint8_t q1 = f32_to_e2m1(src[2u * j + 1u] * inv_d);
+                        dst[j] = uint8_t(q0 | (q1 << 4));
+                        dq[2u * j] = e2m1_to_f32(q0) * d;
+                        dq[2u * j + 1u] = e2m1_to_f32(q1) * d;
+                    }
+                }
+            }
+            std::vector<char> g2_bytes(4);
+            std::memcpy(g2_bytes.data(), &g2, 4);
+            nv[mod + ".weight"] = {"U8", {rows, cols / 2u}, std::move(qw)};
+            nv[mod + ".weight_scale"] = {"F8_E4M3", {rows, ng}, std::move(qs)};
+            nv[mod + ".weight_scale_2"] = {"F32", w4a4 ? std::vector<uint64_t>{} : std::vector<uint64_t>{1}, g2_bytes};
+            if (w4a4) {
+                const float isc = 0.05f;
+                std::vector<char> isc_bytes(4);
+                std::memcpy(isc_bytes.data(), &isc, 4);
+                nv[mod + ".input_scale"] = {"F32", {}, std::move(isc_bytes)};
+            }
+            if (bf) {
+                (*bf)[mod + ".weight"] = st_bf16({rows, cols}, deq);
+            }
+        };
+
+        const uint64_t L = 4, H = 128, NH = 2, NKV = 1, HD = 64, FF = 256, V = 16;
+        const uint64_t QD = NH * HD, KD = NKV * HD;
+        const char * cfg_json = R"({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "text_config": {
+                "num_hidden_layers": 4,
+                "vocab_size": 16,
+                "max_position_embeddings": 1048576,
+                "hidden_size": 128,
+                "intermediate_size": 256,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 64,
+                "rms_norm_eps": 1e-5,
+                "post_norm_eps": 1e-8,
+                "sliding_window": 2048,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                "layer_rope_theta": {"sliding_attention": 500000.0, "full_attention": 0},
+                "qk_scale_factor": 3.87,
+                "output_multiplier": 0.19611613513818404,
+                "final_logit_softcapping": 20.0
+            }
+        })";
+        { std::ofstream f1(nv_dir / "config.json"); f1 << cfg_json; }
+        { std::ofstream f2(bf_dir / "config.json"); f2 << cfg_json; }
+
+        std::map<std::string, StTensor> nv_ts, bf_ts;
+        const std::string P = "model.language_model.";
+        add_nvfp4(nv_ts, &bf_ts, P + "embed_tokens", V, H, 21, 0.3f, false);
+        nv_ts[P + "norm.weight"] = st_bf16({H}, std::vector<float>(H, 0.25f));
+        bf_ts[P + "norm.weight"] = st_bf16({H}, std::vector<float>(H, 0.25f));
+        add_nvfp4(nv_ts, &bf_ts, "lm_head", V, H, 22, 0.25f, false);
+        // Quantized MXFP8 ViT tensor present in Meta's NVFP4 checkpoint: text-only load must not fail on F8_E4M3 ViT.
+        nv_ts["model.vision_tower.encoder.layers.0.mlp.fc1.weight"] = {"F8_E4M3", {32, 32}, std::vector<char>(1024, 0)};
+        for (uint64_t l = 0; l < L; ++l) {
+            const std::string s = P + "layers." + std::to_string(l) + ".";
+            const uint32_t b = 300u + uint32_t(l) * 20u;
+            for (const auto & [nm, val] : std::vector<std::pair<std::string, float>>{
+                     {"input_layernorm.weight", 0.1f},
+                     {"post_attention_layernorm.weight", -0.05f},
+                     {"pre_feedforward_layernorm.weight", 0.0f},
+                     {"post_feedforward_layernorm.weight", -0.1f}}) {
+                nv_ts[s + nm] = st_bf16({H}, std::vector<float>(H, val));
+                bf_ts[s + nm] = st_bf16({H}, std::vector<float>(H, val));
+            }
+            add_nvfp4(nv_ts, &bf_ts, s + "self_attn.q_proj", QD, H, b + 1, 0.12f, false);
+            add_nvfp4(nv_ts, &bf_ts, s + "self_attn.k_proj", KD, H, b + 2, 0.12f, false);
+            add_nvfp4(nv_ts, &bf_ts, s + "self_attn.v_proj", KD, H, b + 3, 0.12f, false);
+            add_nvfp4(nv_ts, &bf_ts, s + "self_attn.gate_proj", QD, H, b + 4, 0.12f, false);
+            add_nvfp4(nv_ts, &bf_ts, s + "self_attn.o_proj", H, QD, b + 5, 0.12f, false);
+            add_nvfp4(nv_ts, &bf_ts, s + "mlp.gate_proj", FF, H, b + 6, 0.12f, true);
+            add_nvfp4(nv_ts, &bf_ts, s + "mlp.up_proj", FF, H, b + 7, 0.12f, true);
+            add_nvfp4(nv_ts, &bf_ts, s + "mlp.down_proj", H, FF, b + 8, 0.12f, true);
+        }
+        write_safetensors_file(nv_dir / "model.safetensors", nv_ts);
+        write_safetensors_file(bf_dir / "model.safetensors", bf_ts);
+
+        const GgufFile fnv = gguf_open(nv_dir.string());
+        const GgufFile fbf = gguf_open(bf_dir.string());
+        muse_validate_gguf(fnv);
+        assert(fnv.tensors.at("token_embd.weight").type == GGML_NVFP4G);
+        assert(fnv.tensors.at("output.weight").type == GGML_NVFP4G);
+        assert(fnv.tensors.at("blk.0.ffn_gate.weight").type == GGML_NVFP4G);
+        assert(fnv.tensors.at("blk.0.ffn_down.weight").type == GGML_NVFP4G);
+        assert(fnv.tensors.at("blk.0.ffn_down.weight").bytes == H * (FF / 128u) * 76u);
+        assert(fnv.kv.count("muse-glimmer.blk.0.ffn_gu_w4a4") == 1u);
+        assert(fnv.kv.count("muse-glimmer.blk.0.ffn_down_w4a4") == 1u);
+        assert(fnv.kv.count("muse-glimmer.blk.0.attn_qkvg_w4a4") == 0u);
+        assert(fnv.kv.count("muse-glimmer.blk.0.attn_o_w4a4") == 0u);
+
+        MuseCpu cpu_nv(fnv);
+        MuseCpu cpu_bf(fbf);
+        for (uint32_t tok : {1u, 5u, 9u}) {
+            const auto l_nv = cpu_nv.step(tok);
+            const auto l_bf = cpu_bf.step(tok);
+            for (size_t i = 0; i < V; ++i) {
+                assert(std::fabs(l_nv[i] - l_bf[i]) < 5e-3f);
+            }
+        }
+
+        // Also verify DFlash2DraftModel NVFP4-assistant folder mapping -> GGML_NVFP4G.
+        {
+            {
+                std::ofstream cfg(df_dir / "config.json");
+                cfg << R"({"architectures":["DFlash2DraftModel"],"hidden_size":128,"intermediate_size":256,)"
+                    << R"("num_hidden_layers":2,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":64,)"
+                    << R"("rms_norm_eps":1e-5,"vocab_size":16,"sliding_window":128,)"
+                    << R"("rope_parameters":{"rope_theta":500000.0},)"
+                    << R"("dflash_config":{"block_size":8,"mask_token_id":14,"target_layer_ids":[1,3],)"
+                    << R"("conv_kernel_size":2,"conv_group_size":16,"selector_rank":128,"selector_top_k":16}})";
+            }
+            std::map<std::string, StTensor> df_ts;
+            add_nvfp4(df_ts, nullptr, "fc", H, 2u * H, 401, 0.1f, false);
+            df_ts["hidden_norm.weight"] = st_bf16({H}, std::vector<float>(H, 1.0f));
+            df_ts["norm.weight"] = st_bf16({H}, std::vector<float>(H, 1.0f));
+            df_ts["candidate_selector.hidden_projection.weight"] = st_bf16({H, H}, det_values(H * H, 402, 0.05f));
+            df_ts["candidate_selector.predecessor_codebook"] = st_bf16({V, H}, det_values(V * H, 403, 0.05f));
+            df_ts["candidate_selector.successor_codebook"] = st_bf16({V, H}, det_values(V * H, 404, 0.05f));
+            for (uint64_t l = 0; l < 2; ++l) {
+                const std::string p = "layers." + std::to_string(l) + ".";
+                const uint32_t b = 450u + uint32_t(l) * 20u;
+                df_ts[p + "input_layernorm.weight"] = st_bf16({H}, std::vector<float>(H, 1.0f));
+                df_ts[p + "post_attention_layernorm.weight"] = st_bf16({H}, std::vector<float>(H, 1.0f));
+                df_ts[p + "self_attn.q_norm.weight"] = st_bf16({HD}, std::vector<float>(HD, 1.0f));
+                df_ts[p + "self_attn.k_norm.weight"] = st_bf16({HD}, std::vector<float>(HD, 1.0f));
+                df_ts[p + "attention_conv.base_kernel"] = st_bf16({2, 2, H}, std::vector<float>(4u * H, 0.2f));
+                df_ts[p + "mlp_conv.base_kernel"] = st_bf16({2, 2, H}, std::vector<float>(4u * H, 0.2f));
+                df_ts[p + "attention_conv.kernel_projection.weight"] = st_bf16({32, H}, det_values(32u * H, b + 1, 0.05f));
+                df_ts[p + "mlp_conv.kernel_projection.weight"] = st_bf16({32, H}, det_values(32u * H, b + 2, 0.05f));
+                add_nvfp4(df_ts, nullptr, p + "self_attn.q_proj", QD, H, b + 3, 0.1f, false);
+                add_nvfp4(df_ts, nullptr, p + "self_attn.k_proj", KD, H, b + 4, 0.1f, false);
+                add_nvfp4(df_ts, nullptr, p + "self_attn.v_proj", KD, H, b + 5, 0.1f, false);
+                add_nvfp4(df_ts, nullptr, p + "self_attn.o_proj", H, QD, b + 6, 0.1f, false);
+                add_nvfp4(df_ts, nullptr, p + "mlp.gate_proj", FF, H, b + 7, 0.1f, false);
+                add_nvfp4(df_ts, nullptr, p + "mlp.up_proj", FF, H, b + 8, 0.1f, false);
+                add_nvfp4(df_ts, nullptr, p + "mlp.down_proj", H, FF, b + 9, 0.1f, false);
+            }
+            write_safetensors_file(df_dir / "model.safetensors", df_ts);
+            const GgufFile fdf = gguf_open(df_dir.string());
+            assert(fdf.tensors.at("fc.weight").type == GGML_NVFP4G);
+            assert(fdf.tensors.at("blk.0.attn_q.weight").type == GGML_NVFP4G);
+            assert(fdf.tensors.at("blk.0.ffn_down.weight").type == GGML_NVFP4G);
+        }
+    }
+
     std::printf("test-muse-arch: ALL PASS\n");
     return 0;
 }

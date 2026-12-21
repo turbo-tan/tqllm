@@ -6,7 +6,15 @@
 #include "tp_comm.hpp"
 
 #include <algorithm>
+#include <condition_variable>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
+#include <tuple>
 #include <utility>
 
 namespace tqllm {
@@ -483,13 +491,181 @@ uint32_t NemoChonkCuda::compute_prefix_reuse(const std::vector<uint32_t> & promp
     return pc_shared_prefix(pc_seq, pc_imgs, live_ok, snap_p, sys_p, anchor_p, prompt, cur_imgs);
 }
 
+uint32_t NemoChonkCuda::compute_park_reuse(const std::vector<uint32_t> & prompt,
+                                           const std::vector<ImageSpanKey> & cur_imgs,
+                                           bool need_mtp,
+                                           int * best_idx) const {
+    if (best_idx) *best_idx = -1;
+    if (!prompt_cache_on || tp || unusable || verify_pending.active || pf_session.active) return 0;
+    if (prompt.size() <= 1 || prompt.size() > size_t(capacity) || pc_park.empty()) return 0;
+    uint32_t best_r = 0;
+    uint64_t best_tick = 0;
+    int best_k = -1;
+    for (size_t k = 0; k < pc_park.size(); ++k) {
+        const auto & e = pc_park[k];
+        if (need_mtp && !e.mtp_valid) continue;
+        const uint32_t r = pc_shared_prefix(e.seq, e.imgs, false, uint32_t(e.seq.size()), prompt, cur_imgs);
+        if (r > best_r || (r > 0 && r == best_r && e.lru_tick > best_tick)) {
+            best_r = r;
+            best_tick = e.lru_tick;
+            best_k = int(k);
+        }
+    }
+    if (best_idx) *best_idx = best_k;
+    return best_r;
+}
+
+void NemoChonkCuda::save_to_park(const PrefixSnap & snap) {
+    if (!prompt_cache_on || tp || unusable || snap.pos < 64u || size_t(snap.pos) > pc_seq.size()) return;
+    const uint32_t pos = snap.pos;
+    const auto clipped_imgs = clip_image_spans(pc_imgs, pos);
+
+    // Check if an identical or older-turn prefix of this same conversation already lives in pc_park.
+    int replace_idx = -1;
+    for (size_t k = 0; k < pc_park.size(); ++k) {
+        auto & e = pc_park[k];
+        if (e.seq.size() == size_t(pos) &&
+            std::equal(e.seq.begin(), e.seq.end(), pc_seq.begin()) &&
+            e.imgs == clipped_imgs &&
+            (!snap.mtp_valid || e.mtp_valid)) {
+            e.lru_tick = ++pc_park_clock;
+            return;
+        }
+        if (e.seq.size() < size_t(pos) && e.seq.size() >= 64u &&
+            std::equal(e.seq.begin(), e.seq.end(), pc_seq.begin()) &&
+            image_prefix_limit(e.imgs, clipped_imgs, uint32_t(e.seq.size())) == uint32_t(e.seq.size())) {
+            replace_idx = int(k);
+        }
+    }
+
+    const size_t hd = size_t(cfg.head_dim);
+    const size_t id = size_t(cfg.idx_head_dim);
+    const size_t per_attn_u16 = size_t(pos) * (2u * hd + id);
+    const size_t dsa_u16_total = attn_caches.size() * per_attn_u16;
+    const size_t gdp_f32_total = !gdp_states.empty() ? snap.gdp_elems : 0u;
+    const size_t mtp_f32_total = (mtp.loaded && snap.mtp_valid) ? size_t(cfg.hidden) : 0u;
+    const size_t need_bytes = size_t(pos) * sizeof(uint32_t) +
+                              gdp_f32_total * sizeof(float) +
+                              mtp_f32_total * sizeof(float) +
+                              dsa_u16_total * sizeof(uint16_t);
+    constexpr size_t kMaxParkEntries = 8;
+    constexpr size_t kMaxParkBytes = size_t(512) << 20;
+    constexpr size_t kMinHostFreeReserve = size_t(2) << 30;
+    if (need_bytes > kMaxParkBytes) return;
+    if (host_available_ram_bytes() < kMinHostFreeReserve + need_bytes) return;
+
+    // Ensure any prior async D2H copy into pinned snap.gdp_pinned / snap.mtp_h_pinned has completed before host read.
+    synchronize();
+
+    if (replace_idx >= 0) {
+        pc_park.erase(pc_park.begin() + replace_idx);
+    }
+    auto cur_park_bytes = [&]() {
+        size_t sum = 0;
+        for (const auto & e : pc_park) sum += e.host_bytes();
+        return sum;
+    };
+    while (!pc_park.empty() && (pc_park.size() >= kMaxParkEntries || cur_park_bytes() + need_bytes > kMaxParkBytes)) {
+        auto oldest = std::min_element(pc_park.begin(), pc_park.end(),
+                                       [](const ParkedConv & a, const ParkedConv & b) { return a.lru_tick < b.lru_tick; });
+        pc_park.erase(oldest);
+    }
+
+    ParkedConv entry;
+    entry.seq.assign(pc_seq.begin(), pc_seq.begin() + ptrdiff_t(pos));
+    entry.imgs = clipped_imgs;
+    entry.mtp_valid = snap.mtp_valid;
+    entry.lru_tick = ++pc_park_clock;
+    if (gdp_f32_total > 0 && snap.gdp_ptr()) {
+        entry.gdp.assign(snap.gdp_ptr(), snap.gdp_ptr() + gdp_f32_total);
+    }
+    if (mtp_f32_total > 0 && snap.mtp_h_ptr()) {
+        entry.mtp_h.assign(snap.mtp_h_ptr(), snap.mtp_h_ptr() + mtp_f32_total);
+    }
+    if (dsa_u16_total > 0) {
+        entry.dsa_kv.resize(dsa_u16_total);
+        uint16_t * dst = entry.dsa_kv.data();
+        const size_t k_b = size_t(pos) * hd * sizeof(uint16_t);
+        const size_t ik_b = size_t(pos) * id * sizeof(uint16_t);
+        for (const auto & ac : attn_caches) {
+            nemochonk_check(cudaMemcpyAsync(dst, ac.k, k_b, cudaMemcpyDeviceToHost, s()), "parking DSA K prefix");
+            dst += size_t(pos) * hd;
+            nemochonk_check(cudaMemcpyAsync(dst, ac.v, k_b, cudaMemcpyDeviceToHost, s()), "parking DSA V prefix");
+            dst += size_t(pos) * hd;
+            nemochonk_check(cudaMemcpyAsync(dst, ac.ik, ik_b, cudaMemcpyDeviceToHost, s()), "parking DSA IK prefix");
+            dst += size_t(pos) * id;
+        }
+        synchronize();
+    }
+    pc_park.push_back(std::move(entry));
+}
+
+void NemoChonkCuda::restore_from_park(int park_idx) {
+    if (park_idx < 0 || size_t(park_idx) >= pc_park.size()) return;
+    auto & entry = pc_park[size_t(park_idx)];
+    const uint32_t pos = uint32_t(entry.seq.size());
+    entry.lru_tick = ++pc_park_clock;
+
+    if (!gdp_states.empty() && !entry.gdp.empty()) {
+        const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+        const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+        const float * src = entry.gdp.data();
+        for (auto & gs : gdp_states) {
+            nemochonk_check(cudaMemcpyAsync(gs.conv, src, conv_elems * sizeof(float), cudaMemcpyHostToDevice, s()),
+                            "restoring parked GDP conv");
+            src += conv_elems;
+            nemochonk_check(cudaMemcpyAsync(gs.s, src, s_elems * sizeof(float), cudaMemcpyHostToDevice, s()),
+                            "restoring parked GDP state");
+            src += s_elems;
+        }
+    }
+    if (!attn_caches.empty() && !entry.dsa_kv.empty()) {
+        const size_t hd = size_t(cfg.head_dim);
+        const size_t id = size_t(cfg.idx_head_dim);
+        const uint16_t * src = entry.dsa_kv.data();
+        const size_t k_b = size_t(pos) * hd * sizeof(uint16_t);
+        const size_t ik_b = size_t(pos) * id * sizeof(uint16_t);
+        for (auto & ac : attn_caches) {
+            nemochonk_check(cudaMemcpyAsync(ac.k, src, k_b, cudaMemcpyHostToDevice, s()), "restoring parked DSA K");
+            src += size_t(pos) * hd;
+            nemochonk_check(cudaMemcpyAsync(ac.v, src, k_b, cudaMemcpyHostToDevice, s()), "restoring parked DSA V");
+            src += size_t(pos) * hd;
+            nemochonk_check(cudaMemcpyAsync(ac.ik, src, ik_b, cudaMemcpyHostToDevice, s()), "restoring parked DSA IK");
+            src += size_t(pos) * id;
+        }
+    }
+    bool mtp_restored = false;
+    if (mtp.loaded && entry.mtp_valid && !entry.mtp_h.empty()) {
+        nemochonk_check(cudaMemcpyAsync(mtp.h_prev_last, entry.mtp_h.data(), size_t(cfg.hidden) * sizeof(float),
+                                        cudaMemcpyHostToDevice, s()),
+                        "restoring parked MTP state");
+        mtp.kv_pos = int(pos) - 1;
+        mtp.has_prev_h = true;
+        mtp.pending_toks.clear();
+        mtp_restored = true;
+    }
+    pc_seq = entry.seq;
+    pc_imgs = entry.imgs;
+    save_prefix_snap(pc_snap, pos);
+    pc_snap.mtp_valid = mtp_restored;
+    pc_anchor.pos = 0;
+    pc_anchor.mtp_valid = false;
+    pc_sys.pos = 0;
+    pc_sys.mtp_valid = false;
+}
+
 uint32_t NemoChonkCuda::prefix_reuse(int slot, const std::vector<uint32_t> & prompt) const {
-    return slot == 0 ? compute_prefix_reuse(prompt, {}, mtp_enabled) : 0u;
+    if (slot != 0) return 0u;
+    return std::max(compute_prefix_reuse(prompt, {}, mtp_enabled),
+                    compute_park_reuse(prompt, {}, mtp_enabled));
 }
 
 uint32_t NemoChonkCuda::prefix_reuse(int slot, const std::vector<uint32_t> & prompt,
                                      const std::vector<PromptImage> & images) const {
-    return slot == 0 ? compute_prefix_reuse(prompt, make_image_span_keys(images), mtp_enabled) : 0u;
+    if (slot != 0) return 0u;
+    const auto keys = make_image_span_keys(images);
+    return std::max(compute_prefix_reuse(prompt, keys, mtp_enabled),
+                    compute_park_reuse(prompt, keys, mtp_enabled));
 }
 
 void NemoChonkCuda::spec_abort(int) {
@@ -538,9 +714,10 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         spec_steps = spec_drafted = spec_accepted = 0;
         spec_reject_streak = 0;
         // MTP (when enabled) or SuffixCopy speculative drafting when drafts >= 0.
-        // Default MTP adapts 1..7 on VRAM-heavy full-RAM (tier 0) or 0..6 with cumulative-prob gating (tiers 1..3; override with --draft-max N).
+        // Default MTP adapts 1..7 on VRAM-heavy full-RAM (tier 0) or 0..6 with cumulative-prob gating (tiers 1..3).
+        // When MTP is absent, auto SuffixCopy is disabled under partial VRAM MoE residency (`any_partial_moe`).
         spec_draft_explicit = (drafts > 0);
-        const int def_draft = mtp_enabled ? (kNemoChonkVerifyMax - 1) : 4;
+        const int def_draft = mtp_enabled ? (kNemoChonkVerifyMax - 1) : (any_partial_moe ? 0 : 4);
         spec_draft_limit = (drafts < 0) ? 0
                          : (drafts == 0) ? def_draft
                          : std::min(drafts, kNemoChonkVerifyMax - 1);
@@ -550,7 +727,29 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         const bool need_mtp = mtp_enabled && spec_draft_limit > 0;
 
         uint32_t resume = compute_prefix_reuse(ids, cur_imgs, need_mtp);
-        if (resume > 0) {
+        int park_idx = -1;
+        const uint32_t park_resume = compute_park_reuse(ids, cur_imgs, need_mtp, &park_idx);
+
+        // Before overwriting in-place GPU KV past `min(resume, park_resume)` (or from 0 on a user switch),
+        // park the active conversation's clean prefix snapshot (and shared system prefix if >= 256 tokens) in host RAM.
+        if (prompt_cache_on && !tp) {
+            const uint32_t will_overwrite_from = (park_resume > resume) ? 0u : resume;
+            if (pc_sys.pos >= 256u && pc_sys.pos > will_overwrite_from && (!need_mtp || pc_sys.mtp_valid)) {
+                save_to_park(pc_sys);
+            }
+            if (pc_snap.pos >= 64u && pc_snap.pos > will_overwrite_from && (!need_mtp || pc_snap.mtp_valid)) {
+                save_to_park(pc_snap);
+            }
+        }
+
+        if (park_resume > resume && park_idx >= 0) {
+            // Re-resolve index after save_to_park() may have modified pc_park.
+            const uint32_t r2 = compute_park_reuse(ids, cur_imgs, need_mtp, &park_idx);
+            if (r2 > resume && park_idx >= 0) {
+                restore_from_park(park_idx);
+                resume = r2;
+            }
+        } else if (resume > 0) {
             if (pc_live && valid && resume == uint32_t(pc_seq.size()) && (!need_mtp || mtp_live_ok)) {
                 if (need_mtp && mtp.loaded) mtp_catchup_for_live_resume(resume);
             } else if (resume == pc_snap.pos && (!need_mtp || pc_snap.mtp_valid)) {
@@ -603,6 +802,10 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         mtp_live_ok = false;
         mtp_pending_count = 0;
 
+        std::vector<size_t> boundaries;
+        if (prompt_cache_on) {
+            boundaries = nemochonk_turn_boundaries(ids, tok_inst, tok_inst_end, cur_imgs);
+        }
         auto inside_image = [&](size_t p) {
             for (const auto & im : cur_imgs) {
                 if (uint64_t(im.at) < uint64_t(p) && uint64_t(p) < uint64_t(im.at) + uint64_t(im.count)) return true;
@@ -669,6 +872,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         pf_session.active = true;
         pf_session.prompt = ids;
         pf_session.img_keys = std::move(cur_imgs);
+        pf_session.boundaries = std::move(boundaries);
         pf_session.offset = size_t(resume);
         pf_session.cached = size_t(resume);
         pf_session.sys_target = sys_target;
@@ -911,13 +1115,14 @@ void NemoChonkCuda::log_host_tier_profile() const {
     const int target = (host_tier_target_chunks > 0) ? std::max(attached, host_tier_target_chunks) : host_tier->chunks();
     std::fprintf(stderr,
                  "nemochonk[profile]: blocks %d..%d host_tier=%d/%d chunks (%.2f GiB) "
-                 "hits=%llu misses=%llu (%.1f%%) evict=%llu bypass=%llu dec_disk=%llu io=%.2f GiB\n",
+                 "hits=%llu misses=%llu (%.1f%%) evict=%llu bypass=%llu fences=%llu dec_disk=%llu io=%.2f GiB\n",
                  lo, hi - 1, attached, target,
                  double(host_tier->usable_bytes()) / double(size_t(1) << 30),
                  static_cast<unsigned long long>(ix.hits),
                  static_cast<unsigned long long>(ix.misses), hit_pct,
                  static_cast<unsigned long long>(ix.evictions),
                  static_cast<unsigned long long>(ix.bypassed),
+                 static_cast<unsigned long long>(ix.fences),
                  static_cast<unsigned long long>(decode_disk_misses_total), io_gib);
     if (dec_prof.ram_exps > 0 || dec_prof.disk_exps > 0) {
         std::fprintf(stderr,
@@ -996,10 +1201,11 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               LayerRange range, std::shared_ptr<TpComm> comm,
                                               size_t expert_budget, size_t keep_free,
                                               size_t * planned_experts, size_t host_avail,
-                                              bool enable_mtp, bool prompt_cache, int prefill_int8) {
+                                              bool enable_mtp, bool prompt_cache,
+                                              int prefill_int8, size_t vram_cap_bytes) {
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
                                            expert_budget, keep_free, planned_experts, host_avail,
-                                           enable_mtp, prompt_cache, prefill_int8);
+                                           enable_mtp, prompt_cache, prefill_int8, vram_cap_bytes);
 }
 
 void nemochonk_calibrate_cpu_lane(Engine & engine) {

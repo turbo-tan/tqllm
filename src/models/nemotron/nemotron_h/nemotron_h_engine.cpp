@@ -143,7 +143,8 @@ struct NemotronHEngine final : Engine {
     Mat head_;                // [vocab_size, n_embd]
     std::vector<LayerWeights> layers_;
     bool all_stacked_exps_ = true;
-    bool tiled_experts_enabled_ = false;
+    bool tiled_experts_acquired_ = false;
+    bool tiled_experts_mode_ = false;
     bool decode_warmed_ = false;
     cudaGraph_t decode_graphs_[kDecodeGraphBuckets]{};
     cudaGraphExec_t decode_execs_[kDecodeGraphBuckets]{};
@@ -154,7 +155,7 @@ struct NemotronHEngine final : Engine {
     std::vector<Buf> kc_, vc_;     // BF16 [context_, kv_dim]
 
     // Activation & matmul scratch buffers
-    Buf x_, norm_, norm_h_, norm_q8_, norm_ds_, act_q8_, act_ds_, proj_, logits_, head_bf16_, amax_, dpos_, tokens_;
+    Buf x_, norm_, norm_h_, norm_q8_, norm_ds_, act_q8_, act_ds_, proj_, logits_, vlog_, head_bf16_, amax_, dpos_, tokens_;
     int * h_pos_ = nullptr;
     uint32_t * h_tokens_ = nullptr;
     Buf x_half_, y_half_, w_scratch_h_;
@@ -224,6 +225,10 @@ struct NemotronHEngine final : Engine {
             reset_mamba_states();
             ck(cudaStreamSynchronize(stream));
         } catch (...) {
+            if (tiled_experts_acquired_) {
+                tqllm_cuda::release_tiled_experts(tiled_experts_mode_);
+                tiled_experts_acquired_ = false;
+            }
             if (h_pos_) {
                 cudaFreeHost(h_pos_);
                 h_pos_ = nullptr;
@@ -257,8 +262,8 @@ struct NemotronHEngine final : Engine {
 
     ~NemotronHEngine() override {
         destroy_decode_graphs();
-        if (tiled_experts_enabled_) {
-            tqllm_cuda::set_tiled_experts(false);
+        if (tiled_experts_acquired_) {
+            tqllm_cuda::release_tiled_experts(tiled_experts_mode_);
         }
         if (h_pos_) {
             cudaFreeHost(h_pos_);
@@ -508,7 +513,8 @@ struct NemotronHEngine final : Engine {
             }
         }
 
-        // Tile 128-column-aligned stacked MoE expert banks only for non-dp4a formats (Q8E/U5H/U5S decode via untiled dp4a).
+        // Tile 128-column-aligned stacked MoE expert banks only when every tileable u4h bank can be tiled
+        // (Q8E/U5H/U5S decode via untiled dp4a; non-128-aligned u4h banks such as cols=1856 stay untiled).
         if (hp.n_moe_layers > 0 && hp.n_expert > 0 && tqllm::has_mma_m16n8()) {
             bool can_tile_all = true;
             for (const auto & L : layers_) {
@@ -523,13 +529,13 @@ struct NemotronHEngine final : Engine {
                     }
                     const int bpb = mp->fmt ? tqllm_cuda::tiled_block_bytes(fid) : 0;
                     const int rpe = mp->rows / static_cast<int>(hp.n_expert);
-                    if (bpb > 0 && (mp->cols % 128) == 0 && (rpe % 16) != 0) {
+                    if (bpb > 0 && ((mp->cols % 128) != 0 || (rpe % 16) != 0)) {
                         can_tile_all = false;
                     }
                 }
             }
+            int tiled_banks = 0;
             if (can_tile_all) {
-                int tiled_banks = 0;
                 for (auto & L : layers_) {
                     if (L.type != NemotronHLayerType::MoE || !L.use_stacked_exps) continue;
                     for (Mat * mp : {&L.up_exps, &L.down_exps}) {
@@ -547,10 +553,12 @@ struct NemotronHEngine final : Engine {
                 }
                 if (tiled_banks > 0) {
                     ck(cudaStreamSynchronize(stream));
-                    tqllm_cuda::set_tiled_experts(true);
-                    tiled_experts_enabled_ = true;
                 }
             }
+            const bool want_tiled = (tiled_banks > 0);
+            tqllm_cuda::acquire_tiled_experts(want_tiled);
+            tiled_experts_acquired_ = true;
+            tiled_experts_mode_ = want_tiled;
         }
     }
 
@@ -1260,10 +1268,27 @@ struct NemotronHEngine final : Engine {
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
 
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
+        if (n < 0 || n > 8) {
+            throw std::invalid_argument("nemotron_h verify: expected 0..8 tokens");
+        }
+        if (n == 0) {
+            return;
+        }
+        if (!vlog_.p) {
+            vlog_ = Buf(size_t(8) * size_t(hp.vocab_size) * sizeof(float));
+        }
         for (int i = 0; i < n; ++i) {
             next[i] = step(t[i], pos + static_cast<uint32_t>(i), true, nullptr);
+            ck(cudaMemcpyAsync(
+                vlog_.as<float>() + size_t(i) * size_t(hp.vocab_size),
+                logits_.p,
+                size_t(hp.vocab_size) * sizeof(float),
+                cudaMemcpyDeviceToDevice,
+                stream));
         }
+        ck(cudaStreamSynchronize(stream));
     }
+    const float * verify_logits() const override { return vlog_.p ? vlog_.as<float>() : nullptr; }
     void commit(int) override {}
     void synchronize() override { ck(cudaStreamSynchronize(stream)); }
     uint32_t layers() const override { return hp.n_layer_trunk; }

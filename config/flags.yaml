@@ -15,6 +15,10 @@ flags:
     kind: user
     default: "-"
     doc: "N: Vulkan builds use physical device N (vulkaninfo order) instead of the first discrete GPU"
+  - name: TQLLM_THREADS
+    kind: user
+    default: "-"
+    doc: "N: CPU backend (src/backends/cpu) worker threads (default: the affinity count when the process is pinned, else the physical cores)"
   - name: TQLLM_VK_EXPERT_SLOTS
     kind: user
     default: "-"

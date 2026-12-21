@@ -4,6 +4,7 @@
 //   - BF16 Tensor-Core Sparse & Dense NoPE MQA (n_head in {16, 32}, head_dim=256, masked -1 slots, NaN safety)
 //   - WeightFormat::dequant_rows_h() bit-exactness/validation + IQ2_XXS MMQ GEMM + attach_mmq_scratch()
 #include "nemochonk_cuda_test_util.hpp"
+#include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_super_work.hpp"
 
@@ -403,6 +404,38 @@ void test_dequant_rows_h_and_iq2xxs_mmq() {
         }
         CHECK(tile_dense(m, st));
         check_dq_rows(m, 16);
+        CHECK(m.fmt->has_dequant_i8());
+        {
+            DevBuf<__half> dq_h(size_t(R) * size_t(C));
+            DevBuf<int8_t> ref_w8(size_t(R) * size_t(C)), got_w8(size_t(R) * size_t(C));
+            DevBuf<float> ref_sc(R), got_sc(R);
+            m.fmt->dequant_h(m, dq_h.p, st);
+            tqllm_cuda::int8_quant_rows(dq_h.p, R, C, C, ref_w8.p, ref_sc.p, st);
+            CHECK(m.fmt->dequant_i8(m, got_w8.p, got_sc.p, st));
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+            CHECK(got_w8.download(size_t(R) * size_t(C)) == ref_w8.download(size_t(R) * size_t(C)));
+            CHECK(got_sc.download(R) == ref_sc.download(R));
+        }
+    }
+    {  // Q6_K wide K6T (C = 4352 > 4096) dequant_i8 == dequant_h + int8_quant_rows
+        const int WR = 16, WC = 4352;
+        const size_t nb = size_t(WR) * size_t(WC / 256);
+        std::vector<char> raw(nb * 210u);
+        for (size_t b = 0; b < nb; ++b) {
+            for (size_t j = 0; j < 208u; ++j) raw[b * 210u + j] = char(rng.next() & 0xffu);
+            std::memcpy(raw.data() + b * 210u + 208u, &dh, 2);
+        }
+        Mat wm = weight_format(GGML_Q6_K)->load(raw, WR, WC, upload, st);
+        CHECK(tile_dense(wm, st));
+        DevBuf<__half> dq_h(size_t(WR) * size_t(WC));
+        DevBuf<int8_t> ref_w8(size_t(WR) * size_t(WC)), got_w8(size_t(WR) * size_t(WC));
+        DevBuf<float> ref_sc(WR), got_sc(WR);
+        wm.fmt->dequant_h(wm, dq_h.p, st);
+        tqllm_cuda::int8_quant_rows(dq_h.p, WR, WC, WC, ref_w8.p, ref_sc.p, st);
+        CHECK(wm.fmt->dequant_i8(wm, got_w8.p, got_sc.p, st));
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        CHECK(got_w8.download(size_t(WR) * size_t(WC)) == ref_w8.download(size_t(WR) * size_t(WC)));
+        CHECK(got_sc.download(WR) == ref_sc.download(WR));
     }
     {  // Q5_K -> K5 & K5T (DenseTiled)
         const size_t nb = size_t(R) * size_t(C / 256);
@@ -558,10 +591,244 @@ void test_dequant_rows_h_and_iq2xxs_mmq() {
     std::fprintf(stderr, "nemochonk-cuda: dequant_rows_h (IQ4L/K6/K6T/K5/K5T/Q8E/Q8ET/NVF4/NVF4T) & IQ2_XXS MMQ GEMM cos=%.6f OK\n", cos);
 }
 
+void test_super_window_kernels() {
+    Rng rng(9911);
+    const int W = 37, L = 192, K = 4, count = 29;
+    std::vector<float> src_f = rng.vec(size_t(W * L), 0.7f);
+    std::vector<__half> src_h(src_f.size());
+    for (size_t i = 0; i < src_f.size(); ++i) src_h[i] = __float2half(src_f[i]);
+    std::vector<int> gather_idx(count);
+    for (int r = 0; r < count; ++r) gather_idx[size_t(r)] = (r == 3) ? -1 : ((r * 7) % W);
+
+    DevBuf<__half> d_src(src_h.size()), d_gout(size_t(count * L));
+    DevBuf<int> d_gidx(count);
+    d_src.upload(src_h);
+    d_gidx.upload(gather_idx);
+    gather_rows_h(d_src.p, d_gidx.p, d_gout.p, count, L, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const auto gout = d_gout.download(size_t(count * L));
+    for (int r = 0; r < count; ++r) {
+        const int src_r = gather_idx[size_t(r)];
+        for (int d = 0; d < L; ++d) {
+            const float want = (src_r < 0) ? 0.0f : __half2float(src_h[size_t(src_r * L + d)]);
+            CHECK(__half2float(gout[size_t(r * L + d)]) == want);
+        }
+    }
+
+    const std::vector<float> weights = rng.vec(size_t(W * K), 0.6f);
+    const std::vector<float> rows_f = rng.vec(size_t(count * L), 0.5f);
+    std::vector<__nv_bfloat16> rows_b(rows_f.size());
+    for (size_t i = 0; i < rows_f.size(); ++i) rows_b[i] = __float2bfloat16(rows_f[i]);
+    std::vector<int> asg_idx(count);
+    for (int r = 0; r < count; ++r) asg_idx[size_t(r)] = (r == 5) ? -1 : ((r * 3) % (W * K));
+
+    std::vector<float> ref_acc(size_t(W * L), 0.0f);
+    for (int r = 0; r < count; ++r) {
+        const int a = asg_idx[size_t(r)];
+        if (a < 0) continue;
+        const int tok = a / K;
+        const float w = weights[size_t(a)];
+        for (int d = 0; d < L; ++d) {
+            ref_acc[size_t(tok * L + d)] += w * __bfloat162float(rows_b[size_t(r * L + d)]);
+        }
+    }
+
+    DevBuf<__nv_bfloat16> d_rows(rows_b.size());
+    DevBuf<int> d_aidx(count);
+    DevBuf<float> d_w(weights.size()), d_acc(ref_acc.size());
+    d_rows.upload(rows_b);
+    d_aidx.upload(asg_idx);
+    d_w.upload(weights);
+    CHECK(cudaMemset(d_acc.p, 0, ref_acc.size() * sizeof(float)) == cudaSuccess);
+    weighted_scatter_add_bf16_f32(d_rows.p, d_aidx.p, d_w.p, d_acc.p, count, L, K, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const double diff = max_diff(ref_acc, d_acc.download(ref_acc.size()));
+    std::fprintf(stderr, "nemochonk-cuda: gather_rows_h + weighted_scatter_add_bf16_f32 max_diff=%.7f\n", diff);
+    CHECK(diff < 1e-5);
+}
+
+void test_clamped_relu_sqr_grouped() {
+    const int n_asg = 12, F = 512, n_slots = 4, group_cap = 3;
+    Rng rng;
+    const auto vals = rng.vec(size_t(n_asg * F), 6.0f);
+    std::vector<__nv_bfloat16> h_in(size_t(n_asg * F));
+    for (size_t i = 0; i < vals.size(); ++i) h_in[i] = __float2bfloat16(vals[i]);
+
+    const std::vector<int> counts = {2, 0, 3, 1};
+    const std::vector<int> groups = {
+        2, 9, -1,
+        -1, -1, -1,
+        0, 5, 11,
+        7, -1, -1,
+    };
+    const std::vector<uint8_t> active_row = {1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 1};
+
+    DevBuf<__nv_bfloat16> d_in(h_in.size());
+    DevBuf<__half> d_ref(h_in.size()), d_grp(h_in.size());
+    DevBuf<int> d_cnt(counts.size()), d_grps(groups.size());
+    d_in.upload(h_in);
+    d_cnt.upload(counts);
+    d_grps.upload(groups);
+
+    const __half sentinel = __float2half(-123.0f);
+    std::vector<__half> init_h(h_in.size(), sentinel);
+    d_grp.upload(init_h);
+
+    clamped_relu_sqr_bf16_to_half(d_in.p, d_ref.p, int(h_in.size()), 16.0f, nullptr);
+    clamped_relu_sqr_bf16_to_half_grouped(d_in.p, d_grp.p, d_cnt.p, d_grps.p,
+                                          n_slots, group_cap, F, 16.0f, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    const auto got_ref = d_ref.download(h_in.size());
+    const auto got_grp = d_grp.download(h_in.size());
+    for (int a = 0; a < n_asg; ++a) {
+        for (int d = 0; d < F; ++d) {
+            const size_t idx = size_t(a * F + d);
+            const uint16_t exp_bits = active_row[size_t(a)]
+                ? *reinterpret_cast<const uint16_t *>(&got_ref[idx])
+                : *reinterpret_cast<const uint16_t *>(&sentinel);
+            const uint16_t got_bits = *reinterpret_cast<const uint16_t *>(&got_grp[idx]);
+            CHECK(got_bits == exp_bits);
+        }
+    }
+    std::fprintf(stderr, "nemochonk-cuda: clamped_relu_sqr_bf16_to_half_grouped OK\n");
+}
+
+void test_double_buffered_pinned_upload() {
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+    tqllm::NemoChonkPinnedDoubleBuffer stager;
+    // Use 2 x 256 KiB pinned slots to exercise coalescing, slot rollover, event fencing, and multi-slot slicing.
+    CHECK(stager.init(st, 256 * 1024, 256));
+    CHECK(stager.active());
+
+    const std::vector<size_t> sizes = {
+        17, 256, 4096, 65535, 131072, 99999, 262144, 777777, 33, 524288, 1048579, 8192
+    };
+    std::vector<DevBuf<uint8_t>> dev_bufs;
+    std::vector<std::vector<uint8_t>> expected;
+    dev_bufs.reserve(sizes.size());
+    expected.reserve(sizes.size());
+
+    uint64_t seed = 0x9e3779b97f4a7c15ull;
+    for (size_t sz : sizes) {
+        std::vector<uint8_t> ref(sz);
+        for (size_t i = 0; i < sz; ++i) {
+            seed ^= seed >> 12;
+            seed ^= seed << 25;
+            seed ^= seed >> 27;
+            ref[i] = uint8_t((seed * 2685821657736338717ull) >> 56);
+        }
+        dev_bufs.emplace_back(sz);
+        // Copy into a short-lived temporary vector and immediately poison + free it right after stage_copy()
+        // to prove event-fenced pinned double-buffering never reads dangling caller buffers.
+        {
+            std::vector<uint8_t> transient = ref;
+            stager.stage_copy(dev_bufs.back().p, transient.data(), sz);
+            std::memset(transient.data(), 0xDE, transient.size());
+        }
+        expected.push_back(std::move(ref));
+    }
+    CHECK(stager.flush_count > 0 && stager.wait_count > 0);
+    stager.flush();
+    stager.release();
+    CHECK(!stager.active());
+
+    for (size_t k = 0; k < sizes.size(); ++k) {
+        const auto got = dev_bufs[k].download(sizes[k]);
+        CHECK(got == expected[k]);
+    }
+    CHECK(cudaStreamDestroy(st) == cudaSuccess);
+    std::fprintf(stderr, "nemochonk-cuda: double_buffered_pinned_upload OK\n");
+}
+
+
+// GDP prefill conv (n >= 16, several 16-token tiles): the tile-0 blocks read the incoming conv state while the
+// last-tile blocks produced the new one. Old code wrote conv_state from the last tile inside the same kernel, so a
+// tile-0 block that ran late read the NEW state and greedy output changed between runs (rc36 determinism bug).
+// Check, many times over, that the first tokens always see the incoming state and the stored state is the last
+// `hist` raw inputs.
+void test_gdp_prefill_conv_state_order() {
+    using namespace tqllm::nemochonk_cuda;
+    const int H = 24, dk = 128, dv = 64, R = 3, ck = 4, hist = ck - 1;
+    const int qd = H * dk, kd = R * H * dk, vd = R * H * dv, ch = qd + kd + vd;
+    Rng rng(0x5eed1221ull);
+    for (const int n : {17, 34}) {
+        const auto qr = rng.vec(size_t(n) * qd, 0.5f), kr = rng.vec(size_t(n) * kd, 0.5f);
+        const auto vr = rng.vec(size_t(n) * vd, 0.5f), cw = rng.vec(size_t(ch) * ck, 0.5f);
+        const auto st0 = rng.vec(size_t(ch) * hist, 2.0f);
+        // CPU reference for the first `hist` tokens (the only ones that read the incoming state).
+        std::vector<float> ref(size_t(hist) * ch);
+        for (int c = 0; c < ch; ++c) {
+            const float * in = c < qd ? qr.data() + c : (c < qd + kd ? kr.data() + (c - qd) : vr.data() + (c - qd - kd));
+            const int stride = c < qd ? qd : (c < qd + kd ? kd : vd);
+            float st[8];
+            for (int j = 0; j < hist; ++j) st[j] = st0[size_t(c) * hist + size_t(j)];
+            for (int t = 0; t < hist; ++t) {
+                const float x = in[size_t(t) * stride];
+                float acc = x * cw[size_t(c) * ck + size_t(hist)];
+                for (int j = 0; j < hist; ++j) acc += st[j] * cw[size_t(c) * ck + size_t(j)];
+                for (int j = 0; j + 1 < hist; ++j) st[j] = st[j + 1];
+                st[hist - 1] = x;
+                ref[size_t(t) * ch + size_t(c)] = acc / (1.0f + std::exp(-acc));
+            }
+        }
+        DevBuf<float> d_qr(qr.size()), d_kr(kr.size()), d_vr(vr.size()), d_cw(cw.size()), d_cs(st0.size());
+        DevBuf<float> d_qa(qr.size()), d_ka(kr.size()), d_va(vr.size());
+        d_qr.upload(qr); d_kr.upload(kr); d_vr.upload(vr); d_cw.upload(cw);
+        // Busy neighbour: long prefill convs on a higher-priority stream steal SMs while the checked launch runs,
+        // as the MoE copy/compute streams do in tqserve, so late tile-0 blocks are likely on the old kernel.
+        const int hn = 1024;
+        DevBuf<float> h_qr(size_t(hn) * qd), h_kr(size_t(hn) * kd), h_vr(size_t(hn) * vd), h_cs(st0.size());
+        DevBuf<float> h_qa(size_t(hn) * qd), h_ka(size_t(hn) * kd), h_va(size_t(hn) * vd);
+        int lo = 0, hi = 0;
+        CHECK(cudaDeviceGetStreamPriorityRange(&lo, &hi) == cudaSuccess);
+        cudaStream_t s_chk = nullptr, s_hog = nullptr;
+        CHECK(cudaStreamCreateWithPriority(&s_chk, cudaStreamNonBlocking, lo) == cudaSuccess);
+        CHECK(cudaStreamCreateWithPriority(&s_hog, cudaStreamNonBlocking, hi) == cudaSuccess);
+        int bad = 0;
+        const int iters = 400;
+        for (int it = 0; it < iters && bad == 0; ++it) {
+            d_cs.upload(st0);
+            // cudaMemcpy from pageable memory may return before the DMA lands, and s_chk / s_hog do not wait for it.
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            gdp_conv1d_silu(h_qr.p, h_kr.p, h_vr.p, d_cw.p, h_cs.p, h_qa.p, h_ka.p, h_va.p, H, dk, dv, R, ck, hn, s_hog);
+            gdp_conv1d_silu(d_qr.p, d_kr.p, d_vr.p, d_cw.p, d_cs.p, d_qa.p, d_ka.p, d_va.p, H, dk, dv, R, ck, n, s_chk);
+            for (int k = 0; k < 3; ++k)
+                gdp_conv1d_silu(h_qr.p, h_kr.p, h_vr.p, d_cw.p, h_cs.p, h_qa.p, h_ka.p, h_va.p, H, dk, dv, R, ck, hn, s_hog);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const auto qa = d_qa.download(size_t(hist) * qd), ka = d_ka.download(size_t(hist) * kd);
+            const auto va = d_va.download(size_t(hist) * vd);
+            for (int t = 0; t < hist; ++t) {
+                for (int c = 0; c < ch; ++c) {
+                    const float g = c < qd ? qa[size_t(t) * qd + c]
+                                           : (c < qd + kd ? ka[size_t(t) * kd + (c - qd)] : va[size_t(t) * vd + (c - qd - kd)]);
+                    if (std::fabs(g - ref[size_t(t) * ch + size_t(c)]) > 1e-4f) ++bad;
+                }
+            }
+        }
+        CHECK(cudaStreamDestroy(s_chk) == cudaSuccess);
+        CHECK(cudaStreamDestroy(s_hog) == cudaSuccess);
+        const auto cs = d_cs.download(st0.size());
+        for (int c = 0; c < ch; ++c) {
+            const float * in = c < qd ? qr.data() + c : (c < qd + kd ? kr.data() + (c - qd) : vr.data() + (c - qd - kd));
+            const int stride = c < qd ? qd : (c < qd + kd ? kd : vd);
+            for (int j = 0; j < hist; ++j) {
+                if (cs[size_t(c) * hist + size_t(j)] != in[size_t(n - hist + j) * stride]) ++bad;
+            }
+        }
+        std::fprintf(stderr, "nemochonk-cuda: GDP prefill conv state order n=%d: %d mismatches\n", n, bad);
+        CHECK(bad == 0);
+    }
+}
 }  // namespace
 
 void run_nemochonk_dsa_tc_tests() {
+    test_clamped_relu_sqr_grouped();
     test_dsa_indexer_tensor_core();
     test_dsa_mqa_tensor_core();
     test_dequant_rows_h_and_iq2xxs_mmq();
+    test_super_window_kernels();
+    test_double_buffered_pinned_upload();
+    test_gdp_prefill_conv_state_order();
 }

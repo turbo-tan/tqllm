@@ -2,6 +2,7 @@
 // Internal CUDA engine state for NemoChonk (not part of the public header surface).
 #include "device_free.hpp"
 #include "engine.hpp"
+#include "gguf_mapped.hpp"
 #include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
@@ -18,15 +19,21 @@
 #include <cublas_v2.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <type_traits>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace tqllm {
@@ -45,6 +52,15 @@ void nemochonk_check(cudaError_t status, const char * what);
 
 struct NemoChonkDeviceFree {
     void operator()(void * p) const { cudaFree(p); }
+};
+struct NemoChonkAsyncFree {
+    cudaStream_t stream = nullptr;
+    void operator()(void * p) const noexcept {
+        if (!p) return;
+        if (stream && cudaFreeAsync(p, stream) == cudaSuccess) return;
+        (void)cudaGetLastError();
+        (void)cudaFree(p);
+    }
 };
 struct NemoChonkHostFree {
     void operator()(void * p) const { cudaFreeHost(p); }
@@ -66,7 +82,99 @@ struct NemoChonkScopedDevice {
     NemoChonkScopedDevice & operator=(const NemoChonkScopedDevice &) = delete;
 };
 using NemoChonkAlloc = std::unique_ptr<void, NemoChonkDeviceFree>;
+using NemoChonkAsyncAlloc = std::unique_ptr<void, NemoChonkAsyncFree>;
 using NemoChonkHostAlloc = std::unique_ptr<void, NemoChonkHostFree>;
+
+// Bounded 2-slot pinned host double-buffer for async H2D weight uploads.
+// Fences each slot with a cudaEventDisableTiming event so temporary std::vector source buffers
+// can be reused/freed immediately after memcpy into the active pinned slot.
+struct NemoChonkPinnedDoubleBuffer {
+    NemoChonkStagingCursor cursor;
+    std::array<NemoChonkHostAlloc, 2> slots;
+    struct EventDeleter { void operator()(cudaEvent_t e) const { if (e) cudaEventDestroy(e); } };
+    std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventDeleter>, 2> events;
+    cudaStream_t stream = nullptr;
+    uint64_t flush_count = 0;
+    uint64_t wait_count = 0;
+
+    bool init(cudaStream_t st, size_t slot_bytes = size_t(64) << 20, size_t align = 256) {
+        release();
+        stream = st;
+        cursor = NemoChonkStagingCursor(slot_bytes, align);
+        for (int b = 0; b < 2; ++b) {
+            void * p = nullptr;
+            if (cudaMallocHost(&p, cursor.slot_cap) != cudaSuccess) {
+                (void)cudaGetLastError();
+                release();
+                return false;
+            }
+            slots[size_t(b)].reset(p);
+            cudaEvent_t ev = nullptr;
+            if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaGetLastError();
+                release();
+                return false;
+            }
+            events[size_t(b)].reset(ev);
+        }
+        return true;
+    }
+
+    bool active() const noexcept {
+        return slots[0] && slots[1] && events[0] && events[1] && stream != nullptr;
+    }
+
+    void stage_copy(void * dst_dev, const void * src_host, size_t bytes) {
+        if (!bytes) return;
+        if (!active()) {
+            nemochonk_check(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, stream), "uploading weights");
+            nemochonk_check(cudaStreamSynchronize(stream), "waiting for weight upload");
+            return;
+        }
+        auto * dst = static_cast<char *>(dst_dev);
+        const auto * src = static_cast<const char *>(src_host);
+        size_t rem = bytes;
+        while (rem > 0) {
+            const NemoChonkStagingStep step = cursor.next_slice(rem);
+            if (step.flush_slot >= 0) {
+                nemochonk_check(cudaEventRecord(events[size_t(step.flush_slot)].get(), stream),
+                                "recording double-buffer upload fence");
+                ++flush_count;
+            }
+            if (step.wait_slot >= 0) {
+                nemochonk_check(cudaEventSynchronize(events[size_t(step.wait_slot)].get()),
+                                "waiting on double-buffer upload fence");
+                ++wait_count;
+            }
+            char * pinned = static_cast<char *>(slots[size_t(step.write_slot)].get()) + step.slot_offset;
+            std::memcpy(pinned, src, step.take_bytes);
+            nemochonk_check(cudaMemcpyAsync(dst, pinned, step.take_bytes, cudaMemcpyHostToDevice, stream),
+                            "uploading staged weights");
+            src += step.take_bytes;
+            dst += step.take_bytes;
+            rem -= step.take_bytes;
+        }
+    }
+
+    void flush() {
+        if (stream && cursor.any_in_flight()) {
+            nemochonk_check(cudaStreamSynchronize(stream), "flushing staged weight uploads");
+        }
+        cursor.reset();
+    }
+
+    void release() noexcept {
+        if (stream && cursor.any_in_flight()) {
+            (void)cudaStreamSynchronize(stream);
+        }
+        cursor.reset();
+        events = {};
+        slots = {};
+        stream = nullptr;
+    }
+
+    ~NemoChonkPinnedDoubleBuffer() { release(); }
+};
 
 inline size_t gdp_verify_snapshot_bytes_per_layer(const NemoChonkConfig & cfg) {
     const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
@@ -115,17 +223,21 @@ struct NemoChonkKv {
     size_t shrink_to_rows(int keep_rows) noexcept;
 };
 
-// Lightweight host-side streaming row reader for token_embd.weight (supports GGUF and HF safetensors).
+// Lightweight host-side mapped/streaming row reader for token_embd.weight (supports GGUF and HF safetensors).
 class NemoChonkEmbedReader {
 public:
     void open(const GgufFile & g, const std::string & name);
     void gather_f32(const uint32_t * ids, size_t n, float * dst) const;
+    size_t host_bytes() const noexcept { return tensor_bytes_; }
 
 private:
     std::string path_;
+    std::unique_ptr<MappedGguf> map_;
+    const char * mapped_base_ = nullptr;
     std::shared_ptr<os::ReadFile> file_;
     uint32_t type_ = 0;
     uint64_t offset_ = 0;
+    size_t tensor_bytes_ = 0;
     size_t vocab_ = 0;
     size_t hidden_ = 0;
     size_t row_bytes_ = 0;
@@ -255,7 +367,7 @@ struct NemoChonkCuda final : Engine {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
-                  bool prompt_cache = true, int prefill_int8 = -1);
+                  bool prompt_cache = true, int prefill_int8 = -1, size_t vram_cap_bytes = 0);
     ~NemoChonkCuda() override;
 
     // Engine interface
@@ -267,11 +379,13 @@ struct NemoChonkCuda final : Engine {
     bool native_mtp() const override { return mtp_enabled; }
     bool adaptive_depth() const override { return mtp_enabled; }
     bool has_chunked_prefill() const override { return !tp; }
+    bool prompt_cache_enabled() const override { return prompt_cache_on; }
     void spec_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) override;
     void spec_prefill_begin(const std::vector<uint32_t> & ids, uint32_t limit, int drafts) override;
     bool spec_prefill_step() override;
     bool spec_advance() override;
     void spec_abort(int) override;
+    void spec_stop() override { generation_limit = uint32_t(generated.size()); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt,
                           const std::vector<PromptImage> & images) const override;
@@ -304,21 +418,26 @@ struct NemoChonkCuda final : Engine {
     uint32_t eos() const override { return eos_id; }
     uint32_t context() const override { return capacity; }
     size_t kv_device_bytes() const override { return kv_bytes_total; }
+    size_t host_placed_bytes(bool head_flag) const override { return head_flag ? 0u : embedding.host_bytes(); }
 
     // Host-tier attachment & CPU-lane calibration (called from builtin_cuda.cpp after --fit settles)
     void calibrate_cpu_lane_once();
     void fit_host_tier();
     int bank_capacity_for_layer(int layer) const;
+    size_t current_process_vram_bytes() const;
 
     const NemoChonkConfig cfg;
     const uint32_t capacity;
     const int lo, hi;
     const std::shared_ptr<TpComm> tp;
     const int chunk;
+    const int pf_chunk;
     const bool mtp_enabled;
     const bool prompt_cache_on;
     const int prefill_int8_opt;
     int owner_dev = 0;
+    const size_t vram_cap_bytes = 0;
+    size_t tracked_device_bytes = 0;
 
     uint32_t eos_id = 2;
     uint32_t position = 0;
@@ -353,6 +472,7 @@ struct NemoChonkCuda final : Engine {
         bool active = false;
         std::vector<uint32_t> prompt;
         std::vector<ImageSpanKey> img_keys;
+        std::vector<size_t> boundaries;
         size_t offset = 0;
         size_t cached = 0;
         size_t sys_target = 0;
@@ -362,6 +482,7 @@ struct NemoChonkCuda final : Engine {
     } pf_session;
 
     // Prompt prefix reuse: DSA KV stays in-place; GDP recurrent states + MTP h_prev_last live in host RAM (0 VRAM).
+    // Multi-conversation host park stores up to 8 evicted conversations' DSA KV + GDP states in host RAM (0 VRAM).
     struct PrefixSnap {
         uint32_t pos = 0;
         bool mtp_valid = false;
@@ -380,12 +501,27 @@ struct NemoChonkCuda final : Engine {
                                 : (mtp_h_fallback.empty() ? nullptr : const_cast<float *>(mtp_h_fallback.data()));
         }
     };
+    struct ParkedConv {
+        std::vector<uint32_t> seq;
+        std::vector<ImageSpanKey> imgs;
+        bool mtp_valid = false;
+        uint64_t lru_tick = 0;
+        std::vector<float> gdp;
+        std::vector<float> mtp_h;
+        std::vector<uint16_t> dsa_kv;  // per attn_cache: k[pos*hd], v[pos*hd], ik[pos*id]
+        size_t host_bytes() const noexcept {
+            return seq.size() * sizeof(uint32_t) + gdp.size() * sizeof(float) +
+                   mtp_h.size() * sizeof(float) + dsa_kv.size() * sizeof(uint16_t);
+        }
+    };
     std::vector<uint32_t> pc_seq;
     std::vector<ImageSpanKey> pc_imgs;
     bool pc_live = false;
     bool mtp_live_ok = false;
     int mtp_pending_count = 0;
     PrefixSnap pc_snap, pc_sys, pc_anchor;
+    std::vector<ParkedConv> pc_park;
+    uint64_t pc_park_clock = 0;
     uint32_t tok_inst = ~0u;
     uint32_t tok_inst_end = ~0u;
 
@@ -423,6 +559,13 @@ struct NemoChonkCuda final : Engine {
     // Owned GPU / pinned-host allocations + KvMemory pools
     std::vector<NemoChonkAlloc> memory;
     std::vector<NemoChonkHostAlloc> host_memory;
+    NemoChonkPinnedDoubleBuffer upload_stager;
+    NemoChonkSlabCursor slab_cursor{size_t(32) << 20, 256};
+    char * active_slab_base = nullptr;
+    bool slab_alloc_active = false;
+    double upload_accum_ms = 0.0;
+    std::shared_ptr<std::atomic<bool>> bulk_warming_flag;
+    std::vector<std::pair<std::string, std::string>> moe_tensor_names;
     std::unique_ptr<KvMemory> kv_memory;
     NemoChonkKv dsa_kv;
     NemoChonkKv dsa_ik_kv;
@@ -496,6 +639,8 @@ struct NemoChonkCuda final : Engine {
     int cluster_nvme_spill_tier = 0;
     bool uses_cum_prob_mtp_gate() const noexcept { return cluster_nvme_spill_tier > 0; }
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
+    bool any_partial_moe = false;
+    std::vector<std::vector<int>> moe_static_order;  // [n_local_moe][E] descending static routing-frequency prior
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
     std::vector<size_t> host_tier_chunk_mmap_bytes;  // >0 iff chunk k was allocated with mmap + cudaHostRegister
@@ -631,8 +776,9 @@ struct NemoChonkCuda final : Engine {
 
     // Pinned host staging
     float * pinned_embed = nullptr;           // [chunk, hidden]
-    int * pinned_experts = nullptr;           // [chunk, K]
-    int * pinned_slots = nullptr;             // [2 * chunk * K] (double-buffered for pipelined prefill lots)
+    int * pinned_experts = nullptr;           // [pf_chunk, K]
+    int * pinned_slots = nullptr;             // [2 * pinned_slots_half] (double-buffered for pipelined prefill lots)
+    size_t pinned_slots_half = 0;             // elements per ping-pong half of pinned_slots
     int * pinned_asg = nullptr;               // [kNemoChonkCpuSmallMax * K]
     __half * pinned_cpu_x = nullptr;          // [chunk, latent_dim]
     uint16_t * pinned_cpu_out = nullptr;      // [cpu_pf_max_asg, latent_dim]
@@ -675,12 +821,16 @@ struct NemoChonkCuda final : Engine {
         std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> h_in_ev, h_out_ev;
 
         PinnedBuf<int> pinned_ids;
-        std::array<PinnedBuf<int>, 2> h_meta;
+        std::array<PinnedBuf<int>, 4> h_meta;
 
         PinnedBuf<__half> cpu_lat;
         PinnedBuf<uint16_t> cpu_out;
         PinnedBuf<int> cpu_asg;
         std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> cpu_out_ev;
+
+        std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 4> meta_ev;
+        std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> embed_ev, pass_a_done_ev;
+        std::vector<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>> sub_done_ev;
 
         void release() noexcept {
             for (int b = 0; b < 2; ++b) {
@@ -690,7 +840,10 @@ struct NemoChonkCuda final : Engine {
                 h_out_ev[size_t(b)].reset();
                 h_in[size_t(b)].reset();
                 h_out[size_t(b)].reset();
+            }
+            for (int b = 0; b < 4; ++b) {
                 h_meta[size_t(b)].reset();
+                meta_ev[size_t(b)].reset();
             }
             nvme_stride = 0;
             nvme_cap = 0;
@@ -699,6 +852,9 @@ struct NemoChonkCuda final : Engine {
             cpu_lat.reset();
             cpu_out.reset();
             cpu_asg.reset();
+            embed_ev.reset();
+            pass_a_done_ev.reset();
+            sub_done_ev.clear();
         }
     } sw_cache;
 
@@ -727,6 +883,12 @@ struct NemoChonkCuda final : Engine {
     uint32_t compute_prefix_reuse(const std::vector<uint32_t> & prompt,
                                   const std::vector<ImageSpanKey> & cur_imgs,
                                   bool need_mtp) const;
+    uint32_t compute_park_reuse(const std::vector<uint32_t> & prompt,
+                                const std::vector<ImageSpanKey> & cur_imgs,
+                                bool need_mtp,
+                                int * best_idx = nullptr) const;
+    void save_to_park(const PrefixSnap & snap);
+    void restore_from_park(int park_idx);
 
     // Forward helpers
     static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {
@@ -754,12 +916,20 @@ struct NemoChonkCuda final : Engine {
                    ? (effective_sw_transient_slots() / 2)
                    : 0;
     }
+    void trim_cuda_mempool() const noexcept {
+        cudaMemPool_t pool = nullptr;
+        if (cudaDeviceGetDefaultMemPool(&pool, owner_dev >= 0 ? owner_dev : 0) == cudaSuccess && pool) {
+            (void)cudaMemPoolTrimTo(pool, 0);
+        }
+        (void)cudaGetLastError();
+    }
     void require_usable() const;
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
     bool mat_wants_half(const Mat & m, int n) const;
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
-                 bool allow_i8 = true);
+                 bool allow_i8 = true, bool reuse_i8_x = false, bool reuse_bf16_x = false,
+                 const tqllm_cuda::Int8SplitDesc * splits = nullptr, bool * split_done = nullptr);
     void project_head_rows(const float * x_in, const __half * x_h, float * out, int n);
     void run_gdp_layer(const NemoChonkLayer & w, int n, const __half * x_h, bool save_verify);
     void run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h,

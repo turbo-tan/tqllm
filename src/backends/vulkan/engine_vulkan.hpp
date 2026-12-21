@@ -35,4 +35,10 @@ std::string vulkan_qwen4_profile_b8(Engine & engine, const std::vector<uint32_t>
 bool vulkan_inkling_supported(const std::filesystem::path & model);
 std::unique_ptr<Engine> make_vulkan_inkling_engine(const std::string & weights, const std::string & tokenizer, uint32_t context,
                                                    int slots, const EngineOptions & options);
+// Muse-Glimmer-1.5 dense (hybrid SWA RoPE + global NoPE, TQT / TQT3 / K-quant / Q8_0 / BF16 / F32, VRAM + GTT spill)
+bool vulkan_muse_supported(const std::filesystem::path & model);
+std::unique_ptr<Engine> make_vulkan_muse_engine(const std::string & weights, const std::string & tokenizer, uint32_t context,
+                                                int slots, const EngineOptions & options);
+std::unique_ptr<Engine> make_vulkan_muse_engine_with_vram_budget(const std::string & weights, uint32_t context, size_t vram_budget_bytes);
+std::vector<float> vulkan_muse_last_logits(Engine & engine);
 }  // namespace tqllm

@@ -28,6 +28,19 @@
 namespace tqllm {
 namespace {
 
+// Sort a merge batch's (assignment, source row) pairs by assignment into `map` (sorted ids at [0, n), rows at
+// [cap, cap + n)) for weighted_sorted_add_bf16_f32: the FP32 merge order then depends only on routing.
+void fill_sorted_scatter_map(const int * asg, int n, int cap, int * map) {
+    std::vector<std::pair<int, int>> v(static_cast<size_t>(n));
+    for (int r = 0; r < n; ++r) v[size_t(r)] = {asg[r], r};
+    std::sort(v.begin(), v.end());
+    for (int i = 0; i < n; ++i) {
+        map[i] = v[size_t(i)].first;
+        map[cap + i] = v[size_t(i)].second;
+    }
+}
+
+
 using namespace tqllm_cuda;
 
 using nemochonk_detail::SuperExtPinGuard;
@@ -119,7 +132,11 @@ int NemoChonkCuda::choose_super_window(int total) const {
     // When VRAM holds >= 60% and 100% live in pinned RAM (e.g. Nano 95B on 2x 3090), chunked prefill stays faster.
     const bool local_needs_super = local_has_partial && (!host_tier_enabled_in_bank || sw_host_tier_offload());
 
-    const size_t free_vram = device_free_bytes();
+    size_t free_vram = device_free_bytes();
+    if (free_vram < unbuilt_bank_b + lazy_idx_b + (size_t(320) << 20)) {
+        const_cast<NemoChonkCuda *>(this)->trim_cuda_mempool();
+        free_vram = device_free_bytes();
+    }
     const size_t eff_free_vram = free_vram > (unbuilt_bank_b + lazy_idx_b)
                                      ? (free_vram - unbuilt_bank_b - lazy_idx_b)
                                      : 0;
@@ -130,7 +147,8 @@ int NemoChonkCuda::choose_super_window(int total) const {
 
     const size_t max_slot_b = max_moe_slot_bytes;
     const size_t stride_est = max_slot_b ? ((max_slot_b + 4095u) & ~size_t(4095u)) : 0u;
-    const int scr_half_est = sw_nvme_wave_slots();
+    const int wave_slots = sw_nvme_wave_slots();
+    const int scr_half_est = host_tier_partial_ram ? wave_slots : 0;
     const int target_wave = (scr_half_est > 0 && stride_est > 0)
                                 ? std::max(scr_half_est, 24)
                                 : 0;
@@ -145,7 +163,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
                                          ? 2u * uint64_t(scr_half_est) * uint64_t(stride_est)
                                          : 0u;
     const bool single_mode = (total <= chunk);
-    const bool local_wants_single = single_mode && local_has_partial && scr_half_est > 0;
+    const bool local_wants_single = single_mode && local_has_partial && wave_slots > 0;
 
     auto try_win = [&](uint64_t ring_b, bool single) {
         return nemochonk_choose_super_window(total, chunk, max_win, cfg.hidden, cfg.hc_mult,
@@ -203,7 +221,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         const int E = cfg.n_expert, K = cfg.n_expert_used, F = cfg.ff_exp_default;
         const size_t h_stride = size_t(S) * size_t(H);
         const size_t max_slot_b = max_moe_slot_bytes;
-        const int nvme_wave_slots = sw_nvme_wave_slots();
+        const int nvme_wave_slots = host_tier_partial_ram ? sw_nvme_wave_slots() : 0;
 
         // Mid-super-window prefix snapshot offsets (captured on-the-fly during Pass A / Finalize so
         // `[INST]` / `[/INST]` boundaries never split a super-window into two NVMe scans).
@@ -257,18 +275,29 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         bool in_vram_streams = (W <= chunk);
         if (!in_vram_streams && W <= 6144) {
             const size_t stream_vram_b = size_t(W) * h_stride * sizeof(float);
-            const size_t free_v = device_free_bytes();
+            size_t free_v = device_free_bytes();
             const size_t unbuilt_b = unbuilt_planned_bytes();
             const size_t lazy_b = remaining_lazy_vram_pad(sw_horizon);
             const size_t keep_pad = std::max(size_t(320) << 20, unbuilt_b + lazy_b + (size_t(256) << 20));
+            if (free_v <= keep_pad + stream_vram_b) {
+                trim_cuda_mempool();
+                free_v = device_free_bytes();
+            }
             if (free_v > keep_pad + stream_vram_b) {
                 void * p = nullptr;
-                if (cudaMalloc(&p, stream_vram_b) == cudaSuccess) {
-                    sp.vram_streams_mem.reset(p);
+                if (cudaMallocAsync(&p, stream_vram_b, s()) == cudaSuccess && p) {
+                    sp.vram_streams_mem = NemoChonkAsyncAlloc(p, NemoChonkAsyncFree{s()});
                     sp.vram_streams = static_cast<float *>(p);
                     in_vram_streams = true;
                 } else {
                     (void)cudaGetLastError();
+                    if (cudaMalloc(&p, stream_vram_b) == cudaSuccess && p) {
+                        sp.vram_streams_mem = NemoChonkAsyncAlloc(p, NemoChonkAsyncFree{nullptr});
+                        sp.vram_streams = static_cast<float *>(p);
+                        in_vram_streams = true;
+                    } else {
+                        (void)cudaGetLastError();
+                    }
                 }
             }
         }
@@ -556,6 +585,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             }
         };
 
+        std::vector<std::vector<int>> buckets_pool(static_cast<size_t>(E));
         const NemoChonkLayer * pending_moe = nullptr;
         for (int blk = lo; blk < hi; ++blk) {
             if (!tp && prefill_cancelled()) {
@@ -823,8 +853,12 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             nemochonk_cuda::split_2_f32(moe_pre_out, route_logits, E, lat_buf, L, nw, s());
                         }
                     } else {
+                        const bool both_bf16 =
+                            (w.router.type == GGML_BF16 && w.latent_down.type == GGML_BF16 &&
+                             input_bf16 && size_t(nw) * size_t(H) <= input_half_elems);
                         project(w.router, shortcut_buf, sc_h ? input_half : nullptr, route_logits, nw);
-                        project(w.latent_down, shortcut_buf, sc_h ? input_half : nullptr, lat_buf, nw);
+                        project(w.latent_down, shortcut_buf, sc_h ? input_half : nullptr, lat_buf, nw,
+                                true, false, /*reuse_bf16_x=*/both_bf16);
                     }
                     moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
                                                    cfg.expert_weights_norm, cfg.routed_scale,
@@ -935,16 +969,20 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 }
 
                 const int total_asg = W * K;
-                std::vector<std::vector<int>> buckets(static_cast<size_t>(E));
+                auto & buckets = buckets_pool;
+                for (auto & b : buckets) b.clear();
                 for (int a = 0; a < total_asg; ++a) {
                     const int e = sp.pinned_ids[a];
                     if (e >= 0 && e < E) buckets[size_t(e)].push_back(a);
                 }
 
-                auto run_loaded_lot = [&](const Mat & u, const Mat & d,
-                                          const std::vector<int> & lot_ids, const std::vector<int> & phys_slots,
-                                          int slots_bank, const std::function<void()> & wait_before_first) {
-                    if (lot_ids.empty() || slots_bank <= 0) return;
+                    // Pre-allocate scratch vector reused across all waves in this MoE layer (avoids 300+ heap allocs).
+                    struct Entry { int slot; int exp_id; size_t beg; size_t end; };
+                    std::vector<Entry> lot_entries;
+                    auto run_loaded_lot = [&](const Mat & u, const Mat & d,
+                                              const std::vector<int> & lot_ids, const std::vector<int> & phys_slots,
+                                              int slots_bank, const std::function<void()> & wait_before_first) {
+                        if (lot_ids.empty() || slots_bank <= 0) return;
                     if (!u.fmt || !d.fmt)
                         throw std::runtime_error("nemochonk: super-window routed experts missing WeightFormat");
                     const int max_cap = std::max(1, int(sp.max_group_ints / size_t(slots_bank)));
@@ -958,11 +996,10 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     const bool u_mmq = can_mmq(u, L);
                     const bool d_mmq = can_mmq(d, F);
 
-                    struct Entry { int slot; int exp_id; size_t beg; size_t end; };
                     bool first_slice = true;
                     auto exec_slice = [&](const std::vector<Entry> & entries, int a_batch, int cap) {
                         if (entries.empty() || a_batch <= 0 || cap <= 0) return;
-                        const int buf = int(slice_seq++ & 1u);
+                        const int buf = int(slice_seq++ & 3u);
                         if (sp.meta_pending[size_t(buf)]) {
                             nemochonk_check(cudaEventSynchronize(sp.meta_ev[size_t(buf)].get()),
                                             "waiting for prior super-window metadata buffer");
@@ -1003,7 +1040,9 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                                         size_t(a_batch) * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()),
                                         "uploading super-window gather map");
-                        nemochonk_check(cudaMemcpyAsync(sp.d_scatter_asg[size_t(buf)], h_asg,
+                        int * h_sorted = sp.sorted_scatter_map(buf);
+                        fill_sorted_scatter_map(h_asg, a_batch, sp.batch_cap, h_sorted);
+                        nemochonk_check(cudaMemcpyAsync(sp.d_scatter_asg[size_t(buf)], h_sorted,
                                                         size_t(a_batch) * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()),
                                         "uploading super-window scatter map");
@@ -1041,47 +1080,51 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h,
                                                                       a_batch * F, cfg.relu_clamp, s());
                         run_proj(d, L, F, expert_act_h, expert_down_b, d_mmq, "down");
-                        nemochonk_cuda::weighted_scatter_add_bf16_f32(expert_down_b, sp.d_scatter_asg[size_t(buf)],
-                                                                      sp.whole_weights, sp.whole_lat_acc,
-                                                                      a_batch, L, K, s());
+                        // the gather map is consumed by now (same stream): reuse it for the sorted source rows
+                        nemochonk_check(cudaMemcpyAsync(sp.d_gather_tok[size_t(buf)], h_sorted + sp.batch_cap,
+                                                        size_t(a_batch) * sizeof(int), cudaMemcpyHostToDevice, s()),
+                                        "uploading super-window sorted rows");
+                        nemochonk_cuda::weighted_sorted_add_bf16_f32(expert_down_b, sp.d_scatter_asg[size_t(buf)],
+                                                                     sp.d_gather_tok[size_t(buf)], sp.whole_weights,
+                                                                     sp.whole_lat_acc, a_batch, L, K, s());
                         nemochonk_check(cudaEventRecord(sp.meta_ev[size_t(buf)].get(), s()),
                                         "recording super-window metadata done");
                         sp.meta_pending[size_t(buf)] = true;
                     };
 
-                    std::vector<Entry> cur;
-                    cur.reserve(lot_ids.size());
-                    int cur_asg = 0, cur_cap = 0;
-                    for (size_t i = 0; i < lot_ids.size(); ++i) {
-                        const int e = lot_ids[i];
-                        const int slot = phys_slots[i];
-                        if (slot < 0 || slot >= slots_bank) continue;
-                        const size_t sz = buckets[size_t(e)].size();
-                        if (sz == 0) continue;
-                        if (int(sz) > single_step) {
-                            if (!cur.empty()) {
-                                exec_slice(cur, cur_asg, cur_cap);
-                                cur.clear();
+                        lot_entries.clear();
+                        lot_entries.reserve(lot_ids.size());
+                        int cur_asg = 0, cur_cap = 0;
+                        for (size_t i = 0; i < lot_ids.size(); ++i) {
+                            const int e = lot_ids[i];
+                            const int slot = phys_slots[i];
+                            if (slot < 0 || slot >= slots_bank) continue;
+                            const size_t sz = buckets[size_t(e)].size();
+                            if (sz == 0) continue;
+                            if (int(sz) > single_step) {
+                                if (!lot_entries.empty()) {
+                                    exec_slice(lot_entries, cur_asg, cur_cap);
+                                    lot_entries.clear();
+                                    cur_asg = cur_cap = 0;
+                                }
+                                for (size_t off = 0; off < sz; off += size_t(single_step)) {
+                                    const size_t end = std::min(sz, off + size_t(single_step));
+                                    const int cnt = int(end - off);
+                                    exec_slice({{slot, e, off, end}}, cnt, cnt);
+                                }
+                                continue;
+                            }
+                            if (cur_asg + int(sz) > sp.batch_cap) {
+                                exec_slice(lot_entries, cur_asg, cur_cap);
+                                lot_entries.clear();
                                 cur_asg = cur_cap = 0;
                             }
-                            for (size_t off = 0; off < sz; off += size_t(single_step)) {
-                                const size_t end = std::min(sz, off + size_t(single_step));
-                                const int cnt = int(end - off);
-                                exec_slice({{slot, e, off, end}}, cnt, cnt);
-                            }
-                            continue;
+                            lot_entries.push_back({slot, e, 0, sz});
+                            cur_asg += int(sz);
+                            cur_cap = std::max(cur_cap, int(sz));
                         }
-                        if (cur_asg + int(sz) > sp.batch_cap) {
-                            exec_slice(cur, cur_asg, cur_cap);
-                            cur.clear();
-                            cur_asg = cur_cap = 0;
-                        }
-                        cur.push_back({slot, e, 0, sz});
-                        cur_asg += int(sz);
-                        cur_cap = std::max(cur_cap, int(sz));
-                    }
-                    if (!cur.empty()) exec_slice(cur, cur_asg, cur_cap);
-                };
+                        if (!lot_entries.empty()) exec_slice(lot_entries, cur_asg, cur_cap);
+                    };
 
                 std::vector<int> full_slot_of;
                 if (try_activate_full_bank(mi) && bank->full_bank(mi, full_slot_of)) {
@@ -1303,8 +1346,11 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                                     : 0u;
                         const bool heavy_nvme = rem_nvme >= 12u;
                         const int base_th = cpu_exec->threads();
-                        const int cpu_pf_threads = (heavy_nvme && base_th >= 4) ? std::max(2, base_th - 2) : base_th;
+                        const int cpu_pf_threads = heavy_nvme
+                            ? ((base_th >= 4) ? std::max(2, base_th - 2) : base_th)
+                            : base_th;
                         const double pcie_gbps = pcie_h2d_gbps > 0.0 ? pcie_h2d_gbps : 12.0;
+                        const double gpu_eff_pcie = nvme_active ? pcie_gbps : (pcie_gbps * 0.78);
                         double nvme_gbps = 6.2;
                         {
                             const auto st = host_tier->stats();
@@ -1323,7 +1369,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             // Account for reduced thread cap + shared DDR4 bandwidth when ReadPool + PCIe DMA run concurrently.
                             const double cont_scale = heavy_nvme
                                 ? ((double(base_th) / double(cpu_pf_threads)) * 1.30)
-                                : 1.05;
+                                : (nvme_active ? (double(base_th) / double(cpu_pf_threads)) : 1.18);
                             adj_cost.pass_ms *= cont_scale;
                             adj_cost.tok_ms *= cont_scale;
                             cpu_cost = &adj_cost;
@@ -1331,7 +1377,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         const int max_cpu_asgs = int(std::min<size_t>(sp.sw_cpu_cap, size_t(std::numeric_limits<int>::max())));
                         const std::vector<int> cpu_cand = host_tier_select_prefill_cpu_experts(
                             buckets, res_mask, in_tier_mask, moe_slot_bytes[size_t(mi)], cpu_pf_threads,
-                            pcie_gbps, nvme_gbps, /*max_tok_per_expert=*/32, max_cpu_asgs, cpu_cost);
+                            gpu_eff_pcie, nvme_gbps, /*max_tok_per_expert=*/32, max_cpu_asgs, cpu_cost,
+                            /*exclude_mask=*/nullptr, host_ddr_gbps);
                         if (!cpu_cand.empty()) {
                             std::vector<uint8_t> on_cpu(size_t(E), 0u);
                             for (int e : cpu_cand) on_cpu[size_t(e)] = 1u;
@@ -1379,7 +1426,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         const int step = std::max(1, sp.batch_cap);
                         for (int off = 0; off < n_cpu; off += step) {
                             const int cnt = std::min(step, n_cpu - off);
-                            const int buf = int(slice_seq++ & 1u);
+                            const int buf = int(slice_seq++ & 3u);
                             if (sp.meta_pending[size_t(buf)]) {
                                 nemochonk_check(cudaEventSynchronize(sp.meta_ev[size_t(buf)].get()),
                                                 "waiting for prior super-window metadata buffer (CPU merge)");
@@ -1390,13 +1437,18 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                                             size_t(cnt) * size_t(L) * sizeof(__nv_bfloat16),
                                                             cudaMemcpyHostToDevice, s()),
                                             "uploading super-window CPU-lane outputs");
-                            nemochonk_check(cudaMemcpyAsync(sp.d_scatter_asg[size_t(buf)], sp.h_cpu_asg + off,
+                            int * h_sorted = sp.sorted_scatter_map(buf);
+                            fill_sorted_scatter_map(sp.h_cpu_asg + off, cnt, sp.batch_cap, h_sorted);
+                            nemochonk_check(cudaMemcpyAsync(sp.d_scatter_asg[size_t(buf)], h_sorted,
                                                             size_t(cnt) * sizeof(int),
                                                             cudaMemcpyHostToDevice, s()),
                                             "uploading super-window CPU-lane assignment map");
-                            nemochonk_cuda::weighted_scatter_add_bf16_f32(expert_down_b, sp.d_scatter_asg[size_t(buf)],
-                                                                          sp.whole_weights, sp.whole_lat_acc,
-                                                                          cnt, L, K, s());
+                            nemochonk_check(cudaMemcpyAsync(sp.d_gather_tok[size_t(buf)], h_sorted + sp.batch_cap,
+                                                            size_t(cnt) * sizeof(int), cudaMemcpyHostToDevice, s()),
+                                            "uploading super-window CPU-lane sorted rows");
+                            nemochonk_cuda::weighted_sorted_add_bf16_f32(expert_down_b, sp.d_scatter_asg[size_t(buf)],
+                                                                         sp.d_gather_tok[size_t(buf)], sp.whole_weights,
+                                                                         sp.whole_lat_acc, cnt, L, K, s());
                             nemochonk_check(cudaEventRecord(sp.meta_ev[size_t(buf)].get(), s()),
                                             "recording super-window metadata done (CPU merge)");
                             sp.meta_pending[size_t(buf)] = true;
@@ -1752,14 +1804,18 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             sw_ram_exps += uint64_t(scr_cold_ids.size());
                             sw_nvme_exps += uint64_t(lot_cold_ids.size());
                         }
+                        std::vector<int> scr_we;
+                        std::vector<const char *> scr_wp;
+                        scr_we.reserve(size_t(scr_half));
+                        scr_wp.reserve(size_t(scr_half));
                         auto stage_scr_wave = [&](size_t wi, int grp) -> MixedExpertCache::TransientScratchBatch {
                             const size_t beg = wi * size_t(scr_half);
                             const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
-                            std::vector<int> we(scr_cold_ids.begin() + ptrdiff_t(beg),
-                                                scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
-                            std::vector<const char *> wp(scr_cold_ptrs.begin() + ptrdiff_t(beg),
-                                                         scr_cold_ptrs.begin() + ptrdiff_t(beg + cnt));
-                            return bank->stage_transient_scratch(mi, we, wp, grp);
+                            scr_we.assign(scr_cold_ids.begin() + ptrdiff_t(beg),
+                                          scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
+                            scr_wp.assign(scr_cold_ptrs.begin() + ptrdiff_t(beg),
+                                          scr_cold_ptrs.begin() + ptrdiff_t(beg + cnt));
+                            return bank->stage_transient_scratch(mi, scr_we, scr_wp, grp);
                         };
 
                         MixedExpertCache::TransientScratchBatch cur_scr{};
@@ -1768,15 +1824,18 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         run_res_lot();
                         run_warm_ram_lot();
                         if (n_scr_waves > 0) {
+                            std::vector<int> wave_ids, wave_slots;
+                            wave_ids.reserve(size_t(scr_half));
+                            wave_slots.reserve(size_t(scr_half));
                             for (size_t wi = 0; wi < n_scr_waves; ++wi) {
                                 const int grp = int(wi & 1u);
                                 MixedExpertCache::TransientScratchBatch next_scr{};
                                 if (wi + 1u < n_scr_waves) next_scr = stage_scr_wave(wi + 1u, int((wi + 1u) & 1u));
                                 const size_t beg = wi * size_t(scr_half);
                                 const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
-                                std::vector<int> wave_ids(scr_cold_ids.begin() + ptrdiff_t(beg),
-                                                          scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
-                                std::vector<int> wave_slots(cnt);
+                                wave_ids.assign(scr_cold_ids.begin() + ptrdiff_t(beg),
+                                                scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
+                                wave_slots.resize(cnt);
                                 for (size_t i = 0; i < cnt; ++i) wave_slots[i] = cur_scr.slot_base + int(i);
                                 const auto t_g0 = prof_sw ? SwClock::now() : SwClock::time_point{};
                                 run_loaded_lot(cur_scr.up, cur_scr.down, wave_ids, wave_slots, scr_slots,

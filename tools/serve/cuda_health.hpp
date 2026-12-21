@@ -16,6 +16,10 @@
 namespace tqserve {
 constexpr int kContextLostStatus = 70;  // EX_SOFTWARE
 inline std::atomic<bool> & context_lost() { static std::atomic<bool> lost{false}; return lost; }
+inline void (*&before_context_lost_exit())() noexcept {
+    static void (*fn)() noexcept = nullptr;
+    return fn;
+}
 // After the process has answered the failed request (the HTTP threads get `grace_ms`), it exits.
 inline void exit_after_context_lost(const std::string & why, int grace_ms = 2000) {
     if (context_lost().exchange(true)) return;
@@ -23,6 +27,7 @@ inline void exit_after_context_lost(const std::string & why, int grace_ms = 2000
     std::fflush(stderr);
     std::thread([grace_ms] {
         std::this_thread::sleep_for(std::chrono::milliseconds(grace_ms));
+        if (auto fn = before_context_lost_exit()) fn();
         std::fflush(nullptr);
         std::_Exit(kContextLostStatus);
     }).detach();

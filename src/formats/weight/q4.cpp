@@ -3,6 +3,7 @@
 #include "dequant.hpp"
 #include "kpack.hpp"
 #include "quant_kernels.cuh"
+#include "nvfp4_dense_mma.cuh"
 #include "nvfp4_mma_experts.cuh"
 #include "device_caps.hpp"
 #include "weight_format.hpp"
@@ -516,7 +517,7 @@ struct Iq4l final : ContiguousRowsWeightFormat {
 // row: the cols / 16 E4M3 group scales, then the row's F32 global scale (NVIDIA's bytes: 4.5 bits per weight with the codes).
 // Experts and dense matrices (prefill through dequant_h).
 struct Nvf4 final : ContiguousRowsWeightFormat {
-    int max_exact_cols() const override { return 64; }
+    int max_exact_cols() const override { return 128; }
     int u4h_id() const override { return 16; }
     bool has_expert_matvec() const override { return true; }
     bool has_expert_matvec_dedup2_swiglu() const override { return tqllm::has_mma_m16n8(); }
@@ -545,13 +546,17 @@ struct Nvf4 final : ContiguousRowsWeightFormat {
     }
     const char * name() const override { return "NVF4"; }
     int max_matvec_cols() const override { return 24; }
-    int fused_gemm_cols() const override { return 256; }
+    int fused_gemm_cols() const override { return 640; }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override { return gemm_ld(m, x, y, n, m.rows, s); }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
+        if (m.layout == 1u && m.meta && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
+            tqllm_cuda::nvfp4_dense_mma(static_cast<const uint8_t *>(m.p), m.aux, m.meta, false, x, y, false, m.rows, m.cols, n, ldy, s);
+            return true;
+        }
         tqllm_cuda::u4h_family_gemm(16, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
         return true;
     }
-    int max_batch_cols() const override { return 24; }
+    int max_batch_cols() const override { return 64; }
     Basis basis() const override { return Basis::Plain; }
     size_t row_bytes(int cols) const override { return size_t(cols) / 2; }
     size_t aux_row_bytes(int cols) const override { return size_t(cols) / 16 + 4; }
@@ -559,14 +564,26 @@ struct Nvf4 final : ContiguousRowsWeightFormat {
         throw std::runtime_error("NVF4 is produced by the NVFP4G loader");
     }
     void matvec(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override {
+        if (m.layout == 1u && m.meta && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
+            tqllm_cuda::nvfp4_dense_mma(static_cast<const uint8_t *>(m.p), m.aux, m.meta, false, x, y, false, m.rows, m.cols, n, m.rows, s);
+            return;
+        }
         tqllm_cuda::u4h_family_matvec_bf16(16, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s);
     }
     bool has_matvec_ld() const override { return true; }
     bool matvec_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {
+        if (m.layout == 1u && m.meta && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
+            tqllm_cuda::nvfp4_dense_mma(static_cast<const uint8_t *>(m.p), m.aux, m.meta, false, x, y, false, m.rows, m.cols, n, ldy, s);
+            return true;
+        }
         tqllm_cuda::u4h_family_matvec_bf16(16, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s, ldy);
         return true;
     }
     void matvec_f32(const Mat & m, const __half * x, float * y, int n, cudaStream_t s) const override {
+        if (m.layout == 1u && m.meta && tqllm_cuda::nvfp4_dense_mma_supported(m.rows, m.cols)) {
+            tqllm_cuda::nvfp4_dense_mma(static_cast<const uint8_t *>(m.p), m.aux, m.meta, false, x, y, true, m.rows, m.cols, n, m.rows, s);
+            return;
+        }
         tqllm_cuda::u4h_family_matvec_f32(16, static_cast<const uint8_t *>(m.p), m.aux, x, y, m.rows, m.cols, n, s);
     }
     // dense NVF4 matrices (modelopt shared expert, LM head): prefill through dequant + cuBLAS
@@ -633,6 +650,7 @@ struct NVFP4G final : WeightFormat {
         if (mixed) throw std::runtime_error("NVFP4G: a row has more than one global scale");
         const void * p = up(w.data(), w.size());
         const void * x = up(a.data(), a.size());
+        tqllm_cuda::nvfp4_dense_ensure_scratch(cols, 2048, s);
         tqllm_cuda::u4h_family_tune(16, static_cast<const uint8_t *>(p), x, rows, cols, s);
         return {p, ID_NVF4, rows, cols, x, nvf4};
     }
@@ -1095,8 +1113,9 @@ struct Q6_K final : WeightFormat {
         if (cols % 256) throw std::runtime_error("Q6_K needs a multiple of 256 columns");
         const int64_t nb = int64_t(rows) * cols / 256;
         std::vector<uint8_t> w6(size_t(nb) * 192), kr(size_t(nb) * 20);
-        for (int64_t b = 0; b < nb; ++b)
+        tqllm::parallel_blocks(nb, [&](int64_t b) {
             tqllm::kpack::q6k(reinterpret_cast<const uint8_t *>(raw.data()) + b * 210, w6.data() + size_t(b) * 192, kr.data() + b * 20);
+        });
         const void * p = up(w6.data(), w6.size());
         const void * a = up(kr.data(), kr.size());
         tqllm_cuda::k6_tune(static_cast<const uint8_t *>(p), static_cast<const uint8_t *>(a), rows, cols, s);
@@ -1195,6 +1214,11 @@ struct DenseTiled final : WeightFormat {
     int dequant_rows_h_align() const override { return 16; }
     bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
         return ContiguousRowsWeightFormat::dequant_rows_strided(*this, *base, m, out, row0, nrows, 16, 128, s);
+    }
+    bool has_dequant_i8() const override { return id == 7; }
+    bool dequant_i8(const Mat & m, int8_t * w8, float * row_scale, cudaStream_t s) const override {
+        return tqllm_cuda::u4h_dense_tiled_dequant_i8(id, static_cast<const uint8_t *>(m.p), m.aux, w8, row_scale,
+                                                      m.rows, m.cols, s);
     }
     bool gemm(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t s) const override { return gemm_ld(m, x, y, n, m.rows, s); }
     bool gemm_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {

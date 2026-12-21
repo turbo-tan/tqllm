@@ -191,6 +191,7 @@ public:
     LockstepEngine(std::unique_ptr<Engine> inner, std::shared_ptr<ByteChannel> ch, int rank)
         : e_(std::move(inner)), ch_(std::move(ch)), rank_(rank) {
         note = e_->note;
+        load_timings = e_->load_timings;
     }
     ~LockstepEngine() override {
         try { stop_followers(); } catch (...) {}
@@ -262,6 +263,7 @@ public:
     bool native_mtp() const override { return e_->native_mtp(); }
     bool adaptive_depth() const override { return e_->adaptive_depth(); }
     bool incremental() const override { return e_->incremental(); }
+    bool prompt_cache_enabled() const override { return e_->prompt_cache_enabled(); }
     bool has_chunked_prefill() const override { return false; }
     void select_slot(int s) override { call(lockstep::Writer(lockstep::Op::select_slot).put(int32_t(s))); e_->select_slot(s); }
     void spec_begin(const std::vector<uint32_t> & p, uint32_t count, int d) override {

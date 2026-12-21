@@ -58,6 +58,8 @@ struct Scratch {
     float* moe_p = nullptr; size_t moe_p_cap = 0;
     x3::XwMoeList* moe_l = nullptr; size_t moe_l_cap = 0;
     x3::XwMoeList* moe_pl = nullptr; size_t moe_pl_cap = 0;  // prompt path: the batched (expert, pass) lists and
+    std::vector<x3::XwMoeList> pm_lists;
+    std::vector<int> pm_list_codec, pm_open_narrow, pm_open_wide;
     static constexpr unsigned kMoePlRing = 16;
     struct PromptSlot {
         x3::XwMoeList* h = nullptr;
@@ -652,10 +654,14 @@ private:
                 mp_wide = std::min({8, std::max(cap_moe, cap_pm), x3::XW_MOE_MAX_PARTS});
             }
 
-            std::vector<x3::XwMoeList> lists;
-            std::vector<int> list_codec;
-            std::vector<int> open_narrow(ncodecs, -1);
-            std::vector<int> open_wide(ncodecs, -1);
+            auto& lists = sc.pm_lists;
+            auto& list_codec = sc.pm_list_codec;
+            auto& open_narrow = sc.pm_open_narrow;
+            auto& open_wide = sc.pm_open_wide;
+            lists.clear();
+            list_codec.clear();
+            open_narrow.assign(ncodecs, -1);
+            open_wide.assign(ncodecs, -1);
             auto push_part = [&](const BankPart& p, int e, int t0, int nv, bool wide) {
                 const int ci = p.codec_idx;
                 auto& open = wide ? open_wide : open_narrow;
@@ -689,7 +695,7 @@ private:
                 if (!c) continue;
                 const BankPart p = part_of(e);
                 for (int t0 = 0; t0 < c;) {
-                    const bool wide = (mp_wide > 0 && (c - t0) > 2 * N);
+                    const bool wide = (mp_wide > 0 && (c - t0) >= 48);
                     const int nv = std::min(wide ? WN : N, c - t0);
                     push_part(p, e, t0, nv, wide);
                     t0 += nv;
@@ -699,9 +705,8 @@ private:
             const size_t list_bytes = lists.size() * sizeof(x3::XwMoeList);
             auto* dl = static_cast<x3::XwMoeList*>(grow(reinterpret_cast<void**>(&sc.moe_pl), sc.moe_pl_cap, list_bytes));
             bool used_pinned = false;
-            // CUDA stages pageable H2D <= 64 KiB asynchronously inside the driver with zero GPU wait;
-            // only use our 16-slot pinned ring for larger prompt lists that would otherwise stall the host.
-            if (!on_stream.captured && list_bytes > 32768u) {
+            // Stage into our 16-slot pinned ring so async H2D never stalls on pageable list copies.
+            if (!on_stream.captured) {
                 auto& ps = sc.moe_pl_ring[(sc.moe_pl_seq++) & (Scratch::kMoePlRing - 1u)];
                 if (ps.pending && ps.ev) {
                     if (cudaEventSynchronize(ps.ev) != cudaSuccess)

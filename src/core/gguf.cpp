@@ -158,6 +158,7 @@ bool gguf_block_layout(uint32_t type, uint64_t & elems, uint64_t & bytes) {
         case GGML_NVFP4G: elems = 128; bytes = 76;  return true;  // F32 global, 8 E4M3 scales, 64 B of E2M1 nibbles
         case GGML_NVFP4:  elems = 64;  bytes = 36;  return true;  // 4 UE4M3 scales, 32 B of E2M1 nibbles (ggml)
         case GGML_FP8T:   elems = 128; bytes = 132; return true;  // F32 scale (repeated per block), 128 E4M3
+        case GGML_FQ4:    elems = 256; bytes = 132; return true;  // FP16 scale + FP16 offset + 128 B uint4 nibbles
         case GGML_GSQ_Q2_0: elems = 64; bytes = 18; return true;
         case GGML_TQ3_4S: elems = 32;  bytes = 16;  return true;
         case GGML_Q2_K:   elems = 256; bytes = 84;  return true;

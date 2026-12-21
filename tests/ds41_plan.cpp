@@ -1703,6 +1703,78 @@ void test_super_prefill_dspark_and_subwin() {
         check(clamped == 3000, "super_prefill_sub_window clamps to cached buffer cap when smaller than negotiated");
     }
 }
+
+void test_gb10_unified_memory_and_prefix_rules() {
+    constexpr size_t MiB = size_t(1) << 20;
+    constexpr size_t GiB = size_t(1) << 30;
+
+    // 1. SWA ring prefix-cache rewind slack for multi-turn stripped-<think> histories:
+    check(tqllm::ds41_swa_ring_rows(8192, 512, 64, /*prompt_reuse=*/true) == 512 + 1024 &&
+          tqllm::ds41_swa_ring_rows(131072, 512, 64, /*prompt_reuse=*/false) == 512 + 1024,
+          "small context or disabled prompt_reuse keeps 1024-token SWA slack");
+    check(tqllm::ds41_swa_ring_rows(16384, 512, 64, /*prompt_reuse=*/true) == 512 + 4096 &&
+          tqllm::ds41_swa_ring_rows(65536, 512, 64, /*prompt_reuse=*/true) == 512 + 8192 &&
+          tqllm::ds41_swa_ring_rows(131072, 512, 64, /*prompt_reuse=*/true) == 512 + 8192,
+          ">=16K prompt_reuse scales SWA rewind slack up to 8192 tokens for stripped <think> blocks");
+    check(tqllm::ds41_swa_ring_rows(256, 512, 64, /*prompt_reuse=*/true) == 256,
+          "swa_ring_rows never exceeds total context capacity");
+
+    // 2. Unified-memory (GB10 integrated) safe free-RAM floor vs discrete PCIe floor:
+    check(tqllm::ds41_effective_keep_free(0, /*integrated=*/false, 100 * GiB, 512 * MiB) == tqllm::kDs41MinDecodeReserve,
+          "discrete GPU keeps 384 MiB minimum decode reserve");
+    check(tqllm::ds41_effective_keep_free(0, /*integrated=*/true, 64 * MiB, 512 * MiB) == tqllm::kDs41MinDecodeReserve,
+          "synthetic <=1 GiB fixture on integrated GPU keeps 384 MiB reserve");
+    check(tqllm::ds41_effective_keep_free(768 * MiB, /*integrated=*/true, 102 * GiB, 512 * MiB) ==
+              12 * GiB + 512 * MiB,
+          "GB10 unified memory auto-reserves 12 GiB + Engram cache when -fitt is default 768 MiB");
+    check(tqllm::ds41_effective_keep_free(24 * GiB, /*integrated=*/true, 102 * GiB, 512 * MiB) == 24 * GiB,
+          "explicit larger -fitt (e.g. 24 GiB) wins over integrated floor");
+
+    // 3. Direct-I/O page-cache bypass decision when no HostExpertTier is active:
+    check(!tqllm::ds41_should_bypass_loader_page_cache(true, true, 64 * MiB, 128 * MiB, 121 * GiB),
+          "tiny <=1 GiB synthetic fixtures skip direct-I/O page-cache bypass");
+    check(tqllm::ds41_should_bypass_loader_page_cache(true, true, 102 * GiB, 223 * GiB, 121 * GiB) &&
+          tqllm::ds41_should_bypass_loader_page_cache(true, false, 40 * GiB, 45 * GiB, 121 * GiB),
+          "unified-memory GPUs bypass OS page cache on >1 GiB models to prevent double-buffering and swap");
+    check(tqllm::ds41_should_bypass_loader_page_cache(false, true, 102 * GiB, 223 * GiB, 125 * GiB) &&
+          !tqllm::ds41_should_bypass_loader_page_cache(false, true, 40 * GiB, 45 * GiB, 125 * GiB) &&
+          !tqllm::ds41_should_bypass_loader_page_cache(false, false, 102 * GiB, 223 * GiB, 125 * GiB),
+          "discrete GPUs without HostTier bypass page cache only when partial banks stream a model exceeding RAM");
+
+    // 4. High-residency SuffixCopy (>= 75% expert slots resident in GPU memory):
+    check(tqllm::ds41_is_high_residency_bank(318, 384) &&
+          tqllm::ds41_is_high_residency_bank(288, 384) &&
+          !tqllm::ds41_is_high_residency_bank(287, 384) &&
+          !tqllm::ds41_is_high_residency_bank(46, 384),
+          "high-residency threshold activates at >=75% resident slots (e.g. GB10 318/384)");
+    check(tqllm::ds41_suffix_draft_budget(2, 1, 6, 6, 0, /*high_residency=*/false) == 0 &&
+          tqllm::ds41_suffix_draft_budget(3, 2, 6, 6, 0, /*high_residency=*/false) == 0,
+          "low-residency banks still reject 2-3 token matches");
+    check(tqllm::ds41_suffix_draft_budget(2, 1, 6, 6, 0, /*high_residency=*/true) == 2 &&
+          tqllm::ds41_suffix_draft_budget(2, 3, 6, 6, 0, /*high_residency=*/true) == 4 &&
+          tqllm::ds41_suffix_draft_budget(3, 1, 6, 6, 0, /*high_residency=*/true) == 3 &&
+          tqllm::ds41_suffix_draft_budget(3, 2, 6, 6, 0, /*high_residency=*/true) == 5 &&
+          tqllm::ds41_suffix_draft_budget(2, 2, 0, 6, 0, /*high_residency=*/true) == 0 &&
+          tqllm::ds41_suffix_draft_budget(3, 2, 6, 6, 2, /*high_residency=*/true) == 0 &&
+          tqllm::ds41_suffix_draft_budget(1, 5, 6, 6, 0, /*high_residency=*/true) == 0,
+          "high-residency SuffixCopy drafts unanimous 2-3 token matches and backs off after 2 rejects");
+
+    // 5. Super-prefill eligibility when balanced win_cap < 4096 on non-multiple-of-4096 prompts (10812, 14836, 28197),
+    //    as well as tail-absorbed 9031 (win_cap = 4516):
+    for (int tok : {10812, 14836, 28197}) {
+        const int wcap = tqllm::ds41_balanced_prefill_window(tok, 4096, 64);
+        check(wcap < 4096 && tqllm::ds41_super_prefill_eligible(tok, wcap, 4096),
+              "balanced non-multiple-of-4096 long prompts remain eligible for super_prefill when pf_window >= 4096");
+    }
+    {
+        const int w9k = tqllm::ds41_balanced_prefill_window(9031, 4096, 64);
+        check(w9k == 4516 && tqllm::ds41_super_prefill_eligible(9031, w9k, 4096),
+              "tail-absorbed 9031-token prompt (win_cap=4516) is eligible for 1-pass super_prefill");
+    }
+    check(!tqllm::ds41_super_prefill_eligible(4096, 4096, 4096) &&
+          !tqllm::ds41_super_prefill_eligible(270, 128, 128),
+          "single-window prompts and small test pf_window (< 4096) stay on standard window path");
+}
 }  // namespace
 
 int main() {
@@ -1718,6 +1790,7 @@ int main() {
     test_coexec_partitioners();
     test_super_prefill_plan();
     test_super_prefill_dspark_and_subwin();
+    test_gb10_unified_memory_and_prefix_rules();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;

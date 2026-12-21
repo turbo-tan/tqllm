@@ -695,6 +695,187 @@ int main() {
     // 3. Mistral [THINK] + [TOOL_CALLS]/[ARGS] serving & StreamWriter
     test_mistral_serving(tok1);
 
+    // 4. Muse-1.5 3-state MuseThinkState, multi-segment to=self across budget, thinking_budget=2,
+    //    headerless trailing segment exclusion, and <atem:function_calls> tools Phase-2 continuation.
+    {
+        std::vector<std::string> toks = {
+            "<unk>", "<|begin_of_text|>", "<|end_of_text|>",
+            "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|patch|>"
+        };
+        std::vector<int32_t> ttypes = {3, 3, 3, 3, 3, 3, 3, 3};
+        constexpr uint32_t kEot = 6;
+        for (int c = 32; c <= 126; ++c) {
+            toks.push_back(gpt2_encode_ascii(std::string(1, char(c))));
+            ttypes.push_back(1);
+        }
+        toks.push_back(gpt2_encode_ascii("\n"));
+        ttypes.push_back(1);
+
+        MiniGguf mg;
+        mg.kv_str("general.architecture", "muse-glimmer");
+        mg.kv_str("tokenizer.ggml.model", "gpt2");
+        mg.kv_str("tokenizer.ggml.pre", "llama4");
+        mg.kv_bool("tokenizer.ggml.ignore_merges", true);
+        mg.kv_str_arr("tokenizer.ggml.tokens", toks);
+        mg.kv_i32_arr("tokenizer.ggml.token_type", ttypes);
+        mg.kv_str_arr("tokenizer.ggml.merges", {});
+        mg.kv_u32("tokenizer.ggml.bos_token_id", 1u);
+        mg.kv_u32("tokenizer.ggml.eos_token_id", 2u);
+        mg.kv_u32("tokenizer.ggml.eot_token_id", kEot);
+        mg.kv_bool("tokenizer.ggml.add_bos_token", false);
+        const auto mp = dir / "muse_tok.gguf";
+        mg.write(mp);
+        tqllm::Tokenizer mtok;
+        mtok.load(mp.string());
+
+        auto & so = tqserve::serve_options();
+        const auto saved_so = so;
+        so.muse_channels = true;
+        so.verbatim_effort = true;
+        so.think_off_without_tools = true;
+        so.think_open = " to=self<|message|>";
+        so.think_close = "<|eom|><|start|>assistant to=user<|message|>";
+        so.think_off = " to=user<|message|>";
+
+        // F3(a): Small explicit thinking_budget=2 must NOT cut mid-header (" to=self"), must wait for <|message|> + body.
+        const std::vector<uint32_t> tiny_gen = mtok.encode(
+            " to=self<|message|>plan\n",
+            tqllm::Tokenizer::Specials::all);
+        const size_t open_hdr_len = mtok.encode(" to=self<|message|>", tqllm::Tokenizer::Specials::all).size();
+        CHECK(open_hdr_len > 2u);
+        CHECK(tqserve::muse_thinking_state(mtok, true, tiny_gen.data(), 2u) == tqserve::MuseThinkState::PendingHeader);
+        CHECK(tqserve::muse_thinking_state(mtok, true, tiny_gen.data(), open_hdr_len) == tqserve::MuseThinkState::OpenBody);
+        {
+            tqserve::ChatRequest tr;
+            tr.thinking = true;
+            tr.prompt_text = "<|start|>user<|message|>hi<|eot|><|start|>assistant";
+            tr.thinking_budget = 2;
+            tr.max_tokens = 64;
+            tr.continuation = 1;
+            tqserve::ThinkingBudgetGuard tg(tr, true);
+            CHECK(tqserve::check_thinking_budget(tg, mtok, tr, so, tiny_gen));
+            CHECK(tg.tripped && tg.cut_at == static_cast<uint32_t>(open_hdr_len));
+        }
+
+        // F3(b): Multi-segment <|eom|><|start|>assistant to=self<|message|> landing right on budget must stay PendingHeader
+        // (neither disarm nor cut mid-header), then cut on newline inside segment 2 OpenBody.
+        const std::string seg1_eom = " to=self<|message|>step 1<|eom|>";
+        const std::string seg2_hdr = "<|start|>assistant to=self<|message|>";
+        const std::string seg2_line = "a_12=874707, S_10=108340\n";
+        const std::vector<uint32_t> p1_raw = mtok.encode(seg1_eom + seg2_hdr + seg2_line + "extra",
+                                                         tqllm::Tokenizer::Specials::all);
+        const size_t eom_at = mtok.encode(seg1_eom, tqllm::Tokenizer::Specials::all).size();
+        const size_t cut_len = mtok.encode(seg1_eom + seg2_hdr + seg2_line, tqllm::Tokenizer::Specials::all).size();
+        CHECK(tqserve::muse_thinking_state(mtok, true, p1_raw.data(), eom_at) == tqserve::MuseThinkState::PendingHeader);
+        CHECK(tqserve::muse_thinking_state(mtok, true, p1_raw.data(), cut_len) == tqserve::MuseThinkState::OpenBody);
+
+        tqserve::ChatRequest mr;
+        mr.thinking = true;
+        mr.prompt_text = "<|start|>user<|message|>recurrence<|eot|><|start|>assistant";
+        mr.thinking_budget = static_cast<int32_t>(eom_at);  // budget lands right on <|eom|> between segments!
+        mr.budget_message = "\nBudget reached; state final results in 5 brief lines.";
+        mr.auto_budget = true;
+        mr.max_tokens = 256;
+        mr.return_token_ids = true;
+        mr.continuation = 1;
+        {
+            tqserve::ThinkingBudgetGuard mg_guard(mr, true);
+            CHECK(tqserve::check_thinking_budget(mg_guard, mtok, mr, so, p1_raw));
+            CHECK(mg_guard.tripped && mg_guard.cut_at == static_cast<uint32_t>(cut_len));
+        }
+
+        // F3(c): Trailing incomplete headerless segment (<|eom|><|start|>assistant to=self without <|message|>) never leaks into text.
+        {
+            const std::vector<uint32_t> partial_tail = mtok.encode(
+                " to=self<|message|>step 1<|eom|><|start|>assistant to=self",
+                tqllm::Tokenizer::Specials::all);
+            tqserve::DecodeResult pr;
+            tqserve::finish(mtok, mr, partial_tail, pr);
+            CHECK(pr.text.empty() && pr.reasoning == "step 1");
+        }
+
+        tqserve::DecodeResult r1;
+        r1.prompt_tokens = 490;
+        r1.prefill_ms = 225.0;
+        r1.decode_ms = 1000.0;
+        tqserve::finish(mtok, mr, p1_raw, r1, static_cast<uint32_t>(cut_len));
+        CHECK(r1.finish_reason == "length" && r1.think_opened && !r1.think_closed);
+        CHECK(r1.raw_token_ids.size() == cut_len);
+
+        const auto forced = tqserve::encode_budget_force_close(
+            mtok,
+            tqserve::muse_effective_budget_message(so, mr, false),
+            tqserve::muse_effective_think_close(so, mr));
+        auto mr2 = tqserve::make_budget_phase2(mr, {10u, 11u}, r1.raw_token_ids, forced, r1.completion_tokens);
+        const std::vector<uint32_t> p2_gen = mtok.encode("FINAL_ANSWER: a_12=874707, S_10=108340<|eot|>",
+                                                         tqllm::Tokenizer::Specials::all);
+        tqserve::DecodeResult r2;
+        r2.prompt_tokens = 490 + static_cast<uint32_t>(cut_len + forced.size());
+        r2.cached_tokens = 490 + static_cast<uint32_t>(cut_len);
+        r2.prefill_ms = 22.0;
+        r2.decode_ms = 80.0;
+        tqserve::finish(mtok, mr2, p2_gen, r2);
+        CHECK(r2.finish_reason == "stop" && r2.text == "FINAL_ANSWER: a_12=874707, S_10=108340");
+
+        // R1: /v1/completions (req.chat == false, raw prompt without <|message|>) preserves direct completion text.
+        {
+            tqserve::ChatRequest raw_req;
+            raw_req.chat = false;
+            raw_req.thinking = false;
+            raw_req.prompt_text = "def f():";
+            raw_req.max_tokens = 32;
+            const std::vector<uint32_t> raw_gen = mtok.encode(" return 1<|eot|>", tqllm::Tokenizer::Specials::all);
+            tqserve::DecodeResult raw_res;
+            tqserve::finish(mtok, raw_req, raw_gen, raw_res);
+            CHECK(raw_res.finish_reason == "stop" && raw_res.text == "return 1");
+        }
+
+        // R2: thinking_budget == 0 with req.tools == true injects tool-aware budget_message + open "<|eom|><|start|>assistant".
+        {
+            tqserve::ChatRequest b0_tool;
+            b0_tool.chat = true;
+            b0_tool.thinking = true;
+            b0_tool.tools = true;
+            b0_tool.prompt_text = "<|start|>user<|message|>weather<|eot|><|start|>assistant";
+            b0_tool.max_tokens = 64;
+            tqserve::resolve_thinking_budget(
+                b0_tool, 0,
+                tqserve::muse_effective_budget_message(so, b0_tool, false, "\nBudget reached; state final results in 5 brief lines."),
+                512);
+            CHECK(!b0_tool.thinking);
+            CHECK(b0_tool.prompt_text.find("proceed directly to the tool call") != std::string::npos);
+            CHECK(b0_tool.prompt_text.ends_with("<|eom|><|start|>assistant"));
+        }
+
+        const auto comb = tqserve::combine_budget_phases(
+            mtok, mr, r1, r2, forced,
+            [](const auto & tk, const auto & rq, const auto & ids, auto & res) { tqserve::finish(tk, rq, ids, res); });
+        CHECK(comb.finish_reason == "stop" && comb.think_opened && comb.think_closed);
+        CHECK(comb.prefill_ms == 225.0 && comb.decode_ms == 1102.0);
+        CHECK(comb.reasoning.find("S_10=108340") != std::string::npos);
+        CHECK(comb.reasoning.find("Budget reached") != std::string::npos);
+        CHECK(comb.text == "FINAL_ANSWER: a_12=874707, S_10=108340");
+
+        // F4: req.tools Phase-2 forced close leaves "<|eom|><|start|>assistant" open for tool channel emission.
+        auto tmr = mr;
+        tmr.tools = true;
+        const auto tforced = tqserve::encode_budget_force_close(
+            mtok,
+            tqserve::muse_effective_budget_message(so, tmr, false),
+            tqserve::muse_effective_think_close(so, tmr));
+        const std::vector<uint32_t> tp2_gen = mtok.encode(
+            " to=user<|message|>Tool result ready.<|eot|>",
+            tqllm::Tokenizer::Specials::all);
+        tqserve::DecodeResult tr2;
+        tqserve::finish(mtok, tqserve::make_budget_phase2(tmr, {10u}, r1.raw_token_ids, tforced, r1.completion_tokens), tp2_gen, tr2);
+        const auto tcomb = tqserve::combine_budget_phases(
+            mtok, tmr, r1, tr2, tforced,
+            [](const auto & tk, const auto & rq, const auto & ids, auto & res) { tqserve::finish(tk, rq, ids, res); });
+        CHECK(tcomb.think_opened && tcomb.think_closed && tcomb.text == "Tool result ready.");
+        CHECK(tcomb.reasoning.find("proceed directly to the tool call") != std::string::npos);
+        so = saved_so;
+    }
+
     std::filesystem::remove_all(dir);
     std::printf("nemochonk-tokenizer: PASS\n");
     return 0;

@@ -51,6 +51,8 @@ int main() {
     check(tqllm::ds41_stream_class("blk.3.ffn_down_exps.weight", 29) == 2, "ds41: quantised routed experts are banked");
     check(tqllm::ds41_stream_class("blk.3.ffn_up_exps.weight", 0) == 0, "ds41: F32 experts stay resident");
     check(tqllm::ds41_stream_class("blk.3.ffn_down_shexp.weight", 29) == 0, "ds41: shared expert stays resident");
+    check(tqllm::unified_memory_refusal(115 * G, tqllm::streaming_resident_need(241 * G, 0, 232 * G)).empty(),
+          "idle GB10, 241 GB NemoChonk-Flash-422B streaming: loads");
 
     fs::remove_all(d);
     if (failures) return 1;

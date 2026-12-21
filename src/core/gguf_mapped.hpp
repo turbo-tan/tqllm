@@ -59,6 +59,8 @@ public:
     void release_pages() const;
     // Drop one tensor's pages (whole pages inside it); its view stays valid and faults back in on access.
     void release_tensor(const std::string & name) const;
+    // Start asynchronous OS read-ahead for one tensor (MADV_WILLNEED; no-op on folders or replaced tensors).
+    void prefetch_tensor(const std::string & name) const noexcept;
     // A tensor read row by row (a table larger than the page cache): no read-ahead around each fault.
     void advise_random(const std::string & name) const;
     // Read one tensor once so its pages are cached; returns the bytes read.

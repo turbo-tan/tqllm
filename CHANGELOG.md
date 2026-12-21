@@ -3,7 +3,7 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## Unreleased
+## 3.6.0 (2026-12-21)
 
 ### New
 - **NemoChonk-Flash-422B-A24B (`mistralai/NemoChonk-Flash-422B-A24B-Preview`)**: full native engine and multimodal Pixtral `--mmproj` support alongside NemoChonk-Nano-95B-A7B (#265). Docs: `docs/models/nemochonk.md`.
@@ -12,6 +12,24 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   - **NVMe-spilling prefill & decode performance (lossless MXFP4):** layer-outer super-window prefill up to `32K` tokens with 3-stage async NVMe/RAM/PCIe/GPU pipelining, double-buffered Ampere+ MXFP4 grouped MMA GEMM, lazy CUDA VMM KV (`16K` initial rows, `16K` growth steps), permanent/transient VRAM reclamation, Linux 2 MiB THP `HostExpertTier`, column-major sparse AVX2+FMA MXFP4 CPU lane with transparent GPU col<->row transpose, parallel multi-part `O_DIRECT` `ReadPool`, and cumulative joint-probability MTP gating (depth `1..7` full-RAM, `0..6` under NVMe spill).
   - **Native EXL3 (`GGML_X3`) support, sidecar MTP & long-context Tensor-Core acceleration:** direct Hugging Face `MistralLarge5ForCausalLM` EXL3 folder loading with `O_DIRECT` coalesced `read_slice_body`, runtime GDP `v_hr_order`/`beta_hr_order`, auto-discovered sibling `*-MTP.gguf` / `-md` sidecar MTP overlay (mixed EXL3 trunk + MXFP4 MTP), hybrid `Int8Gemm` dense EXL3 prefill with FP16 `ClampedReluSqr` down slabs (guarded by `--prefill-int8 on|off`), 64-token K-tiled `x3_mul1_pmoe_wide` expert prefill, AVX2 K-sliced 2-matrix `ClampedReluSqr` CPU lane (`KH=4..6`), `sm_80+` BF16 Tensor-Core DSA Lightning Indexer (`n>=8` prefill and `n>=2` verify at `>=32K` ctx) + BF16 TC NoPE MQA prefill, synchronous Linux `mmap`/`munmap` HostTier chunks & transient super-window `h_host`, live decode MTP stats in `/monitor`, and graceful `SIGTERM` shutdown.
   - **Quantized GGUF (`IQ2_XXS` / IQ / K-quant) prefill & decode acceleration:** `WeightFormat::dequant_rows_h()` slabbed `Int8Gemm` dense prefill (with zero-extra-VRAM FP16 `ClampedReluSqr` down slabs), MMQ INT8 grouped expert prefill in super-window `run_loaded_lot`, fused Stage 1+2 `ClampedReluSqr` + `Q8_K` quantization and integer-domain multi-row prefetched AVX2 `IQ2_XXS` matmul in `HostTierCpuExec` for `IqBank`/`KQuant` experts, plus 88% `HostExpertTier` RAM cap and dedicated full-RAM CPU-lane super-window/MTP tier.
+- **NemoChonk-Nano-95B-A7B on 8 GB and 10 GB:** `--vram-budget MiB` is a hard per-process VRAM ceiling, and the memory plan places experts across VRAM, pinned RAM and NVMe. Faster cold start, and the same greedy output from launch to launch (20/20 cold restarts).
+- **Muse-Glimmer-1.5-30B:** packed FQ4 weights (Meta's QAT INT4 pack), two-GPU tensor parallel (`--split tp`), native NVFP4 on GB10 with 8 slots of up to 1M context (K/V memory allocated as used), Tensor-Core attention and weight kernels on Tesla V100, and Vulkan on an RX 580 8 GB (layers spill to host-visible memory).
+- **CPU-only serving:** Qwen3.5-architecture dense models with `-DTQLLM_CUDA=OFF -DTQLLM_CPU=ON`; AVX2/FMA kernels with a baseline fallback, chosen at run time; GCC, Clang and MSVC 2022.
+- A local server writes a user-only lease file (`~/.local/state/tqllm/servers/<port>.json`) so tqArena can find it; removed on exit.
+
+### Fixed
+- **Muse-Glimmer-1.5 DFlash2:** the drafter reads the target layers it was trained on, so more draft tokens are accepted. A thinking budget cut continues without prefilling the prompt again. Tool calls parse on V100.
+- **DeepSeek-V4.1-Flash:** pinned upload fences, worker lifetime, prefetch publish order, FP32 shared expert inputs and radix tie retry (#286, from @fdematos's #256 review); less page-cache and swap pressure on GB10.
+- **NemoChonk:** prefill convolution-state race and unordered expert merge (greedy output could change between launches); the load guard counts only what must stay resident; computed host RAM reserve for models larger than RAM.
+- CPU expert lanes: balanced uneven X3 splits on 12- and 16-core CPUs (#282).
+
+### Known issues
+- DeepSeek-V4.1-Flash with many images in one conversation on two GPUs can run out of memory and stop serving (#290); fix planned for 3.6.1.
+- NemoChonk-Nano at the 8 GB cap: the same request repeated to a running server can give a different greedy answer. `TQLLM_DEBUG=moe_cpu_threads:0` gives identical repeats, at lower speed.
+- NemoChonk-Flash 422B: one RTX 3090 at 131072 context is very slow (experts stream from NVMe); two RTX 3090s need `TQLLM_HOST_TIER=85` for prompts past 128K tokens; on GB10 use `--fit-target` with `--vram-budget`.
+- NemoChonk-Flash 422B reasons first, also with thinking off, so a short `max_tokens` can end with empty visible content.
+- Muse-Glimmer-1.5: a wrong answer on our math recurrence prompt with one-GPU greedy decoding.
+- Mac M5 on macOS 27 can repeat one token on Qwen3.8-27B MLX 4-bit (#24). Workaround: `TQLLM_DEBUG=no_matrix_unit`.
 
 ## 3.5.0 (2026-12-19)
 

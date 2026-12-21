@@ -8,6 +8,8 @@
 #endif
 #include <windows.h>
 
+#include <atomic>
+#include <cstdint>
 #include <process.h>
 #include <stdlib.h>
 #include <stdexcept>
@@ -139,5 +141,62 @@ std::string library_error() { return g_library_error ? message(g_library_error) 
 
 int process_id() { return _getpid(); }
 char ** environment() { return _environ; }
+
+void write_user_only_atomic(const std::string & dir, const std::string & filename, const std::string & content) {
+    if (dir.empty() || filename.empty() || filename.find('/') != std::string::npos || filename.find('\\') != std::string::npos) {
+        throw std::runtime_error("write_user_only_atomic: invalid path");
+    }
+    for (size_t i = 0; i <= dir.size(); ++i) {
+        if (i == dir.size() || dir[i] == '/' || dir[i] == '\\') {
+            const std::string sub = dir.substr(0, i);
+            if (sub.empty() || (sub.size() == 2 && sub[1] == ':')) continue;
+            const std::wstring wsub = wide(sub);
+            const DWORD attr = GetFileAttributesW(wsub.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+            if (!CreateDirectoryW(wsub.c_str(), nullptr)) {
+                const DWORD e = GetLastError();
+                if (e != ERROR_ALREADY_EXISTS) throw std::runtime_error("mkdir " + sub + ": " + message(e));
+            }
+        }
+    }
+    static std::atomic<uint64_t> seq{0};
+    const std::string target = dir + "/" + filename;
+    const std::string tmp = dir + "/." + filename + ".tmp." + std::to_string(_getpid()) + "." +
+                            std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+    HANDLE h = CreateFileW(wide(tmp).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("open temp " + tmp + ": " + message(GetLastError()));
+    size_t done = 0;
+    while (done < content.size()) {
+        const DWORD want = DWORD(content.size() - done > (1u << 28) ? (1u << 28) : (content.size() - done));
+        DWORD wrote = 0;
+        if (!WriteFile(h, content.data() + done, want, &wrote, nullptr)) {
+            const DWORD e = GetLastError();
+            CloseHandle(h);
+            DeleteFileW(wide(tmp).c_str());
+            throw std::runtime_error("write " + tmp + ": " + message(e));
+        }
+        done += size_t(wrote);
+    }
+    if (!FlushFileBuffers(h)) {
+        const DWORD e = GetLastError();
+        CloseHandle(h);
+        DeleteFileW(wide(tmp).c_str());
+        throw std::runtime_error("flush " + tmp + ": " + message(e));
+    }
+    CloseHandle(h);
+    if (!MoveFileExW(wide(tmp).c_str(), wide(target).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD e = GetLastError();
+        DeleteFileW(wide(tmp).c_str());
+        throw std::runtime_error("rename " + tmp + " -> " + target + ": " + message(e));
+    }
+}
+
+bool unlink_file(const std::string & path) noexcept {
+    try {
+        return !path.empty() && DeleteFileW(wide(path).c_str()) != 0;
+    } catch (...) {
+        return false;
+    }
+}
 
 }  // namespace tqllm::os

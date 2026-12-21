@@ -6,6 +6,7 @@
 #include "model_impl.hpp"
 #include "registry.hpp"
 
+#include <chrono>
 #include <filesystem>
 #include <iostream>
 #include <stdexcept>
@@ -37,13 +38,21 @@ Model::Model(const std::string & w, const std::string & t, uint32_t c, int slots
         throw std::invalid_argument("no engine in this build serves " + w);
     }
     const std::string mode_note = check_mode(p, o, *engine, slots);
+    const auto t_load0 = std::chrono::steady_clock::now();
     impl_->e = engine->make(w, t, c, slots, o);
+    const double wall_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();
+    if (impl_->e->load_timings.total_load_ms <= 0.0) {
+        impl_->e->load_timings.total_load_ms = wall_load_ms;
+    }
     if (!o.lora.empty() && impl_->e->lora_count() != int(o.lora.size()))
         throw std::invalid_argument("--lora: this model's engine does not support runtime LoRA adapters");
     if (auto ch = impl_->e->lockstep_channel) {  // one rank of --split layer: rank 0 serves, the other follows
-        const int rank = impl_->e->lockstep_rank; std::string load_note = impl_->e->note;
+        const int rank = impl_->e->lockstep_rank;
+        std::string load_note = impl_->e->note;
+        const LoadTimings lt = impl_->e->load_timings;
         impl_->e = std::make_unique<LockstepEngine>(std::move(impl_->e), ch, rank);
         impl_->e->note = load_note;
+        impl_->e->load_timings = lt;
     }
     auto & note = impl_->e->note;
     if (!mode_note.empty()) note = note.empty() ? mode_note : mode_note + " " + note;
@@ -68,6 +77,8 @@ bool Model::available() const noexcept { return impl_->e->available(); }
 bool Model::adaptive_depth() const { return impl_->e->adaptive_depth(); }
 std::string Model::fit_note() const { return impl_->e->note; }
 std::string Model::kernels() const { return impl_->e->kernels(); }
+LoadTimings Model::load_timings() const { return impl_->e->load_timings; }
+bool Model::prompt_cache_enabled() const { return impl_->e->prompt_cache_enabled(); }
 void Model::select_slot(int slot) { impl_->e->select_slot(slot); }
 void Model::set_prompt_images(const std::vector<PromptImage> & images) { impl_->e->set_prompt_images(images); }
 int Model::lend_device_memory(size_t bytes) { return impl_->e->lend_device_memory(bytes); }

@@ -37,14 +37,52 @@ inline constexpr int kDs41PeerDripExpertsTier = 24;  // max host-tier experts pe
 inline constexpr int kDs41IdleDrainMs = 250;         // drain_idle's refill budget between requests
 inline constexpr int kDs41VerifyMax = 8;             // max tokens per speculative verify pass (1 + up to 7 drafts)
 inline constexpr int kDs41PrefixSlack = 1024;        // SWA ring slack for prefix reuse and DSpark context ring
+inline constexpr int kDs41LargePrefixSlack = 8192;   // stripped-<think> SWA rewind slack on >=16K multi-turn context
 inline constexpr int kDs41DefaultSuffixDraft = 6;    // default SuffixCopy draft length when --draft-max is 0
 inline constexpr int kDs41VerifyDedupCols = 8;       // matches tqllm_cuda::kDedupCols
 inline constexpr int kDs41VerifyDedupStride = 2 + 2 * kDs41VerifyDedupCols;  // matches tqllm_cuda::kDedupStride
 inline constexpr size_t kDs41HostTierChunk = size_t(512) << 20;  // elastic pinned host tier chunk (matches Flash-Next)
 inline constexpr size_t kDs41MinDecodeReserve = size_t(384) << 20;
+inline constexpr size_t kDs41MinIntegratedReserve = size_t(12) << 30;  // unified-memory (GB10) OS + page + scratch floor
 inline constexpr size_t kDs41PrefillMargin = size_t(384) << 20;
 inline constexpr size_t kDs41BorrowSpare = size_t(256) << 20;
 inline constexpr size_t kDs41AllocSlack = size_t(32) << 20;
+
+// Effective SWA ring capacity: scales prefix-rewind slack up to 8192 rows on >=16K prompt-cached sessions
+// (~280 MiB total across 40 FP16 SWA layers) so multi-turn agent histories that strip <think>...</think>
+// blocks >1024 tokens never invalidate the 15K-100K prefix KV cache.
+inline int ds41_swa_ring_rows(uint32_t ctx, int sliding_window, int chunk, bool prompt_reuse) noexcept {
+    const int slack = (prompt_reuse && ctx >= 16384u)
+                          ? std::min<int>(int(ctx / 4u), kDs41LargePrefixSlack)
+                          : kDs41PrefixSlack;
+    const int want = std::max(chunk - 1, slack);
+    return int(std::min<int64_t>(int64_t(ctx), int64_t(sliding_window) + int64_t(want)));
+}
+
+// Effective free-memory floor kept outside expert banks:
+// - Discrete GPUs (or <=1 GiB synthetic fixtures): max(keep_free, 384 MiB).
+// - Unified-memory GPUs (GB10, integrated == true) serving >1 GiB MoE models: max(keep_free, 12 GiB + extra_host_bytes)
+//   so auto-fit without explicit -fitt never starves the Linux OS / user space down to <2 GiB MemAvailable.
+inline size_t ds41_effective_keep_free(size_t keep_free, bool integrated, size_t total_routed_bytes,
+                                       size_t extra_host_bytes = 0) noexcept {
+    if (integrated && total_routed_bytes > (size_t(1) << 30)) {
+        return std::max(keep_free, kDs41MinIntegratedReserve + extra_host_bytes);
+    }
+    return std::max(keep_free, kDs41MinDecodeReserve);
+}
+
+// Whether direct GGUF expert loads (when no HostExpertTier is active) should bypass OS page cache via O_DIRECT:
+// - True on unified-memory GPUs (host_coherent_mem, e.g. GB10) for >1 GiB models so GGUF slices never
+//   double-buffer in Linux page cache alongside unified-RAM GPU banks and push user/Engram memory into swap.
+// - True on partial-VRAM discrete GPUs when the model exceeds physical host RAM.
+inline bool ds41_should_bypass_loader_page_cache(bool host_coherent_mem, bool any_partial_experts,
+                                                 size_t model_experts_bytes, size_t model_total_bytes,
+                                                 uint64_t host_total_ram) noexcept {
+    const size_t big = std::max(model_experts_bytes, model_total_bytes);
+    if (big <= (size_t(1) << 30)) return false;
+    if (host_coherent_mem) return true;
+    return any_partial_experts && host_total_ram > 0 && uint64_t(big) > host_total_ram;
+}
 
 struct Ds41WorkShape {
     int hidden = 0;
@@ -561,19 +599,33 @@ inline bool ds41_should_offload_dspark_experts(bool cpu_offload_supported,
     return host_ok;
 }
 
+// True when every active banked layer holds >= 75% of routed experts in GPU memory (e.g. GB10 318/384 or full-VRAM),
+// making 2-3 token unanimous SuffixCopy verify nearly miss-free while rejected drafts stay deferred in probation.
+inline bool ds41_is_high_residency_bank(int min_slots, int n_experts) noexcept {
+    return n_experts > 0 && min_slots > 0 && int64_t(min_slots) * 4 >= int64_t(n_experts) * 3;
+}
+
 // Adaptive SuffixCopy draft budget from longest-match length, occurrence count, unanimous continuation
 // prefix length (consensus_len), and consecutive zero-accept streak.
 // - When multiple occurrences reach `match_len`, drafts stop right before the first branching token
 //   (consensus_len == 0 skips branch points entirely, avoiding wasted off-distribution MoE misses).
 // - When a single occurrence matches, depth scales smoothly with match length and backs off on weak streaks.
+// - When `high_residency` is true (>= 75% expert slots resident in GPU memory), unlocks unanimous 2-3 token
+//   context matches with fast 2-reject backoff, recovering ~2x speculative decode on code and structured tool output.
 inline int ds41_suffix_draft_budget(int match_len, int match_count, int consensus_len,
-                                    int max_draft, int reject_streak) {
-    if (max_draft <= 0 || match_len < 4 || consensus_len <= 0) return 0;
+                                    int max_draft, int reject_streak, bool high_residency = false) {
+    const int min_len = high_residency ? 2 : 4;
+    if (max_draft <= 0 || match_len < min_len || consensus_len <= 0) return 0;
     const int cap = std::min({max_draft, consensus_len, kDs41VerifyMax - 1});
+    if (high_residency && match_len < 4) {
+        if (reject_streak >= 2) return 0;
+        if (match_len == 2) return std::min(cap, match_count >= 2 ? 4 : 2);
+        return std::min(cap, match_count >= 2 ? 5 : 3);
+    }
     if (match_count >= 2) return cap;
-    if (reject_streak >= 2 && match_len < 8) return 0;
-    if (match_len < 7) return std::min(cap, 2);
-    if (match_len < 12) return std::min(cap, 3);
+    if (reject_streak >= (high_residency ? 4 : 2) && match_len < 8) return 0;
+    if (match_len < 7) return std::min(cap, high_residency ? 3 : 2);
+    if (match_len < 12) return std::min(cap, high_residency ? 4 : 3);
     if (match_len < 16) return std::min(cap, 5);
     return cap;
 }
@@ -1312,6 +1364,13 @@ inline size_t ds41_super_prefill_host_bytes(const Ds41SuperPrefillShape &s, int 
         bytes += align256(t * size_t(s.cand_stride));           // cand_host
     }
     return bytes;
+}
+
+// Whether a multi-window layer-major prefill is eligible for a layer-outer super-window:
+// gates on the engine's `pf_window >= kDs41PlanPrefillBaseMax` (NOT the balanced `win_cap`, which
+// ds41_balanced_prefill_window() shrinks to e.g. 3011 on 9031 tokens or 3709 on 14836 tokens).
+inline bool ds41_super_prefill_eligible(int total, int win_cap, int pf_window) noexcept {
+    return win_cap > 0 && pf_window >= kDs41PlanPrefillBaseMax && total > win_cap;
 }
 
 // Plan the largest multi-window layer-outer super-window `super_cap in [2 * win_cap .. total]`

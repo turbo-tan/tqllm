@@ -58,6 +58,7 @@ struct EngineOptions {
     std::string tp_peer;       // rank 0's address on the linked network (rank 1 runs `glm-gpu MODEL --tokens 1 --tp-rank 1 ...`)
     bool split_layers = false; // --split layer (with --tp-rank): each rank (GPU) holds a contiguous range of layers, the hidden
                                // rows go rank to rank (exact; capacity: two GPUs hold one model). docs/steering plans multi-gpu
+    bool split_tp = false;     // --split tp: in-process 2-GPU tensor parallelism across local GPUs (Muse Glimmer)
     bool split_experts = false; // --split experts (with --tp-rank, Flash-Next): while rank 1 has no request of its own it computes
                                 // the experts e % 2 == 1 of rank 0's decode forwards (exact: same kernels, combine in one-box order)
     std::vector<uint32_t> split_at;  // --split-at A[,B,...]: first layer of rank 1 (2, ...); empty: sized by each GPU's free memory
@@ -114,8 +115,10 @@ struct EngineOptions {
     // memory fit (llama.cpp names): -fit on|off, -fitt MiB free after loading, -fitc smallest context it may set
     bool fit = true;
     long fit_target_mb = -1;  // -1: 768, or 256 under WSL (WDDM; measured 2026-10-08, results/20261008_kv_host_tail)
+    long vram_budget_mb = 0;  // --vram-budget MiB: hard per-process GPU VRAM ceiling (0: full physical GPU)
     uint32_t fit_min_ctx = 4096;
     bool fit_lossy = true;  // -fitl off: refuse a load that needs another KV codec / context / prefill split (default: apply and announce)
+    bool reduced_context_consented = false;  // --allow-reduced-context (or explicit -fitl on): explicit consent to serve shorter context
     // parallel slots (tqserve --np): --slot-reserve MiB free per slot after loading, else the load refuses the --np and
     // names the largest that fits; --graph-cache N captured CUDA graphs kept (~12 MB each, least recently used evicted)
     long slot_reserve_mb = -1;  // -1: by drafter (fit_slot_reserve_mb: 128 with -md / --mtp, else 32)

@@ -1269,6 +1269,70 @@ void test_x3_nband_chunks() {
     }
 }
 
+void test_clamped_relu_sqr_fused_multithread() {
+    constexpr int H = 768, F = 512, N_TOK = 4, N_EXP = 5;
+    auto make_desc = [](uint32_t up_t, uint32_t dn_t) {
+        HostTierCpuLayerDesc d{};
+        d.gate_type = 0;
+        d.up_type = up_t;
+        d.down_type = dn_t;
+        if (up_t == GGML_MXFP4) {
+            d.piece[2] = size_t(cpu::kq_row_bytes(cpu::kMxfp4Split, H)) * size_t(F);
+            d.piece[3] = size_t(cpu::kq_aux_row_bytes(cpu::kMxfp4Split, H)) * size_t(F);
+        } else {
+            d.piece[2] = size_t(cpu::iq_bank_row_bytes(up_t, H)) * size_t(F);
+            d.piece[3] = size_t(cpu::iq_bank_aux_row_bytes(up_t, H)) * size_t(F);
+        }
+        d.piece[4] = size_t(cpu::iq_bank_row_bytes(dn_t, F)) * size_t(H);
+        d.piece[5] = size_t(cpu::iq_bank_aux_row_bytes(dn_t, F)) * size_t(H);
+        d.activation = HostTierMoeAct::ClampedReluSqr;
+        d.relu_clamp = 16.0f;
+        return d;
+    };
+
+    HostTierCpuExec exec1(H, F, 1);
+    HostTierCpuExec exec16(H, F, 16);
+    std::vector<float> x(size_t(N_TOK) * size_t(H));
+    for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.004f;
+
+    for (uint32_t up_t : {uint32_t(GGML_Q3_K), uint32_t(GGML_MXFP4)}) {
+        const auto desc = make_desc(up_t, GGML_Q2_K);
+        check(HostTierCpuExec::supports_layer(desc, H, F), "supports ClampedReluSqr 2-mat");
+        const size_t blk_b = desc.piece[2] + desc.piece[3] + desc.piece[4] + desc.piece[5];
+        std::vector<std::vector<char>> blks(N_EXP, std::vector<char>(blk_b, 0));
+        const uint16_t h_sc = 0x1800u;
+        for (int e = 0; e < N_EXP; ++e) {
+            uint8_t * raw = reinterpret_cast<uint8_t *>(blks[size_t(e)].data());
+            for (size_t i = 0; i < blk_b; ++i) raw[i] = uint8_t(lcg() >> 16);
+            if (up_t == GGML_MXFP4) {
+                std::memset(raw + desc.piece[2], 122, desc.piece[3]);
+            } else {
+                const size_t nb_u = size_t(F) * size_t(H) / 256u;
+                const size_t ab_u = desc.piece[3] / nb_u;
+                for (size_t b = 0; b < nb_u; ++b) std::memcpy(raw + desc.piece[2] + b * ab_u + 16u, &h_sc, 2);
+            }
+            const size_t dn_a_off = desc.piece[2] + desc.piece[3] + desc.piece[4];
+            const size_t nb_d = size_t(H) * size_t(F) / 256u;
+            const size_t ab_d = desc.piece[5] / nb_d;
+            for (size_t b = 0; b < nb_d; ++b) {
+                std::memcpy(raw + dn_a_off + b * ab_d + 16u, &h_sc, 2);
+                std::memcpy(raw + dn_a_off + b * ab_d + 18u, &h_sc, 2);
+            }
+        }
+        for (int ne = 1; ne <= N_EXP; ++ne) {
+            std::vector<HostTierCpuAssignment> asgs;
+            for (int e = 0; e < ne; ++e) {
+                asgs.push_back({e % N_TOK, int(asgs.size()), e, blks[size_t(e)].data()});
+                if (e == 0) asgs.push_back({(e + 1) % N_TOK, int(asgs.size()), e, blks[size_t(e)].data()});
+            }
+            std::vector<uint16_t> y1(asgs.size() * size_t(H), 0), y16(asgs.size() * size_t(H), 0xBEEFu);
+            exec1.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), y1.data());
+            exec16.run(desc, x.data(), N_TOK, asgs.data(), int(asgs.size()), y16.data());
+            check(y1 == y16, "ClampedReluSqr fused Stage 1+2 + balanced Stage 3 16-thread matches 1-thread bit-for-bit");
+        }
+    }
+}
+
 }  // namespace
 
 int main() try {
@@ -1285,6 +1349,7 @@ int main() try {
     test_clamped_relu_sqr_down_col_major();
     test_x3_clamped_relu_sqr();
     test_iq2xxs_clamped_relu_sqr_fused_q8();
+    test_clamped_relu_sqr_fused_multithread();
     std::puts("host_tier_cpu_exec: ok");
     return 0;
 } catch (const std::exception & e) {

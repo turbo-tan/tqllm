@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <numeric>
 #include <stdexcept>
@@ -67,10 +69,14 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
 
     const uint32_t n_global_layers = hp.global_layer_count();
     const size_t KD = hp.kv_dim();
-    const size_t global_kv_bf16_bytes = size_t(n_global_layers) * size_t(context_) * KD * 4u;
+    const size_t global_kv_bf16_bytes = size_t(n_global_layers) * size_t(context_) * KD * 4u * size_t(slots_);
+    const bool has_vmm = MuseVmmBuffer::vmm_supported(dev0);
+    size_t init_free0 = 0, init_total0 = 0;
+    (void) cudaMemGetInfo(&init_free0, &init_total0);
 
     if (kv_format_opt_.empty()) {
-        if (hp.n_embd_head_k == 128 && global_kv_bf16_bytes > (4ULL << 30) && prop0.major >= 8) {
+        const bool vmm_bf16_fits = has_vmm && init_total0 >= (48ULL << 30);
+        if (!vmm_bf16_fits && hp.n_embd_head_k == 128 && global_kv_bf16_bytes > (4ULL << 30) && prop0.major >= 8) {
             k_bits_ = 4;
             v_bits_ = 4;
         } else {
@@ -118,23 +124,58 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     }
     for (uint32_t l = 0; l < hp.n_layer; ++l) {
         const bool is_swa = hp.is_swa(l);
-        const uint64_t pos_cap = is_swa ? est_ring : context_;
+        const uint64_t initial_global_pos = has_vmm ? std::min<uint64_t>(context_, 65536ULL) : uint64_t(context_);
+        const uint64_t pos_cap = is_swa ? est_ring : initial_global_pos;
         const uint64_t kv_l = is_swa
             ? (2ULL * pos_cap * KD * 2ULL)
             : (pos_cap * uint64_t(kv_plane_bytes_per_pos(k_bits_, hp.n_head_kv, hp.n_embd_head_k) +
                                   kv_plane_bytes_per_pos(v_bits_, hp.n_head_kv, hp.n_embd_head_k)));
-        layer_cost[l] += kv_l;
+        layer_cost[l] += kv_l * uint64_t(slots_);
     }
 
     uint64_t draft_est_bytes = 0;
     if (!draft.empty()) {
         std::error_code ec;
-        const uint64_t fs = std::filesystem::exists(draft, ec) ? std::filesystem::file_size(draft, ec) : 0;
+        uint64_t fs = 0;
+        if (std::filesystem::is_regular_file(draft, ec)) {
+            fs = std::filesystem::file_size(draft, ec);
+        } else if (std::filesystem::is_directory(draft, ec)) {
+            for (const auto & ent : std::filesystem::directory_iterator(draft, ec)) {
+                if (ent.is_regular_file(ec) && ent.path().extension() == ".safetensors") {
+                    fs += ent.file_size(ec);
+                }
+            }
+        }
         draft_est_bytes = (fs > 0 ? fs : (2560ULL << 20)) + (512ULL << 20);
     }
 
+    if (split_layers_ && split_tp_) {
+        throw std::invalid_argument("muse: --split layer and --split tp are mutually exclusive");
+    }
+    if (slots_ > 1 && split_tp_) {
+        throw std::invalid_argument("muse: --split tp currently supports --np 1");
+    }
+
     std::vector<int> chosen_devs;
-    if (!device_override_.empty()) {
+    if (split_tp_) {
+        if (!can_tp2(f)) {
+            throw std::runtime_error("muse: model dimensions or tensor block layout are not divisible for --split tp (TP=2)");
+        }
+        if (!device_override_.empty()) {
+            if (device_override_.size() != 2u) {
+                throw std::invalid_argument("muse: --split tp device_override requires exactly 2 device ids");
+            }
+            chosen_devs = device_override_;
+        } else {
+            int visible = 0;
+            if (cudaGetDeviceCount(&visible) != cudaSuccess || visible < 2) {
+                (void) cudaGetLastError();
+                throw std::runtime_error("muse: --split tp requires at least 2 visible CUDA GPUs");
+            }
+            chosen_devs = {0, 1};
+        }
+        tp_mode_ = true;
+    } else if (!device_override_.empty()) {
         chosen_devs = device_override_;
     } else {
         int visible = 0;
@@ -155,26 +196,55 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
                 const int world = std::min<int>(inproc_split_world(visible, split_at_.size()), int(hp.n_layer));
                 for (int r = 0; r < world; ++r) chosen_devs.push_back(r);
             }
-        } else if (visible >= 2 && hp.n_layer >= 2 && single_need > uint64_t(free0)) {
-            const int max_w = std::min({visible, kMaxSplitRanks, int(hp.n_layer)});
-            int chosen_w = max_w;
-            uint64_t cum_free = 0;
-            for (int r = 0; r < max_w; ++r) {
-                ck(cudaSetDevice(r));
-                size_t fr = 0, tr = 0;
-                ck(cudaMemGetInfo(&fr, &tr));
-                cum_free += uint64_t(fr);
-                if (r >= 1 && cum_free >= single_need + uint64_t(r) * (768ULL << 20)) {
-                    chosen_w = r + 1;
-                    break;
+        } else {
+            bool auto_tp = false;
+            if (slots_ == 1 && visible >= 2 && hp.n_embd >= 2048u && prop0.major >= 8 && can_tp2(f)) {
+                cudaDeviceProp prop1{};
+                if (cudaGetDeviceProperties(&prop1, 1) == cudaSuccess &&
+                    prop1.major == prop0.major && prop1.minor == prop0.minor &&
+                    std::strcmp(prop0.name, prop1.name) == 0) {
+                    ck(cudaSetDevice(0));
+                    size_t fr0 = 0, tr0 = 0;
+                    ck(cudaMemGetInfo(&fr0, &tr0));
+                    ck(cudaSetDevice(1));
+                    size_t fr1 = 0, tr1 = 0;
+                    ck(cudaMemGetInfo(&fr1, &tr1));
+                    ck(cudaSetDevice(dev0));
+                    const uint64_t tp_need = (total_layers_cost + head_bytes) / 2ULL +
+                                             embd_bytes + draft_est_bytes + (1280ULL << 20);
+                    if (uint64_t(fr0) >= tp_need && uint64_t(fr1) >= tp_need) {
+                        chosen_devs = {0, 1};
+                        tp_mode_ = true;
+                        auto_tp = true;
+                        std::fprintf(stderr, "[muse] auto --split tp across 2x %s (GPU 0, GPU 1)\n", prop0.name);
+                    }
+                } else {
+                    (void) cudaGetLastError();
                 }
             }
-            ck(cudaSetDevice(dev0));
-            for (int r = 0; r < chosen_w; ++r) chosen_devs.push_back(r);
-            std::fprintf(stderr, "[muse] auto --split layer across %d GPUs (estimated %.2f GiB > single-GPU %.2f GiB free)\n",
-                         chosen_w, double(single_need) / double(1ULL << 30), double(free0) / double(1ULL << 30));
-        } else {
-            chosen_devs = {dev0};
+            if (!auto_tp) {
+                if (visible >= 2 && hp.n_layer >= 2 && single_need > uint64_t(free0)) {
+                    const int max_w = std::min({visible, kMaxSplitRanks, int(hp.n_layer)});
+                    int chosen_w = max_w;
+                    uint64_t cum_free = 0;
+                    for (int r = 0; r < max_w; ++r) {
+                        ck(cudaSetDevice(r));
+                        size_t fr = 0, tr = 0;
+                        ck(cudaMemGetInfo(&fr, &tr));
+                        cum_free += uint64_t(fr);
+                        if (r >= 1 && cum_free >= single_need + uint64_t(r) * (768ULL << 20)) {
+                            chosen_w = r + 1;
+                            break;
+                        }
+                    }
+                    ck(cudaSetDevice(dev0));
+                    for (int r = 0; r < chosen_w; ++r) chosen_devs.push_back(r);
+                    std::fprintf(stderr, "[muse] auto --split layer across %d GPUs (estimated %.2f GiB > single-GPU %.2f GiB free)\n",
+                                 chosen_w, double(single_need) / double(1ULL << 30), double(free0) / double(1ULL << 30));
+                } else {
+                    chosen_devs = {dev0};
+                }
+            }
         }
     }
 
@@ -209,8 +279,13 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         cb(cublasSetMathMode(devs_[size_t(r)].blas, CUBLAS_TENSOR_OP_MATH));
         ck(cudaEventCreateWithFlags(&devs_[size_t(r)].ready_ev, cudaEventDisableTiming));
         ck(cudaEventCreateWithFlags(&devs_[size_t(r)].done_ev, cudaEventDisableTiming));
+        ck(cudaEventCreateWithFlags(&devs_[size_t(r)].step_ev[0], cudaEventDisableTiming));
+        ck(cudaEventCreateWithFlags(&devs_[size_t(r)].step_ev[1], cudaEventDisableTiming));
+        ck(cudaEventCreateWithFlags(&devs_[size_t(r)].amax_ev[0], cudaEventDisableTiming));
+        ck(cudaEventCreateWithFlags(&devs_[size_t(r)].amax_ev[1], cudaEventDisableTiming));
     }
 
+    bool all_peers_ok = true;
     for (int i = 0; i < W; ++i) {
         for (int j = 0; j < W; ++j) {
             if (chosen_devs[size_t(i)] == chosen_devs[size_t(j)]) continue;
@@ -218,14 +293,31 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
             if (cudaDeviceCanAccessPeer(&can, chosen_devs[size_t(i)], chosen_devs[size_t(j)]) == cudaSuccess && can) {
                 ck(cudaSetDevice(chosen_devs[size_t(i)]));
                 const cudaError_t pe = cudaDeviceEnablePeerAccess(chosen_devs[size_t(j)], 0);
-                if (pe != cudaSuccess) (void) cudaGetLastError();
+                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+                    (void) cudaGetLastError();
+                    all_peers_ok = false;
+                } else if (pe == cudaErrorPeerAccessAlreadyEnabled) {
+                    (void) cudaGetLastError();
+                }
             } else {
                 (void) cudaGetLastError();
+                all_peers_ok = false;
             }
         }
     }
+    p2p_uva_ = tp_mode_ && all_peers_ok;
     ck(cudaSetDevice(chosen_devs[0]));
     active_rank_ = 0;
+
+    if (tp_mode_) {
+        for (int r = 0; r < W; ++r) {
+            devs_[size_t(r)].range = {0u, hp.n_layer};
+        }
+        layer_rank_.assign(hp.n_layer, 0);
+        std::fprintf(stderr, "[muse] in-process tensor parallel (TP=2) across GPU%d and GPU%d (p2p_uva=%s)\n",
+                     devs_[0].dev, devs_[1].dev, p2p_uva_ ? "on" : "off");
+        return;
+    }
 
     std::vector<LayerRange> ranges;
     if (W == 1) {
@@ -327,6 +419,258 @@ void MuseEngine::gather_remote_dflash_features(int n) {
             ck(cudaStreamWaitEvent(cur().stream, devs_[size_t(last)].done_ev, 0));
         }
     }
+}
+
+void MuseEngine::open_drafter(const std::string & path) {
+    const int drank = drafter_rank();
+    {
+        ScopedRank srl(*this, drank);
+        drafter_ = std::make_unique<Dflash2Drafter>(path, int(hp.n_embd), int(hp.vocab_size),
+                                                    hp.f_norm_rms_eps, cur().stream);
+        drafter_->set_sequences(slots_);
+        drafter_->select_sequence(cur_slot_);
+    }
+    feat_slot_.assign(hp.n_layer, -1);
+    layer_local_tap_.assign(hp.n_layer, -1);
+    total_remote_taps_ = 0;
+    const auto & tl = drafter_->target_layers();
+    for (size_t k = 0; k < tl.size(); ++k) {
+        if (tl[k] < 0 || tl[k] >= int(hp.n_layer)) {
+            throw std::runtime_error("muse: drafter target layer outside the model");
+        }
+        const uint32_t l = uint32_t(tl[k]);
+        feat_slot_[l] = int(k);
+        if (!tp_mode_) {
+            const int r = layer_rank_[l];
+            if (r < drank) {
+                layer_local_tap_[l] = int(devs_[size_t(r)].local_tap_layers.size());
+                devs_[size_t(r)].local_tap_layers.push_back(l);
+                ++total_remote_taps_;
+            }
+        }
+    }
+    {
+        ScopedRank sr0(*this, 0);
+        const size_t B = size_t(drafter_->block());
+        const size_t max_dfl_tok = size_t(slots_) * B;
+        dfl_tok_ = Buf(max_dfl_tok * sizeof(uint32_t));
+        if (!tp_mode_ && devs_.size() > 1) {
+            dfl_emb_0_ = Buf(max_dfl_tok * size_t(hp.n_embd) * sizeof(bf16));
+        }
+        ck(cudaHostAlloc(reinterpret_cast<void **>(&h_dfl_tok_), max_dfl_tok * sizeof(uint32_t),
+                         cudaHostAllocMapped | cudaHostAllocPortable));
+    }
+    {
+        ScopedRank srl(*this, drafter_rank());
+        ck(cudaHostGetDevicePointer(reinterpret_cast<void **>(&d_dfl_tok_map_), h_dfl_tok_, 0));
+    }
+    if (tp_mode_) {
+        const bool fast_peer = p2p_uva_ || (devs_[0].dev == devs_[1].dev);
+        if (!fast_peer || !drafter_->enable_tp2(path, devs_[0].dev, devs_[1].dev, devs_[1].stream, p2p_uva_,
+                                                dfl_embed_dev(), dfl_head_topk_tp2())) {
+            drafter_->set_head_topk(dfl_head_topk_tp());
+            drafter_->set_embed_dev(dfl_embed_dev());
+        }
+    } else if (devs_.size() == 1) {
+        drafter_->set_embed_dev(dfl_embed_dev());
+        if (head_.type == GGML_FQ4 && (hp.n_embd % 256u) == 0u && has_mma_m16n8()) {
+            drafter_->set_head_topk(dfl_head_topk_1gpu());
+        } else if (head_.type == 1018 && has_mma_m16n8()) {
+            drafter_->set_head_topk(dfl_head_topk_nvf4());
+        }
+    }
+    max_drafts_ = std::min(drafter_->block(), kMaxVerifyN) - 1;
+    // sm_80+ FQ4 / NVF4T Tensor-Core matvec + split-K FA2 runs M=16 within ~3% of M=8, so always draft full block-1.
+    fixed_drafts_ = ((head_.type == GGML_FQ4 || (!tp_mode_ && head_.type == 1018)) && has_mma_m16n8());
+    if (const char * ed = std::getenv("TQLLM_DFLASH_DRAFTS")) {
+        const int v = std::atoi(ed);
+        if (v >= 0 && v <= max_drafts_) {
+            max_drafts_ = v;
+            fixed_drafts_ = true;
+        }
+    }
+    if (const char * et = std::getenv("TQLLM_DFLASH_TAU")) {
+        drafter_->set_tau(float(std::atof(et)));
+    }
+    if (drafter_->is_tp2()) {
+        std::fprintf(stderr, "muse: DFlash2 drafter %s (%.2f + %.2f GB, block %d, max_drafts %d, %zu target layers, GPU %d+%d, draft TP=2, head TP=2)\n",
+                     path.c_str(), drafter_->device_bytes() / 1e9, drafter_->tp1_device_bytes() / 1e9,
+                     drafter_->block(), max_drafts_, tl.size(), devs_[0].dev, devs_[1].dev);
+    } else {
+        std::fprintf(stderr, "muse: DFlash2 drafter %s (%.2f GB, block %d, max_drafts %d, %zu target layers, GPU %d%s)\n",
+                     path.c_str(), drafter_->device_bytes() / 1e9, drafter_->block(), max_drafts_, tl.size(),
+                     devs_[size_t(drank)].dev, tp_mode_ ? ", head TP=2" : "");
+    }
+}
+
+Dflash2Drafter::EmbedDevFn MuseEngine::dfl_embed_dev() {
+    return [this](int rank, const uint32_t * d_tokens, int n, bf16 * out, cudaStream_t s) {
+        if (n <= 0) return;
+        const int H = int(hp.n_embd);
+        const Mat & emb = tp_mode_ ? devs_[size_t(rank)].tp_embd : embd_;
+        switch (emb.type) {
+            case GGML_TQ3_4S: tqllm_cuda::embed_multi_tq3(emb.p, d_tokens, n, out, H, s); break;
+            case GGML_Q6_K: tqllm_cuda::embed_multi_q6k(emb.p, d_tokens, n, out, H, s); break;
+            case GGML_Q8_0: tqllm_cuda::embed_multi_q8_0(emb.p, d_tokens, n, out, H, s); break;
+            case GGML_Q4_K: tqllm_cuda::embed_multi_q4k(emb.p, d_tokens, n, out, H, s); break;
+            case GGML_Q3_K: tqllm_cuda::embed_multi_q3k(emb.p, d_tokens, n, out, H, s); break;
+            case GGML_Q5_K: tqllm_cuda::embed_multi_q5k(emb.p, d_tokens, n, out, H, s); break;
+            case GGML_IQ3_S: tqllm_cuda::embed_multi_iq3s(emb.p, d_tokens, n, out, H, s); break;
+            case GGML_IQ4_XS: tqllm_cuda::embed_multi_iq4xs(emb.p, d_tokens, n, out, H, s); break;
+            case GGML_FQ4: tqllm_cuda::embed_multi_fq4(emb.p, d_tokens, n, out, H, s); break;
+            case GGML_NVFP4G: tqllm_cuda::embed_multi_nvfp4g(emb.p, d_tokens, n, out, H, s); break;
+            case GGML_BF16: tqllm_cuda::embed_multi_bf16(emb.p, d_tokens, n, out, H, s); break;
+            default: throw std::runtime_error("muse: unsupported embedding table type " + std::to_string(emb.type));
+        }
+    };
+}
+
+Dflash2Drafter::EmbedFn MuseEngine::dfl_embed() {
+    return [this](const std::vector<uint32_t> & toks, bf16 * out, cudaStream_t s) {
+        if (toks.empty()) {
+            return;
+        }
+        if (tp_mode_) {
+            ScopedRank sr0(*this, 0);
+            std::memcpy(h_dfl_tok_, toks.data(), toks.size() * sizeof(uint32_t));
+            ck(cudaMemcpyAsync(dfl_tok_.p, h_dfl_tok_, toks.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, s));
+            const int H = int(hp.n_embd);
+            const Mat & emb = devs_[0].tp_embd;
+            switch (emb.type) {
+                case GGML_TQ3_4S: tqllm_cuda::embed_multi_tq3(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_Q6_K: tqllm_cuda::embed_multi_q6k(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_Q8_0: tqllm_cuda::embed_multi_q8_0(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_Q4_K: tqllm_cuda::embed_multi_q4k(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_Q3_K: tqllm_cuda::embed_multi_q3k(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_Q5_K: tqllm_cuda::embed_multi_q5k(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_IQ3_S: tqllm_cuda::embed_multi_iq3s(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_IQ4_XS: tqllm_cuda::embed_multi_iq4xs(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_FQ4: tqllm_cuda::embed_multi_fq4(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_NVFP4G: tqllm_cuda::embed_multi_nvfp4g(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_BF16: tqllm_cuda::embed_multi_bf16(emb.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                default: throw std::runtime_error("muse: unsupported embedding table type " + std::to_string(emb.type));
+            }
+            return;
+        }
+        if (devs_.size() == 1) {
+            ScopedRank sr0(*this, 0);
+            std::memcpy(h_dfl_tok_, toks.data(), toks.size() * sizeof(uint32_t));
+            ck(cudaMemcpyAsync(dfl_tok_.p, h_dfl_tok_, toks.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, s));
+            const int H = int(hp.n_embd);
+            switch (embd_.type) {
+                case GGML_TQ3_4S: tqllm_cuda::embed_multi_tq3(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_Q6_K: tqllm_cuda::embed_multi_q6k(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_Q8_0: tqllm_cuda::embed_multi_q8_0(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_Q4_K: tqllm_cuda::embed_multi_q4k(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_Q3_K: tqllm_cuda::embed_multi_q3k(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_Q5_K: tqllm_cuda::embed_multi_q5k(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_IQ3_S: tqllm_cuda::embed_multi_iq3s(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_IQ4_XS: tqllm_cuda::embed_multi_iq4xs(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_FQ4: tqllm_cuda::embed_multi_fq4(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_NVFP4G: tqllm_cuda::embed_multi_nvfp4g(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                case GGML_BF16: tqllm_cuda::embed_multi_bf16(embd_.p, dfl_tok_.as<uint32_t>(), int(toks.size()), out, H, s); break;
+                default: throw std::runtime_error("muse: unsupported embedding table type " + std::to_string(embd_.type));
+            }
+            return;
+        }
+        {
+            ScopedRank srl(*this, last_rank());
+            ck(cudaEventRecord(cur().done_ev, s));
+        }
+        {
+            ScopedRank sr0(*this, 0);
+            ck(cudaStreamWaitEvent(cur().stream, devs_.back().done_ev, 0));
+            std::memcpy(h_dfl_tok_, toks.data(), toks.size() * sizeof(uint32_t));
+            ck(cudaMemcpyAsync(dfl_tok_.p, h_dfl_tok_, toks.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, cur().stream));
+            embed_gather(dfl_tok_.as<uint32_t>(), int(toks.size()), dfl_emb_0_.as<bf16>());
+            ck(cudaEventRecord(cur().ready_ev, cur().stream));
+            ck(cudaStreamSynchronize(cur().stream));
+        }
+        {
+            ScopedRank srl(*this, last_rank());
+            const size_t bytes = toks.size() * size_t(hp.n_embd) * sizeof(bf16);
+            ck(cudaStreamWaitEvent(s, devs_[0].ready_ev, 0));
+            if (devs_.back().dev == devs_[0].dev) {
+                ck(cudaMemcpyAsync(out, dfl_emb_0_.p, bytes, cudaMemcpyDeviceToDevice, s));
+            } else {
+                ck(cudaMemcpyPeerAsync(out, devs_.back().dev, dfl_emb_0_.p, devs_[0].dev, bytes, s));
+            }
+        }
+    };
+}
+
+Dflash2Drafter::HeadTopkFn MuseEngine::dfl_head_topk_1gpu() {
+    return [this](const bf16 * x, int n, float * vals, uint32_t * idx, void * scratch, cudaStream_t s) {
+        if (n <= 0) return;
+        ScopedRank sr0(*this, 0);
+        DevCtx & D0 = cur();
+        const int H = int(hp.n_embd);
+        for (int r0 = 0; r0 < n; r0 += kMaxVerifyN) {
+            const int nr = std::min(kMaxVerifyN, n - r0);
+            tqllm_cuda::fq4_quant_act_bf16(x + size_t(r0) * size_t(H), D0.fq4_xt.p,
+                                           D0.fq4_meta.as<tqllm_cuda::Fq4ActGrp>(), H, nr, head_.layout, s);
+            tqllm_cuda::fq4_matvec_prequant_topk16(
+                head_.p, head_.aux, D0.fq4_xt.p, D0.fq4_meta.as<tqllm_cuda::Fq4ActGrp>(),
+                head_.rows, head_.cols, nr, vals + size_t(r0) * 16u, idx + size_t(r0) * 16u,
+                scratch, false, s);
+        }
+    };
+}
+
+Dflash2Drafter::HeadTopkFn MuseEngine::dfl_head_topk_nvf4() {
+    return [this](const bf16 * x, int n, float * vals, uint32_t * idx, void * scratch, cudaStream_t s) {
+        if (n <= 0) return;
+        ScopedRank srl(*this, last_rank());
+        const int H = int(hp.n_embd);
+        const int V = int(hp.vocab_size);
+        const bool is_tiled = (head_.fmt && std::strcmp(head_.fmt->name(), "NVF4T") == 0);
+        prep_input(Basis::Plain, x, H, n);
+        if (n <= 16) {
+            tqllm_cuda::nvf4_topk16(static_cast<const uint8_t *>(head_.p), head_.aux,
+                                    cur().xh.as<__half>(), V, H, n, vals, idx, scratch, s, is_tiled);
+            return;
+        }
+        const int cap = slots_ * kMaxVerifyN;
+        const int mc = std::max(1, head_.fmt->max_exact_cols());
+        for (int r = 0; r < n; r += cap) {
+            const int cur_n = std::min(cap, n - r);
+            const __half * xr = cur().xh.as<__half>() + size_t(r) * size_t(H);
+            if (!(cur_n > 24 && head_.fmt->gemm_f32(head_, xr, vlog_.as<float>(), cur_n, s))) {
+                for (int c0 = 0; c0 < cur_n; c0 += mc) {
+                    const int nc = std::min(mc, cur_n - c0);
+                    head_.fmt->matvec_f32(head_, xr + size_t(c0) * size_t(H),
+                                          vlog_.as<float>() + size_t(c0) * size_t(V), nc, s);
+                }
+            }
+            tqllm_cuda::topk16_big(vlog_.as<float>(), V, cur_n, vals + size_t(r) * 16u,
+                                   idx + size_t(r) * 16u, scratch, s);
+        }
+    };
+}
+
+Dflash2Drafter::HeadFn MuseEngine::dfl_head() {
+    return [this](const bf16 * x, int n, float * logits, cudaStream_t s) {
+        ScopedRank srl(*this, last_rank());
+        const int H = int(hp.n_embd);
+        if (head_.type == GGML_TQ3_4S) {
+            tqllm_cuda::tq3_rotate(x, xf_.as<float>(), H, n, s);
+            tqllm_cuda::tq3_matvec_f32_repacked(head_.p, xf_.as<float>(), logits,
+                                                head_.rows, head_.cols, n, s);
+            return;
+        }
+        if (head_.type == GGML_FQ4 && n <= 64 && has_mma_m16n8()) {
+            tqllm_cuda::fq4_matvec_bf16(head_.p, head_.aux, x, logits, true,
+                                        head_.rows, head_.cols, n, head_.layout, s, 0);
+            return;
+        }
+        const size_t V = size_t(hp.vocab_size);
+        const int mc = std::max(1, head_.fmt->max_exact_cols());
+        for (int r = 0; r < n; r += mc) {
+            const int nr = std::min(mc, n - r);
+            prep_input(head_.fmt->basis(), x + size_t(r) * size_t(H), H, nr);
+            head_.fmt->matvec_f32(head_, cur().xh.as<__half>(), logits + size_t(r) * V, nr, s);
+        }
+    };
 }
 
 }  // namespace muse_detail

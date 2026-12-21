@@ -1,7 +1,9 @@
 #include "ds41_engram.hpp"
+#include "cpu_pool.hpp"
 #include "dequant.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -191,6 +193,17 @@ struct Ds41RowReader::RowCache {
     }
 };
 
+struct Ds41RowReader::WorkerPool {
+    static constexpr uint64_t kDefaultGiantTableBytes = uint64_t(1) << 30;
+    static constexpr uint64_t kDefaultDropPeriodBytes = uint64_t(64) << 20;
+    std::mutex mu;
+    std::unique_ptr<CpuPool> cpu;
+    unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    uint64_t drop_period = 0;
+    std::atomic<uint64_t> uncached_bytes{0};
+    std::atomic<uint64_t> drops{0};
+};
+
 Ds41RowReader::Ds41RowReader() = default;
 Ds41RowReader::~Ds41RowReader() = default;
 Ds41RowReader::Ds41RowReader(Ds41RowReader &&) noexcept = default;
@@ -200,6 +213,7 @@ void Ds41RowReader::open(const GgufFile & g, const std::string & tensor_name) {
     file_.reset();
     gather_ = nullptr;
     cache_.reset();
+    pool_ = std::make_unique<WorkerPool>();
     const auto it = g.tensors.find(tensor_name);
     if (it == g.tensors.end())
         throw std::runtime_error("ds41: missing tensor " + tensor_name);
@@ -226,7 +240,13 @@ void Ds41RowReader::open(const GgufFile & g, const std::string & tensor_name) {
     file_ = std::make_unique<os::ReadFile>(fpath);
     if (!file_->ok())
         throw std::runtime_error("ds41: cannot open " + fpath + " for " + tensor_name);
+    // Scattered random row gathers (e.g. 110 GB per_layer_token_embd.weight) must disable 128 KB OS sequential readahead.
+    file_->advise_random();
     base_offset_ = t.offset;
+    const uint64_t table_bytes = uint64_t(num_rows_) * row_bytes_;
+    if (table_bytes >= WorkerPool::kDefaultGiantTableBytes) {
+        pool_->drop_period = WorkerPool::kDefaultDropPeriodBytes;
+    }
 }
 
 void Ds41RowReader::set_cache_bytes(size_t bytes) {
@@ -237,6 +257,12 @@ void Ds41RowReader::set_cache_bytes(size_t bytes) {
                                       size_t(std::numeric_limits<int32_t>::max())});
     if (rows_cap < 16) return;
     cache_ = std::make_unique<RowCache>(size_t(cols_), rows_cap);
+}
+
+void Ds41RowReader::set_drop_period_bytes(uint64_t bytes) {
+    if (!pool_) pool_ = std::make_unique<WorkerPool>();
+    pool_->drop_period = bytes;
+    pool_->uncached_bytes.store(0, std::memory_order_relaxed);
 }
 
 size_t Ds41RowReader::cache_bytes() const {
@@ -257,6 +283,27 @@ uint64_t Ds41RowReader::cache_misses() const {
     if (!cache_) return 0;
     std::lock_guard<std::mutex> lk(cache_->mu);
     return cache_->misses;
+}
+
+uint64_t Ds41RowReader::cache_drops() const {
+    return pool_ ? pool_->drops.load(std::memory_order_relaxed) : 0;
+}
+
+void Ds41RowReader::note_uncached_bytes(uint64_t bytes) const noexcept {
+    if (!bytes || !file_ || !pool_ || !pool_->drop_period) return;
+    // Periodically evict raw compressed file pages from OS page cache on giant (>= 1 GiB) tables
+    // (hot decoded FP32 rows live in RowCache; keeping 20+ GiB of stale 4 KB file pages starves unified GPU RAM).
+    const uint64_t prev = pool_->uncached_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    const uint64_t total = prev + bytes;
+    const uint64_t period = pool_->drop_period;
+    if (total >= period) {
+        uint64_t expected = total;
+        if (pool_->uncached_bytes.compare_exchange_strong(expected, 0, std::memory_order_relaxed)) {
+            if (file_->drop_cache(base_offset_, uint64_t(num_rows_) * row_bytes_)) {
+                pool_->drops.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
 }
 
 void Ds41RowReader::gather_f32(const int64_t * rows, size_t count, float * dst, bool bf16_round) const {
@@ -382,6 +429,7 @@ void Ds41RowReader::gather_uncached_f32(const int64_t * rows, size_t count, floa
         }
         const uint64_t off = base_offset_ + static_cast<uint64_t>(r) * row_bytes_;
         read_exact(*file_, raw_ptr, static_cast<size_t>(row_bytes_), off);
+        note_uncached_bytes(std::max<uint64_t>(4096, row_bytes_));
         dequantize_host_rows(type_, raw_ptr, dst, 1, cols_);
         if (bf16_round) round_bf16_buf(dst, static_cast<size_t>(cols_));
         return;
@@ -391,10 +439,12 @@ void Ds41RowReader::gather_uncached_f32(const int64_t * rows, size_t count, floa
     std::iota(order.begin(), order.end(), 0);
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rows[a] < rows[b]; });
 
+    std::atomic<uint64_t> batch_read_rows{0};
     auto process_range = [&](size_t lo, size_t hi) {
         std::vector<uint8_t> raw(static_cast<size_t>(row_bytes_));
         int64_t prev_r = -2;
         const float * prev_out = nullptr;
+        uint64_t local_reads = 0;
         for (size_t k = lo; k < hi; ++k) {
             const size_t idx = order[k];
             const int64_t r = rows[idx];
@@ -409,17 +459,37 @@ void Ds41RowReader::gather_uncached_f32(const int64_t * rows, size_t count, floa
             }
             const uint64_t off = base_offset_ + static_cast<uint64_t>(r) * row_bytes_;
             read_exact(*file_, raw.data(), static_cast<size_t>(row_bytes_), off);
+            ++local_reads;
             dequantize_host_rows(type_, raw.data(), out, 1, cols_);
             if (bf16_round) round_bf16_buf(out, static_cast<size_t>(cols_));
             prev_r = r;
             prev_out = out;
         }
+        if (local_reads) batch_read_rows.fetch_add(local_reads, std::memory_order_relaxed);
     };
 
-    const size_t nthreads = count >= 256 ? std::min<size_t>(32, std::max<size_t>(1, count / 64)) : 1;
+    const unsigned hw = pool_ ? pool_->hw : std::max(1u, std::thread::hardware_concurrency());
+    const size_t nthreads = ds41_engram_gather_threads(count, hw);
     if (nthreads <= 1) {
         process_range(0, count);
+        note_uncached_bytes(batch_read_rows.load(std::memory_order_relaxed) * std::max<uint64_t>(4096, row_bytes_));
         return;
+    }
+    if (pool_) {
+        std::unique_lock<std::mutex> try_lk(pool_->mu, std::try_to_lock);
+        if (try_lk.owns_lock()) {
+            const int want_pool = int(std::min<size_t>(32, std::max<size_t>(nthreads, std::min<size_t>(16, hw))));
+            if (!pool_->cpu || pool_->cpu->threads() < int(nthreads)) {
+                pool_->cpu = std::make_unique<CpuPool>(std::max(want_pool, int(nthreads)));
+            }
+            pool_->cpu->run(int(nthreads), [&](int tid) {
+                const size_t lo = (count * size_t(tid)) / nthreads;
+                const size_t hi = (count * size_t(tid + 1)) / nthreads;
+                process_range(lo, hi);
+            });
+            note_uncached_bytes(batch_read_rows.load(std::memory_order_relaxed) * std::max<uint64_t>(4096, row_bytes_));
+            return;
+        }
     }
     std::exception_ptr err;
     std::mutex err_mu;
@@ -445,6 +515,7 @@ void Ds41RowReader::gather_uncached_f32(const int64_t * rows, size_t count, floa
     }
     run_slice(0, count / nthreads);
     for (auto & th : pool.threads) th.join();
+    note_uncached_bytes(batch_read_rows.load(std::memory_order_relaxed) * std::max<uint64_t>(4096, row_bytes_));
     if (err) std::rethrow_exception(err);
 }
 

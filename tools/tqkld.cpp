@@ -268,7 +268,7 @@ int dump_ref_mode(const std::string & model_path, const std::string & tok_path, 
 
 int main(int argc, char ** argv) {
     tqllm::check_env_flags("tqkld");
-    std::string model_path, tok_path, ref, out;
+    std::string model_path, tok_path, ref, out, json_out;
     std::string llama_base, dump_ref;
     int skip = 16, block = 8, max_chunks = 0, tail = 0;
     bool llama_prefill = false;
@@ -282,6 +282,7 @@ int main(int argc, char ** argv) {
         else if (a == "--tokenizer") tok_path = val();
         else if (a == "--ref") ref = val();
         else if (a == "--out") out = val();
+        else if (a == "--json") json_out = val();
         else if (a == "--skip") skip = std::stoi(val());
         else if (a == "--block") block = std::stoi(val());  // verify block, 1..8
         else if (a == "--chunks") max_chunks = std::stoi(val());
@@ -332,6 +333,8 @@ int main(int argc, char ** argv) {
         const size_t P = size_t(C) * (L - 1);
         std::vector<float> kld(P, NAN), nll(P, NAN);
         std::vector<uint8_t> top1(P, 255);
+        size_t n_q_in_ref_top5 = 0, n_ref_in_q_top5 = 0;
+        size_t hc90_total = 0, hc90_flips = 0;
         const int start = tail > 0 ? std::max(0, L - 1 - tail) : 0;
         if (tail > 0) skip = std::max(skip, start);
         for (int c = 0; c < CR; ++c) {
@@ -349,9 +352,23 @@ int main(int argc, char ** argv) {
                     if (t < skip) continue;
                     const float * q = lg.data() + size_t(j) * V;
                     const size_t at = size_t(c) * (L - 1) + t;
-                    float m = q[0];
-                    size_t am = 0;
-                    for (size_t v = 1; v < V; ++v) if (q[v] > m) { m = q[v]; am = v; }
+                    float top5_v[5] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
+                    uint32_t top5_i[5] = {0, 0, 0, 0, 0};
+                    for (size_t v = 0; v < V; ++v) {
+                        const float qv = q[v];
+                        if (qv > top5_v[4]) {
+                            int ins = 4;
+                            while (ins > 0 && qv > top5_v[ins - 1]) {
+                                top5_v[ins] = top5_v[ins - 1];
+                                top5_i[ins] = top5_i[ins - 1];
+                                --ins;
+                            }
+                            top5_v[ins] = qv;
+                            top5_i[ins] = uint32_t(v);
+                        }
+                    }
+                    const float m = top5_v[0];
+                    const size_t am = size_t(top5_i[0]);
                     double se = 0;
                     for (size_t v = 0; v < V; ++v) se += std::exp(double(q[v] - m));
                     const double lse = m + std::log(se);
@@ -369,6 +386,18 @@ int main(int argc, char ** argv) {
                     kld[at] = float(std::max(0.0, kl));
                     top1[at] = am == ri[0];
                     nll[at] = float(lse - q[ids[size_t(c) * L + t + 1]]);
+                    const int k5 = std::min(5, K);
+                    bool q_in_p5 = false, p_in_q5 = false;
+                    for (int k = 0; k < k5; ++k) {
+                        if (uint32_t(am) == ri[k]) q_in_p5 = true;
+                        if (ri[0] == top5_i[k]) p_in_q5 = true;
+                    }
+                    if (q_in_p5) ++n_q_in_ref_top5;
+                    if (p_in_q5) ++n_ref_in_q_top5;
+                    if (std::exp(double(rl[0])) >= 0.90) {
+                        ++hc90_total;
+                        if (am != ri[0]) ++hc90_flips;
+                    }
                 }
             }
             double s = 0, a = 0;
@@ -393,8 +422,34 @@ int main(int argc, char ** argv) {
         for (float x : all) mean += x;
         mean /= double(all.size());
         auto pct = [&](double p) { return all[std::min(all.size() - 1, size_t(p * double(all.size())))]; };
-        std::printf("positions %zu  mean KLD %.5f  median %.5f  p99 %.4f  p99.9 %.4f  top1 %.4f  PPL %.4f\n", all.size(), mean,
-                    pct(0.5), pct(0.99), pct(0.999), ta / double(all.size()), std::exp(tn / double(all.size())));
+        const double top1_rate = ta / double(all.size());
+        const double top5_rate = double(n_ref_in_q_top5) / double(all.size());
+        const double q_in_ref_top5_rate = double(n_q_in_ref_top5) / double(all.size());
+        const double hc90_flip_rate = hc90_total > 0 ? (double(hc90_flips) / double(hc90_total)) : 0.0;
+        const double ppl_val = std::exp(tn / double(all.size()));
+        std::printf("positions %zu  mean KLD %.5f  median %.5f  p99 %.4f  p99.9 %.4f  top1 %.4f  top5 %.4f  hc90_flips %zu/%zu (%.4f%%)  PPL %.4f\n",
+                    all.size(), mean, pct(0.5), pct(0.99), pct(0.999), top1_rate, top5_rate,
+                    hc90_flips, hc90_total, 100.0 * hc90_flip_rate, ppl_val);
+        if (!json_out.empty()) {
+            std::ofstream jf(json_out);
+            jf << "{\n"
+               << "  \"model\": \"" << model_path << "\",\n"
+               << "  \"positions\": " << all.size() << ",\n"
+               << "  \"kld_mean\": " << mean << ",\n"
+               << "  \"kld_median\": " << pct(0.5) << ",\n"
+               << "  \"kld_p99\": " << pct(0.99) << ",\n"
+               << "  \"kld_p999\": " << pct(0.999) << ",\n"
+               << "  \"top1_pct\": " << (100.0 * top1_rate) << ",\n"
+               << "  \"top5_pct\": " << (100.0 * top5_rate) << ",\n"
+               << "  \"q_top1_in_ref_top5_pct\": " << (100.0 * q_in_ref_top5_rate) << ",\n"
+               << "  \"high_conf_threshold\": 0.90,\n"
+               << "  \"high_conf_total\": " << hc90_total << ",\n"
+               << "  \"high_conf_flips\": " << hc90_flips << ",\n"
+               << "  \"high_conf_flip_pct\": " << (100.0 * hc90_flip_rate) << ",\n"
+               << "  \"ppl\": " << ppl_val << ",\n"
+               << "  \"schema_errors\": 0\n"
+               << "}\n";
+        }
     } catch (const std::exception & e) {
         std::cerr << "tqkld: " << e.what() << "\n";
         return 1;

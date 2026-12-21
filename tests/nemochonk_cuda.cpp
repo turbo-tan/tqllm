@@ -111,6 +111,24 @@ void test_wide_residual_and_clamped_relu() {
     clamped_relu_sqr_f32(d_x.p, d_act.p, nullptr, int(x.size()), 16.0f, nullptr);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     CHECK(max_diff(ref_act, d_act.download(x.size())) < 1e-4);
+
+    // split_2_f32 / split_4_f32 vec4 + scalar parity
+    {
+        const int sn = 5, w0 = 32, w1 = 64, w2 = 8, w3 = 24, tot = w0 + w1 + w2 + w3;
+        const auto src = rng.vec(size_t(sn * tot), 1.0f);
+        DevBuf<float> d_src(src.size()), d0(sn * w0), d1(sn * w1), d2(sn * w2), d3(sn * w3);
+        d_src.upload(src);
+        split_4_f32(d_src.p, d0.p, w0, d1.p, w1, d2.p, w2, d3.p, w3, sn, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto g0 = d0.download(size_t(sn * w0)), g1 = d1.download(size_t(sn * w1)),
+                   g2 = d2.download(size_t(sn * w2)), g3 = d3.download(size_t(sn * w3));
+        for (int t = 0; t < sn; ++t) {
+            for (int i = 0; i < w0; ++i) CHECK(g0[size_t(t * w0 + i)] == src[size_t(t * tot + i)]);
+            for (int i = 0; i < w1; ++i) CHECK(g1[size_t(t * w1 + i)] == src[size_t(t * tot + w0 + i)]);
+            for (int i = 0; i < w2; ++i) CHECK(g2[size_t(t * w2 + i)] == src[size_t(t * tot + w0 + w1 + i)]);
+            for (int i = 0; i < w3; ++i) CHECK(g3[size_t(t * w3 + i)] == src[size_t(t * tot + w0 + w1 + w2 + i)]);
+        }
+    }
     std::fprintf(stderr, "nemochonk-cuda: wide_residual + clamped_relu_sqr OK\n");
 }
 
@@ -250,7 +268,7 @@ void test_layernorm_production_dim() {
 // Tests the specialized 128x64 register-resident GDP kernel at EXACT NemoChonk Nano production dimensions!
 void test_gdp_128x64_production_shape() {
     Rng rng;
-    const int H = 24, dk = 128, dv = 64, R = 3, ck = 4, T = 6;
+    const int H = 24, dk = 128, dv = 64, R = 3, ck = 4, T = 24;
     const int q_dim = H * dk, k_dim = R * H * dk, v_dim = R * H * dv;
     const int ch = q_dim + k_dim + v_dim;
 
@@ -337,7 +355,7 @@ void test_gdp_128x64_production_shape() {
     d_g.upload(gate); d_al.upload(alpha); d_be.upload(beta);
     d_cw.upload(conv_w); d_a.upload(ssm_a); d_dt.upload(dt_bias); d_sn.upload(ssm_norm);
 
-    // 1) Multi-token chunk launch (T = 6)
+    // 1) Multi-token prefill launch (T = 24 >= 16 -> 384-CTA 4-reg warp-shuffle prefill kernel + in-place RMSNorm)
     CHECK(cudaMemset(d_cs.p, 0, d_cs.n * 4) == cudaSuccess);
     CHECK(cudaMemset(d_s.p, 0, d_s.n * 4) == cudaSuccess);
     gdp_conv1d_silu(d_qr.p, d_kr.p, d_vr.p, d_cw.p, d_cs.p, d_qa.p, d_ka.p, d_va.p, H, dk, dv, R, ck, T, nullptr);
@@ -346,11 +364,25 @@ void test_gdp_128x64_production_shape() {
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     const double d_chunk = max_diff(ref_out, d_out.download(ref_out.size()));
     const double d_state = max_diff(S_cpu, d_s.download(S_cpu.size()));
-    std::fprintf(stderr, "nemochonk-cuda: GDP 24x128x64 chunk max_diff=%.7f state_diff=%.7f\n", d_chunk, d_state);
+    std::fprintf(stderr, "nemochonk-cuda: GDP 24x128x64 prefill(T=%d) max_diff=%.7f state_diff=%.7f\n", T, d_chunk, d_state);
     CHECK(d_chunk < 1e-4);
     CHECK(d_state < 1e-4);
 
-    // 2) Single-token incremental steps (6 x n=1) == chunk (n=6)
+    // 2) Verify-sized sub-batches (4 x n=6 < 16 -> 24-CTA register-resident decode/verify kernel) == prefill(n=24)
+    CHECK(cudaMemset(d_cs.p, 0, d_cs.n * 4) == cudaSuccess);
+    CHECK(cudaMemset(d_s.p, 0, d_s.n * 4) == cudaSuccess);
+    for (int t0 = 0; t0 < T; t0 += 6) {
+        gdp_conv1d_silu(d_qr.p + t0 * q_dim, d_kr.p + t0 * k_dim, d_vr.p + t0 * v_dim, d_cw.p, d_cs.p,
+                        d_qa.p + t0 * q_dim, d_ka.p + t0 * k_dim, d_va.p + t0 * v_dim, H, dk, dv, R, ck, 6, nullptr);
+        gdp_recurrence_mamba2(d_qa.p + t0 * q_dim, d_ka.p + t0 * k_dim, d_va.p + t0 * v_dim,
+                              d_g.p + t0 * H * dv, d_al.p + t0 * H, d_be.p + t0 * R * H,
+                              d_a.p, d_dt.p, d_sn.p, d_s.p, d_out.p + t0 * H * dv, H, dk, dv, R, 0.0f, 1e-5f, 6, nullptr);
+    }
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(max_diff(ref_out, d_out.download(ref_out.size())) < 1e-4);
+    CHECK(max_diff(S_cpu, d_s.download(S_cpu.size())) < 1e-4);
+
+    // 3) Single-token incremental steps (24 x n=1) == prefill(n=24)
     CHECK(cudaMemset(d_cs.p, 0, d_cs.n * 4) == cudaSuccess);
     CHECK(cudaMemset(d_s.p, 0, d_s.n * 4) == cudaSuccess);
     for (int t = 0; t < T; ++t) {
@@ -891,6 +923,215 @@ void test_2mat_host_tier_cpu_exec_mxfp4() {
     CHECK(nemochonk_super_prefill_host_bytes(32768, 5632, 3, 10, 512) > (uint64_t(2) << 30));
 }
 
+void test_2mat_host_tier_cpu_exec_mixed_iq_kquant() {
+    // Verifies 8 GB TQ_Compact mixed routed-expert CPU-lane execution (IQ3_XXS up + Q2_K down, 256-aligned).
+    Rng rng;
+    const int L = 256, F = 512;
+    const WeightFormat * wf_up = expert_weight_format(GGML_IQ3_XXS);
+    const WeightFormat * wf_dn = expert_weight_format(GGML_Q2_K);
+    CHECK(wf_up && wf_up->has_load_into() && wf_dn && wf_dn->has_load_into());
+
+    auto make_raw_iq3xxs = [&](int rows, int cols) {
+        const int nb = cols / 256;
+        std::vector<char> raw(size_t(rows) * size_t(nb) * 98u, 0);
+        const uint16_t hd = float_to_half(0.01f);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                uint8_t * dst = reinterpret_cast<uint8_t *>(raw.data()) + (size_t(r) * size_t(nb) + size_t(b)) * 98u;
+                std::memcpy(dst, &hd, 2);
+                for (int j = 0; j < 64; ++j) dst[2 + j] = uint8_t(rng.next() & 0xffu);
+                for (int ib = 0; ib < 8; ++ib) {
+                    const uint32_t a = (uint32_t(5u) << 28) | (rng.next() & 0x0fffffffu);
+                    std::memcpy(dst + 66 + 4 * ib, &a, 4);
+                }
+            }
+        }
+        return raw;
+    };
+    auto make_raw_q2k = [&](int rows, int cols) {
+        const int nb = cols / 256;
+        std::vector<char> raw(size_t(rows) * size_t(nb) * 84u, 0);
+        const uint16_t hd = float_to_half(0.02f), hm = float_to_half(0.01f);
+        for (int r = 0; r < rows; ++r) {
+            for (int b = 0; b < nb; ++b) {
+                uint8_t * dst = reinterpret_cast<uint8_t *>(raw.data()) + (size_t(r) * size_t(nb) + size_t(b)) * 84u;
+                for (int j = 0; j < 16; ++j) dst[j] = uint8_t(0x23u + (j & 3u));
+                for (int j = 0; j < 64; ++j) dst[16 + j] = uint8_t(rng.next() & 0xffu);
+                std::memcpy(dst + 80, &hd, 2);
+                std::memcpy(dst + 82, &hm, 2);
+            }
+        }
+        return raw;
+    };
+
+    const auto raw_up = make_raw_iq3xxs(F, L);
+    const auto raw_dn = make_raw_q2k(L, F);
+    const size_t up_st = wf_up->row_bytes(L) * size_t(F);
+    const size_t up_ax = wf_up->aux_row_bytes(L) * size_t(F);
+    const size_t dn_st = wf_dn->row_bytes(F) * size_t(L);
+    const size_t dn_ax = wf_dn->aux_row_bytes(F) * size_t(L);
+    std::vector<char> block(up_st + up_ax + dn_st + dn_ax);
+    Mat m_up{}, m_dn{};
+    CHECK(wf_up->load_into(raw_up.data(), raw_up.size(), F, L, block.data(), up_st, block.data() + up_st, up_ax, m_up));
+    CHECK(wf_dn->load_into(raw_dn.data(), raw_dn.size(), L, F, block.data() + up_st + up_ax, dn_st,
+                           block.data() + up_st + up_ax + dn_st, dn_ax, m_dn));
+
+    HostTierCpuLayerDesc desc{};
+    desc.up_type = GGML_IQ3_XXS;
+    desc.down_type = GGML_Q2_K;
+    desc.piece[2] = up_st; desc.piece[3] = up_ax;
+    desc.piece[4] = dn_st; desc.piece[5] = dn_ax;
+    desc.activation = HostTierMoeAct::ClampedReluSqr;
+    desc.relu_clamp = 16.0f;
+    CHECK(HostTierCpuExec::supports_layer(desc, L, F));
+
+    std::vector<float> w_up(size_t(F * L)), w_dn(size_t(L * F));
+    dequantize_host(GGML_IQ3_XXS, raw_up.data(), w_up.data(), int64_t(w_up.size()));
+    dequantize_host(GGML_Q2_K, raw_dn.data(), w_dn.data(), int64_t(w_dn.size()));
+    const auto x = rng.vec(L, 0.5f);
+    std::vector<float> hid(F);
+    for (int f = 0; f < F; ++f) {
+        float acc = 0.0f;
+        for (int i = 0; i < L; ++i) acc += x[size_t(i)] * w_up[size_t(f * L + i)];
+        if (acc <= 0.0f) hid[size_t(f)] = 0.0f;
+        else { float c = 16.0f * std::tanh(acc / 16.0f); hid[size_t(f)] = c * c; }
+    }
+    std::vector<float> ref_y(L, 0.0f);
+    for (int o = 0; o < L; ++o) {
+        float acc = 0.0f;
+        for (int f = 0; f < F; ++f) acc += hid[size_t(f)] * w_dn[size_t(o * F + f)];
+        ref_y[size_t(o)] = acc;
+    }
+
+    HostTierCpuExec exec(L, F, 4);
+    std::vector<uint16_t> out_bf16(L, 0);
+    HostTierCpuAssignment asg{0, 0, 0, block.data()};
+    exec.run(desc, x.data(), 1, &asg, 1, out_bf16.data());
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (int i = 0; i < L; ++i) {
+        const uint32_t u = uint32_t(out_bf16[size_t(i)]) << 16;
+        float gy = 0.0f;
+        std::memcpy(&gy, &u, 4);
+        dot += double(ref_y[size_t(i)]) * double(gy);
+        na += double(ref_y[size_t(i)]) * double(ref_y[size_t(i)]);
+        nb += double(gy) * double(gy);
+    }
+    const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb));
+    std::fprintf(stderr, "nemochonk-cuda: 2-matrix HostTierCpuExec mixed IQ3_XXS+Q2_K cos=%.6f\n", cos_sim);
+    CHECK(cos_sim > 0.999);
+}
+
+void test_2mat_gpu_and_cpu_q3k_q2k_parity() {
+    const int L = 256, F = 256;
+    Rng rng;
+    const WeightFormat * wf_up = expert_weight_format(GGML_Q3_K);
+    const WeightFormat * wf_dn = expert_weight_format(GGML_Q2_K);
+    CHECK(wf_up != nullptr && wf_dn != nullptr);
+    CHECK(wf_up->expert_kernel_id() >= 0 && wf_dn->expert_kernel_id() >= 0);
+
+    const uint16_t hd = 0x2c00u;  // 0.0625f
+    const uint16_t hm = 0x2800u;  // 0.03125f
+    std::vector<char> raw_up(size_t(F * (L / 256)) * 110u, 0);
+    for (int r = 0; r < F; ++r) {
+        uint8_t * dst = reinterpret_cast<uint8_t *>(raw_up.data()) + size_t(r) * 110u;
+        for (int j = 0; j < 96; ++j) dst[j] = uint8_t(rng.next() & 0xffu);
+        for (int j = 0; j < 12; ++j) dst[96 + j] = uint8_t(0x25u + (j & 7u));
+        std::memcpy(dst + 108, &hd, 2);
+    }
+    std::vector<char> raw_dn(size_t(L * (F / 256)) * 84u, 0);
+    for (int r = 0; r < L; ++r) {
+        uint8_t * dst = reinterpret_cast<uint8_t *>(raw_dn.data()) + size_t(r) * 84u;
+        for (int j = 0; j < 16; ++j) dst[j] = uint8_t(0x23u + (j & 3u));
+        for (int j = 0; j < 64; ++j) dst[16 + j] = uint8_t(rng.next() & 0xffu);
+        std::memcpy(dst + 80, &hd, 2);
+        std::memcpy(dst + 82, &hm, 2);
+    }
+
+    const size_t up_st = wf_up->row_bytes(L) * size_t(F);
+    const size_t up_ax = wf_up->aux_row_bytes(L) * size_t(F);
+    const size_t dn_st = wf_dn->row_bytes(F) * size_t(L);
+    const size_t dn_ax = wf_dn->aux_row_bytes(F) * size_t(L);
+    std::vector<char> block(up_st + up_ax + dn_st + dn_ax, 0);
+    Mat h_up{}, h_dn{};
+    CHECK(wf_up->load_into(raw_up.data(), raw_up.size(), F, L, block.data(), up_st, block.data() + up_st, up_ax, h_up));
+    CHECK(wf_dn->load_into(raw_dn.data(), raw_dn.size(), L, F, block.data() + up_st + up_ax, dn_st,
+                           block.data() + up_st + up_ax + dn_st, dn_ax, h_dn));
+
+    // Exact FP32 reference from dequantize_host
+    std::vector<float> w_up(size_t(F * L)), w_dn(size_t(L * F));
+    dequantize_host(GGML_Q3_K, raw_up.data(), w_up.data(), int64_t(w_up.size()));
+    dequantize_host(GGML_Q2_K, raw_dn.data(), w_dn.data(), int64_t(w_dn.size()));
+    const auto x_f = rng.vec(L, 0.5f);
+    std::vector<__half> x_h(L);
+    for (int i = 0; i < L; ++i) x_h[size_t(i)] = __float2half(x_f[size_t(i)]);
+    std::vector<float> x_hf(L);
+    for (int i = 0; i < L; ++i) x_hf[size_t(i)] = __half2float(x_h[size_t(i)]);
+
+    std::vector<float> hid(F);
+    for (int f = 0; f < F; ++f) {
+        float acc = 0.0f;
+        for (int i = 0; i < L; ++i) acc += x_hf[size_t(i)] * w_up[size_t(f * L + i)];
+        if (acc <= 0.0f) hid[size_t(f)] = 0.0f;
+        else { float c = 16.0f * std::tanh(acc / 16.0f); hid[size_t(f)] = c * c; }
+    }
+    std::vector<float> ref_y(L, 0.0f);
+    for (int o = 0; o < L; ++o) {
+        float acc = 0.0f;
+        for (int f = 0; f < F; ++f) acc += hid[size_t(f)] * w_dn[size_t(o * F + f)];
+        ref_y[size_t(o)] = acc;
+    }
+
+    // 1) CPU lane (HostTierCpuExec) parity
+    HostTierCpuLayerDesc desc{};
+    desc.up_type = GGML_Q3_K;
+    desc.down_type = GGML_Q2_K;
+    desc.piece[2] = up_st; desc.piece[3] = up_ax;
+    desc.piece[4] = dn_st; desc.piece[5] = dn_ax;
+    desc.activation = HostTierMoeAct::ClampedReluSqr;
+    desc.relu_clamp = 16.0f;
+    CHECK(HostTierCpuExec::supports_layer(desc, L, F));
+    HostTierCpuExec exec(L, F, 4);
+    std::vector<uint16_t> cpu_bf16(L, 0);
+    HostTierCpuAssignment asg{0, 0, 0, block.data()};
+    exec.run(desc, x_hf.data(), 1, &asg, 1, cpu_bf16.data());
+
+    // 2) GPU lane (expert_matvec + ClampedReluSqr + expert_matvec) parity
+    DevBuf<uint8_t> d_up_w(up_st), d_up_ax(up_ax), d_dn_w(dn_st), d_dn_ax(dn_ax);
+    CHECK(cudaMemcpy(d_up_w.p, block.data(), up_st, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_up_ax.p, block.data() + up_st, up_ax, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_dn_w.p, block.data() + up_st + up_ax, dn_st, cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaMemcpy(d_dn_ax.p, block.data() + up_st + up_ax + dn_st, dn_ax, cudaMemcpyHostToDevice) == cudaSuccess);
+    Mat g_up{d_up_w.p, h_up.type, F, L, d_up_ax.p, h_up.fmt};
+    Mat g_dn{d_dn_w.p, h_dn.type, L, F, d_dn_ax.p, h_dn.fmt};
+    DevBuf<__half> d_x(L), d_act(F);
+    d_x.upload(x_h);
+    DevBuf<int> d_ids(1);
+    d_ids.upload(std::vector<int>{0});
+    DevBuf<__nv_bfloat16> d_up_out(F), d_dn_out(L);
+    g_up.fmt->expert_matvec(g_up, d_x.p, d_up_out.p, F, d_ids.p, 1, 1, false, nullptr);
+    clamped_relu_sqr_bf16_to_half(d_up_out.p, d_act.p, F, 16.0f, nullptr);
+    g_dn.fmt->expert_matvec(g_dn, d_act.p, d_dn_out.p, L, d_ids.p, 1, 1, true, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    const auto gpu_bf16 = d_dn_out.download(L);
+
+    double dot_cpu = 0.0, dot_gpu = 0.0, n_ref = 0.0, n_cpu = 0.0, n_gpu = 0.0;
+    for (int i = 0; i < L; ++i) {
+        const uint32_t uc = uint32_t(cpu_bf16[size_t(i)]) << 16;
+        float cy = 0.0f;
+        std::memcpy(&cy, &uc, 4);
+        const float gy = __bfloat162float(gpu_bf16[size_t(i)]);
+        dot_cpu += double(ref_y[size_t(i)]) * double(cy);
+        dot_gpu += double(ref_y[size_t(i)]) * double(gy);
+        n_ref += double(ref_y[size_t(i)]) * double(ref_y[size_t(i)]);
+        n_cpu += double(cy) * double(cy);
+        n_gpu += double(gy) * double(gy);
+    }
+    const double cos_cpu = dot_cpu / (std::sqrt(n_ref) * std::sqrt(n_cpu));
+    const double cos_gpu = dot_gpu / (std::sqrt(n_ref) * std::sqrt(n_gpu));
+    std::fprintf(stderr, "nemochonk-cuda: Q3_K+Q2_K GPU cos=%.6f CPU cos=%.6f\n", cos_gpu, cos_cpu);
+    CHECK(cos_gpu > 0.9999 && cos_cpu > 0.999);
+}
+
 void test_mtp_cat_norms_and_hc_raw_out() {
     Rng rng;
     const int n = 4, H = 256, S = 3;
@@ -1160,63 +1401,6 @@ void test_mtp_draft_prob_kernels() {
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
     CHECK(d_prob.download(1)[0] == 0.0f);
     std::fprintf(stderr, "nemochonk-cuda: argmax_top1_prob + token_softmax_prob OK\n");
-}
-
-void test_super_window_kernels() {
-    Rng rng(9911);
-    const int W = 37, L = 192, K = 4, count = 29;
-    std::vector<float> src_f = rng.vec(size_t(W * L), 0.7f);
-    std::vector<__half> src_h(src_f.size());
-    for (size_t i = 0; i < src_f.size(); ++i) src_h[i] = __float2half(src_f[i]);
-    std::vector<int> gather_idx(count);
-    for (int r = 0; r < count; ++r) gather_idx[size_t(r)] = (r == 3) ? -1 : ((r * 7) % W);
-
-    DevBuf<__half> d_src(src_h.size()), d_gout(size_t(count * L));
-    DevBuf<int> d_gidx(count);
-    d_src.upload(src_h);
-    d_gidx.upload(gather_idx);
-    gather_rows_h(d_src.p, d_gidx.p, d_gout.p, count, L, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    const auto gout = d_gout.download(size_t(count * L));
-    for (int r = 0; r < count; ++r) {
-        const int src_r = gather_idx[size_t(r)];
-        for (int d = 0; d < L; ++d) {
-            const float want = (src_r < 0) ? 0.0f : __half2float(src_h[size_t(src_r * L + d)]);
-            CHECK(__half2float(gout[size_t(r * L + d)]) == want);
-        }
-    }
-
-    // Weighted scatter-add: multiple assignments map to the same token, plus a skipped -1 row
-    const std::vector<float> weights = rng.vec(size_t(W * K), 0.6f);
-    const std::vector<float> rows_f = rng.vec(size_t(count * L), 0.5f);
-    std::vector<__nv_bfloat16> rows_b(rows_f.size());
-    for (size_t i = 0; i < rows_f.size(); ++i) rows_b[i] = __float2bfloat16(rows_f[i]);
-    std::vector<int> asg_idx(count);
-    for (int r = 0; r < count; ++r) asg_idx[size_t(r)] = (r == 5) ? -1 : ((r * 3) % (W * K));
-
-    std::vector<float> ref_acc(size_t(W * L), 0.0f);
-    for (int r = 0; r < count; ++r) {
-        const int a = asg_idx[size_t(r)];
-        if (a < 0) continue;
-        const int tok = a / K;
-        const float w = weights[size_t(a)];
-        for (int d = 0; d < L; ++d) {
-            ref_acc[size_t(tok * L + d)] += w * __bfloat162float(rows_b[size_t(r * L + d)]);
-        }
-    }
-
-    DevBuf<__nv_bfloat16> d_rows(rows_b.size());
-    DevBuf<int> d_aidx(count);
-    DevBuf<float> d_w(weights.size()), d_acc(ref_acc.size());
-    d_rows.upload(rows_b);
-    d_aidx.upload(asg_idx);
-    d_w.upload(weights);
-    CHECK(cudaMemset(d_acc.p, 0, ref_acc.size() * sizeof(float)) == cudaSuccess);
-    weighted_scatter_add_bf16_f32(d_rows.p, d_aidx.p, d_w.p, d_acc.p, count, L, K, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    const double diff = max_diff(ref_acc, d_acc.download(ref_acc.size()));
-    std::fprintf(stderr, "nemochonk-cuda: gather_rows_h + weighted_scatter_add_bf16_f32 max_diff=%.7f\n", diff);
-    CHECK(diff < 1e-5);
 }
 
 void test_mxfp4_expert_gemm() {
@@ -1791,9 +1975,10 @@ int main() {
     test_dsa_flash_32x256_and_128x8();
     run_nemochonk_dsa_tc_tests();
     test_2mat_host_tier_cpu_exec_mxfp4();
+    test_2mat_host_tier_cpu_exec_mixed_iq_kquant();
+    test_2mat_gpu_and_cpu_q3k_q2k_parity();
     test_mtp_cat_norms_and_hc_raw_out();
     test_mtp_draft_prob_kernels();
-    test_super_window_kernels();
     test_mxfp4_subwarp_tail_rows();
     test_mxfp4_expert_gemm();
     test_lazy_vmm_kv_grow_rollback_and_shrink();

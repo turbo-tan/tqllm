@@ -46,6 +46,12 @@ struct NemoChonkSuperWork {
     using EventPtr = std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>;
 
     int batch_cap = 0;
+    // Token-sorted scatter map for the deterministic expert-output merge, in h_meta[buf] past the slice metadata:
+    // sorted assignment ids at [0, n), their source rows at [batch_cap, batch_cap + n).
+    int * sorted_scatter_map(int buf) const {
+        return h_meta[size_t(buf)] + size_t(n_expert_meta) + max_group_ints + 2u * size_t(batch_cap);
+    }
+    int n_expert_meta = 0;
     size_t max_group_ints = 0;
 
     float * h_host = nullptr;  // transient mmap/malloc [W, hc_mult, hidden] freed on super-window exit
@@ -63,29 +69,29 @@ struct NemoChonkSuperWork {
     std::array<int, 2> h_out_nw{0, 0};
     bool h_stage_ready = false;
     int * pinned_ids = nullptr;                   // borrowed from sw_cache [W, K]
-    std::array<int *, 2> h_meta{nullptr, nullptr};  // borrowed from sw_cache
+    std::array<int *, 4> h_meta{nullptr, nullptr, nullptr, nullptr};  // borrowed from sw_cache
 
-    NemoChonkAlloc whole_lat_h_mem;        // device [W, L] FP16
-    NemoChonkAlloc whole_lat_acc_mem;      // device [W, L] FP32
-    NemoChonkAlloc whole_weights_mem;      // device [W, K] FP32
-    NemoChonkAlloc d_batch_xh_mem;         // device [batch_cap, L] FP16
-    NemoChonkAlloc d_eye3_mem;             // device [9] FP32 identity 3x3
-    std::array<NemoChonkAlloc, 2> d_counts_mem, d_groups_mem, d_gather_tok_mem, d_scatter_asg_mem;
+    NemoChonkAsyncAlloc dev_arena_mem;     // single sub-allocated device arena for super-window work buffers
 
     __half * whole_lat_h = nullptr;
     float * whole_lat_acc = nullptr;
     float * whole_weights = nullptr;
     __half * d_batch_xh = nullptr;
     float * d_eye3 = nullptr;
-    std::array<int *, 2> d_counts{nullptr, nullptr};
-    std::array<int *, 2> d_groups{nullptr, nullptr};
-    std::array<int *, 2> d_gather_tok{nullptr, nullptr};
-    std::array<int *, 2> d_scatter_asg{nullptr, nullptr};
+    std::array<int *, 4> d_counts{nullptr, nullptr, nullptr, nullptr};
+    std::array<int *, 4> d_groups{nullptr, nullptr, nullptr, nullptr};
+    std::array<int *, 4> d_gather_tok{nullptr, nullptr, nullptr, nullptr};
+    std::array<int *, 4> d_scatter_asg{nullptr, nullptr, nullptr, nullptr};
 
-    std::array<EventPtr, 2> meta_ev;
-    std::array<bool, 2> meta_pending{false, false};
-    EventPtr embed_ev;
-    std::vector<EventPtr> sub_done_ev;
+    struct BorrowedEv {
+        cudaEvent_t ev = nullptr;
+        cudaEvent_t get() const noexcept { return ev; }
+        explicit operator bool() const noexcept { return ev != nullptr; }
+    };
+    std::array<BorrowedEv, 4> meta_ev;
+    std::array<bool, 4> meta_pending{false, false, false, false};
+    BorrowedEv embed_ev;
+    std::vector<BorrowedEv> sub_done_ev;
 
     // Double-buffered pinned host staging ring (borrowed from NemoChonkCuda::sw_cache) for 3-stage
     // async NVMe -> PCIe -> GPU super-window waves (up to max(scr_half, 24) experts per NVMe wave).
@@ -106,7 +112,7 @@ struct NemoChonkSuperWork {
 
     // Optional temporary VRAM streams buffer when W > chunk fits safely in free VRAM (eliminates all PCIe
     // and host-RAM stream D2H/H2D bounce on medium incremental prefills).
-    NemoChonkAlloc vram_streams_mem;
+    NemoChonkAsyncAlloc vram_streams_mem;
     float * vram_streams = nullptr;
 
     // Optional single-chunk alternate device streams buffer (34.6 MiB on Flash) when `!in_vram_streams`,
@@ -116,7 +122,7 @@ struct NemoChonkSuperWork {
     std::array<EventPtr, 2> dev_h2d_ev, dev_comp_ev, dev_d2h_ev;
     std::array<bool, 2> dev_h2d_pending{false, false};
     std::array<bool, 2> dev_d2h_pending{false, false};
-    EventPtr pass_a_done_ev;
+    BorrowedEv pass_a_done_ev;
 
     // Optional transient FP16 dequant + borrowed Pass-B transient-scratch buffers (separate whenever VRAM
     // allows so Pass-A dequant and Pass-B scratch never serialize `copy_s`; freed at end of prefill).
@@ -145,6 +151,8 @@ struct NemoChonkSuperWork {
                 (void)cudaEventSynchronize(dev_h2d_ev[size_t(b)].get());
             if (dev_d2h_pending[size_t(b)] && dev_d2h_ev[size_t(b)])
                 (void)cudaEventSynchronize(dev_d2h_ev[size_t(b)].get());
+        }
+        for (int b = 0; b < 4; ++b) {
             if (meta_pending[size_t(b)] && meta_ev[size_t(b)])
                 (void)cudaEventSynchronize(meta_ev[size_t(b)].get());
         }
@@ -188,13 +196,7 @@ struct NemoChonkSuperWork {
         const int eff_chunk = std::min(chunk, W);
         batch_cap = eff_chunk * K;
         max_group_ints = size_t(E) * size_t(eff_chunk);
-
-        auto dev_alloc = [](NemoChonkAlloc & owner, size_t bytes, const char * what) -> void * {
-            void * p = nullptr;
-            nemochonk_check(cudaMalloc(&p, bytes), what);
-            owner.reset(p);
-            return p;
-        };
+        n_expert_meta = E;
 
         if (!in_vram_streams) {
             const size_t raw_h_bytes = size_t(W) * size_t(S) * size_t(H) * sizeof(float);
@@ -280,55 +282,80 @@ struct NemoChonkSuperWork {
         cache.pinned_ids.ensure(ids_bytes, true, "allocating super-window pinned routed IDs");
         pinned_ids = cache.pinned_ids.get();
 
-        whole_lat_h = static_cast<__half *>(dev_alloc(whole_lat_h_mem, size_t(W) * size_t(L) * sizeof(__half),
-                                                      "allocating super-window latent inputs"));
-        whole_lat_acc = static_cast<float *>(dev_alloc(whole_lat_acc_mem, size_t(W) * size_t(L) * sizeof(float),
-                                                       "allocating super-window latent accumulator"));
-        whole_weights = static_cast<float *>(dev_alloc(whole_weights_mem, size_t(W) * size_t(K) * sizeof(float),
-                                                       "allocating super-window router weights"));
-        d_batch_xh = static_cast<__half *>(dev_alloc(d_batch_xh_mem, size_t(batch_cap) * size_t(L) * sizeof(__half),
-                                                     "allocating super-window gathered latent batch"));
-        d_eye3 = static_cast<float *>(dev_alloc(d_eye3_mem, 9u * sizeof(float),
-                                                "allocating super-window identity mix"));
-        static constexpr float kEye3[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
-        nemochonk_check(cudaMemcpyAsync(d_eye3, kEye3, sizeof(kEye3), cudaMemcpyHostToDevice, stream),
-                        "uploading super-window identity mix");
-
-        const size_t meta_ints = size_t(E) + max_group_ints + 2u * size_t(batch_cap);
+        auto align256 = [](size_t b) noexcept { return (b + 255u) & ~size_t(255u); };
+        // + 2 * batch_cap: the token-sorted scatter map (sorted assignment, source row) of sorted_scatter_map()
+        const size_t meta_ints = size_t(E) + max_group_ints + 4u * size_t(batch_cap);
         const size_t meta_bytes = meta_ints * sizeof(int);
-        for (int b = 0; b < 2; ++b) {
-            cache.h_meta[size_t(b)].ensure(meta_bytes, true, "allocating super-window pinned metadata");
-            h_meta[size_t(b)] = cache.h_meta[size_t(b)].get();
-            d_counts[size_t(b)] = static_cast<int *>(dev_alloc(d_counts_mem[size_t(b)], size_t(E) * sizeof(int),
-                                                               "allocating super-window counts"));
-            d_groups[size_t(b)] = static_cast<int *>(dev_alloc(d_groups_mem[size_t(b)], max_group_ints * sizeof(int),
-                                                               "allocating super-window groups"));
-            d_gather_tok[size_t(b)] = static_cast<int *>(dev_alloc(d_gather_tok_mem[size_t(b)],
-                                                                   size_t(batch_cap) * sizeof(int),
-                                                                   "allocating super-window gather map"));
-            d_scatter_asg[size_t(b)] = static_cast<int *>(dev_alloc(d_scatter_asg_mem[size_t(b)],
-                                                                    size_t(batch_cap) * sizeof(int),
-                                                                    "allocating super-window scatter map"));
-            cudaEvent_t ev = nullptr;
-            nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventBlockingSync | cudaEventDisableTiming),
-                            "creating super-window metadata event");
-            meta_ev[size_t(b)].reset(ev);
+        const size_t sz_lat_h = align256(size_t(W) * size_t(L) * sizeof(__half));
+        const size_t sz_lat_acc = align256(size_t(W) * size_t(L) * sizeof(float));
+        const size_t sz_weights = align256(size_t(W) * size_t(K) * sizeof(float));
+        const size_t sz_batch_xh = align256(size_t(batch_cap) * size_t(L) * sizeof(__half));
+        const size_t sz_eye3 = align256(9u * sizeof(float));
+        const size_t sz_cnt = align256(size_t(E) * sizeof(int));
+        const size_t sz_grp = align256(max_group_ints * sizeof(int));
+        const size_t sz_map = align256(size_t(batch_cap) * sizeof(int));
+        const size_t arena_bytes =
+            sz_lat_h + sz_lat_acc + sz_weights + sz_batch_xh + sz_eye3 +
+            4u * (sz_cnt + sz_grp + 2u * sz_map);
+        {
+            void * arena_p = nullptr;
+            if (cudaMallocAsync(&arena_p, arena_bytes, stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                nemochonk_check(cudaMalloc(&arena_p, arena_bytes), "allocating super-window device arena");
+                dev_arena_mem = NemoChonkAsyncAlloc(arena_p, NemoChonkAsyncFree{nullptr});
+            } else {
+                dev_arena_mem = NemoChonkAsyncAlloc(arena_p, NemoChonkAsyncFree{stream});
+            }
+            char * cur_p = static_cast<char *>(arena_p);
+            auto take = [&](size_t b) noexcept { char * p = cur_p; cur_p += b; return p; };
+            whole_lat_h = reinterpret_cast<__half *>(take(sz_lat_h));
+            whole_lat_acc = reinterpret_cast<float *>(take(sz_lat_acc));
+            whole_weights = reinterpret_cast<float *>(take(sz_weights));
+            d_batch_xh = reinterpret_cast<__half *>(take(sz_batch_xh));
+            d_eye3 = reinterpret_cast<float *>(take(sz_eye3));
+            static constexpr float kEye3[9] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+            nemochonk_check(cudaMemcpyAsync(d_eye3, kEye3, sizeof(kEye3), cudaMemcpyHostToDevice, stream),
+                            "uploading super-window identity mix");
+            for (int b = 0; b < 4; ++b) {
+                cache.h_meta[size_t(b)].ensure(meta_bytes, true, "allocating super-window pinned metadata");
+                h_meta[size_t(b)] = cache.h_meta[size_t(b)].get();
+                d_counts[size_t(b)] = reinterpret_cast<int *>(take(sz_cnt));
+                d_groups[size_t(b)] = reinterpret_cast<int *>(take(sz_grp));
+                d_gather_tok[size_t(b)] = reinterpret_cast<int *>(take(sz_map));
+                d_scatter_asg[size_t(b)] = reinterpret_cast<int *>(take(sz_map));
+                if (!cache.meta_ev[size_t(b)]) {
+                    cudaEvent_t ev = nullptr;
+                    nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventBlockingSync | cudaEventDisableTiming),
+                                    "creating super-window metadata event");
+                    cache.meta_ev[size_t(b)].reset(ev);
+                }
+                meta_ev[size_t(b)] = {cache.meta_ev[size_t(b)].get()};
+            }
         }
-        cudaEvent_t eev = nullptr;
-        nemochonk_check(cudaEventCreateWithFlags(&eev, cudaEventBlockingSync | cudaEventDisableTiming),
-                        "creating super-window embed event");
-        embed_ev.reset(eev);
-        cudaEvent_t pev = nullptr;
-        nemochonk_check(cudaEventCreateWithFlags(&pev, cudaEventDisableTiming),
-                        "creating super-window pass-a done event");
-        pass_a_done_ev.reset(pev);
-        sub_done_ev.clear();
-        sub_done_ev.reserve(size_t(std::max(0, n_subs)));
-        for (int si = 0; si < n_subs; ++si) {
+        if (!cache.embed_ev) {
+            cudaEvent_t eev = nullptr;
+            nemochonk_check(cudaEventCreateWithFlags(&eev, cudaEventBlockingSync | cudaEventDisableTiming),
+                            "creating super-window embed event");
+            cache.embed_ev.reset(eev);
+        }
+        embed_ev = {cache.embed_ev.get()};
+        if (!cache.pass_a_done_ev) {
+            cudaEvent_t pev = nullptr;
+            nemochonk_check(cudaEventCreateWithFlags(&pev, cudaEventDisableTiming),
+                            "creating super-window pass-a done event");
+            cache.pass_a_done_ev.reset(pev);
+        }
+        pass_a_done_ev = {cache.pass_a_done_ev.get()};
+        while (int(cache.sub_done_ev.size()) < n_subs) {
             cudaEvent_t rsev = nullptr;
             nemochonk_check(cudaEventCreateWithFlags(&rsev, cudaEventDisableTiming),
                             "creating super-window sub-chunk route event");
-            sub_done_ev.emplace_back(rsev);
+            cache.sub_done_ev.emplace_back(rsev);
+        }
+        sub_done_ev.clear();
+        sub_done_ev.reserve(size_t(std::max(0, n_subs)));
+        for (int si = 0; si < n_subs; ++si) {
+            sub_done_ev.push_back({cache.sub_done_ev[size_t(si)].get()});
         }
 
         if (scr_half > 0 && max_expert_slot_bytes > 0) {

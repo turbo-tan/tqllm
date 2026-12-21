@@ -12,7 +12,9 @@
 #include "serve/chat_renderer.hpp"
 #include "serve/embeddings.hpp"
 #include "serve/cuda_health.hpp"
+#include "serve/server_lease.hpp"
 #include "gguf.hpp"
+#include "hf_folder.hpp"
 #include "tqsense.hpp"
 #include "flags_gen.hpp"
 #if TQLLM_WITH_CUDA
@@ -91,6 +93,7 @@ struct ListenerGuard {
 // first INT / TERM: cancel active prefill/decode and drain cleanly while keeping the listen socket bound until
 // all GPU/host memory is released (so a restart cannot bind the port with half VRAM); a second signal exits at once.
 void stop_server(int) {
+    tqserve::ServerLease::unlink_active_async_safe();
     if (running.exchange(0, std::memory_order_relaxed) == 0) {
         static const char msg[] = "tqserve: second stop signal, exiting now\n";
         write_signal_msg(msg, sizeof msg - 1);
@@ -463,6 +466,7 @@ int main(int argc, char ** argv) {
     std::string effort = "xhigh";  // default reasoning_effort when a request does not set one
     int32_t thinking_budget = -1;  // default reasoning budget (llama.cpp --reasoning-budget): -1 unlimited, 0 end immediately, N tokens
     std::string budget_message;    // text forced before the end-of-thinking tag when the budget runs out (default none)
+    bool budget_message_set = false;
     uint32_t answer_reserve = 8192;  // with a thinking budget, max_tokens is raised to at least budget + this, so the answer is not cut off
     uint32_t port = 8086, context = 2048, max_tokens = 32768, np = 1;  // 32768: the tqllm launcher's default (#164)
     uint64_t idle_exit_seconds = 0;
@@ -521,7 +525,7 @@ int main(int argc, char ** argv) {
                 thinking_budget = std::stoi(value());
                 if (thinking_budget < -1) throw std::invalid_argument("reasoning budget must be >= -1");
             }
-            else if (arg == "--reasoning-budget-message") budget_message = value();
+            else if (arg == "--reasoning-budget-message") { budget_message = value(); budget_message_set = true; }
             else if (arg == "--reasoning-answer-reserve") answer_reserve = static_cast<uint32_t>(std::stoul(value()));
             else if (arg == "--jinja") use_jinja = true;
             else if (arg == "--no-jinja") use_jinja = false;
@@ -641,10 +645,12 @@ int main(int argc, char ** argv) {
             tokenizer.special_id("<|patch|>") != ~0u) {  // Muse-Glimmer-1.5: to=self / to=user channel tokens
             auto & so = tqserve::serve_options();
             so.muse_channels = true;
-            so.think_open.clear();
-            so.think_close.clear();
-            so.think_off = " to=user<|message|>";
+            so.verbatim_effort = true;
             so.think_off_without_tools = true;
+            so.think_open = " to=self<|message|>";
+            so.think_close = "<|eom|><|start|>assistant to=user<|message|>";
+            so.think_off = " to=user<|message|>";
+            if (!budget_message_set) budget_message = "\nBudget reached; state final results in 5 brief lines.";
         }
         std::string plugins_json;  // /health "plugins" (only when --plugin was given)
 #if !TQLLM_WITH_CUDA
@@ -750,6 +756,8 @@ int main(int argc, char ** argv) {
                               << " (--drafter auto|dflash2|mtp to change)\n";
                 }
             }
+        } else {
+            model_arch = tqllm::hf_folder_arch(model_path);
         }
 #if TQLLM_WITH_CUDA
         {  // GPU memory shared with the CPU (GB10): refuse a load that cannot fit beside another model process (.44, 11-08)
@@ -760,7 +768,7 @@ int main(int argc, char ** argv) {
             const std::string meminfo((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
             if (integrated && !meminfo.empty()) {
                 uint64_t need = tqllm::model_files_bytes(model_path) + tqllm::model_files_bytes(engine.draft_model);
-                if (model_arch == "deepseek41") {  // streams Engram + banks experts: count only what must stay resident
+                if (model_arch == "deepseek41" || model_arch == "nemochonk") {  // streams Engram + banks experts: count only what must stay resident
                     const auto full = tqllm::gguf_open(model_path);
                     uint64_t nvme_streamed = 0, banked_routed = 0;
                     for (const auto & [name, t] : full.tensors) {
@@ -1078,6 +1086,19 @@ int main(int argc, char ** argv) {
         };
         listener.fd = bind_socket(host, static_cast<uint16_t>(port));
         if (listener.fd < 0) throw std::runtime_error("socket bind/listen failed (error " + std::to_string(tqnet::last_error()) + ")");
+        tqserve::ServerLease server_lease;
+        tqserve::before_context_lost_exit() = &tqserve::ServerLease::unlink_active_async_safe;
+        if (tqserve::server_lease_host_eligible(host)) {
+            std::string lease_err;
+            const uint32_t requested_slot_ctx = std::max<uint32_t>(1u, context / np);
+            const uint32_t active_slot_ctx = std::max<uint32_t>(1u, slot_context);
+            const tqserve::ServerLeaseInfo lease_info{
+                tqllm::os::process_id(), host, port, name, requested_slot_ctx, active_slot_ctx,
+                engine.reduced_context_consented};
+            if (!server_lease.try_write(tqserve::default_server_lease_dir(), lease_info, &lease_err) && !lease_err.empty()) {
+                std::cerr << "tqserve: warning: could not write server lease: " << lease_err << "\n";
+            }
+        }
         std::signal(SIGINT, stop_server);
         std::signal(SIGTERM, stop_server);
 #ifdef SIGPIPE
@@ -1238,8 +1259,10 @@ int main(int argc, char ** argv) {
             static std::mutex single_slot;
             const bool status_path = (request.method == "GET" && (request.path == "/health" || request.path == "/v1/models" || request.path == "/v1/models/" + name)) ||
                                      request.path == "/lora-adapters";  // request defaults only: never waits for the GPU
+            const auto t_single_q0 = std::chrono::steady_clock::now();
             std::unique_lock<std::mutex> hold(single_slot, std::defer_lock);
             if (!scheduler && !status_path) hold.lock();
+            const auto t_single_q1 = std::chrono::steady_clock::now();
             if (!model.available()) {
                 send_all(client, response(503, tqserve::json_error("layer split unavailable: lost a rank", "server_error")));
                 tqnet::close(client);
@@ -1250,9 +1273,24 @@ int main(int argc, char ** argv) {
             if (request.method == "GET" && request.path == "/health") {
                 std::string fit;  // what the memory fit chose (KV, context, buffers); quotes cannot occur in it
                 for (char ch : model.fit_note()) if (ch != '"' && ch != '\\') fit += ch;
+                const auto lt = model.load_timings();
+                std::string lt_json;
+                if (lt.total_load_ms > 0.0 || lt.populated) {
+                    char lb[320];
+                    std::snprintf(lb, sizeof lb, ",\"load_ms\":%.3f", lt.total_load_ms);
+                    lt_json += lb;
+                    if (lt.populated) {
+                        std::snprintf(lb, sizeof lb,
+                                      ",\"load_timings\":{\"total_ms\":%.3f,\"gguf_open_ms\":%.3f,\"file_read_ms\":%.3f,"
+                                      "\"repack_ms\":%.3f,\"h2d_upload_ms\":%.3f,\"graph_setup_ms\":%.3f,\"host_tier_init_ms\":%.3f}",
+                                      lt.total_load_ms, lt.gguf_open_ms, lt.file_read_ms,
+                                      lt.repack_ms, lt.h2d_upload_ms, lt.graph_setup_ms, lt.host_tier_init_ms);
+                        lt_json += lb;
+                    }
+                }
                 body = "{\"status\":\"ok\",\"engine\":\"" TQLLM_COMMIT "\",\"context\":" + std::to_string(model.context()) +
                        ",\"fit\":\"" + fit + "\"" + (model.kernels().empty() ? std::string() : ",\"kernels\":\"" + model.kernels() + "\"") +
-                       (plugins_json.empty() ? std::string() : ",\"plugins\":[" + plugins_json + "]") + "}";
+                       (plugins_json.empty() ? std::string() : ",\"plugins\":[" + plugins_json + "]") + lt_json + "}";
             } else if (request.path == "/admin/slots" && (request.method == "GET" || request.method == "POST")) {
                 // live parallelism: POST {"slots": k} admits at most k requests at once (1 .. --np), no reload
                 if (!scheduler) {
@@ -1342,9 +1380,22 @@ int main(int argc, char ** argv) {
                 std::string in(request.body.begin(), request.body.end()), adapt_error;
                 if (api == tqserve::Api::Responses) in = tqserve::responses_to_chat(in, adapt_error);
                 else if (api == tqserve::Api::Messages) in = tqserve::messages_to_chat(in, adapt_error);
+                const auto t_gen_q0 = std::chrono::steady_clock::now();
                 std::unique_lock<std::mutex> generation_lock(generation_mutex, std::defer_lock);
                 if (!scheduler) generation_lock.lock();
                 if (!scheduler) ahead_worker.cancel();
+                double single_queue_ms = !scheduler
+                    ? std::max(0.0,
+                               std::chrono::duration<double, std::milli>(t_single_q1 - t_single_q0).count() +
+                                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_gen_q0).count())
+                    : 0.0;
+                auto stamp_single_timings = [&](tqserve::DecodeResult & res) {
+                    if (!scheduler && res.error.empty()) {
+                        res.queue_ms = single_queue_ms;
+                        single_queue_ms = 0.0;
+                        res.load_ms = 0.0;
+                    }
+                };
                 auto parsed = adapt_error.empty()
                     ? tqserve::parse_request(in, max_tokens, system, chat, reasoning, effort, renderer ? &renderer : nullptr, &default_kwargs)
                     : tqserve::ChatRequest{};
@@ -1432,7 +1483,10 @@ int main(int argc, char ** argv) {
                 if (monitor && parsed.ok) parsed.observation = monitor->begin();
                 if (!adapt_error.empty()) { parsed.ok = false; parsed.error = adapt_error; }
                 if (parsed.ok && tqserve::chat_budget_eligible(parsed))
-                    tqserve::resolve_thinking_budget(parsed, thinking_budget, budget_message, answer_reserve);
+                    tqserve::resolve_thinking_budget(
+                        parsed, thinking_budget,
+                        tqserve::muse_effective_budget_message(tqserve::serve_options(), parsed, budget_message_set, budget_message),
+                        answer_reserve);
                 // --prompt-cache on (or not given: an engine may keep the cache by default, Flash-Next does), after a chat reply: the
                 // engine may prefill the reply as the client will return it while the server is idle (Engine::prefill_ahead; an
                 // engine that keeps no cache returns at once). Not for tool calls (the next request follows at once) or image prompts.
@@ -1487,25 +1541,34 @@ int main(int argc, char ** argv) {
                             return scheduler ? scheduler->submit_stream(r, on_tokens)
                                              : tqserve::decode_stream(tokenizer, model, r, slot_context, on_tokens, slot_started);
                         }, [&] { if (slot_started) model.spec_abort(0); }, !scheduler);
+                        stamp_single_timings(result);
                         observe_result(r.observation, result);
                         return result;
                     };
                     if (tqserve::chat_budget_eligible(parsed) && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
+                        const bool muse_ch = tqserve::serve_options().muse_channels;
                         const auto base_ids = parsed.prompt_ids.empty()
                             ? tokenizer.encode(parsed.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
                                                parsed.literal_ranges.empty() ? nullptr : &parsed.literal_ranges)
                             : parsed.prompt_ids;
-                        auto phase1 = tqserve::make_budget_phase1(parsed, base_ids);
+                        auto phase1 = tqserve::make_budget_phase1(parsed, base_ids, muse_ch);
                         tqserve::StreamWriter w(tokenizer, parsed, name, send);
                         auto first = run_stream(phase1, w);
                         if (!first.error.empty()) w.error(first.error);
                         else if (first.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
-                        else if (first.finish_reason != "length") w.close(first);
-                        else {
+                        else if (first.finish_reason != "length" ||
+                                 (muse_ch && (!first.think_opened || first.think_closed ||
+                                              first.completion_tokens >= parsed.max_tokens))) {
+                            w.close(first);
+                            if (muse_ch && !prefill_ahead(first) && !scheduler) ahead_worker.post_drain();
+                        } else {
                             std::vector<uint32_t> forced;
                             if (first.think_opened && !first.think_closed) {
+                                const auto & so = tqserve::serve_options();
                                 forced = tqserve::encode_budget_force_close(
-                                    tokenizer, parsed.budget_message, tqserve::serve_options().think_close);
+                                    tokenizer,
+                                    tqserve::muse_effective_budget_message(so, parsed, budget_message_set),
+                                    tqserve::muse_effective_think_close(so, parsed));
                             }
                             auto phase2 = tqserve::make_budget_phase2(parsed, base_ids, first.raw_token_ids, forced, first.completion_tokens);
                             const bool can_phase2 = phase2.max_tokens > 0 &&
@@ -1514,6 +1577,8 @@ int main(int argc, char ** argv) {
                             if (!can_phase2) {
                                 tqserve::DecodeResult empty_more;
                                 empty_more.finish_reason = "length";
+                                empty_more.queue_ms = 0.0;
+                                empty_more.load_ms = 0.0;
                                 w.close(tqserve::combine_budget_phases(
                                     tokenizer, parsed, first, empty_more, {},
                                     [](const auto & tk, const auto & rq, const auto & ids, auto & res) {
@@ -1534,6 +1599,7 @@ int main(int argc, char ** argv) {
                                     return scheduler ? scheduler->submit_stream(phase2, on_phase2)
                                                      : tqserve::decode_stream(tokenizer, model, phase2, slot_context, on_phase2, slot_started);
                                 }, [&] { if (slot_started) model.spec_abort(0); }, !scheduler);
+                                stamp_single_timings(more);
                                 observe_result(phase2.observation, more);
                                 if (!more.error.empty()) w.error(more.error);
                                 else if (more.finish_reason == "cancelled") std::fprintf(stderr, "tqserve: request cancelled (client disconnected)\n");
@@ -1572,6 +1638,7 @@ int main(int argc, char ** argv) {
                             };
                             return scheduler ? scheduler->submit(r, alive) : tqserve::decode(tokenizer, model, r, slot_context, slot_started);
                         }, [&] { if (slot_started) model.spec_abort(0); }, !scheduler);
+                        stamp_single_timings(result);
                         observe_result(r.observation, result);
                         return result;
                     };
@@ -1592,17 +1659,24 @@ int main(int argc, char ** argv) {
                     } else if (tqserve::chat_budget_eligible(parsed) && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
                         // thinking budget (Qwen's method): think for at most N tokens; if still open at the budget cap,
                         // append forced-close token IDs (no re-tokenization of Phase 1 text) and continue in Phase 2.
+                        const bool muse_ch = tqserve::serve_options().muse_channels;
                         const auto base_ids = parsed.prompt_ids.empty()
                             ? tokenizer.encode(parsed.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
                                                parsed.literal_ranges.empty() ? nullptr : &parsed.literal_ranges)
                             : parsed.prompt_ids;
-                        auto phase1 = tqserve::make_budget_phase1(parsed, base_ids);
+                        auto phase1 = tqserve::make_budget_phase1(parsed, base_ids, muse_ch);
                         generated = run(phase1);
-                        if (generated.error.empty() && generated.finish_reason == "length") {
+                        const bool run_phase2 = generated.error.empty() && generated.finish_reason == "length" &&
+                                                (!muse_ch || (generated.think_opened && !generated.think_closed &&
+                                                              generated.completion_tokens < parsed.max_tokens));
+                        if (run_phase2) {
                             std::vector<uint32_t> forced;
                             if (generated.think_opened && !generated.think_closed) {
+                                const auto & so = tqserve::serve_options();
                                 forced = tqserve::encode_budget_force_close(
-                                    tokenizer, parsed.budget_message, tqserve::serve_options().think_close);
+                                    tokenizer,
+                                    tqserve::muse_effective_budget_message(so, parsed, budget_message_set),
+                                    tqserve::muse_effective_think_close(so, parsed));
                             }
                             auto phase2 = tqserve::make_budget_phase2(parsed, base_ids, generated.raw_token_ids, forced, generated.completion_tokens);
                             const bool can_phase2 = phase2.max_tokens > 0 &&
@@ -1613,6 +1687,8 @@ int main(int argc, char ** argv) {
                             else {
                                 forced.clear();
                                 more.finish_reason = "length";
+                                more.queue_ms = 0.0;
+                                more.load_ms = 0.0;
                             }
                             if (!more.error.empty()) generated.error = more.error;
                             else if (more.finish_reason == "cancelled") generated.finish_reason = "cancelled";
@@ -1622,7 +1698,10 @@ int main(int argc, char ** argv) {
                                     [](const auto & tk, const auto & rq, const auto & ids, auto & res) {
                                         tqserve::finish(tk, rq, ids, res);
                                     });
+                                if (muse_ch) post_reply = generated;
                             }
+                        } else if (muse_ch && generated.error.empty()) {
+                            post_reply = generated;
                         }
                     } else {
                         generated = run(parsed);
@@ -1696,6 +1775,7 @@ int main(int argc, char ** argv) {
         ahead_worker.cancel();
         for (; inflight > 0;) std::this_thread::sleep_for(std::chrono::milliseconds(10));
         ahead_worker.shutdown();
+        server_lease.release();
         return 0;  // unwinds ahead_worker, default_kwargs, renderer, scheduler, embedders, model, vis before listener closes last
     } catch (const std::exception & e) {
         std::cerr << "tqserve: " << e.what() << "\n";

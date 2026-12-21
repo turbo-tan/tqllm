@@ -59,6 +59,30 @@ jobs:
           MODEL_DIR='/home/user/models' docker compose -f compose.yaml config --quiet
           echo "OK: compose.yaml parses"
 
+  windows-msvc-cpu:
+    # The CPU backend (src/backends/cpu) built natively with MSVC, no CUDA: tqserve + test-cpu-backend, and the test runs
+    # (the runner's CPU has AVX2, so it covers the cpuid-dispatched AVX2 kernels and, through the test hook, the baseline).
+    name: Windows MSVC CPU backend (tqserve, test-cpu-backend)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: MSVC environment
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$') { "$($Matches[1])=$($Matches[2])" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV } }
+      - name: Configure (CPU only)
+        shell: pwsh
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DTQLLM_CUDA=OFF -DTQLLM_CPU=ON -DBUILD_TESTING=ON
+      - name: Build tqserve and test-cpu-backend
+        shell: pwsh
+        run: cmake --build build --target tqserve test-cpu-backend
+      - name: test-cpu-backend
+        shell: pwsh
+        run: .\build\test-cpu-backend.exe
+
   windows-msvc:
     # Native build with MSVC + nvcc, as docs/guides/windows.md: a POSIX-only header or a GCC-only attribute in code that
     # the Linux image builds fails this job. Host objects compile first (fast, every .cpp of tqserve), then the full

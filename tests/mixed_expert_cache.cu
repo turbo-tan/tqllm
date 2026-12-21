@@ -12,6 +12,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -1457,16 +1459,15 @@ static void run() {
         std::vector<int> tc(static_cast<size_t>(exps), 0), tot(static_cast<size_t>(exps), 1);
         for (int e = 0; e < 4; ++e) tc[size_t(e)] = 10;
         const auto proj = arc.begin_prefill_window(0, tc, tot, cap, false);
-        require(proj.empty() || (proj[0] > proj[64] && proj[3] > proj[64]), "adaptive prefill projects hot residents above cold");
+        require(!proj.empty() && proj[0] > proj[64] && proj[3] > proj[64],
+                "adaptive prefill projects hot residents above cold on both PCIe and host-coherent GPUs");
         arc.prepare_prefill_lot(0, {0, 1, 2, 3}, 0, false);
         arc.prepare_prefill_lot(0, {64, 65, 66, 67, 68, 69, 70, 71}, 0, true);
         arc.wait_misses();
-        if (!proj.empty()) {  // PCIe discrete GPU (!host_coherent)
-            for (int e = 0; e < 4; ++e)
-                require(arc.resident(0, e), "adaptive prefill scan protection preserved top hot residents");
-            const auto hot = arc.hot_resident_experts(0);
-            require(hot.size() == size_t(cap) && hot[0] < 4 && hot[3] < 4, "hot_resident_experts ranks by blended ARC-Heat");
-        }
+        for (int e = 0; e < 4; ++e)
+            require(arc.resident(0, e), "adaptive prefill scan protection preserved top hot residents");
+        const auto hot = arc.hot_resident_experts(0);
+        require(hot.size() == size_t(cap) && hot[0] < 4 && hot[3] < 4, "hot_resident_experts ranks by blended ARC-Heat");
         // Ping-pong disjoint in_use prefill lots on miss_stream (4 + 4 across the 8 scan slots):
         cudaStream_t ms = nullptr;
         require(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking) == cudaSuccess, "create miss stream");
@@ -1870,4 +1871,107 @@ static void run_x3_streamed_bank() {
     std::puts("X3 streamed uniform expert bank (load_into, matvec/matvec2/sub-chunk, cuBLAS+pmoe gemm, host tier) PASS");
 }
 
-int main() { try { run_loader_pipeline(); run_small_miss_early_dma(); run_gpu_repack_pipeline(); run_x3_streamed_bank(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }
+static void run_direct_file_loader_bypass() {
+    constexpr int hidden = 512, ff = 256, slots = 10, experts = 16;
+    // Layer 0: IQ1_M (29, CPU repack + half_first); Layer 1: IQ1_S (19, GPU repack when >= 5 misses).
+    const std::array<std::array<uint32_t, 3>, 2> types{{{29, 29, 29}, {19, 19, 19}}};
+    std::array<std::array<std::vector<char>, 3>, 2 * experts> raw;
+    std::array<std::array<uint64_t, 3>, 2 * experts> offsets{};
+    std::mt19937 rng(20261220);
+
+    const auto fpath = (std::filesystem::temp_directory_path() /
+                        ("mixed_cache_direct_" + std::to_string(os::process_id()) + ".bin")).string();
+    struct Cleanup {
+        std::string p;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+    } cleanup{fpath};
+
+    uint64_t cursor = 123;  // intentionally unaligned to exercise 4 KiB O_DIRECT bounce alignment
+    {
+        std::ofstream out(fpath, std::ios::binary);
+        std::vector<char> pad(cursor, 0);
+        out.write(pad.data(), std::streamsize(pad.size()));
+        for (int l = 0; l < 2; ++l) {
+            for (int e = 0; e < experts; ++e) {
+                for (int p = 0; p < 3; ++p) {
+                    uint64_t blk = 0, bpb = 0;
+                    require(gguf_block_layout(types[l][p], blk, bpb), "direct file test layout");
+                    auto & d = raw[l * experts + e][p];
+                    d.resize(size_t(hidden) * size_t(ff) / size_t(blk) * size_t(bpb));
+                    for (char & c : d) c = char((rng() % 251) + 1);
+                    offsets[l * experts + e][p] = cursor;
+                    out.write(d.data(), std::streamsize(d.size()));
+                    cursor += d.size();
+                }
+            }
+        }
+    }
+    os::ReadFile rf(fpath);
+    require(rf.ok(), "open direct_file test shard");
+
+    // Poisoned all-zero fallback buffer: proves MixedExpertCache reads from direct_file->read_direct_at, not bytes.data.
+    std::vector<char> poisoned(size_t(hidden) * size_t(ff), 0);
+    auto ref_src = [&](int l, int e) {
+        std::array<ExpertPayload, 3> out{};
+        for (int p = 0; p < 3; ++p) {
+            const auto & d = raw[l * experts + e][p];
+            out[size_t(p)] = {types[l][p], {d.data(), d.size()}};
+        }
+        return out;
+    };
+    auto direct_src = [&](int l, int e) {
+        std::array<ExpertPayload, 3> out{};
+        for (int p = 0; p < 3; ++p) {
+            const auto & d = raw[l * experts + e][p];
+            out[size_t(p)] = {types[l][p], {poisoned.data(), d.size()}, {}, false, &rf, offsets[l * experts + e][p]};
+        }
+        return out;
+    };
+
+    cudaStream_t compute = nullptr, misses = nullptr;
+    check(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
+    check(cudaStreamCreateWithFlags(&misses, cudaStreamNonBlocking));
+    auto dump_bank = [&](MixedExpertCache & c, int l) {
+        const auto lay = c.bank_layout(l);
+        size_t total = 0;
+        for (size_t piece : lay.piece) total += piece * slots;
+        std::vector<char> host(total);
+        size_t off = 0;
+        for (int p = 0; p < 6; ++p) {
+            const size_t b = lay.piece[p] * slots;
+            if (b) {
+                check(cudaMemcpy(host.data() + off, lay.dst[p], b, cudaMemcpyDeviceToHost));
+                off += b;
+            }
+        }
+        return host;
+    };
+
+    MixedExpertCache ref_c(2, experts, hidden, ff, slots, size_t(64) << 20, ref_src, compute);
+    MixedExpertCache dir_c(2, experts, hidden, ff, slots, size_t(64) << 20, direct_src, compute);
+    for (auto * c : {&ref_c, &dir_c}) {
+        c->set_miss_stream(misses);
+        c->set_loader_miss_pipeline(true);
+    }
+    // 1) Layer 0 (IQ1_M): 1-expert half_first early_dma, then 9-expert multi-lot pipeline:
+    ref_c.prepare_for_compute(0, {0});
+    dir_c.prepare_for_compute(0, {0});
+    ref_c.prepare_for_compute(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
+    dir_c.prepare_for_compute(0, {1, 2, 3, 4, 5, 6, 7, 8, 9});
+    check(cudaStreamSynchronize(compute));
+    require(dump_bank(ref_c, 0) == dump_bank(dir_c, 0), "direct_file O_DIRECT IQ1_M bank differs from mmap reference");
+
+    // 2) Layer 1 (IQ1_S): 6-expert GPU repack path:
+    ref_c.prepare_for_compute(1, {0, 1, 2, 3, 4, 5});
+    dir_c.prepare_for_compute(1, {0, 1, 2, 3, 4, 5});
+    check(cudaStreamSynchronize(compute));
+    require(dump_bank(ref_c, 1) == dump_bank(dir_c, 1), "direct_file O_DIRECT IQ1_S gpu_repack bank differs from mmap reference");
+
+    ref_c.set_miss_stream(nullptr);
+    dir_c.set_miss_stream(nullptr);
+    check(cudaStreamDestroy(misses));
+    check(cudaStreamDestroy(compute));
+    std::puts("direct_file O_DIRECT loader bypass (half_first, multi-lot pipeline, gpu_repack) PASS");
+}
+
+int main() { try { run_loader_pipeline(); run_small_miss_early_dma(); run_gpu_repack_pipeline(); run_x3_streamed_bank(); run_direct_file_loader_bypass(); run(); return 0; } catch (const std::exception & e) { std::fprintf(stderr, "FAIL: %s\n", e.what()); return 1; } }

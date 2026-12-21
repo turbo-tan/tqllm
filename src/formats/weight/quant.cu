@@ -419,6 +419,114 @@ void k6_dequant_h(const uint8_t * w6, const uint8_t * kr, __half * out, int rows
     const int64_t ng = int64_t(rows) * k / 16;
     k6_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w6, kr, out, ng, k);
 }
+
+// Single-pass direct K6T (tiled Q6_K) -> INT8 + per-row amax/127 scale (avoids multi-slab FP16 HBM roundtrips).
+__global__ void __launch_bounds__(256) k6t_dequant_i8_k(
+        const uint8_t * __restrict__ w6, const uint8_t * __restrict__ kr,
+        int8_t * __restrict__ w8, float * __restrict__ row_scale, int k) {
+    const int row = int(blockIdx.x);
+    const int tx = int(threadIdx.x);
+    const int ng_row = k >> 4;  // <= 256
+    float vf[16];
+    float m = 0.f;
+    if (tx < ng_row) {
+        const int sblk = tx >> 1;
+        const int h = tx & 1;
+        const int64_t at = u4h_block_off(row, sblk, k >> 5, 24, true);
+        const uint8_t * b = w6 + at + h * 8;
+        const uint32_t hi = *reinterpret_cast<const uint32_t *>(w6 + at + 16 + 4 * h);
+        const uint8_t * rc = kr + (size_t(row) * size_t(k >> 8) + size_t(sblk >> 3)) * 20u;
+        const float f = __half2float(*reinterpret_cast<const __half *>(rc + 16)) * float(int8_t(rc[(sblk & 7) * 2 + h]));
+        const __half sc = __float2half_rn(f), mn = __float2half_rn(-32.f * f);
+#pragma unroll
+        for (int e = 0; e < 16; ++e) {
+            const int u = e >> 2, j = e & 3;
+            const int q = ((b[(u >> 1) * 4 + j] >> ((u & 1) * 4)) & 0xF) | int(((hi >> (2 * e)) & 3) << 4);
+            const float val = __half2float(__hfma(__int2half_rn(q), sc, mn));
+            vf[e] = val;
+            m = fmaxf(m, fabsf(val));
+        }
+    }
+    __shared__ float red[8];
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((tx & 31) == 0) red[tx >> 5] = m;
+    __syncthreads();
+    if (tx < 32) {
+        m = tx < 8 ? red[tx] : 0.f;
+        for (int o = 4; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (tx == 0) red[0] = m;
+    }
+    __syncthreads();
+    const float sc_row = red[0] > 0.f ? red[0] / 127.f : 1.f;
+    const float inv = 1.f / sc_row;
+    if (tx == 0) row_scale[row] = sc_row;
+    if (tx < ng_row) {
+        __align__(16) int8_t q8[16];
+#pragma unroll
+        for (int e = 0; e < 16; ++e) {
+            q8[e] = int8_t(__float2int_rn(fminf(fmaxf(vf[e] * inv, -127.f), 127.f)));
+        }
+        *reinterpret_cast<uint4 *>(w8 + size_t(row) * size_t(k) + size_t(tx) * 16u) =
+            *reinterpret_cast<const uint4 *>(q8);
+    }
+}
+
+__global__ void __launch_bounds__(256) k6t_dequant_i8_wide_k(
+        const uint8_t * __restrict__ w6, const uint8_t * __restrict__ kr,
+        int8_t * __restrict__ w8, float * __restrict__ row_scale, int k) {
+    const int row = int(blockIdx.x);
+    const int tx = int(threadIdx.x);
+    const int ng_row = k >> 4;
+    auto decode_g = [&](int g_col, float (&vf)[16]) -> float {
+        const int sblk = g_col >> 1;
+        const int h = g_col & 1;
+        const int64_t at = u4h_block_off(row, sblk, k >> 5, 24, true);
+        const uint8_t * b = w6 + at + h * 8;
+        const uint32_t hi = *reinterpret_cast<const uint32_t *>(w6 + at + 16 + 4 * h);
+        const uint8_t * rc = kr + (size_t(row) * size_t(k >> 8) + size_t(sblk >> 3)) * 20u;
+        const float f = __half2float(*reinterpret_cast<const __half *>(rc + 16)) * float(int8_t(rc[(sblk & 7) * 2 + h]));
+        const __half sc = __float2half_rn(f), mn = __float2half_rn(-32.f * f);
+        float lm = 0.f;
+#pragma unroll
+        for (int e = 0; e < 16; ++e) {
+            const int u = e >> 2, j = e & 3;
+            const int q = ((b[(u >> 1) * 4 + j] >> ((u & 1) * 4)) & 0xF) | int(((hi >> (2 * e)) & 3) << 4);
+            const float val = __half2float(__hfma(__int2half_rn(q), sc, mn));
+            vf[e] = val;
+            lm = fmaxf(lm, fabsf(val));
+        }
+        return lm;
+    };
+    float m = 0.f;
+    for (int g = tx; g < ng_row; g += 256) {
+        float vf[16];
+        m = fmaxf(m, decode_g(g, vf));
+    }
+    __shared__ float red[8];
+    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if ((tx & 31) == 0) red[tx >> 5] = m;
+    __syncthreads();
+    if (tx < 32) {
+        m = tx < 8 ? red[tx] : 0.f;
+        for (int o = 4; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (tx == 0) red[0] = m;
+    }
+    __syncthreads();
+    const float sc_row = red[0] > 0.f ? red[0] / 127.f : 1.f;
+    const float inv = 1.f / sc_row;
+    if (tx == 0) row_scale[row] = sc_row;
+    for (int g = tx; g < ng_row; g += 256) {
+        float vf[16];
+        (void)decode_g(g, vf);
+        __align__(16) int8_t q8[16];
+#pragma unroll
+        for (int e = 0; e < 16; ++e) {
+            q8[e] = int8_t(__float2int_rn(fminf(fmaxf(vf[e] * inv, -127.f), 127.f)));
+        }
+        *reinterpret_cast<uint4 *>(w8 + size_t(row) * size_t(k) + size_t(g) * 16u) =
+            *reinterpret_cast<const uint4 *>(q8);
+    }
+}
 // k5: per 32 weights 16 nibble bytes (k4 order) + the 32 high bits; one thread per 16-weight group
 __global__ void k5_dequant_h_k(const uint8_t * w5, const uint8_t * kh, __half * out, int64_t ngroups, int k, bool tiled = false) {
     const int64_t g = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -829,6 +937,14 @@ void u4h_dense_tiled_dequant_h(int fmt, const uint8_t * w, const void * aux, __h
     else if (fmt == 19) u5h_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, static_cast<const uint2 *>(aux), out, ng, k, true);
     else if (fmt == 20) u5s_dequant_h_k<<<unsigned((ng + 255) / 256), 256, 0, s>>>(w, r, out, ng, k, true);
     else throw std::invalid_argument("u4h_dense_tiled_dequant_h: format without tiles");
+}
+bool u4h_dense_tiled_dequant_i8(int fmt, const uint8_t * w, const void * aux, int8_t * w8, float * row_scale,
+                                int rows, int k, cudaStream_t s) {
+    if (fmt != 7 || rows <= 0 || k <= 0 || (rows & 15) != 0 || (k & 255) != 0 ||
+        (reinterpret_cast<uintptr_t>(w8) & 15u) != 0u) return false;
+    if (k <= 4096) k6t_dequant_i8_k<<<rows, 256, 0, s>>>(w, static_cast<const uint8_t *>(aux), w8, row_scale, k);
+    else k6t_dequant_i8_wide_k<<<rows, 256, 0, s>>>(w, static_cast<const uint8_t *>(aux), w8, row_scale, k);
+    return true;
 }
 
 template <int FMT, bool DT>

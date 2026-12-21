@@ -303,7 +303,8 @@ inline std::vector<int> host_tier_select_prefill_cpu_experts(
     double pcie_gbps, double nvme_gbps = 4.2,
     int max_tok_per_expert = 16, int max_total_asgs = 4096,
     const HostTierCpuTiming * cpu_cost = nullptr,
-    const std::vector<uint8_t> * exclude_mask = nullptr) {
+    const std::vector<uint8_t> * exclude_mask = nullptr,
+    double ddr_gbps = 0.0) {
     std::vector<int> picked;
     const int E = int(buckets.size());
     if (E <= 0 || slot_bytes == 0 || cpu_threads <= 0 || max_total_asgs <= 0) return picked;
@@ -331,26 +332,35 @@ inline std::vector<int> host_tier_select_prefill_cpu_experts(
 
     const double eff_pcie = std::clamp(pcie_gbps > 0.0 ? pcie_gbps : 13.0, 4.0, 128.0);
     const double eff_nvme = std::clamp(nvme_gbps > 0.0 ? nvme_gbps : 4.2, 1.0, 16.0);
-    const double t_exp_pcie = double(slot_bytes) / (eff_pcie * 1.0e6);
-    const double t_exp_nvme = double(slot_bytes) / (eff_nvme * 1.0e6);
+    const double bytes_mb = double(slot_bytes) / 1.0e6;
+    const double t_exp_pcie = bytes_mb / eff_pcie;
+    const double t_exp_nvme = bytes_mb / eff_nvme;
+    // Residual DDR bandwidth left for CPU cold-expert streaming while PCIe H2D DMA streams concurrently.
+    const double res_ddr_gbps = (ddr_gbps > 0.0)
+        ? std::max(4.0, std::clamp(ddr_gbps, 4.0, 2000.0) - 0.85 * eff_pcie)
+        : 0.0;
+    const double t_exp_cpu_ddr = (res_ddr_gbps > 0.0) ? (bytes_mb / res_ddr_gbps) : 0.0;
+    const double size_ratio = std::clamp(double(slot_bytes) / 12.0e6, 0.12, 2.0);
     const double cpu_scale = (double(slot_bytes) / 12.0e6) * (8.0 / double(cpu_threads));
     const bool use_cal = cpu_cost && cpu_cost->valid();
     auto t_cpu = [&](int nt) {
-        if (use_cal) return cpu_cost->estimate_ms(nt);
-        const int k = std::max(1, nt);
-        const int passes = (k + 3) / 4;
-        return cpu_scale * (0.60 * double(passes) + 0.14 * double(k));
+        const double raw_ms = use_cal
+            ? cpu_cost->estimate_ms(nt)
+            : (cpu_scale * (0.60 * double((std::max(1, nt) + 3) / 4) + 0.14 * double(std::max(1, nt))));
+        return std::max(raw_ms, t_exp_cpu_ddr);
     };
 
     // Double-buffered prefill lots overlap NVMe reads for lot li+1 with PCIe H2D + GEMM for lot li, leaving
-    // only first/last-lot serial exposure (~0.25 * min(nvme, pcie)). Keep async CPU under 90% of the
-    // remaining GPU makespan so CPU finishes ahead of GPU/NVMe without delaying layer completion.
+    // only first/last-lot serial exposure (~0.25 * min(nvme, pcie)). Scale per-assignment MMQ time by expert
+    // footprint (`size_ratio`, e.g. 2.4 MB latent experts run ~5x faster on GPU Tensor Cores than 12 MB experts)
+    // and keep async CPU under 90% of remaining GPU makespan so CPU finishes ahead of GPU/NVMe.
+    const double mmq_ms_per_asg = 0.015 * size_ratio;
     auto gpu_layer_ms = [](double nvme, double pcie, double mmq) {
         return std::max(nvme, pcie + 0.15 * mmq) + 0.25 * std::min(nvme, pcie);
     };
     const double gpu_nvme_ms = double(disk_exp) * t_exp_nvme;
     double gpu_pcie_ms = double(disk_exp + excl_ram_exp + ram_cands.size()) * t_exp_pcie;
-    double gpu_mmq_ms = 0.015 * double(vram_asgs + disk_asgs + ram_asgs);
+    double gpu_mmq_ms = mmq_ms_per_asg * double(vram_asgs + disk_asgs + ram_asgs);
     double cur_gpu_ms = gpu_layer_ms(gpu_nvme_ms, gpu_pcie_ms, gpu_mmq_ms);
     double cur_cpu_ms = 0.0;
     int cpu_asgs = 0;
@@ -364,7 +374,7 @@ inline std::vector<int> host_tier_select_prefill_cpu_experts(
         if (cnt > max_total_asgs - cpu_asgs) break;
         const double next_cpu = cur_cpu_ms + t_cpu(cnt);
         const double next_pcie = std::max(0.0, gpu_pcie_ms - t_exp_pcie);
-        const double next_mmq = std::max(0.0, gpu_mmq_ms - 0.015 * double(cnt));
+        const double next_mmq = std::max(0.0, gpu_mmq_ms - mmq_ms_per_asg * double(cnt));
         const double next_gpu = gpu_layer_ms(gpu_nvme_ms, next_pcie, next_mmq);
         if (next_cpu > next_gpu * 0.90) break;
         const double cur_mk = std::max(cur_cpu_ms, cur_gpu_ms);

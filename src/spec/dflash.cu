@@ -73,7 +73,7 @@ __global__ void tq3_quantize_k(const float * x, uint4 * out, int64_t nblocks) {
 }
 
 __global__ void dflash_conv_k(const __nv_bfloat16 * h, const __nv_bfloat16 * dyn, int ds, const float * base, int side,
-                              __nv_bfloat16 * y, int C, int group, int block) {
+                              __nv_bfloat16 * y, const __nv_bfloat16 * residual, int C, int group, int block) {
     const int t = blockIdx.y, tb = block > 0 ? t % block : t, c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     const int G = C / group, gi = c / group;
@@ -85,7 +85,196 @@ __global__ void dflash_conv_k(const __nv_bfloat16 * h, const __nv_bfloat16 * dyn
         const float w = __bfloat162float(dyn[int64_t(t) * ds + gi + G * ci]) + base[c + int64_t(C) * ci];
         acc += w * __bfloat162float(h[int64_t(t - tap) * C + c]);
     }
-    y[int64_t(t) * C + c] = __float2bfloat16_rn(acc);
+    __nv_bfloat16 out = __float2bfloat16_rn(acc);
+    if (residual) {
+        out = __float2bfloat16_rn(__bfloat162float(out) + __bfloat162float(residual[int64_t(t) * C + c]));
+    }
+    y[int64_t(t) * C + c] = out;
+}
+
+struct alignas(8) DflFq4ActGrp {
+    float sx;
+    int32_t xsum;
+};
+static_assert(sizeof(DflFq4ActGrp) == 8, "DflFq4ActGrp size mismatch");
+
+__device__ __forceinline__ void dfl_zero_fq4_pad_grp(uint2 * __restrict__ x_tiles, int tok, int grp, int C) {
+    const int lane = int(threadIdx.x) & 31;
+    const int nb32 = C >> 5;
+    const int ab = tok >> 3;
+    const int g = tok & 7;
+    const int u_step = lane >> 2;
+    const int t = lane & 3;
+    const size_t b32 = size_t(grp) * 8u + size_t(u_step);
+    x_tiles[(size_t(ab) * size_t(nb32) + b32) * 32u + size_t(g * 4 + t)] = make_uint2(0u, 0u);
+}
+
+__device__ __forceinline__ void dfl_warp_quant_fq4_grp256(
+    const __nv_bfloat16 ob[8],
+    uint32_t sm_w_warp[64],
+    uint2 * __restrict__ x_tiles,
+    DflFq4ActGrp * __restrict__ meta,
+    int tok,
+    int grp,
+    int C
+) {
+    const int lane = int(threadIdx.x) & 31;
+    const int ng = C >> 8;
+    const int nb32 = C >> 5;
+    const int ab = tok >> 3;
+    const int g = tok & 7;
+    const int u_step = lane >> 2;
+    const int t = lane & 3;
+    const size_t b32 = size_t(grp) * 8u + size_t(u_step);
+
+    float fv[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        fv[j] = __bfloat162float(ob[j]);
+        amax = fmaxf(amax, fabsf(fv[j]));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float sx = fmaxf(amax * (1.0f / 127.0f), 5.96046448e-8f);
+    const float inv = 1.0f / sx;
+
+    uint32_t p_lo = 0u, p_hi = 0u;
+    int s_lane = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int q0 = __float2int_rn(fv[j] * inv);
+        q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+        s_lane += q0;
+        p_lo |= (uint32_t(uint8_t(int8_t(q0))) << (8 * j));
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int q1 = __float2int_rn(fv[4 + j] * inv);
+        q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+        s_lane += q1;
+        p_hi |= (uint32_t(uint8_t(int8_t(q1))) << (8 * j));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        s_lane += __shfl_xor_sync(0xffffffffu, s_lane, off);
+    }
+    if (lane == 0) {
+        meta[size_t(tok) * size_t(ng) + size_t(grp)] = DflFq4ActGrp{sx, s_lane};
+    }
+    reinterpret_cast<uint2 *>(sm_w_warp)[lane] = make_uint2(p_lo, p_hi);
+    __syncwarp();
+    const uint32_t b0 = sm_w_warp[u_step * 8 + t];
+    const uint32_t b1 = sm_w_warp[u_step * 8 + 4 + t];
+    x_tiles[(size_t(ab) * size_t(nb32) + b32) * 32u + size_t(g * 4 + t)] = make_uint2(b0, b1);
+    __syncwarp();
+}
+
+__global__ void __launch_bounds__(128) dflash_conv_v8_fq4_k(
+    const __nv_bfloat16 * __restrict__ h,
+    const __nv_bfloat16 * __restrict__ dyn,
+    int ds,
+    const float * __restrict__ base,
+    int side,
+    __nv_bfloat16 * __restrict__ y,
+    uint2 * __restrict__ fq4_xt,
+    DflFq4ActGrp * __restrict__ fq4_meta,
+    int valid_n,
+    int C,
+    int group
+) {
+    __shared__ alignas(16) uint32_t sm_w[4][64];
+    const int t = int(blockIdx.y);
+    const int c0 = (int(blockIdx.x) * 128 + int(threadIdx.x)) * 8;
+    if (c0 >= C) return;
+    const int grp = c0 >> 8;
+    if (t >= valid_n) {
+        dfl_zero_fq4_pad_grp(fq4_xt, t, grp, C);
+        return;
+    }
+    const int G = C / group;
+    const int gi = c0 / group;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int tap = 0; tap < 2; ++tap) {
+        if (t - tap < 0) continue;
+        const int ci = tap + 2 * side;
+        const float dyn_w = __bfloat162float(__ldg(dyn + int64_t(t) * ds + gi + G * ci));
+        const float4 b0 = __ldg(reinterpret_cast<const float4 *>(base + int64_t(C) * ci + c0));
+        const float4 b1 = __ldg(reinterpret_cast<const float4 *>(base + int64_t(C) * ci + c0 + 4));
+        const uint4 hv = __ldg(reinterpret_cast<const uint4 *>(h + int64_t(t - tap) * C + c0));
+        const __nv_bfloat16 * hb = reinterpret_cast<const __nv_bfloat16 *>(&hv);
+        const float bw[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc[j] += (dyn_w + bw[j]) * __bfloat162float(hb[j]);
+        }
+    }
+    uint4 out_u{};
+    __nv_bfloat16 * ob = reinterpret_cast<__nv_bfloat16 *>(&out_u);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        ob[j] = __float2bfloat16_rn(acc[j]);
+    }
+    if (y) {
+        *reinterpret_cast<uint4 *>(y + int64_t(t) * C + c0) = out_u;
+    }
+    dfl_warp_quant_fq4_grp256(ob, sm_w[threadIdx.x >> 5], fq4_xt, fq4_meta, t, grp, C);
+}
+
+__global__ void __launch_bounds__(128) dflash_conv_v8_k(
+    const __nv_bfloat16 * __restrict__ h,
+    const __nv_bfloat16 * __restrict__ dyn,
+    int ds,
+    const float * __restrict__ base,
+    int side,
+    __nv_bfloat16 * __restrict__ y,
+    const __nv_bfloat16 * __restrict__ residual,
+    int C,
+    int group,
+    int block
+) {
+    const int t = int(blockIdx.y);
+    const int tb = block > 0 ? (t % block) : t;
+    const int c0 = (int(blockIdx.x) * 128 + int(threadIdx.x)) * 8;
+    if (c0 >= C) return;
+    const int G = C / group;
+    const int gi = c0 / group;
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int tap = 0; tap < 2; ++tap) {
+        if (tb - tap < 0) continue;
+        const int ci = tap + 2 * side;
+        const float dyn_w = __bfloat162float(__ldg(dyn + int64_t(t) * ds + gi + G * ci));
+        const float4 b0 = __ldg(reinterpret_cast<const float4 *>(base + int64_t(C) * ci + c0));
+        const float4 b1 = __ldg(reinterpret_cast<const float4 *>(base + int64_t(C) * ci + c0 + 4));
+        const uint4 hv = __ldg(reinterpret_cast<const uint4 *>(h + int64_t(t - tap) * C + c0));
+        const __nv_bfloat16 * hb = reinterpret_cast<const __nv_bfloat16 *>(&hv);
+        const float bw[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc[j] += (dyn_w + bw[j]) * __bfloat162float(hb[j]);
+        }
+    }
+    uint4 out_u{};
+    __nv_bfloat16 * ob = reinterpret_cast<__nv_bfloat16 *>(&out_u);
+    if (residual) {
+        const uint4 rv = __ldg(reinterpret_cast<const uint4 *>(residual + int64_t(t) * C + c0));
+        const __nv_bfloat16 * rb = reinterpret_cast<const __nv_bfloat16 *>(&rv);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const __nv_bfloat16 cv = __float2bfloat16_rn(acc[j]);
+            ob[j] = __float2bfloat16_rn(__bfloat162float(cv) + __bfloat162float(rb[j]));
+        }
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            ob[j] = __float2bfloat16_rn(acc[j]);
+        }
+    }
+    *reinterpret_cast<uint4 *>(y + int64_t(t) * C + c0) = out_u;
 }
 
 // One block per row; 16 selection rounds, each an argmax over values strictly below the previous pick.
@@ -224,8 +413,34 @@ void tq3_quantize(const float * x, void * out, int64_t nblocks, cudaStream_t s) 
 }
 
 void dflash_conv(const __nv_bfloat16 * h, const __nv_bfloat16 * dyn, int dyn_stride, const float * base, int side,
-                 __nv_bfloat16 * y, int n, int channels, int group, cudaStream_t s, int block) {
-    dflash_conv_k<<<dim3((channels + 255) / 256, n), 256, 0, s>>>(h, dyn, dyn_stride, base, side, y, channels, group, block);
+                 __nv_bfloat16 * y, int n, int channels, int group, cudaStream_t s, int block,
+                 const __nv_bfloat16 * residual, void * fq4_xt, void * fq4_meta) {
+    if (n <= 0 || channels <= 0) return;
+    if (fq4_xt && fq4_meta && block == 0 && !residual && n <= 16 &&
+        (channels & 255) == 0 && (group & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(h) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(base) & 15) == 0 &&
+        (!y || (reinterpret_cast<uintptr_t>(y) & 15) == 0)) {
+        const int c8 = channels >> 3;
+        const unsigned pad_b = (n <= 8) ? 8u : 16u;
+        dflash_conv_v8_fq4_k<<<dim3(unsigned((c8 + 127) / 128), pad_b), 128, 0, s>>>(
+            h, dyn, dyn_stride, base, side, y,
+            static_cast<uint2 *>(fq4_xt), static_cast<DflFq4ActGrp *>(fq4_meta),
+            n, channels, group);
+        return;
+    }
+    if ((channels & 7) == 0 && (group & 7) == 0 &&
+        (reinterpret_cast<uintptr_t>(h) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(base) & 15) == 0 &&
+        y && (reinterpret_cast<uintptr_t>(y) & 15) == 0 &&
+        (!residual || (reinterpret_cast<uintptr_t>(residual) & 15) == 0)) {
+        const int c8 = channels >> 3;
+        dflash_conv_v8_k<<<dim3(unsigned((c8 + 127) / 128), unsigned(n)), 128, 0, s>>>(
+            h, dyn, dyn_stride, base, side, y, residual, channels, group, block);
+        return;
+    }
+    dflash_conv_k<<<dim3((channels + 255) / 256, n), 256, 0, s>>>(
+        h, dyn, dyn_stride, base, side, y, residual, channels, group, block);
 }
 
 void topk16(const float * x, int len, int rows, float * vals, uint32_t * idx, cudaStream_t s) {
@@ -380,6 +595,50 @@ void dflash_chain_multi(const uint32_t * idx, const float * score, int idx_strid
     if (want > 0 && S > 0) dflash_chain_k<<<unsigned(S), 32, 0, s>>>(idx, score, want, tok, idx_stride, score_stride);
 }
 
+namespace {
+__global__ void dflash_set_int_k(int * dst, int v) {
+    *dst = v;
+}
+
+__global__ void dflash_set_anchor_pos_k(uint32_t * dst_anchor, uint32_t anchor, int * dst_pos, int pos) {
+    *dst_anchor = anchor;
+    *dst_pos = pos;
+}
+
+__global__ void dflash_pack_drafts_k(uint32_t anchor, const uint32_t * __restrict__ tok, int want,
+                                     uint32_t * __restrict__ dst_block_dev0,
+                                     uint32_t * __restrict__ dst_drafts_map,
+                                     uint32_t * __restrict__ dst_block_sysmem_map) {
+    const int lane = int(threadIdx.x);
+    if (lane <= want) {
+        const uint32_t v = (lane == 0) ? anchor : tok[lane - 1];
+        dst_block_dev0[lane] = v;
+        if (dst_block_sysmem_map) {
+            __stwt(dst_block_sysmem_map + lane, v);
+        }
+        if (lane > 0 && dst_drafts_map) {
+            __stwt(dst_drafts_map + (lane - 1), v);
+        }
+    }
+}
+}  // namespace
+
+void dflash_set_int(int * dst, int v, cudaStream_t s) {
+    dflash_set_int_k<<<1, 1, 0, s>>>(dst, v);
+}
+
+void dflash_set_anchor_pos(uint32_t * dst_anchor, uint32_t anchor, int * dst_pos, int pos, cudaStream_t s) {
+    dflash_set_anchor_pos_k<<<1, 1, 0, s>>>(dst_anchor, anchor, dst_pos, pos);
+}
+
+void dflash_pack_drafts(uint32_t anchor, const uint32_t * tok, int want,
+                        uint32_t * dst_block_dev0, uint32_t * dst_drafts_map,
+                        uint32_t * dst_block_sysmem_map, cudaStream_t s) {
+    if (want > 0) {
+        dflash_pack_drafts_k<<<1, 32, 0, s>>>(anchor, tok, want, dst_block_dev0, dst_drafts_map, dst_block_sysmem_map);
+    }
+}
+
 void dflash_tree(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget, uint32_t * tok,
                  int * par, int * dep, cudaStream_t s, float inv_temp, float min_prob) {
     dflash_tree_k<<<1, 32, 0, s>>>(idx, score, anchor, B, budget, tok, par, dep, inv_temp, min_prob);
@@ -413,6 +672,125 @@ __device__ float dfl_block_sum(float v, float * sh) {
     float t = 0.f;
     for (int i = 0; i < nw; ++i) t += sh[i];
     return t;
+}
+__global__ void __launch_bounds__(32) dfl_rms_128_v8_k(const __nv_bfloat16 * __restrict__ x, int xts, int xrs,
+                                                       const float * __restrict__ w, __nv_bfloat16 * __restrict__ y,
+                                                       int yts, int yrs, int rows, float eps) {
+    const int i = int(blockIdx.x) / rows, r = int(blockIdx.x) % rows, lane = int(threadIdx.x);
+    const __nv_bfloat16 * xr = x + int64_t(i) * xts + int64_t(r) * xrs;
+    __nv_bfloat16 * yr = y + int64_t(i) * yts + int64_t(r) * yrs;
+    float v[4];
+    float ss = 0.f;
+    if (lane < 16) {
+        const uint4 ux = __ldg(reinterpret_cast<const uint4 *>(xr) + lane);
+        const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
+        const float4 w0 = __ldg(reinterpret_cast<const float4 *>(w) + lane * 2);
+        const float4 w1 = __ldg(reinterpret_cast<const float4 *>(w) + lane * 2 + 1);
+        const float wf[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        float xf[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            xf[j] = __bfloat162float(bx[j]);
+            ss += xf[j] * xf[j];
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) ss += __shfl_xor_sync(0x0000ffffu, ss, o);
+        const float inv = rsqrtf(ss * (1.f / 128.f) + eps);
+        uint4 uo{};
+        __nv_bfloat16 * bo = reinterpret_cast<__nv_bfloat16 *>(&uo);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) bo[j] = __float2bfloat16_rn(xf[j] * inv * wf[j]);
+        reinterpret_cast<uint4 *>(yr)[lane] = uo;
+    }
+    (void)v;
+}
+__global__ void __launch_bounds__(256) dfl_rms_v8_fq4_k(
+    const __nv_bfloat16 * __restrict__ x,
+    int xts,
+    const float * __restrict__ w,
+    __nv_bfloat16 * __restrict__ y,
+    int yts,
+    uint2 * __restrict__ fq4_xt,
+    DflFq4ActGrp * __restrict__ fq4_meta,
+    int valid_n,
+    int len,
+    float eps
+) {
+    __shared__ float sh[8];
+    __shared__ alignas(16) uint32_t sm_w[8][64];
+    const int i = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    if (i >= valid_n) {
+        const int ng = len >> 8;
+        for (int grp = warp; grp < ng; grp += 8) {
+            dfl_zero_fq4_pad_grp(fq4_xt, i, grp, len);
+        }
+        return;
+    }
+    const auto * xv = reinterpret_cast<const uint4 *>(x + int64_t(i) * xts);
+    auto * yv = y ? reinterpret_cast<uint4 *>(y + int64_t(i) * yts) : nullptr;
+    const auto * wv = reinterpret_cast<const float4 *>(w);
+    const int n8 = len >> 3;
+    float ss = 0.f;
+    for (int j = tid; j < n8; j += 256) {
+        const uint4 ux = __ldg(xv + j);
+        const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float v = __bfloat162float(bx[k]);
+            ss += v * v;
+        }
+    }
+    const float inv = rsqrtf(dfl_block_sum(ss, sh) / float(len) + eps);
+    for (int j = tid; j < n8; j += 256) {
+        const uint4 ux = __ldg(xv + j);
+        const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
+        const float4 w0 = __ldg(wv + j * 2);
+        const float4 w1 = __ldg(wv + j * 2 + 1);
+        const float wf[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        uint4 uo{};
+        __nv_bfloat16 * bo = reinterpret_cast<__nv_bfloat16 *>(&uo);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            bo[k] = __float2bfloat16_rn(__bfloat162float(bx[k]) * inv * wf[k]);
+        }
+        if (yv) {
+            yv[j] = uo;
+        }
+        dfl_warp_quant_fq4_grp256(bo, sm_w[warp], fq4_xt, fq4_meta, i, j >> 5, len);
+    }
+}
+
+__global__ void __launch_bounds__(256) dfl_rms_v8_k(const __nv_bfloat16 * __restrict__ x, int xts, int xrs,
+                                                    const float * __restrict__ w, __nv_bfloat16 * __restrict__ y,
+                                                    int yts, int yrs, int len, int rows, float eps) {
+    __shared__ float sh[8];
+    const int i = int(blockIdx.x) / rows, r = int(blockIdx.x) % rows, tid = int(threadIdx.x);
+    const auto * xv = reinterpret_cast<const uint4 *>(x + int64_t(i) * xts + int64_t(r) * xrs);
+    auto * yv = reinterpret_cast<uint4 *>(y + int64_t(i) * yts + int64_t(r) * yrs);
+    const auto * wv = reinterpret_cast<const float4 *>(w);
+    const int n8 = len >> 3;
+    float ss = 0.f;
+    for (int j = tid; j < n8; j += 256) {
+        const uint4 ux = __ldg(xv + j);
+        const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { const float v = __bfloat162float(bx[k]); ss += v * v; }
+    }
+    const float inv = rsqrtf(dfl_block_sum(ss, sh) / float(len) + eps);
+    for (int j = tid; j < n8; j += 256) {
+        const uint4 ux = __ldg(xv + j);
+        const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
+        const float4 w0 = __ldg(wv + j * 2);
+        const float4 w1 = __ldg(wv + j * 2 + 1);
+        const float wf[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        uint4 uo{};
+        __nv_bfloat16 * bo = reinterpret_cast<__nv_bfloat16 *>(&uo);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) bo[k] = __float2bfloat16_rn(__bfloat162float(bx[k]) * inv * wf[k]);
+        yv[j] = uo;
+    }
 }
 __global__ void dfl_rms_k(const __nv_bfloat16 * x, int xts, int xrs, const float * w, __nv_bfloat16 * y, int yts, int yrs,
                           int len, int rows, float eps) {
@@ -455,6 +833,16 @@ __global__ void dfl_rope_multi_k(__nv_bfloat16 * x, int seq_stride, int ts, int 
     xh[d] = __float2bfloat16_rn(u * c - b * s);
     xh[d + half] = __float2bfloat16_rn(b * c + u * s);
 }
+__global__ void dfl_cache_write_v8_k(const __nv_bfloat16 * __restrict__ k0, const __nv_bfloat16 * __restrict__ v0,
+                                     int ts, __nv_bfloat16 * __restrict__ kc, __nv_bfloat16 * __restrict__ vc,
+                                     const int * __restrict__ dpos0, int width8, int ring) {
+    const int pos0 = *dpos0, tkn = int(blockIdx.y), i8 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (i8 >= width8) return;
+    const int64_t dst8 = int64_t(ring ? (pos0 + tkn) % ring : pos0 + tkn) * width8 + i8;
+    const int64_t src = int64_t(tkn) * ts + i8 * 8;
+    reinterpret_cast<uint4 *>(kc)[dst8] = __ldg(reinterpret_cast<const uint4 *>(k0 + src));
+    reinterpret_cast<uint4 *>(vc)[dst8] = __ldg(reinterpret_cast<const uint4 *>(v0 + src));
+}
 __global__ void dfl_cache_write_k(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, __nv_bfloat16 * kc,
                                   __nv_bfloat16 * vc, const int * dpos0, int width, int ring) {
     const int pos0 = *dpos0, tkn = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -476,11 +864,78 @@ __global__ void dfl_cache_write_multi_k(const __nv_bfloat16 * k0, const __nv_bfl
     kc_ptrs[a][dst] = k0[src];
     vc_ptrs[a][dst] = v0[src];
 }
+__global__ void __launch_bounds__(256) dfl_swiglu_v8_fq4_k(
+    const __nv_bfloat16 * __restrict__ gu,
+    int F8,
+    __nv_bfloat16 * __restrict__ act,
+    uint2 * __restrict__ fq4_xt,
+    DflFq4ActGrp * __restrict__ fq4_meta,
+    int valid_n
+) {
+    __shared__ alignas(16) uint32_t sm_w[8][64];
+    const int tkn = int(blockIdx.y);
+    const int f8 = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (f8 >= F8) return;
+    const int C = F8 * 8;
+    const int grp = f8 >> 5;
+    if (tkn >= valid_n) {
+        dfl_zero_fq4_pad_grp(fq4_xt, tkn, grp, C);
+        return;
+    }
+    const auto * gv_p = reinterpret_cast<const uint4 *>(gu + int64_t(tkn) * 2 * C);
+    const uint4 gv = __ldg(gv_p + f8);
+    const uint4 uv = __ldg(gv_p + F8 + f8);
+    const __nv_bfloat16 * gb = reinterpret_cast<const __nv_bfloat16 *>(&gv);
+    const __nv_bfloat16 * ub = reinterpret_cast<const __nv_bfloat16 *>(&uv);
+    uint4 ov{};
+    __nv_bfloat16 * ob = reinterpret_cast<__nv_bfloat16 *>(&ov);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float a = __bfloat162float(gb[j]), u = __bfloat162float(ub[j]);
+        ob[j] = __float2bfloat16_rn((a / (1.f + expf(-a))) * u);
+    }
+    if (act) {
+        reinterpret_cast<uint4 *>(act + int64_t(tkn) * C)[f8] = ov;
+    }
+    dfl_warp_quant_fq4_grp256(ob, sm_w[threadIdx.x >> 5], fq4_xt, fq4_meta, tkn, grp, C);
+}
+
+__global__ void dfl_swiglu_v8_k(const __nv_bfloat16 * __restrict__ gu, int F8, __nv_bfloat16 * __restrict__ act) {
+    const int tkn = int(blockIdx.y), f8 = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (f8 >= F8) return;
+    const auto * gv_p = reinterpret_cast<const uint4 *>(gu + int64_t(tkn) * 2 * (F8 * 8));
+    const uint4 gv = __ldg(gv_p + f8);
+    const uint4 uv = __ldg(gv_p + F8 + f8);
+    const __nv_bfloat16 * gb = reinterpret_cast<const __nv_bfloat16 *>(&gv);
+    const __nv_bfloat16 * ub = reinterpret_cast<const __nv_bfloat16 *>(&uv);
+    uint4 ov{};
+    __nv_bfloat16 * ob = reinterpret_cast<__nv_bfloat16 *>(&ov);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float a = __bfloat162float(gb[j]), u = __bfloat162float(ub[j]);
+        ob[j] = __float2bfloat16_rn((a / (1.f + expf(-a))) * u);
+    }
+    reinterpret_cast<uint4 *>(act + int64_t(tkn) * (F8 * 8))[f8] = ov;
+}
 __global__ void dfl_swiglu_k(const __nv_bfloat16 * gu, int F, __nv_bfloat16 * act) {
     const int tkn = blockIdx.y, f = blockIdx.x * blockDim.x + threadIdx.x;
     if (f >= F) return;
     const float a = __bfloat162float(gu[int64_t(tkn) * 2 * F + f]), u = __bfloat162float(gu[int64_t(tkn) * 2 * F + F + f]);
     act[int64_t(tkn) * F + f] = __float2bfloat16_rn(a / (1.f + expf(-a)) * u);
+}
+__global__ void dfl_residual_v8_k(uint4 * __restrict__ x, const uint4 * __restrict__ y, int n8) {
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (i >= n8) return;
+    const uint4 ux = __ldg(x + i), uy = __ldg(y + i);
+    const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
+    const __nv_bfloat16 * by = reinterpret_cast<const __nv_bfloat16 *>(&uy);
+    uint4 uo{};
+    __nv_bfloat16 * bo = reinterpret_cast<__nv_bfloat16 *>(&uo);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        bo[j] = __float2bfloat16_rn(__bfloat162float(bx[j]) + __bfloat162float(by[j]));
+    }
+    x[i] = uo;
 }
 __global__ void dfl_residual_k(__nv_bfloat16 * x, const __nv_bfloat16 * y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -511,7 +966,25 @@ __global__ void dfl_gather_multi_k(const __nv_bfloat16 * const * src_ptrs, const
 
 namespace tqllm_cuda {
 void dflash_rms(const __nv_bfloat16 * x, int xts, int xrs, const float * w, __nv_bfloat16 * y, int yts, int yrs, int len,
-                int rows, int n, float eps, cudaStream_t s) {
+                int rows, int n, float eps, cudaStream_t s, void * fq4_xt, void * fq4_meta) {
+    if (rows <= 0 || n <= 0 || len <= 0) return;
+    const bool aligned = ((len & 7) == 0) && ((xts & 7) == 0) && ((xrs & 7) == 0) && ((yts & 7) == 0) && ((yrs & 7) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(x) & 15) == 0) && (!y || ((reinterpret_cast<uintptr_t>(y) & 15) == 0)) &&
+                         ((reinterpret_cast<uintptr_t>(w) & 15) == 0);
+    if (fq4_xt && fq4_meta && aligned && rows == 1 && n <= 16 && (len & 255) == 0) {
+        const unsigned pad_b = (n <= 8) ? 8u : 16u;
+        dfl_rms_v8_fq4_k<<<pad_b, 256, 0, s>>>(
+            x, xts, w, y, yts, static_cast<uint2 *>(fq4_xt), static_cast<DflFq4ActGrp *>(fq4_meta), n, len, eps);
+        return;
+    }
+    if (aligned && y && len == 128) {
+        dfl_rms_128_v8_k<<<unsigned(rows * n), 32, 0, s>>>(x, xts, xrs, w, y, yts, yrs, rows, eps);
+        return;
+    }
+    if (aligned && y) {
+        dfl_rms_v8_k<<<unsigned(rows * n), 256, 0, s>>>(x, xts, xrs, w, y, yts, yrs, len, rows, eps);
+        return;
+    }
     dfl_rms_k<<<rows * n, 256, 0, s>>>(x, xts, xrs, w, y, yts, yrs, len, rows, eps);
 }
 void dflash_rope(__nv_bfloat16 * x, int ts, int n, int heads, int dim, int rot, const int * dpos0, float theta, cudaStream_t s) {
@@ -526,6 +999,14 @@ void dflash_rope_multi(__nv_bfloat16 * x, int seq_stride, int ts, int max_n, int
 void dflash_cache_write(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, __nv_bfloat16 * kc,
                         __nv_bfloat16 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t s, int ring) {
     const int width = kvheads * dim;
+    if ((width & 7) == 0 && (ts & 7) == 0 && (reinterpret_cast<uintptr_t>(k0) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(v0) & 15) == 0 && (reinterpret_cast<uintptr_t>(kc) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(vc) & 15) == 0) {
+        const int width8 = width >> 3;
+        dfl_cache_write_v8_k<<<dim3(unsigned((width8 + 127) / 128), unsigned(n)), 128, 0, s>>>(
+            k0, v0, ts, kc, vc, dpos0, width8, ring);
+        return;
+    }
     dfl_cache_write_k<<<dim3((width + 255) / 256, n), 256, 0, s>>>(k0, v0, ts, kc, vc, dpos0, width, ring);
 }
 void dflash_cache_write_multi(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int seq_stride, int ts, int max_n,
@@ -537,10 +1018,32 @@ void dflash_cache_write_multi(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0
         dfl_cache_write_multi_k<<<dim3(unsigned((width + 255) / 256), unsigned(max_n), unsigned(S)), 256, 0, s>>>(
             k0, v0, seq_stride, ts, kc_ptrs, vc_ptrs, dpos0, doff, dn, width, ring);
 }
-void dflash_swiglu(const __nv_bfloat16 * gu, int n, int F, __nv_bfloat16 * act, cudaStream_t s) {
+void dflash_swiglu(const __nv_bfloat16 * gu, int n, int F, __nv_bfloat16 * act, cudaStream_t s,
+                   void * fq4_xt, void * fq4_meta) {
+    if (n <= 0 || F <= 0) return;
+    if (fq4_xt && fq4_meta && n <= 16 && (F & 255) == 0 &&
+        (reinterpret_cast<uintptr_t>(gu) & 15) == 0 &&
+        (!act || (reinterpret_cast<uintptr_t>(act) & 15) == 0)) {
+        const int F8 = F >> 3;
+        const unsigned pad_b = (n <= 8) ? 8u : 16u;
+        dfl_swiglu_v8_fq4_k<<<dim3(unsigned((F8 + 255) / 256), pad_b), 256, 0, s>>>(
+            gu, F8, act, static_cast<uint2 *>(fq4_xt), static_cast<DflFq4ActGrp *>(fq4_meta), n);
+        return;
+    }
+    if ((F & 7) == 0 && (reinterpret_cast<uintptr_t>(gu) & 15) == 0 && act && (reinterpret_cast<uintptr_t>(act) & 15) == 0) {
+        const int F8 = F >> 3;
+        dfl_swiglu_v8_k<<<dim3(unsigned((F8 + 255) / 256), unsigned(n)), 256, 0, s>>>(gu, F8, act);
+        return;
+    }
     dfl_swiglu_k<<<dim3((F + 255) / 256, n), 256, 0, s>>>(gu, F, act);
 }
 void dflash_residual(__nv_bfloat16 * x, const __nv_bfloat16 * y, int n, cudaStream_t s) {
+    if ((n & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(y) & 15) == 0) {
+        const int n8 = n >> 3;
+        dfl_residual_v8_k<<<unsigned((n8 + 255) / 256), 256, 0, s>>>(
+            reinterpret_cast<uint4 *>(x), reinterpret_cast<const uint4 *>(y), n8);
+        return;
+    }
     dfl_residual_k<<<(n + 255) / 256, 256, 0, s>>>(x, y, n);
 }
 void dflash_gather_multi(const __nv_bfloat16 * const * src_ptrs, const int * doff, const int * dn,
@@ -553,5 +1056,228 @@ void dflash_gather_multi(const __nv_bfloat16 * const * src_ptrs, const int * dof
     }
     dfl_gather_multi_k<<<dim3(unsigned((width + 255) / 256), unsigned(max_n), unsigned(S)), 256, 0, s>>>(
         src_ptrs, doff, dn, dst, width);
+}
+
+namespace {
+__global__ void __launch_bounds__(256) dfl_tp_stage_bf16_k(const uint4 * __restrict__ src_v, uint4 * __restrict__ dst_v, int n_vec, int n_u16) {
+    const int idx = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (idx < n_vec) __stwt(dst_v + idx, __ldg(src_v + idx));
+    const int rem = n_vec * 8 + idx;
+    if (rem < n_u16) __stwt(reinterpret_cast<uint16_t *>(dst_v) + rem, __ldg(reinterpret_cast<const uint16_t *>(src_v) + rem));
+}
+
+__global__ void __launch_bounds__(256) dfl_tp_load_bf16_k(const uint4 * __restrict__ src_v, uint4 * __restrict__ dst_v, int n_vec, int n_u16) {
+    const int idx = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (idx < n_vec) dst_v[idx] = __ldcv(src_v + idx);
+    const int rem = n_vec * 8 + idx;
+    if (rem < n_u16) reinterpret_cast<uint16_t *>(dst_v)[rem] = __ldcv(reinterpret_cast<const uint16_t *>(src_v) + rem);
+}
+
+__global__ void __launch_bounds__(256) dfl_tp_sum_bf16_k(const uint4 * __restrict__ a0_v, const uint4 * __restrict__ a1_v,
+                                                         uint4 * __restrict__ dst_v, int n_vec, int n_u16, bool sys0, bool sys1) {
+    const int idx = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (idx < n_vec) {
+        const uint4 u0 = sys0 ? __ldcv(a0_v + idx) : __ldg(a0_v + idx);
+        const uint4 u1 = sys1 ? __ldcv(a1_v + idx) : __ldg(a1_v + idx);
+        const __nv_bfloat16 * b0 = reinterpret_cast<const __nv_bfloat16 *>(&u0);
+        const __nv_bfloat16 * b1 = reinterpret_cast<const __nv_bfloat16 *>(&u1);
+        uint4 out{};
+        __nv_bfloat16 * bo = reinterpret_cast<__nv_bfloat16 *>(&out);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            bo[j] = __float2bfloat16_rn(__bfloat162float(b0[j]) + __bfloat162float(b1[j]));
+        }
+        dst_v[idx] = out;
+    }
+    const int rem = n_vec * 8 + idx;
+    if (rem < n_u16) {
+        const uint16_t x0 = sys0 ? __ldcv(reinterpret_cast<const uint16_t *>(a0_v) + rem) : __ldg(reinterpret_cast<const uint16_t *>(a0_v) + rem);
+        const uint16_t x1 = sys1 ? __ldcv(reinterpret_cast<const uint16_t *>(a1_v) + rem) : __ldg(reinterpret_cast<const uint16_t *>(a1_v) + rem);
+        const float f0 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16 *>(&x0));
+        const float f1 = __bfloat162float(*reinterpret_cast<const __nv_bfloat16 *>(&x1));
+        reinterpret_cast<__nv_bfloat16 *>(dst_v)[rem] = __float2bfloat16_rn(f0 + f1);
+    }
+}
+}  // namespace
+
+void dflash_tp_stage_bf16(const __nv_bfloat16 * src, __nv_bfloat16 * dst_sysmem, int n_bf16, cudaStream_t s) {
+    if (n_bf16 <= 0) return;
+    const int n_vec = n_bf16 >> 3;
+    const int blocks = (std::max(n_vec, n_bf16 - n_vec * 8) + 255) / 256;
+    dfl_tp_stage_bf16_k<<<unsigned(std::max(1, blocks)), 256, 0, s>>>(
+        reinterpret_cast<const uint4 *>(src), reinterpret_cast<uint4 *>(dst_sysmem), n_vec, n_bf16);
+}
+
+void dflash_tp_load_bf16(const __nv_bfloat16 * src_sysmem, __nv_bfloat16 * dst_local, int n_bf16, cudaStream_t s) {
+    if (n_bf16 <= 0) return;
+    const int n_vec = n_bf16 >> 3;
+    const int blocks = (std::max(n_vec, n_bf16 - n_vec * 8) + 255) / 256;
+    dfl_tp_load_bf16_k<<<unsigned(std::max(1, blocks)), 256, 0, s>>>(
+        reinterpret_cast<const uint4 *>(src_sysmem), reinterpret_cast<uint4 *>(dst_local), n_vec, n_bf16);
+}
+
+void dflash_tp_sum_bf16(const __nv_bfloat16 * a0, const __nv_bfloat16 * a1, __nv_bfloat16 * dst,
+                        int n_bf16, bool sys0, bool sys1, cudaStream_t s) {
+    if (n_bf16 <= 0) return;
+    const int n_vec = n_bf16 >> 3;
+    const int blocks = (std::max(n_vec, n_bf16 - n_vec * 8) + 255) / 256;
+    dfl_tp_sum_bf16_k<<<unsigned(std::max(1, blocks)), 256, 0, s>>>(
+        reinterpret_cast<const uint4 *>(a0), reinterpret_cast<const uint4 *>(a1),
+        reinterpret_cast<uint4 *>(dst), n_vec, n_bf16, sys0, sys1);
+}
+
+namespace {
+__device__ __forceinline__ void dfl_pack_bfp10_8(const __nv_bfloat16 * b, uint2 & lo8, uint32_t & hi16, uint32_t & code8) {
+    float f[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        f[j] = __bfloat162float(b[j]);
+        amax = fmaxf(amax, fabsf(f[j]));
+    }
+    if (!(amax > 0.0f)) {
+        lo8 = make_uint2(0u, 0u);
+        hi16 = 0u;
+        code8 = 0u;
+        return;
+    }
+    const uint32_t u_raw = __float_as_uint(amax * (1.0f / 511.0f));
+    if (u_raw >= 0x7F800000u) {
+        lo8 = make_uint2(0u, 0u);
+        hi16 = 0u;
+        code8 = 0u;
+        return;
+    }
+    const uint32_t u_ceil = (u_raw + 0x001FFFFFu) & 0xFFE00000u;
+    const int exp_sc = int((u_ceil >> 23) & 0xFFu);
+    if (exp_sc < 85) {
+        lo8 = make_uint2(0u, 0u);
+        hi16 = 0u;
+        code8 = 0u;
+        return;
+    }
+    const uint32_t e6 = (exp_sc > 147) ? 63u : uint32_t(exp_sc - 84);
+    const uint32_t m2 = (exp_sc > 147) ? 3u : ((u_ceil >> 21) & 3u);
+    code8 = (e6 << 2) | m2;
+    const float sc = __uint_as_float(((e6 + 84u) << 23) | (m2 << 21));
+    const float inv = 1.0f / sc;
+    uint32_t w0 = 0u, w1 = 0u, h16 = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int qi = __float2int_rn(f[j] * inv);
+        qi = qi < -511 ? -511 : (qi > 511 ? 511 : qi);
+        const uint32_t u = uint32_t(qi + 512) & 0x3FFu;
+        w0 |= (u & 0xFFu) << (8 * j);
+        h16 |= (u >> 8) << (2 * j);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        int qi = __float2int_rn(f[4 + j] * inv);
+        qi = qi < -511 ? -511 : (qi > 511 ? 511 : qi);
+        const uint32_t u = uint32_t(qi + 512) & 0x3FFu;
+        w1 |= (u & 0xFFu) << (8 * j);
+        h16 |= (u >> 8) << (8 + 2 * j);
+    }
+    lo8 = make_uint2(w0, w1);
+    hi16 = h16;
+}
+
+__device__ __forceinline__ void dfl_unpack_bfp10_v8(const uint8_t * peer_bytes, size_t g_tot, int v, float out[8]) {
+    const auto * lo_u2 = reinterpret_cast<const uint2 *>(peer_bytes);
+    const auto * hi_u32 = reinterpret_cast<const uint32_t *>(peer_bytes + g_tot * 16u);
+    const auto * exp_u32 = reinterpret_cast<const uint32_t *>(peer_bytes + g_tot * 20u);
+    const uint32_t code8 = (__ldcv(exp_u32 + (v >> 2)) >> ((v & 3) * 8)) & 0xFFu;
+    if (code8 == 0u) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            out[j] = 0.0f;
+        }
+        return;
+    }
+    const uint2 lo8 = __ldcv(lo_u2 + v);
+    const uint32_t hi16 = (__ldcv(hi_u32 + (v >> 1)) >> ((v & 1) * 16)) & 0xFFFFu;
+    const float sc = __uint_as_float((((code8 >> 2) + 84u) << 23) | ((code8 & 3u) << 21));
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t u0 = ((lo8.x >> (8 * j)) & 0xFFu) | (((hi16 >> (2 * j)) & 3u) << 8);
+        out[j] = float(int(u0) - 512) * sc;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t u1 = ((lo8.y >> (8 * j)) & 0xFFu) | (((hi16 >> (8 + 2 * j)) & 3u) << 8);
+        out[4 + j] = float(int(u1) - 512) * sc;
+    }
+}
+
+__global__ void __launch_bounds__(128) dfl_tp_stage_bfp10_k(const uint4 * __restrict__ src_v, uint8_t * __restrict__ dst_bytes, size_t g_tot) {
+    const size_t g = size_t(blockIdx.x) * 128u + size_t(threadIdx.x);
+    const int lane = int(threadIdx.x) & 31;
+    const size_t warp_g0 = size_t(blockIdx.x) * 128u + (size_t(threadIdx.x) & ~size_t(31u));
+    auto * lo_u4 = reinterpret_cast<uint4 *>(dst_bytes);
+    auto * hi_u32 = reinterpret_cast<uint32_t *>(dst_bytes + g_tot * 16u);
+    auto * exp_u32 = reinterpret_cast<uint32_t *>(dst_bytes + g_tot * 20u);
+    uint32_t e16 = 0u;
+    if (g < g_tot) {
+        const uint4 u0 = __ldg(src_v + 2u * g);
+        const uint4 u1 = __ldg(src_v + 2u * g + 1u);
+        uint2 lo0, lo1;
+        uint32_t hi0, hi1, c0, c1;
+        dfl_pack_bfp10_8(reinterpret_cast<const __nv_bfloat16 *>(&u0), lo0, hi0, c0);
+        dfl_pack_bfp10_8(reinterpret_cast<const __nv_bfloat16 *>(&u1), lo1, hi1, c1);
+        __stwt(lo_u4 + g, make_uint4(lo0.x, lo0.y, lo1.x, lo1.y));
+        __stwt(hi_u32 + g, hi0 | (hi1 << 16));
+        e16 = c0 | (c1 << 8);
+    }
+    const uint32_t e_lo = __shfl_sync(0xffffffffu, e16, (lane << 1) & 31);
+    const uint32_t e_hi = __shfl_sync(0xffffffffu, e16, ((lane << 1) + 1) & 31);
+    const size_t pair_g = warp_g0 + size_t(lane << 1);
+    if (lane < 16 && pair_g < g_tot) {
+        __stwt(exp_u32 + (pair_g >> 1), e_lo | (e_hi << 16));
+    }
+}
+
+__global__ void __launch_bounds__(256) dfl_tp_sum_bfp10_k(const uint4 * __restrict__ local_v, const uint8_t * __restrict__ peer_bytes,
+                                                          uint4 * __restrict__ dst_v, size_t g_tot, int n_vec) {
+    const int v = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (v < n_vec) {
+        const uint4 ul = __ldg(local_v + v);
+        const __nv_bfloat16 * bl = reinterpret_cast<const __nv_bfloat16 *>(&ul);
+        float pf8[8];
+        dfl_unpack_bfp10_v8(peer_bytes, g_tot, v, pf8);
+        uint4 out{};
+        __nv_bfloat16 * bo = reinterpret_cast<__nv_bfloat16 *>(&out);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            bo[j] = __float2bfloat16_rn(__bfloat162float(bl[j]) + pf8[j]);
+        }
+        dst_v[v] = out;
+    }
+}
+}  // namespace
+
+void dflash_tp_stage_bfp10(const __nv_bfloat16 * src, __nv_bfloat16 * dst_sysmem, int n_bf16, cudaStream_t s) {
+    if (n_bf16 <= 0) return;
+    if ((n_bf16 & 31) != 0) {
+        dflash_tp_stage_bf16(src, dst_sysmem, n_bf16, s);
+        return;
+    }
+    const size_t g_tot = size_t(n_bf16) >> 4;
+    dfl_tp_stage_bfp10_k<<<unsigned((g_tot + 127u) / 128u), 128, 0, s>>>(
+        reinterpret_cast<const uint4 *>(src), reinterpret_cast<uint8_t *>(dst_sysmem), g_tot);
+}
+
+void dflash_tp_sum_bfp10(const __nv_bfloat16 * a0, const __nv_bfloat16 * a1, __nv_bfloat16 * dst,
+                         int n_bf16, bool sys0, bool sys1, cudaStream_t s) {
+    if (n_bf16 <= 0) return;
+    if ((n_bf16 & 31) != 0 || (sys0 == sys1)) {
+        dflash_tp_sum_bf16(a0, a1, dst, n_bf16, sys0, sys1, s);
+        return;
+    }
+    const uint4 * local_v = reinterpret_cast<const uint4 *>(sys0 ? a1 : a0);
+    const uint8_t * peer_bytes = reinterpret_cast<const uint8_t *>(sys0 ? a0 : a1);
+    const size_t g_tot = size_t(n_bf16) >> 4;
+    const int n_vec = n_bf16 >> 3;
+    dfl_tp_sum_bfp10_k<<<unsigned((n_vec + 255) / 256), 256, 0, s>>>(
+        local_v, peer_bytes, reinterpret_cast<uint4 *>(dst), g_tot, n_vec);
 }
 }  // namespace tqllm_cuda

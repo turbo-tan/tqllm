@@ -344,6 +344,86 @@ __global__ void route_sigmoid_topk_k(const float * __restrict__ logits, const fl
         }
     }
 }
+
+// Fast zero-SMEM, zero-barrier warp-per-token exact top-K sigmoid router for n_expert <= 1024, top_k <= 32.
+// Each warp (32 lanes) keeps SLOTS = ceil(n_expert / 32) experts in registers across all top_k selections.
+template <int SLOTS>
+__global__ void __launch_bounds__(256)
+route_sigmoid_topk_warp_k(const float * __restrict__ logits, const float * __restrict__ bias,
+                            int * __restrict__ top_ids, float * __restrict__ top_weights,
+                            int n_expert, int top_k, bool norm_weights, float routed_scale,
+                            bool bias_on_logits, int n_tokens) {
+    const int warp_global = int(blockIdx.x) * 8 + (int(threadIdx.x) >> 5);
+    if (warp_global >= n_tokens) return;
+    const int lane = int(threadIdx.x) & 31;
+    const float * lt = logits + size_t(warp_global) * size_t(n_expert);
+
+    float my_probs[SLOTS];
+    float my_sel[SLOTS];
+    uint32_t picked_mask = 0u;
+#pragma unroll
+    for (int s = 0; s < SLOTS; ++s) {
+        const int e = s * 32 + lane;
+        if (e < n_expert) {
+            const float l = lt[e];
+            const float p = sigm(l);
+            const float b = bias ? bias[e] : 0.0f;
+            const float sv = (bias_on_logits ? l : p) + b;
+            my_probs[s] = isnan(p) ? 0.0f : p;
+            my_sel[s] = isnan(sv) ? -INFINITY : sv;
+        } else {
+            my_probs[s] = 0.0f;
+            my_sel[s] = -INFINITY;
+            picked_mask |= (1u << s);
+        }
+    }
+
+    int out_id = -1;
+    float out_prob = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -INFINITY;
+        int best_i = -1;
+        int best_s = -1;
+        float best_p = 0.0f;
+#pragma unroll
+        for (int s = 0; s < SLOTS; ++s) {
+            if (picked_mask & (1u << s)) continue;
+            const int e = s * 32 + lane;
+            const float v = my_sel[s];
+            if (route_better_gen(v, e, best_v, best_i)) {
+                best_v = v;
+                best_i = e;
+                best_s = s;
+                best_p = my_probs[s];
+            }
+        }
+        float rv = best_v;
+        int ri = best_i;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, rv, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, ri, off);
+            if (route_better_gen(ov, oi, rv, ri)) { rv = ov; ri = oi; }
+        }
+        const float win_p = __shfl_sync(0xffffffffu, best_p, uint32_t(ri) & 31u);
+        if (best_i == ri && best_s >= 0) picked_mask |= (1u << best_s);
+        if (lane == k) {
+            out_id = ri;
+            out_prob = win_p;
+        }
+    }
+
+    float wsum = (lane < top_k) ? out_prob : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
+    }
+    if (lane < top_k) {
+        const float inv = (norm_weights && wsum > 1e-20f) ? (1.0f / wsum) : 1.0f;
+        top_ids[size_t(warp_global) * size_t(top_k) + size_t(lane)] = out_id;
+        top_weights[size_t(warp_global) * size_t(top_k) + size_t(lane)] = out_prob * inv * routed_scale;
+    }
+}
 }  // namespace
 
 void route(const float * logits, const float * bias, int * ids, float * w, int experts, int k, bool norm, float scale,
@@ -410,6 +490,24 @@ void route_sigmoid_topk(const float * logits, const float * bias, int * ids, flo
     if (k > 64 || k > experts || experts > 2048)
         throw std::invalid_argument("moe_common::route_sigmoid_topk: unsupported experts=" + std::to_string(experts) +
                                     " k=" + std::to_string(k));
+    if (experts <= 1024 && k <= 32) {
+        const int warps_blocks = (n + 7) / 8;
+        if (experts <= 128) {
+            route_sigmoid_topk_warp_k<4><<<warps_blocks, 256, 0, s>>>(
+                logits, bias, ids, w, experts, k, norm, scale, bias_on_logits, n);
+        } else if (experts <= 256) {
+            route_sigmoid_topk_warp_k<8><<<warps_blocks, 256, 0, s>>>(
+                logits, bias, ids, w, experts, k, norm, scale, bias_on_logits, n);
+        } else if (experts <= 512) {
+            route_sigmoid_topk_warp_k<16><<<warps_blocks, 256, 0, s>>>(
+                logits, bias, ids, w, experts, k, norm, scale, bias_on_logits, n);
+        } else {
+            route_sigmoid_topk_warp_k<32><<<warps_blocks, 256, 0, s>>>(
+                logits, bias, ids, w, experts, k, norm, scale, bias_on_logits, n);
+        }
+        check_launch("moe_common route_sigmoid_topk_warp: ");
+        return;
+    }
     const int threads = (experts >= 256) ? 256 : 128;
     const size_t smem = size_t(2 * experts) * sizeof(float) + size_t(experts) * sizeof(uint8_t);
     route_sigmoid_topk_k<<<n, threads, smem, s>>>(logits, bias, ids, w, experts, k, norm, scale, bias_on_logits);

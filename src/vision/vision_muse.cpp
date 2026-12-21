@@ -1178,12 +1178,20 @@ bool has_muse_embedded_vision(const std::string & path) {
         }
         if (!is_muse) return false;
         const auto idx = safetensors_index(dir);
+        auto is_float_st = [&](const std::string & k) {
+            const auto it = idx.find(k);
+            if (it == idx.end()) return false;
+            const std::string & dt = it->second.dtype;
+            return dt == "BF16" || dt == "F16" || dt == "F32";
+        };
         const bool has_prefixed =
-            idx.count("model.vision_tower.patch_embedder.patch_embedding.weight") > 0 &&
-            idx.count("model.vision_projection.weight") > 0;
+            is_float_st("model.vision_tower.patch_embedder.patch_embedding.weight") &&
+            is_float_st("model.vision_tower.layers.0.attn.q_proj.weight") &&
+            is_float_st("model.vision_projection.weight");
         const bool has_unprefixed =
-            idx.count("vision_tower.patch_embedder.patch_embedding.weight") > 0 &&
-            idx.count("vision_projection.weight") > 0;
+            is_float_st("vision_tower.patch_embedder.patch_embedding.weight") &&
+            is_float_st("vision_tower.layers.0.attn.q_proj.weight") &&
+            is_float_st("vision_projection.weight");
         return has_prefixed || has_unprefixed;
     } catch (...) {
         return false;

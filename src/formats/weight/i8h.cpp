@@ -1,3 +1,4 @@
+#include "parallel_blocks.hpp"
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
 
@@ -112,11 +113,11 @@ struct Q8e final : I8Common {
         if (cols % 32 || raw.size() != size_t(nb) * 34) throw std::invalid_argument("Q8E: invalid matrix shape or byte count");
         std::vector<int8_t> q(size_t(nb) * 32);
         std::vector<__half> sc(static_cast<size_t>(nb));
-        for (int64_t b = 0; b < nb; ++b) {
+        tqllm::parallel_blocks(nb, [&](int64_t b) {
             const char * blk = raw.data() + b * 34;
             std::memcpy(&sc[size_t(b)], blk, 2);
             std::memcpy(q.data() + b * 32, blk + 2, 32);
-        }
+        });
         const void * p = up(q.data(), q.size());
         const void * a = up(sc.data(), sc.size() * sizeof(__half));
         if (cols % 64 == 0) tqllm_cuda::u4h_family_tune(18, static_cast<const uint8_t *>(p), a, rows, cols, s);
@@ -149,13 +150,13 @@ struct Q8_0 final : WeightFormat {
         const int64_t nb = int64_t(rows) * cols / 32;
         std::vector<int8_t> q(size_t(nb) * 32);
         std::vector<__half> sc(size_t(nb) * 2);
-        for (int64_t b = 0; b < nb; ++b) {
+        tqllm::parallel_blocks(nb, [&](int64_t b) {
             const char * blk = raw.data() + b * 34;
             __half d;
             std::memcpy(&d, blk, 2);
             sc[2 * b] = sc[2 * b + 1] = d;
             std::memcpy(q.data() + b * 32, blk + 2, 32);
-        }
+        });
         const void * p = up(q.data(), q.size());
         const void * a = up(sc.data(), sc.size() * sizeof(__half));
         if (cols % 64 == 0) tqllm_cuda::u4h_family_tune(15, static_cast<const uint8_t *>(p), a, rows, cols, s);

@@ -2,6 +2,7 @@
 
 #include "expert_route_history.hpp"
 #include "host_expert_tier.hpp"
+#include "os_file.hpp"
 #include "weight_format.hpp"
 #include "gguf_mapped.hpp"
 #include <algorithm>
@@ -70,6 +71,9 @@ struct ExpertPayload {
     // Optional lifetime token for a source with evictable host buffers. prepare() retains it through repacking.
     std::shared_ptr<const void> owner = {};
     bool row_layout = false;  // data already matches the bank, without an auxiliary plane
+    // Optional page-cache-bypassing file handle + byte offset (O_DIRECT / FADV_DONTNEED inside parallel worker threads).
+    const os::ReadFile * direct_file = nullptr;
+    uint64_t direct_offset = 0;
 };
 // Per-layer stacked banks retain their native quantized layout. The byte budget includes loader staging.
 // Prints every expert cache's last link entries (queued / started / done / demand / pickup, with addresses) to stderr,
@@ -140,6 +144,10 @@ public:
                                               std::vector<int> * async_promote = nullptr,
                                               float * async_promote_gain = nullptr);
     // True when `layer` can run non-blocking background VRAM promotions on the cache's low-priority drip stream.
+    // Deterministic placement (NemoChonk; the first call turns it on): async copies count as landed only after the epoch
+    // that issued them (one det_tick per routed-MoE call), then the host waits for them, so residency never depends on
+    // DMA timing.
+    void det_tick();
     bool can_promote_async(int layer) const;
     struct AsyncPromoteItem {
         int layer = -1;

@@ -46,6 +46,14 @@ void clamped_relu_sqr_f32(const float * in, float * out_f32, __half * out_h,
                           int count, float clamp_scale, cudaStream_t s);
 void clamped_relu_sqr_bf16_to_half(const __nv_bfloat16 * in, __half * out,
                                    int count, float clamp_scale, cudaStream_t s);
+void clamped_relu_sqr_bf16_to_half_grouped(const __nv_bfloat16 * in, __half * out,
+                                           const int * counts, const int * groups,
+                                           int n_slots, int group_cap, int width,
+                                           float clamp_scale, cudaStream_t s);
+
+// Gather [count, width] FP16 rows from src[src_idx[r], :] into dst[r, :].
+void gather_rows_half(const __half * src, const int * src_idx, __half * dst,
+                      int count, int width, cudaStream_t s);
 
 // Scatter [count, width] BF16 rows into dst[dst_idx[r], :].
 void scatter_rows_bf16(const __nv_bfloat16 * src, const int * dst_idx, __nv_bfloat16 * dst,
@@ -59,6 +67,11 @@ void gather_rows_h(const __half * src, const int * src_idx, __half * dst,
 //   a = asg_idx[r]; tok = a / top_k; dst[tok, d] += weights[a] * float(src[r, d]).
 void weighted_scatter_add_bf16_f32(const __nv_bfloat16 * src, const int * asg_idx, const float * weights,
                                    float * dst, int count, int width, int top_k, cudaStream_t s);
+
+// Deterministic form of the above: rows sorted by assignment id (sorted_asg[i], source row src_row[i]); each token's
+// rows are added in that order by one thread per column, so the sum is independent of scheduling.
+void weighted_sorted_add_bf16_f32(const __nv_bfloat16 * src, const int * sorted_asg, const int * src_row,
+                                  const float * weights, float * dst, int count, int width, int top_k, cudaStream_t s);
 
 // Unpack row-fused projection outputs [n, sum(w_i)] into separate contiguous buffers [n, w_i] (for n > 1).
 void split_2_f32(const float * src, float * d0, int w0, float * d1, int w1, int n, cudaStream_t s);
