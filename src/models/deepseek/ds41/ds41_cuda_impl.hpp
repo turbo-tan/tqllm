@@ -332,7 +332,7 @@ struct Ds41PendingImage {
     uint32_t at = 0;
     uint32_t count = 0;
     int nx = 0, ny = 0;
-    size_t row0 = 0;  // offset in device mm_img [rows][H] FP32 (rank 0 only)
+    size_t row0 = 0;  // offset in host mm_img_host [rows][H] FP32 (rank 0 only)
     uint64_t key = 0;
 };
 
@@ -481,8 +481,7 @@ struct Ds41Cuda final : Engine {
     std::vector<uint32_t> cached_tokens;
     std::vector<ImageSpanKey> cached_images;
     std::vector<Ds41PendingImage> pending_images;
-    Ds41Allocation mm_img;
-    size_t mm_img_rows = 0;
+    std::vector<float> mm_img_host;
     Ds41Allocation engram_skip;
     size_t engram_skip_cap = 0;
     std::map<int, std::vector<int>> vision_lent;
@@ -811,11 +810,16 @@ struct Ds41Cuda final : Engine {
         drip_refill_quietly(current_peer_drip_budget());
         flush_deferred_async_promotes();
     }
+    void release_mm_img_host() noexcept {
+        if (!pf_session.active && pending_images.empty() && mm_img_host.capacity() > 0)
+            std::vector<float>().swap(mm_img_host);
+    }
     void clear_session_state() noexcept {
         cached_tokens.clear();
         cached_images.clear();
         pending_images.clear();
         pending_async_promotes.clear();
+        release_mm_img_host();
     }
     bool prefill_step(bool defer_hook_error);  // spec_prefill_step; generate_spec defers a first-token hook error
     size_t engram_pin_toks() const noexcept { return size_t(std::max(chunk, kDs41VerifyMax)); }

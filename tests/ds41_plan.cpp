@@ -1775,6 +1775,32 @@ void test_gb10_unified_memory_and_prefix_rules() {
           !tqllm::ds41_super_prefill_eligible(270, 128, 128),
           "single-window prompts and small test pf_window (< 4096) stay on standard window path");
 }
+
+void test_lent_bank_refill_headroom() {
+    using tqllm::ds41_can_refill_lent_bank;
+    using tqllm::kDs41BorrowSpare;
+    using tqllm::kExpertBankMaxPadding;
+    constexpr size_t MiB = size_t(1) << 20;
+    const size_t slot_b = 13 * MiB;
+    const int slots = 66;  // ~858 MiB bank
+    const size_t bank_need = slot_b * size_t(slots) + kExpertBankMaxPadding;
+
+    // Defer refill when transient vision buffers leave less than bank_need + kDs41BorrowSpare free,
+    // and allow refill once freeing them restores headroom.
+    check(!ds41_can_refill_lent_bank(bank_need + kDs41BorrowSpare - 1, slot_b, slots),
+          "can_refill_lent_bank defers when free VRAM is 1 byte short of bank + borrow spare");
+    check(ds41_can_refill_lent_bank(bank_need + kDs41BorrowSpare, slot_b, slots),
+          "can_refill_lent_bank allows refill at exact bank + borrow spare boundary");
+    check(!ds41_can_refill_lent_bank(950 * MiB, slot_b, slots),
+          "can_refill_lent_bank defers 858 MiB bank when only 950 MiB is free");
+    check(ds41_can_refill_lent_bank(1250 * MiB, slot_b, slots),
+          "can_refill_lent_bank allows 858 MiB bank once 300 MiB of vision buffers are freed");
+    check(ds41_can_refill_lent_bank(0, 0, slots) && ds41_can_refill_lent_bank(0, slot_b, 0),
+          "can_refill_lent_bank handles unbanked/zero-size layers safely");
+    check(!ds41_can_refill_lent_bank(std::numeric_limits<size_t>::max(),
+                                     std::numeric_limits<size_t>::max() / 2, 4),
+          "can_refill_lent_bank rejects overflowing slot_bytes * planned_slots");
+}
 }  // namespace
 
 int main() {
@@ -1791,6 +1817,7 @@ int main() {
     test_super_prefill_plan();
     test_super_prefill_dspark_and_subwin();
     test_gb10_unified_memory_and_prefix_rules();
+    test_lent_bank_refill_headroom();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;
