@@ -205,6 +205,7 @@ private:
         DecodeResult result;
         bool done = false;
         bool stream = false;  // stream: partial / version updated after every step
+        bool images_released = false;  // set once job->images was freed before prefill; disables OOM requeue
         std::atomic<bool> cancel{false};
         std::chrono::steady_clock::time_point start;
         std::chrono::steady_clock::time_point queued_at;
@@ -215,6 +216,13 @@ private:
         RepeatGuard repeat;
         ThinkingBudgetGuard budget_guard;
     };
+
+    void release_job_images(Job & job) noexcept {
+        if (job.images.spans.empty() && !job.images.mem) return;
+        job.images = {};
+        job.images_released = true;
+        model_.return_device_memory();
+    }
 
     void prepare_job(Job & job) {
         job.budget_guard = ThinkingBudgetGuard(job.req, serve_options().muse_channels);
@@ -230,7 +238,7 @@ private:
         on_engine([&](tqllm::Model & model) {
             const auto t_exec0 = std::chrono::steady_clock::now();
             auto recover = [&] {
-                job.images = {};
+                release_job_images(job);
                 if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
             };
             try { prepare_prompt(model); }
@@ -327,6 +335,7 @@ private:
         }
         job->result.finish_reason = "cancelled";
         if (phase_[size_t(s)] == SlotPhase::Prefilling) abort_slot(s);
+        release_job_images(*job);
         phase_[size_t(s)] = SlotPhase::Idle;
         complete(job);
     }
@@ -352,10 +361,23 @@ private:
         model_.set_continuation(job->req.continuation);
         if (job->req.observation) job->req.observation->prefill(job->result.prompt_tokens);
         begin_readouts(model_, job->req);
-        if (!job->images.spans.empty()) model_.set_prompt_images(job->images.spans);
+        if (!job->images.spans.empty()) {
+            int others = 0;
+            for (size_t o = 0; o < active_.size(); ++o) others += int(o) != s && active_[o] != nullptr;
+            if (others == 0) {
+                job->images_released = true;
+                attach_and_release_prompt_images(model_, job->images);
+            } else {
+                model_.set_prompt_images(job->images.spans);
+            }
+        }
     }
     void complete_slot_prefill(int s, bool first_published) {
         auto & job = active_[size_t(s)];
+        if (!job->images.spans.empty() || job->images.mem) {
+            job->images = {};
+            job->images_released = true;
+        }
         read_readouts(model_, job->req, job->result);
         if (job->req.observation) job->req.observation->decoding();
         if (job->req.top_logprobs >= 0) {
@@ -372,7 +394,7 @@ private:
         auto & job = active_[size_t(s)];
         int others = 0;
         for (size_t o = 0; o < active_.size(); ++o) others += int(o) != s && active_[o] != nullptr;
-        if (on_prefill_error(e.what(), others) == OnOom::Requeue) {  // queue, not stop: retried after one finishes
+        if (!job->images_released && on_prefill_error(e.what(), others) == OnOom::Requeue) {  // queue, not stop: retried after one finishes
             std::fprintf(stderr, "tqserve: not enough memory for a %zu-token prompt beside %d running: queued until one finishes\n",
                          job->prompt.size(), others);
             abort_slot(s);  // the retry starts on a clean slot, not on this prefill's leftovers
@@ -387,6 +409,7 @@ private:
         }
         job->result.error = std::string("generation failed: ") + e.what();  // tqserve kFailed: HTTP 500
         abort_slot(s);
+        release_job_images(*job);
         phase_[size_t(s)] = SlotPhase::Idle;
         complete(job);
         if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
@@ -480,6 +503,7 @@ private:
             if (active_[s]) { active_[s]->result.error = error; abort_slot(int(s)); phase_[s] = SlotPhase::Idle; complete(active_[s]); }
     }
     void complete(std::shared_ptr<Job> & job) {
+        job->images = {};
         if (!job->result.error.empty()) std::fprintf(stderr, "tqserve: request failed (HTTP 500): %s\n", job->result.error.c_str());
         {
             std::lock_guard<std::mutex> lock(mutex_);

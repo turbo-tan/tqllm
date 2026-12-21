@@ -47,11 +47,30 @@ inline Vision *& vision() {
     return v;
 }
 
-// Image embeddings of one request: device memory owned here until the job ends.
+// Image embeddings of one request: transient device memory released once attached to the engine (or on error/cancel).
 struct PreparedImages {
     std::vector<tqllm::Model::PromptImage> spans;
     std::shared_ptr<void> mem;
 };
+
+// Releases any unreleased PreparedImages and refills deferred vision memory loans on scope exit.
+struct PromptImagesGuard {
+    tqllm::Model * model = nullptr;
+    PreparedImages * images = nullptr;
+    ~PromptImagesGuard() noexcept {
+        if (!images || (images->spans.empty() && !images->mem)) return;
+        *images = {};
+        if (model) model->return_device_memory();
+    }
+};
+
+// Copy prepared image embeddings into the engine and immediately release the transient device buffers
+// (every CUDA engine copies synchronously inside set_prompt_images), then refill any deferred vision loans.
+inline void attach_and_release_prompt_images(tqllm::Model & model, PreparedImages & images) {
+    if (images.spans.empty() && !images.mem) return;
+    PromptImagesGuard release{&model, &images};
+    if (!images.spans.empty()) model.set_prompt_images(images.spans);
+}
 
 inline bool base64_decode(const std::string & in, size_t from, std::vector<uint8_t> & out) {
     auto val = [](char c) -> int {

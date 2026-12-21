@@ -102,6 +102,7 @@ struct Engine {
     virtual void spec_abort(int s) { (void) s; }
     // Image embeddings for the next spec_begin on the active slot: prompt tokens [at, at + nx * ny) are the image's
     // placeholders; emb: device FP32 [nx * ny][hidden], row-major over the nx x ny grid, complete when called.
+    // Engines copy emb synchronously before returning, so callers may release emb immediately afterward.
     // An empty list clears pending images without touching the cached prompt.
     using PromptImage = Model::PromptImage;
     virtual void set_prompt_images(const std::vector<PromptImage> & images) {

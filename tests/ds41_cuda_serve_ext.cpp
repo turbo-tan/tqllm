@@ -31,6 +31,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -228,14 +229,106 @@ void test_vision_images_and_reuse(const std::string &iq_path) {
         const uint32_t r_mid = eng->prefix_reuse(0, mid_div, ims_one_alt);
         check(r_mid <= 10u, "prefix_reuse never lands mid-image on divergence inside odd-length span");
 
-        // lend_device_memory / return_device_memory round-trip.
+        // lend_device_memory / return_device_memory round-trip including deferred refill under VRAM pressure:
+        // when headroom is tight, return_device_memory() must defer without cannibalizing healthy banks (drops_oom == 0),
+        // then rebuild cleanly on a follow-up return_device_memory() or drain_idle() once VRAM frees up.
+        auto &ds = static_cast<Ds41Cuda &>(*eng);
         check(eng->lend_device_memory(1) == 0, "lend_device_memory(1) lends 0 banks when VRAM is free");
         const int lent = eng->lend_device_memory(size_t(1) << 50);
-        check(lent > 0, "lend_device_memory under huge ask releases expert banks");
-        eng->return_device_memory();
+        check(lent > 0 && !ds.vision_lent.empty(), "lend_device_memory under huge ask releases expert banks");
+        {
+            const int defer_layer = ds.vision_lent.begin()->first;
+            const size_t saved_sb = ds.layer_slot_bytes[size_t(defer_layer)];
+            const uint64_t drops_oom_before = ds.cache_stats().drops_oom;
+            ds.layer_slot_bytes[size_t(defer_layer)] = std::numeric_limits<size_t>::max() / 2;
+            eng->return_device_memory();
+            check(ds.vision_lent.count(defer_layer) == 1 && !ds.bank->bank_ready(defer_layer),
+                  "return_device_memory defers lent bank when VRAM headroom is insufficient");
+            check(ds.cache_stats().drops_oom == drops_oom_before,
+                  "deferred return_device_memory never cannibalizes healthy banks");
+            ds.layer_slot_bytes[size_t(defer_layer)] = saved_sb;
+            eng->return_device_memory();
+            check(ds.vision_lent.empty() && ds.bank->bank_ready(defer_layer),
+                  "follow-up return_device_memory rebuilds deferred bank once headroom returns");
+            check(ds.cache_stats().drops_oom == drops_oom_before,
+                  "follow-up return_device_memory preserves zero OOM bank drops");
+            // drain_idle() also refills any deferred vision_lent layers.
+            const int lent2 = eng->lend_device_memory(size_t(1) << 50);
+            check(lent2 > 0 && !ds.vision_lent.empty(), "second lend_device_memory releases banks for drain_idle test");
+            eng->drain_idle();
+            check(ds.vision_lent.empty() && ds.bank->bank_ready(defer_layer),
+                  "drain_idle rebuilds deferred vision_lent banks");
+        }
         eng->set_prompt_images(ims_one_alt);
         const auto t3_after_lend = eng->generate_spec(turn2, 6, -1, nullptr);
         check(t3_after_lend == t3_fresh, "generation matches after lend_device_memory + return_device_memory");
+        check(ds.mm_img_host.empty() && ds.mm_img_host.capacity() == 0,
+              "mm_img_host is released after generate_spec finishes prefill");
+
+        // Host-backed prompt image storage without prefix-reuse bypass: clear cached prefix so [10, 25) is
+        // genuinely injected from mm_img_host after cudaFree(d_ephemeral), on both chunked and layer-major paths.
+        {
+            eng->spec_abort(0);
+            float *d_ephemeral = make_dev_emb(15, 5.1f);
+            const std::vector<Engine::PromptImage> ims_ephemeral = {{10u, 15, 1, d_ephemeral, 999ull}};
+            eng->set_prompt_images(ims_ephemeral);
+            check(!ds.mm_img_host.empty(), "set_prompt_images populates host-backed mm_img_host");
+            check(cudaFree(d_ephemeral) == cudaSuccess, "cudaFree caller image buffer immediately after set_prompt_images");
+            check(eng->prefix_reuse(0, turn2, ims_ephemeral) == 0u,
+                  "spec_abort cleared prefix cache so ephemeral test genuinely executes image injection");
+            const auto t3_after_free = eng->generate_spec(turn2, 6, -1, nullptr);
+            check(t3_after_free == t3_fresh,
+                  "chunked prefill matches after freeing caller device image buffer before spec_begin");
+            check(ds.mm_img_host.empty() && ds.mm_img_host.capacity() == 0,
+                  "chunked prefill releases mm_img_host upon completion");
+
+            // Same ephemeral cudaFree verification on layer-major prefill (win=128).
+            auto lm_eph = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+            ds41_set_prefill_window(*lm_eph, 128);
+            lm_eph->set_ignore_eos(true);
+            auto &ds_lm = static_cast<Ds41Cuda &>(*lm_eph);
+            float *d_lm1 = make_dev_emb(15, 0.7f);
+            float *d_lm2 = make_dev_emb(13, 2.3f);
+            lm_eph->set_prompt_images({{10u, 15, 1, d_lm1, 101ull}, {58u, 13, 1, d_lm2, 202ull}});
+            check(!ds_lm.mm_img_host.empty(), "layer-major set_prompt_images populates mm_img_host");
+            check(cudaFree(d_lm1) == cudaSuccess && cudaFree(d_lm2) == cudaSuccess,
+                  "cudaFree caller buffers immediately after layer-major set_prompt_images");
+            const auto tok_lm_eph = lm_eph->generate_spec(p1, 6, -1, nullptr);
+            check(tok_lm_eph == tok_lm, "layer-major prefill matches after freeing caller device image buffers");
+            check(ds_lm.mm_img_host.empty() && ds_lm.mm_img_host.capacity() == 0,
+                  "layer-major prefill releases mm_img_host upon completion");
+        }
+
+        // mm_img_host cleanup on set_prompt_images({}), spec_abort(), and spec_prefill_begin() validation throws.
+        eng->set_prompt_images(ims_one_alt);
+        check(!ds.mm_img_host.empty(), "set_prompt_images populates mm_img_host before clear");
+        eng->set_prompt_images({});
+        check(ds.mm_img_host.empty() && ds.mm_img_host.capacity() == 0,
+              "set_prompt_images({}) immediately releases mm_img_host");
+
+        eng->set_prompt_images(ims_one_alt);
+        eng->spec_abort(0);
+        check(ds.mm_img_host.empty() && ds.mm_img_host.capacity() == 0,
+              "spec_abort releases mm_img_host");
+
+        eng->set_prompt_images(ims_one_alt);
+        bool threw_empty = false;
+        try { eng->spec_prefill_begin({}, 4, -1); } catch (const std::invalid_argument &) { threw_empty = true; }
+        check(threw_empty && ds.mm_img_host.empty() && ds.mm_img_host.capacity() == 0,
+              "spec_prefill_begin validation throw releases mm_img_host");
+
+        // Reject mutating prompt images while a chunked prefill session is active.
+        eng->set_prompt_images(ims_one_alt);
+        eng->spec_prefill_begin(turn2, 6, -1);
+        bool threw_active = false;
+        try { eng->set_prompt_images(ims_one_alt); } catch (const std::logic_error &) { threw_active = true; }
+        check(threw_active && !ds.mm_img_host.empty(),
+              "non-empty set_prompt_images rejects active prefill without clobbering mm_img_host");
+        while (eng->spec_prefill_step()) {}
+        while (eng->spec_advance()) {}
+        const auto t3_after_active_guard = eng->spec_finish(nullptr);
+        check(t3_after_active_guard == t3_fresh && ds.mm_img_host.empty() && ds.mm_img_host.capacity() == 0,
+              "active prefill completes cleanly and releases mm_img_host after rejected set_prompt_images");
     }
 
     // 4) 2-GPU split-layer parity with images (rank 0 keeps embeddings, lockstep sends ImageSpan geometry to rank 1).
@@ -1049,6 +1142,20 @@ void test_inproc_split_parity(const std::string & iq_path) {
         ref->spec_abort(0);
         check(r0->generate_spec(p_t3, 6, -1, nullptr) == ref->generate_spec(p_t3, 6, -1, nullptr),
               "2-rank split after a dropped long reply matches a cold single GPU");
+
+        // Recoverable rank-0 set_prompt_images error keeps the 2-rank split alive and clears rank-1 pending images.
+        bool threw_split_img = false;
+        try {
+            r0->set_prompt_images({{10u, 8, 1, nullptr, 555ull}});
+        } catch (const std::invalid_argument &) {
+            threw_split_img = true;
+        }
+        check(threw_split_img && r0->available(),
+              "2-rank in-process split stays available after rank-0 set_prompt_images validation failure");
+        r0->spec_abort(0);
+        const auto got_after_img_err = r0->generate_spec(p_txt, 8, -1, nullptr);
+        check(got_after_img_err == ref_tok,
+              "2-rank in-process split matches single-GPU after recoverable set_prompt_images failure");
 
         r0->stop_followers();
         check(r1_joined.load(std::memory_order_acquire), "stop_followers joined in-process follower thread");

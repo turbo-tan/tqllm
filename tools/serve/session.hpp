@@ -1094,7 +1094,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     DecodeResult result;
     uint32_t count = 0;
     const bool incremental = model.has_drafter() || model.incremental();
-    PreparedImages images;
+    PreparedImages images; PromptImagesGuard images_guard{&model, &images};
     const auto prompt = prepare(tokenizer, req, context, result, count, incremental ? &images : nullptr, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
     if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(nullptr, req, result, false); return result; }
@@ -1113,7 +1113,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
             tqllm::PrefillObservation progress(observe_prefill(req.observation));
             tqllm::PrefillCancellation cancel(req.is_cancelled);
             result.cached_tokens = std::min<uint32_t>(model.prefix_reuse(0, prompt, images.spans), result.prompt_tokens);
-            if (!images.spans.empty()) model.set_prompt_images(images.spans);
+            attach_and_release_prompt_images(model, images);
             slot_started = true;
             model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
         } catch (const tqllm::PrefillCancelled &) {
@@ -1866,7 +1866,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
     if (!model.has_drafter() && !model.incremental()) return decode(tokenizer, model, req, context, slot_started);
     DecodeResult result;
     uint32_t count = 0;
-    PreparedImages images;
+    PreparedImages images; PromptImagesGuard images_guard{&model, &images};
     const auto prompt = prepare(tokenizer, req, context, result, count, &images, model.vocab_size(), &model);
     if (!result.error.empty()) return result;
     if (req.is_cancelled && req.is_cancelled()) { finish_cancelled(nullptr, req, result, false); return result; }
@@ -1893,7 +1893,7 @@ inline DecodeResult decode_stream(const tqllm::Tokenizer & tokenizer, tqllm::Mod
         tqllm::PrefillObservation progress(observe_prefill(req.observation));
         tqllm::PrefillCancellation cancel(req.is_cancelled);
         result.cached_tokens = std::min<uint32_t>(model.prefix_reuse(0, prompt, images.spans), result.prompt_tokens);
-        if (!images.spans.empty()) model.set_prompt_images(images.spans);
+        attach_and_release_prompt_images(model, images);
         slot_started = true;
         model.spec_begin(prompt, count, draft_length(model.native_mtp(), model.adaptive_depth()));
     } catch (const tqllm::PrefillCancelled &) {

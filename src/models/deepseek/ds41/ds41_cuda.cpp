@@ -13,6 +13,7 @@
 #include "tp_comm.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 
 namespace tqllm {
@@ -68,6 +69,8 @@ void Ds41Cuda::set_penalties(float repeat, float frequency) {
 // so a request arriving now waits at most that long); what is left drips in during the next decode.
 void Ds41Cuda::drain_idle() {
     if (unusable) return;
+    release_mm_img_host();
+    return_device_memory();
     pending_async_promotes.clear();
     const auto start = Clock::now();
     const size_t budget = current_peer_drip_budget();
@@ -285,7 +288,12 @@ void Ds41Cuda::restore_swa_point(uint32_t resume) {
 void Ds41Cuda::set_prompt_images(const std::vector<PromptImage> &ims) {
     require_usable();
     pending_images.clear();
-    if (ims.empty()) return;
+    if (ims.empty()) {
+        release_mm_img_host();
+        return;
+    }
+    if (pf_session.active)
+        throw std::logic_error("deepseek41: cannot set prompt images during active prefill");
     try {
         std::vector<PromptImage> sorted = ims;
         std::sort(sorted.begin(), sorted.end(), [](const PromptImage &a, const PromptImage &b) { return a.at < b.at; });
@@ -304,25 +312,28 @@ void Ds41Cuda::set_prompt_images(const std::vector<PromptImage> &ims) {
             prev_end = uint64_t(im.at) + count;
             total_rows += size_t(count);
         }
-        if (lo == 0 && total_rows > mm_img_rows) {
-            mm_img.reset();
-            mm_img_rows = 0;
-            void *p = nullptr;
-            ds41_check(cudaMalloc(&p, total_rows * size_t(cfg.hidden) * sizeof(float)),
-                       "allocating prompt image embedding buffer");
-            mm_img.reset(p);
-            mm_img_rows = total_rows;
+        const int H = cfg.hidden;
+        if (lo == 0) {
+            const size_t max_rows = H > 0
+                ? std::min(mm_img_host.max_size() / size_t(H),
+                           std::numeric_limits<size_t>::max() / (size_t(H) * sizeof(float)))
+                : 0u;
+            if (total_rows > max_rows)
+                throw std::runtime_error("deepseek41: prompt image embedding buffer size overflow");
+            std::vector<float>().swap(mm_img_host);
+            const size_t mm_bytes = total_rows * size_t(H) * sizeof(float);
+            if (mm_bytes > kDs41HostTierChunk) fit_host_tier(mm_bytes, /*allow_reattach=*/false);
+            mm_img_host.resize(total_rows * size_t(H));
         }
         std::vector<Ds41PendingImage> pending;
         pending.reserve(sorted.size());
         size_t row0 = 0;
-        const int H = cfg.hidden;
         for (const auto &im : sorted) {
             const uint32_t count = uint32_t(uint64_t(im.nx) * uint64_t(im.ny));
             if (lo == 0) {
-                ds41_check(cudaMemcpyAsync(static_cast<float *>(mm_img.get()) + row0 * size_t(H), im.emb,
-                                          size_t(count) * size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
-                           "copying prompt image embeddings");
+                ds41_check(cudaMemcpyAsync(mm_img_host.data() + row0 * size_t(H), im.emb,
+                                          size_t(count) * size_t(H) * sizeof(float), cudaMemcpyDeviceToHost, s()),
+                           "copying prompt image embeddings to host");
             }
             pending.push_back({im.at, count, im.nx, im.ny, row0, im.key});
             row0 += size_t(count);
@@ -330,14 +341,21 @@ void Ds41Cuda::set_prompt_images(const std::vector<PromptImage> &ims) {
         if (lo == 0) synchronize();
         pending_images = std::move(pending);
     } catch (const std::invalid_argument &) {
+        release_mm_img_host();
         throw;
     } catch (...) {
         pending_images.clear();
-        if (tp) {
+        // Drain before releasing host storage so an in-flight D2H copy never writes freed memory.
+        // Only rank 0 may keep the split link up (Lockstep clears follower pending images on rank-0 throw);
+        // a follower-only failure (e.g. bad_alloc) must tear down tp so ranks never diverge silently.
+        const bool drained = drain_streams();
+        if (!drained || (tp && tp->rank() != 0)) {
             unusable = true;
-            tp->shutdown();
+            if (tp) tp->shutdown();
+        } else {
+            (void)cudaGetLastError();
         }
-        if (!drain_streams()) unusable = true;
+        if (drained) release_mm_img_host();
         throw;
     }
 }
@@ -353,7 +371,15 @@ int Ds41Cuda::lend_device_memory(size_t bytes) {
     for (int l : bank->banks_lru()) {
         if (device_free_bytes() >= bytes) break;
         if (!bank->bank_ready(l)) continue;
-        vision_lent[l] = bank->hot_resident_experts(l);
+        auto hot = bank->hot_resident_experts(l);
+        if (auto it = vision_lent.find(l); it == vision_lent.end() || it->second.empty()) {
+            vision_lent[l] = std::move(hot);
+        } else if (!hot.empty()) {
+            for (int e : it->second) {
+                if (std::find(hot.begin(), hot.end(), e) == hot.end()) hot.push_back(e);
+            }
+            it->second = std::move(hot);
+        }
         bank->queue_refill(l, {});
         bank->release_bank(l);
         ++lent;
@@ -369,15 +395,35 @@ void Ds41Cuda::return_device_memory() noexcept {
     }
     try {
         (void)cudaDeviceSynchronize();
-        for (const auto &kv : vision_lent) {
-            const int l = kv.first;
-            const auto &hot = kv.second;
-            if (!bank->bank_ready(l) && !hot.empty()) seed_refill(l, hot);
+        for (auto it = vision_lent.begin(); it != vision_lent.end();) {
+            const int l = it->first;
+            const auto &hot = it->second;
+            if (bank->bank_ready(l) || hot.empty()) {
+                it = vision_lent.erase(it);
+                continue;
+            }
+            const size_t sb = (l >= 0 && size_t(l) < layer_slot_bytes.size()) ? layer_slot_bytes[size_t(l)] : 0u;
+            const int ps = (l >= 0 && size_t(l) < layer_planned_slots.size()) ? layer_planned_slots[size_t(l)] : 0;
+            if (!ds41_can_refill_lent_bank(device_free_bytes(), sb, ps)) {
+                ++it;
+                continue;
+            }
+            try {
+                seed_refill(l, hot);
+            } catch (...) {
+                (void)cudaGetLastError();
+                if (bank->bank_ready(l)) {
+                    try { bank->release_bank(l); } catch (...) {}
+                }
+                throw;
+            }
+            it = vision_lent.erase(it);
         }
     } catch (...) {
-        // Remaining lent layers fall back to lazy rebuild on first use.
+        // Clear any non-sticky CUDA error; remaining lent layers either refill on a follow-up
+        // return_device_memory() once transient image buffers are freed, or fall back to lazy rebuild.
+        (void)cudaGetLastError();
     }
-    vision_lent.clear();
 }
 
 uint8_t *Ds41Cuda::ensure_engram_skip(size_t n) {
@@ -416,10 +462,11 @@ bool Ds41Cuda::build_window_image_mask(const std::vector<Ds41PendingImage> &imgs
 
 void Ds41Cuda::inject_window_image_embeddings(const std::vector<Ds41PendingImage> &imgs, int wpos, int n,
                                               float *dst_rows) {
-    if (lo != 0 || imgs.empty() || n <= 0 || !mm_img.get()) return;
+    if (lo != 0 || imgs.empty() || n <= 0) return;
     const int H = cfg.hidden;
+    const size_t host_rows_avail = H > 0 ? mm_img_host.size() / size_t(H) : 0u;
     const uint64_t w0 = uint64_t(wpos), w1 = w0 + uint64_t(n);
-    const auto *src_base = static_cast<const float *>(mm_img.get());
+    const float *src_base = mm_img_host.data();
     for (const auto &im : imgs) {
         const uint64_t a = std::max<uint64_t>(w0, im.at);
         const uint64_t b = std::min<uint64_t>(w1, uint64_t(im.at) + im.count);
@@ -427,8 +474,10 @@ void Ds41Cuda::inject_window_image_embeddings(const std::vector<Ds41PendingImage
         const size_t cnt = size_t(b - a);
         const size_t src_row = im.row0 + size_t(a - im.at);
         const size_t dst_row = size_t(a - w0);
+        if (H <= 0 || src_row > host_rows_avail || cnt > host_rows_avail - src_row)
+            throw std::logic_error("deepseek41: prompt image host buffer out of range");
         ds41_check(cudaMemcpyAsync(dst_rows + dst_row * size_t(H), src_base + src_row * size_t(H),
-                                  cnt * size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, s()),
+                                  cnt * size_t(H) * sizeof(float), cudaMemcpyHostToDevice, s()),
                    "injecting prompt image embeddings");
     }
 }
@@ -459,13 +508,18 @@ void Ds41Cuda::spec_abort(int) {
 void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t limit, int drafts) {
     auto active_images = std::move(pending_images);
     pending_images.clear();
-    vision_lent.clear();
+    struct EarlyRelease {
+        Ds41Cuda *self;
+        bool armed = true;
+        ~EarlyRelease() noexcept { if (armed) self->release_mm_img_host(); }
+    } early_release{this};
     if (ids.empty()) throw std::invalid_argument("deepseek41: empty prompt");
     validate(ids.data(), 0, ids.size());
     for (const auto &im : active_images) {
         if (uint64_t(im.at) + uint64_t(im.count) > ids.size())
             throw std::invalid_argument("deepseek41: prompt image span exceeds prompt length");
     }
+    vision_lent.clear();
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;
@@ -482,6 +536,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
         pf_session = Ds41PrefillSession{};
     }
+    if (active_images.empty()) release_mm_img_host();
     route_trace.seed_pending = route_trace.on;
     generated.clear();
     first_logits_ready = false;
@@ -550,9 +605,11 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
             fit_host_tier_for_request(size_t(pf_session.win_cap) * size_t(std::max(cfg.hidden, engram_w)) *
                                       sizeof(float) * 2);
         }
+        early_release.armed = false;
     } catch (...) {
-        fail_prefill_setup(pf_session.borrow);
+        Ds41PrefillBorrow borrow = std::move(pf_session.borrow);
         pf_session = Ds41PrefillSession{};
+        fail_prefill_setup(borrow);
         throw;
     }
 }
@@ -590,6 +647,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     } catch (...) {
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
         pf_session = Ds41PrefillSession{};
+        release_mm_img_host();
         throw;
     }
 
@@ -607,6 +665,7 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     }
     Ds41PrefillSession done = std::move(pf_session);
     pf_session = Ds41PrefillSession{};
+    release_mm_img_host();
     // the first token goes out before the bank refill: the time to first token is the prefill's
     std::exception_ptr hook_error;
     if (first_token_hook) {

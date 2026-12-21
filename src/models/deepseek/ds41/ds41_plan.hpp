@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -1441,6 +1442,20 @@ inline int ds41_super_prefill_step_tokens(int wpos, size_t remaining, int logica
         n = logical_win_cap;
     }
     return n;
+}
+
+// True when enough device VRAM is free to rebuild a lent layer's full expert bank without
+// triggering MixedExpertCache's OOM-eviction loop against healthy resident banks.
+inline bool ds41_can_refill_lent_bank(size_t free_bytes, size_t slot_bytes, int planned_slots,
+                                      size_t spare_bytes = kDs41BorrowSpare) noexcept {
+    if (!slot_bytes || planned_slots <= 0) return true;
+    const size_t slots = size_t(planned_slots);
+    if (slot_bytes > std::numeric_limits<size_t>::max() / slots) return false;
+    const size_t bank_b = slot_bytes * slots;
+    if (bank_b > std::numeric_limits<size_t>::max() - kExpertBankMaxPadding) return false;
+    const size_t need = bank_b + kExpertBankMaxPadding;
+    if (need > std::numeric_limits<size_t>::max() - spare_bytes) return false;
+    return free_bytes >= need + spare_bytes;
 }
 
 }  // namespace tqllm
