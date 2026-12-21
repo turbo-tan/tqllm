@@ -81,6 +81,7 @@ void NemoChonkCuda::drain_idle() {
         mm_img_host.clear();
         mm_img_host.shrink_to_fit();
     }
+    return_device_memory();
     if (bank && bank->refill_queued()) {
         const auto start = Clock::now();
         const size_t step_budget = nemochonk_idle_drip_batch_bytes(
@@ -216,15 +217,20 @@ void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
 }
 
 int NemoChonkCuda::lend_device_memory(size_t bytes) {
-    if (!bytes || unusable) return 0;
+    if (!bytes || unusable || !bank) return 0;
     const NemoChonkScopedDevice dev_guard(owner_dev);
     synchronize();
-    if (device_free_bytes() >= bytes || !bank) return 0;
+    size_t free_b = device_free_bytes();
+    if (free_b < bytes) {
+        trim_cuda_mempool();
+        free_b = device_free_bytes();
+    }
+    if (free_b >= bytes) return 0;
     int lent = 0;
     for (int l : bank->banks_lru()) {
         if (device_free_bytes() >= bytes) break;
         if (!bank->bank_ready(l)) continue;
-        vision_lent[l] = bank->hot_resident_experts(l);
+        vision_lent[l] = merge_lent_experts(bank->hot_resident_experts(l), vision_lent[l]);
         if (l >= 0 && size_t(l) < moe_full_gen.size()) moe_full_gen[size_t(l)] = 0;
         bank->queue_refill(l, {});
         bank->release_bank(l);
@@ -239,23 +245,42 @@ void NemoChonkCuda::return_device_memory() noexcept {
         return;
     }
     const NemoChonkScopedDevice dev_guard(owner_dev);
-    try {
-        (void)cudaDeviceSynchronize();
-        for (const auto & kv : vision_lent) {
-            const int l = kv.first;
-            const auto & hot = kv.second;
-            if (!bank->bank_ready(l) && !hot.empty()) {
-                const size_t seed_n = std::min<size_t>(hot.size(), size_t(std::max(cfg.n_expert_used, 32)));
-                bank->prepare_for_compute(l, std::vector<int>(hot.begin(), hot.begin() + ptrdiff_t(seed_n)));
-                if (seed_n < hot.size()) {
-                    bank->queue_refill(l, std::vector<int>(hot.begin() + ptrdiff_t(seed_n), hot.end()));
-                }
-            }
+    (void)cudaDeviceSynchronize();
+    trim_cuda_mempool();
+    const size_t spare = std::max(bank_keep_free, kNemoChonkMinDecodeReserve);
+    for (auto it = vision_lent.begin(); it != vision_lent.end();) {
+        const int l = it->first;
+        const auto & hot = it->second;
+        if (bank->bank_ready(l) || hot.empty()) {
+            it = vision_lent.erase(it);
+            continue;
         }
-    } catch (...) {
-        // Remaining lent layers fall back to lazy rebuild on first use.
+        try {
+            const int cap = bank->plan_slots(l);
+            const size_t slot_b = (l >= 0 && size_t(l) < moe_slot_bytes.size()) ? moe_slot_bytes[size_t(l)] : 0u;
+            size_t free_b = device_free_bytes();
+            if (vram_cap_bytes > 0) {
+                const size_t used_b = current_process_vram_bytes();
+                free_b = std::min(free_b, vram_cap_bytes > used_b ? (vram_cap_bytes - used_b) : 0u);
+            }
+            if (!can_refill_lent_bank(free_b, slot_b, cap, spare)) {
+                bank->unplan_slots(l);
+                ++it;
+                continue;
+            }
+            const size_t seed_n = nemochonk_lent_seed_count(hot.size(), cfg.n_expert_used, cap);
+            bank->prepare_for_compute(l, std::vector<int>(hot.begin(), hot.begin() + ptrdiff_t(seed_n)));
+            const size_t fill_n = std::min(hot.size(), size_t(cap));
+            if (seed_n < fill_n) {
+                bank->queue_refill(l, std::vector<int>(hot.begin() + ptrdiff_t(seed_n),
+                                                       hot.begin() + ptrdiff_t(fill_n)));
+            }
+            it = vision_lent.erase(it);
+        } catch (...) {
+            bank->rollback_refill(l);
+            break;
+        }
     }
-    vision_lent.clear();
 }
 
 bool NemoChonkCuda::first_logits(std::vector<float> & out) const {

@@ -11,9 +11,11 @@
 #include "os_file.hpp"
 
 #ifdef NEMOCHONK_TEST_CUDA
+#include "device_cap.h"
 #include "device_caps.hpp"
 #include "engine.hpp"
 #include "nemochonk_cuda.hpp"
+#include "nemochonk_cuda_impl.hpp"
 #include "tqllm/model.hpp"
 #include <cuda_runtime.h>
 #include <future>
@@ -1622,6 +1624,146 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
         run_sequence(/*use_mtp=*/true, /*use_2gpu=*/true);
     }
 }
+
+void test_cuda_vision_memory_loans(const std::filesystem::path & hf_dir) {
+    // Regression test for #295: NemoChonkCuda vision memory loans across tight VRAM, low-cap tiers,
+    // repeated lends, error/OOM cleanup, and drain_idle() deferred refill recovery.
+    const GgufFile g = gguf_open(hf_dir.string());
+    const NemoChonkConfig cfg = nemochonk_parse_config(g);
+    auto eng = make_nemochonk_engine(g, cfg, 64, {0, uint32_t(cfg.n_layer)}, {}, 0, 0, nullptr, 0,
+                                     /*enable_mtp=*/true, /*prompt_cache=*/true);
+    auto & nc = static_cast<NemoChonkCuda &>(*eng);
+    CHECK(nc.bank && nc.n_local_moe >= 2);
+
+    std::vector<int> all_e(size_t(cfg.n_expert));
+    for (int e = 0; e < cfg.n_expert; ++e) all_e[size_t(e)] = e;
+    nc.bank->prepare_for_compute(0, all_e);
+    nc.bank->prepare_for_compute(1, all_e);
+    nc.synchronize();
+    CHECK(nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
+    CHECK(nc.bank->stats().drops_oom == 0);
+
+    struct CapGuard {
+        ~CapGuard() noexcept { device_cap::limit(SIZE_MAX); }
+    } cap_guard;
+
+    // 1. Re-lend hot-list preservation & deduplication + tight-VRAM deferral (drops_oom == 0) + drain_idle() recovery.
+#if defined(__linux__)
+    int integrated = 0;
+    CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, nc.owner_dev) == cudaSuccess);
+    if (!integrated) {
+        // Cap visible free memory to 16 MiB so lend_device_memory(16 MiB + 1) lends only LRU bank 0 and keeps bank 1.
+        device_cap::limit(size_t(16) << 20);
+        const int lent1 = nc.lend_device_memory((size_t(16) << 20) + 1u);
+        device_cap::limit(SIZE_MAX);
+        CHECK(lent1 == 1 && !nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
+        CHECK(nc.vision_lent.count(0) == 1 && nc.vision_lent.at(0).size() == size_t(cfg.n_expert));
+
+        // Lazily rebuild bank 0 with a 2-expert subset, then re-lend it: all 6 unique hot experts must survive
+        // with the freshly active experts prioritized ahead of the remaining previously saved ones.
+        nc.bank->prepare_for_compute(0, {1, 4});
+        nc.synchronize();
+        CHECK(nc.bank->bank_ready(0));
+        // Touch bank 1 so bank 0 stays LRU before re-lending.
+        nc.bank->prepare_for_compute(1, {0});
+        nc.synchronize();
+        device_cap::limit(size_t(16) << 20);
+        const int lent2 = nc.lend_device_memory((size_t(16) << 20) + 1u);
+        CHECK(lent2 == 1 && !nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
+        const auto & saved = nc.vision_lent.at(0);
+        CHECK(saved.size() == size_t(cfg.n_expert));
+        std::vector<int> uniq = saved;
+        std::sort(uniq.begin(), uniq.end());
+        uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+        CHECK(uniq.size() == size_t(cfg.n_expert));
+        CHECK((saved[0] == 1 && saved[1] == 4) || (saved[0] == 4 && saved[1] == 1));
+
+        // Tight VRAM (< bank + padding + 256 MiB spare): return_device_memory() must defer without clearing
+        // vision_lent, without evicting peer bank 1 (drops_oom == 0), and without pinning a cramped plan_slots().
+        device_cap::limit(size_t(64) << 20);
+        nc.return_device_memory();
+        CHECK(nc.vision_lent.count(0) == 1 && !nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
+        CHECK(nc.bank->stats().drops_oom == 0);
+        device_cap::limit(SIZE_MAX);
+        CHECK(nc.bank->slots(0) == cfg.n_expert);
+
+        // Once VRAM frees up, drain_idle() must restore deferred vision_lent banks cleanly.
+        nc.drain_idle();
+        CHECK(nc.vision_lent.empty() && nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
+        CHECK(nc.bank->stats().drops_oom == 0);
+    }
+#endif
+
+    // 2. Low-cap tiered refill clamp & constrained unbuilt tiered multi-token forward:
+    //    (a) Multi-token forward on an unbuilt tiered bank under tight VRAM must plan_slots() before wave
+    //        partitioning (clamping to floor=2 < target=6) instead of assuming target slots and throwing
+    //        "active set exceeds slots", while matching unconstrained greedy tokens identically.
+    //    (b) When plan_slots(0) < hot.size(), return_device_memory() must clamp seed_n to planned_slots
+    //        instead of throwing "active set exceeds slots" and dropping vision_lent.
+    {
+        const std::vector<uint32_t> pf_p = {1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
+        const auto ref_pf = nc.generate_spec(pf_p, 2, -1, nullptr);
+        CHECK(!ref_pf.empty());
+
+        nc.bank->set_layer_tiers({2, 2});
+#if defined(__linux__)
+        if (!integrated) {
+            nc.spec_abort(0);
+            CHECK(nc.prefix_reuse(0, pf_p) == 0);
+            nc.bank->release_bank(0);
+            nc.bank->unplan_slots(0);
+            CHECK(nc.bank->slots(0) == cfg.n_expert && cfg.n_expert > 2);
+            const uint64_t ev0 = nc.bank->stats().evictions;
+            device_cap::limit(size_t(128) << 20);  // below 256 MiB tier keep -> plan_slots(0) picks floor=2 < target
+            const auto tight_pf = nc.generate_spec(pf_p, 2, -1, nullptr);
+            device_cap::limit(SIZE_MAX);
+            CHECK(nc.bank->bank_ready(0) && nc.bank->slots(0) == 2);
+            CHECK(nc.bank->stats().evictions > ev0);  // proves >2 distinct experts routed across waves on 2-slot bank
+            CHECK(tight_pf == ref_pf);
+            CHECK(nc.bank->stats().drops_oom == 0);
+        }
+#endif
+        nc.bank->release_bank(0);
+        nc.vision_lent[0] = all_e;
+        nc.bank->cap_unbuilt_layers({3, cfg.n_expert});
+        nc.return_device_memory();
+        CHECK(nc.vision_lent.empty());
+        CHECK(nc.bank->bank_ready(0) && nc.bank->slots(0) == 3);
+        CHECK(!nc.bank->refill_queued());
+        CHECK(nc.bank->stats().drops_oom == 0);
+    }
+
+    // 3. Error / OOM catch cleanup & deferred retention inside return_device_memory().
+    {
+        nc.bank->release_bank(0);
+        nc.vision_lent[0] = {cfg.n_expert + 7};  // invalid expert ID forces prepare_for_compute() throw
+        nc.return_device_memory();
+        CHECK(cudaPeekAtLastError() == cudaSuccess);
+        CHECK(nc.vision_lent.count(0) == 1 && !nc.bank->bank_ready(0));
+
+#if defined(__linux__)
+        // Simulate fragmentation OOM inside prepare_for_compute() despite headroom check passing.
+        nc.bank->release_bank(1);
+        const size_t orig_sb0 = nc.moe_slot_bytes[0];
+        nc.vision_lent[0] = {0, 1, 2};
+        nc.moe_slot_bytes[0] = 0;
+        device_cap::limit(0);
+        nc.return_device_memory();
+        device_cap::limit(SIZE_MAX);
+        nc.moe_slot_bytes[0] = orig_sb0;
+        CHECK(cudaPeekAtLastError() == cudaSuccess);
+        CHECK(nc.vision_lent.count(0) == 1 && !nc.bank->bank_ready(0));
+#endif
+
+        // Retry with valid experts and freed headroom restores bank 0 and keeps forward/decode healthy.
+        nc.vision_lent[0] = {0, 1, 2};
+        nc.return_device_memory();
+        CHECK(nc.vision_lent.empty() && nc.bank->bank_ready(0));
+        const std::vector<uint32_t> p = {3, 17, 5, 42};
+        CHECK(!nc.generate_spec(p, 2, -1, nullptr).empty());
+    }
+    std::fprintf(stderr, "nemochonk-vision-memory-loans: PASS\n");
+}
 #endif
 
 }  // namespace
@@ -1720,6 +1862,7 @@ int main() {
     test_cuda_mtp_parity("native-hf", fx_mtp.hf_dir, ids);
     test_cuda_prompt_images_parity(fx_mtp.hf_dir);
     test_cuda_prefix_reuse_parity(fx_mtp.hf_dir, dir);
+    test_cuda_vision_memory_loans(fx_mtp.hf_dir);
 #endif
 
     std::filesystem::remove_all(dir);

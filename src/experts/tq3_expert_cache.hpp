@@ -303,6 +303,10 @@ public:
     int grow_into(size_t keep_free, int max_slots);
     size_t device_staging_bytes() const;  // device staging held (only an unregistered prepacked pack needs it)
     int plan_slots(int layer);  // the slots the layer's next bank gets (sized to the free memory when it has none)
+    void unplan_slots(int layer) noexcept;  // clears a deferred plan_slots() and restores target cap if unbuilt
+    // Clears CUDA error, releases any partial bank, and unplans slots; if device sync fails while a
+    // partial bank is present, leaves it untouched instead of freeing in-flight device memory.
+    void rollback_refill(int layer) noexcept;
     // Capacity for a borrowed layer's temporary prefill bank, without changing its decode target.
     int temporary_bank_slots(int layer, int max_slots) const;
     // rebuilds banks below their target at the target, same experts (copied on the device), while free memory holds it

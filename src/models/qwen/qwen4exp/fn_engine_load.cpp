@@ -990,7 +990,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               const int tier_a = std::min(f.slots, tqllm::auto_expert_slots(fr, state + reserve + (size_t(256) << 20) + extra, per, c.experts));
               std::vector<int> floor(size_t(c.layers));
               for (int l = 0; l < c.layers; ++l) floor[size_t(l)] = slot_floor(f.cache->slots(l), 0, f.slots, verify_slot_min(f.drafts, c.topk));  // the F39-safe minimum
-              const size_t tier_keep = bank_tier_keep_bytes(run.small_card, slots_.size() == 1 && f.slots >= c.experts);
+              const size_t tier_keep = lent_refill_keep_bytes(run.small_card, slots_.size(), f.slots, c.experts, bool(f.drafter));
               f.cache->set_layer_tiers(floor, tier_keep);  // small cards: the refill's keep
               std::fprintf(stderr, "tqllm: expert slots: %d per layer (%d with a full context's state kept; a long prompt's layers share what is free)\n", f.slots, tier_a);
           }

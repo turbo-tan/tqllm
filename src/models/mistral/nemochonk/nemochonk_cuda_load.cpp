@@ -117,7 +117,7 @@ void NemoChonkEmbedReader::gather_f32(const uint32_t * ids, size_t n, float * ds
 
 size_t NemoChonkCuda::current_process_vram_bytes() const {
     const size_t nvml_b = device_process_used_bytes();
-    const size_t est_b = tracked_device_bytes + size_t(kNemoChonkCudaCtxFloorBytes);
+    const size_t est_b = tracked_device_bytes + (bank ? bank->stats().device_bytes : 0u) + size_t(kNemoChonkCudaCtxFloorBytes);
     return std::max(nvml_b, est_b);
 }
 

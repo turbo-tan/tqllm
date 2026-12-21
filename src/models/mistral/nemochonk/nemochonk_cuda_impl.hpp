@@ -81,6 +81,17 @@ struct NemoChonkScopedDevice {
     NemoChonkScopedDevice(const NemoChonkScopedDevice &) = delete;
     NemoChonkScopedDevice & operator=(const NemoChonkScopedDevice &) = delete;
 };
+struct NemoChonkSlotPlanGuard {
+    MixedExpertCache & bank;
+    int layer;
+    int cap;
+    NemoChonkSlotPlanGuard(MixedExpertCache & b, int l) : bank(b), layer(l), cap(b.plan_slots(l)) {}
+    ~NemoChonkSlotPlanGuard() noexcept {
+        if (!bank.bank_ready(layer)) bank.unplan_slots(layer);
+    }
+    NemoChonkSlotPlanGuard(const NemoChonkSlotPlanGuard &) = delete;
+    NemoChonkSlotPlanGuard & operator=(const NemoChonkSlotPlanGuard &) = delete;
+};
 using NemoChonkAlloc = std::unique_ptr<void, NemoChonkDeviceFree>;
 using NemoChonkAsyncAlloc = std::unique_ptr<void, NemoChonkAsyncFree>;
 using NemoChonkHostAlloc = std::unique_ptr<void, NemoChonkHostFree>;

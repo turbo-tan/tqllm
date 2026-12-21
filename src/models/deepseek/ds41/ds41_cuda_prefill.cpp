@@ -1273,9 +1273,13 @@ int Ds41Cuda::drip_refill_quietly(size_t budget) {
 }
 
 void Ds41Cuda::seed_refill(int l, const std::vector<int> &experts) {
-    const size_t seed_n = std::min<size_t>(experts.size(), size_t(kDs41RefillSeedSlots));
-    bank->prepare_for_compute(l, std::vector<int>(experts.begin(), experts.begin() + long(seed_n)));
-    if (seed_n < experts.size()) bank->queue_refill(l, std::vector<int>(experts.begin() + long(seed_n), experts.end()));
+    const size_t cap = size_t(std::max(0, bank->slots(l)));
+    const size_t limit = std::min(experts.size(), cap);
+    const size_t seed_n = std::min<size_t>(limit, size_t(kDs41RefillSeedSlots));
+    if (!seed_n) return;
+    bank->prepare_for_compute(l, std::vector<int>(experts.begin(), experts.begin() + ptrdiff_t(seed_n)));
+    if (seed_n < limit) bank->queue_refill(l, std::vector<int>(experts.begin() + ptrdiff_t(seed_n),
+                                                               experts.begin() + ptrdiff_t(limit)));
 }
 
 uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,

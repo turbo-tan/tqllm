@@ -258,6 +258,11 @@ void test_vision_images_and_reuse(const std::string &iq_path) {
             eng->drain_idle();
             check(ds.vision_lent.empty() && ds.bank->bank_ready(defer_layer),
                   "drain_idle rebuilds deferred vision_lent banks");
+            // Zero-slot / unbankable vision_lent entries have nothing to refill and are erased immediately.
+            ds.vision_lent[ds.bank->layers()] = {0};
+            eng->return_device_memory();
+            check(ds.vision_lent.empty(),
+                  "return_device_memory erases zero-slot vision_lent entries instead of deferring");
         }
         eng->set_prompt_images(ims_one_alt);
         const auto t3_after_lend = eng->generate_spec(turn2, 6, -1, nullptr);

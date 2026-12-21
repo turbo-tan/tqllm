@@ -567,7 +567,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     std::vector<DecodeModel *> ms; std::vector<std::vector<int>> blocks, drs(act.size()); std::vector<int> d1s;
     std::vector<uint32_t> pos0s(act.size());
     for (size_t a = 0; a < act.size(); ++a) {
-        select_slot(ids[act[a]]); refill_borrowed();
+        select_slot(ids[act[a]]); refill_borrowed(/*before_catchup=*/false, /*try_lent=*/a == 0);
         if (S().model_ && S().model_->mtp_pending) S().d1_ = S().model_->mtp_batch_end();
         ms.push_back(S().model_.get()); d1s.push_back(S().d1_);
         pos0s[a] = uint32_t(S().model_->position);

@@ -1140,7 +1140,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     }
                     run_loaded_lot(bank->bank_mat(mi, 1), bank->bank_mat(mi, 2), act_ids, act_slots, E, nullptr);
                 } else {
-                    const int bank_cap = bank->slots(mi);
+                    const NemoChonkSlotPlanGuard plan_guard(*bank, mi);
+                    const int bank_cap = plan_guard.cap;
                     bool ready = bank->bank_ready(mi);
                     // Credit window routing statistics so ARC-Heat retains the hottest experts in VRAM and
                     // frequency-based HostTier admission admits hot experts on topic shifts.

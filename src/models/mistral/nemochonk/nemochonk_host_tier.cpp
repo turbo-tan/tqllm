@@ -740,7 +740,7 @@ void NemoChonkCuda::fit_host_tier() {
                     if (size_t(mi) >= moe_slot_bytes.size() || !moe_slot_bytes[size_t(mi)]) continue;
                     const int cap = bank->slots(mi);
                     bool touched_mi = false;
-                    if (cap > 0 && cap < cfg.n_expert && !bank->bank_ready(mi)) {
+                    if (cap > 0 && cap < cfg.n_expert && !bank->bank_ready(mi) && !vision_lent.count(mi)) {
                         std::vector<int> hot_ids;
                         hot_ids.reserve(size_t(cap));
                         if (size_t(mi) < moe_static_order.size() && int(moe_static_order[size_t(mi)].size()) == cfg.n_expert) {

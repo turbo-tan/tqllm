@@ -105,9 +105,9 @@ struct MixedExpertCache::State {
             share += lb; ++pending;
             rem_half_floor += lb * size_t(std::max(lf, lt / 2));
         }
-        // each bank's up to six allocations carry upload()'s 64 KB tail beside the slots
-        const size_t margin = tier_keep + pending * 6 * (size_t(64) << 10);
-        size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+        // each bank's up to six allocations carry upload()'s 64 KB tail + 4 KB alignment beside the slots
+        const size_t margin = tier_keep + pending * kExpertBankMaxPadding;
+        size_t fr = tqllm::device_free_bytes();
         size_t avail = fr > margin ? fr - margin : 0;
         if (avail < (water_fill ? size_t(target) * per + rem_half_floor : size_t(target) * share)) {
             int cur_dev = 0;
@@ -117,7 +117,7 @@ struct MixedExpertCache::State {
                 cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &res) == cudaSuccess &&
                 cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used) == cudaSuccess && res > used) {
                 cudaMemPoolTrimTo(pool, 0);
-                cudaMemGetInfo(&fr, &tot);
+                fr = tqllm::device_free_bytes();
                 avail = fr > margin ? fr - margin : 0;
             }
         }

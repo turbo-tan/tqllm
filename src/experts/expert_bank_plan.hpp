@@ -27,6 +27,32 @@ inline size_t expert_bank_piece_span(size_t bytes) {
     return bytes ? (bytes + kExpertBankTail + kExpertBankAlignment - 1) / kExpertBankAlignment * kExpertBankAlignment : 0;
 }
 
+// True when enough device memory is free to rebuild a lent layer's expert bank without
+// triggering MixedExpertCache's OOM-eviction loop against healthy resident banks.
+inline bool can_refill_lent_bank(size_t free_bytes, size_t slot_bytes, int planned_slots,
+                                 size_t spare_bytes) noexcept {
+    if (planned_slots <= 0) return false;
+    if (!slot_bytes) return true;
+    if (free_bytes < spare_bytes || free_bytes - spare_bytes < kExpertBankMaxPadding) return false;
+    return (free_bytes - spare_bytes - kExpertBankMaxPadding) / slot_bytes >= size_t(planned_slots);
+}
+
+// Merge primary hot/tail experts ahead of previously saved experts, deduplicating, dropping negative
+// sentinels, and optionally truncating to `cap` so repeated lend/rebuild/refill cycles stay clean.
+inline std::vector<int> merge_lent_experts(const std::vector<int> & fresh_hot,
+                                           const std::vector<int> & prev_hot,
+                                           size_t cap = SIZE_MAX) {
+    std::vector<int> out;
+    out.reserve(std::min(cap, fresh_hot.size() + prev_hot.size()));
+    for (const auto * src : {&fresh_hot, &prev_hot}) {
+        for (int e : *src) {
+            if (out.size() >= cap) return out;
+            if (e >= 0 && std::find(out.begin(), out.end(), e) == out.end()) out.push_back(e);
+        }
+    }
+    return out;
+}
+
 // Expert slots per layer from free device memory (slots=auto): what is free with no expert bank, less the room the
 // context and decode keep, over the bytes one slot takes in every layer; at least 1 (the fit check then reports), at
 // most every expert.

@@ -1225,4 +1225,11 @@ inline bool nemochonk_host_tier_full_disjoint(size_t attached_bytes,
            attached_bytes < total_experts_bytes && !true_partial_ram;
 }
 
+// Synchronous seed expert count when refilling a lent bank, clamped to `planned_slots` so tiered low-cap
+// layers never pass more experts to prepare_for_compute() than the bank can hold.
+inline size_t nemochonk_lent_seed_count(size_t hot_count, int n_expert_used, int planned_slots) noexcept {
+    if (!hot_count || planned_slots <= 0) return 0u;
+    return std::min({hot_count, size_t(std::max(n_expert_used, 32)), size_t(planned_slots)});
+}
+
 }  // namespace tqllm
