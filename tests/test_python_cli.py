@@ -1,3 +1,4 @@
+import contextlib
 import json
 import io
 """The `tqllm` command (python/tqllm/cli.py) without a server binary or network: defaults, file choice, agent env."""
@@ -125,6 +126,161 @@ class Cli(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli.main(["frobnicate"])
 
+
+    # The model picker (#298): the cache scan, the menu in a terminal, no prompt otherwise, the remembered pick
+    def mac_cache(self):
+        """The real Mac cache of 12-21, with placeholder files: 3 models, each with its drafter beside it."""
+        d = cli.models_dir(); d.mkdir(parents=True, exist_ok=True)
+        (d / "Qwen3.8-27B-TQ_L-QSA.gguf").write_bytes(b"x" * 300)
+        (d / "Qwen3.8-27B-DFlash2-MLX-4bit.gguf").write_bytes(b"x" * 30)
+        for name in ("Qwen4-35B-A3B-MLX-mxfp4", "Qwen4-35B-A3B-DFlash2", "Muse-Glimmer-1.5-30B-MLX-q4",
+                     "Muse-Glimmer-1.5-30B-assistant"):
+            (d / name).mkdir()
+            (d / name / "config.json").write_text("{}")
+            (d / name / "model.safetensors").write_bytes(b"x" * 100)
+        (d / ".cache" / "huggingface").mkdir(parents=True)  # hf_hub_download's bookkeeping: skipped
+        (d / ".cache" / "huggingface" / "x.gguf").write_bytes(b"x")
+        return d
+
+    def picker(self, args=(), answers=("",), tty=True, mac=True):
+        out, asked = io.StringIO(), []
+        it = iter(answers)
+        def ask(prompt):
+            asked.append(prompt)
+            return next(it)
+        a = cli.choose_model(list(args), mac, ask=ask, out=out, tty=tty, default=cli.TQ_L_QSA)
+        return a, out.getvalue(), asked
+
+    def test_cache_scan_pairs_each_model_with_its_drafter(self):
+        d = self.mac_cache()
+        m = {e["name"]: e for e in cli.cached_models()}
+        self.assertEqual(sorted(m), ["Muse-Glimmer-1.5-30B-MLX-q4", "Qwen3.8-27B-TQ_L-QSA.gguf", "Qwen4-35B-A3B-MLX-mxfp4"])
+        self.assertEqual(m["Qwen3.8-27B-TQ_L-QSA.gguf"]["drafter"], d / "Qwen3.8-27B-DFlash2-MLX-4bit.gguf")
+        self.assertEqual(m["Qwen4-35B-A3B-MLX-mxfp4"]["drafter"], d / "Qwen4-35B-A3B-DFlash2")
+        self.assertEqual(m["Muse-Glimmer-1.5-30B-MLX-q4"]["drafter"], d / "Muse-Glimmer-1.5-30B-assistant")
+        self.assertEqual(m["Qwen3.8-27B-TQ_L-QSA.gguf"]["size"], 300)
+        self.assertEqual(m["Qwen4-35B-A3B-MLX-mxfp4"]["size"], 102)
+
+    def test_cache_scan_split_gguf_once_and_helpers_skipped(self):
+        d = cli.models_dir(); (d / "mixed").mkdir(parents=True)
+        for i in (1, 2):
+            (d / "mixed" / f"Qwen3.8-Flash-Next-tqLLM-0000{i}-of-00002.gguf").write_bytes(b"x" * 10)
+        (d / "flashnext-tokenizer.gguf").write_bytes(b"x")
+        (d / "mtp-blk48-iq4.gguf").write_bytes(b"x")
+        (d / "drafters").mkdir()
+        (d / cli.TQ_DRAFTER).write_bytes(b"x")
+        (d / cli.TQ34S).write_bytes(b"x")
+        m = {e["name"]: e for e in cli.cached_models()}
+        self.assertEqual(sorted(m), [cli.TQ34S, "Qwen3.8-Flash-Next-tqLLM.gguf"])
+        self.assertEqual(m["Qwen3.8-Flash-Next-tqLLM.gguf"]["size"], 20)
+        self.assertEqual(m["Qwen3.8-Flash-Next-tqLLM.gguf"]["path"].name, "Qwen3.8-Flash-Next-tqLLM-00001-of-00002.gguf")
+        self.assertEqual(m[cli.TQ34S]["drafter"], d / cli.TQ_DRAFTER)  # Linux layout: drafters/ subfolder
+
+    def test_picker_in_a_terminal_passes_model_and_drafter_and_remembers(self):
+        d = self.mac_cache()
+        a, text, asked = self.picker(answers=("3",))
+        self.assertIn("1) Muse-Glimmer-1.5-30B-MLX-q4", text)
+        self.assertIn("drafter Qwen4-35B-A3B-DFlash2", text)
+        self.assertIn("4) the default: " + cli.TQ_L_QSA, text)
+        self.assertEqual(asked, ["choose a model [2]: "])  # the default file is cached: preselected
+        self.assertEqual(a, ["--model", str(d / "Qwen4-35B-A3B-MLX-mxfp4"), "-md", str(d / "Qwen4-35B-A3B-DFlash2")])
+        # remembered: preselected and marked next time
+        a2, text2, asked2 = self.picker(answers=("",))
+        self.assertEqual(asked2, ["choose a model [3]: "])
+        self.assertIn("Qwen4-35B-A3B-MLX-mxfp4", [l for l in text2.splitlines() if "(last used)" in l][0])
+        self.assertEqual(a2, a)
+        # serve_args keeps the picked drafter and adds no second one (the default DFlash2 drafter is for GGUFs only)
+        s = cli.serve_args(a2, ram=48, download=self.fake, exists=self.published)
+        self.assertEqual((s.count("--model"), s.count("-md"), self.asked), (1, 1, []))
+        g, _, _ = self.picker(answers=("2",))
+        s = cli.serve_args(g, ram=48, download=self.fake, exists=self.published)
+        self.assertEqual(s.count("-md"), 1)
+        self.assertEqual(s[s.index("-md") + 1], str(d / "Qwen3.8-27B-DFlash2-MLX-4bit.gguf"))
+
+    def test_picker_default_entry_and_bad_input(self):
+        self.mac_cache()
+        a, text, asked = self.picker(answers=("9", "x", "4"))
+        self.assertEqual(a, [])  # the default: today's serve
+        self.assertEqual(len(asked), 3)
+        self.assertIn("type a number from 1 to 4", text)
+        self.assertEqual(cli.last_choice(), "default")
+        _, _, asked = self.picker(answers=("",))
+        self.assertEqual(asked, ["choose a model [4]: "])
+        with self.assertRaises(SystemExit):
+            self.picker(answers=("0", "0", "0"))
+
+    def test_no_prompt_without_a_terminal_or_with_a_model(self):
+        self.mac_cache()
+        cli.remember(str(cli.models_dir() / "Qwen4-35B-A3B-MLX-mxfp4"))
+        for args, tty in (([], False), (["--model", "/x.gguf"], True), (["--model=/x.gguf"], True), (["-m", "/x"], True),
+                          (["--qsa"], True), (["--flash-next"], True)):
+            a, text, asked = self.picker(args, tty=tty)
+            self.assertEqual((a, text, asked), ([], "", []), args)
+        # non-TTY serve arguments are exactly today's, a remembered pick notwithstanding
+        self.assertEqual(cli.serve_args([] + self.picker(tty=False)[0], ram=48, download=self.fake, exists=self.published),
+                         cli.serve_args([], ram=48, download=self.fake, exists=self.published))
+
+    def test_empty_cache_no_prompt(self):
+        self.assertEqual(self.picker()[0:3], ([], "", []))
+
+    def test_remembered_path_that_is_gone_is_ignored(self):
+        self.mac_cache()
+        cli.remember(str(cli.models_dir() / "Gone-7B.gguf"))
+        self.assertIsNone(cli.last_choice())
+        cli.last_choice_file().write_text("not json")
+        self.assertIsNone(cli.last_choice())
+        _, _, asked = self.picker()
+        self.assertEqual(asked, ["choose a model [2]: "])
+
+    def test_running_server_means_no_prompt(self):
+        self.mac_cache()
+        orig = cli.choose_model, cli.ensure_server, cli.start_background
+        prompted = []
+        cli.choose_model = lambda *a, **k: prompted.append(a) or []
+        cli.ensure_server = lambda port, start: orig[1](port, start, is_up=lambda p: True, out=io.StringIO())
+        cli.start_background = lambda *a, **k: self.fail("started a server")
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["serve"]), 0)
+        finally:
+            cli.choose_model, cli.ensure_server, cli.start_background = orig
+        self.assertEqual(prompted, [])
+
+    def test_serve_passes_the_pick_to_the_background_server(self):
+        seen = []
+        orig = cli.choose_model, cli.ensure_server, cli.start_background
+        cli.choose_model = lambda args, mac: ["--model", "/m.gguf"]
+        cli.ensure_server = lambda port, start: start(port) or True
+        cli.start_background = lambda p, mac, native, args=(): seen.append(list(args))
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.main(["serve", "--context", "8192"])
+        finally:
+            cli.choose_model, cli.ensure_server, cli.start_background = orig
+        self.assertEqual(seen, [["--context", "8192", "--model", "/m.gguf"]])
+
+    def test_models_command_lists_without_a_terminal(self):
+        self.mac_cache()
+        buf = io.StringIO()
+        self.assertEqual(cli.list_models(True, out=buf, default=cli.TQ_L_QSA), 0)
+        text = buf.getvalue()
+        for n in ("Muse-Glimmer-1.5-30B-MLX-q4", "Qwen3.8-27B-TQ_L-QSA.gguf", "Qwen4-35B-A3B-MLX-mxfp4", "the default"):
+            self.assertIn(n, text)
+        self.assertNotIn("DFlash2  ", text)
+
+    def test_linux_picked_model_from_the_cache_in_docker(self):
+        d = cli.models_dir(); (d / "drafters").mkdir(parents=True); (d / "mtp-vocab").mkdir()
+        for f in (cli.TQ_S, cli.TQ_DRAFTER, cli.TQ_VOCAB, "Other-7B.gguf"):
+            (d / f).write_bytes(b"x")
+        a, _, _ = self.picker(answers=("2",), mac=False)  # 1) Other-7B, 2) TQ_S, 3) default
+        self.assertEqual(a, ["--model", str(d / cli.TQ_S), "-md", str(d / cli.TQ_DRAFTER), "--draft-vocab", str(d / cli.TQ_VOCAB)])
+        c = cli.linux_command(a, vram=16, download=self.fake)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(c[c.index("--model") + 1], "/models/" + cli.TQ_S)
+        self.assertEqual(c[c.index("-md") + 1], "/models/" + cli.TQ_DRAFTER)
+        # the Linux default file picked: linux_plan's own arguments, unchanged
+        out = io.StringIO()
+        self.assertEqual(cli.choose_model([], False, ask=lambda p: "2", out=out, tty=True, default=cli.TQ_S), [])
 
     # Linux / NVIDIA (11-06): the model by the card's memory, Flash-Next on request, Docker or a native server
     def test_linux_24gb_gets_tq3_4s_drafter_and_vocab(self):
