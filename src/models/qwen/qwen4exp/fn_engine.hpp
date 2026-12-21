@@ -224,6 +224,9 @@ private:
     void draft_noise(uint32_t pos) {
         S().model_->set_draft_noise(S().temp_ > 0.f, S().seed_, pos, S().temp_, tqllm::flashnext::coupled_draft_log_cut(S().top_k_, S().top_p_));
     }
+    // Guarded single-layer bank refill shared by return_device_memory() and BankLedger ops.refill.
+    bool refill_layer_bank(int l, const std::vector<int> & top, size_t tail_count, bool split,
+                           bool full_res_needs_model_slots, bool log_slow = false);
 public:
     FlashNextEngine(const std::string & manifest, uint32_t context, int nslots, const FnConfig & options);
     // TQLLM_DEBUG=mem: where the device memory is (MiB); "other" = KV, QSA keys, recurrent state, CUDA context
@@ -233,7 +236,7 @@ public:
     // borrowed banks back, filled with the prompt's most-routed experts (Strata does the same)
     // after release_prefill (buffers freed, pool trimmed): the ledger rebuilds the borrowed banks; a bank that no longer
     // fits refills on its first use in decode
-    void refill_borrowed(bool before_catchup = false);
+    void refill_borrowed(bool before_catchup = false, bool try_lent = true);
     // the MTP bank rebuilt whole when a long prompt cleared it for its room (true when it was rebuilt)
     bool restore_mtp_bank();
     void arena_resize(size_t bytes);

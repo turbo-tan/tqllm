@@ -945,7 +945,8 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                     project_2mat_experts(u, d, expert_lat_h, expert_ids, 1, K, expert_down_b);
                 }
             } else {
-                const int bank_cap = bank->slots(mi);
+                const NemoChonkSlotPlanGuard plan_guard(*bank, mi);
+                const int bank_cap = plan_guard.cap;
                 const int tier_wave_cap = (host_tier_enabled_in_bank && host_tier)
                     ? std::max(K, host_tier->class_active_blocks(mi) / (host_tier_copy_back ? 2 : 1))
                     : bank_cap;

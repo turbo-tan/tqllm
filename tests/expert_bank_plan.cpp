@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -307,6 +308,60 @@ int main() {
         ok(b[1] == 128 && b[0] == 178 && b[2] == 256 && b[3] == 100, "waterfill: drains one full bank before touching the next");
         const auto c = tqllm::shrink_waterfill_caps(caps, floor, sb, 1000000);
         ok(c[0] == 128 && c[1] == 128 && c[2] == 128 && c[3] == 100, "waterfill: stops at floor and leaves below-floor untouched");
+    }
+    {   // #295: lent-bank refill headroom and hot-list deduplication/preservation across re-lends
+        const size_t slot_b = 4 * MB;
+        const size_t spare = 256 * MB;
+        const size_t exact = 32 * slot_b + tqllm::kExpertBankMaxPadding + spare;
+        ok(tqllm::can_refill_lent_bank(exact, slot_b, 32, spare), "can_refill_lent_bank: accepts exact bank + padding + spare");
+        ok(!tqllm::can_refill_lent_bank(exact - 1, slot_b, 32, spare), "can_refill_lent_bank: defers 1 byte below headroom");
+        ok(tqllm::can_refill_lent_bank(0, 0, 32, spare),
+           "can_refill_lent_bank: zero slot_bytes with positive slots passes");
+        ok(!tqllm::can_refill_lent_bank(SIZE_MAX, slot_b, 0, spare) &&
+           !tqllm::can_refill_lent_bank(SIZE_MAX, slot_b, -1, spare),
+           "can_refill_lent_bank: non-positive planned_slots defers");
+        ok(!tqllm::can_refill_lent_bank(SIZE_MAX, SIZE_MAX / 2, 4, spare),
+           "can_refill_lent_bank: rejects slot*bytes overflow cleanly");
+        ok(!tqllm::can_refill_lent_bank(SIZE_MAX, slot_b, 32, SIZE_MAX),
+           "can_refill_lent_bank: rejects need+spare overflow cleanly");
+
+        const auto m1 = tqllm::merge_lent_experts({5, 2, 5, -1}, {2, 9, 1, 9});
+        ok((m1 == std::vector<int>{5, 2, 9, 1}),
+           "merge_lent_experts: fresh hot first, preserves unseen previous, deduplicates and drops negatives");
+        const auto m2 = tqllm::merge_lent_experts({}, {7, 3});
+        ok((m2 == std::vector<int>{7, 3}), "merge_lent_experts: empty fresh preserves previous saved list");
+        const auto m3 = tqllm::merge_lent_experts({4, 8}, {});
+        ok((m3 == std::vector<int>{4, 8}), "merge_lent_experts: empty previous keeps fresh hot order");
+        const auto m4 = tqllm::merge_lent_experts({3, 1, 5, 0}, {0, 2, 4, 3}, 5);
+        ok((m4 == std::vector<int>{3, 1, 5, 0, 2}),
+           "merge_lent_experts: puts primary experts first, deduplicates, and truncates to cap");
+        ok(tqllm::merge_lent_experts({3, 1}, {2, 4}, 0).empty(),
+           "merge_lent_experts: cap 0 returns empty list");
+
+        // Adopted released banks report 0 from bank_bytes(l) (matching MixedExpertCache::bank_bytes):
+        // even with keep_free == spare, BankLedger's `free < keep_free + bank_bytes(l)` check passes
+        // (`300 MiB >= 256 MiB + 0`), so ops.refill itself must guard via can_refill_lent_bank().
+        size_t mock_free = 300 * MB;
+        int bank_bytes_calls = 0, refill_attempts = 0, built = 0;
+        tqllm::BankLedger::Ops ops;
+        ops.lru_layers = [] { return std::vector<int>{}; };
+        ops.bank_bytes = [&](int) { ++bank_bytes_calls; return size_t(0); };  // absent bank
+        ops.release = [](int) {};
+        ops.free_bytes = [&] { return mock_free; };
+        ops.refill = [&](int) {
+            ++refill_attempts;
+            if (!tqllm::can_refill_lent_bank(mock_free, slot_b, 32, spare)) return false;
+            mock_free -= 32 * slot_b;
+            ++built;
+            return true;
+        };
+        tqllm::BankLedger led(std::move(ops));
+        (void) led.borrow(0, tqllm::BorrowMode::Auto);
+        led.adopt(0);
+        led.buffers_released();
+        const int done_tight = led.refill(spare);
+        ok(done_tight == 0 && bank_bytes_calls == 1 && refill_attempts == 1 && built == 0,
+           "BankLedger adopted loan: bank_bytes==0 passes ledger keep_free check and defers via can_refill_lent_bank");
     }
     std::printf(fails ? "EXPERT_BANK_PLAN FAIL\n" : "EXPERT_BANK_PLAN PASS\n");
     return fails ? 1 : 0;

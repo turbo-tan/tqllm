@@ -565,10 +565,37 @@ void MixedExpertCache::set_layer_tiers(const std::vector<int> & floor, size_t ke
 int MixedExpertCache::plan_slots(int layer) {
     auto & s = *state_;
     if (const auto it = s.banks.find(layer); it != s.banks.end()) return it->second->cap;
-    s.choose_cap(layer);
     if (s.planned.empty()) s.planned.resize(size_t(s.layers));
+    s.choose_cap(layer);
     s.planned[size_t(layer)] = 1;
     return s.cap_of(layer);
+}
+void MixedExpertCache::unplan_slots(int layer) noexcept {
+    auto & s = *state_;
+    if (layer < 0 || layer >= s.layers) return;
+    if (size_t(layer) < s.planned.size()) s.planned[size_t(layer)] = 0;
+    if (!s.banks.count(layer) && !s.layer_cap.empty() && size_t(layer) < s.layer_target.size())
+        s.layer_cap[size_t(layer)] = s.layer_target[size_t(layer)];
+}
+void MixedExpertCache::rollback_refill(int layer) noexcept {
+    (void) cudaGetLastError();
+    auto & s = *state_;
+    if (const auto it = s.banks.find(layer); it != s.banks.end()) {
+        try { s.wait_misses_impl(); } catch (...) { (void) cudaGetLastError(); }
+        try { s.drip_quiesce(); } catch (...) { (void) cudaGetLastError(); }
+        try { s.restore_bank_host_tier(layer, *it->second); } catch (...) {}
+        if (cudaDeviceSynchronize() == cudaSuccess) {
+            for (int id : it->second->ids) if (id >= 0) ++s.counters.evictions;
+            s.refill_queue.erase(layer);
+            if (s.active == layer) s.active = -1;
+            ++s.counters.bank_drops;
+            it->second->synced = true;
+            s.banks.erase(it);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    unplan_slots(layer);
 }
 int MixedExpertCache::temporary_bank_slots(int layer, int max_slots) const {
     const auto & s = *state_;

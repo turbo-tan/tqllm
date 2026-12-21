@@ -167,13 +167,6 @@ void test_hot_preserving_prefill_lots() {
           "borrowed plan marks cold non-tail_hot lots as cold scans and hot refill lots as warm");
 }
 
-void test_merge_refill() {
-    using namespace tqllm;
-    const auto merged = ds41_merge_refill_experts({10, 11, 12}, {11, 5, 6, 10, 7}, 5);
-    const std::vector<int> want{10, 11, 12, 5, 6};
-    check(merged == want, "refill merge prioritizes tail_hot then prev_hot without duplicates");
-}
-
 // The borrow that owns the hot lists is moved after the ledger is built (spec_prefill_begin assigns it into the
 // session): the ledger callbacks must still see the lists the prefill writes later (ASan: no use after scope).
 void test_ledger_survives_moved_borrow() {
@@ -1777,29 +1770,17 @@ void test_gb10_unified_memory_and_prefix_rules() {
 }
 
 void test_lent_bank_refill_headroom() {
-    using tqllm::ds41_can_refill_lent_bank;
+    using tqllm::can_refill_lent_bank;
     using tqllm::kDs41BorrowSpare;
-    using tqllm::kExpertBankMaxPadding;
     constexpr size_t MiB = size_t(1) << 20;
     const size_t slot_b = 13 * MiB;
     const int slots = 66;  // ~858 MiB bank
-    const size_t bank_need = slot_b * size_t(slots) + kExpertBankMaxPadding;
 
-    // Defer refill when transient vision buffers leave less than bank_need + kDs41BorrowSpare free,
-    // and allow refill once freeing them restores headroom.
-    check(!ds41_can_refill_lent_bank(bank_need + kDs41BorrowSpare - 1, slot_b, slots),
-          "can_refill_lent_bank defers when free VRAM is 1 byte short of bank + borrow spare");
-    check(ds41_can_refill_lent_bank(bank_need + kDs41BorrowSpare, slot_b, slots),
-          "can_refill_lent_bank allows refill at exact bank + borrow spare boundary");
-    check(!ds41_can_refill_lent_bank(950 * MiB, slot_b, slots),
+    // DS41 uses shared can_refill_lent_bank() with kDs41BorrowSpare (256 MiB).
+    check(!can_refill_lent_bank(950 * MiB, slot_b, slots, kDs41BorrowSpare),
           "can_refill_lent_bank defers 858 MiB bank when only 950 MiB is free");
-    check(ds41_can_refill_lent_bank(1250 * MiB, slot_b, slots),
+    check(can_refill_lent_bank(1250 * MiB, slot_b, slots, kDs41BorrowSpare),
           "can_refill_lent_bank allows 858 MiB bank once 300 MiB of vision buffers are freed");
-    check(ds41_can_refill_lent_bank(0, 0, slots) && ds41_can_refill_lent_bank(0, slot_b, 0),
-          "can_refill_lent_bank handles unbanked/zero-size layers safely");
-    check(!ds41_can_refill_lent_bank(std::numeric_limits<size_t>::max(),
-                                     std::numeric_limits<size_t>::max() / 2, 4),
-          "can_refill_lent_bank rejects overflowing slot_bytes * planned_slots");
 }
 }  // namespace
 
@@ -1808,7 +1789,6 @@ int main() {
     test_candidate_stride();
     test_unbuilt_borrow_selection();
     test_hot_preserving_prefill_lots();
-    test_merge_refill();
     test_ledger_survives_moved_borrow();
     test_tail_hot_across_windows();
     test_slot_weights();

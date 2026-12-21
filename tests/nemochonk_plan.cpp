@@ -937,6 +937,18 @@ int main() {
               "full_disjoint: disabled when true_partial_ram (NVMe spill)");
     }
 
+    // 14. Vision-lent bank tiered low-cap seed clamping (#295).
+    {
+        check(nemochonk_lent_seed_count(40u, 8, 16) == 16u,
+              "vision_refill: clamps seed count to planned_slots when tiered cap < 32");
+        check(nemochonk_lent_seed_count(40u, 8, 64) == 32u,
+              "vision_refill: seeds up to max(n_expert_used, 32) when bank has room");
+        check(nemochonk_lent_seed_count(40u, 48, 64) == 40u,
+              "vision_refill: never exceeds hot_count when n_expert_used > hot_count");
+        check(nemochonk_lent_seed_count(0u, 8, 32) == 0u && nemochonk_lent_seed_count(10u, 8, 0) == 0u,
+              "vision_refill: zero hot experts or zero planned slots returns 0");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

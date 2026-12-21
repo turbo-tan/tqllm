@@ -1186,22 +1186,6 @@ inline Ds41PrefillLots ds41_plan_prefill_lots(const std::vector<std::vector<int>
     return out;
 }
 
-// Merge prompt-tail hot experts (highest priority) with earlier decode-warmed experts up to `cap` unique IDs.
-inline std::vector<int> ds41_merge_refill_experts(const std::vector<int> &tail_hot,
-                                                  const std::vector<int> &prev_hot,
-                                                  int cap) {
-    std::vector<int> merged;
-    if (cap <= 0) return merged;
-    merged.reserve(size_t(cap));
-    auto add = [&](int e) {
-        if (int(merged.size()) >= cap) return;
-        if (std::find(merged.begin(), merged.end(), e) == merged.end()) merged.push_back(e);
-    };
-    for (int e : tail_hot) add(e);
-    for (int e : prev_hot) add(e);
-    return merged;
-}
-
 // Per-layer bank weights from a "<model>.slots" line (comma-separated counts fitted on a route trace): the raw counts,
 // at least 1 each, so their ratios split the expert budget. Empty: no line, or one for another layer count.
 inline std::vector<double> ds41_slot_weights(const std::string &text, int layers) {
@@ -1251,7 +1235,7 @@ inline std::vector<int> ds41_take_live_sublot(const std::vector<int> &planned_lo
 inline std::vector<int> ds41_update_tail_hot(const std::vector<int> &prev, const std::vector<int> &window_hot,
                                              int window_tokens, int cap) {
     if (window_tokens >= kDs41PlanTailTokens) return window_hot;
-    return ds41_merge_refill_experts(window_hot, prev, cap);
+    return merge_lent_experts(window_hot, prev, size_t(std::max(0, cap)));
 }
 
 // Hot experts one prefill borrow remembers per layer. Owned jointly by the borrow and the ledger callbacks, so moving
@@ -1286,8 +1270,9 @@ inline BankLedger::Ops ds41_ledger_ops(std::shared_ptr<Ds41BorrowHot> hot, Ds41B
         const std::vector<int> none;
         const auto t = hot->tail.find(l);
         const auto s = hot->saved.find(l);
-        const auto merged = ds41_merge_refill_experts(t != hot->tail.end() ? t->second : none,
-                                                      s != hot->saved.end() ? s->second : none, h.refill_cap(l));
+        const auto merged = merge_lent_experts(t != hot->tail.end() ? t->second : none,
+                                               s != hot->saved.end() ? s->second : none,
+                                               size_t(std::max(0, h.refill_cap(l))));
         return !merged.empty() && h.reload(l, merged);
     };
     return ops;
@@ -1442,20 +1427,6 @@ inline int ds41_super_prefill_step_tokens(int wpos, size_t remaining, int logica
         n = logical_win_cap;
     }
     return n;
-}
-
-// True when enough device VRAM is free to rebuild a lent layer's full expert bank without
-// triggering MixedExpertCache's OOM-eviction loop against healthy resident banks.
-inline bool ds41_can_refill_lent_bank(size_t free_bytes, size_t slot_bytes, int planned_slots,
-                                      size_t spare_bytes = kDs41BorrowSpare) noexcept {
-    if (!slot_bytes || planned_slots <= 0) return true;
-    const size_t slots = size_t(planned_slots);
-    if (slot_bytes > std::numeric_limits<size_t>::max() / slots) return false;
-    const size_t bank_b = slot_bytes * slots;
-    if (bank_b > std::numeric_limits<size_t>::max() - kExpertBankMaxPadding) return false;
-    const size_t need = bank_b + kExpertBankMaxPadding;
-    if (need > std::numeric_limits<size_t>::max() - spare_bytes) return false;
-    return free_bytes >= need + spare_bytes;
 }
 
 }  // namespace tqllm

@@ -324,15 +324,8 @@ int Ds41Cuda::lend_device_memory(size_t bytes) {
     for (int l : bank->banks_lru()) {
         if (device_free_bytes() >= bytes) break;
         if (!bank->bank_ready(l)) continue;
-        auto hot = bank->hot_resident_experts(l);
-        if (auto it = vision_lent.find(l); it == vision_lent.end() || it->second.empty()) {
-            vision_lent[l] = std::move(hot);
-        } else if (!hot.empty()) {
-            for (int e : it->second) {
-                if (std::find(hot.begin(), hot.end(), e) == hot.end()) hot.push_back(e);
-            }
-            it->second = std::move(hot);
-        }
+        vision_lent[l] = merge_lent_experts(bank->hot_resident_experts(l), vision_lent[l],
+                                            size_t(std::max(0, bank->slots(l))));
         bank->queue_refill(l, {});
         bank->release_bank(l);
         ++lent;
@@ -346,36 +339,29 @@ void Ds41Cuda::return_device_memory() noexcept {
         vision_lent.clear();
         return;
     }
-    try {
-        (void)cudaDeviceSynchronize();
-        for (auto it = vision_lent.begin(); it != vision_lent.end();) {
-            const int l = it->first;
-            const auto &hot = it->second;
-            if (bank->bank_ready(l) || hot.empty()) {
-                it = vision_lent.erase(it);
-                continue;
-            }
+    (void)cudaDeviceSynchronize();
+    for (auto it = vision_lent.begin(); it != vision_lent.end();) {
+        const int l = it->first;
+        const auto &hot = it->second;
+        if (bank->bank_ready(l) || hot.empty()) {
+            it = vision_lent.erase(it);
+            continue;
+        }
+        try {
             const size_t sb = (l >= 0 && size_t(l) < layer_slot_bytes.size()) ? layer_slot_bytes[size_t(l)] : 0u;
-            const int ps = (l >= 0 && size_t(l) < layer_planned_slots.size()) ? layer_planned_slots[size_t(l)] : 0;
-            if (!ds41_can_refill_lent_bank(device_free_bytes(), sb, ps)) {
+            const int ps = (l >= 0 && size_t(l) < layer_planned_slots.size() && layer_planned_slots[size_t(l)] > 0)
+                               ? layer_planned_slots[size_t(l)]
+                               : ((l >= 0 && l < bank->layers()) ? bank->slots(l) : 0);
+            if (!can_refill_lent_bank(device_free_bytes(), sb, ps, kDs41BorrowSpare)) {
                 ++it;
                 continue;
             }
-            try {
-                seed_refill(l, hot);
-            } catch (...) {
-                (void)cudaGetLastError();
-                if (bank->bank_ready(l)) {
-                    try { bank->release_bank(l); } catch (...) {}
-                }
-                throw;
-            }
+            seed_refill(l, hot);
             it = vision_lent.erase(it);
+        } catch (...) {
+            bank->rollback_refill(l);
+            break;
         }
-    } catch (...) {
-        // Clear any non-sticky CUDA error; remaining lent layers either refill on a follow-up
-        // return_device_memory() once transient image buffers are freed, or fall back to lazy rebuild.
-        (void)cudaGetLastError();
     }
 }
 

@@ -1399,11 +1399,6 @@ int main() {
         check(ranked == std::vector<int>({3, 1, 5, 0}),
               "bank_experts_tail prioritizes prompt-tail active experts (3,1,5) over stale total-count peaks (0)");
 
-        const std::vector<int> prev_held{0, 2, 4, 3};
-        const auto merged = merge_tail_refill_experts(ranked, prev_held, 5);
-        check(merged == std::vector<int>({3, 1, 5, 0, 2}),
-              "merge_tail_refill_experts puts tail experts first, deduplicates, and preserves warm fallback up to cap");
-
         const auto p_sc = select_refill_policy(false, false, false, true);
         const auto hi_tail = plan_refill(96, 30, p_sc);
         check(hi_tail.now == 24 && hi_tail.later == 72,
@@ -1426,6 +1421,16 @@ int main() {
         const auto full_res = plan_refill(96, 20, select_refill_policy(false, false, true, true));
         check(full_res.now == 96 && full_res.later == 0,
               "full-resident single GPU reloads full held set immediately");
+
+        // #295: lent-bank refill headroom keeps small-card single-slot tier margin and 256 MiB elsewhere (--np > 1)
+        const size_t MB = size_t(1) << 20;
+        check(lent_refill_keep_bytes(false, 1, 128, 256, false) == 256 * MB &&
+              lent_refill_keep_bytes(false, 4, 128, 256, false) == 256 * MB &&
+              lent_refill_keep_bytes(true, 1, 256, 256, false) == 256 * MB &&
+              lent_refill_keep_bytes(true, 1, 128, 256, false) == 512 * MB &&
+              lent_refill_keep_bytes(true, 1, 256, 256, true) == 512 * MB &&
+              lent_refill_keep_bytes(true, 2, 128, 256, false) == 256 * MB,
+              "lent_refill_keep_bytes matches small-card single-slot tier keep and uses 256 MiB elsewhere (--np > 1)");
     }
     {   // Volta sm_70 small-card defaults: next-layer guess prefetch off, tau 0.80 for <=256 experts
         check(!next_layer_prefetch(70, true) && next_layer_prefetch(70, false) && next_layer_prefetch(86, true) && next_layer_prefetch(120, true),

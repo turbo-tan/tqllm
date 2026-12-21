@@ -3,6 +3,7 @@
 // other layers' banks, and leaves the 256 MB the decode's lazy state needs; regrow() brings it back to the target. Without
 // tiers the same refill takes that room (3090 after a 30K prompt: 75 MB free, out of memory in decode), and where even
 // that is short it evicts other layers' banks (each step one bank evicted the next: 67 -> 4.9 tok/s).
+#include "expert_bank_plan.hpp"
 #include "tq3_expert_cache.hpp"
 #include "device_cap.h"
 #include <cstdio>
@@ -18,8 +19,9 @@ static void expect(bool ok, const char * what) { if (!ok) { std::printf("FAIL %s
 
 int main() {
     // the scenarios fill the device's free memory; on a GPU that shares system memory (GB10) that is the host's memory
-    {   int dev = 0, shared = 0; cudaGetDevice(&dev);
-        if (cudaDeviceGetAttribute(&shared, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && shared) {
+    {   int dev = 0, shared = 0, integrated = 0; cudaGetDevice(&dev);
+        if ((cudaDeviceGetAttribute(&shared, cudaDevAttrPageableMemoryAccessUsesHostPageTables, dev) == cudaSuccess && shared) ||
+            (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess && integrated)) {
             std::printf("expert slot tiers: skipped (device memory is system memory)\n"); return 77; } }
     // the scenarios fill a 2 GB device (device_cap.h): on the real one the desktop sharing the card frees and retakes tens
     // of MB while it is full, more than the few slots the even split and the regrow margin are checked to
@@ -121,6 +123,46 @@ int main() {
     int s0 = 0; bool kept0 = false, grow0 = false, bytes0 = false; size_t free0 = 0;
     scenario(false, s0, kept0, grow0, bytes0, free0);
     expect(!kept0 || free0 < (size_t(240) << 20), "control (no tiers): the same refill takes the decode's room or evicts a bank");
+    {   // #295: unplan_slots() clears a deferred tight-VRAM plan_slots() and restores target cap so a later
+        // prepare() after memory frees rebuilds at full target instead of a stale cramped cap, and
+        // can_refill_lent_bank() avoids OOM bank cannibalization while transient vision buffers hold VRAM.
+        MixedExpertCache cache(layers, experts, hidden, ff, target, size_t(4) << 30, source, nullptr);
+        cache.set_layer_slots(std::vector<int>(layers, target)); cache.set_layer_tiers(std::vector<int>(layers, floor));
+        for (int l = 0; l < layers; ++l) { cache.prepare(l, all); cache.wait_misses(); }
+        const size_t per = cache.bank_layout(1).block, margin = size_t(256) << 20;
+        cache.release_bank(1);
+        size_t fr = 0, tot = 0; check(cudaMemGetInfo(&fr, &tot));
+        // Tight VRAM below floor + padding + margin: plan_slots() clamps to floor, can_refill_lent_bank() defers,
+        // and unplan_slots() must restore target cap so a subsequent direct prepare(1, all) succeeds with drops_oom == 0.
+        const size_t tight_leave = margin / 2;
+        void * hog = nullptr; check(cudaMalloc(&hog, fr - tight_leave));
+        const int cramped = cache.plan_slots(1);
+        check(cudaMemGetInfo(&fr, &tot));
+        const bool can_tight = can_refill_lent_bank(fr, per, cramped, margin);
+        cache.unplan_slots(1);
+        const int restored_cap = cache.slots(1);
+        expect(cramped == floor && !can_tight && restored_cap == target && cache.stats().drops_oom == 0,
+               "#295: tight-VRAM deferral via can_refill_lent_bank + unplan_slots restores target cap with 0 OOM drops");
+        check(cudaFree(hog));
+        check(cudaMemGetInfo(&fr, &tot));
+        expect(can_refill_lent_bank(fr, per, target, margin), "#295: full target fits once transient buffer is freed");
+        cache.prepare(1, all); cache.wait_misses();
+        expect(cache.bank_ready(1) && cache.slots(1) == target && cache.bank_ready(0) && cache.bank_ready(2) &&
+               cache.bank_ready(3) && cache.stats().drops_oom == 0,
+               "#295: direct prepare after unplan_slots rebuilds full target bank with 0 OOM drops");
+
+        // Post-bank-creation rollback: rollback_refill() releases a partially built cramped bank BEFORE unplan_slots()
+        // so the layer's target cap is restored instead of remaining pinned at partial_cap.
+        cache.release_bank(1);
+        check(cudaMemGetInfo(&fr, &tot));
+        check(cudaMalloc(&hog, fr - (margin + size_t(floor) * per + kExpertBankMaxPadding + (size_t(4) << 20))));
+        const int partial_cap = cache.plan_slots(1);
+        cache.prepare(1, std::vector<int>(all.begin(), all.begin() + partial_cap)); cache.wait_misses();
+        check(cudaFree(hog));
+        cache.rollback_refill(1);
+        expect(partial_cap < target && !cache.bank_ready(1) && cache.slots(1) == target,
+               "#295: rollback_refill releases partial cramped bank before unplan_slots and restores target cap");
+    }
     std::printf("expert slot tiers: %s (tiers %d slots %zu MB free; control kept=%d %zu MB free)\n", failures ? "FAIL" : "PASS", s1, free1 >> 20, int(kept0), free0 >> 20);
     return failures ? 1 : 0;
 }
