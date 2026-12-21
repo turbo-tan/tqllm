@@ -949,6 +949,124 @@ int main() {
               "vision_refill: zero hot experts or zero planned slots returns 0");
     }
 
+    // 15. Pure CUDA-free DSA graph bucket/split plan & bounded LRU + bank-invalidation graph tracker (#311 step 1).
+    {
+        // Dense < 512: constant non-split plan.
+        const auto p10 = nemochonk_dsa_graph_plan(10, 1, 2048, 32768, 16, 256, true, true);
+        const auto p11 = nemochonk_dsa_graph_plan(11, 1, 2048, 32768, 16, 256, true, true);
+        check(!p10.sparse && p10.mqa_splits == 0 && p10.seq_stride == 0 && !p10.use_mb && p10 == p11,
+              "dsa_graph_plan: dense < 512 stays constant with mqa_splits=0");
+
+        // Dense 512..1023 buckets cleanly at 512 (8 splits) before stepping to 1024 (16 splits).
+        const auto p520 = nemochonk_dsa_graph_plan(519, 1, 2048, 32768, 16, 256, true, true);
+        const auto p600 = nemochonk_dsa_graph_plan(599, 1, 2048, 32768, 16, 256, true, true);
+        check(!p520.sparse && p520.mqa_splits == 8 && p520.max_sel_override == 512 && !p520.use_mb && p520 == p600,
+              "dsa_graph_plan: dense 512..1023 buckets into constant 512 / 8 MQA splits");
+        const auto p1100 = nemochonk_dsa_graph_plan(1099, 1, 2048, 32768, 16, 256, true, true);
+        check(!p1100.sparse && p1100.mqa_splits == 16 && p1100.max_sel_override == 1024 && !p1100.use_mb,
+              "dsa_graph_plan: dense >= 1024 caps n=1 MQA splits at 16");
+
+        // Verify n=4 in dense >= 1024 uses 12 splits; n=8 uses 8 splits.
+        const auto p_v4 = nemochonk_dsa_graph_plan(1200, 4, 2048, 32768, 16, 256, true, true);
+        const auto p_v8 = nemochonk_dsa_graph_plan(1200, 8, 2048, 32768, 16, 256, true, true);
+        check(p_v4.mqa_splits == 12 && p_v8.mqa_splits == 8,
+              "dsa_graph_plan: verify widths n=4,8 match MQA split caps");
+
+        // Sparse transition (top_k = 2048, bucket 4096): constant key across 2048..4095.
+        const auto ps1 = nemochonk_dsa_graph_plan(2048, 1, 2048, 32768, 16, 256, true, true);
+        const auto ps2 = nemochonk_dsa_graph_plan(3999, 1, 2048, 32768, 16, 256, true, true);
+        check(ps1.sparse && ps1.seq_stride == 4096 && !ps1.use_mb && ps1.mqa_splits == 16 && ps1 == ps2,
+              "dsa_graph_plan: sparse <= 4096 uses single 4096-aligned bucket");
+
+        // Sparse > 4096: enables multi-block radix topk and aligns seq_stride to 4096, clamped at capacity.
+        const auto pb1 = nemochonk_dsa_graph_plan(4096, 1, 2048, 32768, 16, 256, true, true);
+        const auto pb2 = nemochonk_dsa_graph_plan(8100, 4, 2048, 32768, 16, 256, true, true);
+        const auto pcap = nemochonk_dsa_graph_plan(4096, 1, 2048, 5000, 16, 256, true, true);
+        check(pb1.sparse && pb1.use_mb && pb1.seq_stride == 8192,
+              "dsa_graph_plan: pos=4096,n=1 aligns stride to 8192 with multi-block topk");
+        check(pb2 == pb1 || (pb2.seq_stride == 8192 && pb2.mqa_splits == 12 && pb2.use_mb),
+              "dsa_graph_plan: verify n=4 shares 8192 bucket stride");
+        check(pcap.seq_stride == 5000 && pcap.use_mb,
+              "dsa_graph_plan: clamps stride bucket to capacity");
+
+        // Straddling top_k while pos+n > 4096 (pos + 1 <= top_k < pos + n): keep use_mb=false so -1 padding matches 1b.
+        const auto p_straddle = nemochonk_dsa_graph_plan(4094, 4, 4095, 32768, 16, 256, true, true);
+        check(p_straddle.sparse && !p_straddle.use_mb,
+              "dsa_graph_plan: block straddling top_k keeps single-block topk");
+
+        // Graph tracker: Warmup -> Capture -> Replay, bounded <= kMaxDecodeGraphs (8), bank_gen invalidates all.
+        NemoChonkDecodeGraphTracker tr;
+        std::vector<uint64_t> gens_a = {1u, 1u, 1u};
+        NemoChonkDecodeGraphKey k1{};
+        k1.n = 1;
+        k1.seq_stride = 4096;
+
+        int slot = -1;
+        check(tr.step(k1, gens_a, slot) == NemoChonkGraphAction::Warmup && slot == -1,
+              "graph_tracker: 1st call runs eager warmup");
+        check(tr.step(k1, gens_a, slot) == NemoChonkGraphAction::Capture && slot == 0 && tr.live_count() == 1,
+              "graph_tracker: 2nd call captures into slot 0");
+        check(tr.step(k1, gens_a, slot) == NemoChonkGraphAction::Replay && slot == 0 && tr.live_count() == 1,
+              "graph_tracker: 3rd call replays slot 0");
+
+        // Fill > kMaxDecodeGraphs (12 distinct keys): live_count never exceeds kMaxDecodeGraphs (8).
+        for (int i = 2; i <= 12; ++i) {
+            NemoChonkDecodeGraphKey ki{};
+            ki.n = i;
+            int s = -1;
+            check(tr.step(ki, gens_a, s) == NemoChonkGraphAction::Warmup, "graph_tracker: new key warms up");
+            check(tr.step(ki, gens_a, s) == NemoChonkGraphAction::Capture && s >= 0 &&
+                      s < NemoChonkDecodeGraphTracker::kMaxDecodeGraphs,
+                  "graph_tracker: capture stays within bounded slot table");
+            check(tr.live_count() <= size_t(NemoChonkDecodeGraphTracker::kMaxDecodeGraphs),
+                  "graph_tracker: live_count stays <= kMaxDecodeGraphs");
+        }
+        check(tr.live_count() == size_t(NemoChonkDecodeGraphTracker::kMaxDecodeGraphs),
+              "graph_tracker: table reaches exact bounded cap");
+
+        // Pure graph eligibility predicate: all conditions required.
+        check(nemochonk_can_graph_step(false, false, 1, 1, 8, false, false, true, true),
+              "can_graph_step: plain decode pos=1 resident eligible");
+        check(nemochonk_can_graph_step(false, false, 512, 8, 8, false, false, true, true),
+              "can_graph_step: verify width 8 resident eligible");
+        check(!nemochonk_can_graph_step(true, false, 1, 1, 8, false, false, true, true),
+              "can_graph_step: prefill excluded");
+        check(!nemochonk_can_graph_step(false, true, 1, 1, 8, false, false, true, true),
+              "can_graph_step: capture buffer call excluded");
+        check(!nemochonk_can_graph_step(false, false, 0, 1, 8, false, false, true, true),
+              "can_graph_step: pos=0 recurrent reset excluded");
+        check(!nemochonk_can_graph_step(false, false, 1, 9, 8, false, false, true, true),
+              "can_graph_step: n > verify_max excluded");
+        check(!nemochonk_can_graph_step(false, false, 1, 1, 8, true, false, true, true),
+              "can_graph_step: disabled excluded");
+        check(!nemochonk_can_graph_step(false, false, 1, 1, 8, false, true, true, true),
+              "can_graph_step: nc_place_trace excluded");
+        check(!nemochonk_can_graph_step(false, false, 1, 1, 8, false, false, false, true),
+              "can_graph_step: missing pos buffer excluded");
+        check(!nemochonk_can_graph_step(false, false, 1, 1, 8, false, false, true, false),
+              "can_graph_step: partial-bank / non-resident excluded");
+
+        // Any bank generation change (loan, refill, rollback, shrink) drops ALL live graphs immediately.
+        const std::vector<uint64_t> gens_b = {1u, 2u, 1u};
+        check(tr.step(k1, gens_b, slot) == NemoChonkGraphAction::Warmup && tr.live_count() == 0 &&
+                  tr.invalidations() == 1u,
+              "graph_tracker: bank_gen bump clears all live graphs and increments invalidations");
+        check(tr.step(k1, gens_b, slot) == NemoChonkGraphAction::Capture && tr.live_count() == 1,
+              "graph_tracker: cleanly re-captures after bank change");
+        const uint64_t caps_before = tr.captures();
+        tr.abort_capture(slot);
+        check(tr.live_count() == 0 && tr.captures() + 1u == caps_before,
+              "graph_tracker: abort_capture frees slot and rolls back capture counter");
+        check(tr.step(k1, gens_b, slot) == NemoChonkGraphAction::Capture && tr.live_count() == 1,
+              "graph_tracker: slot reusable after abort_capture");
+        tr.invalidate();
+        check(tr.live_count() == 0 && tr.invalidations() == 2u,
+              "graph_tracker: explicit invalidate clears all live graphs");
+        tr.invalidate();
+        check(tr.invalidations() == 2u,
+              "graph_tracker: explicit invalidate when already empty is a no-op");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

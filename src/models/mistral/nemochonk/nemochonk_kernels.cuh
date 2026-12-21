@@ -121,12 +121,12 @@ inline constexpr int kDsaMqaSplitStride = 256 + 4;  // 16-byte aligned floats pe
 // Append K/V (BF16) and Indexer K (BF16) for positions [pos, pos + n).
 void dsa_kv_write(const float * k_in, const float * v_in, const float * ik_in,
                   __nv_bfloat16 * k_cache, __nv_bfloat16 * v_cache, __nv_bfloat16 * ik_cache,
-                  int head_dim, int idx_dim, int pos, int n, cudaStream_t s);
+                  int head_dim, int idx_dim, int pos, int n, cudaStream_t s, const int * d_pos = nullptr);
 
 // Dense causal NoPE MQA (used when pos + n <= top_k).
 void dsa_dense_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                    float * out, int n_head, int head_dim, int pos, int n, float scale, cudaStream_t s,
-                   float * split_scratch = nullptr);
+                   float * split_scratch = nullptr, const int * d_pos = nullptr, int max_sel_override = 0);
 
 // DSA Lightning Indexer: compute causal scores [n, seq_len] and exact top-K indices [n, top_k].
 // `scores_buf` must have at least `n * seq_len` floats (where seq_len = pos + n).
@@ -134,12 +134,13 @@ void dsa_dense_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bf
 void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * ik_cache,
                       float * scores_buf, int * topk_ids,
                       int idx_n_head, int idx_dim, int pos, int n, int top_k, cudaStream_t s,
-                      uint32_t * topk_scratch = nullptr);
+                      uint32_t * topk_scratch = nullptr, const int * d_pos = nullptr,
+                      int seq_stride = 0, int force_use_mb = -1);
 
 // Sparse NoPE MQA over top-K selected key indices [n, top_k] (falls back to dense prefix for tokens with pos+t+1 <= top_k).
 void dsa_sparse_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                     const int * topk_ids, float * out,
                     int n_head, int head_dim, int pos, int n, int top_k, float scale, cudaStream_t s,
-                    float * split_scratch = nullptr);
+                    float * split_scratch = nullptr, const int * d_pos = nullptr, int max_sel_override = 0);
 
 }  // namespace tqllm::nemochonk_cuda

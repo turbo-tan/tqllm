@@ -236,6 +236,7 @@ int NemoChonkCuda::lend_device_memory(size_t bytes) {
         bank->release_bank(l);
         ++lent;
     }
+    if (lent > 0) clear_decode_graphs();
     return lent;
 }
 
@@ -244,6 +245,7 @@ void NemoChonkCuda::return_device_memory() noexcept {
         vision_lent.clear();
         return;
     }
+    clear_decode_graphs();
     const NemoChonkScopedDevice dev_guard(owner_dev);
     (void)cudaDeviceSynchronize();
     trim_cuda_mempool();
@@ -1238,12 +1240,25 @@ void nemochonk_calibrate_cpu_lane(Engine & engine) {
 }
 
 void nemochonk_fit_host_tier(Engine & engine) {
-    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->fit_host_tier();
+    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) {
+        nc->fit_host_tier();
+        nc->preload_full_banks();
+    }
 }
 
 int nemochonk_bank_capacity(const Engine & engine, int layer) {
     if (const auto * nc = dynamic_cast<const NemoChonkCuda *>(&engine)) return nc->bank_capacity_for_layer(layer);
     return 0;
+}
+
+bool nemochonk_bank_full(const Engine & engine, int layer) {
+    if (const auto * nc = dynamic_cast<const NemoChonkCuda *>(&engine)) return nc->bank_full_for_layer(layer);
+    return false;
+}
+
+NemoChonkGraphStats nemochonk_decode_graph_stats(const Engine & engine) {
+    if (const auto * nc = dynamic_cast<const NemoChonkCuda *>(&engine)) return nc->decode_graph_stats();
+    return {};
 }
 
 }  // namespace tqllm
