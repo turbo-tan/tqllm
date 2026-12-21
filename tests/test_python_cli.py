@@ -1,9 +1,12 @@
-import json
+import contextlib
 import io
+import json
 """The `tqllm` command (python/tqllm/cli.py) without a server binary or network: defaults, file choice, agent env."""
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -215,6 +218,62 @@ class Cli(unittest.TestCase):
 
     def test_stop_without_a_started_server(self):
         self.assertEqual(cli.stop_server(), 1)
+
+    def test_second_start_waits_for_the_loading_server(self):
+        """Two `tqllm` while the model loads: the second start's pid replaced the first one's, so stop missed the server."""
+        p = self.spawn("import time\nprint('up', flush=True)\ntime.sleep(60)")
+        polls, started = [], []
+
+        def up(port):
+            polls.append(port)
+            return len(polls) > 2
+        self.assertFalse(cli.ensure_server(8086, lambda port: started.append(port), is_up=up, poll=0.0, out=io.StringIO()))
+        self.assertEqual(started, [])
+        self.assertEqual((Path(self.tmp.name) / "server.pid").read_text(), str(p.pid))
+
+    def test_loading_server_that_dies_is_reported(self):
+        alive = [7, 7, None]
+        with self.assertRaises(SystemExit):
+            cli.ensure_server(8086, lambda p: self.fail("started a server"), is_up=lambda p: False, poll=0.0,
+                              out=io.StringIO(), recorded=lambda p: alive.pop(0))
+
+    def test_stale_record_of_another_program_is_ignored(self):
+        cli.pid_file(8086).write_text(str(os.getpid()))
+        self.assertIsNone(cli.recorded_server(8086, command=lambda pid: "/usr/bin/vim notes.txt"))
+        self.assertEqual(cli.recorded_server(8086, command=lambda pid: "/x/tqserve --port 8086"), os.getpid())
+
+    def test_each_port_keeps_its_own_record(self):
+        self.assertNotEqual(cli.pid_file(8086), cli.pid_file(9001))
+
+    def spawn(self, body):
+        p = subprocess.Popen([sys.executable, "-c", body, "tqserve"], start_new_session=True, stdout=subprocess.PIPE)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        p.stdout.readline()  # the signal handler is set
+        threading.Thread(target=p.wait, daemon=True).start()  # reap it: a zombie still has a pid
+        (Path(self.tmp.name) / "server.pid").write_text(str(p.pid))
+        return p
+
+    def test_stop_returns_once_the_server_is_gone(self):
+        p = self.spawn("import signal,sys,time\nsignal.signal(signal.SIGTERM, lambda *a: (time.sleep(1), sys.exit(0)))\n"
+                       "print('up', flush=True)\ntime.sleep(60)")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.stop_server(), 0)
+        self.assertEqual(cli.process_command(p.pid), "")
+        self.assertFalse(cli.pid_file(8086).exists())
+
+    def test_stop_keeps_the_record_of_a_server_that_stays(self):
+        self.spawn("import signal,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nprint('up', flush=True)\ntime.sleep(60)")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.stop_server(wait=0.5), 1)
+        self.assertIn("still stopping", out.getvalue())
+        self.assertTrue(cli.pid_file(8086).exists())
+
+    def test_stop_names_a_server_it_did_not_start(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.stop_server(is_up=lambda p: True), 1)
+        self.assertIn("no record", out.getvalue())
 
     def test_tq_l_qsa_preferred_once_published(self):
         cli.serve_args([], ram=48, download=self.fake, exists=lambda r, f: True)

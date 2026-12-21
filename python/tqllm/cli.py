@@ -8,7 +8,7 @@ tqllm pull [--qsa | --flash-next]       download them only
 tqllm claude | codex | opencode [--port N] [--native PATH] [args]
                                          start a coding agent pointed at the server; starts the server first when none
                                          answers on the port (it keeps running: tqllm stop)
-tqllm stop                               stop a server tqllm started (its log: ~/.cache/tqllm/server.log)
+tqllm stop                               stop the server tqllm started, --port N for another port (its log: ~/.cache/tqllm/server.log)
 tqllm doctor                             check this machine: NVIDIA driver (580+), libcuda, the packaged tqserve, the CUDA
                                          libraries from pip, GPU memory, disk space for models
 tqllm --version                          the package version
@@ -483,47 +483,87 @@ def server_command(args, mac, native=None):
     return linux_command(args, native=native)
 
 
-def ensure_server(port, start, is_up=healthy, wait=1800.0, poll=2.0, out=sys.stderr):
+def pid_file(port=PORT) -> Path:
+    """The record of the server tqllm started on this port."""
+    return state_dir() / ("server.pid" if port == PORT else f"server-{port}.pid")
+
+
+def process_command(pid):
+    """The command line of a live process ('' when it is gone)."""
+    return subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, check=False).stdout.strip()
+
+
+def recorded_server(port=PORT, command=process_command):
+    """The pid of the server tqllm started on the port, while it lives (loading included); None otherwise. The command is
+    checked: after a reboot the number can belong to another program."""
+    try:
+        pid = int(pid_file(port).read_text())
+    except (OSError, ValueError):
+        return None
+    c = command(pid)
+    return pid if "tqserve" in c or "tqllm" in c else None
+
+
+def ensure_server(port, start, is_up=healthy, wait=1800.0, poll=2.0, out=sys.stderr, recorded=recorded_server):
     """Nothing when a server answers on the port; otherwise start(port) launches one in the background and this waits for
-    /health (the first run downloads the model first, in start). Returns True when it started one."""
+    /health (the first run downloads the model first, in start). A server tqllm started that is
+    still loading is waited for, not started twice. Returns True when it started one."""
     if is_up(port):
         return False
-    proc = start(port)
-    print(f"tqllm: starting the server on port {port} (log: {state_dir() / 'server.log'})", file=out, flush=True)
+    loading = recorded(port)
+    if loading:  # a second one could not take the port, and its pid would replace the first one's record
+        proc = None
+        print(f"tqllm: the server on port {port} is still loading (pid {loading}); waiting for it", file=out, flush=True)
+    else:
+        proc = start(port)
+        print(f"tqllm: starting the server on port {port} (log: {state_dir() / 'server.log'})", file=out, flush=True)
     t0 = time.monotonic()
     while not is_up(port):
+        if loading and not recorded(port):
+            raise SystemExit(f"tqllm: the server exited while loading; see {state_dir() / 'server.log'}")
         if proc is not None and proc.poll() is not None:
             raise SystemExit(f"tqllm: the server exited (code {proc.returncode}); see {state_dir() / 'server.log'}")
         if time.monotonic() - t0 > wait:
             raise SystemExit(f"tqllm: no server on port {port} after {wait:.0f} s; see {state_dir() / 'server.log'}")
         time.sleep(poll)
     print(f"tqllm: server ready in {time.monotonic() - t0:.0f} s (it keeps running: tqllm stop)", file=out, flush=True)
-    return True
+    return not loading
 
 
 def start_background(port, mac, native=None, args=()):
-    """Launch the server detached, output to state_dir()/server.log, pid in server.pid."""
+    """Launch the server detached, output to state_dir()/server.log, pid in pid_file(port)."""
     cmd = server_command(list(args) + ["--port", str(port)], mac, native)
     d = state_dir()
     d.mkdir(parents=True, exist_ok=True)
     log = open(d / "server.log", "ab")
     proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-    (d / "server.pid").write_text(str(proc.pid))
+    pid_file(port).write_text(str(proc.pid))
     return proc
 
 
-def stop_server():
-    f = state_dir() / "server.pid"
-    if not f.exists():
-        print("tqllm: no server started by tqllm")
+def stop_server(port=PORT, recorded=recorded_server, is_up=healthy, wait=30.0, poll=0.2):
+    """Stop the server tqllm started on the port and wait until it is gone; the record stays while it lives."""
+    pid = recorded(port)
+    if not pid:
+        pid_file(port).unlink(missing_ok=True)
+        if is_up(port):
+            print(f"tqllm: a server answers on port {port}, but tqllm has no record of starting it; "
+                  f"find it with: lsof -nP -iTCP:{port} -sTCP:LISTEN")
+        else:
+            print("tqllm: no server started by tqllm")
         return 1
-    pid = int(f.read_text())
     try:
         os.killpg(pid, signal.SIGTERM)
-        print(f"tqllm: stopped the server (pid {pid})")
     except ProcessLookupError:
-        print("tqllm: the server had already exited")
-    f.unlink(missing_ok=True)
+        pass
+    t0 = time.monotonic()
+    while recorded(port) == pid:
+        if time.monotonic() - t0 > wait:
+            print(f"tqllm: the server (pid {pid}) is still stopping after {wait:.0f} s; run tqllm stop again to end it at once")
+            return 1
+        time.sleep(poll)
+    pid_file(port).unlink(missing_ok=True)
+    print(f"tqllm: stopped the server (pid {pid})")
     return 0
 
 
@@ -548,7 +588,7 @@ def main(argv=None):
         print("done: tqllm serve" + "".join(f" {x}" for x in ("--qsa", "--flash-next") if x in rest))
         return 0
     if cmd == "stop":
-        return stop_server()
+        return stop_server(int(option(rest, "--port", PORT)))
     if cmd == "doctor":
         return doctor()
     if cmd == "serve":
