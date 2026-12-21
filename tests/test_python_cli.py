@@ -353,6 +353,12 @@ class Cli(unittest.TestCase):
         cfg = json.loads(Path(e["OPENCODE_CONFIG"]).read_text())
         self.assertEqual(cfg["provider"]["tqllm"]["options"]["baseURL"], "http://127.0.0.1:8099/v1")
         self.assertEqual(cli.agent_args("opencode", ["run", "hi"]), ["-m", cli.OPENCODE_MODEL, "run", "hi"])
+        # the picked model's served id names OpenCode's model and its provider entry (#298)
+        self.assertEqual(cli.agent_args("opencode", ["run"], "Qwen4-35B-A3B-MLX-mxfp4"),
+                         ["-m", "tqllm/Qwen4-35B-A3B-MLX-mxfp4", "run"])
+        cfg = cli.opencode_config(8086, "Qwen4-35B-A3B-MLX-mxfp4")
+        self.assertEqual(list(cfg["provider"]["tqllm"]["models"]), ["Qwen4-35B-A3B-MLX-mxfp4"])
+        self.assertEqual(list(cli.opencode_config(8086)["provider"]["tqllm"]["models"]), ["qwen3.8-27b"])
         self.assertEqual(cli.agent_args("opencode", ["-m", "x/y"]), ["-m", "x/y"])
 
     def test_background_start_passes_the_options(self):

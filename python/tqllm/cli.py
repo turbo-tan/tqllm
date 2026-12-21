@@ -535,12 +535,18 @@ AGENTS = ("claude", "codex", "opencode")
 OPENCODE_MODEL = "tqllm/qwen3.8-27b"
 
 
-def opencode_config(port):
-    """OpenCode's provider entry for the local server (OpenAI-compatible chat completions)."""
+def opencode_model(model=None):
+    """OpenCode's tqllm/<id> for the served model (the picked one), the default id when the server reports none."""
+    return f"tqllm/{model}" if model else OPENCODE_MODEL
+
+
+def opencode_config(port, model=None):
+    """OpenCode's provider entry for the local server (OpenAI-compatible chat completions), named after the served model."""
+    mid = opencode_model(model).split("/", 1)[1]
     return {"$schema": "https://opencode.ai/config.json",
             "provider": {"tqllm": {"npm": "@ai-sdk/openai-compatible", "name": "tqLLM",
                                    "options": {"baseURL": f"http://127.0.0.1:{port}/v1"},
-                                   "models": {"qwen3.8-27b": {"name": "Qwen3.8-27B (tqLLM)"}}}}}
+                                   "models": {mid: {"name": f"{mid} (tqLLM)"}}}}}
 
 
 def agent_env(name, port, env=None, model=None):
@@ -558,7 +564,7 @@ def agent_env(name, port, env=None, model=None):
     elif name == "opencode":
         cfg = state_dir() / "opencode.json"
         cfg.parent.mkdir(parents=True, exist_ok=True)
-        cfg.write_text(json.dumps(opencode_config(port), indent=2))
+        cfg.write_text(json.dumps(opencode_config(port, model), indent=2))
         e.update(OPENCODE_CONFIG=str(cfg))
     else:
         raise SystemExit(f"no launcher for {name!r}: tqllm " + " | tqllm ".join(AGENTS))
@@ -595,7 +601,7 @@ def agent_args(name, args, model=None, port=PORT, context=None):
     """OpenCode starts on the tqLLM model; Claude Code on the served model with settings that point it at the local
     server (unless the user passes their own --model / --settings)."""
     if name == "opencode" and not has_option(args, "-m", "--model"):
-        return ["-m", OPENCODE_MODEL] + list(args)
+        return ["-m", opencode_model(model)] + list(args)
     if name == "claude":
         out = list(args)
         if model and not has_option(args, "--model"):
