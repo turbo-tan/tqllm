@@ -190,6 +190,8 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
     const auto saved_so = so;
     so.think_open = "[THINK]";
     so.think_close = "[/THINK]";
+    so.think_off = "[THINK][/THINK]";
+    so.think_off_without_tools = true;
     so.mistral_tools = true;
     so.mistral_effort = true;
     so.verbatim_effort = true;
@@ -536,11 +538,16 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
         CHECK(pr_srv.prompt_text.find("\"max\"") != std::string::npos);
         CHECK(tqserve::chat_budget_eligible(pr_srv));
 
+        const auto ends_with_closed_think = [](const std::string & s) {
+            static constexpr std::string_view kClosed = "[THINK][/THINK]";
+            return s.size() >= kClosed.size() && s.compare(s.size() - kClosed.size(), kClosed.size(), kClosed) == 0;
+        };
         const auto pr_srv_off = tqserve::parse_request(
             R"({"messages":[{"role":"user","content":"Hi"}]})",
             64, "", true, false, "high", &renderer, nullptr);
         CHECK(pr_srv_off.ok);
         CHECK(pr_srv_off.prompt_text.find("\"low\"") != std::string::npos);
+        CHECK(ends_with_closed_think(pr_srv_off.prompt_text));
         CHECK(!tqserve::chat_budget_eligible(pr_srv_off));
 
         const auto pr_off = tqserve::parse_request(
@@ -548,6 +555,14 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
             64, "", true, true, "high", &renderer, nullptr);
         CHECK(pr_off.ok);
         CHECK(pr_off.prompt_text.find("\"low\"") != std::string::npos);
+        CHECK(ends_with_closed_think(pr_off.prompt_text));
+        CHECK(!tqserve::chat_budget_eligible(pr_off));
+
+        const auto pr_off_tools = tqserve::parse_request(
+            R"({"messages":[{"role":"user","content":"Hi"}],"tools":[{"type":"function","function":{"name":"f","parameters":{}}}],"chat_template_kwargs":{"enable_thinking":false}})",
+            64, "", true, true, "high", &renderer, nullptr);
+        CHECK(pr_off_tools.ok);
+        CHECK(!ends_with_closed_think(pr_off_tools.prompt_text));
 
         const auto pr_bad = tqserve::parse_request(
             R"({"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"bogus"})",
@@ -579,6 +594,7 @@ void test_mistral_serving(const tqllm::Tokenizer & tok) {
             64, "", true, false, "high", &renderer, &srv_high);
         CHECK(pr_off_kw.ok);
         CHECK(pr_off_kw.prompt_text.find("\"high\"") != std::string::npos);
+        CHECK(!ends_with_closed_think(pr_off_kw.prompt_text));
         CHECK(tqserve::chat_budget_eligible(pr_off_kw));
 
         // Explicit client enable_thinking:false must NOT be overridden by server default_kwargs reasoning_effort:"high".

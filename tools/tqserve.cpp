@@ -636,6 +636,8 @@ int main(int argc, char ** argv) {
             auto & so = tqserve::serve_options();
             so.think_open = "[THINK]";
             so.think_close = "[/THINK]";
+            so.think_off = "[THINK][/THINK]";
+            so.think_off_without_tools = true;  // with tools, the model may open directly with [TOOL_CALLS]
             so.mistral_tools = true;
         }
         if (tokenizer.special_id("<|start|>") != ~0u &&
