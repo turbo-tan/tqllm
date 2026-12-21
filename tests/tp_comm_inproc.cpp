@@ -4,6 +4,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -11,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -139,6 +141,7 @@ void run_pair_test(const std::vector<int> & devices, const char * label) {
             tp.ctl_all_gather(&mine, gathered.data(), sizeof mine);
             if (gathered[0] != iter * 100u || gathered[1] != iter * 100u + 1u) ++peer_failures;
         }
+        tp.ctl_all_gather(nullptr, nullptr, 0);
 
         int ping = 77 + rank, pong = -1;
         tp.ctl_send(&ping, sizeof ping);
@@ -271,6 +274,63 @@ void run_shutdown_wakeup_test() {
     }
 }
 
+void run_gather_mismatch_test() {
+    using tqllm::TpComm;
+    enum class Outcome { ok, mismatch, aborted, length, other };
+    auto run_case = [](const std::vector<size_t> & sizes) {
+        std::vector<int> devs(sizes.size(), 0);
+        auto comms = TpComm::make_inproc(devs);
+        std::vector<Outcome> out(sizes.size(), Outcome::other);
+        auto run_rank = [&](size_t r) {
+            std::array<uint8_t, 24> mine{}, all{};
+            const size_t nbytes = sizes[r];
+            try {
+                comms[r]->ctl_all_gather(nbytes ? mine.data() : nullptr,
+                                         nbytes ? all.data() : nullptr, nbytes);
+                out[r] = Outcome::ok;
+            } catch (const std::length_error &) {
+                out[r] = Outcome::length;
+            } catch (const std::runtime_error & e) {
+                const std::string msg = e.what();
+                if (msg.find("size mismatch") != std::string::npos) out[r] = Outcome::mismatch;
+                else if (msg.find("another rank went away") != std::string::npos) out[r] = Outcome::aborted;
+            } catch (...) {
+            }
+        };
+        std::vector<std::thread> workers;
+        workers.reserve(sizes.size() - 1);
+        for (size_t r = 1; r < sizes.size(); ++r) workers.emplace_back(run_rank, r);
+        run_rank(0);
+        for (auto & th : workers) th.join();
+        bool any_alive = false;
+        for (const auto & c : comms) any_alive = any_alive || c->alive();
+        return std::pair{out, any_alive};
+    };
+
+    for (const std::vector<size_t> & sizes : {std::vector<size_t>{4, 8},
+                                              std::vector<size_t>{8, 4},
+                                              std::vector<size_t>{0, 8},
+                                              std::vector<size_t>{8, 0},
+                                              std::vector<size_t>{4, 4, 8}}) {
+        const auto [out, any_alive] = run_case(sizes);
+        const int mm = int(std::count(out.begin(), out.end(), Outcome::mismatch));
+        const int ab = int(std::count(out.begin(), out.end(), Outcome::aborted));
+        check(mm == 1 && ab == int(sizes.size()) - 1 && !any_alive,
+              "ctl_all_gather byte-count mismatch throws size mismatch and wakes all peers");
+    }
+
+    // Overflowing byte count (world * bytes > max_size) fails cleanly and wakes waiting peer.
+    {
+        const size_t huge = std::numeric_limits<size_t>::max() / 2 + 1;
+        const auto [out, any_alive] = run_case({huge, 8});
+        const int len_err = int(std::count(out.begin(), out.end(), Outcome::length));
+        const int mm = int(std::count(out.begin(), out.end(), Outcome::mismatch));
+        const int ab = int(std::count(out.begin(), out.end(), Outcome::aborted));
+        check(((len_err == 1 && ab == 1) || (mm == 1 && ab == 1)) && !any_alive,
+              "ctl_all_gather size overflow fails cleanly and wakes peer");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -281,6 +341,7 @@ int main() {
     }
     run_lockstep_cleanup_test();
     run_shutdown_wakeup_test();
+    run_gather_mismatch_test();
     run_pair_test({0, 0}, "inproc single-device {0, 0}");
     if (count >= 2) {
         run_pair_test({0, 1}, "inproc multi-gpu {0, 1}");

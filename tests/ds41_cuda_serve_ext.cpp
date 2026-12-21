@@ -1168,28 +1168,30 @@ void test_inproc_split_parity(const std::string & iq_path) {
         r0.reset();
     }
 
-    // Exercise TQLLM_DS41_DRAFT=1 session n-gram drafting in 2-rank in-process split across two turns.
+    // Exercise TQLLM_DS41_DRAFT=1 session n-gram drafting in 2-rank in-process split across three turns.
     {
-        const char * old_draft = std::getenv("TQLLM_DS41_DRAFT");
-        const bool had = old_draft != nullptr;
-        const std::string prev = had ? old_draft : "";
-        struct DraftEnvGuard {
-            bool had;
+        struct EnvGuard {
+            const char * key;
+            bool had = false;
             std::string prev;
-            ~DraftEnvGuard() {
+            EnvGuard(const char * k, const char * val) : key(k) {
+                const char * cur = std::getenv(k);
+                had = cur != nullptr;
+                if (had) prev = cur;
+                set(val);
+            }
+            ~EnvGuard() { set(had ? prev.c_str() : nullptr); }
+            void set(const char * val) const {
 #ifdef _WIN32
-                _putenv_s("TQLLM_DS41_DRAFT", had ? prev.c_str() : "");
+                _putenv_s(key, val ? val : "");
 #else
-                if (had) setenv("TQLLM_DS41_DRAFT", prev.c_str(), 1);
-                else unsetenv("TQLLM_DS41_DRAFT");
+                if (val) setenv(key, val, 1);
+                else unsetenv(key);
 #endif
             }
-        } env_guard{had, prev};
-#ifdef _WIN32
-        _putenv_s("TQLLM_DS41_DRAFT", "1");
-#else
-        setenv("TQLLM_DS41_DRAFT", "1", 1);
-#endif
+        };
+        const EnvGuard draft_guard("TQLLM_DS41_DRAFT", "1");
+        const EnvGuard suffix_guard("TQLLM_DS41_SUFFIX_DRAFT", nullptr);
         const std::vector<int> devs = {0, 0};
         auto comms = TpComm::make_inproc(devs);
         const std::array<LayerRange, 2> ranges{{{0, mid}, {mid, uint32_t(cfg.n_layer)}}};
@@ -1204,9 +1206,16 @@ void test_inproc_split_parity(const std::string & iq_path) {
         auto r0 = std::make_unique<LockstepEngine>(std::move(inner0), std::make_shared<TestTpChannel>(comms[0]), 0);
         r0->attach_cleanup([&th1] { if (th1.joinable()) th1.join(); });
         r0->set_ignore_eos(true);
-        const auto n1 = r0->generate_spec(p_txt, 8, -1, nullptr);
-        const auto n2 = r0->generate_spec(p_t2, 6, -1, nullptr);
-        check(n1 == ref_tok && n2 == ref_t2, "TQLLM_DS41_DRAFT=1 2-rank in-process split matches greedy single-GPU");
+        const auto n1 = r0->generate_spec(p_txt, 8, 0, nullptr);
+        const auto n2 = r0->generate_spec(p_t2, 6, 0, nullptr);
+        // Repeating p_txt reuses Turn 1's recorded n-gram history, providing a known continuation
+        // so multi-token draft broadcast + verify runs across both ranks.
+        std::array<uint64_t, 5> replay{};
+        const auto n3 = r0->generate_spec(p_txt, 8, 0, replay.data());
+        check(n1 == ref_tok && n2 == ref_t2 && n3 == ref_tok,
+              "TQLLM_DS41_DRAFT=1 2-rank in-process split matches greedy single-GPU");
+        check(replay[1] > 0 && replay[2] > 0,
+              "TQLLM_DS41_DRAFT=1 2-rank in-process split replay drafted and accepted n-gram tokens");
         r0->stop_followers();
         r0.reset();
     }

@@ -68,6 +68,7 @@ struct GatherBatch {
     std::mutex m;
     std::condition_variable cv;
     int arrived = 0;
+    size_t bytes = 0;
     std::vector<char> data;
 };
 
@@ -191,16 +192,15 @@ struct InProcGroup {
             std::lock_guard<std::mutex> lk(c.m);
             c.cv.notify_all();
         }
-        // Snapshot gathers before locking batch->m because ctl_all_gather locks batch->m before gather_mu.
-        std::vector<std::shared_ptr<GatherBatch>> pending_gathers;
+        // Swap gathers out before locking batch->m because ctl_all_gather locks batch->m before gather_mu.
+        std::map<uint64_t, std::shared_ptr<GatherBatch>> pending_gathers;
         {
             std::lock_guard<std::mutex> lk(gather_mu);
-            pending_gathers.reserve(gathers.size());
-            for (const auto & kv : gathers) pending_gathers.push_back(kv.second);
+            pending_gathers.swap(gathers);
         }
-        for (const auto & batch : pending_gathers) {
-            std::lock_guard<std::mutex> lk(batch->m);
-            batch->cv.notify_all();
+        for (const auto & kv : pending_gathers) {
+            std::lock_guard<std::mutex> lk(kv.second->m);
+            kv.second->cv.notify_all();
         }
     }
 
@@ -336,14 +336,27 @@ public:
         live();
         const uint64_t gen = gather_gen_++;
         std::shared_ptr<GatherBatch> batch;
-        {
+        try {
             std::lock_guard<std::mutex> lk(g_->gather_mu);
-            auto & slot = g_->gathers[gen];
-            if (!slot) {
-                slot = std::make_shared<GatherBatch>();
-                slot->data.resize(size_t(g_->world) * bytes);
+            live();
+            auto it = g_->gathers.find(gen);
+            if (it == g_->gathers.end()) {
+                auto created = std::make_shared<GatherBatch>();
+                if (bytes > 0 && size_t(g_->world) > created->data.max_size() / bytes)
+                    throw std::length_error("tp: ctl_all_gather size overflow");
+                created->bytes = bytes;
+                created->data.resize(size_t(g_->world) * bytes);
+                it = g_->gathers.emplace(gen, std::move(created)).first;
             }
-            batch = slot;
+            batch = it->second;
+        } catch (...) {
+            g_->notify_all_shutdown();
+            throw;
+        }
+        if (batch->bytes != bytes) {
+            g_->notify_all_shutdown();
+            throw std::runtime_error("tp: ctl_all_gather size mismatch (" + std::to_string(batch->bytes) +
+                                     " vs " + std::to_string(bytes) + ")");
         }
         {
             std::unique_lock<std::mutex> lk(batch->m);
