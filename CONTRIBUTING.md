@@ -202,8 +202,12 @@ pick it up.
 Each card also has a Priority: **P0** blocks the next release, **P1** is planned for the next release, **P2** is later.
 Pick P0 and P1 work first; maintainers set the priority.
 
-At each release tag the maintainers move every "Ready for release" card to Done and close the linked issues with the
-version.
+Link a pull request to its issue with **"Refs #<n>"** (or "Part of #<n>"), not "Fixes" / "Closes" / "Resolves":
+those keywords close the issue when the pull request merges into `main`, before the fix is in a release. The issue
+stays open under "Ready for release" until the tag, so users can see the fix is not released yet.
+
+At each release tag the maintainers move every "Ready for release" card to Done; the board then closes the linked issues,
+and a maintainer comments with the version.
 
 ## Branches and releases
 
