@@ -176,10 +176,11 @@ struct Ds41PrefillLayout {
     size_t bg_b = 0, bu_b = 0, ba_b = 0, bd_b = 0;
 };
 
+inline constexpr size_t ds41_align256(size_t b) noexcept { return (b + 255u) & ~size_t(255u); }
+
 inline Ds41PrefillLayout ds41_prefill_layout(const Ds41WorkShape &s, int w) {
     Ds41PrefillLayout l{};
     if (w <= 0) return l;
-    auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
     const size_t H = size_t(s.hidden), F = size_t(s.ff_exp), K = size_t(s.top_k);
     const size_t D = size_t(s.head_dim), heads = size_t(s.n_heads);
     const size_t max_slots = size_t(std::max(0, s.max_slots));
@@ -188,20 +189,20 @@ inline Ds41PrefillLayout ds41_prefill_layout(const Ds41WorkShape &s, int w) {
     l.attn_chunk = ds41_prefill_attn_chunk(s, w);
     const size_t attn_s = size_t(l.attn_chunk);
     l.q_bytes = attn_s * heads * D * sizeof(float);
-    l.q_pitch = align256(l.q_bytes);
+    l.q_pitch = ds41_align256(l.q_bytes);
     l.down_bytes = size_t(w) * K * H * 2;  // __nv_bfloat16 = 2 bytes
     l.shared_bytes = std::max(size_t(2) * l.q_pitch, l.down_bytes);
     const size_t og = size_t(std::max(1, s.o_groups));
     l.o_mid_elems = attn_s * og * size_t(s.o_lora_rank);
-    l.o_mid_pitch = align256(l.o_mid_elems * sizeof(float));
+    l.o_mid_pitch = ds41_align256(l.o_mid_elems * sizeof(float));
     l.gin_elems = (og > 1 && heads > 0) ? attn_s * (heads * D / og) : 0;
-    l.gin_pitch = align256(l.gin_elems * sizeof(float));
+    l.gin_pitch = ds41_align256(l.gin_elems * sizeof(float));
     l.gout_elems = (og > 1 && heads > 0) ? attn_s * size_t(s.o_lora_rank) : 0;
     l.alias_q = heads > 0 && l.q_bytes > 0 && (l.o_mid_pitch + l.gin_pitch + l.gout_elems * sizeof(float) <= l.q_pitch);
-    l.bg_b = align256(size_t(l.batch_cap) * F * 2);
-    l.bu_b = align256(size_t(l.batch_cap) * F * 2);
-    l.ba_b = align256(size_t(l.batch_cap) * F * 2);
-    l.bd_b = align256(size_t(l.batch_cap) * H * 2);
+    l.bg_b = ds41_align256(size_t(l.batch_cap) * F * 2);
+    l.bu_b = ds41_align256(size_t(l.batch_cap) * F * 2);
+    l.ba_b = ds41_align256(size_t(l.batch_cap) * F * 2);
+    l.bd_b = ds41_align256(size_t(l.batch_cap) * H * 2);
     return l;
 }
 
@@ -1313,43 +1314,92 @@ struct Ds41SuperPrefillShape {
     bool need_cand = false;
 };
 
+struct Ds41SuperStateLayout {
+    bool h_in_vram = false;     // h_bf16 + pre/post/comb reside in VRAM
+    bool h_bf16 = false;        // hidden state stored as BF16 (always true when h_in_vram or pipe_ready)
+    bool topk_in_vram = false;  // topk_counts + topk_ids reside in VRAM
+    bool cand_in_vram = false;  // packed candidate bitmask resides in VRAM
+};
+
+struct Ds41SuperHostSplit {
+    size_t pinned_bytes = 0;    // pinned_ids + optional pinned pre/post/comb + tk_counts
+    size_t pageable_bytes = 0;  // optional pageable h + tk_ids + cand
+    size_t total_bytes() const noexcept { return pinned_bytes + pageable_bytes; }
+};
+
 struct Ds41SuperPrefillPlan {
     int super_cap = 0;
     bool use_down_b = false;
     size_t dev_bytes = 0;
     size_t host_bytes = 0;
+    bool h_in_vram = false;
+    bool topk_in_vram = false;
 };
+
+inline size_t ds41_super_borrowable_bank_bytes(const std::vector<size_t> &bank_bytes, size_t temp_bank_bytes) {
+    std::vector<size_t> active;
+    active.reserve(bank_bytes.size());
+    for (size_t b : bank_bytes)
+        if (b > 0) active.push_back(b);
+    if (active.size() < 2) return 0;
+    std::sort(active.begin(), active.end(), std::greater<size_t>());
+    const size_t keep = std::max<size_t>(1, active.size() / 10);
+    const size_t max_lend = active.size() > keep ? (active.size() - keep) : 0;
+    size_t sum = 0;
+    for (size_t i = 0; i < max_lend; ++i) {
+        sum = active[i] > std::numeric_limits<size_t>::max() - sum ? std::numeric_limits<size_t>::max()
+                                                                   : (sum + active[i]);
+    }
+    return sum > temp_bank_bytes ? sum - temp_bank_bytes : 0;
+}
 
 inline size_t ds41_super_prefill_dev_bytes(const Ds41SuperPrefillShape &s, int tokens, bool use_down_b) {
     if (tokens <= 0 || s.hidden <= 0) return 0;
-    auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
     const size_t t = size_t(tokens), H = size_t(s.hidden), K = size_t(std::max(0, s.top_k));
-    size_t bytes = align256(t * H * 2u) +           // whole_xh (__half)
-                   align256(t * H * sizeof(float)) +  // whole_y (float)
-                   align256(t * K * sizeof(float));   // whole_weights (float)
-    if (use_down_b) bytes += align256(t * K * H * 2u);  // whole_down_b (__nv_bfloat16)
+    size_t bytes = ds41_align256(t * H * 2u) +           // whole_xh (__half)
+                   ds41_align256(t * H * sizeof(float)) +  // whole_y (float)
+                   ds41_align256(t * K * sizeof(float));   // whole_weights (float)
+    if (use_down_b) bytes += ds41_align256(t * K * H * 2u);  // whole_down_b (__nv_bfloat16)
     return bytes;
 }
 
-inline size_t ds41_super_prefill_host_bytes(const Ds41SuperPrefillShape &s, int tokens, bool h_bf16 = false) {
+inline size_t ds41_super_vram_state_bytes(const Ds41SuperPrefillShape &s, int tokens, bool include_topk) {
     if (tokens <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return 0;
-    auto align256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
     const size_t t = size_t(tokens), H = size_t(s.hidden), hc = size_t(s.hc_mult);
-    const size_t K = size_t(std::max(0, s.top_k));
-    const size_t h_elem = h_bf16 ? 2u : sizeof(float);
-    size_t bytes = align256(t * hc * H * h_elem) +             // h_host (BF16 or FP32)
-                   align256(t * hc * sizeof(float)) +           // pre_host
-                   align256(t * hc * sizeof(float)) +           // post_host
-                   align256(t * hc * hc * sizeof(float)) +      // comb_host
-                   align256(t * K * sizeof(int));               // pinned_ids
-    if (s.need_topk) {
-        bytes += align256(t * sizeof(int)) +                    // tk_counts_host
-                 align256(t * size_t(std::max(0, s.indexer_top_k)) * sizeof(int));  // tk_ids_host
-    }
-    if (s.need_cand && s.cand_stride > 0) {
-        bytes += align256(t * size_t(s.cand_stride));           // cand_host
+    size_t bytes = ds41_align256(t * hc * H * 2u) +            // dev_h_bf16 (__nv_bfloat16)
+                   ds41_align256(t * hc * sizeof(float)) +     // dev_pre
+                   ds41_align256(t * hc * sizeof(float)) +     // dev_post
+                   ds41_align256(t * hc * hc * sizeof(float)); // dev_comb
+    if (include_topk && s.need_topk) {
+        bytes += ds41_align256(t * sizeof(int)) +
+                 ds41_align256(t * size_t(std::max(0, s.indexer_top_k)) * sizeof(int));
     }
     return bytes;
+}
+
+// Single source of truth for super-window host pinned + pageable bytes across all VRAM/host fallback placements.
+inline Ds41SuperHostSplit ds41_super_prefill_host_split(const Ds41SuperPrefillShape &s, int tokens,
+                                                        const Ds41SuperStateLayout &lay) {
+    if (tokens <= 0 || s.hidden <= 0 || s.hc_mult <= 0) return {};
+    const size_t t = size_t(tokens), H = size_t(s.hidden), hc = size_t(s.hc_mult);
+    const size_t K = size_t(std::max(0, s.top_k));
+    const bool host_h = !lay.h_in_vram;
+    const bool host_tk = s.need_topk && !lay.topk_in_vram;
+    const bool host_cand = s.need_cand && s.cand_stride > 0 && !lay.cand_in_vram;
+    Ds41SuperHostSplit out{};
+    out.pinned_bytes = ds41_align256(t * K * sizeof(int)) +
+                       (host_h ? (ds41_align256(t * hc * sizeof(float)) +
+                                  ds41_align256(t * hc * sizeof(float)) +
+                                  ds41_align256(t * hc * hc * sizeof(float))) : 0u) +
+                       (host_tk ? ds41_align256(t * sizeof(int)) : 0u);
+    out.pageable_bytes = (host_h ? ds41_align256(t * hc * H * (lay.h_bf16 ? 2u : sizeof(float))) : 0u) +
+                         (host_tk ? ds41_align256(t * size_t(std::max(0, s.indexer_top_k)) * sizeof(int)) : 0u) +
+                         (host_cand ? ds41_align256(t * size_t(s.cand_stride)) : 0u);
+    return out;
+}
+
+inline size_t ds41_super_prefill_host_bytes(const Ds41SuperPrefillShape &s, int tokens, bool h_bf16 = false) {
+    return ds41_super_prefill_host_split(s, tokens, {false, h_bf16, false, false}).total_bytes();
 }
 
 // Whether a multi-window layer-major prefill is eligible for a layer-outer super-window:
@@ -1359,35 +1409,59 @@ inline bool ds41_super_prefill_eligible(int total, int win_cap, int pf_window) n
     return win_cap > 0 && pf_window >= kDs41PlanPrefillBaseMax && total > win_cap;
 }
 
+// Evaluate one candidate `cap > win_cap`: prefers VRAM-resident BF16 state (when !exact and avail_h_vram allows),
+// otherwise falls back to host-resident state (exact whole_down_b first, then streaming scatter-add when !exact).
+inline Ds41SuperPrefillPlan ds41_plan_super_prefill_for_cap(const Ds41SuperPrefillShape &s, int cap, int win_cap,
+                                                            size_t avail_extra_vram, size_t avail_h_vram,
+                                                            size_t avail_extra_host, bool exact,
+                                                            bool h_bf16 = false) {
+    if (win_cap <= 0 || cap <= win_cap || s.hidden <= 0 || s.hc_mult <= 0)
+        return {std::max(0, win_cap), false, 0, 0, false, false};
+    if (!exact && avail_h_vram > 0) {
+        const size_t dev_stream = ds41_super_prefill_dev_bytes(s, cap, /*use_down_b=*/false);
+        auto try_vram = [&](bool inc_tk) -> Ds41SuperPrefillPlan {
+            const size_t dev_b = dev_stream + ds41_super_vram_state_bytes(s, cap, inc_tk);
+            const size_t host_b = ds41_super_prefill_host_split(s, cap, {true, true, inc_tk, false}).total_bytes();
+            if (host_b <= avail_extra_host && dev_b <= avail_h_vram && avail_h_vram - dev_b >= kDs41AllocSlack) {
+                return {cap, false, dev_b, host_b, true, inc_tk};
+            }
+            return {};
+        };
+        if (s.need_topk) {
+            if (const auto p = try_vram(true); p.super_cap > 0) return p;
+        }
+        if (const auto p = try_vram(false); p.super_cap > 0) return p;
+    }
+    const size_t host_b = ds41_super_prefill_host_bytes(s, cap, h_bf16);
+    if (host_b > avail_extra_host) return {win_cap, false, 0, 0, false, false};
+    const size_t dev_exact = ds41_super_prefill_dev_bytes(s, cap, true);
+    if (dev_exact <= avail_extra_vram && avail_extra_vram - dev_exact >= kDs41AllocSlack) {
+        return {cap, true, dev_exact, host_b, false, false};
+    }
+    if (!exact) {
+        const size_t dev_stream = ds41_super_prefill_dev_bytes(s, cap, false);
+        if (dev_stream <= avail_extra_vram && avail_extra_vram - dev_stream >= kDs41AllocSlack) {
+            return {cap, false, dev_stream, host_b, false, false};
+        }
+    }
+    return {win_cap, false, 0, 0, false, false};
+}
+
 // Plan the largest multi-window layer-outer super-window `super_cap in [2 * win_cap .. total]`
-// fitting both extra VRAM and extra pinned host RAM. Prefers `use_down_b = true` (exact fixed-k
-// reduction via moe_sum); when `!exact`, falls back to streaming FP32 weighted scatter-add into
-// `whole_y` so 64K-128K prompts still sweep every expert once when `whole_down_b` exceeds VRAM.
-inline Ds41SuperPrefillPlan ds41_choose_super_prefill_plan(const Ds41SuperPrefillShape &s,
-                                                           int total, int win_cap,
-                                                           size_t avail_extra_vram,
-                                                           size_t avail_extra_host,
-                                                           bool exact,
-                                                           bool h_bf16 = false) {
-    if (win_cap <= 0 || total <= win_cap) return {std::max(0, win_cap), false, 0, 0};
-    const int max_mult = (total + win_cap - 1) / win_cap;
+// fitting VRAM-resident state (up to `avail_h_vram`) or host-resident state (up to `avail_extra_vram`).
+inline Ds41SuperPrefillPlan ds41_plan_super_prefill(const Ds41SuperPrefillShape &s, int total, int win_cap,
+                                                    size_t avail_extra_vram, size_t avail_h_vram,
+                                                    size_t avail_extra_host, bool exact, bool h_bf16 = false) {
+    if (win_cap <= 0 || total <= win_cap) return {std::max(0, win_cap), false, 0, 0, false, false};
+    const int max_mult = 1 + (total - 1) / win_cap;
     for (int mult = max_mult; mult >= 2; --mult) {
         const int s_try = int(std::min<int64_t>(total, int64_t(mult) * int64_t(win_cap)));
         if (s_try <= win_cap) break;
-        const size_t host_b = ds41_super_prefill_host_bytes(s, s_try, h_bf16);
-        if (host_b > avail_extra_host) continue;
-        const size_t dev_exact = ds41_super_prefill_dev_bytes(s, s_try, true);
-        if (dev_exact <= avail_extra_vram && avail_extra_vram - dev_exact >= kDs41AllocSlack) {
-            return {s_try, true, dev_exact, host_b};
-        }
-        if (!exact) {
-            const size_t dev_stream = ds41_super_prefill_dev_bytes(s, s_try, false);
-            if (dev_stream <= avail_extra_vram && avail_extra_vram - dev_stream >= kDs41AllocSlack) {
-                return {s_try, false, dev_stream, host_b};
-            }
-        }
+        const auto p = ds41_plan_super_prefill_for_cap(s, s_try, win_cap, avail_extra_vram, avail_h_vram,
+                                                       avail_extra_host, exact, h_bf16);
+        if (p.super_cap > win_cap) return p;
     }
-    return {win_cap, false, 0, 0};
+    return {win_cap, false, 0, 0, false, false};
 }
 
 // Compute DSpark context ring capacity from sliding_window (single source of truth across split ranks).

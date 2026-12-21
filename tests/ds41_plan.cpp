@@ -1620,13 +1620,13 @@ void test_super_prefill_plan() {
 
     // 1. Short prompts <= win_cap do not trigger super-windowing.
     {
-        const auto p = tqllm::ds41_choose_super_prefill_plan(s, 4096, 4096, 8 * GiB, 40 * GiB, false);
+        const auto p = tqllm::ds41_plan_super_prefill(s, 4096, 4096, 8 * GiB, 0, 40 * GiB, false);
         check(p.super_cap == 4096 && !p.use_down_b && p.dev_bytes == 0 && p.host_bytes == 0,
               "super prefill plan: total <= win_cap returns win_cap with zero extra allocation");
     }
     // 2. 32K prompt on 1x 3090 + 64 GB (~8 GiB borrowable VRAM) fits exact whole_down_b single sweep.
     {
-        const auto p = tqllm::ds41_choose_super_prefill_plan(s, 32768, 4096, 8 * GiB, 40 * GiB, false);
+        const auto p = tqllm::ds41_plan_super_prefill(s, 32768, 4096, 8 * GiB, 0, 40 * GiB, false);
         check(p.super_cap == 32768 && p.use_down_b &&
               p.dev_bytes == tqllm::ds41_super_prefill_dev_bytes(s, 32768, true) &&
               p.host_bytes == tqllm::ds41_super_prefill_host_bytes(s, 32768),
@@ -1635,8 +1635,8 @@ void test_super_prefill_plan() {
     // 3. 128K prompt with 8 GiB extra VRAM uses streaming FP32 scatter-add (!use_down_b) when !exact,
     //    and steps down to 64K exact when exact=true.
     {
-        const auto p_fast = tqllm::ds41_choose_super_prefill_plan(s, 131072, 4096, 8 * GiB, 40 * GiB, false);
-        const auto p_exact = tqllm::ds41_choose_super_prefill_plan(s, 131072, 4096, 8 * GiB, 40 * GiB, true);
+        const auto p_fast = tqllm::ds41_plan_super_prefill(s, 131072, 4096, 8 * GiB, 0, 40 * GiB, false);
+        const auto p_exact = tqllm::ds41_plan_super_prefill(s, 131072, 4096, 8 * GiB, 0, 40 * GiB, true);
         check(p_fast.super_cap == 131072 && !p_fast.use_down_b &&
               p_fast.dev_bytes == tqllm::ds41_super_prefill_dev_bytes(s, 131072, false),
               "super prefill plan: 128K with 8 GiB VRAM picks single-sweep streaming scatter-add");
@@ -1645,8 +1645,8 @@ void test_super_prefill_plan() {
     }
     // 4. Tight host RAM caps super_cap cleanly without failing.
     {
-        const auto p_host = tqllm::ds41_choose_super_prefill_plan(s, 131072, 4096, 8 * GiB, 4800 * MiB, false);
-        const auto p_tiny = tqllm::ds41_choose_super_prefill_plan(s, 32768, 4096, 8 * GiB, 256 * MiB, false);
+        const auto p_host = tqllm::ds41_plan_super_prefill(s, 131072, 4096, 8 * GiB, 0, 4800 * MiB, false);
+        const auto p_tiny = tqllm::ds41_plan_super_prefill(s, 32768, 4096, 8 * GiB, 0, 256 * MiB, false);
         check(p_host.super_cap == 65536 && p_host.host_bytes <= 4800 * MiB,
               "super prefill plan: 4800 MiB extra host caps 128K super_cap at 65536");
         check(p_tiny.super_cap == 4096 && p_tiny.dev_bytes == 0 && p_tiny.host_bytes == 0,
@@ -1654,12 +1654,59 @@ void test_super_prefill_plan() {
     }
     // 5. BF16 h_host halves residual staging footprint so tighter host RAM unlocks full 128K single-sweep.
     {
-        const auto p_bf16 = tqllm::ds41_choose_super_prefill_plan(s, 131072, 4096, 8 * GiB, 6400 * MiB, false, true);
-        const auto p_fp32 = tqllm::ds41_choose_super_prefill_plan(s, 131072, 4096, 8 * GiB, 6400 * MiB, false, false);
+        const auto p_bf16 = tqllm::ds41_plan_super_prefill(s, 131072, 4096, 8 * GiB, 0, 6400 * MiB, false, true);
+        const auto p_fp32 = tqllm::ds41_plan_super_prefill(s, 131072, 4096, 8 * GiB, 0, 6400 * MiB, false, false);
         check(p_bf16.super_cap == 131072 && p_fp32.super_cap < 131072 &&
                   tqllm::ds41_super_prefill_host_bytes(s, 65536, true) <
                       tqllm::ds41_super_prefill_host_bytes(s, 65536, false),
               "super prefill plan: h_bf16 shrinks host_bytes and unlocks 128K single-sweep");
+    }
+    // 6. Unified VRAM-state / fallback host-split sizing & multi-rank agreed re-planning (#284).
+    {
+        check(tqllm::ds41_super_borrowable_bank_bytes({500 * MiB}, 100 * MiB) == 0,
+              "super borrowable bytes: single active bank returns 0");
+        const std::vector<size_t> ten_banks(10, 1 * GiB);
+        check(tqllm::ds41_super_borrowable_bank_bytes(ten_banks, 1 * GiB) == 8 * GiB,
+              "super borrowable bytes: keeps 10% (1 of 10 banks) and subtracts temp bank");
+        const size_t huge = std::numeric_limits<size_t>::max() / 2u + 1u;
+        check(tqllm::ds41_super_borrowable_bank_bytes({huge, huge, huge}, 0) == std::numeric_limits<size_t>::max(),
+              "super borrowable bytes: saturates safely without unsigned wrap");
+
+        const auto p_vram = tqllm::ds41_plan_super_prefill(s, 16384, 4096, 4 * GiB, 10 * GiB, 256 * MiB, false, true);
+        check(p_vram.super_cap == 16384 && p_vram.h_in_vram && p_vram.topk_in_vram && !p_vram.use_down_b &&
+                  p_vram.host_bytes ==
+                      tqllm::ds41_super_prefill_host_split(s, 16384, {true, true, true, false}).total_bytes(),
+              "super prefill plan: prefers VRAM-resident h+topk when avail_h_vram fits and host RAM is tight");
+        const auto p_exact_vram = tqllm::ds41_plan_super_prefill(s, 16384, 4096, 4 * GiB, 10 * GiB, 4 * GiB, true, true);
+        check(p_exact_vram.super_cap == 16384 && !p_exact_vram.h_in_vram && p_exact_vram.use_down_b,
+              "super prefill plan: exact=true skips BF16 VRAM-resident state");
+        const auto p_bad = tqllm::ds41_plan_super_prefill_for_cap({0, 4, 12, 2048, 2048, true, true},
+                                                                  16384, 4096, 4 * GiB, 10 * GiB, 4 * GiB, false, true);
+        check(p_bad.super_cap == 4096 && !p_bad.h_in_vram,
+              "super prefill plan_for_cap: invalid shape falls back to win_cap");
+
+        // Tighter avail_h_vram drops topk_in_vram first before falling back to host state.
+        const size_t no_tk_dev = tqllm::ds41_super_prefill_dev_bytes(s, 16384, false) +
+                                 tqllm::ds41_super_vram_state_bytes(s, 16384, false);
+        const auto p_notk = tqllm::ds41_plan_super_prefill_for_cap(
+            s, 16384, 4096, 4 * GiB, no_tk_dev + tqllm::kDs41AllocSlack, 1 * GiB, false, true);
+        check(p_notk.super_cap == 16384 && p_notk.h_in_vram && !p_notk.topk_in_vram,
+              "super prefill plan_for_cap: drops topk_in_vram when VRAM only fits h+mHC");
+
+        // Host-split fallback consistency: dropping h_bf16 or cand_in_vram updates host_bytes by exact deltas.
+        const auto sp_bf16_cand = tqllm::ds41_super_prefill_host_split(s, 16384, {false, true, false, true});
+        const auto sp_fp32_cand = tqllm::ds41_super_prefill_host_split(s, 16384, {false, false, false, true});
+        const auto sp_fp32_host = tqllm::ds41_super_prefill_host_split(s, 16384, {false, false, false, false});
+        const size_t h_delta = tqllm::ds41_align256(size_t(16384) * 4u * 4096u * 2u);
+        const size_t cand_delta = tqllm::ds41_align256(size_t(16384) * 2048u);
+        check(sp_fp32_cand.total_bytes() - sp_bf16_cand.total_bytes() == h_delta &&
+                  sp_fp32_host.total_bytes() - sp_fp32_cand.total_bytes() == cand_delta &&
+                  sp_fp32_host.total_bytes() == tqllm::ds41_super_prefill_host_bytes(s, 16384, false),
+              "super prefill host_split: accounts exactly for h_bf16 and cand_in_vram fallbacks");
+        const auto sp_all_vram = tqllm::ds41_super_prefill_host_split(s, 16384, {true, true, true, true});
+        check(sp_all_vram.pageable_bytes == 0 &&
+                  sp_all_vram.pinned_bytes == tqllm::ds41_align256(size_t(16384) * 12u * sizeof(int)),
+              "super prefill host_split: all-VRAM state leaves zero pageable bytes and only pinned_ids");
     }
 }
 

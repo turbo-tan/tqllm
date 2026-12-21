@@ -1051,6 +1051,10 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
                                                      d_freqs, nh, D, rd, win, ring_cap, pos0, max_topk, scale, true, T,
                                                      nullptr, true, true))
         throw std::runtime_error("ds41_sparse_attn_mqa_tc_f16_fp8 returned false");
+    if (tqllm_cuda::ds41_sparse_attn_mqa_tc_f16_fp8(d_q, d_s, d_swa_f, d_ckv4, d_ckv_h, d_ids, d_cnt, d_out_h0,
+                                                    d_freqs, nh, D, rd, win, ring_cap, pos0, max_topk, scale, true, T,
+                                                    nullptr, true, false))
+        throw std::runtime_error("ds41_sparse_attn_mqa_tc_f16_fp8 must refuse swa_fp16=false");
     check(cudaDeviceSynchronize());
 
     std::vector<uint16_t> b0(h_q.size()), b1(h_q.size()), bref(h_q.size());
@@ -1067,6 +1071,31 @@ void test_mqa_tc_h32_ckv_f16_and_fused_fp8() {
                 throw std::runtime_error("h32 fused fp8 mismatch vs reference");
         }
     }
+    // fast_fp16=true with swa_fp16=false falls through cleanly to Dual-FP16 k_mqa_tc_512<false> (ignores ckv_f16).
+    if (tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_f, nullptr, d_ids, d_cnt, d_ref_f,
+                                            nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true,
+                                            false, true, d_ckv_h))
+        throw std::runtime_error("ds41_sparse_attn_mqa_tc must refuse null raw ckv_cache on Dual-FP16 fallback");
+    if (tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_f, static_cast<const uint8_t *>(d_ckv4) + 4, d_ids, d_cnt,
+                                            d_ref_f, nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr,
+                                            true, false, true, d_ckv_h))
+        throw std::runtime_error("ds41_sparse_attn_mqa_tc must check alignment on active ckv_cache");
+    check(cudaMemset(d_ref_f, 0, h_q.size() * sizeof(float)));
+    if (!tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_f, d_ckv4, d_ids, d_cnt, d_ref_f,
+                                             nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true,
+                                             false, true, d_ckv_h))
+        throw std::runtime_error("ds41_sparse_attn_mqa_tc (fast_fp16=true, swa_fp16=false) returned false");
+    check(cudaDeviceSynchronize());
+    std::vector<float> f_fast(h_q.size()), f_dual(h_q.size());
+    check(cudaMemcpy(f_fast.data(), d_ref_f, f_fast.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    check(cudaMemset(d_ref_f, 0, h_q.size() * sizeof(float)));
+    if (!tqllm_cuda::ds41_sparse_attn_mqa_tc(d_q, d_s, d_swa_f, d_ckv4, d_ids, d_cnt, d_ref_f,
+                                             nh, D, win, ring_cap, pos0, max_topk, scale, true, T, nullptr, true,
+                                             false, false, nullptr))
+        throw std::runtime_error("ds41_sparse_attn_mqa_tc (dual, swa_fp16=false) returned false");
+    check(cudaDeviceSynchronize());
+    check(cudaMemcpy(f_dual.data(), d_ref_f, f_dual.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    if (f_fast != f_dual) throw std::runtime_error("fast_fp16=true + swa_fp16=false did not match Dual-FP16 bitwise");
     check(cudaFree(d_q)); check(cudaFree(d_s)); check(cudaFree(d_swa_f)); check(cudaFree(d_ckv_f));
     check(cudaFree(d_freqs)); check(cudaFree(d_ref_f)); check(cudaFree(d_swa_h)); check(cudaFree(d_ckv_h));
     check(cudaFree(d_out_h0)); check(cudaFree(d_out_h1)); check(cudaFree(d_ref_h)); check(cudaFree(d_ckv4));
