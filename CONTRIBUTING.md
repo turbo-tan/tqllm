@@ -181,6 +181,20 @@ the PR. For changes that should not move speed, show that they do not.
 - ASCII in code and commit messages.
 - Keep a pull request to one change. Large or cross-cutting changes start as an issue.
 
+## Branches and releases
+
+- `main` is the only integration branch. Base every branch on the current `main` and open every pull request against
+  it. There is no `develop` branch.
+- Name branches `<handle>/<short-topic>`, one branch and one pull request per issue. Before asking for review, update
+  your branch from `main` (merge or rebase) so CI tests what will land.
+- Merging into `main` needs a pull request, one approval from a code owner and green CI. A push after the approval
+  resets it. Approved contributors can press Merge themselves; use "Squash and merge".
+- Maintainers merge finished work into `main` often (tested fixes within a day), so `main` stays close to what is
+  being tested for the next release.
+- A release is cut from `main` at the end: a short-lived `release/<version>` branch for the final checks, then the
+  `v<version>` tag. Fixes found during release checks go to `main` first and are then brought into the release
+  branch. Tags and releases are made by maintainers.
+
 ## Pull requests
 
 Before you open one:
