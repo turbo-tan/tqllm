@@ -1342,6 +1342,10 @@ void Ds41Cuda::allocate_state() {
     const int F = cfg.ff_exp, Fsh = F * cfg.n_expert_shared, assign = chunk * cfg.n_experts_used;
     kv_memory = make_cuda_kv_memory(s());
     swa.init(*kv_memory, hi - lo, ring_rows, swa_row_bytes);
+    // Allocated here, not on first use: every rank of a split must agree on which rewinds are possible.
+    if (prompt_reuse && uint32_t(ring_rows) < capacity)
+        swa_point_rows.assign(Ds41SwaPoints::kMax, std::vector<char>(
+            size_t(Ds41SwaPoints::rows(cfg.sliding_window, compress_align())) * size_t(hi - lo) * swa_row_bytes));
     compressed.resize(cfg.n_layer);
     pending_values.resize(cfg.n_layer);
     pending_gates.resize(cfg.n_layer);

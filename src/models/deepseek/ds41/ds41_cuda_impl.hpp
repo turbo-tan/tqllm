@@ -7,6 +7,7 @@
 #include "ds41_prof.hpp"
 #include "ds41_route_trace.hpp"
 #include "ds41_split.hpp"
+#include "ds41_swa_points.hpp"
 #include "engine.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_capture.hpp"
@@ -471,6 +472,8 @@ struct Ds41Cuda final : Engine {
     }
     uint32_t eos_id = 0, position = 0, pending_token = 0, generation_limit = 0;
     uint32_t swa_retained_from = 0;
+    Ds41SwaPoints swa_points;                    // rows of recent prompt ends, for rewinds past the ring (#294)
+    std::vector<std::vector<char>> swa_point_rows;  // per slot: rows x local layers; empty = the ring never wraps
     bool valid = true, ignore_eos = false, first_logits_ready = false, full_logits_ = false;
     bool unusable = false;  // Unlike an invalid prefix, this also prevents restarting at position zero.
     void require_usable() const {
@@ -817,6 +820,7 @@ struct Ds41Cuda final : Engine {
     void clear_session_state() noexcept {
         cached_tokens.clear();
         cached_images.clear();
+        swa_points.clear();
         pending_images.clear();
         pending_async_promotes.clear();
         release_mm_img_host();
@@ -911,6 +915,10 @@ struct Ds41Cuda final : Engine {
     void finish_prefill_cancel(bool broadcast);
     uint32_t compute_resume(const std::vector<uint32_t> &ids, const std::vector<ImageSpanKey> &cur_imgs = {}) const;
     void record_cached(const uint32_t *ids, uint32_t pos, int n);
+    uint32_t compress_align() const;
+    void save_swa_point(uint32_t end);
+    void restore_swa_point(uint32_t resume);
+    void copy_swa_rows(char *point, uint32_t from, uint32_t end, bool to_host);
     void lap(Ds41Prof::Phase phase);
     ExpertCacheStats cache_stats() const { return bank ? bank->stats() : ExpertCacheStats{}; }
     void validate(const uint32_t *ids, uint32_t pos, size_t n) const;
