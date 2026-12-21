@@ -957,11 +957,20 @@ int main() {
         check(!p10.sparse && p10.mqa_splits == 0 && p10.seq_stride == 0 && !p10.use_mb && p10 == p11,
               "dsa_graph_plan: dense < 512 stays constant with mqa_splits=0");
 
-        // Dense 512..1023 buckets cleanly at 512 (8 splits) before stepping to 1024 (16 splits).
+        // Dense 512..1023 matches eager launch_dsa_mqa's exact max_sel / 64 Split-K count.
         const auto p520 = nemochonk_dsa_graph_plan(519, 1, 2048, 32768, 16, 256, true, true);
-        const auto p600 = nemochonk_dsa_graph_plan(599, 1, 2048, 32768, 16, 256, true, true);
-        check(!p520.sparse && p520.mqa_splits == 8 && p520.max_sel_override == 512 && !p520.use_mb && p520 == p600,
-              "dsa_graph_plan: dense 512..1023 buckets into constant 512 / 8 MQA splits");
+        const auto p574 = nemochonk_dsa_graph_plan(574, 1, 2048, 32768, 16, 256, true, true);
+        check(!p520.sparse && p520.mqa_splits == 8 && p520.max_sel_override == 512 && !p520.use_mb && p520 == p574,
+              "dsa_graph_plan: dense 512..575 matches eager 8 MQA splits");
+        const auto p774 = nemochonk_dsa_graph_plan(774, 1, 2048, 32768, 16, 256, true, true);
+        const auto p774_v4 = nemochonk_dsa_graph_plan(774, 4, 2048, 32768, 16, 256, true, true);
+        const auto p774_v8 = nemochonk_dsa_graph_plan(774, 8, 2048, 32768, 16, 256, true, true);
+        check(!p774.sparse && p774.mqa_splits == 12 && p774.max_sel_override == 768 && !p774.use_mb,
+              "dsa_graph_plan: dense pos=774,n=1 matches eager 12 MQA splits");
+        check(p774_v4.mqa_splits == 12 && p774_v4.max_sel_override == 768,
+              "dsa_graph_plan: dense pos=774,n=4 matches eager 12 MQA splits");
+        check(p774_v8.mqa_splits == 8 && p774_v8.max_sel_override == 512,
+              "dsa_graph_plan: dense pos=774,n=8 caps MQA splits at 8");
         const auto p1100 = nemochonk_dsa_graph_plan(1099, 1, 2048, 32768, 16, 256, true, true);
         check(!p1100.sparse && p1100.mqa_splits == 16 && p1100.max_sel_override == 1024 && !p1100.use_mb,
               "dsa_graph_plan: dense >= 1024 caps n=1 MQA splits at 16");

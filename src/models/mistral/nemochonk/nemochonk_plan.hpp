@@ -1253,11 +1253,10 @@ inline NemoChonkDsaGraphPlan nemochonk_dsa_graph_plan(int pos, int n, int top_k,
 
     const int max_sel = p.sparse ? top_k : seq_len;
     if ((n_head % 16) == 0 && head_dim == 256 && has_split_scratch && n <= 8 && max_sel >= 512) {
-        const int max_sel_bucket = p.sparse ? top_k : ((max_sel >= 1024) ? 1024 : 512);
         int splits = (n <= 2) ? 16 : (n <= 4) ? 12 : 8;
-        splits = std::max(2, std::min(splits, max_sel_bucket / 64));
+        splits = std::max(2, std::min(splits, max_sel / 64));
         p.mqa_splits = splits;
-        p.max_sel_override = max_sel_bucket;
+        p.max_sel_override = std::max(512, splits * 64);
     }
 
     if (p.sparse) {
