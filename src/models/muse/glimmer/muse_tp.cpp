@@ -1,5 +1,6 @@
 // In-process 2-GPU Tensor Parallel (TP=2) loader, memory allocator, DFlash2 sharded head top-k,
 // and multi-device CUDA-Graph forward pass for MuseEngine.
+#include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 
 #include <algorithm>
@@ -404,9 +405,7 @@ void MuseEngine::allocate_tp() {
     int min_target_rows = 2048;
     for (int r = 0; r < 2; ++r) {
         ScopedRank sr(*this, r);
-        size_t fb = 0, tb = 0;
-        ck(cudaMemGetInfo(&fb, &tb));
-        fb /= size_t(dup);
+        const size_t fb = tqllm::driver_free_bytes() / size_t(dup);
         rank_free[size_t(r)] = fb;
 
         int tr = 128;

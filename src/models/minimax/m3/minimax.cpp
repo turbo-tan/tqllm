@@ -7,6 +7,7 @@
 #include "debug.hpp"
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
+#include "device_free_cuda.hpp"
 #include "engine.hpp"
 #include "expert_bank_plan.hpp"
 #include "stacked_experts.hpp"
@@ -791,9 +792,8 @@ private:
         size_t stack = 0;
         for (size_t l = size_t(dense_lead_); l < L_.size(); ++l)
             for (const char * pj : kGlmExpertProjection) stack += size_t(tensor("blk." + std::to_string(l) + "." + pj).bytes) / size_t(W_);
-        size_t free = 0, total = 0;
-        ck(cudaMemGetInfo(&free, &total));
-        if (integrated_) free = std::max(free, mem_available());  // a GB10's free memory leaves out the reclaimable page cache
+        size_t free = tqllm::driver_free_bytes();
+        if (integrated_) free = std::min(std::max(free, mem_available()), tqllm::vram_room_bytes());  // a GB10's free memory leaves out the reclaimable page cache
         // a GB10 shares its memory with the host: keep kMiniMaxHostReserve for it; a discrete card keeps 2 GB
         // after the dense weights are in, an FP16 KV cache the early guard allowed may leave too little for the experts:
         // FP8 then, as the early guard does for contexts that do not fit (GB10 32K: 99 GiB of experts, 99 free)

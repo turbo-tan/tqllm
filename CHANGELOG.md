@@ -11,6 +11,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Qwen4-35B with `--mmproj`:** image requests work again without extra options. The server attached its default DFlash2 drafter, which does not run with images, so each image request ended in an error 500. With a vision encoder the model's own MTP head drafts now; before, `--drafter mtp` was the way around it. `--drafter dflash2` still picks the DFlash2 drafter, and the server then says that image requests are refused.
 - **Muse-Glimmer-1.5 on V100 (`sm_70`):** align split-K attention tiles to 32-token boundaries and use the same Tensor-Core dispatch for single-token decode and multi-token verify, so V100 greedy output with `--drafter` matches plain decoding (V100 greedy text can change, with and without the drafter) (#354).
 - **Qwen4 / Flash-Next:** the chunk grid of chat prompts no longer changes after the first long prompt, so a resumed turn does not read a short extra chunk (#271).
+- **`--vram-budget` works in every CUDA engine.** Before, only NemoChonk without `--split layer` kept to it, and a conversation that grew could pass it; the other engines took the option without a word and ignored it. Now every engine
+  plans inside what the option leaves, a longer NemoChonk K/V takes the room from the experts, and a context that does not fit is made smaller, as on a card that is full.
 
 ## 3.7.0 (2026-12-22)
 
