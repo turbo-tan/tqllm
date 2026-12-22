@@ -3,11 +3,11 @@
 #include "device_free.hpp"
 #include "engine.hpp"
 #include <memory>
+#include <optional>
 
 namespace tqllm {
 struct Model::Impl {
-    explicit Impl(size_t vram_budget) : budget(vram_budget) {}
-    VramBudget budget;  // before the engine: set for its load, given up after its memory
+    std::optional<VramBudget> budget;  // before the engine: set for its load, given up after its memory
     std::unique_ptr<Engine> e;
 };
 }  // namespace tqllm
