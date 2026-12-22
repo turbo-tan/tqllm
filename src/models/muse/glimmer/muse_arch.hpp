@@ -158,4 +158,15 @@ int muse_dominant_exact_cols(const std::vector<MuseExactColEntry> & entries);
 // Caps per-slot speculative drafts in multi-slot batched verify so total verified tokens stay within exact_col_cap.
 int muse_batch_want_cap(int live_slots, int drafting_slots, int exact_col_cap, int max_drafts_per_slot = 15);
 
+// True when the CUDA Muse engine has a direct quantized/BF16 token-embedding gather kernel for ggml type `t`.
+bool muse_has_native_embed_type(uint32_t t);
+
+// Short display name for a native Muse token-embedding ggml type (or "other").
+const char * muse_embed_type_name(uint32_t t);
+
+// Placement rule for Muse token_embd.weight: mode < 0 = auto, 0 = GPU VRAM, > 0 = mapped host RAM.
+// Auto offloads only on discrete GPUs with mapped-host support when keeping embeddings in VRAM exceeds avail_vram.
+bool muse_should_embed_on_host(int mode, bool integrated, bool can_map_host,
+                               uint64_t embd_bytes, uint64_t need_with_embd, uint64_t avail_vram);
+
 }  // namespace tqllm

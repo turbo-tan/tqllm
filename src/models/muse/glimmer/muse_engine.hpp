@@ -183,6 +183,11 @@ struct MuseEngine final : Engine {
 
     bool split_layers_ = false;
     bool split_tp_ = false;
+    int embed_host_opt_ = -1;     // -1: auto, 0: GPU VRAM, 1: mapped host RAM
+    bool embed_on_host_ = false;
+    void * h_embd_ = nullptr;
+    size_t embd_host_bytes_ = 0;
+    size_t embd_vram_bytes_ = 0;
     bool tp_mode_ = false;
     bool p2p_uva_ = false;
     bool fast_greedy_head_ = false;
@@ -297,11 +302,13 @@ struct MuseEngine final : Engine {
     MuseEngine(const std::string & path, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
-               const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1);
+               const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
+               int embed_host = -1);
     MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
-               const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1);
+               const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
+               int embed_host = -1);
     ~MuseEngine() override;
 
     void init_from_gguf(const GgufFile & f, const std::string & draft = {});
@@ -329,11 +336,13 @@ struct MuseEngine final : Engine {
     void shrink_slot_kv(int s, uint32_t keep_pos);
     void cleanup_cuda();
     const void * put_raw(const void * h, size_t bytes);
+    void * alloc_host_embed(size_t bytes);
+    const void * host_embed_dev_ptr() const;
     Upload uploader();
     Buf upload_norm(const GgufFile & f, const std::string & name);
     Mat load_matrix_raw(uint32_t type, const std::vector<char> & raw, int rows, int cols, const std::string & name);
     Mat load_matrix(const GgufFile & f, const std::string & name, int rows, int cols);
-    Mat load_embed(const GgufFile & f);
+    void load_token_embed(const GgufFile & f, bool tp_mode);
     void load(const GgufFile & f);
     void allocate();
 
@@ -404,6 +413,9 @@ struct MuseEngine final : Engine {
     uint32_t context() const override { return context_; }
     size_t kv_token_bytes() const override;
     size_t kv_device_bytes() const override { return kv_total_bytes_; }
+    // Single-table host-RAM / per-GPU VRAM embedding size (head offload is not wired on Muse).
+    size_t host_placed_bytes(bool head) const override { return head ? 0u : embd_host_bytes_; }
+    size_t host_placeable_bytes(bool head) const override { return head ? 0u : embd_vram_bytes_; }
     // KV bytes the format and context call for (logical plane sizes), independent of VMM rounding and what is mapped now
     size_t kv_planned_bytes() const { return kv_planned_bytes_; }
 };
@@ -414,6 +426,6 @@ std::unique_ptr<Engine> make_muse_engine_gguf(const GgufFile & f, const std::str
                                               const std::string & draft = {}, const std::string & kv_format = {},
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                               const std::vector<int> & device_override = {}, bool split_tp = false,
-                                              int slots = 1);
+                                              int slots = 1, int embed_host = -1);
 
 }  // namespace tqllm

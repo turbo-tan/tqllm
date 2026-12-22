@@ -119,20 +119,23 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
                 }
             }
         } else if (name == "token_embd.weight") {
-            embd_bytes = tb;
+            embd_bytes = muse_has_native_embed_type(kv.second.type)
+                ? tb
+                : uint64_t(hp.vocab_size) * uint64_t(hp.n_embd) * 2ULL;
         } else if (name == "output.weight") {
             head_bytes = tb;
         }
     }
+    std::vector<uint64_t> layer_cost_full = layer_cost;
     for (uint32_t l = 0; l < hp.n_layer; ++l) {
         const bool is_swa = hp.is_swa(l);
         const uint64_t initial_global_pos = has_vmm ? std::min<uint64_t>(context_, 65536ULL) : uint64_t(context_);
-        const uint64_t pos_cap = is_swa ? est_ring : initial_global_pos;
-        const uint64_t kv_l = is_swa
-            ? (2ULL * pos_cap * KD * 2ULL)
-            : (pos_cap * uint64_t(kv_plane_bytes_per_pos(k_bits_, hp.n_head_kv, hp.n_embd_head_k) +
-                                  kv_plane_bytes_per_pos(v_bits_, hp.n_head_kv, hp.n_embd_head_k)));
+        const uint64_t global_tok_b = uint64_t(kv_plane_bytes_per_pos(k_bits_, hp.n_head_kv, hp.n_embd_head_k) +
+                                               kv_plane_bytes_per_pos(v_bits_, hp.n_head_kv, hp.n_embd_head_k));
+        const uint64_t kv_l = is_swa ? (2ULL * est_ring * KD * 2ULL) : (initial_global_pos * global_tok_b);
+        const uint64_t kv_l_full = is_swa ? kv_l : (uint64_t(context_) * global_tok_b);
         layer_cost[l] += kv_l * uint64_t(slots_);
+        layer_cost_full[l] += kv_l_full * uint64_t(slots_);
     }
 
     uint64_t draft_est_bytes = 0;
@@ -157,6 +160,11 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     if (slots_ > 1 && split_tp_) {
         throw std::invalid_argument("muse: --split tp currently supports --np 1");
     }
+
+    uint64_t total_layers_cost = 0;
+    uint64_t total_layers_cost_full = 0;
+    for (uint64_t c : layer_cost) total_layers_cost += c;
+    for (uint64_t c : layer_cost_full) total_layers_cost_full += c;
 
     std::vector<int> chosen_devs;
     if (split_tp_) {
@@ -186,9 +194,14 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
             visible = 1;
         }
         const size_t free0 = tqllm::driver_free_bytes();
-        uint64_t total_layers_cost = 0;
-        for (uint64_t c : layer_cost) total_layers_cost += c;
-        const uint64_t single_need = total_layers_cost + embd_bytes + head_bytes + draft_est_bytes + (1280ULL << 20);
+        const uint64_t single_need_with_embd =
+            total_layers_cost + embd_bytes + head_bytes + draft_est_bytes + (1280ULL << 20);
+        const bool single_host_ok = (prop0.canMapHostMemory != 0) && muse_should_embed_on_host(
+            embed_host_opt_, prop0.integrated != 0, prop0.canMapHostMemory != 0,
+            embd_bytes, single_need_with_embd, uint64_t(free0));
+        const uint64_t single_need = single_host_ok
+            ? (single_need_with_embd - embd_bytes)
+            : single_need_with_embd;
 
         if (split_layers_ || !split_at_.empty()) {
             if (hp.n_layer < 2) {
@@ -199,23 +212,31 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
             }
         } else {
             bool auto_tp = false;
-            if (slots_ == 1 && visible >= 2 && hp.n_embd >= 2048u && prop0.major >= 8 && can_tp2(f)) {
-                cudaDeviceProp prop1{};
-                if (cudaGetDeviceProperties(&prop1, 1) == cudaSuccess &&
-                    prop1.major == prop0.major && prop1.minor == prop0.minor &&
-                    std::strcmp(prop0.name, prop1.name) == 0) {
+            if (slots_ == 1 && visible >= 2 && hp.n_embd >= 2048u && can_tp2(f)) {
+                cudaDeviceProp prop_g0{}, prop1{};
+                if (cudaGetDeviceProperties(&prop_g0, 0) == cudaSuccess &&
+                    cudaGetDeviceProperties(&prop1, 1) == cudaSuccess &&
+                    prop_g0.major >= 8 &&
+                    prop1.major == prop_g0.major && prop1.minor == prop_g0.minor &&
+                    std::strcmp(prop_g0.name, prop1.name) == 0) {
                     ck(cudaSetDevice(0));
                     const size_t fr0 = tqllm::driver_free_bytes();
                     ck(cudaSetDevice(1));
                     const size_t fr1 = tqllm::driver_free_bytes();
                     ck(cudaSetDevice(dev0));
-                    const uint64_t tp_need = (total_layers_cost + head_bytes) / 2ULL +
-                                             embd_bytes + draft_est_bytes + (1280ULL << 20);
-                    if (uint64_t(fr0) >= tp_need && uint64_t(fr1) >= tp_need) {
+                    const uint64_t tp_need_with_embd = (total_layers_cost_full + head_bytes) / 2ULL +
+                                                       embd_bytes + draft_est_bytes + (1280ULL << 20);
+                    const uint64_t tp_min_free = std::min(uint64_t(fr0), uint64_t(fr1));
+                    const bool tp_can_map = (prop_g0.canMapHostMemory != 0 && prop1.canMapHostMemory != 0);
+                    const bool tp_host_ok = tp_can_map && muse_should_embed_on_host(
+                        embed_host_opt_, (prop_g0.integrated != 0 || prop1.integrated != 0),
+                        tp_can_map, embd_bytes, tp_need_with_embd, tp_min_free);
+                    const uint64_t tp_need = tp_host_ok ? (tp_need_with_embd - embd_bytes) : tp_need_with_embd;
+                    if (tp_min_free >= tp_need) {
                         chosen_devs = {0, 1};
                         tp_mode_ = true;
                         auto_tp = true;
-                        std::fprintf(stderr, "[muse] auto --split tp across 2x %s (GPU 0, GPU 1)\n", prop0.name);
+                        std::fprintf(stderr, "[muse] auto --split tp across 2x %s (GPU 0, GPU 1)\n", prop_g0.name);
                     }
                 } else {
                     (void) cudaGetLastError();
@@ -223,15 +244,26 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
             }
             if (!auto_tp) {
                 if (visible >= 2 && hp.n_layer >= 2 && single_need > uint64_t(free0)) {
+                    cudaDeviceProp prop_r0{};
+                    const bool has_r0_prop = (cudaGetDeviceProperties(&prop_r0, 0) == cudaSuccess);
+                    if (!has_r0_prop) (void) cudaGetLastError();
                     const int max_w = std::min({visible, kMaxSplitRanks, int(hp.n_layer)});
                     int chosen_w = max_w;
                     uint64_t cum_free = 0;
                     for (int r = 0; r < max_w; ++r) {
                         ck(cudaSetDevice(r));
                         cum_free += uint64_t(tqllm::driver_free_bytes());
-                        if (r >= 1 && cum_free >= single_need + uint64_t(r) * (768ULL << 20)) {
-                            chosen_w = r + 1;
-                            break;
+                        if (r >= 1) {
+                            const uint64_t agg_need_w = single_need_with_embd + uint64_t(r) * (768ULL << 20);
+                            const bool r0_host_ok = has_r0_prop && (prop_r0.canMapHostMemory != 0) &&
+                                muse_should_embed_on_host(embed_host_opt_, prop_r0.integrated != 0,
+                                                          prop_r0.canMapHostMemory != 0,
+                                                          embd_bytes, agg_need_w, cum_free);
+                            const uint64_t eff_need_w = r0_host_ok ? (agg_need_w - embd_bytes) : agg_need_w;
+                            if (cum_free >= eff_need_w) {
+                                chosen_w = r + 1;
+                                break;
+                            }
                         }
                     }
                     ck(cudaSetDevice(dev0));
@@ -251,6 +283,10 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     std::map<int, int> dev_dup_count;
     for (int d : chosen_devs) ++dev_dup_count[d];
     const bool allow_volta_kv = (W == 1);
+    bool any_integrated = false;
+    bool all_can_map = true;
+    bool rank0_integrated = false;
+    bool rank0_can_map = true;
 
     for (int r = 0; r < W; ++r) {
         const int d = chosen_devs[size_t(r)];
@@ -258,6 +294,12 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         ck(cudaSetDevice(d));
         cudaDeviceProp prop{};
         ck(cudaGetDeviceProperties(&prop, d));
+        if (prop.integrated) any_integrated = true;
+        if (!prop.canMapHostMemory) all_can_map = false;
+        if (r == 0) {
+            rank0_integrated = (prop.integrated != 0);
+            rank0_can_map = (prop.canMapHostMemory != 0);
+        }
         if (prop.major < 7) {
             throw std::runtime_error("muse: GPU " + std::to_string(d) + " requires compute capability 7.0+");
         }
@@ -317,6 +359,49 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     ck(cudaSetDevice(chosen_devs[0]));
     active_rank_ = 0;
 
+    // In TP=2 both ranks read token_embd directly; in 1-GPU and --split layer only rank 0 does.
+    const bool embd_integrated = tp_mode_ ? any_integrated : rank0_integrated;
+    const bool embd_can_map = tp_mode_ ? all_can_map : rank0_can_map;
+    std::vector<LayerRange> ranges;
+    if (!tp_mode_ && W == 1) {
+        ranges.push_back({0u, hp.n_layer});
+    } else if (!tp_mode_ && !split_at_.empty()) {
+        ranges = split_ranges(hp.n_layer, W, split_at_);
+    }
+
+    if (tp_mode_) {
+        const uint64_t need_with_embd =
+            (total_layers_cost_full + head_bytes) / 2ULL + embd_bytes + draft_est_bytes + (1280ULL << 20);
+        const uint64_t avail_vram = std::min(uint64_t(dev_free[0]), uint64_t(dev_free[1]));
+        embed_on_host_ = muse_should_embed_on_host(embed_host_opt_, embd_integrated, embd_can_map,
+                                                   embd_bytes, need_with_embd, avail_vram);
+    } else if (W == 1) {
+        const uint64_t need_with_embd =
+            total_layers_cost_full + embd_bytes + head_bytes + draft_est_bytes + (1280ULL << 20);
+        embed_on_host_ = muse_should_embed_on_host(embed_host_opt_, embd_integrated, embd_can_map,
+                                                   embd_bytes, need_with_embd, uint64_t(dev_free[0]));
+    } else {
+        const uint64_t agg_need = total_layers_cost_full + embd_bytes + head_bytes + draft_est_bytes +
+                                  uint64_t(W) * (768ULL << 20) + (256ULL << 20);
+        uint64_t agg_avail = 0;
+        for (size_t fr : dev_free) agg_avail += uint64_t(fr);
+        uint64_t rank0_layers = 0;
+        if (!ranges.empty()) {
+            for (uint32_t l = ranges[0].lo; l < ranges[0].hi; ++l) rank0_layers += layer_cost_full[l];
+        } else if (!layer_cost_full.empty()) {
+            rank0_layers = layer_cost_full[0];
+        }
+        const uint64_t rank0_need = rank0_layers + embd_bytes + (768ULL << 20);
+        embed_on_host_ =
+            muse_should_embed_on_host(embed_host_opt_, embd_integrated, embd_can_map,
+                                       embd_bytes, agg_need, agg_avail) ||
+            muse_should_embed_on_host(embed_host_opt_, embd_integrated, embd_can_map,
+                                       embd_bytes, rank0_need, uint64_t(dev_free[0]));
+    }
+    if (embed_on_host_ && !embd_can_map) {
+        throw std::runtime_error("muse: --embed-host on requires CUDA mapped host memory support");
+    }
+
     if (tp_mode_) {
         for (int r = 0; r < W; ++r) {
             devs_[size_t(r)].range = {0u, hp.n_layer};
@@ -327,16 +412,11 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         return;
     }
 
-    std::vector<LayerRange> ranges;
-    if (W == 1) {
-        ranges.push_back({0u, hp.n_layer});
-    } else if (!split_at_.empty()) {
-        ranges = split_ranges(hp.n_layer, W, split_at_);
-    } else {
+    if (ranges.empty()) {
         std::vector<uint64_t> budget(size_t(W), 0);
         for (int r = 0; r < W; ++r) {
             uint64_t fixed = (768ULL << 20);
-            if (r == 0) fixed += embd_bytes;
+            if (r == 0 && !embed_on_host_) fixed += embd_bytes;
             if (r == W - 1) fixed += head_bytes + draft_est_bytes + (256ULL << 20);
             const uint64_t fr = uint64_t(dev_free[size_t(r)]);
             budget[size_t(r)] = (fr > fixed + (256ULL << 20)) ? (fr - fixed) : (256ULL << 20);

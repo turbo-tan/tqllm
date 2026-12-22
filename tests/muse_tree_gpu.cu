@@ -513,4 +513,343 @@ int run_muse15_bf16_np4_batch_cap_case(const std::filesystem::path & dir) {
     return fails;
 }
 
+int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count) {
+    int fails = 0;
+    const uint64_t H = 256, FF = 256, V = 64, HD = 128, NH = 32, NKV = 2, QD = NH * HD, KD = NKV * HD;
+    const uint64_t DFL_QD = 4u * HD;
+    const std::filesystem::path bf_dir = dir / "muse15_embhost_bf16";
+    const std::filesystem::path f32_dir = dir / "muse15_embhost_f32";
+    const std::filesystem::path dfl_dir = dir / "muse15_embhost_dfl";
+    std::filesystem::create_directories(bf_dir);
+    std::filesystem::create_directories(f32_dir);
+    std::filesystem::create_directories(dfl_dir);
+
+    auto write_text_file = [](const std::filesystem::path & p, const std::string & s) {
+        std::ofstream o(p);
+        o << s;
+    };
+    auto encode_f32_vec = [](const std::vector<float> & v) {
+        std::vector<char> out(v.size() * sizeof(float));
+        std::memcpy(out.data(), v.data(), out.size());
+        return out;
+    };
+
+    auto build_model = [&](const std::filesystem::path & dst, const std::string & cfg_json,
+                           bool is_dfl, bool f32_embed) {
+        write_text_file(dst / "config.json", cfg_json);
+        std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<char>>> st;
+        auto add_bf16 = [&](const std::string & name, std::vector<uint64_t> sh, uint32_t seed, float scale) {
+            size_t n = 1;
+            for (uint64_t d : sh) n *= size_t(d);
+            st.emplace_back(name, "BF16", std::move(sh), encode_bf16_tree(det_vals_tree(n, seed, scale)));
+        };
+        auto add_const_bf16 = [&](const std::string & name, std::vector<uint64_t> sh, float val) {
+            size_t n = 1;
+            for (uint64_t d : sh) n *= size_t(d);
+            st.emplace_back(name, "BF16", std::move(sh), encode_bf16_tree(std::vector<float>(n, val)));
+        };
+        if (!is_dfl) {
+            write_text_file(dst / "tokenizer.json",
+                R"({"version":"1.0","added_tokens":[{"id":62,"content":"<|eom|>","special":true},{"id":63,"content":"<|eot|>","special":true}],"post_processor":null,"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}})");
+            write_text_file(dst / "tokenizer_config.json", R"({"add_bos_token":null,"bos_token":"a","eos_token":"b"})");
+            const std::string P = "model.language_model.";
+            if (f32_embed) {
+                st.emplace_back(P + "embed_tokens.weight", "F32", std::vector<uint64_t>{V, H},
+                                encode_f32_vec(det_vals_tree(size_t(V * H), 1701u, 0.35f)));
+            } else {
+                add_bf16(P + "embed_tokens.weight", {V, H}, 1701u, 0.35f);
+            }
+            add_bf16("lm_head.weight", {V, H}, 1702u, 0.2f);
+            add_const_bf16(P + "norm.weight", {H}, 1.0f);
+            for (uint64_t l = 0; l < 4u; ++l) {
+                const std::string p = P + "layers." + std::to_string(l) + ".";
+                const uint32_t b = 1710u + uint32_t(l) * 20u;
+                add_const_bf16(p + "input_layernorm.weight", {H}, 1.0f);
+                add_const_bf16(p + "post_attention_layernorm.weight", {H}, 1.0f);
+                add_const_bf16(p + "pre_feedforward_layernorm.weight", {H}, 1.0f);
+                add_const_bf16(p + "post_feedforward_layernorm.weight", {H}, 1.0f);
+                add_const_bf16(p + "self_attn.q_norm.weight", {HD}, 3.87f);
+                add_const_bf16(p + "self_attn.k_norm.weight", {HD}, 1.0f);
+                add_bf16(p + "self_attn.q_proj.weight", {QD, H}, b + 1u, 0.08f);
+                add_bf16(p + "self_attn.k_proj.weight", {KD, H}, b + 2u, 0.08f);
+                add_bf16(p + "self_attn.v_proj.weight", {KD, H}, b + 3u, 0.08f);
+                add_bf16(p + "self_attn.gate_proj.weight", {QD, H}, b + 4u, 0.08f);
+                add_bf16(p + "self_attn.o_proj.weight", {H, QD}, b + 5u, 0.08f);
+                add_bf16(p + "mlp.gate_proj.weight", {FF, H}, b + 6u, 0.08f);
+                add_bf16(p + "mlp.up_proj.weight", {FF, H}, b + 7u, 0.08f);
+                add_bf16(p + "mlp.down_proj.weight", {H, FF}, b + 8u, 0.08f);
+            }
+        } else {
+            add_bf16("fc.weight", {H, 2u * H}, 1801u, 0.05f);
+            add_const_bf16("hidden_norm.weight", {H}, 1.0f);
+            add_const_bf16("norm.weight", {H}, 1.0f);
+            add_bf16("candidate_selector.hidden_projection.weight", {H, H}, 1802u, 0.05f);
+            add_bf16("candidate_selector.predecessor_codebook", {V, H}, 1803u, 0.05f);
+            add_bf16("candidate_selector.successor_codebook", {V, H}, 1804u, 0.05f);
+            for (uint64_t l = 0; l < 2u; ++l) {
+                const std::string p = "layers." + std::to_string(l) + ".";
+                const uint32_t b = 1850u + uint32_t(l) * 20u;
+                add_const_bf16(p + "input_layernorm.weight", {H}, 1.0f);
+                add_const_bf16(p + "post_attention_layernorm.weight", {H}, 1.0f);
+                add_const_bf16(p + "self_attn.q_norm.weight", {HD}, 1.0f);
+                add_const_bf16(p + "self_attn.k_norm.weight", {HD}, 1.0f);
+                add_const_bf16(p + "attention_conv.base_kernel", {2, 2, H}, 0.25f);
+                add_const_bf16(p + "mlp_conv.base_kernel", {2, 2, H}, 0.25f);
+                add_bf16(p + "attention_conv.kernel_projection.weight", {64, H}, b + 1u, 0.05f);
+                add_bf16(p + "mlp_conv.kernel_projection.weight", {64, H}, b + 2u, 0.05f);
+                add_bf16(p + "self_attn.q_proj.weight", {DFL_QD, H}, b + 3u, 0.05f);
+                add_bf16(p + "self_attn.k_proj.weight", {KD, H}, b + 4u, 0.05f);
+                add_bf16(p + "self_attn.v_proj.weight", {KD, H}, b + 5u, 0.05f);
+                add_bf16(p + "self_attn.o_proj.weight", {H, DFL_QD}, b + 6u, 0.05f);
+                add_bf16(p + "mlp.gate_proj.weight", {FF, H}, b + 7u, 0.05f);
+                add_bf16(p + "mlp.up_proj.weight", {FF, H}, b + 8u, 0.05f);
+                add_bf16(p + "mlp.down_proj.weight", {H, FF}, b + 9u, 0.05f);
+            }
+        }
+        write_st_items_tree(dst / "model.safetensors", st);
+    };
+
+    const std::string model_cfg =
+        R"({"architectures":["MuseGlimmerForConditionalGeneration"],"text_config":{"num_hidden_layers":4,"vocab_size":64,"max_position_embeddings":512,"hidden_size":256,"intermediate_size":256,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"sliding_window":128,"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],"layer_rope_theta":{"sliding_attention":500000.0,"full_attention":0},"qk_scale_factor":3.87,"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0}})";
+    const std::string dfl_cfg =
+        R"({"architectures":["DFlash2DraftModel"],"hidden_size":256,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"rms_norm_eps":1e-5,"vocab_size":64,"sliding_window":128,"rope_parameters":{"rope_theta":500000.0},"dflash_config":{"block_size":16,"mask_token_id":60,"target_layer_ids":[1,3],"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}})";
+    build_model(bf_dir, model_cfg, false, false);
+    build_model(f32_dir, model_cfg, false, true);
+    build_model(dfl_dir, dfl_cfg, true, false);
+
+    const GgufFile bf_g = gguf_open(bf_dir.string());
+    const GgufFile f32_g = gguf_open(f32_dir.string());
+    const size_t expect_bf16_b = size_t(V * H * 2u);
+    const std::vector<uint32_t> prompt = {1u, 4u, 9u, 15u, 23u, 31u, 42u, 7u, 18u, 29u, 51u, 60u};
+    const uint32_t n_gen = 20u;
+
+    auto read_logits_h = [&](tqllm::Engine & e) {
+        std::vector<float> out(size_t(V), 0.0f);
+        if (cudaMemcpy(out.data(), e.logits(), out.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            ++fails;
+        }
+        return out;
+    };
+    auto max_diff = [&](const std::vector<float> & a, const std::vector<float> & b) {
+        float d = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+                ++fails;
+                return 1e9f;
+            }
+            d = std::max(d, std::fabs(a[i] - b[i]));
+        }
+        return d;
+    };
+    auto step_logits = [&](tqllm::Engine & e) {
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            (void)e.step(prompt[i], uint32_t(i), i + 1u == prompt.size(), nullptr);
+        }
+        return read_logits_h(e);
+    };
+    auto run_gen = [&](tqllm::Engine & e, bool tree, std::vector<float> * first_lg = nullptr) {
+        e.set_ignore_eos(true);
+        e.set_tree(tree);
+        e.spec_begin(prompt, n_gen, 0);
+        if (first_lg) *first_lg = read_logits_h(e);
+        while (e.spec_advance()) {}
+        return e.spec_finish(nullptr);
+    };
+
+    // 1) 1-GPU BF16 native embedding: GPU vs host RAM + auto (-1) (plain + DFlash2 chain + DFlash2 tree).
+    {
+        auto g_gpu = make_muse_engine_gguf(bf_g, "", 512u, "", "bf16", false, {}, {}, false, 1, /*embed_host=*/0);
+        auto g_ram = make_muse_engine_gguf(bf_g, "", 512u, "", "bf16", false, {}, {}, false, 1, /*embed_host=*/1);
+        auto g_auto = make_muse_engine_gguf(bf_g, "", 512u, "", "bf16", false, {}, {}, false, 1, /*embed_host=*/-1);
+        if (g_gpu->host_placed_bytes(false) != 0u || g_gpu->host_placeable_bytes(false) != expect_bf16_b ||
+            g_ram->host_placed_bytes(false) != expect_bf16_b || g_ram->host_placeable_bytes(false) != 0u ||
+            g_ram->kernels().find("(host)") == std::string::npos ||
+            g_gpu->kernels().find("(host)") != std::string::npos ||
+            (g_auto->host_placed_bytes(false) + g_auto->host_placeable_bytes(false)) != expect_bf16_b) {
+            std::printf("FAIL [muse15_embed_host_1gpu_meta] gpu=%zu/%zu ram=%zu/%zu auto=%zu/%zu k=%s\n",
+                        g_gpu->host_placed_bytes(false), g_gpu->host_placeable_bytes(false),
+                        g_ram->host_placed_bytes(false), g_ram->host_placeable_bytes(false),
+                        g_auto->host_placed_bytes(false), g_auto->host_placeable_bytes(false),
+                        g_ram->kernels().c_str());
+            ++fails;
+        }
+        std::vector<float> lg_gpu, lg_ram, lg_auto;
+        const auto out_gpu = run_gen(*g_gpu, false, &lg_gpu);
+        const auto out_ram = run_gen(*g_ram, false, &lg_ram);
+        const auto out_auto = run_gen(*g_auto, false, &lg_auto);
+        const float d_plain = max_diff(lg_gpu, lg_ram);
+        const float d_auto = max_diff(lg_gpu, lg_auto);
+        if (out_gpu != out_ram || out_gpu != out_auto || d_plain != 0.0f || d_auto != 0.0f) {
+            std::printf("FAIL [muse15_embed_host_1gpu_plain] eq=%d/%d max_diff=%.9f/%.9f\n",
+                        int(out_gpu == out_ram), int(out_gpu == out_auto), d_plain, d_auto);
+            ++fails;
+        }
+
+        auto s_gpu = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", false, {}, {}, false, 1, /*embed_host=*/0);
+        auto s_ram = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", false, {}, {}, false, 1, /*embed_host=*/1);
+        const auto out_chain_gpu = run_gen(*s_gpu, false);
+        const auto out_chain_ram = run_gen(*s_ram, false);
+        const auto out_tree_gpu = run_gen(*s_gpu, true);
+        const auto out_tree_ram = run_gen(*s_ram, true);
+        if (out_chain_ram != out_gpu || out_chain_gpu != out_gpu ||
+            out_tree_ram != out_gpu || out_tree_gpu != out_gpu) {
+            std::printf("FAIL [muse15_embed_host_1gpu_dfl] chain_eq=%d tree_eq=%d\n",
+                        int(out_chain_ram == out_gpu), int(out_tree_ram == out_gpu));
+            ++fails;
+        }
+    }
+
+    // 2) Q8_0 native embedding (TQ GGUF format): 1-GPU + DFlash2 + 2-GPU TP=2 bit-exact parity.
+    {
+        GgufFile q8_g = bf_g;
+        const size_t n_blocks = size_t(V) * size_t(H / 32u);
+        const size_t expect_q8_b = n_blocks * 34u;
+        const auto q8_vals = det_vals_tree(size_t(V * H), 1709u, 0.35f);
+        std::vector<char> q8_raw(expect_q8_b);
+        for (size_t b = 0; b < n_blocks; ++b) {
+            float amax = 0.0f;
+            for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(q8_vals[b * 32u + size_t(i)]));
+            const float d = amax / 127.0f;
+            const uint16_t dh = f32_to_f16_u16(d);
+            char * dst = q8_raw.data() + b * 34u;
+            std::memcpy(dst, &dh, 2u);
+            const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            for (int i = 0; i < 32; ++i) {
+                const int q = std::max(-127, std::min(127, int(std::lrint(q8_vals[b * 32u + size_t(i)] * id))));
+                dst[2 + i] = static_cast<char>(static_cast<int8_t>(q));
+            }
+        }
+        auto & te = q8_g.tensors.at("token_embd.weight");
+        te.type = GGML_Q8_0;
+        te.bytes = expect_q8_b;
+        te.make = [q8_raw]() { return q8_raw; };
+
+        auto q_gpu = make_muse_engine_gguf(q8_g, "", 512u, dfl_dir.string(), "bf16", false, {}, {}, false, 1, /*embed_host=*/0);
+        auto q_ram = make_muse_engine_gguf(q8_g, "", 512u, dfl_dir.string(), "bf16", false, {}, {}, false, 1, /*embed_host=*/1);
+        std::vector<float> lg_q_gpu, lg_q_ram;
+        const auto out_q_gpu = run_gen(*q_gpu, true, &lg_q_gpu);
+        const auto out_q_ram = run_gen(*q_ram, true, &lg_q_ram);
+        const float d_q8 = max_diff(lg_q_gpu, lg_q_ram);
+        if (q_ram->host_placed_bytes(false) != expect_q8_b || q_gpu->host_placeable_bytes(false) != expect_q8_b ||
+            out_q_gpu != out_q_ram || d_q8 != 0.0f) {
+            std::printf("FAIL [muse15_embed_host_q8] bytes=%zu/%zu eq=%d max_diff=%.9f\n",
+                        q_ram->host_placed_bytes(false), q_gpu->host_placeable_bytes(false),
+                        int(out_q_gpu == out_q_ram), d_q8);
+            ++fails;
+        }
+        const std::vector<int> devs2 = (dev_count >= 2) ? std::vector<int>{0, 1} : std::vector<int>{0, 0};
+        auto qtp_gpu = make_muse_engine_gguf(q8_g, "", 512u, dfl_dir.string(), "bf16", false, {}, devs2, true, 1, /*embed_host=*/0);
+        auto qtp_ram = make_muse_engine_gguf(q8_g, "", 512u, dfl_dir.string(), "bf16", false, {}, devs2, true, 1, /*embed_host=*/1);
+        const auto out_qtp_gpu = run_gen(*qtp_gpu, false);
+        const auto out_qtp_ram = run_gen(*qtp_ram, false);
+        if (qtp_ram->host_placed_bytes(false) != expect_q8_b || out_qtp_gpu != out_qtp_ram) {
+            std::printf("FAIL [muse15_embed_host_q8_tp2] bytes=%zu eq=%d\n",
+                        qtp_ram->host_placed_bytes(false), int(out_qtp_gpu == out_qtp_ram));
+            ++fails;
+        }
+    }
+
+    // 3) Non-native F32 embedding converted row-by-row directly into BF16 mapped host RAM.
+    {
+        auto f_gpu = make_muse_engine_gguf(f32_g, "", 512u, "", "bf16", false, {}, {}, false, 1, /*embed_host=*/0);
+        auto f_ram = make_muse_engine_gguf(f32_g, "", 512u, "", "bf16", false, {}, {}, false, 1, /*embed_host=*/1);
+        std::vector<float> lg_gpu, lg_ram;
+        const auto out_gpu = run_gen(*f_gpu, false, &lg_gpu);
+        const auto out_ram = run_gen(*f_ram, false, &lg_ram);
+        const float d_f32 = max_diff(lg_gpu, lg_ram);
+        if (f_ram->host_placed_bytes(false) != expect_bf16_b || out_gpu != out_ram || d_f32 != 0.0f) {
+            std::printf("FAIL [muse15_embed_host_f32] bytes=%zu eq=%d max_diff=%.9f\n",
+                        f_ram->host_placed_bytes(false), int(out_gpu == out_ram), d_f32);
+            ++fails;
+        }
+    }
+
+    // 4) 2-GPU --split layer + DFlash2 drafter and 2-GPU --split tp + DFlash2 TP=2 drafter.
+    {
+        const std::vector<int> devs2 = (dev_count >= 2) ? std::vector<int>{0, 1} : std::vector<int>{0, 0};
+        auto ls_gpu = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", true, {2u}, devs2, false, 1, /*embed_host=*/0);
+        auto ls_ram = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", true, {2u}, devs2, false, 1, /*embed_host=*/1);
+        const auto out_ls_gpu = run_gen(*ls_gpu, false);
+        const auto out_ls_ram = run_gen(*ls_ram, false);
+        if (ls_ram->host_placed_bytes(false) != expect_bf16_b || out_ls_ram != out_ls_gpu) {
+            std::printf("FAIL [muse15_embed_host_split_layer] bytes=%zu eq=%d\n",
+                        ls_ram->host_placed_bytes(false), int(out_ls_ram == out_ls_gpu));
+            ++fails;
+        }
+
+        auto tp_gpu = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", false, {}, devs2, true, 1, /*embed_host=*/0);
+        auto tp_ram = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", false, {}, devs2, true, 1, /*embed_host=*/1);
+        // Use step() for full TP=2 logits (spec_begin enables fast_greedy_head_, skipping logits_ writes).
+        const auto lg_tp_gpu = step_logits(*tp_gpu);
+        const auto lg_tp_ram = step_logits(*tp_ram);
+        const float d_tp = max_diff(lg_tp_gpu, lg_tp_ram);
+        const auto out_tp_gpu = run_gen(*tp_gpu, false);
+        const auto out_tp_ram = run_gen(*tp_ram, false);
+        if (tp_ram->host_placed_bytes(false) != expect_bf16_b ||
+            tp_gpu->host_placeable_bytes(false) != expect_bf16_b ||
+            tp_ram->kernels().find("(host)/tp:2") == std::string::npos ||
+            out_tp_ram != out_tp_gpu || d_tp != 0.0f) {
+            std::printf("FAIL [muse15_embed_host_tp2] bytes=%zu/%zu k=%s eq=%d max_diff=%.9f\n",
+                        tp_ram->host_placed_bytes(false), tp_gpu->host_placeable_bytes(false),
+                        tp_ram->kernels().c_str(), int(out_tp_ram == out_tp_gpu), d_tp);
+            ++fails;
+        }
+    }
+
+    // 5) --np 4 multi-slot batched verify + DFlash2 draft_multi with host RAM embeddings.
+    {
+        const std::vector<std::vector<uint32_t>> p4 = {
+            {1u, 4u, 9u, 15u, 23u, 31u},
+            {2u, 7u, 13u, 19u, 28u, 37u, 44u},
+            {3u, 8u, 14u, 21u, 33u, 45u, 56u, 58u},
+            {5u, 11u, 17u, 25u, 34u, 48u, 59u},
+        };
+        auto run_np4 = [&](int emb_mode) {
+            auto e = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", false, {}, {}, false, 4, emb_mode);
+            if (emb_mode == 1 && e->host_placed_bytes(false) != expect_bf16_b) {
+                std::printf("FAIL [muse15_embed_host_np4_meta] bytes=%zu\n", e->host_placed_bytes(false));
+                ++fails;
+            }
+            for (int s = 0; s < 4; ++s) {
+                e->select_slot(s);
+                e->set_ignore_eos(true);
+                e->spec_begin(p4[size_t(s)], 12u, 0);
+            }
+            bool done[4] = {false, false, false, false};
+            for (int it = 0; it < 64; ++it) {
+                int ids[4]{}, nl = 0;
+                for (int s = 0; s < 4; ++s) if (!done[s]) ids[nl++] = s;
+                if (nl == 0) break;
+                bool sd[4]{};
+                e->spec_step(ids, nl, sd);
+                for (int i = 0; i < nl; ++i) done[ids[i]] = sd[i];
+            }
+            std::vector<std::vector<uint32_t>> outs(4);
+            for (int s = 0; s < 4; ++s) {
+                e->select_slot(s);
+                outs[size_t(s)] = e->spec_finish(nullptr);
+            }
+            return outs;
+        };
+        const auto np4_gpu = run_np4(0);
+        const auto np4_ram = run_np4(1);
+        if (np4_ram != np4_gpu || np4_ram[0].size() != 12u) {
+            std::puts("FAIL [muse15_embed_host_np4] multi-slot host embed != gpu embed");
+            ++fails;
+        }
+    }
+
+    std::printf("case %-18s devs=%d -> %s\n", "muse15_embed_host", dev_count, fails ? "FAIL" : "PASS");
+    return fails;
+}
+
+int run_muse15_extra_cases(const std::filesystem::path & dir, int dev_count) {
+    int fails = 0;
+    fails += run_muse15_bf16_np4_batch_cap_case(dir);
+    fails += run_muse15_tree_verify_case(dir);
+    fails += run_muse15_volta_splitk_tile_case();
+    fails += run_muse15_embed_host_case(dir, dev_count);
+    return fails;
+}
+
 }  // namespace tqllm

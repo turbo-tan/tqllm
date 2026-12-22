@@ -120,7 +120,12 @@ bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o) {
     else if (a == "--embed-host" || a == "--head-host") {  // memory placement the fit otherwise picks only when short
         const std::string v = value();
         if (v != "on" && v != "off") throw std::invalid_argument(a + " must be on or off");
-        (a == "--embed-host" ? o.embed_host : o.head_host) = v == "on";
+        if (a == "--embed-host") {
+            o.embed_host = (v == "on");
+            o.embed_host_set = true;
+        } else {
+            o.head_host = (v == "on");
+        }
     }
     else if (a == "--gdn-state") {
         const std::string v = value();

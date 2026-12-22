@@ -742,7 +742,10 @@ void test_chunked_muse_engine_injection(const fs::path & base, const std::vector
     const fs::path gguf_path = base / "muse_mm_test.gguf";
     b.write_to(gguf_path);
     const GgufFile gf = gguf_open(gguf_path.string());
-    auto eng = make_muse_engine_gguf(gf, gguf_path.string(), kCtx);
+    auto eng = make_muse_engine_gguf(gf, gguf_path.string(), kCtx, "", "", false, {}, {}, false, 1, /*embed_host=*/0);
+    check(eng->host_placed_bytes(false) == 0u &&
+          eng->host_placeable_bytes(false) == size_t(kV) * size_t(kH) * 2u,
+          "vision MuseEngine --embed-host off keeps embeddings in VRAM");
 
     // Upload vis_emb to device
     float * d_vis = nullptr;
@@ -820,6 +823,38 @@ void test_chunked_muse_engine_injection(const fs::path & base, const std::vector
                 kImgAt, kImgAt + uint32_t(nt), max_mm_diff, max_ctrl_diff);
     check(max_mm_diff < 2e-2, "chunked MuseEngine image injection matches embedded-row reference");
     check(max_ctrl_diff > 1e-3, "placeholder without image injection differs from image run");
+
+    // Host-RAM token embedding parity on the vision path (#358): bit-exact logits & greedy decode across chunk boundary.
+    {
+        auto eng_host = make_muse_engine_gguf(gf, gguf_path.string(), kCtx, "", "", false, {}, {}, false, 1, /*embed_host=*/1);
+        check(eng_host->host_placed_bytes(false) == size_t(kV) * size_t(kH) * 2u &&
+              eng_host->host_placeable_bytes(false) == 0u,
+              "vision MuseEngine --embed-host on reports host embedding bytes");
+        eng->set_ignore_eos(true);
+        eng_host->set_ignore_eos(true);
+        eng->set_prompt_images(spans);
+        eng_host->set_prompt_images(spans);
+        eng->spec_begin(mm_prompt, 8, 0);
+        eng_host->spec_begin(mm_prompt, 8, 0);
+        const std::vector<float> mm_lg_gpu = read_logits();
+        std::vector<float> mm_lg_host(kV);
+        cudaMemcpyAsync(mm_lg_host.data(), eng_host->logits(), kV * sizeof(float), cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        while (eng->spec_advance()) {}
+        while (eng_host->spec_advance()) {}
+        const auto mm_out_gpu = eng->spec_finish(nullptr);
+        const auto mm_out_host = eng_host->spec_finish(nullptr);
+        double max_host_diff = 0.0;
+        bool finite_ok = true;
+        for (uint32_t i = 0; i < kV; ++i) {
+            if (!std::isfinite(mm_lg_gpu[i]) || !std::isfinite(mm_lg_host[i])) finite_ok = false;
+            max_host_diff = std::max(max_host_diff, std::abs(double(mm_lg_gpu[i]) - double(mm_lg_host[i])));
+        }
+        std::printf("muse chunked vision --embed-host on vs GPU: max_diff=%.9f tokens_eq=%d\n",
+                    max_host_diff, int(mm_out_gpu == mm_out_host));
+        check(finite_ok && max_host_diff == 0.0 && mm_out_gpu == mm_out_host,
+              "chunked MuseEngine vision prefill + decode is bit-exact with --embed-host on");
+    }
 
     cudaFree(d_vis);
 }

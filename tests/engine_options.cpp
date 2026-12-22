@@ -91,8 +91,10 @@ int main() {
     expect(d.graph_keep_mb == 384 && parse({"--graph-keep-mb", "128"}).graph_keep_mb == 128 &&
            parse({"--graph-keep-mb", "0"}).graph_keep_mb == 0, "--graph-keep-mb (384 default, 0 = by count only)");
     expect(throws({"--graph-keep-mb", "-1"}), "negative --graph-keep-mb rejected");
-    expect(!d.embed_host && !d.head_host, "--embed-host / --head-host default off (the fit decides)");
-    expect(parse({"--embed-host", "on"}).embed_host && !parse({"--embed-host", "off"}).embed_host, "--embed-host on|off");
+    expect(!d.embed_host && !d.embed_host_set && !d.head_host, "--embed-host / --head-host default off (the fit decides)");
+    expect(parse({"--embed-host", "on"}).embed_host && parse({"--embed-host", "on"}).embed_host_set &&
+           !parse({"--embed-host", "off"}).embed_host && parse({"--embed-host", "off"}).embed_host_set,
+           "--embed-host on|off sets embed_host_set");
     expect(parse({"--head-host", "on"}).head_host && !parse({"--head-host", "off"}).head_host, "--head-host on|off");
     expect(throws({"--head-host", "yes"}) && throws({"--embed-host"}), "--head-host / --embed-host need on or off");
     expect(!d.gdn_state_f16 && parse({"--gdn-state", "f16"}).gdn_state_f16 && !parse({"--gdn-state", "f32"}).gdn_state_f16,

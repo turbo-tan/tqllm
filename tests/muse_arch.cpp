@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -950,6 +951,48 @@ int main() {
                 }
             }
         }
+    }
+
+    // Token-embedding host placement rules (#358): runtime checks (active even in Release/-DNDEBUG).
+    {
+        auto req = [](bool ok, const char * msg) {
+            if (!ok) {
+                std::fprintf(stderr, "FAIL [muse_arch]: %s\n", msg);
+                std::exit(1);
+            }
+        };
+        req(muse_has_native_embed_type(GGML_Q8_0) && std::strcmp(muse_embed_type_name(GGML_Q8_0), "Q8_0") == 0,
+            "Q8_0 native embed type + name");
+        req(muse_has_native_embed_type(GGML_BF16) && std::strcmp(muse_embed_type_name(GGML_BF16), "BF16") == 0,
+            "BF16 native embed type + name");
+        req(muse_has_native_embed_type(GGML_Q6_K) && muse_has_native_embed_type(GGML_TQ3_4S) &&
+                muse_has_native_embed_type(GGML_FQ4) && muse_has_native_embed_type(GGML_NVFP4G),
+            "additional native embed types");
+        req(!muse_has_native_embed_type(GGML_F32) && !muse_has_native_embed_type(GGML_F16) &&
+                std::strcmp(muse_embed_type_name(GGML_F32), "other") == 0,
+            "non-native embed types");
+
+        const uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        const uint64_t embd_q8 = 1400ull * 1024ull * 1024ull;
+        const uint64_t embd_bf16 = 2700ull * 1024ull * 1024ull;
+
+        req(!muse_should_embed_on_host(1, false, true, 0u, 20u * GiB, 12u * GiB),
+            "zero-size embedding never offloads");
+        req(muse_should_embed_on_host(1, false, true, embd_q8, 10u * GiB, 24u * GiB),
+            "explicit on forces host RAM on discrete GPU");
+        req(muse_should_embed_on_host(1, true, true, embd_bf16, 20u * GiB, 112u * GiB),
+            "explicit on forces host RAM on unified memory");
+        req(!muse_should_embed_on_host(0, false, true, embd_q8, 18u * GiB, 16u * GiB),
+            "explicit off keeps embeddings in VRAM when tight");
+        req(!muse_should_embed_on_host(-1, false, true, embd_q8, 20u * GiB, 24u * GiB) &&
+                !muse_should_embed_on_host(-1, false, true, embd_q8, 16u * GiB, 16u * GiB),
+            "auto stays in VRAM with headroom");
+        req(muse_should_embed_on_host(-1, false, true, embd_q8, 17u * GiB, 16u * GiB) &&
+                muse_should_embed_on_host(-1, false, true, embd_bf16, 15u * GiB, 12u * GiB),
+            "auto offloads to RAM on tight 12/16 GB discrete cards");
+        req(!muse_should_embed_on_host(-1, true, true, embd_bf16, 120u * GiB, 112u * GiB) &&
+                !muse_should_embed_on_host(-1, false, false, embd_q8, 18u * GiB, 16u * GiB),
+            "auto skips integrated GPUs and non-mappable devices");
     }
 
     std::printf("test-muse-arch: ALL PASS\n");
