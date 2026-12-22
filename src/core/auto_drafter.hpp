@@ -25,20 +25,37 @@ struct AutoDrafterFile {
     const char * path;      // path in that repo (also the path under the model folder and the cache)
     const char * sha256;    // of the file
     uint64_t bytes;
+    uint32_t hidden;        // <arch>.embedding_length of the model it drafts for (its dflash.embedding_length)
 };
-inline const AutoDrafterFile * auto_drafter_for(const std::string & arch) {
+// The table: one architecture can hold models of several widths (qwen4exp is Qwen4-35B-A3B, hidden 2048, and Flash-Next,
+// hidden 2560), and a drafter only fits the width it was trained for (#323: Flash-Next got the 35B drafter and exited).
+inline const AutoDrafterFile * auto_drafter_files(size_t & n) {
     static const AutoDrafterFile files[] = {
         {"qwen4exp", "YTan2000/Qwen4.0-35B-A3B-TQ", "drafters/Qwen4-35B-A3B-DFlash2-Q8_0.gguf",
-         "5dcdad89453cfa10401322421de15dee7aadc4a1e84111d199ff6e7d2ab35c98", 420178688ull},
+         "5dcdad89453cfa10401322421de15dee7aadc4a1e84111d199ff6e7d2ab35c98", 420178688ull, 2048},
     };
-    for (const auto & f : files) if (arch == f.arch) return &f;
+    n = sizeof(files) / sizeof(files[0]);
+    return files;
+}
+// the default drafter for a model of this architecture and hidden size; nullptr when none fits
+inline const AutoDrafterFile * auto_drafter_for(const std::string & arch, uint32_t hidden) {
+    size_t n = 0;
+    const AutoDrafterFile * files = auto_drafter_files(n);
+    for (size_t i = 0; i < n; ++i) if (arch == files[i].arch && hidden == files[i].hidden) return &files[i];
     return nullptr;
+}
+// whether some default drafter exists for the architecture (at another width): tqserve then says why it serves without
+inline bool auto_drafter_arch_known(const std::string & arch) {
+    size_t n = 0;
+    const AutoDrafterFile * files = auto_drafter_files(n);
+    for (size_t i = 0; i < n; ++i) if (arch == files[i].arch) return true;
+    return false;
 }
 
 // whether tqserve attaches the default drafter (pure: tests/auto_drafter.cpp)
-inline bool auto_drafter_wanted(const std::string & arch, bool draft_given, bool native_mtp, bool disabled, uint32_t np,
-                                bool fitq) {
-    return auto_drafter_for(arch) && !draft_given && !native_mtp && !disabled && np <= 1 && !fitq;
+inline bool auto_drafter_wanted(const std::string & arch, uint32_t hidden, bool draft_given, bool native_mtp, bool disabled,
+                                uint32_t np, bool fitq) {
+    return auto_drafter_for(arch, hidden) && !draft_given && !native_mtp && !disabled && np <= 1 && !fitq;
 }
 
 // candidate local paths, in order: <model dir>/<path>, <model dir>/<file name>, <cache>/<path>
