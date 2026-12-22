@@ -45,11 +45,19 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 
+# One model only, for faster work on its engine (no tests; Qwen is always in): tqserve with Muse, NemoChonk, ...
+cmake -S . -B build-muse -DCMAKE_BUILD_TYPE=Release -DTQLLM_MODELS=muse
+cmake --build build-muse -j --target tqserve
+
 # CPU-only build: tokenizer, GGUF, options, serving logic and the Python checks, no GPU needed
 cmake -S . -B build-cpu -DTQLLM_CUDA=OFF
 cmake --build build-cpu -j
 ctest --test-dir build-cpu --output-on-failure
 ```
+
+On Linux the GPU tests share one copy of the engine library (`libtqllm-tests.so`), so a full build stays small; `tqserve` is
+self-contained. A test that needs the static library instead (to wrap a symbol at link time) sets the target property
+`TQLLM_STATIC`.
 
 Run the server from the build: `./build/tqserve --model models/model.gguf --port 8086`. `tqserve --help` lists every
 option; `--list-kv` and `--list-flags` list the KV formats and environment flags.
