@@ -1344,8 +1344,11 @@ void nemochonk_calibrate_cpu_lane(Engine & engine) {
 void nemochonk_fit_host_tier(Engine & engine) {
     if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) {
         nc->fit_host_tier();
-        nc->preload_full_banks();
     }
+}
+
+void nemochonk_preload_banks(Engine & engine) {
+    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->preload_full_banks();
 }
 
 int nemochonk_bank_capacity(const Engine & engine, int layer) {
