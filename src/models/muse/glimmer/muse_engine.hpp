@@ -7,6 +7,7 @@
 #include "dflash2_drafter.hpp"
 #include "engine.hpp"
 #include "fp8_gemm.cuh"
+#include "graph_runner.hpp"
 #include "int8_gemm.cuh"
 #include "layer_split.hpp"
 #include "muse_arch.hpp"
@@ -26,10 +27,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <random>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -130,8 +129,8 @@ struct DevCtx {
     int i8_min_n = 17;
     std::vector<uint32_t> local_tap_layers;
     Buf feat_stage;
-    std::map<std::tuple<int, int, int>, cudaGraphExec_t> graphs;
-    std::set<std::tuple<int, int, int>> failed_graphs;
+    using MuseGraphKey = std::tuple<int, int, int>;
+    FullStepGraphRunner<MuseGraphKey> graph_runner;
 
     // TP=2 per-rank sharded weights, KV planes, and head/drafter scratch.
     Mat tp_embd, tp_head;
@@ -227,8 +226,6 @@ struct MuseEngine final : Engine {
     float * h_tp_dfl_v1_ = nullptr;
     uint32_t * h_tp_dfl_i1_ = nullptr;
     bool host_stage_busy_ = false;
-    bool decode_warmed_ = false;
-    std::set<std::pair<int, int>> warmed_graphs_;
     std::string kernels_tag_;
     int continuation_ = 0;
     struct Gen {
