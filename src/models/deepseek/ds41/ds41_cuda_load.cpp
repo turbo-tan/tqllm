@@ -221,6 +221,23 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
         make_event(mhc_ready, "creating mHC ready event");
         make_event(mhc_done, "creating mHC done event");
     }
+    {
+        GraphCachePolicy gpol{};
+        gpol.disable_on_failure = true;
+        GraphRunnerHooks ghooks{};
+        if (mhc_stream) ghooks.aux_streams = {{mhc_stream.get(), -1}};
+        ghooks.drain_streams = [this]() noexcept { return drain_streams(); };
+        ghooks.on_fatal_drain = [this]() {
+            unusable = true;
+            if (tp) tp->shutdown();
+        };
+        ghooks.on_disable = [this]() {
+            disable_decode_graphs = true;
+            clear_decode_graphs();
+        };
+        ghooks.tag = "deepseek41";
+        layer_graph_runner.configure(gpol, std::move(ghooks));
+    }
     allocate_state();
     decode_keep_free = std::max(keep_free, kDs41MinDecodeReserve);
     if (dspark_file) {

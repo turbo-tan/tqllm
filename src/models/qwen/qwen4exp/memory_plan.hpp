@@ -31,6 +31,14 @@ constexpr int kPrefillChunkMax = 32768;
 // (2 x kv_host_keep, what context_keep counts as device state) plus the prefill chunk being written. A buffer is made
 // before the chunk is known, so it takes the largest one; this is its device share (kv_page_on_device).
 inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { return 2 * kv_keep + size_t(chunk); }
+// The host K/V gathers (fn_layers.hpp host_gathers) in a prefill plan: made for K/V buffers with pages on the host, so a
+// request's plan counts them until they are built. The turn grid's plan (`grid`) counts them always: the grid and its
+// selection block are constants of the server and must not follow what an earlier request left on the device. RTX 5080
+// 16 GB, Qwen4-35B-A3B at 128K: grid 24576 / block 2048 became 28672 / 512 once they were built, so a turn resumed at
+// 24576 was off the new grid and read a 4096-token chunk of its own first (#271).
+inline bool plan_counts_gathers(bool kv_host, bool qsa, size_t cap, size_t kv_keep, bool built, bool grid = false) {
+    return kv_host && qsa && cap > 2 * kv_keep && (grid || !built);
+}
 // The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the rows its buffers already hold on the
 // device (`counted`: the decode share kv_device_rows), plus as many more of the request's `want` rows (prompt + reply,
 // within the sequence's capacity) as the leftover room holds (`spare`: what is free once the first chunk has every

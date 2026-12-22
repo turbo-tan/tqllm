@@ -920,13 +920,13 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
                 toks.push_back(cur);
                 if (!disable_graphs && s == 1) {
                     const auto &dg0 = ds.decode_graphs.at(0);
-                    check(dg0.pre[0] && dg0.pre[1] && dg0.pre_key[0] == 1ull && dg0.pre_key[1] == 1ull,
+                    check(dg0.pre[0] && dg0.pre[1] && dg0.pre[0].key() == 1ull && dg0.pre[1].key() == 1ull,
                           "short-context decode captures lightweight pre[0/1] graphs when mv <= top_k");
                 }
             }
             if (!disable_graphs) {
                 const auto &dg0 = ds.decode_graphs.at(0);
-                check(dg0.pre[0] && dg0.pre[1] && (dg0.pre_key[0] & 2ull) != 0 && (dg0.pre_key[1] & 2ull) != 0,
+                check(dg0.pre[0] && dg0.pre[1] && (dg0.pre[0].key() & 2ull) != 0 && (dg0.pre[1].key() & 2ull) != 0,
                       "short-context decode recaptures full indexer pre[0/1] graphs after crossing mv > top_k");
             }
             final_logits.resize(size_t(V));
@@ -961,13 +961,13 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
                 out.insert(out.end(), next.begin(), next.end());
                 if (!disable_graphs && si == 1) {
                     const auto &vg1 = ds.decode_graphs.at(0).verify[1];
-                    check(vg1.pre[0] && vg1.pre[1] && vg1.pre_key[0] == 1ull && vg1.pre_key[1] == 1ull,
+                    check(vg1.pre[0] && vg1.pre[1] && vg1.pre[0].key() == 1ull && vg1.pre[1].key() == 1ull,
                           "short-context verify captures lightweight pre[0/1] graphs when mv_hi <= top_k");
                 }
             }
             if (!disable_graphs) {
                 const auto &vg1 = ds.decode_graphs.at(0).verify[1];
-                check(vg1.pre[0] && vg1.pre[1] && (vg1.pre_key[0] & 2ull) != 0 && (vg1.pre_key[1] & 2ull) != 0,
+                check(vg1.pre[0] && vg1.pre[1] && (vg1.pre[0].key() & 2ull) != 0 && (vg1.pre[1].key() & 2ull) != 0,
                       "short-context verify recaptures full indexer pre[0/1] graphs across straddling mv_hi > top_k");
             }
             final_logits.resize(size_t(V));

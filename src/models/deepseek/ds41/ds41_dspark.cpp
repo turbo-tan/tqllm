@@ -3,7 +3,6 @@
 
 #include "common_kernels.cuh"
 #include "dequant.hpp"
-#include "graph_capture.hpp"
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
 #include "quant_kernels.cuh"
@@ -115,6 +114,17 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
 
     const auto * gmode = debug_value("graphs");
     disable_graphs_ = (gmode && *gmode == "eager");
+    {
+        GraphCachePolicy tpol{};
+        tpol.max_slots = 2;
+        tpol.warmup_hits = 1;
+        GraphRunnerHooks hooks{};
+        hooks.tag = "deepseek41 dspark";
+        graph_trunk_.configure(tpol, hooks);
+        GraphCachePolicy hpol = tpol;
+        hpol.max_slots = 16;
+        graph_heads_.configure(hpol, std::move(hooks));
+    }
 
     layers_.resize(size_t(cfg_.n_layer));
     for (int l = 0; l < cfg_.n_layer; ++l) {
@@ -401,8 +411,7 @@ Ds41Dspark::~Ds41Dspark() noexcept {
     // Drain stream before destroying graphs and joining CPU worker threads.
     if (stream_) (void) cudaStreamSynchronize(stream_);
     graph_heads_.clear();
-    graph_trunk_[0].exec.reset();
-    graph_trunk_[1].exec.reset();
+    graph_trunk_.clear();
     cpu_route_ev_.reset();
     shared_cpu_exec_ = nullptr;
     owned_cpu_exec_.reset();
@@ -601,37 +610,6 @@ void Ds41Dspark::ingest_context(int pos, int n, const Ds41DsparkIngestScratch * 
     if (ctx_pos_ > ring_cap_) ctx_valid_from_ = std::max(ctx_valid_from_, ctx_pos_ - ring_cap_);
 }
 
-template <class Fn>
-void Ds41Dspark::run_or_capture(GraphSlot & slot, Fn && fn) {
-    if (disable_graphs_ || slot.failed) {
-        fn();
-        return;
-    }
-    if (slot.exec) {
-        ds41_check(cudaGraphLaunch(slot.exec.get(), stream_), "launching DSpark CUDA graph");
-        return;
-    }
-    if (!slot.warmed) {
-        fn();
-        slot.warmed = true;
-        return;
-    }
-    // Drain prior work outside the capture fallback so genuine pre-existing GPU errors propagate.
-    ds41_check(cudaStreamSynchronize(stream_), "draining stream before DSpark graph capture");
-    try {
-        cudaGraph_t g = capture_graph(stream_, fn);
-        slot.exec.reset(instantiate_graph(g));
-    } catch (const std::exception & e) {
-        (void) cudaGetLastError();
-        std::fprintf(stderr, "deepseek41 dspark: CUDA graph disabled after capture fallback: %s\n", e.what());
-        slot.exec.reset();
-        slot.failed = true;
-        fn();
-        return;
-    }
-    ds41_check(cudaGraphLaunch(slot.exec.get(), stream_), "launching captured DSpark CUDA graph");
-}
-
 void Ds41Dspark::run_trunk_ops(const int * pos_dev, bool need_conf) {
     const int B = cfg_.block_size;
     const int H = cfg_.hidden, F = cfg_.ff_exp, D = cfg_.head_dim, nh = cfg_.n_heads;
@@ -827,9 +805,8 @@ std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max
     if (!cpu_x3_layers_.empty()) {
         run_trunk_ops(d_pos_, need_conf);
     } else {
-        run_or_capture(graph_trunk_[need_conf ? 1 : 0], [&] {
-            run_trunk_ops(d_pos_, need_conf);
-        });
+        auto trunk_body = [&] { run_trunk_ops(d_pos_, need_conf); };
+        graph_trunk_.run(stream_, need_conf, uint64_t(0), trunk_body, trunk_body, !disable_graphs_);
     }
 
     // 3. Pre-LM-head slot-0 early-exit: skips ~834 MiB (target lm_head + 5x markov_w2) on rejected steps.
@@ -845,24 +822,9 @@ std::vector<uint32_t> Ds41Dspark::draft(uint32_t anchor, int anchor_pos, int max
     }
 
     // 4. Stage B (CUDA-graphed): target LM head + sequential Markov chain with 128-CTA fused add+argmax.
-    GraphSlot * head_slot = nullptr;
-    for (auto & hg : graph_heads_) {
-        if (hg.head_ptr == lm_head.p && hg.head_aux == lm_head.aux && hg.head_fmt == lm_head.fmt &&
-            hg.head_rows == lm_head.rows && hg.head_cols == lm_head.cols &&
-            hg.mk == mk && hg.need_conf == need_conf) {
-            head_slot = &hg.slot;
-            break;
-        }
-    }
-    if (!head_slot && graph_heads_.size() < 16) {
-        graph_heads_.push_back({lm_head.p, lm_head.aux, lm_head.fmt, lm_head.rows, lm_head.cols, mk, need_conf, {}});
-        head_slot = &graph_heads_.back().slot;
-    }
-    if (head_slot) {
-        run_or_capture(*head_slot, [&] { run_head_ops(lm_head, mk, need_conf); });
-    } else {
-        run_head_ops(lm_head, mk, need_conf);
-    }
+    const HeadGraphKey hkey{lm_head.p, lm_head.aux, lm_head.fmt, lm_head.rows, lm_head.cols, mk, need_conf};
+    auto head_body = [&] { run_head_ops(lm_head, mk, need_conf); };
+    graph_heads_.run(stream_, hkey, uint64_t(0), head_body, head_body, !disable_graphs_);
 
     ds41_check(cudaMemcpyAsync(pinned_toks_, dev_toks_, size_t(mk + 1) * sizeof(int),
                                cudaMemcpyDeviceToHost, stream_), "reading DSpark draft tokens");

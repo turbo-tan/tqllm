@@ -1610,7 +1610,7 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
         attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
         return;
     }
-    if (muse_dev_is_sm70() && (rows >= 2 || eff_seq > 1024)) {
+    if (muse_dev_is_sm70() && eff_seq > 1024) {
         const int q_blocks = (rows * gqa + 31) / 32;
         const int n_splits = (window > 0)
             ? std::clamp((eff_seq + 63) / 64, 4, 20)
