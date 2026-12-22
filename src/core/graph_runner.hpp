@@ -1,0 +1,412 @@
+#pragma once
+// Shared CUDA graph capture / cache / fallback lifecycle built on graph_capture.hpp and graph_plan.hpp.
+// Supports FullStep (single- and multi-segment) and PerLayer strategies with multi-stream capture abort,
+// safe stream draining before destruction/fallback, OOM retry, and epoch invalidation.
+
+#include "graph_capture.hpp"
+#include "graph_plan.hpp"
+
+#include <cstdio>
+#include <functional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace tqllm {
+
+struct GraphRunnerHooks {
+    std::vector<GraphAuxStream> aux_streams;
+    std::function<bool()> drain_streams;      // returns false on sticky CUDA fault; default syncs main + aux
+    std::function<void()> on_fatal_drain;     // invoked before rethrowing on fatal drain or pre-existing CUDA fault
+    std::function<void()> on_disable;         // invoked when disable_on_failure trips (e.g. clear all layer slots)
+    std::function<size_t()> free_vram_bytes;  // optional VRAM probe when policy.min_free_bytes > 0
+    const char * tag = "graph";
+    bool drain_before_capture = true;
+    bool log_fallback = true;
+};
+
+namespace graph_runner_detail {
+
+inline const char * tag_or_default(const GraphRunnerHooks & hooks) noexcept {
+    return hooks.tag ? hooks.tag : "graph";
+}
+
+inline bool default_drain_streams(cudaStream_t main, const std::vector<GraphAuxStream> & aux) noexcept {
+    // Sync `main` unconditionally: stream 0 is the per-thread default stream under CUDA_API_PER_THREAD_DEFAULT_STREAM.
+    bool ok = (cudaStreamSynchronize(main) == cudaSuccess);
+    int prev_dev = -1;
+    bool have_prev = false;
+    bool switched = false;
+    for (const GraphAuxStream & a : aux) {
+        if (a.device >= 0) {
+            if (!have_prev) have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+            if (cudaSetDevice(a.device) != cudaSuccess) {
+                ok = false;
+                continue;
+            }
+            switched = true;
+        }
+        if (cudaStreamSynchronize(a.stream) != cudaSuccess) ok = false;
+    }
+    if (switched && have_prev && prev_dev >= 0) (void) cudaSetDevice(prev_dev);
+    return ok;
+}
+
+inline void drain_or_throw(cudaStream_t stream, const GraphRunnerHooks & hooks, const char * where) {
+    const bool ok = hooks.drain_streams ? hooks.drain_streams()
+                                        : default_drain_streams(stream, hooks.aux_streams);
+    if (!ok) {
+        if (hooks.on_fatal_drain) hooks.on_fatal_drain();
+        throw std::runtime_error(std::string(tag_or_default(hooks)) + ": CUDA stream drain failed " + where);
+    }
+}
+
+// Surfaces pre-existing unchecked synchronous launch errors outside capture fallback so they are never swallowed.
+inline void check_preexisting_cuda_error(const GraphRunnerHooks & hooks, const char * where) {
+    if (const cudaError_t err = cudaGetLastError(); err != cudaSuccess) {
+        if (hooks.on_fatal_drain) hooks.on_fatal_drain();
+        throw std::runtime_error(std::string(tag_or_default(hooks)) + ": pre-existing CUDA error " + where + ": " +
+                                 cudaGetErrorString(err));
+    }
+}
+
+inline size_t query_free_vram(const GraphRunnerHooks & hooks) {
+    if (hooks.free_vram_bytes) return hooks.free_vram_bytes();
+    size_t free_b = 0, total_b = 0;
+    if (const cudaError_t e = cudaMemGetInfo(&free_b, &total_b); e != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (hooks.on_fatal_drain) hooks.on_fatal_drain();
+        throw std::runtime_error(std::string(tag_or_default(hooks)) + ": cudaMemGetInfo: " + cudaGetErrorString(e));
+    }
+    return free_b;
+}
+
+template <class Fn>
+GraphExec capture_exec(cudaStream_t stream, const GraphRunnerHooks & hooks, Fn && fn) {
+    const GraphAuxStream * aux = hooks.aux_streams.empty() ? nullptr : hooks.aux_streams.data();
+    cudaGraph_t raw = capture_graph(stream, std::forward<Fn>(fn), aux, hooks.aux_streams.size());
+    return GraphExec(instantiate_graph(raw));
+}
+
+inline void log_capture_fallback(const GraphRunnerHooks & hooks, bool disable_all, const char * err_msg) noexcept {
+    if (!hooks.log_fallback) return;
+    std::fprintf(stderr, "%s: %s after capture error: %s\n", tag_or_default(hooks),
+                 disable_all ? "CUDA graph disabled" : "CUDA graph fallback for key", err_msg);
+}
+
+inline void launch_exec_checked(cudaGraphExec_t exec, cudaStream_t stream, const char * tag) {
+    if (const cudaError_t e = cudaGraphLaunch(exec, stream); e != cudaSuccess) {
+        throw std::runtime_error(std::string(tag ? tag : "graph") + ": cudaGraphLaunch: " +
+                                 cudaGetErrorString(e));
+    }
+}
+
+}  // namespace graph_runner_detail
+
+// FullStep strategy: owns an LRU-bounded cache of single- or multi-segment GraphExec slots keyed by Key & Epoch.
+template <class Key, class Epoch = uint64_t>
+class FullStepGraphRunner {
+  public:
+    FullStepGraphRunner() = default;
+    explicit FullStepGraphRunner(GraphCachePolicy policy, GraphRunnerHooks hooks = {})
+        : plan_(policy), hooks_(std::move(hooks)) {}
+
+    FullStepGraphRunner(const FullStepGraphRunner &) = delete;
+    FullStepGraphRunner & operator=(const FullStepGraphRunner &) = delete;
+    FullStepGraphRunner(FullStepGraphRunner && o) noexcept
+        : plan_(std::move(o.plan_)), hooks_(std::move(o.hooks_)), execs_(std::move(o.execs_)) {
+        o.plan_.invalidate();
+        o.execs_.clear();
+    }
+    FullStepGraphRunner & operator=(FullStepGraphRunner && o) noexcept {
+        if (this != &o) {
+            plan_ = std::move(o.plan_);
+            hooks_ = std::move(o.hooks_);
+            execs_ = std::move(o.execs_);
+            o.plan_.invalidate();
+            o.execs_.clear();
+        }
+        return *this;
+    }
+
+    void configure(GraphCachePolicy policy, GraphRunnerHooks hooks = {}) {
+        plan_.set_policy(policy);
+        hooks_ = std::move(hooks);
+    }
+
+    const GraphCachePlan<Key, Epoch> & plan() const noexcept { return plan_; }
+    const GraphStats & stats() const noexcept { return plan_.stats(); }
+    bool disabled() const noexcept { return plan_.disabled(); }
+
+    void clear() noexcept {
+        execs_.clear();
+        plan_.invalidate();
+    }
+
+    template <class CaptureFn, class EagerFn>
+    bool run(cudaStream_t stream, const Key & key, const Epoch & epoch,
+             CaptureFn && capture_fn, EagerFn && eager_fn, bool allow_capture = true) {
+        return run_segments(
+            stream, key, epoch, 1u,
+            [&](uint32_t) { capture_fn(); },
+            std::forward<EagerFn>(eager_fn), allow_capture);
+    }
+
+    template <class CaptureSegFn, class EagerFn>
+    bool run_segments(cudaStream_t stream, const Key & key, const Epoch & epoch, uint32_t n_segs,
+                      CaptureSegFn && capture_seg_fn, EagerFn && eager_fn, bool allow_capture = true) {
+        bool drained = false;
+        // Drain and release old-epoch executables before advancing the plan or querying free VRAM.
+        if (plan_.would_invalidate(epoch) && has_any_exec()) {
+            graph_runner_detail::drain_or_throw(stream, hooks_, "before graph invalidation");
+            drained = true;
+            execs_.clear();
+        }
+
+        const GraphDecision d = plan_.pick_with_vram(
+            key, epoch, allow_capture && n_segs != 0u, [&] { return graph_runner_detail::query_free_vram(hooks_); });
+        if (d.invalidated) {
+            execs_.clear();
+        } else if (d.evicted && d.slot >= 0 && size_t(d.slot) < execs_.size() && execs_[size_t(d.slot)].first) {
+            graph_runner_detail::drain_or_throw(stream, hooks_, "before graph eviction");
+            drained = true;
+            execs_[size_t(d.slot)].reset();
+        }
+
+        switch (d.action) {
+            case GraphAction::Replay: {
+                const auto & ex = execs_[size_t(d.slot)];
+                if (ex.segment_count() != n_segs) {
+                    throw std::logic_error(std::string(graph_runner_detail::tag_or_default(hooks_)) +
+                                           ": cached segment count mismatch on replay");
+                }
+                ex.launch(stream, graph_runner_detail::tag_or_default(hooks_));
+                return true;
+            }
+            case GraphAction::Warmup:
+                eager_fn();
+                plan_.record_warmup(key);
+                return false;
+            case GraphAction::Eager:
+                eager_fn();
+                return false;
+            case GraphAction::Capture:
+                break;
+        }
+
+        int slot = d.slot;
+        if (size_t(slot) < execs_.size() && execs_[size_t(slot)].first) {
+            if (!drained) {
+                graph_runner_detail::drain_or_throw(stream, hooks_, "before graph replacement");
+                drained = true;
+            }
+            execs_[size_t(slot)].reset();
+        }
+        if (hooks_.drain_before_capture && !drained) {
+            graph_runner_detail::drain_or_throw(stream, hooks_, "before CUDA graph capture");
+            drained = true;
+        }
+        graph_runner_detail::check_preexisting_cuda_error(hooks_, "before CUDA graph capture");
+
+        SlotExecs built;
+        for (int attempt = 0; ; ++attempt) {
+            try {
+                built.reset();
+                for (uint32_t seg = 0; seg < n_segs; ++seg) {
+                    GraphExec ge = graph_runner_detail::capture_exec(stream, hooks_, [&] { capture_seg_fn(seg); });
+                    if (seg == 0u) built.first = std::move(ge);
+                    else built.rest.push_back(std::move(ge));
+                }
+                break;
+            } catch (const std::exception & e) {
+                built.reset();
+                const auto * gce = dynamic_cast<const GraphCaptureError *>(&e);
+                const bool is_oom = gce && gce->is_oom();
+                (void) cudaGetLastError();
+                if (attempt == 0 && is_oom && plan_.should_retry_oom()) {
+                    graph_runner_detail::drain_or_throw(stream, hooks_, "before OOM graph cache clear");
+                    execs_.clear();
+                    slot = plan_.clear_for_oom_retry();
+                    continue;
+                }
+                graph_runner_detail::log_capture_fallback(hooks_, plan_.policy().disable_on_failure, e.what());
+                plan_.record_failure(key);
+                graph_runner_detail::drain_or_throw(stream, hooks_, "during CUDA graph fallback");
+                if (plan_.policy().disable_on_failure) {
+                    execs_.clear();
+                    if (hooks_.on_disable) hooks_.on_disable();
+                }
+                eager_fn();
+                return false;
+            }
+        }
+
+        if (size_t(slot) >= execs_.size()) execs_.resize(size_t(slot) + 1u);
+        execs_[size_t(slot)] = std::move(built);
+        plan_.commit_capture(slot, key);
+        execs_[size_t(slot)].launch(stream, graph_runner_detail::tag_or_default(hooks_));
+        return true;
+    }
+
+  private:
+    struct SlotExecs {
+        GraphExec first;
+        std::vector<GraphExec> rest;  // empty for 1-segment graphs (0 heap allocations on hot path)
+        uint32_t segment_count() const noexcept { return first ? uint32_t(1u + rest.size()) : 0u; }
+        void reset() noexcept {
+            first.reset();
+            rest.clear();
+        }
+        void launch(cudaStream_t s, const char * tag) const {
+            graph_runner_detail::launch_exec_checked(first.get(), s, tag);
+            for (const auto & e : rest) graph_runner_detail::launch_exec_checked(e.get(), s, tag);
+        }
+    };
+
+    bool has_any_exec() const noexcept {
+        for (const auto & e : execs_)
+            if (e.first) return true;
+        return false;
+    }
+
+    GraphCachePlan<Key, Epoch> plan_;
+    GraphRunnerHooks hooks_;
+    std::vector<SlotExecs> execs_;
+};
+
+class PerLayerGraphRunner;
+
+// Owns one captured CUDA sub-graph and its SingleSlotPlan state (used by PerLayerGraphRunner).
+template <class Key = uint64_t, class Epoch = uint64_t>
+class GraphSlot {
+  public:
+    using key_type = Key;
+    using epoch_type = Epoch;
+
+    GraphSlot() = default;
+    GraphSlot(const GraphSlot &) = delete;
+    GraphSlot & operator=(const GraphSlot &) = delete;
+    GraphSlot(GraphSlot && o) noexcept : exec_(std::move(o.exec_)), plan_(std::move(o.plan_)) {
+        o.plan_.invalidate();
+    }
+    GraphSlot & operator=(GraphSlot && o) noexcept {
+        if (this != &o) {
+            exec_ = std::move(o.exec_);
+            plan_ = std::move(o.plan_);
+            o.plan_.invalidate();
+        }
+        return *this;
+    }
+
+    bool live() const noexcept { return plan_.live() && exec_ != nullptr; }
+    explicit operator bool() const noexcept { return live(); }
+    const Key & key() const noexcept { return plan_.key(); }
+    const Epoch & epoch() const noexcept { return plan_.epoch(); }
+
+    void clear() noexcept {
+        exec_.reset();
+        plan_.invalidate();
+    }
+
+  private:
+    friend class PerLayerGraphRunner;
+    GraphExec exec_;
+    SingleSlotPlan<Key, Epoch> plan_;
+};
+
+// PerLayer strategy: runs static sub-graphs (GraphSlot) around dynamic MoE / CPU-lane dispatch.
+class PerLayerGraphRunner {
+  public:
+    PerLayerGraphRunner() = default;
+    explicit PerLayerGraphRunner(GraphCachePolicy policy, GraphRunnerHooks hooks = {})
+        : policy_(policy), hooks_(std::move(hooks)) {}
+
+    void configure(GraphCachePolicy policy, GraphRunnerHooks hooks = {}) {
+        policy_ = policy;
+        hooks_ = std::move(hooks);
+    }
+
+    bool disabled() const noexcept { return disabled_; }
+
+    template <class Key, class Epoch, class CaptureFn, class EagerFn>
+    bool run(cudaStream_t stream, GraphSlot<Key, Epoch> & slot,
+             const typename GraphSlot<Key, Epoch>::key_type & key,
+             const typename GraphSlot<Key, Epoch>::epoch_type & epoch,
+             CaptureFn && capture_fn, EagerFn && eager_fn, bool allow_capture = true) {
+        const bool effective_allow = !disabled_ && allow_capture;
+        bool drained = false;
+        // Drain and release stale executable before advancing the plan or querying free VRAM.
+        if (slot.exec_ && (slot.plan_.would_invalidate(epoch) || (effective_allow && !(slot.plan_.key() == key)))) {
+            graph_runner_detail::drain_or_throw(stream, hooks_, "before per-layer graph replacement");
+            drained = true;
+            slot.exec_.reset();
+        }
+
+        const GraphDecision d = slot.plan_.pick_with_vram(
+            key, epoch, policy_, effective_allow, [&] { return graph_runner_detail::query_free_vram(hooks_); });
+        if ((d.invalidated || d.evicted) && slot.exec_) {
+            if (!drained) {
+                graph_runner_detail::drain_or_throw(stream, hooks_, "before per-layer graph replacement");
+                drained = true;
+            }
+            slot.exec_.reset();
+        }
+
+        const char * tag = graph_runner_detail::tag_or_default(hooks_);
+        switch (d.action) {
+            case GraphAction::Replay:
+                graph_runner_detail::launch_exec_checked(slot.exec_.get(), stream, tag);
+                return true;
+            case GraphAction::Warmup:
+                eager_fn();
+                slot.plan_.record_warmup();
+                return false;
+            case GraphAction::Eager:
+                eager_fn();
+                return false;
+            case GraphAction::Capture:
+                break;
+        }
+
+        if (slot.exec_) {
+            if (!drained) {
+                graph_runner_detail::drain_or_throw(stream, hooks_, "before per-layer graph replacement");
+                drained = true;
+            }
+            slot.exec_.reset();
+        }
+        if (hooks_.drain_before_capture && !drained) {
+            graph_runner_detail::drain_or_throw(stream, hooks_, "before CUDA graph capture");
+            drained = true;
+        }
+        graph_runner_detail::check_preexisting_cuda_error(hooks_, "before CUDA graph capture");
+
+        GraphExec built;
+        try {
+            built = graph_runner_detail::capture_exec(stream, hooks_, capture_fn);
+        } catch (const std::exception & e) {
+            built.reset();
+            (void) cudaGetLastError();
+            graph_runner_detail::log_capture_fallback(hooks_, policy_.disable_on_failure, e.what());
+            slot.plan_.record_failure();
+            if (policy_.disable_on_failure) disabled_ = true;
+            graph_runner_detail::drain_or_throw(stream, hooks_, "during CUDA graph fallback");
+            if (policy_.disable_on_failure && hooks_.on_disable) hooks_.on_disable();
+            eager_fn();
+            return false;
+        }
+
+        slot.exec_ = std::move(built);
+        slot.plan_.commit_capture(key);
+        graph_runner_detail::launch_exec_checked(slot.exec_.get(), stream, tag);
+        return true;
+    }
+
+  private:
+    GraphCachePolicy policy_{};
+    GraphRunnerHooks hooks_{};
+    bool disabled_ = false;
+};
+
+}  // namespace tqllm
