@@ -439,14 +439,10 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
     ds41_check(cudaEventSynchronize(e.route_ev.get()), "waiting for layer-major routed experts");
     e.lap(Ds41Prof::route);
 
-    auto &buckets = pf.buckets;
-    for (auto &b : buckets) b.clear();
-    for (size_t a = 0; a < total_asg; ++a) {
-        const int id = routed_ids[a];
-        if (id < 0 || id >= E)
-            throw std::runtime_error("deepseek41: routed expert ID out of range: " + std::to_string(id));
-        buckets[size_t(id)].push_back(int(a));
-    }
+    const int tail_start = route_tail_start(n_tokens, K);
+    pf.work.build(routed_ids, total_asg, E, tail_start, "deepseek41: prompt");
+    const auto &buckets = pf.work.of;
+    const auto &tail_cnt = pf.work.tail, &total_cnt = pf.work.total;
 
     const int planned_slots =
         (!e.bank->bank_ready(local_layer) && size_t(local_layer) < e.layer_planned_slots.size() &&
@@ -463,9 +459,6 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
         for (int exp_id = 0; exp_id < E; ++exp_id)
             if (e.bank->resident(local_layer, exp_id)) res_mask[size_t(exp_id)] = 1;
     }
-    const int tail_start = std::max(0, n_tokens - kDs41PlanTailTokens) * K;
-    std::vector<int> tail_cnt, total_cnt;
-    ds41_bucket_counts(buckets, tail_start, tail_cnt, total_cnt);
     // Only preserve prior-turn VRAM residents when the new prefill is a short incremental turn (`<= 1024` tokens)
     // or shorter than the cached conversation prefix; a long unrelated document sharing only a small chat-template
     // header (`cached == 28 << n_tokens == 8300`) must adapt VRAM to the new document's hot tail.
@@ -609,7 +602,8 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                                                     [&](int exp_id) { return e.bank->resident(local_layer, exp_id); }));
             const auto phys = e.bank->prepare_prefill_lot(local_layer, lot, layer_borrowed ? temp_slots : 0, protect_scan);
 
-            auto run_lot_slice = [&](size_t slice_off, size_t slice_lim, bool first_slice) {
+            bool first_slice = true;
+            auto run_lot_slice = [&](const GatheredSlice &slice) {
                 const auto g = e.bank->gate(), u = e.bank->up(), dm = e.bank->down();
                 const auto lay = e.bank->bank_layout(local_layer);
                 auto cublas_min_toks = [&](const Mat &m, int piece_idx, int rows, int cols) -> int {
@@ -624,25 +618,12 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                 const int gu_min = std::max(cublas_min_toks(g, 0, F, H), cublas_min_toks(u, 1, F, H));
                 const int dn_min = cublas_min_toks(dm, 2, H, F);
 
-                int cap = 1, a_batch = 0;
-                struct SlotSpan { int z; int a_off; int cnt; };
-                std::vector<SlotSpan> slot_spans;
-                slot_spans.reserve(lot.size());
-                for (size_t i = 0; i < lot.size(); ++i) {
-                    const int exp_id = lot[i], z = phys[i];
-                    const auto &asgs = buckets[size_t(exp_id)];
-                    const size_t begin_j = slice_lim == SIZE_MAX ? 0 : slice_off;
-                    const size_t end_j = slice_lim == SIZE_MAX ? asgs.size() : std::min(asgs.size(), slice_off + slice_lim);
-                    const int c = int(end_j - begin_j);
-                    if (c > cap) cap = c;
-                    slot_spans.push_back({z, a_batch, c});
-                    a_batch += c;
-                }
+                const int cap = slice.cap, a_batch = slice.rows;
+                const auto &slot_spans = slice.spans;
                 std::vector<uint8_t> is_gu_fast(slot_spans.size(), 0), is_dn_fast(slot_spans.size(), 0);
                 bool has_gu_fast = false, has_gu_rem = false, has_dn_fast = false, has_dn_rem = false;
                 for (size_t i = 0; i < slot_spans.size(); ++i) {
-                    const int c = slot_spans[i].cnt;
-                    if (c <= 0) continue;
+                    const int c = slot_spans[i].count();
                     if (c >= gu_min) { is_gu_fast[i] = 1; has_gu_fast = true; }
                     else has_gu_rem = true;
                     if (c >= dn_min) { is_dn_fast[i] = 1; has_dn_fast = true; }
@@ -651,33 +632,15 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
 
                 const size_t group_ints = size_t(slots_bank) * size_t(cap);
                 const int buf = int(slice_seq++ & 1u);
-                const size_t need_ints = 2u * size_t(slots_bank) + group_ints + size_t(a_batch) * 2;
+                const size_t need_ints = size_t(slots_bank) + GatheredLists::ints(slots_bank, slice);
                 int *meta = pf.meta[buf].take(need_ints, "deepseek41: prefill metadata");
                 pf.ensure_groups(buf, group_ints);
-                int *h_counts_gu = meta;
-                int *h_counts_dn = h_counts_gu + slots_bank;
-                int *h_groups = h_counts_dn + slots_bank;
-                int *h_tok_of = h_groups + group_ints;
-                int *h_asg_of = h_tok_of + a_batch;
-
-                std::memset(h_counts_gu, 0, 2u * size_t(slots_bank) * sizeof(int));
-                int a_local = 0;
-                for (size_t i = 0; i < lot.size(); ++i) {
-                    const int exp_id = lot[i], z = phys[i];
-                    const auto &asgs = buckets[size_t(exp_id)];
-                    const size_t begin_j = slice_lim == SIZE_MAX ? 0 : slice_off;
-                    const size_t end_j = slice_lim == SIZE_MAX ? asgs.size() : std::min(asgs.size(), slice_off + slice_lim);
-                    const int cnt = slot_spans[i].cnt;
-                    h_counts_gu[z] = is_gu_fast[i] ? 0 : cnt;
-                    h_counts_dn[z] = is_dn_fast[i] ? 0 : cnt;
-                    int *g_row = h_groups + size_t(z) * size_t(cap);
-                    for (size_t j = begin_j; j < end_j; ++j) {
-                        const int a_glob = asgs[j];
-                        g_row[j - begin_j] = a_local;
-                        h_tok_of[a_local] = a_glob / K;
-                        h_asg_of[a_local] = a_glob;
-                        ++a_local;
-                    }
+                const GatheredLists h(meta + slots_bank, slots_bank, slice, buckets, K);
+                int *h_counts_gu = meta, *h_counts_dn = h.counts;  // without the experts that go through cuBLAS
+                std::memcpy(h_counts_gu, h.counts, size_t(slots_bank) * sizeof(int));
+                for (size_t i = 0; i < slot_spans.size(); ++i) {
+                    if (is_gu_fast[i]) h_counts_gu[slot_spans[i].slot] = 0;
+                    if (is_dn_fast[i]) h_counts_dn[slot_spans[i].slot] = 0;
                 }
 
                 cudaStream_t m_s = e.bank_miss_stream ? e.bank_miss_stream : e.s();
@@ -685,18 +648,19 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                     const int *init_counts = has_gu_rem ? h_counts_gu : h_counts_dn;
                     ds41_check(cudaMemcpyAsync(pf.d_counts[buf], init_counts, size_t(slots_bank) * sizeof(int),
                                                cudaMemcpyHostToDevice, m_s), "uploading expert counts");
-                    ds41_check(cudaMemcpyAsync(pf.d_groups[buf], h_groups, group_ints * sizeof(int),
+                    ds41_check(cudaMemcpyAsync(pf.d_groups[buf], h.groups, group_ints * sizeof(int),
                                                cudaMemcpyHostToDevice, m_s), "uploading expert groups");
                 }
-                ds41_check(cudaMemcpyAsync(pf.d_tok_of[buf], h_tok_of, size_t(a_batch) * sizeof(int),
+                ds41_check(cudaMemcpyAsync(pf.d_tok_of[buf], h.token, size_t(a_batch) * sizeof(int),
                                           cudaMemcpyHostToDevice, m_s), "uploading expert token map");
-                ds41_check(cudaMemcpyAsync(pf.d_asg_of[buf], h_asg_of, size_t(a_batch) * sizeof(int),
+                ds41_check(cudaMemcpyAsync(pf.d_asg_of[buf], h.assignment, size_t(a_batch) * sizeof(int),
                                           cudaMemcpyHostToDevice, m_s), "uploading expert assignment map");
                 if (m_s != e.s()) {
                     pf.meta_done[buf].record(m_s, "deepseek41: prefill metadata upload");
                     pf.meta_done[buf].before(e.s(), "deepseek41: prefill metadata upload");
                 }
                 if (first_slice) e.bank->wait_misses();
+                first_slice = false;
                 ds41_gather_rows_h(src_xh, pf.d_tok_of[buf], pf.batch_xh, a_batch, H, e.s());
                 e.lap(Ds41Prof::load);
 
@@ -751,17 +715,17 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                     for (size_t i = 0; i < slot_spans.size(); ++i) {
                         if (!is_gu_fast[i]) continue;
                         const auto &sp = slot_spans[i];
-                        const __half *x_sl = pf.batch_xh + size_t(sp.a_off) * H;
-                        __half *g_sl = batch_gate_h + size_t(sp.a_off) * F;
-                        __half *u_sl = batch_up_h + size_t(sp.a_off) * F;
-                        run_cublas_slot(g, 0, F, H, sp.z, x_sl, g_sl, sp.cnt);
-                        run_cublas_slot(u, 1, F, H, sp.z, x_sl, u_sl, sp.cnt);
+                        const __half *x_sl = pf.batch_xh + size_t(sp.at) * H;
+                        __half *g_sl = batch_gate_h + size_t(sp.at) * F;
+                        __half *u_sl = batch_up_h + size_t(sp.at) * F;
+                        run_cublas_slot(g, 0, F, H, sp.slot, x_sl, g_sl, sp.count());
+                        run_cublas_slot(u, 1, F, H, sp.slot, x_sl, u_sl, sp.count());
                     }
                     for (size_t i = 0; i < slot_spans.size(); ) {
-                        if (!is_gu_fast[i] || slot_spans[i].cnt <= 0) { ++i; continue; }
-                        const int off = slot_spans[i].a_off;
+                        if (!is_gu_fast[i]) { ++i; continue; }
+                        const int off = slot_spans[i].at;
                         int rows_run = 0;
-                        while (i < slot_spans.size() && is_gu_fast[i]) rows_run += slot_spans[i++].cnt;
+                        while (i < slot_spans.size() && is_gu_fast[i]) rows_run += slot_spans[i++].count();
                         moe_common::swiglu_clamp_f16(batch_gate_h + size_t(off) * F, batch_up_h + size_t(off) * F,
                                                      pf.batch_act + size_t(off) * F, rows_run * F, limit, e.s());
                     }
@@ -775,10 +739,10 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                             moe_common::swiglu_clamp_bf16(pf.batch_gate_b, pf.batch_up_b, pf.batch_act, a_batch * F, limit, e.s());
                         } else {
                             for (size_t i = 0; i < slot_spans.size(); ) {
-                                if (is_gu_fast[i] || slot_spans[i].cnt <= 0) { ++i; continue; }
-                                const int off = slot_spans[i].a_off;
+                                if (is_gu_fast[i]) { ++i; continue; }
+                                const int off = slot_spans[i].at;
                                 int rows_run = 0;
-                                while (i < slot_spans.size() && !is_gu_fast[i]) rows_run += slot_spans[i++].cnt;
+                                while (i < slot_spans.size() && !is_gu_fast[i]) rows_run += slot_spans[i++].count();
                                 moe_common::swiglu_clamp_bf16(pf.batch_gate_b + size_t(off) * F,
                                                               pf.batch_up_b + size_t(off) * F,
                                                               pf.batch_act + size_t(off) * F,
@@ -793,13 +757,13 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                     for (size_t i = 0; i < slot_spans.size(); ++i) {
                         if (!is_dn_fast[i]) continue;
                         const auto &sp = slot_spans[i];
-                        __half *d_sl = batch_down_h + size_t(sp.a_off) * H;
-                        run_cublas_slot(dm, 2, H, F, sp.z, pf.batch_act + size_t(sp.a_off) * F, d_sl, sp.cnt);
+                        __half *d_sl = batch_down_h + size_t(sp.at) * H;
+                        run_cublas_slot(dm, 2, H, F, sp.slot, pf.batch_act + size_t(sp.at) * F, d_sl, sp.count());
                         if (down_b_dst)
-                            ds41_scatter_rows_f16_to_bf16(d_sl, pf.d_asg_of[buf] + sp.a_off, down_b_dst, sp.cnt, H, e.s());
+                            ds41_scatter_rows_f16_to_bf16(d_sl, pf.d_asg_of[buf] + sp.at, down_b_dst, sp.count(), H, e.s());
                         else
-                            ds41_weighted_scatter_add_f16_f32_unique(d_sl, pf.d_asg_of[buf] + sp.a_off, weights_dst,
-                                                                     y_dst, sp.cnt, H, K, e.s());
+                            ds41_weighted_scatter_add_f16_f32_unique(d_sl, pf.d_asg_of[buf] + sp.at, weights_dst,
+                                                                     y_dst, sp.count(), H, K, e.s());
                     }
                 }
                 if (has_dn_rem) {
@@ -817,10 +781,10 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                                                                a_batch, H, K, e.s());
                     } else {
                         for (size_t i = 0; i < slot_spans.size(); ) {
-                            if (is_dn_fast[i] || slot_spans[i].cnt <= 0) { ++i; continue; }
-                            const int off = slot_spans[i].a_off;
+                            if (is_dn_fast[i]) { ++i; continue; }
+                            const int off = slot_spans[i].at;
                             int rows_run = 0;
-                            while (i < slot_spans.size() && !is_dn_fast[i]) rows_run += slot_spans[i++].cnt;
+                            while (i < slot_spans.size() && !is_dn_fast[i]) rows_run += slot_spans[i++].count();
                             if (down_b_dst)
                                 ds41_scatter_rows_bf16(pf.batch_down_b + size_t(off) * H, pf.d_asg_of[buf] + off, down_b_dst,
                                                        rows_run, H, e.s());
@@ -833,13 +797,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                 pf.meta[buf].copied.record(e.s(), "deepseek41: prefill metadata");
                 e.lap(Ds41Prof::expert);
             };
-            if (lot.size() == 1 && int(buckets[size_t(lot[0])].size()) > pf.batch_cap) {
-                const size_t sz = buckets[size_t(lot[0])].size();
-                for (size_t off = 0; off < sz; off += size_t(pf.batch_cap))
-                    run_lot_slice(off, size_t(pf.batch_cap), off == 0);
-            } else {
-                run_lot_slice(0, SIZE_MAX, true);
-            }
+            for_each_slice(lot, phys, buckets, pf.batch_cap, pf.batch_cap, run_lot_slice);
         }
     };
 
@@ -1060,7 +1018,6 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
         dq_cur += mq_a_bytes;
     }
     (void)w->all_ids.reserve(size_t(win_cap) * K, "deepseek41: allocating pinned routed IDs");
-    w->buckets.resize(static_cast<size_t>(E));
     pf_work = std::move(w);
     return *pf_work;
 }

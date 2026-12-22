@@ -6,6 +6,7 @@
 #include "volta_expert.hpp"
 #include "decode_rules.hpp"
 #include "host_expert_tier.hpp"
+#include "routed_work.hpp"
 #include "formats/weight/nvfp4_mma_experts.cuh"
 
 std::vector<int> DecodeModel::stage_plan(const MixedExpertCache & cache, int layer) {
@@ -277,16 +278,10 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
     ck(cudaMemcpyAsync(st.ids_host.data(), pf_routed->p, size_t(A) * 4, cudaMemcpyDeviceToHost, nullptr)); ck(cudaStreamSynchronize(nullptr));
     ck(cudaGetLastError());  // a launch that failed (full device) leaves stale routing behind: stop before it is used
     const int * ids = st.ids_host.data();
-    std::vector<int> cnt(size_t(E), 0);
-    { int bad = 0, first = -1;
-      for (int a = 0; a < A; ++a) { const int e = ids[a]; if (e < 0 || e >= E) { if (!bad) first = a; ++bad; } else ++cnt[size_t(e)]; }
-      require(!bad, "layer-major prefill: layer " + std::to_string(layer) + " routed " + std::to_string(bad) + " of " + std::to_string(A) +
-                    " assignments to an expert outside 0.." + std::to_string(E - 1) + " (first at " + std::to_string(first) + ": " +
-                    std::to_string(bad ? ids[first] : 0) + ")"); }
+    tqllm::RouteCounts routed;
+    routed.count(ids, size_t(A), E, tqllm::route_tail_start(n, K), "layer-major prefill");
+    const std::vector<int> & cnt = routed.total, & tail_cnt = routed.tail;
     if (!cache.bank_ready(layer) && borrowed && stage_k > 0) {  // every routed expert from staging; selective tail refill after prompt
-        const int tail_n = std::min(n, 256);
-        std::vector<int> tail_cnt(size_t(E), 0);
-        for (int a = (n - tail_n) * K; a < A; ++a) ++tail_cnt[size_t(ids[a])];
         size_t tail_nz = 0;
         for (int e = 0; e < E; ++e) if (tail_cnt[size_t(e)] && !(cp.rt.cpu_owned && tqllm::flashnext::cpu_owned(layer, e))) ++tail_nz;
         pf_refill[layer] = tqllm::flashnext::bank_experts_tail(tail_cnt, cnt, layer, size_t(cache.slots(layer)), cp.rt.cpu_owned);

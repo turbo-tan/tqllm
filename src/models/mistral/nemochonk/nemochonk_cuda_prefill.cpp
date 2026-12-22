@@ -1,6 +1,7 @@
 // Layer-outer super-window prefill for NemoChonk (reduces NVMe/PCIe cold-expert reloads by up to 32x).
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_super_work.hpp"
+#include "routed_work.hpp"
 
 #include "common_kernels.cuh"
 #include "debug.hpp"
@@ -48,20 +49,6 @@ using nemochonk_detail::SuperExtPinGuard;
 using nemochonk_detail::SuperReadIntoGuard;
 using nemochonk_detail::NemoChonkSuperWork;
 
-template <class Score>
-std::vector<int> take_top_scored(std::vector<std::pair<Score, int>> & cands, size_t max_n) {
-    const size_t n_pick = std::min(cands.size(), max_n);
-    if (n_pick > 0) {
-        std::partial_sort(cands.begin(), cands.begin() + ptrdiff_t(n_pick), cands.end(),
-                          [](const auto & a, const auto & b) {
-                              return a.first != b.first ? (a.first > b.first) : (a.second < b.second);
-                          });
-    }
-    std::vector<int> picked;
-    picked.reserve(n_pick);
-    for (size_t i = 0; i < n_pick; ++i) picked.push_back(cands[i].second);
-    return picked;
-}
 }  // namespace
 
 bool NemoChonkCuda::scan_super_moe(bool & local_has_partial, size_t * unbuilt_bank_b) const {
@@ -560,7 +547,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             }
         };
 
-        std::vector<std::vector<int>> buckets_pool(static_cast<size_t>(E));
+        RoutedWork work;
         const NemoChonkLayer * pending_moe = nullptr;
         for (int blk = lo; blk < hi; ++blk) {
             if (!tp && prefill_cancelled()) {
@@ -912,17 +899,9 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     finish_pass_a_job(/*record_wait=*/true);
                 }
 
-                const int total_asg = W * K;
-                auto & buckets = buckets_pool;
-                for (auto & b : buckets) b.clear();
-                for (int a = 0; a < total_asg; ++a) {
-                    const int e = sp.pinned_ids[a];
-                    if (e >= 0 && e < E) buckets[size_t(e)].push_back(a);
-                }
+                work.build(sp.pinned_ids, size_t(W) * size_t(K), E, route_tail_start(W, K), "nemochonk: super-window");
+                const auto & buckets = work.of;
 
-                    // Pre-allocate scratch vector reused across all waves in this MoE layer (avoids 300+ heap allocs).
-                    struct Entry { int slot; int exp_id; size_t beg; size_t end; };
-                    std::vector<Entry> lot_entries;
                     auto run_loaded_lot = [&](const Mat & u, const Mat & d,
                                               const std::vector<int> & lot_ids, const std::vector<int> & phys_slots,
                                               int slots_bank, const std::function<void()> & wait_before_first) {
@@ -930,7 +909,6 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     if (!u.fmt || !d.fmt)
                         throw std::runtime_error("nemochonk: super-window routed experts missing WeightFormat");
                     const int max_cap = std::max(1, int(sp.max_group_ints / size_t(slots_bank)));
-                    const int single_step = std::min(sp.batch_cap, max_cap);
                     const bool mmq_buf_ok = sp.mq_act && sp.d_tiles &&
                                             tqllm_cuda::mmq_device_tiles_bound(sp.batch_cap, slots_bank, 8) <= sp.tiles_cap;
                     auto can_mmq = [&](const Mat & m, int cols) {
@@ -941,48 +919,29 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     const bool d_mmq = can_mmq(d, F);
 
                     bool first_slice = true;
-                    auto exec_slice = [&](const std::vector<Entry> & entries, int a_batch, int cap) {
-                        if (entries.empty() || a_batch <= 0 || cap <= 0) return;
+                    auto exec_slice = [&](const GatheredSlice & slice) {
+                        const int a_batch = slice.rows, cap = slice.cap;
                         const int buf = int(slice_seq++ & 3u);
                         auto & meta = sw_cache.meta[size_t(buf)];
                         meta.copied.wait("nemochonk: super-window metadata");
-                        const size_t group_ints = size_t(slots_bank) * size_t(cap);
-                        int * h_counts = meta.host.data();
-                        int * h_groups = h_counts + slots_bank;
-                        int * h_tok = h_groups + group_ints;
-                        int * h_asg = h_tok + a_batch;
-                        std::memset(h_counts, 0, size_t(slots_bank) * sizeof(int));
-
-                        int a_local = 0;
-                        for (const auto & en : entries) {
-                            const auto & asgs = buckets[size_t(en.exp_id)];
-                            h_counts[en.slot] = int(en.end - en.beg);
-                            int * g_row = h_groups + size_t(en.slot) * size_t(cap);
-                            for (size_t j = en.beg; j < en.end; ++j) {
-                                const int a_glob = asgs[j];
-                                g_row[j - en.beg] = a_local;
-                                h_tok[a_local] = a_glob / K;
-                                h_asg[a_local] = a_glob;
-                                ++a_local;
-                            }
-                        }
+                        const GatheredLists h(meta.host.data(), slots_bank, slice, buckets, K);
 
                         // Upload tiny slice metadata on `s()` so `bank_miss_stream` stays dedicated to overlapping
                         // next-wave weight H2D DMAs without serializing `res_uniq` or ping-pong scratch waves.
-                        nemochonk_check(cudaMemcpyAsync(sp.d_counts[size_t(buf)], h_counts,
+                        nemochonk_check(cudaMemcpyAsync(sp.d_counts[size_t(buf)], h.counts,
                                                         size_t(slots_bank) * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()),
                                         "uploading super-window expert counts");
-                        nemochonk_check(cudaMemcpyAsync(sp.d_groups[size_t(buf)], h_groups,
-                                                        group_ints * sizeof(int),
+                        nemochonk_check(cudaMemcpyAsync(sp.d_groups[size_t(buf)], h.groups,
+                                                        size_t(slots_bank) * size_t(cap) * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()),
                                         "uploading super-window expert groups");
-                        nemochonk_check(cudaMemcpyAsync(sp.d_gather_tok[size_t(buf)], h_tok,
+                        nemochonk_check(cudaMemcpyAsync(sp.d_gather_tok[size_t(buf)], h.token,
                                                         size_t(a_batch) * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()),
                                         "uploading super-window gather map");
                         int * h_sorted = sp.sorted_scatter_map(buf);
-                        fill_sorted_scatter_map(h_asg, a_batch, sp.batch_cap, h_sorted);
+                        fill_sorted_scatter_map(h.assignment, a_batch, sp.batch_cap, h_sorted);
                         nemochonk_check(cudaMemcpyAsync(sp.d_scatter_asg[size_t(buf)], h_sorted,
                                                         size_t(a_batch) * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()),
@@ -1002,12 +961,12 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                                              tqllm_cuda::mmq_act_layout(fid));
                                 ok = tqllm_cuda::mmq_expert_gemm(fid, static_cast<const uint8_t *>(m.p), m.aux,
                                                                  /*tiled=*/false, rows, cols,
-                                                                 sp.d_counts[size_t(buf)], h_counts,
+                                                                 sp.d_counts[size_t(buf)], h.counts,
                                                                  sp.d_groups[size_t(buf)], cap, slots_bank, /*div=*/1,
                                                                  sp.mq_act, a_batch, yout, sp.d_tiles, sp.tiles_cap, s());
                             } else {
                                 ok = m.fmt->expert_gemm_with_host_counts(m, xin, yout, rows,
-                                                                         sp.d_counts[size_t(buf)], h_counts,
+                                                                         sp.d_counts[size_t(buf)], h.counts,
                                                                          sp.d_groups[size_t(buf)], cap, slots_bank, 1,
                                                                          /*per_slot_input=*/true, s());
                             }
@@ -1031,38 +990,9 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         meta.copied.record(s(), "nemochonk: super-window metadata");
                     };
 
-                        lot_entries.clear();
-                        lot_entries.reserve(lot_ids.size());
-                        int cur_asg = 0, cur_cap = 0;
-                        for (size_t i = 0; i < lot_ids.size(); ++i) {
-                            const int e = lot_ids[i];
-                            const int slot = phys_slots[i];
-                            if (slot < 0 || slot >= slots_bank) continue;
-                            const size_t sz = buckets[size_t(e)].size();
-                            if (sz == 0) continue;
-                            if (int(sz) > single_step) {
-                                if (!lot_entries.empty()) {
-                                    exec_slice(lot_entries, cur_asg, cur_cap);
-                                    lot_entries.clear();
-                                    cur_asg = cur_cap = 0;
-                                }
-                                for (size_t off = 0; off < sz; off += size_t(single_step)) {
-                                    const size_t end = std::min(sz, off + size_t(single_step));
-                                    const int cnt = int(end - off);
-                                    exec_slice({{slot, e, off, end}}, cnt, cnt);
-                                }
-                                continue;
-                            }
-                            if (cur_asg + int(sz) > sp.batch_cap) {
-                                exec_slice(lot_entries, cur_asg, cur_cap);
-                                lot_entries.clear();
-                                cur_asg = cur_cap = 0;
-                            }
-                            lot_entries.push_back({slot, e, 0, sz});
-                            cur_asg += int(sz);
-                            cur_cap = std::max(cur_cap, int(sz));
-                        }
-                        if (!lot_entries.empty()) exec_slice(lot_entries, cur_asg, cur_cap);
+                        for (const int slot : phys_slots)
+                            if (slot < 0 || slot >= slots_bank) throw std::runtime_error("nemochonk: super-window expert without a bank slot");
+                        for_each_slice(lot_ids, phys_slots, buckets, sp.batch_cap, max_cap, exec_slice);
                     };
 
                 std::vector<int> full_slot_of;
@@ -1084,14 +1014,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     bool ready = bank->bank_ready(mi);
                     // Credit window routing statistics so ARC-Heat retains the hottest experts in VRAM and
                     // frequency-based HostTier admission admits hot experts on topic shifts.
-                    const int tail_start = std::max(0, W - 256) * K;
-                    std::vector<int> tail_cnt(size_t(E), 0), total_cnt(size_t(E), 0);
-                    for (int e = 0; e < E; ++e) {
-                        total_cnt[size_t(e)] = int(buckets[size_t(e)].size());
-                        for (int a : buckets[size_t(e)]) {
-                            if (a >= tail_start) ++tail_cnt[size_t(e)];
-                        }
-                    }
+                    const auto & tail_cnt = work.tail;
+                    const auto & total_cnt = work.total;
                     const bool incremental_warm = (cached_tokens > 0) && ready;
                     (void)bank->begin_prefill_window(mi, tail_cnt, total_cnt, bank_cap, false, incremental_warm);
 

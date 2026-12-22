@@ -20,6 +20,7 @@
 #include "image_cache_key.hpp"
 #include "kv_store.hpp"
 #include "spec_depth_policy.hpp"
+#include "routed_work.hpp"
 #include "suffix_copy.hpp"
 #include "token_sampling.hpp"
 #include "tq3_expert_cache.hpp"
@@ -123,7 +124,7 @@ struct Ds41PrefillWork {
     uint8_t *cand = nullptr;
     void *mq_x = nullptr, *mq_a = nullptr;
 
-    std::vector<std::vector<int>> buckets;
+    RoutedWork work;  // the window's assignments by expert
 
     template <class T = float>
     T *alloc(size_t count) {
