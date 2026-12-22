@@ -1156,15 +1156,21 @@ int run_muse15_kv_and_multigpu_case(const std::filesystem::path & dir, int gpu_c
         };
         struct KvCase { const char * fmt; float tol; bool two_rank; };
         const KvCase cases[] = {{"q8/q8", 1.5e-2f, false}, {"bf16/q8", 1.5e-2f, false}, {"q8/q4", 8.0e-2f, false}, {"q4/q4", 1.5e-1f, false}, {"q8/q8", 1.5e-2f, true}};
-        const size_t bf16_kv_bytes = ref1->kv_device_bytes();
+        // planned bytes, not mapped ones: mapped KV follows VMM granules and what the run touched, and failed the order once
+        // on a GB10 with another server holding memory (#316)
+        auto planned = [](const Engine & e) {
+            const auto * m = dynamic_cast<const MuseEngine *>(&e);
+            return m ? m->kv_planned_bytes() : size_t(0);
+        };
+        const size_t bf16_kv_bytes = planned(*ref1);
         size_t q8_kv_bytes = 0, q4_kv_bytes = 0;
         for (const auto & kc : cases) {
             if (kc.two_rank && maj < 8) continue;
             auto eng = kc.two_rank
                 ? make_muse_engine_gguf(f, "", 2048u, "", kc.fmt, true, {2u}, devs2)
                 : make_muse_engine_gguf(f, "", 2048u, "", kc.fmt);
-            if (!kc.two_rank && std::string(kc.fmt) == "q8/q8") q8_kv_bytes = eng->kv_device_bytes();
-            if (!kc.two_rank && std::string(kc.fmt) == "q4/q4") q4_kv_bytes = eng->kv_device_bytes();
+            if (!kc.two_rank && std::string(kc.fmt) == "q8/q8") q8_kv_bytes = planned(*eng);
+            if (!kc.two_rank && std::string(kc.fmt) == "q4/q4") q4_kv_bytes = planned(*eng);
             if (!eng->prefill_state(pref24, 0u)) ++fails;
             float worst = 0.0f;
             for (int i = 0; i < 4; ++i) {
