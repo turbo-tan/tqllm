@@ -18,14 +18,20 @@ static void text(std::vector<char> & b, const std::string & s) { put<uint64_t>(b
 int main() {
     int failures = 0;
     auto check = [&](bool ok, const char * what) { if (!ok) { std::printf("FAIL %s\n", what); ++failures; } };
-    std::vector<char> h = {'G', 'G', 'U', 'F'};
-    put<uint32_t>(h, 3); put<uint64_t>(h, 1); put<uint64_t>(h, 2);
-    text(h, "general.architecture"); put<uint32_t>(h, 8); text(h, "qwen4exp");
-    text(h, "tokenizer.ggml.model"); put<uint32_t>(h, 8); text(h, "gpt2");
-    text(h, "blk.1.ffn_down_exps.weight"); put<uint32_t>(h, 1); put<uint64_t>(h, 64);
-    put<uint32_t>(h, 42); put<uint64_t>(h, 0);
-    h.resize((h.size() + 31) / 32 * 32);
-    h.resize(h.size() + 18, 0);  // one 64-element Q2_0 block
+    // one type-42 tensor; `name` adds general.name
+    auto build = [](const std::string & name) {
+        std::vector<char> h = {'G', 'G', 'U', 'F'};
+        put<uint32_t>(h, 3); put<uint64_t>(h, 1); put<uint64_t>(h, name.empty() ? 2 : 3);
+        text(h, "general.architecture"); put<uint32_t>(h, 8); text(h, "qwen4exp");
+        text(h, "tokenizer.ggml.model"); put<uint32_t>(h, 8); text(h, "gpt2");
+        if (!name.empty()) { text(h, "general.name"); put<uint32_t>(h, 8); text(h, name); }
+        text(h, "blk.1.ffn_down_exps.weight"); put<uint32_t>(h, 1); put<uint64_t>(h, 64);
+        put<uint32_t>(h, 42); put<uint64_t>(h, 0);
+        h.resize((h.size() + 31) / 32 * 32);
+        h.resize(h.size() + 18, 0);  // one 64-element Q2_0 block
+        return h;
+    };
+    const auto h = build("");
     const auto path = std::filesystem::temp_directory_path() / ("tqllm-meta-" + std::to_string(getpid()) + ".gguf");
     { std::ofstream out(path, std::ios::binary); out.write(h.data(), std::streamsize(h.size())); }
     bool native_threw = false;
@@ -38,6 +44,18 @@ int main() {
     const GgufFile rco = gguf_open(path.string(), GgufDialect::GsqRco);
     check(rco.tensors.size() == 1, "GsqRco open still maps type 42");
     std::filesystem::remove(path);
+    // #322: a file that names itself GSQ-RCO opens in the Native dialect (tqserve, every engine loader) with type 42 as GSQ Q2_0
+    {
+        const auto g = build("Muse Glimmer 1.5 30B GSQ-RCO");
+        { std::ofstream out(path, std::ios::binary); out.write(g.data(), std::streamsize(g.size())); }
+        bool ok = false;
+        try {
+            const GgufFile n = gguf_open(path.string());
+            ok = n.tensors.size() == 1 && n.tensors.begin()->second.type == GGML_GSQ_Q2_0;
+        } catch (const std::exception &) {}
+        check(ok, "Native open maps type 42 to GSQ Q2_0 when general.name says GSQ-RCO");
+        std::filesystem::remove(path);
+    }
     std::printf("gguf metadata: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

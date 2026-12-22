@@ -425,6 +425,10 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
     const bool fnt_c2 = fnt != f.kv.end();
     if (fnt_c2 && fnt->second.str != "fnt-c2w16-v1")
         throw std::runtime_error("GGUF " + path + ": FNT code \"" + fnt->second.str + "\" is not supported (this build has fnt-c2w16-v1)");
+    // A GSQ-RCO file that names itself so (general.name "... GSQ-RCO", the ISTA-DASLab builds) reads its type 42 as GSQ Q2_0
+    // in the Native dialect too; any other type-42 file (a fork's Q1_0) is still rejected (#322).
+    const auto gname = f.kv.find("general.name");
+    const bool gsq_named = gname != f.kv.end() && gname->second.str.find("GSQ-RCO") != std::string::npos;
     std::vector<std::pair<std::string, GgufTensor>> infos;
     for (uint64_t i = 0; i < n_tensors; ++i) {
         auto name = r.str();
@@ -440,7 +444,7 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
         }
         t.type_header_offset = uint64_t(r.in.tellg());
         t.type = r.get<uint32_t>();
-        if (dialect == GgufDialect::GsqRco && t.type == 42) t.type = GGML_GSQ_Q2_0;
+        if ((dialect == GgufDialect::GsqRco || (dialect == GgufDialect::Native && gsq_named)) && t.type == 42) t.type = GGML_GSQ_Q2_0;
         if (t.type == GGML_TQV12 && !tqv12) throw std::runtime_error("GGUF TQV-12 tensor " + name + " without tqllm.tqv.codebook");
         if (t.type == GGML_TQT && !tqt_c2) throw std::runtime_error("GGUF TQT tensor " + name + " without tqllm.tqt.code");
         if (t.type == GGML_TQT2 && !tqt2_c1) throw std::runtime_error("GGUF TQT2 tensor " + name + " without tqllm.tqt2.code");
