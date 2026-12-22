@@ -424,6 +424,130 @@ route_sigmoid_topk_warp_k(const float * __restrict__ logits, const float * __res
         top_weights[size_t(warp_global) * size_t(top_k) + size_t(lane)] = out_prob * inv * routed_scale;
     }
 }
+
+// Multi-warp single-block-per-token exact top-K sigmoid router for small decode/verify batches
+// (n <= 8, 128 < experts <= 1024, top_k <= 32). Parallelizes across all threads in the CTA instead of 1 warp.
+template <int THREADS, int SLOTS>
+__global__ void __launch_bounds__(THREADS)
+route_sigmoid_topk_block_k(const float * __restrict__ logits, const float * __restrict__ bias,
+                             int * __restrict__ top_ids, float * __restrict__ top_weights,
+                             int n_expert, int top_k, bool norm_weights, float routed_scale,
+                             bool bias_on_logits) {
+    constexpr int NWARPS = THREADS >> 5;
+    const int t = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float * lt = logits + size_t(t) * size_t(n_expert);
+
+    float my_probs[SLOTS];
+    float my_sel[SLOTS];
+    uint32_t picked_mask = 0u;
+#pragma unroll
+    for (int s = 0; s < SLOTS; ++s) {
+        const int e = s * THREADS + tid;
+        if (e < n_expert) {
+            const float l = lt[e];
+            const float p = sigm(l);
+            const float b = bias ? bias[e] : 0.0f;
+            const float sv = (bias_on_logits ? l : p) + b;
+            my_probs[s] = isnan(p) ? 0.0f : p;
+            my_sel[s] = isnan(sv) ? -INFINITY : sv;
+        } else {
+            my_probs[s] = 0.0f;
+            my_sel[s] = -INFINITY;
+            picked_mask |= (1u << s);
+        }
+    }
+
+    __shared__ float w_best_val[NWARPS];
+    __shared__ int w_best_idx[NWARPS];
+    __shared__ float w_best_prob[NWARPS];
+    __shared__ int s_out_id[32];
+    __shared__ float s_out_prob[32];
+    __shared__ int s_win_id;
+
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -INFINITY;
+        int best_i = -1;
+        float best_p = 0.0f;
+#pragma unroll
+        for (int s = 0; s < SLOTS; ++s) {
+            if (picked_mask & (1u << s)) continue;
+            const int e = s * THREADS + tid;
+            const float v = my_sel[s];
+            if (route_better_gen(v, e, best_v, best_i)) {
+                best_v = v;
+                best_i = e;
+                best_p = my_probs[s];
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+            const int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+            const float op = __shfl_xor_sync(0xffffffffu, best_p, off);
+            if (route_better_gen(ov, oi, best_v, best_i)) {
+                best_v = ov;
+                best_i = oi;
+                best_p = op;
+            }
+        }
+        if (lane == 0) {
+            w_best_val[warp] = best_v;
+            w_best_idx[warp] = best_i;
+            w_best_prob[warp] = best_p;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float bv = (lane < NWARPS) ? w_best_val[lane] : -INFINITY;
+            int bi = (lane < NWARPS) ? w_best_idx[lane] : -1;
+            float bp = (lane < NWARPS) ? w_best_prob[lane] : 0.0f;
+#pragma unroll
+            for (int off = (NWARPS >> 1); off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+                const float op = __shfl_xor_sync(0xffffffffu, bp, off);
+                if (route_better_gen(ov, oi, bv, bi)) {
+                    bv = ov;
+                    bi = oi;
+                    bp = op;
+                }
+            }
+            if (lane == 0) {
+                s_win_id = bi;
+                s_out_id[k] = bi;
+                s_out_prob[k] = bp;
+            }
+        }
+        if (k + 1 < top_k) {
+            __syncthreads();
+            const int wid = s_win_id;
+            if (wid >= 0) {
+#pragma unroll
+                for (int s = 0; s < SLOTS; ++s) {
+                    if (s * THREADS + tid == wid) picked_mask |= (1u << s);
+                }
+            }
+        }
+    }
+
+    if (warp == 0) {
+        __syncwarp();
+        const int out_id = (lane < top_k) ? s_out_id[lane] : -1;
+        const float out_prob = (lane < top_k) ? s_out_prob[lane] : 0.0f;
+        float wsum = out_prob;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
+        }
+        if (lane < top_k) {
+            const float inv = (norm_weights && wsum > 1e-20f) ? (1.0f / wsum) : 1.0f;
+            top_ids[size_t(t) * size_t(top_k) + size_t(lane)] = out_id;
+            top_weights[size_t(t) * size_t(top_k) + size_t(lane)] = out_prob * inv * routed_scale;
+        }
+    }
+}
 }  // namespace
 
 void route(const float * logits, const float * bias, int * ids, float * w, int experts, int k, bool norm, float scale,
@@ -491,6 +615,20 @@ void route_sigmoid_topk(const float * logits, const float * bias, int * ids, flo
         throw std::invalid_argument("moe_common::route_sigmoid_topk: unsupported experts=" + std::to_string(experts) +
                                     " k=" + std::to_string(k));
     if (experts <= 1024 && k <= 32) {
+        if (n <= 8 && experts > 128) {
+            if (experts <= 256) {
+                route_sigmoid_topk_block_k<256, 1><<<n, 256, 0, s>>>(
+                    logits, bias, ids, w, experts, k, norm, scale, bias_on_logits);
+            } else if (experts <= 512) {
+                route_sigmoid_topk_block_k<512, 1><<<n, 512, 0, s>>>(
+                    logits, bias, ids, w, experts, k, norm, scale, bias_on_logits);
+            } else {
+                route_sigmoid_topk_block_k<512, 2><<<n, 512, 0, s>>>(
+                    logits, bias, ids, w, experts, k, norm, scale, bias_on_logits);
+            }
+            check_launch("moe_common route_sigmoid_topk_block: ");
+            return;
+        }
         const int warps_blocks = (n + 7) / 8;
         if (experts <= 128) {
             route_sigmoid_topk_warp_k<4><<<warps_blocks, 256, 0, s>>>(

@@ -735,6 +735,8 @@ struct NemoChonkCuda final : Engine {
     int * decode_asg_ids = nullptr;    // [chunk, K]
     float * scores = nullptr;          // [kNemoChonkVerifyMax, vocab] (rank last & rank 0)
     int * next_token = nullptr;        // [kNemoChonkVerifyMax]
+    float * argmax_scratch_v = nullptr;  // [kNemoChonkVerifyMax * kArgmax2PassBlocks]
+    int * argmax_scratch_i = nullptr;    // [kNemoChonkVerifyMax * kArgmax2PassBlocks]
 
     // GDP scratch
     float * gdp_q_raw = nullptr;
@@ -786,6 +788,7 @@ struct NemoChonkCuda final : Engine {
 
     // Quantized matmul & expert scratch
     __half * input_half = nullptr;
+    __half * mixer_in_half = nullptr;  // [kNemoChonkVerifyMax, hidden] (dual-readout attn half input)
     size_t input_half_elems = 0;
     __nv_bfloat16 * input_bf16 = nullptr;
     bool any_bf16_dense = false;
@@ -979,6 +982,8 @@ struct NemoChonkCuda final : Engine {
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
     bool mat_wants_half(const Mat & m, int n) const;
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
+    bool mixer_wants_half(const NemoChonkLayer & w, int n) const;
+    void allocate_decode_scratch();
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
                  bool allow_i8 = true, bool reuse_i8_x = false, bool reuse_bf16_x = false,
                  const tqllm_cuda::Int8SplitDesc * splits = nullptr, bool * split_done = nullptr);
@@ -988,7 +993,8 @@ struct NemoChonkCuda final : Engine {
                        bool kv_only = false, bool last_row_only = false,
                        const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr);
     void run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify,
-                   const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr);
+                   const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr,
+                   bool pre_normed = false, const __half * pre_attn_h = nullptr, bool skip_hc_write = false);
     void run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h);
     void project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
                               int n, int topk, __nv_bfloat16 * out_b,
