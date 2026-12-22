@@ -2,10 +2,13 @@
 
 #include "common_kernels.cuh"
 #include "debug.hpp"
+#include "device_caps.hpp"
+#include "device_free_cuda.hpp"
 #include "expert_heat_policy.hpp"
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
 #include "nemochonk_kernels.cuh"
+#include "os_file.hpp"
 #include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
 #include "tp_comm.hpp"
@@ -1337,47 +1340,6 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     const bool attn_h = mixer_wants_half(w, n);
     const bool used_dual_read = !is_prefill && !trace_blk && n <= kNemoChonkVerifyMax && mixer_in_half &&
                                 w.ffn_pre_exp_norm && w.attn_norm;
-    if (used_dual_read) {
-        nemochonk_cuda::hc_read_rmsnorm_dual(
-            streams_buf,
-            w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf, sc_h ? input_half : nullptr,
-            w.hc_attn_read, w.attn_norm, x_buf, attn_h ? mixer_in_half : nullptr,
-            H, cfg.rms_eps, n, s());
-    } else {
-        nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
-                                        sc_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
-    }
-    const float * rl_p = route_logits;
-    const float * lat_p = lat_buf;
-    if (w.moe_pre_fused.p) {
-        project(w.moe_pre_fused, shortcut_buf, sc_h ? input_half : nullptr, moe_pre_out, n);
-        if (n == 1) {
-            rl_p = moe_pre_out;
-            lat_p = moe_pre_out + E;
-        } else {
-            nemochonk_cuda::split_2_f32(moe_pre_out, route_logits, E, lat_buf, L, n, s());
-        }
-    } else {
-        project(w.router, shortcut_buf, sc_h ? input_half : nullptr, route_logits, n);
-        project(w.latent_down, shortcut_buf, sc_h ? input_half : nullptr, lat_buf, n);
-    }
-    moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
-                                   cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, n, s());
-
-    if (overlap_ready) {
-        common::f32_to_half(lat_p, expert_lat_h, n * L, s());
-        if (!full_gpu) {
-            // Overlap D2H of routed IDs (+ latent inputs for CPU lane) behind Mixer + Shared Expert!
-            nemochonk_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(n) * size_t(K) * sizeof(int),
-                                            cudaMemcpyDeviceToHost, s()), "reading routed IDs");
-            if (use_cpu && pinned_cpu_x) {
-                nemochonk_check(cudaMemcpyAsync(pinned_cpu_x, expert_lat_h, size_t(n) * size_t(L) * sizeof(__half),
-                                                cudaMemcpyDeviceToHost, s()), "reading latent inputs");
-            }
-            nemochonk_check(cudaEventRecord(route_ev.get(), s()), "recording shortcut route event");
-            if (!is_prefill) (void)cudaStreamQuery(s());
-        }
-    }
 
     const bool lu_stream_safe = (!w.latent_up.fmt && n <= 8) ||
                                 (w.latent_up.fmt && mat_wants_half(w.latent_up, n));
@@ -1387,6 +1349,27 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     const bool use_dual = dual_stream_moe && full_gpu && !unbanked && !is_prefill && !trace_blk && !x3_routed &&
                           n <= kNemoChonkVerifyMax && moe_stream && moe_fork_ev && moe_join_ev &&
                           expert_up_dec_b && expert_act_dec_h && expert_lu_half && lu_stream_safe;
+
+    auto mat_stream_safe = [&](const Mat & m) -> bool {
+        if (!m.fmt) return n <= 8;
+        return m.type != GGML_X3 && !m.fmt->has_a8() && mat_wants_half(m, n);
+    };
+    const bool pre_stream_safe = w.moe_pre_fused.p
+        ? mat_stream_safe(w.moe_pre_fused)
+        : (mat_stream_safe(w.router) && mat_stream_safe(w.latent_down));
+    const bool early_dual_fork = used_dual_read && use_dual && pre_stream_safe && moe_sc_half && overlap_ready;
+
+    if (used_dual_read) {
+        nemochonk_cuda::hc_read_rmsnorm_dual(
+            streams_buf,
+            w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
+            sc_h ? (early_dual_fork ? moe_sc_half : input_half) : nullptr,
+            w.hc_attn_read, w.attn_norm, x_buf, attn_h ? mixer_in_half : nullptr,
+            H, cfg.rms_eps, n, s());
+    } else {
+        nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
+                                        sc_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
+    }
 
     struct DualJoinGuard {
         cudaStream_t main_s = nullptr;
@@ -1407,20 +1390,93 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
         }
     } dual_join{s(), moe_stream.get(), moe_join_ev.get(), false};
 
-    if (use_dual) {
+    const float * rl_p = route_logits;
+    const float * lat_p = lat_buf;
+    if (early_dual_fork) {
+        cudaStream_t ms = moe_stream.get();
         if (bank && !assume_full_gpu) bank->det_tick();
-        nemochonk_check(cudaEventRecord(moe_fork_ev.get(), s()), "recording MoE fork CUDA event");
-        nemochonk_check(cudaStreamWaitEvent(moe_stream.get(), moe_fork_ev.get(), 0), "forking MoE side stream");
+        nemochonk_check(cudaEventRecord(moe_fork_ev.get(), s()), "recording early MoE fork CUDA event");
+        nemochonk_check(cudaStreamWaitEvent(ms, moe_fork_ev.get(), 0), "forking early MoE side stream");
         dual_join.pending = true;
-        run_full_bank_experts(mi, n, moe_stream.get(), expert_up_dec_b, expert_act_dec_h);
+        auto proj_side = [&](const Mat & m, const float * f32_in, const __half * h_in, float * out) {
+            if (!m.fmt) {
+                common::mv_f32(static_cast<const float *>(m.p), f32_in, out, m.rows, m.cols, n, ms);
+            } else {
+                m.fmt->matvec_f32(m, h_in, out, n, ms);
+            }
+        };
+        const __half * sch = sc_h ? moe_sc_half : nullptr;
+        if (w.moe_pre_fused.p) {
+            proj_side(w.moe_pre_fused, shortcut_buf, sch, moe_pre_out);
+            if (n == 1) {
+                rl_p = moe_pre_out;
+                lat_p = moe_pre_out + E;
+            } else {
+                nemochonk_cuda::split_2_f32(moe_pre_out, route_logits, E, lat_buf, L, n, ms);
+            }
+        } else {
+            proj_side(w.router, shortcut_buf, sch, route_logits);
+            proj_side(w.latent_down, shortcut_buf, sch, lat_buf);
+        }
+        moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
+                                       cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, n, ms);
+        common::f32_to_half(lat_p, expert_lat_h, n * L, ms);
+        run_full_bank_experts(mi, n, ms, expert_up_dec_b, expert_act_dec_h);
         const bool lu_h = (w.latent_up.fmt != nullptr);
         nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
-                                                 lu_h ? expert_lu_half : nullptr, K, L, cfg.rms_eps, n, moe_stream.get());
+                                                 lu_h ? expert_lu_half : nullptr, K, L, cfg.rms_eps, n, ms);
         if (!w.latent_up.fmt) {
             common::mv_f32(static_cast<const float *>(w.latent_up.p), routed_norm_buf, routed_out_buf,
-                           w.latent_up.rows, w.latent_up.cols, n, moe_stream.get());
+                           w.latent_up.rows, w.latent_up.cols, n, ms);
         } else {
-            w.latent_up.fmt->matvec_f32(w.latent_up, expert_lu_half, routed_out_buf, n, moe_stream.get());
+            w.latent_up.fmt->matvec_f32(w.latent_up, expert_lu_half, routed_out_buf, n, ms);
+        }
+    } else {
+        if (w.moe_pre_fused.p) {
+            project(w.moe_pre_fused, shortcut_buf, sc_h ? input_half : nullptr, moe_pre_out, n);
+            if (n == 1) {
+                rl_p = moe_pre_out;
+                lat_p = moe_pre_out + E;
+            } else {
+                nemochonk_cuda::split_2_f32(moe_pre_out, route_logits, E, lat_buf, L, n, s());
+            }
+        } else {
+            project(w.router, shortcut_buf, sc_h ? input_half : nullptr, route_logits, n);
+            project(w.latent_down, shortcut_buf, sc_h ? input_half : nullptr, lat_buf, n);
+        }
+        moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
+                                       cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, n, s());
+
+        if (overlap_ready) {
+            common::f32_to_half(lat_p, expert_lat_h, n * L, s());
+            if (!full_gpu) {
+                // Overlap D2H of routed IDs (+ latent inputs for CPU lane) behind Mixer + Shared Expert!
+                nemochonk_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(n) * size_t(K) * sizeof(int),
+                                                cudaMemcpyDeviceToHost, s()), "reading routed IDs");
+                if (use_cpu && pinned_cpu_x) {
+                    nemochonk_check(cudaMemcpyAsync(pinned_cpu_x, expert_lat_h, size_t(n) * size_t(L) * sizeof(__half),
+                                                    cudaMemcpyDeviceToHost, s()), "reading latent inputs");
+                }
+                nemochonk_check(cudaEventRecord(route_ev.get(), s()), "recording shortcut route event");
+                if (!is_prefill) (void)cudaStreamQuery(s());
+            }
+        }
+
+        if (use_dual) {
+            if (bank && !assume_full_gpu) bank->det_tick();
+            nemochonk_check(cudaEventRecord(moe_fork_ev.get(), s()), "recording MoE fork CUDA event");
+            nemochonk_check(cudaStreamWaitEvent(moe_stream.get(), moe_fork_ev.get(), 0), "forking MoE side stream");
+            dual_join.pending = true;
+            run_full_bank_experts(mi, n, moe_stream.get(), expert_up_dec_b, expert_act_dec_h);
+            const bool lu_h = (w.latent_up.fmt != nullptr);
+            nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
+                                                     lu_h ? expert_lu_half : nullptr, K, L, cfg.rms_eps, n, moe_stream.get());
+            if (!w.latent_up.fmt) {
+                common::mv_f32(static_cast<const float *>(w.latent_up.p), routed_norm_buf, routed_out_buf,
+                               w.latent_up.rows, w.latent_up.cols, n, moe_stream.get());
+            } else {
+                w.latent_up.fmt->matvec_f32(w.latent_up, expert_lu_half, routed_out_buf, n, moe_stream.get());
+            }
         }
     }
 
@@ -1523,8 +1579,122 @@ void NemoChonkCuda::enable_dual_stream_moe() {
 
 void NemoChonkCuda::allocate_decode_scratch() {
     if (!mixer_in_half) mixer_in_half = alloc<__half>(size_t(kNemoChonkVerifyMax) * size_t(cfg.hidden));
+    if (!moe_sc_half) moe_sc_half = alloc<__half>(size_t(kNemoChonkVerifyMax) * size_t(cfg.hidden));
     if (!argmax_scratch_v) argmax_scratch_v = alloc<float>(size_t(kNemoChonkVerifyMax) * size_t(common::kArgmax2PassBlocks));
     if (!argmax_scratch_i) argmax_scratch_i = alloc<int>(size_t(kNemoChonkVerifyMax) * size_t(common::kArgmax2PassBlocks));
+    nemochonk_cuda::ensure_top1_prob_scratch();
+}
+
+void NemoChonkCuda::prepare_verify_head(const GgufFile & g) {
+    const char * env = std::getenv("TQFN_VERIFY_HEAD");
+    if (env && std::string_view(env) == "0") return;
+    if (hi != cfg.n_layer || !tqllm::has_mma_m16n8() || !head.p || !head.aux || !head.fmt) return;
+    const std::string_view hname(head.fmt->name());
+    const bool is_k6 = (head.fmt->u4h_id() == 7 || hname == "K6T");
+    const bool is_q8 = (head.fmt->u4h_id() == 18 || hname == "Q8ET");
+    if (!is_k6 && !is_q8) return;
+    const int V = cfg.vocab, H = cfg.hidden;
+    if (V < 64 || head.rows != V || head.cols != H || (H % 256) != 0) return;
+
+    const std::string tname = nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output);
+    const auto it = g.tensors.find(tname);
+    if (it == g.tensors.end()) return;
+    const GgufTensor & t = it->second;
+    const size_t qrow = is_k6 ? (size_t(H / 256) * 210u) : (size_t(H / 32) * 34u);
+    const uint32_t expect_gguf_type = is_k6 ? uint32_t(GGML_Q6_K) : uint32_t(GGML_Q8_0);
+    if (t.type != expect_gguf_type || t.bytes != size_t(V) * qrow) return;
+
+    const int alloc_rows = ((V + 15) / 16) * 16;
+    const size_t wbytes = size_t(alloc_rows) * size_t(H / 256) * 96u;
+    const size_t abytes = size_t(alloc_rows) * size_t(H / 256) * 20u;
+    const size_t scr_bytes = tqllm_cuda::u4h_topk16_scratch_bytes(kNemoChonkVerifyMax);
+    if (device_free_bytes() <= wbytes + abytes + scr_bytes + (size_t(512) << 20)) return;
+
+    uint8_t * w3 = alloc<uint8_t>(wbytes);
+    uint8_t * kr = alloc<uint8_t>(abytes);
+    uint8_t * scr = alloc<uint8_t>(scr_bytes);
+    if (alloc_rows > V) {
+        const size_t wtail = size_t(alloc_rows - V) * size_t(H / 256) * 96u;
+        const size_t atail = size_t(alloc_rows - V) * size_t(H / 256) * 20u;
+        nemochonk_check(cudaMemsetAsync(w3 + size_t(V) * size_t(H / 256) * 96u, 0, wtail, s()), "zeroing verify head w3 tail");
+        nemochonk_check(cudaMemsetAsync(kr + size_t(V) * size_t(H / 256) * 20u, 0, atail, s()), "zeroing verify head kr tail");
+    }
+
+    struct DevTmp {
+        void * p = nullptr;
+        ~DevTmp() noexcept { if (p) (void)cudaFree(p); }
+    };
+    const int chunk = std::min(V, 32768);
+    DevTmp qraw_g, w8_g, sc_g;
+    nemochonk_check(cudaMalloc(&qraw_g.p, size_t(chunk) * qrow), "allocating verify head raw stage");
+    nemochonk_check(cudaMalloc(&w8_g.p, size_t(chunk) * size_t(H)), "allocating verify head i8 stage");
+    nemochonk_check(cudaMalloc(&sc_g.p, size_t(chunk) * size_t(H / 16) * sizeof(__half)), "allocating verify head sc stage");
+
+    std::vector<char> full_raw;
+    std::unique_ptr<os::ReadFile> rf;
+    const bool direct_disk = !t.make && t.parts.empty() && t.header.empty();
+    if (!direct_disk) {
+        full_raw = g.read(t);
+    } else {
+        const std::string & path = t.file.empty() ? g.path : t.file;
+        rf = std::make_unique<os::ReadFile>(path);
+        if (!rf->ok()) throw std::runtime_error("nemochonk: cannot open GGUF file " + path);
+    }
+    std::vector<char> chunk_raw(direct_disk ? size_t(chunk) * qrow : size_t(0));
+    for (int r0 = 0; r0 < V; r0 += chunk) {
+        const int nr = std::min(chunk, V - r0);
+        const char * src = nullptr;
+        if (direct_disk) {
+            const size_t nbytes = size_t(nr) * qrow;
+            const uint64_t off = t.offset + uint64_t(r0) * uint64_t(qrow);
+            const int64_t got = rf->read_at(chunk_raw.data(), nbytes, off);
+            if (got < 0 || size_t(got) != nbytes) throw std::runtime_error("nemochonk: short verify head GGUF read");
+            src = chunk_raw.data();
+        } else {
+            src = full_raw.data() + size_t(r0) * qrow;
+        }
+        nemochonk_check(cudaMemcpyAsync(qraw_g.p, src, size_t(nr) * qrow, cudaMemcpyHostToDevice, s()),
+                        "uploading verify head chunk");
+        if (is_k6) tqllm_cuda::q6k_to_i8(qraw_g.p, static_cast<int8_t *>(w8_g.p), static_cast<__half *>(sc_g.p), nr, H, s());
+        else tqllm_cuda::q8_0_to_i8(qraw_g.p, static_cast<int8_t *>(w8_g.p), static_cast<__half *>(sc_g.p), nr, H, s());
+        tqllm_cuda::k3_from_i8h(static_cast<const int8_t *>(w8_g.p), static_cast<const __half *>(sc_g.p),
+                                w3 + size_t(r0) * size_t(H / 256) * 96u,
+                                kr + size_t(r0) * size_t(H / 256) * 20u,
+                                int64_t(nr) * int64_t(H), s());
+        synchronize();
+    }
+    tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(w3), 1, alloc_rows, H, 12, s());
+    synchronize();
+    vh_w3 = w3;
+    vh_kr = kr;
+    vh_scr = scr;
+    vh_tiled = true;
+    if (V >= 4096) {
+        std::fprintf(stderr, "nemochonk: verify head K3T ready (%d x %d, %s, %.2f MiB)\n",
+                     V, H, head.fmt->name(), double(wbytes + abytes + scr_bytes) / (1024.0 * 1024.0));
+    }
+}
+
+bool NemoChonkCuda::can_use_verify_head(int n) const noexcept {
+    if (!vh_w3 || !vh_kr || !vh_scr || n < 1 || n > kNemoChonkVerifyMax || !head.fmt || (cfg.hidden % 256) != 0)
+        return false;
+    const std::string_view hname(head.fmt->name());
+    const int uid = head.fmt->u4h_id();
+    return uid == 7 || uid == 18 || hname == "K6T" || hname == "Q8ET";
+}
+
+void NemoChonkCuda::run_verify_head_argmax(const __half * x_h, int n, int * out_tokens) {
+    const std::string_view hname(head.fmt->name());
+    const int uid = head.fmt->u4h_id();
+    const int ncand = tqllm_cuda::k3_topk16_chunks(vh_w3, vh_kr, x_h, cfg.vocab, cfg.hidden, n, vh_scr, s(), vh_tiled);
+    if (uid == 18 || hname == "Q8ET") {
+        tqllm_cuda::q8e_merge_rescore_argmax(static_cast<const uint8_t *>(head.p), head.aux, hname == "Q8ET",
+                                             x_h, vh_scr, ncand, cfg.hidden, n, reinterpret_cast<uint32_t *>(out_tokens), s());
+    } else {
+        tqllm_cuda::k6_merge_rescore_argmax(static_cast<const uint8_t *>(head.p), static_cast<const uint8_t *>(head.aux),
+                                            hname == "K6T", x_h, vh_scr, ncand, cfg.hidden, n,
+                                            reinterpret_cast<uint32_t *>(out_tokens), s());
+    }
 }
 
 

@@ -36,6 +36,9 @@ void hc_write_and_read_rmsnorm(float * streams, const float * update, const floa
 void mtp_cat_norms_f32(const float * emb, const float * h, const float * enorm_w, const float * hnorm_w,
                        float * out_f32, __half * out_h, int hidden, float eps, bool h_first, int n, cudaStream_t s);
 
+// Pre-allocate small per-device scratch for 2-pass argmax_top1_prob before CUDA graph capture.
+void ensure_top1_prob_scratch();
+
 // Single-pass online softmax + argmax over `logits[vocab]` (skips non-finite values, lowest-index tie-break).
 void argmax_top1_prob(const float * logits, int vocab, int * out_id, float * out_prob, cudaStream_t s);
 

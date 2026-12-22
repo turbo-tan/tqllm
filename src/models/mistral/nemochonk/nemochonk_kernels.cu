@@ -1,8 +1,10 @@
 #include "nemochonk_kernels.cuh"
 #include "common_kernels.cuh"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -781,6 +783,147 @@ __global__ void __launch_bounds__(1024) argmax_top1_prob_k(const float * __restr
     }
 }
 
+constexpr int kTop1ProbBlocks = 128;
+
+template <bool VEC4>
+__global__ void __launch_bounds__(256) argmax_top1_prob_p1_k(
+        const float * __restrict__ logits, int vocab,
+        float * __restrict__ sv, int * __restrict__ si, float * __restrict__ sl) {
+    float bv = -INFINITY;
+    int bi = -1;
+    float ls = 0.0f;
+    auto push_val = [&](float v, int idx) {
+        if (!isfinite(v)) return;
+        if (bi < 0) {
+            bv = v; bi = idx; ls = 1.0f;
+        } else if (v > bv) {
+            ls = ls * expf(bv - v) + 1.0f;
+            bv = v; bi = idx;
+        } else {
+            ls += expf(v - bv);
+        }
+    };
+    if constexpr (VEC4) {
+        const int v4 = vocab >> 2;
+        const float4 * l4 = reinterpret_cast<const float4 *>(logits);
+        for (int i4 = int(blockIdx.x) * 256 + int(threadIdx.x); i4 < v4; i4 += kTop1ProbBlocks * 256) {
+            const float4 x = l4[i4];
+            const int b = i4 << 2;
+            push_val(x.x, b);
+            push_val(x.y, b + 1);
+            push_val(x.z, b + 2);
+            push_val(x.w, b + 3);
+        }
+    } else {
+        for (int i = int(blockIdx.x) * 256 + int(threadIdx.x); i < vocab; i += kTop1ProbBlocks * 256) {
+            push_val(logits[i], i);
+        }
+    }
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        const float ol = __shfl_xor_sync(0xffffffffu, ls, o);
+        combine_online_argmax(bv, bi, ls, ov, oi, ol, 1.0f);
+    }
+    __shared__ float sbv[8], sbl[8];
+    __shared__ int sbi[8];
+    if (lane == 0) { sbv[warp] = bv; sbi[warp] = bi; sbl[warp] = ls; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < 8) ? sbv[lane] : -INFINITY;
+        bi = (lane < 8) ? sbi[lane] : -1;
+        ls = (lane < 8) ? sbl[lane] : 0.0f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            const float ol = __shfl_xor_sync(0xffffffffu, ls, o);
+            combine_online_argmax(bv, bi, ls, ov, oi, ol, 1.0f);
+        }
+        if (lane == 0) {
+            sv[blockIdx.x] = bv;
+            si[blockIdx.x] = bi;
+            sl[blockIdx.x] = ls;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kTop1ProbBlocks) argmax_top1_prob_p2_k(
+        const float * __restrict__ sv, const int * __restrict__ si, const float * __restrict__ sl,
+        int * __restrict__ out_id, float * __restrict__ out_prob) {
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    constexpr int NWARPS = kTop1ProbBlocks >> 5;
+    float bv = sv[tid];
+    int bi = si[tid];
+    float ls = sl[tid];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        const float ol = __shfl_xor_sync(0xffffffffu, ls, o);
+        combine_online_argmax(bv, bi, ls, ov, oi, ol, 1.0f);
+    }
+    __shared__ float sbv[NWARPS], sbl[NWARPS];
+    __shared__ int sbi[NWARPS];
+    if (lane == 0) { sbv[warp] = bv; sbi[warp] = bi; sbl[warp] = ls; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < NWARPS) ? sbv[lane] : -INFINITY;
+        bi = (lane < NWARPS) ? sbi[lane] : -1;
+        ls = (lane < NWARPS) ? sbl[lane] : 0.0f;
+#pragma unroll
+        for (int o = (NWARPS >> 1); o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            const float ol = __shfl_xor_sync(0xffffffffu, ls, o);
+            combine_online_argmax(bv, bi, ls, ov, oi, ol, 1.0f);
+        }
+        if (lane == 0) {
+            out_id[0] = bi;
+            out_prob[0] = (bi >= 0 && ls > 0.0f) ? (1.0f / ls) : 0.0f;
+        }
+    }
+}
+
+struct Top1ProbScratch {
+    float * v = nullptr;
+    int * i = nullptr;
+    float * l = nullptr;
+};
+std::mutex g_top1_mu;
+std::array<Top1ProbScratch, 64> g_top1_scr{};
+
+const Top1ProbScratch * acquire_top1_scratch(cudaStream_t s, bool allow_alloc) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return nullptr;
+    std::lock_guard<std::mutex> lk(g_top1_mu);
+    auto & ent = g_top1_scr[size_t(dev)];
+    if (ent.v && ent.i && ent.l) return &ent;
+    if (!allow_alloc) return nullptr;
+    cudaStreamCaptureStatus cst = cudaStreamCaptureStatusNone;
+    if (s && cudaStreamIsCapturing(s, &cst) == cudaSuccess && cst != cudaStreamCaptureStatusNone) return nullptr;
+    float * v = nullptr;
+    int * i = nullptr;
+    float * l = nullptr;
+    if (cudaMalloc(&v, size_t(kTop1ProbBlocks) * sizeof(float)) != cudaSuccess ||
+        cudaMalloc(&i, size_t(kTop1ProbBlocks) * sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&l, size_t(kTop1ProbBlocks) * sizeof(float)) != cudaSuccess) {
+        if (v) cudaFree(v);
+        if (i) cudaFree(i);
+        if (l) cudaFree(l);
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    ent = {v, i, l};
+    return &ent;
+}
+
 __global__ void __launch_bounds__(1024) token_softmax_prob_k(const float * __restrict__ logits, int vocab,
                                                              const int * __restrict__ picked_id, float inv_temp,
                                                              float * __restrict__ out_prob) {
@@ -929,8 +1072,25 @@ void mtp_cat_norms_f32(const float * emb, const float * h, const float * enorm_w
     check_launch("mtp_cat_norms_f32");
 }
 
+void ensure_top1_prob_scratch() {
+    (void)acquire_top1_scratch(nullptr, /*allow_alloc=*/true);
+}
+
 void argmax_top1_prob(const float * logits, int vocab, int * out_id, float * out_prob, cudaStream_t s) {
     if (vocab <= 0 || !logits || !out_id || !out_prob) return;
+    if (vocab >= 16384) {
+        if (const Top1ProbScratch * scr = acquire_top1_scratch(s, /*allow_alloc=*/true)) {
+            if ((vocab & 3) == 0 && (reinterpret_cast<uintptr_t>(logits) & 15u) == 0) {
+                argmax_top1_prob_p1_k<true><<<kTop1ProbBlocks, 256, 0, s>>>(logits, vocab, scr->v, scr->i, scr->l);
+            } else {
+                argmax_top1_prob_p1_k<false><<<kTop1ProbBlocks, 256, 0, s>>>(logits, vocab, scr->v, scr->i, scr->l);
+            }
+            check_launch("argmax_top1_prob_p1");
+            argmax_top1_prob_p2_k<<<1, kTop1ProbBlocks, 0, s>>>(scr->v, scr->i, scr->l, out_id, out_prob);
+            check_launch("argmax_top1_prob_p2");
+            return;
+        }
+    }
     argmax_top1_prob_k<<<1, 1024, 0, s>>>(logits, vocab, out_id, out_prob);
     check_launch("argmax_top1_prob");
 }

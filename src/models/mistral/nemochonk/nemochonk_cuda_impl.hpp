@@ -795,6 +795,7 @@ struct NemoChonkCuda final : Engine {
     // Quantized matmul & expert scratch
     __half * input_half = nullptr;
     __half * mixer_in_half = nullptr;  // [kNemoChonkVerifyMax, hidden] (dual-readout attn half input)
+    __half * moe_sc_half = nullptr;    // [kNemoChonkVerifyMax, hidden] (early dual-stream Stage-1 half input)
     size_t input_half_elems = 0;
     __nv_bfloat16 * input_bf16 = nullptr;
     bool any_bf16_dense = false;
@@ -830,6 +831,10 @@ struct NemoChonkCuda final : Engine {
     __nv_bfloat16 * expert_up_dec_b = nullptr;  // [kNemoChonkVerifyMax * K, ff_exp] (dual-stream decode/verify)
     __half * expert_act_dec_h = nullptr;        // [kNemoChonkVerifyMax * K, ff_exp]
     __half * expert_lu_half = nullptr;          // [kNemoChonkVerifyMax, latent_dim]
+    uint8_t * vh_w3 = nullptr;                  // [pad16(vocab), H/256 * 96] K3T greedy verify head weights
+    uint8_t * vh_kr = nullptr;                  // [pad16(vocab), H/256 * 20] K3T greedy verify head scales
+    uint8_t * vh_scr = nullptr;                 // chunk top-16 candidate scratch for k3_topk16_chunks
+    bool vh_tiled = false;
     __nv_bfloat16 * expert_down_b = nullptr;  // [chunk * K, latent_dim]
     __nv_bfloat16 * expert_tmp_b = nullptr;   // [K, latent_dim] (single-token hit/miss & fallback)
     float * expert_up_f = nullptr;            // [chunk * K, ff_exp] (unbanked F32)
@@ -990,6 +995,9 @@ struct NemoChonkCuda final : Engine {
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
     bool mixer_wants_half(const NemoChonkLayer & w, int n) const;
     void allocate_decode_scratch();
+    void prepare_verify_head(const GgufFile & g);
+    bool can_use_verify_head(int n) const noexcept;
+    void run_verify_head_argmax(const __half * x_h, int n, int * out_tokens);
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
                  bool allow_i8 = true, bool reuse_i8_x = false, bool reuse_bf16_x = false,
                  const tqllm_cuda::Int8SplitDesc * splits = nullptr, bool * split_done = nullptr);
@@ -1043,7 +1051,8 @@ struct NemoChonkCuda final : Engine {
                           const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan, bool assume_full_gpu);
     void relay_streams(bool send, int n);
     void sample_tokens(int n, uint32_t first_pos, const uint32_t * verify_ids, uint32_t * out,
-                       bool need_logits_on_rank0, bool client, bool is_prefill = false);
+                       bool need_logits_on_rank0, bool client, bool is_prefill = false,
+                       bool precomputed_next_token = false);
     uint32_t forward(const uint32_t * ids, int pos, int n, bool sample, float * capture,
                      bool is_prefill, bool need_logits_on_rank0, bool client, bool ingest_mtp = false);
     void forward_verify(const uint32_t * ids, int pos, int n, uint32_t * next_out, bool client);

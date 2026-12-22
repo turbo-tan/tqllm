@@ -444,6 +444,8 @@ void k6_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const
 // Fused merge of chunked top-16 candidates (from u4h_topk16_chunks / k3_topk16_chunks) + exact Q6_K rescore argmax.
 void k6_merge_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * xh,
                              const void * scratch, int ncand, int k, int ncols, uint32_t * out, cudaStream_t);
+void q8e_merge_rescore_argmax(const uint8_t * w8, const void * aux, bool tiled, const __half * xh,
+                              const void * scratch, int ncand, int k, int ncols, uint32_t * out, cudaStream_t);
 // argmax over 16 candidate rows per column, re-scored exactly on the int8 head (w8/sc as i8h_matvec)
 void i8h_rescore_argmax(const int8_t * w8, const __half * sc, const __half * xh, const uint32_t * cand, int k,
                         int ncols, uint32_t * out, cudaStream_t, float * scores = nullptr);  // scores: [ncols][16] exact logits

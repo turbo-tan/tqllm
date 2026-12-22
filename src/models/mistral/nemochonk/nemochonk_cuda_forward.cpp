@@ -689,7 +689,8 @@ void NemoChonkCuda::relay_streams(bool send, int n) {
 }
 
 void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * verify_ids, uint32_t * out,
-                                  bool need_logits_on_rank0, bool client, bool is_prefill) {
+                                  bool need_logits_on_rank0, bool client, bool is_prefill,
+                                  bool precomputed_next_token) {
     const bool use_sampling = client && samp.temperature > 0.0f;
     const bool use_gpu_gumbel = use_sampling && full_vocab_draw(samp, cfg.vocab);
     const bool gpu_sampled = !use_sampling || use_gpu_gumbel;
@@ -709,10 +710,12 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
             return recent;
         };
         if (!use_sampling) {
-            const bool use_2p = n <= kNemoChonkVerifyMax;
-            common::argmax_finite_rows_2pass(scores, cfg.vocab, n, next_token,
-                                             use_2p ? argmax_scratch_v : nullptr,
-                                             use_2p ? argmax_scratch_i : nullptr, s());
+            if (!precomputed_next_token) {
+                const bool use_2p = n <= kNemoChonkVerifyMax;
+                common::argmax_finite_rows_2pass(scores, cfg.vocab, n, next_token,
+                                                 use_2p ? argmax_scratch_v : nullptr,
+                                                 use_2p ? argmax_scratch_i : nullptr, s());
+            }
         } else if (use_gpu_gumbel) {
             if (!gumbel_sampler) gumbel_sampler = std::make_unique<GumbelGpuSampler>();
             std::vector<uint32_t> pos_vec(static_cast<size_t>(n));
@@ -797,6 +800,7 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
         ensure_kv_mapped(pos + n);
         run_trunk(ids, pos, n, is_prefill, /*save_verify=*/false, capture);
         uint32_t next = 0;
+        bool precomputed_next_token = false;
         if (hi == cfg.n_layer) {
             const int H = cfg.hidden, S = cfg.hc_mult;
             if (mtp.loaded && ingest_mtp) {
@@ -805,7 +809,9 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
             }
             if (sample || capture) {
                 const float * last_stream = streams_buf + size_t(n - 1) * size_t(S * H);
-                const bool head_h = sample && mat_wants_half(head, 1);
+                const bool use_vh = sample && !capture && !is_prefill && !need_logits_on_rank0 && !full_logits_ &&
+                                    !(client && samp.temperature > 0.0f) && can_use_verify_head(1);
+                const bool head_h = sample && (use_vh || mat_wants_half(head, 1));
                 nemochonk_cuda::hc_read_rmsnorm(last_stream, hc_head_read, output_norm, x_buf,
                                                 head_h ? input_half : nullptr, H, cfg.rms_eps, 1, s(),
                                                 (mtp.loaded && !is_prefill) ? mtp.h_prev_last : nullptr);
@@ -814,13 +820,21 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
                                                     size_t(H) * sizeof(float), cudaMemcpyDeviceToHost, s()),
                                     "capturing final norm");
                 }
-                if (sample) project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
+                if (sample) {
+                    if (use_vh) {
+                        run_verify_head_argmax(input_half, 1, next_token);
+                        precomputed_next_token = true;
+                    } else {
+                        project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
+                    }
+                }
             }
             if (mtp.loaded && ingest_mtp) {
                 mtp_ingest_prefill(ids, pos, n);
             }
         }
-        if (sample) sample_tokens(1, uint32_t(pos + n), nullptr, &next, need_logits_on_rank0, client, is_prefill);
+        if (sample) sample_tokens(1, uint32_t(pos + n), nullptr, &next, need_logits_on_rank0, client, is_prefill,
+                                  precomputed_next_token);
         else synchronize();
         if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
         position = uint32_t(pos + n);
@@ -854,15 +868,24 @@ void NemoChonkCuda::forward_verify(const uint32_t * ids, int pos, int n, uint32_
 
         run_trunk(ids, pos, n, /*is_prefill=*/false, /*save_verify=*/true, nullptr);
 
+        bool precomputed_next_token = false;
         if (hi == cfg.n_layer) {
             const int H = cfg.hidden;
-            const bool head_h = mat_wants_half(head, n);
+            const bool use_vh = !full_logits_ && !(client && samp.temperature > 0.0f) &&
+                                can_use_verify_head(n);
+            const bool head_h = use_vh || mat_wants_half(head, n);
             nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, output_norm, x_buf,
                                             head_h ? input_half : nullptr, H, cfg.rms_eps, n, s(),
                                             mtp.loaded ? mtp.h_trunk_buf : nullptr);
-            project_head_rows(x_buf, head_h ? input_half : nullptr, scores, n);
+            if (use_vh) {
+                run_verify_head_argmax(input_half, n, next_token);
+                precomputed_next_token = true;
+            } else {
+                project_head_rows(x_buf, head_h ? input_half : nullptr, scores, n);
+            }
         }
-        sample_tokens(n, uint32_t(pos + 1), ids, next_out, /*need_logits_on_rank0=*/false, client);
+        sample_tokens(n, uint32_t(pos + 1), ids, next_out, /*need_logits_on_rank0=*/false, client, false,
+                      precomputed_next_token);
         position = uint32_t(pos + n);
         valid = true;
     } catch (...) {

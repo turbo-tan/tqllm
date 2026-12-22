@@ -306,6 +306,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     allocate_state();
     if (debug_on("nc_async_repair")) enable_async_repair();
     const size_t planned_exp = setup_experts(g, expert_budget, std::max(keep_free, kNemoChonkMinDecodeReserve), host_avail);
+    prepare_verify_head(g);
     if (planned_experts) *planned_experts = planned_exp;
     synchronize();
     load_timings.graph_setup_ms = init_ctx_ms +

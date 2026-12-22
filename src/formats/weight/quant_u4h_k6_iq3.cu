@@ -67,7 +67,7 @@ __global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
     }
 }
 
-template <bool DT>
+template <int FMT, bool DT>
 __device__ __forceinline__ void k6_rescore_argmax_body(
     const uint8_t * __restrict__ w6, const __half2 * __restrict__ kr, const __half * __restrict__ xh,
     const uint32_t * cand_row, int k, int c, uint32_t * __restrict__ out) {
@@ -88,7 +88,7 @@ __device__ __forceinline__ void k6_rescore_argmax_body(
 #pragma unroll
             for (int i = 0; i < 4; ++i) x[i] = __ldg(&xp[i]);
         }
-        U4hTile<7, false, DT> q;
+        U4hTile<FMT, false, DT> q;
         q.load(w6, kr, k, int(ra), int(rb), s, nb, true);
         auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
             return hfma2u(hadd2u(__byte_perm(w, 0x64646464u, sel), NEG1024), su, mu);
@@ -136,10 +136,10 @@ __global__ void __launch_bounds__(256) k6_rescore_argmax_k(
     const uint8_t * __restrict__ w6, const __half2 * __restrict__ kr, const __half * __restrict__ xh,
     const uint32_t * __restrict__ cand, int k, uint32_t * __restrict__ out) {
     const int c = int(blockIdx.x);
-    k6_rescore_argmax_body<DT>(w6, kr, xh, cand + c * 16, k, c, out);
+    k6_rescore_argmax_body<7, DT>(w6, kr, xh, cand + c * 16, k, c, out);
 }
 
-template <bool DT>
+template <int FMT, bool DT>
 __global__ void __launch_bounds__(256) k6_merge_rescore_argmax_k(
     const uint8_t * __restrict__ w6, const __half2 * __restrict__ kr, const __half * __restrict__ xh,
     const float * __restrict__ cv, const uint32_t * __restrict__ ci, int ncand, int k, uint32_t * __restrict__ out) {
@@ -148,7 +148,7 @@ __global__ void __launch_bounds__(256) k6_merge_rescore_argmax_k(
     const int c = int(blockIdx.x);
     tqllm_cuda::u4h_topk16_merge_body<16>(cv, ci, ncand, c, cand_v, cand_i);
     __syncthreads();
-    k6_rescore_argmax_body<DT>(w6, kr, xh, cand_i, k, c, out);
+    k6_rescore_argmax_body<FMT, DT>(w6, kr, xh, cand_i, k, c, out);
 }
 } // namespace
 
@@ -175,8 +175,19 @@ void k6_merge_rescore_argmax(const uint8_t * w6, const uint8_t * kr, bool tiled,
     const auto * cv = static_cast<const float *>(scratch);
     const auto * ci = reinterpret_cast<const uint32_t *>(cv + size_t(ncols) * size_t(ncand));
     const auto * kh = reinterpret_cast<const __half2 *>(kr);
-    if (tiled) k6_merge_rescore_argmax_k<true><<<ncols, 256, 0, s>>>(w6, kh, xh, cv, ci, ncand, k, out);
-    else k6_merge_rescore_argmax_k<false><<<ncols, 256, 0, s>>>(w6, kh, xh, cv, ci, ncand, k, out);
+    if (tiled) k6_merge_rescore_argmax_k<7, true><<<ncols, 256, 0, s>>>(w6, kh, xh, cv, ci, ncand, k, out);
+    else k6_merge_rescore_argmax_k<7, false><<<ncols, 256, 0, s>>>(w6, kh, xh, cv, ci, ncand, k, out);
+}
+
+void q8e_merge_rescore_argmax(const uint8_t * w8, const void * aux, bool tiled, const __half * xh,
+                              const void * scratch, int ncand, int k, int ncols, uint32_t * out, cudaStream_t s) {
+    if (!w8 || !aux || !xh || !scratch || !out || ncand <= 0 || ncand > 16 * 256 || k <= 0 || k % 256 || ncols <= 0 || ncols > 16)
+        throw std::invalid_argument("q8e_merge_rescore_argmax: invalid argument");
+    const auto * cv = static_cast<const float *>(scratch);
+    const auto * ci = reinterpret_cast<const uint32_t *>(cv + size_t(ncols) * size_t(ncand));
+    const auto * sh = static_cast<const __half2 *>(aux);
+    if (tiled) k6_merge_rescore_argmax_k<18, true><<<ncols, 256, 0, s>>>(w8, sh, xh, cv, ci, ncand, k, out);
+    else k6_merge_rescore_argmax_k<18, false><<<ncols, 256, 0, s>>>(w8, sh, xh, cv, ci, ncand, k, out);
 }
 
 void k6_mma_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, const __half * lowh,
