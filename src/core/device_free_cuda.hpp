@@ -176,7 +176,6 @@ struct VramStart {
         return (c.free > free ? c.free - free : 0) + kContext;  // asking for the free memory made the CUDA context
     }
 };
-inline const bool vram_start_is_read = (on_vram_ceiling() = &VramStart::before_first_allocation, true);
 }  // namespace detail
 
 // This process's device memory on the current card.

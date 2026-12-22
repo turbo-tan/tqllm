@@ -1,6 +1,7 @@
 // --vram-budget where NVML does not list this process (containers, WSL): what was allocated between setting the budget and
 // the first question counts too. Fred's review of #402: the first question used to be the starting point.
 #include "device_free_cuda.hpp"
+#include "engine/registry.hpp"
 
 #include <cstdio>
 
@@ -14,6 +15,7 @@ int main() {
     auto check = [&](bool ok, const char * what, size_t got) {
         if (!ok) { std::fprintf(stderr, "FAIL %s: %zu MiB\n", what, got / MiB); ++failures; }
     };
+    (void) engines();  // sets what a budget reads first
     const VramBudget budget(8192 * MiB);
     void * p = nullptr;
     if (cudaMalloc(&p, block) != cudaSuccess) { std::puts("vram_start: 1 GiB is not free"); return 77; }

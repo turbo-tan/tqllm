@@ -48,6 +48,7 @@ void run_nemochonk_vram_budget_test(const tqllm::GgufFile & g, const tqllm::Nemo
     asked = 0;
     CHECK(refused([&] { nc.ensure_indexer_scores(1, 40000); }));
     CHECK(asked > 0);
+    leave(0);
     gives = true;
     nc.ensure_indexer_scores(1, 40000);
     CHECK(nc.dsa_idx_scores_cap >= 40000);
