@@ -41,7 +41,7 @@ void run_nemochonk_vram_budget_test(const tqllm::GgufFile & g, const tqllm::Nemo
     const size_t grown = mapped();
     asked = 0;
     gives = false;
-    leave(0);
+    vram_ceiling() = 1;  // whatever the allocator gives back meanwhile
     CHECK(refused([&] { nc.ensure_kv_mapped(50000); }));
     CHECK(asked > 0 && mapped() == grown);
 
