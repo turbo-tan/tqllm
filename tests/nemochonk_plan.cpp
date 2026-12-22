@@ -1179,6 +1179,24 @@ int main() {
               p_fp8.head_bytes < p_q8.head_bytes &&
               p_q8.head_bytes < p_off.head_bytes,
               "plan_vram: dense quant reduces non_expert_bytes & head_bytes (NvFp4 < Fp8 < Q8_0 < Off)");
+
+        NemoChonkVramPlan sp_off{};
+        sp_off.non_expert_bytes = 6u * kGiB;
+        sp_off.routed_expert_bytes = 30u * kGiB;
+        sp_off.head_bytes = 2u * kGiB;
+        sp_off.scratch_per_rank_bytes = 1u * kGiB;
+        const uint64_t sp_margin = 768u * kMiB;  // fixed_est = 1.75 GiB per rank
+        const std::vector<uint64_t> free_fit = {18u * kGiB, 24u * kGiB};  // sum est 38.5 GiB >= 38 GiB
+        const auto q_fit_r0 = nemochonk_split_dense_quant("auto", true, true, sp_off, sp_margin, free_fit, 0);
+        const auto q_fit_r1 = nemochonk_split_dense_quant("auto", true, true, sp_off, sp_margin, free_fit, 1);
+        check(q_fit_r0 == q_fit_r1 && q_fit_r0 == NemoChonkDenseQuant::Fp8,
+              "split_dense_quant: unequal ranks whose sum fits agree on Fp8");
+
+        const std::vector<uint64_t> free_tight = {16u * kGiB, 23u * kGiB};  // sum est 35.5 GiB < 38 GiB
+        const auto q_tight_r0 = nemochonk_split_dense_quant("auto", true, true, sp_off, sp_margin, free_tight, 0);
+        const auto q_tight_r1 = nemochonk_split_dense_quant("auto", true, true, sp_off, sp_margin, free_tight, 1);
+        check(q_tight_r0 == q_tight_r1 && q_tight_r0 == NemoChonkDenseQuant::NvFp4,
+              "split_dense_quant: unequal ranks whose sum is constrained agree on NvFp4");
     }
 
     // 10. Full-VRAM prefill chunk resolution and scratch sizing (nc_pf_chunk:1024|2048|4096).

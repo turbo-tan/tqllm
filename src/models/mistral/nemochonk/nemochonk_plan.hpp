@@ -127,6 +127,20 @@ inline NemoChonkDenseQuant nemochonk_resolve_dense_quant(const std::string & mod
     return NemoChonkDenseQuant::Off;
 }
 
+inline NemoChonkDenseQuant nemochonk_split_dense_quant(
+    const std::string & mode, bool mxfp8_native, bool nvfp4_native,
+    const NemoChonkVramPlan & plan_off, uint64_t margin,
+    const std::vector<uint64_t> & all_free_bytes, int rank = 0) noexcept {
+    (void)rank;
+    const uint64_t eff_margin_est = std::max<uint64_t>(margin, uint64_t(384) << 20);
+    const uint64_t fixed_est = std::max(uint64_t(1) << 30, eff_margin_est + plan_off.scratch_per_rank_bytes);
+    uint64_t total_est = 0;
+    for (uint64_t fr : all_free_bytes) total_est += (fr > fixed_est ? (fr - fixed_est) : 0u);
+    const bool unconstrained_off =
+        total_est >= (plan_off.non_expert_bytes + plan_off.routed_expert_bytes + plan_off.head_bytes);
+    return nemochonk_resolve_dense_quant(mode, mxfp8_native, nvfp4_native, !unconstrained_off);
+}
+
 inline bool nemochonk_role_is_dense_quant_sensitive(NemoChonkRole role) noexcept {
     return role == NemoChonkRole::FfnGateInp || role == NemoChonkRole::SsmAlpha ||
            role == NemoChonkRole::SsmBeta || role == NemoChonkRole::IdxAttnK ||
