@@ -950,6 +950,8 @@ int main(int argc, char ** argv) {
             check(!tqllm::muse_ring_copy_due(5000u, 5016u, model, 16u) && tqllm::muse_ring_copy_due(5000u, 5993u, model, 16u) &&
                   !tqllm::muse_ring_copy_due(5000u, 5993u, model_copy, 16u) && !tqllm::muse_ring_copy_due(0u, 9000u, model, 16u),
                   "muse turn: the copy is made once, before the ring is overwritten");
+            next.assign(kept.begin(), kept.begin() + 5000);
+            next.push_back(1u);
             for (uint32_t pos = 5000u; pos < 7000u; pos += 16u)
                 if (tqllm::muse_ring_copy_due(5000u, pos, model, 16u)) {
                     check(keep(5000u, {3136, 2048, pos}, none).keep == 5000u, "muse turn: the copy made when due serves the prompt's end");
