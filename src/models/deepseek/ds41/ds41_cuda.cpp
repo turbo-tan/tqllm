@@ -1734,7 +1734,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
             }
             if (!tasks.empty()) engram_prefetch->start(std::move(tasks), reference_quant);
         }
-        if (n >= 2 && !disable_decode_graphs && d_pos && pinned_pos) {
+        if (n >= 2 && !decode_graphs_disabled() && d_pos && pinned_pos) {
             if (pos_ev_pending) {
                 ds41_check(cudaEventSynchronize(pos_ev.get()), "waiting for verify position upload");
                 pos_ev_pending = false;

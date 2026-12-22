@@ -1011,7 +1011,7 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
                                         0, nullptr, false);
             eng->set_ignore_eos(true);
             auto &ds = static_cast<Ds41Cuda &>(*eng);
-            if (disable_graphs) ds.disable_decode_graphs = true;
+            if (disable_graphs) ds.set_decode_graphs_disabled(true);
             ds.spec_begin(gp, 1, 0);
             uint32_t cur = ds.spec_tokens(0).at(0);
             std::vector<uint32_t> toks = {cur};
