@@ -1404,6 +1404,7 @@ int main() {
               "24 GB card caps static graph exec cache to 16");
         check(decode_graph_cache_cap(size_t(24) << 30, size_t(1) << 30) == 12,
               "tight free VRAM (< 1.5 GiB) drops static graph exec cache cap to 12 (enough for 2 parities x 6 widths)");
+        check(decode_graph_cache_cap(size_t(32) << 30, 0) == 12, "nothing left under --vram-budget: the cache stays bounded");
         check(decode_graph_cache_cap(size_t(96) << 30, size_t(32) << 30) == 0,
               "high-VRAM card keeps graph cache unbounded");
         check(default_kv_host_keep(false, nullptr, 1088) == 65536 && default_kv_host_keep(false, nullptr, 0) == 32768 &&
@@ -1653,11 +1654,11 @@ int main() {
     }
     {
         // 16 GB V100: a 5-token decode-step tail after 2048-row chunks, banks lent, MTP bank cleared -> restore first
-        check(restore_mtp_before_step_chunk(5, true, true, true), "MTP bank restored before a decode-step tail");
-        check(!restore_mtp_before_step_chunk(2048, true, true, true), "layer-major chunk: no MTP restore");
-        check(!restore_mtp_before_step_chunk(5, false, true, true), "first chunk: no MTP restore");
-        check(!restore_mtp_before_step_chunk(5, true, false, true), "banks not lent: no MTP restore");
-        check(!restore_mtp_before_step_chunk(5, true, true, false), "MTP bank present: no restore");
+        check(restore_mtp_before_step_chunk(5, true, true), "MTP bank restored before a decode-step tail");
+        check(!restore_mtp_before_step_chunk(2048, true, true), "layer-major chunk: no MTP restore");
+        check(restore_mtp_before_step_chunk(8, true, true), "the piece that ends the kept message, first of a resumed prompt: MTP bank restored");
+        check(!restore_mtp_before_step_chunk(5, false, true), "banks not lent: no MTP restore");
+        check(!restore_mtp_before_step_chunk(5, true, false), "MTP bank present: no restore");
     }
     {
         // #203: 4 layer ranks, rank 2 short of memory for the prefill plan. Every rank votes once; the short rank keeps

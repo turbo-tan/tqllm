@@ -888,8 +888,15 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
 
     if (live.empty()) return;
 
-    if (live.size() >= 5u) {
-        const int batch_want_cap = std::max(3, 64 / int(live.size()) - 1);
+    if (live.size() >= 2u) {
+        int drafting_slots = 0;
+        for (const auto & ls : live) {
+            if (ls.want > 0) {
+                ++drafting_slots;
+            }
+        }
+        const int batch_want_cap = muse_batch_want_cap(
+            int(live.size()), drafting_slots, batch_exact_col_cap_, kMaxVerifyN - 1);
         for (auto & ls : live) {
             ls.want = std::min(ls.want, batch_want_cap);
         }

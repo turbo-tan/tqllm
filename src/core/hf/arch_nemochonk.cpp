@@ -292,7 +292,7 @@ GgufTensor map_routed_experts(const HfFolder & h, const std::string & prefix, in
     mods.reserve(size_t(n_expert));
     for (int e = 0; e < n_expert; ++e) mods.push_back(prefix + "experts." + std::to_string(e) + "." + suffix);
     if (!mods.empty() && h.has(mods[0] + ".trellis")) {
-        return h.stack(mods, /*require_uniform=*/true);
+        return h.stack(mods, /*require_uniform=*/false, /*pad_mixed=*/true);
     }
     return h.mxfp4_expert_list(mods);
 }

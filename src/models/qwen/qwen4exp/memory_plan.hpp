@@ -31,18 +31,41 @@ constexpr int kPrefillChunkMax = 32768;
 // (2 x kv_host_keep, what context_keep counts as device state) plus the prefill chunk being written. A buffer is made
 // before the chunk is known, so it takes the largest one; this is its device share (kv_page_on_device).
 inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { return 2 * kv_keep + size_t(chunk); }
-// The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the rows its buffers already hold on the
-// device (`counted`: the decode share kv_device_rows), plus as many more of the request's `want` rows (prompt + reply,
-// within the sequence's capacity) as the leftover room holds (`spare`: what is free once the first chunk has every
-// buffer of the plan at its peak - banks left, arena, chunk buffers, staging - less the kernels' own scratch, the sized
-// plan's workspace).
-// `row_bytes`: one position of every K/V buffer of the sequence; `round_bytes`: what their page rounding can add. The
-// whole request fitting keeps all of it on the device (no K/V read over PCIe during the prefill); otherwise the oldest
-// rows stream to host memory past the share. Each row_bytes of spare is one more row: no cliff.
-inline size_t kv_plan_device_rows(size_t want, size_t counted, size_t spare, size_t row_bytes, size_t round_bytes) {
-    if (want <= counted || !row_bytes) return std::min(want, counted);
+// The host K/V gathers (fn_layers.hpp host_gathers) in a prefill plan: made for K/V buffers with pages on the host, so a
+// request's plan counts them until they are built. The turn grid's plan (`grid`) counts them always: the grid and its
+// selection block are constants of the server and must not follow what an earlier request left on the device. RTX 5080
+// 16 GB, Qwen4-35B-A3B at 128K: grid 24576 / block 2048 became 28672 / 512 once they were built, so a turn resumed at
+// 24576 was off the new grid and read a 4096-token chunk of its own first (#271).
+inline bool plan_counts_gathers(bool kv_host, bool qsa, size_t cap, size_t kv_keep, bool built, bool grid = false) {
+    return kv_host && qsa && cap > 2 * kv_keep && (grid || !built);
+}
+// One K/V buffer: the bytes of a row, and what it holds on the device now.
+struct KvHeld { size_t row_bytes, device_bytes; };
+// The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the planned share, plus as many more of the
+// request's `want` rows (prompt + reply, within the sequence's capacity) as the leftover room holds (`spare`: what is free
+// once the first chunk has every buffer of the plan at its peak - banks left, arena, chunk buffers, staging - less the
+// kernels' own scratch, the sized plan's workspace).
+// Each buffer costs what it still has to grow, the share's own unmapped pages included (set_share maps them at once): a
+// resumed prompt's old rows may have come back past the share in some buffers and not in others, and what one holds more
+// does not make room in the next. `round_bytes`: what page rounding can add. The whole request fitting keeps all of it on the device (no K/V read over PCIe during the prefill); otherwise the oldest rows
+// stream to host memory past the share. No cliff: one row of room less is at most one row less.
+inline size_t kv_plan_device_rows(size_t want, size_t share_rows, size_t spare, const std::vector<KvHeld> & bufs, size_t round_bytes) {
+    if (want <= share_rows || bufs.empty()) return std::min(want, share_rows);
     const size_t room = spare > round_bytes ? spare - round_bytes : 0;
-    return counted + std::min(want - counted, room / row_bytes);
+    const auto fits = [&](size_t rows) {
+        size_t grow = 0;
+        for (const auto & b : bufs) {
+            const size_t need = rows * b.row_bytes;
+            grow += need > b.device_bytes ? need - b.device_bytes : 0;
+        }
+        return grow <= room;
+    };
+    size_t lo = share_rows, hi = want;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo + 1) / 2;
+        if (fits(mid)) lo = mid; else hi = mid - 1;
+    }
+    return lo;
 }
 // Where the next page of an attention K/V buffer goes (#241): on the device while the buffer's device pages stay within
 // the share the memory plan gave it (the decode tail its keep was sized for), else pinned host memory. No free-memory
@@ -146,6 +169,33 @@ inline size_t kv_prefill_host_promote_bytes(const std::vector<uint8_t> & on_host
     if (share_bytes == SIZE_MAX) return host_need;
     const size_t room = share_bytes > device_bytes ? (share_bytes - device_bytes) : 0;
     return std::min(host_need, room);
+}
+// What one buffer adds on the device in a prompt that brings its old rows back: kv_to_device moves the written host pages
+// whatever the share says; the prompt's own rows map only within the share, and past it a new page takes an old one's place.
+struct KvBack {
+    size_t written = 0;  // the written host pages
+    size_t share = 0;    // written and new pages the share still has room for
+    size_t fresh = 0;    // the new pages among them, if none of the written ones came back
+    size_t all() const { return std::max(written, share); }
+};
+inline KvBack kv_back(const std::vector<uint8_t> & on_host, size_t page, size_t bytes, size_t cap_rows, size_t written_rows,
+                      size_t prompt_end, size_t device_bytes, size_t share_bytes) {
+    KvBack b;
+    b.written = kv_written_host_bytes(on_host, page, bytes, cap_rows, written_rows);
+    b.share = kv_prefill_host_promote_bytes(on_host, page, bytes, cap_rows, written_rows, prompt_end, device_bytes, share_bytes, true);
+    const size_t open = kv_prefill_host_promote_bytes(on_host, page, bytes, cap_rows, written_rows, prompt_end, device_bytes, SIZE_MAX, true);
+    b.fresh = std::min(open - std::min(open, b.written), share_bytes > device_bytes ? share_bytes - device_bytes : 0);
+    return b;
+}
+// The written rows kv_to_device may bring back when the plan counted `counted` of `all`: all of them, or what is left beside
+// the new pages of every buffer. The walk goes layer by layer, so without that the last layers' new pages would find no room.
+inline size_t kv_back_written(size_t written, size_t counted, size_t all, size_t fresh) {
+    return counted >= all ? written : std::min(written, counted - std::min(counted, fresh));
+}
+// The host K/V a prefill plan counts as coming back to the device: all of it when the free memory and every bank together
+// hold it beside the rest of the plan's need, else what fits, and never less than `counted` (already in need).
+inline size_t kv_back_counted(size_t counted, size_t all, size_t need, size_t free_with_banks) {
+    return std::max(counted, std::min(all, counted + (free_with_banks > need ? free_with_banks - need : 0)));
 }
 // Free VRAM headroom kept for arena/prefill scratch while kv_to_device() pulls written host pages back: uses the
 // planned trunk need minus those host KV bytes (floored at the plan's workspace reserve) instead of a fixed 3 GiB cutoff (#267).

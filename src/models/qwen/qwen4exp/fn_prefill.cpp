@@ -23,7 +23,7 @@ void DecodeModel::stage_alloc(PrefillStage & st, size_t need, int K) {
         const size_t bytes = need + (size_t(64) << 10);
         if (cudaMalloc(reinterpret_cast<void **>(&hp), bytes) != cudaSuccess) {
             (void) cudaGetLastError();  // blocks freed to the async pool are not visible to cudaMalloc until trimmed
-            cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0));
+            ck(tqllm::trim_device_pool());
             ck(cudaMalloc(reinterpret_cast<void **>(&hp), bytes));
         }
     }
@@ -166,8 +166,7 @@ void DecodeModel::release_prefill() {
     ++cp.rt.prefill_epoch;
     if (res_keep && res_keep->count > size_t(64) * width) { PersistentAlloc keep; res_keep.reset(); res_keep = std::make_unique<Device<float>>(size_t(64) * width); }
     res_keep_b.reset();
-    size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
-    if (fr < cp.rt.trim_below) { cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+    if (tqllm::driver_free_bytes() < cp.rt.trim_below) ck(tqllm::trim_device_pool());
 }
 
 void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * ple_rows, MixedExpertCache & cache, AttentionState * att_override,

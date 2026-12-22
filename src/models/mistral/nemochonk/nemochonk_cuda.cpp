@@ -46,6 +46,8 @@ void NemoChonkCuda::validate(const uint32_t * ids, uint32_t pos, size_t n) const
 void NemoChonkCuda::synchronize() {
     nemochonk_check(cudaGetLastError(), "launching CUDA kernels");
     nemochonk_check(cudaStreamSynchronize(s()), "synchronizing CUDA stream");
+    graph_pos_pending = false;
+    check_expert_slots();
 }
 
 void NemoChonkCuda::set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) {
@@ -226,63 +228,44 @@ int NemoChonkCuda::lend_device_memory(size_t bytes) {
         free_b = device_free_bytes();
     }
     if (free_b >= bytes) return 0;
-    int lent = 0;
-    for (int l : bank->banks_lru()) {
-        if (device_free_bytes() >= bytes) break;
-        if (!bank->bank_ready(l)) continue;
-        vision_lent[l] = merge_lent_experts(bank->hot_resident_experts(l), vision_lent[l]);
-        if (l >= 0 && size_t(l) < moe_full_gen.size()) moe_full_gen[size_t(l)] = 0;
-        bank->queue_refill(l, {});
-        bank->release_bank(l);
-        ++lent;
-    }
-    if (lent > 0) clear_decode_graphs();
+    const int lent = banks().lend(bytes);
+    require_usable();
     return lent;
 }
 
+BankOwner & NemoChonkCuda::banks() {
+    if (!bank_owner) {
+        auto ops = bank_owner_ops(*bank);
+        ops.loan.free_bytes = [] { return device_free_bytes(); };
+        ops.loan.refill = [this](int l, const std::vector<int> & hot) {
+            const int cap = bank->plan_slots(l);
+            const size_t slot_b = (l >= 0 && size_t(l) < moe_slot_bytes.size()) ? moe_slot_bytes[size_t(l)] : 0u;
+            if (!can_refill_lent_bank(device_free_bytes(), slot_b, cap, std::max(bank_keep_free, kNemoChonkMinDecodeReserve))) {
+                bank->unplan_slots(l);
+                return BankReturn::Later;
+            }
+            load_bank(*bank, l, hot, nemochonk_lent_seed_count(hot.size(), cfg.n_expert_used, cap), size_t(cap));
+            return BankReturn::Loaded;
+        };
+        ops.stale = [this] {
+            std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+            clear_decode_graphs();
+        };
+        bank_owner = std::make_unique<BankOwner>(std::move(ops));
+    }
+    return *bank_owner;
+}
+
 void NemoChonkCuda::return_device_memory() noexcept {
-    if (vision_lent.empty() || !bank || unusable) {
-        vision_lent.clear();
+    if (!bank_owner || bank_owner->lent().empty()) return;
+    if (unusable) {
+        (void)bank_owner->take_lent();
         return;
     }
-    clear_decode_graphs();
     const NemoChonkScopedDevice dev_guard(owner_dev);
     (void)cudaDeviceSynchronize();
     trim_cuda_mempool();
-    const size_t spare = std::max(bank_keep_free, kNemoChonkMinDecodeReserve);
-    for (auto it = vision_lent.begin(); it != vision_lent.end();) {
-        const int l = it->first;
-        const auto & hot = it->second;
-        if (bank->bank_ready(l) || hot.empty()) {
-            it = vision_lent.erase(it);
-            continue;
-        }
-        try {
-            const int cap = bank->plan_slots(l);
-            const size_t slot_b = (l >= 0 && size_t(l) < moe_slot_bytes.size()) ? moe_slot_bytes[size_t(l)] : 0u;
-            size_t free_b = device_free_bytes();
-            if (vram_cap_bytes > 0) {
-                const size_t used_b = current_process_vram_bytes();
-                free_b = std::min(free_b, vram_cap_bytes > used_b ? (vram_cap_bytes - used_b) : 0u);
-            }
-            if (!can_refill_lent_bank(free_b, slot_b, cap, spare)) {
-                bank->unplan_slots(l);
-                ++it;
-                continue;
-            }
-            const size_t seed_n = nemochonk_lent_seed_count(hot.size(), cfg.n_expert_used, cap);
-            bank->prepare_for_compute(l, std::vector<int>(hot.begin(), hot.begin() + ptrdiff_t(seed_n)));
-            const size_t fill_n = std::min(hot.size(), size_t(cap));
-            if (seed_n < fill_n) {
-                bank->queue_refill(l, std::vector<int>(hot.begin() + ptrdiff_t(seed_n),
-                                                       hot.begin() + ptrdiff_t(fill_n)));
-            }
-            it = vision_lent.erase(it);
-        } catch (...) {
-            bank->rollback_refill(l);
-            break;
-        }
-    }
+    (void)bank_owner->give_back();
 }
 
 bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
@@ -357,7 +340,7 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
         if (pos == 0) shrink_kv_and_regrow(int(ids.size()));
         ensure_kv_mapped(int(pos + ids.size()));
         const bool allow_super = prompt_wants_super_window(int(ids.size()));
-        for (size_t i = 0; i < ids.size();) {
+        for (PrefillCursor cur(pos, pos + ids.size()); !cur.done();) {
             if (!tp && prefill_cancelled()) {
                 active_images.clear();
                 mm_img_host.clear();
@@ -365,23 +348,19 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
                 valid = false;
                 throw PrefillCancelled();
             }
-            const int rem = int(ids.size() - i);
-            const int super_w = allow_super ? choose_super_window(rem) : 0;
-            int step_n = 0;
+            const uint32_t * slice = ids.data() + (cur.at - pos);
+            const int super_w = allow_super ? choose_super_window(int(cur.left())) : 0;
+            const int n = super_w > 0 ? super_w : cur.next(chunk);
             if (super_w > 0) {
-                (void)prefill_super_window(ids.data() + i, int(pos + i), super_w, /*do_sample=*/false,
+                (void)prefill_super_window(slice, int(cur.at), n, /*do_sample=*/false,
                                            /*need_logits_on_rank0=*/false, /*client=*/false, /*ingest_mtp=*/false,
-                                           uint32_t(pos + ids.size()), pos);
-                step_n = super_w;
+                                           uint32_t(cur.end), pos);
             } else {
-                step_n = std::min(chunk, rem);
-                (void)forward(ids.data() + i, int(pos + i), step_n, /*sample=*/false, nullptr, /*is_prefill=*/true,
+                (void)forward(slice, int(cur.at), n, /*sample=*/false, nullptr, /*is_prefill=*/true,
                               /*need_logits_on_rank0=*/false, /*client=*/false);
             }
-            i += size_t(step_n);
-            if ((!tp || tp->rank() == 0) && prefill_observer) {
-                try { prefill_observer(uint32_t(pos + i), uint32_t(pos + ids.size()), pos); } catch (...) {}
-            }
+            cur.take(n);
+            if (!tp || tp->rank() == 0) report_prefill(prefill_observer, cur);
         }
         active_images.clear();
         if (!mm_img_host.empty()) {
@@ -900,8 +879,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         pf_session.prompt = ids;
         pf_session.img_keys = std::move(cur_imgs);
         pf_session.boundaries = std::move(boundaries);
-        pf_session.offset = size_t(resume);
-        pf_session.cached = size_t(resume);
+        pf_session.cur = PrefillCursor(resume, ids.size());
         pf_session.sys_target = sys_target;
         pf_session.anchor_target = anchor_target;
         pf_session.allow_super = prompt_wants_super_window(int(ids.size() - size_t(resume)));
@@ -920,38 +898,28 @@ bool NemoChonkCuda::spec_prefill_step() {
         throw PrefillCancelled();
     }
     try {
-        const size_t total = pf_session.prompt.size();
-        const int pos = int(pf_session.offset);
-        const int rem_total = int(total - pf_session.offset);
-        const int super_w = pf_session.allow_super ? choose_super_window(rem_total) : 0;
-        int n = 0;
-        if (super_w > 0) {
-            n = super_w;
-        } else {
-            size_t next_stop = total;
-            if (pf_session.sys_target > pf_session.offset && pf_session.sys_target < next_stop) next_stop = pf_session.sys_target;
-            if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < next_stop) next_stop = pf_session.anchor_target;
-            n = std::min(chunk, int(next_stop - pf_session.offset));
-        }
-        const size_t end = pf_session.offset + size_t(n);
-        const bool is_last = (end == total);
+        PrefillCursor & cur = pf_session.cur;
+        const size_t total = cur.end;
+        const int pos = int(cur.at);
+        const int super_w = pf_session.allow_super ? choose_super_window(int(cur.left())) : 0;
+        // a super-window keeps the states at the two targets on its way; the chunks stop there
+        const int n = super_w > 0 ? super_w : cur.next(chunk, {pf_session.sys_target, pf_session.anchor_target});
+        const bool is_last = cur.last(n);
 
         const uint32_t tok = (super_w > 0)
-            ? prefill_super_window(pf_session.prompt.data() + pf_session.offset, pos, n,
+            ? prefill_super_window(pf_session.prompt.data() + cur.at, pos, n,
                                    /*do_sample=*/is_last, /*need_logits_on_rank0=*/is_last, /*client=*/true,
                                    /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0,
-                                   uint32_t(total), uint32_t(pf_session.cached),
+                                   uint32_t(total), uint32_t(cur.begin),
                                    pf_session.sys_target, pf_session.anchor_target)
-            : forward(pf_session.prompt.data() + pf_session.offset, pos, n,
+            : forward(pf_session.prompt.data() + cur.at, pos, n,
                       /*sample=*/is_last, nullptr, /*is_prefill=*/true,
                       /*need_logits_on_rank0=*/is_last, /*client=*/true,
                       /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0);
-        pf_session.offset = end;
-        if (end == pf_session.sys_target) save_prefix_snap(pc_sys, uint32_t(end));
-        if (end == pf_session.anchor_target) save_prefix_snap(pc_anchor, uint32_t(end));
-        if ((!tp || tp->rank() == 0) && prefill_observer) {
-            try { prefill_observer(uint32_t(pf_session.offset), uint32_t(total), uint32_t(pf_session.cached)); } catch (...) {}
-        }
+        cur.take(n);
+        if (cur.at == pf_session.sys_target) save_prefix_snap(pc_sys, uint32_t(cur.at));
+        if (cur.at == pf_session.anchor_target) save_prefix_snap(pc_anchor, uint32_t(cur.at));
+        if (!tp || tp->rank() == 0) report_prefill(prefill_observer, cur);
         if (!is_last) return true;
 
         if (prompt_cache_on) {
@@ -1133,15 +1101,15 @@ bool NemoChonkCuda::spec_advance() {
 
 void NemoChonkCuda::log_host_tier_profile() const {
     if (!debug_on("profile")) return;
-    if (decode_graphs.tracker.captures() > 0 || decode_graphs.tracker.replays() > 0 ||
-        decode_graphs.tracker.invalidations() > 0) {
+    const auto gs = decode_graph_stats();
+    if (gs.captures > 0 || gs.replays > 0 || gs.invalidations > 0) {
         std::fprintf(stderr,
                      "nemochonk[decode_graph]: blocks %d..%d captures=%llu replays=%llu invalidations=%llu live=%zu\n",
                      lo, hi - 1,
-                     static_cast<unsigned long long>(decode_graphs.tracker.captures()),
-                     static_cast<unsigned long long>(decode_graphs.tracker.replays()),
-                     static_cast<unsigned long long>(decode_graphs.tracker.invalidations()),
-                     decode_graphs.tracker.live_count());
+                     static_cast<unsigned long long>(gs.captures),
+                     static_cast<unsigned long long>(gs.replays),
+                     static_cast<unsigned long long>(gs.invalidations),
+                     gs.live_execs);
     }
     if (!host_tier || !host_tier_enabled_in_bank) return;
     const auto ix = host_tier->index_stats();
@@ -1254,12 +1222,7 @@ void NemoChonkCuda::ensure_verify_snapshots() {
     const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
 
     const size_t snap_total_b = gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
-    if (vram_cap_bytes > 0) {
-        const size_t cur = current_process_vram_bytes();
-        if (cur >= vram_cap_bytes || snap_total_b > vram_cap_bytes - cur) {
-            throw std::runtime_error("nemochonk: GDP verify snapshots exceed --vram-budget ceiling");
-        }
-    }
+    require_vram_room(snap_total_b, "NemoChonk's GDP verify snapshots");
     // Transactional allocation: on any OOM, staging frees cleanly and verify_snapshots_ready stays false.
     std::vector<NemoChonkAlloc> staged;
     staged.reserve(gdp_states.size() * 7u);
@@ -1286,7 +1249,6 @@ void NemoChonkCuda::ensure_verify_snapshots() {
         gs.ver_k_raw = ptrs[i].vk; gs.ver_v_raw = ptrs[i].vv; gs.ver_alpha = ptrs[i].va; gs.ver_beta = ptrs[i].vb;
     }
     for (auto & a : staged) memory.push_back(std::move(a));
-    tracked_device_bytes += snap_total_b;
     verify_snapshots_ready = true;
 }
 
@@ -1294,35 +1256,28 @@ void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     const size_t need = size_t(n) * size_t(seq_len);
     if (need <= dsa_idx_scores_cap) return;
     clear_decode_graphs();
+    require_usable();
     const bool lazy_kv = dsa_kv.lazy() || dsa_ik_kv.lazy();
     const size_t alloc_n = nemochonk_indexer_scores_elems(n, seq_len, capacity, chunk, kNemoChonkIdxChunk, lazy_kv);
     if (dsa_idx_scores_mem) {
         synchronize();
-        const size_t old_b = dsa_idx_scores_cap * sizeof(float);
-        tracked_device_bytes = tracked_device_bytes > old_b ? (tracked_device_bytes - old_b) : 0u;
         dsa_idx_scores_mem.reset(); dsa_idx_scores = nullptr; dsa_idx_scores_cap = 0;
     }
     const size_t need_b = alloc_n * sizeof(float);
-    const size_t keep = nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve);
-    if (bank && lazy_kv && device_free_bytes() < need_b + keep) {
-        trim_cuda_mempool();
+    // a K/V mapped in full at load has its reserve already: then only the scores themselves need room
+    const size_t keep = lazy_kv ? nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve) : 0;
+    if (bank && device_free_bytes() < need_b + keep) {
         synchronize();
+        trim_cuda_mempool();
         const size_t fr = device_free_bytes();
-        if (fr < need_b + keep && bank->shrink_to_free((need_b + keep) - fr, std::max(cfg.n_expert_used, kv_bank_floor_slots), true) > 0)
-            std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+        if (fr < need_b + keep) (void)banks().shrink((need_b + keep) - fr, std::max(cfg.n_expert_used, kv_bank_floor_slots), /*keep_full=*/true);
     }
-    if (vram_cap_bytes > 0) {
-        const size_t cur = current_process_vram_bytes();
-        if (cur >= vram_cap_bytes || need_b > vram_cap_bytes - cur) {
-            throw std::runtime_error("nemochonk: DSA indexer scores exceed --vram-budget ceiling");
-        }
-    }
+    require_vram_room(need_b, "NemoChonk's DSA indexer scores");
     void * ptr = nullptr;
     nemochonk_check(cudaMalloc(&ptr, need_b), "allocating DSA indexer scores");
     dsa_idx_scores_mem.reset(ptr);
     dsa_idx_scores = static_cast<float *>(ptr);
     dsa_idx_scores_cap = alloc_n;
-    tracked_device_bytes += need_b;
 }
 
 std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfig cfg, uint32_t context,
@@ -1330,11 +1285,11 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               size_t expert_budget, size_t keep_free,
                                               size_t * planned_experts, size_t host_avail,
                                               bool enable_mtp, bool prompt_cache,
-                                              int prefill_int8, size_t vram_cap_bytes,
+                                              int prefill_int8,
                                               NemoChonkDenseQuant dense_quant) {
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
                                            expert_budget, keep_free, planned_experts, host_avail,
-                                           enable_mtp, prompt_cache, prefill_int8, vram_cap_bytes, dense_quant);
+                                           enable_mtp, prompt_cache, prefill_int8, dense_quant);
 }
 
 void nemochonk_calibrate_cpu_lane(Engine & engine) {
@@ -1344,8 +1299,11 @@ void nemochonk_calibrate_cpu_lane(Engine & engine) {
 void nemochonk_fit_host_tier(Engine & engine) {
     if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) {
         nc->fit_host_tier();
-        nc->preload_full_banks();
     }
+}
+
+void nemochonk_preload_banks(Engine & engine) {
+    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->preload_full_banks();
 }
 
 int nemochonk_bank_capacity(const Engine & engine, int layer) {

@@ -1,4 +1,5 @@
 // In-process multi-GPU layer split planning, KV bit-width parsing, and cross-GPU activation/feature transfers for MuseEngine.
+#include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 
 #include <algorithm>
@@ -6,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -71,8 +73,8 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
     const size_t KD = hp.kv_dim();
     const size_t global_kv_bf16_bytes = size_t(n_global_layers) * size_t(context_) * KD * 4u * size_t(slots_);
     const bool has_vmm = MuseVmmBuffer::vmm_supported(dev0);
-    size_t init_free0 = 0, init_total0 = 0;
-    (void) cudaMemGetInfo(&init_free0, &init_total0);
+    size_t init_total0 = 0;
+    (void) tqllm::driver_free_bytes(&init_total0);
 
     if (kv_format_opt_.empty()) {
         const bool vmm_bf16_fits = has_vmm && init_total0 >= (48ULL << 30);
@@ -183,8 +185,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
             (void) cudaGetLastError();
             visible = 1;
         }
-        size_t free0 = 0, total0 = 0;
-        ck(cudaMemGetInfo(&free0, &total0));
+        const size_t free0 = tqllm::driver_free_bytes();
         uint64_t total_layers_cost = 0;
         for (uint64_t c : layer_cost) total_layers_cost += c;
         const uint64_t single_need = total_layers_cost + embd_bytes + head_bytes + draft_est_bytes + (1280ULL << 20);
@@ -204,11 +205,9 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
                     prop1.major == prop0.major && prop1.minor == prop0.minor &&
                     std::strcmp(prop0.name, prop1.name) == 0) {
                     ck(cudaSetDevice(0));
-                    size_t fr0 = 0, tr0 = 0;
-                    ck(cudaMemGetInfo(&fr0, &tr0));
+                    const size_t fr0 = tqllm::driver_free_bytes();
                     ck(cudaSetDevice(1));
-                    size_t fr1 = 0, tr1 = 0;
-                    ck(cudaMemGetInfo(&fr1, &tr1));
+                    const size_t fr1 = tqllm::driver_free_bytes();
                     ck(cudaSetDevice(dev0));
                     const uint64_t tp_need = (total_layers_cost + head_bytes) / 2ULL +
                                              embd_bytes + draft_est_bytes + (1280ULL << 20);
@@ -229,9 +228,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
                     uint64_t cum_free = 0;
                     for (int r = 0; r < max_w; ++r) {
                         ck(cudaSetDevice(r));
-                        size_t fr = 0, tr = 0;
-                        ck(cudaMemGetInfo(&fr, &tr));
-                        cum_free += uint64_t(fr);
+                        cum_free += uint64_t(tqllm::driver_free_bytes());
                         if (r >= 1 && cum_free >= single_need + uint64_t(r) * (768ULL << 20)) {
                             chosen_w = r + 1;
                             break;
@@ -269,9 +266,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
             throw std::runtime_error("muse: KV format '" + kv_format_opt_ +
                                      "' requires head_dim=128 on sm_80+ (use -ctk bf16 -ctv bf16)");
         }
-        size_t fr = 0, tr = 0;
-        ck(cudaMemGetInfo(&fr, &tr));
-        dev_free[size_t(r)] = fr / size_t(std::max(1, dev_dup_count[d]));
+        dev_free[size_t(r)] = tqllm::driver_free_bytes() / size_t(std::max(1, dev_dup_count[d]));
 
         ck(cudaStreamCreateWithFlags(&devs_[size_t(r)].stream, cudaStreamNonBlocking));
         cb(cublasCreate(&devs_[size_t(r)].blas));
@@ -283,6 +278,19 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         ck(cudaEventCreateWithFlags(&devs_[size_t(r)].step_ev[1], cudaEventDisableTiming));
         ck(cudaEventCreateWithFlags(&devs_[size_t(r)].amax_ev[0], cudaEventDisableTiming));
         ck(cudaEventCreateWithFlags(&devs_[size_t(r)].amax_ev[1], cudaEventDisableTiming));
+    }
+
+    GraphCachePolicy gpol{};
+    gpol.max_slots = 0;
+    gpol.warmup_hits = 1;
+    gpol.min_free_bytes = 256ULL << 20;
+    for (int r = 0; r < W; ++r) {
+        GraphRunnerHooks ghooks{};
+        ghooks.tag = "muse";
+        if (tp_mode_ && r == 0 && W > 1) {
+            ghooks.aux_streams = {{devs_[1].stream, devs_[1].dev}};
+        }
+        devs_[size_t(r)].graph_runner.configure(gpol, std::move(ghooks));
     }
 
     bool all_peers_ok = true;

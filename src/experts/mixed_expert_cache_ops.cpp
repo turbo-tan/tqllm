@@ -316,6 +316,14 @@ void MixedExpertCache::set_tiled_experts(bool enabled) { state_->tiled_experts =
 void MixedExpertCache::set_adaptive_heat(bool enabled) {
     auto & s = *state_; if (enabled && s.policy.layers != s.layers) s.policy.init(s.layers, s.experts); s.adaptive_heat = enabled;
 }
+void MixedExpertCache::set_expert_layouts(int layer, int projection, std::shared_ptr<const std::vector<uint8_t>> layouts) {
+    auto & s = *state_;
+    if (layer < 0 || layer >= s.layers || projection < 0 || projection > 2 || !layouts || int(layouts->size()) != s.experts)
+        throw std::invalid_argument("mixed cache: expert layouts need one entry per expert of a layer's projection");
+    if (s.banks.count(layer)) throw std::logic_error("mixed cache: expert layouts must be set before the layer's first bank");
+    s.expert_layouts.resize(size_t(s.layers));
+    s.expert_layouts[size_t(layer)][size_t(projection)] = std::move(layouts);
+}
 void MixedExpertCache::State::populate_prefill_admit_mask(int layer, const std::vector<int> & tc,
                                                           const std::vector<int> & tot,
                                                           const std::vector<float> & proj,
@@ -530,9 +538,9 @@ void MixedExpertCache::tier_after(cudaEvent_t done) {
     auto & s = *state_; if (!s.tier) return;
     checked(cudaStreamWaitEvent(s.miss_stream ? s.miss_stream : s.stream, done, 0));
 }
-Mat MixedExpertCache::gate() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->banks.at(state_->active)->matrices[0]; }
-Mat MixedExpertCache::up() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->banks.at(state_->active)->matrices[1]; }
-Mat MixedExpertCache::down() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->banks.at(state_->active)->matrices[2]; }
+Mat MixedExpertCache::gate() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->view(*state_->banks.at(state_->active), 0); }
+Mat MixedExpertCache::up() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->view(*state_->banks.at(state_->active), 1); }
+Mat MixedExpertCache::down() const { if (state_->active < 0) throw std::logic_error("mixed cache: no active bank"); return state_->view(*state_->banks.at(state_->active), 2); }
 ExpertCacheStats MixedExpertCache::stats() const {
     const auto & s = *state_; auto c = s.counters;
     const auto & q = s.queue.stats();
@@ -646,7 +654,7 @@ int MixedExpertCache::regrow(size_t keep_free) {
             continue;
         }
         if (it->second->cap >= s.layer_target[size_t(l)]) continue;
-        size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+        const size_t fr = driver_free_bytes();
         const size_t grow = size_t(s.layer_target[size_t(l)] - it->second->cap) * s.slot_bytes(l);
         if (fr < keep_free + grow) continue;
         std::vector<int> held; for (int id : it->second->ids) if (id >= 0) held.push_back(id);
@@ -708,7 +716,7 @@ int MixedExpertCache::grow_into(size_t keep_free, int max_slots) {
     auto & s = *state_; s.drip_quiesce();
     if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);  // uniform slots: the per-layer caps start equal
     size_t per = 0; for (const auto & [l, b] : s.banks) per += s.slot_bytes(l);  // one more slot in every banked layer
-    size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+    const size_t fr = driver_free_bytes();
     if (!per || fr <= keep_free) return 0;
     const int add = int((fr - keep_free) / per);
     int n = 0;
@@ -801,7 +809,8 @@ void MixedExpertCache::bank_import(int layer, const BankState & st) {
 }
 Mat MixedExpertCache::bank_mat(int layer, int projection) const {
     const auto & s = *state_; const auto it = s.banks.find(layer);
-    return it != s.banks.end() ? it->second->matrices.at(projection) : s.saved_mat.at(layer).at(size_t(projection));
+    if (projection < 0 || projection > 2) throw std::out_of_range("mixed cache: invalid projection");
+    return it != s.banks.end() ? s.view(*it->second, projection) : s.saved_mat.at(layer).at(size_t(projection));
 }
 bool MixedExpertCache::has_layout(int layer) const { return state_->saved_mat.count(layer) != 0; }
 void MixedExpertCache::reserve_staging(int min_cap) {
@@ -1567,6 +1576,15 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
             base += expert_bank_piece_span(bank.aux_stride[p] * size_t(s.scratch_slots));
         } else {
             m.aux = nullptr;
+        }
+        if (const auto * of = s.layouts_of(layer, p)) {
+            auto & held = s.scratch_layouts[size_t(p)];
+            held.resize(size_t(s.scratch_slots));
+            for (int i = 0; i < count; ++i) {
+                const int id = expert_ids[size_t(i)];
+                held[size_t(group * half + i)] = id >= 0 ? of->at(size_t(id)) : 0;
+            }
+            m.slot_layouts = held.data();
         }
         mats[size_t(p)] = m;
     }

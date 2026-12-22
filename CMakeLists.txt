@@ -29,9 +29,33 @@ if(WIN32)
 else()
   set(TQLLM_MOE_DEFAULT ON)
 endif()
+include(CTest)  # BUILD_TESTING
 option(TQLLM_MOE_ENGINES "Build the MoE engines (Flash-Next, GLM-5.3-Flash, MiniMax)" ${TQLLM_MOE_DEFAULT})
+# Fewer models = a faster build while working on one engine. Qwen is always built (its kernels are the shared ones). The other
+# models are still recognised and say that this build leaves them out. Tests need every model.
+set(TQLLM_MODEL_NAMES nemochonk ds41 inkling2 nanbeige muse nemotron gemma4 glm flashnext)
+set(TQLLM_MODELS all CACHE STRING "CUDA builds: the models to build next to Qwen: all, qwen (no other), or a list out of ${TQLLM_MODEL_NAMES}")
+foreach(_m IN LISTS TQLLM_MODELS)
+  if(NOT _m STREQUAL "all" AND NOT _m STREQUAL "qwen" AND NOT _m IN_LIST TQLLM_MODEL_NAMES)
+    message(FATAL_ERROR "TQLLM_MODELS: unknown model '${_m}' (all, qwen or: ${TQLLM_MODEL_NAMES})")
+  endif()
+endforeach()
+foreach(_m IN LISTS TQLLM_MODEL_NAMES)
+  string(TOUPPER "TQLLM_MODEL_${_m}" _var)
+  if("all" IN_LIST TQLLM_MODELS OR _m IN_LIST TQLLM_MODELS)
+    set(${_var} 1)
+  else()
+    set(${_var} 0)
+  endif()
+endforeach()
+if(NOT TQLLM_MOE_ENGINES)
+  set(TQLLM_MODEL_FLASHNEXT 0)
+endif()
+if(NOT "all" IN_LIST TQLLM_MODELS AND BUILD_TESTING)
+  message(STATUS "TQLLM_MODELS=${TQLLM_MODELS}: no tests in this build (they need every model)")
+  set(BUILD_TESTING OFF)
+endif()
 include(GNUInstallDirs)
-include(CTest)
 # Source layout (AGENTS.md): one folder per component and per model architecture, host and device code together.
 # Includes name the file only; these folders are the search path.
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf ${CMAKE_CURRENT_SOURCE_DIR}/src/core/platform ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/kv ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/spec ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen35 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen2 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp ${CMAKE_CURRENT_SOURCE_DIR}/src/models/glm/glm5next ${CMAKE_CURRENT_SOURCE_DIR}/src/models/minimax/m3 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nanbeige/nanbeige4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/nemotron/nemotron_h ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer ${CMAKE_CURRENT_SOURCE_DIR}/src/models/gemma/gemma4 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/deepseek/ds41 ${CMAKE_CURRENT_SOURCE_DIR}/src/models/mistral/nemochonk ${CMAKE_CURRENT_SOURCE_DIR}/src/vision ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nlohmann ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb ${CMAKE_CURRENT_SOURCE_DIR}/third_party)
@@ -213,6 +237,10 @@ add_executable(test-host-slab-pool tests/host_slab_pool.cpp)
 target_include_directories(test-host-slab-pool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 add_test(NAME host-slab-pool COMMAND test-host-slab-pool)
 set_tests_properties(host-slab-pool PROPERTIES LABELS cpu)
+add_executable(test-graph-plan tests/graph_runner_plan.cpp)
+target_include_directories(test-graph-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+add_test(NAME graph-plan COMMAND test-graph-plan)
+set_tests_properties(graph-plan PROPERTIES LABELS cpu)
 add_test(NAME engine_headers COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_engine_headers.py)
 add_executable(test-tokenizer-path tests/tokenizer_path.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)
 add_test(NAME tokenizer-path COMMAND test-tokenizer-path)
@@ -292,9 +320,16 @@ target_include_directories(test-prefill-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 add_test(NAME prefill-plan COMMAND test-prefill-plan)
 # the bank arithmetic both expert-bank engines share (src/experts/expert_bank_plan.hpp): a device byte budget and the
 # measured routing spread of each layer -> per-layer expert slots, and the ledger that borrows bank bytes for a prefill
+add_executable(test-staged-waves tests/staged_waves.cpp)
+add_test(NAME staged-waves COMMAND test-staged-waves)
+set_tests_properties(staged-waves PROPERTIES LABELS cpu)
 add_executable(test-expert-bank-plan tests/expert_bank_plan.cpp)
 target_include_directories(test-expert-bank-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME expert_bank_plan COMMAND test-expert-bank-plan)
+# expert banks lent for a vision encode or a kept conversation's K/V (src/experts/bank_loans.hpp), on a mock card
+add_executable(test-bank-loans tests/bank_loans.cpp)
+target_include_directories(test-bank-loans PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts)
+add_test(NAME bank_loans COMMAND test-bank-loans)
 add_executable(test-decode-rules tests/decode_rules.cpp)  # Flash-Next F39 verify path, F38 keep, adaptive drafts (no CUDA)
 target_include_directories(test-decode-rules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME decode-rules COMMAND test-decode-rules)
@@ -426,6 +461,9 @@ if(BUILD_TESTING)
   add_executable(test-ds41-route-trace tests/ds41_route_trace.cpp ${TQLLM_DS41_TRACE})
   add_test(NAME ds41-route-replay COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ds41_route_replay.py
     $<TARGET_FILE:test-ds41-route-trace>)
+  add_executable(test-prefill-windows tests/prefill_windows.cpp)
+  add_test(NAME prefill-windows COMMAND test-prefill-windows)
+  set_tests_properties(prefill-windows PROPERTIES LABELS cpu)
   add_executable(test-ds41-plan tests/ds41_plan.cpp)
   add_test(NAME ds41-plan COMMAND test-ds41-plan)
   set_tests_properties(ds41-plan PROPERTIES LABELS cpu)
@@ -497,47 +535,98 @@ if(TQLLM_CUDA)
   file(GLOB_RECURSE TQLLM_FORMAT_SOURCES CONFIGURE_DEPENDS src/formats/*.cpp src/formats/*.cu)
   target_sources(tqllm PRIVATE ${TQLLM_FORMAT_SOURCES})
   target_include_directories(tqllm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight/x3)
-  target_sources(tqllm PRIVATE src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/builtin_cuda.cpp
-    src/backends/cuda/qwen2_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu src/models/nemotron/nemotron_h/nemotron_h_engine.cpp src/models/nemotron/nemotron_h/mamba2_scan.cu src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_spec.cpp src/models/muse/glimmer/muse_multigpu.cpp src/models/muse/glimmer/muse_tp.cpp src/models/muse/glimmer/muse_kernels.cu src/models/muse/glimmer/muse_tp_kernels.cu src/models/muse/glimmer/muse_kv_quant.cu src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
-    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_x3.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/moe_cpu_pool.cpp
-    src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
-    src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu
-    src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_qsa_gather.cu src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu src/models/qwen/qwen35/readout_lse.cu
-    src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision_ds41.cpp src/vision/vision_nemochonk.cpp src/vision/vision_muse.cpp src/vision/vision.cu
-    src/core/fp8_gemm.cu src/core/int8_gemm.cu src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu src/experts/mmq_experts_iq2xs.cu
-    src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k2.cu src/experts/mmq_experts_k3.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_k6.cu src/experts/mmq_experts_iq1_q8.cu src/experts/mmq_runtime.cpp src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_prompt_attn.cu
-    src/models/inkling2/loop/inkling2_model.cpp src/models/inkling2/loop/inkling2_kernels.cu src/models/inkling2/loop/inkling2_expert_dedup.cu
-    src/models/inkling2/loop/inkling2_expert_rows.cu src/models/inkling2/loop/inkling2_grouped.cu
-    src/models/inkling2/loop/inkling2_mtp.cu src/models/inkling2/loop/inkling2_dflash2.cu src/models/inkling2/loop/inkling2_engine.cpp
-    src/models/inkling2/loop/inkling2_gguf.cpp src/spec/head_sampler.cu src/spec/gumbel_gpu.cu
-    src/models/gemma/gemma4/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_layout.cpp
-    src/models/gemma/gemma4/gemma4_engine.cpp src/models/gemma/gemma4/gemma4_kernels.cu)
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer/muse_input.cpp")
-    target_sources(tqllm PRIVATE src/models/muse/glimmer/muse_input.cpp)
-    set_source_files_properties(src/models/muse/glimmer/muse_engine.cpp PROPERTIES COMPILE_DEFINITIONS TQLLM_MUSE_HAS_INPUT=1)
+  target_sources(tqllm PRIVATE
+    src/kv/kv_store_cuda.cpp src/engine/model.cpp src/engine/registry.cpp src/backends/cuda/split_launch.cpp
+    src/backends/cuda/builtin_cuda.cpp src/backends/cuda/builtin_qwen35.cpp src/backends/cuda/qwen2_engine.cpp
+    src/backends/cuda/load_fitted.cpp src/backends/cuda/model_capture.cpp src/models/qwen/qwen35/qwen35.cpp
+    src/models/qwen/qwen35/qwen35_load.cpp src/models/qwen/qwen35/qwen35_forward.cpp
+    src/models/qwen/qwen35/qwen35_input.cpp src/models/qwen/qwen35/qwen35_fp8.cpp
+    src/models/qwen/qwen35/qwen35_moe_host.cpp src/models/qwen/qwen35/qwen35_spec.cpp
+    src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
+    src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp
+    src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_x3.cpp
+    src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/moe_cpu_pool.cpp
+    src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu
+    src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu
+    src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu
+    src/models/qwen/qwen4exp/qwen4exp_gemv_chunk.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r16a.cu
+    src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu
+    src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu
+    src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu
+    src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_qsa_gather.cu
+    src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu
+    src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu
+    src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu
+    src/models/qwen/qwen35/readout_lse.cu src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu
+    src/spec/suffix_copy.cpp src/vision/vision.cpp src/vision/vision_ds41.cpp src/vision/vision_nemochonk.cpp
+    src/vision/vision_muse.cpp src/vision/vision.cu src/core/fp8_gemm.cu src/core/int8_gemm.cu
+    src/experts/mmq_experts.cu src/experts/mmq_experts_iq3.cu src/experts/mmq_experts_iq2.cu
+    src/experts/mmq_experts_iq2xs.cu src/experts/mmq_experts_iq4.cu src/experts/mmq_experts_k2.cu
+    src/experts/mmq_experts_k3.cu src/experts/mmq_experts_k4.cu src/experts/mmq_experts_k6.cu
+    src/experts/mmq_experts_iq1_q8.cu src/experts/mmq_runtime.cpp src/spec/head_sampler.cu src/spec/gumbel_gpu.cu)
+  if(TQLLM_MODEL_INKLING2)
+    target_sources(tqllm PRIVATE
+      src/models/inkling2/loop/inkling2_attention.cu src/models/inkling2/loop/inkling2_prompt_attn.cu
+      src/models/inkling2/loop/inkling2_model.cpp src/models/inkling2/loop/inkling2_kernels.cu
+      src/models/inkling2/loop/inkling2_expert_dedup.cu src/models/inkling2/loop/inkling2_expert_rows.cu
+      src/models/inkling2/loop/inkling2_grouped.cu src/models/inkling2/loop/inkling2_mtp.cu
+      src/models/inkling2/loop/inkling2_dflash2.cu src/models/inkling2/loop/inkling2_engine.cpp
+      src/models/inkling2/loop/inkling2_gguf.cpp)
   endif()
+  if(TQLLM_MODEL_NANBEIGE)
+    target_sources(tqllm PRIVATE
+      src/models/nanbeige/nanbeige4/nanbeige_engine.cpp src/models/nanbeige/nanbeige4/nanbeige_kernels.cu)
+  endif()
+  if(TQLLM_MODEL_NEMOTRON)
+    target_sources(tqllm PRIVATE
+      src/models/nemotron/nemotron_h/nemotron_h_engine.cpp src/models/nemotron/nemotron_h/mamba2_scan.cu)
+  endif()
+  if(TQLLM_MODEL_GEMMA4)
+    target_sources(tqllm PRIVATE
+      src/models/gemma/gemma4/gemma4_arch.cpp src/models/gemma/gemma4/gemma4_layout.cpp
+      src/models/gemma/gemma4/gemma4_engine.cpp src/models/gemma/gemma4/gemma4_kernels.cu)
+  endif()
+  if(TQLLM_MODEL_MUSE)
+    target_sources(tqllm PRIVATE
+      src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_spec.cpp
+      src/models/muse/glimmer/muse_multigpu.cpp src/models/muse/glimmer/muse_tp.cpp
+      src/models/muse/glimmer/muse_kernels.cu src/models/muse/glimmer/muse_tp_kernels.cu
+      src/models/muse/glimmer/muse_kv_quant.cu)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer/muse_input.cpp")
+      target_sources(tqllm PRIVATE src/models/muse/glimmer/muse_input.cpp)
+      set_source_files_properties(src/models/muse/glimmer/muse_engine.cpp PROPERTIES COMPILE_DEFINITIONS TQLLM_MUSE_HAS_INPUT=1)
+    endif()
+  endif()
+  foreach(_m IN LISTS TQLLM_MODEL_NAMES)
+    string(TOUPPER "TQLLM_MODEL_${_m}" _var)
+    set_property(SOURCE src/backends/cuda/builtin_cuda.cpp APPEND PROPERTY COMPILE_DEFINITIONS ${_var}=${${_var}})
+  endforeach()
   # GLM-5.3-Flash (src/models/glm/glm5next): Model dispatch opens it by its GGUF arch, so the engine is in the library; it reads
   # weights through MappedGguf, which moves here from the per-tool source lists (tqserve, tqfn-stage).
   target_sources(tqllm PRIVATE src/core/common_kernels.cu src/experts/moe_common.cu src/core/gguf_mapped.cpp)
-  target_sources(tqllm PRIVATE ${TQLLM_DS41_TRACE} src/models/deepseek/ds41/ds41_cuda.cpp src/models/deepseek/ds41/ds41_cuda_load.cpp
+  if(TQLLM_MODEL_DS41)
+  target_sources(tqllm PRIVATE src/backends/cuda/builtin_ds41.cpp ${TQLLM_DS41_TRACE} src/models/deepseek/ds41/ds41_cuda.cpp src/models/deepseek/ds41/ds41_cuda_load.cpp
     src/models/deepseek/ds41/ds41_cuda_forward.cpp src/models/deepseek/ds41/ds41_cuda_prefill.cpp
     src/models/deepseek/ds41/ds41_cuda_super_prefill.cpp src/models/deepseek/ds41/ds41_kernels.cu
     src/models/deepseek/ds41/ds41_attn.cu src/models/deepseek/ds41/ds41_attn_mqa.cu
     src/models/deepseek/ds41/ds41_attn_mqa_tc.cu src/models/deepseek/ds41/ds41_idx_tc.cu
     src/models/deepseek/ds41/ds41_dspark.cpp src/models/deepseek/ds41/ds41_dspark_attn.cu
     src/models/deepseek/ds41/ds41_dspark_kernels.cu)
-  target_sources(tqllm PRIVATE src/models/mistral/nemochonk/nemochonk_cuda.cpp src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
+  endif()
+  if(TQLLM_MODEL_NEMOCHONK)
+  target_sources(tqllm PRIVATE src/backends/cuda/builtin_nemochonk.cpp src/models/mistral/nemochonk/nemochonk_cuda.cpp src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
     src/models/mistral/nemochonk/nemochonk_kv.cpp src/models/mistral/nemochonk/nemochonk_host_tier.cpp src/models/mistral/nemochonk/nemochonk_cuda_mtp.cpp
     src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp src/models/mistral/nemochonk/nemochonk_cuda_graph.cpp src/models/mistral/nemochonk/nemochonk_cuda_moe.cpp
     src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
     src/models/mistral/nemochonk/nemochonk_kernels.cu
     src/models/mistral/nemochonk/nemochonk_gdp.cu src/models/mistral/nemochonk/nemochonk_attn.cu)
+  endif()
   if(BUILD_TESTING)
     add_executable(test-nemochonk-cuda tests/nemochonk_cuda.cpp tests/nemochonk_cuda_dsa.cpp)
     target_link_libraries(test-nemochonk-cuda PRIVATE tqllm CUDA::cudart)
     add_test(NAME nemochonk-cuda COMMAND test-nemochonk-cuda)
     set_tests_properties(nemochonk-cuda PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)
-    add_executable(test-nemochonk-cuda-parity tests/nemochonk_ref.cpp tests/nemochonk_ref_flash.cpp tests/device_cap.cpp)
+    add_executable(test-nemochonk-cuda-parity tests/nemochonk_ref.cpp tests/nemochonk_ref_flash.cpp tests/nemochonk_vram_budget.cpp tests/device_cap.cpp)
     target_compile_definitions(test-nemochonk-cuda-parity PRIVATE NEMOCHONK_TEST_CUDA)
     target_link_libraries(test-nemochonk-cuda-parity PRIVATE tqllm-nemochonk-host tqllm CUDA::cudart Threads::Threads)
     add_test(NAME nemochonk-cuda-parity COMMAND test-nemochonk-cuda-parity)
@@ -552,7 +641,9 @@ if(TQLLM_CUDA)
     add_test(NAME ds41-cuda-parity COMMAND test-ds41-cuda-parity)
     set_tests_properties(ds41-cuda-parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 180 RUN_SERIAL TRUE)
   endif()
-  if(TQLLM_MOE_ENGINES)
+  if(TQLLM_MOE_ENGINES AND NOT TQLLM_MODEL_GLM)
+    # left out by TQLLM_MODELS: builtin_cuda.cpp says so
+  elseif(TQLLM_MOE_ENGINES)
     target_sources(tqllm PRIVATE src/models/glm/glm5next/glm5next.cpp src/models/glm/glm5next/glm5next.cu src/models/glm/glm5next/glm5next_dsa.cu)
     # MiniMax-M3.1-Flash (src/models/minimax/m3, GGUF arch minimax-m3 from tools/minimax_convert.cpp); reuses the GLM kernels
     target_sources(tqllm PRIVATE src/models/minimax/m3/minimax.cpp src/models/minimax/m3/minimax.cu)
@@ -653,6 +744,7 @@ if(TQLLM_CUDA)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
     target_compile_definitions(test-vision-workspace PRIVATE TQLLM_WRAP_VISION_ALLOCATIONS)
     target_link_options(test-vision-workspace PRIVATE "LINKER:--wrap=cudaMalloc" "LINKER:--wrap=cudaFree")
+    set_target_properties(test-vision-workspace PROPERTIES TQLLM_STATIC ON)  # --wrap reaches the library's calls in an archive only
     add_test(NAME vision-workspace-retry COMMAND test-vision-workspace retry)
   endif()
   add_executable(test-scheduler-vision tests/scheduler_vision.cpp)
@@ -687,7 +779,7 @@ if(TQLLM_CUDA)
   endif()
   set_source_files_properties(src/core/tp_comm.cpp src/core/tp_comm_host.cpp PROPERTIES COMPILE_DEFINITIONS TQLLM_COMMIT="${TQLLM_COMMIT}")  # ranks check one build
   # the Flash-Next engine (src/models/qwen/qwen4exp/fn_*): served by tqserve; tqfn-pack writes its packed experts file
-  if(TQLLM_MOE_ENGINES)
+  if(TQLLM_MODEL_FLASHNEXT)
   add_library(tqllm-flashnext OBJECT src/models/qwen/qwen4exp/fn_layer_forward.cpp src/models/qwen/qwen4exp/fn_prefill.cpp
               src/models/qwen/qwen4exp/fn_step.cpp src/models/qwen/qwen4exp/fn_mtp.cpp
               src/models/qwen/qwen4exp/fn_loop.cpp src/models/qwen/qwen4exp/fn_loop_cuda.cu)
@@ -783,7 +875,7 @@ if(TQLLM_CUDA)
   add_test(NAME nemotron-h-kernels COMMAND test-nemotron-h-kernels)
   set_tests_properties(nemotron-h-kernels PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   set_tests_properties(nanbeige-gpu PROPERTIES SKIP_RETURN_CODE 77)
-  add_executable(test-muse-gpu tests/muse_gpu.cu tests/muse_tree_gpu.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
+  add_executable(test-muse-gpu tests/muse_gpu.cu tests/muse_tree_gpu.cu tests/muse_sampled_spec.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
   target_include_directories(test-muse-gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
   target_link_libraries(test-muse-gpu PRIVATE tqllm CUDA::cudart CUDA::cuda_driver)
   add_test(NAME muse-gpu COMMAND test-muse-gpu)
@@ -1187,6 +1279,11 @@ if(TQLLM_CUDA)
   target_link_libraries(test-i8h-q8-expert-gemm PRIVATE tqllm CUDA::cudart)
   add_test(NAME i8h_q8_expert_gemm COMMAND test-i8h-q8-expert-gemm)
   set_tests_properties(i8h_q8_expert_gemm PROPERTIES SKIP_RETURN_CODE 77)  # sm_80+ only (tqllm::skip_test_without_mma)
+  add_executable(test-vram-start tests/vram_start.cpp)
+  target_include_directories(test-vram-start PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-vram-start PRIVATE tqllm CUDA::cudart)
+  add_test(NAME vram_start COMMAND test-vram-start)
+  set_tests_properties(vram_start PROPERTIES LABELS gpu RUN_SERIAL TRUE SKIP_RETURN_CODE 77)
   add_executable(test-tune-oom tests/tune_oom.cu tests/device_cap.cpp)
   target_include_directories(test-tune-oom PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-tune-oom PRIVATE tqllm CUDA::cudart)
@@ -1277,7 +1374,7 @@ if(TQLLM_CUDA)
   target_link_libraries(test-zero-copy-guard PRIVATE tqllm CUDA::cudart)
   add_test(NAME zero_copy_guard COMMAND test-zero-copy-guard)
   endif()
-  if(UNIX AND TQLLM_MOE_ENGINES)
+  if(UNIX AND TQLLM_MODEL_FLASHNEXT)
     add_executable(tqfn-pack tools/tqfn_pack.cpp $<TARGET_OBJECTS:tqllm-qwen4exp-host> $<TARGET_OBJECTS:tqllm-flashnext>)
     target_include_directories(tqfn-pack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(tqfn-pack PRIVATE tqllm CUDA::cudart CUDA::cublas)
@@ -1333,6 +1430,10 @@ if(TQLLM_CUDA)
   target_link_libraries(test-x3-moe PRIVATE tqllm CUDA::cudart)
   add_test(NAME x3_moe COMMAND test-x3-moe)
   set_tests_properties(x3_moe PROPERTIES SKIP_RETURN_CODE 77)  # sm_80+ only (tqllm::skip_test_without_mma)
+  add_executable(test-x3-padded-bank tests/x3_padded_bank.cu)  # experts of mixed trellis width in one bank
+  target_link_libraries(test-x3-padded-bank PRIVATE tqllm CUDA::cudart)
+  add_test(NAME x3_padded_bank COMMAND test-x3-padded-bank)
+  set_tests_properties(x3_padded_bank PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   add_executable(x3-moe-bench tests/x3_moe_bench.cu)
   target_link_libraries(x3-moe-bench PRIVATE tqllm CUDA::cudart)
@@ -1490,6 +1591,10 @@ if(TQLLM_CUDA)
   target_include_directories(test-graph-capture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-graph-capture PRIVATE CUDA::cudart)
   add_test(NAME graph_capture COMMAND test-graph-capture)
+  add_executable(test-graph-runner tests/graph_runner.cu ${TQLLM_OS_SOURCE})
+  target_include_directories(test-graph-runner PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+  target_link_libraries(test-graph-runner PRIVATE CUDA::cudart)
+  add_test(NAME graph_runner COMMAND test-graph-runner)
   add_executable(test-tq3-rows tests/tq3_rows.cu)
   target_link_libraries(test-tq3-rows PRIVATE tqllm CUDA::cudart)
   add_test(NAME tq3_rows COMMAND test-tq3-rows)
@@ -1730,6 +1835,7 @@ if(BUILD_TESTING)
   add_test(NAME dockerfile_licenses COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_dockerfile_licenses.py)
   add_test(NAME no_private_breadcrumbs COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_no_private_paths.py)
   add_test(NAME layering COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_layering.py)
+  add_test(NAME model_builds COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_model_builds.py)
   add_test(NAME public_tree COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_public_tree.py)
   add_test(NAME ds41-prefill-regressions COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ds41_prefill_regressions.py)
   add_test(NAME dockerfile_paths COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_dockerfile_paths.py)
@@ -1837,6 +1943,39 @@ foreach(t IN LISTS tqllm_all_tests)
     set_tests_properties(${t} PROPERTIES LABELS cpu)
   endif()
 endforeach()
+
+# Tests share one copy of the engine library (Linux CUDA builds): libtqllm-tests.so is made of the objects of libtqllm.a, and
+# every test-* target that names tqllm links it instead. Linked statically, each of ~300 test programs carried the whole
+# library and its GPU code (23 GB for a full build). tqserve and the tools stay static, so they can be copied on their own.
+# A test that needs the archive (e.g. to wrap a symbol at link time) sets the target property TQLLM_STATIC.
+if(BUILD_TESTING AND TQLLM_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+  set_target_properties(tqllm PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  # position-independent code as fast as before: calls inside the library are not left open for replacement
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    target_compile_options(tqllm PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-fno-semantic-interposition>
+                                         $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-semantic-interposition>)
+  endif()
+  add_library(tqllm-tests SHARED $<TARGET_OBJECTS:tqllm>)
+  set_target_properties(tqllm-tests PROPERTIES LINKER_LANGUAGE CXX CUDA_RUNTIME_LIBRARY Shared)
+  get_target_property(_libs tqllm LINK_LIBRARIES)
+  target_link_libraries(tqllm-tests PUBLIC ${_libs})
+  foreach(_p INTERFACE_INCLUDE_DIRECTORIES INTERFACE_COMPILE_DEFINITIONS INTERFACE_COMPILE_OPTIONS INTERFACE_LINK_OPTIONS)
+    get_target_property(_v tqllm ${_p})
+    if(_v)
+      set_property(TARGET tqllm-tests PROPERTY ${_p} "${_v}")
+    endif()
+  endforeach()
+  get_property(_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+  foreach(_t IN LISTS _targets)
+    get_target_property(_libs ${_t} LINK_LIBRARIES)
+    get_target_property(_static ${_t} TQLLM_STATIC)
+    if(_t MATCHES "^test-" AND NOT _static AND "tqllm" IN_LIST _libs)
+      list(TRANSFORM _libs REPLACE "^tqllm$" "tqllm-tests")
+      # a changed library needs no new link of the tests: they load it when they start
+      set_target_properties(${_t} PROPERTIES LINK_LIBRARIES "${_libs}" CUDA_RUNTIME_LIBRARY Shared LINK_DEPENDS_NO_SHARED ON)
+    endif()
+  endforeach()
+endif()
 
 add_executable(tq-cold-q2 tools/convert/qwen4exp/cold_q2.cpp $<TARGET_OBJECTS:tqllm-gguf-host> src/core/gguf_mapped.cpp $<TARGET_OBJECTS:tqllm-dequant-host>)
 target_link_libraries(tq-cold-q2 PRIVATE Threads::Threads)

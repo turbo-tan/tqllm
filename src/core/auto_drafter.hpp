@@ -52,10 +52,12 @@ inline bool auto_drafter_arch_known(const std::string & arch) {
     return false;
 }
 
-// whether tqserve attaches the default drafter (pure: tests/auto_drafter.cpp)
+// whether tqserve attaches the default drafter (pure: tests/auto_drafter.cpp). Not with a vision encoder: image prompts do
+// not run with a DFlash2 drafter, so every image request of a server started with --mmproj failed; the model's own MTP
+// head drafts there. `forced` (--drafter dflash2) is the user's own choice of faster text over images, and wins.
 inline bool auto_drafter_wanted(const std::string & arch, uint32_t hidden, bool draft_given, bool native_mtp, bool disabled,
-                                uint32_t np, bool fitq) {
-    return auto_drafter_for(arch, hidden) && !draft_given && !native_mtp && !disabled && np <= 1 && !fitq;
+                                uint32_t np, bool fitq, bool images = false, bool forced = false) {
+    return auto_drafter_for(arch, hidden) && !draft_given && !native_mtp && !disabled && np <= 1 && !fitq && (!images || forced);
 }
 
 // candidate local paths, in order: <model dir>/<path>, <model dir>/<file name>, <cache>/<path>

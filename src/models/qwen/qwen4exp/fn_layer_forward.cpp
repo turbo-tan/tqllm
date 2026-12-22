@@ -71,13 +71,14 @@ void DecodeModel::layer_forward(int layer, std::unique_ptr<Device<float>> & resi
     catch (const std::exception & e) {
         const bool is_fallback = dynamic_cast<const GraphCaptureFallback *>(&e) != nullptr;
         cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        const bool is_capturing = cudaStreamIsCapturing(cudaStreamPerThread, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone;
+        const cudaError_t cq = cudaStreamIsCapturing(cudaStreamPerThread, &cs);
+        const bool is_capturing = (cq == cudaSuccess && cs != cudaStreamCaptureStatusNone) ||
+                                  cq == cudaErrorStreamCaptureInvalidated;
         if (!is_fallback && !is_capturing) throw;
-        if (is_capturing) {
-            cudaGraph_t cg = nullptr; (void) cudaStreamEndCapture(cudaStreamPerThread, &cg);
-            if (cg) (void) cudaGraphDestroy(cg);
-        }
+        SideBranch::abort_capture();
+        if (is_capturing) tqllm::abort_stream_capture(cudaStreamPerThread);
         (void) cudaGetLastError();
+        SideBranch::release_aborted_frees();
         if (g_arena) g_arena->used = arena_used;
         if (is_fallback || std::strstr(e.what(), "out of memory")) g_decode_graphs.disable(graph_owner);
         static int logged = 0;
@@ -218,7 +219,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         auto & batch = cp.rt.qsa_batch;
         const int rows = std::max(n, 16);
         if (!batch || batch->max_queries < rows) {
-            batch.reset(); cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0));
+            batch.reset(); ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
             batch = std::make_unique<tqllm_cuda::QsaBatchScratch>(rows, cp.rt.kv_capacity, 4, 2048);  // ratio / top_k as in attention_core
         }
     }

@@ -241,21 +241,38 @@ static void test_heartbeat_events() {
 // call streams nothing; the old keep-alive stopped at the first token) and stays quiet while output flows
 static void test_stream_heartbeat() {
     using namespace std::chrono;
-    std::atomic<int> beats{0};
-    tqserve::StreamHeartbeat hb(milliseconds(60), [&] { ++beats; return true; });
-    for (int i = 0; i < 10; ++i) {  // tokens every 15 ms: no beat
-        { std::lock_guard<std::mutex> lk(hb.lock()); hb.wrote(); }
+    using Clock = steady_clock;
+    // Sleeps may take far longer than asked (macOS stretches 15 ms to 75 ms for background jobs), so the checks measure
+    // the silence before each beat instead of counting beats per time.
+    const auto wait_for = [](const std::atomic<int> & n, int want) {
+        for (const auto end = Clock::now() + seconds(10); n.load() < want && Clock::now() < end;)
+            std::this_thread::sleep_for(milliseconds(10));
+        return n.load() >= want;
+    };
+    constexpr milliseconds every(60);
+    std::atomic<int> beats{0}, early{0};
+    Clock::time_point last = Clock::now();  // last output or beat; guarded by hb.lock(), which a beat holds as well
+    tqserve::StreamHeartbeat hb(every, [&] {
+        const auto now = Clock::now();
+        if (now - last < every) ++early;
+        last = now;
+        ++beats;
+        return true;
+    });
+    for (int i = 0; i < 20; ++i) {  // tokens every 15 ms
+        { std::lock_guard<std::mutex> lk(hb.lock()); last = Clock::now(); hb.wrote(); }
         std::this_thread::sleep_for(milliseconds(15));
     }
-    CHECK(beats.load() == 0);
-    std::this_thread::sleep_for(milliseconds(400));  // quiet after output started: beats
-    const int quiet = beats.load();
-    CHECK(quiet >= 3 && quiet <= 8);
+    CHECK(early.load() == 0);  // no beat while output flows
+    CHECK(wait_for(beats, beats.load() + 3));  // quiet after output started: beats
     hb.stop();
+    CHECK(early.load() == 0);
+    const int at_stop = beats.load();
     std::this_thread::sleep_for(milliseconds(150));
-    CHECK(beats.load() == quiet);  // none after stop
+    CHECK(beats.load() == at_stop);  // none after stop
     std::atomic<int> tries{0};
     tqserve::StreamHeartbeat gone(milliseconds(20), [&] { ++tries; return false; });  // client went away: stop beating
+    CHECK(wait_for(tries, 1));
     std::this_thread::sleep_for(milliseconds(150));
     CHECK(tries.load() == 1);
 }

@@ -30,8 +30,7 @@ struct KvBuf {
     // the pages are mapped outside the async pool: blocks the pool keeps after their free (a prefill's temporaries) go
     // back first (3090, 1.8K prompt with every expert resident: "out of memory: attention KV page" at 1.65 GB free)
     static bool trim_pool() {
-        cudaMemPool_t pool; if (cudaDeviceSynchronize() != cudaSuccess || cudaDeviceGetDefaultMemPool(&pool, 0) != cudaSuccess) return false;
-        return cudaMemPoolTrimTo(pool, 0) == cudaSuccess;
+        return cudaDeviceSynchronize() == cudaSuccess && tqllm::trim_device_pool() == cudaSuccess;
     }
     // most: the bytes a kept sequence may grow to (the slot context's rows; grow): VMM buffers reserve that address range
     // and map only n bytes of it
@@ -139,7 +138,10 @@ struct KvBuf {
     // the reserved range (same address, the host pages stay where they are), in host memory until written (a write
     // promotes them first: ensure_range_on_device); a plain buffer is copied into a new
     // allocation. false (the buffer unchanged) when the memory or the reserved range does not hold it.
-    bool grow(size_t n, size_t keep) {
+    // share: the device share of a buffer of n bytes (kv_init_device_rows), 0 keeps the present one. The share a buffer
+    // was made with is capped at its size then, so a grown buffer left with it sent one old row to the host for every new
+    // one, and the resumed prompt read those over PCIe (#267). No page moves here: writes map them within the share.
+    bool grow(size_t n, size_t keep, size_t share = 0) {
         if (n <= bytes) return true;
         if (vmm) {
             const size_t want = (n + page - 1) / page * page;
@@ -153,6 +155,7 @@ struct KvBuf {
                     return false;
                 }
             span = want; bytes = n;
+            if (share && device_share != SIZE_MAX) device_share = (share + page - 1) / page * page;
             return true;
         }
         void * q = nullptr;

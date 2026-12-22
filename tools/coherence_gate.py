@@ -47,6 +47,11 @@ def ask(url, q, max_tokens=200):
     return (json.load(r)["choices"][0]["message"].get("content") or "").strip()
 
 
+def expand_args(args):
+    """tqserve args from a matrix row: ~ and $VARS expanded in every token (a path after --model starts mid-string)."""
+    return [os.path.expandvars(os.path.expanduser(t)) for t in shlex.split(args)]
+
+
 def exit_reason(p, log_path):
     """Exit code or signal name plus the last log line, so a load failure is diagnosable from results.json."""
     rc = p.returncode
@@ -65,7 +70,7 @@ def run_row(tq, name, env, args, port, log_dir):
         k, v = kv.split("=", 1); e[k] = v
     log_path = os.path.join(log_dir, f"{name}.log")
     log = open(log_path, "w")
-    cmd = [tq] + shlex.split(os.path.expandvars(os.path.expanduser(args))) + ["--host", "127.0.0.1", "--port", str(port)]
+    cmd = [tq] + expand_args(args) + ["--host", "127.0.0.1", "--port", str(port)]
     p = subprocess.Popen(cmd, env=e, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     url, res = f"http://127.0.0.1:{port}", {"name": name, "checks": {}}
     try:
@@ -92,6 +97,13 @@ def run_row(tq, name, env, args, port, log_dir):
                         a = fut.result(); res["checks"][qn] = {"ok": bool(ok(a)), "answer": a[:80]}
                     except Exception as er:
                         res["checks"][qn] = {"ok": False, "answer": f"ERROR {er}"[:120]}
+            if any(not c["ok"] for c in res["checks"].values()):  # dropped connections: give a dying server time to be reaped
+                try:
+                    p.wait(5)
+                except subprocess.TimeoutExpired:
+                    pass
+            if p.poll() is not None:
+                log.flush(); res["error"] = f"server died during the concurrent requests ({exit_reason(p, log_path)})"
     finally:  # the server may already be gone (a crash is a result, not an error of the gate)
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:

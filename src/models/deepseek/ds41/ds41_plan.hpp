@@ -22,6 +22,7 @@
 #include "expert_bank_plan.hpp"
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
+#include "prefill_windows.hpp"
 
 namespace tqllm {
 
@@ -362,16 +363,8 @@ inline uint64_t ds41_pct_of(uint64_t x, uint64_t pct) {
 // Distribute `total` tokens evenly across windows while absorbing a small overflow tail (up to max(2*chunk, pf_window/8),
 // capped by `max_win_cap`) into the existing floor(total / pf_window) windows when >= 2 windows already run.
 inline int ds41_balanced_prefill_window(int total, int pf_window, int chunk, int max_win_cap = kDs41PlanPrefillMax) {
-    if (total <= 0 || pf_window <= 0) return std::max(0, total);
-    if (pf_window < kDs41PlanPrefillBaseMax || total <= pf_window) return std::min(total, pf_window);
-    const int n_floor = std::max(1, total / pf_window);
-    const int absorb_lim = std::min(max_win_cap, pf_window + std::max(chunk * 2, pf_window / 8));
-    if (n_floor >= 2) {
-        const int w_absorb = (total + n_floor - 1) / n_floor;
-        if (w_absorb <= absorb_lim) return w_absorb;
-    }
-    const int n_ceil = (total + pf_window - 1) / pf_window;
-    return (total + n_ceil - 1) / n_ceil;
+    if (total > 0 && pf_window > 0 && pf_window < kDs41PlanPrefillBaseMax) return std::min(total, pf_window);
+    return balanced_prefill_window(total, pf_window, std::min(max_win_cap, pf_window + std::max(chunk * 2, pf_window / 8)));
 }
 
 inline bool ds41_host_tier_partial_ram(size_t tier_bytes, size_t rank_experts_bytes,
@@ -1239,46 +1232,6 @@ inline std::vector<int> ds41_update_tail_hot(const std::vector<int> &prev, const
     return merge_lent_experts(window_hot, prev, size_t(std::max(0, cap)));
 }
 
-// Hot experts one prefill borrow remembers per layer. Owned jointly by the borrow and the ledger callbacks, so moving
-// the borrow (into the prefill session) never leaves the callbacks pointing at a dead object.
-struct Ds41BorrowHot {
-    std::map<int, std::vector<int>> saved;  // decode-warmed residents of a bank the ledger released
-    std::map<int, std::vector<int>> tail;   // prompt-tail hot experts of a borrowed layer
-};
-
-// Engine side of the ledger callbacks; keeps CUDA out of this header.
-struct Ds41BankHooks {
-    std::function<std::vector<int>()> lru_layers;
-    std::function<size_t(int)> bank_bytes;
-    std::function<size_t()> free_bytes;
-    std::function<std::vector<int>(int)> hot_residents;
-    std::function<void(int)> release_bank;
-    std::function<int(int)> refill_cap;
-    std::function<bool(int, const std::vector<int> &)> reload;  // rebuild the layer with these experts, hottest first
-};
-
-// Ledger callbacks: a release remembers the bank's hot residents; a refill reloads prompt-tail experts first, then them.
-inline BankLedger::Ops ds41_ledger_ops(std::shared_ptr<Ds41BorrowHot> hot, Ds41BankHooks h) {
-    BankLedger::Ops ops;
-    ops.lru_layers = h.lru_layers;
-    ops.bank_bytes = h.bank_bytes;
-    ops.free_bytes = h.free_bytes;
-    ops.release = [hot, h](int l) {
-        hot->saved[l] = h.hot_residents(l);
-        h.release_bank(l);
-    };
-    ops.refill = [hot, h](int l) {
-        const std::vector<int> none;
-        const auto t = hot->tail.find(l);
-        const auto s = hot->saved.find(l);
-        const auto merged = merge_lent_experts(t != hot->tail.end() ? t->second : none,
-                                               s != hot->saved.end() ? s->second : none,
-                                               size_t(std::max(0, h.refill_cap(l))));
-        return !merged.empty() && h.reload(l, merged);
-    };
-    return ops;
-}
-
 using Ds41MissPartition = HostTierMissPartition;
 
 inline Ds41MissPartition ds41_partition_cpu_gpu_misses(const std::vector<int> &tok_counts, size_t slot_bytes,
@@ -1452,16 +1405,12 @@ inline Ds41SuperPrefillPlan ds41_plan_super_prefill_for_cap(const Ds41SuperPrefi
 inline Ds41SuperPrefillPlan ds41_plan_super_prefill(const Ds41SuperPrefillShape &s, int total, int win_cap,
                                                     size_t avail_extra_vram, size_t avail_h_vram,
                                                     size_t avail_extra_host, bool exact, bool h_bf16 = false) {
-    if (win_cap <= 0 || total <= win_cap) return {std::max(0, win_cap), false, 0, 0, false, false};
-    const int max_mult = 1 + (total - 1) / win_cap;
-    for (int mult = max_mult; mult >= 2; --mult) {
-        const int s_try = int(std::min<int64_t>(total, int64_t(mult) * int64_t(win_cap)));
-        if (s_try <= win_cap) break;
-        const auto p = ds41_plan_super_prefill_for_cap(s, s_try, win_cap, avail_extra_vram, avail_h_vram,
-                                                       avail_extra_host, exact, h_bf16);
-        if (p.super_cap > win_cap) return p;
-    }
-    return {win_cap, false, 0, 0, false, false};
+    const auto plan = largest_prefill_window(total, win_cap, [&](int cap) -> std::optional<Ds41SuperPrefillPlan> {
+        const auto p = ds41_plan_super_prefill_for_cap(s, cap, win_cap, avail_extra_vram, avail_h_vram, avail_extra_host,
+                                                       exact, h_bf16);
+        return p.super_cap > win_cap ? std::optional(p) : std::nullopt;
+    });
+    return plan ? *plan : Ds41SuperPrefillPlan{std::max(0, win_cap), false, 0, 0, false, false};
 }
 
 // Compute DSpark context ring capacity from sliding_window (single source of truth across split ranks).

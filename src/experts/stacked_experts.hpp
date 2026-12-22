@@ -83,8 +83,8 @@ inline bool expert_proj_layout(const GgufTensor & t, const WeightFormat *& wf, s
         t.ne[0] > uint64_t(std::numeric_limits<int>::max()) ||
         t.ne[1] > uint64_t(std::numeric_limits<int>::max())) return false;
     const int cols = int(t.ne[0]), rows = int(t.ne[1]);
-    if ((t.bytes % n_exp) == 0 &&
-        wf->expert_slot_layout(t.type, rows, cols, size_t(t.bytes / n_exp), stride))
+    const uint64_t slice_b = t.slot_bytes ? t.slot_bytes : (t.bytes % n_exp) == 0 ? t.bytes / n_exp : 0;
+    if (slice_b && wf->expert_slot_layout(t.type, rows, cols, size_t(slice_b), stride))
         return stride != 0;
     if (!wf->has_load_into()) return false;
     const int kid = rf->expert_kernel_id();

@@ -221,6 +221,20 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
         make_event(mhc_ready, "creating mHC ready event");
         make_event(mhc_done, "creating mHC done event");
     }
+    {
+        GraphCachePolicy gpol{};
+        gpol.disable_on_failure = true;
+        GraphRunnerHooks ghooks{};
+        if (mhc_stream) ghooks.aux_streams = {{mhc_stream.get(), -1}};
+        ghooks.drain_streams = [this]() noexcept { return drain_streams(); };
+        ghooks.on_fatal_drain = [this]() {
+            unusable = true;
+            if (tp) tp->shutdown();
+        };
+        ghooks.on_disable = [this]() { clear_decode_graphs(); };
+        ghooks.tag = "deepseek41";
+        layer_graph_runner.configure(gpol, std::move(ghooks));
+    }
     allocate_state();
     decode_keep_free = std::max(keep_free, kDs41MinDecodeReserve);
     if (dspark_file) {
@@ -671,7 +685,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             const int cols = int(t.ne[0]), rows = int(t.ne[1]);
             const auto wkey = std::make_tuple(wf, rows, cols);
             if (std::find(warmed.begin(), warmed.end(), wkey) == warmed.end()) {
-                wf->warm_expert_bank(rows, cols);
+                wf->warm_expert_bank(rows, cols, st);
                 warmed.push_back(wkey);
             }
             const int mmq_id = wf->gemm_f32_id() >= 0 ? wf->gemm_f32_id() : wf->expert_kernel_id();

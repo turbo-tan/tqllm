@@ -4,7 +4,7 @@
 #include <vector>
 #include "debug.hpp"
 #include "core/device_caps.hpp"
-#include "device_free.hpp"
+#include "device_free_cuda.hpp"
 #include "qsa_host_pool.hpp"
 #include "qwen4exp_kernels.cuh"
 #include "moe_kernels.cuh"
@@ -1116,8 +1116,11 @@ QsaBatchScratch::QsaBatchScratch(int max_queries_, int max_cells, int ratio, int
       width_cap(int(std::min<int64_t>(max_cells, int64_t(top_k) + ratio - 1))) {
     if (max_queries <= 0 || max_cells <= 0 || ratio <= 0 || top_k <= 0)
         throw std::invalid_argument("QSA batch scratch: invalid dimensions");
+    // The top-k keeps kTopkCap keys per query, so a short sequence gets a scratch of that size too: without it tree drafts
+    // had no path (--prompt-cache off, a 2.9K prompt: "invalid query batch") and the decode graphs were off.
+    lean = (width_cap - 1) / ratio + 1 <= kTopkCap;
+    if (lean) max_blocks = std::max(max_blocks, kTopkCap);
     const size_t items = size_t(max_queries) * max_blocks;
-    lean = (width_cap - 1) / ratio + 1 <= kTopkCap && max_blocks >= kTopkCap;
     try {
         ck(cudaMalloc(&query, size_t(max_queries) * 4 * 128 * sizeof(float)));
         if (lean) {
@@ -1198,12 +1201,8 @@ QsaRawKeyCache::QsaRawKeyCache(int max_cells, int ratio, int dim, int ring)
         cudaError_t e = cudaMalloc(ptr, bytes);
         if (e == cudaErrorMemoryAllocation) {
             cudaGetLastError();
-            int dev = 0;
-            cudaMemPool_t pool = nullptr;
-            if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
-                cudaDeviceSynchronize();
-                cudaMemPoolTrimTo(pool, 0);
-            }
+            (void) cudaDeviceSynchronize();
+            (void) tqllm::trim_device_pool();
             e = cudaMalloc(ptr, bytes);
         }
         ck(e);

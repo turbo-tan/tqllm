@@ -2,6 +2,7 @@
 // Q8_0/Q8E/I8H, IQ*, BF16, FP16, F32), native quantized token-embedding gather, fused scaleless embed_norm,
 // packed QKVG & GateUp projections, hybrid SWA (RoPE + ring-buffer KV) / global (NoPE + BF16/Q8-g32/Q4-g32 KV)
 // attention, in-process multi-GPU layer split (--split layer + auto-split), batched verify logits, and CUDA Graphs.
+#include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 #include "nvfp4_dense_mma.cuh"
 #include "os_file.hpp"
@@ -12,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
+#include <set>
 #include <stdexcept>
 
 namespace tqllm {
@@ -206,6 +209,13 @@ void MuseEngine::cleanup_cuda() {
     int saved_dev = -1;
     const bool have_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
 
+    for (auto & d : devs_) {
+        if (d.stream) {
+            (void) cudaSetDevice(d.dev);
+            (void) cudaStreamSynchronize(d.stream);
+        }
+    }
+
     if (drafter_ && !devs_.empty()) {
         (void) cudaSetDevice(devs_[size_t(drafter_rank())].dev);
         drafter_.reset();
@@ -308,12 +318,7 @@ void MuseEngine::cleanup_cuda() {
 
     for (auto & d : devs_) {
         (void) cudaSetDevice(d.dev);
-        for (auto & kv : d.graphs) {
-            if (kv.second) {
-                cudaGraphExecDestroy(kv.second);
-            }
-        }
-        d.graphs.clear();
+        d.graph_runner.clear();
         d.i8.reset();
         d.fp8.reset();
         d.lt_meta.clear();
@@ -666,6 +671,41 @@ void MuseEngine::load(const GgufFile & f) {
     if (devs_.size() > 1) {
         kernels_tag_ += "/gpus:" + std::to_string(devs_.size());
     }
+
+    std::vector<MuseExactColEntry> col_entries;
+    col_entries.reserve(layer_.size() * 8u);
+    auto add_mat_cap = [&](const Mat & m) {
+        if (!m.p || !m.fmt || m.rows <= 0 || m.cols <= 0) {
+            return;
+        }
+        const size_t rb = m.fmt->row_bytes(m.cols);
+        const uint64_t bytes = (rb > 0u)
+            ? uint64_t(rb) * uint64_t(m.rows)
+            : uint64_t(m.rows) * uint64_t(m.cols);
+        col_entries.push_back({bytes, m.fmt->max_exact_cols()});
+    };
+    for (const auto & L : layer_) {
+        if (L.has_qkvg) {
+            add_mat_cap(L.qkvg);
+        } else {
+            add_mat_cap(L.q);
+            add_mat_cap(L.k);
+            add_mat_cap(L.v);
+            add_mat_cap(L.attn_gate);
+        }
+        add_mat_cap(L.o);
+        if (L.has_gate_up) {
+            add_mat_cap(L.gate_up);
+        } else {
+            add_mat_cap(L.ffn_gate);
+            add_mat_cap(L.ffn_up);
+        }
+        add_mat_cap(L.ffn_down);
+    }
+    if (col_entries.empty()) {
+        add_mat_cap(head_);
+    }
+    batch_exact_col_cap_ = muse_dominant_exact_cols(col_entries);
 }
 
 void MuseEngine::allocate() {
@@ -695,9 +735,7 @@ void MuseEngine::allocate() {
     const size_t init_global_pos = has_vmm ? std::min<size_t>(size_t(context_), 65536u) : size_t(context_);
     for (int r = 0; r < W; ++r) {
         ScopedRank sr(*this, r);
-        size_t fb = 0, tb = 0;
-        ck(cudaMemGetInfo(&fb, &tb));
-        fb /= size_t(std::max(1, dev_dup_count[cur().dev]));
+        const size_t fb = tqllm::driver_free_bytes() / size_t(std::max(1, dev_dup_count[cur().dev]));
         rank_free[size_t(r)] = fb;
 
         size_t kv_est = 0;
@@ -1743,11 +1781,9 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
     const bool graph_eligible = head && !has_active_images_in_range(pos, n) &&
         ((n == 1 && !all_rows) || (all_rows && n >= 1 && n <= kMaxVerifyN));
     const int mode_key = (cur_slot_ << 4) | (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0) | (tree_active ? 8 : 0);
-    const std::pair<int, int> warm_key{n, mode_key};
-    const bool do_warm = graph_eligible && (warmed_graphs_.find(warm_key) == warmed_graphs_.end());
     const int bucket = std::max<int>(640, int(context_));
     const int eager_hint = (n <= kMaxVerifyN) ? bucket : seq_max;
-    const std::tuple<int, int, int> gkey{n, mode_key, bucket};
+    const DevCtx::MuseGraphKey gkey{n, mode_key, bucket};
 
     for (int r = 0; r < W; ++r) {
         if (r > 0) {
@@ -1756,48 +1792,13 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
         }
         ScopedRank sr(*this, r);
         const bool rank_head = head && (r == W - 1);
-        if (graph_eligible && !do_warm) {
-            auto it = cur().graphs.find(gkey);
-            if (it == cur().graphs.end() && cur().failed_graphs.find(gkey) == cur().failed_graphs.end()) {
-                size_t free_b = 0;
-                size_t total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (256ULL << 20)) {
-                    cudaGraph_t g = nullptr;
-                    cudaGraphExec_t ge = nullptr;
-                    if (cudaStreamBeginCapture(cur().stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                        forward_rank_body(r, n, bucket, rank_head, all_rows, pos);
-                        if (cudaStreamEndCapture(cur().stream, &g) == cudaSuccess && g) {
-                            if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) == cudaSuccess && ge) {
-                                it = cur().graphs.emplace(gkey, ge).first;
-                            } else {
-                                (void) cudaGetLastError();
-                                cur().failed_graphs.insert(gkey);
-                            }
-                            cudaGraphDestroy(g);
-                        } else {
-                            (void) cudaGetLastError();
-                            cur().failed_graphs.insert(gkey);
-                        }
-                    } else {
-                        (void) cudaGetLastError();
-                        cur().failed_graphs.insert(gkey);
-                    }
-                }
-            }
-            if (it != cur().graphs.end()) {
-                ck(cudaGraphLaunch(it->second, cur().stream));
-                continue;
-            }
-        }
-        forward_rank_body(r, n, eager_hint, rank_head, all_rows, pos);
+        cur().graph_runner.run(
+            cur().stream, gkey, uint64_t(0),
+            [&] { forward_rank_body(r, n, bucket, rank_head, all_rows, pos); },
+            [&] { forward_rank_body(r, n, eager_hint, rank_head, all_rows, pos); },
+            graph_eligible);
     }
 
-    if (do_warm) {
-        warmed_graphs_.insert(warm_key);
-        if (n == 1 && !all_rows) {
-            decode_warmed_ = true;
-        }
-    }
     if (drafter_) {
         const bool tapped = capture_feat_ && !skip_feat_tap_;
         if (tapped && W > 1 && total_remote_taps_ > 0) {

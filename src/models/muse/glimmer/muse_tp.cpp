@@ -1,11 +1,13 @@
 // In-process 2-GPU Tensor Parallel (TP=2) loader, memory allocator, DFlash2 sharded head top-k,
 // and multi-device CUDA-Graph forward pass for MuseEngine.
+#include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -403,9 +405,7 @@ void MuseEngine::allocate_tp() {
     int min_target_rows = 2048;
     for (int r = 0; r < 2; ++r) {
         ScopedRank sr(*this, r);
-        size_t fb = 0, tb = 0;
-        ck(cudaMemGetInfo(&fb, &tb));
-        fb /= size_t(dup);
+        const size_t fb = tqllm::driver_free_bytes() / size_t(dup);
         rank_free[size_t(r)] = fb;
 
         int tr = 128;
@@ -1601,94 +1601,29 @@ void MuseEngine::forward_tp(const uint32_t * ids, int n, uint32_t pos, bool head
     const bool graph_eligible = head && !has_active_images_in_range(pos, n) &&
         ((n == 1 && !all_rows) || (all_rows && n >= 1 && n <= kMaxVerifyN));
     const int mode_flags = (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0) | (dev_tok_stage ? 4 : 0) | (tree_active ? 8 : 0);
-    const std::pair<int, int> warm_key{n, mode_flags};
-    const bool do_warm = graph_eligible && (warmed_graphs_.find(warm_key) == warmed_graphs_.end());
     const int bucket = std::max<int>(640, int(context_));
     const int eager_hint = (n <= kMaxVerifyN) ? bucket : seq_max;
-    const std::tuple<int, int, int> gkey{n, mode_flags, bucket};
+    const DevCtx::MuseGraphKey gkey{n, mode_flags, bucket};
 
     const uint32_t kTpGraphSegLayers = (!p2p_uva_ && devs_[0].dev != devs_[1].dev)
         ? std::max(1u, hp.n_layer)
         : 20u;
     const uint32_t n_segs = (hp.n_layer + kTpGraphSegLayers - 1u) / kTpGraphSegLayers;
-    bool launched_graph = false;
-    if (graph_eligible && !do_warm && n_segs > 0u) {
+    {
         ScopedRank sr0(*this, 0);
-        if (cur().failed_graphs.find(gkey) == cur().failed_graphs.end()) {
-            int mem_ok = -1;
-            bool all_ready = true;
-            std::vector<cudaGraphExec_t> seg_execs;
-            seg_execs.reserve(n_segs);
-            for (uint32_t seg = 0; seg < n_segs; ++seg) {
+        cur().graph_runner.run_segments(
+            cur().stream, gkey, uint64_t(0), n_segs,
+            [&](uint32_t seg) {
                 const uint32_t l_beg = seg * kTpGraphSegLayers;
                 const uint32_t l_end = std::min(hp.n_layer, l_beg + kTpGraphSegLayers);
                 const bool seg_head = head && (l_end == hp.n_layer);
-                const std::tuple<int, int, int> skey{n, int(seg << 8) | mode_flags, bucket};
-                auto it = cur().graphs.find(skey);
-                if (it == cur().graphs.end()) {
-                    if (mem_ok < 0) {
-                        size_t free_b = 0, total_b = 0;
-                        mem_ok = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (256ULL << 20)) ? 1 : 0;
-                    }
-                    if (!mem_ok) {
-                        all_ready = false;
-                        break;
-                    }
-                    cudaGraph_t g = nullptr;
-                    cudaGraphExec_t ge = nullptr;
-                    cudaError_t err = cudaStreamBeginCapture(cur().stream, cudaStreamCaptureModeThreadLocal);
-                    if (err == cudaSuccess) {
-                        forward_tp_body_range(l_beg, l_end, n, bucket, seg_head, all_rows, need_full_logits, pos,
-                                              dev_tok_stage);
-                        err = cudaStreamEndCapture(cur().stream, &g);
-                        if (err == cudaSuccess && g) {
-                            err = cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0);
-                            if (err == cudaSuccess && ge) {
-                                it = cur().graphs.emplace(skey, ge).first;
-                            } else {
-                                std::fprintf(stderr, "[muse] WARN TP=2 cudaGraphInstantiate failed (n=%d, seg=%u): %s\n",
-                                             n, seg, cudaGetErrorString(err));
-                                (void) cudaGetLastError();
-                                cur().failed_graphs.insert(gkey);
-                                all_ready = false;
-                            }
-                            cudaGraphDestroy(g);
-                        } else {
-                            std::fprintf(stderr, "[muse] WARN TP=2 cudaStreamEndCapture failed (n=%d, seg=%u): %s\n",
-                                         n, seg, cudaGetErrorString(err));
-                            (void) cudaGetLastError();
-                            cur().failed_graphs.insert(gkey);
-                            all_ready = false;
-                        }
-                    } else {
-                        (void) cudaGetLastError();
-                        cur().failed_graphs.insert(gkey);
-                        all_ready = false;
-                    }
-                    if (!all_ready) {
-                        break;
-                    }
-                }
-                seg_execs.push_back(it->second);
-            }
-            if (all_ready && seg_execs.size() == n_segs) {
-                for (cudaGraphExec_t ge : seg_execs) {
-                    ck(cudaGraphLaunch(ge, cur().stream));
-                }
-                launched_graph = true;
-            }
-        }
-    }
-    if (!launched_graph) {
-        forward_tp_body(n, eager_hint, head, all_rows, need_full_logits, pos, dev_tok_stage);
+                forward_tp_body_range(l_beg, l_end, n, bucket, seg_head, all_rows, need_full_logits, pos,
+                                      dev_tok_stage);
+            },
+            [&] { forward_tp_body(n, eager_hint, head, all_rows, need_full_logits, pos, dev_tok_stage); },
+            graph_eligible);
     }
 
-    if (do_warm) {
-        warmed_graphs_.insert(warm_key);
-        if (n == 1 && !all_rows) {
-            decode_warmed_ = true;
-        }
-    }
     if (drafter_) {
         feat_rows_ = skip_feat_tap_ ? 0 : n;
     }

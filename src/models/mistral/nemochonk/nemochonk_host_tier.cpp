@@ -375,7 +375,7 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
 
     // 3) Cold-RAM per-class CPU kernel calibration (~10 ms/class).
     using CalKey = std::tuple<uint32_t, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t,
-                              size_t, size_t, size_t, size_t, size_t, size_t>;
+                              size_t, size_t, size_t, size_t, size_t, size_t, std::string>;
     std::map<CalKey, HostTierCpuTiming> cal_cache;
     double cpu_bw_sum = 0.0;
     int cpu_bw_n = 0;
@@ -386,8 +386,11 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
         const auto & d = moe_cpu_desc[size_t(mi)];
         uint32_t clamp_bits = 0;
         std::memcpy(&clamp_bits, &d.relu_clamp, sizeof(clamp_bits));
+        std::string widths;  // padded slots: the timing depends on the experts' widths, not on the slot size alone
+        if (d.widths.any())
+            for (const auto & w : d.widths.up_down) widths += '_' + std::to_string(w[0]) + '.' + std::to_string(w[1]);
         const CalKey key{d.gate_type, d.up_type, d.down_type, uint8_t(d.activation), uint8_t(d.down_col_major),
-                         clamp_bits, d.piece[0], d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5]};
+                         clamp_bits, d.piece[0], d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5], widths};
         auto it = cal_cache.find(key);
         if (it == cal_cache.end()) {
             char ck[256];
@@ -396,13 +399,14 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
                           d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5]);
             double v[3] = {};
             HostTierCpuTiming t{};
-            if (cal.get(ck, 3, v)) {
+            const std::string ckw = ck + widths;
+            if (cal.get(ckw.c_str(), 3, v)) {
                 t.pass_ms = v[0];
                 t.tok_ms = v[1];
                 t.vec_width = int(v[2]);
             } else {
                 t = cpu_exec->calibrate(d);
-                cal.set(ck, {t.pass_ms, t.tok_ms, double(t.vec_width)});
+                cal.set(ckw.c_str(), {t.pass_ms, t.tok_ms, double(t.vec_width)});
             }
             it = cal_cache.emplace(key, t).first;
         }
@@ -427,6 +431,7 @@ void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
         throw std::runtime_error(std::string("nemochonk: CUDA stream drain failed ") + what);
     }
     clear_decode_graphs();
+    require_usable();
     if (host_tier_enabled_in_bank) {
         // Clear policy flags before calling set_host_tier(nullptr) because MixedExpertCache resets
         // s.tier = nullptr even if cudaStreamSynchronize() fails and throws.
@@ -489,6 +494,7 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
 
     // Commit tier + bank state BEFORE exposing policy flags so a throw never leaves stale flags active.
     clear_decode_graphs();
+    require_usable();
     host_tier->set_frequency_admission(true_partial_ram);
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/eff_cb,
                         /*scan_bypass=*/true_partial_ram, /*decode_exclusive=*/eff_decode_excl);
@@ -742,7 +748,7 @@ void NemoChonkCuda::fit_host_tier() {
                     if (size_t(mi) >= moe_slot_bytes.size() || !moe_slot_bytes[size_t(mi)]) continue;
                     const int cap = bank->slots(mi);
                     bool touched_mi = false;
-                    if (cap > 0 && cap < cfg.n_expert && !bank->bank_ready(mi) && !vision_lent.count(mi)) {
+                    if (cap > 0 && cap < cfg.n_expert && !bank->bank_ready(mi) && !banks().lent().count(mi)) {
                         std::vector<int> hot_ids;
                         hot_ids.reserve(size_t(cap));
                         if (size_t(mi) < moe_static_order.size() && int(moe_static_order[size_t(mi)].size()) == cfg.n_expert) {
@@ -1020,6 +1026,7 @@ bool NemoChonkCuda::drain_streams() noexcept {
     const bool drip_ok = bank ? bank->quiesce_drip_noexcept() : true;
     cpu_out_pending = false;
     mtp_embed_pending = false;
+    graph_pos_pending = false;
     lot_slots_pending = {false, false};
     x3_dedup_pending.fill(false);
     return main_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
@@ -1060,10 +1067,14 @@ void NemoChonkCuda::preload_full_banks() {
     if (!bank) return;
     const NemoChonkScopedDevice dev_guard(owner_dev);
     const auto t0 = std::chrono::steady_clock::now();
-    constexpr int kBatch = 32;  // bounds the staging memory of one prepare()
+    constexpr int kBatch = 32;  // bounds the staging memory of one prepare(); 128 and 512 load no faster
+    const auto holds_all = [&](int mi) { return moe_full_slot_of_dev[size_t(mi)] && bank->slots(mi) >= cfg.n_expert; };
+    size_t bytes = 0;
+    for (int mi = 0; mi < n_local_moe; ++mi) if (holds_all(mi)) bytes += moe_slot_bytes[size_t(mi)] * size_t(cfg.n_expert);
+    if (bytes >> 30) std::fprintf(stderr, "nemochonk: loading %.1f GiB of experts to the GPU before the first request\n", double(bytes) / double(size_t(1) << 30));
     int layers = 0;
     for (int mi = 0; mi < n_local_moe; ++mi) {
-        if (!moe_full_slot_of_dev[size_t(mi)] || bank->slots(mi) < cfg.n_expert) continue;
+        if (!holds_all(mi)) continue;
         std::vector<int> ids;
         for (int e = 0; e < cfg.n_expert; ++e) {
             ids.push_back(e);

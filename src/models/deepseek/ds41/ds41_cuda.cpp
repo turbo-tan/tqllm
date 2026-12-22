@@ -5,7 +5,6 @@
 #include "device_caps.hpp"
 #include "device_free_cuda.hpp"
 #include "ds41_kernels.cuh"
-#include "graph_capture.hpp"
 #include "moe_common.cuh"
 #include "prefill_observer.hpp"
 #include "quant_kernels.cuh"
@@ -166,12 +165,11 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     if (use_layer_major(ids.size())) {
         prefill_layer_major(ids.data(), int(pos), int(ids.size()));
     } else {
-        for (size_t i = 0; i < ids.size(); i += chunk) {
-            const int n = int(std::min<size_t>(chunk, ids.size() - i));
-            prefill_chunk(ids.data() + i, int(i / chunk), int(pos + i), n, false, false);
-            if ((!tp || tp->rank() == 0) && prefill_observer) {
-                try { prefill_observer(uint32_t(i + n), uint32_t(ids.size()), 0); } catch (...) {}
-            }
+        for (PrefillCursor cur(pos, pos + ids.size()); !cur.done();) {
+            const int n = cur.next(chunk);
+            prefill_chunk(ids.data() + (cur.at - pos), cur.passes, int(cur.at), n, false, false);
+            cur.take(n);
+            if (!tp || tp->rank() == 0) report_prefill(prefill_observer, cur);
         }
     }
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
@@ -367,53 +365,38 @@ int Ds41Cuda::lend_device_memory(size_t bytes) {
     if (device_free_bytes() >= bytes) return 0;
     if (pf_work && !pf_session.active) pf_work.reset();
     if (device_free_bytes() >= bytes || !bank) return 0;
-    int lent = 0;
-    for (int l : bank->banks_lru()) {
-        if (device_free_bytes() >= bytes) break;
-        if (!bank->bank_ready(l)) continue;
-        vision_lent[l] = merge_lent_experts(bank->hot_resident_experts(l), vision_lent[l],
-                                            size_t(std::max(0, bank->slots(l))));
-        bank->queue_refill(l, {});
-        bank->release_bank(l);
-        ++lent;
-    }
-    if (lent > 0) clear_decode_graphs();
-    return lent;
+    return banks().lend(bytes);
 }
 
-void Ds41Cuda::return_device_memory() noexcept {
-    if (vision_lent.empty() || !bank || unusable) {
-        vision_lent.clear();
-        return;
-    }
-    (void)cudaDeviceSynchronize();
-    for (auto it = vision_lent.begin(); it != vision_lent.end();) {
-        const int l = it->first;
-        const auto &hot = it->second;
-        if (bank->bank_ready(l) || hot.empty()) {
-            it = vision_lent.erase(it);
-            continue;
-        }
-        try {
+BankOwner &Ds41Cuda::banks() {
+    if (!bank_owner) {
+        auto ops = bank_owner_ops(*bank);
+        ops.loan.free_bytes = [] { return device_free_bytes(); };
+        ops.loan.remember = [this](int l) { return size_t(std::max(0, bank->slots(l))); };
+        ops.loan.refill = [this](int l, const std::vector<int> &hot) {
             const size_t sb = (l >= 0 && size_t(l) < layer_slot_bytes.size()) ? layer_slot_bytes[size_t(l)] : 0u;
             const int ps = (l >= 0 && size_t(l) < layer_planned_slots.size() && layer_planned_slots[size_t(l)] > 0)
                                ? layer_planned_slots[size_t(l)]
                                : ((l >= 0 && l < bank->layers()) ? bank->slots(l) : 0);
-            if (ps <= 0) {
-                it = vision_lent.erase(it);
-                continue;
-            }
-            if (!can_refill_lent_bank(device_free_bytes(), sb, ps, kDs41BorrowSpare)) {
-                ++it;
-                continue;
-            }
+            if (ps <= 0) return BankReturn::Forget;
+            if (!can_refill_lent_bank(device_free_bytes(), sb, ps, kDs41BorrowSpare)) return BankReturn::Later;
             seed_refill(l, hot);
-            it = vision_lent.erase(it);
-        } catch (...) {
-            bank->rollback_refill(l);
-            break;
-        }
+            return BankReturn::Loaded;
+        };
+        ops.stale = [this] { clear_decode_graphs(); };
+        bank_owner = std::make_unique<BankOwner>(std::move(ops));
     }
+    return *bank_owner;
+}
+
+void Ds41Cuda::return_device_memory() noexcept {
+    if (!bank_owner || bank_owner->lent().empty()) return;
+    if (unusable) {
+        (void)bank_owner->take_lent();
+        return;
+    }
+    (void)cudaDeviceSynchronize();
+    (void)bank_owner->give_back();
 }
 
 uint8_t *Ds41Cuda::ensure_engram_skip(size_t n) {
@@ -484,7 +467,7 @@ void Ds41Cuda::spec_abort(int) {
     }
     generated.clear();
     clear_session_state();
-    vision_lent.clear();
+    if (bank_owner) (void)bank_owner->take_lent();
     if (ngram_draft) ngram_spec.begin({}, false);
     else copy_idx.reset();
     if (dspark) dspark->reset();
@@ -509,7 +492,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         if (uint64_t(im.at) + uint64_t(im.count) > ids.size())
             throw std::invalid_argument("deepseek41: prompt image span exceeds prompt length");
     }
-    vision_lent.clear();
+    if (bank_owner) (void)bank_owner->take_lent();
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;
@@ -568,23 +551,18 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
             else dspark->reset();
         }
         const size_t fresh = ids.size() - resume;
-        if (resume && (!tp || tp->rank() == 0) && prefill_observer) {
-            try { prefill_observer(resume, uint32_t(ids.size()), resume); } catch (...) {}
-        }
+        if (resume && (!tp || tp->rank() == 0)) report_prefill(prefill_observer, PrefillCursor(resume, ids.size()));
         pf_session = Ds41PrefillSession{};
         pf_session.active = true;
         pf_session.prompt = ids;
         pf_session.images = std::move(active_images);
         pf_session.image_keys = std::move(active_keys);
-        pf_session.resume = resume;
-        pf_session.fresh = fresh;
-        pf_session.offset = 0;
+        pf_session.cur = PrefillCursor(resume, ids.size());
         pf_session.layer_major = use_layer_major(fresh);
         pf_session.win_cap = pf_session.layer_major
             ? ds41_balanced_prefill_window(int(fresh), pf_window, chunk, kDs41PlanPrefillMax)
             : chunk;
         pf_session.cand_stride = pf_session.layer_major ? request_cand_stride(ids.size()) : block_stride;
-        pf_session.widx = 0;
         pf_session.start = Clock::now();
         if (pf_session.layer_major) {
             pf_session.super_cap = prepare_super_prefill(int(fresh), pf_session.win_cap, pf_session.cand_stride,
@@ -609,15 +587,14 @@ bool Ds41Cuda::spec_prefill_step() { return prefill_step(/*defer_hook_error=*/fa
 bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     if (!pf_session.active) return false;
     require_usable();
-    const size_t total = pf_session.fresh;
-    const uint32_t resume = pf_session.resume;
-    const uint32_t full_total = uint32_t(pf_session.prompt.size());
-    const int wpos = int(resume + pf_session.offset);
-    const int n = ds41_super_prefill_step_tokens(wpos, total - pf_session.offset, pf_session.win_cap, pf_session.super_cap,
+    PrefillCursor &cur = pf_session.cur;
+    const uint32_t resume = uint32_t(cur.begin), full_total = uint32_t(cur.end);
+    const int wpos = int(cur.at);
+    const int n = ds41_super_prefill_step_tokens(wpos, cur.left(), pf_session.win_cap, pf_session.super_cap,
                                                  chunk, int(full_total), cluster_dspark_ring_cap,
                                                  pf_session.layer_major);
-    const bool is_last = pf_session.offset + size_t(n) == total;
-    const uint32_t *slice = pf_session.prompt.data() + resume + pf_session.offset;
+    const bool is_last = cur.last(n);
+    const uint32_t *slice = pf_session.prompt.data() + cur.at;
 
     try {
         if (pf_session.layer_major) {
@@ -625,14 +602,11 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
             const uint32_t tok = (super_pf_work && n > pf_session.win_cap && n <= super_pf_work->super_cap)
                 ? prefill_layer_major_super(slice, wpos, n, is_last, resume, full_total, pf, *super_pf_work,
                                             pf_session.borrow)
-                : prefill_layer_major_window(slice, wpos, n, pf_session.widx, is_last, resume, full_total, pf,
+                : prefill_layer_major_window(slice, wpos, n, cur.passes, is_last, resume, full_total, pf,
                                              pf_session.borrow);
             if (is_last) pending_token = tok;
         } else {
-            pending_token = prefill_chunk(slice, pf_session.widx, wpos, n, is_last, is_last, /*client=*/true);
-            if ((!tp || tp->rank() == 0) && prefill_observer) {
-                try { prefill_observer(resume + uint32_t(pf_session.offset + size_t(n)), full_total, resume); } catch (...) {}
-            }
+            pending_token = prefill_chunk(slice, cur.passes, wpos, n, is_last, is_last, /*client=*/true);
         }
     } catch (...) {
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
@@ -641,8 +615,8 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
         throw;
     }
 
-    pf_session.offset += size_t(n);
-    ++pf_session.widx;
+    cur.take(n);
+    if (!pf_session.layer_major && (!tp || tp->rank() == 0)) report_prefill(prefill_observer, cur);  // windows report per layer
     if (!is_last) return true;
 
     first_logits_ready = scores != nullptr;
@@ -1735,7 +1709,7 @@ void Ds41Cuda::forward_verify(const uint32_t *ids, int pos, int n, uint32_t *nex
             }
             if (!tasks.empty()) engram_prefetch->start(std::move(tasks), reference_quant);
         }
-        if (n >= 2 && !disable_decode_graphs && d_pos && pinned_pos) {
+        if (n >= 2 && !decode_graphs_disabled() && d_pos && pinned_pos) {
             if (pos_ev_pending) {
                 ds41_check(cudaEventSynchronize(pos_ev.get()), "waiting for verify position upload");
                 pos_ev_pending = false;

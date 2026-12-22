@@ -118,10 +118,11 @@ inline size_t prefill_context_bytes(int context, int sub, int attention_layers, 
     const size_t per_layer = kv_rows * kv + idx_bytes;
     size_t scratch = 0;
     if (include_qsa_scratch) {
-        const size_t items = size_t(std::max(16, sub)) * blocks, width = size_t(std::min<int64_t>(int64_t(ctx), int64_t(top_k) + ratio - 1));
+        const size_t width = size_t(std::min<int64_t>(int64_t(ctx), int64_t(top_k) + ratio - 1));
         // lean scratch (QsaBatchScratch::lean: top-k only): 32-bit score bits + 1024 sorted keys per query; else sort keys,
         // sorted keys and CUB temp of the same order
-        const bool lean = (width - 1) / size_t(std::max(1, ratio)) + 1 <= 1024 && blocks >= 1024;
+        const bool lean = (width - 1) / size_t(std::max(1, ratio)) + 1 <= 1024;
+        const size_t items = size_t(std::max(16, sub)) * (lean ? std::max(blocks, size_t(1024)) : blocks);
         const size_t sel = lean ? items * 4 + size_t(std::max(16, sub)) * 1024 * 8 : items * 8 * 2 + items * 16;
         scratch = sel + size_t(std::max(16, sub)) * (width * 5 + 4 * 128 * 4);
     }
@@ -227,17 +228,26 @@ inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t,
 // selection block first (2048 -> 1024 -> 512, ~0.5 s at 32K) and then the chunk by 7/8 (every chunk streams every expert
 // once, so the largest chunk that fits is the cheapest). The park probe runs once the chunk has halved below the prompt: a
 // pinned 634 MB head copy costs ~1.1 s of TTFT, so it pays only when the heads' room makes the whole prompt one chunk.
+// step_first (the turn grid's plan, one choice per server): before a chunk above 18432 gets block 512, the next smaller chunk is
+// tried with the whole block (#387). ms a token on an RTX 5080, Qwen4-35B-A3B UD-IQ4_XS: 28672 / 512 0.157, 24576 / 2048 0.138;
+// 21504 / 512 0.171, 18432 / 2048 0.165; but 15360 / 512 0.203, 13312 / 2048 0.208: a small chunk pays more for its expert pass.
+// Block 1024 stays: 24576 / 1024 0.146, 21504 / 2048 0.150.
 // A plan whose need is above `room` for every candidate is returned at the smallest chunk, where the caller's plan reports
 // it (nothing fits: the request fails as it did before).
 struct PrefillChoice { int chunk = 0, block = 0; bool park_heads = false; size_t need = 0; };
 using PrefillTuningFn = std::function<PrefillTuning(int chunk, int block)>;
 inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningFn & tune_for, int prompt_tokens, size_t room,
-                                    size_t mtp_bytes, size_t heads, int chunk0, int block0, int min_chunk = 2048) {
+                                    size_t mtp_bytes, size_t heads, int chunk0, int block0, int min_chunk = 2048, bool step_first = false) {
     if (prompt_tokens <= 0 || chunk0 < min_chunk) throw std::invalid_argument("prefill_choice: no tokens or no chunk");
     PrefillChoice c; c.chunk = chunk0; c.block = block0;
     const auto need_of = [&](int chunk, int block) {
         try { return prefill_plan(s, tune_for(chunk, block), prompt_tokens, 0).need; } catch (const std::exception &) { return size_t(0); }
     };
+    const auto fit = [&](int chunk, int block) {  // its need, 0: does not fit
+        const size_t need = need_of(chunk, block);
+        return need && need <= room + (prompt_tokens > chunk ? mtp_bytes : 0) ? need : 0;
+    };
+    const auto next = [&](int chunk) { return std::max(min_chunk, int(size_t(chunk) * 7 / 8 / 1024 * 1024)); };
     std::vector<int> blocks{block0};
     if (block0 > 1024) blocks.push_back(1024);
     if (block0 > 512) blocks.push_back(512);
@@ -249,11 +259,15 @@ inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningF
             if (one && one <= room + heads) { c.park_heads = true; c.chunk = chunk0; c.block = block0; c.need = one; return c; }
         }
         for (int block : blocks) {
-            const size_t need = need_of(chunk, block);
-            if (need && need <= room + (prompt_tokens > chunk ? mtp_bytes : 0)) { c.chunk = chunk; c.block = block; c.need = need; return c; }
+            const size_t need = fit(chunk, block);
+            if (!need) continue;
+            // a prompt this chunk reads whole stays one chunk
+            if (step_first && prompt_tokens > chunk && block <= 512 && block < block0 && chunk > std::max(min_chunk, 18432))
+                if (const size_t whole = fit(next(chunk), block0)) return {next(chunk), block0, false, whole};
+            return {chunk, block, false, need};
         }
         if (chunk <= min_chunk) break;
-        chunk = std::max(min_chunk, int(size_t(chunk) * 7 / 8 / 1024 * 1024));
+        chunk = next(chunk);
     }
     return c;
 }

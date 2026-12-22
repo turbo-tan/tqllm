@@ -178,10 +178,10 @@ void test_dense_attention_tree() {
     std::printf("dense_attention_tree: PASS\n");
 }
 
-void test_qsa_tree() {
+void test_qsa_tree(int max_cells, int pos0) {
     std::mt19937 rng(404);
-    const int max_cells = 8192, ratio = 4, top_k = 2048, iheads = 4, idim = 128, rot = 128;
-    const int heads = 8, kvheads = 2, dim = 256, n = 8, pos0 = 4101;
+    const int ratio = 4, top_k = 2048, iheads = 4, idim = 128, rot = 128;
+    const int heads = 8, kvheads = 2, dim = 256, n = 8;
     const float theta = 1e6f, eps = 1e-6f;
     const auto knorm = randf(rng, idim, 0.5f, 1.5f), qnorm = randf(rng, idim, 0.5f, 1.5f);
     const auto init_ik = randf(rng, size_t(pos0) * idim);
@@ -265,7 +265,7 @@ void test_qsa_tree() {
             max_diff = std::max(max_diff, std::fabs(got[size_t(z) * heads * dim + size_t(e)] - ref[size_t(m - 1) * heads * dim + size_t(e)]));
     }
     if (max_diff != 0.f) throw std::runtime_error("QSA tree attention diff " + std::to_string(max_diff));
-    std::printf("qsa_tree: PASS (bit-exact, max_diff=%.3e)\n", max_diff);
+    std::printf("qsa_tree: PASS at %d of %d positions (bit-exact, max_diff=%.3e)\n", pos0, max_cells, max_diff);
 }
 
 void test_ple_history_tree() {
@@ -368,6 +368,7 @@ int main() {
     test_gdn_tree();
     test_gdn_fused();
     test_dense_attention_tree();
-    test_qsa_tree();
+    test_qsa_tree(8192, 4101);
+    test_qsa_tree(3000, 2885);  // a sequence sized for its own prompt (--prompt-cache off): fewer blocks than the top-k keeps
     return 0;
 }

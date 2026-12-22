@@ -7,6 +7,7 @@
 #include "decode_rules.hpp"
 #include "fn_cpu_experts.hpp"
 #include "../../../core/tp_comm.hpp"
+#include "graph_runner.hpp"
 #include "dflash_kernels.cuh"
 #include "cpu_pool.hpp"
 #include <atomic>
@@ -40,46 +41,11 @@ inline bool eager_graph_debug() {
 inline size_t resolve_graph_cache_cap(bool is_mtp) {
     const size_t hook_cap = graph_test_hooks().max_graph_execs;
     if (hook_cap > 0) return hook_cap;
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return 0;
-    }
+    size_t total_b = 0;
+    const size_t free_b = tqllm::driver_free_bytes(&total_b);
+    if (!total_b) return 0;
     const size_t base = decode_graph_cache_cap(total_b, free_b);
     return (is_mtp && base > 0) ? std::max<size_t>(6, base / 2) : base;
-}
-template <class Key>
-inline void touch_graph_lru(std::vector<Key> & lru, const Key & key) {
-    for (auto it = lru.begin(); it != lru.end(); ++it) {
-        if (*it == key) { lru.erase(it); break; }
-    }
-    lru.push_back(key);
-}
-template <class Key>
-inline void insert_graph_lru(std::map<Key, cudaGraphExec_t> & execs, std::vector<Key> & lru,
-                             const Key & key, cudaGraphExec_t exec, size_t max_execs) {
-    if (auto it = execs.find(key); it != execs.end()) {
-        if (it->second && it->second != exec) {
-            (void) cudaStreamSynchronize(cudaStreamPerThread);
-            (void) cudaGraphExecDestroy(it->second);
-        }
-        it->second = exec;
-        touch_graph_lru(lru, key);
-        return;
-    }
-    if (max_execs > 0 && execs.size() >= max_execs) {
-        (void) cudaStreamSynchronize(cudaStreamPerThread);
-        while (execs.size() >= max_execs && !lru.empty()) {
-            const Key victim = lru.front();
-            lru.erase(lru.begin());
-            if (auto vit = execs.find(victim); vit != execs.end()) {
-                if (vit->second) (void) cudaGraphExecDestroy(vit->second);
-                execs.erase(vit);
-            }
-        }
-    }
-    execs.emplace(key, exec);
-    touch_graph_lru(lru, key);
 }
 }  // namespace tqllm::flashnext
 struct DecodeModel {
@@ -173,17 +139,21 @@ struct DecodeModel {
             a.v->set_share(rows * v_row, len * v_row);
         }
     }
-    // What one more K/V row on the device costs across this sequence's VMM buffers (K and V of every attention layer and
-    // the MTP layer), and what their page rounding can add (one page each)
-    void kv_row_cost(size_t & row_bytes, size_t & round_bytes) const {
-        row_bytes = round_bytes = 0;
+    // Every VMM K/V buffer of this sequence (K and V of each attention layer and the MTP layer), and what their page
+    // rounding can add (one page each)
+    std::vector<tqllm::flashnext::KvHeld> kv_held(size_t & round_bytes) const {
+        std::vector<tqllm::flashnext::KvHeld> bufs;
+        round_bytes = 0;
         for (size_t l = 0; l <= att.size(); ++l) {
             const auto & a = l < att.size() ? att[l] : mtp_att;
             const int cap = kv_cap(a, cp.rt.kv_capacity);
             if (!a.k || !a.v || !a.k->vmm || cap <= 0) continue;
-            row_bytes += a.k->bytes / size_t(cap) + a.v->bytes / size_t(cap);
-            round_bytes += a.k->page + a.v->page;
+            for (const KvBuf * b : {a.k.get(), a.v.get()}) {
+                bufs.push_back({b->bytes / size_t(cap), b->device_bytes()});
+                round_bytes += b->page;
+            }
         }
+        return bufs;
     }
     // Every layer with a K/V page on the host gets its gather before the bank refill takes the free memory (decode reads
     // through it). The unwritten tail of a VMM buffer starts on the host, so a prompt below TQFN_KV_HOST_KEEP, which
@@ -229,6 +199,15 @@ struct DecodeModel {
         tqllm_cuda::fn_rope_positions(int64_t(kv_capacity) + 64, k.rotary, k.theta, nullptr);
         tqllm_cuda::fn_rope_positions(int64_t(kv_capacity) + 64, std::min(k.rotary, 128), k.theta, nullptr);
         tqllm_cuda::fn_rope_positions(int64_t(kv_capacity) + 64, 64, k.theta, nullptr);
+        {
+            tqllm::GraphCachePolicy pol{};
+            pol.max_slots = 0;
+            tqllm::GraphRunnerHooks hooks{};
+            hooks.tag = "tqllm: accept";
+            hooks.drain_before_capture = false;
+            hooks.log_fallback = false;
+            accept_graphs.configure(pol, std::move(hooks));
+        }
     }
     int kv_capacity = 0;
     tqllm::flashnext::LoopScratch loop_scratch;
@@ -257,14 +236,23 @@ struct DecodeModel {
     struct FullStepGraphs {
         static constexpr int kMaxN = 16;
         static constexpr int kStepInInts = 1 + tqllm_cuda::kPleMetaInts + kMaxN;
+        using Key = std::tuple<int, int, uintptr_t, uintptr_t>;
+        struct Epoch {
+            int bank_epoch = -1;
+            uint64_t kv_epoch_gen = 0;
+            const void * arena_base = nullptr;
+            const void * res_keep_ptr = nullptr;
+            const __nv_bfloat16 * cap_ptr = nullptr;
+            bool cap_next_attn = false;
+            bool operator==(const Epoch &) const = default;
+        };
         int epoch = -1;
         uint64_t kv_epoch = 0;
+        uint64_t kv_epoch_gen = 0;
         uint64_t state_sig = 0;
         const void * arena_base = nullptr;
-        const void * res_keep_ptr = nullptr;
-        const __nv_bfloat16 * cap_ptr = nullptr;
-        bool cap_next_attn = false;
-        bool fail = false;
+        Epoch warmed_epoch{};
+        bool has_warmed_epoch = false;
         std::unique_ptr<Device<float>> de, dp, out, res0;
         std::unique_ptr<Device<float>> pp[2];  // the layers' residual rows (the eager step's pingpong grows with its rows)
         std::unique_ptr<Device<int>> d_step_in, d_par, d_dep, d_tcols;
@@ -279,8 +267,23 @@ struct DecodeModel {
         uint32_t * h_verify_ids = nullptr;
         uint8_t * h_think_mask = nullptr;
         std::unique_ptr<tqllm_cuda::QsaBatchScratch> qsa_batch;
-        std::map<std::tuple<int, int, uintptr_t, uintptr_t>, cudaGraphExec_t> execs;
-        std::vector<std::tuple<int, int, uintptr_t, uintptr_t>> lru;
+        std::vector<int> warmed_tags;
+        tqllm::FullStepGraphRunner<Key, Epoch> runner;
+        FullStepGraphs() {
+            tqllm::GraphCachePolicy pol{};
+            pol.disable_on_failure = true;
+            tqllm::GraphRunnerHooks hooks{};
+            hooks.tag = "tqllm: full-step";
+            hooks.on_disable = [this] { release_buffers_unlocked(); };
+            runner.configure(pol, std::move(hooks));
+        }
+        size_t exec_count() const noexcept { return runner.plan().live_count(); }
+        bool disabled() const noexcept { return runner.disabled(); }
+        void set_disabled(bool v) {
+            if (v && exec_count() > 0) (void) cudaDeviceSynchronize();
+            runner.set_disabled(v);
+            if (v) release_buffers_unlocked();
+        }
         void ensure_step_in() {
             if (!d_step_in) d_step_in = std::make_unique<Device<int>>(kStepInInts);
             if (!h_step_in) ck(cudaHostAlloc(&h_step_in, size_t(kStepInInts) * sizeof(int), cudaHostAllocDefault));
@@ -291,16 +294,15 @@ struct DecodeModel {
         int * h_pos_ptr() const { return h_step_in; }
         int * h_ple_meta_ptr() const { return h_step_in + 1; }
         int * h_toks_ptr() const { return h_step_in + 1 + tqllm_cuda::kPleMetaInts; }
-        void clear() {
-            if (!execs.empty()) cudaDeviceSynchronize();
-            for (auto & [k, exec] : execs) {
-                if (exec) cudaGraphExecDestroy(exec);
-            }
-            execs.clear();
-            lru.clear();
+        void clear(bool reenable = false) {
+            if (exec_count() > 0) (void) cudaDeviceSynchronize();
+            runner.clear(reenable);
+            warmed_tags.clear();
+            has_warmed_epoch = false;
         }
-        void release_buffers() {
-            clear();
+        void release_buffers_unlocked() {
+            warmed_tags.clear();
+            has_warmed_epoch = false;
             qsa_batch.reset();
             de.reset(); dp.reset(); out.reset(); res0.reset(); d_think_mask.reset();
             pp[0].reset(); pp[1].reset();
@@ -319,11 +321,22 @@ struct DecodeModel {
     struct MtpGraphs {
         static constexpr int kMaxN = 8;
         static constexpr int kMaxChain = 4;
-        int epoch = -1, cap = 0;
+        using Key = std::tuple<int, int, int>;
+        struct Epoch {
+            int bank_epoch = -1;
+            uint64_t kv_epoch_gen = 0;
+            const void * arena_base = nullptr;
+            int cap = 0;
+            const void * att_k = nullptr;
+            const void * att_v = nullptr;
+            const void * dense_k = nullptr;
+            const void * dense_v = nullptr;
+            const void * qsa_raw = nullptr;
+            bool operator==(const Epoch &) const = default;
+        };
         uint64_t state_sig = 0;
         uint64_t kv_epoch = 0;
-        const void * arena_base = nullptr, * att_k = nullptr, * att_v = nullptr, * dense_k = nullptr, * dense_v = nullptr, * qsa_raw = nullptr;
-        bool fail = false;
+        uint64_t kv_epoch_gen = 0;
         std::unique_ptr<Device<int>> d_toks, d_pos, d_pos_chain;
         std::unique_ptr<Device<float>> d_hin, d_de, d_en, d_hn, d_cat, d_res, d_norm, d_out, d_logits, pp;
         std::unique_ptr<Device<__half>> d_head_in;
@@ -340,15 +353,39 @@ struct DecodeModel {
         int noise_at = 0;
         static constexpr int kNoiseRing = 8;
         const tqllm_cuda::FnDraftNoise * noise_dev() const { return reinterpret_cast<const tqllm_cuda::FnDraftNoise *>(d_noise->p); }
-        std::set<std::tuple<int, int, int>> seen, chain_seen;  // a key's first call runs eager (lazy device tables are built outside a capture)
-        std::map<std::tuple<int, int, int>, cudaGraphExec_t> execs, chain_execs;
-        std::vector<std::tuple<int, int, int>> lru;
-        void clear() {
-            if (!execs.empty() || !chain_execs.empty()) cudaDeviceSynchronize();
-            for (auto & [k, exec] : execs) if (exec) cudaGraphExecDestroy(exec);
-            for (auto & [k, exec] : chain_execs) if (exec) cudaGraphExecDestroy(exec);
-            execs.clear(); seen.clear(); lru.clear();
-            chain_execs.clear(); chain_seen.clear();
+        tqllm::FullStepGraphRunner<Key, Epoch> step_runner;
+        tqllm::FullStepGraphRunner<Key, Epoch> chain_runner;
+        MtpGraphs() {
+            tqllm::GraphCachePolicy pol{};
+            pol.warmup_hits = 1;
+            pol.disable_on_failure = true;
+            auto make_hooks = [&](const char * tag, tqllm::FullStepGraphRunner<Key, Epoch> & other) {
+                tqllm::GraphRunnerHooks hooks{};
+                hooks.tag = tag;
+                hooks.log_fallback = tqllm::debug_on("graphs");
+                // Both runners share cudaStreamPerThread, which run_custom already drained before on_disable.
+                hooks.on_disable = [this, &other] {
+                    other.set_disabled(true);
+                    qsa_batch.reset();
+                };
+                return hooks;
+            };
+            step_runner.configure(pol, make_hooks("tqllm: MTP step", chain_runner));
+            chain_runner.configure(pol, make_hooks("tqllm: MTP chain", step_runner));
+        }
+        size_t exec_count() const noexcept { return step_runner.plan().live_count(); }
+        size_t chain_exec_count() const noexcept { return chain_runner.plan().live_count(); }
+        bool disabled() const noexcept { return step_runner.disabled() || chain_runner.disabled(); }
+        void set_disabled(bool v) {
+            if (v && (exec_count() > 0 || chain_exec_count() > 0)) (void) cudaDeviceSynchronize();
+            step_runner.set_disabled(v);
+            chain_runner.set_disabled(v);
+            if (v) qsa_batch.reset();
+        }
+        void clear(bool reenable = false) {
+            if (exec_count() > 0 || chain_exec_count() > 0) (void) cudaDeviceSynchronize();
+            step_runner.clear(reenable);
+            chain_runner.clear(reenable);
         }
         ~MtpGraphs() {
             clear();
@@ -362,14 +399,14 @@ struct DecodeModel {
             if (h_chain_packs) cudaFreeHost(h_chain_packs);
         }
     } mtp_graphs;
-    std::map<std::pair<int, std::vector<const void *>>, cudaGraphExec_t> accept_graphs;
+    using AcceptGraphKey = std::pair<int, std::vector<const void *>>;
+    tqllm::FullStepGraphRunner<AcceptGraphKey, uint64_t> accept_graphs;
     // accept_overlapped: the verify's state commit on its own stream (accept_done), joined into the compute stream by join_accept
     cudaStream_t accept_stream = nullptr; cudaEvent_t accept_fork = nullptr, accept_done = nullptr; bool accept_pending = false;
     bool mtp_pending = false;
     bool last_step_head_done = false;
     void clear_accept_graphs() {
-        if (!accept_graphs.empty()) cudaDeviceSynchronize();
-        for (auto & [k, exec] : accept_graphs) if (exec) cudaGraphExecDestroy(exec);
+        if (accept_graphs.plan().live_count() > 0) (void) cudaDeviceSynchronize();
         accept_graphs.clear();
     }
     // decode graphs are this model's own (decode_rules.hpp GraphWarmup): a model built at a finished one's address starts afresh
@@ -428,24 +465,26 @@ struct DecodeModel {
                 if (now[i].second != last[i].second) { std::fprintf(stderr, "tqllm: graph buffer moved: %s #%zu\n", now[i].first, i); break; }
             last = now;
         }
-        const bool keep_full = tqllm::flashnext::keep_request_graphs(full_graphs.state_sig, sig, full_graphs.epoch, cp.rt.bank_epoch,
+        const bool keep_full = !full_graphs.disabled() &&
+                               tqllm::flashnext::keep_request_graphs(full_graphs.state_sig, sig, full_graphs.epoch, cp.rt.bank_epoch,
                                                                      full_graphs.arena_base, arena, had_rope);
-        const bool has_mtp_graphs = !mtp_graphs.execs.empty() || !mtp_graphs.chain_execs.empty();
+        const bool has_mtp_graphs = mtp_graphs.exec_count() > 0 || mtp_graphs.chain_exec_count() > 0;
+        const auto & mtp_ep = mtp_graphs.step_runner.plan().has_epoch()
+                                  ? mtp_graphs.step_runner.plan().epoch()
+                                  : mtp_graphs.chain_runner.plan().epoch();
         const uint64_t mtp_sig = mtp_graph_state_sig();
-        const bool keep_mtp = has_mtp_graphs &&
-                              tqllm::flashnext::keep_request_graphs(mtp_graphs.state_sig, mtp_sig, mtp_graphs.epoch, cp.rt.bank_epoch,
-                                                                    mtp_graphs.arena_base, arena, had_rope);
+        const bool keep_mtp = !mtp_graphs.disabled() && has_mtp_graphs &&
+                              tqllm::flashnext::keep_request_graphs(mtp_graphs.state_sig, mtp_sig, mtp_ep.bank_epoch, cp.rt.bank_epoch,
+                                                                    mtp_ep.arena_base, arena, had_rope);
         if (!keep_full) {
-            if (tqllm::debug_on("graphs") && !full_graphs.execs.empty())
+            if (tqllm::debug_on("graphs") && full_graphs.exec_count() > 0)
                 std::fprintf(stderr, "tqllm: request graphs re-captured (signature %s, banks %s, arena %s, M-RoPE %s)\n",
                              full_graphs.state_sig != sig ? "moved" : "same", full_graphs.epoch != cp.rt.bank_epoch ? "new" : "same",
                              full_graphs.arena_base != arena ? "new" : "same", had_rope ? "set" : "none");
-            full_graphs.clear();
-            full_graphs.fail = false;
+            full_graphs.clear(/*reenable=*/true);
         }
         if (!keep_mtp) {
-            mtp_graphs.clear();
-            mtp_graphs.fail = false;
+            mtp_graphs.clear(/*reenable=*/true);
         }
         for (size_t l = 0; l <= att.size(); ++l) {
             auto & a = l < att.size() ? att[l] : mtp_att;
@@ -454,9 +493,7 @@ struct DecodeModel {
                 if (host_gather(int(l))) host_gather(int(l))->reset_cache(a.k->p, nullptr);
             }
         }
-        full_graphs.epoch = cp.rt.bank_epoch;
         full_graphs.kv_epoch = cp.rt.kv_epoch;
-        full_graphs.arena_base = arena;
         if (keep_mtp)
             mtp_graphs.kv_epoch = cp.rt.kv_epoch;
     }

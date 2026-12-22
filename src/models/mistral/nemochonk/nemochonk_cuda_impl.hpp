@@ -1,10 +1,12 @@
 #pragma once
 // Internal CUDA engine state for NemoChonk (not part of the public header surface).
+#include "bank_owner.hpp"
 #include "device_free.hpp"
+#include "device_free_cuda.hpp"
 #include "engine.hpp"
 #include "fp8_gemm.cuh"
 #include "gguf_mapped.hpp"
-#include "graph_capture.hpp"
+#include "graph_runner.hpp"
 #include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
@@ -380,7 +382,7 @@ struct NemoChonkCuda final : Engine {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
-                  bool prompt_cache = true, int prefill_int8 = -1, size_t vram_cap_bytes = 0,
+                  bool prompt_cache = true, int prefill_int8 = -1,
                   NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off);
     ~NemoChonkCuda() override;
 
@@ -441,7 +443,6 @@ struct NemoChonkCuda final : Engine {
     bool bank_full_for_layer(int layer) const;
     int bank_capacity_for_layer(int layer) const;
     NemoChonkGraphStats decode_graph_stats() const noexcept;
-    size_t current_process_vram_bytes() const;
 
     const NemoChonkConfig cfg;
     const uint32_t capacity;
@@ -453,9 +454,7 @@ struct NemoChonkCuda final : Engine {
     const bool prompt_cache_on;
     const int prefill_int8_opt;
     int owner_dev = 0;
-    const size_t vram_cap_bytes = 0;
     const NemoChonkDenseQuant dense_quant_mode = NemoChonkDenseQuant::Off;
-    size_t tracked_device_bytes = 0;
 
     uint32_t eos_id = 2;
     uint32_t position = 0;
@@ -491,8 +490,7 @@ struct NemoChonkCuda final : Engine {
         std::vector<uint32_t> prompt;
         std::vector<ImageSpanKey> img_keys;
         std::vector<size_t> boundaries;
-        size_t offset = 0;
-        size_t cached = 0;
+        PrefillCursor cur;  // begin = the tokens the cache kept
         size_t sys_target = 0;
         size_t anchor_target = 0;
         bool allow_super = false;
@@ -554,7 +552,8 @@ struct NemoChonkCuda final : Engine {
     std::vector<float> mm_img_host;
     std::vector<NemoChonkPendingImage> pending_images;
     std::vector<NemoChonkPendingImage> active_images;
-    std::map<int, std::vector<int>> vision_lent;
+    BankOwner & banks();  // every loan, shrink and regrow of the expert banks: it drops the decode graphs that hold their pointers
+    std::unique_ptr<BankOwner> bank_owner;
 
     // Streams, events, cuBLAS
     struct StreamFree { void operator()(cudaStream_t st) const { cudaStreamDestroy(st); } };
@@ -571,13 +570,20 @@ struct NemoChonkCuda final : Engine {
     int lot_slots_buf = 0;
 
     struct DecodeGraphState {
-        NemoChonkDecodeGraphTracker tracker;
-        std::array<GraphExec, NemoChonkDecodeGraphTracker::kMaxDecodeGraphs> execs{};
+        FullStepGraphRunner<NemoChonkDecodeGraphKey, std::vector<uint64_t>> runner;
         int * d_pos = nullptr;
         int * pinned_pos = nullptr;
-        bool disabled = false;
+        bool fail_next_capture = false;  // tests: inject one graph capture error to verify eager fallback
     } decode_graphs;
 
+    bool decode_graphs_disabled() const noexcept { return decode_graphs.runner.disabled(); }
+    void set_decode_graphs_disabled(bool v) {
+        if (v) {
+            clear_decode_graphs();
+            require_usable();
+        }
+        decode_graphs.runner.set_disabled(v);
+    }
     void init_decode_graphs();
     void clear_decode_graphs(bool release_pos = false) noexcept;
     bool try_run_decode_graph(const uint32_t * ids, int pos, int n, bool sample, bool save_verify,
@@ -790,6 +796,9 @@ struct NemoChonkCuda final : Engine {
     bool any_i8_eligible_dense = false;
     bool need_i8_dq_slab = false;
     bool any_mmq_experts = false;
+    const WeightFormat * padded_expert_fmt = nullptr;  // set when a routed bank has padded slots (experts of mixed width)
+    // Throws when finished routed-expert work met a slot that did not hold the width it was used with.
+    void check_expert_slots() const { if (padded_expert_fmt) padded_expert_fmt->check_expert_slots(); }
     __half * dequant_half = nullptr;
     size_t dequant_half_elems = 0;
     size_t dequant_half_max_elems = 0;
@@ -960,10 +969,7 @@ struct NemoChonkCuda final : Engine {
                    : 0;
     }
     void trim_cuda_mempool() const noexcept {
-        cudaMemPool_t pool = nullptr;
-        if (cudaDeviceGetDefaultMemPool(&pool, owner_dev >= 0 ? owner_dev : 0) == cudaSuccess && pool) {
-            (void)cudaMemPoolTrimTo(pool, 0);
-        }
+        (void)trim_device_pool(owner_dev >= 0 ? owner_dev : 0);
         (void)cudaGetLastError();
     }
     void require_usable() const;

@@ -3,6 +3,7 @@
 #include "qwen35_engine.hpp"
 #include "qwen35_lora_map.hpp"
 #include "cuda_compat.hpp"
+#include "device_free_cuda.hpp"
 #include <cstdio>
 #include <cstring>
 
@@ -628,16 +629,8 @@ void Qwen35Engine::allocate() {
     // 8H: the DFlash fc input (allocate runs before load_dflash): only with a drafter, ~200 MiB of prefill buffers at -ub 4096
     const size_t widest = std::max({H, F, lv, size_t(cfg.heads) * hd, 2 * H, opt.draft_model.empty() ? size_t(0) : 8 * H});
     {
-        size_t fr = 0, tot = 0;
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) fr = tot = 0;
-        int dev = 0, integrated = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
-        if (integrated) {
-            std::ifstream mi("/proc/meminfo");
-            const std::string text((std::istreambuf_iterator<char>(mi)), std::istreambuf_iterator<char>());
-            fr = std::min(tot, std::max(fr, meminfo_available(text)));
-        }
+        size_t tot = 0;
+        const size_t fr = device_free_bytes(&tot);
         const int attn_layers = int(std::count(cfg.full.begin(), cfg.full.end(), true));
         const int64_t dev_pos = int64_t(context_) - std::min<int64_t>(std::max(0L, opt.kv_host), context_);
         const size_t kv_dev = size_t(attn_layers) * size_t(dev_pos) * size_t(kv_row_bytes(true) + kv_row_bytes(false));

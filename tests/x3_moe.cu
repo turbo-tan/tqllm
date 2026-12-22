@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -586,6 +587,125 @@ int main(int argc, char ** argv) try {
               "uniform-slot dequant_rows_h bitwise == descriptor dequant_rows_h");
         std::printf("x3_moe uniform-slot dequant_h + dequant_rows_h: bitwise OK\n");
         cudaFree(dq_ref); cudaFree(dq_slot); cudaFree(dq_rng_ref); cudaFree(dq_rng_slot); cudaFree(d_slot);
+    }
+
+    {   // Padded slots (x3_record.hpp): a strided bank whose slots hold different widths, 1.0 bpw included. Every launch
+        // equals the descriptor bank of the same experts bit for bit, whatever slot an expert sits in; every K1.0 output
+        // is also checked against a host GEMV of its dequantised weights.
+        constexpr int KH[E] = {2, 5, 3, 4, 2, 5};
+        const int slot_of[E] = {4, 0, 5, 2, 1, 3};
+        for (const auto & dims : {std::array<int, 2>{512, 1024}, std::array<int, 2>{1024, 512}, std::array<int, 2>{384, 3072}}) {
+            const int rows = dims[0], cols = dims[1];
+            const size_t slot_b = x3_padded_slot_bytes(rows, cols, 40);
+            std::vector<char> recs, slots(size_t(E) * slot_b, char(0x5a));  // the unused tails stay 0x5a
+            std::vector<uint8_t> layouts(E);
+            for (int e = 0; e < E; ++e) {
+                const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), uint32_t(8 * KH[e]), X3_CODEC_MUL1);
+                std::vector<uint16_t> tr(x3_trellis_bytes(rows, cols, rec.words) / 2);
+                for (auto & w : tr) w = uint16_t(lcg() >> 16);
+                std::vector<__half> sc(size_t(rows) + size_t(cols));
+                for (auto & h : sc) h = __float2half(0.5f + std::fabs(rnd()));
+                auto put = [&](const void * p, size_t n) { recs.insert(recs.end(), static_cast<const char *>(p), static_cast<const char *>(p) + n); };
+                put(&rec, sizeof rec); put(tr.data(), tr.size() * 2); put(sc.data(), sc.size() * 2);
+                char * sl = slots.data() + size_t(slot_of[e]) * slot_b;
+                std::memcpy(sl, &rec, sizeof rec);
+                std::memcpy(sl + x3_slot_trellis_offset(rows, cols), tr.data(), tr.size() * 2);
+                std::memcpy(sl + x3_slot_suh_offset(), sc.data(), sc.size() * 2);
+                layouts[size_t(slot_of[e])] = uint8_t(KH[e]);
+            }
+            size_t got_slot = 0;
+            check(wf->expert_slot_layout(GGML_X3, rows, cols, slot_b, got_slot) && got_slot == slot_b, "padded slot layout");
+            wf->validate_expert_slot(slots.data(), slot_b, rows, cols);
+            wf->warm_expert_bank(rows, cols, slot_b);
+            const Mat ref = wf->load(recs, rows * E, cols, upload, s);
+            char * d_slots = up(slots);
+            Mat bank{d_slots, GGML_X3, rows * E, cols, nullptr, wf, nullptr, uint32_t(slot_b)};
+            bank.slot_layouts = layouts.data();
+            check(!wf->can_expert_matvec2(bank, bank, rows), "padded banks are not paired into one pass");
+            __half * wd; ck(cudaMalloc(&wd, size_t(E) * rows * cols * 2));
+            wf->dequant_h(ref, wd, s); ck(cudaStreamSynchronize(s));
+            const auto W = down(wd, size_t(E) * rows * cols);
+            for (int per_slot = 0; per_slot < 2; ++per_slot)
+                for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 12}) {
+                    std::vector<int> er(size_t(n) * topk), sr(er.size());
+                    for (size_t i = 0; i < er.size(); ++i) {
+                        er[i] = n > 1 && i % 7 == 3 ? -1 : int((i * 5 + size_t(n)) % E);  // some assignments belong to another launch
+                        sr[i] = er[i] < 0 ? -1 : slot_of[er[i]];
+                    }
+                    const size_t el = er.size() * size_t(rows);
+                    std::vector<__half> x((per_slot ? er.size() : size_t(n)) * size_t(cols));
+                    for (auto & v : x) v = __float2half(rnd());
+                    __half * dx = up(x); int * de = up(er), * ds = up(sr);
+                    __nv_bfloat16 * y0, * y1; ck(cudaMalloc(&y0, el * 2)); ck(cudaMalloc(&y1, el * 2));
+                    ck(cudaMemsetAsync(y0, 0xA5, el * 2, s)); ck(cudaMemsetAsync(y1, 0xA5, el * 2, s));
+                    wf->expert_matvec(ref, dx, y0, rows, de, n, topk, per_slot != 0, s);
+                    wf->expert_matvec(bank, dx, y1, rows, ds, n, topk, per_slot != 0, s);
+                    ck(cudaStreamSynchronize(s));
+                    const auto a = down(y0, el), b = down(y1, el);
+                    check(!std::memcmp(a.data(), b.data(), el * 2), "padded bank matvec == descriptor bank, n = " + std::to_string(n));
+                    double e2 = 0, r2 = 0;
+                    for (size_t i = 0; i < er.size(); ++i) {
+                        if (er[i] < 0 || KH[er[i]] != 2) continue;
+                        const __half * xi = x.data() + (per_slot ? i : i / topk) * size_t(cols);
+                        for (int r = 0; r < rows; ++r) {
+                            double w = 0;
+                            for (int c = 0; c < cols; ++c) w += double(__half2float(W[(size_t(er[i]) * rows + r) * cols + c])) * __half2float(xi[c]);
+                            const double d = double(__bfloat162float(b[i * size_t(rows) + size_t(r)])) - w;
+                            e2 += d * d; r2 += w * w;
+                        }
+                    }
+                    if (r2 > 0) check(std::sqrt(e2 / r2) < 1e-2, "K1.0 expert matvec vs host GEMV");
+                    cudaFree(dx); cudaFree(de); cudaFree(ds); cudaFree(y0); cudaFree(y1);
+                }
+            // prompt path: narrow and wide passes for every width; layouts given, absent (read from the slots), device counts
+            const int cnt_e[E] = {75, 1, 48, 33, 17, 64}, cap = 75;
+            int total = 0;
+            std::vector<int> ce(E), cs(E), ge(size_t(E) * cap, -1), gs(ge);
+            for (int e = 0; e < E; ++e) {
+                ce[size_t(e)] = cs[size_t(slot_of[e])] = cnt_e[e];
+                for (int i = 0; i < cnt_e[e]; ++i) ge[size_t(e) * cap + i] = gs[size_t(slot_of[e]) * cap + i] = total++;
+            }
+            std::vector<__half> x(size_t(total) * cols);
+            for (auto & v : x) v = __float2half(rnd());
+            __half * dx = up(x); int * dge = up(ge), * dgs = up(gs), * dcs = up(cs);
+            const size_t el = size_t(total) * rows;
+            __nv_bfloat16 * y; ck(cudaMalloc(&y, el * 2));
+            auto gemm = [&](const Mat & m, const int * dc, const int * hc, const int * dg) {
+                ck(cudaMemsetAsync(y, 0xA5, el * 2, s));
+                check(hc ? wf->expert_gemm_with_host_counts(m, dx, y, rows, dc, hc, dg, cap, E, 1, true, s)
+                         : wf->expert_gemm(m, dx, y, rows, dc, dg, cap, E, 1, true, s), "padded bank expert_gemm");
+                ck(cudaStreamSynchronize(s));
+                wf->check_expert_slots();
+                return down(y, el);
+            };
+            const auto want = gemm(ref, nullptr, ce.data(), dge);
+            Mat unnamed = bank;
+            unnamed.slot_layouts = nullptr;
+            auto same = [&](const std::vector<__nv_bfloat16> & g) { return !std::memcmp(g.data(), want.data(), el * 2); };
+            check(same(gemm(bank, nullptr, cs.data(), dgs)), "padded bank gemm, layouts from the caller");
+            check(same(gemm(unnamed, nullptr, cs.data(), dgs)), "padded bank gemm, layouts read from the slots");
+            check(same(gemm(bank, dcs, nullptr, dgs)), "padded bank gemm, device counts");
+
+            // A slot that changed under the caller's table, and a slot with no record: reported, never silent.
+            auto throws = [&](auto && fn) { try { fn(); } catch (const std::exception &) { return true; } return false; };
+            if (rows % x3::XW_PMOE_COLS == 0) {
+                auto stale = layouts;
+                std::swap(stale[size_t(slot_of[0])], stale[size_t(slot_of[1])]);
+                Mat m = bank;
+                m.slot_layouts = stale.data();
+                check(throws([&] { (void) gemm(m, nullptr, cs.data(), dgs); }), "a stale layout table is detected");
+                check(same(gemm(bank, nullptr, cs.data(), dgs)), "the bank still works after the report");
+            }
+            ck(cudaMemsetAsync(d_slots + size_t(slot_of[2]) * slot_b, 0, sizeof(X3Record), s));
+            check(throws([&] { (void) gemm(unnamed, nullptr, cs.data(), dgs); }), "expert_gemm refuses a slot without a record");
+            int * d1 = up(std::vector<int>{slot_of[2], slot_of[0]});
+            wf->expert_matvec(bank, dx, y, rows, d1, 1, topk, false, s);
+            ck(cudaStreamSynchronize(s));
+            check(throws([&] { wf->check_expert_slots(); }), "expert_matvec reports a slot without a record");
+            check(!throws([&] { wf->check_expert_slots(); }), "a report is given once");
+            std::printf("x3_moe padded slots %dx%d: matvec n = 1..12, gemm and wrong-slot reports checked\n", rows, cols);
+            cudaFree(dx); cudaFree(dge); cudaFree(dgs); cudaFree(dcs); cudaFree(y); cudaFree(d_slots); cudaFree(wd); cudaFree(d1);
+        }
     }
 
     std::printf(ok ? "x3_moe: OK\n" : "x3_moe: FAILED\n");

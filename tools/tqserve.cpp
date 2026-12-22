@@ -1,3 +1,4 @@
+#include "engine/registry.hpp"
 #include "tokenizer_path.hpp"
 #include "auto_drafter.hpp"
 #include "serve/http.hpp"
@@ -18,6 +19,7 @@
 #include "tqsense.hpp"
 #include "flags_gen.hpp"
 #if TQLLM_WITH_CUDA
+#include "device_free_cuda.hpp"
 #include "kv_format.hpp"
 #include "models/qwen/qwen35/pplx_embed.hpp"
 #include "plugin_format.hpp"
@@ -449,9 +451,7 @@ int main(int argc, char ** argv) {
     tqllm::check_env_flags("tqserve");
 #if TQLLM_WITH_CUDA
     tqserve::free_mb_probe() = [] {  // CUDA only: Metal has no free-memory query, and a fake "0 MB" misled (issue #24)
-        size_t free = 0, total = 0;
-        cudaMemGetInfo(&free, &total);
-        return free >> 20;
+        return tqllm::driver_free_bytes() >> 20;
     };
 #endif
     std::string model_dir, model_path, tokenizer_path, host = "127.0.0.1", name = "tqllm";
@@ -610,6 +610,9 @@ int main(int argc, char ** argv) {
         if (state_port && state_port == port && (state_host == host || state_host == "0.0.0.0" || host == "0.0.0.0"))
             throw std::invalid_argument("--state-listen must not be the API address");
 
+        // the pictures' encoder and the embedding model load without a tqllm::Model, so the limit starts here
+        (void) tqllm::engines();
+        const tqllm::VramBudget vram_budget(size_t(std::max(0L, engine.vram_budget_mb)) << 20);
         std::cerr << "tqserve: loading model from " << model_path << "\n";
         tqllm::Tokenizer tokenizer;
         tokenizer.load(tokenizer_path);
@@ -751,15 +754,26 @@ int main(int argc, char ** argv) {
             model_arch = arch;
             const std::string hkey = arch + ".embedding_length";
             const uint32_t hidden = hdr.has(hkey) ? uint32_t(hdr.num(hkey)) : 0;
-            if (tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np,
-                                           tqllm::fitq::is_fitq_source(model_path))) {
+            const bool fitq = tqllm::fitq::is_fitq_source(model_path);
+#if TQLLM_WITH_CUDA
+            const bool images = bool(vis.enc);
+#else
+            const bool images = false;
+#endif
+            const auto wanted = [&](bool with_images) {
+                return tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np, fitq, with_images, !drafter_keep_mtp);
+            };
+            if (wanted(images)) {
                 const auto & f = *tqllm::auto_drafter_for(arch, hidden);
                 if (auto d = tqllm::auto_drafter_path(model_path, f); !d.empty()) {
                     engine.draft_model = d;
                     engine.draft_keep_mtp = drafter_keep_mtp;
                     std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " for greedy requests, the MTP head for sampled ones" : "")
                               << " (--drafter auto|dflash2|mtp to change)\n";
+                    if (images) std::cerr << "tqserve: --drafter dflash2 with --mmproj: image requests are refused (leave the option out to use images)\n";
                 }
+            } else if (images && wanted(false)) {
+                std::cerr << "tqserve: image input is on: the model's own MTP head drafts (--drafter dflash2: faster text, but image requests are refused)\n";
             } else if (engine.draft_model.empty() && !no_auto_draft && tqllm::auto_drafter_arch_known(arch) &&
                        !tqllm::auto_drafter_for(arch, hidden)) {
                 std::cerr << "tqserve: no default DFlash2 drafter for this model size (" << arch << ", hidden " << hidden
