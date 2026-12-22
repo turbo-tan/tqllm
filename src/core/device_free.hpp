@@ -147,7 +147,7 @@ inline std::atomic<size_t> & vram_ceiling() {
     static std::atomic<size_t> bytes{0};
     return bytes;
 }
-// What a backend must read before the first allocation under a ceiling (device_free_cuda.hpp sets it).
+// What a backend must read before the first allocation under a ceiling (builtin_cuda.cpp sets it with the engines).
 inline void (*& on_vram_ceiling())() {
     static void (*start)() = nullptr;
     return start;
