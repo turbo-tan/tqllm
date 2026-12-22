@@ -311,6 +311,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
 NemoChonkCuda::~NemoChonkCuda() {
     const NemoChonkScopedDevice dev_guard(owner_dev);
     drain_streams();
+    clear_decode_graphs(true);
     mm_img_host.clear();
     dsa_idx_scores_mem.reset();
     gumbel_sampler.reset();
@@ -1108,6 +1109,7 @@ void NemoChonkCuda::allocate_state() {
     slab_alloc_active = false;
     slab_cursor.close_slab();
     active_slab_base = nullptr;
+    init_decode_graphs();
 }
 
 void NemoChonkCuda::reset_recurrent_state() {
@@ -1168,6 +1170,7 @@ void NemoChonkCuda::ensure_verify_snapshots() {
 void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     const size_t need = size_t(n) * size_t(seq_len);
     if (need <= dsa_idx_scores_cap) return;
+    clear_decode_graphs();
     const bool lazy_kv = dsa_kv.lazy() || dsa_ik_kv.lazy();
     const size_t alloc_n = nemochonk_indexer_scores_elems(n, seq_len, capacity, chunk, kNemoChonkIdxChunk, lazy_kv);
     if (dsa_idx_scores_mem) {

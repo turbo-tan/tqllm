@@ -77,11 +77,13 @@ __device__ __forceinline__ uint32_t block_excl_scan_256_bit(int bit, uint32_t * 
 __global__ void dsa_kv_write_k(const float * __restrict__ k_in, const float * __restrict__ v_in,
                                const float * __restrict__ ik_in,
                                __nv_bfloat16 * __restrict__ k_cache, __nv_bfloat16 * __restrict__ v_cache,
-                               __nv_bfloat16 * __restrict__ ik_cache, int head_dim, int idx_dim, int pos, int n) {
+                               __nv_bfloat16 * __restrict__ ik_cache, int head_dim, int idx_dim,
+                               int pos, int n, const int * __restrict__ d_pos) {
     const int t = blockIdx.y;
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
-    const size_t dst_pos = size_t(pos + t);
+    const int base_pos = d_pos ? *d_pos : pos;
+    const size_t dst_pos = size_t(base_pos + t);
     if (d < head_dim) {
         k_cache[dst_pos * size_t(head_dim) + d] = __float2bfloat16_rn(k_in[size_t(t) * size_t(head_dim) + d]);
         v_cache[dst_pos * size_t(head_dim) + d] = __float2bfloat16_rn(v_in[size_t(t) * size_t(head_dim) + d]);
@@ -95,13 +97,15 @@ __global__ void dsa_kv_write_k(const float * __restrict__ k_in, const float * __
 template <bool kSparse>
 __global__ void dsa_mqa_k(const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k_cache,
                           const __nv_bfloat16 * __restrict__ v_cache, const int * __restrict__ topk_ids,
-                          float * __restrict__ out, int n_head, int head_dim, int pos, int top_k, float scale) {
+                          float * __restrict__ out, int n_head, int head_dim, int pos, int top_k, float scale,
+                          const int * __restrict__ d_pos) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
     const int warp = threadIdx.x >> 5;  // 0..3
     const int lane = threadIdx.x & 31;  // 0..31
 
-    const int valid_len = pos + t + 1;
+    const int base_pos = d_pos ? *d_pos : pos;
+    const int valid_len = base_pos + t + 1;
     const bool use_sparse = kSparse && (valid_len > top_k);
     const int n_sel = use_sparse ? top_k : valid_len;
     const int * sel_row = use_sparse ? (topk_ids + size_t(t) * size_t(top_k)) : nullptr;
@@ -189,14 +193,15 @@ __global__ void __launch_bounds__(256) dsa_mqa_16x256_k(
         const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k_cache,
         const __nv_bfloat16 * __restrict__ v_cache, const int * __restrict__ topk_ids,
         float * __restrict__ out, float * __restrict__ split_buf,
-        int n_head, int pos, int top_k, int splits, float scale) {
+        int n_head, int pos, int top_k, int splits, float scale, const int * __restrict__ d_pos) {
     const int sp = kSplit ? int(blockIdx.x) : 0;
     const int t = int(blockIdx.y);
     const int hg = kSplit ? int(blockIdx.z) : int(blockIdx.x);
     const int warp = threadIdx.x >> 5;  // 0..7
     const int lane = threadIdx.x & 31;  // 0..31
 
-    const int valid_len = pos + t + 1;
+    const int base_pos = d_pos ? *d_pos : pos;
+    const int valid_len = base_pos + t + 1;
     const bool use_sparse = kSparse && (valid_len > top_k);
     const int n_sel = use_sparse ? top_k : valid_len;
     const int * sel_row = use_sparse ? (topk_ids + size_t(t) * size_t(top_k)) : nullptr;
@@ -394,10 +399,10 @@ template <bool kSparse, int kHeads>
 __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_tc_k(
         const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k_cache,
         const __nv_bfloat16 * __restrict__ v_cache, const int * __restrict__ topk_ids,
-        float * __restrict__ out, int n_head, int pos, int top_k, float scale) {
+        float * __restrict__ out, int n_head, int pos, int top_k, float scale, const int * __restrict__ d_pos) {
 #if TQLLM_SM70_PATH
     (void)q; (void)k_cache; (void)v_cache; (void)topk_ids; (void)out;
-    (void)n_head; (void)pos; (void)top_k; (void)scale;
+    (void)n_head; (void)pos; (void)top_k; (void)scale; (void)d_pos;
     tqllm_dev::sm70::no_tensor_mma();
 #else
     static_assert(kHeads == 16 || kHeads == 32, "dsa_mqa_16x256_tc_k supports kHeads in {16, 32}");
@@ -421,7 +426,7 @@ __global__ void __launch_bounds__(kHeads * 8) dsa_mqa_16x256_tc_k(
     const int r0 = wm * 16 + g;
     const int r1 = r0 + 8;
 
-    const int valid_len = pos + t + 1;
+    const int valid_len = (d_pos ? *d_pos : pos) + t + 1;
     const bool use_sparse = kSparse && (valid_len > top_k);
     const int n_sel = use_sparse ? top_k : valid_len;
     const int * sel_row = use_sparse ? (topk_ids + size_t(t) * size_t(top_k)) : nullptr;
@@ -602,7 +607,8 @@ template <int kIdxH, int kTileT>
 __global__ void __launch_bounds__(128) dsa_indexer_scores_128_k(
         const float * __restrict__ iq, const float * __restrict__ iw,
         const __nv_bfloat16 * __restrict__ ik_cache, float * __restrict__ scores_buf,
-        int pos, int n, int seq_len) {
+        int pos, int n, int seq_len, const int * __restrict__ d_pos) {
+    const int base_pos = d_pos ? *d_pos : pos;
     const int t0 = int(blockIdx.y) * kTileT;
     const int nt = min(kTileT, n - t0);
     const int warp = threadIdx.x >> 5;  // 0..3
@@ -623,7 +629,7 @@ __global__ void __launch_bounds__(128) dsa_indexer_scores_128_k(
     __syncthreads();
 
     if (j >= seq_len) return;
-    if (j > pos + t0 + nt - 1) {
+    if (j > base_pos + t0 + nt - 1) {
         if (lane == 0) {
             for (int t = 0; t < nt; ++t) scores_buf[size_t(t0 + t) * size_t(seq_len) + size_t(j)] = kNegInf;
         }
@@ -637,7 +643,7 @@ __global__ void __launch_bounds__(128) dsa_indexer_scores_128_k(
     const float2 f23 = __bfloat1622float2(b23);
 
     for (int t = 0; t < nt; ++t) {
-        if (j > pos + t0 + t) {
+        if (j > base_pos + t0 + t) {
             if (lane == 0) scores_buf[size_t(t0 + t) * size_t(seq_len) + size_t(j)] = kNegInf;
             continue;
         }
@@ -816,7 +822,9 @@ __global__ void __launch_bounds__(256) dsa_indexer_scores_tc128_k(
 // Coalesced warp-per-key generic indexer scoring for arbitrary (idx_n_head, idx_dim <= 512).
 __global__ void dsa_indexer_scores_generic_k(const float * __restrict__ iq, const float * __restrict__ iw,
                                              const __nv_bfloat16 * __restrict__ ik_cache, float * __restrict__ scores_buf,
-                                             int idx_n_head, int idx_dim, int pos, int seq_len) {
+                                             int idx_n_head, int idx_dim, int pos, int seq_len,
+                                             const int * __restrict__ d_pos) {
+    const int base_pos = d_pos ? *d_pos : pos;
     const int t = int(blockIdx.y);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -835,7 +843,7 @@ __global__ void dsa_indexer_scores_generic_k(const float * __restrict__ iq, cons
     __syncthreads();
 
     if (j >= seq_len) return;
-    if (j > pos + t) {
+    if (j > base_pos + t) {
         if (lane == 0) scores_buf[size_t(t) * size_t(seq_len) + size_t(j)] = kNegInf;
         return;
     }
@@ -896,10 +904,11 @@ __device__ __forceinline__ void radix_reduce_bins_256(const uint32_t * __restric
 // Produces exact ascending key indices matching std::stable_sort tie-breaking.
 __global__ void __launch_bounds__(256) dsa_select_topk_1b_k(const float * __restrict__ scores_buf,
                                                             int * __restrict__ topk_ids,
-                                                            int pos, int seq_len, int top_k) {
+                                                            int pos, int seq_len, int top_k,
+                                                            const int * __restrict__ d_pos) {
     const int t = blockIdx.x;
     const int tx = threadIdx.x;  // 0..255
-    const int valid = pos + t + 1;
+    const int valid = (d_pos ? *d_pos : pos) + t + 1;
     int * out_row = topk_ids + size_t(t) * size_t(top_k);
 
     if (valid <= top_k) {
@@ -996,7 +1005,7 @@ __global__ void dsa_topk_zero_hist_k(uint32_t * __restrict__ scratch) {
 template <int kPass>
 __global__ void __launch_bounds__(256) dsa_topk_mb_hist_k(const float * __restrict__ scores_buf,
                                                           uint32_t * __restrict__ scratch,
-                                                          int pos, int seq_len) {
+                                                          int pos, int seq_len, const int * __restrict__ d_pos) {
     constexpr int kShift = (kPass == 0) ? 21 : (kPass == 1) ? 10 : 0;
     constexpr int kNbins = (kPass == 2) ? 1024 : 2048;
     constexpr uint32_t kBinMask = uint32_t(kNbins - 1);
@@ -1005,7 +1014,7 @@ __global__ void __launch_bounds__(256) dsa_topk_mb_hist_k(const float * __restri
     const int b = blockIdx.x;
     const int t = blockIdx.y;
     const int tx = threadIdx.x;
-    const int valid = pos + t + 1;
+    const int valid = (d_pos ? *d_pos : pos) + t + 1;
     const int chunk_sz = (valid + kDsaTopkBlocks - 1) / kDsaTopkBlocks;
     const int b_lo = b * chunk_sz;
     const int b_hi = min(valid, b_lo + chunk_sz);
@@ -1063,11 +1072,11 @@ __global__ void __launch_bounds__(256) dsa_topk_mb_reduce_k(uint32_t * __restric
 
 __global__ void __launch_bounds__(256) dsa_topk_mb_count_k(const float * __restrict__ scores_buf,
                                                            uint32_t * __restrict__ scratch,
-                                                           int pos, int seq_len) {
+                                                           int pos, int seq_len, const int * __restrict__ d_pos) {
     const int b = blockIdx.x;
     const int t = blockIdx.y;
     const int tx = threadIdx.x;
-    const int valid = pos + t + 1;
+    const int valid = (d_pos ? *d_pos : pos) + t + 1;
     const int chunk_sz = (valid + kDsaTopkBlocks - 1) / kDsaTopkBlocks;
     const int b_lo = b * chunk_sz;
     const int b_hi = min(valid, b_lo + chunk_sz);
@@ -1133,11 +1142,12 @@ __global__ void dsa_topk_mb_scan_k(uint32_t * __restrict__ scratch) {
 __global__ void __launch_bounds__(256) dsa_topk_mb_scatter_k(const float * __restrict__ scores_buf,
                                                              const uint32_t * __restrict__ scratch,
                                                              int * __restrict__ topk_ids,
-                                                             int pos, int seq_len, int top_k) {
+                                                             int pos, int seq_len, int top_k,
+                                                             const int * __restrict__ d_pos) {
     const int b = blockIdx.x;
     const int t = blockIdx.y;
     const int tx = threadIdx.x;
-    const int valid = pos + t + 1;
+    const int valid = (d_pos ? *d_pos : pos) + t + 1;
     const int chunk_sz = (valid + kDsaTopkBlocks - 1) / kDsaTopkBlocks;
     const int b_lo = b * chunk_sz;
     const int b_hi = min(valid, b_lo + chunk_sz);
@@ -1180,14 +1190,17 @@ __global__ void __launch_bounds__(256) dsa_topk_mb_scatter_k(const float * __res
 template <bool kSparse>
 void launch_dsa_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                     const int * topk_ids, float * out, int n_head, int head_dim, int pos, int n,
-                    int top_k, float scale, cudaStream_t s, float * split_scratch, const char * tag) {
+                    int top_k, float scale, cudaStream_t s, float * split_scratch, const char * tag,
+                    const int * d_pos = nullptr, int max_sel_override = 0) {
     if (n <= 0 || n_head <= 0) return;
     if (head_dim < 1 || head_dim > 512)
         throw std::invalid_argument(std::string("nemochonk: ") + tag + " head_dim out of range [1, 512]");
 
     if ((n_head % 16) == 0 && head_dim == 256) {
         const unsigned n_groups = unsigned(n_head / 16);
-        const int max_sel = kSparse ? ((pos + n > top_k) ? top_k : (pos + n)) : (pos + n);
+        const int max_sel = (max_sel_override > 0)
+                                ? max_sel_override
+                                : (kSparse ? ((pos + n > top_k) ? top_k : (pos + n)) : (pos + n));
         const bool use_split = (split_scratch != nullptr && n <= kDsaMqaMaxSplitTokens && max_sel >= 512);
         if (use_split) {
             int splits = (n <= 2) ? 16 : (n <= 4) ? 12 : 8;
@@ -1195,7 +1208,7 @@ void launch_dsa_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
             splits = std::max(2, std::min(splits, max_sel / 64));
             const dim3 grid{unsigned(splits), unsigned(n), n_groups};
             dsa_mqa_16x256_k<kSparse, true><<<grid, 256, 0, s>>>(
-                q, k_cache, v_cache, topk_ids, out, split_scratch, n_head, pos, top_k, splits, scale);
+                q, k_cache, v_cache, topk_ids, out, split_scratch, n_head, pos, top_k, splits, scale, d_pos);
             check_attn_launch(tag);
             dsa_mqa_16x256_merge_k<<<dim3(unsigned(n_head), unsigned(n)), 256, 0, s>>>(
                 split_scratch, out, n_head, splits);
@@ -1205,23 +1218,23 @@ void launch_dsa_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
         if (n > kDsaMqaMaxSplitTokens && tqllm::has_mma_m16n8()) {
             if ((n_head % 32) == 0) {
                 dsa_mqa_16x256_tc_k<kSparse, 32><<<dim3(unsigned(n_head / 32), unsigned(n)), 256, 0, s>>>(
-                    q, k_cache, v_cache, topk_ids, out, n_head, pos, top_k, scale);
+                    q, k_cache, v_cache, topk_ids, out, n_head, pos, top_k, scale, d_pos);
             } else {
                 dsa_mqa_16x256_tc_k<kSparse, 16><<<dim3(n_groups, unsigned(n)), 128, 0, s>>>(
-                    q, k_cache, v_cache, topk_ids, out, n_head, pos, top_k, scale);
+                    q, k_cache, v_cache, topk_ids, out, n_head, pos, top_k, scale, d_pos);
             }
             check_attn_launch(tag);
             return;
         }
         dsa_mqa_16x256_k<kSparse, false><<<dim3(n_groups, unsigned(n)), 256, 0, s>>>(
-            q, k_cache, v_cache, topk_ids, out, nullptr, n_head, pos, top_k, 1, scale);
+            q, k_cache, v_cache, topk_ids, out, nullptr, n_head, pos, top_k, 1, scale, d_pos);
         check_attn_launch(tag);
         return;
     }
 
     const dim3 grid{unsigned(n_head), unsigned(n)};
     const size_t smem = size_t(4 * head_dim) * sizeof(float);
-    dsa_mqa_k<kSparse><<<grid, 128, smem, s>>>(q, k_cache, v_cache, topk_ids, out, n_head, head_dim, pos, top_k, scale);
+    dsa_mqa_k<kSparse><<<grid, 128, smem, s>>>(q, k_cache, v_cache, topk_ids, out, n_head, head_dim, pos, top_k, scale, d_pos);
     check_attn_launch(tag);
 }
 
@@ -1229,28 +1242,28 @@ void launch_dsa_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_b
 
 void dsa_kv_write(const float * k_in, const float * v_in, const float * ik_in,
                   __nv_bfloat16 * k_cache, __nv_bfloat16 * v_cache, __nv_bfloat16 * ik_cache,
-                  int head_dim, int idx_dim, int pos, int n, cudaStream_t s) {
+                  int head_dim, int idx_dim, int pos, int n, cudaStream_t s, const int * d_pos) {
     if (n <= 0) return;
     const int width = (head_dim > idx_dim) ? head_dim : idx_dim;
     const int threads = 256;
     const dim3 grid((width + threads - 1) / threads, n);
-    dsa_kv_write_k<<<grid, threads, 0, s>>>(k_in, v_in, ik_in, k_cache, v_cache, ik_cache, head_dim, idx_dim, pos, n);
+    dsa_kv_write_k<<<grid, threads, 0, s>>>(k_in, v_in, ik_in, k_cache, v_cache, ik_cache, head_dim, idx_dim, pos, n, d_pos);
     check_attn_launch("dsa_kv_write");
 }
 
 void dsa_dense_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                    float * out, int n_head, int head_dim, int pos, int n, float scale, cudaStream_t s,
-                   float * split_scratch) {
+                   float * split_scratch, const int * d_pos, int max_sel_override) {
     launch_dsa_mqa<false>(q, k_cache, v_cache, nullptr, out, n_head, head_dim, pos, n, 0, scale, s,
-                          split_scratch, "dsa_dense_mqa");
+                          split_scratch, "dsa_dense_mqa", d_pos, max_sel_override);
 }
 
 void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * ik_cache,
                       float * scores_buf, int * topk_ids,
                       int idx_n_head, int idx_dim, int pos, int n, int top_k, cudaStream_t s,
-                      uint32_t * topk_scratch) {
+                      uint32_t * topk_scratch, const int * d_pos, int seq_stride, int force_use_mb) {
     if (n <= 0 || top_k <= 0) return;
-    const int seq_len = pos + n;
+    const int seq_len = (seq_stride > 0) ? seq_stride : (pos + n);
     // Keep decode & speculative verify (n <= kDsaMqaMaxSplitTokens = 8) on FP32 query scoring so verify
     // selects bit-identical top-K keys to single-token decode; use BF16 Tensor Cores for prefill (n > 8).
     const bool use_tc = (n > kDsaMqaMaxSplitTokens) &&
@@ -1267,38 +1280,41 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
         const int nt_max = (n < 8) ? n : 8;
         const size_t smem = size_t(nt_max * (4 * 128 + 4)) * sizeof(float);
         const dim3 grid(unsigned((seq_len + 3) / 4), unsigned((n + 7) / 8));
-        dsa_indexer_scores_128_k<4, 8><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len);
+        dsa_indexer_scores_128_k<4, 8><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
         check_attn_launch("dsa_indexer_scores_128x4");
     } else if (idx_dim == 128 && idx_n_head == 8) {
         const int nt_max = (n < 4) ? n : 4;
         const size_t smem = size_t(nt_max * (8 * 128 + 8)) * sizeof(float);
         const dim3 grid(unsigned((seq_len + 3) / 4), unsigned((n + 3) / 4));
-        dsa_indexer_scores_128_k<8, 4><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len);
+        dsa_indexer_scores_128_k<8, 4><<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, pos, n, seq_len, d_pos);
         check_attn_launch("dsa_indexer_scores_128x8");
     } else {
         const size_t smem = size_t(idx_n_head * idx_dim + idx_n_head) * sizeof(float);
         if (smem > 48u * 1024u)
             throw std::invalid_argument("nemochonk: dsa_indexer_topk shared memory exceeds 48 KiB");
         const dim3 grid(unsigned((seq_len + 3) / 4), unsigned(n));
-        dsa_indexer_scores_generic_k<<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, idx_n_head, idx_dim, pos, seq_len);
+        dsa_indexer_scores_generic_k<<<grid, 128, smem, s>>>(iq, iw, ik_cache, scores_buf, idx_n_head, idx_dim, pos, seq_len, d_pos);
         check_attn_launch("dsa_indexer_scores");
     }
 
-    if (topk_scratch != nullptr && pos + 1 > top_k && (seq_len > 16384 || (n <= 8 && seq_len > 4096))) {
+    const bool use_mb = (force_use_mb >= 0)
+                            ? (topk_scratch != nullptr && force_use_mb != 0)
+                            : (topk_scratch != nullptr && pos + 1 > top_k && (seq_len > 16384 || (n <= 8 && seq_len > 4096)));
+    if (use_mb) {
         const dim3 mb_grid{unsigned(kDsaTopkBlocks), unsigned(n)};
         dsa_topk_zero_hist_k<<<unsigned(n), 256, 0, s>>>(topk_scratch);
-        dsa_topk_mb_hist_k<0><<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, pos, seq_len);
+        dsa_topk_mb_hist_k<0><<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, pos, seq_len, d_pos);
         dsa_topk_mb_reduce_k<0><<<unsigned(n), 256, 0, s>>>(topk_scratch, top_k);
-        dsa_topk_mb_hist_k<1><<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, pos, seq_len);
+        dsa_topk_mb_hist_k<1><<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, pos, seq_len, d_pos);
         dsa_topk_mb_reduce_k<1><<<unsigned(n), 256, 0, s>>>(topk_scratch, top_k);
-        dsa_topk_mb_hist_k<2><<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, pos, seq_len);
+        dsa_topk_mb_hist_k<2><<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, pos, seq_len, d_pos);
         dsa_topk_mb_reduce_k<2><<<unsigned(n), 256, 0, s>>>(topk_scratch, top_k);
-        dsa_topk_mb_count_k<<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, pos, seq_len);
+        dsa_topk_mb_count_k<<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, pos, seq_len, d_pos);
         dsa_topk_mb_scan_k<<<unsigned(n), 32, 0, s>>>(topk_scratch);
-        dsa_topk_mb_scatter_k<<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, topk_ids, pos, seq_len, top_k);
+        dsa_topk_mb_scatter_k<<<mb_grid, 256, 0, s>>>(scores_buf, topk_scratch, topk_ids, pos, seq_len, top_k, d_pos);
         check_attn_launch("dsa_select_topk_mb");
     } else {
-        dsa_select_topk_1b_k<<<unsigned(n), 256, 0, s>>>(scores_buf, topk_ids, pos, seq_len, top_k);
+        dsa_select_topk_1b_k<<<unsigned(n), 256, 0, s>>>(scores_buf, topk_ids, pos, seq_len, top_k, d_pos);
         check_attn_launch("dsa_select_topk");
     }
 }
@@ -1306,9 +1322,9 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
 void dsa_sparse_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                     const int * topk_ids, float * out,
                     int n_head, int head_dim, int pos, int n, int top_k, float scale, cudaStream_t s,
-                    float * split_scratch) {
+                    float * split_scratch, const int * d_pos, int max_sel_override) {
     launch_dsa_mqa<true>(q, k_cache, v_cache, topk_ids, out, n_head, head_dim, pos, n, top_k, scale, s,
-                         split_scratch, "dsa_sparse_mqa");
+                         split_scratch, "dsa_sparse_mqa", d_pos, max_sel_override);
 }
 
 }  // namespace tqllm::nemochonk_cuda

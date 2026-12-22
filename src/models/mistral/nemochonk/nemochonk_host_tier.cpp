@@ -426,6 +426,7 @@ void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
     if (!drain_streams()) {
         throw std::runtime_error(std::string("nemochonk: CUDA stream drain failed ") + what);
     }
+    clear_decode_graphs();
     if (host_tier_enabled_in_bank) {
         // Clear policy flags before calling set_host_tier(nullptr) because MixedExpertCache resets
         // s.tier = nullptr even if cudaStreamSynchronize() fails and throws.
@@ -487,6 +488,7 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
         host_tier_model_experts_b, host_ram_bytes(), high_ht_cap);
 
     // Commit tier + bank state BEFORE exposing policy flags so a throw never leaves stale flags active.
+    clear_decode_graphs();
     host_tier->set_frequency_admission(true_partial_ram);
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/eff_cb,
                         /*scan_bypass=*/true_partial_ram, /*decode_exclusive=*/eff_decode_excl);
@@ -1051,6 +1053,39 @@ void NemoChonkCuda::fail() noexcept {
     mtp.pending_toks.clear();
     pending_async_promotes.clear();
     clear_pending_verify();
+    clear_decode_graphs();
+}
+
+void NemoChonkCuda::preload_full_banks() {
+    if (!bank) return;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
+    const auto t0 = std::chrono::steady_clock::now();
+    constexpr int kBatch = 32;  // bounds the staging memory of one prepare()
+    int layers = 0;
+    for (int mi = 0; mi < n_local_moe; ++mi) {
+        if (!moe_full_slot_of_dev[size_t(mi)] || bank->slots(mi) < cfg.n_expert) continue;
+        std::vector<int> ids;
+        for (int e = 0; e < cfg.n_expert; ++e) {
+            ids.push_back(e);
+            if (int(ids.size()) < kBatch && e + 1 < cfg.n_expert) continue;
+            (void) bank->prepare(mi, ids);
+            bank->wait_misses();
+            synchronize();
+            ids.clear();
+        }
+        ++layers;
+    }
+    if (layers) {
+        std::fprintf(stderr, "nemochonk: loaded every expert of %d of %d MoE layers to the GPU in %.1f s\n", layers, n_local_moe,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+}
+
+bool NemoChonkCuda::bank_full_for_layer(int layer) const {
+    if (!bank || layer < lo || layer >= hi) return false;
+    std::vector<int> slot_of;
+    const int mi = local[size_t(layer - lo)].moe_idx;
+    return mi >= 0 && bank->bank_ready(mi) && bank->full_bank(mi, slot_of);
 }
 
 int NemoChonkCuda::bank_capacity_for_layer(int layer) const {

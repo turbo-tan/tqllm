@@ -298,7 +298,10 @@ void NemoChonkCuda::ensure_kv_mapped(int end_rows) {
                 const size_t deficit = (need_bytes + reserve) - fr;
                 const int shrunk = bank->shrink_to_free(deficit, std::max(cfg.n_expert_used, kv_bank_floor_slots),
                                                         /*preserve_full=*/true);
-                if (shrunk > 0) std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+                if (shrunk > 0) {
+                    std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+                    clear_decode_graphs();
+                }
             }
             map_pair(target_rows);
             cap_unbuilt_to_free();
@@ -317,7 +320,10 @@ void NemoChonkCuda::ensure_kv_mapped(int end_rows) {
         if (fr < min_need + min_keep) {
             const int shrunk = bank->shrink_to_free((min_need + min_keep) - fr,
                                                     cfg.n_expert_used, /*preserve_full=*/false);
-            if (shrunk > 0) std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+            if (shrunk > 0) {
+                std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+                clear_decode_graphs();
+            }
         }
     }
     map_pair(clamped);
@@ -342,7 +348,10 @@ void NemoChonkCuda::shrink_kv_and_regrow(int keep_rows) {
         const size_t keep = std::max(bank_keep_free, kNemoChonkMinDecodeReserve) +
                             remaining_lazy_vram_pad() + unbuilt_floor_bytes();
         const int grown = bank->regrow(keep);
-        if (grown > 0) std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+        if (grown > 0) {
+            std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+            clear_decode_graphs();
+        }
         cap_unbuilt_to_free();
     }
 }
