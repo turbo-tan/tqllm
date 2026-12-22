@@ -253,17 +253,17 @@ void test_vision_images_and_reuse(const std::string &iq_path) {
                   "follow-up return_device_memory rebuilds deferred bank once headroom returns");
             check(ds.cache_stats().drops_oom == drops_oom_before,
                   "follow-up return_device_memory preserves zero OOM bank drops");
-            // drain_idle() also refills any deferred vision_lent layers.
+            // drain_idle() also refills any deferred lent layers.
             const int lent2 = eng->lend_device_memory(size_t(1) << 50);
             check(lent2 > 0 && !ds.banks().lent().empty(), "second lend_device_memory releases banks for drain_idle test");
             eng->drain_idle();
             check(ds.banks().lent().empty() && ds.bank->bank_ready(defer_layer),
-                  "drain_idle rebuilds deferred vision_lent banks");
-            // Zero-slot / unbankable vision_lent entries have nothing to refill and are erased immediately.
+                  "drain_idle rebuilds deferred lent banks");
+            // Zero-slot / unbankable lent entries have nothing to refill and are erased immediately.
             ds.banks().add_lent(ds.bank->layers(), {0});
             eng->return_device_memory();
             check(ds.banks().lent().empty(),
-                  "return_device_memory erases zero-slot vision_lent entries instead of deferring");
+                  "return_device_memory erases zero-slot lent entries instead of deferring");
         }
         eng->set_prompt_images(ims_one_alt);
         const auto t3_after_lend = eng->generate_spec(turn2, 6, -1, nullptr);
