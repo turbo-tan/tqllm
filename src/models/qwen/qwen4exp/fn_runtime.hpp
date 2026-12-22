@@ -314,12 +314,8 @@ template<class T> struct Device {
             cudaGetLastError();
             cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
             if (cudaStreamIsCapturing(nullptr, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
-                int dev = 0;
-                cudaMemPool_t pool = nullptr;
-                if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
-                    cudaDeviceSynchronize();
-                    cudaMemPoolTrimTo(pool, 0);
-                }
+                (void) cudaDeviceSynchronize();
+                (void) tqllm::trim_device_pool();
                 e = cudaMallocAsync(reinterpret_cast<void **>(&p), bytes, nullptr);
             }
         }
