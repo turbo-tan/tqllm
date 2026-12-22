@@ -930,6 +930,57 @@ void test_dsa_dpos_graph_parity() {
     CHECK(cudaStreamDestroy(st) == cudaSuccess);
     std::fprintf(stderr, "nemochonk-cuda: DSA d_pos graph capture+replay parity (1b + mb) OK\n");
 }
+
+void test_gdp_prefill_wide_parity() {
+    using namespace tqllm::nemochonk_cuda;
+    Rng rng(0x6D90F1DE55ull);
+
+    constexpr int H = 24, dk = 128, dv = 64, R = 3, n = 64;
+    const auto q_act = rng.vec(size_t(n) * H * dk, 0.35f);
+    const auto k_act = rng.vec(size_t(n) * R * H * dk, 0.35f);
+    const auto v_act = rng.vec(size_t(n) * R * H * dv, 0.35f);
+    const auto gate_raw = rng.vec(size_t(n) * H * dv, 0.45f);
+    const auto alpha_raw = rng.vec(size_t(n) * H, 0.25f);
+    const auto beta_raw = rng.vec(size_t(n) * R * H, 0.35f);
+    const auto ssm_a = rng.vec(size_t(H), 0.2f);
+    const auto dt_bias = rng.vec(size_t(H), 0.1f);
+    const auto ssm_norm = rng.vec(size_t(H) * dv, 0.5f);
+    const auto state0 = rng.vec(size_t(H) * dk * dv, 0.15f);
+
+    DevBuf<float> dq(q_act.size()), dk_b(k_act.size()), dv_b(v_act.size()), dg(gate_raw.size()),
+        dal(alpha_raw.size()), dbe(beta_raw.size()), da(ssm_a.size()), ddt(dt_bias.size()),
+        dnm(ssm_norm.size()), d_st(state0.size()), d_out(size_t(n) * H * dv);
+    dq.upload(q_act); dk_b.upload(k_act); dv_b.upload(v_act); dg.upload(gate_raw);
+    dal.upload(alpha_raw); dbe.upload(beta_raw); da.upload(ssm_a); ddt.upload(dt_bias); dnm.upload(ssm_norm);
+
+    for (bool hr_order : {false, true}) {
+        set_gdp_prefill_wide_mode(0);
+        d_st.upload(state0);
+        CHECK(cudaMemset(d_out.p, 0, d_out.n * sizeof(float)) == cudaSuccess);
+        gdp_recurrence_mamba2(dq.p, dk_b.p, dv_b.p, dg.p, dal.p, dbe.p, da.p, ddt.p, dnm.p,
+                              d_st.p, d_out.p, H, dk, dv, R, -20.0f, 1e-6f, n, nullptr, hr_order, hr_order);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto ref_st = d_st.download(state0.size());
+        const auto ref_out = d_out.download(size_t(n) * H * dv);
+
+        for (int mode : {1, 2}) {
+            set_gdp_prefill_wide_mode(mode);
+            d_st.upload(state0);
+            CHECK(cudaMemset(d_out.p, 0, d_out.n * sizeof(float)) == cudaSuccess);
+            gdp_recurrence_mamba2(dq.p, dk_b.p, dv_b.p, dg.p, dal.p, dbe.p, da.p, ddt.p, dnm.p,
+                                  d_st.p, d_out.p, H, dk, dv, R, -20.0f, 1e-6f, n, nullptr, hr_order, hr_order);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            const double st_diff = max_diff(ref_st, d_st.download(state0.size()));
+            const double out_diff = max_diff(ref_out, d_out.download(size_t(n) * H * dv));
+            std::fprintf(stderr, "nemochonk-cuda: GDP prefill wide hr=%d mode=%d st_diff=%.3e out_diff=%.3e\n",
+                         int(hr_order), mode, st_diff, out_diff);
+            CHECK(st_diff < 1e-5);
+            CHECK(out_diff < 1e-5);
+        }
+    }
+    set_gdp_prefill_wide_mode(0);
+    std::fprintf(stderr, "nemochonk-cuda: GDP prefill wide mode 1/2 parity OK\n");
+}
 }  // namespace
 
 void run_nemochonk_dsa_tc_tests() {
@@ -941,4 +992,5 @@ void run_nemochonk_dsa_tc_tests() {
     test_double_buffered_pinned_upload();
     test_gdp_prefill_conv_state_order();
     test_dsa_dpos_graph_parity();
+    test_gdp_prefill_wide_parity();
 }

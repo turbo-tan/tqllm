@@ -1,6 +1,8 @@
 #include "nemochonk_kernels.cuh"
 #include "common_kernels.cuh"
+#include "debug.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -478,6 +480,150 @@ __global__ void __launch_bounds__(128) gdp_recurrence_128x64_smem_prefill_k(
     sh_ptr[(r0 + 3) * 64 + j] = s3;
 }
 
+// Multi-column-per-warp SMEM-staged prefill kernel (D_k == 128, D_v == 64, R == 3, n >= 16):
+// 2 warps/CTA (64 threads), CPW columns/warp in registers (reuses normalized s_k/s_q float4 across CPW columns).
+template <int CPW>
+__global__ void __launch_bounds__(64) gdp_recurrence_128x64_smem_prefill_wide_k(
+        const float * __restrict__ q_act, const float * __restrict__ k_act,
+        const float * __restrict__ v_act, const float * __restrict__ gate_raw,
+        const float * __restrict__ alpha_raw, const float * __restrict__ beta_raw,
+        const float * __restrict__ ssm_a, const float * __restrict__ dt_bias,
+        float * __restrict__ state, float * __restrict__ gdp_out,
+        int H, float decay_min, int n,
+        bool v_hr_order, bool beta_hr_order) {
+    constexpr int R = 3;
+    constexpr int B = 8;
+    constexpr int COL_BLK = 2 * CPW;
+    const int j0 = int(blockIdx.x) * COL_BLK;
+    const int h = int(blockIdx.y);
+    const int tx = int(threadIdx.x);
+    const int warp = tx >> 5;
+    const int lane = tx & 31;
+    const int r0 = lane * 4;
+
+    float * sh_ptr = state + size_t(h) * 128u * 64u;
+    float s[CPW][4];
+#pragma unroll
+    for (int c = 0; c < CPW; ++c) {
+        const int j = j0 + warp * CPW + c;
+        s[c][0] = sh_ptr[(r0 + 0) * 64 + j];
+        s[c][1] = sh_ptr[(r0 + 1) * 64 + j];
+        s[c][2] = sh_ptr[(r0 + 2) * 64 + j];
+        s[c][3] = sh_ptr[(r0 + 3) * 64 + j];
+    }
+
+    __shared__ float s_k[B][R][128];
+    __shared__ float s_q[B][128];
+    __shared__ float s_v[B][R][COL_BLK];
+    __shared__ float s_gate[B][COL_BLK];
+    __shared__ float s_decay[B];
+    __shared__ float s_beta[B][R];
+
+    const bool vec_aligned = ((reinterpret_cast<uintptr_t>(k_act) | reinterpret_cast<uintptr_t>(q_act)) & 15u) == 0u;
+    const float a_h = ssm_a[h];
+    const float dt_b = dt_bias[h];
+    const float q_scale = rsqrtf(128.0f);
+
+    for (int t0 = 0; t0 < n; t0 += B) {
+        const int cur_b = min(B, n - t0);
+        const int n_vecs = cur_b * 4;
+        for (int vi = warp; vi < n_vecs; vi += 2) {
+            const int is_q = (vi >= cur_b * 3);
+            const int u = is_q ? (vi - cur_b * 3) : (vi / 3);
+            const int r = is_q ? 0 : (vi % 3);
+            const int t = t0 + u;
+            const float * src = is_q
+                ? (q_act + (size_t(t) * size_t(H) + size_t(h)) * 128u + size_t(r0))
+                : (k_act + ((size_t(t) * size_t(R) + size_t(r)) * size_t(H) + size_t(h)) * 128u + size_t(r0));
+            float x0, x1, x2, x3;
+            if (vec_aligned) {
+                const float4 v4 = __ldg(reinterpret_cast<const float4 *>(src));
+                x0 = v4.x; x1 = v4.y; x2 = v4.z; x3 = v4.w;
+            } else {
+                x0 = __ldg(src + 0); x1 = __ldg(src + 1); x2 = __ldg(src + 2); x3 = __ldg(src + 3);
+            }
+            const float ss = warp_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+            const float inv = rsqrtf(ss + kGdpL2Eps) * (is_q ? q_scale : 1.0f);
+            float * dst = is_q ? (s_q[u] + r0) : (s_k[u][r] + r0);
+            *reinterpret_cast<float4 *>(dst) = make_float4(x0 * inv, x1 * inv, x2 * inv, x3 * inv);
+        }
+
+        const int n_vg = cur_b * COL_BLK;
+        for (int idx = tx; idx < n_vg; idx += 64) {
+            const int u = idx / COL_BLK;
+            const int c = idx % COL_BLK;
+            const int t = t0 + u;
+            if (gdp_out) {
+                s_gate[u][c] = __ldg(gate_raw + (size_t(t) * size_t(H) + size_t(h)) * 64u + size_t(j0 + c));
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const size_t rh = (size_t(t) * size_t(R) + size_t(r)) * size_t(H) + size_t(h);
+                const size_t hr = (size_t(t) * size_t(H) + size_t(h)) * size_t(R) + size_t(r);
+                s_v[u][r][c] = __ldg(v_act + (v_hr_order ? hr : rh) * 64u + size_t(j0 + c));
+            }
+        }
+        if (tx < cur_b) {
+            float g = softplus_dev(__ldg(alpha_raw + size_t(t0 + tx) * size_t(H) + size_t(h)) + dt_b) * a_h;
+            if (decay_min < 0.0f && !isnan(g)) g = fminf(fmaxf(g, decay_min), 0.0f);
+            s_decay[tx] = expf(g);
+        }
+        if (tx >= 32 && tx < 32 + cur_b * R) {
+            const int bi = tx - 32;
+            const int u = bi / R;
+            const int r = bi % R;
+            const int t = t0 + u;
+            const size_t rh = (size_t(t) * size_t(R) + size_t(r)) * size_t(H) + size_t(h);
+            const size_t hr = (size_t(t) * size_t(H) + size_t(h)) * size_t(R) + size_t(r);
+            s_beta[u][r] = tqllm_cuda::common::sigm(__ldg(beta_raw + (beta_hr_order ? hr : rh)));
+        }
+        __syncthreads();
+
+        for (int u = 0; u < cur_b; ++u) {
+            const float decay = s_decay[u];
+#pragma unroll
+            for (int c = 0; c < CPW; ++c) {
+                s[c][0] *= decay; s[c][1] *= decay; s[c][2] *= decay; s[c][3] *= decay;
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float4 kv4 = *reinterpret_cast<const float4 *>(s_k[u][r] + r0);
+                const float beta_ur = s_beta[u][r];
+#pragma unroll
+                for (int c = 0; c < CPW; ++c) {
+                    const float dot = warp_sum(s[c][0] * kv4.x + s[c][1] * kv4.y + s[c][2] * kv4.z + s[c][3] * kv4.w);
+                    const float delta = beta_ur * (s_v[u][r][warp * CPW + c] - dot);
+                    s[c][0] += kv4.x * delta; s[c][1] += kv4.y * delta; s[c][2] += kv4.z * delta; s[c][3] += kv4.w * delta;
+                }
+            }
+            if (gdp_out) {
+                const float4 qv4 = *reinterpret_cast<const float4 *>(s_q[u] + r0);
+                const size_t th = size_t(t0 + u) * size_t(H) + size_t(h);
+#pragma unroll
+                for (int c = 0; c < CPW; ++c) {
+                    const float oacc = warp_sum(s[c][0] * qv4.x + s[c][1] * qv4.y + s[c][2] * qv4.z + s[c][3] * qv4.w);
+                    if (lane == 0) {
+                        const int j = j0 + warp * CPW + c;
+                        gdp_out[th * 64u + size_t(j)] = oacc * silu_dev(s_gate[u][warp * CPW + c]);
+                    }
+                }
+            }
+        }
+        if (t0 + B < n) __syncthreads();
+    }
+
+#pragma unroll
+    for (int c = 0; c < CPW; ++c) {
+        const int j = j0 + warp * CPW + c;
+        sh_ptr[(r0 + 0) * 64 + j] = s[c][0];
+        sh_ptr[(r0 + 1) * 64 + j] = s[c][1];
+        sh_ptr[(r0 + 2) * 64 + j] = s[c][2];
+        sh_ptr[(r0 + 3) * 64 + j] = s[c][3];
+    }
+}
+
+std::atomic<int> g_gdp_pf_wide{-1};
+
 __global__ void __launch_bounds__(256) gdp_rmsnorm_64_inplace_k(
         float * __restrict__ gdp_out, const float * __restrict__ ssm_norm,
         int H, float rms_eps, size_t total_th) {
@@ -596,6 +742,20 @@ __global__ void gdp_recurrence_generic_k(const float * __restrict__ q_act, const
 
 }  // namespace
 
+void set_gdp_prefill_wide_mode(int mode) {
+    g_gdp_pf_wide.store((mode == 1 || mode == 2) ? mode : 0, std::memory_order_relaxed);
+}
+
+int gdp_prefill_wide_mode() {
+    int m = g_gdp_pf_wide.load(std::memory_order_relaxed);
+    if (m < 0) {
+        const int v = tqllm::debug_int("nc_gdp_pf_wide");
+        m = (v == 1 || v == 2) ? v : 0;
+        g_gdp_pf_wide.store(m, std::memory_order_relaxed);
+    }
+    return m;
+}
+
 void gdp_conv1d_silu(const float * q_raw, const float * k_raw, const float * v_raw,
                      const float * conv_w, float * conv_state,
                      float * q_act, float * k_act, float * v_act,
@@ -637,10 +797,23 @@ void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float
     if (dk == 128 && dv == 64) {
         if (n >= 16) {
             if (R == 3) {
-                const dim3 grid(16u, unsigned(H));
-                gdp_recurrence_128x64_smem_prefill_k<<<grid, 128, 0, s>>>(
-                    q_act, k_act, v_act, gate_raw, alpha_raw, beta_raw,
-                    ssm_a, dt_bias, state, gdp_out, H, decay_min, n, v_hr_order, beta_hr_order);
+                const int wide_mode = gdp_prefill_wide_mode();
+                if (wide_mode == 1) {
+                    const dim3 grid(8u, unsigned(H));
+                    gdp_recurrence_128x64_smem_prefill_wide_k<4><<<grid, 64, 0, s>>>(
+                        q_act, k_act, v_act, gate_raw, alpha_raw, beta_raw,
+                        ssm_a, dt_bias, state, gdp_out, H, decay_min, n, v_hr_order, beta_hr_order);
+                } else if (wide_mode == 2) {
+                    const dim3 grid(16u, unsigned(H));
+                    gdp_recurrence_128x64_smem_prefill_wide_k<2><<<grid, 64, 0, s>>>(
+                        q_act, k_act, v_act, gate_raw, alpha_raw, beta_raw,
+                        ssm_a, dt_bias, state, gdp_out, H, decay_min, n, v_hr_order, beta_hr_order);
+                } else {
+                    const dim3 grid(16u, unsigned(H));
+                    gdp_recurrence_128x64_smem_prefill_k<<<grid, 128, 0, s>>>(
+                        q_act, k_act, v_act, gate_raw, alpha_raw, beta_raw,
+                        ssm_a, dt_bias, state, gdp_out, H, decay_min, n, v_hr_order, beta_hr_order);
+                }
             } else {
                 const dim3 grid(32u, unsigned(H));
                 gdp_recurrence_128x64_prefill_k<<<grid, 64, 0, s>>>(

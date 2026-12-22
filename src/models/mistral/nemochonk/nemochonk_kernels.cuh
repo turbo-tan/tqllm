@@ -103,6 +103,9 @@ void gdp_conv1d_silu(const float * q_raw, const float * k_raw, const float * v_r
 // Updates state in place. When `gdp_out == nullptr` (verify rollback replay), skips readout/gate/norm.
 // `v_hr_order` / `beta_hr_order`: true when v_act / beta_raw stay in Mistral (H, R) head-major order
 // (e.g. EXL3 wv with dv=64 not 128-aligned for offline Hadamard row permutation).
+void set_gdp_prefill_wide_mode(int mode);
+int gdp_prefill_wide_mode();
+
 void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float * v_act,
                            const float * gate_raw, const float * alpha_raw, const float * beta_raw,
                            const float * ssm_a, const float * dt_bias, const float * ssm_norm,

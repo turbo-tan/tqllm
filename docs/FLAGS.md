@@ -184,6 +184,8 @@ Generated from `config/debug_keys.yaml`.
 | `mtp_eager` |  | one-token MTP draft passes eagerly instead of as captured graphs: A/B, same results |
 | `mtp_tau` | X | Qwen4 Metal: confidence floor on trailing MTP drafts d2+ (drop uncertain trailing drafts before verify) |
 | `nax_pad` |  | nax_affine_prefill / hc_up_mix_prefill: restore zero-row padding of a partial last tile (default is the overlap-shifted last simdgroup, no pad/slice copy) |
+| `nc_gdp_pf_wide` | N | NemoChonk GDP 128x64 prefill recurrence width mode (0: default 1 col/warp x 4 warps, 1: 4 cols/warp x 2 warps, 2: 2 cols/warp x 2 warps; bitwise identical) |
+| `nc_pf_chunk` | N | NemoChonk prefill chunk override (1024, 2048, or 4096; counts in VRAM plan and allocation) |
 | `no_far` |  | drafter ring window only |
 | `no_guess` |  | Flash-Next: no next-layer expert guess copies in decode: A/B of the guess prefetch |
 | `no_matrix_unit` |  | the M1-M4 paths on an M5: MLX affine weights, no tensor-op attention |
@@ -266,6 +268,7 @@ Generated from `config/debug_keys.yaml`.
 | `tree_rows` | N | token-tree verify rows, 16 or 32 |
 | `tree_tau` | X | Metal token tree: expansion threshold |
 | `tune` |  | load-time tuner picks |
+| `u4h_gemm_trim` |  | trim active columns in u4h_gemm_k to active N-tiles instead of all 8 tiles (bitwise identical) |
 | `wired_mib` | N | Metal: the wired-memory limit in MiB instead of the device's recommended working set |
 | `x3sq` |  | X3 weights: the int8-activation sq GEMV at n == 1 (faster, not row-invariant; A/B) |
 | `x3v` |  | X3 weights: the x3v GEMV path (A/B) |

@@ -224,7 +224,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
                              bool prompt_cache, int prefill_int8, size_t vram_cap_b,
                              NemoChonkDenseQuant dense_quant)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
-      tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_default_chunk(cfg.hidden))))),
+      tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_debug_prefill_chunk(cfg.hidden))))),
       pf_chunk(chunk), mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
       prefill_int8_opt(prefill_int8), vram_cap_bytes(vram_cap_b), dense_quant_mode(dense_quant) {
     if (ctx == 0 || ctx > uint32_t(std::numeric_limits<int>::max() / 2))

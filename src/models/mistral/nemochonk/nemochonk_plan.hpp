@@ -2,6 +2,7 @@
 // Pure CUDA-free VRAM / host-RAM budget planner and multi-GPU layer split planner for NemoChonk.
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
+#include "debug.hpp"
 #include "expert_bank_plan.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "image_cache_key.hpp"
@@ -31,6 +32,17 @@ inline constexpr uint64_t kNemoChonkLowVramKeepFreeBytes = uint64_t(320) << 20; 
 
 inline constexpr int nemochonk_default_chunk(int hidden) noexcept {
     return (hidden > 4096) ? kNemoChonkLargeChunk : kNemoChonkChunk;
+}
+
+inline int nemochonk_resolve_prefill_chunk(int hidden, int chunk_override = 0) noexcept {
+    if (chunk_override == 1024 || chunk_override == 2048 || chunk_override == 4096) {
+        return chunk_override;
+    }
+    return nemochonk_default_chunk(hidden);
+}
+
+inline int nemochonk_debug_prefill_chunk(int hidden) {
+    return nemochonk_resolve_prefill_chunk(hidden, debug_int("nc_pf_chunk"));
 }
 
 struct NemoChonkVramPlan {
@@ -218,7 +230,8 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
 inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
                                              bool with_mtp = false, bool use_prefill_int8 = false,
                                              uint64_t vram_budget_bytes = 0,
-                                             NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off) {
+                                             NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
+                                             int chunk_override = 0) {
     NemoChonkVramPlan plan;
     plan.embed_on_host = (vram_budget_bytes == 0 || vram_budget_bytes <= kNemoChonkHostEmbdVramThreshold || true);
     plan.layer_non_expert_bytes.assign(size_t(cfg.n_layer), 0);
@@ -323,7 +336,7 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         plan.layer_non_expert_bytes[size_t(i)] = dense;
         plan.non_expert_bytes += dense;
     }
-    const uint64_t C = std::min<uint64_t>(context, uint64_t(nemochonk_default_chunk(cfg.hidden)));
+    const uint64_t C = std::min<uint64_t>(context, uint64_t(nemochonk_resolve_prefill_chunk(cfg.hidden, chunk_override)));
     if (with_mtp && cfg.has_mtp && cfg.n_layer > 0) {
         const size_t last = size_t(cfg.n_layer - 1);
         uint64_t mtp_dense = kv_per_attn;
@@ -916,7 +929,8 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
                                                  uint32_t requested_ctx, uint64_t vram_cap_bytes,
                                                  long fit_target_mb = -1, bool with_mtp = true,
                                                  bool allow_ctx_shrink = true, uint32_t min_ctx = 4096,
-                                                 NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off) {
+                                                 NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off,
+                                                 int chunk_override = 0) {
     NemoChonkBudgetPlan out;
     out.vram_cap_bytes = vram_cap_bytes;
     out.keep_free_bytes = nemochonk_keep_free_for_cap(vram_cap_bytes, fit_target_mb);
@@ -969,12 +983,13 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
     auto eval_at = [&](uint32_t ctx) -> NemoChonkBudgetPlan {
         NemoChonkBudgetPlan p = out;
         p.chosen_context = ctx;
-        const NemoChonkVramPlan vp = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false, vram_cap_bytes, dense_quant);
+        const NemoChonkVramPlan vp = nemochonk_plan_vram(g, cfg, ctx, use_mtp, /*use_prefill_int8=*/false,
+                                                         vram_cap_bytes, dense_quant, chunk_override);
         p.embed_on_host = vp.embed_on_host;
         p.tok_embd_bytes = vp.tok_embd_bytes;
 
-        const uint64_t C = std::min<uint64_t>(ctx, uint64_t(kNemoChonkChunk));
-        const uint64_t W = std::min<uint64_t>(ctx, uint64_t(kNemoChonkPrefillWindow));
+        const uint64_t C = std::min<uint64_t>(ctx, uint64_t(nemochonk_resolve_prefill_chunk(cfg.hidden, chunk_override)));
+        const uint64_t W = std::max(C, std::min<uint64_t>(ctx, uint64_t(kNemoChonkPrefillWindow)));
         const uint64_t H = uint64_t(cfg.hidden);
         const uint64_t L = uint64_t(cfg.moe_latent_dim);
         const uint64_t K = uint64_t(cfg.n_expert_used);

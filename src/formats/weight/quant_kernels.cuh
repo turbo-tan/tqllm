@@ -10,6 +10,8 @@ namespace tqllm_cuda {
 void k_expert_gemm(int fmt, const uint8_t *, const void *, const __half *, __nv_bfloat16 *,
                    int rows, int cols, const int * counts, const int * groups,
                    int capacity, int experts, int topk, bool per_expert_input, cudaStream_t);
+void set_u4h_gemm_trim(bool on);
+bool u4h_gemm_trim_enabled();
 // INT8-activation grouped GEMM (prefill): xq int8 [rows][cols], xs float [rows][cols/32], xsum int16 [rows][cols/32][2]
 void k_expert_gemm_i8(int fmt, const uint8_t *, const void *, const int8_t * xq, const float * xs, const int16_t * xsum,
                       __nv_bfloat16 *, int rows, int cols, const int * counts, const int * groups,
