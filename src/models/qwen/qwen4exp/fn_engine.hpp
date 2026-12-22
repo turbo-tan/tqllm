@@ -65,7 +65,7 @@ class FlashNextEngine final : public tqllm::Engine {
     struct SlotState {
         std::unique_ptr<DecodeModel> model_; std::unique_ptr<Device<float>> prompt_res_;
         std::unique_ptr<tqllm::BankLedger> ledger_;  // this request's borrowed expert banks
-        std::map<int, std::vector<int>> borrowed_experts_;
+        std::shared_ptr<tqllm::BorrowedExperts> borrowed_;
         tqllm::ExpertCacheStats stats_at_decode_{}, mtp_stats_at_decode_{};  // TQLLM_DEBUG=mem: cache counters when the decode of this request began
         ExpertCacheStats cold_at_decode_{};
         ColdExpertStore::Stats cold_store_at_decode_{};

@@ -126,6 +126,22 @@ int main() {
         load_bank(m, 1, {}, 8, 3);
         ok(!m.bank_ready(1), "nothing to load: no bank is built");
     }
+    {
+        // a prompt borrows banks through the ledger; one was lent before it (a kept conversation's K/V) and joins the borrow
+        MockBanks m = card(0);
+        LentBanks lent;
+        (void) lend_banks(lent, 1, ops_for(m));  // bank 2 goes
+        auto hot = std::make_shared<BorrowedExperts>();
+        hot->saved = lent;
+        BankLedger ledger(borrow_ops(hot, ops_for(m), [](int) { return bank_size(4); }));
+        ok(ledger.borrow(1, BorrowMode::Auto) == std::vector<int>({0}), "the prompt borrows the next least recently used bank");
+        for (const auto & [l, experts] : lent) ledger.adopt(l);
+        hot->tail[0] = {8, 5};
+        ledger.buffers_released();
+        ok(ledger.refill() == 2 && m.lru == std::vector<int>({1, 0, 2}), "both banks come back after the prompt");
+        ok(m.held[0] == std::vector<int>({8, 5}) && m.queued[0] == std::vector<int>({6}), "the prompt tail's experts load before the ones held earlier");
+        ok(m.held[2] == std::vector<int>({1, 2}) && m.queued[2] == std::vector<int>({3}), "the adopted bank gets the experts it was lent with");
+    }
     std::printf(fails ? "bank loans: %d FAILED\n" : "bank loans: ok\n", fails);
     return fails ? 1 : 0;
 }

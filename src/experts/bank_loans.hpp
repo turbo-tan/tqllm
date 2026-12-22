@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -93,6 +94,31 @@ inline BanksReturned return_banks(LentBanks & lent, const BankLoanOps & ops) {
         if (r == BankReturn::Loaded) ++out.loaded;
         it = r == BankReturn::Later ? std::next(it) : lent.erase(it);
     }
+    return out;
+}
+
+// What one prompt's borrow (BankLedger) remembers of the banks it takes. Shared by the borrow and the ledger's callbacks, so
+// moving the borrow into a prefill session never leaves the callbacks pointing at a dead object.
+struct BorrowedExperts {
+    LentBanks saved;  // what a bank held when the ledger released it
+    LentBanks tail;   // the experts the end of the prompt routed to: the reply starts there
+};
+
+// The ledger's callbacks: a release remembers the bank's experts; a refill loads the prompt tail's first, then those.
+inline BankLedger::Ops borrow_ops(std::shared_ptr<BorrowedExperts> hot, const BankLoanOps & ops, std::function<size_t(int)> bank_bytes) {
+    BankLedger::Ops out;
+    out.lru_layers = ops.lru_layers;
+    out.bank_bytes = std::move(bank_bytes);
+    out.free_bytes = ops.free_bytes;
+    out.release = [hot, ops](int l) {
+        hot->saved[l] = merge_lent_experts(ops.resident(l), hot->saved[l]);
+        ops.release(l);
+    };
+    out.refill = [hot, ops](int l) {
+        const auto of = [l](const LentBanks & m) { const auto it = m.find(l); return it == m.end() ? std::vector<int>() : it->second; };
+        const auto experts = merge_lent_experts(of(hot->tail), of(hot->saved), ops.remember ? ops.remember(l) : SIZE_MAX);
+        return !experts.empty() && ops.refill(l, experts) == BankReturn::Loaded;
+    };
     return out;
 }
 

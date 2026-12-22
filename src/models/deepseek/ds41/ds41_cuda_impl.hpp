@@ -242,7 +242,7 @@ struct Ds41PrefillBorrow {
     std::unique_ptr<BankLedger> ledger;
     std::vector<uint8_t> is_borrowed;
     std::vector<int> unbuilt_borrowed;
-    std::shared_ptr<Ds41BorrowHot> hot = std::make_shared<Ds41BorrowHot>();  // shared with the ledger callbacks
+    std::shared_ptr<BorrowedExperts> hot = std::make_shared<BorrowedExperts>();  // shared with the ledger callbacks
     bool release_work_after = false;
 };
 

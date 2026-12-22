@@ -96,6 +96,7 @@ void FlashNextEngine::refill_borrowed(bool before_catchup, bool try_lent) {
     }
     const size_t sc_keep = tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter);
     const size_t keep_free = tqllm::refill_keep_free_bytes(f_.cp->run.small_card, sc_keep, before_catchup ? S().plan_catchup_bytes_ : 0);
+    if (S().borrowed_ && S().model_) S().borrowed_->tail = S().model_->pf_refill;
     const int done = led->refill(keep_free); cudaGetLastError();
     lap("banks");
     ck(cudaDeviceSynchronize());
@@ -120,7 +121,7 @@ void FlashNextEngine::refill_borrowed(bool before_catchup, bool try_lent) {
     if (all && done > 0) { S().refilled_ = true; ++f_.cp->rt.bank_epoch; }
     if (before_catchup && !led->borrowed_layers().empty()) return;
     if (S().model_) { S().model_->pf_refill.clear(); S().model_->pf_refill_tail.clear(); }
-    S().borrowed_experts_.clear();
+    S().borrowed_.reset();
     S().plan_catchup_bytes_ = 0;
     led.reset();
 }
@@ -1376,33 +1377,20 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (T > chunk && (borrow_all || clear_mtp_for_resident || plan.release > 0) && f_.mtp_cache) {
             f_.mtp_cache->clear(); ++f_.cp->rt.bank_epoch;  // kept MTP graphs hold the old bank's pointers
         }
-        tqllm::BankLedger::Ops ops;
-        ops.lru_layers = [this] { return f_.cache->banks_lru(); };
-        ops.bank_bytes = [this](int l) { return f_.cache->bank_bytes(l); };
-        // A lent bank comes back with prompt-tail hot experts first, followed by its earlier decode-warmed set.
-        auto & bank_keep = S().borrowed_experts_;
-        bank_keep = kv_lent_;
-        ops.release = [this](int l) {
-            S().borrowed_experts_[l] = tqllm::merge_lent_experts(f_.cache->hot_resident_experts(l),
-                                                                 S().borrowed_experts_[l]);
-            f_.cache->release_bank(l);
-            ++f_.cp->rt.bank_epoch; };
-        ops.refill = [this](int l) {
-            const auto & bank_keep = S().borrowed_experts_;
-            const auto k = bank_keep.find(l);
-            const std::vector<int> empty_vec;
-            const std::vector<int> & prev_held = (k != bank_keep.end()) ? k->second : empty_vec;
-            std::vector<int> tail_vec;
+        // A lent bank comes back with the prompt tail's hot experts first, followed by its earlier decode-warmed set.
+        S().borrowed_ = std::make_shared<tqllm::BorrowedExperts>();
+        S().borrowed_->saved = kv_lent_;
+        auto loan = tqllm::bank_loan_ops(*f_.cache);
+        loan.free_bytes = free_now;
+        loan.release = [this](int l) { f_.cache->release_bank(l); ++f_.cp->rt.bank_epoch; };
+        loan.refill = [this](int l, const std::vector<int> & top) {
             size_t tail_count = 0;
-            if (S().model_) {
-                if (const auto it = S().model_->pf_refill.find(l); it != S().model_->pf_refill.end()) tail_vec = it->second;
-                if (const auto tit = S().model_->pf_refill_tail.find(l); tit != S().model_->pf_refill_tail.end()) tail_count = tit->second;
-            }
-            const std::vector<int> top = tqllm::merge_lent_experts(tail_vec, prev_held);
+            if (S().model_)
+                if (const auto it = S().model_->pf_refill_tail.find(l); it != S().model_->pf_refill_tail.end()) tail_count = it->second;
             static const bool phases = tqllm::debug_cstr("profile_req") != nullptr;
-            return refill_layer_bank(l, top, tail_count, bool(f_.cp->run.split), true, phases);
+            return refill_layer_bank(l, top, tail_count, bool(f_.cp->run.split), true, phases) ? tqllm::BankReturn::Loaded : tqllm::BankReturn::Later;
         };
-        ops.free_bytes = free_now;
+        auto ops = tqllm::borrow_ops(S().borrowed_, loan, [this](int l) { return f_.cache->bank_bytes(l); });
         // the plan is short after the banks the mode allows: finished conversations the prompt cache keeps in other slots
         // move their old K/V to host memory, as a request short of K/V does (#186), instead of the prompt being refused.
         // Independent of TQFN_KV_HOST_KEEP, which slow-link setups raise to keep the running sequence's K/V on the device.
