@@ -1077,7 +1077,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             tu.workspace_bytes = whole_ws; if (whole_T > 131072) tu.workspace_bytes += size_t(448) << 20;
             if (mtp_bank) tu.mtp_bank_bytes = mtp_bank;  // the start-up snapshot, not the bank's peak of the moment
             plan_cap = int(slot_context()); plan_T = whole_T; plan_grid = true;
-            const auto whole = tqllm::prefill_choice(sh_whole, tune_for, whole_T, fixed_room, mtp_bank, 0, grid0, block0, std::min(2048, grid0));
+            const auto whole = tqllm::prefill_choice(sh_whole, tune_for, whole_T, fixed_room, mtp_bank, 0, grid0, block0, std::min(2048, grid0),
+                                                      !f_.cp->run.tune.chunk_set);  // a chunk set by hand is kept
             plan_cap = seq_cap; plan_T = T; plan_grid = false; tu = tu_now;
             grid = whole.chunk; block = whole.block;
             // --split layer, one sequence: the split pipeline's own constant grid (kSplitTurnGrid)

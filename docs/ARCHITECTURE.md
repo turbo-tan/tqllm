@@ -75,9 +75,10 @@ tuning (`PrefillTuning`) and a `PrefillSizingPolicy` (expert I/O layout, piece s
 is resident, MTP bank residency, arena / staging already allocated), it returns each buffer's bytes, the trunk and MTP
 catch-up peaks, the bytes to release (`release`) and the expert bytes streamed from the host. Short prompts that fit
 beside resident banks are the case `release == 0`; there is no separate resident-prefill path. `prefill_choice()` picks
-the chunk and QSA selection block (block halves first, then the chunk by 7/8), and whether parking the LM heads buys a
-one-chunk prompt. `plan_room()` takes the room from the budget measured once at start, so the chunk boundaries, and so
-the text, do not depend on what the previous request left in memory.
+the chunk and QSA selection block (block halves first, then the chunk by 7/8; the turn grid gives up one step of a
+chunk above 18432 before it takes block 512), and whether parking the LM heads buys a one-chunk prompt. `plan_room()`
+takes the room from the budget measured once at start, so the chunk boundaries, and so the text, do not depend on what
+the previous request left in memory.
 
 ### Expert banks: lend, return, drip
 
