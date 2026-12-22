@@ -947,6 +947,9 @@ int main(int argc, char ** argv) {
             next.push_back(1u);
             const auto live = keep(5000u, model, draft);
             check(live.keep == 8900u && !live.restore_model && !live.restore_drafter, "muse turn: a small step back needs no copy");
+            check(tqllm::muse_same_turn(2, 5000u, 7000u) && !tqllm::muse_same_turn(1, 5000u, 7000u) && !tqllm::muse_same_turn(0, 5000u, 7000u) &&
+                  !tqllm::muse_same_turn(2, 5000u, 4000u) && !tqllm::muse_same_turn(2, 0u, 7000u),
+                  "muse turn: only the second part of a cut answer stays in the same turn");
             check(!tqllm::muse_ring_copy_due(5000u, 5016u, model, 16u) && tqllm::muse_ring_copy_due(5000u, 5993u, model, 16u) &&
                   !tqllm::muse_ring_copy_due(5000u, 5993u, model_copy, 16u) && !tqllm::muse_ring_copy_due(0u, 9000u, model, 16u),
                   "muse turn: the copy is made once, before the ring is overwritten");

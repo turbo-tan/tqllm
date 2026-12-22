@@ -54,6 +54,21 @@ int run_muse15_turn_reuse_case(const std::filesystem::path & dir, int gpu_count)
         std::vector<uint32_t> third = second;
         third.insert(third.end(), {11u, 13u, 17u});
         check(e->prefix_reuse(0, third) == second.size(), mode, "third turn");
+        // a thinking budget: the answer is cut and continued by a second prompt that holds it; the turn still ends at the first prompt
+        for (uint32_t before : {500u, kLong}) {
+            e->spec_abort(0);
+            e->set_continuation(1);
+            const auto cut = run(*e, first, before);
+            std::vector<uint32_t> rest = first;
+            rest.insert(rest.end(), cut.begin(), cut.end() - 4);
+            rest.insert(rest.end(), {7u, 3u, 29u, 41u});
+            e->set_continuation(2);
+            check(e->prefix_reuse(0, rest) == rest.size() - 4u, mode, "cut answer: the second part keeps the first");
+            run(*e, rest, kLong - before + 200u);
+            e->set_continuation(0);
+            check(e->prefix_reuse(0, second) == first.size(), mode, "cut answer: the prompt is kept");
+            check(run(*e, second, 64) == want, mode, "cut answer: the reply equals the one after a short answer");
+        }
         auto off = make(false);
         run(*off, first, kLong);
         check(off->prefix_reuse(0, second) == 0u, mode, "cache off: nothing is kept");

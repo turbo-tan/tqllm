@@ -501,6 +501,8 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
     } fgg(fast_greedy_head_, st.sp.temperature <= 0.0f && !st.sp.penalized());
     const bool had_images = !st.mm_pending.empty();
     const uint32_t keep = prefix_reuse(cur_slot_, prompt);
+    const bool same_turn = muse_same_turn(continuation_, st.turn_end, keep);
+    if (same_turn) keep_turn_end(cur_slot_, uint32_t(st.cached.size()), uint32_t(prompt.size()));
     if (prompt_cache_) {
         note_prompt_change(st.cached, prompt, keep, debug_on("reuse"));
         const MuseTurnReuse plan = turn_reuse(st, prompt);
@@ -540,7 +542,7 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
         st.mm_pending.clear();
         begin_turn(st, 0u);
     } else {
-        begin_turn(st, uint32_t(prompt.size()));
+        if (!same_turn) begin_turn(st, uint32_t(prompt.size()));
         st.cached.insert(st.cached.end(), prompt.begin() + keep, prompt.end());
         if (continuation_ == 1) {
             st.held_seq = prompt;
@@ -580,7 +582,7 @@ bool MuseEngine::spec_advance() {
         g.done = true;
         return false;
     }
-    keep_turn_end(cur_slot_);
+    keep_turn_end(cur_slot_, g.pos, g.pos);
     const bool greedy_spec = st.sp.temperature <= 0.0f && !st.sp.penalized();
     const bool sampled_spec = st.sp.temperature > 0.0f && hp.vocab_size >= 16u;
     struct FastGreedyGuard {
@@ -886,7 +888,7 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
             done[i] = true;
             continue;
         }
-        keep_turn_end(s);
+        keep_turn_end(s, g.pos, g.pos);
         const bool greedy = (st.sp.temperature <= 0.0f && !st.sp.penalized());
         const bool sampled = (st.sp.temperature > 0.0f && hp.vocab_size >= 16u);
         int want = 0;

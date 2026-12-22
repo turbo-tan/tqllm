@@ -349,7 +349,7 @@ struct MuseEngine final : Engine {
     MuseRingState drafter_ring(const SlotState & st) const;
     MuseTurnReuse turn_reuse(const SlotState & st, const std::vector<uint32_t> & prompt) const;
     void begin_turn(SlotState & st, uint32_t prompt_len);
-    void keep_turn_end(int slot);  // before a step: copy a ring the step could take the prompt's end from
+    void keep_turn_end(int slot, uint32_t written, uint32_t next);  // before a step to `next`: copy a ring it could take the prompt's end from
     void return_to_turn_end(int slot, const MuseTurnReuse & plan);
     void copy_model_window(SlotState & st, bool to_host);
     template <class Fn> void for_each_ring_plane(SlotState & st, Fn && fn);

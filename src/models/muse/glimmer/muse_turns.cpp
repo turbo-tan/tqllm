@@ -76,28 +76,27 @@ template <class Fn> void MuseEngine::for_each_ring_plane(SlotState & st, Fn && f
     }
 }
 
-void MuseEngine::keep_turn_end(int slot) {
+void MuseEngine::keep_turn_end(int slot, uint32_t written, uint32_t next) {
     SlotState & st = slot_[size_t(slot)];
     if (!prompt_cache_ || st.turn_end == 0) return;
-    const uint32_t pos = st.gen.pos;
     auto no_memory = [&](size_t bytes) {
         std::fprintf(stderr, "muse: prompt cache: no host memory for %.0f MiB; the next turn reads the whole chat\n", double(bytes) / 1048576.0);
         st.turn_end = 0;
     };
-    if (muse_ring_copy_due(st.turn_end, pos, model_ring(st), uint32_t(kMaxVerifyN))) {
+    if (muse_ring_copy_due(st.turn_end, next, model_ring(st), uint32_t(kMaxVerifyN))) {
         size_t bytes = 0;
         for_each_ring_plane(st, [&](void * p, size_t n) { if (p) bytes += n; });
         if (!st.model_window.reserve(bytes)) return no_memory(bytes);
         copy_model_window(st, true);
-        st.model_window.saved_at = pos;
+        st.model_window.saved_at = written;
     }
-    if (drafter_ && muse_ring_copy_due(st.turn_end, pos, drafter_ring(st), uint32_t(kMaxVerifyN))) {
+    if (drafter_ && muse_ring_copy_due(st.turn_end, next, drafter_ring(st), uint32_t(kMaxVerifyN))) {
         ScopedRank sr(*this, drafter_rank());
         drafter_->select_sequence(slot);
         const size_t bytes = drafter_->window_bytes();
         if (!st.drafter_window.reserve(bytes)) return no_memory(bytes);
         drafter_->copy_window(st.drafter_window.p, true);
-        st.drafter_window.saved_at = pos;
+        st.drafter_window.saved_at = written;
         drafter_->select_sequence(cur_slot_);
     }
 }

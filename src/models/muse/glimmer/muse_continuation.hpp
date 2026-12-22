@@ -80,4 +80,8 @@ inline bool muse_ring_copy_due(uint32_t turn_end, uint32_t pos, const MuseRingSt
     return !muse_window_serves(turn_end > kMuseTurnSlack ? turn_end - kMuseTurnSlack : 0u, pos + 2u * spill, r.ring, r.window);
 }
 
+// A thinking budget cuts the reasoning and sends prompt + reasoning + closing tokens as a second prompt (phase 2). It continues
+// the same answer, so the turn still ends where the first prompt did: the next message leaves the kept tokens there.
+inline bool muse_same_turn(int phase, uint32_t turn_end, uint32_t keep) { return phase == 2 && turn_end > 0 && keep >= turn_end; }
+
 }  // namespace tqllm
