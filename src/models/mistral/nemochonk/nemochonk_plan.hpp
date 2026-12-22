@@ -6,6 +6,7 @@
 #include "host_expert_tier_plan.hpp"
 #include "image_cache_key.hpp"
 #include "nemochonk_config.hpp"
+#include "prefill_windows.hpp"
 
 #include <algorithm>
 #include <array>
@@ -632,16 +633,8 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
         return nemochonk_super_prefill_dev_bytes(w, latent_dim, top_k, batch_cap, n_expert, chunk) <= v_lim &&
                nemochonk_super_prefill_host_bytes(w, hidden, hc_mult, top_k, chunk, nvme_stage_bytes) <= h_lim;
     };
-    if (capped < 2 * chunk) {
-        return fits(capped) ? capped : 0;
-    }
-    for (int w = capped; w >= 2 * chunk;) {
-        if (fits(w)) return w;
-        if (w == 2 * chunk) break;
-        const int half_w = (w / 2 / chunk) * chunk;
-        w = std::max(2 * chunk, half_w);
-    }
-    return 0;
+    const auto w = largest_prefill_window(capped, chunk, [&](int n) { return fits(n) ? std::optional(n) : std::nullopt; });
+    return w ? *w : 0;
 }
 
 // Per-rank snapshot for closed-loop cross-rank HostExpertTier RAM rebalancing on multi-GPU `--split layer`.
