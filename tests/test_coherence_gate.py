@@ -37,6 +37,33 @@ class LoadExitReason(unittest.TestCase):
         self.assertIn("rc=3", res["error"])
         self.assertIn("fatal: out of pinned memory", res["error"])
 
+    def test_death_during_concurrent_requests(self):
+        """The sequential questions pass, then the server is killed while the four parallel ones are in flight."""
+        body = r'''exec python3 - "$@" <<'PY'
+import http.server, json, os, signal, sys, threading
+n, lock = 0, threading.Lock()
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self): self.send_response(200); self.end_headers()
+    def do_POST(self):
+        global n
+        q = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        with lock: n += 1; k = n
+        if k > SEQ: print("last words", flush=True); os.kill(os.getpid(), signal.SIGKILL)
+        a = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(a))); self.end_headers(); self.wfile.write(a)
+port = int(sys.argv[sys.argv.index("--port") + 1])
+http.server.ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+PY'''.replace("SEQ", str(len(cg.QS)))
+        res = self.run_fake(body)
+        self.assertIn("died during the concurrent requests", res.get("error", ""))
+        self.assertIn("signal SIGKILL", res["error"])
+        self.assertIn("last words", res["error"])
+
+    def test_home_expanded_in_every_token(self):
+        self.assertEqual(cg.expand_args("--model ~/m.gguf -md ~/d.gguf"),
+                         ["--model", os.path.expanduser("~/m.gguf"), "-md", os.path.expanduser("~/d.gguf")])
+
 
 if __name__ == "__main__":
     unittest.main()
