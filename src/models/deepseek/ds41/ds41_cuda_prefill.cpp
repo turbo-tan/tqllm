@@ -492,13 +492,6 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                                   ? e.layer_slot_bytes[size_t(local_layer)]
                                   : 0;
         const double pcie_gbps = e.pcie_h2d_gbps > 0.0 ? e.pcie_h2d_gbps : 13.0;
-        double nvme_gbps = 4.0;
-        if (ht) {
-            const auto st = ht->stats();
-            const uint64_t disk_b = st.load_bytes + st.stream_read_bytes;
-            if (disk_b >= (uint64_t(256) << 20) && st.load_ms > 1.0)
-                nvme_gbps = std::clamp(double(disk_b) / (st.load_ms * 1.0e6), 1.0, 16.0);
-        }
         const HostTierCpuTiming *cpu_cost =
             (size_t(local_layer) < e.layer_cpu_cost.size() && e.layer_cpu_cost[size_t(local_layer)].valid())
                 ? &e.layer_cpu_cost[size_t(local_layer)]
@@ -532,7 +525,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
             vram_target_mask[size_t(routed_ids[a])] = 1;
         cpu_cold_ids = ds41_select_prefill_cpu_experts(
             buckets, res_mask, in_tier_mask, slot_b, e.cpu_exec->threads(), pcie_gbps,
-            nvme_gbps, /*max_tok_per_expert=*/16, /*max_total_asgs=*/4096, cpu_cost,
+            e.disk_gbps, /*max_tok_per_expert=*/16, /*max_total_asgs=*/4096, cpu_cost,
             vram_target_mask.empty() ? nullptr : &vram_target_mask);
         if (!cpu_cold_ids.empty() && e.host_tier_enabled_in_bank && e.host_tier) {
             const int cls_active = e.host_tier->class_active_blocks(local_layer);

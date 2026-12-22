@@ -968,20 +968,13 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                             if (e >= 0 && e < E && host_tier->peek(mi, e) >= 0) in_tier_mask[size_t(e)] = 1u;
                         }
                         const double pcie_gbps = pcie_h2d_gbps > 0.0 ? pcie_h2d_gbps : 12.0;
-                        double nvme_gbps = 4.0;
-                        {
-                            const auto st = host_tier->stats();
-                            const uint64_t disk_b = st.load_bytes + st.stream_read_bytes;
-                            if (disk_b >= (uint64_t(256) << 20) && st.load_ms > 1.0)
-                                nvme_gbps = std::clamp(double(disk_b) / (st.load_ms * 1.0e6), 1.0, 16.0);
-                        }
                         const HostTierCpuTiming * cpu_cost =
                             (size_t(mi) < moe_cpu_cost.size() && moe_cpu_cost[size_t(mi)].valid())
                                 ? &moe_cpu_cost[size_t(mi)]
                                 : nullptr;
                         const int max_cpu_asgs = int(std::min<size_t>(cpu_pf_max_asg, size_t(std::numeric_limits<int>::max())));
                         std::vector<int> cpu_cand = host_tier_select_prefill_cpu_experts(
-                            buckets, res_mask, in_tier_mask, slot_b, cpu_exec->threads(), pcie_gbps, nvme_gbps,
+                            buckets, res_mask, in_tier_mask, slot_b, cpu_exec->threads(), pcie_gbps, disk_gbps,
                             /*max_tok_per_expert=*/0, max_cpu_asgs, cpu_cost, /*exclude_mask=*/nullptr, host_ddr_gbps);
                         const int active_blocks = host_tier->class_active_blocks(mi);
                         const int pin_budget = std::max(0, active_blocks - std::max(cold_wave, K));
