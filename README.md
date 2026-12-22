@@ -27,6 +27,9 @@
 
 ## 🔥 News
 
+- **3.7.0** (2026-12-22): faster NemoChonk 95B on two GPUs and new weight formats for it, faster drafting for Muse-Glimmer-1.5, its GSQ-RCO files,
+  long Muse prompts fixed on the Mac, mixed-width EXL3 files such as NemoChonk-Flash-422B at 1.75bpw, and a model picker in `tqllm`.
+  [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.7.0)
 - **3.6.1** (2026-12-21): bug fixes for long DeepSeek-V4.1-Flash chats, NemoChonk with thinking off, and older Muse drafter files.
   [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.6.1)
 - **3.6.0** (2026-12-21): NemoChonk-Flash-422B on two RTX 3090s with prompts up to 256K tokens, NemoChonk-Nano-95B on 8 GB of VRAM, a faster
@@ -190,7 +193,7 @@ covered are in [Supported models](docs/SUPPORTED.md).
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/mistral.svg" width="20" height="20" alt="">&nbsp;<strong>NemoChonk Flash 422B-A24B</strong></td>
-  <td>official HF folder, llama.cpp <code>nemochonk</code> GGUF (MXFP4_MOE tested) (<a href="docs/models/nemochonk.md">notes</a>)</td>
+  <td>official HF folder, EXL3 folder, llama.cpp <code>nemochonk</code> GGUF (MXFP4_MOE tested) (<a href="docs/models/nemochonk.md">notes</a>)</td>
   <td align="center">✓</td><td></td><td></td><td align="center">✓</td><td></td><td></td>
 </tr>
 <tr>
@@ -354,7 +357,7 @@ on GB10.
 | `TQ_L` | 15.12 GB (4.34) | 0.03788 / 0.00353 | 95.20 % | 98.0 % (196/200) | 45.5 tok/s (273.9 text with DFlash2) | 2,436.9 tok/s | 17,744 MiB |
 
 <p align="center">
-  <img src="https://tqllm.com/assets/tqllm-3.6.0.png" alt="tqLLM 3.6.0" width="760">
+  <img src="https://tqllm.com/assets/tqllm-3.7.0.png" alt="tqLLM 3.7.0" width="760">
 </p>
 
 </details>

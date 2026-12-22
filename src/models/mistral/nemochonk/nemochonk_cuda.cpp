@@ -46,6 +46,7 @@ void NemoChonkCuda::validate(const uint32_t * ids, uint32_t pos, size_t n) const
 void NemoChonkCuda::synchronize() {
     nemochonk_check(cudaGetLastError(), "launching CUDA kernels");
     nemochonk_check(cudaStreamSynchronize(s()), "synchronizing CUDA stream");
+    check_expert_slots();
 }
 
 void NemoChonkCuda::set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) {
@@ -1344,8 +1345,11 @@ void nemochonk_calibrate_cpu_lane(Engine & engine) {
 void nemochonk_fit_host_tier(Engine & engine) {
     if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) {
         nc->fit_host_tier();
-        nc->preload_full_banks();
     }
+}
+
+void nemochonk_preload_banks(Engine & engine) {
+    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->preload_full_banks();
 }
 
 int nemochonk_bank_capacity(const Engine & engine, int layer) {

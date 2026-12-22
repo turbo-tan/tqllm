@@ -346,9 +346,11 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
     lap("room");
     try {
         ck(cudaDeviceSynchronize());  // the QSA host mirrors' queued copies have landed
+        // the device share a new buffer of this capacity gets (#267)
+        const size_t dev_rows = kv_init_device_rows(cp, size_t(cap), size_t(fn_kv_host_keep(cp)));
         auto grow = [&](AttentionState & a, size_t k_row, size_t v_row) {
-            if (a.k && !a.k->grow(size_t(cap) * k_row, size_t(a.len) * k_row)) return false;
-            if (a.v && !a.v->grow(size_t(cap) * v_row, size_t(a.len) * v_row)) return false;
+            if (a.k && !a.k->grow(size_t(cap) * k_row, size_t(a.len) * k_row, dev_rows * k_row)) return false;
+            if (a.v && !a.v->grow(size_t(cap) * v_row, size_t(a.len) * v_row, dev_rows * v_row)) return false;
             if (a.qsa) {  // the indexer keys in a larger indexer: the same cells, blocks and ring tail (import_cells)
                 PersistentAlloc keep;
                 auto q = std::make_unique<tqllm_cuda::QsaIndexer>(cap, 4, 2048, 4, 128, std::min(cp.rotary, 128), cp.theta, float(cp.epsilon));

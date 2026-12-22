@@ -13,6 +13,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
 #if defined(__linux__)
@@ -50,7 +51,7 @@ bool resolve_proj(uint32_t gguf_type, size_t w_bytes, size_t aux_bytes, int rows
     if (rows <= 0 || cols <= 0 || w_bytes == 0) return false;
     if (gguf_type == GGML_X3) {
         if (aux_bytes != 0) return false;
-        if (cpu::x3_body_kh(rows, cols, w_bytes) <= 0) return false;
+        if (!cpu::x3_slot_size_ok(rows, cols, w_bytes)) return false;
         out.kind = ProjKind::X3;
         out.type = GGML_X3;
         return true;
@@ -710,6 +711,18 @@ HostTierCpuExec::ScopedCallerPin::~ScopedCallerPin() noexcept {
     if (active_) restore_thread_affinity(prev_mask_, sizeof(prev_mask_));
 }
 
+HostTierCpuWidths HostTierCpuWidths::of(const std::vector<uint8_t> & up, const std::vector<uint8_t> & down) {
+    HostTierCpuWidths w;
+    std::vector<std::array<uint8_t, 2>> e;
+    for (size_t i = 0; i < std::min(up.size(), down.size()); ++i) e.push_back({up[i], down[i]});
+    if (e.empty()) return w;
+    std::sort(e.begin(), e.end(), [](const auto & a, const auto & b) {
+        return std::make_tuple(a[0] + a[1], a[0]) < std::make_tuple(b[0] + b[1], b[0]);
+    });
+    for (size_t i = 0; i < size_t(kCount); ++i) w.up_down[i] = e[(2 * i + 1) * e.size() / (2 * size_t(kCount))];
+    return w;
+}
+
 HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) {
     if (async_active_) throw std::logic_error("HostTierCpuExec: calibrate while async job is active");
     HostTierCpuTiming out{};
@@ -729,7 +742,10 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
     // Cycle a ring exceeding L3 (>= 160 MiB for real-sized experts) at ne = 2 so calibration reflects
     // steady-state cold-RAM bandwidth and multi-expert parallel efficiency rather than L3-hot single-expert latency.
     const size_t min_ring = (total_b >= (size_t(1) << 20)) ? (size_t(160) << 20) : (size_t(4) * total_b);
-    const int n_ring = std::clamp(int((min_ring + total_b - 1) / total_b), 4, 24);
+    constexpr int kCalNe = 2;
+    // Padded slots: ring experts 2i and 2i + 1 have the widths of representative expert i, so one run measures one width pair.
+    const int n_ring = desc.widths.any() ? kCalNe * HostTierCpuWidths::kCount
+                                         : std::clamp(int((min_ring + total_b - 1) / total_b), 4, 24);
     std::vector<char> ring(size_t(n_ring) * total_b, 0);
     // Touch every 4 KiB page so OS allocates distinct physical pages instead of sharing the zero page,
     // while keeping values valid and denormal/NaN-free across all formats (MXFP4 E8M0=127 -> 0.5f normal).
@@ -762,10 +778,16 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             } else if (rps[p].kind == ProjKind::X3 && wb > 0) {
                 const size_t rows_p = size_t(p == 2 ? H_ : F_);
                 const size_t cols_p = size_t(p == 2 ? F_ : H_);
-                const size_t scale_b = (rows_p + cols_p) * 2u;
-                if (wb > scale_b) {
-                    const size_t tb = wb - scale_b;
-                    char * dst_t = ring.data() + off;
+                if (const uint32_t most = x3_padded_slot_words(int(rows_p), int(cols_p), wb)) {
+                    const uint32_t kh = std::min<uint32_t>(
+                        most / 8u, desc.widths.any() ? desc.widths.up_down[size_t(e / kCalNe)][p == 2 ? 1 : 0] : most / 8u);
+                    const X3Record rec = x3_record_make(uint32_t(rows_p), uint32_t(cols_p), 8u * kh, X3_CODEC_MUL1);
+                    std::memcpy(ring.data() + off, &rec, sizeof rec);
+                }
+                cpu::X3BodyView v;
+                if (cpu::x3_body_parse(ring.data() + off, wb, int(rows_p), int(cols_p), v)) {
+                    const size_t tb = x3_trellis_bytes(v.rows, v.cols, uint32_t(8 * v.kh));
+                    char * dst_t = reinterpret_cast<char *>(const_cast<uint16_t *>(v.trellis));
                     const size_t seed_n = std::min<size_t>(tb, 4096u);
                     for (size_t i = 0; i < seed_n; ++i)
                         dst_t[i] = char(uint8_t(((i * 131u + size_t(e) * 37u + 17u) ^ (i >> 5)) & 0xffu));
@@ -774,7 +796,7 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
                     }
                     // Alternating +/-0.5f FP16 scales keep Hadamard inputs/outputs zero-mean and dense.
                     const uint16_t h_pos = 0x3800u, h_neg = 0xB800u;
-                    char * sc = ring.data() + off + tb;
+                    char * sc = reinterpret_cast<char *>(const_cast<uint16_t *>(v.suh));  // svh follows it
                     const size_t n_sc = rows_p + cols_p;
                     for (size_t i = 0; i < n_sc; ++i) {
                         const uint16_t hv = ((i + size_t(e)) & 1u) ? h_neg : h_pos;
@@ -803,7 +825,6 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             off += wb + ab;
         }
     }
-    constexpr int kCalNe = 2;
     std::vector<float> x(size_t(m_hi) * size_t(H_), 0.0f);
     // Full-period xorshift32 zero-mean input ensures H128(x * suh) is dense across all 128 frequencies
     // (periodic inputs collapse to sparse Hadamard spectra and falsely trigger zero-slice skipping).
@@ -832,6 +853,23 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             run_impl(desc, x.data(), m, asgs, row, y.data());
         };
         for (int w = 0; w < 8; ++w) run_one();  // warm up CPU frequency, thread placement, and caches
+        if (desc.widths.any()) {  // the median run of every width pair, then their mean
+            constexpr int kReps = 3, kPairs = HostTierCpuWidths::kCount;
+            double pair_ms[kPairs][kReps];
+            cursor = 0;
+            for (int rep = 0; rep < kReps; ++rep)
+                for (int i = 0; i < kPairs; ++i) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    run_one();
+                    pair_ms[i][rep] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+            double sum = 0.0;
+            for (auto & ms : pair_ms) {
+                std::sort(ms, ms + kReps);
+                sum += ms[kReps / 2];
+            }
+            return sum / double(kPairs * kCalNe);
+        }
         double samples[9];
         for (int it = 0; it < 9; ++it) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -1174,11 +1212,24 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     // walks trellis[kt][0..tiles_n-1] linearly in memory (100% hardware stream prefetcher hit rate,
     // zero cache-line waste), fuses input packing into Stage 1, and fuses SwiGLU / ClampedReluSqr + down packing
     // per 128-row band. Other X3 widths (e.g. KH=3,7,8,9 -> 1.5,3.5,4.0,4.5 bpw) fall back to x3_matmul_block.
+    // Padded slots mix widths in one batch: the experts whose every projection has a K-slice width run as one batch, the
+    // others as a second one.
     auto kslice_ok = [](int kh) { return kh >= 4 && kh <= 6; };
-    const bool x3_ud_kslice = ne > 0 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3 &&
-                              kslice_ok(groups[0].x3_u.kh) && kslice_ok(groups[0].x3_d.kh);
-    const bool kslice_swiglu = x3_ud_kslice && desc.activation == HostTierMoeAct::SwiGLU &&
-                               rg.kind == ProjKind::X3 && kslice_ok(groups[0].x3_g.kh);
+    auto kslice_grp = [&](const Group & grp) {
+        return kslice_ok(grp.x3_u.kh) && kslice_ok(grp.x3_d.kh) && (rg.kind != ProjKind::X3 || kslice_ok(grp.x3_g.kh));
+    };
+    const bool x3_ud = ne > 0 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3;
+    const int n_kslice = x3_ud ? int(std::count_if(groups.begin(), groups.end(), kslice_grp)) : 0;
+    if (n_kslice > 0 && n_kslice < ne) {
+        std::vector<HostTierCpuAssignment> part[2];
+        for (const Group & grp : groups)
+            for (int k = 0; k < grp.nt; ++k)
+                part[kslice_grp(grp) ? 0 : 1].push_back({grp.tok[k], grp.out_row[k], grp.expert_id, grp.block});
+        for (const auto & p : part) run_impl(desc, x_f32, n_tokens, p.data(), int(p.size()), out_bf16);
+        return;
+    }
+    const bool x3_ud_kslice = n_kslice > 0;
+    const bool kslice_swiglu = x3_ud_kslice && desc.activation == HostTierMoeAct::SwiGLU && rg.kind == ProjKind::X3;
     const bool kslice_relu_sqr = x3_ud_kslice && desc.activation == HostTierMoeAct::ClampedReluSqr &&
                                  rg.kind == ProjKind::None;
     if (kslice_swiglu || kslice_relu_sqr) {

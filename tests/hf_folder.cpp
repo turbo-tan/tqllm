@@ -420,6 +420,39 @@ void test_ds41_engram_norm_and_hf(const fs::path & base_dir) {
             const auto non_unif = mh.stack({"mix0", "mix1"}, /*require_uniform=*/false);
             check(non_unif.type == GGML_X3 && non_unif.ne == std::vector<uint64_t>({128, 128, 2}),
                   "stack(require_uniform=false) still allows mixed-K stacks");
+            check(!non_unif.slot_bytes && !non_unif.slice_layouts, "stack without pad_mixed keeps each expert's own size");
+
+            // pad_mixed: every expert reads into one slot size, the slot names its own width, make_slice stays compact.
+            const auto pad = mh.stack({"mix0", "mix1"}, /*require_uniform=*/false, /*pad_mixed=*/true);
+            check(pad.slot_bytes == x3_padded_slot_bytes(128, 128, 48) && !pad.uniform_slices && pad.bytes == non_unif.bytes &&
+                      pad.slice_layouts && *pad.slice_layouts == std::vector<uint8_t>({4, 6}),
+                  "pad_mixed: slots of the widest expert, widths per expert");
+            for (uint64_t e = 0; e < 2; ++e) {
+                const auto rec = pad.make_slice(e);
+                const uint32_t words = e ? 48 : 32;
+                const size_t tb = x3_trellis_bytes(128, 128, words);
+                for (bool direct : {false, true}) {
+                    std::vector<char> slot(size_t(pad.slot_bytes), char(0x5a));
+                    pad.read_slice_body(e, slot.data(), slot.size(), direct);
+                    check(x3_padded_slot_held(slot.data(), slot.size(), 128, 128) == words, "padded slot names its expert's width");
+                    const char * body = rec.data() + sizeof(X3Record);
+                    check(!std::memcmp(slot.data() + x3_slot_trellis_offset(128, 128), body, tb) &&
+                              !std::memcmp(slot.data() + x3_slot_suh_offset(), body + tb, 256) &&
+                              !std::memcmp(slot.data() + x3_slot_svh_offset(128), body + tb + 256, 256),
+                          "padded slot holds the expert's trellis, suh and svh");
+                }
+            }
+            std::vector<char> small(size_t(pad.slot_bytes) - 128);
+            expect_throw([&] { pad.read_slice_body(0, small.data(), small.size(), false); }, "padded slot of the wrong size is refused");
+            const auto same = mh.stack({"mix0", "mix0"}, /*require_uniform=*/false, /*pad_mixed=*/true);
+            check(same.uniform_slices && !same.slot_bytes && !same.slice_layouts, "pad_mixed leaves a uniform stack as it was");
+            // a slot that was never filled, or belongs to another shape, holds nothing
+            std::vector<char> empty(size_t(pad.slot_bytes), 0);
+            check(!x3_padded_slot_held(empty.data(), empty.size(), 128, 128), "an empty slot holds no width");
+            pad.read_slice_body(0, empty.data(), empty.size(), false);
+            check(!x3_padded_slot_held(empty.data(), empty.size(), 128, 256), "a slot of another shape holds no width");
+            for (uint32_t w = 16; w <= 96; w += 8)
+                check(!x3_padded_slot_words(128, 128, x3_trellis_bytes(128, 128, w) + 512), "a uniform body is never a padded slot");
         }
     }
 }

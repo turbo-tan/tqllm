@@ -2,6 +2,8 @@
 // window.hpp: the host-visible plan of the X3 window GEMV (kernels in gemv_window.cu). Plain C++ so the
 // format layer (src/formats/x3.cpp) can build a list without seeing a kernel: one XwList = the row parts of
 // one matvec that share a codec; the codec table's `window` entry runs it.
+#include "x3_record.hpp"
+
 #include <cuda_fp16.h>
 
 #include <cstddef>
@@ -38,7 +40,8 @@ struct XwPart {
     int kparts;          // k split across items (divides cols / 16)
     int item0;           // first gemv item of this part
     int out_off;         // row offset of the part inside y (dense / decode lists); with aidx it is 0, or the row offset
-                         // of the up half when gate and up ran as one call
+                         // of the up half when gate and up ran as one call. Prompt lists of a padded bank: the trellis
+                         // words the host launches this part with (x3_slot_check)
     const half* x;       // MoE lists: this part's input [cols] (dense lists: the call's x, nullptr here)
     const int* gsrc;     // prompt MoE lists: the pass's assignment ids (column t = assignment gsrc[t])
     int nv;              // prompt MoE lists: valid columns of the pass (the rest stage zeros, write nothing)
@@ -82,21 +85,37 @@ struct XwExpert {
     int codec;
 };
 
-// Routed-expert bank descriptor: either a device XwExpert table (`table != nullptr`, mixed codecs)
-// or a uniformly strided device bank (`table == nullptr`, single codec at slot 0, e.g. MixedExpertCache).
+// Routed-expert bank descriptor: a device XwExpert table (`table != nullptr`, mixed codecs), or a strided device bank
+// (MixedExpertCache) of uniform slots (one codec) or of padded slots (x3_record.hpp), whose codec is read from the record
+// in the slot itself when the kernel runs. A slot without a valid record sets *fault (host memory the next host call or
+// synchronisation checks) and decodes as the narrowest codec, which stays inside the slot.
 struct XwBank {
     const XwExpert* table = nullptr;
     const char* base = nullptr;
     size_t stride = 0;
-    size_t tb = 0;
-    size_t sb = 0;
+    size_t trellis = 0, suh = 0, svh = 0;  // offsets in a slot
+    bool padded = false;
+    uint8_t codec_of[16] = {};             // padded: trellis words / 8 -> codec slot, XW_NO_CODEC for a width not in use
+    int* fault = nullptr;
+    static constexpr uint8_t XW_NO_CODEC = 0xff;
+    __host__ __device__ __forceinline__ int padded_codec(const X3Record& r) const {
+        const uint32_t kh = r.words / 8;
+        const bool ok = r.magic[0] == 'X' && r.magic[1] == '3' && r.magic[2] == 'R' && r.magic[3] == '2' &&
+                        r.codec == X3_CODEC_MUL1 && r.words % 8 == 0 && kh < 16;
+        return ok ? codec_of[kh] : XW_NO_CODEC;
+    }
     __host__ __device__ __forceinline__ XwExpert operator[](int slot) const {
         if (table) return table[slot];
         const char* p = base + size_t(slot) * stride;
-        return {reinterpret_cast<const uint32_t*>(p),
-                reinterpret_cast<const half*>(p + tb),
-                reinterpret_cast<const half*>(p + tb + sb),
-                0};
+        int codec = 0;
+        if (padded) {
+            codec = padded_codec(*reinterpret_cast<const X3Record*>(p));
+            if (codec == XW_NO_CODEC) { *fault = slot + 1; codec = 0; }
+        }
+        return {reinterpret_cast<const uint32_t*>(p + trellis),
+                reinterpret_cast<const half*>(p + suh),
+                reinterpret_cast<const half*>(p + svh),
+                codec};
     }
 };
 

@@ -139,7 +139,10 @@ struct KvBuf {
     // the reserved range (same address, the host pages stay where they are), in host memory until written (a write
     // promotes them first: ensure_range_on_device); a plain buffer is copied into a new
     // allocation. false (the buffer unchanged) when the memory or the reserved range does not hold it.
-    bool grow(size_t n, size_t keep) {
+    // share: the device share of a buffer of n bytes (kv_init_device_rows), 0 keeps the present one. The share a buffer
+    // was made with is capped at its size then, so a grown buffer left with it sent one old row to the host for every new
+    // one, and the resumed prompt read those over PCIe (#267). No page moves here: writes map them within the share.
+    bool grow(size_t n, size_t keep, size_t share = 0) {
         if (n <= bytes) return true;
         if (vmm) {
             const size_t want = (n + page - 1) / page * page;
@@ -153,6 +156,7 @@ struct KvBuf {
                     return false;
                 }
             span = want; bytes = n;
+            if (share && device_share != SIZE_MAX) device_share = (share + page - 1) / page * page;
             return true;
         }
         void * q = nullptr;

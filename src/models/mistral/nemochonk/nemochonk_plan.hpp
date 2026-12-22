@@ -89,7 +89,7 @@ inline uint64_t nemochonk_bank_proj_slot_bytes(const GgufTensor & t, int n_exper
         const int64_t ab = cpu::iq_bank_aux_row_bytes(t.type, cols);
         if (rb > 0 && ab >= 0) return rows * uint64_t(rb + ab);
     }
-    return t.bytes / uint64_t(n_expert);
+    return t.slot_bytes ? t.slot_bytes : t.bytes / uint64_t(n_expert);
 }
 
 inline uint64_t nemochonk_tensor_bytes_safe(const GgufFile & g, const std::string & name) {

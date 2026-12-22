@@ -3,6 +3,43 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- **Flash-Next: a growing conversation keeps its K/V on the GPU** (#267, #370; thanks @Biblejustin for the measurements that found it). When a turn made the conversation's K/V buffer larger, its GPU limit stayed at the old size, so old rows
+  went to host memory and the prompt read them over PCIe. RTX 5060 Ti 16 GB, a 45.2K-token conversation: 6.95 s to the first token of the resumed turn, before 10.85 s. The text is the same.
+
+## 3.7.0 (2026-12-22)
+
+### New
+- **NemoChonk EXL3 folders whose experts mix bit widths** (#306, #361; thanks @BBQ30 for the report and the exact file), such as Mia-AiLab's Flash-422B 1.75bpw file (109 GB). They stopped with `quantization differs in uniform bank`. The 422B file answers on one RTX 5060 Ti 16 GB with 31 GB of RAM, reading most experts from the SSD, so expect single-digit decode tok/s. Every expert gets a slot of the widest size in its layer, so this file's experts take 1.43x their file size in memory. Routed experts at 1.0 bit per weight have CUDA and AVX2 kernels.
+- **Muse-Glimmer-1.5, faster drafting:** with a DFlash2 drafter and `--np 1`, each step now checks a small tree of draft candidates instead of one chain (#300, #349; thanks @RM384 for the report and the retests). Greedy text stays identical to plain decoding. RTX 3090, TQ_L with the Q8_0 drafter, one greedy request of 350 tokens, before and after this change: prose 73.4 -> 80.9 and 70.5 -> 74.3 tok/s, code 151.9 -> 166.7 tok/s decode. `--draft-max N` caps the draft length and `--no-tree` goes back to one chain. RTX 30 and newer; a V100 keeps the single chain.
+- **Muse-Glimmer-1.5 with several users** (#363): with a drafter and `--np 2` or more, each step drafts only as many tokens as the model can check in one pass over the weights. RTX 3090, TQ_S with the Q4_0 drafter, a different short prompt per user, all generated tokens divided by the total time, before and after this change: 2 users 106 -> 164 tok/s, 4 users 115 -> 233, 8 users 139 -> 228. One user is unchanged. Greedy text is identical.
+- **Muse-Glimmer-1.5, more files:** the GSQ-RCO GGUFs (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) and their DFlash2 drafter (#322, #338, #341, #342), and Meta's INT4 `mmproj` and Q4_K drafter GGUFs (#279, #346; thanks @gdevenyi). `tqserve` also finds an `mmproj` file next to the model when its name carries the modality.
+- **NemoChonk loads all experts at start when they fit in VRAM** (#336, #360), so prompts run at full speed from the first one, and decode runs through CUDA graphs. Nano-95B TQ_Compact on two RTX 3090s, new prompts, identical text: code 115.4 tok/s (3.6.1: 90.7), text 113.3 (91.3). The server is ready later in exchange: Nano-95B TQ_Compact on two RTX 3090s takes 16.1 s from launch; 3.6.1 took 5.4 s and loaded the experts during the first requests. A first short question is answered 16.2 s after launch (3.6.1: 10.4 s), and a 17.8K-token prompt sent right after it at 19.5 s (3.6.1: 20.4 s).
+- **NemoChonk `--dense-quant q8_0|fp8|nvfp4|auto`** (off by default, #345): quantizes the BF16 dense weights while loading. For the official BF16 checkpoint; quantized GGUF files change little. Median decode over 8 chat answers, official Nano-95B files: two RTX 3090s 64.6 tok/s off, 75.9 `q8_0`, 89.1 `nvfp4`; DGX Spark 20.4 off, 28.1 `q8_0`, 34.3 `nvfp4`. Against 3.6.1, answers of up to 512 tokens to new prompts on two RTX 3090s: code 140.0 tok/s with `nvfp4` (3.6.1: 87.8), text 120.7 (74.4). `nvfp4` moves the output distribution the most; `q8_0` stays closest to BF16.
+- **`tqllm` asks which downloaded model to run** when it has to start a server and none is given, also for `tqllm opencode`, `tqllm claude` and `tqllm codex` (#298, #347). `--model` still wins.
+
+### Fixed
+- **Muse-Glimmer-1.5 on Apple Silicon, long prompts** (since 3.5.0, #359): prompts of about 2,100 to 4,200 tokens were read with parts of the attention window already overwritten, without an error, and longer ones failed with HTTP 500. Please update if you use Muse on a Mac.
+- **Vision on NemoChonk and Flash-Next:** GPU memory lent to the vision encoder is refilled only when it fits, and a refill that has to wait no longer fails another request (#295, #310 by @fdematos).
+- **Two-GPU split:** ranks check that they exchange the same number of bytes, and the split test drafts n-grams for real (#263, #319 by @fdematos). DeepSeek-V4.1: unused attention kernels removed (#284, #321 by @fdematos).
+- **Qwen3.8-Flash-Next on small cards:** a resumed prompt no longer counts resident K/V twice, so it stops borrowing expert memory (#267, #334), and moving K/V to the GPU keeps the planned reserve free instead of a fixed 3 GiB (#339).
+- **Default drafter:** chosen by architecture and hidden size, so Flash-Next no longer loads the Qwen4-35B drafter and stops (#323, #333).
+- **Vulkan:** dense prefill is submitted layer by layer and follows `-ub` (#337).
+- **Release checks:** `tools/coherence_gate.py` reports how a server died (#352, #356); GB10, RTX 5060 Ti and DeepSeek-V4.1 test fixes (#316, #335, #343, #344, #348, #350, #365, #366).
+
+### Known issues
+- NemoChonk-Flash 422B with experts read from the SSD: repeats of the same greedy request can differ. On a machine with 32 GB of RAM set `TQLLM_HOST_TIER=16`; the default pins more RAM and is not tested there.
+- NemoChonk with all experts in VRAM: the server starts listening only after the experts are loaded (see above).
+- Muse-Glimmer-1.5: prose stays slower than code with the drafter (#300), and requests with a temperature above 0 do not use the drafter yet (#280).
+- Muse-Glimmer-1.5 on a V100: greedy text with the drafter can differ from the text without it.
+- Qwen3.8-Flash-Next: a resumed turn can still read one short extra chunk, about 2 s, when it resumes off the chunk grid (#271).
+- NemoChonk-Nano at the 8 GB cap: the same request repeated to a running server can give a different greedy answer. `TQLLM_DEBUG=moe_cpu_threads:0` gives identical repeats, at lower speed.
+- NemoChonk-Flash 422B: one RTX 3090 at 131072 context is very slow (experts stream from NVMe); two RTX 3090s need `TQLLM_HOST_TIER=85` for prompts past 128K tokens; on GB10 use `--fit-target` with `--vram-budget`.
+- Muse-Glimmer-1.5: a wrong answer on my math recurrence prompt with one-GPU greedy decoding.
+- Mac M5 on macOS 27 can repeat one token on Qwen3.8-27B MLX 4-bit (#24). Workaround: `TQLLM_DEBUG=no_matrix_unit`.
+
 ## 3.6.1 (2026-12-21)
 
 Bug fixes only.

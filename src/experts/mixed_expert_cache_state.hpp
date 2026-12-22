@@ -64,6 +64,7 @@ struct MixedExpertCache::State {
         bool synced = false, temporary = false;
         std::vector<uint8_t> speculative, inflight, dripping, in_use, scan_transient;  // prefetch / drip / last-compute / transient-scan slot masks
         std::vector<uint64_t> pf_age;      // clock of the slot's last prefetch fill (TQFN_VALUE_VICTIM)
+        std::array<std::vector<uint8_t>, 3> slot_layouts;  // State::view: what each padded slot holds
         Bank(State & s, int l, int c) : owner(s), layer(l), cap(c), ids(c, -1), ages(c), speculative(c, 0), inflight(c, 0), dripping(c, 0), in_use(c, 0), scan_transient(c, 0), pf_age(c, 0) {
             if (layer >= 0 && size_t(layer) < owner.layer_gen.size()) ++owner.layer_gen[size_t(layer)];
         }
@@ -128,6 +129,24 @@ struct MixedExpertCache::State {
             layer_cap[size_t(layer)] = int(std::clamp<size_t>(fit, size_t(floor), size_t(target)));
         }
     }
+    // Padded slots (set_expert_layouts): each expert's layout per layer and projection; null: uniform slots.
+    using Layouts = std::shared_ptr<const std::vector<uint8_t>>;
+    std::vector<std::array<Layouts, 3>> expert_layouts;
+    const std::vector<uint8_t> * layouts_of(int layer, int p) const {
+        return size_t(layer) < expert_layouts.size() ? expert_layouts[size_t(layer)][size_t(p)].get() : nullptr;
+    }
+    // The bank's matrix for a launch. What the padded slots hold is derived from `ids` here, on every call, so it is the
+    // same table the caller's slot numbers came from; the kernels check it against the slots.
+    Mat view(Bank & b, int p) const {
+        Mat m = b.matrices[size_t(p)];
+        const auto * of = layouts_of(b.layer, p);
+        if (!of || !b.stride[size_t(p)]) return m;
+        auto & held = b.slot_layouts[size_t(p)];
+        held.resize(size_t(b.cap));
+        for (int j = 0; j < b.cap; ++j) held[size_t(j)] = b.ids[size_t(j)] >= 0 ? (*of)[size_t(b.ids[size_t(j)])] : 0;
+        m.slot_layouts = held.data();
+        return m;
+    }
     size_t budget, live = 0, peak = 0;
     Source source;
     BatchSource batch_source;
@@ -179,6 +198,7 @@ struct MixedExpertCache::State {
     bool scratch_done_valid[2]{};
     std::array<size_t, 3> scratch_last_stride{}, scratch_last_aux{};
     bool scratch_has_layout = false;
+    std::array<std::vector<uint8_t>, 3> scratch_layouts;  // padded slots: what each scratch slot holds
     bool staged_misses = false;
     bool pipeline_loader_misses = false, repack_pool_unavailable = false, tiled_experts = false;
     static void tile_buf_if(bool on, const WeightFormat * wf, char * dst, size_t bytes, int rows, int cols) {
@@ -502,7 +522,8 @@ struct MixedExpertCache::State {
             if (!bank.stride[p]) continue;
             const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
             size_t slot = 0;
-            if (bank.matrices[p].fmt &&
+            // Named padded slots: a copy-back may still be writing the host block, and the kernels check the slot itself.
+            if (bank.matrices[p].fmt && !layouts_of(bank.layer, p) &&
                 bank.matrices[p].fmt->expert_slot_layout(bank.types[p], rows, cols, bank.stride[p], slot))
                 bank.matrices[p].fmt->validate_expert_slot(packed_src + poff, bank.stride[p], rows, cols);
             poff += bank.stride[p] + bank.aux_stride[p];
@@ -925,7 +946,7 @@ struct MixedExpertCache::State {
                 size_t slot = 0;
                 if (format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot)) {
                     format->check_expert_support();
-                    format->warm_expert_bank(rows, cols);
+                    format->warm_expert_bank(rows, cols, slot);
                     if (!slot || slot > budget / capacity || slot > UINT32_MAX)
                         throw std::invalid_argument("mixed cache: expert bank stride exceeds budget or layout limit");
                     bank->stride[p] = slot;

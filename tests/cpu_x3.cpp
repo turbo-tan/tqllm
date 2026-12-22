@@ -63,6 +63,36 @@ std::vector<uint16_t> make_random_x3_body(int rows, int cols, int kh) {
     return buf;
 }
 
+// A padded slot (x3_record.hpp) of every width parses to the uniform body's view; a slot with no valid record does not.
+void test_padded_slot() {
+    constexpr int R = 256, C = 512;
+    const size_t slot_b = tqllm::x3_padded_slot_bytes(R, C, 80);
+    check(x3_slot_size_ok(R, C, slot_b) && x3_body_kh(R, C, slot_b) == 0, "a padded size is a slot and not a uniform body");
+    std::vector<char> slot(slot_b, char(0x77));
+    X3BodyView v;
+    check(!x3_body_parse(slot.data(), slot_b, R, C, v), "a slot without a record is refused");
+    for (int kh = 2; kh <= 10; ++kh) {
+        const auto body = make_random_x3_body(R, C, kh);
+        const size_t tb = tqllm::x3_trellis_bytes(R, C, uint32_t(8 * kh));
+        const auto * b = reinterpret_cast<const char *>(body.data());
+        const auto rec = tqllm::x3_record_make(R, C, uint32_t(8 * kh), tqllm::X3_CODEC_MUL1);
+        std::memcpy(slot.data(), &rec, sizeof rec);
+        std::memcpy(slot.data() + tqllm::x3_slot_suh_offset(), b + tb, size_t(C) * 2u);
+        std::memcpy(slot.data() + tqllm::x3_slot_svh_offset(C), b + tb + size_t(C) * 2u, size_t(R) * 2u);
+        std::memcpy(slot.data() + tqllm::x3_slot_trellis_offset(R, C), b, tb);
+        X3BodyView u;
+        check(x3_body_parse(slot.data(), slot_b, R, C, v) && x3_body_parse(b, body.size() * 2u, R, C, u), "both forms parse");
+        check(v.kh == kh && v.rows == R && v.cols == C, "padded slot width");
+        std::vector<float> wv(size_t(R) * C), wu(size_t(R) * C);
+        x3_dequant_f32(v, wv.data());
+        x3_dequant_f32(u, wu.data());
+        check(wv == wu, "padded slot decodes to the uniform body's weights, kh=" + std::to_string(kh));
+    }
+    auto rec = tqllm::x3_record_make(R, C, 88, tqllm::X3_CODEC_MUL1);  // wider than the slot
+    std::memcpy(slot.data(), &rec, sizeof rec);
+    check(!x3_body_parse(slot.data(), slot_b, R, C, v), "a width beyond the slot is refused");
+}
+
 void test_kh_vs_scalar(int kh, int m) {
     constexpr int R = 256, C = 256;
     const auto buf = make_random_x3_body(R, C, kh);
@@ -326,6 +356,7 @@ void test_kslice_subnormal_and_nonfinite() {
 
 int main() try {
     test_body_parse();
+    test_padded_slot();
     for (int kh : {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) {
         for (int m : {1, 2, 3, 4, 5, 6, 7}) test_kh_vs_scalar(kh, m);
         test_dequant_f32(kh);

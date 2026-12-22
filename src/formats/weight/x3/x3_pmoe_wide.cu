@@ -173,6 +173,7 @@ void x3_mul1_pmoe_wide(const XwMoeList* L, int parts, int rows, int cols, int kp
     template void x3_mul1_pmoe_wide<KH>(const XwMoeList*, int, int, int, int, const half*, __nv_bfloat16*,             \
                                         cudaStream_t);
 
+INST_PMOE_WIDE(2)
 INST_PMOE_WIDE(3)
 INST_PMOE_WIDE(4)
 INST_PMOE_WIDE(5)

@@ -154,10 +154,11 @@ jobs:
           name: pypi-wheel-linux-${{ matrix.arch }}
           path: out/tqllm-*.whl
 
-  # PyPI: the macOS and Linux wheels (no sdist: it would try to build tqserve on the user's machine). Trusted
-  # Publishing (OIDC): no token in the repo. Runs for v* tags, or on demand with publish = true.
+  # PyPI (no sdist: it would try to build tqserve on the user's machine). Trusted Publishing (OIDC): no token in the
+  # repo. Runs for v* tags, or on demand with publish = true. One job per platform: GitHub is sometimes out of Macs for
+  # an hour, and Linux users should not wait for that. Until the macOS wheel is up, pip on a Mac keeps the last version.
   pypi:
-    needs: [prebuilt, linux]
+    needs: linux
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
     runs-on: ubuntu-latest
     environment: pypi
@@ -166,9 +167,25 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: pypi-wheel*
+          pattern: pypi-wheel-linux-*
           merge-multiple: true
           path: dist
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           skip-existing: true  # a re-run for a published version uploads only the missing files
+
+  pypi-macos:
+    needs: prebuilt
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: pypi-wheel
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          skip-existing: true
