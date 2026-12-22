@@ -156,7 +156,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         auto load = [&](uint32_t ctx) {
             expert_bytes = 0;
             return make_nemochonk_engine(g, cfg, ctx, range, comm, 0, margin, &expert_bytes, shared_host_avail,
-                                         use_mtp, reuse, o.prefill_int8, 0, dense_quant);
+                                         use_mtp, reuse, o.prefill_int8, dense_quant);
         };
         auto finish_rank_tier = [&](Engine & e) {
             int32_t ready = 1;
@@ -252,10 +252,8 @@ void register_nemochonk() {
                              return sp;
                          }
                          const uint32_t layers = uint32_t(cfg.n_layer);
-                         size_t phys_tot = 0;
-                         (void)device_free_bytes(&phys_tot);
-                         const size_t vram_cap_b = o.vram_budget_mb > 0 ? (size_t(o.vram_budget_mb) << 20) : 0u;
-                         const uint64_t eff_cap_b = vram_cap_b > 0 ? uint64_t(vram_cap_b) : uint64_t(phys_tot);
+                         size_t eff_cap_b = 0;  // the card's memory, or --vram-budget
+                         (void)device_free_bytes(&eff_cap_b);
                          const uint64_t margin = (eff_cap_b > 0 && eff_cap_b <= kNemoChonkHostEmbdVramThreshold)
                              ? nemochonk_keep_free_for_cap(eff_cap_b, o.fit_target_mb)
                              : fit_margin(o.fit, o.fit_target_mb, false);
@@ -285,7 +283,7 @@ void register_nemochonk() {
                                                    [&](uint32_t ctx, size_t * planned) {
                                                        return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin,
                                                                                     planned, 0, use_mtp, reuse,
-                                                                                    o.prefill_int8, vram_cap_b, dense_quant);
+                                                                                    o.prefill_int8, dense_quant);
                                                    },
                                                    [](Engine & e) {
                                                        nemochonk_calibrate_cpu_lane(e);

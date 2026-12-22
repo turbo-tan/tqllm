@@ -795,7 +795,7 @@ struct MixedExpertCache::State {
         size_t need = 0;
         for (size_t piece : saved_piece.at(layer)) need += expert_bank_piece_span(piece * size_t(cap));
         wait_misses_impl(); checked(cudaDeviceSynchronize());  // no kernel or copy may still use the old bank
-        size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+        const size_t fr = driver_free_bytes();
         if (live + bytes > budget || fr < need + keep_free) return false;
         auto bank = create(layer, std::array<ExpertPayload, 3>{}, cap);
         const size_t held = size_t(std::count_if(old.ids.begin(), old.ids.end(), [](int id) { return id >= 0; }));

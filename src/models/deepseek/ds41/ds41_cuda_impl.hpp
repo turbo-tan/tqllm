@@ -144,11 +144,7 @@ struct Ds41PrefillWork {
         if (need_rows <= ckv_f16_cap_rows && ckv_f16) return ckv_f16;
         if (stream) ds41_check(cudaStreamSynchronize(stream), "growing layer-major ckv_f16 cache");
         const size_t need_bytes = size_t(need_rows) * size_t(head_dim) * sizeof(__half);
-        size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_bytes + kDs41AllocSlack) {
-            (void) cudaGetLastError();
-            return ckv_f16;
-        }
+        if (driver_free_bytes() < need_bytes + kDs41AllocSlack) return ckv_f16;
         void *p = nullptr;
         if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
             (void) cudaGetLastError();

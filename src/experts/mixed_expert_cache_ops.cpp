@@ -654,7 +654,7 @@ int MixedExpertCache::regrow(size_t keep_free) {
             continue;
         }
         if (it->second->cap >= s.layer_target[size_t(l)]) continue;
-        size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+        const size_t fr = driver_free_bytes();
         const size_t grow = size_t(s.layer_target[size_t(l)] - it->second->cap) * s.slot_bytes(l);
         if (fr < keep_free + grow) continue;
         std::vector<int> held; for (int id : it->second->ids) if (id >= 0) held.push_back(id);
@@ -716,7 +716,7 @@ int MixedExpertCache::grow_into(size_t keep_free, int max_slots) {
     auto & s = *state_; s.drip_quiesce();
     if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);  // uniform slots: the per-layer caps start equal
     size_t per = 0; for (const auto & [l, b] : s.banks) per += s.slot_bytes(l);  // one more slot in every banked layer
-    size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
+    const size_t fr = driver_free_bytes();
     if (!per || fr <= keep_free) return 0;
     const int add = int((fr - keep_free) / per);
     int n = 0;

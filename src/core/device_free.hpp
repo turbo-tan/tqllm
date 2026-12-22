@@ -2,11 +2,13 @@
 // Free device memory a plan can count on. Unified-memory GPUs (GB10) report the page cache as used in cudaMemGetInfo
 // (121 GiB total, 2.9 GiB "free" with 97 GiB available), so their free memory comes from /proc/meminfo MemAvailable.
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <stdexcept>
@@ -136,6 +138,16 @@ inline bool is_wsl() {
 }
 inline size_t usable_free_bytes(size_t cuda_free, size_t total, bool integrated, const std::string & meminfo) {
     return integrated ? std::min(total, std::max(cuda_free, meminfo_available(meminfo))) : cuda_free;
+}
+// --vram-budget: this process's own ceiling on every device, in bytes (0: none). Everything an engine sizes from free memory
+// asks device_free_bytes() (device_free_cuda.hpp), which never says more than the ceiling leaves, so one place keeps it for
+// all of them. Before, NemoChonk checked it in seven places and forgot it where the K/V grows; the other engines ignored it.
+inline std::atomic<size_t> & vram_ceiling() {
+    static std::atomic<size_t> bytes{0};
+    return bytes;
+}
+inline size_t room_under(size_t ceiling, size_t used) {
+    return !ceiling ? std::numeric_limits<size_t>::max() : ceiling > used ? ceiling - used : 0;
 }
 inline bool host_ram_fits(size_t need_bytes, size_t available_bytes, size_t min_keep_bytes = size_t(2) << 30) {
     return !available_bytes || !need_bytes || (need_bytes <= available_bytes && available_bytes - need_bytes >= min_keep_bytes);

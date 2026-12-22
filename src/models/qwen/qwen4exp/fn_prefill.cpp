@@ -166,8 +166,7 @@ void DecodeModel::release_prefill() {
     ++cp.rt.prefill_epoch;
     if (res_keep && res_keep->count > size_t(64) * width) { PersistentAlloc keep; res_keep.reset(); res_keep = std::make_unique<Device<float>>(size_t(64) * width); }
     res_keep_b.reset();
-    size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
-    if (fr < cp.rt.trim_below) ck(tqllm::trim_device_pool());
+    if (tqllm::driver_free_bytes() < cp.rt.trim_below) ck(tqllm::trim_device_pool());
 }
 
 void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * ple_rows, MixedExpertCache & cache, AttentionState * att_override,
