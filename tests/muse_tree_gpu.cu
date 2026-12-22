@@ -14,6 +14,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <string>
+#include <tuple>
 #include <vector>
 
 namespace tqllm {
@@ -31,6 +34,54 @@ uint16_t f32_to_f16_u16(float f) {
     uint16_t u = 0;
     std::memcpy(&u, &h, sizeof(u));
     return u;
+}
+std::vector<float> det_vals_tree(size_t n, uint32_t seed, float scale) {
+    std::vector<float> out(n);
+    uint32_t x = seed * 2654435761u + 17u;
+    for (size_t i = 0; i < n; ++i) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        const float u = float(x & 0xffffu) / 32768.0f - 1.0f;
+        out[i] = u * scale;
+    }
+    return out;
+}
+std::vector<char> encode_bf16_tree(const std::vector<float> & v) {
+    std::vector<char> out(v.size() * 2u);
+    for (size_t i = 0; i < v.size(); ++i) {
+        const uint16_t u = f32_to_bf16_u16(v[i]);
+        std::memcpy(out.data() + i * 2u, &u, 2);
+    }
+    return out;
+}
+void write_st_items_tree(
+    const std::filesystem::path & path,
+    const std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<char>>> & items) {
+    std::string hdr = "{";
+    uint64_t off = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto & [name, dtype, shape, bytes] = items[i];
+        if (i) hdr += ",";
+        hdr += "\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
+        for (size_t d = 0; d < shape.size(); ++d) {
+            if (d) hdr += ",";
+            hdr += std::to_string(shape[d]);
+        }
+        hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes.size()) + "]}";
+        off += bytes.size();
+    }
+    hdr += "}";
+    while ((hdr.size() & 7u) != 0u) hdr.push_back(' ');
+    const uint64_t hlen = hdr.size();
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(&hlen), 8);
+    out.write(hdr.data(), std::streamsize(hdr.size()));
+    for (const auto & [name, dtype, shape, bytes] : items) {
+        (void) name; (void) dtype; (void) shape;
+        if (!bytes.empty()) out.write(bytes.data(), std::streamsize(bytes.size()));
+    }
+    out.flush();
 }
 }  // namespace
 
@@ -221,6 +272,152 @@ int run_muse15_tree_verify_case(const std::filesystem::path & dir) {
     std::printf("case %-18s worst_diff=%.8f draft_max3_prop=%llu/%llu -> %s\n",
                 "muse15_tree_verify", worst_tree_diff, (unsigned long long)st3[2], (unsigned long long)st3[1],
                 (fails == 0 && worst_tree_diff <= 1e-4f) ? "PASS" : "FAIL");
+    return fails;
+}
+
+int run_muse15_bf16_np4_batch_cap_case(const std::filesystem::path & dir) {
+    int fails = 0;
+    const auto bf_dir = dir / "muse15_bf16_np4_hf";
+    const auto dfl_dir = dir / "muse15_bf16_dflash2_hf";
+    std::filesystem::create_directories(bf_dir);
+    std::filesystem::create_directories(dfl_dir);
+
+    const uint64_t L = 4, H = 256, NH = 32, NKV = 2, HD = 128, FF = 256;
+    const uint64_t QD = NH * HD, KD = NKV * HD, V = 64;
+    const uint64_t DFL_QD = 4u * HD;
+
+    auto build_st = [&](const std::filesystem::path & dst_dir, const char * cfg_str, bool is_drafter) {
+        { std::ofstream cfg(dst_dir / "config.json"); cfg << cfg_str; }
+        std::vector<std::tuple<std::string, std::string, std::vector<uint64_t>, std::vector<char>>> st;
+        auto add_bf16_sh = [&](const std::string & nm, std::vector<uint64_t> sh, uint32_t seed, float sc) {
+            uint64_t n = 1;
+            for (auto d : sh) n *= d;
+            st.emplace_back(nm, "BF16", std::move(sh), encode_bf16_tree(det_vals_tree(n, seed, sc)));
+        };
+        auto add_const_bf16 = [&](const std::string & nm, std::vector<uint64_t> sh, float v) {
+            uint64_t n = 1;
+            for (auto d : sh) n *= d;
+            st.emplace_back(nm, "BF16", std::move(sh), encode_bf16_tree(std::vector<float>(n, v)));
+        };
+        if (!is_drafter) {
+            std::ofstream tj(dst_dir / "tokenizer.json");
+            tj << R"({"version":"1.0","added_tokens":[{"id":62,"content":"<|eom|>","special":true},{"id":63,"content":"<|eot|>","special":true}],"post_processor":null,"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}})";
+            std::ofstream tc(dst_dir / "tokenizer_config.json");
+            tc << R"({"add_bos_token":null,"bos_token":"a","eos_token":"b"})";
+            const std::string P = "model.language_model.";
+            add_bf16_sh(P + "embed_tokens.weight", {V, H}, 811, 0.35f);
+            add_const_bf16(P + "norm.weight", {H}, 1.0f);
+            add_bf16_sh("lm_head.weight", {V, H}, 812, 0.25f);
+            for (uint64_t l = 0; l < L; ++l) {
+                const std::string s = P + "layers." + std::to_string(l) + ".";
+                const uint32_t b = 820u + uint32_t(l) * 20u;
+                add_const_bf16(s + "input_layernorm.weight", {H}, 0.05f);
+                add_const_bf16(s + "post_attention_layernorm.weight", {H}, -0.05f);
+                add_const_bf16(s + "pre_feedforward_layernorm.weight", {H}, 0.0f);
+                add_const_bf16(s + "post_feedforward_layernorm.weight", {H}, -0.1f);
+                add_bf16_sh(s + "self_attn.q_proj.weight", {QD, H}, b + 1, 0.05f);
+                add_bf16_sh(s + "self_attn.k_proj.weight", {KD, H}, b + 2, 0.05f);
+                add_bf16_sh(s + "self_attn.v_proj.weight", {KD, H}, b + 3, 0.05f);
+                add_bf16_sh(s + "self_attn.gate_proj.weight", {QD, H}, b + 4, 0.05f);
+                add_bf16_sh(s + "self_attn.o_proj.weight", {H, QD}, b + 5, 0.05f);
+                add_bf16_sh(s + "mlp.gate_proj.weight", {FF, H}, b + 6, 0.05f);
+                add_bf16_sh(s + "mlp.up_proj.weight", {FF, H}, b + 7, 0.05f);
+                add_bf16_sh(s + "mlp.down_proj.weight", {H, FF}, b + 8, 0.05f);
+            }
+        } else {
+            add_bf16_sh("fc.weight", {H, 2u * H}, 901, 0.05f);
+            add_const_bf16("hidden_norm.weight", {H}, 1.0f);
+            add_const_bf16("norm.weight", {H}, 1.0f);
+            add_bf16_sh("candidate_selector.hidden_projection.weight", {H, H}, 902, 0.05f);
+            add_bf16_sh("candidate_selector.predecessor_codebook", {V, H}, 903, 0.05f);
+            add_bf16_sh("candidate_selector.successor_codebook", {V, H}, 904, 0.05f);
+            for (uint64_t l = 0; l < 2u; ++l) {
+                const std::string p = "layers." + std::to_string(l) + ".";
+                const uint32_t b = 950u + uint32_t(l) * 20u;
+                add_const_bf16(p + "input_layernorm.weight", {H}, 1.0f);
+                add_const_bf16(p + "post_attention_layernorm.weight", {H}, 1.0f);
+                add_const_bf16(p + "self_attn.q_norm.weight", {HD}, 1.0f);
+                add_const_bf16(p + "self_attn.k_norm.weight", {HD}, 1.0f);
+                add_const_bf16(p + "attention_conv.base_kernel", {2, 2, H}, 0.25f);
+                add_const_bf16(p + "mlp_conv.base_kernel", {2, 2, H}, 0.25f);
+                add_bf16_sh(p + "attention_conv.kernel_projection.weight", {64, H}, b + 1, 0.05f);
+                add_bf16_sh(p + "mlp_conv.kernel_projection.weight", {64, H}, b + 2, 0.05f);
+                add_bf16_sh(p + "self_attn.q_proj.weight", {DFL_QD, H}, b + 3, 0.05f);
+                add_bf16_sh(p + "self_attn.k_proj.weight", {KD, H}, b + 4, 0.05f);
+                add_bf16_sh(p + "self_attn.v_proj.weight", {KD, H}, b + 5, 0.05f);
+                add_bf16_sh(p + "self_attn.o_proj.weight", {H, DFL_QD}, b + 6, 0.05f);
+                add_bf16_sh(p + "mlp.gate_proj.weight", {FF, H}, b + 7, 0.05f);
+                add_bf16_sh(p + "mlp.up_proj.weight", {FF, H}, b + 8, 0.05f);
+                add_bf16_sh(p + "mlp.down_proj.weight", {H, FF}, b + 9, 0.05f);
+            }
+        }
+        write_st_items_tree(dst_dir / "model.safetensors", st);
+    };
+
+    build_st(bf_dir,
+        R"({"architectures":["MuseGlimmerForConditionalGeneration"],"text_config":{"num_hidden_layers":4,"vocab_size":64,"max_position_embeddings":512,"hidden_size":256,"intermediate_size":256,"num_attention_heads":32,"num_key_value_heads":2,"head_dim":128,"rms_norm_eps":1e-5,"post_norm_eps":1e-8,"sliding_window":128,"layer_types":["sliding_attention","sliding_attention","sliding_attention","full_attention"],"layer_rope_theta":{"sliding_attention":500000.0,"full_attention":0},"qk_scale_factor":3.87,"output_multiplier":0.19611613513818404,"final_logit_softcapping":20.0}})",
+        false);
+    build_st(dfl_dir,
+        R"({"architectures":["DFlash2DraftModel"],"hidden_size":256,"intermediate_size":256,"num_hidden_layers":2,"num_attention_heads":4,"num_key_value_heads":2,"head_dim":128,"rms_norm_eps":1e-5,"vocab_size":64,"sliding_window":128,"rope_parameters":{"rope_theta":500000.0},"dflash_config":{"block_size":16,"mask_token_id":60,"target_layer_ids":[1,3],"conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16}})",
+        true);
+
+    const std::vector<std::vector<uint32_t>> prompts4 = {
+        {1u, 4u, 9u, 15u, 23u, 31u, 42u},
+        {2u, 7u, 13u, 19u, 28u, 37u, 44u, 51u, 55u},
+        {3u, 8u, 14u, 21u, 33u, 45u, 56u, 58u, 12u, 26u, 39u},
+        {5u, 11u, 17u, 25u, 34u, 48u, 59u, 10u, 20u, 30u}
+    };
+    const uint32_t n_gen = 16u;
+    const GgufFile bf_g = gguf_open(bf_dir.string());
+    auto solo_plain = make_muse_engine_gguf(bf_g, "", 512u);
+    std::vector<std::vector<uint32_t>> ref_plain(4);
+    for (int s = 0; s < 4; ++s) {
+        solo_plain->set_ignore_eos(true);
+        solo_plain->spec_begin(prompts4[size_t(s)], n_gen, 0);
+        while (solo_plain->spec_advance()) {}
+        ref_plain[size_t(s)] = solo_plain->spec_finish(nullptr);
+    }
+
+    auto multi_spec = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", false, {}, {}, false, /*slots=*/4);
+    for (int s = 0; s < 4; ++s) {
+        multi_spec->select_slot(s);
+        multi_spec->set_ignore_eos(true);
+        multi_spec->spec_begin(prompts4[size_t(s)], n_gen, 0);
+    }
+    bool slot_done[4] = {false, false, false, false};
+    for (int iter = 0; iter < 64; ++iter) {
+        int ids[4]{}, n_live = 0;
+        for (int s = 0; s < 4; ++s) {
+            if (!slot_done[s]) ids[n_live++] = s;
+        }
+        if (n_live == 0) break;
+        bool step_done[4]{};
+        multi_spec->spec_step(ids, n_live, step_done);
+        for (int i = 0; i < n_live; ++i) {
+            slot_done[ids[i]] = step_done[i];
+        }
+    }
+    int multi_mis = 0;
+    uint64_t total_steps = 0, total_proposed = 0;
+    for (int s = 0; s < 4; ++s) {
+        uint64_t stats[5]{};
+        multi_spec->select_slot(s);
+        const auto out_s = multi_spec->spec_finish(stats);
+        if (out_s != ref_plain[size_t(s)]) ++multi_mis;
+        total_steps += stats[0];
+        total_proposed += stats[1];
+        multi_spec->spec_abort(s);
+    }
+    if (multi_mis != 0 || total_steps == 0 || total_proposed > total_steps * 6u) {
+        std::printf("FAIL [muse15_bf16_np4_cap] multi_mis=%d steps=%llu proposed=%llu\n",
+                    multi_mis, static_cast<unsigned long long>(total_steps),
+                    static_cast<unsigned long long>(total_proposed));
+        ++fails;
+    }
+    std::printf("case %-18s np4_exact=%d avg_drafts=%.2f -> %s\n",
+                "muse15_bf16_np4_cap", int(multi_mis == 0),
+                total_steps ? double(total_proposed) / double(total_steps) : 0.0,
+                fails ? "FAIL" : "PASS");
     return fails;
 }
 

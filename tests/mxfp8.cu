@@ -85,6 +85,7 @@ int main() try {
         std::vector<__half> x(size_t(NC) * cols);
         for (auto & v : x) v = __float2half((int(lcg() % 2001) - 1000) / 1000.0f);
         __half * dx; ck(cudaMalloc(&dx, x.size() * 2)); ck(cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
+        ck(cudaStreamSynchronize(cudaStreamPerThread));  // the upload is on this stream, the kernel below on `s`
         float * wide; ck(cudaMalloc(&wide, size_t(NC) * rows * 4));
         wf->matvec_f32(m, dx, wide, NC, s); ck(cudaStreamSynchronize(s));
         std::vector<float> yw(size_t(NC) * rows); ck(cudaMemcpy(yw.data(), wide, yw.size() * 4, cudaMemcpyDeviceToHost));

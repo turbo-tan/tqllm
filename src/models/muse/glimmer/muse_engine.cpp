@@ -658,6 +658,41 @@ void MuseEngine::load(const GgufFile & f) {
     if (devs_.size() > 1) {
         kernels_tag_ += "/gpus:" + std::to_string(devs_.size());
     }
+
+    std::vector<MuseExactColEntry> col_entries;
+    col_entries.reserve(layer_.size() * 8u);
+    auto add_mat_cap = [&](const Mat & m) {
+        if (!m.p || !m.fmt || m.rows <= 0 || m.cols <= 0) {
+            return;
+        }
+        const size_t rb = m.fmt->row_bytes(m.cols);
+        const uint64_t bytes = (rb > 0u)
+            ? uint64_t(rb) * uint64_t(m.rows)
+            : uint64_t(m.rows) * uint64_t(m.cols);
+        col_entries.push_back({bytes, m.fmt->max_exact_cols()});
+    };
+    for (const auto & L : layer_) {
+        if (L.has_qkvg) {
+            add_mat_cap(L.qkvg);
+        } else {
+            add_mat_cap(L.q);
+            add_mat_cap(L.k);
+            add_mat_cap(L.v);
+            add_mat_cap(L.attn_gate);
+        }
+        add_mat_cap(L.o);
+        if (L.has_gate_up) {
+            add_mat_cap(L.gate_up);
+        } else {
+            add_mat_cap(L.ffn_gate);
+            add_mat_cap(L.ffn_up);
+        }
+        add_mat_cap(L.ffn_down);
+    }
+    if (col_entries.empty()) {
+        add_mat_cap(head_);
+    }
+    batch_exact_col_cap_ = muse_dominant_exact_cols(col_entries);
 }
 
 void MuseEngine::allocate() {

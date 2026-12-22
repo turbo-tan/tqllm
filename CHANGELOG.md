@@ -21,7 +21,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Qwen3.8-Flash-Next on small cards:** a resumed prompt no longer counts resident K/V twice, so it stops borrowing expert memory (#267, #334), and moving K/V to the GPU keeps the planned reserve free instead of a fixed 3 GiB (#339).
 - **Default drafter:** chosen by architecture and hidden size, so Flash-Next no longer loads the Qwen4-35B drafter and stops (#323, #333).
 - **Vulkan:** dense prefill is submitted layer by layer and follows `-ub` (#337).
-- **Release checks:** `tools/coherence_gate.py` reports how a server died (#352, #356); GB10, RTX 5060 Ti and DeepSeek-V4.1 test fixes (#316, #335, #343, #344, #348, #350).
+- **Release checks:** `tools/coherence_gate.py` reports how a server died (#352, #356); GB10, RTX 5060 Ti and DeepSeek-V4.1 test fixes (#316, #335, #343, #344, #348, #350, #365, #366).
 
 ### Known issues
 - NemoChonk-Flash 422B with experts read from the SSD: repeats of the same greedy request can differ. On a machine with 32 GB of RAM set `TQLLM_HOST_TIER=16`; the default pins more RAM and is not tested there.

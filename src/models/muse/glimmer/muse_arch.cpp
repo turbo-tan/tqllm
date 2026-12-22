@@ -521,4 +521,50 @@ MuseMemoryPlan muse_plan_memory(
     return plan;
 }
 
+int muse_dominant_exact_cols(const std::vector<MuseExactColEntry> & entries) {
+    constexpr int kMaxCap = 64;
+    std::vector<std::pair<int, uint64_t>> buckets;
+    buckets.reserve(entries.size());
+    uint64_t total_bytes = 0;
+    for (const auto & e : entries) {
+        if (e.weight_bytes == 0 || e.exact_cols <= 0) {
+            continue;
+        }
+        const int clamped = std::clamp(e.exact_cols, 1, kMaxCap);
+        buckets.emplace_back(clamped, e.weight_bytes);
+        total_bytes += e.weight_bytes;
+    }
+    if (total_bytes == 0) {
+        return kMaxCap;
+    }
+    std::sort(buckets.begin(), buckets.end(), [](const auto & a, const auto & b) {
+        return a.first < b.first;
+    });
+    const uint64_t threshold = (total_bytes + 1u) / 2u;
+    uint64_t cum = 0;
+    for (size_t i = 0; i < buckets.size();) {
+        const int ec = buckets[i].first;
+        while (i < buckets.size() && buckets[i].first == ec) {
+            cum += buckets[i].second;
+            ++i;
+        }
+        if (cum >= threshold) {
+            return ec;
+        }
+    }
+    return buckets.back().first;
+}
+
+int muse_batch_want_cap(int live_slots, int drafting_slots, int exact_col_cap, int max_drafts_per_slot) {
+    const int eff_max = std::max(0, max_drafts_per_slot);
+    if (live_slots <= 1 || drafting_slots <= 0) {
+        return eff_max;
+    }
+    const int cap = std::clamp(exact_col_cap, 1, 64);
+    if (live_slots >= cap) {
+        return 0;
+    }
+    return std::min(eff_max, std::max(0, (cap - live_slots) / drafting_slots));
+}
+
 }  // namespace tqllm
