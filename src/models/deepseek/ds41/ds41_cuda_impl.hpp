@@ -10,6 +10,7 @@
 #include "ds41_swa_points.hpp"
 #include "engine.hpp"
 #include "bank_owner.hpp"
+#include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_runner.hpp"
 #include "gumbel_gpu.hpp"
