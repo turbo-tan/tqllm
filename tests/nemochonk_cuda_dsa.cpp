@@ -867,6 +867,8 @@ void test_dsa_dpos_graph_parity() {
         ref_kn.upload(k_new0); ref_vn.upload(v_new0); ref_ikn.upload(ik_new0);
         dsa_kv_write(ref_kn.p, ref_vn.p, ref_ikn.p, ref_kc.p, ref_vc.p, ref_ikc.p,
                      head_dim, idx_d, pos0, n_tok, st);
+        // st is non-blocking: upload()'s cudaMemcpy does not wait for the pos0 write still reading ref_kn
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
         ref_kn.upload(k_new1); ref_vn.upload(v_new1); ref_ikn.upload(ik_new1);
         dsa_kv_write(ref_kn.p, ref_vn.p, ref_ikn.p, ref_kc.p, ref_vc.p, ref_ikc.p,
                      head_dim, idx_d, pos1, n_tok, st);
