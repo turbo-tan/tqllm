@@ -10,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 #include <stdexcept>
 #include <vector>
@@ -145,6 +146,41 @@ inline size_t usable_free_bytes(size_t cuda_free, size_t total, bool integrated,
 inline std::atomic<size_t> & vram_ceiling() {
     static std::atomic<size_t> bytes{0};
     return bytes;
+}
+// What a backend must read before the first allocation under a ceiling (device_free_cuda.hpp sets it).
+inline void (*& on_vram_ceiling())() {
+    static void (*start)() = nullptr;
+    return start;
+}
+// Holds a ceiling (0: none) for as long as it lives: one per model, also when its load throws. With several, the lowest counts.
+class VramBudget {
+    struct Held { std::mutex mu; std::multiset<size_t> bytes; };
+    static Held & held() { static Held h; return h; }
+    static void apply(const Held & h) { vram_ceiling() = h.bytes.empty() ? 0 : *h.bytes.begin(); }
+    size_t bytes_;
+public:
+    explicit VramBudget(size_t bytes) : bytes_(bytes) {
+        if (!bytes_) return;
+        if (on_vram_ceiling()) on_vram_ceiling()();
+        auto & h = held();
+        std::lock_guard<std::mutex> lk(h.mu);
+        h.bytes.insert(bytes_);
+        apply(h);
+    }
+    ~VramBudget() {
+        if (!bytes_) return;
+        auto & h = held();
+        std::lock_guard<std::mutex> lk(h.mu);
+        h.bytes.erase(h.bytes.find(bytes_));
+        apply(h);
+    }
+    VramBudget(const VramBudget &) = delete;
+    VramBudget & operator=(const VramBudget &) = delete;
+};
+// A card's size as a plan may see it.
+inline size_t size_under_ceiling(size_t total) {
+    const size_t ceiling = vram_ceiling();
+    return ceiling ? std::min(total, ceiling) : total;
 }
 inline size_t room_under(size_t ceiling, size_t used) {
     return !ceiling ? std::numeric_limits<size_t>::max() : ceiling > used ? ceiling - used : 0;

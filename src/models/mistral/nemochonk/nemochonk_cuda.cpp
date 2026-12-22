@@ -1260,10 +1260,11 @@ void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
         dsa_idx_scores_mem.reset(); dsa_idx_scores = nullptr; dsa_idx_scores_cap = 0;
     }
     const size_t need_b = alloc_n * sizeof(float);
-    const size_t keep = nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve);
-    if (bank && lazy_kv && device_free_bytes() < need_b + keep) {
-        trim_cuda_mempool();
+    // a K/V mapped in full at load has its reserve already: then only the scores themselves need room
+    const size_t keep = lazy_kv ? nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve) : 0;
+    if (bank && device_free_bytes() < need_b + keep) {
         synchronize();
+        trim_cuda_mempool();
         const size_t fr = device_free_bytes();
         if (fr < need_b + keep) (void)banks().shrink((need_b + keep) - fr, std::max(cfg.n_expert_used, kv_bank_floor_slots), /*keep_full=*/true);
     }

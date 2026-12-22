@@ -71,7 +71,9 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
             }
             fr = tqllm::unified_free(fr, tot, avail, mfree);
         }
-        fr = std::min(fr, vram_room_bytes());
+        // WSL reads the card as full near the limit: there the engine's own allocations count here too
+        constexpr size_t kContext = size_t(416) << 20;
+        fr = std::min(fr, wsl ? room_under(vram_ceiling(), tqllm_cuda::dev_bytes() + kContext) : vram_room_bytes());
         if (tqllm::debug_on("memlog"))
             std::fprintf(stderr, "tqllm: fit measure: engine %.2f GB, driver free %.2f GB, total %.2f GB, before %.2f GB -> free %.2f GB\n",
                          double(tqllm_cuda::dev_bytes()) / 1e9, double(df) / 1e9, double(tot) / 1e9, double(used_before) / 1e9,
@@ -319,7 +321,7 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
             // to the KV steps as before
             const size_t eb = user_embed ? 0 : short_embed;
             const size_t fr_m = fr + short_kv + short_head + eb;
-            if (loaded && short_kv && fr_m >= margin) {  // no int8 head (two-stage 4-bit head only): short_head 0
+            if (loaded && short_kv && fr >= kFreeSaturated && fr_m >= margin) {  // a reading of ~0 hides how much is missing; no int8 head (two-stage 4-bit head only): short_head 0
                 measuring = false;
                 host_ok = ctx;
                 probe_head = true, probe_embed = opt.embed_host;

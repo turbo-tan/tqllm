@@ -31,7 +31,7 @@ std::string check_mode(const std::filesystem::path & p, const EngineOptions & o,
 
 // `weights`: a GGUF file, a Hugging Face checkpoint folder, a Flash-Next .tqfn manifest, or DIR/weights.tqbin (Qwen2)
 Model::Model(const std::string & w, const std::string & t, uint32_t c, int slots, const EngineOptions & o)
-    : impl_(std::make_unique<Impl>()) {
+    : impl_(std::make_unique<Impl>(size_t(std::max(0L, o.vram_budget_mb)) << 20)) {
     const std::filesystem::path p(w);
     const EngineEntry * engine = find_engine(p);
     if (!engine) {
@@ -39,7 +39,6 @@ Model::Model(const std::string & w, const std::string & t, uint32_t c, int slots
         throw std::invalid_argument("no engine in this build serves " + w);
     }
     const std::string mode_note = check_mode(p, o, *engine, slots);
-    if (o.vram_budget_mb > 0) vram_ceiling() = size_t(o.vram_budget_mb) << 20;
     const auto t_load0 = std::chrono::steady_clock::now();
     impl_->e = engine->make(w, t, c, slots, o);
     const double wall_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();

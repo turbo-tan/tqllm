@@ -1,7 +1,7 @@
 // Expert banks lent outside a prompt's plan (src/experts/bank_loans.hpp), on a mock card: which banks go, what is
 // remembered for them, and that a return under tight memory defers instead of pushing a healthy bank out.
 #include "bank_owner.hpp"
-#include "../core/device_free.hpp"
+#include "device_free.hpp"
 
 #include <cstdio>
 #include <stdexcept>

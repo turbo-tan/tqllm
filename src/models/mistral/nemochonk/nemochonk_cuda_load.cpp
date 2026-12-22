@@ -126,8 +126,7 @@ void * NemoChonkCuda::allocate(size_t bytes) {
             const NemoChonkSlabStep step = slab_cursor.plan_alloc(bytes);
             return active_slab_base + step.offset;
         }
-        require_vram_room(bytes, "NemoChonk weights and buffers");
-        const NemoChonkSlabStep step = slab_cursor.plan_alloc(bytes, vram_room_bytes());
+        const NemoChonkSlabStep step = slab_cursor.plan_alloc(bytes, require_vram_room(bytes, "NemoChonk weights and buffers"));
         if (!step.direct) {
             void * slab_ptr = nullptr;
             if (cudaMalloc(&slab_ptr, step.new_slab_bytes) == cudaSuccess) {
@@ -898,7 +897,7 @@ void NemoChonkCuda::allocate_state() {
         }
         const size_t kv_dev_b = dsa_kv.mapped_bytes() + dsa_ik_kv.mapped_bytes();
         kv_bytes_total += kv_dev_b;
-        if (!vram_room_bytes()) require_vram_room(1, "NemoChonk K/V");
+        require_vram_room(1, "NemoChonk K/V");
     }
     reset_recurrent_state();
 
@@ -1484,11 +1483,10 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         size_t tier_rank_b = total_all_experts_b;
         if (!high_ht_cap && local_ranks == 1) {
             const size_t est_bank_b = std::min(avail_for_bank_full, total_all_experts_b);
-            const size_t est_proc_vram = process_vram_bytes() + est_bank_b + padding;
             tier_rank_b = std::min(
                 total_all_experts_b,
                 std::max(min_bytes,
-                         nemochonk_cold_host_tier_target_bytes(total_all_experts_b, est_bank_b, est_proc_vram, tier_chunk_b)));
+                         nemochonk_cold_host_tier_target_bytes(total_all_experts_b, est_bank_b, tier_chunk_b)));
         }
         const size_t kPtBytesPerGib =
             (nemochonk_linux_thp_available() && host_ram_bytes() > (size_t(32) << 30))
@@ -1873,8 +1871,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             const size_t scr_b = max_slot_b * size_t(transient_slots) + kExpertBankMaxPadding;
             if (planned_exp + scr_b + keep_free <= vram_room_bytes()) {
                 try {
-                    if (bank->init_transient_scratch(transient_slots, max_slot_b)) {
-                    }
+                    (void)bank->init_transient_scratch(transient_slots, max_slot_b);
                 } catch (...) {
                     (void)cudaGetLastError();  // optional acceleration: degrade cleanly to 0 transient slots on OOM
                 }
