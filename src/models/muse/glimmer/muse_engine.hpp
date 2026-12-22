@@ -278,6 +278,7 @@ struct MuseEngine final : Engine {
     uint32_t * h_dfl_tok_ = nullptr;
     uint32_t * d_dfl_tok_map_ = nullptr;
     int max_drafts_ = 0;
+    int batch_exact_col_cap_ = 64;
     bool fixed_drafts_ = false;
     bool skip_feat_tap_ = false;
     int feat_rows_ = 0;

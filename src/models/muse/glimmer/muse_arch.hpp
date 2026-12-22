@@ -147,4 +147,15 @@ MuseMemoryPlan muse_plan_memory(
     bool swa_ring_buffer = true,
     uint64_t mmproj_bytes = 0);
 
+struct MuseExactColEntry {
+    uint64_t weight_bytes = 0;
+    int exact_cols = 0;
+};
+
+// Returns the byte-weighted median max_exact_cols() in [1, 64] across dense body weights (defaults to 64 if empty).
+int muse_dominant_exact_cols(const std::vector<MuseExactColEntry> & entries);
+
+// Caps per-slot speculative drafts in multi-slot batched verify so total verified tokens stay within exact_col_cap.
+int muse_batch_want_cap(int live_slots, int drafting_slots, int exact_col_cap, int max_drafts_per_slot = 15);
+
 }  // namespace tqllm
