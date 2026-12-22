@@ -7,6 +7,8 @@
 #include <cstdint>
 
 namespace tqllm_cuda {
+void set_nc_exp_mt_mode(int mode);
+int nc_exp_mt_mode();
 void k_expert_gemm(int fmt, const uint8_t *, const void *, const __half *, __nv_bfloat16 *,
                    int rows, int cols, const int * counts, const int * groups,
                    int capacity, int experts, int topk, bool per_expert_input, cudaStream_t);

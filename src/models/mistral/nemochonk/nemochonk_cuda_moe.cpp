@@ -97,40 +97,48 @@ std::string trace_ids(std::vector<int> v) {
 }  // namespace
 
 void NemoChonkCuda::project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
-                                         int n, int topk, __nv_bfloat16 * out_b) {
+                                         int n, int topk, __nv_bfloat16 * out_b,
+                                         cudaStream_t st, __nv_bfloat16 * up_b, __half * act_h) {
     const int F = cfg.ff_exp_default;
     const int L = cfg.moe_latent_dim;
-    u.fmt->expert_matvec(u, xh, expert_up_b, F, slot_ids, n, topk, /*per_expert_input=*/false, s());
-    nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, n * topk * F, cfg.relu_clamp, s());
-    d.fmt->expert_matvec(d, expert_act_h, out_b, L, slot_ids, n, topk, /*per_expert_input=*/true, s());
+    const cudaStream_t cs = st ? st : s();
+    __nv_bfloat16 * ub = up_b ? up_b : expert_up_b;
+    __half * ah = act_h ? act_h : expert_act_h;
+    u.fmt->expert_matvec(u, xh, ub, F, slot_ids, n, topk, /*per_expert_input=*/false, cs);
+    nemochonk_cuda::clamped_relu_sqr_bf16_to_half(ub, ah, n * topk * F, cfg.relu_clamp, cs);
+    d.fmt->expert_matvec(d, ah, out_b, L, slot_ids, n, topk, /*per_expert_input=*/true, cs);
 }
 
 void NemoChonkCuda::project_2mat_experts_gemm(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
                                               int n, int topk, int n_slots, __nv_bfloat16 * out_b,
-                                              const int * host_counts) {
+                                              const int * host_counts,
+                                              cudaStream_t st, __nv_bfloat16 * up_b, __half * act_h) {
     const int F = cfg.ff_exp_default;
     const int L = cfg.moe_latent_dim;
+    const cudaStream_t cs = st ? st : s();
+    __nv_bfloat16 * ub = up_b ? up_b : expert_up_b;
+    __half * ah = act_h ? act_h : expert_act_h;
     if (!u.fmt || !d.fmt || !moe_slot_counts || !moe_slot_groups || n_slots <= 0 || n <= 0) {
-        project_2mat_experts(u, d, xh, slot_ids, n, topk, out_b);
+        project_2mat_experts(u, d, xh, slot_ids, n, topk, out_b, cs, ub, ah);
         return;
     }
-    tqllm_cuda::moe_group_slots(slot_ids, n * topk, n_slots, n, moe_slot_counts, moe_slot_groups, s());
+    tqllm_cuda::moe_group_slots(slot_ids, n * topk, n_slots, n, moe_slot_counts, moe_slot_groups, cs);
     const bool u_ok = host_counts
-        ? u.fmt->expert_gemm_with_host_counts(u, xh, expert_up_b, F, moe_slot_counts, host_counts,
-                                              moe_slot_groups, n, n_slots, topk, /*per_expert_input=*/false, s())
-        : u.fmt->expert_gemm(u, xh, expert_up_b, F, moe_slot_counts, moe_slot_groups,
-                             n, n_slots, topk, /*per_expert_input=*/false, s());
+        ? u.fmt->expert_gemm_with_host_counts(u, xh, ub, F, moe_slot_counts, host_counts,
+                                              moe_slot_groups, n, n_slots, topk, /*per_expert_input=*/false, cs)
+        : u.fmt->expert_gemm(u, xh, ub, F, moe_slot_counts, moe_slot_groups,
+                             n, n_slots, topk, /*per_expert_input=*/false, cs);
     if (!u_ok) {
-        u.fmt->expert_matvec(u, xh, expert_up_b, F, slot_ids, n, topk, /*per_expert_input=*/false, s());
+        u.fmt->expert_matvec(u, xh, ub, F, slot_ids, n, topk, /*per_expert_input=*/false, cs);
     }
-    nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, n * topk * F, cfg.relu_clamp, s());
+    nemochonk_cuda::clamped_relu_sqr_bf16_to_half(ub, ah, n * topk * F, cfg.relu_clamp, cs);
     const bool d_ok = host_counts
-        ? d.fmt->expert_gemm_with_host_counts(d, expert_act_h, out_b, L, moe_slot_counts, host_counts,
-                                              moe_slot_groups, n, n_slots, topk, /*per_expert_input=*/true, s())
-        : d.fmt->expert_gemm(d, expert_act_h, out_b, L, moe_slot_counts, moe_slot_groups,
-                             n, n_slots, topk, /*per_expert_input=*/true, s());
+        ? d.fmt->expert_gemm_with_host_counts(d, ah, out_b, L, moe_slot_counts, host_counts,
+                                              moe_slot_groups, n, n_slots, topk, /*per_expert_input=*/true, cs)
+        : d.fmt->expert_gemm(d, ah, out_b, L, moe_slot_counts, moe_slot_groups,
+                             n, n_slots, topk, /*per_expert_input=*/true, cs);
     if (!d_ok) {
-        d.fmt->expert_matvec(d, expert_act_h, out_b, L, slot_ids, n, topk, /*per_expert_input=*/true, s());
+        d.fmt->expert_matvec(d, ah, out_b, L, slot_ids, n, topk, /*per_expert_input=*/true, cs);
     }
 }
 
@@ -318,27 +326,30 @@ bool NemoChonkCuda::try_activate_full_bank(int mi) {
     return true;
 }
 
-void NemoChonkCuda::run_full_bank_experts(int mi, int n) {
+void NemoChonkCuda::run_full_bank_experts(int mi, int n, cudaStream_t st, __nv_bfloat16 * up_b, __half * act_h) {
     const int L = cfg.moe_latent_dim, F = cfg.ff_exp_default;
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const Mat u = bank->bank_mat(mi, 1);
     const Mat d = bank->bank_mat(mi, 2);
     const int * dev_tbl = moe_full_slot_of_dev[size_t(mi)];
     const int groups = n * K;
+    const cudaStream_t cs = st ? st : s();
+    __nv_bfloat16 * ub = up_b ? up_b : expert_up_b;
+    __half * ah = act_h ? act_h : expert_act_h;
     if (n > 1 && n <= kNemoChonkCpuSmallMax && groups <= 1024 &&
         u.fmt && d.fmt && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup() && dmap_gu && dmap_dn) {
-        tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, dmap_gu, dmap_dn, groups, s());
-        u.fmt->expert_matvec_dedup(u, expert_lat_h, expert_up_b, F, dmap_gu, groups, s());
-        nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, groups * F, cfg.relu_clamp, s());
-        d.fmt->expert_matvec_dedup(d, expert_act_h, expert_down_b, L, dmap_dn, groups, s());
+        tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, dmap_gu, dmap_dn, groups, cs);
+        u.fmt->expert_matvec_dedup(u, expert_lat_h, ub, F, dmap_gu, groups, cs);
+        nemochonk_cuda::clamped_relu_sqr_bf16_to_half(ub, ah, groups * F, cfg.relu_clamp, cs);
+        d.fmt->expert_matvec_dedup(d, ah, expert_down_b, L, dmap_dn, groups, cs);
         return;
     }
-    tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, nullptr, nullptr, 0, s());
+    tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, nullptr, nullptr, 0, cs);
     if (n == 1 || (u.type == GGML_X3 && d.type == GGML_X3 && n <= kNemoChonkCpuSmallMax && groups <= 128)) {
-        project_2mat_experts(u, d, expert_lat_h, full_dev_slots, n, K, expert_down_b);
+        project_2mat_experts(u, d, expert_lat_h, full_dev_slots, n, K, expert_down_b, cs, ub, ah);
         return;
     }
-    project_2mat_experts_gemm(u, d, expert_lat_h, full_dev_slots, n, K, E, expert_down_b);
+    project_2mat_experts_gemm(u, d, expert_lat_h, full_dev_slots, n, K, E, expert_down_b, nullptr, cs, ub, ah);
 }
 
 bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids,
@@ -1357,6 +1368,51 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     }
 
     const bool trace_blk = nc_trace_on();
+    const bool lu_stream_safe = (!w.latent_up.fmt && n <= 8) ||
+                                (w.latent_up.fmt && mat_wants_half(w.latent_up, n));
+    const bool x3_routed = (w.latent_up.type == GGML_X3) ||
+                           (full_gpu && bank && bank->bank_ready(mi) &&
+                            (bank->bank_mat(mi, 1).type == GGML_X3 || bank->bank_mat(mi, 2).type == GGML_X3));
+    const bool use_dual = dual_stream_moe && full_gpu && !unbanked && !is_prefill && !trace_blk && !x3_routed &&
+                          n <= kNemoChonkVerifyMax && moe_stream && moe_fork_ev && moe_join_ev &&
+                          expert_up_dec_b && expert_act_dec_h && expert_lu_half && lu_stream_safe;
+
+    struct DualJoinGuard {
+        cudaStream_t main_s = nullptr;
+        cudaStream_t side_s = nullptr;
+        cudaEvent_t ev = nullptr;
+        bool pending = false;
+        void join() {
+            if (!pending) return;
+            pending = false;
+            nemochonk_check(cudaEventRecord(ev, side_s), "recording MoE join CUDA event");
+            nemochonk_check(cudaStreamWaitEvent(main_s, ev, 0), "waiting for MoE side stream");
+        }
+        ~DualJoinGuard() noexcept {
+            if (!pending) return;
+            pending = false;
+            (void)cudaEventRecord(ev, side_s);
+            (void)cudaStreamWaitEvent(main_s, ev, 0);
+        }
+    } dual_join{s(), moe_stream.get(), moe_join_ev.get(), false};
+
+    if (use_dual) {
+        if (bank && !assume_full_gpu) bank->det_tick();
+        nemochonk_check(cudaEventRecord(moe_fork_ev.get(), s()), "recording MoE fork CUDA event");
+        nemochonk_check(cudaStreamWaitEvent(moe_stream.get(), moe_fork_ev.get(), 0), "forking MoE side stream");
+        dual_join.pending = true;
+        run_full_bank_experts(mi, n, moe_stream.get(), expert_up_dec_b, expert_act_dec_h);
+        const bool lu_h = (w.latent_up.fmt != nullptr);
+        nemochonk_cuda::moe_combine_rmsnorm_bf16(expert_down_b, route_weights, w.routed_norm, routed_norm_buf,
+                                                 lu_h ? expert_lu_half : nullptr, K, L, cfg.rms_eps, n, moe_stream.get());
+        if (!w.latent_up.fmt) {
+            common::mv_f32(static_cast<const float *>(w.latent_up.p), routed_norm_buf, routed_out_buf,
+                           w.latent_up.rows, w.latent_up.cols, n, moe_stream.get());
+        } else {
+            w.latent_up.fmt->matvec_f32(w.latent_up, expert_lu_half, routed_out_buf, n, moe_stream.get());
+        }
+    }
+
     const size_t tr_off = size_t(n - 1) * size_t(cfg.hc_mult) * size_t(H);  // last token's streams
     auto dev_hash = [&](const float * p, size_t count) -> unsigned long long {
         std::vector<float> h(count);
@@ -1379,7 +1435,11 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     }
 
     // 3. Routed experts -> combine + RMSNorm -> latent_up
-    run_moe_routed_experts(w, lat_p, n, is_prefill, save_verify, overlap_ready, full_gpu, assume_full_gpu);
+    if (use_dual) {
+        dual_join.join();
+    } else {
+        run_moe_routed_experts(w, lat_p, n, is_prefill, save_verify, overlap_ready, full_gpu, assume_full_gpu);
+    }
 
     // 4. shared + routed -> residual write
     float * ffn_total = routed_out_buf;
@@ -1405,6 +1465,34 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
         std::fprintf(stderr, "NCPD mi=%d down=%s routed=%016llx streams=%016llx\n", w.moe_idx, per.c_str(),
                      (unsigned long long)trace_hash(ro.data(), ro.size() * 4u),
                      (unsigned long long)trace_hash(st.data(), st.size() * 4u));
+    }
+}
+
+void NemoChonkCuda::enable_dual_stream_moe() {
+    const NemoChonkScopedDevice dev_guard(owner_dev);
+    dual_stream_moe = true;
+    if (!moe_stream) {
+        cudaStream_t moes = nullptr;
+        nemochonk_check(cudaStreamCreateWithFlags(&moes, cudaStreamNonBlocking), "creating MoE CUDA stream");
+        moe_stream.reset(moes);
+    }
+    if (!moe_fork_ev) {
+        cudaEvent_t mfe = nullptr;
+        nemochonk_check(cudaEventCreateWithFlags(&mfe, cudaEventDisableTiming), "creating MoE fork CUDA event");
+        moe_fork_ev.reset(mfe);
+    }
+    if (!moe_join_ev) {
+        cudaEvent_t mje = nullptr;
+        nemochonk_check(cudaEventCreateWithFlags(&mje, cudaEventDisableTiming), "creating MoE join CUDA event");
+        moe_join_ev.reset(mje);
+    }
+    if (n_local_moe > 0 && !expert_up_dec_b) {
+        const size_t F_exp = size_t(std::max(1, cfg.ff_exp_default));
+        const size_t L = size_t(cfg.moe_latent_dim);
+        const size_t K = size_t(cfg.n_expert_used);
+        expert_up_dec_b = alloc<__nv_bfloat16>(size_t(kNemoChonkVerifyMax) * K * F_exp);
+        expert_act_dec_h = reinterpret_cast<__half *>(expert_up_dec_b);
+        expert_lu_half = alloc<__half>(size_t(kNemoChonkVerifyMax) * L);
     }
 }
 

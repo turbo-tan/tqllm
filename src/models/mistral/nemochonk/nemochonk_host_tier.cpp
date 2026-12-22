@@ -1019,6 +1019,7 @@ void NemoChonkCuda::rebalance_host_tier_across_ranks() {
 
 bool NemoChonkCuda::drain_streams() noexcept {
     const auto main_err = stream ? cudaStreamSynchronize(stream.get()) : cudaSuccess;
+    const auto moe_err = moe_stream ? cudaStreamSynchronize(moe_stream.get()) : cudaSuccess;
     const auto miss_err = bank_miss_stream ? cudaStreamSynchronize(bank_miss_stream)
                                            : (miss_stream ? cudaStreamSynchronize(miss_stream.get()) : cudaSuccess);
     const bool drip_ok = bank ? bank->quiesce_drip_noexcept() : true;
@@ -1026,7 +1027,7 @@ bool NemoChonkCuda::drain_streams() noexcept {
     mtp_embed_pending = false;
     lot_slots_pending = {false, false};
     x3_dedup_pending.fill(false);
-    return main_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
+    return main_err == cudaSuccess && moe_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
 }
 
 void NemoChonkCuda::clear_pending_verify() noexcept {

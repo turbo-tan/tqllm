@@ -193,7 +193,29 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
                 graph_pos_pending = true;
             }
             launched_graph = true;
+        } catch (const std::exception & e) {
+            if (moe_stream) {
+                cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(moe_stream.get(), &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+                    cudaGraph_t orphan = nullptr;
+                    (void)cudaStreamEndCapture(moe_stream.get(), &orphan);
+                    if (orphan) (void)cudaGraphDestroy(orphan);
+                }
+            }
+            (void)cudaGetLastError();
+            std::fprintf(stderr, "nemochonk: decode graph capture failed: %s\n", e.what());
+            decode_graphs.tracker.abort_capture(slot_idx);
+            clear_decode_graphs();
+            decode_graphs.disabled = true;
         } catch (...) {
+            if (moe_stream) {
+                cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(moe_stream.get(), &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+                    cudaGraph_t orphan = nullptr;
+                    (void)cudaStreamEndCapture(moe_stream.get(), &orphan);
+                    if (orphan) (void)cudaGraphDestroy(orphan);
+                }
+            }
             (void)cudaGetLastError();
             decode_graphs.tracker.abort_capture(slot_idx);
             clear_decode_graphs();

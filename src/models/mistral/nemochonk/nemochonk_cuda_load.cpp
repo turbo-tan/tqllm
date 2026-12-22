@@ -1,6 +1,7 @@
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
 
+#include "debug.hpp"
 #include "dequant.hpp"
 #include "device_caps.hpp"
 #include "device_free.hpp"
@@ -264,6 +265,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     cudaStream_t ms = nullptr;
     nemochonk_check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking), "creating miss CUDA stream");
     miss_stream.reset(ms);
+    if (debug_on("nc_dual_stream")) enable_dual_stream_moe();
     cudaEvent_t ev = nullptr;
     nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "creating router CUDA event");
     route_ev.reset(ev);
@@ -1137,6 +1139,11 @@ void NemoChonkCuda::allocate_state() {
         dmap_gu = alloc<int>(dmap_elems); dmap_dn = alloc<int>(dmap_elems);
         expert_lat_h = alloc<__half>(C * L);
         expert_up_b = static_cast<__nv_bfloat16 *>(layer_scratch); expert_act_h = static_cast<__half *>(layer_scratch);
+        if (dual_stream_moe && !expert_up_dec_b) {
+            expert_up_dec_b = alloc<__nv_bfloat16>(size_t(kNemoChonkVerifyMax) * K * F_exp);
+            expert_act_dec_h = reinterpret_cast<__half *>(expert_up_dec_b);
+            expert_lu_half = alloc<__half>(size_t(kNemoChonkVerifyMax) * L);
+        }
         expert_down_b = alloc<__nv_bfloat16>(C * K * L); expert_tmp_b = alloc<__nv_bfloat16>(K * L);
         pinned_experts = alloc_host<int>(C * K);
         pinned_slots_half = C * K;

@@ -93,6 +93,20 @@ void release_expert_mt(int fmt, int mt) noexcept {
     if (g_expert_mt_refs[fmt] > 0 && --g_expert_mt_refs[fmt] == 0) g_expert_mt[fmt].store(0, std::memory_order_release);
 }
 
+static std::atomic<int> g_nc_exp_mt{-1};
+void set_nc_exp_mt_mode(int mode) {
+    g_nc_exp_mt.store(mode > 0 ? mode : 0, std::memory_order_relaxed);
+}
+int nc_exp_mt_mode() {
+    int m = g_nc_exp_mt.load(std::memory_order_relaxed);
+    if (m < 0) {
+        const int v = tqllm::debug_int("nc_exp_mt");
+        m = (v >= 1 && v <= 4) ? v : 0;
+        g_nc_exp_mt.store(m, std::memory_order_relaxed);
+    }
+    return m;
+}
+
 // host copy of per-device c_tiled_experts (defined early so k_expert_matvec / k_expert_matvec2 can forward it)
 static bool current_dev_tiled_experts() {
     return g_dev_tiled_experts[size_t(current_cuda_dev())].load(std::memory_order_acquire);
@@ -109,8 +123,40 @@ void k_expert_matvec(int fmt, const uint8_t * w, const void * aux, const __half 
     if (n <= 8 && expert_mt(fmt) == 2 &&
         k_iq_vec_matvec(fmt, w, aux, x, y, rows, cols, ids, n, topk, per_expert_input, current_dev_tiled_experts(), stream))
         return;
-    const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk));
     const auto * scales = static_cast<const __half2 *>(aux);
+    const int nc_mt = (fmt == 5 || fmt == 12) ? nc_exp_mt_mode() : 0;
+    if (nc_mt > 0 && (rows % 32) == 0) {
+        if (cols == 768) {
+            const dim3 grid2(unsigned(rows / 32), unsigned(n * topk));
+            if (nc_mt == 1 || nc_mt == 2) {
+                if (fmt == 5)
+                    u4h_matvec_k<1, __nv_bfloat16, 2, 5, 0, true, 1, false, 6><<<grid2, 192, 0, stream>>>(
+                        w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+                else
+                    u4h_matvec_k<1, __nv_bfloat16, 2, 12, 0, true, 1, false, 6><<<grid2, 192, 0, stream>>>(
+                        w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+                return;
+            }
+            if (fmt == 5)
+                u4h_matvec_k<1, __nv_bfloat16, 2, 5, 0, true, 1, false, 8><<<grid2, 256, 0, stream>>>(
+                    w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+            else
+                u4h_matvec_k<1, __nv_bfloat16, 2, 12, 0, true, 1, false, 8><<<grid2, 256, 0, stream>>>(
+                    w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+            return;
+        }
+        if (cols > 768 && (nc_mt == 2 || nc_mt == 4)) {
+            const dim3 grid2(unsigned(rows / 32), unsigned(n * topk));
+            if (fmt == 5)
+                u4h_matvec_k<1, __nv_bfloat16, 2, 5, 0, true, 1, false, 8><<<grid2, 256, 0, stream>>>(
+                    w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+            else
+                u4h_matvec_k<1, __nv_bfloat16, 2, 12, 0, true, 1, false, 8><<<grid2, 256, 0, stream>>>(
+                    w, scales, x, y, rows, cols, 1, nullptr, 0, ids, topk, per_expert_input);
+            return;
+        }
+    }
+    const dim3 grid(unsigned((rows + 15) / 16), unsigned(n * topk));
     if (fmt == 18 || fmt == 19 || fmt == 20) {
         const auto it = g_exp_mv_mode.find({fmt, rows, cols});
         const int mode = (it != g_exp_mv_mode.end()) ? it->second : 1;

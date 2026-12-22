@@ -812,6 +812,47 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             while (eng_full->spec_advance()) {}
             const auto gf_out = eng_full->spec_finish(nullptr);
 
+            if (std::string(tag) == "iq3xxs") {
+                auto eng_s1 = make_nemochonk_engine(gm, cfg_m, 64, {0, uint32_t(cfg_m.n_layer)}, {},
+                                                    size_t(96) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+                auto eng_d2 = make_nemochonk_engine(gm, cfg_m, 64, {0, uint32_t(cfg_m.n_layer)}, {},
+                                                    size_t(96) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+                eng_s1->set_ignore_eos(true);
+                eng_d2->set_ignore_eos(true);
+                auto * nc_s1 = dynamic_cast<NemoChonkCuda *>(eng_s1.get());
+                auto * nc_d2 = dynamic_cast<NemoChonkCuda *>(eng_d2.get());
+                CHECK(nc_s1 != nullptr && nc_d2 != nullptr);
+                nc_d2->enable_dual_stream_moe();
+                nemochonk_fit_host_tier(*eng_s1);
+                nemochonk_preload_banks(*eng_s1);
+                nemochonk_fit_host_tier(*eng_d2);
+                nemochonk_preload_banks(*eng_d2);
+                uint32_t p2 = 0;
+                for (uint32_t tok : pf20) {
+                    (void)eng_s1->step(tok, p2, false, nullptr);
+                    (void)eng_d2->step(tok, p2, false, nullptr);
+                    ++p2;
+                }
+                uint32_t cur_s1 = pf20.back(), cur_d2 = pf20.back();
+                for (int s = 0; s < 16; ++s) {
+                    cur_s1 = uint32_t(eng_s1->step(cur_s1, p2 + uint32_t(s), true, nullptr));
+                    cur_d2 = uint32_t(eng_d2->step(cur_d2, p2 + uint32_t(s), true, nullptr));
+                    CHECK(cur_s1 == cur_d2);
+                }
+                eng_s1->spec_begin(pf20, 12, 2);
+                while (eng_s1->spec_advance()) {}
+                const auto spec_s1 = eng_s1->spec_finish(nullptr);
+                eng_d2->spec_begin(pf20, 12, 2);
+                while (eng_d2->spec_advance()) {}
+                const auto spec_d2 = eng_d2->spec_finish(nullptr);
+                CHECK(spec_s1 == spec_d2);
+                const auto st_d2 = nemochonk_decode_graph_stats(*eng_d2);
+                CHECK(st_d2.captures >= 1u && st_d2.replays > 0u && st_d2.live_execs > 0u);
+                std::fprintf(stderr, "nemochonk-parity [mixed-quant-%s Dual-Stream Decode Graph]: EXACT "
+                                     "(captures=%llu replays=%llu live=%zu)\n",
+                             tag, (unsigned long long)st_d2.captures, (unsigned long long)st_d2.replays, st_d2.live_execs);
+            }
+
             eng_part->spec_begin(pf20, 12, 2);
             CHECK(eng_part->first_logits(lp));
             while (eng_part->spec_advance()) {}
@@ -1630,6 +1671,41 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                              (unsigned long long)st_rec.replays,
                              (unsigned long long)st_rec.invalidations,
                              st_rec.live_execs);
+
+                // Dual-stream CUDA decode + verify graph parity vs eager baseline (nc_dual_stream).
+                auto eng_dual = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
+                                                      size_t(64) << 20, size_t(64) << 20, nullptr, 0,
+                                                      /*enable_mtp=*/true);
+                eng_dual->set_ignore_eos(true);
+                auto * nc_dual = dynamic_cast<NemoChonkCuda *>(eng_dual.get());
+                CHECK(nc_dual != nullptr);
+                nc_dual->enable_dual_stream_moe();
+                nemochonk_fit_host_tier(*eng_dual);
+                nemochonk_preload_banks(*eng_dual);
+                uint32_t pos_d = 0;
+                for (uint32_t tok : pf20) {
+                    (void)eng_dual->step(tok, pos_d, false, nullptr);
+                    ++pos_d;
+                }
+                std::vector<uint32_t> dual_toks;
+                uint32_t cur_dt = pf20.back();
+                for (int s = 0; s < 16; ++s) {
+                    const uint32_t dt = uint32_t(eng_dual->step(cur_dt, pos_d + uint32_t(s), true, nullptr));
+                    dual_toks.push_back(dt);
+                    cur_dt = dt;
+                }
+                CHECK(dual_toks == eager_toks);
+                eng_dual->spec_begin(pf20, 12, 3);
+                while (eng_dual->spec_advance()) {}
+                const auto s_dual = eng_dual->spec_finish(nullptr);
+                CHECK(s_dual == s_eager);
+                const auto st_dual = nemochonk_decode_graph_stats(*eng_dual);
+                CHECK(st_dual.captures >= 1u && st_dual.replays > 0u && st_dual.live_execs > 0u);
+                std::fprintf(stderr, "nemochonk-parity [EXL3 HF Dual-Stream Decode Graph]: EXACT "
+                                     "(captures=%llu replays=%llu live=%zu)\n",
+                             (unsigned long long)st_dual.captures,
+                             (unsigned long long)st_dual.replays,
+                             st_dual.live_execs);
             }
         }
 

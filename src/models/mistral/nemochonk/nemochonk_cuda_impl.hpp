@@ -560,10 +560,12 @@ struct NemoChonkCuda final : Engine {
     struct StreamFree { void operator()(cudaStream_t st) const { cudaStreamDestroy(st); } };
     struct EventFree { void operator()(cudaEvent_t ev) const { cudaEventDestroy(ev); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
-    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream;
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, moe_stream;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev, cpu_out_ev, mtp_embed_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> moe_fork_ev, moe_join_ev;
     std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> lot_slots_ev;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> graph_pos_ev;
+    bool dual_stream_moe = false;
     bool cpu_out_pending = false;
     bool mtp_embed_pending = false;
     bool graph_pos_pending = false;
@@ -580,6 +582,7 @@ struct NemoChonkCuda final : Engine {
 
     void init_decode_graphs();
     void clear_decode_graphs(bool release_pos = false) noexcept;
+    void enable_dual_stream_moe();
     bool try_run_decode_graph(const uint32_t * ids, int pos, int n, bool sample, bool save_verify,
                               bool need_logits_on_rank0, bool client, uint32_t * next_out);
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
@@ -815,6 +818,9 @@ struct NemoChonkCuda final : Engine {
     __half * expert_lat_h = nullptr;      // [chunk, latent_dim]
     __nv_bfloat16 * expert_up_b = nullptr;    // [chunk * K, ff_exp]
     __half * expert_act_h = nullptr;          // [chunk * K, ff_exp]
+    __nv_bfloat16 * expert_up_dec_b = nullptr;  // [kNemoChonkVerifyMax * K, ff_exp] (dual-stream decode/verify)
+    __half * expert_act_dec_h = nullptr;        // [kNemoChonkVerifyMax * K, ff_exp]
+    __half * expert_lu_half = nullptr;          // [kNemoChonkVerifyMax, latent_dim]
     __nv_bfloat16 * expert_down_b = nullptr;  // [chunk * K, latent_dim]
     __nv_bfloat16 * expert_tmp_b = nullptr;   // [K, latent_dim] (single-token hit/miss & fallback)
     float * expert_up_f = nullptr;            // [chunk * K, ff_exp] (unbanked F32)
@@ -985,17 +991,20 @@ struct NemoChonkCuda final : Engine {
                    const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr);
     void run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h);
     void project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
-                              int n, int topk, __nv_bfloat16 * out_b);
+                              int n, int topk, __nv_bfloat16 * out_b,
+                              cudaStream_t st = nullptr, __nv_bfloat16 * up_b = nullptr, __half * act_h = nullptr);
     void project_2mat_experts_gemm(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
                                    int n, int topk, int n_slots, __nv_bfloat16 * out_b,
-                                   const int * host_counts = nullptr);
+                                   const int * host_counts = nullptr,
+                                   cudaStream_t st = nullptr, __nv_bfloat16 * up_b = nullptr, __half * act_h = nullptr);
     void project_2mat_experts_dedup(const Mat & u, const Mat & d, const __half * xh,
                                     const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                     int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
                                     __nv_bfloat16 * out_b, int dmap_off = 0);
     bool try_activate_full_bank(int mi);
     bool all_local_moe_full_resident(std::vector<uint64_t> * bank_gens_out = nullptr);
-    void run_full_bank_experts(int mi, int n);
+    void run_full_bank_experts(int mi, int n, cudaStream_t st = nullptr,
+                               __nv_bfloat16 * up_b = nullptr, __half * act_h = nullptr);
     bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify, bool is_prefill);
     void flush_deferred_async_promotes(bool committed_only = false, int max_promotes = 0);
     bool scan_super_moe(bool & local_has_partial, size_t * unbuilt_bank_b = nullptr) const;
