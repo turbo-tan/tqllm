@@ -1129,7 +1129,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &gsnap);  // every rank keeps the grid state, or none
         if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &bsnap);
     }
-    std::optional<size_t> kv_to_dev_keep;
+    std::optional<size_t> kv_to_dev_keep;  // from the bank plan; unplanned prompts keep the tuned workspace reserve free
     auto reserve_banks = [&] {
         if (!planned) return;
         // Start gathering the first chunk while the banks, KV and arena are set up.
@@ -1534,7 +1534,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         mem_note("banks borrowed"); stamp("plan + banks borrowed");
         if (two_rank_single_slot && heads_parked && !host_res) { checkpoint.unpark_heads(); heads_parked = 0; }
         if (const size_t back = (turn ? turn_lm : kv_back_for_prompt(T, chunk))
-                                    ? (kv_to_dev_keep ? S().model_->kv_to_device(*kv_to_dev_keep) : S().model_->kv_to_device())
+                                    ? S().model_->kv_to_device(kv_to_dev_keep.value_or(tu.workspace_bytes))
                                     : 0)
             std::fprintf(stderr, "tqllm: attention KV: %.0f MB back on the device for this prompt\n", back / 1048576.0);
         if (host_res) {

@@ -105,6 +105,13 @@ struct GgufTensor {
     std::function<void()> release;  // drop the stored ranges behind a built tensor
     bool built() const { return make || make_slice || gather || !parts.empty() || !header.empty(); }
 };
+// A 2-D matrix: rank 2, or a higher rank whose extra dims are all 1 (some writers pad every tensor to 4 dims, e.g. the
+// ISTA-DASLab GSQ-RCO DFlash-2 drafters: fc.weight (33280, 6656, 1, 1)).
+inline bool gguf_is_matrix(const GgufTensor & t) {
+    if (t.ne.size() < 2) return false;
+    for (size_t i = 2; i < t.ne.size(); ++i) if (t.ne[i] != 1) return false;
+    return true;
+}
 
 // Block layout of a quantised GGUF type: `elems` weights per block, `bytes` per block.
 // Returns false for types this reader cannot size. Single source of truth for every byte-count

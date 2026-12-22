@@ -222,7 +222,7 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
         };
         for (const auto & n : names) {
             const auto & t = f.tensors.at(n);
-            if (t.ne.size() != 2 || int(t.ne[0]) != cols) throw std::runtime_error("DFlash2 drafter: unexpected shape for " + n);
+            if (!gguf_is_matrix(t) || int(t.ne[0]) != cols) throw std::runtime_error("DFlash2 drafter: unexpected shape for " + n);
             if (rows && t.type != type) flush();
             type = t.type; rows += int(t.ne[1]); out.rows += int(t.ne[1]);
             const auto b = f.read(t); raw.insert(raw.end(), b.begin(), b.end());
