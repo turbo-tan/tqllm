@@ -4,6 +4,8 @@
 // Matches src/formats/weight/x3/codec_mul1.cuh + reconstruct.cuh (W = diag(suh)*H128*W_hat*H128*diag(svh))
 // for all mul1 bit widths KH in [2..12] (1.0..6.0 bpw), with exact FP32 accumulation (no extra activation
 // quantization). Single-threaded per 128-row output block: callers parallelize across (expert, blk128).
+#include "x3_record.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -39,7 +41,12 @@ inline int x3_body_kh(int rows, int cols, size_t body_bytes) {
     return (kh >= 2u && kh <= 12u) ? int(kh) : 0;
 }
 
-// Parses a uniform X3 expert slot body into trellis / suh / svh pointers.
+// True for the byte count of a uniform body or of a padded slot (x3_record.hpp), whose width each expert's record names.
+inline bool x3_slot_size_ok(int rows, int cols, size_t bytes) {
+    return x3_body_kh(rows, cols, bytes) > 0 || x3_padded_slot_words(rows, cols, bytes) > 0;
+}
+
+// Parses a uniform X3 expert slot body, or a filled padded slot, into trellis / suh / svh pointers.
 bool x3_body_parse(const void * body, size_t body_bytes, int rows, int cols, X3BodyView & out);
 
 // Applies x * suh -> H128 and packs `m` activation rows (`x_ptrs[0..m-1]`, each length `cols`).

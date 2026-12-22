@@ -278,6 +278,18 @@ struct Mul1Codec {
             BFE16_IMM(w6, b, 4); BFE16_IMM(w5, b, 8); BFE16_IMM(w4, b, 12); BFE16_IMM(w3, b, 16);
             w2 = s & 0xffff; BFE16_IMM(w1, s, 4); BFE16_IMM(w0, s, 8);
             mul1_decode8(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
+        } else if constexpr (bits == 1) {  // four tiles per warp load
+            const uint32_t w = bw[t >> 2];
+            const int base = (t & 3) << 3;
+            const int i1 = lane >> 2;
+            const uint32_t bwv = __shfl_sync(full, w, base + i1);
+            const uint32_t awv = __shfl_sync(full, w, base + ((i1 + 7) & 7));
+            const uint32_t b = fshift(bwv, awv, (~uint32_t(lane << 3)) & 24);
+            uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+            w7 = b & 0xffff;
+            BFE16_IMM(w6, b, 1); BFE16_IMM(w5, b, 2); BFE16_IMM(w4, b, 3);
+            BFE16_IMM(w3, b, 4); BFE16_IMM(w2, b, 5); BFE16_IMM(w1, b, 6); BFE16_IMM(w0, b, 7);
+            mul1_decode8(w0, w1, w2, w3, w4, w5, w6, w7, f0, f1);
         } else if constexpr (bits == 2) {
             const uint32_t w = bw[t >> 1];
             const int base = (t & 1) << 4;

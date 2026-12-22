@@ -671,7 +671,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             const int cols = int(t.ne[0]), rows = int(t.ne[1]);
             const auto wkey = std::make_tuple(wf, rows, cols);
             if (std::find(warmed.begin(), warmed.end(), wkey) == warmed.end()) {
-                wf->warm_expert_bank(rows, cols);
+                wf->warm_expert_bank(rows, cols, st);
                 warmed.push_back(wkey);
             }
             const int mmq_id = wf->gemm_f32_id() >= 0 ? wf->gemm_f32_id() : wf->expert_kernel_id();

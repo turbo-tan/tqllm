@@ -106,6 +106,9 @@ public:
     void set_tiled_experts(bool enabled);
     // Opt in for dual-timescale scan-resistant victim policy (ARC-Heat, expert_heat_policy.hpp).
     void set_adaptive_heat(bool enabled);
+    // Padded slots (GgufTensor::slot_bytes): `layouts` names what each expert of the projection stores. The bank and
+    // scratch matrices then carry the layout of every slot (Mat::slot_layouts). Set before the layer's first bank.
+    void set_expert_layouts(int layer, int projection, std::shared_ptr<const std::vector<uint8_t>> layouts);
     std::vector<float> begin_prefill_window(int layer, const std::vector<int> & tail_counts,
                                             const std::vector<int> & total_counts, int cap, bool borrowed,
                                             bool incremental = false);

@@ -30,6 +30,7 @@ struct Mat {
     const WeightFormat * fmt = nullptr;   // null: dense BF16, handled by the engine (cuBLAS)
     const void * meta = nullptr;          // optional device header, shared by row slices
     uint32_t layout = 0;                  // optional format-specific host launch information
+    const uint8_t * slot_layouts = nullptr;  // host, bank of padded slots: what each slot holds (GgufTensor::slice_layouts)
 };
 
 enum class A8OutMode : uint8_t { F32, BF16, BF16AsF32, F16FromBf16 };
@@ -276,7 +277,12 @@ struct WeightFormat {
     // Throws a format-owned diagnostic when routed experts are unsupported on this GPU (AGENTS.md rule 14).
     virtual void check_expert_support() const;
     // Pre-warms format-owned routed-expert scratch for (rows, cols) on the current GPU outside graph capture.
-    virtual void warm_expert_bank(int /*rows*/, int /*cols*/) const {}
+    // slot_bytes: the bank's slot size, when it may need more than a uniform bank's (padded slots of several layouts).
+    virtual void warm_expert_bank(int /*rows*/, int /*cols*/, size_t /*slot_bytes*/) const {}
+    // Padded slots (GgufTensor::slot_bytes): the kernels run a slot of this layout.
+    virtual bool expert_layout_supported(uint8_t /*layout*/) const { return false; }
+    // Throws when a kernel that finished found a padded slot whose content was not what the launch needed. Host-only.
+    virtual void check_expert_slots() const {}
     // Row blocks of a composite matrix (non-null only for composite_format); each is a matrix of its own format.
     virtual const std::vector<Mat> * parts() const { return nullptr; }
 };

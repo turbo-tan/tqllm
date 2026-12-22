@@ -14,12 +14,17 @@
 #include "engine.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_cuda_impl.hpp"
+#include "tp_comm.hpp"
 #include "tqllm/model.hpp"
+#include "x3_record.hpp"
 #include <cuda_runtime.h>
 #endif
 
 #include <cstdio>
 #include <filesystem>
+#include <future>
+#include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -975,7 +980,9 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
     run_mixed_quant_variant(GGML_IQ3_XXS, "iq3xxs", /*test_2gpu=*/false);
 
     // ---- Native HF EXL3 (MistralLarge5ForCausalLM) + v_hr_order/beta_hr_order + sidecar MXFP4 MTP GGUF ----
-    auto run_nemochonk_exl3_ref_tests = [&]() {
+    // mixed: every expert and matrix picks its own trellis width (1.0 to 2.5 bpw), so the banks use padded slots.
+    auto run_nemochonk_exl3_ref_tests = [&](bool mixed) {
+        std::fprintf(stderr, "nemochonk-parity: EXL3 suite with %s experts\n", mixed ? "mixed-width (1.0-2.5 bpw)" : "uniform 3.0 bpw");
         namespace fs = std::filesystem;
         Rng xrng;
         xrng.state = 0x13579BDF2468ACE0ull;
@@ -1125,8 +1132,8 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             add_x3(w, sm + "shared_experts.w2", D, fe, /*kh=*/10);
             for (int e = 0; e < n_e; ++e) {
                 const std::string ep = sm + "experts." + std::to_string(e) + ".";
-                add_x3(w, ep + "w1", fe, l_dim, /*kh=*/6, 0.07f);
-                add_x3(w, ep + "w2", l_dim, fe, /*kh=*/6, 0.07f);
+                add_x3(w, ep + "w1", fe, l_dim, /*kh=*/mixed ? 2 + e % 4 : 6, 0.07f);
+                add_x3(w, ep + "w2", l_dim, fe, /*kh=*/mixed ? 2 + (e * 3 + e / 4 + 1) % 4 : 6, 0.07f);
             }
         };
 
@@ -1247,6 +1254,21 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
         CHECK(cfg_base.gdp_v_hr_order && !cfg_base.gdp_beta_hr_order && !cfg_base.has_mtp);
         CHECK(bool(gx.tensors.at("blk.2.ffn_up_exps.weight").read_slice_body));
         CHECK(bool(gx.tensors.at("blk.2.ffn_down_exps.weight").read_slice_body));
+        for (const char * n : {"blk.2.ffn_up_exps.weight", "blk.2.ffn_down_exps.weight"}) {
+            const auto & t = gx.tensors.at(n);
+            CHECK((t.slot_bytes != 0) == mixed && t.uniform_slices == !mixed);
+            if (!mixed) continue;
+            CHECK(t.slice_layouts && std::set<uint8_t>(t.slice_layouts->begin(), t.slice_layouts->end()).size() == 4u);
+            CHECK(t.slot_bytes * uint64_t(E) > t.bytes);  // the slots are padded, `bytes` is what the folder stores
+        }
+        auto expert_slot_b = [](const GgufFile & g, const std::string & blk, int n_e) {
+            size_t b = 0;
+            for (const char * n : {"ffn_up_exps.weight", "ffn_down_exps.weight"}) {
+                const auto & t = g.tensors.at(blk + n);
+                b += size_t(t.slot_bytes ? t.slot_bytes : t.bytes / uint64_t(n_e));
+            }
+            return b;
+        };
 
         const fs::path bad_mtp = dir / "nemochonk_bad_mtp.gguf";
         write_mtp_sidecar(bad_mtp, 3, D + 64, nh, L, Fe, E);
@@ -1332,7 +1354,8 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             const double c = cosine_sim(ref, got);
             const int ar = int(std::max_element(ref.begin(), ref.end()) - ref.begin());
             const int ag = int(std::max_element(got.begin(), got.end()) - got.begin());
-            std::fprintf(stderr, "nemochonk-parity %s: max_abs=%.6f cos=%.7f argmax=%d/%d\n", tag, d, c, ag, ar);
+            std::fprintf(stderr, "nemochonk-parity %s: max_abs=%.6f cos=%.7f argmax=%d/%d logits=%016llx\n", tag, d, c, ag,
+                         ar, (unsigned long long)fnv1a(got.data(), got.size() * sizeof(float)));
             CHECK(d < max_tol && c > cos_tol && ag == ar);
         };
 
@@ -1471,10 +1494,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             }
 
             // Partial-VRAM bank (4/8 slots) + MTP verify/commit GDP v_hr_order rollback parity (no HostTier on tiny <1MiB slots).
-            const size_t x3_slot_b = (gx.tensors.at("blk.2.ffn_up_exps.weight").bytes +
-                                      gx.tensors.at("blk.2.ffn_down_exps.weight").bytes) / size_t(E);
-            const size_t mx_slot_b = (gx.tensors.at("blk.3.ffn_up_exps.weight").bytes +
-                                      gx.tensors.at("blk.3.ffn_down_exps.weight").bytes) / size_t(E);
+            const size_t x3_slot_b = expert_slot_b(gx, "blk.2.", E), mx_slot_b = expert_slot_b(gx, "blk.3.", E);
             const size_t partial_b = (x3_slot_b + mx_slot_b) * 4u;
             auto eng_part = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
                                                   partial_b, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
@@ -1498,6 +1518,25 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             std::fprintf(stderr, "nemochonk-parity [EXL3 HF] partial-VRAM bank (4/8) + MTP verify: EXACT (drafted=%llu)\n",
                          (unsigned long long)stp[1]);
 
+            if (mixed) {  // a draft (MTP) layer whose experts mix widths too: full and partial banks draft and accept alike
+                GgufFile g_mtp = gx;
+                for (const char * n : {"ffn_up_exps.weight", "ffn_down_exps.weight"})
+                    g_mtp.tensors.at(std::string("blk.3.") + n) = gx.tensors.at(std::string("blk.2.") + n);
+                std::vector<uint32_t> toks[2];
+                uint64_t st[2][5] = {};
+                for (int k = 0; k < 2; ++k) {
+                    auto e = make_nemochonk_engine(g_mtp, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
+                                                   k ? x3_slot_b * 8u : size_t(64) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+                    e->set_ignore_eos(true);
+                    e->spec_begin(pf20, 8, 3);
+                    while (e->spec_advance()) {}
+                    toks[k] = e->spec_finish(st[k]);
+                }
+                CHECK(toks[0] == gf_out && toks[1] == gf_out && st[0][1] > 0 && st[0][1] == st[1][1] && st[0][2] == st[1][2]);
+                std::fprintf(stderr, "nemochonk-parity [EXL3 HF] MTP layer with mixed-width experts: EXACT (drafted=%llu accepted=%llu)\n",
+                             (unsigned long long)st[0][1], (unsigned long long)st[0][2]);
+            }
+
             // #311 full-bank preload + CUDA decode/verify graph parity + bounded cache + flat VRAM + bank invalidation.
             {
                 auto eng_graph = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
@@ -1505,6 +1544,8 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                                                        /*enable_mtp=*/true);
                 eng_graph->set_ignore_eos(true);
                 nemochonk_fit_host_tier(*eng_graph);
+                CHECK(!nemochonk_bank_full(*eng_graph, 2));  // fitting alone loads no experts: ranks do it one at a time
+                nemochonk_preload_banks(*eng_graph);
                 auto * nc_g0 = dynamic_cast<NemoChonkCuda *>(eng_graph.get());
                 CHECK(nc_g0 != nullptr);
                 CHECK(!nemochonk_bank_full(*eng_graph, 0));
@@ -1520,6 +1561,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                                                        /*enable_mtp=*/true);
                 eng_eager->set_ignore_eos(true);
                 nemochonk_fit_host_tier(*eng_eager);
+                nemochonk_preload_banks(*eng_eager);
                 auto * nc_eager = dynamic_cast<NemoChonkCuda *>(eng_eager.get());
                 CHECK(nc_eager != nullptr);
                 nc_eager->decode_graphs.disabled = true;
@@ -1574,6 +1616,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
 
                 nc_g->return_device_memory();
                 nemochonk_fit_host_tier(*eng_graph);
+                nemochonk_preload_banks(*eng_graph);
                 eng_graph->spec_begin(pf20, 12, 3);
                 while (eng_graph->spec_advance()) {}
                 const auto s_rec = eng_graph->spec_finish(nullptr);
@@ -1602,7 +1645,8 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             const fs::path ht_dir = dir / "nemochonk_exl3_hosttier_hf";
             fs::remove_all(ht_dir);
             fs::create_directories(ht_dir);
-            constexpr int ht_nh = 2, ht_L = 512, ht_Fe = 1536, ht_E = 40;
+            constexpr int ht_nh = 2, ht_L = 512, ht_Fe = 1536;
+            const int ht_E = mixed ? 48 : 40;  // the smaller mixed slots need more experts to reach the tier's minimum size
             write_exl3_config(ht_dir, "M*E", 256, ht_L, ht_Fe, ht_E, ht_nh);
 
             SafeWriter hsw;
@@ -1623,10 +1667,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             nemochonk_validate_schema(gh_f, cfg_ht);
 
             // Verify real O_DIRECT threshold (each X3 trellis is 294,912 B >= 65,536 B).
-            const size_t x3_slot_b = (gh_f.tensors.at("blk.1.ffn_up_exps.weight").bytes +
-                                      gh_f.tensors.at("blk.1.ffn_down_exps.weight").bytes) / size_t(ht_E);
-            const size_t mx_slot_b = (gh_f.tensors.at("blk.2.ffn_up_exps.weight").bytes +
-                                      gh_f.tensors.at("blk.2.ffn_down_exps.weight").bytes) / size_t(ht_E);
+            const size_t x3_slot_b = expert_slot_b(gh_f, "blk.1.", ht_E), mx_slot_b = expert_slot_b(gh_f, "blk.2.", ht_E);
             CHECK(x3_slot_b / 2u >= 65536u && (x3_slot_b + mx_slot_b) >= (size_t(1) << 20));
 
             auto eng_ref = make_nemochonk_engine(gh_f, cfg_ht, 128, {0, uint32_t(cfg_ht.n_layer)}, {},
@@ -1639,6 +1680,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                                                 /*enable_mtp=*/true);
             nemochonk_calibrate_cpu_lane(*eng_ht);
             nemochonk_fit_host_tier(*eng_ht);
+            nemochonk_preload_banks(*eng_ht);
             eng_ht->set_ignore_eos(true);
 
             const auto * nc_ht = dynamic_cast<const NemoChonkCuda *>(eng_ht.get());
@@ -1689,10 +1731,148 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                          (unsigned long long)hi_s.misses,
                          nc_ht->x3_dedup_seq,
                          (unsigned long long)(sht[1] + sht2[1]));
+
+            // Verify blocks up to n = 8 (draft depth 7), decode logits after them, and a layer-outer super-window prefill,
+            // over the three expert placements: full bank, partial bank + host tier + CPU lane, partial bank from disk.
+            setenv("TQLLM_HOST_TIER", "off", 1);
+            auto eng_disk = make_nemochonk_engine(gh_f, cfg_ht, 128, {0, uint32_t(cfg_ht.n_layer)}, {},
+                                                  ht_partial_b, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+            unsetenv("TQLLM_HOST_TIER");
+            eng_disk->set_ignore_eos(true);
+            CHECK(dynamic_cast<const NemoChonkCuda *>(eng_disk.get())->host_tier == nullptr);
+            std::vector<uint32_t> pf96(96);
+            for (size_t i = 0; i < pf96.size(); ++i) pf96[i] = uint32_t(3 + (i * 17) % (V - 3));
+            struct Placement { const char * tag; Engine * eng; };
+            const Placement placements[3] = {{"full bank", eng_ref.get()}, {"host tier", eng_ht.get()}, {"from disk", eng_disk.get()}};
+            std::vector<uint32_t> deep_ref;
+            std::vector<float> dec_ref, sw_ref;
+            for (const auto & pl : placements) {
+                pl.eng->spec_begin(hp, 32, 7);
+                while (pl.eng->spec_advance()) {}
+                uint64_t sd[5] = {};
+                const auto deep = pl.eng->spec_finish(sd);
+                CHECK(deep.size() == 32u && sd[1] > 0);
+                std::vector<float> dec, one(static_cast<size_t>(V)), sw(static_cast<size_t>(V));
+                for (uint32_t t = 0; t < 12u; ++t) {
+                    (void)pl.eng->step(uint32_t(3u + (t * 9u) % 100u), t, true, nullptr);
+                    CHECK(cudaMemcpy(one.data(), pl.eng->logits(), one.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                    dec.insert(dec.end(), one.begin(), one.end());
+                }
+                auto * nc = dynamic_cast<NemoChonkCuda *>(pl.eng);
+                (void)nc->prefill_super_window(pf96.data(), 0, int(pf96.size()), /*do_sample=*/true, /*need_logits_on_rank0=*/true,
+                                               /*client=*/true, /*ingest_mtp=*/false, uint32_t(pf96.size()));
+                CHECK(cudaMemcpy(sw.data(), nc->scores, sw.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                if (deep_ref.empty()) {
+                    deep_ref = deep; dec_ref = dec; sw_ref = sw;
+                    // the reference placement itself: super-window prefill against the same tokens one by one
+                    for (size_t t = 0; t < pf96.size(); ++t)
+                        (void)pl.eng->step(pf96[t], uint32_t(t), t + 1 == pf96.size(), nullptr);
+                    CHECK(cudaMemcpy(one.data(), pl.eng->logits(), one.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+                    check_logits_parity("[EXL3 HF 96-tok super-window] full bank vs step", one, sw, 0.12, 0.998);
+                }
+                const double d_dec = max_abs_diff(dec_ref, dec), c_dec = cosine_sim(dec_ref, dec);
+                std::fprintf(stderr, "nemochonk-parity [EXL3 HF %s] n<=8 verify tokens %s, 12 decode steps max_abs=%.6f cos=%.7f logits=%016llx\n",
+                             pl.tag, deep == deep_ref ? "EXACT" : "DIFFER", d_dec, c_dec,
+                             (unsigned long long)fnv1a(dec.data(), dec.size() * sizeof(float)));
+                CHECK(deep == deep_ref && d_dec < 0.08 && c_dec > 0.999);
+                check_logits_parity((std::string("[EXL3 HF 96-tok super-window] ") + pl.tag).c_str(), sw_ref, sw, 0.12, 0.998);
+            }
+
+            // CPU reference of the same folder against the full bank (the small model above has 256-row experts; these run
+            // the 512-column prompt kernels).
+            NemoChonkCpuRef cpu_ht(gh_f, cfg_ht);
+            const auto ref_ht = cpu_ht.forward_sequence(x_ids);
+            for (size_t t = 0; t < x_ids.size(); ++t)
+                (void)eng_ref->step(uint32_t(x_ids[t]), uint32_t(t), t + 1 == x_ids.size(), nullptr);
+            std::vector<float> got_ht(static_cast<size_t>(V));
+            CHECK(cudaMemcpy(got_ht.data(), eng_ref->logits(), got_ht.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess);
+            check_logits_parity("[EXL3 HF 512x1536 experts] CUDA vs CPU-ref",
+                                std::vector<float>(ref_ht.end() - ptrdiff_t(V), ref_ht.end()), got_ht, 0.08, 0.999);
+
+            int n_dev = 0;
+            if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev >= 2 && device_caps(1).mma_m16n8) {
+                EngineOptions o1, o2;
+                o1.fit = o2.fit = false;
+                o1.fit_target_mb = o2.fit_target_mb = 64;
+                o2.split_layers = true;
+                o2.split_at = {1};
+                Model m1(ht_dir.string(), "", 128, 1, o1), m2(ht_dir.string(), "", 128, 1, o2);
+                m1.set_ignore_eos(true);
+                m2.set_ignore_eos(true);
+                const auto t1 = m1.generate_spec(hp, 16, 3, nullptr), t2 = m2.generate_spec(hp, 16, 3, nullptr);
+                CHECK(t1.size() == 16u && t1 == t2);
+                std::fprintf(stderr, "nemochonk-parity [EXL3 HF] 2-GPU in-process --split layer: EXACT\n");
+            }
+        }
+
+        // A padded slot that lost its record is an error at that step, eager and in a captured graph, on one GPU and on a
+        // rank that only passes the peer's token on (its MoE layer is not on the last rank).
+        if (mixed) {
+            const fs::path f_dir = dir / "nemochonk_exl3_slot_fault_hf";
+            fs::remove_all(f_dir);
+            fs::create_directories(f_dir);
+            write_exl3_config(f_dir, "M*EM", 256, L, Fe, E, nh);
+            SafeWriter fw;
+            add_bf16(fw, "tok_embeddings.weight", {uint64_t(V), uint64_t(D)}, 0.25f);
+            add_bf16(fw, "norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
+            add_x3(fw, "output", V, D, /*kh=*/12, 0.08f);
+            add_f32(fw, "wide_residual_readout.read_logit", {uint64_t(S)}, 0.1f, 0.0f);
+            add_gdp_hf(fw, 0);
+            add_dsa_moe_hf(fw, 1, nh, L, Fe, E);
+            add_gdp_hf(fw, 3);
+            fw.write(f_dir / "model.safetensors");
+            const GgufFile gf = gguf_open(f_dir.string());
+            const NemoChonkConfig cfg_f = nemochonk_parse_config(gf);
+            CHECK(cfg_f.n_layer == 3 && cfg_f.layers[1].has_moe && !cfg_f.layers[2].has_moe);
+
+            // Steps the engine with intact slots, clears every up-projection record of its bank, steps once more.
+            auto reports = [&](NemoChonkCuda & nc, bool graphs) {
+                nc.set_ignore_eos(true);
+                nc.decode_graphs.disabled = !graphs;
+                uint32_t pos = 0;
+                for (; pos < 12u; ++pos) (void)nc.step(3u + pos, pos, true, nullptr);
+                if (nc.bank) {
+                    CHECK((nemochonk_decode_graph_stats(nc).replays > 0u) == graphs);
+                    const Mat u = nc.bank->bank_mat(0, 1);
+                    CHECK(cudaMemset2D(const_cast<void *>(u.p), u.layout, 0, sizeof(X3Record), size_t(u.rows / Fe)) == cudaSuccess);
+                    CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
+                }
+                try { (void)nc.step(3u + pos, pos, true, nullptr); }
+                catch (const std::runtime_error & e) { return std::string(e.what()).find("does not hold the trellis") != std::string::npos; }
+                return false;
+            };
+            auto open_rank = [&](LayerRange r, std::shared_ptr<TpComm> comm) {
+                auto e = make_nemochonk_engine(gf, cfg_f, 128, r, std::move(comm), size_t(64) << 20, size_t(64) << 20, nullptr, 0,
+                                               /*enable_mtp=*/false);
+                nemochonk_fit_host_tier(*e);
+                nemochonk_preload_banks(*e);  // as the server does: the captured graph needs every expert in the bank
+                return e;
+            };
+            for (const bool graphs : {false, true}) {
+                auto e1 = open_rank({0, 3}, {});
+                CHECK(reports(dynamic_cast<NemoChonkCuda &>(*e1), graphs));
+                int n_dev = 0;
+                if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 2 || !device_caps(1).mma_m16n8) continue;
+                auto comms = TpComm::make_inproc({0, 1});
+                auto tail = std::async(std::launch::async, [&] {
+                    CHECK(cudaSetDevice(1) == cudaSuccess);
+                    auto e = open_rank({2, 3}, comms[1]);
+                    return reports(dynamic_cast<NemoChonkCuda &>(*e), graphs);
+                });
+                {
+                    auto e = open_rank({0, 2}, comms[0]);
+                    CHECK(reports(dynamic_cast<NemoChonkCuda &>(*e), graphs));
+                    (void)tail.get();
+                }
+                std::fprintf(stderr, "nemochonk-parity [EXL3 HF] 2-GPU split: a cleared slot on rank 0 is reported (%s)\n",
+                             graphs ? "graph replay" : "eager");
+            }
+            std::fprintf(stderr, "nemochonk-parity [EXL3 HF] a cleared slot is reported at its step, eager and graph replay\n");
         }
 #endif
     };
-    run_nemochonk_exl3_ref_tests();
+    run_nemochonk_exl3_ref_tests(/*mixed=*/false);
+    run_nemochonk_exl3_ref_tests(/*mixed=*/true);
 }
 
 }  // namespace nemochonk_test

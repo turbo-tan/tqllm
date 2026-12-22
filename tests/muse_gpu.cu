@@ -1944,6 +1944,7 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
 }  // namespace
 
 namespace tqllm {
+int run_muse15_bf16_np4_batch_cap_case(const std::filesystem::path & dir);
 int run_muse15_tree_verify_case(const std::filesystem::path & dir);
 int run_muse15_volta_splitk_tile_case();
 }  // namespace tqllm
@@ -1987,6 +1988,7 @@ int main() {
     fails += run_muse15_kv_and_multigpu_case(dir, count);
     fails += run_muse15_fq4_and_tp2_case(dir, count);
     fails += run_muse15_vmm_and_nvfp4_multislot_case(dir);
+    fails += run_muse15_bf16_np4_batch_cap_case(dir);
     fails += run_muse15_tree_verify_case(dir);
     fails += run_muse15_volta_splitk_tile_case();
 

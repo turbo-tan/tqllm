@@ -329,6 +329,14 @@ inline double max_abs_diff(const std::vector<float> & a, const std::vector<float
     return m;
 }
 
+// Hash of a result's bytes, printed so two builds can be compared bit for bit.
+inline uint64_t fnv1a(const void * data, size_t bytes) {
+    uint64_t h = 1469598103934665603ull;
+    const auto * b = static_cast<const unsigned char *>(data);
+    for (size_t i = 0; i < bytes; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
 inline double cosine_sim(const std::vector<float> & a, const std::vector<float> & b) {
     CHECK(a.size() == b.size());
     double dot = 0.0, na = 0.0, nb = 0.0;
