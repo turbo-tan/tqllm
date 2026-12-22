@@ -9,7 +9,7 @@
 #include "ds41_split.hpp"
 #include "ds41_swa_points.hpp"
 #include "engine.hpp"
-#include "bank_loans.hpp"
+#include "bank_owner.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_capture.hpp"
 #include "gumbel_gpu.hpp"
@@ -488,7 +488,8 @@ struct Ds41Cuda final : Engine {
     std::vector<float> mm_img_host;
     Ds41Allocation engram_skip;
     size_t engram_skip_cap = 0;
-    LentBanks vision_lent;
+    BankOwner &banks();  // every loan of the expert banks: it drops the decode graphs that hold their pointers
+    std::unique_ptr<BankOwner> bank_owner;
     std::vector<float> host_logits;
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;

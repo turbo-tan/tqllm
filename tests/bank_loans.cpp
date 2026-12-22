@@ -1,6 +1,6 @@
 // Expert banks lent outside a prompt's plan (src/experts/bank_loans.hpp), on a mock card: which banks go, what is
 // remembered for them, and that a return under tight memory defers instead of pushing a healthy bank out.
-#include "bank_loans.hpp"
+#include "bank_owner.hpp"
 
 #include <cstdio>
 #include <stdexcept>
@@ -141,6 +141,48 @@ int main() {
         ok(ledger.refill() == 2 && m.lru == std::vector<int>({1, 0, 2}), "both banks come back after the prompt");
         ok(m.held[0] == std::vector<int>({8, 5}) && m.queued[0] == std::vector<int>({6}), "the prompt tail's experts load before the ones held earlier");
         ok(m.held[2] == std::vector<int>({1, 2}) && m.queued[2] == std::vector<int>({3}), "the adopted bank gets the experts it was lent with");
+    }
+    {
+        // the owner: whatever changes a bank's memory marks the recorded graphs stale, and nothing else does
+        MockBanks m = card(0);
+        int stale = 0, shrunk = 0, grown = 0;
+        uint64_t drops = 0;
+        bool held_at_mark = false, fail = false;
+        BankOwnerOps ops;
+        ops.loan = ops_for(m);
+        ops.shrink = [&](size_t, int, bool) { if (fail) throw std::runtime_error("out of memory"); return shrunk; };
+        ops.regrow = [&](size_t) { return grown; };
+        ops.drops = [&] { return drops; };
+        ops.stale = [&] { ++stale; held_at_mark = m.bank_ready(2); };
+        BankOwner owner(ops);
+        ok(owner.lend(0) == 0 && stale == 0, "nothing lent: the graphs stay");
+        ok(owner.lend(1) == 1 && stale == 1 && held_at_mark, "a loan marks the graphs before the bank's memory goes");
+        ok(owner.lent().count(2) == 1, "the owner knows what is lent");
+        m.free = 0;
+        ok(owner.give_back().loaded == 0 && stale == 1 && owner.lent().size() == 1, "a return that has to wait changes nothing");
+        m.free = size_t(1) << 30;
+        ok(owner.give_back().loaded == 1 && stale == 2 && owner.lent().empty(), "a returned bank has new pointers");
+        ok(owner.shrink(1, 4) == 0 && owner.regrow(0) == 0 && stale == 2, "no bank gave or took slots: the graphs stay");
+        shrunk = 2;
+        ok(owner.shrink(1, 4) == 2 && stale == 3, "banks that gave slots back have new pointers");
+        grown = 1;
+        ok(owner.regrow(0) == 1 && stale == 4, "so have banks that grew");
+        grown = 0;
+        ops.regrow = [&](size_t) { ++drops; return 0; };
+        BankOwner pushes(ops);
+        ok(pushes.regrow(0) == 0 && stale == 5, "a bank pushed out on the way counts too");
+        fail = true;
+        bool threw = false;
+        try { (void) owner.shrink(1, 4); } catch (const std::exception &) { threw = true; }
+        ok(threw && stale == 6, "a shrink that fails half way marks them as well");
+        owner.add_lent(7, {1});
+        ok(owner.take_lent().count(7) == 1 && owner.lent().empty(), "a prompt's borrow takes the loans over");
+        const int before = stale;
+        MockBanks n = card(0);
+        ops.loan = ops_for(n);
+        BankOwner lender(ops);
+        BankLedger ledger(borrow_ops(std::make_shared<BorrowedExperts>(), lender.loan_ops(), [](int) { return bank_size(4); }));
+        ok(ledger.borrow(1, BorrowMode::Auto).size() == 1 && stale == before + 1, "a prompt's borrow marks the graphs through the same release");
     }
     std::printf(fails ? "bank loans: %d FAILED\n" : "bank loans: ok\n", fails);
     return fails ? 1 : 0;

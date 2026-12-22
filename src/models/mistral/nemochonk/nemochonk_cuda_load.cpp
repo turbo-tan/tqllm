@@ -336,6 +336,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     }
     // Destroy all CUDA resources while owner_dev is still active (member dtors run after dev_guard unwinds).
     sw_cache.release();
+    bank_owner.reset();
     bank.reset();
     host_tier.reset();
     pc_snap = PrefixSnap{};

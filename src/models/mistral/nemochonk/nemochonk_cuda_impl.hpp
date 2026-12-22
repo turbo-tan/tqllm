@@ -1,6 +1,6 @@
 #pragma once
 // Internal CUDA engine state for NemoChonk (not part of the public header surface).
-#include "bank_loans.hpp"
+#include "bank_owner.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "engine.hpp"
@@ -556,7 +556,8 @@ struct NemoChonkCuda final : Engine {
     std::vector<float> mm_img_host;
     std::vector<NemoChonkPendingImage> pending_images;
     std::vector<NemoChonkPendingImage> active_images;
-    LentBanks vision_lent;
+    BankOwner & banks();  // every loan, shrink and regrow of the expert banks: it drops the decode graphs that hold their pointers
+    std::unique_ptr<BankOwner> bank_owner;
 
     // Streams, events, cuBLAS
     struct StreamFree { void operator()(cudaStream_t st) const { cudaStreamDestroy(st); } };

@@ -344,7 +344,7 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
         const size_t fr = tqllm::device_free_bytes();
         if (const size_t give = tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, (rows + 1023) / 1024 * 1024, fr, f_.seq_fixed, false)) {
             const int floor = std::max(int(slots_.size()) * c.topk, tqllm::flashnext::verify_slot_min(f_.drafts, c.topk));
-            const int n = f_.cache->shrink_to_free(give, floor);
+            const int n = banks().shrink(give, floor);
             std::fprintf(stderr, "tqllm: prompt park: the resumed state needs %zu MB more: %d expert banks gave slots back\n", give >> 20, n);
         }
     }

@@ -227,43 +227,47 @@ int NemoChonkCuda::lend_device_memory(size_t bytes) {
         free_b = device_free_bytes();
     }
     if (free_b >= bytes) return 0;
-    auto ops = bank_loan_ops(*bank);
-    ops.free_bytes = [] { return device_free_bytes(); };
-    ops.release = [this](int l) {
-        if (l >= 0 && size_t(l) < moe_full_gen.size()) moe_full_gen[size_t(l)] = 0;
-        bank->release_bank(l);
-    };
-    const int lent = lend_banks(vision_lent, bytes, ops);
-    if (lent > 0) clear_decode_graphs();
-    return lent;
+    return banks().lend(bytes);
+}
+
+BankOwner & NemoChonkCuda::banks() {
+    if (!bank_owner) {
+        auto ops = bank_owner_ops(*bank);
+        ops.loan.free_bytes = [] { return device_free_bytes(); };
+        ops.loan.refill = [this](int l, const std::vector<int> & hot) {
+            const int cap = bank->plan_slots(l);
+            const size_t slot_b = (l >= 0 && size_t(l) < moe_slot_bytes.size()) ? moe_slot_bytes[size_t(l)] : 0u;
+            size_t free_b = device_free_bytes();
+            if (vram_cap_bytes > 0) {
+                const size_t used_b = current_process_vram_bytes();
+                free_b = std::min(free_b, vram_cap_bytes > used_b ? (vram_cap_bytes - used_b) : 0u);
+            }
+            if (!can_refill_lent_bank(free_b, slot_b, cap, std::max(bank_keep_free, kNemoChonkMinDecodeReserve))) {
+                bank->unplan_slots(l);
+                return BankReturn::Later;
+            }
+            load_bank(*bank, l, hot, nemochonk_lent_seed_count(hot.size(), cfg.n_expert_used, cap), size_t(cap));
+            return BankReturn::Loaded;
+        };
+        ops.stale = [this] {
+            std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+            clear_decode_graphs();
+        };
+        bank_owner = std::make_unique<BankOwner>(std::move(ops));
+    }
+    return *bank_owner;
 }
 
 void NemoChonkCuda::return_device_memory() noexcept {
-    if (vision_lent.empty() || !bank || unusable) {
-        vision_lent.clear();
+    if (!bank_owner || bank_owner->lent().empty()) return;
+    if (unusable) {
+        (void)bank_owner->take_lent();
         return;
     }
-    clear_decode_graphs();
     const NemoChonkScopedDevice dev_guard(owner_dev);
     (void)cudaDeviceSynchronize();
     trim_cuda_mempool();
-    auto ops = bank_loan_ops(*bank);
-    ops.refill = [this](int l, const std::vector<int> & hot) {
-        const int cap = bank->plan_slots(l);
-        const size_t slot_b = (l >= 0 && size_t(l) < moe_slot_bytes.size()) ? moe_slot_bytes[size_t(l)] : 0u;
-        size_t free_b = device_free_bytes();
-        if (vram_cap_bytes > 0) {
-            const size_t used_b = current_process_vram_bytes();
-            free_b = std::min(free_b, vram_cap_bytes > used_b ? (vram_cap_bytes - used_b) : 0u);
-        }
-        if (!can_refill_lent_bank(free_b, slot_b, cap, std::max(bank_keep_free, kNemoChonkMinDecodeReserve))) {
-            bank->unplan_slots(l);
-            return BankReturn::Later;
-        }
-        load_bank(*bank, l, hot, nemochonk_lent_seed_count(hot.size(), cfg.n_expert_used, cap), size_t(cap));
-        return BankReturn::Loaded;
-    };
-    (void)return_banks(vision_lent, ops);
+    (void)bank_owner->give_back();
 }
 
 bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
@@ -1289,8 +1293,7 @@ void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
         trim_cuda_mempool();
         synchronize();
         const size_t fr = device_free_bytes();
-        if (fr < need_b + keep && bank->shrink_to_free((need_b + keep) - fr, std::max(cfg.n_expert_used, kv_bank_floor_slots), true) > 0)
-            std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+        if (fr < need_b + keep) (void)banks().shrink((need_b + keep) - fr, std::max(cfg.n_expert_used, kv_bank_floor_slots), /*keep_full=*/true);
     }
     if (vram_cap_bytes > 0) {
         const size_t cur = current_process_vram_bytes();
