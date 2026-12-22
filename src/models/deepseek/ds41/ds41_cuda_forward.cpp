@@ -1406,47 +1406,6 @@ bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, in
     return true;
 }
 
-void Ds41Cuda::run_or_capture_layer_graph(GraphExec &slot, bool need_capture, const std::function<void()> &on_captured,
-                                          const std::function<void()> &body, const std::function<void()> &eager_fallback,
-                                          bool drain_before_capture, const char *label) {
-    auto drain_or_fail = [&](const char *where) {
-        if (!drain_streams()) {
-            unusable = true;
-            if (tp) tp->shutdown();
-            throw std::runtime_error(std::string("deepseek41: CUDA stream drain failed ") + where);
-        }
-    };
-    if (disable_decode_graphs) {
-        eager_fallback();
-        return;
-    }
-    if (need_capture) {
-        if (drain_before_capture) drain_or_fail(label);
-        try {
-            cudaGraph_t raw = capture_graph(s(), body);
-            slot.reset(instantiate_graph(raw));
-            on_captured();
-        } catch (const std::exception &e) {
-            if (mhc_stream) {
-                cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
-                if (cudaStreamIsCapturing(mhc_stream.get(), &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
-                    cudaGraph_t orphan = nullptr;
-                    (void)cudaStreamEndCapture(mhc_stream.get(), &orphan);
-                    if (orphan) (void)cudaGraphDestroy(orphan);
-                }
-            }
-            (void)cudaGetLastError();
-            std::fprintf(stderr, "deepseek41: %s CUDA graph disabled after capture error: %s\n", label, e.what());
-            disable_decode_graphs = true;
-            drain_or_fail("during CUDA graph fallback");
-            clear_decode_graphs();
-            eager_fallback();
-            return;
-        }
-    }
-    ds41_check(cudaGraphLaunch(slot.get(), s()), "launching decode/verify CUDA graph");
-}
-
 void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos) {
     const int local_layer = layer - lo;
     const int H = cfg.hidden, hc = cfg.hc_mult, K = cfg.n_experts_used;
@@ -1489,18 +1448,18 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
                                   cudaMemcpyDeviceToHost, s()), "reading routed experts");
         if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for mHC mixes");
     };
-    run_or_capture_layer_graph(
-        dg.pre[parity], !dg.pre[parity] || dg.pre_key[parity] != pre_key,
-        [&] { dg.pre_key[parity] = pre_key; },
+    layer_graph_runner.run(
+        s(), dg.pre[parity], pre_key, uint64_t(0),
         [&] { run_pre(d_pos, idx_cap, /*allow_inject=*/true); },
         [&] { run_pre(nullptr, 0, /*allow_inject=*/false); },
-        /*drain_before_capture=*/true, "decode");
+        !disable_decode_graphs);
     ds41_check(cudaEventRecord(route_ev.get(), s()), "recording router event");
 
     const float *shared_output = nullptr;
     if (cfg.n_expert_shared) {
         auto shared_body = [&] { decode_shared_expert(w, layer, expert_input); };
-        run_or_capture_layer_graph(dg.shared, !dg.shared, [] {}, shared_body, shared_body, false, "decode");
+        layer_graph_runner.run(s(), dg.shared, uint64_t(1), uint64_t(0), shared_body, shared_body,
+                               !disable_decode_graphs);
         shared_output = shared;
     }
 
@@ -1533,8 +1492,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
     } else {
         if (n_miss > 0) bank->wait_misses();
         const uint64_t sig = bank->bank_gen(local_layer);
-        const void *ptrs[6] = {g.p, g.aux, u.p, u.aux, d.p, d.aux};
-        const bool need_moe = !dg.moe_hit || dg.moe_sig != sig || !std::equal(ptrs, ptrs + 6, dg.moe_ptrs);
+        const std::array<const void *, 6> ptrs{g.p, g.aux, u.p, u.aux, d.p, d.aux};
         auto moe_body = [&] {
             ds41_check(cudaMemcpyAsync(expert_ids, slot_buf, size_t(K) * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading expert slot IDs");
@@ -1542,9 +1500,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
         };
-        run_or_capture_layer_graph(
-            dg.moe_hit, need_moe, [&] { dg.moe_sig = sig; std::copy_n(ptrs, 6, dg.moe_ptrs); },
-            moe_body, moe_body, false, "decode");
+        layer_graph_runner.run(s(), dg.moe_hit, ptrs, sig, moe_body, moe_body, !disable_decode_graphs);
     }
 }
 
@@ -1593,18 +1549,18 @@ void Ds41Cuda::forward_verify_layer_graphed(const Ds41Layer &w, int layer, int p
                                   cudaMemcpyDeviceToHost, s()), "reading verify routed experts");
         if (ffn_ov) ds41_check(cudaStreamWaitEvent(s(), mhc_done.get(), 0), "waiting for verify mHC mixes");
     };
-    run_or_capture_layer_graph(
-        vg.pre[parity], !vg.pre[parity] || vg.pre_key[parity] != pre_key,
-        [&] { vg.pre_key[parity] = pre_key; },
+    layer_graph_runner.run(
+        s(), vg.pre[parity], pre_key, uint64_t(0),
         [&] { run_pre(d_pos, idx_cap, /*allow_inject=*/true); },
         [&] { run_pre(nullptr, 0, /*allow_inject=*/false); },
-        /*drain_before_capture=*/true, "verify");
+        !disable_decode_graphs);
     ds41_check(cudaEventRecord(route_ev.get(), s()), "recording verify router event");
 
     const float *shared_output = nullptr;
     if (cfg.n_expert_shared) {
         auto shared_body = [&] { verify_shared_expert(w, layer, n, expert_input); };
-        run_or_capture_layer_graph(vg.shared, !vg.shared, [] {}, shared_body, shared_body, false, "verify");
+        layer_graph_runner.run(s(), vg.shared, uint64_t(1), uint64_t(0), shared_body, shared_body,
+                               !disable_decode_graphs);
         shared_output = shared;
     }
 

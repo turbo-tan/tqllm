@@ -5,7 +5,6 @@
 #include "device_caps.hpp"
 #include "device_free_cuda.hpp"
 #include "ds41_kernels.cuh"
-#include "graph_capture.hpp"
 #include "moe_common.cuh"
 #include "prefill_observer.hpp"
 #include "quant_kernels.cuh"
