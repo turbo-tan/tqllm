@@ -4,7 +4,11 @@
 #include "matvec_rules.hpp"
 #include "qwen35_kernels.cuh"
 #include "dequant.hpp"
+#include "fp8_gemm.cuh"
+#include "formats/weight/nvfp4_mma_experts.cuh"
+#include "gguf.hpp"
 #include "weight_format.hpp"
+#include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
 #include <cuda_fp16.h>
@@ -1760,6 +1764,77 @@ int main() {
                     deq_rel, worst_tile_deq, worst_mv, worst_gemm, worst_pair);
         cudaFree(dw); cudaFree(dq_untiled); cudaFree(dq_tiled); cudaFree(dx);
         cudaFree(d_codes); cudaFree(d_aux); cudaFree(dy); cudaFree(dy2);
+    }
+    {   // load_dense_requant (Q8E / MXFP8 / NVF4) + unified MXFP8 SPLIT_K/unaligned + Blackwell FP8/NVFP4 prefill
+        auto dev_alloc_fn = [](size_t b) -> void * { void * p = nullptr; cudaMalloc(&p, b); return p; };
+        auto rel_err = [](const std::vector<float> & got, const std::vector<float> & ref) {
+            double e2 = 0.0, r2 = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = double(got[i]) - double(ref[i]);
+                e2 += d * d; r2 += double(ref[i]) * double(ref[i]);
+            }
+            return std::sqrt(e2 / std::max(r2, 1e-12));
+        };
+        std::mt19937 rng(777);
+        for (int fmt : {0, 1, 2}) {
+            const int rows = (fmt == 2) ? 80 : 64, cols = (fmt == 1) ? 96 : 256, nc = 32;
+            const bool bf16 = (fmt != 1);
+            std::vector<uint16_t> hw(size_t(rows) * cols);
+            std::vector<float> hwf(size_t(rows) * cols), hxf(size_t(nc) * cols);
+            std::vector<__half> hx(size_t(nc) * cols);
+            for (size_t i = 0; i < hwf.size(); ++i) {
+                const float v = 0.01f * float(int(rng() % 201) - 100);
+                if (bf16) { __nv_bfloat16 b = __float2bfloat16(v); std::memcpy(&hw[i], &b, 2); hwf[i] = __bfloat162float(b); }
+                else { __half h = __float2half(v); std::memcpy(&hw[i], &h, 2); hwf[i] = __half2float(h); }
+            }
+            for (size_t i = 0; i < hxf.size(); ++i) { hx[i] = __float2half(0.05f * float(int(rng() % 41) - 20)); hxf[i] = __half2float(hx[i]); }
+            std::vector<float> ref(size_t(nc) * rows, 0.f);
+            for (int c = 0; c < nc; ++c)
+                for (int r = 0; r < rows; ++r) {
+                    double s = 0.0;
+                    for (int k = 0; k < cols; ++k) s += double(hwf[size_t(r) * cols + k]) * double(hxf[size_t(c) * cols + k]);
+                    ref[size_t(c) * rows + r] = float(s);
+                }
+            tqllm::Mat m = tqllm::load_dense_requant(hw.data(), bf16 ? tqllm::GGML_BF16 : tqllm::GGML_F16, rows, cols, fmt, dev_alloc_fn, nullptr);
+            __half * dx = nullptr; float * dy = nullptr;
+            cudaMalloc(&dx, hx.size() * 2); cudaMalloc(&dy, ref.size() * 4);
+            cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+            const int mv_c = std::min(nc, 4);
+            m.fmt->matvec_f32(m, dx, dy, mv_c, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> got(size_t(mv_c) * rows);
+            cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
+            const double re = rel_err(got, std::vector<float>(ref.begin(), ref.begin() + ptrdiff_t(got.size())));
+            const double tol = fmt == 0 ? 0.02 : (fmt == 1 ? 0.04 : 0.16);
+            bool ok = re < tol;
+            if (fmt == 1 && tqllm_cuda::Fp8Gemm::mxfp8_supported()) {
+                tqllm_cuda::Fp8Gemm fg; fg.init(size_t(rows) * cols, size_t(nc) * cols, rows, nc, 0);
+                fg.quant_x(dx, cols, nc, cols, nullptr);
+                fg.gemm_mxfp8_packed_f32(static_cast<const uint8_t *>(m.p), rows, cols, nc, dy, rows, nullptr);
+                cudaDeviceSynchronize();
+                std::vector<float> gp(ref.size()); cudaMemcpy(gp.data(), dy, gp.size() * 4, cudaMemcpyDeviceToHost);
+                ok = ok && rel_err(gp, ref) < 0.05;
+            }
+            if (fmt == 2 && tqllm_cuda::nvfp4_mma_available()) {
+                uint8_t * xc = nullptr, * xs = nullptr; float * xr = nullptr;
+                cudaMalloc(&xc, size_t(nc) * (cols / 2)); cudaMalloc(&xs, size_t(nc) * (cols / 16)); cudaMalloc(&xr, size_t(nc) * 4);
+                tqllm_cuda::nvfp4_quantize_act_h(dx, nc, cols, xc, xs, xr, nullptr);
+                tqllm_cuda::nvfp4_dense_mma_f32(static_cast<const uint8_t *>(m.p), m.aux, rows, cols, false, xc, xs, xr, nc, dy, nullptr);
+                cudaDeviceSynchronize();
+                std::vector<float> gp(ref.size()); cudaMemcpy(gp.data(), dy, gp.size() * 4, cudaMemcpyDeviceToHost);
+                ok = ok && rel_err(gp, ref) < 0.25;
+                if (tqllm::tile_dense(m, nullptr)) {
+                    tqllm_cuda::nvfp4_dense_mma_f32(static_cast<const uint8_t *>(m.p), m.aux, rows, cols, true, xc, xs, xr, nc, dy, nullptr);
+                    cudaDeviceSynchronize();
+                    std::vector<float> gt(ref.size()); cudaMemcpy(gt.data(), dy, gt.size() * 4, cudaMemcpyDeviceToHost);
+                    for (size_t i = 0; i < gt.size(); ++i) if (std::fabs(gt[i] - gp[i]) > 1e-4f) ok = false;
+                }
+                cudaFree(xc); cudaFree(xs); cudaFree(xr);
+            }
+            if (!ok) ++failures;
+            std::printf("dense_requant_fmt%d      %s (rel_rms=%.4f)\n", fmt, ok ? "PASS" : "FAIL", re);
+            cudaFree(dx); cudaFree(dy); cudaFree(const_cast<void *>(m.p)); cudaFree(const_cast<void *>(m.aux));
+        }
     }
     const auto err = cudaGetLastError();
     if (err != cudaSuccess) {

@@ -110,6 +110,17 @@ int main() {
            "explicit -fitl on / --fit-lossy on sets reduced_context_consented=true");
     expect(!parse({"--allow-reduced-context", "-fitl", "off"}).reduced_context_consented,
            "-fitl off clears reduced_context_consented");
+    expect(d.dense_quant == "off" &&
+           parse({"--dense-quant", "off"}).dense_quant == "off" &&
+           parse({"--dense-quant", "q8_0"}).dense_quant == "q8_0" &&
+           parse({"--dense-quant", "fp8"}).dense_quant == "fp8" &&
+           parse({"--dense-quant", "nvfp4"}).dense_quant == "nvfp4" &&
+           parse({"--dense-quant", "auto"}).dense_quant == "auto",
+           "--dense-quant off|q8_0|fp8|nvfp4|auto");
+    expect(throws({"--dense-quant", "q4_k"}) && throws({"--dense-quant"}), "--dense-quant invalid rejected");
+    expect(tqllm::exact_conflicts(parse({"--dense-quant", "nvfp4"}), false, false, no_env).size() == 1 &&
+           tqllm::exact_conflicts(parse({"--dense-quant", "fp8"}), false, false, no_env).size() == 1,
+           "exact + --dense-quant != off");
     std::printf(fail ? "ENGINE_OPTIONS FAIL\n" : "ENGINE_OPTIONS PASS\n");
     return fail ? 1 : 0;
 }

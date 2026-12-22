@@ -15,39 +15,95 @@ namespace {
 __device__ __forceinline__ float e4m3(uint8_t b) {
     return __half2float(__half(__nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t(b), __NV_E4M3)));
 }
+__device__ __forceinline__ void decode_fp8x4(uint32_t q, float s, float out[4]) {
+    const __half2_raw r0 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(q & 0xFFFFu), __NV_E4M3);
+    const __half2_raw r1 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(q >> 16), __NV_E4M3);
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&r0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&r1));
+    out[0] = f0.x * s; out[1] = f0.y * s; out[2] = f1.x * s; out[3] = f1.y * s;
+}
 __device__ __forceinline__ float e8m0(uint8_t s) { return s ? __int_as_float(int(s) << 23) : 5.877472e-39f; }  // 2^(s-127)
+__device__ __forceinline__ uint32_t load_u32_safe(const uint8_t * p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) return __ldg(reinterpret_cast<const uint32_t *>(p));
+    return uint32_t(__ldg(p)) | (uint32_t(__ldg(p + 1)) << 8) |
+           (uint32_t(__ldg(p + 2)) << 16) | (uint32_t(__ldg(p + 3)) << 24);
+}
 
-template <int N, bool F32>
-__global__ void mxfp8_matvec_k(const uint8_t * __restrict__ w, const __half * __restrict__ x, void * y, int rows, int k, int ldy) {
-    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
+// Unified MXFP8 matvec with policy parameters:
+//   SPLIT_K = true: 4 warps cooperate on 1 row (low-row small-batch decode, matches fp_matvec_splitk4_k)
+//   SPLIT_K = false: 1 warp per row (4 rows/CTA)
+//   VEC16 = true: 16 weights/lane via uint4 (requires k % 512 == 0 and 16B alignment)
+//   VEC16 = false: 4 weights/lane via load_u32_safe (any k % 32 == 0)
+template <int N, bool F32, bool SPLIT_K, bool VEC16>
+__global__ void __launch_bounds__(128) mxfp8_matvec_unified_k(
+    const uint8_t * __restrict__ w, const __half * __restrict__ x, void * y, int rows, int k, int ldy
+) {
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const int row = SPLIT_K ? int(blockIdx.x) : (int(blockIdx.x) * 4 + warp);
     if (row >= rows) return;
-    const uint8_t * wr = w + size_t(row) * (k + k / 32);
+    const uint8_t * wr = w + size_t(row) * size_t(k + k / 32);
     const uint8_t * sr = wr + k;
     float acc[N] = {};
-    for (int i = lane * 16; i < k; i += 512) {  // 16 weights per lane: half of one 32-block
-        const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(wr + i));
-        const uint8_t * we = reinterpret_cast<const uint8_t *>(&wv);
-        const float s = e8m0(__ldg(sr + i / 32));
-        float wf[16];
+
+    if constexpr (VEC16) {
+        const int i0 = SPLIT_K ? ((warp * 32 + lane) * 16) : (lane * 16);
+        const int step = SPLIT_K ? 2048 : 512;
+        for (int i = i0; i < k; i += step) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4 *>(wr + i));
+            const float s = e8m0(__ldg(sr + (i >> 5)));
+            float wf[16];
+            decode_fp8x4(wv.x, s, wf);
+            decode_fp8x4(wv.y, s, wf + 4);
+            decode_fp8x4(wv.z, s, wf + 8);
+            decode_fp8x4(wv.w, s, wf + 12);
 #pragma unroll
-        for (int j = 0; j < 16; ++j) wf[j] = e4m3(we[j]) * s;
+            for (int c = 0; c < N; ++c) {
+                const uint4 x0 = __ldg(reinterpret_cast<const uint4 *>(x + size_t(c) * k + i));
+                const uint4 x1 = __ldg(reinterpret_cast<const uint4 *>(x + size_t(c) * k + i + 8));
+                const __half * a = reinterpret_cast<const __half *>(&x0);
+                const __half * b = reinterpret_cast<const __half *>(&x1);
 #pragma unroll
-        for (int c = 0; c < N; ++c) {
-            const uint4 x0 = __ldg(reinterpret_cast<const uint4 *>(x + size_t(c) * k + i));
-            const uint4 x1 = __ldg(reinterpret_cast<const uint4 *>(x + size_t(c) * k + i + 8));
-            const __half * a = reinterpret_cast<const __half *>(&x0);
-            const __half * b = reinterpret_cast<const __half *>(&x1);
+                for (int j = 0; j < 8; ++j) acc[c] += wf[j] * __half2float(a[j]) + wf[j + 8] * __half2float(b[j]);
+            }
+        }
+    } else {
+        for (int i = lane * 4; i < k; i += 128) {
+            const uint32_t q = load_u32_safe(wr + i);
+            const float s = e8m0(__ldg(sr + (i >> 5)));
+            float wf[4];
+            decode_fp8x4(q, s, wf);
 #pragma unroll
-            for (int j = 0; j < 8; ++j) acc[c] += wf[j] * __half2float(a[j]) + wf[j + 8] * __half2float(b[j]);
+            for (int c = 0; c < N; ++c) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[c] += wf[j] * __half2float(x[size_t(c) * k + i + j]);
+            }
         }
     }
+
+    if constexpr (SPLIT_K) {
+        __shared__ float sm[4][N];
 #pragma unroll
-    for (int c = 0; c < N; ++c) {
-        float v = acc[c];
-        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (lane == 0) {
-            if constexpr (F32) static_cast<float *>(y)[size_t(c) * ldy + row] = v;
-            else static_cast<__nv_bfloat16 *>(y)[size_t(c) * ldy + row] = __float2bfloat16(v);
+        for (int c = 0; c < N; ++c) {
+            float v = acc[c];
+            for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) sm[warp][c] = v;
+        }
+        __syncthreads();
+        if (warp == 0 && lane < N) {
+            const float s = sm[0][lane] + sm[1][lane] + sm[2][lane] + sm[3][lane];
+            if constexpr (F32) static_cast<float *>(y)[size_t(lane) * size_t(ldy) + size_t(row)] = s;
+            else static_cast<__nv_bfloat16 *>(y)[size_t(lane) * size_t(ldy) + size_t(row)] = __float2bfloat16(s);
+        }
+    } else {
+#pragma unroll
+        for (int c = 0; c < N; ++c) {
+            float v = acc[c];
+            for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) {
+                if constexpr (F32) static_cast<float *>(y)[size_t(c) * size_t(ldy) + size_t(row)] = v;
+                else static_cast<__nv_bfloat16 *>(y)[size_t(c) * size_t(ldy) + size_t(row)] = __float2bfloat16(v);
+            }
         }
     }
 }
@@ -57,39 +113,6 @@ __global__ void mxfp8_dequant_h_k(const uint8_t * __restrict__ w, __half * out, 
         const size_t r = i / size_t(k), c = i % size_t(k);
         const uint8_t * wr = w + r * size_t(k + k / 32);
         out[i] = __float2half(e4m3(wr[c]) * e8m0(wr[k + c / 32]));
-    }
-}
-
-__device__ __forceinline__ uint32_t load_u32_safe(const uint8_t * p) {
-    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) return __ldg(reinterpret_cast<const uint32_t *>(p));
-    return uint32_t(__ldg(p)) | (uint32_t(__ldg(p + 1)) << 8) |
-           (uint32_t(__ldg(p + 2)) << 16) | (uint32_t(__ldg(p + 3)) << 24);
-}
-
-// any k % 32: a warp per row, 4 weights per lane per 128-column step (one column per launch slot as above)
-template <int N, bool F32>
-__global__ void mxfp8_matvec_any_k(const uint8_t * __restrict__ w, const __half * __restrict__ x, void * y, int rows, int k, int ldy) {
-    const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (row >= rows) return;
-    const uint8_t * wr = w + size_t(row) * (k + k / 32);
-    float acc[N] = {};
-    for (int i = lane * 4; i < k; i += 128) {
-        const uint32_t q = load_u32_safe(wr + i);
-        const float s = e8m0(__ldg(wr + k + i / 32));
-        const float wf[4] = {e4m3(uint8_t(q)) * s, e4m3(uint8_t(q >> 8)) * s, e4m3(uint8_t(q >> 16)) * s, e4m3(uint8_t(q >> 24)) * s};
-#pragma unroll
-        for (int c = 0; c < N; ++c)
-#pragma unroll
-            for (int j = 0; j < 4; ++j) acc[c] += wf[j] * __half2float(x[size_t(c) * k + i + j]);
-    }
-#pragma unroll
-    for (int c = 0; c < N; ++c) {
-        float v = acc[c];
-        for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (lane == 0) {
-            if constexpr (F32) static_cast<float *>(y)[size_t(c) * ldy + row] = v;
-            else static_cast<__nv_bfloat16 *>(y)[size_t(c) * ldy + row] = __float2bfloat16(v);
-        }
     }
 }
 
@@ -179,49 +202,30 @@ __global__ void __launch_bounds__(128) mxfp8_expert_gemm_k(const uint8_t * __res
         if (r0 + i0 + i < rows) y[size_t(a) * rows + r0 + i0 + i] = __float2bfloat16(sC[i0 + i][jj]);
 }
 
-template <bool F32>
-void launch_any(const uint8_t * w, const __half * x, void * y, int rows, int k, int n, cudaStream_t s, int ldy) {
-    const dim3 grid((rows + 3) / 4), block(128);
-    switch (n) {
-        case 1: mxfp8_matvec_any_k<1, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 2: mxfp8_matvec_any_k<2, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 3: mxfp8_matvec_any_k<3, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 4: mxfp8_matvec_any_k<4, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 5: mxfp8_matvec_any_k<5, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 6: mxfp8_matvec_any_k<6, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 7: mxfp8_matvec_any_k<7, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 8: mxfp8_matvec_any_k<8, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        default:
-            for (int c = 0; c < n; c += 8) {
-                const int m = std::min(8, n - c);
-                const __half * xc = x + size_t(c) * k;
-                void * yc = F32 ? static_cast<void *>(static_cast<float *>(y) + size_t(c) * ldy) : static_cast<void *>(static_cast<__nv_bfloat16 *>(y) + size_t(c) * ldy);
-                launch_any<F32>(w, xc, yc, rows, k, m, s, ldy);
-            }
+template <bool F32, bool SPLIT_K, bool VEC16>
+void launch_unified(const uint8_t * w, const __half * x, void * y, int rows, int k, int n, cudaStream_t s, int ldy) {
+    if (n > 8) {
+        for (int c = 0; c < n; c += 8) {
+            const int m = std::min(8, n - c);
+            const __half * xc = x + size_t(c) * size_t(k);
+            void * yc = F32 ? static_cast<void *>(static_cast<float *>(y) + size_t(c) * size_t(ldy))
+                            : static_cast<void *>(static_cast<__nv_bfloat16 *>(y) + size_t(c) * size_t(ldy));
+            launch_unified<F32, SPLIT_K, VEC16>(w, xc, yc, rows, k, m, s, ldy);
+        }
+        return;
     }
-}
-template <bool F32>
-void launch(const uint8_t * w, const __half * x, void * y, int rows, int k, int n, cudaStream_t s, int ldy) {
-    if (!ldy) ldy = rows;
-    const dim3 grid((rows + 3) / 4), block(128);
+    const dim3 grid(SPLIT_K ? unsigned(rows) : unsigned((rows + 3) / 4));
+    const dim3 block(128u);
     switch (n) {
-        case 1: mxfp8_matvec_k<1, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 2: mxfp8_matvec_k<2, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 3: mxfp8_matvec_k<3, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 4: mxfp8_matvec_k<4, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 5: mxfp8_matvec_k<5, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 6: mxfp8_matvec_k<6, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 7: mxfp8_matvec_k<7, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 8: mxfp8_matvec_k<8, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 9: mxfp8_matvec_k<9, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 10: mxfp8_matvec_k<10, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 11: mxfp8_matvec_k<11, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 12: mxfp8_matvec_k<12, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 13: mxfp8_matvec_k<13, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 14: mxfp8_matvec_k<14, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 15: mxfp8_matvec_k<15, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        case 16: mxfp8_matvec_k<16, F32><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
-        default: throw std::invalid_argument("mxfp8_matvec: 1..16 columns");
+        case 1: mxfp8_matvec_unified_k<1, F32, SPLIT_K, VEC16><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
+        case 2: mxfp8_matvec_unified_k<2, F32, SPLIT_K, VEC16><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
+        case 3: mxfp8_matvec_unified_k<3, F32, SPLIT_K, VEC16><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
+        case 4: mxfp8_matvec_unified_k<4, F32, SPLIT_K, VEC16><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
+        case 5: mxfp8_matvec_unified_k<5, F32, SPLIT_K, VEC16><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
+        case 6: mxfp8_matvec_unified_k<6, F32, SPLIT_K, VEC16><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
+        case 7: mxfp8_matvec_unified_k<7, F32, SPLIT_K, VEC16><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
+        case 8: mxfp8_matvec_unified_k<8, F32, SPLIT_K, VEC16><<<grid, block, 0, s>>>(w, x, y, rows, k, ldy); break;
+        default: throw std::invalid_argument("mxfp8_matvec: invalid column count");
     }
 }
 }  // namespace
@@ -230,12 +234,20 @@ namespace tqllm_cuda {
 void mxfp8_matvec(const void * w, const __half * x, void * y, bool f32_out, int rows, int k, int n, cudaStream_t s, int ldy) {
     if (k % 32) throw std::invalid_argument("mxfp8_matvec: columns must be a multiple of 32");
     if (n < 1 || n > 16) throw std::invalid_argument("mxfp8_matvec: 1..16 columns");
+    if (!ldy) ldy = rows;
     const auto * q = static_cast<const uint8_t *>(w);
-    if (k % 512) {  // 16 weights per lane need k % 512; other widths take 4 per lane
-        f32_out ? launch_any<true>(q, x, y, rows, k, n, s, ldy ? ldy : rows) : launch_any<false>(q, x, y, rows, k, n, s, ldy ? ldy : rows);
-        return;
+    const bool vec16 = (k % 512) == 0 && (reinterpret_cast<uintptr_t>(q) & 15u) == 0u;
+    const bool splitk = vec16 && rows <= 2048 && k >= 2048 && n <= 8;
+    if (splitk) {
+        f32_out ? launch_unified<true, true, true>(q, x, y, rows, k, n, s, ldy)
+                : launch_unified<false, true, true>(q, x, y, rows, k, n, s, ldy);
+    } else if (vec16) {
+        f32_out ? launch_unified<true, false, true>(q, x, y, rows, k, n, s, ldy)
+                : launch_unified<false, false, true>(q, x, y, rows, k, n, s, ldy);
+    } else {
+        f32_out ? launch_unified<true, false, false>(q, x, y, rows, k, n, s, ldy)
+                : launch_unified<false, false, false>(q, x, y, rows, k, n, s, ldy);
     }
-    f32_out ? launch<true>(q, x, y, rows, k, n, s, ldy) : launch<false>(q, x, y, rows, k, n, s, ldy);
 }
 void mxfp8_dequant_h(const void * w, __half * out, int rows, int k, cudaStream_t s) {
     const size_t n = size_t(rows) * k;

@@ -3,7 +3,10 @@
 // columns the launch holds - which is what lets a batched verify run wider than the matvec dispatch cap.
 #include "common.cuh"
 #include "device_caps.hpp"
+#include "mxfp8_quant.cuh"
 #include "quant_kernels.cuh"
+
+#include <cuda_fp8.h>
 
 #include <algorithm>
 #include <stdexcept>
@@ -204,9 +207,135 @@ void launch_bf16_tc(const __nv_bfloat16 * w, const __nv_bfloat16 * x, void * y, 
     else if (rows <= 2816) bf16_tc_matvec_k<NT, 8, F32><<<grid, 256, 0, s>>>(w, x, y, rows, k, n, ldy);
     else bf16_tc_matvec_k<NT, 4, F32><<<grid, 128, 0, s>>>(w, x, y, rows, k, n, ldy);
 }
+
+__device__ __forceinline__ uint8_t nvf4_quant_elem_fp(float v) {
+    const uint8_t sign = v < 0.0f ? 8u : 0u;
+    const float a = fabsf(v);
+    uint8_t mag = 0u;
+    if (a >= 0.25f) {
+        if (a < 0.75f) mag = 1u;
+        else if (a < 1.25f) mag = 2u;
+        else if (a < 1.75f) mag = 3u;
+        else if (a < 2.5f) mag = 4u;
+        else if (a < 3.5f) mag = 5u;
+        else if (a < 5.0f) mag = 6u;
+        else mag = 7u;
+    }
+    return sign | mag;
+}
+
+// Parameterized load-time requantizer from BF16/F16 [rows, k] to Q8E (0), MXFP8 (1), or NVF4 (2).
+template <typename SrcT, int DstFmt>
+__global__ void __launch_bounds__(256) dense_requant_row_k(
+    const SrcT * __restrict__ src, uint8_t * __restrict__ dst_w, void * __restrict__ dst_aux, int rows, int k
+) {
+    const int r = int(blockIdx.x), tid = int(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    if (r >= rows) return;
+    const SrcT * wr = src + size_t(r) * size_t(k);
+
+    if constexpr (DstFmt == 0 || DstFmt == 1) {
+        const int nb = k >> 5;
+        uint8_t * dr = (DstFmt == 0) ? (dst_w + size_t(r) * size_t(k)) : (dst_w + size_t(r) * size_t(k + nb));
+        __half * ar = (DstFmt == 0) ? (static_cast<__half *>(dst_aux) + size_t(r) * size_t(nb)) : nullptr;
+        for (int b = warp; b < nb; b += 8) {
+            const float v = to_f(wr[size_t(b) * 32u + size_t(lane)]);
+            float amax = fabsf(v);
+#pragma unroll
+            for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            if constexpr (DstFmt == 0) {
+                const __half dh = __float2half(amax / 127.0f);
+                const float d = __half2float(dh);
+                const float inv = d > 0.0f ? (1.0f / d) : 0.0f;
+                int q = __float2int_rn(v * inv);
+                q = max(-127, min(127, q));
+                dr[size_t(b) * 32u + size_t(lane)] = uint8_t(int8_t(q));
+                if (lane == 0) ar[b] = dh;
+            } else {
+                uint8_t sc_u8 = 127;
+                float inv = 1.0f;
+                tqllm_cuda::mxfp8_ue8m0_from_amax(amax, sc_u8, inv);
+                dr[size_t(b) * 32u + size_t(lane)] = (amax > 0.0f) ? __nv_fp8_e4m3(v * inv).__x : 0u;
+                if (lane == 0) dr[size_t(k) + size_t(b)] = sc_u8;
+            }
+        }
+    } else {
+        const int ng = k >> 4;
+        uint8_t * cr = dst_w + size_t(r) * size_t(k >> 1);
+        uint8_t * ar = static_cast<uint8_t *>(dst_aux) + size_t(r) * size_t(ng + 4);
+        float amax = 0.0f;
+        for (int c = tid; c < k; c += 256) amax = fmaxf(amax, fabsf(to_f(wr[c])));
+#pragma unroll
+        for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        __shared__ float wmax[8], g_s;
+        if (lane == 0) wmax[warp] = amax;
+        __syncthreads();
+        if (tid == 0) {
+            float m = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) m = fmaxf(m, wmax[i]);
+            g_s = m > 0.0f ? (m / (6.0f * 256.0f)) : 1.0f;
+            *reinterpret_cast<float *>(ar + ng) = g_s;
+        }
+        __syncthreads();
+        const float gl = g_s;
+        const float inv_gl = 1.0f / gl;
+        for (int g = tid; g < ng; g += 256) {
+            float vals[16];
+            float gm = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                vals[j] = to_f(wr[size_t(g) * 16u + size_t(j)]);
+                gm = fmaxf(gm, fabsf(vals[j]));
+            }
+            const float sf = gm > 0.0f ? (gm * inv_gl) / 6.0f : 0.0f;
+            uint8_t sc = 0;
+            if (sf > 0.0f) {
+                sc = __nv_fp8_e4m3(sf).__x;
+                if ((sc & 0x7fu) > 0x7eu) sc = 0x7eu;
+            }
+            __nv_fp8_e4m3 s8;
+            s8.__x = sc;
+            const float step = float(s8) * gl;
+            const float inv = step > 0.0f ? (1.0f / step) : 0.0f;
+            uint8_t packed[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                const uint8_t lo = nvf4_quant_elem_fp(vals[2 * u] * inv);
+                const uint8_t hi = nvf4_quant_elem_fp(vals[2 * u + 1] * inv);
+                packed[u] = uint8_t(lo | (hi << 4));
+            }
+            *reinterpret_cast<uint64_t *>(cr + size_t(g) * 8u) = *reinterpret_cast<const uint64_t *>(packed);
+            ar[g] = sc;
+        }
+    }
+}
 }  // namespace
 
 namespace tqllm_cuda {
+void dense_requant_from_fp(bool src_bf16, int dst_fmt, const void * src_dev, uint8_t * dst_w, void * dst_aux,
+                           int rows, int k, cudaStream_t s) {
+    if (!src_dev || !dst_w || rows <= 0 || k <= 0 || (k % 32) != 0)
+        throw std::invalid_argument("dense_requant_from_fp: invalid shape or pointer");
+    if (dst_fmt < 0 || dst_fmt > 2)
+        throw std::invalid_argument("dense_requant_from_fp: dst_fmt must be 0 (Q8E), 1 (MXFP8), or 2 (NVF4)");
+    if (dst_fmt != 1 && !dst_aux)
+        throw std::invalid_argument("dense_requant_from_fp: Q8E and NVF4 require dst_aux");
+    if ((dst_fmt == 0 || dst_fmt == 2) && (k % 64) != 0)
+        throw std::invalid_argument("dense_requant_from_fp: Q8E and NVF4 require k % 64 == 0");
+    if (src_bf16) {
+        const auto * sp = static_cast<const __nv_bfloat16 *>(src_dev);
+        if (dst_fmt == 0) dense_requant_row_k<__nv_bfloat16, 0><<<unsigned(rows), 256, 0, s>>>(sp, dst_w, dst_aux, rows, k);
+        else if (dst_fmt == 1) dense_requant_row_k<__nv_bfloat16, 1><<<unsigned(rows), 256, 0, s>>>(sp, dst_w, dst_aux, rows, k);
+        else dense_requant_row_k<__nv_bfloat16, 2><<<unsigned(rows), 256, 0, s>>>(sp, dst_w, dst_aux, rows, k);
+    } else {
+        const auto * sp = static_cast<const __half *>(src_dev);
+        if (dst_fmt == 0) dense_requant_row_k<__half, 0><<<unsigned(rows), 256, 0, s>>>(sp, dst_w, dst_aux, rows, k);
+        else if (dst_fmt == 1) dense_requant_row_k<__half, 1><<<unsigned(rows), 256, 0, s>>>(sp, dst_w, dst_aux, rows, k);
+        else dense_requant_row_k<__half, 2><<<unsigned(rows), 256, 0, s>>>(sp, dst_w, dst_aux, rows, k);
+    }
+    const cudaError_t err = cudaPeekAtLastError();
+    if (err != cudaSuccess) throw std::runtime_error(std::string("dense_requant_from_fp: ") + cudaGetErrorString(err));
+}
 void fp_matvec(bool bf16, const void * w, const __half * x, void * y, bool f32_out, int rows, int k, int n, cudaStream_t s, int ldy) {
     if (bf16) f32_out ? launch<__nv_bfloat16, true>(static_cast<const __nv_bfloat16 *>(w), x, y, rows, k, n, s, ldy)
                       : launch<__nv_bfloat16, false>(static_cast<const __nv_bfloat16 *>(w), x, y, rows, k, n, s, ldy);

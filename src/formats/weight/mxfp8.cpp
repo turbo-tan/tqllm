@@ -32,6 +32,14 @@ struct Mxfp8 final : WeightFormat {
     int max_exact_cols() const override { return 16; }
     int max_batch_cols() const override { return 16; }
     void dequant_h(const Mat & m, __half * out, cudaStream_t s) const override { tqllm_cuda::mxfp8_dequant_h(m.p, out, m.rows, m.cols, s); }
+    int dequant_rows_h_align() const override { return 1; }
+    bool dequant_rows_h(const Mat & m, __half * out, int row0, int nrows, cudaStream_t s) const override {
+        if (!m.p || !out || row0 < 0 || nrows < 0 || row0 + nrows > m.rows || (m.cols % 32) != 0) return false;
+        if (nrows == 0) return true;
+        const auto * src = static_cast<const uint8_t *>(m.p) + size_t(row0) * row_bytes(m.cols);
+        tqllm_cuda::mxfp8_dequant_h(src, out, nrows, m.cols, s);
+        return true;
+    }
     size_t row_bytes(int cols) const override { return size_t(cols) + size_t(cols) / 32; }
     // routed experts on a stacked bank (MixedExpertCache slots or the whole stack): any cols % 32
     bool has_expert_matvec() const override { return true; }

@@ -116,6 +116,31 @@ void launch_quant_mxfp8(const __half * in, int rows, int cols, int ld_in, uint8_
     }
     quant_mxfp8_k<<<dim3(r_pad / 2, kb_pad / 4), 256, 0, s>>>(in, rows, cols, ld_in, out, scale_swiz);
 }
+
+__device__ __forceinline__ uint32_t load_packed_u32(const uint8_t * p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) return __ldg(reinterpret_cast<const uint32_t *>(p));
+    return uint32_t(__ldg(p)) | (uint32_t(__ldg(p + 1)) << 8) |
+           (uint32_t(__ldg(p + 2)) << 16) | (uint32_t(__ldg(p + 3)) << 24);
+}
+
+__global__ void __launch_bounds__(256) mxfp8_unpack_swiz_k(const uint8_t * __restrict__ packed_w, int rows, int cols,
+                                                           uint8_t * __restrict__ w8, uint8_t * __restrict__ scale_swiz) {
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r = int(blockIdx.x) * 8 + warp_id;
+    const int kb = int(blockIdx.y) * 4 + (lane >> 3);
+    const int lane8 = lane & 7;
+    const int k_blocks = cols >> 5;
+    const int k_tiles = (k_blocks + 3) >> 2;
+    if (r >= rows || kb >= k_blocks) {
+        if (lane8 == 0) scale_swiz[mxfp8_swiz_idx(r, kb, k_tiles)] = 127;
+        return;
+    }
+    const uint8_t * wr = packed_w + size_t(r) * size_t(cols + k_blocks);
+    *reinterpret_cast<uint32_t *>(w8 + size_t(r) * size_t(cols) + size_t(kb) * 32u + size_t(lane8 << 2)) =
+        load_packed_u32(wr + size_t(kb) * 32u + size_t(lane8 << 2));
+    if (lane8 == 0) scale_swiz[mxfp8_swiz_idx(r, kb, k_tiles)] = __ldg(wr + size_t(cols) + size_t(kb));
+}
 }  // namespace
 
 void fp8_h_to_bf16_scaled(const __half * c, __nv_bfloat16 * out, int ntok, int ldo, const float * sw, const float * sx,
@@ -436,6 +461,28 @@ void Fp8Gemm::gemm_f32(const void * key, const __half * w, int rows, int k, int 
     const uint8_t * w8 = nullptr, * mx_sw = nullptr;
     ensure_mxfp8_w(key, w, rows, k, s, w8, mx_sw);
     matmul_mxfp8(w8, mx_sw, rows, k, tok, y, ldo, CUDA_R_32F, s);
+}
+
+void Fp8Gemm::gemm_mxfp8_packed_f32(const uint8_t * packed_w, int rows, int k, int tok, float * y, int ldo, cudaStream_t s) {
+    if (!mxfp8_) throw std::logic_error("fp8 gemm: gemm_mxfp8_packed_f32 requires MXFP8");
+    if (!packed_w || rows <= 0 || k <= 0 || tok <= 0 || (k % 32) != 0)
+        throw std::invalid_argument("fp8 gemm: invalid packed MXFP8 geometry");
+    const size_t wbytes = size_t(rows) * size_t(k);
+    if (wbytes > w8_cap_) {
+        if (w8_) tqllm_cuda::dev_free(w8_);
+        w8_cap_ = wbytes;
+        ck(tqllm_cuda::dev_malloc(&w8_, w8_cap_), "w8 grow");
+    }
+    const size_t sbytes = mxfp8_scale_bytes(rows, k);
+    if (sbytes > mx_sw_cap_) {
+        if (mx_sw_) tqllm_cuda::dev_free(mx_sw_);
+        mx_sw_cap_ = sbytes;
+        ck(tqllm_cuda::dev_malloc(&mx_sw_, mx_sw_cap_), "mx_sw grow");
+    }
+    const int r_pad = ((rows + 127) / 128) * 128;
+    const int kb_pad = (((k / 32) + 3) / 4) * 4;
+    mxfp8_unpack_swiz_k<<<dim3(r_pad / 8, kb_pad / 4), 256, 0, s>>>(packed_w, rows, k, w8_, mx_sw_);
+    matmul_mxfp8(w8_, mx_sw_, rows, k, tok, y, ldo, CUDA_R_32F, s);
 }
 
 void Fp8Gemm::run(const __half * w, int rows, int k, const __half * x, int ldx, int tok, __half * y, int ldo, cudaStream_t s) {

@@ -2,6 +2,7 @@
 // Internal CUDA engine state for NemoChonk (not part of the public header surface).
 #include "device_free.hpp"
 #include "engine.hpp"
+#include "fp8_gemm.cuh"
 #include "gguf_mapped.hpp"
 #include "graph_capture.hpp"
 #include "gumbel_gpu.hpp"
@@ -379,7 +380,8 @@ struct NemoChonkCuda final : Engine {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
-                  bool prompt_cache = true, int prefill_int8 = -1, size_t vram_cap_bytes = 0);
+                  bool prompt_cache = true, int prefill_int8 = -1, size_t vram_cap_bytes = 0,
+                  NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off);
     ~NemoChonkCuda() override;
 
     // Engine interface
@@ -452,6 +454,7 @@ struct NemoChonkCuda final : Engine {
     const int prefill_int8_opt;
     int owner_dev = 0;
     const size_t vram_cap_bytes = 0;
+    const NemoChonkDenseQuant dense_quant_mode = NemoChonkDenseQuant::Off;
     size_t tracked_device_bytes = 0;
 
     uint32_t eos_id = 2;
@@ -796,6 +799,16 @@ struct NemoChonkCuda final : Engine {
     size_t i8_dq_slab_elems = 0;
     size_t i8_max_w = 0;
     int i8_max_rows = 0;
+    std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8_gemm;
+    size_t fp8_max_w = 0;
+    int fp8_max_rows = 0;
+    bool any_nvfp4_dense = false;
+    uint8_t * nvfp4_xcodes = nullptr;
+    uint8_t * nvfp4_xscales = nullptr;
+    float * nvfp4_xrow = nullptr;
+    size_t dense_requant_count = 0;
+    uint64_t dense_requant_src_bytes = 0;
+    uint64_t dense_requant_dst_bytes = 0;
     __half * expert_lat_h = nullptr;      // [chunk, latent_dim]
     __nv_bfloat16 * expert_up_b = nullptr;    // [chunk * K, ff_exp]
     __half * expert_act_h = nullptr;          // [chunk * K, ff_exp]

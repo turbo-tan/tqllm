@@ -2,6 +2,7 @@
 // Public CUDA engine entrypoints for NemoChonk (single-GPU and multi-GPU --split layer).
 #include "layer_split.hpp"
 #include "nemochonk_config.hpp"
+#include "nemochonk_plan.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +18,8 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               size_t expert_budget = 0, size_t keep_free = 0,
                                               size_t * planned_experts = nullptr, size_t host_avail = 0,
                                               bool enable_mtp = false, bool prompt_cache = true,
-                                              int prefill_int8 = -1, size_t vram_cap_bytes = 0);
+                                              int prefill_int8 = -1, size_t vram_cap_bytes = 0,
+                                              NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off);
 
 // Calibrate CPU-lane / DDR / PCIe speeds once before any local rank pins HostTier RAM chunks.
 void nemochonk_calibrate_cpu_lane(Engine & engine);

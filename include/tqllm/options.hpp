@@ -21,6 +21,7 @@ struct EngineOptions {
     bool exact = true;  // --exact on|off (see above)
     int dense_bits = 8;  // --dense-bits 8|4: with --exact off, the bits of the dense projections and LM head where an engine
                          // quantizes them (Inkling-2-Mini on Metal); 4 trades quality (KLD gate) for decode speed
+    std::string dense_quant = "off";  // --dense-quant off|q8_0|fp8|auto: opt-in load-time quantization of BF16/F16 dense projections & LM head
     int expert_kernels = -1;  // --expert-kernels auto|tensor|warp: the routed-expert kernel family (Inkling-2-Mini CUDA). The two
                               // round differently, so the family changes the greedy text; auto (-1) picks it by a fixed rule
                               // (device, residency), never by timing, so a launch gives the same text on every start
