@@ -50,7 +50,7 @@ bool resolve_proj(uint32_t gguf_type, size_t w_bytes, size_t aux_bytes, int rows
     if (rows <= 0 || cols <= 0 || w_bytes == 0) return false;
     if (gguf_type == GGML_X3) {
         if (aux_bytes != 0) return false;
-        if (cpu::x3_body_kh(rows, cols, w_bytes) <= 0) return false;
+        if (!cpu::x3_slot_size_ok(rows, cols, w_bytes)) return false;
         out.kind = ProjKind::X3;
         out.type = GGML_X3;
         return true;
@@ -762,10 +762,16 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             } else if (rps[p].kind == ProjKind::X3 && wb > 0) {
                 const size_t rows_p = size_t(p == 2 ? H_ : F_);
                 const size_t cols_p = size_t(p == 2 ? F_ : H_);
-                const size_t scale_b = (rows_p + cols_p) * 2u;
-                if (wb > scale_b) {
-                    const size_t tb = wb - scale_b;
-                    char * dst_t = ring.data() + off;
+                // A padded slot holds every width up to its own: cycle through them over the ring.
+                if (const uint32_t most = x3_padded_slot_words(int(rows_p), int(cols_p), wb)) {
+                    const X3Record rec = x3_record_make(uint32_t(rows_p), uint32_t(cols_p),
+                                                        16u + 8u * (uint32_t(e) % ((most - 16u) / 8u + 1u)), X3_CODEC_MUL1);
+                    std::memcpy(ring.data() + off, &rec, sizeof rec);
+                }
+                cpu::X3BodyView v;
+                if (cpu::x3_body_parse(ring.data() + off, wb, int(rows_p), int(cols_p), v)) {
+                    const size_t tb = x3_trellis_bytes(v.rows, v.cols, uint32_t(8 * v.kh));
+                    char * dst_t = reinterpret_cast<char *>(const_cast<uint16_t *>(v.trellis));
                     const size_t seed_n = std::min<size_t>(tb, 4096u);
                     for (size_t i = 0; i < seed_n; ++i)
                         dst_t[i] = char(uint8_t(((i * 131u + size_t(e) * 37u + 17u) ^ (i >> 5)) & 0xffu));
@@ -774,7 +780,7 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
                     }
                     // Alternating +/-0.5f FP16 scales keep Hadamard inputs/outputs zero-mean and dense.
                     const uint16_t h_pos = 0x3800u, h_neg = 0xB800u;
-                    char * sc = ring.data() + off + tb;
+                    char * sc = reinterpret_cast<char *>(const_cast<uint16_t *>(v.suh));  // svh follows it
                     const size_t n_sc = rows_p + cols_p;
                     for (size_t i = 0; i < n_sc; ++i) {
                         const uint16_t hv = ((i + size_t(e)) & 1u) ? h_neg : h_pos;
@@ -1174,11 +1180,24 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     // walks trellis[kt][0..tiles_n-1] linearly in memory (100% hardware stream prefetcher hit rate,
     // zero cache-line waste), fuses input packing into Stage 1, and fuses SwiGLU / ClampedReluSqr + down packing
     // per 128-row band. Other X3 widths (e.g. KH=3,7,8,9 -> 1.5,3.5,4.0,4.5 bpw) fall back to x3_matmul_block.
+    // Padded slots mix widths in one batch: the experts whose every projection has a K-slice width run as one batch, the
+    // others as a second one.
     auto kslice_ok = [](int kh) { return kh >= 4 && kh <= 6; };
-    const bool x3_ud_kslice = ne > 0 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3 &&
-                              kslice_ok(groups[0].x3_u.kh) && kslice_ok(groups[0].x3_d.kh);
-    const bool kslice_swiglu = x3_ud_kslice && desc.activation == HostTierMoeAct::SwiGLU &&
-                               rg.kind == ProjKind::X3 && kslice_ok(groups[0].x3_g.kh);
+    auto kslice_grp = [&](const Group & grp) {
+        return kslice_ok(grp.x3_u.kh) && kslice_ok(grp.x3_d.kh) && (rg.kind != ProjKind::X3 || kslice_ok(grp.x3_g.kh));
+    };
+    const bool x3_ud = ne > 0 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3;
+    const int n_kslice = x3_ud ? int(std::count_if(groups.begin(), groups.end(), kslice_grp)) : 0;
+    if (n_kslice > 0 && n_kslice < ne) {
+        std::vector<HostTierCpuAssignment> part[2];
+        for (const Group & grp : groups)
+            for (int k = 0; k < grp.nt; ++k)
+                part[kslice_grp(grp) ? 0 : 1].push_back({grp.tok[k], grp.out_row[k], grp.expert_id, grp.block});
+        for (const auto & p : part) run_impl(desc, x_f32, n_tokens, p.data(), int(p.size()), out_bf16);
+        return;
+    }
+    const bool x3_ud_kslice = n_kslice > 0;
+    const bool kslice_swiglu = x3_ud_kslice && desc.activation == HostTierMoeAct::SwiGLU && rg.kind == ProjKind::X3;
     const bool kslice_relu_sqr = x3_ud_kslice && desc.activation == HostTierMoeAct::ClampedReluSqr &&
                                  rg.kind == ProjKind::None;
     if (kslice_swiglu || kslice_relu_sqr) {

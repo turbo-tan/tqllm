@@ -790,6 +790,7 @@ struct NemoChonkCuda final : Engine {
     bool any_i8_eligible_dense = false;
     bool need_i8_dq_slab = false;
     bool any_mmq_experts = false;
+    const WeightFormat * padded_expert_fmt = nullptr;  // set when a routed bank has padded slots (experts of mixed width)
     __half * dequant_half = nullptr;
     size_t dequant_half_elems = 0;
     size_t dequant_half_max_elems = 0;

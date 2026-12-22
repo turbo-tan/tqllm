@@ -52,7 +52,7 @@ void x3_mul1_window(const XwList& L, const half* x, __nv_bfloat16* y, int ldy, c
 template <int KH>
 void x3_mul1_window_f32(const XwList& L, const half* x, float* y, int ldy, cudaStream_t stream);
 
-// Routed-expert window GEMV & prompt GEMV (x3_moe_window.cu; KH in {3, 4, 5, 6, 7, 8, 10, 12})
+// Routed-expert window GEMV & prompt GEMV (x3_moe_window.cu; KH in {2, 3, 4, 5, 6, 7, 8, 10, 12})
 template <int KH>
 void x3_mul1_moe(const XwMoeList* L, int parts, int n, int rows, int cols, int kparts, __nv_bfloat16* y, int ldy,
                  cudaStream_t stream);

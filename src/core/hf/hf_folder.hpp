@@ -49,7 +49,8 @@ public:
     GgufTensor matrix(const std::string & module, const HfBlockOrder & rows, const HfBlockOrder & cols) const;
     // Routed experts: one tensor [cols, rows, experts] with one part per module (every module the same shape;
     // when require_uniform is true, every expert must also share the same trellis width / byte size for uniform banks).
-    GgufTensor stack(const std::vector<std::string> & modules, bool require_uniform = false) const;
+    // pad_mixed: experts that differ in trellis width are read into padded slots of one size (GgufTensor::slot_bytes).
+    GgufTensor stack(const std::vector<std::string> & modules, bool require_uniform = false, bool pad_mixed = false) const;
     // A 1-D weight as F32; plus_one stores 1 + w (the engine's norms are plain x * w).
     GgufTensor norm(const std::string & tensor, bool plus_one) const;
     // A tensor stored as is (BF16 / F16 / F32), the engine type from its dtype.

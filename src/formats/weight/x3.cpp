@@ -17,7 +17,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -76,6 +78,7 @@ struct Scratch {
     half*  gx = nullptr; size_t gx_cap = 0;
     float* gy = nullptr; size_t gy_cap = 0;
     cublasHandle_t blas = nullptr;
+    int*   fault = nullptr;   // pinned: a kernel met a padded slot without a valid record (XwBank::fault, slot + 1)
     // The scratch is one set for the process; its mutex orders the host side only. A call on another stream than the
     // previous one waits for the previous call's GPU work, so two streams never use it at once. done is recorded after
     // every call outside stream capture (while its stream is alive); inside a capture nothing is added to the graph, so
@@ -197,28 +200,96 @@ void ensure_moe_scratch(Scratch& sc, int rows, int cols, size_t ncodec) {
     require_or_grow_moe_scratch(sc, rows, cols, ncodec, false);
 }
 
+// The routed-expert codec of a trellis width, or null.
+const x3::X3Codec* moe_codec(uint32_t words) {
+    const x3::X3Codec* c = x3_codec_lookup(X3_CODEC_MUL1, int(words));
+    return c && c->moe ? c : nullptr;
+}
+
+constexpr size_t kMaxSlotCodecs = 12;
+// The codecs a padded slot of `bytes` may hold, narrowest first: every width up to the slot's own that has a kernel.
+size_t padded_slot_codecs(int rows, int cols, size_t bytes, std::array<const x3::X3Codec*, kMaxSlotCodecs>& out) {
+    size_t n = 0;
+    for (uint32_t w = 16; w <= x3_padded_slot_words(rows, cols, bytes); w += 8)
+        if (const x3::X3Codec* c = moe_codec(w)) out[n++] = c;
+    return n;
+}
+
 struct ResolvedBank {
     x3::XwBank bank{};
-    const x3::X3Codec* single = nullptr;
-    const x3::X3Codec* const* codecs = nullptr;
+    const x3::X3Codec* const* desc_codecs = nullptr;   // a descriptor bank's list
+    std::array<const x3::X3Codec*, kMaxSlotCodecs> slot_codecs{};  // a strided bank's
     size_t ncodecs = 0;
-    const x3::X3Codec* codec_at(size_t i) const { return codecs ? codecs[i] : single; }
+    const x3::X3Codec* codec_at(size_t i) const { return desc_codecs ? desc_codecs[i] : slot_codecs[i]; }
 };
 
 bool resolve_expert_bank(const Mat& m, int rows, ResolvedBank& out) {
+    out = {};
     if (m.aux) {
         const auto* d = static_cast<const X3Desc*>(m.aux);
         if (!d->bank || rows != d->parts.front().rows) return false;
-        out = {{d->bank, nullptr, 0, 0, 0}, nullptr, d->codecs.data(), d->codecs.size()};
+        out.bank.table = d->bank;
+        out.desc_codecs = d->codecs.data();
+        out.ncodecs = d->codecs.size();
         return true;
     }
-    const x3::X3Codec* codec = nullptr;
+    if (!m.p || !m.layout || rows <= 0 || (m.rows % rows) != 0) return false;
+    out.bank.base = static_cast<const char*>(m.p);
+    out.bank.stride = m.layout;
     size_t tb = 0, sb = 0;
-    if (!m.p || !m.layout || rows <= 0 || (m.rows % rows) != 0 ||
-        !decode_uniform_slot(rows, m.cols, m.layout, codec, tb, sb))
-        return false;
-    out = {{nullptr, static_cast<const char*>(m.p), size_t(m.layout), tb, sb}, codec, nullptr, 1};
+    if (decode_uniform_slot(rows, m.cols, m.layout, out.slot_codecs[0], tb, sb)) {
+        out.bank.suh = tb;
+        out.bank.svh = tb + sb;
+        out.ncodecs = 1;
+        return true;
+    }
+    out.ncodecs = padded_slot_codecs(rows, m.cols, m.layout, out.slot_codecs);
+    if (!out.ncodecs) return false;
+    out.bank.padded = true;
+    out.bank.suh = x3_slot_suh_offset();
+    out.bank.svh = x3_slot_svh_offset(m.cols);
+    out.bank.trellis = x3_slot_trellis_offset(rows, m.cols);
+    std::fill(std::begin(out.bank.codec_of), std::end(out.bank.codec_of), x3::XwBank::XW_NO_CODEC);
+    for (size_t c = 0; c < out.ncodecs; ++c) out.bank.codec_of[out.slot_codecs[c]->words / 8] = uint8_t(c);
     return true;
+}
+
+void check_slot_fault(Scratch& sc) {
+    if (!sc.fault) return;
+    const int slot = *const_cast<volatile int*>(sc.fault) - 1;
+    if (slot < 0) return;
+    *sc.fault = 0;
+    throw std::runtime_error("x3: expert slot " + std::to_string(slot) + " of a mixed-width bank does not hold the trellis "
+                             "width it was used with (engine bug: the output of that step is not valid)");
+}
+
+// A padded bank reports through the scratch's fault word; a fault an earlier launch raised is thrown here.
+void attach_fault(ResolvedBank& rb, Scratch& sc) {
+    if (!rb.bank.padded) return;
+    check_slot_fault(sc);
+    if (!sc.fault) {
+        if (cudaMallocHost(reinterpret_cast<void**>(&sc.fault), sizeof(int)) != cudaSuccess)
+            throw std::runtime_error("x3: pinned fault word allocation failed");
+        *sc.fault = 0;
+    }
+    rb.bank.fault = sc.fault;
+}
+
+// Codec slot of every expert slot with work (count[e] > 0) of a padded bank, read from the slots on the device: waits
+// for the stream. Used when the caller did not say what the slots hold.
+void read_slot_codecs(const Mat& m, const ResolvedBank& rb, int experts, const int* count, std::vector<int>& out, cudaStream_t s) {
+    std::vector<X3Record> rec(static_cast<size_t>(experts));
+    if (cudaMemcpy2DAsync(rec.data(), sizeof(X3Record), m.p, m.layout, sizeof(X3Record), size_t(experts),
+                          cudaMemcpyDeviceToHost, s) != cudaSuccess ||
+        cudaStreamSynchronize(s) != cudaSuccess)
+        throw std::runtime_error("x3: reading the slot records failed");
+    out.assign(size_t(experts), 0);
+    for (int e = 0; e < experts; ++e) {
+        if (!count[e]) continue;
+        out[size_t(e)] = rb.bank.padded_codec(rec[size_t(e)]);
+        if (out[size_t(e)] == x3::XwBank::XW_NO_CODEC)
+            throw std::runtime_error("x3: expert slot " + std::to_string(e) + " holds no valid trellis record");
+    }
 }
 
 // Runs of consecutive parts with one codec, at most XW_MAX_PARTS each: one window call per run.
@@ -401,16 +472,23 @@ struct X3Format final : WeightFormat {
         if (!raw || !dst_p || aux_bytes != 0) return false;
         const x3::X3Codec* codec = nullptr;
         size_t body = 0;
+        if (x3_padded_slot_words(rows, cols, raw_bytes)) {  // already a padded slot
+            if (dst_bytes != raw_bytes || !x3_padded_slot_held(raw, raw_bytes, rows, cols)) return false;
+            std::memcpy(dst_p, raw, raw_bytes);
+            out = {dst_p, GGML_X3, rows, cols, nullptr, this, nullptr, uint32_t(raw_bytes)};
+            return true;
+        }
         if (!parse_uniform_record(raw, raw_bytes, rows, cols, codec, body) || dst_bytes != body) return false;
         std::memcpy(dst_p, raw + sizeof(X3Record), body);
         out = {dst_p, GGML_X3, rows, cols, nullptr, this, nullptr, uint32_t(body)};
         return true;
     }
+    bool expert_layout_supported(uint8_t layout) const override { return moe_codec(uint32_t(layout) * 8) != nullptr; }
     bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t& slot) const override {
         if (type != GGML_X3) return false;
         const x3::X3Codec* codec = nullptr;
         size_t tb = 0, sb = 0;
-        if (decode_uniform_slot(rows, cols, bytes, codec, tb, sb)) {
+        if (decode_uniform_slot(rows, cols, bytes, codec, tb, sb) || moe_codec(x3_padded_slot_words(rows, cols, bytes))) {
             slot = bytes;
             return true;
         }
@@ -425,18 +503,25 @@ struct X3Format final : WeightFormat {
         const x3::X3Codec* codec = nullptr;
         size_t tb = 0, sb = 0, body = 0;
         if (decode_uniform_slot(rows, cols, bytes, codec, tb, sb)) return;
+        if (moe_codec(x3_padded_slot_held(slot, bytes, rows, cols))) return;
         if (parse_uniform_record(slot, bytes, rows, cols, codec, body)) return;
         throw std::invalid_argument("x3: invalid expert slot payload");
     }
     void check_expert_support() const override { tqllm::require_mma("X3 routed experts"); }
-    void warm_expert_bank(int rows, int cols) const override {
+    void check_expert_slots() const override {
+        Scratch& sc = scratch();
+        std::lock_guard<std::mutex> lock(sc.mtx);
+        check_slot_fault(sc);
+    }
+    void warm_expert_bank(int rows, int cols, size_t slot_bytes) const override {
         tqllm::require_mma("X3 routed experts");
         if (rows <= 0 || cols <= 0 || (rows % 128) != 0 || (cols % 128) != 0) return;
         Scratch& sc = scratch();
         std::lock_guard<std::mutex> lock(sc.mtx);
         if (!sc.done && cudaEventCreateWithFlags(&sc.done, cudaEventDisableTiming) != cudaSuccess)
             throw std::runtime_error("x3: scratch event creation failed");
-        ensure_moe_scratch(sc, rows, cols, 1);
+        std::array<const x3::X3Codec*, kMaxSlotCodecs> codecs{};
+        ensure_moe_scratch(sc, rows, cols, std::max<size_t>(1, padded_slot_codecs(rows, cols, slot_bytes, codecs)));
         // Reserve prompt-path scratch / cuBLAS workspace before device_free_bytes() sizes expert banks.
         if (x3::x3_window_enabled() && (rows % x3::XW_PMOE_COLS) == 0) {
             constexpr size_t kMp = 16;
@@ -486,6 +571,7 @@ struct X3Format final : WeightFormat {
         const int kp = x3::xw_moe_kparts(m.cols);
         Scratch& sc = scratch();
         std::lock_guard<std::mutex> lock(sc.mtx);
+        attach_fault(rb, sc);
         ScratchStream on_stream(sc, s);
         require_or_grow_moe_scratch(sc, rows, m.cols, rb.ncodecs, on_stream.captured);
         if (n == 1) {  // decode: one part per routed slot
@@ -570,35 +656,22 @@ private:
             int codec_idx;
         };
         const auto* d = static_cast<const X3Desc*>(m.aux);
-        const x3::X3Codec* u_codec = nullptr;
-        size_t u_tb = 0, u_sb = 0;
-        const x3::X3Codec* const* codecs_ptr = nullptr;
-        size_t ncodecs = 0;
-        bool can_pmoe = false;
-        if (d) {
-            if (!d->bank || rows != d->parts.front().rows || experts != int(d->parts.size())) return false;
-            codecs_ptr = d->codecs.data();
-            ncodecs = d->codecs.size();
-            can_pmoe = window_ok(*d) && rows % x3::XW_PMOE_COLS == 0 &&
-                       std::all_of(d->codecs.begin(), d->codecs.end(), [](const x3::X3Codec* c) { return c->pmoe != nullptr; });
-        } else {
-            if (!m.p || !m.layout || m.rows != experts * rows ||
-                !decode_uniform_slot(rows, m.cols, m.layout, u_codec, u_tb, u_sb))
-                return false;
-            codecs_ptr = &u_codec;
-            ncodecs = 1;
-            can_pmoe = x3::x3_window_enabled() && u_codec->window != nullptr && u_codec->pmoe != nullptr &&
-                       rows % x3::XW_PMOE_COLS == 0;
-        }
+        ResolvedBank rb{};
+        if (!resolve_expert_bank(m, rows, rb) || (d ? experts != int(d->parts.size()) : m.rows != experts * rows)) return false;
+        const size_t ncodecs = rb.ncodecs;
+        bool can_pmoe = x3::x3_window_enabled() && rows % x3::XW_PMOE_COLS == 0;
+        for (size_t c = 0; c < ncodecs; ++c) can_pmoe = can_pmoe && rb.codec_at(c)->pmoe != nullptr;
+        std::vector<int> slot_codec;  // padded bank: each slot's codec, filled below
         auto part_of = [&](int e) -> BankPart {
             if (d) {
                 const X3Part& p = d->parts[size_t(e)];
                 return {p.codec, p.trellis, p.suh, p.svh, d->expert_codec[size_t(e)]};
             }
-            const char* ep = static_cast<const char*>(m.p) + size_t(e) * size_t(m.layout);
-            return {u_codec, reinterpret_cast<const uint16_t*>(ep),
-                    reinterpret_cast<const half*>(ep + u_tb),
-                    reinterpret_cast<const half*>(ep + u_tb + u_sb), 0};
+            const char* ep = rb.bank.base + size_t(e) * rb.bank.stride;
+            const int ci = rb.bank.padded ? slot_codec[size_t(e)] : 0;
+            return {rb.codec_at(size_t(ci)), reinterpret_cast<const uint16_t*>(ep + rb.bank.trellis),
+                    reinterpret_cast<const half*>(ep + rb.bank.suh),
+                    reinterpret_cast<const half*>(ep + rb.bank.svh), ci};
         };
         std::vector<int> cnt;
         const int* cnt_ptr = host_counts;
@@ -612,8 +685,22 @@ private:
         }
         const int most = *std::max_element(cnt_ptr, cnt_ptr + experts);
         if (most <= 0) return true;
+        // The lists are built here, so the host must know each slot's width: from the caller (Mat::slot_layouts, checked
+        // against the slots on the device below), else from the slots.
+        bool layouts_known = can_pmoe && m.slot_layouts;
+        if (rb.bank.padded && layouts_known) {
+            slot_codec.assign(size_t(experts), 0);
+            for (int e = 0; e < experts && layouts_known; ++e) {
+                if (!cnt_ptr[size_t(e)]) continue;
+                const int kh = m.slot_layouts[size_t(e)];
+                slot_codec[size_t(e)] = kh < 16 ? rb.bank.codec_of[kh] : x3::XwBank::XW_NO_CODEC;
+                layouts_known = slot_codec[size_t(e)] != x3::XwBank::XW_NO_CODEC;
+            }
+        }
+        if (rb.bank.padded && !layouts_known) read_slot_codecs(m, rb, experts, cnt_ptr, slot_codec, s);
         Scratch& sc = scratch();
         std::lock_guard<std::mutex> lock(sc.mtx);
+        attach_fault(rb, sc);
         ScratchStream on_stream(sc, s);
         // window GEMV in batched lists: one part per (expert, pass of XW_MAX_N of its assignments), up to
         // XW_MOE_MAX_PARTS parts per launch, inputs read and outputs written through the assignment ids (one launch
@@ -635,8 +722,8 @@ private:
             // adding zero extra VRAM while cutting trellis reads & decodes by 4x.
             static_assert(x3::XW_PMOE_COLS % x3::XW_PMOE_WIDE_COLS == 0,
                           "wide pmoe column group must divide narrow pmoe column group");
-            const bool can_wide = std::all_of(codecs_ptr, codecs_ptr + ncodecs,
-                                              [](const x3::X3Codec* c) { return c->pmoe_wide != nullptr; });
+            bool can_wide = true;
+            for (size_t c = 0; c < ncodecs; ++c) can_wide = can_wide && rb.codec_at(c)->pmoe_wide != nullptr;
             half* A_wide = A;
             float* P_wide = P;
             int mp_wide = 0;
@@ -681,7 +768,8 @@ private:
                 const int u = L.count++;
                 x3::XwPart& q = L.p[u];
                 q.B = reinterpret_cast<const uint32_t*>(p.trellis); q.suh = p.suh; q.svh = p.svh;
-                q.rows = rows; q.kparts = kp; q.item0 = L.items; q.out_off = 0; q.x = nullptr;
+                q.rows = rows; q.kparts = kp; q.item0 = L.items; q.x = nullptr;
+                q.out_off = rb.bank.padded ? p.codec->words : 0;
                 q.A = a_base + size_t(u) * size_t(pass_n) * size_t(m.cols);
                 q.P = p_base + size_t(u) * size_t(kp) * size_t(pass_n) * size_t(rows);
                 q.gsrc = groups + size_t(e) * capacity + t0;
@@ -753,9 +841,10 @@ private:
                 if (cudaMemcpyAsync(dl, lists.data(), list_bytes, cudaMemcpyHostToDevice, s) != cudaSuccess)
                     throw std::runtime_error("x3: prompt expert list upload failed");
             }
+            if (rb.bank.padded && layouts_known) x3::x3_slot_check(dl, int(lists.size()), rb.bank, s);
             // the lists share the A / P scratch: launches in stream order, each list's outputs written before the next
             for (size_t i = 0; i < lists.size(); ++i) {
-                const auto* codec = codecs_ptr[size_t(list_codec[i])];
+                const auto* codec = rb.codec_at(size_t(list_codec[i]));
                 const auto fn = (lists[i].n == WN) ? codec->pmoe_wide : codec->pmoe;
                 fn(dl + i, lists[i].count, rows, m.cols, kp, x, y, s);
             }

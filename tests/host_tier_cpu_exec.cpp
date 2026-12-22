@@ -1058,6 +1058,87 @@ void test_x3_clamped_relu_sqr() {
     }
 }
 
+// Experts of different trellis widths in padded slots, up and down differing too: a batch that mixes K-slice widths
+// (2.0, 2.5 bpw) with the others gives every assignment the output of its expert alone, from slots or uniform bodies.
+void test_x3_padded_mixed_widths() {
+    constexpr int H = 256, F = 512, E = 8, N_TOK = 6;
+    const int ku[E] = {2, 3, 4, 5, 4, 5, 2, 5}, kd[E] = {3, 2, 4, 5, 5, 3, 4, 4};
+    auto proj = [&](int rows, int cols, int kh, std::vector<char> & body, std::vector<char> & slot) {
+        const size_t tb = x3_trellis_bytes(rows, cols, uint32_t(8 * kh));
+        body.resize(tb + (size_t(rows) + size_t(cols)) * 2u);
+        auto * p16 = reinterpret_cast<uint16_t *>(body.data());
+        for (size_t i = 0; i < tb / 2u; ++i) p16[i] = uint16_t(lcg() >> 16);
+        for (size_t i = tb / 2u; i < body.size() / 2u; ++i) p16[i] = f32_to_fp16(0.25f + float(lcg() & 255u) * (0.5f / 255.0f));
+        slot.assign(x3_padded_slot_bytes(rows, cols, 40), char(0x3c));
+        const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), uint32_t(8 * kh), X3_CODEC_MUL1);
+        std::memcpy(slot.data(), &rec, sizeof rec);
+        std::memcpy(slot.data() + x3_slot_trellis_offset(rows, cols), body.data(), tb);
+        std::memcpy(slot.data() + x3_slot_suh_offset(), body.data() + tb, body.size() - tb);
+    };
+    auto desc_of = [&](size_t up, size_t dn) {
+        HostTierCpuLayerDesc d{};
+        d.up_type = d.down_type = GGML_X3;
+        d.piece[2] = up;
+        d.piece[4] = dn;
+        d.activation = HostTierMoeAct::ClampedReluSqr;
+        d.relu_clamp = 16.0f;
+        return d;
+    };
+    std::vector<std::vector<char>> uni(E), pad(E);
+    std::vector<HostTierCpuLayerDesc> du(E);
+    for (int e = 0; e < E; ++e) {
+        std::vector<char> ub, us, db, ds;
+        proj(F, H, ku[e], ub, us);
+        proj(H, F, kd[e], db, ds);
+        du[size_t(e)] = desc_of(ub.size(), db.size());
+        uni[size_t(e)] = ub; uni[size_t(e)].insert(uni[size_t(e)].end(), db.begin(), db.end());
+        pad[size_t(e)] = us; pad[size_t(e)].insert(pad[size_t(e)].end(), ds.begin(), ds.end());
+    }
+    const auto dp = desc_of(x3_padded_slot_bytes(F, H, 40), x3_padded_slot_bytes(H, F, 40));
+    check(HostTierCpuExec::supports_layer(dp, H, F), "supports padded mixed-width X3 slots");
+    std::vector<float> x(size_t(N_TOK) * H);
+    for (float & v : x) v = float(int(lcg() & 511u) - 256) * 0.008f;
+
+    std::vector<HostTierCpuAssignment> asgs;
+    for (int t = 0; t < N_TOK; ++t)
+        for (int k = 0; k < 3; ++k) {
+            const int e = (t * 3 + k * 5) % E;
+            asgs.push_back({t, int(asgs.size()), e, pad[size_t(e)].data()});
+        }
+    const size_t row_b = size_t(H);
+    for (int threads : {1, 4}) {
+        HostTierCpuExec ex(H, F, threads);
+        std::vector<uint16_t> got(asgs.size() * row_b, 0xA5A5u), again(asgs.size() * row_b, 0x5A5Au);
+        ex.run(dp, x.data(), N_TOK, asgs.data(), int(asgs.size()), got.data());
+        ex.run(dp, x.data(), N_TOK, asgs.data(), int(asgs.size()), again.data());
+        check(got == again, "mixed-width batch is deterministic");
+        for (const auto & a : asgs) {
+            HostTierCpuAssignment one = a;
+            one.out_row = 0;
+            std::vector<uint16_t> from_slot(row_b), from_body(row_b);
+            ex.run(dp, x.data(), N_TOK, &one, 1, from_slot.data());
+            one.block = uni[size_t(a.expert_id)].data();
+            ex.run(du[size_t(a.expert_id)], x.data(), N_TOK, &one, 1, from_body.data());
+            check(from_slot == from_body, "padded slot == uniform body, bit for bit");
+            double e2 = 0.0, r2 = 0.0;
+            for (size_t i = 0; i < row_b; ++i) {
+                const double r = bf2f(from_body[i]), g = bf2f(got[size_t(a.out_row) * row_b + i]);
+                e2 += (g - r) * (g - r);
+                r2 += r * r;
+            }
+            check(r2 > 0.0 && std::sqrt(e2 / r2) < 1e-3, "mixed-width batch == the expert alone within K-slice tolerance");
+        }
+    }
+    HostTierCpuExec ex(H, F, 2);
+    check(ex.calibrate(dp).valid(), "calibration covers padded slots");
+    std::vector<char> empty(pad[0].size(), 0);
+    HostTierCpuAssignment bad{0, 0, 0, empty.data()};
+    std::vector<uint16_t> out(row_b);
+    bool threw = false;
+    try { ex.run(dp, x.data(), N_TOK, &bad, 1, out.data()); } catch (const std::exception &) { threw = true; }
+    check(threw, "a slot that was never filled is refused");
+}
+
 void test_iq2xxs_clamped_relu_sqr_fused_q8() {
     // Exercises fused Stage 1+2 (fuse_relu_s1 + fuse_q8_s1) on 2-matrix IQ2_XXS ClampedReluSqr
     // (F = 768 = 3 * 256, H = 256): verifies 1t == 4t bit-identity, multi-token batching,
@@ -1348,6 +1429,7 @@ int main() try {
     test_calibrate();
     test_clamped_relu_sqr_down_col_major();
     test_x3_clamped_relu_sqr();
+    test_x3_padded_mixed_widths();
     test_iq2xxs_clamped_relu_sqr_fused_q8();
     test_clamped_relu_sqr_fused_multithread();
     std::puts("host_tier_cpu_exec: ok");

@@ -977,8 +977,18 @@ bool x3_body_parse(const void * body, size_t body_bytes, int rows, int cols, X3B
     out = X3BodyView{};
     if (!body) return false;
     const int kh = x3_body_kh(rows, cols, body_bytes);
-    if (kh == 0) return false;
     const auto * base = static_cast<const uint8_t *>(body);
+    if (kh == 0) {
+        const uint32_t words = x3_padded_slot_held(body, body_bytes, rows, cols);
+        if (words == 0) return false;
+        out.trellis = reinterpret_cast<const uint16_t *>(base + x3_slot_trellis_offset(rows, cols));
+        out.suh = reinterpret_cast<const uint16_t *>(base + x3_slot_suh_offset());
+        out.svh = reinterpret_cast<const uint16_t *>(base + x3_slot_svh_offset(cols));
+        out.rows = rows;
+        out.cols = cols;
+        out.kh = int(words / 8);
+        return true;
+    }
     const size_t tb = size_t(rows / 16) * size_t(cols / 16) * size_t(8 * kh) * 2u;
     const size_t sb = size_t(cols) * 2u;
     out.trellis = reinterpret_cast<const uint16_t *>(base);
