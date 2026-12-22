@@ -1845,6 +1845,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 auto e = make_nemochonk_engine(gf, cfg_f, 128, r, std::move(comm), size_t(64) << 20, size_t(64) << 20, nullptr, 0,
                                                /*enable_mtp=*/false);
                 nemochonk_fit_host_tier(*e);
+                nemochonk_preload_banks(*e);  // as the server does: the captured graph needs every expert in the bank
                 return e;
             };
             for (const bool graphs : {false, true}) {
