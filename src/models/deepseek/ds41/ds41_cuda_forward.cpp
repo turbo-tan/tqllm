@@ -68,16 +68,13 @@ void Ds41Cuda::finish_prefill_cancel(bool broadcast) {
             tp->shutdown();
         }
         if (!drain_streams()) unusable = true;
-        if (pf_work) pf_work->cpu_out_pending = false;
         return;
     }
     if (!drain_streams()) {
         unusable = true;
-        if (pf_work) pf_work->cpu_out_pending = false;
         if (tp) tp->shutdown();
         throw std::runtime_error("deepseek41: synchronizing CUDA streams after prefill cancel failed");
     }
-    if (pf_work) pf_work->cpu_out_pending = false;
 }
 
 bool Ds41Cuda::dequant_once(const Mat &w) {

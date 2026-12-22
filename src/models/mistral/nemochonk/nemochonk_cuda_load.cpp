@@ -191,7 +191,7 @@ void NemoChonkCuda::synchronize_blocking(const char * what) {
     } else {
         nemochonk_check(cudaStreamSynchronize(s()), what);
     }
-    graph_pos_pending = false;
+    graph_pos_up.settle();
     check_expert_slots();
 }
 
@@ -248,19 +248,6 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     nemochonk_check(cudaEventCreateWithFlags(&sev, cudaEventBlockingSync | cudaEventDisableTiming),
                     "creating blocking sync CUDA event");
     sync_ev.reset(sev);
-    cudaEvent_t cev = nullptr;
-    nemochonk_check(cudaEventCreateWithFlags(&cev, cudaEventDisableTiming), "creating CPU-lane output CUDA event");
-    cpu_out_ev.reset(cev);
-    cudaEvent_t mev = nullptr;
-    nemochonk_check(cudaEventCreateWithFlags(&mev, cudaEventBlockingSync | cudaEventDisableTiming),
-                    "creating MTP embed CUDA event");
-    mtp_embed_ev.reset(mev);
-    for (int b = 0; b < 2; ++b) {
-        cudaEvent_t lev = nullptr;
-        nemochonk_check(cudaEventCreateWithFlags(&lev, cudaEventBlockingSync | cudaEventDisableTiming),
-                        "creating prefill lot slot CUDA event");
-        lot_slots_ev[size_t(b)].reset(lev);
-    }
 
     cublasHandle_t new_blas = nullptr;
     const cublasStatus_t blas_st = cublasCreate(&new_blas);
@@ -324,10 +311,11 @@ NemoChonkCuda::~NemoChonkCuda() {
     kv_memory.reset();
     i8_gemm.reset();
     blas.reset();
-    for (auto & ev : x3_dedup_ev) ev.reset();
-    for (auto & ev : lot_slots_ev) ev.reset();
-    mtp_embed_ev.reset();
-    cpu_out_ev.reset();
+    for (auto & f : x3_dedup_up) f = CopyFence{};
+    for (auto & f : lot_slots_up) f = CopyFence{};
+    mtp_embed_up = CopyFence{};
+    cpu_out_up = CopyFence{};
+    graph_pos_up = CopyFence{};
     sync_ev.reset();
     route_ev.reset();
     miss_stream.reset();
@@ -1300,12 +1288,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     if (any_x3_experts) {
         x3_dedup_slice_ints = size_t(cfg.n_expert) * size_t(kNemoChonkCpuSmallMax);
         x3_dedup_groups_h = alloc_host<int>(size_t(kX3DedupRing) * x3_dedup_slice_ints);
-        for (int b = 0; b < kX3DedupRing; ++b) {
-            cudaEvent_t xev = nullptr;
-            nemochonk_check(cudaEventCreateWithFlags(&xev, cudaEventBlockingSync | cudaEventDisableTiming),
-                            "creating X3 dedup groups CUDA event");
-            x3_dedup_ev[size_t(b)].reset(xev);
-        }
+        for (auto & f : x3_dedup_up) f = CopyFence(kSleepingWait);
     }
 
     const size_t n_banked = size_t(std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }));

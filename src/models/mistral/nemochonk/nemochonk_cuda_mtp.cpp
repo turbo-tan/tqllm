@@ -23,20 +23,14 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
     const auto & mw = mtp.layer;
 
     // 1. Gather embeddings + fuse [enorm(e), hnorm(h)] via mtp_linear -> standard 1-stream residual mtp.x_buf
-    if (mtp_embed_pending && mtp_embed_ev) {
-        nemochonk_check(cudaEventSynchronize(mtp_embed_ev.get()), "waiting for prior MTP embed upload");
-        mtp_embed_pending = false;
-    }
+    mtp_embed_up.wait("nemochonk: MTP embedding upload");
     embedding.gather_f32(toks, size_t(n), mtp.pinned_embed);
     if (is_prefill && tok_prompt_pos >= 0 && !active_images.empty()) {
         overlay_prompt_images(active_images, tok_prompt_pos, n, mtp.pinned_embed);
     }
     nemochonk_check(cudaMemcpyAsync(mtp.emb_buf, mtp.pinned_embed, size_t(n) * size_t(H) * sizeof(float),
                                     cudaMemcpyHostToDevice, s()), "uploading MTP embeddings");
-    if (mtp_embed_ev) {
-        nemochonk_check(cudaEventRecord(mtp_embed_ev.get(), s()), "recording MTP embed upload");
-        mtp_embed_pending = true;
-    }
+    mtp_embed_up.record(s(), "nemochonk: MTP embedding upload");
     const bool eh_h = mat_wants_half(mtp.eh_proj, n);
     nemochonk_cuda::mtp_cat_norms_f32(mtp.emb_buf, h_in, mtp.enorm, mtp.hnorm, mtp.cat_buf,
                                       eh_h ? input_half : nullptr, H, cfg.rms_eps, mtp.h_first, n, s());

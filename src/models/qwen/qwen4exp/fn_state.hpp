@@ -21,11 +21,7 @@ inline bool kv_host_enabled(const Checkpoint * cp = nullptr);
 struct KvBuf {
     __nv_bfloat16 * p = nullptr; size_t bytes = 0, page = 0, span = 0; std::vector<uint8_t> on_host; bool vmm = false;
     static tqllm::KvMemory & mem() { static auto m = tqllm::make_cuda_kv_memory(nullptr); return *m; }
-    static void * staging(size_t n) {  // one pinned page for the moves
-        static void * s = nullptr; static size_t cap = 0;
-        if (cap < n) { if (s) cudaFreeHost(s); ck(cudaMallocHost(&s, n)); cap = n; }
-        return s;
-    }
+    static void * staging(size_t n) { static tqllm::PinnedArray<char> page; return page.reserve(n, "attention K/V page move"); }  // one pinned page
     char * at(size_t i) const { return reinterpret_cast<char *>(p) + i * page; }
     // the pages are mapped outside the async pool: blocks the pool keeps after their free (a prefill's temporaries) go
     // back first (3090, 1.8K prompt with every expert resident: "out of memory: attention KV page" at 1.65 GB free)

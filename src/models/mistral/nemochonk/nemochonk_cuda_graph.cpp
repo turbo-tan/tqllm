@@ -24,11 +24,6 @@ void NemoChonkCuda::init_decode_graphs() {
     decode_graphs.fail_next_capture = false;
     if (!decode_graphs.d_pos) decode_graphs.d_pos = alloc<int>(1);
     if (!decode_graphs.pinned_pos) decode_graphs.pinned_pos = alloc_host<int>(1);
-    if (!graph_pos_ev) {
-        cudaEvent_t ev = nullptr;
-        nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "creating graph pos CUDA event");
-        graph_pos_ev.reset(ev);
-    }
     GraphRunnerHooks hooks{};
     hooks.drain_streams = [this]() noexcept { return drain_streams(); };
     hooks.on_fatal_drain = [this]() {
@@ -41,7 +36,7 @@ void NemoChonkCuda::init_decode_graphs() {
 }
 
 void NemoChonkCuda::clear_decode_graphs(bool release_pos) noexcept {
-    if (decode_graphs.runner.plan().live_count() > 0 || (graph_pos_pending && graph_pos_ev) || release_pos) {
+    if (decode_graphs.runner.plan().live_count() > 0 || graph_pos_up.busy() || release_pos) {
         if (!drain_streams()) {
             unusable = true;
             if (tp) tp->shutdown();
@@ -49,7 +44,7 @@ void NemoChonkCuda::clear_decode_graphs(bool release_pos) noexcept {
     }
     decode_graphs.runner.clear();
     if (release_pos) {
-        graph_pos_ev.reset();
+        graph_pos_up = CopyFence{};
         decode_graphs.d_pos = nullptr;
         decode_graphs.pinned_pos = nullptr;
     }
@@ -129,10 +124,7 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
     key.seq_stride = dsa_plan.seq_stride;
     key.idx_scores_ptr = reinterpret_cast<uintptr_t>(dsa_idx_scores);
 
-    if (graph_pos_pending && graph_pos_ev) {
-        nemochonk_check(cudaEventSynchronize(graph_pos_ev.get()), "waiting for prior decode graph pos");
-        graph_pos_pending = false;
-    }
+    graph_pos_up.wait("nemochonk: decode graph position");
     *decode_graphs.pinned_pos = pos;
 
     const int H = cfg.hidden, S = cfg.hc_mult;
@@ -193,9 +185,8 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
             }
         },
         [&]() { emit_body(/*d_pos_ptr=*/nullptr, /*plan_ptr=*/nullptr); });
-    if (launched_graph && graph_pos_ev) {
-        nemochonk_check(cudaEventRecord(graph_pos_ev.get(), s()), "recording decode graph pos");
-        graph_pos_pending = true;
+    if (launched_graph) {
+        graph_pos_up.record(s(), "nemochonk: decode graph position");
     }
 
     if (hi < cfg.n_layer) {
