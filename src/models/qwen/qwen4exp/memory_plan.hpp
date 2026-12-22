@@ -45,9 +45,9 @@ struct KvHeld { size_t row_bytes, device_bytes; };
 // request's `want` rows (prompt + reply, within the sequence's capacity) as the leftover room holds (`spare`: what is free
 // once the first chunk has every buffer of the plan at its peak - banks left, arena, chunk buffers, staging - less the
 // kernels' own scratch, the sized plan's workspace).
-// Each buffer costs what it still has to grow: a resumed prompt's old rows may have come back past the share in some buffers
-// and not in others, and what one holds more does not make room in the next. `round_bytes`: what page rounding can add. The
-// whole request fitting keeps all of it on the device (no K/V read over PCIe during the prefill); otherwise the oldest rows
+// Each buffer costs what it still has to grow, the share's own unmapped pages included (set_share maps them at once): a
+// resumed prompt's old rows may have come back past the share in some buffers and not in others, and what one holds more
+// does not make room in the next. `round_bytes`: what page rounding can add. The whole request fitting keeps all of it on the device (no K/V read over PCIe during the prefill); otherwise the oldest rows
 // stream to host memory past the share. No cliff: one row of room less is at most one row less.
 inline size_t kv_plan_device_rows(size_t want, size_t share_rows, size_t spare, const std::vector<KvHeld> & bufs, size_t round_bytes) {
     if (want <= share_rows || bufs.empty()) return std::min(want, share_rows);
@@ -55,8 +55,8 @@ inline size_t kv_plan_device_rows(size_t want, size_t share_rows, size_t spare, 
     const auto fits = [&](size_t rows) {
         size_t grow = 0;
         for (const auto & b : bufs) {
-            const size_t have = std::max(b.device_bytes, share_rows * b.row_bytes), need = rows * b.row_bytes;
-            grow += need > have ? need - have : 0;
+            const size_t need = rows * b.row_bytes;
+            grow += need > b.device_bytes ? need - b.device_bytes : 0;
         }
         return grow <= room;
     };
