@@ -747,6 +747,7 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
         tp->ctl_all_gather(mine.data(), all.data(), size_t(n) * sizeof(int));
         if (hi < cfg.n_layer) {
             if (send_logits && tp->rank() == 0) synchronize_blocking("waiting for peer logits");
+            else check_expert_slots();  // the peer's token used this rank's streams, so its experts have run
             if (!is_prefill) {
                 record_relay_wait(t_wait0, debug_on("profile"), dec_prof.relay_ms, last_relay_wait_us);
             }

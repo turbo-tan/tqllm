@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -100,6 +101,11 @@ struct GgufTensor {
     // optionally dropping OS page-cache pages after reading.
     std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
     bool uniform_slices = false;  // true when every slice has identical layout/codec (e.g. uniform X3 mul1 stack)
+    // Slices of one shape that differ in stored width (an EXL3 stack mixing bit widths): read_slice_body writes each into
+    // a padded slot of slot_bytes (x3_record.hpp), and slice_layouts names each slice's layout (X3: trellis words / 8).
+    // `bytes` stays the stored size. 0 / null: every slice is its own size.
+    uint64_t slot_bytes = 0;
+    std::shared_ptr<const std::vector<uint8_t>> slice_layouts;
     std::function<void(const std::vector<uint64_t> &, float *)> gather;
     std::function<size_t(int)> warm;
     std::function<void()> release;  // drop the stored ranges behind a built tensor

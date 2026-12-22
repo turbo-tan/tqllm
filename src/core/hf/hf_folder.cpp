@@ -309,6 +309,11 @@ struct HfFolder::ShardMaps {
 
     void write_x3_body(const SafeTensor & tr, const SafeTensor & suh, const SafeTensor & svh,
                        char * dst, bool drop_pages = false) {
+        write_x3_parts(tr, suh, svh, dst, dst + tr.bytes, dst + tr.bytes + suh.bytes, drop_pages);
+    }
+
+    void write_x3_parts(const SafeTensor & tr, const SafeTensor & suh, const SafeTensor & svh,
+                        char * dst_tr, char * dst_suh, char * dst_svh, bool drop_pages) {
         // Under partial-RAM (O_DIRECT), coalesce co-located (suh, svh, trellis) into ONE 4 KiB-aligned
         // direct pread + memcpy: cuts cold single-expert latency ~1.5-2x and eliminates buffered page-cache
         // readahead on small scale vectors.
@@ -358,20 +363,28 @@ struct HfFolder::ShardMaps {
                         const int64_t got = f->read_direct_at(buf, a_len, a_off);
                         if (got >= 0 && size_t(got) >= head + span) {
                             const char * base = buf + head;
-                            size_t off = 0;
-                            std::memcpy(dst + off, base + size_t(tr.begin - lo), size_t(tr.bytes)); off += size_t(tr.bytes);
-                            std::memcpy(dst + off, base + size_t(suh.begin - lo), size_t(suh.bytes)); off += size_t(suh.bytes);
-                            std::memcpy(dst + off, base + size_t(svh.begin - lo), size_t(svh.bytes));
+                            std::memcpy(dst_tr, base + size_t(tr.begin - lo), size_t(tr.bytes));
+                            std::memcpy(dst_suh, base + size_t(suh.begin - lo), size_t(suh.bytes));
+                            std::memcpy(dst_svh, base + size_t(svh.begin - lo), size_t(svh.bytes));
                             return;
                         }
                     }
                 }
             }
         }
-        size_t off = 0;
-        read_into(tr, dst + off, drop_pages); off += size_t(tr.bytes);
-        read_into(suh, dst + off, drop_pages); off += size_t(suh.bytes);
-        read_into(svh, dst + off, drop_pages);
+        read_into(tr, dst_tr, drop_pages);
+        read_into(suh, dst_suh, drop_pages);
+        read_into(svh, dst_svh, drop_pages);
+    }
+
+    // One expert into its padded slot; the record goes in last, so a slot whose read failed never looks filled.
+    void write_x3_slot(const X3Record & rec, const SafeTensor & tr, const SafeTensor & suh, const SafeTensor & svh,
+                       char * dst, bool drop_pages) {
+        const int rows = int(rec.rows), cols = int(rec.cols);
+        std::memset(dst, 0, X3_SLOT_HEADER);
+        write_x3_parts(tr, suh, svh, dst + x3_slot_trellis_offset(rows, cols), dst + x3_slot_suh_offset(),
+                       dst + x3_slot_svh_offset(cols), drop_pages);
+        std::memcpy(dst, &rec, sizeof rec);
     }
 
     void write_x3(const X3Record & rec, const SafeTensor & tr, const SafeTensor & suh, const SafeTensor & svh,
@@ -666,7 +679,7 @@ GgufTensor HfFolder::matrix(const std::string & m) const {
     return range(w, type_of(w), {w.shape[1], w.shape[0]});
 }
 
-GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool require_uniform) const {
+GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool require_uniform, bool pad_mixed) const {
     if (modules.empty()) throw std::runtime_error("hf: empty expert stack");
     auto slices = std::make_shared<std::vector<X3SliceMeta>>();
     slices->reserve(modules.size());
@@ -693,6 +706,23 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
     t.ne = {s0.rec.cols, s0.rec.rows, modules.size()};
     t.bytes = total_bytes;
     t.uniform_slices = uniform && s0.rec.codec == X3_CODEC_MUL1;
+    const bool padded = pad_mixed && !uniform;
+    if (padded) {
+        const int rows = int(s0.rec.rows), cols = int(s0.rec.cols);
+        auto layouts = std::make_shared<std::vector<uint8_t>>();
+        uint32_t most = 0;
+        for (const X3SliceMeta & s : *slices) {
+            most = std::max(most, s.rec.words);
+            layouts->push_back(uint8_t(std::min<uint32_t>(s.rec.words / 8, 255)));
+        }
+        t.slot_bytes = x3_padded_slot_bytes(rows, cols, most);
+        for (size_t e = 0; e < slices->size(); ++e)
+            if (x3_padded_slot_words(rows, cols, t.slot_bytes) != most || (*slices)[e].rec.words % 8 || (*slices)[e].rec.words < 16)
+                throw std::runtime_error("hf: expert " + modules[e] + " has no padded slot (" + std::to_string(rows) + " x " +
+                                         std::to_string(cols) + ", " + std::to_string((*slices)[e].rec.words) +
+                                         " trellis words; needs 128-aligned dims and 1.0 to 6.0 bpw)");
+        t.slice_layouts = std::move(layouts);
+    }
     auto maps = shard_maps();
     t.make_slice = [slices, maps](uint64_t e) {
         if (e >= slices->size()) throw std::runtime_error("hf: expert index");
@@ -701,9 +731,15 @@ GgufTensor HfFolder::stack(const std::vector<std::string> & modules, bool requir
         maps->write_x3(s.rec, s.tr, s.suh, s.svh, out.data());
         return out;
     };
-    t.read_slice_body = [slices, maps](uint64_t e, char * dst, size_t dst_bytes, bool drop_pages) {
+    t.read_slice_body = [slices, maps, slot = t.slot_bytes](uint64_t e, char * dst, size_t dst_bytes, bool drop_pages) {
         if (e >= slices->size()) throw std::runtime_error("hf: expert index");
         const X3SliceMeta & s = (*slices)[size_t(e)];
+        if (slot) {
+            if (!dst || dst_bytes != size_t(slot))
+                throw std::invalid_argument("hf: read_slice_body destination is not the padded slot size");
+            maps->write_x3_slot(s.rec, s.tr, s.suh, s.svh, dst, drop_pages);
+            return;
+        }
         if (!dst || s.bytes <= sizeof(X3Record) || dst_bytes != size_t(s.bytes - sizeof(X3Record)))
             throw std::invalid_argument("hf: read_slice_body destination size mismatch");
         maps->write_x3_body(s.tr, s.suh, s.svh, dst, drop_pages);

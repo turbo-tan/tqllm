@@ -26,7 +26,8 @@ constexpr X3Codec mul1_row(const char* name) {
         return {X3_CODEC_MUL1, 8 * KH, name, true, false,
                 &x3_mul1_gemv<KH>, &x3_mul1_dequant<KH>, &x3_mul1_dequant_rows<KH>,
                 &x3_mul1_dequant_rows_range<KH>, &x3_mul1_dequant_rows_i8<KH>, &x3_mul1_ws_bytes<KH>,
-                nullptr, nullptr, nullptr, nullptr, nullptr};
+                nullptr, nullptr,  // dense K1.0 stays on the f32 path
+                &x3_mul1_moe<KH>, &x3_mul1_pmoe<KH>, &x3_mul1_pmoe_wide<KH>};
     }
 }
 
