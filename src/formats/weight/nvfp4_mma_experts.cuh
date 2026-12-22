@@ -32,4 +32,8 @@ void nvfp4_fp16_grouped(const uint8_t * w, const void * aux, int rows, int cols,
                         int topk, bool per_expert_input, cudaStream_t s,
                         int * tile_slot = nullptr, int * tile_j0 = nullptr, int * tile_total = nullptr);
 
+void nvfp4_dense_mma_f32(const uint8_t * w, const void * aux, int rows, int cols, bool tiled,
+                         const uint8_t * xcodes, const uint8_t * xscales, const float * xrow,
+                         int n, float * y, cudaStream_t s);
+
 }  // namespace tqllm_cuda

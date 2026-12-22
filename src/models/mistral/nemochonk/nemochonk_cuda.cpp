@@ -1235,15 +1235,106 @@ std::vector<uint32_t> NemoChonkCuda::generate_spec(const std::vector<uint32_t> &
     return spec_finish(stats);
 }
 
+void NemoChonkCuda::reset_recurrent_state() {
+    const size_t conv_bytes = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1) * sizeof(float);
+    const size_t s_bytes = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv) * sizeof(float);
+    for (auto & gs : gdp_states) {
+        nemochonk_check(cudaMemsetAsync(gs.conv, 0, conv_bytes, s()), "clearing GDP conv state");
+        nemochonk_check(cudaMemsetAsync(gs.s, 0, s_bytes, s()), "clearing GDP recurrent state");
+    }
+}
+
+void NemoChonkCuda::ensure_verify_snapshots() {
+    if (gdp_states.empty() || verify_snapshots_ready) return;
+    const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
+    const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
+    const size_t V = size_t(kNemoChonkVerifyMax);
+    const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
+    const size_t kd = size_t(cfg.gdp_r) * qd;
+    const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
+
+    const size_t snap_total_b = gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
+    if (vram_cap_bytes > 0) {
+        const size_t cur = current_process_vram_bytes();
+        if (cur >= vram_cap_bytes || snap_total_b > vram_cap_bytes - cur) {
+            throw std::runtime_error("nemochonk: GDP verify snapshots exceed --vram-budget ceiling");
+        }
+    }
+    // Transactional allocation: on any OOM, staging frees cleanly and verify_snapshots_ready stays false.
+    std::vector<NemoChonkAlloc> staged;
+    staged.reserve(gdp_states.size() * 7u);
+    auto tmp_alloc = [&](size_t count) -> float * {
+        void * ptr = nullptr;
+        nemochonk_check(cudaMalloc(&ptr, count * sizeof(float)), "allocating GDP verify snapshot");
+        staged.emplace_back(ptr);
+        return static_cast<float *>(ptr);
+    };
+    struct SnapPtrs { float *sc, *ss, *vq, *vk, *vv, *va, *vb; };
+    std::vector<SnapPtrs> ptrs;
+    ptrs.reserve(gdp_states.size());
+    for (size_t i = 0; i < gdp_states.size(); ++i) {
+        ptrs.push_back({
+            tmp_alloc(conv_elems), tmp_alloc(s_elems),
+            tmp_alloc(V * qd), tmp_alloc(V * kd), tmp_alloc(V * vd),
+            tmp_alloc(V * size_t(cfg.gdp_n_head)),
+            tmp_alloc(V * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head)),
+        });
+    }
+    for (size_t i = 0; i < gdp_states.size(); ++i) {
+        auto & gs = gdp_states[i];
+        gs.snap_conv = ptrs[i].sc; gs.snap_s = ptrs[i].ss; gs.ver_q_raw = ptrs[i].vq;
+        gs.ver_k_raw = ptrs[i].vk; gs.ver_v_raw = ptrs[i].vv; gs.ver_alpha = ptrs[i].va; gs.ver_beta = ptrs[i].vb;
+    }
+    for (auto & a : staged) memory.push_back(std::move(a));
+    tracked_device_bytes += snap_total_b;
+    verify_snapshots_ready = true;
+}
+
+void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
+    const size_t need = size_t(n) * size_t(seq_len);
+    if (need <= dsa_idx_scores_cap) return;
+    clear_decode_graphs();
+    const bool lazy_kv = dsa_kv.lazy() || dsa_ik_kv.lazy();
+    const size_t alloc_n = nemochonk_indexer_scores_elems(n, seq_len, capacity, chunk, kNemoChonkIdxChunk, lazy_kv);
+    if (dsa_idx_scores_mem) {
+        synchronize();
+        const size_t old_b = dsa_idx_scores_cap * sizeof(float);
+        tracked_device_bytes = tracked_device_bytes > old_b ? (tracked_device_bytes - old_b) : 0u;
+        dsa_idx_scores_mem.reset(); dsa_idx_scores = nullptr; dsa_idx_scores_cap = 0;
+    }
+    const size_t need_b = alloc_n * sizeof(float);
+    const size_t keep = nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve);
+    if (bank && lazy_kv && device_free_bytes() < need_b + keep) {
+        trim_cuda_mempool();
+        synchronize();
+        const size_t fr = device_free_bytes();
+        if (fr < need_b + keep && bank->shrink_to_free((need_b + keep) - fr, std::max(cfg.n_expert_used, kv_bank_floor_slots), true) > 0)
+            std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+    }
+    if (vram_cap_bytes > 0) {
+        const size_t cur = current_process_vram_bytes();
+        if (cur >= vram_cap_bytes || need_b > vram_cap_bytes - cur) {
+            throw std::runtime_error("nemochonk: DSA indexer scores exceed --vram-budget ceiling");
+        }
+    }
+    void * ptr = nullptr;
+    nemochonk_check(cudaMalloc(&ptr, need_b), "allocating DSA indexer scores");
+    dsa_idx_scores_mem.reset(ptr);
+    dsa_idx_scores = static_cast<float *>(ptr);
+    dsa_idx_scores_cap = alloc_n;
+    tracked_device_bytes += need_b;
+}
+
 std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfig cfg, uint32_t context,
                                               LayerRange range, std::shared_ptr<TpComm> comm,
                                               size_t expert_budget, size_t keep_free,
                                               size_t * planned_experts, size_t host_avail,
                                               bool enable_mtp, bool prompt_cache,
-                                              int prefill_int8, size_t vram_cap_bytes) {
+                                              int prefill_int8, size_t vram_cap_bytes,
+                                              NemoChonkDenseQuant dense_quant) {
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
                                            expert_budget, keep_free, planned_experts, host_avail,
-                                           enable_mtp, prompt_cache, prefill_int8, vram_cap_bytes);
+                                           enable_mtp, prompt_cache, prefill_int8, vram_cap_bytes, dense_quant);
 }
 
 void nemochonk_calibrate_cpu_lane(Engine & engine) {

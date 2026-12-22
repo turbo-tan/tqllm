@@ -52,6 +52,8 @@ public:
     // MXFP8 direct BF16 / F32 output (requires mxfp8() == true, k % 32 == 0)
     void gemm_bf16(const void * key, const __half * w, int rows, int k, int tok, __nv_bfloat16 * y, int ldo, cudaStream_t s);
     void gemm_f32(const void * key, const __half * w, int rows, int k, int tok, float * y, int ldo, cudaStream_t s);
+    // Native MXFP8 GEMM from pre-quantized row-major packed MXFP8 [rows, k + k/32] weights (zero FP16 dequant).
+    void gemm_mxfp8_packed_f32(const uint8_t * packed_w, int rows, int k, int tok, float * y, int ldo, cudaStream_t s);
     const float * sx() const { return sx_; }
     size_t resident_used() const { return res_used_; }
 

@@ -1,7 +1,11 @@
+#include "dev_alloc.cuh"
+#include "gguf.hpp"
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 
 namespace tqllm::formats {
@@ -50,3 +54,63 @@ void register_fp() {
     register_weight_format(0, std::make_unique<Fp>(true, 0));
 }
 }  // namespace tqllm::formats
+
+namespace tqllm {
+Mat load_dense_requant(const void * raw_host, uint32_t src_type, int rows, int cols, int dst_fmt,
+                       const std::function<void *(size_t)> & alloc_dev, cudaStream_t s) {
+    if (!raw_host || rows <= 0 || cols <= 0 || (cols % 32) != 0)
+        throw std::invalid_argument("load_dense_requant: invalid matrix geometry");
+    if (src_type != GGML_BF16 && src_type != GGML_F16)
+        throw std::invalid_argument("load_dense_requant: expected BF16 or F16 source");
+    if (dst_fmt != 0 && dst_fmt != 1 && dst_fmt != 2)
+        throw std::invalid_argument("load_dense_requant: dst_fmt must be 0 (Q8E), 1 (MXFP8), or 2 (NVF4)");
+    if ((dst_fmt == 0 || dst_fmt == 2) && (cols % 64) != 0)
+        throw std::invalid_argument("load_dense_requant: Q8E and NVF4 require cols % 64 == 0");
+
+    const size_t dst_w_row_b = (dst_fmt == 0) ? size_t(cols)
+                             : (dst_fmt == 1) ? size_t(cols + cols / 32)
+                                              : size_t(cols / 2);
+    const size_t aux_row_b = (dst_fmt == 0) ? size_t(cols / 32) * sizeof(__half)
+                           : (dst_fmt == 2) ? (size_t(cols / 16) + 4u)
+                                            : 0u;
+    const size_t w_bytes = size_t(rows) * dst_w_row_b;
+    const size_t aux_bytes = size_t(rows) * aux_row_b;
+    auto * dst_w = static_cast<uint8_t *>(alloc_dev(w_bytes));
+    void * dst_aux = aux_bytes ? alloc_dev(aux_bytes) : nullptr;
+
+    const size_t src_row_b = size_t(cols) * sizeof(uint16_t);
+    const int slab_rows = std::max(1, std::min(rows, int((size_t(32) << 20) / src_row_b)));
+    void * stage_dev = nullptr;
+    struct StageGuard {
+        void ** p;
+        ~StageGuard() noexcept { if (*p) (void)tqllm_cuda::dev_free(*p); }
+    } guard{&stage_dev};
+    if (const cudaError_t e = tqllm_cuda::dev_malloc(&stage_dev, size_t(slab_rows) * src_row_b); e != cudaSuccess)
+        throw std::runtime_error(std::string("load_dense_requant: staging malloc failed: ") + cudaGetErrorString(e));
+
+    const auto * src_bytes = static_cast<const char *>(raw_host);
+    const bool src_bf16 = (src_type == GGML_BF16);
+    for (int r0 = 0; r0 < rows; r0 += slab_rows) {
+        const int nr = std::min(slab_rows, rows - r0);
+        const cudaError_t ec = cudaMemcpyAsync(stage_dev, src_bytes + size_t(r0) * src_row_b,
+                                               size_t(nr) * src_row_b, cudaMemcpyHostToDevice, s);
+        if (ec != cudaSuccess)
+            throw std::runtime_error(std::string("load_dense_requant: staging copy failed: ") + cudaGetErrorString(ec));
+        void * aux_dst = dst_aux ? (static_cast<uint8_t *>(dst_aux) + size_t(r0) * aux_row_b) : nullptr;
+        tqllm_cuda::dense_requant_from_fp(src_bf16, dst_fmt, stage_dev,
+                                          dst_w + size_t(r0) * dst_w_row_b, aux_dst, nr, cols, s);
+    }
+    if (const cudaError_t es = cudaStreamSynchronize(s); es != cudaSuccess)
+        throw std::runtime_error(std::string("load_dense_requant: stream sync failed: ") + cudaGetErrorString(es));
+
+    if (dst_fmt == 0) {
+        tqllm_cuda::u4h_family_tune(18, dst_w, dst_aux, rows, cols, s);
+        return {dst_w, 1020u, rows, cols, dst_aux, weight_format(1020u)};
+    }
+    if (dst_fmt == 2) {
+        tqllm_cuda::u4h_family_tune(16, dst_w, dst_aux, rows, cols, s);
+        return {dst_w, 1018u, rows, cols, dst_aux, weight_format(1018u)};
+    }
+    return {dst_w, GGML_MXFP8, rows, cols, nullptr, weight_format(GGML_MXFP8)};
+}
+}  // namespace tqllm

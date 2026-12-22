@@ -300,6 +300,9 @@ const WeightFormat * expert_weight_format(uint32_t gguf_type);
 // its tiled format: the same kernels and output bits, every warp load one contiguous run (GB10 decode matvec ~185 -> ~215
 // GB/s). The tiled Mat is not row-sliceable and has no expert paths. false: format or shape without tiles (Mat unchanged).
 bool tile_dense(Mat & m, cudaStream_t s = nullptr);
+// Quantizes host BF16/F16 [rows, cols] into Q8E (dst_fmt == 0) or MXFP8 (dst_fmt == 1) using bounded device staging slabs.
+Mat load_dense_requant(const void * raw_host, uint32_t src_type, int rows, int cols, int dst_fmt,
+                       const std::function<void *(size_t)> & alloc_dev, cudaStream_t s = nullptr);
 void register_weight_format(uint32_t gguf_type, std::unique_ptr<WeightFormat>);
 // Replaces format `gguf_type` with wrap(old): the wrapper keeps the old format and forwards what it does not replace (plugin
 // patches, plugin_format.hpp). Call before any model loads: matrices loaded earlier keep the old format.

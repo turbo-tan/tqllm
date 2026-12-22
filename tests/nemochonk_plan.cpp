@@ -1104,6 +1104,83 @@ int main() {
         check(mix.captures() == 12u, "mix_thrash: zero recaptures after split regime switch");
     }
 
+    // 16. Step 1c load-time dense quantization planner (Q8_0 / FP8 / NVFP4 + sensitive role exclusions).
+    {
+        check(nemochonk_resolve_dense_quant("off", true, true, true) == NemoChonkDenseQuant::Off &&
+              nemochonk_resolve_dense_quant("q8_0", true, true, true) == NemoChonkDenseQuant::Q8_0 &&
+              nemochonk_resolve_dense_quant("fp8", false, false, false) == NemoChonkDenseQuant::Fp8 &&
+              nemochonk_resolve_dense_quant("nvfp4", false, false, false) == NemoChonkDenseQuant::NvFp4,
+              "resolve_dense_quant: explicit modes resolve directly");
+        check(nemochonk_resolve_dense_quant("auto", false, false, false) == NemoChonkDenseQuant::Q8_0 &&
+              nemochonk_resolve_dense_quant("auto", true, true, false) == NemoChonkDenseQuant::Fp8 &&
+              nemochonk_resolve_dense_quant("auto", true, true, true) == NemoChonkDenseQuant::NvFp4,
+              "resolve_dense_quant: auto chooses Q8_0 (Ampere), Fp8 (Blackwell fits), NvFp4 (Blackwell tight)");
+        check(nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::FfnGateInp) &&
+              nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::SsmAlpha) &&
+              nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::SsmBeta) &&
+              nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::IdxAttnK) &&
+              nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::IdxProj) &&
+              !nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::FfnUp),
+              "role_is_dense_quant_sensitive: router/decay/beta/indexer protected");
+        check(nemochonk_name_is_dense_quant_sensitive("blk.1.ffn_gate_inp.weight") &&
+              nemochonk_name_is_dense_quant_sensitive("model.layers.1.mlp.gate.weight") &&
+              nemochonk_name_is_dense_quant_sensitive("blk.0.ssm_alpha.weight") &&
+              nemochonk_name_is_dense_quant_sensitive("blk.0.w_decay.weight") &&
+              nemochonk_name_is_dense_quant_sensitive("blk.0.ssm_beta.weight") &&
+              nemochonk_name_is_dense_quant_sensitive("blk.0.indexer.attn_k.weight") &&
+              nemochonk_name_is_dense_quant_sensitive("blk.0.indexer.proj.weight") &&
+              !nemochonk_name_is_dense_quant_sensitive("blk.0.ffn_up.weight"),
+              "name_is_dense_quant_sensitive: tensor-name exclusion guard");
+        check(!nemochonk_should_quantize_dense_mat(GGML_BF16, 128, 256, NemoChonkDenseQuant::NvFp4, true) &&
+              !nemochonk_should_quantize_dense_mat(GGML_BF16, 32, 256, NemoChonkDenseQuant::Q8_0, false) &&
+              !nemochonk_should_quantize_dense_mat(GGML_BF16, 80, 96, NemoChonkDenseQuant::NvFp4, false) &&
+              nemochonk_should_quantize_dense_mat(GGML_BF16, 80, 128, NemoChonkDenseQuant::NvFp4, false) &&
+              nemochonk_should_quantize_dense_mat(GGML_F16, 64, 96, NemoChonkDenseQuant::Fp8, false),
+              "should_quantize_dense_mat: alignment and sensitive-role guards");
+        check(nemochonk_dense_quant_bytes(64, 128, NemoChonkDenseQuant::Q8_0) == 64u * 4u * 34u &&
+              nemochonk_dense_quant_bytes(64, 128, NemoChonkDenseQuant::Fp8) == 64u * 132u &&
+              nemochonk_dense_quant_bytes(64, 128, NemoChonkDenseQuant::NvFp4) == 64u * (64u + 8u + 4u),
+              "dense_quant_bytes: exact byte formulas");
+
+        NemoChonkConfig dcfg;
+        dcfg.n_layer = 2; dcfg.hidden = 256; dcfg.vocab = 512;
+        dcfg.n_head = 4; dcfg.n_kv_head = 1; dcfg.head_dim = 64;
+        dcfg.idx_n_head = 2; dcfg.idx_head_dim = 64; dcfg.idx_top_k = 128;
+        dcfg.gdp_n_head = 4; dcfg.gdp_dk = 64; dcfg.gdp_dv = 64; dcfg.gdp_inner = 256; dcfg.gdp_conv_k = 4; dcfg.gdp_r = 2;
+        dcfg.hc_mult = 2; dcfg.n_expert = 4; dcfg.n_expert_used = 2; dcfg.n_expert_shared = 1;
+        dcfg.moe_latent_dim = 128; dcfg.ff_dense_default = 512; dcfg.ff_exp_default = 256;
+        dcfg.layers.resize(2);
+        dcfg.layers[0].is_gdp = true; dcfg.layers[0].has_dense_ffn = true; dcfg.layers[0].ff_dense = 512;
+        dcfg.layers[1].is_gdp = false; dcfg.layers[1].n_kv_heads = 1; dcfg.layers[1].has_moe = true; dcfg.layers[1].ff_exp = 256;
+        GgufFile gd;
+        auto put_t = [&](const std::string & nm, uint32_t ty, uint64_t ne0, uint64_t ne1 = 0) {
+            GgufTensor t;
+            t.type = ty;
+            t.ne = ne1 ? std::vector<uint64_t>{ne0, ne1} : std::vector<uint64_t>{ne0};
+            t.bytes = (ty == GGML_BF16 ? 2u : 4u) * ne0 * (ne1 ? ne1 : 1u);
+            gd.tensors[nm] = std::move(t);
+        };
+        put_t("output.weight", GGML_BF16, 256, 512);
+        put_t("blk.0.attn_q.weight", GGML_BF16, 256, 256);
+        put_t("blk.0.ffn_up.weight", GGML_BF16, 256, 512);
+        put_t("blk.0.ffn_down.weight", GGML_BF16, 512, 256);
+        put_t("blk.0.ssm_alpha.weight", GGML_BF16, 256, 64);
+        put_t("blk.1.attn_q.weight", GGML_BF16, 256, 256);
+        put_t("blk.1.ffn_gate_inp.weight", GGML_BF16, 256, 64);
+        put_t("blk.1.ffn_latent_down.weight", GGML_BF16, 256, 128);
+        const auto p_off = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Off);
+        const auto p_q8 = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Q8_0);
+        const auto p_fp8 = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::Fp8);
+        const auto p_fp4 = nemochonk_plan_vram(gd, dcfg, 4096, false, false, 0, NemoChonkDenseQuant::NvFp4);
+        check(p_fp4.non_expert_bytes < p_fp8.non_expert_bytes &&
+              p_fp8.non_expert_bytes < p_q8.non_expert_bytes &&
+              p_q8.non_expert_bytes < p_off.non_expert_bytes &&
+              p_fp4.head_bytes < p_fp8.head_bytes &&
+              p_fp8.head_bytes < p_q8.head_bytes &&
+              p_q8.head_bytes < p_off.head_bytes,
+              "plan_vram: dense quant reduces non_expert_bytes & head_bytes (NvFp4 < Fp8 < Q8_0 < Off)");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;
