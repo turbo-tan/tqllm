@@ -523,8 +523,7 @@ struct Inkling2Model::Impl {
         size_t total = 0;
         for (const auto & Y : Ls) total += Y.eg.bytes() + Y.eu.bytes() + Y.ed.bytes();
         auto budget = [&] {
-            size_t fr = 0, tot = 0;
-            ck(cudaMemGetInfo(&fr, &tot), "mem info");
+            const size_t fr = tqllm::driver_free_bytes();
             size_t keep = (size_t(1536) << 20) + drafter_keep;  // cuBLAS workspace, graphs, logits growth; the drafter enabled after the plan
             if (tqt_experts && dev_mem < (size_t(96) << 30)) {  // the per-visit BF16 decode of a TQT layer, one group at a time
                 tqt_group = K::choose_tqt_group(E, fr, total, keep + tqt_fixed_bytes(), tqt_per_expert_bytes());
@@ -618,8 +617,7 @@ struct Inkling2Model::Impl {
     int grow_residency(size_t margin) {
         const int E_ = Ls[0].eg.E;
         if (resident_share >= E_) return 0;
-        size_t fr = 0, tot = 0;
-        ck(cudaMemGetInfo(&fr, &tot), "mem info");
+        const size_t fr = tqllm::driver_free_bytes();
         size_t per = 0;  // device bytes of one more expert in every layer (gate, up, down)
         for (const auto & Y : Ls) per += (Y.eg.m.stride + Y.eg.m.aux_stride) + (Y.eu.m.stride + Y.eu.m.aux_stride) + (Y.ed.m.stride + Y.ed.m.aux_stride);
         const int add = EX::grow_count(fr, margin, per, resident_share, E_, expert_budget);
@@ -644,9 +642,8 @@ struct Inkling2Model::Impl {
     int grow_pool(size_t margin) {
         if (seqs.empty() || pool_forced || resident_share < Ls[0].eg.E || size_t(pool_pages) >= all_pages) return 0;
         if (int(free_pages.size()) != pool_pages) return 0;
-        size_t fr = 0, tot = 0;
         ck(cudaStreamSynchronize(s), "pool");
-        ck(cudaMemGetInfo(&fr, &tot), "mem info");
+        const size_t fr = tqllm::driver_free_bytes();
         const size_t page = size_t(K::kPageRows) * G * HD * 2 * 2;
         if (fr <= margin) return 0;
         const size_t add = std::min(all_pages - size_t(pool_pages), (fr - margin) / page);
@@ -855,9 +852,9 @@ struct Inkling2Model::Impl {
             // finds no page pauses to host memory (pause_seq) instead of ending (TQLLM_DEBUG=inkling_pages:N sets the pool);
             // at least 512 positions a sequence
             const size_t page = size_t(K::kPageRows) * G * HD * 2 * 2;  // K + V
-            size_t expert_total = 0, fr = 0, tot = 0;
+            size_t expert_total = 0;
             for (const auto & Y : Ls) expert_total += Y.eg.bytes() + Y.eu.bytes() + Y.ed.bytes();
-            ck(cudaMemGetInfo(&fr, &tot), "mem info");
+            const size_t fr = tqllm::driver_free_bytes();
             // what the load still allocates after the pool: chunk scratch, cuBLAS / graphs, grow_residency's margin (RTX 3090,
             // np 32: 0.57 GB measured); place_experts keeps more at first and grow_residency moves the rest of the experts in
             const size_t later = (size_t(768) << 20) + size_t(nseq) * bytes + drafter_keep;
@@ -2199,7 +2196,7 @@ void mem_note(const char * stage) {
 int inkling2_prompt_chunk() {
     int dev = 0; cudaDeviceProp pr{};
     if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&pr, dev) != cudaSuccess) return 2048;
-    return inkling2_prompt_chunk_for(pr.totalGlobalMem);
+    return inkling2_prompt_chunk_for(tqllm::size_under_ceiling(pr.totalGlobalMem));
 }
 int Inkling2Model::chunk() const { return p_->chunk; }
 std::string Inkling2Model::kernels() const { return p_->kernel_note; }
@@ -2213,7 +2210,7 @@ Inkling2Model::Inkling2Model(const std::string & path, int context, int chunk, b
         p_->int8_dense = inkling2_int8_dense(exact, pr.major, pr.minor);
         // --exact off on sm_12x (Blackwell, GB10): prompt experts on the native FP4 block-scaled tensor cores
         p_->fp4_experts = !exact && pr.major >= 12 && K::fp4_mma_available();
-        p_->dev_mem = pr.totalGlobalMem; p_->sm80 = pr.major >= 8;
+        p_->dev_mem = tqllm::size_under_ceiling(pr.totalGlobalMem); p_->sm80 = pr.major >= 8;
     }
     p_->hf_attention = hf_attention;
     p_->nseq = std::max(1, seqs);

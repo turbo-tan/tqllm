@@ -1,3 +1,4 @@
+#include "engine/registry.hpp"
 #include "tokenizer_path.hpp"
 #include "auto_drafter.hpp"
 #include "serve/http.hpp"
@@ -18,6 +19,7 @@
 #include "tqsense.hpp"
 #include "flags_gen.hpp"
 #if TQLLM_WITH_CUDA
+#include "device_free_cuda.hpp"
 #include "kv_format.hpp"
 #include "models/qwen/qwen35/pplx_embed.hpp"
 #include "plugin_format.hpp"
@@ -449,9 +451,7 @@ int main(int argc, char ** argv) {
     tqllm::check_env_flags("tqserve");
 #if TQLLM_WITH_CUDA
     tqserve::free_mb_probe() = [] {  // CUDA only: Metal has no free-memory query, and a fake "0 MB" misled (issue #24)
-        size_t free = 0, total = 0;
-        cudaMemGetInfo(&free, &total);
-        return free >> 20;
+        return tqllm::driver_free_bytes() >> 20;
     };
 #endif
     std::string model_dir, model_path, tokenizer_path, host = "127.0.0.1", name = "tqllm";
@@ -610,6 +610,9 @@ int main(int argc, char ** argv) {
         if (state_port && state_port == port && (state_host == host || state_host == "0.0.0.0" || host == "0.0.0.0"))
             throw std::invalid_argument("--state-listen must not be the API address");
 
+        // the pictures' encoder and the embedding model load without a tqllm::Model, so the limit starts here
+        (void) tqllm::engines();
+        const tqllm::VramBudget vram_budget(size_t(std::max(0L, engine.vram_budget_mb)) << 20);
         std::cerr << "tqserve: loading model from " << model_path << "\n";
         tqllm::Tokenizer tokenizer;
         tokenizer.load(tokenizer_path);

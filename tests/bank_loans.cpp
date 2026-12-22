@@ -1,6 +1,7 @@
 // Expert banks lent outside a prompt's plan (src/experts/bank_loans.hpp), on a mock card: which banks go, what is
 // remembered for them, and that a return under tight memory defers instead of pushing a healthy bank out.
 #include "bank_owner.hpp"
+#include "device_free.hpp"
 
 #include <cstdio>
 #include <stdexcept>
@@ -184,6 +185,9 @@ int main() {
         BankLedger ledger(borrow_ops(std::make_shared<BorrowedExperts>(), lender.loan_ops(), [](int) { return bank_size(4); }));
         ok(ledger.borrow(1, BorrowMode::Auto).size() == 1 && stale == before + 1, "a prompt's borrow marks the graphs through the same release");
     }
+    // --vram-budget: what the ceiling leaves beside what the process holds
+    ok(room_under(0, 300) == std::numeric_limits<size_t>::max(), "no ceiling: no limit");
+    ok(room_under(1000, 300) == 700 && room_under(1000, 1000) == 0 && room_under(1000, 1200) == 0, "a ceiling leaves the rest, and nothing past it");
     std::printf(fails ? "bank loans: %d FAILED\n" : "bank loans: ok\n", fails);
     return fails ? 1 : 0;
 }

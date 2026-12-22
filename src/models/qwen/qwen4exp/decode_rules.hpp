@@ -1814,7 +1814,7 @@ inline int decode_pos_bucket(int rows_end, int capacity, bool sparse) {
 inline size_t decode_graph_cache_cap(size_t total_vram_bytes, size_t free_vram_bytes) {
     constexpr size_t kTightTotal = size_t(25) << 30;
     constexpr size_t kLowFree = size_t(1536) << 20;
-    if (free_vram_bytes > 0 && free_vram_bytes < kLowFree) return 12;
+    if (total_vram_bytes > 0 && free_vram_bytes < kLowFree) return 12;
     if (total_vram_bytes > 0 && total_vram_bytes <= kTightTotal) return 16;
     return 0;
 }

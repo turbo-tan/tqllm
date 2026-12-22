@@ -839,7 +839,7 @@ inline int nemochonk_default_spec_drafts(bool mtp_enabled, bool any_partial_moe,
 //   (`cold_def / 24 + 1 chunk`) so 100% of disjoint cold experts fit in pinned RAM with zero NVMe disk reads
 //   while never duplicating experts already pre-warmed in GPU VRAM.
 inline size_t nemochonk_cold_host_tier_target_bytes(size_t total_experts_bytes, size_t vram_bank_bytes,
-                                                    size_t /*process_vram_bytes*/, size_t chunk_bytes) {
+                                                    size_t chunk_bytes) {
     if (total_experts_bytes == 0) return 0;
     if (vram_bank_bytes == 0) return total_experts_bytes;
     const size_t cold_def = total_experts_bytes > vram_bank_bytes ? (total_experts_bytes - vram_bank_bytes) : 0u;

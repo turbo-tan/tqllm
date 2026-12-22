@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "lockstep.hpp"
 #include "model_impl.hpp"
+#include "device_free.hpp"
 #include "registry.hpp"
 
 #include <chrono>
@@ -38,6 +39,7 @@ Model::Model(const std::string & w, const std::string & t, uint32_t c, int slots
         throw std::invalid_argument("no engine in this build serves " + w);
     }
     const std::string mode_note = check_mode(p, o, *engine, slots);
+    impl_->budget.emplace(size_t(std::max(0L, o.vram_budget_mb)) << 20);
     const auto t_load0 = std::chrono::steady_clock::now();
     impl_->e = engine->make(w, t, c, slots, o);
     const double wall_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load0).count();

@@ -237,12 +237,7 @@ BankOwner & NemoChonkCuda::banks() {
         ops.loan.refill = [this](int l, const std::vector<int> & hot) {
             const int cap = bank->plan_slots(l);
             const size_t slot_b = (l >= 0 && size_t(l) < moe_slot_bytes.size()) ? moe_slot_bytes[size_t(l)] : 0u;
-            size_t free_b = device_free_bytes();
-            if (vram_cap_bytes > 0) {
-                const size_t used_b = current_process_vram_bytes();
-                free_b = std::min(free_b, vram_cap_bytes > used_b ? (vram_cap_bytes - used_b) : 0u);
-            }
-            if (!can_refill_lent_bank(free_b, slot_b, cap, std::max(bank_keep_free, kNemoChonkMinDecodeReserve))) {
+            if (!can_refill_lent_bank(device_free_bytes(), slot_b, cap, std::max(bank_keep_free, kNemoChonkMinDecodeReserve))) {
                 bank->unplan_slots(l);
                 return BankReturn::Later;
             }
@@ -1224,12 +1219,7 @@ void NemoChonkCuda::ensure_verify_snapshots() {
     const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
 
     const size_t snap_total_b = gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
-    if (vram_cap_bytes > 0) {
-        const size_t cur = current_process_vram_bytes();
-        if (cur >= vram_cap_bytes || snap_total_b > vram_cap_bytes - cur) {
-            throw std::runtime_error("nemochonk: GDP verify snapshots exceed --vram-budget ceiling");
-        }
-    }
+    require_vram_room(snap_total_b, "NemoChonk's GDP verify snapshots");
     // Transactional allocation: on any OOM, staging frees cleanly and verify_snapshots_ready stays false.
     std::vector<NemoChonkAlloc> staged;
     staged.reserve(gdp_states.size() * 7u);
@@ -1256,7 +1246,6 @@ void NemoChonkCuda::ensure_verify_snapshots() {
         gs.ver_k_raw = ptrs[i].vk; gs.ver_v_raw = ptrs[i].vv; gs.ver_alpha = ptrs[i].va; gs.ver_beta = ptrs[i].vb;
     }
     for (auto & a : staged) memory.push_back(std::move(a));
-    tracked_device_bytes += snap_total_b;
     verify_snapshots_ready = true;
 }
 
@@ -1268,30 +1257,23 @@ void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     const size_t alloc_n = nemochonk_indexer_scores_elems(n, seq_len, capacity, chunk, kNemoChonkIdxChunk, lazy_kv);
     if (dsa_idx_scores_mem) {
         synchronize();
-        const size_t old_b = dsa_idx_scores_cap * sizeof(float);
-        tracked_device_bytes = tracked_device_bytes > old_b ? (tracked_device_bytes - old_b) : 0u;
         dsa_idx_scores_mem.reset(); dsa_idx_scores = nullptr; dsa_idx_scores_cap = 0;
     }
     const size_t need_b = alloc_n * sizeof(float);
-    const size_t keep = nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve);
-    if (bank && lazy_kv && device_free_bytes() < need_b + keep) {
-        trim_cuda_mempool();
+    // a K/V mapped in full at load has its reserve already: then only the scores themselves need room
+    const size_t keep = lazy_kv ? nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve) : 0;
+    if (bank && device_free_bytes() < need_b + keep) {
         synchronize();
+        trim_cuda_mempool();
         const size_t fr = device_free_bytes();
         if (fr < need_b + keep) (void)banks().shrink((need_b + keep) - fr, std::max(cfg.n_expert_used, kv_bank_floor_slots), /*keep_full=*/true);
     }
-    if (vram_cap_bytes > 0) {
-        const size_t cur = current_process_vram_bytes();
-        if (cur >= vram_cap_bytes || need_b > vram_cap_bytes - cur) {
-            throw std::runtime_error("nemochonk: DSA indexer scores exceed --vram-budget ceiling");
-        }
-    }
+    require_vram_room(need_b, "NemoChonk's DSA indexer scores");
     void * ptr = nullptr;
     nemochonk_check(cudaMalloc(&ptr, need_b), "allocating DSA indexer scores");
     dsa_idx_scores_mem.reset(ptr);
     dsa_idx_scores = static_cast<float *>(ptr);
     dsa_idx_scores_cap = alloc_n;
-    tracked_device_bytes += need_b;
 }
 
 std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfig cfg, uint32_t context,
@@ -1299,11 +1281,11 @@ std::unique_ptr<Engine> make_nemochonk_engine(const GgufFile & g, NemoChonkConfi
                                               size_t expert_budget, size_t keep_free,
                                               size_t * planned_experts, size_t host_avail,
                                               bool enable_mtp, bool prompt_cache,
-                                              int prefill_int8, size_t vram_cap_bytes,
+                                              int prefill_int8,
                                               NemoChonkDenseQuant dense_quant) {
     return std::make_unique<NemoChonkCuda>(g, std::move(cfg), context, range, std::move(comm),
                                            expert_budget, keep_free, planned_experts, host_avail,
-                                           enable_mtp, prompt_cache, prefill_int8, vram_cap_bytes, dense_quant);
+                                           enable_mtp, prompt_cache, prefill_int8, dense_quant);
 }
 
 void nemochonk_calibrate_cpu_lane(Engine & engine) {
