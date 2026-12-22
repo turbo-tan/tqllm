@@ -46,6 +46,7 @@ void NemoChonkCuda::validate(const uint32_t * ids, uint32_t pos, size_t n) const
 void NemoChonkCuda::synchronize() {
     nemochonk_check(cudaGetLastError(), "launching CUDA kernels");
     nemochonk_check(cudaStreamSynchronize(s()), "synchronizing CUDA stream");
+    check_expert_slots();
 }
 
 void NemoChonkCuda::set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) {

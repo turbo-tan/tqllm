@@ -53,6 +53,23 @@ void x3_moe_build_dedup2(const int* ids, int n, int topk, const XwBank& bankA, c
                                                             up_base, A, P, aindex, lists);
 }
 
+// Padded slots on the prompt path: the host picked each list's kernel from its own copy of the slots' widths. Every
+// part's slot must hold that width when the launch runs, else *fault.
+static __global__ void xw_slot_check(const XwMoeList* __restrict__ lists, int count, XwBank bank) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count * XW_MOE_MAX_PARTS; i += gridDim.x * blockDim.x) {
+        const XwMoeList& L = lists[i / XW_MOE_MAX_PARTS];
+        const int u = i % XW_MOE_MAX_PARTS;
+        if (u >= L.count) continue;
+        const char* slot = reinterpret_cast<const char*>(L.p[u].B) - bank.trellis;
+        const X3Record& r = *reinterpret_cast<const X3Record*>(slot);
+        if (bank.padded_codec(r) == XwBank::XW_NO_CODEC || r.words != uint32_t(L.p[u].out_off))
+            *bank.fault = int((slot - bank.base) / ptrdiff_t(bank.stride)) + 1;
+    }
+}
+void x3_slot_check(const XwMoeList* lists, int count, const XwBank& bank, cudaStream_t stream) {
+    if (count > 0) xw_slot_check<<<1, 256, 0, stream>>>(lists, count, bank);
+}
+
 void x3_moe_gather(const half* x, const int* group, int count, int topk, bool per_slot_input, int cols, half* out,
                    cudaStream_t stream) {
     if (count > 0 && cols % 8 == 0)
@@ -69,6 +86,7 @@ void x3_moe_scatter(const float* in, const int* group, int count, int rows, __nv
     template void x3_mul1_moe<KH>(const XwMoeList*, int, int, int, int, int, __nv_bfloat16*, int, cudaStream_t);      \
     template void x3_mul1_pmoe<KH>(const XwMoeList*, int, int, int, int, const half*, __nv_bfloat16*, cudaStream_t);
 
+INST_MOE(2)
 INST_MOE(3)
 INST_MOE(4)
 INST_MOE(5)

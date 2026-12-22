@@ -7,6 +7,7 @@
 // experts across multi-token speculative verify batches.
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -25,6 +26,16 @@
 
 namespace tqllm {
 
+// Trellis widths (words / 8) of the up and down projection of kCount experts that stand for a layer with padded X3 slots
+// (x3_record.hpp), whose experts cost different CPU times. All 0: not a padded layer.
+struct HostTierCpuWidths {
+    static constexpr int kCount = 12;
+    std::array<std::array<uint8_t, 2>, kCount> up_down{};
+    bool any() const { return up_down[0][0] != 0; }
+    // Evenly spaced picks from the experts ordered by width, so the mean over them is the mean over the experts.
+    static HostTierCpuWidths of(const std::vector<uint8_t> & up, const std::vector<uint8_t> & down);
+};
+
 enum class HostTierMoeAct : uint8_t {
     SwiGLU = 0,
     ClampedReluSqr = 1,  // 2-projection MoE (no gate; piece[0..1] == 0): (clamp_tanh(relu(up), relu_clamp))^2
@@ -41,6 +52,7 @@ struct HostTierCpuLayerDesc {
     HostTierMoeAct activation = HostTierMoeAct::SwiGLU;
     float relu_clamp = 0.0f;
     bool down_col_major = false;  // ClampedReluSqr + split MXFP4 down stored column-major for sparse CPU execution
+    HostTierCpuWidths widths{};   // padded X3 slots: what calibrate() measures (run() reads each slot's own record)
 };
 
 struct HostTierCpuAssignment {

@@ -215,6 +215,7 @@ void NemoChonkCuda::synchronize_blocking(const char * what) {
     } else {
         nemochonk_check(cudaStreamSynchronize(s()), what);
     }
+    check_expert_slots();
 }
 
 NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_t ctx, LayerRange range,
@@ -1183,6 +1184,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const WeightFormat * wf = nullptr;
         int rows = 0, cols = 0;
         size_t stride = 0, aux_stride = 0, dst_off = 0;
+        std::shared_ptr<const std::vector<uint8_t>> slice_layouts;  // padded slots: each expert's trellis width
         bool down_col_major = false;
     };
 
@@ -1193,7 +1195,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     auto projs = std::make_shared<std::vector<std::array<ExpertProj, 3>>>(size_t(n_local_moe));
     std::map<std::string, const MappedGguf *> shard;
     std::map<std::string, std::shared_ptr<os::ReadFile>> shard_raw;
-    std::vector<std::tuple<const WeightFormat *, int, int>> warmed;
+    std::vector<std::tuple<const WeightFormat *, int, int, size_t>> warmed;
     bool tier_ok = true;
     bool any_float_experts = false;
     bool any_x3_experts = false;
@@ -1234,10 +1236,20 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         auto bind_proj = [&](int p, const std::string & tname, const GgufTensor & t,
                              const WeightFormat * wf, size_t st, size_t ax) {
             const int cols = int(t.ne[0]), rows = int(t.ne[1]);
-            const auto wkey = std::make_tuple(wf, rows, cols);
+            const auto wkey = std::make_tuple(wf, rows, cols, st);
             if (std::find(warmed.begin(), warmed.end(), wkey) == warmed.end()) {
-                wf->warm_expert_bank(rows, cols);
+                wf->warm_expert_bank(rows, cols, st);
                 warmed.push_back(wkey);
+            }
+            if (t.slot_bytes) {
+                if (!t.slice_layouts || !t.read_slice_body)
+                    throw std::runtime_error("nemochonk: " + tname + " has padded expert slots without a slot reader");
+                for (size_t e = 0; e < t.slice_layouts->size(); ++e)
+                    if (!wf->expert_layout_supported((*t.slice_layouts)[e]))
+                        throw std::runtime_error("nemochonk: expert " + std::to_string(e) + " of " + tname + " is stored at " +
+                                                 std::to_string((*t.slice_layouts)[e] * 0.5).substr(0, 4) +
+                                                 " bits per weight, a width this build has no expert kernels for");
+                padded_expert_fmt = wf;
             }
             const MappedGguf * mapping = nullptr;
             std::shared_ptr<os::ReadFile> raw_file;
@@ -1266,7 +1278,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             const size_t dst_off = slot_bytes[size_t(mi)];
             (*projs)[size_t(mi)][size_t(p)] = {
                 mapping, std::move(raw_file), std::move(make_slice), std::move(read_slice_body),
-                tname, t.type, wf, rows, cols, st, ax, dst_off};
+                tname, t.type, wf, rows, cols, st, ax, dst_off, t.slice_layouts};
             slot_bytes[size_t(mi)] += st + ax;
         };
 
@@ -1443,6 +1455,19 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
     const size_t min_bank = slot_total * size_t(cfg.n_expert_used);
     const int cpu_threads = HostTierCpuExec::default_threads();
+    HostTierCpuWidths padded_widths;  // over every padded layer: one CPU timing for the model, not one per layer
+    {
+        std::vector<uint8_t> up, dn;
+        for (const auto & pr : *projs) {
+            if (!pr[1].slice_layouts && !pr[2].slice_layouts) continue;
+            // a projection that is uniform in this layer has one width; its slots are not padded and calibrate reads that size
+            for (int e = 0; e < cfg.n_expert; ++e) {
+                up.push_back(pr[1].slice_layouts ? (*pr[1].slice_layouts)[size_t(e)] : uint8_t(4));
+                dn.push_back(pr[2].slice_layouts ? (*pr[2].slice_layouts)[size_t(e)] : uint8_t(4));
+            }
+        }
+        padded_widths = HostTierCpuWidths::of(up, dn);
+    }
     auto make_cpu_desc = [&](int mi, bool down_col_major) -> HostTierCpuLayerDesc {
         const auto & pr = (*projs)[size_t(mi)];
         HostTierCpuLayerDesc d{};
@@ -1455,6 +1480,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         d.activation = HostTierMoeAct::ClampedReluSqr;
         d.relu_clamp = cfg.relu_clamp;
         d.down_col_major = down_col_major;
+        if (pr[1].slice_layouts || pr[2].slice_layouts) d.widths = padded_widths;
         return d;
     };
     auto layer_col_down_eligible = [&](int mi) -> bool {
@@ -1641,7 +1667,11 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         const bool is_bulk = bulk_flag && bulk_flag->load(std::memory_order_relaxed);
         for (int p = 1; p < 3; ++p) {
             const auto & src = (*projs)[size_t(mi)][size_t(p)];
-            if (src.make_slice) {
+            if (src.slice_layouts) {
+                auto buf = std::make_shared<std::vector<char>>(src.stride);
+                src.read_slice_body(uint64_t(expert), buf->data(), buf->size(), false);
+                out[size_t(p)] = {src.type, {buf->data(), buf->size()}, std::move(buf)};
+            } else if (src.make_slice) {
                 auto buf = std::make_shared<std::vector<char>>(src.make_slice(uint64_t(expert)));
                 out[size_t(p)] = {src.type, {buf->data(), buf->size()}, std::move(buf)};
             } else {
@@ -1667,6 +1697,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     auto caps = plan.slots;
     for (int & cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
+    for (int mi = 0; mi < n_local_moe; ++mi)
+        for (int p = 1; p < 3; ++p)
+            if (const auto & lay = (*projs)[size_t(mi)][size_t(p)].slice_layouts) bank->set_expert_layouts(mi, p, lay);
     if (dsa_kv.lazy() || dsa_ik_kv.lazy()) {
         auto floor_caps = floor_plan.slots;
         for (int & fc : floor_caps) fc = std::max(fc, 1);

@@ -70,6 +70,9 @@ void x3_moe_build_dedup(const int* ids, int n, int topk, const XwBank& bank, int
                         const half* x, bool per_slot_input, half* A, float* P, int* aindex, XwMoeList* lists,
                         cudaStream_t stream);
 
+// Prompt lists of a padded bank: sets *bank.fault when a part's slot does not hold the width its list is launched with.
+void x3_slot_check(const XwMoeList* lists, int count, const XwBank& bank, cudaStream_t stream);
+
 // Prompt path: rows of x picked by an expert's assignments, and that expert's [count][rows] output scattered to y.
 void x3_moe_gather(const half* x, const int* group, int count, int topk, bool per_slot_input, int cols, half* out,
                    cudaStream_t stream);
