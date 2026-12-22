@@ -127,28 +127,41 @@ int main() {
     {
         const size_t want = 118947 + 256, counted = kv_device_rows(16384, 28672), row = 11 * size_t(2048), pg = size_t(2) << 20;
         const size_t round = 2 * 11 * pg;
-        check(kv_plan_device_rows(want, counted, mb(2048), row, round) == want, "kv plan rows: the whole 119K request fits beside the plan -> all on the device");
-        check(kv_plan_device_rows(want, counted, 0, row, round) == counted, "kv plan rows: no room left -> the counted rows only (old K/V streams to the host)");
-        check(kv_plan_device_rows(want, counted, round, row, round) == counted, "kv plan rows: room below the page rounding adds no row");
-        const size_t part = kv_plan_device_rows(want, counted, mb(512), row, round);
+        const auto bufs = [](size_t rows) { return std::vector<KvHeld>(22, KvHeld{1024, rows * 1024}); };  // K and V of 11 layers, each holding `rows`
+        const auto at_share = bufs(counted);
+        check(kv_plan_device_rows(want, counted, mb(2048), at_share, round) == want, "kv plan rows: the whole 119K request fits beside the plan -> all on the device");
+        check(kv_plan_device_rows(want, counted, 0, at_share, round) == counted, "kv plan rows: no room left -> the counted rows only (old K/V streams to the host)");
+        check(kv_plan_device_rows(want, counted, round, at_share, round) == counted, "kv plan rows: room below the page rounding adds no row");
+        const size_t part = kv_plan_device_rows(want, counted, mb(512), at_share, round);
         check(part > counted && part < want && part == counted + (mb(512) - round) / row, "kv plan rows: part of the request fits -> the share grows by the room's rows, the rest streams");
-        check(kv_plan_device_rows(4096, counted, 0, row, round) == 4096, "kv plan rows: a request below the counted rows keeps all of them");
-        check(kv_plan_device_rows(want, counted, mb(2048), 0, round) == counted, "kv plan rows: no row size -> the counted rows");
+        check(kv_plan_device_rows(4096, counted, 0, at_share, round) == 4096, "kv plan rows: a request below the counted rows keeps all of them");
+        check(kv_plan_device_rows(want, counted, mb(2048), {}, round) == counted, "kv plan rows: no buffers -> the counted rows");
         // one row of room less moves at most one row to the host (no cliff), and more room never means fewer rows
-        size_t prev = kv_plan_device_rows(want, counted, mb(1024), row, round); bool smooth = true;
+        size_t prev = kv_plan_device_rows(want, counted, mb(1024), at_share, round); bool smooth = true;
         for (size_t s = mb(1024); s >= row; s -= row) {
-            const size_t r = kv_plan_device_rows(want, counted, s - row, row, round);
+            const size_t r = kv_plan_device_rows(want, counted, s - row, at_share, round);
             smooth = smooth && r <= prev && prev - r <= 1; prev = r;
         }
         check(smooth, "kv plan rows: one row of room less moves at most one row (no cliff)");
-        // a resumed 114.5K turn on a 16 GB RTX 5080: 1980 MB of K/V on the device after its first chunk, 1135 MB free. Counted from the
-        // share of 65536 rows it did not fit, and the last chunk read the rest over PCIe: 13.7 s, 3.0 s in a cold read
-        const size_t turn = 114704, held = kv_rows_held(65536, mb(1980), row);
-        check(held == 92160 && kv_plan_device_rows(turn, held, mb(1135 - 384), row, round) == turn && kv_plan_device_rows(turn, 65536, mb(1135 - 384), row, round) < turn,
+        // a resumed 114.5K turn on a 16 GB RTX 5080: 1980 MB of K/V on the device after its first chunk (92160 rows), 1135 MB free. Counted
+        // from the share of 65536 rows it did not fit, and the last chunk read the rest over PCIe: 13.7 s, 3.0 s in a cold read
+        const size_t turn = 114704, spare = mb(1135 - 384);
+        check(kv_plan_device_rows(turn, 65536, spare, bufs(92160), round) == turn && kv_plan_device_rows(turn, 65536, spare, bufs(65536), round) < turn,
               "kv plan rows: rows that came back past the share count as held -> the resumed turn stays on the device");
-        check(kv_rows_held(65536, mb(528), row) == 65536 && kv_rows_held(65536, mb(1980), 0) == 65536, "kv rows held: never less than the share");
+        // half the buffers came back past the share, the others not: the average (78848 rows) would hand out room nobody has
+        auto uneven = bufs(92160);
+        for (size_t i = 11; i < 22; ++i) uneven[i].device_bytes = 65536 * 1024;
+        check(kv_plan_device_rows(turn, 65536, round, uneven, round) == 65536, "kv plan rows: no room -> what other buffers hold gives this one nothing");
+        const size_t got = kv_plan_device_rows(turn, 65536, round + mb(100), uneven, round);
+        check(got == 65536 + mb(100) / (11 * 1024), "kv plan rows: only the short buffers pay until they reach the others");
+        // a drafter layer without old rows does not undo what the trunk holds, and pays for its share too: nothing of it is mapped
+        auto drafter = bufs(92160); drafter.push_back({1024, 0}); drafter.push_back({1024, 0});
+        const size_t all_of_it = 22 * (turn - 92160) * 1024 + 2 * turn * 1024;
+        check(kv_plan_device_rows(turn, 65536, round + all_of_it, drafter, round) == turn && kv_plan_device_rows(turn, 65536, round + all_of_it - 1, drafter, round) == turn - 1,
+              "kv plan rows: an empty layer costs every row it gets, the share included");
+        check(kv_plan_device_rows(turn, 65536, spare, drafter, round) > 92160, "kv plan rows: one short layer costs its own rows only");
         // the 1M context case: the request is far beyond the card, so the share is what the room holds and the rest streams
-        const size_t big = kv_plan_device_rows(1000000, counted, mb(2048), row, round);
+        const size_t big = kv_plan_device_rows(1000000, counted, mb(2048), at_share, round);
         check(big > counted && big < 1000000, "kv plan rows: a 1M request streams beyond the planned share");
     }
     // #241 review: host pages are a prefix of the written pages. A page model of KvBuf (1 = host): the constructor gives
@@ -429,8 +442,12 @@ int main() {
             check(n.chunk == first.chunk && n.block == first.block, "#387: one choice per server, gathers built or not" + at);
             check(o.block > 512 || o.chunk <= 18432 ? n.chunk == o.chunk && n.block == o.block : n.chunk < o.chunk && n.block == 2048 && n.need < o.need,
                   "#387: only a grid above 18432 with block 512 moves, one step down with the whole block, and needs less" + at);
-            check(o.need > mb(room) + mtp || n.need <= mb(room) + mtp, "#387: the new choice fits wherever the old one did" + at);
+            check(!o.need || (n.need && n.need <= mb(room) + mtp), "#387: the new choice fits wherever the old one did" + at);
         }
+        // --turn-chunks fast reads plain chunks: the grid's block beside the request's own chunk did not fit
+        check(tqllm::prefill_plan(s, tune(true, true)(28672, 2048), whole, 0).need > mb(12032) + mtp, "#400: a 28672 chunk with the grid's block 2048 is past the room");
+        const auto once = tqllm::prefill_choice(s, tune(true, true), 28672, mb(12032), mtp, 0, 32768, 2048, 2048, true), plain = tqllm::prefill_choice(s, tune(true, true), 28672, mb(12032), mtp, 0, 32768, 2048, 2048, false);
+        check(once.chunk == plain.chunk && once.block == plain.block, "#387: a prompt one chunk reads whole is not split for the block");
         check(!plan_counts_gathers(true, true, 32768, 16384, false, true) && !plan_counts_gathers(false, true, context, 16384, false, true) &&
                   !plan_counts_gathers(true, false, context, 16384, false, true) && !plan_counts_gathers(true, true, context, 16384, true),
               "no gathers in the plan: K/V within the decode window, no host K/V, no QSA, or (a request's own plan) already built");
@@ -519,6 +536,21 @@ int main() {
         check(kv_back_counted(572 * MB, 1936 * MB, 11000 * MB, 11776 * MB) == 1348 * MB, "K/V back: else what still fits");
         check(kv_back_counted(572 * MB, 1936 * MB, 12000 * MB, 11776 * MB) == 572 * MB, "K/V back: never less than the plan already holds");
         check(kv_back_counted(616 * MB, 616 * MB, 9000 * MB, 11776 * MB) == 616 * MB, "K/V back: nothing past the share, nothing added");
+        {
+            // one buffer, 2 MB pages of 2048 rows: 40 written pages, 30 of them on the host, the prompt writes 20 more
+            std::vector<uint8_t> on(100, 1); std::fill(on.begin() + 30, on.begin() + 40, uint8_t(0));
+            const size_t pg = 2 * MB, bytes = 100 * pg, cap = 100 * 2048;
+            const auto back = [&](size_t share_pages) { return kv_back(on, pg, bytes, cap, 40 * 2048, 60 * 2048, 10 * pg, share_pages * pg); };
+            check(back(16).all() == 30 * pg, "K/V back: past the share new pages take the old ones' place, so only the written ones count");
+            check(back(70).all() == 50 * pg, "K/V back: the written and the new pages fit in the share");
+            check(back(45).all() == 35 * pg, "K/V back: the share ends within the new pages");
+            check(back(16).fresh == 6 * pg && back(70).fresh == 20 * pg && back(10).fresh == 0, "K/V back: new pages the share has room for");
+            // two such buffers with room for 50 of 70 pages: the first may not take the second one's new pages
+            const auto one = back(45);
+            check(kv_back_written(2 * one.written, 2 * one.all(), 2 * one.all(), 2 * one.fresh) == 60 * pg, "K/V back: all counted -> all written rows come back");
+            check(kv_back_written(2 * one.written, 50 * pg, 2 * one.all(), 2 * one.fresh) == 10 * pg, "K/V back: a part counted -> the new pages of every buffer keep their room");
+            check(kv_back_written(60 * pg, 30 * pg, 70 * pg, 40 * pg) == 0, "K/V back: no room beside the new pages -> nothing moves");
+        }
     }
 
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");

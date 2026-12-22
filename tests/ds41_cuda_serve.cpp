@@ -611,8 +611,8 @@ void test_prefill_attn_chunk_and_hoist(const std::string &iq_path) {
         }
         return m;
     };
-    // #384: the two paths use different multiply kernels (128 rows: the fused one, 1024 rows: dequantize + cuBLAS), so layer 0
-    // already differs by 6e-7. The int8 activations, the FP8 K/V and the top-k picks turn such a difference into a step in the
+    // #384: cuBLAS multiplies the FP32 projections of 128 and of 1024 rows with different kernels or tiles, so layer 0 already
+    // differs by 6e-7. The int8 activations, the FP8 K/V and the top-k picks turn such a difference into a step in the
     // logits: one-ulp noise on the embeddings moves either path by up to 0.032 (RTX 5080, sm_120). So the limits are those of
     // #343: 0.08 for each path against the CPU FP32 reference, 0.15 between the two.
     const float d_ref = max_abs(l_cpu, l_ref), d_got = max_abs(l_cpu, l_got), d_two = max_abs(l_ref, l_got);
