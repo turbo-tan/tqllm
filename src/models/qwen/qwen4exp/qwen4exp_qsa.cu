@@ -4,7 +4,7 @@
 #include <vector>
 #include "debug.hpp"
 #include "core/device_caps.hpp"
-#include "device_free.hpp"
+#include "device_free_cuda.hpp"
 #include "qsa_host_pool.hpp"
 #include "qwen4exp_kernels.cuh"
 #include "moe_kernels.cuh"
@@ -1198,12 +1198,8 @@ QsaRawKeyCache::QsaRawKeyCache(int max_cells, int ratio, int dim, int ring)
         cudaError_t e = cudaMalloc(ptr, bytes);
         if (e == cudaErrorMemoryAllocation) {
             cudaGetLastError();
-            int dev = 0;
-            cudaMemPool_t pool = nullptr;
-            if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
-                cudaDeviceSynchronize();
-                cudaMemPoolTrimTo(pool, 0);
-            }
+            (void) cudaDeviceSynchronize();
+            (void) tqllm::trim_device_pool();
             e = cudaMalloc(ptr, bytes);
         }
         ck(e);

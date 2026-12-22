@@ -758,7 +758,7 @@ int main(int argc, char ** argv) {
             const bool images = false;
 #endif
             const auto wanted = [&](bool with_images) {
-                return tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np, fitq, with_images);
+                return tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np, fitq, with_images, !drafter_keep_mtp);
             };
             if (wanted(images)) {
                 const auto & f = *tqllm::auto_drafter_for(arch, hidden);
@@ -767,6 +767,7 @@ int main(int argc, char ** argv) {
                     engine.draft_keep_mtp = drafter_keep_mtp;
                     std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " for greedy requests, the MTP head for sampled ones" : "")
                               << " (--drafter auto|dflash2|mtp to change)\n";
+                    if (images) std::cerr << "tqserve: --drafter dflash2 with --mmproj: image requests are refused (leave the option out to use images)\n";
                 }
             } else if (images && wanted(false)) {
                 std::cerr << "tqserve: image input is on: the model's own MTP head drafts (--drafter dflash2: faster text, but image requests are refused)\n";

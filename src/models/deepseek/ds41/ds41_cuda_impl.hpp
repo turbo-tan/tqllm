@@ -9,6 +9,7 @@
 #include "ds41_split.hpp"
 #include "ds41_swa_points.hpp"
 #include "engine.hpp"
+#include "bank_owner.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_runner.hpp"
 #include "gumbel_gpu.hpp"
@@ -242,7 +243,7 @@ struct Ds41PrefillBorrow {
     std::unique_ptr<BankLedger> ledger;
     std::vector<uint8_t> is_borrowed;
     std::vector<int> unbuilt_borrowed;
-    std::shared_ptr<Ds41BorrowHot> hot = std::make_shared<Ds41BorrowHot>();  // shared with the ledger callbacks
+    std::shared_ptr<BorrowedExperts> hot = std::make_shared<BorrowedExperts>();  // shared with the ledger callbacks
     bool release_work_after = false;
 };
 
@@ -485,7 +486,8 @@ struct Ds41Cuda final : Engine {
     std::vector<float> mm_img_host;
     Ds41Allocation engram_skip;
     size_t engram_skip_cap = 0;
-    std::map<int, std::vector<int>> vision_lent;
+    BankOwner &banks();  // every loan of the expert banks: it drops the decode graphs that hold their pointers
+    std::unique_ptr<BankOwner> bank_owner;
     std::vector<float> host_logits;
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;
