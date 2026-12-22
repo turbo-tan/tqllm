@@ -1812,6 +1812,9 @@ if(BUILD_TESTING)
     add_executable(test-gguf-metadata tests/gguf_metadata.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-dequant-host>)  # #225
     target_include_directories(test-gguf-metadata PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME gguf_metadata COMMAND test-gguf-metadata)
+    add_executable(test-mmproj-compat tests/mmproj_compat.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-dequant-host>)  # #322
+    target_include_directories(test-mmproj-compat PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/vision)
+    add_test(NAME mmproj_compat COMMAND test-mmproj-compat)
   endif()
   if(CUDAToolkit_FOUND)
     add_executable(test-cpu-tqt-miss tests/cpu_tqt_miss.cpp $<TARGET_OBJECTS:tqllm-dequant-host>)

@@ -1,3 +1,4 @@
+#include "mmproj_compat.hpp"
 #include "vision.hpp"
 #include "vision_internal.hpp"
 
@@ -486,7 +487,8 @@ private:
 std::unique_ptr<VisionEncoder> VisionEncoder::load(const std::string & mmproj, cudaStream_t stream) {
     if (has_nemochonk_embedded_vision(mmproj)) return make_nemochonk_vision_hf(mmproj, stream);
     if (has_muse_embedded_vision(mmproj)) return make_muse_vision_hf(mmproj, stream);
-    const GgufFile f = fitq::is_fitq_source(mmproj) ? fitq_open_vision(mmproj) : gguf_open(mmproj);
+    GgufFile f = fitq::is_fitq_source(mmproj) ? fitq_open_vision(mmproj) : gguf_open(mmproj);
+    normalize_mmproj(f);  // per-modality key layout (clip.vision.projector_type, mm.0/1/2, per-frame patch embeddings)
     const auto it = f.kv.find("clip.projector_type");
     if (it == f.kv.end()) throw std::runtime_error("mmproj: missing clip.projector_type");
     if (it->second.str == "qwen3vl_merger") return std::make_unique<Qwen3VL>(f, stream);
