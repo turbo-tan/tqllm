@@ -20,6 +20,16 @@ int main() {
     int failures = 0;
     auto check = [&](bool ok, const char * what) { if (!ok) { std::printf("FAIL %s\n", what); ++failures; } };
     // patch 1x1, 2 channels, D = 2: per frame (kx, ky, c, D) = (1, 1, 2, 2); values say frame / channel / row
+    {  // #279: discovery and the loader read the projector type the same way, under either key layout
+        GgufFile a, b, c, d;
+        a.kv["clip.projector_type"].str = "muse_glimmer";
+        b.kv["clip.vision.projector_type"].str = "muse-glimmer-1.5";
+        c.kv["clip.vision.projector_type"].str = "other";
+        check(mmproj_projector_type(a) == "muse_glimmer", "projector type: clip.projector_type");
+        check(mmproj_projector_type(b) == "muse_glimmer", "projector type: per-modality muse-glimmer-1.5");
+        check(mmproj_projector_type(c).empty(), "projector type: unknown per-modality value");
+        check(mmproj_projector_type(d).empty(), "projector type: no key");
+    }
     GgufFile f;
     f.kv["clip.vision.projector_type"].str = "muse-glimmer-1.5";
     f.tensors["v.patch_embd.weight"] = f32_tensor({1, 1, 2, 2}, {0.0f, 0.1f, 0.2f, 0.3f});    // frame 0: d0 {c0,c1}, d1 {c0,c1}
