@@ -6,7 +6,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### New
-- **Muse-Glimmer-1.5:** enable DFlash2 speculative decoding for temperature-sampled generation (linear, tree, and multi-slot batched); a fixed seed now gives different sampled text than 3.6.1 (#353).
+- **Muse-Glimmer-1.5:** enable DFlash2 speculative decoding for temperature-sampled generation (linear, tree, and multi-slot batched); a fixed seed now gives different sampled text than 3.7.0 (#353).
 ### Fixed
 - **Qwen4-35B: the next message of a chat could run out of memory** on a 24 GB card. A resumed prompt starts with the few tokens that end the kept message; they rebuilt every expert bank that had just been lent, and the MTP layer found no
   room. Seen with 2.9K tokens kept and 18.2K new ones, with the default drafter and with `--drafter mtp`.
