@@ -1196,6 +1196,13 @@ int main() {
               p_stored.head_bytes == p_fp4.head_bytes &&
               p_stored.scratch_per_rank_bytes == p_fp4.scratch_per_rank_bytes,
               "plan_vram: stored GGML_NVFP4G dense matches NvFp4 bytes and scratch");
+        // BF16 planned with Off keeps no dequant buffer, so what is left differs by the smaller weights only.
+        constexpr uint64_t kCap = uint64_t(8) << 30;
+        const auto b_off = nemochonk_plan_budget(gd, dcfg, 4096, kCap, -1, false);
+        const auto b_stored = nemochonk_plan_budget(gd_stored, dcfg, 4096, kCap, -1, false);
+        check(b_off.fixed_device_bytes - b_stored.fixed_device_bytes ==
+                  (p_off.non_expert_bytes + p_off.head_bytes) - (p_stored.non_expert_bytes + p_stored.head_bytes),
+              "plan_budget: stored GGML_NVFP4G keeps no dequant buffer");
     }
 
     if (fails) {

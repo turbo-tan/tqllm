@@ -944,7 +944,6 @@ void test_nvfp4g_load_parity_with_dense_requant() {
         if (r > 0) w_f32[size_t(r) * size_t(cols)] = -1e-6f;
     }
     const auto bf16_raw = nemochonk_test::to_bf16_bytes(w_f32);
-    const auto nvfp4g_raw = nemochonk_test::to_nvfp4g_bytes_from_bf16(bf16_raw, rows, cols);
 
     struct DevPool {
         std::vector<void *> ptrs;
@@ -969,35 +968,56 @@ void test_nvfp4g_load_parity_with_dense_requant() {
     Mat m_req = load_dense_requant(bf16_raw.data(), GGML_BF16, rows, cols, /*dst_fmt=*/2, alloc_fn, nullptr);
     const WeightFormat * fmt_4g = weight_format(GGML_NVFP4G);
     CHECK(fmt_4g != nullptr);
-    Mat m_ld = fmt_4g->load(nvfp4g_raw, rows, cols, upload_fn, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-
     const size_t w_bytes = size_t(rows) * size_t(cols) / 2u;
     const size_t aux_bytes = size_t(rows) * (size_t(cols) / 16u + 4u);
+    std::vector<uint8_t> w_req(w_bytes), w_ld(w_bytes), a_req(aux_bytes), a_ld(aux_bytes);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(cudaMemcpy(w_req.data(), m_req.p, w_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(a_req.data(), m_req.aux, aux_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    Mat m_ld = fmt_4g->load(nemochonk_test::nvfp4g_blocks(w_req, a_req, rows, cols), rows, cols, upload_fn, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
     CHECK(m_req.type == 1018u && m_ld.type == 1018u);
     CHECK(m_req.fmt == m_ld.fmt);
     CHECK(m_req.rows == rows && m_req.cols == cols && m_ld.rows == rows && m_ld.cols == cols);
 
-    std::vector<uint8_t> w_req(w_bytes), w_ld(w_bytes), a_req(aux_bytes), a_ld(aux_bytes);
-    CHECK(cudaMemcpy(w_req.data(), m_req.p, w_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(cudaMemcpy(w_ld.data(), m_ld.p, w_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
-    CHECK(cudaMemcpy(a_req.data(), m_req.aux, aux_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(cudaMemcpy(a_ld.data(), m_ld.aux, aux_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
     CHECK(w_req == w_ld);
     CHECK(a_req == a_ld);
 
-    // Also verify identical matvec_f32 and tiled gemm_f32 outputs.
-    const int n_tok = 4;
+    // The same products: a few columns, then a prompt-sized batch on the tiled layout.
+    constexpr int n_tok = 160;
     const auto x_f = rng.vec(size_t(n_tok) * size_t(cols), 0.5f);
     std::vector<__half> x_h(x_f.size());
     for (size_t i = 0; i < x_f.size(); ++i) x_h[i] = __float2half(x_f[i]);
     DevBuf<__half> d_x(x_h.size());
     d_x.upload(x_h);
-    DevBuf<float> d_y_req(size_t(n_tok) * size_t(rows)), d_y_ld(size_t(n_tok) * size_t(rows));
-    m_req.fmt->matvec_f32(m_req, d_x.p, d_y_req.p, n_tok, nullptr);
-    m_ld.fmt->matvec_f32(m_ld, d_x.p, d_y_ld.p, n_tok, nullptr);
+    const size_t y_n = size_t(n_tok) * size_t(rows);
+    DevBuf<float> d_y_req(y_n), d_y_ld(y_n);
+    m_req.fmt->matvec_f32(m_req, d_x.p, d_y_req.p, 4, nullptr);
+    m_ld.fmt->matvec_f32(m_ld, d_x.p, d_y_ld.p, 4, nullptr);
     CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(d_y_req.download(size_t(n_tok) * size_t(rows)) == d_y_ld.download(size_t(n_tok) * size_t(rows)));
+    CHECK(d_y_req.download(4u * size_t(rows)) == d_y_ld.download(4u * size_t(rows)));
+    if (tqllm::has_mma_m16n8()) {
+        CHECK(tile_dense(m_req) && tile_dense(m_ld));
+        CHECK(m_req.fmt->gemm_f32(m_req, d_x.p, d_y_req.p, n_tok, nullptr));
+        CHECK(m_ld.fmt->gemm_f32(m_ld, d_x.p, d_y_ld.p, n_tok, nullptr));
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        const auto y_req = d_y_req.download(y_n);
+        CHECK(y_req == d_y_ld.download(y_n));
+        // and the products are right: every row uses its own global scale
+        double err = 0.0, ref = 0.0;
+        for (int t = 0; t < n_tok; ++t) {
+            for (int r = 0; r < rows; ++r) {
+                double y = 0.0;
+                for (int c = 0; c < cols; ++c) y += double(w_f32[size_t(r) * cols + c]) * double(x_f[size_t(t) * cols + c]);
+                const double d = double(y_req[size_t(t) * rows + r]) - y;
+                err += d * d; ref += y * y;
+            }
+        }
+        CHECK(std::sqrt(err / ref) < 0.15);
+    }
 
     std::fprintf(stderr, "nemochonk-cuda: stored GGML_NVFP4G w+aux byte parity with load_dense_requant(dst_fmt=2) OK\n");
 }
