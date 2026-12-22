@@ -27,8 +27,8 @@
 
 ## 🔥 News
 
-- **3.7.0** (2026-12-22): NemoChonk-Flash-422B on one 16 GB card, with most experts read from the SSD (mixed-width EXL3 file), faster NemoChonk weight formats, faster drafting for
-  Muse-Glimmer-1.5, its GSQ-RCO files, long Muse prompts fixed on the Mac, and a model picker in `tqllm`.
+- **3.7.0** (2026-12-22): faster NemoChonk 95B on two GPUs and new weight formats for it, faster drafting for Muse-Glimmer-1.5, its GSQ-RCO files,
+  long Muse prompts fixed on the Mac, mixed-width EXL3 files such as NemoChonk-Flash-422B at 1.75bpw, and a model picker in `tqllm`.
   [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.7.0)
 - **3.6.1** (2026-12-21): bug fixes for long DeepSeek-V4.1-Flash chats, NemoChonk with thinking off, and older Muse drafter files.
   [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.6.1)
