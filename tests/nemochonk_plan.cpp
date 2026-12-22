@@ -1197,6 +1197,13 @@ int main() {
         const auto q_tight_r1 = nemochonk_split_dense_quant("auto", true, true, sp_off, sp_margin, free_tight, 1);
         check(q_tight_r0 == q_tight_r1 && q_tight_r0 == NemoChonkDenseQuant::NvFp4,
               "split_dense_quant: unequal ranks whose sum is constrained agree on NvFp4");
+
+        check(nemochonk_verify_head_bytes(gd, dcfg, true, NemoChonkDenseQuant::Off) == 0u &&
+              nemochonk_verify_head_bytes(gd, dcfg, true, NemoChonkDenseQuant::Fp8) == 0u &&
+              nemochonk_verify_head_bytes(gd, dcfg, true, NemoChonkDenseQuant::Q8_0) > 0u &&
+              nemochonk_verify_head_bytes(gd, dcfg, true, NemoChonkDenseQuant::NvFp4) == 0u &&
+              nemochonk_verify_head_bytes(gd, dcfg, false, NemoChonkDenseQuant::Q8_0) == 0u,
+              "verify_head_bytes: active for BF16 head under q8_0, 0 for Off/Fp8/NvFp4/disabled");
     }
 
     // 10. Full-VRAM prefill chunk resolution and scratch sizing (nc_pf_chunk:1024|2048|4096).

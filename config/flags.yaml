@@ -337,4 +337,4 @@ flags:
   - name: TQFN_VERIFY_HEAD
     kind: debug
     default: "k3"
-    doc: "k3 / u4h / 0: quantized top-16 candidate verify head with exact rescore (Flash-Next Q6_K; NemoChonk Q6_K/Q8_0 when all local experts fit in VRAM; 0 disables)"
+    doc: "k3 / u4h / 0: quantized top-16 candidate verify head with exact rescore (Flash-Next Q6_K; NemoChonk Q6_K/Q8_0 incl --dense-quant q8_0 when full experts fit in VRAM; 0 disables)"

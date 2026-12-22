@@ -1318,6 +1318,77 @@ void test_wave3_verify_head() {
         dev_keep.clear();
     }
 
+    // Q8ET (GGML_Q8_0 -> tiled Q8ET, H=3072) GPU dequant_rows_h -> k3_from_half + q8e_merge_rescore_argmax parity & timing
+    {
+        constexpr int V8 = 32768, H8 = 3072;
+        std::vector<char> raw8(size_t(V8) * size_t(H8 / 32) * 34u);
+        for (int r = 0; r < V8; ++r) {
+            for (int b = 0; b < H8 / 32; ++b) {
+                char * blk = raw8.data() + (size_t(r) * size_t(H8 / 32) + size_t(b)) * 34u;
+                const __half d = __float2half(0.0025f * float(1 + (rng.next() % 11u)));
+                std::memcpy(blk, &d, 2);
+                for (int i = 2; i < 34; ++i) blk[i] = char(int(rng.next() % 25u) - 12);
+            }
+        }
+        const auto * wf8 = tqllm::weight_format(GGML_Q8_0)->expert_format();
+        CHECK(wf8 != nullptr);
+        auto alloc_up8 = [&](const void * src, size_t bytes) -> const void * {
+            void * p = nullptr;
+            CHECK(cudaMalloc(&p, std::max<size_t>(bytes, 16)) == cudaSuccess);
+            dev_keep.push_back(p);
+            if (bytes > 0) CHECK(cudaMemcpy(p, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+            return p;
+        };
+        tqllm::Mat q8t = wf8->load(raw8, V8, H8, alloc_up8, nullptr);
+        CHECK(tqllm::tile_dense(q8t, nullptr));
+        CHECK(std::string_view(q8t.fmt->name()) == "Q8ET");
+        DevBuf<__half> dq_h(size_t(16384) * H8);
+        DevBuf<uint8_t> w3(size_t(V8) * size_t(H8 / 256) * 96u), kr(size_t(V8) * size_t(H8 / 256) * 20u);
+        DevBuf<uint8_t> top_scr(tqllm_cuda::u4h_topk16_scratch_bytes(8));
+        for (int r0 = 0; r0 < V8; r0 += 16384) {
+            const int nr = std::min(16384, V8 - r0);
+            CHECK(q8t.fmt->dequant_rows_h(q8t, dq_h.p, r0, nr, nullptr));
+            tqllm_cuda::k3_from_half(dq_h.p, w3.p + size_t(r0) * size_t(H8 / 256) * 96u,
+                                     kr.p + size_t(r0) * size_t(H8 / 256) * 20u, int64_t(nr) * H8, nullptr);
+        }
+        tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(w3.p), 1, V8, H8, 12, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+        for (int n : {1, 4}) {
+            auto xv = rng.vec(size_t(n) * H8, 0.5f);
+            std::vector<__half> xh(size_t(n) * H8);
+            for (size_t i = 0; i < xh.size(); ++i) xh[i] = __float2half(xv[i]);
+            DevBuf<__half> dx(size_t(n) * H8);
+            dx.upload(xh);
+            DevBuf<float> logits(size_t(n) * V8), d_sv(size_t(n) * tqllm_cuda::common::kArgmax2PassBlocks);
+            DevBuf<int> d_si(size_t(n) * tqllm_cuda::common::kArgmax2PassBlocks), ref_id(n), got_id(n);
+
+            q8t.fmt->matvec_f32(q8t, dx.p, logits.p, n, nullptr);
+            tqllm_cuda::common::argmax_finite_rows_2pass(logits.p, V8, n, ref_id.p, d_sv.p, d_si.p, nullptr);
+            const int nc = tqllm_cuda::k3_topk16_chunks(w3.p, kr.p, dx.p, V8, H8, n, top_scr.p, nullptr, true);
+            tqllm_cuda::q8e_merge_rescore_argmax(static_cast<const uint8_t *>(q8t.p), q8t.aux, true,
+                                                 dx.p, top_scr.p, nc, H8, n,
+                                                 reinterpret_cast<uint32_t *>(got_id.p), nullptr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            CHECK(got_id.download(n) == ref_id.download(n));
+
+            const double us_full = bench_cuda_us([&]() {
+                q8t.fmt->matvec_f32(q8t, dx.p, logits.p, n, nullptr);
+                tqllm_cuda::common::argmax_finite_rows_2pass(logits.p, V8, n, ref_id.p, d_sv.p, d_si.p, nullptr);
+            }, 10, 50);
+            const double us_vh = bench_cuda_us([&]() {
+                const int nc2 = tqllm_cuda::k3_topk16_chunks(w3.p, kr.p, dx.p, V8, H8, n, top_scr.p, nullptr, true);
+                tqllm_cuda::q8e_merge_rescore_argmax(static_cast<const uint8_t *>(q8t.p), q8t.aux, true,
+                                                     dx.p, top_scr.p, nc2, H8, n,
+                                                     reinterpret_cast<uint32_t *>(got_id.p), nullptr);
+            }, 10, 50);
+            std::fprintf(stderr, "nemochonk-cuda: Wave3 verify-head Q8ET (V=%d,H=%d,n=%d) EXACT (full=%.2f us -> k3+q8e=%.2f us)\n",
+                         V8, H8, n, us_full, us_vh);
+        }
+        for (void * p : dev_keep) cudaFree(p);
+        dev_keep.clear();
+    }
+
     // 2-pass argmax_top1_prob (V=262144) parity & timing vs CPU
     {
         constexpr int Vp = 262144;

@@ -251,7 +251,6 @@ inline bool nemochonk_verify_head_env_on() noexcept {
 
 inline uint64_t nemochonk_verify_head_bytes(const GgufFile & g, const NemoChonkConfig & cfg, bool enabled,
                                             NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off) {
-    (void)dense_quant;
     if (!enabled || cfg.vocab < 64 || (cfg.hidden % 256) != 0) return 0u;
     const auto it = g.tensors.find(nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output));
     if (it == g.tensors.end()) return 0u;
@@ -262,7 +261,13 @@ inline uint64_t nemochonk_verify_head_bytes(const GgufFile & g, const NemoChonkC
     const int cols = int(t.ne[0]);
     const int rows = cols > 0 ? int(elems / uint64_t(cols)) : 0;
     if (rows != cfg.vocab || cols != cfg.hidden) return 0u;
-    if (t.type != GGML_Q6_K && t.type != GGML_Q8_0) return 0u;
+    uint32_t eff_type = t.type;
+    if (nemochonk_should_quantize_dense_mat(t.type, rows, cols, dense_quant, false)) {
+        eff_type = (dense_quant == NemoChonkDenseQuant::Q8_0) ? uint32_t(GGML_Q8_0)
+                 : (dense_quant == NemoChonkDenseQuant::Fp8)  ? uint32_t(GGML_MXFP8)
+                                                              : 1018u;
+    }
+    if (eff_type != GGML_Q6_K && eff_type != GGML_Q8_0) return 0u;
     const uint64_t alloc_rows = uint64_t(((cfg.vocab + 15) / 16) * 16);
     const uint64_t h_blk = uint64_t(cfg.hidden / 256);
     const uint64_t scr_bytes = uint64_t(8) * 256u * 16u * 8u;  // kNemoChonkVerifyMax * kTopkChunks * 16 * 8

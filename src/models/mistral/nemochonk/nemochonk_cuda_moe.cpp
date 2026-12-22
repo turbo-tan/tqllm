@@ -1590,19 +1590,13 @@ void NemoChonkCuda::prepare_verify_head(const GgufFile & g, size_t keep_free) {
     if (env && std::string_view(env) == "0") return;
     if (hi != cfg.n_layer || !tqllm::has_mma_m16n8() || !head.p || !head.aux || !head.fmt) return;
     const std::string_view hname(head.fmt->name());
-    const bool is_k6 = (head.fmt->u4h_id() == 7 || hname == "K6T");
-    const bool is_q8 = (head.fmt->u4h_id() == 18 || hname == "Q8ET");
+    const int uid = head.fmt->u4h_id();
+    const bool is_k6 = (uid == 7 || hname == "K6T");
+    const bool is_q8 = (uid == 18 || hname == "Q8ET");
     if (!is_k6 && !is_q8) return;
     const int V = cfg.vocab, H = cfg.hidden;
-    if (V < 64 || head.rows != V || head.cols != H || (H % 256) != 0) return;
-
-    const std::string tname = nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output);
-    const auto it = g.tensors.find(tname);
-    if (it == g.tensors.end()) return;
-    const GgufTensor & t = it->second;
-    const size_t qrow = is_k6 ? (size_t(H / 256) * 210u) : (size_t(H / 32) * 34u);
-    const uint32_t expect_gguf_type = is_k6 ? uint32_t(GGML_Q6_K) : uint32_t(GGML_Q8_0);
-    if (t.type != expect_gguf_type || t.bytes != size_t(V) * qrow) return;
+    const int dq_align = head.fmt->dequant_rows_h_align();
+    if (V < 64 || head.rows != V || head.cols != H || (H % 256) != 0 || dq_align <= 0 || (V % dq_align) != 0) return;
 
     const int alloc_rows = ((V + 15) / 16) * 16;
     const size_t wbytes = size_t(alloc_rows) * size_t(H / 256) * 96u;
@@ -1650,6 +1644,17 @@ void NemoChonkCuda::prepare_verify_head(const GgufFile & g, size_t keep_free) {
         return;
     }
 
+    const int row_chunk = (std::min(V, 16384) / dq_align) * dq_align;
+    if (row_chunk <= 0) return;
+
+    struct DevTmp {
+        void * p = nullptr;
+        ~DevTmp() noexcept { if (p) (void)cudaFree(p); }
+    };
+    DevTmp half_g;
+    nemochonk_check(cudaMalloc(&half_g.p, size_t(row_chunk) * size_t(H) * sizeof(__half)),
+                    "allocating verify head half stage");
+
     uint8_t * w3 = alloc<uint8_t>(wbytes);
     uint8_t * kr = alloc<uint8_t>(abytes);
     uint8_t * scr = alloc<uint8_t>(scr_bytes);
@@ -1660,47 +1665,15 @@ void NemoChonkCuda::prepare_verify_head(const GgufFile & g, size_t keep_free) {
         nemochonk_check(cudaMemsetAsync(kr + size_t(V) * size_t(H / 256) * 20u, 0, atail, s()), "zeroing verify head kr tail");
     }
 
-    struct DevTmp {
-        void * p = nullptr;
-        ~DevTmp() noexcept { if (p) (void)cudaFree(p); }
-    };
-    const int chunk = std::min(V, 32768);
-    DevTmp qraw_g, w8_g, sc_g;
-    nemochonk_check(cudaMalloc(&qraw_g.p, size_t(chunk) * qrow), "allocating verify head raw stage");
-    nemochonk_check(cudaMalloc(&w8_g.p, size_t(chunk) * size_t(H)), "allocating verify head i8 stage");
-    nemochonk_check(cudaMalloc(&sc_g.p, size_t(chunk) * size_t(H / 16) * sizeof(__half)), "allocating verify head sc stage");
-
-    std::vector<char> full_raw;
-    std::unique_ptr<os::ReadFile> rf;
-    const bool direct_disk = !t.make && t.parts.empty() && t.header.empty();
-    if (!direct_disk) {
-        full_raw = g.read(t);
-    } else {
-        const std::string & path = t.file.empty() ? g.path : t.file;
-        rf = std::make_unique<os::ReadFile>(path);
-        if (!rf->ok()) throw std::runtime_error("nemochonk: cannot open GGUF file " + path);
-    }
-    std::vector<char> chunk_raw(direct_disk ? size_t(chunk) * qrow : size_t(0));
-    for (int r0 = 0; r0 < V; r0 += chunk) {
-        const int nr = std::min(chunk, V - r0);
-        const char * src = nullptr;
-        if (direct_disk) {
-            const size_t nbytes = size_t(nr) * qrow;
-            const uint64_t off = t.offset + uint64_t(r0) * uint64_t(qrow);
-            const int64_t got = rf->read_at(chunk_raw.data(), nbytes, off);
-            if (got < 0 || size_t(got) != nbytes) throw std::runtime_error("nemochonk: short verify head GGUF read");
-            src = chunk_raw.data();
-        } else {
-            src = full_raw.data() + size_t(r0) * qrow;
+    for (int r0 = 0; r0 < V; r0 += row_chunk) {
+        const int nr = std::min(row_chunk, V - r0);
+        if (!head.fmt->dequant_rows_h(head, static_cast<__half *>(half_g.p), r0, nr, s())) {
+            throw std::runtime_error("nemochonk: verify head dequant_rows_h failed");
         }
-        nemochonk_check(cudaMemcpyAsync(qraw_g.p, src, size_t(nr) * qrow, cudaMemcpyHostToDevice, s()),
-                        "uploading verify head chunk");
-        if (is_k6) tqllm_cuda::q6k_to_i8(qraw_g.p, static_cast<int8_t *>(w8_g.p), static_cast<__half *>(sc_g.p), nr, H, s());
-        else tqllm_cuda::q8_0_to_i8(qraw_g.p, static_cast<int8_t *>(w8_g.p), static_cast<__half *>(sc_g.p), nr, H, s());
-        tqllm_cuda::k3_from_i8h(static_cast<const int8_t *>(w8_g.p), static_cast<const __half *>(sc_g.p),
-                                w3 + size_t(r0) * size_t(H / 256) * 96u,
-                                kr + size_t(r0) * size_t(H / 256) * 20u,
-                                int64_t(nr) * int64_t(H), s());
+        tqllm_cuda::k3_from_half(static_cast<const __half *>(half_g.p),
+                                 w3 + size_t(r0) * size_t(H / 256) * 96u,
+                                 kr + size_t(r0) * size_t(H / 256) * 20u,
+                                 int64_t(nr) * int64_t(H), s());
         synchronize();
     }
     tqllm_cuda::tile_expert_rows_device(reinterpret_cast<char *>(w3), 1, alloc_rows, H, 12, s());
