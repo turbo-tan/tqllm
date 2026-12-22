@@ -1009,8 +1009,8 @@ int main() {
         check(tr.step(k1, gens_a, slot) == NemoChonkGraphAction::Replay && slot == 0 && tr.live_count() == 1,
               "graph_tracker: 3rd call replays slot 0");
 
-        // Fill > kMaxDecodeGraphs (12 distinct keys): live_count never exceeds kMaxDecodeGraphs (8).
-        for (int i = 2; i <= 12; ++i) {
+        // Fill > kMaxDecodeGraphs (40 distinct keys): live_count never exceeds kMaxDecodeGraphs (32).
+        for (int i = 2; i <= 40; ++i) {
             NemoChonkDecodeGraphKey ki{};
             ki.n = i;
             int s = -1;
@@ -1065,6 +1065,34 @@ int main() {
         tr.invalidate();
         check(tr.invalidations() == 2u,
               "graph_tracker: explicit invalidate when already empty is a no-op");
+
+        // Regression test (p5_json -13%): 6 MTP widths across mqa_splits={8, 0} (12 active keys) must stay resident
+        // without LRU thrashing and zero recaptures when returning to mqa_splits=8.
+        NemoChonkDecodeGraphTracker mix;
+        for (int sp : {8, 0}) {
+            for (int w = 1; w <= 6; ++w) {
+                NemoChonkDecodeGraphKey k{};
+                k.n = w;
+                k.sample = true;
+                k.save_verify = (w > 1);
+                k.mqa_splits = sp;
+                int ms = -1;
+                check(mix.step(k, gens_a, ms) == NemoChonkGraphAction::Warmup, "mix_thrash: warmup");
+                check(mix.step(k, gens_a, ms) == NemoChonkGraphAction::Capture, "mix_thrash: capture");
+            }
+        }
+        check(mix.captures() == 12u, "mix_thrash: 12 initial captures across mqa_splits={8,0}");
+        for (int w = 1; w <= 6; ++w) {
+            NemoChonkDecodeGraphKey k{};
+            k.n = w;
+            k.sample = true;
+            k.save_verify = (w > 1);
+            k.mqa_splits = 8;
+            int ms = -1;
+            check(mix.step(k, gens_a, ms) == NemoChonkGraphAction::Replay,
+                  "mix_thrash: mqa_splits=8 stays resident without eviction after mqa_splits=0");
+        }
+        check(mix.captures() == 12u, "mix_thrash: zero recaptures after split regime switch");
     }
 
     if (fails) {
