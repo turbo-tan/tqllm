@@ -201,10 +201,13 @@ struct MuseEngine final : Engine {
     Buf tokens_;
     Buf xf_, logits_, vlog_;
     Buf amax_, amax_v_, amax_i_, verify_amax_;
+    Buf top16_v_, top16_i_, top16_scr_;
     int * h_pos_ = nullptr;
     uint32_t * h_tokens_ = nullptr;
     uint32_t * h_amax_ = nullptr;
     uint32_t * h_verify_amax_ = nullptr;
+    float * h_top16_v_ = nullptr;
+    uint32_t * h_top16_i_ = nullptr;
     uint32_t * d_verify_amax_map_ = nullptr;
     bool verify_amax_mapped_ready_ = false;
     bool tree_verify_ = false;
@@ -350,8 +353,10 @@ struct MuseEngine final : Engine {
     void forward_batched(const uint32_t * ids, int total_n, const std::vector<BatchSeg> & segs);
     void run(const uint32_t * ids, int n, uint32_t pos, bool head);
     uint32_t read_greedy_amax();
-    uint32_t pick_host_logits(SlotState & st, const float * h, const std::vector<uint32_t> & recent);
-    uint32_t pick(const std::vector<uint32_t> & recent);
+    uint32_t pick_host_logits(SlotState & st, const float * h, const std::vector<uint32_t> & recent, uint32_t sample_pos);
+    uint32_t pick_top16(const SlotState & st, int row, const std::vector<uint32_t> & recent, uint32_t sample_pos) const;
+    uint32_t pick(const std::vector<uint32_t> & recent, uint32_t sample_pos);
+    void read_verify_top16(int n);
 
     // Chunk-image injection seam for M2 muse_input.cpp.
     bool has_active_images_in_range(uint32_t pos, int n) const;

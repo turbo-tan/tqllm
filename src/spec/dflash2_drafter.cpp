@@ -1357,6 +1357,9 @@ void Dflash2Drafter::draft_async(uint32_t anchor, uint32_t pos, int want,
     want = std::min(want, block_ - 1);
     if (want <= 0) return;
     run_lattice(anchor, pos, embed, head, want);
+    if (noise_on_) {
+        tqllm_cuda::dflash_chain_coupled(idx_, score_, want, tok_, noise_seed_, noise_base_, noise_inv_temp_, noise_log_cut_, s_);
+    }
     if (d_drafts_map0) {
         tqllm_cuda::dflash_pack_drafts(anchor, tok_, want, dst_block_dev0, d_drafts_map0, d_block_sysmem_map0, s_);
     } else {

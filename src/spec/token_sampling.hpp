@@ -64,6 +64,11 @@ inline TopDist top_dist(const float * logits16, const uint32_t * ids16, const Sa
     return d;
 }
 
+inline double gumbel(uint64_t key, uint32_t row) {
+    const double u = (double(gumbel_bits(key, row)) + 0.5) * double(kGumbelUnit);
+    return -std::log(-std::log(u));
+}
+
 template<class Rng> uint32_t draw(const TopDist & d, Rng & rng, uint32_t exclude = UINT32_MAX) {
     double total = 0;
     for (int i = 0; i < d.n; ++i) total += d.id[i] == exclude ? 0 : d.p[i];
@@ -74,6 +79,22 @@ template<class Rng> uint32_t draw(const TopDist & d, Rng & rng, uint32_t exclude
     }
     for (int i = d.n - 1; i >= 0; --i) if (d.id[i] != exclude) return d.id[i];
     return d.id[0];
+}
+
+// Deterministic Gumbel-max draw from TopDist using key = gumbel_key(seed, position).
+inline uint32_t draw_keyed(const TopDist & d, uint64_t key) {
+    if (d.n <= 0) return 0u;
+    double best = -std::numeric_limits<double>::infinity();
+    uint32_t bi = d.id[0];
+    for (int i = 0; i < d.n; ++i) {
+        if (d.p[i] <= 0.0) continue;
+        const double v = std::log(d.p[i]) + gumbel(key, d.id[i]);
+        if (v > best || (v == best && d.id[i] < bi)) {
+            best = v;
+            bi = d.id[i];
+        }
+    }
+    return bi;
 }
 
 // Speculative acceptance of n drafts: dist_at(j, recent) is position j's distribution (j = n: the bonus position).
@@ -104,11 +125,6 @@ int accept_drafts(const uint32_t * draft, int n, DistAt && dist_at, Rng & rng, u
 // sample of the prefix's renormalised softmax, and a deterministic function of (seed, position). Speculative acceptance
 // is then a plain comparison: a draft is accepted when it equals the target's draw at its position, which keeps every
 // output token an exact sample whatever the drafter proposed.
-
-inline double gumbel(uint64_t key, uint32_t row) {
-    const double u = (double(gumbel_bits(key, row)) + 0.5) * double(kGumbelUnit);
-    return -std::log(-std::log(u));
-}
 // whole-vocabulary draw: no top-p / top-k cut, every row competes in the Gumbel argmax
 inline bool full_vocab_draw(const SamplingParams & s, int rows) { return s.top_p >= 1.f && (s.top_k <= 0 || s.top_k >= rows); }
 

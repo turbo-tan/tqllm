@@ -261,6 +261,14 @@ void MuseEngine::cleanup_cuda() {
         cudaFreeHost(h_verify_amax_);
         h_verify_amax_ = nullptr;
     }
+    if (h_top16_v_) {
+        cudaFreeHost(h_top16_v_);
+        h_top16_v_ = nullptr;
+    }
+    if (h_top16_i_) {
+        cudaFreeHost(h_top16_i_);
+        h_top16_i_ = nullptr;
+    }
     if (h_tree_dep_) {
         cudaFreeHost(h_tree_dep_);
         h_tree_dep_ = nullptr;
@@ -767,6 +775,8 @@ void MuseEngine::allocate() {
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_amax_), sizeof(uint32_t)));
     ck(cudaHostAlloc(reinterpret_cast<void **>(&h_verify_amax_), max_verify * sizeof(uint32_t),
                      cudaHostAllocMapped | cudaHostAllocPortable));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_v_), max_verify * 16u * sizeof(float)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_i_), max_verify * 16u * sizeof(uint32_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
@@ -822,6 +832,9 @@ void MuseEngine::allocate() {
             amax_v_ = Buf(max_verify * amax_blks * sizeof(float));
             amax_i_ = Buf(max_verify * amax_blks * sizeof(uint32_t));
             verify_amax_ = Buf(max_verify * sizeof(uint32_t));
+            top16_v_ = Buf(max_verify * 16u * sizeof(float));
+            top16_i_ = Buf(max_verify * 16u * sizeof(uint32_t));
+            top16_scr_ = Buf(max_verify * 64u * 16u * 8u);
             if (drafter_) {
                 feat_ = Buf(R * size_t(drafter_->features()) * sizeof(bf16));
                 if (total_remote_taps_ > 0) {
