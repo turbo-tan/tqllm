@@ -9,6 +9,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Muse-Glimmer-1.5:** enable DFlash2 speculative decoding for temperature-sampled generation (linear, tree, and multi-slot batched); a fixed seed now gives different sampled text than 3.7.0 (#353).
 ### Fixed
 - **Qwen4-35B: the first long prompt could run out of memory** on a card with about 16 GB free (#410). Before the last few tokens of the prompt the expert banks filled the card, and the next buffer found no room. They now leave a reserve.
+- **NemoChonk with `--split layer` and `--dense-quant auto`:** all GPUs get the same format, chosen from the free memory of all of them (#371). Before, each GPU chose from its own, so two RTX 50 or DGX Spark GPUs with different free memory could end up with `fp8` and `nvfp4` in one model.
 - **Qwen4-35B: the next message of a chat could run out of memory** on a 24 GB card. A resumed prompt starts with the few tokens that end the kept message; they rebuilt every expert bank that had just been lent, and the MTP layer found no
   room. Seen with 2.9K tokens kept and 18.2K new ones, with the default drafter and with `--drafter mtp`.
 - **Qwen4-35B with `--prompt-cache off` and DFlash2:** a request of about 2K to 4K tokens failed with "QSA indexer tree dpos: invalid query batch". With MTP such a request ran, but its greedy text could differ from

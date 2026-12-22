@@ -103,15 +103,15 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const bool use_mtp = nemochonk_use_mtp(cfg, o);
         const bool use_i8_pf = nemochonk_use_prefill_int8(
             o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
-        const bool mxfp8_native = tqllm_cuda::Fp8Gemm::mxfp8_supported();
-        const bool nvfp4_native = tqllm_cuda::nvfp4_mma_available();
         const NemoChonkVramPlan plan_off = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, NemoChonkDenseQuant::Off);
         const uint64_t eff_margin_est = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t my_fixed_est = std::max(uint64_t(1) << 30, eff_margin_est + plan_off.scratch_per_rank_bytes);
-        const uint64_t my_b_est = fr > my_fixed_est ? uint64_t(fr) - my_fixed_est : 0u;
-        const bool unconstrained_off = (my_b_est * uint64_t(comm->world())) >= (plan_off.non_expert_bytes + plan_off.routed_expert_bytes + plan_off.head_bytes);
-        const NemoChonkDenseQuant dense_quant = nemochonk_resolve_dense_quant(
-            o.dense_quant, mxfp8_native, nvfp4_native, !unconstrained_off);
+        const NemoChonkRankMemory my_mem{fr > my_fixed_est ? uint64_t(fr) - my_fixed_est : 0u,
+                                         tqllm_cuda::Fp8Gemm::mxfp8_supported(), tqllm_cuda::nvfp4_mma_available()};
+        std::vector<NemoChonkRankMemory> rank_mem(size_t(comm->world()));
+        comm->ctl_all_gather(&my_mem, rank_mem.data(), sizeof my_mem);
+        const NemoChonkDenseQuant dense_quant = nemochonk_resolve_split_dense_quant(
+            o.dense_quant, rank_mem, plan_off.non_expert_bytes + plan_off.routed_expert_bytes + plan_off.head_bytes);
         const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, dense_quant);
         const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
@@ -192,7 +192,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
 
 std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t c,
                                                int slots, const EngineOptions & o_in) {
-    return split_nemochonk_engine_rank(g, cfg, c, slots, o_in, split_comm(o_in, "nemochonk-v2"));
+    return split_nemochonk_engine_rank(g, cfg, c, slots, o_in, split_comm(o_in, "nemochonk-v3"));
 }
 
 std::unique_ptr<Engine> split_nemochonk_engine_inproc(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t c,
