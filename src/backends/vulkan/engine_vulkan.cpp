@@ -96,7 +96,8 @@ int meta_int(const GgufFile & f, const std::string & key) {
 
 class VulkanQwen35 final : public Engine {
 public:
-    VulkanQwen35(const std::string & path, uint32_t context) : map_(path) {
+    VulkanQwen35(const std::string & path, uint32_t context, const EngineOptions & opt = {})
+        : map_(path), chunk_(vulkan_resolve_ubatch(opt.ubatch, kChunk)) {
         const GgufFile & f = map_.file();
         const std::string arch = f.str("general.architecture");
         moe_ = arch == "qwen35moe";
@@ -197,7 +198,7 @@ public:
 
             plan_expert_pools(context);
         }
-        const size_t P = kChunk;
+        const size_t P = chunk_;
         ids_ = dev_.host_buffer(P * 4);
         px_ = act(P * hidden_); pn_ = act(P * hidden_); pq_ = act(P * 2 * heads_ * hd_); pk_ = act(P * kv_heads_ * hd_);
         pv2_ = act(P * kv_heads_ * hd_); pao_ = act(P * heads_ * hd_); pqkv_ = act(P * width_); pf_ = act(P * width_);
@@ -235,7 +236,7 @@ public:
         std::memcpy(&next, result_.mapped, 4);
         return next;
     }
-    // prompt tokens at positions pos .. pos + n - 1 without the LM head, kChunk tokens per pass over the weights
+    // prompt tokens at positions pos .. pos + n - 1 without the LM head, up to chunk_ tokens per pass over the weights
     bool prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) override {
         if (tokens.empty()) return true;
         if (pos + tokens.size() > context_) throw std::out_of_range("prefill beyond the context");
@@ -250,8 +251,8 @@ public:
         // the CPU and the new residents trickle in during decode, one layer a step
         const bool in_chunk = replan && tokens.size() >= kReplanInPrompt;
         if (replan && !in_chunk) for (int l = 0; l < layers_; ++l) trickle_.push_back(l);
-        for (size_t at = 0; at < tokens.size(); at += kChunk) {
-            const uint32_t n = uint32_t(std::min<size_t>(kChunk, tokens.size() - at));
+        for (size_t at = 0; at < tokens.size(); ) {
+            const uint32_t n = vulkan_prefill_chunk(chunk_, uint32_t(pos + at), uint32_t(tokens.size() - at));
             for (uint32_t i = 0; i < n; ++i)
                 if (tokens[at + i] >= vocab_) throw std::out_of_range("token id beyond the vocabulary");
             std::memcpy(ids_.mapped, tokens.data() + at, n * 4);
@@ -268,12 +269,14 @@ public:
                 gs[size_t(layers_)]->run();
                 for (auto & c : hot_copy_) if (c) c->wait();
                 moe_steps_ += n;
+                at += n;
                 continue;
             }
             bound_cache(prefill_graphs_, n);
-            auto & g = prefill_graphs_[n];
-            if (!g) g = record_prefill(n);
-            g->run();
+            auto & gs = prefill_graphs_[n];
+            if (gs.empty()) gs = record_prefill_layers(n);
+            for (auto & g : gs) g->run();
+            at += n;
         }
         return true;
     }
@@ -333,10 +336,10 @@ public:
         g->run();
         return profile_table(*g);
     }
-    // GPU time per kernel of one prefill pass over the first min(n, kChunk) tokens at position 0 (dense models)
+    // GPU time per kernel of one prefill pass over the first min(n, chunk_) tokens at position 0 (dense models)
     std::string profile_prefill(const std::vector<uint32_t> & tokens) {
         if (moe_) throw std::invalid_argument("prefill profile: dense models only");
-        const uint32_t n = uint32_t(std::min<size_t>(kChunk, tokens.size()));
+        const uint32_t n = uint32_t(std::min<size_t>(chunk_, tokens.size()));
         reset_state();
         std::memcpy(ids_.mapped, tokens.data(), n * 4);
         const uint32_t in[2] = {0, 0};
@@ -421,12 +424,13 @@ private:
     std::vector<Layer> L_;
     Buffer x_, n_, qg_, kb_, vb_, ao_, qkv_, filt_, zb_, ab_, bb_, go_, g_, u_, logits_, pv_, pi_, result_, step_in_, capture_, part_;
     std::unique_ptr<Graph> head_graph_, body_graph_, capture_graph_;
-    // prompt processing: activations of kChunk tokens, row-major [token][features]
+    // prompt processing: activations of up to kChunk tokens (configurable via -ub), row-major [token][features]
     static constexpr uint32_t kChunk = 512;
+    uint32_t chunk_ = kChunk;
     static constexpr size_t kReplanInPrompt = 128;  // prompts this long re-plan the resident experts inside the chunks
     std::deque<int> trickle_;                        // layers whose resident set is re-planned in the next decode steps
     Buffer ids_, px_, pn_, pq_, pk_, pv2_, pao_, pqkv_, pf_, pz_, pa_, pb_, pgo_, pg_, pu_;
-    std::map<uint32_t, std::unique_ptr<Graph>> prefill_graphs_;
+    std::map<uint32_t, std::vector<std::unique_ptr<Graph>>> prefill_graphs_;
     // the prompt graphs are recorded per chunk length: keep the kGraphLengths most recently used lengths
     static constexpr size_t kGraphLengths = 8;
     std::map<uint32_t, uint64_t> graph_use_;
@@ -1017,28 +1021,45 @@ private:
         if (g) g->wait();
         cpu::expert_combine_batch(y, S.w.data(), int(n), K, H, static_cast<float *>(prt_.mapped), *pool_);
     }
+    void record_prefill_layer(Graph & g, int l, uint32_t n) {
+        auto & L = L_[l];
+        norm(g, px_, pn_, L.attn_norm, hidden_, n, hidden_, hidden_, 1, eps_, 1.f);
+        prefill_mixer(g, L, n);
+        norm(g, px_, pn_, L.post_norm, hidden_, n, hidden_, hidden_, 1, eps_, 1.f);
+        if (L.gate_up.buf.buffer) {
+            matmul(g, L.gate_up, pn_, pg_, n, false, 0, ffn_); g.parallel();
+            matmul(g, L.gate_up, pn_, pu_, n, false, ffn_, ffn_);
+        } else {
+            matmul(g, L.gate, pn_, pg_, n, false); g.parallel();
+            matmul(g, L.up, pn_, pu_, n, false);
+        }
+        const uint32_t sn = uint32_t(ffn_) * n, sg = (sn + 63) / 64;
+        g.dispatch(dev_.pipeline("silu_mul"), {pg_, pu_}, &sn, 4, std::min(sg, 32768u), (sg + 32767) / 32768);
+        matmul(g, L.down, pg_, px_, n, true);
+    }
+    // Split dense prefill into one Graph submission per layer so long-context dispatches stay below OS GPU lockup timeouts.
+    std::vector<std::unique_ptr<Graph>> record_prefill_layers(uint32_t n) {
+        std::vector<std::unique_ptr<Graph>> gs;
+        gs.reserve(size_t(layers_));
+        for (int l = 0; l < layers_; ++l) {
+            auto g = std::make_unique<Graph>(dev_);
+            if (l == 0) {
+                const uint32_t ep[2] = {embed_.cols, embed_.words};
+                g->dispatch(dev_.pipeline(std::string("embed_batch_") + type_suffix(embed_.type)), {embed_.buf, px_, ids_}, ep, sizeof(ep), n);
+            }
+            record_prefill_layer(*g, l, n);
+            g->finish();
+            gs.push_back(std::move(g));
+        }
+        return gs;
+    }
     std::unique_ptr<Graph> record_prefill(uint32_t n, bool profile = false) {
         auto g = std::make_unique<Graph>(dev_);
         if (profile) g->profile();
         const Buffer & emb = embed_.buf;
         const uint32_t ep[2] = {embed_.cols, embed_.words};
         g->dispatch(dev_.pipeline(std::string("embed_batch_") + type_suffix(embed_.type)), {emb, px_, ids_}, ep, sizeof(ep), n);
-        for (int l = 0; l < layers_; ++l) {
-            auto & L = L_[l];
-            norm(*g, px_, pn_, L.attn_norm, hidden_, n, hidden_, hidden_, 1, eps_, 1.f);
-            prefill_mixer(*g, L, n);
-            norm(*g, px_, pn_, L.post_norm, hidden_, n, hidden_, hidden_, 1, eps_, 1.f);
-            if (L.gate_up.buf.buffer) {
-                matmul(*g, L.gate_up, pn_, pg_, n, false, 0, ffn_); g->parallel();
-                matmul(*g, L.gate_up, pn_, pu_, n, false, ffn_, ffn_);
-            } else {
-                matmul(*g, L.gate, pn_, pg_, n, false); g->parallel();
-                matmul(*g, L.up, pn_, pu_, n, false);
-            }
-            const uint32_t sn = uint32_t(ffn_) * n, sg = (sn + 63) / 64;
-            g->dispatch(dev_.pipeline("silu_mul"), {pg_, pu_}, &sn, 4, std::min(sg, 32768u), (sg + 32767) / 32768);
-            matmul(*g, L.down, pg_, px_, n, true);
-        }
+        for (int l = 0; l < layers_; ++l) record_prefill_layer(*g, l, n);
         // the decode graph continues from x_: the last token's hidden state is not needed (the next step re-embeds)
         g->finish();
         return g;
@@ -1137,9 +1158,9 @@ std::vector<float> vulkan_last_logits(Engine & engine) {
 }
 
 std::unique_ptr<Engine> make_vulkan_qwen35_engine(const std::string & weights, const std::string &, uint32_t context, int slots,
-                                                  const EngineOptions &) {
+                                                  const EngineOptions & options) {
     if (slots != 1) throw std::invalid_argument("not built for Vulkan: more than one slot");
-    return std::make_unique<VulkanQwen35>(weights, context);
+    return std::make_unique<VulkanQwen35>(weights, context, options);
 }
 
 }  // namespace tqllm

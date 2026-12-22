@@ -2,6 +2,8 @@
 // The Vulkan engine (engine_vulkan.cpp): dense Qwen3.5 GGUF (Gated DeltaNet + gated attention) with GGUF Q4_K / Q5_K /
 // Q6_K / Q8_0 weights read as stored, FP32 activations, FP16 K/V cache. One token per step; greedy head on the GPU.
 #include "../../engine/engine.hpp"
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -9,6 +11,18 @@
 #include <vector>
 
 namespace tqllm {
+// Resolve -ub / --ubatch-size for Vulkan prefill buffers, clamped to the engine chunk capacity.
+inline uint32_t vulkan_resolve_ubatch(int ubatch, uint32_t max_chunk = 512) {
+    if (ubatch <= 0) return max_chunk;
+    return std::min(max_chunk, uint32_t(ubatch));
+}
+// Bound each prefill submission chunk as attention context grows so individual GPU command buffers stay under OS watchdog limits.
+inline uint32_t vulkan_prefill_chunk(uint32_t base_chunk, uint32_t pos, uint32_t remaining) {
+    uint32_t cap = base_chunk;
+    if (pos >= 32768) cap = std::min(cap, 128u);
+    else if (pos >= 16384) cap = std::min(cap, 256u);
+    return std::min(remaining, std::max(1u, cap));
+}
 // the GGUF is a model this engine serves (dense qwen35, no MTP layers); `why` names what it is not
 bool vulkan_qwen35_supported(const std::filesystem::path & model, std::string * why = nullptr);
 // the logits of the last sampling step of a Vulkan engine (host copy; tools and gates only)

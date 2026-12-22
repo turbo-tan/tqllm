@@ -1,5 +1,6 @@
 // Vulkan backend kernel oracles: every shader against a host FP32 / FP64 reference on random inputs. Exit 77 (skipped)
 // when the machine has no Vulkan GPU. --bench: matvec bandwidth on decode-sized matrices.
+#include "engine_vulkan.hpp"
 #include "dequant.hpp"
 #include "gguf.hpp"
 #include "models/inkling2/loop/inkling2_gguf.hpp"
@@ -1849,6 +1850,16 @@ int main(int argc, char ** argv) {
         test_inkling_attention(*d, true);
         test_gdn(*d);
         test_qsa(*d);
+        expect(vulkan_resolve_ubatch(0) == 512, "ubatch default 512");
+        expect(vulkan_resolve_ubatch(-1) == 512, "ubatch negative default 512");
+        expect(vulkan_resolve_ubatch(256) == 256, "ubatch 256 honored");
+        expect(vulkan_resolve_ubatch(1024) == 512, "ubatch 1024 clamped to 512");
+        expect(vulkan_prefill_chunk(512, 0, 1000) == 512, "prefill chunk pos 0");
+        expect(vulkan_prefill_chunk(512, 8192, 1000) == 512, "prefill chunk pos 8192");
+        expect(vulkan_prefill_chunk(512, 16384, 1000) == 256, "prefill chunk pos 16384 capped at 256");
+        expect(vulkan_prefill_chunk(512, 32768, 1000) == 128, "prefill chunk pos 32768 capped at 128");
+        expect(vulkan_prefill_chunk(256, 32768, 90) == 90, "prefill chunk short tail");
+        expect(vulkan_prefill_chunk(256, 16384, 1000) == 256, "prefill chunk respects smaller -ub");
     } catch (const std::exception & e) {
         std::cerr << "error: " << e.what() << '\n';
         return 1;
