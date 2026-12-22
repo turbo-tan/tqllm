@@ -16,7 +16,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -456,22 +455,23 @@ struct MuseGlimmer15::Impl {
         mx::array ks{0.0f}, vs{0.0f};
         int k_len = 0;
         if (L.is_swa) {
-            // Contiguous ring buffer for SWA layers.
+            // Contiguous ring buffer for SWA layers: position p lives in slot p % win.
             const int win = L.cache_cap;
-            const int write_start = pos0 % win;
-            const int n1 = std::min(n, win - write_start);
-            L.k_cache = mx::slice_update(*L.k_cache, mx::slice(k, {0, 0, 0, 0}, {1, NKV, n1, HD}),
-                                         {0, 0, write_start, 0}, {1, NKV, write_start + n1, HD});
-            L.v_cache = mx::slice_update(*L.v_cache, mx::slice(v, {0, 0, 0, 0}, {1, NKV, n1, HD}),
-                                         {0, 0, write_start, 0}, {1, NKV, write_start + n1, HD});
-            if (n1 < n) {
-                const int n2 = n - n1;
-                L.k_cache = mx::slice_update(*L.k_cache, mx::slice(k, {0, 0, n1, 0}, {1, NKV, n, HD}),
-                                             {0, 0, 0, 0}, {1, NKV, n2, HD});
-                L.v_cache = mx::slice_update(*L.v_cache, mx::slice(v, {0, 0, n1, 0}, {1, NKV, n, HD}),
-                                             {0, 0, 0, 0}, {1, NKV, n2, HD});
-            }
+            auto ring_put = [&](int from, int count, int slot) {
+                L.k_cache = mx::slice_update(*L.k_cache, mx::slice(k, {0, 0, from, 0}, {1, NKV, from + count, HD}),
+                                             {0, 0, slot, 0}, {1, NKV, slot + count, HD});
+                L.v_cache = mx::slice_update(*L.v_cache, mx::slice(v, {0, 0, from, 0}, {1, NKV, from + count, HD}),
+                                             {0, 0, slot, 0}, {1, NKV, slot + count, HD});
+            };
+            auto ring_append = [&] {
+                const int skip = std::max(0, n - win);  // a chunk longer than the ring leaves only its last `win` rows
+                const int slot = (pos0 + skip) % win;
+                const int n1 = std::min(n - skip, win - slot);
+                ring_put(skip, n1, slot);
+                if (skip + n1 < n) ring_put(skip + n1, n - skip - n1, 0);
+            };
             const int swa = cfg.sliding_window;
+            // Rows [start_pos, start_pos + len) in position order; they must all still be in the ring (len <= win).
             auto slice_ring = [&](int start_pos, int len) -> std::pair<mx::array, mx::array> {
                 const int rs = start_pos % win;
                 if (rs + len <= win) {
@@ -490,7 +490,9 @@ struct MuseGlimmer15::Impl {
             };
             // Single-row decode and DFlash2 verify rows: batch-invariant decode_attention_bf16 within first window,
             // and exact per-row window past SWA boundary so n=1 and n<=16 verify match bit for bit.
+            // Appending first is safe here: up to kSwaScratchTail rows overwrite nothing the first row still sees.
             if (n == 1 || (verify_rows && n <= 16)) {
+                ring_append();
                 if (total_end <= swa) {
                     auto att = muse15_bf16(decode_attention_bf16(muse15_f32(q), *L.k_cache, *L.v_cache, attn_scale, total_end));
                     att = mx::reshape(mx::transpose(mx::squeeze(att, 0), {1, 0, 2}), {n, QD});
@@ -510,9 +512,19 @@ struct MuseGlimmer15::Impl {
                 att = mx::reshape(mx::transpose(mx::squeeze(att, 0), {1, 0, 2}), {n, QD});
                 return L.o.apply(muse15_sigmoid_gate(att, gate));
             }
-            const int kv_start = std::max(0, total_end - swa - n + 1);
-            k_len = total_end - kv_start;
-            std::tie(ks, vs) = slice_ring(kv_start, k_len);
+            // Prefill chunk: the first row sees the swa - 1 positions before it, and appending more than kSwaScratchTail + 1
+            // rows overwrites some of them. So read those positions, attend over them + the chunk's own rows, then append.
+            const int prior = std::min(pos0, swa - 1);
+            const int kv_start = pos0 - prior;
+            k_len = prior + n;
+            ks = k;
+            vs = v;
+            if (prior > 0) {
+                auto [kp, vp] = slice_ring(kv_start, prior);
+                ks = mx::concatenate({kp, k}, 2);
+                vs = mx::concatenate({vp, v}, 2);
+            }
+            ring_append();
             auto q_pos = mx::reshape(mx::arange(pos0, total_end, mx::int32), {1, 1, n, 1});
             auto k_pos = mx::reshape(mx::arange(kv_start, total_end, mx::int32), {1, 1, 1, k_len});
             auto diff = mx::subtract(q_pos, k_pos);
