@@ -156,7 +156,7 @@ struct KvBuf {
                     return false;
                 }
             span = want; bytes = n;
-            if (share && device_share != SIZE_MAX) device_share = std::max(device_share, (share + page - 1) / page * page);
+            if (share && device_share != SIZE_MAX) device_share = (share + page - 1) / page * page;
             return true;
         }
         void * q = nullptr;

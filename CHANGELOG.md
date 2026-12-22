@@ -3,6 +3,12 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- **Flash-Next: a growing conversation keeps its K/V on the GPU** (#267, #370; thanks @Biblejustin for the measurements that found it). When a turn made the conversation's K/V buffer larger, its GPU limit stayed at the old size, so old rows
+  went to host memory and the prompt read them over PCIe. RTX 5060 Ti 16 GB, a 45.2K-token conversation: 6.95 s to the first token of the resumed turn, before 10.85 s. The text is the same.
+
 ## 3.7.0 (2026-12-22)
 
 ### New

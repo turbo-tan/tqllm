@@ -133,6 +133,13 @@ int main() {
         kv2.ensure_range_on_device(row, int(32 * mib / row), int(64 * mib / row), int(32 * mib / row));
         check(kv2.device_bytes() == 48 * mib && kv2.host_is_prefix(64 * mib), "#267: the new share bounds the device rows, oldest on the host - device " +
                                                                               std::to_string(kv2.device_bytes() / mib) + " MB");
+        // a larger share left by an earlier prompt's plan does not outlive the growth
+        KvBuf kv3(32 * mib, 64 * mib, true, 32 * mib);
+        kv3.ensure_range_on_device(row, 0, int(8 * mib / row), 0);
+        check(kv3.grow(64 * mib, 8 * mib, 16 * mib), "#267: a kept buffer grows with a share below its old one");
+        for (int l = int(8 * mib / row); l < int(64 * mib / row); l += int(8 * mib / row)) kv3.ensure_range_on_device(row, l, l + int(8 * mib / row), l);
+        check(kv3.device_bytes() == 16 * mib && kv3.host_is_prefix(64 * mib), "#267: the new share replaces a larger old one - device " +
+                                                                              std::to_string(kv3.device_bytes() / mib) + " MB");
     }
     {
         // a share larger than what the device has free (an optimistic plan): writing forward past the free memory must
