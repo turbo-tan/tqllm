@@ -1162,6 +1162,7 @@ void NemoChonkCuda::allocate_state() {
         mtp.d_draft_prob = alloc<float>(1); mtp.h_draft_prob = alloc_host<float>(1);
     }
     if (lo == 0) pinned_embed = alloc_host<float>(C * H);
+    allocate_decode_scratch();
     slab_alloc_active = false;
     slab_cursor.close_slab();
     active_slab_base = nullptr;

@@ -170,7 +170,10 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
                 project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
             }
             if (greedy_in_graph) {
-                common::argmax_finite_rows(scores, cfg.vocab, n, next_token, s());
+                const bool use_2p = n <= kNemoChonkVerifyMax;
+                common::argmax_finite_rows_2pass(scores, cfg.vocab, n, next_token,
+                                                 use_2p ? argmax_scratch_v : nullptr,
+                                                 use_2p ? argmax_scratch_i : nullptr, s());
                 nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(n) * sizeof(int),
                                                 cudaMemcpyDeviceToHost, s()), "reading graphed next tokens");
             }

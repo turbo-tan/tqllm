@@ -157,6 +157,106 @@ __global__ void argmax_k(const float * x, int n, int * out) {
     }
     if (threadIdx.x == 0) *out = bi[0];
 }
+
+__device__ __forceinline__ bool finite_better(float av, int ai, float bv, int bi) {
+    return ai >= 0 && (bi < 0 || av > bv || (av == bv && ai < bi));
+}
+
+template <bool VEC4>
+__global__ void __launch_bounds__(256) argmax_finite_p1_k(
+        const float * __restrict__ x, int n, float * __restrict__ sv, int * __restrict__ si) {
+    const int row = int(blockIdx.y);
+    const float * xr = x + size_t(row) * size_t(n);
+    float bv = -INFINITY;
+    int bi = -1;
+    if constexpr (VEC4) {
+        const int n4 = n >> 2;
+        const float4 * x4 = reinterpret_cast<const float4 *>(xr);
+        for (int i4 = int(blockIdx.x) * 256 + int(threadIdx.x); i4 < n4;
+             i4 += tqllm_cuda::common::kArgmax2PassBlocks * 256) {
+            const float4 v4 = x4[i4];
+            const int base = i4 << 2;
+            const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float xi = vals[j];
+                if (isfinite(xi) && finite_better(xi, base + j, bv, bi)) {
+                    bv = xi;
+                    bi = base + j;
+                }
+            }
+        }
+    } else {
+        for (int i = int(blockIdx.x) * 256 + int(threadIdx.x); i < n;
+             i += tqllm_cuda::common::kArgmax2PassBlocks * 256) {
+            const float xi = xr[i];
+            if (isfinite(xi) && finite_better(xi, i, bv, bi)) {
+                bv = xi;
+                bi = i;
+            }
+        }
+    }
+    const int lane = int(threadIdx.x) & 31;
+    const int warp = int(threadIdx.x) >> 5;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (finite_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sbv[8];
+    __shared__ int sbi[8];
+    if (lane == 0) { sbv[warp] = bv; sbi[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < 8) ? sbv[lane] : -INFINITY;
+        bi = (lane < 8) ? sbi[lane] : -1;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (finite_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) {
+            const int out_idx = row * tqllm_cuda::common::kArgmax2PassBlocks + int(blockIdx.x);
+            sv[out_idx] = bv;
+            si[out_idx] = bi;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(tqllm_cuda::common::kArgmax2PassBlocks) argmax_finite_p2_k(
+        const float * __restrict__ sv, const int * __restrict__ si, int * __restrict__ out) {
+    const int row = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    constexpr int NWARPS = tqllm_cuda::common::kArgmax2PassBlocks >> 5;
+    const int idx = row * tqllm_cuda::common::kArgmax2PassBlocks + tid;
+    float bv = sv[idx];
+    int bi = si[idx];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (finite_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sbv[NWARPS];
+    __shared__ int sbi[NWARPS];
+    if (lane == 0) { sbv[warp] = bv; sbi[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < NWARPS) ? sbv[lane] : -INFINITY;
+        bi = (lane < NWARPS) ? sbi[lane] : -1;
+#pragma unroll
+        for (int o = (NWARPS >> 1); o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (finite_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) out[row] = bi;
+    }
+}
 }  // namespace
 
 void mv_f32(const float * w, const float * x, float * y, int rows, int cols, int n, cudaStream_t s) {
@@ -213,6 +313,23 @@ void argmax_finite_rows(const float * x, int n, int rows, int * out, cudaStream_
     if (rows <= 0 || n <= 0) return;
     argmax_k<true><<<rows, 1024, 0, s>>>(x, n, out);
     check_launch("common kernel: ");
+}
+void argmax_finite_rows_2pass(const float * x, int n, int rows, int * out,
+                              float * scratch_v, int * scratch_i, cudaStream_t s) {
+    if (rows <= 0 || n <= 0) return;
+    if (n < 16384 || !scratch_v || !scratch_i) {
+        argmax_finite_rows(x, n, rows, out, s);
+        return;
+    }
+    const dim3 g1{unsigned(kArgmax2PassBlocks), unsigned(rows)};
+    if ((n & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0) {
+        argmax_finite_p1_k<true><<<g1, 256, 0, s>>>(x, n, scratch_v, scratch_i);
+    } else {
+        argmax_finite_p1_k<false><<<g1, 256, 0, s>>>(x, n, scratch_v, scratch_i);
+    }
+    check_launch("common argmax_finite_p1: ");
+    argmax_finite_p2_k<<<rows, kArgmax2PassBlocks, 0, s>>>(scratch_v, scratch_i, out);
+    check_launch("common argmax_finite_p2: ");
 }
 }  // namespace tqllm_cuda::common
 

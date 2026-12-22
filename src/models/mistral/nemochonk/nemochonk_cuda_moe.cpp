@@ -1331,10 +1331,22 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
                          (n <= kNemoChonkCpuSmallMax || (is_prefill && bank->slots(mi) < E));
 
     // 1. Pre-mixer shortcut readout + router + latent_down (MUST read streams_buf before mixer writes it!)
+    const bool trace_blk = nc_trace_on();
     const bool sc_h = w.moe_pre_fused.p ? mat_wants_half(w.moe_pre_fused, n)
                                         : (mat_wants_half(w.router, n) || mat_wants_half(w.latent_down, n));
-    nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
-                                    sc_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
+    const bool attn_h = mixer_wants_half(w, n);
+    const bool used_dual_read = !is_prefill && !trace_blk && n <= kNemoChonkVerifyMax && mixer_in_half &&
+                                w.ffn_pre_exp_norm && w.attn_norm;
+    if (used_dual_read) {
+        nemochonk_cuda::hc_read_rmsnorm_dual(
+            streams_buf,
+            w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf, sc_h ? input_half : nullptr,
+            w.hc_attn_read, w.attn_norm, x_buf, attn_h ? mixer_in_half : nullptr,
+            H, cfg.rms_eps, n, s());
+    } else {
+        nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
+                                        sc_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
+    }
     const float * rl_p = route_logits;
     const float * lat_p = lat_buf;
     if (w.moe_pre_fused.p) {
@@ -1367,7 +1379,6 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
         }
     }
 
-    const bool trace_blk = nc_trace_on();
     const bool lu_stream_safe = (!w.latent_up.fmt && n <= 8) ||
                                 (w.latent_up.fmt && mat_wants_half(w.latent_up, n));
     const bool x3_routed = (w.latent_up.type == GGML_X3) ||
@@ -1422,12 +1433,21 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     };
     const unsigned long long h_pre = trace_blk ? dev_hash(streams_buf + tr_off, size_t(cfg.hc_mult) * size_t(H)) : 0ull;
     // 2. Enqueue Mixer + residual write + Shared Expert on main GPU stream IMMEDIATELY
-    run_mixer(w, pos, n, save_verify, d_pos, dsa_plan);
+    const bool fuse_post_mixer = (cfg.n_expert_shared > 0 && !trace_blk);
+    run_mixer(w, pos, n, save_verify, d_pos, dsa_plan,
+              /*pre_normed=*/used_dual_read, /*pre_attn_h=*/attn_h ? mixer_in_half : nullptr,
+              /*skip_hc_write=*/fuse_post_mixer);
     const unsigned long long h_mix = trace_blk ? dev_hash(streams_buf + tr_off, size_t(cfg.hc_mult) * size_t(H)) : 0ull;
     if (cfg.n_expert_shared > 0) {
         const bool sh_h = mat_wants_half(w.shared_up, n);
-        nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
-                                        sh_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
+        if (fuse_post_mixer) {
+            nemochonk_cuda::hc_write_and_read_rmsnorm(
+                streams_buf, y_buf, w.hc_attn_mix, w.hc_attn_write,
+                w.hc_ffn_read, w.ffn_norm, x_buf, sh_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
+        } else {
+            nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
+                                            sh_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
+        }
         run_2mat_ffn(w.shared_up, w.shared_down, shared_buf, n, sh_h ? input_half : nullptr);
     }
     if (trace_blk) {
@@ -1442,12 +1462,17 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     }
 
     // 4. shared + routed -> residual write
-    float * ffn_total = routed_out_buf;
-    if (cfg.n_expert_shared > 0) {
-        common::add(shared_buf, routed_out_buf, n * H, s());
-        ffn_total = shared_buf;
+    if (cfg.n_expert_shared > 0 && !trace_blk) {
+        nemochonk_cuda::hc_write_inplace_add2(streams_buf, shared_buf, routed_out_buf,
+                                             w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
+    } else {
+        float * ffn_total = routed_out_buf;
+        if (cfg.n_expert_shared > 0) {
+            common::add(shared_buf, routed_out_buf, n * H, s());
+            ffn_total = shared_buf;
+        }
+        nemochonk_cuda::hc_write_inplace(streams_buf, ffn_total, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
     }
-    nemochonk_cuda::hc_write_inplace(streams_buf, ffn_total, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
     if (n == 1 && !is_prefill && nc_trace_on()) {
         std::vector<uint16_t> db(size_t(K) * size_t(L));
         std::vector<float> st(size_t(cfg.hc_mult) * size_t(H));
@@ -1494,6 +1519,12 @@ void NemoChonkCuda::enable_dual_stream_moe() {
         expert_act_dec_h = reinterpret_cast<__half *>(expert_up_dec_b);
         expert_lu_half = alloc<__half>(size_t(kNemoChonkVerifyMax) * L);
     }
+}
+
+void NemoChonkCuda::allocate_decode_scratch() {
+    if (!mixer_in_half) mixer_in_half = alloc<__half>(size_t(kNemoChonkVerifyMax) * size_t(cfg.hidden));
+    if (!argmax_scratch_v) argmax_scratch_v = alloc<float>(size_t(kNemoChonkVerifyMax) * size_t(common::kArgmax2PassBlocks));
+    if (!argmax_scratch_i) argmax_scratch_i = alloc<int>(size_t(kNemoChonkVerifyMax) * size_t(common::kArgmax2PassBlocks));
 }
 
 
