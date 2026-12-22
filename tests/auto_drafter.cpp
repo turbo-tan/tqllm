@@ -8,14 +8,18 @@ static void check(bool ok, const char * what) { std::printf("%s %s\n", ok ? "ok 
 
 int main() {
     using tqllm::auto_drafter_wanted;
-    check(auto_drafter_wanted("qwen4exp", false, false, false, 1, false), "qwen4exp, one user: DFlash2 by default");
-    check(!auto_drafter_wanted("qwen4exp", true, false, false, 1, false), "-md given: kept");
-    check(!auto_drafter_wanted("qwen4exp", false, true, false, 1, false), "--mtp given: kept");
-    check(!auto_drafter_wanted("qwen4exp", false, false, true, 1, false), "--no-auto-draft");
-    check(!auto_drafter_wanted("qwen4exp", false, false, false, 4, false), "--np 4: MTP drafts several sequences");
-    check(!auto_drafter_wanted("qwen4exp", false, false, false, 1, true), "FITQ: no external drafter");
-    check(!auto_drafter_wanted("qwen35", false, false, false, 1, false), "other architectures: none");
-    const auto * f = tqllm::auto_drafter_for("qwen4exp");
+    check(auto_drafter_wanted("qwen4exp", 2048, false, false, false, 1, false), "qwen4exp, one user: DFlash2 by default");
+    check(!auto_drafter_wanted("qwen4exp", 2048, true, false, false, 1, false), "-md given: kept");
+    check(!auto_drafter_wanted("qwen4exp", 2048, false, true, false, 1, false), "--mtp given: kept");
+    check(!auto_drafter_wanted("qwen4exp", 2048, false, false, true, 1, false), "--no-auto-draft");
+    check(!auto_drafter_wanted("qwen4exp", 2048, false, false, false, 4, false), "--np 4: MTP drafts several sequences");
+    check(!auto_drafter_wanted("qwen4exp", 2048, false, false, false, 1, true), "FITQ: no external drafter");
+    check(!auto_drafter_wanted("qwen35", 2048, false, false, false, 1, false), "other architectures: none");
+    // #323: Flash-Next is qwen4exp too (hidden 2560); the 35B drafter (hidden 2048) made tqserve exit after the whole load
+    check(!auto_drafter_wanted("qwen4exp", 2560, false, false, false, 1, false), "Flash-Next (qwen4exp, hidden 2560): no 35B drafter");
+    check(!auto_drafter_wanted("qwen4exp", 0, false, false, false, 1, false), "width unknown: no drafter");
+    check(tqllm::auto_drafter_arch_known("qwen4exp") && !tqllm::auto_drafter_arch_known("qwen35"), "architectures with a drafter");
+    const auto * f = tqllm::auto_drafter_for("qwen4exp", 2048);
     check(f && std::string(f->sha256).size() == 64 && f->bytes > 0, "qwen4exp entry has a sha256 and a size");
     const auto c = tqllm::auto_drafter_candidates("/m/q/Qwen4-35B-A3B-TQT.gguf", *f, "/c");
     check(c.size() == 3 && c[0] == "/m/q/drafters/Qwen4-35B-A3B-DFlash2-Q8_0.gguf" &&
