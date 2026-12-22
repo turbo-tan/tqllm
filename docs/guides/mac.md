@@ -39,6 +39,14 @@ path or a Hugging Face `owner/repo` / `owner/repo/file.gguf`. `tqllm claude`, `t
 the agent pointed at the server, and start the server first when none is running (`tqllm stop` ends it). To build by hand instead,
 follow the steps below.
 
+**Choosing a downloaded model.** When `tqllm`, `tqllm serve` or `tqllm claude | codex | opencode` has to start the
+server in a terminal and no `--model` is given, it lists the models already in `~/.cache/tqllm/models` (GGUF files and
+MLX folders), each with its size and the drafter found beside it by name (`Qwen4-35B-A3B-DFlash2` for
+`Qwen4-35B-A3B-MLX-mxfp4`, `Muse-Glimmer-1.5-30B-assistant` for `Muse-Glimmer-1.5-30B-MLX-q4`), plus the default
+download, and serves the one you pick with its drafter. The pick is remembered (`~/.cache/tqllm/last_model.json`) and
+preselected next time; Enter takes it. `tqllm models` prints the list. Scripts and pipes (no terminal), `--model`,
+`--qsa`, and a server already running on the port skip the question and behave as before.
+
 ## What you need
 
 - macOS on Apple Silicon, Xcode command line tools, CMake 3.25 or newer.
