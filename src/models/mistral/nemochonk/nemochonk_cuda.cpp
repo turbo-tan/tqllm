@@ -46,6 +46,7 @@ void NemoChonkCuda::validate(const uint32_t * ids, uint32_t pos, size_t n) const
 void NemoChonkCuda::synchronize() {
     nemochonk_check(cudaGetLastError(), "launching CUDA kernels");
     nemochonk_check(cudaStreamSynchronize(s()), "synchronizing CUDA stream");
+    graph_pos_pending = false;
     check_expert_slots();
 }
 
@@ -227,7 +228,9 @@ int NemoChonkCuda::lend_device_memory(size_t bytes) {
         free_b = device_free_bytes();
     }
     if (free_b >= bytes) return 0;
-    return banks().lend(bytes);
+    const int lent = banks().lend(bytes);
+    require_usable();
+    return lent;
 }
 
 BankOwner & NemoChonkCuda::banks() {
@@ -1098,15 +1101,15 @@ bool NemoChonkCuda::spec_advance() {
 
 void NemoChonkCuda::log_host_tier_profile() const {
     if (!debug_on("profile")) return;
-    if (decode_graphs.tracker.captures() > 0 || decode_graphs.tracker.replays() > 0 ||
-        decode_graphs.tracker.invalidations() > 0) {
+    const auto gs = decode_graph_stats();
+    if (gs.captures > 0 || gs.replays > 0 || gs.invalidations > 0) {
         std::fprintf(stderr,
                      "nemochonk[decode_graph]: blocks %d..%d captures=%llu replays=%llu invalidations=%llu live=%zu\n",
                      lo, hi - 1,
-                     static_cast<unsigned long long>(decode_graphs.tracker.captures()),
-                     static_cast<unsigned long long>(decode_graphs.tracker.replays()),
-                     static_cast<unsigned long long>(decode_graphs.tracker.invalidations()),
-                     decode_graphs.tracker.live_count());
+                     static_cast<unsigned long long>(gs.captures),
+                     static_cast<unsigned long long>(gs.replays),
+                     static_cast<unsigned long long>(gs.invalidations),
+                     gs.live_execs);
     }
     if (!host_tier || !host_tier_enabled_in_bank) return;
     const auto ix = host_tier->index_stats();
@@ -1253,6 +1256,7 @@ void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
     const size_t need = size_t(n) * size_t(seq_len);
     if (need <= dsa_idx_scores_cap) return;
     clear_decode_graphs();
+    require_usable();
     const bool lazy_kv = dsa_kv.lazy() || dsa_ik_kv.lazy();
     const size_t alloc_n = nemochonk_indexer_scores_elems(n, seq_len, capacity, chunk, kNemoChonkIdxChunk, lazy_kv);
     if (dsa_idx_scores_mem) {
