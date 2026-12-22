@@ -131,7 +131,21 @@ void capture_graph_empty_launch_error_aux_and_stream0_abort() {
     }
     expect(threw_empty && stream_is_idle(f.main_s), "empty capture throws GraphCaptureError and leaves stream idle");
 
-    // 2. Unchecked invalid kernel launch on main stream ONLY (no unjoined aux) is caught by capture-body error check.
+    // 2. Pre-existing CUDA error before capture_graph() is reported as pre-existing without running body.
+    {
+        int body_ran = 0;
+        k_add_inplace<<<1, 0, 0, f.main_s>>>(f.d_out, 1, DeviceFixture::kN);
+        bool threw_pre = false;
+        try {
+            (void) tqllm::capture_graph(f.main_s, [&] { ++body_ran; f.run_scale(1); });
+        } catch (const tqllm::GraphCaptureError & e) {
+            threw_pre = (std::strstr(e.what(), "pre-existing error") != nullptr);
+        }
+        expect(threw_pre && body_ran == 0 && stream_is_idle(f.main_s),
+               "capture_graph reports pre-existing error without blaming capture body");
+    }
+
+    // 3. Unchecked invalid kernel launch on main stream ONLY (no unjoined aux) is caught by capture-body error check.
     bool threw_launch = false;
     try {
         (void) tqllm::capture_graph(f.main_s, [&] {
@@ -219,6 +233,29 @@ void preexisting_launch_error_propagates_outside_fallback() {
     }
     expect(threw && fatal_calls == 1 && capture_calls == 0 && eager_calls == 0 && runner.plan().live_count() == 0,
            "pre-existing synchronous launch error propagates outside fallback without running capture or eager");
+
+    // 2. Unchecked invalid launch inside prepare_capture_fn() returning normally must also propagate outside fallback.
+    {
+        int prep_fatal = 0, prep_cap = 0, prep_eager = 0;
+        tqllm::GraphRunnerHooks phooks{};
+        phooks.tag = "test_prep_err";
+        phooks.log_fallback = false;
+        phooks.on_fatal_drain = [&] { ++prep_fatal; };
+        tqllm::FullStepGraphRunner<int, uint64_t> prunner(pol, phooks);
+        bool threw_prep = false;
+        try {
+            (void) prunner.run_custom(
+                f.main_s, 1, 0u, 1u,
+                [&] { k_add_inplace<<<1, 0, 0, f.main_s>>>(f.d_out, 1, DeviceFixture::kN); },
+                [&](uint32_t) { ++prep_cap; f.run_scale(1); },
+                [&](auto && go, bool) { go(); },
+                [&] { ++prep_eager; f.run_scale(1); });
+        } catch (const std::runtime_error & e) {
+            threw_prep = (std::strstr(e.what(), "after prepare_capture") != nullptr);
+        }
+        expect(threw_prep && prep_fatal == 1 && prep_cap == 0 && prep_eager == 0 && prunner.plan().live_count() == 0,
+               "unchecked launch error inside prepare_capture_fn propagates outside fallback");
+    }
 }
 
 void full_step_warmup_capture_replay_and_epoch_invalidation() {
@@ -566,6 +603,97 @@ void multi_gpu_cross_device_aux_abort_and_drain() {
     cudaSetDevice(0);
 }
 
+void full_step_try_replay_dynamic_cap_and_run_custom() {
+    DeviceFixture f;
+    tqllm::GraphCachePolicy pol{};
+    pol.max_slots = 4;
+    pol.warmup_hits = 0;
+    pol.disable_on_failure = true;
+    int disable_calls = 0;
+    tqllm::GraphRunnerHooks hooks{};
+    hooks.tag = "test_custom";
+    hooks.log_fallback = false;
+    hooks.on_disable = [&] { ++disable_calls; };
+    tqllm::FullStepGraphRunner<int, uint64_t> runner(pol, hooks);
+
+    // 1. run_custom runs prepare_capture_fn outside capture and passes was_captured=true on capture, false on replay.
+    int prep_calls = 0, cap_launches = 0, rep_launches = 0;
+    auto do_key = [&](int k, int bias) {
+        return runner.run_custom(
+            f.main_s, k, 1u, 1u,
+            [&] {
+                ++prep_calls;
+                expect(stream_is_idle(f.main_s), "prepare_capture_fn runs outside stream capture");
+            },
+            [&](uint32_t) { f.run_scale(k); },
+            [&](auto && go, bool was_captured) {
+                f.set_bias(bias);
+                if (was_captured) ++cap_launches;
+                else ++rep_launches;
+                go();
+            },
+            [&] { f.run_scale(999); });
+    };
+
+    for (int k = 1; k <= 4; ++k) {
+        expect(do_key(k, k * 10) && f.matches(f.read_out(), k, k * 10), "run_custom captures key");
+    }
+    expect(prep_calls == 4 && cap_launches == 4 && rep_launches == 0 && runner.plan().live_count() == 4,
+           "run_custom captured 4 keys");
+
+    // 2. try_replay fast path hits key 1 (making it MRU) and misses unknown key / wrong epoch without mutating cache.
+    int try_launches = 0;
+    const bool hit1 = runner.try_replay(f.main_s, 1, 1u, [&](auto && go) {
+        ++try_launches;
+        f.set_bias(77);
+        go();
+    });
+    expect(hit1 && try_launches == 1 && f.matches(f.read_out(), 1, 77), "try_replay launches cached key 1");
+    expect(!runner.try_replay(f.main_s, 1, 2u, [&](auto && go) { go(); }), "try_replay misses on epoch mismatch");
+    expect(runner.plan().live_count() == 4, "try_replay epoch mismatch leaves cache untouched");
+
+    const uint64_t replays_before_seg = runner.stats().replays;
+    bool threw_seg = false;
+    try {
+        (void) runner.try_replay(f.main_s, 1, 1u, [&](auto && go) { go(); }, /*expected_segs=*/2u);
+    } catch (const std::logic_error &) {
+        threw_seg = true;
+    }
+    expect(threw_seg && runner.stats().replays == replays_before_seg,
+           "try_replay rejects mismatched segment count without mutating replay stats");
+
+    // Replay key 4 via run_custom -> launch_fn receives was_captured=false, prepare_capture_fn not called.
+    expect(do_key(4, 88) && f.matches(f.read_out(), 4, 88) && prep_calls == 4 && rep_launches == 1,
+           "run_custom replay skips prepare_capture_fn and passes was_captured=false");
+
+    // 3. Dynamic set_max_slots(2) drains and evicts LRU keys 2 & 3, keeping MRU keys 1 & 4.
+    runner.set_max_slots(f.main_s, 2u);
+    expect(runner.plan().live_count() == 2, "set_max_slots(2) trimmed live slots to 2");
+    expect(!runner.try_replay(f.main_s, 2, 1u, [&](auto && go) { go(); }) &&
+               !runner.try_replay(f.main_s, 3, 1u, [&](auto && go) { go(); }),
+           "set_max_slots evicted LRU keys 2 and 3");
+    expect(runner.try_replay(f.main_s, 1, 1u, [&](auto && go) { f.set_bias(5); go(); }) &&
+               f.matches(f.read_out(), 1, 5),
+           "MRU key 1 survived set_max_slots trim");
+    expect(runner.try_replay(f.main_s, 4, 1u, [&](auto && go) { f.set_bias(6); go(); }) &&
+               f.matches(f.read_out(), 4, 6),
+           "MRU key 4 survived set_max_slots trim");
+
+    // 4. Exception inside prepare_capture_fn triggers disable_on_failure, on_disable, and eager fallback without capture.
+    int cap_body_calls = 0, eager_calls = 0;
+    f.set_bias(9);
+    const bool ok5 = runner.run_custom(
+        f.main_s, 5, 1u, 1u,
+        [&] { throw tqllm::GraphCaptureError(cudaErrorMemoryAllocation, "prepare_capture OOM"); },
+        [&](uint32_t) { ++cap_body_calls; f.run_scale(5); },
+        [&](auto && go, bool) { go(); },
+        [&] { ++eager_calls; f.run_scale(5); });
+    expect(!ok5 && cap_body_calls == 0 && eager_calls == 1 && disable_calls == 1 &&
+               runner.disabled() && runner.plan().live_count() == 0 && stream_is_idle(f.main_s),
+           "prepare_capture_fn failure disables runner, clears slots, and runs eager fallback");
+    expect(f.matches(f.read_out(), 5, 9), "prepare_capture_fn eager fallback output exact");
+}
+
 }  // namespace
 
 int main() {
@@ -581,6 +709,7 @@ int main() {
         {"per_layer_runner_move_aux_abort_disable_and_epoch", per_layer_runner_move_aux_abort_disable_and_epoch},
         {"fatal_drain_invokes_hook_and_rethrows", fatal_drain_invokes_hook_and_rethrows},
         {"multi_gpu_cross_device_aux_abort_and_drain", multi_gpu_cross_device_aux_abort_and_drain},
+        {"full_step_try_replay_dynamic_cap_and_run_custom", full_step_try_replay_dynamic_cap_and_run_custom},
     };
     int failed = 0;
     for (const auto & c : cases) {
