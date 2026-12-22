@@ -80,6 +80,24 @@ int main() {
         const int long_prompt = tqllm::fit_tier_chunks(tier, 3500, available, alloc, release);
         if (long_prompt != 0 || shmem != 6000) { std::fprintf(stderr, "FAIL 64 GB scope, long prompt: %d chunks, shmem %llu (want 0, 6000)\n", long_prompt, (unsigned long long) shmem); ++failures; }
     }
+    {   // --vram-budget lives as long as its holder: not after a failed load, and not into the next model
+        using tqllm::VramBudget;
+        static int started = 0;
+        tqllm::on_vram_ceiling() = [] { if (!tqllm::vram_ceiling()) ++started; };
+        try { VramBudget b(5 * GiB); expect(tqllm::vram_ceiling(), 5 * GiB, "budget set"); throw 1; } catch (int) {}
+        expect(tqllm::vram_ceiling(), 0, "a failed load gives the budget up");
+        { VramBudget none(0); expect(tqllm::vram_ceiling(), 0, "no budget"); }
+        expect(started, 1, "the memory in use is read once, before the budget counts");
+        auto a = std::make_unique<VramBudget>(8 * GiB), b = std::make_unique<VramBudget>(6 * GiB), c = std::make_unique<VramBudget>(8 * GiB);
+        expect(tqllm::vram_ceiling(), 6 * GiB, "the lowest budget counts");
+        a.reset(); expect(tqllm::vram_ceiling(), 6 * GiB, "one model gone");
+        b.reset(); expect(tqllm::vram_ceiling(), 8 * GiB, "the other budget is back");
+        expect(tqllm::size_under_ceiling(24 * GiB), 8 * GiB, "a card looks as large as the budget");
+        c.reset(); expect(tqllm::vram_ceiling(), 0, "all gone");
+        expect(tqllm::size_under_ceiling(24 * GiB), 24 * GiB, "the whole card");
+        expect(tqllm::room_under(0, 300), SIZE_MAX, "no ceiling: no limit");
+        tqllm::on_vram_ceiling() = nullptr;
+    }
     if (failures) return 1;
     std::puts("device_free: ok");
     return 0;

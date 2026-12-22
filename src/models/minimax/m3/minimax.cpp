@@ -115,7 +115,8 @@ public:
             for (const auto & [n, t] : meta_.tensors) if (minimax_resident(n)) base += size_t(t.bytes) / size_t(W_);
             if (!draft.empty()) for (const auto & [n, t] : gguf_open(draft).tensors) base += size_t(t.bytes);
             base += kMiniMaxHostReserve;
-            const size_t avail = mem_available();
+            size_t avail = mem_available();  // 0: unknown
+            if (avail) avail = std::max<size_t>(1, std::min(avail, tqllm::vram_room_bytes()));
             const bool drafting = !draft.empty();
             auto kv_of = [&](size_t elem) { return L_.size() * minimax_kv_layer_bytes(context_, hkl_, hd_, idim_, elem); };
             // the largest prefill chunk whose activations fit beside the rest (8192 .. 1024: every chunk reconstructs each
@@ -792,8 +793,7 @@ private:
         size_t stack = 0;
         for (size_t l = size_t(dense_lead_); l < L_.size(); ++l)
             for (const char * pj : kGlmExpertProjection) stack += size_t(tensor("blk." + std::to_string(l) + "." + pj).bytes) / size_t(W_);
-        size_t free = tqllm::driver_free_bytes();
-        if (integrated_) free = std::min(std::max(free, mem_available()), tqllm::vram_room_bytes());  // a GB10's free memory leaves out the reclaimable page cache
+        const size_t free = tqllm::device_free_bytes();
         // a GB10 shares its memory with the host: keep kMiniMaxHostReserve for it; a discrete card keeps 2 GB
         // after the dense weights are in, an FP16 KV cache the early guard allowed may leave too little for the experts:
         // FP8 then, as the early guard does for contexts that do not fit (GB10 32K: 99 GiB of experts, 99 free)

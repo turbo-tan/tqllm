@@ -609,6 +609,8 @@ int main(int argc, char ** argv) {
         if (state_port && state_port == port && (state_host == host || state_host == "0.0.0.0" || host == "0.0.0.0"))
             throw std::invalid_argument("--state-listen must not be the API address");
 
+        // the pictures' encoder and the embedding model load without a tqllm::Model, so the limit starts here
+        const tqllm::VramBudget vram_budget(size_t(std::max(0L, engine.vram_budget_mb)) << 20);
         std::cerr << "tqserve: loading model from " << model_path << "\n";
         tqllm::Tokenizer tokenizer;
         tokenizer.load(tokenizer_path);
