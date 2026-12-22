@@ -738,7 +738,7 @@ struct MixedExpertCache::State {
             if (active == victim->first) active = -1;
             if (tqllm::debug_on("mem") && counters.drops_oom < 8) {
                 size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
-                std::fprintf(stderr, "CACHE oom: %.1f MB for layer %d failed with %.0f MB free, dropping layer %d's bank\n",
+                std::fprintf(stderr, "CACHE oom: %.1f MB for layer %d do not fit with %.0f MB free, dropping layer %d's bank\n",
                              bytes / 1048576.0, protect, fr / 1048576.0, victim->first);
             }
             if (tier && !tier_prefetch) {
