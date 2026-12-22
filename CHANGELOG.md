@@ -8,11 +8,12 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ### New
 - **Muse-Glimmer-1.5, faster drafting:** with a DFlash2 drafter and `--np 1`, each step now checks a small tree of draft candidates instead of one chain (#300, #349; thanks @RM384 for the report and the retests). Greedy text stays identical to plain decoding. RTX 3090, TQT4 with the Q8_0 drafter, one greedy request of 350 tokens, before and after this change: prose 73.4 -> 80.9 and 70.5 -> 74.3 tok/s, code 151.9 -> 166.7 tok/s decode. `--draft-max N` caps the draft length and `--no-tree` goes back to one chain. RTX 30 and newer; a V100 keeps the single chain.
 - **Muse-Glimmer-1.5, more files:** the GSQ-RCO GGUFs (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S) and their DFlash2 drafter (#322, #338, #341, #342), and Meta's INT4 `mmproj` and Q4_K drafter GGUFs (#279, #346; thanks @gdevenyi). `tqserve` also finds an `mmproj` file next to the model when its name carries the modality.
-- **NemoChonk loads all experts at start when they fit in VRAM** (#336), so the first long prompt no longer waits for them, and decode runs through CUDA graphs.
-- **NemoChonk `--dense-quant q8_0|fp8|nvfp4|auto`** (off by default, #345): quantizes the BF16 dense weights while loading. For the official BF16 checkpoint; quantized GGUF files change little. Two RTX 3090s, one greedy request of 350 tokens: prose 53.3 -> 64.0 tok/s decode with `auto` and 71.4 with `nvfp4`, code 32.9 -> 35.0 and 36.1. `nvfp4` moves the output distribution the most; `q8_0` stays closest to BF16.
+- **NemoChonk loads all experts at start when they fit in VRAM** (#336, #360), so prompts run at full speed from the first one, and decode runs through CUDA graphs. The server is ready later in exchange: Nano-95B TQ_Compact on two RTX 3090s takes 16.1 s from launch; 3.6.1 took 5.4 s and loaded the experts during the first requests. A first 17.8K-token prompt sent right after launch is answered after 19.5 s (3.6.1: 20.4 s), a first short question after 16.2 s (3.6.1: 10.4 s).
+- **NemoChonk `--dense-quant q8_0|fp8|nvfp4|auto`** (off by default, #345): quantizes the BF16 dense weights while loading. For the official BF16 checkpoint; quantized GGUF files change little. Median decode over 8 chat answers, official Nano-95B files: two RTX 3090s 64.6 tok/s off, 75.9 `q8_0`, 89.1 `nvfp4`; DGX Spark 20.4 off, 28.1 `q8_0`, 34.3 `nvfp4`. `nvfp4` moves the output distribution the most; `q8_0` stays closest to BF16.
 - **`tqllm` asks which downloaded model to run** when it has to start a server and none is given, also for `tqllm opencode`, `tqllm claude` and `tqllm codex` (#298, #347). `--model` still wins.
 
 ### Fixed
+- **Muse-Glimmer-1.5 on Apple Silicon, long prompts** (since 3.5.0, #359): prompts of about 2,100 to 4,200 tokens were read with parts of the attention window already overwritten, without an error, and longer ones failed with HTTP 500. Please update if you use Muse on a Mac.
 - **Vision on NemoChonk and Flash-Next:** GPU memory lent to the vision encoder is refilled only when it fits, and a refill that has to wait no longer fails another request (#295, #310 by @fdematos).
 - **Two-GPU split:** ranks check that they exchange the same number of bytes, and the split test drafts n-grams for real (#263, #319 by @fdematos). DeepSeek-V4.1: unused attention kernels removed (#284, #321 by @fdematos).
 - **Qwen3.8-Flash-Next on small cards:** a resumed prompt no longer counts resident K/V twice, so it stops borrowing expert memory (#267, #334), and moving K/V to the GPU keeps the planned reserve free instead of a fixed 3 GiB (#339).
@@ -21,6 +22,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Release checks:** `tools/coherence_gate.py` reports how a server died (#352, #356); GB10, RTX 5060 Ti and DeepSeek-V4.1 test fixes (#316, #335, #343, #344, #348, #350).
 
 ### Known issues
+- NemoChonk with all experts in VRAM: the server starts listening only after the experts are loaded (see above).
 - Muse-Glimmer-1.5: prose stays slower than code with the drafter (#300), and requests with a temperature above 0 do not use the drafter yet (#280).
 - Muse-Glimmer-1.5 on a V100: greedy text with the drafter can differ from the text without it.
 - Qwen3.8-Flash-Next: a resumed turn can still read one short extra chunk, about 2 s, when it resumes off the chunk grid (#271).
