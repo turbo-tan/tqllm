@@ -714,6 +714,9 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                 int32_t t_id = turn;
                 comm->ctl_all_gather(&t_id, bar.data(), sizeof t_id);
             }
+            // Pass 3: fill the full banks on every rank at once; no host RAM is pinned here beyond the staging buffers.
+            nemochonk_preload_banks(e);
+            comm->ctl_all_gather(&ready, bar.data(), sizeof ready);
         };
         auto wrap = [&](std::unique_ptr<Engine> e) {
             return std::make_unique<LockstepEngine>(std::move(e), std::make_shared<TpChannel>(comm), comm->rank());
@@ -831,6 +834,7 @@ void register_builtin_engines() {
                                                    [](Engine & e) {
                                                        nemochonk_calibrate_cpu_lane(e);
                                                        nemochonk_fit_host_tier(e);
+                                                       nemochonk_preload_banks(e);
                                                    });
                          if (eng) {
                              eng->load_timings.gguf_open_ms = gguf_open_ms;

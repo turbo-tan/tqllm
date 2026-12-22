@@ -1505,6 +1505,8 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                                                        /*enable_mtp=*/true);
                 eng_graph->set_ignore_eos(true);
                 nemochonk_fit_host_tier(*eng_graph);
+                CHECK(!nemochonk_bank_full(*eng_graph, 2));  // fitting alone loads no experts: ranks do it one at a time
+                nemochonk_preload_banks(*eng_graph);
                 auto * nc_g0 = dynamic_cast<NemoChonkCuda *>(eng_graph.get());
                 CHECK(nc_g0 != nullptr);
                 CHECK(!nemochonk_bank_full(*eng_graph, 0));
@@ -1520,6 +1522,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                                                        /*enable_mtp=*/true);
                 eng_eager->set_ignore_eos(true);
                 nemochonk_fit_host_tier(*eng_eager);
+                nemochonk_preload_banks(*eng_eager);
                 auto * nc_eager = dynamic_cast<NemoChonkCuda *>(eng_eager.get());
                 CHECK(nc_eager != nullptr);
                 nc_eager->decode_graphs.disabled = true;
@@ -1574,6 +1577,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
 
                 nc_g->return_device_memory();
                 nemochonk_fit_host_tier(*eng_graph);
+                nemochonk_preload_banks(*eng_graph);
                 eng_graph->spec_begin(pf20, 12, 3);
                 while (eng_graph->spec_advance()) {}
                 const auto s_rec = eng_graph->spec_finish(nullptr);
@@ -1639,6 +1643,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                                                 /*enable_mtp=*/true);
             nemochonk_calibrate_cpu_lane(*eng_ht);
             nemochonk_fit_host_tier(*eng_ht);
+            nemochonk_preload_banks(*eng_ht);
             eng_ht->set_ignore_eos(true);
 
             const auto * nc_ht = dynamic_cast<const NemoChonkCuda *>(eng_ht.get());
