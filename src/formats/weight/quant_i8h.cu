@@ -86,17 +86,14 @@ __global__ void __launch_bounds__(512) i8h_rescore_argmax_k(const int8_t * w8, c
     }
 }
 
-// i8h -> k3 (the 3-bit LM-head first pass): per 256 weights an FP16 d and 16 int8 sub-block scales (Q3_K's grid,
-// symmetric codes -4 .. 3 per 16 weights), round to nearest; codes packed in the k3 planes (see the Q3_K loader in q4.cpp).
-__global__ void k3_from_i8h_k(const int8_t * w8, const __half * sc, uint8_t * w3, uint8_t * kr, int64_t nblk) {
-    const int64_t b = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (b >= nblk) return;
+// Pack one 256-weight block into k3 format (Q3_K symmetric -4..3 with 5-bit per-16 scales and FP16 block d).
+template <typename LoadFn>
+__device__ __forceinline__ void k3_pack_blk(int64_t b, uint8_t * w3, uint8_t * kr, LoadFn load_val) {
     float scl[16], dmax = 0.f;
     for (int j = 0; j < 16; ++j) {
         float lo = 0.f, hi = 0.f;
         for (int i = 0; i < 16; ++i) {
-            const int e = j * 16 + i;
-            const float v = float(w8[b * 256 + e]) * __half2float(sc[b * 16 + e / 16]);
+            const float v = load_val(j * 16 + i);
             lo = fminf(lo, v), hi = fmaxf(hi, v);
         }
         scl[j] = fmaxf(hi / 3.f, -lo / 4.f);
@@ -113,7 +110,7 @@ __global__ void k3_from_i8h_k(const int8_t * w8, const __half * sc, uint8_t * w3
         const float s = d * float(sj);
         for (int i = 0; i < 16; ++i) {
             const int e = j * 16 + i;
-            const float v = float(w8[b * 256 + e]) * __half2float(sc[b * 16 + e / 16]);
+            const float v = load_val(e);
             const int q = s > 0.f ? max(-4, min(3, __float2int_rn(v / s))) : 0;
             const int code = q + 4;
             uint8_t * ob = o + (e / 32) * 12;
@@ -124,6 +121,20 @@ __global__ void k3_from_i8h_k(const int8_t * w8, const __half * sc, uint8_t * w3
     }
     *reinterpret_cast<__half *>(r + 16) = hd;
     r[18] = r[19] = 0;
+}
+
+__global__ void k3_from_i8h_k(const int8_t * w8, const __half * sc, uint8_t * w3, uint8_t * kr, int64_t nblk) {
+    const int64_t b = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= nblk) return;
+    k3_pack_blk(b, w3, kr, [&](int e) {
+        return float(w8[b * 256 + e]) * __half2float(sc[b * 16 + e / 16]);
+    });
+}
+
+__global__ void k3_from_half_k(const __half * w, uint8_t * w3, uint8_t * kr, int64_t nblk) {
+    const int64_t b = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (b >= nblk) return;
+    k3_pack_blk(b, w3, kr, [&](int e) { return __half2float(w[b * 256 + e]); });
 }
 
 } // namespace
@@ -250,6 +261,12 @@ void k3_from_i8h(const int8_t * w8, const __half * sc, uint8_t * w3, uint8_t * k
     require_device_memory(w8, "k3_from_i8h int8 rows"); require_device_memory(sc, "k3_from_i8h scales");
     const int64_t nblk = n / 256;
     k3_from_i8h_k<<<unsigned((nblk + 127) / 128), 128, 0, s>>>(w8, sc, w3, kr, nblk);
+}
+
+void k3_from_half(const __half * w, uint8_t * w3, uint8_t * kr, int64_t n, cudaStream_t s) {
+    require_device_memory(w, "k3_from_half fp16 rows");
+    const int64_t nblk = n / 256;
+    if (nblk > 0) k3_from_half_k<<<unsigned((nblk + 127) / 128), 128, 0, s>>>(w, w3, kr, nblk);
 }
 
 void u4h_from_i8h(const int8_t * w8, const __half * sc, uint8_t * w4, __half2 * sm, int64_t n, cudaStream_t s) {

@@ -762,7 +762,8 @@ template <int FMT, bool GROUPED = false, typename OUT = __nv_bfloat16, bool GATE
 __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __half2 * sm, const __half * xh,
                                                   OUT * y, int rows, int k, int ncols, int ldy, const int * counts = nullptr, const int * groups = nullptr,
                                                   int capacity = 0, int topk = 1, bool per_expert_input = false,
-                                                  const uint8_t * w4b = nullptr, const __half2 * smb = nullptr, __half * yh = nullptr) {
+                                                  const uint8_t * w4b = nullptr, const __half2 * smb = nullptr, __half * yh = nullptr,
+                                                  bool trim = false) {
     // GATEUP (unused by the engines since the MMQ prefill path; library only): w4/sm = gate, w4b/smb = up (same format and shape); the epilogue writes silu(g) * u as
     // half to yh (the down projection's input), so the gate and up outputs and the separate swiglu pass never exist.
     int source_row = 0;
@@ -772,6 +773,8 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
         if (int(blockIdx.y) * 64 >= ncols) return;
         groups += int64_t(expert) * capacity;
         source_row = expert * rows;
+    } else if (int(blockIdx.y) * 64 >= ncols) {
+        return;
     }
     constexpr int NT = 8, XS = 33;  // x tile: 64 columns x 256 k (32 uint4), row stride padded to 33 uint4
     constexpr bool GRID_SMEM = ud_grid_words(FMT) > 1 && ud_grid_words(FMT) <= 2048;  // IQ1_S's 16 KB grid stays in L1
@@ -793,6 +796,9 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
     const int rt = warp & 3, ks = warp >> 2;
     const int row0 = blockIdx.x * 64 + rt * 16, col0 = blockIdx.y * 64, nb = k / 32;
+    const int active_nt = trim ? ((min(64, ncols - col0) + 7) >> 3) : NT;
+    const int load_cols = trim ? (active_nt << 3) : 64;
+    const int load_lim = load_cols * 32;
     const int ra = source_row + min(row0 + g, rows - 1), rb = source_row + min(row0 + g + 8, rows - 1);
     const uint32_t NEG1024 = 0xE400E400u;
     auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
@@ -802,7 +808,7 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
     [[maybe_unused]] float c2[GATEUP ? NT : 1][4] = {};
     for (int base = 0; base < nb; base += 8) {  // 8 blocks (256 k) per step: warps ks = 0 / 1 take blocks base + 4 ks + t
         __syncthreads();  // previous step's tile reads are done
-        for (int i = threadIdx.x; i < 64 * 32; i += 256) {
+        for (int i = threadIdx.x; i < load_lim; i += 256) {
             const int col = i / 32, q = i % 32, blk = base + q / 4;
             uint4 v = make_uint4(0, 0, 0, 0);
             if (col0 + col < ncols && blk < nb) {
@@ -835,6 +841,7 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
         }
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
+            if (nt >= active_nt) break;
             const uint4 * xp = xt + (nt * 8 + g) * XS + (ks * 4 + t) * 4;
             uint4 x4[4];
 #pragma unroll
@@ -860,6 +867,7 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
             }
 #pragma unroll
             for (int nt = 0; nt < NT; ++nt) {
+                if (nt >= active_nt) break;
                 const uint4 * xp = xt + (nt * 8 + g) * XS + (ks * 4 + t) * 4;
                 uint4 x4[4];
 #pragma unroll
@@ -874,33 +882,42 @@ __global__ void __launch_bounds__(256) u4h_gemm_k(const uint8_t * w4, const __ha
     float (*red)[32][NT * 4] = reinterpret_cast<float (*)[32][NT * 4]>(xt);  // 16 KB of the 33.8 KB tile
     if (ks == 1)
 #pragma unroll
-        for (int nt = 0; nt < NT; ++nt)
+        for (int nt = 0; nt < NT; ++nt) {
+            if (nt >= active_nt) break;
 #pragma unroll
             for (int i = 0; i < 4; ++i) red[rt][lane][nt * 4 + i] = c[nt][i];
+        }
     __syncthreads();
     if (ks == 0)
 #pragma unroll
-        for (int nt = 0; nt < NT; ++nt)
+        for (int nt = 0; nt < NT; ++nt) {
+            if (nt >= active_nt) break;
 #pragma unroll
             for (int i = 0; i < 4; ++i) c[nt][i] += red[rt][lane][nt * 4 + i];
+        }
     if constexpr (GATEUP) {  // second round for the up accumulators
         __syncthreads();
         if (ks == 1)
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt)
+            for (int nt = 0; nt < NT; ++nt) {
+                if (nt >= active_nt) break;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) red[rt][lane][nt * 4 + i] = c2[nt][i];
+            }
         __syncthreads();
         if (ks == 0)
 #pragma unroll
-            for (int nt = 0; nt < NT; ++nt)
+            for (int nt = 0; nt < NT; ++nt) {
+                if (nt >= active_nt) break;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) c2[nt][i] += red[rt][lane][nt * 4 + i];
+            }
     }
     if (ks == 0) {
         const int r = row0 + g;
 #pragma unroll
         for (int nt = 0; nt < NT; ++nt) {
+            if (nt >= active_nt) break;
             const int n0 = col0 + nt * 8 + 2 * t, n1 = n0 + 1;
             const auto put = [&](int col, int row, float value, [[maybe_unused]] float up) {
                 if (col < ncols) {
@@ -929,7 +946,7 @@ static void u4h_gemm_launch(const uint8_t * w4, const void * sm, const __half * 
                             int ncols, cudaStream_t s, int ldy) {
     if (k % 64) throw std::invalid_argument("u4h_gemm: k must be a multiple of 64");
     const dim3 grid((rows + 63) / 64, (ncols + 63) / 64);
-    u4h_gemm_k<FMT, false, OUT, false, DT><<<grid, 256, 0, s>>>(w4, reinterpret_cast<const __half2 *>(sm), xh, y, rows, k, ncols, ldy ? ldy : rows);
+    u4h_gemm_k<FMT, false, OUT, false, DT><<<grid, 256, 0, s>>>(w4, reinterpret_cast<const __half2 *>(sm), xh, y, rows, k, ncols, ldy ? ldy : rows, nullptr, nullptr, 0, 1, false, nullptr, nullptr, nullptr, tqllm_cuda::u4h_gemm_trim_enabled());
 }
 
 // ---- INT8-activation prefill GEMM (TQFN_PREFILL_INT8) ----

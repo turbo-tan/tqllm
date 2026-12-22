@@ -369,6 +369,8 @@ struct NemoChonkMtp {
     float * pinned_embed = nullptr;    // [chunk, hidden] dedicated pinned host buffer (avoids trunk DMA race)
     float * d_draft_prob = nullptr;    // [1] device top-1 / sampled softmax probability for adaptive early-stop
     float * h_draft_prob = nullptr;    // [1] pinned host staging for draft probability
+    int draft_head = 0;                // nc_draft_head: greedy drafts score only the first N rows of a quantized head (0: all)
+    int draft_rows = 0;                // rows scored by the current draft (0: all)
 
     int kv_pos = 0;                    // committed MTP KV cursor
     bool has_prev_h = false;
@@ -560,10 +562,16 @@ struct NemoChonkCuda final : Engine {
     struct StreamFree { void operator()(cudaStream_t st) const { cudaStreamDestroy(st); } };
     struct EventFree { void operator()(cudaEvent_t ev) const { cudaEventDestroy(ev); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
-    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream;
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, moe_stream, repair_stream;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev, cpu_out_ev, mtp_embed_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> moe_fork_ev, moe_join_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> repair_fork_ev, repair_ev;
     std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> lot_slots_ev;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> graph_pos_ev;
+    bool dual_stream_moe = false;
+    bool repair_pending = false;  // GDP state repair running on repair_stream (nc_async_repair)
+    uint64_t repairs_overlapped = 0;
+    float * rep_q = nullptr, * rep_k = nullptr, * rep_v = nullptr;  // its own scratch: gdp_*_act shares memory with the DSA mixer
     bool cpu_out_pending = false;
     bool mtp_embed_pending = false;
     bool graph_pos_pending = false;
@@ -580,6 +588,7 @@ struct NemoChonkCuda final : Engine {
 
     void init_decode_graphs();
     void clear_decode_graphs(bool release_pos = false) noexcept;
+    void enable_dual_stream_moe();
     bool try_run_decode_graph(const uint32_t * ids, int pos, int n, bool sample, bool save_verify,
                               bool need_logits_on_rank0, bool client, uint32_t * next_out);
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
@@ -732,6 +741,8 @@ struct NemoChonkCuda final : Engine {
     int * decode_asg_ids = nullptr;    // [chunk, K]
     float * scores = nullptr;          // [kNemoChonkVerifyMax, vocab] (rank last & rank 0)
     int * next_token = nullptr;        // [kNemoChonkVerifyMax]
+    float * argmax_scratch_v = nullptr;  // [kNemoChonkVerifyMax * kArgmax2PassBlocks]
+    int * argmax_scratch_i = nullptr;    // [kNemoChonkVerifyMax * kArgmax2PassBlocks]
 
     // GDP scratch
     float * gdp_q_raw = nullptr;
@@ -783,6 +794,8 @@ struct NemoChonkCuda final : Engine {
 
     // Quantized matmul & expert scratch
     __half * input_half = nullptr;
+    __half * mixer_in_half = nullptr;  // [kNemoChonkVerifyMax, hidden] (dual-readout attn half input)
+    __half * moe_sc_half = nullptr;    // [kNemoChonkVerifyMax, hidden] (early dual-stream Stage-1 half input)
     size_t input_half_elems = 0;
     __nv_bfloat16 * input_bf16 = nullptr;
     bool any_bf16_dense = false;
@@ -815,6 +828,13 @@ struct NemoChonkCuda final : Engine {
     __half * expert_lat_h = nullptr;      // [chunk, latent_dim]
     __nv_bfloat16 * expert_up_b = nullptr;    // [chunk * K, ff_exp]
     __half * expert_act_h = nullptr;          // [chunk * K, ff_exp]
+    __nv_bfloat16 * expert_up_dec_b = nullptr;  // [kNemoChonkVerifyMax * K, ff_exp] (dual-stream decode/verify)
+    __half * expert_act_dec_h = nullptr;        // [kNemoChonkVerifyMax * K, ff_exp]
+    __half * expert_lu_half = nullptr;          // [kNemoChonkVerifyMax, latent_dim]
+    uint8_t * vh_w3 = nullptr;                  // [pad16(vocab), H/256 * 96] K3T greedy verify head weights
+    uint8_t * vh_kr = nullptr;                  // [pad16(vocab), H/256 * 20] K3T greedy verify head scales
+    uint8_t * vh_scr = nullptr;                 // chunk top-16 candidate scratch for k3_topk16_chunks
+    bool vh_tiled = false;
     __nv_bfloat16 * expert_down_b = nullptr;  // [chunk * K, latent_dim]
     __nv_bfloat16 * expert_tmp_b = nullptr;   // [K, latent_dim] (single-token hit/miss & fallback)
     float * expert_up_f = nullptr;            // [chunk * K, ff_exp] (unbanked F32)
@@ -973,6 +993,11 @@ struct NemoChonkCuda final : Engine {
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
     bool mat_wants_half(const Mat & m, int n) const;
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
+    bool mixer_wants_half(const NemoChonkLayer & w, int n) const;
+    void allocate_decode_scratch();
+    void prepare_verify_head(const GgufFile & g, size_t keep_free);
+    bool can_use_verify_head(int n) const noexcept;
+    void run_verify_head_argmax(const __half * x_h, int n, int * out_tokens);
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
                  bool allow_i8 = true, bool reuse_i8_x = false, bool reuse_bf16_x = false,
                  const tqllm_cuda::Int8SplitDesc * splits = nullptr, bool * split_done = nullptr);
@@ -982,20 +1007,24 @@ struct NemoChonkCuda final : Engine {
                        bool kv_only = false, bool last_row_only = false,
                        const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr);
     void run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify,
-                   const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr);
+                   const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr,
+                   bool pre_normed = false, const __half * pre_attn_h = nullptr, bool skip_hc_write = false);
     void run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h);
     void project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
-                              int n, int topk, __nv_bfloat16 * out_b);
+                              int n, int topk, __nv_bfloat16 * out_b,
+                              cudaStream_t st = nullptr, __nv_bfloat16 * up_b = nullptr, __half * act_h = nullptr);
     void project_2mat_experts_gemm(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
                                    int n, int topk, int n_slots, __nv_bfloat16 * out_b,
-                                   const int * host_counts = nullptr);
+                                   const int * host_counts = nullptr,
+                                   cudaStream_t st = nullptr, __nv_bfloat16 * up_b = nullptr, __half * act_h = nullptr);
     void project_2mat_experts_dedup(const Mat & u, const Mat & d, const __half * xh,
                                     const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                     int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
                                     __nv_bfloat16 * out_b, int dmap_off = 0);
     bool try_activate_full_bank(int mi);
     bool all_local_moe_full_resident(std::vector<uint64_t> * bank_gens_out = nullptr);
-    void run_full_bank_experts(int mi, int n);
+    void run_full_bank_experts(int mi, int n, cudaStream_t st = nullptr,
+                               __nv_bfloat16 * up_b = nullptr, __half * act_h = nullptr);
     bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify, bool is_prefill);
     void flush_deferred_async_promotes(bool committed_only = false, int max_promotes = 0);
     bool scan_super_moe(bool & local_has_partial, size_t * unbuilt_bank_b = nullptr) const;
@@ -1022,11 +1051,14 @@ struct NemoChonkCuda final : Engine {
                           const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan, bool assume_full_gpu);
     void relay_streams(bool send, int n);
     void sample_tokens(int n, uint32_t first_pos, const uint32_t * verify_ids, uint32_t * out,
-                       bool need_logits_on_rank0, bool client, bool is_prefill = false);
+                       bool need_logits_on_rank0, bool client, bool is_prefill = false,
+                       bool precomputed_next_token = false);
     uint32_t forward(const uint32_t * ids, int pos, int n, bool sample, float * capture,
                      bool is_prefill, bool need_logits_on_rank0, bool client, bool ingest_mtp = false);
     void forward_verify(const uint32_t * ids, int pos, int n, uint32_t * next_out, bool client);
-    void commit_verify(int k);
+    void commit_verify(int k, bool overlap_repair = false);
+    void enable_async_repair();
+    void join_repair();  // before any use of the GDP states on s()
 };
 
 }  // namespace tqllm

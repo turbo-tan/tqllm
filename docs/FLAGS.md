@@ -49,7 +49,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_COPY_MIN` | 6 | Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain |  |
 | `TQFN_GPU_PLE` | 1 | 1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free |  |
 | `TQFN_PREFILL_MXFP8` | 1 | 1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens |  |
-| `TQFN_VERIFY_HEAD` | k3 | k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables) |  |
+| `TQFN_VERIFY_HEAD` | k3 | k3 / u4h / 0: quantized top-16 candidate verify head with exact rescore (Flash-Next Q6_K; NemoChonk Q6_K/Q8_0 incl --dense-quant q8_0 when full experts fit in VRAM; 0 disables) |  |
 
 ## Retired (the tool stops; use the replacement)
 
@@ -184,6 +184,12 @@ Generated from `config/debug_keys.yaml`.
 | `mtp_eager` |  | one-token MTP draft passes eagerly instead of as captured graphs: A/B, same results |
 | `mtp_tau` | X | Qwen4 Metal: confidence floor on trailing MTP drafts d2+ (drop uncertain trailing drafts before verify) |
 | `nax_pad` |  | nax_affine_prefill / hc_up_mix_prefill: restore zero-row padding of a partial last tile (default is the overlap-shifted last simdgroup, no pad/slice copy) |
+| `nc_async_repair` |  | NemoChonk CUDA: repair the GDP states after a partly accepted MTP step on a second stream while the next drafts run |
+| `nc_draft_head` | N | NemoChonk CUDA: greedy MTP drafts score only the first N rows of the output head (0: all); verify keeps the full head |
+| `nc_dual_stream` |  | NemoChonk CUDA: opt-in dual-stream CUDA graph overlap of mixer+shared and full-VRAM routed experts (bit-identical) |
+| `nc_exp_mt` | N | NemoChonk / u4h CUDA: opt-in MT=2 / NW=6 routed expert matvec tiling for IQ3_XXS and Q2_K (1=w1 MT2+NW6, 2=w1+w2, 3=w1 MT2+NW8, 4=w1+w2 MT2+NW8; bit-identical) |
+| `nc_gdp_pf_wide` | N | NemoChonk GDP 128x64 prefill recurrence width mode (0: default 1 col/warp x 4 warps, 1: 4 cols/warp x 2 warps, 2: 2 cols/warp x 2 warps; bitwise identical) |
+| `nc_pf_chunk` | N | NemoChonk prefill chunk override (1024, 2048, or 4096; counts in VRAM plan and allocation) |
 | `no_far` |  | drafter ring window only |
 | `no_guess` |  | Flash-Next: no next-layer expert guess copies in decode: A/B of the guess prefetch |
 | `no_matrix_unit` |  | the M1-M4 paths on an M5: MLX affine weights, no tensor-op attention |
@@ -266,6 +272,7 @@ Generated from `config/debug_keys.yaml`.
 | `tree_rows` | N | token-tree verify rows, 16 or 32 |
 | `tree_tau` | X | Metal token tree: expansion threshold |
 | `tune` |  | load-time tuner picks |
+| `u4h_gemm_trim` |  | trim active columns in u4h_gemm_k to active N-tiles instead of all 8 tiles (bitwise identical) |
 | `wired_mib` | N | Metal: the wired-memory limit in MiB instead of the device's recommended working set |
 | `x3sq` |  | X3 weights: the int8-activation sq GEMV at n == 1 (faster, not row-invariant; A/B) |
 | `x3v` |  | X3 weights: the x3v GEMV path (A/B) |

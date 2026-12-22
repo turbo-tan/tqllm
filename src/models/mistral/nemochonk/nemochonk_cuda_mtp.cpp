@@ -130,8 +130,38 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
     if (compute_logits) {
         const bool head_h = mat_wants_half(head, 1);
         common::rmsnorm(last_h, mtp.final_norm, x_buf, head_h ? input_half : nullptr, H, cfg.rms_eps, s(), 1);
-        project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
+        if (mtp.draft_rows > 0 && mtp.draft_rows < cfg.vocab) {
+            // Draft guesses only: score the first rows of the head (low token ids are the common ones). Verify always uses the full head.
+            Mat part = head;
+            part.rows = mtp.draft_rows;
+            project(part, x_buf, head_h ? input_half : nullptr, scores, 1);
+        } else {
+            project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
+        }
     }
+}
+
+void NemoChonkCuda::enable_async_repair() {
+    if (repair_stream || gdp_states.empty()) return;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
+    cudaStream_t rs = nullptr;
+    nemochonk_check(cudaStreamCreateWithFlags(&rs, cudaStreamNonBlocking), "creating GDP repair stream");
+    cudaEvent_t a = nullptr, b = nullptr;
+    nemochonk_check(cudaEventCreateWithFlags(&a, cudaEventDisableTiming), "creating GDP repair event");
+    repair_fork_ev.reset(a);
+    nemochonk_check(cudaEventCreateWithFlags(&b, cudaEventDisableTiming), "creating GDP repair event");
+    repair_ev.reset(b);
+    const size_t N = size_t(kNemoChonkVerifyMax), qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
+    rep_q = alloc<float>(N * qd);
+    rep_k = alloc<float>(N * size_t(cfg.gdp_r) * qd);
+    rep_v = alloc<float>(N * size_t(cfg.gdp_r) * size_t(cfg.gdp_inner));
+    repair_stream.reset(rs);
+}
+
+void NemoChonkCuda::join_repair() {
+    if (!repair_pending) return;
+    nemochonk_check(cudaStreamWaitEvent(s(), repair_ev.get()), "waiting for GDP repair");
+    repair_pending = false;
 }
 
 void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, bool client) {
@@ -140,6 +170,8 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
     if (mtp_live_ok && position <= capacity) mtp_pending_count = 0;
     const bool use_sampling = client && samp.temperature > 0.0f;
     const bool use_gpu_gumbel = use_sampling && full_vocab_draw(samp, cfg.vocab);
+    mtp.draft_rows = (!use_sampling && head.fmt && mtp.draft_head > 0) ? std::min(cfg.vocab, mtp.draft_head) : 0;
+    const int n_score = mtp.draft_rows > 0 ? mtp.draft_rows : cfg.vocab;
 
     if (hi == cfg.n_layer && mtp.loaded) {
         const HostTierCpuExec::ScopedCallerPin caller_pin(cpu_exec.get());
@@ -163,7 +195,7 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
             const bool do_prob = want_prob && mtp.d_draft_prob && mtp.h_draft_prob;
             if (!use_sampling) {
                 if (do_prob) {
-                    nemochonk_cuda::argmax_top1_prob(scores, cfg.vocab, next_token, mtp.d_draft_prob, s());
+                    nemochonk_cuda::argmax_top1_prob(scores, n_score, next_token, mtp.d_draft_prob, s());
                     nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, sizeof(int),
                                                     cudaMemcpyDeviceToHost, s()), "reading MTP argmax draft");
                     nemochonk_check(cudaMemcpyAsync(mtp.h_draft_prob, mtp.d_draft_prob, sizeof(float),
@@ -171,7 +203,7 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
                     synchronize();
                     out_prob = *mtp.h_draft_prob;
                 } else {
-                    common::argmax_finite_rows(scores, cfg.vocab, 1, next_token, s());
+                    common::argmax_finite_rows(scores, n_score, 1, next_token, s());
                     nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, sizeof(int),
                                                     cudaMemcpyDeviceToHost, s()), "reading MTP argmax draft");
                     synchronize();

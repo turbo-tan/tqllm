@@ -20,10 +20,24 @@ void hc_read_rmsnorm(const float * streams, const float * w_read, const float * 
                      float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s,
                      float * raw_out = nullptr);
 
+// Fused dual 3-stream readout + RMSNorm reading `streams` once into two independent weighted norms (a, b).
+void hc_read_rmsnorm_dual(const float * streams,
+                          const float * w_read_a, const float * norm_w_a, float * out_f32_a, __half * out_h_a,
+                          const float * w_read_b, const float * norm_w_b, float * out_f32_b, __half * out_h_b,
+                          int hidden, float eps, int n, cudaStream_t s);
+
+// Fused in-place 3-stream write followed immediately in registers by 3-stream weighted read + RMSNorm.
+void hc_write_and_read_rmsnorm(float * streams, const float * update, const float * mix, const float * w_write,
+                               const float * w_read, const float * norm_w,
+                               float * out_f32, __half * out_h, int hidden, float eps, int n, cudaStream_t s);
+
 // Native MTP input fusion: RMSNorm(emb, enorm_w) and RMSNorm(h, hnorm_w) concatenated into [n, 2*hidden].
 // Order: [enorm(e), hnorm(h)] when h_first == false, else [hnorm(h), enorm(e)].
 void mtp_cat_norms_f32(const float * emb, const float * h, const float * enorm_w, const float * hnorm_w,
                        float * out_f32, __half * out_h, int hidden, float eps, bool h_first, int n, cudaStream_t s);
+
+// Pre-allocate small per-device scratch for 2-pass argmax_top1_prob before CUDA graph capture.
+void ensure_top1_prob_scratch();
 
 // Single-pass online softmax + argmax over `logits[vocab]` (skips non-finite values, lowest-index tie-break).
 void argmax_top1_prob(const float * logits, int vocab, int * out_id, float * out_prob, cudaStream_t s);
@@ -36,6 +50,10 @@ void token_softmax_prob(const float * logits, int vocab, const int * picked_id, 
 //   streams_new[t, s, d] = sum_{k=0..2} mix[s * 3 + k] * streams[t, k, d] + w_write[s] * update[t, d]
 void hc_write_inplace(float * streams, const float * update, const float * mix, const float * w_write,
                       int hidden, int n, cudaStream_t s);
+
+// In-place 3-stream wide-residual write summing two update vectors (update_a + update_b) in registers.
+void hc_write_inplace_add2(float * streams, const float * update_a, const float * update_b,
+                           const float * mix, const float * w_write, int hidden, int n, cudaStream_t s);
 
 // Full LayerNorm (mean subtraction + variance + affine weight & bias, eps=1e-6 for DSA indexer).
 void layernorm_f32(const float * x, const float * w, const float * b,
@@ -103,6 +121,9 @@ void gdp_conv1d_silu(const float * q_raw, const float * k_raw, const float * v_r
 // Updates state in place. When `gdp_out == nullptr` (verify rollback replay), skips readout/gate/norm.
 // `v_hr_order` / `beta_hr_order`: true when v_act / beta_raw stay in Mistral (H, R) head-major order
 // (e.g. EXL3 wv with dv=64 not 128-aligned for offline Hadamard row permutation).
+void set_gdp_prefill_wide_mode(int mode);
+int gdp_prefill_wide_mode();
+
 void gdp_recurrence_mamba2(const float * q_act, const float * k_act, const float * v_act,
                            const float * gate_raw, const float * alpha_raw, const float * beta_raw,
                            const float * ssm_a, const float * dt_bias, const float * ssm_norm,

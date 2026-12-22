@@ -1179,6 +1179,86 @@ int main() {
               p_fp8.head_bytes < p_q8.head_bytes &&
               p_q8.head_bytes < p_off.head_bytes,
               "plan_vram: dense quant reduces non_expert_bytes & head_bytes (NvFp4 < Fp8 < Q8_0 < Off)");
+
+        NemoChonkVramPlan sp_off{};
+        sp_off.non_expert_bytes = 6u * kGiB;
+        sp_off.routed_expert_bytes = 30u * kGiB;
+        sp_off.head_bytes = 2u * kGiB;
+        sp_off.scratch_per_rank_bytes = 1u * kGiB;
+        const uint64_t sp_margin = 768u * kMiB;  // fixed_est = 1.75 GiB per rank
+        const std::vector<uint64_t> free_fit = {18u * kGiB, 24u * kGiB};  // sum est 38.5 GiB >= 38 GiB
+        const auto q_fit_r0 = nemochonk_split_dense_quant("auto", true, true, sp_off, sp_margin, free_fit, 0);
+        const auto q_fit_r1 = nemochonk_split_dense_quant("auto", true, true, sp_off, sp_margin, free_fit, 1);
+        check(q_fit_r0 == q_fit_r1 && q_fit_r0 == NemoChonkDenseQuant::Fp8,
+              "split_dense_quant: unequal ranks whose sum fits agree on Fp8");
+
+        const std::vector<uint64_t> free_tight = {16u * kGiB, 23u * kGiB};  // sum est 35.5 GiB < 38 GiB
+        const auto q_tight_r0 = nemochonk_split_dense_quant("auto", true, true, sp_off, sp_margin, free_tight, 0);
+        const auto q_tight_r1 = nemochonk_split_dense_quant("auto", true, true, sp_off, sp_margin, free_tight, 1);
+        check(q_tight_r0 == q_tight_r1 && q_tight_r0 == NemoChonkDenseQuant::NvFp4,
+              "split_dense_quant: unequal ranks whose sum is constrained agree on NvFp4");
+
+        check(nemochonk_verify_head_bytes(gd, dcfg, true, NemoChonkDenseQuant::Off) == 0u &&
+              nemochonk_verify_head_bytes(gd, dcfg, true, NemoChonkDenseQuant::Fp8) == 0u &&
+              nemochonk_verify_head_bytes(gd, dcfg, true, NemoChonkDenseQuant::Q8_0) > 0u &&
+              nemochonk_verify_head_bytes(gd, dcfg, true, NemoChonkDenseQuant::NvFp4) == 0u &&
+              nemochonk_verify_head_bytes(gd, dcfg, false, NemoChonkDenseQuant::Q8_0) == 0u,
+              "verify_head_bytes: active for BF16 head under q8_0, 0 for Off/Fp8/NvFp4/disabled");
+    }
+
+    // 10. Full-VRAM prefill chunk resolution and scratch sizing (nc_pf_chunk:1024|2048|4096).
+    {
+        check(nemochonk_resolve_prefill_chunk(3072, 0) == 1024, "resolve_prefill_chunk: default H=3072 -> 1024");
+        check(nemochonk_resolve_prefill_chunk(5632, 0) == 512, "resolve_prefill_chunk: default H=5632 -> 512");
+        check(nemochonk_resolve_prefill_chunk(3072, 512) == 1024, "resolve_prefill_chunk: ignores unsupported 512");
+        check(nemochonk_resolve_prefill_chunk(3072, 1024) == 1024, "resolve_prefill_chunk: 1024");
+        check(nemochonk_resolve_prefill_chunk(3072, 2048) == 2048, "resolve_prefill_chunk: 2048");
+        check(nemochonk_resolve_prefill_chunk(3072, 4096) == 4096, "resolve_prefill_chunk: 4096");
+        check(nemochonk_resolve_prefill_chunk(3072, 8192) == 1024, "resolve_prefill_chunk: ignores unsupported 8192");
+
+        NemoChonkConfig ccfg;
+        ccfg.n_layer = 2; ccfg.hidden = 3072; ccfg.vocab = 4096;
+        ccfg.n_head = 16; ccfg.n_kv_head = 1; ccfg.head_dim = 256;
+        ccfg.idx_n_head = 4; ccfg.idx_head_dim = 128; ccfg.idx_top_k = 2048;
+        ccfg.gdp_n_head = 24; ccfg.gdp_dk = 128; ccfg.gdp_dv = 64; ccfg.gdp_inner = 1536;
+        ccfg.gdp_conv_k = 4; ccfg.gdp_r = 3;
+        ccfg.hc_mult = 3; ccfg.n_expert = 16; ccfg.n_expert_used = 10; ccfg.n_expert_shared = 1;
+        ccfg.moe_latent_dim = 768; ccfg.ff_dense_default = 12288; ccfg.ff_exp_default = 4096;
+        ccfg.has_mtp = true; ccfg.mtp_depth = 3;
+        ccfg.layers.resize(2);
+        ccfg.layers[0].is_gdp = true; ccfg.layers[0].has_dense_ffn = true; ccfg.layers[0].ff_dense = 12288;
+        ccfg.layers[1].is_gdp = false; ccfg.layers[1].n_kv_heads = 1; ccfg.layers[1].has_moe = true; ccfg.layers[1].ff_exp = 4096;
+        GgufFile gc;
+        auto add_t = [&](const std::string & nm, uint32_t ty, uint64_t ne0, uint64_t ne1 = 0, uint64_t ne2 = 0) {
+            GgufTensor t;
+            t.type = ty;
+            t.ne = ne2 ? std::vector<uint64_t>{ne0, ne1, ne2}
+                       : (ne1 ? std::vector<uint64_t>{ne0, ne1} : std::vector<uint64_t>{ne0});
+            const uint64_t elems = ne0 * (ne1 ? ne1 : 1u) * (ne2 ? ne2 : 1u);
+            t.bytes = (ty == GGML_Q8_0) ? (elems / 32u) * 34u : (ty == GGML_MXFP4 ? (elems / 32u) * 17u : elems * 2u);
+            gc.tensors[nm] = std::move(t);
+        };
+        add_t("output.weight", GGML_Q8_0, 3072, 4096);
+        add_t("blk.0.attn_q.weight", GGML_Q8_0, 3072, 4096);
+        add_t("blk.0.ffn_up.weight", GGML_Q8_0, 3072, 12288);
+        add_t("blk.1.ffn_up_exps.weight", GGML_MXFP4, 768, 4096, 16);
+        add_t("blk.1.ffn_down_exps.weight", GGML_MXFP4, 4096, 768, 16);
+        add_t("mtp.0.ffn_up_exps.weight", GGML_MXFP4, 768, 4096, 16);
+        add_t("mtp.0.ffn_down_exps.weight", GGML_MXFP4, 4096, 768, 16);
+
+        const auto p1024 = nemochonk_plan_vram(gc, ccfg, 18432, true, true, 0, NemoChonkDenseQuant::Off, 1024);
+        const auto p2048 = nemochonk_plan_vram(gc, ccfg, 18432, true, true, 0, NemoChonkDenseQuant::Off, 2048);
+        const auto p4096 = nemochonk_plan_vram(gc, ccfg, 18432, true, true, 0, NemoChonkDenseQuant::Off, 4096);
+        check(p1024.scratch_per_rank_bytes < p2048.scratch_per_rank_bytes &&
+              p2048.scratch_per_rank_bytes < p4096.scratch_per_rank_bytes &&
+              p1024.layer_non_expert_bytes[1] < p2048.layer_non_expert_bytes[1] &&
+              p2048.layer_non_expert_bytes[1] < p4096.layer_non_expert_bytes[1],
+              "plan_vram: larger pf_chunk counts larger scratch & MTP scratch (1024 < 2048 < 4096)");
+
+        const auto b1024 = nemochonk_plan_budget(gc, ccfg, 18432, 96u * kGiB, -1, true, true, 4096, NemoChonkDenseQuant::Off, 1024);
+        const auto b4096 = nemochonk_plan_budget(gc, ccfg, 18432, 96u * kGiB, -1, true, true, 4096, NemoChonkDenseQuant::Off, 4096);
+        check(b1024.fixed_device_bytes < b4096.fixed_device_bytes,
+              "plan_budget: pf_chunk=4096 increases fixed_device_bytes vs 1024");
     }
 
     if (fails) {

@@ -643,33 +643,44 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
             o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
         const bool mxfp8_native = tqllm_cuda::Fp8Gemm::mxfp8_supported();
         const bool nvfp4_native = tqllm_cuda::nvfp4_mma_available();
-        const NemoChonkVramPlan plan_off = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, NemoChonkDenseQuant::Off);
-        const uint64_t eff_margin_est = std::max<uint64_t>(margin, uint64_t(384) << 20);
-        const uint64_t my_fixed_est = std::max(uint64_t(1) << 30, eff_margin_est + plan_off.scratch_per_rank_bytes);
-        const uint64_t my_b_est = fr > my_fixed_est ? uint64_t(fr) - my_fixed_est : 0u;
-        const bool unconstrained_off = (my_b_est * uint64_t(comm->world())) >= (plan_off.non_expert_bytes + plan_off.routed_expert_bytes + plan_off.head_bytes);
-        const NemoChonkDenseQuant dense_quant = nemochonk_resolve_dense_quant(
-            o.dense_quant, mxfp8_native, nvfp4_native, !unconstrained_off);
-        const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, dense_quant);
-        const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
-        const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
-        const bool is_last = (comm->rank() == comm->world() - 1);
-        const uint64_t my_fixed = fixed + (is_last ? plan.head_bytes : 0u);
-        const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0u;
+        const int pf_chunk_ov = nemochonk_debug_prefill_chunk(cfg.hidden);
+        const NemoChonkVramPlan plan_off = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, NemoChonkDenseQuant::Off, pf_chunk_ov);
         const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
 
-        struct SplitInit { uint64_t vram_budget, host_avail; };
-        const SplitInit mine{my_budget, my_host_avail};
+        struct SplitInit { uint64_t free_bytes, host_avail; uint8_t mxfp8_ok, nvfp4_ok; };
+        const SplitInit mine{uint64_t(fr), my_host_avail, mxfp8_native ? uint8_t(1) : uint8_t(0),
+                             nvfp4_native ? uint8_t(1) : uint8_t(0)};
         std::vector<SplitInit> all_init(size_t(comm->world()));
         comm->ctl_all_gather(&mine, all_init.data(), sizeof mine);
 
-        uint64_t total_budget = 0;
+        std::vector<uint64_t> all_free;
+        all_free.reserve(all_init.size());
         uint64_t min_host_avail = my_host_avail;
+        bool all_mxfp8 = true, all_nvfp4 = true;
         for (const auto & r : all_init) {
-            total_budget += r.vram_budget;
+            all_free.push_back(r.free_bytes);
             if (r.host_avail && (!min_host_avail || r.host_avail < min_host_avail)) min_host_avail = r.host_avail;
+            all_mxfp8 = all_mxfp8 && (r.mxfp8_ok != 0);
+            all_nvfp4 = all_nvfp4 && (r.nvfp4_ok != 0);
         }
         const size_t shared_host_avail = (comm->local_ranks() == comm->world()) ? size_t(min_host_avail) : size_t(my_host_avail);
+
+        const NemoChonkDenseQuant dense_quant =
+            nemochonk_split_dense_quant(o.dense_quant, all_mxfp8, all_nvfp4, plan_off, margin, all_free);
+        const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, dense_quant, pf_chunk_ov);
+        const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
+        const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
+        uint64_t total_after_fixed = 0;
+        for (uint64_t r_fr : all_free) total_after_fixed += (r_fr > fixed ? (r_fr - fixed) : 0u);
+        const bool all_fit_split = total_after_fixed >=
+                                   (plan.non_expert_bytes + plan.routed_expert_bytes + plan.head_bytes +
+                                    plan.verify_head_bytes);
+        const uint64_t split_head_bytes = plan.head_bytes + (all_fit_split ? plan.verify_head_bytes : 0u);
+        uint64_t total_budget = 0;
+        for (size_t r = 0; r < all_free.size(); ++r) {
+            const uint64_t r_fixed = fixed + (r + 1 == all_free.size() ? split_head_bytes : 0u);
+            total_budget += (all_free[r] > r_fixed ? (all_free[r] - r_fixed) : 0u);
+        }
 
         const size_t est_vram_exp = total_budget > plan.non_expert_bytes ? size_t(total_budget - plan.non_expert_bytes) : 0u;
         const uint64_t est_model_total =
@@ -685,7 +696,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                  : (size_t(plan.routed_expert_bytes) > shared_host_avail));
         std::vector<uint64_t> cost =
             nemochonk_split_costs(plan, total_budget, nemochonk_mtp_vram_spread(expect_nvme_spill));
-        if (!cost.empty()) cost.back() += plan.head_bytes;
+        if (!cost.empty()) cost.back() += split_head_bytes;
         const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at);
         const LayerRange range = ranges[size_t(comm->rank())];
 
@@ -807,8 +818,9 @@ void register_builtin_engines() {
                          const bool nvfp4_native = tqllm_cuda::nvfp4_mma_available();
                          const bool use_i8_pf = nemochonk_use_prefill_int8(
                              o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
+                         const int pf_chunk_ov = nemochonk_debug_prefill_chunk(cfg.hidden);
                          const NemoChonkVramPlan plan_off = nemochonk_plan_vram(
-                             g, cfg, c, use_mtp, use_i8_pf, eff_cap_b, NemoChonkDenseQuant::Off);
+                             g, cfg, c, use_mtp, use_i8_pf, eff_cap_b, NemoChonkDenseQuant::Off, pf_chunk_ov);
                          const uint64_t need_off = kNemoChonkCudaCtxFloorBytes + plan_off.non_expert_bytes +
                                                    plan_off.routed_expert_bytes + plan_off.head_bytes +
                                                    plan_off.scratch_per_rank_bytes;
@@ -819,7 +831,7 @@ void register_builtin_engines() {
                          uint32_t start_c = c;
                          if (o.fit && o.fit_lossy && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {
                              const auto bplan = nemochonk_plan_budget(
-                                 g, cfg, c, eff_cap_b, o.fit_target_mb, use_mtp, true, o.fit_min_ctx, dense_quant);
+                                 g, cfg, c, eff_cap_b, o.fit_target_mb, use_mtp, true, o.fit_min_ctx, dense_quant, pf_chunk_ov);
                              if (bplan.chosen_context > 0 && bplan.chosen_context < start_c) {
                                  start_c = bplan.chosen_context;
                              }

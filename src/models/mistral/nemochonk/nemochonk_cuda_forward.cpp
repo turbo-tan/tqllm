@@ -533,31 +533,39 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
     project(w.wo, dsa_out, nullptr, y_buf, n_q);
 }
 
-void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify,
-                              const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan) {
-    bool attn_h = false;
+bool NemoChonkCuda::mixer_wants_half(const NemoChonkLayer & w, int n) const {
     if (w.is_gdp) {
-        if (w.gdp_fused.p) {
-            attn_h = mat_wants_half(w.gdp_fused, n);
-        } else {
-            attn_h = (w.gdp_qk_fused.p ? mat_wants_half(w.gdp_qk_fused, n)
-                                       : (mat_wants_half(w.wq, n) || mat_wants_half(w.wk, n))) ||
-                     (w.gdp_v_fused.p
-                          ? mat_wants_half(w.gdp_v_fused, n)
-                          : ((w.gdp_vg_fused.p ? mat_wants_half(w.gdp_vg_fused, n)
-                                               : (mat_wants_half(w.wv, n) || mat_wants_half(w.wg, n))) ||
-                             (w.gdp_ab_fused.p ? mat_wants_half(w.gdp_ab_fused, n)
-                                               : (mat_wants_half(w.w_alpha, n) || mat_wants_half(w.w_beta, n)))));
-        }
-    } else {
-        attn_h = dsa_wants_half(w, n);
+        if (w.gdp_fused.p) return mat_wants_half(w.gdp_fused, n);
+        return (w.gdp_qk_fused.p ? mat_wants_half(w.gdp_qk_fused, n)
+                                 : (mat_wants_half(w.wq, n) || mat_wants_half(w.wk, n))) ||
+               (w.gdp_v_fused.p
+                    ? mat_wants_half(w.gdp_v_fused, n)
+                    : ((w.gdp_vg_fused.p ? mat_wants_half(w.gdp_vg_fused, n)
+                                         : (mat_wants_half(w.wv, n) || mat_wants_half(w.wg, n))) ||
+                       (w.gdp_ab_fused.p ? mat_wants_half(w.gdp_ab_fused, n)
+                                         : (mat_wants_half(w.w_alpha, n) || mat_wants_half(w.w_beta, n)))));
     }
-    nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_attn_read, w.attn_norm, x_buf,
-                                    attn_h ? input_half : nullptr, cfg.hidden, cfg.rms_eps, n, s());
-    if (w.is_gdp) run_gdp_layer(w, n, attn_h ? input_half : nullptr, save_verify);
-    else run_dsa_layer(w, pos, n, attn_h ? input_half : nullptr, false, false, d_pos, dsa_plan);
-    nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_attn_mix, w.hc_attn_write,
-                                     cfg.hidden, n, s());
+    return dsa_wants_half(w, n);
+}
+
+void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify,
+                              const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan,
+                              bool pre_normed, const __half * pre_attn_h, bool skip_hc_write) {
+    const __half * attn_in_h = nullptr;
+    if (pre_normed) {
+        attn_in_h = pre_attn_h;
+    } else {
+        const bool attn_h = mixer_wants_half(w, n);
+        attn_in_h = attn_h ? input_half : nullptr;
+        nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_attn_read, w.attn_norm, x_buf,
+                                        attn_h ? input_half : nullptr, cfg.hidden, cfg.rms_eps, n, s());
+    }
+    if (w.is_gdp) run_gdp_layer(w, n, attn_in_h, save_verify);
+    else run_dsa_layer(w, pos, n, attn_in_h, false, false, d_pos, dsa_plan);
+    if (!skip_hc_write) {
+        nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_attn_mix, w.hc_attn_write,
+                                         cfg.hidden, n, s());
+    }
 }
 
 void NemoChonkCuda::run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h) {
@@ -608,11 +616,13 @@ void NemoChonkCuda::run_trunk_layers(int n, int pos, bool is_prefill, bool save_
         if (w.has_moe) {
             run_block_moe(w, pos, n, is_prefill, save_verify, d_pos, dsa_plan, assume_full_gpu);
         } else {
-            run_mixer(w, pos, n, save_verify, d_pos, dsa_plan);
+            run_mixer(w, pos, n, save_verify, d_pos, dsa_plan,
+                      /*pre_normed=*/false, /*pre_attn_h=*/nullptr, /*skip_hc_write=*/w.has_dense_ffn);
             if (w.has_dense_ffn) {
                 const bool ffn_h = mat_wants_half(w.ffn_up, n);
-                nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
-                                                ffn_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
+                nemochonk_cuda::hc_write_and_read_rmsnorm(
+                    streams_buf, y_buf, w.hc_attn_mix, w.hc_attn_write,
+                    w.hc_ffn_read, w.ffn_norm, x_buf, ffn_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
                 run_2mat_ffn(w.ffn_up, w.ffn_down, y_buf, n, ffn_h ? input_half : nullptr);
                 nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
             }
@@ -679,7 +689,8 @@ void NemoChonkCuda::relay_streams(bool send, int n) {
 }
 
 void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * verify_ids, uint32_t * out,
-                                  bool need_logits_on_rank0, bool client, bool is_prefill) {
+                                  bool need_logits_on_rank0, bool client, bool is_prefill,
+                                  bool precomputed_next_token) {
     const bool use_sampling = client && samp.temperature > 0.0f;
     const bool use_gpu_gumbel = use_sampling && full_vocab_draw(samp, cfg.vocab);
     const bool gpu_sampled = !use_sampling || use_gpu_gumbel;
@@ -699,7 +710,12 @@ void NemoChonkCuda::sample_tokens(int n, uint32_t first_pos, const uint32_t * ve
             return recent;
         };
         if (!use_sampling) {
-            common::argmax_finite_rows(scores, cfg.vocab, n, next_token, s());
+            if (!precomputed_next_token) {
+                const bool use_2p = n <= kNemoChonkVerifyMax;
+                common::argmax_finite_rows_2pass(scores, cfg.vocab, n, next_token,
+                                                 use_2p ? argmax_scratch_v : nullptr,
+                                                 use_2p ? argmax_scratch_i : nullptr, s());
+            }
         } else if (use_gpu_gumbel) {
             if (!gumbel_sampler) gumbel_sampler = std::make_unique<GumbelGpuSampler>();
             std::vector<uint32_t> pos_vec(static_cast<size_t>(n));
@@ -773,6 +789,7 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
     if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
     valid = false;
     try {
+        join_repair();
         if (!is_prefill && !capture && !ingest_mtp && n == 1) {
             uint32_t next = 0;
             if (try_run_decode_graph(ids, pos, n, sample, /*save_verify=*/false,
@@ -783,6 +800,7 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
         ensure_kv_mapped(pos + n);
         run_trunk(ids, pos, n, is_prefill, /*save_verify=*/false, capture);
         uint32_t next = 0;
+        bool precomputed_next_token = false;
         if (hi == cfg.n_layer) {
             const int H = cfg.hidden, S = cfg.hc_mult;
             if (mtp.loaded && ingest_mtp) {
@@ -791,7 +809,9 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
             }
             if (sample || capture) {
                 const float * last_stream = streams_buf + size_t(n - 1) * size_t(S * H);
-                const bool head_h = sample && mat_wants_half(head, 1);
+                const bool use_vh = sample && !capture && !is_prefill && !need_logits_on_rank0 && !full_logits_ &&
+                                    !(client && samp.temperature > 0.0f) && can_use_verify_head(1);
+                const bool head_h = sample && (use_vh || mat_wants_half(head, 1));
                 nemochonk_cuda::hc_read_rmsnorm(last_stream, hc_head_read, output_norm, x_buf,
                                                 head_h ? input_half : nullptr, H, cfg.rms_eps, 1, s(),
                                                 (mtp.loaded && !is_prefill) ? mtp.h_prev_last : nullptr);
@@ -800,13 +820,21 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
                                                     size_t(H) * sizeof(float), cudaMemcpyDeviceToHost, s()),
                                     "capturing final norm");
                 }
-                if (sample) project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
+                if (sample) {
+                    if (use_vh) {
+                        run_verify_head_argmax(input_half, 1, next_token);
+                        precomputed_next_token = true;
+                    } else {
+                        project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
+                    }
+                }
             }
             if (mtp.loaded && ingest_mtp) {
                 mtp_ingest_prefill(ids, pos, n);
             }
         }
-        if (sample) sample_tokens(1, uint32_t(pos + n), nullptr, &next, need_logits_on_rank0, client, is_prefill);
+        if (sample) sample_tokens(1, uint32_t(pos + n), nullptr, &next, need_logits_on_rank0, client, is_prefill,
+                                  precomputed_next_token);
         else synchronize();
         if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
         position = uint32_t(pos + n);
@@ -823,6 +851,7 @@ void NemoChonkCuda::forward_verify(const uint32_t * ids, int pos, int n, uint32_
     if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
     valid = false;
     try {
+        join_repair();
         ensure_kv_mapped(pos + n);
         ensure_verify_snapshots();
         verify_pending.active = true;
@@ -839,15 +868,24 @@ void NemoChonkCuda::forward_verify(const uint32_t * ids, int pos, int n, uint32_
 
         run_trunk(ids, pos, n, /*is_prefill=*/false, /*save_verify=*/true, nullptr);
 
+        bool precomputed_next_token = false;
         if (hi == cfg.n_layer) {
             const int H = cfg.hidden;
-            const bool head_h = mat_wants_half(head, n);
+            const bool use_vh = !full_logits_ && !(client && samp.temperature > 0.0f) &&
+                                can_use_verify_head(n);
+            const bool head_h = use_vh || mat_wants_half(head, n);
             nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, output_norm, x_buf,
                                             head_h ? input_half : nullptr, H, cfg.rms_eps, n, s(),
                                             mtp.loaded ? mtp.h_trunk_buf : nullptr);
-            project_head_rows(x_buf, head_h ? input_half : nullptr, scores, n);
+            if (use_vh) {
+                run_verify_head_argmax(input_half, n, next_token);
+                precomputed_next_token = true;
+            } else {
+                project_head_rows(x_buf, head_h ? input_half : nullptr, scores, n);
+            }
         }
-        sample_tokens(n, uint32_t(pos + 1), ids, next_out, /*need_logits_on_rank0=*/false, client);
+        sample_tokens(n, uint32_t(pos + 1), ids, next_out, /*need_logits_on_rank0=*/false, client, false,
+                      precomputed_next_token);
         position = uint32_t(pos + n);
         valid = true;
     } catch (...) {
@@ -856,7 +894,7 @@ void NemoChonkCuda::forward_verify(const uint32_t * ids, int pos, int n, uint32_
     }
 }
 
-void NemoChonkCuda::commit_verify(int k) {
+void NemoChonkCuda::commit_verify(int k, bool overlap_repair) {
     require_usable();
     if (!verify_pending.active)
         throw std::logic_error("nemochonk: commit() called without an active verify()");
@@ -902,27 +940,41 @@ void NemoChonkCuda::commit_verify(int k) {
         if (k < n && !gdp_states.empty()) {
             const size_t conv_b = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1) * sizeof(float);
             const size_t s_b = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv) * sizeof(float);
+            // Overlapped: the repair runs beside the next MTP drafts, which never touch the GDP states; join_repair() orders the next trunk pass.
+            const bool side = overlap_repair && repair_stream;
+            const cudaStream_t rs = side ? repair_stream.get() : s();
+            float * q_act = side ? rep_q : gdp_q_act, * k_act = side ? rep_k : gdp_k_act, * v_act = side ? rep_v : gdp_v_act;
+            if (side) {
+                nemochonk_check(cudaEventRecord(repair_fork_ev.get(), s()), "recording GDP repair fork");
+                nemochonk_check(cudaStreamWaitEvent(rs, repair_fork_ev.get()), "starting GDP repair");
+            }
             for (int blk = lo; blk < hi; ++blk) {
                 const auto & w = local[size_t(blk - lo)];
                 if (!w.is_gdp) continue;
                 auto & gs = gdp_states[size_t(w.gdp_idx)];
-                nemochonk_check(cudaMemcpyAsync(gs.conv, gs.snap_conv, conv_b, cudaMemcpyDeviceToDevice, s()),
+                nemochonk_check(cudaMemcpyAsync(gs.conv, gs.snap_conv, conv_b, cudaMemcpyDeviceToDevice, rs),
                                 "restoring GDP conv state");
-                nemochonk_check(cudaMemcpyAsync(gs.s, gs.snap_s, s_b, cudaMemcpyDeviceToDevice, s()),
+                nemochonk_check(cudaMemcpyAsync(gs.s, gs.snap_s, s_b, cudaMemcpyDeviceToDevice, rs),
                                 "restoring GDP recurrent state");
                 if (k > 0) {
                     nemochonk_cuda::gdp_conv1d_silu(gs.ver_q_raw, gs.ver_k_raw, gs.ver_v_raw, w.conv_w, gs.conv,
-                                                    gdp_q_act, gdp_k_act, gdp_v_act,
+                                                    q_act, k_act, v_act,
                                                     cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv, cfg.gdp_r,
-                                                    cfg.gdp_conv_k, k, s());
-                    nemochonk_cuda::gdp_recurrence_mamba2(gdp_q_act, gdp_k_act, gdp_v_act, nullptr, gs.ver_alpha,
+                                                    cfg.gdp_conv_k, k, rs);
+                    nemochonk_cuda::gdp_recurrence_mamba2(q_act, k_act, v_act, nullptr, gs.ver_alpha,
                                                           gs.ver_beta, w.ssm_a, w.dt_bias, nullptr, gs.s, nullptr,
                                                           cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv, cfg.gdp_r,
-                                                          cfg.gdp_decay_min, cfg.rms_eps, k, s(),
+                                                          cfg.gdp_decay_min, cfg.rms_eps, k, rs,
                                                           cfg.gdp_v_hr_order, cfg.gdp_beta_hr_order);
                 }
             }
-            synchronize();
+            if (side) {
+                nemochonk_check(cudaEventRecord(repair_ev.get(), rs), "recording GDP repair");
+                repair_pending = true;
+                ++repairs_overlapped;
+            } else {
+                synchronize();
+            }
         }
 
         position = verify_pending.pos + uint32_t(k);

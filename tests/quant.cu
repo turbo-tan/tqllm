@@ -1135,6 +1135,8 @@ int main() {
         cudaFree(out);
         for (auto * p : keep) cudaFree(p);
     }
+    extern void run_nc_exp_mt_tests(int & failures);
+    run_nc_exp_mt_tests(failures);
     {  // Q6_K loader (GGUF 14 -> I8H) + I8H prefill dequant vs the host Q6_K dequantiser
         const int qr = 40, qc = 768;
         std::vector<char> raw(size_t(qr) * qc / 256 * 210);

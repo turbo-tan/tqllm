@@ -1,6 +1,7 @@
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
 
+#include "debug.hpp"
 #include "dequant.hpp"
 #include "device_caps.hpp"
 #include "device_free.hpp"
@@ -224,7 +225,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
                              bool prompt_cache, int prefill_int8, size_t vram_cap_b,
                              NemoChonkDenseQuant dense_quant)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
-      tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_default_chunk(cfg.hidden))))),
+      tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_debug_prefill_chunk(cfg.hidden))))),
       pf_chunk(chunk), mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
       prefill_int8_opt(prefill_int8), vram_cap_bytes(vram_cap_b), dense_quant_mode(dense_quant) {
     if (ctx == 0 || ctx > uint32_t(std::numeric_limits<int>::max() / 2))
@@ -264,6 +265,8 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     cudaStream_t ms = nullptr;
     nemochonk_check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking), "creating miss CUDA stream");
     miss_stream.reset(ms);
+    if (debug_on("nc_dual_stream")) enable_dual_stream_moe();
+    mtp.draft_head = (std::max(0, tqllm::debug_int("nc_draft_head")) + 63) / 64 * 64;
     cudaEvent_t ev = nullptr;
     nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "creating router CUDA event");
     route_ev.reset(ev);
@@ -301,6 +304,8 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
 
     const auto t_state0 = std::chrono::steady_clock::now();
     allocate_state();
+    if (debug_on("nc_async_repair")) enable_async_repair();
+    prepare_verify_head(g, std::max(keep_free, kNemoChonkMinDecodeReserve));
     const size_t planned_exp = setup_experts(g, expert_budget, std::max(keep_free, kNemoChonkMinDecodeReserve), host_avail);
     if (planned_experts) *planned_experts = planned_exp;
     synchronize();
@@ -1137,6 +1142,11 @@ void NemoChonkCuda::allocate_state() {
         dmap_gu = alloc<int>(dmap_elems); dmap_dn = alloc<int>(dmap_elems);
         expert_lat_h = alloc<__half>(C * L);
         expert_up_b = static_cast<__nv_bfloat16 *>(layer_scratch); expert_act_h = static_cast<__half *>(layer_scratch);
+        if (dual_stream_moe && !expert_up_dec_b) {
+            expert_up_dec_b = alloc<__nv_bfloat16>(size_t(kNemoChonkVerifyMax) * K * F_exp);
+            expert_act_dec_h = reinterpret_cast<__half *>(expert_up_dec_b);
+            expert_lu_half = alloc<__half>(size_t(kNemoChonkVerifyMax) * L);
+        }
         expert_down_b = alloc<__nv_bfloat16>(C * K * L); expert_tmp_b = alloc<__nv_bfloat16>(K * L);
         pinned_experts = alloc_host<int>(C * K);
         pinned_slots_half = C * K;
@@ -1153,6 +1163,7 @@ void NemoChonkCuda::allocate_state() {
         mtp.d_draft_prob = alloc<float>(1); mtp.h_draft_prob = alloc_host<float>(1);
     }
     if (lo == 0) pinned_embed = alloc_host<float>(C * H);
+    allocate_decode_scratch();
     slab_alloc_active = false;
     slab_cursor.close_slab();
     active_slab_base = nullptr;

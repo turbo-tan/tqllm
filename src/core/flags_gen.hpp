@@ -85,7 +85,7 @@ inline constexpr Flag ALL[] = {
     {"TQFN_PREFILL_MXFP8", Kind::Debug, "1", "1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens", ""},
     {"TQFN_PRESENCE_LASTN", Kind::User, "64", "N: Flash-Next presence_penalty window, the last N output tokens (0 = the whole output, as OpenAI / vLLM)", ""},
     {"TQFN_TAIL_SKIP", Kind::Retired, "-", "removed", "--exact off (tail skip at rank 8)"},
-    {"TQFN_VERIFY_HEAD", Kind::Debug, "k3", "k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables)", ""}
+    {"TQFN_VERIFY_HEAD", Kind::Debug, "k3", "k3 / u4h / 0: quantized top-16 candidate verify head with exact rescore (Flash-Next Q6_K; NemoChonk Q6_K/Q8_0 incl --dense-quant q8_0 when full experts fit in VRAM; 0 disables)", ""}
 };
 inline const Flag * find(const char * name) {
     for (const auto & f : ALL)

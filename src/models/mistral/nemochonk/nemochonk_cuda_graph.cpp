@@ -101,14 +101,17 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
     }
 
     const bool is_head_rank = (hi == cfg.n_layer);
-    const bool greedy_in_graph = !tp && sample && is_head_rank && (!client || samp.temperature <= 0.0f);
+    const bool greedy_head = sample && is_head_rank && (!client || samp.temperature <= 0.0f) &&
+                             !need_logits_on_rank0 && !full_logits_;
+    const bool greedy_in_graph = !tp && greedy_head;
+    const bool use_vh_in_graph = greedy_head && can_use_verify_head(save_verify ? n : 1);
     const bool want_mtp_h = is_head_rank && mtp.loaded && (save_verify || sample);
 
     NemoChonkDecodeGraphKey key{};
     key.n = n;
     key.save_verify = save_verify;
     key.sample = sample;
-    key.greedy_in_graph = greedy_in_graph;
+    key.greedy_in_graph = greedy_in_graph || use_vh_in_graph;
     key.want_mtp_h = want_mtp_h;
     key.sparse = dsa_plan.sparse;
     key.mqa_splits = dsa_plan.mqa_splits;
@@ -155,22 +158,25 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
         run_trunk_layers(n, pos, /*is_prefill=*/false, save_verify, /*capture=*/nullptr,
                          d_pos_ptr, plan_ptr, /*assume_full_gpu=*/true);
         if (is_head_rank && sample) {
-            if (save_verify) {
-                const bool head_h = mat_wants_half(head, n);
-                nemochonk_cuda::hc_read_rmsnorm(streams_buf, hc_head_read, output_norm, x_buf,
-                                                head_h ? input_half : nullptr, H, cfg.rms_eps, n, s(),
-                                                want_mtp_h ? mtp.h_trunk_buf : nullptr);
-                project_head_rows(x_buf, head_h ? input_half : nullptr, scores, n);
+            const int hn = save_verify ? n : 1;
+            const bool use_vh = use_vh_in_graph;
+            const float * head_stream = save_verify ? streams_buf : (streams_buf + size_t(n - 1) * size_t(S * H));
+            const bool head_h = use_vh || mat_wants_half(head, hn);
+            float * raw_mtp = want_mtp_h ? (save_verify ? mtp.h_trunk_buf : mtp.h_prev_last) : nullptr;
+            nemochonk_cuda::hc_read_rmsnorm(head_stream, hc_head_read, output_norm, x_buf,
+                                            head_h ? input_half : nullptr, H, cfg.rms_eps, hn, s(), raw_mtp);
+            if (use_vh) {
+                run_verify_head_argmax(input_half, hn, next_token);
             } else {
-                const float * last_stream = streams_buf + size_t(n - 1) * size_t(S * H);
-                const bool head_h = mat_wants_half(head, 1);
-                nemochonk_cuda::hc_read_rmsnorm(last_stream, hc_head_read, output_norm, x_buf,
-                                                head_h ? input_half : nullptr, H, cfg.rms_eps, 1, s(),
-                                                want_mtp_h ? mtp.h_prev_last : nullptr);
-                project_head_rows(x_buf, head_h ? input_half : nullptr, scores, 1);
+                project_head_rows(x_buf, head_h ? input_half : nullptr, scores, hn);
+                if (greedy_in_graph) {
+                    const bool use_2p = n <= kNemoChonkVerifyMax;
+                    common::argmax_finite_rows_2pass(scores, cfg.vocab, n, next_token,
+                                                     use_2p ? argmax_scratch_v : nullptr,
+                                                     use_2p ? argmax_scratch_i : nullptr, s());
+                }
             }
             if (greedy_in_graph) {
-                common::argmax_finite_rows(scores, cfg.vocab, n, next_token, s());
                 nemochonk_check(cudaMemcpyAsync(pinned_next_tokens, next_token, size_t(n) * sizeof(int),
                                                 cudaMemcpyDeviceToHost, s()), "reading graphed next tokens");
             }
@@ -193,7 +199,29 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
                 graph_pos_pending = true;
             }
             launched_graph = true;
+        } catch (const std::exception & e) {
+            if (moe_stream) {
+                cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(moe_stream.get(), &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+                    cudaGraph_t orphan = nullptr;
+                    (void)cudaStreamEndCapture(moe_stream.get(), &orphan);
+                    if (orphan) (void)cudaGraphDestroy(orphan);
+                }
+            }
+            (void)cudaGetLastError();
+            std::fprintf(stderr, "nemochonk: decode graph capture failed: %s\n", e.what());
+            decode_graphs.tracker.abort_capture(slot_idx);
+            clear_decode_graphs();
+            decode_graphs.disabled = true;
         } catch (...) {
+            if (moe_stream) {
+                cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(moe_stream.get(), &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+                    cudaGraph_t orphan = nullptr;
+                    (void)cudaStreamEndCapture(moe_stream.get(), &orphan);
+                    if (orphan) (void)cudaGraphDestroy(orphan);
+                }
+            }
             (void)cudaGetLastError();
             decode_graphs.tracker.abort_capture(slot_idx);
             clear_decode_graphs();
@@ -232,7 +260,7 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
             }
         } else {
             const uint32_t first_pos = save_verify ? uint32_t(pos + 1) : uint32_t(pos + n);
-            sample_tokens(n, first_pos, save_verify ? ids : nullptr, next_out, need_logits_on_rank0, client, false);
+            sample_tokens(n, first_pos, save_verify ? ids : nullptr, next_out, need_logits_on_rank0, client, false, use_vh_in_graph);
         }
     } else {
         synchronize();

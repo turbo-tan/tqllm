@@ -61,4 +61,8 @@ void argmax(const float * x, int n, int * out, cudaStream_t s);
 void argmax_rows(const float * x, int n, int rows, int * out, cudaStream_t s);
 // finite-aware per-row argmax: ignores NaN/+Inf/-Inf, lowest-ID tie break, writes -1 if no finite value exists
 void argmax_finite_rows(const float * x, int n, int rows, int * out, cudaStream_t s);
+constexpr int kArgmax2PassBlocks = 128;
+// Multi-CTA 2-pass finite-aware per-row argmax for large vocab (scratch_v/i need rows * kArgmax2PassBlocks elems).
+void argmax_finite_rows_2pass(const float * x, int n, int rows, int * out,
+                              float * scratch_v, int * scratch_i, cudaStream_t s);
 }  // namespace tqllm_cuda::common
