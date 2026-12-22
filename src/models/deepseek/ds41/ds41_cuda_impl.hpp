@@ -439,8 +439,9 @@ struct Ds41Cuda final : Engine {
     double last_dspark_draft_us = 0.0;  // EMA of last-rank DSpark draft duration observed by peer ranks (us)
     double pcie_h2d_gbps = 0.0;       // startup-measured pinned host->device PCIe H2D link bandwidth (GB/s)
     double host_ddr_gbps = 0.0;       // startup-measured multi-threaded host DDR streaming read bandwidth (GB/s)
+    double disk_gbps = 0.0;           // measured once per machine, like the two above
+    std::string experts_file;         // a file that holds experts: what the disk speed is measured on
     size_t cpu_lane_scratch_bytes = 0;
-    int cpu_lane_eligible_count = 0;
     bool cpu_lane_calibrated = false;
     struct CpuLaneScratch {
         std::vector<int> miss_asg_ids, hit_uniq, async_promote;

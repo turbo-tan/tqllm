@@ -695,6 +695,8 @@ struct NemoChonkCuda final : Engine {
     std::vector<uint8_t> moe_res_first_eligible;
     double pcie_h2d_gbps = 0.0;
     double host_ddr_gbps = 0.0;
+    double disk_gbps = 0.0;
+    std::string experts_file;  // a file that holds experts: what the disk speed is measured on
     bool cpu_lane_calibrated = false;
     std::vector<int *> moe_full_slot_of_dev;   // [n_local_moe] device slot_of[E] for 100%-resident E/E layers
     std::vector<uint64_t> moe_full_gen;        // [n_local_moe] bank_gen(mi) last uploaded to moe_full_slot_of_dev (0 = inactive)

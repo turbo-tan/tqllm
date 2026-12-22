@@ -211,7 +211,8 @@ add_executable(test-cpu-iq tests/cpu_iq.cpp $<TARGET_OBJECTS:tqllm-cpu-experts-h
 target_include_directories(test-cpu-iq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 add_test(NAME cpu-iq COMMAND test-cpu-iq)
 set_tests_properties(cpu-iq PROPERTIES LABELS cpu)
-add_executable(test-host-tier-cpu-exec tests/host_tier_cpu_exec.cpp src/experts/host_tier_cpu_exec.cpp src/experts/cpu_x3.cpp $<TARGET_OBJECTS:tqllm-cpu-experts-host>)
+add_executable(test-host-tier-cpu-exec tests/host_tier_cpu_exec.cpp src/experts/host_tier_cpu_exec.cpp src/experts/host_tier_speeds.cpp
+  src/experts/cpu_x3.cpp ${TQLLM_OS_SOURCE} $<TARGET_OBJECTS:tqllm-cpu-experts-host>)
 target_include_directories(test-host-tier-cpu-exec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 target_link_libraries(test-host-tier-cpu-exec PRIVATE Threads::Threads)
 add_test(NAME host-tier-cpu-exec COMMAND test-host-tier-cpu-exec)
@@ -541,7 +542,8 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
     src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp
     src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_x3.cpp
-    src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/moe_cpu_pool.cpp
+    src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/host_tier_speeds.cpp
+    src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu
     src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu
     src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu

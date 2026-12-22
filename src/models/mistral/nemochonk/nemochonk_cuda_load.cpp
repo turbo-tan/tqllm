@@ -1251,6 +1251,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                                                  " bits per weight, a width this build has no expert kernels for");
                 padded_expert_fmt = wf;
             }
+            experts_file = t.file.empty() ? g.path : t.file;
             const MappedGguf * mapping = nullptr;
             std::shared_ptr<os::ReadFile> raw_file;
             std::function<std::vector<char>(uint64_t)> make_slice;

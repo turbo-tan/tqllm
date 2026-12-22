@@ -115,6 +115,17 @@ inline size_t device_process_used_bytes() {
     return 0;
 }
 
+// Name and id of the current GPU, "" when unknown: which card a stored measurement belongs to.
+inline std::string gpu_identity() {
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) { (void)cudaGetLastError(); return {}; }
+    std::string id = std::string(prop.name) + '|';
+    char hex[3];
+    for (char b : prop.uuid.bytes) { std::snprintf(hex, sizeof hex, "%02x", unsigned(uint8_t(b))); id += hex; }
+    return id;
+}
+
 // Measure sustained pinned-host -> device PCIe H2D bandwidth (~15 ms on discrete GPUs).
 // Returns fallback_gbps on host-coherent GPUs (e.g. GB10) or if any allocation/copy probe fails.
 // Always synchronizes `ps` before freeing temporary buffers so partial async copy failures never
