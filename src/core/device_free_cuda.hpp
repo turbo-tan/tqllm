@@ -110,6 +110,17 @@ inline size_t device_process_used_bytes() {
     return 0;
 }
 
+// Name and id of the current GPU, "" when unknown: which card a stored measurement belongs to.
+inline std::string gpu_identity() {
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) { (void)cudaGetLastError(); return {}; }
+    std::string id = std::string(prop.name) + '|';
+    char hex[3];
+    for (char b : prop.uuid.bytes) { std::snprintf(hex, sizeof hex, "%02x", unsigned(uint8_t(b))); id += hex; }
+    return id;
+}
+
 namespace detail {
 struct DeviceMemory { size_t free = 0, total = 0; };
 inline DeviceMemory device_memory() {  // cudaMemGetInfo corrected for unified memory (device_free.hpp); zeros on error

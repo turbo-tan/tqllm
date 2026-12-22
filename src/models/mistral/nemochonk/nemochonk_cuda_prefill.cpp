@@ -1337,33 +1337,14 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         for (int e = 0; e < E; ++e) if (in_seed[size_t(e)]) res_mask[size_t(e)] = 1u;
                         for (int e : scr_cold_ids) if (e >= 0 && e < E) in_tier_mask[size_t(e)] = 1u;
                         const bool nvme_active = !lot_cold_ids.empty();
-                        size_t pre_loaded = 0;
-                        if (nvme_active) {
-                            for (int sl = 0; sl < 2; ++sl) {
-                                if (pa_pre_done[size_t(sl)]) pre_loaded += pa_pre_ids[size_t(sl)].size();
-                            }
-                        }
-                        const size_t rem_nvme = lot_cold_ids.size() > pre_loaded
-                                                    ? (lot_cold_ids.size() - pre_loaded)
-                                                    : 0u;
-                        const bool heavy_nvme = rem_nvme >= 12u;
+                        // The split and the thread count pick the output bits, so neither may look at the reads done so far.
+                        const bool heavy_nvme = lot_cold_ids.size() >= 12u;
                         const int base_th = cpu_exec->threads();
                         const int cpu_pf_threads = heavy_nvme
                             ? ((base_th >= 4) ? std::max(2, base_th - 2) : base_th)
                             : base_th;
                         const double pcie_gbps = pcie_h2d_gbps > 0.0 ? pcie_h2d_gbps : 12.0;
                         const double gpu_eff_pcie = nvme_active ? pcie_gbps : (pcie_gbps * 0.78);
-                        double nvme_gbps = 6.2;
-                        {
-                            const auto st = host_tier->stats();
-                            const uint64_t disk_b = st.load_bytes + st.stream_read_bytes;
-                            if (disk_b >= (uint64_t(256) << 20) && st.load_ms > 1.0)
-                                nvme_gbps = std::clamp(double(disk_b) / (st.load_ms * 1.0e6), 1.0, 16.0);
-                        }
-                        if (nvme_active && pre_loaded > 0) {
-                            const size_t rem = std::max<size_t>(1u, rem_nvme);
-                            nvme_gbps = std::min(16.0, nvme_gbps * (double(lot_cold_ids.size()) / double(rem)));
-                        }
                         HostTierCpuTiming adj_cost{};
                         const HostTierCpuTiming * cpu_cost = nullptr;
                         if (size_t(mi) < moe_cpu_cost.size() && moe_cpu_cost[size_t(mi)].valid()) {
@@ -1379,7 +1360,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         const int max_cpu_asgs = int(std::min<size_t>(sp.sw_cpu_cap, size_t(std::numeric_limits<int>::max())));
                         const std::vector<int> cpu_cand = host_tier_select_prefill_cpu_experts(
                             buckets, res_mask, in_tier_mask, moe_slot_bytes[size_t(mi)], cpu_pf_threads,
-                            gpu_eff_pcie, nvme_gbps, /*max_tok_per_expert=*/32, max_cpu_asgs, cpu_cost,
+                            gpu_eff_pcie, disk_gbps, /*max_tok_per_expert=*/32, max_cpu_asgs, cpu_cost,
                             /*exclude_mask=*/nullptr, host_ddr_gbps);
                         if (!cpu_cand.empty()) {
                             std::vector<uint8_t> on_cpu(size_t(E), 0u);
