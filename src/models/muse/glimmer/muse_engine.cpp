@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
+#include <set>
 #include <stdexcept>
 
 namespace tqllm {
@@ -206,6 +208,13 @@ void MuseEngine::cleanup_cuda() {
     int saved_dev = -1;
     const bool have_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
 
+    for (auto & d : devs_) {
+        if (d.stream) {
+            (void) cudaSetDevice(d.dev);
+            (void) cudaStreamSynchronize(d.stream);
+        }
+    }
+
     if (drafter_ && !devs_.empty()) {
         (void) cudaSetDevice(devs_[size_t(drafter_rank())].dev);
         drafter_.reset();
@@ -300,12 +309,7 @@ void MuseEngine::cleanup_cuda() {
 
     for (auto & d : devs_) {
         (void) cudaSetDevice(d.dev);
-        for (auto & kv : d.graphs) {
-            if (kv.second) {
-                cudaGraphExecDestroy(kv.second);
-            }
-        }
-        d.graphs.clear();
+        d.graph_runner.clear();
         d.i8.reset();
         d.fp8.reset();
         d.lt_meta.clear();
@@ -1765,11 +1769,9 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
     const bool graph_eligible = head && !has_active_images_in_range(pos, n) &&
         ((n == 1 && !all_rows) || (all_rows && n >= 1 && n <= kMaxVerifyN));
     const int mode_key = (cur_slot_ << 4) | (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0) | (tree_active ? 8 : 0);
-    const std::pair<int, int> warm_key{n, mode_key};
-    const bool do_warm = graph_eligible && (warmed_graphs_.find(warm_key) == warmed_graphs_.end());
     const int bucket = std::max<int>(640, int(context_));
     const int eager_hint = (n <= kMaxVerifyN) ? bucket : seq_max;
-    const std::tuple<int, int, int> gkey{n, mode_key, bucket};
+    const DevCtx::MuseGraphKey gkey{n, mode_key, bucket};
 
     for (int r = 0; r < W; ++r) {
         if (r > 0) {
@@ -1778,48 +1780,13 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
         }
         ScopedRank sr(*this, r);
         const bool rank_head = head && (r == W - 1);
-        if (graph_eligible && !do_warm) {
-            auto it = cur().graphs.find(gkey);
-            if (it == cur().graphs.end() && cur().failed_graphs.find(gkey) == cur().failed_graphs.end()) {
-                size_t free_b = 0;
-                size_t total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (256ULL << 20)) {
-                    cudaGraph_t g = nullptr;
-                    cudaGraphExec_t ge = nullptr;
-                    if (cudaStreamBeginCapture(cur().stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                        forward_rank_body(r, n, bucket, rank_head, all_rows, pos);
-                        if (cudaStreamEndCapture(cur().stream, &g) == cudaSuccess && g) {
-                            if (cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0) == cudaSuccess && ge) {
-                                it = cur().graphs.emplace(gkey, ge).first;
-                            } else {
-                                (void) cudaGetLastError();
-                                cur().failed_graphs.insert(gkey);
-                            }
-                            cudaGraphDestroy(g);
-                        } else {
-                            (void) cudaGetLastError();
-                            cur().failed_graphs.insert(gkey);
-                        }
-                    } else {
-                        (void) cudaGetLastError();
-                        cur().failed_graphs.insert(gkey);
-                    }
-                }
-            }
-            if (it != cur().graphs.end()) {
-                ck(cudaGraphLaunch(it->second, cur().stream));
-                continue;
-            }
-        }
-        forward_rank_body(r, n, eager_hint, rank_head, all_rows, pos);
+        cur().graph_runner.run(
+            cur().stream, gkey, uint64_t(0),
+            [&] { forward_rank_body(r, n, bucket, rank_head, all_rows, pos); },
+            [&] { forward_rank_body(r, n, eager_hint, rank_head, all_rows, pos); },
+            graph_eligible);
     }
 
-    if (do_warm) {
-        warmed_graphs_.insert(warm_key);
-        if (n == 1 && !all_rows) {
-            decode_warmed_ = true;
-        }
-    }
     if (drafter_) {
         const bool tapped = capture_feat_ && !skip_feat_tap_;
         if (tapped && W > 1 && total_remote_taps_ > 0) {
