@@ -27,6 +27,8 @@
 
 ## 🔥 News
 
+- **3.7.0** (2026-12-22): faster drafting for Muse-Glimmer-1.5, its GSQ-RCO files, NemoChonk that loads its experts at start, and a model picker in `tqllm`.
+  [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.7.0)
 - **3.6.1** (2026-12-21): bug fixes for long DeepSeek-V4.1-Flash chats, NemoChonk with thinking off, and older Muse drafter files.
   [Release notes](https://github.com/turbo-tan/tqllm/releases/tag/v3.6.1)
 - **3.6.0** (2026-12-21): NemoChonk-Flash-422B on two RTX 3090s with prompts up to 256K tokens, NemoChonk-Nano-95B on 8 GB of VRAM, a faster
