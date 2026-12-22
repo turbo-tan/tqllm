@@ -848,6 +848,7 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
         int slot = 0;
         int want = 0;
         bool greedy = false;
+        bool sampled = false;
         std::vector<uint32_t> drafts;
     };
     std::vector<LiveSlot> live;
@@ -872,16 +873,17 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
             continue;
         }
         const bool greedy = (st.sp.temperature <= 0.0f && !st.sp.penalized());
+        const bool sampled = (st.sp.temperature > 0.0f && hp.vocab_size >= 16u);
         int want = 0;
         const int eff_max = (g.req_drafts > 0) ? std::min(g.req_drafts, max_drafts_) : max_drafts_;
-        if (drafter_ && eff_max > 0 && greedy) {
+        if (drafter_ && eff_max > 0 && (greedy || sampled)) {
             const uint32_t remain_ctx = (context_ > g.pos + 1u) ? (context_ - g.pos - 1u) : 0u;
             const uint32_t remain_cnt = (g.count > g.out.size()) ? uint32_t(g.count - g.out.size()) : 0u;
             want = std::min<int>({eff_max, drafter_->block() - 1,
                                   int(std::min(remain_ctx, remain_cnt)) - 1});
             if (want < 0) want = 0;
         }
-        live.push_back({i, s, want, greedy, {}});
+        live.push_back({i, s, want, greedy, sampled, {}});
     }
 
     if (live.empty()) return;
@@ -911,6 +913,7 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
         }
         if (!drf_seqs.empty() && max_want > 0) {
             ScopedRank srl(*this, drafter_rank());
+            drafter_->set_noise(false, 0u, 0u, 0.f, 0.f);
             auto all_drafts = drafter_->draft_multi(drf_seqs, drf_anc, drf_pos, max_want, dfl_embed(), dfl_head());
             for (size_t d = 0; d < drf_idx.size(); ++d) {
                 auto & dv = all_drafts[d];
@@ -927,8 +930,10 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
     segs.reserve(live.size());
 
     bool all_greedy = true;
+    bool need_top16 = false;
     for (const auto & ls : live) {
         if (!ls.greedy) all_greedy = false;
+        if (ls.sampled) need_top16 = true;
         const Gen & g = slot_[size_t(ls.slot)].gen;
         const int off = int(batch_toks.size());
         batch_toks.push_back(g.tok);
@@ -951,6 +956,9 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
                            cudaMemcpyDeviceToHost, cur().stream));
     }
     synchronize();
+    if (need_top16) {
+        read_verify_top16(total_n);
+    }
 
     std::vector<int> inj_seqs;
     std::vector<const bf16 *> inj_feats;
@@ -967,8 +975,28 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
         const uint32_t * seg_next = h_verify_amax_ + seg.off;
 
         int a = 0;
-        while (a < int(ls.drafts.size()) && seg_next[a] == ls.drafts[size_t(a)]) {
-            ++a;
+        uint32_t tail_tok = 0;
+        if (ls.greedy) {
+            while (a < int(ls.drafts.size()) && seg_next[a] == ls.drafts[size_t(a)]) {
+                ++a;
+            }
+            tail_tok = seg_next[a];
+        } else if (ls.sampled) {
+            std::vector<uint32_t> rec;
+            if (st.sp.penalized()) rec = g.out;
+            bool have_tail = false;
+            for (; a < int(ls.drafts.size()); ++a) {
+                const uint32_t wt = pick_top16(st, seg.off + a, rec, uint32_t(g.out.size() + size_t(a)));
+                if (wt != ls.drafts[size_t(a)]) {
+                    tail_tok = wt;
+                    have_tail = true;
+                    break;
+                }
+                if (st.sp.penalized()) rec.push_back(wt);
+            }
+            if (!have_tail) {
+                tail_tok = pick_top16(st, seg.off + a, rec, uint32_t(g.out.size() + size_t(a)));
+            }
         }
         const int n_commit = 1 + a;
 
@@ -1011,8 +1039,8 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
         }
         if (!hit_stop) {
             g.pos += uint32_t(n_commit);
-            if (ls.greedy) {
-                g.tok = seg_next[a];
+            if (ls.greedy || ls.sampled) {
+                g.tok = tail_tok;
             } else {
                 std::vector<float> hrow(hp.vocab_size);
                 {

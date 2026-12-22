@@ -273,7 +273,7 @@ int run_muse15_tree_verify_case(const std::filesystem::path & dir) {
     return fails;
 }
 
-int run_muse15_sampled_spec_case(const std::filesystem::path & dir) {
+int run_muse15_sampled_spec_case(const std::filesystem::path & dir, int gpu_count) {
     const auto tqt_path = dir / "muse15_tqt3_3090_quant.gguf";
     if (!std::filesystem::exists(tqt_path)) {
         std::puts("FAIL [muse15_sampled_spec] missing tqt3 fixture");
@@ -328,10 +328,13 @@ int run_muse15_sampled_spec_case(const std::filesystem::path & dir) {
         write_bf16_safetensors(dfl_dir / "model.safetensors", st);
     }
 
-    const GgufFile tgt_g = gguf_open(tqt_path.string());
-    auto spec_eng = make_muse_engine_gguf(tgt_g, "", 256u, dfl_dir.string());
-    auto plain_ref = make_muse_engine_gguf(tgt_g, "", 256u);
+    int cur_dev = 0, maj = 0, min = 0;
+    cudaGetDevice(&cur_dev);
+    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, cur_dev);
+    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, cur_dev);
+    const bool qkv_ok = (maj >= 8 || (maj == 7 && min == 0));
 
+    const GgufFile tgt_g = gguf_open(tqt_path.string());
     int fails = 0;
     struct SampledCfg {
         const char * name;
@@ -347,38 +350,118 @@ int run_muse15_sampled_spec_case(const std::filesystem::path & dir) {
         {"muse15_sampled_t08", 0.8f, 0.9f, 12, 0.0f, 1.0f, 0.0f, 42ull},
         {"muse15_sampled_pen", 0.8f, 0.95f, 16, 0.3f, 1.1f, 0.2f, 1337ull},
     };
+    const std::vector<uint32_t> prompt = {1u, 4u, 7u, 11u};
+    constexpr uint32_t kGenLen = 48u;  // crosses output position 32 (BN=32 attention tile boundary)
+
     uint64_t total_prop_lin = 0, total_acc_lin = 0;
     uint64_t total_prop_tree = 0, total_acc_tree = 0;
-    for (const auto & sc : sampled_cfgs) {
-        auto run_sampled = [&](tqllm::Engine & e, uint64_t * st) {
-            e.set_sampling(sc.temp, sc.top_p, sc.top_k, sc.seed, sc.presence);
-            e.set_penalties(sc.repeat, sc.frequency);
-            e.set_ignore_eos(true);
-            e.spec_begin({1u, 4u, 7u, 11u}, 24u, 0);
-            while (e.spec_advance()) {}
-            return e.spec_finish(st);
-        };
-        const auto s_plain = run_sampled(*plain_ref, nullptr);
-        spec_eng->set_tree(false);
-        uint64_t st_lin[5]{};
-        const auto s_lin = run_sampled(*spec_eng, st_lin);
-        total_prop_lin += st_lin[1];
-        total_acc_lin += st_lin[2];
-        bool ok = (s_lin == s_plain) && (st_lin[1] > 0u);
-        if (tqllm::has_mma_m16n8()) {
-            spec_eng->set_tree(true);
-            uint64_t st_tree[5]{};
-            const auto s_tree = run_sampled(*spec_eng, st_tree);
-            total_prop_tree += st_tree[1];
-            total_acc_tree += st_tree[2];
-            ok = ok && (s_tree == s_plain) && (st_tree[1] > 0u);
+    std::vector<std::vector<uint32_t>> bf16_refs(2);
+
+    const std::vector<const char *> kv_modes = qkv_ok
+        ? std::vector<const char *>{"bf16", "q8/q8", "q4/q4"}
+        : std::vector<const char *>{"bf16"};
+    for (const char * kv : kv_modes) {
+        auto spec_eng = make_muse_engine_gguf(tgt_g, "", 256u, dfl_dir.string(), kv);
+        auto plain_ref = make_muse_engine_gguf(tgt_g, "", 256u, "", kv);
+        for (size_t ci = 0; ci < 2u; ++ci) {
+            const auto & sc = sampled_cfgs[ci];
+            auto run_sampled = [&](tqllm::Engine & e, uint64_t * st) {
+                e.set_sampling(sc.temp, sc.top_p, sc.top_k, sc.seed, sc.presence);
+                e.set_penalties(sc.repeat, sc.frequency);
+                e.set_ignore_eos(true);
+                e.spec_begin(prompt, kGenLen, 0);
+                while (e.spec_advance()) {}
+                return e.spec_finish(st);
+            };
+            const auto s_plain = run_sampled(*plain_ref, nullptr);
+            if (std::string(kv) == "bf16") bf16_refs[ci] = s_plain;
+            spec_eng->set_tree(false);
+            uint64_t st_lin[5]{};
+            const auto s_lin = run_sampled(*spec_eng, st_lin);
+            total_prop_lin += st_lin[1];
+            total_acc_lin += st_lin[2];
+            bool ok = (s_lin == s_plain) && (s_lin.size() == kGenLen) && (st_lin[1] > 0u);
+            if (tqllm::has_mma_m16n8()) {
+                spec_eng->set_tree(true);
+                uint64_t st_tree[5]{};
+                const auto s_tree = run_sampled(*spec_eng, st_tree);
+                total_prop_tree += st_tree[1];
+                total_acc_tree += st_tree[2];
+                ok = ok && (s_tree == s_plain) && (s_tree.size() == kGenLen) && (st_tree[1] > 0u);
+            }
+            if (!ok) {
+                std::printf("FAIL [%s:%s] eq_lin=%d prop_lin=%llu\n",
+                            sc.name, kv, int(s_lin == s_plain), (unsigned long long)st_lin[1]);
+                ++fails;
+            }
         }
-        if (!ok) {
-            std::printf("FAIL [%s] eq_lin=%d prop_lin=%llu\n",
-                        sc.name, int(s_lin == s_plain), (unsigned long long)st_lin[1]);
+    }
+    if (total_acc_lin == 0u || (tqllm::has_mma_m16n8() && total_acc_tree == 0u)) {
+        std::printf("FAIL [muse15_sampled_spec] zero accepted drafts (lin=%llu tree=%llu)\n",
+                    (unsigned long long)total_acc_lin, (unsigned long long)total_acc_tree);
+        ++fails;
+    }
+
+    // Multi-slot batched sampled decoding (2 concurrent sampled slots with top-16 readback + drafting).
+    {
+        auto multi = make_muse_engine_gguf(tgt_g, "", 256u, dfl_dir.string(), "bf16", false, {}, {}, false, 2);
+        for (int s = 0; s < 2; ++s) {
+            const auto & sc = sampled_cfgs[size_t(s)];
+            multi->select_slot(s);
+            multi->set_sampling(sc.temp, sc.top_p, sc.top_k, sc.seed, sc.presence);
+            multi->set_penalties(sc.repeat, sc.frequency);
+            multi->set_ignore_eos(true);
+            multi->spec_begin(prompt, kGenLen, 0);
+        }
+        int ids[2] = {0, 1};
+        bool done[2] = {false, false};
+        while (!done[0] || !done[1]) {
+            int act[2]{};
+            bool adone[2]{};
+            int na = 0;
+            for (int s = 0; s < 2; ++s) {
+                if (!done[s]) act[na++] = ids[s];
+            }
+            multi->spec_step(act, na, adone);
+            for (int i = 0; i < na; ++i) done[act[i]] = adone[i];
+        }
+        uint64_t stb0[5]{}, stb1[5]{};
+        multi->select_slot(0);
+        const auto b0 = multi->spec_finish(stb0);
+        multi->select_slot(1);
+        const auto b1 = multi->spec_finish(stb1);
+        if (b0 != bf16_refs[0] || b1 != bf16_refs[1] || stb0[1] == 0u || stb1[1] == 0u) {
+            std::printf("FAIL [muse15_sampled_batched] eq0=%d eq1=%d prop0=%llu prop1=%llu\n",
+                        int(b0 == bf16_refs[0]), int(b1 == bf16_refs[1]),
+                        (unsigned long long)stb0[1], (unsigned long long)stb1[1]);
             ++fails;
         }
     }
+
+    // 2-GPU tensor-parallel sampled decoding (exercises allocate_tp() host top-16 buffers, plain + drafter).
+    {
+        const std::vector<int> devs2 = (gpu_count >= 2) ? std::vector<int>{0, 1} : std::vector<int>{0, 0};
+        auto tp_plain = make_muse_engine_gguf(tgt_g, "", 256u, "", "bf16", false, {}, devs2, true);
+        auto tp_spec = make_muse_engine_gguf(tgt_g, "", 256u, dfl_dir.string(), "bf16", false, {}, devs2, true);
+        const auto & sc = sampled_cfgs[0];
+        auto run_tp = [&](tqllm::Engine & e, uint64_t * st) {
+            e.set_sampling(sc.temp, sc.top_p, sc.top_k, sc.seed, sc.presence);
+            e.set_penalties(sc.repeat, sc.frequency);
+            e.set_ignore_eos(true);
+            e.spec_begin(prompt, kGenLen, 0);
+            while (e.spec_advance()) {}
+            return e.spec_finish(st);
+        };
+        const auto s_tp_plain = run_tp(*tp_plain, nullptr);
+        uint64_t st_tp[5]{};
+        const auto s_tp_spec = run_tp(*tp_spec, st_tp);
+        if (s_tp_spec != s_tp_plain || s_tp_spec.size() != kGenLen || st_tp[1] == 0u) {
+            std::printf("FAIL [muse15_sampled_tp2] eq=%d len=%zu prop=%llu\n",
+                        int(s_tp_spec == s_tp_plain), s_tp_spec.size(), (unsigned long long)st_tp[1]);
+            ++fails;
+        }
+    }
+
     std::printf("case %-18s lin=%llu/%llu tree=%llu/%llu -> %s\n",
                 "muse15_sampled_spec",
                 (unsigned long long)total_acc_lin, (unsigned long long)total_prop_lin,

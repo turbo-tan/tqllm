@@ -429,6 +429,8 @@ void MuseEngine::allocate_tp() {
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_amax_), sizeof(uint32_t)));
     ck(cudaHostAlloc(reinterpret_cast<void **>(&h_verify_amax_), size_t(kMaxVerifyN) * sizeof(uint32_t),
                      cudaHostAllocMapped | cudaHostAllocPortable));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_v_), size_t(kMaxVerifyN) * 16u * sizeof(float)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_i_), size_t(kMaxVerifyN) * 16u * sizeof(uint32_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
