@@ -995,7 +995,7 @@ struct NemoChonkCuda final : Engine {
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
     bool mixer_wants_half(const NemoChonkLayer & w, int n) const;
     void allocate_decode_scratch();
-    void prepare_verify_head(const GgufFile & g);
+    void prepare_verify_head(const GgufFile & g, size_t keep_free);
     bool can_use_verify_head(int n) const noexcept;
     void run_verify_head_argmax(const __half * x_h, int n, int * out_tokens);
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,

@@ -13,8 +13,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
+#include <string_view>
 #include <vector>
 
 namespace tqllm {
@@ -50,6 +52,7 @@ struct NemoChonkVramPlan {
     uint64_t non_expert_bytes = 0;       // dense weights + norms + KV + indexer K + GDP states (excluding tok_embd if host)
     uint64_t tok_embd_bytes = 0;         // token_embd.weight
     uint64_t head_bytes = 0;             // output.weight (last rank only)
+    uint64_t verify_head_bytes = 0;      // K3T verify head + scratch (last rank when experts fit)
     uint64_t scratch_per_rank_bytes = 0; // activation scratch + dequant_half per rank
     uint64_t routed_expert_bytes = 0;    // total 100% routed experts across all trunk (+ optional MTP) MoE layers
     uint64_t mtp_expert_bytes = 0;       // MTP routed expert bytes (weighted 1.6x or 3.4x under NVMe spill to match setup_experts)
@@ -225,6 +228,31 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
         }
     }
     return b;
+}
+
+inline bool nemochonk_verify_head_env_on() noexcept {
+    const char * env = std::getenv("TQFN_VERIFY_HEAD");
+    return !(env && std::string_view(env) == "0");
+}
+
+inline uint64_t nemochonk_verify_head_bytes(const GgufFile & g, const NemoChonkConfig & cfg, bool enabled,
+                                            NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off) {
+    (void)dense_quant;
+    if (!enabled || cfg.vocab < 64 || (cfg.hidden % 256) != 0) return 0u;
+    const auto it = g.tensors.find(nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output));
+    if (it == g.tensors.end()) return 0u;
+    const auto & t = it->second;
+    if (t.ne.size() < 2) return 0u;
+    uint64_t elems = 1u;
+    for (uint64_t d : t.ne) elems *= d;
+    const int cols = int(t.ne[0]);
+    const int rows = cols > 0 ? int(elems / uint64_t(cols)) : 0;
+    if (rows != cfg.vocab || cols != cfg.hidden) return 0u;
+    if (t.type != GGML_Q6_K && t.type != GGML_Q8_0) return 0u;
+    const uint64_t alloc_rows = uint64_t(((cfg.vocab + 15) / 16) * 16);
+    const uint64_t h_blk = uint64_t(cfg.hidden / 256);
+    const uint64_t scr_bytes = uint64_t(8) * 256u * 16u * 8u;  // kNemoChonkVerifyMax * kTopkChunks * 16 * 8
+    return alloc_rows * h_blk * (96u + 20u) + scr_bytes;
 }
 
 inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
@@ -424,6 +452,13 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         i8_scr = max_i8_w_b + C * max_in_cols + (uint64_t(32) << 20) + slab_b;
     }
     plan.scratch_per_rank_bytes = core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b + i8_scr;
+    const uint64_t vh_b = nemochonk_verify_head_bytes(g, cfg, nemochonk_verify_head_env_on(), dense_quant);
+    if (vh_b > 0 &&
+        (vram_budget_bytes == 0 ||
+         vram_budget_bytes >= plan.non_expert_bytes + plan.routed_expert_bytes + plan.head_bytes + vh_b +
+                                  (uint64_t(1) << 30))) {
+        plan.verify_head_bytes = vh_b;
+    }
     return plan;
 }
 
@@ -1044,7 +1079,8 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
             nemochonk_device_tensor_bytes(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::OutputNorm), true) +
             nemochonk_device_tensor_bytes(g, nemochonk_tensor_name(cfg, -1, NemoChonkRole::HcHeadRead), true);
         p.fixed_device_bytes = kNemoChonkCudaCtxFloorBytes + vp.non_expert_bytes + vp.head_bytes +
-                               global_norms + (p.embed_on_host ? 0u : vp.tok_embd_bytes) + scratch;
+                               vp.verify_head_bytes + global_norms + (p.embed_on_host ? 0u : vp.tok_embd_bytes) +
+                               scratch;
 
         uint64_t slot_sum = 0;
         for (size_t sb : vp.moe_slot_bytes) slot_sum += uint64_t(sb);

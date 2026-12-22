@@ -654,8 +654,13 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, dense_quant, pf_chunk_ov);
         const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
+        const uint64_t my_b_after_fixed = fr > fixed ? uint64_t(fr) - fixed : 0u;
+        const bool all_fit_split = (my_b_after_fixed * uint64_t(comm->world())) >=
+                                   (plan.non_expert_bytes + plan.routed_expert_bytes + plan.head_bytes +
+                                    plan.verify_head_bytes);
+        const uint64_t split_head_bytes = plan.head_bytes + (all_fit_split ? plan.verify_head_bytes : 0u);
         const bool is_last = (comm->rank() == comm->world() - 1);
-        const uint64_t my_fixed = fixed + (is_last ? plan.head_bytes : 0u);
+        const uint64_t my_fixed = fixed + (is_last ? split_head_bytes : 0u);
         const uint64_t my_budget = fr > my_fixed ? uint64_t(fr) - my_fixed : 0u;
         const uint64_t my_host_avail = uint64_t(host_available_ram_bytes());
 
@@ -686,7 +691,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                  : (size_t(plan.routed_expert_bytes) > shared_host_avail));
         std::vector<uint64_t> cost =
             nemochonk_split_costs(plan, total_budget, nemochonk_mtp_vram_spread(expect_nvme_spill));
-        if (!cost.empty()) cost.back() += plan.head_bytes;
+        if (!cost.empty()) cost.back() += split_head_bytes;
         const auto ranges = agree_split(*comm, cost, fixed, fr, o.split_at);
         const LayerRange range = ranges[size_t(comm->rank())];
 

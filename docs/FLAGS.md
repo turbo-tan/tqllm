@@ -49,7 +49,7 @@ command-line options (`docs/CONFIG.md`).
 | `TQFN_COPY_MIN` | 6 | Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain |  |
 | `TQFN_GPU_PLE` | 1 | 1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free |  |
 | `TQFN_PREFILL_MXFP8` | 1 | 1 / 0: resident SM121 MXFP8 cuBLASLt GEMM for dense prefill projections >= --dense-min tokens |  |
-| `TQFN_VERIFY_HEAD` | k3 | k3 / u4h / 0: quantized top-16 candidate verify head with exact Q6_K rescore (0 disables) |  |
+| `TQFN_VERIFY_HEAD` | k3 | k3 / u4h / 0: quantized top-16 candidate verify head with exact rescore (Flash-Next Q6_K; NemoChonk Q6_K/Q8_0 when all local experts fit in VRAM; 0 disables) |  |
 
 ## Retired (the tool stops; use the replacement)
 

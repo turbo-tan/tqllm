@@ -1585,7 +1585,7 @@ void NemoChonkCuda::allocate_decode_scratch() {
     nemochonk_cuda::ensure_top1_prob_scratch();
 }
 
-void NemoChonkCuda::prepare_verify_head(const GgufFile & g) {
+void NemoChonkCuda::prepare_verify_head(const GgufFile & g, size_t keep_free) {
     const char * env = std::getenv("TQFN_VERIFY_HEAD");
     if (env && std::string_view(env) == "0") return;
     if (hi != cfg.n_layer || !tqllm::has_mma_m16n8() || !head.p || !head.aux || !head.fmt) return;
@@ -1608,7 +1608,47 @@ void NemoChonkCuda::prepare_verify_head(const GgufFile & g) {
     const size_t wbytes = size_t(alloc_rows) * size_t(H / 256) * 96u;
     const size_t abytes = size_t(alloc_rows) * size_t(H / 256) * 20u;
     const size_t scr_bytes = tqllm_cuda::u4h_topk16_scratch_bytes(kNemoChonkVerifyMax);
-    if (device_free_bytes() <= wbytes + abytes + scr_bytes + (size_t(512) << 20)) return;
+    const size_t vh_bytes = wbytes + abytes + scr_bytes;
+    size_t local_exp_bytes = 0, lazy_vram_reserve = 0, lazy_idx_unmapped_b = 0, n_banked = 0;
+    auto add_exp = [&](const std::string & up_n, const std::string & dn_n) {
+        const auto iu = g.tensors.find(up_n);
+        const auto id = g.tensors.find(dn_n);
+        if (iu == g.tensors.end() || id == g.tensors.end()) return;
+        const size_t sb = size_t(nemochonk_bank_proj_slot_bytes(iu->second, cfg.n_expert)) +
+                          size_t(nemochonk_bank_proj_slot_bytes(id->second, cfg.n_expert));
+        if (sb > 0) {
+            local_exp_bytes += sb * size_t(cfg.n_expert);
+            ++n_banked;
+        }
+    };
+    for (int blk = lo; blk < hi; ++blk) {
+        if (local[size_t(blk - lo)].has_moe) {
+            add_exp(nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnUpExps),
+                    nemochonk_tensor_name(cfg, blk, NemoChonkRole::FfnDownExps));
+        }
+    }
+    if (mtp.loaded && mtp.layer.has_moe) {
+        add_exp(nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps),
+                nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps));
+    }
+    if (!gdp_states.empty()) lazy_vram_reserve += gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
+    if (!attn_caches.empty() && capacity > uint32_t(cfg.idx_top_k)) {
+        const size_t max_idx_rows = size_t(std::min(chunk, kNemoChonkIdxChunk));
+        const uint32_t init_r = (dsa_kv.lazy() || dsa_ik_kv.lazy()) ? std::min<uint32_t>(capacity, uint32_t(kNemoChonkLazyKvInitRows)) : capacity;
+        lazy_vram_reserve += max_idx_rows * size_t(init_r) * sizeof(float);
+        if (capacity > init_r) lazy_idx_unmapped_b = max_idx_rows * size_t(capacity - init_r) * sizeof(float);
+    }
+    const size_t lazy_kv_unmapped_b =
+        (dsa_kv.full_bytes() - dsa_kv.mapped_bytes()) + (dsa_ik_kv.full_bytes() - dsa_ik_kv.mapped_bytes()) + lazy_idx_unmapped_b;
+    size_t avail_vram = device_free_bytes();
+    if (vram_cap_bytes > 0) {
+        const size_t used_now = current_process_vram_bytes();
+        avail_vram = std::min(avail_vram, vram_cap_bytes > used_now ? (vram_cap_bytes - used_now) : 0u);
+    }
+    if (avail_vram < local_exp_bytes + n_banked * kExpertBankMaxPadding + lazy_vram_reserve +
+                         lazy_kv_unmapped_b + vh_bytes + keep_free + (size_t(512) << 20)) {
+        return;
+    }
 
     uint8_t * w3 = alloc<uint8_t>(wbytes);
     uint8_t * kr = alloc<uint8_t>(abytes);
