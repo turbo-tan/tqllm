@@ -1,3 +1,4 @@
+#include "engine/registry.hpp"
 #include "tokenizer_path.hpp"
 #include "auto_drafter.hpp"
 #include "serve/http.hpp"
@@ -610,6 +611,7 @@ int main(int argc, char ** argv) {
             throw std::invalid_argument("--state-listen must not be the API address");
 
         // the pictures' encoder and the embedding model load without a tqllm::Model, so the limit starts here
+        (void) tqllm::engines();
         const tqllm::VramBudget vram_budget(size_t(std::max(0L, engine.vram_budget_mb)) << 20);
         std::cerr << "tqserve: loading model from " << model_path << "\n";
         tqllm::Tokenizer tokenizer;
