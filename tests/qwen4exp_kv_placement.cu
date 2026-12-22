@@ -112,6 +112,29 @@ int main() {
         check(kv2.host_is_prefix(size_t(len) * row) && kv2.device_bytes() <= 40 * mib, "decode past a lowered share keeps the prefix and gives no page more");
     }
     {
+        // #267: a kept conversation's buffer, made with a share of its whole size, then grown for the next turn. That turn
+        // is one chunk, so no plan raises the share later: grow() takes the share of the new size. With the old share
+        // (32 MB here) every new row sent an old one to the host and the chunk read those over PCIe (14.3 s against 3.2 s).
+        const size_t row = 4096;
+        KvBuf kv(32 * mib, 64 * mib, true, 32 * mib);
+        int len = 0;
+        auto write = [&](int n) { kv.ensure_range_on_device(row, len, len + n, len); len += n; };
+        write(int(24 * mib / row));
+        const size_t before = kv.device_bytes();
+        check(kv.grow(64 * mib, size_t(len) * row, 64 * mib), "#267: a kept buffer grows");
+        check(kv.device_bytes() == before, "#267: growing maps no device page before a write");
+        write(int(36 * mib / row));  // the resumed turn, one chunk
+        check(kv.range_on_device(row, 0, len), "#267: after growth the kept rows and the new turn's rows are all on the device - device " +
+                                               std::to_string(kv.device_bytes() / mib) + " MB of 60 MB written");
+        // a share below the new size still bounds the device pages, with the oldest rows on the host
+        KvBuf kv2(32 * mib, 64 * mib, true, 32 * mib);
+        kv2.ensure_range_on_device(row, 0, int(32 * mib / row), 0);
+        check(kv2.grow(64 * mib, 32 * mib, 48 * mib), "#267: a kept buffer grows with a smaller share");
+        kv2.ensure_range_on_device(row, int(32 * mib / row), int(64 * mib / row), int(32 * mib / row));
+        check(kv2.device_bytes() == 48 * mib && kv2.host_is_prefix(64 * mib), "#267: the new share bounds the device rows, oldest on the host - device " +
+                                                                              std::to_string(kv2.device_bytes() / mib) + " MB");
+    }
+    {
         // a share larger than what the device has free (an optimistic plan): writing forward past the free memory must
         // take the oldest device pages' room, not leave host pages after device ones (16feb53a3: the promotion failed and
         // the written rows stayed on the host behind device rows)
