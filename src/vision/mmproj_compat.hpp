@@ -12,6 +12,15 @@
 
 namespace tqllm {
 
+// The projector type a file is read as: clip.projector_type, or for the per-modality layout the type it is normalized to
+// ("muse-glimmer-1.5" -> "muse_glimmer"); "" when neither key names a known projector. tqserve's mmproj discovery and
+// normalize_mmproj agree through this one function (#279: Meta's official mmproj only has the per-modality key).
+inline std::string mmproj_projector_type(const GgufFile & f) {
+    if (const auto it = f.kv.find("clip.projector_type"); it != f.kv.end()) return it->second.str;
+    const auto it = f.kv.find("clip.vision.projector_type");
+    return it != f.kv.end() && it->second.str == "muse-glimmer-1.5" ? "muse_glimmer" : "";
+}
+
 // Muse-Glimmer-1.5 under the per-modality layout -> the "muse_glimmer" layout:
 //   clip.vision.projector_type "muse-glimmer-1.5"  -> clip.projector_type "muse_glimmer"
 //   mm.0 / mm.1 / mm.2 .weight                      -> mm.fc1 / mm.fc2 / mm.proj .weight
@@ -19,9 +28,7 @@ namespace tqllm {
 //   frame 1, each frame in (c, ky, kx) order: the [temporal][c][ky][kx] patch layout of vision_muse.cpp
 // Returns true when it changed the file. Files already in the muse_glimmer layout are left alone.
 inline bool normalize_mmproj(GgufFile & f) {
-    if (f.kv.count("clip.projector_type")) return false;
-    const auto it = f.kv.find("clip.vision.projector_type");
-    if (it == f.kv.end() || it->second.str != "muse-glimmer-1.5") return false;
+    if (f.kv.count("clip.projector_type") || mmproj_projector_type(f) != "muse_glimmer") return false;
     f.kv["clip.projector_type"].str = "muse_glimmer";
     const char * from[3] = {"mm.0.weight", "mm.1.weight", "mm.2.weight"};
     const char * to[3] = {"mm.fc1.weight", "mm.fc2.weight", "mm.proj.weight"};

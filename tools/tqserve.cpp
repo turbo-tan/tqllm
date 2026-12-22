@@ -27,6 +27,7 @@
 #include "device_free.hpp"
 #include "layer_split.hpp"
 #include "vision_plan.hpp"
+#include "mmproj_compat.hpp"
 
 #if TQLLM_WITH_CUDA
 #include <cuda_runtime.h>
@@ -697,7 +698,7 @@ int main(int argc, char ** argv) {
                                 for (const auto & c : cands) {
                                     try {
                                         const auto chdr = tqllm::gguf_open(c.string(), tqllm::GgufDialect::Metadata);
-                                        if (chdr.has("clip.projector_type") && chdr.str("clip.projector_type") == "muse_glimmer") {
+                                        if (tqllm::mmproj_projector_type(chdr) == "muse_glimmer") {
                                             mmproj = c.string();
                                             break;
                                         }
