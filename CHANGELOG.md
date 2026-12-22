@@ -8,7 +8,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ### Fixed
 - **Qwen4-35B: the next message of a chat could run out of memory** on a 24 GB card. A resumed prompt starts with the few tokens that end the kept message; they rebuilt every expert bank that had just been lent, and the MTP layer found no
   room. Seen with 2.9K tokens kept and 18.2K new ones, with the default drafter and with `--drafter mtp`.
-- **Qwen4-35B with `--prompt-cache off` and DFlash2:** a request of about 2K to 4K tokens failed with "QSA indexer tree dpos: invalid query batch".
+- **Qwen4-35B with `--prompt-cache off` and DFlash2:** a request of about 2K to 4K tokens failed with "QSA indexer tree dpos: invalid query batch". With MTP such a request ran, but its greedy text could differ from
+  the one the same prompt gives in a longer request. It is the same text now.
 - **Flash-Next: a growing conversation keeps its K/V on the GPU** (#267, #370; thanks @Biblejustin for the measurements that found it). When a turn made the conversation's K/V buffer larger, its GPU limit stayed at the old size, so old rows
   went to host memory and the prompt read them over PCIe. RTX 5060 Ti 16 GB, a 45.2K-token conversation: 6.95 s to the first token of the resumed turn, before 10.85 s. The text is the same.
 - **Qwen4-35B with `--mmproj`:** image requests work again without extra options. The server attached its default DFlash2 drafter, which does not run with images, so each image request ended in an error 500. With a vision encoder the model's own MTP head drafts now; before, `--drafter mtp` was the way around it. `--drafter dflash2` still picks the DFlash2 drafter, and the server then says that image requests are refused.
