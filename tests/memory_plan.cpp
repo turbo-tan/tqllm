@@ -141,6 +141,12 @@ int main() {
             smooth = smooth && r <= prev && prev - r <= 1; prev = r;
         }
         check(smooth, "kv plan rows: one row of room less moves at most one row (no cliff)");
+        // a resumed 114.5K turn on a 16 GB RTX 5080: 1980 MB of K/V on the device after its first chunk, 1135 MB free. Counted from the
+        // share of 65536 rows it did not fit, and the last chunk read the rest over PCIe: 13.7 s, 3.0 s in a cold read
+        const size_t turn = 114704, held = kv_rows_held(65536, mb(1980), row);
+        check(held == 92160 && kv_plan_device_rows(turn, held, mb(1135 - 384), row, round) == turn && kv_plan_device_rows(turn, 65536, mb(1135 - 384), row, round) < turn,
+              "kv plan rows: rows that came back past the share count as held -> the resumed turn stays on the device");
+        check(kv_rows_held(65536, mb(528), row) == 65536 && kv_rows_held(65536, mb(1980), 0) == 65536, "kv rows held: never less than the share");
         // the 1M context case: the request is far beyond the card, so the share is what the room holds and the rest streams
         const size_t big = kv_plan_device_rows(1000000, counted, mb(2048), row, round);
         check(big > counted && big < 1000000, "kv plan rows: a 1M request streams beyond the planned share");
@@ -410,6 +416,21 @@ int main() {
             std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_piece_end({}, b, P, turn_piece_chunk({}, from, P, grid, ch))); return e; };
         check(pieces(24576, 45176, pick(11776, true, true)[0], 21504) == std::vector<int>({45176}), "#271: the resumed 45.2K turn is one chunk");
         check(pieces(24576, 45176, 28672, 21504) == std::vector<int>({28672, 45176}), "#271: on the moved grid it was two");
+        // #387: at 12032 MB block 2048 does not fit beside a 28672 chunk (the 320 MB of gathers are counted), and the grid took it with
+        // block 512, 3 MB to spare: 4.50 s a chunk. One step down in the chunk keeps the whole block: 3.41 s a chunk of 24576
+        const auto choose = [&](double room, bool built, bool step) {
+            return tqllm::prefill_choice(s, tune(built, true), whole, mb(room), mtp, 0, 32768, 2048, 2048, step); };
+        const auto was = choose(12032, true, false), now = choose(12032, true, true);
+        check(was.chunk == 28672 && was.block == 512 && now.chunk == 24576 && now.block == 2048,
+              "#387: at 12032 MB the grid is 24576 / 2048, before 28672 / 512 (got " + std::to_string(now.chunk) + " / " + std::to_string(now.block) + ")");
+        for (int room = 6144; room <= 16384; room += 128) {
+            const auto o = choose(room, true, false), n = choose(room, true, true), first = choose(room, false, true);
+            const std::string at = " (room " + std::to_string(room) + " MB)";
+            check(n.chunk == first.chunk && n.block == first.block, "#387: one choice per server, gathers built or not" + at);
+            check(o.block > 512 || o.chunk <= 18432 ? n.chunk == o.chunk && n.block == o.block : n.chunk < o.chunk && n.block == 2048 && n.need < o.need,
+                  "#387: only a grid above 18432 with block 512 moves, one step down with the whole block, and needs less" + at);
+            check(o.need > mb(room) + mtp || n.need <= mb(room) + mtp, "#387: the new choice fits wherever the old one did" + at);
+        }
         check(!plan_counts_gathers(true, true, 32768, 16384, false, true) && !plan_counts_gathers(false, true, context, 16384, false, true) &&
                   !plan_counts_gathers(true, false, context, 16384, false, true) && !plan_counts_gathers(true, true, context, 16384, true),
               "no gathers in the plan: K/V within the decode window, no host K/V, no QSA, or (a request's own plan) already built");
@@ -490,6 +511,14 @@ int main() {
               "#267: large turn keeps full post-KV trunk need free");
         check(kv_to_device_keep_free(400 * MB, 200 * MB, 512 * MB) == 512 * MB,
               "#267: tiny turn keeps planned workspace reserve floor");
+
+        // The K/V a grown conversation moved to the host comes back past its buffer's share (kv_to_device does not look at it), so
+        // the plan counts all of it when the free memory and the banks hold it. A 122K turn on a 16 GB RTX 5080 counted
+        // 572 MB, moved 1936 MB and ran out of memory.
+        check(kv_back_counted(572 * MB, 1936 * MB, 9000 * MB, 11776 * MB) == 1936 * MB, "K/V back: all of it counted when the banks make the room");
+        check(kv_back_counted(572 * MB, 1936 * MB, 11000 * MB, 11776 * MB) == 1348 * MB, "K/V back: else what still fits");
+        check(kv_back_counted(572 * MB, 1936 * MB, 12000 * MB, 11776 * MB) == 572 * MB, "K/V back: never less than the plan already holds");
+        check(kv_back_counted(616 * MB, 616 * MB, 9000 * MB, 11776 * MB) == 616 * MB, "K/V back: nothing past the share, nothing added");
     }
 
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");

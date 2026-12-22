@@ -233,10 +233,7 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
             unusable = true;
             if (tp) tp->shutdown();
         };
-        ghooks.on_disable = [this]() {
-            disable_decode_graphs = true;
-            clear_decode_graphs();
-        };
+        ghooks.on_disable = [this]() { clear_decode_graphs(); };
         ghooks.tag = "deepseek41";
         layer_graph_runner.configure(gpol, std::move(ghooks));
     }

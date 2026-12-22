@@ -3,7 +3,6 @@
 // Separates warmup, transactional capture commitment, LRU eviction, failure policy, and epoch invalidation
 // from the CUDA stream/exec mechanics in graph_runner.hpp.
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -78,12 +77,59 @@ class GraphCachePlan {
         return false;
     }
     bool would_invalidate(const Epoch & epoch) const { return has_epoch_ && !(epoch_ == epoch); }
+    bool has_epoch() const noexcept { return has_epoch_; }
+    const Epoch & epoch() const noexcept { return epoch_; }
 
-    // Explicit invalidation (drops live slots, warm-up state, and per-key failures; preserves disabled_).
-    void invalidate() noexcept {
+    // Explicit invalidation (drops live slots, warm-up state, and per-key failures; re-enables only when `reenable`).
+    void invalidate(bool reenable = false) noexcept {
         const bool had_state = live_count() > 0 || !warm_counts_.empty() || !failed_.empty();
         drop_epoch_state();
+        has_epoch_ = false;
+        if (reenable) disabled_ = false;
         if (had_state) ++stats_.invalidations;
+    }
+
+    void set_disabled(bool v) noexcept {
+        disabled_ = v;
+        if (v) drop_epoch_state();
+    }
+
+    // Evicts the least-recently-used live slot across all slots and returns its index (-1 if none are live).
+    int evict_lru_one() noexcept {
+        size_t victim = 0;
+        bool found = false;
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (!slots_[i].live) continue;
+            if (!found || slots_[i].last_use < slots_[victim].last_use) {
+                victim = i;
+                found = true;
+            }
+        }
+        if (!found) return -1;
+        slots_[victim].live = false;
+        ++stats_.evictions;
+        return int(victim);
+    }
+
+    // Read-only lookup: returns live slot index iff `epoch` matches and `key` is live, without mutating LRU/stats.
+    int find_live_slot(const Key & key, const Epoch & epoch) const {
+        if (disabled_ || !has_epoch_ || !(epoch_ == epoch)) return -1;
+        return find_live_slot_idx(key);
+    }
+
+    // Records a replay hit on an already-validated live slot (updates LRU and replay counter).
+    void record_replay(int slot) noexcept {
+        if (slot < 0 || size_t(slot) >= slots_.size() || !slots_[size_t(slot)].live) return;
+        slots_[size_t(slot)].last_use = ++tick_;
+        ++stats_.replays;
+    }
+
+    // Read-only replay lookup: returns the live slot index (and updates LRU/replay count) iff `epoch` matches
+    // and `key` is currently live; otherwise returns -1 without mutating epoch, warmup, or eviction state.
+    int try_replay(const Key & key, const Epoch & epoch) {
+        const int slot = find_live_slot(key, epoch);
+        if (slot >= 0) record_replay(slot);
+        return slot;
     }
 
     template <class FreeVramFn>
@@ -92,12 +138,9 @@ class GraphCachePlan {
         if (disabled_ || !allow_capture) {
             return {GraphAction::Eager, -1, inv, false};
         }
-        for (size_t i = 0; i < slots_.size(); ++i) {
-            if (slots_[i].live && slots_[i].key == key) {
-                slots_[i].last_use = ++tick_;
-                ++stats_.replays;
-                return {GraphAction::Replay, int(i), inv, false};
-            }
+        if (const int hit = find_live_slot_idx(key); hit >= 0) {
+            record_replay(hit);
+            return {GraphAction::Replay, hit, inv, false};
         }
         if (is_failed(key)) {
             return {GraphAction::Eager, -1, inv, false};
@@ -108,21 +151,14 @@ class GraphCachePlan {
         if (policy_.min_free_bytes > 0 && free_vram_fn() <= policy_.min_free_bytes) {
             return {GraphAction::Eager, -1, inv, false};
         }
-        const size_t cap = policy_.max_slots == 0 ? slots_.size() : std::min(slots_.size(), policy_.max_slots);
-        for (size_t i = 0; i < cap; ++i) {
+        if (policy_.max_slots > 0 && live_count() >= policy_.max_slots) {
+            return {GraphAction::Capture, evict_lru_one(), inv, true};
+        }
+        for (size_t i = 0; i < slots_.size(); ++i) {
             if (!slots_[i].live) return {GraphAction::Capture, int(i), inv, false};
         }
-        if (policy_.max_slots == 0 || slots_.size() < policy_.max_slots) {
-            slots_.push_back({Key{}, false, 0});
-            return {GraphAction::Capture, int(slots_.size()) - 1, inv, false};
-        }
-        size_t victim = 0;
-        for (size_t i = 1; i < cap; ++i) {
-            if (slots_[i].last_use < slots_[victim].last_use) victim = i;
-        }
-        slots_[victim].live = false;
-        ++stats_.evictions;
-        return {GraphAction::Capture, int(victim), inv, true};
+        slots_.push_back({Key{}, false, 0});
+        return {GraphAction::Capture, int(slots_.size()) - 1, inv, false};
     }
 
     GraphDecision pick(const Key & key, const Epoch & epoch, bool allow_capture = true,
@@ -174,6 +210,13 @@ class GraphCachePlan {
         uint64_t last_use = 0;
     };
 
+    int find_live_slot_idx(const Key & key) const {
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].live && slots_[i].key == key) return int(i);
+        }
+        return -1;
+    }
+
     bool sync_epoch(const Epoch & epoch) {
         if (!has_epoch_) {
             epoch_ = epoch;
@@ -220,10 +263,8 @@ class SingleSlotPlan {
     bool would_invalidate(const Epoch & epoch) const { return has_epoch_ && !(epoch_ == epoch); }
 
     void invalidate() noexcept {
-        live_ = false;
-        has_key_ = false;
-        warm_count_ = 0;
-        failed_ = false;
+        drop_epoch_state();
+        has_epoch_ = false;
     }
 
     template <class FreeVramFn>
@@ -281,8 +322,15 @@ class SingleSlotPlan {
         }
         if (epoch_ == epoch) return false;
         epoch_ = epoch;
-        invalidate();
+        drop_epoch_state();
         return true;
+    }
+
+    void drop_epoch_state() noexcept {
+        live_ = false;
+        has_key_ = false;
+        warm_count_ = 0;
+        failed_ = false;
     }
 
     Key key_{};

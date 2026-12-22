@@ -39,8 +39,13 @@ inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { ret
 inline bool plan_counts_gathers(bool kv_host, bool qsa, size_t cap, size_t kv_keep, bool built, bool grid = false) {
     return kv_host && qsa && cap > 2 * kv_keep && (grid || !built);
 }
+// The rows a sequence's buffers hold on the device: their share, or more after kv_to_device brought a resumed prompt's old
+// rows back past it.
+inline size_t kv_rows_held(size_t share_rows, size_t device_bytes, size_t row_bytes) {
+    return row_bytes ? std::max(share_rows, device_bytes / row_bytes) : share_rows;
+}
 // The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the rows its buffers already hold on the
-// device (`counted`: the decode share kv_device_rows), plus as many more of the request's `want` rows (prompt + reply,
+// device (`counted`: kv_rows_held), plus as many more of the request's `want` rows (prompt + reply,
 // within the sequence's capacity) as the leftover room holds (`spare`: what is free once the first chunk has every
 // buffer of the plan at its peak - banks left, arena, chunk buffers, staging - less the kernels' own scratch, the sized
 // plan's workspace).
@@ -154,6 +159,11 @@ inline size_t kv_prefill_host_promote_bytes(const std::vector<uint8_t> & on_host
     if (share_bytes == SIZE_MAX) return host_need;
     const size_t room = share_bytes > device_bytes ? (share_bytes - device_bytes) : 0;
     return std::min(host_need, room);
+}
+// The host K/V a prefill plan counts as coming back to the device: all of it when the free memory and every bank together
+// hold it beside the rest of the plan's need, else what fits, and never less than `counted` (already in need).
+inline size_t kv_back_counted(size_t counted, size_t all, size_t need, size_t free_with_banks) {
+    return std::max(counted, std::min(all, counted + (free_with_banks > need ? free_with_banks - need : 0)));
 }
 // Free VRAM headroom kept for arena/prefill scratch while kv_to_device() pulls written host pages back: uses the
 // planned trunk need minus those host KV bytes (floored at the plan's workspace reserve) instead of a fixed 3 GiB cutoff (#267).
