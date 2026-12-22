@@ -167,6 +167,7 @@ struct Engine {
     virtual const float * logits() const { return nullptr; }  // device, [vocab] FP32, valid after a sampling step
     virtual const float * verify_logits() const { return nullptr; }  // device, [n][vocab] FP32 of the last verify
     virtual void set_full_logits(bool) {}  // verify computes every logit (int8 head) instead of the two-stage top-16
+    virtual void set_tree(bool) {}  // --no-tree: disable speculative draft tree verification where supported
     // the full-vocabulary logits (FP32) the last spec_begin picked its first token from, copied to the host; false when the
     // engine does not have them (a shortlist head, or a drafter / MTP head ran after them). Engine thread, right after
     // spec_begin (a later step overwrites them).

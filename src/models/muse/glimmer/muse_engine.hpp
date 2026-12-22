@@ -121,6 +121,7 @@ struct DevCtx {
     Buf x, norm, qkvg, q, attn, proj, proj2, peer_proj, gate_up, mlp;
     Buf xh, gemm_w, gemm_c, part, dpos;
     Buf fq4_xt, fq4_meta;
+    Buf d_tree_dep, d_tree_anc, d_tree_path, d_tree_kv_descs;
     std::unique_ptr<tqllm_cuda::Int8Gemm> i8;
     std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8;
     std::vector<std::unique_ptr<tqllm_cuda::Nvfp4LtMeta>> lt_meta;
@@ -206,6 +207,15 @@ struct MuseEngine final : Engine {
     uint32_t * h_amax_ = nullptr;
     uint32_t * h_verify_amax_ = nullptr;
     uint32_t * d_verify_amax_map_ = nullptr;
+    bool verify_amax_mapped_ready_ = false;
+    bool tree_verify_ = false;
+    bool tree_enabled_ = false;
+    int tree_budget_ = 15;
+    float tree_min_prob_ = 0.0f;
+    int * h_tree_dep_ = nullptr;
+    uint16_t * h_tree_anc_ = nullptr;
+    int * h_tree_path_ = nullptr;
+    mk::MuseTreeKvDesc * h_tree_kv_descs_ = nullptr;
     void * h_tp_proj_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
     void * h_tp_amax_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
     void * h_tp_q16_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
@@ -228,6 +238,7 @@ struct MuseEngine final : Engine {
         std::chrono::steady_clock::time_point t1;
         uint64_t prefill_us = 0, steps = 0;
         uint64_t draft_proposed = 0, draft_accepted = 0;
+        int req_drafts = 0;
     };
     struct SlotState {
         std::vector<MuseVmmBuffer> kc, vc;
@@ -329,13 +340,14 @@ struct MuseEngine final : Engine {
     mk::PrepOut layer_ffn_prep_mode(uint32_t l) const;
     mk::PrepOut head_prep_mode() const;
     void embed_gather(const uint32_t * dtok, int n, bf16 * out);
-    void prep_input(Basis b, const bf16 * x, int cols, int n);
+    void prep_input(Basis b, const bf16 * x, int cols, int n, cudaStream_t s_override = nullptr);
     void gemm_dequant_cublas(const Mat & m, const __half * xh, bf16 * output, int n);
     void linear_prepared(const Mat & m, const bf16 * fallback_in, bf16 * output, int n, mk::PrepOut prepared_mode, bool exact_verify = false);
     void linear(const Mat & m, const bf16 * input, bf16 * output, int n, const bf16 * & xh_src, Basis & xh_basis, bool exact_verify = false);
     void linear_head_prepared(const bf16 * last_bf16, mk::PrepOut mode);
     void linear_head_verify_prepared(const bf16 * rows_bf16, mk::PrepOut mode, int n);
     void forward_rank_body(int r, int n, int seq_hint, bool head, bool all_rows, uint32_t pos);
+    bool uses_mapped_verify_amax(int n, bool head, bool all_rows, bool need_full_logits) const;
     void forward(const uint32_t * ids, int n, uint32_t pos, bool head, bool all_rows = false);
     void forward_batched(const uint32_t * ids, int total_n, const std::vector<BatchSeg> & segs);
     void run(const uint32_t * ids, int n, uint32_t pos, bool head);
@@ -358,6 +370,7 @@ struct MuseEngine final : Engine {
     bool has_chunked_prefill() const override { return slots_ == 1; }
     void select_slot(int s) override;
     void set_ignore_eos(bool on) override { sl().ignore_eos = on; }
+    void set_tree(bool on) override;
     void set_continuation(int phase) override;
     void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override;
     void set_penalties(float repeat, float frequency) override;
@@ -366,7 +379,7 @@ struct MuseEngine final : Engine {
     using Engine::share_kept;
     bool share_kept(const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
-    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) override;
+    void spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int req_drafts) override;
     bool spec_advance() override;
     void spec_step(const int * ids, int n, bool * done) override;
     void spec_abort(int s) override;
@@ -376,6 +389,9 @@ struct MuseEngine final : Engine {
     const std::vector<uint32_t> & spec_tokens(int s) const override { return slot_.at(size_t(s)).gen.out; }
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override;
     void verify_dev(int n, uint32_t pos, const uint32_t * h_drafts, uint32_t anchor, uint32_t * next);
+    void verify_tree(const int * toks, const int * deps, const uint16_t * anc, int n, uint32_t pos, uint32_t * next);
+    void compact_tree_state(int slot, uint32_t pos, const int * path, int m, bool compact_feat);
+    void read_verify_amax(int n, uint32_t * dst);
     void commit(int) override {}
     void synchronize() override;
     uint32_t layers() const override { return hp.n_layer; }

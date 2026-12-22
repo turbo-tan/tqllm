@@ -244,10 +244,28 @@ void MuseEngine::cleanup_cuda() {
         h_amax_ = nullptr;
     }
     d_verify_amax_map_ = nullptr;
+    verify_amax_mapped_ready_ = false;
+    tree_verify_ = false;
     d_dfl_tok_map_ = nullptr;
     if (h_verify_amax_) {
         cudaFreeHost(h_verify_amax_);
         h_verify_amax_ = nullptr;
+    }
+    if (h_tree_dep_) {
+        cudaFreeHost(h_tree_dep_);
+        h_tree_dep_ = nullptr;
+    }
+    if (h_tree_anc_) {
+        cudaFreeHost(h_tree_anc_);
+        h_tree_anc_ = nullptr;
+    }
+    if (h_tree_path_) {
+        cudaFreeHost(h_tree_path_);
+        h_tree_path_ = nullptr;
+    }
+    if (h_tree_kv_descs_) {
+        cudaFreeHost(h_tree_kv_descs_);
+        h_tree_kv_descs_ = nullptr;
     }
     if (h_dfl_tok_) {
         cudaFreeHost(h_dfl_tok_);
@@ -306,6 +324,10 @@ void MuseEngine::cleanup_cuda() {
         d.xh = Buf{};
         d.fq4_xt = Buf{};
         d.fq4_meta = Buf{};
+        d.d_tree_dep = Buf{};
+        d.d_tree_anc = Buf{};
+        d.d_tree_path = Buf{};
+        d.d_tree_kv_descs = Buf{};
         d.gemm_w = Buf{};
         d.gemm_c = Buf{};
         d.part = Buf{};
@@ -707,6 +729,11 @@ void MuseEngine::allocate() {
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_amax_), sizeof(uint32_t)));
     ck(cudaHostAlloc(reinterpret_cast<void **>(&h_verify_amax_), max_verify * sizeof(uint32_t),
                      cudaHostAllocMapped | cudaHostAllocPortable));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), size_t(kMaxVerifyN) * sizeof(int)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_kv_descs_),
+                      std::max<size_t>(1u, size_t(hp.n_layer)) * sizeof(mk::MuseTreeKvDesc)));
     if (W == 1 && slots_ == 1 && H >= 256 && H <= 8192 && (H % 256) == 0 && has_mma_m16n8() &&
         head_.p && head_.type == GGML_FQ4 && head_.layout == 0u) {
         ScopedRank sr0(*this, 0);
@@ -731,6 +758,12 @@ void MuseEngine::allocate() {
             D.fq4_meta = Buf(size_t(kMaxVerifyN) * (max_in_pad / 256u) * sizeof(tqllm_cuda::Fq4ActGrp));
         }
         D.dpos = Buf(size_t(slots_) * sizeof(int));
+        D.d_tree_dep = Buf(size_t(kMaxVerifyN) * sizeof(int));
+        D.d_tree_anc = Buf(size_t(kMaxVerifyN) * sizeof(uint16_t));
+        D.d_tree_path = Buf(size_t(kMaxVerifyN) * sizeof(int));
+        if (D.range.hi > D.range.lo) {
+            D.d_tree_kv_descs = Buf(size_t(D.range.hi - D.range.lo) * sizeof(mk::MuseTreeKvDesc));
+        }
 
         if (!D.local_tap_layers.empty()) {
             D.feat_stage = Buf(D.local_tap_layers.size() * R * H * sizeof(bf16));
@@ -1004,9 +1037,9 @@ void MuseEngine::embed_gather(const uint32_t * dtok, int n, bf16 * out) {
     embed_gather_mat(embd_, dtok, n, out);
 }
 
-void MuseEngine::prep_input(Basis b, const bf16 * x, int cols, int n) {
+void MuseEngine::prep_input(Basis b, const bf16 * x, int cols, int n, cudaStream_t s_override) {
     __half * xh = cur().xh.as<__half>();
-    cudaStream_t s = cur().stream;
+    cudaStream_t s = s_override ? s_override : cur().stream;
     switch (b) {
         case Basis::Plain:
             mk::bf16_to_f16(x, xh, size_t(n) * size_t(cols), s);
@@ -1390,7 +1423,8 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                              qkvg + QD + KD, qkvg_stride,
                              L.q_norm.as<float>(), L.k_norm.as<float>(),
                              q, kc, vc, n, NH, NKV, HD, rot_dim, hp.f_norm_rms_eps,
-                             dp, is_swa, theta, hp.interleaved_rope, ring, D.stream);
+                             dp, is_swa, theta, hp.interleaved_rope, ring, D.stream,
+                             tree_verify_ ? D.d_tree_dep.as<int>() : nullptr);
             }
             gate_ptr = qkvg + QD + 2 * KD;
             gate_stride = qkvg_stride;
@@ -1432,7 +1466,8 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                              v_raw, size_t(KD),
                              L.q_norm.as<float>(), L.k_norm.as<float>(),
                              q, kc, vc, n, NH, NKV, HD, rot_dim, hp.f_norm_rms_eps,
-                             dp, is_swa, theta, hp.interleaved_rope, ring, D.stream);
+                             dp, is_swa, theta, hp.interleaved_rope, ring, D.stream,
+                             tree_verify_ ? D.d_tree_dep.as<int>() : nullptr);
             }
             gate_ptr = ag_raw;
             gate_stride = size_t(QD);
@@ -1441,13 +1476,17 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
         if (HD == 128) {
             const mk::PrepOut o_mode = prep_mode_for(L.o);
             void * o_in = (o_mode == mk::PrepOut::Bf16) ? static_cast<void *>(at) : D.xh.p;
+            const int * tdep = tree_verify_ ? D.d_tree_dep.as<int>() : nullptr;
+            const uint16_t * tanc = tree_verify_ ? D.d_tree_anc.as<uint16_t>() : nullptr;
             if (quant_kv) {
                 mk::attention_hd128_gated_quant(q, st.kc[l].p, st.vc[l].p, kc_s, vc_s, k_bits_, v_bits_,
                                                 gate_ptr, gate_stride, o_in, D.part.as<float>(),
-                                                dp, n, seq_hint, NH, NKV, scale, o_mode, D.stream);
+                                                dp, n, seq_hint, NH, NKV, scale, o_mode, D.stream,
+                                                tdep, tanc);
             } else {
                 mk::attention_hd128_gated(q, kc, vc, gate_ptr, gate_stride, o_in, D.part.as<float>(),
-                                          dp, n, seq_hint, NH, NKV, scale, window, ring, o_mode, D.stream);
+                                          dp, n, seq_hint, NH, NKV, scale, window, ring, o_mode, D.stream,
+                                          tdep, tanc);
             }
             linear_prepared(L.o, at, pr, n, o_mode, all_rows);
         } else {
@@ -1631,6 +1670,18 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                                    amax_i_.as<uint32_t>(), amax_.as<uint32_t>(), D.stream);
 }
 
+bool MuseEngine::uses_mapped_verify_amax(int n, bool head, bool all_rows, bool need_full_logits) const {
+    if (!head || !all_rows || need_full_logits || !d_verify_amax_map_) {
+        return false;
+    }
+    if (tp_mode_) {
+        return n >= 1 && n <= kMaxVerifyN;
+    }
+    const int H = int(hp.n_embd);
+    return n >= 1 && n <= kMaxVerifyN && H >= 256 && H <= 8192 && (H % 256) == 0 &&
+           has_mma_m16n8() && head_.p && head_.type == GGML_FQ4 && head_.layout == 0u;
+}
+
 void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, bool all_rows) {
     if (tp_mode_) {
         forward_tp(ids, n, pos, head, all_rows);
@@ -1651,6 +1702,7 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
         std::memcpy(h_tokens_, ids, size_t(n) * sizeof(uint32_t));
     }
 
+    verify_amax_mapped_ready_ = false;
     ensure_slot_kv(cur_slot_, pos + uint32_t(n));
 
     const int W = int(devs_.size());
@@ -1672,10 +1724,12 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
     }
 
     const bool need_full_logits = head && !fast_greedy_head_;
+    verify_amax_mapped_ready_ = uses_mapped_verify_amax(n, head, all_rows, need_full_logits);
+    const bool tree_active = all_rows && tree_verify_;
     const int seq_max = int(pos) + n;
     const bool graph_eligible = head && !has_active_images_in_range(pos, n) &&
         ((n == 1 && !all_rows) || (all_rows && n >= 1 && n <= kMaxVerifyN));
-    const int mode_key = (cur_slot_ << 4) | (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0);
+    const int mode_key = (cur_slot_ << 4) | (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0) | (tree_active ? 8 : 0);
     const std::pair<int, int> warm_key{n, mode_key};
     const bool do_warm = graph_eligible && (warmed_graphs_.find(warm_key) == warmed_graphs_.end());
     const int bucket = std::max<int>(640, int(context_));

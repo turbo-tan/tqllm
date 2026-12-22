@@ -82,7 +82,7 @@ void prep_qkv(const bf16 * q_in, size_t q_in_stride,
               bf16 * q_out, bf16 * kc, bf16 * vc,
               int rows, int n_head, int n_head_kv, int head_dim, int rot_dim,
               float eps, const int * dpos, bool do_rope, float theta, bool interleaved,
-              int ring, cudaStream_t s);
+              int ring, cudaStream_t s, const int * d_tree_dep = nullptr);
 
 // Same as prep_qkv for HD = 128 global layers (ring == 0), writing symmetric Q4-g32 K/V planes:
 // kc_q/vc_q: [pos][n_head_kv][64 bytes], kc_s/vc_s: [pos][n_head_kv][4 half scales].
@@ -114,7 +114,8 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
                            const bf16 * gate, size_t gate_stride,
                            void * out, float * part, const int * dpos,
                            int rows, int seq_hint, int n_head, int n_head_kv,
-                           float scale, int window, int ring, PrepOut mode, cudaStream_t s);
+                           float scale, int window, int ring, PrepOut mode, cudaStream_t s,
+                           const int * d_tree_dep = nullptr, const uint16_t * d_tree_anc = nullptr);
 
 // Same as attention_hd128_gated for Q4-g32 K/V planes (global NoPE layers, ring == 0).
 void attention_hd128_gated_q4(const bf16 * q, const uint8_t * kc_q, const uint8_t * vc_q,
@@ -131,7 +132,23 @@ void attention_hd128_gated_quant(const bf16 * q, const void * kc, const void * v
                                  const bf16 * gate, size_t gate_stride,
                                  void * out, float * part, const int * dpos,
                                  int rows, int seq_hint, int n_head, int n_head_kv,
-                                 float scale, PrepOut mode, cudaStream_t s);
+                                 float scale, PrepOut mode, cudaStream_t s,
+                                 const int * d_tree_dep = nullptr, const uint16_t * d_tree_anc = nullptr);
+
+// Per-layer KV plane compaction descriptor for speculative tree verification commit.
+struct MuseTreeKvDesc {
+    void * kc = nullptr;
+    void * vc = nullptr;
+    __half * kc_s = nullptr;
+    __half * vc_s = nullptr;
+    size_t row_bytes_k = 0;
+    size_t row_bytes_v = 0;
+    size_t row_bytes_s = 0;
+    int ring = 0;
+};
+
+void compact_tree_kv(const MuseTreeKvDesc * d_descs, int n_layers, const int * d_path, int m, int pos, cudaStream_t s);
+void compact_tree_feat(bf16 * feat, size_t feat_dim, const int * d_path, int m, cudaStream_t s);
 
 // Shared split-K partial merge + sigmoid output gate + basis prep for HD = 128 decode/verify.
 void attention_hd128_merge_gate(const float * part, const bf16 * gate, size_t gate_stride,

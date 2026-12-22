@@ -360,7 +360,8 @@ __global__ void __launch_bounds__(128) muse_prep_qkv_k(
     int do_rope,
     float theta,
     int interleaved,
-    int ring
+    int ring,
+    const int * __restrict__ tree_dep = nullptr
 ) {
     __shared__ float s_red[4];
     __shared__ float s_vec[256];
@@ -369,6 +370,7 @@ __global__ void __launch_bounds__(128) muse_prep_qkv_k(
     const int row = int(blockIdx.y);
     const int tid = int(threadIdx.x);
     const int pos = *dpos + row;
+    const int rope_pos = tree_dep ? (*dpos + tree_dep[row]) : pos;
     const bool is_k = (h_idx >= n_head);
     const int kh = h_idx - n_head;
 
@@ -422,7 +424,7 @@ __global__ void __launch_bounds__(128) muse_prep_qkv_k(
 
     const int half = rot_dim / 2;
     for (int d = tid; d < half; d += 128) {
-        const float ang = float(pos) * powf(theta, -float(2 * d) / float(rot_dim));
+        const float ang = float(rope_pos) * powf(theta, -float(2 * d) / float(rot_dim));
         const float c = cosf(ang);
         const float s = sinf(ang);
         if (interleaved) {
@@ -458,7 +460,9 @@ __global__ void __launch_bounds__(256) muse_attn_prefill_hd128_k(
     int n_head_kv,
     float scale,
     int window,
-    int ring
+    int ring,
+    const int * __restrict__ tree_dep = nullptr,
+    const uint16_t * __restrict__ tree_anc = nullptr
 ) {
     __shared__ uint2 sk[BK * 32];
     __shared__ uint2 sv[BK * 32];
@@ -674,7 +678,9 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     int n_splits,
     float scale,
     int window,
-    int ring
+    int ring,
+    const int * __restrict__ tree_dep = nullptr,
+    const uint16_t * __restrict__ tree_anc = nullptr
 ) {
     const int split_id = int(blockIdx.x);
     const int kv_chunk = int(blockIdx.y);
@@ -689,8 +695,11 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     const int h = kv_h * gqa + h_local;
     const int row = int(blockIdx.z);
 
-    const int q_pos = *dpos + row;
-    const int k_start = (window > 0 && q_pos + 1 > window) ? (q_pos + 1 - window) : 0;
+    const int base_pos = *dpos;
+    const int q_pos = base_pos + row;
+    const int rope_qpos = base_pos + (tree_dep ? tree_dep[row] : row);
+    const uint16_t tree_mask = tree_anc ? tree_anc[row] : 0xffffu;
+    const int k_start = (window > 0 && rope_qpos + 1 > window) ? (rope_qpos + 1 - window) : 0;
     const int k_end = q_pos + 1;
     const int k_len = k_end - k_start;
     const int chunk = (k_len + n_splits - 1) / n_splits;
@@ -722,7 +731,7 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     const uint2 * vc_u2 = reinterpret_cast<const uint2 *>(vc);
 
     int kpos = s_beg;
-    for (; kpos + 3 < s_end; kpos += 4) {
+    for (; kpos + 3 < s_end && (!tree_anc || kpos + 3 < base_pos); kpos += 4) {
         const int slot0 = (ring > 0) ? ((kpos + 0) % ring) : (kpos + 0);
         const int slot1 = (ring > 0) ? ((kpos + 1) % ring) : (kpos + 1);
         const int slot2 = (ring > 0) ? ((kpos + 2) % ring) : (kpos + 2);
@@ -784,6 +793,9 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_k(
     }
 
     for (; kpos < s_end; ++kpos) {
+        if (tree_anc && kpos >= base_pos && !((tree_mask >> (kpos - base_pos)) & 1u)) {
+            continue;
+        }
         const int slot = (ring > 0) ? (kpos % ring) : kpos;
         const size_t base = (size_t(slot) * size_t(n_head_kv) + size_t(kv_h)) * 32u + size_t(lane);
 
@@ -1476,13 +1488,13 @@ void prep_qkv(const bf16 * q_in, size_t q_in_stride,
               bf16 * q_out, bf16 * kc, bf16 * vc,
               int rows, int n_head, int n_head_kv, int head_dim, int rot_dim,
               float eps, const int * dpos, bool do_rope, float theta, bool interleaved,
-              int ring, cudaStream_t s) {
+              int ring, cudaStream_t s, const int * d_tree_dep) {
     const dim3 grid(unsigned(n_head + n_head_kv), unsigned(rows));
     muse_prep_qkv_k<<<grid, 128, 0, s>>>(
         q_in, q_in_stride, k_in, k_in_stride, v_in, v_in_stride,
         q_norm_w, k_norm_w, q_out, kc, vc,
         n_head, n_head_kv, head_dim, rot_dim, eps, dpos,
-        do_rope ? 1 : 0, theta, interleaved ? 1 : 0, ring);
+        do_rope ? 1 : 0, theta, interleaved ? 1 : 0, ring, d_tree_dep);
 }
 
 void prep_qkv_q4(const bf16 * q_in, size_t q_in_stride,
@@ -1533,7 +1545,8 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
                            const bf16 * gate, size_t gate_stride,
                            void * out, float * part, const int * dpos,
                            int rows, int seq_hint, int n_head, int n_head_kv,
-                           float scale, int window, int ring, PrepOut mode, cudaStream_t s) {
+                           float scale, int window, int ring, PrepOut mode, cudaStream_t s,
+                           const int * d_tree_dep, const uint16_t * d_tree_anc) {
     const int gqa = n_head / n_head_kv;
     const bool tc_ok = muse_dev_has_tc_sm80();
     if (rows > 16) {
@@ -1592,7 +1605,8 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
             : ((window > 0) ? std::clamp((eff_seq + 255) / 256, 4, 8) : std::clamp((eff_seq + 63) / 64, 4, 24));
         const dim3 tc_grid{static_cast<unsigned>(n_splits), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(q_blocks)};
         muse_attn_decode_tc_split_hd128_k<64, 32, 16, 16><<<tc_grid, 128, 0, s>>>(
-            q, kc, vc, nullptr, nullptr, part, dpos, rows, n_head, n_head_kv, n_splits, scale, window, ring);
+            q, kc, vc, nullptr, nullptr, part, dpos, rows, n_head, n_head_kv, n_splits, scale, window, ring,
+            d_tree_dep, d_tree_anc);
         attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
         return;
     }
@@ -1604,7 +1618,7 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
         const dim3 tc_grid{unsigned(n_splits), unsigned(n_head_kv), unsigned(q_blocks)};
         muse_attn_decode_tc_volta_split_hd128_k<16, 16><<<tc_grid, 128, 0, s>>>(
             q, kc, vc, nullptr, nullptr, part, dpos, rows, n_head, n_head_kv,
-            n_splits, 0, scale, window, ring);
+            n_splits, 0, scale, window, ring, d_tree_dep, d_tree_anc);
         attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
         return;
     }
@@ -1613,7 +1627,8 @@ void attention_hd128_gated(const bf16 * q, const bf16 * kc, const bf16 * vc,
     const int threads = std::min(gqa, 16) * 32;
     const dim3 split_grid(unsigned(n_splits), unsigned(n_head_kv * gqa_chunks), unsigned(rows));
     muse_attn_decode_split_hd128_k<<<split_grid, unsigned(threads), 0, s>>>(
-        q, kc, vc, part, dpos, n_head, n_head_kv, gqa_chunks, n_splits, scale, window, ring);
+        q, kc, vc, part, dpos, n_head, n_head_kv, gqa_chunks, n_splits, scale, window, ring,
+        d_tree_dep, d_tree_anc);
 
     attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
 }
@@ -1855,6 +1870,78 @@ void f16_to_bf16(const __half * x, bf16 * y, size_t n, cudaStream_t s) {
         return;
     }
     muse_from_f16_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n);
+}
+
+namespace {
+__global__ void __launch_bounds__(256) muse_compact_tree_kv_k(
+    const MuseTreeKvDesc * __restrict__ descs,
+    const int * __restrict__ path,
+    int m,
+    int pos
+) {
+    const MuseTreeKvDesc d = descs[blockIdx.x];
+    auto copy_plane = [&](void * base, size_t rb, int src_slot, int dst_slot) {
+        if (!base || rb == 0) return;
+        const auto * s = static_cast<const uint8_t *>(base) + size_t(src_slot) * rb;
+        auto * t = static_cast<uint8_t *>(base) + size_t(dst_slot) * rb;
+        if ((rb & 15u) == 0u && (reinterpret_cast<uintptr_t>(s) & 15u) == 0u && (reinterpret_cast<uintptr_t>(t) & 15u) == 0u) {
+            const size_t nv = rb >> 4;
+            const auto * s4 = reinterpret_cast<const uint4 *>(s);
+            auto * t4 = reinterpret_cast<uint4 *>(t);
+            for (size_t i = size_t(threadIdx.x); i < nv; i += size_t(blockDim.x)) {
+                t4[i] = s4[i];
+            }
+        } else {
+            for (size_t i = size_t(threadIdx.x); i < rb; i += size_t(blockDim.x)) {
+                t[i] = s[i];
+            }
+        }
+    };
+    for (int j = 1; j < m; ++j) {
+        const int src_rel = path[j];
+        if (src_rel != j) {
+            const int dst_slot = (d.ring > 0) ? ((pos + j) % d.ring) : (pos + j);
+            const int src_slot = (d.ring > 0) ? ((pos + src_rel) % d.ring) : (pos + src_rel);
+            copy_plane(d.kc, d.row_bytes_k, src_slot, dst_slot);
+            copy_plane(d.vc, d.row_bytes_v, src_slot, dst_slot);
+            copy_plane(d.kc_s, d.row_bytes_s, src_slot, dst_slot);
+            copy_plane(d.vc_s, d.row_bytes_s, src_slot, dst_slot);
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256) muse_compact_tree_feat_k(
+    bf16 * __restrict__ feat,
+    size_t feat_dim,
+    const int * __restrict__ path,
+    int m
+) {
+    const size_t nv = (feat_dim * sizeof(bf16)) >> 4;
+    for (int j = 1; j < m; ++j) {
+        const int src_rel = path[j];
+        if (src_rel != j) {
+            const auto * s4 = reinterpret_cast<const uint4 *>(feat + size_t(src_rel) * feat_dim);
+            auto * t4 = reinterpret_cast<uint4 *>(feat + size_t(j) * feat_dim);
+            for (size_t i = size_t(threadIdx.x); i < nv; i += size_t(blockDim.x)) {
+                t4[i] = s4[i];
+            }
+        }
+        __syncthreads();
+    }
+}
+}  // namespace
+
+void compact_tree_kv(const MuseTreeKvDesc * d_descs, int n_layers, const int * d_path, int m, int pos, cudaStream_t s) {
+    if (n_layers > 0 && m > 1) {
+        muse_compact_tree_kv_k<<<unsigned(n_layers), 256, 0, s>>>(d_descs, d_path, m, pos);
+    }
+}
+
+void compact_tree_feat(bf16 * feat, size_t feat_dim, const int * d_path, int m, cudaStream_t s) {
+    if (feat && feat_dim > 0 && m > 1) {
+        muse_compact_tree_feat_k<<<1, 256, 0, s>>>(feat, feat_dim, d_path, m);
+    }
 }
 
 void bf16_to_f32(const bf16 * x, float * y, size_t n, cudaStream_t s) {

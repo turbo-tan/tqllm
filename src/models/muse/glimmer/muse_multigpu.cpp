@@ -492,6 +492,9 @@ void MuseEngine::open_drafter(const std::string & path) {
     if (const char * et = std::getenv("TQLLM_DFLASH_TAU")) {
         drafter_->set_tau(float(std::atof(et)));
     }
+    tree_enabled_ = has_mma_m16n8() && (hp.n_embd_head_k == 128) && (std::getenv("TQLLM_DFLASH_TAU") == nullptr);
+    tree_budget_ = max_drafts_;
+    tree_min_prob_ = 0.14f;
     if (drafter_->is_tp2()) {
         std::fprintf(stderr, "muse: DFlash2 drafter %s (%.2f + %.2f GB, block %d, max_drafts %d, %zu target layers, GPU %d+%d, draft TP=2, head TP=2)\n",
                      path.c_str(), drafter_->device_bytes() / 1e9, drafter_->tp1_device_bytes() / 1e9,
@@ -501,6 +504,10 @@ void MuseEngine::open_drafter(const std::string & path) {
                      path.c_str(), drafter_->device_bytes() / 1e9, drafter_->block(), max_drafts_, tl.size(),
                      devs_[size_t(drank)].dev, tp_mode_ ? ", head TP=2" : "");
     }
+}
+
+void MuseEngine::set_tree(bool on) {
+    tree_enabled_ = on && has_mma_m16n8() && (hp.n_embd_head_k == 128) && (std::getenv("TQLLM_DFLASH_TAU") == nullptr);
 }
 
 Dflash2Drafter::EmbedDevFn MuseEngine::dfl_embed_dev() {
@@ -624,7 +631,7 @@ Dflash2Drafter::HeadTopkFn MuseEngine::dfl_head_topk_nvf4() {
         const int H = int(hp.n_embd);
         const int V = int(hp.vocab_size);
         const bool is_tiled = (head_.fmt && std::strcmp(head_.fmt->name(), "NVF4T") == 0);
-        prep_input(Basis::Plain, x, H, n);
+        prep_input(Basis::Plain, x, H, n, s);
         if (n <= 16) {
             tqllm_cuda::nvf4_topk16(static_cast<const uint8_t *>(head_.p), head_.aux,
                                     cur().xh.as<__half>(), V, H, n, vals, idx, scratch, s, is_tiled);
@@ -667,7 +674,7 @@ Dflash2Drafter::HeadFn MuseEngine::dfl_head() {
         const int mc = std::max(1, head_.fmt->max_exact_cols());
         for (int r = 0; r < n; r += mc) {
             const int nr = std::min(mc, n - r);
-            prep_input(head_.fmt->basis(), x + size_t(r) * size_t(H), H, nr);
+            prep_input(head_.fmt->basis(), x + size_t(r) * size_t(H), H, nr, s);
             head_.fmt->matvec_f32(head_, cur().xh.as<__half>(), logits + size_t(r) * V, nr, s);
         }
     };

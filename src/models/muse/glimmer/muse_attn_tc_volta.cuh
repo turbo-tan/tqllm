@@ -83,7 +83,9 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
     int row_offset,
     float scale,
     int window,
-    int ring
+    int ring,
+    const int * __restrict__ tree_dep = nullptr,
+    const uint16_t * __restrict__ tree_anc = nullptr
 ) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     constexpr int BM = 32;
@@ -115,9 +117,10 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
     const int my_h = kv_h * gqa + (my_q_ok ? (my_q % gqa) : 0);
 
     const int base_pos = *dpos + row_offset;
+    const int global_base_pos = *dpos;
     const int row_lo = min(q_base / gqa, rows - 1);
     const int row_hi = min(min(q_base + BM - 1, q_total - 1) / gqa, rows - 1);
-    const int qp_lo = base_pos + row_lo;
+    const int qp_lo = tree_dep ? base_pos : (base_pos + row_lo);
     const int qp_hi = base_pos + row_hi;
     const int k_min = (window > 0 && qp_lo + 1 > window) ? (qp_lo + 1 - window) : 0;
     const int k_max = qp_hi + 1;
@@ -168,8 +171,12 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
         }
     }
 
-    const int qp_row0 = (out_r0 >= 0) ? (base_pos + out_r0) : -1;
-    const int qp_row1 = (out_r1 >= 0) ? (base_pos + out_r1) : -1;
+    const int slot_qpr0 = (out_r0 >= 0) ? (base_pos + out_r0) : -1;
+    const int slot_qpr1 = (out_r1 >= 0) ? (base_pos + out_r1) : -1;
+    const int qp_row0 = (out_r0 >= 0) ? (global_base_pos + (tree_dep ? tree_dep[row_offset + out_r0] : (row_offset + out_r0))) : -1;
+    const int qp_row1 = (out_r1 >= 0) ? (global_base_pos + (tree_dep ? tree_dep[row_offset + out_r1] : (row_offset + out_r1))) : -1;
+    const uint16_t mask_r0 = (out_r0 >= 0 && tree_anc) ? tree_anc[row_offset + out_r0] : 0xffffu;
+    const uint16_t mask_r1 = (out_r1 >= 0 && tree_anc) ? tree_anc[row_offset + out_r1] : 0xffffu;
     const int kmin0 = (window > 0 && qp_row0 + 1 > window) ? (qp_row0 + 1 - window) : 0;
     const int kmin1 = (window > 0 && qp_row1 + 1 > window) ? (qp_row1 + 1 - window) : 0;
 
@@ -227,9 +234,11 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
                 const int col_local = jn * 8 + c0_off + (e & 1) + (e >= 4 ? 4 : 0);
                 const int kp = t0 + col_local;
                 const bool is_r1 = (e >> 1) & 1;
-                const int qpr = is_r1 ? qp_row1 : qp_row0;
+                const int qpr = is_r1 ? slot_qpr1 : slot_qpr0;
                 const int kmn = is_r1 ? kmin1 : kmin0;
-                const bool ok = (col_local < tn) && (kp >= kmn) && (kp <= qpr);
+                const uint16_t msk = is_r1 ? mask_r1 : mask_r0;
+                const bool tree_ok = !tree_anc || kp < global_base_pos || ((msk >> (kp - global_base_pos)) & 1u) != 0;
+                const bool ok = (col_local < tn) && (kp >= kmn) && (kp <= qpr) && tree_ok;
                 const float sv = ok ? s_acc[jn][e] : -FLT_MAX;
                 s_acc[jn][e] = sv;
                 if (is_r1) m1_blk = fmaxf(m1_blk, sv);

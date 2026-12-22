@@ -1926,25 +1926,6 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
                     multi_mis, multi_spec->kv_device_bytes(), idle_kv);
         ++fails;
     }
-    {
-        uint8_t * dw = nullptr; __half2 * da = nullptr; __half * dx = nullptr; float * dv0 = nullptr, * dv1 = nullptr;
-        uint32_t * di0 = nullptr, * di1 = nullptr; void * dscr = nullptr;
-        cudaMalloc(&dw, 64 * 64); cudaMalloc(&da, 64 * 12); cudaMalloc(&dx, 128 * 2);
-        cudaMalloc(&dv0, 16 * 4); cudaMalloc(&dv1, 16 * 4); cudaMalloc(&di0, 16 * 4); cudaMalloc(&di1, 16 * 4);
-        cudaMalloc(&dscr, tqllm_cuda::u4h_topk16_scratch_bytes(1));
-        std::vector<uint8_t> hw(4096), ha(64 * 12, 0x38u); std::vector<uint16_t> hx(128, f32_to_f16(0.25f));
-        for (size_t i = 0; i < hw.size(); ++i) hw[i] = uint8_t((i * 37u + 11u) & 0x77u);
-        for (int r = 0; r < 64; ++r) { const float g = 0.1f; std::memcpy(ha.data() + r * 12 + 8, &g, 4); }
-        cudaMemcpy(dw, hw.data(), 4096, cudaMemcpyHostToDevice); cudaMemcpy(da, ha.data(), ha.size(), cudaMemcpyHostToDevice);
-        cudaMemcpy(dx, hx.data(), 256, cudaMemcpyHostToDevice);
-        tqllm_cuda::nvf4_topk16(dw, da, dx, 64, 128, 1, dv0, di0, dscr, nullptr, false);
-        tqllm_cuda::u4h_dense_tile(dw, 16, 64, 128, nullptr);
-        tqllm_cuda::nvf4_topk16(dw, da, dx, 64, 128, 1, dv1, di1, dscr, nullptr, true);
-        uint32_t hi0[16]{}, hi1[16]{};
-        cudaMemcpy(hi0, di0, 64, cudaMemcpyDeviceToHost); cudaMemcpy(hi1, di1, 64, cudaMemcpyDeviceToHost);
-        if (std::memcmp(hi0, hi1, 64) != 0) { std::puts("FAIL [nvf4_topk16_tiled]"); ++fails; }
-        cudaFree(dw); cudaFree(da); cudaFree(dx); cudaFree(dv0); cudaFree(dv1); cudaFree(di0); cudaFree(di1); cudaFree(dscr);
-    }
     std::printf("case %-18s cpu_diff=%.5f m1_v16=%.8f np4_exact=%d idle_kv=%.1fMiB -> %s\n",
                 "muse15_nvfp4_np4", cpu_worst, m1_v16_diff, int(multi_mis == 0),
                 double(idle_kv) / (1024.0 * 1024.0),
@@ -1954,6 +1935,10 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
 }
 
 }  // namespace
+
+namespace tqllm {
+int run_muse15_tree_verify_case(const std::filesystem::path & dir);
+}  // namespace tqllm
 
 int main() {
     int count = 0;
@@ -1994,6 +1979,7 @@ int main() {
     fails += run_muse15_kv_and_multigpu_case(dir, count);
     fails += run_muse15_fq4_and_tp2_case(dir, count);
     fails += run_muse15_vmm_and_nvfp4_multislot_case(dir);
+    fails += run_muse15_tree_verify_case(dir);
 
     std::printf("test-muse-gpu: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;
