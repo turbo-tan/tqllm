@@ -56,6 +56,14 @@ int main() {
         check(ok, "Native open maps type 42 to GSQ Q2_0 when general.name says GSQ-RCO");
         std::filesystem::remove(path);
     }
+    // #322: drafters written with every tensor padded to 4 dims are still matrices; a real 3-D tensor is not
+    {
+        GgufTensor t;
+        t.ne = {33280, 6656, 1, 1}; check(gguf_is_matrix(t), "4-D tensor padded with 1s is a matrix");
+        t.ne = {64, 32}; check(gguf_is_matrix(t), "2-D tensor is a matrix");
+        t.ne = {64, 32, 2}; check(!gguf_is_matrix(t), "3-D tensor is not a matrix");
+        t.ne = {64}; check(!gguf_is_matrix(t), "1-D tensor is not a matrix");
+    }
     std::printf("gguf metadata: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }
