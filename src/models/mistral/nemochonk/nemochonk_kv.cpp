@@ -297,12 +297,14 @@ void NemoChonkCuda::ensure_kv_mapped(int end_rows) {
                 synchronize();
                 const size_t deficit = (need_bytes + reserve) - fr;
                 (void)banks().shrink(deficit, std::max(cfg.n_expert_used, kv_bank_floor_slots), /*keep_full=*/true);
+                require_usable();
             }
             require_vram_room(need_bytes, "NemoChonk K/V");
             map_pair(target_rows);
             cap_unbuilt_to_free();
             return true;
         } catch (...) {
+            if (unusable) throw;
             return false;
         }
     };
@@ -315,6 +317,7 @@ void NemoChonkCuda::ensure_kv_mapped(int end_rows) {
         const size_t min_keep = size_t(64) << 20;
         if (fr < min_need + min_keep) {
             (void)banks().shrink((min_need + min_keep) - fr, cfg.n_expert_used);
+            require_usable();
         }
     }
     require_vram_room(min_need, "NemoChonk K/V");
@@ -340,6 +343,7 @@ void NemoChonkCuda::shrink_kv_and_regrow(int keep_rows) {
         const size_t keep = std::max(bank_keep_free, kNemoChonkMinDecodeReserve) +
                             remaining_lazy_vram_pad() + unbuilt_floor_bytes();
         (void)banks().regrow(keep);
+        require_usable();
         cap_unbuilt_to_free();
     }
 }
