@@ -196,12 +196,13 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         const size_t free0 = tqllm::driver_free_bytes();
         const uint64_t single_need_with_embd =
             total_layers_cost + embd_bytes + head_bytes + draft_est_bytes + (1280ULL << 20);
-        const bool single_host_ok = (prop0.canMapHostMemory != 0) && muse_should_embed_on_host(
+        const uint64_t single_need_full_with_embd =
+            total_layers_cost_full + embd_bytes + head_bytes + draft_est_bytes + (1280ULL << 20);
+        uint64_t single_est_need = single_need_with_embd;
+        const bool fits_single_gpu = muse_fits_vram_with_embed_host(
             embed_host_opt_, prop0.integrated != 0, prop0.canMapHostMemory != 0,
-            embd_bytes, single_need_with_embd, uint64_t(free0));
-        const uint64_t single_need = single_host_ok
-            ? (single_need_with_embd - embd_bytes)
-            : single_need_with_embd;
+            embd_bytes, single_need_with_embd, single_need_full_with_embd,
+            uint64_t(free0), &single_est_need);
 
         if (split_layers_ || !split_at_.empty()) {
             if (hp.n_layer < 2) {
@@ -243,7 +244,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
                 }
             }
             if (!auto_tp) {
-                if (visible >= 2 && hp.n_layer >= 2 && single_need > uint64_t(free0)) {
+                if (visible >= 2 && hp.n_layer >= 2 && !fits_single_gpu) {
                     cudaDeviceProp prop_r0{};
                     const bool has_r0_prop = (cudaGetDeviceProperties(&prop_r0, 0) == cudaSuccess);
                     if (!has_r0_prop) (void) cudaGetLastError();
@@ -254,13 +255,12 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
                         ck(cudaSetDevice(r));
                         cum_free += uint64_t(tqllm::driver_free_bytes());
                         if (r >= 1) {
-                            const uint64_t agg_need_w = single_need_with_embd + uint64_t(r) * (768ULL << 20);
-                            const bool r0_host_ok = has_r0_prop && (prop_r0.canMapHostMemory != 0) &&
-                                muse_should_embed_on_host(embed_host_opt_, prop_r0.integrated != 0,
-                                                          prop_r0.canMapHostMemory != 0,
-                                                          embd_bytes, agg_need_w, cum_free);
-                            const uint64_t eff_need_w = r0_host_ok ? (agg_need_w - embd_bytes) : agg_need_w;
-                            if (cum_free >= eff_need_w) {
+                            const uint64_t split_extra = uint64_t(r) * (768ULL << 20);
+                            if (muse_fits_vram_with_embed_host(
+                                    embed_host_opt_, has_r0_prop && (prop_r0.integrated != 0),
+                                    has_r0_prop && (prop_r0.canMapHostMemory != 0),
+                                    embd_bytes, single_need_with_embd + split_extra,
+                                    single_need_full_with_embd + split_extra, cum_free)) {
                                 chosen_w = r + 1;
                                 break;
                             }
@@ -269,7 +269,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
                     ck(cudaSetDevice(dev0));
                     for (int r = 0; r < chosen_w; ++r) chosen_devs.push_back(r);
                     std::fprintf(stderr, "[muse] auto --split layer across %d GPUs (estimated %.2f GiB > single-GPU %.2f GiB free)\n",
-                                 chosen_w, double(single_need) / double(1ULL << 30), double(free0) / double(1ULL << 30));
+                                 chosen_w, double(single_est_need) / double(1ULL << 30), double(free0) / double(1ULL << 30));
                 } else {
                     chosen_devs = {dev0};
                 }

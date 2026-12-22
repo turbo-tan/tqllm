@@ -169,4 +169,13 @@ const char * muse_embed_type_name(uint32_t t);
 bool muse_should_embed_on_host(int mode, bool integrated, bool can_map_host,
                                uint64_t embd_bytes, uint64_t need_with_embd, uint64_t avail_vram);
 
+// True when the candidate GPU budget fits without adding another `--split layer` rank.
+// Keeping embeddings in VRAM uses the initial VMM budget (`need_init_with_embd`); when moving embeddings to host RAM
+// is what avoids a split, requires the full context (`need_full_with_embd - embd_bytes`) to fit so KV growth past
+// 64K does not OOM while another visible GPU sits idle.
+bool muse_fits_vram_with_embed_host(int mode, bool integrated, bool can_map_host,
+                                    uint64_t embd_bytes, uint64_t need_init_with_embd,
+                                    uint64_t need_full_with_embd, uint64_t avail_vram,
+                                    uint64_t * est_need_out = nullptr);
+
 }  // namespace tqllm

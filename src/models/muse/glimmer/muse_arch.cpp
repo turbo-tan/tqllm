@@ -620,4 +620,24 @@ bool muse_should_embed_on_host(int mode, bool integrated, bool can_map_host,
     return need_with_embd > avail_vram;
 }
 
+bool muse_fits_vram_with_embed_host(int mode, bool integrated, bool can_map_host,
+                                    uint64_t embd_bytes, uint64_t need_init_with_embd,
+                                    uint64_t need_full_with_embd, uint64_t avail_vram,
+                                    uint64_t * est_need_out) {
+    if (need_init_with_embd <= avail_vram) {
+        if (est_need_out) *est_need_out = need_init_with_embd;
+        return true;
+    }
+    const uint64_t need_full = std::max(need_init_with_embd, need_full_with_embd);
+    const bool host_ok = can_map_host && muse_should_embed_on_host(
+        mode, integrated, can_map_host, embd_bytes, need_full, avail_vram);
+    if (!host_ok) {
+        if (est_need_out) *est_need_out = need_init_with_embd;
+        return false;
+    }
+    const uint64_t full_no_embd = (need_full > embd_bytes) ? (need_full - embd_bytes) : 0ULL;
+    if (est_need_out) *est_need_out = full_no_embd;
+    return full_no_embd <= avail_vram;
+}
+
 }  // namespace tqllm
