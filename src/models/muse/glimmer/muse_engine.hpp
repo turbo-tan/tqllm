@@ -11,6 +11,7 @@
 #include "int8_gemm.cuh"
 #include "layer_split.hpp"
 #include "muse_arch.hpp"
+#include "muse_continuation.hpp"
 #include "muse_kernels.cuh"
 #include "muse_vmm_kv.hpp"
 #include "nvfp4_dense_mma.cuh"
@@ -97,6 +98,18 @@ struct LayerWeights {
     Buf attn_norm, attn_post_norm;
     Buf q_norm, k_norm;
     Buf ffn_norm, ffn_post_norm;
+};
+
+// Pinned host copy of a slot's K/V ring, made when `saved_at` positions had been written (0: none).
+struct HostWindow {
+    char * p = nullptr;
+    size_t n = 0;
+    uint32_t saved_at = 0;
+    HostWindow() = default;
+    ~HostWindow();
+    HostWindow(HostWindow && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)), saved_at(o.saved_at) {}
+    HostWindow & operator=(HostWindow &&) = delete;
+    bool reserve(size_t bytes);
 };
 
 struct PendingImage {
@@ -231,6 +244,7 @@ struct MuseEngine final : Engine {
     bool host_stage_busy_ = false;
     std::string kernels_tag_;
     int continuation_ = 0;
+    bool prompt_cache_ = false;
     struct Gen {
         uint32_t tok = 0, pos = 0, count = 0;
         std::vector<uint32_t> out;
@@ -247,6 +261,8 @@ struct MuseEngine final : Engine {
         std::vector<uint32_t> held_seq;
         size_t held_plen = 0;
         uint32_t cont_committed = 0;
+        uint32_t turn_end = 0;  // --prompt-cache: length of the prompt the running or last answer followed (0: not kept)
+        HostWindow model_window, drafter_window;
         Gen gen;
         SamplingParams sp;
         bool ignore_eos = false;
@@ -328,6 +344,15 @@ struct MuseEngine final : Engine {
     void ensure_slot_kv(int s, uint32_t end_pos);
     void shrink_slot_kv(int s, uint32_t keep_pos);
     void cleanup_cuda();
+    // follow-up turns (muse_turns.cpp)
+    MuseRingState model_ring(const SlotState & st) const;
+    MuseRingState drafter_ring(const SlotState & st) const;
+    MuseTurnReuse turn_reuse(const SlotState & st, const std::vector<uint32_t> & prompt) const;
+    void begin_turn(SlotState & st, uint32_t prompt_len);
+    void keep_turn_end(int slot);  // before a step: copy a ring the step could take the prompt's end from
+    void return_to_turn_end(int slot, const MuseTurnReuse & plan);
+    void copy_model_window(SlotState & st, bool to_host);
+    template <class Fn> void for_each_ring_plane(SlotState & st, Fn && fn);
     const void * put_raw(const void * h, size_t bytes);
     Upload uploader();
     Buf upload_norm(const GgufFile & f, const std::string & name);
@@ -375,6 +400,8 @@ struct MuseEngine final : Engine {
     void set_ignore_eos(bool on) override { sl().ignore_eos = on; }
     void set_tree(bool on) override;
     void set_continuation(int phase) override;
+    void set_prompt_cache(bool on) override;
+    bool prompt_cache_enabled() const override { return prompt_cache_; }
     void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override;
     void set_penalties(float repeat, float frequency) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override;

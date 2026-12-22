@@ -590,7 +590,7 @@ if(TQLLM_CUDA)
   endif()
   if(TQLLM_MODEL_MUSE)
     target_sources(tqllm PRIVATE
-      src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_spec.cpp
+      src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_spec.cpp src/models/muse/glimmer/muse_turns.cpp
       src/models/muse/glimmer/muse_multigpu.cpp src/models/muse/glimmer/muse_tp.cpp
       src/models/muse/glimmer/muse_kernels.cu src/models/muse/glimmer/muse_tp_kernels.cu
       src/models/muse/glimmer/muse_kv_quant.cu)
@@ -877,7 +877,7 @@ if(TQLLM_CUDA)
   add_test(NAME nemotron-h-kernels COMMAND test-nemotron-h-kernels)
   set_tests_properties(nemotron-h-kernels PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   set_tests_properties(nanbeige-gpu PROPERTIES SKIP_RETURN_CODE 77)
-  add_executable(test-muse-gpu tests/muse_gpu.cu tests/muse_tree_gpu.cu tests/muse_sampled_spec.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
+  add_executable(test-muse-gpu tests/muse_gpu.cu tests/muse_tree_gpu.cu tests/muse_sampled_spec.cu tests/muse_turns.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
   target_include_directories(test-muse-gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
   target_link_libraries(test-muse-gpu PRIVATE tqllm CUDA::cudart CUDA::cuda_driver)
   add_test(NAME muse-gpu COMMAND test-muse-gpu)

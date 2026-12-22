@@ -77,6 +77,8 @@ void write_bf16_safetensors(
 }
 }  // namespace
 
+int run_muse15_turn_reuse_case(const std::filesystem::path & dir, int gpu_count);  // muse_turns.cu, same model files
+
 int run_muse15_sampled_spec_case(const std::filesystem::path & dir, int gpu_count) {
     const auto tqt_path = dir / "muse15_tqt3_3090_quant.gguf";
     if (!std::filesystem::exists(tqt_path)) {
@@ -271,6 +273,7 @@ int run_muse15_sampled_spec_case(const std::filesystem::path & dir, int gpu_coun
                 (unsigned long long)total_acc_lin, (unsigned long long)total_prop_lin,
                 (unsigned long long)total_acc_tree, (unsigned long long)total_prop_tree,
                 fails == 0 ? "PASS" : "FAIL");
+    fails += run_muse15_turn_reuse_case(dir, gpu_count);
     return fails;
 }
 

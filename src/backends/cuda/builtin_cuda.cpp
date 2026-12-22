@@ -102,6 +102,7 @@ void register_builtin_engines() {
                              (!o.kv.empty() || !o.cache_k.empty() || !o.cache_v.empty()) ? o.kv_format() : std::string{};
                          auto eng = make_muse_engine(m, t, c, o.draft_model, kv_fmt, o.split_layers, o.split_at, o.split_tp, slots);
                          if (!o.tree) eng->set_tree(false);
+                         eng->set_prompt_cache(o.prompt_cache);
                          return eng;
                      },
                      false});  // exact: GPU golden parity against CPU reference / llama.cpp pending
