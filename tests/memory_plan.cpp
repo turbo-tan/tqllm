@@ -410,6 +410,21 @@ int main() {
             std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_piece_end({}, b, P, turn_piece_chunk({}, from, P, grid, ch))); return e; };
         check(pieces(24576, 45176, pick(11776, true, true)[0], 21504) == std::vector<int>({45176}), "#271: the resumed 45.2K turn is one chunk");
         check(pieces(24576, 45176, 28672, 21504) == std::vector<int>({28672, 45176}), "#271: on the moved grid it was two");
+        // #387: at 12032 MB block 2048 does not fit beside a 28672 chunk (the 320 MB of gathers are counted), and the grid took it with
+        // block 512, 3 MB to spare: 4.50 s a chunk. One step down in the chunk keeps the whole block: 3.41 s a chunk of 24576
+        const auto choose = [&](double room, bool built, bool step) {
+            return tqllm::prefill_choice(s, tune(built, true), whole, mb(room), mtp, 0, 32768, 2048, 2048, step); };
+        const auto was = choose(12032, true, false), now = choose(12032, true, true);
+        check(was.chunk == 28672 && was.block == 512 && now.chunk == 24576 && now.block == 2048,
+              "#387: at 12032 MB the grid is 24576 / 2048, before 28672 / 512 (got " + std::to_string(now.chunk) + " / " + std::to_string(now.block) + ")");
+        for (int room = 6144; room <= 16384; room += 128) {
+            const auto o = choose(room, true, false), n = choose(room, true, true), first = choose(room, false, true);
+            const std::string at = " (room " + std::to_string(room) + " MB)";
+            check(n.chunk == first.chunk && n.block == first.block, "#387: one choice per server, gathers built or not" + at);
+            check(o.block > 512 || o.chunk <= 18432 ? n.chunk == o.chunk && n.block == o.block : n.chunk < o.chunk && n.block == 2048 && n.need < o.need,
+                  "#387: only a grid above 18432 with block 512 moves, one step down with the whole block, and needs less" + at);
+            check(o.need > mb(room) + mtp || n.need <= mb(room) + mtp, "#387: the new choice fits wherever the old one did" + at);
+        }
         check(!plan_counts_gathers(true, true, 32768, 16384, false, true) && !plan_counts_gathers(false, true, context, 16384, false, true) &&
                   !plan_counts_gathers(true, false, context, 16384, false, true) && !plan_counts_gathers(true, true, context, 16384, true),
               "no gathers in the plan: K/V within the decode window, no host K/V, no QSA, or (a request's own plan) already built");
