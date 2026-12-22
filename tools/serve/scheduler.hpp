@@ -135,6 +135,20 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         return cpt_.set ? cpt_.v : 4.0;
     }
+    void begin_budget() noexcept { budget_inflight_.fetch_add(1, std::memory_order_relaxed); }
+    void end_budget() {
+        if (budget_inflight_.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        try {
+            on_engine([](tqllm::Model & m) {
+                if (m.available() && !context_lost()) m.set_continuation(0);
+            });
+        } catch (...) {}
+    }
+    struct BudgetScope {
+        Scheduler * s = nullptr;
+        explicit BudgetScope(Scheduler * p) noexcept : s(p) { if (s) s->begin_budget(); }
+        ~BudgetScope() { if (s && !context_lost()) s->end_budget(); }
+    };
     std::string status_json() {
         std::lock_guard<std::mutex> lock(mutex_);
         int busy = 0;
@@ -651,6 +665,7 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_, done_;
     bool stop_ = false;
+    std::atomic<int> budget_inflight_{0};
     std::thread thread_;
 };
 

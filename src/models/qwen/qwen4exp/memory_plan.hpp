@@ -125,6 +125,34 @@ inline bool fp8_gemm_buffers_here(bool small_card, const char * env) {
 inline size_t plan_resident_bytes(size_t kv_device, size_t indexer_keys, size_t need, size_t peak) {
     return std::min(resident_kv_in_plan(kv_device + indexer_keys, need, peak), need);
 }
+// Resident credit for the borrow ledger: sized plans already exclude allocated K/V and indexer layers in check_att,
+// so only general plans (which count full attn context_bytes) subtract resident K/V + indexer bytes (#267).
+inline size_t ledger_resident_credit(bool sized_context, size_t kv_device, size_t indexer_keys, size_t need, size_t peak) {
+    return sized_context ? 0 : plan_resident_bytes(kv_device, indexer_keys, need, peak);
+}
+// Host VMM K/V bytes this prefill must bring/promote to device: written host pages (when move_kv_back) plus unwritten
+// host pages in [written_rows, prompt_end) that ensure_range_on_device() will map, capped by remaining device_share (#267).
+inline size_t kv_prefill_host_promote_bytes(const std::vector<uint8_t> & on_host, size_t page, size_t bytes,
+                                            size_t cap_rows, size_t written_rows, size_t prompt_end,
+                                            size_t device_bytes, size_t share_bytes, bool move_kv_back) {
+    if (!page || !cap_rows) return 0;
+    const size_t row_bytes = bytes / cap_rows;
+    if (!row_bytes) return 0;
+    const size_t end_rows = std::min(cap_rows, std::max(written_rows, prompt_end));
+    const size_t p_end = std::min(on_host.size(), (end_rows * row_bytes + page - 1) / page);
+    const size_t p_start = move_kv_back ? 0 : std::min(p_end, (written_rows * row_bytes) / page);
+    size_t host_need = 0;
+    for (size_t i = p_start; i < p_end; ++i) if (on_host[i]) host_need += page;
+    if (share_bytes == SIZE_MAX) return host_need;
+    const size_t room = share_bytes > device_bytes ? (share_bytes - device_bytes) : 0;
+    return std::min(host_need, room);
+}
+// Free VRAM headroom kept for arena/prefill scratch while kv_to_device() pulls written host pages back: uses the
+// planned trunk need minus those host KV bytes (floored at the plan's workspace reserve) instead of a fixed 3 GiB cutoff (#267).
+inline size_t kv_to_device_keep_free(size_t trunk_need, size_t host_kv_back, size_t floor_bytes) {
+    const size_t after_kv = trunk_need > host_kv_back ? trunk_need - host_kv_back : 0;
+    return std::max(floor_bytes, after_kv);
+}
 struct MemShape {
     int attention_layers = 0;  // layers with QSA indexer keys
     int kv_heads = 0, head_dim = 0, index_dim = 0;

@@ -1554,6 +1554,7 @@ int main(int argc, char ** argv) {
                         return result;
                     };
                     if (tqserve::chat_budget_eligible(parsed) && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
+                        tqserve::Scheduler::BudgetScope budget_guard(scheduler.get());
                         const bool muse_ch = tqserve::serve_options().muse_channels;
                         const auto base_ids = parsed.prompt_ids.empty()
                             ? tokenizer.encode(parsed.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
@@ -1665,6 +1666,7 @@ int main(int argc, char ** argv) {
                             }
                         }
                     } else if (tqserve::chat_budget_eligible(parsed) && parsed.thinking_budget > 0 && static_cast<uint32_t>(parsed.thinking_budget) < parsed.max_tokens) {
+                        tqserve::Scheduler::BudgetScope budget_guard(scheduler.get());
                         // thinking budget (Qwen's method): think for at most N tokens; if still open at the budget cap,
                         // append forced-close token IDs (no re-tokenization of Phase 1 text) and continue in Phase 2.
                         const bool muse_ch = tqserve::serve_options().muse_channels;

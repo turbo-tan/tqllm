@@ -410,6 +410,44 @@ int main() {
               "V100 16 GB REAP-128E fits 128/128 resident experts with >4.8 GiB headroom even with DFlash2 reserve");
     }
 
+    // #267: small-card resumed prefill over VMM host K/V:
+    // 1. Sized plans skip already-allocated layers in check_att, so ledger_resident_credit must not subtract them again.
+    // 2. Unwritten VMM host pages in [written_rows, prompt_end) promoted by ensure_range_on_device count toward host_kv_back.
+    // 3. kv_to_device keeps only the trunk reserve needed after bringing written pages back instead of a fixed 3 GiB floor.
+    {
+        const size_t MB = kMiB;
+        check(ledger_resident_credit(true, 616 * MB, 160 * MB, 4100 * MB, 3746 * MB) == 0,
+              "#267: sized plan must not double-credit resident K/V + indexer keys");
+        check(ledger_resident_credit(false, 616 * MB, 160 * MB, 4100 * MB, 3746 * MB) == 354 * MB,
+              "#267: general plan credits resident K/V up to plan context delta");
+        check(ledger_resident_credit(false, 924 * MB, 198 * MB, 11015 * MB, 9566 * MB) == 1122 * MB,
+              "#267: #241 r3 general plan credit preserved");
+        check(ledger_resident_credit(true, 924 * MB, 198 * MB, 11015 * MB, 9566 * MB) == 0,
+              "#267: sized plan credit is zero when check_att excluded allocated layers");
+
+        const size_t pg = 2 * MB, cap = 50176, row = 1024;
+        std::vector<uint8_t> on_host((cap * row + pg - 1) / pg, 1);  // 25 pages total
+        const size_t written = 28672;  // 14 pages [0..13]
+        for (size_t i = 0; i < 14; ++i) on_host[i] = 0;
+        const size_t prompt_end = 45115;  // pages 14..22 (9 pages = 18 MiB) must promote to device
+        check(kv_prefill_host_promote_bytes(on_host, pg, cap * row, cap, written, prompt_end, 14 * pg, 64 * MB, true) == 9 * pg,
+              "#267: unwritten VMM host pages in [written, prompt_end) counted for promotion");
+        for (size_t i = 0; i < 6; ++i) on_host[i] = 1;  // pages 0..5 written on host
+        check(kv_prefill_host_promote_bytes(on_host, pg, cap * row, cap, written, prompt_end, 8 * pg, 64 * MB, true) == 15 * pg,
+              "#267: written host pages (6) + unwritten prompt pages (9) both counted when move_kv_back=true");
+        check(kv_prefill_host_promote_bytes(on_host, pg, cap * row, cap, written, prompt_end, 8 * pg, 64 * MB, false) == 9 * pg,
+              "#267: only unwritten prompt pages (9) counted when move_kv_back=false");
+        check(kv_prefill_host_promote_bytes(on_host, pg, cap * row, cap, written, prompt_end, 32 * pg, 32 * pg, true) == 0,
+              "#267: share_bytes ceiling caps host pages that can move to device");
+
+        check(kv_to_device_keep_free(2416 * MB, 616 * MB, 512 * MB) == 1800 * MB,
+              "#267: small-chunk resumed turn uses dynamic headroom below 3 GiB so host pages move back");
+        check(kv_to_device_keep_free(10929 * MB, 352 * MB, 512 * MB) == 10577 * MB,
+              "#267: large turn keeps full post-KV trunk need free");
+        check(kv_to_device_keep_free(400 * MB, 200 * MB, 512 * MB) == 512 * MB,
+              "#267: tiny turn keeps planned workspace reserve floor");
+    }
+
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }
