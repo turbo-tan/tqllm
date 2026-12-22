@@ -224,4 +224,96 @@ int run_muse15_tree_verify_case(const std::filesystem::path & dir) {
     return fails;
 }
 
+int run_muse15_volta_splitk_tile_case() {
+    int cur_dev = 0, maj = 0, min = 0;
+    cudaGetDevice(&cur_dev);
+    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, cur_dev);
+    cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, cur_dev);
+    const bool is_sm70 = (maj == 7 && min == 0);
+
+    // Context > 1024 crossing key positions 24/25 and 32 (both SWA window=1025 where k_min moves
+    // from 23 -> 24 -> 25 -> 32, and global window=0 past tile 32). On sm_70 this triggers
+    // muse_attn_decode_tc_volta_split_hd128_k and fails on non-BN-aligned split ranges.
+    constexpr int nh = 32, nkv = 2, hd = 128, n_tok = 10, pos0 = 1047;
+    constexpr int seq_total = pos0 + n_tok;  // 1057
+    const float scale = 1.0f / std::sqrt(float(hd));
+
+    auto fill_bf16 = [](size_t n, uint32_t seed) {
+        std::vector<uint16_t> h(n);
+        uint32_t x = seed * 2654435761u + 17u;
+        for (size_t i = 0; i < n; ++i) {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            const float v = (float(int32_t(x >> 8) % 2001) - 1000.0f) * 2.5e-4f;
+            h[i] = f32_to_bf16_u16(v);
+        }
+        return h;
+    };
+
+    const auto h_q = fill_bf16(size_t(n_tok) * nh * hd, 901u);
+    const auto h_g = fill_bf16(size_t(n_tok) * nh * hd, 902u);
+    const auto h_k = fill_bf16(size_t(seq_total) * nkv * hd, 903u);
+    const auto h_v = fill_bf16(size_t(seq_total) * nkv * hd, 904u);
+
+    __nv_bfloat16 * dq = nullptr, * dg = nullptr, * dk = nullptr, * dv = nullptr;
+    __nv_bfloat16 * out_v = nullptr, * out_m1 = nullptr;
+    float * dpart = nullptr;
+    int * dpos = nullptr;
+    cudaMalloc(&dq, h_q.size() * sizeof(uint16_t));
+    cudaMalloc(&dg, h_g.size() * sizeof(uint16_t));
+    cudaMalloc(&dk, h_k.size() * sizeof(uint16_t));
+    cudaMalloc(&dv, h_v.size() * sizeof(uint16_t));
+    cudaMalloc(&out_v, h_q.size() * sizeof(uint16_t));
+    cudaMalloc(&out_m1, h_q.size() * sizeof(uint16_t));
+    cudaMalloc(&dpart, size_t(n_tok) * nh * size_t(mk::kAttnDecodeMaxSplits) * size_t(mk::kAttnDecodeSplitStride) * sizeof(float));
+    cudaMalloc(&dpos, sizeof(int));
+
+    cudaMemcpy(dq, h_q.data(), h_q.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(dg, h_g.data(), h_g.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(dk, h_k.data(), h_k.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(dv, h_v.data(), h_v.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+    int fails = 0;
+    float worst = 0.0f;
+    for (int window : {1025, 0}) {
+        const int ring = (window > 0) ? window : 0;
+        const int batch_seq = seq_total;
+        cudaMemcpy(dpos, &pos0, sizeof(int), cudaMemcpyHostToDevice);
+        mk::attention_hd128_gated(dq, dk, dv, dg, size_t(nh) * hd, out_v, dpart, dpos,
+                                  n_tok, batch_seq, nh, nkv, scale, window, ring, mk::PrepOut::Bf16, nullptr);
+        for (int t = 0; t < n_tok; ++t) {
+            const int pt = pos0 + t;
+            const int step_seq = (window > 0) ? (pt + 1) : batch_seq;
+            cudaMemcpy(dpos, &pt, sizeof(int), cudaMemcpyHostToDevice);
+            mk::attention_hd128_gated(dq + size_t(t) * nh * hd, dk, dv,
+                                      dg + size_t(t) * nh * hd, size_t(nh) * hd,
+                                      out_m1 + size_t(t) * nh * hd, dpart, dpos,
+                                      1, step_seq, nh, nkv, scale, window, ring, mk::PrepOut::Bf16, nullptr);
+        }
+        std::vector<uint16_t> hv(h_q.size()), hm(h_q.size());
+        cudaMemcpy(hv.data(), out_v, hv.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hm.data(), out_m1, hm.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+        float w_case = 0.0f;
+        for (size_t i = 0; i < hv.size(); ++i) {
+            uint32_t uv = uint32_t(hv[i]) << 16, um = uint32_t(hm[i]) << 16;
+            float fv = 0.0f, fm = 0.0f;
+            std::memcpy(&fv, &uv, 4);
+            std::memcpy(&fm, &um, 4);
+            w_case = std::max(w_case, std::fabs(fv - fm));
+        }
+        worst = std::max(worst, w_case);
+        const float tol = is_sm70 ? 0.0f : 2e-2f;
+        if (w_case > tol) {
+            std::printf("FAIL [muse15_volta_splitk_tile w=%d] diff=%.9f tol=%.6f\n", window, w_case, tol);
+            ++fails;
+        }
+    }
+
+    cudaFree(dq); cudaFree(dg); cudaFree(dk); cudaFree(dv);
+    cudaFree(out_v); cudaFree(out_m1); cudaFree(dpart); cudaFree(dpos);
+    std::printf("case %-18s worst_diff=%.9f -> %s\n", "muse15_volta_tile", worst, fails ? "FAIL" : "PASS");
+    return fails;
+}
+
 }  // namespace tqllm

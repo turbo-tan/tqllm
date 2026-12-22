@@ -1945,6 +1945,7 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
 
 namespace tqllm {
 int run_muse15_tree_verify_case(const std::filesystem::path & dir);
+int run_muse15_volta_splitk_tile_case();
 }  // namespace tqllm
 
 int main() {
@@ -1987,6 +1988,7 @@ int main() {
     fails += run_muse15_fq4_and_tp2_case(dir, count);
     fails += run_muse15_vmm_and_nvfp4_multislot_case(dir);
     fails += run_muse15_tree_verify_case(dir);
+    fails += run_muse15_volta_splitk_tile_case();
 
     std::printf("test-muse-gpu: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;
