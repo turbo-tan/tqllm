@@ -1948,7 +1948,8 @@ if(BUILD_TESTING AND TQLLM_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT B
     get_target_property(_static ${_t} TQLLM_STATIC)
     if(_t MATCHES "^test-" AND NOT _static AND "tqllm" IN_LIST _libs)
       list(TRANSFORM _libs REPLACE "^tqllm$" "tqllm-tests")
-      set_target_properties(${_t} PROPERTIES LINK_LIBRARIES "${_libs}" CUDA_RUNTIME_LIBRARY Shared)
+      # a changed library needs no new link of the tests: they load it when they start
+      set_target_properties(${_t} PROPERTIES LINK_LIBRARIES "${_libs}" CUDA_RUNTIME_LIBRARY Shared LINK_DEPENDS_NO_SHARED ON)
     endif()
   endforeach()
 endif()
