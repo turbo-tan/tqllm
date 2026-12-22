@@ -3,6 +3,7 @@
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
 #include "expert_bank_plan.hpp"
+#include "graph_plan.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "image_cache_key.hpp"
 #include "nemochonk_config.hpp"
@@ -1334,7 +1335,16 @@ inline NemoChonkDsaGraphPlan nemochonk_dsa_graph_plan(int pos, int n, int top_k,
     return p;
 }
 
-enum class NemoChonkGraphAction : uint8_t { Warmup, Capture, Replay };
+inline constexpr size_t kNemoChonkMaxDecodeGraphs = 32;
+
+inline constexpr GraphCachePolicy nemochonk_decode_graph_policy() noexcept {
+    GraphCachePolicy p{};
+    p.max_slots = kNemoChonkMaxDecodeGraphs;
+    p.warmup_hits = 1;
+    p.retry_clear_on_oom = true;
+    p.disable_on_failure = true;
+    return p;
+}
 
 // Pure eligibility rule for NemoChonk CUDA decode/verify graphs (#311 step 1).
 inline bool nemochonk_can_graph_step(bool is_prefill, bool has_capture, int pos, int n, int verify_max,
@@ -1356,93 +1366,6 @@ struct NemoChonkDecodeGraphKey {
     int seq_stride = 0;
     uintptr_t idx_scores_ptr = 0;
     bool operator==(const NemoChonkDecodeGraphKey &) const = default;
-};
-
-// Bounded LRU state machine tracking decode/verify graph warmups, capture slots, and bank invalidation.
-struct NemoChonkDecodeGraphTracker {
-    static constexpr int kMaxDecodeGraphs = 32;
-
-    struct Slot {
-        bool used = false;
-        NemoChonkDecodeGraphKey key{};
-        uint64_t lru = 0;
-    };
-
-    std::array<Slot, kMaxDecodeGraphs> slots{};
-    std::vector<uint64_t> bank_gens;
-    std::vector<NemoChonkDecodeGraphKey> warmed;
-    uint64_t clock = 0;
-    uint64_t inv_count = 0;
-    uint64_t cap_count = 0;
-    uint64_t rep_count = 0;
-
-    size_t live_count() const noexcept {
-        size_t cnt = 0;
-        for (const auto & s : slots) cnt += s.used ? 1u : 0u;
-        return cnt;
-    }
-
-    uint64_t invalidations() const noexcept { return inv_count; }
-    uint64_t captures() const noexcept { return cap_count; }
-    uint64_t replays() const noexcept { return rep_count; }
-
-    void invalidate() noexcept {
-        const bool had_live = live_count() > 0;
-        for (auto & s : slots) s = Slot{};
-        warmed.clear();
-        bank_gens.clear();
-        if (had_live) ++inv_count;
-    }
-
-    // Cancels capture if instantiation failed after step() selected Capture.
-    void abort_capture(int slot_idx) noexcept {
-        if (slot_idx >= 0 && slot_idx < kMaxDecodeGraphs) slots[size_t(slot_idx)] = Slot{};
-        if (cap_count > 0) --cap_count;
-    }
-
-    NemoChonkGraphAction step(const NemoChonkDecodeGraphKey & key,
-                              const std::vector<uint64_t> & cur_gens,
-                              int & out_slot) {
-        out_slot = -1;
-        if (!bank_gens.empty() && bank_gens != cur_gens) {
-            invalidate();
-        }
-        bank_gens = cur_gens;
-
-        for (int i = 0; i < kMaxDecodeGraphs; ++i) {
-            auto & s = slots[size_t(i)];
-            if (s.used && s.key == key) {
-                s.lru = ++clock;
-                out_slot = i;
-                ++rep_count;
-                return NemoChonkGraphAction::Replay;
-            }
-        }
-
-        const auto wit = std::find(warmed.begin(), warmed.end(), key);
-        if (wit == warmed.end()) {
-            warmed.push_back(key);
-            return NemoChonkGraphAction::Warmup;
-        }
-
-        int pick = -1;
-        for (int i = 0; i < kMaxDecodeGraphs; ++i) {
-            if (!slots[size_t(i)].used) {
-                pick = i;
-                break;
-            }
-        }
-        if (pick < 0) {
-            pick = 0;
-            for (int i = 1; i < kMaxDecodeGraphs; ++i) {
-                if (slots[size_t(i)].lru < slots[size_t(pick)].lru) pick = i;
-            }
-        }
-        slots[size_t(pick)] = {true, key, ++clock};
-        out_slot = pick;
-        ++cap_count;
-        return NemoChonkGraphAction::Capture;
-    }
 };
 
 }  // namespace tqllm

@@ -431,6 +431,7 @@ void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
         throw std::runtime_error(std::string("nemochonk: CUDA stream drain failed ") + what);
     }
     clear_decode_graphs();
+    require_usable();
     if (host_tier_enabled_in_bank) {
         // Clear policy flags before calling set_host_tier(nullptr) because MixedExpertCache resets
         // s.tier = nullptr even if cudaStreamSynchronize() fails and throws.
@@ -493,6 +494,7 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
 
     // Commit tier + bank state BEFORE exposing policy flags so a throw never leaves stale flags active.
     clear_decode_graphs();
+    require_usable();
     host_tier->set_frequency_admission(true_partial_ram);
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/eff_cb,
                         /*scan_bypass=*/true_partial_ram, /*decode_exclusive=*/eff_decode_excl);
@@ -1024,6 +1026,7 @@ bool NemoChonkCuda::drain_streams() noexcept {
     const bool drip_ok = bank ? bank->quiesce_drip_noexcept() : true;
     cpu_out_pending = false;
     mtp_embed_pending = false;
+    graph_pos_pending = false;
     lot_slots_pending = {false, false};
     x3_dedup_pending.fill(false);
     return main_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
