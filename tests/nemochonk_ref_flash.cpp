@@ -10,6 +10,7 @@
 
 #ifdef NEMOCHONK_TEST_CUDA
 #include "device_caps.hpp"
+#include "device_free_cuda.hpp"
 #include "engine.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_cuda_impl.hpp"
@@ -1530,8 +1531,9 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                     (void)eng_graph->step(tok, pos_g, false, nullptr);
                     ++pos_g;
                 }
-                size_t free_before = 0, total_mem = 0;
-                CHECK(cudaMemGetInfo(&free_before, &total_mem) == cudaSuccess);
+                // This process's own device bytes (NVML): free memory is device-wide, so other ctest jobs and, on
+                // unified memory (GB10), the host's page cache move it. 0 where NVML has no per-process numbers.
+                const size_t used_before = device_process_used_bytes();
                 uint32_t cur_tok = pf20.back();
                 for (int s = 0; s < 16; ++s) {
                     const uint32_t e_t = uint32_t(eng_eager->step(cur_tok, pos_g + uint32_t(s), true, nullptr));
@@ -1541,12 +1543,11 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                     CHECK(e_t == g_t);
                     cur_tok = e_t;
                 }
-                size_t free_after = 0;
-                CHECK(cudaMemGetInfo(&free_after, &total_mem) == cudaSuccess);
+                const size_t used_after = device_process_used_bytes();
                 const auto st_step = nemochonk_decode_graph_stats(*eng_graph);
                 CHECK(st_step.captures >= 1u && st_step.replays > 0u);
                 CHECK(st_step.live_execs > 0u && st_step.live_execs <= 8u);
-                CHECK(free_before <= free_after + (size_t(8) << 20));
+                CHECK(used_after <= used_before + (size_t(8) << 20));  // graph replays allocate nothing
                 CHECK(nemochonk_decode_graph_stats(*eng_eager).captures == 0u);
 
                 // MTP speculative decode + verify graphs (`n = 2..4`) must match eager bit/token-identical.
@@ -1564,7 +1565,9 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 // Any bank lend / release must immediately invalidate all captured graphs; refill + replay stays exact.
                 auto * nc_g = dynamic_cast<NemoChonkCuda *>(eng_graph.get());
                 CHECK(nc_g != nullptr && nc_g->bank != nullptr);
-                const int lent = nc_g->lend_device_memory(free_after + (size_t(64) << 20));
+                // the target in the engine's own free measure (device_free_bytes: unified memory corrected), else on
+                // GB10 raw cudaMemGetInfo sits below what the engine counts as free and nothing is lent
+                const int lent = nc_g->lend_device_memory(device_free_bytes() + (size_t(64) << 20));
                 CHECK(lent > 0);
                 const auto st_inv = nemochonk_decode_graph_stats(*eng_graph);
                 CHECK(st_inv.live_execs == 0u && st_inv.invalidations > 0u);
