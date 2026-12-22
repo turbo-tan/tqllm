@@ -10,7 +10,7 @@
 #include "ds41_swa_points.hpp"
 #include "engine.hpp"
 #include "expert_bank_plan.hpp"
-#include "graph_capture.hpp"
+#include "graph_runner.hpp"
 #include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
@@ -22,6 +22,7 @@
 #include "tq3_expert_cache.hpp"
 
 #include <cublas_v2.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -541,20 +542,17 @@ struct Ds41Cuda final : Engine {
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, rows_done, drip_t0, drip_t1, peer_wait_ev;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
     struct VerifyLayerGraphs {
-        GraphExec pre[2];
-        uint64_t pre_key[2] = {0, 0};
-        GraphExec shared;
+        GraphSlot<uint64_t> pre[2];
+        GraphSlot<uint64_t> shared;
     };
     struct DecodeLayerGraphs {
-        GraphExec pre[2];
-        uint64_t pre_key[2] = {0, 0};
-        GraphExec shared;
-        GraphExec moe_hit;
-        uint64_t moe_sig = 0;
-        const void *moe_ptrs[6] = {};
+        GraphSlot<uint64_t> pre[2];
+        GraphSlot<uint64_t> shared;
+        GraphSlot<std::array<const void *, 6>, uint64_t> moe_hit;
         std::array<VerifyLayerGraphs, kDs41VerifyMax - 1> verify;
     };
     std::vector<DecodeLayerGraphs> decode_graphs;
+    PerLayerGraphRunner layer_graph_runner;
     bool disable_decode_graphs = false;     // disabled on capture failure or by tests comparing graphed vs eager decode
     bool fail_next_graph_capture = false;   // tests: inject one graph capture error to verify eager fallback
     bool pos_ev_pending = false;
@@ -872,9 +870,6 @@ struct Ds41Cuda final : Engine {
                          const int *slot_ids, int n, int topk, float limit, __nv_bfloat16 *out_b);
     bool can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const;
     bool can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, int n) const;
-    void run_or_capture_layer_graph(GraphExec &slot, bool need_capture, const std::function<void()> &on_captured,
-                                    const std::function<void()> &body, const std::function<void()> &eager_fallback,
-                                    bool drain_before_capture, const char *label);
     void forward_decode_layer_graphed(const Ds41Layer &w, int layer, int pos);
     void forward_verify_layer_graphed(const Ds41Layer &w, int layer, int pos, int n);
     void moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefill, const __half *x_h = nullptr);
