@@ -1003,35 +1003,48 @@ int main() {
         check(p_straddle.sparse && !p_straddle.use_mb,
               "dsa_graph_plan: block straddling top_k keeps single-block topk");
 
-        // Graph tracker: Warmup -> Capture -> Replay, bounded <= kMaxDecodeGraphs (8), bank_gen invalidates all.
-        NemoChonkDecodeGraphTracker tr;
+        // Graph plan: Warmup -> Capture -> Replay, bounded <= kNemoChonkMaxDecodeGraphs (32), bank_gen invalidates all.
+        const auto gpol = nemochonk_decode_graph_policy();
+        check(gpol.max_slots == kNemoChonkMaxDecodeGraphs && gpol.warmup_hits == 1 &&
+                  gpol.retry_clear_on_oom && gpol.disable_on_failure && gpol.min_free_bytes == 0u,
+              "graph_plan: policy matches NemoChonk decode graph defaults");
+        GraphCachePlan<NemoChonkDecodeGraphKey, std::vector<uint64_t>> tr(gpol);
         std::vector<uint64_t> gens_a = {1u, 1u, 1u};
         NemoChonkDecodeGraphKey k1{};
         k1.n = 1;
         k1.seq_stride = 4096;
 
-        int slot = -1;
-        check(tr.step(k1, gens_a, slot) == NemoChonkGraphAction::Warmup && slot == -1,
-              "graph_tracker: 1st call runs eager warmup");
-        check(tr.step(k1, gens_a, slot) == NemoChonkGraphAction::Capture && slot == 0 && tr.live_count() == 1,
-              "graph_tracker: 2nd call captures into slot 0");
-        check(tr.step(k1, gens_a, slot) == NemoChonkGraphAction::Replay && slot == 0 && tr.live_count() == 1,
-              "graph_tracker: 3rd call replays slot 0");
+        auto d = tr.pick(k1, gens_a);
+        check(d.action == GraphAction::Warmup && d.slot == -1,
+              "graph_plan: 1st call runs eager warmup");
+        tr.record_warmup(k1);
+        d = tr.pick(k1, gens_a);
+        check(d.action == GraphAction::Capture && d.slot == 0 && tr.live_count() == 0,
+              "graph_plan: 2nd call picks slot 0 without marking live before commit");
+        tr.commit_capture(d.slot, k1);
+        check(tr.live_count() == 1 && tr.stats().captures == 1u,
+              "graph_plan: commit_capture marks slot 0 live");
+        d = tr.pick(k1, gens_a);
+        check(d.action == GraphAction::Replay && d.slot == 0 && tr.live_count() == 1,
+              "graph_plan: 3rd call replays slot 0");
 
-        // Fill > kMaxDecodeGraphs (40 distinct keys): live_count never exceeds kMaxDecodeGraphs (32).
+        // Fill > kNemoChonkMaxDecodeGraphs (40 distinct keys): live_count never exceeds kNemoChonkMaxDecodeGraphs (32).
         for (int i = 2; i <= 40; ++i) {
             NemoChonkDecodeGraphKey ki{};
             ki.n = i;
-            int s = -1;
-            check(tr.step(ki, gens_a, s) == NemoChonkGraphAction::Warmup, "graph_tracker: new key warms up");
-            check(tr.step(ki, gens_a, s) == NemoChonkGraphAction::Capture && s >= 0 &&
-                      s < NemoChonkDecodeGraphTracker::kMaxDecodeGraphs,
-                  "graph_tracker: capture stays within bounded slot table");
-            check(tr.live_count() <= size_t(NemoChonkDecodeGraphTracker::kMaxDecodeGraphs),
-                  "graph_tracker: live_count stays <= kMaxDecodeGraphs");
+            auto dw = tr.pick(ki, gens_a);
+            check(dw.action == GraphAction::Warmup, "graph_plan: new key warms up");
+            tr.record_warmup(ki);
+            auto dc = tr.pick(ki, gens_a);
+            check(dc.action == GraphAction::Capture && dc.slot >= 0 &&
+                      size_t(dc.slot) < kNemoChonkMaxDecodeGraphs,
+                  "graph_plan: capture stays within bounded slot table");
+            tr.commit_capture(dc.slot, ki);
+            check(tr.live_count() <= kNemoChonkMaxDecodeGraphs,
+                  "graph_plan: live_count stays <= kNemoChonkMaxDecodeGraphs");
         }
-        check(tr.live_count() == size_t(NemoChonkDecodeGraphTracker::kMaxDecodeGraphs),
-              "graph_tracker: table reaches exact bounded cap");
+        check(tr.live_count() == kNemoChonkMaxDecodeGraphs,
+              "graph_plan: table reaches exact bounded cap");
 
         // Pure graph eligibility predicate: all conditions required.
         check(nemochonk_can_graph_step(false, false, 1, 1, 8, false, false, true, true),
@@ -1057,27 +1070,70 @@ int main() {
 
         // Any bank generation change (loan, refill, rollback, shrink) drops ALL live graphs immediately.
         const std::vector<uint64_t> gens_b = {1u, 2u, 1u};
-        check(tr.step(k1, gens_b, slot) == NemoChonkGraphAction::Warmup && tr.live_count() == 0 &&
-                  tr.invalidations() == 1u,
-              "graph_tracker: bank_gen bump clears all live graphs and increments invalidations");
-        check(tr.step(k1, gens_b, slot) == NemoChonkGraphAction::Capture && tr.live_count() == 1,
-              "graph_tracker: cleanly re-captures after bank change");
-        const uint64_t caps_before = tr.captures();
-        tr.abort_capture(slot);
-        check(tr.live_count() == 0 && tr.captures() + 1u == caps_before,
-              "graph_tracker: abort_capture frees slot and rolls back capture counter");
-        check(tr.step(k1, gens_b, slot) == NemoChonkGraphAction::Capture && tr.live_count() == 1,
-              "graph_tracker: slot reusable after abort_capture");
+        d = tr.pick(k1, gens_b);
+        check(d.action == GraphAction::Warmup && d.invalidated && tr.live_count() == 0 &&
+                  tr.stats().invalidations == 1u,
+              "graph_plan: bank_gen bump clears all live graphs and increments invalidations");
+        tr.record_warmup(k1);
+        const uint64_t caps_before = tr.stats().captures;
+        d = tr.pick(k1, gens_b);
+        check(d.action == GraphAction::Capture && tr.live_count() == 0 && tr.stats().captures == caps_before,
+              "graph_plan: uncommitted capture leaves slot empty and capture counter unchanged");
+        const auto d_retry = tr.pick(k1, gens_b);
+        check(d_retry.action == GraphAction::Capture && d_retry.slot == d.slot && tr.live_count() == 0,
+              "graph_plan: uncommitted slot is reused on subsequent capture attempt");
+        tr.commit_capture(d_retry.slot, k1);
+        check(tr.live_count() == 1 && tr.stats().captures == caps_before + 1u,
+              "graph_plan: cleanly re-captures after bank change");
+        check(tr.should_retry_oom(), "graph_plan: OOM retry enabled when live slots exist");
+        const int retry_slot = tr.clear_for_oom_retry();
+        check(retry_slot == 0 && tr.live_count() == 0,
+              "graph_plan: clear_for_oom_retry drops live slots for single retry");
+        tr.commit_capture(retry_slot, k1);
+        check(tr.live_count() == 1, "graph_plan: retry capture commits into slot 0");
         tr.invalidate();
-        check(tr.live_count() == 0 && tr.invalidations() == 2u,
-              "graph_tracker: explicit invalidate clears all live graphs");
+        check(tr.live_count() == 0 && tr.stats().invalidations == 2u,
+              "graph_plan: explicit invalidate clears all live graphs");
         tr.invalidate();
-        check(tr.invalidations() == 2u,
-              "graph_tracker: explicit invalidate when already empty is a no-op");
+        check(tr.stats().invalidations == 2u,
+              "graph_plan: explicit invalidate when already empty is a no-op");
+
+        // Permanent disable on unrecovered capture failure also evicts previously committed live slots.
+        GraphCachePlan<NemoChonkDecodeGraphKey, std::vector<uint64_t>> tr_fail(gpol);
+        (void)tr_fail.pick(k1, gens_a);
+        tr_fail.record_warmup(k1);
+        const auto dc_ok = tr_fail.pick(k1, gens_a);
+        tr_fail.commit_capture(dc_ok.slot, k1);
+        check(tr_fail.live_count() == 1, "graph_plan: live slot committed before failure");
+        NemoChonkDecodeGraphKey k2 = k1;
+        k2.n = 2;
+        (void)tr_fail.pick(k2, gens_a);
+        tr_fail.record_warmup(k2);
+        const auto dc_fail = tr_fail.pick(k2, gens_a);
+        check(dc_fail.action == GraphAction::Capture, "graph_plan: ready to capture k2 before failure");
+        tr_fail.record_failure(k2);
+        check(tr_fail.disabled() && tr_fail.live_count() == 0 &&
+                  tr_fail.pick(k1, gens_a).action == GraphAction::Eager,
+              "graph_plan: capture failure clears live slots and disables further graph captures");
+
+        // Ranks with 0 local MoE layers use an empty bank_gen epoch vector and distinguish key fields.
+        GraphCachePlan<NemoChonkDecodeGraphKey, std::vector<uint64_t>> tr_dense(gpol);
+        const std::vector<uint64_t> gens_empty{};
+        NemoChonkDecodeGraphKey kd0 = k1, kd1 = k1, kd2 = k1;
+        kd1.greedy_in_graph = true;
+        kd2.idx_scores_ptr = 0x1000u;
+        check(!(kd0 == kd1) && !(kd0 == kd2), "graph_plan: key distinguishes greedy_in_graph and idx_scores_ptr");
+        check(tr_dense.pick(kd0, gens_empty).action == GraphAction::Warmup, "graph_plan: empty epoch warmup");
+        tr_dense.record_warmup(kd0);
+        const auto d_empty = tr_dense.pick(kd0, gens_empty);
+        check(d_empty.action == GraphAction::Capture && !d_empty.invalidated, "graph_plan: empty epoch capture");
+        tr_dense.commit_capture(d_empty.slot, kd0);
+        check(tr_dense.pick(kd0, gens_empty).action == GraphAction::Replay && tr_dense.stats().invalidations == 0u,
+              "graph_plan: empty epoch replays without spurious invalidation");
 
         // Regression test (p5_json -13%): 6 MTP widths across mqa_splits={8, 0} (12 active keys) must stay resident
         // without LRU thrashing and zero recaptures when returning to mqa_splits=8.
-        NemoChonkDecodeGraphTracker mix;
+        GraphCachePlan<NemoChonkDecodeGraphKey, std::vector<uint64_t>> mix(gpol);
         for (int sp : {8, 0}) {
             for (int w = 1; w <= 6; ++w) {
                 NemoChonkDecodeGraphKey k{};
@@ -1085,23 +1141,24 @@ int main() {
                 k.sample = true;
                 k.save_verify = (w > 1);
                 k.mqa_splits = sp;
-                int ms = -1;
-                check(mix.step(k, gens_a, ms) == NemoChonkGraphAction::Warmup, "mix_thrash: warmup");
-                check(mix.step(k, gens_a, ms) == NemoChonkGraphAction::Capture, "mix_thrash: capture");
+                check(mix.pick(k, gens_a).action == GraphAction::Warmup, "mix_thrash: warmup");
+                mix.record_warmup(k);
+                const auto dc = mix.pick(k, gens_a);
+                check(dc.action == GraphAction::Capture, "mix_thrash: capture");
+                mix.commit_capture(dc.slot, k);
             }
         }
-        check(mix.captures() == 12u, "mix_thrash: 12 initial captures across mqa_splits={8,0}");
+        check(mix.stats().captures == 12u, "mix_thrash: 12 initial captures across mqa_splits={8,0}");
         for (int w = 1; w <= 6; ++w) {
             NemoChonkDecodeGraphKey k{};
             k.n = w;
             k.sample = true;
             k.save_verify = (w > 1);
             k.mqa_splits = 8;
-            int ms = -1;
-            check(mix.step(k, gens_a, ms) == NemoChonkGraphAction::Replay,
+            check(mix.pick(k, gens_a).action == GraphAction::Replay,
                   "mix_thrash: mqa_splits=8 stays resident without eviction after mqa_splits=0");
         }
-        check(mix.captures() == 12u, "mix_thrash: zero recaptures after split regime switch");
+        check(mix.stats().captures == 12u, "mix_thrash: zero recaptures after split regime switch");
     }
 
     // 16. Step 1c load-time dense quantization planner (Q8_0 / FP8 / NVFP4 + sensitive role exclusions).

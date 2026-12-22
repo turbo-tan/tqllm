@@ -1564,7 +1564,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 nemochonk_preload_banks(*eng_eager);
                 auto * nc_eager = dynamic_cast<NemoChonkCuda *>(eng_eager.get());
                 CHECK(nc_eager != nullptr);
-                nc_eager->decode_graphs.disabled = true;
+                nc_eager->set_decode_graphs_disabled(true);
 
                 std::vector<uint32_t> eager_toks, graph_toks;
                 uint32_t pos_g = 0;
@@ -1624,6 +1624,59 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 const auto st_rec = nemochonk_decode_graph_stats(*eng_graph);
                 CHECK(st_rec.captures > st_inv.captures && st_rec.replays > st_inv.replays);
                 CHECK(st_rec.live_execs > 0u && st_rec.live_execs <= 8u);
+
+                // Injected capture failure on decode (n=1) and verify (save_verify=true, n>1) clears live graphs,
+                // disables further captures, and falls back exact.
+                {
+                    auto make_full_eng = [&]() {
+                        auto e = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
+                                                       size_t(64) << 20, size_t(64) << 20, nullptr, 0,
+                                                       /*enable_mtp=*/true);
+                        e->set_ignore_eos(true);
+                        nemochonk_fit_host_tier(*e);
+                        nemochonk_preload_banks(*e);
+                        return e;
+                    };
+                    {
+                        auto eng_fail = make_full_eng();
+                        auto * nc_fail = dynamic_cast<NemoChonkCuda *>(eng_fail.get());
+                        CHECK(nc_fail != nullptr);
+                        uint32_t pos_f = 0;
+                        for (uint32_t tok : pf20) (void)eng_fail->step(tok, pos_f++, false, nullptr);
+                        CHECK(nemochonk_decode_graph_stats(*eng_fail).live_execs >= 1u);
+
+                        nc_fail->decode_graphs.fail_next_capture = true;
+                        std::vector<uint32_t> fail_toks;
+                        uint32_t f_tok = pf20.back();
+                        for (int s = 0; s < 16; ++s) {
+                            f_tok = uint32_t(eng_fail->step(f_tok, pos_f + uint32_t(s), true, nullptr));
+                            fail_toks.push_back(f_tok);
+                        }
+                        CHECK(fail_toks == eager_toks);
+                        CHECK(nc_fail->decode_graphs_disabled());
+                        CHECK(!nc_fail->decode_graphs.fail_next_capture && nemochonk_decode_graph_stats(*eng_fail).live_execs == 0u);
+
+                        eng_fail->spec_begin(pf20, 12, 3);
+                        while (eng_fail->spec_advance()) {}
+                        CHECK(eng_fail->spec_finish(nullptr) == s_eager);
+                        CHECK(nemochonk_decode_graph_stats(*eng_fail).live_execs == 0u);
+                    }
+                    {
+                        auto eng_vfail = make_full_eng();
+                        auto * nc_vfail = dynamic_cast<NemoChonkCuda *>(eng_vfail.get());
+                        CHECK(nc_vfail != nullptr);
+                        nc_vfail->decode_graphs.fail_next_capture = true;
+                        eng_vfail->spec_begin(pf20, 12, 3);
+                        while (eng_vfail->spec_advance()) {}
+                        uint64_t vf_st[5]{};
+                        CHECK(eng_vfail->spec_finish(vf_st) == s_eager && vf_st[1] > 0u);
+                        CHECK(nc_vfail->decode_graphs_disabled());
+                        CHECK(!nc_vfail->decode_graphs.fail_next_capture);
+                        CHECK(nemochonk_decode_graph_stats(*eng_vfail).captures == 0u &&
+                              nemochonk_decode_graph_stats(*eng_vfail).live_execs == 0u);
+                    }
+                }
+
                 std::fprintf(stderr, "nemochonk-parity [EXL3 HF Decode Graph]: EXACT "
                                      "(captures=%llu replays=%llu invalidations=%llu live=%zu)\n",
                              (unsigned long long)st_rec.captures,
@@ -1828,7 +1881,7 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             // Steps the engine with intact slots, clears every up-projection record of its bank, steps once more.
             auto reports = [&](NemoChonkCuda & nc, bool graphs) {
                 nc.set_ignore_eos(true);
-                nc.decode_graphs.disabled = !graphs;
+                nc.set_decode_graphs_disabled(!graphs);
                 uint32_t pos = 0;
                 for (; pos < 12u; ++pos) (void)nc.step(3u + pos, pos, true, nullptr);
                 if (nc.bank) {
