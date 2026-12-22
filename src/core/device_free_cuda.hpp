@@ -23,6 +23,16 @@ inline size_t device_free_bytes(size_t * total_out = nullptr) {
     return usable_free_bytes(fr, tot, integrated != 0, text);
 }
 
+// Gives the async allocator's cached blocks back to the device, so that device_free_bytes() counts them. Copies and kernels
+// must be done with them first (cudaDeviceSynchronize). dev < 0: the current device.
+inline cudaError_t trim_device_pool(int dev = -1) {
+    if (dev < 0)
+        if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) return e;
+    cudaMemPool_t pool = nullptr;
+    if (const cudaError_t e = cudaDeviceGetDefaultMemPool(&pool, dev); e != cudaSuccess) return e;
+    return cudaMemPoolTrimTo(pool, 0);
+}
+
 // Per-process GPU VRAM reported by NVML for this process on the active CUDA device (matching
 // `nvidia-smi --query-compute-apps=pid,used_gpu_memory`), or 0 when NVML / per-process accounting is unavailable.
 inline size_t device_process_used_bytes() {

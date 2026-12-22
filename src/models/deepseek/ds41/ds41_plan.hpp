@@ -1239,46 +1239,6 @@ inline std::vector<int> ds41_update_tail_hot(const std::vector<int> &prev, const
     return merge_lent_experts(window_hot, prev, size_t(std::max(0, cap)));
 }
 
-// Hot experts one prefill borrow remembers per layer. Owned jointly by the borrow and the ledger callbacks, so moving
-// the borrow (into the prefill session) never leaves the callbacks pointing at a dead object.
-struct Ds41BorrowHot {
-    std::map<int, std::vector<int>> saved;  // decode-warmed residents of a bank the ledger released
-    std::map<int, std::vector<int>> tail;   // prompt-tail hot experts of a borrowed layer
-};
-
-// Engine side of the ledger callbacks; keeps CUDA out of this header.
-struct Ds41BankHooks {
-    std::function<std::vector<int>()> lru_layers;
-    std::function<size_t(int)> bank_bytes;
-    std::function<size_t()> free_bytes;
-    std::function<std::vector<int>(int)> hot_residents;
-    std::function<void(int)> release_bank;
-    std::function<int(int)> refill_cap;
-    std::function<bool(int, const std::vector<int> &)> reload;  // rebuild the layer with these experts, hottest first
-};
-
-// Ledger callbacks: a release remembers the bank's hot residents; a refill reloads prompt-tail experts first, then them.
-inline BankLedger::Ops ds41_ledger_ops(std::shared_ptr<Ds41BorrowHot> hot, Ds41BankHooks h) {
-    BankLedger::Ops ops;
-    ops.lru_layers = h.lru_layers;
-    ops.bank_bytes = h.bank_bytes;
-    ops.free_bytes = h.free_bytes;
-    ops.release = [hot, h](int l) {
-        hot->saved[l] = h.hot_residents(l);
-        h.release_bank(l);
-    };
-    ops.refill = [hot, h](int l) {
-        const std::vector<int> none;
-        const auto t = hot->tail.find(l);
-        const auto s = hot->saved.find(l);
-        const auto merged = merge_lent_experts(t != hot->tail.end() ? t->second : none,
-                                               s != hot->saved.end() ? s->second : none,
-                                               size_t(std::max(0, h.refill_cap(l))));
-        return !merged.empty() && h.reload(l, merged);
-    };
-    return ops;
-}
-
 using Ds41MissPartition = HostTierMissPartition;
 
 inline Ds41MissPartition ds41_partition_cpu_gpu_misses(const std::vector<int> &tok_counts, size_t slot_bytes,

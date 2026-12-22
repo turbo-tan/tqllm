@@ -366,53 +366,38 @@ int Ds41Cuda::lend_device_memory(size_t bytes) {
     if (device_free_bytes() >= bytes) return 0;
     if (pf_work && !pf_session.active) pf_work.reset();
     if (device_free_bytes() >= bytes || !bank) return 0;
-    int lent = 0;
-    for (int l : bank->banks_lru()) {
-        if (device_free_bytes() >= bytes) break;
-        if (!bank->bank_ready(l)) continue;
-        vision_lent[l] = merge_lent_experts(bank->hot_resident_experts(l), vision_lent[l],
-                                            size_t(std::max(0, bank->slots(l))));
-        bank->queue_refill(l, {});
-        bank->release_bank(l);
-        ++lent;
-    }
-    if (lent > 0) clear_decode_graphs();
-    return lent;
+    return banks().lend(bytes);
 }
 
-void Ds41Cuda::return_device_memory() noexcept {
-    if (vision_lent.empty() || !bank || unusable) {
-        vision_lent.clear();
-        return;
-    }
-    (void)cudaDeviceSynchronize();
-    for (auto it = vision_lent.begin(); it != vision_lent.end();) {
-        const int l = it->first;
-        const auto &hot = it->second;
-        if (bank->bank_ready(l) || hot.empty()) {
-            it = vision_lent.erase(it);
-            continue;
-        }
-        try {
+BankOwner &Ds41Cuda::banks() {
+    if (!bank_owner) {
+        auto ops = bank_owner_ops(*bank);
+        ops.loan.free_bytes = [] { return device_free_bytes(); };
+        ops.loan.remember = [this](int l) { return size_t(std::max(0, bank->slots(l))); };
+        ops.loan.refill = [this](int l, const std::vector<int> &hot) {
             const size_t sb = (l >= 0 && size_t(l) < layer_slot_bytes.size()) ? layer_slot_bytes[size_t(l)] : 0u;
             const int ps = (l >= 0 && size_t(l) < layer_planned_slots.size() && layer_planned_slots[size_t(l)] > 0)
                                ? layer_planned_slots[size_t(l)]
                                : ((l >= 0 && l < bank->layers()) ? bank->slots(l) : 0);
-            if (ps <= 0) {
-                it = vision_lent.erase(it);
-                continue;
-            }
-            if (!can_refill_lent_bank(device_free_bytes(), sb, ps, kDs41BorrowSpare)) {
-                ++it;
-                continue;
-            }
+            if (ps <= 0) return BankReturn::Forget;
+            if (!can_refill_lent_bank(device_free_bytes(), sb, ps, kDs41BorrowSpare)) return BankReturn::Later;
             seed_refill(l, hot);
-            it = vision_lent.erase(it);
-        } catch (...) {
-            bank->rollback_refill(l);
-            break;
-        }
+            return BankReturn::Loaded;
+        };
+        ops.stale = [this] { clear_decode_graphs(); };
+        bank_owner = std::make_unique<BankOwner>(std::move(ops));
     }
+    return *bank_owner;
+}
+
+void Ds41Cuda::return_device_memory() noexcept {
+    if (!bank_owner || bank_owner->lent().empty()) return;
+    if (unusable) {
+        (void)bank_owner->take_lent();
+        return;
+    }
+    (void)cudaDeviceSynchronize();
+    (void)bank_owner->give_back();
 }
 
 uint8_t *Ds41Cuda::ensure_engram_skip(size_t n) {
@@ -483,7 +468,7 @@ void Ds41Cuda::spec_abort(int) {
     }
     generated.clear();
     clear_session_state();
-    vision_lent.clear();
+    if (bank_owner) (void)bank_owner->take_lent();
     if (ngram_draft) ngram_spec.begin({}, false);
     else copy_idx.reset();
     if (dspark) dspark->reset();
@@ -508,7 +493,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
         if (uint64_t(im.at) + uint64_t(im.count) > ids.size())
             throw std::invalid_argument("deepseek41: prompt image span exceeds prompt length");
     }
-    vision_lent.clear();
+    if (bank_owner) (void)bank_owner->take_lent();
     verify_pending = VerifyPending{};
     spec_steps = spec_drafted = spec_accepted = 0;
     spec_reject_streak = 0;

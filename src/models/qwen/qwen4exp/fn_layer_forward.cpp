@@ -218,7 +218,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         auto & batch = cp.rt.qsa_batch;
         const int rows = std::max(n, 16);
         if (!batch || batch->max_queries < rows) {
-            batch.reset(); cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0));
+            batch.reset(); ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
             batch = std::make_unique<tqllm_cuda::QsaBatchScratch>(rows, cp.rt.kv_capacity, 4, 2048);  // ratio / top_k as in attention_core
         }
     }
