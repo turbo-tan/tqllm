@@ -1496,6 +1496,95 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             CHECK(gp_out == gf_out);
             std::fprintf(stderr, "nemochonk-parity [EXL3 HF] partial-VRAM bank (4/8) + MTP verify: EXACT (drafted=%llu)\n",
                          (unsigned long long)stp[1]);
+
+            // #311 full-bank preload + CUDA decode/verify graph parity + bounded cache + flat VRAM + bank invalidation.
+            {
+                auto eng_graph = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
+                                                       size_t(64) << 20, size_t(64) << 20, nullptr, 0,
+                                                       /*enable_mtp=*/true);
+                eng_graph->set_ignore_eos(true);
+                nemochonk_fit_host_tier(*eng_graph);
+                auto * nc_g0 = dynamic_cast<NemoChonkCuda *>(eng_graph.get());
+                CHECK(nc_g0 != nullptr);
+                CHECK(!nemochonk_bank_full(*eng_graph, 0));
+                CHECK(nemochonk_bank_full(*eng_graph, 2));
+                CHECK(!nemochonk_bank_full(*eng_graph, 3));
+                CHECK(nc_g0->try_activate_full_bank(0) && nc_g0->try_activate_full_bank(1));
+                CHECK(!nemochonk_bank_full(*eng_part, 2));
+                CHECK(nemochonk_decode_graph_stats(*eng_part).replays == 0u);
+
+                // Eager baseline (same full-resident setup with graphs explicitly disabled in-process for A/B).
+                auto eng_eager = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
+                                                       size_t(64) << 20, size_t(64) << 20, nullptr, 0,
+                                                       /*enable_mtp=*/true);
+                eng_eager->set_ignore_eos(true);
+                nemochonk_fit_host_tier(*eng_eager);
+                auto * nc_eager = dynamic_cast<NemoChonkCuda *>(eng_eager.get());
+                CHECK(nc_eager != nullptr);
+                nc_eager->decode_graphs.disabled = true;
+
+                std::vector<uint32_t> eager_toks, graph_toks;
+                uint32_t pos_g = 0;
+                for (uint32_t tok : pf20) {
+                    (void)eng_eager->step(tok, pos_g, false, nullptr);
+                    (void)eng_graph->step(tok, pos_g, false, nullptr);
+                    ++pos_g;
+                }
+                size_t free_before = 0, total_mem = 0;
+                CHECK(cudaMemGetInfo(&free_before, &total_mem) == cudaSuccess);
+                uint32_t cur_tok = pf20.back();
+                for (int s = 0; s < 16; ++s) {
+                    const uint32_t e_t = uint32_t(eng_eager->step(cur_tok, pos_g + uint32_t(s), true, nullptr));
+                    const uint32_t g_t = uint32_t(eng_graph->step(cur_tok, pos_g + uint32_t(s), true, nullptr));
+                    eager_toks.push_back(e_t);
+                    graph_toks.push_back(g_t);
+                    CHECK(e_t == g_t);
+                    cur_tok = e_t;
+                }
+                size_t free_after = 0;
+                CHECK(cudaMemGetInfo(&free_after, &total_mem) == cudaSuccess);
+                const auto st_step = nemochonk_decode_graph_stats(*eng_graph);
+                CHECK(st_step.captures >= 1u && st_step.replays > 0u);
+                CHECK(st_step.live_execs > 0u && st_step.live_execs <= 8u);
+                CHECK(free_before <= free_after + (size_t(8) << 20));
+                CHECK(nemochonk_decode_graph_stats(*eng_eager).captures == 0u);
+
+                // MTP speculative decode + verify graphs (`n = 2..4`) must match eager bit/token-identical.
+                eng_eager->spec_begin(pf20, 12, 3);
+                while (eng_eager->spec_advance()) {}
+                const auto s_eager = eng_eager->spec_finish(nullptr);
+
+                eng_graph->spec_begin(pf20, 12, 3);
+                while (eng_graph->spec_advance()) {}
+                const auto s_graph = eng_graph->spec_finish(nullptr);
+                CHECK(s_graph == s_eager);
+                const auto st_mtp = nemochonk_decode_graph_stats(*eng_graph);
+                CHECK(st_mtp.live_execs > 0u && st_mtp.live_execs <= 8u);
+
+                // Any bank lend / release must immediately invalidate all captured graphs; refill + replay stays exact.
+                auto * nc_g = dynamic_cast<NemoChonkCuda *>(eng_graph.get());
+                CHECK(nc_g != nullptr && nc_g->bank != nullptr);
+                const int lent = nc_g->lend_device_memory(free_after + (size_t(64) << 20));
+                CHECK(lent > 0);
+                const auto st_inv = nemochonk_decode_graph_stats(*eng_graph);
+                CHECK(st_inv.live_execs == 0u && st_inv.invalidations > 0u);
+
+                nc_g->return_device_memory();
+                nemochonk_fit_host_tier(*eng_graph);
+                eng_graph->spec_begin(pf20, 12, 3);
+                while (eng_graph->spec_advance()) {}
+                const auto s_rec = eng_graph->spec_finish(nullptr);
+                CHECK(s_rec == s_eager);
+                const auto st_rec = nemochonk_decode_graph_stats(*eng_graph);
+                CHECK(st_rec.captures > st_inv.captures && st_rec.replays > st_inv.replays);
+                CHECK(st_rec.live_execs > 0u && st_rec.live_execs <= 8u);
+                std::fprintf(stderr, "nemochonk-parity [EXL3 HF Decode Graph]: EXACT "
+                                     "(captures=%llu replays=%llu invalidations=%llu live=%zu)\n",
+                             (unsigned long long)st_rec.captures,
+                             (unsigned long long)st_rec.replays,
+                             (unsigned long long)st_rec.invalidations,
+                             st_rec.live_execs);
+            }
         }
 
         // Real integration test: >= 1 MiB slot_total + >= 64 KiB X3 trellises (O_DIRECT read_slice_body)

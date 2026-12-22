@@ -853,13 +853,14 @@ void NemoChonkCuda::flush_deferred_async_promotes(bool committed_only, int max_p
 }
 
 void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
-                                           bool is_prefill, bool save_verify, bool overlap_ready, bool full_gpu) {
+                                           bool is_prefill, bool save_verify, bool overlap_ready, bool full_gpu,
+                                           bool skip_det_tick) {
     const int L = cfg.moe_latent_dim, F = cfg.ff_exp_default;
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const int mi = w.moe_idx;
     const bool unbanked = (w.float_experts[0].p != nullptr);
     // The CPU lane and the GPU kernels round apart, so residency picks output bits: one deterministic epoch per call.
-    if (bank) bank->det_tick();
+    if (bank && !skip_det_tick) bank->det_tick();
     const bool use_cpu = !unbanked && !full_gpu && overlap_ready && n <= kNemoChonkCpuSmallMax &&
                          n * K <= HostTierCpuExec::kMaxAssign && bank != nullptr &&
                          cpu_lane_active(mi) && bank->bank_ready(mi);
@@ -1307,13 +1308,14 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
 }
 
 // Unified Shortcut-MoE block (decode n == 1, verify n = 2..8, and chunked prefill n = 1..1024).
-void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify) {
+void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify,
+                                  const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan, bool assume_full_gpu) {
     const int H = cfg.hidden, L = cfg.moe_latent_dim;
     const int E = cfg.n_expert, K = cfg.n_expert_used;
     const int mi = w.moe_idx;
-    const bool unbanked = (w.float_experts[0].p != nullptr);
-    const bool overlap_ready = !unbanked && bank != nullptr;
-    const bool full_gpu = overlap_ready && try_activate_full_bank(mi);
+    const bool unbanked = !assume_full_gpu && (w.float_experts[0].p != nullptr);
+    const bool overlap_ready = assume_full_gpu || (!unbanked && bank != nullptr);
+    const bool full_gpu = assume_full_gpu || (overlap_ready && try_activate_full_bank(mi));
     const bool use_cpu = overlap_ready && !full_gpu && cpu_lane_active(mi) && bank->bank_ready(mi) &&
                          (n <= kNemoChonkCpuSmallMax || (is_prefill && bank->slots(mi) < E));
 
@@ -1364,7 +1366,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     };
     const unsigned long long h_pre = trace_blk ? dev_hash(streams_buf + tr_off, size_t(cfg.hc_mult) * size_t(H)) : 0ull;
     // 2. Enqueue Mixer + residual write + Shared Expert on main GPU stream IMMEDIATELY
-    run_mixer(w, pos, n, save_verify);
+    run_mixer(w, pos, n, save_verify, d_pos, dsa_plan);
     const unsigned long long h_mix = trace_blk ? dev_hash(streams_buf + tr_off, size_t(cfg.hc_mult) * size_t(H)) : 0ull;
     if (cfg.n_expert_shared > 0) {
         const bool sh_h = mat_wants_half(w.shared_up, n);
@@ -1377,7 +1379,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     }
 
     // 3. Routed experts -> combine + RMSNorm -> latent_up
-    run_moe_routed_experts(w, lat_p, n, is_prefill, save_verify, overlap_ready, full_gpu);
+    run_moe_routed_experts(w, lat_p, n, is_prefill, save_verify, overlap_ready, full_gpu, assume_full_gpu);
 
     // 4. shared + routed -> residual write
     float * ffn_total = routed_out_buf;

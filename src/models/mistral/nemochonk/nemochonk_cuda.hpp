@@ -28,4 +28,16 @@ void nemochonk_fit_host_tier(Engine & engine);
 // Test helper: current VRAM slot capacity of a MoE layer's expert bank (0 if unbanked or non-MoE).
 int nemochonk_bank_capacity(const Engine & engine, int layer);
 
+// Test helper: whether every expert of a MoE layer is loaded in its VRAM bank.
+bool nemochonk_bank_full(const Engine & engine, int layer);
+
+// Test helper: counters and live captured graph count for decode/verify CUDA graphs.
+struct NemoChonkGraphStats {
+    uint64_t captures = 0;
+    uint64_t replays = 0;
+    uint64_t invalidations = 0;
+    size_t live_execs = 0;
+};
+NemoChonkGraphStats nemochonk_decode_graph_stats(const Engine & engine);
+
 }  // namespace tqllm

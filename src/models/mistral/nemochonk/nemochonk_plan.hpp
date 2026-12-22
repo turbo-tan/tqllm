@@ -1232,4 +1232,154 @@ inline size_t nemochonk_lent_seed_count(size_t hot_count, int n_expert_used, int
     return std::min({hot_count, size_t(std::max(n_expert_used, 32)), size_t(planned_slots)});
 }
 
+// Pure DSA graph bucketing & split plan for decode/verify CUDA graphs (#311 step 1):
+// keeps captured graphs exact with eager launch_dsa_mqa / dsa_indexer_topk while bounding graph count.
+struct NemoChonkDsaGraphPlan {
+    bool sparse = false;
+    int mqa_splits = 0;
+    int max_sel_override = 0;
+    bool use_mb = false;
+    int seq_stride = 0;
+    bool operator==(const NemoChonkDsaGraphPlan &) const = default;
+};
+
+inline NemoChonkDsaGraphPlan nemochonk_dsa_graph_plan(int pos, int n, int top_k, uint32_t capacity,
+                                                      int n_head, int head_dim,
+                                                      bool has_split_scratch, bool has_topk_scratch) noexcept {
+    NemoChonkDsaGraphPlan p{};
+    if (n <= 0 || n_head <= 0) return p;
+    const int seq_len = pos + n;
+    p.sparse = (top_k > 0 && seq_len > top_k);
+
+    const int max_sel = p.sparse ? top_k : seq_len;
+    if ((n_head % 16) == 0 && head_dim == 256 && has_split_scratch && n <= 8 && max_sel >= 512) {
+        const int max_sel_bucket = p.sparse ? top_k : ((max_sel >= 1024) ? 1024 : 512);
+        int splits = (n <= 2) ? 16 : (n <= 4) ? 12 : 8;
+        splits = std::max(2, std::min(splits, max_sel_bucket / 64));
+        p.mqa_splits = splits;
+        p.max_sel_override = max_sel_bucket;
+    }
+
+    if (p.sparse) {
+        constexpr int kBucket = 4096;
+        const int cap = std::max(seq_len, int(capacity));
+        const int aligned = ((seq_len + kBucket - 1) / kBucket) * kBucket;
+        p.seq_stride = std::min(cap, aligned);
+        // Only enable multi-block radix top-k when every token in the block skips the <= top_k dense prefix.
+        p.use_mb = has_topk_scratch && (pos + 1 > top_k) && (seq_len > 4096);
+    }
+    return p;
+}
+
+enum class NemoChonkGraphAction : uint8_t { Warmup, Capture, Replay };
+
+// Pure eligibility rule for NemoChonk CUDA decode/verify graphs (#311 step 1).
+inline bool nemochonk_can_graph_step(bool is_prefill, bool has_capture, int pos, int n, int verify_max,
+                                     bool disabled, bool trace_on, bool has_pos_buf,
+                                     bool all_moe_resident) noexcept {
+    return !is_prefill && !has_capture && pos > 0 && n >= 1 && n <= verify_max &&
+           !disabled && !trace_on && has_pos_buf && all_moe_resident;
+}
+
+struct NemoChonkDecodeGraphKey {
+    int n = 0;
+    bool save_verify = false;
+    bool sample = false;
+    bool greedy_in_graph = false;
+    bool want_mtp_h = false;
+    bool sparse = false;
+    int mqa_splits = 0;
+    bool use_mb = false;
+    int seq_stride = 0;
+    uintptr_t idx_scores_ptr = 0;
+    bool operator==(const NemoChonkDecodeGraphKey &) const = default;
+};
+
+// Bounded LRU state machine tracking decode/verify graph warmups, capture slots, and bank invalidation.
+struct NemoChonkDecodeGraphTracker {
+    static constexpr int kMaxDecodeGraphs = 8;
+
+    struct Slot {
+        bool used = false;
+        NemoChonkDecodeGraphKey key{};
+        uint64_t lru = 0;
+    };
+
+    std::array<Slot, kMaxDecodeGraphs> slots{};
+    std::vector<uint64_t> bank_gens;
+    std::vector<NemoChonkDecodeGraphKey> warmed;
+    uint64_t clock = 0;
+    uint64_t inv_count = 0;
+    uint64_t cap_count = 0;
+    uint64_t rep_count = 0;
+
+    size_t live_count() const noexcept {
+        size_t cnt = 0;
+        for (const auto & s : slots) cnt += s.used ? 1u : 0u;
+        return cnt;
+    }
+
+    uint64_t invalidations() const noexcept { return inv_count; }
+    uint64_t captures() const noexcept { return cap_count; }
+    uint64_t replays() const noexcept { return rep_count; }
+
+    void invalidate() noexcept {
+        const bool had_live = live_count() > 0;
+        for (auto & s : slots) s = Slot{};
+        warmed.clear();
+        bank_gens.clear();
+        if (had_live) ++inv_count;
+    }
+
+    // Cancels capture if instantiation failed after step() selected Capture.
+    void abort_capture(int slot_idx) noexcept {
+        if (slot_idx >= 0 && slot_idx < kMaxDecodeGraphs) slots[size_t(slot_idx)] = Slot{};
+        if (cap_count > 0) --cap_count;
+    }
+
+    NemoChonkGraphAction step(const NemoChonkDecodeGraphKey & key,
+                              const std::vector<uint64_t> & cur_gens,
+                              int & out_slot) {
+        out_slot = -1;
+        if (!bank_gens.empty() && bank_gens != cur_gens) {
+            invalidate();
+        }
+        bank_gens = cur_gens;
+
+        for (int i = 0; i < kMaxDecodeGraphs; ++i) {
+            auto & s = slots[size_t(i)];
+            if (s.used && s.key == key) {
+                s.lru = ++clock;
+                out_slot = i;
+                ++rep_count;
+                return NemoChonkGraphAction::Replay;
+            }
+        }
+
+        const auto wit = std::find(warmed.begin(), warmed.end(), key);
+        if (wit == warmed.end()) {
+            warmed.push_back(key);
+            return NemoChonkGraphAction::Warmup;
+        }
+
+        int pick = -1;
+        for (int i = 0; i < kMaxDecodeGraphs; ++i) {
+            if (!slots[size_t(i)].used) {
+                pick = i;
+                break;
+            }
+        }
+        if (pick < 0) {
+            pick = 0;
+            for (int i = 1; i < kMaxDecodeGraphs; ++i) {
+                if (slots[size_t(i)].lru < slots[size_t(pick)].lru) pick = i;
+            }
+        }
+        slots[size_t(pick)] = {true, key, ++clock};
+        out_slot = pick;
+        ++cap_count;
+        return NemoChonkGraphAction::Capture;
+    }
+};
+
 }  // namespace tqllm

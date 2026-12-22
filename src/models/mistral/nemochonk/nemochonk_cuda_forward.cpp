@@ -366,7 +366,8 @@ void NemoChonkCuda::run_gdp_layer(const NemoChonkLayer & w, int n, const __half 
 }
 
 void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h,
-                                  bool kv_only, bool last_row_only) {
+                                  bool kv_only, bool last_row_only,
+                                  const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan) {
     auto & ac = attn_caches[size_t(w.attn_idx)];
     const int qd = cfg.n_head * cfg.head_dim;
     const int hd = cfg.head_dim;
@@ -439,7 +440,7 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
     nemochonk_cuda::layernorm_f32(ik_raw_p, w.idx_k_norm_w, w.idx_k_norm_b, dsa_ik, nullptr,
                                   id, cfg.idx_norm_eps, n, s());
     nemochonk_cuda::dsa_kv_write(k_p, v_p, dsa_ik, ac.k, ac.v, ac.ik,
-                                 hd, id, pos, n, s());
+                                 hd, id, pos, n, s(), d_pos);
     if (kv_only) return;
 
     const int q_off = (last_row_only && n > 1) ? (n - 1) : 0;
@@ -458,32 +459,40 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
 
     const int seq_len = pos + n;
     const float scale = 1.0f / std::sqrt(float(hd));
-    if (seq_len <= cfg.idx_top_k) {
+    const bool use_sparse = dsa_plan ? dsa_plan->sparse : (seq_len > cfg.idx_top_k);
+    const int max_sel_override = dsa_plan ? dsa_plan->max_sel_override : 0;
+    if (!use_sparse) {
         nemochonk_cuda::dsa_dense_mqa(q_p, ac.k, ac.v, dsa_out, cfg.n_head, hd, q_pos, n_q, scale, s(),
-                                      dsa_mqa_split_scratch);
+                                      dsa_mqa_split_scratch, d_pos, max_sel_override);
     } else {
         if (!w.dsa_fused.p && !w.dsa_idx_fused.p) project(w.idx_proj, x_q, x_qh, dsa_iw, n_q);
         const bool q_half = mat_wants_half(w.idx_wqb, n_q);
         nemochonk_cuda::layernorm_f32(x_q, w.idx_q_norm_w, w.idx_q_norm_b, dsa_x_ln,
                                       q_half ? input_half : nullptr, cfg.hidden, cfg.idx_norm_eps, n_q, s());
         project(w.idx_wqb, dsa_x_ln, q_half ? input_half : nullptr, dsa_iq, n_q);
-        ensure_indexer_scores(std::min(n_q, kNemoChonkIdxChunk), seq_len);
+        if (!dsa_plan) {
+            ensure_indexer_scores(std::min(n_q, kNemoChonkIdxChunk), seq_len);
+        }
+        const int idx_stride = dsa_plan ? dsa_plan->seq_stride : 0;
+        const int force_mb = dsa_plan ? (dsa_plan->use_mb ? 1 : 0) : -1;
         for (int t0 = 0; t0 < n_q; t0 += kNemoChonkIdxChunk) {
             const int step = std::min(kNemoChonkIdxChunk, n_q - t0);
             nemochonk_cuda::dsa_indexer_topk(dsa_iq + size_t(t0) * size_t(ih * id),
                                              iw_p + size_t(t0) * size_t(ih),
                                              ac.ik, dsa_idx_scores,
                                              dsa_topk_ids + size_t(t0) * size_t(cfg.idx_top_k),
-                                             ih, id, q_pos + t0, step, cfg.idx_top_k, s(), dsa_topk_scratch);
+                                             ih, id, q_pos + t0, step, cfg.idx_top_k, s(), dsa_topk_scratch,
+                                             d_pos, idx_stride, force_mb);
         }
         nemochonk_cuda::dsa_sparse_mqa(q_p, ac.k, ac.v, dsa_topk_ids, dsa_out,
                                        cfg.n_head, hd, q_pos, n_q, cfg.idx_top_k, scale, s(),
-                                       dsa_mqa_split_scratch);
+                                       dsa_mqa_split_scratch, d_pos, max_sel_override);
     }
     project(w.wo, dsa_out, nullptr, y_buf, n_q);
 }
 
-void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify) {
+void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify,
+                              const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan) {
     bool attn_h = false;
     if (w.is_gdp) {
         if (w.gdp_fused.p) {
@@ -504,7 +513,7 @@ void NemoChonkCuda::run_mixer(const NemoChonkLayer & w, int pos, int n, bool sav
     nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_attn_read, w.attn_norm, x_buf,
                                     attn_h ? input_half : nullptr, cfg.hidden, cfg.rms_eps, n, s());
     if (w.is_gdp) run_gdp_layer(w, n, attn_h ? input_half : nullptr, save_verify);
-    else run_dsa_layer(w, pos, n, attn_h ? input_half : nullptr);
+    else run_dsa_layer(w, pos, n, attn_h ? input_half : nullptr, false, false, d_pos, dsa_plan);
     nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_attn_mix, w.hc_attn_write,
                                      cfg.hidden, n, s());
 }
@@ -548,6 +557,33 @@ void record_relay_wait(std::chrono::steady_clock::time_point t_wait0, bool profi
 }
 }  // namespace
 
+void NemoChonkCuda::run_trunk_layers(int n, int pos, bool is_prefill, bool save_verify, float * capture,
+                                     const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan,
+                                     bool assume_full_gpu) {
+    const int H = cfg.hidden, S = cfg.hc_mult;
+    for (int blk = lo; blk < hi; ++blk) {
+        const auto & w = local[size_t(blk - lo)];
+        if (w.has_moe) {
+            run_block_moe(w, pos, n, is_prefill, save_verify, d_pos, dsa_plan, assume_full_gpu);
+        } else {
+            run_mixer(w, pos, n, save_verify, d_pos, dsa_plan);
+            if (w.has_dense_ffn) {
+                const bool ffn_h = mat_wants_half(w.ffn_up, n);
+                nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
+                                                ffn_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
+                run_2mat_ffn(w.ffn_up, w.ffn_down, y_buf, n, ffn_h ? input_half : nullptr);
+                nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
+            }
+        }
+        if (capture && blk + 1 < cfg.n_layer) {
+            nemochonk_check(cudaMemcpyAsync(capture + size_t(blk) * size_t(H),
+                                            streams_buf + size_t(n - 1) * size_t(S * H),
+                                            size_t(H) * sizeof(float), cudaMemcpyDeviceToHost, s()),
+                            "capturing layer state");
+        }
+    }
+}
+
 void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_prefill, bool save_verify, float * capture) {
     const int H = cfg.hidden, S = cfg.hc_mult;
     if (is_prefill || pos == 0) pending_async_promotes.clear();
@@ -578,27 +614,7 @@ void NemoChonkCuda::run_trunk(const uint32_t * ids, int pos, int n, bool is_pref
     {
         // Only pin the main thread to pin_cpus_[0] when synchronous CPU-lane runs on it (avoid colliding with async_thread_ on n > 16).
         const HostTierCpuExec::ScopedCallerPin caller_pin(n <= kNemoChonkCpuSmallMax ? cpu_exec.get() : nullptr);
-        for (int blk = lo; blk < hi; ++blk) {
-            const auto & w = local[size_t(blk - lo)];
-            if (w.has_moe) {
-                run_block_moe(w, pos, n, is_prefill, save_verify);
-            } else {
-                run_mixer(w, pos, n, save_verify);
-                if (w.has_dense_ffn) {
-                    const bool ffn_h = mat_wants_half(w.ffn_up, n);
-                    nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_ffn_read, w.ffn_norm, x_buf,
-                                                    ffn_h ? input_half : nullptr, H, cfg.rms_eps, n, s());
-                    run_2mat_ffn(w.ffn_up, w.ffn_down, y_buf, n, ffn_h ? input_half : nullptr);
-                    nemochonk_cuda::hc_write_inplace(streams_buf, y_buf, w.hc_ffn_mix, w.hc_ffn_write, H, n, s());
-                }
-            }
-            if (capture && blk + 1 < cfg.n_layer) {
-                nemochonk_check(cudaMemcpyAsync(capture + size_t(blk) * size_t(H),
-                                                streams_buf + size_t(n - 1) * size_t(S * H),
-                                                size_t(H) * sizeof(float), cudaMemcpyDeviceToHost, s()),
-                                "capturing layer state");
-            }
-        }
+        run_trunk_layers(n, pos, is_prefill, save_verify, capture, nullptr, nullptr, false);
     }
     if (cpu_exec) cpu_exec->park();
 
@@ -714,6 +730,13 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
     if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
     valid = false;
     try {
+        if (!is_prefill && !capture && !ingest_mtp && n == 1) {
+            uint32_t next = 0;
+            if (try_run_decode_graph(ids, pos, n, sample, /*save_verify=*/false,
+                                     need_logits_on_rank0, client, &next)) {
+                return next;
+            }
+        }
         ensure_kv_mapped(pos + n);
         run_trunk(ids, pos, n, is_prefill, /*save_verify=*/false, capture);
         uint32_t next = 0;
@@ -763,6 +786,13 @@ void NemoChonkCuda::forward_verify(const uint32_t * ids, int pos, int n, uint32_
         verify_pending.pos = uint32_t(pos);
         verify_pending.n = n;
         verify_pending.moe_routes.assign(size_t(n_local_moe), {});
+
+        std::vector<uint32_t> graphed_next(size_t(n), 0u);
+        if (try_run_decode_graph(ids, pos, n, /*sample=*/true, /*save_verify=*/true,
+                                 /*need_logits_on_rank0=*/false, client, graphed_next.data())) {
+            for (int t = 0; t < n; ++t) next_out[t] = graphed_next[size_t(t)];
+            return;
+        }
 
         run_trunk(ids, pos, n, /*is_prefill=*/false, /*save_verify=*/true, nullptr);
 

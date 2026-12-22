@@ -821,6 +821,113 @@ void test_gdp_prefill_conv_state_order() {
         CHECK(bad == 0);
     }
 }
+void test_dsa_dpos_graph_parity() {
+    using namespace tqllm::nemochonk_cuda;
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess);
+    Rng rng(0x311D059ull);
+
+    auto run_case = [&](int seq_before, int stride, int n_tok, int n_head, int head_dim, int idx_h, int idx_d,
+                        int top_k, int max_sel_override) {
+        const float scale = 1.0f / std::sqrt(float(head_dim));
+        const auto kv_k = rng.vec(size_t(stride) * size_t(head_dim), 0.25f);
+        const auto kv_v = rng.vec(size_t(stride) * size_t(head_dim), 0.25f);
+        const auto kv_ik = rng.vec(size_t(stride) * size_t(idx_d), 0.25f);
+        const auto k_new0 = rng.vec(size_t(n_tok) * size_t(head_dim), 0.25f);
+        const auto v_new0 = rng.vec(size_t(n_tok) * size_t(head_dim), 0.25f);
+        const auto ik_new0 = rng.vec(size_t(n_tok) * size_t(idx_d), 0.25f);
+        const auto k_new1 = rng.vec(size_t(n_tok) * size_t(head_dim), 0.25f);
+        const auto v_new1 = rng.vec(size_t(n_tok) * size_t(head_dim), 0.25f);
+        const auto ik_new1 = rng.vec(size_t(n_tok) * size_t(idx_d), 0.25f);
+        const auto q = rng.vec(size_t(n_tok) * size_t(n_head) * size_t(head_dim), 0.25f);
+        const auto iq = rng.vec(size_t(n_tok) * size_t(idx_h) * size_t(idx_d), 0.25f);
+        const auto iw = rng.vec(size_t(n_tok) * size_t(idx_h), 0.25f);
+        std::vector<float> k_sc(size_t(stride), 1.0f);
+
+        std::vector<__nv_bfloat16> h_kc(kv_k.size()), h_vc(kv_v.size()), h_ikc(kv_ik.size());
+        for (size_t i = 0; i < kv_k.size(); ++i) {
+            h_kc[i] = __float2bfloat16(kv_k[i]);
+            h_vc[i] = __float2bfloat16(kv_v[i]);
+        }
+        for (size_t i = 0; i < kv_ik.size(); ++i) h_ikc[i] = __float2bfloat16(kv_ik[i]);
+
+        // Reference run with explicit host pos at seq_before + n_tok (second replay step).
+        const int pos0 = seq_before;
+        const int pos1 = seq_before + n_tok;
+        DevBuf<__nv_bfloat16> ref_kc(h_kc.size()), ref_vc(h_vc.size()), ref_ikc(h_ikc.size());
+        DevBuf<float> ref_kn(k_new0.size()), ref_vn(v_new0.size()), ref_ikn(ik_new0.size());
+        DevBuf<float> ref_q(q.size()), ref_iq(iq.size()), ref_iw(iw.size());
+        DevBuf<float> ref_scores(size_t(n_tok) * size_t(stride));
+        DevBuf<uint32_t> ref_scr(size_t(n_tok) * size_t(kDsaTopkScratchStride));
+        DevBuf<int> ref_topk(size_t(n_tok) * size_t(top_k));
+        DevBuf<float> ref_out_d(q.size()), ref_out_s(q.size());
+        ref_kc.upload(h_kc); ref_vc.upload(h_vc); ref_ikc.upload(h_ikc);
+        ref_q.upload(q); ref_iq.upload(iq); ref_iw.upload(iw);
+
+        ref_kn.upload(k_new0); ref_vn.upload(v_new0); ref_ikn.upload(ik_new0);
+        dsa_kv_write(ref_kn.p, ref_vn.p, ref_ikn.p, ref_kc.p, ref_vc.p, ref_ikc.p,
+                     head_dim, idx_d, pos0, n_tok, st);
+        ref_kn.upload(k_new1); ref_vn.upload(v_new1); ref_ikn.upload(ik_new1);
+        dsa_kv_write(ref_kn.p, ref_vn.p, ref_ikn.p, ref_kc.p, ref_vc.p, ref_ikc.p,
+                     head_dim, idx_d, pos1, n_tok, st);
+        dsa_indexer_topk(ref_iq.p, ref_iw.p, ref_ikc.p, ref_scores.p, ref_topk.p,
+                         idx_h, idx_d, pos1, n_tok, top_k, st, ref_scr.p);
+        dsa_dense_mqa(ref_q.p, ref_kc.p, ref_vc.p, ref_out_d.p, n_head, head_dim, pos1, n_tok, scale, st);
+        dsa_sparse_mqa(ref_q.p, ref_kc.p, ref_vc.p, ref_topk.p, ref_out_s.p,
+                       n_head, head_dim, pos1, n_tok, top_k, scale, st);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+
+        // Captured CUDA Graph using d_pos replayed twice (pos0 then pos1) with updated *d_pos.
+        DevBuf<__nv_bfloat16> g_kc(h_kc.size()), g_vc(h_vc.size()), g_ikc(h_ikc.size());
+        DevBuf<float> g_kn(k_new0.size()), g_vn(v_new0.size()), g_ikn(ik_new0.size());
+        DevBuf<float> g_q(q.size()), g_iq(iq.size()), g_iw(iw.size());
+        DevBuf<float> g_scores(size_t(n_tok) * size_t(stride));
+        DevBuf<uint32_t> g_scr(size_t(n_tok) * size_t(kDsaTopkScratchStride));
+        DevBuf<int> g_topk(size_t(n_tok) * size_t(top_k)), d_pos(1);
+        DevBuf<float> g_out_d(q.size()), g_out_s(q.size());
+        g_kc.upload(h_kc); g_vc.upload(h_vc); g_ikc.upload(h_ikc);
+        g_q.upload(q); g_iq.upload(iq); g_iw.upload(iw);
+
+        const int force_mb = stride > 4096 ? 1 : 0;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess);
+        dsa_kv_write(g_kn.p, g_vn.p, g_ikn.p, g_kc.p, g_vc.p, g_ikc.p,
+                     head_dim, idx_d, 0, n_tok, st, d_pos.p);
+        dsa_indexer_topk(g_iq.p, g_iw.p, g_ikc.p, g_scores.p, g_topk.p,
+                         idx_h, idx_d, 0, n_tok, top_k, st, g_scr.p, d_pos.p, stride, force_mb);
+        dsa_dense_mqa(g_q.p, g_kc.p, g_vc.p, g_out_d.p, n_head, head_dim, 0, n_tok, scale, st, nullptr,
+                      d_pos.p, max_sel_override);
+        dsa_sparse_mqa(g_q.p, g_kc.p, g_vc.p, g_topk.p, g_out_s.p, n_head, head_dim, 0, n_tok, top_k, scale, st,
+                       nullptr, d_pos.p);
+        CHECK(cudaStreamEndCapture(st, &graph) == cudaSuccess);
+        CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess);
+
+        d_pos.upload({pos0});
+        g_kn.upload(k_new0); g_vn.upload(v_new0); g_ikn.upload(ik_new0);
+        CHECK(cudaGraphLaunch(exec, st) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+
+        d_pos.upload({pos1});
+        g_kn.upload(k_new1); g_vn.upload(v_new1); g_ikn.upload(ik_new1);
+        CHECK(cudaGraphLaunch(exec, st) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+
+        CHECK(cudaGraphExecDestroy(exec) == cudaSuccess);
+        CHECK(cudaGraphDestroy(graph) == cudaSuccess);
+
+        CHECK(ref_topk.download(size_t(n_tok) * size_t(top_k)) == g_topk.download(size_t(n_tok) * size_t(top_k)));
+        CHECK(max_diff(ref_out_d.download(q.size()), g_out_d.download(q.size())) == 0.0);
+        CHECK(max_diff(ref_out_s.download(q.size()), g_out_s.download(q.size())) == 0.0);
+    };
+
+    run_case(/*seq_before=*/20, /*stride=*/64, /*n_tok=*/1, /*n_head=*/16, /*head_dim=*/256, /*idx_h=*/8, /*idx_d=*/128,
+             /*top_k=*/8, /*max_sel_override=*/32);
+    run_case(/*seq_before=*/5000, /*stride=*/8192, /*n_tok=*/4, /*n_head=*/16, /*head_dim=*/256, /*idx_h=*/8,
+             /*idx_d=*/128, /*top_k=*/32, /*max_sel_override=*/8192);
+    CHECK(cudaStreamDestroy(st) == cudaSuccess);
+    std::fprintf(stderr, "nemochonk-cuda: DSA d_pos graph capture+replay parity (1b + mb) OK\n");
+}
 }  // namespace
 
 void run_nemochonk_dsa_tc_tests() {
@@ -831,4 +938,5 @@ void run_nemochonk_dsa_tc_tests() {
     test_super_window_kernels();
     test_double_buffered_pinned_upload();
     test_gdp_prefill_conv_state_order();
+    test_dsa_dpos_graph_parity();
 }
