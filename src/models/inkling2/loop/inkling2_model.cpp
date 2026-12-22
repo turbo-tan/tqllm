@@ -2196,7 +2196,7 @@ void mem_note(const char * stage) {
 int inkling2_prompt_chunk() {
     int dev = 0; cudaDeviceProp pr{};
     if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&pr, dev) != cudaSuccess) return 2048;
-    return inkling2_prompt_chunk_for(pr.totalGlobalMem);
+    return inkling2_prompt_chunk_for(tqllm::size_under_ceiling(pr.totalGlobalMem));
 }
 int Inkling2Model::chunk() const { return p_->chunk; }
 std::string Inkling2Model::kernels() const { return p_->kernel_note; }
@@ -2210,7 +2210,7 @@ Inkling2Model::Inkling2Model(const std::string & path, int context, int chunk, b
         p_->int8_dense = inkling2_int8_dense(exact, pr.major, pr.minor);
         // --exact off on sm_12x (Blackwell, GB10): prompt experts on the native FP4 block-scaled tensor cores
         p_->fp4_experts = !exact && pr.major >= 12 && K::fp4_mma_available();
-        p_->dev_mem = pr.totalGlobalMem; p_->sm80 = pr.major >= 8;
+        p_->dev_mem = tqllm::size_under_ceiling(pr.totalGlobalMem); p_->sm80 = pr.major >= 8;
     }
     p_->hf_attention = hf_attention;
     p_->nseq = std::max(1, seqs);

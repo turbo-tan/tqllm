@@ -1,6 +1,7 @@
 #include "pplx_embed.hpp"
 
 #include "device_caps.hpp"
+#include "device_free_cuda.hpp"
 #include "fp8_gemm.cuh"
 #include "gguf.hpp"
 #include "tqsense.hpp"
@@ -585,14 +586,13 @@ private:
                 max_mat_elems = std::max(max_mat_elems, e);
             }
         }
-        size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
         int integrated = 0, cc_major = 0;
         int dev = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
         cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev);
-        const size_t avail = integrated ? host_mem_available() : free_b;
+        auto free_now = [&] { return integrated ? std::min(host_mem_available(), vram_room_bytes()) : driver_free_bytes(); };
+        const size_t avail = free_now();
         const size_t reserve = tqs_ ? (size_t(16) << 30) : (size_t(5) << 30);
         const bool promote_bf16 = !fp8_ && (avail >= bf16_total + reserve);
         const bool promote_fp8 = fp8_ && (avail >= bf16_total / 2 + reserve);
@@ -765,8 +765,7 @@ private:
         if (conv_k_ != 4) throw std::runtime_error("pplx embed: the fast path's conv kernel is 4 taps");
         if (q8_elems_) ck(cudaMalloc(&wq_, q8_elems_ * 2), "Q8_0 dequantization scratch");
 
-        cudaMemGetInfo(&free_b, &total_b);
-        const size_t avail_after = integrated ? host_mem_available() : free_b;
+        const size_t avail_after = free_now();
         pass_tokens_ = (!tqs_ && avail_after >= (size_t(6) << 30)) ? size_t(24576) : size_t(12288);
         std::fprintf(stderr, "tqllm: pplx embed: %s weights (%.2f GB), pass_tokens=%zu\n",
                      mxfp8_ ? "resident MXFP8 (inexact, block-32)" : promote_fp8 ? "resident FP8 (inexact)" : promote_bf16 ? "resident BF16" : "quantized (vectorized dequant)",
