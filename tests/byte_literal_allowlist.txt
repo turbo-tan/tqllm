@@ -13,7 +13,7 @@ src/models/qwen/qwen4exp/fn_engine_prefill.cpp 22
 src/models/qwen/qwen4exp/fn_graphs.hpp 2
 src/models/qwen/qwen4exp/fn_layer_forward.cpp 1
 src/models/qwen/qwen4exp/fn_layers.hpp 5
-src/models/qwen/qwen4exp/fn_model.hpp 2
+src/models/qwen/qwen4exp/fn_model.hpp 1
 src/models/qwen/qwen4exp/fn_prefill.cpp 3
 src/models/qwen/qwen4exp/fn_runtime.hpp 2
 src/models/qwen/qwen4exp/fn_state_io.cpp 9
