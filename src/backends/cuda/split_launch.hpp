@@ -7,6 +7,7 @@
 #include "../../engine/registry.hpp"
 #include "../../core/tp_comm.hpp"
 #include "../../core/split_bounds.hpp"
+#include "../../core/device_free_cuda.hpp"
 
 #include <cuda_runtime.h>
 

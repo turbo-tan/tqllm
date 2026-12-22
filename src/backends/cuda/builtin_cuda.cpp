@@ -14,17 +14,31 @@ namespace {
 // a GGUF file or a Hugging Face checkpoint folder (src/core/hf) is dispatched by its architecture
 bool gguf_like(const std::filesystem::path & p) { return p.extension() == ".gguf" || hf_folder(p.string()); }
 
-[[maybe_unused]] void left_out(const char * family, std::initializer_list<const char *> archs) {
-    const std::vector<std::string> names(archs.begin(), archs.end());
-    const std::string f = family;
-    register_engine({f, [names](const std::filesystem::path & p) {
-                         const std::string a = p.extension() == ".gguf" ? gguf_architecture(p.string()) : hf_folder_arch(p.string());
-                         for (const auto & n : names)
-                             if (a == n) return true;
-                         return false;
-                     },
-                     [f](const std::string &, const std::string &, uint32_t, int, const EngineOptions &) -> std::unique_ptr<Engine> {
-                         throw std::runtime_error("this build leaves out " + f + " (TQLLM_MODELS): configure with -DTQLLM_MODELS=all or add " + f);
+// models this build does not contain (-DTQLLM_MODELS): the option's name for each, and its architectures
+struct LeftOut {
+    std::string name;
+    std::vector<std::string> archs;
+};
+std::vector<LeftOut> & left_out_models() {
+    static std::vector<LeftOut> v;
+    return v;
+}
+[[maybe_unused]] void left_out(const char * name, std::initializer_list<const char *> archs) {
+    left_out_models().push_back({name, {archs.begin(), archs.end()}});
+}
+const LeftOut * find_left_out(const std::filesystem::path & p) {
+    if (left_out_models().empty()) return nullptr;
+    const std::string arch = p.extension() == ".gguf" ? gguf_architecture(p.string()) : hf_folder_arch(p.string());
+    for (const auto & m : left_out_models())
+        for (const auto & a : m.archs)
+            if (a == arch) return &m;
+    return nullptr;
+}
+void register_left_out() {
+    register_engine({"left-out", [](const std::filesystem::path & p) { return find_left_out(p) != nullptr; },
+                     [](const std::string & m, const std::string &, uint32_t, int, const EngineOptions &) -> std::unique_ptr<Engine> {
+                         const std::string name = find_left_out(m)->name;
+                         throw std::runtime_error("this build leaves out " + name + ": configure with -DTQLLM_MODELS=" + name + " or all");
                      },
                      false});
 }
@@ -134,6 +148,7 @@ void register_builtin_engines() {
 #else
     left_out("gemma4", {"gemma4"});
 #endif
-    register_qwen35();  // last: the converted-checkpoint entry takes any folder
+    register_left_out();
+    register_qwen35();  // last: its entries take any other GGUF file or folder
 }
 }  // namespace tqllm

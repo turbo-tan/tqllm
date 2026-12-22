@@ -1,7 +1,7 @@
 #include "split_launch.hpp"
 #include "builtin_models.hpp"
 #include "cuda_engines.hpp"
-#include "device_free.hpp"
+#include "device_free_cuda.hpp"
 #include "fitq_file.hpp"
 #include "hf_folder.hpp"
 #include "nlohmann/json.hpp"
@@ -57,7 +57,7 @@ void register_qwen35() {
                      }, false});  // exactness gate pending for the 128-wide Qwen3 target
     // llama.cpp-tq3 GGUF, or a Qwen3.8-27B folder hf_arch.cpp maps (exl3 / BF16 as published), before the old checkpoint path
     register_engine({"qwen35-gguf", [](const std::filesystem::path & p) { return p.extension() == ".gguf" || hf_folder_arch(p.string()) == "qwen35"; },
-                     [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) {
+                     [](const std::string & m, const std::string & t, uint32_t c, int slots, const EngineOptions & o) -> std::unique_ptr<Engine> {
                          if (o.split_layers) return split_qwen35_rank(m, t, c, slots, o, split_comm(o, ""));
                          return load_fitted(m, t, c, slots, o);
                      }});
