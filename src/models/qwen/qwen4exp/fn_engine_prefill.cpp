@@ -961,6 +961,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     tqllm::PrefillTuning tu;
     tqllm::PlanRoom base_room;
     int attn = 0, plan_cap = 0, plan_T = T;
+    bool plan_grid = false;  // tune_for sizes the turn grid's plan, a constant of the server (plan_counts_gathers)
     size_t banks_total = 0;
     const size_t mtp_bank = f_.mtp_bank_bytes;  // the MTP bank, snapshotted at start (a multi-chunk prompt drops it)
     auto free_now = [] { return tqllm::device_free_bytes(); };
@@ -986,7 +987,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const bool uses_qsa = P0 + plan_T > sparse_from_plan;
         const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
         const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
-        const size_t gather_bytes = (kv_host && uses_qsa && size_t(plan_cap) > 2 * kv_keep && !gather_ready) ? (size_t(320) << 20) : 0;
+        const size_t gather_bytes = tqllm::flashnext::plan_counts_gathers(kv_host, uses_qsa, size_t(plan_cap), kv_keep, gather_ready, plan_grid) ? (size_t(320) << 20) : 0;
         t.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, attn, checkpoint.attention_kvheads, checkpoint.attention_dim,
                                                        c.index_dim, 4, 2048, f_.mem_shape.kv_pos_bytes, uses_qsa, kv_dev_rows) + gather_bytes;
         // the QSA score scratch holds one block of queries when the prompt enters QSA; shorter prompts never allocate it
@@ -1098,9 +1099,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             tu.stage = tqllm::flashnext::small_card_stage(f_.cp->run.small_card, f_.cp->run.tune.stage_set, f_.cp->run.tune.stage, whole_T, f_.chunk);
             tu.workspace_bytes = whole_ws; if (whole_T > 131072) tu.workspace_bytes += size_t(448) << 20;
             if (mtp_bank) tu.mtp_bank_bytes = mtp_bank;  // the start-up snapshot, not the bank's peak of the moment
-            plan_cap = int(slot_context()); plan_T = whole_T;
+            plan_cap = int(slot_context()); plan_T = whole_T; plan_grid = true;
             const auto whole = tqllm::prefill_choice(sh_whole, tune_for, whole_T, fixed_room, mtp_bank, 0, grid0, block0, std::min(2048, grid0));
-            plan_cap = seq_cap; plan_T = T; tu = tu_now;
+            plan_cap = seq_cap; plan_T = T; plan_grid = false; tu = tu_now;
             grid = whole.chunk; block = whole.block;
             // --split layer, one sequence: the split pipeline's own constant grid (kSplitTurnGrid)
             if (f_.cp->run.split && f_.cp->run.head_only && !f_.cp->run.tune.chunk_set) grid = kSplitTurnGrid;  // the same on every rank
@@ -1247,7 +1248,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                                                                             size_t(64) << 20, false) : areq;
                 const size_t kv_dev_rows = kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0;
                 const bool gather_ready = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
-                const size_t gather_bytes = (kv_host && qsa_active && size_t(plan_cap) > 2 * kv_keep && !gather_ready) ? (size_t(320) << 20) : 0;
+                const size_t gather_bytes = tqllm::flashnext::plan_counts_gathers(kv_host, qsa_active, size_t(plan_cap), kv_keep, gather_ready) ? (size_t(320) << 20) : 0;
                 tn.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,
                                                                 checkpoint.attention_dim, c.index_dim, 4, 2048,
                                                                 f_.mem_shape.kv_pos_bytes, qsa_active, kv_dev_rows) + host_kv_back + gather_bytes;
