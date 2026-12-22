@@ -869,6 +869,17 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 std::vector<uint32_t> guess;
                 nc_h->mtp_draft_tokens(2, guess, false);
                 for (uint32_t t : guess) CHECK(t < 32u);
+
+                // nc_async_repair: every step here rejects drafts, so the GDP repair overlaps the next drafts each time.
+                nc_h->enable_async_repair();
+                for (int rep = 0; rep < 3; ++rep) {
+                    eng_h->spec_begin(pf20, 12, 2);
+                    while (eng_h->spec_advance()) {}
+                    CHECK(eng_h->spec_finish(nullptr) == spec_s1);
+                }
+                CHECK(nc_h->repairs_overlapped > 0 && !nc_h->repair_pending);
+                std::fprintf(stderr, "nemochonk-parity [mixed-quant-%s overlapped GDP repair]: EXACT (%llu repairs)\n",
+                             tag, (unsigned long long)nc_h->repairs_overlapped);
                 std::fprintf(stderr, "nemochonk-parity [mixed-quant-%s short draft head]: EXACT (drafted=%llu accepted=%llu)\n",
                              tag, (unsigned long long)st_h[1], (unsigned long long)st_h[2]);
             }

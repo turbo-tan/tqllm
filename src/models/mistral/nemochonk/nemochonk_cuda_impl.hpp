@@ -562,12 +562,16 @@ struct NemoChonkCuda final : Engine {
     struct StreamFree { void operator()(cudaStream_t st) const { cudaStreamDestroy(st); } };
     struct EventFree { void operator()(cudaEvent_t ev) const { cudaEventDestroy(ev); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
-    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, moe_stream;
+    std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, moe_stream, repair_stream;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev, cpu_out_ev, mtp_embed_ev;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> moe_fork_ev, moe_join_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> repair_fork_ev, repair_ev;
     std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> lot_slots_ev;
     std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> graph_pos_ev;
     bool dual_stream_moe = false;
+    bool repair_pending = false;  // GDP state repair running on repair_stream (nc_async_repair)
+    uint64_t repairs_overlapped = 0;
+    float * rep_q = nullptr, * rep_k = nullptr, * rep_v = nullptr;  // its own scratch: gdp_*_act shares memory with the DSA mixer
     bool cpu_out_pending = false;
     bool mtp_embed_pending = false;
     bool graph_pos_pending = false;
@@ -1037,7 +1041,9 @@ struct NemoChonkCuda final : Engine {
     uint32_t forward(const uint32_t * ids, int pos, int n, bool sample, float * capture,
                      bool is_prefill, bool need_logits_on_rank0, bool client, bool ingest_mtp = false);
     void forward_verify(const uint32_t * ids, int pos, int n, uint32_t * next_out, bool client);
-    void commit_verify(int k);
+    void commit_verify(int k, bool overlap_repair = false);
+    void enable_async_repair();
+    void join_repair();  // before any use of the GDP states on s()
 };
 
 }  // namespace tqllm

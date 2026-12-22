@@ -141,6 +141,29 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
     }
 }
 
+void NemoChonkCuda::enable_async_repair() {
+    if (repair_stream || gdp_states.empty()) return;
+    const NemoChonkScopedDevice dev_guard(owner_dev);
+    cudaStream_t rs = nullptr;
+    nemochonk_check(cudaStreamCreateWithFlags(&rs, cudaStreamNonBlocking), "creating GDP repair stream");
+    cudaEvent_t a = nullptr, b = nullptr;
+    nemochonk_check(cudaEventCreateWithFlags(&a, cudaEventDisableTiming), "creating GDP repair event");
+    repair_fork_ev.reset(a);
+    nemochonk_check(cudaEventCreateWithFlags(&b, cudaEventDisableTiming), "creating GDP repair event");
+    repair_ev.reset(b);
+    const size_t N = size_t(kNemoChonkVerifyMax), qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
+    rep_q = alloc<float>(N * qd);
+    rep_k = alloc<float>(N * size_t(cfg.gdp_r) * qd);
+    rep_v = alloc<float>(N * size_t(cfg.gdp_r) * size_t(cfg.gdp_inner));
+    repair_stream.reset(rs);
+}
+
+void NemoChonkCuda::join_repair() {
+    if (!repair_pending) return;
+    nemochonk_check(cudaStreamWaitEvent(s(), repair_ev.get()), "waiting for GDP repair");
+    repair_pending = false;
+}
+
 void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, bool client) {
     out.clear();
     if (!mtp_enabled || count <= 0) return;

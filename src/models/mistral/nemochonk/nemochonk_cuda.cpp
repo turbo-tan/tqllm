@@ -455,6 +455,7 @@ void NemoChonkCuda::ensure_prefix_snap_buf(PrefixSnap & snap) {
 }
 
 void NemoChonkCuda::save_prefix_snap(PrefixSnap & snap, uint32_t at_pos) {
+    join_repair();
     ensure_prefix_snap_buf(snap);
     if (!gdp_states.empty()) {
         const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
@@ -482,6 +483,7 @@ void NemoChonkCuda::save_prefix_snap(PrefixSnap & snap, uint32_t at_pos) {
 }
 
 void NemoChonkCuda::restore_prefix_snap(const PrefixSnap & snap) {
+    join_repair();
     if (!gdp_states.empty()) {
         const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
         const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
@@ -630,6 +632,7 @@ void NemoChonkCuda::save_to_park(const PrefixSnap & snap) {
 
 void NemoChonkCuda::restore_from_park(int park_idx) {
     if (park_idx < 0 || size_t(park_idx) >= pc_park.size()) return;
+    join_repair();
     auto & entry = pc_park[size_t(park_idx)];
     const uint32_t pos = uint32_t(entry.seq.size());
     entry.lru_tick = ++pc_park_clock;
@@ -1078,7 +1081,7 @@ bool NemoChonkCuda::spec_advance() {
             else break;
         }
         const int commit_k = 1 + accepted;
-        commit_verify(commit_k);
+        commit_verify(commit_k, /*overlap_repair=*/mtp_enabled && mtp.loaded);
         if (pc_live) pc_seq.insert(pc_seq.end(), block.begin(), block.begin() + commit_k);
         if (mtp_enabled && spec_draft_limit > 0) {
             if (mtp.loaded) mtp_record_verify_commit(next_ids.data(), accepted);
@@ -1218,6 +1221,7 @@ void NemoChonkCuda::log_host_tier_profile() const {
 }
 
 std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
+    join_repair();
     if (stats) {
         stats[0] = spec_steps;
         stats[1] = spec_drafted;
@@ -1237,6 +1241,7 @@ std::vector<uint32_t> NemoChonkCuda::generate_spec(const std::vector<uint32_t> &
 }
 
 void NemoChonkCuda::reset_recurrent_state() {
+    join_repair();
     const size_t conv_bytes = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1) * sizeof(float);
     const size_t s_bytes = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv) * sizeof(float);
     for (auto & gs : gdp_states) {

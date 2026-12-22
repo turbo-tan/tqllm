@@ -773,6 +773,7 @@ uint32_t NemoChonkCuda::forward(const uint32_t * ids, int pos, int n, bool sampl
     if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
     valid = false;
     try {
+        join_repair();
         if (!is_prefill && !capture && !ingest_mtp && n == 1) {
             uint32_t next = 0;
             if (try_run_decode_graph(ids, pos, n, sample, /*save_verify=*/false,
@@ -823,6 +824,7 @@ void NemoChonkCuda::forward_verify(const uint32_t * ids, int pos, int n, uint32_
     if (tp && !tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
     valid = false;
     try {
+        join_repair();
         ensure_kv_mapped(pos + n);
         ensure_verify_snapshots();
         verify_pending.active = true;
@@ -856,7 +858,7 @@ void NemoChonkCuda::forward_verify(const uint32_t * ids, int pos, int n, uint32_
     }
 }
 
-void NemoChonkCuda::commit_verify(int k) {
+void NemoChonkCuda::commit_verify(int k, bool overlap_repair) {
     require_usable();
     if (!verify_pending.active)
         throw std::logic_error("nemochonk: commit() called without an active verify()");
@@ -902,27 +904,41 @@ void NemoChonkCuda::commit_verify(int k) {
         if (k < n && !gdp_states.empty()) {
             const size_t conv_b = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1) * sizeof(float);
             const size_t s_b = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv) * sizeof(float);
+            // Overlapped: the repair runs beside the next MTP drafts, which never touch the GDP states; join_repair() orders the next trunk pass.
+            const bool side = overlap_repair && repair_stream;
+            const cudaStream_t rs = side ? repair_stream.get() : s();
+            float * q_act = side ? rep_q : gdp_q_act, * k_act = side ? rep_k : gdp_k_act, * v_act = side ? rep_v : gdp_v_act;
+            if (side) {
+                nemochonk_check(cudaEventRecord(repair_fork_ev.get(), s()), "recording GDP repair fork");
+                nemochonk_check(cudaStreamWaitEvent(rs, repair_fork_ev.get()), "starting GDP repair");
+            }
             for (int blk = lo; blk < hi; ++blk) {
                 const auto & w = local[size_t(blk - lo)];
                 if (!w.is_gdp) continue;
                 auto & gs = gdp_states[size_t(w.gdp_idx)];
-                nemochonk_check(cudaMemcpyAsync(gs.conv, gs.snap_conv, conv_b, cudaMemcpyDeviceToDevice, s()),
+                nemochonk_check(cudaMemcpyAsync(gs.conv, gs.snap_conv, conv_b, cudaMemcpyDeviceToDevice, rs),
                                 "restoring GDP conv state");
-                nemochonk_check(cudaMemcpyAsync(gs.s, gs.snap_s, s_b, cudaMemcpyDeviceToDevice, s()),
+                nemochonk_check(cudaMemcpyAsync(gs.s, gs.snap_s, s_b, cudaMemcpyDeviceToDevice, rs),
                                 "restoring GDP recurrent state");
                 if (k > 0) {
                     nemochonk_cuda::gdp_conv1d_silu(gs.ver_q_raw, gs.ver_k_raw, gs.ver_v_raw, w.conv_w, gs.conv,
-                                                    gdp_q_act, gdp_k_act, gdp_v_act,
+                                                    q_act, k_act, v_act,
                                                     cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv, cfg.gdp_r,
-                                                    cfg.gdp_conv_k, k, s());
-                    nemochonk_cuda::gdp_recurrence_mamba2(gdp_q_act, gdp_k_act, gdp_v_act, nullptr, gs.ver_alpha,
+                                                    cfg.gdp_conv_k, k, rs);
+                    nemochonk_cuda::gdp_recurrence_mamba2(q_act, k_act, v_act, nullptr, gs.ver_alpha,
                                                           gs.ver_beta, w.ssm_a, w.dt_bias, nullptr, gs.s, nullptr,
                                                           cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv, cfg.gdp_r,
-                                                          cfg.gdp_decay_min, cfg.rms_eps, k, s(),
+                                                          cfg.gdp_decay_min, cfg.rms_eps, k, rs,
                                                           cfg.gdp_v_hr_order, cfg.gdp_beta_hr_order);
                 }
             }
-            synchronize();
+            if (side) {
+                nemochonk_check(cudaEventRecord(repair_ev.get(), rs), "recording GDP repair");
+                repair_pending = true;
+                ++repairs_overlapped;
+            } else {
+                synchronize();
+            }
         }
 
         position = verify_pending.pos + uint32_t(k);

@@ -257,6 +257,8 @@ keys:
   - name: nax_pad
     value: ""
     doc: "nax_affine_prefill / hc_up_mix_prefill: restore zero-row padding of a partial last tile (default is the overlap-shifted last simdgroup, no pad/slice copy)"
+  - name: nc_async_repair
+    doc: "NemoChonk CUDA: repair the GDP states after a partly accepted MTP step on a second stream while the next drafts run"
   - name: nc_draft_head
     value: "N"
     doc: "NemoChonk CUDA: greedy MTP drafts score only the first N rows of the output head (0: all); verify keeps the full head"
