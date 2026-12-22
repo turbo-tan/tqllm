@@ -716,7 +716,7 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
         auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
         eng->set_ignore_eos(true);
         auto &ds = static_cast<Ds41Cuda &>(*eng);
-        ds.disable_decode_graphs = disable_graphs;
+        ds.set_decode_graphs_disabled(disable_graphs);
         ds.spec_begin(prompt, 1, 0);
         uint32_t cur = ds.spec_tokens(0).at(0);
         std::vector<uint32_t> toks = {cur};
@@ -726,7 +726,7 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
             cur = ds.step(cur, uint32_t(prompt.size()) + uint32_t(s), true, nullptr);
             toks.push_back(cur);
             if (inject_fail && s == 0) {
-                check(ds.disable_decode_graphs, "graph capture failure disables decode graphs");
+                check(ds.decode_graphs_disabled(), "graph capture failure disables decode graphs");
                 for (const auto &dg : ds.decode_graphs)
                     check(!dg.pre[0] && !dg.pre[1] && !dg.shared && !dg.moe_hit,
                           "graph capture failure clears all decode graphs");
@@ -758,7 +758,7 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
             auto eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
             eng->set_ignore_eos(true);
             auto &ds = static_cast<Ds41Cuda &>(*eng);
-            ds.disable_decode_graphs = disable_graphs;
+            ds.set_decode_graphs_disabled(disable_graphs);
             ds.spec_begin(prompt, 1, 0);
             uint32_t cur = ds.spec_tokens(0).at(0), pos = uint32_t(prompt.size());
             std::vector<uint32_t> out = {cur};
@@ -774,7 +774,7 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
                 pos += uint32_t(ck); cur = next[size_t(ck - 1)];
                 out.insert(out.end(), next.begin(), next.end());
                 if (inject_fail && si == 0) {
-                    check(ds.disable_decode_graphs, "verify graph capture failure disables graphs");
+                    check(ds.decode_graphs_disabled(), "verify graph capture failure disables graphs");
                     for (const auto &dg : ds.decode_graphs)
                         for (const auto &vg : dg.verify) check(!vg.pre[0] && !vg.pre[1] && !vg.shared, "verify fail clears");
                 }
@@ -911,7 +911,7 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
             auto eng = make_ds41_engine(g, bnd_cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
             eng->set_ignore_eos(true);
             auto &ds = static_cast<Ds41Cuda &>(*eng);
-            ds.disable_decode_graphs = disable_graphs;
+            ds.set_decode_graphs_disabled(disable_graphs);
             ds.spec_begin(prompt, 1, 0);
             uint32_t cur = ds.spec_tokens(0).at(0);
             std::vector<uint32_t> toks = {cur};
@@ -944,7 +944,7 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
             auto eng = make_ds41_engine(g, bnd_cfg, ctx, range, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
             eng->set_ignore_eos(true);
             auto &ds = static_cast<Ds41Cuda &>(*eng);
-            ds.disable_decode_graphs = disable_graphs;
+            ds.set_decode_graphs_disabled(disable_graphs);
             ds.spec_begin(prompt, 1, 0);
             uint32_t cur = ds.spec_tokens(0).at(0), pos = uint32_t(prompt.size());
             std::vector<uint32_t> out = {cur};
@@ -992,7 +992,7 @@ void test_decode_graphs_and_fallback(const std::string &dir) {
         auto &ds = static_cast<Ds41Cuda &>(*eng);
         ds.spec_begin(prompt, 1, 0);
         (void) ds.step(ds.spec_tokens(0).at(0), uint32_t(prompt.size()), true, nullptr);
-        check(!ds.disable_decode_graphs && !ds.decode_graphs.at(0).pre[0] && !ds.decode_graphs.at(0).pre[1],
+        check(!ds.decode_graphs_disabled() && !ds.decode_graphs.at(0).pre[0] && !ds.decode_graphs.at(0).pre[1],
               "short context skips graphs cleanly without capture error");
     }
 

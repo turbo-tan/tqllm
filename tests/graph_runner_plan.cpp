@@ -280,8 +280,9 @@ void lru_eviction_unbounded_and_max_slots_shrink() {
         expect(plan.pick(3, 0u).action == tqllm::GraphAction::Replay, "new key 3 live");
         expect(plan.stats().evictions == 1, "one eviction counted");
 
-        // Invalidate and shrink max_slots 2 -> 1: cache must enforce the new 1-slot ceiling.
+        // Invalidate and shrink max_slots 2 -> 1: cache must enforce the new 1-slot ceiling and reset has_epoch_.
         plan.invalidate();
+        expect(!plan.would_invalidate(99u), "invalidate clears bound epoch so would_invalidate is false");
         pol.max_slots = 1;
         plan.set_policy(pol);
         expect(warm_and_capture(plan, 10, 0u, "shrunk cap key 10") == 0, "key 10 captures slot 0");
@@ -290,6 +291,38 @@ void lru_eviction_unbounded_and_max_slots_shrink() {
                "reduced max_slots=1 evicts slot 0 instead of reusing old slot 1");
         plan.commit_capture(0, 20);
         expect(plan.live_count() == 1 && plan.slot_key(0) == 20, "live_count obeys reduced max_slots=1");
+    }
+
+    // Live shrink via evict_lru_one() without full invalidate().
+    {
+        tqllm::GraphCachePolicy pol{};
+        pol.max_slots = 4;
+        pol.warmup_hits = 0;
+        tqllm::GraphCachePlan<int, uint64_t> plan(pol);
+
+        expect(plan.evict_lru_one() == -1, "evict_lru_one on empty plan returns -1");
+        warm_and_capture(plan, 10, 1u, "live shrink key 10");
+        warm_and_capture(plan, 20, 1u, "live shrink key 20");
+        warm_and_capture(plan, 30, 1u, "live shrink key 30");
+        warm_and_capture(plan, 40, 1u, "live shrink key 40");
+        // Touch key 10 so LRU order is 20 (slot 1), 30 (slot 2), 40 (slot 3), 10 (slot 0).
+        expect(plan.try_replay(10, 1u) == 0, "try_replay touches key 10 to MRU");
+
+        pol.max_slots = 2;
+        plan.set_policy(pol);
+        expect(plan.evict_lru_one() == 1, "first evict_lru_one drops LRU slot 1 (key 20)");
+        expect(plan.evict_lru_one() == 2, "second evict_lru_one drops LRU slot 2 (key 30)");
+        expect(plan.live_count() == 2 && plan.slot_live(0) && plan.slot_live(3) &&
+                   !plan.slot_live(1) && !plan.slot_live(2),
+               "live shrink preserves MRU slots 0 and 3");
+
+        // Next pick at full reduced cap evicts LRU among remaining live slots (slot 3, key 40).
+        auto d = plan.pick(50, 1u);
+        expect(d.action == tqllm::GraphAction::Capture && d.slot == 3 && d.evicted,
+               "pick after live shrink evicts LRU slot 3 (key 40)");
+        plan.commit_capture(3, 50);
+        expect(plan.live_count() == 2 && plan.try_replay(10, 1u) == 0 && plan.try_replay(50, 1u) == 3,
+               "MRU key 10 and new key 50 both replay after shrink");
     }
 
     // Unbounded: max_slots = 0.
@@ -396,6 +429,62 @@ void single_slot_key_change_resets_warmup_and_evicts() {
     expect(d.action == tqllm::GraphAction::Capture && !d.evicted, "key 200 captures after warmup");
     slot.commit_capture(200u);
     expect(slot.pick(200u, 0u, pol).action == tqllm::GraphAction::Replay && slot.key() == 200u, "key 200 replays");
+
+    slot.invalidate();
+    expect(!slot.would_invalidate(99u), "SingleSlotPlan::invalidate clears bound epoch");
+}
+
+void try_replay_is_read_only_on_miss_and_updates_lru_on_hit() {
+    tqllm::GraphCachePolicy pol{};
+    pol.max_slots = 2;
+    pol.warmup_hits = 1;
+    pol.disable_on_failure = true;
+    tqllm::GraphCachePlan<int, uint64_t> plan(pol);
+
+    expect(plan.try_replay(1, 10u) == -1 && !plan.has_epoch() && !plan.would_invalidate(11u),
+           "try_replay on fresh plan returns -1 without binding epoch");
+
+    warm_and_capture(plan, 1, 10u, "key 1 captures at epoch 10");
+    expect(plan.has_epoch() && plan.epoch() == 10u, "capture binds epoch");
+    expect(plan.pick(2, 10u).action == tqllm::GraphAction::Warmup, "key 2 warmup");
+    plan.record_warmup(2);
+
+    // Miss on unknown key or mismatched epoch MUST NOT invalidate live slots, warmups, or stats.
+    const auto st0 = plan.stats();
+    expect(plan.find_live_slot(99, 10u) == -1 && plan.find_live_slot(1, 11u) == -1,
+           "find_live_slot misses unknown key and mismatched epoch");
+    expect(plan.try_replay(99, 10u) == -1, "try_replay misses unknown key");
+    expect(plan.try_replay(1, 11u) == -1, "try_replay misses mismatched epoch");
+    expect(plan.live_count() == 1 && plan.warm_count(2) == 1 &&
+               plan.stats().replays == st0.replays && plan.stats().invalidations == st0.invalidations,
+           "try_replay miss does not mutate live slots, warmups, or stats");
+
+    // find_live_slot is strictly read-only; record_replay records the hit explicitly.
+    expect(plan.find_live_slot(1, 10u) == 0 && plan.stats().replays == st0.replays,
+           "find_live_slot returns live slot without mutating replay count");
+    plan.record_replay(0);
+    expect(plan.stats().replays == st0.replays + 1, "record_replay increments replay count");
+
+    // Hit returns live slot and increments replays.
+    expect(plan.try_replay(1, 10u) == 0 && plan.stats().replays == st0.replays + 2,
+           "try_replay hit returns live slot and increments replay count");
+
+    // Disabled plan never replays; invalidate(false) keeps disabled, invalidate(true) re-enables and clears epoch.
+    plan.record_failure(2);
+    expect(plan.disabled() && plan.try_replay(1, 10u) == -1, "disabled plan try_replay returns -1");
+    plan.invalidate();
+    expect(plan.disabled() && !plan.has_epoch(), "invalidate(false) preserves disabled flag and clears epoch");
+    plan.invalidate(/*reenable=*/true);
+    expect(!plan.disabled() && !plan.has_epoch(), "invalidate(true) re-enables plan");
+    expect(warm_and_capture(plan, 3, 20u, "re-enabled plan captures at new epoch") == 0 &&
+               plan.has_epoch() && plan.epoch() == 20u,
+           "re-enabled plan warms and captures cleanly at new epoch");
+
+    plan.set_disabled(true);
+    expect(plan.disabled() && plan.live_count() == 0 && plan.try_replay(3, 20u) == -1,
+           "set_disabled(true) disables plan and drops live slots");
+    plan.set_disabled(false);
+    expect(!plan.disabled(), "set_disabled(false) re-enables plan");
 }
 
 }  // namespace
@@ -412,6 +501,7 @@ int main() {
         {"vram_floor_skips_without_failing", vram_floor_skips_without_failing},
         {"oom_retry_clears_cache_preserves_warmups", oom_retry_clears_cache_preserves_warmups},
         {"single_slot_key_change_resets_warmup_and_evicts", single_slot_key_change_resets_warmup_and_evicts},
+        {"try_replay_is_read_only_on_miss_and_updates_lru_on_hit", try_replay_is_read_only_on_miss_and_updates_lru_on_hit},
     };
     int failed = 0;
     for (const auto & c : cases) {
