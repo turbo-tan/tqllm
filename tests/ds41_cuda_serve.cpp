@@ -27,6 +27,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -581,19 +582,44 @@ void test_prefill_attn_chunk_and_hoist(const std::string &iq_path) {
     ds41_set_prefill_window(*ref, 128);
     auto &ds = static_cast<Ds41Cuda &>(*eng);
 
-    const auto want = ref->generate_spec(prompt, 4, 0, nullptr);
-    const auto got = eng->generate_spec(prompt, 4, 0, nullptr);
+    // the logits of the prompt's last row, then the greedy tokens
+    auto run = [&](Engine &e, std::vector<float> &first) {
+        e.spec_prefill_begin(prompt, 4, -1);
+        while (e.spec_prefill_step()) {}
+        check(e.first_logits(first) && first.size() == size_t(cfg.vocab), "960-chunk prefill first_logits ready");
+        while (e.spec_advance()) {}
+        return e.spec_finish(nullptr);
+    };
+    std::vector<float> l_ref, l_got;
+    const auto want = run(*ref, l_ref);
+    const auto got = run(*eng, l_got);
     check(ds.pf_work && ds.pf_work->attn_chunk == 960, "prefill attn_chunk reaches 960 for n=1024");
     check(ds.pf_work && static_cast<const void *>(ds.pf_work->o_mid) == static_cast<const void *>(ds.pf_work->q),
           "prefill o_mid aliases disjoint q buffer");
     check(got == want, "960-chunk aliased-q prefill matches 128-window tokens");
-    std::vector<float> l_ref(static_cast<size_t>(cfg.vocab)), l_got(static_cast<size_t>(cfg.vocab));
-    ds41_check(cudaMemcpy(l_ref.data(), ref->logits(), l_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "ref logits");
-    ds41_check(cudaMemcpy(l_got.data(), eng->logits(), l_got.size() * sizeof(float), cudaMemcpyDeviceToHost), "got logits");
-    float max_d = 0.f;
-    for (int i = 0; i < cfg.vocab; ++i) max_d = std::max(max_d, std::fabs(l_ref[size_t(i)] - l_got[size_t(i)]));
-    std::fprintf(stderr, "prefill attn_chunk=960 aliased-q n=1024 logits max_diff=%.6g\n", max_d);
-    check(max_d <= 1e-4f, "960-chunk aliased-q prefill logits match 128-window reference");
+    std::vector<float> l_cpu;
+    {
+        Ds41CpuRef cpu(g, cfg, Ds41ActQuant::Reference);
+        const auto all = cpu.forward_sequence(std::vector<int32_t>(prompt.begin(), prompt.end()));
+        l_cpu.assign(all.end() - cfg.vocab, all.end());
+    }
+    auto max_abs = [](const std::vector<float> &a, const std::vector<float> &b) {
+        float m = a.size() == b.size() ? 0.f : std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            m = std::isfinite(d) ? std::max(m, d) : std::numeric_limits<float>::infinity();
+        }
+        return m;
+    };
+    // #384: the two paths use different multiply kernels (128 rows: the fused one, 1024 rows: dequantize + cuBLAS), so layer 0
+    // already differs by 6e-7. The int8 activations, the FP8 K/V and the top-k picks turn such a difference into a step in the
+    // logits: one-ulp noise on the embeddings moves either path by up to 0.032 (RTX 5080, sm_120). So the limits are those of
+    // #343: 0.08 for each path against the CPU FP32 reference, 0.15 between the two.
+    const float d_ref = max_abs(l_cpu, l_ref), d_got = max_abs(l_cpu, l_got), d_two = max_abs(l_ref, l_got);
+    std::fprintf(stderr, "prefill attn_chunk=960 aliased-q n=1024 logits: vs CPU %.6g (128 window %.6g), vs 128 window %.6g\n", d_got, d_ref, d_two);
+    check(d_ref < 0.08f, "128-window prefill logits vs CPU reference");
+    check(d_got < 0.08f, "960-chunk aliased-q prefill logits vs CPU reference");
+    check(d_two < 0.15f, "960-chunk aliased-q prefill logits vs 128-window prefill");
 }
 
 void test_decode_graphs_and_fallback(const std::string &dir) {
