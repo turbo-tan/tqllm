@@ -540,6 +540,9 @@ void MuseEngine::allocate_tp() {
             vlog_ = Buf(size_t(kMaxVerifyN) * V * sizeof(float));
             amax_ = Buf(sizeof(uint32_t));
             verify_amax_ = Buf(size_t(kMaxVerifyN) * sizeof(uint32_t));
+            top16_v_ = Buf(size_t(kMaxVerifyN) * 16u * sizeof(float));
+            top16_i_ = Buf(size_t(kMaxVerifyN) * 16u * sizeof(uint32_t));
+            top16_scr_ = Buf(size_t(kMaxVerifyN) * 64u * 16u * 8u);
             ck(cudaHostGetDevicePointer(reinterpret_cast<void **>(&d_verify_amax_map_), h_verify_amax_, 0));
             if (drafter_) {
                 feat_ = Buf(R * size_t(drafter_->features()) * sizeof(bf16));

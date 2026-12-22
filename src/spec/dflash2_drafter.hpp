@@ -79,7 +79,7 @@ public:
                       const std::vector<int> & ns, const std::vector<uint32_t> & pos0s);
     // a chain of up to `want` (< block) draft tokens after `anchor`, the token at position pos
     std::vector<uint32_t> draft(uint32_t anchor, uint32_t pos, int want, const EmbedFn & embed, const HeadFn & head);
-    bool can_draft_async() const { return static_cast<bool>(embed_dev_) && !noise_on_ && tau_ <= 0.f && !record_confs_; }
+    bool can_draft_async() const { return static_cast<bool>(embed_dev_) && tau_ <= 0.f && !record_confs_; }
     void draft_async(uint32_t anchor, uint32_t pos, int want, uint32_t * dst_block_dev0, uint32_t * dst_block_dev1,
                      uint32_t * h_drafts_out, const EmbedFn & embed, const HeadFn & head,
                      uint32_t * d_drafts_map0 = nullptr, uint32_t * d_block_sysmem_map0 = nullptr);

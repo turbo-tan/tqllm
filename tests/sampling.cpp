@@ -238,6 +238,31 @@ int main() {
         }
         std::vector<float> dead{-inf, nan, inf};
         expect(!tqllm::mask_nonfinite_logits(dead.data(), int(dead.size())), "a row without a finite logit is refused");
+
+        // draw_keyed determinism + empirical frequency match over 100k keys
+        tqllm::TopDist kd;
+        kd.n = 4;
+        kd.id[0] = 17u; kd.p[0] = 0.45;
+        kd.id[1] = 42u; kd.p[1] = 0.30;
+        kd.id[2] = 99u; kd.p[2] = 0.18;
+        kd.id[3] = 7u;  kd.p[3] = 0.07;
+        for (uint32_t pos = 0; pos < 64u; ++pos) {
+            const uint64_t k = tqllm::gumbel_key(123456789ull, pos);
+            expect(tqllm::draw_keyed(kd, k) == tqllm::draw_keyed(kd, k), "draw_keyed same key deterministic");
+        }
+        uint64_t cnt[4] = {};
+        constexpr int kDraws = 100000;
+        for (int s_i = 0; s_i < kDraws; ++s_i) {
+            const uint32_t tok = tqllm::draw_keyed(kd, tqllm::gumbel_key(987654321ull, uint32_t(s_i)));
+            int hit = -1;
+            for (int j = 0; j < kd.n; ++j) if (kd.id[j] == tok) { hit = j; break; }
+            expect(hit >= 0, "draw_keyed returned valid candidate id");
+            if (hit >= 0) ++cnt[hit];
+        }
+        for (int j = 0; j < kd.n; ++j) {
+            const double freq = double(cnt[j]) / double(kDraws);
+            expect(std::fabs(freq - kd.p[j]) < 0.01, "draw_keyed empirical frequency within 1%");
+        }
     }
     fails += exact_sampling_cases(cases);
     std::printf("SAMPLING %s (%d cases, %d mismatches)\n", fails ? "FAIL" : "PASS", cases, fails);
