@@ -13,6 +13,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Qwen4 / Flash-Next:** the chunk grid of chat prompts no longer changes after the first long prompt, so a resumed turn does not read a short extra chunk (#271).
 - **`--vram-budget` works in every CUDA engine.** Before, only NemoChonk without `--split layer` kept to it, and a conversation that grew could pass it; the other engines took the option without a word and ignored it. Now every engine
   plans inside what the option leaves, a longer NemoChonk K/V takes the room from the experts, and a context that does not fit is made smaller, as on a card that is full.
+- **DeepSeek V4.1: the same greedy text after a restart** (Refs #395). The split of experts between CPU and GPU used speeds measured again at every start, and the two round differently. The speeds are now measured once per machine and
+  kept in `~/.cache/tqllm/speeds/`, for NemoChonk too. NemoChonk 422B can still change its text when experts are read from disk during the prompt: which ones are in RAM in time decides who computes them.
 
 ## 3.7.0 (2026-12-22)
 
