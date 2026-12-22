@@ -14,6 +14,7 @@
 #include "prefill_observer.hpp"
 #include "quant_kernels.cuh"
 #include "tp_comm.hpp"
+#include "staged_waves.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1499,10 +1500,6 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         while (warm_ram_off < warm_ram_lot.size()) run_warm_ram_step(16u);
                     };
 
-                    const size_t n_scr_waves = (scr_half > 0 && !scr_cold_ids.empty())
-                        ? (scr_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half)
-                        : 0u;
-
                     if (use_nvme_pipe && !lot_cold_ids.empty()) {
                         // 3-stage interleaved NVMe -> PCIe -> GPU pipeline with multi-sub-wave NVMe batches
                         // (up to 24 experts per ReadPool barrier) + optional Pass-A pre-waves.
@@ -1644,13 +1641,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             bool active() const { return next_off < ids.size(); }
                         } ready_nvme;
 
-                        struct StagedWave {
-                            MixedExpertCache::TransientScratchBatch batch{};
-                            std::vector<int> ids;
-                            std::vector<int> slots;
-                            bool is_nvme = false;
-                        };
-                        size_t scr_wi = 0, nvme_wi = 0;
+                        struct StagedWave : ExpertWave<MixedExpertCache> { bool is_nvme = false; };
+                        size_t scr_at = 0, nvme_wi = 0;
 
                         auto maybe_launch_next_nvme = [&]() {
                             if (pass_a_guard.job.active || launched_upto >= n_nvme_waves) return;
@@ -1702,8 +1694,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                 ready_nvme.next_off = 0;
                             }
                             out.is_nvme = true;
-                            out.slots.resize(cnt);
-                            for (size_t i = 0; i < cnt; ++i) out.slots[i] = out.batch.slot_base + int(i);
+                            out.place();
                         };
 
                         auto stage_next_wave = [&](int grp, StagedWave & out) -> bool {
@@ -1712,13 +1703,14 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                 return true;
                             }
                             maybe_launch_next_nvme();
-                            if (scr_wi >= n_scr_waves && nvme_wi >= n_nvme_waves) return false;
+                            const bool scr_left = scr_half > 0 && scr_at < scr_cold_ids.size();
+                            if (!scr_left && nvme_wi >= n_nvme_waves) return false;
                             const bool cur_nvme_ready =
                                 (nvme_wi < n_nvme_waves) &&
                                 ((nvme_waves[nvme_wi].is_pre && nvme_waves[nvme_wi].pre_done) ||
                                  (pass_a_guard.job.active && bank->host_tier_read_into_done(pass_a_guard.job)));
                             const bool take_nvme = (nvme_wi < n_nvme_waves) &&
-                                                   (scr_wi >= n_scr_waves || cur_nvme_ready);
+                                                   (!scr_left || cur_nvme_ready);
                             if (take_nvme) {
                                 const size_t cur_nwi = nvme_wi++;
                                 const auto & ws = nvme_waves[cur_nwi];
@@ -1758,42 +1750,31 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                 drain_ready_nvme_slice(grp, out);
                                 return true;
                             }
-                            const size_t cur_swi = scr_wi++;
-                            const size_t beg = cur_swi * size_t(scr_half);
-                            const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
-                            out.ids.assign(scr_cold_ids.begin() + ptrdiff_t(beg),
-                                           scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
-                            std::vector<const char *> wp(scr_cold_ptrs.begin() + ptrdiff_t(beg),
-                                                         scr_cold_ptrs.begin() + ptrdiff_t(beg + cnt));
-                            out.batch = bank->stage_transient_scratch(mi, out.ids, wp, grp);
                             out.is_nvme = false;
-                            out.slots.resize(cnt);
-                            for (size_t i = 0; i < cnt; ++i) out.slots[i] = out.batch.slot_base + int(i);
-                            return true;
+                            return stage_expert_wave(*bank, mi, scr_cold_ids, scr_cold_ptrs, scr_half, grp, scr_at, out);
                         };
 
-                        StagedWave cur{};
-                        bool have_cur = stage_next_wave(0, cur);
-                        while (have_cur) {
-                            StagedWave next{};
-                            const bool have_next = stage_next_wave(cur.batch.group ^ 1, next);
+                        StagedWaves<MixedExpertCache, StagedWave> waves(*bank, [&](int grp) -> std::optional<StagedWave> {
+                            StagedWave w;
+                            if (!stage_next_wave(grp, w)) return std::nullopt;
+                            return w;
+                        });
+                        waves.run([&](const StagedWave & w, int grp) {
                             const auto t_g0 = prof_sw ? SwClock::now() : SwClock::time_point{};
-                            run_loaded_lot(cur.batch.up, cur.batch.down, cur.ids, cur.slots, scr_slots,
-                                           [&]() { bank->wait_transient_scratch(cur.batch.group); });
-                            bank->release_transient_scratch(cur.batch.group);
+                            run_loaded_lot(w.batch.up, w.batch.down, w.ids, w.slots, scr_slots,
+                                           [&]() { bank->wait_transient_scratch(grp); });
                             if (prof_sw) {
                                 const double dt = sw_ms(t_g0, SwClock::now());
-                                if (cur.is_nvme) sw_nvme_gpu_ms += dt;
+                                if (w.is_nvme) sw_nvme_gpu_ms += dt;
                                 else sw_ram_gpu_ms += dt;
                             }
+                        }, [&] {
                             // Interleave RAM-resident VRAM bank warmup chunks behind in-flight NVMe reads (0 NVMe stall).
                             if (warm_ram_off < warm_ram_lot.size() && pass_a_guard.job.active &&
                                 !bank->host_tier_read_into_done(pass_a_guard.job)) {
                                 run_warm_ram_step(16u);
                             }
-                            cur = std::move(next);
-                            have_cur = have_next;
-                        }
+                        });
                         finish_cpu_offload();
                         pin_guard.unpin_now();
                         run_warm_ram_lot();
@@ -1805,47 +1786,23 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             sw_ram_exps += uint64_t(scr_cold_ids.size());
                             sw_nvme_exps += uint64_t(lot_cold_ids.size());
                         }
-                        std::vector<int> scr_we;
-                        std::vector<const char *> scr_wp;
-                        scr_we.reserve(size_t(scr_half));
-                        scr_wp.reserve(size_t(scr_half));
-                        auto stage_scr_wave = [&](size_t wi, int grp) -> MixedExpertCache::TransientScratchBatch {
-                            const size_t beg = wi * size_t(scr_half);
-                            const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
-                            scr_we.assign(scr_cold_ids.begin() + ptrdiff_t(beg),
-                                          scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
-                            scr_wp.assign(scr_cold_ptrs.begin() + ptrdiff_t(beg),
-                                          scr_cold_ptrs.begin() + ptrdiff_t(beg + cnt));
-                            return bank->stage_transient_scratch(mi, scr_we, scr_wp, grp);
-                        };
-
-                        MixedExpertCache::TransientScratchBatch cur_scr{};
-                        if (n_scr_waves > 0) cur_scr = stage_scr_wave(0, 0);
+                        using ScrWave = ExpertWave<MixedExpertCache>;
+                        size_t scr_at = 0;
+                        StagedWaves<MixedExpertCache, ScrWave> waves(*bank, [&](int grp) -> std::optional<ScrWave> {
+                            ScrWave w;
+                            if (!stage_expert_wave(*bank, mi, scr_cold_ids, scr_cold_ptrs, scr_half, grp, scr_at, w)) return std::nullopt;
+                            return w;
+                        });
+                        waves.begin();  // uploads while the resident experts compute
 
                         run_res_lot();
                         run_warm_ram_lot();
-                        if (n_scr_waves > 0) {
-                            std::vector<int> wave_ids, wave_slots;
-                            wave_ids.reserve(size_t(scr_half));
-                            wave_slots.reserve(size_t(scr_half));
-                            for (size_t wi = 0; wi < n_scr_waves; ++wi) {
-                                const int grp = int(wi & 1u);
-                                MixedExpertCache::TransientScratchBatch next_scr{};
-                                if (wi + 1u < n_scr_waves) next_scr = stage_scr_wave(wi + 1u, int((wi + 1u) & 1u));
-                                const size_t beg = wi * size_t(scr_half);
-                                const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
-                                wave_ids.assign(scr_cold_ids.begin() + ptrdiff_t(beg),
-                                                scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
-                                wave_slots.resize(cnt);
-                                for (size_t i = 0; i < cnt; ++i) wave_slots[i] = cur_scr.slot_base + int(i);
-                                const auto t_g0 = prof_sw ? SwClock::now() : SwClock::time_point{};
-                                run_loaded_lot(cur_scr.up, cur_scr.down, wave_ids, wave_slots, scr_slots,
-                                               [&]() { bank->wait_transient_scratch(grp); });
-                                bank->release_transient_scratch(grp);
-                                if (prof_sw) sw_ram_gpu_ms += sw_ms(t_g0, SwClock::now());
-                                if (wi + 1u < n_scr_waves) cur_scr = next_scr;
-                            }
-                        }
+                        waves.run([&](const ScrWave & w, int grp) {
+                            const auto t_g0 = prof_sw ? SwClock::now() : SwClock::time_point{};
+                            run_loaded_lot(w.batch.up, w.batch.down, w.ids, w.slots, scr_slots,
+                                           [&]() { bank->wait_transient_scratch(grp); });
+                            if (prof_sw) sw_ram_gpu_ms += sw_ms(t_g0, SwClock::now());
+                        });
                         // Join CPU-lane offload BEFORE unpinning HostTier blocks!
                         finish_cpu_offload();
                         pin_guard.unpin_now();

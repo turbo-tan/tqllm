@@ -8,6 +8,7 @@
 #include "nemochonk_kernels.cuh"
 #include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
+#include "staged_waves.hpp"
 #include "tp_comm.hpp"
 
 #include <algorithm>
@@ -30,47 +31,6 @@ struct CpuLanePinGuard {
     ~CpuLanePinGuard() {
         if (bank && fetch && !fetched) bank->abort_cpu_lane_fetch(*fetch);
         if (bank) bank->release_host_tier_pins();
-    }
-};
-
-// Ensures any staged transient-scratch group (0 or 1) is waited on and released before HostTier pins are
-// dropped or the next wave/layer reuses the scratch bank, even on fallback (`!did_res_first`) or exceptions.
-struct TransientScratchGuard {
-    MixedExpertCache * cache = nullptr;
-    bool active[2] = {false, false};
-    explicit TransientScratchGuard(MixedExpertCache * c) noexcept : cache(c) {}
-    TransientScratchGuard(const TransientScratchGuard &) = delete;
-    TransientScratchGuard & operator=(const TransientScratchGuard &) = delete;
-    TransientScratchGuard(TransientScratchGuard &&) = delete;
-    TransientScratchGuard & operator=(TransientScratchGuard &&) = delete;
-    void mark_staged(int g) noexcept {
-        if (g == 0 || g == 1) active[g] = true;
-    }
-    void release(int g) {
-        if (g != 0 && g != 1) return;
-        active[g] = false;
-        if (cache) cache->release_transient_scratch(g);
-    }
-    void release_all() {
-        for (int g = 0; g < 2; ++g) {
-            if (!active[g]) continue;
-            active[g] = false;
-            if (cache) {
-                cache->wait_transient_scratch(g);
-                cache->release_transient_scratch(g);
-            }
-        }
-    }
-    ~TransientScratchGuard() {
-        if (!cache || (!active[0] && !active[1])) return;
-        for (int g = 0; g < 2; ++g) {
-            if (!active[g]) continue;
-            active[g] = false;
-            try {
-                cache->wait_transient_scratch(g);
-                cache->release_transient_scratch(g);
-            } catch (...) {}
-        }
     }
 };
 
@@ -509,15 +469,15 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
         }
         const int scr_slots = (bank->host_tier() && bank->bank_ready(mi)) ? bank->transient_scratch_slots() : 0;
         const int scr_half = scr_slots / 2;
-        int scr_wave_seq = 0;
+        int scr_group = 0;  // the scratch half the next wave goes to
 
         auto launch_gpu_scratch_waves = [&](const std::vector<size_t> & gpu_u) {
             if (gpu_u.empty() || scr_half <= 0) return;
-            TransientScratchGuard scr_guard{bank.get()};
-            const size_t n_waves = (gpu_u.size() + size_t(scr_half) - 1u) / size_t(scr_half);
-            auto stage_wave = [&](size_t wi, int grp) -> MixedExpertCache::TransientScratchBatch {
-                const size_t beg = wi * size_t(scr_half);
-                const size_t cnt = std::min(size_t(scr_half), gpu_u.size() - beg);
+            struct Wave { MixedExpertCache::TransientScratchBatch batch; size_t beg, cnt; };
+            size_t staged = 0;
+            StagedWaves<MixedExpertCache, Wave> waves(*bank, [&](int grp) -> std::optional<Wave> {
+                if (staged >= gpu_u.size()) return std::nullopt;
+                const size_t beg = staged, cnt = std::min(size_t(scr_half), gpu_u.size() - beg);
                 std::vector<int> we;
                 std::vector<const char *> wp;
                 std::vector<uint8_t> wrm;
@@ -531,43 +491,27 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                     wp.push_back(fetch.ptrs[u]);
                     if (has_rm) wrm.push_back(u < fetch.ptr_row_major.size() ? fetch.ptr_row_major[u] : 0u);
                 }
-                return bank->stage_transient_scratch(mi, we, wp, grp, has_rm ? wrm.data() : nullptr);
-            };
-            int cur_grp = (scr_wave_seq++) & 1;
-            MixedExpertCache::TransientScratchBatch cur_b = stage_wave(0, cur_grp);
-            scr_guard.mark_staged(cur_grp);
-            for (size_t wi = 0; wi < n_waves; ++wi) {
-                const int grp = cur_grp;
-                int next_grp = 0;
-                MixedExpertCache::TransientScratchBatch next_b{};
-                if (wi + 1u < n_waves) {
-                    next_grp = (scr_wave_seq++) & 1;
-                    next_b = stage_wave(wi + 1u, next_grp);
-                    scr_guard.mark_staged(next_grp);
-                }
-                const size_t beg = wi * size_t(scr_half);
-                const size_t cnt = std::min(size_t(scr_half), gpu_u.size() - beg);
+                staged += cnt;
+                return Wave{bank->stage_transient_scratch(mi, we, wp, grp, has_rm ? wrm.data() : nullptr), beg, cnt};
+            }, scr_group);
+            waves.run([&](const Wave & w, int grp) {
                 std::vector<int> w_slots, w_asg;
-                w_slots.reserve(cnt * size_t(n));
-                w_asg.reserve(cnt * size_t(n));
-                for (size_t i = 0; i < cnt; ++i) {
-                    const int slot = cur_b.slot_base + int(i);
-                    for (int a : asgs_of_u[gpu_u[beg + i]]) {
+                w_slots.reserve(w.cnt * size_t(n));
+                w_asg.reserve(w.cnt * size_t(n));
+                for (size_t i = 0; i < w.cnt; ++i) {
+                    const int slot = w.batch.slot_base + int(i);
+                    for (int a : asgs_of_u[gpu_u[w.beg + i]]) {
                         w_slots.push_back(slot);
                         w_asg.push_back(a);
                     }
                 }
                 bank->wait_transient_scratch(grp);
-                project_2mat_experts_dedup(cur_b.up, cur_b.down, expert_lat_h, w_slots, w_asg, K,
+                project_2mat_experts_dedup(w.batch.up, w.batch.down, expert_lat_h, w_slots, w_asg, K,
                                            pinned_dmap_gu, pinned_dmap_dn, pinned_slots + dmap_off,
                                            pinned_asg + dmap_off, expert_down_b, dmap_off);
                 dmap_off += int(w_asg.size());
-                scr_guard.release(grp);
-                if (wi + 1u < n_waves) {
-                    cur_b = next_b;
-                    cur_grp = next_grp;
-                }
-            }
+            });
+            scr_group = waves.next_group();
             (void)cudaStreamQuery(s());
             if (bank_miss_stream) (void)cudaStreamQuery(bank_miss_stream);
         };
@@ -1157,13 +1101,13 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         lot_cold_ids = gpu_cold_uniq;
                     }
 
-                    auto stage_scr_wave = [&](size_t wi, int grp) -> MixedExpertCache::TransientScratchBatch {
-                        const size_t beg = wi * size_t(scr_half);
-                        const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
-                        std::vector<int> we(scr_cold_ids.begin() + ptrdiff_t(beg), scr_cold_ids.begin() + ptrdiff_t(beg + cnt));
-                        std::vector<const char *> wp(scr_cold_ptrs.begin() + ptrdiff_t(beg), scr_cold_ptrs.begin() + ptrdiff_t(beg + cnt));
-                        return bank->stage_transient_scratch(mi, we, wp, grp);
-                    };
+                    using ScrWave = ExpertWave<MixedExpertCache>;
+                    size_t scr_staged = 0;
+                    StagedWaves<MixedExpertCache, ScrWave> scr_waves(*bank, [&](int grp) -> std::optional<ScrWave> {
+                        ScrWave w;
+                        if (!stage_expert_wave(*bank, mi, scr_cold_ids, scr_cold_ptrs, scr_half, grp, scr_staged, w)) return std::nullopt;
+                        return w;
+                    });
 
                     auto run_expert_lot = [&](const std::vector<int> & lot_experts, bool protect) -> bool {
                         if (lot_experts.empty()) return true;
@@ -1180,39 +1124,20 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                     };
 
                     did_res_first = true;
-                    const size_t n_scr_waves = scr_cold_ids.empty() ? 0u : (scr_cold_ids.size() + size_t(scr_half) - 1u) / size_t(scr_half);
-                    MixedExpertCache::TransientScratchBatch cur_scr{};
-                    TransientScratchGuard scr_guard{bank.get()};
-                    if (n_scr_waves > 0) {
-                        cur_scr = stage_scr_wave(0, 0);
-                        scr_guard.mark_staged(0);
-                    }
+                    scr_waves.begin();  // uploads while the resident experts compute
 
                     if (!res_uniq.empty()) {
                         if (!run_expert_lot(res_uniq, false)) did_res_first = false;
                     }
-                    if (did_res_first && n_scr_waves > 0) {
-                        for (size_t wi = 0; wi < n_scr_waves; ++wi) {
-                            const int grp = int(wi & 1u);
-                            MixedExpertCache::TransientScratchBatch next_scr{};
-                            if (wi + 1u < n_scr_waves) {
-                                const int next_grp = int((wi + 1u) & 1u);
-                                next_scr = stage_scr_wave(wi + 1u, next_grp);
-                                scr_guard.mark_staged(next_grp);
-                            }
-                            const size_t beg = wi * size_t(scr_half);
-                            const size_t cnt = std::min(size_t(scr_half), scr_cold_ids.size() - beg);
+                    if (did_res_first) {
+                        scr_waves.run([&](const ScrWave & w, int grp) {
                             std::vector<int> slot_of(size_t(E), -1);
-                            for (size_t i = 0; i < cnt; ++i) slot_of[size_t(scr_cold_ids[beg + i])] = cur_scr.slot_base + int(i);
+                            for (size_t i = 0; i < w.ids.size(); ++i) slot_of[size_t(w.ids[i])] = w.slots[i];
                             bank->wait_transient_scratch(grp);
                             upload_lot_slots(slot_of, scr_slots);
-                            project_2mat_experts_gemm(cur_scr.up, cur_scr.down, expert_lat_h, expert_ids,
+                            project_2mat_experts_gemm(w.batch.up, w.batch.down, expert_lat_h, expert_ids,
                                                       n, K, scr_slots, expert_down_b, lot_h_counts.data());
-                            scr_guard.release(grp);
-                            if (wi + 1u < n_scr_waves) cur_scr = next_scr;
-                        }
-                    } else if (n_scr_waves > 0) {
-                        scr_guard.release_all();
+                        });
                     }
                     const int rem_blocks = host_tier_enabled_in_bank && host_tier
                         ? std::max(0, host_tier->class_active_blocks(mi) - int(async_cpu_guard.ext_blocks.size()))

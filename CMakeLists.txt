@@ -292,6 +292,9 @@ target_include_directories(test-prefill-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 add_test(NAME prefill-plan COMMAND test-prefill-plan)
 # the bank arithmetic both expert-bank engines share (src/experts/expert_bank_plan.hpp): a device byte budget and the
 # measured routing spread of each layer -> per-layer expert slots, and the ledger that borrows bank bytes for a prefill
+add_executable(test-staged-waves tests/staged_waves.cpp)
+add_test(NAME staged-waves COMMAND test-staged-waves)
+set_tests_properties(staged-waves PROPERTIES LABELS cpu)
 add_executable(test-expert-bank-plan tests/expert_bank_plan.cpp)
 target_include_directories(test-expert-bank-plan PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME expert_bank_plan COMMAND test-expert-bank-plan)
