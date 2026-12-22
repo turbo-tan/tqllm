@@ -4,24 +4,50 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <vector>
 
 namespace tqllm {
-// cudaMemGetInfo corrected for unified memory (device_free.hpp); 0 on error
-inline size_t device_free_bytes(size_t * total_out = nullptr) {
-    size_t fr = 0, tot = 0;
-    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { cudaGetLastError(); fr = tot = 0; }
-    int dev = 0, integrated = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
-    std::string text;
-    if (integrated) { std::ifstream mi("/proc/meminfo"); text.assign(std::istreambuf_iterator<char>(mi), std::istreambuf_iterator<char>()); }
-    if (total_out) *total_out = tot;
-    return usable_free_bytes(fr, tot, integrated != 0, text);
+namespace detail {
+struct NvmlApi {
+    void * lib = nullptr;
+    int (*get_handle)(const char *, void **) = nullptr;
+    int (*get_procs_v3)(void *, unsigned int *, void *) = nullptr;
+    int (*get_procs_v2)(void *, unsigned int *, void *) = nullptr;
+    int (*get_memory)(void *, void *) = nullptr;
+    bool ok = false;
+    NvmlApi() {
+        lib = os::load_library("libnvidia-ml.so.1");
+        if (!lib) lib = os::load_library("nvml.dll");
+        if (!lib) return;
+        auto init = reinterpret_cast<int (*)()>(os::library_symbol(lib, "nvmlInit_v2"));
+        if (!init) init = reinterpret_cast<int (*)()>(os::library_symbol(lib, "nvmlInit"));
+        get_handle = reinterpret_cast<int (*)(const char *, void **)>(
+            os::library_symbol(lib, "nvmlDeviceGetHandleByPciBusId_v2"));
+        get_procs_v3 = reinterpret_cast<int (*)(void *, unsigned int *, void *)>(
+            os::library_symbol(lib, "nvmlDeviceGetComputeRunningProcesses_v3"));
+        get_procs_v2 = reinterpret_cast<int (*)(void *, unsigned int *, void *)>(
+            os::library_symbol(lib, "nvmlDeviceGetComputeRunningProcesses_v2"));
+        if (!get_procs_v2) {
+            get_procs_v2 = reinterpret_cast<int (*)(void *, unsigned int *, void *)>(
+                os::library_symbol(lib, "nvmlDeviceGetComputeRunningProcesses"));
+        }
+        get_memory = reinterpret_cast<int (*)(void *, void *)>(os::library_symbol(lib, "nvmlDeviceGetMemoryInfo"));
+        ok = init && get_handle && init() == 0;
+    }
+};
+inline const NvmlApi & nvml_api() { static const NvmlApi api; return api; }
+inline void * nvml_handle(int dev) {  // null when unavailable; asks no CUDA context
+    char pci[64] = {};
+    if (cudaDeviceGetPCIBusId(pci, sizeof(pci), dev) != cudaSuccess) { (void)cudaGetLastError(); return nullptr; }
+    void * handle = nullptr;
+    const auto & nvml = nvml_api();
+    return nvml.ok && nvml.get_handle(pci, &handle) == 0 ? handle : nullptr;
 }
+}  // namespace detail
 
 // Per-process GPU VRAM reported by NVML for this process on the active CUDA device (matching
 // `nvidia-smi --query-compute-apps=pid,used_gpu_memory`), or 0 when NVML / per-process accounting is unavailable.
@@ -31,40 +57,9 @@ inline size_t device_process_used_bytes() {
         (void)cudaGetLastError();
         return 0;
     }
-    char pci[64] = {};
-    if (cudaDeviceGetPCIBusId(pci, sizeof(pci), dev) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return 0;
-    }
-    struct NvmlApi {
-        void * lib = nullptr;
-        int (*get_handle)(const char *, void **) = nullptr;
-        int (*get_procs_v3)(void *, unsigned int *, void *) = nullptr;
-        int (*get_procs_v2)(void *, unsigned int *, void *) = nullptr;
-        bool ok = false;
-        NvmlApi() {
-            lib = os::load_library("libnvidia-ml.so.1");
-            if (!lib) lib = os::load_library("nvml.dll");
-            if (!lib) return;
-            auto init = reinterpret_cast<int (*)()>(os::library_symbol(lib, "nvmlInit_v2"));
-            if (!init) init = reinterpret_cast<int (*)()>(os::library_symbol(lib, "nvmlInit"));
-            get_handle = reinterpret_cast<int (*)(const char *, void **)>(
-                os::library_symbol(lib, "nvmlDeviceGetHandleByPciBusId_v2"));
-            get_procs_v3 = reinterpret_cast<int (*)(void *, unsigned int *, void *)>(
-                os::library_symbol(lib, "nvmlDeviceGetComputeRunningProcesses_v3"));
-            get_procs_v2 = reinterpret_cast<int (*)(void *, unsigned int *, void *)>(
-                os::library_symbol(lib, "nvmlDeviceGetComputeRunningProcesses_v2"));
-            if (!get_procs_v2) {
-                get_procs_v2 = reinterpret_cast<int (*)(void *, unsigned int *, void *)>(
-                    os::library_symbol(lib, "nvmlDeviceGetComputeRunningProcesses"));
-            }
-            ok = init && get_handle && (get_procs_v3 || get_procs_v2) && init() == 0;
-        }
-    };
-    static NvmlApi nvml;
-    if (!nvml.ok) return 0;
-    void * handle = nullptr;
-    if (nvml.get_handle(pci, &handle) != 0 || !handle) return 0;
+    const auto & nvml = detail::nvml_api();
+    void * handle = detail::nvml_handle(dev);
+    if (!handle) return 0;
     const unsigned int self_pid = static_cast<unsigned int>(os::process_id());
     constexpr unsigned long long kNotAvail = ~0ULL;
     if (nvml.get_procs_v3) {
@@ -113,6 +108,105 @@ inline size_t device_process_used_bytes() {
         }
     }
     return 0;
+}
+
+namespace detail {
+struct DeviceMemory { size_t free = 0, total = 0; };
+inline DeviceMemory device_memory() {  // cudaMemGetInfo corrected for unified memory (device_free.hpp); zeros on error
+    DeviceMemory m;
+    if (cudaMemGetInfo(&m.free, &m.total) != cudaSuccess) { cudaGetLastError(); m.free = m.total = 0; }
+    int dev = 0, integrated = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+    std::string text;
+    if (integrated) { std::ifstream mi("/proc/meminfo"); text.assign(std::istreambuf_iterator<char>(mi), std::istreambuf_iterator<char>()); }
+    m.free = usable_free_bytes(m.free, m.total, integrated != 0, text);
+    return m;
+}
+// Where NVML does not list this process (a container has its own process ids, WSL lists none), its memory is what the card
+// lost since the ceiling was set: before this process's first allocation, so nothing is missed. The card's own count is read
+// on every card without starting CUDA there; a unified-memory GPU has none, and its free memory stands in.
+struct VramStart {
+    struct Card { size_t used = 0, free = 0; bool counted = false, read = false; };
+    std::mutex mu;
+    std::array<Card, 64> cards{};
+    static bool count(int dev, size_t & used) {
+        struct { unsigned long long total, free, used; } m{};
+        void * handle = nvml_handle(dev);
+        if (!handle || !nvml_api().get_memory || nvml_api().get_memory(handle, &m) != 0) return false;
+        used = size_t(m.used);
+        return true;
+    }
+    void read(int dev) {  // under mu
+        Card & c = cards[size_t(dev) % cards.size()];
+        if (c.read) return;
+        c.counted = count(dev, c.used);
+        if (!c.counted) c.free = device_memory().free;
+        c.read = true;
+    }
+    static VramStart & get() { static VramStart s; return s; }
+    static void before_first_allocation() {
+        int n = 0, now = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess || cudaGetDevice(&now) != cudaSuccess) { (void)cudaGetLastError(); return; }
+        auto & s = get();
+        std::lock_guard<std::mutex> lk(s.mu);
+        size_t used = 0;
+        for (int d = 0; d < std::min(n, int(s.cards.size())); ++d) if (d == now || count(d, used)) s.read(d);
+    }
+    size_t taken() {  // on the current device
+        constexpr size_t kContext = size_t(416) << 20;
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) (void)cudaGetLastError();
+        std::lock_guard<std::mutex> lk(mu);
+        read(dev);
+        const Card & c = cards[size_t(dev) % cards.size()];
+        if (size_t used = 0; c.counted && count(dev, used)) return used > c.used ? used - c.used : 0;
+        const size_t free = device_memory().free;
+        return (c.free > free ? c.free - free : 0) + kContext;  // asking for the free memory made the CUDA context
+    }
+};
+}  // namespace detail
+
+// This process's device memory on the current card.
+inline size_t process_vram_bytes() {
+    const size_t listed = device_process_used_bytes();
+    return listed ? listed : detail::VramStart::get().taken();
+}
+// What this process may still take under --vram-budget, whatever the card has free (no ceiling: no limit).
+inline size_t vram_room_bytes() {
+    const size_t ceiling = vram_ceiling();
+    return room_under(ceiling, ceiling ? process_vram_bytes() : 0);
+}
+// Throws when the ceiling has no room for `bytes`, else returns the room.
+inline size_t require_vram_room(size_t bytes, const char * what) {
+    const size_t room = vram_room_bytes();
+    if (bytes > room)  // "out of memory": the context fit tries a smaller one
+        throw std::runtime_error(std::string("out of memory: ") + what + " (--vram-budget " + std::to_string(vram_ceiling() >> 20) + " MiB)");
+    return room;
+}
+// Device memory a plan can count on: free on the card and under --vram-budget; the total likewise. 0 on error.
+inline size_t device_free_bytes(size_t * total_out = nullptr) {
+    const auto m = detail::device_memory();
+    if (total_out) *total_out = size_under_ceiling(m.total);
+    return std::min(m.free, vram_room_bytes());
+}
+
+// The same without the correction for unified memory: what cudaMemGetInfo says, under --vram-budget.
+inline size_t driver_free_bytes(size_t * total_out = nullptr) {
+    size_t fr = 0, tot = 0;
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { cudaGetLastError(); fr = tot = 0; }
+    if (total_out) *total_out = size_under_ceiling(tot);
+    return std::min(fr, vram_room_bytes());
+}
+
+// Gives the async allocator's cached blocks back to the device, so that device_free_bytes() counts them. Copies and kernels
+// must be done with them first (cudaDeviceSynchronize). dev < 0: the current device.
+inline cudaError_t trim_device_pool(int dev = -1) {
+    if (dev < 0)
+        if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) return e;
+    cudaMemPool_t pool = nullptr;
+    if (const cudaError_t e = cudaDeviceGetDefaultMemPool(&pool, dev); e != cudaSuccess) return e;
+    return cudaMemPoolTrimTo(pool, 0);
 }
 
 // Measure sustained pinned-host -> device PCIe H2D bandwidth (~15 ms on discrete GPUs).

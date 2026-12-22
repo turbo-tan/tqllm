@@ -1,4 +1,5 @@
 // Pure CPU tests for DeepSeek-V4.1 VRAM budget, bank borrowing, and hot-preserving prefill lot planning.
+#include "bank_loans.hpp"
 #include "ds41_plan.hpp"
 #include "ds41_swa_points.hpp"
 #include "expert_heat_policy.hpp"
@@ -205,24 +206,23 @@ void test_ledger_survives_moved_borrow() {
     using namespace tqllm;
     struct Borrow {
         std::unique_ptr<BankLedger> ledger;
-        std::shared_ptr<Ds41BorrowHot> hot = std::make_shared<Ds41BorrowHot>();
+        std::shared_ptr<BorrowedExperts> hot = std::make_shared<BorrowedExperts>();
     };
     std::vector<int> banks{0, 1, 2};
     std::map<int, std::vector<int>> reloaded;
     auto make = [&] {
         Borrow b;
-        Ds41BankHooks h;
+        BankLoanOps h;
         h.lru_layers = [&] { return banks; };
-        h.bank_bytes = [](int) { return size_t(100); };
         h.free_bytes = [&] { return size_t(1000) - banks.size() * 100; };
-        h.hot_residents = [](int l) { return std::vector<int>{l * 10, l * 10 + 1}; };
-        h.release_bank = [&](int l) { banks.erase(std::find(banks.begin(), banks.end(), l)); };
-        h.refill_cap = [](int) { return 3; };
-        h.reload = [&](int l, const std::vector<int> &experts) {
+        h.resident = [](int l) { return std::vector<int>{l * 10, l * 10 + 1}; };
+        h.release = [&](int l) { banks.erase(std::find(banks.begin(), banks.end(), l)); };
+        h.remember = [](int) { return size_t(3); };
+        h.refill = [&](int l, const std::vector<int> &experts) {
             reloaded[l] = experts;
-            return true;
+            return BankReturn::Loaded;
         };
-        b.ledger = std::make_unique<BankLedger>(ds41_ledger_ops(b.hot, std::move(h)));
+        b.ledger = std::make_unique<BankLedger>(borrow_ops(b.hot, h, [](int) { return size_t(100); }));
         return b;
     };
     Borrow session;

@@ -2,7 +2,7 @@
 #include "dev_alloc.cuh"
 #include "tqllm/model.hpp"
 #include "debug.hpp"
-#include "device_free.hpp"
+#include "device_free_cuda.hpp"
 #include "../../engine/fit_context.hpp"
 #include "../../models/qwen/qwen35/qwen35_rules.hpp"
 #include "dev_alloc.cuh"
@@ -71,6 +71,9 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
             }
             fr = tqllm::unified_free(fr, tot, avail, mfree);
         }
+        // WSL reads the card as full near the limit: there the engine's own allocations count here too
+        constexpr size_t kContext = size_t(416) << 20;
+        fr = std::min(fr, wsl ? room_under(vram_ceiling(), tqllm_cuda::dev_bytes() + kContext) : vram_room_bytes());
         if (tqllm::debug_on("memlog"))
             std::fprintf(stderr, "tqllm: fit measure: engine %.2f GB, driver free %.2f GB, total %.2f GB, before %.2f GB -> free %.2f GB\n",
                          double(tqllm_cuda::dev_bytes()) / 1e9, double(df) / 1e9, double(tot) / 1e9, double(used_before) / 1e9,
@@ -110,13 +113,13 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
         std::error_code ec;
         const uint64_t file_b = std::filesystem::file_size(path, ec);
         const bool host_auto_mb = opt.moe_host_mb < 0, cache_auto = opt.moe_cache_mb < 0;
-        const MoePlace mp = moe_auto_place(ec ? 0 : file_b, free0, opt.moe_host_mb, opt.moe_cache_mb, size_t(2) << 30, stage_layers, expert_mb);
+        const MoePlace mp = moe_auto_place(ec ? 0 : file_b, std::min(free0, vram_room_bytes()), opt.moe_host_mb, opt.moe_cache_mb, size_t(2) << 30, stage_layers, expert_mb);
         opt.moe_host_mb = mp.host_mb, opt.moe_cache_mb = mp.cache_mb;
         if (cache_auto) pool_floor = mp.floor_mb;
         if (moe && (host_auto_mb || (cache_auto && mp.cache_mb)))
             std::fprintf(stderr, "tqllm: fit: MoE experts in host memory %ld MiB%s, host-expert cache %ld MiB%s (%.2f GB free on the device)\n",
                          mp.host_mb, host_auto_mb ? " (--moe-host-mb auto)" : "", mp.cache_mb, cache_auto ? " (--moe-cache-mb auto)" : "",
-                         double(free0) / 1e9);
+                         double(std::min(free0, vram_room_bytes())) / 1e9);
     }
     const FitSetting asked{opt.kv_format(), ctx, long(opt.ubatch), long(opt.gemm_rows)};
     auto finish = [&](std::unique_ptr<Engine> en) {
@@ -318,7 +321,7 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
             // to the KV steps as before
             const size_t eb = user_embed ? 0 : short_embed;
             const size_t fr_m = fr + short_kv + short_head + eb;
-            if (loaded && short_kv && fr_m >= margin) {  // no int8 head (two-stage 4-bit head only): short_head 0
+            if (loaded && short_kv && fr >= kFreeSaturated && fr_m >= margin) {  // a reading of ~0 hides how much is missing; no int8 head (two-stage 4-bit head only): short_head 0
                 measuring = false;
                 host_ok = ctx;
                 probe_head = true, probe_embed = opt.embed_host;

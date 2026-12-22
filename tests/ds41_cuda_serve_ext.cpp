@@ -236,34 +236,34 @@ void test_vision_images_and_reuse(const std::string &iq_path) {
         auto &ds = static_cast<Ds41Cuda &>(*eng);
         check(eng->lend_device_memory(1) == 0, "lend_device_memory(1) lends 0 banks when VRAM is free");
         const int lent = eng->lend_device_memory(size_t(1) << 50);
-        check(lent > 0 && !ds.vision_lent.empty(), "lend_device_memory under huge ask releases expert banks");
+        check(lent > 0 && !ds.banks().lent().empty(), "lend_device_memory under huge ask releases expert banks");
         {
-            const int defer_layer = ds.vision_lent.begin()->first;
+            const int defer_layer = ds.banks().lent().begin()->first;
             const size_t saved_sb = ds.layer_slot_bytes[size_t(defer_layer)];
             const uint64_t drops_oom_before = ds.cache_stats().drops_oom;
             ds.layer_slot_bytes[size_t(defer_layer)] = std::numeric_limits<size_t>::max() / 2;
             eng->return_device_memory();
-            check(ds.vision_lent.count(defer_layer) == 1 && !ds.bank->bank_ready(defer_layer),
+            check(ds.banks().lent().count(defer_layer) == 1 && !ds.bank->bank_ready(defer_layer),
                   "return_device_memory defers lent bank when VRAM headroom is insufficient");
             check(ds.cache_stats().drops_oom == drops_oom_before,
                   "deferred return_device_memory never cannibalizes healthy banks");
             ds.layer_slot_bytes[size_t(defer_layer)] = saved_sb;
             eng->return_device_memory();
-            check(ds.vision_lent.empty() && ds.bank->bank_ready(defer_layer),
+            check(ds.banks().lent().empty() && ds.bank->bank_ready(defer_layer),
                   "follow-up return_device_memory rebuilds deferred bank once headroom returns");
             check(ds.cache_stats().drops_oom == drops_oom_before,
                   "follow-up return_device_memory preserves zero OOM bank drops");
-            // drain_idle() also refills any deferred vision_lent layers.
+            // drain_idle() also refills any deferred lent layers.
             const int lent2 = eng->lend_device_memory(size_t(1) << 50);
-            check(lent2 > 0 && !ds.vision_lent.empty(), "second lend_device_memory releases banks for drain_idle test");
+            check(lent2 > 0 && !ds.banks().lent().empty(), "second lend_device_memory releases banks for drain_idle test");
             eng->drain_idle();
-            check(ds.vision_lent.empty() && ds.bank->bank_ready(defer_layer),
-                  "drain_idle rebuilds deferred vision_lent banks");
-            // Zero-slot / unbankable vision_lent entries have nothing to refill and are erased immediately.
-            ds.vision_lent[ds.bank->layers()] = {0};
+            check(ds.banks().lent().empty() && ds.bank->bank_ready(defer_layer),
+                  "drain_idle rebuilds deferred lent banks");
+            // Zero-slot / unbankable lent entries have nothing to refill and are erased immediately.
+            ds.banks().add_lent(ds.bank->layers(), {0});
             eng->return_device_memory();
-            check(ds.vision_lent.empty(),
-                  "return_device_memory erases zero-slot vision_lent entries instead of deferring");
+            check(ds.banks().lent().empty(),
+                  "return_device_memory erases zero-slot lent entries instead of deferring");
         }
         eng->set_prompt_images(ims_one_alt);
         const auto t3_after_lend = eng->generate_spec(turn2, 6, -1, nullptr);
@@ -1011,7 +1011,7 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
                                         0, nullptr, false);
             eng->set_ignore_eos(true);
             auto &ds = static_cast<Ds41Cuda &>(*eng);
-            if (disable_graphs) ds.disable_decode_graphs = true;
+            if (disable_graphs) ds.set_decode_graphs_disabled(true);
             ds.spec_begin(gp, 1, 0);
             uint32_t cur = ds.spec_tokens(0).at(0);
             std::vector<uint32_t> toks = {cur};

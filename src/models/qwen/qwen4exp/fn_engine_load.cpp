@@ -185,8 +185,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // the request's borrow evicts banks for the difference and they refill after the prompt
     f.arena_prefill = std::max({f.arena_prefill, size_t(std::max(0L, options.tune.arena_mb)) << 20, tqllm::prefill_arena_bytes(f.chunk)});
     // decode needs far less than a layer-major prefill (one step's temporaries); the arena shrinks after each long prompt
-    size_t fr_dev = 0, tot_dev = 0;
-    const bool small_1slot = slots_.size() == 1 && cudaMemGetInfo(&fr_dev, &tot_dev) == cudaSuccess && tot_dev <= (size_t(17) << 30);
+    size_t tot_dev = 0;
+    (void) tqllm::driver_free_bytes(&tot_dev);
+    const bool small_1slot = slots_.size() == 1 && tot_dev && tot_dev <= (size_t(17) << 30);
     const int min_decode_mb = small_1slot ? (f.drafts == 0 && f.dflash.empty() ? 96 : 128) : 256;
     f.arena_decode = std::getenv("TQFN_ARENA_MB") ? f.arena.size : std::min(f.arena.size, size_t(std::max(min_decode_mb,
                      slots_.size() > 1 ? kArenaRowMb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0)) << 20);
@@ -219,8 +220,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     const auto & c = f.cp->config; auto & checkpoint = *f.cp; FnConfig & run = checkpoint.run; FnRuntime & rt = checkpoint.rt;
     // a 16 GB card without m16n8 MMA (V100) drafts with the checkpoint's MTP head even when a dflash= line is given:
     // DFlash2 costs it expert slots and speed there (should_load_dflash small_volta, measured 12-16)
-    const bool volta_16g = [] { size_t fr = 0, tot = 0; return !tqllm::has_mma_m16n8() && cudaMemGetInfo(&fr, &tot) == cudaSuccess &&
-                                                            tot <= (size_t(17) << 30); }();
+    const bool volta_16g = !tqllm::has_mma_m16n8() && tot_dev && tot_dev <= (size_t(17) << 30);
     const bool mtp_loaded = checkpoint.has_mtp && f.drafts > 0 &&
                             (f.dflash.empty() || !f.mtp.empty() || options.draft_keep_mtp || volta_16g);
     const uint64_t mtp_bytes = mtp_loaded ? checkpoint.mtp_bytes() : 0;
@@ -902,7 +902,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
       size_t probe_kv = 0;
       if (slots_.size() > 1) {
           rt.kv_capacity = kv_capacity_full;
-          { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+          { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
           const size_t before = tqllm::device_free_bytes();
           if (tqllm::debug_on("seqmem")) std::fprintf(stderr, "SEQMEM probe begin (capacity %d)\n", kv_capacity_full);
           {
@@ -911,7 +911,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               probe.mtp_experts = f.mtp_cache.get();
               auto pr = probe.step(std::vector<int>{1000}); ck(cudaDeviceSynchronize());
               if (f.mtp_cache) { (void) probe.mtp_batch(std::vector<int>{1000}, probe.res_keep->p); ck(cudaDeviceSynchronize()); }
-              { cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+              ck(tqllm::trim_device_pool());
               probe_kv = probe.kv_device_bytes();
               const size_t after = tqllm::device_free_bytes();
               measured_state = before > after ? before - after : 0;
@@ -946,7 +946,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           size_t extra = 0;  // what rebuilding the banks takes beyond the slots themselves (measured, not estimated)
           for (int round = 0; round < 3; ++round) {
               for (int l = 0; l < c.layers; ++l) f.cache->release_bank(l);
-              { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+              { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
               const size_t fr = tqllm::device_free_bytes();
               f.slots = tqllm::auto_expert_slots(fr, need + extra, per, c.experts);
               f.cache->set_layer_slots(std::vector<int>(size_t(c.layers), f.slots)); ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
@@ -1127,7 +1127,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
            run.prompt_cache = std::all_of(ranks, ranks + run.split->world(), [](uint8_t rank) { return rank != 0; });
            if (want && !run.prompt_cache) std::fprintf(stderr, "tqllm: --split layer: prompt cache off on all ranks (another rank declined it)\n");
        }
-       { size_t fr_a = 0, tot_a = 0; ck(cudaMemGetInfo(&fr_a, &tot_a));
+       { const size_t fr_a = tqllm::driver_free_bytes();
         if (!run.small_card && !std::getenv("TQFN_ARENA_MB") && fr_a >= (size_t(3) << 30))
             f.arena_decode = std::max(f.arena_decode, std::min(f.arena_prefill, size_t(512) << 20)); }
       if (f.arena.size != f.arena_decode) {  // start the first request as every later one: decode-sized arena, more room to borrow
@@ -1159,7 +1159,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     {   // the plan budget: what a prompt may plan with (device free + the expert banks), measured once with the pool trimmed and
         // rounded down to 256 MB, so the chunk / block a prompt length gets does not follow what earlier requests left in the
         // pool or in a partly refilled bank (a 100 MB difference flipped a 16K prompt between 3 x 6144 and 4 x 5120, F26)
-        cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0));
+        ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
         const size_t q = size_t(256) << 20;
         f.plan_budget = (tqllm::device_free_bytes() + f.cache->stats().device_bytes) / q * q;
         // the MTP bank a multi-chunk prompt drops before its trunk: it is a plan term, so take it here instead of from the

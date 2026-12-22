@@ -9,6 +9,8 @@
 #include "ds41_split.hpp"
 #include "ds41_swa_points.hpp"
 #include "engine.hpp"
+#include "bank_owner.hpp"
+#include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_runner.hpp"
 #include "gumbel_gpu.hpp"
@@ -143,11 +145,7 @@ struct Ds41PrefillWork {
         if (need_rows <= ckv_f16_cap_rows && ckv_f16) return ckv_f16;
         if (stream) ds41_check(cudaStreamSynchronize(stream), "growing layer-major ckv_f16 cache");
         const size_t need_bytes = size_t(need_rows) * size_t(head_dim) * sizeof(__half);
-        size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < need_bytes + kDs41AllocSlack) {
-            (void) cudaGetLastError();
-            return ckv_f16;
-        }
+        if (driver_free_bytes() < need_bytes + kDs41AllocSlack) return ckv_f16;
         void *p = nullptr;
         if (cudaMalloc(&p, need_bytes) != cudaSuccess) {
             (void) cudaGetLastError();
@@ -242,7 +240,7 @@ struct Ds41PrefillBorrow {
     std::unique_ptr<BankLedger> ledger;
     std::vector<uint8_t> is_borrowed;
     std::vector<int> unbuilt_borrowed;
-    std::shared_ptr<Ds41BorrowHot> hot = std::make_shared<Ds41BorrowHot>();  // shared with the ledger callbacks
+    std::shared_ptr<BorrowedExperts> hot = std::make_shared<BorrowedExperts>();  // shared with the ledger callbacks
     bool release_work_after = false;
 };
 
@@ -343,14 +341,11 @@ struct Ds41PrefillSession {
     std::vector<uint32_t> prompt;
     std::vector<Ds41PendingImage> images;
     std::vector<ImageSpanKey> image_keys;
-    uint32_t resume = 0;
-    size_t fresh = 0;
-    size_t offset = 0;
+    PrefillCursor cur;  // begin = the tokens the cache kept
     bool layer_major = false;
     int win_cap = 0;
     int super_cap = 0;
     int cand_stride = 0;
-    int widx = 0;
     std::chrono::steady_clock::time_point start;
     Ds41PrefillBorrow borrow;
 };
@@ -488,7 +483,8 @@ struct Ds41Cuda final : Engine {
     std::vector<float> mm_img_host;
     Ds41Allocation engram_skip;
     size_t engram_skip_cap = 0;
-    std::map<int, std::vector<int>> vision_lent;
+    BankOwner &banks();  // every loan of the expert banks: it drops the decode graphs that hold their pointers
+    std::unique_ptr<BankOwner> bank_owner;
     std::vector<float> host_logits;
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;
@@ -553,9 +549,16 @@ struct Ds41Cuda final : Engine {
     };
     std::vector<DecodeLayerGraphs> decode_graphs;
     PerLayerGraphRunner layer_graph_runner;
-    bool disable_decode_graphs = false;     // disabled on capture failure or by tests comparing graphed vs eager decode
     bool fail_next_graph_capture = false;   // tests: inject one graph capture error to verify eager fallback
     bool pos_ev_pending = false;
+    bool decode_graphs_disabled() const noexcept { return layer_graph_runner.disabled(); }
+    void set_decode_graphs_disabled(bool v) {
+        if (v) {
+            synchronize();
+            clear_decode_graphs();
+        }
+        layer_graph_runner.set_disabled(v);
+    }
     void clear_decode_graphs() noexcept {
         for (auto &dg : decode_graphs) dg = DecodeLayerGraphs{};
     }

@@ -30,8 +30,7 @@ struct KvBuf {
     // the pages are mapped outside the async pool: blocks the pool keeps after their free (a prefill's temporaries) go
     // back first (3090, 1.8K prompt with every expert resident: "out of memory: attention KV page" at 1.65 GB free)
     static bool trim_pool() {
-        cudaMemPool_t pool; if (cudaDeviceSynchronize() != cudaSuccess || cudaDeviceGetDefaultMemPool(&pool, 0) != cudaSuccess) return false;
-        return cudaMemPoolTrimTo(pool, 0) == cudaSuccess;
+        return cudaDeviceSynchronize() == cudaSuccess && tqllm::trim_device_pool() == cudaSuccess;
     }
     // most: the bytes a kept sequence may grow to (the slot context's rows; grow): VMM buffers reserve that address range
     // and map only n bytes of it

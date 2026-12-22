@@ -44,7 +44,7 @@ Long forms of short options: `-ctk` / `--cache-type-k`, `-ctv` / `--cache-type-v
 | `--monitor-port N` | the API port | serve the read-only dashboard on its own port |
 | `-fit on\|off` | on | fit the model, KV and buffers into GPU memory at load |
 | `-fitt MiB` | 768 (256 under WSL) | GPU memory to leave free after loading |
-| `--vram-budget MiB` | device capacity | hard per-process GPU memory ceiling for model, KV, scratch and expert slots |
+| `--vram-budget MiB` | device capacity | GPU memory this process may use, per card, for model, KV, scratch and expert slots; every CUDA engine plans inside it |
 | `-fitc N` | 4096 | smallest context per slot the fit may choose |
 | `-fitl on\|off` | on | on: the fit may pick KV codec / context / prefill buffers and announces them; off: refuse to start instead |
 | `-ub N` | engine default | prefill micro-batch rows |

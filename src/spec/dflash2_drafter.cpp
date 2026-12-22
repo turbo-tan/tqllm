@@ -1,3 +1,4 @@
+#include "device_free_cuda.hpp"
 #include "dflash2_drafter.hpp"
 
 #include "dequant.hpp"
@@ -328,8 +329,8 @@ void Dflash2Drafter::mm(const Mat & m, const __nv_bfloat16 * x, __nv_bfloat16 * 
     tqllm_cuda::bf16_to_h(x, xh_, int(need), s_);
     if (n > 64 && n <= 2048 && m.type != 1018 && m.type != GGML_FQ4 &&
         tqllm_cuda::Fp8Gemm::mxfp8_supported() && (m.cols % 32) == 0 && (m.rows % 16) == 0) {
-        size_t fr = 0, tot = 0;
-        const bool have_room = fp8_ || (cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr >= (size_t(1536) << 20));
+        const size_t fr = fp8_ ? 0 : tqllm::driver_free_bytes();
+        const bool have_room = fp8_ || fr >= (size_t(1536) << 20);
         if (have_room) {
             if (!fp8_) {
                 fp8_ = std::make_unique<tqllm_cuda::Fp8Gemm>();

@@ -83,6 +83,10 @@ cudaGraph_t capture_graph(cudaStream_t s, F && fn, const GraphAuxStream * aux = 
         if (have_orig) (void) cudaSetDevice(orig_dev);
         (void) cudaGetLastError();
     };
+    if (const cudaError_t pre_err = cudaGetLastError(); pre_err != cudaSuccess) {
+        throw GraphCaptureError(pre_err, std::string("graph capture (pre-existing error): ") +
+                                             cudaGetErrorString(pre_err));
+    }
     if (const cudaError_t e = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal); e != cudaSuccess) {
         (void) cudaGetLastError();
         throw GraphCaptureError(e, std::string("graph capture: ") + cudaGetErrorString(e));

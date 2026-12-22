@@ -1,4 +1,5 @@
 #pragma once
+#include "device_free_cuda.hpp"
 #include "hf_folder.hpp"
 // The qwen35 engine class (declarations; small and template methods inline). Definitions: qwen35.cpp (factory),
 // qwen35_load.cpp, qwen35_forward.cpp, qwen35_spec.cpp. Internal to src/models/qwen/qwen35/.
@@ -853,7 +854,7 @@ private:
         }
         return glru.insert(
             family, key, [&] { return tqllm::instantiate_graph(tqllm::capture_graph(stream, body)); },
-            [&] { size_t fr = 0, tot = 0; return graph_keep && cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < graph_keep; },
+            [&] { return graph_keep && tqllm::driver_free_bytes() < graph_keep; },
             [&] { cudaStreamSynchronize(stream); }, [this](cudaGraphExec_t g) { drop_graph(g); });
     }
     // verify graphs with the host KV tail: captured once, the staging copies' memcpy nodes kept and updated in place
@@ -877,7 +878,7 @@ private:
                     stage_graphs[x] = {g, stage_capture, stage_plan()};
                     return x;
                 },
-                [&] { size_t fr = 0, tot = 0; return graph_keep && cudaMemGetInfo(&fr, &tot) == cudaSuccess && fr < graph_keep; },
+                [&] { return graph_keep && tqllm::driver_free_bytes() < graph_keep; },
                 [&] { cudaStreamSynchronize(stream); }, [this](cudaGraphExec_t g) { drop_graph(g); });
         if (auto it = stage_graphs.find(e); it != stage_graphs.end()) {
             const auto s = stage_plan();

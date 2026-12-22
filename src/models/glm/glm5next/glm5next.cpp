@@ -5,7 +5,7 @@
 // Matrices go through the weight-format registry (Q8_0, Q6_K, Q2_K, IQ2_S, ...); tensors without a format
 // (F32 / BF16 / F16) run as FP32. TQLLM_DEBUG=glm_dump prints the per-stage sums glm-ref prints (`dump name-layer sum`).
 #include "debug.hpp"
-#include "device_free.hpp"
+#include "device_free_cuda.hpp"
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
 #include "engine.hpp"
@@ -512,15 +512,6 @@ private:
     bool stopped_ = false;
     size_t draft_bytes_ = 0;  // the drafter's device bytes, about (the prompt chunk is chosen before it loads)
     int mvcols_ = 1;          // the widest matvec a loaded format runs (BF16 scratch rows of a non-GEMM matvec)
-    static size_t mem_available() {
-        std::FILE * f = std::fopen("/proc/meminfo", "r");
-        if (!f) return 0;
-        char key[64]; unsigned long long kb = 0; size_t out = 0;
-        while (std::fscanf(f, "%63s %llu kB", key, &kb) == 2)
-            if (std::string(key) == "MemAvailable:") { out = size_t(kb) << 10; break; }
-        std::fclose(f);
-        return out;
-    }
     // device bytes per prompt-chunk row of the buffers alloc() sizes by the chunk (the same expressions)
     size_t chunk_row_bytes() const {
         const size_t d = size_t(heads_) * kda_dim_, H = size_t(H_), tk = size_t(topk_), ef = size_t(expert_ff_);
@@ -1026,9 +1017,7 @@ private:
             int dev = 0, integrated = 0;
             ck(cudaGetDevice(&dev));
             ck(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
-            size_t free = 0, total = 0;
-            ck(cudaMemGetInfo(&free, &total));
-            if (integrated) free = std::max(free, mem_available());  // a GB10's page cache is reclaimable
+            const size_t free = tqllm::device_free_bytes();
             size_t fixed = draft_bytes_;
             for (const auto & Y : L_) {  // the slots' recurrent state and latent / indexer caches, the FP16 GEMM image
                 if (Y.recurrent) fixed += slot_.size() * (size_t(heads_) * kda_dim_ * kda_dim_ + size_t(9) * heads_ * kda_dim_) * 4;
