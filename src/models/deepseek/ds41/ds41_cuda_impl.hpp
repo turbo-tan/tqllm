@@ -11,6 +11,7 @@
 #include "engine.hpp"
 #include "bank_owner.hpp"
 #include "device_free_cuda.hpp"
+#include "host_staging.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_runner.hpp"
 #include "gumbel_gpu.hpp"
@@ -104,20 +105,12 @@ struct Ds41PrefillWork {
     int *d_groups[2]{};
     size_t groups_cap[2]{};
 
-    int *h_meta[2]{};
-    size_t h_meta_cap[2]{};
-    cudaEvent_t meta_ev[2]{};
-    cudaEvent_t meta_done[2]{};
-    int *pinned_all_ids = nullptr;
-    __half *h_cpu_xh = nullptr;
-    size_t h_cpu_xh_cap = 0;
-    uint16_t *h_cpu_out = nullptr;
-    size_t h_cpu_out_cap = 0;
-    int *h_cpu_asg = nullptr;
-    size_t h_cpu_asg_cap = 0;
-    cudaEvent_t xh_done_ev = nullptr;
-    cudaEvent_t cpu_out_ev = nullptr;
-    bool cpu_out_pending = false;
+    StagedBlock<int> meta[2];
+    CopyFence meta_done[2];
+    PinnedArray<int> all_ids;           // [window, K] routed experts
+    StagedBlock<__half> cpu_xh;         // [window, H] activations read back for the CPU lane
+    StagedBlock<uint16_t> cpu_out;      // CPU lane results, and which assignment each row is (cpu_asg, same fence)
+    PinnedArray<int> cpu_asg;
 
     float *h = nullptr, *pre = nullptr, *post = nullptr, *comb = nullptr, *y = nullptr, *weights = nullptr;
     float *qr = nullptr, *kv = nullptr, *mix = nullptr, *route_scores = nullptr, *iw = nullptr;
@@ -169,70 +162,13 @@ struct Ds41PrefillWork {
         d_groups[buf] = static_cast<int *>(p);
         groups_cap[buf] = need;
     }
-    int *ensure_meta(int buf, size_t need) {
-        if (meta_ev[buf]) ds41_check(cudaEventSynchronize(meta_ev[buf]), "waiting for prefill metadata upload");
-        if (need > h_meta_cap[buf]) {
-            if (h_meta[buf]) cudaFreeHost(h_meta[buf]);
-            h_meta[buf] = nullptr;
-            h_meta_cap[buf] = 0;
-            ds41_check(cudaMallocHost(reinterpret_cast<void **>(&h_meta[buf]), need * sizeof(int)),
-                       "allocating pinned prefill metadata");
-            h_meta_cap[buf] = need;
-        }
-        return h_meta[buf];
-    }
-    __half *ensure_cpu_xh(size_t need) {
-        if (need > h_cpu_xh_cap) {
-            if (stream) ds41_check(cudaStreamSynchronize(stream), "growing layer-major CPU activation staging");
-            if (miss_stream) ds41_check(cudaStreamSynchronize(miss_stream), "growing layer-major CPU activation staging (miss)");
-            if (h_cpu_xh) cudaFreeHost(h_cpu_xh);
-            h_cpu_xh = nullptr;
-            h_cpu_xh_cap = 0;
-            ds41_check(cudaMallocHost(reinterpret_cast<void **>(&h_cpu_xh), need * sizeof(__half)),
-                       "allocating pinned layer-major CPU activations");
-            h_cpu_xh_cap = need;
-        }
-        return h_cpu_xh;
-    }
     void ensure_cpu_out(size_t need_asg, int H) {
-        const size_t need_elems = need_asg * size_t(H);
-        if (need_elems > h_cpu_out_cap || need_asg > h_cpu_asg_cap) {
-            if (cpu_out_pending && cpu_out_ev) {
-                ds41_check(cudaEventSynchronize(cpu_out_ev), "growing layer-major CPU output staging");
-                cpu_out_pending = false;
-            }
-            if (need_elems > h_cpu_out_cap) {
-                if (h_cpu_out) cudaFreeHost(h_cpu_out);
-                h_cpu_out = nullptr;
-                h_cpu_out_cap = 0;
-                ds41_check(cudaMallocHost(reinterpret_cast<void **>(&h_cpu_out), need_elems * sizeof(uint16_t)),
-                           "allocating pinned layer-major CPU outputs");
-                h_cpu_out_cap = need_elems;
-            }
-            if (need_asg > h_cpu_asg_cap) {
-                if (h_cpu_asg) cudaFreeHost(h_cpu_asg);
-                h_cpu_asg = nullptr;
-                h_cpu_asg_cap = 0;
-                ds41_check(cudaMallocHost(reinterpret_cast<void **>(&h_cpu_asg), need_asg * sizeof(int)),
-                           "allocating pinned layer-major CPU assignment IDs");
-                h_cpu_asg_cap = need_asg;
-            }
-        }
+        (void)cpu_out.take(need_asg * size_t(H), "deepseek41: CPU prefill outputs");
+        (void)cpu_asg.reserve(need_asg, "deepseek41: CPU prefill assignment IDs");
     }
     ~Ds41PrefillWork() {
         if (stream) cudaStreamSynchronize(stream);
         if (miss_stream) cudaStreamSynchronize(miss_stream);
-        if (pinned_all_ids) cudaFreeHost(pinned_all_ids);
-        if (h_cpu_xh) cudaFreeHost(h_cpu_xh);
-        if (h_cpu_out) cudaFreeHost(h_cpu_out);
-        if (h_cpu_asg) cudaFreeHost(h_cpu_asg);
-        if (xh_done_ev) cudaEventDestroy(xh_done_ev);
-        if (cpu_out_ev) cudaEventDestroy(cpu_out_ev);
-        for (int b = 0; b < 2; ++b) {
-            if (meta_done[b]) cudaEventDestroy(meta_done[b]);
-            if (meta_ev[b]) cudaEventDestroy(meta_ev[b]);
-            if (h_meta[b]) cudaFreeHost(h_meta[b]);
-        }
     }
 };
 
@@ -246,9 +182,6 @@ struct Ds41PrefillBorrow {
 
 struct Ds41PipeStreamFree {
     void operator()(cudaStream_t s) const { if (s) (void)cudaStreamDestroy(s); }
-};
-struct Ds41PipeEventFree {
-    void operator()(cudaEvent_t e) const { if (e) (void)cudaEventDestroy(e); }
 };
 
 struct Ds41SuperPrefillWork {
@@ -265,19 +198,16 @@ struct Ds41SuperPrefillWork {
     bool cand_in_vram = false;
     bool pipe_ready = false;
     int cand_bits_stride = 0;
-    int pipe_stripe_toks = 0;
-    size_t pipe_slot_bytes = 0;
     __half *ckv_f16 = nullptr;
     int ckv_f16_cap_rows = 0;
     std::vector<Ds41Allocation> dev_owned;
     // Large multi-GB super-window activation/metadata buffers stay pageable so long-context prefills
     // never mlock multi-GB slabs on top of HostExpertTier and starve the OS; only pinned_ids + small pipe_pin stay pinned.
     std::unique_ptr<uint8_t[], PageableFree> host_slab;
-    Ds41HostAllocation pinned_ids_slab;
-    Ds41HostAllocation h2d_pin_slab[2];
-    Ds41HostAllocation d2h_pin_slab[2];
-    Ds41HostAllocation tk_pin_slab[2];
-    Ds41HostAllocation row_pin_alt_slab;
+    PinnedArray<uint8_t> pinned_ids_slab;
+    StripedCopy h_up, h_down;   // the hidden states between host_slab and the card
+    StripedCopy topk_up;
+    StagedBlock<float> row_alt;  // embedding / Engram rows, in turn with Ds41Cuda::row_stage
 
     __half *whole_xh = nullptr;
     float *whole_y = nullptr;
@@ -304,15 +234,8 @@ struct Ds41SuperPrefillWork {
     int *tk_counts_host = nullptr;
     int *tk_ids_host = nullptr;
     uint8_t *cand_host = nullptr;
-    uint8_t *h2d_pin[2]{};
-    uint8_t *d2h_pin[2]{};
-    int *tk_pin[2]{};
-    size_t tk_pin_elems = 0;
-    float *row_pin_alt = nullptr;
-    size_t row_pin_alt_elems = 0;
 
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, Ds41PipeEventFree> pipe_ev_in_done, pipe_ev_in_free,
-        pipe_ev_out_ready, h2d_ev_s[2], d2h_ev_s[2], tk_pin_ev[2], row_ev[2];
+    CopyFence in_done, in_free, out_ready;  // dev_h_in filled / read, dev_h_out filled
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, Ds41PipeStreamFree> h2d_stream, d2h_stream;
 
     ~Ds41SuperPrefillWork() {
@@ -536,7 +459,7 @@ struct Ds41Cuda final : Engine {
     } expert_mt_guard;
     bool tiled_experts = false;
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream, mhc_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, rows_done, drip_t0, drip_t1, peer_wait_ev;
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, mhc_ready, mhc_done, pos_ev, drip_t0, drip_t1, peer_wait_ev;
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
     struct VerifyLayerGraphs {
         GraphSlot<uint64_t> pre[2];
@@ -730,20 +653,7 @@ struct Ds41Cuda final : Engine {
     std::unique_ptr<GumbelGpuSampler> gumbel_sampler;
     std::vector<int32_t> history;
     std::vector<float> host_rows;
-    Ds41HostAllocation pinned_rows;
-    size_t pinned_rows_cap = 0;
-    float *ensure_pinned_rows(size_t need) {
-        if (rows_done) ds41_check(cudaEventSynchronize(rows_done.get()), "waiting for prefill row upload");
-        if (need > pinned_rows_cap) {
-            pinned_rows.reset();
-            pinned_rows_cap = 0;
-            void *p = nullptr;
-            ds41_check(cudaMallocHost(&p, need * sizeof(float)), "allocating pinned prefill row buffer");
-            pinned_rows.reset(p);
-            pinned_rows_cap = need;
-        }
-        return static_cast<float *>(pinned_rows.get());
-    }
+    StagedBlock<float> row_stage;  // embedding / Engram rows on their way to the card
     std::vector<int> host_experts;
     std::vector<int> host_slots;
     Ds41Prof prof;

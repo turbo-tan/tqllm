@@ -726,7 +726,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const uint64_t prompt_host = tqllm::flashnext::prompt_host_bytes(uint64_t(prompt.size() + count), f_.tier_rows_per_token,
                                                                             f_.tier_kv_per_token, kv_host ? kv_keep : 0);
             // the prefill stream ring grows on first use: what it still lacks is kept too
-            const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_bytes));
+            const uint64_t ring_left = 2 * (f_.tier_ring_half - std::min<uint64_t>(f_.tier_ring_half, DecodeModel::stage().ring_half_bytes()));
             f_.fit_tier(tqllm::flashnext::host_tier_keep(prompt.size() > size_t(16384), prompt_host) + ring_left);
         }
         ck(tqllm::trim_device_pool());

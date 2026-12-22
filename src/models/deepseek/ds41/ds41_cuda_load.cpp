@@ -204,7 +204,6 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     make_stream(miss_stream, "creating expert miss CUDA stream");
     make_event(route_ev, "creating router CUDA event");
     make_event(pos_ev, "creating decode position CUDA event");
-    make_event(rows_done, "creating prefill row upload event");
     if (tp) {
         cudaEvent_t ev = nullptr;
         ds41_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming | cudaEventBlockingSync),

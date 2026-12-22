@@ -652,7 +652,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                 const size_t group_ints = size_t(slots_bank) * size_t(cap);
                 const int buf = int(slice_seq++ & 1u);
                 const size_t need_ints = 2u * size_t(slots_bank) + group_ints + size_t(a_batch) * 2;
-                int *meta = pf.ensure_meta(buf, need_ints);
+                int *meta = pf.meta[buf].take(need_ints, "deepseek41: prefill metadata");
                 pf.ensure_groups(buf, group_ints);
                 int *h_counts_gu = meta;
                 int *h_counts_dn = h_counts_gu + slots_bank;
@@ -693,8 +693,8 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                 ds41_check(cudaMemcpyAsync(pf.d_asg_of[buf], h_asg_of, size_t(a_batch) * sizeof(int),
                                           cudaMemcpyHostToDevice, m_s), "uploading expert assignment map");
                 if (m_s != e.s()) {
-                    ds41_check(cudaEventRecord(pf.meta_done[buf], m_s), "recording prefill metadata done event");
-                    ds41_check(cudaStreamWaitEvent(e.s(), pf.meta_done[buf], 0), "waiting for prefill metadata upload");
+                    pf.meta_done[buf].record(m_s, "deepseek41: prefill metadata upload");
+                    pf.meta_done[buf].before(e.s(), "deepseek41: prefill metadata upload");
                 }
                 if (first_slice) e.bank->wait_misses();
                 ds41_gather_rows_h(src_xh, pf.d_tok_of[buf], pf.batch_xh, a_batch, H, e.s());
@@ -830,7 +830,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                         }
                     }
                 }
-                ds41_check(cudaEventRecord(pf.meta_ev[buf], e.s()), "recording prefill metadata event");
+                pf.meta[buf].copied.record(e.s(), "deepseek41: prefill metadata");
                 e.lap(Ds41Prof::expert);
             };
             if (lot.size() == 1 && int(buckets[size_t(lot[0])].size()) > pf.batch_cap) {
@@ -880,11 +880,6 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
         for (size_t i = 0; i < cpu_cold_ids.size(); ++i)
             if (cpu_ptrs[i]) est_asgs += buckets[size_t(cpu_cold_ids[i])].size();
         if (est_asgs > 0) {
-            if (pf.cpu_out_pending && pf.cpu_out_ev) {
-                ds41_check(cudaEventSynchronize(pf.cpu_out_ev),
-                           "waiting for prior layer CPU prefill output upload");
-                pf.cpu_out_pending = false;
-            }
             pf.ensure_cpu_out(est_asgs, H);
             std::vector<HostTierCpuAssignment> cpu_asgs;
             cpu_asgs.reserve(est_asgs);
@@ -897,27 +892,25 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                 }
                 ++cpu_done_exp;
                 for (int a_glob : buckets[size_t(exp_id)]) {
-                    pf.h_cpu_asg[total_cpu_out] = a_glob;
+                    pf.cpu_asg.data()[total_cpu_out] = a_glob;
                     cpu_asgs.push_back({a_glob / K, total_cpu_out, exp_id, blk});
                     ++total_cpu_out;
                 }
             }
             if (xh_d2h_pending) {
-                ds41_check(cudaEventSynchronize(pf.xh_done_ev),
-                           "waiting for layer-major CPU activation D2H");
+                pf.cpu_xh.copied.wait("deepseek41: reading activations for the CPU lane");
                 xh_d2h_pending = false;
             }
             async_cpu_guard.exec = e.cpu_exec.get();
             e.cpu_exec->start_async_f16(e.layer_cpu_desc[size_t(local_layer)],
-                                        reinterpret_cast<const uint16_t *>(pf.h_cpu_xh), n_tokens,
-                                        std::move(cpu_asgs), pf.h_cpu_out);
+                                        reinterpret_cast<const uint16_t *>(pf.cpu_xh.host.data()), n_tokens,
+                                        std::move(cpu_asgs), pf.cpu_out.host.data());
         } else {
             for (int exp_id : cpu_cold_ids) cpu_fallback_ids.push_back(exp_id);
         }
     }
     if (xh_d2h_pending) {
-        ds41_check(cudaStreamWaitEvent(e.s(), pf.xh_done_ev, 0),
-                   "ordering unused layer-major CPU activation D2H");
+        pf.cpu_xh.copied.before(e.s(), "deepseek41: unused activations for the CPU lane");
         xh_d2h_pending = false;
     }
 
@@ -944,11 +937,11 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
         const size_t dev_cap = size_t(std::min(e.chunk, HostTierCpuExec::kMaxTokens)) * size_t(K);
         for (int off = 0; off < total_cpu_out; off += int(dev_cap)) {
             const int cnt = std::min<int>(int(dev_cap), total_cpu_out - off);
-            ds41_check(cudaMemcpyAsync(e.cpu_out_dev_b, pf.h_cpu_out + size_t(off) * size_t(H),
+            ds41_check(cudaMemcpyAsync(e.cpu_out_dev_b, pf.cpu_out.host.data() + size_t(off) * size_t(H),
                                        size_t(cnt) * size_t(H) * sizeof(uint16_t),
                                        cudaMemcpyHostToDevice, e.s()),
                        "uploading concurrent CPU prefill expert outputs");
-            ds41_check(cudaMemcpyAsync(e.cpu_asg_dev_ids, pf.h_cpu_asg + off,
+            ds41_check(cudaMemcpyAsync(e.cpu_asg_dev_ids, pf.cpu_asg.data() + off,
                                        size_t(cnt) * sizeof(int),
                                        cudaMemcpyHostToDevice, e.s()),
                        "uploading concurrent CPU prefill assignment IDs");
@@ -958,11 +951,7 @@ void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, 
                 ds41_weighted_scatter_add_bf16_f32(e.cpu_out_dev_b, e.cpu_asg_dev_ids, weights_dst, y_dst, cnt, H,
                                                    K, e.s());
         }
-        if (!pf.cpu_out_ev)
-            ds41_check(cudaEventCreateWithFlags(&pf.cpu_out_ev, cudaEventDisableTiming),
-                       "creating CPU prefill output event");
-        ds41_check(cudaEventRecord(pf.cpu_out_ev, e.s()), "recording CPU prefill output event");
-        pf.cpu_out_pending = true;
+        pf.cpu_out.copied.record(e.s(), "deepseek41: CPU prefill outputs");
         if (e.prof.on) {
             e.prof.chunk.cpu_experts += cpu_done_exp;
             e.prof.chunk.cpu_asgs += uint64_t(total_cpu_out);
@@ -1070,12 +1059,7 @@ Ds41PrefillWork &Ds41Cuda::ensure_prefill_work(int win_cap, int cand_stride) {
         w->mq_a_halfs = mq_a_bytes / sizeof(__half);
         dq_cur += mq_a_bytes;
     }
-    for (int b = 0; b < 2; ++b) {
-        ds41_check(cudaEventCreateWithFlags(&w->meta_ev[b], cudaEventDisableTiming), "creating prefill metadata event");
-        ds41_check(cudaEventCreateWithFlags(&w->meta_done[b], cudaEventDisableTiming), "creating prefill metadata done event");
-    }
-    ds41_check(cudaMallocHost(reinterpret_cast<void **>(&w->pinned_all_ids), size_t(win_cap) * K * sizeof(int)),
-               "allocating pinned layer-major routed IDs");
+    (void)w->all_ids.reserve(size_t(win_cap) * K, "deepseek41: allocating pinned routed IDs");
     w->buckets.resize(static_cast<size_t>(E));
     pf_work = std::move(w);
     return *pf_work;
@@ -1290,11 +1274,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             std::vector<int64_t> rows(static_cast<size_t>(n));
             for (int t = 0; t < n; ++t) rows[size_t(t)] = (has_img && img_mask[size_t(t)]) ? -1 : int64_t(ids[t]);
             const size_t emb_elems = size_t(n) * H;
-            float *emb_buf = ensure_pinned_rows(emb_elems);
+            float *emb_buf = row_stage.take(emb_elems, "deepseek41: prefill row upload");
             embedding.gather_f32(rows.data(), size_t(n), emb_buf, reference_quant);
             ds41_check(cudaMemcpyAsync(pf.y, emb_buf, emb_elems * sizeof(float),
                                       cudaMemcpyHostToDevice, s()), "uploading layer-major embeddings");
-            ds41_check(cudaEventRecord(rows_done.get(), s()), "recording layer-major embedding upload");
+            row_stage.copied.record(s(), "deepseek41: prefill row upload");
             if (has_img) inject_window_image_embeddings(pf_session.images, wpos, n, pf.y);
             ds41_broadcast_embed(pf.y, pf.h, hc, H, n, s());
             ds41_init_pre(pf.pre, hc, n, s());
@@ -1334,11 +1318,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
             if (next_pf_eng >= pf_engram_layers.size()) return;
             const int target_l = pf_engram_layers[next_pf_eng];
             // Launch 1..2 layers ahead so Engram NVMe reads overlap preceding layer GPU+CPU work while
-            // ensuring the prior rows_done upload has long since completed.
+            // ensuring the prior upload from `row_stage` has long since completed.
             if (target_l > cur_layer + 2) return;
             const int eidx = cfg.engram_index(target_l);
             const size_t eng_elems = size_t(n) * eng_w;
-            float *buf = ensure_pinned_rows(eng_elems);
+            float *buf = row_stage.take(eng_elems, "deepseek41: prefill row upload");
             const int64_t *layer_hashes = hashes.data() + size_t(eidx) * size_t(n) * size_t(eng_cols);
             engram_prefetch->start({{eidx, layer_hashes, size_t(n) * size_t(eng_cols), buf}}, reference_quant);
             prefetched_eidx = eidx;
@@ -1398,12 +1382,12 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                         prefetched_eidx = -1;
                         prefetched_eng_buf = nullptr;
                     } else {
-                        eng_buf = ensure_pinned_rows(eng_elems);
+                        eng_buf = row_stage.take(eng_elems, "deepseek41: prefill row upload");
                         engram.gather_f32(layer_hashes, size_t(n) * cols, eng_buf, reference_quant);
                     }
                     ds41_check(cudaMemcpyAsync(pf.q, eng_buf, eng_elems * sizeof(float),
                                               cudaMemcpyHostToDevice, s()), "uploading layer-major Engram rows");
-                    ds41_check(cudaEventRecord(rows_done.get(), s()), "recording layer-major Engram upload");
+                    row_stage.copied.record(s(), "deepseek41: prefill row upload");
                     const int eng_step = int(std::min<size_t>(size_t(n), eff_q / (size_t(hc + 1) * H)));
                     for (int d = 0; d < n; d += eng_step) {
                         const int nd = std::min(eng_step, n - d);
@@ -1415,11 +1399,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                     for (int d = 0; d < n; d += chunk) {
                         const int nd = std::min(chunk, n - d), count = nd * cols;
                         const size_t elems = size_t(count) * size_t(cfg.engram_head_dim);
-                        float *eng_buf = ensure_pinned_rows(elems);
+                        float *eng_buf = row_stage.take(elems, "deepseek41: prefill row upload");
                         engram.gather_f32(layer_hashes + size_t(d) * cols, count, eng_buf, reference_quant);
                         ds41_check(cudaMemcpyAsync(engram_input, eng_buf, elems * sizeof(float),
                                                   cudaMemcpyHostToDevice, s()), "uploading layer-major Engram rows");
-                        ds41_check(cudaEventRecord(rows_done.get(), s()), "recording layer-major Engram upload");
+                        row_stage.copied.record(s(), "deepseek41: prefill row upload");
                         project_with_dequant(w.engram.mat, engram_input, engram_output, nd, pre_dq);
                         ds41_engram_apply(pf.h + size_t(d) * hc * H, engram_output, w.engram_gate, hc, H, cfg.rms_eps, nd, s(),
                                           d_engram_skip ? d_engram_skip + d : nullptr);
@@ -1455,7 +1439,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                 project_with_half_in(w.router.mat, pf.y, pf.xh, pf.route_scores, n);
                 moe_common::route_sqrt_softplus(pf.route_scores, w.router_bias, pf.ids, pf.weights, E, K,
                                                 cfg.expert_weights_norm, cfg.expert_weights_scale, s(), n);
-                ds41_check(cudaMemcpyAsync(pf.pinned_all_ids, pf.ids, total_asg * sizeof(int),
+                ds41_check(cudaMemcpyAsync(pf.all_ids.data(), pf.ids, total_asg * sizeof(int),
                                           cudaMemcpyDeviceToHost, s()), "reading layer-major routed experts");
                 ds41_check(cudaEventRecord(route_ev.get(), s()), "recording prefill router event");
                 if (want_cpu_pf_xh) {
@@ -1464,14 +1448,11 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                         ds41_check(cudaStreamWaitEvent(d2h_s, route_ev.get(), 0),
                                    "ordering layer-major CPU activation D2H");
                     }
-                    ds41_check(cudaMemcpyAsync(pf.ensure_cpu_xh(size_t(n) * size_t(H)), pf.xh,
+                    ds41_check(cudaMemcpyAsync(pf.cpu_xh.take(size_t(n) * size_t(H), "deepseek41: reading activations for the CPU lane"), pf.xh,
                                                size_t(n) * size_t(H) * sizeof(__half),
                                                cudaMemcpyDeviceToHost, d2h_s),
                                "reading layer-major activations for CPU lane");
-                    if (!pf.xh_done_ev)
-                        ds41_check(cudaEventCreateWithFlags(&pf.xh_done_ev, cudaEventDisableTiming),
-                                   "creating layer-major CPU activation D2H event");
-                    ds41_check(cudaEventRecord(pf.xh_done_ev, d2h_s), "recording layer-major CPU activation D2H event");
+                    pf.cpu_xh.copied.record(d2h_s, "deepseek41: reading activations for the CPU lane");
                     xh_d2h_pending = true;
                 }
                 run_prefill_shared_expert_sublayer(*this, w, l, n, attn_chunk, pf);
@@ -1536,14 +1517,13 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
 
                 if (used_gpu_resident) {
                     if (xh_d2h_pending) {
-                        ds41_check(cudaStreamWaitEvent(s(), pf.xh_done_ev, 0),
-                                   "ordering unused layer-major CPU activation D2H");
+                        pf.cpu_xh.copied.before(s(), "deepseek41: unused activations for the CPU lane");
                         xh_d2h_pending = false;
                     }
                     moe_common::moe_sum(pf.down_b, pf.weights, cfg.n_expert_shared ? pf.y : nullptr, pf.y, K, H, s(), n);
                 } else {
                     run_prefill_routed_moe_lots(*this, l, local_layer, wpos, n, cached,
-                                                /*allow_cpu_lane=*/allow_window_cpu_lane, pf.pinned_all_ids,
+                                                /*allow_cpu_lane=*/allow_window_cpu_lane, pf.all_ids.data(),
                                                 pf.xh, pf.down_b, pf.y, pf.weights, pf, borrow, gate, xh_d2h_pending);
                 }
                 hc_post_window(pf.y, pf.h, pf.post, pf.comb, n);
@@ -1556,10 +1536,7 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         }
 
         gate.commit();
-        if (pf.cpu_out_pending) {
-            ds41_check(cudaEventSynchronize(pf.cpu_out_ev), "draining CPU prefill output upload");
-            pf.cpu_out_pending = false;
-        }
+        pf.cpu_out.copied.wait("deepseek41: CPU prefill outputs");
         if (cpu_exec) cpu_exec->park();
         if (hi < cfg.n_layer) {
             relay_buffers(outgoing, true, wpos, n, pf.h, pf.pre, pf.topk_counts, pf.topk_ids, pf.cand, pf.cand_stride);
@@ -1619,7 +1596,6 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
         clear_session_state();
         if (tp) tp->shutdown();
         const bool drained = drain_streams();
-        if (pf_work) pf_work->cpu_out_pending = false;
         if (!drained || tp) unusable = true;
         throw;
     }

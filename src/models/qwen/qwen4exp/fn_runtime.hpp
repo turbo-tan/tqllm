@@ -22,6 +22,7 @@ namespace tqllm { class TpComm; }
 #include "quant_kernels.cuh"
 #include "vision_kernels.cuh"
 #include "device_free_cuda.hpp"
+#include "host_staging.hpp"
 #include <cublas_v2.h>
 #include <algorithm>
 #include <chrono>

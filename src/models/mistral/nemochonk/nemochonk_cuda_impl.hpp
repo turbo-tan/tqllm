@@ -3,6 +3,7 @@
 #include "bank_owner.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
+#include "host_staging.hpp"
 #include "engine.hpp"
 #include "fp8_gemm.cuh"
 #include "gguf_mapped.hpp"
@@ -101,13 +102,11 @@ using NemoChonkAsyncAlloc = std::unique_ptr<void, NemoChonkAsyncFree>;
 using NemoChonkHostAlloc = std::unique_ptr<void, NemoChonkHostFree>;
 
 // Bounded 2-slot pinned host double-buffer for async H2D weight uploads.
-// Fences each slot with a cudaEventDisableTiming event so temporary std::vector source buffers
+// Fences each slot so temporary std::vector source buffers
 // can be reused/freed immediately after memcpy into the active pinned slot.
 struct NemoChonkPinnedDoubleBuffer {
     NemoChonkStagingCursor cursor;
-    std::array<NemoChonkHostAlloc, 2> slots;
-    struct EventDeleter { void operator()(cudaEvent_t e) const { if (e) cudaEventDestroy(e); } };
-    std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventDeleter>, 2> events;
+    std::array<StagedBlock<char>, 2> slots;
     cudaStream_t stream = nullptr;
     uint64_t flush_count = 0;
     uint64_t wait_count = 0;
@@ -116,27 +115,13 @@ struct NemoChonkPinnedDoubleBuffer {
         release();
         stream = st;
         cursor = NemoChonkStagingCursor(slot_bytes, align);
-        for (int b = 0; b < 2; ++b) {
-            void * p = nullptr;
-            if (cudaMallocHost(&p, cursor.slot_cap) != cudaSuccess) {
-                (void)cudaGetLastError();
-                release();
-                return false;
-            }
-            slots[size_t(b)].reset(p);
-            cudaEvent_t ev = nullptr;
-            if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
-                (void)cudaGetLastError();
-                release();
-                return false;
-            }
-            events[size_t(b)].reset(ev);
-        }
+        for (auto & b : slots)
+            if (!b.try_take(cursor.slot_cap)) { release(); return false; }
         return true;
     }
 
     bool active() const noexcept {
-        return slots[0] && slots[1] && events[0] && events[1] && stream != nullptr;
+        return slots[0].host && slots[1].host && stream != nullptr;
     }
 
     void stage_copy(void * dst_dev, const void * src_host, size_t bytes) {
@@ -152,16 +137,14 @@ struct NemoChonkPinnedDoubleBuffer {
         while (rem > 0) {
             const NemoChonkStagingStep step = cursor.next_slice(rem);
             if (step.flush_slot >= 0) {
-                nemochonk_check(cudaEventRecord(events[size_t(step.flush_slot)].get(), stream),
-                                "recording double-buffer upload fence");
+                slots[size_t(step.flush_slot)].copied.record(stream, "nemochonk: weight upload");
                 ++flush_count;
             }
             if (step.wait_slot >= 0) {
-                nemochonk_check(cudaEventSynchronize(events[size_t(step.wait_slot)].get()),
-                                "waiting on double-buffer upload fence");
+                slots[size_t(step.wait_slot)].copied.wait("nemochonk: weight upload");
                 ++wait_count;
             }
-            char * pinned = static_cast<char *>(slots[size_t(step.write_slot)].get()) + step.slot_offset;
+            char * pinned = slots[size_t(step.write_slot)].host.data() + step.slot_offset;
             std::memcpy(pinned, src, step.take_bytes);
             nemochonk_check(cudaMemcpyAsync(dst, pinned, step.take_bytes, cudaMemcpyHostToDevice, stream),
                             "uploading staged weights");
@@ -183,8 +166,7 @@ struct NemoChonkPinnedDoubleBuffer {
             (void)cudaStreamSynchronize(stream);
         }
         cursor.reset();
-        events = {};
-        slots = {};
+        for (auto & b : slots) b.reset();
         stream = nullptr;
     }
 
@@ -560,13 +542,10 @@ struct NemoChonkCuda final : Engine {
     struct EventFree { void operator()(cudaEvent_t ev) const { cudaEventDestroy(ev); } };
     struct BlasFree { void operator()(cublasHandle_t h) const { cublasDestroy(h); } };
     std::unique_ptr<std::remove_pointer_t<cudaStream_t>, StreamFree> stream, miss_stream;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev, cpu_out_ev, mtp_embed_ev;
-    std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> lot_slots_ev;
-    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> graph_pos_ev;
-    bool cpu_out_pending = false;
-    bool mtp_embed_pending = false;
-    bool graph_pos_pending = false;
-    std::array<bool, 2> lot_slots_pending{false, false};
+    std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> route_ev, sync_ev;
+    // the last upload from pinned_cpu_out / pinned_cpu_asg, mtp.pinned_embed, decode_graphs.pinned_pos, each half of pinned_slots
+    CopyFence cpu_out_up, mtp_embed_up{kSleepingWait}, graph_pos_up;
+    std::array<CopyFence, 2> lot_slots_up{CopyFence(kSleepingWait), CopyFence(kSleepingWait)};
     int lot_slots_buf = 0;
 
     struct DecodeGraphState {
@@ -777,8 +756,7 @@ struct NemoChonkCuda final : Engine {
     static constexpr int kX3DedupRing = 4;
     int * x3_dedup_groups_h = nullptr; // pinned [kX3DedupRing * E * kNemoChonkCpuSmallMax] (allocated iff any X3 experts)
     size_t x3_dedup_slice_ints = 0;
-    std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, kX3DedupRing> x3_dedup_ev;
-    std::array<bool, kX3DedupRing> x3_dedup_pending{};
+    std::array<CopyFence, kX3DedupRing> x3_dedup_up;
     uint32_t x3_dedup_seq = 0;
     std::vector<int> x3_dedup_counts, x3_dedup_cursor;
 
@@ -838,71 +816,32 @@ struct NemoChonkCuda final : Engine {
     // released automatically in detach_host_tier_from_bank() and ~NemoChonkCuda() so host-tier fit/rebalance
     // always observe full host RAM headroom).
     struct SuperStageCache {
-        template <typename T>
-        struct PinnedBuf {
-            NemoChonkHostAlloc mem;
-            size_t bytes = 0;
-            T * get() const noexcept { return static_cast<T *>(mem.get()); }
-            void reset() noexcept { mem.reset(); bytes = 0; }
-            bool ensure(size_t need_b, bool throw_on_fail, const char * what = nullptr) {
-                if (need_b == 0 || (bytes >= need_b && mem)) return true;
-                void * p = nullptr;
-                const cudaError_t err = cudaMallocHost(&p, need_b);
-                if (err != cudaSuccess || !p) {
-                    if (throw_on_fail) nemochonk_check(err != cudaSuccess ? err : cudaErrorMemoryAllocation, what);
-                    (void) cudaGetLastError();
-                    return false;
-                }
-                mem.reset(p);
-                bytes = need_b;
-                return true;
-            }
-        };
-
-        std::array<PinnedBuf<char>, 2> nvme;
-        std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> nvme_ev;
+        std::array<StagedBlock<char, kSleepingWait>, 2> nvme;
         size_t nvme_stride = 0;
         int nvme_cap = 0;
-
-        std::array<PinnedBuf<float>, 2> h_in, h_out;
-        std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 2> h_in_ev, h_out_ev;
-
-        PinnedBuf<int> pinned_ids;
-        std::array<PinnedBuf<int>, 4> h_meta;
-
-        PinnedBuf<__half> cpu_lat;
-        PinnedBuf<uint16_t> cpu_out;
-        PinnedBuf<int> cpu_asg;
-        std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> cpu_out_ev;
-
-        std::array<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>, 4> meta_ev;
-        std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree> embed_ev, pass_a_done_ev;
-        std::vector<std::unique_ptr<std::remove_pointer_t<cudaEvent_t>, EventFree>> sub_done_ev;
-
-        void release() noexcept {
-            for (int b = 0; b < 2; ++b) {
-                nvme_ev[size_t(b)].reset();
-                nvme[size_t(b)].reset();
-                h_in_ev[size_t(b)].reset();
-                h_out_ev[size_t(b)].reset();
-                h_in[size_t(b)].reset();
-                h_out[size_t(b)].reset();
-            }
-            for (int b = 0; b < 4; ++b) {
-                h_meta[size_t(b)].reset();
-                meta_ev[size_t(b)].reset();
-            }
-            nvme_stride = 0;
-            nvme_cap = 0;
-            pinned_ids.reset();
-            cpu_out_ev.reset();
-            cpu_lat.reset();
-            cpu_out.reset();
-            cpu_asg.reset();
-            embed_ev.reset();
-            pass_a_done_ev.reset();
-            sub_done_ev.clear();
+        bool nvme_holds(int cap, size_t stride) const noexcept {
+            return nvme[0].host && nvme[1].host && nvme_stride >= stride && nvme_cap >= cap;
         }
+
+        std::array<StagedBlock<float, kSleepingWait>, 2> h_in, h_out;
+        PinnedArray<int> pinned_ids;
+        std::array<StagedBlock<int, kSleepingWait>, 4> meta;
+
+        PinnedArray<__half> cpu_lat;
+        StagedBlock<uint16_t, kSleepingWait> cpu_out;  // and cpu_asg, same fence
+        PinnedArray<int> cpu_asg;
+
+        CopyFence embed{kSleepingWait}, pass_a_done;
+        std::vector<CopyFence> sub_done;  // router ids of each sub-chunk are in pinned_ids
+
+        void settle() noexcept {  // no copy uses this memory, or the device buffers it is copied to, any more
+            for (auto & b : nvme) b.copied.settle();
+            for (auto & b : h_in) b.copied.settle();
+            for (auto & b : h_out) b.copied.settle();
+            for (auto & b : meta) b.copied.settle();
+            cpu_out.copied.settle();
+        }
+        void release() noexcept { *this = SuperStageCache{}; }
     } sw_cache;
 
     // Setup helpers

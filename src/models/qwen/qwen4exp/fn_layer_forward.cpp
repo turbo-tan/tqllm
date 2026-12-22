@@ -880,14 +880,14 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     } else if (cache.split_bank_layout_misses()) {
         // Shared expert and hit experts run while the host prepares the cache and misses land on the miss stream.
         const int A = n * c.topk;
-        static PinnedInts ids_host; ids_host.need(size_t(2) * A);
+        static PinnedInts ids_host; ids_host.reserve(size_t(2) * A, "Flash-Next routed ids");
         // The routed ids go to the host on their own stream, so the default stream runs the FP16 input and the shared
         // expert during the copy instead of waiting on a copy-engine -> SM dependency.
         static cudaStream_t ids_stream = [] { cudaStream_t q = nullptr; ck(cudaStreamCreateWithFlags(&q, cudaStreamNonBlocking)); return q; }();
         static cudaEvent_t routed_done = [] { cudaEvent_t e; ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); return e; }();
         ck(cudaEventRecord(routed_done, nullptr)); ck(cudaStreamWaitEvent(ids_stream, routed_done, 0));
         const cudaStream_t cs = ids_stream;
-        ck(cudaMemcpyAsync(ids_host.p, routed.p, size_t(predict ? 2 : 1) * A * 4, cudaMemcpyDeviceToHost, cs));
+        ck(cudaMemcpyAsync(ids_host.data(), routed.p, size_t(predict ? 2 : 1) * A * 4, cudaMemcpyDeviceToHost, cs));
         static cudaEvent_t ids_ready = [] { cudaEvent_t e; ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); return e; }();
         // trellis layers without a fast CPU decoder (FNT, TQT2, TQT3) keep their misses on the GPU; TQT (306) runs in CpuMissPool when explicitly enabled
         const bool have_layout = cache.has_layout(layer);
@@ -919,7 +919,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         const auto xr_own = ffn_input_h(); const Device<__half> & xr = *xr_own;  // one FP16 copy of the FFN input for the shared and routed experts
         shared_expert(xr.p);
         ck(cudaEventSynchronize(ids_ready)); auto h1 = clk::now();
-        std::vector<int> routed_ids(ids_host.p, ids_host.p + A);
+        std::vector<int> routed_ids(ids_host.data(), ids_host.data() + A);
         // --exact off: tail skip (approximate; idea: Strata v0.1.42 route-tail-skip): a token's assignments of rank R or lower
         // get weight 0 (other weights unchanged) and point at the token's first choice (computed anyway), resident or not and
         // whatever the other rows route (decode_rules.hpp tail_skip_targets); an expert no row keeps is not copied.
@@ -930,15 +930,15 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             static uint64_t skipped = 0, seen = 0;
             static struct Report { ~Report() { std::printf("TAIL_SKIP assignments skipped %llu of %llu\n", (unsigned long long) skipped, (unsigned long long) seen); } } report;
             // the mask goes up from this layer's own pinned buffer (rewritten one step later, after this layer's routed-id sync)
-            static std::vector<PinnedInts> skip_host(c.layers + 1); auto & sk = skip_host[layer]; sk.need(size_t(A));
+            static std::vector<PinnedInts> skip_host(c.layers + 1); auto & sk = skip_host[layer]; sk.reserve(size_t(A), "Flash-Next skipped experts");
             int any = 0; seen += uint64_t(A);
-            for (int a = 0; a < A; ++a) { sk.p[a] = to[size_t(a)] >= 0; if (sk.p[a]) { routed_ids[size_t(a)] = to[size_t(a)]; ++skipped; any = 1; } }
-            skip_mask = sk.p;
+            for (int a = 0; a < A; ++a) { sk.data()[a] = to[size_t(a)] >= 0; if (sk.data()[a]) { routed_ids[size_t(a)] = to[size_t(a)]; ++skipped; any = 1; } }
+            skip_mask = sk.data();
             // the device mask is this layer's own buffer: the step's arena temporaries keep the same offsets with or without a skip
             static std::vector<std::pair<int *, size_t>> skip_dev(c.layers + 1); auto & sd = skip_dev[layer];
             if (any) {
                 if (sd.second < size_t(A)) { if (sd.first) ck(cudaFree(sd.first)); ck(cudaMalloc(reinterpret_cast<void **>(&sd.first), size_t(A) * 4)); sd.second = size_t(A); }
-                ck(cudaMemcpyAsync(sd.first, sk.p, size_t(A) * 4, cudaMemcpyHostToDevice, nullptr));
+                ck(cudaMemcpyAsync(sd.first, sk.data(), size_t(A) * 4, cudaMemcpyHostToDevice, nullptr));
                 tqllm_cuda::moe_skip_weights(weights.p, sd.first, n, c.topk, tqllm::flashnext::kTailSkipRenorm, nullptr);
             }
         }
@@ -949,7 +949,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         if (static FILE * dump = tqllm::debug_cstr("pred_dump") ? std::fopen(tqllm::debug_cstr("pred_dump"), "ab") : nullptr; dump && trunk) {
             const int32_t hdr[3] = {layer, n, predict ? A : 0}; std::fwrite(hdr, 4, 3, dump);
             std::fwrite(routed_ids.data(), 4, routed_ids.size(), dump);
-            if (predict) std::fwrite(ids_host.p + A, 4, size_t(A), dump);
+            if (predict) std::fwrite(ids_host.data() + A, 4, size_t(A), dump);
             std::fflush(dump);  // a server stopped by its scope keeps the whole trace
         }
         // TQFN_CPU_MISS: a non-resident expert goes to the CPU pool; its GPU assignment points at a resident expert of the
@@ -1005,12 +1005,12 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         }
         const auto slots = cache.prepare(layer, routed_ids); const auto & missed = cache.last_missed();
         require(cache.gate().fmt->has_expert_matvec(), "split expert path needs a grouped expert kernel");
-        static std::vector<PinnedInts> slot_host(c.layers + 1); auto & sh = slot_host[layer]; sh.need(size_t(3) * A);
+        static std::vector<PinnedInts> slot_host(c.layers + 1); auto & sh = slot_host[layer]; sh.reserve(size_t(3) * A, "Flash-Next expert slots");
         int hit_n = 0, miss_n = 0;
         for (int a = 0; a < A; ++a) {
-            sh.p[a] = slots[a];
-            sh.p[A + a] = missed[a] ? -1 : slots[a]; hit_n += !missed[a];
-            sh.p[2 * A + a] = missed[a] ? slots[a] : -1; miss_n += missed[a];
+            sh.data()[a] = slots[a];
+            sh.data()[A + a] = missed[a] ? -1 : slots[a]; hit_n += !missed[a];
+            sh.data()[2 * A + a] = missed[a] ? slots[a] : -1; miss_n += missed[a];
         }
         int * slots_p = nullptr, * hit_p = nullptr, * miss_p = nullptr;  // set from the parameter maps below
         auto h2 = clk::now();
@@ -1020,9 +1020,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             const int pf_k = tqllm::flashnext::prefetch_ranks(cp.rt.block_seqs).last;  // decode_rules.hpp prefetch_ranks
             std::vector<int> want; want.reserve(A);
             const int high = tqllm::flashnext::prefetch_ranks(cp.rt.block_seqs).high;  // ranks 1..high first, the rest only over stale or rarely used victims
-            for (int t = 0; t < n; ++t) for (int j = 0; j < std::min(high, c.topk); ++j) if (const int id = ids_host.p[A + t * c.topk + j]; !(cp.rt.cpu_owned && tqllm::flashnext::cpu_owned(layer + 1, id))) want.push_back(id);
+            for (int t = 0; t < n; ++t) for (int j = 0; j < std::min(high, c.topk); ++j) if (const int id = ids_host.data()[A + t * c.topk + j]; !(cp.rt.cpu_owned && tqllm::flashnext::cpu_owned(layer + 1, id))) want.push_back(id);
             cache.set_prefetch_strict(int(want.size()));
-            for (int t = 0; t < n; ++t) for (int j = high; j < std::min(pf_k, c.topk); ++j) if (const int id = ids_host.p[A + t * c.topk + j]; !(cp.rt.cpu_owned && tqllm::flashnext::cpu_owned(layer + 1, id))) want.push_back(id);
+            for (int t = 0; t < n; ++t) for (int j = high; j < std::min(pf_k, c.topk); ++j) if (const int id = ids_host.data()[A + t * c.topk + j]; !(cp.rt.cpu_owned && tqllm::flashnext::cpu_owned(layer + 1, id))) want.push_back(id);
             cache.prefetch(layer + 1, want, copy_stream);
         };
         const auto h3 = clk::now();
@@ -1041,7 +1041,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         Device<__half> ax(size_t(n) * c.topk * c.expert_ff);
         const bool dedup_gu = ep.dedup_gu, dedup_dn = ep.dedup_dn;
         constexpr int DS = tqllm_cuda::kDedupStride, DC = tqllm_cuda::kDedupCols;
-        static std::vector<PinnedInts> dedup_host(c.layers + 1); auto & dh = dedup_host[layer]; dh.need(size_t(5) * A * DS);
+        static std::vector<PinnedInts> dedup_host(c.layers + 1); auto & dh = dedup_host[layer]; dh.reserve(size_t(5) * A * DS, "Flash-Next merged experts");
         // The hits' SwiGLU and down projection run before the wait for the demand misses (each output row is one
         // assignment's own sum, so splitting the down launch into hit and miss groups is exact; +1.8 % 3090 5-chat)
         const bool split_down = dedup_dn && hit_n && miss_n;
@@ -1059,9 +1059,9 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 }
                 return g;
             };
-            if (dedup_gu) { groups[0] = build(0, dh.p, false); groups[1] = build(1, dh.p + A * DS, false); }
-            if (dedup_dn && !split_down) groups[2] = build(2, dh.p + 2 * A * DS, true);
-            if (split_down) { groups[3] = build(0, dh.p + 3 * A * DS, true); groups[4] = build(1, dh.p + 4 * A * DS, true); }
+            if (dedup_gu) { groups[0] = build(0, dh.data(), false); groups[1] = build(1, dh.data() + A * DS, false); }
+            if (dedup_dn && !split_down) groups[2] = build(2, dh.data() + 2 * A * DS, true);
+            if (split_down) { groups[3] = build(0, dh.data() + 3 * A * DS, true); groups[4] = build(1, dh.data() + 4 * A * DS, true); }
         }
         int * dmap[5] = {};
         const int A4 = (A + 3) / 4 * 4;
@@ -1074,11 +1074,11 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         {
             static std::vector<PinnedInts> map_host(c.layers + 1); auto & mh = map_host[layer];
             static std::vector<int> blob; blob.assign(size_t(used), -1);
-            for (int q = 0; q < 3; ++q) std::memcpy(blob.data() + size_t(q) * A4, sh.p + size_t(q) * A, size_t(A) * 4);
-            for (int q = 0; q < 5; ++q) if (groups[q]) std::memcpy(blob.data() + dpos[q], dh.p + size_t(q) * A * DS, size_t(groups[q]) * DS * 4);
+            for (int q = 0; q < 3; ++q) std::memcpy(blob.data() + size_t(q) * A4, sh.data() + size_t(q) * A, size_t(A) * 4);
+            for (int q = 0; q < 5; ++q) if (groups[q]) std::memcpy(blob.data() + dpos[q], dh.data() + size_t(q) * A * DS, size_t(groups[q]) * DS * 4);
             blob.resize((blob.size() + 3) / 4 * 4, -1);
-            mh.need(blob.size()); std::memcpy(mh.p, blob.data(), blob.size() * 4);
-            ck(cudaMemcpyAsync(maps.p, mh.p, blob.size() * 4, cudaMemcpyHostToDevice, nullptr));
+            mh.reserve(blob.size(), "Flash-Next expert maps"); std::memcpy(mh.data(), blob.data(), blob.size() * 4);
+            ck(cudaMemcpyAsync(maps.p, mh.data(), blob.size() * 4, cudaMemcpyHostToDevice, nullptr));
             slots_p = maps.p; hit_p = maps.p + A4; miss_p = maps.p + 2 * A4;
             for (int q = 0; q < 5; ++q) dmap[q] = maps.p + dpos[q];
         }
