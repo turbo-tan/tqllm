@@ -4,10 +4,14 @@
     Apple Silicon: the packaged Metal server. Linux + NVIDIA: the packaged CUDA tqserve (pip), else the Docker image (or
     --native PATH/tqserve); the driver is checked first (580+). The model is picked
     by the card's memory (Qwen3.8-27B TQ3_4S-v2 on 20 GB+, TQ_S below), or Qwen3.8 Flash-Next with --flash-next.
+    In a terminal, when the server has to start and no --model is given, tqllm lists the models already downloaded
+    (with the drafter found beside each) and the default; the pick is remembered as the next default.
 tqllm pull [--qsa | --flash-next]       download them only
+tqllm models                             list the downloaded models (the same list the picker shows)
 tqllm claude | codex | opencode [--port N] [--native PATH] [args]
                                          start a coding agent pointed at the server; starts the server first when none
-                                         answers on the port (it keeps running: tqllm stop)
+                                         answers on the port (it keeps running: tqllm stop); in a terminal it
+                                         asks which downloaded model to serve first
 tqllm stop                               stop the server tqllm started, --port N for another port (its log: ~/.cache/tqllm/server.log)
 tqllm doctor                             check this machine: NVIDIA driver (580+), libcuda, the packaged tqserve, the CUDA
                                          libraries from pip, GPU memory, disk space for models
@@ -16,6 +20,7 @@ tqserve [options]                        the packaged server itself (tqserve --h
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -312,6 +317,8 @@ def linux_command(args, vram=None, native=None, download=None):
         rel = [str(d / a) if i % 2 and not a.startswith("-") else a for i, a in enumerate(model_args)]
         return [native] + rel + out
     rel = ["/models/" + a if i % 2 and not a.startswith("-") else a for i, a in enumerate(model_args)]
+    pre = str(d) + os.sep  # a model picked from the cache: its host path as the container sees it
+    out = ["/models/" + a[len(pre):] if a.startswith(pre) else a for a in out]
     if not has_option(out, "--host"):
         out += ["--host", "0.0.0.0"]
     if not has_option(out, "--port"):
@@ -361,16 +368,185 @@ def serve_args(args, ram=None, download=fetch, exists=remote_exists):
     return out
 
 
+# The model picker (#298): what is in the models folder, the drafter beside each model, the last choice
+DRAFT_MARKS = ("dflash", "draft", "assistant", "mtp")  # a name token with one of these marks a drafter
+NOT_MODELS = ("tokenizer", "mmproj")  # helper GGUFs (Flash-Next tokenizer, vision projectors), never served alone
+SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+
+
+def draft_base(name):
+    """The name tokens before the drafter mark (Qwen4-35B-A3B-DFlash2 -> Qwen4-35B-A3B), or None for a model."""
+    toks = name.split("-")
+    for i, t in enumerate(toks):
+        if any(m in t.lower() for m in DRAFT_MARKS):
+            return "-".join(toks[:i])
+    return None
+
+
+def mlx_folder(p):
+    return (p / "config.json").is_file() and any(p.glob("*.safetensors"))
+
+
+def cached_models(d=None):
+    """Targets in the models folder: GGUF files (a split one once, by its first part) and MLX model folders
+    (config.json + *.safetensors), each {name, path, size, drafter}; the drafter is the one whose name before its
+    DFlash2 / assistant mark is the longest prefix of the model's name (same folder first). Sorted by name."""
+    d = d or models_dir()
+    found = []  # (name, path, size)
+    if not d.is_dir():
+        return []
+    for root, dirs, files in os.walk(d):
+        r = Path(root)
+        dirs[:] = sorted(x for x in dirs if not x.startswith("."))
+        for x in [x for x in dirs if mlx_folder(r / x)]:  # checked here: os.walk does not enter a symlinked folder
+            dirs.remove(x)
+            found.append((x, r / x, sum(f.stat().st_size for f in (r / x).rglob("*") if f.is_file())))
+        for f in sorted(files):
+            if not f.endswith(".gguf") or any(x in f.lower() for x in NOT_MODELS):
+                continue
+            m = SPLIT.search(f)
+            if m and m.group(1) != "00001":
+                continue
+            stem = f[:m.start()] if m else f[:-5]
+            parts = [r / x for x in files if SPLIT.sub("", x) == stem and SPLIT.search(x)] if m else [r / f]
+            found.append((f if not m else stem + ".gguf", r / f, sum(p.stat().st_size for p in parts)))
+    drafters = [(draft_base(Path(n).stem if n.endswith(".gguf") else n), p) for n, p, _ in found]
+    drafters = [(b, p) for b, p in drafters if b]
+    out = []
+    for name, path, size in found:
+        stem = name[:-5] if name.endswith(".gguf") else name
+        if draft_base(stem) is not None:
+            continue
+        fits = [(len(b), p.parent == path.parent, p) for b, p in drafters if stem == b or stem.startswith(b + "-")]
+        best = max(fits, key=lambda x: x[:2])[2] if fits else None
+        out.append({"name": name, "path": path, "size": size, "drafter": best})
+    return sorted(out, key=lambda e: e["name"].lower())
+
+
+def last_choice_file():
+    return state_dir() / "last_model.json"
+
+
+def last_choice():
+    """The remembered pick: a model path that still exists, "default", or None."""
+    try:
+        v = json.loads(last_choice_file().read_text()).get("model")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return v if v == "default" or (isinstance(v, str) and Path(v).exists()) else None
+
+
+def remember(choice):
+    f = last_choice_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps({"model": choice}))
+
+
+def default_name(mac, vram=None):
+    """The file a plain serve would use, from local files only (no network): what the picker's last line offers."""
+    if mac:
+        cands = model_candidates()
+        return next((f for _, f in cands if (models_dir() / f).exists()), cands[0][1])
+    return linux_plan(vram_gb() if vram is None else vram)[0][0][1]
+
+
+def model_lines(models, last, default):
+    """The numbered menu: one line per cached model (size, drafter, last used), then the default download."""
+    w = max([len(e["name"]) for e in models] + [10])
+    rows = []
+    for i, e in enumerate(models, 1):
+        mark = "  (last used)" if last == str(e["path"]) else ""
+        drafter = f"drafter {e['drafter'].name}" if e["drafter"] else "no drafter"
+        rows.append(f"  {i}) {e['name']:<{w}}  {e['size'] / 2**30:5.1f} GB  {drafter}{mark}")
+    mark = "  (last used)" if last == "default" else ""
+    how = "already here" if (models_dir() / default).exists() else "downloaded on first use"
+    rows.append(f"  {len(models) + 1}) the default: {default} ({how}){mark}")
+    return rows
+
+
+def pick_args(e, mac, args=()):
+    """tqserve arguments for a picked model: --model and the paired drafter (-md, unless the user gave one), plus the TQ
+    drafter's vocabulary on Linux. serve_args adds no second drafter when -md is given."""
+    if e is None:
+        return []
+    out = ["--model", str(e["path"])]
+    if e["drafter"] and not has_option(args, "-md", "--model-draft"):
+        out += ["-md", str(e["drafter"])]
+        vocab = models_dir() / TQ_VOCAB
+        if not mac and e["drafter"] == models_dir() / TQ_DRAFTER and vocab.exists():
+            out += ["--draft-vocab", str(vocab)]
+    return out
+
+
+def interactive():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def choose_model(args, mac, ask=input, out=sys.stderr, tty=None, default=None):
+    """Extra tqserve arguments from the model picker: a numbered menu of the cached models when a terminal is attached,
+    no --model / --qsa / --flash-next is given and the cache holds a model; [] (today's default) otherwise. The last
+    pick is preselected and remembered."""
+    if not (interactive() if tty is None else tty) or has_option(args, "--model", "-m", "--qsa", "--flash-next"):
+        return []
+    models = cached_models()
+    if not models:
+        return []
+    last = last_choice()
+    default = default or default_name(mac)
+    pre = next((i for i, e in enumerate(models, 1) if str(e["path"]) == last), None)
+    if pre is None:
+        pre = len(models) + 1 if last == "default" else next(
+            (i for i, e in enumerate(models, 1) if e["path"].name == default), 1)
+    print(f"tqllm: models in {models_dir()}:", file=out)
+    print("\n".join(model_lines(models, last, default)), file=out, flush=True)
+    for _ in range(3):
+        try:
+            a = ask(f"choose a model [{pre}]: ").strip()
+        except EOFError:
+            a = ""
+        if not a:
+            n = pre
+        elif a.isdigit() and 1 <= int(a) <= len(models) + 1:
+            n = int(a)
+        else:
+            print(f"tqllm: type a number from 1 to {len(models) + 1}", file=out)
+            continue
+        e = models[n - 1] if n <= len(models) else None
+        remember(str(e["path"]) if e else "default")
+        if e and not mac and e["path"].name == default:  # Linux: the default file keeps linux_plan's drafter + vocab
+            return []
+        if e and not mac and e["path"] == models_dir() / FN_FILES[0]:  # Flash-Next is served by its manifest
+            return ["--flash-next"]
+        return pick_args(e, mac, args)
+    raise SystemExit("tqllm: no model chosen")
+
+
+def list_models(mac, out=sys.stdout, default=None):
+    """tqllm models: the picker's list, without a prompt."""
+    models = cached_models()
+    print(f"models in {models_dir()} (TQLLM_HOME moves it):", file=out)
+    if not models:
+        print("  (none yet: tqllm pull, or tqllm serve downloads the default)", file=out)
+    print("\n".join(model_lines(models, last_choice(), default or default_name(mac))), file=out)
+    return 0
+
+
 AGENTS = ("claude", "codex", "opencode")
 OPENCODE_MODEL = "tqllm/qwen3.8-27b"
 
 
-def opencode_config(port):
-    """OpenCode's provider entry for the local server (OpenAI-compatible chat completions)."""
+def opencode_model(model=None):
+    """OpenCode's tqllm/<id> for the served model (the picked one), the default id when the server reports none."""
+    return f"tqllm/{model}" if model else OPENCODE_MODEL
+
+
+def opencode_config(port, model=None):
+    """OpenCode's provider entry for the local server (OpenAI-compatible chat completions), named after the served model."""
+    mid = opencode_model(model).split("/", 1)[1]
     return {"$schema": "https://opencode.ai/config.json",
             "provider": {"tqllm": {"npm": "@ai-sdk/openai-compatible", "name": "tqLLM",
                                    "options": {"baseURL": f"http://127.0.0.1:{port}/v1"},
-                                   "models": {"qwen3.8-27b": {"name": "Qwen3.8-27B (tqLLM)"}}}}}
+                                   "models": {mid: {"name": f"{mid} (tqLLM)"}}}}}
 
 
 def agent_env(name, port, env=None, model=None):
@@ -388,7 +564,7 @@ def agent_env(name, port, env=None, model=None):
     elif name == "opencode":
         cfg = state_dir() / "opencode.json"
         cfg.parent.mkdir(parents=True, exist_ok=True)
-        cfg.write_text(json.dumps(opencode_config(port), indent=2))
+        cfg.write_text(json.dumps(opencode_config(port, model), indent=2))
         e.update(OPENCODE_CONFIG=str(cfg))
     else:
         raise SystemExit(f"no launcher for {name!r}: tqllm " + " | tqllm ".join(AGENTS))
@@ -425,7 +601,7 @@ def agent_args(name, args, model=None, port=PORT, context=None):
     """OpenCode starts on the tqLLM model; Claude Code on the served model with settings that point it at the local
     server (unless the user passes their own --model / --settings)."""
     if name == "opencode" and not has_option(args, "-m", "--model"):
-        return ["-m", OPENCODE_MODEL] + list(args)
+        return ["-m", opencode_model(model)] + list(args)
     if name == "claude":
         out = list(args)
         if model and not has_option(args, "--model"):
@@ -591,15 +767,18 @@ def main(argv=None):
         return stop_server(int(option(rest, "--port", PORT)))
     if cmd == "doctor":
         return doctor()
+    if cmd == "models":
+        return list_models(mac)
     if cmd == "serve":
         native = None if mac else option(rest, "--native")
         args = without(rest, "--native")
         if "--foreground" in args:  # attached: the server's own output, Ctrl+C stops it
-            line = server_command([a for a in args if a != "--foreground"], mac, native)
+            args = [a for a in args if a != "--foreground"]
+            line = server_command(args + choose_model(args, mac), mac, native)
             os.execvp(line[0], line)
         port = int(option(args, "--port", PORT))
         extra = without(args, "--port")
-        if not ensure_server(port, lambda p: start_background(p, mac, native, extra)):
+        if not ensure_server(port, lambda p: start_background(p, mac, native, extra + choose_model(extra, mac))):
             print(f"tqllm: a server already answers on port {port} (tqllm stop ends one tqllm started)")
         print(f"tqllm: serving http://127.0.0.1:{port}/v1 (chat: http://127.0.0.1:{port}/, monitor: /monitor); stop: tqllm stop; log: {state_dir() / 'server.log'}")
         return 0
@@ -610,11 +789,11 @@ def main(argv=None):
         exe = shutil.which(cmd)
         if not exe:
             raise SystemExit(f"{cmd} is not installed (it is a separate tool); install it, then run tqllm {cmd}")
-        ensure_server(port, lambda p: start_background(p, mac, native))
+        ensure_server(port, lambda p: start_background(p, mac, native, choose_model([], mac)))
         model = tqllm_model(port, cmd)
         context = server_context(port) if cmd == "claude" else None
         os.execve(exe, [exe] + agent_args(cmd, args, model, port, context), agent_env(cmd, port, model=model))
-    raise SystemExit(f"unknown command {cmd!r}: tqllm serve | pull | stop | doctor | " + " | ".join(AGENTS))
+    raise SystemExit(f"unknown command {cmd!r}: tqllm serve | pull | models | stop | doctor | " + " | ".join(AGENTS))
 
 
 if __name__ == "__main__":
