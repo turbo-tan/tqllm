@@ -751,8 +751,16 @@ int main(int argc, char ** argv) {
             model_arch = arch;
             const std::string hkey = arch + ".embedding_length";
             const uint32_t hidden = hdr.has(hkey) ? uint32_t(hdr.num(hkey)) : 0;
-            if (tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np,
-                                           tqllm::fitq::is_fitq_source(model_path))) {
+            const bool fitq = tqllm::fitq::is_fitq_source(model_path);
+#if TQLLM_WITH_CUDA
+            const bool images = bool(vis.enc);
+#else
+            const bool images = false;
+#endif
+            const auto wanted = [&](bool with_images) {
+                return tqllm::auto_drafter_wanted(arch, hidden, !engine.draft_model.empty(), engine.native_mtp, no_auto_draft, np, fitq, with_images);
+            };
+            if (wanted(images)) {
                 const auto & f = *tqllm::auto_drafter_for(arch, hidden);
                 if (auto d = tqllm::auto_drafter_path(model_path, f); !d.empty()) {
                     engine.draft_model = d;
@@ -760,6 +768,8 @@ int main(int argc, char ** argv) {
                     std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " for greedy requests, the MTP head for sampled ones" : "")
                               << " (--drafter auto|dflash2|mtp to change)\n";
                 }
+            } else if (images && wanted(false)) {
+                std::cerr << "tqserve: image input is on: the model's own MTP head drafts (--drafter dflash2: faster text, but image requests are refused)\n";
             } else if (engine.draft_model.empty() && !no_auto_draft && tqllm::auto_drafter_arch_known(arch) &&
                        !tqllm::auto_drafter_for(arch, hidden)) {
                 std::cerr << "tqserve: no default DFlash2 drafter for this model size (" << arch << ", hidden " << hidden

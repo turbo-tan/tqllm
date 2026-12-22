@@ -16,10 +16,8 @@ SELF_REGISTERED = {"flashnext"}  # tqserve links its registration (src/models/qw
 class ModelBuilds(unittest.TestCase):
     def test_engine_list_has_every_switch(self):
         for name in NAMES:
-            if name in SELF_REGISTERED:
-                continue
             with self.subTest(model=name):
-                self.assertIn(f"#if TQLLM_MODEL_{name.upper()}\n", ENGINES)
+                self.assertIn(f"#if {'!' if name in SELF_REGISTERED else ''}TQLLM_MODEL_{name.upper()}\n", ENGINES)
                 self.assertIn(f'left_out("{name}", {{"', ENGINES)
 
     def test_qwen_is_registered_last(self):

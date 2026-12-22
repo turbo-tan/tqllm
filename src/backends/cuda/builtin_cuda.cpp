@@ -38,7 +38,9 @@ void register_left_out() {
     register_engine({"left-out", [](const std::filesystem::path & p) { return find_left_out(p) != nullptr; },
                      [](const std::string & m, const std::string &, uint32_t, int, const EngineOptions &) -> std::unique_ptr<Engine> {
                          const std::string name = find_left_out(m)->name;
-                         throw std::runtime_error("this build leaves out " + name + ": configure with -DTQLLM_MODELS=" + name + " or all");
+                         const bool moe = name == "flashnext" || name == "glm";
+                         throw std::runtime_error("this build leaves out " + name + ": configure with -DTQLLM_MODELS=" + name + " or all" +
+                                                  (moe ? " (and -DTQLLM_MOE_ENGINES=ON)" : ""));
                      },
                      false});
 }
@@ -147,6 +149,9 @@ void register_builtin_engines() {
                      true});
 #else
     left_out("gemma4", {"gemma4"});
+#endif
+#if !TQLLM_MODEL_FLASHNEXT
+    left_out("flashnext", {"qwen4exp"});
 #endif
     register_left_out();
     register_qwen35();  // last: its entries take any other GGUF file or folder

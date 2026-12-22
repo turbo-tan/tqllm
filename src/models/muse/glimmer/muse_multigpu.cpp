@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -283,6 +284,19 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         ck(cudaEventCreateWithFlags(&devs_[size_t(r)].step_ev[1], cudaEventDisableTiming));
         ck(cudaEventCreateWithFlags(&devs_[size_t(r)].amax_ev[0], cudaEventDisableTiming));
         ck(cudaEventCreateWithFlags(&devs_[size_t(r)].amax_ev[1], cudaEventDisableTiming));
+    }
+
+    GraphCachePolicy gpol{};
+    gpol.max_slots = 0;
+    gpol.warmup_hits = 1;
+    gpol.min_free_bytes = 256ULL << 20;
+    for (int r = 0; r < W; ++r) {
+        GraphRunnerHooks ghooks{};
+        ghooks.tag = "muse";
+        if (tp_mode_ && r == 0 && W > 1) {
+            ghooks.aux_streams = {{devs_[1].stream, devs_[1].dev}};
+        }
+        devs_[size_t(r)].graph_runner.configure(gpol, std::move(ghooks));
     }
 
     bool all_peers_ok = true;

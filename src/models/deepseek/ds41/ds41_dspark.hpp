@@ -7,7 +7,7 @@
 //     -> target LM head + sequential Markov head (R=256) + optional confidence head truncation.
 #include "ds41_dspark_config.hpp"
 #include "ds41_cuda_impl.hpp"
-#include "graph_capture.hpp"
+#include "graph_runner.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "moe_cpu_pool.hpp"
 #include "moe_kernels.cuh"
@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace tqllm_cuda {
@@ -102,23 +103,7 @@ private:
     void run_trunk_ops(const int * pos_dev, bool need_conf);
     void run_head_ops(const Mat & lm_head, int mk, bool need_conf);
 
-    struct GraphSlot {
-        GraphExec exec;
-        bool warmed = false;
-        bool failed = false;
-    };
-    struct HeadGraphSlot {
-        const void * head_ptr = nullptr;
-        const void * head_aux = nullptr;
-        const WeightFormat * head_fmt = nullptr;
-        int head_rows = 0;
-        int head_cols = 0;
-        int mk = 0;
-        bool need_conf = false;
-        GraphSlot slot;
-    };
-    template <class Fn>
-    void run_or_capture(GraphSlot & slot, Fn && fn);
+    using HeadGraphKey = std::tuple<const void *, const void *, const WeightFormat *, int, int, int, bool>;
 
     Ds41DsparkConfig cfg_;
     Ds41RowReader & embed_reader_;
@@ -252,8 +237,8 @@ private:
     HostTierCpuExec * active_cpu_exec();
 
     // Declared last so graph execs are destroyed before device memory_ and cpu_pool_.
-    GraphSlot graph_trunk_[2];        // indexed by need_conf (0 / 1)
-    std::vector<HeadGraphSlot> graph_heads_;
+    FullStepGraphRunner<bool> graph_trunk_;  // keyed by need_conf (false / true)
+    FullStepGraphRunner<HeadGraphKey> graph_heads_;
 };
 
 }  // namespace tqllm
