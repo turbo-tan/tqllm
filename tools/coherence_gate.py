@@ -47,11 +47,24 @@ def ask(url, q, max_tokens=200):
     return (json.load(r)["choices"][0]["message"].get("content") or "").strip()
 
 
+def exit_reason(p, log_path):
+    """Exit code or signal name plus the last log line, so a load failure is diagnosable from results.json."""
+    rc = p.returncode
+    how = f"signal {signal.Signals(-rc).name}" if rc is not None and rc < 0 else f"rc={rc}"
+    try:
+        with open(log_path, errors="replace") as f:
+            last = [l.strip() for l in f.read().splitlines() if l.strip()][-1:] or [""]
+    except OSError:
+        last = [""]
+    return f"{how}, last log line: {last[0][:160]}"
+
+
 def run_row(tq, name, env, args, port, log_dir):
     e = dict(os.environ)
     for kv in ([] if env in ("", "-") else env.split()):
         k, v = kv.split("=", 1); e[k] = v
-    log = open(os.path.join(log_dir, f"{name}.log"), "w")
+    log_path = os.path.join(log_dir, f"{name}.log")
+    log = open(log_path, "w")
     cmd = [tq] + shlex.split(os.path.expandvars(os.path.expanduser(args))) + ["--host", "127.0.0.1", "--port", str(port)]
     p = subprocess.Popen(cmd, env=e, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     url, res = f"http://127.0.0.1:{port}", {"name": name, "checks": {}}
@@ -61,7 +74,7 @@ def run_row(tq, name, env, args, port, log_dir):
                 urllib.request.urlopen(url + "/health", timeout=3); break
             except Exception:
                 if p.poll() is not None:
-                    res["error"] = "server exited during load"; return res
+                    log.flush(); res["error"] = f"server exited during load ({exit_reason(p, log_path)})"; return res
                 time.sleep(2)
         else:
             res["error"] = "not healthy after 30 min"; return res
@@ -71,7 +84,7 @@ def run_row(tq, name, env, args, port, log_dir):
             except Exception as ex:
                 res["checks"][qn] = {"ok": False, "answer": f"ERROR {ex}"[:120]}
             if p.poll() is not None:
-                res["error"] = f"server died during {qn}"; break
+                log.flush(); res["error"] = f"server died during {qn} ({exit_reason(p, log_path)})"; break
         if p.poll() is None:
             with cf.ThreadPoolExecutor(len(CONC)) as ex:
                 for (qn, q, ok), fut in zip(CONC, [ex.submit(ask, url, q, 64) for _, q, _ in CONC]):

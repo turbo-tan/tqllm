@@ -1742,6 +1742,7 @@ if(BUILD_TESTING)
   add_test(NAME check_build_budget COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_check_build_budget.py)
   add_test(NAME docs_map COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_docs_map.py)
   add_test(NAME python_cli COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_python_cli.py)
+  add_test(NAME coherence_gate COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_coherence_gate.py)
   # Host-only gates for the MoE work. Both are plain C++ (no CUDA, no GPU, no model), so they
   # build and run regardless of TQLLM_CUDA. Sources are compiled directly into the test so they
   # do not depend on which translation units the tqllm library carries in a CUDA build.
