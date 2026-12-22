@@ -26,6 +26,9 @@ void nemochonk_calibrate_cpu_lane(Engine & engine);
 
 // Attach/fit elastic pinned host expert tier chunks after --fit settles (avoids pinning RAM during OOM retries).
 void nemochonk_fit_host_tier(Engine & engine);
+// Loads every expert of the layers whose bank holds all of them, so the first prompt does not wait for them. Safe to run
+// on all ranks of a split at once (each fills its own GPU); call it after the last rank attached its host tier.
+void nemochonk_preload_banks(Engine & engine);
 
 // Test helper: current VRAM slot capacity of a MoE layer's expert bank (0 if unbanked or non-MoE).
 int nemochonk_bank_capacity(const Engine & engine, int layer);
