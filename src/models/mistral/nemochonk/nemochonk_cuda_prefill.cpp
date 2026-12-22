@@ -191,16 +191,16 @@ int NemoChonkCuda::choose_super_window(int total) const {
     const SuperVote mine{int32_t(local_w), local_needs_super ? 1 : 0, local_wants_single ? 1 : 0};
     std::vector<SuperVote> all(size_t(tp->world()));
     tp->ctl_all_gather(&mine, all.data(), sizeof(SuperVote));
-    int agreed_w = total;
+    std::vector<int32_t> widths{int32_t(total)};
     bool any_want = false;
     bool any_want_single = false;
     for (const auto & v : all) {
-        agreed_w = std::min(agreed_w, int(v.max_w));
+        widths.push_back(v.max_w);
         if (v.want != 0) any_want = true;
         if (v.want_single != 0) any_want_single = true;
     }
-    if (single_mode) return (any_want_single && agreed_w >= kNemoChonkSuperMinSingleChunk) ? agreed_w : 0;
-    return (any_want && agreed_w > chunk) ? agreed_w : 0;
+    if (single_mode) return any_want_single ? agreed_prefill_window(widths, kNemoChonkSuperMinSingleChunk - 1) : 0;
+    return any_want ? agreed_prefill_window(widths, chunk) : 0;
 }
 
 uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int W, bool do_sample,

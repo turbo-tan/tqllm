@@ -358,7 +358,7 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
         if (pos == 0) shrink_kv_and_regrow(int(ids.size()));
         ensure_kv_mapped(int(pos + ids.size()));
         const bool allow_super = prompt_wants_super_window(int(ids.size()));
-        for (size_t i = 0; i < ids.size();) {
+        for (PrefillCursor cur(pos, pos + ids.size()); !cur.done();) {
             if (!tp && prefill_cancelled()) {
                 active_images.clear();
                 mm_img_host.clear();
@@ -366,23 +366,19 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
                 valid = false;
                 throw PrefillCancelled();
             }
-            const int rem = int(ids.size() - i);
-            const int super_w = allow_super ? choose_super_window(rem) : 0;
-            int step_n = 0;
+            const uint32_t * slice = ids.data() + (cur.at - pos);
+            const int super_w = allow_super ? choose_super_window(int(cur.left())) : 0;
+            const int n = super_w > 0 ? super_w : cur.next(chunk);
             if (super_w > 0) {
-                (void)prefill_super_window(ids.data() + i, int(pos + i), super_w, /*do_sample=*/false,
+                (void)prefill_super_window(slice, int(cur.at), n, /*do_sample=*/false,
                                            /*need_logits_on_rank0=*/false, /*client=*/false, /*ingest_mtp=*/false,
-                                           uint32_t(pos + ids.size()), pos);
-                step_n = super_w;
+                                           uint32_t(cur.end), pos);
             } else {
-                step_n = std::min(chunk, rem);
-                (void)forward(ids.data() + i, int(pos + i), step_n, /*sample=*/false, nullptr, /*is_prefill=*/true,
+                (void)forward(slice, int(cur.at), n, /*sample=*/false, nullptr, /*is_prefill=*/true,
                               /*need_logits_on_rank0=*/false, /*client=*/false);
             }
-            i += size_t(step_n);
-            if ((!tp || tp->rank() == 0) && prefill_observer) {
-                try { prefill_observer(uint32_t(pos + i), uint32_t(pos + ids.size()), pos); } catch (...) {}
-            }
+            cur.take(n);
+            if (!tp || tp->rank() == 0) report_prefill(prefill_observer, cur);
         }
         active_images.clear();
         if (!mm_img_host.empty()) {
@@ -901,8 +897,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         pf_session.prompt = ids;
         pf_session.img_keys = std::move(cur_imgs);
         pf_session.boundaries = std::move(boundaries);
-        pf_session.offset = size_t(resume);
-        pf_session.cached = size_t(resume);
+        pf_session.cur = PrefillCursor(resume, ids.size());
         pf_session.sys_target = sys_target;
         pf_session.anchor_target = anchor_target;
         pf_session.allow_super = prompt_wants_super_window(int(ids.size() - size_t(resume)));
@@ -921,38 +916,28 @@ bool NemoChonkCuda::spec_prefill_step() {
         throw PrefillCancelled();
     }
     try {
-        const size_t total = pf_session.prompt.size();
-        const int pos = int(pf_session.offset);
-        const int rem_total = int(total - pf_session.offset);
-        const int super_w = pf_session.allow_super ? choose_super_window(rem_total) : 0;
-        int n = 0;
-        if (super_w > 0) {
-            n = super_w;
-        } else {
-            size_t next_stop = total;
-            if (pf_session.sys_target > pf_session.offset && pf_session.sys_target < next_stop) next_stop = pf_session.sys_target;
-            if (pf_session.anchor_target > pf_session.offset && pf_session.anchor_target < next_stop) next_stop = pf_session.anchor_target;
-            n = std::min(chunk, int(next_stop - pf_session.offset));
-        }
-        const size_t end = pf_session.offset + size_t(n);
-        const bool is_last = (end == total);
+        PrefillCursor & cur = pf_session.cur;
+        const size_t total = cur.end;
+        const int pos = int(cur.at);
+        const int super_w = pf_session.allow_super ? choose_super_window(int(cur.left())) : 0;
+        // a super-window keeps the states at the two targets on its way; the chunks stop there
+        const int n = super_w > 0 ? super_w : cur.next(chunk, {pf_session.sys_target, pf_session.anchor_target});
+        const bool is_last = cur.last(n);
 
         const uint32_t tok = (super_w > 0)
-            ? prefill_super_window(pf_session.prompt.data() + pf_session.offset, pos, n,
+            ? prefill_super_window(pf_session.prompt.data() + cur.at, pos, n,
                                    /*do_sample=*/is_last, /*need_logits_on_rank0=*/is_last, /*client=*/true,
                                    /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0,
-                                   uint32_t(total), uint32_t(pf_session.cached),
+                                   uint32_t(total), uint32_t(cur.begin),
                                    pf_session.sys_target, pf_session.anchor_target)
-            : forward(pf_session.prompt.data() + pf_session.offset, pos, n,
+            : forward(pf_session.prompt.data() + cur.at, pos, n,
                       /*sample=*/is_last, nullptr, /*is_prefill=*/true,
                       /*need_logits_on_rank0=*/is_last, /*client=*/true,
                       /*ingest_mtp=*/mtp.loaded && spec_draft_limit > 0);
-        pf_session.offset = end;
-        if (end == pf_session.sys_target) save_prefix_snap(pc_sys, uint32_t(end));
-        if (end == pf_session.anchor_target) save_prefix_snap(pc_anchor, uint32_t(end));
-        if ((!tp || tp->rank() == 0) && prefill_observer) {
-            try { prefill_observer(uint32_t(pf_session.offset), uint32_t(total), uint32_t(pf_session.cached)); } catch (...) {}
-        }
+        cur.take(n);
+        if (cur.at == pf_session.sys_target) save_prefix_snap(pc_sys, uint32_t(cur.at));
+        if (cur.at == pf_session.anchor_target) save_prefix_snap(pc_anchor, uint32_t(cur.at));
+        if (!tp || tp->rank() == 0) report_prefill(prefill_observer, cur);
         if (!is_last) return true;
 
         if (prompt_cache_on) {
