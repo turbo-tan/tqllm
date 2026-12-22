@@ -6,6 +6,7 @@
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
+#include "formats/weight/nvfp4_mma_experts.cuh"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
@@ -219,11 +220,12 @@ void NemoChonkCuda::synchronize_blocking(const char * what) {
 NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_t ctx, LayerRange range,
                              std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                              size_t * planned_experts, size_t shared_host_avail, bool enable_mtp,
-                             bool prompt_cache, int prefill_int8, size_t vram_cap_b)
+                             bool prompt_cache, int prefill_int8, size_t vram_cap_b,
+                             NemoChonkDenseQuant dense_quant)
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_default_chunk(cfg.hidden))))),
       pf_chunk(chunk), mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
-      prefill_int8_opt(prefill_int8), vram_cap_bytes(vram_cap_b) {
+      prefill_int8_opt(prefill_int8), vram_cap_bytes(vram_cap_b), dense_quant_mode(dense_quant) {
     if (ctx == 0 || ctx > uint32_t(std::numeric_limits<int>::max() / 2))
         throw std::invalid_argument("nemochonk: invalid context length " + std::to_string(ctx));
     if (lo < 0 || hi > cfg.n_layer || lo >= hi)
@@ -430,9 +432,11 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
     };
 
     const Upload put = [this](const void * data, size_t bytes) { return upload(data, bytes); };
+    const auto alloc_dev = [this](size_t bytes) { return allocate(bytes); };
     size_t max_dq = 0;
     const bool use_i8_dense = nemochonk_use_prefill_int8(
         prefill_int8_opt, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
+    const bool use_fp8_dense = tqllm_cuda::Fp8Gemm::mxfp8_supported();
 
     auto load_f32_vec = [&](const std::vector<float> & v) -> const float * {
         return static_cast<const float *>(upload(v.data(), v.size() * sizeof(float)));
@@ -473,20 +477,32 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         if (cudaMemPoolTrimTo(pool, 0) != cudaSuccess) (void)cudaGetLastError();
     };
     auto upload_mat = [&](const std::vector<char> & raw, uint32_t type, int rows, int cols,
-                          const std::string & name, bool is_lm_head) -> Mat {
+                          const std::string & name, bool is_lm_head, bool is_sensitive = false) -> Mat {
         if (type == GGML_F32) {
             return {upload(raw.data(), raw.size()), GGML_F32, rows, cols, nullptr, nullptr};
         }
-        const WeightFormat * fmt = weight_format(type);
-        if (!fmt) throw std::runtime_error("nemochonk: unsupported CUDA weight format for " + name);
-        // Load Q8_0 dense / LM-head matrices as compact Q8E (34 B/32 weights vs I8H 36 B/32) when cols % 64 == 0.
-        if (type == GGML_Q8_0 && (cols % 64) == 0 && fmt->expert_format()) {
-            fmt = fmt->expert_format();
+        Mat m{};
+        if (nemochonk_should_quantize_dense_mat(type, rows, cols, dense_quant_mode, is_sensitive)) {
+            const int dst_fmt = (dense_quant_mode == NemoChonkDenseQuant::Q8_0) ? 0
+                              : (dense_quant_mode == NemoChonkDenseQuant::Fp8)  ? 1
+                                                                                : 2;
+            m = load_dense_requant(raw.data(), type, rows, cols, dst_fmt, alloc_dev, s());
+            ++dense_requant_count;
+            dense_requant_src_bytes += raw.size();
+            dense_requant_dst_bytes += nemochonk_dense_quant_bytes(rows, cols, dense_quant_mode);
+            type = m.type;
+        } else {
+            const WeightFormat * fmt = weight_format(type);
+            if (!fmt) throw std::runtime_error("nemochonk: unsupported CUDA weight format for " + name);
+            // Load Q8_0 dense / LM-head matrices as compact Q8E (34 B/32 weights vs I8H 36 B/32) when cols % 64 == 0.
+            if (type == GGML_Q8_0 && (cols % 64) == 0 && fmt->expert_format()) {
+                fmt = fmt->expert_format();
+            }
+            m = fmt->load(raw, rows, cols, put, s());
         }
-        Mat m = fmt->load(raw, rows, cols, put, s());
         if (!m.fmt || m.fmt->basis() != Basis::Plain)
             throw std::runtime_error("nemochonk: unsupported CUDA weight basis for " + name);
-        // Rewrite eligible resident dense / LM-head matrices into 16x4 tiles (K6T/K5T/Q8ET/I8HT/...) for +15-20% decode BW.
+        // Rewrite eligible resident dense / LM-head matrices into 16x4 tiles (K6T/K5T/Q8ET/I8HT/NVF4T...) for +15-20% decode BW.
         // Gate on CUDA memory-pool support + staging headroom and trim immediately (including on throw) so
         // cudaFreeAsync's cached slab never shrinks device_free_bytes() for later matrices, --fit retries, or setup_experts().
         const int bpb = tqllm_cuda::dense_tiled_block_bytes(m.fmt->u4h_id());
@@ -502,6 +518,12 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         }
         if (type == GGML_BF16) any_bf16_dense = true;
         if (!is_lm_head && type != GGML_BF16 && type != GGML_F16) {
+            if (m.type == GGML_MXFP8 && use_fp8_dense && (rows % 16) == 0 && (cols % 32) == 0) {
+                fp8_max_w = std::max(fp8_max_w, size_t(rows) * size_t(cols));
+                fp8_max_rows = std::max(fp8_max_rows, rows);
+                return m;
+            }
+            if (m.type == 1018u) any_nvfp4_dense = true;
             bool dt = false;
             const int uid = m.fmt->u4h_id();
             const int pid = m.fmt->pair_matvec_id(dt);
@@ -528,16 +550,18 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         return m;
     };
     auto load_named_mat = [&](const std::string & name, bool reorder_hh = false, int hh_block = 0,
-                              bool is_lm_head = false, std::vector<char> * keep_raw = nullptr) -> Mat {
+                              bool is_lm_head = false, std::vector<char> * keep_raw = nullptr,
+                              bool is_sensitive = false) -> Mat {
         int rows = 0, cols = 0;
         uint32_t type = 0;
         std::vector<char> & dst_buf = keep_raw ? *keep_raw : role_raw_scratch;
         read_named_raw_into(name, reorder_hh, hh_block, rows, cols, type, dst_buf);
-        return upload_mat(dst_buf, type, rows, cols, name, is_lm_head);
+        return upload_mat(dst_buf, type, rows, cols, name, is_lm_head, is_sensitive);
     };
     auto load_role_mat = [&](int blk, NemoChonkRole role, bool reorder_hh = false, int hh_block = 0,
                              bool is_lm_head = false, std::vector<char> * keep_raw = nullptr) -> Mat {
-        return load_named_mat(nemochonk_tensor_name(cfg, blk, role), reorder_hh, hh_block, is_lm_head, keep_raw);
+        return load_named_mat(nemochonk_tensor_name(cfg, blk, role), reorder_hh, hh_block, is_lm_head,
+                              keep_raw, nemochonk_role_is_dense_quant_sensitive(role));
     };
 
     const int quant_fuse_max_rows = std::max({cfg.ff_dense_default, cfg.n_head * cfg.head_dim, cfg.ff_exp_default});
@@ -562,7 +586,9 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         int common_cols = 0, total_rows = 0;
         size_t total_bytes = 0;
         bool first = true;
+        bool has_sensitive = false;
         for (const auto & p : parts) {
+            if (nemochonk_role_is_dense_quant_sensitive(p.role)) has_sensitive = true;
             const auto & t = g.tensors.at(resolve_name(p.role));
             const int cols = int(t.ne[0]);
             if (!can_fuse_type(t.type, cols)) return {};
@@ -573,10 +599,13 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
             total_rows += rows;
             total_bytes += size_t(t.bytes);
         }
+        const bool will_quant = (dense_quant_mode != NemoChonkDenseQuant::Off) &&
+                                (common_type == GGML_BF16 || common_type == GGML_F16);
+        if (will_quant && has_sensitive) return {};
         if (common_type == GGML_X3 && parts.size() > kX3MaxFusedParts) return {};
         // Keep quantized fused projections within the unfused dense row bound so dequant_half never grows.
         const bool is_quant = (common_type != GGML_BF16 && common_type != GGML_F16 && common_type != GGML_F32);
-        if (is_quant && total_rows > quant_fuse_max_rows) return {};
+        if ((is_quant || will_quant) && total_rows > quant_fuse_max_rows) return {};
         fused_scratch.clear();
         if (fused_scratch.capacity() < total_bytes) fused_scratch.reserve(total_bytes);
         bool saved_first = false;
@@ -615,8 +644,8 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
                 lw.wv = load_named_mat(resolve_name(NemoChonkRole::AttnV));
             }
             if (!lw.dsa_idx_fused.p) {
-                lw.idx_wk = load_named_mat(resolve_name(NemoChonkRole::IdxAttnK));
-                lw.idx_proj = load_named_mat(resolve_name(NemoChonkRole::IdxProj));
+                lw.idx_wk = load_named_mat(resolve_name(NemoChonkRole::IdxAttnK), false, 0, false, nullptr, true);
+                lw.idx_proj = load_named_mat(resolve_name(NemoChonkRole::IdxProj), false, 0, false, nullptr, true);
             }
         }
         lw.wo = load_named_mat(resolve_name(NemoChonkRole::AttnOut));
@@ -638,7 +667,7 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
             {NemoChonkRole::FfnGateInp}, {NemoChonkRole::FfnLatentDown},
         }, resolve_name, label, gate_raw_out);
         if (!lw.moe_pre_fused.p) {
-            lw.router = load_named_mat(resolve_name(NemoChonkRole::FfnGateInp), false, 0, false, gate_raw_out);
+            lw.router = load_named_mat(resolve_name(NemoChonkRole::FfnGateInp), false, 0, false, gate_raw_out, true);
             lw.latent_down = load_named_mat(resolve_name(NemoChonkRole::FfnLatentDown));
         }
         const std::string bias_name = resolve_name(NemoChonkRole::ExpProbsBias);
@@ -856,6 +885,14 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
     load_timings.file_read_ms = read_accum_ms;
     load_timings.h2d_upload_ms = upload_accum_ms;
     load_timings.repack_ms = std::max(0.0, lw_wall_ms - read_accum_ms - upload_accum_ms);
+    if (dense_requant_count > 0 && (!tp || tp->rank() == 0)) {
+        const char * dq_name = dense_quant_mode == NemoChonkDenseQuant::Q8_0 ? "q8_0"
+                             : dense_quant_mode == NemoChonkDenseQuant::Fp8  ? "fp8"
+                                                                             : "nvfp4";
+        std::fprintf(stderr, "nemochonk: dense-quant %s (%zu matrices, %.1f -> %.1f MiB)\n", dq_name,
+                     dense_requant_count, double(dense_requant_src_bytes) / double(size_t(1) << 20),
+                     double(dense_requant_dst_bytes) / double(size_t(1) << 20));
+    }
 }
 
 void NemoChonkCuda::allocate_state() {
@@ -1069,6 +1106,15 @@ void NemoChonkCuda::allocate_state() {
             i8_dq_slab = alloc<__half>(i8_dq_slab_elems);
         }
     }
+    if (fp8_max_w > 0 && fp8_max_rows > 0 && tqllm_cuda::Fp8Gemm::mxfp8_supported()) {
+        fp8_gemm = std::make_unique<tqllm_cuda::Fp8Gemm>();
+        fp8_gemm->init(fp8_max_w, C * max_in_cols, fp8_max_rows, int(C), /*resident_bytes=*/0);
+    }
+    if (any_nvfp4_dense && tqllm_cuda::nvfp4_mma_available()) {
+        nvfp4_xcodes = alloc<uint8_t>(C * (max_in_cols / 2u));
+        nvfp4_xscales = alloc<uint8_t>(C * (max_in_cols / 16u));
+        nvfp4_xrow = alloc<float>(C);
+    }
 
     if (n_local_moe > 0) {
         layer_scratch_b = std::max(layer_scratch_b, C * K * F_exp * sizeof(__nv_bfloat16));
@@ -1110,96 +1156,6 @@ void NemoChonkCuda::allocate_state() {
     slab_cursor.close_slab();
     active_slab_base = nullptr;
     init_decode_graphs();
-}
-
-void NemoChonkCuda::reset_recurrent_state() {
-    const size_t conv_bytes = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1) * sizeof(float);
-    const size_t s_bytes = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv) * sizeof(float);
-    for (auto & gs : gdp_states) {
-        nemochonk_check(cudaMemsetAsync(gs.conv, 0, conv_bytes, s()), "clearing GDP conv state");
-        nemochonk_check(cudaMemsetAsync(gs.s, 0, s_bytes, s()), "clearing GDP recurrent state");
-    }
-}
-
-void NemoChonkCuda::ensure_verify_snapshots() {
-    if (gdp_states.empty() || verify_snapshots_ready) return;
-    const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
-    const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
-    const size_t V = size_t(kNemoChonkVerifyMax);
-    const size_t qd = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk);
-    const size_t kd = size_t(cfg.gdp_r) * qd;
-    const size_t vd = size_t(cfg.gdp_r) * size_t(cfg.gdp_inner);
-
-    const size_t snap_total_b = gdp_states.size() * gdp_verify_snapshot_bytes_per_layer(cfg);
-    if (vram_cap_bytes > 0) {
-        const size_t cur = current_process_vram_bytes();
-        if (cur >= vram_cap_bytes || snap_total_b > vram_cap_bytes - cur) {
-            throw std::runtime_error("nemochonk: GDP verify snapshots exceed --vram-budget ceiling");
-        }
-    }
-    // Transactional allocation: on any OOM, staging frees cleanly and verify_snapshots_ready stays false.
-    std::vector<NemoChonkAlloc> staged;
-    staged.reserve(gdp_states.size() * 7u);
-    auto tmp_alloc = [&](size_t count) -> float * {
-        void * ptr = nullptr;
-        nemochonk_check(cudaMalloc(&ptr, count * sizeof(float)), "allocating GDP verify snapshot");
-        staged.emplace_back(ptr);
-        return static_cast<float *>(ptr);
-    };
-    struct SnapPtrs { float *sc, *ss, *vq, *vk, *vv, *va, *vb; };
-    std::vector<SnapPtrs> ptrs;
-    ptrs.reserve(gdp_states.size());
-    for (size_t i = 0; i < gdp_states.size(); ++i) {
-        ptrs.push_back({
-            tmp_alloc(conv_elems), tmp_alloc(s_elems),
-            tmp_alloc(V * qd), tmp_alloc(V * kd), tmp_alloc(V * vd),
-            tmp_alloc(V * size_t(cfg.gdp_n_head)),
-            tmp_alloc(V * size_t(cfg.gdp_r) * size_t(cfg.gdp_n_head)),
-        });
-    }
-    for (size_t i = 0; i < gdp_states.size(); ++i) {
-        auto & gs = gdp_states[i];
-        gs.snap_conv = ptrs[i].sc; gs.snap_s = ptrs[i].ss; gs.ver_q_raw = ptrs[i].vq;
-        gs.ver_k_raw = ptrs[i].vk; gs.ver_v_raw = ptrs[i].vv; gs.ver_alpha = ptrs[i].va; gs.ver_beta = ptrs[i].vb;
-    }
-    for (auto & a : staged) memory.push_back(std::move(a));
-    tracked_device_bytes += snap_total_b;
-    verify_snapshots_ready = true;
-}
-
-void NemoChonkCuda::ensure_indexer_scores(int n, int seq_len) {
-    const size_t need = size_t(n) * size_t(seq_len);
-    if (need <= dsa_idx_scores_cap) return;
-    clear_decode_graphs();
-    const bool lazy_kv = dsa_kv.lazy() || dsa_ik_kv.lazy();
-    const size_t alloc_n = nemochonk_indexer_scores_elems(n, seq_len, capacity, chunk, kNemoChonkIdxChunk, lazy_kv);
-    if (dsa_idx_scores_mem) {
-        synchronize();
-        const size_t old_b = dsa_idx_scores_cap * sizeof(float);
-        tracked_device_bytes = tracked_device_bytes > old_b ? (tracked_device_bytes - old_b) : 0u;
-        dsa_idx_scores_mem.reset(); dsa_idx_scores = nullptr; dsa_idx_scores_cap = 0;
-    }
-    const size_t need_b = alloc_n * sizeof(float);
-    const size_t keep = nemochonk_indexer_shrink_keep(bank_keep_free, kNemoChonkMinDecodeReserve);
-    if (bank && lazy_kv && device_free_bytes() < need_b + keep) {
-        trim_cuda_mempool();
-        synchronize();
-        const size_t fr = device_free_bytes();
-        if (fr < need_b + keep && bank->shrink_to_free((need_b + keep) - fr, std::max(cfg.n_expert_used, kv_bank_floor_slots), true) > 0)
-            std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
-    }
-    if (vram_cap_bytes > 0) {
-        const size_t cur = current_process_vram_bytes();
-        if (cur >= vram_cap_bytes || need_b > vram_cap_bytes - cur) {
-            throw std::runtime_error("nemochonk: DSA indexer scores exceed --vram-budget ceiling");
-        }
-    }
-    void * ptr = nullptr;
-    nemochonk_check(cudaMalloc(&ptr, need_b), "allocating DSA indexer scores");
-    dsa_idx_scores_mem.reset(ptr);
-    dsa_idx_scores = static_cast<float *>(ptr);
-    dsa_idx_scores_cap = alloc_n;
-    tracked_device_bytes += need_b;
 }
 
 size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t keep_free, size_t host_avail) {

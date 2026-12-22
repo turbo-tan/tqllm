@@ -188,7 +188,7 @@ union Nvfp4Smem {
     } ep;
 };
 
-template <bool GU, int BN_T = 128, int M_TILES = 1, int BK_T = 64>
+template <bool GU, int BN_T = 128, int M_TILES = 1, int BK_T = 64, bool DENSE = false>
 __global__ void __launch_bounds__((BN_T == 8 ? 128 : 256)) nvfp4_grouped_k(const uint8_t * __restrict__ wg, const uint8_t * __restrict__ auxg,
                                                        const uint8_t * __restrict__ wu, const uint8_t * __restrict__ auxu,
                                                        int rows, int cols, bool tiled,
@@ -202,11 +202,12 @@ __global__ void __launch_bounds__((BN_T == 8 ? 128 : 256)) nvfp4_grouped_k(const
                                                        const int * __restrict__ tile_total,
                                                        uint8_t * __restrict__ acodes,
                                                        uint8_t * __restrict__ ascales,
-                                                       __nv_bfloat16 * __restrict__ y) {
+                                                       void * __restrict__ y_raw) {
 #if !defined(TQLLM_FP4_MMA)
     __trap();
 #else
     using namespace tqllm_fp4_mma;
+    static_assert(!DENSE || !GU, "nvfp4_grouped_k: DENSE requires GU == false");
     static_assert(BN_T == 8 || BN_T == 16 || BN_T == 32 || BN_T == 64 || BN_T == 128,
                   "BN_T supported in {8, 16, 32, 64, 128}");
     static_assert(M_TILES == 1 || M_TILES == 2, "M_TILES supported in {1, 2}");
@@ -216,9 +217,13 @@ __global__ void __launch_bounds__((BN_T == 8 ? 128 : 256)) nvfp4_grouped_k(const
     constexpr int K_SUBS = BK_T / 64, BK_BYTES = BK_T / 2, BK_LOADS = BK_BYTES / 16, SMEM_INT_LD = BK_BYTES / 4;
     constexpr int BM_CTA = BM * M_TILES;
     constexpr int NWARP_COLS = (BN_T == 8) ? 1 : (BN_T / 16);
-    const int tile_idx = blockIdx.y;
-    if (tile_idx >= *tile_total) return;
-    const int e = tile_slot[tile_idx], j0 = tile_j0[tile_idx], cnt = min(BN_T, counts[e] - j0);
+    const int tile_idx = int(blockIdx.y);
+    if constexpr (!DENSE) {
+        if (tile_idx >= *tile_total) return;
+    }
+    const int e = DENSE ? 0 : tile_slot[tile_idx];
+    const int j0 = DENSE ? (tile_idx * BN_T) : tile_j0[tile_idx];
+    const int cnt = min(BN_T, (DENSE ? cap : counts[e]) - j0);
     if (cnt <= 0) return;
     const int r0 = blockIdx.x * BM_CTA;
     if (r0 >= rows) return;
@@ -241,16 +246,16 @@ __global__ void __launch_bounds__((BN_T == 8 ? 128 : 256)) nvfp4_grouped_k(const
     __shared__ float xrscale[BN_T], wg_g[BM_CTA], wg_u[GU ? BM_CTA : 1];
 
     for (int i = tid; i < BN_T; i += THREADS) {
-        const int a = i < cnt ? groups[int64_t(e) * cap + j0 + i] : -1;
-        const int row_id = a >= 0 ? (GU ? a / topk : a) : -1;
+        const int a = i < cnt ? (DENSE ? (j0 + i) : groups[int64_t(e) * cap + j0 + i]) : -1;
+        const int row_id = a >= 0 ? ((GU && !DENSE) ? a / topk : a) : -1;
         arow[i] = a;
         atoks[i] = row_id;
         xrscale[i] = (row_id >= 0 && xrow) ? xrow[row_id] : 1.0f;
     }
     for (int m = tid; m < BM_CTA; m += THREADS) {
-        wg_g[m] = *reinterpret_cast<const float *>(auxg_e + int64_t(r0 + m) * aux_stride + (cols >> 4));
+        wg_g[m] = (!DENSE || r0 + m < rows) ? *reinterpret_cast<const float *>(auxg_e + int64_t(r0 + m) * aux_stride + (cols >> 4)) : 0.0f;
         if constexpr (GU) {
-            wg_u[m] = *reinterpret_cast<const float *>(auxu_e + int64_t(r0 + m) * aux_stride + (cols >> 4));
+            wg_u[m] = (!DENSE || r0 + m < rows) ? *reinterpret_cast<const float *>(auxu_e + int64_t(r0 + m) * aux_stride + (cols >> 4)) : 0.0f;
         }
     }
     __syncthreads();
@@ -277,8 +282,12 @@ __global__ void __launch_bounds__((BN_T == 8 ? 128 : 256)) nvfp4_grouped_k(const
         } else {
             for (int idx = tid; idx < BM_CTA * BK_LOADS; idx += THREADS) {
                 const int m = idx / BK_LOADS, h16 = (idx % BK_LOADS) * 16;
-                tqllm_dev::cp_async_cg16(&sm.ab.sAg[st * BM_CTA + m][h16],
-                                         wg_e + nvf4_off(r0 + m, k0, cols, tiled) + h16);
+                if (!DENSE || r0 + m < rows) {
+                    tqllm_dev::cp_async_cg16(&sm.ab.sAg[st * BM_CTA + m][h16],
+                                             wg_e + nvf4_off(r0 + m, k0, cols, tiled) + h16);
+                } else {
+                    *reinterpret_cast<uint4 *>(&sm.ab.sAg[st * BM_CTA + m][h16]) = make_uint4(0, 0, 0, 0);
+                }
             }
         }
         for (int idx = tid; idx < BN_T * BK_LOADS; idx += THREADS) {
@@ -292,11 +301,16 @@ __global__ void __launch_bounds__((BN_T == 8 ? 128 : 256)) nvfp4_grouped_k(const
             }
         }
         for (int m = tid; m < BM_CTA; m += THREADS) {
+            const bool row_ok = !DENSE || (r0 + m < rows);
 #pragma unroll
             for (int ks = 0; ks < K_SUBS; ++ks) {
-                sm.ab.sAscg[st][m][ks] = *reinterpret_cast<const uint32_t *>(auxg_e + int64_t(r0 + m) * aux_stride + ((k0 + ks * 64) >> 4));
+                sm.ab.sAscg[st][m][ks] = row_ok
+                    ? *reinterpret_cast<const uint32_t *>(auxg_e + int64_t(r0 + m) * aux_stride + ((k0 + ks * 64) >> 4))
+                    : 0u;
                 if constexpr (GU) {
-                    sm.ab.sAscu[st][m][ks] = *reinterpret_cast<const uint32_t *>(auxu_e + int64_t(r0 + m) * aux_stride + ((k0 + ks * 64) >> 4));
+                    sm.ab.sAscu[st][m][ks] = row_ok
+                        ? *reinterpret_cast<const uint32_t *>(auxu_e + int64_t(r0 + m) * aux_stride + ((k0 + ks * 64) >> 4))
+                        : 0u;
                 }
             }
         }
@@ -429,17 +443,38 @@ __global__ void __launch_bounds__((BN_T == 8 ? 128 : 256)) nvfp4_grouped_k(const
                 const int a = arow[j];
                 if (a < 0) continue;
                 const float xs = xrscale[j];
-                __nv_bfloat162 o[8];
+                if constexpr (DENSE) {
+                    float * yf = static_cast<float *>(y_raw);
+                    float o[16];
 #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const float g0 = sm.ep.sC[j][m0 + 2 * k] * (wg_g[mt * BM + m0 + 2 * k] * xs);
-                    const float g1 = sm.ep.sC[j][m0 + 2 * k + 1] * (wg_g[mt * BM + m0 + 2 * k + 1] * xs);
-                    o[k] = __floats2bfloat162_rn(g0, g1);
+                    for (int k = 0; k < 16; ++k) o[k] = sm.ep.sC[j][m0 + k] * (wg_g[mt * BM + m0 + k] * xs);
+                    if (r0 + mt * BM + m0 + 16 <= rows) {
+                        float4 * dst = reinterpret_cast<float4 *>(yf + int64_t(a) * rows + r0 + mt * BM + m0);
+                        const float4 * src = reinterpret_cast<const float4 *>(o);
+                        dst[0] = src[0];
+                        dst[1] = src[1];
+                        dst[2] = src[2];
+                        dst[3] = src[3];
+                    } else {
+                        for (int k = 0; k < 16; ++k) {
+                            const int rm = r0 + mt * BM + m0 + k;
+                            if (rm < rows) yf[int64_t(a) * rows + rm] = o[k];
+                        }
+                    }
+                } else {
+                    __nv_bfloat16 * y = static_cast<__nv_bfloat16 *>(y_raw);
+                    __nv_bfloat162 o[8];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const float g0 = sm.ep.sC[j][m0 + 2 * k] * (wg_g[mt * BM + m0 + 2 * k] * xs);
+                        const float g1 = sm.ep.sC[j][m0 + 2 * k + 1] * (wg_g[mt * BM + m0 + 2 * k + 1] * xs);
+                        o[k] = __floats2bfloat162_rn(g0, g1);
+                    }
+                    uint4 * dst = reinterpret_cast<uint4 *>(y + int64_t(a) * rows + r0 + mt * BM + m0);
+                    const uint4 * src = reinterpret_cast<const uint4 *>(o);
+                    dst[0] = src[0];
+                    dst[1] = src[1];
                 }
-                uint4 * dst = reinterpret_cast<uint4 *>(y + int64_t(a) * rows + r0 + mt * BM + m0);
-                const uint4 * src = reinterpret_cast<const uint4 *>(o);
-                dst[0] = src[0];
-                dst[1] = src[1];
             }
         }
     }
@@ -483,23 +518,25 @@ void nvfp4_build_slot_tiles(const int * counts, int W, int bn, int * tile_slot, 
     ck(cudaPeekAtLastError());
 }
 
-template <bool GU, int BN_T, int M_TILES, int BK_T>
+template <bool GU, int BN_T, int M_TILES, int BK_T, bool DENSE = false>
 void launch_nvfp4_grouped(const uint8_t * wg, const uint8_t * auxg, const uint8_t * wu, const uint8_t * auxu,
                           int rows, int cols, bool tiled, const uint8_t * xcodes, const uint8_t * xscales,
                           const float * xrow, int topk, const int * counts, const int * groups, int cap,
                           const int * tile_slot, const int * tile_j0, int max_tiles, const int * tile_total,
-                          uint8_t * acodes, uint8_t * ascales, __nv_bfloat16 * y, cudaStream_t s) {
+                          uint8_t * acodes, uint8_t * ascales, void * y_raw, cudaStream_t s) {
     constexpr int threads = (BN_T == 8) ? 128 : 256;
     constexpr size_t smem = sizeof(Nvfp4Smem<GU, BN_T, M_TILES, BK_T>);
     static const bool attr = [] {
-        tqllm_dev::set_dyn_smem(nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T>, sizeof(Nvfp4Smem<GU, BN_T, M_TILES, BK_T>),
+        tqllm_dev::set_dyn_smem(nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T, DENSE>, sizeof(Nvfp4Smem<GU, BN_T, M_TILES, BK_T>),
                                 "nvfp4_grouped_k");
         return true;
     }();
     (void) attr;
-    nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T><<<dim3(unsigned(rows / (BM * M_TILES)), unsigned(max_tiles)), threads, smem, s>>>(
+    const unsigned gx = unsigned((rows + BM * M_TILES - 1) / (BM * M_TILES));
+    const unsigned gy = DENSE ? unsigned((cap + BN_T - 1) / BN_T) : unsigned(max_tiles);
+    nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T, DENSE><<<dim3(gx, gy), threads, smem, s>>>(
         wg, auxg, wu, auxu, rows, cols, tiled, xcodes, xscales, xrow, topk, counts, groups, cap,
-        tile_slot, tile_j0, tile_total, acodes, ascales, y);
+        tile_slot, tile_j0, tile_total, acodes, ascales, y_raw);
 }
 
 void nvfp4_grouped_gateup_q(const uint8_t * wg, const void * auxg, const uint8_t * wu, const void * auxu,
@@ -725,6 +762,31 @@ void nvfp4_fp16_grouped(const uint8_t * w, const void * aux, int rows, int cols,
         nvfp4_fp16_grouped_k<64><<<dim3(unsigned((rows + BM - 1) / BM), gy), 256, 0, s>>>(
             w, static_cast<const uint8_t *>(aux), rows, cols, tiled, x, y, counts, groups, cap, topk, per_expert_input,
             ts, tj, tt);
+    ck(cudaPeekAtLastError());
+}
+
+void nvfp4_dense_mma_f32(const uint8_t * w, const void * aux, int rows, int cols, bool tiled,
+                         const uint8_t * xcodes, const uint8_t * xscales, const float * xrow,
+                         int n, float * y, cudaStream_t s) {
+    if (n <= 0 || rows <= 0) return;
+    if (!w || !aux || !xcodes || !xscales || !y || (rows % 16) != 0 || (cols % 128) != 0)
+        throw std::invalid_argument("nvfp4_dense_mma_f32: invalid shape or pointer");
+    const auto * ad = static_cast<const uint8_t *>(aux);
+    const bool m2 = (rows >= 128 && (rows % 128) == 0);
+    if (n <= 16) {
+        launch_nvfp4_grouped<false, 16, 1, 128, true>(
+            w, ad, nullptr, nullptr, rows, cols, tiled, xcodes, xscales, xrow, 1,
+            nullptr, nullptr, n, nullptr, nullptr, 0, nullptr, nullptr, nullptr, y, s);
+    } else if (n <= 32) {
+        if (m2) launch_nvfp4_grouped<false, 32, 2, 128, true>(w, ad, nullptr, nullptr, rows, cols, tiled, xcodes, xscales, xrow, 1, nullptr, nullptr, n, nullptr, nullptr, 0, nullptr, nullptr, nullptr, y, s);
+        else launch_nvfp4_grouped<false, 32, 1, 128, true>(w, ad, nullptr, nullptr, rows, cols, tiled, xcodes, xscales, xrow, 1, nullptr, nullptr, n, nullptr, nullptr, 0, nullptr, nullptr, nullptr, y, s);
+    } else if (n <= 64) {
+        if (m2) launch_nvfp4_grouped<false, 64, 2, 128, true>(w, ad, nullptr, nullptr, rows, cols, tiled, xcodes, xscales, xrow, 1, nullptr, nullptr, n, nullptr, nullptr, 0, nullptr, nullptr, nullptr, y, s);
+        else launch_nvfp4_grouped<false, 64, 1, 128, true>(w, ad, nullptr, nullptr, rows, cols, tiled, xcodes, xscales, xrow, 1, nullptr, nullptr, n, nullptr, nullptr, 0, nullptr, nullptr, nullptr, y, s);
+    } else {
+        if (m2) launch_nvfp4_grouped<false, 128, 2, 128, true>(w, ad, nullptr, nullptr, rows, cols, tiled, xcodes, xscales, xrow, 1, nullptr, nullptr, n, nullptr, nullptr, 0, nullptr, nullptr, nullptr, y, s);
+        else launch_nvfp4_grouped<false, 128, 1, 128, true>(w, ad, nullptr, nullptr, rows, cols, tiled, xcodes, xscales, xrow, 1, nullptr, nullptr, n, nullptr, nullptr, 0, nullptr, nullptr, nullptr, y, s);
+    }
     ck(cudaPeekAtLastError());
 }
 

@@ -18,6 +18,8 @@
 #include "host_expert_tier_plan.hpp"
 #include "host_tier_cpu_exec.hpp"
 #include "int8_gemm.cuh"
+#include "fp8_gemm.cuh"
+#include "formats/weight/nvfp4_mma_experts.cuh"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "hf_folder.hpp"
@@ -611,6 +613,13 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
         }
     }
     add_u32(uint32_t(o.prefill_int8 + 2));
+    uint64_t dq_hash = 0xcbf29ce484222325ull;
+    for (unsigned char ch : o.dense_quant) {
+        dq_hash ^= uint64_t(ch);
+        dq_hash *= 0x100000001b3ull;
+    }
+    add_u32(uint32_t(dq_hash & 0xffffffffu));
+    add_u32(uint32_t(dq_hash >> 32));
     const std::array<uint64_t, 5> mine{context, o.fit, o.fit_min_ctx, margin, layout};
     std::vector<uint64_t> ranks(mine.size() * size_t(comm.world()));
     comm.ctl_all_gather(mine.data(), ranks.data(), sizeof mine);
@@ -632,7 +641,16 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         const bool use_mtp = nemochonk_use_mtp(cfg, o);
         const bool use_i8_pf = nemochonk_use_prefill_int8(
             o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
-        const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf);
+        const bool mxfp8_native = tqllm_cuda::Fp8Gemm::mxfp8_supported();
+        const bool nvfp4_native = tqllm_cuda::nvfp4_mma_available();
+        const NemoChonkVramPlan plan_off = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, NemoChonkDenseQuant::Off);
+        const uint64_t eff_margin_est = std::max<uint64_t>(margin, uint64_t(384) << 20);
+        const uint64_t my_fixed_est = std::max(uint64_t(1) << 30, eff_margin_est + plan_off.scratch_per_rank_bytes);
+        const uint64_t my_b_est = fr > my_fixed_est ? uint64_t(fr) - my_fixed_est : 0u;
+        const bool unconstrained_off = (my_b_est * uint64_t(comm->world())) >= (plan_off.non_expert_bytes + plan_off.routed_expert_bytes + plan_off.head_bytes);
+        const NemoChonkDenseQuant dense_quant = nemochonk_resolve_dense_quant(
+            o.dense_quant, mxfp8_native, nvfp4_native, !unconstrained_off);
+        const NemoChonkVramPlan plan = nemochonk_plan_vram(g, cfg, c, use_mtp, use_i8_pf, 0, dense_quant);
         const uint64_t eff_margin = std::max<uint64_t>(margin, uint64_t(384) << 20);
         const uint64_t fixed = std::max(uint64_t(1) << 30, eff_margin + plan.scratch_per_rank_bytes);
         const bool is_last = (comm->rank() == comm->world() - 1);
@@ -676,7 +694,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
         auto load = [&](uint32_t ctx) {
             expert_bytes = 0;
             return make_nemochonk_engine(g, cfg, ctx, range, comm, 0, margin, &expert_bytes, shared_host_avail,
-                                         use_mtp, reuse, o.prefill_int8);
+                                         use_mtp, reuse, o.prefill_int8, 0, dense_quant);
         };
         auto finish_rank_tier = [&](Engine & e) {
             int32_t ready = 1;
@@ -782,10 +800,23 @@ void register_builtin_engines() {
                          const uint64_t margin = (eff_cap_b > 0 && eff_cap_b <= kNemoChonkHostEmbdVramThreshold)
                              ? nemochonk_keep_free_for_cap(eff_cap_b, o.fit_target_mb)
                              : fit_margin(o.fit, o.fit_target_mb, false);
+                         const bool mxfp8_native = tqllm_cuda::Fp8Gemm::mxfp8_supported();
+                         const bool nvfp4_native = tqllm_cuda::nvfp4_mma_available();
+                         const bool use_i8_pf = nemochonk_use_prefill_int8(
+                             o.prefill_int8, tqllm_cuda::Int8Gemm::supported(), tqllm_cuda::Int8Gemm::default_on());
+                         const NemoChonkVramPlan plan_off = nemochonk_plan_vram(
+                             g, cfg, c, use_mtp, use_i8_pf, eff_cap_b, NemoChonkDenseQuant::Off);
+                         const uint64_t need_off = kNemoChonkCudaCtxFloorBytes + plan_off.non_expert_bytes +
+                                                   plan_off.routed_expert_bytes + plan_off.head_bytes +
+                                                   plan_off.scratch_per_rank_bytes;
+                         const uint64_t avail_b = eff_cap_b > margin ? (eff_cap_b - margin) : 0u;
+                         const bool vram_constrained = (avail_b > 0u) && (need_off > avail_b);
+                         const NemoChonkDenseQuant dense_quant = nemochonk_resolve_dense_quant(
+                             o.dense_quant, mxfp8_native, nvfp4_native, vram_constrained);
                          uint32_t start_c = c;
                          if (o.fit && o.fit_lossy && eff_cap_b > 0 && eff_cap_b <= kNemoChonkLowVramContextThreshold) {
                              const auto bplan = nemochonk_plan_budget(
-                                 g, cfg, c, eff_cap_b, o.fit_target_mb, use_mtp, true, o.fit_min_ctx);
+                                 g, cfg, c, eff_cap_b, o.fit_target_mb, use_mtp, true, o.fit_min_ctx, dense_quant);
                              if (bplan.chosen_context > 0 && bplan.chosen_context < start_c) {
                                  start_c = bplan.chosen_context;
                              }
@@ -795,7 +826,7 @@ void register_builtin_engines() {
                                                    [&](uint32_t ctx, size_t * planned) {
                                                        return make_nemochonk_engine(g, cfg, ctx, {0, layers}, {}, 0, margin,
                                                                                     planned, 0, use_mtp, reuse,
-                                                                                    o.prefill_int8, vram_cap_b);
+                                                                                    o.prefill_int8, vram_cap_b, dense_quant);
                                                    },
                                                    [](Engine & e) {
                                                        nemochonk_calibrate_cpu_lane(e);

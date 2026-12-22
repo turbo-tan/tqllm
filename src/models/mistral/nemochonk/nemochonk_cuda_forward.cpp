@@ -2,6 +2,7 @@
 
 #include "common_kernels.cuh"
 #include "debug.hpp"
+#include "formats/weight/nvfp4_mma_experts.cuh"
 #include "nemochonk_kernels.cuh"
 #include "quant_kernels.cuh"
 #include "tp_comm.hpp"
@@ -104,6 +105,47 @@ void NemoChonkCuda::project(const Mat & w, const float * input_f32, const __half
         if (st != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("nemochonk: F16 cublasGemmEx failed with status " + std::to_string(st));
         return;
+    }
+
+    if (fp8_gemm && fp8_gemm->mxfp8() && w.type == GGML_MXFP8 &&
+        (w.rows % 16) == 0 && (w.cols % 32) == 0) {
+        const int n_mma = (n >= 16) ? (n & ~15) : 0;
+        const int step = max_half_step(chunk) & ~15;
+        if (n_mma == 0 || step >= 16) {
+            for (int d = 0; d < n_mma; d += step) {
+                const int nd = std::min(step, n_mma - d);
+                const __half * xh = slice_half(d, nd);
+                fp8_gemm->quant_x(xh, w.cols, nd, w.cols, s());
+                fp8_gemm->gemm_mxfp8_packed_f32(static_cast<const uint8_t *>(w.p), w.rows, w.cols, nd,
+                                                output + size_t(d) * size_t(w.rows), w.rows, s());
+            }
+            if (n > n_mma) {
+                const int mv_step = std::max(1, std::min(w.fmt->max_matvec_cols(), max_half_step(n - n_mma)));
+                for (int d = n_mma; d < n; d += mv_step) {
+                    const int nd = std::min(mv_step, n - d);
+                    w.fmt->matvec_f32(w, slice_half(d, nd), output + size_t(d) * size_t(w.rows), nd, s());
+                }
+            }
+            return;
+        }
+    }
+
+    if (nvfp4_xcodes && allow_i8 && w.type == 1018u && n >= 32 &&
+        (w.rows % 16) == 0 && (w.cols % 128) == 0) {
+        bool tiled = false;
+        (void)w.fmt->pair_matvec_id(tiled);
+        const int step = max_half_step(chunk);
+        if (step > 0) {
+            for (int d = 0; d < n; d += step) {
+                const int nd = std::min(step, n - d);
+                const __half * xh = slice_half(d, nd);
+                tqllm_cuda::nvfp4_quantize_act_h(xh, nd, w.cols, nvfp4_xcodes, nvfp4_xscales, nvfp4_xrow, s());
+                tqllm_cuda::nvfp4_dense_mma_f32(static_cast<const uint8_t *>(w.p), w.aux, w.rows, w.cols, tiled,
+                                                nvfp4_xcodes, nvfp4_xscales, nvfp4_xrow, nd,
+                                                output + size_t(d) * size_t(w.rows), s());
+            }
+            return;
+        }
     }
 
     const size_t w_elems = size_t(w.rows) * size_t(w.cols);
