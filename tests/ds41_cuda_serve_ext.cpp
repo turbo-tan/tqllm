@@ -1434,6 +1434,20 @@ void test_super_prefill_parity(const std::string &iq_path) {
         }
         return md;
     };
+    // #343: each GPU path is checked against the CPU FP32 reference; the int8-activation MMQ paths sit 0.037..0.061 from it
+    // (3090 sm_86 and 5060 Ti sm_120), so window and super prefill can differ by up to the sum of their errors
+    // (measured 0.036 on sm_86, 0.073 on sm_120). Limits: 0.08 per path vs CPU, 0.15 between the two GPU paths.
+    constexpr float kVsCpu = 0.08f, kVsWindow = 0.15f;
+    std::vector<float> cpu_lg;
+    {
+        Ds41CpuRef cpu(g, cfg, Ds41ActQuant::Reference);
+        const auto all = cpu.forward_sequence(std::vector<int32_t>(prompt.begin(), prompt.end()));
+        cpu_lg.assign(all.end() - V, all.end());
+    }
+    {
+        const float mc = max_abs(cpu_lg, ref_lg);
+        check(mc < kVsCpu, "super prefill window baseline vs CPU reference (max_abs=" + std::to_string(mc) + ")");
+    }
 
     // 1-GPU super-prefill (pf_window=4096 -> super_cap=12288, M=3 sub-windows).
     {
@@ -1453,9 +1467,10 @@ void test_super_prefill_parity(const std::string &iq_path) {
         check(sup->first_logits(sup_lg), "1-GPU super prefill first_logits ready");
         while (sup->spec_advance()) {}
         const auto sup_tok = sup->spec_finish(nullptr);
-        const float md = max_abs(ref_lg, sup_lg);
-        check(md < 5e-2f && sup_tok == ref_tok,
+        const float md = max_abs(ref_lg, sup_lg), mc = max_abs(cpu_lg, sup_lg);
+        check(md < kVsWindow && sup_tok == ref_tok,
               "1-GPU super prefill parity vs window baseline (max_abs=" + std::to_string(md) + ")");
+        check(mc < kVsCpu, "1-GPU super prefill vs CPU reference (max_abs=" + std::to_string(mc) + ")");
     }
 
     // 2-rank in-process split at cut=4 (exercises outgoing/incoming topk + candidates relay, Engram, and super_cap agreement).
@@ -1544,9 +1559,10 @@ void test_super_prefill_parity(const std::string &iq_path) {
         r0->stop_followers();
         guard.stopped = true;
         r0.reset();
-        const float md = max_abs(ref_lg, sp_lg);
-        check(md < 5e-2f && sp_tok == ref_tok,
+        const float md = max_abs(ref_lg, sp_lg), mc = max_abs(cpu_lg, sp_lg);
+        check(md < kVsWindow && sp_tok == ref_tok,
               "2-rank super prefill parity vs window baseline (max_abs=" + std::to_string(md) + ")");
+        check(mc < kVsCpu, "2-rank super prefill vs CPU reference (max_abs=" + std::to_string(mc) + ")");
     }
     std::fprintf(stderr, "ds41 test: super prefill 1-GPU & 2-rank split parity OK\n");
 }
