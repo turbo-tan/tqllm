@@ -54,7 +54,7 @@ void FlashNextEngine::ledger(const char * at) const {
 }
 
 void FlashNextEngine::refill_borrowed(bool before_catchup, bool try_lent) {
-    if (!before_catchup && try_lent && !banks().lent().empty()) return_device_memory();  // safe, clamped, non-throwing refill for deferred vision/KV loans
+    if (!before_catchup && try_lent && banks_lent()) return_device_memory();  // safe, clamped, non-throwing refill for deferred vision/KV loans
     auto & led = S().ledger_; if (!led) return;
     using pclk = std::chrono::steady_clock; const auto r0 = pclk::now();
     const size_t all = led->borrowed_total();
@@ -207,7 +207,7 @@ void FlashNextEngine::return_device_memory() noexcept {
     size_t refilled = 0, n = 0;
     try {
         const auto lk = ep_lock();
-        if (!f_.cache || banks().lent().empty()) return;
+        if (!banks_lent()) return;
         using pclk = std::chrono::steady_clock; const auto t0 = pclk::now();
         n = banks().lent().size();
         (void) cudaDeviceSynchronize();
@@ -1846,7 +1846,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
 
 void FlashNextEngine::drain_idle() {
     const auto lk = ep_lock();
-    if (f_.cache && !banks().lent().empty()) return_device_memory();
+    if (banks_lent()) return_device_memory();
     if (f_.cp->run.split || f_.tier || !f_.cache || !f_.cache->refill_queued()) return;
     const auto pol = select_refill_policy(false, f_.cp->run.unified_memory, false, tqllm::has_mma_m16n8(),
                                           f_.slots, f_.cp->run.small_card);

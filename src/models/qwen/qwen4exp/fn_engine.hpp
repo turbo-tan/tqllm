@@ -167,6 +167,7 @@ class FlashNextEngine final : public tqllm::Engine {
     // every loan, shrink and regrow of the trunk's expert banks goes through it: it marks the recorded graphs stale
     tqllm::BankOwner & banks();
     std::unique_ptr<tqllm::BankOwner> banks_;
+    bool banks_lent() const { return banks_ && !banks_->lent().empty(); }
     // the vision encoder's buffers before a request: least recently used banks lent (banks()) until `bytes` are free;
     // return_device_memory refills them at once. One that is not returned is refilled by the next prefill (adopted by its
     // plan, or by refill_borrowed), as grow_kept's are.
