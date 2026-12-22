@@ -1701,9 +1701,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             }
         }
         // decode-step chunk: the MTP bank comes back before it builds the lent banks (restore_mtp_before_step_chunk)
-        if (tqllm::flashnext::restore_mtp_before_step_chunk(e - b, b > b0,
+        if (tqllm::flashnext::restore_mtp_before_step_chunk(e - b,
                 S().ledger_ && S().ledger_->state() == tqllm::BankLedger::State::Borrowed, true) && restore_mtp_bank())
-            std::fprintf(stderr, "tqllm: MTP bank restored before the %d-token decode-step tail\n", e - b);
+            std::fprintf(stderr, "tqllm: MTP bank restored before the %d-token decode-step piece\n", e - b);
         stepped = turn && e - b < kTurnShort ? true : e - b >= kTurnShort ? false : stepped;
         auto tl = pclk::now();
         auto & dm = *S().model_;  // a kept state inside this chunk is taken while its layers run (prefill_layer)
