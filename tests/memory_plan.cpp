@@ -371,6 +371,50 @@ int main() {
         check(big.chunk == 25600, "25.3K with 1.9 GB more room: one chunk of 25600 (got " + std::to_string(big.chunk) + ")");
     }
 
+    {   // #271: the turn grid is a constant of the server. RTX 5080 16 GB, Qwen4-35B-A3B UD-IQ4_XS at 128K, kv_host_keep 16384:
+        // the engine's lines give the plan (chunk 24576 / 2048: trunk 9823 MB, catch-up 6953; / 1024: 9566; 28672 / 512: 10360),
+        // the room and the grid each server printed on its first turn and again after a 29.8K prompt had built the gathers.
+        tqllm::PrefillShape s; s.hidden = 2048; s.hc = 4; s.expert_ff = 512; s.topk = 8; s.experts = 256; s.layers = 40;
+        s.expert_block_bytes = 1699000; s.wide_bf16 = true;
+        const size_t mtp = mb(104);
+        const int context = 131072, whole = context - 16;
+        const auto tune = [&](bool built, bool grid) {
+            return [=](int chunk, int block) {
+                tqllm::PrefillTuning t; t.chunk = chunk; t.sub = block; t.stage = 128; t.dense_cache_bytes = mb(160);
+                t.workspace_bytes = mb(2024); t.mtp_bank_bytes = mtp;
+                t.arena_bytes = tqllm::prefill_arena_req(mb(3800), chunk, block, 16);
+                t.context_bytes = tqllm::prefill_context_bytes(context, block, 10, 2, 256, 128, 4, 2048, 2048, true, kv_device_rows(16384, chunk)) +
+                                  (plan_counts_gathers(true, true, context, 16384, built, grid) ? mb(320) : 0);
+                return t;
+            };
+        };
+        const auto near = [&](size_t bytes, double want) { return bytes > mb(want - 2) && bytes < mb(want + 2); };
+        const auto p24 = tqllm::prefill_plan(s, tune(false, true)(24576, 2048), 29754, 0), p28 = tqllm::prefill_plan(s, tune(false, true)(28672, 512), 31909, 0);
+        check(near(p24.trunk_peak, 9823) && near(p24.catchup_peak, 6953) && near(p28.trunk_peak, 10360) && near(p28.catchup_peak, 7016),
+              "#271: the modelled plan is the server's own (chunk and catch-up peaks)");
+        const auto pick = [&](double room, bool built, bool grid) {
+            const auto c = tqllm::prefill_choice(s, tune(built, grid), whole, mb(room), mtp, 0, 32768, 2048);
+            return std::vector<int>{c.chunk, c.block};
+        };
+        // what moved: the gathers counted only until they were built (plan room 11776 MB, then 11520 MB)
+        check(pick(11776, false, false) == std::vector<int>({24576, 2048}) && pick(11776, true, false) == std::vector<int>({28672, 512}),
+              "#271: at 11776 MB the old plan moved the grid from 24576 / 2048 to 28672 / 512");
+        check(pick(11520, false, false) == std::vector<int>({24576, 1024}) && pick(11520, true, false) == std::vector<int>({24576, 2048}),
+              "#271: at 11520 MB it kept the grid and moved the selection block from 1024 to 2048");
+        for (const double room : {10496., 11008., 11520., 11776., 12032., 13056.})
+            check(pick(room, true, true) == pick(room, false, true) && pick(room, false, true) == pick(room, false, false),
+                  "#271: the grid's plan is the first turn's, whether or not the gathers are built (room " + std::to_string(int(room)) + " MB)");
+        // the turn of the report on that constant grid: resumed at the kept 24576, its chunk 21504: one chunk (it read
+        // [24576, 28672) + [28672, 45176) on the moved grid)
+        const auto pieces = [](int from, int P, int grid, int ch) {
+            std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_piece_end({}, b, P, turn_piece_chunk({}, from, P, grid, ch))); return e; };
+        check(pieces(24576, 45176, pick(11776, true, true)[0], 21504) == std::vector<int>({45176}), "#271: the resumed 45.2K turn is one chunk");
+        check(pieces(24576, 45176, 28672, 21504) == std::vector<int>({28672, 45176}), "#271: on the moved grid it was two");
+        check(!plan_counts_gathers(true, true, 32768, 16384, false, true) && !plan_counts_gathers(false, true, context, 16384, false, true) &&
+                  !plan_counts_gathers(true, false, context, 16384, false, true) && !plan_counts_gathers(true, true, context, 16384, true),
+              "no gathers in the plan: K/V within the decode window, no host K/V, no QSA, or (a request's own plan) already built");
+    }
+
     // Section 4: unified request_shrink_bytes uses context_keep().reserve and probe fixed state stripped of probe K/V
     {
         const size_t probe_total = 286 * kMiB, probe_kv = 26 * kMiB;
