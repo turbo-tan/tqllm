@@ -3,6 +3,11 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### Fixed
+- **Muse-Glimmer-1.5 multi-slot speculative verify (`--np >= 2`):** cap per-slot draft count from the model's byte-weighted `max_exact_cols()` (`16` for TQT, TQT3, TQ4, BF16; `64` for Q4_K, IQ3_XXS, NVFP4) instead of capping only at `--np >= 5` against `64`, keeping `total_n` within one exact matvec pass per verify step while preserving bit-exact greedy parity.
+
 ## 3.6.1 (2026-12-21)
 
 Bug fixes only.

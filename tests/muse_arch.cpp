@@ -909,6 +909,49 @@ int main() {
         }
     }
 
+    // Exact-column batch cap selection and per-slot draft cap math.
+    {
+        assert(muse_dominant_exact_cols({}) == 64);
+        assert(muse_dominant_exact_cols({{0, 8}, {1024, 0}, {1024, -4}}) == 64);
+        assert(muse_dominant_exact_cols({{100, 16}, {100, 16}}) == 16);
+        assert(muse_dominant_exact_cols({{900, 16}, {100, 64}}) == 16);
+        assert(muse_dominant_exact_cols({{900, 64}, {100, 16}}) == 64);
+        assert(muse_dominant_exact_cols({{100, 32}, {50, 16}, {40, 64}}) == 32);
+        assert(muse_dominant_exact_cols({{100, 8}}) == 8);
+        assert(muse_dominant_exact_cols({{100, 128}}) == 64);
+        assert(muse_dominant_exact_cols({{100, 16}, {100, 64}}) == 16);
+
+        assert(muse_batch_want_cap(1, 1, 16) == 15);
+        assert(muse_batch_want_cap(4, 0, 16) == 15);
+        assert(muse_batch_want_cap(2, 2, 16) == 7);
+        assert(muse_batch_want_cap(3, 3, 16) == 4);
+        assert(muse_batch_want_cap(4, 4, 16) == 3);
+        assert(muse_batch_want_cap(4, 1, 16) == 12);
+        assert(muse_batch_want_cap(5, 5, 16) == 2);
+        assert(muse_batch_want_cap(8, 8, 16) == 1);
+        assert(muse_batch_want_cap(16, 16, 16) == 0);
+        assert(muse_batch_want_cap(32, 32, 16) == 0);
+        assert(muse_batch_want_cap(4, 4, 32) == 7);
+        assert(muse_batch_want_cap(4, 4, 64) == 15);
+        assert(muse_batch_want_cap(8, 8, 64) == 7);
+        assert(muse_batch_want_cap(16, 16, 64) == 3);
+        assert(muse_batch_want_cap(32, 32, 64) == 1);
+        assert(muse_batch_want_cap(64, 64, 64) == 0);
+
+        for (int cap : {8, 16, 32, 64}) {
+            for (int live = 2; live <= 32; ++live) {
+                for (int drafting = 1; drafting <= live; ++drafting) {
+                    const int w = muse_batch_want_cap(live, drafting, cap, 15);
+                    if (live <= cap) {
+                        assert(live + drafting * w <= std::min(cap, 64));
+                    } else {
+                        assert(w == 0);
+                    }
+                }
+            }
+        }
+    }
+
     std::printf("test-muse-arch: ALL PASS\n");
     return 0;
 }
