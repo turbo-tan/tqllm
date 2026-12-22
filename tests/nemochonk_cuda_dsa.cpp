@@ -7,6 +7,7 @@
 #include "nemochonk_cuda_impl.hpp"
 #include "nemochonk_kernels.cuh"
 #include "nemochonk_super_work.hpp"
+#include "nemochonk_test_util.hpp"
 
 #include "gguf.hpp"
 #include "quant_kernels.cuh"
@@ -930,6 +931,76 @@ void test_dsa_dpos_graph_parity() {
     CHECK(cudaStreamDestroy(st) == cudaSuccess);
     std::fprintf(stderr, "nemochonk-cuda: DSA d_pos graph capture+replay parity (1b + mb) OK\n");
 }
+
+void test_nvfp4g_load_parity_with_dense_requant() {
+    constexpr int rows = 128;
+    constexpr int cols = 256;
+    Rng rng{0x517cc1b727220a95ull};
+    std::vector<float> w_f32 = rng.vec(size_t(rows) * size_t(cols), 1.5f);
+    // Exercise varying row scales and sub-threshold negative values (-0.0 sign preservation).
+    for (int r = 0; r < rows; ++r) {
+        const float row_scale = (r == 0) ? 0.0f : (r % 7 == 0 ? 1e-4f : float((r % 5) + 1) * 0.5f);
+        for (int c = 0; c < cols; ++c) w_f32[size_t(r) * size_t(cols) + size_t(c)] *= row_scale;
+        if (r > 0) w_f32[size_t(r) * size_t(cols)] = -1e-6f;
+    }
+    const auto bf16_raw = nemochonk_test::to_bf16_bytes(w_f32);
+    const auto nvfp4g_raw = nemochonk_test::to_nvfp4g_bytes_from_bf16(bf16_raw, rows, cols);
+
+    struct DevPool {
+        std::vector<void *> ptrs;
+        ~DevPool() {
+            for (void * p : ptrs) cudaFree(p);
+        }
+        void * alloc(size_t n) {
+            void * p = nullptr;
+            CHECK(cudaMalloc(&p, std::max<size_t>(n, 16u)) == cudaSuccess);
+            ptrs.push_back(p);
+            return p;
+        }
+    } pool;
+
+    auto alloc_fn = [&](size_t bytes) -> void * { return pool.alloc(bytes); };
+    auto upload_fn = [&](const void * host, size_t bytes) -> const void * {
+        void * p = pool.alloc(bytes);
+        if (bytes > 0) CHECK(cudaMemcpy(p, host, bytes, cudaMemcpyHostToDevice) == cudaSuccess);
+        return p;
+    };
+
+    Mat m_req = load_dense_requant(bf16_raw.data(), GGML_BF16, rows, cols, /*dst_fmt=*/2, alloc_fn, nullptr);
+    const WeightFormat * fmt_4g = weight_format(GGML_NVFP4G);
+    CHECK(fmt_4g != nullptr);
+    Mat m_ld = fmt_4g->load(nvfp4g_raw, rows, cols, upload_fn, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+
+    const size_t w_bytes = size_t(rows) * size_t(cols) / 2u;
+    const size_t aux_bytes = size_t(rows) * (size_t(cols) / 16u + 4u);
+    CHECK(m_req.type == 1018u && m_ld.type == 1018u);
+    CHECK(m_req.fmt == m_ld.fmt);
+    CHECK(m_req.rows == rows && m_req.cols == cols && m_ld.rows == rows && m_ld.cols == cols);
+
+    std::vector<uint8_t> w_req(w_bytes), w_ld(w_bytes), a_req(aux_bytes), a_ld(aux_bytes);
+    CHECK(cudaMemcpy(w_req.data(), m_req.p, w_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(w_ld.data(), m_ld.p, w_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(a_req.data(), m_req.aux, aux_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(cudaMemcpy(a_ld.data(), m_ld.aux, aux_bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+    CHECK(w_req == w_ld);
+    CHECK(a_req == a_ld);
+
+    // Also verify identical matvec_f32 and tiled gemm_f32 outputs.
+    const int n_tok = 4;
+    const auto x_f = rng.vec(size_t(n_tok) * size_t(cols), 0.5f);
+    std::vector<__half> x_h(x_f.size());
+    for (size_t i = 0; i < x_f.size(); ++i) x_h[i] = __float2half(x_f[i]);
+    DevBuf<__half> d_x(x_h.size());
+    d_x.upload(x_h);
+    DevBuf<float> d_y_req(size_t(n_tok) * size_t(rows)), d_y_ld(size_t(n_tok) * size_t(rows));
+    m_req.fmt->matvec_f32(m_req, d_x.p, d_y_req.p, n_tok, nullptr);
+    m_ld.fmt->matvec_f32(m_ld, d_x.p, d_y_ld.p, n_tok, nullptr);
+    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+    CHECK(d_y_req.download(size_t(n_tok) * size_t(rows)) == d_y_ld.download(size_t(n_tok) * size_t(rows)));
+
+    std::fprintf(stderr, "nemochonk-cuda: stored GGML_NVFP4G w+aux byte parity with load_dense_requant(dst_fmt=2) OK\n");
+}
 }  // namespace
 
 void run_nemochonk_dsa_tc_tests() {
@@ -941,4 +1012,5 @@ void run_nemochonk_dsa_tc_tests() {
     test_double_buffered_pinned_upload();
     test_gdp_prefill_conv_state_order();
     test_dsa_dpos_graph_parity();
+    test_nvfp4g_load_parity_with_dense_requant();
 }

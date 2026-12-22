@@ -172,6 +172,98 @@ inline Mxfp4Pair quantize_mxfp4_both(const std::vector<float> & w, int rows, int
     return out;
 }
 
+inline uint8_t f32_to_e4m3_nonneg_bits(float x) {
+    if (!(x > 0.0f)) return 0u;
+    uint32_t u = 0;
+    std::memcpy(&u, &x, 4);
+    int e = int((u >> 23) & 0xffu) - 127;
+    const uint32_t sig = u & 0x7fffffu;
+    if (e < -10) return 0u;
+    if (e < -6) {
+        const uint32_t full = 0x800000u | sig;
+        const int sh = 14 - e;  // 21..24
+        uint32_t q = full >> sh;
+        const uint32_t rem = full & ((1u << sh) - 1u);
+        const uint32_t half = 1u << (sh - 1);
+        if (rem > half || (rem == half && (q & 1u))) ++q;
+        return (q >= 8u) ? 0x08u : uint8_t(q);
+    }
+    uint32_t q = (u >> 20) & 0x7u;
+    const uint32_t rem = u & 0xfffffu;
+    if (rem > 0x80000u || (rem == 0x80000u && (q & 1u))) {
+        ++q;
+        if (q == 8u) {
+            q = 0u;
+            ++e;
+        }
+    }
+    const int eb = e + 7;
+    if (eb >= 15) {
+        const uint8_t sc = uint8_t((15u << 3) | q);
+        return (sc & 0x7fu) > 0x7eu ? 0x7eu : sc;
+    }
+    return uint8_t((eb << 3) | q);
+}
+
+inline float e4m3_nonneg_to_f32(uint8_t sc) {
+    const uint8_t v = sc & 0x7fu;
+    if (v == 0u) return 0.0f;
+    const int eb = int((v >> 3) & 0xfu);
+    const int m = int(v & 0x7u);
+    return (eb == 0) ? std::ldexp(float(m), -9) : std::ldexp(float(8 + m), eb - 10);
+}
+
+// Quantize BF16 row-major weights [rows, cols] (cols % 128 == 0) into GGML_NVFP4G (323) using
+// the exact rounding/scale rule of load_dense_requant(..., dst_fmt=2), with per-row global F32 scale.
+inline std::vector<char> to_nvfp4g_bytes_from_bf16(const std::vector<char> & bf16_bytes, int rows, int cols) {
+    CHECK(cols > 0 && (cols % 128) == 0 && rows > 0);
+    CHECK(bf16_bytes.size() == size_t(rows) * size_t(cols) * 2u);
+    const int nb128 = cols / 128;
+    std::vector<char> out(size_t(rows) * size_t(nb128) * 76u, 0);
+    std::vector<float> row_f(static_cast<size_t>(cols), 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        float row_amax = 0.0f;
+        for (int c = 0; c < cols; ++c) {
+            uint16_t b = 0;
+            std::memcpy(&b, bf16_bytes.data() + (size_t(r) * size_t(cols) + size_t(c)) * 2u, 2);
+            const float v = bf16_to_f32(b);
+            row_f[size_t(c)] = v;
+            row_amax = std::max(row_amax, std::fabs(v));
+        }
+        const float g_s = (row_amax > 0.0f) ? (row_amax / (6.0f * 256.0f)) : 1.0f;
+        const float inv_gl = 1.0f / g_s;
+        for (int b = 0; b < nb128; ++b) {
+            uint8_t * blk = reinterpret_cast<uint8_t *>(out.data()) + (size_t(r) * size_t(nb128) + size_t(b)) * 76u;
+            std::memcpy(blk, &g_s, 4);
+            for (int sg = 0; sg < 8; ++sg) {
+                const int g = b * 8 + sg;
+                const float * grp = row_f.data() + size_t(g) * 16u;
+                float gm = 0.0f;
+                for (int i = 0; i < 16; ++i) gm = std::max(gm, std::fabs(grp[i]));
+                const float sf = (gm > 0.0f) ? ((gm * inv_gl) / 6.0f) : 0.0f;
+                const uint8_t sc = f32_to_e4m3_nonneg_bits(sf);
+                blk[4 + sg] = sc;
+                const float step = e4m3_nonneg_to_f32(sc) * g_s;
+                const float inv = (step > 0.0f) ? (1.0f / step) : 0.0f;
+                auto quant_nib = [](float v) -> uint8_t {
+                    const uint8_t sgn = (v < 0.0f) ? 8u : 0u;
+                    const float a = std::fabs(v);
+                    const uint8_t mag = a >= 5.0f ? 7u : a >= 3.5f ? 6u : a >= 2.5f ? 5u
+                                      : a >= 1.75f ? 4u : a >= 1.25f ? 3u : a >= 0.75f ? 2u
+                                      : a >= 0.25f ? 1u : 0u;
+                    return uint8_t(sgn | mag);
+                };
+                for (int u = 0; u < 8; ++u) {
+                    const uint8_t lo = quant_nib(grp[2 * u] * inv);
+                    const uint8_t hi = quant_nib(grp[2 * u + 1] * inv);
+                    blk[12 + sg * 8 + u] = uint8_t(lo | (hi << 4));
+                }
+            }
+        }
+    }
+    return out;
+}
+
 // Minimal GGUF v3 writer supporting F32, BF16, Q8_0, and MXFP4 tensors + metadata arrays
 struct GgufWriter {
     struct Entry {
@@ -342,5 +434,8 @@ inline double cosine_sim(const std::vector<float> & a, const std::vector<float> 
 }
 
 void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std::vector<int32_t> & ids);
+#ifdef NEMOCHONK_TEST_CUDA
+void run_nemochonk_nvfp4g_parity_test(const std::filesystem::path & dir);
+#endif
 
 }  // namespace nemochonk_test

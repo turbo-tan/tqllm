@@ -183,6 +183,13 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
         b = (b / 18u) * 36u + (b % 18u);
     } else if (eff_type == GGML_Q6_K) {
         b = (b / 210u) * 212u + (b % 210u);
+    } else if (eff_type == GGML_NVFP4G && !t.ne.empty() && (t.ne[0] % 128u) == 0u) {
+        uint64_t elems = 1u;
+        for (uint64_t d : t.ne) elems *= d;
+        const int cols = int(t.ne[0]);
+        const int rows = int(elems / uint64_t(cols));
+        b = nemochonk_dense_quant_bytes(rows, cols, NemoChonkDenseQuant::NvFp4);
+        eff_type = 1018u;
     } else if (cpu::iq_bank_supported(eff_type) && !t.ne.empty() &&
                (t.ne[0] % uint64_t(cpu::iq_bank_col_align(eff_type))) == 0u) {
         uint64_t elems = 1u;
@@ -206,7 +213,8 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
         // Permanent dequant_half is omitted when dense projections have native fused GEMM (Q8_0/IQ4_NL/Q6_K/NVF4)
         // or run via INT8/slab prefill (MXFP8 & EXL3 use slabbed dequant_rows_h / direct dequant_i8).
         const bool needs_perm_dq =
-            (eff_type != GGML_Q8_0 && eff_type != GGML_IQ4_NL && eff_type != GGML_Q6_K && eff_type != 1018u) &&
+            (eff_type != GGML_Q8_0 && eff_type != GGML_IQ4_NL && eff_type != GGML_Q6_K &&
+             eff_type != GGML_NVFP4G && eff_type != 1018u) &&
             !(max_i8_w_bytes && (eff_type == GGML_X3 || eff_type == GGML_MXFP8));
         if (max_dequant_half_bytes && needs_perm_dq) {
             *max_dequant_half_bytes = std::max(*max_dequant_half_bytes, elems * 2u);
