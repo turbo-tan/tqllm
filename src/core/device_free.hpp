@@ -2,12 +2,15 @@
 // Free device memory a plan can count on. Unified-memory GPUs (GB10) report the page cache as used in cudaMemGetInfo
 // (121 GiB total, 2.9 GiB "free" with 97 GiB available), so their free memory comes from /proc/meminfo MemAvailable.
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstddef>
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <mutex>
+#include <set>
 #include <string>
 #include <stdexcept>
 #include <vector>
@@ -136,6 +139,51 @@ inline bool is_wsl() {
 }
 inline size_t usable_free_bytes(size_t cuda_free, size_t total, bool integrated, const std::string & meminfo) {
     return integrated ? std::min(total, std::max(cuda_free, meminfo_available(meminfo))) : cuda_free;
+}
+// --vram-budget: this process's own ceiling on every device, in bytes (0: none). Everything an engine sizes from free memory
+// asks device_free_bytes() (device_free_cuda.hpp), which never says more than the ceiling leaves, so one place keeps it for
+// all of them. Before, NemoChonk checked it in seven places and forgot it where the K/V grows; the other engines ignored it.
+inline std::atomic<size_t> & vram_ceiling() {
+    static std::atomic<size_t> bytes{0};
+    return bytes;
+}
+// What a backend must read before the first allocation under a ceiling (builtin_cuda.cpp sets it with the engines).
+inline void (*& on_vram_ceiling())() {
+    static void (*start)() = nullptr;
+    return start;
+}
+// Holds a ceiling (0: none) for as long as it lives: one per model, also when its load throws. With several, the lowest counts.
+class VramBudget {
+    struct Held { std::mutex mu; std::multiset<size_t> bytes; };
+    static Held & held() { static Held h; return h; }
+    static void apply(const Held & h) { vram_ceiling() = h.bytes.empty() ? 0 : *h.bytes.begin(); }
+    size_t bytes_;
+public:
+    explicit VramBudget(size_t bytes) : bytes_(bytes) {
+        if (!bytes_) return;
+        if (on_vram_ceiling()) on_vram_ceiling()();
+        auto & h = held();
+        std::lock_guard<std::mutex> lk(h.mu);
+        h.bytes.insert(bytes_);
+        apply(h);
+    }
+    ~VramBudget() {
+        if (!bytes_) return;
+        auto & h = held();
+        std::lock_guard<std::mutex> lk(h.mu);
+        h.bytes.erase(h.bytes.find(bytes_));
+        apply(h);
+    }
+    VramBudget(const VramBudget &) = delete;
+    VramBudget & operator=(const VramBudget &) = delete;
+};
+// A card's size as a plan may see it.
+inline size_t size_under_ceiling(size_t total) {
+    const size_t ceiling = vram_ceiling();
+    return ceiling ? std::min(total, ceiling) : total;
+}
+inline size_t room_under(size_t ceiling, size_t used) {
+    return !ceiling ? std::numeric_limits<size_t>::max() : ceiling > used ? ceiling - used : 0;
 }
 inline bool host_ram_fits(size_t need_bytes, size_t available_bytes, size_t min_keep_bytes = size_t(2) << 30) {
     return !available_bytes || !need_bytes || (need_bytes <= available_bytes && available_bytes - need_bytes >= min_keep_bytes);

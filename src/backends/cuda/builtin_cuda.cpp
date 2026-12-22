@@ -1,6 +1,7 @@
 // The engines a CUDA build serves, in match order (first match wins). Flash-Next (.tqfn) registers itself from
 // src/models/qwen/qwen4exp/tqserve_flashnext.cpp, which only tqserve links. A build for fewer models (-DTQLLM_MODELS=...)
 // still recognises the others by architecture and says why they cannot load.
+#include "device_free_cuda.hpp"
 #include "builtin_models.hpp"
 #include "device_caps.hpp"
 #include "gemma4_engine.hpp"
@@ -47,6 +48,7 @@ void register_left_out() {
 }  // namespace
 
 void register_builtin_engines() {
+    on_vram_ceiling() = &detail::VramStart::before_first_allocation;
 #if TQLLM_MODEL_NEMOCHONK
     register_nemochonk();
 #else

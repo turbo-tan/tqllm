@@ -3,6 +3,7 @@
 // Supports FullStep (single- and multi-segment) and PerLayer strategies with multi-stream capture abort,
 // safe stream draining before destruction/fallback, OOM retry, and epoch invalidation.
 
+#include "device_free_cuda.hpp"
 #include "graph_capture.hpp"
 #include "graph_plan.hpp"
 
@@ -73,11 +74,11 @@ inline void check_preexisting_cuda_error(const GraphRunnerHooks & hooks, const c
 
 inline size_t query_free_vram(const GraphRunnerHooks & hooks) {
     if (hooks.free_vram_bytes) return hooks.free_vram_bytes();
-    size_t free_b = 0, total_b = 0;
-    if (const cudaError_t e = cudaMemGetInfo(&free_b, &total_b); e != cudaSuccess) {
-        (void) cudaGetLastError();
+    size_t total_b = 0;
+    const size_t free_b = driver_free_bytes(&total_b);
+    if (!total_b) {
         if (hooks.on_fatal_drain) hooks.on_fatal_drain();
-        throw std::runtime_error(std::string(tag_or_default(hooks)) + ": cudaMemGetInfo: " + cudaGetErrorString(e));
+        throw std::runtime_error(std::string(tag_or_default(hooks)) + ": the device's free memory cannot be read");
     }
     return free_b;
 }

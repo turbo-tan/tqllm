@@ -1404,6 +1404,7 @@ int main() {
               "24 GB card caps static graph exec cache to 16");
         check(decode_graph_cache_cap(size_t(24) << 30, size_t(1) << 30) == 12,
               "tight free VRAM (< 1.5 GiB) drops static graph exec cache cap to 12 (enough for 2 parities x 6 widths)");
+        check(decode_graph_cache_cap(size_t(32) << 30, 0) == 12, "nothing left under --vram-budget: the cache stays bounded");
         check(decode_graph_cache_cap(size_t(96) << 30, size_t(32) << 30) == 0,
               "high-VRAM card keeps graph cache unbounded");
         check(default_kv_host_keep(false, nullptr, 1088) == 65536 && default_kv_host_keep(false, nullptr, 0) == 32768 &&

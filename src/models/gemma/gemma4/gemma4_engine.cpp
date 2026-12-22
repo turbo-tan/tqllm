@@ -1,6 +1,7 @@
 // Gemma 4 CUDA engine (dense E2B, E4B, 12B, 31B): hybrid SWA/global attention with KV-sharing,
 // proportional partial RoPE, Per-Layer Embeddings (PLE), GeGLU, direct-weight RMSNorm + unscaled v_norm,
 // and final logit softcapping. Reuses tqllm's WeightFormat registry, MappedGguf, cuBLAS, and CUDA graphs.
+#include "device_free_cuda.hpp"
 #include "gemma4_engine.hpp"
 #include "gemma4_arch.hpp"
 #include "gemma4_kernels.cuh"
@@ -522,8 +523,7 @@ struct Gemma4Engine final : Engine {
             const auto & pt = f.tensors.at("per_layer_token_embd.weight");
             const GgufBytes pbytes = mapped_->tensor("per_layer_token_embd.weight");
             if (pt.type == GGML_Q8_0) {
-                size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > pbytes.size + (2ULL << 30)) {
+                if (tqllm::driver_free_bytes() > pbytes.size + (2ULL << 30)) {
                     ple_embd_q8_ = DevBuf(pbytes.size);
                     ck(cudaMemcpy(ple_embd_q8_.p, pbytes.data, pbytes.size, cudaMemcpyHostToDevice));
                     ple_embd_on_device_ = true;

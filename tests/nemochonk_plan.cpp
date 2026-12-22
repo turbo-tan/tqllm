@@ -343,11 +343,11 @@ int main() {
         const size_t compact_exp = size_t(31188) * kMiB;  // 30.457 GiB routed experts
         const size_t ultra_exp = size_t(43200) * kMiB;    // 42.188 GiB routed experts
         const size_t t_c8 = nemochonk_cold_host_tier_target_bytes(
-            compact_exp, size_t(2304) * kMiB, size_t(7680) * kMiB, chunk_b);
+            compact_exp, size_t(2304) * kMiB, chunk_b);
         const size_t t_c10 = nemochonk_cold_host_tier_target_bytes(
-            compact_exp, size_t(4224) * kMiB, size_t(9664) * kMiB, chunk_b);
+            compact_exp, size_t(4224) * kMiB, chunk_b);
         const size_t t_u8 = nemochonk_cold_host_tier_target_bytes(
-            ultra_exp, size_t(2304) * kMiB, size_t(7680) * kMiB, chunk_b);
+            ultra_exp, size_t(2304) * kMiB, chunk_b);
         check(t_c8 >= (compact_exp - size_t(2304) * kMiB) && t_c8 < compact_exp,
               "cold_host_tier: TQ_Compact 8 GiB covers 100% of disjoint cold experts without duplicating VRAM banks");
         check(t_c10 >= (compact_exp - size_t(4224) * kMiB) && t_c10 < t_c8,

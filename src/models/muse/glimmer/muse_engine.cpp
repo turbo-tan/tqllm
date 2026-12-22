@@ -2,6 +2,7 @@
 // Q8_0/Q8E/I8H, IQ*, BF16, FP16, F32), native quantized token-embedding gather, fused scaleless embed_norm,
 // packed QKVG & GateUp projections, hybrid SWA (RoPE + ring-buffer KV) / global (NoPE + BF16/Q8-g32/Q4-g32 KV)
 // attention, in-process multi-GPU layer split (--split layer + auto-split), batched verify logits, and CUDA Graphs.
+#include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 #include "nvfp4_dense_mma.cuh"
 #include "os_file.hpp"
@@ -726,9 +727,7 @@ void MuseEngine::allocate() {
     const size_t init_global_pos = has_vmm ? std::min<size_t>(size_t(context_), 65536u) : size_t(context_);
     for (int r = 0; r < W; ++r) {
         ScopedRank sr(*this, r);
-        size_t fb = 0, tb = 0;
-        ck(cudaMemGetInfo(&fb, &tb));
-        fb /= size_t(std::max(1, dev_dup_count[cur().dev]));
+        const size_t fb = tqllm::driver_free_bytes() / size_t(std::max(1, dev_dup_count[cur().dev]));
         rank_free[size_t(r)] = fb;
 
         size_t kv_est = 0;

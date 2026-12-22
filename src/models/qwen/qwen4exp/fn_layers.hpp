@@ -519,7 +519,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
             if (!carry->qsa) {
                 // the indexer uses plain cudaMalloc: hand back what the async pool keeps reserved first when memory is short
                 // (a trim per attention layer cost 0.3 s of idle GPU at 128K; the indexer state is tens of MB)
-                { size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
+                { const size_t fr = tqllm::driver_free_bytes();
                   const size_t trim_below = tqllm::has_mma_m16n8() ? (size_t(1) << 30) : (size_t(256) << 20);
                   if (fr < trim_below) { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); } }
                 PersistentAlloc keep; carry->qsa = std::make_unique<tqllm_cuda::QsaIndexer>(cap, ratio, top_k, iheads, idim,
@@ -774,7 +774,7 @@ inline bool attention_multi(const Checkpoint & checkpoint, const float * input_p
             AttentionState & carry = *segs[i].carry;
             const int pos = carry.len;
             if (!carry.qsa) {
-                { size_t fr = 0, tot = 0; ck(cudaMemGetInfo(&fr, &tot));
+                { const size_t fr = tqllm::driver_free_bytes();
                   const size_t trim_below = tqllm::has_mma_m16n8() ? (size_t(1) << 30) : (size_t(256) << 20);
                   if (fr < trim_below) { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); } }
                 PersistentAlloc keep; carry.qsa = std::make_unique<tqllm_cuda::QsaIndexer>(kv_cap(carry, checkpoint.rt.kv_capacity), ratio, top_k, iheads, idim,

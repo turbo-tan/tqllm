@@ -74,12 +74,6 @@ std::unique_ptr<Engine> run_single_fit(const char * label, uint32_t req_ctx, uin
         auto e = fit_try_load([&] { return load(ctx, &planned_exp); }, [] { cudaGetLastError(); });
         size_t tot = 0;
         size_t fr = device_free_bytes(&tot);
-        if (opt.vram_budget_mb > 0) {
-            const size_t cap_b = size_t(opt.vram_budget_mb) << 20;
-            const size_t used_b = device_process_used_bytes();
-            if (used_b > 0) fr = std::min(fr, cap_b > used_b ? (cap_b - used_b) : 0u);
-            tot = tot > 0 ? std::min(tot, cap_b) : cap_b;
-        }
         fr = fr > planned_exp ? fr - planned_exp : 0;
         const SplitFitStep step = fit.next(ctx, {{e != nullptr, uint64_t(fr), uint64_t(tot)}});
         if (step.kind == SplitFitStep::keep) {

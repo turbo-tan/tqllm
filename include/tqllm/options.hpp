@@ -116,7 +116,7 @@ struct EngineOptions {
     // memory fit (llama.cpp names): -fit on|off, -fitt MiB free after loading, -fitc smallest context it may set
     bool fit = true;
     long fit_target_mb = -1;  // -1: 768, or 256 under WSL (WDDM; measured 2026-10-08, results/20261008_kv_host_tail)
-    long vram_budget_mb = 0;  // --vram-budget MiB: hard per-process GPU VRAM ceiling (0: full physical GPU)
+    long vram_budget_mb = 0;  // --vram-budget MiB: GPU memory per card the engines plan inside (0: the whole card)
     uint32_t fit_min_ctx = 4096;
     bool fit_lossy = true;  // -fitl off: refuse a load that needs another KV codec / context / prefill split (default: apply and announce)
     bool reduced_context_consented = false;  // --allow-reduced-context (or explicit -fitl on): explicit consent to serve shorter context
