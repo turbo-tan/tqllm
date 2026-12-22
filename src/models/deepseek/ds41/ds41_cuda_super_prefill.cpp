@@ -254,8 +254,8 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
         const int32_t mine_cap = int32_t(plan.super_cap);
         std::vector<int32_t> all_caps(size_t(tp->world()));
         tp->ctl_all_gather(&mine_cap, all_caps.data(), sizeof mine_cap);
-        const int agreed = int(*std::min_element(all_caps.begin(), all_caps.end()));
-        if (agreed <= win_cap) {
+        const int agreed = agreed_prefill_window(all_caps, win_cap);
+        if (!agreed) {
             plan = {win_cap, false, 0, 0, false, false};
         } else if (agreed != plan.super_cap) {
             plan = ds41_plan_super_prefill_for_cap(shape, agreed, win_cap, avail_extra_vram, avail_h_vram,

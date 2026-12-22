@@ -490,8 +490,7 @@ struct NemoChonkCuda final : Engine {
         std::vector<uint32_t> prompt;
         std::vector<ImageSpanKey> img_keys;
         std::vector<size_t> boundaries;
-        size_t offset = 0;
-        size_t cached = 0;
+        PrefillCursor cur;  // begin = the tokens the cache kept
         size_t sys_target = 0;
         size_t anchor_target = 0;
         bool allow_super = false;

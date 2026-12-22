@@ -165,12 +165,11 @@ bool Ds41Cuda::prefill_state(const std::vector<uint32_t> &ids, uint32_t pos) {
     if (use_layer_major(ids.size())) {
         prefill_layer_major(ids.data(), int(pos), int(ids.size()));
     } else {
-        for (size_t i = 0; i < ids.size(); i += chunk) {
-            const int n = int(std::min<size_t>(chunk, ids.size() - i));
-            prefill_chunk(ids.data() + i, int(i / chunk), int(pos + i), n, false, false);
-            if ((!tp || tp->rank() == 0) && prefill_observer) {
-                try { prefill_observer(uint32_t(i + n), uint32_t(ids.size()), 0); } catch (...) {}
-            }
+        for (PrefillCursor cur(pos, pos + ids.size()); !cur.done();) {
+            const int n = cur.next(chunk);
+            prefill_chunk(ids.data() + (cur.at - pos), cur.passes, int(cur.at), n, false, false);
+            cur.take(n);
+            if (!tp || tp->rank() == 0) report_prefill(prefill_observer, cur);
         }
     }
     if (prof.on) prof.end_request(tp ? tp->rank() : 0);
@@ -552,23 +551,18 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
             else dspark->reset();
         }
         const size_t fresh = ids.size() - resume;
-        if (resume && (!tp || tp->rank() == 0) && prefill_observer) {
-            try { prefill_observer(resume, uint32_t(ids.size()), resume); } catch (...) {}
-        }
+        if (resume && (!tp || tp->rank() == 0)) report_prefill(prefill_observer, PrefillCursor(resume, ids.size()));
         pf_session = Ds41PrefillSession{};
         pf_session.active = true;
         pf_session.prompt = ids;
         pf_session.images = std::move(active_images);
         pf_session.image_keys = std::move(active_keys);
-        pf_session.resume = resume;
-        pf_session.fresh = fresh;
-        pf_session.offset = 0;
+        pf_session.cur = PrefillCursor(resume, ids.size());
         pf_session.layer_major = use_layer_major(fresh);
         pf_session.win_cap = pf_session.layer_major
             ? ds41_balanced_prefill_window(int(fresh), pf_window, chunk, kDs41PlanPrefillMax)
             : chunk;
         pf_session.cand_stride = pf_session.layer_major ? request_cand_stride(ids.size()) : block_stride;
-        pf_session.widx = 0;
         pf_session.start = Clock::now();
         if (pf_session.layer_major) {
             pf_session.super_cap = prepare_super_prefill(int(fresh), pf_session.win_cap, pf_session.cand_stride,
@@ -593,15 +587,14 @@ bool Ds41Cuda::spec_prefill_step() { return prefill_step(/*defer_hook_error=*/fa
 bool Ds41Cuda::prefill_step(bool defer_hook_error) {
     if (!pf_session.active) return false;
     require_usable();
-    const size_t total = pf_session.fresh;
-    const uint32_t resume = pf_session.resume;
-    const uint32_t full_total = uint32_t(pf_session.prompt.size());
-    const int wpos = int(resume + pf_session.offset);
-    const int n = ds41_super_prefill_step_tokens(wpos, total - pf_session.offset, pf_session.win_cap, pf_session.super_cap,
+    PrefillCursor &cur = pf_session.cur;
+    const uint32_t resume = uint32_t(cur.begin), full_total = uint32_t(cur.end);
+    const int wpos = int(cur.at);
+    const int n = ds41_super_prefill_step_tokens(wpos, cur.left(), pf_session.win_cap, pf_session.super_cap,
                                                  chunk, int(full_total), cluster_dspark_ring_cap,
                                                  pf_session.layer_major);
-    const bool is_last = pf_session.offset + size_t(n) == total;
-    const uint32_t *slice = pf_session.prompt.data() + resume + pf_session.offset;
+    const bool is_last = cur.last(n);
+    const uint32_t *slice = pf_session.prompt.data() + cur.at;
 
     try {
         if (pf_session.layer_major) {
@@ -609,14 +602,11 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
             const uint32_t tok = (super_pf_work && n > pf_session.win_cap && n <= super_pf_work->super_cap)
                 ? prefill_layer_major_super(slice, wpos, n, is_last, resume, full_total, pf, *super_pf_work,
                                             pf_session.borrow)
-                : prefill_layer_major_window(slice, wpos, n, pf_session.widx, is_last, resume, full_total, pf,
+                : prefill_layer_major_window(slice, wpos, n, cur.passes, is_last, resume, full_total, pf,
                                              pf_session.borrow);
             if (is_last) pending_token = tok;
         } else {
-            pending_token = prefill_chunk(slice, pf_session.widx, wpos, n, is_last, is_last, /*client=*/true);
-            if ((!tp || tp->rank() == 0) && prefill_observer) {
-                try { prefill_observer(resume + uint32_t(pf_session.offset + size_t(n)), full_total, resume); } catch (...) {}
-            }
+            pending_token = prefill_chunk(slice, cur.passes, wpos, n, is_last, is_last, /*client=*/true);
         }
     } catch (...) {
         release_prefill_borrow(pf_session.borrow, /*allow_refill=*/false);
@@ -625,8 +615,8 @@ bool Ds41Cuda::prefill_step(bool defer_hook_error) {
         throw;
     }
 
-    pf_session.offset += size_t(n);
-    ++pf_session.widx;
+    cur.take(n);
+    if (!pf_session.layer_major && (!tp || tp->rank() == 0)) report_prefill(prefill_observer, cur);  // windows report per layer
     if (!is_last) return true;
 
     first_logits_ready = scores != nullptr;

@@ -341,14 +341,11 @@ struct Ds41PrefillSession {
     std::vector<uint32_t> prompt;
     std::vector<Ds41PendingImage> images;
     std::vector<ImageSpanKey> image_keys;
-    uint32_t resume = 0;
-    size_t fresh = 0;
-    size_t offset = 0;
+    PrefillCursor cur;  // begin = the tokens the cache kept
     bool layer_major = false;
     int win_cap = 0;
     int super_cap = 0;
     int cand_stride = 0;
-    int widx = 0;
     std::chrono::steady_clock::time_point start;
     Ds41PrefillBorrow borrow;
 };

@@ -12,6 +12,7 @@
 #include <optional>
 #include "decode_rules.hpp"
 #include "prefill_observer_cuda.hpp"
+#include "prefill_windows.hpp"
 #include "volta_expert.hpp"
 
 namespace tqllm::flashnext {
@@ -1344,7 +1345,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 for (const int k : {c.experts, tu.stage}) {
                     if (outer_ram && k != c.experts) break;
                     tqllm::PrefillTuning t2 = tu; t2.stage = k; p2 = tqllm::prefill_plan(sh, t2, T, free_b);
-                    for (g = n; g >= 2; --g) if (p2.need + size_t(spans[size_t(g) - 1].second - spans[0].first) * per_token <= room) break;
+                    const auto most = tqllm::largest_prefill_window(n, 1, [&](int k_chunks) {
+                        return p2.need + size_t(spans[size_t(k_chunks) - 1].second - spans[0].first) * per_token <= room
+                                   ? std::optional(k_chunks) : std::nullopt;
+                    });
+                    g = most.value_or(1);
                     if (g >= 2) { k2 = k; break; }
                 }
                 if (g >= 2) {
