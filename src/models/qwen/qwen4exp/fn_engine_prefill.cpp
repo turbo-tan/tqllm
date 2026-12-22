@@ -1188,7 +1188,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 const int one_pass_max = tqllm::flashnext::prefill_one_pass_max(sub, all_res, fr);
                 const bool qsa_active = P0 + T > sparse_from_plan;
                 int unalloc_kv = 0, unalloc_idx = 0;
-                size_t host_kv_back = 0;
+                size_t host_kv_back = 0, host_kv_all = 0;
                 auto check_att = [&](const AttentionState & a, bool has_idx) {
                     if (!a.k) { ++unalloc_kv; if (has_idx) ++unalloc_idx; return; }
                     if (has_idx && !a.qsa) ++unalloc_idx;
@@ -1199,6 +1199,11 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                             host_kv_back += tqllm::flashnext::kv_prefill_host_promote_bytes(
                                 b->on_host, b->page, b->bytes, cap, size_t(std::max(0, a.len)),
                                 size_t(P), b->device_bytes(), b->device_share, move_kv_back);
+                        // kv_to_device brings written pages back past the share, as far as the memory it keeps free allows
+                        for (const KvBuf * b : {a.k.get(), a.v.get()})
+                            host_kv_all += tqllm::flashnext::kv_prefill_host_promote_bytes(
+                                b->on_host, b->page, b->bytes, cap, size_t(std::max(0, a.len)),
+                                size_t(P), b->device_bytes(), SIZE_MAX, move_kv_back);
                     }
                 };
                 for (int sl = 0; sl < S().model_->state_slots(); ++sl)
@@ -1241,7 +1246,15 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 tn.policy.kv_inline_single_chunk = need_mtp && mtp_res && T <= chunk && chunk >= kLayerMajorChunkMin;
                 tn.policy.arena_now = f_.arena.size;
                 tn.policy.staging_now = (DecodeModel::stage().K == tn.stage) ? 2 * DecodeModel::stage().half_bytes : 0;
-                const auto p_sized = tqllm::prefill_plan(sh, tn, T, fr);
+                auto p_sized = tqllm::prefill_plan(sh, tn, T, fr);
+                // The plan counts all of it when the banks can make the room, else what they can: a page it does not count stays
+                // on the host for this prompt. Counted up to the share only, the K/V back took the memory the prefill's own
+                // buffers needed ("host K/V back 572 MB" counted, 1936 MB moved: out of memory at 122K on 16 GB)
+                if (const size_t counted = tqllm::flashnext::kv_back_counted(host_kv_back, move_kv_back ? host_kv_all : host_kv_back, p_sized.need, fr + banks_total);
+                    counted > host_kv_back) {
+                    tn.context_bytes += counted - host_kv_back; host_kv_back = counted;
+                    p_sized = tqllm::prefill_plan(sh, tn, T, fr);
+                }
                 // An interior <256-token turn piece followed by a >=256-token piece runs while layer-major buffers are kept;
                 // trailing <256-token tails (such as <|im_start|>assistant\n) release prefill buffers before stepping below.
                 // Keep 4K..16K prompts resident when a smaller chunk fits without borrowing trunk banks, leaving
@@ -1309,6 +1322,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                     (T <= chunk ? (!has_interior_short_turn || p_sized.release == 0) : (all_res && p_sized.release == 0))) {
                     plan = p_sized;
                     plan_sized_context = (unalloc_attn == 0);
+                    written_host_kv = std::min(written_host_kv, host_kv_back);  // the K/V this plan's need holds
                     arena_req = std::max(tn.arena_bytes, tqllm::prefill_arena_bytes(std::max(256, n)));
                     f_.cp->rt.dhc.one_pass_max = one_pass_max;
                     f_.cp->rt.dhc.req = sized_dense;
@@ -1709,7 +1723,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             size_t row_bytes = 0, round_bytes = 0;
             S().model_->kv_row_cost(row_bytes, round_bytes);
             const size_t cap = size_t(std::max(0, S().model_->kv_capacity)), fr = free_now();
-            const size_t have = kv_init_device_rows(*f_.cp, cap, kv_keep), want = std::min(cap, size_t(P) + size_t(count));
+            const size_t have = std::min(cap, tqllm::flashnext::kv_rows_held(kv_init_device_rows(*f_.cp, cap, kv_keep), S().model_->kv_device_bytes(), row_bytes));
+            const size_t want = std::min(cap, size_t(P) + size_t(count));
             const size_t headroom = tqllm::flashnext::select_prefill_reserve_bytes(
                 f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, P0 + T > sparse_from_plan, tqllm::has_mma_m16n8());
             const size_t spare = fr > headroom ? fr - headroom : 0;

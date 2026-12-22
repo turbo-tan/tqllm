@@ -141,6 +141,12 @@ int main() {
             smooth = smooth && r <= prev && prev - r <= 1; prev = r;
         }
         check(smooth, "kv plan rows: one row of room less moves at most one row (no cliff)");
+        // a resumed 114.5K turn on a 16 GB RTX 5080: 1980 MB of K/V on the device after its first chunk, 1135 MB free. Counted from the
+        // share of 65536 rows it did not fit, and the last chunk read the rest over PCIe: 13.7 s, 3.0 s in a cold read
+        const size_t turn = 114704, held = kv_rows_held(65536, mb(1980), row);
+        check(held == 92160 && kv_plan_device_rows(turn, held, mb(1135 - 384), row, round) == turn && kv_plan_device_rows(turn, 65536, mb(1135 - 384), row, round) < turn,
+              "kv plan rows: rows that came back past the share count as held -> the resumed turn stays on the device");
+        check(kv_rows_held(65536, mb(528), row) == 65536 && kv_rows_held(65536, mb(1980), 0) == 65536, "kv rows held: never less than the share");
         // the 1M context case: the request is far beyond the card, so the share is what the room holds and the rest streams
         const size_t big = kv_plan_device_rows(1000000, counted, mb(2048), row, round);
         check(big > counted && big < 1000000, "kv plan rows: a 1M request streams beyond the planned share");
@@ -490,6 +496,14 @@ int main() {
               "#267: large turn keeps full post-KV trunk need free");
         check(kv_to_device_keep_free(400 * MB, 200 * MB, 512 * MB) == 512 * MB,
               "#267: tiny turn keeps planned workspace reserve floor");
+
+        // The K/V a grown conversation moved to the host comes back past its buffer's share (kv_to_device does not look at it), so
+        // the plan counts all of it when the free memory and the banks hold it. A 122K turn on a 16 GB RTX 5080 counted
+        // 572 MB, moved 1936 MB and ran out of memory.
+        check(kv_back_counted(572 * MB, 1936 * MB, 9000 * MB, 11776 * MB) == 1936 * MB, "K/V back: all of it counted when the banks make the room");
+        check(kv_back_counted(572 * MB, 1936 * MB, 11000 * MB, 11776 * MB) == 1348 * MB, "K/V back: else what still fits");
+        check(kv_back_counted(572 * MB, 1936 * MB, 12000 * MB, 11776 * MB) == 572 * MB, "K/V back: never less than the plan already holds");
+        check(kv_back_counted(616 * MB, 616 * MB, 9000 * MB, 11776 * MB) == 616 * MB, "K/V back: nothing past the share, nothing added");
     }
 
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
