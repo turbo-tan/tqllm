@@ -30,21 +30,9 @@ namespace {
 // (cudaMallocHost) stalls; device-to-host copies stream through a reusable 16 MiB double-buffered pinned bounce ring.
 struct PinnedBounce {
     std::mutex m;
-    char * buf[2] = {nullptr, nullptr};
-    cudaEvent_t ev[2] = {nullptr, nullptr};
     static constexpr size_t kHalf = size_t(16) << 20;
-    void ensure() {
-        for (int i = 0; i < 2; ++i) {
-            if (!buf[i]) ck(cudaMallocHost(&buf[i], kHalf));
-            if (!ev[i]) ck(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming));
-        }
-    }
-    ~PinnedBounce() {
-        for (int i = 0; i < 2; ++i) {
-            if (ev[i]) cudaEventDestroy(ev[i]);
-            if (buf[i]) cudaFreeHost(buf[i]);
-        }
-    }
+    StagedBlock<char> half[2];
+    void ensure() { for (auto & h : half) (void)h.take(kHalf, "conversation state copy"); }
 };
 PinnedBounce & d2h_bounce() { static PinnedBounce b; return b; }
 // A parked state is gigabytes of fresh pageable memory written while the next request waits: the copy out of the bounce
@@ -172,20 +160,17 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
     struct CopyChunk { char * dst; size_t off, len; };
     std::vector<CopyChunk> pend[2];
     size_t used[2] = {0, 0};
-    bool recorded[2] = {false, false};
     int cur = 0;
     auto drain = [&](int b) {
-        if (!recorded[b]) return;
-        ck(cudaEventSynchronize(bounce.ev[b]));
-        for (const auto & c : pend[b]) copy_wide(c.dst, bounce.buf[b] + c.off, c.len);
+        if (!bounce.half[b].copied.busy()) return;
+        bounce.half[b].copied.wait("conversation state copy");
+        for (const auto & c : pend[b]) copy_wide(c.dst, bounce.half[b].host.data() + c.off, c.len);
         pend[b].clear();
         used[b] = 0;
-        recorded[b] = false;
     };
     auto flip = [&]() {
         if (used[cur]) {
-            ck(cudaEventRecord(bounce.ev[cur], st));
-            recorded[cur] = true;
+            bounce.half[cur].copied.record(st, "conversation state copy");
             cur ^= 1;
         }
         drain(cur);
@@ -195,7 +180,7 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
         while (n > 0) {
             if (used[cur] == PinnedBounce::kHalf) flip();
             const size_t take = std::min(n, PinnedBounce::kHalf - used[cur]);
-            ck(cudaMemcpyAsync(bounce.buf[cur] + used[cur], sptr, take, cudaMemcpyDeviceToHost, st));
+            ck(cudaMemcpyAsync(bounce.half[cur].host.data() + used[cur], sptr, take, cudaMemcpyDeviceToHost, st));
             pend[cur].push_back({dst, used[cur], take});
             used[cur] += take;
             sptr += take;

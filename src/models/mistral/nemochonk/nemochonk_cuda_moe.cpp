@@ -166,20 +166,12 @@ void NemoChonkCuda::project_2mat_experts_dedup(const Mat & u, const Mat & d, con
         const size_t max_grp_ints = std::min(x3_dedup_slice_ints, size_t(cfg.n_expert) * size_t(chunk));
         auto upload_x3_ring = [&](auto && fill_fn, size_t n_ints, const char * what) {
             const int r = int((x3_dedup_seq++) & uint32_t(kX3DedupRing - 1));
-            if (x3_dedup_pending[size_t(r)] && x3_dedup_ev[size_t(r)]) {
-                nemochonk_check(cudaEventSynchronize(x3_dedup_ev[size_t(r)].get()),
-                                "waiting for prior X3 dedup ring slot");
-                x3_dedup_pending[size_t(r)] = false;
-            }
+            x3_dedup_up[size_t(r)].wait(what);
             int * hg = x3_dedup_groups_h + size_t(r) * x3_dedup_slice_ints;
             fill_fn(hg);
             nemochonk_check(cudaMemcpyAsync(moe_slot_groups, hg, n_ints * sizeof(int),
                                             cudaMemcpyHostToDevice, s()), what);
-            if (x3_dedup_ev[size_t(r)]) {
-                nemochonk_check(cudaEventRecord(x3_dedup_ev[size_t(r)].get(), s()),
-                                "recording X3 dedup H2D done");
-                x3_dedup_pending[size_t(r)] = true;
-            }
+            x3_dedup_up[size_t(r)].record(s(), what);
         };
         // For verify-sized spans (n_loc * topk <= 64, matching X3's XW_MOE_MAX_PARTS), dispatch exact-width
         // expert_matvec (xw_moe_build / xw_moe_build_dedup) with -1 masks for omitted slots: avoids x3_mul1_pmoe's
@@ -558,10 +550,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
         auto ensure_cpu_x = [&]() {
             if (x_ready) return;
             const auto t_xs0 = prof_dec ? PClock::now() : PClock::time_point{};
-            if (cpu_out_pending && cpu_out_ev) {
-                nemochonk_check(cudaEventSynchronize(cpu_out_ev.get()), "waiting for prior CPU-lane output upload");
-                cpu_out_pending = false;
-            }
+            cpu_out_up.wait("nemochonk: CPU-lane outputs");
             const size_t x_elems = size_t(n) * size_t(L);
             if (cpu_x_f32.size() < x_elems) cpu_x_f32.resize(x_elems);
             HostTierCpuExec::f16_to_f32(reinterpret_cast<const uint16_t *>(pinned_cpu_x), cpu_x_f32.data(), x_elems);
@@ -727,10 +716,7 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
                                         cudaMemcpyHostToDevice, s()), "uploading CPU expert outputs");
         nemochonk_check(cudaMemcpyAsync(cpu_asg_dev_ids, pinned_cpu_asg, size_t(nc) * sizeof(int),
                                         cudaMemcpyHostToDevice, s()), "uploading CPU asg IDs");
-        if (cpu_out_ev) {
-            nemochonk_check(cudaEventRecord(cpu_out_ev.get(), s()), "recording CPU-lane output upload event");
-            cpu_out_pending = true;
-        }
+        cpu_out_up.record(s(), "nemochonk: CPU-lane outputs");
         nemochonk_cuda::scatter_rows_bf16(cpu_out_dev_b, cpu_asg_dev_ids, expert_down_b, nc, L, s());
     }
 
@@ -832,7 +818,6 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
         const auto t_rw0 = prof_rw ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (overlap_ready) {
             nemochonk_check(cudaEventSynchronize(route_ev.get()), "waiting for shortcut router");
-            lot_slots_pending = {false, false};
             host_ids.assign(pinned_experts, pinned_experts + size_t(n) * size_t(K));
         } else {
             common::f32_to_half(lat_p, expert_lat_h, n * L, s());
@@ -840,7 +825,6 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
             nemochonk_check(cudaMemcpyAsync(host_ids.data(), expert_ids, host_ids.size() * sizeof(int),
                                             cudaMemcpyDeviceToHost, s()), "reading batch routed IDs");
             synchronize();
-            lot_slots_pending = {false, false};
         }
         if (prof_rw) {
             dec_prof.route_wait_ms += std::chrono::duration<double, std::milli>(
@@ -1008,11 +992,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                                 for (int e : cold_uniq) {
                                     if (!on_cpu[size_t(e)]) gpu_cold_uniq.push_back(e);
                                 }
-                                if (cpu_out_pending && cpu_out_ev) {
-                                    nemochonk_check(cudaEventSynchronize(cpu_out_ev.get()),
-                                                    "waiting for prior CPU-lane output upload");
-                                    cpu_out_pending = false;
-                                }
+                                cpu_out_up.wait("nemochonk: CPU-lane outputs");
                                 async_cpu_guard.exec = cpu_exec.get();
                                 cpu_exec->start_async_f16(moe_cpu_desc[size_t(mi)],
                                                           reinterpret_cast<const uint16_t *>(pinned_cpu_x), n,
@@ -1033,11 +1013,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                     auto upload_lot_slots = [&](const std::vector<int> & slot_of, int n_slots) {
                         const int buf = lot_slots_buf;
                         lot_slots_buf ^= 1;
-                        if (lot_slots_pending[size_t(buf)] && lot_slots_ev[size_t(buf)]) {
-                            nemochonk_check(cudaEventSynchronize(lot_slots_ev[size_t(buf)].get()),
-                                            "waiting for prior prefill slot upload");
-                            lot_slots_pending[size_t(buf)] = false;
-                        }
+                        lot_slots_up[size_t(buf)].wait("nemochonk: prefill lot slots");
                         lot_h_counts.assign(size_t(n_slots), 0);
                         int * ps = pinned_slots + size_t(buf) * size_t(chunk) * size_t(K);
                         for (int a = 0; a < total_asg; ++a) {
@@ -1047,11 +1023,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         }
                         nemochonk_check(cudaMemcpyAsync(expert_ids, ps, size_t(total_asg) * sizeof(int),
                                                         cudaMemcpyHostToDevice, s()), "uploading prefill lot slot IDs");
-                        if (lot_slots_ev[size_t(buf)]) {
-                            nemochonk_check(cudaEventRecord(lot_slots_ev[size_t(buf)].get(), s()),
-                                            "recording prefill slot upload event");
-                            lot_slots_pending[size_t(buf)] = true;
-                        }
+                        lot_slots_up[size_t(buf)].record(s(), "nemochonk: prefill lot slots");
                     };
 
                     // Partition remaining GPU cold experts: RAM-resident ones stream via double-buffered transient
@@ -1158,10 +1130,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                                                             cudaMemcpyHostToDevice, s()), "uploading CPU prefill outputs");
                             nemochonk_check(cudaMemcpyAsync(cpu_asg_dev_ids, pinned_cpu_asg, size_t(nc) * sizeof(int),
                                                             cudaMemcpyHostToDevice, s()), "uploading CPU prefill asg IDs");
-                            if (cpu_out_ev) {
-                                nemochonk_check(cudaEventRecord(cpu_out_ev.get(), s()), "recording CPU prefill upload event");
-                                cpu_out_pending = true;
-                            }
+                            cpu_out_up.record(s(), "nemochonk: CPU-lane outputs");
                             nemochonk_cuda::scatter_rows_bf16(cpu_out_dev_b, cpu_asg_dev_ids, expert_down_b, nc, L, s());
                         }
                     }
