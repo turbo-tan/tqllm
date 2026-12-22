@@ -336,6 +336,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     }
     // Destroy all CUDA resources while owner_dev is still active (member dtors run after dev_guard unwinds).
     sw_cache.release();
+    bank_owner.reset();
     bank.reset();
     host_tier.reset();
     pc_snap = PrefixSnap{};
@@ -470,12 +471,7 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
     }
     auto trim_default_mempool = [&]() noexcept {
         if (!mempool_ok) return;
-        cudaMemPool_t pool = nullptr;
-        if (cudaDeviceGetDefaultMemPool(&pool, owner_dev) != cudaSuccess || !pool) {
-            (void)cudaGetLastError();
-            return;
-        }
-        if (cudaMemPoolTrimTo(pool, 0) != cudaSuccess) (void)cudaGetLastError();
+        if (trim_device_pool(owner_dev) != cudaSuccess) (void)cudaGetLastError();
     };
     auto upload_mat = [&](const std::vector<char> & raw, uint32_t type, int rows, int cols,
                           const std::string & name, bool is_lm_head, bool is_sensitive = false) -> Mat {

@@ -8,6 +8,7 @@
 // resets the recurrent, PLE, attention and MTP state (--prompt-cache on: kept, see SlotState::snap_); the
 // expert caches persist across requests.
 #include "fn_model.hpp"
+#include "bank_owner.hpp"
 #include "conversation_state.hpp"
 #include <array>
 #include "dflash2_drafter.hpp"
@@ -64,7 +65,7 @@ class FlashNextEngine final : public tqllm::Engine {
     struct SlotState {
         std::unique_ptr<DecodeModel> model_; std::unique_ptr<Device<float>> prompt_res_;
         std::unique_ptr<tqllm::BankLedger> ledger_;  // this request's borrowed expert banks
-        std::map<int, std::vector<int>> borrowed_experts_;
+        std::shared_ptr<tqllm::BorrowedExperts> borrowed_;
         tqllm::ExpertCacheStats stats_at_decode_{}, mtp_stats_at_decode_{};  // TQLLM_DEBUG=mem: cache counters when the decode of this request began
         ExpertCacheStats cold_at_decode_{};
         ColdExpertStore::Stats cold_store_at_decode_{};
@@ -159,12 +160,15 @@ class FlashNextEngine final : public tqllm::Engine {
     // --prompt-cache: the kept sequence's K/V capacity grown to `rows` with its state (kept_sequence_rows); false when the
     // memory does not hold it (the state may be partly grown then: the caller drops it)
     // lend: a long prompt follows (its plan borrows banks): what is short comes from whole banks lent to that prompt
-    // (kv_lent_: refilled with the others after it) instead of banks rebuilt smaller first (RTX 3090 split, 64K after
+    // (banks(): refilled with the others after it) instead of banks rebuilt smaller first (RTX 3090 split, 64K after
     // 32K: 8 banks rebuilt in 1.3 s, then 12 lent to the prompt anyway)
     bool grow_kept(DecodeModel & m, size_t rows, bool lend = false);
     bool grow_reply(SlotState & sl);  // TQFN_KV_GROW_REPLY: map the reply's next rows before a step needs them
-    std::map<int, std::vector<int>> kv_lent_;  // layer -> its resident experts before grow_kept (or the vision encode) lent its bank
-    // the vision encoder's buffers before a request: least recently used banks lent (kv_lent_) until `bytes` are free;
+    // every loan, shrink and regrow of the trunk's expert banks goes through it: it marks the recorded graphs stale
+    tqllm::BankOwner & banks();
+    std::unique_ptr<tqllm::BankOwner> banks_;
+    bool banks_lent() const { return banks_ && !banks_->lent().empty(); }
+    // the vision encoder's buffers before a request: least recently used banks lent (banks()) until `bytes` are free;
     // return_device_memory refills them at once. One that is not returned is refilled by the next prefill (adopted by its
     // plan, or by refill_borrowed), as grow_kept's are.
     int lend_device_memory(size_t bytes) override;

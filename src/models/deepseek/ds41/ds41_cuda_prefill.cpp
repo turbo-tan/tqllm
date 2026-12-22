@@ -1125,21 +1125,17 @@ Ds41PrefillBorrow Ds41Cuda::acquire_prefill_work(int win_cap, int cand_stride, s
         const size_t raw_deficit = (need_work + max_temp_bank + kDs41BorrowSpare > free_now)
                                        ? (need_work + max_temp_bank + kDs41BorrowSpare - free_now) : 0;
         const size_t ask_release = std::max(rem_release, raw_deficit);
-        Ds41BankHooks hooks;
-        hooks.lru_layers = [this] { return bank->banks_lru(); };
-        hooks.bank_bytes = [this](int l) { return bank->bank_bytes(l); };
-        hooks.free_bytes = [] { return device_free_bytes(); };
-        hooks.hot_residents = [this](int l) { return bank->hot_resident_experts(l); };
-        hooks.release_bank = [this](int l) { bank->release_bank(l); };
-        hooks.refill_cap = [this](int l) {
-            return (size_t(l) < layer_planned_slots.size() && layer_planned_slots[size_t(l)] > 0)
-                       ? layer_planned_slots[size_t(l)] : bank->slots(l);
+        auto ops = bank_loan_ops(*bank);
+        ops.free_bytes = [] { return device_free_bytes(); };
+        ops.remember = [this](int l) {
+            return size_t(std::max(0, (size_t(l) < layer_planned_slots.size() && layer_planned_slots[size_t(l)] > 0)
+                                          ? layer_planned_slots[size_t(l)] : bank->slots(l)));
         };
-        hooks.reload = [this](int l, const std::vector<int> &merged) {
-            seed_refill(l, merged);
-            return bank->bank_ready(l);
+        ops.refill = [this](int l, const std::vector<int> &experts) {
+            seed_refill(l, experts);
+            return bank->bank_ready(l) ? BankReturn::Loaded : BankReturn::Later;
         };
-        out.ledger = std::make_unique<BankLedger>(ds41_ledger_ops(out.hot, std::move(hooks)));
+        out.ledger = std::make_unique<BankLedger>(borrow_ops(out.hot, ops, [this](int l) { return bank->bank_bytes(l); }));
         const auto lru = bank->banks_lru();
         size_t lru_bytes = 0;
         for (int l : lru) lru_bytes += bank->bank_bytes(l);
@@ -1266,13 +1262,7 @@ int Ds41Cuda::drip_refill_quietly(size_t budget) {
 }
 
 void Ds41Cuda::seed_refill(int l, const std::vector<int> &experts) {
-    const size_t cap = size_t(std::max(0, bank->slots(l)));
-    const size_t limit = std::min(experts.size(), cap);
-    const size_t seed_n = std::min<size_t>(limit, size_t(kDs41RefillSeedSlots));
-    if (!seed_n) return;
-    bank->prepare_for_compute(l, std::vector<int>(experts.begin(), experts.begin() + ptrdiff_t(seed_n)));
-    if (seed_n < limit) bank->queue_refill(l, std::vector<int>(experts.begin() + ptrdiff_t(seed_n),
-                                                               experts.begin() + ptrdiff_t(limit)));
+    load_bank(*bank, l, experts, size_t(kDs41RefillSeedSlots), size_t(std::max(0, bank->slots(l))));
 }
 
 uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int n, int widx, bool do_sample,

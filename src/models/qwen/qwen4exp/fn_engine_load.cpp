@@ -902,7 +902,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
       size_t probe_kv = 0;
       if (slots_.size() > 1) {
           rt.kv_capacity = kv_capacity_full;
-          { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+          { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
           const size_t before = tqllm::device_free_bytes();
           if (tqllm::debug_on("seqmem")) std::fprintf(stderr, "SEQMEM probe begin (capacity %d)\n", kv_capacity_full);
           {
@@ -911,7 +911,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               probe.mtp_experts = f.mtp_cache.get();
               auto pr = probe.step(std::vector<int>{1000}); ck(cudaDeviceSynchronize());
               if (f.mtp_cache) { (void) probe.mtp_batch(std::vector<int>{1000}, probe.res_keep->p); ck(cudaDeviceSynchronize()); }
-              { cudaMemPool_t pool; ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+              ck(tqllm::trim_device_pool());
               probe_kv = probe.kv_device_bytes();
               const size_t after = tqllm::device_free_bytes();
               measured_state = before > after ? before - after : 0;
@@ -946,7 +946,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           size_t extra = 0;  // what rebuilding the banks takes beyond the slots themselves (measured, not estimated)
           for (int round = 0; round < 3; ++round) {
               for (int l = 0; l < c.layers; ++l) f.cache->release_bank(l);
-              { cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0)); }
+              { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
               const size_t fr = tqllm::device_free_bytes();
               f.slots = tqllm::auto_expert_slots(fr, need + extra, per, c.experts);
               f.cache->set_layer_slots(std::vector<int>(size_t(c.layers), f.slots)); ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
@@ -1159,7 +1159,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     {   // the plan budget: what a prompt may plan with (device free + the expert banks), measured once with the pool trimmed and
         // rounded down to 256 MB, so the chunk / block a prompt length gets does not follow what earlier requests left in the
         // pool or in a partly refilled bank (a 100 MB difference flipped a 16K prompt between 3 x 6144 and 4 x 5120, F26)
-        cudaMemPool_t pool; ck(cudaDeviceSynchronize()); ck(cudaDeviceGetDefaultMemPool(&pool, 0)); ck(cudaMemPoolTrimTo(pool, 0));
+        ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
         const size_t q = size_t(256) << 20;
         f.plan_budget = (tqllm::device_free_bytes() + f.cache->stats().device_bytes) / q * q;
         // the MTP bank a multi-chunk prompt drops before its trunk: it is a plan term, so take it here instead of from the

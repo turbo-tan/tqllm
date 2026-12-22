@@ -1657,7 +1657,7 @@ void test_cuda_vision_memory_loans(const std::filesystem::path & hf_dir) {
         const int lent1 = nc.lend_device_memory((size_t(16) << 20) + 1u);
         device_cap::limit(SIZE_MAX);
         CHECK(lent1 == 1 && !nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
-        CHECK(nc.vision_lent.count(0) == 1 && nc.vision_lent.at(0).size() == size_t(cfg.n_expert));
+        CHECK(nc.banks().lent().count(0) == 1 && nc.banks().lent().at(0).size() == size_t(cfg.n_expert));
 
         // Lazily rebuild bank 0 with a 2-expert subset, then re-lend it: all 6 unique hot experts must survive
         // with the freshly active experts prioritized ahead of the remaining previously saved ones.
@@ -1670,7 +1670,7 @@ void test_cuda_vision_memory_loans(const std::filesystem::path & hf_dir) {
         device_cap::limit(size_t(16) << 20);
         const int lent2 = nc.lend_device_memory((size_t(16) << 20) + 1u);
         CHECK(lent2 == 1 && !nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
-        const auto & saved = nc.vision_lent.at(0);
+        const auto & saved = nc.banks().lent().at(0);
         CHECK(saved.size() == size_t(cfg.n_expert));
         std::vector<int> uniq = saved;
         std::sort(uniq.begin(), uniq.end());
@@ -1679,17 +1679,17 @@ void test_cuda_vision_memory_loans(const std::filesystem::path & hf_dir) {
         CHECK((saved[0] == 1 && saved[1] == 4) || (saved[0] == 4 && saved[1] == 1));
 
         // Tight VRAM (< bank + padding + 256 MiB spare): return_device_memory() must defer without clearing
-        // vision_lent, without evicting peer bank 1 (drops_oom == 0), and without pinning a cramped plan_slots().
+        // lent, without evicting peer bank 1 (drops_oom == 0), and without pinning a cramped plan_slots().
         device_cap::limit(size_t(64) << 20);
         nc.return_device_memory();
-        CHECK(nc.vision_lent.count(0) == 1 && !nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
+        CHECK(nc.banks().lent().count(0) == 1 && !nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
         CHECK(nc.bank->stats().drops_oom == 0);
         device_cap::limit(SIZE_MAX);
         CHECK(nc.bank->slots(0) == cfg.n_expert);
 
-        // Once VRAM frees up, drain_idle() must restore deferred vision_lent banks cleanly.
+        // Once VRAM frees up, drain_idle() must restore deferred lent banks cleanly.
         nc.drain_idle();
-        CHECK(nc.vision_lent.empty() && nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
+        CHECK(nc.banks().lent().empty() && nc.bank->bank_ready(0) && nc.bank->bank_ready(1));
         CHECK(nc.bank->stats().drops_oom == 0);
     }
 #endif
@@ -1699,7 +1699,7 @@ void test_cuda_vision_memory_loans(const std::filesystem::path & hf_dir) {
     //        partitioning (clamping to floor=2 < target=6) instead of assuming target slots and throwing
     //        "active set exceeds slots", while matching unconstrained greedy tokens identically.
     //    (b) When plan_slots(0) < hot.size(), return_device_memory() must clamp seed_n to planned_slots
-    //        instead of throwing "active set exceeds slots" and dropping vision_lent.
+    //        instead of throwing "active set exceeds slots" and dropping the loan.
     {
         const std::vector<uint32_t> pf_p = {1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23};
         const auto ref_pf = nc.generate_spec(pf_p, 2, -1, nullptr);
@@ -1724,10 +1724,10 @@ void test_cuda_vision_memory_loans(const std::filesystem::path & hf_dir) {
         }
 #endif
         nc.bank->release_bank(0);
-        nc.vision_lent[0] = all_e;
+        nc.banks().add_lent(0, all_e);
         nc.bank->cap_unbuilt_layers({3, cfg.n_expert});
         nc.return_device_memory();
-        CHECK(nc.vision_lent.empty());
+        CHECK(nc.banks().lent().empty());
         CHECK(nc.bank->bank_ready(0) && nc.bank->slots(0) == 3);
         CHECK(!nc.bank->refill_queued());
         CHECK(nc.bank->stats().drops_oom == 0);
@@ -1736,29 +1736,29 @@ void test_cuda_vision_memory_loans(const std::filesystem::path & hf_dir) {
     // 3. Error / OOM catch cleanup & deferred retention inside return_device_memory().
     {
         nc.bank->release_bank(0);
-        nc.vision_lent[0] = {cfg.n_expert + 7};  // invalid expert ID forces prepare_for_compute() throw
+        nc.banks().add_lent(0, {cfg.n_expert + 7});  // invalid expert ID forces prepare_for_compute() throw
         nc.return_device_memory();
         CHECK(cudaPeekAtLastError() == cudaSuccess);
-        CHECK(nc.vision_lent.count(0) == 1 && !nc.bank->bank_ready(0));
+        CHECK(nc.banks().lent().count(0) == 1 && !nc.bank->bank_ready(0));
 
 #if defined(__linux__)
         // Simulate fragmentation OOM inside prepare_for_compute() despite headroom check passing.
         nc.bank->release_bank(1);
         const size_t orig_sb0 = nc.moe_slot_bytes[0];
-        nc.vision_lent[0] = {0, 1, 2};
+        nc.banks().add_lent(0, {0, 1, 2});
         nc.moe_slot_bytes[0] = 0;
         device_cap::limit(0);
         nc.return_device_memory();
         device_cap::limit(SIZE_MAX);
         nc.moe_slot_bytes[0] = orig_sb0;
         CHECK(cudaPeekAtLastError() == cudaSuccess);
-        CHECK(nc.vision_lent.count(0) == 1 && !nc.bank->bank_ready(0));
+        CHECK(nc.banks().lent().count(0) == 1 && !nc.bank->bank_ready(0));
 #endif
 
         // Retry with valid experts and freed headroom restores bank 0 and keeps forward/decode healthy.
-        nc.vision_lent[0] = {0, 1, 2};
+        nc.banks().add_lent(0, {0, 1, 2});
         nc.return_device_memory();
-        CHECK(nc.vision_lent.empty() && nc.bank->bank_ready(0));
+        CHECK(nc.banks().lent().empty() && nc.bank->bank_ready(0));
         const std::vector<uint32_t> p = {3, 17, 5, 42};
         CHECK(!nc.generate_spec(p, 2, -1, nullptr).empty());
     }
