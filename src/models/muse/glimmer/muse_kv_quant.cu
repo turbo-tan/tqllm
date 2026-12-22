@@ -68,7 +68,8 @@ void launch_attn_hd128_quant(const bf16 * q, const void * kc, const void * vc,
                              const bf16 * gate, size_t gate_stride,
                              void * out, float * part, const int * dpos,
                              int rows, int seq_hint, int n_head, int n_head_kv,
-                             float scale, PrepOut mode, cudaStream_t s) {
+                             float scale, PrepOut mode, cudaStream_t s,
+                             const int * d_tree_dep, const uint16_t * d_tree_anc) {
     const int gqa = n_head / n_head_kv;
     if (rows > 16 && muse_dev_has_tc_sm80()) {
         const dim3 grid(static_cast<unsigned>(n_head_kv), static_cast<unsigned>((rows * gqa + 63) / 64), 1u);
@@ -99,7 +100,8 @@ void launch_attn_hd128_quant(const bf16 * q, const void * kc, const void * vc,
         const int n_splits = std::clamp((eff_seq + 63) / 64, 4, 24);
         const dim3 tc_grid{static_cast<unsigned>(n_splits), static_cast<unsigned>(n_head_kv), static_cast<unsigned>(q_blocks)};
         muse_attn_decode_tc_split_hd128_k<64, 32, K_BITS, V_BITS><<<tc_grid, 128, 0, s>>>(
-            q, kc, vc, kc_s, vc_s, part, dpos, rows, n_head, n_head_kv, n_splits, scale, 0, 0);
+            q, kc, vc, kc_s, vc_s, part, dpos, rows, n_head, n_head_kv, n_splits, scale, 0, 0,
+            d_tree_dep, d_tree_anc);
         tqllm_muse::attention_hd128_merge_gate(part, gate, gate_stride, out, rows, n_head, n_splits, mode, s);
         return;
     }
@@ -114,7 +116,7 @@ void launch_attn_hd128_quant(const bf16 * q, const void * kc, const void * vc,
             const dim3 tc_grid{unsigned(n_splits), unsigned(n_head_kv), unsigned(q_blocks)};
             muse_attn_decode_tc_volta_split_hd128_k<K_BITS, V_BITS><<<tc_grid, 128, 0, s>>>(
                 q + offset, kc, vc, kc_s, vc_s, part, dpos, chunk_rows, n_head, n_head_kv,
-                n_splits, row_offset, scale, 0, 0);
+                n_splits, row_offset, scale, 0, 0, d_tree_dep, d_tree_anc);
             tqllm_muse::attention_hd128_merge_gate(part, gate + size_t(row_offset) * gate_stride, gate_stride,
                                                  static_cast<char *>(out) + offset * sizeof(bf16),
                                                  chunk_rows, n_head, n_splits, mode, s);
@@ -132,7 +134,7 @@ void launch_attn_hd128_quant(const bf16 * q, const void * kc, const void * vc,
         const dim3 split_grid(unsigned(n_splits), unsigned(n_head_kv * gqa_chunks), unsigned(chunk_rows));
         muse_attn_decode_split_hd128_quant_k<K_BITS, V_BITS><<<split_grid, unsigned(threads), 0, s>>>(
             q + offset, kc, vc, kc_s, vc_s, part, dpos, n_head, n_head_kv, gqa_chunks,
-            n_splits, row_offset, scale);
+            n_splits, row_offset, scale, d_tree_dep, d_tree_anc);
         tqllm_muse::attention_hd128_merge_gate(part, gate + size_t(row_offset) * gate_stride, gate_stride,
                                              static_cast<char *>(out) + offset * sizeof(bf16),
                                              chunk_rows, n_head, n_splits, mode, s);
@@ -178,22 +180,23 @@ void attention_hd128_gated_quant(const bf16 * q, const void * kc, const void * v
                                  const bf16 * gate, size_t gate_stride,
                                  void * out, float * part, const int * dpos,
                                  int rows, int seq_hint, int n_head, int n_head_kv,
-                                 float scale, PrepOut mode, cudaStream_t s) {
+                                 float scale, PrepOut mode, cudaStream_t s,
+                                 const int * d_tree_dep, const uint16_t * d_tree_anc) {
     const int code = k_bits * 100 + v_bits;
     switch (code) {
         case 1616:
             attention_hd128_gated(q, static_cast<const bf16 *>(kc), static_cast<const bf16 *>(vc),
                                   gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv,
-                                  scale, 0, 0, mode, s);
+                                  scale, 0, 0, mode, s, d_tree_dep, d_tree_anc);
             return;
-        case 808: launch_attn_hd128_quant<8, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s); return;
-        case 404: launch_attn_hd128_quant<4, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s); return;
-        case 804: launch_attn_hd128_quant<8, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s); return;
-        case 408: launch_attn_hd128_quant<4, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s); return;
-        case 1608: launch_attn_hd128_quant<16, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s); return;
-        case 816: launch_attn_hd128_quant<8, 16>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s); return;
-        case 1604: launch_attn_hd128_quant<16, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s); return;
-        case 416: launch_attn_hd128_quant<4, 16>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s); return;
+        case 808: launch_attn_hd128_quant<8, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
+        case 404: launch_attn_hd128_quant<4, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
+        case 804: launch_attn_hd128_quant<8, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
+        case 408: launch_attn_hd128_quant<4, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
+        case 1608: launch_attn_hd128_quant<16, 8>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
+        case 816: launch_attn_hd128_quant<8, 16>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
+        case 1604: launch_attn_hd128_quant<16, 4>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
+        case 416: launch_attn_hd128_quant<4, 16>(q, kc, vc, kc_s, vc_s, gate, gate_stride, out, part, dpos, rows, seq_hint, n_head, n_head_kv, scale, mode, s, d_tree_dep, d_tree_anc); return;
         default:
             throw std::invalid_argument("muse: unsupported KV bit pair");
     }

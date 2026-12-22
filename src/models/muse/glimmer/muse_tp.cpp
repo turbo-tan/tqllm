@@ -429,6 +429,11 @@ void MuseEngine::allocate_tp() {
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_amax_), sizeof(uint32_t)));
     ck(cudaHostAlloc(reinterpret_cast<void **>(&h_verify_amax_), size_t(kMaxVerifyN) * sizeof(uint32_t),
                      cudaHostAllocMapped | cudaHostAllocPortable));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), size_t(kMaxVerifyN) * sizeof(int)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_kv_descs_),
+                      std::max<size_t>(1u, size_t(hp.n_layer)) * sizeof(mk::MuseTreeKvDesc)));
 
     const bool need_host_stage = (!p2p_uva_ && devs_[0].dev != devs_[1].dev);
     if (need_host_stage) {
@@ -493,6 +498,12 @@ void MuseEngine::allocate_tp() {
             D.fq4_meta = Buf(size_t(kMaxVerifyN) * (max_in_pad / 256u) * sizeof(tqllm_cuda::Fq4ActGrp));
         }
         D.dpos = Buf(sizeof(int));
+        D.d_tree_dep = Buf(size_t(kMaxVerifyN) * sizeof(int));
+        D.d_tree_anc = Buf(size_t(kMaxVerifyN) * sizeof(uint16_t));
+        D.d_tree_path = Buf(size_t(kMaxVerifyN) * sizeof(int));
+        if (hp.n_layer > 0) {
+            D.d_tree_kv_descs = Buf(size_t(hp.n_layer) * sizeof(mk::MuseTreeKvDesc));
+        }
         D.tp_tokens = Buf(R * sizeof(uint32_t));
         for (int p = 0; p < 2; ++p) {
             D.tp_proj_f32[p] = Buf(size_t(kMaxVerifyN) * H * sizeof(float));
@@ -1181,7 +1192,8 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                                  qkvg + QD_loc + KD_loc, qkvg_stride,
                                  L.q_norm.as<float>(), L.k_norm.as<float>(),
                                  q, kc, vc, n, NH_loc, NKV_loc, HD, rot_dim, hp.f_norm_rms_eps,
-                                 dp, is_swa, theta, hp.interleaved_rope, ring, D.stream);
+                                 dp, is_swa, theta, hp.interleaved_rope, ring, D.stream,
+                                 tree_verify_ ? D.d_tree_dep.as<int>() : nullptr);
                 }
                 gate_ptr = qkvg + QD_loc + 2 * KD_loc;
                 gate_stride = qkvg_stride;
@@ -1219,7 +1231,8 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
                     mk::prep_qkv(q_raw, size_t(QD_loc), k_raw, size_t(KD_loc), v_raw, size_t(KD_loc),
                                  L.q_norm.as<float>(), L.k_norm.as<float>(),
                                  q, kc, vc, n, NH_loc, NKV_loc, HD, rot_dim, hp.f_norm_rms_eps,
-                                 dp, is_swa, theta, hp.interleaved_rope, ring, D.stream);
+                                 dp, is_swa, theta, hp.interleaved_rope, ring, D.stream,
+                                 tree_verify_ ? D.d_tree_dep.as<int>() : nullptr);
                 }
                 gate_ptr = ag_raw;
                 gate_stride = size_t(QD_loc);
@@ -1227,13 +1240,17 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
 
             const mk::PrepOut o_mode = tp_prep_mode_for(L.o);
             void * o_in = (o_mode == mk::PrepOut::Bf16) ? static_cast<void *>(at) : D.xh.p;
+            const int * tdep = tree_verify_ ? D.d_tree_dep.as<int>() : nullptr;
+            const uint16_t * tanc = tree_verify_ ? D.d_tree_anc.as<uint16_t>() : nullptr;
             if (quant_kv) {
                 mk::attention_hd128_gated_quant(q, D.tp_kc[l].p, D.tp_vc[l].p, kc_s, vc_s, k_bits_, v_bits_,
                                                 gate_ptr, gate_stride, o_in, D.part.as<float>(),
-                                                dp, n, seq_hint, NH_loc, NKV_loc, scale, o_mode, D.stream);
+                                                dp, n, seq_hint, NH_loc, NKV_loc, scale, o_mode, D.stream,
+                                                tdep, tanc);
             } else {
                 mk::attention_hd128_gated(q, kc, vc, gate_ptr, gate_stride, o_in, D.part.as<float>(),
-                                          dp, n, seq_hint, NH_loc, NKV_loc, scale, window, ring, o_mode, D.stream);
+                                          dp, n, seq_hint, NH_loc, NKV_loc, scale, window, ring, o_mode, D.stream,
+                                          tdep, tanc);
             }
             if (o_fq4_tp) {
                 if (sync_tp_amax) {
@@ -1466,6 +1483,7 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
             mk::tp_merge_argmax_rows(D0.tp_best_v.as<float>(), D0.tp_best_i.as<uint32_t>(),
                                      v1_ptr, i1_ptr, out_amax, head_rows, D0.stream,
                                      all_rows ? d_verify_amax_map_ : nullptr);
+            verify_amax_mapped_ready_ = (all_rows && d_verify_amax_map_ != nullptr);
 
             if (need_full_logits) {
                 float * dst_full = all_rows ? vlog_.as<float>() : logits_.as<float>();
@@ -1499,6 +1517,7 @@ void MuseEngine::forward_tp_body_range(uint32_t l_beg, uint32_t l_end, int n, in
 }
 
 void MuseEngine::forward_tp(const uint32_t * ids, int n, uint32_t pos, bool head, bool all_rows) {
+    if (tp_mode_) verify_amax_mapped_ready_ = false;
     if (n < 1 || n > rows_ || uint64_t(pos) + uint64_t(n) > context_) {
         throw std::runtime_error("muse: token block outside the context");
     }
@@ -1571,10 +1590,12 @@ void MuseEngine::forward_tp(const uint32_t * ids, int n, uint32_t pos, bool head
     host_stage_busy_ = true;
 
     const bool need_full_logits = head && !fast_greedy_head_;
+    verify_amax_mapped_ready_ = uses_mapped_verify_amax(n, head, all_rows, need_full_logits);
+    const bool tree_active = all_rows && tree_verify_;
     const int seq_max = int(pos) + n;
     const bool graph_eligible = head && !has_active_images_in_range(pos, n) &&
         ((n == 1 && !all_rows) || (all_rows && n >= 1 && n <= kMaxVerifyN));
-    const int mode_flags = (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0) | (dev_tok_stage ? 4 : 0);
+    const int mode_flags = (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0) | (dev_tok_stage ? 4 : 0) | (tree_active ? 8 : 0);
     const std::pair<int, int> warm_key{n, mode_flags};
     const bool do_warm = graph_eligible && (warmed_graphs_.find(warm_key) == warmed_graphs_.end());
     const int bucket = std::max<int>(640, int(context_));

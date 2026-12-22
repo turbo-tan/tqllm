@@ -29,6 +29,7 @@ mk::PrepOut prep_mode_for(const Mat & m) {
 }  // namespace
 
 void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::vector<BatchSeg> & segs) {
+    verify_amax_mapped_ready_ = false;
     const int S = int(segs.size());
     const int max_verify = slots_ * kMaxVerifyN;
     if (S < 1 || S > slots_ || total_n < 1 || total_n > max_verify || tp_mode_ || devs_.size() != 1u) {
@@ -442,7 +443,7 @@ uint32_t MuseEngine::prefix_reuse(int s, const std::vector<uint32_t> & p) const 
     return uint32_t(i);
 }
 
-void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int) {
+void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int req_drafts) {
     if (prompt.empty()) {
         throw std::runtime_error("muse: empty prompt");
     }
@@ -507,7 +508,8 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
     st.gen.count = count;
     st.gen.pos = uint32_t(prompt.size());
     st.gen.done = (count == 0);
-    if (drafter_ && !fixed_drafts_ && max_drafts_ == Dflash2WidthPolicy::kWide) {
+    st.gen.req_drafts = (req_drafts > 0) ? req_drafts : 0;
+    if (drafter_ && !fixed_drafts_ && max_drafts_ == Dflash2WidthPolicy::kWide && st.gen.req_drafts == 0) {
         st.width_policy.begin(int(prompt.size()));
     }
     st.gen.tok = pick({});
@@ -538,11 +540,113 @@ bool MuseEngine::spec_advance() {
     if (drafter_ && max_drafts_ > 0 && st.sp.temperature <= 0.0f && !st.sp.penalized()) {
         const uint32_t remain_ctx = (context_ > g.pos + 1u) ? (context_ - g.pos - 1u) : 0u;
         const uint32_t remain_cnt = (g.count > g.out.size()) ? uint32_t(g.count - g.out.size()) : 0u;
-        const bool use_policy = !fixed_drafts_ && (max_drafts_ == Dflash2WidthPolicy::kWide);
-        const int policy_w = use_policy ? st.width_policy.choose() : max_drafts_;
+        const int eff_max = (g.req_drafts > 0) ? std::min(g.req_drafts, max_drafts_) : max_drafts_;
+        // Keep tree verify nodes inside a single BN=32 attention tile so BF16 softmax/MMA order stays bit-exact with plain decoding.
+        const int tile_rem = 32 - int(g.pos & 31u);
+        const bool use_tree = tree_enabled_ && (slots_ == 1) && (hp.n_embd_head_k == 128) && (tile_rem >= 8);
+        if (use_tree) {
+            const int budget_cap = (g.req_drafts > 0) ? eff_max : std::min(tree_budget_, eff_max);
+            const int budget = (remain_cnt <= 1u)
+                ? 0
+                : std::min<int>({budget_cap, drafter_->block() - 1, int(remain_ctx) - 1, int(remain_cnt) - 1, tile_rem - 1});
+            if (budget > 0) {
+                std::vector<int> tree_toks, tree_par, tree_dep;
+                {
+                    ScopedRank srl(*this, drafter_rank());
+                    drafter_->select_sequence(cur_slot_);
+                    drafter_->draft_tree(g.tok, g.pos, budget, dfl_embed(), dfl_head(),
+                                         tree_toks, tree_par, tree_dep, 1.0f, tree_min_prob_);
+                }
+                const int n = int(tree_toks.size());
+                if (n >= 2) {
+                    bool is_chain = true;
+                    for (int i = 1; i < n; ++i) {
+                        if (tree_par[size_t(i)] != i - 1 || tree_dep[size_t(i)] != i) {
+                            is_chain = false;
+                            break;
+                        }
+                    }
+                    uint32_t next[kMaxVerifyN]{};
+                    if (is_chain) {
+                        uint32_t chain_blk[kMaxVerifyN]{};
+                        for (int i = 0; i < n; ++i) {
+                            chain_blk[i] = uint32_t(tree_toks[size_t(i)]);
+                        }
+                        verify(chain_blk, n, g.pos, next);
+                    } else {
+                        uint16_t anc[kMaxVerifyN]{};
+                        anc[0] = 1u;
+                        for (int i = 1; i < n; ++i) {
+                            anc[i] = anc[size_t(tree_par[size_t(i)])] | uint16_t(1u << i);
+                        }
+                        verify_tree(tree_toks.data(), tree_dep.data(), anc, n, g.pos, next);
+                    }
+                    int path[kMaxVerifyN]{};
+                    int m = 1;
+                    path[0] = 0;
+                    int cur_node = 0;
+                    while (m < n) {
+                        const uint32_t want_tok = next[cur_node];
+                        int child = -1;
+                        for (int i = cur_node + 1; i < n; ++i) {
+                            if (tree_par[size_t(i)] == cur_node && uint32_t(tree_toks[size_t(i)]) == want_tok) {
+                                child = i;
+                                break;
+                            }
+                        }
+                        if (child < 0) break;
+                        path[m++] = child;
+                        cur_node = child;
+                    }
+                    const int a = m - 1;
+                    if (!is_chain) {
+                        compact_tree_state(cur_slot_, g.pos, path, m, true);
+                    }
+                    if (st.cached.size() > g.pos) {
+                        st.cached.resize(g.pos);
+                    }
+                    if (st.cached.size() == g.pos) {
+                        for (int k = 0; k < m; ++k) {
+                            st.cached.push_back(uint32_t(tree_toks[size_t(path[k])]));
+                        }
+                    }
+                    {
+                        ScopedRank srl(*this, drafter_rank());
+                        drafter_->select_sequence(cur_slot_);
+                        drafter_->inject(feat_.as<bf16>(), m, g.pos);
+                    }
+                    g.draft_proposed += uint64_t(n - 1);
+                    ++g.steps;
+                    for (int j = 0; j < a; ++j) {
+                        const uint32_t dt = uint32_t(tree_toks[size_t(path[1 + j])]);
+                        if (tok_.is_eog(dt) && !st.ignore_eos) {
+                            g.draft_accepted += uint64_t(j);
+                            g.tok = dt;
+                            g.pos += uint32_t(1 + j);
+                            g.done = true;
+                            return false;
+                        }
+                        g.out.push_back(dt);
+                        if (g.out.size() >= g.count) {
+                            g.draft_accepted += uint64_t(j);
+                            g.tok = dt;
+                            g.pos += uint32_t(1 + j);
+                            g.done = true;
+                            return false;
+                        }
+                    }
+                    g.draft_accepted += uint64_t(a);
+                    g.pos += uint32_t(m);
+                    g.tok = next[cur_node];
+                    return true;
+                }
+            }
+        }
+        const bool use_policy = !fixed_drafts_ && (max_drafts_ == Dflash2WidthPolicy::kWide) && (g.req_drafts == 0);
+        const int policy_w = use_policy ? st.width_policy.choose() : eff_max;
         const int want = (remain_cnt <= 1u)
             ? 0
-            : std::min<int>({policy_w, max_drafts_, drafter_->block() - 1, int(remain_ctx) - 1});
+            : std::min<int>({policy_w, eff_max, drafter_->block() - 1, int(remain_ctx) - 1, int(remain_cnt) - 1});
         if (want > 0) {
             const auto step_t0 = std::chrono::steady_clock::now();
             std::vector<uint32_t> drafts;
@@ -678,10 +782,11 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
         }
         const bool greedy = (st.sp.temperature <= 0.0f && !st.sp.penalized());
         int want = 0;
-        if (drafter_ && max_drafts_ > 0 && greedy) {
+        const int eff_max = (g.req_drafts > 0) ? std::min(g.req_drafts, max_drafts_) : max_drafts_;
+        if (drafter_ && eff_max > 0 && greedy) {
             const uint32_t remain_ctx = (context_ > g.pos + 1u) ? (context_ - g.pos - 1u) : 0u;
             const uint32_t remain_cnt = (g.count > g.out.size()) ? uint32_t(g.count - g.out.size()) : 0u;
-            want = std::min<int>({max_drafts_, drafter_->block() - 1,
+            want = std::min<int>({eff_max, drafter_->block() - 1,
                                   int(std::min(remain_ctx, remain_cnt)) - 1});
             if (want < 0) want = 0;
         }
@@ -863,13 +968,8 @@ std::vector<uint32_t> MuseEngine::spec_finish(uint64_t * stats) {
     return out;
 }
 
-void MuseEngine::verify_dev(int n, uint32_t pos, const uint32_t * h_drafts, uint32_t anchor, uint32_t * next) {
-    if (n <= 0 || n > kMaxVerifyN) {
-        throw std::invalid_argument("muse: verify_dev requires 1..16 tokens");
-    }
-    SlotState & st = sl();
-    forward(nullptr, n, pos, true, true);
-    if (d_verify_amax_map_ && (tp_mode_ || fast_greedy_head_)) {
+void MuseEngine::read_verify_amax(int n, uint32_t * dst) {
+    if (verify_amax_mapped_ready_) {
         ScopedRank sr0(*this, 0);
         ck(cudaStreamSynchronize(cur().stream));
         host_stage_busy_ = false;
@@ -881,6 +981,18 @@ void MuseEngine::verify_dev(int n, uint32_t pos, const uint32_t * h_drafts, uint
         }
         synchronize();
     }
+    if (dst) {
+        std::memcpy(dst, h_verify_amax_, size_t(n) * sizeof(uint32_t));
+    }
+}
+
+void MuseEngine::verify_dev(int n, uint32_t pos, const uint32_t * h_drafts, uint32_t anchor, uint32_t * next) {
+    if (n <= 0 || n > kMaxVerifyN) {
+        throw std::invalid_argument("muse: verify_dev requires 1..16 tokens");
+    }
+    SlotState & st = sl();
+    forward(nullptr, n, pos, true, true);
+    read_verify_amax(n, next);
     if (st.cached.size() > pos) {
         st.cached.resize(pos);
     }
@@ -889,9 +1001,6 @@ void MuseEngine::verify_dev(int n, uint32_t pos, const uint32_t * h_drafts, uint
         if (n > 1) {
             st.cached.insert(st.cached.end(), h_drafts, h_drafts + (n - 1));
         }
-    }
-    if (next) {
-        std::memcpy(next, h_verify_amax_, size_t(n) * sizeof(uint32_t));
     }
 }
 
@@ -910,15 +1019,112 @@ void MuseEngine::verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next
     if (st.cached.size() == pos) {
         st.cached.insert(st.cached.end(), t, t + n);
     }
-    {
-        ScopedRank srl(*this, head_rank());
-        ck(cudaMemcpyAsync(h_verify_amax_, verify_amax_.p, size_t(n) * sizeof(uint32_t),
-                           cudaMemcpyDeviceToHost, cur().stream));
+    read_verify_amax(n, next);
+}
+
+void MuseEngine::verify_tree(const int * toks, const int * deps, const uint16_t * anc,
+                             int n, uint32_t pos, uint32_t * next) {
+    if (n <= 0 || n > kMaxVerifyN || !toks || !deps || !anc) {
+        throw std::invalid_argument("muse: verify_tree requires 1..16 valid tree nodes");
     }
-    synchronize();
-    if (next) {
-        std::memcpy(next, h_verify_amax_, size_t(n) * sizeof(uint32_t));
+    if (hp.n_embd_head_k != 128) {
+        throw std::runtime_error("muse: verify_tree requires head_dim == 128");
     }
+    uint32_t utoks[kMaxVerifyN]{};
+    for (int i = 0; i < n; ++i) {
+        utoks[i] = uint32_t(toks[i]);
+    }
+    if (n == 1) {
+        verify(utoks, 1, pos, next);
+        return;
+    }
+    if (host_stage_busy_) {
+        synchronize();
+    }
+    std::memcpy(h_tree_dep_, deps, size_t(n) * sizeof(int));
+    std::memcpy(h_tree_anc_, anc, size_t(n) * sizeof(uint16_t));
+    for (int r = 0; r < int(devs_.size()); ++r) {
+        ScopedRank sr(*this, r);
+        ck(cudaMemcpyAsync(cur().d_tree_dep.p, h_tree_dep_, size_t(n) * sizeof(int),
+                           cudaMemcpyHostToDevice, cur().stream));
+        ck(cudaMemcpyAsync(cur().d_tree_anc.p, h_tree_anc_, size_t(n) * sizeof(uint16_t),
+                           cudaMemcpyHostToDevice, cur().stream));
+    }
+
+    struct TreeVerifyGuard {
+        bool & flag;
+        explicit TreeVerifyGuard(bool & f) : flag(f) { flag = true; }
+        ~TreeVerifyGuard() { flag = false; }
+    } tvg(tree_verify_);
+
+    forward(utoks, n, pos, true, true);
+    read_verify_amax(n, next);
+}
+
+void MuseEngine::compact_tree_state(int slot, uint32_t pos, const int * path, int m, bool compact_feat) {
+    if (m <= 1) {
+        return;
+    }
+    bool is_identity = true;
+    for (int j = 1; j < m; ++j) {
+        if (path[j] != j) {
+            is_identity = false;
+            break;
+        }
+    }
+    if (is_identity) {
+        return;
+    }
+    if (host_stage_busy_) {
+        synchronize();
+    }
+    std::memcpy(h_tree_path_, path, size_t(m) * sizeof(int));
+
+    const int nkv_loc = tp_mode_ ? int(hp.n_head_kv / 2u) : int(hp.n_head_kv);
+    const size_t hd = size_t(hp.n_embd_head_k);
+    const SlotState & st = sl(slot);
+
+    for (int r = 0; r < int(devs_.size()); ++r) {
+        ScopedRank sr(*this, r);
+        DevCtx & D = cur();
+        ck(cudaMemcpyAsync(D.d_tree_path.p, h_tree_path_, size_t(m) * sizeof(int),
+                           cudaMemcpyHostToDevice, D.stream));
+
+        const uint32_t l_beg = tp_mode_ ? 0u : D.range.lo;
+        const uint32_t l_end = tp_mode_ ? hp.n_layer : D.range.hi;
+        const int nl = int(l_end - l_beg);
+        if (nl > 0) {
+            mk::MuseTreeKvDesc * descs = h_tree_kv_descs_ + size_t(l_beg);
+            for (uint32_t l = l_beg; l < l_end; ++l) {
+                const bool is_swa = hp.is_swa(l);
+                const int ring = is_swa ? swa_ring_ : 0;
+                const bool quant_kv = !is_swa && (k_bits_ != 16 || v_bits_ != 16);
+                auto & d = descs[size_t(l - l_beg)];
+                d.kc = tp_mode_ ? D.tp_kc[l].p : st.kc[l].p;
+                d.vc = tp_mode_ ? D.tp_vc[l].p : st.vc[l].p;
+                d.kc_s = quant_kv ? (tp_mode_ ? D.tp_kc_s[l].as<__half>() : st.kc_s[l].as<__half>()) : nullptr;
+                d.vc_s = quant_kv ? (tp_mode_ ? D.tp_vc_s[l].as<__half>() : st.vc_s[l].as<__half>()) : nullptr;
+                auto row_b = [&](int bits) -> size_t {
+                    if (is_swa || bits == 16) return size_t(nkv_loc) * hd * sizeof(bf16);
+                    if (bits == 8) return size_t(nkv_loc) * 128u;
+                    return size_t(nkv_loc) * 64u;
+                };
+                d.row_bytes_k = row_b(k_bits_);
+                d.row_bytes_v = row_b(v_bits_);
+                d.row_bytes_s = quant_kv ? (size_t(nkv_loc) * 4u * sizeof(__half)) : 0u;
+                d.ring = ring;
+            }
+            ck(cudaMemcpyAsync(D.d_tree_kv_descs.p, descs, size_t(nl) * sizeof(mk::MuseTreeKvDesc),
+                               cudaMemcpyHostToDevice, D.stream));
+            mk::compact_tree_kv(D.d_tree_kv_descs.as<mk::MuseTreeKvDesc>(), nl,
+                                D.d_tree_path.as<int>(), m, int(pos), D.stream);
+        }
+        if (compact_feat && drafter_ && r == last_rank()) {
+            mk::compact_tree_feat(feat_.as<bf16>(), size_t(drafter_->features()),
+                                  D.d_tree_path.as<int>(), m, D.stream);
+        }
+    }
+    host_stage_busy_ = true;
 }
 
 }  // namespace muse_detail

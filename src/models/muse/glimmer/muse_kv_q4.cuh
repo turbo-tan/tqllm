@@ -171,8 +171,11 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_quant_k(
     int gqa_chunks,
     int n_splits,
     int row_offset,
-    float scale
+    float scale,
+    const int * __restrict__ tree_dep = nullptr,
+    const uint16_t * __restrict__ tree_anc = nullptr
 ) {
+    (void)tree_dep;
     const int split_id = int(blockIdx.x);
     const int kv_chunk = int(blockIdx.y);
     const int kv_h = kv_chunk / gqa_chunks;
@@ -186,7 +189,10 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_quant_k(
     const int h = kv_h * gqa + h_local;
     const int row = int(blockIdx.z);
 
-    const int q_pos = *dpos + row_offset + row;
+    const int base_pos = *dpos;
+    const int qr = row_offset + row;
+    const int q_pos = base_pos + qr;
+    const uint16_t tree_mask = tree_anc ? tree_anc[qr] : 0xffffu;
     const int k_end = q_pos + 1;
     const int chunk = (k_end + n_splits - 1) / n_splits;
     const int s_beg = split_id * chunk;
@@ -214,7 +220,7 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_quant_k(
     float l = 0.0f;
 
     int kpos = s_beg;
-    for (; kpos + 3 < s_end; kpos += 4) {
+    for (; kpos + 3 < s_end && (!tree_anc || kpos + 3 < base_pos); kpos += 4) {
         float sc[4];
 #pragma unroll
         for (int u = 0; u < 4; ++u) {
@@ -254,6 +260,9 @@ __global__ void __launch_bounds__(512) muse_attn_decode_split_hd128_quant_k(
     }
 
     for (; kpos < s_end; ++kpos) {
+        if (tree_anc && kpos >= base_pos && !((tree_mask >> (kpos - base_pos)) & 1u)) {
+            continue;
+        }
         const size_t h_idx = size_t(kpos) * size_t(n_head_kv) + size_t(kv_h);
         float k0, k1, k2, k3;
         muse_kv_load4<K_BITS>(kc, kc_s, h_idx, lane, k0, k1, k2, k3);
