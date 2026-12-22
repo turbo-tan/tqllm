@@ -1129,6 +1129,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &gsnap);  // every rank keeps the grid state, or none
         if (f_.cp->run.split) DecodeModel::split_min(*f_.cp->run.split, &bsnap);
     }
+    std::optional<size_t> kv_to_dev_keep;
     auto reserve_banks = [&] {
         if (!planned) return;
         // Start gathering the first chunk while the banks, KV and arena are set up.
@@ -1168,6 +1169,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 [&](int l) { return f_.cache->bank_ready(l) && f_.cache->slots(l) >= c.experts; });
         tqllm::PrefillPlan plan;
         bool clear_mtp_for_resident = false;
+        bool plan_sized_context = false;
+        size_t written_host_kv = 0;
         {   // a multi-chunk prompt clears the MTP bank before its trunk, so its room comes back to the plan
             const size_t mtp_room = T > chunk ? (mtp_bank ? mtp_bank : (f_.mtp_cache ? f_.mtp_cache->stats().device_bytes : 0)) : 0;
             const auto r_now = room_for(mtp_room, heads_parked);
@@ -1179,6 +1182,18 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 tg.workspace_bytes = tqllm::flashnext::admit_workspace(
                     tu.workspace_bytes, sc_ws_bytes, tqllm::flashnext::select_prefill_reserve_bytes(false, 0, P0 + T > sparse_from_plan, false));
                 plan.need = std::min(plan.need, tqllm::prefill_plan(sh, tg, T, plan_free).need);
+            }
+            const bool move_kv_back = turn ? turn_lm : kv_back_for_prompt(T, chunk);
+            if (move_kv_back && S().model_) {
+                auto add_written = [&](const AttentionState & a) {
+                    if (!a.k || !a.k->vmm) return;
+                    const size_t cap = size_t(kv_cap(a, S().model_->kv_capacity));
+                    for (const KvBuf * b : {a.k.get(), a.v.get()})
+                        written_host_kv += tqllm::flashnext::kv_written_host_bytes(
+                            b->on_host, b->page, b->bytes, cap, size_t(std::max(0, a.len)));
+                };
+                for (int sl = 0; sl < S().model_->state_slots(); ++sl) add_written(S().model_->att[size_t(sl)]);
+                if (need_mtp) add_written(S().model_->mtp_att);
             }
             if (!f_.cp->run.split && f_.cp->run.tune.borrow == tqllm::BorrowMode::Auto && (T <= chunk || all_res)) {
                 int piece = 0; bool seen_short = false, has_interior_short_turn = false;
@@ -1195,15 +1210,17 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 const bool qsa_active = P0 + T > sparse_from_plan;
                 int unalloc_kv = 0, unalloc_idx = 0;
                 size_t host_kv_back = 0;
-                const bool move_kv_back = turn ? turn_lm : kv_back_for_prompt(T, chunk);
                 auto check_att = [&](const AttentionState & a, bool has_idx) {
                     if (!a.k) { ++unalloc_kv; if (has_idx) ++unalloc_idx; return; }
                     if (has_idx && !a.qsa) ++unalloc_idx;
-                    // kv_to_device moves the written host pages only (an unwritten page is mapped when first written)
-                    if (move_kv_back && a.k->vmm)
+                    // Count written host pages (when move_kv_back) plus unwritten host pages in [a.len, P) to promote (#267).
+                    if (a.k->vmm) {
+                        const size_t cap = size_t(kv_cap(a, S().model_->kv_capacity));
                         for (const KvBuf * b : {a.k.get(), a.v.get()})
-                            host_kv_back += tqllm::flashnext::kv_written_host_bytes(b->on_host, b->page, b->bytes,
-                                                                                   size_t(kv_cap(a, S().model_->kv_capacity)), size_t(std::max(0, a.len)));
+                            host_kv_back += tqllm::flashnext::kv_prefill_host_promote_bytes(
+                                b->on_host, b->page, b->bytes, cap, size_t(std::max(0, a.len)),
+                                size_t(P), b->device_bytes(), b->device_share, move_kv_back);
+                    }
                 };
                 for (int sl = 0; sl < S().model_->state_slots(); ++sl)
                     if (checkpoint.has_tensor("blk." + std::to_string(S().model_->phys_layer(sl)) + ".indexer.k_proj.weight"))
@@ -1296,6 +1313,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                         const auto p_live = tqllm::prefill_plan(sh, tn_try, T, live_avail > kNoBorrowHeadroom ? live_avail - kNoBorrowHeadroom : 0);
                         if (tqllm::should_commit_resident_no_borrow(f_.cp->run.exact, p_live)) {
                             picked_no_borrow = true;
+                            plan_sized_context = (unalloc_attn == 0);
                             clear_mtp_for_resident = drop_mtp;
                             chunk = picked.chunk;
                             rows = prompt_step_rows(turn, live, P0 ? S().snap_rows_ : 0, T, chunk);
@@ -1311,6 +1329,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 if (!picked_no_borrow &&
                     (T <= chunk ? (!has_interior_short_turn || p_sized.release == 0) : (all_res && p_sized.release == 0))) {
                     plan = p_sized;
+                    plan_sized_context = (unalloc_attn == 0);
                     arena_req = std::max(tn.arena_bytes, tqllm::prefill_arena_bytes(std::max(256, n)));
                     f_.cp->rt.dhc.one_pass_max = one_pass_max;
                     f_.cp->rt.dhc.req = sized_dense;
@@ -1449,14 +1468,16 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 if ((l < S().model_->att.size() ? S().model_->att[l] : S().model_->mtp_att).qsa) ++idx_layers;
         const size_t idx_resident = size_t(idx_layers) * tqllm::prefill_index_bytes(plan_cap, c.index_dim, 4, f_.mem_shape.kv_pos_bytes,
             kv_host ? tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384)) : 0);
-        const size_t kv_resident = tqllm::flashnext::plan_resident_bytes(S().model_ ? S().model_->kv_device_bytes() : 0, idx_resident,
-                                                                         plan.need, std::max(plan.trunk_peak, plan.catchup_peak));
+        const size_t kv_resident = tqllm::flashnext::ledger_resident_credit(
+            plan_sized_context, S().model_ ? S().model_->kv_device_bytes() : 0, idx_resident,
+            plan.need, std::max(plan.trunk_peak, plan.catchup_peak));
         if (tqllm::debug_on("mem"))
             std::fprintf(stderr, "LEDGER plan credit: %.0f MB of the need already allocated (K/V %.0f MB, indexer keys %.0f MB)\n",
                          kv_resident / 1048576.0, (S().model_ ? S().model_->kv_device_bytes() : 0) / 1048576.0, idx_resident / 1048576.0);
         tqllm::PrefillPlan ledger_plan = plan;
         ledger_plan.need -= kv_resident;
         const int borrow_epoch0 = f_.cp->rt.bank_epoch;
+        kv_to_dev_keep = tqllm::flashnext::kv_to_device_keep_free(ledger_plan.need, written_host_kv, tu.workspace_bytes);
         tqllm::borrow_banks(ledger, ledger_plan, borrow_all ? tqllm::BorrowMode::All : f_.cp->run.tune.borrow, f_.cp->run.tune.borrow_count, bankless,
                             tqllm::borrow_spare_bytes(ledger_plan, f_.cp->run.small_card && !all_res));
         S().plan_catchup_bytes_ = plan.catchup_peak;
@@ -1512,7 +1533,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         f_.cp->rt.qsa_ms = 0; p0 = pclk::now();
         mem_note("banks borrowed"); stamp("plan + banks borrowed");
         if (two_rank_single_slot && heads_parked && !host_res) { checkpoint.unpark_heads(); heads_parked = 0; }
-        if (const size_t back = (turn ? turn_lm : kv_back_for_prompt(T, chunk)) ? S().model_->kv_to_device() : 0)
+        if (const size_t back = (turn ? turn_lm : kv_back_for_prompt(T, chunk))
+                                    ? (kv_to_dev_keep ? S().model_->kv_to_device(*kv_to_dev_keep) : S().model_->kv_to_device())
+                                    : 0)
             std::fprintf(stderr, "tqllm: attention KV: %.0f MB back on the device for this prompt\n", back / 1048576.0);
         if (host_res) {
             if (S().ledger_ && !S().ledger_->borrowed_layers().empty() && f_.mtp_cache) {

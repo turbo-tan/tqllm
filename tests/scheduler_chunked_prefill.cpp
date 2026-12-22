@@ -90,6 +90,7 @@ struct MockConfig {
     int abort_count[4] = {};
     int first_hook_calls = 0;
     std::vector<std::string> events;
+    std::vector<int> continuations;
 };
 
 static MockConfig * g_cfg = nullptr;
@@ -102,6 +103,10 @@ public:
     bool has_chunked_prefill() const override { return cfg_.chunked_enabled; }
     int slots() const override { return cfg_.slots; }
     void select_slot(int s) override { cur_ = s; }
+    void set_continuation(int phase) override {
+        std::lock_guard<std::mutex> lk(cfg_.mu);
+        cfg_.continuations.push_back(phase);
+    }
     void set_first_token_hook(std::function<void()> h) override { hook_ = std::move(h); }
 
     bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) override {
@@ -764,6 +769,41 @@ int main() {
         check(tsse && tsse->get("queue_ms") && tsse->get("queue_ms")->num >= 5.0 &&
               tsse->get("load_ms") && tsse->get("load_ms")->num == 0.0,
               "test 6: StreamWriter::close emits measured queue_ms and load_ms in final SSE chunk");
+    }
+
+    // Test 7 (#267): Scheduler releases held continuation state when the last in-flight thinking-budget request finishes.
+    {
+        MockConfig cfg;
+        cfg.chunked_enabled = true;
+        cfg.chunk_sz = 4;
+        cfg.slots = 2;
+        g_cfg = &cfg;
+
+        tqllm::Model model("scheduler-chunked.fixture", "", 1024, 2);
+        tqserve::Scheduler sched(tok, model, 1024);
+
+        sched.begin_budget();
+        sched.begin_budget();
+
+        tqserve::ChatRequest p1, p2;
+        p1.chat = false; p1.prompt_ids = make_prompt(4, 1); p1.max_tokens = 2; p1.continuation = 1;
+        p2.chat = false; p2.prompt_ids = make_prompt(6, 1); p2.max_tokens = 2; p2.continuation = 2;
+        check(sched.submit(p1).error.empty(), "test 7: phase 1 completes");
+        check(sched.submit(p2).error.empty(), "test 7: phase 2 completes");
+
+        sched.end_budget();  // one nested budget still active: must not clear continuation yet
+        {
+            std::lock_guard<std::mutex> lk(cfg.mu);
+            check(cfg.continuations == std::vector<int>({1, 2}),
+                  "test 7: nested end_budget keeps continuation active while another budget is running");
+        }
+
+        sched.end_budget();  // last budget finishes: must clear continuation(0) on engine thread
+        {
+            std::lock_guard<std::mutex> lk(cfg.mu);
+            check(cfg.continuations == std::vector<int>({1, 2, 0}),
+                  "test 7: final end_budget calls set_continuation(0) on engine thread");
+        }
     }
 
     std::filesystem::remove_all(dir);
