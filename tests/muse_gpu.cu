@@ -953,6 +953,7 @@ int run_muse15_tqt_case(const std::string & label, const std::filesystem::path &
     const float tol = 1.0e-1f;
     const std::vector<uint32_t> seq12 = {1u, 7u, 13u, 29u, 4u, 19u, 42u, 3u, 15u, 27u, 8u, 55u};
     std::vector<std::vector<float>> cpu_lg(seq12.size());
+    std::vector<std::vector<float>> step_lg(seq12.size());
     std::vector<uint32_t> cpu_tok(seq12.size());
     std::vector<float> gpu_lg(V);
     auto tok_mismatch = [&](uint32_t gtok, uint32_t ctok, const std::vector<float> & clg, float rmax) {
@@ -969,6 +970,7 @@ int run_muse15_tqt_case(const std::string & label, const std::filesystem::path &
         if (cudaMemcpy(gpu_lg.data(), gpu->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return fails + 1;
         }
+        step_lg[pos] = gpu_lg;
         float rmax = 0.0f;
         for (size_t v = 0; v < V; ++v) {
             rmax = std::max(rmax, std::fabs(gpu_lg[v] - cpu_lg[pos][v]));
@@ -990,10 +992,12 @@ int run_muse15_tqt_case(const std::string & label, const std::filesystem::path &
         if (cudaMemcpy(h_v8.data(), gpu_v->verify_logits(), h_v8.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
             return fails + 1;
         }
+        float m1_v8_diff = 0.0f;
         for (int r = 0; r < 8; ++r) {
             float rmax = 0.0f;
             for (size_t v = 0; v < V; ++v) {
                 rmax = std::max(rmax, std::fabs(h_v8[size_t(r) * V + v] - cpu_lg[size_t(r)][v]));
+                m1_v8_diff = std::max(m1_v8_diff, std::fabs(h_v8[size_t(r) * V + v] - step_lg[size_t(r)][v]));
             }
             worst = std::max(worst, rmax);
             if (rmax > tol || tok_mismatch(next8[size_t(r)], cpu_tok[size_t(r)], cpu_lg[size_t(r)], rmax)) {
@@ -1001,6 +1005,10 @@ int run_muse15_tqt_case(const std::string & label, const std::filesystem::path &
                             label.c_str(), r, rmax, next8[size_t(r)], cpu_tok[size_t(r)]);
                 ++fails;
             }
+        }
+        if (m1_v8_diff > 0.0f) {
+            std::printf("FAIL [%s m1_v8] diff=%.9f\n", label.c_str(), m1_v8_diff);
+            ++fails;
         }
 
         auto gpu_p = make_muse_engine(q_path, "", ctx_len);
@@ -1095,23 +1103,25 @@ int run_muse15_kv_and_multigpu_case(const std::filesystem::path & dir, int gpu_c
     }
     const std::vector<uint32_t> pref24(seq32.begin(), seq32.begin() + 24);
 
+    auto read_lg = [&](const float * src, size_t n) {
+        std::vector<float> buf(n);
+        if (cudaMemcpy(buf.data(), src, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            throw std::runtime_error("cudaMemcpy logits failed");
+        }
+        return buf;
+    };
     auto ref1 = make_muse_engine_gguf(f, "", 2048u, "", "bf16");
     const size_t V = ref1->vocab();
     if (!ref1->prefill_state(pref24, 0u)) ++fails;
     std::vector<uint32_t> ref_step_toks(4);
-    std::vector<std::vector<float>> ref_step_lg(4, std::vector<float>(V));
+    std::vector<std::vector<float>> ref_step_lg(4);
     for (int i = 0; i < 4; ++i) {
         ref_step_toks[size_t(i)] = ref1->step(seq32[24u + size_t(i)], 24u + uint32_t(i), true, nullptr);
-        if (cudaMemcpy(ref_step_lg[size_t(i)].data(), ref1->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            return fails + 1;
-        }
+        ref_step_lg[size_t(i)] = read_lg(ref1->logits(), V);
     }
     std::vector<uint32_t> ref_v4(4);
     ref1->verify(seq32.data() + 28, 4, 28u, ref_v4.data());
-    std::vector<float> ref_vlg(4u * V);
-    if (cudaMemcpy(ref_vlg.data(), ref1->verify_logits(), ref_vlg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        return fails + 1;
-    }
+    const std::vector<float> ref_vlg = read_lg(ref1->verify_logits(), 4u * V);
 
     // 1) In-process 2-rank layer split parity (exact bit-for-bit match against 1-GPU BF16 across prefill24 + 4 steps + verify4).
     const std::vector<int> devs2 = (gpu_count >= 2) ? std::vector<int>{0, 1} : std::vector<int>{0, 0};
@@ -1120,24 +1130,14 @@ int run_muse15_kv_and_multigpu_case(const std::filesystem::path & dir, int gpu_c
     float mgpu_worst = 0.0f;
     for (int i = 0; i < 4; ++i) {
         const uint32_t t = mgpu->step(seq32[24u + size_t(i)], 24u + uint32_t(i), true, nullptr);
-        std::vector<float> lg(V);
-        if (cudaMemcpy(lg.data(), mgpu->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-            return fails + 1;
-        }
-        for (size_t v = 0; v < V; ++v) {
-            mgpu_worst = std::max(mgpu_worst, std::fabs(lg[v] - ref_step_lg[size_t(i)][v]));
-        }
+        const auto lg = read_lg(mgpu->logits(), V);
+        for (size_t v = 0; v < V; ++v) mgpu_worst = std::max(mgpu_worst, std::fabs(lg[v] - ref_step_lg[size_t(i)][v]));
         if (t != ref_step_toks[size_t(i)]) ++fails;
     }
     std::vector<uint32_t> mgpu_v4(4);
     mgpu->verify(seq32.data() + 28, 4, 28u, mgpu_v4.data());
-    std::vector<float> mgpu_vlg(4u * V);
-    if (cudaMemcpy(mgpu_vlg.data(), mgpu->verify_logits(), mgpu_vlg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-        return fails + 1;
-    }
-    for (size_t j = 0; j < mgpu_vlg.size(); ++j) {
-        mgpu_worst = std::max(mgpu_worst, std::fabs(mgpu_vlg[j] - ref_vlg[j]));
-    }
+    const auto mgpu_vlg = read_lg(mgpu->verify_logits(), 4u * V);
+    for (size_t j = 0; j < mgpu_vlg.size(); ++j) mgpu_worst = std::max(mgpu_worst, std::fabs(mgpu_vlg[j] - ref_vlg[j]));
     if (mgpu_v4 != ref_v4 || mgpu_worst > 1e-6f) {
         std::printf("FAIL [muse15_2gpu_split] worst_diff=%.8f\n", mgpu_worst);
         ++fails;
@@ -1175,23 +1175,30 @@ int run_muse15_kv_and_multigpu_case(const std::filesystem::path & dir, int gpu_c
             float worst = 0.0f;
             for (int i = 0; i < 4; ++i) {
                 const uint32_t t = eng->step(seq32[24u + size_t(i)], 24u + uint32_t(i), true, nullptr);
-                std::vector<float> lg(V);
-                if (cudaMemcpy(lg.data(), eng->logits(), V * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    return fails + 1;
-                }
-                for (size_t v = 0; v < V; ++v) {
-                    worst = std::max(worst, std::fabs(lg[v] - ref_step_lg[size_t(i)][v]));
-                }
+                const auto lg = read_lg(eng->logits(), V);
+                for (size_t v = 0; v < V; ++v) worst = std::max(worst, std::fabs(lg[v] - ref_step_lg[size_t(i)][v]));
                 if (tok_mismatch(t, ref_step_toks[size_t(i)], ref_step_lg[size_t(i)], kc.tol)) ++fails;
             }
             std::vector<uint32_t> v4(4);
             eng->verify(seq32.data() + 28, 4, 28u, v4.data());
-            std::vector<float> vlg(4u * V);
-            if (cudaMemcpy(vlg.data(), eng->verify_logits(), vlg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                return fails + 1;
-            }
-            for (size_t j = 0; j < vlg.size(); ++j) {
-                worst = std::max(worst, std::fabs(vlg[j] - ref_vlg[j]));
+            const auto vlg = read_lg(eng->verify_logits(), 4u * V);
+            for (size_t j = 0; j < vlg.size(); ++j) worst = std::max(worst, std::fabs(vlg[j] - ref_vlg[j]));
+            if (!kc.two_rank && std::string(kc.fmt) == "q8/q8") {
+                auto q8_step = make_muse_engine_gguf(f, "", 2048u, "", kc.fmt);
+                const std::vector<uint32_t> pref28(seq32.begin(), seq32.begin() + 28);
+                if (!q8_step->prefill_state(pref28, 0u)) ++fails;
+                float q8_m1_v4 = 0.0f;
+                for (int r = 0; r < 4; ++r) {
+                    const uint32_t st_tok = q8_step->step(seq32[28u + size_t(r)], 28u + uint32_t(r), true, nullptr);
+                    const auto slg = read_lg(q8_step->logits(), V);
+                    for (size_t v = 0; v < V; ++v) q8_m1_v4 = std::max(q8_m1_v4, std::fabs(slg[v] - vlg[size_t(r) * V + v]));
+                    if (st_tok != v4[size_t(r)]) ++fails;
+                }
+                const float m1_v4_tol = (maj == 7 && min == 0) ? 0.0f : kc.tol;
+                if (q8_m1_v4 > m1_v4_tol) {
+                    std::printf("FAIL [muse15_kv_q8_m1_v4] diff=%.9f tol=%.6f\n", q8_m1_v4, m1_v4_tol);
+                    ++fails;
+                }
             }
             if (worst > kc.tol) {
                 std::printf("FAIL [muse15_kv_%s%s] worst=%.6f tol=%.6f\n",
@@ -1939,6 +1946,7 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
 namespace tqllm {
 int run_muse15_bf16_np4_batch_cap_case(const std::filesystem::path & dir);
 int run_muse15_tree_verify_case(const std::filesystem::path & dir);
+int run_muse15_volta_splitk_tile_case();
 }  // namespace tqllm
 
 int main() {
@@ -1982,6 +1990,7 @@ int main() {
     fails += run_muse15_vmm_and_nvfp4_multislot_case(dir);
     fails += run_muse15_bf16_np4_batch_cap_case(dir);
     fails += run_muse15_tree_verify_case(dir);
+    fails += run_muse15_volta_splitk_tile_case();
 
     std::printf("test-muse-gpu: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;

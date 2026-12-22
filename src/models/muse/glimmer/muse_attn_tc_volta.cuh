@@ -124,9 +124,11 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
     const int qp_hi = base_pos + row_hi;
     const int k_min = (window > 0 && qp_lo + 1 > window) ? (qp_lo + 1 - window) : 0;
     const int k_max = qp_hi + 1;
-    const int chunk = (k_max - k_min + n_splits - 1) / n_splits;
-    const int s_beg = k_min + split_id * chunk;
-    const int s_end = min(k_max, s_beg + chunk);
+    const int t_beg = k_min / BN;
+    const int t_end = (k_max + BN - 1) / BN;
+    const int rem = t_beg % n_splits;
+    const int delta = (split_id >= rem) ? (split_id - rem) : (n_splits - rem + split_id);
+    const int t_first = t_beg + delta;
 
     const int out_q0 = q_base + warp * 8 + r0_off;
     const int out_q1 = out_q0 + 2;
@@ -135,7 +137,7 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
     const int out_r1 = (out_q1 < q_total) ? (out_q1 / gqa) : -1;
     const int out_h1 = (out_q1 < q_total) ? (kv_h * gqa + (out_q1 % gqa)) : 0;
 
-    if (s_beg >= s_end) {
+    if (t_first >= t_end) {
         if (c0_off == 0 && qp == 0) {
             if (out_r0 >= 0) {
                 float * rec = part + ((size_t(out_r0) * size_t(n_head) + size_t(out_h0)) * size_t(n_splits) + size_t(split_id)) * size_t(kAttnDecodeSplitStride);
@@ -184,8 +186,9 @@ __global__ void __launch_bounds__(128) muse_attn_decode_tc_volta_split_hd128_k(
     float l0 = 0.0f, l1 = 0.0f;
     float o_acc[4][8] = {};
 
-    for (int t0 = s_beg; t0 < s_end; t0 += BN) {
-        const int tn = min(BN, s_end - t0);
+    for (int tile = t_first; tile < t_end; tile += n_splits) {
+        const int t0 = tile * BN;
+        const int tn = min(BN, k_max - t0);
         for (int idx = tid; idx < BN * 32; idx += 128) {
             const int r = idx >> 5;
             const int d4 = idx & 31;
