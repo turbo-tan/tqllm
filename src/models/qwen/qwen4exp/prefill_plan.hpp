@@ -227,16 +227,27 @@ inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t,
 // selection block first (2048 -> 1024 -> 512, ~0.5 s at 32K) and then the chunk by 7/8 (every chunk streams every expert
 // once, so the largest chunk that fits is the cheapest). The park probe runs once the chunk has halved below the prompt: a
 // pinned 634 MB head copy costs ~1.1 s of TTFT, so it pays only when the heads' room makes the whole prompt one chunk.
+// step_first (the turn grid's plan, one choice per server): before a chunk above 18432 gets block 512, the next smaller chunk is
+// tried with the whole block (#387). ms a token on an RTX 5080, Qwen4-35B-A3B UD-IQ4_XS: 28672 / 512 0.157, 24576 / 2048 0.138;
+// 21504 / 512 0.171, 18432 / 2048 0.165; but 15360 / 512 0.203, 13312 / 2048 0.208: a small chunk pays more for its expert pass.
+// Block 1024 stays: 24576 / 1024 0.146, 21504 / 2048 0.150.
 // A plan whose need is above `room` for every candidate is returned at the smallest chunk, where the caller's plan reports
 // it (nothing fits: the request fails as it did before).
 struct PrefillChoice { int chunk = 0, block = 0; bool park_heads = false; size_t need = 0; };
 using PrefillTuningFn = std::function<PrefillTuning(int chunk, int block)>;
+// The next smaller chunk the plan tries: 7/8 of this one, in whole 1024s.
+inline int next_smaller_chunk(int chunk, int min_chunk) { return std::max(min_chunk, int(size_t(chunk) * 7 / 8 / 1024 * 1024)); }
 inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningFn & tune_for, int prompt_tokens, size_t room,
-                                    size_t mtp_bytes, size_t heads, int chunk0, int block0, int min_chunk = 2048) {
+                                    size_t mtp_bytes, size_t heads, int chunk0, int block0, int min_chunk = 2048, bool step_first = false) {
     if (prompt_tokens <= 0 || chunk0 < min_chunk) throw std::invalid_argument("prefill_choice: no tokens or no chunk");
     PrefillChoice c; c.chunk = chunk0; c.block = block0;
     const auto need_of = [&](int chunk, int block) {
         try { return prefill_plan(s, tune_for(chunk, block), prompt_tokens, 0).need; } catch (const std::exception &) { return size_t(0); }
+    };
+    const auto fits = [&](int chunk, int block) {
+        const size_t need = need_of(chunk, block);
+        if (!need || need > room + (prompt_tokens > chunk ? mtp_bytes : 0)) return false;
+        c.chunk = chunk; c.block = block; c.need = need; return true;
     };
     std::vector<int> blocks{block0};
     if (block0 > 1024) blocks.push_back(1024);
@@ -249,11 +260,11 @@ inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningF
             if (one && one <= room + heads) { c.park_heads = true; c.chunk = chunk0; c.block = block0; c.need = one; return c; }
         }
         for (int block : blocks) {
-            const size_t need = need_of(chunk, block);
-            if (need && need <= room + (prompt_tokens > chunk ? mtp_bytes : 0)) { c.chunk = chunk; c.block = block; c.need = need; return c; }
+            if (step_first && block <= 512 && block < block0 && chunk > std::max(min_chunk, 18432) && fits(next_smaller_chunk(chunk, min_chunk), block0)) return c;
+            if (fits(chunk, block)) return c;
         }
         if (chunk <= min_chunk) break;
-        chunk = std::max(min_chunk, int(size_t(chunk) * 7 / 8 / 1024 * 1024));
+        chunk = next_smaller_chunk(chunk, min_chunk);
     }
     return c;
 }

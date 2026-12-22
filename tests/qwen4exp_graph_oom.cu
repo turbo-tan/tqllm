@@ -511,6 +511,55 @@ static void test_moe_topk_slots_correctness() {
     }
 }
 
+struct TinyModelFixture {
+    struct ArenaOwner {
+        ScratchArena arena;
+        explicit ArenaOwner(size_t bytes = size_t(64) << 20) {
+            arena.size = bytes;
+            if (cudaMalloc(&arena.base, arena.size) != cudaSuccess) throw std::runtime_error("arena cudaMalloc failed");
+            g_arena = &arena;
+        }
+        ~ArenaOwner() {
+            g_arena = nullptr;
+            if (arena.base) cudaFree(arena.base);
+        }
+    };
+
+    ArenaOwner arena_owner;
+    std::unique_ptr<Checkpoint> cp;
+    Fixtures fx;
+    std::unique_ptr<MixedExpertCache> trunk_cache;
+    std::unique_ptr<MixedExpertCache> mtp_cache;
+
+    TinyModelFixture(const std::string & gguf_path, int kv_cap) {
+        char prog[] = "test-qwen4exp-graph-oom";
+        char unused[] = "-";
+        std::string path_copy = gguf_path;
+        char * argv[] = {prog, unused, path_copy.data()};
+        cp = std::make_unique<Checkpoint>(3, argv);
+        cp->resident = true;
+        cp->run.draft_tau = 0.5f;
+        cp->rt.kv_capacity = kv_cap;
+        cp->rt.kv_capacity_full = kv_cap;
+        cp->prepare_gpu_embd();
+        const auto & c = cp->config;
+        trunk_cache = std::make_unique<MixedExpertCache>(
+            c.layers, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
+            [&](int l, int e) { return cp->expert_payload(l, e); }, nullptr);
+        mtp_cache = std::make_unique<MixedExpertCache>(
+            c.layers + 1, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
+            [&](int l, int e) { return cp->expert_payload(l, e); }, nullptr);
+        std::vector<int> all_exp(size_t(c.experts));
+        for (int e = 0; e < c.experts; ++e) all_exp[size_t(e)] = e;
+        for (int l = 0; l < c.layers; ++l) {
+            (void) trunk_cache->prepare(l, all_exp);
+            trunk_cache->wait_misses();
+        }
+        (void) mtp_cache->prepare(c.layers, all_exp);
+        mtp_cache->wait_misses();
+    }
+};
+
 struct RunOutputs {
     std::vector<std::vector<float>> step_logits;
     std::vector<int> mtp_tokens;
@@ -523,46 +572,7 @@ struct RunOutputs {
 };
 
 static RunOutputs run_decode_model_sequence(const std::string & gguf_path, bool inject_oom) {
-    char prog[] = "test-qwen4exp-graph-oom";
-    char unused[] = "-";
-    std::string path_copy = gguf_path;
-    char * argv[] = {prog, unused, path_copy.data()};
-
-    ScratchArena arena;
-    arena.size = size_t(64) << 20;
-    if (cudaMalloc(&arena.base, arena.size) != cudaSuccess) throw std::runtime_error("arena cudaMalloc failed");
-    struct ArenaGuard {
-        ScratchArena & a;
-        ~ArenaGuard() {
-            g_arena = nullptr;
-            if (a.base) cudaFree(a.base);
-        }
-    } arena_guard{arena};
-    g_arena = &arena;
-
-    Checkpoint cp(3, argv);
-    cp.resident = true;
-    cp.run.draft_tau = 0.5f;
-    cp.rt.kv_capacity = 4096;
-    cp.rt.kv_capacity_full = 4096;
-    cp.prepare_gpu_embd();
-
-    const auto & c = cp.config;
-    Fixtures fx;
-    MixedExpertCache trunk_cache(c.layers, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
-                                 [&](int l, int e) { return cp.expert_payload(l, e); }, nullptr);
-    MixedExpertCache mtp_cache(c.layers + 1, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
-                               [&](int l, int e) { return cp.expert_payload(l, e); }, nullptr);
-    {
-        std::vector<int> all_exp(size_t(c.experts));
-        for (int e = 0; e < c.experts; ++e) all_exp[size_t(e)] = e;
-        for (int l = 0; l < c.layers; ++l) {
-            (void) trunk_cache.prepare(l, all_exp);
-            trunk_cache.wait_misses();
-        }
-        (void) mtp_cache.prepare(c.layers, all_exp);
-        mtp_cache.wait_misses();
-    }
+    TinyModelFixture fix(gguf_path, 4096);
 
     auto & hooks = tqllm::flashnext::graph_test_hooks();
     hooks = tqllm::flashnext::GraphTestHooks{};
@@ -573,8 +583,8 @@ static RunOutputs run_decode_model_sequence(const std::string & gguf_path, bool 
         hooks.fail_mtp_graph_oom = 1;
     }
 
-    DecodeModel m(cp, fx, trunk_cache, 512);
-    m.mtp_experts = &mtp_cache;
+    DecodeModel m(*fix.cp, fix.fx, *fix.trunk_cache, 512);
+    m.mtp_experts = fix.mtp_cache.get();
 
     RunOutputs out;
     // Prefill 4 tokens so position > 0.
@@ -614,58 +624,19 @@ static RunOutputs run_decode_model_sequence(const std::string & gguf_path, bool 
         out.mtp_confs.push_back(m.draft_conf);
     }
 
-    out.full_fail = m.full_graphs.fail;
-    out.mtp_fail = m.mtp_graphs.fail;
+    out.full_fail = m.full_graphs.disabled();
+    out.mtp_fail = m.mtp_graphs.disabled();
     out.decode_disabled = is_decode_graphs_disabled(m.graph_owner);
-    out.full_execs = m.full_graphs.execs.size();
-    out.mtp_execs = m.mtp_graphs.execs.size();
+    out.full_execs = m.full_graphs.exec_count();
+    out.mtp_execs = m.mtp_graphs.exec_count();
 
     hooks = tqllm::flashnext::GraphTestHooks{};
     return out;
 }
 
 static void test_graph_buckets_and_lru(const std::string & gguf_path) {
-    char prog[] = "test-qwen4exp-graph-oom";
-    char unused[] = "-";
-    std::string path_copy = gguf_path;
-    char * argv[] = {prog, unused, path_copy.data()};
-
-    ScratchArena arena;
-    arena.size = size_t(64) << 20;
-    if (cudaMalloc(&arena.base, arena.size) != cudaSuccess) throw std::runtime_error("arena cudaMalloc failed");
-    struct ArenaGuard {
-        ScratchArena & a;
-        ~ArenaGuard() {
-            g_arena = nullptr;
-            if (a.base) cudaFree(a.base);
-        }
-    } arena_guard{arena};
-    g_arena = &arena;
-
-    Checkpoint cp(3, argv);
-    cp.resident = true;
-    cp.run.draft_tau = 0.5f;
     constexpr int kCap = 36864;
-    cp.rt.kv_capacity = kCap;
-    cp.rt.kv_capacity_full = kCap;
-    cp.prepare_gpu_embd();
-
-    const auto & c = cp.config;
-    Fixtures fx;
-    MixedExpertCache trunk_cache(c.layers, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
-                                 [&](int l, int e) { return cp.expert_payload(l, e); }, nullptr);
-    MixedExpertCache mtp_cache(c.layers + 1, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
-                               [&](int l, int e) { return cp.expert_payload(l, e); }, nullptr);
-    {
-        std::vector<int> all_exp(size_t(c.experts));
-        for (int e = 0; e < c.experts; ++e) all_exp[size_t(e)] = e;
-        for (int l = 0; l < c.layers; ++l) {
-            (void) trunk_cache.prepare(l, all_exp);
-            trunk_cache.wait_misses();
-        }
-        (void) mtp_cache.prepare(c.layers, all_exp);
-        mtp_cache.wait_misses();
-    }
+    TinyModelFixture fix(gguf_path, kCap);
 
     auto run_ladder = [&](bool eager_only, size_t max_execs_cap, int max_ti, size_t & full_execs_out, size_t & mtp_execs_out,
                           std::vector<std::vector<float>> & logits_out, std::vector<int> & mtp_toks_out) {
@@ -674,11 +645,11 @@ static void test_graph_buckets_and_lru(const std::string & gguf_path) {
         hooks.force_layer_graphs = !eager_only;
         hooks.max_graph_execs = max_execs_cap;
 
-        DecodeModel m(cp, fx, trunk_cache, kCap);
-        m.mtp_experts = &mtp_cache;
+        DecodeModel m(*fix.cp, fix.fx, *fix.trunk_cache, kCap);
+        m.mtp_experts = fix.mtp_cache.get();
         if (eager_only) {
-            m.full_graphs.fail = true;
-            m.mtp_graphs.fail = true;
+            m.full_graphs.set_disabled(true);
+            m.mtp_graphs.set_disabled(true);
         }
 
         const int targets[] = {128, 1500, 5000, 34000};
@@ -717,8 +688,8 @@ static void test_graph_buckets_and_lru(const std::string & gguf_path) {
                 }
             }
         }
-        full_execs_out = m.full_graphs.execs.size();
-        mtp_execs_out = m.mtp_graphs.execs.size();
+        full_execs_out = m.full_graphs.exec_count();
+        mtp_execs_out = m.mtp_graphs.exec_count();
         hooks = tqllm::flashnext::GraphTestHooks{};
     };
 
@@ -751,6 +722,238 @@ static void test_graph_buckets_and_lru(const std::string & gguf_path) {
     check(lru_mtp_toks.size() <= e_mtp_toks.size() &&
           std::equal(lru_mtp_toks.begin(), lru_mtp_toks.end(), e_mtp_toks.begin()),
           "LRU cap=2 MTP tokens 100% identical vs eager");
+}
+
+static void test_epoch_invalidation_and_keep_request_graphs(const std::string & gguf_path) {
+    TinyModelFixture fix(gguf_path, 4096);
+    auto & cp = *fix.cp;
+
+    auto & hooks = tqllm::flashnext::graph_test_hooks();
+    hooks = tqllm::flashnext::GraphTestHooks{};
+    hooks.force_layer_graphs = true;
+
+    DecodeModel m(cp, fix.fx, *fix.trunk_cache, 512);
+    m.mtp_experts = fix.mtp_cache.get();
+    DecodeModel ref(cp, fix.fx, *fix.trunk_cache, 512);
+    ref.mtp_experts = fix.mtp_cache.get();
+    ref.full_graphs.set_disabled(true);
+    ref.mtp_graphs.set_disabled(true);
+
+    auto bits_eq = [](const std::vector<float> & a, const std::vector<float> & b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+
+    // 1. Mid-request kv_epoch bump right after warmup step 1 must invalidate warmed_tags before first capture.
+    (void) m.step({1, 2, 3, 4});
+    cudaDeviceSynchronize();
+    m.set_spec(true);
+    (void) m.step({5});
+    cudaDeviceSynchronize();
+    check(m.full_graphs.exec_count() == 0 && m.full_graphs.warmed_tags.size() == 1,
+          "epoch test: first decode step warms full_graphs without capturing");
+    ++cp.rt.kv_epoch;
+    (void) m.step({6});
+    cudaDeviceSynchronize();
+    check(m.full_graphs.exec_count() == 0 && m.full_graphs.warmed_tags.size() == 1,
+          "epoch test: mid-request kv_epoch bump clears warmed_tags and requires fresh warmup");
+    (void) m.step({7});
+    cudaDeviceSynchronize();
+    check(m.full_graphs.exec_count() == 1,
+          "epoch test: step after fresh warmup captures full_graphs");
+    for (int i = 0; i < 3; ++i) {
+        (void) m.mtp_batch({10 + i}, m.res_keep->p);
+        cudaDeviceSynchronize();
+    }
+    check(m.mtp_graphs.exec_count() >= 1, "epoch test: mtp_graphs captured before bank_epoch bump");
+
+    // 2. Bump bank_epoch: next step must invalidate old execs and re-warm (0 live execs), then recapture cleanly.
+    ++cp.rt.bank_epoch;
+    (void) m.step({20});
+    cudaDeviceSynchronize();
+    check(m.full_graphs.exec_count() == 0 && m.full_graphs.warmed_tags.size() == 1,
+          "epoch test: bank_epoch bump clears full_graphs execs and triggers fresh warmup");
+    (void) m.step({21});
+    cudaDeviceSynchronize();
+    check(m.full_graphs.exec_count() == 1,
+          "epoch test: full_graphs recaptures cleanly on step after fresh warmup");
+
+    (void) m.mtp_batch({22}, m.res_keep->p);
+    cudaDeviceSynchronize();
+    check(m.mtp_graphs.exec_count() == 0,
+          "epoch test: bank_epoch bump clears mtp_graphs execs and triggers fresh warmup");
+    (void) m.mtp_batch({23}, m.res_keep->p);
+    cudaDeviceSynchronize();
+    check(m.mtp_graphs.exec_count() == 1,
+          "epoch test: mtp_graphs recaptures cleanly on step after fresh warmup");
+
+    // 3. Between requests, kv_epoch advancing with unchanged buffers preserves kept graphs and matches eager bit-for-bit.
+    const uint64_t full_caps_before = m.full_graphs.runner.stats().captures;
+    const uint64_t mtp_caps_before = m.mtp_graphs.step_runner.stats().captures;
+    ++cp.rt.kv_epoch;
+    m.reset_for_request();
+    ref.reset_for_request();
+    ref.full_graphs.set_disabled(true);
+    ref.mtp_graphs.set_disabled(true);
+    check(m.full_graphs.exec_count() == 1 && m.mtp_graphs.exec_count() == 1,
+          "epoch test: reset_for_request keeps full_graphs and mtp_graphs across inter-request kv_epoch bump");
+
+    (void) m.step({1, 2, 3, 4});
+    (void) ref.step({1, 2, 3, 4});
+    cudaDeviceSynchronize();
+    m.set_spec(true);
+    ref.set_spec(true);
+    const uint64_t full_replays_before = m.full_graphs.runner.stats().replays;
+    for (int i = 0; i < 2; ++i) {
+        auto gm = m.step({30 + i});
+        auto gr = ref.step({30 + i});
+        cudaDeviceSynchronize();
+        check(cudaGetLastError() == cudaSuccess && bits_eq(gm->get(), gr->get()),
+              "epoch test: kept full_graphs request 2 step " + std::to_string(i) + " matches eager bit-for-bit");
+    }
+    check(m.full_graphs.runner.stats().replays > full_replays_before &&
+              m.full_graphs.runner.stats().captures <= full_caps_before + 1,
+          "epoch test: kept full_graphs replays on next request without clearing");
+
+    // Prompt MTP catch-up (sets mtp_att.len > 0), then replay kept MTP graph via both mtp_batch and mtp_batch_async.
+    (void) m.mtp_batch({1, 2, 3}, m.res_keep->p, 0);
+    (void) ref.mtp_batch({1, 2, 3}, ref.res_keep->p, 0);
+    cudaDeviceSynchronize();
+    const uint64_t mtp_replays_before = m.mtp_graphs.step_runner.stats().replays;
+    const int mt_sync = m.mtp_batch({32}, m.res_keep->p);
+    const float mc_sync = m.draft_conf;
+    const int rt_sync = ref.mtp_batch({32}, ref.res_keep->p);
+    const float rc_sync = ref.draft_conf;
+    cudaDeviceSynchronize();
+    check(cudaGetLastError() == cudaSuccess && mt_sync == rt_sync &&
+              std::memcmp(&mc_sync, &rc_sync, sizeof(float)) == 0,
+          "epoch test: kept mtp_batch replay matches eager bit-for-bit");
+    check(m.mtp_graphs.step_runner.stats().replays > mtp_replays_before &&
+              m.mtp_graphs.step_runner.stats().captures == mtp_caps_before,
+          "epoch test: kept mtp_graphs replays on next request without recapturing");
+
+    const uint64_t mtp_replays_async = m.mtp_graphs.step_runner.stats().replays;
+    check(m.mtp_batch_async({33}, m.res_keep->p), "epoch test: mtp_batch_async replays kept MTP graph");
+    const int mt_async = m.mtp_batch_end();
+    const float mc_async = m.draft_conf;
+    const int rt_async = ref.mtp_batch({33}, ref.res_keep->p);
+    const float rc_async = ref.draft_conf;
+    cudaDeviceSynchronize();
+    check(cudaGetLastError() == cudaSuccess && mt_async == rt_async &&
+              std::memcmp(&mc_async, &rc_async, sizeof(float)) == 0 &&
+              m.mtp_graphs.step_runner.stats().replays == mtp_replays_async + 1,
+          "epoch test: mtp_batch_async matches eager bit-for-bit and counts 1 replay");
+
+    // Mid-request kv_epoch bump makes mtp_batch_async decline cleanly without mutating live execs/stats.
+    const uint64_t replays_before_miss = m.mtp_graphs.step_runner.stats().replays;
+    ++cp.rt.kv_epoch;
+    check(!m.mtp_batch_async({34}, m.res_keep->p) && m.mtp_graphs.exec_count() == 1 &&
+              m.mtp_graphs.step_runner.stats().replays == replays_before_miss,
+          "epoch test: mtp_batch_async declines on mid-request kv_epoch bump without clearing");
+    --cp.rt.kv_epoch;
+
+    // 4. mtp_draft_chain_graph (chain_runner warmup -> capture -> replay) matches eager MTP chain & preserves mtp_att.len.
+    {
+        const int len0 = m.mtp_att.len;
+        std::vector<int> dummy;
+        check(!m.mtp_draft_chain_graph(mt_async, 2, dummy, 0.f) && m.mtp_graphs.chain_exec_count() == 0 &&
+                  m.mtp_att.len == len0,
+              "epoch test: first mtp_draft_chain_graph warms up cleanly");
+
+        auto eager_chain2 = [&](int d1) {
+            std::vector<int> out;
+            int cur = d1;
+            for (int st = 0; st < 2; ++st) {
+                cur = ref.mtp_batch({cur}, ref.mtp_h->p);
+                out.push_back(cur);
+            }
+            ref.mtp_att.len -= 2;
+            cudaDeviceSynchronize();
+            return out;
+        };
+
+        std::vector<int> cap_out;
+        check(m.mtp_draft_chain_graph(mt_async, 2, cap_out, 0.f) && m.mtp_graphs.chain_exec_count() == 1 &&
+                  m.mtp_att.len == len0,
+              "epoch test: second mtp_draft_chain_graph captures chain_runner and preserves mtp_att.len");
+        const auto ref_cap = eager_chain2(rt_async);
+        check(cudaGetLastError() == cudaSuccess && cap_out == ref_cap,
+              "epoch test: mtp_draft_chain_graph capture matches eager chain bit-for-bit");
+
+        // Advance both models by one MTP batch so mtp_h matches, then verify chain_runner replay via try_replay.
+        const int next_d = m.mtp_batch({35}, m.res_keep->p);
+        const int next_r = ref.mtp_batch({35}, ref.res_keep->p);
+        cudaDeviceSynchronize();
+        const int len1 = m.mtp_att.len;
+        std::vector<int> rep_out;
+        check(m.mtp_draft_chain_graph(next_d, 2, rep_out, 0.f) &&
+                  m.mtp_graphs.chain_runner.stats().replays >= 1 && m.mtp_att.len == len1,
+              "epoch test: third mtp_draft_chain_graph replays via chain_runner");
+        const auto ref_rep = eager_chain2(next_r);
+        check(cudaGetLastError() == cudaSuccess && rep_out == ref_rep && next_d == next_r,
+              "epoch test: mtp_draft_chain_graph replay matches eager chain bit-for-bit");
+    }
+
+    // 5. accept / accept_overlapped (accept_graphs capture + replay) matches un-speculated eager steps bit-for-bit.
+    {
+        // Block 1 runs eager n=4 warmup (4-row saved buffers) -> accept(2) captures 1st entry.
+        // Block 2 runs full_graphs n=4 capture (grows saved buffers to kMaxN) -> accept_overlapped(2) captures steady-state parity B.
+        // Block 3 runs full_graphs n=4 replay (steady-state parity A) -> accept_overlapped(2) captures steady-state parity A.
+        // Block 4 runs full_graphs n=4 replay (back to steady-state parity B) -> accept_overlapped(2) MUST replay!
+        const std::vector<int> blocks[4] = {
+            {10, 11, 12, 13}, {14, 15, 16, 17}, {18, 19, 20, 21}, {22, 23, 24, 25},
+        };
+        for (int b = 0; b < 4; ++b) {
+            auto mb = m.step(blocks[b]);
+            (void) mb;
+            if (b == 0) {
+                m.accept(2);
+            } else {
+                m.accept_overlapped(2);
+                m.join_accept();
+            }
+            auto rb = ref.step({blocks[b][0], blocks[b][1]});
+            (void) rb;
+            cudaDeviceSynchronize();
+            check(m.position == ref.position,
+                  "epoch test: accept block " + std::to_string(b) + " aligns position with eager");
+        }
+        check(m.accept_graphs.plan().live_count() >= 2 && m.accept_graphs.stats().replays >= 1,
+              "epoch test: accept / accept_overlapped captures and replays accept_graphs cleanly");
+
+        auto m_after = m.step({40});
+        auto r_after = ref.step({40});
+        cudaDeviceSynchronize();
+        check(cudaGetLastError() == cudaSuccess && bits_eq(m_after->get(), r_after->get()),
+              "epoch test: step after accept + accept_overlapped matches eager bit-for-bit");
+    }
+
+    // 6. OOM disable followed by reset_for_request() re-enables both full_graphs and mtp_graphs.
+    {
+        hooks.fail_full_step_oom = 1;
+        hooks.fail_mtp_graph_oom = 1;
+        ++cp.rt.bank_epoch;
+        (void) m.step({41});
+        (void) m.step({42});  // warms then triggers OOM disable
+        (void) m.mtp_batch({43}, m.res_keep->p);
+        (void) m.mtp_batch({44}, m.res_keep->p);  // warms then triggers OOM disable
+        cudaDeviceSynchronize();
+        check(m.full_graphs.disabled() && m.mtp_graphs.disabled(),
+              "epoch test: injected OOM disables full_graphs and mtp_graphs");
+
+        m.reset_for_request();
+        check(!m.full_graphs.disabled() && !m.mtp_graphs.disabled(),
+              "epoch test: reset_for_request re-enables full_graphs and mtp_graphs after OOM disable");
+        (void) m.step({1, 2, 3, 4});
+        cudaDeviceSynchronize();
+        m.set_spec(true);
+        (void) m.step({45});
+        (void) m.step({46});
+        cudaDeviceSynchronize();
+        check(m.full_graphs.exec_count() == 1 && !m.full_graphs.disabled(),
+              "epoch test: re-enabled full_graphs recaptures cleanly on new request");
+    }
+
+    hooks = tqllm::flashnext::GraphTestHooks{};
 }
 
 }  // namespace
@@ -808,6 +1011,7 @@ int main() {
     FileCleanup qsa_cleanup{qsa_gguf};
     write_tiny_qwen4exp_gguf(qsa_gguf, true);
     test_graph_buckets_and_lru(qsa_gguf);
+    test_epoch_invalidation_and_keep_request_graphs(gguf_path);
 
     std::printf("qwen4exp-graph-oom: %s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

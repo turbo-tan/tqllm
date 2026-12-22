@@ -549,9 +549,16 @@ struct Ds41Cuda final : Engine {
     };
     std::vector<DecodeLayerGraphs> decode_graphs;
     PerLayerGraphRunner layer_graph_runner;
-    bool disable_decode_graphs = false;     // disabled on capture failure or by tests comparing graphed vs eager decode
     bool fail_next_graph_capture = false;   // tests: inject one graph capture error to verify eager fallback
     bool pos_ev_pending = false;
+    bool decode_graphs_disabled() const noexcept { return layer_graph_runner.disabled(); }
+    void set_decode_graphs_disabled(bool v) {
+        if (v) {
+            synchronize();
+            clear_decode_graphs();
+        }
+        layer_graph_runner.set_disabled(v);
+    }
     void clear_decode_graphs() noexcept {
         for (auto &dg : decode_graphs) dg = DecodeLayerGraphs{};
     }

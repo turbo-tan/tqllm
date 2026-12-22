@@ -6,6 +6,7 @@ namespace tqllm { class ExpertParallel; }
 namespace tqllm { class TpComm; }
 #include "debug.hpp"
 #include "cuda_recover.hpp"
+#include "graph_capture.hpp"
 #include "dev_alloc.cuh"
 #include "tq3_expert_cache.hpp"
 #include "packed_experts.hpp"
@@ -143,11 +144,28 @@ inline thread_local std::vector<void *> * tl_branch_frees = nullptr;
 struct SideBranch {
     cudaStream_t s = nullptr; cudaEvent_t fork_e = nullptr, join_e = nullptr; bool open = false;
     std::vector<void *> frees;  // pool buffers freed while open: released after the join
-    static SideBranch & get() {
+    static SideBranch & instance() noexcept {
         thread_local SideBranch b;
+        return b;
+    }
+    static SideBranch & get() {
+        SideBranch & b = instance();
         if (!b.s) { ck(cudaStreamCreateWithFlags(&b.s, cudaStreamNonBlocking));
                     ck(cudaEventCreateWithFlags(&b.fork_e, cudaEventDisableTiming)); ck(cudaEventCreateWithFlags(&b.join_e, cudaEventDisableTiming)); }
         return b;
+    }
+    // End an unjoined forked capture on the calling thread's branch stream and reset open state.
+    static void abort_capture() noexcept {
+        SideBranch & b = instance();
+        if (b.s) tqllm::abort_stream_capture(b.s);
+        b.open = false;
+        tl_branch_frees = nullptr;
+    }
+    // Free any pool buffers deferred during an aborted branch capture (call once capture is closed).
+    static void release_aborted_frees() noexcept {
+        SideBranch & b = instance();
+        for (void * q : b.frees) (void) cudaFreeAsync(q, cudaStreamPerThread);
+        b.frees.clear();
     }
     cudaStream_t fork() { ck(cudaEventRecord(fork_e, cudaStreamPerThread)); ck(cudaStreamWaitEvent(s, fork_e, 0)); open = true; tl_branch_frees = &frees; return s; }
     void join() {
@@ -156,6 +174,10 @@ struct SideBranch {
         for (void * q : frees) cudaFreeAsync(q, cudaStreamPerThread);  // ordered after the branch's work
         frees.clear();
     }
+};
+struct SideBranchAbortGuard {
+    bool ok = false;
+    ~SideBranchAbortGuard() noexcept { if (!ok) SideBranch::abort_capture(); }
 };
 inline thread_local bool tl_side = false;
 // --dense-cache-mb: one layer's fp16 dense weight images, dequantised once and reused by every

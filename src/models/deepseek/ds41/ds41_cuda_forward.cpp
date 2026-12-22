@@ -1181,7 +1181,7 @@ uint32_t Ds41Cuda::forward(const uint32_t *ids, int pos, int n, bool sample, flo
             ds41_check(cudaMemcpyAsync(d_engram_skip, img_mask.data(), size_t(n),
                                       cudaMemcpyHostToDevice, s()), "uploading Engram image skip mask");
         }
-        if (decode && !capture && !disable_decode_graphs && d_pos && pinned_pos) {
+        if (decode && !capture && !decode_graphs_disabled() && d_pos && pinned_pos) {
             if (pos_ev_pending) {
                 ds41_check(cudaEventSynchronize(pos_ev.get()), "waiting for decode position upload");
                 pos_ev_pending = false;
@@ -1308,7 +1308,7 @@ void Ds41Cuda::verify_shared_expert(const Ds41Layer &w, int layer, int n, const 
 }
 
 bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) const {
-    if (disable_decode_graphs || !compact_ckv || !reference_quant || w.float_experts[0].p ||
+    if (decode_graphs_disabled() || !compact_ckv || !reference_quant || w.float_experts[0].p ||
         prof.on || route_trace.on || !has_mma_m16n8() || !bank || !d_pos || !pinned_pos)
         return false;
     if (!attn_split_buf || attn_splits < 2 || attn_splits > 32 || cfg.head_dim != 512 || cfg.n_heads < 16 ||
@@ -1355,7 +1355,7 @@ bool Ds41Cuda::can_graph_decode_layer(const Ds41Layer &w, int layer, int pos) co
 
 bool Ds41Cuda::can_graph_verify_layer(const Ds41Layer &w, int layer, int pos, int n) const {
     if (n < 2 || n > kDs41VerifyMax || n > chunk || n > index_group) return false;
-    if (disable_decode_graphs || !compact_ckv || !reference_quant || w.float_experts[0].p ||
+    if (decode_graphs_disabled() || !compact_ckv || !reference_quant || w.float_experts[0].p ||
         prof.on || route_trace.on || !has_mma_m16n8() || !bank || !d_pos || !pinned_pos)
         return false;
     const int v_splits = (attn_splits > 0 && size_t(n) * size_t(attn_splits) <= size_t(attn_split_cap))
@@ -1451,15 +1451,13 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
     layer_graph_runner.run(
         s(), dg.pre[parity], pre_key, uint64_t(0),
         [&] { run_pre(d_pos, idx_cap, /*allow_inject=*/true); },
-        [&] { run_pre(nullptr, 0, /*allow_inject=*/false); },
-        !disable_decode_graphs);
+        [&] { run_pre(nullptr, 0, /*allow_inject=*/false); });
     ds41_check(cudaEventRecord(route_ev.get(), s()), "recording router event");
 
     const float *shared_output = nullptr;
     if (cfg.n_expert_shared) {
         auto shared_body = [&] { decode_shared_expert(w, layer, expert_input); };
-        layer_graph_runner.run(s(), dg.shared, uint64_t(1), uint64_t(0), shared_body, shared_body,
-                               !disable_decode_graphs);
+        layer_graph_runner.run(s(), dg.shared, uint64_t(1), uint64_t(0), shared_body, shared_body);
         shared_output = shared;
     }
 
@@ -1500,7 +1498,7 @@ void Ds41Cuda::forward_decode_layer_graphed(const Ds41Layer &w, int layer, int p
             moe_common::moe_sum(down_b, route_weights, shared_output, y, K, H, s(), 1);
             ds41_hc_post(y, h, post, comb, h, hc, H, 1, s());
         };
-        layer_graph_runner.run(s(), dg.moe_hit, ptrs, sig, moe_body, moe_body, !disable_decode_graphs);
+        layer_graph_runner.run(s(), dg.moe_hit, ptrs, sig, moe_body, moe_body);
     }
 }
 
@@ -1552,15 +1550,13 @@ void Ds41Cuda::forward_verify_layer_graphed(const Ds41Layer &w, int layer, int p
     layer_graph_runner.run(
         s(), vg.pre[parity], pre_key, uint64_t(0),
         [&] { run_pre(d_pos, idx_cap, /*allow_inject=*/true); },
-        [&] { run_pre(nullptr, 0, /*allow_inject=*/false); },
-        !disable_decode_graphs);
+        [&] { run_pre(nullptr, 0, /*allow_inject=*/false); });
     ds41_check(cudaEventRecord(route_ev.get(), s()), "recording verify router event");
 
     const float *shared_output = nullptr;
     if (cfg.n_expert_shared) {
         auto shared_body = [&] { verify_shared_expert(w, layer, n, expert_input); };
-        layer_graph_runner.run(s(), vg.shared, uint64_t(1), uint64_t(0), shared_body, shared_body,
-                               !disable_decode_graphs);
+        layer_graph_runner.run(s(), vg.shared, uint64_t(1), uint64_t(0), shared_body, shared_body);
         shared_output = shared;
     }
 
