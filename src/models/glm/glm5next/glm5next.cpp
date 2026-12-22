@@ -5,7 +5,7 @@
 // Matrices go through the weight-format registry (Q8_0, Q6_K, Q2_K, IQ2_S, ...); tensors without a format
 // (F32 / BF16 / F16) run as FP32. TQLLM_DEBUG=glm_dump prints the per-stage sums glm-ref prints (`dump name-layer sum`).
 #include "debug.hpp"
-#include "device_free.hpp"
+#include "device_free_cuda.hpp"
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
 #include "engine.hpp"
@@ -1026,9 +1026,8 @@ private:
             int dev = 0, integrated = 0;
             ck(cudaGetDevice(&dev));
             ck(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
-            size_t free = 0, total = 0;
-            ck(cudaMemGetInfo(&free, &total));
-            if (integrated) free = std::max(free, mem_available());  // a GB10's page cache is reclaimable
+            size_t free = tqllm::driver_free_bytes();
+            if (integrated) free = std::min(std::max(free, mem_available()), tqllm::vram_room_bytes());  // a GB10's page cache is reclaimable
             size_t fixed = draft_bytes_;
             for (const auto & Y : L_) {  // the slots' recurrent state and latent / indexer caches, the FP16 GEMM image
                 if (Y.recurrent) fixed += slot_.size() * (size_t(heads_) * kda_dim_ * kda_dim_ + size_t(9) * heads_ * kda_dim_) * 4;

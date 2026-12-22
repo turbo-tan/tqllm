@@ -40,11 +40,9 @@ inline bool eager_graph_debug() {
 inline size_t resolve_graph_cache_cap(bool is_mtp) {
     const size_t hook_cap = graph_test_hooks().max_graph_execs;
     if (hook_cap > 0) return hook_cap;
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return 0;
-    }
+    size_t total_b = 0;
+    const size_t free_b = tqllm::driver_free_bytes(&total_b);
+    if (!total_b) return 0;
     const size_t base = decode_graph_cache_cap(total_b, free_b);
     return (is_mtp && base > 0) ? std::max<size_t>(6, base / 2) : base;
 }

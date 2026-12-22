@@ -382,7 +382,7 @@ struct NemoChonkCuda final : Engine {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
-                  bool prompt_cache = true, int prefill_int8 = -1, size_t vram_cap_bytes = 0,
+                  bool prompt_cache = true, int prefill_int8 = -1,
                   NemoChonkDenseQuant dense_quant = NemoChonkDenseQuant::Off);
     ~NemoChonkCuda() override;
 
@@ -443,7 +443,6 @@ struct NemoChonkCuda final : Engine {
     bool bank_full_for_layer(int layer) const;
     int bank_capacity_for_layer(int layer) const;
     NemoChonkGraphStats decode_graph_stats() const noexcept;
-    size_t current_process_vram_bytes() const;
 
     const NemoChonkConfig cfg;
     const uint32_t capacity;
@@ -455,9 +454,7 @@ struct NemoChonkCuda final : Engine {
     const bool prompt_cache_on;
     const int prefill_int8_opt;
     int owner_dev = 0;
-    const size_t vram_cap_bytes = 0;
     const NemoChonkDenseQuant dense_quant_mode = NemoChonkDenseQuant::Off;
-    size_t tracked_device_bytes = 0;
 
     uint32_t eos_id = 2;
     uint32_t position = 0;

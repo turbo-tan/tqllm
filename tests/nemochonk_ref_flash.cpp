@@ -29,6 +29,9 @@
 #include <vector>
 
 namespace nemochonk_test {
+#ifdef NEMOCHONK_TEST_CUDA
+void run_nemochonk_vram_budget_test(const tqllm::GgufFile & g, const tqllm::NemoChonkConfig & cfg);  // nemochonk_vram_budget.cpp
+#endif
 
 void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std::vector<int32_t> & ids) {
     using namespace tqllm;
@@ -1492,6 +1495,8 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 (void)eng_mix->spec_finish(nullptr);
                 check_logits_parity("[EXL3+MXFP4 mixed scratch] 64-tok prefill vs step", l_step, l_mix64, 0.12, 0.999);
             }
+
+            run_nemochonk_vram_budget_test(gx, cfg_x);
 
             // Partial-VRAM bank (4/8 slots) + MTP verify/commit GDP v_hr_order rollback parity (no HostTier on tiny <1MiB slots).
             const size_t x3_slot_b = expert_slot_b(gx, "blk.2.", E), mx_slot_b = expert_slot_b(gx, "blk.3.", E);

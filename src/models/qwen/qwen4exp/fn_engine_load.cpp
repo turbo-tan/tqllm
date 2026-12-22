@@ -185,8 +185,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // the request's borrow evicts banks for the difference and they refill after the prompt
     f.arena_prefill = std::max({f.arena_prefill, size_t(std::max(0L, options.tune.arena_mb)) << 20, tqllm::prefill_arena_bytes(f.chunk)});
     // decode needs far less than a layer-major prefill (one step's temporaries); the arena shrinks after each long prompt
-    size_t fr_dev = 0, tot_dev = 0;
-    const bool small_1slot = slots_.size() == 1 && cudaMemGetInfo(&fr_dev, &tot_dev) == cudaSuccess && tot_dev <= (size_t(17) << 30);
+    size_t tot_dev = 0;
+    (void) tqllm::driver_free_bytes(&tot_dev);
+    const bool small_1slot = slots_.size() == 1 && tot_dev && tot_dev <= (size_t(17) << 30);
     const int min_decode_mb = small_1slot ? (f.drafts == 0 && f.dflash.empty() ? 96 : 128) : 256;
     f.arena_decode = std::getenv("TQFN_ARENA_MB") ? f.arena.size : std::min(f.arena.size, size_t(std::max(min_decode_mb,
                      slots_.size() > 1 ? kArenaRowMb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0)) << 20);
@@ -1127,7 +1128,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
            run.prompt_cache = std::all_of(ranks, ranks + run.split->world(), [](uint8_t rank) { return rank != 0; });
            if (want && !run.prompt_cache) std::fprintf(stderr, "tqllm: --split layer: prompt cache off on all ranks (another rank declined it)\n");
        }
-       { size_t fr_a = 0, tot_a = 0; ck(cudaMemGetInfo(&fr_a, &tot_a));
+       { const size_t fr_a = tqllm::driver_free_bytes();
         if (!run.small_card && !std::getenv("TQFN_ARENA_MB") && fr_a >= (size_t(3) << 30))
             f.arena_decode = std::max(f.arena_decode, std::min(f.arena_prefill, size_t(512) << 20)); }
       if (f.arena.size != f.arena_decode) {  // start the first request as every later one: decode-sized arena, more room to borrow

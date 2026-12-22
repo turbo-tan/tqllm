@@ -4,35 +4,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <fstream>
 #include <iterator>
 #include <vector>
 
 namespace tqllm {
-// cudaMemGetInfo corrected for unified memory (device_free.hpp); 0 on error
-inline size_t device_free_bytes(size_t * total_out = nullptr) {
-    size_t fr = 0, tot = 0;
-    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { cudaGetLastError(); fr = tot = 0; }
-    int dev = 0, integrated = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
-    std::string text;
-    if (integrated) { std::ifstream mi("/proc/meminfo"); text.assign(std::istreambuf_iterator<char>(mi), std::istreambuf_iterator<char>()); }
-    if (total_out) *total_out = tot;
-    return usable_free_bytes(fr, tot, integrated != 0, text);
-}
-
-// Gives the async allocator's cached blocks back to the device, so that device_free_bytes() counts them. Copies and kernels
-// must be done with them first (cudaDeviceSynchronize). dev < 0: the current device.
-inline cudaError_t trim_device_pool(int dev = -1) {
-    if (dev < 0)
-        if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) return e;
-    cudaMemPool_t pool = nullptr;
-    if (const cudaError_t e = cudaDeviceGetDefaultMemPool(&pool, dev); e != cudaSuccess) return e;
-    return cudaMemPoolTrimTo(pool, 0);
-}
-
 // Per-process GPU VRAM reported by NVML for this process on the active CUDA device (matching
 // `nvidia-smi --query-compute-apps=pid,used_gpu_memory`), or 0 when NVML / per-process accounting is unavailable.
 inline size_t device_process_used_bytes() {
@@ -134,6 +112,68 @@ inline std::string gpu_identity() {
     char hex[3];
     for (char b : prop.uuid.bytes) { std::snprintf(hex, sizeof hex, "%02x", unsigned(uint8_t(b))); id += hex; }
     return id;
+}
+
+namespace detail {
+struct DeviceMemory { size_t free = 0, total = 0, first = 0; };  // first: free at this process's first question
+inline DeviceMemory device_memory() {  // cudaMemGetInfo corrected for unified memory (device_free.hpp); zeros on error
+    DeviceMemory m;
+    if (cudaMemGetInfo(&m.free, &m.total) != cudaSuccess) { cudaGetLastError(); m.free = m.total = 0; }
+    int dev = 0, integrated = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+    std::string text;
+    if (integrated) { std::ifstream mi("/proc/meminfo"); text.assign(std::istreambuf_iterator<char>(mi), std::istreambuf_iterator<char>()); }
+    m.free = usable_free_bytes(m.free, m.total, integrated != 0, text);
+    static std::array<std::atomic<size_t>, 64> first{};
+    size_t none = 0;
+    if (first[size_t(dev) % first.size()].compare_exchange_strong(none, m.free)) none = m.free;
+    m.first = none;
+    return m;
+}
+// This process's device memory. NVML knows it, except in a container (it lists the host's process ids): then what went
+// since its first question, plus a CUDA context.
+inline size_t process_vram_bytes(const DeviceMemory & m) {
+    if (const size_t b = device_process_used_bytes()) return b;
+    return (m.first > m.free ? m.first - m.free : 0) + (size_t(416) << 20);
+}
+}  // namespace detail
+
+inline size_t process_vram_bytes() { return detail::process_vram_bytes(detail::device_memory()); }
+// What this process may still take under --vram-budget, whatever the card has free (no ceiling: no limit).
+inline size_t vram_room_bytes() {
+    const size_t ceiling = vram_ceiling();
+    return ceiling ? room_under(ceiling, process_vram_bytes()) : room_under(0, 0);
+}
+inline void require_vram_room(size_t bytes, const char * what) {
+    if (bytes > vram_room_bytes())  // "out of memory": the context fit tries a smaller one
+        throw std::runtime_error(std::string("out of memory: ") + what + " (--vram-budget " + std::to_string(vram_ceiling() >> 20) + " MiB)");
+}
+// Device memory a plan can count on: free on the card and under --vram-budget; the total likewise. 0 on error.
+inline size_t device_free_bytes(size_t * total_out = nullptr) {
+    const auto m = detail::device_memory();
+    const size_t ceiling = vram_ceiling();
+    if (total_out) *total_out = ceiling ? std::min(m.total, ceiling) : m.total;
+    return ceiling ? std::min(m.free, room_under(ceiling, detail::process_vram_bytes(m))) : m.free;
+}
+
+// The same without the correction for unified memory: what cudaMemGetInfo says, under --vram-budget.
+inline size_t driver_free_bytes(size_t * total_out = nullptr) {
+    size_t fr = 0, tot = 0;
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { cudaGetLastError(); fr = tot = 0; }
+    const size_t ceiling = vram_ceiling();
+    if (total_out) *total_out = ceiling ? std::min(tot, ceiling) : tot;
+    return ceiling ? std::min(fr, vram_room_bytes()) : fr;
+}
+
+// Gives the async allocator's cached blocks back to the device, so that device_free_bytes() counts them. Copies and kernels
+// must be done with them first (cudaDeviceSynchronize). dev < 0: the current device.
+inline cudaError_t trim_device_pool(int dev = -1) {
+    if (dev < 0)
+        if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) return e;
+    cudaMemPool_t pool = nullptr;
+    if (const cudaError_t e = cudaDeviceGetDefaultMemPool(&pool, dev); e != cudaSuccess) return e;
+    return cudaMemPoolTrimTo(pool, 0);
 }
 
 // Measure sustained pinned-host -> device PCIe H2D bandwidth (~15 ms on discrete GPUs).
