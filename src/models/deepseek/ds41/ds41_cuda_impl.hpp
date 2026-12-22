@@ -9,6 +9,7 @@
 #include "ds41_split.hpp"
 #include "ds41_swa_points.hpp"
 #include "engine.hpp"
+#include "bank_loans.hpp"
 #include "expert_bank_plan.hpp"
 #include "graph_capture.hpp"
 #include "gumbel_gpu.hpp"
@@ -487,7 +488,7 @@ struct Ds41Cuda final : Engine {
     std::vector<float> mm_img_host;
     Ds41Allocation engram_skip;
     size_t engram_skip_cap = 0;
-    std::map<int, std::vector<int>> vision_lent;
+    LentBanks vision_lent;
     std::vector<float> host_logits;
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;

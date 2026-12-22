@@ -1,0 +1,131 @@
+// Expert banks lent outside a prompt's plan (src/experts/bank_loans.hpp), on a mock card: which banks go, what is
+// remembered for them, and that a return under tight memory defers instead of pushing a healthy bank out.
+#include "bank_loans.hpp"
+
+#include <cstdio>
+#include <stdexcept>
+
+namespace {
+using namespace tqllm;
+int fails = 0;
+void ok(bool pass, const char * what) {
+    std::printf("%s %s\n", pass ? "PASS" : "FAIL", what);
+    if (!pass) ++fails;
+}
+
+constexpr size_t kSlot = size_t(1) << 20;
+// a bank takes its slots and the padding can_refill_lent_bank counts for it
+constexpr size_t bank_size(int slots) { return size_t(slots) * kSlot + kExpertBankMaxPadding; }
+
+// a card with expert banks, with the calls the loops and load_bank make on MixedExpertCache
+struct MockBanks {
+    size_t free = 0;
+    std::vector<int> lru;                       // built banks, least recently used first
+    std::map<int, std::vector<int>> held, queued;
+    std::vector<int> rolled_back, prepared;
+    int throw_on = -1;
+
+    std::vector<int> banks_lru() const { return lru; }
+    bool bank_ready(int l) const { return std::find(lru.begin(), lru.end(), l) != lru.end(); }
+    std::vector<int> hot_resident_experts(int l) const { return held.at(l); }
+    void release_bank(int l) {
+        lru.erase(std::find(lru.begin(), lru.end(), l));
+        free += bank_size(4);
+        held.erase(l);
+    }
+    void rollback_refill(int l) noexcept { rolled_back.push_back(l); }
+    void prepare_for_compute(int l, const std::vector<int> & ids) {
+        if (l == throw_on) throw std::runtime_error("out of memory");
+        if (free < bank_size(4)) throw std::logic_error("the mock card is full");
+        free -= bank_size(4);
+        lru.push_back(l);
+        held[l] = ids;
+        prepared = ids;
+    }
+    void queue_refill(int l, const std::vector<int> & ids) { queued[l] = ids; }
+};
+
+MockBanks card(size_t free) {
+    MockBanks m;
+    m.free = free;
+    m.lru = {2, 0, 1};
+    m.held = {{0, {5, 6}}, {1, {7}}, {2, {1, 2, 3}}};
+    return m;
+}
+BankLoanOps ops_for(MockBanks & m, size_t keep_free = 0) {
+    auto ops = bank_loan_ops(m);
+    ops.free_bytes = [&m] { return m.free; };
+    ops.refill = [&m, keep_free](int l, const std::vector<int> & hot) {
+        if (l == 99) return BankReturn::Forget;
+        if (!can_refill_lent_bank(m.free, kSlot, 4, keep_free)) return BankReturn::Later;
+        load_bank(m, l, hot, 2, 4);
+        return BankReturn::Loaded;
+    };
+    return ops;
+}
+}  // namespace
+
+int main() {
+    {
+        MockBanks m = card(0);
+        LentBanks lent;
+        const auto ops = ops_for(m);
+        ok(lend_banks(lent, 0, ops) == 0 && lent.empty(), "enough free: nothing is lent");
+        ok(lend_banks(lent, bank_size(4) + 1, ops) == 2, "banks go until the need is covered, not all of them");
+        ok(lent.count(2) && lent.count(0) && !lent.count(1), "the least recently used banks go first");
+        ok(lent[2] == std::vector<int>({1, 2, 3}) && m.bank_ready(1), "a lent bank's experts are remembered in order");
+        const auto back = return_banks(lent, ops);
+        ok(back.loaded == 2 && back.failed < 0 && lent.empty(), "both come back once the memory is free again");
+        ok(m.held[2] == std::vector<int>({1, 2}) && m.queued[2] == std::vector<int>({3}), "the hottest load at once, the rest are queued");
+    }
+    {
+        MockBanks m = card(0);
+        LentBanks lent{{2, {9, 1}}};  // lent before, and rebuilt by misses since
+        auto ops = ops_for(m);
+        (void) lend_banks(lent, 1, ops);
+        ok(lent[2] == std::vector<int>({1, 2, 3, 9}), "lent again: the experts held now come first, then the remembered ones, once each");
+        LentBanks few;
+        MockBanks n = card(0);
+        auto capped = ops_for(n);
+        capped.remember = [](int) { return size_t(2); };
+        (void) lend_banks(few, 1, capped);
+        ok(few[2] == std::vector<int>({1, 2}), "an engine can cap how many it remembers");
+        MockBanks all = card(0);
+        LentBanks everything;
+        ok(lend_banks(everything, size_t(1) << 40, ops_for(all)) == 3 && all.lru.empty(), "more than the banks hold: all of them, no error");
+    }
+    {
+        MockBanks m = card(0);
+        LentBanks lent;
+        (void) lend_banks(lent, size_t(1) << 40, ops_for(m));
+        m.free = bank_size(4) + 10;  // the encode's buffers are still there
+        const auto tight = return_banks(lent, ops_for(m, kSlot));
+        ok(tight.loaded == 0 && tight.failed < 0 && lent.size() == 3, "no room above what stays free: the return defers every bank");
+        const auto one = return_banks(lent, ops_for(m));
+        ok(one.loaded == 1 && lent.size() == 2 && m.bank_ready(0), "room for one: one comes back, the others stay lent");
+        m.free = size_t(1) << 30;
+        ok(return_banks(lent, ops_for(m)).loaded == 2 && lent.empty(), "the next return brings the rest");
+    }
+    {
+        MockBanks m = card(size_t(1) << 30);
+        m.lru = {1};
+        m.throw_on = 2;
+        LentBanks lent{{0, {5}}, {1, {7}}, {2, {1}}, {3, {4}}, {4, {}}, {99, {0}}};
+        const auto r = return_banks(lent, ops_for(m));
+        ok(r.loaded == 1 && r.failed == 2 && r.error == "out of memory", "a refill that throws ends the return and names the layer");
+        ok(m.rolled_back == std::vector<int>({2}), "it is rolled back, once");
+        ok(!lent.count(0) && !lent.count(1) && lent.count(2) && lent.count(3), "a bank a miss rebuilt is not lent any more; the failed one and the rest stay lent");
+        m.throw_on = -1;
+        ok(return_banks(lent, ops_for(m)).loaded == 2 && lent.empty(), "an empty entry and a layer without a bank are forgotten, the others load");
+    }
+    {
+        MockBanks m = card(size_t(1) << 30);
+        m.lru.clear();
+        load_bank(m, 0, {1, 2, 3, 4, 5}, 8, 3);
+        ok(m.prepared == std::vector<int>({1, 2, 3}) && !m.queued.count(0), "never more experts than the bank has slots");
+        load_bank(m, 1, {}, 8, 3);
+        ok(!m.bank_ready(1), "nothing to load: no bank is built");
+    }
+    std::printf(fails ? "bank loans: %d FAILED\n" : "bank loans: ok\n", fails);
+    return fails ? 1 : 0;
+}
