@@ -184,6 +184,7 @@ Generated from `config/debug_keys.yaml`.
 | `mtp_eager` |  | one-token MTP draft passes eagerly instead of as captured graphs: A/B, same results |
 | `mtp_tau` | X | Qwen4 Metal: confidence floor on trailing MTP drafts d2+ (drop uncertain trailing drafts before verify) |
 | `nax_pad` |  | nax_affine_prefill / hc_up_mix_prefill: restore zero-row padding of a partial last tile (default is the overlap-shifted last simdgroup, no pad/slice copy) |
+| `nc_draft_head` | N | NemoChonk CUDA: greedy MTP drafts score only the first N rows of the output head (0: all); verify keeps the full head |
 | `nc_dual_stream` |  | NemoChonk CUDA: opt-in dual-stream CUDA graph overlap of mixer+shared and full-VRAM routed experts (bit-identical) |
 | `nc_exp_mt` | N | NemoChonk / u4h CUDA: opt-in MT=2 / NW=6 routed expert matvec tiling for IQ3_XXS and Q2_K (1=w1 MT2+NW6, 2=w1+w2, 3=w1 MT2+NW8, 4=w1+w2 MT2+NW8; bit-identical) |
 | `nc_gdp_pf_wide` | N | NemoChonk GDP 128x64 prefill recurrence width mode (0: default 1 col/warp x 4 warps, 1: 4 cols/warp x 2 warps, 2: 2 cols/warp x 2 warps; bitwise identical) |

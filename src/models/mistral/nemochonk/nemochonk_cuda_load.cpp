@@ -266,6 +266,7 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     nemochonk_check(cudaStreamCreateWithFlags(&ms, cudaStreamNonBlocking), "creating miss CUDA stream");
     miss_stream.reset(ms);
     if (debug_on("nc_dual_stream")) enable_dual_stream_moe();
+    mtp.draft_head = (std::max(0, tqllm::debug_int("nc_draft_head")) + 63) / 64 * 64;
     cudaEvent_t ev = nullptr;
     nemochonk_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "creating router CUDA event");
     route_ev.reset(ev);

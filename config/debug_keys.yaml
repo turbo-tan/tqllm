@@ -257,6 +257,9 @@ keys:
   - name: nax_pad
     value: ""
     doc: "nax_affine_prefill / hc_up_mix_prefill: restore zero-row padding of a partial last tile (default is the overlap-shifted last simdgroup, no pad/slice copy)"
+  - name: nc_draft_head
+    value: "N"
+    doc: "NemoChonk CUDA: greedy MTP drafts score only the first N rows of the output head (0: all); verify keeps the full head"
   - name: nc_dual_stream
     value: ""
     doc: "NemoChonk CUDA: opt-in dual-stream CUDA graph overlap of mixer+shared and full-VRAM routed experts (bit-identical)"

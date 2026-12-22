@@ -851,6 +851,26 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 std::fprintf(stderr, "nemochonk-parity [mixed-quant-%s Dual-Stream Decode Graph]: EXACT "
                                      "(captures=%llu replays=%llu live=%zu)\n",
                              tag, (unsigned long long)st_d2.captures, (unsigned long long)st_d2.replays, st_d2.live_execs);
+
+                // nc_draft_head: guesses come from the first N rows only, the generated text does not change.
+                auto eng_h = make_nemochonk_engine(gm, cfg_m, 64, {0, uint32_t(cfg_m.n_layer)}, {},
+                                                   size_t(96) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+                eng_h->set_ignore_eos(true);
+                auto * nc_h = dynamic_cast<NemoChonkCuda *>(eng_h.get());
+                CHECK(nc_h != nullptr && nc_h->head.fmt != nullptr && nc_h->cfg.vocab > 32);
+                nc_h->mtp.draft_head = 32;
+                nemochonk_fit_host_tier(*eng_h);
+                nemochonk_preload_banks(*eng_h);
+                eng_h->spec_begin(pf20, 12, 2);
+                while (eng_h->spec_advance()) {}
+                uint64_t st_h[5] = {};
+                CHECK(eng_h->spec_finish(st_h) == spec_s1);
+                CHECK(st_h[1] > 0 && nc_h->mtp.draft_rows == 32);
+                std::vector<uint32_t> guess;
+                nc_h->mtp_draft_tokens(2, guess, false);
+                for (uint32_t t : guess) CHECK(t < 32u);
+                std::fprintf(stderr, "nemochonk-parity [mixed-quant-%s short draft head]: EXACT (drafted=%llu accepted=%llu)\n",
+                             tag, (unsigned long long)st_h[1], (unsigned long long)st_h[2]);
             }
 
             eng_part->spec_begin(pf20, 12, 2);

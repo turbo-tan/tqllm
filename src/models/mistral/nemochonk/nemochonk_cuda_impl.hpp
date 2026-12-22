@@ -369,6 +369,8 @@ struct NemoChonkMtp {
     float * pinned_embed = nullptr;    // [chunk, hidden] dedicated pinned host buffer (avoids trunk DMA race)
     float * d_draft_prob = nullptr;    // [1] device top-1 / sampled softmax probability for adaptive early-stop
     float * h_draft_prob = nullptr;    // [1] pinned host staging for draft probability
+    int draft_head = 0;                // nc_draft_head: greedy drafts score only the first N rows of a quantized head (0: all)
+    int draft_rows = 0;                // rows scored by the current draft (0: all)
 
     int kv_pos = 0;                    // committed MTP KV cursor
     bool has_prev_h = false;
