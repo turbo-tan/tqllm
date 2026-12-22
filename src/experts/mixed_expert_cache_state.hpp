@@ -522,7 +522,8 @@ struct MixedExpertCache::State {
             if (!bank.stride[p]) continue;
             const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
             size_t slot = 0;
-            if (bank.matrices[p].fmt &&
+            // Named padded slots: a copy-back may still be writing the host block, and the kernels check the slot itself.
+            if (bank.matrices[p].fmt && !layouts_of(bank.layer, p) &&
                 bank.matrices[p].fmt->expert_slot_layout(bank.types[p], rows, cols, bank.stride[p], slot))
                 bank.matrices[p].fmt->validate_expert_slot(packed_src + poff, bank.stride[p], rows, cols);
             poff += bank.stride[p] + bank.aux_stride[p];

@@ -14,12 +14,16 @@
 #include "engine.hpp"
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_cuda_impl.hpp"
+#include "tp_comm.hpp"
 #include "tqllm/model.hpp"
+#include "x3_record.hpp"
 #include <cuda_runtime.h>
 #endif
 
 #include <cstdio>
 #include <filesystem>
+#include <future>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -1514,6 +1518,25 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             std::fprintf(stderr, "nemochonk-parity [EXL3 HF] partial-VRAM bank (4/8) + MTP verify: EXACT (drafted=%llu)\n",
                          (unsigned long long)stp[1]);
 
+            if (mixed) {  // a draft (MTP) layer whose experts mix widths too: full and partial banks draft and accept alike
+                GgufFile g_mtp = gx;
+                for (const char * n : {"ffn_up_exps.weight", "ffn_down_exps.weight"})
+                    g_mtp.tensors.at(std::string("blk.3.") + n) = gx.tensors.at(std::string("blk.2.") + n);
+                std::vector<uint32_t> toks[2];
+                uint64_t st[2][5] = {};
+                for (int k = 0; k < 2; ++k) {
+                    auto e = make_nemochonk_engine(g_mtp, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
+                                                   k ? x3_slot_b * 8u : size_t(64) << 20, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true);
+                    e->set_ignore_eos(true);
+                    e->spec_begin(pf20, 8, 3);
+                    while (e->spec_advance()) {}
+                    toks[k] = e->spec_finish(st[k]);
+                }
+                CHECK(toks[0] == gf_out && toks[1] == gf_out && st[0][1] > 0 && st[0][1] == st[1][1] && st[0][2] == st[1][2]);
+                std::fprintf(stderr, "nemochonk-parity [EXL3 HF] MTP layer with mixed-width experts: EXACT (drafted=%llu accepted=%llu)\n",
+                             (unsigned long long)st[0][1], (unsigned long long)st[0][2]);
+            }
+
             // #311 full-bank preload + CUDA decode/verify graph parity + bounded cache + flat VRAM + bank invalidation.
             {
                 auto eng_graph = make_nemochonk_engine(gx, cfg_x, 128, {0, uint32_t(cfg_x.n_layer)}, {},
@@ -1775,6 +1798,70 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 CHECK(t1.size() == 16u && t1 == t2);
                 std::fprintf(stderr, "nemochonk-parity [EXL3 HF] 2-GPU in-process --split layer: EXACT\n");
             }
+        }
+
+        // A padded slot that lost its record is an error at that step, eager and in a captured graph, on one GPU and on a
+        // rank that only passes the peer's token on (its MoE layer is not on the last rank).
+        if (mixed) {
+            const fs::path f_dir = dir / "nemochonk_exl3_slot_fault_hf";
+            fs::remove_all(f_dir);
+            fs::create_directories(f_dir);
+            write_exl3_config(f_dir, "M*EM", 256, L, Fe, E, nh);
+            SafeWriter fw;
+            add_bf16(fw, "tok_embeddings.weight", {uint64_t(V), uint64_t(D)}, 0.25f);
+            add_bf16(fw, "norm.weight", {uint64_t(D)}, 0.05f, 1.0f);
+            add_x3(fw, "output", V, D, /*kh=*/12, 0.08f);
+            add_f32(fw, "wide_residual_readout.read_logit", {uint64_t(S)}, 0.1f, 0.0f);
+            add_gdp_hf(fw, 0);
+            add_dsa_moe_hf(fw, 1, nh, L, Fe, E);
+            add_gdp_hf(fw, 3);
+            fw.write(f_dir / "model.safetensors");
+            const GgufFile gf = gguf_open(f_dir.string());
+            const NemoChonkConfig cfg_f = nemochonk_parse_config(gf);
+            CHECK(cfg_f.n_layer == 3 && cfg_f.layers[1].has_moe && !cfg_f.layers[2].has_moe);
+
+            // Steps the engine with intact slots, clears every up-projection record of its bank, steps once more.
+            auto reports = [&](NemoChonkCuda & nc, bool graphs) {
+                nc.set_ignore_eos(true);
+                nc.decode_graphs.disabled = !graphs;
+                uint32_t pos = 0;
+                for (; pos < 12u; ++pos) (void)nc.step(3u + pos, pos, true, nullptr);
+                if (nc.bank) {
+                    CHECK((nemochonk_decode_graph_stats(nc).replays > 0u) == graphs);
+                    const Mat u = nc.bank->bank_mat(0, 1);
+                    CHECK(cudaMemset2D(const_cast<void *>(u.p), u.layout, 0, sizeof(X3Record), size_t(u.rows / Fe)) == cudaSuccess);
+                    CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
+                }
+                try { (void)nc.step(3u + pos, pos, true, nullptr); }
+                catch (const std::runtime_error & e) { return std::string(e.what()).find("does not hold the trellis") != std::string::npos; }
+                return false;
+            };
+            auto open_rank = [&](LayerRange r, std::shared_ptr<TpComm> comm) {
+                auto e = make_nemochonk_engine(gf, cfg_f, 128, r, std::move(comm), size_t(64) << 20, size_t(64) << 20, nullptr, 0,
+                                               /*enable_mtp=*/false);
+                nemochonk_fit_host_tier(*e);
+                return e;
+            };
+            for (const bool graphs : {false, true}) {
+                auto e1 = open_rank({0, 3}, {});
+                CHECK(reports(dynamic_cast<NemoChonkCuda &>(*e1), graphs));
+                int n_dev = 0;
+                if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 2 || !device_caps(1).mma_m16n8) continue;
+                auto comms = TpComm::make_inproc({0, 1});
+                auto tail = std::async(std::launch::async, [&] {
+                    CHECK(cudaSetDevice(1) == cudaSuccess);
+                    auto e = open_rank({2, 3}, comms[1]);
+                    return reports(dynamic_cast<NemoChonkCuda &>(*e), graphs);
+                });
+                {
+                    auto e = open_rank({0, 2}, comms[0]);
+                    CHECK(reports(dynamic_cast<NemoChonkCuda &>(*e), graphs));
+                    (void)tail.get();
+                }
+                std::fprintf(stderr, "nemochonk-parity [EXL3 HF] 2-GPU split: a cleared slot on rank 0 is reported (%s)\n",
+                             graphs ? "graph replay" : "eager");
+            }
+            std::fprintf(stderr, "nemochonk-parity [EXL3 HF] a cleared slot is reported at its step, eager and graph replay\n");
         }
 #endif
     };

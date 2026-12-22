@@ -13,6 +13,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 
 #if defined(__linux__)
@@ -710,6 +711,18 @@ HostTierCpuExec::ScopedCallerPin::~ScopedCallerPin() noexcept {
     if (active_) restore_thread_affinity(prev_mask_, sizeof(prev_mask_));
 }
 
+HostTierCpuWidths HostTierCpuWidths::of(const std::vector<uint8_t> & up, const std::vector<uint8_t> & down) {
+    HostTierCpuWidths w;
+    std::vector<std::array<uint8_t, 2>> e;
+    for (size_t i = 0; i < std::min(up.size(), down.size()); ++i) e.push_back({up[i], down[i]});
+    if (e.empty()) return w;
+    std::sort(e.begin(), e.end(), [](const auto & a, const auto & b) {
+        return std::make_tuple(a[0] + a[1], a[0]) < std::make_tuple(b[0] + b[1], b[0]);
+    });
+    for (size_t i = 0; i < size_t(kCount); ++i) w.up_down[i] = e[(2 * i + 1) * e.size() / (2 * size_t(kCount))];
+    return w;
+}
+
 HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) {
     if (async_active_) throw std::logic_error("HostTierCpuExec: calibrate while async job is active");
     HostTierCpuTiming out{};
@@ -729,7 +742,10 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
     // Cycle a ring exceeding L3 (>= 160 MiB for real-sized experts) at ne = 2 so calibration reflects
     // steady-state cold-RAM bandwidth and multi-expert parallel efficiency rather than L3-hot single-expert latency.
     const size_t min_ring = (total_b >= (size_t(1) << 20)) ? (size_t(160) << 20) : (size_t(4) * total_b);
-    const int n_ring = std::clamp(int((min_ring + total_b - 1) / total_b), 4, 24);
+    constexpr int kCalNe = 2;
+    // Padded slots: ring experts 2i and 2i + 1 have the widths of representative expert i, so one run measures one width pair.
+    const int n_ring = desc.widths.any() ? kCalNe * HostTierCpuWidths::kCount
+                                         : std::clamp(int((min_ring + total_b - 1) / total_b), 4, 24);
     std::vector<char> ring(size_t(n_ring) * total_b, 0);
     // Touch every 4 KiB page so OS allocates distinct physical pages instead of sharing the zero page,
     // while keeping values valid and denormal/NaN-free across all formats (MXFP4 E8M0=127 -> 0.5f normal).
@@ -762,10 +778,10 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             } else if (rps[p].kind == ProjKind::X3 && wb > 0) {
                 const size_t rows_p = size_t(p == 2 ? H_ : F_);
                 const size_t cols_p = size_t(p == 2 ? F_ : H_);
-                // A padded slot holds every width up to its own: cycle through them over the ring.
                 if (const uint32_t most = x3_padded_slot_words(int(rows_p), int(cols_p), wb)) {
-                    const X3Record rec = x3_record_make(uint32_t(rows_p), uint32_t(cols_p),
-                                                        16u + 8u * (uint32_t(e) % ((most - 16u) / 8u + 1u)), X3_CODEC_MUL1);
+                    const uint32_t kh = std::min<uint32_t>(
+                        most / 8u, desc.widths.any() ? desc.widths.up_down[size_t(e / kCalNe)][p == 2 ? 1 : 0] : most / 8u);
+                    const X3Record rec = x3_record_make(uint32_t(rows_p), uint32_t(cols_p), 8u * kh, X3_CODEC_MUL1);
                     std::memcpy(ring.data() + off, &rec, sizeof rec);
                 }
                 cpu::X3BodyView v;
@@ -809,7 +825,6 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             off += wb + ab;
         }
     }
-    constexpr int kCalNe = 2;
     std::vector<float> x(size_t(m_hi) * size_t(H_), 0.0f);
     // Full-period xorshift32 zero-mean input ensures H128(x * suh) is dense across all 128 frequencies
     // (periodic inputs collapse to sparse Hadamard spectra and falsely trigger zero-slice skipping).
@@ -838,6 +853,23 @@ HostTierCpuTiming HostTierCpuExec::calibrate(const HostTierCpuLayerDesc & desc) 
             run_impl(desc, x.data(), m, asgs, row, y.data());
         };
         for (int w = 0; w < 8; ++w) run_one();  // warm up CPU frequency, thread placement, and caches
+        if (desc.widths.any()) {  // the median run of every width pair, then their mean
+            constexpr int kReps = 3, kPairs = HostTierCpuWidths::kCount;
+            double pair_ms[kPairs][kReps];
+            cursor = 0;
+            for (int rep = 0; rep < kReps; ++rep)
+                for (int i = 0; i < kPairs; ++i) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    run_one();
+                    pair_ms[i][rep] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                }
+            double sum = 0.0;
+            for (auto & ms : pair_ms) {
+                std::sort(ms, ms + kReps);
+                sum += ms[kReps / 2];
+            }
+            return sum / double(kPairs * kCalNe);
+        }
         double samples[9];
         for (int it = 0; it < 9; ++it) {
             const auto t0 = std::chrono::steady_clock::now();

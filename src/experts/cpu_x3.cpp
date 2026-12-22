@@ -281,7 +281,11 @@ template <int KH_SPEC>
 __attribute__((target("avx2,fma"), always_inline))
 inline __m256 decode_lane_avx2(const uint32_t * tile, int kh, int c, int rp, __m256i mul_c, __m256i ones8,
                                __m256i ones16, __m256i m16, __m256i sh) {
-    if constexpr (KH_SPEC == 4) {  // 2.0 bpw: 16 uint32 words, 2 words per c-group
+    if constexpr (KH_SPEC == 2) {  // 1.0 bpw: 8 uint32 words, 1 word per c-group
+        const uint32_t u = fshift(tile[c], tile[(c + 7) & 7], 24 - 8 * rp);
+        return mul1_f32_avx2(_mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(int(u)), sh), m16),
+                             mul_c, ones8, ones16);
+    } else if constexpr (KH_SPEC == 4) {  // 2.0 bpw: 16 uint32 words, 2 words per c-group
         uint32_t u;
         if (rp == 0) {
             const uint32_t wp = tile[c == 0 ? 15 : (2 * c - 1)];
@@ -384,7 +388,8 @@ inline __m256 decode_lane_avx2(const uint32_t * tile, int kh, int c, int rp, __m
 template <int KH_SPEC>
 __attribute__((target("avx2,fma"), always_inline))
 inline __m256i kh_shift_vec() {
-    if constexpr (KH_SPEC == 4) return _mm256_setr_epi32(14, 12, 10, 8, 6, 4, 2, 0);
+    if constexpr (KH_SPEC == 2) return _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    else if constexpr (KH_SPEC == 4) return _mm256_setr_epi32(14, 12, 10, 8, 6, 4, 2, 0);
     else if constexpr (KH_SPEC == 6) return _mm256_setr_epi32(9, 6, 3, 0, 9, 6, 3, 0);
     else if constexpr (KH_SPEC == 3) return _mm256_setr_epi32(5, 3, 2, 0, 5, 3, 2, 0);
     else if constexpr (KH_SPEC == 5) return _mm256_setr_epi32(8, 5, 3, 0, 8, 5, 3, 0);
@@ -476,7 +481,7 @@ inline void fma_4c_avx2(const uint32_t * tile, int kh, int c_base, const __m256 
 }
 
 // Fast AVX2 kernel for one 128-row output block across `M` tokens (1 <= M <= 5).
-// KH_SPEC: 3, 4, 5, 6, 7, 8, 9, or 0 (generic KH in 2..12).
+// KH_SPEC: 2, 3, 4, 5, 6, 7, 8, 9, or 0 (generic KH in 2..12).
 template <int KH_SPEC, int M>
 __attribute__((target("avx2,fma")))
 void x3_matmul_block_avx2_impl(const X3BodyView & w, const X3PackedInput & xp, int tok0,
@@ -1161,6 +1166,7 @@ void x3_matmul_block(const X3BodyView & w, const X3PackedInput & xp, int blk128,
 #ifdef TQ_X3_X86
     if (have_avx2()) {
         switch (w.kh) {
+            case 2: dispatch_m_avx2<2>(w, xp, blk128, y_blk_ptrs); return;
             case 3: dispatch_m_avx2<3>(w, xp, blk128, y_blk_ptrs); return;
             case 4: dispatch_m_avx2<4>(w, xp, blk128, y_blk_ptrs); return;
             case 5: dispatch_m_avx2<5>(w, xp, blk128, y_blk_ptrs); return;

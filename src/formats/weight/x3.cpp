@@ -263,16 +263,21 @@ void check_slot_fault(Scratch& sc) {
                              "width it was used with (engine bug: the output of that step is not valid)");
 }
 
-// A padded bank reports through the scratch's fault word; a fault an earlier launch raised is thrown here.
-void attach_fault(ResolvedBank& rb, Scratch& sc) {
-    if (!rb.bank.padded) return;
-    check_slot_fault(sc);
+int* fault_word(Scratch& sc) {
     if (!sc.fault) {
         if (cudaMallocHost(reinterpret_cast<void**>(&sc.fault), sizeof(int)) != cudaSuccess)
             throw std::runtime_error("x3: pinned fault word allocation failed");
         *sc.fault = 0;
     }
-    rb.bank.fault = sc.fault;
+    return sc.fault;
+}
+
+// A padded bank reports through the scratch's fault word; a fault an earlier launch raised is thrown here. Not inside a
+// graph capture, whose caller falls back to eager launches on any error: there the word stays set for the next check.
+void attach_fault(ResolvedBank& rb, Scratch& sc, bool captured) {
+    if (!rb.bank.padded) return;
+    if (!captured) check_slot_fault(sc);
+    rb.bank.fault = fault_word(sc);
 }
 
 // Codec slot of every expert slot with work (count[e] > 0) of a padded bank, read from the slots on the device: waits
@@ -521,7 +526,9 @@ struct X3Format final : WeightFormat {
         if (!sc.done && cudaEventCreateWithFlags(&sc.done, cudaEventDisableTiming) != cudaSuccess)
             throw std::runtime_error("x3: scratch event creation failed");
         std::array<const x3::X3Codec*, kMaxSlotCodecs> codecs{};
-        ensure_moe_scratch(sc, rows, cols, std::max<size_t>(1, padded_slot_codecs(rows, cols, slot_bytes, codecs)));
+        const size_t padded = padded_slot_codecs(rows, cols, slot_bytes, codecs);
+        ensure_moe_scratch(sc, rows, cols, std::max<size_t>(1, padded));
+        if (padded) (void) fault_word(sc);
         // Reserve prompt-path scratch / cuBLAS workspace before device_free_bytes() sizes expert banks.
         if (x3::x3_window_enabled() && (rows % x3::XW_PMOE_COLS) == 0) {
             constexpr size_t kMp = 16;
@@ -571,8 +578,8 @@ struct X3Format final : WeightFormat {
         const int kp = x3::xw_moe_kparts(m.cols);
         Scratch& sc = scratch();
         std::lock_guard<std::mutex> lock(sc.mtx);
-        attach_fault(rb, sc);
         ScratchStream on_stream(sc, s);
+        attach_fault(rb, sc, on_stream.captured);
         require_or_grow_moe_scratch(sc, rows, m.cols, rb.ncodecs, on_stream.captured);
         if (n == 1) {  // decode: one part per routed slot
             x3::x3_moe_build(ids, count, topk, per_slot_input, rb.bank, rows, m.cols, kp, int(rb.ncodecs), x,
@@ -700,8 +707,8 @@ private:
         if (rb.bank.padded && !layouts_known) read_slot_codecs(m, rb, experts, cnt_ptr, slot_codec, s);
         Scratch& sc = scratch();
         std::lock_guard<std::mutex> lock(sc.mtx);
-        attach_fault(rb, sc);
         ScratchStream on_stream(sc, s);
+        attach_fault(rb, sc, on_stream.captured);
         // window GEMV in batched lists: one part per (expert, pass of XW_MAX_N of its assignments), up to
         // XW_MOE_MAX_PARTS parts per launch, inputs read and outputs written through the assignment ids (one launch
         // set for many experts instead of gather + three launches + scatter per expert pass); the trellis is decoded in

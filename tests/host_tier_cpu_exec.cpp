@@ -1131,6 +1131,23 @@ void test_x3_padded_mixed_widths() {
     }
     HostTierCpuExec ex(H, F, 2);
     check(ex.calibrate(dp).valid(), "calibration covers padded slots");
+    std::vector<uint8_t> all_u, all_d;  // 60 experts, 1.0 bpw as common as 2.5 bpw, pairs one step apart at most
+    double mean = 0.0;
+    for (int i = 0; i < 60; ++i) {
+        all_u.push_back(uint8_t(2 + (i * 7) % 4));
+        all_d.push_back(uint8_t(std::min(5, all_u.back() + i % 2)));
+        mean += (all_u.back() + all_d.back()) / 60.0;
+    }
+    auto mixed = dp;
+    mixed.widths = HostTierCpuWidths::of(all_u, all_d);
+    double got_mean = 0.0;
+    for (const auto & w : mixed.widths.up_down) {
+        check(w[0] >= 2 && w[0] <= 5 && w[1] >= w[0] && w[1] <= w[0] + 1, "a representative is a width pair of the layer");
+        got_mean += (w[0] + w[1]) / double(HostTierCpuWidths::kCount);
+    }
+    check(mixed.widths.any() && !HostTierCpuWidths::of({}, {}).any() && !dp.widths.any(), "widths are set for padded layers only");
+    check(std::fabs(got_mean - mean) < 0.35, "the representatives keep the layer's mean width");
+    check(ex.calibrate(mixed).valid(), "calibration over the layer's widths");
     std::vector<char> empty(pad[0].size(), 0);
     HostTierCpuAssignment bad{0, 0, 0, empty.data()};
     std::vector<uint16_t> out(row_b);

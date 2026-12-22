@@ -375,7 +375,7 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
 
     // 3) Cold-RAM per-class CPU kernel calibration (~10 ms/class).
     using CalKey = std::tuple<uint32_t, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t,
-                              size_t, size_t, size_t, size_t, size_t, size_t>;
+                              size_t, size_t, size_t, size_t, size_t, size_t, std::string>;
     std::map<CalKey, HostTierCpuTiming> cal_cache;
     double cpu_bw_sum = 0.0;
     int cpu_bw_n = 0;
@@ -386,8 +386,11 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
         const auto & d = moe_cpu_desc[size_t(mi)];
         uint32_t clamp_bits = 0;
         std::memcpy(&clamp_bits, &d.relu_clamp, sizeof(clamp_bits));
+        std::string widths;  // padded slots: the timing depends on the experts' widths, not on the slot size alone
+        if (d.widths.any())
+            for (const auto & w : d.widths.up_down) widths += '_' + std::to_string(w[0]) + '.' + std::to_string(w[1]);
         const CalKey key{d.gate_type, d.up_type, d.down_type, uint8_t(d.activation), uint8_t(d.down_col_major),
-                         clamp_bits, d.piece[0], d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5]};
+                         clamp_bits, d.piece[0], d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5], widths};
         auto it = cal_cache.find(key);
         if (it == cal_cache.end()) {
             char ck[256];
@@ -396,13 +399,14 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
                           d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5]);
             double v[3] = {};
             HostTierCpuTiming t{};
-            if (cal.get(ck, 3, v)) {
+            const std::string ckw = ck + widths;
+            if (cal.get(ckw.c_str(), 3, v)) {
                 t.pass_ms = v[0];
                 t.tok_ms = v[1];
                 t.vec_width = int(v[2]);
             } else {
                 t = cpu_exec->calibrate(d);
-                cal.set(ck, {t.pass_ms, t.tok_ms, double(t.vec_width)});
+                cal.set(ckw.c_str(), {t.pass_ms, t.tok_ms, double(t.vec_width)});
             }
             it = cal_cache.emplace(key, t).first;
         }

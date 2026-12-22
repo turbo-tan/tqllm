@@ -215,7 +215,7 @@ void NemoChonkCuda::synchronize_blocking(const char * what) {
     } else {
         nemochonk_check(cudaStreamSynchronize(s()), what);
     }
-    if (padded_expert_fmt) padded_expert_fmt->check_expert_slots();
+    check_expert_slots();
 }
 
 NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_t ctx, LayerRange range,
@@ -1455,6 +1455,19 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
     const size_t min_bank = slot_total * size_t(cfg.n_expert_used);
     const int cpu_threads = HostTierCpuExec::default_threads();
+    HostTierCpuWidths padded_widths;  // over every padded layer: one CPU timing for the model, not one per layer
+    {
+        std::vector<uint8_t> up, dn;
+        for (const auto & pr : *projs) {
+            if (!pr[1].slice_layouts && !pr[2].slice_layouts) continue;
+            // a projection that is uniform in this layer has one width; its slots are not padded and calibrate reads that size
+            for (int e = 0; e < cfg.n_expert; ++e) {
+                up.push_back(pr[1].slice_layouts ? (*pr[1].slice_layouts)[size_t(e)] : uint8_t(4));
+                dn.push_back(pr[2].slice_layouts ? (*pr[2].slice_layouts)[size_t(e)] : uint8_t(4));
+            }
+        }
+        padded_widths = HostTierCpuWidths::of(up, dn);
+    }
     auto make_cpu_desc = [&](int mi, bool down_col_major) -> HostTierCpuLayerDesc {
         const auto & pr = (*projs)[size_t(mi)];
         HostTierCpuLayerDesc d{};
@@ -1467,6 +1480,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         d.activation = HostTierMoeAct::ClampedReluSqr;
         d.relu_clamp = cfg.relu_clamp;
         d.down_col_major = down_col_major;
+        if (pr[1].slice_layouts || pr[2].slice_layouts) d.widths = padded_widths;
         return d;
     };
     auto layer_col_down_eligible = [&](int mi) -> bool {
