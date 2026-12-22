@@ -6,6 +6,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### Fixed
+- **Flash-Next: a growing conversation keeps its K/V on the GPU** (#267, #370; thanks @Biblejustin for the measurements that found it). When a turn made the conversation's K/V buffer larger, its GPU limit stayed at the old size, so old rows
+  went to host memory and the prompt read them over PCIe. RTX 5060 Ti 16 GB, a 45.2K-token conversation: 6.95 s to the first token of the resumed turn, before 10.85 s. The text is the same.
 - **Muse-Glimmer-1.5 on V100 (`sm_70`):** align split-K attention tiles to 32-token boundaries and use the same Tensor-Core dispatch for single-token decode and multi-token verify, so V100 greedy output with `--drafter` matches plain decoding (V100 greedy text can change, with and without the drafter) (#354).
 
 ## 3.7.0 (2026-12-22)
