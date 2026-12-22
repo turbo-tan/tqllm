@@ -1138,6 +1138,8 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                             project_2mat_experts_gemm(w.batch.up, w.batch.down, expert_lat_h, expert_ids,
                                                       n, K, scr_slots, expert_down_b, lot_h_counts.data());
                         });
+                    } else {
+                        scr_waves.drop();
                     }
                     const int rem_blocks = host_tier_enabled_in_bank && host_tier
                         ? std::max(0, host_tier->class_active_blocks(mi) - int(async_cpu_guard.ext_blocks.size()))

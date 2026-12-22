@@ -13,8 +13,8 @@
 #include "nemochonk_kernels.cuh"
 #include "prefill_observer.hpp"
 #include "quant_kernels.cuh"
-#include "tp_comm.hpp"
 #include "staged_waves.hpp"
+#include "tp_comm.hpp"
 
 #include <algorithm>
 #include <array>

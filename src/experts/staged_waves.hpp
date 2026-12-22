@@ -22,9 +22,17 @@ public:
     StagedWaves & operator=(const StagedWaves &) = delete;
     // A wave that was uploaded and never computed gives its half back.
     ~StagedWaves() {
+        try { drop(); } catch (...) {}
+    }
+
+    // Gives up the waves that are left.
+    void drop() {
+        begun_ = true;
+        current_.reset();
         for (int g = 0; g < 2; ++g) {
-            if (!staged_[g]) continue;
-            try { bank_.wait_transient_scratch(g); bank_.release_transient_scratch(g); } catch (...) {}
+            if (!std::exchange(staged_[g], false)) continue;
+            bank_.wait_transient_scratch(g);
+            bank_.release_transient_scratch(g);
         }
     }
 

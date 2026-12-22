@@ -76,6 +76,11 @@ int main() {
         MockBank bank; size_t at = 0; const std::vector<int> ids{1}; const std::vector<const char *> blocks(1, "b");
         { StagedWaves<MockBank, Wave> waves(bank, [&](int g) -> std::optional<Wave> { Wave w; if (!stage_expert_wave(bank, 0, ids, blocks, 4, g, at, w)) return std::nullopt; return w; }); waves.begin(); }
         check(bank.log == "u0 w0 r0 " && !bank.held[0], "given up before it ran");
+        bank.log.clear(); at = 0;
+        StagedWaves<MockBank, Wave> waves(bank, [&](int g) -> std::optional<Wave> { Wave w; if (!stage_expert_wave(bank, 0, ids, blocks, 4, g, at, w)) return std::nullopt; return w; });
+        waves.begin(); waves.drop(); at = 0;
+        waves.run([&](const Wave &, int) { check(false, "nothing runs after drop()"); });
+        check(bank.log == "u0 w0 r0 " && !bank.held[0], "drop() frees the half at once, and only once");
         for (int at_wave = 0; at_wave < 3; ++at_wave) {
             int group = 0; bool threw = false; bank.log.clear();
             try { run_all(bank, 12, 4, group, at_wave); } catch (const std::runtime_error &) { threw = true; }
