@@ -23,7 +23,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Release checks:** `tools/coherence_gate.py` reports how a server died (#352, #356); GB10, RTX 5060 Ti and DeepSeek-V4.1 test fixes (#316, #335, #343, #344, #348, #350).
 
 ### Known issues
-- NemoChonk-Flash 422B with experts read from the SSD: repeats of the same greedy request can differ.
+- NemoChonk-Flash 422B with experts read from the SSD: repeats of the same greedy request can differ. On a machine with 32 GB of RAM set `TQLLM_HOST_TIER=16`; the default pins more RAM and is not tested there.
 - NemoChonk with all experts in VRAM: the server starts listening only after the experts are loaded (see above).
 - Muse-Glimmer-1.5: prose stays slower than code with the drafter (#300), and requests with a temperature above 0 do not use the drafter yet (#280).
 - Muse-Glimmer-1.5 on a V100: greedy text with the drafter can differ from the text without it.
