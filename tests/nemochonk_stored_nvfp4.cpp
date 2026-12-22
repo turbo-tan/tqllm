@@ -188,7 +188,7 @@ void run_nemochonk_nvfp4g_parity_test(const std::filesystem::path & dir) {
         const GgufFile gf = gguf_open(path.string());
         const NemoChonkConfig cf = nemochonk_parse_config(gf);
         auto eng = make_nemochonk_engine(gf, cf, 256, {0, uint32_t(cf.n_layer)}, {}, size_t(8) << 20, size_t(64) << 20,
-                                         nullptr, 0, false, true, -1, 0, dq);
+                                         nullptr, 0, false, true, -1, dq);
         for (const auto & w : static_cast<NemoChonkCuda &>(*eng).local) {
             if (w.is_gdp) { CHECK(w.gdp_qk_fused.type == 1018u && w.gdp_vg_fused.type == 1018u); }
             else { CHECK(w.dsa_qkv_fused.type == 1018u); }
