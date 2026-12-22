@@ -7,7 +7,7 @@
 #include "engine.hpp"
 #include "fp8_gemm.cuh"
 #include "gguf_mapped.hpp"
-#include "graph_capture.hpp"
+#include "graph_runner.hpp"
 #include "gumbel_gpu.hpp"
 #include "host_expert_tier.hpp"
 #include "host_tier_cpu_exec.hpp"
@@ -549,13 +549,20 @@ struct NemoChonkCuda final : Engine {
     int lot_slots_buf = 0;
 
     struct DecodeGraphState {
-        NemoChonkDecodeGraphTracker tracker;
-        std::array<GraphExec, NemoChonkDecodeGraphTracker::kMaxDecodeGraphs> execs{};
+        FullStepGraphRunner<NemoChonkDecodeGraphKey, std::vector<uint64_t>> runner;
         int * d_pos = nullptr;
         int * pinned_pos = nullptr;
-        bool disabled = false;
+        bool fail_next_capture = false;  // tests: inject one graph capture error to verify eager fallback
     } decode_graphs;
 
+    bool decode_graphs_disabled() const noexcept { return decode_graphs.runner.disabled(); }
+    void set_decode_graphs_disabled(bool v) {
+        if (v) {
+            clear_decode_graphs();
+            require_usable();
+        }
+        decode_graphs.runner.set_disabled(v);
+    }
     void init_decode_graphs();
     void clear_decode_graphs(bool release_pos = false) noexcept;
     bool try_run_decode_graph(const uint32_t * ids, int pos, int n, bool sample, bool save_verify,

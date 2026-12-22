@@ -191,6 +191,7 @@ void NemoChonkCuda::synchronize_blocking(const char * what) {
     } else {
         nemochonk_check(cudaStreamSynchronize(s()), what);
     }
+    graph_pos_up.settle();
     check_expert_slots();
 }
 
