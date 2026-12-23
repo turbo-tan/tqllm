@@ -175,6 +175,7 @@ struct KvBuf {
     }
     size_t page_rows(size_t row) const { return page / row; }
     bool any_host() const { for (auto h : on_host) if (h) return true; return false; }
+    bool holds_host_rows(size_t written) const { return page && tqllm::flashnext::kv_host_holds_rows(on_host, (written + page - 1) / page); }
     bool range_on_device(size_t row_bytes, int pos_begin, int pos_end) const {
         if (!vmm || !any_host()) return true;
         if (pos_end <= pos_begin || !row_bytes || !page) return true;
@@ -299,6 +300,24 @@ struct AttentionState { std::unique_ptr<KvBuf> k, v;
                         int len = 0; int cap = 0;  // cap: this sequence's K/V positions (0: rt.kv_capacity)
                         std::unique_ptr<tqllm_cuda::QsaIndexer> qsa;  // QSA indexer keys (beyond the indexer budget)
                         std::unique_ptr<Device<float>> ik_saved; };   // tree verify: unpooled indexer keys pending accept_tree
+// The BF16 copy of the first rows (quantized K/V) for a K/V buffer that grew to `cap` rows. A copy sized by a smaller buffer ends at
+// that buffer's last row, while dense attention reads up to sparse_from. The rows written so far move into a new copy.
+inline void grow_dense_kv(AttentionState & a, int cap, int sparse_from, size_t row) {
+    if (!a.dense_k || !a.dense_v) return;
+    const auto want = tqllm::flashnext::dense_kv_caps(cap, sparse_from);
+    if (want.alloc_rows <= a.dense_alloc_cap) return;
+    const size_t have = size_t(std::min(a.len, a.dense_alloc_cap)) * row;
+    PersistentAlloc keep;
+    auto grown = [&](const Device<__nv_bfloat16> & old) {
+        auto d = std::make_unique<Device<__nv_bfloat16>>(size_t(want.alloc_rows) * row);
+        if (have) ck(cudaMemcpyAsync(d->p, old.p, have * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, nullptr));
+        return d;
+    };
+    auto k = grown(*a.dense_k), v = grown(*a.dense_v);
+    ck(cudaStreamSynchronize(nullptr));
+    a.dense_k = std::move(k); a.dense_v = std::move(v);
+    a.dense_read_cap = want.read_rows; a.dense_alloc_cap = want.alloc_rows;
+}
 inline int kv_cap(const AttentionState & a, int global) { return a.cap > 0 ? a.cap : global; }
 // pre: the row-wise projections of this sequence's rows were done for a whole batch (qkv, z, alpha, beta slices);
 // raw_out: write the recurrence output there and stop before the gated norm and the output projection (also batched)

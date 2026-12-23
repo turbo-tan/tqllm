@@ -36,10 +36,11 @@ public:
 
     void inject_device(const mlx::core::array& features, const mlx::core::array& count,
                        const mlx::core::array& position);
-    void settle_device_inject(int rows);
+    void settle_device_inject(int rows);  // the oldest unsettled inject kept `rows` rows
     void settle_to_host(int position);
     mlx::core::array draft_device_at(const mlx::core::array& anchor, const mlx::core::array& position, int count);
-    std::array<mlx::core::array, 4> draft_tree_device_at(const mlx::core::array& anchor,
+    // {ids, parents, log chance of each row's path} of the best-first draft tree, row 0 = anchor
+    std::array<mlx::core::array, 3> draft_tree_device_at(const mlx::core::array& anchor,
                                                           const mlx::core::array& position,
                                                           int nodes, int children = 3, float tau = 1.55f);
     void warm_up();

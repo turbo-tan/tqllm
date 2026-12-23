@@ -255,7 +255,7 @@ void k_expert_matvec_dedup(int fmt, const uint8_t * w, const void * aux, const _
         k_iq_vec_matvec_dedup(fmt, w, aux, x, y, rows, cols, dmap, groups, current_dev_tiled_experts(), stream))
         return;
     if (dedup_fast_launch(fmt, w, aux, nullptr, nullptr, x, y, nullptr, rows, cols, dmap, groups, stream)) return;
-    const int mt = dedup_mt(fmt, false);
+    const int mt = (tqllm::device_caps().cc == 86 && fmt == 1 && groups > 64 && rows % 64 == 0) ? 4 : dedup_mt(fmt, false);
     const dim3 grid(unsigned((rows + 16 * mt - 1) / (16 * mt)), unsigned(std::min(groups, kDedupGridGroups)));
     const auto * sc = static_cast<const __half2 *>(aux);
 #define TQ_DEDUP_MT_NW(F, M, NW) u4h_matvec_k<tqllm_cuda::kDedupCols, __nv_bfloat16, M, F, 0, true, 1, false, NW><<<grid, (NW) * 32, 0, stream>>>(w, sc, x, y, rows, cols, 0, nullptr, 0, dmap, 1, false, nullptr, nullptr, nullptr, groups)
@@ -487,9 +487,15 @@ void k_expert_matvec_dedup2_swiglu(int fmt, const uint8_t * wg, const void * aux
         else
             u4h_dedup2_swiglu_k<16, 8><<<grid, 256, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
                                                                  x, ax, rows, cols, dmap, groups);
-    } else
-        u4h_dedup2_swiglu_k<13><<<grid, 256, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
-                                                          x, ax, rows, cols, dmap, groups);
+    } else {
+        static const bool cc86 = (tqllm::device_caps().cc == 86);
+        if (cc86 && groups <= 128)
+            u4h_dedup2_swiglu_k<13, 4><<<grid, 128, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
+                                                                 x, ax, rows, cols, dmap, groups);
+        else
+            u4h_dedup2_swiglu_k<13, 8><<<grid, 256, 0, stream>>>(wg, static_cast<const __half2 *>(auxg), wu, static_cast<const __half2 *>(auxu),
+                                                                 x, ax, rows, cols, dmap, groups);
+    }
 }
 
 int calibrate_dedup_pf(int fmt, const uint8_t * wa, const void * auxa, const uint8_t * wb, const void * auxb, int rows, int cols,

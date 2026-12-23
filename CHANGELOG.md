@@ -17,10 +17,24 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Qwen4-35B on a Mac: answers after 4K tokens or more of context use sparse attention** (before: from 48K). It is faster and closer to the
   reference implementation. The text changes; `--qsa-from N` sets another start.
 - **Qwen4-35B on a Mac: 2 GB less peak memory** (#447). The default MLX buffer cache limit is now 512 MB instead of 3,072 MB (peak footprint 27.0 -> 25.0 GB on M5 Pro 48 GB, 4K prefill +10.2%); output text is unchanged.
+- **Qwen4-35B on a Mac with DFlash2: faster decoding, most on code and long prompts.** Each step now checks the tokens most likely to be
+  accepted, up to 16, from the draft tree and from an earlier repeat of the text (quoted or edited code). Requests with a temperature use the
+  same steps, so a fixed seed gives different text than 3.7.0. On M5 the verify step reads each weight once for all rows; greedy text can
+  differ from 3.7.0. The kernels of every step size are built at start.
+- **Qwen4-35B on a Mac (M5): faster verify steps via grid split-K in the small-N hyper-connection down projection.** On M5 Pro 48 GB (20 GPU
+  cores), 5-prompt aggregate decode rises from 154.5 to 176.1 tok/s on short code (+14.0%) and from 155.2 to 163.5 tok/s at 8K (+5.3%);
+  short chat rises from 103.8 to 125.6 tok/s. Greedy text can differ slightly due to reduction order; KL vs mlx-lm stays within 0.0012 at
+  3,584 and improves at 6,144 and 10,240.
 
 ### Fixed
+- **Qwen4-35B: the captured decode steps are kept between requests again** (#441). With one user, the engine dropped them after every request because empty
+  K/V pages counted as rows in system RAM, so each short request captured them again. A short prompt now also
+  keeps the buffers those steps use. 12 short requests in a row on an RTX 3090: 5.0 s before, 4.1 s now, same text.
 - **Expert banks shrunk during a concurrent burst or dropped on full-resident layers now regrow safely to their planned slots** (#436): `MixedExpertCache::needs_regrow` and `regrow` check budget and free VRAM before rebuilding, batch missing-expert prepares by the host tier's active block count, and skip temporary prefill banks, lent layers, active `refill_queue` transfers, and NemoChonk startup-preload layers. `Flash-Next` prefill also checks the same reserve and lent-layer skip list consistently and reaches idle `--np > 1` regrow when no peer slot is active. Under `--exact off`, regrow changes GPU expert slot residency and can change output tokens.
 - **Qwen4-35B with quantized K/V and tree drafts: out-of-bounds read and write past `dense_k`/`dense_v` past ~2,112 tokens** (affected releases v2.2.0 through v3.7.0). `DecodeModel::accept_tree()` unconditionally ran `gather_path` on the BF16 dense-attention side buffers (`dense_k`, `dense_v`, sized to `sparse_from + 64 = 2,112` rows) on every non-contiguous accepted tree path even after the sequence passed 2,112 tokens, causing both out-of-bounds reads (NVRM Xid 31 / `an illegal memory access was encountered` on RTX 3090 and GB10) and out-of-bounds writes that could silently corrupt adjacent device memory. The dense side buffers now allocate an extra `kFullStepMaxN` (16) tail rows beyond the `sparse_from + 64` readable limit so steps starting below the limit compact completely without leaving sibling rows behind, and `accept_tree()` skips `dense_k`/`dense_v` once `spec_pos0` reaches the readable limit.
+- **Qwen4-35B with quantized K/V: a chat whose K/V grew could read past a buffer.** Attention below the start of sparse attention reads
+  a BF16 copy of the first rows. That copy kept its first size when the conversation outgrew its K/V. With `--qsa-from` above about 4096 the next turn
+  could stop with "expert out of range" or "an illegal memory access was encountered".
 - **NemoChonk: system RAM is used for experts again when one layer is fully in VRAM** (#382). With files whose MTP layer has its own expert size, such as
   the EXL3 1.75bpw file of Flash 422B on a 96 GB card, the RAM tier switched itself off without a message, and `TQLLM_HOST_TIER` had no effect.
   Every expert missing in VRAM was then read from the file.
