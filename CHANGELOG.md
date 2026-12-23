@@ -16,6 +16,10 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   is now read in parts that end at message starts, so greedy text can differ from 3.7.0.
 - **Qwen4-35B on a Mac: answers after 4K tokens or more of context use sparse attention** (before: from 48K). It is faster and closer to the
   reference implementation. The text changes; `--qsa-from N` sets another start.
+- **Qwen4-35B on a Mac with DFlash2: faster decoding, most on code and long prompts.** Each step now checks the tokens most likely to be
+  accepted, up to 16, from the draft tree and from an earlier repeat of the text (quoted or edited code). Requests with a temperature use the
+  same steps, so a fixed seed gives different text than 3.7.0. On M5 the verify step reads each weight once for all rows; greedy text can
+  differ from 3.7.0. The kernels of every step size are built at start.
 
 ### Fixed
 - **Muse-Glimmer-1.5 with a DFlash2 drafter on a nearly full GPU** (#425). The kernel that builds the draft tree reserved about 370 MiB (RTX 3090) at its first launch. When that did not fit, CUDA refused the launch and the engine went on with an empty tree: the answer stopped after a few tokens, or the next step could read invalid memory. The kernel now reserves nothing, and a refused launch is an error. This also covers the other models that use this drafter's tree.
