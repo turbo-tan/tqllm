@@ -1072,6 +1072,149 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     }
 }
 
+inline void q4d_lm_am_red_row(int r, uint blk, int N, short fn, ushort lane, ushort sg,
+                              float c0, float c1, float c2, float c3, float d0, float d1, float d2, float d3,
+                              threadgroup float (&tv)[4][16], threadgroup uint (&ti)[4][16]) {
+    const uint col0 = blk * 32u + uint(fn), col1 = col0 + 16u;
+    float bv = -INFINITY; uint bi = 0xffffffffu;
+    const float vs[8] = {c0, c1, c2, c3, d0, d1, d2, d3};
+    const uint ids[8] = {col0, col0 + 1u, col0 + 2u, col0 + 3u, col1, col1 + 1u, col1 + 2u, col1 + 3u};
+    for (short j = 0; j < 8; ++j) {
+        if (ids[j] < uint(N) && (vs[j] > bv || (vs[j] == bv && ids[j] < bi))) { bv = vs[j]; bi = ids[j]; }
+    }
+    float ov = simd_shuffle_xor(bv, 1); uint oi = simd_shuffle_xor(bi, 1);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    ov = simd_shuffle_xor(bv, 8); oi = simd_shuffle_xor(bi, 8);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    if ((lane & 9u) == 0u) { tv[sg][r] = bv; ti[sg][r] = bi; }
+}
+
+// Fused NAX 4-bit lm_head + argmax (128 cols/TG = 4 simdgroups, FP16 X -> partial [M, groups] F32/U32).
+// Exact FP32 tie-breaking (lowest index wins), eliminates writing & reading [M, V] FP32 logits (~16 MB/step).
+[[kernel]] void k_q4d_lm_head_argmax(
+    device const uint2* W [[buffer(0)]],
+    device const ushort* S [[buffer(1)]],
+    device const ushort* Bz [[buffer(2)]],
+    device const half* X [[buffer(3)]],
+    device float* out_val [[buffer(4)]],
+    device uint* out_id [[buffer(5)]],
+    constant Q4DArgs& p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    const int K = Q4F_K, N = Q4F_N, GS = Q4F_GS, MR = Q4F_RM;
+    const bool TQ4 = Q4F_TQ4 != 0, MXFP4 = Q4F_MXFP4 != 0;
+    const uint tg = tgid.x, groups = uint(p.NCH), blk = tg * 4u + uint(sg);
+    const int rows = min(int(p.M), MR);
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    threadgroup float tv[4][16];
+    threadgroup uint ti[4][16];
+
+    if (blk * 32u < uint(N)) {
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+        auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+        auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+        auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+        for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
+        if (MR == 8) { for (short i = 4; i < 8; ++i) ca[i] = 0.0h; }
+        const device uint2* wp = W + (size_t(blk) * uint(K / 16)) * 32u + lane;
+        const device ushort* sp = S + (size_t(blk) * uint(K / GS)) * 32u;
+        const device ushort* bp = Bz + (size_t(blk) * uint(K / GS)) * 32u;
+        const device half* x0 = X + size_t(fm < rows ? fm : 0) * uint(K) + uint(fn);
+        const device half* x1 = X + size_t((MR > 8 && (fm + 8) < rows) ? (fm + 8) : 0) * uint(K) + uint(fn);
+        for (int g = 0; g < K / GS; ++g) {
+            const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
+                                  : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
+            const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
+                                  : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
+            const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
+            const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
+            for (short t = 0; t < GS / 16; ++t) {
+                const int ks = g * (GS / 16) + t;
+                const half4 a0 = fm < rows ? *(const device half4*)(x0 + ks * 16) : half4(0.0h);
+                for (short i = 0; i < 4; ++i) ca[i] = a0[i];
+                if (MR > 8) {
+                    const half4 a1 = (fm + 8) < rows ? *(const device half4*)(x1 + ks * 16) : half4(0.0h);
+                    for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
+                }
+                const uint2 w = wp[ks * 32];
+                if (MXFP4) {
+                    for (short i = 0; i < 8; ++i) {
+                        cb[i] = half(float(Q4D_MXFP4[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                        cb[8 + i] = half(float(Q4D_MXFP4[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                    }
+                } else if (TQ4) {
+                    for (short i = 0; i < 8; ++i) {
+                        cb[i] = half(float(Q4D_TQ4N[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                        cb[8 + i] = half(float(Q4D_TQ4N[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                    }
+                } else {
+                    for (short pi = 0; pi < 4; ++pi) {
+                        const uint l0 = (w.x >> (4 * pi)) & 0x000F000Fu, l1 = (w.y >> (4 * pi)) & 0x000F000Fu;
+                        const float2 q0 = float2(as_type<half2>(l0 | 0x64006400u)) - 1024.0f;
+                        const float2 q1 = float2(as_type<half2>(l1 | 0x64006400u)) - 1024.0f;
+                        const half2 v0 = half2(fma(q0, float2(s0[pi]), float2(b0[pi])));
+                        const half2 v1 = half2(fma(q1, float2(s1[pi]), float2(b1[pi])));
+                        cb[pi] = v0.x; cb[pi + 4] = v0.y; cb[8 + pi] = v1.x; cb[12 + pi] = v1.y;
+                    }
+                }
+                op.run(ca, cb, cc);
+            }
+        }
+        if (fm < rows) q4d_lm_am_red_row(fm, blk, N, fn, lane, sg, cc[0], cc[1], cc[2], cc[3], cc[8], cc[9], cc[10], cc[11], tv, ti);
+        if (MR > 8 && (fm + 8) < rows) q4d_lm_am_red_row(fm + 8, blk, N, fn, lane, sg, cc[4], cc[5], cc[6], cc[7], cc[12], cc[13], cc[14], cc[15], tv, ti);
+    } else if ((lane & 9u) == 0u) {
+        if (fm < rows) { tv[sg][fm] = -INFINITY; ti[sg][fm] = 0xffffffffu; }
+        if (MR > 8 && (fm + 8) < rows) { tv[sg][fm + 8] = -INFINITY; ti[sg][fm + 8] = 0xffffffffu; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && int(lane) < rows) {
+        float bv = tv[0][lane]; uint bi = ti[0][lane];
+        for (uint s = 1u; s < 4u; ++s) {
+            if (tv[s][lane] > bv || (tv[s][lane] == bv && ti[s][lane] < bi)) { bv = tv[s][lane]; bi = ti[s][lane]; }
+        }
+        out_val[size_t(lane) * groups + tg] = bv;
+        out_id[size_t(lane) * groups + tg] = bi;
+    }
+}
+
+// Merge partial argmax [M, groups] -> [M] uint32. Grid: (1, M, 1), TG: (256, 1, 1).
+[[kernel]] void k_q4d_argmax_merge(
+    device const float* in_val [[buffer(0)]],
+    device const uint* in_id [[buffer(1)]],
+    device uint* out_tok [[buffer(2)]],
+    constant Q4DArgs& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    const uint row = tgid.y, groups = uint(p.NCH), tid = tid3.x;
+    float bv = -INFINITY; uint bi = 0xffffffffu;
+    const size_t base = size_t(row) * groups;
+    for (uint g = tid; g < groups; g += 256u) {
+        const float v = in_val[base + g]; const uint id = in_id[base + g];
+        if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+    }
+    const float top = simd_max(bv);
+    const uint top_id = simd_min(bv == top ? bi : 0xffffffffu);
+    threadgroup float sv[8]; threadgroup uint si[8];
+    if (lane == 0u) { sv[sg] = top; si[sg] = top_id; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v = lane < 8u ? sv[lane] : -INFINITY;
+        const uint id = lane < 8u ? si[lane] : 0xffffffffu;
+        const float ft = simd_max(v);
+        const uint fid = simd_min(v == ft ? id : 0xffffffffu);
+        if (lane == 0u) out_tok[row] = fid;
+    }
+}
+
 // Grid split-K NAX HC down+inject for 2 <= M <= 16 (Q4G_OMODE = GSPLIT, Q4G_SPLIT = TSPLIT, Q4G_WMODE = MR 8|16).
 // Stage 1: grid = {blocks, GSPLIT, 1}, tg = {32 * TSPLIT, 1, 1} -> 72 TGs across 20 cores for Qwen4 [288, 8192].
 [[kernel]] void k_q4d_hc_di_part(

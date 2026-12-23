@@ -765,3 +765,103 @@ static void test_q4d_deferred_mlx_fallback() {
     }
     m.set_stage_tap(nullptr);
 }
+
+// Fused NAX lm_head + argmax (k_q4d_lm_head_argmax + k_q4d_argmax_merge): exact uint32 ID match against
+// full FP32 logits + mx::argmax across both affine and MXFP4 heads, m = 1, 7, 8, 9, 16, and tie-breaking.
+static void test_q4d_lm_head_argmax() {
+    using namespace tqllm::mlx_backend;
+    if (!m5_matrix_unit()) return;
+    constexpr int H = 512, hc = 4, hc_low = 128, kh = 1, vh = 1, dk = 128, dv = 128, conv = 4;
+    constexpr int E = 4, topk = 2, ff = 64, g = 64, width = (2 * kh + vh) * dk, zwidth = vh * dv;
+    auto mk_lm = [](int rows, int cols, uint32_t seed, bool mxfp4) -> Qwen4Matrix {
+        std::vector<float> v(size_t(rows) * size_t(cols));
+        uint32_t st = seed;
+        auto nxt = [&]() -> float {
+            st = st * 1664525u + 1013904223u;
+            return (float(int32_t(st >> 8)) / float(1 << 23)) * 0.45f;
+        };
+        for (size_t i = 0; i < v.size(); ++i) v[i] = nxt();
+        // Force exact tie between col 37 and col 293 (different TGs); lowest index (37) must win.
+        for (int c = 0; c < cols; ++c) {
+            v[size_t(37) * size_t(cols) + size_t(c)] = 1.0f;
+            v[size_t(293) * size_t(cols) + size_t(c)] = 1.0f;
+        }
+        auto w = mx::astype(mx::array(v.data(), {rows, cols}, mx::float32), mx::bfloat16);
+        auto q = mxfp4 ? mx::quantize(w, 32, 4, "mxfp4") : mx::quantize(w, 64, 4, "affine");
+        auto nax = mxfp4 ? nax_mxfp4_from_quantized(q[0], q[1]) : nax_affine_from_quantized(q[0], q[1], q[2], 64);
+        Qwen4Matrix m{q[0], q[1], mxfp4 ? std::nullopt : std::optional<mx::array>(q[2]),
+                      mxfp4 ? 32 : 64, 4, mxfp4 ? "mxfp4" : "affine", std::nullopt, std::move(nax)};
+        return m;
+    };
+    auto di_m = q4t_mk_q4(hc_low + hc, hc * H, g, 0.3f, true);
+    auto out_di_m = q4t_mk_q4(hc_low, hc * H, g, 0.5f, false);
+    auto up_m = q4t_mk_q4(hc * H, hc_low, g, 0.7f, false);
+    auto qkvz_m = q4t_mk_q4(width + zwidth, H, g, 1.1f);
+    auto gout_m = q4t_mk_q4(H, zwidth, g, 1.5f);
+    auto rsh_m = q4t_mk_q4(E + 1, H, g, 1.8f);
+    auto sh_gu = q4t_mk_q4(2 * ff, H, g, 2.1f);
+    auto sh_dn = q4t_mk_q4(H, ff, g, 2.5f);
+    auto ones_hc = mx::ones({hc, H}, mx::float32);
+    auto ab_w = mx::zeros({2 * vh, H}, mx::float32);
+    auto c1d_w = mx::ones({width, conv}, mx::float32);
+    auto a_neg = mx::full({vh}, -0.35f, mx::float32);
+    auto dt_b = mx::zeros({vh}, mx::float32);
+    auto gn_w = mx::ones({dv}, mx::float32);
+    mx::eval({ones_hc, ab_w, c1d_w, a_neg, dt_b, gn_w});
+    for (int fmt = 0; fmt < 2; ++fmt) {
+        const bool mxfp4 = (fmt == 1);
+        const int V = mxfp4 ? 32800 : 16448;  // >= 1024 blocks so split=1; non-multiple of 128 exercises tail TG + multi-TG merge
+        auto lm_m = mk_lm(V, H, 25u + uint32_t(fmt), mxfp4);
+        Q4DecodeModelSpec sp{};
+        sp.layers = 1; sp.hidden = H; sp.hc = hc; sp.hc_low = hc_low;
+        sp.heads = 4; sp.kvheads = 2; sp.hd = 256; sp.rot = 64;
+        sp.theta = 10000000.0f; sp.eps = 1e-6f;
+        sp.kh = kh; sp.vh = vh; sp.dk = dk; sp.dv = dv; sp.conv = conv;
+        sp.experts = E; sp.topk = topk; sp.ff_exp = ff; sp.ff_sh = ff; sp.vocab = V;
+        sp.out_hc_norm = ones_hc;
+        sp.out_hc_down = q4d_mat_from(out_di_m, false); sp.out_hc_up = q4d_mat_from(up_m, false);
+        sp.out_hc_down_nax = q4d_mat_from(out_di_m, true); sp.out_hc_up_nax = q4d_mat_from(up_m, true);
+        sp.lm_head = q4d_mat_from(lm_m, true);
+        Q4DecodeLayerSpec ls{};
+        ls.full_attn = false; ls.hc_attn_norm = ones_hc; ls.hc_ffn_norm = ones_hc;
+        ls.hc_attn_di = q4d_mat_from(di_m, false); ls.hc_attn_up = q4d_mat_from(up_m, false);
+        ls.hc_ffn_di = ls.hc_attn_di; ls.hc_ffn_up = ls.hc_attn_up;
+        ls.hc_attn_di_nax = q4d_mat_from(di_m, true); ls.hc_attn_up_nax = q4d_mat_from(up_m, true);
+        ls.hc_ffn_di_nax = ls.hc_attn_di_nax; ls.hc_ffn_up_nax = ls.hc_attn_up_nax;
+        ls.gdn_qkvz = q4d_mat_from(qkvz_m, true); ls.gdn_out = q4d_mat_from(gout_m, true);
+        ls.gdn_ab_fp32 = ab_w; ls.gdn_conv1d = c1d_w; ls.gdn_a_neg = a_neg;
+        ls.gdn_dt_bias = dt_b; ls.gdn_norm = gn_w;
+        ls.router_sh = q4d_mat_from(rsh_m, false);
+        ls.shared_gu = q4d_mat_from(sh_gu, true); ls.shared_down = q4d_mat_from(sh_dn, true);
+        ls.exps_gate = q4t_mk_exp(E, ff, H, g, 4.5f); ls.exps_up = q4t_mk_exp(E, ff, H, g, 4.9f);
+        ls.exps_down = q4t_mk_exp(E, H, ff, g, 5.3f);
+        sp.layer_specs.push_back(std::move(ls));
+        Qwen4MetalDecodeRunner runner(std::move(sp));
+
+        for (int m : {1, 7, 8, 9, 16}) {
+            std::vector<float> rv(size_t(m) * hc * H);
+            for (size_t i = 0; i < rv.size(); ++i) rv[i] = (i / (hc * H) == 0 ? 0.35f : 0.25f * std::cos(float(i + m) * 0.13f));
+            auto res = mx::array(rv.data(), {m, hc, H}, mx::float32);
+            auto conv0 = mx::zeros({conv - 1, width}, mx::float32);
+            auto state0 = mx::zeros({1, vh, dv, dk}, mx::float32);
+            Q4DecodeStateSlot slot;
+            slot.k_cache.assign(1, nullptr); slot.v_cache.assign(1, nullptr);
+            slot.qsa_index.assign(1, nullptr); slot.qsa_blocks.assign(1, nullptr);
+            slot.qsa_made.assign(1, 0); slot.qsa_want.assign(1, 0); slot.qsa_sparse.assign(1, 0);
+            slot.gdn_conv = {&conv0}; slot.gdn_state = {&state0};
+            slot.greedy_argmax = false;
+            auto f_full = runner.forward(res, slot, 0, nullptr, nullptr, nullptr, true, false, false);
+            auto ref_ids = mx::astype(mx::argmax(mx::reshape(f_full.logits, {m, V}), -1), mx::uint32);
+            slot.greedy_argmax = true;
+            auto f_am = runner.forward(res, slot, 0, nullptr, nullptr, nullptr, true, false, false);
+            mx::eval({ref_ids, f_am.logits});
+            check(f_am.logits.dtype() == mx::uint32 && f_am.logits.shape() == mx::Shape{m}, "q4d_lm_am_shape");
+            auto eq = mx::array_equal(ref_ids, f_am.logits);
+            mx::eval(eq);
+            if (!eq.item<bool>()) {
+                std::fprintf(stderr, "q4d_lm_am mismatch fmt=%d m=%d\n", fmt, m);
+            }
+            check(eq.item<bool>(), mxfp4 ? "q4d_lm_am_mxfp4_exact" : "q4d_lm_am_aff_exact");
+        }
+    }
+}

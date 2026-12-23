@@ -113,13 +113,16 @@ public:
         mlx_backend::Qwen4::Verification ticket;
         const auto row_ids = mx::array(plan.ids.data(), {nodes}, mx::uint32);
         model_.defer_eval(true);
+        model_.greedy_verify(temperature_ == 0.f);
         mx::array verified(0.0f);
         try {
             verified = model_.verify_tree_device(row_ids, plan.parents, ticket);
         } catch (...) {
+            model_.greedy_verify(false);
             model_.defer_eval(false);
             throw;
         }
+        model_.greedy_verify(false);
         model_.defer_eval(false);
         auto ch = target_rows(verified, nodes);
         if (prof_) prof_->lap(Qwen4DfCycleProf::kBuild);
@@ -193,13 +196,16 @@ public:
         auto block = mx::concatenate({mx::reshape(*anchor_, {1}), drafted}, 0);
         mlx_backend::Qwen4::Verification ticket;
         model_.defer_eval(true);
+        model_.greedy_verify(temperature_ == 0.f);
         mx::array verified(0.0f);
         try {
             verified = model_.verify_device(block, ticket);
         } catch (...) {
+            model_.greedy_verify(false);
             model_.defer_eval(false);
             throw;
         }
+        model_.greedy_verify(false);
         model_.defer_eval(false);
 
         auto choices = target_rows(verified, verify + 1);
@@ -235,7 +241,10 @@ public:
 private:
     // the target's own token after every verified row
     mx::array target_rows(const mx::array& logits, int rows) {
-        if (temperature_ == 0.f) return mx::astype(mx::argmax(logits, -1), mx::uint32);
+        if (temperature_ == 0.f) {
+            if (logits.dtype() == mx::uint32 && logits.ndim() == 1 && logits.shape(0) == rows) return logits;
+            return mx::astype(mx::argmax(logits, -1), mx::uint32);
+        }
         return mx::astype(mlx_backend::sample_rows(mx::reshape(logits, {rows, -1}), temperature_, top_k_, top_p_, (*rng_)()), mx::uint32);
     }
     // build and submit the next draft (tree or chain) from a device anchor / position
