@@ -1,5 +1,6 @@
 #include "qwen4_dflash2.hpp"
 #include "contig_rc.hpp"
+#include "dflash_block_mask.hpp"
 #include "qwen4.hpp"
 #include "debug.hpp"
 #include "dflash_mlx.hpp"
@@ -58,6 +59,7 @@ struct Qwen4DFlash2::Impl {
     int D = 0, V = 0, H = 0, G = 0, HD = 0, I = 0, L = 0;
     int block = 8, group = 16, rank = 256, window = 2048;
     uint32_t mask_id = 0;
+    bool causal = false;  // a block row sees the block only up to itself (config is_causal)
     float eps = 1e-6f, theta = 1e7f;
     std::vector<int> raw_layers, tap_layers;
     std::vector<DfLayer> layers;
@@ -99,6 +101,7 @@ struct Qwen4DFlash2::Impl {
         L = int(f.num("num_hidden_layers"));
         eps = float(f.num("rms_norm_eps"));
         window = int(f.num("sliding_window"));
+        causal = dflash_block_causal(f.config());
         block = int(dn("block_size"));
         group = int(dn("conv_group_size"));
         rank = int(dn("selector_rank"));
@@ -200,8 +203,8 @@ struct Qwen4DFlash2::Impl {
         mask_row = bf16(target.embed_tokens(mid));
         mx::eval({mask_row, zero_id1, zero_un1});
 
-        std::fprintf(stderr, "qwen4 MLX: DFlash2 loaded from %s (%d layers, tap_offset=%d, %s)\n",
-                     folder.c_str(), L, tap_offset, use_q4 && m5_matrix_unit() ? "q4-nax" : "q8");
+        std::fprintf(stderr, "qwen4 MLX: DFlash2 loaded from %s (%d layers, tap_offset=%d, %s, %s block)\n",
+                     folder.c_str(), L, tap_offset, use_q4 && m5_matrix_unit() ? "q4-nax" : "q8", causal ? "causal" : "open");
     }
 
     mx::array rms(const mx::array& x, const mx::array& w) const {
@@ -226,8 +229,9 @@ struct Qwen4DFlash2::Impl {
     }
 
     mx::array run_backbone_device(const mx::array& anchor, const mx::array& pos, int bound,
-                                  const std::optional<mx::array>& mask) {
+                                  const std::optional<mx::array>& filled_slots) {
         const int n = block, qn = H * HD;
+        const auto mask = dflash_block_mask(n, bound, causal, filled_slots);
         auto x0 = bf16(target.embed_device(mx::reshape(anchor, {1})));
         auto x = bf16(mx::concatenate({x0, mx::broadcast_to(mask_row, {n - 1, D})}, 0));
         const int span = n + bound;
@@ -468,14 +472,8 @@ mx::array Qwen4DFlash2::draft_device_at(const mx::array& anchor, const mx::array
         throw std::invalid_argument("qwen4 MLX DFlash2: invalid device draft request");
     i.to_device();
     const int bound = std::min(i.window, i.fill_settled + i.block * i.fill_unsettled);
-    const int span = i.block + bound;
-    std::optional<mx::array> mask;
-    if (bound > i.fill_settled) {
-        mask = mx::reshape(mx::less(mx::arange(span, mx::int32),
-                                    mx::add(*i.filled_dev, mx::array(i.block, mx::int32))),
-                           {1, 1, 1, span});
-    }
-    auto hid = i.run_backbone_device(anchor, position, bound, mask);
+    const auto filled = bound > i.fill_settled ? i.filled_dev : std::nullopt;  // slots a queued inject may leave empty
+    auto hid = i.run_backbone_device(anchor, position, bound, filled);
     return i.select_from_hidden(hid, anchor, count);
 }
 
@@ -487,14 +485,8 @@ std::array<mx::array, 4> Qwen4DFlash2::draft_tree_device_at(const mx::array& anc
         throw std::invalid_argument("qwen4 MLX DFlash2: invalid device tree draft request");
     i.to_device();
     const int bound = std::min(i.window, i.fill_settled + i.block * i.fill_unsettled);
-    const int span = i.block + bound;
-    std::optional<mx::array> mask;
-    if (bound > i.fill_settled) {
-        mask = mx::reshape(mx::less(mx::arange(span, mx::int32),
-                                    mx::add(*i.filled_dev, mx::array(i.block, mx::int32))),
-                           {1, 1, 1, span});
-    }
-    auto hid = i.run_backbone_device(anchor, position, bound, mask);
+    const auto filled = bound > i.fill_settled ? i.filled_dev : std::nullopt;  // slots a queued inject may leave empty
+    auto hid = i.run_backbone_device(anchor, position, bound, filled);
     return i.select_tree_from_hidden(hid, anchor, nodes, children, tau);
 }
 
