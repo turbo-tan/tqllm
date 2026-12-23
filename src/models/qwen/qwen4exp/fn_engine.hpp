@@ -410,4 +410,5 @@ public:
     uint32_t eos() const override { return 248046; }
     uint32_t context() const override { return context_; }
 };
+void trim_default_mempool();
 }  // namespace tqllm::flashnext
