@@ -106,6 +106,7 @@ public:
     void defer_eval(bool on);
     mlx::core::array lm_head_matmul(const mlx::core::array& x) const;
     mlx::core::array draft_lm_head_matmul(const mlx::core::array& x) const;
+    const struct NaxAffine* draft_lm_head_nax() const;
     const mlx::core::array* draft_vocab_ids() const;
     // prefill_rows: the engine's chunk size, so its first long request does not pay that shape's compile and buffers
     void warm_up(int verify_rows = 8, int prefill_rows = 1024);

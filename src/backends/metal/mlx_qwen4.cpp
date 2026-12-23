@@ -1920,6 +1920,10 @@ mx::array Qwen4::verify_features(const Verification& batch, const std::vector<in
 void Qwen4::defer_eval(bool on) { impl_->no_eval = on; }
 mx::array Qwen4::lm_head_matmul(const mx::array& x) const { return qwen4_linear_bf16(impl_->lm_head, x); }
 mx::array Qwen4::draft_lm_head_matmul(const mx::array& x) const { return qwen4_linear_bf16(impl_->draft_lm_head ? *impl_->draft_lm_head : impl_->lm_head, x); }
+const NaxAffine* Qwen4::draft_lm_head_nax() const {
+    const auto& m = impl_->draft_lm_head ? *impl_->draft_lm_head : impl_->lm_head;
+    return (m.nax && !m.nax->q6 && !m.nax->tq4 && m.nax->bits == 4) ? &*m.nax : nullptr;
+}
 const mx::array* Qwen4::draft_vocab_ids() const { return impl_->draft_vocab_ids ? &*impl_->draft_vocab_ids : nullptr; }
 void Qwen4::warm_up(int verify_rows, int prefill_rows) {
     if (impl_->lm_head.nax && !impl_->lm_head.nax->q6 && impl_->lm_head.weight.size() > 1) {
