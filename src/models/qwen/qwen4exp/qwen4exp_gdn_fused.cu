@@ -59,8 +59,7 @@ __device__ __forceinline__ void gdn_fused_body(
             } else {
                 v0c = vals[t + 0]; v1c = vals[t + 1]; v2c = vals[t + 2]; v3c = vals[t + 3];
             }
-            float sum = 0.f;
-            sum = __fadd_rn(sum, __fmul_rn(v0c, w0));
+            float sum = __fmul_rn(v0c, w0);
             sum = __fadd_rn(sum, __fmul_rn(v1c, w1));
             sum = __fadd_rn(sum, __fmul_rn(v2c, w2));
             sum = __fadd_rn(sum, __fmul_rn(v3c, w3));
@@ -89,18 +88,25 @@ __device__ __forceinline__ void gdn_fused_body(
     __syncthreads();
 
     for (int t = warp; t < n; t += 4) {
-        const float4 q4 = *reinterpret_cast<const float4 *>(&sm_q[t][lane * 4]);
-        const float4 k4 = *reinterpret_cast<const float4 *>(&sm_k[t][lane * 4]);
-        float qq = q4.x * q4.x + q4.y * q4.y + q4.z * q4.z + q4.w * q4.w;
-        float kk = k4.x * k4.x + k4.y * k4.y + k4.z * k4.z + k4.w * k4.w;
+        float qv[4], kv[4], qq = 0.f, kk = 0.f;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            qv[r] = sm_q[t][r * 32 + lane];
+            kv[r] = sm_k[t][r * 32 + lane];
+            qq += qv[r] * qv[r];
+            kk += kv[r] * kv[r];
+        }
         for (int d = 16; d; d >>= 1) {
             qq += __shfl_xor_sync(0xffffffffu, qq, d);
             kk += __shfl_xor_sync(0xffffffffu, kk, d);
         }
         const float qscale = rsqrtf(fmaxf(qq, eps * eps)) / sqrtf(float(D));
         const float kscale = rsqrtf(fmaxf(kk, eps * eps));
-        *reinterpret_cast<float4 *>(&sm_q[t][lane * 4]) = make_float4(q4.x * qscale, q4.y * qscale, q4.z * qscale, q4.w * qscale);
-        *reinterpret_cast<float4 *>(&sm_k[t][lane * 4]) = make_float4(k4.x * kscale, k4.y * kscale, k4.z * kscale, k4.w * kscale);
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            sm_q[t][r * 32 + lane] = qv[r] * qscale;
+            sm_k[t][r * 32 + lane] = kv[r] * kscale;
+        }
     }
     __syncthreads();
 
@@ -109,21 +115,16 @@ __device__ __forceinline__ void gdn_fused_body(
 #pragma unroll
     for (int v = 0; v < VPW; ++v) {
         const int64_t base = (int64_t(head) * D + value0 + v) * D;
-        if (state_f16) {
-            const uint2 u = __ldg(reinterpret_cast<const uint2 *>(reinterpret_cast<const __half *>(state) + base) + lane);
-            const __half2 * h2 = reinterpret_cast<const __half2 *>(&u);
-            const float2 a = __half22float2(h2[0]), b = __half22float2(h2[1]);
-            column[v][0] = a.x; column[v][1] = a.y; column[v][2] = b.x; column[v][3] = b.y;
-        } else {
-            const float4 s4 = __ldg(reinterpret_cast<const float4 *>(state + base) + lane);
-            column[v][0] = s4.x; column[v][1] = s4.y; column[v][2] = s4.z; column[v][3] = s4.w;
-        }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) column[v][r] = gdn_ld(state, base + r * 32 + lane, state_f16);
     }
     auto step_tok = [&](int t, bool write_out) {
-        const float4 q4 = *reinterpret_cast<const float4 *>(&sm_q[t][lane * 4]);
-        const float4 k4 = *reinterpret_cast<const float4 *>(&sm_k[t][lane * 4]);
-        const float q[4] = {q4.x, q4.y, q4.z, q4.w}, k[4] = {k4.x, k4.y, k4.z, k4.w};
-        float memory[VPW];
+        float q[4], k[4], memory[VPW];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            q[r] = sm_q[t][r * 32 + lane];
+            k[r] = sm_k[t][r * 32 + lane];
+        }
 #pragma unroll
         for (int v = 0; v < VPW; ++v) {
             memory[v] = 0.f;
@@ -182,16 +183,8 @@ __device__ __forceinline__ void gdn_fused_body(
 #pragma unroll
         for (int v = 0; v < VPW; ++v) {
             const int64_t base = (int64_t(head) * D + value0 + v) * D;
-            if (state_f16) {
-                uint2 u;
-                __half2 * h2 = reinterpret_cast<__half2 *>(&u);
-                h2[0] = __floats2half2_rn(column[v][0], column[v][1]);
-                h2[1] = __floats2half2_rn(column[v][2], column[v][3]);
-                reinterpret_cast<uint2 *>(reinterpret_cast<__half *>(next_state) + base)[lane] = u;
-            } else {
-                reinterpret_cast<float4 *>(next_state + base)[lane] =
-                    make_float4(column[v][0], column[v][1], column[v][2], column[v][3]);
-            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) gdn_st(next_state, base + r * 32 + lane, column[v][r], state_f16);
         }
     }
 }
@@ -269,23 +262,6 @@ __global__ void fn_gdn_prep_gates_k(const float * qkv, float * qk, const float *
         gates[2 * i + 1] = 1.f / (1.f + expf(-beta[i]));
     }
     const float * row = qkv + int64_t(t) * channels;
-    if (dim == 128) {
-        const float4 qv = *reinterpret_cast<const float4 *>(row + key_head * 128 + lane * 4);
-        const float4 kv = *reinterpret_cast<const float4 *>(row + kh * 128 + key_head * 128 + lane * 4);
-        float qq = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
-        float kk = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
-        for (int delta = 16; delta; delta >>= 1) {
-            qq += __shfl_xor_sync(0xffffffffu, qq, delta);
-            kk += __shfl_xor_sync(0xffffffffu, kk, delta);
-        }
-        const float qscale = rsqrtf(fmaxf(qq, eps * eps)) / sqrtf(float(dim));
-        const float kscale = rsqrtf(fmaxf(kk, eps * eps));
-        *reinterpret_cast<float4 *>(qk + (int64_t(t) * 2 * kh + key_head) * 128 + lane * 4) =
-            make_float4(qv.x * qscale, qv.y * qscale, qv.z * qscale, qv.w * qscale);
-        *reinterpret_cast<float4 *>(qk + (int64_t(t) * 2 * kh + kh + key_head) * 128 + lane * 4) =
-            make_float4(kv.x * kscale, kv.y * kscale, kv.z * kscale, kv.w * kscale);
-        return;
-    }
     float q[8], k[8], qq = 0.f, kk = 0.f;
     for (int r = 0; r < pieces; ++r) {
         const int key = r * 32 + lane;
@@ -310,31 +286,12 @@ __device__ __forceinline__ void gdn_main_body(const float * qkv, const float * q
     const int pieces = P > 0 ? P : dim / 32;
     for (int v = 0; v < VPW; ++v) {
         const int64_t base = (int64_t(head) * dim + value0 + v) * dim;
-        if constexpr (P == 4) {
-            if (state_f16) {
-                const uint2 u = __ldg(reinterpret_cast<const uint2 *>(reinterpret_cast<const __half *>(state) + base) + lane);
-                const __half2 * h2 = reinterpret_cast<const __half2 *>(&u);
-                const float2 a = __half22float2(h2[0]), b = __half22float2(h2[1]);
-                column[v][0] = a.x; column[v][1] = a.y; column[v][2] = b.x; column[v][3] = b.y;
-            } else {
-                const float4 s4 = __ldg(reinterpret_cast<const float4 *>(state + base) + lane);
-                column[v][0] = s4.x; column[v][1] = s4.y; column[v][2] = s4.z; column[v][3] = s4.w;
-            }
-        } else {
-            for (int r = 0; r < pieces; ++r) column[v][r] = gdn_ld(state, base + r * 32 + lane, state_f16);
-        }
+        for (int r = 0; r < pieces; ++r) column[v][r] = gdn_ld(state, base + r * 32 + lane, state_f16);
     }
     for (int t = 0; t < n; ++t) {
         const float * qp = qk + (int64_t(t) * 2 * kh + key_head) * dim, * kp = qk + (int64_t(t) * 2 * kh + kh + key_head) * dim;
         float q[8], k[8], memory[VPW];
-        if constexpr (P == 4) {
-            const float4 q4 = __ldg(reinterpret_cast<const float4 *>(qp) + lane);
-            const float4 k4 = __ldg(reinterpret_cast<const float4 *>(kp) + lane);
-            q[0] = q4.x; q[1] = q4.y; q[2] = q4.z; q[3] = q4.w;
-            k[0] = k4.x; k[1] = k4.y; k[2] = k4.z; k[3] = k4.w;
-        } else {
-            for (int r = 0; r < pieces; ++r) { q[r] = __ldg(&qp[r * 32 + lane]); k[r] = __ldg(&kp[r * 32 + lane]); }
-        }
+        for (int r = 0; r < pieces; ++r) { q[r] = __ldg(&qp[r * 32 + lane]); k[r] = __ldg(&kp[r * 32 + lane]); }
         for (int v = 0; v < VPW; ++v) { memory[v] = 0.f; for (int r = 0; r < pieces; ++r) memory[v] += column[v][r] * k[r]; }
         for (int delta = 16; delta; delta >>= 1) for (int v = 0; v < VPW; ++v) memory[v] += __shfl_xor_sync(0xffffffffu, memory[v], delta);
         const float decay = __ldg(&gates[2 * (t * vh + head)]), b = __ldg(&gates[2 * (t * vh + head) + 1]);
@@ -349,20 +306,7 @@ __device__ __forceinline__ void gdn_main_body(const float * qkv, const float * q
     }
     for (int v = 0; v < VPW; ++v) {
         const int64_t base = (int64_t(head) * dim + value0 + v) * dim;
-        if constexpr (P == 4) {
-            if (state_f16) {
-                uint2 u;
-                __half2 * h2 = reinterpret_cast<__half2 *>(&u);
-                h2[0] = __floats2half2_rn(column[v][0], column[v][1]);
-                h2[1] = __floats2half2_rn(column[v][2], column[v][3]);
-                reinterpret_cast<uint2 *>(reinterpret_cast<__half *>(next) + base)[lane] = u;
-            } else {
-                reinterpret_cast<float4 *>(next + base)[lane] =
-                    make_float4(column[v][0], column[v][1], column[v][2], column[v][3]);
-            }
-        } else {
-            for (int r = 0; r < pieces; ++r) gdn_st(next, base + r * 32 + lane, column[v][r], state_f16);
-        }
+        for (int r = 0; r < pieces; ++r) gdn_st(next, base + r * 32 + lane, column[v][r], state_f16);
     }
 }
 template <int VPW, int P = 0>

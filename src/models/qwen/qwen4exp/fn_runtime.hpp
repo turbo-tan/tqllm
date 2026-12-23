@@ -276,7 +276,7 @@ struct FnRuntime {
     int prefill_stage = 0;     // the request's staging slices (experts per half), 0 = the engine's --prefill-stage / small-card clamp
     int prefill_epoch = 0;     // bumped when a prefill releases decode scratch: graph capture warms up again
     int bank_epoch = 0;        // bumped when expert bank slots/pointers change (regrow, shrink, borrow)
-    uint64_t kv_epoch = 0;     // bumped at every request start: device copies of K/V rows (the gather's row cache) start empty
+    uint64_t kv_epoch = 0;     // bumped when a reused prefix, host KV, or gather cache needs device K/V row caches invalidated
     std::unique_ptr<tqllm_cuda::QsaBatchScratch> qsa_batch;  // QSA selection scratch, sized by qsa_block
     float * accept_gathered = nullptr;
     size_t accept_gathered_cap = 0;

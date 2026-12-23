@@ -62,21 +62,9 @@ __global__ void fn_gdn_tree_main_k(const float * qkv, const float * qk, const fl
     float column[VPW][8];
     for (int v = 0; v < VPW; ++v) {
         const int64_t base = (int64_t(head) * dim + value0 + v) * dim;
-        if constexpr (P == 4) {
-            if (state_f16) {
-                const uint2 u = __ldg(reinterpret_cast<const uint2 *>(reinterpret_cast<const __half *>(state) + base) + lane);
-                const __half2 * h2 = reinterpret_cast<const __half2 *>(&u);
-                const float2 a = __half22float2(h2[0]), b = __half22float2(h2[1]);
-                column[v][0] = a.x; column[v][1] = a.y; column[v][2] = b.x; column[v][3] = b.y;
-            } else {
-                const float4 s4 = __ldg(reinterpret_cast<const float4 *>(state + base) + lane);
-                column[v][0] = s4.x; column[v][1] = s4.y; column[v][2] = s4.z; column[v][3] = s4.w;
-            }
-        } else {
-            for (int r = 0; r < pieces; ++r) {
-                const float val = gdn_ld(state, base + r * 32 + lane, state_f16);
-                column[v][r] = val;
-            }
+        for (int r = 0; r < pieces; ++r) {
+            const float val = gdn_ld(state, base + r * 32 + lane, state_f16);
+            column[v][r] = val;
         }
     }
     __syncthreads();
@@ -85,14 +73,7 @@ __global__ void fn_gdn_tree_main_k(const float * qkv, const float * qk, const fl
         const float * qp = qk + (int64_t(t) * 2 * kh + key_head) * dim;
         const float * kp = qk + (int64_t(t) * 2 * kh + kh + key_head) * dim;
         float q[8], k[8], memory[VPW];
-        if constexpr (P == 4) {
-            const float4 q4 = __ldg(reinterpret_cast<const float4 *>(qp) + lane);
-            const float4 k4 = __ldg(reinterpret_cast<const float4 *>(kp) + lane);
-            q[0] = q4.x; q[1] = q4.y; q[2] = q4.z; q[3] = q4.w;
-            k[0] = k4.x; k[1] = k4.y; k[2] = k4.z; k[3] = k4.w;
-        } else {
-            for (int r = 0; r < pieces; ++r) { q[r] = __ldg(&qp[r * 32 + lane]); k[r] = __ldg(&kp[r * 32 + lane]); }
-        }
+        for (int r = 0; r < pieces; ++r) { q[r] = __ldg(&qp[r * 32 + lane]); k[r] = __ldg(&kp[r * 32 + lane]); }
         for (int v = 0; v < VPW; ++v) {
             memory[v] = 0.f;
             for (int r = 0; r < pieces; ++r) memory[v] += column[v][r] * k[r];
