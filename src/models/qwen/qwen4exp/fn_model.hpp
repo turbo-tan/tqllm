@@ -230,7 +230,7 @@ struct DecodeModel {
     int phys_layer(int slot) const { return loop_on() ? cp.loop_adapter->phys_layer(slot, c.layers) : slot; }
     // DFlash2 feature capture (null: off): after each layer in cap_layers, every row's stream mean goes to
     // cap_out + row * cap_stride + (index in cap_layers) * hidden (BF16), for the drafter's inject
-    const std::vector<int> * cap_layers = nullptr; __nv_bfloat16 * cap_out = nullptr; int64_t cap_stride = 0;
+    const std::vector<int> * cap_layers = nullptr; __nv_bfloat16 * cap_out = nullptr; int64_t cap_stride = 0; int cap_skip = 0;
     bool cap_next_attn_mix = false;
     void capture(int layer, const float * res, int n);
     void capture(int layer, const __nv_bfloat16 * res, int n);
@@ -459,7 +459,7 @@ struct DecodeModel {
         think_tracker.reset();
         position = 0; spec = false; spec_pos0 = 0; spec_n = 0; spec_hist0 = 0; draft_conf = 1.f;
         prompt_chunks = false; keep_embeddings = false; prompt_emb.clear(); pf_borrowed.clear(); pf_refill.clear(); pf_refill_tail.clear();
-        cap_layers = nullptr; cap_out = nullptr; cap_stride = 0; cap_next_attn_mix = false;
+        cap_layers = nullptr; cap_out = nullptr; cap_stride = 0; cap_skip = 0; cap_next_attn_mix = false;
         state_cuts.clear(); cut_calls = 0; cut_fired[0] = cut_fired[1] = 0; on_state_cut = nullptr; pf_hold_next = false;
         for (auto & r : rec) {
             r.spec = false; r.last_n = 0;

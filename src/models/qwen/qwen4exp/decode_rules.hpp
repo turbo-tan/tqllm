@@ -204,6 +204,21 @@ inline int dflash_batch_drafts(int active, int drafts) {
     if (active < 2) return drafts;
     return std::min(drafts, std::max(2, 16 / active - 1));
 }
+// Decode scratch arena per verify row (MB): 14 MB/row fits 24 GB and smaller cards without starving multi-slot KV/banks;
+// larger cards keep 34 MB/row for wide non-resident np 16-32 verify batches.
+inline int decode_arena_row_mb(size_t total_device_bytes, int large_row_mb) {
+    return (total_device_bytes > 0 && total_device_bytes <= size_t(25) * kGiB) ? 14 : large_row_mb;
+}
+struct DflCaptureSlice { bool active = false; int skip = 0; };
+// DFlash2 keeps only the trailing `ring` prompt positions; chunks ending >= ring tokens before `prompt_len` need no
+// feature capture/inject, and chunks wider than `feat_rows` only capture their trailing `feat_rows` rows.
+inline DflCaptureSlice dfl_capture_slice(int b, int e, int prompt_len, int ring, int feat_rows) {
+    const int n = e - b;
+    if (n <= 0) return {};
+    if (ring > 0 && e + ring <= prompt_len) return {};
+    const int cap = feat_rows > 0 ? feat_rows : n;
+    return {true, n > cap ? n - cap : 0};
+}
 // Several sequences step in one shared pass when an MTP or DFlash2 drafter is loaded (or plain decode with drafts == 0).
 // A sequence with images (its own M-RoPE table) steps alone.
 inline bool batched_spec_step(int active, int drafts, bool images, bool spec_loaded) {

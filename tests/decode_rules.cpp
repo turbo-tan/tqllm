@@ -184,6 +184,22 @@ int main() {
           dflash_batch_drafts(3, 7) == 4 && dflash_batch_drafts(4, 7) == 3 &&
           dflash_batch_drafts(5, 7) == 2 && dflash_batch_drafts(4, 1) == 1,
           "batched DFlash2 scales draft count up to 16 rows for 2+ sequences while keeping 7 solo");
+    check(decode_arena_row_mb(size_t(24) * kGiB, 34) == 14 &&
+          decode_arena_row_mb(size_t(16) * kGiB, 34) == 14 &&
+          decode_arena_row_mb(size_t(48) * kGiB, 34) == 34 &&
+          decode_arena_row_mb(0, 34) == 34,
+          "decode_arena_row_mb uses 14 MB/row on <= 25 GiB cards and keeps 34 MB/row on larger cards");
+    {
+        const auto s0 = dfl_capture_slice(0, 16384, 129115, 2176, 2176);
+        const auto s1 = dfl_capture_slice(0, 1000, 3176, 2176, 2176);
+        const auto s2 = dfl_capture_slice(114688, 129111, 129115, 2176, 2176);
+        const auto s3 = dfl_capture_slice(129111, 129115, 129115, 2176, 2176);
+        const auto s4 = dfl_capture_slice(0, 4096, 10000, 0, 2048);
+        check(!s0.active && s0.skip == 0 && !s1.active && s1.skip == 0 &&
+              s2.active && s2.skip == 12247 && (129111 - 114688) - s2.skip == 2176 &&
+              s3.active && s3.skip == 0 && s4.active && s4.skip == 2048,
+              "dfl_capture_slice skips early chunks and slices trailing ring window");
+    }
     // CPU misses: miss-driven on discrete cards (any non-resident expert), the static eighth on small cards (F26)
     {
         int owned = 0; for (int e = 0; e < 512; ++e) owned += cpu_owned(3, e);

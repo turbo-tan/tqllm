@@ -189,8 +189,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     (void) tqllm::driver_free_bytes(&tot_dev);
     const bool small_1slot = slots_.size() == 1 && tot_dev && tot_dev <= (size_t(17) << 30);
     const int min_decode_mb = small_1slot ? (f.drafts == 0 && f.dflash.empty() ? 96 : 128) : 256;
+    const int decode_row_mb = tqllm::flashnext::decode_arena_row_mb(tot_dev, kArenaRowMb);
     f.arena_decode = std::getenv("TQFN_ARENA_MB") ? f.arena.size : std::min(f.arena.size, size_t(std::max(min_decode_mb,
-                     slots_.size() > 1 ? kArenaRowMb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0)) << 20);
+                     slots_.size() > 1 ? decode_row_mb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0)) << 20);
     f.arg_store = {"tqserve", "-"}; for (const auto & g : f.ggufs) f.arg_store.push_back(g);
     if (!f.mtp.empty()) { f.arg_store.push_back("--mtp"); f.arg_store.push_back(f.mtp); }
     if (f.gsq_rco) f.arg_store.push_back("--gsq-rco");
@@ -767,7 +768,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         checkpoint.reserve_dfl_head_in(std::max(f.drafter->block(), tqllm::flashnext::kBatchRowsMax));
         // full 7-draft chain: tau 0.9 stopped it after 1.3-1.7 drafts (2x4090 split 11-14: python 183 -> 202, btree 162 ->
         // 180 tok/s without); prose, where the chain loses, drafts with MTP (pick_drafter)
-        f.dfl_feat_rows = size_t(std::max(std::clamp(f.chunk, 64, checkpoint.run.small_card ? 16384 : 32768), tqllm::flashnext::kBatchRowsMax));
+        const int dfl_ring = (!run.split && f.drafter->ring() > 0) ? f.drafter->ring() : 0;
+        f.dfl_feat_rows = size_t(std::max(dfl_ring > 0 ? dfl_ring : std::clamp(f.chunk, 64, checkpoint.run.small_card ? 16384 : 32768), tqllm::flashnext::kBatchRowsMax));
         f.dfl_feat = std::make_unique<Device<__nv_bfloat16>>(f.dfl_feat_rows * size_t(f.drafter->features()));
         std::fprintf(stderr, "tqllm: DFlash2 drafter %s: block %d, target layers %d..%d, %.0f MB%s\n", f.dflash.c_str(), f.drafter->block(),
                      f.drafter->target_layers().front(), f.drafter->target_layers().back(), f.drafter->device_bytes() / 1048576.0,

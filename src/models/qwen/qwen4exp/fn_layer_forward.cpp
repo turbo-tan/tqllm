@@ -361,9 +361,16 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     if (mixh) attn_h = mixh->p;
     if (cap_next_attn_mix && cap_layers && cap_out && layer > 0) {
         const size_t row_off = sink ? size_t(sink->off) : 0;
-        for (size_t i = 0; i < cap_layers->size(); ++i)
-            if ((*cap_layers)[i] == layer - 1)
-                tqllm_cuda::hc_mean_bf16(mixed.p, n, 1, h, cap_out + row_off * size_t(cap_stride) + i * size_t(h), cap_stride, nullptr);
+        const size_t skip = size_t(std::max(0, cap_skip));
+        if (row_off + size_t(n) > skip) {
+            const size_t lo = skip > row_off ? skip - row_off : 0;
+            const size_t dst_row = row_off + lo - skip;
+            const int take = n - int(lo);
+            for (size_t i = 0; i < cap_layers->size(); ++i)
+                if ((*cap_layers)[i] == layer - 1)
+                    tqllm_cuda::hc_mean_bf16(mixed.p + lo * size_t(h), take, 1, h,
+                                             cap_out + dst_row * size_t(cap_stride) + i * size_t(h), cap_stride, nullptr);
+        }
     }
     if (segs) {  // row-wise projections once for every sequence of the batch
         // row-wise projections once for all sequences; only the stateful middle (conv + recurrence, KV + attention) per sequence

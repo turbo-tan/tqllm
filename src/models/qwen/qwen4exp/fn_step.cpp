@@ -49,10 +49,13 @@ DecodeModel::HostPrep DecodeModel::take_prep(const std::vector<int> & tokens) {
 
 namespace {
 template <typename T>
-void capture_rows(const std::vector<int> * layers, __nv_bfloat16 * out, int64_t stride, int layer, const T * res, int n, int hc, int h) {
+void capture_rows(const std::vector<int> * layers, __nv_bfloat16 * out, int64_t stride, int cap_skip, int layer, const T * res, int n, int hc, int h) {
     if (!layers || !out) return;
+    const int skip = std::max(0, cap_skip);
+    if (skip >= n) return;
     for (size_t i = 0; i < layers->size(); ++i)
-        if ((*layers)[i] == layer) tqllm_cuda::hc_mean_bf16(res, n, hc, h, out + i * size_t(h), stride, nullptr);
+        if ((*layers)[i] == layer)
+            tqllm_cuda::hc_mean_bf16(res + size_t(skip) * size_t(hc) * size_t(h), n - skip, hc, h, out + i * size_t(h), stride, nullptr);
 }
 // TQLLM_DEBUG=resdump:<file> (off by default): each non-speculative step() (a prompt chunk) writes the wide residual
 // row of its last position after the embedding and after every trunk layer: int32 n, position, rows (layers + 1),
@@ -76,8 +79,8 @@ struct ResDump {
 };
 ResDump & resdump() { static ResDump d; return d; }
 }  // namespace
-void DecodeModel::capture(int layer, const float * res, int n) { if (!cap_next_attn_mix) capture_rows(cap_layers, cap_out, cap_stride, layer, res, n, c.hc, h); }
-void DecodeModel::capture(int layer, const __nv_bfloat16 * res, int n) { if (!cap_next_attn_mix) capture_rows(cap_layers, cap_out, cap_stride, layer, res, n, c.hc, h); }
+void DecodeModel::capture(int layer, const float * res, int n) { if (!cap_next_attn_mix) capture_rows(cap_layers, cap_out, cap_stride, cap_skip, layer, res, n, c.hc, h); }
+void DecodeModel::capture(int layer, const __nv_bfloat16 * res, int n) { if (!cap_next_attn_mix) capture_rows(cap_layers, cap_out, cap_stride, cap_skip, layer, res, n, c.hc, h); }
 
 namespace {
 std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<int> & tokens, const std::vector<int> * next,
