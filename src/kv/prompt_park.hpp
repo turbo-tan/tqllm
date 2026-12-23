@@ -48,6 +48,7 @@ public:
     // a request for this conversation is queued: its state is not evicted until picked up or released
     void protect(uint64_t conv) { protected_.insert(conv); }
     void release(uint64_t conv) { protected_.erase(conv); }
+    bool is_protected(uint64_t conv) const { return protected_.count(conv) > 0; }
     // the conversation ended (or was abandoned): its state goes first when room is needed, still collectable until then
     void retire(uint64_t conv) { if (const int s = find(conv); s >= 0) spaces_[size_t(s)].dead = true; }
     // the space a new state would take if none were free (oldest dead, else oldest live neither protected nor `keep`), or -1

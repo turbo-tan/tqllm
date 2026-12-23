@@ -11,6 +11,7 @@
 #include "conversation_state.hpp"
 #include "device_free_cuda.hpp"
 #include "memory_plan.hpp"
+#include "qsa_host_pool.hpp"
 
 #include <cstdlib>
 #include <filesystem>
@@ -68,6 +69,20 @@ cudaStream_t copy_stream() { static cudaStream_t s = [] { cudaStream_t q = nullp
 
 constexpr int kQsaDim = 128, kQsaRatio = 4, kQsaTop = 2048, kQsaHeads = 4;
 size_t qsa_bytes(int cells, int nb) { const int blocks = cells / kQsaRatio; return 12 + size_t(cells + blocks + nb) * kQsaDim * sizeof(float); }
+std::shared_ptr<char> alloc_host_part(size_t bytes) {
+    const size_t n = std::max<size_t>(bytes, 256);
+#ifdef __linux__
+    // Direct anonymous mmap/munmap returns each layer's pages to the OS immediately on reset instead of trapping
+    // hundreds of MB in glibc's heap arena during FIFO state import or eviction.
+    void * raw = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) throw std::bad_alloc();
+    return std::shared_ptr<char>(static_cast<char *>(raw), [n](char * q) { munmap(q, n); });
+#else
+    void * raw = nullptr;
+    if (posix_memalign(&raw, 4096, n) != 0 || !raw) throw std::bad_alloc();
+    return std::shared_ptr<char>(static_cast<char *>(raw), [](char * q) { std::free(q); });
+#endif
+}
 
 }  // namespace
 
@@ -99,7 +114,36 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_state(int slot) {
     return export_from(slots_[size_t(slot)]);
 }
 
-std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
+size_t FlashNextEngine::export_bytes(const SlotState & s) const {
+    if (!s.model_ || s.snap_ <= 0 || s.seq_.size() <= size_t(s.snap_)) return 0;
+    if (!image_snapshot_matches(s.imgs_, s.imgs_, uint32_t(s.snap_))) return 0;
+    const auto & cp = *f_.cp; const DecodeModel & m = *s.model_; const int p = s.snap_, L = cp.config.layers;
+    const auto & kvf = kv_fmt(&cp);
+    const size_t row_bf16 = size_t(cp.attention_kvheads) * cp.attention_dim * sizeof(__nv_bfloat16);
+    const size_t row_k = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
+    const size_t row_v = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
+    size_t total = 0;
+    auto att = [&](int l, const AttentionState & a) {
+        const size_t rk = l < L ? row_k : row_bf16, rv = l < L ? row_v : row_bf16;
+        if (a.k) total += size_t(p) * rk;
+        if (a.v) total += size_t(p) * rv;
+        if (const tqllm_cuda::QsaIndexer * q = a.qsa.get()) {
+            const int nb = std::min(q->keys().normalized_blocks(), p / kQsaRatio);
+            total += qsa_bytes(p, nb);
+        }
+    };
+    for (int l = 0; l < L; ++l) {
+        auto at = [l](const std::vector<std::unique_ptr<Device<float>>> & v) { return l < int(v.size()) ? v[size_t(l)].get() : nullptr; };
+        for (const Device<float> * d : {at(s.snap_state_), at(s.snap_conv_), at(s.snap_ple_)})
+            if (d) total += d->count * sizeof(float);
+        att(l, m.att[size_t(l)]);
+    }
+    att(L, m.mtp_att);
+    total += size_t(p) * sizeof(int32_t);
+    return total;
+}
+
+std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s, bool consume_slot) {
     if (!s.model_ || s.snap_ <= 0 || s.seq_.size() <= size_t(s.snap_)) return nullptr;
     if (!image_snapshot_matches(s.imgs_, s.imgs_, uint32_t(s.snap_))) return nullptr;
     const auto & cp = *f_.cp; DecodeModel & m = *s.model_; const int p = s.snap_, L = cp.config.layers;
@@ -108,55 +152,34 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
     const size_t row_k = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
     const size_t row_v = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
     ck(cudaDeviceSynchronize());  // once per export: the QSA host mirrors' queued copies have landed
-    // the parts' sizes, then one pinned block for all of them
-    struct Src { StatePart::Kind kind; int layer; size_t bytes; std::function<void(char *, cudaStream_t)> fill; };
-    std::vector<Src> src;
-    auto dev = [&](StatePart::Kind k, int l, const Device<float> * d) {
-        const float * ptr = d ? d->p : nullptr; const size_t n = d ? d->count * sizeof(float) : 0;
-        src.push_back({k, l, n, [ptr, n](char * h, cudaStream_t st) { if (n) ck(cudaMemcpyAsync(h, ptr, n, cudaMemcpyDeviceToHost, st)); }});
-    };
-    auto kv = [&](int l, const AttentionState & a) {
-        const KvBuf * bs[2] = {a.k.get(), a.v.get()};
-        const size_t rbs[2] = {l < L ? row_k : row_bf16, l < L ? row_v : row_bf16};
-        for (int side = 0; side < 2; ++side) {
-            const KvBuf * b = bs[side];
-            const size_t n = b ? size_t(p) * rbs[side] : 0; const void * ptr = b ? b->p : nullptr;
-            require(!b || a.len >= p, "conversation state export: attention rows end before the kept position");
-            src.push_back({StatePart::Kind::KvRows, l, n, [ptr, n](char * h, cudaStream_t st) { if (n) ck(cudaMemcpyAsync(h, ptr, n, cudaMemcpyDeviceToHost, st)); }});
-        }
+    // verify kept bounds up front and size the shared small-parts block before allocating
+    size_t small_total = 0;
+    auto check_att = [&](const AttentionState & a) {
+        if (a.k || a.v) require(a.len >= p, "conversation state export: attention rows end before the kept position");
         const tqllm_cuda::QsaIndexer * q = a.qsa.get();
-        const int nb = q ? std::min(q->keys().normalized_blocks(), p / kQsaRatio) : 0;
-        require(!q || (q->size() >= p && q->keys().dim() == kQsaDim && q->keys().ratio() == kQsaRatio), "conversation state export: QSA cells end before the kept position");
-        src.push_back({StatePart::Kind::Engine, l, q ? qsa_bytes(p, nb) : 0, [q, p, nb](char * h, cudaStream_t st) {
-            if (!q) return;
-            const int32_t hd[3] = {p, p / kQsaRatio, nb}; std::memcpy(h, hd, sizeof hd);
-            float * raw = reinterpret_cast<float *>(h + 12), * pooled = raw + size_t(p) * kQsaDim, * norm = pooled + size_t(p / kQsaRatio) * kQsaDim;
-            q->keys().export_cells(p, raw, pooled, norm, st);
-        }});
+        require(!q || (q->size() >= p && q->keys().dim() == kQsaDim && q->keys().ratio() == kQsaRatio),
+                "conversation state export: QSA cells end before the kept position");
     };
     for (int l = 0; l < L; ++l) {
         auto at = [l](const std::vector<std::unique_ptr<Device<float>>> & v) { return l < int(v.size()) ? v[size_t(l)].get() : nullptr; };
-        dev(StatePart::Kind::Recurrent, l, at(s.snap_state_));
-        dev(StatePart::Kind::Recurrent, l, at(s.snap_conv_));
-        dev(StatePart::Kind::Engine, l, at(s.snap_ple_));
-        kv(l, m.att[size_t(l)]);
+        for (const Device<float> * d : {at(s.snap_state_), at(s.snap_conv_), at(s.snap_ple_)}) {
+            const size_t n = d ? d->count * sizeof(float) : 0;
+            small_total += (n + 255) / 256 * 256;
+        }
+        check_att(m.att[size_t(l)]);
     }
-    kv(L, m.mtp_att);
+    check_att(m.mtp_att);
     const auto & ht = m.history.tokens();
     require(ht.size() >= size_t(p), "conversation state export: the PLE history ends before the kept position");
-    src.push_back({StatePart::Kind::Engine, -1, size_t(p) * sizeof(int32_t), [&ht, p](char * h, cudaStream_t) { std::memcpy(h, ht.data(), size_t(p) * sizeof(int32_t)); }});
-    size_t total = 0; for (const auto & x : src) total += (x.bytes + 255) / 256 * 256;
-    void * raw_block = nullptr;
-    const size_t alloc_bytes = std::max<size_t>(total, 256);
-    if (posix_memalign(&raw_block, 4096, alloc_bytes) != 0 || !raw_block) throw std::bad_alloc();
-    char * block = static_cast<char *>(raw_block);
-    std::shared_ptr<char> owner(block, [](char * q) { std::free(q); });
-    const auto mapping = map_ahead(block, alloc_bytes);  // after owner: joined before the block can be freed
-    auto blob = std::make_unique<StateBlob>();
+    const size_t ht_bytes = size_t(p) * sizeof(int32_t);
+    small_total += (ht_bytes + 255) / 256 * 256;
+
     const cudaStream_t st = copy_stream();
     auto & bounce = d2h_bounce();
     std::lock_guard<std::mutex> bounce_lk(bounce.m);
-    bounce.ensure();
+    std::shared_ptr<char> small_owner;
+    auto blob = std::make_unique<StateBlob>();
+    std::vector<std::vector<std::future<void>>> mappings;
     struct CopyChunk { char * dst; size_t off, len; };
     std::vector<CopyChunk> pend[2];
     size_t used[2] = {0, 0};
@@ -188,88 +211,133 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s) {
             n -= take;
         }
     };
+    auto alloc_att = [&](size_t bytes) -> std::shared_ptr<char> {
+        auto part = alloc_host_part(bytes);
+        if (!consume_slot) mappings.push_back(map_ahead(part.get(), bytes));
+        return part;
+    };
     struct HostCopy { char * dst; const void * src; size_t len; };
     std::vector<HostCopy> host_copies;
-    // Build direct D2H copies; defer large host-to-host copies to run in parallel while GPU DMA runs.
-    blob->parts.reserve(src.size());
-    size_t off = 0;
-    for (int l = 0; l < L; ++l) {
-        auto at = [l](const std::vector<std::unique_ptr<Device<float>>> & v) { return l < int(v.size()) ? v[size_t(l)].get() : nullptr; };
-        const Device<float> * ds[3] = {at(s.snap_state_), at(s.snap_conv_), at(s.snap_ple_)};
-        for (const Device<float> * d : ds) {
-            const size_t n = d ? d->count * sizeof(float) : 0;
-            if (n) queue_d2h(block + off, d->p, n);
-            off += (n + 255) / 256 * 256;
-        }
-        const AttentionState & a = m.att[size_t(l)];
+    size_t small_off = 0;
+    auto export_att_layer = [&](int l, size_t base_idx, AttentionState & a) {
+        const size_t rk = l < L ? row_k : row_bf16, rv = l < L ? row_v : row_bf16;
         const KvBuf * bs[2] = {a.k.get(), a.v.get()};
-        const size_t rbs[2] = {row_k, row_v};
+        const size_t rbs[2] = {rk, rv};
         for (int side = 0; side < 2; ++side) {
+            StatePart & part = blob->parts[base_idx + size_t(side)];
+            part.kind = StatePart::Kind::KvRows;
+            part.layer = l;
             const size_t n = bs[side] ? size_t(p) * rbs[side] : 0;
-            if (n) queue_d2h(block + off, bs[side]->p, n);
-            off += (n + 255) / 256 * 256;
+            part.bytes = n;
+            if (n) {
+                auto buf = alloc_att(n);
+                part.data = buf;
+                queue_d2h(buf.get(), bs[side]->p, n);
+            }
         }
+        StatePart & qpart = blob->parts[base_idx + 2];
+        qpart.kind = StatePart::Kind::Engine;
+        qpart.layer = l;
         if (const tqllm_cuda::QsaIndexer * q = a.qsa.get()) {
             const int nb = std::min(q->keys().normalized_blocks(), p / kQsaRatio);
             const size_t n = qsa_bytes(p, nb);
-            char * h = block + off;
+            qpart.bytes = n;
+            auto buf = alloc_att(n);
+            qpart.data = buf;
+            char * h = buf.get();
             const int32_t hd[3] = {p, p / kQsaRatio, nb}; std::memcpy(h, hd, sizeof hd);
             float * raw = reinterpret_cast<float *>(h + 12), * pooled = raw + size_t(p) * kQsaDim, * norm = pooled + size_t(p / kQsaRatio) * kQsaDim;
             if (const float * hraw = q->keys().host_raw()) {
-                host_copies.push_back({reinterpret_cast<char *>(raw), hraw, size_t(p) * kQsaDim * sizeof(float)});
+                if (consume_slot) copy_wide(reinterpret_cast<char *>(raw), reinterpret_cast<const char *>(hraw), size_t(p) * kQsaDim * sizeof(float));
+                else host_copies.push_back({reinterpret_cast<char *>(raw), hraw, size_t(p) * kQsaDim * sizeof(float)});
                 q->keys().export_cells(p, nullptr, pooled, norm, st);
             } else {
                 queue_d2h(reinterpret_cast<char *>(raw), q->keys().raw(), size_t(p) * kQsaDim * sizeof(float));
                 q->keys().export_cells(p, nullptr, pooled, norm, st);
             }
-            off += (n + 255) / 256 * 256;
         }
-    }
-    {
-        const AttentionState & a = m.mtp_att;
-        const KvBuf * bs[2] = {a.k.get(), a.v.get()};
-        for (int side = 0; side < 2; ++side) {
-            const size_t n = bs[side] ? size_t(p) * row_bf16 : 0;
-            if (n) queue_d2h(block + off, bs[side]->p, n);
-            off += (n + 255) / 256 * 256;
+        const bool has_host = (a.k && a.k->host_bytes()) || (a.v && a.v->host_bytes()) || (a.qsa && a.qsa->keys().host_bytes());
+        if (consume_slot && has_host) {
+            flip();
+            drain(cur ^ 1);
+            ck(cudaStreamSynchronize(st));
+            a.k.reset();
+            a.v.reset();
+            a.qsa.reset();
+            tqllm_cuda::qsa_host_pool().clear();
         }
-        if (const tqllm_cuda::QsaIndexer * q = a.qsa.get()) {
-            const int nb = std::min(q->keys().normalized_blocks(), p / kQsaRatio);
-            const size_t n = qsa_bytes(p, nb);
-            char * h = block + off;
-            const int32_t hd[3] = {p, p / kQsaRatio, nb}; std::memcpy(h, hd, sizeof hd);
-            float * raw = reinterpret_cast<float *>(h + 12), * pooled = raw + size_t(p) * kQsaDim, * norm = pooled + size_t(p / kQsaRatio) * kQsaDim;
-            if (const float * hraw = q->keys().host_raw()) {
-                host_copies.push_back({reinterpret_cast<char *>(raw), hraw, size_t(p) * kQsaDim * sizeof(float)});
-                q->keys().export_cells(p, nullptr, pooled, norm, st);
-            } else {
-                queue_d2h(reinterpret_cast<char *>(raw), q->keys().raw(), size_t(p) * kQsaDim * sizeof(float));
-                q->keys().export_cells(p, nullptr, pooled, norm, st);
+    };
+    auto export_layer = [&](int l) {
+        if (l == 0) {
+            bounce.ensure();
+            small_owner = alloc_host_part(small_total);
+            blob->parts.resize(size_t(6) * size_t(L) + 4);
+        }
+        if (l < L) {
+            const size_t base = size_t(6) * size_t(l);
+            auto at = [l](const std::vector<std::unique_ptr<Device<float>>> & v) { return l < int(v.size()) ? v[size_t(l)].get() : nullptr; };
+            const Device<float> * ds[3] = {at(s.snap_state_), at(s.snap_conv_), at(s.snap_ple_)};
+            const StatePart::Kind kinds[3] = {StatePart::Kind::Recurrent, StatePart::Kind::Recurrent, StatePart::Kind::Engine};
+            for (int i = 0; i < 3; ++i) {
+                StatePart & part = blob->parts[base + size_t(i)];
+                part.kind = kinds[i];
+                part.layer = l;
+                const size_t n = ds[i] ? ds[i]->count * sizeof(float) : 0;
+                part.bytes = n;
+                if (n) {
+                    char * dst = small_owner.get() + small_off;
+                    part.data = std::shared_ptr<void>(small_owner, dst);
+                    queue_d2h(dst, ds[i]->p, n);
+                }
+                small_off += (n + 255) / 256 * 256;
             }
-            off += (n + 255) / 256 * 256;
+            export_att_layer(l, base + 3, m.att[size_t(l)]);
+        } else {
+            export_att_layer(L, size_t(6) * size_t(L), m.mtp_att);
         }
-    }
-    host_copies.push_back({block + off, ht.data(), size_t(p) * sizeof(int32_t)});
-    auto host_fut = std::async(std::launch::async, [&host_copies] {
-        for (const auto & hc : host_copies) copy_wide(hc.dst, static_cast<const char *>(hc.src), hc.len);
-    });
-    flip();
-    drain(cur ^ 1);
-    host_fut.get();
-    off = 0;
-    for (auto & x : src) {
-        StatePart part; part.kind = x.kind; part.layer = x.layer; part.bytes = x.bytes;
-        part.data = std::shared_ptr<void>(owner, block + off);
-        blob->parts.push_back(std::move(part));
-        off += (x.bytes + 255) / 256 * 256;
-    }
-    ck(cudaStreamSynchronize(st));
-    blob->meta.conv = s.conv_;
-    blob->meta.positions = uint32_t(p);
-    blob->meta.tokens.assign(s.seq_.begin(), s.seq_.begin() + p + 1);
-    blob->meta.images = tqllm::clip_image_spans(s.imgs_, uint32_t(p));
-    blob->meta.layout = state_layout(p);
-    return blob;
+    };
+    auto finalize = [&] {
+        StatePart & hpart = blob->parts.back();
+        hpart.kind = StatePart::Kind::Engine;
+        hpart.layer = -1;
+        hpart.bytes = ht_bytes;
+        if (ht_bytes) {
+            char * dst = small_owner.get() + small_off;
+            hpart.data = std::shared_ptr<void>(small_owner, dst);
+            host_copies.push_back({dst, ht.data(), ht_bytes});
+        }
+        auto host_fut = std::async(std::launch::async, [&host_copies] {
+            for (const auto & hc : host_copies) copy_wide(hc.dst, static_cast<const char *>(hc.src), hc.len);
+        });
+        flip();
+        drain(cur ^ 1);
+        host_fut.get();
+        mappings.clear();
+        ck(cudaStreamSynchronize(st));
+        blob->meta.conv = s.conv_;
+        blob->meta.positions = uint32_t(p);
+        blob->meta.tokens.assign(s.seq_.begin(), s.seq_.begin() + p + 1);
+        blob->meta.images = tqllm::clip_image_spans(s.imgs_, uint32_t(p));
+        blob->meta.layout = state_layout(p);
+    };
+    auto sync_cleanup = [&] {
+        (void) cudaStreamSynchronize(st);
+        cudaGetLastError();
+        mappings.clear();
+        blob.reset();
+        small_owner.reset();
+    };
+    auto drop_slot = [&] {
+        s.model_.reset();
+        s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;
+        s.seq_.clear(); s.imgs_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
+        tqllm::reclaim_host_caches();
+    };
+    auto log_error = [&](const char * what) {
+        std::fprintf(stderr, "tqllm: prompt park: dropped slot state after export failure (%s); the prompt will prefill afresh\n", what);
+    };
+    return tqllm::run_state_export_layers(
+        L, consume_slot, export_layer, finalize, sync_cleanup, drop_slot, log_error) ? std::move(blob) : nullptr;
 }
 
 std::string FlashNextEngine::import_state(int slot, const StateBlob & b) {
@@ -281,7 +349,7 @@ std::string FlashNextEngine::import_state(int slot, const StateBlob & b) {
     return import_into(s, b);
 }
 
-std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, size_t rows) {
+std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, size_t rows, tqllm::StateBlob * consume_blob) {
     const int p = int(b.meta.positions);
     if (p <= 0 || b.meta.tokens.size() != size_t(p) + 1) return "conversation state import: tokens: got " + std::to_string(b.meta.tokens.size()) + ", want " + std::to_string(p + 1);
     if (p + 1 > int(slot_context())) return "conversation state import: positions: got " + std::to_string(p) + ", the slot holds " + std::to_string(slot_context());
@@ -321,6 +389,7 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
     // restore_snapshot as for a state this slot kept itself
     ck(cudaDeviceSynchronize());
     s.model_.reset(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;  // the slot's other kept states are another conversation's
+    tqllm::reclaim_host_caches();
     s.seq_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
     // the K/V of the kept position plus room for its next turn (a larger request grows it: grow_kept), never the slot context
     rows = std::min<size_t>(size_t(slot_context()), std::max<size_t>(rows ? rows : tqllm::flashnext::cached_sequence_rows(size_t(p), 0, size_t(slot_context())), size_t(p) + 16));
@@ -375,6 +444,12 @@ std::string FlashNextEngine::import_into(SlotState & s, const StateBlob & b, siz
             const float * pooled = raw + size_t(p) * kQsaDim, * norm = pooled + size_t(hd[1]) * kQsaDim;
             a.qsa = std::make_unique<tqllm_cuda::QsaIndexer>(capn, kQsaRatio, kQsaTop, kQsaHeads, kQsaDim, std::min(cp.rotary, kQsaDim), cp.theta, float(cp.epsilon));
             a.qsa->keys().import_cells(p, hd[2], raw, pooled, norm, st);
+        }
+        if (consume_blob && (b.parts[k].bytes || b.parts[k + 1].bytes || b.parts[k + 2].bytes)) {
+            ck(cudaStreamSynchronize(st));
+            consume_blob->parts[k].data.reset();
+            consume_blob->parts[k + 1].data.reset();
+            consume_blob->parts[k + 2].data.reset();
         }
     };
     s.snap_state_.clear(); s.snap_conv_.clear(); s.snap_ple_.clear();
@@ -453,34 +528,47 @@ static size_t park_free_bytes(bool unified) {
     return tqllm::host_available_bytes(in ? std::string(std::istreambuf_iterator<char>(in), {}) : std::string());
 }
 
-// The park's byte budget now (decode_rules.hpp park_budget_bytes), the export pool's spare block counted in it
-size_t FlashNextEngine::park_budget() const {
+// The park's byte budget now (decode_rules.hpp park_budget_bytes), including reclaim_bytes of host state the outgoing
+// slot is about to release
+size_t FlashNextEngine::park_budget(size_t reclaim_bytes) const {
     const bool unified = f_.cp->run.unified_memory;
     const size_t held = park_->stats().bytes;
-    return tqllm::flashnext::park_budget_bytes(unified, held, park_free_bytes(unified), tqllm::host_ram_bytes());
+    return tqllm::flashnext::park_budget_bytes(unified, held, park_free_bytes(unified), tqllm::host_ram_bytes(), reclaim_bytes);
 }
 
 // before a request on the active slot: if a parked conversation shares more of the prompt than the slot's own kept state,
 // the slot's state is parked and that one is imported into it; a new conversation parks the slot's old one
-void FlashNextEngine::park_out() {
+void FlashNextEngine::park_out(bool consume_slot) {
     if (!park_) { static bool tried = false; if (tried) return; tried = true; park_init(); if (!park_) return; }
     if (!S().model_ || S().snap_ <= 0) return;
-    const size_t budget = park_budget();
+    const size_t need = export_bytes(S());
+    if (!need) return;
+    const bool unified = f_.cp->run.unified_memory;
+    if (!unified) tqllm::reclaim_host_caches();
+    const size_t reclaim = (!unified && consume_slot) ? S().model_->host_state_bytes() : 0;
+    const size_t budget = park_budget(reclaim);
     static size_t said = SIZE_MAX;
     if (budget != said && (budget == 0 || said == SIZE_MAX || budget < said / 2 || budget > said * 2)) {  // on large changes only
         said = budget;
         std::fprintf(stderr, "tqllm: prompt park: budget %.2f GB (%.1f GB free, %.2f GB held)\n", double(budget) / (1 << 30),
-                     double(park_free_bytes(f_.cp->run.unified_memory)) / (1 << 30), double(park_->stats().bytes) / (1 << 30));
+                     double(park_free_bytes(unified)) / (1 << 30), double(park_->stats().bytes) / (1 << 30));
     }
     park_->set_byte_budget(budget ? budget : 1);
     if (budget < size_t(64) << 20) return;  // no room above the reserve: the state is dropped, as without a park
+    const uint64_t conv = S().conv_;
+    if (!park_->make_room(conv, need)) {
+        const double gb = double(tqllm::flashnext::kParkGB);
+        std::fprintf(stderr, "tqllm: prompt park: skipped (%.2f GB > %.2f GB budget or protected)\n",
+                     double(need) / gb, double(budget) / gb);
+        return;
+    }
     static const bool trace = tqllm::debug_on("park");
     const auto t0 = std::chrono::steady_clock::now();
-    auto b = export_from(S());
+    auto b = export_from(S(), consume_slot && reclaim > 0);
     if (!b) return;
     const uint32_t at = b->meta.positions;
     park_note("parked", park_->put(std::move(*b)));
-    if (trace) std::fprintf(stderr, "tqllm: park: parked conv %llu at %u in %.0f ms\n", (unsigned long long) S().conv_, at,
+    if (trace) std::fprintf(stderr, "tqllm: park: parked conv %llu at %u in %.0f ms\n", (unsigned long long) conv, at,
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 
@@ -492,16 +580,20 @@ void FlashNextEngine::park_swap(const std::vector<uint32_t> & prompt, const std:
     static const bool trace = tqllm::debug_on("park");
     if (trace) std::fprintf(stderr, "tqllm: park: slot %d (conv %llu, snap %d) own %d parked best %d (conv %llu)\n", cur_, (unsigned long long) S().conv_, S().snap_, own, best, (unsigned long long) conv);
     if (!conv || best <= own) {
-        if (!own) park_out();
+        // own already includes alt_seq_ via reuse(), so !own means neither the snapshot nor alt_seq_ matches; check block/grid too.
+        const bool keeps_slot = own || (S().model_ &&
+            (reusable_prefix(S().block_seq_, S().block_imgs_, S().block_snap_, prompt, cur_imgs) > 0 ||
+             reusable_prefix(S().grid_seq_, S().grid_imgs_, S().grid_snap_, prompt, cur_imgs) > 0));
+        if (!own) park_out(!keeps_slot);
         return;
     }
     park_->protect(conv);  // the slot's own state, parked next, must not take this one's space
-    park_out();
+    park_out(true);
     auto b = park_->take(conv, "");
     if (!b) { park_->release(conv); return; }
     const auto t0 = std::chrono::steady_clock::now();
     const size_t rows = tqllm::flashnext::cached_sequence_rows(prompt.size(), count, size_t(slot_context()));
-    if (const auto why = import_into(S(), *b, rows); !why.empty()) std::fprintf(stderr, "tqllm: prompt park: %s (the prompt prefills in full)\n", why.c_str());
+    if (const auto why = import_into(S(), *b, rows, b.get()); !why.empty()) std::fprintf(stderr, "tqllm: prompt park: %s (the prompt prefills in full)\n", why.c_str());
     else if (trace) std::fprintf(stderr, "tqllm: park: resumed conv %llu at %d of %zu prompt tokens in %.0f ms\n", (unsigned long long) S().conv_, S().snap_,
                                  prompt.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }

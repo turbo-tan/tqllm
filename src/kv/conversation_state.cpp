@@ -97,6 +97,24 @@ public:
     }
     Stats stats() const override { std::lock_guard<std::mutex> g(m_); return st_; }
     void set_byte_budget(size_t bytes) override { std::lock_guard<std::mutex> g(m_); opt_.byte_budget = bytes; }
+    bool make_room(uint64_t conv, size_t need) override {
+        std::lock_guard<std::mutex> g(m_);
+        if (!opt_.byte_budget) return true;
+        if (need > opt_.byte_budget) return false;
+        const int own = park_.where(conv);
+        const size_t freed_own = own >= 0 ? slots_[size_t(own)]->bytes() : 0;
+        if (st_.bytes - freed_own + need <= opt_.byte_budget) return true;
+        size_t evictable = 0;
+        for (const auto & s : slots_)
+            if (s && s->meta.conv != conv && !park_.is_protected(s->meta.conv)) evictable += s->bytes();
+        if (st_.bytes - freed_own - evictable + need > opt_.byte_budget) return false;
+        while (st_.bytes - freed_own + need > opt_.byte_budget) {
+            const int v = park_.victim(conv);
+            if (v < 0) return false;
+            drop_space(v);
+        }
+        return true;
+    }
 
 private:
     void drop_space(int s) {

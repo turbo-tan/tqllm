@@ -6,6 +6,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### New
+- **Flash-Next (discrete GPUs): fix `50K.back` prompt-park refusal and bound host-RAM spikes on slot swap.** Counts the outgoing slot's host K/V and QSA mirror bytes released during swap in `park_budget_bytes`, pre-checks and evicts room via `ConversationStateStore::make_room` before allocating export buffers, splits large attention parts per layer, and releases host K/V, QSA slabs, and imported blob parts progressively layer by layer instead of holding both full states in host RAM at once.
 - **Flash-Next (`tqserve --np > 1`): pad and retry request-time bank shrinking when CUDA alignment leaves a slot short.** Includes half of the per-layer bank-padding margin on the initial concurrent shrink pass, trims the device pool, and retries up to 4 rounds with the full margin if bank-rebuild overhead still leaves free VRAM short of the running + arriving requirement, preventing needless serialization behind the running slot while preserving immediate queueing once banks hit their floor.
 - **Muse-Glimmer-1.5: sparse attention with a trained indexer** (`--qsa-from N`, opt-in, approximate, #324). Decode steps past N keys
   attend the 4,092 positions the indexer picks in each global layer instead of the whole cache. It works with and without the DFlash2
