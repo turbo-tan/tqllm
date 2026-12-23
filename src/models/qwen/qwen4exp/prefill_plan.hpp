@@ -237,7 +237,8 @@ inline PrefillPlan prefill_plan(const PrefillShape & s, const PrefillTuning & t,
 struct PrefillChoice { int chunk = 0, block = 0; bool park_heads = false; size_t need = 0; };
 using PrefillTuningFn = std::function<PrefillTuning(int chunk, int block)>;
 inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningFn & tune_for, int prompt_tokens, size_t room,
-                                    size_t mtp_bytes, size_t heads, int chunk0, int block0, int min_chunk = 2048, bool step_first = false) {
+                                    size_t mtp_bytes, size_t heads, int chunk0, int block0, int min_chunk = 2048, bool step_first = false,
+                                    int step_block_max = 512) {
     if (prompt_tokens <= 0 || chunk0 < min_chunk) throw std::invalid_argument("prefill_choice: no tokens or no chunk");
     PrefillChoice c; c.chunk = chunk0; c.block = block0;
     const auto need_of = [&](int chunk, int block) {
@@ -262,7 +263,7 @@ inline PrefillChoice prefill_choice(const PrefillShape & s, const PrefillTuningF
             const size_t need = fit(chunk, block);
             if (!need) continue;
             // a prompt this chunk reads whole stays one chunk
-            if (step_first && prompt_tokens > chunk && block <= 512 && block < block0 && chunk > std::max(min_chunk, 18432))
+            if (step_first && prompt_tokens > chunk && block <= step_block_max && block < block0 && chunk > std::max(min_chunk, 18432))
                 if (const size_t whole = fit(next(chunk), block0)) return {next(chunk), block0, false, whole};
             return {chunk, block, false, need};
         }
