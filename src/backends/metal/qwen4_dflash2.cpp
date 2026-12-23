@@ -327,7 +327,33 @@ void Qwen4DFlash2::skip(int count, int position) {
     auto& i = *impl_;
     if (i.head_dev) throw std::logic_error("qwen4 MLX DFlash2: skip after device inject");
     if (position != i.end || count < 0) throw std::invalid_argument("qwen4 MLX DFlash2: invalid skip");
+    // the ring slot of a position is position % window, so equal prompts leave equal rings however their chunks were
+    // injected; skipped rows leave a gap, and what lies before it is no longer the newest rows
     i.end += count;
+    i.head = i.end % i.window;
+    if (count > 0) i.filled = 0;
+}
+
+Qwen4DFlash2::Kept Qwen4DFlash2::keep() const {
+    const auto& i = *impl_;
+    if (i.head_dev) throw std::logic_error("qwen4 MLX DFlash2: keep during device decode");
+    Kept kept{i.end, i.filled, {}};
+    for (const auto& Y : i.layers)
+        if (Y.k) { kept.rows.push_back(*Y.k); kept.rows.push_back(*Y.v); }
+    if (!kept.rows.empty()) mx::eval(kept.rows);
+    return kept;
+}
+
+void Qwen4DFlash2::restore(const Kept& kept) {
+    auto& i = *impl_;
+    reset();
+    i.end = kept.end;
+    i.filled = kept.filled;
+    i.head = i.end % i.window;
+    for (size_t l = 0; l < i.layers.size() && 2 * l + 1 < kept.rows.size(); ++l) {
+        i.layers[l].k = kept.rows[2 * l];
+        i.layers[l].v = kept.rows[2 * l + 1];
+    }
 }
 
 void Qwen4DFlash2::inject(const mx::array& features, int position) {
@@ -346,6 +372,7 @@ void Qwen4DFlash2::inject(const mx::array& features, int position) {
         pos0 += drop;
         m = i.window;
     }
+    i.head = pos0 % i.window;
     auto encoded = bf16(i.rms(i.fc.apply(bf16(sub)), i.fc_norm));
     std::vector<mx::array> live;
     for (auto& Y : i.layers) {

@@ -8,7 +8,9 @@
 #include "attention_exact.hpp"
 #include "width_policy.hpp"
 #include "qwen4_dfcyc.hpp"
+#include "qwen4_turn_store.hpp"
 #include "tqllm/options.hpp"
+#include "tqllm/tokenizer.hpp"
 #include <mlx/mlx.h>
 #include <algorithm>
 #include <chrono>
@@ -318,7 +320,7 @@ private:
 class MlxQwen4Engine final : public Engine {
     using Clock = std::chrono::steady_clock;
 public:
-    MlxQwen4Engine(const std::string& model, uint32_t context, const EngineOptions& options)
+    MlxQwen4Engine(const std::string& model, const std::string& tokenizer, uint32_t context, const EngineOptions& options)
         : model_(model, int(context)) {
         model_.set_exact(options.exact);
         model_.qsa_from(options.qsa_from);
@@ -346,6 +348,14 @@ public:
         if (dflash_) dflash_->warm_up();
         mx::clear_cache();
         mx::set_cache_limit(qwen4_cache_limit());
+        // turn reuse, unless --prompt-cache off. Not with MTP drafts: their hidden rows are not kept
+        if ((options.prompt_cache || !options.prompt_cache_set) && !model_.has_mtp()) {
+            Tokenizer tok;
+            tok.load(tokenizer.empty() ? model : tokenizer);
+            const size_t parked = options.prompt_park < 0 ? 3 : size_t(options.prompt_park);
+            turns_ = std::make_unique<mlx_backend::Qwen4TurnStore>(model_, dflash_.get(), tok.special_id("<|im_start|>"), parked,
+                                                                   int(prefill_chunk_rows()));
+        }
         std::fprintf(stderr, "qwen4 MLX: memory active=%.2f GB cache=%.2f GB attn_layers=%d drafter=%s draft_vocab=%s\n",
                      mx::get_active_memory() / 1e9, mx::get_cache_memory() / 1e9, model_.attention_layers(),
                      dflash_ ? "dflash2" : (model_.has_mtp() ? "mtp" : "off"),
@@ -354,6 +364,32 @@ public:
     bool incremental() const override { return true; }
     bool has_drafter() const override { return dflash_ != nullptr || model_.has_mtp(); }
     bool native_mtp() const override { return !dflash_ && model_.has_mtp(); }
+    bool prompt_cache_enabled() const override { return turns_ != nullptr; }
+    uint32_t prefix_reuse(int, const std::vector<uint32_t>& prompt) const override { return turns_ ? turns_->reuse(prompt) : 0; }
+    // The returned answer's message, read while idle: up to its last chunk boundary, so a short answer waits for the next turn
+    bool prefill_ahead(int, const std::vector<uint32_t>& prefix) override {
+        if (!turns_ || !done_ || !turns_->live() || prefix.size() + 16 > size_t(model_.context())) return false;
+        std::vector<uint32_t> next = prefix;
+        next.push_back(turns_->im_start());  // the message after it
+        const auto starts = mlx_backend::qwen4_turn_starts(next, turns_->im_start());
+        if (starts.empty() || starts.back() <= turns_->reuse_live(next)) return false;
+        try {
+            const auto t0 = Clock::now();
+            const uint32_t end = starts.back(), from = turns_->resume(next, int(next.size()) + 16);
+            model_.reserve_kv(int(next.size()) + 16);
+            dflash_active_ = dflash_ != nullptr;
+            mtp_active_ = false;
+            prefill(next, from, end);
+            mx::clear_cache();
+            std::fprintf(stderr, "tqserve: prefilled the returned answer while idle: %u tokens in %.2f s\n", end - from,
+                         std::chrono::duration<double>(Clock::now() - t0).count());
+            return true;
+        } catch (const std::exception& e) {
+            forget();
+            std::fprintf(stderr, "tqserve: idle prefill of the returned answer failed: %s\n", e.what());
+            return false;
+        }
+    }
     void set_ignore_eos(bool value) override { ignore_eos_ = value; }
     void set_first_token_hook(std::function<void()> hook) override { first_token_ = std::move(hook); }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float) override {
@@ -365,7 +401,7 @@ public:
     }
     uint32_t step(uint32_t token, uint32_t pos, bool sample, float* capture) override {
         if (capture) throw std::runtime_error("Qwen4 Metal does not expose CUDA-style captures");
-        if (pos == 0) model_.reset();
+        if (pos == 0) { if (turns_) turns_->drop_live(); model_.reset(); }
         if (pos != uint32_t(model_.position())) throw std::invalid_argument("Qwen4 Metal step position mismatch");
         auto lg = model_.forward(std::span<const uint32_t>(&token, 1));
         return sample ? pick(lg) : 0;
@@ -381,9 +417,7 @@ public:
             residency_.release();
             drafts_.clear();
             output_.clear();
-            model_.reset();
-            if (dflash_) dflash_->reset();
-            model_.release_kv();
+            forget();
             throw;
         }
     }
@@ -398,9 +432,7 @@ public:
             residency_.release();
             drafts_.clear();
             output_.clear();
-            model_.reset();
-            if (dflash_) dflash_->reset();
-            model_.release_kv();
+            forget();
             throw;
         }
     }
@@ -414,6 +446,7 @@ public:
         drafts_.clear();
         output_.clear();
         model_.settle();
+        if (turns_ && turns_->live()) return;  // a cancelled answer leaves the conversation's kept rows as they were
         model_.reset();
         if (dflash_) dflash_->reset();
         model_.release_kv();
@@ -475,60 +508,20 @@ private:
         mtp_active_ = !dflash_active_ && model_.has_mtp() && eff_depth > 0;
         depth_ = dflash_active_ ? (dflash_->block_size() - 1) : (mtp_active_ ? std::clamp(eff_depth, 1, 16) : 0);
         count_ = std::min(count, uint32_t(model_.context()) - uint32_t(prompt.size()));
-        model_.reset();
-        if (dflash_) dflash_->reset();
         const size_t need_kv = prompt.size() + count_ + 32;
-        if (prompt.size() > 8192 || last_kv_need_ > need_kv * 2) model_.release_kv();
+        const auto t0 = Clock::now();
+        const uint32_t from = turns_ ? turns_->resume(prompt, int(need_kv)) : 0;
+        if (from) {
+            std::fprintf(stderr, "tqserve: turn reuse: %u of %zu prompt tokens held, prefill %zu\n", from, prompt.size(), prompt.size() - from);
+        } else {
+            model_.reset();
+            if (dflash_) dflash_->reset();
+            if (prompt.size() > 8192 || last_kv_need_ > need_kv * 2) model_.release_kv();
+        }
         last_kv_need_ = need_kv;
         model_.reserve_kv(int(need_kv));
-        const auto t0 = Clock::now();
-        const size_t kChunk = prefill_chunk_rows();
-        mx::set_cache_limit(qwen4_cache_limit());
-        mx::array logits(0.0f);
         std::optional<mx::array> prev_h;
-        const size_t tail_start = dflash_active_ && prompt.size() > size_t(dflash_->window())
-                                ? prompt.size() - size_t(dflash_->window()) : 0;
-        const bool log_pf = tqllm::debug_on("prefill") && prompt.size() > kChunk;
-        for (size_t at = 0; at < prompt.size(); at += kChunk) {
-            const auto tc0 = Clock::now();
-            const size_t take = std::min(kChunk, prompt.size() - at);
-            const bool cap_df = dflash_active_ && (at + take) > tail_start;
-            model_.set_dflash_capture(cap_df);
-            if (at + take < prompt.size())
-                model_.prefetch_next(std::span<const uint32_t>(prompt).subspan(at + take, std::min(kChunk, prompt.size() - at - take)));
-            logits = model_.forward(std::span<const uint32_t>(prompt).subspan(at, take));
-            if (dflash_active_) {
-                if (!cap_df) {
-                    dflash_->skip(int(take), int(at));
-                } else if (at < tail_start) {
-                    const int skip = int(tail_start - at);
-                    dflash_->skip(skip, int(at));
-                    auto feats = model_.dflash_features();
-                    dflash_->inject(mx::slice(feats, {skip, 0}, {int(take), feats.shape(1)}), int(tail_start));
-                } else {
-                    dflash_->inject(model_.dflash_features(), int(at));
-                }
-            } else if (mtp_active_) {
-                auto ch = model_.last_hidden();
-                const int m = ch.shape(0), hc = ch.shape(1), hid = ch.shape(2);
-                if (prev_h) {
-                    auto h_rows = m > 1
-                        ? mx::concatenate({*prev_h, mx::slice(ch, {0, 0, 0}, {m - 1, hc, hid})}, 0)
-                        : *prev_h;
-                    model_.mtp_prefill(std::span<const uint32_t>(prompt).subspan(at, take), h_rows);
-                } else if (m > 1) {
-                    auto h_rows = mx::slice(ch, {0, 0, 0}, {m - 1, hc, hid});
-                    model_.mtp_prefill(std::span<const uint32_t>(prompt).subspan(at + 1, take - 1), h_rows);
-                }
-                prev_h = mx::slice(ch, {m - 1, 0, 0}, {m, hc, hid});
-            }
-            if (log_pf) {
-                const double cms = std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
-                std::fprintf(stderr, "PF_CH p=%zu at=%zu take=%zu ms=%.2f tps=%.1f active=%.2f cache=%.2f\n",
-                             prompt.size(), at, take, cms, 1000.0 * double(take) / cms,
-                             mx::get_active_memory() / 1e9, mx::get_cache_memory() / 1e9);
-            }
-        }
+        const mx::array logits = prefill(prompt, from, uint32_t(prompt.size()), &prev_h);
         decode_start_ = Clock::now();
         prefill_us_ = uint64_t(std::chrono::duration<double, std::micro>(decode_start_ - t0).count());
         if (!wired_.overridden()) residency_.hold(mx::get_active_memory(), size_t(256) << 20);
@@ -567,6 +560,61 @@ private:
                 draft_us_ += uint64_t(std::chrono::duration<double, std::micro>(Clock::now() - td0).count());
             }
         }
+    }
+    // Reads prompt[from, end) in chunks and returns the last one's logits; the model stands at `from`. With turn reuse the
+    // chunks restart at message starts and the state is kept at some of them (qwen4_turns.hpp).
+    mx::array prefill(const std::vector<uint32_t>& prompt, uint32_t from, uint32_t end, std::optional<mx::array>* prev_h = nullptr) {
+        const uint32_t chunk = uint32_t(prefill_chunk_rows());
+        mx::set_cache_limit(qwen4_cache_limit());
+        const std::span<const uint32_t> tokens(prompt.data(), end);
+        const auto starts = turns_ ? mlx_backend::qwen4_turn_starts(prompt, turns_->im_start()) : std::vector<uint32_t>{};
+        const auto keep = mlx_backend::qwen4_kept_positions(starts);
+        std::vector<uint32_t> targets;  // the positions a draft may start from
+        for (const uint32_t k : keep) if (k > from && k <= end) targets.push_back(k);
+        targets.push_back(end);
+        const bool log_pf = tqllm::debug_on("prefill") && prompt.size() > chunk;
+        mx::array logits(0.0f);
+        for (uint32_t at = from, stop; at < end; at = stop) {
+            const auto tc0 = Clock::now();
+            stop = mlx_backend::turn_chunk_end(starts, at, end, chunk);
+            const uint32_t take = stop - at;
+            const bool cap_df = dflash_active_ && mlx_backend::qwen4_draft_features(at, stop, uint32_t(dflash_->window()), targets);
+            model_.set_dflash_capture(cap_df);
+            if (stop < end) model_.prefetch_next(tokens.subspan(stop, mlx_backend::turn_chunk_end(starts, stop, end, chunk) - stop));
+            logits = model_.forward(tokens.subspan(at, take));
+            if (dflash_active_) {
+                if (cap_df) dflash_->inject(model_.dflash_features(), int(at));
+                else dflash_->skip(int(take), int(at));
+            } else if (mtp_active_ && prev_h) {
+                auto ch = model_.last_hidden();
+                const int m = ch.shape(0), hc = ch.shape(1), hid = ch.shape(2);
+                if (*prev_h) {
+                    auto h_rows = m > 1
+                        ? mx::concatenate({**prev_h, mx::slice(ch, {0, 0, 0}, {m - 1, hc, hid})}, 0)
+                        : **prev_h;
+                    model_.mtp_prefill(tokens.subspan(at, take), h_rows);
+                } else if (m > 1) {
+                    auto h_rows = mx::slice(ch, {0, 0, 0}, {m - 1, hc, hid});
+                    model_.mtp_prefill(tokens.subspan(at + 1, take - 1), h_rows);
+                }
+                *prev_h = mx::slice(ch, {m - 1, 0, 0}, {m, hc, hid});
+            }
+            if (std::find(keep.begin(), keep.end(), stop) != keep.end()) turns_->keep(prompt, stop);
+            if (log_pf) {
+                const double cms = std::chrono::duration<double, std::milli>(Clock::now() - tc0).count();
+                std::fprintf(stderr, "PF_CH p=%zu at=%u take=%u ms=%.2f tps=%.1f active=%.2f cache=%.2f\n",
+                             prompt.size(), at, take, cms, 1000.0 * double(take) / cms,
+                             mx::get_active_memory() / 1e9, mx::get_cache_memory() / 1e9);
+            }
+        }
+        return logits;
+    }
+    // after a failure nothing of any conversation stays
+    void forget() {
+        if (turns_) turns_->drop_all();
+        model_.reset();
+        if (dflash_) dflash_->reset();
+        model_.release_kv();
     }
     bool advance_request() {
         if (done_) return false;
@@ -798,6 +846,7 @@ private:
     mlx_backend::RequestResidency residency_;
     mlx_backend::Qwen4 model_;
     std::unique_ptr<mlx_backend::Qwen4DFlash2> dflash_;
+    std::unique_ptr<mlx_backend::Qwen4TurnStore> turns_;  // null: --prompt-cache off
     std::optional<Q4DraftAhead> ahead_;
     std::vector<uint32_t> output_, drafts_;
     std::function<void()> first_token_;
@@ -815,10 +864,10 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Engine> make_mlx_qwen4_engine(const std::string& model, const std::string&,
+std::unique_ptr<Engine> make_mlx_qwen4_engine(const std::string& model, const std::string& tokenizer,
                                               uint32_t context, int slots, const EngineOptions& options) {
     if (slots != 1) throw std::invalid_argument("Qwen4 Metal requires --np 1");
-    return std::make_unique<MlxQwen4Engine>(model, context, options);
+    return std::make_unique<MlxQwen4Engine>(model, tokenizer, context, options);
 }
 
 }  // namespace tqllm

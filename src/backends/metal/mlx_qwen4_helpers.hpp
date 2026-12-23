@@ -77,6 +77,11 @@ struct PleWeights {
           norm_key(std::move(nk)), norm_query(std::move(nq)), norm_conv(std::move(nc)), conv1d(std::move(cv)) {}
 };
 
+// Default --qsa-from of this model: decode rows attend sparsely once this many keys precede them. The model is trained with
+// sparse attention, so past the 2,048 picked keys a dense row is the approximation (KL against mlx-lm, decode rows, dense ->
+// sparse: 0.0205 -> 0.0159 at 6K, 0.0406 -> 0.0258 at 10K, 0.0139 -> 0.0040 at 20K; the same at 3.5K).
+constexpr int kQwen4QsaFrom = 4096;
+
 struct Cache {
     std::optional<mlx::core::array> conv, state, ple_conv;
     int kv_len = 0;
