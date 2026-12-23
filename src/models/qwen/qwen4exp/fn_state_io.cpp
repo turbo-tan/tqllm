@@ -70,10 +70,18 @@ cudaStream_t copy_stream() { static cudaStream_t s = [] { cudaStream_t q = nullp
 constexpr int kQsaDim = 128, kQsaRatio = 4, kQsaTop = 2048, kQsaHeads = 4;
 size_t qsa_bytes(int cells, int nb) { const int blocks = cells / kQsaRatio; return 12 + size_t(cells + blocks + nb) * kQsaDim * sizeof(float); }
 std::shared_ptr<char> alloc_host_part(size_t bytes) {
-    void * raw = nullptr;
     const size_t n = std::max<size_t>(bytes, 256);
+#ifdef __linux__
+    // Direct anonymous mmap/munmap returns each layer's pages to the OS immediately on reset instead of trapping
+    // hundreds of MB in glibc's heap arena during FIFO state import or eviction.
+    void * raw = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) throw std::bad_alloc();
+    return std::shared_ptr<char>(static_cast<char *>(raw), [n](char * q) { munmap(q, n); });
+#else
+    void * raw = nullptr;
     if (posix_memalign(&raw, 4096, n) != 0 || !raw) throw std::bad_alloc();
     return std::shared_ptr<char>(static_cast<char *>(raw), [](char * q) { std::free(q); });
+#endif
 }
 
 }  // namespace
