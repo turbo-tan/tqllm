@@ -1,6 +1,6 @@
-// QsaGather (qwen4exp_kernels.cuh): selected K/V rows copied into one compact device buffer before QSA attention when part
-// of the K/V lives in host memory; split from qwen4exp_qsa.cu (file size limit)
-#include "qwen4exp_kernels.cuh"
+// QsaGather (qsa_select.cuh): selected K/V rows copied into one compact device buffer before QSA attention when part
+// of the K/V lives in host memory; split from qsa_select.cu (file size limit)
+#include "qsa_select.cuh"
 #include <cub/device/device_scan.cuh>
 #include <climits>
 #include <cstdio>
@@ -12,7 +12,7 @@
 namespace tqllm_cuda {
 namespace {
 void ck(cudaError_t e, int line = __builtin_LINE()) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string(cudaGetErrorString(e)) + " (qwen4exp_qsa_gather.cu:" + std::to_string(line) + ")");
+    if (e != cudaSuccess) throw std::runtime_error(std::string(cudaGetErrorString(e)) + " (qsa_gather.cu:" + std::to_string(line) + ")");
 }
 
 }  // namespace

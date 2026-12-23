@@ -1,6 +1,6 @@
-// Flash-Next norm / RoPE: q / k RMS norm with the rotary embedding (per element, from a per-token table, or from the shared
+// Norm / RoPE: q / k RMS norm with the rotary embedding (per element, from a per-token table, or from the shared
 // position table fn_rope_positions), and an image prompt's M-RoPE table that replaces the shared one (fn_set_rope_override).
-#include "qwen4exp_kernels.cuh"
+#include "norm_rope.cuh"
 #include <cmath>
 #include <cstdint>
 #include <limits>

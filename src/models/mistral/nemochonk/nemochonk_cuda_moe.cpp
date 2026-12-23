@@ -270,6 +270,22 @@ bool NemoChonkCuda::try_activate_full_bank(int mi) {
     return true;
 }
 
+namespace {
+enum class NemoChonkExpertDispatch { Dedup, Direct, Gemm };
+
+NemoChonkExpertDispatch pick_expert_dispatch(const Mat & u, const Mat & d, int n, int K, bool has_dmap) {
+    const int groups = n * K;
+    if (n > 1 && n <= kNemoChonkCpuSmallMax && groups <= 1024 && has_dmap &&
+        u.fmt && d.fmt && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup()) {
+        return NemoChonkExpertDispatch::Dedup;
+    }
+    if (n == 1 || (u.type == GGML_X3 && d.type == GGML_X3 && n <= kNemoChonkCpuSmallMax && groups <= 128)) {
+        return NemoChonkExpertDispatch::Direct;
+    }
+    return NemoChonkExpertDispatch::Gemm;
+}
+}  // namespace
+
 void NemoChonkCuda::run_full_bank_experts(int mi, int n) {
     const int L = cfg.moe_latent_dim, F = cfg.ff_exp_default;
     const int E = cfg.n_expert, K = cfg.n_expert_used;
@@ -277,8 +293,8 @@ void NemoChonkCuda::run_full_bank_experts(int mi, int n) {
     const Mat d = bank->bank_mat(mi, 2);
     const int * dev_tbl = moe_full_slot_of_dev[size_t(mi)];
     const int groups = n * K;
-    if (n > 1 && n <= kNemoChonkCpuSmallMax && groups <= 1024 &&
-        u.fmt && d.fmt && u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup() && dmap_gu && dmap_dn) {
+    const auto dispatch = pick_expert_dispatch(u, d, n, K, dmap_gu && dmap_dn);
+    if (dispatch == NemoChonkExpertDispatch::Dedup) {
         tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, dmap_gu, dmap_dn, groups, s());
         u.fmt->expert_matvec_dedup(u, expert_lat_h, expert_up_b, F, dmap_gu, groups, s());
         nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, groups * F, cfg.relu_clamp, s());
@@ -286,7 +302,7 @@ void NemoChonkCuda::run_full_bank_experts(int mi, int n) {
         return;
     }
     tqllm_cuda::moe_dedup_maps(expert_ids, dev_tbl, groups, K, full_dev_slots, nullptr, nullptr, 0, s());
-    if (n == 1 || (u.type == GGML_X3 && d.type == GGML_X3 && n <= kNemoChonkCpuSmallMax && groups <= 128)) {
+    if (dispatch == NemoChonkExpertDispatch::Direct) {
         project_2mat_experts(u, d, expert_lat_h, full_dev_slots, n, K, expert_down_b);
         return;
     }
@@ -880,7 +896,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                     ? std::max(K, host_tier->class_active_blocks(mi) / (host_tier_copy_back ? 2 : 1))
                     : bank_cap;
                 int wave_slots = bank_cap;
-                if (host_tier_enabled_in_bank && host_tier && (!is_prefill || !host_tier_scan_bypass)) {
+                if (bank_cap < E && host_tier_enabled_in_bank && host_tier && (!is_prefill || !host_tier_scan_bypass)) {
                     wave_slots = std::min(wave_slots, tier_wave_cap);
                 }
 
@@ -1147,6 +1163,30 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         const int count = wave.tokens;
                         const std::vector<int> slice(host_ids.begin() + ptrdiff_t(first * K),
                                                      host_ids.begin() + ptrdiff_t((first + count) * K));
+                        // Full-capacity bank (bank_cap >= E) on a rank with an attached HostExpertTier:
+                        // keep single-wave dispatch for numerical parity with run_full_bank_experts(),
+                        // but pre-stage missing experts in <= tier_wave_cap lots so HostExpertTier::ensure()
+                        // never overflows when missing > class_active_blocks(mi).
+                        if (bank_cap >= E && host_tier_enabled_in_bank && host_tier &&
+                            (!is_prefill || !host_tier_scan_bypass) && tier_wave_cap < E) {
+                            std::vector<uint8_t> seen(size_t(E), 0u);
+                            std::vector<int> missing;
+                            const bool ready = bank->bank_ready(mi);
+                            for (int e : slice) {
+                                if (e < 0 || e >= E || seen[size_t(e)]) continue;
+                                seen[size_t(e)] = 1u;
+                                if (!ready || !bank->resident(mi, e)) missing.push_back(e);
+                            }
+                            if (int(missing.size()) > tier_wave_cap) {
+                                for (size_t off = 0; off < missing.size(); off += size_t(tier_wave_cap)) {
+                                    const size_t end = std::min(missing.size(), off + size_t(tier_wave_cap));
+                                    std::vector<int> lot(missing.begin() + ptrdiff_t(off),
+                                                         missing.begin() + ptrdiff_t(end));
+                                    (void) bank->prepare(mi, lot);
+                                    bank->wait_misses();
+                                }
+                            }
+                        }
                         const auto slots = is_prefill
                             ? bank->prepare_prefill_lot(mi, slice, 0, host_tier_partial_ram)
                             : (save_verify ? bank->prepare_verify(mi, slice, count, /*defer_heat=*/true)
@@ -1157,9 +1197,10 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         const __half * wave_xh = expert_lat_h + size_t(first) * size_t(L);
                         __nv_bfloat16 * wave_out = expert_down_b + size_t(first) * size_t(K) * size_t(L);
 
-                        if (count >= 2 && count <= kNemoChonkVerifyMax && u.fmt && d.fmt &&
-                            u.fmt->has_expert_dedup() && d.fmt->has_expert_dedup()) {
-                            std::vector<int> wave_asg(size_t(count) * size_t(K));
+                        const int wave_groups = count * K;
+                        const auto dispatch = pick_expert_dispatch(u, d, count, K, dmap_gu && dmap_dn);
+                        if (dispatch == NemoChonkExpertDispatch::Dedup) {
+                            std::vector<int> wave_asg(static_cast<size_t>(wave_groups));
                             for (size_t i = 0; i < wave_asg.size(); ++i) wave_asg[i] = int(i);
                             project_2mat_experts_dedup(u, d, wave_xh, slots, wave_asg, K,
                                                        pinned_dmap_gu, pinned_dmap_dn, pinned_slots, pinned_asg, wave_out);
@@ -1168,15 +1209,15 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                             std::copy_n(slots.data(), slots.size(), pinned_slots);
                             nemochonk_check(cudaMemcpyAsync(wave_ids, pinned_slots, slots.size() * sizeof(int),
                                                             cudaMemcpyHostToDevice, s()), "uploading wave slot IDs");
-                            if (count > kNemoChonkVerifyMax) {
+                            if (dispatch == NemoChonkExpertDispatch::Direct) {
+                                project_2mat_experts(u, d, wave_xh, wave_ids, count, K, wave_out);
+                            } else {
                                 std::vector<int> wave_counts(size_t(bank_cap), 0);
                                 for (int sl : slots) {
                                     if (sl >= 0 && sl < bank_cap) ++wave_counts[size_t(sl)];
                                 }
                                 project_2mat_experts_gemm(u, d, wave_xh, wave_ids, count, K, bank_cap, wave_out,
                                                           wave_counts.data());
-                            } else {
-                                project_2mat_experts(u, d, wave_xh, wave_ids, count, K, wave_out);
                             }
                         }
                     }
@@ -1209,7 +1250,7 @@ void NemoChonkCuda::run_block_moe(const NemoChonkLayer & w, int pos, int n, bool
     const bool overlap_ready = assume_full_gpu || (!unbanked && bank != nullptr);
     const bool full_gpu = assume_full_gpu || (overlap_ready && try_activate_full_bank(mi));
     const bool use_cpu = overlap_ready && !full_gpu && cpu_lane_active(mi) && bank->bank_ready(mi) &&
-                         (n <= kNemoChonkCpuSmallMax || (is_prefill && bank->slots(mi) < E));
+                         (n <= kNemoChonkCpuSmallMax || is_prefill);
 
     // 1. Pre-mixer shortcut readout + router + latent_down (MUST read streams_buf before mixer writes it!)
     const bool sc_h = w.moe_pre_fused.p ? mat_wants_half(w.moe_pre_fused, n)

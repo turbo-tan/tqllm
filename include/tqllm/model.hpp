@@ -122,7 +122,9 @@ public:
     std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity);
     std::string adopt_state(StateBlob blob);
     void release_state(uint64_t conv);
-    // while idle: drain queued background bank refills (called after response flush so decode timing is unaffected)
+    // while idle: true when background engine work (incremental expert preload / refills) is waiting
+    bool idle_pending() const;
+    // while idle: run one bounded slice of background work (called when idle so request latency stays bounded)
     void drain_idle();
     // while idle: prefill what the slot's next prompt is expected to begin with (Engine::prefill_ahead); true: prefilled
     bool prefill_ahead(int slot, const std::vector<uint32_t> & prefix);

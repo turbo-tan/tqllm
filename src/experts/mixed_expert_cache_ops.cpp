@@ -706,8 +706,7 @@ void MixedExpertCache::cap_unbuilt_layers(const std::vector<int> & caps) {
     for (int l = 0; l < s.layers; ++l) {
         if (s.banks.count(l)) continue;
         const int hi_c = !s.layer_plan.empty() ? s.layer_plan[size_t(l)] : s.experts;
-        const int lo_c = !s.layer_floor.empty() ? s.layer_floor[size_t(l)] : 1;
-        const int c = std::clamp(caps[size_t(l)], lo_c, hi_c);
+        const int c = std::clamp(caps[size_t(l)], 1, hi_c);
         s.layer_cap[size_t(l)] = std::min(s.layer_cap[size_t(l)], c);
         if (!s.layer_target.empty()) s.layer_target[size_t(l)] = std::min(s.layer_target[size_t(l)], c);
         if (l < int(s.planned.size())) s.planned[size_t(l)] = 0;

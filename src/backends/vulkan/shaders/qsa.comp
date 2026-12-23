@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-// QSA, the qwen4exp sparse attention (CUDA reference: src/models/qwen/qwen4exp/qwen4exp_qsa.cu). Per attention layer an
+// QSA, the qwen4exp sparse attention (CUDA reference: src/formats/kv/qsa_select.cu). Per attention layer an
 // indexer keeps one key (dim 128) per block of `ratio` positions: the block's raw keys averaged, RMS-normed and rotated
 // at the block's first position. A query (4 heads x 128, RMS-normed and rotated at its position) scores each complete
 // block as sum_h relu(q_h . k_block); it attends to the positions of its incomplete block (the tail) and of its top

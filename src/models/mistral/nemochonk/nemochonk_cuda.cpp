@@ -76,36 +76,73 @@ void NemoChonkCuda::set_continuation(int phase) {
     }
 }
 
+bool NemoChonkCuda::idle_pending() const {
+    return !unusable.load(std::memory_order_acquire) &&
+           cluster_preload_pending.load(std::memory_order_acquire);
+}
+
 void NemoChonkCuda::drain_idle() {
     if (unusable) return;
-    const NemoChonkScopedDevice dev_guard(owner_dev);
-    if (!mm_img_host.empty() && active_images.empty() && pending_images.empty()) {
-        mm_img_host.clear();
-        mm_img_host.shrink_to_fit();
-    }
-    return_device_memory();
-    if (bank && bank->refill_queued()) {
-        const auto start = Clock::now();
-        const size_t step_budget = nemochonk_idle_drip_batch_bytes(
-            max_moe_slot_bytes, pcie_h2d_gbps, host_tier_enabled_in_bank);
-        const cudaStream_t copies = bank_miss_stream ? bank_miss_stream : s();
-        try {
-            while (step_budget > 0 && bank->drip_refill(step_budget) > 0) {
-                // drip_from_loader() enqueues async H2D copies on bank_miss_stream (or s() when unsplit);
-                // drain the copy stream per ~10 ms step so the 250 ms budget bounds actual transfer time
-                // instead of queuing an unbounded DMA backlog ahead of the next request.
-                nemochonk_check(cudaStreamSynchronize(copies), "draining idle expert refill copies");
-                if (elapsed_us(start, Clock::now()) >= uint64_t(kNemoChonkIdleDrainMs) * 1000u) break;
+    try {
+        const NemoChonkScopedDevice dev_guard(owner_dev);
+        if (!mm_img_host.empty() && active_images.empty() && pending_images.empty()) {
+            mm_img_host.clear();
+            mm_img_host.shrink_to_fit();
+        }
+        // Try returning any deferred loans once per idle wake; clear lent_retry_pending beforehand so
+        // BankReturn::Later (VRAM still tight, zero progress) does not cause an unbounded idle spin loop.
+        lent_retry_pending = false;
+        return_device_memory();
+        bool dripped_any = false;
+        if (bank && bank->refill_queued()) {
+            const auto start = Clock::now();
+            const size_t step_budget = nemochonk_idle_drip_batch_bytes(
+                max_moe_slot_bytes, pcie_h2d_gbps, host_tier_enabled_in_bank);
+            const cudaStream_t copies = bank_miss_stream ? bank_miss_stream : s();
+            try {
+                while (step_budget > 0 && bank->drip_refill(step_budget) > 0) {
+                    // drip_from_loader() enqueues async H2D copies on bank_miss_stream (or s() when unsplit);
+                    // drain the copy stream per ~10 ms step so the 250 ms budget bounds actual transfer time
+                    // instead of queuing an unbounded DMA backlog ahead of the next request.
+                    nemochonk_check(cudaStreamSynchronize(copies), "draining idle expert refill copies");
+                    dripped_any = true;
+                    if (elapsed_us(start, Clock::now()) >= uint64_t(kNemoChonkIdleDrainMs) * 1000u) break;
+                }
+            } catch (const std::exception & e) {
+                const bool is_oom = dynamic_cast<const std::bad_alloc *>(&e) != nullptr ||
+                                    std::strstr(e.what(), "out of memory") != nullptr;
+                const cudaError_t cerr = cudaGetLastError();
+                const bool cuda_ok = (cerr == cudaSuccess || cerr == cudaErrorMemoryAllocation);
+                if (!is_oom || !cuda_ok || unusable || (tp && !tp->alive()) || !drain_streams()) throw;
+                for (int l = 0; l < n_local_moe; ++l) {
+                    try { bank->queue_refill(l, {}); } catch (...) {}
+                }
             }
-        } catch (...) {
-            (void)cudaGetLastError();
-            for (int l = 0; l < n_local_moe; ++l) {
-                try { bank->queue_refill(l, {}); } catch (...) {}
+            if (dripped_any) {
+                // drip_from_loader() keeps bank->pending/inflight set until the next prepare(); since `copies`
+                // already synchronized above, settle full-capacity banks with a 0-miss prepare() so full_bank()
+                // and decode graphs activate immediately. Any error here propagates to the outer handler.
+                for (int mi = 0; mi < n_local_moe; ++mi) {
+                    if (!bank->bank_ready(mi) || bank->slots(mi) < cfg.n_expert) continue;
+                    for (int e = 0; e < cfg.n_expert; ++e) {
+                        if (bank->resident(mi, e)) {
+                            (void) bank->prepare(mi, {e});
+                            break;
+                        }
+                    }
+                }
             }
         }
+        if (!tp) fit_host_tier();
+        if (!dripped_any && local_preload_pending) {
+            preload_full_banks_step_local(/*throw_on_error=*/false);
+        }
+        const bool any_more = tp_any_flag(has_actionable_idle_work(), /*throw_on_lost=*/false);
+        cluster_preload_pending.store(any_more, std::memory_order_release);
+    } catch (...) {
+        if (tp) fail();
+        throw;
     }
-    if (tp) return;  // multi-GPU ranks coordinate host-tier attachment during setup
-    fit_host_tier();
 }
 
 void NemoChonkCuda::set_prompt_images(const std::vector<PromptImage> & images) {
@@ -230,6 +267,10 @@ int NemoChonkCuda::lend_device_memory(size_t bytes) {
     if (free_b >= bytes) return 0;
     const int lent = banks().lend(bytes);
     require_usable();
+    if (lent > 0) {
+        lent_retry_pending = true;
+        cluster_preload_pending.store(true, std::memory_order_release);
+    }
     return lent;
 }
 
@@ -250,6 +291,12 @@ BankOwner & NemoChonkCuda::banks() {
         ops.stale = [this] {
             std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
             clear_decode_graphs();
+            if (preload_initialized) {
+                refresh_preload_state_local(/*reset_cursor=*/true);
+            }
+            if (has_actionable_idle_work()) {
+                cluster_preload_pending.store(true, std::memory_order_release);
+            }
         };
         bank_owner = std::make_unique<BankOwner>(std::move(ops));
     }
@@ -260,12 +307,21 @@ void NemoChonkCuda::return_device_memory() noexcept {
     if (!bank_owner || bank_owner->lent().empty()) return;
     if (unusable) {
         (void)bank_owner->take_lent();
+        lent_retry_pending = false;
         return;
     }
     const NemoChonkScopedDevice dev_guard(owner_dev);
     (void)cudaDeviceSynchronize();
     trim_cuda_mempool();
-    (void)bank_owner->give_back();
+    const size_t before_lent = bank_owner->lent().size();
+    const auto ret = bank_owner->give_back();
+    if (bank_owner->lent().empty()) lent_retry_pending = false;
+    if (preload_initialized && ret.loaded == 0 && bank_owner->lent().size() < before_lent) {
+        refresh_preload_state_local(/*reset_cursor=*/true);
+    }
+    if (has_actionable_idle_work()) {
+        cluster_preload_pending.store(true, std::memory_order_release);
+    }
 }
 
 bool NemoChonkCuda::first_logits(std::vector<float> & out) const {
@@ -339,6 +395,12 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
     try {
         if (pos == 0) shrink_kv_and_regrow(int(ids.size()));
         ensure_kv_mapped(int(pos + ids.size()));
+        finish_preload_for_prompt(ids.size());
+        if (pos == 0 && preload_initialized &&
+            !nemochonk_finish_preload_for_prompt(ids.size(), cfg.n_expert, cfg.n_expert_used)) {
+            cluster_preload_pending.store(tp_any_flag(has_actionable_idle_work(), /*throw_on_lost=*/true),
+                                          std::memory_order_release);
+        }
         const bool allow_super = prompt_wants_super_window(int(ids.size()));
         for (PrefillCursor cur(pos, pos + ids.size()); !cur.done();) {
             if (!tp && prefill_cancelled()) {
@@ -369,6 +431,7 @@ bool NemoChonkCuda::prefill_state(const std::vector<uint32_t> & ids, uint32_t po
         }
         return true;
     } catch (const PrefillCancelled &) {
+        valid = false;
         active_images.clear();
         if (!mm_img_host.empty()) {
             mm_img_host.clear();
@@ -855,24 +918,38 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         first_logits_ready = false;
         generation_limit = uint32_t(std::min<size_t>(size_t(limit), size_t(capacity) - ids.size() + 1u));
         ensure_kv_mapped(int(ids.size()));
+        finish_preload_for_prompt(ids.size() - size_t(resume));
         // Classify cluster offload tier AFTER shrink_kv_and_regrow() + ensure_kv_mapped() so live VRAM bank
-        // residency reflects the exact post-KV-resize capacities used during prefill and decode.
+        // residency reflects the exact post-KV-resize capacities used during prefill and decode, and carry any
+        // rank's actionable idle work (e.g. rank > 0 regrow on a short prompt) in the same collective.
         {
             const uint64_t vram_b = current_vram_bank_bytes();
             const uint64_t ht_att_b = (host_tier && host_tier_enabled_in_bank)
                                           ? uint64_t(host_tier->attached_chunks()) * uint64_t(host_tier->chunk_bytes())
                                           : 0u;
-            int32_t local_spill = nemochonk_nvme_spill_tier(
-                host_tier_scan_bypass, vram_b + ht_att_b,
-                uint64_t(host_tier_total_experts_b), vram_b, /*host_tier_active=*/ht_att_b > 0);
+            struct PromptMeta {
+                int32_t spill = 0;
+                int32_t idle = 0;
+            } local_meta{
+                nemochonk_nvme_spill_tier(
+                    host_tier_scan_bypass, vram_b + ht_att_b,
+                    uint64_t(host_tier_total_experts_b), vram_b, /*host_tier_active=*/ht_att_b > 0),
+                has_actionable_idle_work() ? 1 : 0,
+            };
+            bool any_idle = local_meta.idle != 0;
             if (tp) {
-                std::vector<int32_t> all_spill(size_t(tp->world()), 0);
-                tp->ctl_all_gather(&local_spill, all_spill.data(), sizeof(local_spill));
+                std::vector<PromptMeta> all_meta(size_t(tp->world()));
+                tp->ctl_all_gather(&local_meta, all_meta.data(), sizeof(local_meta));
                 if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
-                local_spill = 0;
-                for (int32_t v : all_spill) local_spill = std::max(local_spill, v);
+                local_meta.spill = 0;
+                any_idle = false;
+                for (const auto & m : all_meta) {
+                    local_meta.spill = std::max(local_meta.spill, m.spill);
+                    if (m.idle != 0) any_idle = true;
+                }
             }
-            cluster_nvme_spill_tier = int(local_spill);
+            cluster_nvme_spill_tier = int(local_meta.spill);
+            cluster_preload_pending.store(any_idle, std::memory_order_release);
         }
         pf_session = PrefillSession{};
         pf_session.active = true;
@@ -884,6 +961,9 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         pf_session.anchor_target = anchor_target;
         pf_session.allow_super = prompt_wants_super_window(int(ids.size() - size_t(resume)));
         pf_session.start = Clock::now();
+    } catch (const PrefillCancelled &) {
+        spec_abort(0);
+        throw;
     } catch (...) {
         fail();
         throw;
@@ -1193,6 +1273,7 @@ std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
         stats[4] = prefill_us;
     }
     log_host_tier_profile();
+    maybe_retry_paused_preload();
     return generated;
 }
 
@@ -1300,6 +1381,10 @@ void nemochonk_fit_host_tier(Engine & engine) {
     if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) {
         nc->fit_host_tier();
     }
+}
+
+void nemochonk_init_background_preload(Engine & engine) {
+    if (auto * nc = dynamic_cast<NemoChonkCuda *>(&engine)) nc->init_background_preload(/*sync_tp=*/true);
 }
 
 void nemochonk_preload_banks(Engine & engine) {

@@ -176,8 +176,9 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
                 int32_t t_id = turn;
                 comm->ctl_all_gather(&t_id, bar.data(), sizeof t_id);
             }
-            // Pass 3: fill the full banks on every rank at once; no host RAM is pinned here beyond the staging buffers.
-            nemochonk_preload_banks(e);
+            // Pass 3: initialize incremental background full-bank preloading across all ranks so the server accepts
+            // requests immediately and fills full-VRAM banks in parallel while idle.
+            nemochonk_init_background_preload(e);
             comm->ctl_all_gather(&ready, bar.data(), sizeof ready);
         };
         auto wrap = [&](std::unique_ptr<Engine> e) {
@@ -192,7 +193,7 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
 
 std::unique_ptr<Engine> split_nemochonk_engine(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t c,
                                                int slots, const EngineOptions & o_in) {
-    return split_nemochonk_engine_rank(g, cfg, c, slots, o_in, split_comm(o_in, "nemochonk-v3"));
+    return split_nemochonk_engine_rank(g, cfg, c, slots, o_in, split_comm(o_in, "nemochonk-v4"));
 }
 
 std::unique_ptr<Engine> split_nemochonk_engine_inproc(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t c,
@@ -288,7 +289,7 @@ void register_nemochonk() {
                                                    [](Engine & e) {
                                                        nemochonk_calibrate_cpu_lane(e);
                                                        nemochonk_fit_host_tier(e);
-                                                       nemochonk_preload_banks(e);
+                                                       nemochonk_init_background_preload(e);
                                                    });
                          if (eng) {
                              eng->load_timings.gguf_open_ms = gguf_open_ms;

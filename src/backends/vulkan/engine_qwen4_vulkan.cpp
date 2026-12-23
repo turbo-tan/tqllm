@@ -145,7 +145,7 @@ public:
         for (const char * k : {"tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"})
             if (f.has(k)) stop_ids_.push_back(uint32_t(f.num(k)));
         context_ = context ? context : 2048;
-        // QSA (qwen4exp_qsa.cu): a query at position p attends to min(p + 1, width) positions; the indexer state is kept
+        // QSA (qsa_select.cu): a query at position p attends to min(p + 1, width) positions; the indexer state is kept
         // only when some position of the context passes the width (at or below it the engine is the dense one)
         qratio_ = 4;
         qwidth_ = budget_ + qratio_ - 1;
