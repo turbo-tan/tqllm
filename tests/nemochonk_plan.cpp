@@ -1405,6 +1405,9 @@ int main() {
     // Parked conversations: Flash 422B takes 15 KiB per token, so 60K tokens need about 0.9 GiB.
     {
         constexpr uint64_t G = uint64_t(1) << 30, M = uint64_t(1) << 20;
+        check(nemochonk_agree_park_pos({272, 260}, true) == 260 && nemochonk_agree_park_pos({272, 0}, true) == 0, "park: ranks save what fits on all");
+        check(nemochonk_agree_park_pos({272, 260}, false) == 0 && nemochonk_agree_park_pos({272, 272}, false) == 272 && nemochonk_agree_park_pos({}, false) == 0,
+              "park: ranks resume only at a position all of them hold");
         check(nemochonk_park_budget(0, 60 * G, 128 * G, 7 * G) >= 4 * G, "park: several 60K-token chats fit on a 128 GB machine");
         check(nemochonk_park_budget(0, 100 * G, 512 * G, 0) == 16 * G, "park: at most 16 GiB");
         check(nemochonk_park_budget(0, 3 * G, 16 * G, 6 * G) == 512 * M, "park: 512 MiB stay allowed beside a tight tier");

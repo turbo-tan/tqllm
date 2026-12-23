@@ -472,6 +472,14 @@ inline int nemochonk_tier_min_chunks(int even, int by_missing) {
     return by_missing == std::numeric_limits<int>::max() ? even : by_missing;
 }
 
+// The ranks of a layer split each name a position of a kept conversation. To save: the smallest one, all ranks have room for
+// it. To resume: only a position every rank holds, else 0 (the prompt is read again).
+inline uint32_t nemochonk_agree_park_pos(const std::vector<uint32_t> & all, bool smallest) {
+    if (all.empty()) return 0;
+    const auto [lo, hi] = std::minmax_element(all.begin(), all.end());
+    return smallest || *lo == *hi ? *lo : 0;
+}
+
 // Host RAM for parked conversations (prompt cache): what they hold plus half of what is free above `floor`, at most
 // min(RAM / 4, 16 GiB). `tier_floor` is the free RAM below which the pinned expert tier gives chunks back (0: no tier).
 // 512 MiB stay allowed while 2 GiB remain free. A fixed 512 MiB was the cap: Flash 422B takes 15 KiB per token, so no
