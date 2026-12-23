@@ -1,6 +1,6 @@
 // Multi-query attention over dense (BF16 / int8) and Turbo3 / Turbo4 K/V caches, head_dim 256: verify blocks, prefill
-// chunks, two-part tree attention and QSA rows. Users: the KvFormats of kv_dense.cpp and kv_turbo.cpp, which every model
-// with a K/V store can pick, and the bidirectional embedding forward.
+// chunks, two-part tree attention and QSA rows. The kernels behind the bf16 and Turbo KvFormats (kv_dense.cpp,
+// kv_turbo.cpp), used today by the Qwen3.5 engine and its bidirectional embedding forward.
 #include <cuda_fp16.h>
 #include "common.cuh"
 #include "kv_dense.cuh"
