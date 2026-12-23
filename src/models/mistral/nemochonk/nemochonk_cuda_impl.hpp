@@ -914,6 +914,7 @@ struct NemoChonkCuda final : Engine {
                                 const std::vector<ImageSpanKey> & cur_imgs,
                                 bool need_mtp,
                                 int * best_idx = nullptr) const;
+    uint32_t agree_park_pos(uint32_t mine, bool smallest = false) const;
     void save_to_park(uint32_t keep_below);
     void restore_from_park(int park_idx, uint32_t pos);
 

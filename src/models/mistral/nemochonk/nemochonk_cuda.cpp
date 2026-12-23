@@ -565,7 +565,7 @@ uint32_t NemoChonkCuda::compute_park_reuse(const std::vector<uint32_t> & prompt,
                                            bool need_mtp,
                                            int * best_idx) const {
     if (best_idx) *best_idx = -1;
-    if (!prompt_cache_on || tp || unusable || verify_pending.active || pf_session.active) return 0;
+    if (!prompt_cache_on || unusable || verify_pending.active || pf_session.active) return 0;
     if (prompt.size() <= 1 || prompt.size() > size_t(capacity) || pc_park.empty()) return 0;
     uint32_t best_r = 0;
     uint64_t best_tick = 0;
@@ -585,9 +585,20 @@ uint32_t NemoChonkCuda::compute_park_reuse(const std::vector<uint32_t> & prompt,
     return best_r;
 }
 
+// --split layer: every rank holds its own layers' part of a kept conversation. A position counts only when all ranks name
+// the same one (0: none); the ranks' free RAM can differ, so what they kept can too.
+uint32_t NemoChonkCuda::agree_park_pos(uint32_t mine, bool smallest) const {
+    if (!tp) return mine;
+    std::vector<uint32_t> all(size_t(tp->world()));
+    tp->ctl_all_gather(&mine, all.data(), sizeof mine);
+    if (!tp->alive()) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+    return nemochonk_agree_park_pos(all, smallest);
+}
+
 // Copies the conversation in the K/V to host RAM before a prompt that keeps only its first `keep_below` tokens overwrites it.
+// With --split layer every rank calls this for every prompt: it exchanges positions even when this rank has nothing to keep.
 void NemoChonkCuda::save_to_park(uint32_t keep_below) {
-    if (!prompt_cache_on || tp || unusable) return;
+    if (!prompt_cache_on || unusable) return;
     const bool need_mtp = mtp_enabled && spec_draft_limit > 0;
     std::vector<const PrefixSnap *> snaps;  // ascending, one per position
     for (const PrefixSnap * sn : {&pc_sys, &pc_anchor, &pc_snap}) {
@@ -595,7 +606,7 @@ void NemoChonkCuda::save_to_park(uint32_t keep_below) {
         if (std::none_of(snaps.begin(), snaps.end(), [&](const PrefixSnap * o) { return o->pos == sn->pos; })) snaps.push_back(sn);
     }
     std::sort(snaps.begin(), snaps.end(), [](const PrefixSnap * a, const PrefixSnap * b) { return a->pos < b->pos; });
-    if (snaps.empty() || snaps.back()->pos <= keep_below) return;
+    if (!tp && (snaps.empty() || snaps.back()->pos <= keep_below)) return;
 
     const size_t hd = size_t(cfg.head_dim), id = size_t(cfg.idx_head_dim);
     const size_t mtp_elems = mtp.loaded ? size_t(cfg.hidden) : 0u;
@@ -612,7 +623,8 @@ void NemoChonkCuda::save_to_park(uint32_t keep_below) {
     auto held = [&] { size_t b = 0; for (const auto & e : pc_park) b += e.host_bytes(); return b; };
     auto budget = [&] {
         const size_t tier_floor = host_tier_enabled_in_bank ? host_tier_reserve_b + host_tier->chunk_bytes() : 0u;
-        return size_t(nemochonk_park_budget(held(), host_available_ram_bytes(), host_ram_bytes(), tier_floor));
+        const size_t sharers = tp ? size_t(std::max(1, tp->local_ranks())) : 1u;  // ranks of this machine share its RAM
+        return size_t(nemochonk_park_budget(held() * sharers, host_available_ram_bytes(), host_ram_bytes(), tier_floor)) / sharers;
     };
     // the longest state that fits; a shorter one (the system prompt) is still worth keeping
     size_t need = 0;
@@ -623,8 +635,9 @@ void NemoChonkCuda::save_to_park(uint32_t keep_below) {
         if (need <= budget()) break;
         snaps.pop_back();
     }
-    if (snaps.empty() || snaps.back()->pos <= keep_below) return;
-    const uint32_t pos = snaps.back()->pos;
+    const uint32_t pos = agree_park_pos(snaps.empty() ? 0u : snaps.back()->pos, /*smallest=*/true);
+    while (!snaps.empty() && snaps.back()->pos > pos) snaps.pop_back();
+    if (snaps.empty() || snaps.back()->pos != pos || pos <= keep_below) return;
     const auto clipped_imgs = clip_image_spans(pc_imgs, pos);
 
     ParkedConv entry;
@@ -804,22 +817,23 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
 
         uint32_t resume = compute_prefix_reuse(ids, cur_imgs, need_mtp);
         int park_idx = -1;
-        const uint32_t park_resume = compute_park_reuse(ids, cur_imgs, need_mtp, &park_idx);
+        const uint32_t park_resume = agree_park_pos(compute_park_reuse(ids, cur_imgs, need_mtp, &park_idx));
 
         // Before overwriting in-place GPU KV past `min(resume, park_resume)` (or from 0 on a user switch),
         // park the active conversation and its restore points in host RAM.
-        if (prompt_cache_on && !tp) {
-            save_to_park((park_resume > resume) ? 0u : resume);
-        }
+        if (prompt_cache_on) save_to_park((park_resume > resume) ? 0u : resume);
 
-        if (park_resume > resume && park_idx >= 0) {
-            // Re-resolve index after save_to_park() may have modified pc_park.
-            const uint32_t r2 = compute_park_reuse(ids, cur_imgs, need_mtp, &park_idx);
-            if (r2 > resume && park_idx >= 0) {
+        bool restored = false;
+        if (park_resume > resume) {
+            // Re-resolve after save_to_park(): it can have dropped the entry to make room. Then the device's own state serves.
+            const uint32_t r2 = agree_park_pos(compute_park_reuse(ids, cur_imgs, need_mtp, &park_idx));
+            if (r2 > resume) {
                 restore_from_park(park_idx, r2);
                 resume = r2;
+                restored = true;
             }
-        } else if (resume > 0) {
+        }
+        if (!restored && resume > 0) {
             if (pc_live && valid && resume == uint32_t(pc_seq.size()) && (!need_mtp || mtp_live_ok)) {
                 if (need_mtp && mtp.loaded) mtp_catchup_for_live_resume(resume);
             } else if (resume == pc_snap.pos && (!need_mtp || pc_snap.mtp_valid)) {
