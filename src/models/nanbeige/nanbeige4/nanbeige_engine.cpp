@@ -450,7 +450,11 @@ struct NanbeigeEngine final : Engine {
     uint32_t vocab() const override { return uint32_t(cfg.vocab); }
     uint32_t eos() const override { return tok_.eos_id(); }
     uint32_t context() const override { return context_; }
-    size_t kv_token_bytes() const override { return size_t(cfg.loops) * size_t(cfg.layers) * size_t(cfg.kv_heads * cfg.head_dim) * 4; }
+    EngineMemory memory_report() const override {
+        EngineMemory m;
+        m.kv_token = size_t(cfg.loops) * size_t(cfg.layers) * size_t(cfg.kv_heads * cfg.head_dim) * 4;
+        return m;
+    }
 };
 }  // namespace
 

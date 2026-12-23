@@ -1887,8 +1887,13 @@ void MuseEngine::synchronize() {
     host_stage_busy_ = false;
 }
 
-size_t MuseEngine::kv_token_bytes() const {
-    return (context_ > 0 && kv_total_bytes_ > 0) ? (kv_total_bytes_ / size_t(context_)) : 0u;
+EngineMemory MuseEngine::memory_report() const {
+    EngineMemory m;
+    m.kv_token = context_ > 0 ? kv_total_bytes_ / size_t(context_) : 0u;
+    m.kv_device = kv_total_bytes_;
+    m.placed_embed = embd_host_bytes_;
+    m.placeable_embed = embd_vram_bytes_;
+    return m;
 }
 
 #ifndef TQLLM_MUSE_HAS_INPUT

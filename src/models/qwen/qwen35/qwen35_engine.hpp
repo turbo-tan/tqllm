@@ -208,13 +208,16 @@ public:
     // ignore_eos: decode to max_tokens through end-of-sequence tokens (no token id is UINT32_MAX)
     void set_ignore_eos(bool on) override { stop_ = on ? UINT32_MAX : eos_; }
     uint32_t context() const override { return context_; }
-    size_t kv_token_bytes() const override { return size_t(nslots) * kv_pool_layers() * size_t(kv_row_bytes(true) + kv_row_bytes(false)); }
-    size_t kv_host_bytes() const override { return kv_pool ? kv_pool->bytes(KvTier::host) : 0; }
-    size_t kv_device_bytes() const override { return kv_pool ? kv_pool->bytes(KvTier::device) : 0; }
-    size_t host_placed_bytes(bool head) const override { return head ? placed_head_b : placed_embed_b; }
-    size_t host_placeable_bytes(bool head) const override { return head ? placeable_head_b : placeable_embed_b; }
+    EngineMemory memory_report() const override {
+        EngineMemory m;
+        m.kv_token = size_t(nslots) * kv_pool_layers() * size_t(kv_row_bytes(true) + kv_row_bytes(false));
+        if (kv_pool) m.kv_host = kv_pool->bytes(KvTier::host), m.kv_device = kv_pool->bytes(KvTier::device);
+        if (kv_mem) m.kv_round = size_t(nslots) * kv_pool_layers() * 2 * kv_mem->granule();
+        m.placed_head = placed_head_b, m.placed_embed = placed_embed_b;
+        m.placeable_head = placeable_head_b, m.placeable_embed = placeable_embed_b;
+        return m;
+    }
     size_t placed_head_b = 0, placed_embed_b = 0, placeable_head_b = 0, placeable_embed_b = 0;
-    size_t kv_round_bytes() const override { return kv_mem ? size_t(nslots) * kv_pool_layers() * 2 * kv_mem->granule() : 0; }
     // TqCache compaction: the next 8K block at cmp_pos is fully in host memory and there are enough recent queries
     bool kv_idle_pending() const override { return !opt.kv_compact_turn && cmp_pending(); }
     bool cmp_pending() const;

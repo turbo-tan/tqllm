@@ -357,6 +357,10 @@ void Qwen35Engine::load_lora(const GgufFile * f) {
             int l = -1;
             const LoraTarget tg = layer_target(name, l);
             if (l < 0) throw std::invalid_argument(label + ": " + name + " is not a layer matrix of this model");
+            // sizes over every rank's matrices, so all ranks agree on the scratch buffer and the log line
+            rlo = std::min(rlo, t.rank), rhi = std::max(rhi, t.rank);
+            lora_cmax = std::max(lora_cmax, t.cols);
+            if (l < int(cfg.layers) && !lr_.owns(l)) continue;  // --split layer: another rank's layer
             const Layer & L = layer[size_t(l)];
             const Mat * m = target_mat(L, tg);
             // the verify path runs the linear-attention input projections only from the one [qkv | z | beta | alpha] stack
@@ -414,8 +418,6 @@ void Qwen35Engine::load_lora(const GgufFile * f) {
                 p.a16 = upload(ah.data(), ah.size() * 2); p.b16 = upload(bh.data(), bh.size() * 2);
             }
             lora_of[m].push_back(std::move(p));
-            rlo = std::min(rlo, t.rank), rhi = std::max(rhi, t.rank);
-            lora_cmax = std::max(lora_cmax, t.cols);
         }
         int values = 0;
         if (is_mode) {  // the mode's own small tensors: the engine switches the GDN output norm per slot
@@ -427,6 +429,7 @@ void Qwen35Engine::load_lora(const GgufFile * f) {
                     std::string(kind) != "ssm_norm.weight" || cfg.full[size_t(l)])
                     throw std::invalid_argument(label + ": its own " + kv.first +
                                                 ": this engine switches only the linear-attention output norms (ssm_norm) per mode");
+                if (!lr_.owns(l)) continue;  // --split layer: another rank's layer
                 Layer & L = layer[size_t(l)];
                 if (L.gnorm_alt) throw std::invalid_argument(label + ": another mode already has its own " + kv.first);
                 if (basis_ == Basis::Tq3Rot32)

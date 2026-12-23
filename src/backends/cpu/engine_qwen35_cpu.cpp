@@ -321,9 +321,11 @@ public:
     std::string kernels() const override {
         return "cpu-simd(avx2-fma-f16c,tqvrm-split4,threads=" + std::to_string(pool_.threads()) + ")";
     }
-    size_t kv_token_bytes() const override {
-        return static_cast<size_t>(n_slots_) * static_cast<size_t>(n_attn_layers_) *
-               static_cast<size_t>(kv_heads_ * hd_) * 2u * sizeof(uint16_t);
+    EngineMemory memory_report() const override {
+        EngineMemory m;
+        m.kv_token = static_cast<size_t>(n_slots_) * static_cast<size_t>(n_attn_layers_) *
+                     static_cast<size_t>(kv_heads_ * hd_) * 2u * sizeof(uint16_t);
+        return m;
     }
 
     void select_slot(int s) override {

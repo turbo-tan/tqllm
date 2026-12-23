@@ -40,6 +40,18 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     void set_ignore_eos(bool b) override { o << "ignore_eos " << b << '\n'; }
     void set_continuation(int c) override { o << "continuation " << c << '\n'; }
     int slots() const override { return 4; }
+    int lora_count() const override { return 2; }
+    void set_lora(const std::vector<float> & s) override {
+        if (s.size() != 2) throw std::invalid_argument("LoRA: wrong number of scales");
+        o << "lora " << s[0] << ' ' << s[1] << '\n';
+    }
+    std::string kernels() const override { return "test-kernels"; }
+    tqllm::EngineMemory memory_report() const override {
+        tqllm::EngineMemory m;
+        m.kv_token = 1, m.kv_host = 2, m.kv_device = 3, m.kv_round = 4;
+        m.placed_head = 5, m.placed_embed = 6, m.placeable_head = 7, m.placeable_embed = 8;
+        return m;
+    }
     void select_slot(int s) override { o << "slot " << s << '\n'; }
     int lend_device_memory(size_t bytes) override { loan_bytes = bytes; return 2; }
     void return_device_memory() noexcept override { ++returned_loans; }
@@ -118,6 +130,15 @@ int main() {
     r0.set_penalties(1.1f, 0.2f);
     r0.set_ignore_eos(true);
     r0.set_continuation(2);
+    check(r0.lora_count() == 2, "adapters of a split engine are counted");
+    r0.set_lora({0.5f, 0.f});
+    bool lora_threw = false;
+    try { r0.set_lora({1.f}); } catch (const std::invalid_argument &) { lora_threw = true; }
+    check(lora_threw, "a wrong number of LoRA scales is refused, the link stays up");
+    check(r0.kernels() == "test-kernels", "kernel names of a split engine");
+    const tqllm::EngineMemory mem = r0.memory_report();
+    check(mem.kv_token == 1 && mem.kv_host == 2 && mem.kv_device == 3 && mem.kv_round == 4 && mem.placed_head == 5 &&
+          mem.placed_embed == 6 && mem.placeable_head == 7 && mem.placeable_embed == 8, "memory report of a split engine");
     r0.select_slot(3);
     const float rows[4] = {};
     r0.set_prompt_images({{2, 3, 2, rows, 123}, {40, 1, 4, rows, 456}});

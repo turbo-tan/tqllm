@@ -460,11 +460,8 @@ struct MuseEngine final : Engine {
     uint32_t vocab() const override { return hp.vocab_size; }
     uint32_t eos() const override { return tok_.eos_id(); }
     uint32_t context() const override { return context_; }
-    size_t kv_token_bytes() const override;
-    size_t kv_device_bytes() const override { return kv_total_bytes_; }
-    // Single-table host-RAM / per-GPU VRAM embedding size (head offload is not wired on Muse).
-    size_t host_placed_bytes(bool head) const override { return head ? 0u : embd_host_bytes_; }
-    size_t host_placeable_bytes(bool head) const override { return head ? 0u : embd_vram_bytes_; }
+    // Embedding sizes: single-table host RAM / per-GPU VRAM (head offload is not wired on Muse).
+    EngineMemory memory_report() const override;
     // KV bytes the format and context call for (logical plane sizes), independent of VMM rounding and what is mapped now
     size_t kv_planned_bytes() const { return kv_planned_bytes_; }
 };

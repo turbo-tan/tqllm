@@ -22,6 +22,18 @@ struct ByteChannel {
     virtual void shutdown() noexcept {}
 };
 
+// What a loaded engine reports about its memory, in bytes; 0: does not apply or unknown. The context fit (--fit) reads it.
+struct EngineMemory {
+    size_t kv_token = 0;         // K/V of one position, all slots
+    size_t kv_host = 0;          // K/V in host memory (the --kv-host tail)
+    size_t kv_device = 0;        // K/V in device memory (pool pages incl. granule rounding)
+    size_t kv_round = 0;         // most device memory a host tail rounds up (mapping granules)
+    size_t placed_head = 0;      // device bytes this load moved to host memory: LM head
+    size_t placed_embed = 0;     // and token embeddings
+    size_t placeable_head = 0;   // device bytes the int8 LM head would free in host memory (0: on host already)
+    size_t placeable_embed = 0;  // and the token embeddings
+};
+
 struct Engine {
     virtual ~Engine() = default;
     virtual bool available() const noexcept { return true; }
@@ -195,15 +207,7 @@ struct Engine {
     virtual uint32_t vocab() const = 0;
     virtual uint32_t eos() const = 0;
     virtual uint32_t context() const = 0;
-    virtual size_t kv_token_bytes() const { return 0; }  // KV bytes of one position, all slots (0: not a KV-store engine)
-    virtual size_t kv_host_bytes() const { return 0; }   // KV bytes in host memory (the --kv-host tail)
-    virtual size_t kv_device_bytes() const { return 0; } // KV bytes in device memory (pool pages incl. granule rounding)
-    virtual size_t kv_round_bytes() const { return 0; }  // most device memory a host tail rounds up (mapping granules)
-    // device bytes this load moved to host memory for the LM head (head true) / token embeddings (the fit's placement)
-    virtual size_t host_placed_bytes(bool head) const { (void)head; return 0; }
-    // device bytes the int8 LM head (head true) / token embeddings would free in host memory, where this load keeps them on
-    // the device (0: on host already, or unknown); the fit computes a measuring load's free memory from them
-    virtual size_t host_placeable_bytes(bool head) const { (void)head; return 0; }
+    virtual EngineMemory memory_report() const { return {}; }
     virtual bool kv_idle_pending() const { return false; }  // TqCache compaction work is waiting (call kv_idle_step when idle)
     virtual bool kv_idle_step() { return false; }           // compacts one old block; true while more is pending
 };

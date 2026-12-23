@@ -392,7 +392,7 @@ struct Ds41Cuda final : Engine {
     uint32_t vocab() const override { return cfg.vocab; }
     uint32_t eos() const override { return eos_id; }
     uint32_t context() const override { return capacity; }
-    size_t kv_device_bytes() const override;
+    EngineMemory memory_report() const override;
 
     const Ds41Config cfg;
     const uint32_t capacity;
