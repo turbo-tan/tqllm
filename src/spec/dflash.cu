@@ -500,7 +500,8 @@ namespace {
 // log p(c | parent's candidate) = softmax of score[d][parent cand][.] (d == 1: the anchor row 0). Writes the verify
 // block: tok[0] = anchor, then budget nodes parent-before-child, with parents and depths.
 __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget,
-                              uint32_t * tok, int * par, int * dep, float inv_temp, float min_prob) {
+                              uint32_t * tok, int * par, int * dep, float inv_temp, float min_prob,
+                              float * path_prob, uint32_t * chain_tok, float * chain_prob) {
     if (threadIdx.x || blockIdx.x) return;
     constexpr int MAXN = 16, POOL = 256;
     // Shared memory, not the stack: CUDA reserves a kernel's stack for every thread the GPU can hold, so 4 KB here took
@@ -508,8 +509,13 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
     __shared__ float nlp[MAXN], plp[POOL];
     __shared__ int ncand[MAXN], ndep[MAXN], pd[POOL], pc[POOL], pp[POOL];
     int np = 0, n = 1;
-    tok[0] = *anchor, par[0] = -1, dep[0] = 0, nlp[0] = 0.f, ncand[0] = 0, ndep[0] = 0;
-    for (int i = 1; i <= budget && i < MAXN; ++i) dep[i] = -1;
+    const uint32_t anc = *anchor;
+    tok[0] = anc, par[0] = -1, dep[0] = 0, nlp[0] = 0.f, ncand[0] = 0, ndep[0] = 0;
+    if (path_prob) path_prob[0] = 1.f;
+    for (int i = 1; i <= budget && i < MAXN; ++i) {
+        dep[i] = -1;
+        if (path_prob) path_prob[i] = 0.f;
+    }
     auto push = [&](int node) {
         const int d = ndep[node] + 1;
         if (d >= B) return;
@@ -524,7 +530,7 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
             pd[np] = d, pc[np] = k, pp[np] = node;
         }
     };
-    push(0);
+    if (budget > 0) push(0);
     const float log_min = min_prob > 0.f ? logf(min_prob) : -1e30f;
     while (n < budget + 1 && n < MAXN && np > 0) {
         int b = -1;
@@ -533,8 +539,29 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
         if (n >= 2 && plp[b] < log_min) break;
         tok[n] = idx[pd[b] * 16 + pc[b]], par[n] = pp[b], dep[n] = pd[b];
         nlp[n] = plp[b], ncand[n] = pc[b], ndep[n] = pd[b];
+        if (path_prob) path_prob[n] = expf(plp[b]);
         --np, plp[b] = plp[np], pd[b] = pd[np], pc[b] = pc[np], pp[b] = pp[np];
         push(n++);
+    }
+    if (chain_tok || chain_prob) {
+        const int max_c = (budget < B - 1) ? budget : (B - 1);
+        if (chain_tok) chain_tok[0] = anc;
+        if (chain_prob) chain_prob[0] = 1.f;
+        int pred = 0;
+        float cum_lp = 0.f;
+        for (int d = 1; d <= max_c && d < MAXN; ++d) {
+            const float * row = score + (int64_t(d) * 16 + pred) * 16;
+            int best = 0;
+            for (int k = 1; k < 16; ++k)
+                if (row[k] > row[best]) best = k;
+            const float mx = row[best];
+            float z = 0.f;
+            for (int k = 0; k < 16; ++k) z += expf((row[k] - mx) * inv_temp);
+            cum_lp += -logf(z);
+            if (chain_tok) chain_tok[d] = idx[d * 16 + best];
+            if (chain_prob) chain_prob[d] = expf(cum_lp);
+            pred = best;
+        }
     }
 }
 // Greedy chain through the DFlash2 lattice (dflash_draft_batch's host chain, on the device): tok[i - 1], i = 1..want,
@@ -644,8 +671,10 @@ void dflash_pack_drafts(uint32_t anchor, const uint32_t * tok, int want,
 }
 
 void dflash_tree(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget, uint32_t * tok,
-                 int * par, int * dep, cudaStream_t s, float inv_temp, float min_prob) {
-    dflash_tree_k<<<1, 32, 0, s>>>(idx, score, anchor, B, budget, tok, par, dep, inv_temp, min_prob);
+                 int * par, int * dep, cudaStream_t s, float inv_temp, float min_prob,
+                 float * path_prob, uint32_t * chain_tok, float * chain_prob) {
+    dflash_tree_k<<<1, 32, 0, s>>>(idx, score, anchor, B, budget, tok, par, dep, inv_temp, min_prob,
+                                   path_prob, chain_tok, chain_prob);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("dflash_tree: ") + cudaGetErrorString(e));
 }

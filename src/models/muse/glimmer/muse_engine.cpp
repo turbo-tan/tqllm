@@ -251,10 +251,6 @@ void MuseEngine::cleanup_cuda() {
         cudaFreeHost(h_tree_path_);
         h_tree_path_ = nullptr;
     }
-    if (h_tree_kv_descs_) {
-        cudaFreeHost(h_tree_kv_descs_);
-        h_tree_kv_descs_ = nullptr;
-    }
     if (h_dfl_tok_) {
         cudaFreeHost(h_dfl_tok_);
         h_dfl_tok_ = nullptr;
@@ -311,6 +307,7 @@ void MuseEngine::cleanup_cuda() {
         d.d_tree_anc = Buf{};
         d.d_tree_path = Buf{};
         d.d_tree_kv_descs = Buf{};
+        d.tree_kv_descs_slot = -1;
         d.gemm_w = Buf{};
         d.gemm_c = Buf{};
         d.part = Buf{};
@@ -841,8 +838,6 @@ void MuseEngine::allocate() {
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), 2u * size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
-    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_kv_descs_),
-                      std::max<size_t>(1u, size_t(hp.n_layer)) * sizeof(mk::MuseTreeKvDesc)));
     if (W == 1 && slots_ == 1 && H >= 256 && H <= 8192 && (H % 256) == 0 && has_mma_m16n8() &&
         head_.p && head_.type == GGML_FQ4 && head_.layout == 0u) {
         ScopedRank sr0(*this, 0);

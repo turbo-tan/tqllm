@@ -5,6 +5,7 @@
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
 #include "dflash2_drafter.hpp"
+#include "dflash_tree_policy.hpp"
 #include "engine.hpp"
 #include "fp8_gemm.cuh"
 #include "graph_runner.hpp"
@@ -135,6 +136,7 @@ struct DevCtx {
     Buf xh, gemm_w, gemm_c, part, dpos;
     Buf fq4_xt, fq4_meta;
     Buf d_tree_dep, d_tree_anc, d_tree_path, d_tree_kv_descs;
+    int tree_kv_descs_slot = -1;
     std::unique_ptr<tqllm_cuda::Int8Gemm> i8;
     std::unique_ptr<tqllm_cuda::Fp8Gemm> fp8;
     std::vector<std::unique_ptr<tqllm_cuda::Nvfp4LtMeta>> lt_meta;
@@ -235,12 +237,9 @@ struct MuseEngine final : Engine {
     bool verify_amax_mapped_ready_ = false;
     bool tree_verify_ = false;
     bool tree_enabled_ = false;
-    int tree_budget_ = 15;
-    float tree_min_prob_ = 0.0f;
     int * h_tree_dep_ = nullptr;  // [2][kMaxVerifyN]: node depths, node parents (d_tree_dep the same)
     uint16_t * h_tree_anc_ = nullptr;
     int * h_tree_path_ = nullptr;
-    mk::MuseTreeKvDesc * h_tree_kv_descs_ = nullptr;
     void * h_tp_proj_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
     void * h_tp_amax_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
     void * h_tp_q16_[2][2]{{nullptr, nullptr}, {nullptr, nullptr}};
@@ -279,6 +278,7 @@ struct MuseEngine final : Engine {
         bool cut = false;
         std::mt19937_64 rng{0};
         Dflash2WidthPolicy width_policy;
+        Dflash2TreePolicy tree_policy;
         std::vector<PendingImage> mm_pending;
     };
     std::vector<SlotState> slot_;
@@ -306,6 +306,7 @@ struct MuseEngine final : Engine {
     int max_drafts_ = 0;
     int batch_exact_col_cap_ = 64;
     bool fixed_drafts_ = false;
+    bool env_draft_cap_ = false;
     bool skip_feat_tap_ = false;
     int feat_rows_ = 0;
     bool capture_feat_ = true;
@@ -365,6 +366,7 @@ struct MuseEngine final : Engine {
     void copy_rank_to_rank(int src_r, const void * src_ptr, int dst_r, void * dst_ptr, size_t bytes);
     void gather_remote_dflash_features(int n);
     void open_drafter(const std::string & path);
+    uint64_t graph_warmup_capture_count() const;
     Dflash2Drafter::EmbedFn dfl_embed();
     Dflash2Drafter::HeadFn dfl_head();
     Dflash2Drafter::HeadTopkFn dfl_head_topk_nvf4();

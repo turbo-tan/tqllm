@@ -2,10 +2,12 @@
 // TensorFold-style best-first tree, with the score knobs the tree sweeps use. No CUDA, no MLX.
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "dflash_tree_policy.hpp"
 #include "draft_tree.hpp"
 
 namespace {
@@ -259,7 +261,116 @@ void test_dspine_dense_lattice() {
     expect(tree.parents==std::vector<int32_t>{-1,0,0},"DSpine tree preserves parent links");
 }
 
+void test_dflash_tree_policy() {
+    using tqllm::Dflash2TreeDecision;
+    using tqllm::Dflash2TreePolicy;
+
+    Dflash2TreePolicy pol;
+    pol.begin(512);
+
+    float low_p[16]{1.0f, 0.50f, 0.20f, 0.25f, 0.12f, 0.10f, 0.12f, 0.08f,
+                    0.02f, 0.02f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f, 0.01f};
+    float high_p[16]{1.0f, 0.90f, 0.85f, 0.80f, 0.75f, 0.70f, 0.65f, 0.60f,
+                     0.55f, 0.50f, 0.45f, 0.40f, 0.35f, 0.30f, 0.25f, 0.20f};
+
+    // 1. Cold-start probing with real warmup -> capture -> replay exclusion (ms <= 0 excluded).
+    const Dflash2TreeDecision p0 = pol.choose(low_p, 16, nullptr, 0, 24, 16);
+    expect(p0.n == 16 && p0.use_tree, "tree_policy: cold probe starts with wide bucket 16");
+    pol.record(16, 0.0, true);  // warmup
+    pol.record(16, 0.0, true);  // graph capture
+    expect(!pol.has_time(16), "tree_policy: warmup and capture steps do not pollute timing");
+    pol.record(16, 35.0, true);  // steady-state replay
+    expect(pol.has_time(16), "tree_policy: first replay records wide timing");
+
+    const Dflash2TreeDecision p1 = pol.choose(low_p, 16, nullptr, 0, 24, 16);
+    expect(p1.n == 8 && p1.use_tree, "tree_policy: cold probe next measures narrow bucket 8");
+    pol.record(8, 0.0, true);   // warmup
+    pol.record(8, 0.0, true);   // graph capture
+    pol.record(8, 28.0, true);  // steady-state replay
+    expect(pol.has_time(8), "tree_policy: first replay records narrow timing");
+    // Probe steps must not bias wide_ema before steady-state selection begins.
+    expect(pol.preferred_chain_width(15) == 15, "tree_policy: probe steps do not bias wide_ema");
+
+    // 2. Steep 3090-like timing (28 ms @ n=8 vs 35 ms @ n=16): low-prob prose picks <= 8, high-prob code picks 16.
+    const Dflash2TreeDecision d_low = pol.choose(low_p, 16, nullptr, 0, 24, 16);
+    expect(d_low.use_tree && d_low.n <= 8, "tree_policy: low-prob tail stays inside narrow NCOL=8 regime");
+    const Dflash2TreeDecision d_high = pol.choose(high_p, 16, nullptr, 0, 24, 16);
+    expect(d_high.use_tree && d_high.n == 16, "tree_policy: high-prob tail expands to wide n=16");
+
+    // 3. Tile-boundary chain comparison: evaluates all eligible buckets (incl. intermediate n=12) vs branching tree.
+    const Dflash2TreeDecision d_tile_hi = pol.choose(high_p, 16, high_p, 16, 6, 16);
+    expect(!d_tile_hi.use_tree && d_tile_hi.n == 16, "tree_policy: high-prob tile boundary picks tile-crossing chain");
+    {
+        Dflash2TreePolicy mid12;
+        mid12.begin(512);
+        mid12.record(8, 28.0, true);
+        mid12.record(12, 30.0, true);
+        mid12.record(16, 35.0, true);
+        const Dflash2TreeDecision d12 = mid12.choose(high_p, 16, high_p, 16, 6, 16);
+        expect(!d12.use_tree && d12.n == 12, "tree_policy: tile-crossing chain evaluates intermediate bucket 12");
+    }
+    float ch_lo[16]{1.0f, 0.50f, 0.25f, 0.12f, 0.05f, 0.02f, 0.01f, 0.005f,
+                    0.002f, 0.001f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const Dflash2TreeDecision d_tile_lo = pol.choose(low_p, 16, ch_lo, 16, 6, 16);
+    expect(d_tile_lo.use_tree && d_tile_lo.n == 6, "tree_policy: low-prob tile_rem=6 keeps branching 6-node tree");
+    expect(Dflash2TreePolicy::draft_budget_for(14, false) == 11 &&
+               Dflash2TreePolicy::draft_budget_for(14, true) == 14 &&
+               Dflash2TreePolicy::draft_budget_for(2, false) == 2,
+           "tree_policy: draft_budget_for buckets automatic tails while honoring explicit caps and sub-4 tails");
+
+    // 4. Flat GB10-like timing (74 ms @ n=8 vs 77 ms @ n=16): even modest tail expands to n=16.
+    Dflash2TreePolicy flat;
+    flat.begin(512);
+    flat.record(16, 77.0, true);
+    flat.record(8, 74.0, true);
+    float mid_p[16]{1.0f, 0.55f, 0.25f, 0.25f, 0.15f, 0.12f, 0.10f, 0.08f,
+                    0.07f, 0.06f, 0.05f, 0.04f, 0.04f, 0.03f, 0.03f, 0.02f};
+    const Dflash2TreeDecision d_flat = flat.choose(mid_p, 16, nullptr, 0, 24, 16);
+    expect(d_flat.use_tree && d_flat.n == 16, "tree_policy: flat timing ratio chooses wide n=16 on modest tail");
+
+    // 5. Automatic chain & tree picks stay strictly inside {4, 6, 8, 12, 16}, while explicit caps are honored.
+    const Dflash2TreeDecision d_auto13 = pol.choose(high_p, 13, high_p, 13, 4, 13, /*explicit_cap=*/false);
+    expect(!d_auto13.use_tree && d_auto13.n == 12, "tree_policy: auto chain snaps non-bucket 13 to bucket 12");
+    expect(pol.preferred_chain_width(12, false) == 11, "tree_policy: auto fallback snaps max_n=13 to bucket 12");
+    const Dflash2TreeDecision d_cap13 = pol.choose(high_p, 13, high_p, 13, 4, 13, /*explicit_cap=*/true);
+    expect(!d_cap13.use_tree && d_cap13.n == 13, "tree_policy: explicit cap honors non-bucket chain 13");
+    const Dflash2TreeDecision d_cap5 = pol.choose(high_p, 5, nullptr, 0, 24, 5, /*explicit_cap=*/true);
+    expect(d_cap5.n == 5 && d_cap5.use_tree, "tree_policy: explicit non-bucket draft-max cap 5 is honored");
+    expect(pol.preferred_chain_width(4, true) == 4, "tree_policy: explicit fallback cap 4 is honored");
+    for (int trem : {5, 7, 10, 14}) {
+        const Dflash2TreeDecision db = pol.choose(high_p, 16, nullptr, 0, trem, 16, false);
+        const bool in_bucket = (db.n == 4 || db.n == 6 || db.n == 8 || db.n == 12 || db.n == 16);
+        expect(db.use_tree && in_bucket && db.n <= trem, "tree_policy: non-bucket tile_rem stays in strict buckets");
+    }
+
+    // 6. Linear best-first tree detection + narrow prose streak + close-context prior inheritance.
+    int lin_par[16]{-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+    int lin_dep[16]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    expect(Dflash2TreePolicy::prefix_is_chain(lin_par, lin_dep, 16), "tree_policy: linear prefix detected as chain");
+    for (int i = 0; i < 6; ++i) pol.record(8, 28.0, true);
+    expect(pol.preferred_chain_width(15) == 7, "tree_policy: narrow prose streak sets tile-fallback chain width to 7");
+    pol.begin(600);
+    expect(pol.has_time(8) && pol.has_time(16), "tree_policy: nearby context inherits timing priors");
+    expect(pol.estimate_ms(8) < pol.estimate_ms(16), "tree_policy: inherited priors preserve ordering");
+
+    // 7. Distant context jump drops stale short-context priors; sustained latency increase converges (no lockout).
+    pol.begin(65536);
+    expect(!pol.has_time(8) && !pol.has_time(16), "tree_policy: distant context jump does not inherit stale prior");
+    pol.record(16, 20.0, true);
+    for (int i = 0; i < 20; ++i) pol.record(16, 80.0, true);
+    expect(pol.estimate_ms(16) > 65.0, "tree_policy: clamped outliers allow genuine latency jump to converge");
+
+    // 8. Degenerate / NaN inputs stay safe and bounded.
+    float bad_p[16];
+    for (float & v : bad_p) v = std::numeric_limits<float>::quiet_NaN();
+    const Dflash2TreeDecision d_nan = pol.choose(bad_p, 16, bad_p, 16, 16, 16);
+    expect(d_nan.n >= 2 && d_nan.n <= 16, "tree_policy: NaN probabilities produce a valid bucket");
+    const Dflash2TreeDecision d_zero = pol.choose(nullptr, 1, nullptr, 0, 1, 1);
+    expect(d_zero.n == 1 && !d_zero.use_tree, "tree_policy: degenerate n=1 returns {1, false}");
+}
+
 int main() {
+    test_dflash_tree_policy();
     test_dspine_dense_lattice();
     test_chain_follows_the_unary_argmax();
     test_best_first_builds_the_expected_tree();
