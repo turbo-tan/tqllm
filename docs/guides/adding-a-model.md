@@ -52,14 +52,14 @@ Who uses each part today, and which tests cover it: [shared runtime parts](../AR
 The rule is [AGENTS.md](../../AGENTS.md#rules) rule 19: share on proof, not on resemblance.
 
 - **Same math, same data layout, same limits** as an existing part: use it. If it lacks a hook or a size you need, extend it
-  and show that its other users keep their output and speed
+  and show that its other users keep their output and lose no speed
   ([what to show](../../AGENTS.md#changing-a-shared-part)).
 - **Anything of these differs** (a fused norm with another reduction order, another RoPE variant, another K/V layout):
   write the kernel in your model folder. An existing one may be your starting point. This is the right place, not a debt.
 - **A switch per model inside a shared kernel** means that the models do not share it. Share the smaller piece that is
   really equal, or nothing.
 - When a second model turns out to need the same kernel, move it down to `src/core` or its component in a pull request of
-  its own, with both models' tests.
+  its own that moves both models onto it, with both models' tests.
 
 ## Before the first PR
 

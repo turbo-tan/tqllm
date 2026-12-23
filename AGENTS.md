@@ -47,8 +47,8 @@ models). Other models and hardware: [docs/SUPPORTED.md](docs/SUPPORTED.md), [Mac
    `--list` shows the model catalog and downloads with a sha256 check).
 
 If it fails: no GPU in the container -> install the NVIDIA Container Toolkit; out of memory -> a smaller file or a
-smaller `CONTEXT`; a GPU older than RTX 30 cannot use the Docker image (a Tesla V100 runs some models from a
-[source build](docs/guides/quickstart.md#native-build)).
+smaller `CONTEXT`; a GPU older than RTX 30 cannot use the Docker image. A Tesla V100 runs the models whose row in
+[docs/SUPPORTED.md](docs/SUPPORTED.md) names it, from a [source build](docs/guides/quickstart.md#native-build).
 
 ### Recommended settings per model
 
@@ -197,7 +197,7 @@ the NOTICE or presents tqLLM's work as its own is declined: no merge, no listing
     and docs that ship. Run `tools/lint.sh` before every commit (install the hook once:
     `git config core.hooksPath tools/dev/hooks`).
 19. **Share on proof, not on resemblance.** Code becomes a shared part only when at least two real users have the same math,
-    the same data layout and the same limits, and moving them onto it leaves the output and speed of each unchanged.
+    the same data layout and the same limits, and each of them keeps the same output and loses no speed on it.
     - A kernel that is specific to one architecture stays in that model's folder. That is correct, not debt. Reduction
       order, rounding, tie-breaks, RoPE variant, K/V layout and candidate masks count as math and layout: two kernels
       that look alike but differ there are two kernels.
@@ -207,8 +207,16 @@ the NOTICE or presents tqLLM's work as its own is declined: no merge, no listing
 
 ### Changing a shared part
 
-A change for one model must not change another model's output or speed unnoticed. Find the users with
-`git grep -l '"routed_work.hpp"' src` (your file's name), then show in the pull request:
+A change for one model must not change another model's output or speed unnoticed. First find every engine that uses the part:
+
+- Start from the "Used by" column of the [shared runtime parts](docs/ARCHITECTURE.md#shared-runtime-parts).
+- Check it with `git grep -l '"tq3_expert_cache.hpp"' src` (your file's name; for a `.cu` or `.cpp`, the header that declares
+  what you change). One search finds direct includes only: repeat it for every header outside `src/models` that it returns,
+  until no new one appears. Example: GLM and MiniMax reach `tq3_expert_cache.hpp` only through `stacked_experts.hpp`.
+- Weight and K/V formats are reached through their registry, so no include shows it: every engine that can load the format
+  is a user.
+
+Then show in the pull request:
 
 1. the part's own test, and the engine tests of **every** engine that uses it, not only the one you work on
    ([which tests](docs/ARCHITECTURE.md#tests-per-engine));
@@ -216,7 +224,8 @@ A change for one model must not change another model's output or speed unnoticed
    both builds from one session on the same GPU. A numeric change on purpose says so and shows KLD per engine;
 3. what you could not run, by engine and GPU: a maintainer runs it before the merge.
 
-Moving a model onto a shared part is a change of its own, one model per pull request, without other changes in it.
+A pull request that creates a shared part moves its first two users onto it, or moves one and names the second, which follows
+directly. After that, one model per pull request. Such a pull request holds no other changes.
 
 ## Working on the code
 
@@ -247,13 +256,17 @@ ctest --test-dir build -R 'decode-rules|prefill-plan'      # one area
 
 **A skipped test is not a passed test.** Tests skip on a card that lacks a feature (exit 77) or when a model file is not
 set. List every skipped test by name, with the reason, in the pull request. `ctest` names the exit-77 skips at the end of
-its run; a Python test that leaves cases out says `skipped=N` only in its full output (`ctest -V`).
+its run. A test that leaves out only some of its cases counts as passed and says so only in its full output (Python:
+`skipped=N`; C++: a line with `skipped`), which `ctest -V` prints.
 
 ### Gates (before a merge that touches GPU code or a release)
 
 - **Merge gate**: `tools/gate.sh --build build --env-file FILE` runs the full ctest with the model files set (variables in
   `tools/gate.env.example`) and prints a record line. It fails when a test fails, or when one of the model tests it knows
-  did not run with its model. It does not fail on other skips: find them in `build/gate/ctest.log` and list them.
+  did not run with its model. It does not fail on other skips, so list them yourself. `build/gate/ctest.log` names the
+  tests that skipped as a whole. For cases left out inside a passed test, search `build/gate/junit.xml` for `skipped`; it
+  keeps only the first 1 KB of a passed test's output, so run the tests it marks `output was removed` again with
+  `ctest -V -R` and the same model variables.
 - **Exactness**: `tools/rc_gate.py --old OLD/tqserve --new NEW/tqserve ...` sends the same greedy prompts to both builds;
   the new text must equal the old byte for byte (compare md5 of the replies), and `--np-check N` checks that each of N
   concurrent answers equals its `--np 1` answer. A change that is not meant to be exact says so and shows KLD and a
@@ -291,8 +304,9 @@ reference, a serve smoke test.
 What the code does not do yet ([details](docs/ARCHITECTURE.md#not-shared-yet)). Do not copy these; a pull request that fixes
 one removes it here.
 
-- `tests/layering_allowlist.txt` has 16 rows; 15 are includes of `qwen35_kernels.cuh` / `qwen2_kernels.cuh`, mostly by
-  weight and K/V formats whose kernels are still declared there. The list may only shrink: the test fails on a new
+- `tests/layering_allowlist.txt` has 16 rows. In 13, a weight or K/V format includes `qwen35_kernels.cuh` or
+  `qwen2_kernels.cuh`, where its kernels are still declared; in 2, qwen35 includes `qwen2_kernels.cuh` (against rule 2); in 1,
+  `src/core/gguf_mapped.cpp` includes `dequant.hpp` (against rule 1). The list may only shrink: the test fails on a new
   violation and on a row that no longer applies.
 - Rule 4: only qwen35, glm5next, ds41 and nemochonk hold a `KvStore`. Rule 5: qwen4exp picks its dense projection kernels
   itself (`fn_checkpoint.hpp`). Rule 6: Inkling-2 and qwen35moe keep their experts without `MixedExpertCache`.
