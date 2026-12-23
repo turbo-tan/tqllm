@@ -57,9 +57,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   uses blocks of the widest size.
 
 ### Fixed
-- **Qwen4-35B / Flash-Next: saved chats work on PCs with 32 GB of RAM or less.** `--prompt-cache` always kept 10 GB of RAM free, so with a
-  model loaded such a PC saved nothing and read a chat again from the start when you went back to it. The reserve now follows the PC's RAM
-  (a sixth of it, 10 GB at most below 80 GB); from 60 GB of RAM nothing changes.
+- **Qwen4-35B / Flash-Next: saved chats work on PCs with less than 60 GB of RAM.** `--prompt-cache` always kept 10 GB of RAM free, so with a
+  model loaded a 32 GB PC saved nothing and read a chat again from the start when you went back to it. The reserve now follows the PC's RAM
+  (a sixth of it below 60 GB); from 60 GB on nothing changes. RTX 5060 Ti with 32 GB of RAM: back to a 50K chat in 1.1 s, before 20.5 s.
 - **Qwen4-35B: the captured decode steps are kept between requests again** (#441). With one user, the engine dropped them after every request because empty
   K/V pages counted as rows in system RAM, so each short request captured them again. A short prompt now also
   keeps the buffers those steps use. 12 short requests in a row on an RTX 3090: 5.0 s before, 4.1 s now, same text.
