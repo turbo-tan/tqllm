@@ -39,4 +39,49 @@ inline uint32_t muse_continuation_prefix_reuse(const std::vector<uint32_t> & hel
     return static_cast<uint32_t>(i);
 }
 
+// A K/V ring holds the last `ring` of `written` positions. It can continue after position `keep` when the `window`
+// positions before `keep` are still in it. ring <= 0: no ring, every position is kept.
+inline bool muse_window_serves(uint32_t keep, uint32_t written, int ring, int window) {
+    return ring <= 0 || written <= uint32_t(ring) || (written >= keep && uint64_t(written - keep) + uint64_t(window) <= uint64_t(ring));
+}
+
+// One K/V ring of a slot: its size, the window attention reads, and how many positions its host copy had seen (0: no copy).
+struct MuseRingState { int ring = 0, window = 0; uint32_t saved_at = 0; };
+
+// A follow-up turn. The chat template usually drops the previous answer's reasoning, so the prompt leaves the kept tokens
+// where that answer began: `turn_end`, the length of the previous prompt. A ring that a long answer has overwritten comes
+// back from its host copy. `spill`: rows a rejected draft may have written past the kept tokens.
+struct MuseTurnReuse { uint32_t keep = 0; bool restore_model = false, restore_drafter = false; };
+inline MuseTurnReuse muse_turn_reuse(const std::vector<uint32_t> & kept, const std::vector<uint32_t> & prompt, uint32_t turn_end,
+                                     const MuseRingState & model, const MuseRingState & drafter, uint32_t spill) {
+    if (kept.empty() || prompt.size() <= 1) return {};
+    const size_t most = std::min(kept.size(), prompt.size() - 1u);
+    size_t same = 0;
+    while (same < most && kept[same] == prompt[same]) ++same;
+    const uint32_t written = uint32_t(kept.size()) + spill;
+    auto live = [&](const MuseRingState & r, uint32_t keep) { return muse_window_serves(keep, written, r.ring, r.window); };
+    if (same == 0) return {};
+    if (live(model, uint32_t(same)) && live(drafter, uint32_t(same))) return {uint32_t(same), false, false};
+    if (turn_end == 0 || turn_end > kept.size()) return {};
+    const uint32_t keep = std::min(uint32_t(same), turn_end);
+    auto copy = [&](const MuseRingState & r) {
+        return r.saved_at >= keep && r.saved_at > 0 && muse_window_serves(keep, r.saved_at + spill, r.ring, r.window);
+    };
+    MuseTurnReuse out{keep, !live(model, keep), !live(drafter, keep)};
+    if ((out.restore_model && !copy(model)) || (out.restore_drafter && !copy(drafter))) return {};
+    return out;
+}
+
+// A prompt may leave the kept tokens a little before the previous prompt's end (its last header is written differently).
+inline constexpr uint32_t kMuseTurnSlack = 64;
+// True when the next step (at most `spill` rows, plus as many rejected ones) could overwrite what a return to turn_end needs.
+inline bool muse_ring_copy_due(uint32_t turn_end, uint32_t pos, const MuseRingState & r, uint32_t spill) {
+    if (turn_end == 0 || r.saved_at > 0) return false;
+    return !muse_window_serves(turn_end > kMuseTurnSlack ? turn_end - kMuseTurnSlack : 0u, pos + 2u * spill, r.ring, r.window);
+}
+
+// A thinking budget cuts the reasoning and sends prompt + reasoning + closing tokens as a second prompt (phase 2). It continues
+// the same answer, so the turn still ends where the first prompt did: the next message leaves the kept tokens there.
+inline bool muse_same_turn(int phase, uint32_t turn_end, uint32_t keep) { return phase == 2 && turn_end > 0 && keep >= turn_end; }
+
 }  // namespace tqllm
