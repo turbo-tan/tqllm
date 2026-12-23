@@ -475,9 +475,11 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
     } else if (n == 1 && all_quant_oa && oa_max_mv >= 1 && size_t(heads) * size_t(D) <= input_half_elems) {
         if (reference_quant) ds41_fp8_round_to_half(att, input_half, groups, width, s());
         else common::f32_to_half(att, input_half, heads * D, s());
-        for (int group = 0; group < groups; ++group)
-            project_half(w.oa.groups[size_t(group)], att + size_t(group) * width,
-                         input_half + size_t(group) * width, mid + size_t(group) * rank);
+        if (!w.oa.groups[0].fmt->grouped_slices_matvec_f32(w.oa.groups.data(), groups, input_half, mid, 1, s())) {
+            for (int group = 0; group < groups; ++group)
+                project_half(w.oa.groups[size_t(group)], att + size_t(group) * width,
+                             input_half + size_t(group) * width, mid + size_t(group) * rank);
+        }
     } else if (n > 1 && att_is_half_fp8 && oa_dq_contiguous && all_quant_oa && oa_dq && oa_dq[0]) {
         const bool mid_f16 = ob_dq && w.ob.mat.fmt && n > w.ob.mat.fmt->max_matvec_cols() &&
                              w.ob.mat.cols == mid_stride;
@@ -556,14 +558,24 @@ void Ds41Cuda::attention_output_at(const Ds41Layer &w, const float *freq, int po
             }
         }
     } else {
-        if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
-        for (int group = 0; group < groups; ++group) {
-            common::gather_cols(att, heads * D, group * width, width, n, gin, s());
-            if (oa_dq && oa_dq[size_t(group)] && w.oa.groups[group].fmt && n > w.oa.groups[group].fmt->max_matvec_cols())
-                project_with_half_weights(w.oa.groups[group], oa_dq[size_t(group)], gin, gout, n);
-            else
-                project(w.oa.groups[group], gin, gout, n);
-            ds41_scatter_cols(gout, rank, groups * rank, group * rank, n, mid, s());
+        bool fused_slices = false;
+        if (!att_is_half_fp8 && n > 1 && all_quant_oa && n <= oa_max_mv &&
+            size_t(n) * size_t(heads) * size_t(D) <= input_half_elems &&
+            w.oa.groups[0].fmt->grouped_slices_matvec_f32_supported(w.oa.groups.data(), groups)) {
+            if (reference_quant) ds41_fp8_round_to_half(att, input_half, n * groups, width, s());
+            else common::f32_to_half(att, input_half, n * heads * D, s());
+            fused_slices = w.oa.groups[0].fmt->grouped_slices_matvec_f32(w.oa.groups.data(), groups, input_half, mid, n, s());
+        }
+        if (!fused_slices) {
+            if (reference_quant) ds41_fp8_round(att, n * groups, width, s());
+            for (int group = 0; group < groups; ++group) {
+                common::gather_cols(att, heads * D, group * width, width, n, gin, s());
+                if (oa_dq && oa_dq[size_t(group)] && w.oa.groups[group].fmt && n > w.oa.groups[group].fmt->max_matvec_cols())
+                    project_with_half_weights(w.oa.groups[group], oa_dq[size_t(group)], gin, gout, n);
+                else
+                    project(w.oa.groups[group], gin, gout, n);
+                ds41_scatter_cols(gout, rank, groups * rank, group * rank, n, mid, s());
+            }
         }
     }
     if (mid_is_half) {
