@@ -15,12 +15,27 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace tqllm_cuda { class Fp8Gemm; }
 
 namespace tqllm {
+
+// Contiguous transfer block for one DFlash2 draft tree + greedy chain (<= 16 nodes, zero heap allocation).
+struct Dflash2TreeDraft {
+    uint32_t tok[16]{};
+    int par[16]{};
+    int dep[16]{};
+    float path_prob[16]{};
+    uint32_t chain_tok[16]{};
+    float chain_prob[16]{};
+    int n = 0;
+    int chain_n = 0;
+};
+static_assert(std::is_standard_layout_v<Dflash2TreeDraft> && std::is_trivially_copyable_v<Dflash2TreeDraft>,
+              "Dflash2TreeDraft must remain standard-layout and trivially copyable for pinned D2H memcpy");
 
 class Dflash2Drafter {
 public:
@@ -95,6 +110,11 @@ public:
     void draft_tree(uint32_t anchor, uint32_t pos, int budget, const EmbedFn & embed, const HeadFn & head,
                     std::vector<int> & tokens, std::vector<int> & parents, std::vector<int> & depths,
                     float inv_temp = 1.f, float min_prob = 0.f);
+    // Single pinned D2H readback of best-first tree + cumulative path probs + greedy chain for per-step sizing.
+    Dflash2TreeDraft draft_tree_candidates(uint32_t anchor, uint32_t pos, int budget, const EmbedFn & embed,
+                                           const HeadFn & head, float inv_temp = 1.f, float min_prob = 0.f,
+                                           bool want_chain = false);
+    uint64_t graph_events() const { return (warmed_ ? 1u : 0u) + uint64_t(graphs_.size()); }
 
 private:
     // row-concatenated weights; one part per run of equal types (K-quant files mix Q4_K / Q6_K within one group)
@@ -112,7 +132,8 @@ private:
     void mm_preq(const Rows & m, __nv_bfloat16 * y, int n);
     void mm_tp1(const Mat & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n);
     void mm_tp1(const Rows & m, const __nv_bfloat16 * x, __nv_bfloat16 * y, int n);
-    void run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head, int max_head_rows = 0);
+    void run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head,
+                     int n_head, bool run_chain = true);
     void * dev(size_t bytes);  // owned device allocation
     void * dev_tp1(size_t bytes);
     void free_dev(void * p, size_t bytes);
@@ -125,6 +146,7 @@ private:
         uint32_t out[16]{};
         uint32_t cand[16 * 16]{};
         float val[16 * 16]{};
+        Dflash2TreeDraft tree{};
     };
 
     struct Tp1Rank {
@@ -184,8 +206,9 @@ private:
     __nv_bfloat16 * part_y_ = nullptr; size_t part_y_cap_ = 0;
     float * part_ = nullptr, * logits_ = nullptr, * vals_ = nullptr, * score_ = nullptr; void * topk_scratch_ = nullptr;
     size_t topk_scratch_bytes_ = 0;
-    uint32_t * idx_ = nullptr, * tok_ = nullptr, * anchor_dev_ = nullptr, * blk_tok_ = nullptr, * tree_tok_ = nullptr;
-    int * pos_ = nullptr, * tree_par_ = nullptr, * tree_dep_ = nullptr;
+    uint32_t * idx_ = nullptr, * tok_ = nullptr, * anchor_dev_ = nullptr, * blk_tok_ = nullptr;
+    int * pos_ = nullptr;
+    Dflash2TreeDraft * tree_dev_ = nullptr;
     PinnedIo * h_io_ = nullptr;
     HeadTopkFn head_topk_;
     EmbedDevFn embed_dev_;

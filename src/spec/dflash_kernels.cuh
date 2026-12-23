@@ -29,9 +29,12 @@ struct PathGather {
     int use_pos;        // rows start at base + pos * row_bytes (KV caches)
 };
 void gather_path(const PathGather * descs, int n, const int * cols, int k, int pos, cudaStream_t);
-// Device-side best-first token tree (anchor + budget nodes) from the DFlash2 lattice: tok / par / dep for the verify.
+// Device-side best-first token tree (anchor + up to budget nodes) from the DFlash2 lattice: tok / par / dep for the
+// verify, plus optional cumulative path probabilities (same length as tree) and greedy chain (anchor + up to
+// min(budget, B - 1) tokens) for per-step sizing.
 void dflash_tree(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget, uint32_t * tok,
-                 int * par, int * dep, cudaStream_t, float inv_temp = 1.f, float min_prob = 0.f);
+                 int * par, int * dep, cudaStream_t, float inv_temp = 1.f, float min_prob = 0.f,
+                 float * path_prob = nullptr, uint32_t * chain_tok = nullptr, float * chain_prob = nullptr);
 // Device-side greedy chain (want tokens) from the DFlash2 lattice, the same picks as the host chain.
 void dflash_chain(const uint32_t * idx, const float * score, int want, uint32_t * tok, cudaStream_t);
 // Coupled chain for a sampled request: draft i (output index base + i) is the Gumbel-max of score / T + g(gumbel_key(seed,

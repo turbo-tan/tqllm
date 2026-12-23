@@ -24,6 +24,7 @@ struct GraphStats {
     uint64_t warmups = 0;
     uint64_t evictions = 0;
     uint64_t invalidations = 0;
+    uint64_t failures = 0;
 };
 
 struct GraphCachePolicy {
@@ -195,6 +196,7 @@ class GraphCachePlan {
     }
 
     void record_failure(const Key & key) {
+        ++stats_.failures;
         if (policy_.disable_on_failure) {
             disabled_ = true;
             drop_epoch_state();

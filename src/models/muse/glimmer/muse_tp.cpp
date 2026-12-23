@@ -372,8 +372,6 @@ void MuseEngine::allocate_tp() {
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), 2u * size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
-    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_kv_descs_),
-                      std::max<size_t>(1u, size_t(hp.n_layer)) * sizeof(mk::MuseTreeKvDesc)));
 
     const bool need_host_stage = (!p2p_uva_ && devs_[0].dev != devs_[1].dev);
     if (need_host_stage) {

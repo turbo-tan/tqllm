@@ -247,23 +247,61 @@ int run_muse15_tree_verify_case(const std::filesystem::path & dir) {
     // Exercise --draft-max override (draft_max=3 vs auto=0) and --no-tree disablement end-to-end with DFlash2 drafter.
     auto spec_cap = make_muse_engine_gguf(fq4_g, "", 256u, dfl_dir.string());
     auto plain_ref = make_muse_engine_gguf(fq4_g, "", 256u);
-    auto run_req = [](tqllm::Engine & e, int dmax, uint64_t * st) {
+    const std::vector<uint32_t> base_p = {1u, 4u, 7u, 11u};
+    auto run_req = [](tqllm::Engine & e, const std::vector<uint32_t> & p, int dmax, uint64_t * st) {
         e.set_ignore_eos(true);
-        e.spec_begin({1u, 4u, 7u, 11u}, 24u, dmax);
+        e.spec_begin(p, 24u, dmax);
         while (e.spec_advance()) {}
         return e.spec_finish(st);
     };
     uint64_t st3[5]{};
-    const auto out_plain = run_req(*plain_ref, 0, nullptr);
-    const auto out_dmax3 = run_req(*spec_cap, 3, st3);
+    const auto out_plain = run_req(*plain_ref, base_p, 0, nullptr);
+    const auto out_dmax3 = run_req(*spec_cap, base_p, 3, st3);
     if (out_dmax3 != out_plain || st3[0] == 0u || st3[1] > 3u * st3[0]) {
         std::printf("FAIL [muse15_draft_max_cap] eq=%d steps=%llu prop=%llu\n",
                     int(out_dmax3 == out_plain), (unsigned long long)st3[0], (unsigned long long)st3[1]);
         ++fails;
     }
+    // Exercise non-bucket --draft-max=4 and adaptive tree sizing across BN=32 tile boundaries.
+    uint64_t st4[5]{};
+    const auto out_dmax4 = run_req(*spec_cap, base_p, 4, st4);
+    if (out_dmax4 != out_plain || st4[0] == 0u || st4[1] > 4u * st4[0]) {
+        std::printf("FAIL [muse15_draft_max_cap4] eq=%d steps=%llu prop=%llu\n",
+                    int(out_dmax4 == out_plain), (unsigned long long)st4[0], (unsigned long long)st4[1]);
+        ++fails;
+    }
+    for (int plen : {24, 27, 29}) {
+        std::vector<uint32_t> p(static_cast<size_t>(plen));
+        for (int i = 0; i < plen; ++i) p[size_t(i)] = uint32_t(1 + (i * 7) % 60);
+        const auto ref_b = run_req(*plain_ref, p, 0, nullptr);
+        uint64_t st_b[5]{};
+        const auto got_b = run_req(*spec_cap, p, 0, st_b);
+        if (got_b != ref_b || st_b[1] == 0u) {
+            std::printf("FAIL [muse15_tree_tile_boundary:%d] eq=%d prop=%llu\n",
+                        plen, int(got_b == ref_b), (unsigned long long)st_b[1]);
+            ++fails;
+        }
+    }
+    // Verify Dflash2Drafter::draft_tree_candidates and legacy draft_tree preserve budget > block-1 (B=8, budget=15).
+    {
+        auto & me = *static_cast<tqllm::muse_detail::MuseEngine *>(spec_cap.get());
+        me.set_ignore_eos(true);
+        me.spec_begin(base_p, 4u, 0);
+        const auto cand = me.drafter_->draft_tree_candidates(
+            me.slot_[0].gen.tok, me.slot_[0].gen.pos, 15, me.dfl_embed(), me.dfl_head(), 0.65f, 0.0f, true);
+        std::vector<int> lt, lp, ld;
+        me.drafter_->draft_tree(me.slot_[0].gen.tok, me.slot_[0].gen.pos, 15, me.dfl_embed(), me.dfl_head(),
+                                lt, lp, ld, 0.65f, 0.0f);
+        (void) me.spec_finish(nullptr);
+        if (cand.n != 16 || cand.chain_n != 8 || int(lt.size()) != 16) {
+            std::printf("FAIL [muse15_b8_budget15] cand.n=%d chain_n=%d legacy=%zu\n",
+                        cand.n, cand.chain_n, lt.size());
+            ++fails;
+        }
+    }
     spec_cap->set_tree(false);
     uint64_t st_notree[5]{};
-    const auto out_notree = run_req(*spec_cap, 0, st_notree);
+    const auto out_notree = run_req(*spec_cap, base_p, 0, st_notree);
     if (out_notree != out_plain) {
         std::puts("FAIL [muse15_set_tree_false]");
         ++fails;
@@ -764,16 +802,17 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         }
     }
 
-    // 4) 2-GPU --split layer + DFlash2 drafter and 2-GPU --split tp + DFlash2 TP=2 drafter.
+    // 4) 2-GPU --split layer + DFlash2 drafter and 2-GPU --split tp + DFlash2 TP=2 drafter (linear AND block-16 tree).
     {
         const std::vector<int> devs2 = (dev_count >= 2) ? std::vector<int>{0, 1} : std::vector<int>{0, 0};
         auto ls_gpu = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", true, {2u}, devs2, false, 1, /*embed_host=*/0);
         auto ls_ram = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", true, {2u}, devs2, false, 1, /*embed_host=*/1);
         const auto out_ls_gpu = run_gen(*ls_gpu, false);
         const auto out_ls_ram = run_gen(*ls_ram, false);
-        if (ls_ram->host_placed_bytes(false) != expect_bf16_b || out_ls_ram != out_ls_gpu) {
-            std::printf("FAIL [muse15_embed_host_split_layer] bytes=%zu eq=%d\n",
-                        ls_ram->host_placed_bytes(false), int(out_ls_ram == out_ls_gpu));
+        const auto out_ls_tree = run_gen(*ls_gpu, true);
+        if (ls_ram->host_placed_bytes(false) != expect_bf16_b || out_ls_ram != out_ls_gpu || out_ls_tree != out_ls_gpu) {
+            std::printf("FAIL [muse15_embed_host_split_layer] bytes=%zu eq=%d tree_eq=%d\n",
+                        ls_ram->host_placed_bytes(false), int(out_ls_ram == out_ls_gpu), int(out_ls_tree == out_ls_gpu));
             ++fails;
         }
 
@@ -785,13 +824,17 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         const float d_tp = max_diff(lg_tp_gpu, lg_tp_ram);
         const auto out_tp_gpu = run_gen(*tp_gpu, false);
         const auto out_tp_ram = run_gen(*tp_ram, false);
+        // Exercise block-16 tree verification + cached KV descriptor compaction on 2-GPU TP=2 across multiple turns.
+        const auto out_tp_tree1 = run_gen(*tp_gpu, true);
+        const auto out_tp_tree2 = run_gen(*tp_gpu, true);
         if (tp_ram->host_placed_bytes(false) != expect_bf16_b ||
             tp_gpu->host_placeable_bytes(false) != expect_bf16_b ||
             tp_ram->kernels().find("(host)/tp:2") == std::string::npos ||
-            out_tp_ram != out_tp_gpu || d_tp != 0.0f) {
-            std::printf("FAIL [muse15_embed_host_tp2] bytes=%zu/%zu k=%s eq=%d max_diff=%.9f\n",
+            out_tp_ram != out_tp_gpu || out_tp_tree1 != out_tp_gpu || out_tp_tree2 != out_tp_gpu || d_tp != 0.0f) {
+            std::printf("FAIL [muse15_embed_host_tp2] bytes=%zu/%zu k=%s eq=%d tree=%d/%d max_diff=%.9f\n",
                         tp_ram->host_placed_bytes(false), tp_gpu->host_placeable_bytes(false),
-                        tp_ram->kernels().c_str(), int(out_tp_ram == out_tp_gpu), d_tp);
+                        tp_ram->kernels().c_str(), int(out_tp_ram == out_tp_gpu),
+                        int(out_tp_tree1 == out_tp_gpu), int(out_tp_tree2 == out_tp_gpu), d_tp);
             ++fails;
         }
     }
