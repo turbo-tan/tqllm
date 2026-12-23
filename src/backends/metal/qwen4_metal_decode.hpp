@@ -341,7 +341,8 @@ bool q4d_accept_step(
     int ple_layer,
     int ple_hist,
     bool compact_kv,
-    bool skip_gdn = false);
+    bool skip_gdn = false,
+    bool update_kv_len = true);
 
 bool q4d_try_defer_gdn_accept(
     const std::vector<LayerWeights>& lw,
@@ -366,7 +367,6 @@ void q4d_materialize_pending_gdn(
     std::vector<std::optional<mlx::core::array>>& kv_keys,
     std::vector<std::optional<mlx::core::array>>& kv_values,
     std::vector<std::optional<mlx::core::array>>& kv_index,
-    int pos,
     int conv_hist,
     int kh,
     int vh);

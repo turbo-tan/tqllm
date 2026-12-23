@@ -240,7 +240,8 @@ bool q4d_accept_step(
     int ple_layer,
     int ple_hist,
     bool compact_kv,
-    bool skip_gdn) {
+    bool skip_gdn,
+    bool update_kv_len) {
     if (!m5_matrix_unit()) return false;
     const int count = int(rows.size());
     if (count < 1 || count > 32 || conv_hist < 1 || kh < 1 || vh < 1 || vh % kh != 0) return false;
@@ -331,8 +332,10 @@ bool q4d_accept_step(
     }
 
     if (gdn_layers.empty() && !has_ple && kv_meta.empty()) {
-        for (int l = 0; l < L; ++l) {
-            if (lw[size_t(l)].full_attn) caches[size_t(l)].kv_len = start + count;
+        if (update_kv_len) {
+            for (int l = 0; l < L; ++l) {
+                if (lw[size_t(l)].full_attn) caches[size_t(l)].kv_len = start + count;
+            }
         }
         return true;
     }
@@ -363,8 +366,10 @@ bool q4d_accept_step(
     if (has_ple) {
         caches[size_t(ple_layer)].ple_conv = outs[oi++];
     }
-    for (int l = 0; l < L; ++l) {
-        if (lw[size_t(l)].full_attn) caches[size_t(l)].kv_len = start + count;
+    if (update_kv_len) {
+        for (int l = 0; l < L; ++l) {
+            if (lw[size_t(l)].full_attn) caches[size_t(l)].kv_len = start + count;
+        }
     }
     if (!outs.empty()) mx::async_eval(outs);
     return true;
@@ -421,7 +426,6 @@ void q4d_materialize_pending_gdn(
     std::vector<std::optional<mx::array>>& kv_keys,
     std::vector<std::optional<mx::array>>& kv_values,
     std::vector<std::optional<mx::array>>& kv_index,
-    int pos,
     int conv_hist,
     int kh,
     int vh) {
@@ -447,7 +451,7 @@ void q4d_materialize_pending_gdn(
         ptapes[size_t(l)].deltas = pr.deltas;
     }
     if (same_rows && q4d_accept_step(lw, before, ptapes, caches, kv_keys, kv_values, kv_index,
-                                     rows, pos, conv_hist, kh, vh, -1, 0, false, false)) {
+                                     rows, 0, conv_hist, kh, vh, -1, 0, false, false, false)) {
         for (int l = 0; l < L; ++l) {
             if (!lw[size_t(l)].full_attn) caches[size_t(l)].pending.reset();
         }
