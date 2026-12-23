@@ -16,7 +16,7 @@ namespace muse_detail {
 namespace {
 struct FlagGuard {  // set while it lives
     bool & flag;
-    explicit FlagGuard(bool & f) : flag(f) { flag = true; }
+    explicit FlagGuard(bool & f, bool on = true) : flag(f) { flag = on; }
     ~FlagGuard() { flag = false; }
 };
 
@@ -500,11 +500,7 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
     SlotState & st = sl();
     st.cut = false;
     const auto t0 = std::chrono::steady_clock::now();
-    struct FastGreedyGuard {
-        bool & flag;
-        explicit FastGreedyGuard(bool & f, bool on) : flag(f) { flag = on; }
-        ~FastGreedyGuard() { flag = false; }
-    } fgg(fast_greedy_head_, st.sp.temperature <= 0.0f && !st.sp.penalized());
+    const FlagGuard fast(fast_greedy_head_, greedy_head(st));
     const bool had_images = !st.mm_pending.empty();
     const uint32_t keep = prefix_reuse(cur_slot_, prompt);
     const bool same_turn = muse_same_turn(continuation_, st.turn_end, keep);
@@ -589,291 +585,184 @@ uint64_t MuseEngine::graph_warmup_capture_count() const {
     return total;
 }
 
-bool MuseEngine::spec_advance() {
-    SlotState & st = sl();
-    Gen & g = st.gen;
-    if (g.done) {
-        return false;
+// What the step runner asks of a slot in every kind of step: the stop rule and the model's own token after a verify row.
+struct MuseEngine::SlotOps {
+    MuseEngine & e;
+    SlotState & st;
+    const uint32_t * argmax = nullptr;  // greedy: the verify rows' argmax; nullptr: a draw from the row's top 16
+    int row0 = 0;                       // the slot's first row in the verify
+    std::vector<uint32_t> recent = {};  // the penalty window along the accepted path
+
+    bool ends(uint32_t t) const { return e.tok_.is_eog(t) && !st.ignore_eos; }
+    uint32_t target(const spec::SpecBlock<> & b, int row, int depth) {
+        if (argmax) return argmax[row];
+        if (!e.draws_top16(st)) return e.pick_verify_row(st, row0 + row);
+        if (st.sp.penalized()) {
+            if (depth == 0) recent = st.gen.out;
+            else recent.push_back(b.tok[size_t(row)]);
+        }
+        return e.pick_top16(st, row0 + row, recent, uint32_t(st.gen.out.size()) + uint32_t(depth));
     }
-    if (tok_.is_eog(g.tok) && !st.ignore_eos) {
-        g.done = true;
-        return false;
+    void emitted(const uint32_t *, size_t) {}
+};
+
+// One slot's step: a DFlash2 tree inside the attention tile, else a DFlash2 chain, else the token alone.
+struct MuseEngine::StepOps : SlotOps {
+    Gen & g;
+    const bool greedy;
+    const bool explicit_cap;
+    const bool tree_capable;
+    enum class From { tree, host_chain, device_chain } from = From::tree;
+    bool width_policy = false, eligible_wide = false;
+    int dep[kMaxVerifyN]{};
+    uint32_t next[kMaxVerifyN]{};
+    uint64_t graph_events = 0;
+    std::chrono::steady_clock::time_point t0;
+
+    StepOps(MuseEngine & engine, SlotState & slot)
+        : SlotOps{engine, slot}, g(slot.gen), greedy(engine.greedy_head(slot)),
+          explicit_cap(slot.gen.req_drafts > 0 || engine.env_draft_cap_),
+          tree_capable(engine.tree_enabled_ && engine.slots_ == 1) {
+        argmax = greedy ? next : nullptr;
     }
-    g.out.push_back(g.tok);
-    if (g.out.size() >= g.count || g.pos + 1 >= context_) {
-        g.done = true;
-        return false;
+    double step_ms() const {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
-    keep_turn_end(cur_slot_, g.pos, g.pos);
-    const bool greedy_spec = st.sp.temperature <= 0.0f && !st.sp.penalized();
-    const bool sampled_spec = st.sp.temperature > 0.0f && hp.vocab_size >= 16u;
-    struct FastGreedyGuard {
-        bool & flag;
-        explicit FastGreedyGuard(bool & f, bool on) : flag(f) { flag = on; }
-        ~FastGreedyGuard() { flag = false; }
-    } fgg(fast_greedy_head_, greedy_spec);
-    if (drafter_ && max_drafts_ > 0 && (greedy_spec || sampled_spec)) {
-        const uint32_t remain_ctx = (context_ > g.pos + 1u) ? (context_ - g.pos - 1u) : 0u;
-        const uint32_t remain_cnt = (g.count > g.out.size()) ? uint32_t(g.count - g.out.size()) : 0u;
-        const int eff_max = (g.req_drafts > 0) ? std::min(g.req_drafts, max_drafts_) : max_drafts_;
-        const bool explicit_cap = (g.req_drafts > 0) || env_draft_cap_;
-        const int max_drafts = (remain_cnt <= 1u)
-            ? 0
-            : std::min<int>({eff_max, drafter_->block() - 1, int(remain_ctx) - 1, int(remain_cnt) - 1});
+    void begin() { e.keep_turn_end(e.cur_slot_, g.pos, g.pos); }
+    int depth() const { return e.draft_depth(st); }
+    bool draft(int budget, spec::SpecBlock<> & b) {
+        return spec::draft_first(budget, b, [&](int n, auto & x) { return draft_tree(n, x); },
+                                 [&](int n, auto & x) { return draft_chain(n, x); });
+    }
+    bool draft_tree(int max_drafts, spec::SpecBlock<> & b) {
         // Keep tree verify nodes inside a single BN=32 attention tile so BF16 softmax/MMA order stays bit-exact with plain decoding.
         const int tile_rem = 32 - int(g.pos & 31u);
-        const bool tree_capable = tree_enabled_ && (slots_ == 1);
-        if (tree_capable && (tile_rem >= kDflashTreeMinTileRem) && max_drafts > 0) {
-            const int draft_b = Dflash2TreePolicy::draft_budget_for(max_drafts, explicit_cap);
-            const uint64_t g_ev0 = graph_warmup_capture_count();
-            const auto step_t0 = std::chrono::steady_clock::now();
-            const bool want_chain = (tile_rem <= draft_b);
-            Dflash2TreeDraft draft{};
-            {
-                ScopedRank srl(*this, drafter_rank());
-                drafter_->select_sequence(cur_slot_);
-                drafter_->set_noise(false, 0u, 0u, 0.f, 0.f);
-                const float inv_t = sampled_spec
-                    ? std::min(10.0f, kDflashTreeCalInvTemp / st.sp.temperature)
-                    : kDflashTreeCalInvTemp;
-                draft = drafter_->draft_tree_candidates(g.tok, g.pos, draft_b, dfl_embed(), dfl_head(),
-                                                        inv_t, 0.0f, want_chain);
-            }
-            if (devs_.size() == 1u && !tp_mode_) {
-                host_stage_busy_ = false;  // draft_tree_candidates synchronized devs_[0].stream
-            }
-            const Dflash2TreeDecision dec = st.tree_policy.choose(
-                draft.path_prob, draft.n, draft.chain_prob, draft.chain_n,
-                tile_rem, draft_b + 1, explicit_cap);
-            const int n = dec.n;
-            if (n >= 2) {
-                const uint32_t * toks = dec.use_tree ? draft.tok : draft.chain_tok;
-                const bool is_chain = !dec.use_tree || Dflash2TreePolicy::prefix_is_chain(draft.par, draft.dep, n);
-                uint32_t next[kMaxVerifyN]{};
-                uint32_t * vnext = greedy_spec ? next : nullptr;
-                if (is_chain) {
-                    verify(toks, n, g.pos, vnext);
-                } else {
-                    int tree_toks[kMaxVerifyN]{};
-                    uint16_t anc[kMaxVerifyN]{};
-                    anc[0] = 1u;
-                    tree_toks[0] = int(toks[0]);
-                    for (int i = 1; i < n; ++i) {
-                        tree_toks[i] = int(toks[i]);
-                        anc[i] = anc[draft.par[i]] | uint16_t(1u << i);
-                    }
-                    verify_tree(tree_toks, draft.dep, anc, n, g.pos, vnext);
-                }
-                const double step_ms = std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - step_t0).count();
-                const bool graph_changed = (graph_warmup_capture_count() != g_ev0);
-                const bool eligible_wide = (tile_rem >= kMaxVerifyN) && (max_drafts + 1 >= kMaxVerifyN);
-                st.tree_policy.record(n, graph_changed ? 0.0 : step_ms, eligible_wide);
-                std::vector<uint32_t> path_recent;
-                if (sampled_spec && st.sp.penalized()) {
-                    path_recent = g.out;
-                }
-                auto pick_node = [&](int node, int depth) -> uint32_t {
-                    if (greedy_spec) {
-                        return next[node];
-                    }
-                    return pick_top16(st, node, path_recent, uint32_t(g.out.size()) + uint32_t(depth));
-                };
-                int path[kMaxVerifyN]{};
-                int m = 1;
-                path[0] = 0;
-                int cur_node = 0;
-                uint32_t tail_tok = 0;
-                bool have_tail = false;
-                while (m < n) {
-                    const uint32_t want_tok = pick_node(cur_node, m - 1);
-                    int child = -1;
-                    for (int i = cur_node + 1; i < n; ++i) {
-                        const int par_i = is_chain ? (i - 1) : draft.par[i];
-                        if (par_i == cur_node && toks[i] == want_tok) {
-                            child = i;
-                            break;
-                        }
-                    }
-                    if (child < 0) {
-                        tail_tok = want_tok;
-                        have_tail = true;
-                        break;
-                    }
-                    path[m++] = child;
-                    cur_node = child;
-                    if (sampled_spec && st.sp.penalized()) {
-                        path_recent.push_back(want_tok);
-                    }
-                }
-                if (!have_tail) {
-                    tail_tok = pick_node(cur_node, m - 1);
-                }
-                const int a = m - 1;
-                if (!is_chain) {
-                    compact_tree_state(cur_slot_, g.pos, path, m, true);
-                }
-                if (st.cached.size() > g.pos) {
-                    st.cached.resize(g.pos);
-                }
-                if (st.cached.size() == g.pos) {
-                    for (int k = 0; k < m; ++k) {
-                        st.cached.push_back(toks[path[k]]);
-                    }
-                }
-                {
-                    ScopedRank srl(*this, drafter_rank());
-                    drafter_->select_sequence(cur_slot_);
-                    drafter_->inject(feat_.as<bf16>(), m, g.pos);
-                }
-                g.draft_proposed += uint64_t(n - 1);
-                ++g.steps;
-                for (int j = 0; j < a; ++j) {
-                    const uint32_t dt = toks[path[1 + j]];
-                    if (tok_.is_eog(dt) && !st.ignore_eos) {
-                        g.draft_accepted += uint64_t(j);
-                        g.tok = dt;
-                        g.pos += uint32_t(1 + j);
-                        g.done = true;
-                        return false;
-                    }
-                    g.out.push_back(dt);
-                    if (g.out.size() >= g.count) {
-                        g.draft_accepted += uint64_t(j);
-                        g.tok = dt;
-                        g.pos += uint32_t(1 + j);
-                        g.done = true;
-                        return false;
-                    }
-                }
-                g.draft_accepted += uint64_t(a);
-                g.pos += uint32_t(m);
-                g.tok = tail_tok;
-                return true;
-            }
+        if (!tree_capable || tile_rem < kDflashTreeMinTileRem) return false;
+        const int draft_b = Dflash2TreePolicy::draft_budget_for(max_drafts, explicit_cap);
+        graph_events = e.graph_warmup_capture_count();
+        t0 = std::chrono::steady_clock::now();
+        Dflash2TreeDraft d{};
+        {
+            ScopedRank srl(e, e.drafter_rank());
+            e.drafter_->select_sequence(e.cur_slot_);
+            e.drafter_->set_noise(false, 0u, 0u, 0.f, 0.f);
+            const float inv_t = greedy ? kDflashTreeCalInvTemp : std::min(10.0f, kDflashTreeCalInvTemp / st.sp.temperature);
+            d = e.drafter_->draft_tree_candidates(g.tok, g.pos, draft_b, e.dfl_embed(), e.dfl_head(), inv_t, 0.0f,
+                                                  /*want_chain=*/tile_rem <= draft_b);
         }
-        const bool use_policy = !tree_capable && !fixed_drafts_ && (max_drafts_ == Dflash2WidthPolicy::kWide) &&
-                                (g.req_drafts == 0);
-        const int want = tree_capable
-            ? st.tree_policy.preferred_chain_width(max_drafts, explicit_cap)
-            : std::min<int>(use_policy ? st.width_policy.choose() : eff_max, max_drafts);
-        if (want > 0) {
-            const auto step_t0 = std::chrono::steady_clock::now();
-            std::vector<uint32_t> drafts;
-            uint32_t next[kMaxVerifyN]{};
-            uint32_t * vnext = greedy_spec ? next : nullptr;
-            const bool can_chain_dev = (slots_ == 1) && drafter_->can_draft_async() &&
-                                       (devs_.size() == 1 || tp_mode_);
-            const float log_cut = (st.sp.top_k > 0 || st.sp.top_p < 1.0f)
-                ? std::log(0.02f)
-                : -std::numeric_limits<float>::infinity();
-            if (can_chain_dev) {
-                {
-                    ScopedRank srl(*this, drafter_rank());
-                    drafter_->select_sequence(cur_slot_);
-                    drafter_->set_noise(sampled_spec, st.sp.seed, uint32_t(g.out.size()), st.sp.temperature, log_cut);
-                    uint32_t * dst0 = tp_mode_ ? devs_[0].tp_tokens.as<uint32_t>() : tokens_.as<uint32_t>();
-                    drafter_->draft_async(g.tok, g.pos, want, dst0, nullptr, h_dfl_tok_, dfl_embed(), dfl_head(),
-                                          d_dfl_tok_map_, nullptr);
-                }
-                verify_dev(1 + want, g.pos, h_dfl_tok_, g.tok, vnext);
-                drafts.assign(h_dfl_tok_, h_dfl_tok_ + want);
-            } else {
-                {
-                    ScopedRank srl(*this, drafter_rank());
-                    drafter_->select_sequence(cur_slot_);
-                    drafter_->set_noise(sampled_spec, st.sp.seed, uint32_t(g.out.size()), st.sp.temperature, log_cut);
-                    drafts = drafter_->draft(g.tok, g.pos, want, dfl_embed(), dfl_head());
-                }
-                if (!drafts.empty()) {
-                    std::vector<uint32_t> block;
-                    block.reserve(1 + drafts.size());
-                    block.push_back(g.tok);
-                    block.insert(block.end(), drafts.begin(), drafts.end());
-                    verify(block.data(), int(block.size()), g.pos, vnext);
-                }
+        if (e.devs_.size() == 1u && !e.tp_mode_) {
+            e.host_stage_busy_ = false;  // draft_tree_candidates synchronized devs_[0].stream
+        }
+        const Dflash2TreeDecision dec = st.tree_policy.choose(d.path_prob, d.n, d.chain_prob, d.chain_n, tile_rem,
+                                                              draft_b + 1, explicit_cap);
+        if (dec.n < 2) return false;
+        const uint32_t * toks = dec.use_tree ? d.tok : d.chain_tok;
+        b.append(toks + 1, toks + dec.n);
+        if (dec.use_tree && !Dflash2TreePolicy::prefix_is_chain(d.par, d.dep, dec.n)) {
+            b.parent.assign(d.par, d.par + dec.n);
+            b.parent[0] = -1;
+            std::copy(d.dep, d.dep + dec.n, dep);
+        }
+        eligible_wide = (tile_rem >= kMaxVerifyN) && (max_drafts + 1 >= kMaxVerifyN);
+        from = From::tree;
+        return true;
+    }
+    bool draft_chain(int max_drafts, spec::SpecBlock<> & b) {
+        width_policy = !tree_capable && !e.fixed_drafts_ && (e.max_drafts_ == Dflash2WidthPolicy::kWide) && (g.req_drafts == 0);
+        const int want = tree_capable ? st.tree_policy.preferred_chain_width(max_drafts, explicit_cap)
+                       : width_policy ? std::min(st.width_policy.choose(), max_drafts) : max_drafts;
+        if (want <= 0) return false;
+        t0 = std::chrono::steady_clock::now();
+        const float log_cut = (st.sp.top_k > 0 || st.sp.top_p < 1.0f) ? std::log(0.02f)
+                                                                      : -std::numeric_limits<float>::infinity();
+        ScopedRank srl(e, e.drafter_rank());
+        e.drafter_->select_sequence(e.cur_slot_);
+        e.drafter_->set_noise(!greedy, st.sp.seed, uint32_t(g.out.size()), st.sp.temperature, log_cut);
+        if (e.slots_ == 1 && e.drafter_->can_draft_async() && (e.devs_.size() == 1 || e.tp_mode_)) {
+            // the chain stays on the device: the verify is queued behind it and brings the tokens back
+            uint32_t * dst0 = e.tp_mode_ ? e.devs_[0].tp_tokens.as<uint32_t>() : e.tokens_.as<uint32_t>();
+            e.drafter_->draft_async(g.tok, g.pos, want, dst0, nullptr, e.h_dfl_tok_, e.dfl_embed(), e.dfl_head(),
+                                    e.d_dfl_tok_map_, nullptr);
+            b.tok.resize(size_t(want) + 1u);
+            from = From::device_chain;
+            return true;
+        }
+        const auto drafts = e.drafter_->draft(g.tok, g.pos, want, e.dfl_embed(), e.dfl_head());
+        b.append(drafts.begin(), drafts.end());
+        from = From::host_chain;
+        return !drafts.empty();
+    }
+    void verify(spec::SpecBlock<> & b) {
+        const int n = b.rows();
+        uint32_t * vnext = greedy ? next : nullptr;
+        if (from == From::device_chain) {
+            e.verify_dev(n, g.pos, e.h_dfl_tok_, g.tok, vnext);
+            std::copy(e.h_dfl_tok_, e.h_dfl_tok_ + n - 1, b.tok.begin() + 1);
+        } else if (b.chain()) {
+            e.verify(b.tok.data(), n, g.pos, vnext);
+        } else {
+            int toks[kMaxVerifyN]{};
+            uint16_t anc[kMaxVerifyN]{};
+            anc[0] = 1u;
+            toks[0] = int(b.tok[0]);
+            for (int i = 1; i < n; ++i) {
+                toks[i] = int(b.tok[size_t(i)]);
+                anc[i] = anc[b.parent[size_t(i)]] | uint16_t(1u << i);
             }
-            if (!drafts.empty()) {
-                std::vector<uint32_t> path_recent;
-                if (sampled_spec && st.sp.penalized()) {
-                    path_recent = g.out;
-                }
-                auto pick_row = [&](int r) -> uint32_t {
-                    if (greedy_spec) {
-                        return next[r];
-                    }
-                    return pick_top16(st, r, path_recent, uint32_t(g.out.size()) + uint32_t(r));
-                };
-                int a = 0;
-                uint32_t tail_tok = 0;
-                bool have_tail = false;
-                for (; a < int(drafts.size()); ++a) {
-                    const uint32_t want_tok = pick_row(a);
-                    if (want_tok != drafts[size_t(a)]) {
-                        tail_tok = want_tok;
-                        have_tail = true;
-                        break;
-                    }
-                    if (sampled_spec && st.sp.penalized()) {
-                        path_recent.push_back(want_tok);
-                    }
-                }
-                if (!have_tail) {
-                    tail_tok = pick_row(a);
-                }
-                const int n_commit = 1 + a;
-                {
-                    ScopedRank srl(*this, drafter_rank());
-                    drafter_->select_sequence(cur_slot_);
-                    drafter_->inject(feat_.as<bf16>(), n_commit, g.pos);
-                }
-                if (use_policy) {
-                    const double step_ms = std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - step_t0).count();
-                    st.width_policy.record(int(drafts.size()), a, step_ms);
-                }
-                if (st.cached.size() > g.pos + size_t(n_commit)) {
-                    st.cached.resize(g.pos + size_t(n_commit));
-                }
-                g.draft_proposed += uint64_t(drafts.size());
-                ++g.steps;
-                for (int j = 0; j < a; ++j) {
-                    if (tok_.is_eog(drafts[j]) && !st.ignore_eos) {
-                        g.draft_accepted += uint64_t(j);
-                        g.tok = drafts[j];
-                        g.pos += uint32_t(1 + j);
-                        g.done = true;
-                        return false;
-                    }
-                    g.out.push_back(drafts[j]);
-                    if (g.out.size() >= g.count) {
-                        g.draft_accepted += uint64_t(j);
-                        g.tok = drafts[j];
-                        g.pos += uint32_t(1 + j);
-                        g.done = true;
-                        return false;
-                    }
-                }
-                g.draft_accepted += uint64_t(a);
-                g.pos += uint32_t(n_commit);
-                g.tok = tail_tok;
-                return true;
-            }
+            e.verify_tree(toks, dep, anc, n, g.pos, vnext);
+        }
+        if (from == From::tree) {
+            const double ms = step_ms();
+            st.tree_policy.record(n, e.graph_warmup_capture_count() != graph_events ? 0.0 : ms, eligible_wide);
         }
     }
-    forward(&g.tok, 1, g.pos, true, false);
-    if (drafter_) {
-        ScopedRank srl(*this, drafter_rank());
-        drafter_->select_sequence(cur_slot_);
-        drafter_->inject(feat_.as<bf16>(), 1, g.pos);
+    void commit(const spec::SpecBlock<> & b, const spec::SpecWalk<> & w) {
+        if (!b.chain()) e.compact_tree_state(e.cur_slot_, g.pos, w.path.data(), w.rows(), true);
+        spec::keep_path_tokens(st.cached, g.pos, b, w);
+        e.inject_kept(w.rows(), g.pos);
+        if (from != From::tree && width_policy) st.width_policy.record(b.drafts(), w.accepted(), step_ms());
     }
-    if (st.cached.size() == g.pos) {
-        st.cached.push_back(g.tok);
+    uint32_t plain(uint32_t anchor) {
+        e.forward(&anchor, 1, g.pos, true, false);
+        if (e.drafter_) e.inject_kept(1, g.pos);
+        if (st.cached.size() == g.pos) st.cached.push_back(anchor);
+        return e.pick(g.out, uint32_t(g.out.size()));
     }
-    ++g.pos;
-    g.tok = pick(g.out, uint32_t(g.out.size()));
-    ++g.steps;
-    return true;
+};
+
+bool MuseEngine::greedy_head(const SlotState & st) const { return st.sp.temperature <= 0.0f && !st.sp.penalized(); }
+
+bool MuseEngine::draws_top16(const SlotState & st) const { return st.sp.temperature > 0.0f && hp.vocab_size >= 16u; }
+
+int MuseEngine::draft_depth(const SlotState & st) const {
+    if (!drafter_ || !(greedy_head(st) || draws_top16(st))) return 0;
+    const int most = (st.gen.req_drafts > 0) ? std::min(st.gen.req_drafts, max_drafts_) : max_drafts_;
+    return std::min(most, drafter_->block() - 1);
+}
+
+void MuseEngine::inject_kept(int rows, uint32_t pos) {
+    ScopedRank srl(*this, drafter_rank());
+    drafter_->select_sequence(cur_slot_);
+    drafter_->inject(feat_.as<bf16>(), rows, pos);
+}
+
+uint32_t MuseEngine::pick_verify_row(SlotState & st, int row) {
+    std::vector<float> h(hp.vocab_size);
+    {
+        ScopedRank srl(*this, head_rank());
+        ck(cudaMemcpyAsync(h.data(), vlog_.as<float>() + size_t(row) * size_t(hp.vocab_size), h.size() * sizeof(float),
+                           cudaMemcpyDeviceToHost, cur().stream));
+    }
+    synchronize();
+    return pick_host_logits(st, h.data(), st.gen.out, uint32_t(st.gen.out.size()));
+}
+
+bool MuseEngine::spec_advance() {
+    SlotState & st = sl();
+    if (st.gen.done) return false;
+    const FlagGuard fast(fast_greedy_head_, greedy_head(st));
+    st.gen.done = !runner_.advance(sequence(st), st.gen.n, StepOps(*this, st));
+    return !st.gen.done;
 }
 
 void MuseEngine::spec_step(const int * ids, int n, bool * done) {
@@ -895,9 +784,7 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
         int out_idx = 0;
         int slot = 0;
         int want = 0;
-        bool greedy = false;
-        bool sampled = false;
-        std::vector<uint32_t> drafts;
+        spec::SpecBlock<> block;
     };
     std::vector<LiveSlot> live;
     live.reserve(size_t(n));
@@ -908,31 +795,12 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
             throw std::invalid_argument("muse: spec_step slot out of range");
         }
         SlotState & st = slot_[size_t(s)];
-        Gen & g = st.gen;
-        if (g.done || (tok_.is_eog(g.tok) && !st.ignore_eos)) {
-            g.done = true;
-            done[i] = true;
-            continue;
-        }
-        g.out.push_back(g.tok);
-        if (g.out.size() >= g.count || g.pos + 1 >= context_) {
-            g.done = true;
-            done[i] = true;
-            continue;
-        }
-        keep_turn_end(s, g.pos, g.pos);
-        const bool greedy = (st.sp.temperature <= 0.0f && !st.sp.penalized());
-        const bool sampled = (st.sp.temperature > 0.0f && hp.vocab_size >= 16u);
-        int want = 0;
-        const int eff_max = (g.req_drafts > 0) ? std::min(g.req_drafts, max_drafts_) : max_drafts_;
-        if (drafter_ && eff_max > 0 && (greedy || sampled)) {
-            const uint32_t remain_ctx = (context_ > g.pos + 1u) ? (context_ - g.pos - 1u) : 0u;
-            const uint32_t remain_cnt = (g.count > g.out.size()) ? uint32_t(g.count - g.out.size()) : 0u;
-            want = std::min<int>({eff_max, drafter_->block() - 1,
-                                  int(std::min(remain_ctx, remain_cnt)) - 1});
-            if (want < 0) want = 0;
-        }
-        live.push_back({i, s, want, greedy, sampled, {}});
+        auto seq = sequence(st);
+        done[i] = st.gen.done = st.gen.done || !Runner::open(seq, SlotOps{*this, st});
+        if (done[i]) continue;
+        keep_turn_end(s, seq.pos, seq.pos);
+        live.push_back({i, s, Runner::budget(seq, draft_depth(st)), {}});
+        live.back().block.start(seq.pending);
     }
 
     if (live.empty()) return;
@@ -970,12 +838,11 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
         if (!drf_seqs.empty() && max_want > 0) {
             ScopedRank srl(*this, drafter_rank());
             drafter_->set_noise(false, 0u, 0u, 0.f, 0.f);
-            auto all_drafts = drafter_->draft_multi(drf_seqs, drf_anc, drf_pos, max_want, dfl_embed(), dfl_head());
+            const auto all_drafts = drafter_->draft_multi(drf_seqs, drf_anc, drf_pos, max_want, dfl_embed(), dfl_head());
             for (size_t d = 0; d < drf_idx.size(); ++d) {
-                auto & dv = all_drafts[d];
-                const int wk = live[drf_idx[d]].want;
-                if (int(dv.size()) > wk) dv.resize(size_t(wk));
-                live[drf_idx[d]].drafts = std::move(dv);
+                const auto & dv = all_drafts[d];
+                auto & ls = live[drf_idx[d]];
+                ls.block.append(dv.begin(), dv.begin() + std::min<ptrdiff_t>(ls.want, ptrdiff_t(dv.size())));
             }
         }
     }
@@ -988,21 +855,15 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
     bool all_greedy = true;
     bool need_top16 = false;
     for (const auto & ls : live) {
-        if (!ls.greedy) all_greedy = false;
-        if (ls.sampled) need_top16 = true;
-        const Gen & g = slot_[size_t(ls.slot)].gen;
-        const int off = int(batch_toks.size());
-        batch_toks.push_back(g.tok);
-        batch_toks.insert(batch_toks.end(), ls.drafts.begin(), ls.drafts.end());
-        segs.push_back({ls.slot, off, 1 + int(ls.drafts.size()), g.pos});
+        const SlotState & st = slot_[size_t(ls.slot)];
+        if (!greedy_head(st)) all_greedy = false;
+        if (draws_top16(st)) need_top16 = true;
+        segs.push_back({ls.slot, int(batch_toks.size()), ls.block.rows(), st.gen.pos});
+        batch_toks.insert(batch_toks.end(), ls.block.tok.begin(), ls.block.tok.end());
     }
 
     const int total_n = int(batch_toks.size());
-    struct FastGreedyGuard {
-        bool & flag;
-        explicit FastGreedyGuard(bool & f, bool on) : flag(f) { flag = on; }
-        ~FastGreedyGuard() { flag = false; }
-    } fgg(fast_greedy_head_, all_greedy);
+    const FlagGuard fast(fast_greedy_head_, all_greedy);
 
     forward_batched(batch_toks.data(), total_n, segs);
 
@@ -1021,98 +882,23 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
     std::vector<int> inj_ns;
     std::vector<uint32_t> inj_pos0s;
     const size_t F = drafter_ ? size_t(drafter_->features()) : 0u;
+    spec::SpecWalk<> walk;
 
     for (size_t k = 0; k < live.size(); ++k) {
         const auto & ls = live[k];
-        const auto & seg = segs[k];
+        const int off = segs[k].off;
         SlotState & st = slot_[size_t(ls.slot)];
-        Gen & g = st.gen;
-        const uint32_t * seg_toks = batch_toks.data() + seg.off;
-        const uint32_t * seg_next = h_verify_amax_ + seg.off;
-
-        int a = 0;
-        uint32_t tail_tok = 0;
-        if (ls.greedy) {
-            while (a < int(ls.drafts.size()) && seg_next[a] == ls.drafts[size_t(a)]) {
-                ++a;
-            }
-            tail_tok = seg_next[a];
-        } else if (ls.sampled) {
-            std::vector<uint32_t> rec;
-            if (st.sp.penalized()) rec = g.out;
-            bool have_tail = false;
-            for (; a < int(ls.drafts.size()); ++a) {
-                const uint32_t wt = pick_top16(st, seg.off + a, rec, uint32_t(g.out.size() + size_t(a)));
-                if (wt != ls.drafts[size_t(a)]) {
-                    tail_tok = wt;
-                    have_tail = true;
-                    break;
-                }
-                if (st.sp.penalized()) rec.push_back(wt);
-            }
-            if (!have_tail) {
-                tail_tok = pick_top16(st, seg.off + a, rec, uint32_t(g.out.size() + size_t(a)));
-            }
-        }
-        const int n_commit = 1 + a;
-
-        if (st.cached.size() > g.pos) {
-            st.cached.resize(g.pos);
-        }
-        if (st.cached.size() == g.pos) {
-            st.cached.insert(st.cached.end(), seg_toks, seg_toks + n_commit);
-        }
-
+        auto seq = sequence(st);
+        SlotOps ops{*this, st, greedy_head(st) ? h_verify_amax_ + off : nullptr, off};
+        Runner::walk(seq, ls.block, ops, walk);
+        spec::keep_path_tokens(st.cached, seq.pos, ls.block, walk);
         if (drafter_) {
             inj_seqs.push_back(ls.slot);
-            inj_feats.push_back(feat_.as<bf16>() + size_t(seg.off) * F);
-            inj_ns.push_back(n_commit);
-            inj_pos0s.push_back(g.pos);
+            inj_feats.push_back(feat_.as<bf16>() + size_t(off) * F);
+            inj_ns.push_back(walk.rows());
+            inj_pos0s.push_back(seq.pos);
         }
-
-        g.draft_proposed += uint64_t(ls.drafts.size());
-        g.draft_accepted += uint64_t(a);
-        ++g.steps;
-
-        bool hit_stop = false;
-        for (int j = 0; j < a; ++j) {
-            const uint32_t dt = ls.drafts[size_t(j)];
-            if (tok_.is_eog(dt) && !st.ignore_eos) {
-                g.tok = dt;
-                g.pos += uint32_t(1 + j);
-                g.done = true;
-                hit_stop = true;
-                break;
-            }
-            g.out.push_back(dt);
-            if (g.out.size() >= g.count) {
-                g.tok = dt;
-                g.pos += uint32_t(1 + j);
-                g.done = true;
-                hit_stop = true;
-                break;
-            }
-        }
-        if (!hit_stop) {
-            g.pos += uint32_t(n_commit);
-            if (ls.greedy || ls.sampled) {
-                g.tok = tail_tok;
-            } else {
-                std::vector<float> hrow(hp.vocab_size);
-                {
-                    ScopedRank srl(*this, head_rank());
-                    ck(cudaMemcpyAsync(hrow.data(),
-                                       vlog_.as<float>() + size_t(seg.off + a) * size_t(hp.vocab_size),
-                                       hrow.size() * sizeof(float), cudaMemcpyDeviceToHost, cur().stream));
-                }
-                synchronize();
-                g.tok = pick_host_logits(st, hrow.data(), g.out, uint32_t(g.out.size()));
-            }
-            if (g.pos + 1 >= context_) {
-                g.done = true;
-            }
-        }
-        done[ls.out_idx] = g.done;
+        done[ls.out_idx] = st.gen.done = !Runner::settle(seq, ls.block, walk, ops, st.gen.n);
     }
 
     if (drafter_ && !inj_seqs.empty()) {
@@ -1127,9 +913,9 @@ std::vector<uint32_t> MuseEngine::spec_finish(uint64_t * stats) {
     SlotState & st = sl();
     Gen & g = st.gen;
     if (stats) {
-        stats[0] = g.steps;
-        stats[1] = g.draft_proposed;
-        stats[2] = g.draft_accepted;
+        stats[0] = g.n.steps;
+        stats[1] = g.n.drafted;
+        stats[2] = g.n.accepted;
         stats[3] = uint64_t(std::chrono::duration<double, std::micro>(
             std::chrono::steady_clock::now() - g.t1).count());
         stats[4] = g.prefill_us;
