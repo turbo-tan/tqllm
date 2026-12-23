@@ -673,6 +673,8 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     }
 }
 
+// The vision encode runs before the request's prefill, outside its plan: with a long conversation kept on the device only
+// ~300 MB are free beside the banks (RTX 3090, Qwen4-35B-A3B, 55K tokens kept), and a 4096-token image needs ~1.1 GB.
 // The banks lend that room the way grow_kept lends the kept K/V's growth, and come back right after the encode.
 int FlashNextEngine::lend_device_memory(size_t bytes) {
     const auto lk = ep_lock();
