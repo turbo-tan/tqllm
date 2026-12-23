@@ -963,8 +963,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                                            : "CPU expert pool",
                                            mtp_slots, tqllm::flashnext::default_kv_host_keep(run.small_card, std::getenv("TQFN_KV_HOST_KEEP")),
                                            need >> 20);
+          size_t extra = 0;  // what rebuilding the banks takes beyond the slots themselves (measured, not estimated)
           auto size_banks = [&](size_t keep_need) {
-              size_t extra = 0;  // what rebuilding the banks takes beyond the slots themselves (measured, not estimated)
+              extra = 0;
               for (int round = 0; round < 3; ++round) {
                   for (int l = 0; l < c.layers; ++l) f.cache->release_bank(l);
                   { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
