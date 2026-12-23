@@ -257,7 +257,7 @@ if(lane < uint(NODES)) {
 
 std::array<mx::array,5> dflash_select_tree_fast(const mx::array& mapped_tail,const mx::array& unary_tail,
     const mx::array& gate_tail,const mx::array& successor_table,const mx::array& predecessors,
-    const mx::array& anchor_id,int nodes,int children,float tau,float edge) {
+    const mx::array& anchor_id,int nodes,int children,float tau,float edge,mx::array* path_lp) {
     const int D_MAX=mapped_tail.ndim()==2?mapped_tail.shape(0):0;
     if(D_MAX<1 || D_MAX>15 || mapped_tail.shape()!=mx::Shape{D_MAX,16} || mapped_tail.dtype()!=mx::uint32 ||
        unary_tail.shape()!=mapped_tail.shape() || unary_tail.dtype()!=mx::float32 ||
@@ -268,7 +268,7 @@ std::array<mx::array,5> dflash_select_tree_fast(const mx::array& mapped_tail,con
         throw std::invalid_argument("invalid DFlash fast tree selector dimensions");
     static auto tree_k=mx::fast::metal_kernel("tqllm_dflash_select_tree_fast",
         {"mapped","unary","gate","succ_tab","predecessors","anchor","params"},
-        {"tokens","parents","depths","anc_node","conv_p"},R"METAL(
+        {"tokens","parents","depths","anc_node","conv_p","path_lp"},R"METAL(
 const uint lane=thread_position_in_threadgroup.x;
 const float tau=params[0], ew=params[1];
 threadgroup float f_score[256];
@@ -276,13 +276,13 @@ threadgroup int f_parent[256], f_depth[256];
 threadgroup uint f_tok[256];
 threadgroup uint s_tok[16];
 threadgroup int s_par[16], s_dep[16], s_anc[16][8], s_cp[16][3];
-threadgroup float cand_sc[16];
+threadgroup float cand_sc[16], s_sc[16];
 threadgroup int cur_par, cur_dep, fn;
 threadgroup uint cur_tok;
 threadgroup float cur_sc;
 if(lane==0u) {
     fn=0;
-    s_tok[0]=anchor; s_par[0]=-1; s_dep[0]=0;
+    s_tok[0]=anchor; s_par[0]=-1; s_dep[0]=0; s_sc[0]=0.0f;
     s_anc[0][0]=0; for(int d=1; d<8; ++d) s_anc[0][d]=-1;
     s_cp[0][0]=-3; s_cp[0][1]=-2; s_cp[0][2]=-1;
     cur_tok=anchor; cur_par=0; cur_dep=0; cur_sc=0.0f;
@@ -353,7 +353,7 @@ for(int row=0; row<NODES; ++row) {
             f_depth[best]=f_depth[fn]; f_tok[best]=f_tok[fn];
         }
         const int nr=row+1;
-        s_tok[nr]=btok; s_par[nr]=bpar; s_dep[nr]=bdep;
+        s_tok[nr]=btok; s_par[nr]=bpar; s_dep[nr]=bdep; s_sc[nr]=bsc;
         for(int d=0; d<8; ++d) s_anc[nr][d]=(d<bdep)?s_anc[bpar][d]:(d==bdep?nr:-1);
         s_cp[nr][0]=s_cp[bpar][1]; s_cp[nr][1]=s_cp[bpar][2]; s_cp[nr][2]=bpar;
         cur_tok=btok; cur_par=nr; cur_dep=bdep; cur_sc=bsc;
@@ -364,6 +364,7 @@ if(lane < uint(NODES)) {
     tokens[lane]=s_tok[lane];
     parents[lane]=s_par[lane];
     depths[lane]=s_dep[lane];
+    path_lp[lane]=s_sc[lane];
     for(int d=0; d<8; ++d) anc_node[lane*8u+uint(d)]=s_anc[lane][d];
     conv_p[lane*3u+0u]=s_cp[lane][0];
     conv_p[lane*3u+1u]=s_cp[lane][1];
@@ -373,11 +374,12 @@ if(lane < uint(NODES)) {
     const float prm[2]={tau, edge};
     auto out=tree_k({mx::contiguous(mapped_tail),mx::contiguous(unary_tail),mx::contiguous(gate_tail),
         mx::contiguous(successor_table),mx::contiguous(predecessors),anchor_id,mx::array(prm,{2},mx::float32)},
-        {{nodes},{nodes},{nodes},{nodes,8},{nodes,3}},
-        {mx::uint32,mx::int32,mx::int32,mx::int32,mx::int32},
+        {{nodes},{nodes},{nodes},{nodes,8},{nodes,3},{nodes}},
+        {mx::uint32,mx::int32,mx::int32,mx::int32,mx::int32,mx::float32},
         {32,1,1},{32,1,1},
         {{"GT",gate_tail.dtype()},{"NODES",nodes},{"CHILDREN",children},{"MAX_DEPTH",D_MAX},{"VOCAB",predecessors.shape(0)}},
         std::nullopt,false,mx::Device(mx::Device::gpu));
+    if(path_lp) *path_lp=out[5];
     return {out[0],out[1],out[2],out[3],out[4]};
 }
 

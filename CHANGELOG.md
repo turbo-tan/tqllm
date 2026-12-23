@@ -17,6 +17,10 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Qwen4-35B on a Mac: answers after 4K tokens or more of context use sparse attention** (before: from 48K). It is faster and closer to the
   reference implementation. The text changes; `--qsa-from N` sets another start.
 - **Qwen4-35B on a Mac: 2 GB less peak memory** (#447). The default MLX buffer cache limit is now 512 MB instead of 3,072 MB (peak footprint 27.0 -> 25.0 GB on M5 Pro 48 GB, 4K prefill +10.2%); output text is unchanged.
+- **Qwen4-35B on a Mac with DFlash2: faster decoding, most on code and long prompts.** Each step now checks the tokens most likely to be
+  accepted, up to 16, from the draft tree and from an earlier repeat of the text (quoted or edited code). Requests with a temperature use the
+  same steps, so a fixed seed gives different text than 3.7.0. On M5 the verify step reads each weight once for all rows; greedy text can
+  differ from 3.7.0. The kernels of every step size are built at start.
 
 ### Fixed
 - **Qwen4-35B with quantized K/V and tree drafts: out-of-bounds read and write past `dense_k`/`dense_v` past ~2,112 tokens** (affected releases v2.2.0 through v3.7.0). `DecodeModel::accept_tree()` unconditionally ran `gather_path` on the BF16 dense-attention side buffers (`dense_k`, `dense_v`, sized to `sparse_from + 64 = 2,112` rows) on every non-contiguous accepted tree path even after the sequence passed 2,112 tokens, causing both out-of-bounds reads (NVRM Xid 31 / `an illegal memory access was encountered` on RTX 3090 and GB10) and out-of-bounds writes that could silently corrupt adjacent device memory. The dense side buffers now allocate an extra `kFullStepMaxN` (16) tail rows beyond the `sparse_from + 64` readable limit so steps starting below the limit compact completely without leaving sibling rows behind, and `accept_tree()` skips `dense_k`/`dense_v` once `spec_pos0` reaches the readable limit.

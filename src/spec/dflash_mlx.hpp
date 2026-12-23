@@ -28,11 +28,12 @@ std::array<mlx::core::array,5> dflash_select_tree(const mlx::core::array& mapped
     const mlx::core::array& gate,const mlx::core::array& successors,
     const mlx::core::array& predecessors,const mlx::core::array& anchor,
     int nodes,int children=2,float tau=1.0f,float edge=1.0f);
-// Fast path reading successor_table [V, 256] BF16 directly from tail [7, 16] candidates (zero concat / take / cast)
+// Fast path reading successor_table [V, 256] BF16 directly from tail [7, 16] candidates (zero concat / take / cast).
+// path_lp, when given, receives the log chance of every row's path [nodes] float32; the rows are in falling order of it
 std::array<mlx::core::array,5> dflash_select_tree_fast(const mlx::core::array& mapped_tail,const mlx::core::array& unary_tail,
     const mlx::core::array& gate_tail,const mlx::core::array& successor_table,
     const mlx::core::array& predecessors,const mlx::core::array& anchor,
-    int nodes,int children=2,float tau=1.0f,float edge=1.0f);
+    int nodes,int children=2,float tau=1.0f,float edge=1.0f,mlx::core::array* path_lp=nullptr);
 // the 16 largest logits per row in [0, limit) (limit == 0: all columns), largest first (ties: lower column first):
 // {column ids (uint32), values (float32)} [rows, 16]; reads logits directly in float32 / bfloat16 / float16 without copying
 std::pair<mlx::core::array,mlx::core::array> dflash_top16(const mlx::core::array& logits,int limit=0);

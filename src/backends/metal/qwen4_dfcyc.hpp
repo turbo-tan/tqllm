@@ -26,8 +26,9 @@ struct Qwen4DfCycleProf {
         return v;
     }
     std::array<double, kPhases> us{};
-    std::array<uint64_t, 9> acc_hist{};  // accepted drafted tokens per cycle (0..8)
-    std::array<uint64_t, 9> nodes_hist{};  // verify rows per cycle
+    std::array<uint64_t, 16> acc_hist{};  // accepted drafted tokens per cycle (0..15)
+    uint64_t rows = 0, copied = 0;  // verified rows, and those from the copy chain
+    double expected = 0;            // tokens the step plans promised
     uint64_t cycles = 0, emitted = 0;
     Clock::time_point mark{}, last_end{};
     bool have_end = false;
@@ -42,14 +43,16 @@ struct Qwen4DfCycleProf {
         us[size_t(p)] += std::chrono::duration<double, std::micro>(now - mark).count();
         mark = now;
     }
-    void end(int nodes, int accepted) {
+    void end(int nodes, int accepted, double plan = 0.0, int copy_rows = 0) {
         lap(kAccept);
         last_end = mark;
         have_end = true;
         ++cycles;
         emitted += uint64_t(accepted + 1);
-        ++acc_hist[size_t(accepted < 0 ? 0 : (accepted > 8 ? 8 : accepted))];
-        ++nodes_hist[size_t(nodes < 0 ? 0 : (nodes > 8 ? 8 : nodes))];
+        ++acc_hist[size_t(accepted < 0 ? 0 : (accepted > 15 ? 15 : accepted))];
+        rows += uint64_t(nodes);
+        copied += uint64_t(copy_rows);
+        expected += plan;
     }
     void report(uint64_t out_tokens, double decode_us) const {
         if (!on() || cycles == 0) return;
@@ -65,9 +68,7 @@ struct Qwen4DfCycleProf {
                      us[kHost] / 1e3 / c, us[kAccept] / 1e3 / c, us[kGap] / 1e3 / c);
         for (size_t i = 0; i < acc_hist.size(); ++i)
             std::fprintf(stderr, "%s%llu", i ? "," : "", (unsigned long long)acc_hist[i]);
-        std::fprintf(stderr, " nodes6=%llu nodes8=%llu other=%llu\n", (unsigned long long)nodes_hist[6],
-                     (unsigned long long)nodes_hist[8],
-                     (unsigned long long)(cycles - nodes_hist[6] - nodes_hist[8]));
+        std::fprintf(stderr, " rows/cycle=%.2f copied/cycle=%.2f planned tok/cycle=%.3f\n", double(rows) / c, double(copied) / c, expected / c);
     }
 };
 
