@@ -1383,6 +1383,54 @@ int main() {
         }
     }
 
+    // Slots of their own size (#381): experts of 1.0 to 2.5 bpw. The plan counts what SizedSlots gives the bank.
+    {
+        constexpr int E = 48, K = 4, D = 512, F = 1024;
+        const auto tensor = [](int rows, int cols, std::vector<uint8_t> layouts) {
+            GgufTensor t;
+            t.ne = {uint64_t(cols), uint64_t(rows), uint64_t(layouts.size())};
+            for (uint8_t kh : layouts) t.bytes += x3_padded_slot_bytes(rows, cols, uint32_t(kh) * 8);
+            t.uniform_slices = false;
+            t.slot_bytes = x3_padded_slot_bytes(rows, cols, uint32_t(*std::max_element(layouts.begin(), layouts.end())) * 8);
+            t.slice_layouts = std::make_shared<std::vector<uint8_t>>(std::move(layouts));
+            return t;
+        };
+        std::vector<uint8_t> ku(E), kd(E);
+        for (int e = 0; e < E; ++e) { ku[size_t(e)] = uint8_t(2 + e % 4); kd[size_t(e)] = uint8_t(2 + (e * 3 + e / 4) % 4); }
+        const GgufTensor up = tensor(F, D, ku), down = tensor(D, F, kd);
+        NemoChonkConfig cfg;
+        cfg.n_expert = E;
+        cfg.n_expert_used = K;
+        const auto b = nemochonk_layer_bank(up, down, cfg);
+        check(b.sized && b.slot == up.slot_bytes + down.slot_bytes, "own-size slots: the widest slot stays the RAM tier's block");
+        check(b.at(E) == up.bytes + down.bytes && b.at(E) * 10 < b.slot * E * 8, "own-size slots: a full bank takes what the experts take");
+        check(b.at(K) == b.slot * K, "own-size slots: a bank of top-k slots holds any top-k experts");
+        bool grows = true;
+        for (int n = 1; n < E; ++n) grows &= b.at(n) <= b.slot * size_t(n);
+        check(grows, "own-size slots: never more than uniform slots");
+        const auto budget = [&](size_t bytes) {
+            return expert_layer_slots(bytes, std::vector<LayerBankBytes>{b, b}, {0, 0}, K, E);
+        };
+        const auto half = budget(b.slot * E);  // half of what both layers took with uniform slots
+        check(half.bytes == b.at(half.slots[0]) + b.at(half.slots[1]) && half.bytes <= b.slot * E, "own-size slots: the plan's bytes are the banks' bytes");
+        check(half.slots[0] > E / 2 + 4 && half.slots[1] > E / 2 + 4, "own-size slots: the same budget holds more experts");
+        check(budget(2 * b.at(E)).slots == std::vector<int>({E, E}), "own-size slots: the experts' own bytes are enough for full banks");
+        const auto capped = nemochonk_cap_unbuilt_slots(b.at(E) + b.at(20), {E, E}, std::vector<LayerBankBytes>{b, b}, {0, 0}, K, E);
+        check(capped[1] == E && capped[0] >= K && capped[0] < E && b.at(capped[0]) <= b.at(20), "own-size slots: KV growth takes from one layer");
+
+        // one width in the whole projection, or no layouts: slot x stride, as for every other format
+        const GgufTensor even = tensor(D, F, std::vector<uint8_t>(E, 3));
+        const auto one = nemochonk_layer_bank(up, even, cfg);
+        check(one.sized && one.at(E) == up.bytes + even.bytes, "own-size slots: only one projection mixes widths");
+        GgufTensor plain;
+        plain.ne = {F, D, E};
+        plain.bytes = uint64_t(E) * 4096;
+        const auto uni = nemochonk_layer_bank(plain, plain, cfg);
+        check(!uni.sized && uni.at(7) == 7 * 8192, "own-size slots: a format with one size keeps uniform slots");
+        check(nemochonk_vram_in_host_bytes(b.at(E), b.at(E), b.slot * E) == b.slot * E && nemochonk_vram_in_host_bytes(5, 7, 7) == 5,
+              "own-size slots: VRAM bytes in the RAM tier's unit");
+    }
+
     // Flash 422B EXL3 1.75bpw on 96 GB (#382): 36 layers of one slot size with 183 of 512 experts missing in VRAM, and the
     // MTP layer, a size of its own, all in VRAM. By missing experts its class gets no block, which must not turn the tier off.
     {

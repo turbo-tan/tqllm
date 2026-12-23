@@ -17,6 +17,11 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Qwen4-35B on a Mac: answers after 4K tokens or more of context use sparse attention** (before: from 48K). It is faster and closer to the
   reference implementation. The text changes; `--qsa-from N` sets another start.
 
+- **NemoChonk EXL3 files with mixed expert widths need less VRAM** (#381). Every expert in VRAM had a slot of its layer's widest expert. Slots now have
+  the size of their expert, and a layer that is only partly in VRAM gets a mix of slot sizes. The experts of the Flash-422B 1.75bpw file take 88.9
+  GiB of VRAM when all are loaded, before 124.3 GiB (computed from the file), and a card that holds a part of them holds more. The RAM tier still
+  uses blocks of the widest size.
+
 ### Fixed
 - **NemoChonk: system RAM is used for experts again when one layer is fully in VRAM** (#382). With files whose MTP layer has its own expert size, such as
   the EXL3 1.75bpw file of Flash 422B on a 96 GB card, the RAM tier switched itself off without a message, and `TQLLM_HOST_TIER` had no effect.

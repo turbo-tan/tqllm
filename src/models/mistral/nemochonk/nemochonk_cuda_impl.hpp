@@ -423,6 +423,7 @@ struct NemoChonkCuda final : Engine {
     // Host-tier attachment & CPU-lane calibration (called from builtin_nemochonk.cpp after --fit settles)
     void calibrate_cpu_lane_once();
     void fit_host_tier();
+    void seat_static_order(int mi);
     bool preload_layer_eligible(int mi) const;
     bool has_actionable_idle_work() const;
     bool tp_any_flag(bool local_flag, bool throw_on_lost);
@@ -685,7 +686,12 @@ struct NemoChonkCuda final : Engine {
     std::unique_ptr<MixedExpertCache> bank;
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
-    std::vector<size_t> moe_slot_bytes;
+    std::vector<size_t> moe_slot_bytes;       // the widest expert: host tier block, staging and scratch slot; 0: no bank
+    std::vector<LayerBankBytes> moe_bank;     // what the layer's bank takes in VRAM
+    size_t moe_bank_bytes(int mi, int slots) const {
+        if (mi < 0 || size_t(mi) >= moe_slot_bytes.size() || !moe_slot_bytes[size_t(mi)]) return 0;
+        return moe_bank[size_t(mi)].at(slots);
+    }
     size_t max_moe_slot_bytes = 0;
     size_t cpu_pf_max_asg = 0;
     int sw_transient_slots = 0;  // super-window borrowed scratch slots when permanent decode scratch is omitted
@@ -915,6 +921,7 @@ struct NemoChonkCuda final : Engine {
     static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {
         return fmt && (type == GGML_MXFP4 || type == GGML_X3 || fmt->expert_kernel_id() >= 0);
     }
+    // In the unit of host_tier_total_experts_b, which it is compared with: every expert at the widest one's size.
     uint64_t current_vram_bank_bytes() const {
         if (!bank) return uint64_t(host_tier_vram_bank_b);
         uint64_t bytes = 0;

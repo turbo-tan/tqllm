@@ -223,7 +223,7 @@ size_t NemoChonkCuda::unbuilt_floor_bytes() const noexcept {
     for (int mi = 0; mi < n_local_moe; ++mi) {
         if (size_t(mi) < moe_slot_bytes.size() && size_t(mi) < moe_floor_slots.size() &&
             moe_slot_bytes[size_t(mi)] > 0 && !bank->bank_ready(mi)) {
-            bytes += moe_slot_bytes[size_t(mi)] * size_t(std::min(moe_floor_slots[size_t(mi)], bank->slots(mi)));
+            bytes += moe_bank_bytes(mi, std::min(moe_floor_slots[size_t(mi)], bank->slots(mi)));
         }
     }
     return bytes;
@@ -234,7 +234,7 @@ size_t NemoChonkCuda::unbuilt_planned_bytes() const noexcept {
     size_t bytes = 0;
     for (int mi = 0; mi < n_local_moe; ++mi) {
         if (size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0 && !bank->bank_ready(mi)) {
-            bytes += moe_slot_bytes[size_t(mi)] * size_t(bank->slots(mi));
+            bytes += moe_bank_bytes(mi, bank->slots(mi));
         }
     }
     return bytes;
@@ -242,15 +242,15 @@ size_t NemoChonkCuda::unbuilt_planned_bytes() const noexcept {
 
 void NemoChonkCuda::cap_unbuilt_to_free() {
     if (!bank || bank_budget_explicit || moe_slot_bytes.empty()) return;
-    std::vector<size_t> unbuilt_sb(moe_slot_bytes.size(), 0u);
+    std::vector<LayerBankBytes> unbuilt(moe_slot_bytes.size());
     std::vector<int> cur_caps(moe_slot_bytes.size(), 0);
     bool any_unbuilt = false;
     size_t planned_b = 0;
     for (int mi = 0; mi < n_local_moe; ++mi) {
         if (size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0 && !bank->bank_ready(mi)) {
-            unbuilt_sb[size_t(mi)] = moe_slot_bytes[size_t(mi)];
+            unbuilt[size_t(mi)] = moe_bank[size_t(mi)];
             cur_caps[size_t(mi)] = bank->slots(mi);
-            planned_b += unbuilt_sb[size_t(mi)] * size_t(cur_caps[size_t(mi)]);
+            planned_b += unbuilt[size_t(mi)].at(cur_caps[size_t(mi)]);
             any_unbuilt = true;
         }
     }
@@ -264,7 +264,7 @@ void NemoChonkCuda::cap_unbuilt_to_free() {
         avail_unbuilt = fr > keep ? fr - keep : 0u;
     }
     const auto next_caps = nemochonk_cap_unbuilt_slots(
-        avail_unbuilt, cur_caps, unbuilt_sb, moe_vram_spread, cfg.n_expert_used, cfg.n_expert);
+        avail_unbuilt, cur_caps, unbuilt, moe_vram_spread, cfg.n_expert_used, cfg.n_expert);
     bank->cap_unbuilt_layers(next_caps);
     if (preload_initialized && !preload_paused) {
         refresh_preload_state_local(/*reset_cursor=*/false);
