@@ -36,6 +36,7 @@ struct Ds41DsparkLayer {
     Mat exp_gate, exp_up, exp_down;
     bool exp_use_dedup = false;
     bool oa_use_grouped = false;
+    bool oa_use_grouped_slices = false;
 };
 
 // Optional caller-provided scratch buffers (e.g. dead prefill workspace) enabling bulk cuBLAS FP16 GEMM

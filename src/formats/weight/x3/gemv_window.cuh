@@ -26,6 +26,7 @@
 
 #include <cuda_bf16.h>
 #include <stdexcept>
+#include <type_traits>
 
 namespace tqllm {
 namespace x3 {
@@ -70,6 +71,9 @@ __device__ __forceinline__ void xw_had_row(const half* xr, const half* suh, half
     o[1] = __floats2half2_rn(h2 * kRScale, h3 * kRScale);
 }
 
+__device__ __forceinline__ int xw_ldx(const XwList& L) { return L.ldx > 0 ? L.ldx : L.cols; }
+__device__ __forceinline__ int xw_ldx(const XwMoeList& L) { return L.cols; }
+
 template <class List>
 __device__ __forceinline__ void xw_had_in_body(const List& L, const half* __restrict__ x) {
     XwWarpTask w;
@@ -83,7 +87,7 @@ __device__ __forceinline__ void xw_had_in_body(const List& L, const half* __rest
         *reinterpret_cast<uint2*>(a + w.c0) = make_uint2(0u, 0u);
         return;
     }
-    xw_had_row((P.x ? P.x : x) + (size_t) row * L.cols, P.suh, a, w.c0);
+    xw_had_row((P.x ? P.x : x) + (size_t) row * xw_ldx(L), P.suh, a, w.c0);
 }
 
 [[maybe_unused]] static __global__ void xw_had_in(XwList L, const half* __restrict__ x) { xw_had_in_body(L, x); }
@@ -118,6 +122,12 @@ __device__ __forceinline__ void xw_out_body(const List& L, Out* __restrict__ y, 
     XwWarpTask w;
     if (!xw_warp_task(L, -1, w)) return;
     const XwPart& P = L.p[w.part];
+    if constexpr (std::is_same_v<List, XwList> && std::is_same_v<Out, float>) {
+        if (L.y_f32[w.part]) {
+            xw_out_row(P, L.n, w.t, w.c0, L.y_f32[w.part] + (size_t) w.t * P.rows + w.c0);
+            return;
+        }
+    }
     xw_out_row(P, L.n, w.t, w.c0, y + (size_t) w.t * ldy + P.out_off + w.c0);
 }
 

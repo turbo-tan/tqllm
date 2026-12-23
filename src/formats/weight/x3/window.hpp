@@ -12,7 +12,7 @@
 namespace tqllm {
 namespace x3 {
 
-constexpr int XW_MAX_PARTS = 4;
+constexpr int XW_MAX_PARTS = 8;
 constexpr int XW_MAX_N = 16;
 constexpr int XW_MAX_ITEM_SLICES = 160;   // k slices per gemv item: the A stage stays <= 41 KB at n = 8 (two blocks per SM)
 // Routed-expert items were tried at 192 slices (x3-moe-bench --cold: +8-10 % at n = 1-4, -20 % at n = 8, where the
@@ -42,7 +42,7 @@ struct XwPart {
     int out_off;         // row offset of the part inside y (dense / decode lists); with aidx it is 0, or the row offset
                          // of the up half when gate and up ran as one call. Prompt lists of a padded bank: the trellis
                          // words the host launches this part with (x3_slot_check)
-    const half* x;       // MoE lists: this part's input [cols] (dense lists: the call's x, nullptr here)
+    const half* x;       // per-part input [cols] (MoE lists and grouped_slices; nullptr = call's x)
     const int* gsrc;     // prompt MoE lists: the pass's assignment ids (column t = assignment gsrc[t])
     int nv;              // prompt MoE lists: valid columns of the pass (the rest stage zeros, write nothing)
     int sdiv;            // prompt MoE lists: input row of assignment a = a / sdiv (1: per-slot input, else topk)
@@ -57,8 +57,10 @@ struct XwPart {
 
 struct XwList {
     XwPart p[XW_MAX_PARTS];
+    float* y_f32[XW_MAX_PARTS];  // optional per-part FP32 output base (nullptr = use y + ldy)
     int count;
     int cols;            // input size (shared by all parts)
+    int ldx;             // input row stride in halfs (0 or cols for dense; groups * cols for grouped_slices)
     int n;               // batch columns 1..XW_MAX_N
     int items;           // total gemv items
 };
@@ -156,7 +158,8 @@ inline size_t xw_scratch_bytes(const int* rows, int count, int cols, int num_sms
 }
 
 inline void xw_begin(XwList& L, int cols, int n) {
-    L.count = 0; L.cols = cols; L.n = n; L.items = 0;
+    L = {};
+    L.cols = cols; L.ldx = cols; L.n = n;
 }
 
 // Appends a part; returns false when the list is full.

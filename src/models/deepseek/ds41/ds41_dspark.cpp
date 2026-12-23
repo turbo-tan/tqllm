@@ -138,6 +138,7 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
         w.qa_norm = load_vec(p + "attn_q_a_norm.weight");
         w.qb = load_mat(p + "attn_q_b.weight");
         w.kv = load_mat(p + "attn_kv.weight");
+        ds41_warm_pair(w.qa.mat, w.kv.mat);
         w.kv_norm = load_vec(p + "attn_kv_a_norm.weight");
         w.sinks = load_vec(p + "attn_sinks.weight");
         w.oa = ds41_load_grouped_matrix(g, p + "attn_output_a", cfg_.o_groups, /*allow_tile_dense=*/true,
@@ -149,6 +150,7 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
             w.shared_gate = load_mat(p + "ffn_gate_shexp.weight");
             w.shared_up = load_mat(p + "ffn_up_shexp.weight");
             w.shared_down = load_mat(p + "ffn_down_shexp.weight");
+            ds41_warm_pair(w.shared_gate.mat, w.shared_up.mat);
         }
         if (use_cpu_x3) {
             const auto & tg = g.tensors.at(p + "ffn_gate_exps.weight");
@@ -302,6 +304,10 @@ Ds41Dspark::Ds41Dspark(const GgufFile & g, Ds41DsparkConfig dcfg, const Ds41Conf
         w.oa_use_grouped = oa_dmap_ != nullptr && w.oa.groups.size() == size_t(og) && w.oa.mat.fmt != nullptr &&
                            size_t(B) * size_t(nh) * size_t(D) <= proj_half_elems_ &&
                            w.oa.mat.fmt->grouped_matvec_f32_supported(w.oa.mat, og, orank, proj_half_, o_mid_, oa_dmap_);
+        w.oa_use_grouped_slices = !w.oa_use_grouped && og > 1 && w.oa.groups.size() == size_t(og) &&
+                                  w.oa.groups[0].fmt != nullptr && B <= w.oa.groups[0].fmt->max_matvec_cols() &&
+                                  size_t(B) * size_t(nh) * size_t(D) <= proj_half_elems_ &&
+                                  w.oa.groups[0].fmt->grouped_slices_matvec_f32_supported(w.oa.groups.data(), og);
     }
 
     route_scores_ = fbuf(size_t(B) * size_t(E));
@@ -644,10 +650,17 @@ void Ds41Dspark::run_trunk_ops(const int * pos_dev, bool need_conf) {
             if (!w.oa.mat.fmt->grouped_matvec_f32_dedup(w.oa.mat, proj_half_, o_mid_, og, orank, oa_dmap_, stream_))
                 throw std::runtime_error("deepseek41 dspark: grouped OA dispatch failed unexpectedly");
         } else {
-            for (int gr = 0; gr < og; ++gr) {
-                common::gather_cols(att_, nh * D, gr * gwidth, gwidth, B, gin_, stream_);
-                project(w.oa.groups[size_t(gr)], gin_, nullptr, gout_, B);
-                ds41_scatter_cols(gout_, orank, og * orank, gr * orank, B, o_mid_, stream_);
+            bool fused_oa = false;
+            if (w.oa_use_grouped_slices) {
+                common::f32_to_half(att_, proj_half_, B * nh * D, stream_);
+                fused_oa = w.oa.groups[0].fmt->grouped_slices_matvec_f32(w.oa.groups.data(), og, proj_half_, o_mid_, B, stream_);
+            }
+            if (!fused_oa) {
+                for (int gr = 0; gr < og; ++gr) {
+                    common::gather_cols(att_, nh * D, gr * gwidth, gwidth, B, gin_, stream_);
+                    project(w.oa.groups[size_t(gr)], gin_, nullptr, gout_, B);
+                    ds41_scatter_cols(gout_, orank, og * orank, gr * orank, B, o_mid_, stream_);
+                }
             }
         }
         project(w.ob.mat, o_mid_, nullptr, y_, B);
