@@ -59,6 +59,8 @@ void run_prefill_shared_expert_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, 
                                         Ds41PrefillWork &pf);
 void run_prefill_shared_expert_whole(Ds41Cuda &e, const Ds41Layer &w, int l, int total,
                                      const __half *whole_xh, float *whole_y, Ds41PrefillWork &pf);
+bool ds41_want_prefill_cpu_lane(const Ds41Cuda &e, int local_layer, int n_tokens, bool allow_cpu_lane,
+                                bool layer_borrowed);
 void run_prefill_routed_moe_lots(Ds41Cuda &e, int l, int local_layer, int wpos, int n_tokens, uint32_t cached,
                                  bool allow_cpu_lane, const int *routed_ids, const __half *src_xh,
                                  __nv_bfloat16 *down_b_dst, float *y_dst, const float *weights_dst,

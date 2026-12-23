@@ -1755,6 +1755,178 @@ static void prefill_vs_decode_cpu_lane_freq_isolation() {
             "T25: free-block prefill admission + hit (is_decode=false) stays at natural freq=2 without flooring to 4");
 }
 
+static void read_into_reclaims_released_at_share() {
+    // 1) Pure HostTierIndex layer_live_resident accounting across release / touch / restore_mru / drop / retire / evict.
+    {
+        HostTierIndex idx(2, 16, 8);
+        for (int e = 0; e < 4; ++e) require(idx.take(0, e, no_fence) >= 0, "fill layer 0 share");
+        for (int e = 0; e < 4; ++e) require(idx.take(1, e, no_fence) >= 0, "fill layer 1 share");
+        idx.unpin_all();
+        idx.complete(idx.mark() + 1);
+        require(idx.layer_resident(0) == 4 && idx.layer_released(0) == 0 && idx.layer_live_resident(0) == 4,
+                "T26: initial live counts match resident");
+        idx.release(0, 0);
+        idx.release(0, 1);
+        require(idx.layer_resident(0) == 4 && idx.layer_released(0) == 2 && idx.layer_live_resident(0) == 2,
+                "T26: release decrements layer_live_resident without dropping layer_resident");
+        require(idx.find(0, 0) >= 0 && idx.layer_released(0) == 1 && idx.layer_live_resident(0) == 3,
+                "T26: find()/touch() clears released flag and restores layer_live_resident");
+        idx.unpin_all();
+        idx.release(0, 0);
+        idx.restore_mru(idx.peek(0, 1));
+        require(idx.layer_released(0) == 1 && idx.layer_live_resident(0) == 3,
+                "T26: restore_mru restores layer_live_resident");
+        idx.release(0, 2);
+        idx.drop(idx.peek(0, 2));
+        require(idx.layer_resident(0) == 3 && idx.layer_released(0) == 1 && idx.layer_live_resident(0) == 2,
+                "T26: drop of released block decrements both resident and released");
+        const int b0 = idx.peek(0, 0);
+        idx.retire({b0});
+        require(idx.layer_resident(0) == 2 && idx.layer_released(0) == 0 && idx.layer_live_resident(0) == 2,
+                "T26: retire of released block decrements both resident and released");
+    }
+    // 1b) Under freq_mode_, take() fences an unfenced prior-epoch released block instead of evicting live residents.
+    {
+        HostTierIndex idx(1, 16, 4);
+        idx.set_frequency_admission(true);
+        for (int e = 0; e < 4; ++e) require(idx.take(0, e, no_fence) >= 0, "T26b: fill");
+        idx.unpin_all();
+        idx.complete(idx.mark() + 1);  // all 4 blocks safe (used < safe_)
+        const int b0 = idx.peek(0, 0);
+        idx.release(0, 0);
+        (void)idx.mark();  // b0.used is now in an unfenced prior epoch (safe_ <= b0.used < epoch_)
+        int fenced = 0;
+        const int b_new = idx.take(0, 4, [&] { ++fenced; });
+        require(fenced == 1 && b_new == b0 && idx.peek(0, 1) >= 0 && idx.peek(0, 2) >= 0 && idx.peek(0, 3) >= 0,
+                "T26b: freq_mode take() fences prior-epoch released block before evicting live residents");
+    }
+
+    // 2) HostExpertTier::begin_read_into reclaims same-layer released VRAM duplicates even when layer_resident == share.
+    constexpr size_t kBlk = 4096;
+    const std::vector<size_t> sizes{kBlk, kBlk};
+    std::vector<char> mem(8 * kBlk, 0);  // 2 layers -> share = 4 blocks per layer
+    HostExpertTier tier(2, 32, sizes, mem.data(), mem.size(),
+                        [](int l, int e, char * dst) { std::memset(dst, char(l * 32 + e + 1), kBlk); }, 2);
+    tier.set_frequency_admission(true);
+    tier.ensure(0, {0, 1, 2, 3}, no_fence);
+    tier.ensure(1, {0, 1, 2, 3}, no_fence);
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    // Simulate 2 layer-0 experts moving to VRAM (marked released in HostTier).
+    tier.release(0, 0);
+    tier.release(0, 1);
+    tier.complete(tier.mark() + 1);
+    require(tier.layer_resident(0) == 4 && tier.layer_live_resident(0) == 2,
+            "T26: layer 0 has 2 live + 2 released blocks at share=4");
+
+    std::vector<char> stage(4 * kBlk, 0);
+    HostExpertTier::ReadIntoJob job{};
+    tier.begin_read_into(0, {10, 11, 12}, stage.data(), kBlk, /*admit_free=*/true, job);
+    tier.finish_read_into(job);
+    tier.unpin_ext_blocks(0, job.ext_blocks);
+    require(tier.peek(0, 10) >= 0 && tier.peek(0, 11) >= 0 && tier.peek(0, 12) < 0,
+            "T26: begin_read_into reclaims exactly the 2 released duplicates and streams the 3rd miss");
+    require(tier.layer_resident(0) == 4 && tier.layer_live_resident(0) == 4 && tier.layer_live_resident(1) == 4,
+            "T26: both layers end at 4/4 live blocks with 0 cross-layer stealing");
+
+    // 3a) Multi-turn fair-share isolation: Turn 1 marks every layer seen with 1 block; Turn 2 on Layer 0
+    //     must still respect Layers 1..2's remaining fair-share deficits (both begin_read_into & start_prefill_admit_free).
+    {
+        const std::vector<size_t> s3{kBlk, kBlk, kBlk};
+        std::vector<char> m3(12 * kBlk, 0);  // 3 layers -> share = 4
+        HostExpertTier t3(3, 32, s3, m3.data(), m3.size(),
+                          [](int l, int e, char * dst) { std::memset(dst, char(l * 32 + e + 1), kBlk); }, 2);
+        std::vector<char> stg(8 * kBlk, 0);
+        HostExpertTier::ReadIntoJob j{};
+        for (int l = 0; l < 3; ++l) {
+            t3.begin_read_into(l, {0}, stg.data(), kBlk, /*admit_free=*/true, j);
+            t3.finish_read_into(j);
+            t3.unpin_ext_blocks(l, j.ext_blocks);
+        }
+        // All 3 layers are now seen with 1/4 live blocks (deficit = 3 each; 9 free blocks remain).
+        t3.begin_read_into(0, {1, 2, 3, 4, 5}, stg.data(), kBlk, /*admit_free=*/true, j);
+        t3.finish_read_into(j);
+        t3.unpin_ext_blocks(0, j.ext_blocks);
+        require(t3.layer_live_resident(0) == 4 && t3.peek(0, 3) >= 0 && t3.peek(0, 4) < 0 && t3.safe_free_blocks(1) == 6,
+                "T26: Turn-2 begin_read_into respects seen peers' fair-share deficits (leaves 6 free for L1+L2)");
+        require(t3.start_prefill_admit_free(1, {1, 2, 3, 4, 5}), "T26: start_prefill_admit_free runs for L1");
+        t3.finish_prefill_admit_free();
+        require(t3.layer_live_resident(1) == 4 && t3.peek(1, 3) >= 0 && t3.peek(1, 4) < 0 && t3.safe_free_blocks(2) == 3,
+                "T26: start_prefill_admit_free respects L2 deficit and leaves 3 free blocks");
+        t3.begin_read_into(2, {1, 2, 3}, stg.data(), kBlk, /*admit_free=*/true, j);
+        t3.finish_read_into(j);
+        t3.unpin_ext_blocks(2, j.ext_blocks);
+        require(t3.layer_live_resident(2) == 4 && t3.resident() == 12,
+                "T26: L2 receives all remaining reserved blocks and fills tier to 12/12");
+    }
+
+    // 3b) Class-remainder surplus + released-first reclamation without draining reserved free blocks.
+    {
+        const std::vector<size_t> s3{kBlk, kBlk, kBlk};
+        std::vector<char> m3(14 * kBlk, 0);  // 3 layers -> share = 4, 2 class-remainder surplus blocks
+        HostExpertTier t3(3, 32, s3, m3.data(), m3.size(),
+                          [](int l, int e, char * dst) { std::memset(dst, char(l * 32 + e + 1), kBlk); }, 2);
+        std::vector<char> stg(8 * kBlk, 0);
+        HostExpertTier::ReadIntoJob j{};
+        t3.begin_read_into(0, {0, 1}, stg.data(), kBlk, /*admit_free=*/true, j);
+        t3.finish_read_into(j);
+        t3.unpin_ext_blocks(0, j.ext_blocks);
+        // L1 may claim its 4 + 2 class-remainder surplus = 6, reserving 2 for L0 + 4 for L2 = 6 free blocks.
+        t3.begin_read_into(1, {0, 1, 2, 3, 4, 5, 6}, stg.data(), kBlk, /*admit_free=*/true, j);
+        t3.finish_read_into(j);
+        t3.unpin_ext_blocks(1, j.ext_blocks);
+        require(t3.layer_live_resident(1) == 6 && t3.peek(1, 5) >= 0 && t3.peek(1, 6) < 0 && t3.safe_free_blocks(2) == 6,
+                "T26: dense layer claims class-remainder surplus while preserving L0+L2 fair-share deficits");
+        // Release 4 blocks on L1 (dropping live from 6 -> 2 < share=4): reclaiming must reuse 2 of L1's released
+        // duplicates up to share=4 (streaming the 3rd) without touching the 6 free blocks reserved for L0 and L2.
+        for (int e : {0, 1, 2, 3}) t3.release(1, e);
+        t3.complete(t3.mark() + 1);
+        t3.begin_read_into(1, {7, 8, 9}, stg.data(), kBlk, /*admit_free=*/true, j);
+        t3.finish_read_into(j);
+        t3.unpin_ext_blocks(1, j.ext_blocks);
+        require(t3.peek(1, 7) >= 0 && t3.peek(1, 8) >= 0 && t3.peek(1, 9) < 0 &&
+                    t3.layer_live_resident(1) == 4 && t3.safe_free_blocks(2) == 6,
+                "T26: released-first reclamation refills to share=4 and keeps all 6 reserved free blocks untouched");
+    }
+
+    // 3c) Under-share stage_buf=nullptr admission never throws or strands under peer decode excess or
+    //     unfenced released blocks (NemoChonk Pass-A and start_prefill_admit_free regression guard).
+    {
+        const std::vector<size_t> s3{kBlk, kBlk, kBlk};
+        std::vector<char> m3(30 * kBlk, 0);  // 3 layers -> share = 10
+        HostExpertTier t3(3, 32, s3, m3.data(), m3.size(),
+                          [](int l, int e, char * dst) { std::memset(dst, char(l * 32 + e + 1), kBlk); }, 2);
+        HostExpertTier::ReadIntoJob j{};
+        t3.ensure(0, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, no_fence);  // decode excess: 12 > share=10
+        t3.ensure(1, {0, 1, 2, 3, 4, 5}, no_fence);
+        t3.ensure(2, {0, 1, 2, 3, 4, 5}, no_fence);
+        t3.unpin_all();
+        t3.complete(t3.mark() + 1);
+        t3.begin_read_into(1, {10, 11, 12, 13}, nullptr, 0, /*admit_free=*/true, j);
+        t3.finish_read_into(j);
+        t3.unpin_ext_blocks(1, j.ext_blocks);
+        require(t3.layer_resident(1) == 10 && t3.safe_free_blocks(2) == 2,
+                "T26: under-share stage_buf=nullptr succeeds under peer decode excess");
+
+        HostExpertTier t3u(3, 32, s3, m3.data(), m3.size(),
+                           [](int l, int e, char * dst) { std::memset(dst, char(l * 32 + e + 1), kBlk); }, 2);
+        t3u.ensure(0, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, no_fence);
+        t3u.ensure(1, {0, 1, 2, 3, 4, 5, 6, 7}, no_fence);
+        t3u.unpin_all();
+        for (int e : {0, 1, 2, 3}) t3u.release(0, e);  // unfenced (open epoch)
+        t3u.begin_read_into(1, {20, 21}, nullptr, 0, /*admit_free=*/true, j);
+        t3u.finish_read_into(j);
+        t3u.unpin_ext_blocks(1, j.ext_blocks);
+        require(t3u.layer_resident(1) == 10 && t3u.safe_free_blocks(2) == 10,
+                "T26: under-share stage_buf=nullptr succeeds with unfenced peer released blocks");
+        require(t3u.start_prefill_admit_free(2, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}),
+                "T26: start_prefill_admit_free launches for L2 despite unfenced peer released blocks");
+        t3u.finish_prefill_admit_free();
+        require(t3u.layer_resident(2) == 10 && t3u.safe_free_blocks(2) == 0,
+                "T26: start_prefill_admit_free fills L2 to share=10 without stranding free blocks");
+    }
+}
+
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
@@ -1767,6 +1939,7 @@ int main() {
         async_read_into_cold_evict_admission(); raw_part_loader_and_row_major_flags();
         async_prefill_admit_free();
         prefill_vs_decode_cpu_lane_freq_isolation();
+        read_into_reclaims_released_at_share();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;

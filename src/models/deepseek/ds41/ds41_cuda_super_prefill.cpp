@@ -170,10 +170,12 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
             ? size_t(host_tier->attached_chunks() - host_tier_min_viable_chunks) * host_tier->chunk_bytes()
             : 0;
     const size_t lazy_engram = (!host_tier_fitted_once && engram.is_open()) ? engram.cache_bytes() : 0;
+    const size_t lazy_nvme_ring =
+        (pf_nvme_ring.wave_cap == 0) ? (size_t(pf_nvme_ring_plan_bytes()) * local_ranks) : 0u;
     const size_t pending_tier_b = (!host_tier_fitted_once && host_tier) ? (host_tier_plan.want_bytes * local_ranks) : 0;
     const size_t host_reserve =
         (host_tier ? host_tier_plan.reserve_bytes : kDs41MinDecodeReserve) + base_scratch + lazy_engram +
-        kDs41HostTierChunk + (size_t(4) << 30);
+        lazy_nvme_ring + kDs41HostTierChunk + (size_t(4) << 30);
     const size_t effective_avail = cur_avail_ram > pending_tier_b ? (cur_avail_ram - pending_tier_b) : 0;
     const size_t unpinned_extra = effective_avail > host_reserve ? (effective_avail - host_reserve) : 0;
     const size_t base_free_host = unpinned_extra / local_ranks;
@@ -278,8 +280,9 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
     // Track host RAM actually available after the collective HostTier fit below (excludes undetached chunks).
     const size_t fitted_host_budget = std::max(base_free_host, super_host_fits ? plan.host_bytes : size_t(0));
 
-    fit_host_tier_for_request(base_scratch + (super_host_fits ? (local_ranks * plan.host_bytes) : 0u));
-    borrow = acquire_prefill_work(win_cap, cand_stride, super_host_fits ? extra_vram_ask : 0u);
+    const size_t super_host_need = super_host_fits ? (local_ranks * plan.host_bytes) : 0u;
+    fit_host_tier_for_request(base_scratch + super_host_need);
+    borrow = acquire_prefill_work(win_cap, cand_stride, super_host_fits ? extra_vram_ask : 0u, super_host_need);
     (void)ensure_prefill_work(win_cap, cand_stride);
 
     if (plan.super_cap > win_cap) {

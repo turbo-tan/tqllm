@@ -1250,11 +1250,11 @@ inline std::vector<int> ds41_select_prefill_cpu_experts(const std::vector<std::v
                                                         double pcie_gbps, double nvme_gbps = 4.2,
                                                         int max_tok_per_expert = 16, int max_total_asgs = 4096,
                                                         const HostTierCpuTiming *cpu_cost = nullptr,
-                                                        const std::vector<uint8_t> *exclude_mask = nullptr) {
-    if (max_tok_per_expert <= 0) return {};
+                                                        const std::vector<uint8_t> *exclude_mask = nullptr,
+                                                        double ddr_gbps = 0.0) {
     return host_tier_select_prefill_cpu_experts(buckets, is_resident, in_host_tier, slot_bytes, cpu_threads,
                                                 pcie_gbps, nvme_gbps, max_tok_per_expert, max_total_asgs,
-                                                cpu_cost, exclude_mask);
+                                                cpu_cost, exclude_mask, ddr_gbps);
 }
 
 struct Ds41SuperPrefillShape {

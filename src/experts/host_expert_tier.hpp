@@ -105,6 +105,7 @@ public:
     void credit(int layer, int expert, uint16_t weight = 1) { cls(layer).index.credit(layer, expert, weight); }
     uint16_t frequency(int layer, int expert) const { return cls(layer).index.frequency(layer, expert); }
     int layer_resident(int layer) const { return cls(layer).index.layer_resident(layer); }
+    int layer_live_resident(int layer) const { return cls(layer).index.layer_live_resident(layer); }
     int layer_blocks_share(int layer) const {
         const auto & c = cls(layer);
         return c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
@@ -795,6 +796,7 @@ public:
         // Pass 2: deduplicate misses and reserve unpublished free/released (or bounded cold same-layer) blocks
         // (committed only on finish_read_into).
         const int share = c.layer_count > 0 ? (c.index.active() / c.layer_count) : 0;
+        const int reserved_other = c.layer_count > 1 ? other_layers_deficit(layer, share) : 0;
         int n_reserved = 0;
         int cold_used = 0;
         const int cold_budget = (cold_evict_budget && *cold_evict_budget > 0) ? *cold_evict_budget : 0;
@@ -808,8 +810,30 @@ public:
                 continue;
             }
             int admitted_b = -1;
-            if (admit_free && (c.layer_count <= 1 || c.index.layer_resident(layer) + n_reserved < share)) {
-                admitted_b = c.index.reserve_prefill_admit(/*allow_free=*/true, admit_released);
+            if (admit_free) {
+                const bool has_surplus_free = c.layer_count <= 1 || c.index.safe_free_blocks() > reserved_other;
+                const bool under_res_share = c.layer_count <= 1 || c.index.layer_resident(layer) + n_reserved < share;
+                const bool under_live_share =
+                    c.layer_count <= 1 || c.index.layer_live_resident(layer) + n_reserved < share;
+                if (under_res_share) {
+                    // Under total fair share: prefer reclaiming safe released duplicates when free blocks are
+                    // reserved for peers' fair-share deficits or when this layer holds released duplicates,
+                    // then fall back unconditionally to safe free blocks (guarantees 100% admission for
+                    // stage_buf == nullptr callers capped at min(share - layer_resident, safe_free_blocks)).
+                    if (admit_released && (!has_surplus_free || c.index.layer_released(layer) > 0))
+                        admitted_b = c.index.reserve_prefill_admit(/*allow_free=*/false, /*allow_released=*/true);
+                    if (admitted_b < 0)
+                        admitted_b = c.index.reserve_prefill_admit(/*allow_free=*/true, admit_released);
+                } else if (under_live_share) {
+                    // Already at/above total share (holding released VRAM duplicates): reclaim safe released
+                    // duplicates first; only consume free blocks if surplus exists above peers' deficits.
+                    if (admit_released)
+                        admitted_b = c.index.reserve_prefill_admit(/*allow_free=*/false, /*allow_released=*/true);
+                    if (admitted_b < 0 && has_surplus_free)
+                        admitted_b = c.index.reserve_prefill_admit(/*allow_free=*/true, /*allow_released=*/false);
+                } else if (has_surplus_free) {
+                    admitted_b = c.index.reserve_prefill_admit(/*allow_free=*/true, /*allow_released=*/false);
+                }
                 if (admitted_b >= 0) ++n_reserved;
             }
             if (admitted_b < 0 && cold_used < cold_budget && admit_mask &&
@@ -1328,6 +1352,20 @@ private:
         failed = std::move(p.failed);
         async_job_ = nullptr;
         release_pool();
+    }
+    // Sum of remaining fair-share block deficits across all other layers in `layer`'s size class.
+    int other_layers_deficit(int layer, int share) const noexcept {
+        if (share <= 0) return 0;
+        const int ci = class_of_[size_t(layer)];
+        const auto & idx = classes_[size_t(ci)]->index;
+        int deficit = 0;
+        for (int l = 0; l < layers_; ++l) {
+            if (l != layer && class_of_[size_t(l)] == ci) {
+                const int live = idx.layer_live_resident(l);
+                if (live < share) deficit += (share - live);
+            }
+        }
+        return deficit;
     }
     static bool any_part_failed(const std::vector<uint8_t> & failed, size_t m, size_t P) noexcept {
         const size_t beg = m * P;

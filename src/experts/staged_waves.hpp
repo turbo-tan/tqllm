@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -96,6 +97,63 @@ bool stage_expert_wave(Bank & bank, int layer, const std::vector<int> & ids, con
     out.place();
     at = size_t(to);
     return true;
+}
+
+// Minimum available host RAM required to pin double-buffered NVMe staging of `buf_bytes` per buffer
+// without encroaching on `reserve_bytes`. Scales the safety cushion with min(buf_bytes, reserve_bytes / 16)
+// so tight-RAM hosts with a multi-GiB reserve still accept smaller fallback rings (e.g. scr_half).
+inline size_t nvme_stage_ring_min_avail_ram(size_t buf_bytes, size_t reserve_bytes) noexcept {
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    const size_t slack = reserve_bytes > 0 ? std::min(buf_bytes, reserve_bytes / 16u) : (buf_bytes / 2u);
+    if (buf_bytes > kMax / 2u) return kMax;
+    const size_t two_buf = 2u * buf_bytes;
+    if (reserve_bytes > kMax - two_buf) return kMax;
+    const size_t sum = reserve_bytes + two_buf;
+    return slack > kMax - sum ? kMax : (sum + slack);
+}
+
+struct BalancedWave {
+    size_t begin = 0;
+    size_t count = 0;
+    int slot = 0;  // alternating 0 / 1 ring buffer slot
+};
+
+// Partition `count` NVMe-cold experts into alternating ring slots [0, 1] of size <= `max_wave`.
+// When `prime_first > 0 && prime_first < max_wave && count > prime_first`, emits a smaller Wave 0
+// of `prime_first` experts so the GPU starts computing sooner when no RAM-resident waves are ready
+// to overlap a full first NVMe wave. When `tail_last > 0 && tail_last < max_wave && rem > max_wave`,
+// reserves a smaller final wave of `tail_last` experts so less H2D+GPU work stays exposed after the
+// last NVMe read completes. Interior experts are split evenly (diff <= 1) to avoid 1-expert stragglers.
+inline std::vector<BalancedWave> plan_balanced_nvme_waves(size_t count, size_t max_wave,
+                                                          size_t prime_first = 0,
+                                                          size_t tail_last = 0) {
+    std::vector<BalancedWave> out;
+    if (count == 0 || max_wave == 0) return out;
+    const size_t est = (count - 1u) / max_wave + 1u;
+    if (est < std::numeric_limits<size_t>::max() - 2u) out.reserve(est + 2u);
+    int slot = 0;
+    size_t off = 0;
+    if (prime_first > 0 && prime_first < max_wave && count > prime_first) {
+        out.push_back({0u, prime_first, slot});
+        slot ^= 1;
+        off = prime_first;
+    }
+    const size_t rem = count - off;
+    if (rem > 0) {
+        const size_t tail = (tail_last > 0 && tail_last < max_wave && rem > max_wave) ? tail_last : 0u;
+        const size_t body = rem - tail;
+        const size_t n_w = (body - 1u) / max_wave + 1u;
+        const size_t q = body / n_w;
+        const size_t r = body % n_w;
+        for (size_t wi = 0; wi < n_w; ++wi) {
+            const size_t cnt = q + (wi < r ? 1u : 0u);
+            out.push_back({off, cnt, slot});
+            slot ^= 1;
+            off += cnt;
+        }
+        if (tail > 0) out.push_back({off, tail, slot});
+    }
+    return out;
 }
 
 }  // namespace tqllm

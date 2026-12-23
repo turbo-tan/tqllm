@@ -1,6 +1,7 @@
 // Expert waves through the two halves of the transient scratch (src/experts/staged_waves.hpp), on a mock card.
 #include "staged_waves.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -87,6 +88,101 @@ int main() {
             check(threw && !bank.held[0] && !bank.held[1], "a failed wave leaves both halves free");
         }
         int group = 0; check(run_all(bank, 9, 4, group).size() == 9, "and the scratch works afterwards");
+    }
+    {
+        // nvme_stage_ring_min_avail_ram(buf_bytes, reserve_bytes):
+        // reserve + 2*buf_bytes + min(buf_bytes, reserve/16) (or buf_bytes/2 when reserve == 0), overflow-safe.
+        constexpr size_t MiB = size_t(1) << 20;
+        constexpr size_t GiB = size_t(1) << 30;
+        check(nvme_stage_ring_min_avail_ram(0, 0) == 0, "ring RAM floor with zero buf and reserve is zero");
+        check(nvme_stage_ring_min_avail_ram(64u * MiB, 0) == 160u * MiB,
+              "ring RAM floor with zero reserve adds 2*buf + buf/2 slack");
+        check(nvme_stage_ring_min_avail_ram(256u * MiB, 4u * GiB) == 4u * GiB + 768u * MiB,
+              "ring RAM floor adds reserve + 2*buf + reserve/16 cushion when buf >= reserve/16");
+        check(nvme_stage_ring_min_avail_ram(64u * MiB, 4u * GiB) == 4u * GiB + 192u * MiB,
+              "ring RAM floor scales cushion down to buf when buf < reserve/16");
+        check(nvme_stage_ring_min_avail_ram(SIZE_MAX, 1024u) == SIZE_MAX,
+              "ring RAM floor saturates on SIZE_MAX buf without overflow");
+        check(nvme_stage_ring_min_avail_ram(64u * MiB, SIZE_MAX) == SIZE_MAX,
+              "ring RAM floor saturates on SIZE_MAX reserve without overflow");
+        check(nvme_stage_ring_min_avail_ram(64u * MiB, SIZE_MAX - 140u * MiB) == SIZE_MAX,
+              "ring RAM floor saturates on slack addition without overflow");
+    }
+    {
+        // plan_balanced_nvme_waves: empty/zero, single wave, balanced multi-wave, primed wave 0
+        check(plan_balanced_nvme_waves(0, 20, 4).empty(), "balanced waves: zero items produces empty plan");
+        check(plan_balanced_nvme_waves(10, 0, 4).empty(), "balanced waves: zero max_wave produces empty plan");
+
+        auto check_cover = [](const std::vector<BalancedWave> & ws, size_t total, size_t max_wave, const char * tag) {
+            size_t pos = 0;
+            for (size_t i = 0; i < ws.size(); ++i) {
+                check(ws[i].begin == pos, tag);
+                check(ws[i].count > 0 && ws[i].count <= max_wave, tag);
+                check(ws[i].slot == int(i & 1u), tag);
+                pos += ws[i].count;
+            }
+            check(pos == total, tag);
+        };
+
+        // Without priming (e.g. RAM hits already occupy GPU during wave 0): 41 items, cap 20 -> 3 waves: 14, 14, 13.
+        const auto w_unprimed = plan_balanced_nvme_waves(41, 20, 0);
+        check_cover(w_unprimed, 41, 20, "balanced unprimed 41/20 coverage and alternating slots");
+        check(w_unprimed.size() == 3 && w_unprimed[0].count == 14 && w_unprimed[1].count == 14 && w_unprimed[2].count == 13,
+              "balanced unprimed 41/20 splits evenly as 14+14+13 instead of 20+20+1");
+
+        // With priming (scr_cold empty): 45 items, cap 20, prime 4 -> wave 0 = 4, rem 41 -> 14, 14, 13 (4 waves).
+        const auto w_primed = plan_balanced_nvme_waves(45, 20, 4);
+        check_cover(w_primed, 45, 20, "balanced primed 45/20/4 coverage and alternating slots");
+        check(w_primed.size() == 4 && w_primed[0].count == 4 && w_primed[1].count == 14 &&
+                  w_primed[2].count == 14 && w_primed[3].count == 13,
+              "balanced primed 45/20/4 primes wave 0 with 4 and balances remainder 14+14+13");
+
+        // Prime >= total collapses cleanly to a single wave.
+        const auto w_small = plan_balanced_nvme_waves(3, 20, 4);
+        check_cover(w_small, 3, 20, "balanced primed 3/20/4 single wave");
+        check(w_small.size() == 1 && w_small[0].count == 3 && w_small[0].slot == 0,
+              "balanced primed 3/20/4 emits one wave of 3 in slot 0");
+
+        // Prime > max_wave clamps wave 0 to max_wave.
+        const auto w_clamp = plan_balanced_nvme_waves(10, 4, 8);
+        check_cover(w_clamp, 10, 4, "balanced prime > max_wave clamped to max_wave");
+        check(w_clamp.size() == 3 && w_clamp[0].count == 4 && w_clamp[1].count == 3 && w_clamp[2].count == 3,
+              "balanced prime > max_wave emits 4+3+3");
+
+        // Shrinking tail wave reduces exposed post-NVMe GPU work when rem > max_wave, and stays no-op for single wave.
+        const auto w_tail = plan_balanced_nvme_waves(172, 20, 0, 8);
+        check_cover(w_tail, 172, 20, "balanced tail 172/20/0/8 coverage and alternating slots");
+        check(w_tail.size() == 10 && w_tail.front().count == 19 && w_tail.back().count == 8,
+              "balanced tail 172/20/0/8 reserves an 8-expert tail wave after balanced 18-19 body waves");
+        const auto w_tail_single = plan_balanced_nvme_waves(20, 20, 0, 8);
+        check_cover(w_tail_single, 20, 20, "balanced tail single-wave 20/20/0/8 coverage");
+        check(w_tail_single.size() == 1 && w_tail_single[0].count == 20,
+              "balanced tail 20/20/0/8 does not split a single wave");
+        const auto w_prime_tail = plan_balanced_nvme_waves(45, 20, 4, 8);
+        check_cover(w_prime_tail, 45, 20, "balanced prime+tail 45/20/4/8 coverage and alternating slots");
+        check(w_prime_tail.size() == 4 && w_prime_tail[0].count == 4 && w_prime_tail[1].count == 17 &&
+                  w_prime_tail[2].count == 16 && w_prime_tail[3].count == 8,
+              "balanced prime+tail 45/20/4/8 emits 4 + 17 + 16 + 8");
+
+        // Boundary cases: count=1, max_wave=1, prime==max_wave, tail>=max_wave, rem==max_wave+1 with tail==max_wave-1.
+        const auto w_one = plan_balanced_nvme_waves(1, 20, 4, 8);
+        check_cover(w_one, 1, 20, "balanced count=1 boundary");
+        check(w_one.size() == 1 && w_one[0].count == 1, "balanced count=1 emits 1 wave");
+        const auto w_mw1 = plan_balanced_nvme_waves(4, 1, 1, 1);
+        check_cover(w_mw1, 4, 1, "balanced max_wave=1 boundary");
+        check(w_mw1.size() == 4, "balanced max_wave=1 emits 4 single-item waves");
+        const auto w_peq = plan_balanced_nvme_waves(10, 4, 4, 2);
+        check_cover(w_peq, 10, 4, "balanced prime==max_wave boundary");
+        check(w_peq.size() == 3 && w_peq[0].count == 4 && w_peq[1].count == 4 && w_peq[2].count == 2,
+              "balanced prime==max_wave with tail emits 4+4+2");
+        const auto w_tge = plan_balanced_nvme_waves(21, 20, 0, 20);
+        check_cover(w_tge, 21, 20, "balanced tail>=max_wave boundary");
+        check(w_tge.size() == 2 && w_tge[0].count == 11 && w_tge[1].count == 10,
+              "balanced tail>=max_wave disables tail reservation and splits evenly 11+10");
+        const auto w_t19 = plan_balanced_nvme_waves(21, 20, 0, 19);
+        check_cover(w_t19, 21, 20, "balanced rem==max_wave+1 tail==max_wave-1 boundary");
+        check(w_t19.size() == 2 && w_t19[0].count == 2 && w_t19[1].count == 19,
+              "balanced rem==21 max_wave==20 tail==19 emits 2+19");
     }
     std::printf(bad ? "STAGED_WAVES_FAILED\n" : "STAGED_WAVES_OK\n");
     return bad ? 1 : 0;
