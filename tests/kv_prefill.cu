@@ -2,7 +2,7 @@
 // queries at the end of a cache of `ctx` tokens, 24 query heads over 4 KV heads, head_dim 256 (Qwen3.8-27B shape).
 // Cases: chunk rows equal single queries (short prefix, bit-identical) and stay close when a long prefix is split.
 // --bench CTX NQ K V [REPS]: time one attention call and print an output hash (base vs branch comparisons).
-#include "qwen35_kernels.cuh"
+#include "kv_tq3.cuh"
 #include "device_caps.hpp"
 
 #include <cmath>

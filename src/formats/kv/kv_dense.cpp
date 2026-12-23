@@ -1,8 +1,8 @@
 #include "kv_format.hpp"
 #include "kv_qsa.cuh"
 #include "kv_records.hpp"
-#include "qwen2_kernels.cuh"
-#include "qwen35_kernels.cuh"
+#include "attention_gen.cuh"
+#include "kv_dense.cuh"
 
 #include <algorithm>
 #include <stdexcept>

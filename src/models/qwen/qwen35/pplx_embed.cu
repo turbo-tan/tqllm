@@ -5,6 +5,7 @@
 #include "fp8_gemm.cuh"
 #include "gguf.hpp"
 #include "tqsense.hpp"
+#include "kv_dense.cuh"
 #include "qwen35_kernels.cuh"
 #include "quant_kernels.cuh"
 

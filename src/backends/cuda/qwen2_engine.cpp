@@ -4,6 +4,7 @@
 #include "debug.hpp"
 #include "../../engine/fit_context.hpp"
 #include "dev_alloc.cuh"
+#include "attention_decode.cuh"
 #include "qwen2_kernels.cuh"
 #include "cuda_engines.hpp"
 #include "nlohmann/json.hpp"

@@ -1,6 +1,4 @@
 #pragma once
-#include <cuda_fp16.h>
-#include "attention_gen.cuh"
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -15,44 +13,5 @@ void softmax(float *, int, int, int, cudaStream_t);
 void attend(const float *, const __nv_bfloat16 *, __nv_bfloat16 *, int, int, int, int, int, cudaStream_t);
 void residual(__nv_bfloat16 *, const __nv_bfloat16 *, int, cudaStream_t);
 void swiglu(const __nv_bfloat16 *, const __nv_bfloat16 *, __nv_bfloat16 *, int, cudaStream_t);
-// Fused split-KV decode attention (head_dim 64 or 256, <= 8 query heads per KV head). `part` needs
-// attention_partial_floats(heads, context, dim) floats.
-int attention_partial_floats(int heads, int context, int dim);
-void attention_decode(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
-                      float * part, int seq, int heads, int kvheads, int dim, float scale, cudaStream_t);
-// nq queries (q, y: [nq][heads * dim]) at consecutive positions: query z attends to keys [0, *dseq0 + z), the first
-// query's sequence length read from the device and the grid sized for max_seq (the longest sequence any query can have),
-// so the launch can live in a CUDA graph. `part` needs nq * attention_partial_floats(heads, max_seq, dim) floats.
-void attention_decode_multi_dev(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
-                                __nv_bfloat16 * y, float * part, const int * dseq0, int max_seq, int nq, int heads,
-                                int kvheads, int dim, float scale, cudaStream_t);
-// Multi-query attention for head_dim 256: query z sees keys [0, *dseq0 + z). Linear blocks are split to fit 48 rows.
-// K/V tiles are
-// loaded once per block for all queries; fixed split count (no context-dependent grid). part: attention_mq_partial_floats.
-int attention_mq_partial_floats(int heads, int nq, int nsplit);
-// par (device, nq entries, parent column or -1): two-part tree attention (BF16 K/V; partials need nsplit + 1 splits)
-void attention_mq256(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
-                     float * part, const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit,
-                     cudaStream_t, int query_offset = 0, const int * par = nullptr,
-                     const int * dep = nullptr);  // dep: node depths (tree), or null for a chain
-// attention_mq256's two-part verify block with QSA rows (qwen35_qsa.cuh): a row whose split point is >= from takes its
-// cache part from its selected blocks sel [nq][512] instead of every key below the split point.
-// mixed: the block crosses `from`, so its other rows take the dense cache part
-void attention_mq256_qsa(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, __nv_bfloat16 * y,
-                         float * part, const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit,
-                         cudaStream_t, const int * par, const int * dep, const int32_t * sel, int from, bool mixed);
-// row 0's dense attention mass on its selected keys, the other keys below the split point and the dense tail:
-// out [heads][3] (unnormalised sums of one softmax). An indexer wiring check, not a decode path
-void attention_qsa_mass(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const int32_t * sel, const int * dseq0, int heads,
-                        int kvheads, float scale, float * out, cudaStream_t);
-// Prefill chunk (any nq): the verify kernel's 8-query groups, many per launch (grid.z) as part_floats allows; per query
-// the same arithmetic as attention_mq256 with query_offset
-void attention_mq256_prefill(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
-                             __nv_bfloat16 * y, float * part, size_t part_floats, const int * dseq0, int nq, int heads,
-                             int kvheads, float scale, int nsplit, cudaStream_t);
-// Same with an int8 cache and one FP16 scale per 32 values: ksc / vsc [pos][kv head][8] (cache_write_multi_q8).
-void attention_mq256_q8(const __nv_bfloat16 * q, const int8_t * kc, const int8_t * vc, const __half * ksc,
-                        const __half * vsc, __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads,
-                        int kvheads, float scale, int nsplit, cudaStream_t, int query_offset = 0);
 void argmax(const float *, int, uint32_t *, cudaStream_t);
 }

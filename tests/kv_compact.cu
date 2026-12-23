@@ -4,9 +4,10 @@
 //   identity  stand-in = the cache's own decoded rows [0, C), bias 0  -> same output as plain attention
 //   bias      every stand-in row twice with bias -ln 2                 -> same output again (mass kept)
 //   general   random stand-in rows and biases                          -> matches an FP32 host reference
-#include "qwen2_kernels.cuh"
+#include "kv_compact.cuh"
+#include "kv_dense.cuh"
+#include "kv_tq3.cuh"
 #include "device_caps.hpp"
-#include "qwen35_kernels.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>

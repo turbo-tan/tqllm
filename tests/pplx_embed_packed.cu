@@ -5,6 +5,7 @@
 #include "common.cuh"
 #include "device_caps.hpp"
 #include "models/qwen/qwen35/pplx_embed.hpp"
+#include "kv_dense.cuh"
 #include "models/qwen/qwen35/qwen35_kernels.cuh"
 
 #include <cuda_bf16.h>

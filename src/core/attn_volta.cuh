@@ -2,7 +2,7 @@
 // Attention for GPUs without the sm_80 tensor-core instructions (Volta, sm_70): WMMA m16n16k16 FP16 tiles with FP32
 // accumulation and an FP32 online softmax. K / V tiles (BF16, int8 Q8 or TQ3_0 records) are converted to FP16 in
 // shared memory; Q is scaled before its conversion, values beyond the FP16 range saturate (NaN kept). The launchers
-// (attention.cu, kv_tq3.cu) route here when tqllm_dev::attn_volta() is true; these entry points always run the Volta
+// (kv_attn256.cu, kv_tq3.cu) route here when tqllm_dev::attn_volta() is true; these entry points always run the Volta
 // kernels (also on newer GPUs, for tests).
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>

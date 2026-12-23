@@ -84,9 +84,8 @@ Kernels that belong to one architecture are not waiting to be shared:
 
 ### Not shared yet
 
-- Kernels that weight and K/V formats define are still declared in `qwen35_kernels.cuh` and `qwen2_kernels.cuh`, so
-  components include model headers (13 of the 16 rows in `tests/layering_allowlist.txt`). Two more rows are one model
-  including another: `qwen35/attention.cu` and `qwen35_engine.hpp` include `qwen2_kernels.cuh`.
+- `qwen35_engine.hpp` includes `qwen2_kernels.cuh` for four small kernels: one model including another, and one of the 2
+  rows in `tests/layering_allowlist.txt`.
 - ds41, nemochonk and qwen35 each have a radix top-K for their indexer (#385).
 - gemma4, glm5next, nanbeige4 and nemotron_h capture graphs without `graph_runner.hpp` (#413); so do the DFlash2 drafter
   and qwen4exp's per-layer graphs (`fn_graphs.hpp`). qwen35 and Inkling-2 use `graph_capture.hpp` directly.

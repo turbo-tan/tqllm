@@ -3,7 +3,7 @@
 // block keeps its output and its mass. Runs on the GPU while the server is idle (cuBLAS + cuSOLVER, FP32).
 // Idea: Fast KV Compaction via Attention Matching (arXiv 2602.16284); this code is written from the published description.
 #include "common.cuh"  // set_dyn_smem
-#include "qwen35_kernels.cuh"
+#include "kv_compact.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
