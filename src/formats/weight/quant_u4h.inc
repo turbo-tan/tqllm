@@ -609,8 +609,10 @@ __global__ void __launch_bounds__(NW * 32, NW == 2 ? 12 : NW == 4 ? 6 : (GROUPED
     // NT tiles of 8 columns share each decoded weight fragment; MT row tiles of 16 per CTA share each activation load
     // (per row the k split, MMA order and 8-warp reduction do not depend on MT: bit-identical results)
     constexpr int NT = (NCOL + 7) / 8;
-    constexpr bool PAR_RED = (MT > 1) && (NT > 1) && (MT * NT <= NW) && (sizeof(float) * MT * NW * 32 * 4 * NT <= 16384);
-    __shared__ float red[PAR_RED ? MT : 1][NW][32][4 * NT];
+    constexpr int NP = (NW < 8) ? (8 / NW) : 1;
+    constexpr bool PAR_RED = (MT > 1) && (NT > 1) && (MT * NT <= NW) && (sizeof(float) * MT * 8 * 32 * 4 * NT <= 16384);
+    constexpr bool ALL_RED = PAR_RED || (NP > 1);
+    __shared__ float red[ALL_RED ? MT : 1][ALL_RED ? 8 : NW][32][4 * NT];
     // grids up to 8 KB are staged in shared memory once per CTA; IQ1_S's 16 KB grid is read through L1 instead (staging
     // it cost each 16-row CTA as many bytes as its weights: MiniMax IQ1_S experts ran at ~150 GB/s on a GB10). Same values.
     constexpr bool GRID_SMEM = ud_grid_words(FMT) <= 2048;
@@ -662,82 +664,105 @@ __global__ void __launch_bounds__(NW * 32, NW == 2 ? 12 : NW == 4 ? 6 : (GROUPED
                 }
         }
     };
-    // PF (MT 1 only): the next block's codes and activations are loaded before this block computes (same math order)
+    // PF (MT 1 only): the next block's codes and activations are loaded before this block computes (same math order).
+    // When NW < 8, NP = 8 / NW virtual-warp passes preserve the exact 8-warp k-split and reduction order (bit-identical to NW=8).
     uint4 xn[PF ? NT : 1][4];
     U4hTile<FMT, GROUPED, DT> qn;
     int ra0 = min(row0 + g, rows - 1), rb0 = min(row0 + g + 8, rows - 1);
     if (rid) ra0 = int(rid[ra0]), rb0 = int(rid[rb0]);
     ra0 += source_row;
     rb0 += source_row;
-    if constexpr (PF) {
-        const int s = warp * 4 + t;
-        loadx(s, s < nb, xn);
-        qn.load(w4, sm, k, ra0, rb0, s, nb, s < nb);
-    }
-    for (int s0 = warp * 4; s0 < nb; s0 += NW * 4) {
-        const int s = s0 + t;
-        const bool ok = s < nb;
-        uint4 x[NT][4];
-        U4hTile<FMT, GROUPED, DT> qpf;
-        if constexpr (PF) {
+    constexpr int KSTEP = (NP > 1) ? 32 : (NW * 4);
+    for (int pw = 0; pw < NP; ++pw) {
+        if constexpr (NP > 1) {
 #pragma unroll
-            for (int tt = 0; tt < NT; ++tt)
+            for (int m = 0; m < MT; ++m)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) x[tt][i] = xn[tt][i];
-            qpf = qn;
-            const int sn = s + NW * 4;
-            loadx(sn, sn < nb, xn);
-            qn = U4hTile<FMT, GROUPED, DT>();
-            qn.load(w4, sm, k, ra0, rb0, sn, nb, sn < nb);
-        } else {
-            loadx(s, ok, x);
+                for (int tt = 0; tt < NT; ++tt)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) c[m][tt][i] = 0.f;
         }
+        const int vwarp = warp + pw * NW;
+        if constexpr (PF) {
+            const int s = vwarp * 4 + t;
+            loadx(s, s < nb, xn);
+            qn.load(w4, sm, k, ra0, rb0, s, nb, s < nb);
+        }
+        for (int s0 = vwarp * 4; s0 < nb; s0 += KSTEP) {
+            const int s = s0 + t;
+            const bool ok = s < nb;
+            uint4 x[NT][4];
+            U4hTile<FMT, GROUPED, DT> qpf;
+            if constexpr (PF) {
 #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            int ra = min(row0 + 16 * m + g, rows - 1), rb = min(row0 + 16 * m + g + 8, rows - 1);
-            if (rid) ra = int(rid[ra]), rb = int(rid[rb]);
-            ra += source_row;
-            rb += source_row;
-            U4hTile<FMT, GROUPED, DT> q;
-            if constexpr (PF) q = qpf;
-            else q.load(w4, sm, k, ra, rb, s, nb, ok);
-            auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
-                return hfma2u(hadd2u(__byte_perm(w, 0x64646464u, sel), NEG1024), su, mu);
-            };
+                for (int tt = 0; tt < NT; ++tt)
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {  // the block's two 16-weight groups
-                uint32_t wa4[4], wb4[4];
-                q.codes(h, s, ok, grid, wa4, wb4);
+                    for (int i = 0; i < 4; ++i) x[tt][i] = xn[tt][i];
+                qpf = qn;
+                const int sn = s + KSTEP;
+                loadx(sn, sn < nb, xn);
+                qn = U4hTile<FMT, GROUPED, DT>();
+                qn.load(w4, sm, k, ra0, rb0, sn, nb, sn < nb);
+            } else {
+                loadx(s, ok, x);
+            }
 #pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    const uint32_t d0 = deq(wa4[u], 0x5140, q.sa[h], q.ma[h]), d1 = deq(wb4[u], 0x5140, q.sb[h], q.mb[h]),
-                                   d2 = deq(wa4[u], 0x5342, q.sa[h], q.ma[h]), d3 = deq(wb4[u], 0x5342, q.sb[h], q.mb[h]);
+            for (int m = 0; m < MT; ++m) {
+                int ra = min(row0 + 16 * m + g, rows - 1), rb = min(row0 + 16 * m + g + 8, rows - 1);
+                if (rid) ra = int(rid[ra]), rb = int(rid[rb]);
+                ra += source_row;
+                rb += source_row;
+                U4hTile<FMT, GROUPED, DT> q;
+                if constexpr (PF) q = qpf;
+                else q.load(w4, sm, k, ra, rb, s, nb, ok);
+                auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
+                    return hfma2u(hadd2u(__byte_perm(w, 0x64646464u, sel), NEG1024), su, mu);
+                };
 #pragma unroll
-                    for (int tt = 0; tt < NT; ++tt) {
-                        const uint4 xa = x[tt][2 * h], xb = x[tt][2 * h + 1];
-                        const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-                        mma_f16(c[m][tt], d0, d1, d2, d3, xw[2 * u], xw[2 * u + 1]);
+                for (int h = 0; h < 2; ++h) {  // the block's two 16-weight groups
+                    uint32_t wa4[4], wb4[4];
+                    q.codes(h, s, ok, grid, wa4, wb4);
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const uint32_t d0 = deq(wa4[u], 0x5140, q.sa[h], q.ma[h]), d1 = deq(wb4[u], 0x5140, q.sb[h], q.mb[h]),
+                                       d2 = deq(wa4[u], 0x5342, q.sa[h], q.ma[h]), d3 = deq(wb4[u], 0x5342, q.sb[h], q.mb[h]);
+#pragma unroll
+                        for (int tt = 0; tt < NT; ++tt) {
+                            const uint4 xa = x[tt][2 * h], xb = x[tt][2 * h + 1];
+                            const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                            mma_f16(c[m][tt], d0, d1, d2, d3, xw[2 * u], xw[2 * u + 1]);
+                        }
                     }
                 }
             }
+        }
+        if constexpr (NP > 1) {
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+#pragma unroll
+                for (int tt = 0; tt < NT; ++tt)
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) red[m][vwarp][lane][4 * tt + i] = c[m][tt][i];
         }
     }
     auto put = [&](int64_t i, float v2) {
         if constexpr (std::is_same_v<OUT, float>) y[i] = v2;
         else y[i] = __float2bfloat16_rn(v2);
     };
-    if constexpr (PAR_RED) {
+    if constexpr (ALL_RED) {
+        if constexpr (NP == 1) {
 #pragma unroll
-        for (int m = 0; m < MT; ++m)
+            for (int m = 0; m < MT; ++m)
 #pragma unroll
-            for (int tt = 0; tt < NT; ++tt)
+                for (int tt = 0; tt < NT; ++tt)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) red[m][warp][lane][4 * tt + i] = c[m][tt][i];
+                    for (int i = 0; i < 4; ++i) red[m][warp][lane][4 * tt + i] = c[m][tt][i];
+        }
         __syncthreads();
-        if (warp < MT * NT) {
-            const int m = warp / NT, tt = warp % NT;
+        for (int idx = warp; idx < MT * NT; idx += NW) {
+            const int m = idx / NT, tt = idx % NT;
             float v[4] = {0.f, 0.f, 0.f, 0.f};
-            for (int w2 = 0; w2 < NW; ++w2)
+            for (int w2 = 0; w2 < 8; ++w2)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) v[i] += red[m][w2][lane][4 * tt + i];
             const int n0 = 8 * tt + 2 * t, n1 = n0 + 1, r = row0 + 16 * m + g;

@@ -222,6 +222,53 @@ inline void run_i8h_wide_checks(int & failures) {
             for (void * p : allocs) cudaFree(p);
         }
     }
+    {
+        // Bit-exactness across every u4h tuner candidate (1, 2, 4, 5, 11, 12) and every width 1..16 vs 1-column NW=8,
+        // both untiled and tiled (including rows=8192 where tiled FMT=15 9..16 cols uses NW=4 MT=2).
+        const int rows = 8192, cols = 1024, max_nc = 16;
+        std::vector<int8_t> hw(size_t(rows) * cols);
+        std::vector<__half> hsc(size_t(rows) * (cols / 16)), hx(size_t(max_nc) * cols);
+        std::mt19937 g(313);
+        for (size_t i = 0; i < hw.size(); ++i) hw[i] = int8_t((g() % 13) - 6);
+        for (size_t i = 0; i < hsc.size(); ++i) hsc[i] = __float2half(0.01f * float((g() % 7) + 1));
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = __float2half(0.05f * float(int(g() % 9) - 4));
+        uint8_t * dw_u, * dw_t; __half * dsc, * dx; __nv_bfloat16 * dy_ref, * dy_got;
+        cudaMalloc(&dw_u, hw.size()); cudaMalloc(&dw_t, hw.size());
+        cudaMalloc(&dsc, hsc.size() * 2); cudaMalloc(&dx, hx.size() * 2);
+        cudaMalloc(&dy_ref, size_t(max_nc) * rows * sizeof(__nv_bfloat16));
+        cudaMalloc(&dy_got, size_t(max_nc) * rows * sizeof(__nv_bfloat16));
+        cudaMemcpy(dw_u, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dw_t, hw.data(), hw.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dsc, hsc.data(), hsc.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+        tqllm_cuda::u4h_dense_tile(dw_t, 15, rows, cols, nullptr);
+        std::vector<__nv_bfloat16> ref(size_t(max_nc) * rows);
+        for (int c = 0; c < max_nc; ++c) {
+            tqllm_cuda::u4h_family_matvec_bf16(15, dw_u, dsc, dx + size_t(c) * cols, dy_ref + size_t(c) * rows, rows, cols, 1, nullptr, 0, 1);
+        }
+        ref = copy_to_host(dy_ref, ref.size());
+        int bad = 0;
+        for (bool tiled : {false, true}) {
+            const uint8_t * wp = tiled ? dw_t : dw_u;
+            for (int mt : {1, 2, 4, 5, 11, 12}) {
+                for (int nc = 1; nc <= 8; ++nc) {
+                    if (tiled) tqllm_cuda::u4h_dense_tiled_matvec_bf16(15, wp, dsc, dx, dy_got, rows, cols, nc, nullptr, 0, mt);
+                    else tqllm_cuda::u4h_family_matvec_bf16(15, wp, dsc, dx, dy_got, rows, cols, nc, nullptr, 0, mt);
+                    auto got = copy_to_host(dy_got, size_t(nc) * rows);
+                    if (std::memcmp(got.data(), ref.data(), size_t(nc) * rows * sizeof(__nv_bfloat16)) != 0) ++bad;
+                }
+            }
+            for (int nc = 9; nc <= 16; ++nc) {
+                if (tiled) tqllm_cuda::u4h_dense_tiled_matvec_bf16(15, wp, dsc, dx, dy_got, rows, cols, nc, nullptr, 0, -1);
+                else tqllm_cuda::u4h_family_matvec_bf16(15, wp, dsc, dx, dy_got, rows, cols, nc, nullptr, 0, -1);
+                auto got = copy_to_host(dy_got, size_t(nc) * rows);
+                if (std::memcmp(got.data(), ref.data(), size_t(nc) * rows * sizeof(__nv_bfloat16)) != 0) ++bad;
+            }
+        }
+        if (bad) failures += bad;
+        std::printf("u4h_matvec_k exactness (mt 1,2,4,5,11,12 x nc 1..16, untiled+tiled): %s (bad=%d)\n", bad ? "FAIL" : "OK", bad);
+        cudaFree(dw_u); cudaFree(dw_t); cudaFree(dsc); cudaFree(dx); cudaFree(dy_ref); cudaFree(dy_got);
+    }
 }
 
 }  // namespace tqllm_test

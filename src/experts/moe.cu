@@ -162,6 +162,13 @@ __device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, 
     float sum = s[0] + s[1];
     for (int d = 16; d; d >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, d);
     sum = __shfl_sync(0xffffffffu, sum, 0);
+#pragma unroll
+    for (int q = 0; q < 8; ++q)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int j = lane + 32 * q + 256 * r;
+            if (j < e) p[q][r] /= sum;
+        }
     float selected = 0.f;
     constexpr int KR = K_FIX > 0 ? K_FIX : 32;  // lane 0 keeps up to KR selected weights in registers and writes each once, scaled (no reload)
     float kept[KR];
@@ -190,7 +197,7 @@ __device__ __forceinline__ void topk_warp_body(const float * logits, int * ids, 
             if (v > value || (v == value && b < best)) { value = v; best = b; }
         }
 #endif
-        const float wv = value / sum;
+        const float wv = value;
         if (!lane) {
             ids[int64_t(token) * kk + i] = best;
             if (s_ids) s_ids[int64_t(token) * kk + i] = best;

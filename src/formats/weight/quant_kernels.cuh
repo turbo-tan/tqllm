@@ -4,7 +4,6 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <atomic>
 #include <cstdint>
 
 namespace tqllm_cuda {
@@ -84,7 +83,7 @@ void k5_dense_tile_device(void * w, int rows, int k, cudaStream_t);
 void u4h_dense_tiled_matvec_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k, int ncols,
                                 cudaStream_t, int ldy = 0);
 void u4h_dense_tiled_matvec_bf16(int fmt, const uint8_t * w, const void * aux, const __half * xh, __nv_bfloat16 * y, int rows, int k,
-                                 int ncols, cudaStream_t, int ldy = 0);
+                                 int ncols, cudaStream_t, int ldy = 0, int mt = -1);
 void u4h_dense_tiled_tune(int fmt, const uint8_t * w, const void * aux, int rows, int k, cudaStream_t);
 bool u4h_dense_tiled_gemm_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k, int ncols,
                               cudaStream_t, int ldy);
@@ -250,7 +249,6 @@ void k6_dequant_h(const uint8_t * w6, const uint8_t * kr, __half * out, int rows
 // Prefill GEMM on any u4h-family format (fmt: 0 u4h, 1 k4, 2 k3, 4 iq3, 5 iq3x, 6 k5, 7 k6, 8-12 UD types, 13 iq4n,
 // 14 iq4l, 15 i8h) straight from
 // the quantised weights: y[n][ldy] (bf16) for n = ncols columns of xh [n][k]; the weights are read once per 64 columns.
-inline std::atomic<bool> & u4h_force_nw8() { static std::atomic<bool> v{false}; return v; }
 void u4h_family_matvec_bf16(int fmt, const uint8_t * w, const void * aux, const __half * xh, __nv_bfloat16 * y, int rows,
                             int k, int ncols, cudaStream_t, int ldy = 0, int mt = -1);
 void u4h_family_matvec_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k,

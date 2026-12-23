@@ -657,7 +657,6 @@ public:
         const bool i8h_untiled = slot.m.fmt && slot.m.fmt->u4h_id() == 15 &&
                                  (tqllm::device_caps().cc < 80 || rows < 256 ||
                                   name.find("shexp") != std::string::npos || name.find("hc_") != std::string::npos);
-        if (exact_f32()) tqllm_cuda::u4h_force_nw8().store(true, std::memory_order_relaxed);
         if (resident && tile_ok && !i8h_untiled) tqllm::tile_dense(slot.m);  // K6 / K5 / I8H: tiled loads, same bits
     }
     void preload_a8_mats() const;
