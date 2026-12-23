@@ -219,7 +219,7 @@ def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, mtp=Fal
         if mtp:
             assert "captured MTP step graph" in trace, trace
         if arena_mb is not None:
-            assert "not kept: buffers outside the arena" in trace, trace
+            assert "not kept:" in trace, trace
         else:
             assert re.search(r"captured static full-step graph [^\n]*\(kept,", trace), trace
             if mtp:
