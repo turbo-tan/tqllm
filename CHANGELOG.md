@@ -20,6 +20,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ### Fixed
 - **Qwen4-35B with quantized K/V and tree drafts: out-of-bounds read and write past `dense_k`/`dense_v` past ~2,112 tokens** (affected releases v2.2.0 through v3.7.0). `DecodeModel::accept_tree()` unconditionally ran `gather_path` on the BF16 dense-attention side buffers (`dense_k`, `dense_v`, sized to `sparse_from + 64 = 2,112` rows) on every non-contiguous accepted tree path even after the sequence passed 2,112 tokens, causing both out-of-bounds reads (NVRM Xid 31 / `an illegal memory access was encountered` on RTX 3090 and GB10) and out-of-bounds writes that could silently corrupt adjacent device memory. The dense side buffers now allocate an extra `kFullStepMaxN` (16) tail rows beyond the `sparse_from + 64` readable limit so steps starting below the limit compact completely without leaving sibling rows behind, and `accept_tree()` skips `dense_k`/`dense_v` once `spec_pos0` reaches the readable limit.
+- **Qwen4-35B with quantized K/V: a chat whose K/V grew could read past a buffer.** Attention below the start of sparse attention reads
+  a BF16 copy of the first rows. That copy kept its first size when the conversation outgrew its K/V. With `--qsa-from` above about 4096 the next turn
+  could fail with "an illegal memory access was encountered".
 - **NemoChonk: system RAM is used for experts again when one layer is fully in VRAM** (#382). With files whose MTP layer has its own expert size, such as
   the EXL3 1.75bpw file of Flash 422B on a 96 GB card, the RAM tier switched itself off without a message, and `TQLLM_HOST_TIER` had no effect.
   Every expert missing in VRAM was then read from the file.

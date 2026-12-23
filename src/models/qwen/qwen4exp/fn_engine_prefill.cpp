@@ -246,13 +246,18 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
     const size_t k_row = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
     const size_t v_row = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
     bool vmm = false; for (const auto & a : m.att) vmm = vmm || (a.k && a.k->vmm);
+    // the BF16 copy of the first rows grows with a buffer that was shorter than it needs (grow_dense_kv)
+    const int dense_from = std::max(2048, cp.run.qsa_from);  // as in attention_core
+    const size_t dense_row = size_t(cp.attention_kvheads) * size_t(cp.attention_dim);
+    size_t dense = 0;
+    for (const auto & a : m.att) if (a.dense_k) dense += size_t(std::max(0, tqllm::flashnext::dense_kv_caps(cap, dense_from).alloc_rows - a.dense_alloc_cap)) * dense_row * 2 * sizeof(__nv_bfloat16);
     // room: the larger state, plus one layer's new buffers while its old ones still live (a plain K/V buffer is copied);
     // what is short comes from the banks, as for a new sequence beside running ones (never below the verify floor)
     {
         auto one = f_.mem_shape; one.attention_layers = 1;
         const size_t grow = tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, cap) - tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, old);
         const size_t layer = vmm ? size_t(cap) / 4 * size_t(one.index_dim) * 4 * 2 : tqllm::flashnext::sequence_kv_bytes(one, cap);
-        const size_t need = grow + layer + (size_t(256) << 20);
+        const size_t need = grow + dense + layer + (size_t(256) << 20);
         ck(cudaDeviceSynchronize());
         trim_default_mempool();
         const size_t fr = tqllm::device_free_bytes();
@@ -282,6 +287,7 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
                 q->keys().import_from(a.qsa->keys(), a.qsa->size(), nullptr);
                 ck(cudaStreamSynchronize(nullptr)); a.qsa = std::move(q);
             }
+            grow_dense_kv(a, cap, dense_from, dense_row);
             a.cap = cap;
             return true;
         };
