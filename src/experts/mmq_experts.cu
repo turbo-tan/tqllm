@@ -252,8 +252,8 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
     ggml_type type; int qk = 0;
     if (!mmq_fmt_info(fmt, type, qk)) return false;
     if (k % qk || k % QK8_1_MMQ || cap <= 0 || slots <= 0) return false;
-    const tq_u4h_desc du = {static_cast<const uint8_t *>(rec), k / qk, k / 32, tiled ? 1 : 0};
-    const tq_grp_desc dg = {counts, groups, cap, div, tiles, gate, act, y, swiglu_clamp};
+    const tq_u4h_desc du = {static_cast<const uint8_t *>(rec), k / qk, k / 32, tiled ? 1 : 0, nullptr, nullptr, 0};
+    const tq_grp_desc dg = {counts, groups, cap, div, tiles, gate, act, y, swiglu_clamp, 0};
     const mmq_args a = {reinterpret_cast<const char *>(codes), type, static_cast<const int *>(yq), groups, counts,
                         reinterpret_cast<float *>(y), nullptr,
                         k, rows, cap, k / qk, ny, rows,
@@ -278,6 +278,29 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
         case GGML_TYPE_Q8_0: mmqx::run_type<GGML_TYPE_Q8_0>(r, s); break;
         default: return false;
     }
+    return true;
+}
+
+bool mmq_expert_gemm_pair(int fmt, const uint8_t * gate_codes, const void * gate_rec,
+                          const uint8_t * up_codes, const void * up_rec, bool tiled, int rows, int k,
+                          const int * counts, const int * counts_host, const int * groups, int cap, int slots,
+                          int div, const void * yq, int ny, __half * act, int2 * tiles, int tiles_cap,
+                          cudaStream_t s, int total_assigns, float swiglu_clamp) {
+    if (!tqllm::has_mma_m16n8() || (rows % 64) != 0) return false;
+    ggml_type type; int qk = 0;
+    if (!mmq_fmt_info(fmt, type, qk) || type != GGML_TYPE_IQ4_XS) return false;
+    if (k % qk || k % QK8_1_MMQ || cap <= 0 || slots <= 0 || !act || !up_codes || !up_rec) return false;
+    auto * y_base = reinterpret_cast<__nv_bfloat16 *>(act);  // act aliases gate/up layout when y_base matches dst base
+    const tq_u4h_desc du = {static_cast<const uint8_t *>(gate_rec), k / qk, k / 32, tiled ? 1 : 0,
+                            static_cast<const uint8_t *>(up_rec), reinterpret_cast<const char *>(up_codes), 64};
+    const tq_grp_desc dg = {counts, groups, cap, div, tiles, nullptr, act, y_base, swiglu_clamp, 1};
+    const mmq_args a = {reinterpret_cast<const char *>(gate_codes), type, static_cast<const int *>(yq), groups, counts,
+                        reinterpret_cast<float *>(y_base), nullptr,
+                        k, rows, cap, k / qk, ny, rows,
+                        slots, slots, int64_t(rows) * (k / qk), 0, 0,
+                        1, 1, 0, 0, 0,
+                        cap, cap};
+    mmqx::run_type<GGML_TYPE_IQ4_XS>(mmqx::RunArgs{a, counts_host, slots, tiles, tiles_cap, du, dg, total_assigns}, s);
     return true;
 }
 

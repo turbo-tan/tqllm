@@ -335,11 +335,12 @@ __device__ __forceinline__ void cp4(void * d, const void * g) { tqllm_dev::cp_as
 __device__ __forceinline__ void commit() { tqllm_dev::cp_async_commit(); }
 __device__ __forceinline__ void wait_prev() { tqllm_dev::cp_async_wait<1>(); }
 }  // namespace gdnkh
-template <int VPK>
-__global__ void __launch_bounds__(gdnkh::CB * gdnkh::RG) fn_gdn_kh_k(const float * __restrict__ qkv, const float * __restrict__ qk,
-                                                                   const float * __restrict__ gates, const float * __restrict__ state,
-                                                                   float * __restrict__ next, float * __restrict__ out, int kh, int vh, int n, bool state_f16, bool grouped) {
-    using namespace gdnkh;
+template <int VPK, int CB = gdnkh::CB, int RG = gdnkh::RG, int TB = gdnkh::TB>
+__global__ void __launch_bounds__(CB * RG) fn_gdn_kh_k(const float * __restrict__ qkv, const float * __restrict__ qk,
+                                                      const float * __restrict__ gates, const float * __restrict__ state,
+                                                      float * __restrict__ next, float * __restrict__ out, int kh, int vh, int n, bool state_f16, bool grouped) {
+    constexpr int S = gdnkh::S, RPG = S / RG;
+    using gdnkh::cp16; using gdnkh::cp4; using gdnkh::commit; using gdnkh::wait_prev;
     constexpr int NT = CB * RG, QP = S / 4, VP = CB / 4;
     __shared__ __align__(16) float sq[2][TB][S];
     __shared__ __align__(16) float sk[2][TB][S];
@@ -841,7 +842,10 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         // the key-head kernel (fn_gdn_kh_k) for prefills of 64+ tokens at the Flash-Next shape (dim 128,
         // 2 or 3 value heads per key head: one launch walks the sub-chunk with the state in registers
         if (g_gdn_kh > 0 && n >= 64 && dim == 128 && (vh == 2 * kh || vh == 3 * kh)) {
-            fn_gdn_kh_k<1><<<unsigned(vh * (128 / gdnkh::CB)), dim3(gdnkh::CB, gdnkh::RG), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, n, state_f16, grouped);
+            if (sm80 && n >= 256 && vh == 2 * kh)
+                fn_gdn_kh_k<2, 16, 4, 16><<<unsigned(kh * (128 / 16)), dim3(16, 4), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, n, state_f16, grouped);
+            else
+                fn_gdn_kh_k<1><<<unsigned(vh * (128 / gdnkh::CB)), dim3(gdnkh::CB, gdnkh::RG), 0, s>>>(qkv, qk, gates, state, next, out, kh, vh, n, state_f16, grouped);
             return;
         }
         // from 64 tokens (tests may set another value; 0 = off) prefills use the chunked kernel (C 32, 32 value columns)

@@ -972,7 +972,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     const bool volta_default_ws = volta_sc && !f_.cp->run.tune.reserve_set;  // the kernels' scratch sized by rule, not --prefill-reserve-mb
     const size_t sc_ws_bytes = volta_default_ws
         ? (size_t(P0 + T > sparse_from_plan ? 1024 : 512) << 20)
-        : (size_t(1024 + std::max(0L, f_.cp->run.tune.reserve_mb)) << 20);
+        : (f_.cp->run.small_card || !tqllm::has_mma_m16n8())
+            ? (size_t(1024 + std::max(0L, f_.cp->run.tune.reserve_mb)) << 20)
+            : (size_t(std::max(0L, f_.cp->run.tune.reserve_mb)) << 20);
     auto tune_for = [&](int chunk, int block) {
         tqllm::PrefillTuning t = tu;
         const int arena_chunk = (volta_sc && !turn && plan_T > 0 && plan_T <= chunk)
@@ -1092,7 +1094,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const tqllm::PrefillTuning tu_now = tu;
             const size_t whole_ws = (f_.cp->run.small_card && !tqllm::has_mma_m16n8() && !f_.cp->run.tune.reserve_set)
                 ? (size_t(1024) << 20)
-                : (size_t(1024 + std::max(0L, f_.cp->run.tune.reserve_mb)) << 20);
+                : (f_.cp->run.small_card || !tqllm::has_mma_m16n8())
+                    ? (size_t(1024 + std::max(0L, f_.cp->run.tune.reserve_mb)) << 20)
+                    : (size_t(std::max(0L, f_.cp->run.tune.reserve_mb)) << 20);
             tu.stage = tqllm::flashnext::small_card_stage(f_.cp->run.small_card, f_.cp->run.tune.stage_set, f_.cp->run.tune.stage, whole_T, f_.chunk);
             tu.workspace_bytes = whole_ws; if (whole_T > 131072) tu.workspace_bytes += size_t(448) << 20;
             if (mtp_bank) tu.mtp_bank_bytes = mtp_bank;  // the start-up snapshot, not the bank's peak of the moment
