@@ -591,14 +591,13 @@ void MuseEngine::open_drafter(const std::string & path) {
         if (v >= 0 && v <= max_drafts_) {
             max_drafts_ = v;
             fixed_drafts_ = true;
+            env_draft_cap_ = true;
         }
     }
     if (const char * et = std::getenv("TQLLM_DFLASH_TAU")) {
         drafter_->set_tau(float(std::atof(et)));
     }
     tree_enabled_ = has_mma_m16n8() && (hp.n_embd_head_k == 128) && (std::getenv("TQLLM_DFLASH_TAU") == nullptr);
-    tree_budget_ = max_drafts_;
-    tree_min_prob_ = 0.14f;
     if (drafter_->is_tp2()) {
         std::fprintf(stderr, "muse: DFlash2 drafter %s (%.2f + %.2f GB, block %d, max_drafts %d, %zu target layers, GPU %d+%d, draft TP=2, head TP=2)\n",
                      path.c_str(), drafter_->device_bytes() / 1e9, drafter_->tp1_device_bytes() / 1e9,

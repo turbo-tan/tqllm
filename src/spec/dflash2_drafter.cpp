@@ -312,9 +312,7 @@ Dflash2Drafter::Dflash2Drafter(const std::string & path, int target_hidden, int 
         ck(cudaMemcpyAsync(blk_tok_, init_blk.data(), B * sizeof(uint32_t), cudaMemcpyHostToDevice, s_));
     }
     anchor_dev_ = blk_tok_;
-    tree_tok_ = static_cast<uint32_t *>(dev(16 * sizeof(uint32_t)));
-    tree_par_ = static_cast<int *>(dev(16 * sizeof(int)));
-    tree_dep_ = static_cast<int *>(dev(16 * sizeof(int)));
+    tree_dev_ = static_cast<Dflash2TreeDraft *>(dev(sizeof(Dflash2TreeDraft)));
     topk_scratch_bytes_ = std::max(size_t(B) * 64 * 16 * 8, tqllm_cuda::u4h_topk16_scratch_bytes(B));
     topk_scratch_ = dev(topk_scratch_bytes_); pos_ = static_cast<int *>(dev(2 * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_io_), sizeof(PinnedIo)));
@@ -1210,15 +1208,16 @@ std::vector<std::vector<uint32_t>> Dflash2Drafter::draft_multi(
     return res;
 }
 
-void Dflash2Drafter::run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head, int max_head_rows) {
+void Dflash2Drafter::run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & embed, const HeadFn & head,
+                                 int n_head, bool run_chain) {
     const int H = hidden_, B = block_;
     const int heads_loc = tp2_ ? (heads_ / 2) : heads_;
     const int kvh_loc = tp2_ ? (kvheads_ / 2) : kvheads_;
     const int qd_loc = heads_loc * hd_, kd_loc = kvh_loc * hd_;
     const int ffn_loc = tp2_ ? (ffn_ / 2) : ffn_;
-    const int n_head = (max_head_rows > 0 && max_head_rows < B - 1) ? max_head_rows : (B - 1);
+    n_head = std::clamp(n_head, 1, B - 1);
     const int B_lat = n_head + 1;
-    const bool chain_in_body = (max_head_rows > 0) && !noise_on_;
+    const bool chain_in_body = run_chain && !noise_on_;
     const int p = int(pos);
     h_io_->anchor = anchor;
     h_io_->pos[0] = p;
@@ -1507,28 +1506,56 @@ std::vector<uint32_t> Dflash2Drafter::draft(uint32_t anchor, uint32_t pos, int w
     return out;
 }
 
+Dflash2TreeDraft Dflash2Drafter::draft_tree_candidates(uint32_t anchor, uint32_t pos, int budget,
+                                                       const EmbedFn & embed, const HeadFn & head,
+                                                       float inv_temp, float min_prob, bool want_chain) {
+    budget = std::clamp(budget, 0, 15);
+    Dflash2TreeDraft out{};
+    if (!budget || block_ <= 1) {
+        out.tok[0] = anchor;
+        out.par[0] = -1;
+        out.dep[0] = 0;
+        out.path_prob[0] = 1.f;
+        out.n = 1;
+        if (want_chain) {
+            out.chain_tok[0] = anchor;
+            out.chain_prob[0] = 1.f;
+            out.chain_n = 1;
+        }
+        return out;
+    }
+    const int n_head = std::min(budget, block_ - 1);
+    const int B_lat = n_head + 1;
+    run_lattice(anchor, pos, embed, head, n_head, /*run_chain=*/false);
+    tqllm_cuda::dflash_tree(idx_, score_, anchor_dev_, B_lat, budget,
+                            tree_dev_->tok, tree_dev_->par, tree_dev_->dep, s_, inv_temp, min_prob,
+                            tree_dev_->path_prob,
+                            want_chain ? tree_dev_->chain_tok : nullptr,
+                            want_chain ? tree_dev_->chain_prob : nullptr);
+    const size_t copy_bytes = want_chain ? offsetof(Dflash2TreeDraft, n)
+                                         : offsetof(Dflash2TreeDraft, chain_tok);
+    ck(cudaMemcpyAsync(&h_io_->tree, tree_dev_, copy_bytes, cudaMemcpyDeviceToHost, s_));
+    ck(cudaStreamSynchronize(s_));
+    std::memcpy(&out, &h_io_->tree, copy_bytes);
+    const int max_n = budget + 1;
+    out.n = 1;
+    while (out.n < max_n && out.dep[out.n] >= 0) ++out.n;
+    out.chain_n = want_chain ? B_lat : 0;
+    return out;
+}
+
 void Dflash2Drafter::draft_tree(uint32_t anchor, uint32_t pos, int budget, const EmbedFn & embed, const HeadFn & head,
                                 std::vector<int> & tokens, std::vector<int> & parents, std::vector<int> & depths,
                                 float inv_temp, float min_prob) {
-    budget = std::clamp(budget, 0, 15);
-    const int n = budget + 1;
-    tokens.assign(size_t(n), int(anchor));
-    parents.assign(size_t(n), -1);
-    depths.assign(size_t(n), 0);
-    if (!budget) return;
-    run_lattice(anchor, pos, embed, head);
-    tqllm_cuda::dflash_tree(idx_, score_, anchor_dev_, block_, budget, tree_tok_, tree_par_, tree_dep_, s_, inv_temp, min_prob);
-    std::vector<uint32_t> ut(size_t(n), anchor);
-    ck(cudaMemcpyAsync(ut.data(), tree_tok_, size_t(n) * sizeof(uint32_t), cudaMemcpyDeviceToHost, s_));
-    ck(cudaMemcpyAsync(parents.data(), tree_par_, size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, s_));
-    ck(cudaMemcpyAsync(depths.data(), tree_dep_, size_t(n) * sizeof(int), cudaMemcpyDeviceToHost, s_));
-    ck(cudaStreamSynchronize(s_));
-    int actual_n = 1;
-    while (actual_n < n && depths[size_t(actual_n)] >= 0) ++actual_n;
-    tokens.resize(size_t(actual_n));
-    parents.resize(size_t(actual_n));
-    depths.resize(size_t(actual_n));
-    for (int i = 0; i < actual_n; ++i) tokens[size_t(i)] = int(ut[size_t(i)]);
+    const Dflash2TreeDraft d = draft_tree_candidates(anchor, pos, budget, embed, head, inv_temp, min_prob, false);
+    tokens.resize(size_t(d.n));
+    parents.resize(size_t(d.n));
+    depths.resize(size_t(d.n));
+    for (int i = 0; i < d.n; ++i) {
+        tokens[size_t(i)] = int(d.tok[i]);
+        parents[size_t(i)] = d.par[i];
+        depths[size_t(i)] = d.dep[i];
+    }
 }
 
 }  // namespace tqllm

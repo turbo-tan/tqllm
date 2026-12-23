@@ -77,8 +77,10 @@ void failed_capture_never_marks_slot_live() {
         expect(d.action == tqllm::GraphAction::Capture && d.slot == 0, "fresh slot 0 offered for capture");
         plan.record_failure(10);
         expect(!plan.slot_live(0) && plan.live_count() == 0, "failed fresh capture leaves slot 0 not live");
-        expect(plan.is_failed(10) && !plan.disabled(), "failed key recorded without disabling runner");
-        expect(plan.pick(10, 1u).action == tqllm::GraphAction::Eager, "previously failed key runs Eager");
+        expect(plan.is_failed(10) && !plan.disabled() && plan.stats().failures == 1,
+               "failed key recorded without disabling runner");
+        expect(plan.pick(10, 1u).action == tqllm::GraphAction::Eager && plan.stats().failures == 1,
+               "previously failed key runs Eager without incrementing failures");
 
         expect(warm_and_capture(plan, 20, 1u, "key 20 reuses dead slot 0") == 0, "key 20 took slot 0");
         expect(warm_and_capture(plan, 30, 1u, "key 30 captures slot 1") == 1, "key 30 took slot 1");
@@ -88,7 +90,8 @@ void failed_capture_never_marks_slot_live() {
         expect(d.action == tqllm::GraphAction::Capture && d.slot == 0 && d.evicted, "key 40 evicts LRU slot 0");
         expect(!plan.slot_live(0) && plan.live_count() == 1, "evicted victim slot cleared before capture");
         plan.record_failure(40);
-        expect(!plan.slot_live(0) && plan.slot_live(1) && plan.live_count() == 1 && plan.is_failed(40),
+        expect(!plan.slot_live(0) && plan.slot_live(1) && plan.live_count() == 1 && plan.is_failed(40) &&
+                   plan.stats().failures == 2,
                "failed capture on evicted slot leaves slot 0 not live and preserves slot 1");
 
         d = plan.pick(50, 1u);

@@ -566,12 +566,27 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
     st.gen.pos = uint32_t(prompt.size());
     st.gen.done = (count == 0);
     st.gen.req_drafts = (req_drafts > 0) ? req_drafts : 0;
-    if (drafter_ && !fixed_drafts_ && max_drafts_ == Dflash2WidthPolicy::kWide && st.gen.req_drafts == 0) {
-        st.width_policy.begin(int(prompt.size()));
+    if (drafter_) {
+        const bool tree_capable = tree_enabled_ && (slots_ == 1);
+        if (tree_capable) {
+            st.tree_policy.begin(int(prompt.size()));
+        } else if (!fixed_drafts_ && max_drafts_ == Dflash2WidthPolicy::kWide && st.gen.req_drafts == 0) {
+            st.width_policy.begin(int(prompt.size()));
+        }
     }
     st.gen.tok = pick({}, 0u);
     st.gen.t1 = std::chrono::steady_clock::now();
     st.gen.prefill_us = uint64_t(std::chrono::duration<double, std::micro>(st.gen.t1 - t0).count());
+}
+
+uint64_t MuseEngine::graph_warmup_capture_count() const {
+    uint64_t total = drafter_ ? drafter_->graph_events() : 0u;
+    for (const auto & d : devs_) {
+        const auto & gs = d.graph_runner.stats();
+        total += gs.warmups + gs.captures + gs.evictions + gs.invalidations + gs.failures +
+                 (d.graph_runner.disabled() ? 1u : 0u);
+    }
+    return total;
 }
 
 bool MuseEngine::spec_advance() {
@@ -601,137 +616,147 @@ bool MuseEngine::spec_advance() {
         const uint32_t remain_ctx = (context_ > g.pos + 1u) ? (context_ - g.pos - 1u) : 0u;
         const uint32_t remain_cnt = (g.count > g.out.size()) ? uint32_t(g.count - g.out.size()) : 0u;
         const int eff_max = (g.req_drafts > 0) ? std::min(g.req_drafts, max_drafts_) : max_drafts_;
+        const bool explicit_cap = (g.req_drafts > 0) || env_draft_cap_;
+        const int max_drafts = (remain_cnt <= 1u)
+            ? 0
+            : std::min<int>({eff_max, drafter_->block() - 1, int(remain_ctx) - 1, int(remain_cnt) - 1});
         // Keep tree verify nodes inside a single BN=32 attention tile so BF16 softmax/MMA order stays bit-exact with plain decoding.
         const int tile_rem = 32 - int(g.pos & 31u);
-        const bool use_tree = tree_enabled_ && (slots_ == 1) && (hp.n_embd_head_k == 128) && (tile_rem >= 8);
-        if (use_tree) {
-            const int budget_cap = (g.req_drafts > 0) ? eff_max : std::min(tree_budget_, eff_max);
-            const int budget = (remain_cnt <= 1u)
-                ? 0
-                : std::min<int>({budget_cap, drafter_->block() - 1, int(remain_ctx) - 1, int(remain_cnt) - 1, tile_rem - 1});
-            if (budget > 0) {
-                std::vector<int> tree_toks, tree_par, tree_dep;
+        const bool tree_capable = tree_enabled_ && (slots_ == 1);
+        if (tree_capable && (tile_rem >= kDflashTreeMinTileRem) && max_drafts > 0) {
+            const int draft_b = Dflash2TreePolicy::draft_budget_for(max_drafts, explicit_cap);
+            const uint64_t g_ev0 = graph_warmup_capture_count();
+            const auto step_t0 = std::chrono::steady_clock::now();
+            const bool want_chain = (tile_rem <= draft_b);
+            Dflash2TreeDraft draft{};
+            {
+                ScopedRank srl(*this, drafter_rank());
+                drafter_->select_sequence(cur_slot_);
+                drafter_->set_noise(false, 0u, 0u, 0.f, 0.f);
+                const float inv_t = sampled_spec
+                    ? std::min(10.0f, kDflashTreeCalInvTemp / st.sp.temperature)
+                    : kDflashTreeCalInvTemp;
+                draft = drafter_->draft_tree_candidates(g.tok, g.pos, draft_b, dfl_embed(), dfl_head(),
+                                                        inv_t, 0.0f, want_chain);
+            }
+            if (devs_.size() == 1u && !tp_mode_) {
+                host_stage_busy_ = false;  // draft_tree_candidates synchronized devs_[0].stream
+            }
+            const Dflash2TreeDecision dec = st.tree_policy.choose(
+                draft.path_prob, draft.n, draft.chain_prob, draft.chain_n,
+                tile_rem, draft_b + 1, explicit_cap);
+            const int n = dec.n;
+            if (n >= 2) {
+                const uint32_t * toks = dec.use_tree ? draft.tok : draft.chain_tok;
+                const bool is_chain = !dec.use_tree || Dflash2TreePolicy::prefix_is_chain(draft.par, draft.dep, n);
+                uint32_t next[kMaxVerifyN]{};
+                uint32_t * vnext = greedy_spec ? next : nullptr;
+                if (is_chain) {
+                    verify(toks, n, g.pos, vnext);
+                } else {
+                    int tree_toks[kMaxVerifyN]{};
+                    uint16_t anc[kMaxVerifyN]{};
+                    anc[0] = 1u;
+                    tree_toks[0] = int(toks[0]);
+                    for (int i = 1; i < n; ++i) {
+                        tree_toks[i] = int(toks[i]);
+                        anc[i] = anc[draft.par[i]] | uint16_t(1u << i);
+                    }
+                    verify_tree(tree_toks, draft.dep, anc, n, g.pos, vnext);
+                }
+                const double step_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - step_t0).count();
+                const bool graph_changed = (graph_warmup_capture_count() != g_ev0);
+                const bool eligible_wide = (tile_rem >= kMaxVerifyN) && (max_drafts + 1 >= kMaxVerifyN);
+                st.tree_policy.record(n, graph_changed ? 0.0 : step_ms, eligible_wide);
+                std::vector<uint32_t> path_recent;
+                if (sampled_spec && st.sp.penalized()) {
+                    path_recent = g.out;
+                }
+                auto pick_node = [&](int node, int depth) -> uint32_t {
+                    if (greedy_spec) {
+                        return next[node];
+                    }
+                    return pick_top16(st, node, path_recent, uint32_t(g.out.size()) + uint32_t(depth));
+                };
+                int path[kMaxVerifyN]{};
+                int m = 1;
+                path[0] = 0;
+                int cur_node = 0;
+                uint32_t tail_tok = 0;
+                bool have_tail = false;
+                while (m < n) {
+                    const uint32_t want_tok = pick_node(cur_node, m - 1);
+                    int child = -1;
+                    for (int i = cur_node + 1; i < n; ++i) {
+                        const int par_i = is_chain ? (i - 1) : draft.par[i];
+                        if (par_i == cur_node && toks[i] == want_tok) {
+                            child = i;
+                            break;
+                        }
+                    }
+                    if (child < 0) {
+                        tail_tok = want_tok;
+                        have_tail = true;
+                        break;
+                    }
+                    path[m++] = child;
+                    cur_node = child;
+                    if (sampled_spec && st.sp.penalized()) {
+                        path_recent.push_back(want_tok);
+                    }
+                }
+                if (!have_tail) {
+                    tail_tok = pick_node(cur_node, m - 1);
+                }
+                const int a = m - 1;
+                if (!is_chain) {
+                    compact_tree_state(cur_slot_, g.pos, path, m, true);
+                }
+                if (st.cached.size() > g.pos) {
+                    st.cached.resize(g.pos);
+                }
+                if (st.cached.size() == g.pos) {
+                    for (int k = 0; k < m; ++k) {
+                        st.cached.push_back(toks[path[k]]);
+                    }
+                }
                 {
                     ScopedRank srl(*this, drafter_rank());
                     drafter_->select_sequence(cur_slot_);
-                    drafter_->set_noise(false, 0u, 0u, 0.f, 0.f);
-                    const float inv_t = sampled_spec ? std::min(10.0f, 1.0f / st.sp.temperature) : 1.0f;
-                    drafter_->draft_tree(g.tok, g.pos, budget, dfl_embed(), dfl_head(),
-                                         tree_toks, tree_par, tree_dep, inv_t, tree_min_prob_);
+                    drafter_->inject(feat_.as<bf16>(), m, g.pos);
                 }
-                const int n = int(tree_toks.size());
-                if (n >= 2) {
-                    bool is_chain = true;
-                    for (int i = 1; i < n; ++i) {
-                        if (tree_par[size_t(i)] != i - 1 || tree_dep[size_t(i)] != i) {
-                            is_chain = false;
-                            break;
-                        }
+                g.draft_proposed += uint64_t(n - 1);
+                ++g.steps;
+                for (int j = 0; j < a; ++j) {
+                    const uint32_t dt = toks[path[1 + j]];
+                    if (tok_.is_eog(dt) && !st.ignore_eos) {
+                        g.draft_accepted += uint64_t(j);
+                        g.tok = dt;
+                        g.pos += uint32_t(1 + j);
+                        g.done = true;
+                        return false;
                     }
-                    uint32_t next[kMaxVerifyN]{};
-                    uint32_t * vnext = greedy_spec ? next : nullptr;
-                    if (is_chain) {
-                        uint32_t chain_blk[kMaxVerifyN]{};
-                        for (int i = 0; i < n; ++i) {
-                            chain_blk[i] = uint32_t(tree_toks[size_t(i)]);
-                        }
-                        verify(chain_blk, n, g.pos, vnext);
-                    } else {
-                        uint16_t anc[kMaxVerifyN]{};
-                        anc[0] = 1u;
-                        for (int i = 1; i < n; ++i) {
-                            anc[i] = anc[size_t(tree_par[size_t(i)])] | uint16_t(1u << i);
-                        }
-                        verify_tree(tree_toks.data(), tree_dep.data(), anc, n, g.pos, vnext);
+                    g.out.push_back(dt);
+                    if (g.out.size() >= g.count) {
+                        g.draft_accepted += uint64_t(j);
+                        g.tok = dt;
+                        g.pos += uint32_t(1 + j);
+                        g.done = true;
+                        return false;
                     }
-                    std::vector<uint32_t> path_recent;
-                    if (sampled_spec && st.sp.penalized()) {
-                        path_recent = g.out;
-                    }
-                    auto pick_node = [&](int node, int depth) -> uint32_t {
-                        if (greedy_spec) {
-                            return next[node];
-                        }
-                        return pick_top16(st, node, path_recent, uint32_t(g.out.size()) + uint32_t(depth));
-                    };
-                    int path[kMaxVerifyN]{};
-                    int m = 1;
-                    path[0] = 0;
-                    int cur_node = 0;
-                    uint32_t tail_tok = 0;
-                    bool have_tail = false;
-                    while (m < n) {
-                        const uint32_t want_tok = pick_node(cur_node, m - 1);
-                        int child = -1;
-                        for (int i = cur_node + 1; i < n; ++i) {
-                            if (tree_par[size_t(i)] == cur_node && uint32_t(tree_toks[size_t(i)]) == want_tok) {
-                                child = i;
-                                break;
-                            }
-                        }
-                        if (child < 0) {
-                            tail_tok = want_tok;
-                            have_tail = true;
-                            break;
-                        }
-                        path[m++] = child;
-                        cur_node = child;
-                        if (sampled_spec && st.sp.penalized()) {
-                            path_recent.push_back(want_tok);
-                        }
-                    }
-                    if (!have_tail) {
-                        tail_tok = pick_node(cur_node, m - 1);
-                    }
-                    const int a = m - 1;
-                    if (!is_chain) {
-                        compact_tree_state(cur_slot_, g.pos, path, m, true);
-                    }
-                    if (st.cached.size() > g.pos) {
-                        st.cached.resize(g.pos);
-                    }
-                    if (st.cached.size() == g.pos) {
-                        for (int k = 0; k < m; ++k) {
-                            st.cached.push_back(uint32_t(tree_toks[size_t(path[k])]));
-                        }
-                    }
-                    {
-                        ScopedRank srl(*this, drafter_rank());
-                        drafter_->select_sequence(cur_slot_);
-                        drafter_->inject(feat_.as<bf16>(), m, g.pos);
-                    }
-                    g.draft_proposed += uint64_t(n - 1);
-                    ++g.steps;
-                    for (int j = 0; j < a; ++j) {
-                        const uint32_t dt = uint32_t(tree_toks[size_t(path[1 + j])]);
-                        if (tok_.is_eog(dt) && !st.ignore_eos) {
-                            g.draft_accepted += uint64_t(j);
-                            g.tok = dt;
-                            g.pos += uint32_t(1 + j);
-                            g.done = true;
-                            return false;
-                        }
-                        g.out.push_back(dt);
-                        if (g.out.size() >= g.count) {
-                            g.draft_accepted += uint64_t(j);
-                            g.tok = dt;
-                            g.pos += uint32_t(1 + j);
-                            g.done = true;
-                            return false;
-                        }
-                    }
-                    g.draft_accepted += uint64_t(a);
-                    g.pos += uint32_t(m);
-                    g.tok = tail_tok;
-                    return true;
                 }
+                g.draft_accepted += uint64_t(a);
+                g.pos += uint32_t(m);
+                g.tok = tail_tok;
+                return true;
             }
         }
-        const bool use_policy = !fixed_drafts_ && (max_drafts_ == Dflash2WidthPolicy::kWide) && (g.req_drafts == 0);
-        const int policy_w = use_policy ? st.width_policy.choose() : eff_max;
-        const int want = (remain_cnt <= 1u)
-            ? 0
-            : std::min<int>({policy_w, eff_max, drafter_->block() - 1, int(remain_ctx) - 1, int(remain_cnt) - 1});
+        const bool use_policy = !tree_capable && !fixed_drafts_ && (max_drafts_ == Dflash2WidthPolicy::kWide) &&
+                                (g.req_drafts == 0);
+        const int want = tree_capable
+            ? st.tree_policy.preferred_chain_width(max_drafts, explicit_cap)
+            : std::min<int>(use_policy ? st.width_policy.choose() : eff_max, max_drafts);
         if (want > 0) {
             const auto step_t0 = std::chrono::steady_clock::now();
             std::vector<uint32_t> drafts;
@@ -1260,28 +1285,32 @@ void MuseEngine::compact_tree_state(int slot, uint32_t pos, const int * path, in
         const uint32_t l_end = tp_mode_ ? hp.n_layer : D.range.hi;
         const int nl = int(l_end - l_beg);
         if (nl > 0) {
-            mk::MuseTreeKvDesc * descs = h_tree_kv_descs_ + size_t(l_beg);
-            for (uint32_t l = l_beg; l < l_end; ++l) {
-                const bool is_swa = hp.is_swa(l);
-                const int ring = is_swa ? swa_ring_ : 0;
-                const bool quant_kv = !is_swa && (k_bits_ != 16 || v_bits_ != 16);
-                auto & d = descs[size_t(l - l_beg)];
-                d.kc = tp_mode_ ? D.tp_kc[l].p : st.kc[l].p;
-                d.vc = tp_mode_ ? D.tp_vc[l].p : st.vc[l].p;
-                d.kc_s = quant_kv ? (tp_mode_ ? D.tp_kc_s[l].as<__half>() : st.kc_s[l].as<__half>()) : nullptr;
-                d.vc_s = quant_kv ? (tp_mode_ ? D.tp_vc_s[l].as<__half>() : st.vc_s[l].as<__half>()) : nullptr;
-                auto row_b = [&](int bits) -> size_t {
-                    if (is_swa || bits == 16) return size_t(nkv_loc) * hd * sizeof(bf16);
-                    if (bits == 8) return size_t(nkv_loc) * 128u;
-                    return size_t(nkv_loc) * 64u;
-                };
-                d.row_bytes_k = row_b(k_bits_);
-                d.row_bytes_v = row_b(v_bits_);
-                d.row_bytes_s = quant_kv ? (size_t(nkv_loc) * 4u * sizeof(__half)) : 0u;
-                d.ring = ring;
+            if (D.tree_kv_descs_slot != slot) {
+                std::vector<mk::MuseTreeKvDesc> descs(static_cast<size_t>(nl));
+                for (uint32_t l = l_beg; l < l_end; ++l) {
+                    const bool is_swa = hp.is_swa(l);
+                    const int ring = is_swa ? swa_ring_ : 0;
+                    const bool quant_kv = !is_swa && (k_bits_ != 16 || v_bits_ != 16);
+                    auto & d = descs[size_t(l - l_beg)];
+                    d.kc = tp_mode_ ? D.tp_kc[l].p : st.kc[l].p;
+                    d.vc = tp_mode_ ? D.tp_vc[l].p : st.vc[l].p;
+                    d.kc_s = quant_kv ? (tp_mode_ ? D.tp_kc_s[l].as<__half>() : st.kc_s[l].as<__half>()) : nullptr;
+                    d.vc_s = quant_kv ? (tp_mode_ ? D.tp_vc_s[l].as<__half>() : st.vc_s[l].as<__half>()) : nullptr;
+                    auto row_b = [&](int bits) -> size_t {
+                        if (is_swa || bits == 16) return size_t(nkv_loc) * hd * sizeof(bf16);
+                        if (bits == 8) return size_t(nkv_loc) * 128u;
+                        return size_t(nkv_loc) * 64u;
+                    };
+                    d.row_bytes_k = row_b(k_bits_);
+                    d.row_bytes_v = row_b(v_bits_);
+                    d.row_bytes_s = quant_kv ? (size_t(nkv_loc) * 4u * sizeof(__half)) : 0u;
+                    d.ring = ring;
+                }
+                ck(cudaMemcpyAsync(D.d_tree_kv_descs.p, descs.data(), size_t(nl) * sizeof(mk::MuseTreeKvDesc),
+                                   cudaMemcpyHostToDevice, D.stream));
+                ck(cudaStreamSynchronize(D.stream));
+                D.tree_kv_descs_slot = slot;
             }
-            ck(cudaMemcpyAsync(D.d_tree_kv_descs.p, descs, size_t(nl) * sizeof(mk::MuseTreeKvDesc),
-                               cudaMemcpyHostToDevice, D.stream));
             mk::compact_tree_kv(D.d_tree_kv_descs.as<mk::MuseTreeKvDesc>(), nl,
                                 D.d_tree_path.as<int>(), m, int(pos), D.stream);
         }
