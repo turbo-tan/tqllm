@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -65,6 +66,12 @@ int main() {
     // In-place aliasing check: overwrite acc in place as float* and verify bit-identical to out-of-place yf.
     tqllm_cuda::int8_i32_to_f32_scaled(acc, reinterpret_cast<float *>(acc), M, LDO, sw_all, g8.sx(), nullptr);
     if (cudaDeviceSynchronize() != cudaSuccess) { std::puts("FAIL: CUDA error"); return 1; }
+    // a shape larger than init() reserved is refused by name; before, cuBLAS read past the buffer
+    auto refused = [&](auto && call) { try { call(); } catch (const std::invalid_argument &) { return true; } return false; };
+    check(refused([&] { g8.quant_x(dx, K, M + 1, K, nullptr); }), "more tokens than reserved are refused", 0);
+    check(refused([&] { g8.quant_x(dx, 2 * K, M, 2 * K, nullptr); }), "wider input than reserved is refused", 0);
+    check(refused([&] { g8.gemm_prequant(N / 8 * 4, 4 * K, M, acc, LDO, nullptr); }), "wider weights than reserved are refused", 0);
+    check(refused([&] { g8.gemm_prequant(4, 2 * K, M, acc, LDO, nullptr); }), "multiply with a wider input is refused", 0);
 
     std::vector<float> ref(size_t(M) * N);
     std::vector<__half> got(size_t(M) * LDO);

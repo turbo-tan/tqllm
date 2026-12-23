@@ -948,12 +948,11 @@ void MuseEngine::allocate() {
             D.gemm_c = Buf(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)));
             if (use_i8) {
                 D.i8_min_n = 17;
-                const size_t max_k = std::max<size_t>(size_t(H), size_t(FF));
-                size_t max_rows_mat = max_out;
+                size_t max_rows_mat = max_out, max_k = std::max<size_t>(H, FF);  // max_k: the widest input (attn_output has q_dim columns, which can pass H and FF)
                 for (uint32_t l = D.range.lo; l < D.range.hi; ++l) {
                     const auto & L = layer_[l];
                     auto upd = [&](const Mat & m) {
-                        if (m.p) max_rows_mat = std::max<size_t>(max_rows_mat, size_t(m.rows));
+                        if (m.p) max_rows_mat = std::max<size_t>(max_rows_mat, size_t(m.rows)), max_k = std::max<size_t>(max_k, size_t(m.cols));
                     };
                     if (L.has_qkvg) upd(L.qkvg);
                     else { upd(L.q); upd(L.k); upd(L.v); upd(L.attn_gate); }

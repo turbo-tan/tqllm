@@ -346,6 +346,7 @@ bool Int8Gemm::default_on() {
 
 void Int8Gemm::init(size_t max_w, size_t max_x, int max_rows, int max_tok, int8_t * w8, void * ws, size_t ws_bytes) {
     cl(cublasLtCreate(&lt_), "create");
+    max_w_ = max_w, max_x_ = max_x, max_rows_ = max_rows, max_tok_ = max_tok;
     own_w8_ = !w8;
     own_ws_ = !ws;
     if (w8) w8_ = w8;
@@ -365,6 +366,7 @@ Int8Gemm::~Int8Gemm() {
 }
 
 void Int8Gemm::quant_x(const __half * x, int ldx, int tok, int k, cudaStream_t s, const float * col_div) {
+    if (tok > max_tok_ || size_t(tok) * size_t(k) > max_x_) throw std::invalid_argument("int8 gemm: more input than init() reserved");
     if (!col_div) int8_quant_rows(x, tok, k, ldx, x8_, sx_, s);
     else if (tok > 0 && k % 8 == 0 && ldx % 8 == 0) quant_rows_div8_k<<<tok, 256, 0, s>>>(x, k, ldx, x8_, sx_, col_div);
     else if (tok > 0) quant_rows_cm_k<false><<<tok, 256, 0, s>>>(x, k, ldx, x8_, sx_, col_div);
@@ -373,6 +375,7 @@ void Int8Gemm::quant_x(const __half * x, int ldx, int tok, int k, cudaStream_t s
 // cuBLASLt int8 x int8 -> int32 from the resident w8_/x8_ buffers; y [tok][ldo] unscaled (scales applied by the
 // int8_i32_to_* pass). Algorithm picked once per shape and cached.
 void Int8Gemm::matmul(int rows, int k, int tok, int32_t * y, int ldo, cudaStream_t s) {
+    if (tok > max_tok_ || size_t(tok) * size_t(k) > max_x_) throw std::invalid_argument("int8 gemm: more input than init() reserved");
     cublasLtMatmulDesc_t op;
     cl(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32I, CUDA_R_32I), "desc");
     const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
@@ -427,6 +430,7 @@ void Int8Gemm::matmul(int rows, int k, int tok, int32_t * y, int ldo, cudaStream
 void Int8Gemm::gemm(const __half * w, int rows, int k, int tok, int32_t * y, int ldo, float * sw_out, cudaStream_t s,
                     const float * col_mul) {
     if (k % 4 || ldo % 4) throw std::invalid_argument("int8 gemm: k and ldo must be multiples of 4");
+    if (rows > max_rows_ || size_t(rows) * size_t(k) > max_w_) throw std::invalid_argument("int8 gemm: larger weights than init() reserved");
     if (!col_mul) int8_quant_rows(w, rows, k, k, w8_, sw_, s);
     else if (rows > 0) quant_rows_cm_k<true><<<rows, 256, 0, s>>>(w, k, k, w8_, sw_, col_mul);
     matmul(rows, k, tok, y, ldo, s);
@@ -437,6 +441,7 @@ void Int8Gemm::gemm(const __half * w, int rows, int k, int tok, int32_t * y, int
 // only; the caller has placed the row scales where the output conversion reads them.
 void Int8Gemm::gemm_prequant(int rows, int k, int tok, int32_t * y, int ldo, cudaStream_t s) {
     if (k % 4 || ldo % 4) throw std::invalid_argument("int8 gemm: k and ldo must be multiples of 4");
+    if (rows > max_rows_ || size_t(rows) * size_t(k) > max_w_) throw std::invalid_argument("int8 gemm: larger weights than init() reserved");
     matmul(rows, k, tok, y, ldo, s);
 }
 
