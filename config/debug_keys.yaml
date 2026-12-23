@@ -68,12 +68,9 @@ keys:
   - name: nax_col_rm
     value: "R"
     doc: "nax_affine_col 2-16 rows: use the old R-row tile kernel (2, 4 or 8; each tile rereads the weights) instead of nax_col_rows"
-  - name: dfhostwalk
-    value: ""
-    doc: "Qwen4 DFlash2 greedy tree: walk acceptance on the host before queuing the next draft (old order, A/B aid)"
   - name: dftree
     value: "NxK"
-    doc: "Qwen4 DFlash2 greedy: pin every draft tree to N nodes, K children (0 = chain); timing experiments"
+    doc: "Qwen4 DFlash2 greedy: every step verifies the best N rows of a tree with K children, no copies (0 = chain); timing experiments"
   - name: dfcyc
     value: "[sync]"
     doc: "Qwen4 DFlash2 greedy draft-ahead per-cycle host timing (QWEN4_DFCYC); :sync evals the draft first (timing aid)"
@@ -295,7 +292,7 @@ keys:
     doc: "Flash-Next: routed and predicted next-layer expert ids per trunk layer call (offline cache simulation)"
   - name: pf_cache_mb
     value: "N"
-    doc: "qwen4 MLX: buffer cache limit in MB while serving, default 3072 (A/B)"
+    doc: "qwen4 MLX: buffer cache limit in MB while serving, default 512 (A/B)"
   - name: prefill
     value: ""
     doc: "progress"

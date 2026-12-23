@@ -121,8 +121,7 @@ Generated from `config/debug_keys.yaml`.
 | `draft` |  | first draft / accept decisions |
 | `ds41_prof` |  | DeepSeek-V4.1: per-stage CUDA event latency breakdown for single-token decode |
 | `nax_col_rm` | R | nax_affine_col 2-16 rows: use the old R-row tile kernel (2, 4 or 8; each tile rereads the weights) instead of nax_col_rows |
-| `dfhostwalk` |  | Qwen4 DFlash2 greedy tree: walk acceptance on the host before queuing the next draft (old order, A/B aid) |
-| `dftree` | NxK | Qwen4 DFlash2 greedy: pin every draft tree to N nodes, K children (0 = chain); timing experiments |
+| `dftree` | NxK | Qwen4 DFlash2 greedy: every step verifies the best N rows of a tree with K children, no copies (0 = chain); timing experiments |
 | `dfcyc` | [sync] | Qwen4 DFlash2 greedy draft-ahead per-cycle host timing (QWEN4_DFCYC); :sync evals the draft first (timing aid) |
 | `draft_bench` | N | tqmlx-dflash bench: N synchronous draft calls after the prefill; prints the median ms and exits |
 | `draft_split` |  | Metal DFlash2: host time of the first layer's draft parts, no sync |
@@ -196,7 +195,7 @@ Generated from `config/debug_keys.yaml`.
 | `pf_mmq_check` | N | Flash-Next int8 prefill: the first N MMQ GEMMs checked against the reference GEMM |
 | `phases` |  | Flash-Next: per decode step, stream and host time of each phase (drafts, trunk, head, accept, MTP catch-up) at each request end |
 | `pred_dump` | FILE | Flash-Next: routed and predicted next-layer expert ids per trunk layer call (offline cache simulation) |
-| `pf_cache_mb` | N | qwen4 MLX: buffer cache limit in MB while serving, default 3072 (A/B) |
+| `pf_cache_mb` | N | qwen4 MLX: buffer cache limit in MB while serving, default 512 (A/B) |
 | `prefill` |  | progress |
 | `prefill_path` | old | Qwen3.5: the previous prefill weight path (A/B) |
 | `nc_place_trace` |  | NemoChonk: one stderr line per routed-MoE call with the expert placement (VRAM hit, sync promote, GPU scratch, CPU lane, async promote) for determinism diffs |

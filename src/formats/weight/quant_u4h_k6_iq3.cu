@@ -1,7 +1,7 @@
 #include "quant_u4h_launch.cuh"  // split from quant.cu: dense u4h_launch for Q6_K (also stored tiled), IQ3_S, IQ3_XXS
 
 namespace {
-template <bool DT, bool HALF_ROW = false>
+template <bool DT, bool HALF_ROW = false, int NT = 1>
 __global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
     const uint8_t * __restrict__ w6, const __half2 * __restrict__ kr, const __half * __restrict__ lowh,
     const float * __restrict__ rs_x, const float * __restrict__ rs, const float * __restrict__ gamma,
@@ -13,15 +13,20 @@ __global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
     const int ra = s * h + min(row_base + g, h - 1);
     const int rb = HALF_ROW ? ra : (s * h + min(row_base + g + 8, h - 1));
     const uint32_t NEG1024 = 0xE400E400u;
-    float c[4] = {};
+    float c[NT][4] = {};
     for (int sb = t; sb < 8; sb += 4) {
-        uint4 x[4];
+        uint4 x[NT][4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) x[i] = make_uint4(0, 0, 0, 0);
-        if (g < nc) {
-            const uint4 * xp = reinterpret_cast<const uint4 *>(lowh + int64_t(g) * 256 + int64_t(sb) * 32);
+        for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-            for (int i = 0; i < 4; ++i) x[i] = __ldg(&xp[i]);
+            for (int i = 0; i < 4; ++i) x[nt][i] = make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            if (8 * nt + g < nc) {
+                const uint4 * xp = reinterpret_cast<const uint4 *>(lowh + int64_t(8 * nt + g) * 256 + int64_t(sb) * 32);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) x[nt][i] = __ldg(&xp[i]);
+            }
         }
         U4hTile<7, false, DT> q;
         q.load(w6, kr, 256, ra, rb, sb, 8, true);
@@ -32,38 +37,46 @@ __global__ void __launch_bounds__(128) k6_mma_hc_up_mix_rs_k(
         for (int hh = 0; hh < 2; ++hh) {
             uint32_t wa4[4], wb4[4];
             q.codes(hh, sb, true, nullptr, wa4, wb4);
-            const uint4 xa = x[2 * hh], xb = x[2 * hh + 1];
-            const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
                 const uint32_t d0 = deq(wa4[u], 0x5140, q.sa[hh], q.ma[hh]), d1 = deq(wb4[u], 0x5140, q.sb[hh], q.mb[hh]),
                                d2 = deq(wa4[u], 0x5342, q.sa[hh], q.ma[hh]), d3 = deq(wb4[u], 0x5342, q.sb[hh], q.mb[hh]);
-                mma_f16(c, d0, d1, d2, d3, xw[2 * u], xw[2 * u + 1]);
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    const uint4 xa = x[nt][2 * hh], xb = x[nt][2 * hh + 1];
+                    const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                    mma_f16(c[nt], d0, d1, d2, d3, xw[2 * u], xw[2 * u + 1]);
+                }
             }
         }
     }
-    __shared__ float sm[4][8][HALF_ROW ? 8 : 16];
-    sm[s][2 * t][g] = c[0];
-    sm[s][2 * t + 1][g] = c[1];
-    if constexpr (!HALF_ROW) {
-        sm[s][2 * t][g + 8] = c[2];
-        sm[s][2 * t + 1][g + 8] = c[3];
+    __shared__ float sm[4][8 * NT][HALF_ROW ? 8 : 16];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        sm[s][nt * 8 + 2 * t][g] = c[nt][0];
+        sm[s][nt * 8 + 2 * t + 1][g] = c[nt][1];
+        if constexpr (!HALF_ROW) {
+            sm[s][nt * 8 + 2 * t][g + 8] = c[nt][2];
+            sm[s][nt * 8 + 2 * t + 1][g + 8] = c[nt][3];
+        }
     }
     __syncthreads();
-    const int col = HALF_ROW ? (tid >> 3) : (tid >> 4), dr = HALF_ROW ? (tid & 7) : (tid & 15), j = row_base + dr;
-    if ((!HALF_ROW || tid < 64) && col < nc && j < h) {
-        float sum = 0.f;
+    const int col0 = HALF_ROW ? (tid >> 3) : (tid >> 4), dr = HALF_ROW ? (tid & 7) : (tid & 15), j = row_base + dr;
+    if ((!HALF_ROW || tid < 64) && j < h) {
+        for (int col = col0; col < nc; col += 8) {
+            float sum = 0.f;
 #pragma unroll
-        for (int st = 0; st < 4; ++st) {
-            const int64_t at = (int64_t(col) * 4 + st) * h + j;
-            const float normed = __fmul_rn(__fmul_rn(rs_x[at], rs[col * 4 + st]), gamma[st * h + j]);
-            const float gate = 1.f / (1.f + expf(-sm[st][col][dr]));
-            sum = __fadd_rn(sum, __fmul_rn(normed, gate));
+            for (int st = 0; st < 4; ++st) {
+                const int64_t at = (int64_t(col) * 4 + st) * h + j;
+                const float normed = __fmul_rn(__fmul_rn(rs_x[at], rs[col * 4 + st]), gamma[st * h + j]);
+                const float gate = 1.f / (1.f + expf(-sm[st][col][dr]));
+                sum = __fadd_rn(sum, __fmul_rn(normed, gate));
+            }
+            const float v = sum * 0.25f;
+            const int64_t oi = int64_t(col) * h + j;
+            mixed[oi] = v;
+            if (mixed_h) mixed_h[oi] = __float2half_rn(v);
         }
-        const float v = sum * 0.25f;
-        const int64_t oi = int64_t(col) * h + j;
-        mixed[oi] = v;
-        if (mixed_h) mixed_h[oi] = __float2half_rn(v);
     }
 }
 
@@ -187,19 +200,27 @@ void k6_mma_hc_up_mix_rs(const uint8_t * w6, const uint8_t * kr, bool tiled, con
     const bool half_row = h <= 2048;
     const unsigned grid = unsigned(half_row ? (h + 7) / 8 : (h + 15) / 16);
     const auto * kh = reinterpret_cast<const __half2 *>(kr);
-    for (int c0 = 0; c0 < ncols; c0 += 8) {
-        const int nc = std::min(8, ncols - c0);
+    for (int c0 = 0; c0 < ncols; c0 += 16) {
+        const int nc = std::min(16, ncols - c0);
         const __half * lc = lowh + int64_t(c0) * 256;
         const float * rxc = rs_x + int64_t(c0) * 4 * h;
         const float * rsc = rs + int64_t(c0) * 4;
         float * mc = mixed + int64_t(c0) * h;
         __half * mhc = mixed_h ? mixed_h + int64_t(c0) * h : nullptr;
-        if (half_row) {
-            if (tiled) k6_mma_hc_up_mix_rs_k<true, true><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
-            else k6_mma_hc_up_mix_rs_k<false, true><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
+        if (nc > 8) {
+            if (half_row) {
+                if (tiled) k6_mma_hc_up_mix_rs_k<true, true, 2><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
+                else k6_mma_hc_up_mix_rs_k<false, true, 2><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
+            } else {
+                if (tiled) k6_mma_hc_up_mix_rs_k<true, false, 2><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
+                else k6_mma_hc_up_mix_rs_k<false, false, 2><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
+            }
+        } else if (half_row) {
+            if (tiled) k6_mma_hc_up_mix_rs_k<true, true, 1><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
+            else k6_mma_hc_up_mix_rs_k<false, true, 1><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
         } else {
-            if (tiled) k6_mma_hc_up_mix_rs_k<true, false><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
-            else k6_mma_hc_up_mix_rs_k<false, false><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
+            if (tiled) k6_mma_hc_up_mix_rs_k<true, false, 1><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
+            else k6_mma_hc_up_mix_rs_k<false, false, 1><<<grid, 128, 0, s>>>(w6, kh, lc, rxc, rsc, gamma, mc, mhc, h, nc);
         }
     }
 }

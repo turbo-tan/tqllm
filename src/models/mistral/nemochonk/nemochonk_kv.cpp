@@ -355,10 +355,12 @@ void NemoChonkCuda::shrink_kv_and_regrow(int keep_rows) {
         if (bank_owner && !bank_owner->lent().empty()) {
             return_device_memory();
         }
-        if (bank->needs_regrow()) {
-            const size_t keep = std::max(bank_keep_free, kNemoChonkMinDecodeReserve) +
-                                remaining_lazy_vram_pad() + unbuilt_floor_bytes();
-            (void)banks().regrow(keep);
+        const size_t keep = std::max(bank_keep_free, kNemoChonkMinDecodeReserve) +
+                            remaining_lazy_vram_pad() + unbuilt_floor_bytes();
+        const std::vector<int> skip = bank_owner ? bank_owner->lent_layers() : std::vector<int>{};
+        bank->set_background_fill(preload_initialized);  // the preload below loads the missing experts between requests
+        if (bank->needs_regrow(keep, skip)) {
+            (void)banks().regrow(keep, skip);
             require_usable();
             cap_unbuilt_to_free();
         }

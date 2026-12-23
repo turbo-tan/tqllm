@@ -14,6 +14,7 @@ struct BankOwnerOps {
     BankLoanOps loan;  // how a bank is released, sized and loaded
     std::function<int(size_t bytes, int floor, bool keep_full)> shrink;  // banks that gave slots back, none below `floor` slots
     std::function<int(size_t keep_free)> regrow;                         // banks that grew back towards their plan
+    std::function<int(size_t keep_free, const std::vector<int> & skip_layers)> regrow_skip;  // optional regrow skipping lent layers
     std::function<uint64_t()> drops;  // banks freed so far, by any call: loading one bank can push another out
     std::function<void()> stale;      // recorded graphs may hold freed pointers: record them again
 };
@@ -24,6 +25,7 @@ BankOwnerOps bank_owner_ops(Cache & bank) {
     ops.loan = bank_loan_ops(bank);
     ops.shrink = [&bank](size_t bytes, int floor, bool keep_full) { return bank.shrink_to_free(bytes, floor, keep_full); };
     ops.regrow = [&bank](size_t keep_free) { return bank.regrow(keep_free); };
+    ops.regrow_skip = [&bank](size_t keep_free, const std::vector<int> & skip) { return bank.regrow(keep_free, skip); };
     ops.drops = [&bank] { return uint64_t(bank.stats().bank_drops); };
     return ops;
 }
@@ -43,11 +45,23 @@ public:
     int shrink(size_t bytes, int floor, bool keep_full = false) {
         return changing([&] { return ops_.shrink(bytes, floor, keep_full); }, [](int n) { return n > 0; });
     }
-    int regrow(size_t keep_free) {
+    int regrow(size_t keep_free, const std::vector<int> & extra_skip = {}) {
+        if (ops_.regrow_skip && (!lent_.empty() || !extra_skip.empty())) {
+            std::vector<int> skip = extra_skip;
+            skip.reserve(skip.size() + lent_.size());
+            for (const auto & [l, _] : lent_) skip.push_back(l);
+            return changing([&] { return ops_.regrow_skip(keep_free, skip); }, [](int n) { return n > 0; });
+        }
         return changing([&] { return ops_.regrow(keep_free); }, [](int n) { return n > 0; });
     }
 
     const LentBanks & lent() const { return lent_; }
+    std::vector<int> lent_layers() const {
+        std::vector<int> out;
+        out.reserve(lent_.size());
+        for (const auto & [l, _] : lent_) out.push_back(l);
+        return out;
+    }
     void add_lent(int layer, std::vector<int> experts) { lent_[layer] = std::move(experts); }  // released elsewhere, to come back with the others
     LentBanks take_lent() { return std::exchange(lent_, {}); }  // a prompt's borrow takes the loans over
     const BankLoanOps & loan_ops() const { return ops_.loan; }   // for borrow_ops: its releases mark the graphs too

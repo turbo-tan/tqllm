@@ -74,10 +74,14 @@ static void route_test() {
                     "multi-token router logits differ from the single-token launch");
         }
     }
-    // Ties, extreme finite logits, and nontrivial ordinary rows.
+    // Ties, extreme finite logits, near-equal logits (1-ULP apart where quotients can tie), and nontrivial ordinary rows.
     for (int r = 0; r < e; ++r) got[r] = 0.f;
     for (int r = 0; r < e; ++r) got[e + 1 + r] = r == 99 ? 10000.f : -10000.f;
-    for (int t = 2; t < n; ++t) for (int r = 0; r < e; ++r)
+    for (int r = 0; r < e; ++r) got[2 * (e + 1) + r] = 1.0f;
+    got[2 * (e + 1) + 7] = std::nextafter(1.0f, 2.0f);
+    got[2 * (e + 1) + 73] = std::nextafter(1.0f, 2.0f);
+    got[2 * (e + 1) + 199] = std::nextafter(got[2 * (e + 1) + 7], 2.0f);
+    for (int t = 3; t < n; ++t) for (int r = 0; r < e; ++r)
         got[t * (e + 1) + r] = .75f * std::sin(float(r * 3 + t)) + .017f * r;
     logits.put(got);
     tqllm_cuda::moe_topk(logits.p, ids.p, weights.p, sw.p, e, k, n, 1.3f, nullptr);

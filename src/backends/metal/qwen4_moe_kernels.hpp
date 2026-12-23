@@ -2,6 +2,7 @@
 // Fused Metal MoE kernels for Qwen4-35B-A3B (MLX mxfp4 / affine AND GGUF K-quant / IQ / Q8_0):
 //   - qwen4_moe_gu: fused gate_proj + up_proj + silu(gate) * up
 //   - qwen4_moe_down_combine: fused down_proj + weighted sum over top-k + shared_expert residual add
+#include "qwen4_moe_routes.hpp"
 #include "kquant.hpp"
 #include "contig_rc.hpp"
 #include "kernel_rows.hpp"
@@ -1084,7 +1085,8 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
                                               const mlx::core::array& wts,
                                               const Qwen4ExpertBank& gate, const Qwen4ExpertBank& up,
                                               const Qwen4ExpertBank& down, const mlx::core::array& shared_out,
-                                              const std::optional<mlx::core::array>& shared_w = std::nullopt) {
+                                              const std::optional<mlx::core::array>& shared_w = std::nullopt,
+                                              bool direct8 = true) {
     namespace mx = mlx::core;
     const int n = x.shape(0), topk = ids.shape(1), K = x.shape(1), O_mid = gate.rows, O_out = down.rows;
     const int E = gate.nax_words->shape(0), P = n * topk;
@@ -1093,34 +1095,7 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
         throw std::invalid_argument("qwen4_moe_nax_grouped: unsupported shape or missing NAX bank");
 
     auto ids_u32 = ids.dtype() == mx::uint32 ? tqllm::mlx_backend::contig_rc(ids) : tqllm::mlx_backend::contig_rc(mx::astype(ids, mx::uint32));
-    static auto group_kernel = mx::fast::metal_kernel(
-        "tqllm_q4_moe_nax_group16", {"TQ_ROWS", "IDS"}, {"UE", "UC", "UP", "NU"}, R"METAL(
-    const int P = TQ_ROWS[0];
-    const uint tid = thread_position_in_threadgroup.x;
-    threadgroup short exp_to_u[256];
-    exp_to_u[tid] = -1;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid != 0u) return;
-    uint nu = 0u;
-    for (uint p = 0u; p < uint(P); ++p) {
-        const uint e = IDS[p];
-        short u = exp_to_u[e];
-        if (u < 0 || UC[uint(u)] >= 16u) {
-            u = short(nu++);
-            exp_to_u[e] = u;
-            UE[uint(u)] = e;
-            UC[uint(u)] = 0u;
-        }
-        const uint c = UC[uint(u)];
-        UP[uint(u) * 16u + c] = p;
-        UC[uint(u)] = c + 1u;
-    }
-    NU[0] = nu;
-)METAL");
-    auto gr = group_kernel({kernel_rows(P), ids_u32}, {{P}, {P}, {P, 16}, {1}},
-                           {mx::uint32, mx::uint32, mx::uint32, mx::uint32},
-                           {256, 1, 1}, {256, 1, 1}, {},
-                           std::nullopt, false, mx::Device(mx::Device::gpu));
+    auto gr = qwen4_moe_route_groups(ids_u32, P, true);
     auto ue = gr[0], uc = gr[1], up_idx = gr[2], nu = gr[3];
 
     const bool mxfp4 = gate.mode == "mxfp4";
@@ -1158,9 +1133,13 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
     const device ST* Sp = (is_up ? SU : SG) + ((size_t(e) * uint(BLOCKS) + blk) * (uint(K) / uint(GS)) + sp * g_half) * 32u;
     const device ST* Bp = (is_up ? BU : BG) + ((size_t(e) * uint(BLOCKS) + blk) * (uint(K) / uint(GS)) + sp * g_half) * 32u;
 
-    if (cnt == 1u) {
+    // Each lane owns one row in the first eight and the row eight places later.
+    // With no second row, fetch the input register directly and skip staging barriers.
+    if (cnt == 1u || (DIRECT8 && cnt <= 8u)) {
+        const uint row = uint(fm);
+        const bool live = row < cnt;
         for (short i = 4; i < 8; ++i) ca[i] = 0.0h;
-        const uint p0 = UP[u * 16u], tok0 = p0 / uint(TOPK);
+        const uint p0 = live ? UP[u * 16u + row] : 0u, tok0 = p0 / uint(TOPK);
         const device half* xs = X + size_t(tok0) * uint(K) + sp * (uint(K) / 2u) + uint(fn);
         for (int g = 0; g < int(g_half); ++g) {
             float4 sc0, sc1, bi0 = 0.0f, bi1 = 0.0f;
@@ -1175,7 +1154,7 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
             }
             for (short ts = 0; ts < GS / 16; ++ts) {
                 const int ks = g * (GS / 16) + ts;
-                if (fm == 0) {
+                if (live) {
                     const half4 a0 = *(const device half4*)(xs + ks * 16);
                     for (short i = 0; i < 4; ++i) ca[i] = a0[i];
                 } else {
@@ -1185,20 +1164,20 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
                 op.run(ca, cb, cc);
             }
         }
-        if (fm == 0) {
+        if (live) {
             for (short j = 0; j < 4; ++j) {
-                res_sh[is_up][sp][0][uint(fn) + uint(j)] = cc[j];
-                res_sh[is_up][sp][0][16u + uint(fn) + uint(j)] = cc[8 + j];
+                res_sh[is_up][sp][row][uint(fn) + uint(j)] = cc[j];
+                res_sh[is_up][sp][row][16u + uint(fn) + uint(j)] = cc[8 + j];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0u && fm == 0) {
+        if (sg == 0u && live) {
             for (short j = 0; j < 4; ++j) {
                 const uint c0 = uint(fn) + uint(j), c1 = c0 + 16u;
-                const float g0 = res_sh[0][0][0][c0] + res_sh[0][1][0][c0];
-                const float g1 = res_sh[0][0][0][c1] + res_sh[0][1][0][c1];
-                const float u0 = res_sh[1][0][0][c0] + res_sh[1][1][0][c0];
-                const float u1 = res_sh[1][0][0][c1] + res_sh[1][1][0][c1];
+                const float g0 = res_sh[0][0][row][c0] + res_sh[0][1][row][c0];
+                const float g1 = res_sh[0][0][row][c1] + res_sh[0][1][row][c1];
+                const float u0 = res_sh[1][0][row][c0] + res_sh[1][1][row][c0];
+                const float u1 = res_sh[1][0][row][c1] + res_sh[1][1][row][c1];
                 ACT[size_t(p0) * uint(N) + blk * 32u + c0] = half((g0 / (1.0f + metal::exp(-g0))) * u0);
                 ACT[size_t(p0) * uint(N) + blk * 32u + c1] = half((g1 / (1.0f + metal::exp(-g1))) * u1);
             }
@@ -1265,7 +1244,7 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
                          {{P, O_mid}}, {mx::float16},
                          {P * 128, O_mid / 32, 1}, {128, 1, 1},
                          {{"K", K}, {"N", O_mid}, {"BLOCKS", O_mid / 32}, {"GS", gate.group},
-                          {"TOPK", topk}, {"ST", stype}, {"MXFP4", int(mxfp4)}},
+                          {"TOPK", topk}, {"ST", stype}, {"MXFP4", int(mxfp4)}, {"DIRECT8", int(direct8)}},
                          std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 
     static auto dn_kernel = mx::fast::metal_kernel(
@@ -1292,9 +1271,13 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
     const device ST* Sp = DS + ((size_t(e) * uint(BLOCKS) + blk) * (uint(K) / uint(GS))) * 32u;
     const device ST* Bp = DB + ((size_t(e) * uint(BLOCKS) + blk) * (uint(K) / uint(GS))) * 32u;
 
-    if (cnt == 1u) {
+    // Each lane owns one row in the first eight and the row eight places later.
+    // With no second row, fetch the input register directly and skip staging barriers.
+    if (cnt == 1u || (DIRECT8 && cnt <= 8u)) {
+        const uint row = uint(fm);
+        const bool live = row < cnt;
         for (short i = 4; i < 8; ++i) ca[i] = 0.0h;
-        const uint p0 = UP[u * 16u];
+        const uint p0 = live ? UP[u * 16u + row] : 0u;
         const device half* xs = ACT + size_t(p0) * uint(K) + uint(fn);
         for (int g = 0; g < K / GS; ++g) {
             float4 sc0, sc1, bi0 = 0.0f, bi1 = 0.0f;
@@ -1309,7 +1292,7 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
             }
             for (short ts = 0; ts < GS / 16; ++ts) {
                 const int ks = g * (GS / 16) + ts;
-                if (fm == 0) {
+                if (live) {
                     const half4 a0 = *(const device half4*)(xs + ks * 16);
                     for (short i = 0; i < 4; ++i) ca[i] = a0[i];
                 } else {
@@ -1319,7 +1302,7 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
                 op.run(ca, cb, cc);
             }
         }
-        if (fm == 0) {
+        if (live) {
             const uint c0 = blk * 32u + uint(fn);
             *(device float4*)(DN + size_t(p0) * uint(N) + c0) = float4(cc[0], cc[1], cc[2], cc[3]);
             *(device float4*)(DN + size_t(p0) * uint(N) + c0 + 16u) = float4(cc[8], cc[9], cc[10], cc[11]);
@@ -1369,7 +1352,7 @@ inline mlx::core::array qwen4_moe_nax_grouped(const mlx::core::array& x, const m
                         {{P, O_out}}, {mx::float32},
                         {P * 128, O_out / 128, 1}, {128, 1, 1},
                         {{"K", O_mid}, {"N", O_out}, {"BLOCKS", O_out / 32}, {"GS", down.group},
-                         {"ST", stype}, {"MXFP4", int(mxfp4)}},
+                         {"ST", stype}, {"MXFP4", int(mxfp4)}, {"DIRECT8", int(direct8)}},
                         std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 
     auto sw_arr = shared_w ? tqllm::mlx_backend::contig_rc(mx::astype(mx::reshape(*shared_w, {n}), mx::float32))

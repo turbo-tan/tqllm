@@ -112,6 +112,38 @@ struct MixedExpertCache::State {
         const auto it = saved_piece.find(layer); if (it == saved_piece.end()) return 0;
         size_t b = 0; for (size_t x : it->second) b += x; return b;
     }
+    size_t bank_span_bytes(int layer, int cap) const {
+        if (cap <= 0) return 0;
+        const auto it = saved_piece.find(layer);
+        if (it == saved_piece.end()) return bank_cost(layer).at(cap);
+        size_t span = 0;
+        for (size_t i = 0; i < it->second.size(); ++i) span += expert_bank_piece_span(piece_bytes(layer, i, cap));
+        return span + (sized(layer) ? offset_table_bytes(cap) : 0);
+    }
+    bool background_fill = false;  // set_background_fill
+    int regrow_target(int l) const noexcept {
+        return !layer_plan.empty() ? layer_plan[size_t(l)]
+             : (!layer_target.empty() ? layer_target[size_t(l)] : capacity);
+    }
+    bool missing_bank_fits(int l, int target, size_t keep_free, size_t fr) const noexcept {
+        if (target <= 0) return false;
+        const size_t need = bank_cost(l).at(target);
+        const size_t span = bank_span_bytes(l, target);
+        const size_t vram_need = std::max(need, span);
+        return need > 0 && live <= budget && need <= budget - live &&
+               fr >= keep_free && (fr - keep_free) >= vram_need;
+    }
+    bool grow_bank_fits(int l, int old_cap, int target, size_t keep_free, size_t fr) const noexcept {
+        if (target <= old_cap) return false;
+        const LayerBankBytes cost = bank_cost(l);
+        const size_t now = cost.at(old_cap), then = cost.at(target), grow_bytes = then > now ? then - now : 0;
+        const size_t old_span = bank_span_bytes(l, old_cap);
+        const size_t new_span = bank_span_bytes(l, target);
+        const size_t grow_span = new_span > old_span ? (new_span - old_span) : 0;
+        const size_t vram_need = std::max(grow_bytes, grow_span);
+        return grow_bytes > 0 && live <= budget && grow_bytes <= budget - live &&
+               fr >= keep_free && (fr - keep_free) >= vram_need;
+    }
     std::vector<std::shared_ptr<const SizedSlots>> sized_slots;  // per layer; null: every slot has the same size
     std::shared_ptr<const SizedSlots> sized(int layer) const {
         return size_t(layer) < sized_slots.size() ? sized_slots[size_t(layer)] : nullptr;
@@ -126,12 +158,6 @@ struct MixedExpertCache::State {
         return b;
     }
     // what create() allocates for a layer whose layout is known
-    size_t bank_span_bytes(int layer, int cap) const {
-        if (!saved_piece.count(layer)) return 0;
-        size_t total = 0;
-        for (size_t i = 0; i < 6; ++i) total += expert_bank_piece_span(piece_bytes(layer, i, cap));
-        return total + (sized(layer) ? offset_table_bytes(cap) : 0);
-    }
     static size_t offset_table_bytes(int cap) { return 3 * ((size_t(cap) * sizeof(uint64_t) + 255) / 256 * 256); }
     void choose_cap(int layer) {
         if (layer_target.empty() || layer_cap.empty()) return;
