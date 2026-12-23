@@ -882,8 +882,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // engine chunk gets its own length: the same experts stream either way, but the activation and staging buffers of a
     // 16K chunk cost 6.5 GB there, and giving up banks for them only adds the refill (11-11: 1.2K prompt 2.38 -> 2.16 s).
     constexpr int kMaxChunk = tqllm::flashnext::kPrefillChunkMax;
-    // Non-split DFlash2 captures only the trailing ring window; split mode still needs full chunk capture.
-    const int chunk_cap = (!f_.cp->run.split && f_.drafter && f_.drafter->ring() > 0) ? kMaxChunk : (f_.dfl_feat ? int(f_.dfl_feat_rows) : kMaxChunk);
+    // Non-split DFlash2 captures only the trailing ring window, but preserves the pre-ring chunk cap on small cards.
+    const int chunk_cap = tqllm::flashnext::dfl_prefill_chunk_cap(
+        bool(f_.dfl_feat), f_.cp->run.small_card, f_.chunk, int(f_.dfl_feat_rows),
+        !f_.cp->run.split && f_.drafter && f_.drafter->ring() > 0, kMaxChunk);
     int chunk = 0, block = 0; size_t arena_req = f_.arena_prefill; size_t heads_parked = 0;  // the arena a chunk needs: the start-up size, or less once the chunk has halved
     bool parking_heads = false;
     struct UnparkGuard {

@@ -218,6 +218,13 @@ int main() {
               s3.active && s3.skip == 0 && s4.active && s4.skip == 2048,
               "dfl_capture_slice skips early chunks and slices trailing ring window");
     }
+    check(dfl_prefill_chunk_cap(false, true, 16384, 0, false, 32768) == 32768 &&
+          dfl_prefill_chunk_cap(true, true, 16384, 4096, true, 32768) == 16384 &&
+          dfl_prefill_chunk_cap(true, true, 24576, 4096, true, 32768) == 16384 &&
+          dfl_prefill_chunk_cap(true, false, 32768, 4096, true, 32768) == 32768 &&
+          dfl_prefill_chunk_cap(true, false, 16384, 4096, true, 32768) == 16384 &&
+          dfl_prefill_chunk_cap(true, true, 16384, 8192, false, 32768) == 8192,
+          "dfl_prefill_chunk_cap preserves small-card 16384 cap under ring capture");
     // CPU misses: miss-driven on discrete cards (any non-resident expert), the static eighth on small cards (F26)
     {
         int owned = 0; for (int e = 0; e < 512; ++e) owned += cpu_owned(3, e);
