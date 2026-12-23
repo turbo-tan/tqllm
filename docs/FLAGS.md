@@ -196,7 +196,7 @@ Generated from `config/debug_keys.yaml`.
 | `pf_mmq_check` | N | Flash-Next int8 prefill: the first N MMQ GEMMs checked against the reference GEMM |
 | `phases` |  | Flash-Next: per decode step, stream and host time of each phase (drafts, trunk, head, accept, MTP catch-up) at each request end |
 | `pred_dump` | FILE | Flash-Next: routed and predicted next-layer expert ids per trunk layer call (offline cache simulation) |
-| `pf_cache_mb` | N | qwen4 MLX: buffer cache limit in MB while serving, default 3072 (A/B) |
+| `pf_cache_mb` | N | qwen4 MLX: buffer cache limit in MB while serving, default 512 (A/B) |
 | `prefill` |  | progress |
 | `prefill_path` | old | Qwen3.5: the previous prefill weight path (A/B) |
 | `nc_place_trace` |  | NemoChonk: one stderr line per routed-MoE call with the expert placement (VRAM hit, sync promote, GPU scratch, CPU lane, async promote) for determinism diffs |

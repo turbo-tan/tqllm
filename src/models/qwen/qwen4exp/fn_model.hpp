@@ -234,7 +234,7 @@ struct DecodeModel {
     void capture(int layer, const __nv_bfloat16 * res, int n);
     // Static full-step CUDA graphs (1 graph for all trunk layers + output_hc_norm + output_hc_mix, keyed by (n, pos_bucket, state_ptr, hist_ptr))
     struct FullStepGraphs {
-        static constexpr int kMaxN = 16;
+        static constexpr int kMaxN = tqllm::flashnext::kFullStepMaxN;
         static constexpr int kStepInInts = 1 + tqllm_cuda::kPleMetaInts + kMaxN;
         using Key = std::tuple<int, int, uintptr_t, uintptr_t>;
         struct Epoch {
