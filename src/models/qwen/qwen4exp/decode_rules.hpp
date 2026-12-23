@@ -674,9 +674,6 @@ template<class A, class B> inline int reusable_from(const A & seq, const std::ve
     const int n = reusable_prefix(seq, seq_imgs, live, prompt, cur_imgs);
     return n ? n : reusable_prefix(seq, seq_imgs, snap, prompt, cur_imgs);
 }
-// the rows a decode step keeps: the accepted ones, cut where max_tokens ends the request (the state then ends with the
-// output; kept beyond it, a next turn could not reuse it)
-inline int committed_rows(int accepted, int room) { return std::max(1, std::min(accepted, room)); }
 // the lent layers the refill rebuilds from scratch: those that got a bank again during the prompt (built at mid-prefill size)
 template <class Ready> inline std::vector<int> refill_rebuilds(const std::vector<int> & lent, Ready ready) {
     std::vector<int> r; for (int l : lent) if (ready(l)) r.push_back(l); return r;

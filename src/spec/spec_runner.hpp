@@ -123,13 +123,14 @@ public:
     }
 
     static int budget(const Seq & s, int want) {
-        return draft_budget(want, s.limit - s.out.size(), s.capacity - Rule::spare_context - s.pos);
+        return draft_budget(want, left(s), s.capacity - Rule::spare_context - s.pos);
     }
 
-    // Follows the model's own tokens down the block. The path never holds more rows than the answer has tokens left.
+    // Follows the model's own tokens down the block. The path holds no more rows than the answer has tokens left, but always the
+    // anchor's.
     template <class Ops>
     static void walk(const Seq & s, const Block & block, Ops & ops, Walk & w) {
-        const size_t most = std::max<size_t>(1, s.limit - s.out.size());
+        const size_t most = std::max<size_t>(1, left(s));
         w.path.assign(1, 0);
         for (int row = 0;;) {
             w.next = ops.target(block, row, w.accepted());
@@ -163,7 +164,7 @@ public:
             s.pending = w.next;
             if constexpr (Rule::anchor_in_output) {
                 end = ops.ends(w.next);
-                if (!end || Rule::eos_in_output) s.out.push_back(w.next);
+                if ((!end || Rule::eos_in_output) && left(s) > 0) s.out.push_back(w.next);  // 0: a full answer's last step
             }
         }
         s.pos += uint32_t(kept + 1);
@@ -196,6 +197,7 @@ public:
     }
 
 private:
+    static size_t left(const Seq & s) { return s.limit > s.out.size() ? s.limit - s.out.size() : 0; }
     static bool has_room(const Seq & s) { return s.out.size() < s.limit && s.pos + Rule::spare_context < s.capacity; }
 
     Block block_;  // reused from step to step

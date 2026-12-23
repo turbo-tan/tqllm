@@ -15,6 +15,7 @@
 #include "engine.hpp"
 #include "decode_rules.hpp"
 #include "memory_plan.hpp"
+#include "reply_step.hpp"
 #include "cold_expert_store.hpp"
 #include "cold_expert_memo.hpp"
 #include "expert_read_pool.hpp"
@@ -216,6 +217,10 @@ private:
     std::unique_ptr<Device<float>> verify_logits_;
     void bind() { if (S().model_ && S().model_->miss_stream) { f_.cache->set_miss_stream(S().model_->miss_stream); if (f_.mtp_cache) f_.mtp_cache->set_miss_stream(S().model_->miss_stream); } }
     static bool is_eos(int t) { return t == 248046 || t == 248044; }
+    // the path to commit; its tokens join the slot's reply (reply_step.hpp)
+    static tqllm::spec::SpecWalk<int> keep_rows(SlotState & sl, const tqllm::spec::SpecBlock<int> & block, const std::vector<int> & v) {
+        return tqllm::flashnext::keep_rows(sl.out_, sl.generate_, block, v, is_eos);
+    }
     // T > 0: sample each verify position from the target's own distribution; a draft is accepted only if it equals that
     // sample, so the output follows the target exactly (greedy drafts just lower the acceptance)
     // pos0 >= 0: row i is the draw of output index pos0 + i (its noise is the coupled draft pick's, gumbel.hpp); pos0 < 0: draws

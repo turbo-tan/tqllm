@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 // Flash-Next decode rules (no CUDA): the F39 verify path choice, the F38 slots=auto keep, the adaptive draft stop.
+#include "models/qwen/qwen4exp/reply_step.hpp"
 #include "models/qwen/qwen4exp/decode_rules.hpp"
 #include "models/qwen/qwen4exp/prefill_plan.hpp"
 #include "experts/packed_span.hpp"
@@ -533,7 +534,21 @@ int main() {
             check(reused_read_rows(false, 0, 64, 16384) == 16384 && reused_read_rows(false, 8, 29, 16384) == 8,
                   "a restored tail reads with the step size of the read that took its snapshot");
             check((refill_rebuilds({3, 7, 9}, [](int l) { return l != 7; }) == std::vector<int>{3, 9}), "lent layers with a bank built mid-prompt are rebuilt by the refill");
-            check(committed_rows(4, 2) == 2 && committed_rows(3, 9) == 3 && committed_rows(1, 1) == 1, "rows kept at the max_tokens cut");
+            {   // the rows a decode step keeps, for `accepted` rows the model agrees with and room for `room` more tokens
+                auto rows_kept = [](int accepted, int room, std::vector<int> & out) {
+                    tqllm::spec::SpecBlock<int> b;
+                    b.tok = {10, 11, 12, 13};
+                    std::vector<int> v = {11, 12, 13, 14};
+                    if (accepted < 4) v[size_t(accepted) - 1] = 99;
+                    out = {10};
+                    return keep_rows(out, 1 + room, b, v, [](int t) { return t == 7; }).rows();
+                };
+                std::vector<int> a, b, c, d;
+                check(rows_kept(4, 2, a) == 2 && rows_kept(3, 9, b) == 3 && rows_kept(1, 1, c) == 1, "rows kept at the max_tokens cut");
+                check(a == std::vector<int>({10, 11, 12}) && b == std::vector<int>({10, 11, 12, 99}) && c == std::vector<int>({10, 99}),
+                      "the reply ends where the kept rows end");
+                check(rows_kept(4, 0, d) == 1 && d.size() == 1, "a cancelled reply takes no more tokens; its last step keeps the anchor's row");
+            }
         }
         // one slot keeps its conversation too (a chat's next turn read the whole conversation again before)
         check(prompt_cache_keeps(true, 1) && prompt_cache_keeps(true, 8) && !prompt_cache_keeps(false, 1) && !prompt_cache_keeps(false, 8),
