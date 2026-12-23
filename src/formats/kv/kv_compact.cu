@@ -305,11 +305,8 @@ void kv_topm_select(const float * mass, int nb, int m, int succ, int * sel, cuda
     int P = 1;
     while (P < nb) P <<= 1;
     const int bytes = P * 8;
-    static int configured = 0;
-    if (bytes > configured) {
-        tqllm_dev::set_dyn_smem(topm_select_k, bytes, "topm_select_k");
-        configured = bytes;
-    }
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.raise(size_t(bytes), [&] { tqllm_dev::set_dyn_smem(topm_select_k, bytes, "topm_select_k"); });
     topm_select_k<<<1, 1024, bytes, s>>>(mass, nb, m, succ, sel);
 }
 

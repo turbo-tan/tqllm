@@ -514,11 +514,10 @@ void tqt_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, __nv_bf
         volta_trellis::tqt_mv<__nv_bfloat16>(w, sc, xh, y, rows, k, n, ldy, s);
         return;
     }
-    static const bool attr = [] {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([] {
         tqllm_dev::set_dyn_smem(tqt_gemm_h_k<8>, int(tqtg::kSmem), "tqt_gemm_h_k");
-        return true;
-    }();
-    (void)attr;
+    });
     const dim3 grid(unsigned((rows + tqtg::BM - 1) / tqtg::BM), unsigned((n + tqtg::BN - 1) / tqtg::BN));
     tqt_gemm_h_k<8><<<grid, 256, tqtg::kSmem, s>>>(w, sc, xh, y, rows, k, n, ldy);
 }
@@ -554,11 +553,10 @@ void tqt3_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, __nv_b
             rows, k, ldy ? ldy : rows, 1, nullptr, n, 1, 1, nullptr, 0);
         return;
     }
-    static const bool attr = [] {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([] {
         tqllm_dev::set_dyn_smem(tqt_gemm_h_k<6>, int(tqtg::kSmem), "tqt3_gemm_h_k");
-        return true;
-    }();
-    (void)attr;
+    });
     const dim3 grid(unsigned((rows + tqtg::BM - 1) / tqtg::BM), unsigned((n + tqtg::BN - 1) / tqtg::BN));
     tqt_gemm_h_k<6><<<grid, 256, tqtg::kSmem, s>>>(w, sc, xh, y, rows, k, n, ldy);
 }

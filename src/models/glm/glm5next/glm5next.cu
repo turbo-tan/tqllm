@@ -1,4 +1,5 @@
 // GLM-5.3-Flash (glm5-next) decode kernels; see glm5next_kernels.cuh. Same math as tools/glm_ref.cpp.
+#include "core/common.cuh"
 #include "glm5next_kernels.cuh"
 
 #include <algorithm>
@@ -392,8 +393,8 @@ void glm_kda_recur(const float * q, const float * k, const float * v, const floa
     if (dim % 32 || dim > 1024) throw std::invalid_argument("glm_kda_recur: head dim must be a multiple of 32, <= 1024");
     const int stride = qkv_stride ? qkv_stride : 3 * heads * dim;
     if (dim == 128) {
-        static const bool attr = cudaFuncSetAttribute(kda_recur_reg_k<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, 128 * 128 * 4) == cudaSuccess;
-        if (!attr) throw std::runtime_error("glm_kda_recur: 64 KB of shared memory per block is not available");
+        static tqllm_dev::PerDevice opt_in;
+        opt_in.once([] { tqllm_dev::set_dyn_smem(kda_recur_reg_k<128>, 128 * 128 * 4, "glm_kda_recur"); });
         kda_recur_reg_k<128><<<heads, 128, 128 * 128 * sizeof(float), s>>>(q, k, v, g, beta, S, S_out, o, heads, n, stride);
     }
     else kda_recur_k<<<heads, dim, size_t(3) * dim * sizeof(float), s>>>(q, k, v, g, beta, S, S_out, o, heads, dim, n, stride);

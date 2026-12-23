@@ -59,9 +59,11 @@ void attention_mq256_qsa(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, cons
     static const bool sb = tqllm_dev::smem_optin() < smem_of(false);  // V100: one K/V tile buffer
     const size_t smem = smem_of(sb);
     if (!v70) {  // sm_80 kernels opt in on their first use
-        static const bool configured = (sb ? tqllm_dev::set_dyn_smem(attn_mq_k<DIM, false, false, true, true>, smem, "attn_mq_k QSA (single buffer)")
-                                           : tqllm_dev::set_dyn_smem(attn_mq_k<DIM, false, false, true>, smem, "attn_mq_k QSA"), true);
-        (void)configured;
+        static tqllm_dev::PerDevice opt_in;
+        opt_in.once([&] {
+            sb ? tqllm_dev::set_dyn_smem(attn_mq_k<DIM, false, false, true, true>, smem, "attn_mq_k QSA (single buffer)")
+                : tqllm_dev::set_dyn_smem(attn_mq_k<DIM, false, false, true>, smem, "attn_mq_k QSA");
+        });
     }
     // a block that crosses `from`: the dense cache part first, then the sparse rows' partials replace theirs
     if (mixed) mq_launch<false, false>(q, kc, vc, nullptr, nullptr, y, part, dseq0, nq, h, kh, scale, nsplit, s, 0, par, dep);
@@ -92,11 +94,10 @@ static void ctv_qsa_launch(const __nv_bfloat16 * q, const void * kc, const void 
     for (int off = 0; mixed && off < nq; off += chunk)
         ctv_launch<T4K, T4V>(q + int64_t(off) * h * 256, kc, vc, ksc, y + int64_t(off) * h * 256, part, dseq0, std::min(chunk, nq - off),
                              h, kh, scale, nsplit, s, off);
-    static bool configured = false;
-    if (!configured) {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
         tqllm_dev::set_dyn_smem(attn_ctv_k<T4K, T4V, true>, int(ctv::smem(T4K, T4V)), "attn_ctv_k<T4K, T4V, true>");
-        configured = true;
-    }
+    });
     attn_ctv_k<T4K, T4V, true><<<dim3(kh, nsplit, nq), 256, ctv::smem(T4K, T4V), s>>>(q, kc, static_cast<const uint8_t *>(vc), ksc, part,
                                                                                     dseq0, nq, h, kh, scale, nsplit, 0, sel, from);
     attn_gen_merge_k<256><<<dim3(h, nq), 256, 0, s>>>(part, y, nsplit, h, dseq0, from);

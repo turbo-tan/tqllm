@@ -9,6 +9,7 @@
 #include "sm70_compat.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <stdexcept>
@@ -217,6 +218,38 @@ template <int N, bool TRANS, class T> __device__ __forceinline__ void ldsm_r(T &
     uint32_t r[4]; ldsm<N, TRANS>(r, p); r0 = T(r[0]); r1 = T(r[1]); if constexpr (N == 4) { r2 = T(r[2]); r3 = T(r[3]); }
 }
 __device__ __forceinline__ const void * shared_ptr(uint32_t a) { return __cvta_shared_to_generic(a); }
+
+// A value kept for each GPU. A kernel's shared memory opt-in belongs to one GPU: a plain `static bool` guard opts in only
+// the GPU that launches first, and every launch on the next GPU fails with "invalid argument".
+class PerDevice {
+    static constexpr int kMax = 64;
+    std::atomic<int64_t> v_[kMax] = {};  // value + 1; 0: not set yet
+    static int device() {
+        int d = 0;
+        cudaGetDevice(&d);
+        return d;
+    }
+public:
+    // f() >= 0, computed once for each GPU (twice when two threads race, which is harmless); a throw caches nothing
+    template <class F> int64_t get(F && f) {
+        const int d = device();
+        if (d >= kMax) return int64_t(f());
+        int64_t v = v_[d].load(std::memory_order_acquire);
+        if (!v) {
+            v = int64_t(f()) + 1;
+            v_[d].store(v, std::memory_order_release);
+        }
+        return v - 1;
+    }
+    template <class F> void once(F && f) { get([&] { f(); return 1; }); }
+    // f() when `bytes` is above this GPU's largest so far
+    template <class F> void raise(size_t bytes, F && f) {
+        const int d = device();
+        if (d < kMax && v_[d].load(std::memory_order_acquire) > int64_t(bytes)) return;
+        f();
+        if (d < kMax) v_[d].store(int64_t(bytes) + 1, std::memory_order_release);
+    }
+};
 
 // Opt a kernel into `bytes` of dynamic shared memory, or fail loudly: an unchecked cudaFuncSetAttribute that the device
 // refuses (V100: 96 KB per block; sm_86 / sm_12x: ~99 KB) makes every later launch fail silently and the output garbage.

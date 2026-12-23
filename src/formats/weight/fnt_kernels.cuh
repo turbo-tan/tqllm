@@ -875,8 +875,8 @@ template <class C, int MODE, class T, bool MIX> void launch_mma(const TrellisCal
     }
     const size_t smem = mma_smem(k.cols, XCOLS);
     auto kern = k_mma<C, MODE, T, MIX, false>;
-    static bool attr = false;
-    if (smem > 48 * 1024 && !attr) { cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)); attr = true; }
+    static tqllm_dev::PerDevice opt_in;
+    if (smem > 48 * 1024) opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
     kern<<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, k.x, static_cast<T *>(k.y), k.rows, k.cols, k.experts,
                                    k.ids, k.topk, k.per_expert, k.dmap, k.ngroups, k.counts, k.groups, k.capacity);
 }
@@ -899,8 +899,8 @@ template <class C, int MODE, bool MIX> void launch_mma2(const TrellisCall & k) {
     }
     const size_t smem = mma_smem(k.cols, XCOLS);
     auto kern = k_mma2<C, MODE, MIX, false>;
-    static bool attr = false;
-    if (smem > 48 * 1024 && !attr) { cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)); attr = true; }
+    static tqllm_dev::PerDevice opt_in;
+    if (smem > 48 * 1024) opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core matvec"); });
     kern<<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, static_cast<const uint32_t *>(k.wb), k.scb, k.x,
                                    static_cast<__nv_bfloat16 *>(k.y), static_cast<__nv_bfloat16 *>(k.yb), k.rows, k.cols, k.experts,
                                    k.ids, k.topk, k.dmap, k.ngroups);
@@ -933,8 +933,8 @@ template <class C, bool MIX> void run_code(const TrellisCall & k) {
                     constexpr size_t smem = gemm_smem<C, true>();
                     auto kern = k_gemm<C, false, true>;
                     if constexpr (smem > 48 * 1024) {
-                        static bool attr = false;
-                        if (!attr) { cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)); attr = true; }
+                        static tqllm_dev::PerDevice opt_in;
+                        opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core GEMM"); });
                     }
                     prefer_l1(reinterpret_cast<const void *>(kern), 256, smem);
                     kern<<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc, k.x,
@@ -961,8 +961,8 @@ template <class C, bool MIX> void run_code(const TrellisCall & k) {
                     constexpr size_t smem = gemm_smem<C, true>();
                     auto kern = k_gemm_gateup<C, true>;
                     if constexpr (smem > 48 * 1024) {
-                        static bool attr = false;
-                        if (!attr) { cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)); attr = true; }
+                        static tqllm_dev::PerDevice opt_in;
+                        opt_in.once([&] { tqllm_dev::set_dyn_smem(kern, smem, "FNT Tensor-Core GEMM"); });
                     }
                     prefer_l1(reinterpret_cast<const void *>(kern), 256, smem);
                     kern<<<grid, 256, smem, k.s>>>(static_cast<const uint32_t *>(k.w), k.sc,

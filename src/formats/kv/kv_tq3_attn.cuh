@@ -929,11 +929,10 @@ template <int RG, int DQ, class VC, int S, bool SV>
 static void vq_launch(const __nv_bfloat16 * q, const uint8_t * kc, const uint8_t * vc, float * part, const int * dseq0,
                       int nq, int h, int kh, float scale, int nsplit, cudaStream_t s, const int * dep, int pstride, int zoff,
                       const int * dstart) {
-    static bool configured = false;
-    if (!configured) {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
         tqllm_dev::set_dyn_smem(attn_vq_k<RG, DQ, VC, S, SV>, int(vqa::smem<VC, S, SV>(RG)), "attn_vq_k<RG, DQ, VC, S, SV>");
-        configured = true;
-    }
+    });
     const int rg = ((h / kh) * nq + 15) / 16;
     attn_vq_k<RG, DQ, VC, S, SV><<<dim3(kh, 1, nsplit), RG * DQ * 32, vqa::smem<VC, S, SV>(rg), s>>>(
         q, kc, vc, part, dseq0, nq, h, kh, scale, nsplit, dep, pstride, zoff, dstart);
@@ -1276,11 +1275,10 @@ static void v48_launch(const __nv_bfloat16 * q, const uint8_t * kc, const uint8_
                        int nq, int h, int kh, float scale, int nsplit, cudaStream_t s, const int * dep, int pstride, int zoff,
                        const int * dstart) {
     static_assert(v48::smem<VC, S>() <= 99 * 1024, "attn_v48_k: more than 99 KB of shared memory");
-    static bool configured = false;
-    if (!configured) {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
         tqllm_dev::set_dyn_smem(attn_v48_k<VC, S>, int(v48::smem<VC, S>()), "attn_v48_k<VC, S>");
-        configured = true;
-    }
+    });
     const int items = kh * nsplit, blocks = (items + v48::NI - 1) / v48::NI;
     attn_v48_k<VC, S><<<blocks, (v48::QKW + v48::PVW) * 32, v48::smem<VC, S>(), s>>>(
         q, kc, vc, part, dseq0, nq, h, kh, scale, nsplit, dep, pstride, zoff, dstart);
@@ -1451,11 +1449,10 @@ static void tq3_launch(const __nv_bfloat16 * q, const uint8_t * kc, const uint8_
                        float * part, const int * dseq0, int nq, int h, int kh, float scale, int nsplit, cudaStream_t s,
                        const int * dep = nullptr, int pstride = 0, int zoff = 0, const int * dstart = nullptr,
                        int cstride = 0, const float * kbias = nullptr, int flat = 0, int poff = 0) {
-    static bool configured = false;
-    if (!configured) {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
         tqllm_dev::set_dyn_smem(attn_tq3kv_k<NW, KC, VC, NB>, int(tq3a::smem<NW, NB>()), "attn_tq3kv_k<NW, KC, VC, NB>");
-        configured = true;
-    }
+    });
     const int blocks = ((h / kh) * nq + NW * 16 - 1) / (NW * 16);
     attn_tq3kv_k<NW, KC, VC, NB><<<dim3(kh, blocks, nsplit), NW * 32, tq3a::smem<NW, NB>(), s>>>(
         q, kc, vc, y, part, dseq0, nq, h, kh, scale, nsplit, dep, pstride, zoff, dstart, cstride, kbias, flat, poff);
@@ -1485,11 +1482,10 @@ static int pf_splits(int nq, int h, int kh) {
 template <class KC, class VC>
 static void tq3_prefill(const __nv_bfloat16 * q, const uint8_t * kc, const uint8_t * vc, __nv_bfloat16 * y, float * part,
                         size_t part_cap, const int * dseq0, int nq, int h, int kh, float scale, cudaStream_t s) {
-    static bool configured = false;
-    if (!configured) {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
         tqllm_dev::set_dyn_smem(attn_tq3kv_k<8, KC, VC, 2>, int(tq3a::smem<8, 2>()), "attn_tq3kv_k<8, KC, VC, 2>");
-        configured = true;
-    }
+    });
     const size_t room = part_cap / (size_t(nq) * h * (tq3a::DIM + 2));  // splits the partials buffer holds
     const int ns = std::max(1, int(std::min<size_t>(pf_splits(nq, h, kh), room))), blocks = ((h / kh) * nq + 127) / 128;
     attn_tq3kv_k<8, KC, VC, 2><<<dim3(kh, blocks, ns), 256, tq3a::smem<8, 2>(), s>>>(
@@ -1528,11 +1524,10 @@ void attention_kc_vc(const __nv_bfloat16 * q, const void * kc, const void * vc, 
         for (int z0 = 0; qsa_mixed && z0 < nq; z0 += qmax)
             tq3_launch<4, KC, VC, 1>(q + int64_t(z0) * h * 256, k, v, y, part + int64_t(z0) * h * ps * (256 + 2), dseq0,
                                      std::min(qmax, nq - z0), h, kh, scale, nsplit, s, dep ? dep + z0 : nullptr, ps, z0, nullptr);
-        static bool configured = false;
-        if (!configured) {
+        static tqllm_dev::PerDevice opt_in;
+        opt_in.once([&] {
             tqllm_dev::set_dyn_smem(attn_tq3kv_k<4, KC, VC, 1, true>, int(tq3a::smem<4, 1>()), "attn_tq3kv_k<4, KC, VC, 1, true>");
-            configured = true;
-        }
+        });
         attn_tq3kv_k<4, KC, VC, 1, true><<<dim3(kh, nq, nsplit), 4 * 32, tq3a::smem<4, 1>(), s>>>(
             q, k, v, y, part, dseq0, nq, h, kh, scale, nsplit, dep, ps, 0, nullptr, 0, nullptr, 0, 0, qsa_sel, qsa_from);
         attn_blk_codec_k<KC, VC><<<dim3(h, nq), 256, 0, s>>>(q, k, v, part, dseq0, par, h, kh, scale, nsplit, ps, y);

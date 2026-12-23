@@ -640,11 +640,10 @@ static void tq_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, _
         volta::tq_gemv(BITS, w, sc, xh, y, rows, k, n, s, ldy);
         return;
     }
-    static bool attr = false;
-    if (!attr) {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
         tqllm_dev::set_dyn_smem(tq_gemm_h_k<BITS>, int(tqg::kSmem), "tq_gemm_h_k<BITS>");
-        attr = true;
-    }
+    });
     const dim3 grid(unsigned((rows + tqg::BM - 1) / tqg::BM), unsigned((n + tqg::BN - 1) / tqg::BN));
     tq_gemm_h_k<BITS><<<grid, 256, tqg::kSmem, s>>>(w, sc, xh, y, rows, k, n, ldy);
 }

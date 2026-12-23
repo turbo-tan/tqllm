@@ -777,8 +777,8 @@ void qsa_attention_direct(const float * query, const __nv_bfloat16 * keys, const
         constexpr int HG = 4;
         const size_t smem = size_t(kGrpRows) * 256 * sizeof(__nv_bfloat16) + size_t(HG) * (per + 128) * sizeof(float) + size_t(per) * (sizeof(int) + 1);
         if (g_qsa_split_grouped && dim == 256 && (heads / kv_heads) % HG == 0 && smem <= (size_t(64) << 10)) {
-            static bool attr = false;
-            if (!attr) { ck(cudaFuncSetAttribute(attention_split_grouped_k<HG, 256>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 << 10)); attr = true; }
+            static tqllm_dev::PerDevice opt_in;
+            opt_in.once([&] { ck(cudaFuncSetAttribute(attention_split_grouped_k<HG, 256>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 << 10)); });
             attention_split_grouped_k<HG, 256><<<dim3(heads / HG, tokens, splits), 128 * HG, smem, stream>>>(
                 query, keys, values, selected.positions, selected.valid, part, selected.width, first_cells, heads, kv_heads, splits);
             attention_merge<<<dim3(heads, tokens), 128, 0, stream>>>(part, output, heads, dim, splits);
@@ -1359,21 +1359,22 @@ void qsa_set_tc(int on) { g_qsa_tc = on; }
 static int qsa_tc_mode() { return g_qsa_tc; }
 
 template<int G> static void qsa_tc_attr_g() {
-    static bool attr = false;
-    if (!attr) { tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<4, G>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<4>");
-                 tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8>");
-                 tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G, QsaKvKind::Q8, QsaKvKind::Q8>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8,q8>");
-                 tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G, QsaKvKind::Q8, QsaKvKind::Q4>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8,q8q4>");
-                 if (!tqllm_dev::attn_volta()) {
-                     tqllm_dev::set_dyn_smem(qsa_prefill_tc_pipe_k<G>, int(qsatc::smem_pipe_bytes()), "qsa_prefill_tc_pipe_k");
-                     if (tqllm_dev::smem_optin() >= qsatc::smem_fast_bytes()) {
-                         tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k");
-                         tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G, QsaKvKind::Q8, QsaKvKind::Q8>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k<q8>");
-                         tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G, QsaKvKind::Q8, QsaKvKind::Q4>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k<q8q4>");
-                     }
-                 }
-                 if constexpr (G == 8) qsa_grp_attr_g8();
-                 attr = true; }
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([] {
+        tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<4, G>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<4>");
+        tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8>");
+        tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G, QsaKvKind::Q8, QsaKvKind::Q8>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8,q8>");
+        tqllm_dev::set_dyn_smem(qsa_prefill_tc_k<8, G, QsaKvKind::Q8, QsaKvKind::Q4>, int(qsatc::smem_bytes()), "qsa_prefill_tc_k<8,q8q4>");
+        if (!tqllm_dev::attn_volta()) {
+            tqllm_dev::set_dyn_smem(qsa_prefill_tc_pipe_k<G>, int(qsatc::smem_pipe_bytes()), "qsa_prefill_tc_pipe_k");
+            if (tqllm_dev::smem_optin() >= qsatc::smem_fast_bytes()) {
+                tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k");
+                tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G, QsaKvKind::Q8, QsaKvKind::Q8>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k<q8>");
+                tqllm_dev::set_dyn_smem(qsa_prefill_tc_fast_k<G, QsaKvKind::Q8, QsaKvKind::Q4>, int(qsatc::smem_fast_bytes()), "qsa_prefill_tc_fast_k<q8q4>");
+            }
+        }
+        if constexpr (G == 8) qsa_grp_attr_g8();
+    });
 }
 template<int G> static void launch_qsa_tc(int tc, const float * query, const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                                           const int32_t * positions, const uint8_t * valid, float * output, int width, int first_cells,
@@ -1580,12 +1581,11 @@ void qsa_attend_quant_impl(const float * query, const void * keys, const void * 
         constexpr int HG = 4;
         const size_t smem = size_t(kGrpRows) * 256 * sizeof(__nv_bfloat16) + size_t(HG) * (per + 128) * sizeof(float) + size_t(per) * (sizeof(int) + 1);
         if (g_qsa_split_grouped && g % HG == 0 && smem <= (size_t(64) << 10)) {
-            static bool attr = false;
-            if (!attr) {
+            static tqllm_dev::PerDevice opt_in;
+            opt_in.once([&] {
                 ck(cudaFuncSetAttribute(attention_split_grouped_k<HG, 256, QsaKvKind::Q8, QsaKvKind::Q8>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 << 10));
                 ck(cudaFuncSetAttribute(attention_split_grouped_k<HG, 256, QsaKvKind::Q8, QsaKvKind::Q4>, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 << 10));
-                attr = true;
-            }
+            });
             attention_split_grouped_k<HG, 256, KKind, VKind><<<dim3(heads / HG, tokens, splits), 128 * HG, smem, stream>>>(
                 query, keys, values, selected.positions, selected.valid, part, selected.width, first_cells, heads, kv_heads, splits);
             attention_merge<<<dim3(heads, tokens), 128, 0, stream>>>(part, output, heads, dim, splits);

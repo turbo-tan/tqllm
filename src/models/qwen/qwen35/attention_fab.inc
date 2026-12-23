@@ -243,9 +243,11 @@ void mq_launch(const __nv_bfloat16 * q, const void * kc, const void * vc, const 
     static const bool sb = !TURBO3V && tqllm_dev::smem_optin() < smem_of(false);
     const size_t smem = smem_of(sb);
     if (!v70) {  // sm_80 kernels opt in on their first use
-        static const bool configured = (sb ? tqllm_dev::set_dyn_smem(attn_mq_k<DIM, Q8, TURBO3V, false, true>, smem, "attn_mq_k (single buffer)")
-                                                  : tqllm_dev::set_dyn_smem(attn_mq_k<DIM, Q8, TURBO3V>, smem, "attn_mq_k"), true);
-        (void)configured;
+        static tqllm_dev::PerDevice opt_in;
+        opt_in.once([&] {
+            sb ? tqllm_dev::set_dyn_smem(attn_mq_k<DIM, Q8, TURBO3V, false, true>, smem, "attn_mq_k (single buffer)")
+                : tqllm_dev::set_dyn_smem(attn_mq_k<DIM, Q8, TURBO3V>, smem, "attn_mq_k");
+        });
     }
     if (par) {  // two-part verify attention: cache keys here, the block's ancestors in attn_blk_k, merged in fixed order
         if (Q8 || TURBO3V || query_offset) throw std::invalid_argument("tree attention: BF16 K/V, one verify block");
@@ -295,9 +297,11 @@ void attention_mq256_prefill(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, 
                              int kh, float scale, int /*nsplit*/, cudaStream_t s) {
     if (tqllm_dev::attn_volta()) return volta_prefill(q, kc, vc, y, dseq0, nq, h, kh, scale, true, VoltaKv::bf16, s);
     static const int nw = tqllm_dev::smem_optin() >= fab::smem_for(4) ? 4 : 3;  // V100 (96 KB): 3 warps
-    static const bool configured = (nw == 4 ? tqllm_dev::set_dyn_smem(attn_bf16_prefill_k<true, 4>, fab::smem_for(4), "attention_mq256_prefill")
-                                            : tqllm_dev::set_dyn_smem(attn_bf16_prefill_k<true, 3>, fab::smem_for(3), "attention_mq256_prefill"), true);
-    (void)configured;
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
+        nw == 4 ? tqllm_dev::set_dyn_smem(attn_bf16_prefill_k<true, 4>, fab::smem_for(4), "attention_mq256_prefill")
+            : tqllm_dev::set_dyn_smem(attn_bf16_prefill_k<true, 3>, fab::smem_for(3), "attention_mq256_prefill");
+    });
     const int blocks = ((h / kh) * nq + nw * 16 - 1) / (nw * 16);
     if (nw == 3) {
         attn_bf16_prefill_k<true, 3><<<dim3(kh, blocks), 3 * 32, fab::smem_for(3), s>>>(q, kc, vc, y, dseq0, nq, h, kh, scale);
@@ -310,9 +314,11 @@ void attention_mq256_prefill_bidir(const __nv_bfloat16 * q, const __nv_bfloat16 
                                    __nv_bfloat16 * y, const int * dseq0, int nq, int h, int kh, float scale, cudaStream_t s) {
     if (tqllm_dev::attn_volta()) return volta_prefill(q, kc, vc, y, dseq0, nq, h, kh, scale, false, VoltaKv::bf16, s);
     static const int nw = tqllm_dev::smem_optin() >= fab::smem_for(4) ? 4 : 3;  // V100 (96 KB): 3 warps
-    static const bool configured = (nw == 4 ? tqllm_dev::set_dyn_smem(attn_bf16_prefill_k<false, 4>, fab::smem_for(4), "attention_mq256_prefill_bidir")
-                                            : tqllm_dev::set_dyn_smem(attn_bf16_prefill_k<false, 3>, fab::smem_for(3), "attention_mq256_prefill_bidir"), true);
-    (void)configured;
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
+        nw == 4 ? tqllm_dev::set_dyn_smem(attn_bf16_prefill_k<false, 4>, fab::smem_for(4), "attention_mq256_prefill_bidir")
+            : tqllm_dev::set_dyn_smem(attn_bf16_prefill_k<false, 3>, fab::smem_for(3), "attention_mq256_prefill_bidir");
+    });
     const int blocks = ((h / kh) * nq + nw * 16 - 1) / (nw * 16);
     if (nw == 3) {
         attn_bf16_prefill_k<false, 3><<<dim3(kh, blocks), 3 * 32, fab::smem_for(3), s>>>(q, kc, vc, y, dseq0, nq, h, kh, scale);
@@ -461,9 +467,10 @@ template <int NWK>
 static void bidir_varlen_launch(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc, int v_stride,
                                 __nv_bfloat16 * y, const BidirAttnTile * tiles, int ntiles, int h, int kh, float scale,
                                 cudaStream_t s) {
-    static const bool configured =
-        (tqllm_dev::set_dyn_smem(attn_bf16_prefill_bidir_varlen_k<NWK>, fab::smem_for(NWK), "attention_mq256_prefill_bidir_varlen"), true);
-    (void)configured;
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
+        tqllm_dev::set_dyn_smem(attn_bf16_prefill_bidir_varlen_k<NWK>, fab::smem_for(NWK), "attention_mq256_prefill_bidir_varlen");
+    });
     for (int t0 = 0; t0 < ntiles; t0 += 65535) {
         const int nt = std::min(65535, ntiles - t0);
         attn_bf16_prefill_bidir_varlen_k<NWK><<<dim3(kh, nt), NWK * 32, fab::smem_for(NWK), s>>>(
@@ -499,11 +506,10 @@ static void ctv_launch(const __nv_bfloat16 * q, const void * kc, const void * vc
     if (h % kh || (h / kh) * nq > ctv::MAXR)
         throw std::invalid_argument("CTV attention: nq * group must be <= 48");
     if (tqllm_dev::attn_volta()) throw std::invalid_argument("turbo KV attention (int8 / Turbo3 / Turbo4): no Volta kernel; use the BF16 KV cache");
-    static bool configured = false;
-    if (!configured) {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
         tqllm_dev::set_dyn_smem(attn_ctv_k<T4K, T4V>, int(ctv::smem(T4K, T4V)), "attn_ctv_k<T4K, T4V>");
-        configured = true;
-    }
+    });
     attn_ctv_k<T4K, T4V><<<dim3(kh, nsplit), 256, ctv::smem(T4K, T4V), s>>>(q, kc, static_cast<const uint8_t *>(vc), ksc, part,
                                                                   dseq0, nq, h, kh, scale, nsplit, query_offset);
     attn_gen_merge_k<256><<<dim3(h, nq), 256, 0, s>>>(part, y, nsplit, h);
@@ -532,11 +538,10 @@ void attention_mq256_t4kv_prefill(const __nv_bfloat16 * q, const Turbo4K256 * kc
                                   __nv_bfloat16 * y, float * /*part*/, const int * dseq0, int nq, int h, int kh, float scale,
                                   int /*nsplit*/, cudaStream_t s) {
     if (tqllm_dev::attn_volta()) throw std::invalid_argument("turbo KV attention (Turbo4 K/V prefill): no Volta kernel; use the BF16 KV cache");
-    static bool configured = false;
-    if (!configured) {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] {
         tqllm_dev::set_dyn_smem(attn_t4kv_prefill_k, int(fap::smem()), "attn_t4kv_prefill_k");
-        configured = true;
-    }
+    });
     const int blocks = ((h / kh) * nq + fap::ROWS - 1) / fap::ROWS;
     attn_t4kv_prefill_k<<<dim3(kh, blocks), fap::NW * 32, fap::smem(), s>>>(
         q, reinterpret_cast<const uint8_t *>(kc), reinterpret_cast<const uint8_t *>(vc), y, dseq0, nq, h, kh, scale);

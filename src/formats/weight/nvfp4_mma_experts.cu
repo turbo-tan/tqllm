@@ -526,12 +526,11 @@ void launch_nvfp4_grouped(const uint8_t * wg, const uint8_t * auxg, const uint8_
                           uint8_t * acodes, uint8_t * ascales, void * y_raw, cudaStream_t s) {
     constexpr int threads = (BN_T == 8) ? 128 : 256;
     constexpr size_t smem = sizeof(Nvfp4Smem<GU, BN_T, M_TILES, BK_T>);
-    static const bool attr = [] {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([] {
         tqllm_dev::set_dyn_smem(nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T, DENSE>, sizeof(Nvfp4Smem<GU, BN_T, M_TILES, BK_T>),
                                 "nvfp4_grouped_k");
-        return true;
-    }();
-    (void) attr;
+    });
     const unsigned gx = unsigned((rows + BM * M_TILES - 1) / (BM * M_TILES));
     const unsigned gy = DENSE ? unsigned((cap + BN_T - 1) / BN_T) : unsigned(max_tiles);
     nvfp4_grouped_k<GU, BN_T, M_TILES, BK_T, DENSE><<<dim3(gx, gy), threads, smem, s>>>(

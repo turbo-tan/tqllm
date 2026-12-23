@@ -261,8 +261,8 @@ template <int KV, bool SEL>
 static void mq_go(const dim3 & grid, cudaStream_t s, const __nv_bfloat16 * q, const void * kc, const void * vc, const __half * ksc,
                   const __half * vsc, float * part, const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit,
                   int query_offset, int pstride, int blk, const int * dep, const int32_t * sel, int from) {
-    static const bool c = (opt_in(attn_mq_v70_k<KV, SEL>, v70::SMEM, "attn_mq_v70_k"), true);
-    (void)c;
+    static tqllm_dev::PerDevice smem_set;
+    smem_set.once([&] { opt_in(attn_mq_v70_k<KV, SEL>, v70::SMEM, "attn_mq_v70_k"); });
     attn_mq_v70_k<KV, SEL><<<grid, 256, v70::SMEM, s>>>(q, kc, vc, ksc, vsc, part, dseq0, nq, heads, kvheads, scale, nsplit,
                                                         query_offset, pstride, blk, dep, sel, from);
 }

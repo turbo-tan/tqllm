@@ -378,8 +378,8 @@ void mv_go(const Args & a, const Args & b, const __half * x, __nv_bfloat16 * ya,
 template <class F>
 void gemm_go(const Args & a, const __half * x, __nv_bfloat16 * y, const int * counts, const int * groups, int capacity,
              int experts, int topk, bool per_expert, cudaStream_t s) {
-    static const bool attr = (tqllm_dev::set_dyn_smem(ex_gemm_k<F>, int(kGemmPart), "volta ex_gemm_k"), true);
-    (void)attr;
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] { tqllm_dev::set_dyn_smem(ex_gemm_k<F>, int(kGemmPart), "volta ex_gemm_k"); });
     const int nrb = (a.rows + 8 * GRG - 1) / (8 * GRG), rbs = a.k <= 1024 ? 32 : 1;
     const dim3 grid(unsigned((nrb + rbs - 1) / rbs), unsigned((capacity + GC - 1) / GC), unsigned(experts));
     ex_gemm_k<F><<<grid, 128 * GRG, kGemmPart, s>>>(a, x, y, counts, groups, capacity, topk, per_expert ? 1 : 0, rbs);

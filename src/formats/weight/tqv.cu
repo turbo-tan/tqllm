@@ -437,11 +437,10 @@ void tqv12_gemm_h(const uint8_t * w, const __half * sc, const __half * xh, __nv_
                   cudaStream_t s) {
     tqllm::require_mma("tqv12_gemm_h");
     if (k % 128 || n < 1 || rows < 1) throw std::invalid_argument("tqv12_gemm_h: k % 128 == 0, n >= 1");
-    static const bool attr = [] {
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([] {
         tqllm_dev::set_dyn_smem(tqv12_gemm_h_k, int(tqvg::kSmem), "tqv12_gemm_h_k");
-        return true;
-    }();
-    (void)attr;
+    });
     const dim3 grid(unsigned((rows + tqvg::BM - 1) / tqvg::BM), unsigned((n + tqvg::BN - 1) / tqvg::BN));
     tqv12_gemm_h_k<<<grid, 256, tqvg::kSmem, s>>>(reinterpret_cast<const uint4 *>(w), sc, xh, y, rows, k, n, ldy);
 }
