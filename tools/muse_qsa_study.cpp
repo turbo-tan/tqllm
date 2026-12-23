@@ -1,12 +1,8 @@
-// muse-qsa-study (debug, #324): does a QSA indexer trained on 4,096 tokens select well far beyond them?
-// TQLLM_DEBUG=muse_qsa:INDEXER.gguf muse-qsa-study MODEL.gguf TASK.json OUT.jsonl POLICY...
+// muse-qsa-study (debug, #324): --qsa-from decode against dense attention on the same tokens, the prompt read dense once.
+// [TQLLM_DEBUG=muse_qsa:INDEXER.gguf] muse-qsa-study MODEL.gguf TASK.json OUT.jsonl BUDGET...
 // TASK.json: {"doc": [ids], "tail": [ids that follow doc in the text], "questions": [{"name", "ids", "max"}], "stop": [ids]}
-// OUT.jsonl: one object per attention share, answer and policy.
-// Every policy continues the document from its end, against dense attention on the same tokens:
-//   tail     KL(dense || policy) and same top token on the text's own next tokens
-//   answers  the same on the tokens of dense attention's greedy answer, then the policy's own greedy answer
-// POLICY = PICK:BUDGET[:all]. PICK indexer | recent | headrecent. Without :all the document is prefilled dense (once) and only
-// what follows it is sparse; with :all the document is prefilled with the policy too.
+// OUT.jsonl: one object per answer and budget; "tail": KL(dense || sparse) and same top token on the text's own next tokens,
+// "answers": the same on the tokens of dense attention's greedy answer; then the sparse path's own greedy answer.
 #include "muse_qsa.hpp"
 #include "tqllm/model.hpp"
 #include <third_party/nlohmann/json.hpp>
@@ -103,7 +99,7 @@ double now() { return std::chrono::duration<double>(std::chrono::steady_clock::n
 }  // namespace
 
 int main(int argc, char ** argv) try {
-    if (argc < 5) throw std::invalid_argument("usage: muse-qsa-study MODEL.gguf TASK.json OUT.jsonl POLICY...");
+    if (argc < 5) throw std::invalid_argument("usage: muse-qsa-study MODEL.gguf TASK.json OUT.jsonl BUDGET...");
     std::stringstream in;
     in << std::ifstream(argv[2]).rdbuf();
     const std::string source = in.str();
@@ -114,11 +110,11 @@ int main(int argc, char ** argv) try {
     const uint32_t L = uint32_t(doc.size());
     tqllm::EngineOptions o;
     o.kv = "bf16";
+    o.qsa_from = 4096;
     tqllm::Model m(argv[1], "", (L + 4096 + 255) / 256 * 256, 1, o);
     m.set_full_logits(true);
     Run run{m, m.vocab_size()};
-    auto & S = tqllm::muse_qsa_study();
-    S.mass_budgets = {2048, 4096, 8192};
+    auto & rule = tqllm::muse_qsa_override();
     std::ofstream out(argv[3]);
     auto put = [&](const std::string & line) { out << line << std::endl; };
     auto prefill = [&] {
@@ -141,49 +137,24 @@ int main(int argc, char ** argv) try {
         }
         return a;
     };
-    auto take_mass = [&](const std::string & where) {
-        for (const auto & x : S.mass) {
-            char t[512];
-            std::snprintf(t, sizeof t, "{\"mass\":\"%s\",\"layer\":%d,\"pos\":%d,\"budget\":%d,\"indexer\":%.5f,\"indexer_min_head\":%.5f,"
-                          "\"recent\":%.5f,\"head_recent\":%.5f,\"oracle\":%.5f,\"start\":%.5f,\"old\":%.5f,\"indexer_old\":%.5f,\"oracle_old\":%.5f}",
-                          where.c_str(), x.layer, x.pos, x.budget, x.indexer, x.indexer_min_head, x.recent, x.head_recent, x.oracle, x.start,
-                          x.old_mass, x.indexer_old, x.oracle_old);
-            put(t);
-        }
-        S.mass.clear(), S.mass_pos.clear();
-    };
     auto put_answer = [&](const std::string & policy, size_t i, const Ids & a, const std::string & kl) {
         put("{\"answer\":\"" + questions[i].name + "\",\"policy\":\"" + policy + "\",\"ids\":" + list(a) + (kl.empty() ? "" : ",\"kl\":" + kl) + "}");
     };
 
-    // dense: the reference, and the attention shares
-    S.pick = tqllm::MuseQsaPick::Dense;
-    for (uint32_t back : {1u, 251u, 503u, 755u, 1007u, 1259u, 1511u, 1763u})
-        if (back < L) S.mass_pos.insert(L - back);
+    rule.from = 0;  // dense: the reference
     const double dense_s = prefill();
     put("{\"length\":" + std::to_string(L) + ",\"dense_prefill_s\":" + std::to_string(dense_s) + "}");
-    take_mass("doc");
     run.feed(tail, L, &tail_ref);
     for (size_t i = 0; i < questions.size(); ++i) {
-        const uint32_t first = L + uint32_t(questions[i].ids.size()) - 1;
-        for (uint32_t k : {0u, 2u, 5u, 9u, 14u}) S.mass_pos.insert(first + k);
         answers[i] = answer(i, &answer_ref[i]);
-        take_mass(questions[i].name);
         put_answer("dense", i, answers[i], "");
     }
     std::fprintf(stderr, "dense done, prefill %.0f s\n", dense_s);
 
-    std::vector<std::string> policies(argv + 4, argv + argc);
-    std::stable_partition(policies.begin(), policies.end(), [](const std::string & p) { return p.find(":all") == std::string::npos; });
-    for (const std::string & p : policies) {
-        const size_t c = p.find(':');
-        const std::string pick = p.substr(0, c);
-        S.pick = pick == "indexer" ? tqllm::MuseQsaPick::Indexer : pick == "recent" ? tqllm::MuseQsaPick::Recent
-               : pick == "headrecent" ? tqllm::MuseQsaPick::HeadRecent : throw std::invalid_argument("policy " + p);
-        S.budget = std::stoi(p.substr(c + 1));
-        double prefill_s = 0;
+    rule.from = 4096;
+    for (const std::string & p : std::vector<std::string>(argv + 4, argv + argc)) {
+        rule.budget = std::stoi(p);
         const double t = now();
-        if (p.find(":all") != std::string::npos) prefill_s = prefill();
         std::vector<float> got;
         run.feed(tail, L, &got);
         const Kl on_tail = compare(tail_ref, got, run.V, Ids(tail.begin() + 1, tail.end()));
@@ -206,7 +177,7 @@ int main(int argc, char ** argv) try {
             std::string t = "[";
             for (float v : on_tail.each) t += (t.size() > 1 ? "," : "") + std::to_string(v);
             return t + "]";
-        }() + ",\"answers\":" + row(all) + ",\"prefill_s\":" + std::to_string(prefill_s) + "}");
+        }() + ",\"answers\":" + row(all) + "}");
         std::fprintf(stderr, "%-22s tail KL %.4f top %.3f | answers KL %.4f top %.3f | %.0f s\n", p.c_str(), on_tail.sum / on_tail.n,
                      double(on_tail.same) / on_tail.n, all.sum / std::max(1, all.n), double(all.same) / std::max(1, all.n), now() - t);
     }

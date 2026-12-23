@@ -595,7 +595,7 @@ void MuseEngine::open_drafter(const std::string & path) {
 }
 
 void MuseEngine::set_tree(bool on) {
-    tree_enabled_ = on && has_mma_m16n8() && (hp.n_embd_head_k == 128) && (std::getenv("TQLLM_DFLASH_TAU") == nullptr);
+    tree_enabled_ = on && !qsa_ && has_mma_m16n8() && (hp.n_embd_head_k == 128) && (std::getenv("TQLLM_DFLASH_TAU") == nullptr);
 }
 
 Dflash2Drafter::EmbedDevFn MuseEngine::dfl_embed_dev() {

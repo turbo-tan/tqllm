@@ -308,13 +308,19 @@ struct MuseEngine final : Engine {
     int feat_rows_ = 0;
     bool capture_feat_ = true;
 
-    // QSA indexers (muse_qsa.hpp; today only the #324 study opens them)
+    // QSA (--qsa-from, muse_qsa.hpp): null without it
     std::unique_ptr<MuseQsa, MuseQsaDelete> qsa_;
-    void qsa_open(const std::string & path);
-    void qsa_index(uint32_t l, const bf16 * x, int n, uint32_t pos);
-    bool qsa_attend(uint32_t l, const bf16 * q, const bf16 * gate, size_t gate_stride, void * out, int n, uint32_t pos, mk::PrepOut mode);
-    tqllm_cuda::QsaBatchScratch & qsa_scratch(int budget);
-    void qsa_record_mass(uint32_t l, const bf16 * q, int n, uint32_t pos);
+    int qsa_from_opt_ = 0;
+    bool qsa_prompt_ = false;  // reading a prompt: every row dense
+    int qsa_dense_rows_ = 0;   // of the step being run
+    void qsa_open(const GgufFile & f, int from);
+    void qsa_buffers(int budget);
+    std::pair<size_t, size_t> qsa_row_bytes(int bits) const;
+    int qsa_begin(uint32_t pos, int n);
+    void qsa_end(uint32_t pos, int n);
+    uint64_t qsa_epoch() const;
+    void qsa_index(uint32_t l, const bf16 * x, int n);
+    void qsa_attend(uint32_t l, const bf16 * q, const bf16 * gate, size_t gate_stride, void * out, int n, mk::PrepOut mode);
 
     // Multimodal prompt-image seam (implemented in muse_input.cpp when TQLLM_MUSE_HAS_INPUT is set).
     Buf mm_img_;
@@ -330,12 +336,12 @@ struct MuseEngine final : Engine {
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
-               int embed_host = -1);
+               int embed_host = -1, int qsa_from = 0);
     MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
-               int embed_host = -1);
+               int embed_host = -1, int qsa_from = 0);
     ~MuseEngine() override;
 
     void init_from_gguf(const GgufFile & f, const std::string & draft = {});
@@ -464,6 +470,6 @@ std::unique_ptr<Engine> make_muse_engine_gguf(const GgufFile & f, const std::str
                                               const std::string & draft = {}, const std::string & kv_format = {},
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                               const std::vector<int> & device_override = {}, bool split_tp = false,
-                                              int slots = 1, int embed_host = -1);
+                                              int slots = 1, int embed_host = -1, int qsa_from = 0);
 
 }  // namespace tqllm

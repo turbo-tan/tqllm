@@ -14,6 +14,11 @@
 namespace tqllm {
 namespace muse_detail {
 namespace {
+struct FlagGuard {  // set while it lives
+    bool & flag;
+    explicit FlagGuard(bool & f) : flag(f) { flag = true; }
+    ~FlagGuard() { flag = false; }
+};
 
 mk::PrepOut prep_mode_for(const Mat & m) {
     const Basis b = m.fmt->basis();
@@ -293,6 +298,7 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
 }
 
 void MuseEngine::run(const uint32_t * ids, int n, uint32_t pos, bool head) {
+    const FlagGuard reading(qsa_prompt_);
     for (int i = 0; i < n; i += rows_) {
         const int m = std::min(rows_, n - i);
         forward(ids + i, m, pos + uint32_t(i), head && (i + m == n), false);
@@ -519,6 +525,7 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
         const int ring = drafter_->ring();
         const int inj_start = (ring > 0 && n_pref > ring) ? (n_pref - ring) : 0;
         drafter_->select_sequence(cur_slot_);
+        const FlagGuard reading(qsa_prompt_);
         for (int i = 0; i < n_pref; i += rows_) {
             const int m = std::min(rows_, n_pref - i);
             const bool need_inj = (i + m > inj_start);
