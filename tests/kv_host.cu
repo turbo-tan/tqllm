@@ -4,8 +4,8 @@
 #include "attn_route.hpp"
 #include "kv_format.hpp"
 #include "kv_store.hpp"
-#include "qwen2_kernels.cuh"
-#include "qwen35_kernels.cuh"
+#include "attention_decode.cuh"
+#include "kv_dense.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

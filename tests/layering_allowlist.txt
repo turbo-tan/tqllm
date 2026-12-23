@@ -1,9 +1,4 @@
 # Known layering violations (tests/test_layering.py). This list may only shrink; remove an entry in the PR that fixes it.
-# includer<TAB>included. Most are the shared kernel primitives that still live in qwen35_kernels.cuh / qwen2_kernels.cuh
-# (norms, gemv, attention helpers): moving them to src/core is the follow-up that clears the formats/ rows.
+# includer<TAB>included.
 src/core/gguf_mapped.cpp	src/formats/weight/dequant.hpp
-src/formats/kv/kv_dense.cpp	src/models/qwen/qwen2/qwen2_kernels.cuh
-src/formats/kv/kv_dense.cpp	src/models/qwen/qwen35/qwen35_kernels.cuh
-src/formats/kv/kv_turbo.cpp	src/models/qwen/qwen35/qwen35_kernels.cuh
-src/models/qwen/qwen35/attention.cu	src/models/qwen/qwen2/qwen2_kernels.cuh
 src/models/qwen/qwen35/qwen35_engine.hpp	src/models/qwen/qwen2/qwen2_kernels.cuh

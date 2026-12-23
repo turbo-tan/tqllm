@@ -1,5 +1,6 @@
 #pragma once
-// Qwen3.5 (qwen3_5) decode kernels. Numerics follow transformers 5.17 modeling_qwen3_5.py.
+// Qwen3.5 (qwen3_5) decode kernels: norms, RoPE, GDN, gates. K/V writers and attention over a K/V cache belong to their
+// format (src/formats/kv: kv_dense.cuh, kv_turbo.cuh, kv_tq3.cuh, kv_compact.cuh). Numerics follow transformers 5.17 modeling_qwen3_5.py.
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -7,27 +8,6 @@
 
 namespace tqllm_cuda {
 
-// Turbo3 V cache record for one (position, kv head) of a head_dim-256 cache: GGML TURBO3_0 math (per 128 values:
-// norm, sign flip + WHT rotation, 8-centroid codebook, corrected FP16 norm) in a layout made for the verify kernel.
-// 32-value chunk c (dims 32c .. 32c + 31) is 96 bits in w[3c .. 3c + 2]; dim 32c + 8j + l (l = 0..7, j = 0..3) is
-// the 3-bit field at bit 12 l + 3 j of the chunk. Field = (positive << 2) | rank, value = +-centroid_mag[rank] * norm
-// (GGML index i: positive = i >= 4, rank = positive ? i - 4 : 3 - i).
-struct Turbo3V256 {
-    __half norm[2];  // per 128-value half
-    uint32_t w[24];
-};
-static_assert(sizeof(Turbo3V256) == 100);
-
-// Turbo4 K cache record for one (position, kv head), head_dim 256: per 128 values the Turbo3 rotation (sign flip,
-// WHT, sign flip) of the unit vector, a 16-level codebook stored as int8 levels {6,18,31,44,58,75,96,127}
-// x sign, and a corrected FP16 scale (value = level * scale in the rotated basis; ||k|| preserved). Nibble =
-// (negative << 3) | rank. Word 4 kb + t (kb = 32-dim block, t = 0..3): low 16 bits dims 32 kb + 4t .. +3,
-// high 16 bits dims 32 kb + 16 + 4t .. +3 (one word = one lane's int8 MMA operand pair).
-struct Turbo4K256 {
-    __half scale[2];
-    uint32_t w[32];
-};
-static_assert(sizeof(Turbo4K256) == 132);
 // RMSNorm over `rows` vectors of length n: y = bf16(x * rsqrt(mean(x^2) + eps) * w), FP32 math. Qwen3.5's
 // zero-centred norm is this with w = 1 + weight, baked in at load (GGUF files already store 1 + weight).
 // Row r reads x + r*x_stride and writes y + r*y_stride (used to peel q out of the interleaved [q | gate] layout).
@@ -112,58 +92,6 @@ int dflash_retrieve_build(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, con
                           __nv_bfloat16 * sk, __nv_bfloat16 * sv, cudaStream_t s, int ring = 0);
 void rope_partial_multi(__nv_bfloat16 * x, int ts, int n, int heads, int dim, int rot, const int * dpos0, float theta,
                         cudaStream_t, const int * dep = nullptr, const int * mpos = nullptr, int3 sec = {0, 0, 0});
-// KV cache write for n tokens at positions pos0 + i; k/v of token i at k0/v0 + i * ts. ring > 0: slot = pos % ring.
-void cache_write_multi(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, __nv_bfloat16 * kc,
-                       __nv_bfloat16 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t, int ring = 0);
-// int8 KV cache write (q8_0 style): one FP16 max-abs scale per 32 values, ksc / vsc [pos][kv head][dim / 32].
-void cache_write_multi_q8(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, int8_t * kc, int8_t * vc,
-                          __half * ksc, __half * vsc, const int * dpos0, int kvheads, int dim, cudaStream_t);
-void cache_write_multi_q8_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, int8_t * kc,
-                                  __half * ksc, Turbo3V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
-// Quality experiments: quantise -> dequantise n rows of K or V (row i at x + i * ts) in place with a KV format:
-// 1 = Turbo3, 2 = Turbo4 (int8 16-level), 3 = llama.cpp-tq3 TQ3_0 (32-value blocks). Other modes: no-op.
-void kv_fakequant(__nv_bfloat16 * x, int ts, int n, int kvheads, int dim, int mode, cudaStream_t);
-// Turbo4 K + Turbo4 V (V records use the PV layout described in qwen35.cu).
-void cache_write_multi_t4kv(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Turbo4K256 * kc,
-                            Turbo4K256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
-// QSA rows of a chain verify block on the turbo KV formats (one-part attention): a row whose split point is >= from
-// attends to its selected blocks, then the positions from its split point to itself. kind: 0 int8 K + Turbo3 V (ksc:
-// the K scales), 1 Turbo4 K + Turbo3 V, 2 Turbo4 K + Turbo4 V
-void attention_ctv_qsa(int kind, const __nv_bfloat16 * q, const void * kc, const void * vc, const __half * ksc, __nv_bfloat16 * y,
-                       float * part, const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit, cudaStream_t,
-                       const int32_t * sel, int from, bool mixed);
-void attention_mq256_t4kv(const __nv_bfloat16 * q, const Turbo4K256 * kc, const Turbo4K256 * vc, __nv_bfloat16 * y,
-                          float * part, const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit,
-                          cudaStream_t, int query_offset = 0);
-// Prefill form: all nq queries of a chunk in one launch (FA-style, 128 rows per block, K/V tiles decoded once per
-// block); nsplit and part are used only by the old path (TQLLM_PREFILL_ATTN_OLD=1).
-void attention_mq256_t4kv_prefill(const __nv_bfloat16 * q, const Turbo4K256 * kc, const Turbo4K256 * vc,
-                                  __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads, int kvheads,
-                                  float scale, int nsplit, cudaStream_t);
-void cache_write_multi_t4k_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Turbo4K256 * kc,
-                                   Turbo3V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
-void attention_mq256_t4k_turbo3v(const __nv_bfloat16 * q, const Turbo4K256 * kc, const Turbo3V256 * vc,
-                                 __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads, int kvheads,
-                                 float scale, int nsplit, cudaStream_t, int query_offset = 0);
-void attention_mq256_q8_turbo3v(const __nv_bfloat16 * q, const int8_t * kc, const Turbo3V256 * vc, const __half * ksc,
-                               __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads, int kvheads,
-                               float scale, int nsplit, cudaStream_t, int query_offset = 0);
-// Bidirectional prefill attention over BF16 q [nq][h][256], k / v [nq + seq0 - 1][kh][256] (*dseq0 = 1 for a fresh
-// sequence): every query sees every key. The causal kernel (attention_mq256_prefill) is the same code, CAUSAL = true.
-void attention_mq256_prefill_bidir(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
-                                   __nv_bfloat16 * y, const int * dseq0, int nq, int h, int kh, float scale, cudaStream_t);
-// Varlen packed bidirectional attention over multiple independent segments in one launch; vc row stride is v_stride
-// BF16 elements (allows reading V directly from the fused QKV projection without a 2D copy; must be a multiple of 8).
-struct BidirAttnTile {
-    int seg_start;
-    int seg_len;
-    int r0;
-};
-// query rows per tile on the current device (16 per warp of the block that fits its shared memory; Volta: its kernel's)
-int bidir_attn_tile_rows();
-void attention_mq256_prefill_bidir_varlen(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const __nv_bfloat16 * vc,
-                                          int v_stride, __nv_bfloat16 * y, const BidirAttnTile * tiles, int ntiles,
-                                          int h, int kh, float scale, cudaStream_t);
 // o[i] *= sigmoid(gate) for n tokens: o [n][heads*dim] contiguous, qg of token i at qg0 + i * ts.
 void sigmoid_gate_multi(__nv_bfloat16 * o, const __nv_bfloat16 * qg0, int ts, int n, int heads, int dim, cudaStream_t);
 // act[i][f] = silu(gu[i][f]) * gu[i][F + f] for n tokens, gu rows 2F apart, act [n][F].

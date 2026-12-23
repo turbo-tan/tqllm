@@ -1,5 +1,5 @@
 #include "kv_format.hpp"
-#include "qwen35_kernels.cuh"
+#include "kv_turbo.cuh"
 
 #include <algorithm>
 #include <stdexcept>

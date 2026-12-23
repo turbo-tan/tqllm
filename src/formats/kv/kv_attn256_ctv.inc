@@ -1,4 +1,4 @@
-// ctv: compressed-KV (int8 / trellis, rotated basis) verify attention. Included by attention.cu inside namespace tqllm_cuda (kernels and launchers; no includes here).
+// ctv: compressed-KV (int8 / trellis, rotated basis) verify attention. Included by kv_attn256.cu inside namespace tqllm_cuda (kernels and launchers; no includes here).
 // CTV verify attention (int8 K with FP16 scale per 32 + Turbo3 V), DIM 256, rows = nq * group <= 48, 8 warps,
 // sized for 2 blocks per SM (~46 KB shared) so one block's barrier phases overlap the other's.
 //   S = Q K^T on int8 tensor cores (m16n8k32): Q is quantised per (row, 32 dims) in the prologue; each 32-dim block's

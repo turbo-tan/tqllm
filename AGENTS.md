@@ -271,8 +271,8 @@ Checklist (what you write, what you get from the components): [docs/guides/addin
 `tests/layering_allowlist.txt` lists the violations that exist today. The list may only shrink: the test fails on a
 new violation and on an entry that no longer applies, so remove an entry in the PR that fixes it. The main open items:
 
-- Shared kernel primitives (norms, GEMV, attention helpers) still live in `qwen35_kernels.cuh` and `qwen2_kernels.cuh`,
-  so several formats include a model header. They move to `src/core`.
+- `src/core/gguf_mapped.cpp` uses the host dequantiser of `src/formats/weight`, and the Qwen3.5 engine calls four small
+  kernels of `qwen2_kernels.cuh` (`gather`, `residual`, `swiglu`, `cache_write`). No component includes a model header.
 - The Flash-Next engine lives in its `fn_*` components (the old `tqfn_stage.cpp` monolith is in `archive/`, never rebuilt), but it still keeps its
   own K/V buffers (rule 4) and its own projection dispatch instead of the `WeightFormat` registry. Moving K/V onto
   `src/kv` and the projections onto the registry are the next steps.

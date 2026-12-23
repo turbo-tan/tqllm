@@ -4,10 +4,10 @@
 //   blocks and for a block that crosses `from`;
 // - with every block below the split point picked, the sparse rows equal dense two-part attention within BF16 rounding.
 #include "attn_route.hpp"
+#include "kv_dense.cuh"
+#include "kv_turbo.cuh"
 #include "kv_tq3.cuh"
-#include "qwen2_kernels.cuh"
 #include "qwen35_qsa.cuh"
-#include "qwen35_kernels.cuh"
 #include "qwen35_qsa_plan.hpp"
 #include <algorithm>
 #include <cmath>

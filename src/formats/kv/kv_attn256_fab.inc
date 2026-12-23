@@ -1,4 +1,4 @@
-// fab: prefill attention over a BF16 cache (FA2 style). Included by attention.cu inside namespace tqllm_cuda (kernels and launchers; no includes here).
+// fab: prefill attention over a BF16 cache (FA2 style). Included by kv_attn256.cu inside namespace tqllm_cuda (kernels and launchers; no includes here).
 // Prefill attention over a BF16 cache (FA2 style). Block = 4 warps x 16 rows = 64 (query, head) rows of one KV head;
 // Q and double-buffered 32-key K / V tiles in shared memory (99 KB: one block per SM), S, P (BF16) and O in registers.
 namespace fab {

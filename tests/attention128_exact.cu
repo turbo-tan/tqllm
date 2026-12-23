@@ -1,5 +1,4 @@
-#include "qwen2_kernels.cuh"
-#include "qwen35_kernels.cuh"
+#include "attention_gen.cuh"
 #include <cstdio>
 #include <cstring>
 #include <random>
