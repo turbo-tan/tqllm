@@ -149,6 +149,14 @@ bool tail_prefill_reuse(const EngineOptions & o);
 // one "tqserve: WARN --exact on with ..." line per conflict
 void warn_exact_conflicts(const std::vector<std::string> & conflicts, std::ostream & err);
 
+// Returns an error string when --kv-unified is requested on a non-Flash-Next (.tqfn) model path, or empty when allowed.
+inline std::string kv_unified_path_error(const std::string & model_path, bool kv_unified) {
+    if (!kv_unified) return {};
+    const size_t dot = model_path.rfind('.');
+    if (dot != std::string::npos && model_path.substr(dot) == ".tqfn") return {};
+    return "--kv-unified: supported only on Flash-Next (.tqfn) models";
+}
+
 // Parses the engine option at argv[i] (moving i past its value); false when argv[i] is not one.
 bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o);
 const char * engine_options_usage();
