@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -43,12 +44,24 @@ public:
     bool exact() const;
     void set_exact(bool on);
     void qsa_from(int keys);
-    bool qsa_prefix_ready(int position, int rows) const;
 
     Snapshot checkpoint() const;
     void restore(const Snapshot& snapshot);
     Snapshot checkpoint_state() const;
     void settle() const;
+    // Turn reuse (qwen4_turn_store.hpp). turn_point: the state at this position, evaluated (another thread may restore it),
+    // without the last forward's hidden rows. index_ready: every layer with a sparse index holds its keys below position.
+    Snapshot turn_point() const;
+    bool index_ready(int position) const;
+    // A conversation's K/V rows and index outside the model. park() moves them out and leaves the model reset; unpark()
+    // puts them back and makes the snapshots taken over them valid again.
+    struct Parked {
+        std::vector<std::vector<std::optional<mlx::core::array>>> buffers;
+        std::vector<int> index_keys;
+        uint64_t epoch = 0;
+    };
+    Parked park();
+    void unpark(Parked rows);
 
     mlx::core::array verify(std::span<const uint32_t> tokens, Verification& batch);
     mlx::core::array verify_device(const mlx::core::array& ids, Verification& batch);
