@@ -1,4 +1,5 @@
 #include "qwen4.hpp"
+#include "qwen4_warm.hpp"
 #include "qwen4_metal_decode.hpp"
 #include "mlx_qwen4_helpers.hpp"
 #include "attention_decode.hpp"
@@ -1939,17 +1940,7 @@ void Qwen4::warm_up(int verify_rows, int prefill_rows) {
         auto l1 = impl_->forward({&tok, 1}, false);
         mx::eval(l1);
     }
-    if (verify_rows > 1 && verify_rows <= 16) {
-        for (int wn : {4, 6, 7, 8, verify_rows}) {
-            std::vector<uint32_t> batch(size_t(wn), 1u);
-            mx::eval(impl_->forward(batch, true));
-            Verification vb;
-            auto tids = mx::ones({wn}, mx::uint32);
-            std::vector<int32_t> pars;
-            for (int i = 0; i < wn; ++i) pars.push_back(i - 1);
-            mx::eval(verify_tree_device(tids, pars, vb));
-        }
-    }
+    if (verify_rows > 1) qwen4_warm_steps(*this, 16);
     std::vector<int> warm_rows{68, 1024};  // short tail + >=1024/2048 fused SDPA / HC-epilogue / qsa_rows prefill pipelines
     if (impl_->context >= 2048) warm_rows.push_back(2048);
     if (prefill_rows > 2048 && impl_->context >= prefill_rows) warm_rows.push_back(prefill_rows);
@@ -1959,6 +1950,7 @@ void Qwen4::warm_up(int verify_rows, int prefill_rows) {
         mx::eval(impl_->forward(std::vector<uint32_t>(size_t(pwn), 1u), false));
         if (pwn == 2048 && impl_->qsa_min > 0 && impl_->context >= 2048 + 256)
             mx::eval(impl_->forward(std::vector<uint32_t>(256u, 1u), false));
+        if (verify_rows > 1 && pwn >= 4096) qwen4_warm_steps(*this, 16);  // decode rows attend sparsely from 4096 keys
     }
     impl_->dflash_capture = false;
     if (impl_->draft_lm_head) mx::eval(draft_lm_head_matmul(mx::zeros({std::max(1, verify_rows - 1), impl_->hidden}, mx::bfloat16)));
