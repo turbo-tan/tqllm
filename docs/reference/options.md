@@ -117,6 +117,12 @@ past 2,048 keys unless `--qsa-from N` raises that point (for example `--qsa-from
 every step dense, while `--qsa-from off` currently still means 2,048 there); on Metal past the file's
 `qsa.sparse_from`, else 49152.
 
+QSA sparse attention (Muse-Glimmer-1.5, CUDA): with `--qsa-from N` and a model file that carries the QSA indexers of its 13 global
+layers, each decode step that sees at least N keys (and more than 4,095) attends the 4,092 positions its indexer picks instead of the whole
+cache. Off unless given, approximate, one GPU and `--np 1`; the prompt is read with dense attention. It works with a
+DFlash2 drafter, draft trees included: the text equals the same settings without a drafter. When it cannot run, attention
+stays dense and the start-up log says why.
+
 QSA sparse attention (Qwen3.8 27B, Metal and CUDA): a model file that carries QSA indexers (the 16 of
 higa2515/Qwen3.8-27B-QSA-BF16, added with `tools/qsa_indexer_gguf.py` + `tools/gguf_add.py`) can make each decode step
 past `--qsa-from N` keys attend the 2,048 keys its indexer picks plus the recent keys, instead of the whole cache.
