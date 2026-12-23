@@ -22,7 +22,8 @@ public:
     HostTierIndex(int layers, int experts, int blocks, int class_layers = 0)
         : layers_(layers), class_layers_(class_layers > 0 && class_layers < layers ? class_layers : layers),
           experts_(experts), where_(size_t(layers) * size_t(experts), -1),
-          layer_resident_(size_t(layers), 0), layer_seen_(size_t(layers), 0u), unseen_layers_(class_layers_),
+          layer_resident_(size_t(layers), 0), layer_released_(size_t(layers), 0),
+          layer_seen_(size_t(layers), 0u), unseen_layers_(class_layers_),
           blocks_(size_t(blocks)), free_buf_(size_t(blocks)) {
         if (layers < 1 || experts < 1 || blocks < 0) throw std::invalid_argument("host tier: invalid shape");
         age_period_ = std::max<uint64_t>(1024, uint64_t(class_layers_) * uint64_t(experts_) * 2u);
@@ -55,6 +56,11 @@ public:
         return freq_[key(layer, expert)];
     }
     int layer_resident(int layer) const { return layer_resident_.at(size_t(layer)); }
+    int layer_released(int layer) const { return layer_released_.at(size_t(layer)); }
+    int layer_live_resident(int layer) const {
+        const size_t l = size_t(layer);
+        return layer_resident_.at(l) - layer_released_.at(l);
+    }
     int blocks() const { return int(blocks_.size()); }
     int active() const { return int(blocks_.size()) - off_; }
     int resident() const { return resident_; }
@@ -80,7 +86,7 @@ public:
     void touch(int b) {
         auto & x = blocks_.at(size_t(b));
         x.used = epoch_;
-        if (x.released) { x.released = false; --released_count_; }
+        clear_released(x);
         unlink(b);
         push_mru(b);
     }
@@ -88,7 +94,7 @@ public:
     void restore_mru(int b) {
         auto & x = blocks_.at(size_t(b));
         if (x.key < 0) return;
-        if (x.released) { x.released = false; --released_count_; }
+        clear_released(x);
         unlink(b);
         push_mru(b);
     }
@@ -175,7 +181,12 @@ public:
     int take(int layer, int expert, const std::function<void()> & fence) {
         const size_t k = key(layer, expert);
         if (where_[k] >= 0) throw std::logic_error("host tier: take of a held expert");
-        int b = take_safe();
+        int b = freq_mode_ ? take_free_or_released_safe() : take_safe();
+        if (b < 0 && freq_mode_ && fence && any_unpinned_free_or_released_prior_epoch()) {
+            fence(); complete(epoch_); ++stats_.fences;
+            b = take_free_or_released_safe();
+        }
+        if (b < 0 && freq_mode_) b = take_safe();
         if (b < 0 && any_unpinned()) {
             if (!fence) throw std::logic_error("host tier: a block needs a fence and none was given");
             // the fence drains the copies submitted so far: the epochs before the open one (the open epoch's copies may
@@ -315,7 +326,11 @@ public:
         const int b = where_[key(layer, expert)]; if (b < 0) return;
         auto & x = blocks_[size_t(b)];
         x.used = epoch_;
-        if (!x.released) { x.released = true; ++released_count_; }
+        if (!x.released) {
+            x.released = true;
+            ++released_count_;
+            ++layer_released_[size_t(layer)];
+        }
         unlink(b); push_lru(b); ++stats_.released;
     }
     // a block whose fill failed: free at once (nothing read it); strictly non-allocating for noexcept rollback
@@ -323,7 +338,7 @@ public:
         if (b < 0 || size_t(b) >= blocks_.size()) return;
         auto & x = blocks_[size_t(b)];
         if (x.key < 0) return;
-        if (x.released) { x.released = false; --released_count_; }
+        clear_released(x);
         if (x.pins > 0) {
             x.pins = 0;
             pinned_.erase(std::remove(pinned_.begin(), pinned_.end(), b), pinned_.end());
@@ -340,7 +355,7 @@ public:
             auto & x = blocks_.at(size_t(b)); if (x.off) continue;
             if (x.is_pinned()) throw std::logic_error("host tier: retire of a pinned block");
             if (x.key >= 0) {
-                if (x.released) { x.released = false; --released_count_; }
+                clear_released(x);
                 --layer_resident_[size_t(x.key / experts_)];
                 unlink(b); where_[size_t(x.key)] = -1; x.key = -1; --resident_;
             }
@@ -425,9 +440,15 @@ private:
         }
         pin(b);
     }
+    void clear_released(Block & x) noexcept {
+        if (!x.released) return;
+        x.released = false;
+        --released_count_;
+        if (x.key >= 0) --layer_released_[size_t(x.key / experts_)];
+    }
     void evict_block(int b) {
         auto & x = blocks_[size_t(b)];
-        if (x.released) { x.released = false; --released_count_; }
+        clear_released(x);
         --layer_resident_[size_t(x.key / experts_)];
         unlink(b);
         where_[size_t(x.key)] = -1;
@@ -607,6 +628,7 @@ private:
     int layers_, class_layers_, experts_;
     std::vector<int> where_;
     std::vector<int> layer_resident_;
+    std::vector<int> layer_released_;
     std::vector<uint8_t> layer_seen_;
     int unseen_layers_ = 0;
     std::vector<Block> blocks_;

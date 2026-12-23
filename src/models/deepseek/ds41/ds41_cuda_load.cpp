@@ -305,6 +305,7 @@ bool Ds41Cuda::drain_streams() noexcept {
 
 Ds41Cuda::~Ds41Cuda() {
     drain_streams();
+    pf_nvme_ring.reset();
     engram_prefetch.reset();
     if (dspark) dspark->set_shared_cpu_exec(nullptr);
     dspark.reset();
@@ -659,7 +660,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
         uint32_t type = 0;
         const WeightFormat *wf = nullptr;
         int rows = 0, cols = 0;
-        size_t stride = 0, aux_stride = 0, dst_off = 0;
+        size_t stride = 0, aux_stride = 0, raw_bytes = 0, dst_off = 0;
         int tile_bpb = 0;
     };
     std::vector<size_t> slot_bytes(local.size());
@@ -726,10 +727,13 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
                 raw_file = rf;
             }
             if (!wf->has_load_into() || (!mapping && !make_slice)) tier_ok = false;
+            const uint64_t n_exp = gguf_expert_count(t);
+            const size_t raw_b = t.slot_bytes ? size_t(t.slot_bytes)
+                                              : (n_exp && (t.bytes % n_exp) == 0 ? size_t(t.bytes / n_exp) : 0u);
             const size_t dst_off = slot_bytes[size_t(ll)];
             (*projs)[size_t(ll)][size_t(p)] = {
                 mapping, std::move(raw_file), std::move(make_slice), std::move(read_slice_body),
-                tname, t.type, wf, rows, cols, st, ax, dst_off, bpb};
+                tname, t.type, wf, rows, cols, st, ax, raw_b, dst_off, bpb};
             slot_bytes[size_t(ll)] += st + ax;
         }
     }
@@ -974,15 +978,23 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
     tiled_experts = all_banked_tileable && !prefer_untiled_cpu_lane && !dspark_untiled_conflict;
     tiled_experts_guard.set(tiled_experts);
     bank->set_tiled_experts(tiled_experts);
+    // Probe per-layer expert bank layouts upfront (zero VRAM, zero disk reads) so borrowed or cold layers
+    // can stream through transient GPU scratch without allocating temporary VRAM banks.
+    for (size_t ll = 0; ll < local.size(); ++ll) {
+        if (!layer_slot_bytes[ll]) continue;
+        const auto &pr = (*projs)[ll];
+        (void)bank->probe_layer_layout(int(ll), {pr[0].type, pr[1].type, pr[2].type},
+                                       {pr[0].raw_bytes, pr[1].raw_bytes, pr[2].raw_bytes});
+    }
     // Overlap CPU GGUF expert repacking with the PCIe copies of earlier misses on the miss stream.
     bank->set_loader_miss_pipeline(true);
     // lent banks come back with their hottest experts; the rest drip in while the ranks wait on each other or idle
     bank->set_loader_drip(true);
     bank->set_adaptive_heat(true);
     if (will_create_host_tier) {
-        // Scale reader threads up to 8 per rank (bounded by hardware threads / local_ranks) so O_DIRECT
-        // 3-projection fan-out saturates NVMe queue depth even on small 1-2 expert miss waves.
-        const int readers = std::max(1, std::min(8, int(std::max(1u, std::thread::hardware_concurrency()) / size_t(local_ranks))));
+        // Scale reader threads up to 12 per rank (bounded by hardware threads / local_ranks) so O_DIRECT
+        // 3-projection fan-out saturates NVMe queue depth across 16-expert prefill waves.
+        const int readers = std::max(1, std::min(12, int(std::max(1u, std::thread::hardware_concurrency()) / size_t(local_ranks))));
         auto load_part_fn = [projs, tiled = tiled_experts,
                              discard = host_tier_discard_pages](int l, int expert, int p, char *dst) {
             thread_local std::vector<char> scratch, slice_buf;
@@ -1146,7 +1158,7 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     // Apply per-rank headroom on initial fit (covering lazy Engram/staging/graph allocations so normal
     // first-request growth never triggers swap or a mid-run detach) and wide hysteresis on later re-attaches.
     const bool first_fit = !host_tier_fitted_once;
-    const uint64_t lazy_host_b = first_fit ? uint64_t(engram.cache_bytes()) : 0u;
+    const uint64_t lazy_host_b = first_fit ? (uint64_t(engram.cache_bytes()) + pf_nvme_ring_plan_bytes()) : 0u;
     const uint64_t attach_margin = ds41_host_tier_fit_margin(chunk_b, local_ranks, lazy_host_b, first_fit);
     const uint64_t fit_need = need + attach_margin;
     if (first_fit && max_chunks_override >= 0)
@@ -1176,11 +1188,15 @@ void Ds41Cuda::fit_host_tier(size_t extra_host_need, bool allow_reattach, int ma
     host_tier->complete(host_tier->mark() + 1);
     int now = before;
     if (want_detach) {
-        // Detach only: never re-attach in the same call so concurrent ranks freeing chunks cannot bounce and wipe cache.
-        // Use a single-chunk target above `need` so concurrent multi-rank detaches do not over-evict warm residents.
-        const uint64_t detach_target = need + chunk_b;
-        for (int k = host_tier->chunks() - 1; k >= 0 && avail_now() < detach_target; --k)
-            if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
+        // Release persistent prefill NVMe staging first so ~200-430 MiB returns to the OS before evicting HostTier chunks.
+        pf_nvme_ring.reset();
+        // Detach only if still below `need` after releasing NVMe staging; never re-attach in the same call so
+        // concurrent ranks freeing chunks cannot bounce and wipe cache.
+        if (avail_now() < need) {
+            const uint64_t detach_target = need + chunk_b;
+            for (int k = host_tier->chunks() - 1; k >= 0 && avail_now() < detach_target; --k)
+                if (host_tier->attached(k)) free_host_tier_chunk(k, host_tier->detach(k));
+        }
         now = host_tier->attached_chunks();
     } else {
         const bool model_exceeds_ram =
@@ -1272,7 +1288,7 @@ Ds41WorkShape Ds41Cuda::work_shape() const {
         cfg.hidden, cfg.hc_mult, cfg.ff_exp, cfg.n_experts_used, cfg.n_experts,
         cfg.head_dim, cfg.n_heads, cfg.q_lora_rank, cfg.o_groups, cfg.o_lora_rank,
         cfg.indexer_heads, cfg.indexer_top_k, block_stride,
-        bank ? bank->slots() : 0, chunk,
+        bank ? std::max(bank->slots(), bank->transient_scratch_slots()) : 0, chunk,
     };
 }
 
@@ -1610,7 +1626,7 @@ Ds41HostTierBudget ds41_host_tier_budget(const Engine &engine) {
     if (!ds) throw std::logic_error("deepseek41: ds41_host_tier_budget called on non-ds41 engine");
     Ds41HostTierBudget out{};
     out.avail_bytes = uint64_t(host_available_ram_bytes());
-    out.lazy_host_bytes = uint64_t(ds->engram.cache_bytes());
+    out.lazy_host_bytes = uint64_t(ds->engram.cache_bytes()) + ds->pf_nvme_ring_plan_bytes();
     if (!ds->host_tier || !ds->host_tier->chunks() || ds->host_tier_min_viable_chunks > ds->host_tier->chunks())
         return out;
     out.planned_chunks = int32_t(ds->host_tier->chunks());

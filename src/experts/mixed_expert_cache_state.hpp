@@ -404,9 +404,12 @@ struct MixedExpertCache::State {
         char * dst_aux = nullptr;
         size_t w_bytes = 0, aux_bytes = 0;
     };
-    bool layer_down_col_major(const Bank & b) const noexcept {
-        return tier_down_col_major && b.stride[2] > 0 && b.aux_stride[2] > 0 && b.types[2] == GGML_MXFP4 &&
+    bool layer_down_col_major_layout(size_t down_stride, size_t down_aux, uint32_t down_type) const noexcept {
+        return tier_down_col_major && down_stride > 0 && down_aux > 0 && down_type == GGML_MXFP4 &&
                (hidden & 31) == 0 && (ff & 31) == 0;
+    }
+    bool layer_down_col_major(const Bank & b) const noexcept {
+        return layer_down_col_major_layout(b.stride[2], b.aux_stride[2], b.types[2]);
     }
     bool ensure_down_trans_buf(size_t need, bool allow_fail = false) {
         if (need <= down_trans_bytes && down_trans_dev && down_trans_ev) return true;
@@ -877,8 +880,56 @@ struct MixedExpertCache::State {
             format->check_expert_support();
             format->validate_expert_slot(p.bytes.data, p.bytes.size, rows, cols);
         } else if (!gguf_block_layout(p.type, block, bytes) || cols % block ||
-                   p.bytes.size != uint64_t(cols) * rows / block * bytes)
+                   p.bytes.size != uint64_t(cols) * rows / block * bytes) {
             invalid();
+        } else {
+            const auto saved = saved_piece.find(layer);
+            if (!bank && saved != saved_piece.end() &&
+                (saved->second[2 * projection] == 0 || p.type != saved_type.at(layer)[projection]))
+                invalid();
+        }
+    }
+    // Probe a single projection's runtime layout without loading full-matrix weights.
+    // When `allow_slot_layout` is true, also accepts uniform-slot formats (e.g. X3) via `expert_slot_layout()`.
+    bool probe_one_projection(int p, uint32_t type, size_t raw_bytes, bool allow_slot_layout,
+                              Mat & out_mat, size_t & out_stride, size_t & out_aux_stride) const {
+        const int cols = p == 2 ? ff : hidden;
+        const int rows = p == 2 ? hidden : ff;
+        const auto * format = expert_weight_format(type);
+        if (!format || format->basis() != Basis::Plain || rows <= 0 || cols <= 0 || raw_bytes == 0)
+            return false;
+        size_t slot = 0;
+        if (format->expert_slot_layout(type, rows, cols, raw_bytes, slot)) {
+            if (!allow_slot_layout || !slot || slot > UINT32_MAX) return false;
+            format->check_expert_support();
+            format->warm_expert_bank(rows, cols, slot);
+            out_mat = {nullptr, type, rows, cols, nullptr, format, nullptr, uint32_t(slot)};
+            out_stride = slot;
+            out_aux_stride = 0;
+            return true;
+        }
+        if (!format->has_load_into() || (raw_bytes % size_t(rows)) != 0) return false;
+        const size_t w_rb = format->row_bytes(cols);
+        const size_t a_rb = format->aux_row_bytes(cols);
+        if (!w_rb) return false;
+        std::vector<char> one_raw(raw_bytes / size_t(rows), 0);
+        std::vector<char> one_w(w_rb, 0);
+        std::vector<char> one_a(a_rb, 0);
+        Mat pm{};
+        if (!format->load_into(one_raw.data(), one_raw.size(), 1, cols,
+                               one_w.data(), w_rb, a_rb ? one_a.data() : nullptr, a_rb, pm) ||
+            !pm.fmt || pm.fmt->basis() != Basis::Plain ||
+            pm.fmt->row_bytes(cols) != w_rb || pm.fmt->aux_row_bytes(cols) != a_rb)
+            return false;
+        pm.fmt->check_expert_support();
+        pm.p = nullptr;
+        pm.aux = nullptr;
+        pm.rows = rows;
+        pm.cols = cols;
+        out_mat = pm;
+        out_stride = w_rb * size_t(rows);
+        out_aux_stride = a_rb * size_t(rows);
+        return true;
     }
     // The layer's bank rebuilt at cap_of(layer) slots, the experts `keep` (resident in it; ascending id into slots 0.., the
     // order a prepare on an empty bank gives) copied on the device: no host read or PCIe upload. False, bank unchanged,
@@ -1017,6 +1068,9 @@ struct MixedExpertCache::State {
                 }
                 checked(cudaStreamSynchronize(stream));  // a kernel on any stream may read them
             }
+            if (layer_down_col_major(*bank)) {
+                (void) ensure_down_trans_buf(bank->stride[2] + bank->aux_stride[2], /*allow_fail=*/true);
+            }
             return bank;
         }
         // Fast path for formats with load_into(): probe runtime format/layout on 1 single zero row
@@ -1027,40 +1081,15 @@ struct MixedExpertCache::State {
         bool all_fast_bank = true;
         for (int p = 0; p < 3 && all_fast_bank; ++p) {
             if (p == 0 && !sample[0].bytes.data && sample[0].bytes.size == 0) continue;
-            const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
             if (sample[p].bytes.size > budget / capacity) throw std::invalid_argument("mixed cache: raw bank exceeds budget");
-            const auto * format = expert_weight_format(sample[p].type);
-            size_t slot = 0;
-            if (format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot) ||
-                !format->has_load_into() || rows <= 0 || (sample[p].bytes.size % size_t(rows)) != 0) {
-                all_fast_bank = false;
-                break;
-            }
-            const size_t w_rb = format->row_bytes(cols);
-            const size_t a_rb = format->aux_row_bytes(cols);
-            if (!w_rb) { all_fast_bank = false; break; }
-            std::vector<char> one_raw(sample[p].bytes.size / size_t(rows), 0);
-            std::vector<char> one_w(w_rb, 0);
-            std::vector<char> one_a(a_rb, 0);
             Mat pm{};
-            if (!format->load_into(one_raw.data(), one_raw.size(), 1, cols,
-                                   one_w.data(), w_rb, a_rb ? one_a.data() : nullptr, a_rb, pm) ||
-                !pm.fmt || pm.fmt->basis() != Basis::Plain ||
-                pm.fmt->row_bytes(cols) != w_rb || pm.fmt->aux_row_bytes(cols) != a_rb) {
+            size_t st = 0, ax = 0;
+            if (!probe_one_projection(p, sample[p].type, sample[p].bytes.size, /*allow_slot_layout=*/false, pm, st, ax) ||
+                (st + ax) > budget / size_t(capacity)) {
                 all_fast_bank = false;
                 break;
             }
-            pm.fmt->check_expert_support();
-            const size_t st = w_rb * size_t(rows);
-            const size_t ax = a_rb * size_t(rows);
-            if ((st + ax) > budget / size_t(capacity)) {
-                all_fast_bank = false;
-                break;
-            }
-            pm.p = nullptr;
-            pm.aux = nullptr;
-            pm.rows = capacity * rows;
-            pm.cols = cols;
+            pm.rows = capacity * pm.rows;
             probed_mat[size_t(p)] = pm;
             probed_piece[size_t(2 * p)] = st;
             probed_piece[size_t(2 * p + 1)] = ax;

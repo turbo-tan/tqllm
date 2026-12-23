@@ -21,6 +21,7 @@
 #include "kv_store.hpp"
 #include "spec_depth_policy.hpp"
 #include "routed_work.hpp"
+#include "staged_waves.hpp"
 #include "suffix_copy.hpp"
 #include "token_sampling.hpp"
 #include "tq3_expert_cache.hpp"
@@ -92,7 +93,7 @@ struct Ds41Kv {
 
 struct Ds41PrefillWork {
     cudaStream_t stream = nullptr, miss_stream = nullptr;
-    int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0, cand_stride = 0;
+    int win_cap = 0, batch_cap = 0, tiles_cap = 0, attn_chunk = 0, cand_stride = 0, max_slots = 0;
     size_t cand_bytes = 0;
     size_t xh_halfs = 0, batch_slab_halfs = 0, dq_slab_halfs = 0, mq_x_halfs = 0, mq_a_halfs = 0;
     double *h_ss = nullptr;
@@ -250,6 +251,56 @@ struct Ds41ResSlotCache {
     Ds41Allocation dev;
     std::vector<int> host_slots;
     int count = 0;
+};
+
+// Persistent double-buffered pinned host staging ring for 3-stage NVMe -> PCIe transient scratch prefill.
+struct Ds41NvmeRing {
+    std::array<StagedBlock<char, kSleepingWait>, 2> buf;
+    size_t slot_stride = 0;
+    int wave_cap = 0;
+
+    static constexpr size_t align_page(size_t n) noexcept {
+        return n > std::numeric_limits<size_t>::max() - 4095u ? 0u : ((n + 4095u) & ~size_t(4095u));
+    }
+
+    bool holds(int min_cap, size_t min_stride) const noexcept {
+        if (min_cap <= 0 || min_stride == 0 || wave_cap < min_cap) return false;
+        const size_t aligned = align_page(min_stride);
+        if (aligned == 0 || slot_stride < aligned ||
+            slot_stride > std::numeric_limits<size_t>::max() / size_t(wave_cap))
+            return false;
+        const size_t need = size_t(wave_cap) * slot_stride;
+        return buf[0].host && buf[1].host &&
+               buf[0].host.size() >= need && buf[1].host.size() >= need;
+    }
+
+    bool try_ensure(int cap, size_t stride, size_t reserve_bytes, size_t avail_ram) noexcept {
+        if (cap <= 0 || stride == 0) return false;
+        const size_t aligned = align_page(stride);
+        if (aligned == 0) return false;
+        if (holds(cap, aligned)) return true;
+        if (aligned > std::numeric_limits<size_t>::max() / size_t(cap)) return false;
+        const size_t need_bytes = size_t(cap) * aligned;
+        const size_t min_avail = nvme_stage_ring_min_avail_ram(need_bytes, reserve_bytes);
+        const size_t held_bytes = buf[0].host.bytes() + buf[1].host.bytes();
+        const size_t eff_avail = (held_bytes > std::numeric_limits<size_t>::max() - avail_ram)
+                                     ? std::numeric_limits<size_t>::max()
+                                     : (avail_ram + held_bytes);
+        if (eff_avail < min_avail) return false;
+        // Preserve existing working buffers on resize failure via try_take_all(); drop first only when
+        // reclaiming held_bytes is required to keep available RAM above min_avail.
+        if (held_bytes > 0 && avail_ram < min_avail) reset();
+        if (!try_take_all(buf, need_bytes)) return false;
+        slot_stride = aligned;
+        wave_cap = cap;
+        return true;
+    }
+
+    void reset() noexcept {
+        for (auto &b : buf) b.reset();
+        slot_stride = 0;
+        wave_cap = 0;
+    }
 };
 
 struct Ds41PendingImage {
@@ -543,6 +594,7 @@ struct Ds41Cuda final : Engine {
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<Ds41PrefillWork> pf_work;
     std::unique_ptr<Ds41SuperPrefillWork> super_pf_work;
+    Ds41NvmeRing pf_nvme_ring;
     Ds41RowReader embedding, engram;
     size_t engram_cache_bytes = 0;
     // Persistent single-thread async prefetcher for Engram rows on decode and verify passes:
@@ -711,13 +763,18 @@ struct Ds41Cuda final : Engine {
     }
     bool prefill_work_fits(int win_cap, int cand_stride) const {
         if (!pf_work || pf_work->win_cap < win_cap) return false;
+        const int need_slots = bank ? std::max(bank->slots(), bank->transient_scratch_slots()) : 0;
+        if (pf_work->max_slots < need_slots) return false;
         if (!cand_stride) return true;
         return pf_work->cand && pf_work->cand_bytes >= size_t(win_cap) * size_t(cand_stride);
     }
     size_t work_bytes_for(int w, int cand_stride = -1) const;
     void plan_layer_major(size_t keep_free);
     Ds41PrefillWork &ensure_prefill_work(int win_cap, int cand_stride);
-    Ds41PrefillBorrow acquire_prefill_work(int win_cap, int cand_stride, size_t extra_dev_bytes = 0);
+    uint64_t pf_nvme_ring_plan_bytes() const noexcept;
+    bool ensure_pf_nvme_ring(int scr_half, size_t extra_host_reserve = 0) noexcept;
+    Ds41PrefillBorrow acquire_prefill_work(int win_cap, int cand_stride, size_t extra_dev_bytes = 0,
+                                           size_t extra_host_reserve = 0);
     int prepare_super_prefill(int total, int win_cap, int cand_stride, Ds41PrefillBorrow &borrow,
                               bool keep_dspark_last_win, int max_end_pos = 0);
     void release_prefill_borrow(Ds41PrefillBorrow &borrow, bool allow_refill);

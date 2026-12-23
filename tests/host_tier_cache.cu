@@ -897,6 +897,84 @@ static void run_transient_scratch() {
             ext_cache.set_miss_stream(nullptr);
             check(cudaFree(ext_dev));
         }
+
+        // Probed saved-layout transient scratch (0 VRAM bank, 0 disk reads) + released/borrowed bank fallback:
+        // verifies stage_transient_scratch() works on cold probed-only layers and after release_bank().
+        {
+            MixedExpertCache pcache(layers, experts, hidden, ff, slots, size_t(256) << 20, payload, nullptr);
+            pcache.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true);
+            pcache.set_miss_stream(ms);
+            const size_t pscr_b = pcache.init_transient_scratch(4, max_blk);
+            require(pscr_b > 0 && pcache.transient_scratch_slots() == 4, "probed_scratch: initialized 4 slots");
+
+            // Invalid arguments rejected cleanly.
+            for (int bad_l : {-1, layers}) {
+                bool threw = false;
+                try { (void) pcache.probe_layer_layout(bad_l, {types[0], types[0], types[0]}, {1024, 1024, 1024}); }
+                catch (const std::out_of_range &) { threw = true; }
+                require(threw, "probed_scratch: out-of-range layer throws std::out_of_range");
+            }
+            require(!pcache.probe_layer_layout(0, {types[0], types[0], types[0]}, {0, 0, 0}),
+                    "probed_scratch: zero raw bytes rejected");
+
+            for (int l = 0; l < 2; ++l) {
+                const auto & r0 = raw[size_t(l)][0];
+                const std::array<uint32_t, 3> lt = {types[l], types[l], types[l]};
+                const std::array<size_t, 3> lb = {r0[0].size(), r0[1].size(), r0[2].size()};
+                require(pcache.probe_layer_layout(l, lt, lb),
+                        "probed_scratch: probe_layer_layout succeeded for layer " + std::to_string(l));
+                require(pcache.has_layout(l) && !pcache.bank_ready(l) && pcache.bank_bytes(l) == 0,
+                        "probed_scratch: probed layer has layout with zero VRAM allocated");
+            }
+            require(pcache.stats().misses == 0 && pcache.stats().hits == 0,
+                    "probed_scratch: probe_layer_layout performs zero bank misses/hits");
+
+            auto verify_scratch = [&](int l, int e0, int e1, int grp, const std::string & tag) {
+                std::vector<const char *> ptrs;
+                std::vector<int> blks;
+                pcache.pin_host_tier_ram_hits_ext(l, {e0, e1}, ptrs, blks);
+                require(ptrs.size() == 2 && ptrs[0] && ptrs[1], tag + ": pinned experts");
+                const auto tb = pcache.stage_transient_scratch(l, {e0, e1}, ptrs, grp);
+                pcache.wait_transient_scratch(grp);
+                const int hslots[2] = {tb.slot_base, tb.slot_base + 1};
+                check(cudaMemcpyAsync(dids, hslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+                tb.gate.fmt->expert_matvec(tb.gate, dx, dy_scr, ff, dids, 1, 2, false, nullptr);
+                pcache.release_transient_scratch(grp);
+                pcache.unpin_host_tier_ext(l, blks);
+                check(cudaDeviceSynchronize());
+                require(!pcache.bank_ready(l) && pcache.bank_bytes(l) == 0, tag + ": VRAM bank stays unallocated");
+                std::vector<uint16_t> got(size_t(2) * ff);
+                check(cudaMemcpy(got.data(), dy_scr, size_t(2) * ff * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                require(std::memcmp(got.data(), ref_y[size_t(l)].data() + size_t(e0) * ff, size_t(ff) * sizeof(uint16_t)) == 0 &&
+                        std::memcmp(got.data() + ff, ref_y[size_t(l)].data() + size_t(e1) * ff, size_t(ff) * sizeof(uint16_t)) == 0,
+                        tag + ": projection is bit-exact");
+            };
+
+            // Stage and compute on BOTH cold probed-only layers (still zero VRAM banks built).
+            for (int l = 0; l < 2; ++l)
+                verify_scratch(l, 4, 5, l & 1, "probed_scratch cold layer " + std::to_string(l));
+
+            // Build layer 0's real VRAM bank after probe_layer_layout(), verify its matvec parity,
+            // then release it (simulating a borrowed layer) and verify scratch fallback stays bit-exact.
+            const auto prep = pcache.prepare(0, {0, 1, 2, 3});
+            pcache.wait_misses();
+            check(cudaDeviceSynchronize());
+            require(pcache.bank_ready(0) && pcache.bank_bytes(0) > 0, "probed_scratch: built layer 0 bank");
+            {
+                const int bslots[2] = {prep[0], prep[1]};
+                check(cudaMemcpyAsync(dids, bslots, 2 * sizeof(int), cudaMemcpyHostToDevice, nullptr));
+                pcache.gate().fmt->expert_matvec(pcache.gate(), dx, dy_scr, ff, dids, 1, 2, false, nullptr);
+                check(cudaDeviceSynchronize());
+                std::vector<uint16_t> got_real(size_t(2) * ff);
+                check(cudaMemcpy(got_real.data(), dy_scr, size_t(2) * ff * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                require(std::memcmp(got_real.data(), ref_y[0].data(), size_t(2) * ff * sizeof(uint16_t)) == 0,
+                        "probed_scratch: post-probe prepare() real VRAM bank matvec is bit-exact");
+            }
+            pcache.release_bank(0);
+            require(!pcache.bank_ready(0) && pcache.has_layout(0), "probed_scratch: released bank retains saved layout");
+            verify_scratch(0, 6, 7, 0, "probed_scratch released layer 0");
+            pcache.set_miss_stream(nullptr);
+        }
         check(cudaStreamDestroy(ms));
     }
     check(cudaFree(dids)); check(cudaFree(dy_scr)); check(cudaFree(dy_ref)); check(cudaFree(dx));

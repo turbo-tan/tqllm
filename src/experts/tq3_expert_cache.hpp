@@ -343,7 +343,11 @@ public:
     int experts() const; int layers() const;
     bool bank_ready(int layer) const;
     uint64_t bank_gen(int layer) const;
-    bool has_layout(int layer) const;  // a bank existed once: bank_layout / bank_mat answer without one (no device pointers)
+    bool has_layout(int layer) const;  // a bank existed once or was probed: bank_layout / bank_mat / transient scratch answer without one
+    // Records a layer's per-slot layout metadata without allocating a VRAM bank or reading from disk so borrowed or
+    // cold layers can stream directly through transient GPU scratch (warms format scratch for uniform-slot formats
+    // such as X3, and throws if the active GPU does not support the format). Returns false if a real bank build is needed.
+    bool probe_layer_layout(int layer, const std::array<uint32_t, 3> & types, const std::array<size_t, 3> & raw_bytes);
     // Frees least-recently-used banks (never `protect`) until `want` bytes of device memory are free, after all queued work.
     // Returns the evicted layers; prepare() recreates a bank on its next use.
     std::vector<int> evict_until_free(size_t want, int protect = -1);
