@@ -556,7 +556,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             bool has_dense = true;
             for (int sl = 0; sl < S().model_->state_slots(); ++sl) {
                 const auto & a = S().model_->att[size_t(sl)];
-                if (a.k && (!a.dense_k || !a.dense_v || a.dense_cap < P0)) has_dense = false;
+                if (a.k && (!a.dense_k || !a.dense_v || a.dense_read_cap < P0)) has_dense = false;
             }
             if (tqllm::flashnext::kept_prefix_lacks_dense(P0, dense_until, quant, has_dense)) {
                 std::fprintf(stderr, "tqllm: prompt cache: the kept %d tokens have no BF16 attention rows (quantized K/V): the prompt is read again\n", P0);

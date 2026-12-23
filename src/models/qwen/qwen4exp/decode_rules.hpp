@@ -664,6 +664,31 @@ inline bool kept_sequence_fits(size_t prompt, size_t max_tokens, size_t kept_row
 inline bool kept_prefix_lacks_dense(int kept, int dense_until, bool quant_kv, bool has_dense) {
     return quant_kv && kept > 0 && kept < dense_until && !has_dense;
 }
+// Maximum token rows in one static full-step decode / tree-verify pass (shared with FullStepGraphs::kMaxN).
+constexpr int kFullStepMaxN = 16;
+// Quantized K/V BF16 dense-attention side buffer: `read_rows` is the readable limit (dense attention and prompt-cache
+// checks never read past it); `alloc_rows` adds one max verify block (`max_step_n`) so a tree step that starts below
+// `read_rows` (for example pos0 = 2100, n = 13, path ending at 12 -> row 2112) still writes and compacts completely
+// without leaving sibling rows in `[pos0 + 1, read_rows)` or reading/writing past the allocation.
+struct DenseKvCaps {
+    int read_rows = 0;
+    int alloc_rows = 0;
+};
+inline DenseKvCaps dense_kv_caps(int kv_cap, int sparse_from, int max_step_n = kFullStepMaxN) noexcept {
+    if (kv_cap <= 0) return {};
+    const int rd = std::min(kv_cap, std::max(0, sparse_from) + 64);
+    const int al = std::min(kv_cap, rd + std::max(0, max_step_n));
+    return {rd, al};
+}
+// True iff `accept_tree` should compact `dense_k` / `dense_v` for a non-contiguous path starting at `pos0` with
+// largest source column `max_col`. Once `pos0 >= read_rows`, no later step reads the dense copy (and any rollback
+// below `read_rows` keeps only rows already compacted below `read_rows`); requiring `pos0 + max_col < alloc_rows`
+// guarantees `gather_path` never reads or writes past the allocation.
+inline bool accept_gather_dense_kv(int pos0, int max_col, int read_rows, int alloc_rows) noexcept {
+    return read_rows > 0 && alloc_rows >= read_rows &&
+           pos0 >= 0 && pos0 < read_rows &&
+           max_col >= 0 && pos0 + max_col < alloc_rows;
+}
 // The K/V bytes of a prefill plan's need that are already allocated: the sequence's resident K/V, but never more than the
 // plan's context term (its need above the larger of the trunk and catch-up peaks)
 inline size_t resident_kv_in_plan(size_t kv_device_bytes, size_t need, size_t peak) {
