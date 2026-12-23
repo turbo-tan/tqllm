@@ -16,6 +16,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   is now read in parts that end at message starts, so greedy text can differ from 3.7.0.
 - **Qwen4-35B on a Mac: answers after 4K tokens or more of context use sparse attention** (before: from 48K). It is faster and closer to the
   reference implementation. The text changes; `--qsa-from N` sets another start.
+- **Qwen4-35B on a Mac: 2 GB less peak memory** (#447). The default MLX buffer cache limit is now 512 MB instead of 3,072 MB (peak footprint 27.0 -> 25.0 GB on M5 Pro 48 GB, 4K prefill +10.2%); output text is unchanged.
 - **Qwen4-35B on a Mac with DFlash2: faster decoding, most on code and long prompts.** Each step now checks the tokens most likely to be
   accepted, up to 16, from the draft tree and from an earlier repeat of the text (quoted or edited code). Requests with a temperature use the
   same steps, so a fixed seed gives different text than 3.7.0. On M5 the verify step reads each weight once for all rows; greedy text can
@@ -26,6 +27,13 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   3,584 and improves at 6,144 and 10,240.
 
 ### Fixed
+- **Qwen4-35B with quantized K/V and tree drafts: out-of-bounds read and write past `dense_k`/`dense_v` past ~2,112 tokens** (affected releases v2.2.0 through v3.7.0). `DecodeModel::accept_tree()` unconditionally ran `gather_path` on the BF16 dense-attention side buffers (`dense_k`, `dense_v`, sized to `sparse_from + 64 = 2,112` rows) on every non-contiguous accepted tree path even after the sequence passed 2,112 tokens, causing both out-of-bounds reads (NVRM Xid 31 / `an illegal memory access was encountered` on RTX 3090 and GB10) and out-of-bounds writes that could silently corrupt adjacent device memory. The dense side buffers now allocate an extra `kFullStepMaxN` (16) tail rows beyond the `sparse_from + 64` readable limit so steps starting below the limit compact completely without leaving sibling rows behind, and `accept_tree()` skips `dense_k`/`dense_v` once `spec_pos0` reaches the readable limit.
+- **NemoChonk: system RAM is used for experts again when one layer is fully in VRAM** (#382). With files whose MTP layer has its own expert size, such as
+  the EXL3 1.75bpw file of Flash 422B on a 96 GB card, the RAM tier switched itself off without a message, and `TQLLM_HOST_TIER` had no effect.
+  Every expert missing in VRAM was then read from the file.
+- **NemoChonk: long chats are kept when another request comes in between** (#381). A chat was only kept up to 512 MB (about 34K tokens with Flash 422B);
+  above that the next turn read the whole prompt again. The limit now follows the free RAM (at most a quarter of the RAM or 16 GB). A chat whose
+  history the client rewrites resumes at its system prompt or its last user message.
 - **Muse-Glimmer-1.5 with a DFlash2 drafter on a nearly full GPU** (#425). The kernel that builds the draft tree reserved about 370 MiB (RTX 3090) at its first launch. When that did not fit, CUDA refused the launch and the engine went on with an empty tree: the answer stopped after a few tokens, or the next step could read invalid memory. The kernel now reserves nothing, and a refused launch is an error. This also covers the other models that use this drafter's tree.
 - **Muse-Glimmer-1.5: large images next to a drafter on 16 GB** (#426). The drafter's optional FP8 path took up to 2.2 GB and left no room for an image; it now starts only if 1 GiB stays free. The image encoder needs about half the memory for a 2048x1536 image.
 - **Muse-Glimmer-1.5 TQ files on two GPUs** (#422). With `--split tp` and a DFlash2 drafter the first request failed with "an illegal memory access was encountered". With `--split tp` and `--split layer`, part of the prompt was not computed on the second GPU: a kernel that needs more than 48 KB of shared memory was allowed to use it only on the GPU that ran first. The server still answered, so the only sign was different text. All launchers now do this for each GPU.
