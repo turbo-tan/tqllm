@@ -1,6 +1,7 @@
 // Unit test for Qwen4 Metal/MLX primitives: hyper-connections, PLE gate + dilated conv, MoE top-k routing,
 // and GDN head-order permutation against scalar references.
 #include "dflash_mlx.hpp"
+#include "qwen4_draft_plan.hpp"
 #include "qwen4_ops.hpp"
 #include "mlx_qwen4_helpers.hpp"
 #include "qwen4_io_helpers.hpp"
@@ -1924,8 +1925,18 @@ static void test_qwen4_slice_prefix() {
     check(diff.item<float>() == 0.0f, "slice_prefix_exact_match");
 }
 
+static void test_copy_odds_reset() {
+    CopyOdds odds;
+    const double prior = odds.chance(12);
+    for (int i = 0; i < 40; ++i) odds.record(12, 5, false);
+    check(odds.chance(12) > prior + 0.1, "copy_odds_adapts");
+    odds.reset();
+    check(odds.chance(12) == prior, "copy_odds_resets_prior");
+}
+
 int main() {
     mx::set_default_device(mx::Device::gpu);
+    test_copy_odds_reset();
     test_hc();
     test_ple();
     test_route_groups();
