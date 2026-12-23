@@ -128,20 +128,18 @@ __global__ void norm_rope_blocks_multi(const QsaBlockJobs jobs, const float * we
 __global__ void qsa_append_norm_dpos_k(const float * keys, float * raw, float * host_raw, float * pooled, const float * weight, float * normalized,
                                        const int * d_pos, int tokens, int ratio, int dim, int ring, int pring,
                                        int rotary, float theta, float epsilon, const float2 * tab) {
-    const int lane = threadIdx.x, pos = *d_pos, end = pos + tokens;
-    for (int t = 0; t < tokens; ++t) {
-        const int64_t dst = int64_t((pos + t) % ring) * dim;
-        const int64_t src = int64_t(t) * dim;
-        for (int d = lane; d < dim; d += 32) {
-            const float v = keys[src + d];
-            raw[dst + d] = v;
-            if (host_raw) host_raw[int64_t(pos + t) * dim + d] = v;
-        }
+    const int pos = *d_pos, end = pos + tokens, total = tokens * dim;
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        const int t = idx / dim, d = idx % dim;
+        const float v = keys[idx];
+        raw[int64_t((pos + t) % ring) * dim + d] = v;
+        if (host_raw) host_raw[int64_t(pos + t) * dim + d] = v;
     }
-    __syncwarp();
+    __syncthreads();
     const int first = pos / ratio, count = end / ratio - first;
-    for (int b = first; b < first + count; ++b) {
-        pool_block(raw, pooled, b, ratio, dim, ring, pring);
+    const int warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
+    for (int b = first + warp; b < first + count; b += nwarps) {
+        pool_block_warp(raw, pooled, b, ratio, dim, ring, pring);
         __syncwarp();
         norm_rope_block(pooled, weight, normalized, b, ratio, dim, rotary, theta, epsilon, tab, pring);
         __syncwarp();
@@ -1298,7 +1296,7 @@ void QsaRawKeyCache::append_norm_dpos(const float * keys, int tokens, const floa
     float * host_dev = nullptr;
     if (host_raw_) ck(cudaHostGetDevicePointer(reinterpret_cast<void **>(&host_dev), host_raw_, 0));
     const float2 * tab = fn_rope_positions(int64_t(max_pos) + tokens, rotary, theta, stream);
-    qsa_append_norm_dpos_k<<<1, 32, 0, stream>>>(keys, raw_, host_dev, pooled_, weight, normalized_, d_pos, tokens,
+    qsa_append_norm_dpos_k<<<1, 256, 0, stream>>>(keys, raw_, host_dev, pooled_, weight, normalized_, d_pos, tokens,
                                                  ratio_, dim_, ring_, pooled_ring_, rotary, theta, epsilon, tab);
     ck(cudaPeekAtLastError());
     size_ += tokens;

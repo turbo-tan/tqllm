@@ -14,14 +14,15 @@
 namespace tqllm_cuda {
 namespace {
 
-template <int MAXN, int VPW = 4>
+template <int MAXN, int VPW = 4, bool TREE = false>
 __device__ __forceinline__ void gdn_fused_body(
     const float * __restrict__ qkv, const float * __restrict__ history, const float * __restrict__ conv_w,
     float * __restrict__ next_history, float * __restrict__ conv_out,
     const float * __restrict__ alpha, const float * __restrict__ beta,
     const float * __restrict__ neg_a, const float * __restrict__ bias,
     const float * __restrict__ state, float * __restrict__ next_state, float * __restrict__ out,
-    int kh, int vh, int n, float eps, bool state_f16, bool grouped) {
+    int kh, int vh, int n, float eps, bool state_f16, bool grouped,
+    const int * __restrict__ d_par = nullptr) {
     constexpr int D = 128, VCHUNK = 4 * VPW;
     const int head = int(blockIdx.x), v0 = int(blockIdx.y) * VCHUNK;
     const int key_head = gdn_key_head(head, kh, vh, grouped);
@@ -33,6 +34,11 @@ __device__ __forceinline__ void gdn_fused_body(
     __shared__ float sm_v[MAXN][VCHUNK];
     __shared__ float sm_decay[MAXN];
     __shared__ float sm_beta[MAXN];
+    __shared__ int spar[TREE ? MAXN : 1];
+    if constexpr (TREE) {
+        if (tid < n) spar[tid] = d_par[tid];
+        __syncthreads();
+    }
 
     auto conv_ch = [&](int ch, float * dst, int dst_stride, bool write_global) {
         const float * cw = conv_w + int64_t(ch) * 4;
@@ -41,16 +47,30 @@ __device__ __forceinline__ void gdn_fused_body(
         for (int k = 0; k < 3; ++k) vals[k] = __ldg(history + int64_t(k) * channels + ch);
         for (int t = 0; t < n; ++t) vals[3 + t] = __ldg(qkv + int64_t(t) * channels + ch);
         for (int t = 0; t < n; ++t) {
-            float sum = __fmul_rn(vals[t + 0], w0);
-            sum = __fadd_rn(sum, __fmul_rn(vals[t + 1], w1));
-            sum = __fadd_rn(sum, __fmul_rn(vals[t + 2], w2));
-            sum = __fadd_rn(sum, __fmul_rn(vals[t + 3], w3));
+            float v0c, v1c, v2c, v3c;
+            if constexpr (TREE) {
+                const int p1 = spar[t];
+                const int p2 = p1 >= 0 ? spar[p1] : -1;
+                const int p3 = p2 >= 0 ? spar[p2] : -1;
+                v3c = vals[3 + t];
+                v2c = p1 >= 0 ? vals[3 + p1] : vals[2];
+                v1c = p2 >= 0 ? vals[3 + p2] : (p1 >= 0 ? vals[2] : vals[1]);
+                v0c = p3 >= 0 ? vals[3 + p3] : (p2 >= 0 ? vals[2] : (p1 >= 0 ? vals[1] : vals[0]));
+            } else {
+                v0c = vals[t + 0]; v1c = vals[t + 1]; v2c = vals[t + 2]; v3c = vals[t + 3];
+            }
+            float sum = __fmul_rn(v0c, w0);
+            sum = __fadd_rn(sum, __fmul_rn(v1c, w1));
+            sum = __fadd_rn(sum, __fmul_rn(v2c, w2));
+            sum = __fadd_rn(sum, __fmul_rn(v3c, w3));
             const float s = sum / (1.f + expf(-sum));
             dst[t * dst_stride] = s;
             if (conv_out && write_global) conv_out[int64_t(t) * channels + ch] = s;
         }
-        if (write_global) {
-            for (int k = 0; k < 3; ++k) next_history[int64_t(k) * channels + ch] = vals[n + k];
+        if constexpr (!TREE) {
+            if (write_global) {
+                for (int k = 0; k < 3; ++k) next_history[int64_t(k) * channels + ch] = vals[n + k];
+            }
         }
     };
 
@@ -98,7 +118,7 @@ __device__ __forceinline__ void gdn_fused_body(
 #pragma unroll
         for (int r = 0; r < 4; ++r) column[v][r] = gdn_ld(state, base + r * 32 + lane, state_f16);
     }
-    for (int t = 0; t < n; ++t) {
+    auto step_tok = [&](int t, bool write_out) {
         float q[4], k[4], memory[VPW];
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
@@ -131,28 +151,54 @@ __device__ __forceinline__ void gdn_fused_body(
 #pragma unroll
             for (int v = 0; v < VPW; ++v) result[v] += __shfl_xor_sync(0xffffffffu, result[v], d);
         }
-        if (!lane) {
+        if (write_out && !lane) {
 #pragma unroll
             for (int v = 0; v < VPW; ++v) out[(int64_t(t) * vh + head) * D + value0 + v] = result[v];
         }
-    }
+    };
+    if constexpr (TREE) {
+        __shared__ float S0[4][VPW][4][32];
+        step_tok(0, true);
 #pragma unroll
-    for (int v = 0; v < VPW; ++v) {
-        const int64_t base = (int64_t(head) * D + value0 + v) * D;
+        for (int v = 0; v < VPW; ++v)
 #pragma unroll
-        for (int r = 0; r < 4; ++r) gdn_st(next_state, base + r * 32 + lane, column[v][r], state_f16);
+            for (int r = 0; r < 4; ++r) S0[warp][v][r][lane] = column[v][r];
+        int prev = 0;
+        for (int nd = 1; nd < n; ++nd) {
+            const int p = spar[nd];
+            if (p != prev) {
+#pragma unroll
+                for (int v = 0; v < VPW; ++v)
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) column[v][r] = S0[warp][v][r][lane];
+                int path[MAXN], plen = 0;
+                for (int a = p; a > 0; a = spar[a]) path[plen++] = a;
+                for (int qi = plen - 1; qi >= 0; --qi) step_tok(path[qi], false);
+            }
+            step_tok(nd, true);
+            prev = nd;
+        }
+    } else {
+        for (int t = 0; t < n; ++t) step_tok(t, true);
+#pragma unroll
+        for (int v = 0; v < VPW; ++v) {
+            const int64_t base = (int64_t(head) * D + value0 + v) * D;
+#pragma unroll
+            for (int r = 0; r < 4; ++r) gdn_st(next_state, base + r * 32 + lane, column[v][r], state_f16);
+        }
     }
 }
 
-template <int MAXN>
+template <int MAXN, bool TREE = false>
 __global__ void __launch_bounds__(128) fn_gdn_fused_decode_k(
     const float * __restrict__ qkv, const float * __restrict__ history, const float * __restrict__ conv_w,
     float * __restrict__ next_history, float * __restrict__ conv_out,
     const float * __restrict__ alpha, const float * __restrict__ beta,
     const float * __restrict__ neg_a, const float * __restrict__ bias,
     const float * __restrict__ state, float * __restrict__ next_state, float * __restrict__ out,
-    int kh, int vh, int n, float eps, bool state_f16, bool grouped) {
-    gdn_fused_body<MAXN, 4>(qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16, grouped);
+    int kh, int vh, int n, float eps, bool state_f16, bool grouped,
+    const int * __restrict__ d_par = nullptr) {
+    gdn_fused_body<MAXN, 4, TREE>(qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16, grouped, d_par);
 }
 
 template <int MAXN, int VPW>
@@ -640,20 +686,29 @@ __global__ void __launch_bounds__(256) fn_gdn_seq_k(const float * qk, const floa
 void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w, float * next_history, float * conv_out,
                   const float * alpha, const float * beta, const float * neg_a, const float * bias,
                   const float * state, float * next_state, float * out,
-                  int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16, bool grouped) {
+                  int kh, int vh, int dim, int n, float eps, cudaStream_t s, bool state_f16, bool grouped,
+                  const int * d_par) {
     if (kh <= 0 || vh <= 0 || vh % kh || dim != 128 || n <= 0 || n > 16 || vh > 65535 ||
-        !std::isfinite(eps) || eps <= 0.f || !qkv || !history || !conv_w || !next_history ||
-        !alpha || !beta || !neg_a || !bias || !state || !next_state || !out ||
-        next_history == history || next_state == state)
+        !std::isfinite(eps) || eps <= 0.f || !qkv || !history || !conv_w ||
+        !alpha || !beta || !neg_a || !bias || !state || !out ||
+        (!d_par && (!next_history || !next_state || next_history == history || next_state == state)))
         throw std::invalid_argument("fn_gdn_fused: invalid shape, pointer, or buffer alias");
     const dim3 grid(unsigned(vh), unsigned(dim / 16));
     const dim3 block(32, 4);
-    if (n <= 8)
-        fn_gdn_fused_decode_k<8><<<grid, block, 0, s>>>(
+    if (d_par) {
+        if (n <= 8)
+            fn_gdn_fused_decode_k<8, true><<<grid, block, 0, s>>>(
+                qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16, grouped, d_par);
+        else
+            fn_gdn_fused_decode_k<16, true><<<grid, block, 0, s>>>(
+                qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16, grouped, d_par);
+    } else if (n <= 8) {
+        fn_gdn_fused_decode_k<8, false><<<grid, block, 0, s>>>(
             qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16, grouped);
-    else
-        fn_gdn_fused_decode_k<16><<<grid, block, 0, s>>>(
+    } else {
+        fn_gdn_fused_decode_k<16, false><<<grid, block, 0, s>>>(
             qkv, history, conv_w, next_history, conv_out, alpha, beta, neg_a, bias, state, next_state, out, kh, vh, n, eps, state_f16, grouped);
+    }
     const cudaError_t err = cudaPeekAtLastError();
     if (err != cudaSuccess) throw std::runtime_error(cudaGetErrorString(err));
 }

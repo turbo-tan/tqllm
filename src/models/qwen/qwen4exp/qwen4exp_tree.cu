@@ -65,7 +65,6 @@ __global__ void fn_gdn_tree_main_k(const float * qkv, const float * qk, const fl
         for (int r = 0; r < pieces; ++r) {
             const float val = gdn_ld(state, base + r * 32 + lane, state_f16);
             column[v][r] = val;
-            S0[threadIdx.y][v][r][lane] = val;
         }
     }
     __syncthreads();
@@ -97,15 +96,20 @@ __global__ void fn_gdn_tree_main_k(const float * qkv, const float * qk, const fl
             for (int v = 0; v < VPW; ++v) out[(int64_t(t) * vh + head) * dim + value0 + v] = result[v];
     };
 
-    int prev = -1;
-    for (int nd = 0; nd < n; ++nd) {
+    step_tok(0, true);
+    for (int v = 0; v < VPW; ++v)
+        for (int r = 0; r < pieces; ++r)
+            S0[threadIdx.y][v][r][lane] = column[v][r];
+    __syncthreads();
+    int prev = 0;
+    for (int nd = 1; nd < n; ++nd) {
         const int p = spar[nd];
         if (p != prev) {
             for (int v = 0; v < VPW; ++v)
                 for (int r = 0; r < pieces; ++r)
                     column[v][r] = S0[threadIdx.y][v][r][lane];
             int path[kTreeMaxN], plen = 0;
-            for (int a = p; a >= 0; a = spar[a]) path[plen++] = a;
+            for (int a = p; a > 0; a = spar[a]) path[plen++] = a;
             for (int q_idx = plen - 1; q_idx >= 0; --q_idx)
                 step_tok(path[q_idx], false);
         }

@@ -806,7 +806,7 @@ if(TQLLM_CUDA)
   # the Flash-Next engine (src/models/qwen/qwen4exp/fn_*): served by tqserve; tqfn-pack writes its packed experts file
   if(TQLLM_MODEL_FLASHNEXT)
   add_library(tqllm-flashnext OBJECT src/models/qwen/qwen4exp/fn_layer_forward.cpp src/models/qwen/qwen4exp/fn_prefill.cpp
-              src/models/qwen/qwen4exp/fn_step.cpp src/models/qwen/qwen4exp/fn_mtp.cpp
+              src/models/qwen/qwen4exp/fn_step.cpp src/models/qwen/qwen4exp/fn_step_multi.cpp src/models/qwen/qwen4exp/fn_mtp.cpp
               src/models/qwen/qwen4exp/fn_loop.cpp src/models/qwen/qwen4exp/fn_loop_cuda.cu)
   set_target_properties(tqllm-flashnext PROPERTIES CUDA_STANDARD 20)
   target_include_directories(tqllm-flashnext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

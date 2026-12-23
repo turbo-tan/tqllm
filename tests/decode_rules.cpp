@@ -834,6 +834,9 @@ int main() {
             check(!layer_takes_waves(fit48, 16, 8, 64, true), "wide MTP verify block (<=64 distinct on 64-slot bank) keeps split path");
         }
         check(!device_maps(4, 10, 512, 512, false) && device_maps(1, 10, 512, 512, false), "prompt chunks keep the host maps");
+        check(device_maps(16, 8, 256, 256, false, true, true) && device_maps(128, 8, 256, 256, false, true, true) &&
+              !device_maps(129, 8, 256, 256, false, true, true),
+              "fast_short enables device maps for short prompt chunks <= 128 rows");
         check(!device_maps(graph_rows_max(10) + 1, 10, 512, 512, true), "past 1024 assignments with dedup: host maps");
         check(device_maps(kBatchRowsMax, 8, 512, 512, true, false) && !device_maps(kBatchRowsMax + 1, 8, 512, 512, true, false),
               "without dedup: device maps reach kBatchRowsMax");
@@ -1181,11 +1184,11 @@ int main() {
     {   // --turn-chunks fast: plain chunks from the read's start, cut at the kept message start; short pieces in decode steps
         auto pieces = [](int from, int P, int ch, int kept) {
             std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_fast_piece_end(from, b, P, ch, kept)); return e; };
-        // 33K in 200 short messages, the generation prompt at 32990: two grid chunks and the rest, then 8-row steps
+        // 33K in 200 short messages, the generation prompt at 32990: two grid chunks and the rest, then 64-row steps
         check(pieces(0, 32999, 16384, 32990) == std::vector<int>({16384, 32768, 32990, 32999}),
               "200 messages: 16K chunks over the message starts, cut at the kept start, the generation prompt whole");
-        check(pieces(32990, 33040, 16384, 33030) == std::vector<int>({32998, 33006, 33014, 33022, 33030, 33038, 33040}),
-              "a short follow-up: decode steps, no plan");
+        check(pieces(32990, 33040, 16384, 33030) == std::vector<int>({33030, 33040}),
+              "a short follow-up: 64-row fast steps, no plan");
         check(pieces(0, 1000, 256, 0) == std::vector<int>({256, 512, 768, 1000}), "no kept start: the plain grid");
         check(turn_fast_has_long(0, 32999, 32990) && !turn_fast_has_long(32990, 33040, 33030) && turn_fast_has_long(100, 500, 0) &&
               turn_fast_has_long(0, 400, 300) && !turn_fast_has_long(0, 400, 200), "a layer-major piece when a part has kTurnShort tokens or more");

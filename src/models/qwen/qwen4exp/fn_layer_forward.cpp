@@ -176,7 +176,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                (c.expert_ff % 16) == 0 && (h % 16) == 0;
     };
     const int * full_slots = nullptr;
-    if (!sink && !cp.rt.hot_map && cache.slots(layer) >= c.experts && (spec || n == 1)) {
+    if (!sink && !cp.rt.hot_map && cache.slots(layer) >= c.experts && (spec || n == 1 || (!cp.run.exact && n <= 128))) {
         struct Table { std::vector<int> host; std::unique_ptr<Device<int>> dev; };
         static std::map<std::pair<const MixedExpertCache *, int>, Table> tables;
         static std::vector<int> slot_of;
@@ -185,7 +185,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             const bool need_dedup = n > 1 && n <= tqllm::flashnext::graph_rows_max(c.topk) &&
                                     !wants_grouped(mg, mu, md) && !wants_fp16_grouped(mg, mu, md) &&
                                     (mg.fmt->has_expert_dedup() || mu.fmt->has_expert_dedup() || md.fmt->has_expert_dedup());
-            if (tqllm::flashnext::device_maps(n, c.topk, cache.slots(layer), c.experts, spec, need_dedup) &&
+            if (tqllm::flashnext::device_maps(n, c.topk, cache.slots(layer), c.experts, spec, need_dedup, !cp.run.exact) &&
                 mg.fmt->has_expert_matvec() && mu.fmt->has_expert_matvec() && md.fmt->has_expert_matvec()) {
                 auto & t = tables[{&cache, layer}];
                 if (t.host != slot_of) { PersistentAlloc keep; t.dev = std::make_unique<Device<int>>(slot_of.size()); t.dev->put(slot_of); t.host = slot_of; }
@@ -200,7 +200,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // resident), so the output stays the same either way.
     tqllm::ExpertParallel * const ep = cp.run.experts && cp.run.experts->rank() == 0 && layer < c.layers ? cp.run.experts.get() : nullptr;
     const bool ep_on = ep && ep->before_layer(layer, n, full_slots != nullptr) == tqllm::EpCall::Exchange;
-    const bool side = tqllm::flashnext::side_branches(full_slots != nullptr, segs != nullptr, sink != nullptr, ep_on);
+    const bool side = n <= 64 && tqllm::flashnext::side_branches(full_slots != nullptr, segs != nullptr, sink != nullptr, ep_on);
     SideBranch * const branch = side ? &SideBranch::get() : nullptr;  // made before a capture starts
     bool capturing = false;
     // several sequences (segs) only when the maps are built on the device: their split path waits on the routed ids per layer

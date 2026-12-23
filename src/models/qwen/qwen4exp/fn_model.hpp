@@ -896,7 +896,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
                                         HostPrep * prepared = nullptr, bool greedy_head = false, int run_passes = -1);
     std::vector<int> self_draft(int first_token, int count, int draft_passes = 1);
     std::unique_ptr<Device<float>> step_tree(const std::vector<int> & tokens, const std::vector<int> & parents,
-                                             const std::vector<int> & depths);
+                                             const std::vector<int> & depths, bool greedy_head = false);
     // Layer-outer prefill of consecutive chunks (each of 256+ tokens, in prompt order; experts read from the GGUF on
     // demand): every layer runs over all chunks before the next layer starts, so a layer's streamed experts are read once
     // per prompt instead of once per chunk (a 16K chunk streamed ~24 GB from a SATA drive). The same (layer, chunk) calls
@@ -923,7 +923,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     void accept_overlapped(int m);
     void join_accept() { if (accept_pending) { ck(cudaStreamWaitEvent(cudaStreamPerThread, accept_done, 0)); accept_pending = false; } }
     // Keep the tree path nodes `path` (`path[0] == 0`, strictly increasing): compact KV/saves and replay carried states.
-    void accept_tree(const std::vector<int> & path, const std::vector<int> & tree_tokens = {});
+    void accept_tree(const std::vector<int> & path, const std::vector<int> & tree_tokens = {}, bool overlapped = false);
     // accept for several sequences of one batched verify: every row copy in one launch and, per GDN layer, one replay for
     // all sequences that rolled back (the same bits as accept per sequence)
     static void accept_multi(const std::vector<std::pair<DecodeModel *, int>> & accepts, bool overlapped = false);

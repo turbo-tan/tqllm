@@ -328,8 +328,8 @@ inline bool attention_multi_fits(int rows, int heads, int dim, int longest) {
 // its end) when its bank holds every expert: rows up to graph_rows_max, whatever the slot count. Bounding the assignments
 // by the bank's slots as well stopped a 512-slot top-10 bank at 51 rows (np 18-21 at 3 rows, np 26-32 at 2 ran eager
 // with a readback per layer).
-inline bool device_maps(int n, int topk, int bank_slots, int experts, bool spec, bool need_dedup = true) {
-    return bank_slots >= experts && (spec || n == 1) && (!need_dedup ? n <= kBatchRowsMax : n <= graph_rows_max(topk));
+inline bool device_maps(int n, int topk, int bank_slots, int experts, bool spec, bool need_dedup = true, bool fast_short = false) {
+    return bank_slots >= experts && (spec || n == 1 || (fast_short && n <= 128)) && (!need_dedup ? n <= kBatchRowsMax : n <= graph_rows_max(topk));
 }
 // A one-sequence decode / verify layer whose maps are built on the device (every expert resident, no host wait in the layer)
 // runs the work that only reads the layer's inputs on a parallel branch (fn_runtime.hpp SideBranch): the shared expert beside

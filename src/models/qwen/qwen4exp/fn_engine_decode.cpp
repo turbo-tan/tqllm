@@ -278,6 +278,8 @@ bool FlashNextEngine::spec_advance() try {
     const int dflash_want = dfl && head
         ? std::min(S().req_drafts_ > 0 ? S().req_drafts_ : (drafts > 0 ? drafts : f_.drafter->block() - 1), f_.drafter->block() - 1)
         : 0;
+    const bool greedy_head = head && S().temp_ <= 0.f &&
+        tqllm::flashnext::split_greedy_head_ok(bool(run.split), run.head_only, run.split ? run.split->world() : 1);
     const bool use_tree = dfl_on && dfl && head && !run.split && run.tree && dfl_tree_cfg &&
                           !dflash_use_dcut(f_.slots >= f_.cp->config.experts) && dflash_want > 1;
     if (use_tree) {
@@ -311,11 +313,20 @@ bool FlashNextEngine::spec_advance() try {
             if (tree_par[i] != int(i) - 1) { is_chain = false; break; }
         ph.mark("drafted");
         ph.mark("blocked");
+        auto pick_or_greedy = [&](const float * rp, const std::vector<int> * chain_dr) {
+            if (greedy_head && S().model_->last_step_head_done) {
+                ck(cudaStreamSynchronize(cudaStreamPerThread));
+                std::vector<int> out(tree_toks.size());
+                for (size_t i = 0; i < tree_toks.size(); ++i) out[i] = int(S().model_->full_graphs.h_verify_ids[i]);
+                return out;
+            }
+            return pick(rp, int(tree_toks.size()), tree_toks.data(), int64_t(S().out_.size()), chain_dr);
+        };
         if (is_chain) {
-            auto rows = S().model_->step(tree_toks);
+            auto rows = S().model_->step(tree_toks, nullptr, nullptr, greedy_head);
             ph.mark("trunk");
             const std::vector<int> chain_drafts(tree_toks.begin() + 1, tree_toks.end());
-            std::vector<int> v = pick(rows->p, int(tree_toks.size()), tree_toks.data(), int64_t(S().out_.size()), &chain_drafts);
+            std::vector<int> v = pick_or_greedy(rows->p, &chain_drafts);
             ph.mark("picked");
             int m = 1;
             while (m < int(tree_toks.size()) && v[size_t(m - 1)] == tree_toks[size_t(m)]) ++m;
@@ -326,16 +337,17 @@ bool FlashNextEngine::spec_advance() try {
                 if (is_eos(v[size_t(i)])) { m = i + 1; break; }
             }
             m = committed_rows(m, int(S().out_.size()) - int(out0));
-            S().model_->accept(m);
+            if (head && (!run.split || run.head_only)) S().model_->accept_overlapped(m); else S().model_->accept(m);
             count_step(S(), tree_toks.size() - 1, m);
             ph.mark("accepted");
             f_.drafter->inject(f_.dfl_feat->p, m, pos0);
+            if (int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back())) S().model_->join_accept();
             trace_step(1, int(tree_toks.size() - 1), {{S().out_.size(), std::vector<int>(v.begin(), v.begin() + m)}}, {-1});
             ph.mark("catchup");
         } else {
-            auto rows = S().model_->step_tree(tree_toks, tree_par, tree_dep);
+            auto rows = S().model_->step_tree(tree_toks, tree_par, tree_dep, greedy_head);
             ph.mark("trunk");
-            std::vector<int> v = pick(rows->p, int(tree_toks.size()));
+            std::vector<int> v = pick_or_greedy(rows->p, nullptr);
             ph.mark("picked");
             std::vector<int> path{0};
             for (int node = 0;;) {
@@ -359,10 +371,11 @@ bool FlashNextEngine::spec_advance() try {
             }
             m = committed_rows(m, int(S().out_.size()) - int(out0));
             path.resize(size_t(m));
-            S().model_->accept_tree(path, tree_toks);
+            S().model_->accept_tree(path, tree_toks, head && (!run.split || run.head_only));
             count_step(S(), tree_toks.size() - 1, m);
             ph.mark("accepted");
             f_.drafter->inject(f_.dfl_feat->p, m, pos0);
+            if (int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back())) S().model_->join_accept();
             trace_step(1, int(tree_toks.size() - 1), {{S().out_.size(), committed_toks}}, {-1});
             ph.mark("catchup");
         }
@@ -480,8 +493,8 @@ bool FlashNextEngine::spec_advance() try {
         if (dfl_on && head) drafter_done(S().pick_, which, m, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) { S().out_.push_back(v[i]); if (is_eos(v[i])) { m = i + 1; break; } }
         m = committed_rows(m, int(S().out_.size()) - int(out0));  // a max_tokens cut keeps the state at the output's end
-        // one sequence, MTP catch-up next: the state commit runs beside it (joined after the catch-up)
-        const bool side_accept = head && mtp_on && !dfl_on && !run.self_spec && (!run.split || run.head_only);
+        // one sequence, MTP or DFlash2 catch-up next: the state commit runs beside it
+        const bool side_accept = head && (mtp_on || dfl_on) && !run.self_spec && (!run.split || run.head_only);
         if (side_accept) S().model_->accept_overlapped(m); else S().model_->accept(m);
         count_step(S(), dr.size(), m);
         if (copy_step)
@@ -504,7 +517,7 @@ bool FlashNextEngine::spec_advance() try {
             if (done_now || !S().model_->mtp_batch_async(acc_toks, S().model_->res_keep->p))
                 S().d1_ = S().model_->mtp_batch(acc_toks, S().model_->res_keep->p);
         }
-        if (!S().model_->mtp_pending) S().model_->join_accept();
+        if (!S().model_->mtp_pending && (!dfl_on || done_now)) S().model_->join_accept();
         ph.mark("catchup");
     }
     S().last_step_misses_ = f_.cache ? (f_.cache->stats().misses - step_misses0) : 0;

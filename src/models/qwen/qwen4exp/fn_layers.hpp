@@ -187,7 +187,9 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
     if (!carry) ck(cudaMemsetAsync(state.p, 0, state.count * sizeof(float), nullptr));
     if (carry && !carry->state2) { PersistentAlloc keep; carry->state2 = std::make_unique<Device<float>>(state_words); }
     float * state_out = carry ? carry->state2->p : next_state.p;
-    const bool fused_gdn = gdn_fused_enabled() && !d_par && !fixtures && (!pre || !pre->defer) && !half_io && taps == 4 && dim == 128 && n >= 1 && n <= 16 && (vh % kh == 0);
+    const bool fused_gdn = gdn_fused_enabled() && (!d_par || (carry && !checkpoint.gdn_grouped_heads)) &&
+                           !fixtures && (!pre || !pre->defer) && !half_io && taps == 4 && dim == 128 &&
+                           n >= 1 && n <= 16 && (vh % kh == 0);
     if (fused_gdn) {
         if (save_spec) {
             PersistentAlloc keep;
@@ -203,7 +205,7 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
         }
         const float * state_in = carry ? carry->state->p : state.p;
         if (branch) branch->join();
-        if (pre && pre->fused_defer && carry) {
+        if (pre && pre->fused_defer && carry && !d_par) {
             auto & fd = *pre->fused_defer;
             require(fd.count < tqllm_cuda::GdnFusedSeqs::kMax, "GDN fused: too many sequences in one batch");
             fd.off[fd.count] = pre->off; fd.n[fd.count] = n; fd.f16 = state_f16;
@@ -214,9 +216,10 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
             std::swap(carry->history, carry->history2); std::swap(carry->state, carry->state2);
             return;
         }
-        tqllm_cuda::fn_gdn_fused(qkv.p, carry ? carry->history->p : history.p, conv_weights, hist_out,
-                                 save_spec ? carry->conv_saved->p : (direct ? convolved.p : nullptr), a.p, b.p, neg_a, bias, state_in, state_out,
-                                 out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16, checkpoint.gdn_grouped_heads);
+        tqllm_cuda::fn_gdn_fused(qkv.p, carry ? carry->history->p : history.p, conv_weights, d_par ? nullptr : hist_out,
+                                 save_spec ? carry->conv_saved->p : (direct ? convolved.p : nullptr), a.p, b.p, neg_a, bias, state_in,
+                                 d_par ? nullptr : state_out, out.p, kh, vh, dim, n, float(checkpoint.epsilon), nullptr, state_f16,
+                                 checkpoint.gdn_grouped_heads, d_par);
         if (carry) { std::swap(carry->history, carry->history2); std::swap(carry->state, carry->state2); }
     } else {
         if (pre && pre->conv_defer && carry && !d_par && !half_io && taps == 4 && (channels & 3) == 0) {
