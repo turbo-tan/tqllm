@@ -248,4 +248,54 @@ void qsa27_select(const float * q, const float * blocks, uint32_t * bits, int32_
     ck(cudaPeekAtLastError());
 }
 
+namespace {
+// Share of a row's dense attention (softmax over keys 0 .. qpos, row 0 of the block) that falls on its selected keys,
+// on the other keys below the split point and on the dense tail: out [heads][3]. A check of the indexer wiring, not a
+// decode path.
+__global__ void __launch_bounds__(256) attn_qsa_mass_k(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const int32_t * sel,
+                                                       const int * dseq0, int heads, int kvheads, float scale, float * out) {
+    constexpr int DIM = 256;  // K/V head_dim; PICK, BLK: the indexer's
+    constexpr int WORDS = 2048;  // 65,536 blocks
+    __shared__ unsigned bitmap[WORDS];
+    __shared__ float red[256], sums[3];
+    const int h = blockIdx.x, t = threadIdx.x, kh = h / (heads / kvheads);
+    const int qpos = *dseq0 - 1, split = tq_split_point(qpos);
+    for (int i = t; i < WORDS; i += 256) bitmap[i] = 0u;
+    if (t < 3) sums[t] = 0.f;
+    __syncthreads();
+    for (int i = t; i < PICK; i += 256)
+        if (sel[i] >= 0 && sel[i] < WORDS * 32) atomicOr(&bitmap[sel[i] >> 5], 1u << (sel[i] & 31));
+    __syncthreads();
+    auto score = [&](int key) {
+        const __nv_bfloat16 * qr = q + int64_t(h) * DIM, * kr = kc + (int64_t(key) * kvheads + kh) * DIM;
+        float s = 0.f;
+        for (int d = 0; d < DIM; ++d) s = fmaf(__bfloat162float(qr[d]), __bfloat162float(kr[d]), s);
+        return s * scale;
+    };
+    float m = -CUDART_INF_F;
+    for (int key = t; key <= qpos; key += 256) m = fmaxf(m, score(key));
+    red[t] = m;
+    __syncthreads();
+    for (int o = 128; o; o >>= 1) {
+        if (t < o) red[t] = fmaxf(red[t], red[t + o]);
+        __syncthreads();
+    }
+    m = red[0];
+    float a[3] = {0.f, 0.f, 0.f};
+    for (int key = t; key <= qpos; key += 256) {
+        const float e = __expf(score(key) - m);
+        const int b = key / BLK;
+        a[key >= split ? 2 : (bitmap[b >> 5] >> (b & 31)) & 1u ? 0 : 1] += e;
+    }
+    for (int i = 0; i < 3; ++i) atomicAdd(&sums[i], a[i]);
+    __syncthreads();
+    if (t < 3) out[h * 3 + t] = sums[t];
+}
+}  // namespace
+
+void attention_qsa_mass(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const int32_t * sel, const int * dseq0, int h,
+                        int kh, float scale, float * out, cudaStream_t s) {
+    attn_qsa_mass_k<<<h, 256, 0, s>>>(q, kc, sel, dseq0, h, kh, scale, out);
+}
+
 }  // namespace tqllm_cuda

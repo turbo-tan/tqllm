@@ -86,6 +86,7 @@ struct MockConfig {
 
     std::function<void(int slot, int chunk_idx)> on_prefill_chunk;
     std::function<void(int slot)> on_decode_step;
+    uint32_t forced_first_tok = UINT32_MAX;
 
     int abort_count[4] = {};
     int first_hook_calls = 0;
@@ -182,7 +183,7 @@ public:
             }
             st.r_lp.push_back(std::move(row));
         }
-        st.tok = uint32_t(seed % 26u);
+        st.tok = (cfg_.forced_first_tok != UINT32_MAX) ? cfg_.forced_first_tok : uint32_t(seed % 26u);
         st.done = (st.count == 0);
         if (!st.done) st.out.push_back(st.tok);
         if (hook_) {
@@ -803,6 +804,147 @@ int main() {
             std::lock_guard<std::mutex> lk(cfg.mu);
             check(cfg.continuations == std::vector<int>({1, 2, 0}),
                   "test 7: final end_budget calls set_continuation(0) on engine thread");
+        }
+    }
+
+    // Test 8 (PR #435): Bounded drain token budget while decoding + immediate 1-token / EOG finish inside drain.
+    {
+        // 8a: With a slot actively decoding, queued short prefills respect the 2048-token tick budget and yield for decode steps.
+        MockConfig cfg;
+        cfg.chunked_enabled = true;
+        cfg.chunk_sz = 2048;
+        cfg.slots = 6;
+        g_cfg = &cfg;
+
+        std::mutex step_mu;
+        std::condition_variable step_cv;
+        int d0_steps = 0;
+        bool queued_ready = false;
+        cfg.on_decode_step = [&](int slot) {
+            if (slot != 0) return;
+            std::unique_lock<std::mutex> lk(step_mu);
+            ++d0_steps;
+            step_cv.notify_all();
+            if (d0_steps == 1) step_cv.wait(lk, [&] { return queued_ready; });
+        };
+
+        tqllm::Model model("scheduler-chunked.fixture", "", 4096, 6);
+        tqserve::Scheduler sched(tok, model, 4096);
+        sched.set_limit(6);
+
+        tqserve::ChatRequest r0;
+        r0.chat = false; r0.prompt_ids = make_prompt(64, 1); r0.max_tokens = 6; r0.return_token_ids = true;
+        auto f0 = std::async(std::launch::async, [&] { return sched.submit(r0); });
+        {
+            std::unique_lock<std::mutex> lk(step_mu);
+            step_cv.wait(lk, [&] { return d0_steps >= 1; });
+        }
+        std::vector<std::future<tqserve::DecodeResult>> f_pending;
+        for (int i = 0; i < 4; ++i) {
+            tqserve::ChatRequest rp;
+            rp.chat = false; rp.prompt_ids = make_prompt(1024, uint32_t(2 + i)); rp.max_tokens = 2; rp.return_token_ids = true;
+            f_pending.push_back(std::async(std::launch::async, [&, rp] { return sched.submit(rp); }));
+        }
+        // Wait until all 4 pending jobs enter active_/queue_ before unblocking slot 0's first decode step.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline &&
+               sched.status_json().find("\"queued\":4") == std::string::npos &&
+               sched.status_json().find("\"busy\":5") == std::string::npos) {
+            std::this_thread::yield();
+        }
+        {
+            std::lock_guard<std::mutex> lk(step_mu);
+            queued_ready = true;
+            step_cv.notify_all();
+        }
+        check(f0.get().error.empty(), "test 8a: decoding slot completes");
+        for (auto & f : f_pending) check(f.get().error.empty(), "test 8a: pending slot completes");
+
+        std::lock_guard<std::mutex> lk(cfg.mu);
+        int prefills_since_d0 = 0;
+        bool saw_d0_before_all_prefills = false;
+        int prefills_seen = 0;
+        for (const auto & ev : cfg.events) {
+            if (ev.size() == 2 && ev[0] == 'P' && ev[1] != '0') {
+                ++prefills_seen;
+                ++prefills_since_d0;
+            } else if (!ev.empty() && ev.find('0') != std::string::npos && (ev[0] == 'D' || ev[0] == 'B')) {
+                if (prefills_seen > 0 && prefills_seen < 4) saw_d0_before_all_prefills = true;
+                check(prefills_since_d0 <= 2, "test 8a: at most 2 x 1024-token prefills (<=2048 tokens) run between decode steps");
+                prefills_since_d0 = 0;
+            }
+        }
+        check(saw_d0_before_all_prefills, "test 8a: running decode steps before draining all 4 x 1024 pending prefills");
+    }
+    {
+        // 8b: One-token (max_tokens=1) and immediate-EOG answers finish inside the drain instead of waiting for later prefills.
+        for (int mode = 0; mode < 2; ++mode) {
+            MockConfig cfg;
+            cfg.chunked_enabled = true;
+            cfg.chunk_sz = 2048;
+            cfg.slots = 5;
+            if (mode == 1) cfg.forced_first_tok = kMockEos;
+            g_cfg = &cfg;
+
+            std::mutex start_mu;
+            std::condition_variable start_cv;
+            bool prep_in_decode = false;
+            bool release_prep = false;
+            int batch_prefills = 0;
+            bool first_finished_before_second_prefill = false;
+            tqserve::Scheduler * sched_ptr = nullptr;
+            cfg.on_decode_step = [&](int) {
+                std::unique_lock<std::mutex> lk(start_mu);
+                prep_in_decode = true;
+                start_cv.notify_all();
+                start_cv.wait(lk, [&] { return release_prep; });
+            };
+            cfg.on_prefill_chunk = [&](int, int) {
+                std::unique_lock<std::mutex> lk(start_mu);
+                if (!release_prep) return;  // ignore prep's prefill
+                ++batch_prefills;
+                if (batch_prefills == 2 && sched_ptr && sched_ptr->status_json().find("\"busy\":3") != std::string::npos) {
+                    first_finished_before_second_prefill = true;
+                }
+            };
+
+            tqllm::Model model("scheduler-chunked.fixture", "", 1024, 5);
+            tqserve::Scheduler sched(tok, model, 1024);
+            sched_ptr = &sched;
+            sched.set_limit(5);
+
+            // Hold the engine thread in prep's decode step while admitting all 4 target requests into the queue.
+            tqserve::ChatRequest prep;
+            prep.chat = false; prep.prompt_ids = make_prompt(16, 1); prep.max_tokens = 2; prep.ignore_eos = true;
+            auto f_prep = std::async(std::launch::async, [&] { return sched.submit(prep); });
+            {
+                std::unique_lock<std::mutex> lk(start_mu);
+                start_cv.wait(lk, [&] { return prep_in_decode; });
+            }
+            // Clear forced_first_tok only after prep finishes if needed; prep sets ignore_eos=true so it always decodes step 1.
+            std::vector<std::future<tqserve::DecodeResult>> batch;
+            for (int i = 0; i < 4; ++i) {
+                tqserve::ChatRequest ri;
+                ri.chat = false; ri.prompt_ids = make_prompt(64, uint32_t(2 + i)); ri.max_tokens = (mode == 0 ? 1u : 8u); ri.return_token_ids = true;
+                batch.push_back(std::async(std::launch::async, [&, ri] { return sched.submit(ri); }));
+            }
+            const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (std::chrono::steady_clock::now() < dl && sched.status_json().find("\"queued\":4") == std::string::npos) {
+                std::this_thread::yield();
+            }
+            {
+                std::lock_guard<std::mutex> lk(start_mu);
+                release_prep = true;
+                start_cv.notify_all();
+            }
+            check(f_prep.get().error.empty(), "test 8b: prep request completes");
+            for (auto & f : batch) {
+                const auto res = f.get();
+                check(res.error.empty() && res.completion_tokens == 1, "test 8b: 1-token/EOG answer produces exactly 1 token");
+            }
+            check(first_finished_before_second_prefill,
+                  mode == 0 ? "test 8b: max_tokens=1 finishes first slot inside drain before second slot prefills"
+                            : "test 8b: immediate EOG finishes first slot inside drain before second slot prefills");
         }
     }
 

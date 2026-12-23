@@ -1,7 +1,7 @@
 // DFlash retrieval window (dflash_retrieve_build): (1) planted far chunks are selected, in ascending order;
 // (2) retrieved keys equal keys RoPE-rotated directly to their new (scratch) positions; (3) when retrieval picks the
 // chunks right before the recent part, attention over the scratch equals windowed attention over the full cache.
-#include "qwen2_kernels.cuh"
+#include "attention_gen.cuh"
 #include "qwen35_kernels.cuh"
 
 #include <cuda_bf16.h>

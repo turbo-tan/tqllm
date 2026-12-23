@@ -1,5 +1,5 @@
 // Multi-query attention with per-query key ranges and an optional sliding window / ring cache (drafters: DFlash2,
-// DSpark), head_dim 128 or 256. Moved from src/models/qwen/qwen35/attention.cu so components (src/spec) can use it.
+// DSpark), head_dim 128 or 256. In core so components (src/spec) can use it.
 #include <cfloat>
 #include <cstdint>
 #include <cuda_bf16.h>

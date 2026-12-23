@@ -7,7 +7,6 @@
 #include "../../models/qwen/qwen35/qwen35_rules.hpp"
 #include "dev_alloc.cuh"
 #include "attn_route.hpp"
-#include "qwen2_kernels.cuh"
 #include "cuda_engines.hpp"
 #include "nlohmann/json.hpp"
 #include "gguf.hpp"

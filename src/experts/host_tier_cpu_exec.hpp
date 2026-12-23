@@ -139,10 +139,12 @@ public:
         alignas(8) unsigned char prev_mask_[128] = {};
     };
 
-    // Launch `asgs` asynchronously on a persistent runner thread (auto-splits into <= kMaxAssign /
-    // <= kMaxTokens waves), accepting FP16 host rows `x_f16` [n_tokens][hidden] and converting only
-    // the distinct tokens referenced by `asgs` in parallel across the worker pool. Caller must keep
-    // `x_f16`, weight blocks, and `out_bf16` alive and call wait_async() before run(), start_async_f16(), or park().
+    // Launch `asgs` asynchronously on a persistent runner thread (auto-splits into <= kMaxTokens per
+    // expert and <= kMaxAssign per wave, keeping uniform X3 K-slice layers in one wave across distinct
+    // experts), accepting FP16 host rows `x_f16` [n_tokens][hidden] and converting only the distinct
+    // tokens referenced by `asgs` in parallel across the worker pool. Every assignment must have a
+    // unique non-negative `out_row`. Caller must keep `x_f16`, weight blocks, and `out_bf16` alive and
+    // call wait_async() before run(), start_async_f16(), or park().
     void start_async_f16(const HostTierCpuLayerDesc & desc, const uint16_t * x_f16, int n_tokens,
                          std::vector<HostTierCpuAssignment> asgs, uint16_t * out_bf16, int max_threads = 0);
     // Wait for an active start_async_f16() call to finish; returns elapsed wall ms and rethrows any error.
@@ -411,6 +413,78 @@ inline int host_tier_x3_nband_chunks(int f_blks, int b_ne, int eff_threads, bool
     int nc = eff_threads / g;
     if (hetero && b_ne > 1 && b_ne == g && nc <= f_blks / 6) nc *= 2;  // 2 waves when b_ne * nc == eff_threads
     return (nc <= f_blks / 3) ? nc : 0;
+}
+
+// Choose K-slice count `ns` in [1, min(max_kslice, n_units / min_unit)] dividing `n_units` to balance
+// `base_items * ns` tasks across `threads` while penalizing extra K-slice reduction/barrier overhead
+// (~1.2% per extra slice) so prime expert counts and 12/16/32-core CPUs avoid 16-64x slice fragmentation.
+inline int host_tier_x3_kslice_count(int n_units, int min_unit, int base_items,
+                                     int threads, int min_items, int max_kslice = 64) noexcept {
+    constexpr double kSliceOverhead = 0.012;
+    if (threads <= 1 || max_kslice <= 1 || n_units <= 0 || min_unit <= 0 || base_items <= 0) return 1;
+    const int max_ns = std::min(max_kslice, n_units / min_unit);
+    int best_ns = 1;
+    bool best_ok = false;
+    double best_cost = 1e30;
+    for (int ns = 1; ns <= max_ns; ++ns) {
+        if ((n_units % ns) != 0) continue;
+        const int64_t items = int64_t(base_items) * int64_t(ns);
+        const bool ok = (items >= int64_t(min_items));
+        const int64_t r = (items + int64_t(threads) - 1) / int64_t(threads);
+        const double cost = (double(r) / double(ns)) * (1.0 + kSliceOverhead * double(ns - 1));
+        if ((ok && !best_ok) || (ok == best_ok && cost < best_cost - 1e-6)) {
+            best_ns = ns;
+            best_ok = ok;
+            best_cost = cost;
+        }
+    }
+    return best_ns;
+}
+
+// Exact integer LPT balance check for barrier-free X3 K-slice fused dispatch (`ne` experts sorted descending
+// by token count). Relative cost 36 * ceil(nt/6) + 7 * nt matches 0.72/pass + 0.14/tok without FP contraction
+// drift, allowing <= 12% predicted imbalance (25 * max * threads <= 28 * tot) in exchange for zero barriers.
+inline bool host_tier_x3_lpt_fused_ok(const int * nts_desc, int ne, int eff_threads) noexcept {
+    if (eff_threads <= 1) return true;
+    if (ne >= 4 * eff_threads) return true;
+    if (!nts_desc || ne < eff_threads || eff_threads > 32) return false;
+    int64_t loads[32] = {};
+    int64_t tot_w = 0;
+    for (int i = 0; i < ne; ++i) {
+        const int64_t nt = std::max(1, nts_desc[i]);
+        const int64_t w = ((nt + 5) / 6) * 36 + nt * 7;
+        *std::min_element(loads, loads + eff_threads) += w;
+        tot_w += w;
+    }
+    const int64_t mx = *std::max_element(loads, loads + eff_threads);
+    return 25 * mx * int64_t(eff_threads) <= 28 * tot_w;
+}
+
+// Plan contiguous [begin, end) wave ranges over `asgs` (already sorted by expert_id) so each wave keeps
+// <= max_tok assignments per distinct expert and (when wave_cap > 0) <= wave_cap total assignments.
+inline std::vector<std::pair<size_t, size_t>> host_tier_plan_async_waves(
+    const HostTierCpuAssignment * asgs, size_t n, int wave_cap, int max_tok = HostTierCpuExec::kMaxTokens) {
+    std::vector<std::pair<size_t, size_t>> waves;
+    if (!asgs || n == 0 || max_tok <= 0) return waves;
+    size_t w0 = 0, w1 = 0, idx = 0;
+    while (idx < n) {
+        const int eid = asgs[idx].expert_id;
+        size_t end = idx + 1;
+        while (end < n && asgs[end].expert_id == eid) ++end;
+        size_t cur = idx;
+        while (cur < end) {
+            const size_t take = std::min<size_t>(size_t(max_tok), end - cur);
+            if (w1 > w0 && (cur > idx || (wave_cap > 0 && (w1 - w0) + take > size_t(wave_cap)))) {
+                waves.push_back({w0, w1});
+                w0 = cur;
+            }
+            w1 = cur + take;
+            cur += take;
+        }
+        idx = end;
+    }
+    if (w1 > w0) waves.push_back({w0, w1});
+    return waves;
 }
 
 }  // namespace tqllm

@@ -64,6 +64,21 @@ CUDA_VISIBLE_DEVICES=1 ./build/tqserve \
   --context 65536
 ```
 
+## Repeatable text at temperature 0
+
+A step that checks drafted tokens computes each row as a single-token step would, bit for bit. With every expert in VRAM the
+greedy answer is therefore the same with the MTP head, with `--no-mtp` (which still drafts by copying earlier text) and with
+any `--draft-max` (ctest `nemochonk-cuda`). For the MTP head of a separate GGUF file, pass `-md FILE`.
+
+These still change the text:
+
+- **The prompt cache**, on by default. It reads a prompt in other blocks, so an answer can differ from the one with
+  `--prompt-cache off`, and a follow-up turn from the same chat read afresh. Repeating a request gave the same text in both
+  settings. Compare runs with the same setting; `--prompt-cache off` reads every prompt the same way.
+- **Experts outside VRAM.** The CPU and the GPU round differently, and a drafter takes memory from the expert banks, so on a
+  card that does not hold every expert the text can depend on the drafter.
+- **Another GPU, weight file or `--dense-quant`.**
+
 ## CPU reference & schema check
 
 ```bash

@@ -11,6 +11,7 @@
 // the launches can be captured in a CUDA graph; grids depend on n and the context only.
 #include "qsa_select.cuh"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -44,5 +45,10 @@ void qsa27_select(const float * q, const float * blocks, uint32_t * bits, int32_
 // (mark [max_blocks], tag: device scratch, mark starts at -1). krow / vrow: bytes per position (all KV heads, multiples of 16)
 void qsa27_stage_selected(const int32_t * sel, int n, const int * dpos, const int * dep, int from, const void * hk, const void * hv,
                           void * dk, void * dv, const int64_t * evicted, int krow, int vrow, int * mark, int * tag, cudaStream_t);
+
+// row 0's dense attention mass on its selected keys, the other keys below the split point and the dense tail:
+// out [heads][3] (unnormalised sums of one softmax). An indexer wiring check, not a decode path
+void attention_qsa_mass(const __nv_bfloat16 * q, const __nv_bfloat16 * kc, const int32_t * sel, const int * dseq0, int heads,
+                        int kvheads, float scale, float * out, cudaStream_t);
 
 }  // namespace tqllm_cuda

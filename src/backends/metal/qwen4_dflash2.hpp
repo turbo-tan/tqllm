@@ -1,5 +1,6 @@
 #pragma once
 #include <mlx/mlx.h>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -24,6 +25,13 @@ public:
     void reset();
     void inject(const mlx::core::array& features, int position);
     void skip(int count, int position);
+    // the state at a prompt position (host side only): restore() continues from it; the arrays are shared, not copied
+    struct Kept {
+        int end = 0, filled = 0;
+        std::vector<mlx::core::array> rows;
+    };
+    Kept keep() const;
+    void restore(const Kept& kept);
     mlx::core::array draft(uint32_t anchor, int position, int count);
 
     void inject_device(const mlx::core::array& features, const mlx::core::array& count,

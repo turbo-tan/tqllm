@@ -465,6 +465,26 @@ inline constexpr bool nemochonk_host_tier_high_cap(uint64_t model_experts_bytes,
     return model_total_bytes > host_total_ram || model_experts_bytes > nemochonk_mul_div_u64(host_total_ram, 3u, 5u);
 }
 
+// The host tier's smallest useful chunk count. Blocks go to the slot size classes by the experts missing in VRAM; a class
+// whose layers are all in VRAM (an MTP layer of its own size, #382) can round to zero blocks per chunk, which reads as
+// "never viable" and switched the whole tier off. The by-bytes split (`even`) gives every class blocks, so it stands then.
+inline int nemochonk_tier_min_chunks(int even, int by_missing) {
+    return by_missing == std::numeric_limits<int>::max() ? even : by_missing;
+}
+
+// Host RAM for parked conversations (prompt cache): what they hold plus half of what is free above `floor`, at most
+// min(RAM / 4, 16 GiB). `tier_floor` is the free RAM below which the pinned expert tier gives chunks back (0: no tier).
+// 512 MiB stay allowed while 2 GiB remain free. A fixed 512 MiB was the cap: Flash 422B takes 15 KiB per token, so no
+// conversation above about 34K tokens was ever kept and every turn after a switch read its whole prompt again.
+inline uint64_t nemochonk_park_budget(uint64_t held, uint64_t free_bytes, uint64_t host_ram, uint64_t tier_floor) {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    const uint64_t floor = std::max(2 * kGiB, tier_floor);
+    const uint64_t extra = free_bytes > floor ? (free_bytes - floor) / 2 : 0;
+    const uint64_t cap = std::max(kGiB / 2, std::min(host_ram / 4, 16 * kGiB));
+    const uint64_t base = free_bytes > 2 * kGiB ? std::min(kGiB / 2, held + (free_bytes - 2 * kGiB)) : 0;
+    return std::min(cap, std::max(held + extra, base));
+}
+
 // Pinned host expert-tier plan for NemoChonk: the shared plan_host_tier() policy with its defaults, as DeepSeek-V4.1
 // uses it. For models larger than RAM (high_cap) the reserve is computed from host RAM (9 %) and the auto cap is 84 %,
 // so MemAvailable after load stays above OS / memguard floors; the earlier 88 % cap with a 7.85 GiB reserve pinned
@@ -1316,32 +1336,22 @@ inline size_t nemochonk_lent_seed_count(size_t hot_count, int n_expert_used, int
     return std::min({hot_count, size_t(std::max(n_expert_used, 32)), size_t(planned_slots)});
 }
 
-// Pure DSA graph bucketing & split plan for decode/verify CUDA graphs (#311 step 1):
-// keeps captured graphs exact with eager launch_dsa_mqa / dsa_indexer_topk while bounding graph count.
+// Pure DSA graph bucketing for decode/verify CUDA graphs (#311 step 1):
+// keeps captured graphs exact with eager dsa_indexer_topk while bounding graph count. The attention sum needs no entry:
+// its split count is the same at every position (nemochonk_mqa_splits).
 struct NemoChonkDsaGraphPlan {
     bool sparse = false;
-    int mqa_splits = 0;
-    int max_sel_override = 0;
     bool use_mb = false;
     int seq_stride = 0;
     bool operator==(const NemoChonkDsaGraphPlan &) const = default;
 };
 
 inline NemoChonkDsaGraphPlan nemochonk_dsa_graph_plan(int pos, int n, int top_k, uint32_t capacity,
-                                                      int n_head, int head_dim,
-                                                      bool has_split_scratch, bool has_topk_scratch) noexcept {
+                                                      bool has_topk_scratch) noexcept {
     NemoChonkDsaGraphPlan p{};
-    if (n <= 0 || n_head <= 0) return p;
+    if (n <= 0) return p;
     const int seq_len = pos + n;
     p.sparse = (top_k > 0 && seq_len > top_k);
-
-    const int max_sel = p.sparse ? top_k : seq_len;
-    if ((n_head % 16) == 0 && head_dim == 256 && has_split_scratch && n <= 8 && max_sel >= 512) {
-        int splits = (n <= 2) ? 16 : (n <= 4) ? 12 : 8;
-        splits = std::max(2, std::min(splits, max_sel / 64));
-        p.mqa_splits = splits;
-        p.max_sel_override = std::max(512, splits * 64);
-    }
 
     if (p.sparse) {
         constexpr int kBucket = 4096;
@@ -1380,7 +1390,6 @@ struct NemoChonkDecodeGraphKey {
     bool greedy_in_graph = false;
     bool want_mtp_h = false;
     bool sparse = false;
-    int mqa_splits = 0;
     bool use_mb = false;
     int seq_stride = 0;
     uintptr_t idx_scores_ptr = 0;

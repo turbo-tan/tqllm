@@ -32,7 +32,7 @@ struct MuseQsaRule {
     }
 };
 
-// Debug (tools/muse_qsa_study.cpp): from >= 0 replaces the engine's rule from the next step on.
+// Tests: from >= 0 replaces the engine's rule from the next step on.
 MuseQsaRule & muse_qsa_override();
 
 }  // namespace tqllm
