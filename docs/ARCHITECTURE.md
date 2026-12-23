@@ -168,6 +168,11 @@ per MoE layer, filled from the pinned packed experts (`packed_experts.hpp`), the
 (`host_expert_tier.hpp`, `fn_host_tier.hpp`) or prepacked blocks; misses are copies, next-layer predictions are
 prefetched (`expert_prediction.hpp`). Slots per layer come from `expert_fit.hpp` / `expert_bank_plan.hpp`.
 
+All slots of a bank have one size, unless the experts of a layer differ in stored width (EXL3 packs, #381): then
+`sized_slots.hpp` gives every slot its own size, for the plan and the cache alike, and the kernels find a slot through the
+bank's offset table. Any top-k experts fit such a bank together; a larger set (a verify block, a prompt lot) must be cut
+with `fit_prefix()`. Blocks of the RAM tier keep the widest size.
+
 When a prefill needs more memory than is free, the `BankLedger` (`expert_bank_plan.hpp`) lends banks to it (least
 recently used first, `--prefill-borrow auto|all|N`); small cards lend every bank for a multi-chunk prompt. Image encodes
 and the prompt cache's kept K/V growth lend banks the same way (`lend_device_memory`, `grow_kept`). After the prompt

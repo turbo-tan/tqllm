@@ -72,6 +72,8 @@ public:
         for (size_t i = 0; i < ids.size(); ++i)
             if (at[i] >= 0) held.at(size_t(at[i])) = int(i);
         std::vector<uint8_t> seen;
+        int left = 0;  // open slots nobody holds: at 0 no further id finds one
+        for (int j = 0; j < n; ++j) left += held[size_t(j)] == kFree && (closed.empty() || !closed[size_t(j)]);
         const auto open = [&](int j, int i) {
             return (closed.empty() || !closed[size_t(j)]) && fits(table[size_t(j)], of(ids[size_t(i)]));
         };
@@ -87,10 +89,10 @@ public:
             }
             return false;
         };
-        for (size_t i = 0; i < ids.size(); ++i) {
+        for (size_t i = 0; i < ids.size() && left; ++i) {
             if (at[i] >= 0) continue;
             seen.assign(size_t(n), 0);
-            (void) settle(settle, int(i));
+            if (settle(settle, int(i))) --left;
         }
         return at;
     }

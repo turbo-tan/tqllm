@@ -65,6 +65,27 @@ struct MixedExpertCache::State {
         std::vector<uint8_t> speculative, inflight, dripping, in_use, scan_transient;  // prefetch / drip / last-compute / transient-scan slot masks
         std::vector<uint64_t> pf_age;      // clock of the slot's last prefetch fill (TQFN_VALUE_VICTIM)
         std::array<std::vector<uint8_t>, 3> slot_layouts;  // State::view: what each padded slot holds
+        // Slots of their own size (set_sized_slots): the table, largest first, and each slot's offset per projection. stride
+        // stays the widest slot: a host tier block, a staging slice and a scratch slot keep that size and its layout.
+        std::shared_ptr<const SizedSlots> sized;
+        std::vector<SizedSlots::Size> table;
+        std::array<std::vector<uint64_t>, 3> offsets;
+        size_t at(int p, int slot) const { return sized ? size_t(offsets[size_t(p)][size_t(slot)]) : size_t(slot) * stride[size_t(p)]; }
+        // what a copy of expert `id` moves
+        size_t held_bytes(int p, int id) const { return sized ? size_t(sized->of(id)[size_t(p)]) : stride[size_t(p)]; }
+        bool fits(int slot, int id) const { return !sized || SizedSlots::fits(table[size_t(slot)], sized->of(id)); }
+        // An empty slot for `id`, the smallest that holds it; `skip` names slots to leave alone. -1: none.
+        template <class Skip> int smallest_empty(int id, Skip && skip) const {
+            for (int j = cap - 1; j >= 0; --j) if (ids[size_t(j)] < 0 && !dripping[size_t(j)] && !skip(j) && fits(j, id)) return j;
+            return -1;
+        }
+        // Slots for `want` beside each other in the slots `closed` leaves open (sized banks)
+        std::vector<int> place(const std::vector<int> & want, const std::vector<uint8_t> & closed) const { return sized->place(table, want, {}, closed); }
+        std::vector<uint8_t> occupied() const {
+            std::vector<uint8_t> v(static_cast<size_t>(cap));
+            for (size_t j = 0; j < v.size(); ++j) v[j] = ids[j] >= 0 || dripping[j];
+            return v;
+        }
         Bank(State & s, int l, int c) : owner(s), layer(l), cap(c), ids(c, -1), ages(c), speculative(c, 0), inflight(c, 0), dripping(c, 0), in_use(c, 0), scan_transient(c, 0), pf_age(c, 0) {
             if (layer >= 0 && size_t(layer) < owner.layer_gen.size()) ++owner.layer_gen[size_t(layer)];
         }
@@ -91,28 +112,51 @@ struct MixedExpertCache::State {
         const auto it = saved_piece.find(layer); if (it == saved_piece.end()) return 0;
         size_t b = 0; for (size_t x : it->second) b += x; return b;
     }
+    std::vector<std::shared_ptr<const SizedSlots>> sized_slots;  // per layer; null: every slot has the same size
+    std::shared_ptr<const SizedSlots> sized(int layer) const {
+        return size_t(layer) < sized_slots.size() ? sized_slots[size_t(layer)] : nullptr;
+    }
+    LayerBankBytes bank_cost(int layer) const { return {slot_bytes(layer), sized(layer)}; }
+    // bytes of one of the six pieces (saved_piece) in a bank of `cap` slots
+    size_t piece_bytes(int layer, size_t piece, int cap) const {
+        const size_t slot = saved_piece.at(layer)[piece];
+        const auto own = sized(layer);
+        if (!own || !slot) return slot * size_t(cap);
+        size_t b = 0; for (const auto & s : own->table(cap)) b += s[piece / 2];
+        return b;
+    }
+    // what create() allocates for a layer whose layout is known
+    size_t bank_span_bytes(int layer, int cap) const {
+        if (!saved_piece.count(layer)) return 0;
+        size_t total = 0;
+        for (size_t i = 0; i < 6; ++i) total += expert_bank_piece_span(piece_bytes(layer, i, cap));
+        return total + (sized(layer) ? offset_table_bytes(cap) : 0);
+    }
+    static size_t offset_table_bytes(int cap) { return 3 * ((size_t(cap) * sizeof(uint64_t) + 255) / 256 * 256); }
     void choose_cap(int layer) {
         if (layer_target.empty() || layer_cap.empty()) return;
         const int target = layer_target[size_t(layer)];
         const int floor = std::min(layer_floor[size_t(layer)], target);
-        const size_t per = slot_bytes(layer);
-        if (!per) { layer_cap[size_t(layer)] = target; return; }
+        const LayerBankBytes own = bank_cost(layer);
+        if (!own.banked()) { layer_cap[size_t(layer)] = target; return; }
         // Water-fill only when full_bank (target >= experts) is achievable so full layers get device maps and zero evictions;
         // on partial small cards (target < experts), share free memory evenly so borrowed layers avoid starving down to low slots.
         const bool water_fill = target >= experts;
-        size_t share = per, pending = 1, rem_half_floor = 0;
+        std::vector<LayerBankBytes> open{own};  // this layer and every other one without a bank
+        size_t rem_half_floor = 0;
         for (int l = 0; l < layers; ++l) if (l != layer && !banks.count(l) && saved_piece.count(l)) {
-            const size_t lb = slot_bytes(l);
+            open.push_back(bank_cost(l));
             const int lt = l < int(layer_target.size()) ? layer_target[size_t(l)] : target;
             const int lf = std::min(l < int(layer_floor.size()) ? layer_floor[size_t(l)] : floor, lt);
-            share += lb; ++pending;
-            rem_half_floor += lb * size_t(std::max(lf, lt / 2));
+            rem_half_floor += open.back().at(std::max(lf, lt / 2));
         }
+        const size_t pending = open.size();
+        const auto each = [&](int slots) { size_t b = 0; for (const auto & o : open) b += o.at(slots); return b; };
         // each bank's up to six allocations carry upload()'s 64 KB tail + 4 KB alignment beside the slots
         const size_t margin = tier_keep + pending * kExpertBankMaxPadding;
         size_t fr = tqllm::device_free_bytes();
         size_t avail = fr > margin ? fr - margin : 0;
-        if (avail < (water_fill ? size_t(target) * per + rem_half_floor : size_t(target) * share)) {
+        if (avail < (water_fill ? own.at(target) + rem_half_floor : each(target))) {
             int cur_dev = 0;
             if (cudaGetDevice(&cur_dev) != cudaSuccess) { (void)cudaGetLastError(); cur_dev = 0; }
             cudaMemPool_t pool; uint64_t res = 0, used = 0;
@@ -124,12 +168,36 @@ struct MixedExpertCache::State {
                 avail = fr > margin ? fr - margin : 0;
             }
         }
-        if (water_fill && avail >= size_t(target) * per + rem_half_floor) {
-            layer_cap[size_t(layer)] = target;
-        } else {
-            const size_t fit = share ? avail / share : 0;
-            layer_cap[size_t(layer)] = int(std::clamp<size_t>(fit, size_t(floor), size_t(target)));
+        int fit = target;
+        if (!water_fill || avail < own.at(target) + rem_half_floor)
+            while (fit > floor && each(fit) > avail) --fit;
+        layer_cap[size_t(layer)] = fit;
+    }
+    // A set larger than top-k, some of it resident: when the missing ones find no slots beside the residents, the residents
+    // that are in the way leave (and load again, into the slots the arrangement gives them). Returns the ones that left;
+    // throws when no arrangement of the bank holds the whole set.
+    std::vector<int> unseat(int layer, Bank & b, const std::vector<int> & needed) {
+        std::vector<int> left;
+        if (!b.sized || int(needed.size()) <= b.sized->at_once()) return left;
+        std::vector<int> at(needed.size()), missing_ids; std::vector<uint8_t> closed(size_t(b.cap), 0);
+        for (size_t i = 0; i < needed.size(); ++i) {
+            const auto it = std::find(b.ids.begin(), b.ids.end(), needed[i]);
+            at[i] = it == b.ids.end() ? -1 : int(it - b.ids.begin());
+            if (at[i] < 0) missing_ids.push_back(needed[i]); else closed[size_t(at[i])] = 1;
         }
+        const auto short_of = [](const std::vector<int> & v) { return std::any_of(v.begin(), v.end(), [](int j) { return j < 0; }); };
+        if (!short_of(b.place(missing_ids, closed))) return left;
+        const auto to = b.sized->place(b.table, needed, at);
+        if (short_of(to)) throw std::invalid_argument("mixed cache: active set exceeds slots");
+        for (size_t i = 0; i < needed.size(); ++i) {
+            if (at[i] < 0 || to[i] == at[i]) continue;
+            const size_t j = size_t(at[i]);
+            if (tier && !b.temporary) tier->restore_if_held(layer, needed[i]);
+            note_evict(layer, b, int(j)); ++counters.evictions;
+            b.ids[j] = -1; b.speculative[j] = 0; b.scan_transient[j] = 0;
+            left.push_back(needed[i]);
+        }
+        return left;
     }
     // Padded slots (set_expert_layouts): each expert's layout per layer and projection; null: uniform slots.
     using Layouts = std::shared_ptr<const std::vector<uint8_t>>;
@@ -383,12 +451,12 @@ struct MixedExpertCache::State {
         run_col_down_batch(jobs, st, /*h2d=*/false);
     }
     static DownTransJob make_bank_down_d2h_job(const Bank & b, int slot, char * home, size_t down_po) noexcept {
-        const char * dw = static_cast<const char *>(b.matrices[2].p) + size_t(slot) * b.stride[2];
+        const char * dw = static_cast<const char *>(b.matrices[2].p) + b.at(2, slot);
         const char * da = static_cast<const char *>(b.matrices[2].aux) + size_t(slot) * b.aux_stride[2];
         return {dw, da, home + down_po, home + down_po + b.stride[2], b.stride[2], b.aux_stride[2]};
     }
     static DownTransJob make_bank_down_h2d_job(const Bank & b, int slot, const char * src, size_t down_po) noexcept {
-        char * dw = static_cast<char *>(const_cast<void *>(b.matrices[2].p)) + size_t(slot) * b.stride[2];
+        char * dw = static_cast<char *>(const_cast<void *>(b.matrices[2].p)) + b.at(2, slot);
         char * da = static_cast<char *>(const_cast<void *>(b.matrices[2].aux)) + size_t(slot) * b.aux_stride[2];
         return {src + down_po, src + down_po + b.stride[2], dw, da, b.stride[2], b.aux_stride[2]};
     }
@@ -672,14 +740,14 @@ struct MixedExpertCache::State {
                     const auto & mat = bank.matrices[p];
                     const size_t data = bank.stride[p], aux = bank.aux_stride[p];
                     if (!data) continue;
-                    const char * src_w = static_cast<const char *>(mat.p) + size_t(j) * data;
+                    const char * src_w = static_cast<const char *>(mat.p) + bank.at(p, j);
                     const char * src_a = aux ? (static_cast<const char *>(mat.aux) + size_t(j) * aux) : nullptr;
                     if (p == 2 && col_down) {
                         d2h_col_down_batch({{src_w, src_a, home, home + data, data, aux}}, stream);
                         home += data + aux;
                         continue;
                     }
-                    checked(cudaMemcpyAsync(home, src_w, data, cudaMemcpyDeviceToHost, stream));
+                    checked(cudaMemcpyAsync(home, src_w, bank.held_bytes(p, id), cudaMemcpyDeviceToHost, stream));
                     home += data;
                     if (aux) {
                         checked(cudaMemcpyAsync(home, src_a, aux, cudaMemcpyDeviceToHost, stream));
@@ -795,18 +863,36 @@ struct MixedExpertCache::State {
         if (it == banks.end() || !saved_cap.count(layer)) return false;
         Bank & old = *it->second; const int cap = cap_of(layer);
         std::sort(keep.begin(), keep.end()); keep.erase(std::unique(keep.begin(), keep.end()), keep.end());
-        if (int(keep.size()) > cap) keep.resize(size_t(cap));
+        const bool own_size = old.sized != nullptr;
+        if (own_size) {  // not every set of `cap` experts fits a bank of `cap` slots: the most used ones choose first
+            const uint64_t * fq = frequency.data() + size_t(layer) * experts;
+            std::stable_sort(keep.begin(), keep.end(), [fq](int a, int b) { return fq[a] > fq[b]; });
+        } else if (int(keep.size()) > cap) keep.resize(size_t(cap));
         std::vector<int> from; from.reserve(keep.size());
         for (int id : keep) { int j = 0; while (j < old.cap && old.ids[size_t(j)] != id) ++j; if (j == old.cap) return false; from.push_back(j); }
-        const size_t bytes = slot_bytes(layer) * size_t(cap);
-        size_t need = 0;
-        for (size_t piece : saved_piece.at(layer)) need += expert_bank_piece_span(piece * size_t(cap));
+        const size_t bytes = bank_cost(layer).at(cap), need = bank_span_bytes(layer, cap);
         wait_misses_impl(); checked(cudaDeviceSynchronize());  // no kernel or copy may still use the old bank
         const size_t fr = driver_free_bytes();
         if (live + bytes > budget || fr < need + keep_free) return false;
         auto bank = create(layer, std::array<ExpertPayload, 3>{}, cap);
+        if (own_size) {
+            const auto to = bank->place(keep, {});
+            std::vector<tqllm_cuda::ScatterItem> items;
+            for (size_t k = 0; k < keep.size(); ++k) {
+                const int j = from[k], n = to[k];
+                if (n < 0) { if (tier && !old.temporary) tier->restore_if_held(layer, keep[k]); continue; }
+                for (int p = 0; p < 3; ++p)
+                    if (old.stride[p])
+                        items.push_back({static_cast<const char *>(old.matrices[p].p) + old.at(p, j),
+                                         static_cast<char *>(const_cast<void *>(bank->matrices[p].p)) + bank->at(p, n), old.held_bytes(p, keep[k])});
+                bank->ids[size_t(n)] = keep[k]; bank->ages[size_t(n)] = old.ages[size_t(j)];
+                bank->scan_transient[size_t(n)] = old.scan_transient[size_t(j)];
+            }
+            if (!items.empty()) tqllm_cuda::scatter_copy(items.data(), int(items.size()), stream);
+            keep.clear();
+        }
         const size_t held = size_t(std::count_if(old.ids.begin(), old.ids.end(), [](int id) { return id >= 0; }));
-        if (cap >= old.cap && keep.size() == held) {
+        if (!own_size && cap >= old.cap && keep.size() == held) {
             // a bank that grows and keeps every expert it held: its slots copied as they are (six copies, not six per
             // expert: a regrow after a 128K prompt spent ~10 ms per bank on per-expert copies); the new slots start empty
             for (int p = 0; p < 3; ++p) {
@@ -844,8 +930,39 @@ struct MixedExpertCache::State {
         it->second = std::move(bank);  // the old bank's memory is freed here
         return true;
     }
+    // The first bank of a layer with slots of their own size: its layout comes from the format, one slot of the widest
+    // expert, and the table must agree with what the experts store (set_expert_layouts).
+    void describe_sized(int layer, const std::array<ExpertPayload, 3> & sample) {
+        const auto own = sized(layer);
+        const auto bad = [] { throw std::invalid_argument("mixed cache: slot sizes differ from the experts' layouts"); };
+        std::array<Mat, 3> mat{}; std::array<size_t, 6> piece{}; std::array<uint32_t, 3> type{};
+        for (int p = 0; p < 3; ++p) {
+            const size_t widest = own->widest()[size_t(p)];
+            if (!sample[p].bytes.data) { if (widest) bad(); continue; }
+            const int cols = p == 2 ? ff : hidden, rows = p == 2 ? hidden : ff;
+            const auto * format = expert_weight_format(sample[p].type); const auto * of = layouts_of(layer, p);
+            size_t slot = 0;
+            if (!format->expert_slot_layout(sample[p].type, rows, cols, sample[p].bytes.size, slot) || slot != widest || slot > UINT32_MAX) bad();
+            for (int e = 0; e < experts; ++e)
+                if (own->of(e)[size_t(p)] != (of ? format->expert_layout_bytes(rows, cols, (*of)[size_t(e)]) : slot)) bad();
+            format->check_expert_support();
+            format->warm_expert_bank(rows, cols, slot);
+            type[size_t(p)] = sample[p].type; piece[size_t(2 * p)] = slot;
+            mat[size_t(p)] = {nullptr, sample[p].type, rows, cols, nullptr, format, nullptr, uint32_t(slot)};
+        }
+        saved_mat[layer] = mat; saved_piece[layer] = piece; saved_type[layer] = type; saved_cap[layer] = 1;
+    }
     std::unique_ptr<Bank> create(int layer, const std::array<ExpertPayload, 3> & sample, int capacity) {
         auto bank = std::make_unique<Bank>(*this, layer, capacity);
+        bank->sized = sized(layer);
+        if (bank->sized) {
+            if (!saved_cap.count(layer)) describe_sized(layer, sample);
+            bank->table = bank->sized->table(capacity);
+            for (size_t p = 0; p < 3; ++p) {
+                uint64_t at = 0;
+                for (const auto & slot : bank->table) { bank->offsets[p].push_back(at); at += slot[p]; }
+            }
+        }
         // a layer whose bank existed before: its per-slot layout is known, so the bank is just device memory at any slot
         // count (no zero payload repacked on the CPU and uploaded: a slot tier refill at a new size took 4.8 s instead of
         // 0.76 s); every slot starts empty and is written before it is read
@@ -853,20 +970,26 @@ struct MixedExpertCache::State {
             const auto & sm = saved_mat.at(layer); const auto & sp = saved_piece.at(layer); const auto & st = saved_type.at(layer);
             // one allocation carved into the six pieces, each followed by the same 64 KB tail upload() leaves: every
             // cudaMalloc / cudaFree costs ~1 ms (implicit sync), six per bank made a 32K refill's bank rebuilds ~0.2 s
-            size_t bytes = 0, total = 0;
-            for (size_t piece : sp) {
-                bytes += piece * size_t(capacity);
-                total += expert_bank_piece_span(piece * size_t(capacity));
-            }
+            const size_t bytes = bank_cost(layer).at(capacity), total = bank_span_bytes(layer, capacity);
             char * base = static_cast<char *>(const_cast<void *>(upload(nullptr, bytes, bank->memory, layer, total - bytes)));
             for (int p = 0; p < 3; ++p) {
                 bank->types[p] = st[size_t(p)]; bank->raw_stride[p] = sample[p].bytes.size;
                 bank->stride[p] = sp[size_t(2 * p)]; bank->aux_stride[p] = sp[size_t(2 * p + 1)];
                 if (!bank->stride[p]) { bank->matrices[p] = {}; continue; }
                 Mat m = sm[size_t(p)]; m.rows = m.rows / c->second * capacity;
-                m.p = base; base += expert_bank_piece_span(bank->stride[p] * size_t(capacity));
+                m.p = base; base += expert_bank_piece_span(piece_bytes(layer, size_t(2 * p), capacity));
                 m.aux = nullptr; if (bank->aux_stride[p]) { m.aux = base; base += expert_bank_piece_span(bank->aux_stride[p] * size_t(capacity)); }
                 bank->matrices[p] = m;
+            }
+            if (bank->sized) {  // the offsets the kernels read, behind the pieces of the same allocation
+                for (int p = 0; p < 3; ++p) {
+                    if (!bank->stride[p] || !layouts_of(layer, p)) continue;  // one width in this projection: slot * stride
+                    const auto & host = bank->offsets[size_t(p)];
+                    char * dev = base + size_t(p) * (offset_table_bytes(capacity) / 3);
+                    checked(cudaMemcpyAsync(dev, host.data(), host.size() * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+                    bank->matrices[p].meta = dev; bank->matrices[p].slot_offsets = host.data();
+                }
+                checked(cudaStreamSynchronize(stream));  // a kernel on any stream may read them
             }
             return bank;
         }
@@ -1003,9 +1126,11 @@ constexpr double kValueDecay = 0.05;
 template <class B> inline double slot_value(const B & bank, int j, uint64_t freq, uint64_t clock) {
     return double(freq) / (1.0 + kValueDecay * double(clock - bank.ages[j])) + (clock - bank.pf_age[j] < 50 && bank.pf_age[j] ? 1.0 : 0.0);
 }
+// fn(device address, offset in the host block, bytes) for each piece of expert `id` in `slot`; returns the bytes.
 template <class Bank, class F>
-inline size_t for_each_bank_plane(const Bank & bank, int slot, F && fn, bool skip_down = false) {
-    size_t off = 0;
+inline size_t for_each_bank_plane(const Bank & bank, int slot, int id, F && fn, bool skip_down = false) {
+    if (!bank.fits(slot, id)) throw std::logic_error("mixed cache: expert " + std::to_string(id) + " does not fit slot " + std::to_string(slot));
+    size_t off = 0, unused = 0;  // off: in the host block, whose pieces have the widest expert's size
     for (int p = 0; p < 3; ++p) {
         if (!bank.stride[p]) continue;
         if (skip_down && p == 2) {
@@ -1013,14 +1138,16 @@ inline size_t for_each_bank_plane(const Bank & bank, int slot, F && fn, bool ski
             continue;
         }
         const auto & d = bank.matrices[p];
-        fn(static_cast<char *>(const_cast<void *>(d.p)) + size_t(slot) * bank.stride[p], off, bank.stride[p]);
+        const size_t bytes = bank.held_bytes(p, id);
+        fn(static_cast<char *>(const_cast<void *>(d.p)) + bank.at(p, slot), off, bytes);
+        unused += bank.stride[p] - bytes;
         off += bank.stride[p];
         if (bank.aux_stride[p]) {
             fn(static_cast<char *>(const_cast<void *>(d.aux)) + size_t(slot) * bank.aux_stride[p], off, bank.aux_stride[p]);
             off += bank.aux_stride[p];
         }
     }
-    return off;
+    return off - unused;
 }
 template <class Bank>
 inline size_t bank_down_plane_offset(const Bank & bank) noexcept {

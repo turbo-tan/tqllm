@@ -3,6 +3,7 @@
 #include "expert_route_history.hpp"
 #include "host_expert_tier.hpp"
 #include "os_file.hpp"
+#include "sized_slots.hpp"
 #include "weight_format.hpp"
 #include "gguf_mapped.hpp"
 #include <algorithm>
@@ -109,6 +110,16 @@ public:
     // Padded slots (GgufTensor::slot_bytes): `layouts` names what each expert of the projection stores. The bank and
     // scratch matrices then carry the layout of every slot (Mat::slot_layouts). Set before the layer's first bank.
     void set_expert_layouts(int layer, int projection, std::shared_ptr<const std::vector<uint8_t>> layouts);
+    // Padded slots of their own size (sized_slots.hpp) instead of the widest expert's: with set_expert_layouts, before the
+    // layer's first bank. More experts at once than SizedSlots::at_once() may then not fit together although the bank has
+    // the slots: a caller that prepares such a set asks fit_prefix first and splits the set.
+    void set_sized_slots(int layer, std::shared_ptr<const SizedSlots> slots);
+    // How many of ids[first ..] (at most `count`) one prepare can hold together, whatever the bank holds now: top-k or
+    // more. Uniform slots: `count`.
+    size_t fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count);
+    // `ids` (most important first) without the ones that find no slot beside the earlier ones; empty_only: in the bank's
+    // empty slots, nothing evicted. Uniform slots: `ids`.
+    std::vector<int> fit_subset(int layer, const std::vector<int> & ids, bool empty_only = false);
     std::vector<float> begin_prefill_window(int layer, const std::vector<int> & tail_counts,
                                             const std::vector<int> & total_counts, int cap, bool borrowed,
                                             bool incremental = false);
