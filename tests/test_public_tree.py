@@ -6,6 +6,7 @@ the same pull request, so each one is a reviewed decision. Markers are assembled
 contain the strings it forbids.
 """
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -61,6 +62,14 @@ class PublicTreeTests(unittest.TestCase):
     def test_top_level_is_known(self):
         extra = sorted({f.split("/")[0] for f in files()} - TOP_LEVEL)
         self.assertEqual(extra, [], "new top-level entries (add to TOP_LEVEL if they are product): " + ", ".join(extra))
+
+    def test_no_committed_worktree_note(self):
+        if not (REPO / ".git").exists():
+            self.skipTest("no git here")
+        r = subprocess.run(["git", "-C", str(REPO), "ls-files", "--", ":(glob)**/.agent.md"], capture_output=True, text=True)
+        if r.returncode:
+            self.skipTest("git cannot read this checkout: " + r.stderr.strip()[:200])
+        self.assertEqual(r.stdout.split(), [], ".agent.md is a local note, never committed: git rm --cached it")
 
     def test_no_working_material_paths(self):
         bad = []
