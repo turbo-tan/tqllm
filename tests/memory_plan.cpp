@@ -463,6 +463,20 @@ int main() {
         check(!plan_counts_gathers(true, true, 32768, 16384, false, true) && !plan_counts_gathers(false, true, context, 16384, false, true) &&
                   !plan_counts_gathers(true, false, context, 16384, false, true) && !plan_counts_gathers(true, true, context, 16384, true),
               "no gathers in the plan: K/V within the decode window, no host K/V, no QSA, or (a request's own plan) already built");
+        // Multi-slot small card (`np = 2`): with +144 MB room (12032 MB), step_block_max=512 picks 28672 / 1024;
+        // passing turn_grid_step_block_max(true, 2) = 1024 steps down to 24576 / 2048 with lower need.
+        const int slots2_ctx = 65536, slots2_whole = slots2_ctx - 16;
+        const auto tune_s2 = [&](int chunk, int block) {
+            tqllm::PrefillTuning t = tune(false, true)(chunk, block);
+            t.context_bytes = tqllm::prefill_context_bytes(slots2_ctx, block, 10, 2, 256, 128, 4, 2048, 2048, true, kv_device_rows(16384, chunk)) + mb(320);
+            return t;
+        };
+        const auto s2_old = tqllm::prefill_choice(s, tune_s2, slots2_whole, mb(12032), mtp, 0, 32768, 2048, 2048, true, 512);
+        const auto s2_new = tqllm::prefill_choice(s, tune_s2, slots2_whole, mb(12032), mtp, 0, 32768, 2048, 2048, true,
+                                                  tqllm::flashnext::turn_grid_step_block_max(true, 2));
+        check(s2_old.chunk == 28672 && s2_old.block == 1024 &&
+              s2_new.chunk == 24576 && s2_new.block == 2048 && s2_new.need < s2_old.need,
+              "multi-slot small card steps down from 28672/1024 to 24576/2048 via turn_grid_step_block_max");
     }
 
     // Section 4: unified request_shrink_bytes uses context_keep().reserve and probe fixed state stripped of probe K/V

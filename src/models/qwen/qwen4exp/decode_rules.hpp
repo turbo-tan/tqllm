@@ -248,6 +248,12 @@ inline int dfl_prefill_chunk_cap(bool has_dfl, bool small_card, int engine_chunk
     const int cap = std::max(std::clamp(engine_chunk, 64, small_card ? 16384 : max_chunk), kBatchRowsMax);
     return ring_capture ? cap : feat_rows;
 }
+// Turn-grid selection block ceiling for stepping chunk down to preserve full block0 (2048):
+// multi-slot (slots > 1) on small cards also steps down from block 1024 (e.g. 28672/1024 -> 24576/2048)
+// so 16 GB --np 2 servers keep block 2048 and avoid cutting 50K messages against an inflated grid.
+inline int turn_grid_step_block_max(bool small_card, int slots) {
+    return (small_card && slots > 1) ? 1024 : 512;
+}
 // Several sequences step in one shared pass when an MTP or DFlash2 drafter is loaded (or plain decode with drafts == 0).
 // A sequence with images (its own M-RoPE table) steps alone.
 inline bool batched_spec_step(int active, int drafts, bool images, bool spec_loaded) {

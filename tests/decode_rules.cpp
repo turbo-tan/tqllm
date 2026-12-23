@@ -225,6 +225,11 @@ int main() {
           dfl_prefill_chunk_cap(true, false, 16384, 4096, true, 32768) == 16384 &&
           dfl_prefill_chunk_cap(true, true, 16384, 8192, false, 32768) == 8192,
           "dfl_prefill_chunk_cap preserves small-card 16384 cap under ring capture");
+    check(turn_grid_step_block_max(true, 2) == 1024 &&
+          turn_grid_step_block_max(true, 4) == 1024 &&
+          turn_grid_step_block_max(true, 1) == 512 &&
+          turn_grid_step_block_max(false, 2) == 512,
+          "turn_grid_step_block_max preserves block 2048 from 1024 on multi-slot small cards");
     // CPU misses: miss-driven on discrete cards (any non-resident expert), the static eighth on small cards (F26)
     {
         int owned = 0; for (int e = 0; e < 512; ++e) owned += cpu_owned(3, e);
