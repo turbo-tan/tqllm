@@ -78,11 +78,6 @@ static inline float4 df_bf16x4(ushort4 u) {
                   as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16));
 }
 
-static inline float4 df_e8m0x4(uchar4 u) {
-    return float4(as_type<float>(uint(u.x) << 23), as_type<float>(uint(u.y) << 23),
-                  as_type<float>(uint(u.z) << 23), as_type<float>(uint(u.w) << 23));
-}
-
 constant half DF_MXFP4[16] = {
     0.0h, 0.5h, 1.0h, 1.5h, 2.0h, 3.0h, 4.0h, 6.0h,
     -0.0h, -0.5h, -1.0h, -1.5h, -2.0h, -3.0h, -4.0h, -6.0h
@@ -640,7 +635,7 @@ static inline ushort df_f32_to_bf16(float x) {
 // Eliminates writing/reading [d_max, V] logits (5.4 MB/cycle at V=95,744) and separate dflash_top16 launch.
 [[kernel]] void k_q4df_head_top16(
     device const uint2* W    [[buffer(0)]],
-    device const uchar* S    [[buffer(1)]],
+    device const ushort* S   [[buffer(1)]],
     device const ushort* Bz  [[buffer(2)]],
     device const ushort* X   [[buffer(3)]],
     device float* pval       [[buffer(4)]],
@@ -677,15 +672,12 @@ static inline ushort df_f32_to_bf16(float x) {
         const device ushort* x0 = X + size_t(has0 ? (1 + fm) : 0) * uint(K) + uint(fn);
 
         for (int g = 0; g < K / GS; ++g) {
-            float4 s0, s1, b0 = float4(0.0f), b1 = float4(0.0f);
-            if (MXFP4) {
-                s0 = df_e8m0x4(*(const device uchar4*)(S + sbase + uint(g) * 32u + uint(fn)));
-                s1 = df_e8m0x4(*(const device uchar4*)(S + sbase + uint(g) * 32u + 16u + uint(fn)));
-            } else {
-                const device ushort* sp = (const device ushort*)S + sbase + uint(g) * 32u;
+            const device ushort* sp = S + sbase + uint(g) * 32u;
+            const float4 s0 = df_bf16x4(*(const device ushort4*)(sp + uint(fn)));
+            const float4 s1 = df_bf16x4(*(const device ushort4*)(sp + 16u + uint(fn)));
+            float4 b0 = float4(0.0f), b1 = float4(0.0f);
+            if (!MXFP4) {
                 const device ushort* bp = Bz + sbase + uint(g) * 32u;
-                s0 = df_bf16x4(*(const device ushort4*)(sp + uint(fn)));
-                s1 = df_bf16x4(*(const device ushort4*)(sp + 16u + uint(fn)));
                 b0 = df_bf16x4(*(const device ushort4*)(bp + uint(fn)));
                 b1 = df_bf16x4(*(const device ushort4*)(bp + 16u + uint(fn)));
             }

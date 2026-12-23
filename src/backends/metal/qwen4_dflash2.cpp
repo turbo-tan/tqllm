@@ -302,8 +302,9 @@ struct Qwen4DFlash2::Impl {
             }
             const NaxAffine* hn = target.draft_lm_head_nax();
             const int hv = target.has_draft_vocab() ? target.draft_vocab_size() : V;
-            const bool fuse_head = fuse_dmax >= 1 && fuse_dmax <= 7 && hn && hn->columns == D &&
-                                   hv >= 16 && hv <= hn->rows && hn->group % 16 == 0 && hn->columns % hn->group == 0;
+            const bool fuse_head = fuse_dmax >= 1 && fuse_dmax <= 7 && hn && !hn->q6 && !hn->tq4 && hn->bits == 4 &&
+                                   hn->columns == D && hv >= 16 && hv <= hn->rows && hn->group % 16 == 0 &&
+                                   hn->columns % hn->group == 0;
             std::vector<mx::Shape> oshapes{{n, D}};
             std::vector<mx::Dtype> odtypes{mx::bfloat16};
             if (fuse_head) {
