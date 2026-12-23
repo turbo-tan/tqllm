@@ -7,6 +7,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ### New
 - **Muse-Glimmer-1.5:** enable DFlash2 speculative decoding for temperature-sampled generation (linear, tree, and multi-slot batched); a fixed seed now gives different sampled text than 3.7.0 (#353).
+- **Muse-Glimmer-1.5: `--embed-host on|off` keeps the token embedding table in system RAM** (#358), freeing ~1.4 GB of VRAM on TQ files (`Q8_0`) and ~2.7 GB on BF16/GSQ-RCO files (per GPU under `--split tp`). Enabled automatically on discrete GPUs when VRAM is tight (skipped on unified memory and when `-fit off` is set), and works with the DFlash2 drafter, vision (`--mmproj`), `--np > 1`, `--split layer`, and `--split tp`. RTX 3090, TQ_L (`8K` context, 4,746-token prompt, greedy): plain `-1,362 MiB` VRAM, decode 49.5 -> 49.6 tok/s, prefill 2,778 -> 2,764 tok/s; with Q8_0 DFlash2 tree `-744 MiB` net VRAM (freed VRAM doubles the INT8 prefill buffer from 1024 to 2048 rows), decode 93.4 -> 93.2 tok/s, prefill 2,486 -> 2,705 tok/s; 2x RTX 3090 `--split tp` `-1,362 MiB` per GPU (`-2,724 MiB` total). Greedy text is identical in all modes.
+
 ### Fixed
 - **NemoChonk with `--split layer` and `--dense-quant auto`:** all GPUs get the same format, chosen from the free memory of all of them (#371). Before, each GPU chose from its own, so two RTX 50 or DGX Spark GPUs with different free memory could end up with `fp8` and `nvfp4` in one model.
 - **Qwen4-35B: the next message of a chat could run out of memory** on a 24 GB card. A resumed prompt starts with the few tokens that end the kept message; they rebuilt every expert bank that had just been lent, and the MTP layer found no
