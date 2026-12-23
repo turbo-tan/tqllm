@@ -1238,9 +1238,6 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 tn.context_bytes = tqllm::prefill_context_bytes(plan_cap, block, unalloc_attn, checkpoint.attention_kvheads,
                                                                 checkpoint.attention_dim, c.index_dim, 4, 2048,
                                                                 f_.mem_shape.kv_pos_bytes, qsa_active, kv_dev_rows) + host_kv_back + gather_bytes;
-                if (tqllm::debug_on("mem"))
-                    std::fprintf(stderr, "LEDGER plan context: %.0f MB (%d attention layers to allocate, host K/V back %.0f MB, gathers %.0f MB)\n",
-                                 tn.context_bytes / 1048576.0, unalloc_attn, host_kv_back / 1048576.0, gather_bytes / 1048576.0);
                 tn.workspace_bytes = tqllm::flashnext::select_prefill_reserve_bytes(
                     f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, qsa_active, tqllm::has_mma_m16n8());
                 tn.policy.expert_io = volta_direct ? tqllm::PrefillExpertIo::DirectOut : tqllm::PrefillExpertIo::FullIntermediates;
@@ -1260,6 +1257,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                     tn.context_bytes += counted - host_kv_back; host_kv_back = counted;
                     p_sized = tqllm::prefill_plan(sh, tn, T, fr);
                 }
+                if (tqllm::debug_on("mem"))
+                    std::fprintf(stderr, "LEDGER plan context: %.0f MB (%d attention layers to allocate, host K/V back %.0f MB, gathers %.0f MB)\n",
+                                 tn.context_bytes / 1048576.0, unalloc_attn, host_kv_back / 1048576.0, gather_bytes / 1048576.0);
                 // An interior <256-token turn piece followed by a >=256-token piece runs while layer-major buffers are kept;
                 // trailing <256-token tails (such as <|im_start|>assistant\n) release prefill buffers before stepping below.
                 // Keep 4K..16K prompts resident when a smaller chunk fits without borrowing trunk banks, leaving
