@@ -1405,7 +1405,8 @@ uint32_t Ds41Cuda::prefill_layer_major_window(const uint32_t *ids, int wpos, int
                         ds41_check(cudaStreamWaitEvent(d2h_s, route_ev.get(), 0),
                                    "ordering layer-major CPU activation D2H");
                     }
-                    ds41_check(cudaMemcpyAsync(pf.cpu_xh.take(size_t(n) * size_t(H), "deepseek41: reading activations for the CPU lane"), pf.xh,
+                    // on the stream: most layers do not use the CPU lane, and the host must not wait for their copy here
+                    ds41_check(cudaMemcpyAsync(pf.cpu_xh.take_on(size_t(n) * size_t(H), d2h_s, "deepseek41: reading activations for the CPU lane"), pf.xh,
                                                size_t(n) * size_t(H) * sizeof(__half),
                                                cudaMemcpyDeviceToHost, d2h_s),
                                "reading layer-major activations for CPU lane");
