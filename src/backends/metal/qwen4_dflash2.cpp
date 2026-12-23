@@ -8,7 +8,10 @@
 #include "matrix_unit.hpp"
 #include "nax_affine.hpp"
 #include "safetensors.hpp"
+#include <mlx/backend/metal/device.h>
 #include <mlx/mlx.h>
+#include <mlx/primitives.h>
+#include <mlx/stream.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,10 +21,13 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace tqllm::mlx_backend {
 namespace mx = mlx::core;
+
+#include "qwen4_dflash2_metal.hpp"
 
 namespace {
 
@@ -66,6 +72,8 @@ struct Qwen4DFlash2::Impl {
     std::vector<DfLayer> layers;
     mx::array fc_norm, norm, mask_row, predecessor, successor, zero_id1, zero_un1;
     DfProj fc, selector;
+    std::shared_ptr<Q4DfMetalState> metal_st;
+    bool metal_ok = false;
 
     // Host sliding-window ring state (slots 0..block-1 = draft scratch, block..block+window-1 = ring)
     int end = 0, head = 0, filled = 0;
@@ -203,11 +211,28 @@ struct Qwen4DFlash2::Impl {
             throw std::runtime_error("qwen4 MLX DFlash2: selector codebook shape mismatch");
 
         const uint32_t mid[1] = {mask_id};
-        mask_row = bf16(target.embed_tokens(mid));
+        mask_row = tqllm::mlx_backend::contig_rc(bf16(target.embed_tokens(mid)));
         mx::eval({mask_row, zero_id1, zero_un1});
 
-        std::fprintf(stderr, "qwen4 MLX: DFlash2 loaded from %s (%d layers, tap_offset=%d, %s, %s block)\n",
-                     folder.c_str(), L, tap_offset, use_q4 && m5_matrix_unit() ? "q4-nax" : "q8", causal ? "causal" : "open");
+        auto ok_nax = [](const DfProj& p) {
+            return p.nax && !p.nax->q6 && !p.nax->tq4 && !p.nax->mxfp4 && p.nax->bits == 4 &&
+                   p.nax->group == 64 && p.nax->rows % 32 == 0 && p.nax->columns % 64 == 0;
+        };
+        metal_ok = m5_matrix_unit() && ok_nax(fc) && D == 2048 && HD == 128 && block == 8 && group == 16;
+        for (const auto& Y : layers) {
+            metal_ok = metal_ok && ok_nax(Y.kv) && ok_nax(Y.qkv) && ok_nax(Y.o) &&
+                       ok_nax(Y.gate_up) && ok_nax(Y.down) &&
+                       !Y.attn_kernel.scales && !Y.attn_kernel.nax && Y.attn_kernel.w.dtype() == mx::bfloat16 &&
+                       !Y.mlp_kernel.scales && !Y.mlp_kernel.nax && Y.mlp_kernel.w.dtype() == mx::bfloat16;
+        }
+        if (metal_ok) {
+            metal_st = std::make_shared<Q4DfMetalState>();
+            metal_st->init(D, H, G, I, block, group);
+        }
+
+        std::fprintf(stderr, "qwen4 MLX: DFlash2 loaded from %s (%d layers, tap_offset=%d, %s, %s block%s)\n",
+                     folder.c_str(), L, tap_offset, use_q4 && m5_matrix_unit() ? "q4-nax" : "q8",
+                     causal ? "causal" : "open", metal_ok ? ", metal-fused" : "");
     }
 
     mx::array rms(const mx::array& x, const mx::array& w) const {
@@ -220,6 +245,7 @@ struct Qwen4DFlash2::Impl {
             const int cap = block + window + 1;
             c.k = mx::zeros({1, G, cap, HD}, mx::bfloat16);
             c.v = mx::zeros({1, G, cap, HD}, mx::bfloat16);
+            mx::eval({*c.k, *c.v});
         }
     }
 
@@ -231,9 +257,71 @@ struct Qwen4DFlash2::Impl {
         unsettled.clear();
     }
 
-    mx::array run_backbone_device(const mx::array& anchor, const mx::array& pos, int bound,
-                                  const std::optional<mx::array>& filled_slots) {
+    Q4DfArgs make_df_args(int m, int bound) const {
+        Q4DfArgs a{};
+        a.M = m; a.D = D; a.H = H; a.G = G; a.HD = HD; a.I = I;
+        a.BLOCK = block; a.WINDOW = window; a.CAP = block + window + 1;
+        a.GROUP = group; a.CAUSAL = int(causal); a.BOUND = bound;
+        a.eps = eps; a.theta = theta; a.attn_scale = 1.0f / std::sqrt(float(HD));
+        return a;
+    }
+
+    std::vector<Q4DfLayerRefs> layer_refs() const {
+        std::vector<Q4DfLayerRefs> r;
+        r.reserve(layers.size());
+        for (const auto& Y : layers) {
+            r.push_back(Q4DfLayerRefs{
+                &*Y.kv.nax, &*Y.qkv.nax, &*Y.o.nax, &*Y.gate_up.nax, &*Y.down.nax,
+                &Y.in_norm, &Y.post_norm, &Y.q_norm, &Y.k_norm,
+                &Y.attn_base, &Y.mlp_base, &Y.attn_kernel.w, &Y.mlp_kernel.w});
+        }
+        return r;
+    }
+
+    struct BackboneOut {
+        mx::array hid{0.0f};
+        std::optional<mx::array> ids_tail, unary_tail;
+    };
+
+    BackboneOut run_backbone_device(const mx::array& anchor, const mx::array& pos, int bound,
+                                    const std::optional<mx::array>& filled_slots, int fuse_dmax = 0) {
         const int n = block, qn = H * HD;
+        if (metal_ok) {
+            auto x0 = tqllm::mlx_backend::contig_rc(bf16(target.embed_device(mx::reshape(anchor, {1}))));
+            auto pos1 = tqllm::mlx_backend::contig_rc(mx::reshape(mx::astype(pos, mx::int32), {1}));
+            auto fl_src = filled_slots ? *filled_slots : (filled_dev ? *filled_dev : mx::array(bound, mx::int32));
+            auto fl1 = tqllm::mlx_backend::contig_rc(mx::reshape(mx::astype(fl_src, mx::int32), {1}));
+            std::vector<mx::array> inputs;
+            inputs.reserve(3 + 2 * layers.size());
+            inputs.push_back(std::move(x0));
+            inputs.push_back(std::move(pos1));
+            inputs.push_back(std::move(fl1));
+            for (auto& Y : layers) {
+                alloc_cache(Y);
+                inputs.push_back(*Y.k);
+                inputs.push_back(*Y.v);
+            }
+            const NaxAffine* hn = target.draft_lm_head_nax();
+            const int hv = target.has_draft_vocab() ? target.draft_vocab_size() : V;
+            const bool fuse_head = fuse_dmax >= 1 && fuse_dmax <= 7 && hn && !hn->q6 && !hn->tq4 && hn->bits == 4 &&
+                                   hn->columns == D && hv >= 16 && hv <= hn->rows && hn->group % 16 == 0 &&
+                                   hn->columns % hn->group == 0;
+            std::vector<mx::Shape> oshapes{{n, D}};
+            std::vector<mx::Dtype> odtypes{mx::bfloat16};
+            if (fuse_head) {
+                const int groups = (((hv + 31) / 32) + 3) / 4;
+                metal_st->ensure_head_scratch(groups);
+                oshapes.push_back({fuse_dmax, 16}); odtypes.push_back(mx::uint32);
+                oshapes.push_back({fuse_dmax, 16}); odtypes.push_back(mx::float32);
+            }
+            auto stream = mx::default_stream(mx::Device::gpu);
+            auto prim = std::make_shared<Q4DfBackbonePrimitive>(
+                stream, metal_st, make_df_args(n, bound), &mask_row, &norm, layer_refs(),
+                fuse_head ? hn : nullptr, fuse_head ? hv : 0, fuse_head ? fuse_dmax : 0);
+            auto outs = mx::array::make_arrays(std::move(oshapes), std::move(odtypes), std::move(prim), std::move(inputs));
+            if (fuse_head) return {std::move(outs[0]), std::move(outs[1]), std::move(outs[2])};
+            return {std::move(outs[0]), std::nullopt, std::nullopt};
+        }
         const auto mask = dflash_block_mask(n, bound, causal, filled_slots);
         auto x0 = bf16(target.embed_device(mx::reshape(anchor, {1})));
         auto x = bf16(mx::concatenate({x0, mx::broadcast_to(mask_row, {n - 1, D})}, 0));
@@ -262,32 +350,48 @@ struct Qwen4DFlash2::Impl {
             auto act = dflash_swiglu(Y.gate_up.apply(input), I);
             x = dflash_conv(Y.down.apply(act), kernel, Y.mlp_base, group, 1, x);
         }
-        return bf16(rms(x, norm));
+        return {bf16(rms(x, norm)), std::nullopt, std::nullopt};
     }
 
-    mx::array select_from_hidden(const mx::array& hid, const mx::array& anchor, int count) const {
-        auto hid_tail = mx::slice(hid, {1, 0}, {block, D});
+    mx::array select_from_hidden(const BackboneOut& bo, const mx::array& anchor, int count) const {
+        auto hid_tail = mx::slice(bo.hid, {1, 0}, {block, D});
         const bool has_dv = target.has_draft_vocab();
         const auto* dv = target.draft_vocab_ids();
-        auto logits_tail = has_dv ? target.draft_lm_head_matmul(hid_tail) : target.lm_head_matmul(hid_tail);
-        auto [ids_tail, unary_tail] = dflash_top16(logits_tail, has_dv ? target.draft_vocab_size() : V);
+        mx::array ids_tail(0.0f), unary_tail(0.0f);
+        if (bo.ids_tail && bo.unary_tail) {
+            ids_tail = *bo.ids_tail;
+            unary_tail = *bo.unary_tail;
+        } else {
+            auto logits_tail = has_dv ? target.draft_lm_head_matmul(hid_tail) : target.lm_head_matmul(hid_tail);
+            auto top = dflash_top16(logits_tail, has_dv ? target.draft_vocab_size() : V);
+            ids_tail = std::move(top.first);
+            unary_tail = std::move(top.second);
+        }
         if (dv) ids_tail = mx::take(*dv, ids_tail, 0);
         auto ids = mx::concatenate({zero_id1, ids_tail}, 0);
         auto unary = mx::concatenate({zero_un1, unary_tail}, 0);
-        auto gate = f32(selector.apply(hid));
+        auto gate = f32(selector.apply(bo.hid));
         auto succ = f32(mx::take(successor, ids, 0));
         auto anchor_id = mx::reshape(mx::astype(anchor, mx::uint32), {});
         return dflash_select(ids, unary, gate, succ, predecessor, anchor_id, count);
     }
 
-    std::array<mx::array, 3> select_tree_from_hidden(const mx::array& hid, const mx::array& anchor,
+    std::array<mx::array, 3> select_tree_from_hidden(const BackboneOut& bo, const mx::array& anchor,
                                                      int nodes, int children, float tau) const {
         const int d_max = std::min(block - 1, std::min(7, std::max(1, nodes - 1)));
-        auto hid_tail = mx::slice(hid, {1, 0}, {1 + d_max, D});
+        auto hid_tail = mx::slice(bo.hid, {1, 0}, {1 + d_max, D});
         const bool has_dv = target.has_draft_vocab();
         const auto* dv = target.draft_vocab_ids();
-        auto logits_tail = has_dv ? target.draft_lm_head_matmul(hid_tail) : target.lm_head_matmul(hid_tail);
-        auto [ids_tail, unary_tail] = dflash_top16(logits_tail, has_dv ? target.draft_vocab_size() : V);
+        mx::array ids_tail(0.0f), unary_tail(0.0f);
+        if (bo.ids_tail && bo.unary_tail) {
+            ids_tail = *bo.ids_tail;
+            unary_tail = *bo.unary_tail;
+        } else {
+            auto logits_tail = has_dv ? target.draft_lm_head_matmul(hid_tail) : target.lm_head_matmul(hid_tail);
+            auto top = dflash_top16(logits_tail, has_dv ? target.draft_vocab_size() : V);
+            ids_tail = std::move(top.first);
+            unary_tail = std::move(top.second);
+        }
         if (dv) ids_tail = mx::take(*dv, ids_tail, 0);
         auto gate_tail = selector.apply(hid_tail);
         auto anchor_id = mx::reshape(mx::astype(anchor, mx::uint32), {});
@@ -347,7 +451,7 @@ Qwen4DFlash2::Kept Qwen4DFlash2::keep() const {
     if (i.head_dev) throw std::logic_error("qwen4 MLX DFlash2: keep during device decode");
     Kept kept{i.end, i.filled, {}};
     for (const auto& Y : i.layers)
-        if (Y.k) { kept.rows.push_back(*Y.k); kept.rows.push_back(*Y.v); }
+        if (Y.k) { kept.rows.push_back(q4df_deep_copy_ring(*Y.k)); kept.rows.push_back(q4df_deep_copy_ring(*Y.v)); }
     if (!kept.rows.empty()) mx::eval(kept.rows);
     return kept;
 }
@@ -358,10 +462,14 @@ void Qwen4DFlash2::restore(const Kept& kept) {
     i.end = kept.end;
     i.filled = kept.filled;
     i.head = i.end % i.window;
+    std::vector<mx::array> live;
     for (size_t l = 0; l < i.layers.size() && 2 * l + 1 < kept.rows.size(); ++l) {
-        i.layers[l].k = kept.rows[2 * l];
-        i.layers[l].v = kept.rows[2 * l + 1];
+        i.layers[l].k = q4df_deep_copy_ring(kept.rows[2 * l]);
+        i.layers[l].v = q4df_deep_copy_ring(kept.rows[2 * l + 1]);
+        live.push_back(*i.layers[l].k);
+        live.push_back(*i.layers[l].v);
     }
+    if (!live.empty()) mx::eval(live);
 }
 
 void Qwen4DFlash2::inject(const mx::array& features, int position) {
@@ -415,8 +523,8 @@ mx::array Qwen4DFlash2::draft(uint32_t anchor, int position, int count) {
         throw std::invalid_argument("qwen4 MLX DFlash2: invalid host draft");
     auto anchor_arr = mx::array(anchor, mx::uint32);
     auto pos_arr = mx::array(position, mx::int32);
-    auto hid = i.run_backbone_device(anchor_arr, pos_arr, i.filled, std::nullopt);
-    return i.select_from_hidden(hid, anchor_arr, count);
+    auto bo = i.run_backbone_device(anchor_arr, pos_arr, i.filled, std::nullopt, i.block - 1);
+    return i.select_from_hidden(bo, anchor_arr, count);
 }
 
 void Qwen4DFlash2::inject_device(const mx::array& features, const mx::array& count, const mx::array& position) {
@@ -427,6 +535,28 @@ void Qwen4DFlash2::inject_device(const mx::array& features, const mx::array& cou
         position.ndim() != 0 || position.dtype() != mx::int32)
         throw std::invalid_argument("qwen4 MLX DFlash2: invalid device inject");
     i.to_device();
+    if (i.metal_ok && rows <= 16) {
+        std::vector<mx::array> inputs;
+        inputs.reserve(5 + 2 * i.layers.size());
+        inputs.push_back(tqllm::mlx_backend::contig_rc(bf16(features)));
+        inputs.push_back(tqllm::mlx_backend::contig_rc(mx::reshape(mx::astype(count, mx::int32), {1})));
+        inputs.push_back(tqllm::mlx_backend::contig_rc(mx::reshape(mx::astype(position, mx::int32), {1})));
+        inputs.push_back(tqllm::mlx_backend::contig_rc(mx::reshape(mx::astype(*i.head_dev, mx::int32), {1})));
+        inputs.push_back(tqllm::mlx_backend::contig_rc(mx::reshape(mx::astype(*i.filled_dev, mx::int32), {1})));
+        for (auto& Y : i.layers) {
+            i.alloc_cache(Y);
+            inputs.push_back(*Y.k);
+            inputs.push_back(*Y.v);
+        }
+        auto stream = mx::default_stream(mx::Device::gpu);
+        auto prim = std::make_shared<Q4DfInjectPrimitive>(
+            stream, i.metal_st, i.make_df_args(rows, i.fill_bound()), &*i.fc.nax, &i.fc_norm, i.layer_refs());
+        auto outs = mx::array::make_arrays({{}, {}}, {mx::int32, mx::int32}, std::move(prim), std::move(inputs));
+        i.head_dev = std::move(outs[0]);
+        i.filled_dev = std::move(outs[1]);
+        i.unsettled.push_back(rows);
+        return;
+    }
     auto encoded = bf16(i.rms(i.fc.apply(bf16(features)), i.fc_norm));
     auto live = mx::minimum(mx::maximum(count, mx::array(0, mx::int32)), mx::array(rows, mx::int32));
     auto j = mx::arange(rows, mx::int32);
@@ -477,8 +607,8 @@ mx::array Qwen4DFlash2::draft_device_at(const mx::array& anchor, const mx::array
     i.to_device();
     const int bound = i.fill_bound();
     const auto filled = bound > i.fill_settled ? i.filled_dev : std::nullopt;  // slots a queued inject may leave empty
-    auto hid = i.run_backbone_device(anchor, position, bound, filled);
-    return i.select_from_hidden(hid, anchor, count);
+    auto bo = i.run_backbone_device(anchor, position, bound, filled, i.block - 1);
+    return i.select_from_hidden(bo, anchor, count);
 }
 
 std::array<mx::array, 3> Qwen4DFlash2::draft_tree_device_at(const mx::array& anchor, const mx::array& position,
@@ -490,8 +620,9 @@ std::array<mx::array, 3> Qwen4DFlash2::draft_tree_device_at(const mx::array& anc
     i.to_device();
     const int bound = i.fill_bound();
     const auto filled = bound > i.fill_settled ? i.filled_dev : std::nullopt;  // slots a queued inject may leave empty
-    auto hid = i.run_backbone_device(anchor, position, bound, filled);
-    return i.select_tree_from_hidden(hid, anchor, nodes, children, tau);
+    const int d_max = std::min(i.block - 1, std::min(7, std::max(1, nodes - 1)));
+    auto bo = i.run_backbone_device(anchor, position, bound, filled, d_max);
+    return i.select_tree_from_hidden(bo, anchor, nodes, children, tau);
 }
 
 void Qwen4DFlash2::warm_up() {

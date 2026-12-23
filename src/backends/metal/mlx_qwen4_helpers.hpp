@@ -82,14 +82,20 @@ struct PleWeights {
 // sparse: 0.0205 -> 0.0159 at 6K, 0.0406 -> 0.0258 at 10K, 0.0139 -> 0.0040 at 20K; the same at 3.5K).
 constexpr int kQwen4QsaFrom = 4096;
 
+struct PendingGdnReplay {
+    mlx::core::array conv_prev{0.0f}, conv_rows{0.0f}, keys{0.0f}, decay{0.0f}, deltas{0.0f}, state_before{0.0f};
+    std::vector<int32_t> rows;
+};
+
 struct Cache {
     std::optional<mlx::core::array> conv, state, ple_conv;
+    std::optional<PendingGdnReplay> pending;
     int kv_len = 0;
     int qsa_blocks = 0;
 };
 
 struct PrefixTape {
-    std::optional<mlx::core::array> conv_inputs, conv_prev, conv_rows, states, keys, decay, deltas;
+    std::optional<mlx::core::array> conv_inputs, conv_prev, conv_rows, states, keys, decay, deltas, state_before;
     std::optional<mlx::core::array> ple_prev, ple_rows;
 };
 

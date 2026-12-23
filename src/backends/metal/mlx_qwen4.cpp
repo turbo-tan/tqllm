@@ -1130,6 +1130,10 @@ struct Qwen4::Impl {
         return mx::add(routed_out, sh_out);
     }
 
+    void materialize_pending_gdn() {
+        q4d_materialize_pending_gdn(lw, caches, kv_keys, kv_values, kv_index, pos, conv - 1, kh, vh);
+    }
+
     std::vector<mx::array> op_roots(const mx::array& lg) const { std::vector<mx::array> r{lg}; for (int l = 0; l < layers; ++l) for (const auto* o : {&caches[size_t(l)].conv, &caches[size_t(l)].state, &caches[size_t(l)].ple_conv, &kv_keys[size_t(l)], &kv_values[size_t(l)]}) if (*o) r.push_back(**o); return r; }
     mx::array forward(std::span<const uint32_t> tokens, bool all_logits) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -1194,6 +1198,7 @@ struct Qwen4::Impl {
             }
         }
 
+        materialize_pending_gdn();
         if (cap_df) df_taps.assign(dflash_layers.size(), mx::array(0.0f)); if (n <= 16) ++qwen4_path_counts().mlx;
         for (int l = 0; l < layers; ++l) {
             if (tap_layer = l; ple && ple->layer == l) {
@@ -1628,6 +1633,7 @@ bool Qwen4::index_ready(int position) const {
 }
 
 Qwen4::Snapshot Qwen4::checkpoint() const {
+    const_cast<Impl*>(impl_.get())->materialize_pending_gdn();
     std::vector<int32_t> pt = impl_->ple_hist ? impl_->ple_hist->tokens() : std::vector<int32_t>{};
     Snapshot s;
     s.state_ = std::make_shared<Snapshot::State>(Snapshot::State{
@@ -1675,6 +1681,7 @@ void Qwen4::unpark(Parked p) {
 }
 
 void Qwen4::settle() const {
+    const_cast<Impl*>(impl_.get())->materialize_pending_gdn();
     std::vector<mx::array> all;
     for (const auto& c : impl_->caches) {
         if (c.conv) all.push_back(*c.conv);
@@ -1701,15 +1708,27 @@ void Qwen4::restore(const Snapshot& snapshot) {
 mx::array Qwen4::verify(std::span<const uint32_t> tokens, Verification& batch) {
     if (tokens.empty() || tokens.size() > 32) throw std::invalid_argument("qwen4 MLX: verify takes 1..32 tokens");
     batch.state_.reset();
-    const auto before = checkpoint();
+    std::vector<int32_t> pt_before = impl_->ple_hist ? impl_->ple_hist->tokens() : std::vector<int32_t>{};
+    Snapshot before;
+    before.state_ = std::make_shared<Snapshot::State>(Snapshot::State{
+        impl_.get(), impl_->epoch, impl_->revision, impl_->pos, impl_->caches, std::move(pt_before),
+        impl_->last_hidden, impl_->mtp_h});
     impl_->capture_prefix = true;
     for (auto& t : impl_->tapes) t = PrefixTape{};
     try {
         auto logits = impl_->forward(tokens, true);
+        auto before_caches = before.state_->caches;
+        for (int l = 0; l < impl_->layers; ++l) {
+            if (!impl_->lw[size_t(l)].full_attn && before_caches[size_t(l)].pending && impl_->tapes[size_t(l)].state_before) {
+                before_caches[size_t(l)].conv = impl_->tapes[size_t(l)].conv_prev;
+                before_caches[size_t(l)].state = impl_->tapes[size_t(l)].state_before;
+                before_caches[size_t(l)].pending.reset();
+            }
+        }
         std::vector<int32_t> pa = impl_->ple_hist ? impl_->ple_hist->tokens() : std::vector<int32_t>{};
         batch.state_ = std::make_shared<Verification::State>(Verification::State{
             impl_.get(), impl_->epoch, impl_->revision, before.state_->pos, int(tokens.size()),
-            before.state_->caches, impl_->caches, impl_->tapes, before.state_->ple_tokens, std::move(pa),
+            std::move(before_caches), impl_->caches, impl_->tapes, before.state_->ple_tokens, std::move(pa),
             impl_->tree ? impl_->tree->host_parents : std::vector<int32_t>{}, impl_->last_hidden, impl_->dflash_feats});
         impl_->capture_prefix = false;
         for (auto& t : impl_->tapes) t = PrefixTape{};
@@ -1785,24 +1804,15 @@ void Qwen4::accept_prefix(const Verification& batch, size_t count) {
         for (size_t i = 0; i < count; ++i) pref[i] = int32_t(i);
         const int ple_l = impl_->ple ? impl_->ple->layer : -1;
         const int ple_h = impl_->ple ? (impl_->ple->kernel - 1) * impl_->ple->hash.ngram : 0;
-        if (!q4d_accept_step(impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
-                             pref, s->start, impl_->conv - 1, impl_->kh, impl_->vh, ple_l, ple_h, false)) {
-            for (int l = 0; l < impl_->layers; ++l) {
-                auto& c = caches[size_t(l)];
-                const auto& tape = s->tapes[size_t(l)];
-                if (impl_->ple && impl_->ple->layer == l && tape.ple_prev && tape.ple_rows) {
-                    auto joined = mx::concatenate({*tape.ple_prev, mx::slice(*tape.ple_rows, {0, 0}, {int(count), tape.ple_rows->shape(1)})}, 0);
-                    c.ple_conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, int(count), int(count) + ple_h));
-                }
-                if (impl_->lw[size_t(l)].full_attn) {
-                    c.kv_len = s->start + int(count);
-                } else if (tape.conv_rows && tape.deltas) {
-                    auto joined = mx::concatenate({*tape.conv_prev, mx::slice(*tape.conv_rows, {0, 0}, {int(count), tape.conv_rows->shape(1)})}, 0);
-                    c.conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, int(count), int(count) + impl_->conv - 1));
-                    c.state = gdn_replay_prefix(*tape.keys, *tape.decay, *tape.deltas,
-                                                s->before[size_t(l)].state, int(count), nullptr, false);
-                }
-            }
+        const auto* q4d_v = tqllm::debug_value("q4_metal_decode");
+        const bool defer_ok = (!q4d_v || *q4d_v != "0") && !impl_->mtp && impl_->kv_tier == KvTier::Bf16;
+        const bool deferred = defer_ok && q4d_try_defer_gdn_accept(
+            impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
+            pref, s->start, impl_->conv - 1, impl_->kh, impl_->vh, ple_l, ple_h, false);
+        if (!deferred && !q4d_accept_step(impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
+                                          pref, s->start, impl_->conv - 1, impl_->kh, impl_->vh, ple_l, ple_h, false, false)) {
+            q4d_accept_mlx_fallback(impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
+                                    pref, s->start, s->count, impl_->conv - 1, ple_l, ple_h, false);
         }
     }
     if (impl_->mtp && size_t(impl_->layers) < caches.size()) caches[size_t(impl_->layers)] = impl_->caches[size_t(impl_->layers)];
@@ -1834,41 +1844,15 @@ void Qwen4::accept_path(const Verification& batch, const std::vector<int32_t>& r
     auto caches = s->after;
     const int ple_l = impl_->ple ? impl_->ple->layer : -1;
     const int ple_h = impl_->ple ? (impl_->ple->kernel - 1) * impl_->ple->hash.ngram : 0;
-    if (!q4d_accept_step(impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
-                         rows, s->start, impl_->conv - 1, impl_->kh, impl_->vh, ple_l, ple_h, true)) {
-        const auto index = mx::array(rows.data(), {count}, mx::int32);
-        std::vector<mx::array> kv_vals;
-        std::vector<std::pair<std::optional<mx::array>*, mx::array>> kv_moves;
-        for (int l = 0; l < impl_->layers; ++l) {
-            auto& c = caches[size_t(l)];
-            const auto& tape = s->tapes[size_t(l)];
-            if (impl_->ple && impl_->ple->layer == l && tape.ple_prev && tape.ple_rows) {
-                auto joined = mx::concatenate({*tape.ple_prev, mx::take(*tape.ple_rows, index, 0)}, 0);
-                c.ple_conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, count, count + ple_h));
-            }
-            if (impl_->lw[size_t(l)].full_attn) {
-                for (auto* kv : {&impl_->kv_keys[size_t(l)], &impl_->kv_values[size_t(l)], &impl_->kv_index[size_t(l)]}) {
-                    if (!*kv) continue;
-                    auto& a = **kv;
-                    auto mv = mx::take(mx::slice(a, {0, 0, s->start, 0}, {1, a.shape(1), s->start + s->count, a.shape(3)}), index, 2);
-                    kv_vals.push_back(mv);
-                    kv_moves.emplace_back(kv, std::move(mv));
-                }
-                c.kv_len = s->start + count;
-            } else {
-                auto joined = mx::concatenate({*tape.conv_prev, mx::take(*tape.conv_rows, index, 0)}, 0);
-                c.conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, count, count + impl_->conv - 1));
-                c.state = gdn_replay_prefix(*tape.keys, *tape.decay, *tape.deltas,
-                                            s->before[size_t(l)].state, count, &index, false);
-            }
-        }
-        if (!kv_vals.empty()) {
-            mx::eval(kv_vals);
-            for (const auto& [kv, mv] : kv_moves) {
-                auto& a = **kv;
-                a = mx::slice_update(a, mv, {0, 0, s->start, 0}, {1, a.shape(1), s->start + count, a.shape(3)});
-            }
-        }
+    const auto* q4d_v = tqllm::debug_value("q4_metal_decode");
+    const bool defer_ok = (!q4d_v || *q4d_v != "0") && !impl_->mtp && impl_->kv_tier == KvTier::Bf16;
+    const bool deferred = defer_ok && q4d_try_defer_gdn_accept(
+        impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
+        rows, s->start, impl_->conv - 1, impl_->kh, impl_->vh, ple_l, ple_h, true);
+    if (!deferred && !q4d_accept_step(impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
+                                      rows, s->start, impl_->conv - 1, impl_->kh, impl_->vh, ple_l, ple_h, true, false)) {
+        q4d_accept_mlx_fallback(impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
+                                rows, s->start, s->count, impl_->conv - 1, ple_l, ple_h, true);
     }
     if (impl_->mtp && size_t(impl_->layers) < caches.size()) caches[size_t(impl_->layers)] = impl_->caches[size_t(impl_->layers)];
     impl_->caches = std::move(caches);
@@ -1936,6 +1920,10 @@ mx::array Qwen4::verify_features(const Verification& batch, const std::vector<in
 void Qwen4::defer_eval(bool on) { impl_->no_eval = on; }
 mx::array Qwen4::lm_head_matmul(const mx::array& x) const { return qwen4_linear_bf16(impl_->lm_head, x); }
 mx::array Qwen4::draft_lm_head_matmul(const mx::array& x) const { return qwen4_linear_bf16(impl_->draft_lm_head ? *impl_->draft_lm_head : impl_->lm_head, x); }
+const NaxAffine* Qwen4::draft_lm_head_nax() const {
+    const auto& m = impl_->draft_lm_head ? *impl_->draft_lm_head : impl_->lm_head;
+    return (m.nax && !m.nax->q6 && !m.nax->tq4 && m.nax->bits == 4) ? &*m.nax : nullptr;
+}
 const mx::array* Qwen4::draft_vocab_ids() const { return impl_->draft_vocab_ids ? &*impl_->draft_vocab_ids : nullptr; }
 void Qwen4::warm_up(int verify_rows, int prefill_rows) {
     if (impl_->lm_head.nax && !impl_->lm_head.nax->q6 && impl_->lm_head.weight.size() > 1) {
