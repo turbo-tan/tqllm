@@ -215,12 +215,12 @@ def run(server, model, log, *, graphs, long_prompt=False, arena_mb=None, mtp=Fal
         if mtp:
             assert "captured MTP step graph" not in trace, trace
     elif full_banks:
-        assert "captured static full-step graph" in trace, trace
-        if mtp:
-            assert "captured MTP step graph" in trace, trace
         if arena_mb is not None:
-            assert "not kept:" in trace, trace
+            # a capture that allocates outside the arena is thrown away and the step runs eager (GraphRunner, #392)
+            assert "CUDA graph disabled after capture error: buffers outside the arena" in trace, trace
+            assert "captured static full-step graph" not in trace, trace
         else:
+            assert "captured static full-step graph" in trace, trace
             assert re.search(r"captured static full-step graph [^\n]*\(kept,", trace), trace
             if mtp:
                 assert re.search(r"captured MTP step graph [^\n]*\(kept,", trace), trace
