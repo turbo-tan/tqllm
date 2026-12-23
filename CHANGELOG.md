@@ -6,6 +6,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### New
+- **Flash-Next (`tqserve --np > 1`): pad and retry request-time bank shrinking when CUDA alignment leaves a slot short.** Includes half of the per-layer bank-padding margin on the initial concurrent shrink pass, trims the device pool, and retries up to 4 rounds with the full margin if bank-rebuild overhead still leaves free VRAM short of the running + arriving requirement, preventing needless serialization behind the running slot while preserving immediate queueing once banks hit their floor.
 - **Muse-Glimmer-1.5: sparse attention with a trained indexer** (`--qsa-from N`, opt-in, approximate, #324). Decode steps past N keys
   attend the 4,092 positions the indexer picks in each global layer instead of the whole cache. It works with and without the DFlash2
   drafter, draft trees included; the drafter does not change the text.

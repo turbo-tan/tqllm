@@ -579,6 +579,74 @@ int main() {
         }
     }
 
+    // Section 5: shrink_banks_to_fit retries with padding when CUDA bank-rebuild overhead leaves free VRAM slightly short
+    {
+        const size_t MB = kMiB;
+        const size_t pad40 = request_shrink_pad_bytes(40);
+        check(pad40 == 40 * tqllm::kExpertBankMaxPadding && pad40 > 15 * MB && pad40 < 17 * MB,
+              "request_shrink_pad_bytes(40) scales from kExpertBankMaxPadding (~16 MiB on 40 layers)");
+        auto run_case = [&](size_t initial_free, size_t need, bool retry_if_short,
+                            std::vector<size_t> & wants, const std::vector<int> & shrunk_counts,
+                            const std::vector<size_t> & next_free) -> bool {
+            size_t idx = 0, cur_free = initial_free;
+            return shrink_banks_to_fit(
+                initial_free, retry_if_short, 16 * MB,
+                [&](size_t free_b) { return free_b >= need ? 0 : need - free_b; },
+                [&](size_t want) {
+                    wants.push_back(want);
+                    const int s = idx < shrunk_counts.size() ? shrunk_counts[idx] : 0;
+                    if (s > 0 && idx < next_free.size()) cur_free = next_free[idx];
+                    ++idx;
+                    return s;
+                },
+                [&] { return cur_free; });
+        };
+
+        // (a) Single-pass concurrent convergence: 452 MiB free vs 525 MiB needed; round 0 requests
+        // 73 + 8 = 81 MiB, gains 76 MiB (528 MiB >= 525 MiB) -> returns true in 1 call (no second rebuild).
+        std::vector<size_t> wants;
+        check(run_case(452 * MB, 525 * MB, true, wants, {6}, {528 * MB}) &&
+                  wants == std::vector<size_t>({81 * MB}),
+              "shrink_banks_to_fit: round 0 half-pad converges in 1 pass when banks give enough back");
+
+        // (b) Multi-round fallback under heavy overhead: round 0 requests 73 + 8 = 81 MiB, gains only 60 MiB
+        // (512 MiB, 13 MiB short), round 1 requests 13 + 16 = 29 MiB and reaches 538 MiB.
+        wants.clear();
+        check(run_case(452 * MB, 525 * MB, true, wants, {6, 2}, {512 * MB, 538 * MB}) &&
+                  wants == std::vector<size_t>({81 * MB, 29 * MB}),
+              "shrink_banks_to_fit: retries with full pad when half-padded round 0 still leaves a shortfall");
+
+        // (c) Tiny 1 MiB shortfall losing on round 0 (524 -> 523 MiB on 1 + 8 = 9 MiB) -> round 1 requests
+        // 2 + 16 = 18 MiB and reaches 539 MiB.
+        wants.clear();
+        check(run_case(524 * MB, 525 * MB, true, wants, {2, 2}, {523 * MB, 539 * MB}) &&
+                  wants == std::vector<size_t>({9 * MB, 18 * MB}),
+              "shrink_banks_to_fit: allows padded round 1 even when round 0 yields net <= 0 free gain");
+
+        // (d) Banks already at batching floor (do_shrink returns 0): terminates immediately.
+        wants.clear();
+        check(!run_case(452 * MB, 525 * MB, true, wants, {0}, {}) &&
+                  wants == std::vector<size_t>({81 * MB}),
+              "shrink_banks_to_fit: stops immediately when banks cannot shrink below floor");
+
+        // (e) Padded retry yields no free-VRAM gain (fr_next <= fr on round 1): stops before round 2.
+        wants.clear();
+        check(!run_case(452 * MB, 525 * MB, true, wants, {2, 1, 1}, {512 * MB, 512 * MB, 540 * MB}) &&
+                  wants == std::vector<size_t>({81 * MB, 29 * MB}),
+              "shrink_banks_to_fit: stops after round 1 when padded retry makes no free-VRAM progress");
+
+        // (f) Already fits: 0 shrink calls.
+        wants.clear();
+        check(run_case(600 * MB, 525 * MB, true, wants, {1}, {610 * MB}) && wants.empty(),
+              "shrink_banks_to_fit: makes zero shrink calls when initial free already suffices");
+
+        // (g) retry_if_short == false: requests bare shortfall (73 MiB, zero pad) and stops after 1 round.
+        wants.clear();
+        check(!run_case(452 * MB, 525 * MB, false, wants, {6, 2}, {512 * MB, 538 * MB}) &&
+                  wants == std::vector<size_t>({73 * MB}),
+              "shrink_banks_to_fit: respects retry_if_short=false and runs 1 unpadded round");
+    }
+
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

@@ -758,26 +758,41 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
         bool alone = !P0;  // no other sequence runs: regrow_banks follows and its rule decides what stays free
         for (const auto & sl : slots_) alone = alone && (&sl == &S() || sl.done_ || !sl.model_);
-        size_t give = tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, fr > grow ? fr - grow : 0, f_.seq_fixed, has_model);
-        if (give && alone) {
-            // the same amount as regrow keeps, counted after the last decode's buffers went: with the larger one the banks gave
-            // ~1 GB back and grew it again in the same request, 0.5 s before each short prompt (3090, np 4)
-            release_decode_buffers(true);
-            fr = tqllm::device_free_bytes();
-            const size_t keep = regrow_keep(seq_rows);
-            give = keep > fr ? keep - fr : 0;
-        }
-        if (give) {
-            const int n = banks().shrink(give, int(slots_.size()) * c.topk);
-            std::fprintf(stderr, "tqllm: a request needs %zu MB more for its K/V: %d expert banks gave slots back\n", give >> 20, n);
+        bool others = false;
+        for (const auto & sl : slots_) others = others || (&sl != &S() && !sl.done_ && sl.model_);
+        auto short_now = [&](size_t free_b) {
+            return tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, free_b > grow ? free_b - grow : 0, f_.seq_fixed, has_model);
+        };
+        auto do_shrink = [&](size_t want) {
+            const int n = banks().shrink(want, int(slots_.size()) * c.topk);
+            std::fprintf(stderr, "tqllm: a request needs %zu MB more for its K/V: %d expert banks gave slots back\n", want >> 20, n);
+            return n;
+        };
+        auto read_free = [&] {
+            ck(cudaDeviceSynchronize());
+            ck(tqllm::trim_device_pool());
+            return tqllm::device_free_bytes();
+        };
+        bool fits = true;
+        if (alone) {
+            size_t give = short_now(fr);
+            if (give) {
+                // the same amount as regrow keeps, counted after the last decode's buffers went: with the larger one the banks gave
+                // ~1 GB back and grew it again in the same request, 0.5 s before each short prompt (3090, np 4)
+                release_decode_buffers(true);
+                fr = tqllm::device_free_bytes();
+                const size_t keep = regrow_keep(seq_rows);
+                give = keep > fr ? keep - fr : 0;
+            }
+            if (give) (void) do_shrink(give);
+        } else {
+            const size_t pad = tqllm::flashnext::request_shrink_pad_bytes(c.layers);
+            const bool shrunk_ok = tqllm::flashnext::shrink_banks_to_fit(fr, others, pad, short_now, do_shrink, read_free);
+            fits = !others || shrunk_ok;
         }
         // still short after the banks gave what they could (small cards: 12 / 16 GB, np 4, 11-08: the step then failed for
         // memory and every running request answered HTTP 500): refuse it now, before any of its state exists, so the server
         // queues it until a running request finishes ("out of memory" -> tqserve's admission requeue, admission.hpp)
-        bool others = false;
-        for (const auto & sl : slots_) others = others || (&sl != &S() && !sl.done_ && sl.model_);
-        const size_t fr2 = tqllm::device_free_bytes();
-        const bool fits = !(others && tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, fr2 > grow ? fr2 - grow : 0, f_.seq_fixed, has_model));
         // --split layer: each rank checks its own card's memory; admitted on one and refused on another, the ranks ran
         // different sets of requests ("the ranks diverged", np 8, 11-30): admitted only where every rank has room
         std::vector<int> per_rank{fits ? 1 : 0};

@@ -297,6 +297,39 @@ inline size_t request_shrink_bytes(const MemShape & s, const MemRun & r, size_t 
                                    size_t seq_fixed, bool has_model) {
     return request_shrink_bytes(s, tokens, free, context_keep(s, r).reserve, has_model ? 0 : seq_fixed);
 }
+
+// Rebuilding a smaller expert bank allocates its new contiguous buffers before freeing the old bank and rounds
+// allocations up cleanly under CUDA, so a single shrink matching the exact shortfall can gain slightly less free VRAM
+// than the logical slot-byte delta and still leave a concurrent slot a few MiB short. When `retry_if_short` is true,
+// include half of `retry_pad_bytes` on the first shrink pass to clear minor CUDA alignment losses without a second
+// rebuild, and retry up to 4 rounds with the full `retry_pad_bytes` margin if free memory still falls short,
+// stopping immediately if no banks shrink or a padded retry yields no net gain.
+constexpr int kMaxRequestShrinkRounds = 4;
+
+inline size_t request_shrink_pad_bytes(int layers) noexcept {
+    return size_t(std::max(1, layers)) * tqllm::kExpertBankMaxPadding;
+}
+
+template <class ShortfallFn, class ShrinkFn, class FreeFn>
+inline bool shrink_banks_to_fit(size_t initial_free, bool retry_if_short, size_t retry_pad_bytes,
+                                  ShortfallFn && shortfall, ShrinkFn && do_shrink, FreeFn && read_free) {
+    size_t fr = initial_free;
+    size_t rem = shortfall(fr);
+    if (!rem) return true;
+    const int max_rounds = retry_if_short ? kMaxRequestShrinkRounds : 1;
+    for (int round = 0; round < max_rounds && rem > 0; ++round) {
+        const size_t pad = !retry_if_short ? 0 : (round == 0 ? retry_pad_bytes / 2 : retry_pad_bytes);
+        const size_t want = rem <= SIZE_MAX - pad ? rem + pad : SIZE_MAX;
+        const int shrunk = do_shrink(want);
+        if (shrunk <= 0) break;
+        const size_t fr_next = read_free();
+        rem = shortfall(fr_next);
+        if (rem == 0) return true;
+        if (round > 0 && fr_next <= fr) break;
+        fr = fr_next;
+    }
+    return rem == 0;
+}
 // Several sequences: the K/V rows a new sequence allocates. With the prompt cache it is sized like one sequence's
 // (cached_sequence_rows: the request plus room for the next turn) and a next turn that does not fit reads its prompt
 // again; sizing every sequence to the slot context took ~1 GB per request from the banks (3090 np 4: 70 vs 105 tok/s).
