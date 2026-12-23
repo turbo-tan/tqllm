@@ -48,6 +48,14 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
     if (mt < 0 && ncols <= 8) {
         mt = u4h_tuned_lookup<FMT + (DT ? 64 : 0)>(rows, k, ncols);
     }
+    if (ncols <= 8 && mt == 11) {  // NW=4, MT=1 (8-chain exact order; better SM occupancy on 2048/4096 rows)
+        u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT, 4><<<(rows + 15) / 16, 128, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        return;
+    }
+    if (ncols <= 8 && mt == 12) {  // NW=4, MT=2 (8-chain exact order)
+        u4h_matvec_k<8, OUT, 2, FMT, 0, false, 1, DT, 4><<<(rows + 31) / 32, 128, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        return;
+    }
     if (ncols <= 8 && mt == 5) {  // MT 1 with prefetch
         u4h_matvec_k<8, OUT, 1, FMT, 1, false, 1, DT><<<(rows + 15) / 16, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
         return;
@@ -86,8 +94,15 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
         default:
             if (ncols > 8 && ncols <= 16) {
                 // 9..16 columns: shared activation loads pay off (3090: head 248320 x 5120 MT 1 / 2 / 4 = 1478 / 1156 /
-                // 982 us, 5120 x 17408 116 / 81 / 93 us)
-                if (mt < 0) mt = rows >= 65536 ? 4 : 2;
+                // 982 us, 5120 x 17408 116 / 81 / 93 us; 8192x2048 DT NW=4 MT=2 beats NW=8 on K5T/I8HT)
+                if (mt < 0) mt = rows >= 65536 ? 4 : (rows >= 4096 ? 2 : 1);
+                if constexpr (DT && (FMT == 6 || FMT == 15)) {
+                    if (mt == 2 && rows >= 8192) {
+                        tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<16, OUT, 2, FMT, 0, false, 1, DT, 4>), 128);
+                        u4h_matvec_k<16, OUT, 2, FMT, 0, false, 1, DT, 4><<<(rows + 31) / 32, 128, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+                        return;
+                    }
+                }
                 if (mt >= 4) tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<16, OUT, 4, FMT, 0, false, 1, DT>), 256);
                 else if (mt == 2) tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<16, OUT, 2, FMT, 0, false, 1, DT>), 256);
                 if (mt >= 4) u4h_matvec_k<16, OUT, 4, FMT, 0, false, 1, DT><<<(rows + 63) / 64, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);

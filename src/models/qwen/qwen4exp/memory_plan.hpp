@@ -106,6 +106,12 @@ inline bool kv_host_is_prefix(const std::vector<uint8_t> & on_host, size_t writt
     for (; i < w; ++i) if (on_host[i]) return false;
     return true;
 }
+// Whether written rows sit on the host. Pages past the written ones are host pages until a write promotes them, so counting
+// them says yes for every buffer that is not full: each request then dropped its kept sequence and its graphs (#441).
+inline bool kv_host_holds_rows(const std::vector<uint8_t> & on_host, size_t written_pages) {
+    const size_t w = std::min(written_pages, on_host.size());
+    return std::any_of(on_host.begin(), on_host.begin() + ptrdiff_t(w), [](uint8_t h) { return h != 0; });
+}
 // Leading pages a fresh buffer puts on the host before `written` bytes are copied in at once (conversation state import):
 // kv_to_host's front for that length (`front`), and at least the written pages the device share cannot hold, so the share
 // takes the newest rows and the host pages stay a prefix of the written ones.
@@ -220,6 +226,7 @@ struct MemRun {
     bool caching = false;        // --prompt-cache: every slot keeps its full context
     int manifest_drafts = 3;
     bool dflash = false;         // DFlash2 drafter loaded: reserve lazy verify / head buffer room on small cards
+    bool kv_unified = false;     // --kv-unified: slots share one context budget; reserve stays 256 MiB and keep_state uses measured state
 };
 
 struct ContextKeep { size_t state = 0, reserve = 0; };
@@ -240,7 +247,8 @@ inline ContextKeep context_keep(const MemShape & s, const MemRun & r) {
     const size_t moved = r.kv_host && r.context > 2 * keep
         ? size_t(s.attention_layers) * size_t(r.context - 2 * keep) * kv_row : 0;
     const size_t full = tqllm::prefill_context_bytes(r.context, 16, s.attention_layers, s.kv_heads, s.head_dim, s.index_dim, 4, 2048, s.kv_pos_bytes);
-    return {full > moved ? full - moved : 0, (r.sequences > 1 ? (r.context > 65536 ? size_t(2048) : size_t(256)) : size_t(1024)) * kMiB};
+    const size_t multi_reserve = r.kv_unified ? size_t(256) : (r.context > 65536 ? size_t(2048) : size_t(256));
+    return {full > moved ? full - moved : 0, (r.sequences > 1 ? multi_reserve : size_t(1024)) * kMiB};
 }
 
 // One sequence's attention K/V at `context` positions: per attention layer the K and V rows, the indexer's raw keys
@@ -260,7 +268,13 @@ inline size_t sequence_kv_bytes(const MemShape & s, int context, int ratio = 4) 
 // first, request_shrink_bytes); otherwise the full-context estimate, or the measurement when it is larger.
 inline size_t keep_state(const MemShape & s, const MemRun & r, size_t state_estimate, size_t measured_state) {
     (void) s;
-    return r.sequences > 1 && measured_state && !r.caching ? measured_state : std::max(state_estimate, measured_state);
+    return r.sequences > 1 && measured_state && (!r.caching || r.kv_unified) ? measured_state : std::max(state_estimate, measured_state);
+}
+
+// --kv-unified admission check: refuse a new request while other slots are running if combined active rows exceed the
+// shared context budget (the server queues it until a running request finishes).
+inline bool unified_kv_budget_exceeded(int running_others, size_t live_rows, size_t own_rows, size_t budget) noexcept {
+    return running_others > 0 && live_rows + own_rows > budget;
 }
 
 // Several sequences: the fixed non-KV state (PLE histories, GDN state, MTP buffers, etc.) stripped of whatever

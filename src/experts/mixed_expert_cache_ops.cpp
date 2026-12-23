@@ -68,13 +68,14 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
         if (id < 0 || id >= s.experts) continue;
         int target = -1;
         for (int j = 0; j < bank->cap; ++j) {
-            const int old = bank->ids[j]; if (keep.count(old) || bank->dripping[size_t(j)]) continue;
+            const int old = bank->ids[j]; if (keep.count(old) || bank->dripping[size_t(j)] || !bank->fits(j, id)) continue;
             if (target < 0 || old < 0) { target = j; if (old < 0) break; continue; }
             const double vj = slot_value(*bank, j, s.frequency[size_t(layer) * s.experts + old], s.clock);
             const double vt = slot_value(*bank, target, s.frequency[size_t(layer) * s.experts + bank->ids[target]], s.clock);
             if (vj < vt || (vj == vt && s.clock - bank->ages[j] < s.clock - bank->ages[target])) target = j;
         }
-        if (target < 0) break;
+        if (const int e = bank->sized ? bank->smallest_empty(id, [](int) { return false; }) : -1; e >= 0) target = e;
+        if (target < 0) { if (bank->sized) continue; break; }
         if (strict && bank->ids[target] >= 0) {
             const uint64_t age = s.clock - bank->ages[target], f = s.frequency[size_t(layer) * s.experts + bank->ids[target]];
             constexpr double decay = kValueDecay, mage = 8.0, mval = 2.0;  // a victim younger than mage with value >= mval stays
@@ -90,7 +91,7 @@ void MixedExpertCache::prefetch_impl(int layer, const std::vector<int> & ids, cu
         char * stage = s.pf_staging + size_t(staged) * total;
         checked(cudaMemcpyAsync(stage, src, total, cudaMemcpyHostToDevice, copy));  // the expert's packed block in one DMA
         s.counters.pf_copy_bytes += total;
-        const size_t off = for_each_bank_plane(*bank, target, [&](char * dev, size_t po, size_t bytes) {
+        const size_t off = for_each_bank_plane(*bank, target, id, [&](char * dev, size_t po, size_t bytes) {
             items.push_back({stage + po, dev, bytes});
         });
         ++staged;
@@ -156,11 +157,11 @@ int MixedExpertCache::drip_refill(size_t budget) {
             size_t plan_used = used; const size_t exp_bytes = State::expert_bytes(*bank); int next_slot = 0;
             while (planned.size() < quota && plan_used < budget) {
                 int slot = -1;
-                while (next_slot < bank->cap) {
+                while (!bank->sized && next_slot < bank->cap) {
                     if (bank->ids[size_t(next_slot)] < 0) { slot = next_slot++; break; }
                     ++next_slot;
                 }
-                if (slot < 0) { exhausted = true; break; }
+                if (slot < 0 && !bank->sized) { exhausted = true; break; }
                 const char * src = nullptr;
                 while (qi < q.size() &&
                        (std::find(bank->ids.begin(), bank->ids.end(), q[qi]) != bank->ids.end() ||
@@ -168,6 +169,10 @@ int MixedExpertCache::drip_refill(size_t budget) {
                     ++qi;
                 src = qi < q.size() ? s.prepacked(layer, q[qi]) : nullptr;
                 if (!src) { exhausted = true; break; }  // no empty slot or nothing left
+                if (bank->sized) {
+                    slot = bank->smallest_empty(q[qi], [&](int j) { return std::any_of(planned.begin(), planned.end(), [&](const Planned & p) { return p.slot == j; }); });
+                    if (slot < 0) { ++qi; continue; }  // a guess never moves or evicts another expert
+                }
                 s.validate_prepacked(*bank, src);
                 planned.push_back({slot, q[qi], src}); plan_used += exp_bytes; ++qi;
             }
@@ -178,7 +183,7 @@ int MixedExpertCache::drip_refill(size_t budget) {
             const int slot = item.slot, id = item.id; const char * src = item.src;
             if (!here && bank->used && bank->released) checked(cudaStreamWaitEvent(s.drip, bank->released, 0));
             if (!here && bank->pending && bank->ready) checked(cudaStreamWaitEvent(s.drip, bank->ready, 0));
-            const size_t off = for_each_bank_plane(*bank, slot, [&](char * dev, size_t po, size_t bytes) {
+            const size_t off = for_each_bank_plane(*bank, slot, id, [&](char * dev, size_t po, size_t bytes) {
                 batch_dst.push_back(dev); batch_src.push_back(src + po); batch_bytes.push_back(bytes);
             });
             // age 0: a queued expert the answer does not route to is the first victim, never one it uses
@@ -222,7 +227,10 @@ int MixedExpertCache::drip_from_loader(size_t budget) {
         while (!q.empty() && int(batch.size()) < empty && ((!issued && batch.empty()) || used + per * (batch.size() + 1) <= budget)) {
             const int id = q.front(); q.pop_front();
             if (std::find(bank.ids.begin(), bank.ids.end(), id) == bank.ids.end() &&
-                std::find(batch.begin(), batch.end(), id) == batch.end()) batch.push_back(id);
+                std::find(batch.begin(), batch.end(), id) == batch.end()) {
+                batch.push_back(id);
+                if (bank.sized && bank.place(batch, bank.occupied()).back() < 0) batch.pop_back();  // no empty slot holds it
+            }
         }
         if (!batch.empty()) {
             const uint64_t bytes_before = s.counters.transfer_bytes;
@@ -323,6 +331,39 @@ void MixedExpertCache::set_expert_layouts(int layer, int projection, std::shared
     if (s.banks.count(layer)) throw std::logic_error("mixed cache: expert layouts must be set before the layer's first bank");
     s.expert_layouts.resize(size_t(s.layers));
     s.expert_layouts[size_t(layer)][size_t(projection)] = std::move(layouts);
+}
+void MixedExpertCache::set_sized_slots(int layer, std::shared_ptr<const SizedSlots> slots) {
+    auto & s = *state_;
+    if (layer < 0 || layer >= s.layers || !slots || slots->experts_count() != s.experts)
+        throw std::invalid_argument("mixed cache: slot sizes need one entry per expert of a layer");
+    if (s.saved_piece.count(layer)) throw std::logic_error("mixed cache: slot sizes must be set before the layer's first bank");
+    s.sized_slots.resize(size_t(s.layers));
+    s.sized_slots[size_t(layer)] = std::move(slots);
+}
+size_t MixedExpertCache::fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count) {
+    auto & s = *state_;
+    count = first < ids.size() ? std::min(count, ids.size() - first) : 0;
+    const auto own = layer >= 0 && layer < s.layers ? s.sized(layer) : nullptr;
+    if (!own || count <= size_t(own->at_once())) return count;
+    const int cap = s.banks.count(layer) ? s.banks.at(layer)->cap : plan_slots(layer);
+    if (cap >= s.experts) return count;
+    std::vector<int> uniq; std::vector<size_t> pos;  // distinct experts and where each first appears
+    for (size_t i = 0; i < count; ++i)
+        if (std::find(uniq.begin(), uniq.end(), ids[first + i]) == uniq.end()) { uniq.push_back(ids[first + i]); pos.push_back(i); }
+    const auto at = own->place(own->table(cap), uniq);
+    for (size_t i = 0; i < at.size(); ++i) if (at[i] < 0) return pos[i];
+    return count;
+}
+std::vector<int> MixedExpertCache::fit_subset(int layer, const std::vector<int> & ids, bool empty_only) {
+    auto & s = *state_;
+    const auto own = layer >= 0 && layer < s.layers ? s.sized(layer) : nullptr;
+    if (!own || ids.empty()) return ids;
+    const auto it = s.banks.find(layer);
+    const int cap = it != s.banks.end() ? it->second->cap : plan_slots(layer);
+    const auto at = own->place(own->table(cap), ids, {}, empty_only && it != s.banks.end() ? it->second->occupied() : std::vector<uint8_t>{});
+    std::vector<int> out;
+    for (size_t i = 0; i < ids.size(); ++i) if (at[i] >= 0) out.push_back(ids[i]);
+    return out;
 }
 void MixedExpertCache::State::populate_prefill_admit_mask(int layer, const std::vector<int> & tc,
                                                           const std::vector<int> & tot,
@@ -561,7 +602,7 @@ void MixedExpertCache::set_layer_slots(const std::vector<int> & caps) {
     if (!s.banks.empty()) throw std::logic_error("mixed cache: per-layer slots must be set before the first bank");
     if (int(caps.size()) != s.layers) throw std::invalid_argument("mixed cache: per-layer slots need one count per layer");
     for (int c : caps) if (c <= 0 || c > s.experts) throw std::invalid_argument("mixed cache: per-layer slot count out of range");
-    s.layer_cap = caps;
+    s.layer_cap = caps; s.layer_plan = caps;
 }
 void MixedExpertCache::set_layer_tiers(const std::vector<int> & floor, size_t keep_bytes) {
     auto & s = *state_; s.tier_keep = keep_bytes;
@@ -611,18 +652,9 @@ int MixedExpertCache::temporary_bank_slots(int layer, int max_slots) const {
     const int target = s.layer_target.empty() ? s.cap_of(layer) : s.layer_target[size_t(layer)];
     return std::clamp(max_slots, 1, target);
 }
-bool MixedExpertCache::needs_regrow() const {
-    const auto & s = *state_;
-    if (s.layer_target.empty()) return false;
-    if (!s.layer_plan.empty() && s.layer_target != s.layer_plan) return true;
-    for (const auto & [l, b] : s.banks) {
-        const int target = !s.layer_plan.empty() ? s.layer_plan[size_t(l)] : s.layer_target[size_t(l)];
-        if (b->cap < target) return true;
-    }
-    return false;
-}
 namespace {
-void refill_released_bank(MixedExpertCache & cache, HostExpertTier * tier, int l, const std::vector<int> & held) {
+void refill_released_bank(MixedExpertCache & cache, HostExpertTier * tier, int l, std::vector<int> held) {
+    held = cache.fit_subset(l, held);
     if (held.empty()) return;
     size_t seed_n = held.size();
     if (tier) {
@@ -636,46 +668,156 @@ void refill_released_bank(MixedExpertCache & cache, HostExpertTier * tier, int l
         cache.queue_refill(l, std::vector<int>(held.begin() + ptrdiff_t(seed_n), held.end()));
     }
 }
+void chunked_prepare(MixedExpertCache & cache, HostExpertTier * tier, int l, const std::vector<int> & ids) {
+    if (ids.empty()) return;
+    size_t step = ids.size();
+    if (tier) {
+        const int act = tier->class_active_blocks(l);
+        if (act > 0 && step > size_t(act)) step = size_t(act);
+    }
+    for (size_t off = 0; off < ids.size(); off += step) {
+        const size_t count = std::min(step, ids.size() - off);
+        std::vector<int> batch(ids.begin() + ptrdiff_t(off), ids.begin() + ptrdiff_t(off + count));
+        (void) cache.prepare(l, batch);
+        cache.wait_misses();
+    }
+}
 }  // namespace
 
-int MixedExpertCache::regrow(size_t keep_free) {
-    auto & s = *state_; s.drip_quiesce(); if (s.layer_target.empty()) return 0;
+void MixedExpertCache::set_background_fill(bool on) { state_->background_fill = on; }
+
+bool MixedExpertCache::needs_regrow() const { return needs_regrow(0, {}); }
+
+bool MixedExpertCache::needs_regrow(size_t keep_free, const std::vector<int> & skip_layers) const { return needs_regrow(keep_free, skip_layers, 0); }
+
+bool MixedExpertCache::needs_regrow(size_t keep_free, const std::vector<int> & skip_layers, size_t releasable) const {
+    const auto & s = *state_;
+    if (s.layer_target.empty() && s.layer_plan.empty() && s.capacity <= 0) return false;
+    auto is_skipped = [&](int l) {
+        return std::find(skip_layers.begin(), skip_layers.end(), l) != skip_layers.end();
+    };
+    size_t fr = 0;
+    bool have_fr = false;
+    auto free_now = [&] {
+        if (!have_fr) { fr = driver_free_bytes(); fr += std::min(releasable, SIZE_MAX - fr); have_fr = true; }
+        return fr;
+    };
+    for (int l = 0; l < s.layers; ++l) {
+        if (is_skipped(l)) continue;
+        const int target = s.regrow_target(l);
+        if (target <= 0) continue;
+        const auto it = s.banks.find(l);
+        if (it != s.banks.end()) {
+            const State::Bank & b = *it->second;
+            if (b.temporary) continue;
+            if (b.cap < target) {
+                if (s.grow_bank_fits(l, b.cap, target, keep_free, free_now())) return true;
+                continue;
+            }
+            if (target >= s.experts && !s.background_fill && !s.refill_queue.count(l)) {
+                for (int e = 0; e < s.experts; ++e) if (!resident(l, e)) return true;
+            }
+            continue;
+        }
+        if (target >= s.experts && !s.background_fill && has_layout(l)) {
+            if (s.missing_bank_fits(l, target, keep_free, free_now())) return true;
+        } else {
+            const bool cap_low = l < int(s.layer_cap.size()) && s.layer_cap[size_t(l)] < target;
+            const bool tgt_low = l < int(s.layer_target.size()) && s.layer_target[size_t(l)] < target;
+            if (cap_low || tgt_low) return true;
+        }
+    }
+    return false;
+}
+
+int MixedExpertCache::regrow(size_t keep_free) { return regrow(keep_free, {}); }
+
+int MixedExpertCache::regrow(size_t keep_free, const std::vector<int> & skip_layers) {
+    auto & s = *state_;
+    if (s.layer_target.empty() && s.layer_plan.empty() && s.capacity <= 0) return 0;
+    if (s.layer_cap.empty() || int(s.layer_cap.size()) != s.layers) s.layer_cap.assign(size_t(s.layers), s.capacity);
     // the targets go back to the plan: a shrink_to_free for an earlier request's state (a kept K/V grown for a longer
     // prompt) lowered them, and every later short request then ran on the smaller banks with the memory left free
     // (RTX 3090, 32K then 128K: 12.0 of 15.8 GB of banks and ~3.7 GB free for every short row after it)
-    if (!s.layer_plan.empty()) s.layer_target = s.layer_plan;
+    if (!s.layer_target.empty() && !s.layer_plan.empty()) s.layer_target = s.layer_plan;
+    auto is_skipped = [&](int l) {
+        return std::find(skip_layers.begin(), skip_layers.end(), l) != skip_layers.end();
+    };
+    bool quiesced = false;
+    auto quiesce = [&] {
+        if (!quiesced) {
+            s.drip_quiesce();
+            quiesced = true;
+        }
+    };
     int n = 0;
+    auto fill_missing = [&](int l, int target) {
+        if (target < s.experts || s.background_fill || s.refill_queue.count(l)) return false;
+        const auto bank_it = s.banks.find(l);
+        if (bank_it == s.banks.end() || bank_it->second->temporary || bank_it->second->cap < s.experts) return false;
+        std::vector<int> missing;
+        for (int e = 0; e < s.experts; ++e) if (!resident(l, e)) missing.push_back(e);
+        if (missing.empty()) return false;
+        quiesce();
+        chunked_prepare(*this, s.tier, l, missing);
+        return true;
+    };
     // a bank below its target is rebuilt at the target now, with the experts it held: releasing it for a later prepare
     // let the bank refill take the freed memory first, and decode then built those layers' banks by evicting others
     for (int l = 0; l < s.layers; ++l) {
+        if (is_skipped(l)) continue;
+        const int target = s.regrow_target(l);
+        if (target <= 0) continue;
         const auto it = s.banks.find(l);
         if (it == s.banks.end()) {
-            if (!s.layer_cap.empty()) s.layer_cap[size_t(l)] = s.layer_target[size_t(l)];
-            if (l < int(s.planned.size())) s.planned[size_t(l)] = 0;
+            if (target >= s.experts && !s.background_fill && has_layout(l)) {
+                const size_t fr = driver_free_bytes();
+                if (s.missing_bank_fits(l, target, keep_free, fr)) {
+                    quiesce();
+                    s.layer_cap[size_t(l)] = target;
+                    if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
+                    s.planned[size_t(l)] = 1;
+                    std::vector<int> all_ids(size_t(s.experts));
+                    for (int e = 0; e < s.experts; ++e) all_ids[size_t(e)] = e;
+                    chunked_prepare(*this, s.tier, l, all_ids);
+                    ++n;
+                }
+            } else {
+                s.layer_cap[size_t(l)] = target;
+                if (l < int(s.planned.size())) s.planned[size_t(l)] = 0;
+            }
             continue;
         }
-        if (it->second->cap >= s.layer_target[size_t(l)]) continue;
+        if (it->second->temporary) continue;
+        if (it->second->cap >= target) {
+            if (fill_missing(l, target)) ++n;
+            continue;
+        }
         const size_t fr = driver_free_bytes();
-        const size_t grow = size_t(s.layer_target[size_t(l)] - it->second->cap) * s.slot_bytes(l);
-        if (fr < keep_free + grow) continue;
-        std::vector<int> held; for (int id : it->second->ids) if (id >= 0) held.push_back(id);
+        if (!s.grow_bank_fits(l, it->second->cap, target, keep_free, fr)) continue;
+        quiesce();
+        std::vector<int> held;
+        for (int id : it->second->ids) if (id >= 0) held.push_back(id);
         const int was = s.layer_cap[size_t(l)]; ++n;
-        s.layer_cap[size_t(l)] = s.layer_target[size_t(l)];
-        if (s.rebuild_in_place(l, held, std::min(keep_free, size_t(64) << 20))) continue;
-        s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = s.layer_target[size_t(l)];
-        if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
-        s.planned[size_t(l)] = 1;  // built at the target, not sized again by choose_cap
-        refill_released_bank(*this, s.tier, l, held);
+        s.layer_cap[size_t(l)] = target;
+        if (!s.rebuild_in_place(l, held, std::min(keep_free, size_t(64) << 20))) {
+            s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = target;
+            if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
+            s.planned[size_t(l)] = 1;  // built at the target, not sized again by choose_cap
+            if (target >= s.experts) chunked_prepare(*this, s.tier, l, held);
+            else refill_released_bank(*this, s.tier, l, held);
+        }
+        (void) fill_missing(l, target);
     }
     return n;
 }
 int MixedExpertCache::shrink_to_free(size_t need, int floor_slots, bool preserve_full) {
     auto & s = *state_; s.drip_quiesce();
     if (s.layer_cap.empty()) s.layer_cap.assign(size_t(s.layers), s.capacity);
-    std::vector<int> caps(size_t(s.layers)), floor(size_t(s.layers), std::max(1, floor_slots)); std::vector<size_t> sb(size_t(s.layers));
+    std::vector<int> caps(size_t(s.layers)), floor(size_t(s.layers), std::max(1, floor_slots)); std::vector<LayerBankBytes> sb(size_t(s.layers));
     for (int l = 0; l < s.layers; ++l) {
         const auto it = s.banks.find(l);
-        caps[size_t(l)] = it != s.banks.end() ? it->second->cap : s.cap_of(l); sb[size_t(l)] = it != s.banks.end() ? s.slot_bytes(l) : 0;
+        caps[size_t(l)] = it != s.banks.end() ? it->second->cap : s.cap_of(l); if (it != s.banks.end()) sb[size_t(l)] = s.bank_cost(l);
     }
     const auto next = preserve_full ? tqllm::shrink_waterfill_caps(caps, floor, sb, need)
                                     : tqllm::shrink_caps(caps, floor, sb, need);
@@ -687,7 +829,7 @@ int MixedExpertCache::shrink_to_free(size_t need, int floor_slots, bool preserve
         std::vector<int> held; for (int id : it->second->ids) if (id >= 0) held.push_back(id);
         const uint64_t * fq = s.frequency.data() + size_t(l) * s.experts;  // the most-used experts stay
         std::stable_sort(held.begin(), held.end(), [&](int a, int b) { return fq[a] > fq[b]; });
-        if (int(held.size()) > next[size_t(l)]) held.resize(size_t(next[size_t(l)]));
+        if (!s.sized(l) && int(held.size()) > next[size_t(l)]) held.resize(size_t(next[size_t(l)]));  // sized: the slots choose
         const int was = s.layer_cap[size_t(l)]; ++n;
         s.layer_cap[size_t(l)] = next[size_t(l)];
         if (!s.layer_target.empty()) s.layer_target[size_t(l)] = std::min(s.layer_target[size_t(l)], next[size_t(l)]);
@@ -734,13 +876,14 @@ int MixedExpertCache::grow_into(size_t keep_free, int max_slots) {
         const int was = s.layer_cap[size_t(l)]; ++n;
         s.layer_cap[size_t(l)] = cap;
         if (s.rebuild_in_place(l, held, std::min(keep_free, size_t(64) << 20))) {  // the held experts copied on the device; only the new ones come from the host
-            const std::vector<int> extra(want.begin() + std::ptrdiff_t(held.size()), want.end());
+            const std::vector<int> extra = fit_subset(l, std::vector<int>(want.begin() + std::ptrdiff_t(held.size()), want.end()), /*empty_only=*/true);
             if (!extra.empty()) { (void) prepare(l, extra); wait_misses(); }
             continue;
         }
         s.layer_cap[size_t(l)] = was; release_bank(l); s.layer_cap[size_t(l)] = cap;
         if (s.planned.size() != size_t(s.layers)) s.planned.assign(size_t(s.layers), 0);
         s.planned[size_t(l)] = 1;  // built at this size, not sized again by choose_cap
+        want = fit_subset(l, want);
         if (!want.empty()) { (void) prepare(l, want); wait_misses(); }
     }
     return n;
@@ -755,6 +898,7 @@ uint64_t MixedExpertCache::bank_gen(int layer) const {
 }
 MixedExpertCache::BankLayout MixedExpertCache::bank_layout(int layer) const {
     auto & s = *state_;
+    if (s.sized(layer)) throw std::logic_error("mixed cache: a bank with slots of their own size has no uniform layout");
     if (!s.banks.count(layer)) {  // evicted: the remembered layout, no device pointers
         BankLayout l; const auto & sp = s.saved_piece.at(layer);
         for (int i = 0; i < 6; ++i) { l.piece[i] = sp[size_t(i)]; l.block += sp[size_t(i)]; }
@@ -802,6 +946,8 @@ MixedExpertCache::RouteState MixedExpertCache::route_state(int layer) const {
 }
 void MixedExpertCache::bank_import(int layer, const BankState & st) {
     auto & s = *state_; s.drip_quiesce(); auto & b = *s.banks.at(layer);
+    if (b.sized) for (size_t j = 0; j < st.ids.size() && j < size_t(b.cap); ++j)
+        if (st.ids[j] >= 0 && !b.fits(int(j), st.ids[j])) throw std::invalid_argument("mixed cache: imported expert does not fit its slot");
     if (int(st.ids.size()) != b.cap || int(st.ages.size()) != b.cap || int(st.freq.size()) != s.experts)
         throw std::invalid_argument("mixed cache: imported bank state has the wrong shape");
     b.ids = st.ids; b.ages = st.ages; std::fill(b.speculative.begin(), b.speculative.end(), 0); std::fill(b.inflight.begin(), b.inflight.end(), 0); std::fill(b.pf_age.begin(), b.pf_age.end(), 0);
@@ -988,9 +1134,10 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
                 cap = std::min(cap, max_tier);
             }
         }
-        const int take = std::min<int>(cap, int(uniq.size()));
-        promote.assign(uniq.begin(), uniq.begin() + take);
-    } else if (max_promote > 0 && use_adaptive) {
+        promote = fit_subset(layer, uniq, /*empty_only=*/true);  // slots of their own size: only the ones an empty slot holds
+        if (int(promote.size()) > cap) promote.resize(size_t(cap));
+    }
+    if ((empty_slots == 0 || (bank.sized && promote.empty())) && max_promote > 0 && use_adaptive) {
         const bool async_capable = s.async_promote_capable();
         // When the caller opted into non-blocking async promotion on an async-capable GPU, never downgrade
         // a still-pending bank to synchronous blocking `promote`: skip this layer until its drip finishes.
@@ -998,21 +1145,24 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
             // Full bank: promote at most `max_promote` genuinely hot RAM-resident candidates that beat the
             // coldest VRAM resident with hysteresis and recent decayed heat, keeping VRAM responsive across
             // topic shifts without stalling GPU on NVMe reads.
-            float min_vram = 1e30f;
-            bool has_victim = false;
-            for (int j = 0; j < bank.cap; ++j) {
-                const int e = bank.ids[size_t(j)];
-                if (e < 0 || bank.dripping[size_t(j)]) continue;
-                const float sc = s.policy.blended(layer, e);
-                if (!has_victim || sc < min_vram) {
-                    min_vram = sc;
-                    has_victim = true;
+            // Slots of their own size: a candidate is weighed against the coldest resident whose slot holds it.
+            const auto coldest_for = [&](int id) {
+                float low = -1.0f;
+                for (int j = 0; j < bank.cap; ++j) {
+                    const int e = bank.ids[size_t(j)];
+                    if (e < 0 || bank.dripping[size_t(j)] || (bank.sized && !bank.fits(j, id))) continue;
+                    const float sc = s.policy.blended(layer, e);
+                    if (low < 0.0f || sc < low) low = sc;
                 }
-            }
-            if (has_victim) {
-                const float thresh = std::max(0.85f, min_vram * 1.50f);
+                return low;  // negative: none
+            };
+            float min_vram = bank.sized ? -1.0f : coldest_for(-1);
+            if (bank.sized || min_vram >= 0.0f) {
                 std::vector<std::pair<float, int>> cands;
                 for (int id : uniq) {
+                    const float low = bank.sized ? coldest_for(id) : min_vram;
+                    if (low < 0.0f) continue;
+                    const float thresh = std::max(0.85f, low * 1.50f);
                     if (require_in_tier && s.tier && s.tier->peek(layer, id) < 0) continue;
                     const float recent_heat = s.heat_of(layer, id);
                     const float sc = s.policy.blended(layer, id);
@@ -1023,6 +1173,7 @@ std::vector<int> MixedExpertCache::plan_cpu_lane_promotions(int layer, const std
                 std::vector<int> & dst = use_async ? *async_promote : promote;
                 for (size_t i = 0; i < cands.size() && int(dst.size()) < max_promote; ++i)
                     dst.push_back(cands[i].second);
+                if (bank.sized && !dst.empty()) min_vram = coldest_for(cands[0].second);
                 if (use_async && async_promote_gain && !dst.empty())
                     *async_promote_gain = cands[0].first / std::max(0.25f, min_vram);
             }
@@ -1227,12 +1378,17 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
             };
             for (const auto & sel : grp.want) {
                 if (std::find(bank.ids.begin(), bank.ids.end(), sel.id) != bank.ids.end()) continue;
-                int target = -1;
+                std::vector<uint8_t> unfit;
+                if (bank.sized) {
+                    unfit.resize(size_t(bank.cap));
+                    for (int j = 0; j < bank.cap; ++j) unfit[size_t(j)] = !bank.fits(j, sel.id);
+                }
+                int target = bank.sized ? bank.smallest_empty(sel.id, [](int) { return false; }) : -1;
                 bool skipped_drip = false;
                 for (int pass = 0; pass < 2 && target < 0; ++pass) {
                     for (int j = 0; j < bank.cap; ++j) {
                         const int old = bank.ids[size_t(j)];
-                        if (is_protected(old) || bank.dripping[size_t(j)]) continue;
+                        if (is_protected(old) || bank.dripping[size_t(j)] || (!unfit.empty() && unfit[size_t(j)])) continue;
                         if (pass == 0 && bank.in_use[size_t(j)]) continue;
                         if (old < 0) { target = j; break; }
                         if (bank.scan_transient[size_t(j)] != 0) {
@@ -1243,13 +1399,13 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                 if (target < 0 && use_adaptive) {
                     static const std::vector<uint8_t> no_protected;
                     target = s.policy.pick_victim(layer, bank.ids, bank.ages, bank.dripping, is_protected,
-                                                  no_protected, false, skipped_drip, &bank.in_use);
+                                                  no_protected, false, skipped_drip, &bank.in_use, unfit.empty() ? nullptr : &unfit);
                 } else if (target < 0) {
                     double vt = 0.0;
                     for (int pass = 0; pass < 2 && target < 0; ++pass) {
                         for (int j = 0; j < bank.cap; ++j) {
                             const int old = bank.ids[size_t(j)];
-                            if (is_protected(old) || bank.dripping[size_t(j)]) continue;
+                            if (is_protected(old) || bank.dripping[size_t(j)] || (!unfit.empty() && unfit[size_t(j)])) continue;
                             if (pass == 0 && bank.in_use[size_t(j)]) continue;
                             if (old < 0) { target = j; break; }
                             const double vj = s.heat_of(layer, old);
@@ -1269,7 +1425,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                     const uint16_t hint = s.demote_freq_hint(layer, old_id);
                     if (char * home = s.tier->demote(layer, old_id, s.tier_fence, hint)) {
                         demoted.push_back({layer, old_id});
-                        const size_t d2h_b = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
+                        const size_t d2h_b = for_each_bank_plane(bank, target, old_id, [&](char * dev, size_t po, size_t bytes) {
                             grp.back_dst.push_back(home + po);
                             grp.back_src.push_back(dev);
                             grp.back_bytes.push_back(bytes);
@@ -1285,7 +1441,7 @@ int MixedExpertCache::promote_async_batch(const std::vector<AsyncPromoteItem> & 
                 } else if (s.tier && old_id >= 0 && !bank.temporary) {
                     s.tier->restore_if_held(layer, old_id);
                 }
-                const size_t off = for_each_bank_plane(bank, target, [&](char * dev, size_t po, size_t bytes) {
+                const size_t off = for_each_bank_plane(bank, target, sel.id, [&](char * dev, size_t po, size_t bytes) {
                     grp.h2d_dst.push_back(dev);
                     grp.h2d_src.push_back(sel.packed_src + po);
                     grp.h2d_bytes.push_back(bytes);
@@ -1569,6 +1725,7 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
         if (!bank.stride[p]) { mats[size_t(p)] = {}; continue; }
         Mat m = bank.matrices[p];
         m.rows = (m.rows / bank.cap) * s.scratch_slots;
+        if (bank.sized) { m.meta = nullptr; m.slot_offsets = nullptr; }  // scratch slots all have the widest size
         m.p = base;
         base += expert_bank_piece_span(bank.stride[p] * size_t(s.scratch_slots));
         if (bank.aux_stride[p]) {

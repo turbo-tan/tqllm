@@ -176,6 +176,8 @@ int main() {
                           return h; };
         check(kv_host_is_prefix({1, 1, 0, 0}, 4) && kv_host_is_prefix({0, 0, 1, 1}, 2) && !kv_host_is_prefix({0, 1, 0}, 3) &&
               !kv_host_is_prefix({0, 0, 1}, 3), "kv prefix: host pages must lead the written pages");
+        check(!kv_host_holds_rows({0, 0, 1, 1}, 2) && !kv_host_holds_rows({1, 1}, 0) && kv_host_holds_rows({1, 0, 0}, 2) &&
+              kv_host_holds_rows({0, 0, 1}, 9), "kv rows on the host: unwritten host pages do not count (#441)");
         check(!kv_host_is_prefix(made(), 20), "kv prefix: the constructor's layout filled past the share breaks it (the import bug)");
         for (size_t w : {size_t(4), size_t(8), size_t(9), size_t(20), pages}) {
             auto h = made(); const size_t front = kv_fill_host_pages(w * pg, pg, share, 0);
@@ -309,6 +311,16 @@ int main() {
         check(sequence_kv_bytes(q4_q8, 81920) < sequence_kv_bytes(q4_bf, 81920), "qsa-q8 80K state smaller than bf16");
         check(context_keep(q4_q84, r256).state < size_t(2600) * kMiB, "qsa-q8q4 256K state fits under 2.6 GiB (got " + std::to_string(context_keep(q4_q84, r256).state / kMiB) + " MiB)");
         check(context_keep(q4_q8, r80).state < size_t(1100) * kMiB, "qsa-q8 80K state fits under 1.1 GiB (got " + std::to_string(context_keep(q4_q8, r80).state / kMiB) + " MiB)");
+        // --np 4 --context 140000 --kv-unified with qsa-q8 keeps 256 MiB reserve and measured state (not 2048 MiB + full state x 4)
+        MemRun r_kvu; r_kvu.context = 140000; r_kvu.sequences = 4; r_kvu.caching = true; r_kvu.kv_unified = true; r_kvu.dflash = true;
+        check(context_keep(q4_q8, r_kvu).reserve == 256 * kMiB, "kv_unified multi-slot reserve is 256 MiB even past 64K");
+        MemRun r_no_kvu = r_kvu; r_no_kvu.kv_unified = false;
+        check(context_keep(q4_q8, r_no_kvu).reserve == 2048 * kMiB, "quantized KV past 64K without kv_unified keeps 2048 MiB multi-slot reserve");
+        check(keep_state(q4_q8, r_kvu, context_keep(q4_q8, r_kvu).state, 171 * kMiB) == 171 * kMiB,
+              "kv_unified multi-slot uses measured per-slot fixed state even with prompt cache on");
+        check(!unified_kv_budget_exceeded(0, 140000, 140000, 140000), "solo request never refused by shared KV budget");
+        check(!unified_kv_budget_exceeded(2, 100000, 40000, 140000), "shared KV budget admits up to exact budget");
+        check(unified_kv_budget_exceeded(2, 100000, 40001, 140000), "shared KV budget refuses when active rows exceed budget");
     }
 
     // small-card default kv_host_keep (16384): 64K context with kv_host offloads positions past 32K, freeing device

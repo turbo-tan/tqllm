@@ -1854,41 +1854,41 @@ int main() {
             float ms = 0; cudaEventElapsedTime(&ms, a, b);
             std::printf("BENCH %-24s %.2f us\n", name, 1e3 * ms / iters);
         };
-        {
-            const int lr = 256, st = 4, rows = lr + st, cols = 8192, nc = 8, copies = 40;
+        for (int bnc : {8, 16}) {
+            const int lr = 256, st = 4, rows = lr + st, cols = 8192, copies = 40;
             int8_t * dw; __half * dsc, * dx, * dlow; float * dinj;
             cudaMalloc(&dw, size_t(copies) * rows * cols); cudaMalloc(&dsc, size_t(copies) * rows * (cols / 16) * 2);
-            cudaMalloc(&dx, size_t(nc) * cols * 2); cudaMalloc(&dlow, size_t(nc) * lr * 2); cudaMalloc(&dinj, size_t(nc) * st * 4);
+            cudaMalloc(&dx, size_t(bnc) * cols * 2); cudaMalloc(&dlow, size_t(bnc) * lr * 2); cudaMalloc(&dinj, size_t(bnc) * st * 4);
             cudaMemset(dw, 1, size_t(copies) * rows * cols); cudaMemset(dsc, 1, size_t(copies) * rows * (cols / 16) * 2);
-            cudaMemset(dx, 0, size_t(nc) * cols * 2);
-            bench("i8h_mma_split_k4", 400, [&](int i) {
+            cudaMemset(dx, 0, size_t(bnc) * cols * 2);
+            bench(bnc == 8 ? "i8h_mma_split_k4_n8" : "i8h_mma_split_k4_n16", 400, [&](int i) {
                 const int c = i % copies;
-                tqllm_cuda::i8h_mma_split_k4(dw + size_t(c) * rows * cols, dsc + size_t(c) * rows * (cols / 16), dx, dlow, dinj, lr, st, cols, nc, nullptr);
+                tqllm_cuda::i8h_mma_split_k4(dw + size_t(c) * rows * cols, dsc + size_t(c) * rows * (cols / 16), dx, dlow, dinj, lr, st, cols, bnc, nullptr);
             });
-            bench("i8h_matvec_fast_split", 400, [&](int i) {
+            bench(bnc == 8 ? "i8h_matvec_fast_spl_n8" : "i8h_matvec_fast_spl_n16", 400, [&](int i) {
                 const int c = i % copies;
-                tqllm_cuda::i8h_matvec_fast_split(dw + size_t(c) * rows * cols, dsc + size_t(c) * rows * (cols / 16), dx, dlow, dinj, lr, st, cols, nc, nullptr);
+                tqllm_cuda::i8h_matvec_fast_split(dw + size_t(c) * rows * cols, dsc + size_t(c) * rows * (cols / 16), dx, dlow, dinj, lr, st, cols, bnc, nullptr);
             });
             cudaFree(dw); cudaFree(dsc); cudaFree(dx); cudaFree(dlow); cudaFree(dinj);
         }
-        {
-            const int rows = 512, cols = 2048, nc = 8, copies = 40;
+        for (int bnc : {8, 16}) {
+            const int rows = 512, cols = 2048, copies = 40;
             int8_t * dwg, * dwu; __half * dsg, * dsu, * dx, * dyh; float * dy;
             cudaMalloc(&dwg, size_t(copies) * rows * cols); cudaMalloc(&dwu, size_t(copies) * rows * cols);
             cudaMalloc(&dsg, size_t(copies) * rows * (cols / 16) * 2); cudaMalloc(&dsu, size_t(copies) * rows * (cols / 16) * 2);
-            cudaMalloc(&dx, size_t(nc) * cols * 2); cudaMalloc(&dy, size_t(nc) * rows * 4); cudaMalloc(&dyh, size_t(nc) * rows * 2);
+            cudaMalloc(&dx, size_t(bnc) * cols * 2); cudaMalloc(&dy, size_t(bnc) * rows * 4); cudaMalloc(&dyh, size_t(bnc) * rows * 2);
             cudaMemset(dwg, 1, size_t(copies) * rows * cols); cudaMemset(dwu, 1, size_t(copies) * rows * cols);
             cudaMemset(dsg, 1, size_t(copies) * rows * (cols / 16) * 2); cudaMemset(dsu, 1, size_t(copies) * rows * (cols / 16) * 2);
-            cudaMemset(dx, 0, size_t(nc) * cols * 2);
-            bench("i8h_mma_swiglu", 400, [&](int i) {
+            cudaMemset(dx, 0, size_t(bnc) * cols * 2);
+            bench(bnc == 8 ? "i8h_mma_swiglu_n8" : "i8h_mma_swiglu_n16", 400, [&](int i) {
                 const int c = i % copies;
                 tqllm_cuda::i8h_mma_swiglu(dwg + size_t(c) * rows * cols, dsg + size_t(c) * rows * (cols / 16),
-                                           dwu + size_t(c) * rows * cols, dsu + size_t(c) * rows * (cols / 16), dx, dy, dyh, rows, cols, nc, nullptr);
+                                           dwu + size_t(c) * rows * cols, dsu + size_t(c) * rows * (cols / 16), dx, dy, dyh, rows, cols, bnc, nullptr);
             });
-            bench("i8h_gate_up_swiglu", 400, [&](int i) {
+            bench(bnc == 8 ? "i8h_gate_up_swiglu_n8" : "i8h_gate_up_swiglu_n16", 400, [&](int i) {
                 const int c = i % copies;
                 tqllm_cuda::i8h_gate_up_swiglu(dwg + size_t(c) * rows * cols, dsg + size_t(c) * rows * (cols / 16),
-                                               dwu + size_t(c) * rows * cols, dsu + size_t(c) * rows * (cols / 16), dx, dy, dyh, rows, cols, nc, nullptr);
+                                               dwu + size_t(c) * rows * cols, dsu + size_t(c) * rows * (cols / 16), dx, dy, dyh, rows, cols, bnc, nullptr);
             });
             cudaFree(dwg); cudaFree(dwu); cudaFree(dsg); cudaFree(dsu); cudaFree(dx); cudaFree(dy); cudaFree(dyh);
         }
