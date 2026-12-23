@@ -220,11 +220,11 @@ Generated from `config/debug_keys.yaml`.
 | `q4d_nax_split_cls` | MASK | Q4MetalDecode: q4d_skip class mask the q4d_nax_split override applies to (default 3072: GDN qkvz + attention qkv) |
 | `q4d_moe_unfused` |  | Q4MetalDecode: separate top-k and SwiGLU dispatches instead of fusing them into the MoE gate+up / shared down (A/B) |
 | `q4d_hc_unfused` |  | Q4MetalDecode: separate HC combine+norm dispatches instead of fusing them into the next 4-bit HC down (A/B) |
-| `q4d_chunk` | N | Q4MetalDecode: layers per primitive after the PLE split, each async_eval'd while the next is encoded (default 4, 0 = one primitive) |
+| `q4d_chunk` | N | Q4MetalDecode: layers per primitive after the PLE split, each async_eval'd while the next is encoded (default 2, 0 = one primitive) |
 | `q4d_skip` | MASK | Q4MetalDecode: drop dispatch classes by bitmask to time them by difference (garbage output, timing only) |
 | `q4d_dump` | PREFIX | Q4MetalDecode: first call runs one layer per slice and writes per-layer residuals / FFN input / MoE output to PREFIX.raw.f32 (parity probe) |
 | `q4d_steps` | MASK | Q4MetalDecode: raw path serves only decode calls whose bit is set (bit 0 = first call), others use MLX; parity probe |
-| `q4_metal_decode` |  | Qwen4 MLX: enable experimental Q4MetalDecode kernel path (default off until #163 exact and >140 tok/s) |
+| `q4_metal_decode` | 0\|1 | Qwen4 MLX: single-encoder Metal decode path on M5 (default on; set q4_metal_decode:0 to force MLX path) |
 | `qsa_check` |  | QSA indexer: the top-k selection compared with a full sort |
 | `qsa_mass` | N | 27B QSA: for N sparse verify blocks, eagerly, the share of row 0's dense attention on its selected keys per layer |
 | `qsa_tc_check` |  | QSA indexer: tensor-core top-k sets vs the fp32 scores, counts on stderr |
