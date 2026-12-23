@@ -482,9 +482,8 @@ bool FlashNextEngine::abort_prefill(tqllm::TpComm * agreed_split) {
             if (m->prep_next_.valid()) { try { const size_t h0 = m->prep_next_.get().hist0; m->history.rollback(h0); } catch (...) {} }
             m->release_prefill(); m->pf_borrowed.clear(); m->prompt_emb.clear(); m->keep_embeddings = false;
         }
-        const bool arena_grew = f_.arena.size > f_.arena_decode;
-    arena_resize(f_.arena_decode);
-    if (host_res || arena_grew || P >= 256) trim_default_mempool();
+        arena_resize(f_.arena_decode);
+        trim_default_mempool();
         // a multi-chunk prompt cleared the MTP bank for its room and only its catch-up rebuilds it: rebuilt here before the
         // refill takes the free memory, else every later request failed at "expert bank upload of 500 MiB for layer 40"
         restore_mtp_bank();
@@ -783,9 +782,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 ck(cudaDeviceSynchronize()); f_.cp->rt.dhc.release();
                 for (auto & hp : st.half) if (hp) { ck(cudaFree(hp)); hp = nullptr; } st.half_bytes = 0; st.K = 0;
                 f_.cp->rt.qsa_batch.reset(); tqllm_cuda::fn_gdn_release_workspaces();
-                const bool arena_grew = f_.arena.size > f_.arena_decode;
-    arena_resize(f_.arena_decode);
-    if (host_res || arena_grew || P >= 256) trim_default_mempool();
+                arena_resize(f_.arena_decode);
+                trim_default_mempool();
                 ck(tqllm::trim_device_pool());
             }
         }
