@@ -1,5 +1,6 @@
 // tqserve engine options: --exact and the Flash-Next prefill parameters parse into EngineOptions, keep -1 (engine default) when absent,
 // and reject out-of-range values.
+#include "tqllm/model.hpp"
 #include "tqllm/options.hpp"
 #include <cstdio>
 #include <cstring>
@@ -123,6 +124,13 @@ int main() {
     expect(tqllm::exact_conflicts(parse({"--dense-quant", "nvfp4"}), false, false, no_env).size() == 1 &&
            tqllm::exact_conflicts(parse({"--dense-quant", "fp8"}), false, false, no_env).size() == 1,
            "exact + --dense-quant != off");
+    expect(!d.kv_unified && parse({"--kv-unified"}).kv_unified && parse({"-kvu"}).kv_unified, "--kv-unified / -kvu");
+    {
+        bool refused_non_fn = false;
+        try { tqllm::Model("nonexistent.gguf", "", 4096, 2, parse({"--kv-unified"})); }
+        catch (const std::invalid_argument & e) { refused_non_fn = std::string(e.what()).find("--kv-unified") != std::string::npos; }
+        expect(refused_non_fn, "--kv-unified refused on non-.tqfn models");
+    }
     std::printf(fail ? "ENGINE_OPTIONS FAIL\n" : "ENGINE_OPTIONS PASS\n");
     return fail ? 1 : 0;
 }

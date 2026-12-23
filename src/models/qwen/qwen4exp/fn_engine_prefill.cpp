@@ -603,7 +603,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         } else if (split) DecodeModel::split_min(*split, &ok);
         if (!ok) { std::fprintf(stderr, "tqllm: prompt cache: the kept K/V cannot grow to this request: the prompt is read afresh\n"); P0 = 0; }
     }
-    size_t seq_rows = slots_.size() > 1 ? tqllm::flashnext::multi_sequence_rows(caching(), prompt.size(), reserve, size_t(slot_context()))
+    size_t seq_rows = (f_.cp->run.kv_unified && slots_.size() > 1)
+                          ? (P0 ? size_t(S().model_->kv_capacity)
+                                : std::min<size_t>(size_t(slot_context()), ((prompt.size() + reserve + 64) + 511) / 512 * 512))
+                          : slots_.size() > 1 ? tqllm::flashnext::multi_sequence_rows(caching(), prompt.size(), reserve, size_t(slot_context()))
                           : P0 ? size_t(S().model_->kv_capacity)
                           : caching() ? cached_sequence_rows(prompt.size(), reserve, size_t(slot_context())) : prompt.size() + reserve + 16;
     if (!P0 && slots_.size() == 1 && !caching() && f_.kv_capacity_full && f_.kv_capacity_full <= 32768 && !f_.cp->run.small_card)
@@ -624,8 +627,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     S().snap_ = S().live_ = 0;  // set again once this prefill has completed
     const bool oversized_reuse = f_.cache && f_.cache->needs_regrow() && S().model_ && size_t(S().model_->kv_capacity) > seq_rows;
     const bool reuse_model = !P0 && S().model_ && seq_rows <= size_t(S().model_->kv_capacity) &&
-                             size_t(S().model_->kv_capacity) <= std::max<size_t>(seq_rows, 16384) &&
-                             !S().model_->any_host_kv() && slots_.size() == 1 && !oversized_reuse;
+                             size_t(S().model_->kv_capacity) <= std::max<size_t>(seq_rows, slots_.size() > 1 ? size_t(4096) : size_t(16384)) &&
+                             !S().model_->any_host_kv() && (slots_.size() == 1 || f_.cp->run.kv_unified) && !oversized_reuse;
     if (reuse_model) seq_rows = size_t(S().model_->kv_capacity);
     if (!P0) { if (!reuse_model) S().model_.reset(); if (caching()) S().conv_ = ++conv_clock_; }  // a new conversation in this slot
     S().prompt_res_.reset();
@@ -701,6 +704,18 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             if (&sl == &S() || sl.done_ || !sl.model_) continue;
             const size_t total = sl.plen_ + size_t(sl.generate_) + 16, at = size_t(std::max(0, sl.model_->position));
             if (total > at) grow += tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, int(total)) - tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, int(at));
+        }
+        if (f_.cp->run.kv_unified) {
+            size_t live_rows = 0; int running_others = 0;
+            for (const auto & sl : slots_)
+                if (&sl != &S() && !sl.done_ && sl.model_) {
+                    ++running_others;
+                    live_rows += size_t(sl.model_->position) + size_t(std::max(0, sl.generate_ - int(sl.out_.size()))) + 16;
+                }
+            if (tqllm::flashnext::unified_kv_budget_exceeded(running_others, live_rows, own, size_t(slot_context()))) {
+                refused_ = true;
+                throw std::runtime_error("out of memory: shared KV budget busy beside running requests; waiting for one to finish");
+            }
         }
         // a slot that starts a new sequence allocates its PLE histories / GDN state on the first forward (11-09)
         const bool has_model = bool(S().model_);
