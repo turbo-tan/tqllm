@@ -116,6 +116,8 @@ struct Q4DecodeModelSpec {
     std::vector<int> dflash_layers;
 };
 
+struct PendingGdnReplay;
+
 struct Q4DecodeStateSlot {
     // K/V caches updated in-place at [kv_len_before .. kv_len_before + n).
     // Must be pre-allocated BF16 buffers with cap % 64 == 0 and finite tail values.
@@ -128,6 +130,7 @@ struct Q4DecodeStateSlot {
     std::vector<uint8_t> qsa_sparse;
     std::vector<const mlx::core::array*> gdn_conv;
     std::vector<const mlx::core::array*> gdn_state;
+    std::vector<const PendingGdnReplay*> gdn_pending;
     int qsa_from = 0;
     bool exact_attention = false;  // Qwen4::exact(): attention as decode_attention_exact
     bool reuse_norm = false;       // q4d_dump only: the slice starts from the previous slice's norm buffer
@@ -335,6 +338,51 @@ bool q4d_accept_step(
     int conv_hist,
     int kh,
     int vh,
+    int ple_layer,
+    int ple_hist,
+    bool compact_kv,
+    bool skip_gdn = false);
+
+bool q4d_try_defer_gdn_accept(
+    const std::vector<LayerWeights>& lw,
+    const std::vector<Cache>& before_caches,
+    const std::vector<PrefixTape>& tapes,
+    std::vector<Cache>& caches,
+    std::vector<std::optional<mlx::core::array>>& kv_keys,
+    std::vector<std::optional<mlx::core::array>>& kv_values,
+    std::vector<std::optional<mlx::core::array>>& kv_index,
+    const std::vector<int32_t>& rows,
+    int start,
+    int conv_hist,
+    int kh,
+    int vh,
+    int ple_layer,
+    int ple_hist,
+    bool compact_kv);
+
+void q4d_materialize_pending_gdn(
+    const std::vector<LayerWeights>& lw,
+    std::vector<Cache>& caches,
+    std::vector<std::optional<mlx::core::array>>& kv_keys,
+    std::vector<std::optional<mlx::core::array>>& kv_values,
+    std::vector<std::optional<mlx::core::array>>& kv_index,
+    int pos,
+    int conv_hist,
+    int kh,
+    int vh);
+
+void q4d_accept_mlx_fallback(
+    const std::vector<LayerWeights>& lw,
+    const std::vector<Cache>& before_caches,
+    const std::vector<PrefixTape>& tapes,
+    std::vector<Cache>& caches,
+    std::vector<std::optional<mlx::core::array>>& kv_keys,
+    std::vector<std::optional<mlx::core::array>>& kv_values,
+    std::vector<std::optional<mlx::core::array>>& kv_index,
+    const std::vector<int32_t>& rows,
+    int start,
+    int batch_count,
+    int conv_hist,
     int ple_layer,
     int ple_hist,
     bool compact_kv);
