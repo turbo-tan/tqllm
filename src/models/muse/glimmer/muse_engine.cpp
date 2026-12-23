@@ -2,6 +2,7 @@
 // Q8_0/Q8E/I8H, IQ*, BF16, FP16, F32), native quantized token-embedding gather, fused scaleless embed_norm,
 // packed QKVG & GateUp projections, hybrid SWA (RoPE + ring-buffer KV) / global (NoPE + BF16/Q8-g32/Q4-g32 KV)
 // attention, in-process multi-GPU layer split (--split layer + auto-split), batched verify logits, and CUDA Graphs.
+#include "debug.hpp"
 #include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 #include "nvfp4_dense_mma.cuh"
@@ -163,6 +164,9 @@ void MuseEngine::init_from_gguf(const GgufFile & f, const std::string & draft) {
     } else {
         allocate();
     }
+    if (const char * qsa = debug_cstr("muse_qsa"); qsa && *qsa) {
+        qsa_open(qsa);
+    }
 }
 
 MuseEngine::~MuseEngine() {
@@ -187,6 +191,7 @@ void MuseEngine::cleanup_cuda() {
         drafter_.reset();
     }
 
+    qsa_.reset();
     layer_.clear();
     slot_.clear();
     out_norm_ = Buf{};
@@ -1504,6 +1509,10 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
         __half * kc_s = quant_kv ? st.kc_s[l].as<__half>() : nullptr;
         __half * vc_s = quant_kv ? st.vc_s[l].as<__half>() : nullptr;
 
+        if (qsa_ && !is_swa) {
+            qsa_index(l, x, n, pos);
+        }
+
         const bf16 * gate_ptr = nullptr;
         size_t gate_stride = size_t(QD);
 
@@ -1583,7 +1592,9 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
             void * o_in = (o_mode == mk::PrepOut::Bf16) ? static_cast<void *>(at) : D.xh.p;
             const int * tdep = tree_verify_ ? D.d_tree_dep.as<int>() : nullptr;
             const uint16_t * tanc = tree_verify_ ? D.d_tree_anc.as<uint16_t>() : nullptr;
-            if (quant_kv) {
+            if (qsa_ && !is_swa && qsa_attend(l, q, gate_ptr, gate_stride, o_in, n, pos, o_mode)) {
+                // sparse: written by qsa_attend
+            } else if (quant_kv) {
                 mk::attention_hd128_gated_quant(q, st.kc[l].p, st.vc[l].p, kc_s, vc_s, k_bits_, v_bits_,
                                                 gate_ptr, gate_stride, o_in, D.part.as<float>(),
                                                 dp, n, seq_hint, NH, NKV, scale, o_mode, D.stream,
@@ -1832,7 +1843,7 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
     verify_amax_mapped_ready_ = uses_mapped_verify_amax(n, head, all_rows, need_full_logits);
     const bool tree_active = all_rows && tree_verify_;
     const int seq_max = int(pos) + n;
-    const bool graph_eligible = head && !has_active_images_in_range(pos, n) &&
+    const bool graph_eligible = head && !qsa_ && !has_active_images_in_range(pos, n) &&
         ((n == 1 && !all_rows) || (all_rows && n >= 1 && n <= kMaxVerifyN));
     const int mode_key = (cur_slot_ << 4) | (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0) | (tree_active ? 8 : 0);
     const int bucket = std::max<int>(640, int(context_));

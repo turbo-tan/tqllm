@@ -13,6 +13,7 @@
 #include "muse_arch.hpp"
 #include "muse_continuation.hpp"
 #include "muse_kernels.cuh"
+#include "muse_qsa.hpp"
 #include "muse_vmm_kv.hpp"
 #include "nvfp4_dense_mma.cuh"
 #include "quant_kernels.cuh"
@@ -169,6 +170,8 @@ struct DevCtx {
 };
 
 struct MuseEngine;
+struct MuseQsa;  // muse_qsa.cpp
+struct MuseQsaDelete { void operator()(MuseQsa * q) const; };
 
 struct ScopedRank {
     MuseEngine & eng;
@@ -304,6 +307,14 @@ struct MuseEngine final : Engine {
     bool skip_feat_tap_ = false;
     int feat_rows_ = 0;
     bool capture_feat_ = true;
+
+    // QSA indexers (muse_qsa.hpp; today only the #324 study opens them)
+    std::unique_ptr<MuseQsa, MuseQsaDelete> qsa_;
+    void qsa_open(const std::string & path);
+    void qsa_index(uint32_t l, const bf16 * x, int n, uint32_t pos);
+    bool qsa_attend(uint32_t l, const bf16 * q, const bf16 * gate, size_t gate_stride, void * out, int n, uint32_t pos, mk::PrepOut mode);
+    tqllm_cuda::QsaBatchScratch & qsa_scratch(int budget);
+    void qsa_record_mass(uint32_t l, const bf16 * q, int n, uint32_t pos);
 
     // Multimodal prompt-image seam (implemented in muse_input.cpp when TQLLM_MUSE_HAS_INPUT is set).
     Buf mm_img_;

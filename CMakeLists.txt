@@ -287,6 +287,10 @@ add_executable(test-muse-arch tests/muse_arch.cpp src/models/muse/glimmer/muse_a
 target_include_directories(test-muse-arch PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
 add_test(NAME muse-arch COMMAND test-muse-arch)
 set_tests_properties(muse-arch PROPERTIES LABELS cpu)
+add_executable(test-muse-qsa-shares tests/muse_qsa_shares.cpp)  # #324 study: baseline picks and attention shares
+target_include_directories(test-muse-qsa-shares PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
+add_test(NAME muse-qsa-shares COMMAND test-muse-qsa-shares)
+set_tests_properties(muse-qsa-shares PROPERTIES LABELS cpu)
 add_executable(test-muse-tokenizer tests/muse_tokenizer.cpp)
 target_include_directories(test-muse-tokenizer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/core ${CMAKE_CURRENT_SOURCE_DIR}/src/core/hf)
 target_link_libraries(test-muse-tokenizer PRIVATE tqllm)
@@ -598,6 +602,7 @@ if(TQLLM_CUDA)
   if(TQLLM_MODEL_MUSE)
     target_sources(tqllm PRIVATE
       src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_spec.cpp src/models/muse/glimmer/muse_turns.cpp
+      src/models/muse/glimmer/muse_qsa.cpp
       src/models/muse/glimmer/muse_multigpu.cpp src/models/muse/glimmer/muse_tp.cpp
       src/models/muse/glimmer/muse_kernels.cu src/models/muse/glimmer/muse_tp_kernels.cu
       src/models/muse/glimmer/muse_kv_quant.cu)
@@ -803,6 +808,11 @@ if(TQLLM_CUDA)
   add_executable(tqserve tools/tqserve.cpp ${TQLLM_FLASHNEXT_SERVE})
   target_include_directories(tqserve PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tools ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
   target_link_libraries(tqserve PRIVATE tqllm tqjinja CUDA::cudart CUDA::cublas)
+  if(TQLLM_MODEL_MUSE)  # debug: does the Muse QSA indexer select well past its training length (#324)
+    add_executable(muse-qsa-study EXCLUDE_FROM_ALL tools/muse_qsa_study.cpp)
+    target_include_directories(muse-qsa-study PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
+    target_link_libraries(muse-qsa-study PRIVATE tqllm CUDA::cudart)
+  endif()
   # tqkld scores every engine tqserve serves, Flash-Next .tqfn included
   add_executable(tqkld tools/tqkld.cpp ${TQLLM_FLASHNEXT_SERVE})
   target_include_directories(tqkld PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR}/generated)
