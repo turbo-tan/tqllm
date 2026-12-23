@@ -136,6 +136,70 @@ int main() {
         }
     }
     if (cudaGetLastError() != cudaSuccess) { std::puts("FAIL: CUDA error (GQA-8)"); ok = false; }
+    // Verify fn_attention_split_gqa8 (heads=16, kvheads=2, dim=256) against exact CPU causal attention
+    {
+        const int g8_heads = 16, g8_kvh = 2, g8_gqa = g8_heads / g8_kvh;
+        const size_t g8_qrow = size_t(g8_heads) * dim, g8_krow = size_t(g8_kvh) * dim;
+        const float scale = 1.f / 16.f;
+        for (const auto & [pos, n] : std::vector<std::pair<int, int>>{{0, 8}, {125, 8}, {256, 8}}) {
+            const int total = pos + n;
+            std::vector<float> q_h(size_t(n) * g8_qrow);
+            std::vector<__nv_bfloat16> kc(size_t(total) * g8_krow), vc(size_t(total) * g8_krow);
+            for (size_t i = 0; i < q_h.size(); ++i) q_h[i] = 0.6f * std::sin(float(i) * .0193f + float(pos)) - 0.1f * std::cos(float(i) * .0031f);
+            for (size_t i = 0; i < kc.size(); ++i) {
+                kc[i] = __float2bfloat16(0.5f * std::cos(float(i) * .0117f + 0.3f * float(n)));
+                vc[i] = __float2bfloat16(0.5f * std::sin(float(i) * .0089f - 0.2f * float(pos)));
+            }
+            float * dq = up(q_h), * do_gpu = nullptr, * ws = nullptr;
+            cudaMalloc(&do_gpu, size_t(n) * g8_qrow * sizeof(float));
+            cudaMalloc(&ws, std::max<size_t>(1, tqllm_cuda::fn_dense_attention_workspace(g8_heads, dim, n, pos)) * sizeof(float));
+            __nv_bfloat16 * dkc = nullptr, * dvc = nullptr;
+            cudaMalloc(&dkc, kc.size() * sizeof(__nv_bfloat16));
+            cudaMalloc(&dvc, vc.size() * sizeof(__nv_bfloat16));
+            cudaMemcpy(dkc, kc.data(), kc.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+            cudaMemcpy(dvc, vc.data(), vc.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+            tqllm_cuda::fn_dense_attention(dq, dkc, dvc, do_gpu, g8_heads, g8_kvh, dim, n, pos, nullptr, ws);
+            cudaDeviceSynchronize();
+            const auto gpu_out = down(do_gpu, size_t(n) * g8_qrow);
+            float max_diff = 0.f;
+            for (int t = 0; t < n; ++t) {
+                const int count = pos + t + 1;
+                for (int h = 0; h < g8_heads; ++h) {
+                    const int kh = h / g8_gqa;
+                    const float * qp = q_h.data() + (size_t(t) * g8_heads + h) * dim;
+                    std::vector<double> sc(size_t(count), 0.0);
+                    double m = -INFINITY;
+                    for (int k_idx = 0; k_idx < count; ++k_idx) {
+                        const __nv_bfloat16 * kr = kc.data() + (size_t(k_idx) * g8_kvh + kh) * dim;
+                        double dot = 0.0;
+                        for (int d = 0; d < dim; ++d) dot += double(qp[d]) * double(__bfloat162float(kr[d]));
+                        sc[size_t(k_idx)] = dot * double(scale);
+                        if (sc[size_t(k_idx)] > m) m = sc[size_t(k_idx)];
+                    }
+                    double sum_e = 0.0;
+                    for (int k_idx = 0; k_idx < count; ++k_idx) sum_e += std::exp(sc[size_t(k_idx)] - m);
+                    for (int d = 0; d < dim; ++d) {
+                        double acc = 0.0;
+                        for (int k_idx = 0; k_idx < count; ++k_idx) {
+                            const __nv_bfloat16 * vr = vc.data() + (size_t(k_idx) * g8_kvh + kh) * dim;
+                            acc += (std::exp(sc[size_t(k_idx)] - m) / sum_e) * double(__bfloat162float(vr[d]));
+                        }
+                        const float got = gpu_out[(size_t(t) * g8_heads + h) * dim + d];
+                        const float diff = std::fabs(got - float(acc));
+                        if (diff > max_diff || std::isnan(diff)) max_diff = std::isnan(diff) ? 1.f : diff;
+                    }
+                }
+            }
+            if (max_diff >= 1e-4f) {
+                std::printf("FAIL: GQA-8 CPU ref pos=%d n=%d max_abs_diff=%.6g\n", pos, n, max_diff);
+                ok = false;
+            } else {
+                std::printf("GQA-8 CPU ref pos=%d n=%d: PASS (max_abs_diff=%.3e)\n", pos, n, max_diff);
+            }
+            cudaFree(dkc); cudaFree(dvc); cudaFree(dq); cudaFree(do_gpu); cudaFree(ws);
+        }
+    }
+    if (cudaGetLastError() != cudaSuccess) { std::puts("FAIL: CUDA error (GQA-8 CPU ref)"); ok = false; }
     std::puts(ok ? "attention multi: PASS (one launch for several sequences bit-identical to per-sequence norm / RoPE and attention)" : "attention multi: FAIL");
     return ok ? 0 : 1;
 }
