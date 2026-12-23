@@ -45,7 +45,9 @@ struct StackedExpertWave {
 
 // Greedy: extend a wave while its distinct experts fit `slots`; one token per wave even when its own top-k does not fit
 // (prepare() then reports the layer's slots are below the model's top-k).
-inline std::vector<StackedExpertWave> stacked_expert_waves(const std::vector<int> & routed, int topk, int slots) {
+// `fits` (optional): whether a set of at most `slots` experts can be in the bank together (MixedExpertCache::fit_prefix).
+inline std::vector<StackedExpertWave> stacked_expert_waves(const std::vector<int> & routed, int topk, int slots,
+                                                           const std::function<bool(const std::vector<int> &)> & fits = {}) {
     std::vector<StackedExpertWave> waves;
     if (topk <= 0) return waves;
     const int tokens = int(routed.size()) / topk;
@@ -58,6 +60,7 @@ inline std::vector<StackedExpertWave> stacked_expert_waves(const std::vector<int
             std::sort(cand.begin(), cand.end());
             cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
             if (int(cand.size()) > slots && u > t) break;
+            if (fits && u > t && cand.size() != w.ids.size() && !fits(cand)) break;
             w.ids = std::move(cand);
             w.tokens = u - t + 1;
         }

@@ -104,6 +104,7 @@ struct EngineOptions {
     bool embed_host = false;      // token embeddings in host memory
     bool embed_host_set = false;  // --embed-host was passed explicitly (on or off)
     bool head_host = false;       // int8 LM head in host memory
+    bool kv_unified = false;      // --kv-unified / -kvu: share total context budget across --np slots instead of splitting context / np
     bool gdn_state_f16 = false;  // --gdn-state f16: Gated DeltaNet recurrent state stored as FP16 (half the bytes, not exact)
     int gemm_rows = 0;         // prefill FP16 weight blocks of this many rows (0: whole matrices)
     int n_cpu_moe = 0;         // -ncmoe N: MoE expert weights of the first N layers in pinned host memory
@@ -147,6 +148,14 @@ std::vector<std::string> exact_conflicts(const EngineOptions & o, bool flashnext
 bool tail_prefill_reuse(const EngineOptions & o);
 // one "tqserve: WARN --exact on with ..." line per conflict
 void warn_exact_conflicts(const std::vector<std::string> & conflicts, std::ostream & err);
+
+// Returns an error string when --kv-unified is requested on a non-Flash-Next (.tqfn) model path, or empty when allowed.
+inline std::string kv_unified_path_error(const std::string & model_path, bool kv_unified) {
+    if (!kv_unified) return {};
+    const size_t dot = model_path.rfind('.');
+    if (dot != std::string::npos && model_path.substr(dot) == ".tqfn") return {};
+    return "--kv-unified: supported only on Flash-Next (.tqfn) models";
+}
 
 // Parses the engine option at argv[i] (moving i past its value); false when argv[i] is not one.
 bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o);

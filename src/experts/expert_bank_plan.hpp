@@ -5,6 +5,7 @@
 // layer fit in the device memory that is left, and which banks a layer-major prefill may borrow. This is that arithmetic,
 // moved out of src/models/qwen/qwen4exp/prefill_plan.hpp so a model does not include another model. CUDA-free, so
 // tests/expert_bank_plan.cpp and tests/prefill_plan.cpp check it on any machine.
+#include "sized_slots.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -27,6 +29,31 @@ inline size_t expert_bank_piece_span(size_t bytes) {
     return bytes ? (bytes + kExpertBankTail + kExpertBankAlignment - 1) / kExpertBankAlignment * kExpertBankAlignment : 0;
 }
 
+// Device bytes of one layer's bank as a function of its slot count: `slot` bytes each, or slots of their own size.
+struct LayerBankBytes {
+    size_t slot = 0;                          // one uniform slot; with `sized` the widest one. 0: the layer has no bank
+    std::shared_ptr<const SizedSlots> sized;  // null: uniform
+    bool banked() const { return slot != 0; }
+    size_t at(int slots) const { return !slot || slots <= 0 ? 0 : sized ? sized->bytes(slots) : slot * size_t(slots); }
+    size_t mean(int experts) const { return sized ? std::max<size_t>(1, sized->bytes(experts) / size_t(experts)) : slot; }
+    // The next larger bank worth building. Just below every expert the raised slots of a sized bank can cost more than
+    // the slots they save; then the step goes straight to the full bank.
+    int next(int slots, int experts) const {
+        return sized && sized->bytes(experts) <= sized->bytes(slots + 1) ? experts : slots + 1;
+    }
+    // the most slots in [lo, hi] whose bank takes at most `budget` bytes; lo when none does
+    int most(size_t budget, int lo, int hi) const {
+        while (hi > lo && at(hi) > budget) --hi;
+        return hi;
+    }
+};
+inline std::vector<LayerBankBytes> uniform_bank_bytes(const std::vector<size_t> & slot_bytes) {
+    std::vector<LayerBankBytes> out;
+    out.reserve(slot_bytes.size());
+    for (size_t b : slot_bytes) out.push_back({b, nullptr});
+    return out;
+}
+
 // True when enough device memory is free to rebuild a lent layer's expert bank without
 // triggering MixedExpertCache's OOM-eviction loop against healthy resident banks.
 inline bool can_refill_lent_bank(size_t free_bytes, size_t slot_bytes, int planned_slots,
@@ -35,6 +62,12 @@ inline bool can_refill_lent_bank(size_t free_bytes, size_t slot_bytes, int plann
     if (!slot_bytes) return true;
     if (free_bytes < spare_bytes || free_bytes - spare_bytes < kExpertBankMaxPadding) return false;
     return (free_bytes - spare_bytes - kExpertBankMaxPadding) / slot_bytes >= size_t(planned_slots);
+}
+
+// The same for a bank of known bytes (0: nothing to build).
+inline bool can_refill_lent_bytes(size_t free_bytes, size_t bank_bytes, size_t spare_bytes) noexcept {
+    return bank_bytes && free_bytes >= spare_bytes && free_bytes - spare_bytes >= kExpertBankMaxPadding &&
+           free_bytes - spare_bytes - kExpertBankMaxPadding >= bank_bytes;
 }
 
 // Merge primary hot/tail experts ahead of previously saved experts, deduplicating, dropping negative
@@ -73,37 +106,45 @@ inline int auto_expert_slots(size_t free_bytes, size_t keep_bytes, size_t slot_b
 // (ties: the lowest layer), until enough is freed or every layer sits at its floor. Several sequences: a request starting
 // with less free memory than its K/V needs shrinks the banks first instead of failing (3090 np 12 x 8K ran out of memory
 // with 84 MB free; keeping every request's 8K K/V up front instead cost np 8 19 slots per layer and 10 % decode, 11-05).
-inline std::vector<int> shrink_caps(std::vector<int> caps, const std::vector<int> & floor, const std::vector<size_t> & slot_bytes, size_t need) {
-    size_t freed = 0;
-    while (freed < need) {
+inline std::vector<int> shrink_caps(std::vector<int> caps, const std::vector<int> & floor, const std::vector<LayerBankBytes> & bank, size_t need) {
+    const int64_t want = int64_t(std::min<size_t>(need, INT64_MAX));
+    int64_t freed = 0;  // signed: the first slot off a full sized bank can cost bytes
+    while (freed < want) {
         int big = -1;
         for (size_t l = 0; l < caps.size(); ++l)
-            if (caps[l] > floor[l] && slot_bytes[l] && (big < 0 || caps[l] > caps[size_t(big)])) big = int(l);
+            if (caps[l] > floor[l] && bank[l].banked() && (big < 0 || caps[l] > caps[size_t(big)])) big = int(l);
         if (big < 0) break;
-        --caps[size_t(big)]; freed += slot_bytes[size_t(big)];
+        const int c = caps[size_t(big)]--;
+        freed += int64_t(bank[size_t(big)].at(c)) - int64_t(bank[size_t(big)].at(c - 1));
     }
     return caps;
+}
+inline std::vector<int> shrink_caps(std::vector<int> caps, const std::vector<int> & floor, const std::vector<size_t> & slot_bytes, size_t need) {
+    return shrink_caps(std::move(caps), floor, uniform_bank_bytes(slot_bytes), need);
 }
 
 // Single-sequence water-fill shrink: take slots from the fewest banks (partial banks first, then one bank at a time
 // down to its floor) so the remaining layers stay full_bank without a full-model rebuild.
-inline std::vector<int> shrink_waterfill_caps(std::vector<int> caps, const std::vector<int> & floor, const std::vector<size_t> & slot_bytes, size_t need) {
-    size_t freed = 0;
-    while (freed < need) {
+inline std::vector<int> shrink_waterfill_caps(std::vector<int> caps, const std::vector<int> & floor, const std::vector<LayerBankBytes> & bank, size_t need) {
+    const int64_t want = int64_t(std::min<size_t>(need, INT64_MAX));
+    int64_t freed = 0;
+    while (freed < want) {
         int pick = -1;
         for (size_t l = 0; l < caps.size(); ++l) {
-            if (caps[l] <= floor[l] || !slot_bytes[l]) continue;
+            if (caps[l] <= floor[l] || !bank[l].banked()) continue;
             if (pick < 0 || caps[l] < caps[size_t(pick)]) pick = int(l);
         }
         if (pick < 0) break;
-        const size_t rem = need - freed;
-        const size_t can_drop = size_t(caps[size_t(pick)] - floor[size_t(pick)]);
-        const size_t want_drop = (rem + slot_bytes[size_t(pick)] - 1) / slot_bytes[size_t(pick)];
-        const size_t drop = std::min(can_drop, want_drop);
-        caps[size_t(pick)] -= int(drop);
-        freed += drop * slot_bytes[size_t(pick)];
+        const auto & b = bank[size_t(pick)];
+        int & c = caps[size_t(pick)];
+        const int64_t before = int64_t(b.at(c));
+        do --c; while (c > floor[size_t(pick)] && freed + before - int64_t(b.at(c)) < want);
+        freed += before - int64_t(b.at(c));
     }
     return caps;
+}
+inline std::vector<int> shrink_waterfill_caps(std::vector<int> caps, const std::vector<int> & floor, const std::vector<size_t> & slot_bytes, size_t need) {
+    return shrink_waterfill_caps(std::move(caps), floor, uniform_bank_bytes(slot_bytes), need);
 }
 
 // Per-layer caps written for one model (TQFN_LAYER_SLOTS, or a "<experts>.slots" file next to the packed experts: one line
@@ -149,20 +190,22 @@ struct BankSlotPlan {
 // the best marginal value per byte, spread[l] / (slots[l] * slot_bytes[l]): slots end up proportional to
 // spread / slot_bytes, so a hot layer gets more slots than a cold one and an expensive layer fewer than a cheap one.
 // Stops at the budget, or at `experts` slots in every layer.
-inline BankSlotPlan expert_layer_slots(size_t budget_bytes, const std::vector<size_t> & slot_bytes,
+inline BankSlotPlan expert_layer_slots(size_t budget_bytes, const std::vector<LayerBankBytes> & bank,
                                        const std::vector<double> & spread, int min_slots, int experts) {
     if (experts <= 0 || min_slots < 0) throw std::invalid_argument("expert_layer_slots: no experts or negative floor");
-    if (slot_bytes.size() != spread.size()) throw std::invalid_argument("expert_layer_slots: spread per layer expected");
+    if (bank.size() != spread.size()) throw std::invalid_argument("expert_layer_slots: spread per layer expected");
     if (min_slots > experts) throw std::invalid_argument("expert_layer_slots: floor above the expert count");
     BankSlotPlan p;
-    p.slots.assign(slot_bytes.size(), 0);
-    std::vector<char> banked(slot_bytes.size(), 0);
-    for (size_t l = 0; l < slot_bytes.size(); ++l) {
-        if (!slot_bytes[l] || slot_bytes[l] > budget_bytes) continue;
+    p.slots.assign(bank.size(), 0);
+    std::vector<char> banked(bank.size(), 0);
+    std::vector<size_t> mean(bank.size(), 0);
+    for (size_t l = 0; l < bank.size(); ++l) {
+        if (!bank[l].banked() || bank[l].slot > budget_bytes) continue;
         banked[l] = 1;
-        if (p.bytes + slot_bytes[l] * size_t(min_slots) <= budget_bytes) {
+        mean[l] = bank[l].mean(experts);
+        if (p.bytes + bank[l].at(min_slots) <= budget_bytes) {
             p.slots[l] = min_slots;
-            p.bytes += slot_bytes[l] * size_t(min_slots);
+            p.bytes += bank[l].at(min_slots);
         } else
             p.fits = false;
     }
@@ -170,17 +213,24 @@ inline BankSlotPlan expert_layer_slots(size_t budget_bytes, const std::vector<si
     for (;;) {
         int best = -1;
         double bv = 0;
-        for (size_t l = 0; l < slot_bytes.size(); ++l) {
-            if (!banked[l] || p.slots[l] >= experts || p.bytes + slot_bytes[l] > budget_bytes) continue;
+        for (size_t l = 0; l < bank.size(); ++l) {
+            if (!banked[l] || p.slots[l] >= experts ||
+                p.bytes - bank[l].at(p.slots[l]) + bank[l].at(bank[l].next(p.slots[l], experts)) > budget_bytes) continue;
             const double w = spread[l] > 0 ? spread[l] : 1.0;
-            const double v = w / (double(p.slots[l]) * double(slot_bytes[l]));
-            if (best < 0 || v > bv || (v == bv && slot_bytes[l] < slot_bytes[size_t(best)])) { best = int(l); bv = v; }
+            const double v = w / (double(p.slots[l]) * double(mean[l]));
+            if (best < 0 || v > bv || (v == bv && mean[l] < mean[size_t(best)])) { best = int(l); bv = v; }
         }
         if (best < 0) break;
-        p.slots[size_t(best)] += 1;
-        p.bytes += slot_bytes[size_t(best)];
+        int & n = p.slots[size_t(best)];
+        const int to = bank[size_t(best)].next(n, experts);
+        p.bytes = p.bytes - bank[size_t(best)].at(n) + bank[size_t(best)].at(to);
+        n = to;
     }
     return p;
+}
+inline BankSlotPlan expert_layer_slots(size_t budget_bytes, const std::vector<size_t> & slot_bytes,
+                                       const std::vector<double> & spread, int min_slots, int experts) {
+    return expert_layer_slots(budget_bytes, uniform_bank_bytes(slot_bytes), spread, min_slots, experts);
 }
 
 enum class BorrowMode { Auto, All, Count };

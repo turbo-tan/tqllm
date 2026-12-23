@@ -135,16 +135,17 @@ std::unique_ptr<LockstepEngine> split_nemochonk_engine_rank(const GgufFile & g, 
 
         const size_t est_vram_exp = total_budget > plan.non_expert_bytes ? size_t(total_budget - plan.non_expert_bytes) : 0u;
         const uint64_t est_model_total =
-            plan.non_expert_bytes + plan.routed_expert_bytes + plan.head_bytes + plan.tok_embd_bytes;
+            plan.non_expert_bytes + plan.host_expert_bytes + plan.head_bytes + plan.tok_embd_bytes;
         const bool high_cap =
-            nemochonk_host_tier_high_cap(plan.routed_expert_bytes, est_model_total, uint64_t(host_ram_bytes()));
+            nemochonk_host_tier_high_cap(plan.host_expert_bytes, est_model_total, uint64_t(host_ram_bytes()));
         const double ht_cap_frac = high_cap ? (host_tier_os_direct_io_supported() ? 0.88 : 0.75) : 0.60;
         const size_t est_host_tier = size_t(double(shared_host_avail) * ht_cap_frac);
         const bool expect_nvme_spill =
             plan.routed_expert_bytes > 0 && est_vram_exp < size_t(plan.routed_expert_bytes) &&
             (est_host_tier > 0
-                 ? host_tier_partial_ram(est_host_tier, size_t(plan.routed_expert_bytes), est_vram_exp)
-                 : (size_t(plan.routed_expert_bytes) > shared_host_avail));
+                 ? host_tier_partial_ram(est_host_tier, size_t(plan.host_expert_bytes),
+                                         size_t(nemochonk_vram_in_host_bytes(est_vram_exp, plan.routed_expert_bytes, plan.host_expert_bytes)))
+                 : (size_t(plan.host_expert_bytes) > shared_host_avail));
         std::vector<uint64_t> cost =
             nemochonk_split_costs(plan, total_budget, nemochonk_mtp_vram_spread(expect_nvme_spill));
         if (!cost.empty()) cost.back() += plan.head_bytes;

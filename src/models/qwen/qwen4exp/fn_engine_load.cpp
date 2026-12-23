@@ -189,8 +189,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     (void) tqllm::driver_free_bytes(&tot_dev);
     const bool small_1slot = slots_.size() == 1 && tot_dev && tot_dev <= (size_t(17) << 30);
     const int min_decode_mb = small_1slot ? (f.drafts == 0 && f.dflash.empty() ? 96 : 128) : 256;
-    f.arena_decode = std::getenv("TQFN_ARENA_MB") ? f.arena.size : std::min(f.arena.size, size_t(std::max(min_decode_mb,
-                     slots_.size() > 1 ? kArenaRowMb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0)) << 20);
+    const int decode_mb = (options.kv_unified && slots_.size() > 1) ? 160
+        : std::max(min_decode_mb, slots_.size() > 1 ? kArenaRowMb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0);
+    f.arena_decode = std::getenv("TQFN_ARENA_MB") ? f.arena.size : std::min(f.arena.size, size_t(decode_mb) << 20);
     f.arg_store = {"tqserve", "-"}; for (const auto & g : f.ggufs) f.arg_store.push_back(g);
     if (!f.mtp.empty()) { f.arg_store.push_back("--mtp"); f.arg_store.push_back(f.mtp); }
     if (f.gsq_rco) f.arg_store.push_back("--gsq-rco");
@@ -844,6 +845,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         r.kv_host_keep = fn_kv_host_keep(checkpoint);
         r.sequences = slots_.size(); r.small_card = run.small_card; r.caching = caching(); r.manifest_drafts = f.drafts;
         r.dflash = f.drafter != nullptr;
+        r.kv_unified = run.kv_unified;
         r.pool_rows = cpu_pool_rows_now(); return r;
     };
     auto context_keep = [&] {
@@ -1129,7 +1131,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
            if (want && !run.prompt_cache) std::fprintf(stderr, "tqllm: --split layer: prompt cache off on all ranks (another rank declined it)\n");
        }
        { const size_t fr_a = tqllm::driver_free_bytes();
-        if (!run.small_card && !std::getenv("TQFN_ARENA_MB") && fr_a >= (size_t(3) << 30))
+        if (!run.small_card && !std::getenv("TQFN_ARENA_MB") && fr_a >= (size_t(3) << 30) &&
+            !(options.kv_unified && slots_.size() > 1))
             f.arena_decode = std::max(f.arena_decode, std::min(f.arena_prefill, size_t(512) << 20)); }
       if (f.arena.size != f.arena_decode) {  // start the first request as every later one: decode-sized arena, more room to borrow
           ck(cudaFree(f.arena.base)); ck(cudaMalloc(&f.arena.base, f.arena_decode)); f.arena.size = f.arena_decode; f.arena.used = 0; }

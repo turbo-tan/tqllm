@@ -21,6 +21,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -348,6 +349,23 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     return true;
 }
 
+// The warm-up fills a bank with the first `slots` experts of the static order and the RAM tier with the ones after them.
+// Slots of their own size do not take just any `slots` experts, so the ones that find a slot move to the front.
+void NemoChonkCuda::seat_static_order(int mi) {
+    if (!moe_bank[size_t(mi)].sized || bank->bank_ready(mi) || bank->slots(mi) >= cfg.n_expert || banks().lent().count(mi)) return;
+    if (moe_static_order.size() < size_t(n_local_moe)) moe_static_order.resize(size_t(n_local_moe));
+    auto & order = moe_static_order[size_t(mi)];
+    if (int(order.size()) != cfg.n_expert) {
+        order.resize(size_t(cfg.n_expert));
+        std::iota(order.begin(), order.end(), 0);
+    }
+    std::vector<int> seated = bank->fit_subset(mi, order);
+    std::vector<uint8_t> in(order.size(), 0);
+    for (int e : seated) in[size_t(e)] = 1;
+    for (int e : order) if (!in[size_t(e)]) seated.push_back(e);
+    order = std::move(seated);
+}
+
 void NemoChonkCuda::fit_host_tier() {
     if (!host_tier || !bank || host_tier->chunks() <= 0 || host_tier_min_viable_chunks > host_tier->chunks()) return;
     const NemoChonkScopedDevice dev_guard(owner_dev);
@@ -588,6 +606,7 @@ void NemoChonkCuda::fit_host_tier() {
                 for (int mi = 0; mi < n_local_moe; ++mi) {
                     if (mi + 1 < n_local_moe) prefetch_moe_layer_pages(mi + 1);
                     if (size_t(mi) >= moe_slot_bytes.size() || !moe_slot_bytes[size_t(mi)]) continue;
+                    seat_static_order(mi);
                     const int cap = bank->slots(mi);
                     bool touched_mi = false;
                     if (cap > 0 && cap < cfg.n_expert && !bank->bank_ready(mi) && !banks().lent().count(mi)) {
@@ -655,6 +674,7 @@ void NemoChonkCuda::fit_host_tier() {
             int warm_vram = 0, warm_ram = 0;
             for (int mi = 0; mi < n_local_moe; ++mi) {
                 if (size_t(mi) >= moe_slot_bytes.size() || !moe_slot_bytes[size_t(mi)]) continue;
+                seat_static_order(mi);
                 const int cap = bank->slots(mi);
                 if (cap <= 0 || cap >= cfg.n_expert || bank->bank_ready(mi)) continue;
                 std::vector<int> hot_ids;
@@ -974,7 +994,7 @@ void NemoChonkCuda::init_background_preload(bool sync_tp) {
         for (int mi = 0; mi < n_local_moe; ++mi) {
             if (preload_layer_eligible(mi)) {
                 ++preload_layers_target;
-                bytes += moe_slot_bytes[size_t(mi)] * size_t(cfg.n_expert);
+                bytes += moe_bank_bytes(mi, cfg.n_expert);
             }
         }
         if (local_preload_pending && (bytes >> 30)) {

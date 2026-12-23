@@ -324,7 +324,8 @@ struct ExpertHeatPolicy {
     int pick_victim(int layer, const std::vector<int> & slot_ids, const std::vector<uint64_t> & slot_ages,
                     const std::vector<uint8_t> & dripping, IsNeeded && is_needed,
                     const std::vector<uint8_t> & protected_slots, bool use_prob_lru,
-                    bool & skipped_drip, const std::vector<uint8_t> * avoid_slots = nullptr) const {
+                    bool & skipped_drip, const std::vector<uint8_t> * avoid_slots = nullptr,
+                    const std::vector<uint8_t> * unfit_slots = nullptr) const {  // unfit: too small for the expert, never picked
         const int cap = int(slot_ids.size());
         const int n_pass = avoid_slots ? 3 : 2;
         for (int pass = 0; pass < n_pass; ++pass) {
@@ -335,6 +336,7 @@ struct ExpertHeatPolicy {
             for (int j = 0; j < cap; ++j) {
                 const int old = slot_ids[size_t(j)];
                 if (is_needed(old)) continue;
+                if (unfit_slots && (*unfit_slots)[size_t(j)]) continue;
                 if (j < int(dripping.size()) && dripping[size_t(j)]) {
                     skipped_drip = true;
                     continue;

@@ -1290,6 +1290,16 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 check_logits_parity("[EXL3+MXFP4 mixed scratch] 64-tok prefill vs step", l_step, l_mix64, 0.12, 0.999);
             }
 
+            if (mixed) {  // own-size slots: the plan and the built bank count the same bytes, for a full bank the experts' own
+                const auto & tu = gx.tensors.at("blk.2.ffn_up_exps.weight");
+                const auto & td = gx.tensors.at("blk.2.ffn_down_exps.weight");
+                const auto lb = nemochonk_layer_bank(tu, td, cfg_x);
+                const auto vp = nemochonk_plan_vram(gx, cfg_x, 128, true);
+                CHECK(lb.sized && vp.moe_bank.size() == 2u && vp.moe_bank[0].at(E) == lb.at(E) && !vp.moe_bank[1].sized);
+                CHECK(vp.routed_expert_bytes < vp.host_expert_bytes);
+                CHECK(nc_full->bank->bank_bytes(0) == lb.at(E) && lb.at(E) < lb.slot * size_t(E));
+            }
+
             run_nemochonk_vram_budget_test(gx, cfg_x);
 
             // Partial-VRAM bank (4/8 slots) + MTP verify/commit GDP v_hr_order rollback parity (no HostTier on tiny <1MiB slots).
@@ -1314,6 +1324,11 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
             CHECK(gf_out.size() == 8u && gp_out.size() == 8u && stp[1] > 0);
             CHECK(max_abs_diff(lf, lp) < 0.08 && cosine_sim(lf, lp) > 0.999);
             CHECK(gp_out == gf_out);
+            for (int mi = 0; mi < 2; ++mi) {
+                const auto * nc_part = dynamic_cast<const NemoChonkCuda *>(eng_part.get());
+                CHECK(nc_part && nc_part->bank->bank_bytes(mi) == nc_part->moe_bank[size_t(mi)].at(nc_part->bank->slots(mi)));
+                CHECK(nc_part->bank->slots(mi) < E);
+            }
             std::fprintf(stderr, "nemochonk-parity [EXL3 HF] partial-VRAM bank (4/8) + MTP verify: EXACT (drafted=%llu)\n",
                          (unsigned long long)stp[1]);
 
@@ -1680,7 +1695,9 @@ void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std:
                 if (nc.bank) {
                     CHECK((nemochonk_decode_graph_stats(nc).replays > 0u) == graphs);
                     const Mat u = nc.bank->bank_mat(0, 1);
-                    CHECK(cudaMemset2D(const_cast<void *>(u.p), u.layout, 0, sizeof(X3Record), size_t(u.rows / Fe)) == cudaSuccess);
+                    CHECK(u.slot_offsets != nullptr);  // each slot has its own size and starts where the bank's table says
+                    for (int j = 0; j < u.rows / Fe; ++j)
+                        CHECK(cudaMemset(static_cast<char *>(const_cast<void *>(u.p)) + u.slot_offsets[j], 0, sizeof(X3Record)) == cudaSuccess);
                     CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
                 }
                 try { (void)nc.step(3u + pos, pos, true, nullptr); }

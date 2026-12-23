@@ -33,6 +33,8 @@ std::string check_mode(const std::filesystem::path & p, const EngineOptions & o,
 Model::Model(const std::string & w, const std::string & t, uint32_t c, int slots, const EngineOptions & o)
     : impl_(std::make_unique<Impl>()) {
     const std::filesystem::path p(w);
+    if (const std::string err = kv_unified_path_error(w, o.kv_unified); !err.empty())
+        throw std::invalid_argument(err);
     const EngineEntry * engine = find_engine(p);
     if (!engine) {
         if (p.extension() == ".tqfn") throw std::invalid_argument("this binary has no Flash-Next engine (use tqserve)");
