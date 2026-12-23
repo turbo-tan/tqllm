@@ -98,7 +98,7 @@ void Dflash2Drafter::realloc_dev(T *& ptr, size_t & cap_elems, size_t need_elems
 }
 
 void Dflash2Drafter::invalidate_graphs() {
-    if (graphs_.empty() && inj_graphs_.empty()) return;
+    if (graphs_.empty() && inj_graphs_.empty() && multi_graphs_.empty() && multi_inj_graphs_.empty()) return;
     ck(cudaStreamSynchronize(s_));
     if (tp2_ && tp1_.s) {
         int prev = 0;
@@ -109,8 +109,12 @@ void Dflash2Drafter::invalidate_graphs() {
     }
     for (auto & kv : graphs_) cudaGraphExecDestroy(kv.second);
     for (auto & kv : inj_graphs_) cudaGraphExecDestroy(kv.second);
+    for (auto & kv : multi_graphs_) cudaGraphExecDestroy(kv.second);
+    for (auto & kv : multi_inj_graphs_) cudaGraphExecDestroy(kv.second);
     graphs_.clear();
     inj_graphs_.clear();
+    multi_graphs_.clear();
+    multi_inj_graphs_.clear();
 }
 
 Dflash2Drafter::~Dflash2Drafter() {
@@ -121,6 +125,8 @@ Dflash2Drafter::~Dflash2Drafter() {
     }
     for (auto & kv : graphs_) cudaGraphExecDestroy(kv.second);
     for (auto & kv : inj_graphs_) cudaGraphExecDestroy(kv.second);
+    for (auto & kv : multi_graphs_) cudaGraphExecDestroy(kv.second);
+    for (auto & kv : multi_inj_graphs_) cudaGraphExecDestroy(kv.second);
     if (tp_fork_ev_) cudaEventDestroy(tp_fork_ev_);
     for (int p = 0; p < 2; ++p) {
         if (tp0_step_ev_[p]) cudaEventDestroy(tp0_step_ev_[p]);
@@ -884,6 +890,7 @@ void Dflash2Drafter::ensure_multi(int seqs, bool need_logits) {
     const int H = hidden_, B = block_, qd = heads_ * hd_;
     const size_t N = size_t(seqs) * size_t(B), M = size_t(seqs) * size_t(B - 1);
     if (multi_cap_ < seqs) {
+        invalidate_graphs();
         const size_t nh = N * size_t(H) * 2;
         mx_ = static_cast<__nv_bfloat16 *>(dev(nh));
         mr_ = static_cast<__nv_bfloat16 *>(dev(nh));
@@ -955,11 +962,17 @@ void Dflash2Drafter::inject_multi(const std::vector<int> & seqs, const std::vect
         return;
     }
     const int H = hidden_, kd = kvheads_ * hd_, ts = w_kv_all_.rows, nf = features();
-    if (minj_cap_ < total) { minj_feats_ = static_cast<__nv_bfloat16 *>(dev(size_t(total) * size_t(nf) * 2)); minj_cap_ = total; }
-    if (inj_cap_ < total) {
-        inj_g_ = static_cast<__nv_bfloat16 *>(dev(size_t(total) * size_t(H) * 2));
-        inj_kv_ = static_cast<__nv_bfloat16 *>(dev(size_t(total) * size_t(ts) * 2));
-        inj_cap_ = total;
+    const bool bucket = total <= S * block_;
+    const int total_pad = bucket ? (total <= 8 ? 8 : total <= 12 ? 12 : total <= 16 ? 16 : total <= 24 ? 24 : S * block_) : total;
+    if (minj_cap_ < total_pad) {
+        minj_feats_ = static_cast<__nv_bfloat16 *>(dev(size_t(total_pad) * size_t(nf) * 2));
+        minj_cap_ = total_pad;
+        ck(cudaMemsetAsync(minj_feats_, 0, size_t(total_pad) * size_t(nf) * 2, s_));
+    }
+    if (inj_cap_ < total_pad) {
+        inj_g_ = static_cast<__nv_bfloat16 *>(dev(size_t(total_pad) * size_t(H) * 2));
+        inj_kv_ = static_cast<__nv_bfloat16 *>(dev(size_t(total_pad) * size_t(ts) * 2));
+        inj_cap_ = total_pad;
     }
     ensure_multi(S, false);
     if (inj_h2d_done_) ck(cudaEventSynchronize(inj_h2d_done_));
@@ -1001,27 +1014,49 @@ void Dflash2Drafter::inject_multi(const std::vector<int> & seqs, const std::vect
         fts_h[a] = feats[size_t(a)];
         if (m > 0) off += m;
     }
+    const int max_n_pad = bucket ? (max_n <= 4 ? 4 : block_) : max_n;
     ck(cudaMemcpyAsync(db, hb, meta_bytes, cudaMemcpyHostToDevice, s_));
     ck(cudaEventRecord(inj_h2d_done_, s_));
-    tqllm_cuda::dflash_gather_multi(inj_feats, inj_off, inj_n, minj_feats_, nf, max_n, S, s_);
-    mm(fc_, minj_feats_, inj_g_, total);
-    tqllm_cuda::dflash_rms(inj_g_, H, 0, enc_norm_, inj_g_, H, 0, H, 1, total, eps_, s_);
-    mm(w_kv_all_, inj_g_, inj_kv_, total);
-    for (size_t l = 0; l < L_.size(); ++l) {
-        tqllm_cuda::dflash_rms(inj_kv_ + l * 2 * kd, ts, hd_, L_[l].k_norm, inj_kv_ + l * 2 * kd, ts, hd_, hd_, kvheads_, total, eps_, s_);
-        __nv_bfloat16 * Kl = inj_kv_ + l * 2 * kd;
-        tqllm_cuda::dflash_rope_multi(Kl, 0, ts, max_n, kvheads_, hd_, hd_, inj_pos, inj_off, inj_n, S, theta_, s_);
-        tqllm_cuda::dflash_cache_write_multi(Kl, Kl + kd, 0, ts, max_n, inj_kc + l * size_t(S), inj_vc + l * size_t(S),
-                                             inj_pos, inj_off, inj_n, kvheads_, hd_, S, s_, ring_);
+    auto run_inj_multi = [&] {
+        tqllm_cuda::dflash_gather_multi(inj_feats, inj_off, inj_n, minj_feats_, nf, max_n_pad, S, s_);
+        mm(fc_, minj_feats_, inj_g_, total_pad);
+        tqllm_cuda::dflash_rms(inj_g_, H, 0, enc_norm_, inj_g_, H, 0, H, 1, total_pad, eps_, s_);
+        mm(w_kv_all_, inj_g_, inj_kv_, total_pad);
+        for (size_t l = 0; l < L_.size(); ++l) {
+            tqllm_cuda::dflash_rms(inj_kv_ + l * 2 * kd, ts, hd_, L_[l].k_norm, inj_kv_ + l * 2 * kd, ts, hd_, hd_, kvheads_, total_pad, eps_, s_);
+            __nv_bfloat16 * Kl = inj_kv_ + l * 2 * kd;
+            tqllm_cuda::dflash_rope_multi(Kl, 0, ts, max_n_pad, kvheads_, hd_, hd_, inj_pos, inj_off, inj_n, S, theta_, s_);
+            tqllm_cuda::dflash_cache_write_multi(Kl, Kl + kd, 0, ts, max_n_pad, inj_kc + l * size_t(S), inj_vc + l * size_t(S),
+                                                 inj_pos, inj_off, inj_n, kvheads_, hd_, S, s_, ring_);
+        }
+    };
+    if (!multi_inj_warmed_ || !bucket) {
+        if (bucket) multi_inj_warmed_ = true;
+        run_inj_multi();
+    } else {
+        const std::tuple<int, int, int, const void *, const void *, const void *> gkey{
+            S, total_pad, max_n_pad, minj_feats_, inj_g_, mmeta_inj_dev_};
+        auto it = multi_inj_graphs_.find(gkey);
+        if (it == multi_inj_graphs_.end()) {
+            cudaGraph_t cg = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            ck(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
+            run_inj_multi();
+            ck(cudaStreamEndCapture(s_, &cg));
+            ck(cudaGraphInstantiate(&exec, cg, 0));
+            ck(cudaGraphDestroy(cg));
+            it = multi_inj_graphs_.emplace(gkey, exec).first;
+        }
+        ck(cudaGraphLaunch(it->second, s_));
     }
 }
 
 std::vector<std::vector<uint32_t>> Dflash2Drafter::draft_multi(
     const std::vector<int> & seqs, const std::vector<uint32_t> & anchors, const std::vector<uint32_t> & pos0s,
     int want, const EmbedFn & embed, const HeadFn & head) {
-    const int S = int(seqs.size()), B = block_, H = hidden_, qd = heads_ * hd_, kd = kvheads_ * hd_;
+    want = std::min(want, block_ - 1);
+    const int S = int(seqs.size()), B = want > 0 ? std::min(block_, want + 1) : block_, H = hidden_, qd = heads_ * hd_, kd = kvheads_ * hd_;
     std::vector<std::vector<uint32_t>> res(static_cast<size_t>(S));
-    want = std::min(want, B - 1);
     if (S == 0 || want <= 0) return res;
     if (S == 1) {
         select_sequence(seqs[0]);
@@ -1080,55 +1115,75 @@ std::vector<std::vector<uint32_t>> Dflash2Drafter::draft_multi(
     embed(blk, mx_, s_);
     const size_t pstride = size_t(tqllm_cuda::attention_gen_partial_floats(heads_, ring_, B));
     const float attn_scale = 1.f / std::sqrt(float(hd_));
-    for (size_t li = 0; li < L_.size(); ++li) {
-        const auto & y = L_[li];
-        tqllm_cuda::dflash_rms(mx_, H, 0, y.attn_norm, ma_, H, 0, H, 1, N, eps_, s_);
-        mm(y.conv_attn, ma_, mdyn_, N);
-        tqllm_cuda::dflash_conv(ma_, mdyn_, conv_rows_, y.attn_conv_base, 0, mb_, N, H, group_, s_, B);
-        mm(y.w_qkv, mb_, mt_, N);
-        const int rows = y.w_qkv.rows;
-        tqllm_cuda::dflash_rms(mt_, rows, hd_, y.q_norm, mq_, qd, hd_, hd_, heads_, N, eps_, s_);
-        tqllm_cuda::dflash_rms(mt_ + qd, rows, hd_, y.k_norm, mt_ + qd, rows, hd_, hd_, kvheads_, N, eps_, s_);
-        tqllm_cuda::dflash_rope_multi(mq_, B * qd, qd, B, heads_, hd_, hd_, mpos_, nullptr, nullptr, S, theta_, s_);
-        tqllm_cuda::dflash_rope_multi(mt_ + qd, B * rows, rows, B, kvheads_, hd_, hd_, mpos_, nullptr, nullptr, S, theta_, s_);
-        tqllm_cuda::dflash_cache_write_multi(mt_ + qd, mt_ + qd + kd, B * rows, rows, B,
-                                             mkc_ + li * size_t(S), mvc_ + li * size_t(S),
-                                             mpos_, nullptr, nullptr, kvheads_, hd_, S, s_, ring_);
-        tqllm_cuda::attention_gen128_multi(mq_, mkc_ + li * size_t(S), mvc_ + li * size_t(S), mo_, mpart_,
-                                           B * qd, int(pstride), mpos_, B, max_bucket, heads_, kvheads_,
-                                           attn_scale, false, window_, S, s_, ring_);
-        mm(y.wo, mo_, ma_, N);
-        tqllm_cuda::dflash_conv(ma_, mdyn_, conv_rows_, y.attn_conv_base, 1, mb_, N, H, group_, s_, B, mx_);
-        tqllm_cuda::dflash_rms(mb_, H, 0, y.ffn_norm, ma_, H, 0, H, 1, N, eps_, s_);
-        mm(y.conv_ffn, ma_, mdynf_, N);
-        tqllm_cuda::dflash_conv(ma_, mdynf_, conv_rows_, y.ffn_conv_base, 0, mx_, N, H, group_, s_, B);
-        mm(y.w_gu, mx_, mt_, N);
-        tqllm_cuda::dflash_swiglu(mt_, N, ffn_, mact_, s_);
-        mm(y.down, mact_, ma_, N);
-        tqllm_cuda::dflash_conv(ma_, mdynf_, conv_rows_, y.ffn_conv_base, 1, mx_, N, H, group_, s_, B, mb_);
-    }
-    tqllm_cuda::dflash_rms(mx_, H, 0, out_norm_, mte_, H, 0, H, 1, N, eps_, s_);
-    ck(cudaMemcpy2DAsync(mte_masked_, size_t(W) * size_t(H) * 2, mte_ + H, size_t(B) * size_t(H) * 2,
-                         size_t(W) * size_t(H) * 2, size_t(S), cudaMemcpyDeviceToDevice, s_));
-    if (head_topk_) {
-        head_topk_(mte_masked_, M, mvals_masked_, midx_masked_, topk_scratch_, s_);
-    } else {
-        for (int b = 0; b < M; b += mlogits_cap_) {
-            const int cur = std::min(mlogits_cap_, M - b);
-            head(mte_masked_ + size_t(b) * size_t(H), cur, mlogits_, s_);
-            tqllm_cuda::topk16_big(mlogits_, hv, cur, mvals_masked_ + size_t(b) * 16, midx_masked_ + size_t(b) * 16, topk_scratch_, s_);
+    auto run_draft_multi = [&] {
+        for (size_t li = 0; li < L_.size(); ++li) {
+            const auto & y = L_[li];
+            tqllm_cuda::dflash_rms(mx_, H, 0, y.attn_norm, ma_, H, 0, H, 1, N, eps_, s_);
+            mm(y.conv_attn, ma_, mdyn_, N);
+            tqllm_cuda::dflash_conv(ma_, mdyn_, conv_rows_, y.attn_conv_base, 0, mb_, N, H, group_, s_, B);
+            mm(y.w_qkv, mb_, mt_, N);
+            const int rows = y.w_qkv.rows;
+            tqllm_cuda::dflash_rms(mt_, rows, hd_, y.q_norm, mq_, qd, hd_, hd_, heads_, N, eps_, s_);
+            tqllm_cuda::dflash_rms(mt_ + qd, rows, hd_, y.k_norm, mt_ + qd, rows, hd_, hd_, kvheads_, N, eps_, s_);
+            tqllm_cuda::dflash_rope_multi(mq_, B * qd, qd, B, heads_, hd_, hd_, mpos_, nullptr, nullptr, S, theta_, s_);
+            tqllm_cuda::dflash_rope_multi(mt_ + qd, B * rows, rows, B, kvheads_, hd_, hd_, mpos_, nullptr, nullptr, S, theta_, s_);
+            tqllm_cuda::dflash_cache_write_multi(mt_ + qd, mt_ + qd + kd, B * rows, rows, B,
+                                                 mkc_ + li * size_t(S), mvc_ + li * size_t(S),
+                                                 mpos_, nullptr, nullptr, kvheads_, hd_, S, s_, ring_);
+            tqllm_cuda::attention_gen128_multi(mq_, mkc_ + li * size_t(S), mvc_ + li * size_t(S), mo_, mpart_,
+                                               B * qd, int(pstride), mpos_, B, max_bucket, heads_, kvheads_,
+                                               attn_scale, false, window_, S, s_, ring_);
+            mm(y.wo, mo_, ma_, N);
+            tqllm_cuda::dflash_conv(ma_, mdyn_, conv_rows_, y.attn_conv_base, 1, mb_, N, H, group_, s_, B, mx_);
+            tqllm_cuda::dflash_rms(mb_, H, 0, y.ffn_norm, ma_, H, 0, H, 1, N, eps_, s_);
+            mm(y.conv_ffn, ma_, mdynf_, N);
+            tqllm_cuda::dflash_conv(ma_, mdynf_, conv_rows_, y.ffn_conv_base, 0, mx_, N, H, group_, s_, B);
+            mm(y.w_gu, mx_, mt_, N);
+            tqllm_cuda::dflash_swiglu(mt_, N, ffn_, mact_, s_);
+            mm(y.down, mact_, ma_, N);
+            tqllm_cuda::dflash_conv(ma_, mdynf_, conv_rows_, y.ffn_conv_base, 1, mx_, N, H, group_, s_, B, mb_);
         }
+        tqllm_cuda::dflash_rms(mx_, H, 0, out_norm_, mte_, H, 0, H, 1, N, eps_, s_);
+        ck(cudaMemcpy2DAsync(mte_masked_, size_t(W) * size_t(H) * 2, mte_ + H, size_t(B) * size_t(H) * 2,
+                             size_t(W) * size_t(H) * 2, size_t(S), cudaMemcpyDeviceToDevice, s_));
+        if (head_topk_) {
+            head_topk_(mte_masked_, M, mvals_masked_, midx_masked_, topk_scratch_, s_);
+        } else {
+            for (int b = 0; b < M; b += mlogits_cap_) {
+                const int cur = std::min(mlogits_cap_, M - b);
+                head(mte_masked_ + size_t(b) * size_t(H), cur, mlogits_, s_);
+                tqllm_cuda::topk16_big(mlogits_, hv, cur, mvals_masked_ + size_t(b) * 16, midx_masked_ + size_t(b) * 16, topk_scratch_, s_);
+            }
+        }
+        if (shortlist_map_) tqllm_cuda::map_ids(midx_masked_, shortlist_map_, M * 16, s_);
+        ck(cudaMemcpy2DAsync(mvals_ + 16, size_t(B) * 16 * 4, mvals_masked_, size_t(W) * 16 * 4,
+                             size_t(W) * 16 * 4, size_t(S), cudaMemcpyDeviceToDevice, s_));
+        ck(cudaMemcpy2DAsync(midx_ + 16, size_t(B) * 16 * 4, midx_masked_, size_t(W) * 16 * 4,
+                             size_t(W) * 16 * 4, size_t(S), cudaMemcpyDeviceToDevice, s_));
+        mm(sel_hidden_, mte_, mgate_, N);
+        tqllm_cuda::dflash_lattice_multi(midx_, mvals_, mgate_, B * 16, B * rank_, B * 256, rank_,
+                                         tqllm_cuda::SelTable{sel_next_}, tqllm_cuda::SelTable{sel_prev_},
+                                         W + 1, rank_, mscore_, manchor_dev_, S, s_);
+        tqllm_cuda::dflash_chain_multi(midx_, mscore_, B * 16, B * 256, want, mtok_, S, s_);
+    };
+    if (!multi_warmed_ || !head_topk_) {
+        if (head_topk_) multi_warmed_ = true;
+        run_draft_multi();
+    } else {
+        const std::tuple<int, int, int, const void *, const void *> gkey{S, want | (B << 8), max_bucket, mmeta_dev_, mx_};
+        auto it = multi_graphs_.find(gkey);
+        if (it == multi_graphs_.end()) {
+            cudaGraph_t cg = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            ck(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
+            run_draft_multi();
+            ck(cudaStreamEndCapture(s_, &cg));
+            ck(cudaGraphInstantiate(&exec, cg, 0));
+            ck(cudaGraphDestroy(cg));
+            it = multi_graphs_.emplace(gkey, exec).first;
+        }
+        ck(cudaGraphLaunch(it->second, s_));
     }
-    if (shortlist_map_) tqllm_cuda::map_ids(midx_masked_, shortlist_map_, M * 16, s_);
-    ck(cudaMemcpy2DAsync(mvals_ + 16, size_t(B) * 16 * 4, mvals_masked_, size_t(W) * 16 * 4,
-                         size_t(W) * 16 * 4, size_t(S), cudaMemcpyDeviceToDevice, s_));
-    ck(cudaMemcpy2DAsync(midx_ + 16, size_t(B) * 16 * 4, midx_masked_, size_t(W) * 16 * 4,
-                         size_t(W) * 16 * 4, size_t(S), cudaMemcpyDeviceToDevice, s_));
-    mm(sel_hidden_, mte_, mgate_, N);
-    tqllm_cuda::dflash_lattice_multi(midx_, mvals_, mgate_, B * 16, B * rank_, B * 256, rank_,
-                                     tqllm_cuda::SelTable{sel_next_}, tqllm_cuda::SelTable{sel_prev_},
-                                     W + 1, rank_, mscore_, manchor_dev_, S, s_);
-    tqllm_cuda::dflash_chain_multi(midx_, mscore_, B * 16, B * 256, want, mtok_, S, s_);
     ck(cudaEventSynchronize(drf_h2d_done_));
     uint32_t * out = reinterpret_cast<uint32_t *>(hb);
     uint32_t * cand = reinterpret_cast<uint32_t *>(hb + align16(out_n * 4));

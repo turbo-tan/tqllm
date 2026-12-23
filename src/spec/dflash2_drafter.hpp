@@ -158,10 +158,12 @@ private:
     float eps_ = 1e-6f, theta_ = 10000.f, tau_ = 0.f;
     bool noise_on_ = false; uint64_t noise_seed_ = 0; uint32_t noise_base_ = 0; float noise_inv_temp_ = 1.f, noise_log_cut_ = 0.f;
     uint32_t mask_id_ = 0;
-    bool next_attn_mix_ = false, warmed_ = false, inj_warmed_ = false, record_confs_ = false;
+    bool next_attn_mix_ = false, warmed_ = false, inj_warmed_ = false, multi_warmed_ = false, multi_inj_warmed_ = false, record_confs_ = false;
     std::vector<float> last_confs_;
     std::map<std::tuple<const void *, int, int>, cudaGraphExec_t> graphs_;
     std::map<std::tuple<const void *, const void *, const void *, int>, cudaGraphExec_t> inj_graphs_;
+    std::map<std::tuple<int, int, int, const void *, const void *>, cudaGraphExec_t> multi_graphs_;
+    std::map<std::tuple<int, int, int, const void *, const void *, const void *>, cudaGraphExec_t> multi_inj_graphs_;
     std::vector<int> layers_;
     std::vector<Layer> L_;
     std::vector<std::vector<__nv_bfloat16 *>> rings_;  // per sequence: [layer * 2 + side] K / V ring

@@ -199,6 +199,55 @@ inline int batch_drafts(int active, int drafts, int topk, int slots, int experts
     }
     return -1;
 }
+// Batched DFlash2 draft cap: full drafts solo, scaled up to 16 verify rows (at least 2 drafts/slot) when 2+ sequences share a step.
+inline int dflash_batch_drafts(int active, int drafts) {
+    if (active < 2) return drafts;
+    return std::min(drafts, std::max(2, 16 / active - 1));
+}
+// Keep batched DFlash2 only when free VRAM after filling expert banks still covers the computed multi-slot keep,
+// decode arena, and drafter-scale graph/KV headroom without forcing expert banks to shrink mid-request.
+inline bool batched_dflash_fits_after_banks(size_t free_after_banks, size_t keep_need,
+                                            size_t arena_decode_bytes, size_t drafter_bytes) {
+    return free_after_banks >= keep_need + arena_decode_bytes + drafter_bytes;
+}
+// --split layer: every rank must agree before loading or keeping batched DFlash2, so block sizes never diverge.
+inline bool split_keep_batched_dflash(const std::vector<int> & per_rank_keep) {
+    if (per_rank_keep.empty()) return false;
+    for (const int k : per_rank_keep) if (!k) return false;
+    return true;
+}
+// QSA host-KV row gather: disable shared per-layer gather cache inside multi-sequence d_pos steps (captured multi-graphs),
+// because the cache is tagged by cell index only and cannot reset per slot on an owner change inside a captured graph.
+inline bool qsa_use_host_gather(bool any_host_kv, int nb, bool has_dpos, bool has_dpar,
+                                bool prefill_gathers, int block_seqs) {
+    if (!any_host_kv) return false;
+    if (has_dpos && block_seqs > 1) return false;
+    return nb < 32 || (!has_dpos && !has_dpar && prefill_gathers);
+}
+
+// Solo slot keeps the 768 MB free-VRAM check for prepare_dfl_draft_head(); multi-slot requires keep_need headroom too.
+inline size_t dfl_draft_head_free_floor(int slots, size_t keep_need, size_t base) {
+    return slots > 1 ? keep_need + base : base;
+}
+struct DflCaptureSlice { bool active = false; int skip = 0; };
+// DFlash2 keeps only the trailing `ring` prompt positions; chunks ending >= ring tokens before `prompt_len` need no
+// feature capture/inject, and chunks wider than `feat_rows` only capture their trailing `feat_rows` rows.
+inline DflCaptureSlice dfl_capture_slice(int b, int e, int prompt_len, int ring, int feat_rows) {
+    const int n = e - b;
+    if (n <= 0) return {};
+    if (ring > 0 && e + ring <= prompt_len) return {};
+    const int cap = feat_rows > 0 ? feat_rows : n;
+    return {true, n > cap ? n - cap : 0};
+}
+// Maximum prefill chunk rows allowed when a DFlash2 drafter is loaded: keeps the pre-ring cap
+// (16384 on small cards, max_chunk otherwise) even when dfl_feat is ring-sized so small cards keep
+// their 16K turn grid and 2048 QSA selection block instead of inflating to 24K/1024.
+inline int dfl_prefill_chunk_cap(bool has_dfl, bool small_card, int engine_chunk, int feat_rows,
+                                 bool ring_capture, int max_chunk = 32768) {
+    if (!has_dfl) return max_chunk;
+    const int cap = std::max(std::clamp(engine_chunk, 64, small_card ? 16384 : max_chunk), kBatchRowsMax);
+    return ring_capture ? cap : feat_rows;
+}
 // Several sequences step in one shared pass when an MTP or DFlash2 drafter is loaded (or plain decode with drafts == 0).
 // A sequence with images (its own M-RoPE table) steps alone.
 inline bool batched_spec_step(int active, int drafts, bool images, bool spec_loaded) {
@@ -455,6 +504,7 @@ inline size_t bank_tier_keep_bytes(bool small_card, bool single_slot_full) {
 inline size_t lent_refill_keep_bytes(bool small_card, size_t sequences, int slots, int experts, bool has_drafter) {
     return bank_tier_keep_bytes(small_card && sequences == 1, slots >= experts && !has_drafter);
 }
+inline size_t full_step_graph_min_free_bytes() { return bank_tier_keep_bytes(false, true) / 2; }
 // regrow() / grow_into() already verify post-swap fr >= keep_free + grow (and shrink_to_free() increases free VRAM),
 // so rebuild_in_place() only needs transient headroom while old and new banks briefly coexist during the D2D copy.
 inline size_t in_place_rebuild_headroom(size_t caller_keep, size_t max_transient = size_t(64) << 20) {
@@ -1769,13 +1819,15 @@ inline DrafterChoice select_drafter_by_residency(bool dflash_available, bool mtp
 // per layer) and greedy decode measured 80.5 tok/s with DFlash2 vs 115.4 MTP-only (12-16, 3.3 ad3767b30, 16K context):
 // with an MTP head it drafts with MTP and leaves DFlash2 unloaded (owner 12-16: DFlash2 on the 3090, not on the V100).
 inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_available,
-                               bool every_expert_resident, bool slots_auto, bool unified_memory, bool small_volta = false) {
+                               bool every_expert_resident, bool slots_auto, bool unified_memory,
+                               bool small_volta = false, bool has_mmproj = false) {
     if (!dflash_available) return false;
     if (small_volta && mtp_available) return false;
     if (nslots <= 1) {
         return slots_auto ||
                select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
     }
+    if (has_mmproj) return false;
     return (every_expert_resident || unified_memory) &&
            select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
 }
@@ -1834,6 +1886,16 @@ inline int decode_pos_bucket(int rows_end, int capacity, bool sparse) {
     if (sparse) b = std::min(capacity, std::max(b, 32768));
     return b;
 }
+inline int decode_pos_bucket_multi(int rows_end, int capacity, bool sparse) {
+    if (capacity <= 0) return 0;
+    static constexpr int kBuckets[] = {512, 1024, 4096, 32768, 262144};
+    int b = capacity;
+    for (int cand : kBuckets) {
+        if (rows_end <= cand) { b = std::min(cand, capacity); break; }
+    }
+    if (sparse) b = std::min(capacity, std::max(b, 32768));
+    return b;
+}
 // bound static full-step/MTP graph handles on <= 24 GB cards or when free VRAM dips below 1.5 GiB (0 = unbounded)
 inline size_t decode_graph_cache_cap(size_t total_vram_bytes, size_t free_vram_bytes) {
     constexpr size_t kTightTotal = size_t(25) << 30;
@@ -1841,6 +1903,11 @@ inline size_t decode_graph_cache_cap(size_t total_vram_bytes, size_t free_vram_b
     if (total_vram_bytes > 0 && free_vram_bytes < kLowFree) return 12;
     if (total_vram_bytes > 0 && total_vram_bytes <= kTightTotal) return 16;
     return 0;
+}
+// Decode scratch arena per verify row (MB): 14 MB/row on tight-VRAM cards (<= 25 GiB) keeps multi-slot KV and resident
+// expert banks from colliding; larger cards keep 34 MB/row for wide non-resident np 16-32 verify batches.
+inline int decode_arena_row_mb(size_t total_device_bytes, int large_row_mb) {
+    return decode_graph_cache_cap(total_device_bytes, total_device_bytes) > 0 ? 14 : large_row_mb;
 }
 // a kept model's captured full-step / MTP graphs survive a new request only when every buffer they hold is where it was
 // (same state signature), the expert banks and the decode arena are the same, and no M-RoPE table (an image prompt) was set

@@ -139,43 +139,60 @@ tqllm::Dflash2Drafter::EmbedFn FlashNextEngine::dfl_embed() {
         static std::map<const void *, std::pair<uint32_t, std::unique_ptr<Device<__nv_bfloat16>>>> mask_cache;
         static __nv_bfloat16 * h_anchor = nullptr;
         static size_t h_cap = 0;
-        if (h_cap < H) {
-            if (h_anchor) ck(cudaFreeHost(h_anchor));
-            ck(cudaMallocHost(reinterpret_cast<void **>(&h_anchor), H * sizeof(__nv_bfloat16)));
-            h_cap = H;
+        static cudaEvent_t emb_h2d_done = nullptr;
+        if (!emb_h2d_done) ck(cudaEventCreateWithFlags(&emb_h2d_done, cudaEventDisableTiming));
+        auto ensure_h = [&](size_t need) {
+            if (h_cap < need) {
+                ck(cudaEventSynchronize(emb_h2d_done));
+                if (h_anchor) ck(cudaFreeHost(h_anchor));
+                ck(cudaMallocHost(reinterpret_cast<void **>(&h_anchor), need * sizeof(__nv_bfloat16)));
+                h_cap = need;
+            } else {
+                ck(cudaEventSynchronize(emb_h2d_done));
+            }
+        };
+        std::vector<size_t> diff_idx;
+        if (toks.size() <= 1) {
+            if (!toks.empty()) diff_idx.push_back(0);
+        } else {
+            for (size_t j = 0; j < toks.size(); ++j) if (toks[j] != toks[1]) diff_idx.push_back(j);
         }
-        bool same_rest = toks.size() > 1;
-        for (size_t j = 2; same_rest && j < toks.size(); ++j) same_rest = toks[j] == toks[1];
-        if (toks.size() <= 1 || same_rest) {
-            const std::vector<uint64_t> row0{uint64_t(toks[0])};
-            const auto e0 = f_.cp->file("token_embd.weight").gather_rows("token_embd.weight", row0);
-            for (size_t i = 0; i < H; ++i) h_anchor[i] = __float2bfloat16_rn(e0[i]);
-            ck(cudaMemcpyAsync(out, h_anchor, H * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s));
+        if (toks.size() <= 1 || diff_idx.size() * 2 <= toks.size()) {
             if (toks.size() > 1) {
                 auto & mc = mask_cache[f_.cp.get()];
-                const size_t rest = (toks.size() - 1) * H;
-                if (!mc.second || mc.first != toks[1] || mc.second->count < rest) {
+                const size_t total = toks.size() * H;
+                if (!mc.second || mc.first != toks[1] || mc.second->count < total) {
                     PersistentAlloc keep;
                     const std::vector<uint64_t> mrow{uint64_t(toks[1])};
                     const auto em = f_.cp->file("token_embd.weight").gather_rows("token_embd.weight", mrow);
-                    std::vector<__nv_bfloat16> mbf(rest);
+                    std::vector<__nv_bfloat16> mbf(total);
                     for (size_t i = 0; i < H; ++i) mbf[i] = __float2bfloat16_rn(em[i]);
-                    for (size_t j = 1; j < toks.size() - 1; ++j)
+                    for (size_t j = 1; j < toks.size(); ++j)
                         std::memcpy(mbf.data() + j * H, mbf.data(), H * sizeof(__nv_bfloat16));
-                    mc.second = std::make_unique<Device<__nv_bfloat16>>(rest);
+                    mc.second = std::make_unique<Device<__nv_bfloat16>>(total);
                     mc.second->put(mbf);
                     mc.first = toks[1];
                 }
-                ck(cudaMemcpyAsync(out + H, mc.second->p, rest * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s));
+                ck(cudaMemcpyAsync(out, mc.second->p, total * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s));
+            }
+            if (!diff_idx.empty()) {
+                std::vector<uint64_t> d_rows(diff_idx.size());
+                for (size_t k = 0; k < diff_idx.size(); ++k) d_rows[k] = uint64_t(toks[diff_idx[k]]);
+                const auto ed = f_.cp->file("token_embd.weight").gather_rows("token_embd.weight", d_rows);
+                ensure_h(diff_idx.size() * H);
+                for (size_t i = 0; i < ed.size(); ++i) h_anchor[i] = __float2bfloat16_rn(ed[i]);
+                for (size_t k = 0; k < diff_idx.size(); ++k)
+                    ck(cudaMemcpyAsync(out + diff_idx[k] * H, h_anchor + k * H, H * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s));
+                ck(cudaEventRecord(emb_h2d_done, s));
             }
         } else {
             std::vector<uint64_t> rows(toks.size());
             for (size_t j = 0; j < toks.size(); ++j) rows[j] = uint64_t(toks[j]);
             const auto e = f_.cp->file("token_embd.weight").gather_rows("token_embd.weight", rows);
-            std::vector<__nv_bfloat16> bf(e.size());
-            for (size_t i = 0; i < e.size(); ++i) bf[i] = __float2bfloat16_rn(e[i]);
-            ck(cudaMemcpyAsync(out, bf.data(), bf.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s));
-            ck(cudaStreamSynchronize(s));
+            ensure_h(e.size());
+            for (size_t i = 0; i < e.size(); ++i) h_anchor[i] = __float2bfloat16_rn(e[i]);
+            ck(cudaMemcpyAsync(out, h_anchor, e.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, s));
+            ck(cudaEventRecord(emb_h2d_done, s));
         }
     };
 }
@@ -550,7 +567,8 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     // only its own layers and picked its own draft count ("the ranks diverged" at np 8, 11-30)
     std::vector<int> per_rank{fewest};
     if (f_.cp->run.split) { DecodeModel::split_min(*f_.cp->run.split, &fewest); per_rank.push_back(fewest); }
-    int batch_cap = f_.drafts;
+    const bool use_dfl = f_.drafter && !f_.mtp_cache;
+    int batch_cap = use_dfl ? (f_.drafter->block() - 1) : f_.drafts;
     for (int i : act) if (slots_[size_t(ids[i])].req_drafts_ > 0) batch_cap = std::min(batch_cap, slots_[size_t(ids[i])].req_drafts_);
     const int drafts = split_batch_drafts(int(act.size()), batch_cap, topk, per_rank, f_.cp->config.experts);
     // a sequence with images has its own RoPE table (M-RoPE): it steps alone
@@ -573,10 +591,10 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
         pos0s[a] = uint32_t(S().model_->position);
     }
     const auto t_step0 = std::chrono::steady_clock::now();
-    const bool use_dfl = f_.drafter && !f_.mtp_cache;
+    const int eff_drafts = use_dfl ? tqllm::flashnext::dflash_batch_drafts(int(act.size()), drafts) : drafts;
     select_slot(ids[act[0]]); bind();
     if (use_dfl) {
-        const int want = std::min(drafts, f_.drafter->block() - 1);
+        const int want = std::min(eff_drafts, f_.drafter->block() - 1);
         if (want > 0) {
             std::vector<int> dfl_seqs(act.size());
             std::vector<uint32_t> dfl_anchors(act.size());
@@ -588,13 +606,13 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
             for (size_t a = 0; a < act.size(); ++a) drs[a].assign(ds[a].begin(), ds[a].end());
         }
     } else if (f_.mtp_cache) {
-        drs = S().model_->mtp_drafts_multi(ms, d1s, drafts);
+        drs = S().model_->mtp_drafts_multi(ms, d1s, eff_drafts);
     }
     const auto t_draft1 = std::chrono::steady_clock::now();
     for (size_t a = 0; a < act.size(); ++a) {
         auto & sl = slots_[size_t(ids[act[a]])];
         if (sl.ctx_.size() < sl.plen_ + sl.out_.size()) sl.ctx_.insert(sl.ctx_.end(), sl.out_.begin() + long(sl.ctx_.size() - sl.plen_), sl.out_.end());
-        auto c = drafts > 0 ? tqllm::flashnext::copy_draft_indexed(sl.ctx_, sl.ctx_index_, copy_history_, drafts) : std::vector<int>{};
+        auto c = eff_drafts > 0 ? tqllm::flashnext::copy_draft_indexed(sl.ctx_, sl.ctx_index_, copy_history_, eff_drafts) : std::vector<int>{};
         if (!c.empty() && !drs[a].empty() && c[0] == drs[a][0] && (!use_dfl || c.size() >= drs[a].size())) {
             drs[a] = std::move(c); ++sl.copied_;
         }
@@ -605,15 +623,16 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     }
     select_slot(ids[act[0]]); bind();
     f_.cp->rt.block_seqs = int(act.size());
-    const auto rows_d = S().model_->step_multi(ms, blocks);
+    bool greedy = true; size_t total = 0;
+    for (size_t a = 0; a < act.size(); ++a) { greedy = greedy && slots_[size_t(ids[act[a]])].temp_ <= 0.f; total += blocks[a].size(); }
+    const auto rows_d = S().model_->step_multi(ms, blocks, greedy);
     f_.cp->rt.block_seqs = 1;
     const auto t_trunk1 = std::chrono::steady_clock::now();
     std::vector<std::vector<int>> vs(act.size()); std::vector<int> ms_acc(act.size());
-    // greedy slots: every slot's verify rows through the head in one launch and one readback (a readback per slot
-    // drained the stream each time)
-    bool greedy = true; size_t total = 0;
-    for (size_t a = 0; a < act.size(); ++a) { greedy = greedy && slots_[size_t(ids[act[a]])].temp_ <= 0.f; total += blocks[a].size(); }
-    const std::vector<int> all = greedy ? f_.cp->head_argmax_rows(rows_d->p, int(total)) : std::vector<int>{};
+    // greedy slots: every slot's verify rows through the head in one launch and one readback (in-graph when FullMultiGraphs ran)
+    const std::vector<int> all = !greedy ? std::vector<int>{}
+        : ms[0]->last_multi_head_done ? ms[0]->read_multi_verify_ids(int(total))
+        : f_.cp->head_argmax_rows(rows_d->p, int(total));
     const auto t_head1 = std::chrono::steady_clock::now();
     size_t off = 0;
     std::vector<std::pair<DecodeModel *, int>> accepts;
@@ -628,7 +647,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
         m = committed_rows(m, int(sl.out_.size()) - int(out0));
         accepts.push_back({sl.model_.get(), m}); count_step(sl, drs[a].size(), m); vs[a] = v; ms_acc[a] = m;
     }
-    DecodeModel::accept_multi(accepts);
+    DecodeModel::accept_multi(accepts, use_dfl);
     const auto t_acc1 = std::chrono::steady_clock::now();
     { std::vector<std::pair<size_t, std::vector<int>>> tr;
       for (size_t a = 0; a < act.size(); ++a) tr.push_back({slots_[size_t(ids[act[a]])].out_.size(), std::vector<int>(vs[a].begin(), vs[a].begin() + ms_acc[a])});
@@ -657,7 +676,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
         auto ms_f = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         double tok_sum = 0; for (int m : ms_acc) tok_sum += m;
         std::fprintf(stderr, "BATCH_PHASES step %llu act=%zu drafts=%d tok=%.0f | draft=%.2f trunk=%.2f head=%.2f accept=%.2f inject=%.2f | total=%.2f ms\n",
-                     (unsigned long long) batched_steps_, act.size(), drafts, tok_sum,
+                     (unsigned long long) batched_steps_, act.size(), eff_drafts, tok_sum,
                      ms_f(t_step0, t_draft1), ms_f(t_draft1, t_trunk1), ms_f(t_trunk1, t_head1),
                      ms_f(t_head1, t_acc1), ms_f(t_acc1, t_end1), ms_f(t_step0, t_end1));
     }

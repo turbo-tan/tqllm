@@ -882,8 +882,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // engine chunk gets its own length: the same experts stream either way, but the activation and staging buffers of a
     // 16K chunk cost 6.5 GB there, and giving up banks for them only adds the refill (11-11: 1.2K prompt 2.38 -> 2.16 s).
     constexpr int kMaxChunk = tqllm::flashnext::kPrefillChunkMax;
-    // a DFlash2 drafter captures every chunk row's features (5 x hidden BF16 each): the chunk is capped at its buffer
-    const int chunk_cap = f_.dfl_feat ? int(f_.dfl_feat_rows) : kMaxChunk;
+    // Non-split DFlash2 captures only the trailing ring window, but preserves the pre-ring chunk cap on small cards.
+    const int chunk_cap = tqllm::flashnext::dfl_prefill_chunk_cap(
+        bool(f_.dfl_feat), f_.cp->run.small_card, f_.chunk, int(f_.dfl_feat_rows),
+        !f_.cp->run.split && f_.drafter && f_.drafter->ring() > 0, kMaxChunk);
     int chunk = 0, block = 0; size_t arena_req = f_.arena_prefill; size_t heads_parked = 0;  // the arena a chunk needs: the start-up size, or less once the chunk has halved
     bool parking_heads = false;
     struct UnparkGuard {
@@ -1596,8 +1598,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         S().out_.push_back(t[0]);
         if (first_token_hook_ && !hold_first) first_token_hook_();
     };
-    if (dfl) { S().model_->cap_layers = &f_.drafter->target_layers(); S().model_->cap_out = f_.dfl_feat->p; S().model_->cap_stride = f_.drafter->features(); S().model_->cap_next_attn_mix = f_.drafter->next_attn_mix(); }
-    else if (f_.drafter) { S().model_->cap_layers = nullptr; S().model_->cap_out = nullptr; S().model_->cap_next_attn_mix = false; }  // an MTP request: no capture
+    if (dfl) { S().model_->cap_layers = &f_.drafter->target_layers(); S().model_->cap_out = f_.dfl_feat->p; S().model_->cap_stride = f_.drafter->features(); S().model_->cap_skip = 0; S().model_->cap_next_attn_mix = f_.drafter->next_attn_mix(); }
+    else if (f_.drafter) { S().model_->cap_layers = nullptr; S().model_->cap_out = nullptr; S().model_->cap_skip = 0; S().model_->cap_next_attn_mix = false; }  // an MTP request: no capture
     std::unique_ptr<Device<float>> last_res;  // kv_inline: the prompt's last residual row, for its MTP layer after the trunk
     // a multi-chunk prompt's forwards (its 64-row snapshot tail too) take the split's pipelined send (pipelined_forward)
     struct PromptChunks { DecodeModel & m; PromptChunks(DecodeModel & d, bool on) : m(d) { m.prompt_chunks = on; } ~PromptChunks() { m.prompt_chunks = false; } }
@@ -1713,6 +1715,14 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             build_keep.c->set_build_keep(tqllm::flashnext::bank_tier_keep_bytes(
                 f_.cp->run.small_card, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter));
         auto & dm = *S().model_;  // a kept state inside this chunk is taken while its layers run (prefill_layer)
+        struct DflCapReset {
+            DecodeModel & m; __nv_bfloat16 * restore_out;
+            ~DflCapReset() { m.cap_skip = 0; m.cap_out = restore_out; }
+        } dfl_cap_reset{dm, dfl ? f_.dfl_feat->p : nullptr};
+        if (dfl) {
+            const auto sl = tqllm::flashnext::dfl_capture_slice(b, e, P, !run.split ? f_.drafter->ring() : 0, int(f_.dfl_feat_rows));
+            dm.cap_out = sl.active ? f_.dfl_feat->p : nullptr; dm.cap_skip = sl.skip;
+        }
         std::unique_ptr<Device<float>> rows;
         if (first_prep) {
             rows = dm.step(first_tokens, nullptr, &*first_prep);
@@ -1724,7 +1734,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
         for (const auto & [off, w] : dm.state_cuts) taken[w] = dm.cut_calls > 0 && dm.cut_fired[w] == dm.cut_calls;
         dm.state_cuts.clear(); dm.on_state_cut = nullptr;
-        if (dfl && head) { f_.drafter->select_sequence(cur_); f_.drafter->inject(f_.dfl_feat->p, e - b, uint32_t(b)); }  // the chunk's features into the drafter's K/V
+        if (dfl && head && dm.cap_out) {
+            f_.drafter->select_sequence(cur_);
+            f_.drafter->inject(f_.dfl_feat->p, (e - b) - dm.cap_skip, uint32_t(b + dm.cap_skip));
+        }
         lap(trunk_ms, tl);
         if (req_log) std::fprintf(stderr, "tqllm: req chunk [%d, %d)\n", b, e);
         stamp("step returned");
