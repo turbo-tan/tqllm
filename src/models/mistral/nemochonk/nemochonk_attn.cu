@@ -1191,21 +1191,15 @@ template <bool kSparse>
 void launch_dsa_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                     const int * topk_ids, float * out, int n_head, int head_dim, int pos, int n,
                     int top_k, float scale, cudaStream_t s, float * split_scratch, const char * tag,
-                    const int * d_pos = nullptr, int max_sel_override = 0) {
+                    const int * d_pos = nullptr) {
     if (n <= 0 || n_head <= 0) return;
     if (head_dim < 1 || head_dim > 512)
         throw std::invalid_argument(std::string("nemochonk: ") + tag + " head_dim out of range [1, 512]");
 
     if ((n_head % 16) == 0 && head_dim == 256) {
         const unsigned n_groups = unsigned(n_head / 16);
-        const int max_sel = (max_sel_override > 0)
-                                ? max_sel_override
-                                : (kSparse ? ((pos + n > top_k) ? top_k : (pos + n)) : (pos + n));
-        const bool use_split = (split_scratch != nullptr && n <= kDsaMqaMaxSplitTokens && max_sel >= 512);
-        if (use_split) {
-            int splits = (n <= 2) ? 16 : (n <= 4) ? 12 : 8;
-            splits = std::min(splits, kDsaMqaMaxSplits);
-            splits = std::max(2, std::min(splits, max_sel / 64));
+        const int splits = nemochonk_mqa_splits(n, n_head, head_dim, split_scratch != nullptr);
+        if (splits > 0) {
             const dim3 grid{unsigned(splits), unsigned(n), n_groups};
             dsa_mqa_16x256_k<kSparse, true><<<grid, 256, 0, s>>>(
                 q, k_cache, v_cache, topk_ids, out, split_scratch, n_head, pos, top_k, splits, scale, d_pos);
@@ -1253,9 +1247,9 @@ void dsa_kv_write(const float * k_in, const float * v_in, const float * ik_in,
 
 void dsa_dense_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                    float * out, int n_head, int head_dim, int pos, int n, float scale, cudaStream_t s,
-                   float * split_scratch, const int * d_pos, int max_sel_override) {
+                   float * split_scratch, const int * d_pos) {
     launch_dsa_mqa<false>(q, k_cache, v_cache, nullptr, out, n_head, head_dim, pos, n, 0, scale, s,
-                          split_scratch, "dsa_dense_mqa", d_pos, max_sel_override);
+                          split_scratch, "dsa_dense_mqa", d_pos);
 }
 
 void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * ik_cache,
@@ -1322,9 +1316,9 @@ void dsa_indexer_topk(const float * iq, const float * iw, const __nv_bfloat16 * 
 void dsa_sparse_mqa(const float * q, const __nv_bfloat16 * k_cache, const __nv_bfloat16 * v_cache,
                     const int * topk_ids, float * out,
                     int n_head, int head_dim, int pos, int n, int top_k, float scale, cudaStream_t s,
-                    float * split_scratch, const int * d_pos, int max_sel_override) {
+                    float * split_scratch, const int * d_pos) {
     launch_dsa_mqa<true>(q, k_cache, v_cache, topk_ids, out, n_head, head_dim, pos, n, top_k, scale, s,
-                         split_scratch, "dsa_sparse_mqa", d_pos, max_sel_override);
+                         split_scratch, "dsa_sparse_mqa", d_pos);
 }
 
 }  // namespace tqllm::nemochonk_cuda

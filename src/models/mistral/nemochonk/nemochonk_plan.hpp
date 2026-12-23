@@ -1316,32 +1316,22 @@ inline size_t nemochonk_lent_seed_count(size_t hot_count, int n_expert_used, int
     return std::min({hot_count, size_t(std::max(n_expert_used, 32)), size_t(planned_slots)});
 }
 
-// Pure DSA graph bucketing & split plan for decode/verify CUDA graphs (#311 step 1):
-// keeps captured graphs exact with eager launch_dsa_mqa / dsa_indexer_topk while bounding graph count.
+// Pure DSA graph bucketing for decode/verify CUDA graphs (#311 step 1):
+// keeps captured graphs exact with eager dsa_indexer_topk while bounding graph count. The attention sum needs no entry:
+// its split count is the same at every position (nemochonk_mqa_splits).
 struct NemoChonkDsaGraphPlan {
     bool sparse = false;
-    int mqa_splits = 0;
-    int max_sel_override = 0;
     bool use_mb = false;
     int seq_stride = 0;
     bool operator==(const NemoChonkDsaGraphPlan &) const = default;
 };
 
 inline NemoChonkDsaGraphPlan nemochonk_dsa_graph_plan(int pos, int n, int top_k, uint32_t capacity,
-                                                      int n_head, int head_dim,
-                                                      bool has_split_scratch, bool has_topk_scratch) noexcept {
+                                                      bool has_topk_scratch) noexcept {
     NemoChonkDsaGraphPlan p{};
-    if (n <= 0 || n_head <= 0) return p;
+    if (n <= 0) return p;
     const int seq_len = pos + n;
     p.sparse = (top_k > 0 && seq_len > top_k);
-
-    const int max_sel = p.sparse ? top_k : seq_len;
-    if ((n_head % 16) == 0 && head_dim == 256 && has_split_scratch && n <= 8 && max_sel >= 512) {
-        int splits = (n <= 2) ? 16 : (n <= 4) ? 12 : 8;
-        splits = std::max(2, std::min(splits, max_sel / 64));
-        p.mqa_splits = splits;
-        p.max_sel_override = std::max(512, splits * 64);
-    }
 
     if (p.sparse) {
         constexpr int kBucket = 4096;
@@ -1380,7 +1370,6 @@ struct NemoChonkDecodeGraphKey {
     bool greedy_in_graph = false;
     bool want_mtp_h = false;
     bool sparse = false;
-    int mqa_splits = 0;
     bool use_mb = false;
     int seq_stride = 0;
     uintptr_t idx_scores_ptr = 0;

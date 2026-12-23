@@ -961,7 +961,7 @@ static void test_epoch_invalidation_and_keep_request_graphs(const std::string & 
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
-    if (!tqllm::has_mma_m16n8()) return 77;
+    tqllm::skip_test_without_mma("qwen4exp-graph-oom");
 
     test_decode_graphs_unit_oom();
     test_moe_topk_slots_correctness();

@@ -673,4 +673,56 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     }
 }
 
+// The vision encode runs before the request's prefill, outside its plan: with a long conversation kept on the device only
+// ~300 MB are free beside the banks (RTX 3090, Qwen4-35B-A3B, 55K tokens kept), and a 4096-token image needs ~1.1 GB.
+// The banks lend that room the way grow_kept lends the kept K/V's growth, and come back right after the encode.
+int FlashNextEngine::lend_device_memory(size_t bytes) {
+    const auto lk = ep_lock();
+    if (!f_.cache || f_.expert_banks_tiled_in_place) return 0;  // banks tiled in place at load have no tiled source to reload from
+    if (const auto & split = f_.cp->run.split) {
+        if (split->rank() != 0 || vision_mode_error() || vision_model_error()) return 0;
+    }
+    ck(cudaDeviceSynchronize());
+    trim_default_mempool();
+    const size_t fr = tqllm::device_free_bytes();
+    if (fr >= bytes) return 0;
+    const size_t held = f_.cache->stats().device_bytes;
+    const int n = banks().lend(bytes);
+    const size_t lent = held - f_.cache->stats().device_bytes;
+    std::fprintf(stderr, "tqllm: image encode needs %zu MB, %zu MB free: lent %d expert banks (%zu MB), %zu MB free\n", bytes >> 20, fr >> 20, n,
+                 lent >> 20, tqllm::device_free_bytes() >> 20);
+    return n;
+}
+
+void FlashNextEngine::return_device_memory() noexcept {
+    size_t refilled = 0, n = 0;
+    try {
+        const auto lk = ep_lock();
+        if (!banks_lent()) return;
+        using pclk = std::chrono::steady_clock; const auto t0 = pclk::now();
+        n = banks().lent().size();
+        (void) cudaDeviceSynchronize();
+        try { trim_default_mempool(); } catch (...) { (void) cudaGetLastError(); }
+        const auto back = banks().give_back();
+        refilled = size_t(back.loaded);
+        if (back.failed >= 0)
+            std::fprintf(stderr, "tqllm: lent bank refill deferred on layer %d (%s); %zu remaining\n", back.failed, back.error.c_str(), banks().lent().size());
+        if (!refilled) return;
+        f_.cache->wait_misses();
+        ck(cudaDeviceSynchronize());
+        std::fprintf(stderr, "tqllm: refilled %zu of %zu lent expert banks in %.0f ms\n", refilled, n,
+                     std::chrono::duration<double, std::milli>(pclk::now() - t0).count());
+    } catch (const std::exception & e) {
+        (void) cudaGetLastError();
+        (void) cudaDeviceSynchronize();
+        if (refilled) {
+            std::fprintf(stderr, "tqllm: %zu of %zu lent expert banks refilled (%s); remaining banks refill on demand\n",
+                         refilled, n, e.what());
+        }
+    } catch (...) {
+        (void) cudaGetLastError();
+        (void) cudaDeviceSynchronize();
+    }
+}
+
 }  // namespace tqllm::flashnext
