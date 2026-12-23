@@ -665,7 +665,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const bool need_head = !f_.drafter && f_.cp->run.head_here() && !f_.cp->run.small_card &&
                                f_.slots >= f_.cp->config.experts && f_.cp->verify_head_bytes() == 0;
         const bool any_gather = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
-        if (!f_.cache->needs_regrow() && !f_.tier && !any_gather && !need_head) return;
+        const std::vector<int> skip = banks_ ? banks_->lent_layers() : std::vector<int>{};
+        if (!f_.cache->needs_regrow(0, skip) && !f_.tier && !any_gather && !need_head) return;
         // what the last request's state left goes first, so regrow reads the device's real free memory
         release_decode_buffers(true);
         if (f_.tier && f_.tier->chunks()) {  // a long prompt's host buffers take the elastic chunks' RAM; decode gives it back
@@ -680,8 +681,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const size_t regrow_base = f_.cp->run.small_card
             ? tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter)
             : (size_t(768) << 20);
-        const int grown = banks().regrow(regrow_keep_bytes(regrow_base, f_.state_full, f_.state_tokens, state_rows));
-        if (need_head && !f_.cache->needs_regrow() && tqllm::device_free_bytes() > (size_t(1024) << 20)) {
+        const size_t rk = regrow_keep_bytes(regrow_base, f_.state_full, f_.state_tokens, state_rows);
+        const int grown = banks().regrow(rk);
+        if (need_head && !f_.cache->needs_regrow(rk, skip) && tqllm::device_free_bytes() > (size_t(1024) << 20)) {
             f_.cp->prepare_verify_head();
             if (f_.cp->verify_head_bytes() > 0) ++f_.cp->rt.bank_epoch;
         }
@@ -745,7 +747,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const int need = reuse_model ? S().model_->kv_capacity : int(std::min<size_t>(size_t(f_.kv_capacity_full), (seq_rows + 1023) / 1024 * 1024));
             if (need != f_.cp->rt.kv_capacity) { if (f_.cp->rt.qsa_batch) { ck(cudaDeviceSynchronize()); f_.cp->rt.qsa_batch.reset(); } f_.cp->rt.kv_capacity = need; }
         }
-        if (slots_.size() == 1 && !P0) regrow_banks();
+        const bool other_active = std::any_of(slots_.begin(), slots_.end(), [&](const auto & sl) {
+            return &sl != &S() && !sl.done_ && sl.model_;
+        });
+        if (!P0 && (slots_.size() == 1 || (!other_active && f_.cache && f_.cache->needs_regrow()))) regrow_banks();
         // a resumed conversation keeps its banks and gathers as they are; what its last decode grew goes, so the plan
         // reads the free memory it will have (#241 round 3)
         else if (tqllm::flashnext::start_releases_decode_buffers(P0, slots_.size())) {
@@ -1638,7 +1643,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                         const size_t rk = f_.cp->run.small_card
                             ? tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter)
                             : (size_t(768) << 20);
-                        if (slots_.size() == 1) (void) banks().regrow(rk);
+                        const std::vector<int> skip = S().ledger_ ? S().ledger_->borrowed_layers() : std::vector<int>{};
+                        if (slots_.size() == 1) (void) banks().regrow(rk, skip);
                     }
                 }
                 const bool pending_catchup = host_res && !kv_inline && need_mtp && head && f_.mtp_cache;
@@ -1766,7 +1772,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const size_t rk = f_.cp->run.small_card
                 ? tqllm::flashnext::bank_tier_keep_bytes(true, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter)
                 : (size_t(768) << 20);
-            if (slots_.size() == 1) (void) banks().regrow(rk);
+            const std::vector<int> skip = S().ledger_ ? S().ledger_->borrowed_layers() : std::vector<int>{};
+            if (slots_.size() == 1) (void) banks().regrow(rk, skip);
         }
         // the reply's rows within the decode share stay on the device before the refill takes the freed memory; rows past
         // this request's own (prompt + reply + a verify block) are never written by it (#241 round 3)
