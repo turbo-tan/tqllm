@@ -1012,7 +1012,10 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               const bool dcut = dflash_use_dcut(resident);
               f.drafter->set_record_confs(dcut);
               f.drafter->set_tau((dcut || slots_.size() > 1) ? 0.f : dflash_tau(resident));
-              if (resident && tqllm::device_free_bytes() > need + (size_t(768) << 20)) checkpoint.prepare_dfl_draft_head();
+              if (resident &&
+                  tqllm::device_free_bytes() >
+                      tqllm::flashnext::dfl_draft_head_free_floor(int(slots_.size()), need, size_t(768) << 20))
+                  checkpoint.prepare_dfl_draft_head();
               if (checkpoint.has_dfl_head_fast(checkpoint.draft_vocab() != nullptr))
                   f.drafter->set_head_topk([cp = &checkpoint](const __nv_bfloat16 * x, int n, float * vals, uint32_t * idx, void * scr, cudaStream_t s) {
                       cp->draft_head_topk16_bf16(x, n, vals, idx, scr, s);

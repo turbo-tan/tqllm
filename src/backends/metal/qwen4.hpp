@@ -92,7 +92,9 @@ public:
     bool has_mtp() const;
     void load_mtp(const std::string& path);
     void load_draft_vocab(const std::string& path);
+    void load_draft_vocab_prefix(int count);
     bool has_draft_vocab() const;
+    int draft_vocab_size() const;
     mlx::core::array last_hidden() const;
     mlx::core::array verify_hidden(const Verification& batch, size_t count) const;
     void set_dflash_layers(std::vector<int> layers);
