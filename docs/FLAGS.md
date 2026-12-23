@@ -123,8 +123,7 @@ Generated from `config/debug_keys.yaml`.
 | `draft` |  | first draft / accept decisions |
 | `ds41_prof` |  | DeepSeek-V4.1: per-stage CUDA event latency breakdown for single-token decode |
 | `nax_col_rm` | R | nax_affine_col 2-16 rows: use the old R-row tile kernel (2, 4 or 8; each tile rereads the weights) instead of nax_col_rows |
-| `dfhostwalk` |  | Qwen4 DFlash2 greedy tree: walk acceptance on the host before queuing the next draft (old order, A/B aid) |
-| `dftree` | NxK | Qwen4 DFlash2 greedy: pin every draft tree to N nodes, K children (0 = chain); timing experiments |
+| `dftree` | NxK | Qwen4 DFlash2 greedy: every step verifies the best N rows of a tree with K children, no copies (0 = chain); timing experiments |
 | `dfcyc` | [sync] | Qwen4 DFlash2 greedy draft-ahead per-cycle host timing (QWEN4_DFCYC); :sync evals the draft first (timing aid) |
 | `draft_bench` | N | tqmlx-dflash bench: N synchronous draft calls after the prefill; prints the median ms and exits |
 | `draft_split` |  | Metal DFlash2: host time of the first layer's draft parts, no sync |

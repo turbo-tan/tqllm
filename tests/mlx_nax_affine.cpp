@@ -593,6 +593,81 @@ bool run_ffn_fallback(int rows, int k, bool tq4, std::mt19937& rng) {
     return mismatches == 0;
 }
 
+// Compare packed split-K fragments with the full 16-row path, including
+// the partial final output block containing the four injection values.
+bool run_hc_split_rows() {
+    std::mt19937 rng(7341);
+    constexpr int k = 1024, rows = 288, group = 64;
+    std::vector<uint8_t> codes(rows * k);
+    for (auto& c : codes) c = uint8_t(rng() % 16);
+    std::vector<uint16_t> scales(rows * k / group, bf16_bits(0.015625f)), bias(scales.size(), bf16_bits(-0.125f));
+    auto w = nax_affine_load(nax_affine_pack(codes, scales, bias, rows, k, 4, group), rows, k, 4, group);
+    std::vector<float> x(32 * k);
+    for (auto& v : x) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    for (int split : {1, 2, 4, 8}) {
+        w.split = split;
+        auto run_rows = [&](int m, int offset = 0) {
+            auto both = nax_affine_hc_down_inject(w, mx::array(x.data() + offset * k, {m, k}, mx::float32), 4, 256, true, true);
+            return std::pair{rows_of(both.first), rows_of(both.second)};
+        };
+        auto ref = run_rows(16);
+        const auto tail = run_rows(16, 16);
+        ref.first.insert(ref.first.end(), tail.first.begin(), tail.first.end());
+        ref.second.insert(ref.second.end(), tail.second.begin(), tail.second.end());
+        for (int m : {1, 4, 7, 8, 9, 17, 32}) {
+            auto got = run_rows(m);
+            const size_t n = size_t(m);
+            if (std::memcmp(got.first.data(), ref.first.data(), n * 256 * sizeof(float)) ||
+                std::memcmp(got.second.data(), ref.second.data(), n * 4 * sizeof(float))) {
+                std::fprintf(stderr, "hc split mismatch split=%d m=%d\n", split, m);
+                return false;
+            }
+        }
+    }
+    // Grid split-K path (Qwen4-35B shape: rows=288, k=8192, MXFP4 group=32, split=0 -> gsplit=8, tsplit=4).
+    // Verify both bit-equality across m=1..32 and numerical parity against single-stage split=8.
+    {
+        constexpr int k2 = 8192, rows2 = 288;
+        std::vector<uint32_t> wv(size_t(rows2) * (k2 / 8));
+        for (auto& v : wv) v = rng();
+        std::vector<uint8_t> sv(size_t(rows2) * (k2 / 32));
+        for (auto& s : sv) s = uint8_t(120 + (rng() % 8));
+        auto w2 = nax_mxfp4_from_quantized(mx::array(wv.data(), {rows2, k2 / 8}, mx::uint32),
+                                           mx::array(sv.data(), {rows2, k2 / 32}, mx::uint8));
+        std::vector<float> x2(32 * k2);
+        for (auto& v : x2) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+        auto run_rows2 = [&](const NaxAffine& mat, int m, int offset = 0) {
+            auto both = nax_affine_hc_down_inject(mat, mx::array(x2.data() + offset * k2, {m, k2}, mx::float32), 4, 256, true, true);
+            return std::pair{rows_of(both.first), rows_of(both.second)};
+        };
+        auto ref2 = run_rows2(w2, 16);
+        const auto tail2 = run_rows2(w2, 16, 16);
+        ref2.first.insert(ref2.first.end(), tail2.first.begin(), tail2.first.end());
+        ref2.second.insert(ref2.second.end(), tail2.second.begin(), tail2.second.end());
+        for (int m : {1, 4, 7, 8, 9, 16, 17, 32}) {
+            auto got = run_rows2(w2, m);
+            const size_t n = size_t(m);
+            if (std::memcmp(got.first.data(), ref2.first.data(), n * 256 * sizeof(float)) ||
+                std::memcmp(got.second.data(), ref2.second.data(), n * 4 * sizeof(float))) {
+                std::fprintf(stderr, "hc grid split-K row invariance mismatch m=%d\n", m);
+                return false;
+            }
+        }
+        auto w_ref = w2;
+        w_ref.split = 8;
+        auto base = run_rows2(w_ref, 8);
+        float max_l = 0.0f, max_i = 0.0f;
+        for (size_t i = 0; i < base.first.size(); ++i) max_l = std::max(max_l, std::fabs(base.first[i] - ref2.first[i]));
+        for (size_t i = 0; i < base.second.size(); ++i) max_i = std::max(max_i, std::fabs(base.second[i] - ref2.second[i]));
+        std::printf("PASS HC_GRID_SPLITK max_low_diff=%.6g max_inj_diff=%.6g\n", max_l, max_i);
+        if (max_l > 2e-2f || max_i > 2e-2f) {
+            std::fprintf(stderr, "hc grid split-K parity mismatch low=%.6g inj=%.6g\n", max_l, max_i);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool run_hc_up_mix_prefill(int m, int hc, int hidden, int k, bool mxfp4, std::mt19937& rng) {
     const int rows = hc * hidden;
     NaxAffine w = [&]() -> NaxAffine {
@@ -1017,7 +1092,7 @@ int main() {
         run_non128_rows(32, 256, 64, rng) && run_non128_rows(96, 256, 64, rng) && run_non128_rows(288, 256, 64, rng) &&
         run_from_quantized_padded(257, 32, 256, false, rng) && run_from_quantized_padded(257, 32, 256, true, rng) &&
         run_from_quantized_padded(96, 128, 256, false, rng) && run_from_quantized_padded(96, 128, 256, true, rng) &&
-        run_col_gemv(rng) && run_prefill_int8(rng) && run_nopad_check(rng);
+        run_hc_split_rows() && run_col_gemv(rng) && run_prefill_int8(rng) && run_nopad_check(rng);
     bench_gemm(17408, 5120, rng);
     bench_gemm(5120, 17408, rng);
     bench_rows(17408, 5120, rng);

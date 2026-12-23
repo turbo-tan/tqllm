@@ -8,9 +8,11 @@
 #include "attention_exact.hpp"
 #include "width_policy.hpp"
 #include "qwen4_dfcyc.hpp"
+#include "qwen4_draft_plan.hpp"
 #include "qwen4_turn_store.hpp"
 #include "tqllm/options.hpp"
 #include "tqllm/tokenizer.hpp"
+#include "../../spec/suffix_copy.hpp"
 #include <mlx/mlx.h>
 #include <algorithm>
 #include <chrono>
@@ -40,178 +42,148 @@ size_t qwen4_cache_limit() {
     return size_t(mb > 0 ? mb : 512) << 20;
 }
 
+// Greedy and sampled draft-ahead: the next draft is queued behind the verify it depends on, so the GPU does not wait for
+// the host. With the matrix unit (or --exact off) a step verifies a planned tree (qwen4_draft_plan.hpp), else a chain.
 class Q4DraftAhead {
 public:
-    Q4DraftAhead(mlx_backend::Qwen4& model, mlx_backend::Qwen4DFlash2& drafter, int width, Qwen4DfCycleProf* prof = nullptr)
-        : model_(model), drafter_(drafter), prof_(prof), width_(width),
+    static constexpr int kDraftNodes = 16, kDraftKids = 3;
+    Q4DraftAhead(mlx_backend::Qwen4& model, mlx_backend::Qwen4DFlash2& drafter, int width, mlx_backend::CopyOdds& odds,
+                 Qwen4DfCycleProf* prof = nullptr)
+        : model_(model), drafter_(drafter), odds_(odds), prof_(prof), width_(width),
           trees_(mlx_backend::draft_tree_allowed(model.exact(), mlx_backend::matrix_unit_available())) {
         if (width < 1 || width > 7) throw std::invalid_argument("Qwen4 draft-ahead width must be 1..7");
-        // TQLLM_DEBUG=dftree:NxK pins every tree to N nodes with K children per node (greedy output is unchanged,
-        // only the draft shape); dftree:0[xW] disables trees (chain of W, default `width`)
+        // TQLLM_DEBUG=dftree:NxK pins every step to the best N rows of a tree with K children per node, no copies (greedy
+        // output is unchanged, only the draft shape); dftree:0[xW] disables trees (chain of W, default `width`)
         if (const char* v = tqllm::debug_cstr("dftree")) {
             force_nodes_ = std::atoi(v);
             const char* x = std::strchr(v, 'x');
-            force_kids_ = x ? std::atoi(x + 1) : (force_nodes_ >= 8 ? 2 : 3);
+            const int kids = x ? std::atoi(x + 1) : (force_nodes_ >= 8 ? 2 : 3);
             if (force_nodes_ == 0) {
                 trees_ = false;  // dftree:0xW = chain of W drafted tokens
-                if (x) width_ = std::clamp(force_kids_, 1, width_);
+                if (x) width_ = std::clamp(kids, 1, width_);
             }
-            else if (force_nodes_ < 2 || force_nodes_ > 16 || force_kids_ < 1 || force_kids_ > 16)
+            else if (force_nodes_ < 2 || force_nodes_ > 16 || kids < 1 || kids > 16)
                 throw std::invalid_argument("TQLLM_DEBUG=dftree:NxK needs N 2..16, K 1..16");
+            else kids_ = kids;
         }
     }
-    // Default tree: 4 nodes, 3 children. Verify cost steps up per 4-row tile of nax_col_rows and with the distinct
-    // experts read (ex10 p0 ms/cycle, tok/s: 3x2 18.7, 121; 4x3 19.9, 131; 6x3 26.7, 112; 8x2 30.4, 109; 16x4 59.2,
-    // 62), so 4 nodes give the lowest ms per emitted token; `ema` is kept for policies that use it.
-    int tree_nodes_for(double ema) const { (void)ema; return force_nodes_ > 0 ? force_nodes_ : 4; }
-    int tree_kids_for(int nodes) const { (void)nodes; return force_nodes_ > 0 ? force_kids_ : 3; }
+    // temperature 0 = greedy; above it every verified row draws its own token from the target and the walk follows the draws
+    void sampling(float temperature, int top_k, float top_p, std::mt19937_64* rng) {
+        temperature_ = temperature; top_k_ = top_k; top_p_ = top_p; rng_ = rng;
+    }
 
     void start(uint32_t pending, int width = 0) {
         anchor_ = mx::array(pending, mx::uint32);
         position_ = mx::array(model_.position(), mx::int32);
-        ema_acc_ = 1.5;
-        steps_ = 0;
-        const int nw = clamp_width(width);
-        if (nw >= 6 && trees_) {
-            tree_nodes_ = tree_nodes_for(0.0);
-            is_tree_ = true;
-            drafted_width_ = 0;
-            drafted_.reset();
-            auto nx = drafter_.draft_tree_device_at(*anchor_, *position_, tree_nodes_, tree_kids_for(tree_nodes_), 1.12f);
-            mx::async_eval({nx[0], nx[1], nx[2], nx[3]});
-            drafted_tree_ = std::move(nx);
-        } else {
-            is_tree_ = false;
-            drafted_tree_.reset();
-            drafted_width_ = nw;
-            drafted_ = drafter_.draft_device_at(*anchor_, *position_, drafted_width_);
-            mx::async_eval(*drafted_);
-        }
+        queue_next(trees_ && clamp_width(width) >= 6, *anchor_, *position_, width);
     }
 
     bool active() const { return drafted_.has_value() || drafted_tree_.has_value(); }
-    int drafted_width() const { return is_tree_ ? (tree_nodes_ - 1) : drafted_width_; }
+    bool tree() const { return drafted_tree_.has_value(); }
+    int max_rows() const { return tree() ? mlx_backend::kQwen4VerifyRows : 1 + drafted_width_; }
+    int drafted_width() const { return drafted_width_; }
     void stop() {
         anchor_.reset();
         position_.reset();
         drafted_.reset();
         drafted_tree_.reset();
         drafted_width_ = 0;
-        is_tree_ = false;
     }
 
     struct Step {
         std::vector<uint32_t> proposed;
         std::vector<uint32_t> choices;
-        int accepted = 0;
+        int accepted = 0, rows = 0;
     };
 
-    Step step(int verify, int next_width = 0) {
-        if (!active()) throw std::logic_error("Qwen4 draft-ahead step before start");
+    // copy: the tokens after an earlier repeat of `match` tokens of the committed text
+    Step step_tree(const std::vector<uint32_t>& copy, int match, int next_width) {
+        if (!tree()) throw std::logic_error("Qwen4 draft-ahead tree step before start");
         const int pos = model_.position();
-        ++steps_;
         if (prof_) prof_->begin();
-        if (is_tree_) {
-            auto tr = *drafted_tree_;
-            const int nodes = tree_nodes_;
-            if (prof_ && Qwen4DfCycleProf::sync()) mx::eval({tr[0], tr[1], tr[2], tr[3]});
-            if (prof_) prof_->lap(Qwen4DfCycleProf::kDraft);
-            mlx_backend::Qwen4::Verification ticket;
-            model_.defer_eval(true);
-            mx::array verified(0.0f);
-            try {
-                verified = model_.verify_tree_device(tr[0], tr[1], tr[2], tr[3], ticket);
-            } catch (...) {
-                model_.defer_eval(false);
-                throw;
-            }
+        const auto drafted = *drafted_tree_;
+        mx::eval({drafted[0], drafted[1], drafted[2]});
+        const std::vector<uint32_t> ids(drafted[0].data<uint32_t>(), drafted[0].data<uint32_t>() + drafted[0].size());
+        const std::vector<int32_t> parents(drafted[1].data<int32_t>(), drafted[1].data<int32_t>() + ids.size());
+        const std::vector<float> path_lp(drafted[2].data<float>(), drafted[2].data<float>() + ids.size());
+        const auto plan = force_nodes_ > 0 ? mlx_backend::qwen4_plan_step(ids, parents, std::vector<float>(ids.size(), 0.f), {}, 0.0)
+                                           : mlx_backend::qwen4_plan_step(ids, parents, path_lp, copy, odds_.chance(match));
+        const int nodes = int(plan.ids.size());
+        if (prof_) prof_->lap(Qwen4DfCycleProf::kDraft);
+        mlx_backend::Qwen4::Verification ticket;
+        const auto row_ids = mx::array(plan.ids.data(), {nodes}, mx::uint32);
+        model_.defer_eval(true);
+        mx::array verified(0.0f);
+        try {
+            verified = model_.verify_tree_device(row_ids, plan.parents, ticket);
+        } catch (...) {
             model_.defer_eval(false);
-
-            auto ch = mx::astype(mx::argmax(verified, -1), mx::uint32);
-            if (prof_) prof_->lap(Qwen4DfCycleProf::kBuild);
-            const bool want_tree = trees_ && clamp_width(next_width) >= 6;
-            // Device-side acceptance walk: queue the next inject + draft behind the verify before the host waits, so the
-            // GPU never idles while the host builds the drafter graph (TQLLM_DEBUG=dfhostwalk keeps the old order).
-            static const bool host_walk = tqllm::debug_on("dfhostwalk");
-            std::optional<mx::array> dev_acc;
-            if (!host_walk) {
-                mx::async_eval(ch);
-                const int R = std::min(nodes, 8);
-                auto ids = mx::arange(nodes, mx::int32);
-                auto pc = mx::maximum(tr[1], mx::array(0, mx::int32));
-                auto match = mx::logical_or(mx::equal(tr[0], mx::take(ch, pc, 0)), mx::equal(ids, mx::array(0, mx::int32)));
-                auto bad = mx::logical_and(tr[3], mx::logical_not(mx::reshape(match, {1, nodes})));
-                auto on = mx::logical_not(mx::any(bad, 1, false));  // node on the accepted root path
-                auto acc = mx::subtract(mx::sum(mx::astype(on, mx::int32), false), mx::array(1, mx::int32));
-                mx::async_eval(acc);  // own small buffer, so the host check below need not wait for the draft
-                auto at_d = mx::logical_and(mx::reshape(on, {1, nodes}),
-                                            mx::equal(mx::reshape(mx::arange(R, mx::int32), {R, 1}), mx::reshape(tr[2], {1, nodes})));
-                auto kept_dev = mx::astype(mx::argmax(mx::astype(at_d, mx::int32), 1, false), mx::int32);  // 0-padded
-                auto next_anchor_dev = mx::take(ch, mx::take(kept_dev, acc, 0), 0);
-                auto rows_dev = mx::add(acc, mx::array(1, mx::int32));
-                drafter_.inject_device(mx::take(model_.verify_features(ticket, size_t(nodes)), kept_dev, 0), rows_dev, *position_);
-                auto next_position = mx::add(*position_, rows_dev);
-                queue_next(want_tree, next_anchor_dev, next_position, next_width);
-                anchor_ = next_anchor_dev;
-                next_position_ = std::move(next_position);
-                dev_acc = acc;
-            }
-            mx::eval(ch);
-            if (prof_) prof_->lap(Qwen4DfCycleProf::kWait);
-            const auto* tok = tr[0].data<uint32_t>();
-            const auto* par = tr[1].data<int32_t>();
-            const auto* tgt = ch.data<uint32_t>();
-
-            std::vector<int32_t> kept{0};
-            Step out;
-            int cur = 0;
-            while (true) {
-                const uint32_t want = tgt[cur];
-                int hit = -1;
-                for (int c = cur + 1; c < nodes; ++c) {
-                    if (par[c] == cur && tok[c] == want) {
-                        hit = c;
-                        break;
-                    }
-                }
-                if (hit < 0) {
-                    out.choices.push_back(want);
-                    break;
-                }
-                out.proposed.push_back(want);
-                out.choices.push_back(want);
-                kept.push_back(hit);
-                cur = hit;
-            }
-            out.accepted = int(out.proposed.size());
-            ema_acc_ = 0.75 * ema_acc_ + 0.25 * double(out.accepted);
-            std::vector<int32_t> hp(par, par + nodes);
-
-            if (dev_acc) {
-                // the queued draft used the device walk; it must agree with the host walk that drives accept/emit
-                if (dev_acc->item<int32_t>() != out.accepted)
-                    throw std::logic_error("Qwen4 draft-ahead device tree walk disagrees with the host walk");
-            } else {
-                auto next_anchor = mx::array(tgt[cur], mx::uint32);
-                auto rows = mx::array(int32_t(out.accepted + 1), mx::int32);
-                drafter_.inject_device(model_.verify_features(ticket, kept), rows, *position_);
-                auto next_position = mx::add(*position_, rows);
-                queue_next(want_tree, next_anchor, next_position, next_width);
-                anchor_ = std::move(next_anchor);
-                next_position_ = std::move(next_position);
-            }
-
-            if (model_.position() != pos + nodes)
-                throw std::logic_error("Qwen4 draft-ahead tree verify moved position unexpectedly");
-            if (prof_) prof_->lap(Qwen4DfCycleProf::kHost);
-            model_.accept_path(ticket, kept, &hp);
-            drafter_.settle_device_inject(out.accepted + 1);
-            if (prof_) prof_->end(nodes, out.accepted);
-            position_ = std::move(*next_position_);
-            next_position_.reset();
-            return out;
+            throw;
         }
+        model_.defer_eval(false);
+        auto ch = target_rows(verified, nodes);
+        if (prof_) prof_->lap(Qwen4DfCycleProf::kBuild);
 
+        // Device-side acceptance walk: the next inject + draft are queued behind the verify before the host waits for it
+        mx::async_eval(ch);
+        const int R = plan.max_depth() < 8 ? 8 : mlx_backend::kQwen4VerifyRows;  // two shapes, so two kernel builds
+        std::vector<int32_t> parent0(plan.parents);
+        parent0[0] = 0;
+        std::vector<uint8_t> above(size_t(nodes) * size_t(nodes), 0);  // above[r][a]: a is r or one of its ancestors
+        for (int r = 0; r < nodes; ++r) {
+            if (r) std::copy_n(&above[size_t(plan.parents[size_t(r)]) * size_t(nodes)], nodes, &above[size_t(r) * size_t(nodes)]);
+            above[size_t(r) * size_t(nodes) + size_t(r)] = 1;
+        }
+        const auto depth = mx::array(plan.depth.data(), {nodes}, mx::int32);
+        const auto visible = mx::astype(mx::array(above.data(), {nodes, nodes}, mx::uint8), mx::bool_);
+        const auto row = mx::arange(nodes, mx::int32);
+        const auto match_parent = mx::logical_or(mx::equal(row_ids, mx::take(ch, mx::array(parent0.data(), {nodes}, mx::int32), 0)),
+                                                 mx::equal(row, mx::array(0, mx::int32)));
+        const auto bad = mx::logical_and(visible, mx::logical_not(mx::reshape(match_parent, {1, nodes})));
+        const auto on = mx::logical_not(mx::any(bad, 1, false));  // rows on the accepted path
+        const auto acc = mx::subtract(mx::sum(mx::astype(on, mx::int32), false), mx::array(1, mx::int32));
+        mx::async_eval(acc);  // own small buffer, so the host check below need not wait for the draft
+        const auto at_depth = mx::logical_and(mx::reshape(on, {1, nodes}),
+                                              mx::equal(mx::reshape(mx::arange(R, mx::int32), {R, 1}), mx::reshape(depth, {1, nodes})));
+        const auto kept_dev = mx::astype(mx::argmax(mx::astype(at_depth, mx::int32), 1, false), mx::int32);  // 0-padded
+        const auto next_anchor = mx::take(ch, mx::take(kept_dev, acc, 0), 0);
+        const auto rows_dev = mx::add(acc, mx::array(1, mx::int32));
+        drafter_.inject_device(mx::take(model_.verify_features(ticket, size_t(nodes)), kept_dev, 0), rows_dev, *position_);
+        const auto next_position = mx::add(*position_, rows_dev);
+        queue_next(trees_ && clamp_width(next_width) >= 6, next_anchor, next_position, next_width);
+        if (prof_) prof_->lap(Qwen4DfCycleProf::kHost);
+        mx::eval(ch);
+        if (prof_) prof_->lap(Qwen4DfCycleProf::kWait);
+
+        const uint32_t* target = ch.data<uint32_t>();
+        const auto kept = mlx_backend::qwen4_walk(plan, target);
+        Step out;
+        out.rows = nodes;
+        out.accepted = int(kept.size()) - 1;
+        for (size_t i = 0; i < kept.size(); ++i) {
+            if (i) out.proposed.push_back(plan.ids[size_t(kept[i])]);
+            out.choices.push_back(target[kept[i]]);
+        }
+        // the queued draft used the device walk; it must agree with the host walk that drives accept / emit
+        if (acc.item<int32_t>() != out.accepted) throw std::logic_error("Qwen4 draft-ahead device tree walk disagrees with the host walk");
+        if (!plan.copy_rows.empty()) {
+            size_t hit = 0;
+            while (hit < plan.copy_rows.size() && hit + 1 < kept.size() && kept[hit + 1] == plan.copy_rows[hit]) ++hit;
+            odds_.record(match, int(hit), hit < plan.copy_rows.size());
+        }
+        if (model_.position() != pos + nodes) throw std::logic_error("Qwen4 draft-ahead tree verify moved position unexpectedly");
+        model_.accept_path(ticket, kept, &plan.parents);
+        drafter_.settle_device_inject(out.accepted + 1);
+        if (prof_) prof_->end(nodes, out.accepted, plan.expected, int(plan.copy_rows.size()));
+        anchor_ = next_anchor;
+        position_ = next_position;
+        return out;
+    }
+
+    Step step(int verify, int next_width = 0) {
+        if (!drafted_) throw std::logic_error("Qwen4 draft-ahead step before start");
+        const int pos = model_.position();
+        if (prof_) prof_->begin();
         if (verify < 1 || verify > drafted_width_)
             throw std::invalid_argument("Qwen4 draft-ahead verify width mismatch");
         next_width = clamp_width(next_width);
@@ -230,7 +202,7 @@ public:
         }
         model_.defer_eval(false);
 
-        auto choices = mx::astype(mx::argmax(verified, -1), mx::uint32);
+        auto choices = target_rows(verified, verify + 1);
         if (prof_) prof_->lap(Qwen4DfCycleProf::kBuild);
         auto equal = mx::astype(mx::equal(mx::slice(choices, {0}, {verify}), drafted), mx::int32);
         auto accepted = mx::sum(mx::cumprod(equal, 0), false);
@@ -240,17 +212,7 @@ public:
 
         drafter_.inject_device(model_.verify_features(ticket, size_t(verify + 1)), rows, *position_);
         auto next_position = mx::add(*position_, rows);
-        const bool switch_tree = trees_ && next_width >= 6;
-        std::optional<mx::array> next_chain;
-        std::optional<std::array<mx::array, 4>> next_tree;
-        int next_nodes = tree_nodes_for(ema_acc_);
-        if (switch_tree) {
-            next_tree = drafter_.draft_tree_device_at(next_anchor, next_position, next_nodes, tree_kids_for(next_nodes), 1.12f);
-            mx::async_eval({(*next_tree)[0], (*next_tree)[1], (*next_tree)[2], (*next_tree)[3]});
-        } else {
-            next_chain = drafter_.draft_device_at(next_anchor, next_position, next_width);
-            mx::async_eval(*next_chain);
-        }
+        queue_next(trees_ && next_width >= 6, next_anchor, next_position, next_width);
         if (prof_) prof_->lap(Qwen4DfCycleProf::kHost);
         mx::eval({choices, accepted, drafted});
         if (prof_) prof_->lap(Qwen4DfCycleProf::kWait);
@@ -259,7 +221,7 @@ public:
         out.accepted = accepted.item<int32_t>();
         out.proposed.assign(drafted.data<uint32_t>(), drafted.data<uint32_t>() + verify);
         out.choices.assign(choices.data<uint32_t>(), choices.data<uint32_t>() + verify + 1);
-        ema_acc_ = 0.75 * ema_acc_ + 0.25 * double(out.accepted);
+        out.rows = verify + 1;
         if (model_.position() != pos + verify + 1)
             throw std::logic_error("Qwen4 draft-ahead verify moved position unexpectedly");
         model_.accept_prefix(ticket, size_t(out.accepted + 1));
@@ -267,54 +229,43 @@ public:
         if (prof_) prof_->end(verify + 1, out.accepted);
         anchor_ = std::move(next_anchor);
         position_ = std::move(next_position);
-        if (switch_tree) {
-            drafted_tree_ = std::move(next_tree);
-            drafted_.reset();
-            tree_nodes_ = next_nodes;
-            is_tree_ = true;
-        } else {
-            drafted_ = std::move(next_chain);
-            drafted_tree_.reset();
-            drafted_width_ = next_width;
-            is_tree_ = false;
-        }
         return out;
     }
 
 private:
-    // build and submit the next draft (tree or chain) from a device anchor/position
+    // the target's own token after every verified row
+    mx::array target_rows(const mx::array& logits, int rows) {
+        if (temperature_ == 0.f) return mx::astype(mx::argmax(logits, -1), mx::uint32);
+        return mx::astype(mlx_backend::sample_rows(mx::reshape(logits, {rows, -1}), temperature_, top_k_, top_p_, (*rng_)()), mx::uint32);
+    }
+    // build and submit the next draft (tree or chain) from a device anchor / position
     void queue_next(bool want_tree, const mx::array& anchor, const mx::array& position, int next_width) {
+        drafted_.reset();
+        drafted_tree_.reset();
         if (want_tree) {
-            const int next_nodes = tree_nodes_for(ema_acc_);
-            auto nx = drafter_.draft_tree_device_at(anchor, position, next_nodes, tree_kids_for(next_nodes), 1.12f);
-            mx::async_eval({nx[0], nx[1], nx[2], nx[3]});
-            drafted_tree_ = std::move(nx);
-            drafted_.reset();
-            tree_nodes_ = next_nodes;
-            is_tree_ = true;
+            auto next = drafter_.draft_tree_device_at(anchor, position, force_nodes_ > 0 ? force_nodes_ : kDraftNodes, kids_, 1.12f);
+            mx::async_eval({next[0], next[1], next[2]});
+            drafted_tree_ = std::move(next);
+            drafted_width_ = kDraftNodes - 1;
         } else {
-            const int nw = clamp_width(next_width);
-            auto nx = drafter_.draft_device_at(anchor, position, nw);
-            mx::async_eval(nx);
-            drafted_ = std::move(nx);
-            drafted_tree_.reset();
-            drafted_width_ = nw;
-            is_tree_ = false;
+            drafted_width_ = clamp_width(next_width);
+            drafted_ = drafter_.draft_device_at(anchor, position, drafted_width_);
+            mx::async_eval(*drafted_);
         }
     }
     int clamp_width(int w) const { return w < 1 || w > width_ ? width_ : w; }
     mlx_backend::Qwen4& model_;
     mlx_backend::Qwen4DFlash2& drafter_;
+    mlx_backend::CopyOdds& odds_;
     Qwen4DfCycleProf* prof_ = nullptr;
-    std::optional<mx::array> next_position_;
     int width_;
     bool trees_;
-    int force_nodes_ = -1, force_kids_ = 0;
-    int drafted_width_ = 0, tree_nodes_ = 5, steps_ = 0;
-    double ema_acc_ = 3.5;
-    bool is_tree_ = false;
+    int force_nodes_ = -1, kids_ = kDraftKids, drafted_width_ = 0;
+    float temperature_ = 0.f, top_p_ = 1.f;
+    int top_k_ = 0;
+    std::mt19937_64* rng_ = nullptr;
     std::optional<mx::array> anchor_, position_, drafted_;
-    std::optional<std::array<mx::array, 4>> drafted_tree_;
+    std::optional<std::array<mx::array, 3>> drafted_tree_;
 };
 
 class MlxQwen4Engine final : public Engine {
@@ -540,17 +491,13 @@ private:
                 const int room = std::min(depth_, std::max(0, model_.context() - model_.position() - 1));
                 const int rem = std::min(room, int(count_ - output_.size()));
                 if (rem >= 1) {
-                    if (temperature_ == 0.f) {
-                        model_.set_dflash_capture(true);
-                        ahead_.emplace(model_, *dflash_, depth_, Qwen4DfCycleProf::on() ? &dfprof_ : nullptr);
-                        ahead_->start(first, std::min(depth_, room));
-                    } else {
-                        const auto td0 = Clock::now();
-                        auto d = dflash_->draft(first, model_.position(), std::min(depth_, rem));
-                        mx::eval(d);
-                        drafts_.assign(d.data<uint32_t>(), d.data<uint32_t>() + d.shape(0));
-                        draft_us_ += uint64_t(std::chrono::duration<double, std::micro>(Clock::now() - td0).count());
-                    }
+                    copies_.reset();
+                    copies_.append(prompt.data(), prompt.size());
+                    copies_.append(first);
+                    model_.set_dflash_capture(true);
+                    ahead_.emplace(model_, *dflash_, depth_, copy_odds_, Qwen4DfCycleProf::on() ? &dfprof_ : nullptr);
+                    ahead_->sampling(temperature_, top_k_ > 0 ? std::min(top_k_, model_.vocabulary()) : 64, top_p_, &rng_);
+                    ahead_->start(first, std::min(depth_, room));
                 }
             } else if (mtp_active_ && !done_ && prev_h) {
                 const int avail = std::min(depth_, std::max(0, model_.context() - model_.position() - 1));
@@ -619,9 +566,8 @@ private:
     bool advance_request() {
         if (done_) return false;
         if (dflash_active_ && ahead_ && ahead_->active()) {
-            const int vwidth = ahead_->drafted_width();
             const int avail_ctx = model_.context() - model_.position();
-            if (1 + vwidth > avail_ctx || count_ - output_.size() <= 1) {
+            if (ahead_->max_rows() > avail_ctx || count_ - output_.size() <= 1) {
                 ahead_->stop();
                 dflash_->settle_to_host(model_.position());
                 const uint32_t token = output_.back();
@@ -631,20 +577,27 @@ private:
                 return !done_;
             }
             const auto tv0 = Clock::now();
-            const auto st = ahead_->step(vwidth, depth_);
+            Q4DraftAhead::Step st;
+            if (ahead_->tree()) {
+                const auto copy = copies_.propose(mlx_backend::kQwen4VerifyRows - 1);
+                st = ahead_->step_tree(copy, copies_.last_match(), depth_);
+            } else {
+                st = ahead_->step(ahead_->drafted_width(), depth_);
+            }
             verify_us_ += uint64_t(std::chrono::duration<double, std::micro>(Clock::now() - tv0).count());
-            for (int i = 0; i < vwidth; ++i) {
+            for (int i = 0; i + 1 < st.rows; ++i) {
                 if (size_t(i) < pos_tries_.size()) ++pos_tries_[size_t(i)];
                 if (i < st.accepted && size_t(i) < pos_hits_.size()) ++pos_hits_[size_t(i)];
             }
             ++steps_;
-            drafted_ += uint64_t(vwidth);
+            drafted_ += uint64_t(st.rows - 1);
             accepted_ += uint64_t(st.accepted);
             for (int i = 0; i < st.accepted; ++i) {
                 emit(st.proposed[size_t(i)]);
                 if (done_) break;
             }
             if (!done_) emit(st.choices[size_t(st.accepted)]);
+            if (!done_) copies_.append(output_.data() + output_.size() - size_t(st.accepted + 1), size_t(st.accepted + 1));
             if (done_) {
                 ahead_->stop();
                 dflash_->settle_to_host(model_.position());
@@ -657,74 +610,6 @@ private:
                                      (unsigned long long)pos_tries_[size_t(i)]);
                     std::fprintf(stderr, "\n");
                 }
-            }
-            return !done_;
-        }
-        if (dflash_active_) {
-            const int max_verify = std::max(1, model_.context() - model_.position());
-            if (int(1 + drafts_.size()) > max_verify) drafts_.resize(size_t(std::max(0, max_verify - 1)));
-            if (drafts_.empty()) {
-                const uint32_t token = output_.back();
-                auto logits = model_.forward(std::span<const uint32_t>(&token, 1));
-                ++steps_;
-                emit(pick(logits));
-                return !done_;
-            }
-            std::vector<uint32_t> verify_toks;
-            verify_toks.reserve(1 + drafts_.size());
-            verify_toks.push_back(output_.back());
-            verify_toks.insert(verify_toks.end(), drafts_.begin(), drafts_.end());
-            const int pos0 = model_.position();
-            const int want = int(drafts_.size());
-            mlx_backend::Qwen4::Verification batch;
-            model_.set_dflash_capture(true);
-            auto verified = model_.verify(verify_toks, batch);
-            const int rows = want + 1;
-            const int k = top_k_ > 0 ? std::min(top_k_, model_.vocabulary()) : 64;
-            auto scaled = mx::multiply(mx::astype(mx::reshape(verified, {rows, -1}), mx::float32),
-                                       mx::array(1.0f / temperature_));
-            auto [idx, val] = mlx_backend::row_topk(scaled, k);
-            mx::eval(idx, val);
-            const auto* pi = idx.data<uint32_t>();
-            const auto* pv = val.data<float>();
-            std::vector<uint32_t> sampled(size_t(rows), 0u);
-            std::vector<std::pair<double, uint32_t>> dist;
-            int acc = 0;
-            for (; acc < want; ++acc) {
-                dist = mlx_backend::filtered_distribution(pv + acc * k, pi + acc * k, k, top_p_);
-                const auto [taken, tok] = mlx_backend::speculative_pick(dist, drafts_[size_t(acc)], rng_);
-                sampled[size_t(acc)] = tok;
-                if (!taken) break;
-            }
-            if (acc == want) {
-                dist = mlx_backend::filtered_distribution(pv + want * k, pi + want * k, k, top_p_);
-                sampled[size_t(want)] = mlx_backend::draw_excluding(dist, UINT32_MAX, rng_);
-            }
-            const size_t accept_count = size_t(1 + acc);
-            model_.accept_prefix(batch, accept_count);
-            auto feats = model_.verify_features(batch, accept_count);
-            dflash_->inject(feats, pos0);
-            ++steps_;
-            drafted_ += uint64_t(want);
-            accepted_ += uint64_t(acc);
-            for (int i = 0; i < acc; ++i) {
-                emit(drafts_[size_t(i)]);
-                if (done_) break;
-            }
-            const uint32_t bonus = sampled[size_t(acc)];
-            if (!done_) emit(bonus);
-            if (!done_) {
-                const int avail = std::min(depth_, std::max(0, model_.context() - model_.position() - 1));
-                const int dlen = std::min(avail, int(count_ - output_.size()));
-                if (dlen >= 1) {
-                    auto d = dflash_->draft(bonus, model_.position(), dlen);
-                    mx::eval(d);
-                    drafts_.assign(d.data<uint32_t>(), d.data<uint32_t>() + d.shape(0));
-                } else {
-                    drafts_.clear();
-                }
-            } else {
-                drafts_.clear();
             }
             return !done_;
         }
@@ -847,6 +732,8 @@ private:
     mlx_backend::Qwen4 model_;
     std::unique_ptr<mlx_backend::Qwen4DFlash2> dflash_;
     std::unique_ptr<mlx_backend::Qwen4TurnStore> turns_;  // null: --prompt-cache off
+    SuffixCopy copies_{SuffixCopyOptions{.key = 3, .min_match = 3}};  // the request's committed text
+    mlx_backend::CopyOdds copy_odds_;                                 // learned over the server's life
     std::optional<Q4DraftAhead> ahead_;
     std::vector<uint32_t> output_, drafts_;
     std::function<void()> first_token_;
