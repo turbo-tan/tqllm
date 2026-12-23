@@ -47,7 +47,7 @@ struct Qwen4::Impl {
     int experts = 0, topk = 0, expert_ff = 0, shared_ff = 0, hc = 0, hc_low = 0;
     uint32_t eos_id = 248044;
     float eps = 1e-6f, theta = 1e7f;
-    int qsa_min = kQsaFrom;
+    int qsa_min = kQwen4QsaFrom;
     int kv_reserve = 0;
     bool exact = false;
     KvTier kv_tier = KvTier::Bf16;
@@ -1634,7 +1634,7 @@ KvPlan Qwen4::plan_kv_format(int prompt_rows, int answer_rows, int prefill_chunk
 
 bool Qwen4::exact() const { return impl_->exact; }
 void Qwen4::set_exact(bool on) { impl_->exact = on; }
-void Qwen4::qsa_from(int keys) { impl_->qsa_min = keys >= 0 ? keys : kQsaFrom; }
+void Qwen4::qsa_from(int keys) { impl_->qsa_min = keys >= 0 ? keys : kQwen4QsaFrom; }
 bool Qwen4::index_ready(int position) const {
     for (size_t l = 0; l < impl_->lw.size(); ++l)
         if (impl_->lw[l].qsa && impl_->qsa_min != 0 && impl_->qsa_keyed[l] < position) return false;
