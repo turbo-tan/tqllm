@@ -500,6 +500,7 @@ private:
                 const int rem = std::min(room, int(count_ - output_.size()));
                 if (rem >= 1) {
                     copies_.reset();
+                    copy_odds_.reset();
                     copies_.append(prompt.data(), prompt.size());
                     copies_.append(first);
                     model_.set_dflash_capture(true);

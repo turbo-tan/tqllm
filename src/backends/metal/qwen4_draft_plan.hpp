@@ -30,6 +30,7 @@ public:
         b.tries += accepted + (missed ? 1 : 0);
         if (b.tries > 256) { b.hits *= 0.5; b.tries *= 0.5; }
     }
+    void reset() { *this = CopyOdds{}; }
 private:
     struct Bucket { double hits, tries; };
     static size_t bucket(int match) { return match < 6 ? 0 : match < 10 ? 1 : match < 16 ? 2 : match < 32 ? 3 : 4; }
