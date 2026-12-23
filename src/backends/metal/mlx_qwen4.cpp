@@ -47,11 +47,11 @@ struct Qwen4::Impl {
     int experts = 0, topk = 0, expert_ff = 0, shared_ff = 0, hc = 0, hc_low = 0;
     uint32_t eos_id = 248044;
     float eps = 1e-6f, theta = 1e7f;
-    int qsa_min = kQsaFrom;
+    int qsa_min = kQwen4QsaFrom;
     int kv_reserve = 0;
     bool exact = false;
     KvTier kv_tier = KvTier::Bf16;
-    uint64_t epoch = 0, revision = 0; int tap_layer = -1;
+    uint64_t epoch = 0, epochs = 0, revision = 0; int tap_layer = -1;
     std::function<void(int, const char*, const mx::array&)> stage_tap;
     bool profiling = false, stage_profiling = false, capture_prefix = false, no_eval = false, dflash_capture = true;
     std::map<std::string, double> stages;
@@ -744,40 +744,7 @@ struct Qwen4::Impl {
                 mx::eval(tree->parents);
                 parents.assign(tree->parents.data<int32_t>(), tree->parents.data<int32_t>() + n);
             }
-            const auto& cfg = ple->hash;
-            auto hist_toks = ple_hist->tokens();
-            const size_t base_sz = hist_toks.size();
-            row_ids.reserve(size_t(n) * cfg.offsets.size());
-            for (int t = 0; t < n; ++t) {
-                if (tok_i32[size_t(t)] < 0) throw std::runtime_error("qwen4exp: invalid token");
-                std::vector<uint64_t> context(size_t(cfg.ngram), uint64_t(cfg.eos));
-                context[0] = uint64_t(tok_i32[size_t(t)]);
-                int cur = t;
-                size_t hist_back = 0;
-                for (int back = 1; back < cfg.ngram; ++back) {
-                    if (cur >= 0) cur = parents[size_t(cur)];
-                    int32_t prior = 0;
-                    if (cur >= 0) {
-                        prior = tok_i32[size_t(cur)];
-                    } else {
-                        if (hist_back >= base_sz) break;
-                        prior = hist_toks[base_sz - 1 - hist_back];
-                        ++hist_back;
-                    }
-                    if (prior == cfg.eos) break;
-                    context[size_t(back)] = uint64_t(prior);
-                }
-                uint64_t hash = context[0] * cfg.multipliers[0];
-                for (int length = 2; length <= cfg.ngram; ++length) {
-                    hash ^= context[size_t(length - 1)] * cfg.multipliers[size_t(length - 1)];
-                    for (int g = 0; g < cfg.heads_per_ngram; ++g) {
-                        const int head = (length - 2) * cfg.heads_per_ngram + g;
-                        row_ids.push_back(int32_t(hash % cfg.vocab_sizes[size_t(head)] + cfg.offsets[size_t(head)]));
-                    }
-                }
-            }
-            hist_toks.insert(hist_toks.end(), tok_i32.begin(), tok_i32.end());
-            ple_hist->assign(std::move(hist_toks));
+            row_ids = ple_hist->append_tree(tok_i32, parents);
         } else {
             row_ids = ple_hist->append_batch(tok_i32);
         }
@@ -1612,7 +1579,7 @@ mlx::core::array Qwen4::forward(std::span<const uint32_t> tokens, bool all_logit
 }
 
 void Qwen4::reset() {
-    ++impl_->epoch;
+    impl_->epoch = ++impl_->epochs;
     ++impl_->revision;
     impl_->pos = 0;
     impl_->last_hidden.reset();
@@ -1667,11 +1634,10 @@ KvPlan Qwen4::plan_kv_format(int prompt_rows, int answer_rows, int prefill_chunk
 
 bool Qwen4::exact() const { return impl_->exact; }
 void Qwen4::set_exact(bool on) { impl_->exact = on; }
-void Qwen4::qsa_from(int keys) { impl_->qsa_min = keys >= 0 ? keys : kQsaFrom; }
-bool Qwen4::qsa_prefix_ready(int position, int rows) const {
-    if (impl_->qsa_min == 0 || rows < impl_->qsa_min) return true;
+void Qwen4::qsa_from(int keys) { impl_->qsa_min = keys >= 0 ? keys : kQwen4QsaFrom; }
+bool Qwen4::index_ready(int position) const {
     for (size_t l = 0; l < impl_->lw.size(); ++l)
-        if (impl_->lw[l].qsa && impl_->qsa_keyed[l] < position) return false;
+        if (impl_->lw[l].qsa && impl_->qsa_min != 0 && impl_->qsa_keyed[l] < position) return false;
     return true;
 }
 
@@ -1687,6 +1653,39 @@ Qwen4::Snapshot Qwen4::checkpoint() const {
 Qwen4::Snapshot Qwen4::checkpoint_state() const {
     settle();
     return checkpoint();
+}
+
+Qwen4::Snapshot Qwen4::turn_point() const {
+    auto s = checkpoint_state();
+    auto kept = *s.state_;
+    kept.last_hidden.reset();
+    kept.mtp_h.reset();
+    s.state_ = std::make_shared<Snapshot::State>(std::move(kept));
+    return s;
+}
+
+Qwen4::Parked Qwen4::park() {
+    settle();
+    Parked p;
+    for (auto* kv : {&impl_->kv_keys, &impl_->kv_values, &impl_->kv_kscale, &impl_->kv_vscale, &impl_->kv_index, &impl_->kv_blocks}) {
+        const size_t n = kv->size();
+        p.buffers.push_back(std::exchange(*kv, {}));
+        kv->resize(n);
+    }
+    p.index_keys = impl_->qsa_keyed;
+    p.epoch = impl_->epoch;
+    reset();
+    return p;
+}
+
+void Qwen4::unpark(Parked p) {
+    if (p.buffers.size() != 6) throw std::invalid_argument("qwen4 MLX: no parked rows");
+    reset();
+    size_t i = 0;
+    for (auto* kv : {&impl_->kv_keys, &impl_->kv_values, &impl_->kv_kscale, &impl_->kv_vscale, &impl_->kv_index, &impl_->kv_blocks})
+        *kv = std::move(p.buffers[i++]);
+    impl_->qsa_keyed = std::move(p.index_keys);
+    impl_->epoch = p.epoch;
 }
 
 void Qwen4::settle() const {

@@ -201,6 +201,79 @@ int main() {
         const std::string label = "DSML: strict JSON argument " + c.value;
         expect(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{\"id\": " + c.expected + "}", label.c_str());
     }
+    {
+        tqserve::DecodeResult r;
+        r.text = "<tool_call>\n<function=forest_growth_forecast>\n"
+                 "<parameter=location>\nYellowstone\n</parameter>\n"
+                 "<parameter=years>\n5\n</parameter>\n"
+                 "<parameter=include_human_impact>\nTrue\n</parameter>\n"
+                 "<parameter=dry_run>\nFalse\n</parameter>\n"
+                 "<parameter=label>\nTrue\n</parameter>\n"
+                 "</function>\n</tool_call>";
+        std::map<std::string, std::set<std::string>> sp;
+        sp["forest_growth_forecast"].insert("label");
+        tqserve::extract_tool_calls(r, &sp);
+        expect(r.tool_calls.size() == 1 &&
+                   r.tool_calls[0].arguments ==
+                       "{\"location\": \"Yellowstone\", \"years\": 5, \"include_human_impact\": true, "
+                       "\"dry_run\": false, \"label\": \"True\"}",
+               "XML tool call coerces Python True/False to JSON booleans unless parameter is typed string");
+    }
+    {
+        const auto tools = tqllm::parse_json(R"([{
+            "type": "function",
+            "function": {
+                "name": "cfg",
+                "parameters": {
+                    "type": "object",
+                    "$defs": {
+                        "OptStr": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "OptBool": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+                    },
+                    "definitions": {
+                        "LegacyStr": {"const": "True"}
+                    },
+                    "properties": {
+                        "opt_str": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "ref_str": {"$ref": "#/$defs/OptStr"},
+                        "ref_legacy": {"$ref": "#/definitions/LegacyStr"},
+                        "enum_null": {"enum": ["True", null]},
+                        "str_int": {"type": ["string", "integer"]},
+                        "const_true_str": {"const": "True"},
+                        "int_only": {"type": "integer"},
+                        "flag": {"type": "boolean"},
+                        "opt_bool": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+                        "ref_bool": {"$ref": "#/$defs/OptBool"},
+                        "untyped": {}
+                    }
+                }
+            }
+        }])");
+        const auto sp = tqserve::tool_string_params(tools);
+        const auto nb = tqserve::tool_no_py_bool_params(tools);
+        tqserve::DecodeResult r;
+        r.text = "<tool_call>\n<function=cfg>\n"
+                 "<parameter=opt_str>\nTrue\n</parameter>\n"
+                 "<parameter=ref_str>\nFalse\n</parameter>\n"
+                 "<parameter=ref_legacy>\nTrue\n</parameter>\n"
+                 "<parameter=enum_null>\nTrue\n</parameter>\n"
+                 "<parameter=str_int>\nTrue\n</parameter>\n"
+                 "<parameter=const_true_str>\nFalse\n</parameter>\n"
+                 "<parameter=int_only>\nTrue\n</parameter>\n"
+                 "<parameter=flag>\nTrue\n</parameter>\n"
+                 "<parameter=opt_bool>\nFalse\n</parameter>\n"
+                 "<parameter=ref_bool>\nTrue\n</parameter>\n"
+                 "<parameter=untyped>\nFalse\n</parameter>\n"
+                 "</function>\n</tool_call>";
+        tqserve::extract_tool_calls(r, &sp, &nb);
+        const std::string expected =
+            "{\"opt_str\": \"True\", \"ref_str\": \"False\", \"ref_legacy\": \"True\", "
+            "\"enum_null\": \"True\", \"str_int\": \"True\", \"const_true_str\": \"False\", "
+            "\"int_only\": \"True\", \"flag\": true, \"opt_bool\": false, "
+            "\"ref_bool\": true, \"untyped\": false}";
+        expect(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == expected,
+               "XML True/False coercion applies only when schema allows bool or lacks type info, never when string allowed");
+    }
     std::printf("tool calls: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

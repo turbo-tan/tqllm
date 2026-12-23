@@ -1252,6 +1252,72 @@ int main(int argc, char ** argv) {
         }
         std::filesystem::remove_all(tmp_base);
     }
+    {
+        struct FakeTok {
+            mutable size_t encoded_bytes = 0;
+            uint32_t special_id(const std::string & s) const { return s == "<|im_start|>" ? 1000u : ~0u; }
+            std::vector<uint32_t> encode(const std::string & s, tqllm::Tokenizer::Specials,
+                                         std::vector<std::pair<uint32_t, uint32_t>> *,
+                                         const std::vector<std::pair<size_t, size_t>> * lit) const {
+                encoded_bytes += s.size();
+                static constexpr std::string_view kTag = "<|im_start|>";
+                std::vector<uint32_t> out;
+                for (size_t i = 0; i < s.size();) {
+                    if (s.compare(i, kTag.size(), kTag.data(), kTag.size()) == 0 &&
+                        !tqserve::in_literal_range(lit, i, kTag.size())) {
+                        out.push_back(1000u);
+                        i += kTag.size();
+                    } else {
+                        out.push_back(uint32_t(static_cast<unsigned char>(s[i])));
+                        ++i;
+                    }
+                }
+                return out;
+            }
+        } tok;
+        const std::string body(5000, 'a');
+        const std::string user_lit = "hello <|im_start|> literal";
+        const std::string t1 = "<|im_start|>user\n" + body + user_lit + "<|im_end|>\n<|im_start|>assistant\n";
+        const size_t lit1_beg = std::string("<|im_start|>user\n").size() + body.size();
+        const std::vector<std::pair<size_t, size_t>> lr1 = {{lit1_beg, lit1_beg + user_lit.size()}};
+        const auto ref1 = tok.encode(t1, tqllm::Tokenizer::Specials::all, nullptr, &lr1);
+        tok.encoded_bytes = 0;
+        const auto cached1 = tqserve::encode_prompt_cached_with(tok, t1, &lr1);
+        check(cached1 == ref1, "encode_prompt_cached: turn 1 with literal <|im_start|> matches uncached");
+        check(tok.encoded_bytes == t1.size(), "encode_prompt_cached: cold turn 1 populates cache");
+
+        const std::string user2 = "follow up";
+        const std::string t2 = t1 + "ok<|im_end|>\n<|im_start|>user\n" + user2 + "<|im_end|>\n<|im_start|>assistant\n";
+        const size_t lit2_beg = t1.size() + std::string("ok<|im_end|>\n<|im_start|>user\n").size();
+        const std::vector<std::pair<size_t, size_t>> lr2 = {lr1[0], {lit2_beg, lit2_beg + user2.size()}};
+        const auto ref2 = tok.encode(t2, tqllm::Tokenizer::Specials::all, nullptr, &lr2);
+        tok.encoded_bytes = 0;
+        const auto cached2 = tqserve::encode_prompt_cached_with(tok, t2, &lr2);
+        check(cached2 == ref2, "encode_prompt_cached: turn 2 reuses prefix and preserves literal_ranges");
+        check(tok.encoded_bytes < 256, "encode_prompt_cached: turn 2 encodes suffix only (< 256 B)");
+
+        // Changing a literal range inside the cached prefix must invalidate that cut.
+        const std::vector<std::pair<size_t, size_t>> lr2_diff = {{0, lit1_beg + user_lit.size()}, lr2[1]};
+        const auto ref2d = tok.encode(t2, tqllm::Tokenizer::Specials::all, nullptr, &lr2_diff);
+        const auto cached2d = tqserve::encode_prompt_cached_with(tok, t2, &lr2_diff);
+        check(cached2d == ref2d, "encode_prompt_cached: differing literal_ranges in prefix mismatches safely");
+
+        // Multi-turn extensions of one chat replace the old turn entry so 5+ active chats still hit cache.
+        for (int c = 0; c < 6; ++c) {
+            const std::string sys = "<|im_start|>user\nchat" + std::to_string(c) + " " + body + "<|im_end|>\n<|im_start|>assistant\n";
+            const std::string turn2 = sys + "reply<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n";
+            (void) tqserve::encode_prompt_cached_with(tok, sys, nullptr);
+            (void) tqserve::encode_prompt_cached_with(tok, turn2, nullptr);
+        }
+        tok.encoded_bytes = 0;
+        const std::string chat0_turn3 = "<|im_start|>user\nchat0 " + body +
+            "<|im_end|>\n<|im_start|>assistant\nreply<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\nyes<|im_end|>\n";
+        const auto ref_c0 = tok.encode(chat0_turn3, tqllm::Tokenizer::Specials::all, nullptr, nullptr);
+        tok.encoded_bytes = 0;
+        const auto hit_c0 = tqserve::encode_prompt_cached_with(tok, chat0_turn3, nullptr);
+        check(hit_c0 == ref_c0, "encode_prompt_cached: 6 active multi-turn chats preserve exact parity");
+        check(tok.encoded_bytes < 256, "encode_prompt_cached: multi-turn replace keeps chat0 warm across 6 chats");
+    }
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     test_jinja_images();
     std::cout << "PASS\n";

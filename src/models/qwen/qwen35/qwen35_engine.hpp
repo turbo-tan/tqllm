@@ -17,6 +17,8 @@
 #include <unordered_map>
 #include <random>
 #include "nlohmann/json.hpp"
+#include "attention_decode.cuh"
+#include "attention_gen.cuh"
 #include "attn_route.hpp"
 #include "qwen2_kernels.cuh"
 #include "gguf.hpp"
@@ -45,8 +47,11 @@
 #include "dflash_kernels.cuh"
 #include "dspine.hpp"
 #include "dspine_kernels.cuh"
+#include "kv_compact.cuh"
+#include "kv_dense.cuh"
 #include "kv_format.hpp"
 #include "kv_store.hpp"
+#include "kv_turbo.cuh"
 #include "tqllm/rope_scaling.hpp"
 #include "weight_format.hpp"
 #include "lora.hpp"

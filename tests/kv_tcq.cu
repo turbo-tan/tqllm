@@ -1,7 +1,7 @@
 // V codec reconstruction through the real attention kernel: with one cached token the attention output is the decoded V
 // row (rotation undone). Compares tq3 / scalar 2-bit / trellis 2-bit V error on Gaussian rows with outliers, and checks
 // the TCQ GPU decode against a host decode of the same record.
-#include "qwen35_kernels.cuh"
+#include "kv_tq3.cuh"
 #include "device_caps.hpp"
 #include "tcq2_tables.inc"
 

@@ -1,4 +1,4 @@
-// fap: prefill attention over the compressed (int8) cache. Included by attention.cu inside namespace tqllm_cuda (kernels and launchers; no includes here).
+// fap: prefill attention over the compressed (int8) cache. Included by kv_attn256.cu inside namespace tqllm_cuda (kernels and launchers; no includes here).
 // Prefill attention over a Turbo4 K+V cache (FA2 style). Block = 8 warps x 16 rows = 128 (query, head) rows of one KV
 // head; every 32-key tile is decoded once per block into shared memory (K int8 [key][256] + 2 scales, V FP16 [key][256]
 // in the rotated basis), double-buffered, one barrier per tile. Each warp keeps S, P and O for its 16 rows in registers.

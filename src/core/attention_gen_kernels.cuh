@@ -1,6 +1,6 @@
 #pragma once
 // Kernels of the multi-query drafter attention (src/core/attention_gen.cu); the merge kernel is shared with the 27B's
-// verify paths (src/models/qwen/qwen35/attention_*.inc), so the templates live here, in their own namespace.
+// verify paths (src/formats/kv/kv_attn256*.inc), so the templates live here, in their own namespace.
 #include <cuda_bf16.h>
 #include <math_constants.h>
 #include "common.cuh"

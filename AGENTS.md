@@ -302,10 +302,9 @@ reference, a serve smoke test.
 What the code does not do yet ([details](docs/ARCHITECTURE.md#not-shared-yet)). Do not copy these; a pull request that fixes
 one removes it here.
 
-- `tests/layering_allowlist.txt` has 16 rows. In 13, a weight or K/V format includes `qwen35_kernels.cuh` or
-  `qwen2_kernels.cuh`, where its kernels are still declared; in 2, qwen35 includes `qwen2_kernels.cuh` (against rule 2); in 1,
-  `src/core/gguf_mapped.cpp` includes `dequant.hpp` (against rule 1). The list may only shrink: the test fails on a new
-  violation and on a row that no longer applies.
+- `tests/layering_allowlist.txt` has 2 rows: `src/core/gguf_mapped.cpp` includes `dequant.hpp` (against rule 1), and the
+  Qwen3.5 engine includes `qwen2_kernels.cuh` for four small kernels (against rule 2). No component includes a model
+  header. The list may only shrink: the test fails on a new violation and on a row that no longer applies.
 - Rule 4: only qwen35, glm5next, ds41 and nemochonk hold a `KvStore`. Rule 5: qwen4exp picks its dense projection kernels
   itself (`fn_checkpoint.hpp`). Rule 6: Inkling-2 and qwen35moe keep their experts without `MixedExpertCache`.
 - gemma4, glm5next, nanbeige4 and nemotron_h capture CUDA graphs themselves; ds41, nemochonk and qwen35 each have their

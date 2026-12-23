@@ -2,8 +2,7 @@
 // inputs, at nq = 1, 33, 65 and 200 (row counts that are not multiples of the 64-row block, partial key tiles).
 // The causal output hash at nq = 200 is pinned per GPU architecture: the CAUSAL template must not change the causal
 // instance (its SASS was compared with the pre-template kernel, identical).
-#include "qwen2_kernels.cuh"
-#include "qwen35_kernels.cuh"
+#include "kv_dense.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>

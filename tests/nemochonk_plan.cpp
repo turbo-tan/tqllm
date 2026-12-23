@@ -1383,6 +1383,34 @@ int main() {
         }
     }
 
+    // Flash 422B EXL3 1.75bpw on 96 GB (#382): 36 layers of one slot size with 183 of 512 experts missing in VRAM, and the
+    // MTP layer, a size of its own, all in VRAM. By missing experts its class gets no block, which must not turn the tier off.
+    {
+        const std::vector<size_t> sizes = {6916104, 12058624};
+        std::vector<size_t> layers(36, sizes[0]);
+        layers.push_back(sizes[1]);
+        auto min_chunks = [&](const std::vector<size_t> & weights) {
+            const auto packed = host_tier_pack_class_blocks(size_t(512) << 20, sizes, weights);
+            std::vector<int> per_layer(36, packed[0]);
+            per_layer.push_back(packed[1]);
+            return host_tier_min_chunks(370, size_t(packed[0] + packed[1]), layers, per_layer, 32);
+        };
+        const int even = min_chunks({36, 1}), by_missing = min_chunks({36 * 183, 1});
+        check(by_missing == std::numeric_limits<int>::max(), "host tier: a size class with nothing missing rounds to zero blocks");
+        const int need = nemochonk_tier_min_chunks(even, by_missing);
+        check(need > 0 && need <= 85, "host tier: a layer all in VRAM does not turn the tier off (42 GiB of experts missing)");
+        check(nemochonk_tier_min_chunks(even, 5) == 5, "host tier: the split by missing experts stands when every class gets blocks");
+    }
+
+    // Parked conversations: Flash 422B takes 15 KiB per token, so 60K tokens need about 0.9 GiB.
+    {
+        constexpr uint64_t G = uint64_t(1) << 30, M = uint64_t(1) << 20;
+        check(nemochonk_park_budget(0, 60 * G, 128 * G, 7 * G) >= 4 * G, "park: several 60K-token chats fit on a 128 GB machine");
+        check(nemochonk_park_budget(0, 100 * G, 512 * G, 0) == 16 * G, "park: at most 16 GiB");
+        check(nemochonk_park_budget(0, 3 * G, 16 * G, 6 * G) == 512 * M, "park: 512 MiB stay allowed beside a tight tier");
+        check(nemochonk_park_budget(300 * M, 1 * G, 16 * G, 0) <= 300 * M, "park: nothing new below 2 GiB of free RAM");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;
