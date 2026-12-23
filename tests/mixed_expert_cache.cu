@@ -1610,8 +1610,8 @@ static void run_x3_streamed_bank() {
     const auto * wf = expert_weight_format(GGML_X3);
     require(wf != nullptr && wf->has_load_into() && wf->has_expert_matvec(), "X3 expert format capabilities");
 
-    // hidden=512 (multiple of XW_PMOE_COLS=512 -> tests pmoe expert_gemm on down)
-    // ff=256 (not multiple of 512 -> tests dequant+cuBLAS expert_gemm on gate/up)
+    // hidden=512: down's rows are one full 512 column group; ff=256: gate/up end in a partial group (rows % 128 == 0),
+    // which the native expert GEMM takes too
     constexpr int layers = 2, experts = 8, slots = 4, hidden = 512, ff = 256, words = 32;
     auto make_x3_rec = [](int rows, int cols, uint32_t seed) {
         const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), words, X3_CODEC_MUL1);
