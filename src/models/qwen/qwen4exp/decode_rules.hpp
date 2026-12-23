@@ -568,10 +568,6 @@ inline SplitPrefillSchedule agree_split_prefill_schedule(SplitPrefillSchedule fi
 // split rank computes for a 32K prompt. Decode / verify blocks and --exact on keep fp32 accumulate (the exact text).
 constexpr int kFastAccRows = 256;
 inline bool fast_accumulate(bool exact, int rows) { return !exact && rows >= kFastAccRows; }
-// QSA raw indexer keys: a ring of the newest cells plus a pinned host mirror on discrete GPUs (~0.9 GB of VRAM back at
-// 128K); on unified memory (GB10) pinned host memory is the same memory, so the full array stays (no mirror, no D2H per
-// append). Returns the ring's cells (0: the default ring).
-inline int qsa_key_ring_cells(bool unified_memory, int max_cells) { return unified_memory ? max_cells : 0; }
 
 // --prompt-cache: prompt tokens a slot reuses. Its last prompt `seq` left its state at `snap` (kTail before that prompt's
 // end); a new prompt reuses [0, snap) when it is longer than snap and equals seq on [0, snap] (the token at snap pairs with

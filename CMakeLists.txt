@@ -334,6 +334,9 @@ add_test(NAME bank_loans COMMAND test-bank-loans)
 add_executable(test-decode-rules tests/decode_rules.cpp)  # Flash-Next F39 verify path, F38 keep, adaptive drafts (no CUDA)
 target_include_directories(test-decode-rules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME decode-rules COMMAND test-decode-rules)
+add_executable(test-qsa-rules tests/qsa_rules.cpp)  # QSA: the positions a query attends to, any block ratio (no CUDA)
+target_include_directories(test-qsa-rules PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME qsa_rules COMMAND test-qsa-rules)
 add_executable(test-qwen4-loop-math tests/qwen4_loop_math.cpp src/models/qwen/qwen4exp/fn_loop.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-qwen4exp-host>)  # Looped Qwen4 adapter + math oracle (no CUDA)
 target_include_directories(test-qwen4-loop-math PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp)
 add_test(NAME qwen4-loop-math COMMAND test-qwen4-loop-math)
@@ -559,8 +562,8 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen4exp/qwen4exp_gemv_r16b.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r8few.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r8seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r4few.cu
     src/models/qwen/qwen4exp/qwen4exp_gemv_r4seg.cu src/models/qwen/qwen4exp/qwen4exp_gemv_r2.cu
-    src/models/qwen/qwen4exp/qwen4exp_qsa.cu src/models/qwen/qwen4exp/qwen4exp_qsa_gather.cu
-    src/models/qwen/qwen4exp/qwen4exp_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu
+    src/formats/kv/qsa_select.cu src/formats/kv/qsa_gather.cu
+    src/core/norm_rope.cu src/models/qwen/qwen4exp/qwen4exp_gdn_fused.cu
     src/models/qwen/qwen35/attention.cu src/core/attn_volta.cu src/core/attn_volta_prefill.cu
     src/core/attention_gen.cu src/models/qwen/qwen35/qwen35_qsa.cu src/models/qwen/qwen35/pplx_embed.cu
     src/models/qwen/qwen35/readout_lse.cu src/spec/dflash.cu src/spec/dflash2_drafter.cpp src/spec/dspine.cu
@@ -1042,6 +1045,10 @@ if(TQLLM_CUDA)
   target_include_directories(test-qsa-topk-rank PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-qsa-topk-rank PRIVATE tqllm CUDA::cudart)
   add_test(NAME qsa_topk_rank COMMAND test-qsa-topk-rank)
+  add_executable(test-qsa-shapes tests/qsa_shapes.cu)  # the shared QSA component at block ratio 4 / 8 and Muse's heads
+  set_target_properties(test-qsa-shapes PROPERTIES CUDA_STANDARD 20)
+  target_link_libraries(test-qsa-shapes PRIVATE tqllm CUDA::cudart)
+  add_test(NAME qsa_shapes COMMAND test-qsa-shapes)
   add_executable(test-qsa-tc tests/qsa_tc.cu)
   target_include_directories(test-qsa-tc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-qsa-tc PRIVATE tqllm CUDA::cudart)

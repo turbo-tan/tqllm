@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <stdexcept>
+#include "qsa_rules.hpp"  // QsaSelection, qsa_select_visible (src/formats/kv)
 #include "gguf.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -61,14 +62,5 @@ public:
     std::vector<int32_t> peek_batch(const std::vector<int32_t> &) const;
     std::vector<int32_t> append_tree(const std::vector<int32_t> & tokens, const std::vector<int> & parents);
 };
-
-struct QsaSelection {
-    std::vector<int32_t> positions;
-    std::vector<uint8_t> valid;
-};
-
-// CPU oracle for one contiguous text sequence. Scores are for complete ratio-sized blocks.
-QsaSelection qsa_select_visible(const std::vector<float> & block_scores, int cells, int query_position,
-                                int ratio, int top_k);
 
 } // namespace tqllm

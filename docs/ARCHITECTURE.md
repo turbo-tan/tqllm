@@ -37,7 +37,7 @@ flowchart TD
     E2 --> D[decode: fn_engine_decode.cpp -> MTP or DFlash2 drafts -> verify block fn_step.cpp -> accept]
     P --> X[src/experts: MixedExpertCache banks, host tier, staging]
     D --> X
-    D --> Q[QSA sparse attention qwen4exp_qsa.cu, KV formats src/formats/kv]
+    D --> Q[QSA selection qsa_select.cu, attention and KV formats, all in src/formats/kv]
     D --> G[CUDA graphs fn_graphs.hpp]
     D --> O[streamed tokens + timings back through tqserve]
 ```
@@ -105,8 +105,9 @@ later part on its own stream beside decode, marking the slots it writes so a dec
 ### Attention: QSA, KV formats, host KV
 
 Qwen4-35B-A3B carries QSA indexers: past 2,048 keys (CUDA; `--qsa-from N` raises it) a step attends the indexer's top
-blocks plus the recent keys (`qwen4exp_qsa.cu`: block scores, radix top-k, selected attention; the grouped prefill path
-in `src/formats/kv/kv_qsa_grp.cu`). The K/V format is BF16 or the quantized `qsa-q8` / `qsa-q8q4`, which the loader picks
+blocks plus the recent keys (`src/formats/kv/`: block scores and radix top-k in `qsa_select.cu`, a component without
+model code: a model gives it a shape and its indexer weights; selected attention in `kv_qsa.cu`, the grouped prefill path
+in `kv_qsa_grp.cu`). The K/V format is BF16 or the quantized `qsa-q8` / `qsa-q8q4`, which the loader picks
 by itself for long contexts (`pick_auto_kv`); the MTP block keeps BF16 K/V. Old K/V pages move to host memory after a
 long prompt (`kv_host_keep`: 16384 positions kept on small cards, 32768 otherwise). On Metal the QSA kernels are
 `src/backends/metal/attention_qsa.hpp` (decode / verify) and `attention_qsa_pf.hpp` (prefill).
@@ -180,7 +181,7 @@ Neural Engine route. [MLX_BACKEND.md](MLX_BACKEND.md) is the older development l
 | Qwen4 prefill memory, chunking, bank borrow | `qwen4exp/prefill_plan.hpp`, `fn_engine_prefill.cpp` | `prefill-plan`, `expert_bank_plan` |
 | Bank refill after a prompt | `decode_rules.hpp` (`RefillPolicy`), `fn_engine_prefill.cpp` `refill_borrowed`, `mixed_expert_cache.cpp` | `decode-rules` |
 | Qwen4 decode speed / a kernel | `fn_layer_forward.cpp`, `qwen4exp*.cu`, `src/formats/weight/` | the kernel's `tests/*.cu`, `exact-invariance` |
-| QSA | `qwen4exp_qsa.cu`, `src/formats/kv/kv_qsa_grp.cu`, Metal `attention_qsa*.hpp` | `qsa_tc`, `qwen4exp_qsa`, `qsa_topk_rank`, `qsa_grouped_exact`, `qsa_pack_exact` |
+| QSA | `src/formats/kv/`: `qsa_select.cu` (indexer, top-k), `qsa_gather.cu`, `kv_qsa.cu`, `kv_qsa_grp.cu`, Metal `attention_qsa*.hpp` | `qsa_tc`, `qwen4exp_qsa`, `qsa_shapes`, `qsa_topk_rank`, `qsa_grouped_exact`, `qsa_pack_exact` |
 | MTP / DFlash2 | `fn_mtp.cpp`, `fn_engine_decode.cpp`, `src/spec/` | `decode-rules`, `qwen4exp_tree`, `qwen4exp_mtp_checkpoint`, `tree`, `dflash` |
 | Memory fit at start | `memory_plan.hpp`, `fn_engine_load.cpp`, `src/engine/fit_context.hpp` | `memory-plan` |
 | `--split layer` | `src/engine/lockstep.hpp`, `split_fit.hpp`, `decode_rules.hpp` split rules | `lockstep`, `layer-split`, `tests/test_split_layer_np.py` |
