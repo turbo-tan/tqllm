@@ -52,6 +52,9 @@ public:
     static void append_multi(const std::vector<QsaRawKeyCache *> & caches, const float * keys, const std::vector<int> & off,
                              const std::vector<int> & tokens, const float * weight, int rotary, float theta, float epsilon,
                              cudaStream_t stream);
+    static void append_multi_dpos(const std::vector<QsaRawKeyCache *> & caches, const float * keys, const std::vector<int> & off,
+                                  const std::vector<int> & tokens, const float * weight, int rotary, float theta, float epsilon,
+                                  const int * d_pos, const std::vector<int> & max_pos, cudaStream_t stream);
     ~QsaRawKeyCache();
     QsaRawKeyCache(const QsaRawKeyCache &) = delete;
     QsaRawKeyCache & operator=(const QsaRawKeyCache &) = delete;
@@ -178,6 +181,9 @@ public:
     // append for several indexers of one layer (the same shape), raw key rows [off, off + tokens) each
     static void append_multi(const std::vector<QsaIndexer *> & indexers, const float * raw_keys, const std::vector<int> & off,
                              const std::vector<int> & tokens, const float * key_norm, cudaStream_t stream);
+    static void append_multi_dpos(const std::vector<QsaIndexer *> & indexers, const float * raw_keys, const std::vector<int> & off,
+                                  const std::vector<int> & tokens, const float * key_norm, const int * d_pos,
+                                  const std::vector<int> & max_pos, cudaStream_t stream);
     void truncate(int cells) { keys_.truncate(cells); }
     QsaRawKeyCache & keys() { return keys_; }
     const QsaRawKeyCache & keys() const { return keys_; }

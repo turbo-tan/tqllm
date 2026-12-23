@@ -180,6 +180,10 @@ int main() {
           "not resident, 33+ sequences: plain batched decode (0 drafts)");
     check(batch_drafts(2, 3, 10, 512, 512) == 3, "2 sequences keep their drafts");
     check(batch_drafts(1, 3, 10, 10, 512) == 3, "one sequence: its own drafts");
+    check(dflash_batch_drafts(1, 7) == 7 && dflash_batch_drafts(2, 7) == 7 &&
+          dflash_batch_drafts(3, 7) == 4 && dflash_batch_drafts(4, 7) == 3 &&
+          dflash_batch_drafts(5, 7) == 2 && dflash_batch_drafts(4, 1) == 1,
+          "batched DFlash2 scales draft count up to 16 rows for 2+ sequences while keeping 7 solo");
     // CPU misses: miss-driven on discrete cards (any non-resident expert), the static eighth on small cards (F26)
     {
         int owned = 0; for (int e = 0; e < 512; ++e) owned += cpu_owned(3, e);
@@ -1384,6 +1388,11 @@ int main() {
               decode_pos_bucket(5000, 262144, true) == 32768 &&
               decode_pos_bucket(70000, 262144, true) == 262144,
               "position buckets: 4 coarse buckets across 0..262144");
+        check(decode_pos_bucket_multi(45, 262144, false) == 512 && decode_pos_bucket_multi(513, 262144, false) == 1024 &&
+              decode_pos_bucket_multi(5000, 262144, true) == 32768,
+              "multi position buckets: 512 bucket before 1024");
+        check(full_step_graph_min_free_bytes() == bank_tier_keep_bytes(false, true) / 2,
+              "full_step_graph_min_free_bytes derives from bank_tier_keep_bytes");
         check(decode_pos_bucket(5000, 8192, true) == 8192 && decode_pos_bucket(300, 256, false) == 256,
               "position buckets: capped by the capacity");
         {

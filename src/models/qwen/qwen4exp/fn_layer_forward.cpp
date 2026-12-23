@@ -278,7 +278,33 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 ck_copy(*m.ple_past[sl], next);
             }
         };
-        if (segs) for (const auto & sg : *segs) ple_state(*sg.m, sg.off, sg.n);
+        const bool can_ple_multi = !d_par && segs && segs->size() > 1 && segs->size() <= size_t(tqllm_cuda::PleConvSeqs::kMax) &&
+                                   (width & 3) == 0 && c.ple_kernel == 4 && c.ple.ngram == 1 &&
+                                   std::all_of(segs->begin(), segs->end(), [](const Seg & sg) { return sg.m->spec; });
+        if (can_ple_multi) {
+            std::vector<tqllm_cuda::ScatterItem> ple_saves;
+            ple_saves.reserve(segs->size() * 2);
+            tqllm_cuda::PleConvSeqs pseqs;
+            pseqs.count = int(segs->size());
+            for (size_t i = 0; i < segs->size(); ++i) {
+                const auto & sg = (*segs)[i]; DecodeModel & m = *sg.m;
+                const size_t rows = size_t(sg.n) * width; const float * pseg = pn.p + size_t(sg.off) * width;
+                {
+                    PersistentAlloc keep;
+                    if (!m.ple_past[sl]) { m.ple_past[sl] = std::make_unique<Device<float>>(size_t(hist) * width); ck_zero(*m.ple_past[sl]); }
+                    if (!m.ple_old[sl]) m.ple_old[sl] = std::make_unique<Device<float>>(m.ple_past[sl]->count);
+                    if (!m.ple_saved[sl] || m.ple_saved[sl]->count < rows) m.ple_saved[sl] = std::make_unique<Device<float>>(rows);
+                }
+                ple_saves.push_back({reinterpret_cast<const char *>(m.ple_past[sl]->p), reinterpret_cast<char *>(m.ple_old[sl]->p),
+                                     static_cast<unsigned long long>(m.ple_past[sl]->count * sizeof(float))});
+                ple_saves.push_back({reinterpret_cast<const char *>(pseg), reinterpret_cast<char *>(m.ple_saved[sl]->p),
+                                     static_cast<unsigned long long>(rows * sizeof(float))});
+                pseqs.off[i] = sg.off; pseqs.n[i] = sg.n;
+                pseqs.hist[i] = m.ple_old[sl]->p; pseqs.next[i] = m.ple_past[sl]->p;
+            }
+            tqllm_cuda::scatter_copy(ple_saves.data(), int(ple_saves.size()), nullptr);
+            tqllm_cuda::ple_conv_multi(pn.p, pseqs, cp.dense_device(prefix + "ple_conv1d.weight"), conv.p, width, c.ple_kernel, c.ple.ngram, nullptr);
+        } else if (segs) for (const auto & sg : *segs) ple_state(*sg.m, sg.off, sg.n);
         else ple_state(*this, 0, n);
         tqllm_cuda::ple_apply(residual->p, gated.p, conv.p, out->p, int(out->count), nullptr); residual = std::move(out);
     if (!capturing) layer_dump(layer, "after_ple", residual->p, size_t(width) * n);
@@ -355,12 +381,14 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
                 }
             }
             std::vector<AttnSeg> as;
-            for (const auto & sg : *segs) as.push_back({trunk ? &sg.m->att[sl] : &sg.m->mtp_att, sg.off, sg.n});
-            if (!attention_multi(cp, mixed.p, as, n, layer, AttnPre{qgB.p, kB.p, vB.p}, aoB.p))
-                for (const auto & sg : *segs) {
+            for (const auto & sg : *segs) as.push_back({trunk ? &sg.m->att[sl] : &sg.m->mtp_att, sg.off, sg.n, sg.pos_bucket ? sg.pos_bucket : d_pos_max});
+            if (!attention_multi(cp, mixed.p, as, n, layer, AttnPre{qgB.p, kB.p, vB.p}, aoB.p, d_pos, sl))
+                for (size_t si = 0; si < segs->size(); ++si) {
+                    const auto & sg = (*segs)[si];
                     const AttnPre pre{qgB.p + size_t(sg.off) * heads * ad * 2, kB.p + size_t(sg.off) * kvh * ad, vB.p + size_t(sg.off) * kvh * ad};
                     attention_core(cp, mixed.p + size_t(sg.off) * h, nullptr, sg.n, layer, nullptr, trunk ? &sg.m->att[sl] : &sg.m->mtp_att,
-                                   &pre, aoB.p + size_t(sg.off) * heads * ad, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr, sl);
+                                   &pre, aoB.p + size_t(sg.off) * heads * ad, nullptr, nullptr, d_pos ? d_pos + si : nullptr,
+                                   sg.pos_bucket ? sg.pos_bucket : d_pos_max, qsa_batch_in, nullptr, nullptr, sl);
                 }
             uint8_t * ax8 = nullptr, * asx = nullptr;
             if (cp.batch_fp8_active(n) && (ad % 128) == 0 && ((heads * ad) % 128) == 0 &&
@@ -396,14 +424,18 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
             }
             const bool fused_multi = one && all_small;
             std::unique_ptr<Device<float>> convB;
-            tqllm_cuda::GdnSeqs seqs; tqllm_cuda::GdnFusedSeqs fseqs; std::vector<tqllm_cuda::ScatterItem> saves;
+            tqllm_cuda::GdnSeqs seqs; tqllm_cuda::GdnFusedSeqs fseqs; tqllm_cuda::PleConvSeqs cseqs; std::vector<tqllm_cuda::ScatterItem> saves;
+            const bool conv_multi = one && !fused_multi && (channels & 3) == 0 && cp.conv_kernel == 4;
             if (one && !fused_multi) convB = std::make_unique<Device<float>>(qkvB.count);
             for (const auto & sg : *segs) {
                 GdnPre pre{qkvB.p + size_t(sg.off) * channels, zB.p + size_t(sg.off) * vh * sd, aB.p + size_t(sg.off) * vh, bB.p + size_t(sg.off) * vh};
                 if (fused_multi) { pre.off = sg.off; pre.fused_defer = &fseqs; pre.copies = &saves; }
-                else if (one) { pre.conv = convB->p + size_t(sg.off) * channels; pre.off = sg.off; pre.defer = &seqs; pre.copies = &saves; }
+                else if (one) { pre.conv = convB->p + size_t(sg.off) * channels; pre.off = sg.off; pre.defer = &seqs;
+                                if (conv_multi) pre.conv_defer = &cseqs; pre.copies = &saves; }
                 recurrent_core(cp, nullptr, nullptr, sg.n, layer, nullptr, &sg.m->rec[sl], &pre, roB.p + size_t(sg.off) * vh * sd);
             }
+            if (conv_multi && cseqs.count > 0)
+                tqllm_cuda::ple_conv_multi(qkvB.p, cseqs, cp.dense_device(pf + "ssm_conv1d.weight"), convB->p, channels, 4, 1, nullptr);
             if (!saves.empty()) tqllm_cuda::scatter_copy(saves.data(), int(saves.size()), nullptr);  // the batch's rollback saves, one launch
             if (fused_multi) tqllm_cuda::fn_gdn_fused_multi(qkvB.p, cp.dense_device(pf + "ssm_conv1d.weight"), aB.p, bB.p,
                                                             cp.dense_device(pf + "ssm_a"), cp.dense_device(pf + "ssm_dt.bias"),

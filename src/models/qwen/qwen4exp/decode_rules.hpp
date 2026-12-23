@@ -199,6 +199,11 @@ inline int batch_drafts(int active, int drafts, int topk, int slots, int experts
     }
     return -1;
 }
+// Batched DFlash2 draft cap: full drafts solo, scaled up to 16 verify rows (at least 2 drafts/slot) when 2+ sequences share a step.
+inline int dflash_batch_drafts(int active, int drafts) {
+    if (active < 2) return drafts;
+    return std::min(drafts, std::max(2, 16 / active - 1));
+}
 // Several sequences step in one shared pass when an MTP or DFlash2 drafter is loaded (or plain decode with drafts == 0).
 // A sequence with images (its own M-RoPE table) steps alone.
 inline bool batched_spec_step(int active, int drafts, bool images, bool spec_loaded) {
@@ -455,6 +460,7 @@ inline size_t bank_tier_keep_bytes(bool small_card, bool single_slot_full) {
 inline size_t lent_refill_keep_bytes(bool small_card, size_t sequences, int slots, int experts, bool has_drafter) {
     return bank_tier_keep_bytes(small_card && sequences == 1, slots >= experts && !has_drafter);
 }
+inline size_t full_step_graph_min_free_bytes() { return bank_tier_keep_bytes(false, true) / 2; }
 // regrow() / grow_into() already verify post-swap fr >= keep_free + grow (and shrink_to_free() increases free VRAM),
 // so rebuild_in_place() only needs transient headroom while old and new banks briefly coexist during the D2D copy.
 inline size_t in_place_rebuild_headroom(size_t caller_keep, size_t max_transient = size_t(64) << 20) {
@@ -1824,6 +1830,16 @@ inline bool capture_cacheable(size_t mallocs_before, size_t mallocs_after) { ret
 inline int decode_pos_bucket(int rows_end, int capacity, bool sparse) {
     if (capacity <= 0) return 0;
     static constexpr int kBuckets[] = {1024, 4096, 32768, 262144};
+    int b = capacity;
+    for (int cand : kBuckets) {
+        if (rows_end <= cand) { b = std::min(cand, capacity); break; }
+    }
+    if (sparse) b = std::min(capacity, std::max(b, 32768));
+    return b;
+}
+inline int decode_pos_bucket_multi(int rows_end, int capacity, bool sparse) {
+    if (capacity <= 0) return 0;
+    static constexpr int kBuckets[] = {512, 1024, 4096, 32768, 262144};
     int b = capacity;
     for (int cand : kBuckets) {
         if (rows_end <= cand) { b = std::min(cand, capacity); break; }

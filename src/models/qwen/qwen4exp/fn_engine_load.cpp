@@ -744,10 +744,20 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // not slowed by it and free-memory readings (the prefill borrow) are true from the start
     tqllm_cuda::qsa_reserve_split_scratch();  // decode attention scratch before the banks take the free memory
     // MMQ kernels load before the banks take the free memory
-    // DFlash2 drafter (manifest dflash=): one sequence at a time drafts with it, several with MTP (Strata's Auto rule);
-    // loaded before the banks are sized so its weights, tables and K/V ring are counted
+    // DFlash2 drafter (manifest dflash=): check predicted full-bank residency when slots=auto has not sized banks yet
+    // (before warm-up f.slots is still initial 8), and keep within free VRAM beside banks, drafter weights, and reserve.
+    size_t pre_banks_full = 0;
+    for (int l = 0; l < c.layers; ++l)
+        if (l < f.packed.layers && f.packed.has(l) && (!run.split || run.lr.owns(uint32_t(l))))
+            pre_banks_full += size_t(f.packed.block[l]) * size_t(c.experts);
+    std::error_code dflash_ec;
+    const size_t dflash_est = f.dflash.empty() ? 0 : size_t(std::filesystem::file_size(f.dflash, dflash_ec));
+    const bool pre_resident = (f.slots >= c.experts) ||
+        (f.slots_auto && f.packed.layers &&
+         tqllm::device_free_bytes() > pre_banks_full + dflash_est +
+                                          tqllm::flashnext::small_card_auto_keep_bytes(true));
     if (tqllm::flashnext::should_load_dflash(int(slots_.size()), !f.dflash.empty(), bool(f.mtp_cache),
-                                             f.slots >= c.experts, f.slots_auto, checkpoint.run.unified_memory, volta_small)) {
+                                             pre_resident, f.slots_auto, checkpoint.run.unified_memory, volta_small)) {
         PersistentAlloc keep;
         const int dvocab = checkpoint.draft_vocab_size();
         const uint32_t * dmap = checkpoint.draft_vocab_device();
@@ -961,7 +971,14 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           }
           require(nslots <= tqllm::flashnext::np_max(false, f.slots, c.experts),
                   "Flash-Next serves up to --np 16 unless every expert is resident (slots=" + std::to_string(c.experts) + " in the manifest)");
-          if (slots_.size() == 1 || f.drafter) f.drafts = auto_slot_drafts(manifest_drafts, f.drafts, f.slots, c.experts, cpu_pool_rows_now());
+          if (slots_.size() > 1 && f.drafter && f.slots < tqllm::flashnext::verify_slot_min(2, c.topk)) {
+              std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer < verify floor %d)\n",
+                           f.slots, tqllm::flashnext::verify_slot_min(2, c.topk));
+              f.drafter.reset(); f.dfl_feat.reset(); f.dfl_feat_rows = 0;
+              if (!f.mtp_cache) f.drafts = 0;
+          }
+          if (slots_.size() == 1 || f.drafter)
+              f.drafts = auto_slot_drafts(manifest_drafts, f.drafts, f.slots, c.experts, f.slots >= c.experts ? 0 : cpu_pool_rows_now());
           if (f.drafter) {
               const bool resident = f.slots >= c.experts;
               const bool dcut = dflash_use_dcut(resident);

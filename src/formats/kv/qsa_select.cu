@@ -63,6 +63,16 @@ __device__ __forceinline__ void pool_block(const float * raw, float * pooled, in
         pooled[int64_t(pring ? b % pring : b) * dim + d] = __fmul_rn(sum, 1.f / ratio);
     }
 }
+__device__ __forceinline__ void pool_block_warp(const float * raw, float * pooled, int b, int ratio, int dim, int ring, int pring) {
+    const int lane = threadIdx.x & 31;
+    auto at = [&](int64_t cell) { return (cell % ring) * dim; };
+    for (int d = lane; d < dim; d += 32) {
+        float sum = raw[at(int64_t(b) * ratio) + d];
+        for (int r = 1; r < ratio; ++r)
+            sum = __fadd_rn(sum, raw[at(int64_t(b) * ratio + r) + d]);
+        pooled[int64_t(pring ? b % pring : b) * dim + d] = __fmul_rn(sum, 1.f / ratio);
+    }
+}
 __global__ void pool_raw_keys(const float * raw, float * pooled, int first_block,
                               int nblocks, int ratio, int dim, int ring, int pring) {
     if (blockIdx.x >= nblocks) return;
@@ -79,7 +89,7 @@ __global__ void pool_raw_keys_multi(const QsaBlockJobs jobs, int ratio, int dim)
 __device__ __forceinline__ void norm_rope_block(const float * pooled, const float * weight, float * normalized,
                                                 int block, int ratio, int dim, int rotary, float theta, float epsilon,
                                                 const float2 * tab, int pring) {
-    const int lane = threadIdx.x;
+    const int lane = threadIdx.x & 31;
     const float * src = pooled + int64_t(pring ? block % pring : block) * dim;
     float ss = 0.f;
     for (int d = lane; d < dim; d += 32) ss += src[d] * src[d];
@@ -132,6 +142,35 @@ __global__ void qsa_append_norm_dpos_k(const float * keys, float * raw, float * 
     const int first = pos / ratio, count = end / ratio - first;
     for (int b = first; b < first + count; ++b) {
         pool_block(raw, pooled, b, ratio, dim, ring, pring);
+        __syncwarp();
+        norm_rope_block(pooled, weight, normalized, b, ratio, dim, rotary, theta, epsilon, tab, pring);
+        __syncwarp();
+    }
+}
+struct QsaDposSeqs {
+    static constexpr int kMax = 32;
+    int count = 0, off[kMax] = {}, n[kMax] = {}, ring[kMax] = {}, pring[kMax] = {};
+    float * raw[kMax] = {}, * host_dev[kMax] = {}, * pooled[kMax] = {}, * normalized[kMax] = {};
+};
+__global__ void qsa_append_norm_multi_dpos_k(const float * keys, const QsaDposSeqs seqs, const float * weight,
+                                             const int * d_pos, int ratio, int dim, int rotary, float theta,
+                                             float epsilon, const float2 * tab) {
+    const int sq = int(blockIdx.x);
+    const int pos = d_pos[sq], tokens = seqs.n[sq], end = pos + tokens, total = tokens * dim;
+    const int ring = seqs.ring[sq], pring = seqs.pring[sq];
+    const float * kp = keys + int64_t(seqs.off[sq]) * dim;
+    float * raw = seqs.raw[sq], * host_dev = seqs.host_dev[sq], * pooled = seqs.pooled[sq], * normalized = seqs.normalized[sq];
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        const int t = idx / dim, d = idx % dim;
+        const float v = kp[idx];
+        raw[int64_t((pos + t) % ring) * dim + d] = v;
+        if (host_dev) host_dev[int64_t(pos + t) * dim + d] = v;
+    }
+    __syncthreads();
+    const int first = pos / ratio, count = end / ratio - first;
+    const int warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
+    for (int b = first + warp; b < first + count; b += nwarps) {
+        pool_block_warp(raw, pooled, b, ratio, dim, ring, pring);
         __syncwarp();
         norm_rope_block(pooled, weight, normalized, b, ratio, dim, rotary, theta, epsilon, tab, pring);
         __syncwarp();
@@ -1371,6 +1410,47 @@ void QsaIndexer::append_multi(const std::vector<QsaIndexer *> & indexers, const 
     for (auto * ix : indexers)
         if (ix->rotary_ != a.rotary_ || ix->theta_ != a.theta_ || ix->epsilon_ != a.epsilon_) throw std::invalid_argument("QSA indexer: mixed batch");
     QsaRawKeyCache::append_multi(caches, raw_keys, off, tokens, key_norm, a.rotary_, a.theta_, a.epsilon_, stream);
+}
+
+void QsaRawKeyCache::append_multi_dpos(const std::vector<QsaRawKeyCache *> & caches, const float * keys, const std::vector<int> & off,
+                                       const std::vector<int> & tokens, const float * weight, int rotary, float theta, float epsilon,
+                                       const int * d_pos, const std::vector<int> & max_pos, cudaStream_t stream) {
+    if (caches.empty() || caches.size() > size_t(QsaDposSeqs::kMax) || off.size() != caches.size() ||
+        tokens.size() != caches.size() || max_pos.size() != caches.size() || !keys || !weight || !d_pos)
+        throw std::invalid_argument("QSA raw-key cache multi dpos: invalid batch");
+    const int ratio = caches[0]->ratio_, dim = caches[0]->dim_;
+    QsaDposSeqs seqs{};
+    seqs.count = int(caches.size());
+    int64_t last_pos = 0;
+    for (size_t i = 0; i < caches.size(); ++i) {
+        auto * c = caches[i];
+        if (c->ratio_ != ratio || c->dim_ != dim || rotary > dim || tokens[i] <= 0)
+            throw std::invalid_argument("QSA raw-key cache multi dpos: mixed shapes");
+        c->reserve_dpos(tokens[i], stream);
+        float * host_dev = nullptr;
+        if (c->host_raw_) ck(cudaHostGetDevicePointer(reinterpret_cast<void **>(&host_dev), c->host_raw_, 0));
+        seqs.off[i] = off[i]; seqs.n[i] = tokens[i];
+        seqs.ring[i] = c->ring_; seqs.pring[i] = c->pooled_ring_;
+        seqs.raw[i] = c->raw_; seqs.host_dev[i] = host_dev;
+        seqs.pooled[i] = c->pooled_; seqs.normalized[i] = c->normalized_;
+        last_pos = std::max(last_pos, int64_t(max_pos[i]) + tokens[i]);
+    }
+    const float2 * tab = fn_rope_positions(last_pos, rotary, theta, stream);
+    qsa_append_norm_multi_dpos_k<<<seqs.count, 256, 0, stream>>>(keys, seqs, weight, d_pos, ratio, dim, rotary, theta, epsilon, tab);
+    ck(cudaPeekAtLastError());
+    for (size_t i = 0; i < caches.size(); ++i) caches[i]->advance_dpos(tokens[i]);
+}
+
+void QsaIndexer::append_multi_dpos(const std::vector<QsaIndexer *> & indexers, const float * raw_keys, const std::vector<int> & off,
+                                   const std::vector<int> & tokens, const float * key_norm, const int * d_pos,
+                                   const std::vector<int> & max_pos, cudaStream_t stream) {
+    if (indexers.empty() || !key_norm) throw std::invalid_argument("QSA indexer: invalid batch dpos append");
+    std::vector<QsaRawKeyCache *> caches;
+    for (auto * ix : indexers) caches.push_back(&ix->keys_);
+    const QsaIndexer & a = *indexers[0];
+    for (auto * ix : indexers)
+        if (ix->rotary_ != a.rotary_ || ix->theta_ != a.theta_ || ix->epsilon_ != a.epsilon_) throw std::invalid_argument("QSA indexer: mixed batch");
+    QsaRawKeyCache::append_multi_dpos(caches, raw_keys, off, tokens, key_norm, a.rotary_, a.theta_, a.epsilon_, d_pos, max_pos, stream);
 }
 
 void QsaRawKeyCache::export_cells(int cells, float * raw, float * pooled, float * normalized, cudaStream_t stream) const {

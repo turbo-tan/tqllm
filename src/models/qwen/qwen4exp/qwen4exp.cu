@@ -996,8 +996,9 @@ __device__ __forceinline__ int attn_seq_of(const AttnSeqs & s, int row) {
 __global__ void fn_attention_split_multi_k(const float * q, const AttnSeqs seqs, float * part, int heads, int kvheads, int dim,
                                            int chunk, int splits) {
     const int head = blockIdx.x, row = blockIdx.y, split = blockIdx.z, sq = attn_seq_of(seqs, row);
+    const int pos = seqs.d_pos ? seqs.d_pos[sq] : seqs.pos[sq];
     attention_split_body(q + (int64_t(row) * heads + head) * dim, seqs.k[sq], seqs.v[sq], part + ((int64_t(row) * heads + head) * splits + split) * (dim + 2),
-                         head / (heads / kvheads), kvheads, dim, seqs.pos[sq] + row - seqs.off[sq] + 1, split, chunk);
+                         head / (heads / kvheads), kvheads, dim, pos + row - seqs.off[sq] + 1, split, chunk);
 }
 __global__ void fn_rope_table_multi_k(float2 * tab, const AttnSeqs seqs, int n, int rotary, float theta) {
     const int half = rotary / 2, i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1353,7 +1354,9 @@ void fn_dense_attention(const float * q, const __nv_bfloat16 * k, const __nv_bfl
         for (int b = 0; b < n; b += block) {
             const int nb = std::min(block, n - b), splits = (pos + b + nb + chunk - 1) / chunk;
             const float * qb = q + int64_t(b) * heads * dim; float * ob = out + int64_t(b) * heads * dim;
-            if ((heads / kvheads) <= 4 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
+            if (dim == 256 && ((heads / kvheads) % 8) == 0 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
+                fn_attention_split_gqa8(qb, k, v, part, heads, kvheads, nb, pos + b, nullptr, chunk, splits, s);
+            else if ((heads / kvheads) <= 4 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
                 fn_attention_split_gqa(qb, k, v, part, heads, kvheads, dim, nb, pos + b, nullptr, chunk, splits, s);
             else
                 fn_attention_split_k<<<dim3(heads, nb, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(qb, k, v, part, heads, kvheads, dim, pos + b, chunk, splits);
@@ -1370,7 +1373,9 @@ void fn_dense_attention_dpos(const float * q, const __nv_bfloat16 * k, const __n
         !d_pos || max_pos < 0 || !q || !k || !v || !out || out == q || !workspace)
         throw std::invalid_argument("Flash-Next dense attention dpos: invalid shape or workspace");
     const int chunk = 128, splits = (max_pos + n + chunk - 1) / chunk;  // the same for every n (fn_dense_attention)
-    if ((heads / kvheads) <= 4 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
+    if (dim == 256 && ((heads / kvheads) % 8) == 0 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
+        fn_attention_split_gqa8(q, k, v, workspace, heads, kvheads, n, 0, d_pos, chunk, splits, s);
+    else if ((heads / kvheads) <= 4 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0)
         fn_attention_split_gqa(q, k, v, workspace, heads, kvheads, dim, n, 0, d_pos, chunk, splits, s);
     else
         fn_attention_split_dpos_k<<<dim3(heads, n, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(q, k, v, workspace, heads, kvheads, dim, d_pos, chunk, splits);
@@ -1387,27 +1392,28 @@ static int attn_seqs_rows(const AttnSeqs & seqs, bool need_kv) {
     }
     return rows;
 }
-static int attn_seqs_splits(const AttnSeqs & seqs) {
-    int splits = 1;
-    for (int q = 0; q < seqs.count; ++q) splits = std::max(splits, (seqs.pos[q] + seqs.n[q] + 127) / 128);
-    return splits;
+static int attn_seqs_longest(const AttnSeqs & seqs) {
+    int longest = 1; for (int q = 0; q < seqs.count; ++q) longest = std::max(longest, seqs.pos[q] + seqs.n[q]); return longest;
 }
+static int attn_seqs_chunk(const AttnSeqs & seqs, bool exact) { return (exact || attn_seqs_longest(seqs) > 520) ? 128 : 64; }
+static int attn_seqs_splits(const AttnSeqs & seqs, bool exact) { const int c = attn_seqs_chunk(seqs, exact); return (attn_seqs_longest(seqs) + c - 1) / c; }
 void fn_rope_table_multi(float2 * table, const AttnSeqs & seqs, int rot, float theta, cudaStream_t s) {
     const int n = attn_seqs_rows(seqs, false);
     if (rot < 2 || rot % 2 || !std::isfinite(theta) || theta <= 0.f || !table) throw std::invalid_argument("Flash-Next RoPE table (multi): invalid rotary or pointer");
     if (fn_rope_override_on()) throw std::runtime_error("image prompt: several sequences in one step (its M-RoPE table is its own)");
     fn_rope_table_multi_k<<<(n * (rot / 2) + 255) / 256, 256, 0, s>>>(table, seqs, n, rot, theta);
 }
-size_t fn_dense_attention_multi_workspace(int heads, int dim, const AttnSeqs & seqs) {
-    return size_t(attn_seqs_rows(seqs, false)) * heads * attn_seqs_splits(seqs) * (dim + 2);
+size_t fn_dense_attention_multi_workspace(int heads, int dim, const AttnSeqs & seqs, bool exact) {
+    return size_t(attn_seqs_rows(seqs, false)) * heads * attn_seqs_splits(seqs, exact) * (dim + 2);
 }
-void fn_dense_attention_multi(const float * q, const AttnSeqs & seqs, float * out, int heads, int kvheads, int dim, float * workspace, cudaStream_t s) {
+void fn_dense_attention_multi(const float * q, const AttnSeqs & seqs, float * out, int heads, int kvheads, int dim, float * workspace, cudaStream_t s, bool exact) {
     const int n = attn_seqs_rows(seqs, true);
     if (heads <= 0 || heads > 65535 || kvheads <= 0 || heads % kvheads || dim <= 0 || dim > 256 || dim % 32 || n > 65535 ||
         !q || !out || !workspace || out == q)
         throw std::invalid_argument("Flash-Next dense attention (multi): invalid shape or pointer");
-    const int chunk = 128, splits = attn_seqs_splits(seqs);
-    fn_attention_split_multi_k<<<dim3(heads, n, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(q, seqs, workspace, heads, kvheads, dim, chunk, splits);
+    const int chunk = attn_seqs_chunk(seqs, exact), splits = attn_seqs_splits(seqs, exact);
+    if (!fn_attention_split_gqa8_multi(q, seqs, workspace, heads, kvheads, dim, n, chunk, splits, s))
+        fn_attention_split_multi_k<<<dim3(heads, n, splits), 256, (chunk + 8 * dim) * sizeof(float), s>>>(q, seqs, workspace, heads, kvheads, dim, chunk, splits);
     fn_attention_merge_k<<<dim3(heads, n), 128, 0, s>>>(workspace, out, heads, dim, splits);
 }
 void fn_attention_gate_h(const float * in, const float * qg, __half * out, int heads, int dim, int n, cudaStream_t s,
