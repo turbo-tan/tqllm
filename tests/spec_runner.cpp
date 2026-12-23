@@ -250,6 +250,27 @@ bool old_minimax(Run & r) {
     return !done && r.pos + 1 < r.capacity;
 }
 
+// Inkling 2: as Qwen4, but the state ran on past the end of the answer, and two positions stay free.
+struct InklingRule : SpecRule { static constexpr bool eos_in_output = true, accept_eos = true; static constexpr size_t spare_context = 2; };
+bool old_inkling(Run & r) {
+    const int room = int(r.capacity) - int(r.pos) - 1;
+    if (room <= 1) return false;
+    SpecBlock<> b;
+    b.start(r.pending);
+    const int most = std::min(r.m.c.width, room - 1);
+    if (most > 0) r.m.draft(r.m.read_to(b, 0), most, b);
+    const auto path = old_walk(r, b, false);
+    const uint32_t tail = r.m.next(r.m.read_to(b, path.back()));
+    r.m.keep(b, path);
+    r.pos += uint32_t(path.size());
+    bool done = false;
+    auto emit = [&](uint32_t t) { r.out.push_back(t); done = r.ends(t) || r.out.size() >= r.limit; };
+    for (size_t j = 1; j < path.size() && !done; ++j) emit(b.tok[size_t(path[j])]);
+    r.pending = tail;
+    if (!done) emit(tail);
+    return !done;
+}
+
 // the texts agree; only an answer that fills the context may end one token apart
 void same_text(const Run & a, const Run & b, const std::string & what) {
     const size_t n = std::min(a.out.size(), b.out.size());
@@ -310,6 +331,18 @@ void old_against_new() {
             p.m.c.width = 0;
             run_new<MiniMaxRule>(p);
             expect(p.out == b.out, what + " minimax: text without drafts");
+        }
+        {
+            Run a = begin(c, limit, capacity, ignore, true, true), b = a;
+            if (a.out.size() < limit && !a.ends(a.pending)) while (old_inkling(a)) {}
+            run_new<InklingRule>(b);
+            same_text(a, b, what + " inkling2");
+            Run p = begin(c, limit, capacity, ignore, true, true);
+            p.m.c.width = 0;
+            run_new<InklingRule>(p);
+            expect(p.out == b.out, what + " inkling2: text without drafts");
+            // max_tokens: the state ends in front of the last token, so the next turn can continue from it
+            expect(b.out.size() < limit || b.ends(b.out.back()) || b.m.held.size() + 1 == 5 + b.out.size(), what + " inkling2: state at a max_tokens end");
         }
         {   // no context limit here: Qwen4 sizes the answer before it starts
             Run a = begin(c, limit, 1000, ignore, true, true), b = a;
