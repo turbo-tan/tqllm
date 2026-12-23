@@ -125,7 +125,8 @@ live in the same folder. Includes point down only; `tests/test_layering.py` chec
 memory (`host_staging.hpp`), a long prompt in windows (`prefill_windows.hpp`), free device memory that keeps `--vram-budget`
 (`device_free_cuda.hpp`). In `src/experts`: expert banks (`tq3_expert_cache.hpp`), lending them (`bank_owner.hpp` over
 `bank_loans.hpp`), tokens sorted by expert (`routed_work.hpp`). In `src/formats/kv`: QSA selection (`qsa_select.cuh`). In
-`src/spec`: sampling (`token_sampling.hpp`) and drafters. When to use each, who uses it and which tests cover it:
+`src/spec`: the speculative step (`spec_runner.hpp`), sampling (`token_sampling.hpp`) and drafters. When to use each, who uses
+it and which tests cover it:
 [shared runtime parts](docs/ARCHITECTURE.md#shared-runtime-parts).
 
 ## Credit when you build on tqLLM
