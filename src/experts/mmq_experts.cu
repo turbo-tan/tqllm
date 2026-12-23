@@ -231,12 +231,47 @@ __global__ void mmq_build_tiles_k(const int * __restrict__ counts, int slots, in
     for (int i = total + tid; i < tiles_bound; i += 256) tiles[i] = make_int2(-1, 0);
 }
 
+__global__ void mmq_zero_staged_k(int experts, int stage_k, int cap, int * __restrict__ idx_out,
+                                      int * __restrict__ cnt_out, int * __restrict__ tail_out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= experts) return;
+    cnt_out[i] = 0;
+    tail_out[i] = 0;
+    const int g = i / stage_k, sl = i - g * stage_k;
+    idx_out[size_t(g) * stage_k * (1 + size_t(cap)) + sl] = 0;
+}
+
+__global__ void mmq_scatter_staged_k(const int * __restrict__ routed, int total_assigns, int tail_start,
+                                       int experts, int stage_k, int cap,
+                                       int * __restrict__ idx_out, int * __restrict__ cnt_out, int * __restrict__ tail_out) {
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= total_assigns) return;
+    const int e = routed[a];
+    if (e < 0 || e >= experts) return;
+    atomicAdd(&cnt_out[e], 1);
+    if (a >= tail_start) atomicAdd(&tail_out[e], 1);
+    const int g = e / stage_k, sl = e - g * stage_k;
+    const int w_g = min(stage_k, experts - g * stage_k);
+    const size_t at_g = size_t(g) * stage_k * (1 + size_t(cap));
+    const int pos = atomicAdd(&idx_out[at_g + sl], 1);
+    if (pos < cap) idx_out[at_g + w_g + size_t(sl) * cap + pos] = a;
+}
+
 void mmq_build_resident_pass(const int * routed, int total_assigns, const int * slot_of, int experts,
                              int cap, int * counts, int * groups, cudaStream_t s) {
     if (experts <= 0) return;
     cudaMemsetAsync(counts, 0, size_t(experts) * sizeof(int), s);
     if (total_assigns <= 0) return;
     mmq_scatter_resident_k<<<(total_assigns + 255) / 256, 256, 0, s>>>(routed, total_assigns, slot_of, experts, cap, counts, groups);
+}
+
+void mmq_build_staged_passes(const int * routed, int total_assigns, int tail_start, int experts,
+                             int stage_k, int cap, int * idx_out, int * cnt_out, int * tail_out, cudaStream_t s) {
+    if (experts <= 0 || stage_k <= 0) return;
+    mmq_zero_staged_k<<<(experts + 255) / 256, 256, 0, s>>>(experts, stage_k, cap, idx_out, cnt_out, tail_out);
+    if (total_assigns <= 0) return;
+    mmq_scatter_staged_k<<<(total_assigns + 255) / 256, 256, 0, s>>>(
+        routed, total_assigns, tail_start, experts, stage_k, cap, idx_out, cnt_out, tail_out);
 }
 
 void mmq_build_tiles_device(const int * counts, int slots, int jb, int2 * tiles, int tiles_bound, cudaStream_t s) {

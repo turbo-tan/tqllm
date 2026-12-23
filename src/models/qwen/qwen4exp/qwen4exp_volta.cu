@@ -473,4 +473,27 @@ bool fn_mtp_embed_hnorm_cat(const uint8_t * table, const int * ids, const float 
     fn_mtp_embed_hnorm_cat_k<<<n * (1 + hc), 256, 0, s>>>(table, ids, h_rows, enorm_w, hnorm_w, cat, h, hc, n, vocab, eps);
     return true;
 }
+__global__ void h_to_f32_k(const __half * x, float * y, int64_t n) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < n) y[i] = __half2float(x[i]);
+}
+__global__ void h_to_f32_v8_k(const __half * __restrict__ x, float * __restrict__ y, int64_t n8) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    const uint4 h8 = __ldg(reinterpret_cast<const uint4 *>(x) + i);
+    const __half2 * h2 = reinterpret_cast<const __half2 *>(&h8);
+    const float2 f0 = __half22float2(h2[0]), f1 = __half22float2(h2[1]);
+    const float2 f2 = __half22float2(h2[2]), f3 = __half22float2(h2[3]);
+    reinterpret_cast<float4 *>(y)[2 * i + 0] = make_float4(f0.x, f0.y, f1.x, f1.y);
+    reinterpret_cast<float4 *>(y)[2 * i + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
+}
+void h_to_f32(const __half * x, float * y, int64_t n, cudaStream_t s) {
+    if (n <= 0) return;
+    if ((n & 7) == 0 && (uintptr_t(x) & 15) == 0 && (uintptr_t(y) & 15) == 0) {
+        const int64_t n8 = n >> 3;
+        h_to_f32_v8_k<<<unsigned((n8 + 255) / 256), 256, 0, s>>>(x, y, n8);
+        return;
+    }
+    h_to_f32_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n);
+}
+
 }  // namespace tqllm_cuda

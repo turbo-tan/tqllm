@@ -6,6 +6,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### New
+- **Qwen4-35B CUDA prefill: GPU-staged MoE pass scatter and 128-bit vectorized `h_to_f32` conversion.** Moves expert pass routing/scatter and refill counting to the GPU (`mmq_build_staged_passes`, `sync_refill_counts`) on borrowed layers up to 8,192 tokens, eliminating the per-layer device-to-host sync when streaming experts from staging, and vectorizes `h_to_f32` into 8-half loads/stores when 16-byte aligned (moving it to `qwen4exp_volta.cu`). Keeps `4/4` `--exact on` greedy output parity with `main` and passes targeted MMQ, GDN, and prefill ctests.
 - **Qwen4-35B on a Mac: faster MXFP4 decoding across all prompt lengths.** Packs E8M0 scales as 1 byte on NAX matrices, decodes Hyper-Connections in native FP16 after normalizing once per stream, and splits exact attention across 16 threadgroups with shared QK^T weights. On M5 Pro 48 GB (5-repeat medians): short code 191.3 -> 195.4 tok/s (+2.1%), short chat 133.3 -> 135.2 tok/s (+1.4%), 8K 152.1 -> 153.9 tok/s (+1.2%); 4K 243.2 -> 247.0, 32K 197.8 -> 199.8, 64K 194.4 -> 197.3 tok/s; peak memory stays 24.0 GB and greedy output is identical.
 - **`--kv-unified` works with Qwen4-35B-A3B files too:** with `--np N` all users share one `--context`, so one long chat fits beside
   several short ones. Each engine now says itself whether it can do this; the check no longer looks at the file name.

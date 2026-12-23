@@ -1720,6 +1720,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                         if (slots_.size() == 1) (void) banks().regrow(rk, skip);
                     }
                 }
+                if (S().model_) S().model_->sync_refill_counts(*f_.cache);
                 const bool pending_catchup = host_res && !kv_inline && need_mtp && head && f_.mtp_cache;
                 refill_borrowed(pending_catchup);
                 tail_refilled = !pending_catchup;
@@ -1883,6 +1884,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     }
     if (S().model_) S().model_->make_host_kv_gathers();  // decode's host K/V gathers, before the refill below takes the memory
     stamp("before the bank refill"); if (tqllm::debug_on("mem")) ledger("before the bank refill");
+    if (S().model_) S().model_->sync_refill_counts(*f_.cache);
     refill_borrowed(); f_.cp->rt.trim_below = SIZE_MAX;
     stamp("banks refilled");
     // a rank done before the last one: every queued expert now, on the drip stream, before it waits for the others below

@@ -63,6 +63,8 @@ inline int mmq_device_tiles_bound(int total_assigns, int slots, int jb) {
 }
 void mmq_build_resident_pass(const int * routed, int total_assigns, const int * slot_of, int experts,
                              int cap, int * counts, int * groups, cudaStream_t);
+void mmq_build_staged_passes(const int * routed, int total_assigns, int tail_start, int experts,
+                             int stage_k, int cap, int * idx_out, int * cnt_out, int * tail_out, cudaStream_t);
 void mmq_build_tiles_device(const int * counts, int slots, int jb, int2 * tiles, int tiles_bound, cudaStream_t);
 size_t mmq_warm();  // load the MMQ kernels now; returns the device bytes it cost
 bool mmq_supports(int fmt, int k);
