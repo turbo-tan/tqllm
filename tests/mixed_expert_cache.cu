@@ -32,6 +32,7 @@ template<class T> struct Device {
     }
     std::vector<T> get(size_t n) { std::vector<T> x(n); check(cudaMemcpy(x.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return x; }
 };
+#include "expert_regrow_checks.hpp"
 struct FaultingExpertLoader final : WeightFormat {
     std::unique_ptr<WeightFormat> base;
     const char * fail_on = nullptr;
@@ -1343,6 +1344,7 @@ static void run() {
         require(s.bank_gen(0) > gen0 && s.bank_gen(1) == gen1, "bank_gen increments per-layer without invalidating peer layers");
         std::puts("regrow after shrink_to_free: every bank back at the plan's target PASS");
     }
+    run_expert_regrow_checks(source, layers, experts, slots, hidden, ff, budget);
     {   // decode-time growth after a long prompt (10-28: 3.6 GB of VRAM stayed idle in a 128K decode at 133 slots / layer
         // while Strata held ~172): every bank grows into the free memory, keeps its experts, and takes the layer's most routed
         // missing experts into the new slots
