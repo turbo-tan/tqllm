@@ -777,7 +777,7 @@ static void tune_impl(const uint8_t * w4, const __half2 * sm, int rows, int k, c
         const int cols = ci == 0 ? 1 : 8;
         int best = 1;
         float best_ms = 1e30f;
-        for (int mt : {1, 2, 4, 5}) {  // 5: MT 1 with prefetch
+        for (int mt : {1, 2, 4, 5, 11, 12}) {  // 5: MT 1 with prefetch; 11/12: NW=4 MT 1/2 (non-exact)
             for (int i = 0; i < 3; ++i) u4h_launch<__nv_bfloat16, FMT, DT>(w4, sm, x, y, rows, k, cols, s, mt);
             const float ms = timed_cold([&] { u4h_launch<__nv_bfloat16, FMT, DT>(w4, sm, x, y, rows, k, cols, s, mt); }, 12, s);
             if (ms < best_ms * 0.98f) best_ms = ms, best = mt;

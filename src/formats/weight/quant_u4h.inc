@@ -609,7 +609,8 @@ __global__ void __launch_bounds__(NW * 32, NW == 2 ? 12 : NW == 4 ? 6 : (GROUPED
     // NT tiles of 8 columns share each decoded weight fragment; MT row tiles of 16 per CTA share each activation load
     // (per row the k split, MMA order and 8-warp reduction do not depend on MT: bit-identical results)
     constexpr int NT = (NCOL + 7) / 8;
-    __shared__ float red[NW][32][4 * NT];
+    constexpr bool PAR_RED = (MT > 1) && (NT > 1) && (MT * NT <= NW) && (sizeof(float) * MT * NW * 32 * 4 * NT <= 16384);
+    __shared__ float red[PAR_RED ? MT : 1][NW][32][4 * NT];
     // grids up to 8 KB are staged in shared memory once per CTA; IQ1_S's 16 KB grid is read through L1 instead (staging
     // it cost each 16-row CTA as many bytes as its weights: MiniMax IQ1_S experts ran at ~150 GB/s on a GB10). Same values.
     constexpr bool GRID_SMEM = ud_grid_words(FMT) <= 2048;
@@ -725,20 +726,20 @@ __global__ void __launch_bounds__(NW * 32, NW == 2 ? 12 : NW == 4 ? 6 : (GROUPED
         if constexpr (std::is_same_v<OUT, float>) y[i] = v2;
         else y[i] = __float2bfloat16_rn(v2);
     };
+    if constexpr (PAR_RED) {
 #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        if (m) __syncthreads();
+        for (int m = 0; m < MT; ++m)
 #pragma unroll
-        for (int tt = 0; tt < NT; ++tt)
+            for (int tt = 0; tt < NT; ++tt)
 #pragma unroll
-            for (int i = 0; i < 4; ++i) red[warp][lane][4 * tt + i] = c[m][tt][i];
+                for (int i = 0; i < 4; ++i) red[m][warp][lane][4 * tt + i] = c[m][tt][i];
         __syncthreads();
-        if (warp < NT) {
-            const int tt = warp;
+        if (warp < MT * NT) {
+            const int m = warp / NT, tt = warp % NT;
             float v[4] = {0.f, 0.f, 0.f, 0.f};
             for (int w2 = 0; w2 < NW; ++w2)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) v[i] += red[w2][lane][4 * tt + i];
+                for (int i = 0; i < 4; ++i) v[i] += red[m][w2][lane][4 * tt + i];
             const int n0 = 8 * tt + 2 * t, n1 = n0 + 1, r = row0 + 16 * m + g;
             const int64_t o0 = DEDUP ? (n0 < nc ? dmap[2 + tqllm_cuda::kDedupCols + n0] : 0) : n0, o1 = DEDUP ? (n1 < nc ? dmap[2 + tqllm_cuda::kDedupCols + n1] : 0) : n1;
             if (r < rows) {
@@ -750,6 +751,33 @@ __global__ void __launch_bounds__(NW * 32, NW == 2 ? 12 : NW == 4 ? 6 : (GROUPED
                 if (n1 < nc) put(o1 * ld + r + 8, v[3]);
             }
         }
+    } else {
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+        if (m) __syncthreads();
+#pragma unroll
+        for (int tt = 0; tt < NT; ++tt)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) red[0][warp][lane][4 * tt + i] = c[m][tt][i];
+        __syncthreads();
+        if (warp < NT) {
+            const int tt = warp;
+            float v[4] = {0.f, 0.f, 0.f, 0.f};
+            for (int w2 = 0; w2 < NW; ++w2)
+#pragma unroll
+                for (int i = 0; i < 4; ++i) v[i] += red[0][w2][lane][4 * tt + i];
+            const int n0 = 8 * tt + 2 * t, n1 = n0 + 1, r = row0 + 16 * m + g;
+            const int64_t o0 = DEDUP ? (n0 < nc ? dmap[2 + tqllm_cuda::kDedupCols + n0] : 0) : n0, o1 = DEDUP ? (n1 < nc ? dmap[2 + tqllm_cuda::kDedupCols + n1] : 0) : n1;
+            if (r < rows) {
+                if (n0 < nc) put(o0 * ld + r, v[0]);
+                if (n1 < nc) put(o1 * ld + r, v[1]);
+            }
+            if (r + 8 < rows) {
+                if (n0 < nc) put(o0 * ld + r + 8, v[2]);
+                if (n1 < nc) put(o1 * ld + r + 8, v[3]);
+            }
+        }
+    }
     }
     if constexpr (!DEDUP) break;
     }

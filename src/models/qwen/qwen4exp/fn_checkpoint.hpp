@@ -655,8 +655,9 @@ public:
              !ends_with("ffn_gate_shexp.weight") && !ends_with("ffn_up_shexp.weight") &&
              !ends_with("down_inject.weight"));
         const bool i8h_untiled = slot.m.fmt && slot.m.fmt->u4h_id() == 15 &&
-                                 (tqllm::device_caps().cc < 120 || rows < 256 ||
+                                 (tqllm::device_caps().cc < 80 || rows < 256 ||
                                   name.find("shexp") != std::string::npos || name.find("hc_") != std::string::npos);
+        if (exact_f32()) tqllm_cuda::u4h_force_nw8().store(true, std::memory_order_relaxed);
         if (resident && tile_ok && !i8h_untiled) tqllm::tile_dense(slot.m);  // K6 / K5 / I8H: tiled loads, same bits
     }
     void preload_a8_mats() const;
@@ -1533,10 +1534,17 @@ public:
     bool batch_fp8_active(int tokens) const {
         return rt.block_seqs > 1 && batch_fp8_min() > 0 && tokens >= batch_fp8_min();
     }
+    bool decode_mma_tokens_ok(int tokens) const {
+        if (tokens < 1) return false;
+        if (rt.block_seqs > 1) return true;
+        const int lim = (!run.exact && tqllm::has_mma_m16n8()) ? 16 : 8;
+        return tokens <= lim && (run.tune.dense_min <= 0 || tokens < run.tune.dense_min);
+    }
     bool project_i8h_swiglu(const std::string & gate_name, const std::string & up_name, const float * input,
                             float * out, __half * out_h, int cols, int rows, int tokens) const {
-        if (!resident || exact_f32() || cpu_q8_projection || tokens < 1 || (tokens > 8 && rt.block_seqs <= 1) || batch_fp8_active(tokens) || cols % 64) return false;
-        const bool use_mma = tqllm::has_mma_m16n8() && (rows > 1024 || cols > 2048);
+        if (!resident || exact_f32() || cpu_q8_projection || !decode_mma_tokens_ok(tokens) || batch_fp8_active(tokens) || cols % 64) return false;
+        const bool use_mma = tqllm::flashnext::i8h_use_mma(
+            run.exact, tqllm::has_mma_m16n8(), rows > 1024 || cols > 2048, (rows >= 256 && cols >= 2048) ? tokens : 0, 8);
         const auto & tg = file(gate_name).file().tensors.at(gate_name);
         const auto & tu = file(up_name).file().tensors.at(up_name);
         if (tg.type != GGML_Q8_0 || tu.type != GGML_Q8_0) return false;
@@ -1567,9 +1575,9 @@ public:
     // Fused down_inject Q8_0 matvec + split to FP16 lowh [n][lr] and F32 inject [n][streams] (1..8 tokens).
     bool project_i8h_split(const std::string & name, const __half * xp, __half * lowh, float * inject,
                            int cols, int lr, int streams, int tokens) const {
-        if (!resident || exact_f32() || cpu_q8_projection || tokens < 1 || (tokens > 8 && rt.block_seqs <= 1) || cols % 64) return false;
-        const bool use_mma = tqllm::has_mma_m16n8() && (lr + streams > 512);
-        if (use_mma && (lr + streams > 1024 || cols < 2048)) return false;
+        if (!resident || exact_f32() || cpu_q8_projection || !decode_mma_tokens_ok(tokens) || cols % 64) return false;
+        const bool use_mma = tqllm::flashnext::i8h_use_mma(
+            run.exact, tqllm::has_mma_m16n8() && cols >= 2048 && (lr + streams) <= 1024, (lr + streams) > 512, tokens, 32);
         const auto & t = file(name).file().tensors.at(name);
         if (t.type != GGML_Q8_0 || t.ne != std::vector<uint64_t>{uint64_t(cols), uint64_t(lr + streams)}) return false;
         auto & r = resident_[name]; if (!r) r = std::make_unique<Resident>();

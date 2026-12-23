@@ -48,6 +48,17 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
     if (mt < 0 && ncols <= 8) {
         mt = u4h_tuned_lookup<FMT + (DT ? 64 : 0)>(rows, k, ncols);
     }
+    if (mt >= 11 && u4h_force_nw8().load(std::memory_order_relaxed)) {
+        mt = (mt == 12 ? 2 : 1);
+    }
+    if (ncols <= 8 && mt == 11) {  // NW=4, MT=1 (non-exact: better SM occupancy on 2048/4096 rows)
+        u4h_matvec_k<8, OUT, 1, FMT, 0, false, 1, DT, 4><<<(rows + 15) / 16, 128, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        return;
+    }
+    if (ncols <= 8 && mt == 12) {  // NW=4, MT=2 (non-exact)
+        u4h_matvec_k<8, OUT, 2, FMT, 0, false, 1, DT, 4><<<(rows + 31) / 32, 128, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+        return;
+    }
     if (ncols <= 8 && mt == 5) {  // MT 1 with prefetch
         u4h_matvec_k<8, OUT, 1, FMT, 1, false, 1, DT><<<(rows + 15) / 16, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
         return;
@@ -86,8 +97,15 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
         default:
             if (ncols > 8 && ncols <= 16) {
                 // 9..16 columns: shared activation loads pay off (3090: head 248320 x 5120 MT 1 / 2 / 4 = 1478 / 1156 /
-                // 982 us, 5120 x 17408 116 / 81 / 93 us)
-                if (mt < 0) mt = rows >= 65536 ? 4 : 2;
+                // 982 us, 5120 x 17408 116 / 81 / 93 us; 8192x2048 DT NW=4 MT=2 beats NW=8 on K5T/I8HT)
+                if (mt < 0) mt = rows >= 65536 ? 4 : (rows >= 4096 ? 2 : 1);
+                if constexpr (DT && (FMT == 6 || FMT == 15)) {
+                    if (mt == 2 && rows >= 8192 && !u4h_force_nw8().load(std::memory_order_relaxed)) {
+                        tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<16, OUT, 2, FMT, 0, false, 1, DT, 4>), 128);
+                        u4h_matvec_k<16, OUT, 2, FMT, 0, false, 1, DT, 4><<<(rows + 31) / 32, 128, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+                        return;
+                    }
+                }
                 if (mt >= 4) tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<16, OUT, 4, FMT, 0, false, 1, DT>), 256);
                 else if (mt == 2) tqllm_dev::prefer_l1(reinterpret_cast<const void *>(u4h_matvec_k<16, OUT, 2, FMT, 0, false, 1, DT>), 256);
                 if (mt >= 4) u4h_matvec_k<16, OUT, 4, FMT, 0, false, 1, DT><<<(rows + 63) / 64, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
@@ -97,7 +115,7 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
             else if (ncols > 16 && ncols <= 24) u4h_matvec_k<24, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             // 25-32 columns (np 8 x 4-row blocks): two row tiles per block from 2048 rows halve the activation re-reads
             // (GB10 IQ4_XS 2560 -> 10240 133 -> 108 us, 12288 rows 164 -> 125); short matrices keep one (640 rows 12 -> 16)
-            else if (ncols > 24 && ncols <= 32 && rows >= 2048) u4h_matvec_k<32, OUT, 2, FMT, 0, false, 1, DT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            else if (ncols > 24 && ncols <= 32 && rows >= 4096) u4h_matvec_k<32, OUT, 2, FMT, 0, false, 1, DT><<<(rows + 31) / 32, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             else if (ncols > 24 && ncols <= 32) u4h_matvec_k<32, OUT, 1, FMT, 0, false, 1, DT><<<grid, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             // 33-64 columns (np 16 x 3-4 rows): two 32-column blocks per row block, side by side in the grid, so the weight rows
             // come from DRAM once instead of once per 32-column launch
@@ -113,7 +131,7 @@ void u4h_launch(const uint8_t * w4, const __half2 * sm, const __half * xh, OUT *
                                                  std::min(128, ncols - c0), s, mt, rid, int(ld));
                 }
             }
-            else if (ncols > 32 && ncols <= 64 && rows >= 2048) u4h_matvec_k<32, OUT, 2, FMT, 0, false, 2, DT><<<(rows + 31) / 32 * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
+            else if (ncols > 32 && ncols <= 64 && rows >= 4096) u4h_matvec_k<32, OUT, 2, FMT, 0, false, 2, DT><<<(rows + 31) / 32 * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             else if (ncols > 32 && ncols <= 64) u4h_matvec_k<32, OUT, 1, FMT, 0, false, 2, DT><<<grid * 2, 256, 0, s>>>(w4, sm, xh, y, rows, k, ncols, rid, ldy);
             else {
                 const int64_t ld = ldy ? ldy : rows;

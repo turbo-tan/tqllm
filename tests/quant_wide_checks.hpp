@@ -1,6 +1,8 @@
 #pragma once
 
 #include "quant_kernels.cuh"
+#include "models/qwen/qwen4exp/decode_rules.hpp"
+#include "weight_format.hpp"
 #include <cuda_fp16.h>
 #include <algorithm>
 #include <cmath>
@@ -20,8 +22,8 @@ inline std::vector<T> copy_to_host(const T * d, size_t n) {
 }
 
 inline void run_i8h_wide_checks(int & failures) {
-    {   // Check i8h_mma_split_k4 and i8h_mma_swiglu against non-MMA references
-        const int lr = 256, st = 4, rows = lr + st, cols = 8192, nc = 8;
+    {
+        const int lr = 256, st = 4, rows = lr + st, cols = 8192, nc = 16;
         std::vector<int8_t> hw(size_t(rows) * cols); std::vector<__half> hsc(size_t(rows) * (cols / 16)), hx(size_t(nc) * cols);
         std::mt19937 g(99);
         for (size_t i = 0; i < hw.size(); ++i) hw[i] = int8_t((g() % 11) - 5);
@@ -34,29 +36,57 @@ inline void run_i8h_wide_checks(int & failures) {
         cudaMemcpy(dw, hw.data(), hw.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(dsc, hsc.data(), hsc.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
-        tqllm_cuda::i8h_matvec_fast_split(dw, dsc, dx, dl0, di0, lr, st, cols, nc, nullptr);
-        tqllm_cuda::i8h_mma_split_k4(dw, dsc, dx, dl1, di1, lr, st, cols, nc, nullptr);
-        auto a0 = copy_to_host(dl0, size_t(nc) * lr), a1 = copy_to_host(dl1, size_t(nc) * lr);
-        auto b0 = copy_to_host(di0, size_t(nc) * st), b1 = copy_to_host(di1, size_t(nc) * st);
-        float max_l = 0.f, max_i = 0.f;
-        for (size_t i = 0; i < a0.size(); ++i) max_l = std::max(max_l, std::fabs(__half2float(a0[i]) - __half2float(a1[i])));
-        for (size_t i = 0; i < b0.size(); ++i) max_i = std::max(max_i, std::fabs(b0[i] - b1[i]));
-        for (int c = 0; c < nc; ++c) {
-            tqllm_cuda::i8h_matvec_fast_split(dw, dsc, dx + size_t(c) * cols, dl0, di0, lr, st, cols, 1, nullptr);
-            auto l1 = copy_to_host(dl0, lr); auto i1 = copy_to_host(di0, st);
-            if (std::memcmp(l1.data(), a0.data() + size_t(c) * lr, size_t(lr) * sizeof(__half)) != 0 ||
-                std::memcmp(i1.data(), b0.data() + size_t(c) * st, size_t(st) * sizeof(float)) != 0) ++failures;
-            tqllm_cuda::i8h_mma_split_k4(dw, dsc, dx + size_t(c) * cols, dl1, di1, lr, st, cols, 1, nullptr);
-            auto m1 = copy_to_host(dl1, lr); auto mi1 = copy_to_host(di1, st);
-            if (std::memcmp(m1.data(), a1.data() + size_t(c) * lr, size_t(lr) * sizeof(__half)) != 0 ||
-                std::memcmp(mi1.data(), b1.data() + size_t(c) * st, size_t(st) * sizeof(float)) != 0) ++failures;
+        for (int test_nc : {8, 12, 16}) {
+            tqllm_cuda::i8h_matvec_fast_split(dw, dsc, dx, dl0, di0, lr, st, cols, test_nc, nullptr);
+            auto a0 = copy_to_host(dl0, size_t(test_nc) * lr); auto b0 = copy_to_host(di0, size_t(test_nc) * st);
+            for (int c = 0; c < test_nc; ++c) {
+                tqllm_cuda::i8h_matvec_fast_split(dw, dsc, dx + size_t(c) * cols, dl1, di1, lr, st, cols, 1, nullptr);
+                auto l1 = copy_to_host(dl1, lr); auto i1 = copy_to_host(di1, st);
+                if (std::memcmp(l1.data(), a0.data() + size_t(c) * lr, size_t(lr) * sizeof(__half)) != 0 ||
+                    std::memcmp(i1.data(), b0.data() + size_t(c) * st, size_t(st) * sizeof(float)) != 0) ++failures;
+            }
         }
-        if (max_l > 5e-3f || max_i > 5e-3f) ++failures;
-        std::printf("i8h_mma_split_k4 check: max_l=%.2e max_i=%.2e %s\n", max_l, max_i, (max_l <= 5e-3f && max_i <= 5e-3f) ? "OK" : "FAIL");
+        for (int mma_nc : {8, 9, 12, 16}) {
+            tqllm_cuda::i8h_matvec_fast_split(dw, dsc, dx, dl0, di0, lr, st, cols, mma_nc, nullptr);
+            tqllm_cuda::i8h_mma_split_k4(dw, dsc, dx, dl1, di1, lr, st, cols, mma_nc, nullptr);
+            auto a0 = copy_to_host(dl0, size_t(mma_nc) * lr), a1 = copy_to_host(dl1, size_t(mma_nc) * lr);
+            auto b0 = copy_to_host(di0, size_t(mma_nc) * st), b1 = copy_to_host(di1, size_t(mma_nc) * st);
+            float max_l = 0.f, max_i = 0.f;
+            for (size_t i = 0; i < a0.size(); ++i) max_l = std::max(max_l, std::fabs(__half2float(a0[i]) - __half2float(a1[i])));
+            for (size_t i = 0; i < b0.size(); ++i) max_i = std::max(max_i, std::fabs(b0[i] - b1[i]));
+            for (int c = 0; c < mma_nc; ++c) {
+                tqllm_cuda::i8h_mma_split_k4(dw, dsc, dx + size_t(c) * cols, dl1, di1, lr, st, cols, 1, nullptr);
+                auto m1 = copy_to_host(dl1, lr); auto mi1 = copy_to_host(di1, st);
+                if (std::memcmp(m1.data(), a1.data() + size_t(c) * lr, size_t(lr) * sizeof(__half)) != 0 ||
+                    std::memcmp(mi1.data(), b1.data() + size_t(c) * st, size_t(st) * sizeof(float)) != 0) ++failures;
+            }
+            if (max_l > 5e-3f || max_i > 5e-3f) ++failures;
+            std::printf("i8h_mma_split_k4 nc=%d check: max_l=%.2e max_i=%.2e %s\n", mma_nc, max_l, max_i,
+                        (max_l <= 5e-3f && max_i <= 5e-3f && !failures) ? "OK" : "FAIL");
+        }
+        {
+            // Real-row exactness check: same 3 rows inside a 3-row vs 4-row down_inject step must be bit-identical.
+            auto run_split_rule = [&](int toks, __half * dl, float * di) {
+                const bool mma = tqllm::flashnext::i8h_use_mma(true, true, (lr + st) > 512, toks, 32);
+                const auto k = tqllm::flashnext::i8h_kernel(mma, true, toks, cols);
+                if (k == tqllm::flashnext::I8hKernel::Mma)
+                    tqllm_cuda::i8h_mma_split_k4(dw, dsc, dx, dl, di, lr, st, cols, toks, nullptr);
+                else
+                    tqllm_cuda::i8h_matvec_fast_split(dw, dsc, dx, dl, di, lr, st, cols, toks, nullptr);
+            };
+            run_split_rule(3, dl0, di0);
+            run_split_rule(4, dl1, di1);
+            auto l3 = copy_to_host(dl0, size_t(3) * lr), l4 = copy_to_host(dl1, size_t(4) * lr);
+            auto i3 = copy_to_host(di0, size_t(3) * st), i4 = copy_to_host(di1, size_t(4) * st);
+            const bool eq = std::memcmp(l3.data(), l4.data(), size_t(3) * lr * sizeof(__half)) == 0 &&
+                            std::memcmp(i3.data(), i4.data(), size_t(3) * st * sizeof(float)) == 0;
+            if (!eq) ++failures;
+            std::printf("i8h down_inject exact 3-vs-4 row parity: %s\n", eq ? "OK" : "FAIL");
+        }
         cudaFree(dw); cudaFree(dsc); cudaFree(dx); cudaFree(dl0); cudaFree(dl1); cudaFree(di0); cudaFree(di1);
     }
     {
-        const int rows = 512, cols = 2048, nc = 8;
+        const int rows = 512, cols = 2048, nc = 24;
         std::vector<int8_t> hwg(size_t(rows) * cols), hwu(size_t(rows) * cols);
         std::vector<__half> hsg(size_t(rows) * (cols / 16)), hsu(size_t(rows) * (cols / 16)), hx(size_t(nc) * cols);
         std::mt19937 g(101);
@@ -71,25 +101,126 @@ inline void run_i8h_wide_checks(int & failures) {
         cudaMemcpy(dwg, hwg.data(), hwg.size(), cudaMemcpyHostToDevice); cudaMemcpy(dwu, hwu.data(), hwu.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(dsg, hsg.data(), hsg.size() * 2, cudaMemcpyHostToDevice); cudaMemcpy(dsu, hsu.data(), hsu.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dx, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
-        tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, dx, dy0, dh0, rows, cols, nc, nullptr);
-        tqllm_cuda::i8h_mma_swiglu(dwg, dsg, dwu, dsu, dx, dy1, dh1, rows, cols, nc, nullptr);
-        auto y0 = copy_to_host(dy0, size_t(nc) * rows), y1 = copy_to_host(dy1, size_t(nc) * rows);
-        auto h0 = copy_to_host(dh0, size_t(nc) * rows), h1 = copy_to_host(dh1, size_t(nc) * rows);
-        float max_y = 0.f;
-        for (size_t i = 0; i < y0.size(); ++i) max_y = std::max(max_y, std::fabs(y0[i] - y1[i]));
-        for (int c = 0; c < nc; ++c) {
-            tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, dx + size_t(c) * cols, dy0, dh0, rows, cols, 1, nullptr);
-            auto s0 = copy_to_host(dy0, rows); auto sh0 = copy_to_host(dh0, rows);
-            if (std::memcmp(s0.data(), y0.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) != 0 ||
-                std::memcmp(sh0.data(), h0.data() + size_t(c) * rows, size_t(rows) * sizeof(__half)) != 0) ++failures;
-            tqllm_cuda::i8h_mma_swiglu(dwg, dsg, dwu, dsu, dx + size_t(c) * cols, dy1, dh1, rows, cols, 1, nullptr);
-            auto s1 = copy_to_host(dy1, rows); auto sh1 = copy_to_host(dh1, rows);
-            if (std::memcmp(s1.data(), y1.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) != 0 ||
-                std::memcmp(sh1.data(), h1.data() + size_t(c) * rows, size_t(rows) * sizeof(__half)) != 0) ++failures;
+        for (int test_nc : {8, 9, 12, 16}) {
+            tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, dx, dy0, dh0, rows, cols, test_nc, nullptr);
+            auto y0 = copy_to_host(dy0, size_t(test_nc) * rows); auto h0 = copy_to_host(dh0, size_t(test_nc) * rows);
+            for (int c = 0; c < test_nc; ++c) {
+                tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, dx + size_t(c) * cols, dy1, dh1, rows, cols, 1, nullptr);
+                auto s0 = copy_to_host(dy1, rows); auto sh0 = copy_to_host(dh1, rows);
+                if (std::memcmp(s0.data(), y0.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) != 0 ||
+                    std::memcmp(sh0.data(), h0.data() + size_t(c) * rows, size_t(rows) * sizeof(__half)) != 0) ++failures;
+            }
+            tqllm_cuda::i8h_mma_pair(dwg, dsg, dwu, dsu, dx, dy0, dy1, rows, cols, test_nc, nullptr);
+            auto pa = copy_to_host(dy0, size_t(test_nc) * rows); auto pb = copy_to_host(dy1, size_t(test_nc) * rows);
+            for (int c = 0; c < test_nc; ++c) {
+                float * ya1, * yb1; cudaMalloc(&ya1, rows * 4); cudaMalloc(&yb1, rows * 4);
+                tqllm_cuda::i8h_mma_pair(dwg, dsg, dwu, dsu, dx + size_t(c) * cols, ya1, yb1, rows, cols, 1, nullptr);
+                auto sa = copy_to_host(ya1, rows); auto sb = copy_to_host(yb1, rows);
+                if (std::memcmp(sa.data(), pa.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) != 0 ||
+                    std::memcmp(sb.data(), pb.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) != 0) ++failures;
+                cudaFree(ya1); cudaFree(yb1);
+            }
         }
-        if (max_y > 5e-3f) ++failures;
-        std::printf("i8h_mma_swiglu check: max_y=%.2e %s\n", max_y, max_y <= 5e-3f ? "OK" : "FAIL");
+        for (int mma_nc : {8, 9, 12, 16, 20, 24}) {
+            tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, dx, dy0, dh0, rows, cols, mma_nc, nullptr);
+            tqllm_cuda::i8h_mma_swiglu(dwg, dsg, dwu, dsu, dx, dy1, dh1, rows, cols, mma_nc, nullptr);
+            auto y0 = copy_to_host(dy0, size_t(mma_nc) * rows), y1 = copy_to_host(dy1, size_t(mma_nc) * rows);
+            auto h1 = copy_to_host(dh1, size_t(mma_nc) * rows);
+            float max_y = 0.f;
+            for (size_t i = 0; i < y0.size(); ++i) max_y = std::max(max_y, std::fabs(y0[i] - y1[i]));
+            for (int c = 0; c < mma_nc; ++c) {
+                tqllm_cuda::i8h_mma_swiglu(dwg, dsg, dwu, dsu, dx + size_t(c) * cols, dy1, dh1, rows, cols, 1, nullptr);
+                auto s1 = copy_to_host(dy1, rows); auto sh1 = copy_to_host(dh1, rows);
+                if (std::memcmp(s1.data(), y1.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) != 0 ||
+                    std::memcmp(sh1.data(), h1.data() + size_t(c) * rows, size_t(rows) * sizeof(__half)) != 0) ++failures;
+            }
+            if (max_y > 5e-3f) ++failures;
+            std::printf("i8h_mma_swiglu + pair nc=%d check: max_y=%.2e %s\n", mma_nc, max_y, (max_y <= 5e-3f && !failures) ? "OK" : "FAIL");
+        }
+        {
+            // Real-row exactness check: same 3 rows inside a 3-row vs 4-row shared-expert step must be bit-identical.
+            auto run_shexp_rule = [&](int toks, float * dy, __half * dh) {
+                const bool mma = tqllm::flashnext::i8h_use_mma(true, true, rows > 1024 || cols > 2048,
+                                                               (rows >= 256 && cols >= 2048) ? toks : 0, 8);
+                const auto k = tqllm::flashnext::i8h_kernel(mma, true, toks, cols);
+                if (k == tqllm::flashnext::I8hKernel::Mma)
+                    tqllm_cuda::i8h_mma_swiglu(dwg, dsg, dwu, dsu, dx, dy, dh, rows, cols, toks, nullptr);
+                else
+                    tqllm_cuda::i8h_gate_up_swiglu(dwg, dsg, dwu, dsu, dx, dy, dh, rows, cols, toks, nullptr);
+            };
+            run_shexp_rule(3, dy0, dh0);
+            run_shexp_rule(4, dy1, dh1);
+            auto y3 = copy_to_host(dy0, size_t(3) * rows), y4 = copy_to_host(dy1, size_t(4) * rows);
+            auto h3 = copy_to_host(dh0, size_t(3) * rows), h4 = copy_to_host(dh1, size_t(4) * rows);
+            const bool eq = std::memcmp(y3.data(), y4.data(), size_t(3) * rows * sizeof(float)) == 0 &&
+                            std::memcmp(h3.data(), h4.data(), size_t(3) * rows * sizeof(__half)) == 0;
+            if (!eq) ++failures;
+            std::printf("i8h shared_expert exact 3-vs-4 row parity: %s\n", eq ? "OK" : "FAIL");
+        }
+        if (tqllm::weight_format(8) != nullptr) {
+            const auto * raw_g = reinterpret_cast<const uint8_t *>(dwg);
+            for (int test_nc : {9, 12, 16}) {
+                tqllm_cuda::u4h_pair_matvec_f32(15, false, raw_g, dsg, rows, dy0, raw_g, dsu, rows, dy1, dx, cols, test_nc, nullptr);
+                auto pa = copy_to_host(dy0, size_t(test_nc) * rows); auto pb = copy_to_host(dy1, size_t(test_nc) * rows);
+                float * ya1, * yb1; cudaMalloc(&ya1, rows * 4); cudaMalloc(&yb1, rows * 4);
+                for (int c = 0; c < test_nc; ++c) {
+                    tqllm_cuda::u4h_pair_matvec_f32(15, false, raw_g, dsg, rows, ya1, raw_g, dsu, rows, yb1, dx + size_t(c) * cols, cols, 1, nullptr);
+                    auto sa = copy_to_host(ya1, rows); auto sb = copy_to_host(yb1, rows);
+                    if (std::memcmp(sa.data(), pa.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) != 0 ||
+                        std::memcmp(sb.data(), pb.data() + size_t(c) * rows, size_t(rows) * sizeof(float)) != 0) ++failures;
+                }
+                cudaFree(ya1); cudaFree(yb1);
+            }
+            std::printf("u4h_pair_matvec_f32 nc=9,12,16 check: %s\n", failures ? "FAIL" : "OK");
+        }
         cudaFree(dwg); cudaFree(dwu); cudaFree(dsg); cudaFree(dsu); cudaFree(dx); cudaFree(dy0); cudaFree(dy1); cudaFree(dh0); cudaFree(dh1);
+    }
+    {
+        const int h = 2048, st = 4, lr = 256, nc = 16;
+        const auto * k6f = tqllm::weight_format(14);
+        if (k6f) {
+            std::vector<char> raw(size_t(st * h) * (lr / 256) * 210);
+            std::mt19937 g(77);
+            for (size_t i = 0; i < raw.size(); ++i) raw[i] = char(g() & 255);
+            for (size_t b = 0; b < size_t(st * h); ++b) {
+                const __half hd = __float2half(0.01f);
+                std::memcpy(&raw[b * 210 + 208], &hd, 2);
+            }
+            std::vector<void *> allocs;
+            tqllm::Mat m = k6f->load(raw, st * h, lr, [&](const void * p, size_t n) {
+                void * dp = nullptr; cudaMalloc(&dp, n); cudaMemcpy(dp, p, n, cudaMemcpyHostToDevice); allocs.push_back(dp); return static_cast<const void *>(dp);
+            }, nullptr);
+            std::vector<__half> hlow(size_t(nc) * lr);
+            std::vector<float> hrsx(size_t(nc) * st * h), hrs(size_t(nc) * st), hgam(size_t(st) * h);
+            for (auto & v : hlow) v = __float2half(0.05f * float(int(g() % 9) - 4));
+            for (auto & v : hrsx) v = 0.1f * float(int(g() % 7) - 3);
+            for (auto & v : hrs) v = 0.25f;
+            for (auto & v : hgam) v = 1.0f;
+            __half * dlow, * dmh0, * dmh1; float * drsx, * drs, * dgam, * dm0, * dm1;
+            cudaMalloc(&dlow, hlow.size() * 2); cudaMalloc(&drsx, hrsx.size() * 4);
+            cudaMalloc(&drs, hrs.size() * 4); cudaMalloc(&dgam, hgam.size() * 4);
+            cudaMalloc(&dm0, size_t(nc) * h * 4); cudaMalloc(&dm1, size_t(nc) * h * 4);
+            cudaMalloc(&dmh0, size_t(nc) * h * 2); cudaMalloc(&dmh1, size_t(nc) * h * 2);
+            cudaMemcpy(dlow, hlow.data(), hlow.size() * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(drsx, hrsx.data(), hrsx.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(drs, hrs.data(), hrs.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dgam, hgam.data(), hgam.size() * 4, cudaMemcpyHostToDevice);
+            for (int test_nc : {8, 9, 12, 16}) {
+                tqllm_cuda::k6_mma_hc_up_mix_rs(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), false,
+                                                 dlow, drsx, drs, dgam, dm0, dmh0, h, test_nc, nullptr);
+                auto y0 = copy_to_host(dm0, size_t(test_nc) * h); auto h0 = copy_to_host(dmh0, size_t(test_nc) * h);
+                for (int c = 0; c < test_nc; ++c) {
+                    tqllm_cuda::k6_mma_hc_up_mix_rs(static_cast<const uint8_t *>(m.p), static_cast<const uint8_t *>(m.aux), false,
+                                                     dlow + size_t(c) * lr, drsx + size_t(c) * st * h, drs + size_t(c) * st, dgam, dm1, dmh1, h, 1, nullptr);
+                    auto s1 = copy_to_host(dm1, h); auto sh1 = copy_to_host(dmh1, h);
+                    if (std::memcmp(s1.data(), y0.data() + size_t(c) * h, size_t(h) * 4) != 0 ||
+                        std::memcmp(sh1.data(), h0.data() + size_t(c) * h, size_t(h) * 2) != 0) ++failures;
+                }
+            }
+            std::printf("k6_mma_hc_up_mix_rs nc=8,12,16 check: %s\n", failures ? "FAIL" : "OK");
+            cudaFree(dlow); cudaFree(drsx); cudaFree(drs); cudaFree(dgam); cudaFree(dm0); cudaFree(dm1); cudaFree(dmh0); cudaFree(dmh1);
+            for (void * p : allocs) cudaFree(p);
+        }
     }
 }
 

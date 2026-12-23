@@ -442,11 +442,13 @@ void i8h_gate_up_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu,
     if (k % 64) throw std::invalid_argument("i8h_gate_up_swiglu: k must be a multiple of 64");
     if (ncols < 1) throw std::invalid_argument("i8h_gate_up_swiglu: ncols must be >= 1");
     const bool one_row = rows < 1024;
-    for (int c0 = 0; c0 < ncols; c0 += 8) {
-        const int nc = std::min(8, ncols - c0);
+    for (int c0 = 0; c0 < ncols;) {
+        const int rem = ncols - c0;
+        const int nc = (one_row && (rem == 12 || rem >= 16)) ? (rem == 12 ? 12 : 16) : std::min(8, rem);
         const __half * xc = xh + int64_t(c0) * k;
         float * yc = y + int64_t(c0) * rows;
         __half * yhc = yh ? yh + int64_t(c0) * rows : nullptr;
+        c0 += nc;
         if (!one_row && nc >= 3) {
             constexpr int R = 2;
             const int grid_r = (rows + 4 * R - 1) / (4 * R);
@@ -478,12 +480,14 @@ void i8h_gate_up_swiglu(const int8_t * wg, const __half * sg, const int8_t * wu,
             case 6: launch(std::integral_constant<int, 6>{}); break;
             case 7: launch(std::integral_constant<int, 7>{}); break;
             case 8: launch(std::integral_constant<int, 8>{}); break;
+            case 12: launch(std::integral_constant<int, 12>{}); break;
+            case 16: launch(std::integral_constant<int, 16>{}); break;
         }
     }
 }
 
 template <int N>
-__global__ void __launch_bounds__(128, 6) i8h_matvec_fast_split_k(
+__global__ void __launch_bounds__(128, N > 8 ? 4 : 6) i8h_matvec_fast_split_k(
     const int8_t * __restrict__ w8, const __half * __restrict__ sc, const __half * __restrict__ xh,
     __half * __restrict__ lowh, float * __restrict__ inject, int lr, int streams, int k) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -534,11 +538,13 @@ void i8h_matvec_fast_split(const int8_t * w8, const __half * sc, const __half * 
     if (k % 64) throw std::invalid_argument("i8h_matvec_fast_split: k must be a multiple of 64");
     if (ncols < 1) throw std::invalid_argument("i8h_matvec_fast_split: ncols must be >= 1");
     const int grid = lr + streams;
-    for (int c0 = 0; c0 < ncols; c0 += 8) {
-        const int nc = std::min(8, ncols - c0);
+    for (int c0 = 0; c0 < ncols;) {
+        const int rem = ncols - c0;
+        const int nc = (rem == 12 || rem >= 16) ? (rem == 12 ? 12 : 16) : std::min(8, rem);
         const __half * xc = xh + int64_t(c0) * k;
         __half * lc = lowh + int64_t(c0) * lr;
         float * ic = inject + int64_t(c0) * streams;
+        c0 += nc;
         switch (nc) {
             case 1: i8h_matvec_fast_split_k<1><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
             case 2: i8h_matvec_fast_split_k<2><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
@@ -548,6 +554,8 @@ void i8h_matvec_fast_split(const int8_t * w8, const __half * sc, const __half * 
             case 6: i8h_matvec_fast_split_k<6><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
             case 7: i8h_matvec_fast_split_k<7><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
             case 8: i8h_matvec_fast_split_k<8><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
+            case 12: i8h_matvec_fast_split_k<12><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
+            case 16: i8h_matvec_fast_split_k<16><<<grid, 128, 0, s>>>(w8, sc, xc, lc, ic, lr, streams, k); break;
         }
     }
 }
