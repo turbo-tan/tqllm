@@ -19,6 +19,7 @@
 #include "minimax_kernels.cuh"
 #include "minimax_memory.hpp"
 #include "minimax_spec.hpp"
+#include "spec_runner.hpp"
 #include "token_sampling.hpp"
 #include "moe_kernels.cuh"
 #include "tp_comm.hpp"
@@ -228,34 +229,54 @@ public:
         gen_.prefill_us = uint64_t(std::chrono::duration<double, std::micro>(gen_.t1 - t0).count());
         gen_.done = count == 0;
     }
+    // The pending token joins the reply when a step begins; end of sequence is part of the reply. One position stays free.
+    struct StepRule : spec::SpecRule {
+        static constexpr bool anchor_in_output = false, eos_in_output = true, accept_eos = true;
+        static constexpr size_t spare_context = 1;
+    };
+    struct StepOps {  // hooks of the shared runner (spec_runner.hpp); a plain step is a verify block of one row
+        MiniMaxEngine & e;
+        std::vector<uint32_t> next = {};  // the token after each row; sampled: only next[kept] counts
+        int kept = 0;                     // sampled: drafts the acceptance test kept
+        bool ends(uint32_t t) const { return t == e.eos_ && !e.ignore_eos_; }
+        void begin() {}
+        int depth() const { return e.gen_.adaptive ? minimax_draft_len(e.gen_.acc.rate(), e.gen_.d) : e.gen_.d; }
+        bool draft(int budget, spec::SpecBlock<> & b) {
+            const auto d = e.draft(b.tok[0], e.gen_.pos, budget);
+            b.append(d.begin(), d.begin() + std::min<ptrdiff_t>(budget, ptrdiff_t(d.size())));
+            return b.drafts() > 0;
+        }
+        void verify(spec::SpecBlock<> & b) {
+            next.resize(size_t(b.rows()));
+            e.run(b.tok.data(), b.rows(), e.gen_.pos, next.data());
+            if (!e.sampling()) return;  // sampled: next holds no greedy ids here; accept / resample against each row's distribution
+            std::vector<uint32_t> none;
+            kept = accept_drafts(b.tok.data() + 1, b.drafts(), [&](int i, const std::vector<uint32_t> &) { return e.dist(i); }, e.rng_,
+                                 next.data(), none, false);
+            for (int i = 0; i < kept; ++i) next[size_t(i)] = b.tok[size_t(i) + 1];
+        }
+        uint32_t plain(uint32_t anchor) {
+            spec::SpecBlock<> b;
+            b.start(anchor);
+            verify(b);
+            e.note_step(0, 0);
+            return next[0];
+        }
+        uint32_t target(const spec::SpecBlock<> &, int row, int) const { return next[size_t(row)]; }
+        void commit(const spec::SpecBlock<> & b, const spec::SpecWalk<> & w) { e.note_step(b.drafts(), w.accepted()); }
+        void emitted(const uint32_t *, size_t) {}
+    };
+    void note_step(int drafted, int kept) {
+        if (tqllm::debug_on("draft")) std::fprintf(stderr, "minimax draft pos %u drafted %d kept %d\n", gen_.pos, drafted, kept);
+        for (int j = 1; j <= drafted && j < int(gen_.dtry.size()); ++j) {
+            ++gen_.dtry[size_t(j)];
+            gen_.dacc[size_t(j)] += uint64_t(kept >= j);
+        }
+        gen_.acc.update(drafted, kept);
+    }
     bool spec_advance() override {
         if (gen_.done) return false;
-        const int dk = std::min<int>(gen_.adaptive ? minimax_draft_len(gen_.acc.rate(), gen_.d) : gen_.d, int(context_ - gen_.pos) - 1);
-        std::vector<uint32_t> blk(size_t(dk) + 1), v(size_t(dk) + 1);
-        blk[0] = gen_.tok;
-        if (dk > 0) { const auto pr = draft(gen_.tok, gen_.pos, dk); std::copy(pr.begin(), pr.end(), blk.begin() + 1); }
-        run(blk.data(), dk + 1, gen_.pos, v.data());
-        int k = 0;
-        if (sampling()) {  // v holds no greedy ids here: accept / resample against each column's distribution
-            std::vector<uint32_t> none;
-            k = accept_drafts(blk.data() + 1, dk, [&](int i, const std::vector<uint32_t> &) { return dist(i); }, rng_, v.data(), none, false);
-        } else {
-            while (k < dk && blk[size_t(k) + 1] == v[size_t(k)]) ++k;
-        }
-        for (int j = 0; j <= k && !gen_.done; ++j) {
-            gen_.out.push_back(blk[size_t(j)]);
-            if ((blk[size_t(j)] == eos_ && !ignore_eos_) || gen_.out.size() >= gen_.count) gen_.done = true;
-        }
-        if (tqllm::debug_on("draft")) std::fprintf(stderr, "minimax draft pos %u drafted %d kept %d\n", gen_.pos, dk, k);
-        ++gen_.steps; gen_.drafted += uint64_t(dk); gen_.accepted += uint64_t(k);
-        for (int j = 1; j <= dk && j < int(gen_.dtry.size()); ++j) {
-            ++gen_.dtry[size_t(j)];
-            gen_.dacc[size_t(j)] += uint64_t(k >= j);
-        }
-        gen_.acc.update(dk, k);
-        gen_.tok = v[size_t(k)];
-        gen_.pos += uint32_t(k + 1);
-        if (gen_.pos + 1 >= context_) gen_.done = true;
+        gen_.done = !runner_.advance({gen_.out, gen_.tok, gen_.pos, gen_.count, context_}, gen_.n, StepOps{*this});
         return !gen_.done;
     }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
@@ -283,12 +304,12 @@ public:
                                  (unsigned long long) gen_.dtry[j], double(gen_.dacc[j]) / double(gen_.dtry[j]));
                 }
             std::fprintf(stderr, " | kept/step %.2f steps %llu drafted %llu accepted %llu sums %llu/%llu\n",
-                         gen_.steps ? double(gen_.accepted) / double(gen_.steps) : 0.0,
-                         (unsigned long long) gen_.steps, (unsigned long long) gen_.drafted,
-                         (unsigned long long) gen_.accepted, (unsigned long long) as, (unsigned long long) ts);
+                         gen_.n.steps ? double(gen_.n.accepted) / double(gen_.n.steps) : 0.0,
+                         (unsigned long long) gen_.n.steps, (unsigned long long) gen_.n.drafted,
+                         (unsigned long long) gen_.n.accepted, (unsigned long long) as, (unsigned long long) ts);
         }
         if (stats) {
-            stats[0] = gen_.steps; stats[1] = gen_.drafted; stats[2] = gen_.accepted;
+            stats[0] = gen_.n.steps; stats[1] = gen_.n.drafted; stats[2] = gen_.n.accepted;
             stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - gen_.t1).count());
             stats[4] = gen_.prefill_us;
         }
@@ -516,9 +537,11 @@ private:
         // rate the scheduler uses hides the profile, and 4c (drafter quality) is a per-depth question: the tree row
         // (37413a0) showed depth is what pays, so the profile, not the mean, decides what a better drafter must fix.
         std::array<uint64_t, 16> dtry{}, dacc{};
-        uint64_t steps = 0, drafted = 0, accepted = 0, prefill_us = 0;
+        spec::SpecCounters n;
+        uint64_t prefill_us = 0;
         std::chrono::steady_clock::time_point t1;
     } gen_;
+    spec::SpecRunner<StepRule> runner_;
     Buf x_, xn_, xh_, qkv_, q_, k_, v_, att_, fo_, a_f_, act_, bfa_, scratch_h_, logits_, d_arg_, d_ids_, d_w_,
         ye_gu_, yd_, sh_, partial_;
     // gate and up outputs in ONE allocation (P * topk_ * eff_ rows each): a format that runs both routed matrices in one

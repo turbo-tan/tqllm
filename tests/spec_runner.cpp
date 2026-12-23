@@ -228,6 +228,36 @@ bool old_qwen(Run & r, bool & done) {
     return !done;
 }
 
+// MiniMax M3: the anchor joined the output after its forward, drafts were not limited by max_tokens, and a full context
+// dropped the pending token.
+struct MiniMaxRule : SpecRule { static constexpr bool anchor_in_output = false, eos_in_output = true, accept_eos = true; static constexpr size_t spare_context = 1; };
+bool old_minimax(Run & r) {
+    SpecBlock<> b;
+    b.start(r.pending);
+    const int most = std::min(r.m.c.width, int(r.capacity - r.pos) - 1);
+    if (most > 0) r.m.draft(r.m.read_to(b, 0), most, b);
+    const auto path = old_walk(r, b, false);
+    const uint32_t tail = r.m.next(r.m.read_to(b, path.back()));
+    bool done = false;
+    for (size_t j = 0; j < path.size() && !done; ++j) {
+        const uint32_t t = b.tok[size_t(path[j])];
+        r.out.push_back(t);
+        done = r.ends(t) || r.out.size() >= r.limit;
+    }
+    r.m.keep(b, path);
+    r.pos += uint32_t(path.size());
+    r.pending = tail;
+    return !done && r.pos + 1 < r.capacity;
+}
+
+// the texts agree; only an answer that fills the context may end one token apart
+void same_text(const Run & a, const Run & b, const std::string & what) {
+    const size_t n = std::min(a.out.size(), b.out.size());
+    expect(std::equal(a.out.begin(), a.out.begin() + long(n), b.out.begin()), what + ": output");
+    const bool full = std::max(a.pos, b.pos) + 2 >= a.capacity;
+    expect(a.out.size() == b.out.size() || (full && a.out.size() + b.out.size() == 2 * n + 1), what + ": length");
+}
+
 void compare(const Run & a, const Run & b, const std::string & what, bool counters = true, bool forwards = true) {
     expect(a.out == b.out, what + ": output");
     expect(a.m.held == b.m.held, what + ": model state");
@@ -269,6 +299,17 @@ void old_against_new() {
             compare(a, b, what + " nemochonk");
             expect(a.calls == b.calls, what + " nemochonk: the step that ends the answer says so");
             expect(b.emitted + 1 == b.out.size() || b.out.empty(), what + " nemochonk: every token reported once");
+        }
+        {
+            Run a = begin(c, limit, capacity, ignore, false, true), b = a;
+            while (old_minimax(a)) {}
+            run_new<MiniMaxRule>(b);
+            same_text(a, b, what + " minimax");
+            expect(b.out.size() >= a.out.size(), what + " minimax: no token lost");
+            Run p = begin(c, limit, capacity, ignore, false, true);
+            p.m.c.width = 0;
+            run_new<MiniMaxRule>(p);
+            expect(p.out == b.out, what + " minimax: text without drafts");
         }
         {   // no context limit here: Qwen4 sizes the answer before it starts
             Run a = begin(c, limit, 1000, ignore, true, true), b = a;
