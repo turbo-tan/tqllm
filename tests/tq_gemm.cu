@@ -1,6 +1,7 @@
 // tq4_gemm_h / tq4b3_gemm_h (prefill GEMM without an FP16 weight copy) against a host reference built from the
 // weights tq4_dequant_h / tq4b3_dequant_h write (the values the old dequant + cuBLAS path multiplied), and tqt_gemm_h the
 // same way. On every visible GPU: these kernels need more than 48 KB of shared memory, which each GPU has to opt in to.
+#include "core/device_caps.hpp"
 #include "quant_kernels.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
