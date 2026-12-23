@@ -351,6 +351,34 @@ int run_muse_qsa_case(const std::filesystem::path & dir) {
                         trees ? "trees" : "chains", (unsigned long long)stats[0], (unsigned long long)stats[2], (unsigned long long)stats[1]);
         }
     }
+    // --prompt-cache: the next message leaves the chat where the last answer began. The indexer goes back with it, also into the
+    // middle of a key block (4 n + 3 keys) that its ring no longer holds. The rows after it have the bits they have after a short
+    // answer. Few picks, so that one wrong block key changes them.
+    over = {64, 64};
+    for (const std::string & draft : {std::string(), drafter}) {
+        auto e = make_muse_engine_gguf(f, "", kContext, draft, "bf16", false, {}, {}, false, 1, 0, 4096);
+        e->set_prompt_cache(true);
+        e->set_ignore_eos(true);
+        for (const uint32_t n : {71u, 83u, 95u, 107u, 119u, 131u}) {
+            const auto first = prompt(n), second = prompt(n + 1);
+            std::vector<float> after[3];
+            const uint32_t answers[] = {2, 90, 4400};
+            for (int k = 0; k < 3; ++k) {
+                e->spec_abort(0);
+                e->spec_begin(first, answers[k], 0);
+                while (e->spec_advance()) {}
+                e->spec_finish(nullptr);
+                check(e->prefix_reuse(0, second) == n, "follow-up turn: " + std::to_string(n) + " tokens are kept");
+                e->spec_begin(second, 32, 0);
+                after[k] = rows(*e, n + 1, 8);
+            }
+            for (int k : {1, 2}) {
+                const float w = worst(after[0], after[k]);
+                check(w == 0.f, "follow-up turn at " + std::to_string(n) + " after an answer of " + std::to_string(answers[k]) + ": rows differ by " + std::to_string(w));
+            }
+        }
+    }
+    over = {-1, 4092};
     std::printf("muse_qsa: -> %s\n", fails ? "FAIL" : "PASS");
     return fails;
 }
