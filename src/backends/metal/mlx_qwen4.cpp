@@ -100,21 +100,12 @@ struct Qwen4::Impl {
             load_hf(path);
         }
         resize_layer_state();
-        auto gguf_nax = [](Qwen4Matrix& m) {
-            if (m.gguf) qwen4_maybe_nax(m);
-        };
+        auto gguf_nax = [](Qwen4Matrix& m) { if (m.gguf) qwen4_maybe_nax(m); };
         qwen4_maybe_nax(lm_head, false);
-        gguf_nax(out_hc_down);
-        gguf_nax(out_hc_up);
-        if (ple) {
-            gguf_nax(ple->key_proj);
-            gguf_nax(ple->value_proj);
-        }
-        if (mtp) {
-            gguf_nax(mtp->eh_proj);
-            gguf_nax(mtp->hc_head_down);
-            gguf_nax(mtp->hc_head_up);
-        }
+        qwen4_maybe_nax(out_hc_down, out_hc_down.gguf.has_value());
+        qwen4_maybe_nax(out_hc_up, out_hc_up.gguf.has_value());
+        if (ple) { qwen4_maybe_nax(ple->key_proj); qwen4_maybe_nax(ple->value_proj); }
+        if (mtp) { gguf_nax(mtp->eh_proj); gguf_nax(mtp->hc_head_down); gguf_nax(mtp->hc_head_up); }
         for (size_t i = 0; i < lw.size(); ++i) {
             pack_layer_matrices(lw[i]);
             if ((i & 3) == 3) mx::clear_cache();
@@ -658,21 +649,21 @@ struct Qwen4::Impl {
                           mx::array* out16 = nullptr, const mx::array* lz = nullptr, const mx::array* lzg = nullptr) const {
         const int n = normed.shape(0);
         auto flat = mx::reshape(normed, {n, hc * hidden});
+        if (n <= 16 && !out_bf16 && up.nax && !up.nax->q6 && hc <= 8 && hidden % 32 == 0 && hc_low > 0 && hc_low <= 512 && hc_low % 32 == 0) {
+            if (packed_di && packed_di->nax && !packed_di->nax->q6 && inject_out) {
+                auto [low, inj] = nax_affine_hc_down_inject(*packed_di->nax, flat, hc, hc_low, true, true);
+                *inject_out = std::move(inj);
+                if (out16 && !out_fp16) { auto p = nax_affine_hc_up_mix_dual(*up.nax, normed, low); *out16 = std::move(p.second); return std::move(p.first); }
+                return nax_affine_hc_up_mix(*up.nax, normed, low, out_fp16);
+            }
+            if (!packed_di && !inject_out && down.nax && !down.nax->q6)
+                return nax_affine_hc_up_mix(*up.nax, normed, nax_affine_hc_down_inject(*down.nax, flat, hc, hc_low, true, false).first, out_fp16);
+        }
         if (n <= 16 && packed_di && inject_out && packed_di->bits == 4 && !packed_di->gguf && packed_di->scales &&
             up.bits == 4 && !up.gguf && up.scales && hc_low > 0 && hc_low <= 512 && hc_low % 8 == 0 &&
             (hc * hidden) % 512 == 0) {
-            const bool keep_u4 = up.weight.size() > 1 && (n == 1 || (n <= 16 && n * hc_low <= 4096 && hc_low % 32 == 0));
-            const bool up_nax = !keep_u4 && up.nax && !up.nax->q6 && hc <= 8 && hidden % 32 == 0 && hc_low % 32 == 0;
-            auto [low, inj] = qwen4_hc_down_inject(flat, *packed_di, hc, hc_low, up_nax);
+            auto [low, inj] = qwen4_hc_down_inject(flat, *packed_di, hc, hc_low, false);
             *inject_out = std::move(inj);
-            if (up_nax) {
-                if (out16 && !out_fp16 && !out_bf16) {
-                    auto p = nax_affine_hc_up_mix_dual(*up.nax, normed, low);
-                    *out16 = std::move(p.second);
-                    return std::move(p.first);
-                }
-                return nax_affine_hc_up_mix(*up.nax, normed, low, out_fp16);
-            }
             return qwen4_hc_up_mix(normed, low, up);
         }
         auto finish_up = [&](const mx::array& low) {

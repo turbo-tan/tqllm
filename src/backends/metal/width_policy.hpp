@@ -21,6 +21,10 @@ namespace tqllm::mlx_backend {
 // AR, chain and tree rows alike (M5). Without it (M1-M4) a tree's ancestor keys sit at other cache slots than in AR, so
 // the attention sums them in another order; --exact on drafts chains there, which verify bit for bit (#163)
 inline bool draft_tree_allowed(bool exact, bool matrix_unit) {return !exact || matrix_unit;}
+// Default Qwen4 DFlash2 tree shape: M5 matrix-unit flat 16-row verify (M2a) runs 8x2 (144.3 vs 126.5 tok/s on
+// decode_192, 141.1 vs 135.9 mean on ex10, 10/10 exact hash match to plain); non-NAX keeps 4x3.
+inline int qwen4_default_tree_nodes(bool matrix_unit) {return matrix_unit ? 8 : 4;}
+inline int qwen4_default_tree_kids(int nodes) {return nodes >= 8 ? 2 : 3;}
 
 class WidthPolicy {
 public:

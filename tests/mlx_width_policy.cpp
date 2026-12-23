@@ -143,6 +143,12 @@ int main() {
               tqllm::mlx_backend::draft_tree_allowed(false, true),
           "trees where tree verify is exact or exactness is off");
     check(!tqllm::mlx_backend::draft_tree_allowed(true, false), "--exact on without the matrix unit drafts chains (#163)");
+    check(tqllm::mlx_backend::qwen4_default_tree_nodes(true) == 8 &&
+              tqllm::mlx_backend::qwen4_default_tree_kids(8) == 2,
+          "M5 matrix-unit default Qwen4 DFlash2 tree is 8x2 (M2a)");
+    check(tqllm::mlx_backend::qwen4_default_tree_nodes(false) == 4 &&
+              tqllm::mlx_backend::qwen4_default_tree_kids(4) == 3,
+          "non-matrix-unit default Qwen4 DFlash2 tree remains 4x3");
     std::printf(failures ? "WIDTH_POLICY_FAIL\n" : "WIDTH_POLICY_PASS\n");
     return failures ? 1 : 0;
 }

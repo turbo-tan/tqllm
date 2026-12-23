@@ -593,6 +593,40 @@ bool run_ffn_fallback(int rows, int k, bool tq4, std::mt19937& rng) {
     return mismatches == 0;
 }
 
+// Compare packed split-K fragments with the full 16-row path, including
+// the partial final output block containing the four injection values.
+bool run_hc_split_rows() {
+    std::mt19937 rng(7341);
+    constexpr int k = 1024, rows = 288, group = 64;
+    std::vector<uint8_t> codes(rows * k);
+    for (auto& c : codes) c = uint8_t(rng() % 16);
+    std::vector<uint16_t> scales(rows * k / group, bf16_bits(0.015625f)), bias(scales.size(), bf16_bits(-0.125f));
+    auto w = nax_affine_load(nax_affine_pack(codes, scales, bias, rows, k, 4, group), rows, k, 4, group);
+    std::vector<float> x(32 * k);
+    for (auto& v : x) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+    for (int split : {1, 2, 4, 8}) {
+        w.split = split;
+        auto run_rows = [&](int m, int offset = 0) {
+            auto both = nax_affine_hc_down_inject(w, mx::array(x.data() + offset * k, {m, k}, mx::float32), 4, 256, true, true);
+            return std::pair{rows_of(both.first), rows_of(both.second)};
+        };
+        auto ref = run_rows(16);
+        const auto tail = run_rows(16, 16);
+        ref.first.insert(ref.first.end(), tail.first.begin(), tail.first.end());
+        ref.second.insert(ref.second.end(), tail.second.begin(), tail.second.end());
+        for (int m : {1, 4, 7, 8, 9, 17, 32}) {
+            auto got = run_rows(m);
+            const size_t n = size_t(m);
+            if (std::memcmp(got.first.data(), ref.first.data(), n * 256 * sizeof(float)) ||
+                std::memcmp(got.second.data(), ref.second.data(), n * 4 * sizeof(float))) {
+                std::fprintf(stderr, "hc split mismatch split=%d m=%d\n", split, m);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool run_hc_up_mix_prefill(int m, int hc, int hidden, int k, bool mxfp4, std::mt19937& rng) {
     const int rows = hc * hidden;
     NaxAffine w = [&]() -> NaxAffine {
@@ -1017,7 +1051,7 @@ int main() {
         run_non128_rows(32, 256, 64, rng) && run_non128_rows(96, 256, 64, rng) && run_non128_rows(288, 256, 64, rng) &&
         run_from_quantized_padded(257, 32, 256, false, rng) && run_from_quantized_padded(257, 32, 256, true, rng) &&
         run_from_quantized_padded(96, 128, 256, false, rng) && run_from_quantized_padded(96, 128, 256, true, rng) &&
-        run_col_gemv(rng) && run_prefill_int8(rng) && run_nopad_check(rng);
+        run_hc_split_rows() && run_col_gemv(rng) && run_prefill_int8(rng) && run_nopad_check(rng);
     bench_gemm(17408, 5120, rng);
     bench_gemm(5120, 17408, rng);
     bench_rows(17408, 5120, rng);

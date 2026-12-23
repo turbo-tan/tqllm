@@ -1628,6 +1628,58 @@ void test_m2_moe_nax_int8_and_invariance() {
                 check(col_inv, "m2_nax_col_n1_n8_inv");
                 check(mix_inv, "m2_nax_hc_up_mix_n1_n8_inv");
                 check(dual_inv, "m2_nax_hc_up_mix_dual_n1_n8_inv");
+
+                for (int om : {0, 1, 2}) {
+                    auto mm8 = nax_affine_matmul(*up.nax, low, om == 2, false, om);
+                    auto ref8 = nax_affine_matmul(*up.nax, mx::astype(low, mx::float16), om == 2, false, om);
+                    mx::eval(mm8, ref8);
+                    bool mm_inv = mx::array_equal(mm8, ref8).item<bool>();
+                    for (int t = 0; t < n; ++t) {
+                        auto mm1 = nax_affine_matmul(*up.nax, mx::slice(low, {t, 0}, {t + 1, K_up}), om == 2, false, om);
+                        mx::eval(mm1);
+                        mm_inv = mm_inv && mx::array_equal(mm1, mx::slice(mm8, {t, 0}, {t + 1, hc * H})).item<bool>();
+                    }
+                    check(mm_inv, "m2a_nax_mm_xmode_omode_n1_n8_inv");
+                }
+            }
+            // M2a: nax_affine_hc_down_inject accuracy vs qwen4_hc_down_inject + n=1 vs n=8/20 bit-equality
+            const int n20 = 20, K_di = hc * H, hc_low = K_up;
+            std::vector<float> fv(size_t(n20) * K_di), dv(size_t(hc_low + hc) * K_di);
+            for (size_t i = 0; i < fv.size(); ++i) fv[i] = std::sin(0.017f * float(i % 4093)) * 0.35f;
+            for (size_t i = 0; i < dv.size(); ++i) dv[i] = std::cos(0.023f * float(i % 2039)) * 0.25f;
+            auto flat20 = mx::array(fv.data(), {n20, K_di}, mx::float32);
+            auto qd = mx::quantize(mx::array(dv.data(), {hc_low + hc, K_di}, mx::bfloat16), gs, 4, mode);
+            mx::eval(qd);
+            Qwen4Matrix di_mat{qd[0], qd[1], qd.size() > 2 ? std::optional<mx::array>(qd[2]) : std::nullopt, gs, 4, mode, std::nullopt};
+            std::optional<NaxAffine> di_nax;
+            if (m5_matrix_unit()) {
+                di_nax = (mode == "mxfp4") ? nax_mxfp4_from_quantized_padded(qd[0], qd[1], 64)
+                                           : nax_affine_from_quantized_padded(qd[0], qd[1], qd[2], gs, 64);
+            }
+            if (di_nax) {
+                auto flat8 = mx::slice(flat20, {0, 0}, {8, K_di});
+                auto [ref_l, ref_i] = qwen4_hc_down_inject(flat8, di_mat, hc, hc_low, false);
+                auto [got_l, got_i] = nax_affine_hc_down_inject(*di_nax, flat8, hc, hc_low, false, true);
+                auto err_l = mx::max(mx::abs(mx::subtract(got_l, ref_l)));
+                auto err_i = mx::max(mx::abs(mx::subtract(got_i, ref_i)));
+                mx::eval(err_l, err_i);
+                check(err_l.item<float>() < 0.08f && err_i.item<float>() < 0.15f, ("m2a_nax_hc_di_acc_" + mode).c_str());
+                for (mx::Dtype fdt : {mx::float32, mx::float16, mx::bfloat16}) {
+                    auto f_in = mx::astype(flat20, fdt);
+                    for (int m_test : {8, 20}) {
+                        auto fm = mx::slice(f_in, {0, 0}, {m_test, K_di});
+                        auto [l_m, i_m] = nax_affine_hc_down_inject(*di_nax, fm, hc, hc_low, true, true);
+                        mx::eval(l_m, i_m);
+                        bool di_inv = true;
+                        for (int t = 0; t < m_test; ++t) {
+                            auto [l_1, i_1] = nax_affine_hc_down_inject(*di_nax, mx::slice(f_in, {t, 0}, {t + 1, K_di}), hc, hc_low, true, true);
+                            mx::eval(l_1, i_1);
+                            di_inv = di_inv && mx::array_equal(l_1, mx::slice(l_m, {t, 0}, {t + 1, hc_low})).item<bool>() &&
+                                     mx::array_equal(i_1, mx::slice(i_m, {t, 0}, {t + 1, hc})).item<bool>();
+                        }
+                        check(di_inv, ("m2a_nax_hc_di_inv_" + mode + "_m" + std::to_string(m_test)).c_str());
+                    }
+                }
             }
         }
     }

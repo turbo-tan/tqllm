@@ -194,11 +194,10 @@ inline mlx::core::array qwen4_linear(const Qwen4Matrix& w, const mlx::core::arra
         return y.dtype() == mx::float32 ? y : mx::astype(y, mx::float32);
     }
     if (w.nax) {
-        if (m <= 16 && w.nax->bits == 4 && !w.nax->q6) return nax_affine_col(*w.nax, x, false, 0);
-        if (m <= 32) return nax_affine_matmul(*w.nax, x, false, m > 16);
+        if (m <= 32) return nax_affine_matmul(*w.nax, x, false, false, 0);
         if (!w.nax->q6 && w.nax->group % 32 == 0 && w.nax->columns % 64 == 0)
             return mx::astype(nax_affine_prefill(*w.nax, x, 0, std::nullopt, 32, 64, 4, 1, 1, 1), mx::float32);
-        return nax_affine_matmul(*w.nax, x, false, false);
+        return nax_affine_matmul(*w.nax, x, false, false, 0);
     }
     if (w.gguf) return linear(*w.gguf, x.dtype() == mx::float32 ? x : mx::astype(x, mx::float32));
     if (w.bits == 0) {
@@ -218,8 +217,8 @@ inline mlx::core::array qwen4_linear_bf16(const Qwen4Matrix& w, const mlx::core:
         auto y = quantized_matmul_rows(in, w.weight, *w.scales, w.biases, w.group, w.bits, w.mode);
         return y.dtype() == mx::bfloat16 ? y : mx::astype(y, mx::bfloat16);
     }
-    if (w.nax && w.nax->bits == 4 && !w.nax->q6 && m <= 16)
-        return nax_affine_col(*w.nax, x, true, 2);
+    if (w.nax && m <= 32)
+        return nax_affine_matmul(*w.nax, x, true, false, 2);
     auto y = qwen4_linear(w, x);
     return y.dtype() == mx::bfloat16 ? y : mx::astype(y, mx::bfloat16);
 }
@@ -228,8 +227,8 @@ inline mlx::core::array qwen4_linear_f16(const Qwen4Matrix& w, const mlx::core::
     const int m = x.shape(0);
     if (m > 32 && w.nax && !w.nax->q6 && w.nax->group % 32 == 0 && w.nax->columns % 64 == 0)
         return nax_affine_prefill(*w.nax, x, 0, std::nullopt, 32, 64, 4, 1, 1, 1);
-    if (m <= 16 && w.nax && w.nax->bits == 4 && !w.nax->q6)
-        return nax_affine_col(*w.nax, x, false, 1);
+    if (m <= 32 && w.nax)
+        return nax_affine_matmul(*w.nax, x, false, false, 1);
     return qwen4_linear(w, x);
 }
 

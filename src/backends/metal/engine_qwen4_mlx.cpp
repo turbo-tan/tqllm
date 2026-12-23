@@ -44,7 +44,8 @@ class Q4DraftAhead {
 public:
     Q4DraftAhead(mlx_backend::Qwen4& model, mlx_backend::Qwen4DFlash2& drafter, int width, Qwen4DfCycleProf* prof = nullptr)
         : model_(model), drafter_(drafter), prof_(prof), width_(width),
-          trees_(mlx_backend::draft_tree_allowed(model.exact(), mlx_backend::matrix_unit_available())) {
+          matrix_unit_(mlx_backend::matrix_unit_available()),
+          trees_(mlx_backend::draft_tree_allowed(model.exact(), matrix_unit_)) {
         if (width < 1 || width > 7) throw std::invalid_argument("Qwen4 draft-ahead width must be 1..7");
         // TQLLM_DEBUG=dftree:NxK pins every tree to N nodes with K children per node (greedy output is unchanged,
         // only the draft shape); dftree:0[xW] disables trees (chain of W, default `width`)
@@ -60,11 +61,15 @@ public:
                 throw std::invalid_argument("TQLLM_DEBUG=dftree:NxK needs N 2..16, K 1..16");
         }
     }
-    // Default tree: 4 nodes, 3 children. Verify cost steps up per 4-row tile of nax_col_rows and with the distinct
-    // experts read (ex10 p0 ms/cycle, tok/s: 3x2 18.7, 121; 4x3 19.9, 131; 6x3 26.7, 112; 8x2 30.4, 109; 16x4 59.2,
-    // 62), so 4 nodes give the lowest ms per emitted token; `ema` is kept for policies that use it.
-    int tree_nodes_for(double ema) const { (void)ema; return force_nodes_ > 0 ? force_nodes_ : 4; }
-    int tree_kids_for(int nodes) const { (void)nodes; return force_nodes_ > 0 ? force_kids_ : 3; }
+    // Default tree: 8x2 on M5 matrix unit (M2a flat 16-row NAX verify: 144.3 vs 126.5 tok/s on decode_192, 10/10
+    // exact hash match to plain); 4x3 when the matrix unit is off.
+    int tree_nodes_for(double ema) const {
+        (void)ema;
+        return force_nodes_ > 0 ? force_nodes_ : mlx_backend::qwen4_default_tree_nodes(matrix_unit_);
+    }
+    int tree_kids_for(int nodes) const {
+        return force_nodes_ > 0 ? force_kids_ : mlx_backend::qwen4_default_tree_kids(nodes);
+    }
 
     void start(uint32_t pending, int width = 0) {
         anchor_ = mx::array(pending, mx::uint32);
@@ -308,6 +313,7 @@ private:
     Qwen4DfCycleProf* prof_ = nullptr;
     std::optional<mx::array> next_position_;
     int width_;
+    bool matrix_unit_;
     bool trees_;
     int force_nodes_ = -1, force_kids_ = 0;
     int drafted_width_ = 0, tree_nodes_ = 5, steps_ = 0;
