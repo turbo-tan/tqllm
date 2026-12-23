@@ -45,6 +45,7 @@
 #include "dflash_kernels.cuh"
 #include "dspine.hpp"
 #include "dspine_kernels.cuh"
+#include "kv_compact.cuh"
 #include "kv_format.hpp"
 #include "kv_store.hpp"
 #include "tqllm/rope_scaling.hpp"

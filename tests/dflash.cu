@@ -3,6 +3,7 @@
 #include "attn_route.hpp"
 #include "dflash_kernels.cuh"
 #include "gumbel.hpp"
+#include "kv_tq3.cuh"
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
 #include "quant_kernels.cuh"

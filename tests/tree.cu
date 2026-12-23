@@ -2,6 +2,7 @@
 // path gives as a plain chain, for the Gated DeltaNet recurrence, the causal conv, RoPE and two-part attention (BF16 and
 // the compressed KV codecs).
 #include "attn_route.hpp"
+#include "kv_tq3.cuh"
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
 

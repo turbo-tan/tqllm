@@ -4,6 +4,7 @@
 // On a GPU below sm_80 only the Volta kernels run (the sm_80 ones trap there).
 #include "attn_route.hpp"
 #include "common.cuh"
+#include "kv_tq3.cuh"
 #include "qwen2_kernels.cuh"
 #include "qwen35_kernels.cuh"
 

@@ -1,12 +1,9 @@
 #pragma once
 // Qwen3.5 (qwen3_5) decode kernels. Numerics follow transformers 5.17 modeling_qwen3_5.py.
-#include <cublas_v2.h>
-#include <cusolverDn.h>
 #include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include "kv_records.hpp"  // KV cache records and codecs (src/formats/kv)
 
 namespace tqllm_cuda {
 
@@ -127,44 +124,6 @@ void cache_write_multi_q8_turbo3v(const __nv_bfloat16 * k0, const __nv_bfloat16 
 // 1 = Turbo3, 2 = Turbo4 (int8 16-level), 3 = llama.cpp-tq3 TQ3_0 (32-value blocks). Other modes: no-op.
 void kv_fakequant(__nv_bfloat16 * x, int ts, int n, int kvheads, int dim, int mode, cudaStream_t);
 // Turbo4 K + Turbo4 V (V records use the PV layout described in qwen35.cu).
-// TQ3_0 K and V (Tq3KV256 records). Attention reads them in the rotated basis; see attention_tq3kv.
-// TQ3_0 K + V attention. nq * group <= 64: verify shape (4 warps, nsplit key splits, part = attention_mq_partial_floats);
-// larger nq: prefill shape (8 warps, 128 rows per block, no split). y: BF16, rotation already undone.
-void attention_tq3kv(const __nv_bfloat16 * q, const Tq3KV256 * kc, const Tq3KV256 * vc, __nv_bfloat16 * y, float * part,
-                     const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit, cudaStream_t);
-void cache_write_multi_tq3kv(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Tq3KV256 * kc,
-                             Tq3KV256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
-void attention_tq3k_tq2v(const __nv_bfloat16 * q, const Tq3KV256 * kc, const Tq2V256 * vc, __nv_bfloat16 * y,
-                         float * part, const int * dseq0, int nq, int heads, int kvheads, float scale, int nsplit,
-                         cudaStream_t);
-void cache_write_multi_tq3k_tq2v(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Tq3KV256 * kc,
-                                 Tq2V256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
-// TqCache compaction (src/formats/kv/kv_compact.cu). q_ring_write: the n query rows at positions *dpos0.. into a ring of
-// ring_rows rows of `width` values. kv_compact_block: an old block of nb tq3 rows (hk / hv, any device-visible memory)
-// -> m stand-in rows at row0 of ck / cv / cb, fitted to r_used ring queries; scratch of kv_compact_scratch_bytes.
-void q_ring_write(const __nv_bfloat16 * q, int n, int width, const int * dpos0, int ring_rows, __nv_bfloat16 * ring,
-                  cudaStream_t);
-size_t kv_compact_scratch_bytes(int nb, int nq_rows, int m_max, int kvh);
-// top-m of a block's key masses on the device (score desc, index asc), sel ascending; nb <= 8192
-void kv_topm_select(const float * mass, int nb, int m, int succ, int * sel, cudaStream_t);
-void kv_compact_block(const void * hk, const void * hv, KvCodec kcodec, KvCodec vcodec, int nb, int kvh, int heads, const __nv_bfloat16 * ring,
-                      int r_used, float scale, int m, int row0, KvStandIn256 * ck, KvStandIn256 * cv, float * cb,
-                      void * scratch, cublasHandle_t blas, cusolverDnHandle_t sol, cudaStream_t, int iters = 10,
-                      float ridge = 1e-3f, int succ = 0, int ring_rows = 0,
-                      int ring_end = 0,  // ring_rows > 0: ring written at position % ring_rows, newest row before ring_end
-                      int solve = 0);    // value solve: 0 auto (nq x nq when nq < m), 1 m x m, 2 nq x nq
-void attention_kv_split(KvCodec kcodec, KvCodec vcodec, const __nv_bfloat16 * q, const void * kc, const void * vc,
-                        __nv_bfloat16 * y, float * part, const int * dseq0, int nq, int heads, int kvheads, float scale,
-                        int nsplit, cudaStream_t, const int * par = nullptr, const int * dep = nullptr,
-                        const KvCompactSeg * cs = nullptr,
-                        // QSA rows of a two-part verify block (qwen35_qsa.cuh): selected blocks [nq][512]; a row whose
-                        // split point is >= qsa_from attends to them; qsa_mixed: the block crosses qsa_from
-                        const int32_t * qsa_sel = nullptr, int qsa_from = 0, bool qsa_mixed = false,
-                        size_t part_cap = 0);  // floats at part; prefill chunks split long prefixes when it has room
-// floats of attention partials that prefill chunks of up to nbuf tokens use for key splits (attention_kv_split part_cap)
-size_t kv_prefill_partial_floats(int nbuf, int heads, int kvheads);
-void cache_write_kv_side(KvCodec codec, const __nv_bfloat16 * x0, int ts, int n, void * c, const int * dpos0, int kvheads,
-                         int dim, cudaStream_t);
 void cache_write_multi_t4kv(const __nv_bfloat16 * k0, const __nv_bfloat16 * v0, int ts, int n, Turbo4K256 * kc,
                             Turbo4K256 * vc, const int * dpos0, int kvheads, int dim, cudaStream_t);
 // QSA rows of a chain verify block on the turbo KV formats (one-part attention): a row whose split point is >= from

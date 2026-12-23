@@ -1,6 +1,5 @@
 #include "kv_tq3_attn.cuh"
-#include "qwen2_kernels.cuh"
-#include "qwen35_kernels.cuh"
+#include "kv_tq3.cuh"
 
 namespace tqllm_cuda {
 // y [nq][heads][256]: undo the TQ3_0 rotation per 32 (WHT / sqrt(32), then signs); one warp per 32 values

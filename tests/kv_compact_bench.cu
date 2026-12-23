@@ -1,6 +1,7 @@
 // Time of one TqCache compaction block at serving size (8K tq3 rows, 4 KV heads, 24 query heads, 256 ring queries) for
 // m = nb / 8 and nb / 4 stand-in rows and several NNLS iteration counts. Not a test: prints ms per (layer, block).
-#include "qwen35_kernels.cuh"
+#include "kv_compact.cuh"
+#include "kv_tq3.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
