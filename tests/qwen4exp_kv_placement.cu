@@ -9,6 +9,7 @@
 #include "fn_state.hpp"
 #include <cuda_runtime.h>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <memory>
 #include <vector>
@@ -16,9 +17,35 @@
 static int failures = 0;
 static void check(bool ok, const std::string & what) { if (!ok) { std::printf("FAIL %s\n", what.c_str()); ++failures; } }
 
+// A kept sequence whose first buffer was shorter than the dense limit grows: the BF16 copy must cover the new limit and keep its
+// rows. Before, it stayed at the old size and dense attention read behind it.
+static void test_dense_copy_grows() {
+    const size_t row = 2 * 256; const int old_cap = 1024, len = 1000, sparse_from = 2048;
+    AttentionState a; a.len = len; a.cap = old_cap;
+    const auto c0 = tqllm::flashnext::dense_kv_caps(old_cap, sparse_from);
+    auto fill = [&](std::unique_ptr<Device<__nv_bfloat16>> & d, uint16_t seed) {
+        std::vector<__nv_bfloat16> h(size_t(c0.alloc_rows) * row); auto * u = reinterpret_cast<uint16_t *>(h.data());
+        for (size_t i = 0; i < h.size(); ++i) u[i] = uint16_t(i * 31 + seed);
+        d = std::make_unique<Device<__nv_bfloat16>>(h.size()); d->put(h); return h; };
+    const auto k0 = fill(a.dense_k, 7), v0 = fill(a.dense_v, 11);
+    a.dense_read_cap = c0.read_rows; a.dense_alloc_cap = c0.alloc_rows;
+    grow_dense_kv(a, 8192, sparse_from, row);
+    check(a.dense_read_cap == 2112 && a.dense_alloc_cap == 2112 + tqllm::flashnext::kFullStepMaxN, "dense copy: limits follow the grown buffer");
+    check(a.dense_k->count == size_t(a.dense_alloc_cap) * row && a.dense_v->count == a.dense_k->count, "dense copy: allocated for the new limit");
+    std::vector<__nv_bfloat16> k(size_t(len) * row), v(k.size());
+    cudaMemcpy(k.data(), a.dense_k->p, k.size() * 2, cudaMemcpyDeviceToHost); cudaMemcpy(v.data(), a.dense_v->p, v.size() * 2, cudaMemcpyDeviceToHost);
+    check(!std::memcmp(k.data(), k0.data(), k.size() * 2) && !std::memcmp(v.data(), v0.data(), v.size() * 2), "dense copy: the written rows are kept");
+    const auto * p = a.dense_k->p; grow_dense_kv(a, 16384, sparse_from, row);
+    check(a.dense_k->p == p, "dense copy: at its full size it stays in place");
+    AttentionState none; grow_dense_kv(none, 8192, sparse_from, row);
+    check(!none.dense_k && !none.dense_alloc_cap, "dense copy: a sequence without one gets none");
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("SKIP no CUDA device\n"); return 77; }
+    test_dense_copy_grows();
+    if (failures) { std::printf("%d failure(s)\n", failures); return 1; }
     if (!KvBuf::mem().granule()) { std::printf("SKIP no CUDA VMM\n"); return 77; }
     int integrated = 0; cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, 0);
     if (integrated) { std::printf("SKIP unified memory (GB10 / Jetson): filling it starves the host\n"); return 77; }
