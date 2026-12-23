@@ -1771,7 +1771,16 @@ void Qwen4::accept_prefix(const Verification& batch, size_t count) {
         count > size_t(s->count) || impl_->pos != s->start + s->count)
         throw std::invalid_argument("qwen4 MLX: stale verification or invalid accept count");
     auto caches = count ? s->after : s->before;
-    if (count && count < size_t(s->count)) {
+    bool need_replay = count < size_t(s->count);
+    if (!need_replay && count) {
+        for (int l = 0; l < impl_->layers; ++l) {
+            if (!impl_->lw[size_t(l)].full_attn && caches[size_t(l)].state && caches[size_t(l)].state->ndim() == 1) {
+                need_replay = true;
+                break;
+            }
+        }
+    }
+    if (count && need_replay) {
         std::vector<int32_t> pref(count);
         for (size_t i = 0; i < count; ++i) pref[i] = int32_t(i);
         const int ple_l = impl_->ple ? impl_->ple->layer : -1;

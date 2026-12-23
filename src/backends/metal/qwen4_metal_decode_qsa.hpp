@@ -160,6 +160,8 @@ static constexpr const char* kQ4DecodeMetalQsaKernels = R"METAL(
 }
 
 // QSA 5. Radix top-512 block select per row: SC [16, NB] -> SEL [16, 512] int32.
+// Parallel 256-thread descending prefix sum (replaces 1,024-iteration thread-0 serial loop) and
+// double-buffered 2-barrier compaction (halves barriers per 256-block chunk).
 // Grid: (1, M, 1), TG: (256, 1, 1). p.CH = qsa_from, p.BOUND = NB (runtime).
 [[kernel]] void k_q4d_qsa_select(
     device const float* SC [[buffer(0)]],
@@ -181,57 +183,64 @@ static constexpr const char* kQ4DecodeMetalQsaKernels = R"METAL(
     const uint nb = uint(T) / 4u;
     const device float* S = SC + size_t(t) * uint(p.BOUND);
     threadgroup atomic_uint hist[256];
+    threadgroup uint sg_sum[NSG];
     threadgroup uint sh[3];
     if (tid == 0u) { sh[0] = 0u; sh[1] = 0u; sh[2] = PICK; }
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (uint i = tid; i < 256u; i += TG) atomic_store_explicit(&hist[i], 0u, memory_order_relaxed);
+        atomic_store_explicit(&hist[tid], 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint pre = sh[0], msk = sh[1];
+        const uint pre = sh[0], msk = sh[1], want = sh[2];
         for (uint b = tid; b < nb; b += TG) {
             const uint u = as_type<uint>(S[b]);
             if ((u & msk) == pre) atomic_fetch_add_explicit(&hist[(u >> uint(shift)) & 255u], 1u, memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            uint cum = 0u, want = sh[2];
-            int d = 255;
-            for (; d > 0; --d) {
-                const uint c = atomic_load_explicit(&hist[d], memory_order_relaxed);
-                if (cum + c >= want) break;
-                cum += c;
-            }
-            sh[2] = want - cum; sh[0] = pre | (uint(d) << uint(shift)); sh[1] = msk | (255u << uint(shift));
+        // Parallel descending prefix sum over 256 histogram bins (tid 0 -> bin 255, ..., tid 255 -> bin 0).
+        const uint d = 255u - tid;
+        const uint c = atomic_load_explicit(&hist[d], memory_order_relaxed);
+        const uint s_excl = simd_prefix_exclusive_sum(c);
+        if (lane == 31u) sg_sum[sg] = s_excl + c;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint sg_base = 0u;
+        for (uint w = 0u; w < uint(sg); ++w) sg_base += sg_sum[w];
+        const uint cum = sg_base + s_excl;
+        if (cum < want && cum + c >= want) {
+            sh[2] = want - cum;
+            sh[0] = pre | (d << uint(shift));
+            sh[1] = msk | (255u << uint(shift));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     const uint thr = sh[0], need = sh[2];
-    threadgroup uint wtake[NSG], wtie[NSG], base[2];
-    if (tid == 0u) { base[0] = 0u; base[1] = 0u; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint c0 = 0u; c0 < nb; c0 += TG) {
-        if (base[0] >= PICK) break;
+    threadgroup uint wtake_buf[2][NSG], wtie_buf[2][NSG];
+    uint base_take = 0u, base_tie = 0u, buf = 0u;
+    for (uint c0 = 0u; c0 < nb; c0 += TG, buf ^= 1u) {
+        if (base_take >= PICK) break;
+        threadgroup uint* wtake = wtake_buf[buf];
+        threadgroup uint* wtie = wtie_buf[buf];
         const uint b = c0 + tid;
         const uint u = b < nb ? as_type<uint>(S[b]) : 0u;
         const bool gt = b < nb && u > thr, eq = b < nb && u == thr;
         const uint eqx = simd_prefix_exclusive_sum(uint(eq)), eqs = simd_sum(uint(eq));
         if (lane == 0u) wtie[sg] = eqs;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint eqb = base[1];
-        for (uint w = 0u; w < uint(sg); ++w) eqb += wtie[w];
+        uint eqb = base_tie, tot_eq = 0u;
+        for (uint w = 0u; w < NSG; ++w) {
+            if (w < uint(sg)) eqb += wtie[w];
+            tot_eq += wtie[w];
+        }
         const bool take = gt || (eq && eqb + eqx < need);
         const uint tx = simd_prefix_exclusive_sum(uint(take)), ts = simd_sum(uint(take));
         if (lane == 0u) wtake[sg] = ts;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint tb = base[0];
-        for (uint w = 0u; w < uint(sg); ++w) tb += wtake[w];
-        if (take) SEL[t * PICK + tb + tx] = int(b);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (tid == 0u) {
-            uint a = 0u, e = 0u;
-            for (uint w = 0u; w < NSG; ++w) { a += wtake[w]; e += wtie[w]; }
-            base[0] += a; base[1] += e;
+        uint tb = base_take, tot_tk = 0u;
+        for (uint w = 0u; w < NSG; ++w) {
+            if (w < uint(sg)) tb += wtake[w];
+            tot_tk += wtake[w];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (take) SEL[t * PICK + tb + tx] = int(b);
+        base_take += tot_tk;
+        base_tie += tot_eq;
     }
 }
 

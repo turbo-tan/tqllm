@@ -10,6 +10,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   attend the 4,092 positions the indexer picks in each global layer instead of the whole cache. It works with and without the DFlash2
   drafter, draft trees included; the drafter does not change the text.
   The memory plan counts the search index (about 0.6 GB at 256K), so a 16 GB card moves the word table to system memory when it is needed.
+- **Qwen4-35B multi-user decode (`--np > 1`): batched DFlash2 drafting and static multi-sequence CUDA graphs.** Loads the DFlash2 drafter automatically for `--np > 1` when all expert banks fit and `--mmproj` is not set, adds CUDA graph capture to `Dflash2Drafter::draft_multi()` / `inject_multi()` with pinned host embedding staging, and captures the full multi-sequence verify step (`FullMultiGraphs`) including in-graph greedy verify argmax, coalesced GQA-8 dense attention, device-position attention prep / quantized K/V append / QSA indexer append, batched PLE/GDN conv, and overlapped `accept_multi`. Greedy output under `--exact on` can differ from 3.7.0 because coalesced GQA-8 attention accumulates keys in a different FP32 order and batched verify changes GEMM row count; single, multi, and tree paths stay bit-identical to each other.
 - **Flash-Next (`tqserve --np > 1`): `--kv-unified` / `-kvu` shares one `--context` token budget across active slots** instead of splitting `--context / np` per slot and reserving full-context state for every slot up front, allowing a single long prompt (up to `--context`) and multiple short concurrent requests to share the same multi-slot server; requests that would exceed the shared active token budget queue until a running request finishes. Supported on `.tqfn` models only (refused with an error on other formats); default off.
 - **Muse-Glimmer-1.5:** enable DFlash2 speculative decoding for temperature-sampled generation (linear, tree, and multi-slot batched); a fixed seed now gives different sampled text than 3.7.0 (#353).
 - **Muse-Glimmer-1.5: `--embed-host on|off` keeps the token embedding table in system RAM** (#358), freeing ~1.4 GB of VRAM on TQ files (`Q8_0`) and ~2.7 GB on BF16/GSQ-RCO files (per GPU under `--split tp`). Enabled automatically on discrete GPUs when VRAM is tight (skipped on unified memory and when `-fit off` is set), and works with the DFlash2 drafter, vision (`--mmproj`), `--np > 1`, `--split layer`, and `--split tp`. RTX 3090, TQ_L (`8K` context, 4,746-token prompt, greedy): plain `-1,362 MiB` VRAM, decode 49.5 -> 49.6 tok/s, prefill 2,778 -> 2,764 tok/s; with Q8_0 DFlash2 tree `-744 MiB` net VRAM (freed VRAM doubles the INT8 prefill buffer from 1024 to 2048 rows), decode 93.4 -> 93.2 tok/s, prefill 2,486 -> 2,705 tok/s; 2x RTX 3090 `--split tp` `-1,362 MiB` per GPU (`-2,724 MiB` total). Greedy text is identical in all modes.
@@ -40,6 +41,16 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   and 10-turn chat aggregate decode 120.5 -> 126.7 tok/s (+5.1%). Greedy text matches main on all single-turn prompts (coherence and
   4K-64K) and can differ slightly on multi-turn chat due to rounding; KL vs mlx-lm is 0.00772 at 3,584, 0.01647 at 6,144, and 0.02637 at
   10,240.
+- **Qwen4-35B on a Mac (M5): faster Metal decode kernels, capture state skip, and per-request copy-prior reset.**
+  Writes a dual FP16 hyper-connection norm buffer (`-50%` activation reads in `hc_di_part`), fuses the split-K reduction and inject write
+  into `hc_up_mix_nax` (`-80` dispatches/step), splits `hc_combine_norm` across all GPU cores, runs direct L1/L2 router projection and
+  overlaps `moe_topk_group` with `shared_down`, reads FP16 inputs in `nax_m16`, skips unused `63 MB`/step GDN state writes during
+  speculative capture (replaying via the single-encoder accept step), speeds up parallel radix QSA selection with stage overlap, and resets
+  the per-request copy prior (`CopyOdds::reset()`) so prior copy-heavy prompts do not slow subsequent requests. On M5 Pro 48 GB
+  (same-session vs main, identical greedy text on all 22 prompts and unchanged KL vs mlx-lm 0.00772 / 0.01647 / 0.02637, peak memory
+  unchanged at 25.0 GB): short code 177.3 -> 180.9 tok/s (+2.0%), short chat 124.2 -> 125.7 (+1.2%), 4K 223.5 -> 227.2 (+1.7%), 8K
+  153.7 -> 175.1 (+13.9%), 32K 183.8 -> 190.4 (+3.6%), 64K 184.1 -> 190.4 (+3.4%), and 10-turn chat aggregate decode 126.9 -> 130.5 tok/s
+  (+2.8%).
 - **NemoChonk EXL3 files with mixed expert widths need less VRAM** (#381). Every expert in VRAM had a slot of its layer's widest expert. Slots now have
   the size of their expert, and a layer that is only partly in VRAM gets a mix of slot sizes. The experts of the Flash-422B 1.75bpw file take 88.9
   GiB of VRAM when all are loaded, before 124.3 GiB (computed from the file), and a card that holds a part of them holds more. The RAM tier still

@@ -189,8 +189,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     (void) tqllm::driver_free_bytes(&tot_dev);
     const bool small_1slot = slots_.size() == 1 && tot_dev && tot_dev <= (size_t(17) << 30);
     const int min_decode_mb = small_1slot ? (f.drafts == 0 && f.dflash.empty() ? 96 : 128) : 256;
+    const int decode_row_mb = tqllm::flashnext::decode_arena_row_mb(tot_dev, kArenaRowMb);
     const int decode_mb = (options.kv_unified && slots_.size() > 1) ? 160
-        : std::max(min_decode_mb, slots_.size() > 1 ? kArenaRowMb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0);
+        : std::max(min_decode_mb, slots_.size() > 1 ? decode_row_mb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0);
     f.arena_decode = std::getenv("TQFN_ARENA_MB") ? f.arena.size : std::min(f.arena.size, size_t(decode_mb) << 20);
     f.arg_store = {"tqserve", "-"}; for (const auto & g : f.ggufs) f.arg_store.push_back(g);
     if (!f.mtp.empty()) { f.arg_store.push_back("--mtp"); f.arg_store.push_back(f.mtp); }
@@ -745,10 +746,26 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     // not slowed by it and free-memory readings (the prefill borrow) are true from the start
     tqllm_cuda::qsa_reserve_split_scratch();  // decode attention scratch before the banks take the free memory
     // MMQ kernels load before the banks take the free memory
-    // DFlash2 drafter (manifest dflash=): one sequence at a time drafts with it, several with MTP (Strata's Auto rule);
-    // loaded before the banks are sized so its weights, tables and K/V ring are counted
+    // DFlash2 drafter (manifest dflash=): check predicted full-bank residency when slots=auto has not sized banks yet
+    // (before warm-up f.slots is still initial 8), and keep within free VRAM beside banks, drafter weights, and reserve.
+    size_t pre_banks_full = 0;
+    for (int l = 0; l < c.layers; ++l)
+        if (l < f.packed.layers && f.packed.has(l) && (!run.split || run.lr.owns(uint32_t(l))))
+            pre_banks_full += size_t(f.packed.block[l]) * size_t(c.experts);
+    std::error_code dflash_ec;
+    const size_t dflash_est = f.dflash.empty() ? 0 : size_t(std::filesystem::file_size(f.dflash, dflash_ec));
+    const size_t pre_keep = (slots_.size() > 1 ? f.arena_decode : 0) + tqllm::flashnext::small_card_auto_keep_bytes(true);
+    bool pre_resident = (f.slots >= c.experts) ||
+        (f.slots_auto && f.packed.layers &&
+         tqllm::device_free_bytes() > pre_banks_full + dflash_est + pre_keep);
+    if (run.split) {
+        int load_vote = pre_resident ? 1 : 0;
+        DecodeModel::split_min(*run.split, &load_vote);
+        pre_resident = load_vote != 0;
+    }
     if (tqllm::flashnext::should_load_dflash(int(slots_.size()), !f.dflash.empty(), bool(f.mtp_cache),
-                                             f.slots >= c.experts, f.slots_auto, checkpoint.run.unified_memory, volta_small)) {
+                                             pre_resident, f.slots_auto, checkpoint.run.unified_memory,
+                                             volta_small, options.has_mmproj)) {
         PersistentAlloc keep;
         const int dvocab = checkpoint.draft_vocab_size();
         const uint32_t * dmap = checkpoint.draft_vocab_device();
@@ -758,7 +775,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         checkpoint.reserve_dfl_head_in(std::max(f.drafter->block(), tqllm::flashnext::kBatchRowsMax));
         // full 7-draft chain: tau 0.9 stopped it after 1.3-1.7 drafts (2x4090 split 11-14: python 183 -> 202, btree 162 ->
         // 180 tok/s without); prose, where the chain loses, drafts with MTP (pick_drafter)
-        f.dfl_feat_rows = size_t(std::max(std::clamp(f.chunk, 64, checkpoint.run.small_card ? 16384 : 32768), tqllm::flashnext::kBatchRowsMax));
+        const int dfl_ring = (!run.split && f.drafter->ring() > 0) ? f.drafter->ring() : 0;
+        f.dfl_feat_rows = size_t(std::max(dfl_ring > 0 ? dfl_ring : std::clamp(f.chunk, 64, checkpoint.run.small_card ? 16384 : 32768), tqllm::flashnext::kBatchRowsMax));
         f.dfl_feat = std::make_unique<Device<__nv_bfloat16>>(f.dfl_feat_rows * size_t(f.drafter->features()));
         std::fprintf(stderr, "tqllm: DFlash2 drafter %s: block %d, target layers %d..%d, %.0f MB%s\n", f.dflash.c_str(), f.drafter->block(),
                      f.drafter->target_layers().front(), f.drafter->target_layers().back(), f.drafter->device_bytes() / 1048576.0,
@@ -946,30 +964,58 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                                            mtp_slots, tqllm::flashnext::default_kv_host_keep(run.small_card, std::getenv("TQFN_KV_HOST_KEEP")),
                                            need >> 20);
           size_t extra = 0;  // what rebuilding the banks takes beyond the slots themselves (measured, not estimated)
-          for (int round = 0; round < 3; ++round) {
-              for (int l = 0; l < c.layers; ++l) f.cache->release_bank(l);
-              { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
-              const size_t fr = tqllm::device_free_bytes();
-              f.slots = tqllm::auto_expert_slots(fr, need + extra, per, c.experts);
-              f.cache->set_layer_slots(std::vector<int>(size_t(c.layers), f.slots)); ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
-              { auto again = warm.step(ids); ck(cudaDeviceSynchronize()); }  // the banks again, at the new size
-              const size_t after = tqllm::device_free_bytes();
-              std::fprintf(stderr, "tqllm: expert slots auto: %.0f MB free without banks, %.0f MB kept, %.1f MB per slot -> %d slots/layer, %.0f MB free after\n",
-                           fr / 1048576.0, (need + extra) / 1048576.0, per / 1048576.0, f.slots, after / 1048576.0);
-              int done = after >= need || f.slots <= 1;
-              if (run.split) DecodeModel::split_min(*run.split, &done);  // every rank runs the same rounds (each round is a forward)
-              if (done) break;
-              if (need > after) extra += need - after;
-          }
+          auto size_banks = [&](size_t keep_need) {
+              extra = 0;
+              for (int round = 0; round < 3; ++round) {
+                  for (int l = 0; l < c.layers; ++l) f.cache->release_bank(l);
+                  { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
+                  const size_t fr = tqllm::device_free_bytes();
+                  f.slots = tqllm::auto_expert_slots(fr, keep_need + extra, per, c.experts);
+                  f.cache->set_layer_slots(std::vector<int>(size_t(c.layers), f.slots)); ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
+                  { auto again = warm.step(ids); ck(cudaDeviceSynchronize()); }  // the banks again, at the new size
+                  const size_t after = tqllm::device_free_bytes();
+                  std::fprintf(stderr, "tqllm: expert slots auto: %.0f MB free without banks, %.0f MB kept, %.1f MB per slot -> %d slots/layer, %.0f MB free after\n",
+                               fr / 1048576.0, (keep_need + extra) / 1048576.0, per / 1048576.0, f.slots, after / 1048576.0);
+                  int done = after >= keep_need || f.slots <= 1;
+                  if (run.split) DecodeModel::split_min(*run.split, &done);  // every rank runs the same rounds (each round is a forward)
+                  if (done) break;
+                  if (keep_need > after) extra += keep_need - after;
+              }
+          };
+          size_banks(need);
           require(nslots <= tqllm::flashnext::np_max(false, f.slots, c.experts),
                   "Flash-Next serves up to --np 16 unless every expert is resident (slots=" + std::to_string(c.experts) + " in the manifest)");
-          if (slots_.size() == 1 || f.drafter) f.drafts = auto_slot_drafts(manifest_drafts, f.drafts, f.slots, c.experts, cpu_pool_rows_now());
+          if (slots_.size() > 1 && f.drafter) {
+              int keep_dfl = (f.slots >= tqllm::flashnext::verify_slot_min(2, c.topk) &&
+                              tqllm::flashnext::batched_dflash_fits_after_banks(
+                                  tqllm::device_free_bytes(), need, f.arena_decode, f.drafter->device_bytes())) ? 1 : 0;
+              if (run.split) DecodeModel::split_min(*run.split, &keep_dfl);
+              if (!keep_dfl) {
+                  std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer, %.0f MB free after banks vs %.0f MB keep+arena+drafter)\n",
+                               f.slots, tqllm::device_free_bytes() / 1048576.0,
+                               (need + f.arena_decode + f.drafter->device_bytes()) / 1048576.0);
+                  f.drafter.reset(); f.dfl_feat.reset(); f.dfl_feat_rows = 0;
+                  if (!f.mtp_cache) f.drafts = 0;
+                  ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
+                  int all_full = f.slots >= c.experts ? 1 : 0;
+                  if (run.split) DecodeModel::split_min(*run.split, &all_full);
+                  if (!all_full) {
+                      const size_t need_no_dfl = run.small_card ? tqllm::flashnext::small_card_auto_keep_bytes(false) : auto_keep_bytes(nseq, state, reserve);
+                      size_banks(need_no_dfl);
+                  }
+              }
+          }
+          if (slots_.size() == 1 || f.drafter)
+              f.drafts = auto_slot_drafts(manifest_drafts, f.drafts, f.slots, c.experts, f.slots >= c.experts ? 0 : cpu_pool_rows_now());
           if (f.drafter) {
               const bool resident = f.slots >= c.experts;
               const bool dcut = dflash_use_dcut(resident);
               f.drafter->set_record_confs(dcut);
               f.drafter->set_tau((dcut || slots_.size() > 1) ? 0.f : dflash_tau(resident));
-              if (resident && tqllm::device_free_bytes() > (size_t(768) << 20)) checkpoint.prepare_dfl_draft_head();
+              if (resident &&
+                  tqllm::device_free_bytes() >
+                      tqllm::flashnext::dfl_draft_head_free_floor(int(slots_.size()), need, size_t(768) << 20))
+                  checkpoint.prepare_dfl_draft_head();
               if (checkpoint.has_dfl_head_fast(checkpoint.draft_vocab() != nullptr))
                   f.drafter->set_head_topk([cp = &checkpoint](const __nv_bfloat16 * x, int n, float * vals, uint32_t * idx, void * scr, cudaStream_t s) {
                       cp->draft_head_topk16_bf16(x, n, vals, idx, scr, s);
