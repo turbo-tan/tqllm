@@ -14,6 +14,7 @@
 #include "stacked_experts.hpp"
 #include "gguf.hpp"
 #include "gguf_mapped.hpp"
+#include "graph_runner.hpp"
 #include "kv_store.hpp"
 #include "moe_kernels.cuh"
 #include "quant_kernels.cuh"
@@ -145,9 +146,20 @@ public:
         dump_ = tqllm::debug_on("glm_dump");
         // the bank path decides on the host which experts a layer needs, so it cannot be one captured graph
         use_graph_ = !dump_ && !bank_mode_ && !tp_ && !tqllm::debug_on("glm_no_graph");
+        {
+            GraphCachePolicy gpol{};
+            gpol.max_slots = slot_.size();
+            gpol.warmup_hits = 1;
+            gpol.retry_clear_on_oom = true;
+            GraphRunnerHooks ghooks{};
+            ghooks.tag = "glm5next";
+            graph_runner_.configure(gpol, std::move(ghooks));
+        }
     }
     ~Glm5NextEngine() override {
         try { stop_followers(); } catch (...) {}
+        if (stream_) (void) cudaStreamSynchronize(stream_);
+        graph_runner_.clear();
         // the bank frees its device banks through the engine's stream, so it goes before that stream is destroyed
         report_bank();
         bank_.reset();
@@ -162,7 +174,6 @@ public:
             if (packed_pinned_) cudaHostUnregister(const_cast<char *>(packed_->map));
             ::munmap(const_cast<char *>(packed_->map), packed_->bytes);
         }
-        for (auto & sl : slot_) if (sl.graph) cudaGraphExecDestroy(sl.graph);
         if (h_pos_) cudaFreeHost(h_pos_);
         if (h_embed_) cudaFreeHost(h_embed_);
         if (h_dfl_emb_) cudaFreeHost(h_dfl_emb_);
@@ -358,6 +369,10 @@ public:
         while (spec_advance()) {}
         return spec_finish(stats);
     }
+    bool graph_stats(GraphStats & out) const override {
+        out = graph_runner_.stats();
+        return true;
+    }
 
 private:
     struct Gen {
@@ -368,13 +383,11 @@ private:
         std::chrono::steady_clock::time_point t1;
         Inkling2SpecPolicy policy;
     };
-    // per serving slot (--np): the recurrent / conv state, the latent rows, the indexer cache, the request, the decode graph
+    // per serving slot (--np): the recurrent / conv state, the latent rows, the indexer cache, the request
     struct Slot {
         std::vector<Buf> hist, state, idx_kg, idx_pool;  // per layer (empty where the layer has none)
         std::unique_ptr<KvStore> lat;
         Gen gen;
-        cudaGraphExec_t graph = nullptr;
-        bool warmed = false;
         // a drafted block of this slot inside a batched step (spec_step): the pre-block conv history / state and the
         // block's KDA inputs per recurrent layer, so commit_slot() rolls back as commit() does for the bound slot
         std::vector<Buf> rb_hist0, rb_state0, rb_qkv, rb_conv, rb_g, rb_beta;
@@ -558,11 +571,12 @@ private:
     int rec_off_ = 0;
     Buf rb_out_;  // commit()'s replay output scratch: a recorded block can be wider than chunk_
     static constexpr int kMaxSavedBlock = 32;  // a longer verify block (a prompt) is not recorded: see begin_block()
-    // decode graph: one captured single-token forward, replayed with the position read on the device
+    // decode graph: one captured single-token forward per slot, replayed with the position read on the device
     Buf d_pos_, lat_stage_;
     int * h_pos_ = nullptr;
     float * h_embed_ = nullptr;
     bool use_graph_ = true;
+    FullStepGraphRunner<int> graph_runner_;
     Buf d_rows_pos_;  // --np batched step: each row's position
     std::vector<std::unique_ptr<MappedGguf>> maps_;
     std::map<std::string, const MappedGguf *> map_of_;
@@ -1767,20 +1781,12 @@ private:
         // a block being recorded runs its chunks (including a trailing chunk of one token) through the same code, so the
         // captured single-token graph is not an option inside one
         if (n == 1 && use_graph_ && !in_block_ && (!dsa_ || pos + 1 <= uint32_t(index_topk_))) {
-            auto & sl = slot_[size_t(cur_)];  // one graph per slot: it holds that slot's state pointers
-            if (sl.graph) { ck(cudaGraphLaunch(sl.graph, stream_)); last_rows_ = 1; feat_rows_ = 1; return; }
-            if (sl.warmed) {  // capture the body once; probes (FP32 outputs, paired experts) are settled by the warm step
-                cudaGraph_t g = nullptr;
-                ck(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
-                body(1, pos);
-                ck(cudaStreamEndCapture(stream_, &g));
-                ck(cudaGraphInstantiate(&sl.graph, g, 0));
-                cudaGraphDestroy(g);
-                ck(cudaGraphLaunch(sl.graph, stream_));
-                last_rows_ = 1;
-                return;
-            }
-            sl.warmed = true;
+            // One graph per slot (holds that slot's state pointers); body() guards S_/S2_ against mid-layer throws.
+            auto run_body = [&] { body(1, pos); };
+            graph_runner_.run(stream_, cur_, uint64_t(0), run_body, run_body);
+            last_rows_ = 1;
+            feat_rows_ = 1;
+            return;
         }
         body(n, pos);
         if (in_block_) rec_off_ += n;
@@ -1828,6 +1834,17 @@ private:
     }
 
     void body(int n, uint32_t pos) {
+        // Each layer calls hc_post() (swapping S_/S2_) twice; restore the original pairing on throw so cached slot
+        // graphs (which bake S_.p) and immediate eager fallbacks never read from the swapped buffer.
+        const void * orig_s = S_.p;
+        struct SGuard {
+            Buf & a;
+            Buf & b;
+            const void * orig;
+            ~SGuard() noexcept {
+                if (a.p != orig) std::swap(a, b);
+            }
+        } sg{S_, S2_, orig_s};
         for (size_t li = 0; li < L_.size(); ++li) {
             auto & Y = L_[li];
             const int l = int(li);

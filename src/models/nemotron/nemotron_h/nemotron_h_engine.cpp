@@ -10,6 +10,7 @@
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
 #include "engine.hpp"
+#include "graph_runner.hpp"
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
 #include "quant_kernels.cuh"
@@ -145,9 +146,7 @@ struct NemotronHEngine final : Engine {
     bool all_stacked_exps_ = true;
     bool tiled_experts_acquired_ = false;
     bool tiled_experts_mode_ = false;
-    bool decode_warmed_ = false;
-    cudaGraph_t decode_graphs_[kDecodeGraphBuckets]{};
-    cudaGraphExec_t decode_execs_[kDecodeGraphBuckets]{};
+    FullStepGraphRunner<int> graph_runner_;
 
     // Sparse per-layer states: Mamba-2 conv + SSM (n_mamba_layers) and NoPE GQA KV (n_attn_layers).
     std::vector<Buf> conv_state_;  // FP32 [d_conv_ch, d_conv - 1]
@@ -206,6 +205,15 @@ struct NemotronHEngine final : Engine {
 
         ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         try {
+            {
+                GraphCachePolicy gpol{};
+                gpol.max_slots = static_cast<size_t>(kDecodeGraphBuckets);
+                gpol.warmup_hits = 1;
+                gpol.retry_clear_on_oom = true;
+                GraphRunnerHooks ghooks{};
+                ghooks.tag = "nemotron_h";
+                graph_runner_.configure(gpol, std::move(ghooks));
+            }
             cb(cublasCreate(&blas));
             cb(cublasSetStream(blas, stream));
             cb(cublasSetMathMode(blas, CUBLAS_TENSOR_OP_MATH));
@@ -225,58 +233,40 @@ struct NemotronHEngine final : Engine {
             reset_mamba_states();
             ck(cudaStreamSynchronize(stream));
         } catch (...) {
-            if (tiled_experts_acquired_) {
-                tqllm_cuda::release_tiled_experts(tiled_experts_mode_);
-                tiled_experts_acquired_ = false;
-            }
-            if (h_pos_) {
-                cudaFreeHost(h_pos_);
-                h_pos_ = nullptr;
-            }
-            if (h_tokens_) {
-                cudaFreeHost(h_tokens_);
-                h_tokens_ = nullptr;
-            }
-            if (blas) {
-                cublasDestroy(blas);
-            }
-            if (stream) {
-                cudaStreamDestroy(stream);
-            }
+            cleanup();
             throw;
         }
     }
 
-    void destroy_decode_graphs() {
-        for (int b = 0; b < kDecodeGraphBuckets; ++b) {
-            if (decode_execs_[b]) {
-                cudaGraphExecDestroy(decode_execs_[b]);
-                decode_execs_[b] = nullptr;
-            }
-            if (decode_graphs_[b]) {
-                cudaGraphDestroy(decode_graphs_[b]);
-                decode_graphs_[b] = nullptr;
-            }
+    void cleanup() noexcept {
+        if (stream) {
+            (void) cudaStreamSynchronize(stream);
+        }
+        graph_runner_.clear();
+        if (tiled_experts_acquired_) {
+            tqllm_cuda::release_tiled_experts(tiled_experts_mode_);
+            tiled_experts_acquired_ = false;
+        }
+        if (h_pos_) {
+            cudaFreeHost(h_pos_);
+            h_pos_ = nullptr;
+        }
+        if (h_tokens_) {
+            cudaFreeHost(h_tokens_);
+            h_tokens_ = nullptr;
+        }
+        if (blas) {
+            cublasDestroy(blas);
+            blas = nullptr;
+        }
+        if (stream) {
+            cudaStreamDestroy(stream);
+            stream = nullptr;
         }
     }
 
     ~NemotronHEngine() override {
-        destroy_decode_graphs();
-        if (tiled_experts_acquired_) {
-            tqllm_cuda::release_tiled_experts(tiled_experts_mode_);
-        }
-        if (h_pos_) {
-            cudaFreeHost(h_pos_);
-        }
-        if (h_tokens_) {
-            cudaFreeHost(h_tokens_);
-        }
-        if (blas) {
-            cublasDestroy(blas);
-        }
-        if (stream) {
-            cudaStreamDestroy(stream);
-        }
+        cleanup();
     }
 
     const void * arena_upload(const void * host, size_t bytes) {
@@ -1126,22 +1116,13 @@ struct NemotronHEngine final : Engine {
         std::memcpy(h_tokens_, ids, size_t(n) * sizeof(uint32_t));
 
         if (n == 1 && pos > 0 && head && all_stacked_exps_) {
-            if (!decode_warmed_) {
-                emit_forward_device(1, seq_max, true);
-                decode_warmed_ = true;
-                return;
-            }
             const bool fixed_attn = (hp.n_attn_layers == 0 || hp.n_embd_head_k == 128 || hp.n_embd_head_k == 256);
             const int b = fixed_attn ? 0 : decode_bucket(seq_max);
             const int b_max = fixed_attn ? static_cast<int>(context_) : decode_bucket_max(b);
-            if (!decode_execs_[b]) {
-                ck(cudaStreamSynchronize(stream));
-                ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-                emit_forward_device(1, b_max, true);
-                ck(cudaStreamEndCapture(stream, &decode_graphs_[b]));
-                ck(cudaGraphInstantiate(&decode_execs_[b], decode_graphs_[b], nullptr, nullptr, 0));
-            }
-            ck(cudaGraphLaunch(decode_execs_[b], stream));
+            graph_runner_.run(
+                stream, b, uint64_t(0),
+                [&] { emit_forward_device(1, b_max, true); },
+                [&] { emit_forward_device(1, seq_max, true); });
             return;
         }
 
@@ -1266,6 +1247,10 @@ struct NemotronHEngine final : Engine {
     }
 
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
+    bool graph_stats(GraphStats & out) const override {
+        out = graph_runner_.stats();
+        return true;
+    }
 
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
         if (n < 0 || n > 8) {

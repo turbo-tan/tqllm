@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "tqllm/model.hpp"
+#include "graph_plan.hpp"
 #include "../core/state_blob.hpp"
 
 namespace tqllm {
@@ -178,6 +179,9 @@ struct Engine {
     // engine does not have them (a shortlist head, or a drafter / MTP head ran after them). Engine thread, right after
     // spec_begin (a later step overwrites them).
     virtual bool first_logits(std::vector<float> & out) const { (void) out; return false; }
+    // Read-only CUDA graph runner counters (warmups, captures, replays, evictions, invalidations);
+    // returns false for engines that do not use GraphRunner.
+    virtual bool graph_stats(GraphStats & out) const { (void) out; return false; }
     // tqSense readouts: the next spec_begin also returns the next-token log-probs at these prompt positions (one prefill,
     // the head only at those rows); ids[i]: the candidates read at pos[i]. false: the engine cannot (nothing is set).
     virtual bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) { (void) pos, (void) ids; return false; }
