@@ -1706,6 +1706,15 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             std::fprintf(stderr, "tqllm: MTP bank restored before the %d-token decode-step piece\n", e - b);
         stepped = turn && e - b < kTurnShort ? true : e - b >= kTurnShort ? false : stepped;
         auto tl = pclk::now();
+        // a short piece while the banks are lent builds them beside the prefill's buffers: they leave the refill's keep free,
+        // the step's own buffers come after them (#410: 25 MB were left on a 3090, and the next buffer did not fit)
+        struct BuildKeep {
+            tqllm::MixedExpertCache * c;
+            ~BuildKeep() { if (c) c->set_build_keep(0); }
+        } build_keep{e - b < kTurnShort && S().ledger_ && S().ledger_->state() == tqllm::BankLedger::State::Borrowed ? f_.cache.get() : nullptr};
+        if (build_keep.c)
+            build_keep.c->set_build_keep(tqllm::flashnext::bank_tier_keep_bytes(
+                f_.cp->run.small_card, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter));
         auto & dm = *S().model_;  // a kept state inside this chunk is taken while its layers run (prefill_layer)
         std::unique_ptr<Device<float>> rows;
         if (first_prep) {
