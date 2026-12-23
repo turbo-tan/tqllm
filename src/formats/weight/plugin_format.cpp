@@ -69,7 +69,46 @@ struct PluginPatch final : WeightFormat {
     }
     bool pair_matvec_f32(const Mat & a, const Mat & b, const __half * x, float * ya, float * yb, int n,
                          cudaStream_t s) const override {
-        return !d.gpu_matvec && base->pair_matvec_f32(a, b, x, ya, yb, n, s);
+        if (d.gpu_matvec || a.fmt != this || b.fmt != this) return false;
+        Mat pa = a, pb = b;
+        pa.fmt = base.get();
+        pb.fmt = base.get();
+        return base->pair_matvec_f32(pa, pb, x, ya, yb, n, s);
+    }
+    bool grouped_slices_matvec_f32_supported(const Mat * slices, int groups) const override {
+        if (d.gpu_matvec || !slices || groups <= 1) return false;
+        std::vector<Mat> mapped(slices, slices + groups);
+        for (Mat & m : mapped) {
+            if (m.fmt != this) return false;
+            m.fmt = base.get();
+        }
+        return base->grouped_slices_matvec_f32_supported(mapped.data(), groups);
+    }
+    bool grouped_slices_matvec_f32(const Mat * slices, int groups, const __half * x, float * y, int n,
+                                   cudaStream_t s) const override {
+        if (d.gpu_matvec || !slices || groups <= 1) return false;
+        std::vector<Mat> mapped(slices, slices + groups);
+        for (Mat & m : mapped) {
+            if (m.fmt != this) return false;
+            m.fmt = base.get();
+        }
+        return base->grouped_slices_matvec_f32(mapped.data(), groups, x, y, n, s);
+    }
+    void warm_pair_matvec(const Mat & a, const Mat & b) const override {
+        if (d.gpu_matvec || a.fmt != this || b.fmt != this) return;
+        Mat pa = a, pb = b;
+        pa.fmt = base.get();
+        pb.fmt = base.get();
+        base->warm_pair_matvec(pa, pb);
+    }
+    void warm_grouped_slices(const Mat * slices, int groups) const override {
+        if (d.gpu_matvec || !slices || groups <= 1) return;
+        std::vector<Mat> mapped(slices, slices + groups);
+        for (Mat & m : mapped) {
+            if (m.fmt != this) return;
+            m.fmt = base.get();
+        }
+        base->warm_grouped_slices(mapped.data(), groups);
     }
     // a patched matvec replaces the strided variant too, so every decode matvec runs the plugin's kernel
     bool matvec_ld(const Mat & m, const __half * x, __nv_bfloat16 * y, int n, int ldy, cudaStream_t s) const override {

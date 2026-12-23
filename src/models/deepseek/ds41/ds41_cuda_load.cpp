@@ -531,8 +531,8 @@ Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int grou
 
 Ds41Matrix ds41_load_grouped_matrix(const GgufFile &g, const std::string &prefix, int groups, bool allow_tile_dense,
                                     const Upload &put, cudaStream_t stream, const char *err_prefix) {
+    Ds41Matrix result;
     if (g.tensors.count(prefix + ".slice.0.weight")) {
-        Ds41Matrix result;
         result.groups.reserve(size_t(groups));
         for (int grp = 0; grp < groups; ++grp) {
             result.groups.push_back(
@@ -540,9 +540,12 @@ Ds41Matrix ds41_load_grouped_matrix(const GgufFile &g, const std::string &prefix
                                  put, stream, err_prefix).mat);
         }
         if (groups == 1) result.mat = result.groups.front();
-        return result;
+    } else {
+        result = ds41_load_matrix(g, prefix + ".weight", groups, allow_tile_dense, put, stream, err_prefix);
     }
-    return ds41_load_matrix(g, prefix + ".weight", groups, allow_tile_dense, put, stream, err_prefix);
+    if (groups > 1 && result.groups.size() == size_t(groups) && result.groups[0].fmt)
+        result.groups[0].fmt->warm_grouped_slices(result.groups.data(), groups);
+    return result;
 }
 
 bool Ds41Cuda::has_fast_host_tier() const {
@@ -610,6 +613,7 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
         w.qa = matrix(p + "attn_q_a.weight");
         w.qb = matrix(p + "attn_q_b.weight");
         w.kv = matrix(p + "attn_kv.weight");
+        ds41_warm_pair(w.qa.mat, w.kv.mat);
         w.oa = ds41_load_grouped_matrix(g, p + "attn_output_a", cfg.o_groups, /*allow_tile_dense=*/true,
                                         put, s(), "deepseek41");
         w.ob = matrix(p + "attn_output_b.weight");
@@ -618,7 +622,10 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
         w.sinks = vector(p + "attn_sinks.weight");
         if (cfg.is_kv_source(l)) {
             w.compressor = matrix(p + "attn_compressor_kv.weight");
-            if (cfg.compress_ratios[l] == 2) w.compressor_gate = matrix(p + "attn_compressor_gate.weight");
+            if (cfg.compress_ratios[l] == 2) {
+                w.compressor_gate = matrix(p + "attn_compressor_gate.weight");
+                ds41_warm_pair(w.compressor.mat, w.compressor_gate.mat);
+            }
             w.compressor_norm = vector(p + "attn_compressor_norm.weight");
             w.ik = matrix(p + "indexer.attn_k.weight");
             w.ik_norm = vector(p + "indexer.k_norm.weight");
@@ -637,6 +644,7 @@ void Ds41Cuda::load_weights(const GgufFile &g) {
             w.shared_gate = matrix(p + "ffn_gate_shexp.weight");
             w.shared_up = matrix(p + "ffn_up_shexp.weight");
             w.shared_down = matrix(p + "ffn_down_shexp.weight");
+            ds41_warm_pair(w.shared_gate.mat, w.shared_up.mat);
         }
     }
 }

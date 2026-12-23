@@ -6,6 +6,7 @@
 #include "weight_format.hpp"
 #include "cpu_x3.hpp"
 #include "device_caps.hpp"
+#include "graph_capture.hpp"
 #include "x3_record.hpp"
 #include "window.hpp"
 #include "gguf.hpp"
@@ -533,6 +534,487 @@ int main(int argc, char ** argv) try {
         cudaFree(dy_narrow); cudaFree(dy_wide);
     }
 
+    {   // Non-512-multiple rows (rows % 128 == 0 && rows % 512 != 0, e.g. DS41 F=2304): covers single-group
+        // rows={128,256,384} and multi-group partial-512 tails {640,768,896} at cols=3072 (kparts=2 > 1),
+        // both per_slot_input=true (topk=1) and per_slot_input=false (topk=8, DS41 gate/up), with partial-wide
+        // counts (48, 52) and multi-part same-codec wide lists (L.count=3). Checks accuracy vs expert_matvec,
+        // bitwise wide+narrow == narrow-only pmoe (when window enabled), and leading+trailing OOB sentinels.
+        const int cols = 3072;
+        const int Kp[E] = {2, 3, 2, 2, 2, 3};  // e=2(48), e=3(52), e=4(64) share K2 -> multi-part wide list
+        const int bcnt[E] = {1, 16, 48, 52, 64, 75};
+        const int cap_b = 75;
+        int total_a = 0;
+        for (int e = 0; e < E; ++e) total_a += bcnt[e];  // 256 == 32 * 8
+        std::vector<int> counts(bcnt, bcnt + E), groups(size_t(E) * cap_b, -1), ids_b(size_t(total_a), 0);
+        int cur_a = 0;
+        for (int e = 0; e < E; ++e) {
+            for (int i = 0; i < bcnt[e]; ++i) {
+                groups[size_t(e) * cap_b + i] = cur_a;
+                ids_b[size_t(cur_a)] = e;
+                ++cur_a;
+            }
+        }
+        // Split bcnt into 3 narrow-only chunks (<= 32 per expert) for bitwise wide+narrow vs narrow-only pmoe check.
+        std::array<std::vector<int>, 3> n_counts, n_groups;
+        std::array<int *, 3> d_ng{};
+        for (int pass = 0; pass < 3; ++pass) {
+            n_counts[size_t(pass)].assign(E, 0);
+            n_groups[size_t(pass)].assign(size_t(E) * 32, -1);
+            const int off = pass * 32;
+            for (int e = 0; e < E; ++e) {
+                const int c = std::max(0, std::min(32, bcnt[e] - off));
+                n_counts[size_t(pass)][size_t(e)] = c;
+                for (int i = 0; i < c; ++i)
+                    n_groups[size_t(pass)][size_t(e) * 32 + i] = groups[size_t(e) * cap_b + off + i];
+            }
+            d_ng[size_t(pass)] = up(n_groups[size_t(pass)]);
+        }
+        int * dgb = up(groups), * dib = up(ids_b);
+        std::vector<__half> xb(size_t(total_a) * cols);
+        for (auto & v : xb) v = __float2half(rnd());
+        __half * dxb = up(xb);
+        const size_t pad_el = 512;
+        auto bf16_guard_ok = [&](const std::vector<__nv_bfloat16> & buf, size_t start, size_t cnt) {
+            for (size_t i = 0; i < cnt; ++i) {
+                uint16_t v = 0;
+                std::memcpy(&v, &buf[start + i], 2);
+                if (v != 0xA5A5u) return false;
+            }
+            return true;
+        };
+        auto bf16_rel_rms = [&](const std::vector<__nv_bfloat16> & a, const std::vector<__nv_bfloat16> & b,
+                                size_t off_b, size_t n_el) {
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < n_el; ++i) {
+                const double va = __bfloat162float(a[i]);
+                const double vb = __bfloat162float(b[off_b + i]);
+                const double d = va - vb;
+                num += d * d;
+                den += va * va;
+            }
+            return std::sqrt(num / std::max(den, 1e-12));
+        };
+        for (int rows : {128, 256, 384, 640, 768, 896}) {
+            std::vector<char> raw_p;
+            for (int e = 0; e < E; ++e) {
+                const uint32_t words = 16u * uint32_t(Kp[e]);
+                const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), words, X3_CODEC_MUL1);
+                raw_p.insert(raw_p.end(), reinterpret_cast<const char *>(&rec),
+                             reinterpret_cast<const char *>(&rec) + sizeof rec);
+                for (size_t i = 0; i < size_t(rows / 16) * (cols / 16) * words; ++i) {
+                    const uint16_t w = uint16_t(lcg() >> 16);
+                    raw_p.insert(raw_p.end(), reinterpret_cast<const char *>(&w),
+                                 reinterpret_cast<const char *>(&w) + 2);
+                }
+                for (int i = 0; i < cols + rows; ++i) {
+                    const __half h = __float2half(0.5f + std::fabs(rnd()));
+                    raw_p.insert(raw_p.end(), reinterpret_cast<const char *>(&h),
+                                 reinterpret_cast<const char *>(&h) + 2);
+                }
+            }
+            const Mat mp = wf->load(raw_p, rows * E, cols, upload, s);
+            const size_t out_el = size_t(total_a) * size_t(rows);
+            __nv_bfloat16 * dy_ref = nullptr, * dy_b = nullptr, * dy_nar = nullptr;
+            ck(cudaMalloc(&dy_ref, out_el * 2));
+            ck(cudaMalloc(&dy_b, (out_el + 2 * pad_el) * 2));
+            ck(cudaMalloc(&dy_nar, out_el * 2));
+
+            // Exercise both per_slot_input=true (topk=1) and per_slot_input=false (topk=8, DS41 gate/up).
+            for (int mode = 0; mode < 2; ++mode) {
+                const bool per_slot = (mode == 0);
+                const int topk_m = per_slot ? 1 : 8;
+                const int ntok_m = total_a / topk_m;
+                ck(cudaMemsetAsync(dy_b, 0xA5, (out_el + 2 * pad_el) * 2, s));
+                for (int t = 0; t < ntok_m; ++t) {
+                    wf->expert_matvec(mp, dxb + size_t(t) * cols, dy_ref + size_t(t) * topk_m * rows,
+                                      rows, dib + t * topk_m, 1, topk_m, per_slot, s);
+                }
+                check(wf->expert_gemm_with_host_counts(mp, dxb, dy_b + pad_el, rows, nullptr, counts.data(), dgb,
+                                                       cap_b, E, topk_m, per_slot, s),
+                      "partial-512 pmoe/pmoe_wide rows=" + std::to_string(rows) + " per_slot=" + std::to_string(per_slot));
+                bool nar_exact = true;
+                if (wf->has_matvec_ld()) {
+                    ck(cudaMemsetAsync(dy_nar, 0xA5, out_el * 2, s));
+                    for (int pass = 0; pass < 3; ++pass) {
+                        check(wf->expert_gemm_with_host_counts(mp, dxb, dy_nar, rows, nullptr,
+                                                               n_counts[size_t(pass)].data(), d_ng[size_t(pass)],
+                                                               32, E, topk_m, per_slot, s),
+                              "partial-512 narrow-only rows=" + std::to_string(rows));
+                    }
+                }
+                ck(cudaStreamSynchronize(s));
+                const auto r_ref = down(dy_ref, out_el);
+                const auto r_got = down(dy_b, out_el + 2 * pad_el);
+                const double rel = bf16_rel_rms(r_ref, r_got, pad_el, out_el);
+                const double tol = wf->has_matvec_ld() ? 1e-4 : 3e-3;
+                const bool guard_ok = bf16_guard_ok(r_got, 0, pad_el) && bf16_guard_ok(r_got, pad_el + out_el, pad_el);
+                if (wf->has_matvec_ld()) {
+                    const auto r_nar = down(dy_nar, out_el);
+                    nar_exact = std::memcmp(r_nar.data(), r_got.data() + pad_el, out_el * 2) == 0;
+                    check(nar_exact, "partial-512 rows=" + std::to_string(rows) +
+                                     " per_slot=" + std::to_string(per_slot) + " wide+narrow bitwise == narrow-only");
+                }
+                if (per_slot) {
+                    std::printf("x3_moe partial-512 rows=%d (mod512=%d, cols=%d, kp=2): rel=%.2e wide==nar=%s guard=%s\n",
+                                rows, rows % 512, cols, rel, wf->has_matvec_ld() ? (nar_exact ? "OK" : "DIFF") : "skip",
+                                guard_ok ? "OK" : "OVERWRITE");
+                }
+                check(rel < tol, "partial-512 rows=" + std::to_string(rows) +
+                                 " per_slot=" + std::to_string(per_slot) + " rel_rms vs expert_matvec");
+                check(guard_ok, "partial-512 rows=" + std::to_string(rows) +
+                                " per_slot=" + std::to_string(per_slot) + " no leading/trailing OOB write");
+            }
+            cudaFree(dy_ref); cudaFree(dy_b); cudaFree(dy_nar);
+        }
+        for (int pass = 0; pass < 3; ++pass) cudaFree(d_ng[size_t(pass)]);
+        cudaFree(dxb); cudaFree(dgb); cudaFree(dib);
+    }
+
+    {   // Fused dense pair_matvec_f32 (equal & asymmetric rows, cols=5120 kparts>1) and grouped_slices_matvec_f32
+        // (groups = 4, 8, and 12 crossing XW_MAX_PARTS = 8, cols=2048 kparts>1): bitwise identity vs per-matrix
+        // matvec_f32 across NB=1 and NB=2 (n=1..16), leading+trailing OOB sentinels, poisoned-output rejection
+        // checks, unwarmed capture decline + retired-scratch UAF safety, and cold NB=2 graph capture/replay.
+        auto make_dense_x3 = [&](int rows, int cols, int kh) -> Mat {
+            const uint32_t words = uint32_t(8 * kh);
+            const X3Record rec = x3_record_make(uint32_t(rows), uint32_t(cols), words, X3_CODEC_MUL1);
+            std::vector<char> raw;
+            raw.insert(raw.end(), reinterpret_cast<const char *>(&rec),
+                       reinterpret_cast<const char *>(&rec) + sizeof rec);
+            for (size_t i = 0; i < size_t(rows / 16) * size_t(cols / 16) * words; ++i) {
+                const uint16_t w = uint16_t(lcg() >> 16);
+                raw.insert(raw.end(), reinterpret_cast<const char *>(&w), reinterpret_cast<const char *>(&w) + 2);
+            }
+            for (int i = 0; i < cols + rows; ++i) {
+                const __half h = __float2half(0.5f + std::fabs(rnd()));
+                raw.insert(raw.end(), reinterpret_cast<const char *>(&h), reinterpret_cast<const char *>(&h) + 2);
+            }
+            return wf->load(raw, rows, cols, upload, s);
+        };
+        const uint32_t kGuardU32 = 0x5A5A5A5Au;
+        auto guard_intact = [&](const std::vector<float> & buf, size_t start, size_t count) {
+            for (size_t i = 0; i < count; ++i) {
+                uint32_t bits = 0;
+                std::memcpy(&bits, &buf[start + i], 4);
+                if (bits != kGuardU32) return false;
+            }
+            return true;
+        };
+        const size_t pad_f = 128;
+
+        // 1) Cold-capture / unwarmed decline / retired-scratch UAF regression on a fresh large pair (3072+3072 x 5120,
+        //    strictly larger than any prior single-matrix sc.win_cap).
+        if (wf->has_matvec_ld()) {
+            const int big_r = 3072, big_c = 5120;
+            const Mat big_a = make_dense_x3(big_r, big_c, 6);
+            const Mat big_b = make_dense_x3(big_r, big_c, 6);
+            std::vector<__half> hx_big(size_t(16) * big_c);
+            for (auto & v : hx_big) v = __float2half(rnd());
+            __half * dx_big = up(hx_big);
+            float * dya_ref = nullptr, * dyb_ref = nullptr, * dya = nullptr, * dyb = nullptr;
+            ck(cudaMalloc(&dya_ref, size_t(16) * big_r * sizeof(float)));
+            ck(cudaMalloc(&dyb_ref, size_t(16) * big_r * sizeof(float)));
+            ck(cudaMalloc(&dya, (size_t(16) * big_r + 2 * pad_f) * sizeof(float)));
+            ck(cudaMalloc(&dyb, (size_t(16) * big_r + 2 * pad_f) * sizeof(float)));
+
+            // Before warm_pair_matvec: capture sees need > sc.win_cap -> returns false cleanly and lets fallback
+            // capture bake the smaller sc.win pointer into ge_fallback.
+            bool declined_in_capture = false;
+            ck(cudaStreamSynchronize(s));
+            cudaGraph_t cg_fb = capture_graph(s, [&]() {
+                declined_in_capture = !wf->pair_matvec_f32(big_a, big_b, dx_big, dya + pad_f, dyb + pad_f, 5, s);
+                if (declined_in_capture) {
+                    wf->matvec_f32(big_a, dx_big, dya + pad_f, 5, s);
+                    wf->matvec_f32(big_b, dx_big, dyb + pad_f, 5, s);
+                }
+            });
+            check(declined_in_capture, "pair_matvec_f32 declines cleanly inside capture when unwarmed");
+            GraphExec ge_fb(instantiate_graph(cg_fb));
+
+            // Now warm_pair_matvec grows sc.win (retiring the captured address safely), then cold-capture NB=2 (n=16)
+            // with ZERO prior eager pair_matvec_f32 calls.
+            wf->warm_pair_matvec(big_a, big_b);
+            cudaGraph_t cg_cold = capture_graph(s, [&]() {
+                check(wf->pair_matvec_f32(big_a, big_b, dx_big, dya + pad_f, dyb + pad_f, 16, s),
+                      "pair_matvec_f32 cold NB=2 capture immediately after warm_pair_matvec");
+            });
+            GraphExec ge_cold(instantiate_graph(cg_cold));
+
+            // Replay BOTH the new cold NB=2 pair graph AND the older fallback graph on fresh inputs (verifies no UAF).
+            for (int which = 0; which < 2; ++which) {
+                const int gn = (which == 0) ? 16 : 5;
+                const size_t n_el = size_t(gn) * big_r;
+                for (auto & v : hx_big) v = __float2half(rnd());
+                ck(cudaMemcpyAsync(dx_big, hx_big.data(), size_t(gn) * big_c * sizeof(__half), cudaMemcpyHostToDevice, s));
+                ck(cudaMemsetAsync(dya, 0x5A, (n_el + 2 * pad_f) * sizeof(float), s));
+                ck(cudaMemsetAsync(dyb, 0x5A, (n_el + 2 * pad_f) * sizeof(float), s));
+                ck(cudaGraphLaunch(which == 0 ? ge_cold.get() : ge_fb.get(), s));
+                wf->matvec_f32(big_a, dx_big, dya_ref, gn, s);
+                wf->matvec_f32(big_b, dx_big, dyb_ref, gn, s);
+                ck(cudaStreamSynchronize(s));
+                const auto ra = down(dya_ref, n_el), rb = down(dyb_ref, n_el);
+                const auto ga = down(dya, n_el + 2 * pad_f), gb = down(dyb, n_el + 2 * pad_f);
+                check(std::memcmp(ra.data(), ga.data() + pad_f, n_el * sizeof(float)) == 0 &&
+                      std::memcmp(rb.data(), gb.data() + pad_f, n_el * sizeof(float)) == 0,
+                      which == 0 ? "pair_matvec_f32 cold NB=2 replay bitwise == matvec_f32"
+                                 : "pair_matvec_f32 retired-scratch fallback replay bitwise == matvec_f32");
+                check(guard_intact(ga, 0, pad_f) && guard_intact(ga, pad_f + n_el, pad_f) &&
+                      guard_intact(gb, 0, pad_f) && guard_intact(gb, pad_f + n_el, pad_f),
+                      "pair_matvec_f32 graph replay no leading/trailing OOB write");
+            }
+            cudaFree(dx_big); cudaFree(dya_ref); cudaFree(dyb_ref); cudaFree(dya); cudaFree(dyb);
+        }
+
+        // 2) pair_matvec_f32 eager & negative checks at cols=5120 (kparts > 1): asymmetric (1536+576, DS41 qa+kv)
+        //    and equal rows (2304+2304, DS41 shared_gate+shared_up).
+        const int p_c = 5120;
+        const Mat ma = make_dense_x3(1536, p_c, 6);
+        const Mat mb = make_dense_x3(640, p_c, 6);
+        const Mat m_eq_a = make_dense_x3(2304, p_c, 6);
+        const Mat m_eq_b = make_dense_x3(2304, p_c, 6);
+        const Mat mc_diff_codec = make_dense_x3(640, p_c, 4);
+        const Mat md_diff_cols = make_dense_x3(640, 512, 6);
+        const Mat mk1_a = make_dense_x3(640, p_c, 2);  // KH=2 (K1.0): window_f32 == nullptr
+        const Mat mk1_b = make_dense_x3(640, p_c, 2);
+        wf->warm_pair_matvec(ma, mb);
+        wf->warm_pair_matvec(m_eq_a, m_eq_b);
+
+        const int max_pr = 2304;
+        float * dya_ref = nullptr, * dyb_ref = nullptr, * dya = nullptr, * dyb = nullptr;
+        ck(cudaMalloc(&dya_ref, size_t(16) * max_pr * sizeof(float)));
+        ck(cudaMalloc(&dyb_ref, size_t(16) * max_pr * sizeof(float)));
+        ck(cudaMalloc(&dya, (size_t(16) * max_pr + 2 * pad_f) * sizeof(float)));
+        ck(cudaMalloc(&dyb, (size_t(16) * max_pr + 2 * pad_f) * sizeof(float)));
+        std::vector<__half> hx(size_t(16) * p_c);
+        for (auto & v : hx) v = __float2half(rnd());
+        __half * dx = up(hx);
+
+        // Rejected calls must return false WITHOUT touching poisoned outputs.
+        const size_t chk_el = size_t(max_pr) + 2 * pad_f;
+        ck(cudaMemsetAsync(dya, 0x5A, chk_el * sizeof(float), s));
+        ck(cudaMemsetAsync(dyb, 0x5A, chk_el * sizeof(float), s));
+        check(!wf->pair_matvec_f32(ma, mc_diff_codec, dx, dya + pad_f, dyb + pad_f, 1, s), "pair_matvec_f32 rejects mixed codecs");
+        check(!wf->pair_matvec_f32(ma, md_diff_cols, dx, dya + pad_f, dyb + pad_f, 1, s), "pair_matvec_f32 rejects mismatched cols");
+        check(!wf->pair_matvec_f32(mk1_a, mk1_b, dx, dya + pad_f, dyb + pad_f, 1, s), "pair_matvec_f32 rejects K1.0 (no window_f32)");
+        check(!wf->pair_matvec_f32(ma, mb, dx, dya + pad_f, dyb + pad_f, 0, s), "pair_matvec_f32 rejects n=0");
+        check(!wf->pair_matvec_f32(ma, mb, dx, dya + pad_f, dyb + pad_f, 17, s), "pair_matvec_f32 rejects n>max");
+        check(!wf->pair_matvec_f32(ma, mb, nullptr, dya + pad_f, dyb + pad_f, 1, s), "pair_matvec_f32 rejects null x");
+        check(!wf->pair_matvec_f32(ma, mb, dx, nullptr, dyb + pad_f, 1, s), "pair_matvec_f32 rejects null ya");
+        check(!wf->pair_matvec_f32(ma, mb, dx, dya + pad_f, nullptr, 1, s), "pair_matvec_f32 rejects null yb");
+        ck(cudaStreamSynchronize(s));
+        check(guard_intact(down(dya, chk_el), 0, chk_el) && guard_intact(down(dyb, chk_el), 0, chk_el),
+              "pair_matvec_f32 rejected calls leave outputs unmodified");
+
+        if (wf->has_matvec_ld()) {
+            const std::array<std::pair<Mat, Mat>, 2> pairs = {{{ma, mb}, {m_eq_a, m_eq_b}}};
+            for (const auto & pr : pairs) {
+                for (int n : {1, 5, 8, 12, 16}) {
+                    const size_t na = size_t(n) * size_t(pr.first.rows), nb = size_t(n) * size_t(pr.second.rows);
+                    ck(cudaMemsetAsync(dya, 0x5A, (na + 2 * pad_f) * sizeof(float), s));
+                    ck(cudaMemsetAsync(dyb, 0x5A, (nb + 2 * pad_f) * sizeof(float), s));
+                    wf->matvec_f32(pr.first, dx, dya_ref, n, s);
+                    wf->matvec_f32(pr.second, dx, dyb_ref, n, s);
+                    check(wf->pair_matvec_f32(pr.first, pr.second, dx, dya + pad_f, dyb + pad_f, n, s),
+                          "pair_matvec_f32 launch n=" + std::to_string(n));
+                    ck(cudaStreamSynchronize(s));
+                    const auto ra = down(dya_ref, na), rb = down(dyb_ref, nb);
+                    const auto ga = down(dya, na + 2 * pad_f), gb = down(dyb, nb + 2 * pad_f);
+                    check(std::memcmp(ra.data(), ga.data() + pad_f, na * sizeof(float)) == 0 &&
+                          std::memcmp(rb.data(), gb.data() + pad_f, nb * sizeof(float)) == 0,
+                          "pair_matvec_f32 bitwise == matvec_f32 rows=" + std::to_string(pr.first.rows) + "+" +
+                          std::to_string(pr.second.rows) + " n=" + std::to_string(n));
+                    check(guard_intact(ga, 0, pad_f) && guard_intact(ga, pad_f + na, pad_f) &&
+                          guard_intact(gb, 0, pad_f) && guard_intact(gb, pad_f + nb, pad_f),
+                          "pair_matvec_f32 no leading/trailing OOB write n=" + std::to_string(n));
+                }
+            }
+        } else {
+            check(!wf->pair_matvec_f32(ma, mb, dx, dya + pad_f, dyb + pad_f, 1, s),
+                  "pair_matvec_f32 declines when window disabled");
+        }
+        std::printf("x3_moe pair_matvec_f32 (cols=%d kp>1, asym+equal, n=1..16 + cold NB=2 graph): %s\n",
+                    p_c, wf->has_matvec_ld() ? (ok ? "bitwise OK" : "FAILED") : "declined (x3v)");
+        cudaFree(dx); cudaFree(dya_ref); cudaFree(dyb_ref); cudaFree(dya); cudaFree(dyb);
+
+        // 3) grouped_slices_matvec_f32 (groups = 4, 8, 12 crossing XW_MAX_PARTS = 8, cols = 2048 kparts > 1)
+        const int gr_r = 256, gr_c = 2048, max_g = 12;
+        std::vector<Mat> slices;
+        slices.reserve(size_t(max_g));
+        for (int gi = 0; gi < max_g; ++gi) slices.push_back(make_dense_x3(gr_r, gr_c, 6));
+        std::vector<Mat> bad_codec = {slices[0], make_dense_x3(gr_r, gr_c, 4)};
+        std::vector<Mat> bad_rows = {slices[0], make_dense_x3(gr_r * 2, gr_c, 6)};
+        std::vector<Mat> bad_cols = {slices[0], make_dense_x3(gr_r, gr_c / 2, 6)};
+        std::vector<Mat> bad_k1 = {make_dense_x3(gr_r, gr_c, 2), make_dense_x3(gr_r, gr_c, 2)};
+
+        check(wf->grouped_slices_matvec_f32_supported(slices.data(), 4) == wf->has_matvec_ld(),
+              "grouped_slices_matvec_f32_supported matches has_matvec_ld on valid slices");
+        check(!wf->grouped_slices_matvec_f32_supported(nullptr, 4), "grouped_slices_supported rejects nullptr");
+        check(!wf->grouped_slices_matvec_f32_supported(slices.data(), 1), "grouped_slices_supported rejects groups<=1");
+        check(!wf->grouped_slices_matvec_f32_supported(bad_codec.data(), 2), "grouped_slices_supported rejects mixed codecs");
+        check(!wf->grouped_slices_matvec_f32_supported(bad_rows.data(), 2), "grouped_slices_supported rejects mismatched rows");
+        check(!wf->grouped_slices_matvec_f32_supported(bad_cols.data(), 2), "grouped_slices_supported rejects mismatched cols");
+        check(!wf->grouped_slices_matvec_f32_supported(bad_k1.data(), 2), "grouped_slices_supported rejects K1.0");
+
+        for (int groups : {4, 8, 12}) {
+            wf->warm_grouped_slices(slices.data(), groups);
+            const size_t max_in = size_t(16) * size_t(groups) * size_t(gr_c);
+            const size_t max_out = size_t(16) * size_t(groups) * size_t(gr_r);
+            std::vector<__half> gx(max_in);
+            for (auto & v : gx) v = __float2half(rnd());
+            __half * dgx = up(gx);
+            __half * dgx_slice = nullptr;
+            float * dgy = nullptr, * dgy_slice = nullptr;
+            ck(cudaMalloc(&dgx_slice, size_t(16) * gr_c * sizeof(__half)));
+            ck(cudaMalloc(&dgy, (max_out + 2 * pad_f) * sizeof(float)));
+            ck(cudaMalloc(&dgy_slice, size_t(16) * gr_r * sizeof(float)));
+
+            if (groups == 4) {
+                const size_t rchk = size_t(groups) * gr_r + 2 * pad_f;
+                ck(cudaMemsetAsync(dgy, 0x5A, rchk * sizeof(float), s));
+                check(!wf->grouped_slices_matvec_f32(nullptr, 4, dgx, dgy + pad_f, 1, s), "grouped_slices rejects null slices");
+                check(!wf->grouped_slices_matvec_f32(slices.data(), 0, dgx, dgy + pad_f, 1, s), "grouped_slices rejects groups=0");
+                check(!wf->grouped_slices_matvec_f32(slices.data(), 1, dgx, dgy + pad_f, 1, s), "grouped_slices rejects groups=1");
+                check(!wf->grouped_slices_matvec_f32(bad_codec.data(), 2, dgx, dgy + pad_f, 1, s), "grouped_slices rejects mixed codecs");
+                check(!wf->grouped_slices_matvec_f32(bad_rows.data(), 2, dgx, dgy + pad_f, 1, s), "grouped_slices rejects mismatched rows");
+                check(!wf->grouped_slices_matvec_f32(bad_cols.data(), 2, dgx, dgy + pad_f, 1, s), "grouped_slices rejects mismatched cols");
+                check(!wf->grouped_slices_matvec_f32(bad_k1.data(), 2, dgx, dgy + pad_f, 1, s), "grouped_slices rejects K1.0");
+                check(!wf->grouped_slices_matvec_f32(slices.data(), 4, dgx, dgy + pad_f, 0, s), "grouped_slices rejects n=0");
+                check(!wf->grouped_slices_matvec_f32(slices.data(), 4, dgx, dgy + pad_f, 17, s), "grouped_slices rejects n>max");
+                check(!wf->grouped_slices_matvec_f32(slices.data(), 4, nullptr, dgy + pad_f, 1, s), "grouped_slices rejects null x");
+                check(!wf->grouped_slices_matvec_f32(slices.data(), 4, dgx, nullptr, 1, s), "grouped_slices rejects null y");
+                ck(cudaStreamSynchronize(s));
+                check(guard_intact(down(dgy, rchk), 0, rchk), "grouped_slices rejected calls leave output unmodified");
+            }
+
+            auto build_ref = [&](int n) {
+                std::vector<float> ref(size_t(n) * size_t(groups) * size_t(gr_r), 0.f);
+                std::vector<__half> one_x(size_t(n) * size_t(gr_c));
+                for (int gr = 0; gr < groups; ++gr) {
+                    for (int t = 0; t < n; ++t) {
+                        std::memcpy(one_x.data() + size_t(t) * gr_c,
+                                    gx.data() + (size_t(t) * groups + size_t(gr)) * gr_c,
+                                    size_t(gr_c) * sizeof(__half));
+                    }
+                    ck(cudaMemcpyAsync(dgx_slice, one_x.data(), one_x.size() * sizeof(__half), cudaMemcpyHostToDevice, s));
+                    wf->matvec_f32(slices[size_t(gr)], dgx_slice, dgy_slice, n, s);
+                    ck(cudaStreamSynchronize(s));
+                    const auto one_y = down(dgy_slice, size_t(n) * size_t(gr_r));
+                    for (int t = 0; t < n; ++t) {
+                        std::memcpy(ref.data() + (size_t(t) * groups + size_t(gr)) * gr_r,
+                                    one_y.data() + size_t(t) * gr_r,
+                                    size_t(gr_r) * sizeof(float));
+                    }
+                }
+                return ref;
+            };
+
+            if (wf->grouped_slices_matvec_f32_supported(slices.data(), groups)) {
+                for (int n : {1, 5, 8, 12, 16}) {
+                    const size_t n_out = size_t(n) * size_t(groups) * size_t(gr_r);
+                    ck(cudaMemsetAsync(dgy, 0x5A, (n_out + 2 * pad_f) * sizeof(float), s));
+                    check(wf->grouped_slices_matvec_f32(slices.data(), groups, dgx, dgy + pad_f, n, s),
+                          "grouped_slices launch g=" + std::to_string(groups) + " n=" + std::to_string(n));
+                    ck(cudaStreamSynchronize(s));
+                    const auto got = down(dgy, n_out + 2 * pad_f);
+                    const auto ref = build_ref(n);
+                    check(std::memcmp(ref.data(), got.data() + pad_f, n_out * sizeof(float)) == 0,
+                          "grouped_slices bitwise == matvec_f32 g=" + std::to_string(groups) + " n=" + std::to_string(n));
+                    check(guard_intact(got, 0, pad_f) && guard_intact(got, pad_f + n_out, pad_f),
+                          "grouped_slices no leading/trailing OOB write g=" + std::to_string(groups) + " n=" + std::to_string(n));
+                }
+
+                // Capture & replay grouped_slices_matvec_f32 in a CUDA graph (NB=2, n=16) with fresh inputs.
+                if (groups == 4 || groups == 12) {
+                    const int gn = 16;
+                    const size_t n_out = size_t(gn) * size_t(groups) * size_t(gr_r);
+                    ck(cudaStreamSynchronize(s));
+                    cudaGraph_t cg = capture_graph(s, [&]() {
+                        check(wf->grouped_slices_matvec_f32(slices.data(), groups, dgx, dgy + pad_f, gn, s),
+                              "grouped_slices inside graph capture g=" + std::to_string(groups));
+                    });
+                    GraphExec exec(instantiate_graph(cg));
+                    for (size_t i = 0; i < size_t(gn) * size_t(groups) * size_t(gr_c); ++i) gx[i] = __float2half(rnd());
+                    ck(cudaMemcpyAsync(dgx, gx.data(), size_t(gn) * size_t(groups) * size_t(gr_c) * sizeof(__half),
+                                       cudaMemcpyHostToDevice, s));
+                    ck(cudaMemsetAsync(dgy, 0x5A, (n_out + 2 * pad_f) * sizeof(float), s));
+                    ck(cudaGraphLaunch(exec.get(), s));
+                    ck(cudaStreamSynchronize(s));
+                    const auto got = down(dgy, n_out + 2 * pad_f);
+                    const auto ref = build_ref(gn);
+                    check(std::memcmp(ref.data(), got.data() + pad_f, n_out * sizeof(float)) == 0,
+                          "grouped_slices graph replay bitwise == matvec_f32 g=" + std::to_string(groups));
+                    check(guard_intact(got, 0, pad_f) && guard_intact(got, pad_f + n_out, pad_f),
+                          "grouped_slices graph replay no leading/trailing OOB write g=" + std::to_string(groups));
+                }
+            } else {
+                check(!wf->grouped_slices_matvec_f32(slices.data(), groups, dgx, dgy + pad_f, 1, s),
+                      "grouped_slices declines when window disabled");
+            }
+            cudaFree(dgx); cudaFree(dgx_slice); cudaFree(dgy); cudaFree(dgy_slice);
+        }
+
+        // 4) Unwarmed capture decline + cold NB=2 capture immediately after warm_grouped_slices (8 x 2048 x 2048,
+        //    scratch > 2.6 MB, strictly exceeding all previous sc.win_cap allocations).
+        if (wf->has_matvec_ld()) {
+            const int bg = 8, br = 2048, bc = 2048, gn = 16;
+            std::vector<Mat> bsl;
+            bsl.reserve(size_t(bg));
+            for (int gi = 0; gi < bg; ++gi) bsl.push_back(make_dense_x3(br, bc, 6));
+            std::vector<__half> bgx(size_t(gn) * bg * bc);
+            for (auto & v : bgx) v = __float2half(rnd());
+            __half * dbgx = up(bgx);
+            __half * dbgx_sl = nullptr;
+            float * dbgy = nullptr, * dbgy_sl = nullptr;
+            const size_t n_out = size_t(gn) * bg * br;
+            ck(cudaMalloc(&dbgx_sl, size_t(gn) * bc * sizeof(__half)));
+            ck(cudaMemsetAsync(dbgx_sl, 0, size_t(gn) * bc * sizeof(__half), s));
+            ck(cudaMalloc(&dbgy, (n_out + 2 * pad_f) * sizeof(float)));
+            ck(cudaMalloc(&dbgy_sl, size_t(gn) * br * sizeof(float)));
+
+            bool declined_grp = false;
+            ck(cudaStreamSynchronize(s));
+            cudaGraph_t cg_dec = capture_graph(s, [&]() {
+                declined_grp = !wf->grouped_slices_matvec_f32(bsl.data(), bg, dbgx, dbgy + pad_f, gn, s);
+                if (declined_grp) wf->matvec_f32(bsl[0], dbgx_sl, dbgy_sl, gn, s);
+            });
+            check(declined_grp, "grouped_slices declines cleanly inside capture when unwarmed");
+            GraphExec ge_dec(instantiate_graph(cg_dec));
+
+            wf->warm_grouped_slices(bsl.data(), bg);
+            cudaGraph_t cg_cold = capture_graph(s, [&]() {
+                check(wf->grouped_slices_matvec_f32(bsl.data(), bg, dbgx, dbgy + pad_f, gn, s),
+                      "grouped_slices cold NB=2 capture immediately after warm_grouped_slices");
+            });
+            GraphExec ge_cold(instantiate_graph(cg_cold));
+            ck(cudaMemsetAsync(dbgy, 0x5A, (n_out + 2 * pad_f) * sizeof(float), s));
+            ck(cudaGraphLaunch(ge_cold.get(), s));
+            ck(cudaGraphLaunch(ge_dec.get(), s));
+            ck(cudaStreamSynchronize(s));
+            const auto got = down(dbgy, n_out + 2 * pad_f);
+            std::vector<float> ref(n_out, 0.f);
+            std::vector<__half> one_x(size_t(gn) * bc);
+            for (int gr = 0; gr < bg; ++gr) {
+                for (int t = 0; t < gn; ++t) {
+                    std::memcpy(one_x.data() + size_t(t) * bc,
+                                bgx.data() + (size_t(t) * bg + size_t(gr)) * bc, size_t(bc) * sizeof(__half));
+                }
+                ck(cudaMemcpyAsync(dbgx_sl, one_x.data(), one_x.size() * sizeof(__half), cudaMemcpyHostToDevice, s));
+                wf->matvec_f32(bsl[size_t(gr)], dbgx_sl, dbgy_sl, gn, s);
+                ck(cudaStreamSynchronize(s));
+                const auto one_y = down(dbgy_sl, size_t(gn) * br);
+                for (int t = 0; t < gn; ++t)
+                    std::memcpy(ref.data() + (size_t(t) * bg + size_t(gr)) * br,
+                                one_y.data() + size_t(t) * br, size_t(br) * sizeof(float));
+            }
+            check(std::memcmp(ref.data(), got.data() + pad_f, n_out * sizeof(float)) == 0,
+                  "grouped_slices cold NB=2 graph replay bitwise == matvec_f32");
+            check(guard_intact(got, 0, pad_f) && guard_intact(got, pad_f + n_out, pad_f),
+                  "grouped_slices cold NB=2 graph replay no leading/trailing OOB write");
+            cudaFree(dbgx); cudaFree(dbgx_sl); cudaFree(dbgy); cudaFree(dbgy_sl);
+        }
+        std::printf("x3_moe grouped_slices_matvec_f32 (g={4,8,12}, %dx%d kp>1, n=1..16 + cold NB=2 graph): %s\n",
+                    gr_r, gr_c, wf->has_matvec_ld() ? (ok ? "bitwise OK" : "FAILED") : "declined (x3v)");
+    }
+
     {   // Uniform-slot Mat from load_into() (m.aux == nullptr, m.layout == slot_bytes): dequant_h and
         // dequant_rows_h must match descriptor-backed load() bit-for-bit (used by DS41 heavy-expert cuBLAS).
         const int rows = 384, cols = 512;
@@ -688,7 +1170,7 @@ int main(int argc, char ** argv) try {
 
             // A slot that changed under the caller's table, and a slot with no record: reported, never silent.
             auto throws = [&](auto && fn) { try { fn(); } catch (const std::exception &) { return true; } return false; };
-            if (rows % x3::XW_PMOE_COLS == 0) {
+            if (wf->has_matvec_ld() && rows % x3::XW_PMOE_WIDE_COLS == 0) {
                 auto stale = layouts;
                 std::swap(stale[size_t(slot_of[0])], stale[size_t(slot_of[1])]);
                 Mat m = bank;

@@ -282,6 +282,9 @@ Ds41Matrix ds41_load_matrix(const GgufFile &g, const std::string &name, int grou
                             const Upload &put, cudaStream_t stream, const char *err_prefix);
 Ds41Matrix ds41_load_grouped_matrix(const GgufFile &g, const std::string &prefix, int groups, bool allow_tile_dense,
                                     const Upload &put, cudaStream_t stream, const char *err_prefix);
+inline void ds41_warm_pair(const Mat &a, const Mat &b) {
+    if (a.fmt && a.fmt == b.fmt) a.fmt->warm_pair_matvec(a, b);
+}
 
 struct Ds41IndexScratch {
     float *scores_buf = nullptr;

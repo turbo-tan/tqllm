@@ -111,6 +111,17 @@ struct WeightFormat {
     // bitwise identical to two matvec_f32() calls. Returns false without launching when unsupported.
     virtual bool pair_matvec_f32(const Mat & a, const Mat & b, const __half * x,
                                  float * ya, float * yb, int n, cudaStream_t s) const;
+    // Grouped FP32-output matvec over `groups` separate same-shape slice matrices (`slices[0..groups-1]`):
+    // input x[n][groups * cols], output y[n][groups * rows], bitwise identical to per-slice matvec_f32().
+    // Returns false without launching when unsupported.
+    virtual bool grouped_slices_matvec_f32_supported(const Mat * /*slices*/, int /*groups*/) const { return false; }
+    virtual bool grouped_slices_matvec_f32(const Mat * /*slices*/, int /*groups*/, const __half * /*x*/,
+                                           float * /*y*/, int /*n*/, cudaStream_t) const {
+        return false;
+    }
+    // Pre-warm format scratch outside CUDA graph capture for pair_matvec_f32 / grouped_slices_matvec_f32.
+    virtual void warm_pair_matvec(const Mat & /*a*/, const Mat & /*b*/) const {}
+    virtual void warm_grouped_slices(const Mat * /*slices*/, int /*groups*/) const {}
     // Dynamic per-token INT8 activation path (FITQ A8): engines share one activation across matrices with equal
     // a8_input_key() and dispatch every dense projection through project_a8() without naming the format.
     virtual bool has_a8() const { return false; }
