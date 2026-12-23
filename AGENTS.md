@@ -229,7 +229,8 @@ ctest --test-dir build -R 'decode-rules|prefill-plan'      # one area
 ```
 
 Some sm_80+ tests skip on older cards (exit 77). Model tests read model files from the environment; `tools/gate.sh
---env-file FILE` (variables in `tools/gate.env.example`) runs the full ctest with them set and records which ran.
+--env-file FILE` (variables in `tools/gate.env.example`) runs the full ctest with them set and records which ran. It fails
+on every skip that `tools/gate_skips.txt` does not name with a reason. A new test variable goes into `gate.env.example`.
 
 ### Gates (before a merge that touches GPU code or a release)
 
