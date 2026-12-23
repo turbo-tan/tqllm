@@ -331,7 +331,7 @@ static __constant__ int8_t c_ple_iq4nl[16] = {
 
 __global__ void __launch_bounds__(256) fn_gather_ple_iq4nl_k(
     const uint8_t * __restrict__ table, const int * __restrict__ meta, const int * __restrict__ toks,
-    float * __restrict__ out, PleHashDevice cfg, int n) {
+    float * __restrict__ out, PleHashDevice cfg, int n, const int * __restrict__ parents) {
     const int warp_id = (int(blockIdx.x) * blockDim.x + int(threadIdx.x)) >> 5;
     const int lane = int(threadIdx.x) & 31;
     const int num_heads = (cfg.ngram - 1) * cfg.heads_per_ngram;
@@ -343,11 +343,29 @@ __global__ void __launch_bounds__(256) fn_gather_ple_iq4nl_k(
     uint64_t ctx[kMaxPleNgram];
     for (int i = 0; i < length; ++i) ctx[i] = uint64_t(cfg.eos);
     ctx[0] = uint64_t(toks[t]);
-    for (int back = 1; back < length; ++back) {
-        if (back > hist_len + t) break;
-        const int32_t prior = (t >= back) ? toks[t - back] : hist_tail[back - 1 - t];
-        if (prior == cfg.eos) break;
-        ctx[back] = uint64_t(prior);
+    if (parents) {
+        int a = t, past = 0;
+        for (int back = 1; back < length; ++back) {
+            int32_t prior = cfg.eos;
+            if (a >= 0) {
+                a = parents[a];
+                if (a >= 0) prior = toks[a];
+            }
+            if (a < 0) {
+                ++past;
+                if (past > hist_len) break;
+                prior = hist_tail[past - 1];
+            }
+            if (prior == cfg.eos) break;
+            ctx[back] = uint64_t(prior);
+        }
+    } else {
+        for (int back = 1; back < length; ++back) {
+            if (back > hist_len + t) break;
+            const int32_t prior = (t >= back) ? toks[t - back] : hist_tail[back - 1 - t];
+            if (prior == cfg.eos) break;
+            ctx[back] = uint64_t(prior);
+        }
     }
     uint64_t hash = ctx[0] * cfg.multipliers[0];
     for (int l = 2; l <= length; ++l) hash ^= ctx[l - 1] * cfg.multipliers[l - 1];
@@ -367,13 +385,13 @@ __global__ void __launch_bounds__(256) fn_gather_ple_iq4nl_k(
 }
 
 void fn_gather_ple_iq4nl(const uint8_t * table, const int * meta, const int * toks, float * out,
-                         const PleHashDevice & cfg, int n, cudaStream_t s) {
+                         const PleHashDevice & cfg, int n, cudaStream_t s, const int * parents) {
     if (n <= 0 || !table || !meta || !toks || !out || cfg.ngram < 2 || cfg.ngram > kMaxPleNgram ||
         cfg.heads_per_ngram <= 0 || cfg.ple_dim <= 0 || (cfg.ple_dim & 31) ||
         !cfg.multipliers || !cfg.offsets || !cfg.vocab_sizes)
         throw std::invalid_argument("Flash-Next gather PLE IQ4_NL: invalid shape or pointer");
     const int warps = n * (cfg.ngram - 1) * cfg.heads_per_ngram;
-    fn_gather_ple_iq4nl_k<<<(warps + 7) / 8, 256, 0, s>>>(table, meta, toks, out, cfg, n);
+    fn_gather_ple_iq4nl_k<<<(warps + 7) / 8, 256, 0, s>>>(table, meta, toks, out, cfg, n, parents);
 }
 
 __global__ void __launch_bounds__(256) fn_mtp_embed_hnorm_cat_k(

@@ -224,6 +224,7 @@ struct FnConfig {
     int draft_history = -1;     // --draft-history on|off (-1: on with --exact off); decode_rules.hpp keep_copy_history
     bool turn_fast = false;     // --turn-chunks fast: turn prompts in plain chunks, cut only at the kept message start (turn_fast_piece_end)
     bool kv_unified = false;    // --kv-unified / -kvu: slots share one context token budget instead of reserving context per slot
+    bool has_mmproj = false;    // vision encoder active (--mmproj): skip auto multi-slot DFlash2 so images stay enabled
     std::string ablate;         // --ablate FILE: directional ablation directions and weights (TQAB, fn_ablate.hpp); empty: off
     std::string draft_model, draft_vocab;  // --model-draft / --draft-vocab CLI overrides when opening a GGUF directly
     bool draft_keep_mtp = false;  // --drafter auto: the MTP head stays loaded beside DFlash2 (EngineOptions::draft_keep_mtp)
@@ -275,7 +276,7 @@ struct FnRuntime {
     int prefill_stage = 0;     // the request's staging slices (experts per half), 0 = the engine's --prefill-stage / small-card clamp
     int prefill_epoch = 0;     // bumped when a prefill releases decode scratch: graph capture warms up again
     int bank_epoch = 0;        // bumped when expert bank slots/pointers change (regrow, shrink, borrow)
-    uint64_t kv_epoch = 0;     // bumped at every request start: device copies of K/V rows (the gather's row cache) start empty
+    uint64_t kv_epoch = 0;     // bumped when a reused prefix, host KV, or gather cache needs device K/V row caches invalidated
     std::unique_ptr<tqllm_cuda::QsaBatchScratch> qsa_batch;  // QSA selection scratch, sized by qsa_block
     float * accept_gathered = nullptr;
     size_t accept_gathered_cap = 0;

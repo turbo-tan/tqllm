@@ -38,6 +38,16 @@ void qsa_quantize_kv(const __nv_bfloat16 * k_bf16, const __nv_bfloat16 * v_bf16,
                      cudaStream_t stream, const int * d_pos = nullptr,
                      __nv_bfloat16 * dense_k = nullptr, __nv_bfloat16 * dense_v = nullptr, int dense_cap = 0);
 
+struct QsaQuantKvMulti {
+    static constexpr int kMax = 32;
+    int count = 0, off[kMax] = {}, n[kMax] = {}, pos[kMax] = {}, dense_cap[kMax] = {};
+    void * k_dst[kMax] = {}, * v_dst[kMax] = {};
+    __nv_bfloat16 * dense_k[kMax] = {}, * dense_v[kMax] = {};
+    const int * d_pos = nullptr;
+};
+void qsa_quantize_kv_multi(const __nv_bfloat16 * k_bf16, const __nv_bfloat16 * v_bf16, const QsaQuantKvMulti & seqs,
+                           int kv_heads, int dim, QsaKvKind k_kind, QsaKvKind v_kind, cudaStream_t stream);
+
 void qsa_attention_selected_fmt(const float * query, const void * keys, const void * values,
                                 const QsaDeviceSelection & selected, float * scores, float * inv, float * output,
                                 int tokens, int first_cells, int heads, int kv_heads, int dim,

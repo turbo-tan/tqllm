@@ -180,6 +180,51 @@ int main() {
           "not resident, 33+ sequences: plain batched decode (0 drafts)");
     check(batch_drafts(2, 3, 10, 512, 512) == 3, "2 sequences keep their drafts");
     check(batch_drafts(1, 3, 10, 10, 512) == 3, "one sequence: its own drafts");
+    check(dflash_batch_drafts(1, 7) == 7 && dflash_batch_drafts(2, 7) == 7 &&
+          dflash_batch_drafts(3, 7) == 4 && dflash_batch_drafts(4, 7) == 3 &&
+          dflash_batch_drafts(5, 7) == 2 && dflash_batch_drafts(4, 1) == 1,
+          "batched DFlash2 scales draft count up to 16 rows for 2+ sequences while keeping 7 solo");
+    check(batched_dflash_fits_after_banks(3005, 1052, 352, 584) &&
+          !batched_dflash_fits_after_banks(2701, 1646, 576, 628),
+          "batched DFlash2 stays on when post-bank free VRAM covers keep + arena + drafter and drops otherwise");
+    check(split_keep_batched_dflash({1, 1}) && !split_keep_batched_dflash({1, 0}) &&
+          !split_keep_batched_dflash({0, 1}) && !split_keep_batched_dflash({}),
+          "split_keep_batched_dflash requires every rank to agree");
+    check(!qsa_use_host_gather(true, 4, true, false, false, 4) &&
+          qsa_use_host_gather(true, 4, true, false, false, 1) &&
+          qsa_use_host_gather(true, 4, false, false, false, 4) &&
+          !qsa_use_host_gather(false, 4, true, false, false, 1),
+          "qsa_use_host_gather disables shared row cache in multi-sequence d_pos steps");
+    check(!should_load_dflash(4, true, false, true, true, false, false, true) &&
+          should_load_dflash(4, true, false, true, true, false, false, false) &&
+          should_load_dflash(1, true, false, true, true, false, false, true),
+          "multi-slot skips auto DFlash2 when --mmproj is active so images stay served");
+    check(decode_arena_row_mb(size_t(24) << 30, 34) == 14 &&
+          decode_arena_row_mb(size_t(16) << 30, 34) == 14 &&
+          decode_arena_row_mb(size_t(48) << 30, 34) == 34 &&
+          decode_arena_row_mb(0, 34) == 34,
+          "decode_arena_row_mb uses 14 MB/row on <= 25 GiB cards and keeps 34 MB/row on larger cards");
+    check(dfl_draft_head_free_floor(1, 1280, 768) == 768 &&
+          dfl_draft_head_free_floor(4, 1052, 768) == 1820,
+          "dfl_draft_head_free_floor keeps 768 MB solo and adds keep_need when slots > 1");
+    {
+        const auto s0 = dfl_capture_slice(0, 16384, 129115, 2176, 2176);
+        const auto s1 = dfl_capture_slice(0, 1000, 3176, 2176, 2176);
+        const auto s2 = dfl_capture_slice(114688, 129111, 129115, 2176, 2176);
+        const auto s3 = dfl_capture_slice(129111, 129115, 129115, 2176, 2176);
+        const auto s4 = dfl_capture_slice(0, 4096, 10000, 0, 2048);
+        check(!s0.active && s0.skip == 0 && !s1.active && s1.skip == 0 &&
+              s2.active && s2.skip == 12247 && (129111 - 114688) - s2.skip == 2176 &&
+              s3.active && s3.skip == 0 && s4.active && s4.skip == 2048,
+              "dfl_capture_slice skips early chunks and slices trailing ring window");
+    }
+    check(dfl_prefill_chunk_cap(false, true, 16384, 0, false, 32768) == 32768 &&
+          dfl_prefill_chunk_cap(true, true, 16384, 4096, true, 32768) == 16384 &&
+          dfl_prefill_chunk_cap(true, true, 24576, 4096, true, 32768) == 16384 &&
+          dfl_prefill_chunk_cap(true, false, 32768, 4096, true, 32768) == 32768 &&
+          dfl_prefill_chunk_cap(true, false, 16384, 4096, true, 32768) == 16384 &&
+          dfl_prefill_chunk_cap(true, true, 16384, 8192, false, 32768) == 8192,
+          "dfl_prefill_chunk_cap preserves small-card 16384 cap under ring capture");
     // CPU misses: miss-driven on discrete cards (any non-resident expert), the static eighth on small cards (F26)
     {
         int owned = 0; for (int e = 0; e < 512; ++e) owned += cpu_owned(3, e);
@@ -497,6 +542,13 @@ int main() {
             check(park_budget_bytes(false, 14 * GB, 40 * GB, 62 * GB) == 62 * GB / 4, "at most a quarter of RAM");
             check(park_budget_bytes(false, 0, 200 * GB, 256 * GB) == 16 * GB, "at most 16 GB");
             check(park_budget_bytes(false, 0, 40 * GB, 256 * GB) == (8 * GB) / 2, "reserve: an eighth of a large RAM");
+            // RTX 5060 Ti PC, 31 GB RAM, 9.8 GB available beside the model: a fixed 10 GB reserve parked nothing, and going back
+            // to a 50K chat (1.9 GB) read it again (20 s; 1.3 s when parked)
+            check(park_budget_bytes(false, 0, 98 * GB / 10, 31 * GB) >= 2 * GB, "31 GB RAM: a 50K chat has room in the park");
+            check(park_budget_bytes(false, 0, 5 * GB, 31 * GB) == 0, "31 GB RAM: a sixth of it stays free");
+            check(park_budget_bytes(false, 0, 6 * GB, 16 * GB) > 0 && park_budget_bytes(false, 0, 5 * GB / 2, 16 * GB) == 0, "16 GB RAM: the same rule");
+            for (size_t r = 60; r <= 256; r += 4)  // from 60 GB RAM the reserve is what it was: 10 GB or an eighth of RAM
+                check(park_reserve_bytes(false, r * GB) == std::max(10 * GB, r * GB / 8), "large RAM: reserve unchanged");
             check(park_budget_bytes(true, 0, 30 * GB, 128 * GB) == 4 * GB && park_budget_bytes(true, 0, 24 * GB, 128 * GB) == 2 * GB &&
                   park_budget_bytes(true, 1 * GB, 10 * GB, 128 * GB) == 1 * GB, "unified memory: 20 GB reserve, 4 GB cap, as before");
             check(park_spaces(-1, 1) == 8 && park_spaces(-1, 4) == 16 && park_spaces(3, 1) == 3, "park spaces: 4 per slot, at least 8; N when given");
@@ -782,6 +834,9 @@ int main() {
             check(!layer_takes_waves(fit48, 16, 8, 64, true), "wide MTP verify block (<=64 distinct on 64-slot bank) keeps split path");
         }
         check(!device_maps(4, 10, 512, 512, false) && device_maps(1, 10, 512, 512, false), "prompt chunks keep the host maps");
+        check(device_maps(16, 8, 256, 256, false, true, true) && device_maps(128, 8, 256, 256, false, true, true) &&
+              !device_maps(129, 8, 256, 256, false, true, true),
+              "fast_short enables device maps for short prompt chunks <= 128 rows");
         check(!device_maps(graph_rows_max(10) + 1, 10, 512, 512, true), "past 1024 assignments with dedup: host maps");
         check(device_maps(kBatchRowsMax, 8, 512, 512, true, false) && !device_maps(kBatchRowsMax + 1, 8, 512, 512, true, false),
               "without dedup: device maps reach kBatchRowsMax");
@@ -1129,11 +1184,11 @@ int main() {
     {   // --turn-chunks fast: plain chunks from the read's start, cut at the kept message start; short pieces in decode steps
         auto pieces = [](int from, int P, int ch, int kept) {
             std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_fast_piece_end(from, b, P, ch, kept)); return e; };
-        // 33K in 200 short messages, the generation prompt at 32990: two grid chunks and the rest, then 8-row steps
+        // 33K in 200 short messages, the generation prompt at 32990: two grid chunks and the rest, then 64-row steps
         check(pieces(0, 32999, 16384, 32990) == std::vector<int>({16384, 32768, 32990, 32999}),
               "200 messages: 16K chunks over the message starts, cut at the kept start, the generation prompt whole");
-        check(pieces(32990, 33040, 16384, 33030) == std::vector<int>({32998, 33006, 33014, 33022, 33030, 33038, 33040}),
-              "a short follow-up: decode steps, no plan");
+        check(pieces(32990, 33040, 16384, 33030) == std::vector<int>({33030, 33040}),
+              "a short follow-up: 64-row fast steps, no plan");
         check(pieces(0, 1000, 256, 0) == std::vector<int>({256, 512, 768, 1000}), "no kept start: the plain grid");
         check(turn_fast_has_long(0, 32999, 32990) && !turn_fast_has_long(32990, 33040, 33030) && turn_fast_has_long(100, 500, 0) &&
               turn_fast_has_long(0, 400, 300) && !turn_fast_has_long(0, 400, 200), "a layer-major piece when a part has kTurnShort tokens or more");
@@ -1384,6 +1439,11 @@ int main() {
               decode_pos_bucket(5000, 262144, true) == 32768 &&
               decode_pos_bucket(70000, 262144, true) == 262144,
               "position buckets: 4 coarse buckets across 0..262144");
+        check(decode_pos_bucket_multi(45, 262144, false) == 512 && decode_pos_bucket_multi(513, 262144, false) == 1024 &&
+              decode_pos_bucket_multi(5000, 262144, true) == 32768,
+              "multi position buckets: 512 bucket before 1024");
+        check(full_step_graph_min_free_bytes() == bank_tier_keep_bytes(false, true) / 2,
+              "full_step_graph_min_free_bytes derives from bank_tier_keep_bytes");
         check(decode_pos_bucket(5000, 8192, true) == 8192 && decode_pos_bucket(300, 256, false) == 256,
               "position buckets: capped by the capacity");
         {

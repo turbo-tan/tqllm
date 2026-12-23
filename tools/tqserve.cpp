@@ -733,6 +733,7 @@ int main(int argc, char ** argv) {
             std::cerr << "tqserve: vision encoder " << mmproj << " (" << vis.enc->min_tokens() << ".." << vis.enc->max_tokens()
                       << " tokens per image)\n";
         }
+        engine.has_mmproj = !mmproj.empty();
 #endif
 #if defined(__GLIBC__)
         // loading allocates and frees ~17 GB of large host buffers per load (tensor reads, repacks): by default each comes
@@ -1605,8 +1606,8 @@ int main(int argc, char ** argv) {
                         tqserve::Scheduler::BudgetScope budget_guard(scheduler.get());
                         const bool muse_ch = tqserve::serve_options().muse_channels;
                         const auto base_ids = parsed.prompt_ids.empty()
-                            ? tokenizer.encode(parsed.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
-                                               parsed.literal_ranges.empty() ? nullptr : &parsed.literal_ranges)
+                            ? tqserve::encode_prompt_cached(tokenizer, parsed.prompt_text,
+                                                            parsed.literal_ranges.empty() ? nullptr : &parsed.literal_ranges)
                             : parsed.prompt_ids;
                         auto phase1 = tqserve::make_budget_phase1(parsed, base_ids, muse_ch);
                         tqserve::StreamWriter w(tokenizer, parsed, name, send);
@@ -1719,8 +1720,8 @@ int main(int argc, char ** argv) {
                         // append forced-close token IDs (no re-tokenization of Phase 1 text) and continue in Phase 2.
                         const bool muse_ch = tqserve::serve_options().muse_channels;
                         const auto base_ids = parsed.prompt_ids.empty()
-                            ? tokenizer.encode(parsed.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
-                                               parsed.literal_ranges.empty() ? nullptr : &parsed.literal_ranges)
+                            ? tqserve::encode_prompt_cached(tokenizer, parsed.prompt_text,
+                                                            parsed.literal_ranges.empty() ? nullptr : &parsed.literal_ranges)
                             : parsed.prompt_ids;
                         auto phase1 = tqserve::make_budget_phase1(parsed, base_ids, muse_ch);
                         generated = run(phase1);

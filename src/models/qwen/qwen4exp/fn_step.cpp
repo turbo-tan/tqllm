@@ -49,10 +49,13 @@ DecodeModel::HostPrep DecodeModel::take_prep(const std::vector<int> & tokens) {
 
 namespace {
 template <typename T>
-void capture_rows(const std::vector<int> * layers, __nv_bfloat16 * out, int64_t stride, int layer, const T * res, int n, int hc, int h) {
+void capture_rows(const std::vector<int> * layers, __nv_bfloat16 * out, int64_t stride, int cap_skip, int layer, const T * res, int n, int hc, int h) {
     if (!layers || !out) return;
+    const int skip = std::max(0, cap_skip);
+    if (skip >= n) return;
     for (size_t i = 0; i < layers->size(); ++i)
-        if ((*layers)[i] == layer) tqllm_cuda::hc_mean_bf16(res, n, hc, h, out + i * size_t(h), stride, nullptr);
+        if ((*layers)[i] == layer)
+            tqllm_cuda::hc_mean_bf16(res + size_t(skip) * size_t(hc) * size_t(h), n - skip, hc, h, out + i * size_t(h), stride, nullptr);
 }
 // TQLLM_DEBUG=resdump:<file> (off by default): each non-speculative step() (a prompt chunk) writes the wide residual
 // row of its last position after the embedding and after every trunk layer: int32 n, position, rows (layers + 1),
@@ -76,8 +79,8 @@ struct ResDump {
 };
 ResDump & resdump() { static ResDump d; return d; }
 }  // namespace
-void DecodeModel::capture(int layer, const float * res, int n) { if (!cap_next_attn_mix) capture_rows(cap_layers, cap_out, cap_stride, layer, res, n, c.hc, h); }
-void DecodeModel::capture(int layer, const __nv_bfloat16 * res, int n) { if (!cap_next_attn_mix) capture_rows(cap_layers, cap_out, cap_stride, layer, res, n, c.hc, h); }
+void DecodeModel::capture(int layer, const float * res, int n) { if (!cap_next_attn_mix) capture_rows(cap_layers, cap_out, cap_stride, cap_skip, layer, res, n, c.hc, h); }
+void DecodeModel::capture(int layer, const __nv_bfloat16 * res, int n) { if (!cap_next_attn_mix) capture_rows(cap_layers, cap_out, cap_stride, cap_skip, layer, res, n, c.hc, h); }
 
 namespace {
 std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<int> & tokens, const std::vector<int> * next,
@@ -93,14 +96,16 @@ std::unique_ptr<Device<float>> DecodeModel::step(const std::vector<int> & tokens
 }
 
 std::unique_ptr<Device<float>> DecodeModel::step_tree(const std::vector<int> & tokens, const std::vector<int> & parents,
-                                                      const std::vector<int> & depths) {
+                                                      const std::vector<int> & depths, bool greedy_head) {
     require(parents.size() == tokens.size() && depths.size() == tokens.size(), "step_tree: mismatched vector lengths");
     require(!tokens.empty() && int(tokens.size()) <= FullStepGraphs::kMaxN, "step_tree: invalid token count");
-    require(parents[0] == -1 && depths[0] == 0, "step_tree: invalid root");
+    require(parents[0] == -1 && depths[0] == 0,
+            "step_tree: invalid root (p0=" + std::to_string(parents[0]) +
+            " d0=" + std::to_string(depths[0]) + " n=" + std::to_string(tokens.size()) + ")");
     for (int i = 1; i < int(tokens.size()); ++i)
         require(parents[size_t(i)] >= 0 && parents[size_t(i)] < i && depths[size_t(i)] == depths[size_t(parents[size_t(i)])] + 1,
                 "step_tree: invalid tree parent/depth");
-    return step_impl(*this, tokens, nullptr, parents, depths);
+    return step_impl(*this, tokens, nullptr, parents, depths, nullptr, greedy_head);
 }
 
 namespace {
@@ -140,10 +145,13 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
     const bool split_non_first = cp.run.split && cp.run.split->rank() > 0 && !cp.run.owns_ple(c) &&
                                  !do_loop && !keep_embeddings && !dumping && self.img_rows.empty();
     const bool use_gpu_embd = !prepared && cp.gpu_embd_q5k() && self.img_rows.empty() && !prep_next_.valid() &&
-                              !tree_mode && n >= 1 && g_arena && !g_persistent &&
+                              n >= 1 && g_arena && !g_persistent &&
                               !cp.rt.hot_map && !cp.run.split && !keep_embeddings && !dumping &&
                               position + n <= kv_capacity;
-    const bool use_gpu_ple = use_gpu_embd && self.gpu_ple_active();
+    const bool use_gpu_ple = !prepared && self.gpu_ple_active() && self.img_rows.empty() && !prep_next_.valid() &&
+                             n >= 1 && g_arena && !g_persistent &&
+                             !cp.rt.hot_map && !cp.run.split && !keep_embeddings && !dumping &&
+                             position + n <= kv_capacity;
     int ple_tail_len = 0;
     int ple_tail[tqllm_cuda::kPleMetaInts - 1] = {};
     auto discard_prep_next = [&] {
@@ -160,7 +168,8 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         prep.tokens = tokens;
         prep.hist0 = history.size();
         (void) history.append_batch(tokens);
-    } else if (use_gpu_embd) {
+    } else if (use_gpu_embd || use_gpu_ple) {
+        if (!use_gpu_embd && cp.run.split == nullptr && !split_non_first) discard_prep_next();
         prep.tokens = tokens;
         prep.hist0 = history.size();
         if (use_gpu_ple) {
@@ -180,6 +189,10 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                     prep.ple.insert(prep.ple.end(), rest.begin(), rest.end());
                 }
             }
+        }
+        if (!use_gpu_embd && self.img_rows.empty() && !keep_embeddings) {
+            std::vector<uint64_t> rows(tokens.begin(), tokens.end());
+            prep.embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
         }
     } else if (tree_mode) {
         discard_prep_next();
@@ -314,12 +327,13 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                 int * hm = full_graphs.h_ple_meta_ptr();
                 hm[0] = ple_tail_len;
                 for (int i = 0; i < tqllm_cuda::kPleMetaInts - 1; ++i) hm[1 + i] = i < ple_tail_len ? ple_tail[i] : 0;
-                if (fg_has_embd) {
-                    if (prep.embedding.empty()) std::copy(tokens.begin(), tokens.end(), full_graphs.h_toks_ptr());
-                    else ck(cudaMemcpyAsync(full_graphs.de->p, prep.embedding.data(), size_t(n) * h * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread));
+                if (fg_has_embd || use_gpu_ple) {
+                    if (use_gpu_ple || (fg_has_embd && prep.embedding.empty())) std::copy(tokens.begin(), tokens.end(), full_graphs.h_toks_ptr());
+                    if (fg_has_embd && !prep.embedding.empty())
+                        ck(cudaMemcpyAsync(full_graphs.de->p, prep.embedding.data(), size_t(n) * h * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread));
                 }
                 ck(cudaMemcpyAsync(full_graphs.d_step_in->p, full_graphs.h_step_in,
-                                   size_t(1 + tqllm_cuda::kPleMetaInts + (fg_has_embd ? n : 0)) * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+                                   size_t(1 + tqllm_cuda::kPleMetaInts + ((fg_has_embd || use_gpu_ple) ? n : 0)) * sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
                 if (!use_gpu_ple && !prep.ple.empty())
                     ck(cudaMemcpyAsync(full_graphs.dp->p, prep.ple.data(), prep.ple.size() * sizeof(float), cudaMemcpyHostToDevice, cudaStreamPerThread));
                 if (tree_mode) {
@@ -493,7 +507,8 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
                     }
                     if (use_gpu_ple)
                         tqllm_cuda::fn_gather_ple_iq4nl(cp.gpu_ple_iq4nl(), full_graphs.d_ple_meta_ptr(), full_graphs.d_toks_ptr(),
-                                                        full_graphs.dp->p, cp.gpu_ple_hash(), n, nullptr);
+                                                        full_graphs.dp->p, cp.gpu_ple_hash(), n, nullptr,
+                                                        tree_mode ? full_graphs.d_par->p : nullptr);
                     const float * ple_ptr = (use_gpu_ple || !prep.ple.empty()) ? full_graphs.dp->p : nullptr;
                     const size_t base = g_arena->used;
                     if (!do_loop) {
@@ -590,6 +605,15 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         }
         }
     }
+    if (tree_mode) {
+        PersistentAlloc keep;
+        full_graphs.ensure_step_in();
+        if (!full_graphs.d_par) full_graphs.d_par = std::make_unique<Device<int>>(DecodeModel::FullStepGraphs::kMaxN);
+        if (!full_graphs.d_dep) full_graphs.d_dep = std::make_unique<Device<int>>(DecodeModel::FullStepGraphs::kMaxN);
+        ck(cudaMemcpy(full_graphs.dpos_ptr(), &position, sizeof(int), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(full_graphs.d_par->p, parents.data(), size_t(n) * sizeof(int), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(full_graphs.d_dep->p, depths.data(), size_t(n) * sizeof(int), cudaMemcpyHostToDevice));
+    }
     std::unique_ptr<Device<int>> d_toks;
     auto ensure_dtoks = [&] {
         if (!d_toks) { d_toks = std::make_unique<Device<int>>(size_t(n)); d_toks->put(tokens); }
@@ -603,7 +627,8 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         for (int i = 0; i < tqllm_cuda::kPleMetaInts - 1; ++i) h_meta[1 + i] = i < ple_tail_len ? ple_tail[i] : 0;
         Device<int> d_meta(tqllm_cuda::kPleMetaInts);
         d_meta.put(h_meta);
-        tqllm_cuda::fn_gather_ple_iq4nl(cp.gpu_ple_iq4nl(), d_meta.p, ensure_dtoks(), dp.p, cp.gpu_ple_hash(), n, nullptr);
+        tqllm_cuda::fn_gather_ple_iq4nl(cp.gpu_ple_iq4nl(), d_meta.p, ensure_dtoks(), dp.p, cp.gpu_ple_hash(), n, nullptr,
+                                        tree_mode ? full_graphs.d_par->p : nullptr);
     } else if (!prep.ple.empty()) {
         dp.put(prep.ple);
     }
@@ -752,15 +777,6 @@ std::unique_ptr<Device<float>> step_impl(DecodeModel & self, const std::vector<i
         auto out = std::make_unique<Device<float>>(size_t(h) * n);
         mix_device(cp, "output_hc_", norm.p, n, out->p, nullptr);
         return out;
-    }
-    if (tree_mode) {
-        PersistentAlloc keep;
-        full_graphs.ensure_step_in();
-        if (!full_graphs.d_par) full_graphs.d_par = std::make_unique<Device<int>>(DecodeModel::FullStepGraphs::kMaxN);
-        if (!full_graphs.d_dep) full_graphs.d_dep = std::make_unique<Device<int>>(DecodeModel::FullStepGraphs::kMaxN);
-        ck(cudaMemcpy(full_graphs.dpos_ptr(), &position, sizeof(int), cudaMemcpyHostToDevice));
-        ck(cudaMemcpy(full_graphs.d_par->p, parents.data(), size_t(n) * sizeof(int), cudaMemcpyHostToDevice));
-        ck(cudaMemcpy(full_graphs.d_dep->p, depths.data(), size_t(n) * sizeof(int), cudaMemcpyHostToDevice));
     }
     const int eager_dpos_max = tree_mode ? position : 0;
     const bool layer_reset = g_arena && (!spec || do_loop);
@@ -917,48 +933,6 @@ void DecodeModel::step_outer(const std::vector<std::vector<int>> & chunks, const
     }
 }
 
-std::unique_ptr<Device<float>> DecodeModel::step_multi(const std::vector<DecodeModel *> & ms, const std::vector<std::vector<int>> & toks) {
-    if (g_arena) g_arena->used = 0;
-    std::vector<Seg> segs; std::vector<uint64_t> rows, ple_rows; int n = 0;
-    for (size_t i = 0; i < ms.size(); ++i) {
-        DecodeModel & m = *ms[i]; const int nn = int(toks[i].size());
-        m.spec_pos0 = m.position; m.spec_n = nn; m.spec_hist0 = m.history.size();
-        segs.push_back({&m, n, nn}); n += nn;
-        rows.insert(rows.end(), toks[i].begin(), toks[i].end());
-        const auto ids = m.history.append_batch(toks[i]); ple_rows.insert(ple_rows.end(), ids.begin(), ids.end());
-    }
-    std::unique_ptr<Device<float>> de;
-    if (cp.gpu_embd_q5k()) {
-        Device<int> d_toks(n);
-        std::vector<int> h_toks(rows.begin(), rows.end());
-        d_toks.put(h_toks);
-        de = std::make_unique<Device<float>>(size_t(n) * h);
-        tqllm_cuda::fn_gather_q5k_rows_f32(cp.gpu_embd_q5k(), d_toks.p, de->p, h, n, cp.gpu_embd_vocab(), nullptr);
-    } else {
-        const auto embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
-        de = std::make_unique<Device<float>>(embedding.size()); de->put(embedding);
-    }
-    auto residual = std::make_unique<Device<float>>(size_t(width) * n);
-    tqllm_cuda::hc_init(de->p, residual->p, h, c.hc, n, nullptr);
-    std::vector<float> ple;
-    if (cp.run.owns_ple(c)) ple = cp.file("per_layer_token_embd.weight").gather_rows("per_layer_token_embd.weight", ple_rows);
-    Device<float> dp(ple.size()); dp.put(ple);
-    trunk_layers([&](int layer) {
-                     layer_forward(layer, residual, n, dp.p, nullptr, experts, &segs);
-                 },
-                 [&] { return static_cast<void *>(residual->p); }, size_t(n) * width * sizeof(float), n);
-    for (const auto & sg : segs) {
-        DecodeModel & m = *sg.m; m.position += sg.n;
-        if (m.res_keep->count < size_t(sg.n) * width) { PersistentAlloc keep; m.res_keep = std::make_unique<Device<float>>(size_t(sg.n) * width); }
-        ck(cudaMemcpyAsync(m.res_keep->p, residual->p + size_t(sg.off) * width, size_t(sg.n) * width * sizeof(float), cudaMemcpyDeviceToDevice, nullptr));
-    }
-    Device<float> norm(size_t(width) * n);
-    tqllm_cuda::hc_norm(residual->p, cp.dense_device("output_hc_norm.weight"), norm.p, h, c.hc, n, float(cp.epsilon), nullptr);
-    auto out = std::make_unique<Device<float>>(size_t(h) * n);
-    mix_device(cp, "output_hc_", norm.p, n, out->p, nullptr);
-    return out;
-}
-
 void DecodeModel::ple_gather_queued() {
     if (ple_queued_.empty()) return;
     if (!cp.run.owns_ple(c) || history.size() != ple_hist0_) { ple_clear(); return; }
@@ -988,7 +962,7 @@ void DecodeModel::accept_overlapped(int m) {
     accept_impl(*this, m, false, false, accept_stream);
 }
 
-void DecodeModel::accept_tree(const std::vector<int> & path, const std::vector<int> & tree_tokens) {
+void DecodeModel::accept_tree(const std::vector<int> & path, const std::vector<int> & tree_tokens, bool overlapped) {
     const int n = spec_n, m = int(path.size());
     if (n <= 1 && m == 1 && path[0] == 0) return;
     require(spec && m >= 1 && m <= n && path[0] == 0, "accept_tree: invalid path");
@@ -1077,22 +1051,45 @@ void DecodeModel::accept_tree(const std::vector<int> & path, const std::vector<i
         }
         accept_impl(*this, m, true, false);
     } else {
-        accept_impl(*this, m, true, true);
+        accept_impl(*this, m, true, true, overlapped ? accept_stream : cudaStreamPerThread);
     }
 }
 
 namespace {
+void append_commit_gdn_slots(std::vector<tqllm_cuda::ScatterItem> & dst, const DecodeModel & m, int l0, int l1) {
+    for (int sl = l0; sl < l1; ++sl) {
+        const auto & r = m.rec[size_t(sl)];
+        if (r.state && r.state2) dst.push_back({reinterpret_cast<const char *>(r.state->p), reinterpret_cast<char *>(r.state2->p), r.state->count * sizeof(float)});
+        if (r.history && r.history2) dst.push_back({reinterpret_cast<const char *>(r.history->p), reinterpret_cast<char *>(r.history2->p), r.history->count * sizeof(float)});
+    }
+}
+void swap_back_gdn_slots(DecodeModel & m, int l0, int l1, bool conv_only) {
+    for (int sl = l0; sl < l1; ++sl) {
+        auto & r = m.rec[size_t(sl)];
+        if (r.state && r.state2 && (!conv_only || r.conv_saved)) std::swap(r.state, r.state2);
+        if (r.history && r.history2 && (!conv_only || (r.state && r.conv_saved))) std::swap(r.history, r.history2);
+    }
+}
 void accept_impl(DecodeModel & self, int m, bool force_replay, bool append_qsa, cudaStream_t st) {
-    self.join_accept();
-    self.ple_clear();
+    self.join_accept(); self.ple_clear();
     const auto & cp = self.cp; const auto & c = self.c;
-    const int width = self.width;
-    const int n = self.spec_n, spec_pos0 = self.spec_pos0;
+    const int width = self.width, n = self.spec_n, spec_pos0 = self.spec_pos0;
     const size_t spec_hist0 = self.spec_hist0;
     auto & spec = self.spec; auto & rec = self.rec; auto & att = self.att;
     auto & ple_past = self.ple_past; auto & ple_saved = self.ple_saved; auto & ple_old = self.ple_old;
     auto & accept_graphs = self.accept_graphs; auto & history = self.history; auto & position = self.position;
-    if (!force_replay && m >= n) return;
+    if (!force_replay && m >= n) {
+        if (!spec || n <= 1) return;
+        std::vector<tqllm_cuda::ScatterItem> rows;
+        append_commit_gdn_slots(rows, self, 0, self.state_slots());
+        if (rows.empty()) return;
+        const bool side = st != cudaStreamPerThread;
+        if (side) { ck(cudaEventRecord(self.accept_fork, cudaStreamPerThread)); ck(cudaStreamWaitEvent(st, self.accept_fork, 0)); }
+        tqllm_cuda::scatter_copy(rows.data(), int(rows.size()), st);
+        if (side) { ck(cudaEventRecord(self.accept_done, st)); self.accept_pending = true; }
+        swap_back_gdn_slots(self, 0, self.state_slots(), false);
+        return;
+    }
     if (force_replay && n <= 1) return;
     require(spec && m >= 1, "accept: speculative state was not recorded");
     const int slots = self.state_slots();
@@ -1120,7 +1117,7 @@ void accept_impl(DecodeModel & self, int m, bool force_replay, bool append_qsa, 
         const auto & r = rec[size_t(sl)];
         if (r.state && r.conv_saved) {
             akey.push_back(r.state->p); akey.push_back(r.state2->p);
-            akey.push_back(r.history->p); akey.push_back(r.old_history->p);
+            akey.push_back(r.history2->p); akey.push_back(r.old_history->p);
             akey.push_back(r.conv_saved->p); akey.push_back(r.a_saved->p);
             akey.push_back(r.b_saved->p); akey.push_back(r.qkv_saved->p);
             akey.push_back(r.replay_out->p);
@@ -1142,12 +1139,12 @@ void accept_impl(DecodeModel & self, int m, bool force_replay, bool append_qsa, 
             if (r.state && r.conv_saved) {
                 const size_t ch = size_t(r.channels), taps1 = r.history->count / ch;  // (the saved buffers may be sized for a wider step)
                 // rerun the same recurrence for m tokens from the pre-block state (bit-identical to a per-token state)
-                tqllm_cuda::fn_gdn(r.conv_saved->p, r.a_saved->p, r.b_saved->p, r.neg_a, r.bias, r.state2->p, r.state->p,
+                tqllm_cuda::fn_gdn(r.conv_saved->p, r.a_saved->p, r.b_saved->p, r.neg_a, r.bias, r.state2->p, r.state2->p,
                                    r.replay_out->p, r.kh, r.vh, r.dim, m, r.eps, st, r.state_f16, cp.gdn_grouped_heads);
                 for (size_t j = 0; j < taps1; ++j) {  // history = last taps-1 rows of (old history ++ block inputs[0..m))
                     const size_t row = size_t(m) + j;
                     const float * src = row < taps1 ? r.old_history->p + row * ch : r.qkv_saved->p + (row - taps1) * ch;
-                    copy_row(r.history->p + j * ch, src, ch);
+                    copy_row(r.history2->p + j * ch, src, ch);
                 }
             }
             if (ple_past[layer] && ple_saved[layer]) {
@@ -1185,6 +1182,7 @@ void accept_impl(DecodeModel & self, int m, bool force_replay, bool append_qsa, 
         [&] { launch_accept_gpu(); },
         cp.resident && !cp.cpu_q8_projection);
     if (side) { ck(cudaEventRecord(self.accept_done, st)); self.accept_pending = true; }
+    swap_back_gdn_slots(self, 0, slots, true);
     for (int sl = 0; sl < slots; ++sl)
         if (sl < int(att.size()) && att[size_t(sl)].k) att[size_t(sl)].len = spec_pos0 + m;
     history.rollback(spec_hist0 + size_t(m));
@@ -1194,27 +1192,28 @@ void accept_impl(DecodeModel & self, int m, bool force_replay, bool append_qsa, 
 }
 }  // namespace
 
-void DecodeModel::accept_multi(const std::vector<std::pair<DecodeModel *, int>> & accepts) {
-    std::vector<std::pair<DecodeModel *, int>> back;  // sequences that keep fewer tokens than their block
-    for (const auto & [d, m] : accepts) if (m < d->spec_n) { require(d->spec && m >= 1, "accept: speculative state was not recorded"); back.push_back({d, m}); }
-    if (back.size() < 2 || back.size() > size_t(tqllm_cuda::GdnSeqs::kMax)) { for (const auto & [d, m] : accepts) d->accept(m); return; }
-    const DecodeModel & d0 = *back[0].first;
-    const int layers = d0.state_slots();
+void DecodeModel::accept_multi(const std::vector<std::pair<DecodeModel *, int>> & accepts, bool overlapped) {
+    for (const auto & [d, m] : accepts) d->join_accept();
+    std::vector<std::pair<DecodeModel *, int>> back, full;  // sequences keeping < block vs full block
+    for (const auto & [d, m] : accepts)
+        if (m < d->spec_n) { require(d->spec && m >= 1, "accept: speculative state was not recorded"); back.push_back({d, m}); }
+        else if (d->spec && d->spec_n > 1) full.push_back({d, m});
+    auto fallback = [&] { for (const auto & [d, m] : accepts) if (overlapped) d->accept_overlapped(m); else d->accept(m); };
+    if (back.size() < 2 || back.size() > size_t(tqllm_cuda::GdnSeqs::kMax)) { fallback(); return; }
+    const DecodeModel & d0 = *back[0].first; const int layers = d0.state_slots();
     int rows = 0; for (const auto & [d, m] : back) rows += m;
     // GDN replay inputs: per layer the first m rows of each sequence's saved conv / a / b, gathered contiguously
     std::vector<size_t> base(size_t(layers), SIZE_MAX); size_t ws = 0, out = 0;
     for (int l = 0; l < layers; ++l) {
         int have = 0; for (const auto & [d, m] : back) have += d->rec[size_t(l)].state && d->rec[size_t(l)].conv_saved;
-        if (have && have < int(back.size())) { for (const auto & [d, m] : accepts) d->accept(m); return; }
+        if (have && have < int(back.size())) { fallback(); return; }
         if (!have) continue;
         const auto & r = d0.rec[size_t(l)];
         base[size_t(l)] = ws; ws += size_t(rows) * (size_t(r.channels) + 2 * size_t(r.vh)); out = std::max(out, size_t(rows) * r.vh * r.dim);
     }
     auto ensure_rt_f32 = [](float *& ptr, size_t & cap, size_t need) -> float * {
         if (cap < need) {
-            if (ptr) ck(cudaFree(ptr));
-            ptr = nullptr;
-            cap = 0;
+            if (ptr) { ck(cudaFree(ptr)); ptr = nullptr; cap = 0; }
             ck(cudaMalloc(reinterpret_cast<void **>(&ptr), std::max<size_t>(need, 1) * sizeof(float)));
             cap = std::max<size_t>(need, 1);
         }
@@ -1240,7 +1239,7 @@ void DecodeModel::accept_multi(const std::vector<std::pair<DecodeModel *, int>> 
                 }
                 for (size_t j = 0; j < taps1; ++j) {  // history = last taps-1 rows of (old history ++ block inputs[0..m))
                     const size_t row = size_t(m) + j;
-                    copy(row < taps1 ? r.old_history->p + row * ch : r.qkv_saved->p + (row - taps1) * ch, r.history->p + j * ch, ch);
+                    copy(row < taps1 ? r.old_history->p + row * ch : r.qkv_saved->p + (row - taps1) * ch, r.history2->p + j * ch, ch);
                 }
             }
             if (d->ple_past[size_t(l)] && d->ple_saved[size_t(l)]) {
@@ -1252,8 +1251,16 @@ void DecodeModel::accept_multi(const std::vector<std::pair<DecodeModel *, int>> 
             }
             off += m;
         }
+        for (const auto & [df, mf] : full) { (void) mf; append_commit_gdn_slots(items, *df, l, l + 1); }
     }
-    tqllm_cuda::scatter_copy(items.data(), int(items.size()), nullptr);
+    cudaStream_t st = cudaStreamPerThread;
+    if (overlapped) {
+        DecodeModel & host = *back[0].first;
+        st = host.accept_stream;
+        ck(cudaEventRecord(host.accept_fork, cudaStreamPerThread));
+        ck(cudaStreamWaitEvent(st, host.accept_fork, 0));
+    }
+    tqllm_cuda::scatter_copy(items.data(), int(items.size()), st);
     for (int l = 0; l < layers; ++l) {
         if (base[size_t(l)] != SIZE_MAX) {
             const auto & r = d0.rec[size_t(l)];
@@ -1262,13 +1269,19 @@ void DecodeModel::accept_multi(const std::vector<std::pair<DecodeModel *, int>> 
             tqllm_cuda::GdnSeqs seqs; seqs.f16 = r.state_f16; int off = 0;
             for (const auto & [d, m] : back) {
                 auto & rq = d->rec[size_t(l)];
-                seqs.off[seqs.count] = off; seqs.n[seqs.count] = m; seqs.state[seqs.count] = rq.state2->p; seqs.next[seqs.count] = rq.state->p; ++seqs.count; off += m;
+                seqs.off[seqs.count] = off; seqs.n[seqs.count] = m; seqs.state[seqs.count] = rq.state2->p; seqs.next[seqs.count] = rq.state2->p; ++seqs.count; off += m;
             }
             // rerun the same recurrence for m tokens from the pre-block state (bit-identical to fn_gdn per sequence)
-            tqllm_cuda::fn_gdn_multi(cx, ca, cb, r.neg_a, r.bias, seqs, replay_p, r.kh, r.vh, r.dim, r.eps, nullptr, d0.cp.gdn_grouped_heads);
+            tqllm_cuda::fn_gdn_multi(cx, ca, cb, r.neg_a, r.bias, seqs, replay_p, r.kh, r.vh, r.dim, r.eps, st, d0.cp.gdn_grouped_heads);
         }
         for (const auto & [d, m] : back) if (l < int(d->att.size()) && d->att[size_t(l)].k) d->att[size_t(l)].len = d->spec_pos0 + m;
     }
+    if (overlapped) {
+        for (const auto & [d, m] : back) { ck(cudaEventRecord(d->accept_done, st)); d->accept_pending = true; }
+        for (const auto & [df, mf] : full) { (void) mf; ck(cudaEventRecord(df->accept_done, st)); df->accept_pending = true; }
+    }
+    for (const auto & [d, m] : back) { (void) m; swap_back_gdn_slots(*d, 0, layers, true); }
+    for (const auto & [df, mf] : full) { (void) mf; swap_back_gdn_slots(*df, 0, layers, false); }
     for (const auto & [d, m] : back) {
         d->history.rollback(d->spec_hist0 + size_t(m));
         if (d->loop_on() && d->think_tracker.stack_state.size() > d->spec_hist0 + size_t(m))

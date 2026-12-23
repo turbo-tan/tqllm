@@ -877,8 +877,7 @@ public:
             }
             if (ok) return best;
         }
-        if (vh && vh->rows == int(V) && !exact_f32() && !cpu_q8_projection && !f32_q6_projection &&
-            (r->m.fmt->u4h_id() == 7 || std::string(r->m.fmt->name()) == "K6T") && (H % 256) == 0 && count >= 1 && tqllm::has_mma_m16n8()) {
+        if (head_argmax_uses_topk16() && count >= 1) {
             reserve_dfl_head_in(count);
             auto ensure_f32 = [&](std::unique_ptr<Device<float>> & buf, size_t need) {
                 if (!buf || buf->count < need) { PersistentAlloc keep; buf = std::make_unique<Device<float>>(need); }
@@ -888,29 +887,8 @@ public:
             };
             ensure_f32(dfl_verify_scr_, (tqllm_cuda::u4h_topk16_scratch_bytes(count) + 3) / 4);
             ensure_u32(dfl_verify_ids_, size_t(count));
-            tqllm_cuda::vis_f32_to_h(rows, dfl_head_in_->p, int64_t(count) * H, nullptr);
-            const bool tiled = std::string(r->m.fmt->name()) == "K6T";
-            if (count <= 16) {
-                const int ncand = vh->is_k3
-                    ? tqllm_cuda::k3_topk16_chunks(vh->w4->p, vh->kr->p, dfl_head_in_->p, int(V), int(H), count,
-                                                   dfl_verify_scr_->p, nullptr, vh->tiled)
-                    : tqllm_cuda::u4h_topk16_chunks(vh->w4->p, vh->sm->p, dfl_head_in_->p, int(V), int(H), count,
-                                                    dfl_verify_scr_->p, nullptr, vh->tiled);
-                tqllm_cuda::k6_merge_rescore_argmax(static_cast<const uint8_t *>(r->m.p), static_cast<const uint8_t *>(r->m.aux),
-                                                    tiled, dfl_head_in_->p, dfl_verify_scr_->p, ncand, int(H), count,
-                                                    dfl_verify_ids_->p, nullptr);
-            } else {
-                ensure_f32(dfl_verify_topv_, size_t(count) * 16);
-                ensure_u32(dfl_verify_topi_, size_t(count) * 16);
-                if (vh->is_k3)
-                    tqllm_cuda::k3_topk16(vh->w4->p, vh->kr->p, dfl_head_in_->p, int(V), int(H), count,
-                                          dfl_verify_topv_->p, dfl_verify_topi_->p, dfl_verify_scr_->p, nullptr, vh->tiled);
-                else
-                    tqllm_cuda::u4h_topk16(vh->w4->p, vh->sm->p, dfl_head_in_->p, int(V), int(H), count,
-                                           dfl_verify_topv_->p, dfl_verify_topi_->p, dfl_verify_scr_->p, nullptr, vh->tiled);
-                tqllm_cuda::k6_rescore_argmax(static_cast<const uint8_t *>(r->m.p), static_cast<const uint8_t *>(r->m.aux),
-                                              tiled, dfl_head_in_->p, dfl_verify_topi_->p, int(H), count, dfl_verify_ids_->p, nullptr);
-            }
+            if (count > 16) ensure_topk16_scratch(count);
+            head_argmax_topk16_launch(*r, *vh, rows, count, dfl_head_in_->p, dfl_verify_scr_->p, dfl_verify_ids_->p);
             std::vector<uint32_t> got(static_cast<size_t>(count));
             ck(cudaMemcpy(got.data(), dfl_verify_ids_->p, size_t(count) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
             std::vector<int> best(count);
@@ -936,25 +914,42 @@ public:
                (r->m.fmt->u4h_id() == 7 || std::string(r->m.fmt->name()) == "K6T") &&
                (config.hidden % 256) == 0 && tqllm::has_mma_m16n8();
     }
+    void ensure_topk16_scratch(int count) const {
+        if (!head_argmax_uses_topk16() || count < 1) return;
+        const size_t need = size_t(std::max(count, 64)) * 16;
+        if (!dfl_verify_topv_ || dfl_verify_topv_->count < need) { PersistentAlloc keep; dfl_verify_topv_ = std::make_unique<Device<float>>(need); }
+        if (!dfl_verify_topi_ || dfl_verify_topi_->count < need) { PersistentAlloc keep; dfl_verify_topi_ = std::make_unique<Device<uint32_t>>(need); }
+    }
+    void head_argmax_topk16_launch(const Resident & r, const DraftHeadU4h & vh, const float * rows, int count,
+                                   __half * input, void * topk_scr, uint32_t * d_ids) const {
+        const size_t V = r.m.rows, H = config.hidden;
+        tqllm_cuda::vis_f32_to_h(rows, input, int64_t(count) * H, nullptr);
+        const bool tiled = std::string(r.m.fmt->name()) == "K6T";
+        if (count <= 16) {
+            const int ncand = vh.is_k3
+                ? tqllm_cuda::k3_topk16_chunks(vh.w4->p, vh.kr->p, input, int(V), int(H), count, topk_scr, nullptr, vh.tiled)
+                : tqllm_cuda::u4h_topk16_chunks(vh.w4->p, vh.sm->p, input, int(V), int(H), count, topk_scr, nullptr, vh.tiled);
+            tqllm_cuda::k6_merge_rescore_argmax(static_cast<const uint8_t *>(r.m.p), static_cast<const uint8_t *>(r.m.aux),
+                                                tiled, input, topk_scr, ncand, int(H), count, d_ids, nullptr);
+        } else {
+            if (vh.is_k3) tqllm_cuda::k3_topk16(vh.w4->p, vh.kr->p, input, int(V), int(H), count, dfl_verify_topv_->p, dfl_verify_topi_->p, topk_scr, nullptr, vh.tiled);
+            else tqllm_cuda::u4h_topk16(vh.w4->p, vh.sm->p, input, int(V), int(H), count, dfl_verify_topv_->p, dfl_verify_topi_->p, topk_scr, nullptr, vh.tiled);
+            tqllm_cuda::k6_rescore_argmax(static_cast<const uint8_t *>(r.m.p), static_cast<const uint8_t *>(r.m.aux),
+                                          tiled, input, dfl_verify_topi_->p, int(H), count, d_ids, nullptr);
+        }
+    }
     void head_argmax_into(const float * rows, int count, __half * input, float * logits, void * topk_scr,
                           uint32_t * d_ids, uint32_t * arg_scr) const {
         const auto * r = &head_resident();
-        const size_t V = r->m.rows, H = config.hidden;
         const DraftHeadU4h * vh = dfl_verify_k3_ ? dfl_verify_k3_.get() : dfl_head_u4h_.get();
-        if (head_argmax_uses_topk16() && count >= 1 && count <= 16) {
-            tqllm_cuda::vis_f32_to_h(rows, input, int64_t(count) * H, nullptr);
-            const bool tiled = std::string(r->m.fmt->name()) == "K6T";
-            const int ncand = vh->is_k3
-                ? tqllm_cuda::k3_topk16_chunks(vh->w4->p, vh->kr->p, input, int(V), int(H), count,
-                                               topk_scr, nullptr, vh->tiled)
-                : tqllm_cuda::u4h_topk16_chunks(vh->w4->p, vh->sm->p, input, int(V), int(H), count,
-                                                topk_scr, nullptr, vh->tiled);
-            tqllm_cuda::k6_merge_rescore_argmax(static_cast<const uint8_t *>(r->m.p), static_cast<const uint8_t *>(r->m.aux),
-                                                tiled, input, topk_scr, ncand, int(H), count, d_ids, nullptr);
+        if (head_argmax_uses_topk16() && count >= 1 &&
+            (count <= 16 || (dfl_verify_topv_ && dfl_verify_topv_->count >= size_t(count) * 16 &&
+                             dfl_verify_topi_ && dfl_verify_topi_->count >= size_t(count) * 16))) {
+            head_argmax_topk16_launch(*r, *vh, rows, count, input, topk_scr, d_ids);
             return;
         }
         head_matvec(r->m, rows, input, logits, count, head_step(r->m, count), nullptr);
-        tqllm_cuda::argmax_cols(logits, int(V), count, d_ids, arg_scr, nullptr);
+        tqllm_cuda::argmax_cols(logits, int(r->m.rows), count, d_ids, arg_scr, nullptr);
     }
     static void head_matvec_a8(const Mat & m, const float * rows, float * logits, int count, cudaStream_t s);
     static void head_matvec(const Mat & m, const float * rows, __half * half, float * logits, int count, int step, cudaStream_t s) {

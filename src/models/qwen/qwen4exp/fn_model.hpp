@@ -20,6 +20,8 @@
 using PinnedInts = tqllm::PinnedArray<int>;
 inline double g_host_ms[3];  // decode host time blocked in: routed ids D2H, cache prepare, prefetch issue
 void release_decode_graphs(uint64_t owner);  // fn_layer_forward.cpp: a finished model's decode graphs
+void release_multi_graphs(const struct DecodeModel * owner);  // fn_step.cpp: a finished model's batched step graphs
+void clear_multi_graphs_buffers();
 bool is_decode_graphs_disabled(uint64_t owner);  // fn_layer_forward.cpp: OOM-disabled state
 size_t decode_graph_instantiations();         // fn_layer_forward.cpp: graph execs built so far (TQLLM_DEBUG=steptrace)
 namespace tqllm::flashnext {
@@ -228,7 +230,7 @@ struct DecodeModel {
     int phys_layer(int slot) const { return loop_on() ? cp.loop_adapter->phys_layer(slot, c.layers) : slot; }
     // DFlash2 feature capture (null: off): after each layer in cap_layers, every row's stream mean goes to
     // cap_out + row * cap_stride + (index in cap_layers) * hidden (BF16), for the drafter's inject
-    const std::vector<int> * cap_layers = nullptr; __nv_bfloat16 * cap_out = nullptr; int64_t cap_stride = 0;
+    const std::vector<int> * cap_layers = nullptr; __nv_bfloat16 * cap_out = nullptr; int64_t cap_stride = 0; int cap_skip = 0;
     bool cap_next_attn_mix = false;
     void capture(int layer, const float * res, int n);
     void capture(int layer, const __nv_bfloat16 * res, int n);
@@ -405,6 +407,8 @@ struct DecodeModel {
     cudaStream_t accept_stream = nullptr; cudaEvent_t accept_fork = nullptr, accept_done = nullptr; bool accept_pending = false;
     bool mtp_pending = false;
     bool last_step_head_done = false;
+    bool last_multi_head_done = false;
+    std::vector<int> read_multi_verify_ids(int count) const;
     void clear_accept_graphs() {
         if (accept_graphs.plan().live_count() > 0) (void) cudaDeviceSynchronize();
         accept_graphs.clear();
@@ -412,13 +416,33 @@ struct DecodeModel {
     // decode graphs are this model's own (decode_rules.hpp GraphWarmup): a model built at a finished one's address starts afresh
     const uint64_t graph_owner = tqllm::flashnext::next_graph_owner();
     static std::set<const void *> & finished_models() { static std::set<const void *> s; return s; }
-    ~DecodeModel() { clear_accept_graphs(); full_graphs.clear(); mtp_graphs.clear(); release_decode_graphs(graph_owner); if (tqllm::debug_on("graphs")) finished_models().insert(this);
+    ~DecodeModel() { release_multi_graphs(this); clear_accept_graphs(); full_graphs.clear(); mtp_graphs.clear(); release_decode_graphs(graph_owner); if (tqllm::debug_on("graphs")) finished_models().insert(this);
                      if (accept_stream) { cudaStreamSynchronize(accept_stream); cudaStreamDestroy(accept_stream); }
                      if (accept_fork) cudaEventDestroy(accept_fork); if (accept_done) cudaEventDestroy(accept_done);
                      if (copy_stream) { cudaStreamSynchronize(copy_stream); cudaStreamDestroy(copy_stream); }
                      if (miss_stream) { experts.release_miss_stream(miss_stream); if (mtp_experts) mtp_experts->release_miss_stream(miss_stream);
                                         cudaStreamSynchronize(miss_stream); cudaStreamDestroy(miss_stream); } }
-    void set_spec(bool on) { spec = on; for (auto & r : rec) r.spec = on; }
+    void set_spec(bool on) {
+        join_accept();
+        if (on) {
+            std::vector<tqllm_cuda::ScatterItem> items;
+            for (auto & r : rec) {
+                if (r.state && r.state2 && r.state->p > r.state2->p)
+                    items.push_back({reinterpret_cast<const char *>(r.state->p), reinterpret_cast<char *>(r.state2->p), r.state->count * sizeof(float)});
+                if (r.history && r.history2 && r.history->p > r.history2->p)
+                    items.push_back({reinterpret_cast<const char *>(r.history->p), reinterpret_cast<char *>(r.history2->p), r.history->count * sizeof(float)});
+            }
+            if (!items.empty()) {
+                tqllm_cuda::scatter_copy(items.data(), int(items.size()), cudaStreamPerThread);
+                for (auto & r : rec) {
+                    if (r.state && r.state2 && r.state->p > r.state2->p) std::swap(r.state, r.state2);
+                    if (r.history && r.history2 && r.history->p > r.history2->p) std::swap(r.history, r.history2);
+                }
+            }
+        }
+        spec = on;
+        for (auto & r : rec) r.spec = on;
+    }
     bool any_host_kv() const {  // rows of this sequence on the host (unwritten host pages do not count)
         auto held = [&](const AttentionState & a) {
             const size_t cap = size_t(kv_cap(a, cp.rt.kv_capacity)), len = size_t(std::max(0, a.len));
@@ -428,13 +452,14 @@ struct DecodeModel {
         return std::any_of(att.begin(), att.end(), held) || held(mtp_att);
     }
     void reset_for_request() {
+        join_accept();
         if (mtp_pending) (void) mtp_batch_end();
         if (prep_next_.valid()) prep_next_.get();
         ple_clear();
         think_tracker.reset();
         position = 0; spec = false; spec_pos0 = 0; spec_n = 0; spec_hist0 = 0; draft_conf = 1.f;
         prompt_chunks = false; keep_embeddings = false; prompt_emb.clear(); pf_borrowed.clear(); pf_refill.clear(); pf_refill_tail.clear();
-        cap_layers = nullptr; cap_out = nullptr; cap_stride = 0; cap_next_attn_mix = false;
+        cap_layers = nullptr; cap_out = nullptr; cap_stride = 0; cap_skip = 0; cap_next_attn_mix = false;
         state_cuts.clear(); cut_calls = 0; cut_fired[0] = cut_fired[1] = 0; on_state_cut = nullptr; pf_hold_next = false;
         for (auto & r : rec) {
             r.spec = false; r.last_n = 0;
@@ -458,6 +483,7 @@ struct DecodeModel {
         // them cost each short request ~13 full-step captures (~60 ms of a 1.9 s answer, 3090 12-07).
         const bool had_rope = bool(rope_mm);
         clear_accept_graphs();  // they capture state buffers outside their key; a new request may reallocate those
+        if (had_rope) release_multi_graphs(this);
         img_rows.clear(); img_emb.clear(); rope_mm.reset(); rope_mm_positions = 0;
         const void * arena = g_arena ? g_arena->base : nullptr;
         const uint64_t sig = graph_state_sig();
@@ -565,7 +591,7 @@ struct DecodeModel {
 
     // One block (trunk layer 0..L-1, or the MTP block L) on n tokens; residual [n][width] is replaced.
     // a batched step over several sequences: rows [off, off + n) belong to model m (its PLE history, KV, recurrent state)
-    struct Seg { DecodeModel * m; int off, n; };
+    struct Seg { DecodeModel * m; int off, n; int pos_bucket = 0; };
     // Layer-major prefill: the dense part of a layer runs on sub-chunks and stops before the routed experts, leaving its
     // rows at `off` of these whole-chunk buffers (combined residual in place of the input rows, FFN inject, FP16 FFN
     // input, routing, shared expert output); the experts then run once for the whole chunk (prefill_layer)
@@ -870,7 +896,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
                                         HostPrep * prepared = nullptr, bool greedy_head = false, int run_passes = -1);
     std::vector<int> self_draft(int first_token, int count, int draft_passes = 1);
     std::unique_ptr<Device<float>> step_tree(const std::vector<int> & tokens, const std::vector<int> & parents,
-                                             const std::vector<int> & depths);
+                                             const std::vector<int> & depths, bool greedy_head = false);
     // Layer-outer prefill of consecutive chunks (each of 256+ tokens, in prompt order; experts read from the GGUF on
     // demand): every layer runs over all chunks before the next layer starts, so a layer's streamed experts are read once
     // per prompt instead of once per chunk (a 16K chunk streamed ~24 GB from a SATA drive). The same (layer, chunk) calls
@@ -887,7 +913,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     // One verify pass over several sequences (this model first): row-independent work (projections, router, experts)
     // runs once for all rows, PLE history and the attention / recurrent cores run per sequence. Returns the head-input
     // rows of every sequence, concatenated in the order given; each model keeps its wide rows in res_keep.
-    std::unique_ptr<Device<float>> step_multi(const std::vector<DecodeModel *> & ms, const std::vector<std::vector<int>> & toks);
+    std::unique_ptr<Device<float>> step_multi(const std::vector<DecodeModel *> & ms, const std::vector<std::vector<int>> & toks, bool greedy_head = false);
 
     // Keep the first m of the last step's n tokens (speculative verify): restore every carried state to token m-1.
     void accept(int m);
@@ -897,10 +923,10 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     void accept_overlapped(int m);
     void join_accept() { if (accept_pending) { ck(cudaStreamWaitEvent(cudaStreamPerThread, accept_done, 0)); accept_pending = false; } }
     // Keep the tree path nodes `path` (`path[0] == 0`, strictly increasing): compact KV/saves and replay carried states.
-    void accept_tree(const std::vector<int> & path, const std::vector<int> & tree_tokens = {});
+    void accept_tree(const std::vector<int> & path, const std::vector<int> & tree_tokens = {}, bool overlapped = false);
     // accept for several sequences of one batched verify: every row copy in one launch and, per GDN layer, one replay for
     // all sequences that rolled back (the same bits as accept per sequence)
-    static void accept_multi(const std::vector<std::pair<DecodeModel *, int>> & accepts);
+    static void accept_multi(const std::vector<std::pair<DecodeModel *, int>> & accepts, bool overlapped = false);
 
     // MTP block on n (token, wide residual) pairs: appends n MTP KV entries; returns the argmax after the last pair and
     // keeps its wide output in mtp_h (input of the next chained draft).

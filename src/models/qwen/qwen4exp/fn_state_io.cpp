@@ -417,9 +417,9 @@ void FlashNextEngine::park_init() {
     if (f_.cp->run.unified_memory)
         std::fprintf(stderr, "tqllm: prompt park: up to %d kept conversations outside the slots, pinned host memory min(4 GB, (free - 20 GB) / 2) at each park\n", o.spaces);
     else {
-        const double ram = double(tqllm::host_ram_bytes()) / (1 << 30);
+        const double gb = double(tqllm::flashnext::kParkGB), ram = double(tqllm::host_ram_bytes()) / gb;
         std::fprintf(stderr, "tqllm: prompt park: up to %d kept conversations outside the slots, pinned host memory min(%.1f GB, (available - %.1f GB) / 2) at each park\n",
-                     o.spaces, std::min(ram / 4, 16.0), std::max(10.0, ram / 8));
+                     o.spaces, std::min(ram / 4, 16.0), double(tqllm::flashnext::park_reserve_bytes(false, tqllm::host_ram_bytes())) / gb);
     }
 }
 
