@@ -973,9 +973,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           }
           require(nslots <= tqllm::flashnext::np_max(false, f.slots, c.experts),
                   "Flash-Next serves up to --np 16 unless every expert is resident (slots=" + std::to_string(c.experts) + " in the manifest)");
-          if (slots_.size() > 1 && f.drafter && f.slots < tqllm::flashnext::verify_slot_min(2, c.topk)) {
-              std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer < verify floor %d)\n",
-                           f.slots, tqllm::flashnext::verify_slot_min(2, c.topk));
+          if (slots_.size() > 1 && f.drafter &&
+              (f.slots < tqllm::flashnext::verify_slot_min(2, c.topk) ||
+               !tqllm::flashnext::batched_dflash_fits_after_banks(
+                   tqllm::device_free_bytes(), need, f.arena_decode, f.drafter->device_bytes()))) {
+              std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer, %.0f MB free after banks vs %.0f MB keep+arena+drafter)\n",
+                           f.slots, tqllm::device_free_bytes() / 1048576.0,
+                           (need + f.arena_decode + f.drafter->device_bytes()) / 1048576.0);
               f.drafter.reset(); f.dfl_feat.reset(); f.dfl_feat_rows = 0;
               if (!f.mtp_cache) f.drafts = 0;
           }
@@ -986,7 +990,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               const bool dcut = dflash_use_dcut(resident);
               f.drafter->set_record_confs(dcut);
               f.drafter->set_tau((dcut || slots_.size() > 1) ? 0.f : dflash_tau(resident));
-              if (resident && tqllm::device_free_bytes() > (size_t(768) << 20)) checkpoint.prepare_dfl_draft_head();
+              if (resident && tqllm::device_free_bytes() > need + (size_t(768) << 20)) checkpoint.prepare_dfl_draft_head();
               if (checkpoint.has_dfl_head_fast(checkpoint.draft_vocab() != nullptr))
                   f.drafter->set_head_topk([cp = &checkpoint](const __nv_bfloat16 * x, int n, float * vals, uint32_t * idx, void * scr, cudaStream_t s) {
                       cp->draft_head_topk16_bf16(x, n, vals, idx, scr, s);

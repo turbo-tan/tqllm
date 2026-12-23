@@ -204,6 +204,12 @@ inline int dflash_batch_drafts(int active, int drafts) {
     if (active < 2) return drafts;
     return std::min(drafts, std::max(2, 16 / active - 1));
 }
+// Keep batched DFlash2 only when free VRAM after filling expert banks still covers the computed multi-slot keep,
+// decode arena, and drafter-scale graph/KV headroom without forcing expert banks to shrink mid-request.
+inline bool batched_dflash_fits_after_banks(size_t free_after_banks, size_t keep_need,
+                                            size_t arena_decode_bytes, size_t drafter_bytes) {
+    return free_after_banks >= keep_need + arena_decode_bytes + drafter_bytes;
+}
 struct DflCaptureSlice { bool active = false; int skip = 0; };
 // DFlash2 keeps only the trailing `ring` prompt positions; chunks ending >= ring tokens before `prompt_len` need no
 // feature capture/inject, and chunks wider than `feat_rows` only capture their trailing `feat_rows` rows.

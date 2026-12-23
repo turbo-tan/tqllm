@@ -184,6 +184,9 @@ int main() {
           dflash_batch_drafts(3, 7) == 4 && dflash_batch_drafts(4, 7) == 3 &&
           dflash_batch_drafts(5, 7) == 2 && dflash_batch_drafts(4, 1) == 1,
           "batched DFlash2 scales draft count up to 16 rows for 2+ sequences while keeping 7 solo");
+    check(batched_dflash_fits_after_banks(3005, 1052, 352, 584) &&
+          !batched_dflash_fits_after_banks(2701, 1646, 576, 628),
+          "batched DFlash2 stays on when post-bank free VRAM covers keep + arena + drafter and drops otherwise");
     check(decode_arena_row_mb(size_t(24) << 30, 34) == 14 &&
           decode_arena_row_mb(size_t(16) << 30, 34) == 14 &&
           decode_arena_row_mb(size_t(48) << 30, 34) == 34 &&
