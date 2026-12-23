@@ -610,4 +610,664 @@ inline void q4d_moe_fdn_body(device const half* ACT, device const uint* IDS, dev
     if (Q4G_MXFP4) q4d_moe_fdn_body<true>(ACT, IDS, WTS, DW, DS, DB, SH, SW, Y, p, tgid.xy, lane, sg, part);
     else q4d_moe_fdn_body<false>(ACT, IDS, WTS, DW, DS, DB, SH, SW, Y, p, tgid.xy, lane, sg, part);
 }
+
+// Fused router top-k + unique-expert grouping for M2a grouped NAX MoE (2 <= M <= 16, E <= 256, TOPK <= 16).
+// Single 256-thread TG: simdgroups compute per-token top-k (writing IDS/WTS/SW and TG ids_sh), then each thread e
+// scans ids_sh[0..M*TOPK) and compacts unique active experts into UE/UC/UP/NU with zero argsort.
+[[kernel]] void k_q4d_moe_topk_group(
+    device const float* RSH [[buffer(0)]],
+    device uint* IDS [[buffer(1)]],
+    device float* WTS [[buffer(2)]],
+    device float* SW [[buffer(3)]],
+    device uint* UE [[buffer(4)]],
+    device uint* UC [[buffer(5)]],
+    device uint* UP [[buffer(6)]],
+    device uint* NU [[buffer(7)]],
+    constant Q4DArgs& p [[buffer(8)]],
+    uint tid [[thread_position_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup uint ids_sh[16 * 16];
+    threadgroup uint sg_sum[8];
+    const uint M = uint(p.M), E = uint(Q4G_E), TOPK = uint(Q4G_TOPK);
+    for (uint t = uint(sg); t < M; t += 8u) {
+        q4d_topk_body(RSH, IDS, WTS, SW, p, t, lane, ids_sh + t * TOPK, true);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint P = M * TOPK;
+    uint cnt = 0u;
+    uint up_loc[16];
+    if (tid < E) {
+        for (uint idx = 0u; idx < P; ++idx) {
+            if (ids_sh[idx] == tid) {
+                if (cnt < 16u) up_loc[cnt] = idx;
+                ++cnt;
+            }
+        }
+    }
+    const uint has = cnt > 0u ? 1u : 0u;
+    const uint excl = simd_prefix_exclusive_sum(has);
+    if (lane == 31u) sg_sum[sg] = excl + has;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint base = 0u;
+    for (uint s = 0u; s < uint(sg); ++s) base += sg_sum[s];
+    if (has) {
+        const uint u = base + excl;
+        UE[u] = tid;
+        UC[u] = cnt;
+        for (uint j = 0u; j < cnt; ++j) UP[u * 16u + j] = up_loc[j];
+    }
+    if (tid == 255u) NU[0] = base + excl + has;
+}
+
+// Deduplicated NAX MoE gate+up+SiLU for 2 <= M <= 16: reads each unique expert weight once, zero staging barriers
+// for ALL cnt = 1..16 (DIRECT16: each lane loads row0=fm and row1=fm+8 directly from L1/L2 cache).
+template <bool MX>
+inline void q4d_moe_grouped_gu_body(device const half* X, device const uint* UE, device const uint* UC,
+                                    device const uint* UP, device const uint* NU,
+                                    device const uint2* WG, device const uchar* SG, device const uchar* BG,
+                                    device const uint2* WU, device const uchar* SU, device const uchar* BU,
+                                    device half* ACT, constant Q4DArgs& p, uint2 tg, ushort lane, ushort sgi,
+                                    threadgroup float (&res_sh)[2][2][16][32]) {
+    const uint u = tg.x;
+    if (u >= NU[0]) return;
+    const uint e = UE[u], cnt = UC[u], blk = tg.y;
+    const uint sp = uint(sgi) & 1u, is_up = uint(sgi) >> 1;
+    const int K = Q4G_K, GS = Q4G_GS;
+    const uint TOPK = uint(Q4G_TOPK);
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+    for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
+
+    const uint ks_half = uint(K) / 32u;
+    const uint g_half = uint(K) / (2u * uint(GS));
+    const size_t eb = size_t(e) * uint(Q4G_BLOCKS) + blk;
+    device const uint2* Wp = (is_up ? WU : WG) + (eb * (uint(K) / 16u) + sp * ks_half) * 32u + lane;
+    const size_t sofs = (eb * uint(K / GS) + sp * g_half) * 32u;
+    device const uchar* Sp = (is_up ? SU : SG);
+    device const uchar* Bp = (is_up ? BU : BG);
+
+    const uint row0 = uint(fm), row1 = uint(fm) + 8u;
+    const bool live0 = row0 < cnt, live1 = row1 < cnt;
+    const uint p0 = live0 ? UP[u * 16u + row0] : 0u;
+    const uint p1 = live1 ? UP[u * 16u + row1] : 0u;
+    device const half* xs0 = X + size_t(p0 / TOPK) * uint(K) + sp * (uint(K) / 2u) + uint(fn);
+    device const half* xs1 = X + size_t(p1 / TOPK) * uint(K) + sp * (uint(K) / 2u) + uint(fn);
+    if (cnt <= 8u) {
+        for (short i = 4; i < 8; ++i) ca[i] = 0.0h;
+    }
+    for (uint g = 0u; g < g_half; ++g) {
+        float4 sc0, sc1, bi0 = 0.0f, bi1 = 0.0f;
+        if (MX) {
+            sc0 = q4d_e8m0x4(*(device const uchar4*)(Sp + sofs + g * 32u + uint(fn)));
+            sc1 = q4d_e8m0x4(*(device const uchar4*)(Sp + sofs + g * 32u + 16u + uint(fn)));
+        } else {
+            sc0 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)Sp + sofs + g * 32u + uint(fn)));
+            sc1 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)Sp + sofs + g * 32u + 16u + uint(fn)));
+            bi0 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)Bp + sofs + g * 32u + uint(fn)));
+            bi1 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)Bp + sofs + g * 32u + 16u + uint(fn)));
+        }
+        for (short ts = 0; ts < GS / 16; ++ts) {
+            const int ks = int(g) * (GS / 16) + ts;
+            if (live0) {
+                const half4 a0 = *(device const half4*)(xs0 + ks * 16);
+                for (short i = 0; i < 4; ++i) ca[i] = a0[i];
+            } else {
+                for (short i = 0; i < 4; ++i) ca[i] = 0.0h;
+            }
+            if (cnt > 8u) {
+                if (live1) {
+                    const half4 a1 = *(device const half4*)(xs1 + ks * 16);
+                    for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
+                } else {
+                    for (short i = 0; i < 4; ++i) ca[4 + i] = 0.0h;
+                }
+            }
+            q4d_moe_decode_cb<MX>(Wp[ks * 32], sc0, sc1, bi0, bi1, &cb[0]);
+            op.run(ca, cb, cc);
+        }
+    }
+    if (live0) {
+        for (short j = 0; j < 4; ++j) {
+            res_sh[is_up][sp][row0][uint(fn) + uint(j)] = cc[j];
+            res_sh[is_up][sp][row0][16u + uint(fn) + uint(j)] = cc[8 + j];
+        }
+    }
+    if (live1) {
+        for (short j = 0; j < 4; ++j) {
+            res_sh[is_up][sp][row1][uint(fn) + uint(j)] = cc[4 + j];
+            res_sh[is_up][sp][row1][16u + uint(fn) + uint(j)] = cc[12 + j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgi == 0u) {
+        if (live0) {
+            for (short j = 0; j < 4; ++j) {
+                const uint c0 = uint(fn) + uint(j), c1 = c0 + 16u;
+                const float g0 = res_sh[0][0][row0][c0] + res_sh[0][1][row0][c0];
+                const float g1 = res_sh[0][0][row0][c1] + res_sh[0][1][row0][c1];
+                const float u0 = res_sh[1][0][row0][c0] + res_sh[1][1][row0][c0];
+                const float u1 = res_sh[1][0][row0][c1] + res_sh[1][1][row0][c1];
+                ACT[size_t(p0) * uint(Q4G_N) + blk * 32u + c0] = half((g0 / (1.0f + metal::exp(-g0))) * u0);
+                ACT[size_t(p0) * uint(Q4G_N) + blk * 32u + c1] = half((g1 / (1.0f + metal::exp(-g1))) * u1);
+            }
+        }
+        if (live1) {
+            for (short j = 0; j < 4; ++j) {
+                const uint c0 = uint(fn) + uint(j), c1 = c0 + 16u;
+                const float g0 = res_sh[0][0][row1][c0] + res_sh[0][1][row1][c0];
+                const float g1 = res_sh[0][0][row1][c1] + res_sh[0][1][row1][c1];
+                const float u0 = res_sh[1][0][row1][c0] + res_sh[1][1][row1][c0];
+                const float u1 = res_sh[1][0][row1][c1] + res_sh[1][1][row1][c1];
+                ACT[size_t(p1) * uint(Q4G_N) + blk * 32u + c0] = half((g0 / (1.0f + metal::exp(-g0))) * u0);
+                ACT[size_t(p1) * uint(Q4G_N) + blk * 32u + c1] = half((g1 / (1.0f + metal::exp(-g1))) * u1);
+            }
+        }
+    }
+}
+
+[[kernel]] void k_q4d_moe_grouped_gu(
+    device const half* X [[buffer(0)]],
+    device const uint* UE [[buffer(1)]],
+    device const uint* UC [[buffer(2)]],
+    device const uint* UP [[buffer(3)]],
+    device const uint* NU [[buffer(4)]],
+    device const uint2* WG [[buffer(5)]],
+    device const uchar* SG [[buffer(6)]],
+    device const uchar* BG [[buffer(7)]],
+    device const uint2* WU [[buffer(8)]],
+    device const uchar* SU [[buffer(9)]],
+    device const uchar* BU [[buffer(10)]],
+    device half* ACT [[buffer(11)]],
+    constant Q4DArgs& p [[buffer(12)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float res_sh[2][2][16][32];
+    if (Q4G_MXFP4) q4d_moe_grouped_gu_body<true>(X, UE, UC, UP, NU, WG, SG, BG, WU, SU, BU, ACT, p, tgid.xy, lane, sg, res_sh);
+    else q4d_moe_grouped_gu_body<false>(X, UE, UC, UP, NU, WG, SG, BG, WU, SU, BU, ACT, p, tgid.xy, lane, sg, res_sh);
+}
+
+// Deduplicated NAX MoE down for 2 <= M <= 16: zero staging barriers for ALL cnt = 1..16 (DIRECT16).
+template <bool MX>
+inline void q4d_moe_grouped_dn_body(device const half* ACT, device const uint* UE, device const uint* UC,
+                                    device const uint* UP, device const uint* NU,
+                                    device const uint2* DW, device const uchar* DS, device const uchar* DB,
+                                    device float* DN, constant Q4DArgs& p, uint2 tg, ushort lane, ushort sgi) {
+    const uint u = tg.x;
+    if (u >= NU[0]) return;
+    const uint e = UE[u], cnt = UC[u];
+    const uint blk = tg.y * 4u + uint(sgi);
+    const int K = Q4G_K, GS = Q4G_GS;
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+    for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
+
+    const size_t eb = size_t(e) * uint(Q4G_BLOCKS) + blk;
+    device const uint2* Wp = DW + (eb * (uint(K) / 16u)) * 32u + lane;
+    const size_t sofs = (eb * uint(K / GS)) * 32u;
+
+    const uint row0 = uint(fm), row1 = uint(fm) + 8u;
+    const bool live0 = row0 < cnt, live1 = row1 < cnt;
+    const uint p0 = live0 ? UP[u * 16u + row0] : 0u;
+    const uint p1 = live1 ? UP[u * 16u + row1] : 0u;
+    device const half* xs0 = ACT + size_t(p0) * uint(K) + uint(fn);
+    device const half* xs1 = ACT + size_t(p1) * uint(K) + uint(fn);
+    if (cnt <= 8u) {
+        for (short i = 4; i < 8; ++i) ca[i] = 0.0h;
+    }
+    for (int g = 0; g < K / GS; ++g) {
+        float4 sc0, sc1, bi0 = 0.0f, bi1 = 0.0f;
+        if (MX) {
+            sc0 = q4d_e8m0x4(*(device const uchar4*)(DS + sofs + uint(g) * 32u + uint(fn)));
+            sc1 = q4d_e8m0x4(*(device const uchar4*)(DS + sofs + uint(g) * 32u + 16u + uint(fn)));
+        } else {
+            sc0 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)DS + sofs + uint(g) * 32u + uint(fn)));
+            sc1 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)DS + sofs + uint(g) * 32u + 16u + uint(fn)));
+            bi0 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)DB + sofs + uint(g) * 32u + uint(fn)));
+            bi1 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)DB + sofs + uint(g) * 32u + 16u + uint(fn)));
+        }
+        for (short ts = 0; ts < GS / 16; ++ts) {
+            const int ks = g * (GS / 16) + ts;
+            if (live0) {
+                const half4 a0 = *(device const half4*)(xs0 + ks * 16);
+                for (short i = 0; i < 4; ++i) ca[i] = a0[i];
+            } else {
+                for (short i = 0; i < 4; ++i) ca[i] = 0.0h;
+            }
+            if (cnt > 8u) {
+                if (live1) {
+                    const half4 a1 = *(device const half4*)(xs1 + ks * 16);
+                    for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
+                } else {
+                    for (short i = 0; i < 4; ++i) ca[4 + i] = 0.0h;
+                }
+            }
+            q4d_moe_decode_cb<MX>(Wp[ks * 32], sc0, sc1, bi0, bi1, &cb[0]);
+            op.run(ca, cb, cc);
+        }
+    }
+    const uint c0 = blk * 32u + uint(fn);
+    if (live0) {
+        *(device float4*)(DN + size_t(p0) * uint(Q4G_N) + c0) = float4(cc[0], cc[1], cc[2], cc[3]);
+        *(device float4*)(DN + size_t(p0) * uint(Q4G_N) + c0 + 16u) = float4(cc[8], cc[9], cc[10], cc[11]);
+    }
+    if (live1) {
+        *(device float4*)(DN + size_t(p1) * uint(Q4G_N) + c0) = float4(cc[4], cc[5], cc[6], cc[7]);
+        *(device float4*)(DN + size_t(p1) * uint(Q4G_N) + c0 + 16u) = float4(cc[12], cc[13], cc[14], cc[15]);
+    }
+}
+
+[[kernel]] void k_q4d_moe_grouped_dn(
+    device const half* ACT [[buffer(0)]],
+    device const uint* UE [[buffer(1)]],
+    device const uint* UC [[buffer(2)]],
+    device const uint* UP [[buffer(3)]],
+    device const uint* NU [[buffer(4)]],
+    device const uint2* DW [[buffer(5)]],
+    device const uchar* DS [[buffer(6)]],
+    device const uchar* DB [[buffer(7)]],
+    device float* DN [[buffer(8)]],
+    constant Q4DArgs& p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    if (Q4G_MXFP4) q4d_moe_grouped_dn_body<true>(ACT, UE, UC, UP, NU, DW, DS, DB, DN, p, tgid.xy, lane, sg);
+    else q4d_moe_grouped_dn_body<false>(ACT, UE, UC, UP, NU, DW, DS, DB, DN, p, tgid.xy, lane, sg);
+}
+
+[[kernel]] void k_q4d_moe_grouped_combine(
+    device const float* DN [[buffer(0)]],
+    device const float* WTS [[buffer(1)]],
+    device const float* SH [[buffer(2)]],
+    device const float* SW [[buffer(3)]],
+    device float* Y [[buffer(4)]],
+    constant Q4DArgs& p [[buffer(5)]],
+    uint i [[thread_position_in_grid]])
+{
+    const uint o4 = uint(Q4G_N) / 4u;
+    if (i >= uint(p.M) * o4) return;
+    const uint t = i / o4, j4 = i % o4;
+    float4 acc = float4(0.0f);
+    for (uint slot = 0u; slot < uint(Q4G_TOPK); ++slot) {
+        const uint pp = t * uint(Q4G_TOPK) + slot;
+        acc = fma(((device const float4*)DN)[size_t(pp) * o4 + j4], float4(WTS[pp]), acc);
+    }
+    const float sw = Q4G_HAS_SW ? SW[t] : 1.0f;
+    ((device float4*)Y)[i] = fma(((device const float4*)SH)[i], float4(sw), acc);
+}
+
+// NAX matmul2d(16, 32, 16) dense projection for 2 <= M <= 16 (uses Q4F_K..Q4F_RM function constants,
+// Q4F_RM = 8 for M <= 8 or 16 for M <= 16). Reads each weight matrix ONCE for all M rows (vs k_q4d_nax_colf
+// FMA reading weights ceil(M/4) times). Supports XMODE 0(F32), 1(F16), 2(BF16), 3(fused SwiGLU from [M, 2K] F16).
+inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, int XMODE) {
+    if (XMODE == 1) return *(device const half4*)((device const half*)X + size_t(row) * K + col);
+    if (XMODE == 2) {
+        const ushort4 u = *(device const ushort4*)((device const ushort*)X + size_t(row) * K + col);
+        return half4(float4(as_type<float>(uint(u.x) << 16), as_type<float>(uint(u.y) << 16),
+                            as_type<float>(uint(u.z) << 16), as_type<float>(uint(u.w) << 16)));
+    }
+    if (XMODE == 3) {
+        const size_t base = size_t(row) * (2u * K) + col;
+        const float4 g = float4(*(device const half4*)((device const half*)X + base));
+        const float4 u = float4(*(device const half4*)((device const half*)X + base + K));
+        return half4((g / (1.0f + metal::exp(-g))) * u);
+    }
+    return half4(*(device const float4*)((device const float*)X + size_t(row) * K + col));
+}
+
+[[kernel]] void k_q4d_nax_m16(
+    device const uint2* W [[buffer(0)]],
+    device const ushort* S [[buffer(1)]],
+    device const ushort* Bz [[buffer(2)]],
+    device const uchar* X [[buffer(3)]],
+    device uchar* Y [[buffer(4)]],
+    constant Q4DArgs& p [[buffer(5)]],
+    threadgroup float* part [[threadgroup(0)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    const int K = Q4F_K, N = Q4F_N, GS = Q4F_GS, SPLIT = Q4F_SPLIT, XMODE = Q4F_XMODE, OMODE = Q4F_OMODE;
+    const int MR = Q4F_RM;
+    const bool TQ4 = Q4F_TQ4 != 0, MXFP4 = Q4F_MXFP4 != 0;
+    const int BPT = SPLIT >= 4 ? 1 : 4 / SPLIT, KS = K / SPLIT;
+    const uint local = uint(sg) / uint(SPLIT);
+    const int split = int(uint(sg) % uint(SPLIT));
+    const uint blk = tgid.x * uint(BPT) + local;
+    const bool valid_blk = blk < uint(N / 32);
+    const int rows = min(int(p.M), MR);
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+    for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
+    if (MR == 8) {
+        for (short i = 4; i < 8; ++i) ca[i] = 0.0h;
+    }
+
+    const device uint2* wp = W + ((size_t)blk * (K / 16) + split * (KS / 16)) * 32 + lane;
+    const device ushort* sp = S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
+    const device ushort* bp = Bz + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
+    const uint col_base = uint(split * KS) + uint(fn);
+    if (valid_blk) {
+        for (int g = 0; g < KS / GS; ++g) {
+            const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
+                                  : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
+            const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
+                                  : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
+            const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
+            const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
+            for (short t = 0; t < GS / 16; ++t) {
+                const int ks = g * (GS / 16) + t;
+                const uint xc = col_base + uint(ks * 16);
+                const half4 a0 = fm < rows ? q4d_nax_m16_x4(X, uint(fm), xc, uint(K), XMODE) : half4(0.0h);
+                for (short i = 0; i < 4; ++i) ca[i] = a0[i];
+                if (MR > 8) {
+                    const half4 a1 = (fm + 8) < rows ? q4d_nax_m16_x4(X, uint(fm + 8), xc, uint(K), XMODE) : half4(0.0h);
+                    for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
+                }
+                const uint2 w = wp[ks * 32];
+                if (MXFP4) {
+                    for (short i = 0; i < 8; ++i) {
+                        cb[i] = half(float(Q4D_MXFP4[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                        cb[8 + i] = half(float(Q4D_MXFP4[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                    }
+                } else if (TQ4) {
+                    for (short i = 0; i < 8; ++i) {
+                        cb[i] = half(float(Q4D_TQ4N[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                        cb[8 + i] = half(float(Q4D_TQ4N[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                    }
+                } else {
+                    for (short pi = 0; pi < 4; ++pi) {
+                        const uint l0 = (w.x >> (4 * pi)) & 0x000F000Fu;
+                        const uint l1 = (w.y >> (4 * pi)) & 0x000F000Fu;
+                        const float2 q0 = float2(as_type<half2>(l0 | 0x64006400u)) - 1024.0f;
+                        const float2 q1 = float2(as_type<half2>(l1 | 0x64006400u)) - 1024.0f;
+                        const half2 v0 = half2(fma(q0, float2(s0[pi]), float2(b0[pi])));
+                        const half2 v1 = half2(fma(q1, float2(s1[pi]), float2(b1[pi])));
+                        cb[pi] = v0.x; cb[pi + 4] = v0.y; cb[8 + pi] = v1.x; cb[12 + pi] = v1.y;
+                    }
+                }
+                op.run(ca, cb, cc);
+            }
+        }
+    }
+    if (SPLIT > 1) {
+        if (valid_blk && split != 0) {
+            threadgroup float* mine = part + ((local * uint(SPLIT - 1) + uint(split - 1)) * 32u + lane) * uint(MR);
+            for (short i = 0; i < (MR == 8 ? 8 : 16); ++i)
+                mine[i] = cc[MR == 8 && i >= 4 ? i + 4 : i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (split != 0 || !valid_blk) return;
+        for (int sp_i = 1; sp_i < SPLIT; ++sp_i) {
+            const threadgroup float* other = part + ((local * uint(SPLIT - 1) + uint(sp_i - 1)) * 32u + lane) * uint(MR);
+            for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) {
+                const short j = MR == 8 && i >= 4 ? i + 4 : i;
+                cc[j] = cc[j] + other[i];
+            }
+        }
+    } else if (!valid_blk) {
+        return;
+    }
+    const uint col0 = blk * 32u + uint(fn);
+    for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) {
+        const short j = MR == 8 && i >= 4 ? i + 4 : i;
+        const short r = fm + ((j & 7) >> 2) * 8;
+        const uint c = col0 + (uint(j) >> 3) * 16u + (uint(j) & 3u);
+        if (r < rows) {
+            const size_t oi = size_t(r) * uint(N) + c;
+            const float v = float(cc[j]);
+            if (OMODE == 1) ((device half*)Y)[oi] = half(v);
+            else if (OMODE == 2) ((device bfloat16_t*)Y)[oi] = bfloat16_t(v);
+            else ((device float*)Y)[oi] = v;
+        }
+    }
+}
+
+// Grid split-K NAX HC down+inject for 2 <= M <= 16 (Q4G_OMODE = GSPLIT, Q4G_SPLIT = TSPLIT, Q4G_WMODE = MR 8|16).
+// Stage 1: grid = {blocks, GSPLIT, 1}, tg = {32 * TSPLIT, 1, 1} -> 72 TGs across 20 cores for Qwen4 [288, 8192].
+[[kernel]] void k_q4d_hc_di_part(
+    device const uint2* W [[buffer(0)]],
+    device const ushort* S [[buffer(1)]],
+    device const ushort* Bz [[buffer(2)]],
+    device const float* X [[buffer(3)]],
+    device float* PART [[buffer(4)]],
+    constant Q4DArgs& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    const int K = Q4G_K, N = Q4G_N, GS = Q4G_GS, SPLIT = Q4G_SPLIT, GSPLIT = Q4G_OMODE, MR = Q4G_WMODE;
+    const bool TQ4 = Q4G_TQ4 != 0, MXFP4 = Q4G_MXFP4 != 0;
+    const int KS = K / (GSPLIT * SPLIT);
+    const uint blk = tgid.x, gs = tgid.y;
+    const int split = int(gs * uint(SPLIT) + uint(sg));
+    const int rows = min(int(p.M), MR);
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    threadgroup float part[3 * 32 * 16];  // SPLIT <= 4, MR <= 16 -> 6 KB max
+
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+    for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
+    if (MR == 8) {
+        for (short i = 4; i < 8; ++i) ca[i] = 0.0h;
+    }
+
+    const device uint2* wp = W + ((size_t)blk * (K / 16) + split * (KS / 16)) * 32 + lane;
+    const device ushort* sp = S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
+    const device ushort* bp = Bz + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
+    const size_t xbase = (size_t)fm * uint(K) + uint(fn) + uint(split * KS);
+    for (int g = 0; g < KS / GS; ++g) {
+        const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
+                              : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
+        const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
+                              : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
+        const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
+        const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
+        for (short t = 0; t < GS / 16; ++t) {
+            const int ks = g * (GS / 16) + t;
+            const half4 a0 = fm < rows ? half4(*(const device float4*)(X + xbase + ks * 16)) : half4(0.0h);
+            for (short i = 0; i < 4; ++i) ca[i] = a0[i];
+            if (MR > 8) {
+                const half4 a1 = (fm + 8) < rows ? half4(*(const device float4*)(X + xbase + 8 * K + ks * 16)) : half4(0.0h);
+                for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
+            }
+            const uint2 w = wp[ks * 32];
+            if (MXFP4) {
+                for (short i = 0; i < 8; ++i) {
+                    cb[i] = half(float(Q4D_MXFP4[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                    cb[8 + i] = half(float(Q4D_MXFP4[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                }
+            } else if (TQ4) {
+                for (short i = 0; i < 8; ++i) {
+                    cb[i] = half(float(Q4D_TQ4N[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                    cb[8 + i] = half(float(Q4D_TQ4N[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                }
+            } else {
+                for (short pi = 0; pi < 4; ++pi) {
+                    const uint l0 = (w.x >> (4 * pi)) & 0x000F000Fu, l1 = (w.y >> (4 * pi)) & 0x000F000Fu;
+                    const float2 q0 = float2(as_type<half2>(l0 | 0x64006400u)) - 1024.0f;
+                    const float2 q1 = float2(as_type<half2>(l1 | 0x64006400u)) - 1024.0f;
+                    const half2 v0 = half2(fma(q0, float2(s0[pi]), float2(b0[pi])));
+                    const half2 v1 = half2(fma(q1, float2(s1[pi]), float2(b1[pi])));
+                    cb[pi] = v0.x; cb[pi + 4] = v0.y; cb[8 + pi] = v1.x; cb[12 + pi] = v1.y;
+                }
+            }
+            op.run(ca, cb, cc);
+        }
+    }
+    if (SPLIT > 1) {
+        if (sg != 0u) {
+            threadgroup float* mine = part + ((uint(sg - 1u) * 32u + lane) * uint(MR));
+            for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) mine[i] = cc[MR == 8 && i >= 4 ? i + 4 : i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0u) return;
+        for (int sp_i = 1; sp_i < SPLIT; ++sp_i) {
+            const threadgroup float* other = part + ((uint(sp_i - 1) * 32u + lane) * uint(MR));
+            for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) {
+                const short j = MR == 8 && i >= 4 ? i + 4 : i;
+                cc[j] = cc[j] + other[i];
+            }
+        }
+    }
+    const uint col0 = blk * 32u + uint(fn);
+    const size_t gs_base = size_t(gs) * size_t(rows) * uint(N);
+    for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) {
+        const short j = MR == 8 && i >= 4 ? i + 4 : i;
+        const short r = fm + ((j & 7) >> 2) * 8;
+        const uint c = col0 + (uint(j) >> 3) * 16u + (uint(j) & 3u);
+        if (r < rows) PART[gs_base + size_t(r) * uint(N) + c] = float(cc[j]);
+    }
+}
+
+// Stage 2: deterministic GSPLIT reduction + silu(v / HC) -> LOW16 (F16) and v -> INJ (F32).
+[[kernel]] void k_q4d_hc_di_red(
+    device const float* PART [[buffer(0)]],
+    device half* LOW16 [[buffer(1)]],
+    device float* INJ [[buffer(2)]],
+    constant Q4DArgs& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tid3 [[thread_position_in_threadgroup]])
+{
+    const uint N = uint(Q4G_N), GSPLIT = uint(Q4G_OMODE), HC = uint(Q4G_HC), HCL = uint(Q4G_HC_LOW);
+    const uint c = tgid.x * 32u + tid3.x;
+    const uint r = tgid.y;
+    const uint rows = uint(p.M);
+    if (r >= rows || c >= N) return;
+    float v = 0.0f;
+    for (uint gs = 0u; gs < GSPLIT; ++gs) v += PART[(size_t(gs) * size_t(rows) + size_t(r)) * N + c];
+    if (c < HCL) {
+        const float u = v / float(HC);
+        LOW16[size_t(r) * HCL + c] = half(u / (1.0f + metal::exp(-u)));
+    } else if (Q4G_HAS_INJ && c < HCL + HC) {
+        INJ[size_t(r) * HC + (c - HCL)] = v;
+    }
+}
+
+// NAX HC up_mix dual output (F32 Y32 + F16 Y16 + optional BF16 DFlash2 tap) for 2 <= M <= 16.
+[[kernel]] void k_q4d_hc_up_mix_nax(
+    device const ushort* W [[buffer(0)]],
+    device const ushort* S [[buffer(1)]],
+    device const ushort* Bz [[buffer(2)]],
+    device const float* X [[buffer(3)]],
+    device const half* L [[buffer(4)]],
+    device float* Y32 [[buffer(5)]],
+    device half* Y16 [[buffer(6)]],
+    device bfloat16_t* DF [[buffer(7)]],
+    constant Q4DArgs& p [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sgi [[simdgroup_index_in_threadgroup]])
+{
+    const int N = int(p.M), HC = Q4G_HC, H = Q4G_H, K = Q4G_HC_LOW, GS = Q4G_GS;
+    const uint sg = sgi, tid = tid3.x;
+    const uint j_blk = tgp.x;
+    const uint blk = sg * (uint(H) / 32u) + j_blk;
+    threadgroup half Lsh[16 * 512];
+    threadgroup float sum_sh[4 * 16 * 32];
+    const uint nload = uint(N) * (uint(K) / 4u);
+    for (uint idx = tid; idx < nload; idx += uint(HC) * 32u)
+        ((threadgroup half4*)Lsh)[idx] = ((device const half4*)L)[idx];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+    for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
+    device const uint2* wp = (device const uint2*)W + (size_t(blk) * (uint(K) / 16u)) * 32u + lane;
+    device const ushort* sp = S + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
+    device const ushort* bp = Bz + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
+    for (int g = 0; g < K / GS; ++g) {
+        const float4 s0 = Q4G_TQ4 ? float4(as_type<half4>(*(device const ushort4*)(sp + g * 32 + fn)))
+                                  : q4d_bf16x4(*(device const ushort4*)(sp + g * 32 + fn));
+        const float4 s1 = Q4G_TQ4 ? float4(as_type<half4>(*(device const ushort4*)(sp + g * 32 + 16 + fn)))
+                                  : q4d_bf16x4(*(device const ushort4*)(sp + g * 32 + 16 + fn));
+        const float4 b0 = (Q4G_TQ4 || Q4G_MXFP4) ? float4(0.0f) : q4d_bf16x4(*(device const ushort4*)(bp + g * 32 + fn));
+        const float4 b1 = (Q4G_TQ4 || Q4G_MXFP4) ? float4(0.0f) : q4d_bf16x4(*(device const ushort4*)(bp + g * 32 + 16 + fn));
+        for (short t = 0; t < GS / 16; ++t) {
+            const int ks = g * (GS / 16) + t;
+            const half4 a0 = fm < N ? *(threadgroup const half4*)(Lsh + fm * K + ks * 16 + fn) : half4(0.0h);
+            const half4 a1 = (fm + 8) < N ? *(threadgroup const half4*)(Lsh + (fm + 8) * K + ks * 16 + fn) : half4(0.0h);
+            for (short i = 0; i < 4; ++i) { ca[i] = a0[i]; ca[4 + i] = a1[i]; }
+            const uint2 w = wp[ks * 32];
+            if (Q4G_MXFP4) {
+                for (short i = 0; i < 8; ++i) {
+                    cb[i] = half(float(Q4D_MXFP4[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                    cb[8 + i] = half(float(Q4D_MXFP4[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                }
+            } else if (Q4G_TQ4) {
+                for (short i = 0; i < 8; ++i) {
+                    cb[i] = half(float(Q4D_TQ4N[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                    cb[8 + i] = half(float(Q4D_TQ4N[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                }
+            } else {
+                for (short pi = 0; pi < 4; ++pi) {
+                    const uint l0 = (w.x >> (4 * pi)) & 0x000F000Fu, l1 = (w.y >> (4 * pi)) & 0x000F000Fu;
+                    const float2 q0 = float2(as_type<half2>(l0 | 0x64006400u)) - 1024.0f;
+                    const float2 q1 = float2(as_type<half2>(l1 | 0x64006400u)) - 1024.0f;
+                    const half2 v0 = half2(fma(q0, float2(s0[pi]), float2(b0[pi])));
+                    const half2 v1 = half2(fma(q1, float2(s1[pi]), float2(b1[pi])));
+                    cb[pi] = v0.x; cb[pi + 4] = v0.y; cb[8 + pi] = v1.x; cb[12 + pi] = v1.y;
+                }
+            }
+            op.run(ca, cb, cc);
+        }
+    }
+    for (short i = 0; i < 16; ++i) {
+        const short r = fm + ((i & 7) >> 2) * 8;
+        if (r < N) {
+            const uint col_l = uint(fn) + (uint(i) >> 3) * 16u + (uint(i) & 3u);
+            const float xv = X[(size_t(r) * uint(HC) + sg) * uint(H) + j_blk * 32u + col_l];
+            sum_sh[(sg * uint(N) + uint(r)) * 32u + col_l] = xv * (1.0f / (1.0f + metal::exp(-float(cc[i]))));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint col = j_blk * 32u + lane;
+    for (int r = int(sg); r < N; r += HC) {
+        float tot = 0.0f;
+        for (uint s = 0u; s < uint(HC); ++s) tot += sum_sh[(s * uint(N) + uint(r)) * 32u + lane];
+        const float outv = tot / float(HC);
+        Y32[size_t(r) * uint(H) + col] = outv;
+        Y16[size_t(r) * uint(H) + col] = half(outv);
+        if (p.DF_SLOT >= 0) DF[size_t(r) * uint(Q4G_DF_COLS) + uint(p.DF_SLOT) * uint(H) + col] = bfloat16_t(outv);
+    }
+}
 )METAL";

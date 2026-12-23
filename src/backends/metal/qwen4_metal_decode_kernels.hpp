@@ -1384,7 +1384,8 @@ inline int q4d_num_chunks(int L) {
     return c;
 }
 
-// 8. Chunked Split Flash Decode Attention (M5 MPP matmul2d 16x64x256): matches decode_attention_split bit for bit
+// 8. Chunked Split Flash Decode Attention (M5 MPP matmul2d 16x64x256): matches decode_attention_split bit for bit.
+// Q4G_OMODE > 0 sets HPT (heads/TG, e.g. 1 at low NCH for 16 TGs across 20 cores); Q4G_WMODE == 1 fuses NCH==1 gate -> Y.
 [[kernel]] void k_q4d_attn_flash(
     device const bfloat* QB [[buffer(0)]],
     device const bfloat* K [[buffer(1)]],
@@ -1394,12 +1395,14 @@ inline int q4d_num_chunks(int L) {
     device float* PM [[buffer(5)]],
     device float* PL [[buffer(6)]],
     constant Q4DArgs& p [[buffer(7)]],
+    device const half* ALL [[buffer(8)]],
+    device half* Y [[buffer(9)]],
     uint3 tgid [[threadgroup_position_in_grid]],
     ushort sg [[simdgroup_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]])
 {
     using namespace mpp::tensor_ops;
-    const int HPT = Q4G_GQA >= 4 ? (Q4G_GQA % 4 == 0 ? 4 : Q4G_GQA) : Q4G_GQA;
+    const int HPT = Q4G_OMODE > 0 ? Q4G_OMODE : (Q4G_GQA >= 4 ? (Q4G_GQA % 4 == 0 ? 4 : Q4G_GQA) : Q4G_GQA);
     const int n_grp = Q4G_GQA / HPT;
     const int c = int(tgid.y);
     const int kh = int(tgid.z) / n_grp;
@@ -1460,6 +1463,28 @@ inline int q4d_num_chunks(int L) {
         auto va = tV.slice(0, kt), vb = tV.slice(128, kt);
         opO.run(Pin, va, Oa);
         opO.run(Pin, vb, Ob);
+    }
+    if (Q4G_WMODE == 1) {
+        const uint gh = uint(kh) * uint(Q4G_GQA) + uint(head);
+        const uint ALL_S = uint(Q4G_HEADS) * 512u + uint(Q4G_KVH) * 512u;
+        for (int g = 0; g < 16; g++) {
+            const int r = fm + (g & 1) * 8;
+            if (r >= Q4G_M) continue;
+            const int col = (g >> 1) * 16 + fn;
+            const float den = (g & 1) ? l1 : l0;
+            const size_t gbase = size_t(r) * ALL_S + gh * 512u + 256u;
+            const size_t ybase = size_t(r) * (uint(Q4G_HEADS) * 256u) + gh * 256u;
+            for (int k = 0; k < 4; ++k) {
+                const uint e0 = uint(col + k), e1 = e0 + 128u;
+                const float v0 = den > 0.0f ? float(bfloat16_t(Oa[4 * g + k] / den)) : 0.0f;
+                const float g0 = float(ALL[gbase + e0]);
+                Y[ybase + e0] = half(float(bfloat16_t(v0 * (1.0f / (1.0f + exp(-g0))))));
+                const float v1 = den > 0.0f ? float(bfloat16_t(Ob[4 * g + k] / den)) : 0.0f;
+                const float g1 = float(ALL[gbase + e1]);
+                Y[ybase + e1] = half(float(bfloat16_t(v1 * (1.0f / (1.0f + exp(-g1))))));
+            }
+        }
+        return;
     }
     const size_t base = (size_t(kh) * p.NCH + c) * RKH + head * 16;
     for (int g = 0; g < 16; g++) {

@@ -68,6 +68,56 @@ inline std::optional<Qwen4Matrix> qwen4_slice_rows(const Qwen4Matrix& src, const
     return Qwen4Matrix{mx::array(0.0f), std::nullopt, std::nullopt, 0, 0, "", std::move(gm), std::nullopt};
 }
 
+// Zero-copy contiguous prefix [0, count) of lm_head: shares the underlying NAX/weight buffers (0 extra weight bytes).
+inline std::optional<Qwen4Matrix> qwen4_slice_prefix(const Qwen4Matrix& src, int count) {
+    namespace mx = mlx::core;
+    if (count <= 0) return std::nullopt;
+    auto sl0 = [](const mx::array& a, int n) -> mx::array {
+        if (a.ndim() < 1 || a.shape(0) < n) return a;
+        mx::Shape lo(a.ndim(), 0), hi = a.shape();
+        hi[0] = n;
+        return mx::slice(a, lo, hi);
+    };
+    if (src.nax && count % 128 == 0 && count <= src.nax->rows) {
+        const auto& n = *src.nax;
+        const int nb = count / 32, full_nb = n.rows / 32;
+        auto sl_nax = [&](const mx::array& a) -> mx::array {
+            return (a.ndim() >= 2 && a.shape(0) == full_nb) ? sl0(a, nb) : a;
+        };
+        NaxAffine pn{sl_nax(n.words), sl_nax(n.high), sl_nax(n.scales), sl_nax(n.biases),
+                     count, n.columns, n.bits, n.group, n.tq4, n.q6, n.mxfp4, n.split};
+        return Qwen4Matrix{mx::array(0.0f), std::nullopt, std::nullopt,
+                           src.group, src.bits, src.mode, std::nullopt, std::move(pn)};
+    }
+    if (!src.gguf && src.weight.size() > 1 && count <= src.weight.shape(0)) {
+        auto w = sl0(src.weight, count);
+        std::optional<mx::array> s, b;
+        if (src.scales) s = sl0(*src.scales, count);
+        if (src.biases) b = sl0(*src.biases, count);
+        return Qwen4Matrix{std::move(w), std::move(s), std::move(b),
+                           src.group, src.bits, src.mode, std::nullopt, std::nullopt};
+    }
+    return qwen4_slice_rows(src, mx::arange(0, count, mx::uint32));
+}
+
+inline void qwen4_eval_matrix(Qwen4Matrix& m) {
+    namespace mx = mlx::core;
+    if (m.weight.size() > 1) mx::eval(m.weight);
+    if (m.scales) mx::eval(*m.scales);
+    if (m.biases) mx::eval(*m.biases);
+    if (m.nax) mx::eval(m.nax->words, m.nax->high, m.nax->scales, m.nax->biases);
+    if (m.gguf) {
+        std::visit([](const auto& v) {
+            using T = std::decay_t<decltype(v)>;
+            if constexpr (std::is_same_v<T, mx::array>) mx::eval(v);
+            else if constexpr (std::is_same_v<T, Tq4Weights>) mx::eval(v.codes, v.scales);
+            else if constexpr (std::is_same_v<T, AffineWeights>) mx::eval(v.blocks, v.scales, v.biases);
+            else if constexpr (std::is_same_v<T, KQuantWeights> || std::is_same_v<T, Q8Weights> || std::is_same_v<T, Q6Weights>)
+                mx::eval(v.blocks);
+        }, *m.gguf);
+    }
+}
+
 inline Qwen4Matrix qwen4_concat_cols(const Qwen4Matrix& a, const Qwen4Matrix& b) {
     namespace mx = mlx::core;
     if (a.gguf || b.gguf) throw std::runtime_error("qwen4 MLX: qwen4_concat_cols requires MLX/BF16 matrices");

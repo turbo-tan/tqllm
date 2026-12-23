@@ -367,7 +367,7 @@ keys:
     doc: "Q4MetalDecode: separate HC combine+norm dispatches instead of fusing them into the next 4-bit HC down (A/B)"
   - name: q4d_chunk
     value: "N"
-    doc: "Q4MetalDecode: layers per primitive after the PLE split, each async_eval'd while the next is encoded (default 4, 0 = one primitive)"
+    doc: "Q4MetalDecode: layers per primitive after the PLE split, each async_eval'd while the next is encoded (default 2, 0 = one primitive)"
   - name: q4d_skip
     value: "MASK"
     doc: "Q4MetalDecode: drop dispatch classes by bitmask to time them by difference (garbage output, timing only)"
@@ -378,8 +378,8 @@ keys:
     value: "MASK"
     doc: "Q4MetalDecode: raw path serves only decode calls whose bit is set (bit 0 = first call), others use MLX; parity probe"
   - name: q4_metal_decode
-    value: ""
-    doc: "Qwen4 MLX: enable experimental Q4MetalDecode kernel path (default off until #163 exact and >140 tok/s)"
+    value: "0|1"
+    doc: "Qwen4 MLX: single-encoder Metal decode path on M5 (default on; set q4_metal_decode:0 to force MLX path)"
   - name: qsa_check
     value: ""
     doc: "QSA indexer: the top-k selection compared with a full sort"
