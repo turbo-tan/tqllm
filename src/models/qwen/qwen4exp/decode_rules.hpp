@@ -224,6 +224,11 @@ inline bool qsa_use_host_gather(bool any_host_kv, int nb, bool has_dpos, bool ha
     if (has_dpos && block_seqs > 1) return false;
     return nb < 32 || (!has_dpos && !has_dpar && prefill_gathers);
 }
+
+// Solo slot keeps the 768 MB free-VRAM check for prepare_dfl_draft_head(); multi-slot requires keep_need headroom too.
+inline size_t dfl_draft_head_free_floor(int slots, size_t keep_need, size_t base) {
+    return slots > 1 ? keep_need + base : base;
+}
 struct DflCaptureSlice { bool active = false; int skip = 0; };
 // DFlash2 keeps only the trailing `ring` prompt positions; chunks ending >= ring tokens before `prompt_len` need no
 // feature capture/inject, and chunks wider than `feat_rows` only capture their trailing `feat_rows` rows.

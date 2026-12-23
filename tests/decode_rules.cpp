@@ -204,6 +204,9 @@ int main() {
           decode_arena_row_mb(size_t(48) << 30, 34) == 34 &&
           decode_arena_row_mb(0, 34) == 34,
           "decode_arena_row_mb uses 14 MB/row on <= 25 GiB cards and keeps 34 MB/row on larger cards");
+    check(dfl_draft_head_free_floor(1, 1280, 768) == 768 &&
+          dfl_draft_head_free_floor(4, 1052, 768) == 1820,
+          "dfl_draft_head_free_floor keeps 768 MB solo and adds keep_need when slots > 1");
     {
         const auto s0 = dfl_capture_slice(0, 16384, 129115, 2176, 2176);
         const auto s1 = dfl_capture_slice(0, 1000, 3176, 2176, 2176);
