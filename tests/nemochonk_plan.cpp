@@ -1,5 +1,6 @@
 // Pure CPU unit tests for NemoChonk planner helpers and calibrated CPU/GPU HostTier co-execution (#265).
 #include "host_tier_cpu_exec.hpp"
+#include "nemochonk_decode_rules.hpp"
 #include "nemochonk_plan.hpp"
 
 #include <cstdio>
@@ -951,55 +952,44 @@ int main() {
 
     // 15. Pure CUDA-free DSA graph bucket/split plan & bounded LRU + bank-invalidation graph tracker (#311 step 1).
     {
-        // Dense < 512: constant non-split plan.
-        const auto p10 = nemochonk_dsa_graph_plan(10, 1, 2048, 32768, 16, 256, true, true);
-        const auto p11 = nemochonk_dsa_graph_plan(11, 1, 2048, 32768, 16, 256, true, true);
-        check(!p10.sparse && p10.mqa_splits == 0 && p10.seq_stride == 0 && !p10.use_mb && p10 == p11,
-              "dsa_graph_plan: dense < 512 stays constant with mqa_splits=0");
+        // One split count for every decode / verify width (#377): a row's attention sum must not depend on its block.
+        for (int n_head : {16, 32}) {
+            for (int n = 1; n <= 8; ++n)
+                check(nemochonk_mqa_splits(n, n_head, 256, true) == 16, "mqa_splits: 16 at every verify width");
+            check(nemochonk_mqa_splits(9, n_head, 256, true) == 0, "mqa_splits: prompt blocks keep their own kernel");
+            check(nemochonk_mqa_splits(1, n_head, 256, false) == 0, "mqa_splits: none without the split buffer");
+        }
+        check(nemochonk_mqa_splits(1, 8, 256, true) == 0 && nemochonk_mqa_splits(1, 16, 128, true) == 0 &&
+                  nemochonk_mqa_splits(0, 16, 256, true) == 0,
+              "mqa_splits: only for 16-head groups of 256-wide heads");
 
-        // Dense 512..1023 matches eager launch_dsa_mqa's exact max_sel / 64 Split-K count.
-        const auto p520 = nemochonk_dsa_graph_plan(519, 1, 2048, 32768, 16, 256, true, true);
-        const auto p574 = nemochonk_dsa_graph_plan(574, 1, 2048, 32768, 16, 256, true, true);
-        check(!p520.sparse && p520.mqa_splits == 8 && p520.max_sel_override == 512 && !p520.use_mb && p520 == p574,
-              "dsa_graph_plan: dense 512..575 matches eager 8 MQA splits");
-        const auto p774 = nemochonk_dsa_graph_plan(774, 1, 2048, 32768, 16, 256, true, true);
-        const auto p774_v4 = nemochonk_dsa_graph_plan(774, 4, 2048, 32768, 16, 256, true, true);
-        const auto p774_v8 = nemochonk_dsa_graph_plan(774, 8, 2048, 32768, 16, 256, true, true);
-        check(!p774.sparse && p774.mqa_splits == 12 && p774.max_sel_override == 768 && !p774.use_mb,
-              "dsa_graph_plan: dense pos=774,n=1 matches eager 12 MQA splits");
-        check(p774_v4.mqa_splits == 12 && p774_v4.max_sel_override == 768,
-              "dsa_graph_plan: dense pos=774,n=4 matches eager 12 MQA splits");
-        check(p774_v8.mqa_splits == 8 && p774_v8.max_sel_override == 512,
-              "dsa_graph_plan: dense pos=774,n=8 caps MQA splits at 8");
-        const auto p1100 = nemochonk_dsa_graph_plan(1099, 1, 2048, 32768, 16, 256, true, true);
-        check(!p1100.sparse && p1100.mqa_splits == 16 && p1100.max_sel_override == 1024 && !p1100.use_mb,
-              "dsa_graph_plan: dense >= 1024 caps n=1 MQA splits at 16");
-
-        // Verify n=4 in dense >= 1024 uses 12 splits; n=8 uses 8 splits.
-        const auto p_v4 = nemochonk_dsa_graph_plan(1200, 4, 2048, 32768, 16, 256, true, true);
-        const auto p_v8 = nemochonk_dsa_graph_plan(1200, 8, 2048, 32768, 16, 256, true, true);
-        check(p_v4.mqa_splits == 12 && p_v8.mqa_splits == 8,
-              "dsa_graph_plan: verify widths n=4,8 match MQA split caps");
+        // Dense: one plan, so one graph per width, from the first token to top_k.
+        const auto p10 = nemochonk_dsa_graph_plan(10, 1, 2048, 32768, true);
+        check(!p10.sparse && p10.seq_stride == 0 && !p10.use_mb, "dsa_graph_plan: dense needs no stride or radix top-k");
+        for (int pos : {11, 511, 519, 774, 1023, 1099, 2040})
+            for (int n : {1, 2, 4, 8})
+                check(nemochonk_dsa_graph_plan(pos, n, 2048, 32768, true) == p10,
+                      "dsa_graph_plan: dense plan is the same at every position and width");
 
         // Sparse transition (top_k = 2048, bucket 4096): constant key across 2048..4095.
-        const auto ps1 = nemochonk_dsa_graph_plan(2048, 1, 2048, 32768, 16, 256, true, true);
-        const auto ps2 = nemochonk_dsa_graph_plan(3999, 1, 2048, 32768, 16, 256, true, true);
-        check(ps1.sparse && ps1.seq_stride == 4096 && !ps1.use_mb && ps1.mqa_splits == 16 && ps1 == ps2,
+        const auto ps1 = nemochonk_dsa_graph_plan(2048, 1, 2048, 32768, true);
+        const auto ps2 = nemochonk_dsa_graph_plan(3999, 1, 2048, 32768, true);
+        check(ps1.sparse && ps1.seq_stride == 4096 && !ps1.use_mb && ps1 == ps2,
               "dsa_graph_plan: sparse <= 4096 uses single 4096-aligned bucket");
 
         // Sparse > 4096: enables multi-block radix topk and aligns seq_stride to 4096, clamped at capacity.
-        const auto pb1 = nemochonk_dsa_graph_plan(4096, 1, 2048, 32768, 16, 256, true, true);
-        const auto pb2 = nemochonk_dsa_graph_plan(8100, 4, 2048, 32768, 16, 256, true, true);
-        const auto pcap = nemochonk_dsa_graph_plan(4096, 1, 2048, 5000, 16, 256, true, true);
+        const auto pb1 = nemochonk_dsa_graph_plan(4096, 1, 2048, 32768, true);
+        const auto pb2 = nemochonk_dsa_graph_plan(8100, 4, 2048, 32768, true);
+        const auto pcap = nemochonk_dsa_graph_plan(4096, 1, 2048, 5000, true);
         check(pb1.sparse && pb1.use_mb && pb1.seq_stride == 8192,
               "dsa_graph_plan: pos=4096,n=1 aligns stride to 8192 with multi-block topk");
-        check(pb2 == pb1 || (pb2.seq_stride == 8192 && pb2.mqa_splits == 12 && pb2.use_mb),
+        check(pb2 == pb1,
               "dsa_graph_plan: verify n=4 shares 8192 bucket stride");
         check(pcap.seq_stride == 5000 && pcap.use_mb,
               "dsa_graph_plan: clamps stride bucket to capacity");
 
         // Straddling top_k while pos+n > 4096 (pos + 1 <= top_k < pos + n): keep use_mb=false so -1 padding matches 1b.
-        const auto p_straddle = nemochonk_dsa_graph_plan(4094, 4, 4095, 32768, 16, 256, true, true);
+        const auto p_straddle = nemochonk_dsa_graph_plan(4094, 4, 4095, 32768, true);
         check(p_straddle.sparse && !p_straddle.use_mb,
               "dsa_graph_plan: block straddling top_k keeps single-block topk");
 
@@ -1131,16 +1121,16 @@ int main() {
         check(tr_dense.pick(kd0, gens_empty).action == GraphAction::Replay && tr_dense.stats().invalidations == 0u,
               "graph_plan: empty epoch replays without spurious invalidation");
 
-        // Regression test (p5_json -13%): 6 MTP widths across mqa_splits={8, 0} (12 active keys) must stay resident
-        // without LRU thrashing and zero recaptures when returning to mqa_splits=8.
+        // Regression test (p5_json -13%): 6 MTP widths across dense / sparse attention (12 active keys) must stay resident
+        // without LRU thrashing and zero recaptures when returning to dense.
         GraphCachePlan<NemoChonkDecodeGraphKey, std::vector<uint64_t>> mix(gpol);
-        for (int sp : {8, 0}) {
+        for (bool sp : {false, true}) {
             for (int w = 1; w <= 6; ++w) {
                 NemoChonkDecodeGraphKey k{};
                 k.n = w;
                 k.sample = true;
                 k.save_verify = (w > 1);
-                k.mqa_splits = sp;
+                k.sparse = sp;
                 check(mix.pick(k, gens_a).action == GraphAction::Warmup, "mix_thrash: warmup");
                 mix.record_warmup(k);
                 const auto dc = mix.pick(k, gens_a);
@@ -1148,17 +1138,16 @@ int main() {
                 mix.commit_capture(dc.slot, k);
             }
         }
-        check(mix.stats().captures == 12u, "mix_thrash: 12 initial captures across mqa_splits={8,0}");
+        check(mix.stats().captures == 12u, "mix_thrash: 12 initial captures across dense / sparse");
         for (int w = 1; w <= 6; ++w) {
             NemoChonkDecodeGraphKey k{};
             k.n = w;
             k.sample = true;
             k.save_verify = (w > 1);
-            k.mqa_splits = 8;
             check(mix.pick(k, gens_a).action == GraphAction::Replay,
-                  "mix_thrash: mqa_splits=8 stays resident without eviction after mqa_splits=0");
+                  "mix_thrash: dense stays resident without eviction after sparse");
         }
-        check(mix.stats().captures == 12u, "mix_thrash: zero recaptures after split regime switch");
+        check(mix.stats().captures == 12u, "mix_thrash: zero recaptures after regime switch");
     }
 
     // 16. Step 1c load-time dense quantization planner (Q8_0 / FP8 / NVFP4 + sensitive role exclusions).
