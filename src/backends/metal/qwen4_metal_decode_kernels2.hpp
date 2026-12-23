@@ -636,16 +636,18 @@ inline void q4d_moe_fdn_body(device const half* ACT, device const uint* IDS, dev
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint P = M * TOPK;
-    uint cnt = 0u;
-    uint up_loc[16];
+    uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
     if (tid < E) {
         for (uint idx = 0u; idx < P; ++idx) {
             if (ids_sh[idx] == tid) {
-                if (cnt < 16u) up_loc[cnt] = idx;
-                ++cnt;
+                if (idx < 32u) m0 |= 1u << idx;
+                else if (idx < 64u) m1 |= 1u << (idx - 32u);
+                else if (idx < 96u) m2 |= 1u << (idx - 64u);
+                else m3 |= 1u << (idx - 96u);
             }
         }
     }
+    const uint cnt = popcount(m0) + popcount(m1) + popcount(m2) + popcount(m3);
     const uint has = cnt > 0u ? 1u : 0u;
     const uint excl = simd_prefix_exclusive_sum(has);
     if (lane == 31u) sg_sum[sg] = excl + has;
@@ -656,7 +658,11 @@ inline void q4d_moe_fdn_body(device const half* ACT, device const uint* IDS, dev
         const uint u = base + excl;
         UE[u] = tid;
         UC[u] = cnt;
-        for (uint j = 0u; j < cnt; ++j) UP[u * 16u + j] = up_loc[j];
+        uint j = 0u;
+        while (m0 && j < 16u) { UP[u * 16u + j++] = ctz(m0); m0 &= m0 - 1u; }
+        while (m1 && j < 16u) { UP[u * 16u + j++] = 32u + ctz(m1); m1 &= m1 - 1u; }
+        while (m2 && j < 16u) { UP[u * 16u + j++] = 64u + ctz(m2); m2 &= m2 - 1u; }
+        while (m3 && j < 16u) { UP[u * 16u + j++] = 96u + ctz(m3); m3 &= m3 - 1u; }
     }
     if (tid == 255u) NU[0] = base + excl + has;
 }
@@ -669,7 +675,7 @@ inline void q4d_moe_grouped_gu_body(device const half* X, device const uint* UE,
                                     device const uint2* WG, device const uchar* SG, device const uchar* BG,
                                     device const uint2* WU, device const uchar* SU, device const uchar* BU,
                                     device half* ACT, constant Q4DArgs& p, uint2 tg, ushort lane, ushort sgi,
-                                    threadgroup float (&res_sh)[2][2][16][32]) {
+                                    threadgroup float (&res_sh)[3][16][32]) {
     const uint u = tg.x;
     if (u >= NU[0]) return;
     const uint e = UE[u], cnt = UC[u], blk = tg.y;
@@ -735,41 +741,36 @@ inline void q4d_moe_grouped_gu_body(device const half* X, device const uint* UE,
             op.run(ca, cb, cc);
         }
     }
-    if (live0) {
-        for (short j = 0; j < 4; ++j) {
-            res_sh[is_up][sp][row0][uint(fn) + uint(j)] = cc[j];
-            res_sh[is_up][sp][row0][16u + uint(fn) + uint(j)] = cc[8 + j];
+    if (sgi != 0u) {
+        const uint slot = uint(sgi) - 1u;
+        if (live0) {
+            *(threadgroup float4*)(&res_sh[slot][row0][uint(fn)]) = float4(cc[0], cc[1], cc[2], cc[3]);
+            *(threadgroup float4*)(&res_sh[slot][row0][16u + uint(fn)]) = float4(cc[8], cc[9], cc[10], cc[11]);
         }
-    }
-    if (live1) {
-        for (short j = 0; j < 4; ++j) {
-            res_sh[is_up][sp][row1][uint(fn) + uint(j)] = cc[4 + j];
-            res_sh[is_up][sp][row1][16u + uint(fn) + uint(j)] = cc[12 + j];
+        if (live1) {
+            *(threadgroup float4*)(&res_sh[slot][row1][uint(fn)]) = float4(cc[4], cc[5], cc[6], cc[7]);
+            *(threadgroup float4*)(&res_sh[slot][row1][16u + uint(fn)]) = float4(cc[12], cc[13], cc[14], cc[15]);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sgi == 0u) {
         if (live0) {
-            for (short j = 0; j < 4; ++j) {
-                const uint c0 = uint(fn) + uint(j), c1 = c0 + 16u;
-                const float g0 = res_sh[0][0][row0][c0] + res_sh[0][1][row0][c0];
-                const float g1 = res_sh[0][0][row0][c1] + res_sh[0][1][row0][c1];
-                const float u0 = res_sh[1][0][row0][c0] + res_sh[1][1][row0][c0];
-                const float u1 = res_sh[1][0][row0][c1] + res_sh[1][1][row0][c1];
-                ACT[size_t(p0) * uint(Q4G_N) + blk * 32u + c0] = half((g0 / (1.0f + metal::exp(-g0))) * u0);
-                ACT[size_t(p0) * uint(Q4G_N) + blk * 32u + c1] = half((g1 / (1.0f + metal::exp(-g1))) * u1);
-            }
+            const float4 g0 = float4(cc[0], cc[1], cc[2], cc[3]) + *(threadgroup const float4*)(&res_sh[0][row0][uint(fn)]);
+            const float4 g1 = float4(cc[8], cc[9], cc[10], cc[11]) + *(threadgroup const float4*)(&res_sh[0][row0][16u + uint(fn)]);
+            const float4 u0 = *(threadgroup const float4*)(&res_sh[1][row0][uint(fn)]) + *(threadgroup const float4*)(&res_sh[2][row0][uint(fn)]);
+            const float4 u1 = *(threadgroup const float4*)(&res_sh[1][row0][16u + uint(fn)]) + *(threadgroup const float4*)(&res_sh[2][row0][16u + uint(fn)]);
+            const size_t a0 = size_t(p0) * uint(Q4G_N) + blk * 32u + uint(fn);
+            *(device half4*)(ACT + a0) = half4((g0 / (1.0f + metal::exp(-g0))) * u0);
+            *(device half4*)(ACT + a0 + 16u) = half4((g1 / (1.0f + metal::exp(-g1))) * u1);
         }
         if (live1) {
-            for (short j = 0; j < 4; ++j) {
-                const uint c0 = uint(fn) + uint(j), c1 = c0 + 16u;
-                const float g0 = res_sh[0][0][row1][c0] + res_sh[0][1][row1][c0];
-                const float g1 = res_sh[0][0][row1][c1] + res_sh[0][1][row1][c1];
-                const float u0 = res_sh[1][0][row1][c0] + res_sh[1][1][row1][c0];
-                const float u1 = res_sh[1][0][row1][c1] + res_sh[1][1][row1][c1];
-                ACT[size_t(p1) * uint(Q4G_N) + blk * 32u + c0] = half((g0 / (1.0f + metal::exp(-g0))) * u0);
-                ACT[size_t(p1) * uint(Q4G_N) + blk * 32u + c1] = half((g1 / (1.0f + metal::exp(-g1))) * u1);
-            }
+            const float4 g0 = float4(cc[4], cc[5], cc[6], cc[7]) + *(threadgroup const float4*)(&res_sh[0][row1][uint(fn)]);
+            const float4 g1 = float4(cc[12], cc[13], cc[14], cc[15]) + *(threadgroup const float4*)(&res_sh[0][row1][16u + uint(fn)]);
+            const float4 u0 = *(threadgroup const float4*)(&res_sh[1][row1][uint(fn)]) + *(threadgroup const float4*)(&res_sh[2][row1][uint(fn)]);
+            const float4 u1 = *(threadgroup const float4*)(&res_sh[1][row1][16u + uint(fn)]) + *(threadgroup const float4*)(&res_sh[2][row1][16u + uint(fn)]);
+            const size_t a1 = size_t(p1) * uint(Q4G_N) + blk * 32u + uint(fn);
+            *(device half4*)(ACT + a1) = half4((g0 / (1.0f + metal::exp(-g0))) * u0);
+            *(device half4*)(ACT + a1 + 16u) = half4((g1 / (1.0f + metal::exp(-g1))) * u1);
         }
     }
 }
@@ -792,7 +793,7 @@ inline void q4d_moe_grouped_gu_body(device const half* X, device const uint* UE,
     ushort lane [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
-    threadgroup float res_sh[2][2][16][32];
+    threadgroup float res_sh[3][16][32];
     if (Q4G_MXFP4) q4d_moe_grouped_gu_body<true>(X, UE, UC, UP, NU, WG, SG, BG, WU, SU, BU, ACT, p, tgid.xy, lane, sg, res_sh);
     else q4d_moe_grouped_gu_body<false>(X, UE, UC, UP, NU, WG, SG, BG, WU, SU, BU, ACT, p, tgid.xy, lane, sg, res_sh);
 }
@@ -1035,16 +1036,38 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
         return;
     }
     const uint col0 = blk * 32u + uint(fn);
-    for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) {
-        const short j = MR == 8 && i >= 4 ? i + 4 : i;
-        const short r = fm + ((j & 7) >> 2) * 8;
-        const uint c = col0 + (uint(j) >> 3) * 16u + (uint(j) & 3u);
-        if (r < rows) {
-            const size_t oi = size_t(r) * uint(N) + c;
-            const float v = float(cc[j]);
-            if (OMODE == 1) ((device half*)Y)[oi] = half(v);
-            else if (OMODE == 2) ((device bfloat16_t*)Y)[oi] = bfloat16_t(v);
-            else ((device float*)Y)[oi] = v;
+    if (fm < rows) {
+        const size_t oi0 = size_t(fm) * uint(N) + col0;
+        if (OMODE == 1) {
+            *(device half4*)((device half*)Y + oi0) = half4(cc[0], cc[1], cc[2], cc[3]);
+            *(device half4*)((device half*)Y + oi0 + 16u) = half4(cc[8], cc[9], cc[10], cc[11]);
+        } else if (OMODE == 2) {
+            *(device ushort4*)((device ushort*)Y + oi0) = ushort4(
+                as_type<ushort>(bfloat16_t(cc[0])), as_type<ushort>(bfloat16_t(cc[1])),
+                as_type<ushort>(bfloat16_t(cc[2])), as_type<ushort>(bfloat16_t(cc[3])));
+            *(device ushort4*)((device ushort*)Y + oi0 + 16u) = ushort4(
+                as_type<ushort>(bfloat16_t(cc[8])), as_type<ushort>(bfloat16_t(cc[9])),
+                as_type<ushort>(bfloat16_t(cc[10])), as_type<ushort>(bfloat16_t(cc[11])));
+        } else {
+            *(device float4*)((device float*)Y + oi0) = float4(cc[0], cc[1], cc[2], cc[3]);
+            *(device float4*)((device float*)Y + oi0 + 16u) = float4(cc[8], cc[9], cc[10], cc[11]);
+        }
+    }
+    if (MR > 8 && (fm + 8) < rows) {
+        const size_t oi1 = size_t(fm + 8) * uint(N) + col0;
+        if (OMODE == 1) {
+            *(device half4*)((device half*)Y + oi1) = half4(cc[4], cc[5], cc[6], cc[7]);
+            *(device half4*)((device half*)Y + oi1 + 16u) = half4(cc[12], cc[13], cc[14], cc[15]);
+        } else if (OMODE == 2) {
+            *(device ushort4*)((device ushort*)Y + oi1) = ushort4(
+                as_type<ushort>(bfloat16_t(cc[4])), as_type<ushort>(bfloat16_t(cc[5])),
+                as_type<ushort>(bfloat16_t(cc[6])), as_type<ushort>(bfloat16_t(cc[7])));
+            *(device ushort4*)((device ushort*)Y + oi1 + 16u) = ushort4(
+                as_type<ushort>(bfloat16_t(cc[12])), as_type<ushort>(bfloat16_t(cc[13])),
+                as_type<ushort>(bfloat16_t(cc[14])), as_type<ushort>(bfloat16_t(cc[15])));
+        } else {
+            *(device float4*)((device float*)Y + oi1) = float4(cc[4], cc[5], cc[6], cc[7]);
+            *(device float4*)((device float*)Y + oi1 + 16u) = float4(cc[12], cc[13], cc[14], cc[15]);
         }
     }
 }
@@ -1055,7 +1078,7 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     device const uint2* W [[buffer(0)]],
     device const ushort* S [[buffer(1)]],
     device const ushort* Bz [[buffer(2)]],
-    device const float* X [[buffer(3)]],
+    device const half* X [[buffer(3)]],
     device float* PART [[buffer(4)]],
     constant Q4DArgs& p [[buffer(5)]],
     uint3 tgid [[threadgroup_position_in_grid]],
@@ -1097,10 +1120,10 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
         const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
         for (short t = 0; t < GS / 16; ++t) {
             const int ks = g * (GS / 16) + t;
-            const half4 a0 = fm < rows ? half4(*(const device float4*)(X + xbase + ks * 16)) : half4(0.0h);
+            const half4 a0 = fm < rows ? *(const device half4*)(X + xbase + ks * 16) : half4(0.0h);
             for (short i = 0; i < 4; ++i) ca[i] = a0[i];
             if (MR > 8) {
-                const half4 a1 = (fm + 8) < rows ? half4(*(const device float4*)(X + xbase + 8 * K + ks * 16)) : half4(0.0h);
+                const half4 a1 = (fm + 8) < rows ? *(const device half4*)(X + xbase + 8 * K + ks * 16) : half4(0.0h);
                 for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
             }
             const uint2 w = wp[ks * 32];
@@ -1152,55 +1175,50 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     }
 }
 
-// Stage 2: deterministic GSPLIT reduction + silu(v / HC) -> LOW16 (F16) and v -> INJ (F32).
-[[kernel]] void k_q4d_hc_di_red(
-    device const float* PART [[buffer(0)]],
-    device half* LOW16 [[buffer(1)]],
-    device float* INJ [[buffer(2)]],
-    constant Q4DArgs& p [[buffer(3)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    uint3 tid3 [[thread_position_in_threadgroup]])
-{
-    const uint N = uint(Q4G_N), GSPLIT = uint(Q4G_OMODE), HC = uint(Q4G_HC), HCL = uint(Q4G_HC_LOW);
-    const uint c = tgid.x * 32u + tid3.x;
-    const uint r = tgid.y;
-    const uint rows = uint(p.M);
-    if (r >= rows || c >= N) return;
-    float v = 0.0f;
-    for (uint gs = 0u; gs < GSPLIT; ++gs) v += PART[(size_t(gs) * size_t(rows) + size_t(r)) * N + c];
-    if (c < HCL) {
-        const float u = v / float(HC);
-        LOW16[size_t(r) * HCL + c] = half(u / (1.0f + metal::exp(-u)));
-    } else if (Q4G_HAS_INJ && c < HCL + HC) {
-        INJ[size_t(r) * HC + (c - HCL)] = v;
-    }
-}
-
-// NAX HC up_mix dual output (F32 Y32 + F16 Y16 + optional BF16 DFlash2 tap) for 2 <= M <= 16.
+// NAX HC up_mix fused with GSPLIT PART reduction + INJ write (eliminates k_q4d_hc_di_red: -80 dispatches/cycle)
+// and dual output (F32 Y32 + F16 Y16 + optional BF16 DFlash2 tap) for 2 <= M <= 16 (Q4G_WMODE = MR 8|16).
 [[kernel]] void k_q4d_hc_up_mix_nax(
     device const ushort* W [[buffer(0)]],
     device const ushort* S [[buffer(1)]],
     device const ushort* Bz [[buffer(2)]],
     device const float* X [[buffer(3)]],
-    device const half* L [[buffer(4)]],
+    device const float* PART [[buffer(4)]],
     device float* Y32 [[buffer(5)]],
     device half* Y16 [[buffer(6)]],
     device bfloat16_t* DF [[buffer(7)]],
-    constant Q4DArgs& p [[buffer(8)]],
+    device float* INJ [[buffer(8)]],
+    constant Q4DArgs& p [[buffer(9)]],
     uint3 tid3 [[thread_position_in_threadgroup]],
     uint3 tgp [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
     ushort sgi [[simdgroup_index_in_threadgroup]])
 {
-    const int N = int(p.M), HC = Q4G_HC, H = Q4G_H, K = Q4G_HC_LOW, GS = Q4G_GS;
+    const int N = int(p.M), HC = Q4G_HC, H = Q4G_H, K = Q4G_HC_LOW, GS = Q4G_GS, MR = Q4G_WMODE;
+    const uint PN = uint(Q4G_N), GSPLIT = uint(Q4G_OMODE);
     const uint sg = sgi, tid = tid3.x;
     const uint j_blk = tgp.x;
     const uint blk = sg * (uint(H) / 32u) + j_blk;
-    threadgroup half Lsh[16 * 512];
-    threadgroup float sum_sh[4 * 16 * 32];
-    const uint nload = uint(N) * (uint(K) / 4u);
-    for (uint idx = tid; idx < nload; idx += uint(HC) * 32u)
-        ((threadgroup half4*)Lsh)[idx] = ((device const half4*)L)[idx];
+    threadgroup union {
+        half Lsh[16 * 256];
+        float sum_sh[4 * 16 * 32];
+    } sh;
+    const uint ntot = uint(N) * uint(K);
+    for (uint idx = tid; idx < ntot; idx += uint(HC) * 32u) {
+        const uint r = idx / uint(K), c = idx % uint(K);
+        float v = 0.0f;
+        for (uint gs = 0u; gs < GSPLIT; ++gs)
+            v += PART[(size_t(gs) * size_t(N) + size_t(r)) * PN + c];
+        const float u = v / float(HC);
+        sh.Lsh[idx] = half(u / (1.0f + metal::exp(-u)));
+    }
+    if (j_blk == 0u && tid < uint(N) * uint(HC)) {
+        const uint r = tid / uint(HC), hci = tid % uint(HC);
+        const uint c = uint(K) + hci;
+        float v = 0.0f;
+        for (uint gs = 0u; gs < GSPLIT; ++gs)
+            v += PART[(size_t(gs) * size_t(N) + size_t(r)) * PN + c];
+        INJ[size_t(r) * uint(HC) + hci] = v;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const short qid = lane >> 2;
     const short fm = (qid & 4) | ((lane >> 1) & 3);
@@ -1212,6 +1230,9 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
     auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
     for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
+    if (MR == 8) {
+        for (short i = 4; i < 8; ++i) ca[i] = 0.0h;
+    }
     device const uint2* wp = (device const uint2*)W + (size_t(blk) * (uint(K) / 16u)) * 32u + lane;
     device const ushort* sp = S + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
     device const ushort* bp = Bz + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
@@ -1224,9 +1245,12 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
         const float4 b1 = (Q4G_TQ4 || Q4G_MXFP4) ? float4(0.0f) : q4d_bf16x4(*(device const ushort4*)(bp + g * 32 + 16 + fn));
         for (short t = 0; t < GS / 16; ++t) {
             const int ks = g * (GS / 16) + t;
-            const half4 a0 = fm < N ? *(threadgroup const half4*)(Lsh + fm * K + ks * 16 + fn) : half4(0.0h);
-            const half4 a1 = (fm + 8) < N ? *(threadgroup const half4*)(Lsh + (fm + 8) * K + ks * 16 + fn) : half4(0.0h);
-            for (short i = 0; i < 4; ++i) { ca[i] = a0[i]; ca[4 + i] = a1[i]; }
+            const half4 a0 = fm < N ? *(threadgroup const half4*)(sh.Lsh + fm * K + ks * 16 + fn) : half4(0.0h);
+            for (short i = 0; i < 4; ++i) ca[i] = a0[i];
+            if (MR > 8) {
+                const half4 a1 = (fm + 8) < N ? *(threadgroup const half4*)(sh.Lsh + (fm + 8) * K + ks * 16 + fn) : half4(0.0h);
+                for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
+            }
             const uint2 w = wp[ks * 32];
             if (Q4G_MXFP4) {
                 for (short i = 0; i < 8; ++i) {
@@ -1251,19 +1275,32 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
             op.run(ca, cb, cc);
         }
     }
-    for (short i = 0; i < 16; ++i) {
-        const short r = fm + ((i & 7) >> 2) * 8;
-        if (r < N) {
-            const uint col_l = uint(fn) + (uint(i) >> 3) * 16u + (uint(i) & 3u);
-            const float xv = X[(size_t(r) * uint(HC) + sg) * uint(H) + j_blk * 32u + col_l];
-            sum_sh[(sg * uint(N) + uint(r)) * 32u + col_l] = xv * (1.0f / (1.0f + metal::exp(-float(cc[i]))));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (fm < N) {
+        const size_t xrow = (size_t(fm) * uint(HC) + sg) * uint(H) + j_blk * 32u;
+        const float4 x0 = *(device const float4*)(X + xrow + uint(fn));
+        const float4 x1 = *(device const float4*)(X + xrow + uint(fn) + 16u);
+        threadgroup float* dst = sh.sum_sh + (sg * uint(N) + uint(fm)) * 32u + uint(fn);
+        for (short k = 0; k < 4; ++k) {
+            dst[k] = x0[k] * (1.0f / (1.0f + metal::exp(-float(cc[k]))));
+            dst[16 + k] = x1[k] * (1.0f / (1.0f + metal::exp(-float(cc[8 + k]))));
+        }
+    }
+    if (MR > 8 && (fm + 8) < N) {
+        const size_t xrow = (size_t(fm + 8) * uint(HC) + sg) * uint(H) + j_blk * 32u;
+        const float4 x0 = *(device const float4*)(X + xrow + uint(fn));
+        const float4 x1 = *(device const float4*)(X + xrow + uint(fn) + 16u);
+        threadgroup float* dst = sh.sum_sh + (sg * uint(N) + uint(fm + 8)) * 32u + uint(fn);
+        for (short k = 0; k < 4; ++k) {
+            dst[k] = x0[k] * (1.0f / (1.0f + metal::exp(-float(cc[4 + k]))));
+            dst[16 + k] = x1[k] * (1.0f / (1.0f + metal::exp(-float(cc[12 + k]))));
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint col = j_blk * 32u + lane;
     for (int r = int(sg); r < N; r += HC) {
         float tot = 0.0f;
-        for (uint s = 0u; s < uint(HC); ++s) tot += sum_sh[(s * uint(N) + uint(r)) * 32u + lane];
+        for (uint s = 0u; s < uint(HC); ++s) tot += sh.sum_sh[(s * uint(N) + uint(r)) * 32u + lane];
         const float outv = tot / float(HC);
         Y32[size_t(r) * uint(H) + col] = outv;
         Y16[size_t(r) * uint(H) + col] = half(outv);

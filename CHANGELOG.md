@@ -42,6 +42,16 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   and 10-turn chat aggregate decode 120.5 -> 126.7 tok/s (+5.1%). Greedy text matches main on all single-turn prompts (coherence and
   4K-64K) and can differ slightly on multi-turn chat due to rounding; KL vs mlx-lm is 0.00772 at 3,584, 0.01647 at 6,144, and 0.02637 at
   10,240.
+- **Qwen4-35B on a Mac (M5): faster Metal decode kernels, capture state skip, and per-request copy-prior reset.**
+  Writes a dual FP16 hyper-connection norm buffer (`-50%` activation reads in `hc_di_part`), fuses the split-K reduction and inject write
+  into `hc_up_mix_nax` (`-80` dispatches/step), splits `hc_combine_norm` across all GPU cores, runs direct L1/L2 router projection and
+  overlaps `moe_topk_group` with `shared_down`, reads FP16 inputs in `nax_m16`, skips unused `63 MB`/step GDN state writes during
+  speculative capture (replaying via the single-encoder accept step), speeds up parallel radix QSA selection with stage overlap, and resets
+  the per-request copy prior (`CopyOdds::reset()`) so prior copy-heavy prompts do not slow subsequent requests. On M5 Pro 48 GB
+  (same-session vs main, identical greedy text on all 22 prompts and unchanged KL vs mlx-lm 0.00772 / 0.01647 / 0.02637, peak memory
+  unchanged at 25.0 GB): short code 177.3 -> 180.9 tok/s (+2.0%), short chat 124.2 -> 125.7 (+1.2%), 4K 223.5 -> 227.2 (+1.7%), 8K
+  153.7 -> 175.1 (+13.9%), 32K 183.8 -> 190.4 (+3.6%), 64K 184.1 -> 190.4 (+3.4%), and 10-turn chat aggregate decode 126.9 -> 130.5 tok/s
+  (+2.8%).
 - **NemoChonk EXL3 files with mixed expert widths need less VRAM** (#381). Every expert in VRAM had a slot of its layer's widest expert. Slots now have
   the size of their expert, and a layer that is only partly in VRAM gets a mix of slot sizes. The experts of the Flash-422B 1.75bpw file take 88.9
   GiB of VRAM when all are loaded, before 124.3 GiB (computed from the file), and a card that holds a part of them holds more. The RAM tier still
