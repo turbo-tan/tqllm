@@ -336,7 +336,8 @@ int main(int argc, char ** argv) try {
             }
             const double rel = std::sqrt(e2 / std::max(r2, 1e-30));
             std::printf("x3_moe pmoe wide/narrow boundary {1,32,33,45,64,75}: rel_rms %.2e\n", rel);
-            check(rel < 1e-4, "wide/narrow boundary exact vs expert_matvec");
+            // the x3v decode kernels (TQLLM_DEBUG=x3v, no matvec_ld) round to FP16 on the way
+            check(rel < (wf->has_matvec_ld() ? 1e-4 : 3e-3), "wide/narrow boundary exact vs expert_matvec");
             cudaFree(dxb); cudaFree(dgb); cudaFree(dib); cudaFree(dy_ref); cudaFree(dy_b);
         }
         {   // a verify block wider than the engine's default 8 (a DSpark block past 7 is verified in one forward, 4c):
