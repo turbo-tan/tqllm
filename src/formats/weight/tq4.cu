@@ -1,6 +1,4 @@
 #include "tq4_matvec.cuh"
-#include "qwen2_kernels.cuh"
-#include "qwen35_kernels.cuh"
 
 namespace tqllm_cuda {
 // ---- int8 tensor-core path (prototype): activations quantised per 128-group, expand() levels straight into mma.s8,

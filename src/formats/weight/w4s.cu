@@ -1,8 +1,6 @@
 // W4S weight format kernels (see src/formats/weight/q4.cpp).
 #include "common.cuh"
 #include "device_caps.hpp"
-#include "qwen2_kernels.cuh"
-#include "qwen35_kernels.cuh"
 #include "quant_kernels.cuh"
 
 #include <cstdint>
