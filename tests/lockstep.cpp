@@ -76,7 +76,14 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     }
     void set_full_logits(bool b) override { o << "full_logits " << b << '\n'; }
     bool kv_idle_step() override { o << "idle\n"; return false; }
-    void drain_idle() override { o << "drain_idle\n"; }
+    bool idle_pending() const override { return idle_left > 0; }
+    void drain_idle() override {
+        o << "drain_idle\n";
+        if (throw_on_drain_idle) throw std::runtime_error("drain_idle failed");
+        if (idle_left > 0) --idle_left;
+    }
+    int idle_left = 2;
+    bool throw_on_drain_idle = false;
     void synchronize() override {}
     uint32_t layers() const override { return 64; }
     uint32_t hidden() const override { return 8; }
@@ -131,7 +138,11 @@ int main() {
     check(threw, "rank 0 propagates PrefillCancelled from prefill_state");
     r0.set_full_logits(true);
     r0.kv_idle_step();
+    check(r0.idle_pending(), "idle_pending reflects rank 0 engine state (slice 1)");
     r0.drain_idle();
+    check(r0.idle_pending(), "idle_pending stays true while slices remain");
+    r0.drain_idle();
+    check(!r0.idle_pending(), "idle_pending becomes false once drained");
     r0.spec_abort(1);
     r0.spec_stop();
     check(r0.spec_finish(nullptr) == std::vector<uint32_t>{7}, "spec_finish result");
@@ -184,6 +195,20 @@ int main() {
         threw = false;
         try { r.follow(); } catch (const std::exception &) { threw = true; }
         check(threw && !r.available(), "malformed prefill_state / generate_spec frame closes the link");
+    }
+
+    // A follower exception in Op::drain_idle (which may carry a collective) must close the link instead of being swallowed
+    {
+        auto p = std::make_shared<Pipe>();
+        auto * fl = new Log;
+        fl->throw_on_drain_idle = true;
+        tqllm::LockstepEngine r(std::unique_ptr<tqllm::Engine>(fl), p, 1);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::drain_idle).send(*p);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
+        threw = false;
+        try { r.follow(); } catch (const std::exception &) { threw = true; }
+        check(threw && !r.available() && !r.idle_pending(),
+              "follower drain_idle exception closes the link and clears availability/idle_pending");
     }
 
     // Pure-CPU PrefillCancellation scope checks (runs in CPU CI too)

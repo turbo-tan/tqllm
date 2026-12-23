@@ -1040,6 +1040,7 @@ int main(int argc, char ** argv) {
             // the expected next prompt, rendered and tokenized on this thread (off the reply's path)
             std::function<std::vector<uint32_t>()> next;
             bool drain = false;
+            int active_requests = 0;  // requests queued on single_slot or running generation: preempt idle slices
             uint64_t posted = 0;  // counts posts: a post or cancel during the rendering makes that rendering stale
             bool stop = false;
             std::thread t;
@@ -1050,59 +1051,87 @@ int main(int argc, char ** argv) {
                 if (t.joinable()) t.join();
             }
             ~AheadWorker() { shutdown(); }
+            void begin_request() {
+                std::lock_guard<std::mutex> l(m);
+                ++active_requests;
+            }
+            void end_request() {
+                bool wake = false;
+                {
+                    std::lock_guard<std::mutex> l(m);
+                    if (active_requests > 0) --active_requests;
+                    if (active_requests == 0) {
+                        if (!drain && !stop && running.load(std::memory_order_relaxed) &&
+                            !tqserve::context_lost() && model.idle_pending()) {
+                            drain = true;
+                            ++posted;
+                        }
+                        wake = drain;
+                    }
+                }
+                if (wake) cv.notify_all();
+            }
+            struct RequestGuard {
+                AheadWorker & w;
+                bool active;
+                RequestGuard(AheadWorker & worker, bool on) : w(worker), active(on) { if (active) w.begin_request(); }
+                ~RequestGuard() { if (active) w.end_request(); }
+            };
             void post(std::function<std::vector<uint32_t>()> f) {
+                bool wake = false;
                 {
                     std::lock_guard<std::mutex> l(m);
                     if (stop || !running.load(std::memory_order_relaxed)) return;
                     next = std::move(f);
                     drain = true;
                     ++posted;
+                    wake = (active_requests == 0);
                 }
-                cv.notify_all();
+                if (wake) cv.notify_all();
             }
-            void post_drain() {
-                {
-                    std::lock_guard<std::mutex> l(m);
-                    if (stop || !running.load(std::memory_order_relaxed)) return;
-                    next = nullptr;
-                    drain = true;
-                    ++posted;
-                }
-                cv.notify_all();
-            }
+            void post_drain() { post(nullptr); }
             void cancel() { std::lock_guard<std::mutex> l(m); next = nullptr; drain = false; ++posted; }
             void run() {
                 for (;;) {
                     {
                         std::unique_lock<std::mutex> l(m);
-                        cv.wait(l, [&] { return stop || next || drain; });
+                        cv.wait(l, [&] { return stop || (drain && active_requests == 0); });
                         if (stop) return;
                     }
                     std::vector<uint32_t> p;
                     uint64_t mine = 0;
-                    bool do_drain = false;
                     try {
                         std::function<std::vector<uint32_t>()> f;
-                        { std::lock_guard<std::mutex> l(m); f = next; do_drain = drain; mine = posted; }
+                        { std::lock_guard<std::mutex> l(m); f = next; mine = posted; }
                         if (f) p = f();
                     } catch (const std::exception & e) {
                         std::cerr << "tqserve: next prompt for the idle prefill: " << e.what() << "\n";
                     }
-                    std::lock_guard<std::mutex> g(generation);
+                    bool more_idle = false;
                     {
-                        std::lock_guard<std::mutex> l(m);
-                        if ((!next && !drain) || posted != mine) continue;  // a request came first, or a newer reply was posted
-                        next = nullptr;
-                        drain = false;
+                        std::lock_guard<std::mutex> g(generation);
+                        {
+                            std::lock_guard<std::mutex> l(m);
+                            if (!drain || posted != mine || active_requests > 0) continue;  // a request came first, or a newer reply was posted
+                            next = nullptr;
+                            drain = false;
+                        }
+                        if (!running.load(std::memory_order_relaxed) || tqserve::context_lost() || !model.available()) continue;
+                        try {
+                            model.select_slot(0);
+                            model.drain_idle();
+                            more_idle = model.idle_pending();
+                            if (!p.empty() && !model.prefill_ahead(0, p)) (void) tqserve::check_cuda_context();
+                        } catch (const std::exception & e) {
+                            std::cerr << "tqserve: idle prefill failed: " << e.what() << "\n";
+                            (void) tqserve::check_cuda_context();
+                        }
                     }
-                    if (!running.load(std::memory_order_relaxed) || tqserve::context_lost()) continue;
-                    try {
-                        model.select_slot(0);
-                        if (do_drain) model.drain_idle();
-                        if (!p.empty() && !model.prefill_ahead(0, p)) (void) tqserve::check_cuda_context();
-                    } catch (const std::exception & e) {
-                        std::cerr << "tqserve: idle prefill failed: " << e.what() << "\n";
-                        (void) tqserve::check_cuda_context();
+                    if (more_idle && running.load(std::memory_order_relaxed) && !tqserve::context_lost()) {
+                        std::lock_guard<std::mutex> l(m);
+                        if (!stop && active_requests == 0 && posted == mine) {
+                            drain = true;
+                        }
                     }
                 }
             }
@@ -1222,6 +1251,7 @@ int main(int argc, char ** argv) {
                   << ", context=" << slot_context << (np > 1 ? " per slot, slots=" + std::to_string(np) : std::string())
                   << (idle_exit_seconds ? ", idle-exit=" + std::to_string(idle_exit_seconds) + "s" : std::string())
                   << ")\n";
+        if (!scheduler && model.idle_pending()) ahead_worker.post_drain();
 
         IdleWatch idle{idle_exit_seconds};
         while (running.load(std::memory_order_relaxed)) {
@@ -1281,8 +1311,10 @@ int main(int argc, char ** argv) {
             // connection has its own thread, so a long generation no longer blocks the accept loop
             static std::mutex single_slot;
             const bool status_path = (request.method == "GET" && (request.path == "/health" || request.path == "/v1/models" || request.path == "/v1/models/" + name)) ||
-                                     request.path == "/lora-adapters";  // request defaults only: never waits for the GPU
+                                     request.path == "/lora-adapters" ||
+                                     (request.method == "POST" && request.path == "/v1/messages/count_tokens");  // never waits for the GPU
             const auto t_single_q0 = std::chrono::steady_clock::now();
+            AheadWorker::RequestGuard req_guard{ahead_worker, !scheduler && !status_path};
             std::unique_lock<std::mutex> hold(single_slot, std::defer_lock);
             if (!scheduler && !status_path) hold.lock();
             const auto t_single_q1 = std::chrono::steady_clock::now();
@@ -1796,9 +1828,10 @@ int main(int argc, char ** argv) {
                 idle.touch();
             }
         }
-        scheduler.reset();  // fails queued and running requests so their connection threads can answer
+        if (scheduler) scheduler->shutdown();  // fails queued and running requests so their connection threads can answer
         ahead_worker.cancel();
         for (; inflight > 0;) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        scheduler.reset();  // destroy only after every connection thread (and its PreparingGuard / submit) has exited
         ahead_worker.shutdown();
         server_lease.release();
         return 0;  // unwinds ahead_worker, default_kwargs, renderer, scheduler, embedders, model, vis before listener closes last

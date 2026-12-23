@@ -140,7 +140,9 @@ struct Engine {
     virtual bool share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) {
         return images.empty() ? share_kept(prompt) : false;
     }
-    // While idle: issue any background work queued by the last request (such as draining remaining expert-bank refills).
+    // While idle: true when background engine work (such as incremental full-bank expert preloading) is waiting.
+    virtual bool idle_pending() const { return false; }
+    // While idle: issue one bounded slice of background work (draining expert refills or incremental preload).
     virtual void drain_idle() {}
     // While idle: `prefix` is what the slot's next prompt is expected to begin with (its last prompt plus the reply as the
     // client returns it). An engine that kept the last prompt's state may prefill the rest of the prefix now, so a next

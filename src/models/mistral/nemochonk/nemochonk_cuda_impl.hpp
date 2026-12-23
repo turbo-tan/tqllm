@@ -399,7 +399,8 @@ struct NemoChonkCuda final : Engine {
         accepted = spec_accepted;
     }
     bool first_logits(std::vector<float> & out) const override;
-    bool available() const noexcept override { return !unusable; }
+    bool available() const noexcept override { return !unusable.load(std::memory_order_acquire); }
+    bool idle_pending() const override;
     void drain_idle() override;
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override;
     void set_penalties(float repeat, float frequency) override;
@@ -418,9 +419,16 @@ struct NemoChonkCuda final : Engine {
     size_t kv_device_bytes() const override { return kv_bytes_total; }
     size_t host_placed_bytes(bool head_flag) const override { return head_flag ? 0u : embedding.host_bytes(); }
 
-    // Host-tier attachment & CPU-lane calibration (called from builtin_cuda.cpp after --fit settles)
+    // Host-tier attachment & CPU-lane calibration (called from builtin_nemochonk.cpp after --fit settles)
     void calibrate_cpu_lane_once();
     void fit_host_tier();
+    bool preload_layer_eligible(int mi) const;
+    bool has_actionable_idle_work() const;
+    bool tp_any_flag(bool local_flag, bool throw_on_lost);
+    void init_background_preload(bool sync_tp = true);
+    void refresh_preload_state_local(bool reset_cursor);
+    void preload_full_banks_step_local(bool throw_on_error = false);
+    void finish_preload_for_prompt(size_t new_tokens);
     void preload_full_banks();
     bool bank_full_for_layer(int layer) const;
     int bank_capacity_for_layer(int layer) const;
@@ -443,7 +451,7 @@ struct NemoChonkCuda final : Engine {
     uint32_t pending_token = 0;
     uint32_t generation_limit = 0;
     bool valid = true;
-    bool unusable = false;
+    std::atomic<bool> unusable{false};
     bool ignore_eos = false;
     bool full_logits_ = false;
     bool first_logits_ready = false;
@@ -686,6 +694,15 @@ struct NemoChonkCuda final : Engine {
     bool cpu_lane_calibrated = false;
     std::vector<int *> moe_full_slot_of_dev;   // [n_local_moe] device slot_of[E] for 100%-resident E/E layers
     std::vector<uint64_t> moe_full_gen;        // [n_local_moe] bank_gen(mi) last uploaded to moe_full_slot_of_dev (0 = inactive)
+    NemoChonkPreloadCursor preload_cursor;
+    bool local_preload_pending = false;
+    bool preload_paused = false;
+    bool lent_retry_pending = false;
+    std::atomic<bool> cluster_preload_pending{false};
+    bool preload_initialized = false;
+    int preload_layers_target = 0;
+    uint64_t preload_seen_drops = 0;
+    std::chrono::steady_clock::time_point preload_t0{};
     struct PendingAsyncPromote {
         int moe_idx = -1;
         int expert_id = -1;
@@ -699,7 +716,8 @@ struct NemoChonkCuda final : Engine {
 
     bool cpu_lane_active(int moe_idx) const {
         return cpu_exec && host_tier_enabled_in_bank && host_tier && host_tier->attached_chunks() > 0 &&
-               moe_idx >= 0 && size_t(moe_idx) < moe_cpu_eligible.size() && moe_cpu_eligible[size_t(moe_idx)] != 0;
+               moe_idx >= 0 && size_t(moe_idx) < moe_cpu_eligible.size() && moe_cpu_eligible[size_t(moe_idx)] != 0 &&
+               (!bank || bank->slots(moe_idx) < cfg.n_expert);
     }
 
     // Activation & scratch buffers (sized for up to `chunk` tokens)

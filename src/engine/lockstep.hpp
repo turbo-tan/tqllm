@@ -89,10 +89,11 @@ private:
 // rank 1: one call from rank 0 applied to `e`; false at stop
 inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     const auto op = Op(r.get<uint32_t>());
-    // The sender may already be waiting for this prefill operation. If decoding its arguments fails,
-    // the follower must close the link instead of treating it as a symmetric engine failure.
+    // The sender may already be waiting for this prefill or collective idle operation. If decoding or running it
+    // fails, the follower must close the link instead of treating it as a symmetric engine failure.
     recoverable = op != Op::prompt_images && op != Op::spec_begin &&
-                  op != Op::generate_spec && op != Op::prefill_state;
+                  op != Op::generate_spec && op != Op::prefill_state &&
+                  op != Op::drain_idle;
     switch (op) {
     case Op::stop: return false;
     case Op::step: {
@@ -335,6 +336,7 @@ public:
     size_t host_placed_bytes(bool head) const override { return e_->host_placed_bytes(head); }
     bool kv_idle_pending() const override { return e_->kv_idle_pending(); }
     bool kv_idle_step() override { call(lockstep::Writer(lockstep::Op::kv_idle_step)); return e_->kv_idle_step(); }
+    bool idle_pending() const override { return available() && e_->idle_pending(); }
     void drain_idle() override { call(lockstep::Writer(lockstep::Op::drain_idle)); e_->drain_idle(); }
 
 private:

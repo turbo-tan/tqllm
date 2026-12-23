@@ -339,12 +339,23 @@ void NemoChonkCuda::shrink_kv_and_regrow(int keep_rows) {
     synchronize();
     const size_t freed = dsa_kv.shrink_to_rows(target_rows) + dsa_ik_kv.shrink_to_rows(target_rows);
     kv_bytes_total = gdp_state_bytes_total + dsa_kv.mapped_bytes() + dsa_ik_kv.mapped_bytes();
-    if (freed > 0 && bank && bank->needs_regrow()) {
-        const size_t keep = std::max(bank_keep_free, kNemoChonkMinDecodeReserve) +
-                            remaining_lazy_vram_pad() + unbuilt_floor_bytes();
-        (void)banks().regrow(keep);
-        require_usable();
-        cap_unbuilt_to_free();
+    if (freed > 0 && bank) {
+        if (bank_owner && !bank_owner->lent().empty()) {
+            return_device_memory();
+        }
+        if (bank->needs_regrow()) {
+            const size_t keep = std::max(bank_keep_free, kNemoChonkMinDecodeReserve) +
+                                remaining_lazy_vram_pad() + unbuilt_floor_bytes();
+            (void)banks().regrow(keep);
+            require_usable();
+            cap_unbuilt_to_free();
+        }
+        if (preload_initialized) {
+            refresh_preload_state_local(/*reset_cursor=*/true);
+            if (has_actionable_idle_work()) {
+                cluster_preload_pending.store(true, std::memory_order_release);
+            }
+        }
     }
 }
 

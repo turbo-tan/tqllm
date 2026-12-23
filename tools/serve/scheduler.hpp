@@ -32,14 +32,39 @@ public:
         slot_text_.resize(active_.size()); slot_tokens_.resize(active_.size());
         thread_ = std::thread([this] { run(); });
     }
-    ~Scheduler() {
+    void shutdown() {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stop_ = true;
         }
         wake_.notify_all();
-        thread_.join();
+        if (thread_.joinable()) thread_.join();
     }
+    ~Scheduler() { shutdown(); }
+
+    struct PreparingGuard {
+        Scheduler & s;
+        bool active;
+        PreparingGuard(Scheduler & sched, bool on) : s(sched), active(on) {
+            if (active) {
+                std::lock_guard<std::mutex> lock(s.mutex_);
+                ++s.preparing_;
+            }
+        }
+        void done_locked() noexcept {
+            if (!active) return;
+            --s.preparing_;
+            active = false;
+        }
+        ~PreparingGuard() {
+            if (!active) return;
+            {
+                std::lock_guard<std::mutex> lock(s.mutex_);
+                --s.preparing_;
+            }
+            s.wake_.notify_all();
+        }
+    };
 
     // Blocks the calling (connection) thread until the request has been generated.
     // `alive` (optional, connection thread): checked every 500 ms while the request runs; false (the client hung up)
@@ -48,10 +73,12 @@ public:
         auto job = std::make_shared<Job>();
         job->req = req;
         job->start = std::chrono::steady_clock::now();
+        PreparingGuard prep_guard(*this, !req.images.empty());
         prepare_job(*job);
         if (!job->result.error.empty()) return job->result;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            prep_guard.done_locked();
             if (stop_) {
                 job->result.error = "server shutting down";
                 return job->result;
@@ -164,10 +191,12 @@ public:
         job->req = req;
         job->start = std::chrono::steady_clock::now();
         job->stream = true;
+        PreparingGuard prep_guard(*this, !req.images.empty());
         prepare_job(*job);
         if (!job->result.error.empty()) return job->result;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            prep_guard.done_locked();
             if (stop_) {
                 job->result.error = "server shutting down";
                 return job->result;
@@ -529,6 +558,7 @@ private:
     }
 
     void run() {
+        bool idle_failed = false;
         for (;;) {
             std::vector<std::shared_ptr<Job>> admitted;
             {
@@ -537,7 +567,29 @@ private:
                     for (const auto & j : active_) if (j) return false;
                     return true;
                 };
-                wake_.wait(lock, [&] { return stop_ || !queue_.empty() || !idle() || !tasks_.empty(); });
+                auto has_work = [&] { return stop_ || !queue_.empty() || !idle() || !tasks_.empty(); };
+                if (!has_work() && preparing_ == 0 && !idle_failed &&
+                    !context_lost() && model_.available() && model_.idle_pending()) {
+                    lock.unlock();
+                    bool drained = false;
+                    try {
+                        model_.select_slot(0);
+                        model_.drain_idle();
+                        drained = true;
+                    } catch (const std::exception & e) {
+                        idle_failed = true;
+                        std::fprintf(stderr, "tqserve: idle drain failed: %s\n", e.what());
+                        if (const std::string lost = check_cuda_context(); !lost.empty()) fail_everything(lost);
+                    }
+                    if (drained && model_.idle_pending()) continue;
+                    lock.lock();
+                }
+                wake_.wait(lock, [&] {
+                    return has_work() ||
+                           (preparing_ == 0 && !idle_failed && !context_lost() && model_.available() && model_.idle_pending());
+                });
+                if (has_work()) idle_failed = false;
+                if (!has_work()) continue;
                 if (!tasks_.empty() && !stop_) {  // engine-thread work between steps (state fetches)
                     auto tasks = std::move(tasks_); tasks_.clear();
                     lock.unlock();
@@ -665,6 +717,7 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_, done_;
     bool stop_ = false;
+    int preparing_ = 0;  // vision prepare_job() holding image VRAM before queue admission
     std::atomic<int> budget_inflight_{0};
     std::thread thread_;
 };

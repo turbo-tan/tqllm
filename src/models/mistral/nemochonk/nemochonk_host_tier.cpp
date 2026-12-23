@@ -8,6 +8,7 @@
 #include "device_free_cuda.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "host_tier_speeds.hpp"
+#include "prefill_observer.hpp"
 #include "tp_comm.hpp"
 
 #include <algorithm>
@@ -390,7 +391,7 @@ void NemoChonkCuda::fit_host_tier() {
                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 }
             }
-        } ht_timer{load_timings, before == 0, t_ht0};
+        } ht_timer{load_timings, first_fit && before == 0, t_ht0};
         detach_host_tier_from_bank("before fitting host expert tier");
 
         const bool high_ht_cap = host_tier_high_cap(host_tier_model_experts_b, host_tier_model_total_b);
@@ -886,11 +887,15 @@ void NemoChonkCuda::clear_pending_verify() noexcept {
 void NemoChonkCuda::fail() noexcept {
     valid = false;
     first_logits_ready = false;
+    local_preload_pending = false;
+    preload_paused = false;
+    lent_retry_pending = false;
+    cluster_preload_pending.store(false, std::memory_order_release);
     if (tp) {
-        unusable = true;
+        unusable.store(true, std::memory_order_release);
         tp->shutdown();
     }
-    if (!drain_streams()) unusable = true;
+    if (!drain_streams()) unusable.store(true, std::memory_order_release);
     pf_session = PrefillSession{};
     pending_images.clear();
     active_images.clear();
@@ -904,33 +909,213 @@ void NemoChonkCuda::fail() noexcept {
     clear_decode_graphs();
 }
 
-void NemoChonkCuda::preload_full_banks() {
-    if (!bank) return;
+bool NemoChonkCuda::preload_layer_eligible(int mi) const {
+    return bank && mi >= 0 && size_t(mi) < moe_full_slot_of_dev.size() &&
+           moe_full_slot_of_dev[size_t(mi)] != nullptr &&
+           bank->slots(mi) >= cfg.n_expert &&
+           !(bank_owner && bank_owner->lent().count(mi) != 0);
+}
+
+bool NemoChonkCuda::has_actionable_idle_work() const {
+    return !unusable.load(std::memory_order_acquire) &&
+           (local_preload_pending || (bank && bank->refill_queued()) ||
+            (lent_retry_pending && bank_owner && !bank_owner->lent().empty()));
+}
+
+bool NemoChonkCuda::tp_any_flag(bool local_flag, bool throw_on_lost) {
+    if (!tp) return local_flag;
+    if (!tp->alive()) {
+        if (throw_on_lost) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+        fail();
+        return false;
+    }
+    int32_t mine = local_flag ? 1 : 0;
+    std::vector<int32_t> all(size_t(tp->world()), 0);
+    try {
+        tp->ctl_all_gather(&mine, all.data(), sizeof(mine));
+    } catch (...) {
+        if (throw_on_lost) throw;
+        fail();
+        return false;
+    }
+    if (!tp->alive()) {
+        if (throw_on_lost) throw std::runtime_error("nemochonk: layer split lost a peer rank");
+        fail();
+        return false;
+    }
+    for (int32_t v : all) if (v != 0) return true;
+    return false;
+}
+
+void NemoChonkCuda::refresh_preload_state_local(bool reset_cursor) {
+    if (reset_cursor) {
+        preload_cursor.reset();
+        preload_paused = false;
+        if (bank) preload_seen_drops = bank->stats().bank_drops;
+    }
+    if (!bank || unusable) {
+        local_preload_pending = false;
+        return;
+    }
+    auto holds_all = [this](int mi) { return preload_layer_eligible(mi); };
+    auto is_resident = [this](int mi, int e) { return bank->resident(mi, e); };
+    local_preload_pending = preload_cursor.has_remaining(n_local_moe, cfg.n_expert, holds_all, is_resident);
+}
+
+void NemoChonkCuda::init_background_preload(bool sync_tp) {
+    preload_initialized = true;
+    preload_layers_target = 0;
+    preload_t0 = std::chrono::steady_clock::now();
+    refresh_preload_state_local(/*reset_cursor=*/true);
+    if (bank && !unusable) {
+        size_t bytes = 0;
+        for (int mi = 0; mi < n_local_moe; ++mi) {
+            if (preload_layer_eligible(mi)) {
+                ++preload_layers_target;
+                bytes += moe_slot_bytes[size_t(mi)] * size_t(cfg.n_expert);
+            }
+        }
+        if (local_preload_pending && (bytes >> 30)) {
+            std::fprintf(stderr, "nemochonk: loading %.1f GiB of experts to the GPU in the background\n",
+                         double(bytes) / double(size_t(1) << 30));
+        }
+    }
+    const bool any = sync_tp ? tp_any_flag(has_actionable_idle_work(), /*throw_on_lost=*/true)
+                             : has_actionable_idle_work();
+    cluster_preload_pending.store(any, std::memory_order_release);
+}
+
+void NemoChonkCuda::preload_full_banks_step_local(bool throw_on_error) {
+    if (!bank || unusable || !local_preload_pending) return;
     const NemoChonkScopedDevice dev_guard(owner_dev);
-    const auto t0 = std::chrono::steady_clock::now();
-    constexpr int kBatch = 32;  // bounds the staging memory of one prepare(); 128 and 512 load no faster
-    const auto holds_all = [&](int mi) { return moe_full_slot_of_dev[size_t(mi)] && bank->slots(mi) >= cfg.n_expert; };
-    size_t bytes = 0;
-    for (int mi = 0; mi < n_local_moe; ++mi) if (holds_all(mi)) bytes += moe_slot_bytes[size_t(mi)] * size_t(cfg.n_expert);
-    if (bytes >> 30) std::fprintf(stderr, "nemochonk: loading %.1f GiB of experts to the GPU before the first request\n", double(bytes) / double(size_t(1) << 30));
-    int layers = 0;
-    for (int mi = 0; mi < n_local_moe; ++mi) {
-        if (!holds_all(mi)) continue;
-        std::vector<int> ids;
-        for (int e = 0; e < cfg.n_expert; ++e) {
-            ids.push_back(e);
-            if (int(ids.size()) < kBatch && e + 1 < cfg.n_expert) continue;
+    // If an intervening request dropped a bank behind the cursor, rewind so we revisit evicted layers.
+    const uint64_t cur_drops = bank->stats().bank_drops;
+    if (cur_drops != preload_seen_drops) {
+        preload_cursor.reset();
+        preload_seen_drops = cur_drops;
+    }
+    auto holds_all = [this](int mi) { return preload_layer_eligible(mi); };
+    auto is_resident = [this](int mi, int e) { return bank->resident(mi, e); };
+    const int saved_layer = preload_cursor.layer;
+    const int saved_expert = preload_cursor.next_expert;
+    std::vector<int> ids;
+    const int mi = preload_cursor.next_batch(n_local_moe, cfg.n_expert, kNemoChonkPreloadBatch,
+                                             holds_all, is_resident, ids);
+    if (mi >= 0 && !ids.empty()) {
+        // Plan unbuilt banks before calling prepare() so transient VRAM pressure lowering choose_cap(mi)
+        // below E (or below 32) pauses cleanly instead of building a stunted bank or throwing "active set exceeds slots".
+        NemoChonkSlotPlanGuard plan_guard(*bank, mi);
+        if (!bank->bank_ready(mi) && plan_guard.cap < cfg.n_expert) {
+            if (throw_on_error) {
+                throw std::runtime_error("nemochonk: insufficient VRAM to preload full bank on layer " +
+                                         std::to_string(mi));
+            }
+            preload_cursor.layer = saved_layer;
+            preload_cursor.next_expert = saved_expert;
+            local_preload_pending = false;
+            preload_paused = true;
+            std::fprintf(stderr, "nemochonk: background expert preload paused on layer %d "
+                         "(planned %d/%d slots under VRAM pressure)\n",
+                         mi, plan_guard.cap, cfg.n_expert);
+            return;
+        }
+        const uint64_t drops_before = bank->stats().bank_drops;
+        try {
             (void) bank->prepare(mi, ids);
             bank->wait_misses();
             synchronize();
-            ids.clear();
+        } catch (const std::exception & e) {
+            if (throw_on_error) throw;
+            const bool is_oom = dynamic_cast<const std::bad_alloc *>(&e) != nullptr ||
+                                std::strstr(e.what(), "out of memory") != nullptr;
+            const cudaError_t cerr = cudaGetLastError();
+            const bool cuda_ok = (cerr == cudaSuccess || cerr == cudaErrorMemoryAllocation);
+            if (!is_oom || !cuda_ok || unusable || (tp && !tp->alive()) || !drain_streams()) {
+                fail();
+                throw;
+            }
+            // Resource pressure (OOM): restore cursor so a later regrow/free can retry, and pause preload.
+            preload_cursor.layer = saved_layer;
+            preload_cursor.next_expert = saved_expert;
+            local_preload_pending = false;
+            preload_paused = true;
+            std::fprintf(stderr, "nemochonk: background expert preload paused on layer %d: %s\n", mi, e.what());
+            return;
+        } catch (...) {
+            if (throw_on_error) throw;
+            fail();
+            throw;
         }
-        ++layers;
+        preload_seen_drops = bank->stats().bank_drops;
+        if (preload_seen_drops != drops_before) {
+            // Building this bank evicted an earlier bank under VRAM pressure: invalidate graphs and pause
+            // background preload so it never oscillates between evicting and reloading full banks.
+            std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
+            clear_decode_graphs();
+            preload_cursor.reset();
+            local_preload_pending = false;
+            preload_paused = true;
+            preload_layers_target = 0;
+            if (!throw_on_error) {
+                std::fprintf(stderr, "nemochonk: background expert preload paused on layer %d (VRAM bank eviction)\n",
+                             mi);
+            }
+            return;
+        }
+        local_preload_pending = preload_cursor.has_remaining(n_local_moe, cfg.n_expert, holds_all, is_resident);
+    } else {
+        local_preload_pending = false;
     }
-    if (layers) {
-        std::fprintf(stderr, "nemochonk: loaded every expert of %d of %d MoE layers to the GPU in %.1f s\n", layers, n_local_moe,
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    if (!local_preload_pending && preload_layers_target > 0) {
+        int loaded_layers = 0;
+        std::vector<int> slot_of;
+        for (int l = 0; l < n_local_moe; ++l) {
+            if (preload_layer_eligible(l) && bank->bank_ready(l) && bank->full_bank(l, slot_of)) {
+                ++loaded_layers;
+            }
+        }
+        if (loaded_layers > 0) {
+            std::fprintf(stderr, "nemochonk: loaded every expert of %d of %d MoE layers to the GPU in %.1f s\n",
+                         loaded_layers, n_local_moe,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - preload_t0).count());
+        }
+        preload_layers_target = 0;
     }
+}
+
+void NemoChonkCuda::finish_preload_for_prompt(size_t new_tokens) {
+    // Never early-return on `!bank`: on asymmetric --split layer where a rank owns 0 MoE layers, every rank
+    // must still enter the completion collective below so collectives stay synchronized.
+    if (unusable || !preload_initialized ||
+        !nemochonk_finish_preload_for_prompt(new_tokens, cfg.n_expert, cfg.n_expert_used)) {
+        return;
+    }
+    if (bank && !local_preload_pending && !preload_paused &&
+        bank->stats().bank_drops != preload_seen_drops) {
+        refresh_preload_state_local(/*reset_cursor=*/true);
+    }
+    while (local_preload_pending) {
+        if (!tp && prefill_cancelled()) {
+            cluster_preload_pending.store(true, std::memory_order_release);
+            throw PrefillCancelled();
+        }
+        preload_full_banks_step_local(/*throw_on_error=*/false);
+    }
+    const bool any_more = tp_any_flag(has_actionable_idle_work(), /*throw_on_lost=*/true);
+    cluster_preload_pending.store(any_more, std::memory_order_release);
+}
+
+void NemoChonkCuda::preload_full_banks() {
+    // Initialize even on bankless ranks (!bank) so preload_initialized stays symmetric across split ranks.
+    if (!preload_initialized) {
+        init_background_preload(/*sync_tp=*/false);
+    } else {
+        refresh_preload_state_local(/*reset_cursor=*/true);
+    }
+    while (local_preload_pending) {
+        preload_full_banks_step_local(/*throw_on_error=*/true);
+    }
+    cluster_preload_pending.store(has_actionable_idle_work(), std::memory_order_release);
 }
 
 bool NemoChonkCuda::bank_full_for_layer(int layer) const {

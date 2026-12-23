@@ -1277,6 +1277,86 @@ int main() {
               "plan_budget: stored GGML_NVFP4G keeps no dequant buffer");
     }
 
+    // 16. Background full-bank preload cursor & early long-prompt catch-up threshold (#362)
+    {
+        // 3 layers: layer 0 full (6 experts), layer 1 partial (skipped), layer 2 full (6 experts)
+        const std::vector<bool> holds = {true, false, true};
+        std::vector<std::vector<bool>> res(3, std::vector<bool>(6, false));
+        res[0][1] = true;  // already loaded on demand by an early request
+        res[0][4] = true;
+        res[2][0] = true;
+        res[2][2] = true;
+        res[2][3] = true;
+        res[2][5] = true;
+
+        auto holds_fn = [&](int l) { return holds[size_t(l)]; };
+        auto res_fn = [&](int l, int e) { return res[size_t(l)][size_t(e)]; };
+
+        NemoChonkPreloadCursor cur;
+        check(cur.has_remaining(3, 6, holds_fn, res_fn), "preload cursor: has_remaining true initially");
+
+        std::vector<int> ids;
+        int l0 = cur.next_batch(3, 6, 3, holds_fn, res_fn, ids);
+        check(l0 == 0 && ids == std::vector<int>({0, 2, 3}),
+              "preload cursor: skips resident experts 1 and collects batch of 3");
+        for (int e : ids) res[size_t(l0)][size_t(e)] = true;
+        check(cur.has_remaining(3, 6, holds_fn, res_fn), "preload cursor: still has expert 5 on layer 0");
+
+        int l1 = cur.next_batch(3, 6, 3, holds_fn, res_fn, ids);
+        check(l1 == 0 && ids == std::vector<int>({5}),
+              "preload cursor: finishes remaining expert 5 on layer 0 (skipping resident 4)");
+        for (int e : ids) res[size_t(l1)][size_t(e)] = true;
+
+        int l2 = cur.next_batch(3, 6, 3, holds_fn, res_fn, ids);
+        check(l2 == 2 && ids == std::vector<int>({1, 4}),
+              "preload cursor: skips partial layer 1 and loads missing experts on layer 2");
+        for (int e : ids) res[size_t(l2)][size_t(e)] = true;
+
+        check(!cur.has_remaining(3, 6, holds_fn, res_fn), "preload cursor: has_remaining false once full");
+        check(cur.next_batch(3, 6, 3, holds_fn, res_fn, ids) == -1 && ids.empty(),
+              "preload cursor: next_batch returns -1 once complete");
+
+        // Simulating a vision loan release on layer 0: reset() re-discovers only unloaded experts
+        res[0][2] = false;
+        res[0][5] = false;
+        cur.reset();
+        check(cur.has_remaining(3, 6, holds_fn, res_fn), "preload cursor: reset detects evicted experts");
+        int l3 = cur.next_batch(3, 6, 3, holds_fn, res_fn, ids);
+        check(l3 == 0 && ids == std::vector<int>({2, 5}),
+              "preload cursor: reload after reset skips still-resident experts");
+        for (int e : ids) res[size_t(l3)][size_t(e)] = true;
+        check(!cur.has_remaining(3, 6, holds_fn, res_fn), "preload cursor: complete again after reload");
+
+        // Cursor boundary cases: holds_all flipping mid-layer, batch >= n_experts, zero dims.
+        {
+            std::vector<bool> dyn_holds = {true, true};
+            std::vector<std::vector<bool>> dyn_res(2, std::vector<bool>(4, false));
+            auto dh = [&](int l) { return dyn_holds[size_t(l)]; };
+            auto dr = [&](int l, int e) { return dyn_res[size_t(l)][size_t(e)]; };
+            NemoChonkPreloadCursor c2;
+            std::vector<int> b;
+            check(c2.next_batch(2, 4, 2, dh, dr, b) == 0 && b == std::vector<int>({0, 1}),
+                  "preload cursor: first half of layer 0");
+            dyn_holds[0] = false;  // layer 0 shrunk/lent mid-layer
+            check(c2.next_batch(2, 4, 8, dh, dr, b) == 1 && b == std::vector<int>({0, 1, 2, 3}),
+                  "preload cursor: skips mid-layer shrunk layer 0 and handles batch_size >= n_experts");
+            for (int e : b) dyn_res[1][size_t(e)] = true;
+            check(!c2.has_remaining(2, 4, dh, dr), "preload cursor: done after full layer 1");
+            check(c2.next_batch(0, 4, 2, dh, dr, b) == -1 && c2.next_batch(2, 0, 2, dh, dr, b) == -1 &&
+                  c2.next_batch(2, 4, 0, dh, dr, b) == -1,
+                  "preload cursor: zero layers/experts/batch return -1 safely");
+        }
+
+        // Long-prompt catch-up threshold
+        check(!nemochonk_finish_preload_for_prompt(0, 512, 10) &&
+              !nemochonk_finish_preload_for_prompt(511, 512, 10) &&
+              nemochonk_finish_preload_for_prompt(512, 512, 10) &&
+              !nemochonk_finish_preload_for_prompt(512, 512, 2) &&
+              nemochonk_finish_preload_for_prompt(1024, 512, 2) &&
+              !nemochonk_finish_preload_for_prompt(1024, 0, 10),
+              "finish_preload_for_prompt: respects >=512 token floor and 4*E assignment coverage");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;
