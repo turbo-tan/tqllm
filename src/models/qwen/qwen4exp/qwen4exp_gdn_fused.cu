@@ -963,8 +963,8 @@ void fn_gdn_multi(const float * qkv, const float * alpha, const float * beta, co
                   const GdnSeqs & seqs, float * out, int kh, int vh, int dim, float eps, cudaStream_t s, bool grouped) {
     int rows = 0, nmax = 0;
     for (int q = 0; q < seqs.count; ++q) {
-        if (seqs.n[q] <= 0 || seqs.off[q] != rows || !seqs.state[q] || !seqs.next[q] || seqs.state[q] == seqs.next[q])
-            throw std::invalid_argument("Flash-Next GDN (multi): sequences must be contiguous, non-empty, with distinct states");
+        if (seqs.n[q] <= 0 || seqs.off[q] != rows || !seqs.state[q] || !seqs.next[q])
+            throw std::invalid_argument("Flash-Next GDN (multi): sequences must be contiguous, non-empty, with valid states");
         rows += seqs.n[q]; nmax = std::max(nmax, seqs.n[q]);
     }
     if (seqs.count <= 0 || seqs.count > GdnSeqs::kMax || kh <= 0 || vh <= 0 || vh % kh || dim < 32 || dim > 256 || dim % 32 ||

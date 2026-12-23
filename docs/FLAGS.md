@@ -114,6 +114,8 @@ Generated from `config/debug_keys.yaml`.
 | `df_q8` |  | Qwen4/Muse15 MLX DFlash2: use Q8 drafter weights instead of 4-bit NAX (A/B) |
 | `muse_bf16` |  | Muse15 MLX: keep dense weights and lm_head in BF16 instead of affine Q4/Q8 (A/B) |
 | `muse_q8` |  | Muse15 MLX: use affine Q8 g64 dense weights instead of 4-bit NAX (A/B) |
+| `muse_qsa` | FILE | Muse CUDA --qsa-from: read the QSA indexers from GGUF FILE instead of the model file |
+| `muse_qsa_budget` | N | Muse CUDA --qsa-from: positions a sparse row picks (default 4092, at most 8188) |
 | `dflash_rankstats` |  | Metal DFlash2: the rank of each accepted token among the drafter's 16 candidates |
 | `dflash_spec_only` | 1 | tqmlx-dflash bench: speculative runs only (no plain reference run) |
 | `dflash_tap_offset` | N | Qwen4 MLX DFlash2: override layer offset added to target_layer_ids for next_attn_mix capture (default 1) |

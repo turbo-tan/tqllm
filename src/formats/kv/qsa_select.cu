@@ -145,6 +145,35 @@ __global__ void qsa_append_norm_dpos_k(const float * keys, float * raw, float * 
         __syncwarp();
     }
 }
+struct QsaDposSeqs {
+    static constexpr int kMax = 32;
+    int count = 0, off[kMax] = {}, n[kMax] = {}, ring[kMax] = {}, pring[kMax] = {};
+    float * raw[kMax] = {}, * host_dev[kMax] = {}, * pooled[kMax] = {}, * normalized[kMax] = {};
+};
+__global__ void qsa_append_norm_multi_dpos_k(const float * keys, const QsaDposSeqs seqs, const float * weight,
+                                             const int * d_pos, int ratio, int dim, int rotary, float theta,
+                                             float epsilon, const float2 * tab) {
+    const int sq = int(blockIdx.x);
+    const int pos = d_pos[sq], tokens = seqs.n[sq], end = pos + tokens, total = tokens * dim;
+    const int ring = seqs.ring[sq], pring = seqs.pring[sq];
+    const float * kp = keys + int64_t(seqs.off[sq]) * dim;
+    float * raw = seqs.raw[sq], * host_dev = seqs.host_dev[sq], * pooled = seqs.pooled[sq], * normalized = seqs.normalized[sq];
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        const int t = idx / dim, d = idx % dim;
+        const float v = kp[idx];
+        raw[int64_t((pos + t) % ring) * dim + d] = v;
+        if (host_dev) host_dev[int64_t(pos + t) * dim + d] = v;
+    }
+    __syncthreads();
+    const int first = pos / ratio, count = end / ratio - first;
+    const int warp = threadIdx.x >> 5, nwarps = blockDim.x >> 5;
+    for (int b = first + warp; b < first + count; b += nwarps) {
+        pool_block_warp(raw, pooled, b, ratio, dim, ring, pring);
+        __syncwarp();
+        norm_rope_block(pooled, weight, normalized, b, ratio, dim, rotary, theta, epsilon, tab, pring);
+        __syncwarp();
+    }
+}
 
 __global__ void expand_selection(const uint64_t * sorted, int32_t * positions, uint8_t * valid,
                                  int width, int complete, int tail, int ratio, int query_position) {
@@ -398,7 +427,7 @@ __global__ void expand_selection_batch(const uint64_t * sorted, int32_t * positi
 
 // Top `need` keys of each query's complete blocks, in descending order: radix select of the need-th largest key (keys are
 // unique: score bits | inverted block), compaction, then a bitonic sort in shared memory. Same prefix as a full sort.
-constexpr int kTopkCap = 1024;
+constexpr int kTopkCap = 1024, kTopkWide = 2048;  // kTopkWide: score-bit top-k of 1025 .. 2048 blocks (budget 8188)
 __global__ void __launch_bounds__(1024) topk_sorted_k(const uint64_t * keys, uint64_t * out, int blocks, int first_position,
                                                      int ratio, int need_cap) {
     const int t = blockIdx.x, tid = threadIdx.x;
@@ -984,7 +1013,8 @@ __global__ void __launch_bounds__(256) topk_bits_k(const uint32_t * scores, uint
                                                    int ratio, int need_cap, const int * d_dep = nullptr) {
     const int t = blockIdx.x;
     const int complete = (pos_src.get() + (d_dep ? d_dep[t] : t) + 1) / ratio, need = min(complete, need_cap);
-    topk_bits_range<CAP>(scores + int64_t(t) * blocks, complete, 0, need, out + int64_t(t) * kTopkCap);
+    constexpr int kStride = CAP <= kTopkCap ? kTopkCap : kTopkWide;  // qsa_topk_stride(CAP), a host function
+    topk_bits_range<CAP>(scores + int64_t(t) * blocks, complete, 0, need, out + int64_t(t) * kStride);
 }
 template<int CAP>
 __global__ void __launch_bounds__(256) topk_bits_part_k(const uint32_t * scores, uint64_t * part, int blocks, QsaPosSrc pos_src,
@@ -1047,7 +1077,8 @@ __global__ void __launch_bounds__(256) topk_bits_merge_k(const uint64_t * __rest
     __syncthreads();
 
     const int k_sp = k_sp_s, grp = tid >> 4, l16 = tid & 15;
-    uint64_t * dst = out + int64_t(t) * kTopkCap;
+    constexpr int kStride = CAP <= kTopkCap ? kTopkCap : kTopkWide;  // qsa_topk_stride(CAP), a host function
+    uint64_t * dst = out + int64_t(t) * kStride;
     for (int i = grp; i < k_sp; i += 16) {
         const uint64_t x = __ldg(self + i);
         int c = 0;
@@ -1069,6 +1100,9 @@ inline void launch_topk_bits(const uint32_t * scores, uint64_t * out, int blocks
         } else if (need_cap == 513) {
             topk_bits_part_k<513><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(scores, part, blocks, pos_src, ratio, need_cap, d_dep);
             topk_bits_merge_k<513><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(part, out, pos_src, ratio, need_cap, d_dep);
+        } else if (need_cap > kTopkCap) {
+            topk_bits_part_k<kTopkWide><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(scores, part, blocks, pos_src, ratio, need_cap, d_dep);
+            topk_bits_merge_k<kTopkWide><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(part, out, pos_src, ratio, need_cap, d_dep);
         } else {
             topk_bits_part_k<kTopkCap><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(scores, part, blocks, pos_src, ratio, need_cap, d_dep);
             topk_bits_merge_k<kTopkCap><<<dim3(kTopkSplits, tokens), 256, 0, s>>>(part, out, pos_src, ratio, need_cap, d_dep);
@@ -1077,6 +1111,7 @@ inline void launch_topk_bits(const uint32_t * scores, uint64_t * out, int blocks
     }
     if (need_cap <= 512) topk_bits_k<512><<<tokens, 256, 0, s>>>(scores, out, blocks, pos_src, ratio, need_cap, d_dep);
     else if (need_cap == 513) topk_bits_k<513><<<tokens, 256, 0, s>>>(scores, out, blocks, pos_src, ratio, need_cap, d_dep);
+    else if (need_cap > kTopkCap) topk_bits_k<kTopkWide><<<tokens, 256, 0, s>>>(scores, out, blocks, pos_src, ratio, need_cap, d_dep);
     else topk_bits_k<kTopkCap><<<tokens, 256, 0, s>>>(scores, out, blocks, pos_src, ratio, need_cap, d_dep);
 }
 void qsa_score_bits_impl(const float * pooled_keys, const float * query, uint32_t * scores, int blocks, int tokens,
@@ -1128,15 +1163,17 @@ QsaBatchScratch::QsaBatchScratch(int max_queries_, int max_cells, int ratio, int
         throw std::invalid_argument("QSA batch scratch: invalid dimensions");
     // The top-k keeps kTopkCap keys per query, so a short sequence gets a scratch of that size too: without it tree drafts
     // had no path (--prompt-cache off, a 2.9K prompt: "invalid query batch") and the decode graphs were off.
-    lean = (width_cap - 1) / ratio + 1 <= kTopkCap;
-    if (lean) max_blocks = std::max(max_blocks, kTopkCap);
+    const int need = (width_cap - 1) / ratio + 1;
+    lean = need <= kTopkWide;
+    topk_stride = qsa_topk_stride(need);
+    if (lean) max_blocks = std::max(max_blocks, topk_stride);
     const size_t items = size_t(max_queries) * max_blocks;
     try {
         ck(cudaMalloc(&query, size_t(max_queries) * 4 * 128 * sizeof(float)));
         if (lean) {
             ck(cudaMalloc(&keys, items * sizeof(uint32_t)));
-            ck(cudaMalloc(&sorted, size_t(max_queries) * kTopkCap * sizeof(uint64_t)));
-            if (max_queries <= 32) ck(cudaMalloc(&topk_part, size_t(max_queries) * kTopkSplits * kTopkCap * sizeof(uint64_t)));
+            ck(cudaMalloc(&sorted, size_t(max_queries) * topk_stride * sizeof(uint64_t)));
+            if (max_queries <= 32) ck(cudaMalloc(&topk_part, size_t(max_queries) * kTopkSplits * topk_stride * sizeof(uint64_t)));
         } else {
             ck(cudaMalloc(&keys, items * sizeof(uint64_t)));
             ck(cudaMalloc(&sorted, items * sizeof(uint64_t)));
@@ -1379,6 +1416,47 @@ void QsaIndexer::append_multi(const std::vector<QsaIndexer *> & indexers, const 
     for (auto * ix : indexers)
         if (ix->rotary_ != a.rotary_ || ix->theta_ != a.theta_ || ix->epsilon_ != a.epsilon_) throw std::invalid_argument("QSA indexer: mixed batch");
     QsaRawKeyCache::append_multi(caches, raw_keys, off, tokens, key_norm, a.rotary_, a.theta_, a.epsilon_, stream);
+}
+
+void QsaRawKeyCache::append_multi_dpos(const std::vector<QsaRawKeyCache *> & caches, const float * keys, const std::vector<int> & off,
+                                       const std::vector<int> & tokens, const float * weight, int rotary, float theta, float epsilon,
+                                       const int * d_pos, const std::vector<int> & max_pos, cudaStream_t stream) {
+    if (caches.empty() || caches.size() > size_t(QsaDposSeqs::kMax) || off.size() != caches.size() ||
+        tokens.size() != caches.size() || max_pos.size() != caches.size() || !keys || !weight || !d_pos)
+        throw std::invalid_argument("QSA raw-key cache multi dpos: invalid batch");
+    const int ratio = caches[0]->ratio_, dim = caches[0]->dim_;
+    QsaDposSeqs seqs{};
+    seqs.count = int(caches.size());
+    int64_t last_pos = 0;
+    for (size_t i = 0; i < caches.size(); ++i) {
+        auto * c = caches[i];
+        if (c->ratio_ != ratio || c->dim_ != dim || rotary > dim || tokens[i] <= 0)
+            throw std::invalid_argument("QSA raw-key cache multi dpos: mixed shapes");
+        c->reserve_dpos(tokens[i], stream);
+        float * host_dev = nullptr;
+        if (c->host_raw_) ck(cudaHostGetDevicePointer(reinterpret_cast<void **>(&host_dev), c->host_raw_, 0));
+        seqs.off[i] = off[i]; seqs.n[i] = tokens[i];
+        seqs.ring[i] = c->ring_; seqs.pring[i] = c->pooled_ring_;
+        seqs.raw[i] = c->raw_; seqs.host_dev[i] = host_dev;
+        seqs.pooled[i] = c->pooled_; seqs.normalized[i] = c->normalized_;
+        last_pos = std::max(last_pos, int64_t(max_pos[i]) + tokens[i]);
+    }
+    const float2 * tab = fn_rope_positions(last_pos, rotary, theta, stream);
+    qsa_append_norm_multi_dpos_k<<<seqs.count, 256, 0, stream>>>(keys, seqs, weight, d_pos, ratio, dim, rotary, theta, epsilon, tab);
+    ck(cudaPeekAtLastError());
+    for (size_t i = 0; i < caches.size(); ++i) caches[i]->advance_dpos(tokens[i]);
+}
+
+void QsaIndexer::append_multi_dpos(const std::vector<QsaIndexer *> & indexers, const float * raw_keys, const std::vector<int> & off,
+                                   const std::vector<int> & tokens, const float * key_norm, const int * d_pos,
+                                   const std::vector<int> & max_pos, cudaStream_t stream) {
+    if (indexers.empty() || !key_norm) throw std::invalid_argument("QSA indexer: invalid batch dpos append");
+    std::vector<QsaRawKeyCache *> caches;
+    for (auto * ix : indexers) caches.push_back(&ix->keys_);
+    const QsaIndexer & a = *indexers[0];
+    for (auto * ix : indexers)
+        if (ix->rotary_ != a.rotary_ || ix->theta_ != a.theta_ || ix->epsilon_ != a.epsilon_) throw std::invalid_argument("QSA indexer: mixed batch");
+    QsaRawKeyCache::append_multi_dpos(caches, raw_keys, off, tokens, key_norm, a.rotary_, a.theta_, a.epsilon_, d_pos, max_pos, stream);
 }
 
 void QsaRawKeyCache::export_cells(int cells, float * raw, float * pooled, float * normalized, cudaStream_t stream) const {
@@ -1691,7 +1769,7 @@ QsaDeviceSelection QsaIndexer::select_batch_dpos(const float * raw_queries, cons
     const int width = scratch.width_cap;
     const int need_cap = (width - 1) / ratio_ + 1;
     if (!raw_queries || !query_norm || !d_pos || tokens <= 0 || tokens > scratch.max_queries ||
-        !scratch.lean || heads_ != 4 || dim_ != 128 || blocks <= 0 || need_cap > kTopkCap)
+        !scratch.lean || heads_ != 4 || dim_ != 128 || blocks <= 0 || need_cap > scratch.topk_stride)
         throw std::invalid_argument("QSA indexer dpos: invalid query batch");
     const float2 * tab = fn_rope_positions(int64_t(max_pos) + tokens, rotary_, theta_, stream);
     if (!tab) throw std::runtime_error("QSA indexer dpos: RoPE table unavailable inside capture");
@@ -1707,7 +1785,7 @@ QsaDeviceSelection QsaIndexer::select_batch_dpos(const float * raw_queries, cons
             keys_.normalized(), scratch.query, bits, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_);
     launch_topk_bits(bits, scratch.sorted, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_, need_cap, stream, nullptr, scratch.topk_part);
     expand_selection_batch<<<dim3((width + 255) / 256, tokens), 256, 0, stream>>>(
-        scratch.sorted, scratch.positions, scratch.valid, width, kTopkCap, QsaPosSrc{0, d_pos}, ratio_);
+        scratch.sorted, scratch.positions, scratch.valid, width, scratch.topk_stride, QsaPosSrc{0, d_pos}, ratio_);
     ck(cudaPeekAtLastError());
     return {scratch.positions, scratch.valid, width};
 }
@@ -1779,7 +1857,7 @@ QsaDeviceSelection QsaIndexer::select_batch_tree_dpos(const float * raw_queries,
     const int need_cap = (width - 1) / ratio_ + 1;
     if (!raw_queries || !query_norm || !raw_keys_saved || !d_pos || !d_dep || !d_par || !key_norm ||
         tokens <= 0 || tokens > 16 || tokens > scratch.max_queries || !scratch.lean || heads_ != 4 || dim_ != 128 ||
-        blocks <= 0 || need_cap > kTopkCap)
+        blocks <= 0 || need_cap > scratch.topk_stride)
         throw std::invalid_argument("QSA indexer tree dpos: invalid query batch");
     const float2 * tab = fn_rope_positions(int64_t(max_pos) + tokens, rotary_, theta_, stream);
     if (!tab) throw std::runtime_error("QSA indexer tree dpos: RoPE table unavailable inside capture");
@@ -1798,7 +1876,7 @@ QsaDeviceSelection QsaIndexer::select_batch_tree_dpos(const float * raw_queries,
         keys_.ring(), rotary_, epsilon_);
     launch_topk_bits(bits, scratch.sorted, blocks, tokens, QsaPosSrc{0, d_pos}, ratio_, need_cap, stream, d_dep, scratch.topk_part);
     expand_selection_batch<<<dim3((width + 255) / 256, tokens), 256, 0, stream>>>(
-        scratch.sorted, scratch.positions, scratch.valid, width, kTopkCap, QsaPosSrc{0, d_pos}, ratio_, d_dep, d_par);
+        scratch.sorted, scratch.positions, scratch.valid, width, scratch.topk_stride, QsaPosSrc{0, d_pos}, ratio_, d_dep, d_par);
     ck(cudaPeekAtLastError());
     return {scratch.positions, scratch.valid, width};
 }

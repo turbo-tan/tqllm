@@ -417,7 +417,259 @@ __global__ void fn_attention_split_gqa_k(const float * __restrict__ q, const __n
     }
 }
 
+// Vectorized coalesced uint4 GQA-8 split-K online-softmax kernel (dim == 256, gqa % 8 == 0, 1 warp/head, 8 KB SMEM).
+// MODE 0: static pos; 1: d_pos; 2: tree d_pos+d_par; 3: multi-seq AttnSeqs (optional d_pos).
+template <int MODE>
+__global__ void __launch_bounds__(256, 4) fn_attention_split_gqa8_k(
+    const float * __restrict__ q, const __nv_bfloat16 * __restrict__ k, const __nv_bfloat16 * __restrict__ v,
+    const AttnSeqs seqs, float * __restrict__ part, int heads, int kvheads, int n, int pos,
+    const int * d_pos, const int * d_par, int chunk, int splits) {
+    const int gqa = heads / kvheads, groups = gqa >> 3;
+    const int kh = int(blockIdx.x) / groups, head = kh * gqa + (int(blockIdx.x) % groups) * 8;
+    const int tok = int(blockIdx.y), split = int(blockIdx.z);
+    const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
+    const int my_head = head + warp;
+    __shared__ int path[kTreeMaxN], plen_s;
+    if constexpr (MODE == 2) {
+        if (tid == 0) {
+            int tmp[kTreeMaxN], plen = 0;
+            for (int a = tok; a >= 0 && plen < kTreeMaxN; a = d_par[a]) tmp[plen++] = a;
+            for (int i = 0; i < plen; ++i) path[i] = tmp[plen - 1 - i];
+            plen_s = plen;
+        }
+        __syncthreads();
+    }
+    const __nv_bfloat16 * k_ptr = k;
+    const __nv_bfloat16 * v_ptr = v;
+    int base_pos = pos;
+    int count = 0;
+    if constexpr (MODE == 0) {
+        count = pos + tok + 1;
+    } else if constexpr (MODE == 1) {
+        base_pos = *d_pos;
+        count = base_pos + tok + 1;
+    } else if constexpr (MODE == 2) {
+        base_pos = *d_pos;
+        count = base_pos + plen_s;
+    } else {
+        int si = 0;
+        while (si + 1 < seqs.count && tok >= seqs.off[si + 1]) ++si;
+        base_pos = seqs.d_pos ? seqs.d_pos[si] : seqs.pos[si];
+        count = base_pos + (tok - seqs.off[si]) + 1;
+        k_ptr = seqs.k[si];
+        v_ptr = seqs.v[si];
+    }
+    const int begin = split * chunk;
+    const int end = min(count, begin + chunk);
+    float * out_p = part + ((int64_t(tok) * heads + my_head) * splits + split) * (256 + 2);
+    if (begin >= end) {
+        if (lane == 0) { out_p[256] = -INFINITY; out_p[257] = 0.f; }
+        return;
+    }
+    const float4 * q4 = reinterpret_cast<const float4 *>(q + (int64_t(tok) * heads + my_head) * 256);
+    const float4 qa = __ldg(q4 + lane * 2), qb = __ldg(q4 + lane * 2 + 1);
+    const float qr[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+    __shared__ __align__(16) __nv_bfloat16 sk[8][256], sv[8][256];
+    float m_val = -INFINITY, l_val = 0.f, acc[8] = {};
+    constexpr float scale = 1.f / 16.f;
+    for (int k0 = begin; k0 < end; k0 += 8) {
+        const int n_tile = min(8, end - k0);
+        if (warp < n_tile) {
+            const int kl = k0 + warp;
+            const int slot = (MODE == 2 && kl >= base_pos) ? (base_pos + path[kl - base_pos]) : kl;
+            const int64_t kv_off = (int64_t(slot) * kvheads + kh) * 256;
+            reinterpret_cast<uint4 *>(sk[warp])[lane] = __ldg(reinterpret_cast<const uint4 *>(k_ptr + kv_off) + lane);
+            reinterpret_cast<uint4 *>(sv[warp])[lane] = __ldg(reinterpret_cast<const uint4 *>(v_ptr + kv_off) + lane);
+        }
+        __syncthreads();
+        float sc[8];
+        float m_tile = -INFINITY;
+        for (int r = 0; r < n_tile; ++r) {
+            const uint4 ku = reinterpret_cast<const uint4 *>(sk[r])[lane];
+            const __nv_bfloat162 * kb2 = reinterpret_cast<const __nv_bfloat162 *>(&ku);
+            float dot = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 kf = __bfloat1622float2(kb2[i]);
+                dot += qr[2 * i] * kf.x + qr[2 * i + 1] * kf.y;
+            }
+            for (int st = 16; st; st >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, st);
+            sc[r] = dot * scale;
+            m_tile = fmaxf(m_tile, sc[r]);
+        }
+        const float m_new = fmaxf(m_val, m_tile);
+        const float alpha = (m_val == -INFINITY) ? 0.f : expf(m_val - m_new);
+        l_val *= alpha;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[j] *= alpha;
+        m_val = m_new;
+        for (int r = 0; r < n_tile; ++r) {
+            const float p = expf(sc[r] - m_new);
+            l_val += p;
+            const uint4 vu = reinterpret_cast<const uint4 *>(sv[r])[lane];
+            const __nv_bfloat162 * vb2 = reinterpret_cast<const __nv_bfloat162 *>(&vu);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 vf = __bfloat1622float2(vb2[i]);
+                acc[2 * i] = fmaf(p, vf.x, acc[2 * i]);
+                acc[2 * i + 1] = fmaf(p, vf.y, acc[2 * i + 1]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) out_p[lane * 8 + j] = acc[j];
+    if (lane == 0) { out_p[256] = m_val; out_p[257] = l_val; }
+}
+
+__global__ void fn_attention_prep_multi_dpos_k(const float * qg, const float * k, const float * v, const float * qw, const float * kw,
+                                               float * q, const AttnPrepSeqs seqs, __nv_bfloat16 * kc_lin, __nv_bfloat16 * vc_lin,
+                                               const float2 * tab, int heads, int kvheads, int dim, int total_n, int rotary,
+                                               float eps, bool cache_linear) {
+    const int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x & 31, qrows = heads * total_n;
+    if (row >= qrows + kvheads * total_n) return;
+    const bool is_q = row < qrows;
+    const int r = is_q ? row : row - qrows, hs = is_q ? heads : kvheads, head = r % hs, token = r / hs;
+    int sq = 0;
+    while (sq + 1 < seqs.count && token >= seqs.off[sq + 1]) ++sq;
+    const int local_t = token - seqs.off[sq];
+    const int pos = seqs.d_pos ? seqs.d_pos[sq] : seqs.pos[sq];
+    const float * src = is_q ? qg + (int64_t(token) * heads + head) * dim * 2 : k + (int64_t(token) * kvheads + head) * dim;
+    const float * weight = is_q ? qw : kw;
+    float ss = 0.f;
+    for (int d = lane; d < dim; d += 32) ss += src[d] * src[d];
+    for (int step = 16; step; step >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, step);
+    const float inv = rsqrtf(ss / dim + eps);
+    const int half = rotary / 2;
+    const float2 * tab_p = tab + int64_t(pos) * half;
+    __nv_bfloat16 * kc_p = cache_linear ? kc_lin : seqs.k[sq] + int64_t(pos) * kvheads * dim;
+    __nv_bfloat16 * vc_p = cache_linear ? vc_lin : seqs.v[sq] + int64_t(pos) * kvheads * dim;
+    const int k_tok = cache_linear ? token : local_t;
+    for (int d = lane; d < dim; d += 32) {
+        float val = __fmul_rn(__fmul_rn(src[d], inv), weight[d]);
+        if (d < rotary) {
+            const float2 cs = tab_p[int64_t(local_t) * half + d % half];
+            const float cosine = cs.x, sine = cs.y;
+            const float other = __fmul_rn(__fmul_rn(src[d < half ? d + half : d - half], inv), weight[d < half ? d + half : d - half]);
+            val = d < half ? val * cosine - other * sine : val * cosine + other * sine;
+        }
+        if (is_q) q[int64_t(token) * heads * dim + int64_t(head) * dim + d] = val;
+        else {
+            kc_p[(int64_t(k_tok) * kvheads + head) * dim + d] = __float2bfloat16_rn(val);
+            vc_p[(int64_t(k_tok) * kvheads + head) * dim + d] = __float2bfloat16_rn(v[(int64_t(token) * kvheads + head) * dim + d]);
+        }
+    }
+}
+
+template <int BT>
+__global__ void __launch_bounds__(64) ple_conv_multi_v4_t4_k(
+    const float * __restrict__ x, const PleConvSeqs seqs, const float * __restrict__ kernel,
+    float * __restrict__ out, int channels) {
+    const int sq = int(blockIdx.z), n = seqs.n[sq], nb = (n + BT - 1) / BT;
+    if (int(blockIdx.y) > nb) return;
+    const int c4 = (blockIdx.x * 64 + threadIdx.x) * 4;
+    if (c4 >= channels) return;
+    const float * xp = x + int64_t(seqs.off[sq]) * channels;
+    const float * history = seqs.hist[sq];
+    float * outp = out + int64_t(seqs.off[sq]) * channels;
+    float * next = seqs.next[sq];
+    auto load_v4 = [&](int pos) {
+        return __ldg(reinterpret_cast<const float4 *>(
+            pos < 3 ? history + int64_t(pos) * channels + c4
+                    : xp + int64_t(pos - 3) * channels + c4));
+    };
+    if (int(blockIdx.y) == nb) {
+        for (int k = 0; k < 3; ++k)
+            *reinterpret_cast<float4 *>(next + int64_t(k) * channels + c4) = load_v4(n + k);
+        return;
+    }
+    const float4 * k4 = reinterpret_cast<const float4 *>(kernel + int64_t(c4) * 4);
+    const float4 kr0 = __ldg(&k4[0]), kr1 = __ldg(&k4[1]), kr2 = __ldg(&k4[2]), kr3 = __ldg(&k4[3]);
+    const float k00 = kr0.x, k01 = kr0.y, k02 = kr0.z, k03 = kr0.w;
+    const float k10 = kr1.x, k11 = kr1.y, k12 = kr1.z, k13 = kr1.w;
+    const float k20 = kr2.x, k21 = kr2.y, k22 = kr2.z, k23 = kr2.w;
+    const float k30 = kr3.x, k31 = kr3.y, k32 = kr3.z, k33 = kr3.w;
+    const int row0 = int(blockIdx.y) * BT;
+    float4 v0 = load_v4(row0 + 0), v1 = load_v4(row0 + 1), v2 = load_v4(row0 + 2);
+#pragma unroll
+    for (int t = 0; t < BT; ++t) {
+        const int row = row0 + t;
+        if (row >= n) break;
+        const float4 v3 = load_v4(row + 3);
+        float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+        s.x = __fadd_rn(s.x, __fmul_rn(v0.x, k00)); s.x = __fadd_rn(s.x, __fmul_rn(v1.x, k01)); s.x = __fadd_rn(s.x, __fmul_rn(v2.x, k02)); s.x = __fadd_rn(s.x, __fmul_rn(v3.x, k03));
+        s.y = __fadd_rn(s.y, __fmul_rn(v0.y, k10)); s.y = __fadd_rn(s.y, __fmul_rn(v1.y, k11)); s.y = __fadd_rn(s.y, __fmul_rn(v2.y, k12)); s.y = __fadd_rn(s.y, __fmul_rn(v3.y, k13));
+        s.z = __fadd_rn(s.z, __fmul_rn(v0.z, k20)); s.z = __fadd_rn(s.z, __fmul_rn(v1.z, k21)); s.z = __fadd_rn(s.z, __fmul_rn(v2.z, k22)); s.z = __fadd_rn(s.z, __fmul_rn(v3.z, k23));
+        s.w = __fadd_rn(s.w, __fmul_rn(v0.w, k30)); s.w = __fadd_rn(s.w, __fmul_rn(v1.w, k31)); s.w = __fadd_rn(s.w, __fmul_rn(v2.w, k32)); s.w = __fadd_rn(s.w, __fmul_rn(v3.w, k33));
+        *reinterpret_cast<float4 *>(outp + int64_t(row) * channels + c4) = make_float4(
+            s.x / (1.f + expf(-s.x)), s.y / (1.f + expf(-s.y)),
+            s.z / (1.f + expf(-s.z)), s.w / (1.f + expf(-s.w)));
+        v0 = v1; v1 = v2; v2 = v3;
+    }
+}
+
 }  // namespace
+
+bool fn_attention_prep_multi_dpos(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight,
+                                  float * q, const AttnPrepSeqs & seqs, __nv_bfloat16 * k_lin, __nv_bfloat16 * v_lin,
+                                  int heads, int kvheads, int dim, int rotary, float theta, float eps, cudaStream_t s, bool cache_linear) {
+    if (seqs.count <= 0 || seqs.count > AttnPrepSeqs::kMax || heads <= 0 || kvheads <= 0 || dim <= 0 ||
+        rotary < 2 || rotary > dim || rotary % 2 || !std::isfinite(theta) || theta <= 0.f || !std::isfinite(eps) || eps <= 0.f ||
+        !qg || !k || !v || !q_weight || !k_weight || !q)
+        throw std::invalid_argument("Flash-Next attention prep multi dpos: invalid shape or pointer");
+    if (cache_linear && (!k_lin || !v_lin)) throw std::invalid_argument("Flash-Next attention prep multi dpos: null linear KV");
+    int total_n = 0;
+    int64_t last_pos = 0;
+    for (int i = 0; i < seqs.count; ++i) {
+        if (!cache_linear && (!seqs.k[i] || !seqs.v[i])) throw std::invalid_argument("Flash-Next attention prep multi dpos: null KV");
+        total_n += seqs.n[i];
+        last_pos = std::max(last_pos, int64_t(seqs.pos[i]) + seqs.n[i] - 1);
+    }
+    if (total_n <= 0) return true;
+    const float2 * tab = fn_rope_positions(last_pos, rotary, theta, s);
+    if (!tab) return false;
+    const int rows = (heads + kvheads) * total_n;
+    fn_attention_prep_multi_dpos_k<<<(rows + 7) / 8, 256, 0, s>>>(qg, k, v, q_weight, k_weight, q, seqs, k_lin, v_lin, tab,
+                                                                   heads, kvheads, dim, total_n, rotary, eps, cache_linear);
+    return true;
+}
+
+void fn_attention_split_gqa8(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
+                             int heads, int kvheads, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s) {
+    const int gx = kvheads * ((heads / kvheads) >> 3);
+    const AttnSeqs empty{};
+    if (d_pos)
+        fn_attention_split_gqa8_k<1><<<dim3(gx, n, splits), 256, 0, s>>>(q, k, v, empty, part, heads, kvheads, n, 0, d_pos, nullptr, chunk, splits);
+    else
+        fn_attention_split_gqa8_k<0><<<dim3(gx, n, splits), 256, 0, s>>>(q, k, v, empty, part, heads, kvheads, n, pos, nullptr, nullptr, chunk, splits);
+}
+
+bool fn_attention_split_gqa8_multi(const float * q, const AttnSeqs & seqs, float * part, int heads, int kvheads,
+                                   int dim, int n, int chunk, int splits, cudaStream_t s) {
+    if (dim != 256 || ((heads / kvheads) % 8) != 0) return false;
+    for (int i = 0; i < seqs.count; ++i)
+        if (((uintptr_t(seqs.k[i]) | uintptr_t(seqs.v[i])) & 15) != 0) return false;
+    const int gx = kvheads * ((heads / kvheads) >> 3);
+    fn_attention_split_gqa8_k<3><<<dim3(gx, n, splits), 256, 0, s>>>(q, nullptr, nullptr, seqs, part, heads, kvheads, n, 0, nullptr, nullptr, chunk, splits);
+    return true;
+}
+
+void ple_conv_multi(const float * x, const PleConvSeqs & seqs, const float * kernel, float * out,
+                    int channels, int taps, int dilation, cudaStream_t s) {
+    if (seqs.count <= 0 || seqs.count > PleConvSeqs::kMax || channels <= 0 || (channels & 3) || taps != 4 || dilation != 1 ||
+        !x || !kernel || !out || (reinterpret_cast<uintptr_t>(x) & 15) || (reinterpret_cast<uintptr_t>(out) & 15))
+        throw std::invalid_argument("PLE multi conv: invalid shape or alignment");
+    int max_nb = 0;
+    for (int i = 0; i < seqs.count; ++i) {
+        if (seqs.n[i] <= 0 || !seqs.hist[i] || !seqs.next[i] || seqs.hist[i] == seqs.next[i] ||
+            (reinterpret_cast<uintptr_t>(seqs.hist[i]) & 15) || (reinterpret_cast<uintptr_t>(seqs.next[i]) & 15))
+            throw std::invalid_argument("PLE multi conv: invalid sequence descriptor");
+        max_nb = std::max(max_nb, (seqs.n[i] + 15) / 16);
+    }
+    if (max_nb + 1 > 65535) throw std::invalid_argument("PLE multi conv: too many blocks");
+    ple_conv_multi_v4_t4_k<16><<<dim3(unsigned((channels / 4 + 63) / 64), unsigned(max_nb + 1), unsigned(seqs.count)), 64, 0, s>>>(
+        x, seqs, kernel, out, channels);
+}
 
 void ple_conv_tree(const float * x, const float * history, const float * kernel, const int * d_par, float * out,
                    int channels, int tokens, int taps, int dilation, cudaStream_t s) {
@@ -483,7 +735,11 @@ void fn_dense_attention_tree(const float * q, const __nv_bfloat16 * k, const __n
         n <= 0 || n > kTreeMaxN || !d_pos || !d_par || max_pos < 0 || !q || !k || !v || !out || out == q || !workspace)
         throw std::invalid_argument("Flash-Next dense attention tree: invalid shape or workspace");
     const int chunk = 128, splits = (max_pos + n + chunk - 1) / chunk, gqa = heads / kvheads;
-    if ((gqa % 4) == 0) {
+    if (dim == 256 && (gqa % 8) == 0 && ((uintptr_t(k) | uintptr_t(v)) & 15) == 0) {
+        const AttnSeqs empty{};
+        fn_attention_split_gqa8_k<2><<<dim3(kvheads * (gqa / 8), n, splits), 256, 0, s>>>(
+            q, k, v, empty, workspace, heads, kvheads, n, 0, d_pos, d_par, chunk, splits);
+    } else if ((gqa % 4) == 0) {
         fn_attention_split_tree_k<4><<<dim3(kvheads * (gqa / 4), n, splits), 256, (4 * chunk + 8 * dim) * sizeof(float), s>>>(
             q, k, v, workspace, heads, kvheads, dim, n, d_pos, d_par, chunk, splits);
     } else if ((gqa % 2) == 0) {

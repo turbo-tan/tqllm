@@ -733,6 +733,7 @@ int main(int argc, char ** argv) {
             std::cerr << "tqserve: vision encoder " << mmproj << " (" << vis.enc->min_tokens() << ".." << vis.enc->max_tokens()
                       << " tokens per image)\n";
         }
+        engine.has_mmproj = !mmproj.empty();
 #endif
 #if defined(__GLIBC__)
         // loading allocates and frees ~17 GB of large host buffers per load (tensor reads, repacks): by default each comes

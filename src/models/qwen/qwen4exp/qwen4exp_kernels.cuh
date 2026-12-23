@@ -119,6 +119,14 @@ void ple_broadcast(const float * value, const float * gates, float * gated,
 // History is oldest-first [(kernel-1)*dilation][channels]. All buffers must be disjoint.
 void ple_conv(const float * normalized, const float * history, const float * kernel, float * out, float * next_history,
                int channels, int tokens, int kernel_size, int dilation, cudaStream_t);
+struct PleConvSeqs {
+    static constexpr int kMax = 32;
+    int count = 0, off[kMax] = {}, n[kMax] = {};
+    const float * hist[kMax] = {};
+    float * next[kMax] = {};
+};
+void ple_conv_multi(const float * normalized, const PleConvSeqs & seqs, const float * kernel, float * out,
+                    int channels, int kernel_size, int dilation, cudaStream_t);
 void ple_apply(const float * hidden, const float * gated, const float * conv, float * out, int count, cudaStream_t);
 // Packed Q/K/V [tokens][2*kheads*dim + vheads*dim]; state [vheads][value][key].
 // Inputs and state stay F32. GGUF tiles value heads; FITQ keeps the source
@@ -230,12 +238,27 @@ struct AttnSeqs {
     static constexpr int kMax = 128;
     int count = 0, off[kMax] = {}, n[kMax] = {}, pos[kMax] = {};
     const __nv_bfloat16 * k[kMax] = {}, * v[kMax] = {};
+    const int * d_pos = nullptr;
 };
+struct AttnPrepSeqs {
+    static constexpr int kMax = 128;
+    int count = 0, off[kMax] = {}, n[kMax] = {}, pos[kMax] = {};
+    __nv_bfloat16 * k[kMax] = {}, * v[kMax] = {};
+    const int * d_pos = nullptr;
+};
+bool fn_attention_prep_multi_dpos(const float * qg, const float * k, const float * v, const float * q_weight, const float * k_weight,
+                                  float * q, const AttnPrepSeqs & seqs, __nv_bfloat16 * k_lin, __nv_bfloat16 * v_lin,
+                                  int heads, int kvheads, int dim, int rotary, float theta, float eps, cudaStream_t s,
+                                  bool cache_linear = false);
+void fn_attention_split_gqa8(const float * q, const __nv_bfloat16 * k, const __nv_bfloat16 * v, float * part,
+                             int heads, int kvheads, int n, int pos, const int * d_pos, int chunk, int splits, cudaStream_t s);
+bool fn_attention_split_gqa8_multi(const float * q, const AttnSeqs & seqs, float * part, int heads, int kvheads,
+                                   int dim, int n, int chunk, int splits, cudaStream_t s);
 // the RoPE cosine / sine of every row (rows x rotary / 2), shared by the query and key norm / RoPE of the batch
 void fn_rope_table_multi(float2 * table, const AttnSeqs & seqs, int rotary, float theta, cudaStream_t);
-size_t fn_dense_attention_multi_workspace(int heads, int dim, const AttnSeqs & seqs);
+size_t fn_dense_attention_multi_workspace(int heads, int dim, const AttnSeqs & seqs, bool exact = true);
 void fn_dense_attention_multi(const float * query, const AttnSeqs & seqs, float * out, int heads, int kvheads, int dim,
-                              float * workspace, cudaStream_t);
+                              float * workspace, cudaStream_t, bool exact = true);
 void fn_attention_gate(float * out, const float * query_gate, int heads, int dim, int tokens, cudaStream_t, __half * out_h = nullptr);
 // Decode elementwise ops (device-resident step): routed SwiGLU BF16 -> FP16, shared SwiGLU F32, and
 // out[t] = sum_k w[t][k] * routed[t][k] + shared_w[t] * shared[t].

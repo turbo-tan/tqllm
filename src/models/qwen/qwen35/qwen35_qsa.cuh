@@ -9,6 +9,8 @@
 // of 4 token keys, RMS norm (block_norm), RoPE on the first 64 dims at the block start.
 // Positions come from device memory (dpos[0] = the block's first position, dep = node depths or null for a chain), so
 // the launches can be captured in a CUDA graph; grids depend on n and the context only.
+#include "qsa_select.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -21,8 +23,10 @@ constexpr int kQsa27Rows = (kQsa27Heads + 1) * kQsa27Dim;  // projection rows: 4
 
 int qsa27_split_point(int qpos);  // tq_split_point (common.cuh) for host code
 
-// y[i][r] = sum_j w[r0 + r][j] * x[i][j] for n rows of x [n][hidden] (hidden % 256 == 0), y [n][rows] FP32
-void qsa27_project(const __half * x, const __half * w, float * y, int r0, int rows, int n, int hidden, cudaStream_t);
+// qsa_project (qsa_select.cuh)
+inline void qsa27_project(const __half * x, const __half * w, float * y, int r0, int rows, int n, int hidden, cudaStream_t s) {
+    qsa_project(x, w, y, r0, rows, n, hidden, s);
+}
 // token keys of n rows -> tok[dpos[0] + i]: proj [n][stride], the key at column `off`
 void qsa27_token_keys(const float * proj, int stride, int off, const float * k_norm, __half * tok, const int * dpos, int n,
                       float eps, cudaStream_t);

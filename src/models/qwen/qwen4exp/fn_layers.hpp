@@ -17,6 +17,7 @@
 // layer after the batch (their sources are final once the conv ran; the saves are read only by a later step's rollback)
 struct GdnPre { const float * qkv, * z, * a, * b; float * conv = nullptr; int off = 0; tqllm_cuda::GdnSeqs * defer = nullptr;
                 tqllm_cuda::GdnFusedSeqs * fused_defer = nullptr;
+                tqllm_cuda::PleConvSeqs * conv_defer = nullptr;
                 std::vector<tqllm_cuda::ScatterItem> * copies = nullptr; };
 inline bool gdn_fused_enabled() {
     static const bool on = [] {
@@ -221,7 +222,13 @@ inline void recurrent_core(const Checkpoint & checkpoint, const float * input_p,
                                  checkpoint.gdn_grouped_heads, d_par);
         if (carry) { std::swap(carry->history, carry->history2); std::swap(carry->state, carry->state2); }
     } else {
-        if (d_par) {
+        if (pre && pre->conv_defer && carry && !d_par && !half_io && taps == 4 && (channels & 3) == 0) {
+            auto & pc = *pre->conv_defer;
+            require(pc.count < tqllm_cuda::PleConvSeqs::kMax, "GDN conv: too many sequences in one batch");
+            pc.off[pc.count] = pre->off; pc.n[pc.count] = n;
+            pc.hist[pc.count] = carry->history->p; pc.next[pc.count] = hist_out;
+            ++pc.count;
+        } else if (d_par) {
             if (half_io) tqllm_cuda::ple_conv_tree(qkvh->p, carry ? carry->history->p : history.p, conv_weights, d_par, convolved.p, channels, n, taps, 1, nullptr);
             else tqllm_cuda::ple_conv_tree(qkv.p, carry ? carry->history->p : history.p, conv_weights, d_par, convolved.p, channels, n, taps, 1, nullptr);
         } else {
@@ -595,7 +602,9 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 const int reach = pos + q0 + nb;
                 const bool host_in_reach = any_host_kv && !(carry->k->range_on_device(k_row_bytes, 0, reach) &&
                                                             carry->v->range_on_device(v_row_bytes, 0, reach));
-                const bool want_gather = any_host_kv && (nb < 32 || (!d_pos && !d_par && tqllm::flashnext::prefill_gathers(host_in_reach)));
+                const bool want_gather = tqllm::flashnext::qsa_use_host_gather(
+                    any_host_kv, nb, d_pos != nullptr, d_par != nullptr,
+                    tqllm::flashnext::prefill_gathers(host_in_reach), checkpoint.rt.block_seqs);
                 // made whenever missing, outside graph capture: a VMM buffer's unwritten tail starts on the host, so a
                 // device-position step (DFlash2 tree verify) can reach here before kv_to_host made one (null gather:
                 // segfault on TrueTok agentic, 3090, UD-IQ4_XS + DFlash2); a capture makes its gathers first (fn_step).
@@ -717,32 +726,47 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
 // Decode blocks of several sequences, every context within the indexer budget: norm / RoPE, the K/V appends, the indexer
 // keys and the attention of all sequences in one launch each instead of one per sequence. Per sequence the same operations
 // as attention_core (bit-identical); false (nothing done) when a sequence needs the per-sequence path.
-struct AttnSeg { AttentionState * carry; int off, n; };
+struct AttnSeg { AttentionState * carry; int off, n; int pos_bucket = 0; };
 inline bool attention_multi(const Checkpoint & checkpoint, const float * input_p, const std::vector<AttnSeg> & segs, int n, int layer,
-                            const AttnPre & pre, float * raw_out) {
+                            const AttnPre & pre, float * raw_out, const int * d_pos = nullptr, int sl = -1) {
     const auto & c = checkpoint.config;
     const std::string prefix = "blk." + std::to_string(layer) + ".";
     const int heads = checkpoint.attention_heads, kvheads = checkpoint.attention_kvheads, dim = checkpoint.attention_dim;
     const int top_k = 2048, ratio = 4, iheads = 4, idim = 128;  // attention_core's QSA shape
     const bool has_indexer = checkpoint.has_tensor(prefix + "indexer.k_proj.weight");
-    if (segs.size() < 2 || segs.size() > size_t(tqllm_cuda::AttnSeqs::kMax) || dim % 32 || dim > 256 ||
-        fn_kv_kind(kv_fmt(&checkpoint), true) != tqllm_cuda::QsaKvKind::Bf16 ||
-        fn_kv_kind(kv_fmt(&checkpoint), false) != tqllm_cuda::QsaKvKind::Bf16) return false;
+    const auto & kvf = sl >= 0 ? attn_kv_fmt(checkpoint, sl) : kv_fmt(&checkpoint);
+    const auto k_kind = fn_kv_kind(kvf, true), v_kind = fn_kv_kind(kvf, false);
+    const bool quant_kv = k_kind != tqllm_cuda::QsaKvKind::Bf16 || v_kind != tqllm_cuda::QsaKvKind::Bf16;
+    if (segs.size() < 2 || segs.size() > size_t(tqllm_cuda::AttnSeqs::kMax) || dim % 32 || dim > 256) return false;
+    if (quant_kv && (!(k_kind == tqllm_cuda::QsaKvKind::Q8 && (v_kind == tqllm_cuda::QsaKvKind::Q8 || v_kind == tqllm_cuda::QsaKvKind::Q4)) ||
+                     dim != 256 || !d_pos)) return false;
+    const size_t row = size_t(kvheads) * dim;
+    const size_t k_row_bytes = kvf.key_bytes(1, kvheads, dim), v_row_bytes = kvf.value_bytes(1, kvheads, dim);
+    const int sparse_from_approx = std::max(2048, checkpoint.run.qsa_from);
     int longest = 0;
     for (const auto & sg : segs) {
-        if (!sg.carry || sg.n >= 32 || (has_indexer && sg.carry->len + sg.n > top_k) ||
-            sg.carry->len + sg.n > kv_cap(*sg.carry, checkpoint.rt.kv_capacity)) return false;
-        longest = std::max(longest, sg.carry->len + sg.n);
+        if (!sg.carry || sg.n >= 32) return false;
+        const int cap = kv_cap(*sg.carry, checkpoint.rt.kv_capacity);
+        const int check_end = (d_pos && sg.pos_bucket > 0) ? sg.pos_bucket : (sg.carry->len + sg.n);
+        if ((has_indexer && check_end > top_k) || sg.carry->len + sg.n > cap || check_end > cap) return false;
+        if (quant_kv) {
+            const auto dcaps = tqllm::flashnext::dense_kv_caps(cap, sparse_from_approx);
+            if (check_end > dcaps.read_rows || sg.carry->len + sg.n > dcaps.read_rows) return false;
+            if (sg.carry->len > 0 && (!sg.carry->dense_k || !sg.carry->dense_v || check_end > sg.carry->dense_read_cap)) return false;
+        }
+        longest = std::max(longest, check_end);
     }
     if (!tqllm::flashnext::attention_multi_fits(n, heads, dim, longest)) return false;
-    const size_t row = size_t(kvheads) * dim;
-    tqllm_cuda::AttnSeqs seqs; seqs.count = int(segs.size());
+    tqllm_cuda::AttnSeqs seqs; seqs.count = int(segs.size()); seqs.d_pos = d_pos;
+    tqllm_cuda::AttnPrepSeqs pseqs; pseqs.count = int(segs.size()); pseqs.d_pos = d_pos;
+    tqllm_cuda::QsaQuantKvMulti qseqs; qseqs.count = int(segs.size()); qseqs.d_pos = d_pos;
+    std::vector<int> max_pos_vec; max_pos_vec.reserve(segs.size());
     for (size_t i = 0; i < segs.size(); ++i) {
         AttentionState & carry = *segs[i].carry;
+        const int cap = kv_cap(carry, checkpoint.rt.kv_capacity);
         if (!carry.k) {
-            const int cap = kv_cap(carry, checkpoint.rt.kv_capacity);
             // attention_core's placement: VMM where kv_vmm_pages wants it, a device share of kv_device_rows
-            PersistentAlloc keep; const size_t rb = row * sizeof(__nv_bfloat16);
+            PersistentAlloc keep;
             const size_t max_rows = std::max(size_t(cap), size_t(checkpoint.rt.kv_capacity_full));
             const size_t kv_keep = size_t(fn_kv_host_keep(checkpoint));
             const int world = checkpoint.run.split && !checkpoint.run.small_card ? int(checkpoint.run.ranges.size()) : 1;
@@ -750,29 +774,60 @@ inline bool attention_multi(const Checkpoint & checkpoint, const float * input_p
                                    tqllm::flashnext::kv_vmm_pages(tqllm::has_mma_m16n8(), max_rows, kv_keep, world,
                                                                   checkpoint.run.parallel && checkpoint.run.prompt_cache);
             const size_t dev_rows = allow_vmm ? kv_init_device_rows(checkpoint, size_t(cap), kv_keep) : size_t(cap);
-            carry.k = std::make_unique<KvBuf>(size_t(cap) * rb, max_rows * rb, allow_vmm, dev_rows * rb);
-            carry.v = std::make_unique<KvBuf>(size_t(cap) * rb, max_rows * rb, allow_vmm, dev_rows * rb);
+            carry.k = std::make_unique<KvBuf>(size_t(cap) * k_row_bytes, max_rows * k_row_bytes, allow_vmm, dev_rows * k_row_bytes);
+            carry.v = std::make_unique<KvBuf>(size_t(cap) * v_row_bytes, max_rows * v_row_bytes, allow_vmm, dev_rows * v_row_bytes);
         }
-        kv_decode_tail_to_device(carry, row * sizeof(__nv_bfloat16), row * sizeof(__nv_bfloat16), carry.len, carry.len + segs[i].n);
-        seqs.off[i] = segs[i].off; seqs.n[i] = segs[i].n; seqs.pos[i] = carry.len; seqs.k[i] = carry.k->p; seqs.v[i] = carry.v->p;
+        if (quant_kv && !carry.dense_k && carry.len < sparse_from_approx + 64) {
+            PersistentAlloc keep;
+            const auto dcaps = tqllm::flashnext::dense_kv_caps(cap, sparse_from_approx);
+            carry.dense_k = std::make_unique<Device<__nv_bfloat16>>(size_t(dcaps.alloc_rows) * row);
+            carry.dense_v = std::make_unique<Device<__nv_bfloat16>>(size_t(dcaps.alloc_rows) * row);
+            carry.dense_read_cap = dcaps.read_rows;
+            carry.dense_alloc_cap = dcaps.alloc_rows;
+        }
+        kv_decode_tail_to_device(carry, k_row_bytes, v_row_bytes, carry.len, carry.len + segs[i].n);
+        const int mp = (d_pos && segs[i].pos_bucket > 0) ? segs[i].pos_bucket : carry.len;
+        max_pos_vec.push_back(mp);
+        seqs.off[i] = segs[i].off; seqs.n[i] = segs[i].n; seqs.pos[i] = mp;
+        seqs.k[i] = quant_kv ? carry.dense_k->p : carry.k->p;
+        seqs.v[i] = quant_kv ? carry.dense_v->p : carry.v->p;
+        pseqs.off[i] = segs[i].off; pseqs.n[i] = segs[i].n; pseqs.pos[i] = mp;
+        pseqs.k[i] = carry.k->p; pseqs.v[i] = carry.v->p;
+        if (quant_kv) {
+            qseqs.off[i] = segs[i].off; qseqs.n[i] = segs[i].n; qseqs.pos[i] = mp; qseqs.dense_cap[i] = carry.dense_alloc_cap;
+            qseqs.k_dst[i] = carry.k->p; qseqs.v_dst[i] = carry.v->p;
+            qseqs.dense_k[i] = carry.dense_k->p; qseqs.dense_v[i] = carry.dense_v->p;
+        }
     }
-    Device<float> q(size_t(n) * heads * dim), kn(size_t(n) * row);
-    Device<float2> table(size_t(n) * (checkpoint.rotary / 2));
-    tqllm_cuda::fn_rope_table_multi(table.p, seqs, checkpoint.rotary, checkpoint.theta, nullptr);
-    tqllm_cuda::fn_norm_rope_table(pre.qg, checkpoint.dense_device(prefix + "attn_q_norm.weight"), q.p, table.p, heads, dim, n, checkpoint.rotary,
-                                   float(checkpoint.epsilon), true, nullptr);
-    tqllm_cuda::fn_norm_rope_table(pre.k, checkpoint.dense_device(prefix + "attn_k_norm.weight"), kn.p, table.p, kvheads, dim, n, checkpoint.rotary,
-                                   float(checkpoint.epsilon), false, nullptr);
-    Device<__nv_bfloat16> kb(kn.count), vb(kn.count);
-    tqllm_cuda::f32_to_bf16(kn.p, kb.p, kn.count, nullptr);
-    tqllm_cuda::f32_to_bf16(pre.v, vb.p, vb.count, nullptr);
-    std::vector<tqllm_cuda::ScatterItem> appends;
-    for (int i = 0; i < seqs.count; ++i) {
-        const size_t bytes = size_t(seqs.n[i]) * row * sizeof(__nv_bfloat16), at = size_t(seqs.pos[i]) * row, from = size_t(seqs.off[i]) * row;
-        appends.push_back({reinterpret_cast<const char *>(kb.p + from), reinterpret_cast<char *>(segs[size_t(i)].carry->k->p + at), bytes});
-        appends.push_back({reinterpret_cast<const char *>(vb.p + from), reinterpret_cast<char *>(segs[size_t(i)].carry->v->p + at), bytes});
+    Device<float> q(size_t(n) * heads * dim);
+    if (d_pos) {
+        Device<__nv_bfloat16> kb(quant_kv ? size_t(n) * row : 1), vb(quant_kv ? size_t(n) * row : 1);
+        tqllm_cuda::fn_attention_prep_multi_dpos(pre.qg, pre.k, pre.v, checkpoint.dense_device(prefix + "attn_q_norm.weight"),
+                                                 checkpoint.dense_device(prefix + "attn_k_norm.weight"), q.p, pseqs,
+                                                 quant_kv ? kb.p : nullptr, quant_kv ? vb.p : nullptr,
+                                                 heads, kvheads, dim, checkpoint.rotary, checkpoint.theta, float(checkpoint.epsilon),
+                                                 nullptr, quant_kv);
+        if (quant_kv)
+            tqllm_cuda::qsa_quantize_kv_multi(kb.p, vb.p, qseqs, kvheads, dim, k_kind, v_kind, nullptr);
+    } else {
+        Device<float> kn(size_t(n) * row);
+        Device<float2> table(size_t(n) * (checkpoint.rotary / 2));
+        tqllm_cuda::fn_rope_table_multi(table.p, seqs, checkpoint.rotary, checkpoint.theta, nullptr);
+        tqllm_cuda::fn_norm_rope_table(pre.qg, checkpoint.dense_device(prefix + "attn_q_norm.weight"), q.p, table.p, heads, dim, n, checkpoint.rotary,
+                                       float(checkpoint.epsilon), true, nullptr);
+        tqllm_cuda::fn_norm_rope_table(pre.k, checkpoint.dense_device(prefix + "attn_k_norm.weight"), kn.p, table.p, kvheads, dim, n, checkpoint.rotary,
+                                       float(checkpoint.epsilon), false, nullptr);
+        Device<__nv_bfloat16> kb(kn.count), vb(kn.count);
+        tqllm_cuda::f32_to_bf16(kn.p, kb.p, kn.count, nullptr);
+        tqllm_cuda::f32_to_bf16(pre.v, vb.p, vb.count, nullptr);
+        std::vector<tqllm_cuda::ScatterItem> appends;
+        for (int i = 0; i < seqs.count; ++i) {
+            const size_t bytes = size_t(seqs.n[i]) * row * sizeof(__nv_bfloat16), at = size_t(segs[size_t(i)].carry->len) * row, from = size_t(seqs.off[i]) * row;
+            appends.push_back({reinterpret_cast<const char *>(kb.p + from), reinterpret_cast<char *>(segs[size_t(i)].carry->k->p + at), bytes});
+            appends.push_back({reinterpret_cast<const char *>(vb.p + from), reinterpret_cast<char *>(segs[size_t(i)].carry->v->p + at), bytes});
+        }
+        tqllm_cuda::scatter_copy(appends.data(), int(appends.size()), nullptr);
     }
-    tqllm_cuda::scatter_copy(appends.data(), int(appends.size()), nullptr);
     if (has_indexer) {
         ArenaMark scratch;
         Device<float> ik(size_t(n) * idim);
@@ -791,10 +846,11 @@ inline bool attention_multi(const Checkpoint & checkpoint, const float * input_p
             if (carry.qsa->size() > pos) carry.qsa->truncate(pos);
             ixs.push_back(carry.qsa.get()); offs.push_back(segs[i].off); ns.push_back(segs[i].n);
         }
-        tqllm_cuda::QsaIndexer::append_multi(ixs, ik.p, offs, ns, knorm, nullptr);
+        if (d_pos) tqllm_cuda::QsaIndexer::append_multi_dpos(ixs, ik.p, offs, ns, knorm, d_pos, max_pos_vec, nullptr);
+        else tqllm_cuda::QsaIndexer::append_multi(ixs, ik.p, offs, ns, knorm, nullptr);
     }
-    Device<float> ws(tqllm_cuda::fn_dense_attention_multi_workspace(heads, dim, seqs));
-    tqllm_cuda::fn_dense_attention_multi(q.p, seqs, raw_out, heads, kvheads, dim, ws.p, nullptr);
+    Device<float> ws(tqllm_cuda::fn_dense_attention_multi_workspace(heads, dim, seqs, checkpoint.run.exact));
+    tqllm_cuda::fn_dense_attention_multi(q.p, seqs, raw_out, heads, kvheads, dim, ws.p, nullptr, checkpoint.run.exact);
     for (const auto & sg : segs) sg.carry->len += sg.n;
     return true;
 }

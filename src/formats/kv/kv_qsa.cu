@@ -1498,6 +1498,49 @@ __global__ void qsa_quantize_kv_k(const __nv_bfloat16 * __restrict__ k_src, cons
 }
 
 template <QsaKvKind KKind, QsaKvKind VKind>
+__global__ void qsa_quantize_kv_multi_k(const __nv_bfloat16 * __restrict__ k_src, const __nv_bfloat16 * __restrict__ v_src,
+                                        const QsaQuantKvMulti seqs, int kv_heads) {
+    const int row = blockIdx.x, tid = threadIdx.x, b = tid >> 5, lane = tid & 31;
+    const int token = row / kv_heads, kv_head = row % kv_heads;
+    int sq = 0;
+    while (sq + 1 < seqs.count && token >= seqs.off[sq + 1]) ++sq;
+    const int local_t = token - seqs.off[sq];
+    const int pos = (seqs.d_pos ? seqs.d_pos[sq] : seqs.pos[sq]) + local_t;
+    const int64_t dst_hr = int64_t(pos) * kv_heads + kv_head;
+    const int d = b * 32 + lane;
+    auto write_side = [&](const __nv_bfloat16 * src, void * dst, __nv_bfloat16 * d_dense, int dense_cap, auto kind_tag) {
+        constexpr QsaKvKind K = decltype(kind_tag)::value;
+        const __nv_bfloat16 raw_b = src[int64_t(row) * 256 + d];
+        if (d_dense && pos < dense_cap) d_dense[dst_hr * 256 + d] = raw_b;
+        const float val = __bfloat162float(raw_b);
+        if constexpr (K == QsaKvKind::Bf16) {
+            reinterpret_cast<__nv_bfloat16 *>(dst)[dst_hr * 256 + d] = raw_b;
+        } else {
+            float amax = fabsf(val);
+            for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            if constexpr (K == QsaKvKind::Q8) {
+                const float scale = amax > 0.f ? amax / 127.f : 1.f;
+                int q = __float2int_rn(val / scale);
+                q = max(-127, min(127, q));
+                auto & out = reinterpret_cast<Q8KV256 *>(dst)[dst_hr];
+                out.q[d] = int8_t(q);
+                if (lane == 0) out.d[b] = __float2half_rn(scale);
+            } else {
+                const float scale = amax > 0.f ? amax / 7.f : 1.f;
+                int q = __float2int_rn(val / scale) + 8;
+                q = max(1, min(15, q));
+                const int partner = __shfl_xor_sync(0xffffffffu, q, 1);
+                auto & out = reinterpret_cast<Q4KV256 *>(dst)[dst_hr];
+                if ((lane & 1) == 0) out.q[b * 16 + (lane >> 1)] = uint8_t(q | (partner << 4));
+                if (lane == 0) out.d[b] = __float2half_rn(scale);
+            }
+        }
+    };
+    write_side(k_src, seqs.k_dst[sq], seqs.dense_k[sq], seqs.dense_cap[sq], std::integral_constant<QsaKvKind, KKind>{});
+    write_side(v_src, seqs.v_dst[sq], seqs.dense_v[sq], seqs.dense_cap[sq], std::integral_constant<QsaKvKind, VKind>{});
+}
+
+template <QsaKvKind KKind, QsaKvKind VKind>
 __global__ void attention_split_quant_k(const float * query, const void * keys, const void * values,
                                         const int32_t * positions, const uint8_t * valid, float * part, int width,
                                         int first_cells, int heads, int kv_heads, int dim, int splits) {
@@ -1616,6 +1659,25 @@ void qsa_quantize_kv(const __nv_bfloat16 * k_bf16, const __nv_bfloat16 * v_bf16,
         qsa_quantize_kv_k<QsaKvKind::Q8, QsaKvKind::Q4><<<rows, 256, 0, stream>>>(k_bf16, v_bf16, k_dst, v_dst, kv_heads, n, pos0, d_pos, dense_k, dense_v, dense_cap);
     } else {
         throw std::invalid_argument("QSA quantize KV: unsupported format pair");
+    }
+    ck(cudaPeekAtLastError());
+}
+
+void qsa_quantize_kv_multi(const __nv_bfloat16 * k_bf16, const __nv_bfloat16 * v_bf16, const QsaQuantKvMulti & seqs,
+                           int kv_heads, int dim, QsaKvKind k_kind, QsaKvKind v_kind, cudaStream_t stream) {
+    if (seqs.count <= 0) return;
+    if (dim != 256 || !k_bf16 || !v_bf16 || kv_heads <= 0 || seqs.count > QsaQuantKvMulti::kMax)
+        throw std::invalid_argument("QSA quantize KV multi: invalid dimensions or pointer");
+    int total_n = 0;
+    for (int i = 0; i < seqs.count; ++i) total_n += seqs.n[i];
+    if (total_n <= 0) return;
+    const int rows = kv_heads * total_n;
+    if (k_kind == QsaKvKind::Q8 && v_kind == QsaKvKind::Q8) {
+        qsa_quantize_kv_multi_k<QsaKvKind::Q8, QsaKvKind::Q8><<<rows, 256, 0, stream>>>(k_bf16, v_bf16, seqs, kv_heads);
+    } else if (k_kind == QsaKvKind::Q8 && v_kind == QsaKvKind::Q4) {
+        qsa_quantize_kv_multi_k<QsaKvKind::Q8, QsaKvKind::Q4><<<rows, 256, 0, stream>>>(k_bf16, v_bf16, seqs, kv_heads);
+    } else {
+        throw std::invalid_argument("QSA quantize KV multi: unsupported format pair");
     }
     ck(cudaPeekAtLastError());
 }

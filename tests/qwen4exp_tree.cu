@@ -128,53 +128,55 @@ void test_gdn_tree() {
 
 void test_dense_attention_tree() {
     std::mt19937 rng(303);
-    const int heads = 8, kvheads = 2, dim = 256, rot = 64;
+    const int kvheads = 2, dim = 256, rot = 64;
     const float theta = 1e6f, eps = 1e-6f;
-    for (int pos : {0, 5, 125, 259}) {
-        const int n = 8, ctx = pos + n + 8;
-        const auto par = random_tree(rng, n);
-        const auto dep = depths_of(par);
-        const auto qg = randf(rng, size_t(n) * heads * dim * 2);
-        const auto k = randf(rng, size_t(n) * kvheads * dim), v = randf(rng, size_t(n) * kvheads * dim);
-        const auto qw = randf(rng, dim, 0.5f, 1.5f), kw = randf(rng, dim, 0.5f, 1.5f);
-        const auto kc_f = randf(rng, size_t(ctx) * kvheads * dim), vc_f = randf(rng, size_t(ctx) * kvheads * dim);
-        std::vector<__nv_bfloat16> kc(kc_f.size()), vc(vc_f.size());
-        for (size_t i = 0; i < kc.size(); ++i) {
-            kc[i] = __float2bfloat16_rn(kc_f[i]);
-            vc[i] = __float2bfloat16_rn(vc_f[i]);
-        }
-        Dev<__nv_bfloat16> dkc(kc), dvc(vc);
-        Dev<float> dqg(qg), dk(k), dv(v), dqw(qw), dkw(kw), dq(size_t(n) * heads * dim), dout(size_t(n) * heads * dim);
-        Dev<int> dpos(std::vector<int>{pos}), dpar(par), ddep(dep);
-        const int dpos_max = std::max(pos, 512);
-        Dev<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, dpos_max));
-        if (!tqllm_cuda::fn_attention_prep_tree(dqg.p, dk.p, dv.p, dqw.p, dkw.p, dq.p, dkc.p, dvc.p,
-                                                heads, kvheads, dim, n, dpos.p, ddep.p, dpos_max, rot, theta, eps, nullptr))
-            throw std::runtime_error("fn_attention_prep_tree failed");
-        tqllm_cuda::fn_dense_attention_tree(dq.p, dkc.p, dvc.p, dout.p, heads, kvheads, dim, n, dpos.p, dpar.p, dpos_max, nullptr, ws.p);
-        const auto got = dout.get(size_t(n) * heads * dim);
-
-        for (int z = 0; z < n; ++z) {
-            const auto p = path_of(par, z);
-            const int m = int(p.size());
-            std::vector<float> qgp(size_t(m) * heads * dim * 2), kp(size_t(m) * kvheads * dim), vp(size_t(m) * kvheads * dim);
-            for (int i = 0; i < m; ++i) {
-                const int node = p[size_t(i)];
-                std::memcpy(&qgp[size_t(i) * heads * dim * 2], &qg[size_t(node) * heads * dim * 2], size_t(heads * dim * 2) * 4);
-                std::memcpy(&kp[size_t(i) * kvheads * dim], &k[size_t(node) * kvheads * dim], size_t(kvheads * dim) * 4);
-                std::memcpy(&vp[size_t(i) * kvheads * dim], &v[size_t(node) * kvheads * dim], size_t(kvheads * dim) * 4);
+    for (int heads : {8, 16}) {
+        for (int pos : {0, 5, 125, 259}) {
+            const int n = 8, ctx = pos + n + 8;
+            const auto par = random_tree(rng, n);
+            const auto dep = depths_of(par);
+            const auto qg = randf(rng, size_t(n) * heads * dim * 2);
+            const auto k = randf(rng, size_t(n) * kvheads * dim), v = randf(rng, size_t(n) * kvheads * dim);
+            const auto qw = randf(rng, dim, 0.5f, 1.5f), kw = randf(rng, dim, 0.5f, 1.5f);
+            const auto kc_f = randf(rng, size_t(ctx) * kvheads * dim), vc_f = randf(rng, size_t(ctx) * kvheads * dim);
+            std::vector<__nv_bfloat16> kc(kc_f.size()), vc(vc_f.size());
+            for (size_t i = 0; i < kc.size(); ++i) {
+                kc[i] = __float2bfloat16_rn(kc_f[i]);
+                vc[i] = __float2bfloat16_rn(vc_f[i]);
             }
-            Dev<__nv_bfloat16> dkcp(kc), dvcp(vc);
-            Dev<float> dqgp(qgp), dkp(kp), dvp(vp), dqp(size_t(m) * heads * dim), drout(size_t(m) * heads * dim);
-            Dev<float> wsp(tqllm_cuda::fn_dense_attention_workspace(heads, dim, m, pos));
-            if (!tqllm_cuda::fn_attention_prep(dqgp.p, dkp.p, dvp.p, dqw.p, dkw.p, dqp.p,
-                                               dkcp.p + size_t(pos) * kvheads * dim, dvcp.p + size_t(pos) * kvheads * dim,
-                                               heads, kvheads, dim, m, pos, rot, theta, eps, nullptr))
-                throw std::runtime_error("fn_attention_prep failed");
-            tqllm_cuda::fn_dense_attention(dqp.p, dkcp.p, dvcp.p, drout.p, heads, kvheads, dim, m, pos, nullptr, wsp.p);
-            const auto ref = drout.get(size_t(m) * heads * dim);
-            if (std::memcmp(&got[size_t(z) * heads * dim], &ref[size_t(m - 1) * heads * dim], size_t(heads * dim) * 4) != 0)
-                throw std::runtime_error("dense attention tree mismatch at pos=" + std::to_string(pos));
+            Dev<__nv_bfloat16> dkc(kc), dvc(vc);
+            Dev<float> dqg(qg), dk(k), dv(v), dqw(qw), dkw(kw), dq(size_t(n) * heads * dim), dout(size_t(n) * heads * dim);
+            Dev<int> dpos(std::vector<int>{pos}), dpar(par), ddep(dep);
+            const int dpos_max = std::max(pos, 512);
+            Dev<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, dpos_max));
+            if (!tqllm_cuda::fn_attention_prep_tree(dqg.p, dk.p, dv.p, dqw.p, dkw.p, dq.p, dkc.p, dvc.p,
+                                                    heads, kvheads, dim, n, dpos.p, ddep.p, dpos_max, rot, theta, eps, nullptr))
+                throw std::runtime_error("fn_attention_prep_tree failed");
+            tqllm_cuda::fn_dense_attention_tree(dq.p, dkc.p, dvc.p, dout.p, heads, kvheads, dim, n, dpos.p, dpar.p, dpos_max, nullptr, ws.p);
+            const auto got = dout.get(size_t(n) * heads * dim);
+
+            for (int z = 0; z < n; ++z) {
+                const auto p = path_of(par, z);
+                const int m = int(p.size());
+                std::vector<float> qgp(size_t(m) * heads * dim * 2), kp(size_t(m) * kvheads * dim), vp(size_t(m) * kvheads * dim);
+                for (int i = 0; i < m; ++i) {
+                    const int node = p[size_t(i)];
+                    std::memcpy(&qgp[size_t(i) * heads * dim * 2], &qg[size_t(node) * heads * dim * 2], size_t(heads * dim * 2) * 4);
+                    std::memcpy(&kp[size_t(i) * kvheads * dim], &k[size_t(node) * kvheads * dim], size_t(kvheads * dim) * 4);
+                    std::memcpy(&vp[size_t(i) * kvheads * dim], &v[size_t(node) * kvheads * dim], size_t(kvheads * dim) * 4);
+                }
+                Dev<__nv_bfloat16> dkcp(kc), dvcp(vc);
+                Dev<float> dqgp(qgp), dkp(kp), dvp(vp), dqp(size_t(m) * heads * dim), drout(size_t(m) * heads * dim);
+                Dev<float> wsp(tqllm_cuda::fn_dense_attention_workspace(heads, dim, m, pos));
+                if (!tqllm_cuda::fn_attention_prep(dqgp.p, dkp.p, dvp.p, dqw.p, dkw.p, dqp.p,
+                                                   dkcp.p + size_t(pos) * kvheads * dim, dvcp.p + size_t(pos) * kvheads * dim,
+                                                   heads, kvheads, dim, m, pos, rot, theta, eps, nullptr))
+                    throw std::runtime_error("fn_attention_prep failed");
+                tqllm_cuda::fn_dense_attention(dqp.p, dkcp.p, dvcp.p, drout.p, heads, kvheads, dim, m, pos, nullptr, wsp.p);
+                const auto ref = drout.get(size_t(m) * heads * dim);
+                if (std::memcmp(&got[size_t(z) * heads * dim], &ref[size_t(m - 1) * heads * dim], size_t(heads * dim) * 4) != 0)
+                    throw std::runtime_error("dense attention tree mismatch at heads=" + std::to_string(heads) + " pos=" + std::to_string(pos));
+            }
         }
     }
     std::printf("dense_attention_tree: PASS\n");
@@ -502,11 +504,49 @@ void test_accept_tree_dense_kv_bounds() {
     std::printf("accept_tree_dense_kv_bounds: PASS (chain parity at pos0=2100, canary clean at 2111/2112/2120)\n");
 }
 
+void test_ple_conv_multi() {
+    std::mt19937 rng(303);
+    const int ch = 256, taps = 4, dilation = 1, hist = 3;
+    const int ns[] = {1, 5, 16, 20};
+    int tot = 0; for (int k : ns) tot += k;
+    const auto x = randf(rng, size_t(tot) * ch);
+    const auto kern = randf(rng, size_t(ch) * taps, -0.5f, 0.5f);
+    std::vector<std::vector<float>> hists(4);
+    for (int s = 0; s < 4; ++s) hists[size_t(s)] = randf(rng, size_t(hist) * ch);
+    Dev<float> dx(x), dk(kern), dout_m(size_t(tot) * ch), dout_s(size_t(tot) * ch);
+    std::vector<std::unique_ptr<Dev<float>>> dhist, dnext_m, dnext_s;
+    tqllm_cuda::PleConvSeqs seqs;
+    seqs.count = 4;
+    int off = 0;
+    for (int s = 0; s < 4; ++s) {
+        dhist.push_back(std::make_unique<Dev<float>>(hists[size_t(s)]));
+        dnext_m.push_back(std::make_unique<Dev<float>>(size_t(hist) * ch));
+        dnext_s.push_back(std::make_unique<Dev<float>>(size_t(hist) * ch));
+        seqs.off[s] = off; seqs.n[s] = ns[s];
+        seqs.hist[s] = dhist.back()->p; seqs.next[s] = dnext_m.back()->p;
+        tqllm_cuda::ple_conv(dx.p + size_t(off) * ch, dhist.back()->p, dk.p,
+                             dout_s.p + size_t(off) * ch, dnext_s.back()->p, ch, ns[s], taps, dilation, nullptr);
+        off += ns[s];
+    }
+    tqllm_cuda::ple_conv_multi(dx.p, seqs, dk.p, dout_m.p, ch, taps, dilation, nullptr);
+    ck(cudaDeviceSynchronize());
+    const auto gm = dout_m.get(size_t(tot) * ch), gs = dout_s.get(size_t(tot) * ch);
+    if (std::memcmp(gm.data(), gs.data(), gm.size() * sizeof(float)) != 0)
+        throw std::runtime_error("ple_conv_multi output mismatch vs serial");
+    for (int s = 0; s < 4; ++s) {
+        const auto nm = dnext_m[size_t(s)]->get(size_t(hist) * ch), ns_v = dnext_s[size_t(s)]->get(size_t(hist) * ch);
+        if (std::memcmp(nm.data(), ns_v.data(), nm.size() * sizeof(float)) != 0)
+            throw std::runtime_error("ple_conv_multi next history mismatch vs serial");
+    }
+    std::printf("ple_conv_multi: PASS\n");
+}
+
 }  // namespace
 
 int main() {
     test_ple_history_tree();
     test_ple_conv_tree();
+    test_ple_conv_multi();
     test_gdn_tree();
     test_gdn_fused();
     test_dense_attention_tree();

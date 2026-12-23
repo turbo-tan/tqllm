@@ -1,4 +1,5 @@
 // In-process multi-GPU layer split planning, KV bit-width parsing, and cross-GPU activation/feature transfers for MuseEngine.
+#include "debug.hpp"
 #include "device_free_cuda.hpp"
 #include "muse_engine.hpp"
 
@@ -154,6 +155,21 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         draft_est_bytes = (fs > 0 ? fs : (2560ULL << 20)) + (512ULL << 20);
     }
 
+    // --qsa-from runs on one GPU with one slot (qsa_open)
+    uint64_t qsa_bytes = 0;
+    if (qsa_from_opt_ > 0 && slots_ == 1 && !split_tp_ && hp.n_embd_head_k == 128) {
+        const char * side = debug_cstr("muse_qsa");
+        const bool in_side_file = side && *side;
+        bool in_model = false;
+        for (const auto & kv : f.tensors) in_model = in_model || kv.first.find(".indexer.") != std::string::npos;
+        if (in_side_file || in_model) {
+            const uint64_t row_bytes = kv_plane_bytes_per_pos(k_bits_, hp.n_head_kv, hp.n_embd_head_k) +
+                                       kv_plane_bytes_per_pos(v_bits_, hp.n_head_kv, hp.n_embd_head_k);
+            qsa_bytes = muse_qsa_plan_bytes(n_global_layers, context_, row_bytes, kMaxVerifyN, MuseQsaRule{}.width());
+            if (in_side_file) qsa_bytes += uint64_t(n_global_layers) * 640ull * hp.n_embd * 2ull;
+        }
+    }
+
     if (split_layers_ && split_tp_) {
         throw std::invalid_argument("muse: --split layer and --split tp are mutually exclusive");
     }
@@ -195,9 +211,9 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
         }
         const size_t free0 = tqllm::driver_free_bytes();
         const uint64_t single_need_with_embd =
-            total_layers_cost + embd_bytes + head_bytes + draft_est_bytes + (1280ULL << 20);
+            total_layers_cost + embd_bytes + head_bytes + draft_est_bytes + qsa_bytes + (1280ULL << 20);
         const uint64_t single_need_full_with_embd =
-            total_layers_cost_full + embd_bytes + head_bytes + draft_est_bytes + (1280ULL << 20);
+            total_layers_cost_full + embd_bytes + head_bytes + draft_est_bytes + qsa_bytes + (1280ULL << 20);
         uint64_t single_est_need = single_need_with_embd;
         const bool fits_single_gpu = muse_fits_vram_with_embed_host(
             embed_host_opt_, prop0.integrated != 0, prop0.canMapHostMemory != 0,
@@ -377,7 +393,7 @@ void MuseEngine::plan_devices_and_kv(const GgufFile & f, const std::string & dra
                                                    embd_bytes, need_with_embd, avail_vram);
     } else if (W == 1) {
         const uint64_t need_with_embd =
-            total_layers_cost_full + embd_bytes + head_bytes + draft_est_bytes + (1280ULL << 20);
+            total_layers_cost_full + embd_bytes + head_bytes + draft_est_bytes + qsa_bytes + (1280ULL << 20);
         embed_on_host_ = muse_should_embed_on_host(embed_host_opt_, embd_integrated, embd_can_map,
                                                    embd_bytes, need_with_embd, uint64_t(dev_free[0]));
     } else {

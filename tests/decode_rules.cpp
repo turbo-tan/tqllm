@@ -180,6 +180,30 @@ int main() {
           "not resident, 33+ sequences: plain batched decode (0 drafts)");
     check(batch_drafts(2, 3, 10, 512, 512) == 3, "2 sequences keep their drafts");
     check(batch_drafts(1, 3, 10, 10, 512) == 3, "one sequence: its own drafts");
+    check(dflash_batch_drafts(1, 7) == 7 && dflash_batch_drafts(2, 7) == 7 &&
+          dflash_batch_drafts(3, 7) == 4 && dflash_batch_drafts(4, 7) == 3 &&
+          dflash_batch_drafts(5, 7) == 2 && dflash_batch_drafts(4, 1) == 1,
+          "batched DFlash2 scales draft count up to 16 rows for 2+ sequences while keeping 7 solo");
+    check(batched_dflash_fits_after_banks(3005, 1052, 352, 584) &&
+          !batched_dflash_fits_after_banks(2701, 1646, 576, 628),
+          "batched DFlash2 stays on when post-bank free VRAM covers keep + arena + drafter and drops otherwise");
+    check(split_keep_batched_dflash({1, 1}) && !split_keep_batched_dflash({1, 0}) &&
+          !split_keep_batched_dflash({0, 1}) && !split_keep_batched_dflash({}),
+          "split_keep_batched_dflash requires every rank to agree");
+    check(!qsa_use_host_gather(true, 4, true, false, false, 4) &&
+          qsa_use_host_gather(true, 4, true, false, false, 1) &&
+          qsa_use_host_gather(true, 4, false, false, false, 4) &&
+          !qsa_use_host_gather(false, 4, true, false, false, 1),
+          "qsa_use_host_gather disables shared row cache in multi-sequence d_pos steps");
+    check(!should_load_dflash(4, true, false, true, true, false, false, true) &&
+          should_load_dflash(4, true, false, true, true, false, false, false) &&
+          should_load_dflash(1, true, false, true, true, false, false, true),
+          "multi-slot skips auto DFlash2 when --mmproj is active so images stay served");
+    check(decode_arena_row_mb(size_t(24) << 30, 34) == 14 &&
+          decode_arena_row_mb(size_t(16) << 30, 34) == 14 &&
+          decode_arena_row_mb(size_t(48) << 30, 34) == 34 &&
+          decode_arena_row_mb(0, 34) == 34,
+          "decode_arena_row_mb uses 14 MB/row on <= 25 GiB cards and keeps 34 MB/row on larger cards");
     {
         const auto s0 = dfl_capture_slice(0, 16384, 129115, 2176, 2176);
         const auto s1 = dfl_capture_slice(0, 1000, 3176, 2176, 2176);
@@ -1398,6 +1422,11 @@ int main() {
               decode_pos_bucket(5000, 262144, true) == 32768 &&
               decode_pos_bucket(70000, 262144, true) == 262144,
               "position buckets: 4 coarse buckets across 0..262144");
+        check(decode_pos_bucket_multi(45, 262144, false) == 512 && decode_pos_bucket_multi(513, 262144, false) == 1024 &&
+              decode_pos_bucket_multi(5000, 262144, true) == 32768,
+              "multi position buckets: 512 bucket before 1024");
+        check(full_step_graph_min_free_bytes() == bank_tier_keep_bytes(false, true) / 2,
+              "full_step_graph_min_free_bytes derives from bank_tier_keep_bytes");
         check(decode_pos_bucket(5000, 8192, true) == 8192 && decode_pos_bucket(300, 256, false) == 256,
               "position buckets: capped by the capacity");
         {

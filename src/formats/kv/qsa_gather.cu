@@ -1,5 +1,5 @@
 // QsaGather (qsa_select.cuh): selected K/V rows copied into one compact device buffer before QSA attention when part
-// of the K/V lives in host memory; split from qsa_select.cu (file size limit)
+// of the K/V lives in host memory, the plain row gather and the indexer projection; split from qsa_select.cu (file size limit)
 #include "qsa_select.cuh"
 #include <cub/device/device_scan.cuh>
 #include <climits>
@@ -15,7 +15,52 @@ void ck(cudaError_t e, int line = __builtin_LINE()) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(cudaGetErrorString(e)) + " (qsa_gather.cu:" + std::to_string(line) + ")");
 }
 
+// one warp per (row, output): a lane sums its 8 columns of every 256 in order, then a fixed warp reduction
+__global__ void project_k(const __half * x, const __half * w, float * y, int r0, int rows, int hidden) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int r = blockIdx.x * (blockDim.x / 32) + warp, i = blockIdx.y;
+    if (r >= rows) return;
+    const uint4 * xr = reinterpret_cast<const uint4 *>(x + int64_t(i) * hidden) + lane;
+    const uint4 * wr = reinterpret_cast<const uint4 *>(w + int64_t(r0 + r) * hidden) + lane;
+    float s = 0.f;
+    for (int j = 0; j < hidden / 256; ++j) {
+        const uint4 xv = xr[j * 32], wv = wr[j * 32];
+        const __half * xh = reinterpret_cast<const __half *>(&xv), * wh = reinterpret_cast<const __half *>(&wv);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) s = fmaf(__half2float(wh[e]), __half2float(xh[e]), s);
+    }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) y[int64_t(i) * rows + r] = s;
+}
+
+template <class Word>
+__global__ void gather_plane_k(const Word * __restrict__ plane, const int32_t * __restrict__ positions, Word * __restrict__ out,
+                               int64_t words, int row_words) {
+    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < words) out[i] = plane[int64_t(positions[i / row_words]) * row_words + i % row_words];
+}
+template <class Word>
+void launch_gather_plane(const void * plane, const int32_t * positions, int count, int row_bytes, void * out, cudaStream_t stream) {
+    const int row_words = row_bytes / int(sizeof(Word));
+    const int64_t words = int64_t(count) * row_words;
+    gather_plane_k<<<unsigned((words + 255) / 256), 256, 0, stream>>>(static_cast<const Word *>(plane), positions,
+                                                                      static_cast<Word *>(out), words, row_words);
+}
 }  // namespace
+void qsa_project(const __half * x, const __half * w, float * y, int r0, int rows, int n, int hidden, cudaStream_t stream) {
+    if (!x || !w || !y || rows <= 0 || n <= 0 || hidden <= 0 || hidden % 256)
+        throw std::invalid_argument("QSA projection: hidden size must be a multiple of 256");
+    project_k<<<dim3(unsigned((rows + 7) / 8), unsigned(n)), 256, 0, stream>>>(x, w, y, r0, rows, hidden);
+    ck(cudaPeekAtLastError());
+}
+void qsa_gather_rows(const void * plane, const int32_t * positions, int count, int row_bytes, void * out, cudaStream_t stream) {
+    if (!plane || !positions || !out || count <= 0 || row_bytes <= 0 || row_bytes % 8)
+        throw std::invalid_argument("QSA row gather: invalid plane or row size");
+    if (row_bytes % 16 == 0) launch_gather_plane<uint4>(plane, positions, count, row_bytes, out, stream);
+    else launch_gather_plane<uint2>(plane, positions, count, row_bytes, out, stream);
+    ck(cudaPeekAtLastError());
+}
 namespace {
 __global__ void gather_mark_k(const int32_t * positions, const uint8_t * valid, int tokens, int width, int first_cells,
                               int * flags, const int * d_pos, int d_pos_add) {

@@ -14,6 +14,11 @@
 namespace tqllm {
 namespace muse_detail {
 namespace {
+struct FlagGuard {  // set while it lives
+    bool & flag;
+    explicit FlagGuard(bool & f) : flag(f) { flag = true; }
+    ~FlagGuard() { flag = false; }
+};
 
 mk::PrepOut prep_mode_for(const Mat & m) {
     const Basis b = m.fmt->basis();
@@ -293,6 +298,7 @@ void MuseEngine::forward_batched(const uint32_t * ids, int total_n, const std::v
 }
 
 void MuseEngine::run(const uint32_t * ids, int n, uint32_t pos, bool head) {
+    const FlagGuard reading(qsa_prompt_);
     for (int i = 0; i < n; i += rows_) {
         const int m = std::min(rows_, n - i);
         forward(ids + i, m, pos + uint32_t(i), head && (i + m == n), false);
@@ -519,6 +525,7 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
         const int ring = drafter_->ring();
         const int inj_start = (ring > 0 && n_pref > ring) ? (n_pref - ring) : 0;
         drafter_->select_sequence(cur_slot_);
+        const FlagGuard reading(qsa_prompt_);
         for (int i = 0; i < n_pref; i += rows_) {
             const int m = std::min(rows_, n_pref - i);
             const bool need_inj = (i + m > inj_start);
@@ -1193,10 +1200,15 @@ void MuseEngine::verify_tree(const int * toks, const int * deps, const uint16_t 
         synchronize();
     }
     std::memcpy(h_tree_dep_, deps, size_t(n) * sizeof(int));
+    for (int i = 0; i < n; ++i) {  // the parent: a node's nearest ancestor before it
+        int p = i - 1;
+        while (p >= 0 && !(anc[i] >> p & 1u)) --p;
+        h_tree_dep_[kMaxVerifyN + i] = p;
+    }
     std::memcpy(h_tree_anc_, anc, size_t(n) * sizeof(uint16_t));
     for (int r = 0; r < int(devs_.size()); ++r) {
         ScopedRank sr(*this, r);
-        ck(cudaMemcpyAsync(cur().d_tree_dep.p, h_tree_dep_, size_t(n) * sizeof(int),
+        ck(cudaMemcpyAsync(cur().d_tree_dep.p, h_tree_dep_, 2u * size_t(kMaxVerifyN) * sizeof(int),
                            cudaMemcpyHostToDevice, cur().stream));
         ck(cudaMemcpyAsync(cur().d_tree_anc.p, h_tree_anc_, size_t(n) * sizeof(uint16_t),
                            cudaMemcpyHostToDevice, cur().stream));
@@ -1217,9 +1229,6 @@ void MuseEngine::verify_tree(const int * toks, const int * deps, const uint16_t 
 }
 
 void MuseEngine::compact_tree_state(int slot, uint32_t pos, const int * path, int m, bool compact_feat) {
-    if (m <= 1) {
-        return;
-    }
     bool is_identity = true;
     for (int j = 1; j < m; ++j) {
         if (path[j] != j) {
@@ -1228,6 +1237,7 @@ void MuseEngine::compact_tree_state(int slot, uint32_t pos, const int * path, in
         }
     }
     if (is_identity) {
+        if (qsa_) qsa_accept(nullptr, m);
         return;
     }
     if (host_stage_busy_) {
@@ -1244,6 +1254,7 @@ void MuseEngine::compact_tree_state(int slot, uint32_t pos, const int * path, in
         DevCtx & D = cur();
         ck(cudaMemcpyAsync(D.d_tree_path.p, h_tree_path_, size_t(m) * sizeof(int),
                            cudaMemcpyHostToDevice, D.stream));
+        if (qsa_) qsa_accept(D.d_tree_path.as<int>(), m);
 
         const uint32_t l_beg = tp_mode_ ? 0u : D.range.lo;
         const uint32_t l_end = tp_mode_ ? hp.n_layer : D.range.hi;
