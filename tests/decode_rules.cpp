@@ -497,6 +497,13 @@ int main() {
             check(park_budget_bytes(false, 14 * GB, 40 * GB, 62 * GB) == 62 * GB / 4, "at most a quarter of RAM");
             check(park_budget_bytes(false, 0, 200 * GB, 256 * GB) == 16 * GB, "at most 16 GB");
             check(park_budget_bytes(false, 0, 40 * GB, 256 * GB) == (8 * GB) / 2, "reserve: an eighth of a large RAM");
+            // RTX 5060 Ti PC, 31 GB RAM, 9.8 GB available beside the model: a fixed 10 GB reserve parked nothing, and going back
+            // to a 50K chat (1.9 GB) read it again (20 s; 1.3 s when parked)
+            check(park_budget_bytes(false, 0, 98 * GB / 10, 31 * GB) >= 2 * GB, "31 GB RAM: a 50K chat has room in the park");
+            check(park_budget_bytes(false, 0, 5 * GB, 31 * GB) == 0, "31 GB RAM: a sixth of it stays free");
+            check(park_budget_bytes(false, 0, 6 * GB, 16 * GB) > 0 && park_budget_bytes(false, 0, 5 * GB / 2, 16 * GB) == 0, "16 GB RAM: the same rule");
+            for (size_t r = 60; r <= 256; r += 4)  // from 60 GB RAM the reserve is what it was: 10 GB or an eighth of RAM
+                check(park_reserve_bytes(false, r * GB) == std::max(10 * GB, r * GB / 8), "large RAM: reserve unchanged");
             check(park_budget_bytes(true, 0, 30 * GB, 128 * GB) == 4 * GB && park_budget_bytes(true, 0, 24 * GB, 128 * GB) == 2 * GB &&
                   park_budget_bytes(true, 1 * GB, 10 * GB, 128 * GB) == 1 * GB, "unified memory: 20 GB reserve, 4 GB cap, as before");
             check(park_spaces(-1, 1) == 8 && park_spaces(-1, 4) == 16 && park_spaces(3, 1) == 3, "park spaces: 4 per slot, at least 8; N when given");

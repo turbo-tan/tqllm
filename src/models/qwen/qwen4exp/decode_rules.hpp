@@ -732,13 +732,18 @@ inline bool prompt_cache_keeps(bool prompt_cache, size_t slots) { return prompt_
 // The prompt park's byte budget at each park: what it holds (`held`, its spare export block included) plus half of the
 // memory free above a reserve, at most a cap. Unified memory (GB10): `free_bytes` is the device's (= the system's) free
 // memory, reserve 20 GB, cap 4 GB (at the edge one hung and needed a reboot). A discrete GPU parks in host RAM:
-// `free_bytes` is the host memory this process can still take (MemAvailable within its cgroup), reserve max(10 GB, RAM / 8),
-// cap min(RAM / 4, 16 GB). The discrete rule used the device's free memory before (an RTX 3090 has ~2 GB free beside its
+// `free_bytes` is the host memory this process can still take (MemAvailable within its cgroup), cap min(RAM / 4, 16 GB),
+// reserve RAM / 6 up to 10 GB, then RAM / 8 from 80 GB on. The reserve was 10 GB at least: a 32 GB PC with a model loaded
+// has less than that available, so it parked nothing and read every chat again when the user went back to it.
+// The discrete rule used the device's free memory before (an RTX 3090 has ~2 GB free beside its
 // expert banks, below the 20 GB reserve), so nothing was ever parked there.
+inline constexpr size_t kParkGB = size_t(1) << 30;
+inline size_t park_reserve_bytes(bool unified, size_t host_ram) {
+    return unified ? 20 * kParkGB : std::max(host_ram / 8, std::min(10 * kParkGB, host_ram / 6));
+}
 inline size_t park_budget_bytes(bool unified, size_t held, size_t free_bytes, size_t host_ram) {
-    constexpr size_t GB = size_t(1) << 30;
-    const size_t cap = unified ? 4 * GB : std::min(host_ram / 4, 16 * GB);
-    const size_t keep = unified ? 20 * GB : std::max(10 * GB, host_ram / 8);
+    const size_t cap = unified ? 4 * kParkGB : std::min(host_ram / 4, 16 * kParkGB);
+    const size_t keep = park_reserve_bytes(unified, host_ram);
     const size_t extra = free_bytes > keep ? (free_bytes - keep) / 2 : 0;
     return std::min(cap, held + extra);
 }
