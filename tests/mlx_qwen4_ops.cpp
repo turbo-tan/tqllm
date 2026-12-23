@@ -2,6 +2,8 @@
 // and GDN head-order permutation against scalar references.
 #include "dflash_mlx.hpp"
 #include "qwen4_ops.hpp"
+#include "mlx_qwen4_helpers.hpp"
+#include "qwen4_metal_decode.hpp"
 #include "qwen4_moe_kernels.hpp"
 #include "qwen4_moe_prefill2.hpp"
 #include "attention_exact.hpp"
@@ -1734,6 +1736,170 @@ static void test_route_groups() {
     }
 }
 
+static void test_q4d_accept_step() {
+    if (!m5_matrix_unit()) return;
+    const mx::array z(0.0f);
+    auto dummy_mat = [&]() { return Qwen4Matrix{z, std::nullopt, std::nullopt, 0, 0, "", std::nullopt, std::nullopt}; };
+    auto dummy_bank = [&]() {
+        return Qwen4ExpertBank{z, std::nullopt, std::nullopt, 0, 0, "", 0, 0, 0, 0, 0, std::nullopt, std::nullopt, std::nullopt};
+    };
+    auto make_lw = [&](bool full_attn) {
+        return LayerWeights{
+            .full_attn = full_attn,
+            .hc_attn_norm = z, .hc_ffn_norm = z,
+            .hc_attn_down = dummy_mat(), .hc_attn_up = dummy_mat(), .hc_attn_inject = dummy_mat(),
+            .hc_ffn_down = dummy_mat(), .hc_ffn_up = dummy_mat(), .hc_ffn_inject = dummy_mat(),
+            .router = dummy_mat(),
+            .shared_gate_inp = dummy_mat(), .shared_gate = dummy_mat(), .shared_up = dummy_mat(), .shared_down = dummy_mat(),
+            .exps_gate = dummy_bank(), .exps_up = dummy_bank(), .exps_down = dummy_bank(),
+        };
+    };
+
+    std::vector<LayerWeights> lw;
+    lw.push_back(make_lw(false));
+    lw.push_back(make_lw(false));
+    lw.push_back(make_lw(true));
+
+    const int kh = 4, vh = 8, dk = 128, dv = 128, n_rows = 8;
+    const int conv_hist = 3, conv_w = 32, ple_hist = 9, ple_w = 64;
+    const int start = 12, cap = 64;
+
+    auto make_f32 = [](mx::Shape sh, float seed, float scale = 0.3f) {
+        size_t tot = 1;
+        for (int d : sh) tot *= size_t(d);
+        std::vector<float> v(tot);
+        for (size_t i = 0; i < tot; ++i) v[i] = std::sin(seed + 0.037f * float(i)) * scale;
+        auto a = mx::array(v.data(), sh, mx::float32);
+        mx::eval(a);
+        return std::pair<mx::array, std::vector<float>>{a, std::move(v)};
+    };
+
+    std::vector<Cache> before(3);
+    std::vector<PrefixTape> tapes(3);
+    std::vector<std::vector<float>> prev_conv(2), cur_conv(2), prev_st(2), t_keys(2), t_decay(2), t_deltas(2);
+    for (int l = 0; l < 2; ++l) {
+        auto [pc, pcv] = make_f32({conv_hist, conv_w}, 0.7f * float(l + 1));
+        auto [cc, ccv] = make_f32({n_rows, conv_w}, 1.9f * float(l + 1));
+        auto [st, stv] = make_f32({1, vh, dv, dk}, 2.3f * float(l + 1), 0.1f);
+        auto [ky, kyv] = make_f32({1, n_rows, kh, dk}, 3.1f * float(l + 1), 0.15f);
+        auto [dl, dlv] = make_f32({n_rows, vh, dv}, 4.3f * float(l + 1), 0.15f);
+        std::vector<float> dcv(size_t(n_rows) * vh);
+        for (size_t i = 0; i < dcv.size(); ++i) dcv[i] = 0.7f + 0.25f * std::cos(0.11f * float(i + l * 17));
+        auto dc = mx::array(dcv.data(), {1, n_rows, vh}, mx::float32);
+        mx::eval(dc);
+        before[size_t(l)].state = st;
+        tapes[size_t(l)].conv_prev = pc;
+        tapes[size_t(l)].conv_rows = cc;
+        tapes[size_t(l)].keys = ky;
+        tapes[size_t(l)].decay = dc;
+        tapes[size_t(l)].deltas = dl;
+        prev_conv[size_t(l)] = std::move(pcv);
+        cur_conv[size_t(l)] = std::move(ccv);
+        prev_st[size_t(l)] = std::move(stv);
+        t_keys[size_t(l)] = std::move(kyv);
+        t_decay[size_t(l)] = std::move(dcv);
+        t_deltas[size_t(l)] = std::move(dlv);
+    }
+    auto [pp, ppv] = make_f32({ple_hist, ple_w}, 5.5f);
+    auto [pr, prv] = make_f32({n_rows, ple_w}, 6.7f);
+    tapes[1].ple_prev = pp;
+    tapes[1].ple_rows = pr;
+
+    auto run_case = [&](const std::vector<int32_t>& rows, bool compact_kv, const char* tag) {
+        std::vector<Cache> caches = before;
+        std::vector<std::optional<mx::array>> kv_k(3), kv_v(3), kv_idx(3);
+        auto [k_f, _kf] = make_f32({1, 2, cap, 256}, 7.1f);
+        auto [v_f, _vf] = make_f32({1, 2, cap, 256}, 8.3f);
+        auto [i_f, _if] = make_f32({1, 1, cap, 128}, 9.7f);
+        kv_k[2] = mx::astype(k_f, mx::bfloat16);
+        kv_v[2] = mx::astype(v_f, mx::bfloat16);
+        kv_idx[2] = mx::astype(i_f, mx::float16);
+        mx::eval(*kv_k[2], *kv_v[2], *kv_idx[2]);
+        auto snap_u16 = [](const mx::array& a) {
+            auto v = mx::contiguous(mx::view(a, mx::uint16));
+            mx::eval(v);
+            const uint16_t* p = v.data<uint16_t>();
+            return std::vector<uint16_t>(p, p + v.size());
+        };
+        auto orig_k = snap_u16(*kv_k[2]);
+        auto orig_v = snap_u16(*kv_v[2]);
+        auto orig_idx = snap_u16(*kv_idx[2]);
+
+        bool ok = q4d_accept_step(lw, before, tapes, caches, kv_k, kv_v, kv_idx, rows, start, conv_hist, kh, vh, 1, ple_hist, compact_kv);
+        check(ok, (std::string("q4d_accept_step_") + tag).c_str());
+        if (!ok) return;
+        mx::eval(*caches[0].conv, *caches[0].state, *caches[1].conv, *caches[1].state, *caches[1].ple_conv);
+        if (compact_kv) mx::eval(*kv_k[2], *kv_v[2], *kv_idx[2]);
+
+        const int cnt = int(rows.size());
+        check(caches[2].kv_len == start + cnt, (std::string("q4d_accept_kv_len_") + tag).c_str());
+
+        auto check_conv = [&](const mx::array& got, const std::vector<float>& prev, const std::vector<float>& cur,
+                              int hist, int width, const char* what) {
+            std::vector<float> ref(size_t(hist) * width);
+            for (int r = 0; r < hist; ++r) {
+                const int pos = cnt + r;
+                const float* src = (pos < hist) ? (prev.data() + size_t(pos) * width)
+                                                : (cur.data() + size_t(rows[size_t(pos - hist)]) * width);
+                std::copy(src, src + width, ref.data() + size_t(r) * width);
+            }
+            check(max_diff(got, ref) < 1e-6f, (std::string(what) + "_" + tag).c_str());
+        };
+        for (int l = 0; l < 2; ++l) {
+            check_conv(*caches[size_t(l)].conv, prev_conv[size_t(l)], cur_conv[size_t(l)], conv_hist, conv_w, "q4d_accept_conv");
+            std::vector<float> ref_st = prev_st[size_t(l)];
+            for (int ri = 0; ri < cnt; ++ri) {
+                const int r = rows[size_t(ri)];
+                for (int h = 0; h < vh; ++h) {
+                    const int k_h = h % kh;
+                    const float g = t_decay[size_t(l)][size_t(r) * vh + h];
+                    const float* kp = t_keys[size_t(l)].data() + (size_t(r) * kh + k_h) * dk;
+                    const float* dp = t_deltas[size_t(l)].data() + (size_t(r) * vh + h) * dv;
+                    float* sp = ref_st.data() + size_t(h) * dv * dk;
+                    for (int row = 0; row < dv; ++row) {
+                        const float d = dp[row];
+                        float* sr = sp + size_t(row) * dk;
+                        for (int col = 0; col < dk; ++col) sr[col] = sr[col] * g + d * kp[col];
+                    }
+                }
+            }
+            check(max_diff(*caches[size_t(l)].state, ref_st) < 1e-5f, (std::string("q4d_accept_state_") + tag).c_str());
+        }
+        check_conv(*caches[1].ple_conv, ppv, prv, ple_hist, ple_w, "q4d_accept_ple");
+
+        if (compact_kv) {
+            auto check_u16 = [&](const mx::array& got, const std::vector<uint16_t>& orig, int heads, int dim, const char* what) {
+                auto g16 = mx::contiguous(mx::view(got, mx::uint16));
+                mx::eval(g16);
+                const uint16_t* gp = g16.data<uint16_t>();
+                const uint16_t* op = orig.data();
+                bool exact = true;
+                for (int h = 0; h < heads && exact; ++h) {
+                    for (int s = 0; s < start && exact; ++s) {
+                        const size_t off = (size_t(h) * cap + s) * dim;
+                        for (int d = 0; d < dim; ++d)
+                            if (gp[off + d] != op[off + d]) { exact = false; break; }
+                    }
+                    for (int i = 0; i < cnt && exact; ++i) {
+                        const size_t dst = (size_t(h) * cap + start + i) * dim;
+                        const size_t src = (size_t(h) * cap + start + rows[size_t(i)]) * dim;
+                        for (int d = 0; d < dim; ++d)
+                            if (gp[dst + d] != op[src + d]) { exact = false; break; }
+                    }
+                }
+                check(exact, (std::string(what) + "_" + tag).c_str());
+            };
+            check_u16(*kv_k[2], orig_k, 2, 256, "q4d_accept_kv_k");
+            check_u16(*kv_v[2], orig_v, 2, 256, "q4d_accept_kv_v");
+            check_u16(*kv_idx[2], orig_idx, 1, 128, "q4d_accept_kv_idx");
+        }
+    };
+
+    run_case({0, 1}, false, "prefix_short");
+    run_case({0, 1, 2, 3, 4}, false, "prefix_long");
+    run_case({0, 2, 5, 6}, true, "branch_compact");
+}
+
 int main() {
     mx::set_default_device(mx::Device::gpu);
     test_hc();
@@ -1752,6 +1918,7 @@ int main() {
     test_ple_prefetch();
     test_m3_attn_and_hc_ops();
     test_m2_moe_nax_int8_and_invariance();
+    test_q4d_accept_step();
     if (failures) {
         std::fprintf(stderr, "mlx_qwen4_ops: %d failure(s)\n", failures);
         return 1;

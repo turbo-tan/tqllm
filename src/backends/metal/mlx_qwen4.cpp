@@ -1182,7 +1182,8 @@ struct Qwen4::Impl {
             for (int i = 0; i < n; ++i) host_tokens[size_t(i)] = tok_arr.data<uint32_t>()[i];
         };
 
-        if (debug_on("q4_metal_decode") && !pf32 && !mtp && !st_prof && !stage_tap && n >= 1 && n <= 16 && kv_tier == KvTier::Bf16) {
+        const auto* q4d_v = tqllm::debug_value("q4_metal_decode");
+        if ((!q4d_v || *q4d_v != "0") && !pf32 && !mtp && !st_prof && !stage_tap && n >= 1 && n <= 16 && kv_tier == KvTier::Bf16) {
             const int ple_l = ple ? ple->layer : -1;
             Q4DecodeBridgeConfig cfg{layers, hidden, hc, hc_low, heads, kvheads, hd, rot, theta, eps, kh, vh, dk, dv,
                                      conv, experts, topk, expert_ff, shared_ff, vocab, &out_hc_norm, &out_hc_down, &out_hc_up, &lm_head, &dflash_layers, &lw, exact};
@@ -1190,7 +1191,7 @@ struct Qwen4::Impl {
             auto ple_cb = [&](const mx::array& r_mid) -> mx::array { fill_host_tokens(r_mid); return run_ple(ple_l, r_mid, host_tokens, caches[size_t(ple_l)]); };
             auto head_cb = [&](const mx::array& r) { auto rr = (all_logits || n == 1) ? r : tail_slice(r, 0, n - 1, n); auto o = qwen4_hc_norm(rr, out_hc_norm, eps);  // exact: the head below
                 return qwen4_linear(lm_head, hc_mix_step(o, out_hc_down, out_hc_up, nullptr, std::nullopt, nullptr, false, out_hc_up.nax && !out_hc_up.nax->q6 && rr.shape(0) <= 16 && lm_head.nax && !lm_head.nax->q6)); };
-            if (auto step = q4d_try_ensure_and_run(metal_decode, metal_decode_checked, cfg, res_in, caches, tapes, kv_keys, kv_values, qsa_min, kv_reserve, context, pos,
+            if (auto step = q4d_try_ensure_and_run(metal_decode, metal_decode_checked, cfg, res_in, caches, tapes, kv_keys, kv_values, kv_index, kv_blocks, qsa_keyed, qsa_min, kv_reserve, context, pos,
                                                    tree ? &tree->parents : nullptr, tree ? &tree->depth : nullptr, tree ? &tree->visible : nullptr, all_logits, cap_df, capture_prefix, ple_l, ple_cb, exact ? head_cb : std::function<mx::array(const mx::array&)>{})) {
                 pos += n; tap_layer = layers; dflash_feats = cap_df ? std::move(step->dflash_feats) : std::nullopt; ++qwen4_path_counts().raw;
                 const auto t1 = std::chrono::steady_clock::now();
@@ -1778,21 +1779,27 @@ void Qwen4::accept_prefix(const Verification& batch, size_t count) {
         throw std::invalid_argument("qwen4 MLX: stale verification or invalid accept count");
     auto caches = count ? s->after : s->before;
     if (count && count < size_t(s->count)) {
-        for (int l = 0; l < impl_->layers; ++l) {
-            auto& c = caches[size_t(l)];
-            const auto& tape = s->tapes[size_t(l)];
-            if (impl_->ple && impl_->ple->layer == l && tape.ple_prev && tape.ple_rows) {
-                const int hist = (impl_->ple->kernel - 1) * impl_->ple->hash.ngram;
-                auto joined = mx::concatenate({*tape.ple_prev, mx::slice(*tape.ple_rows, {0, 0}, {int(count), tape.ple_rows->shape(1)})}, 0);
-                c.ple_conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, int(count), int(count) + hist));
-            }
-            if (impl_->lw[size_t(l)].full_attn) {
-                c.kv_len = s->start + int(count);
-            } else if (tape.conv_rows && tape.deltas) {
-                auto joined = mx::concatenate({*tape.conv_prev, mx::slice(*tape.conv_rows, {0, 0}, {int(count), tape.conv_rows->shape(1)})}, 0);
-                c.conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, int(count), int(count) + impl_->conv - 1));
-                c.state = gdn_replay_prefix(*tape.keys, *tape.decay, *tape.deltas,
-                                            s->before[size_t(l)].state, int(count), nullptr, false);
+        std::vector<int32_t> pref(count);
+        for (size_t i = 0; i < count; ++i) pref[i] = int32_t(i);
+        const int ple_l = impl_->ple ? impl_->ple->layer : -1;
+        const int ple_h = impl_->ple ? (impl_->ple->kernel - 1) * impl_->ple->hash.ngram : 0;
+        if (!q4d_accept_step(impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
+                             pref, s->start, impl_->conv - 1, impl_->kh, impl_->vh, ple_l, ple_h, false)) {
+            for (int l = 0; l < impl_->layers; ++l) {
+                auto& c = caches[size_t(l)];
+                const auto& tape = s->tapes[size_t(l)];
+                if (impl_->ple && impl_->ple->layer == l && tape.ple_prev && tape.ple_rows) {
+                    auto joined = mx::concatenate({*tape.ple_prev, mx::slice(*tape.ple_rows, {0, 0}, {int(count), tape.ple_rows->shape(1)})}, 0);
+                    c.ple_conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, int(count), int(count) + ple_h));
+                }
+                if (impl_->lw[size_t(l)].full_attn) {
+                    c.kv_len = s->start + int(count);
+                } else if (tape.conv_rows && tape.deltas) {
+                    auto joined = mx::concatenate({*tape.conv_prev, mx::slice(*tape.conv_rows, {0, 0}, {int(count), tape.conv_rows->shape(1)})}, 0);
+                    c.conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, int(count), int(count) + impl_->conv - 1));
+                    c.state = gdn_replay_prefix(*tape.keys, *tape.decay, *tape.deltas,
+                                                s->before[size_t(l)].state, int(count), nullptr, false);
+                }
             }
         }
     }
@@ -1822,39 +1829,43 @@ void Qwen4::accept_path(const Verification& batch, const std::vector<int32_t>& r
         chain = chain && rows[i] == i;
     }
     if (chain) { accept_prefix(batch, size_t(count)); return; }
-    const auto index = mx::array(rows.data(), {count}, mx::int32);
     auto caches = s->after;
-    std::vector<mx::array> kv_vals;
-    std::vector<std::pair<std::optional<mx::array>*, mx::array>> kv_moves;
-    for (int l = 0; l < impl_->layers; ++l) {
-        auto& c = caches[size_t(l)];
-        const auto& tape = s->tapes[size_t(l)];
-        if (impl_->ple && impl_->ple->layer == l && tape.ple_prev && tape.ple_rows) {
-            const int hist = (impl_->ple->kernel - 1) * impl_->ple->hash.ngram;
-            auto joined = mx::concatenate({*tape.ple_prev, mx::take(*tape.ple_rows, index, 0)}, 0);
-            c.ple_conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, count, count + hist));
-        }
-        if (impl_->lw[size_t(l)].full_attn) {
-            for (auto* kv : {&impl_->kv_keys[size_t(l)], &impl_->kv_values[size_t(l)], &impl_->kv_index[size_t(l)]}) {
-                if (!*kv) continue;
-                auto& a = **kv;
-                auto mv = mx::take(mx::slice(a, {0, 0, s->start, 0}, {1, a.shape(1), s->start + s->count, a.shape(3)}), index, 2);
-                kv_vals.push_back(mv);
-                kv_moves.emplace_back(kv, std::move(mv));
+    const int ple_l = impl_->ple ? impl_->ple->layer : -1;
+    const int ple_h = impl_->ple ? (impl_->ple->kernel - 1) * impl_->ple->hash.ngram : 0;
+    if (!q4d_accept_step(impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
+                         rows, s->start, impl_->conv - 1, impl_->kh, impl_->vh, ple_l, ple_h, true)) {
+        const auto index = mx::array(rows.data(), {count}, mx::int32);
+        std::vector<mx::array> kv_vals;
+        std::vector<std::pair<std::optional<mx::array>*, mx::array>> kv_moves;
+        for (int l = 0; l < impl_->layers; ++l) {
+            auto& c = caches[size_t(l)];
+            const auto& tape = s->tapes[size_t(l)];
+            if (impl_->ple && impl_->ple->layer == l && tape.ple_prev && tape.ple_rows) {
+                auto joined = mx::concatenate({*tape.ple_prev, mx::take(*tape.ple_rows, index, 0)}, 0);
+                c.ple_conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, count, count + ple_h));
             }
-            c.kv_len = s->start + count;
-        } else {
-            auto joined = mx::concatenate({*tape.conv_prev, mx::take(*tape.conv_rows, index, 0)}, 0);
-            c.conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, count, count + impl_->conv - 1));
-            c.state = gdn_replay_prefix(*tape.keys, *tape.decay, *tape.deltas,
-                                        s->before[size_t(l)].state, count, &index, false);
+            if (impl_->lw[size_t(l)].full_attn) {
+                for (auto* kv : {&impl_->kv_keys[size_t(l)], &impl_->kv_values[size_t(l)], &impl_->kv_index[size_t(l)]}) {
+                    if (!*kv) continue;
+                    auto& a = **kv;
+                    auto mv = mx::take(mx::slice(a, {0, 0, s->start, 0}, {1, a.shape(1), s->start + s->count, a.shape(3)}), index, 2);
+                    kv_vals.push_back(mv);
+                    kv_moves.emplace_back(kv, std::move(mv));
+                }
+                c.kv_len = s->start + count;
+            } else {
+                auto joined = mx::concatenate({*tape.conv_prev, mx::take(*tape.conv_rows, index, 0)}, 0);
+                c.conv = tqllm::mlx_backend::contig_rc(tail_slice(joined, 0, count, count + impl_->conv - 1));
+                c.state = gdn_replay_prefix(*tape.keys, *tape.decay, *tape.deltas,
+                                            s->before[size_t(l)].state, count, &index, false);
+            }
         }
-    }
-    if (!kv_vals.empty()) {
-        mx::eval(kv_vals);
-        for (const auto& [kv, mv] : kv_moves) {
-            auto& a = **kv;
-            a = mx::slice_update(a, mv, {0, 0, s->start, 0}, {1, a.shape(1), s->start + count, a.shape(3)});
+        if (!kv_vals.empty()) {
+            mx::eval(kv_vals);
+            for (const auto& [kv, mv] : kv_moves) {
+                auto& a = **kv;
+                a = mx::slice_update(a, mv, {0, 0, s->start, 0}, {1, a.shape(1), s->start + count, a.shape(3)});
+            }
         }
     }
     if (impl_->mtp && size_t(impl_->layers) < caches.size()) caches[size_t(impl_->layers)] = impl_->caches[size_t(impl_->layers)];

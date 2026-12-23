@@ -50,12 +50,20 @@ struct Q4DecodeLayerSpec {
     Q4DecodeMatRef hc_attn_up;
     Q4DecodeMatRef hc_ffn_di;
     Q4DecodeMatRef hc_ffn_up;
+    Q4DecodeMatRef hc_attn_di_nax;
+    Q4DecodeMatRef hc_attn_up_nax;
+    Q4DecodeMatRef hc_ffn_di_nax;
+    Q4DecodeMatRef hc_ffn_up_nax;
 
     // Attention
     Q4DecodeMatRef attn_qkv;
     Q4DecodeMatRef attn_o;
     mlx::core::array attn_q_norm{0.0f};
     mlx::core::array attn_k_norm{0.0f};
+    bool has_qsa = false;
+    mlx::core::array qsa_w{0.0f};           // [640, hidden] FP16
+    mlx::core::array qsa_q_norm{0.0f};      // [128] FP32
+    mlx::core::array qsa_block_norm{0.0f};  // [128] FP32
 
     // GDN
     Q4DecodeMatRef gdn_qkvz;
@@ -113,8 +121,14 @@ struct Q4DecodeStateSlot {
     // Must be pre-allocated BF16 buffers with cap % 64 == 0 and finite tail values.
     std::vector<mlx::core::array*> k_cache;
     std::vector<mlx::core::array*> v_cache;
+    std::vector<mlx::core::array*> qsa_index;
+    std::vector<mlx::core::array*> qsa_blocks;
+    std::vector<int> qsa_made;
+    std::vector<int> qsa_want;
+    std::vector<uint8_t> qsa_sparse;
     std::vector<const mlx::core::array*> gdn_conv;
     std::vector<const mlx::core::array*> gdn_state;
+    int qsa_from = 0;
     bool exact_attention = false;  // Qwen4::exact(): attention as decode_attention_exact
     bool reuse_norm = false;       // q4d_dump only: the slice starts from the previous slice's norm buffer
     bool head_outside = false;     // the last slice returns the residual; the caller runs the output head (MLX path's)
@@ -264,6 +278,10 @@ Q4DecodeStepOut q4d_run_forward_step(
     std::vector<PrefixTape>& tapes,
     std::vector<std::optional<mlx::core::array>>& kv_keys,
     std::vector<std::optional<mlx::core::array>>& kv_values,
+    std::vector<std::optional<mlx::core::array>>& kv_index,
+    std::vector<std::optional<mlx::core::array>>& kv_blocks,
+    std::vector<int>& qsa_keyed,
+    int qsa_min,
     int kv_reserve,
     int context,
     int pos,
@@ -287,6 +305,9 @@ std::optional<Q4DecodeStepOut> q4d_try_ensure_and_run(
     std::vector<PrefixTape>& tapes,
     std::vector<std::optional<mlx::core::array>>& kv_keys,
     std::vector<std::optional<mlx::core::array>>& kv_values,
+    std::vector<std::optional<mlx::core::array>>& kv_index,
+    std::vector<std::optional<mlx::core::array>>& kv_blocks,
+    std::vector<int>& qsa_keyed,
     int qsa_min,
     int kv_reserve,
     int context,
@@ -300,5 +321,22 @@ std::optional<Q4DecodeStepOut> q4d_try_ensure_and_run(
     int ple_layer = -1,
     const std::function<mlx::core::array(const mlx::core::array&)>& run_ple_fn = {},
     const std::function<mlx::core::array(const mlx::core::array&)>& head_fn = {});  // exact: the MLX output head
+
+bool q4d_accept_step(
+    const std::vector<LayerWeights>& lw,
+    const std::vector<Cache>& before_caches,
+    const std::vector<PrefixTape>& tapes,
+    std::vector<Cache>& caches,
+    std::vector<std::optional<mlx::core::array>>& kv_keys,
+    std::vector<std::optional<mlx::core::array>>& kv_values,
+    std::vector<std::optional<mlx::core::array>>& kv_index,
+    const std::vector<int32_t>& rows,
+    int start,
+    int conv_hist,
+    int kh,
+    int vh,
+    int ple_layer,
+    int ple_hist,
+    bool compact_kv);
 
 }  // namespace tqllm::mlx_backend
