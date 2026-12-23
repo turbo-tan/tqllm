@@ -14,10 +14,85 @@ tqLLM is one engine with shared components and one folder per model architecture
 | entry points | `tools/tqserve.cpp`, `tools/serve/` | HTTP / OpenAI / Anthropic API, scheduler, sessions, chat templates, monitor, tqChat |
 | | `tools/*.cpp`, `tools/convert/<arch>/` | developer tools (`tqrun`, `tqbench`, `tqkld`, `tqverify`, `tqspec`, ...) and converters |
 | model | `include/tqllm/`, `src/engine/` | `tqllm::Model` (opens the file, memory fit, picks the engine), the `Engine` interface, the registry, `--split layer` lockstep and its fit |
-| backends | `src/backends/<platform>/` | `cuda/`, `metal/` (MLX), `vulkan/`, `android/`: each lists the engines it serves in `builtin_<platform>.cpp` |
-| models | `src/models/<family>/<arch>/` | one folder per architecture: `qwen/qwen35`, `qwen/qwen4exp`, `qwen/qwen2`, `glm/glm5next`, `minimax/m3`, `inkling2/loop`, `nanbeige/nanbeige4` |
-| components | `src/formats/weight/`, `src/formats/kv/`, `src/kv/`, `src/experts/`, `src/spec/`, `src/vision/` | weight and KV formats (registries), KV store and conversation state, MoE routing / expert caches, drafting, vision |
-| core | `src/core/` | CUDA helpers, GEMMs, graph capture, GGUF / safetensors readers, tokenizer, options, generated flags |
+| backends | `src/backends/<platform>/` | `cuda/`, `metal/` (MLX), `vulkan/`, `cpu/` (x86 AVX2, scalar elsewhere): each lists the engines it serves in `builtin_<platform>.cpp`; `android/` holds a note only |
+| models | `src/models/<family>/<arch>/` | one folder per architecture, listed in [AGENTS.md](../AGENTS.md#how-tqllm-is-organised): the engine, its plan and the kernels only it uses |
+| components | `src/formats/weight/`, `src/formats/kv/`, `src/kv/`, `src/experts/`, `src/spec/`, `src/vision/` | weight and KV formats (registries), KV store and conversation state, expert caches and routing, drafting and sampling, vision |
+| core | `src/core/` | CUDA graphs, staging memory, prompt windows, device memory, GEMMs, GGUF / safetensors readers, tokenizer, options, generated flags |
+
+The CUDA engine list is `src/backends/cuda/builtin_cuda.cpp`, with `builtin_ds41.cpp`, `builtin_nemochonk.cpp` and
+`builtin_qwen35.cpp` beside it. A build for fewer models (`-DTQLLM_MODELS=muse`) leaves the other engines out and says so
+when it is asked for one. In CUDA builds on Linux all tests share one copy of the engine library (`libtqllm-tests.so`).
+
+## Shared runtime parts
+
+An engine is its forward pass, its plan and its own kernels, over these parts. "Used by" is main today; check it with
+`git grep -l '"graph_runner.hpp"' src`. What may become a shared part, and what a change to one must show, is
+[AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
+
+| Part | Use it when | Used by | Its own tests |
+|---|---|---|---|
+| `src/core/graph_runner.hpp` over `graph_plan.hpp`, `graph_capture.hpp` | a step is captured as a CUDA graph and replayed. `FullStepGraphRunner`: one graph (or a few segments) per step, cached by key and epoch. `PerLayerGraphRunner`: static pieces around host work in each layer. It handles warm-up, eviction, failed captures, low memory and draining | ds41 (with its DSpark drafter), nemochonk, muse, qwen4exp | `graph-plan`, `graph_runner`, `graph_capture`, `graph_capture_alloc` |
+| `src/core/host_staging.hpp` | the GPU copies from or to pinned host memory: `PinnedArray`, `StagedBlock` (memory with the fence of its last copy), `StripedCopy` (large copies through two slots) | ds41, nemochonk, qwen4exp | `host_staging` |
+| `src/core/prefill_windows.hpp` | a long prompt is read in windows: window size, the size split ranks agree on, the cursor. What one pass does stays in the engine | ds41, nemochonk, qwen4exp | `prefill-windows` |
+| `src/core/device_free_cuda.hpp` | anything is sized from free memory: `device_free_bytes()` never says more than `--vram-budget` leaves; `cudaMemGetInfo` does not know the budget | every CUDA engine that plans memory | `device-free`, `vram_start` |
+| `src/experts/tq3_expert_cache.hpp` (`MixedExpertCache`), `host_expert_tier.hpp` | not every expert fits on the GPU: banks of expert slots per layer, misses, prefetch; the tier keeps the rest in RAM | cache: ds41, glm5next, m3, nemochonk, qwen4exp; tier: ds41, nemochonk, qwen4exp | `mixed_expert_cache`, `expert_cache*`, `host_expert_tier`, `host_tier_cache` |
+| `src/experts/bank_owner.hpp` over `bank_loans.hpp` | bank memory is lent (an image, a growing conversation, a long prompt) and comes back; graphs that hold bank pointers are invalidated as part of it | ds41, nemochonk, qwen4exp | `bank_loans` |
+| `src/experts/routed_work.hpp` | a prompt window's tokens are sorted by expert and cut into grouped GEMM calls | ds41, nemochonk, qwen4exp | `routed-work` |
+| `src/experts/stacked_experts.hpp` | the file stores each projection as one stack of all experts | ds41, glm5next, m3, nemochonk | through the engines |
+| `src/experts/moe_common.cuh`, `src/core/common_kernels.cuh` | routing functions, expert output sums; FP32 matvec, RMS norm, conversions. Pick the function with your model's math; add one when none has it | ds41, glm5next, m3, nemochonk, nemotron_h; common kernels also qwen4exp | through the engines |
+| `src/formats/kv/qsa_select.cuh`, `kv_qsa.cuh` | attention with a trained indexer: block scores, top-k, gather, selected attention. The model gives a shape and indexer weights | qwen4exp only | `qsa_rules`, `qsa_*`, `qwen4exp_qsa` |
+| `src/kv/kv_store.hpp` | K/V of a new engine: device and host tiers, paged pool | ds41, glm5next, nemochonk, qwen35; qwen4exp uses its `KvMemory` | `kv_store`, `kv_host`, `kv_compact` |
+| `src/spec/token_sampling.hpp`, `gumbel_gpu.hpp` | sampling from the head's top 16; `gumbel_gpu` draws from the whole vocabulary on the GPU | most engines; `gumbel_gpu`: ds41, nemochonk | `sampling`, `gumbel_gpu` |
+| `src/spec/dflash2_drafter.hpp`, `suffix_copy.hpp`, `spec_depth_policy.hpp` | a DFlash2 drafter; drafts copied from the context; how many tokens to draft | drafter: glm5next, muse, qwen4exp; copy: ds41, Inkling-2, nemochonk, qwen35, Metal; depth: ds41, glm5next, Inkling-2 | `dflash`, `suffix-copy`, `inkling2-spec-policy` |
+
+### Tests per engine
+
+Run these for every engine that uses the part you change, as `ctest --test-dir build -R '<pattern>' --output-on-failure`
+(most need a GPU, some a model file), then the text and speed comparison of
+[AGENTS.md](../AGENTS.md#changing-a-shared-part). They are for work in progress: the merge gate is the full ctest,
+`tools/gate.sh` with the model files.
+
+```
+qwen35       ^(kernels|proj-paths|tree|dflash|qsa27|attn-|attention128-exact|head_sampler|kv_|qwen35)
+qwen4exp     ^(qwen4|flashnext_|qsa_|gdn_|gemv_|glue_|decode|prefill-plan|memory-plan|expert_|mixed_expert_cache)
+ds41         ^ds41-
+nemochonk    ^nemochonk-
+glm5next     ^glm
+m3           ^minimax
+inkling2     ^(inkling2|dedup-groups-bounds)
+muse         ^muse-
+gemma4       ^gemma4-
+nemotron_h   ^nemotron-h-
+nanbeige4    ^(nanbeige-|tokenizer-nanbeige)
+
+a weight format, besides its engines    ^(quant|format_contract|fp_formats|exact-invariance)
+a K/V format, besides its engines       ^kv_
+```
+
+### What stays in the model folder
+
+Kernels that belong to one architecture are not waiting to be shared:
+
+- Attention: one kernel per K/V layout.
+- Recurrences: Gated DeltaNet (Qwen), KDA (GLM), Mamba-2 (Nemotron-H) and GDP (NemoChonk) are different functions.
+- RoPE, norms and SwiGLU fused into a model's own kernels: rounding and reduction order differ, so the bits do.
+- The speculative loops of ds41 and nemochonk look alike, but end-of-sequence order, rank exchange and rollback differ.
+
+### Not shared yet
+
+- Kernels that weight and K/V formats define are still declared in `qwen35_kernels.cuh` and `qwen2_kernels.cuh`, so
+  components include model headers (15 of the 16 rows in `tests/layering_allowlist.txt`).
+- ds41, nemochonk and qwen35 each have a radix top-K for their indexer (#385).
+- gemma4, glm5next, nanbeige4 and nemotron_h capture graphs without `graph_runner.hpp` (#413); so do the DFlash2 drafter
+  and qwen4exp's per-layer graphs (`fn_graphs.hpp`). qwen35 and Inkling-2 use `graph_capture.hpp` directly.
+- K/V: muse, m3, gemma4, nanbeige4, nemotron_h and Inkling-2 allocate their own buffers; qwen4exp has its own buffers over
+  `KvMemory`, and its own dense projection dispatch (`fn_checkpoint.hpp`).
+- Inkling-2 (`inkling2_experts.hpp`) and qwen35moe keep experts without `MixedExpertCache`.
+- One user today: QSA selection (qwen4exp), `src/experts/staged_waves.hpp` (nemochonk) and
+  `src/experts/glm5next_kernels.cuh` (GLM). Their interfaces are not widened before a second real user exists.
+- The `Engine` interface is wide, and `LockstepEngine` forwards each call by hand. It does not forward `set_lora`,
+  `set_tree`, `set_prompt_cache`, `share_kept`, `export_state` or `host_placeable_bytes`: a layer split gets the default.
+- `inkling2_model.cpp` and `qwen35_forward.cpp` are over 2,000 lines (`tests/size_allowlist.txt`).
 
 ## Request path
 
@@ -29,10 +104,10 @@ flowchart TD
     S -- yes --> SCH[tools/serve/scheduler.hpp: one engine thread, slots, admission.hpp queues on OOM]
     S -- no --> M
     SCH --> M[tqllm::Model src/engine/model.cpp]
-    M --> R[registry.hpp: first matching engine of builtin_cuda / builtin_mlx / builtin_vulkan]
+    M --> R[registry.hpp: first matching engine of builtin_cuda / builtin_mlx / builtin_vulkan / builtin_cpu]
     R --> E1[qwen35: Qwen3.5 / 3.8 dense + qwen35moe]
     R --> E2[qwen4exp FlashNextEngine: Qwen4-35B-A3B GGUF or .tqfn]
-    R --> E3[inkling2, glm5next, minimax, MLX and Vulkan engines]
+    R --> E3[ds41, nemochonk, muse, inkling2, glm5next, minimax, gemma4, nemotron_h, nanbeige4; Metal, Vulkan and CPU engines]
     E2 --> P[prefill: prefill_plan.hpp -> BankLedger borrow -> layer-major fn_prefill.cpp -> MTP catch-up -> refill]
     E2 --> D[decode: fn_engine_decode.cpp -> MTP or DFlash2 drafts -> verify block fn_step.cpp -> accept]
     P --> X[src/experts: MixedExpertCache banks, host tier, staging]
@@ -64,7 +139,7 @@ and `src/experts/expert_bank_plan.hpp` (`expert_bank_plan`).
 | `fn_mtp.cpp` | the MTP layer: catch-up on prompt rows, drafts from its own output |
 | `fn_checkpoint.hpp` | weights and the dense projection dispatch |
 | `fn_cpu_experts.hpp` | CPU expert-miss pool (x86 AVX2, `--exact off` only) |
-| `fn_graphs.hpp` | decode / verify CUDA graphs |
+| `fn_graphs.hpp` | per-layer decode / verify CUDA graphs |
 | `fn_state.hpp`, `fn_state_io.cpp` | per-sequence state (GDN, K/V, QSA keys) and its prompt-cache snapshot |
 | `qwen4exp*.cu`, `gdn_seq_fast.cuh`, `qwen4exp_volta.cu` | kernels (GEMV families, GDN, RoPE, QSA, tree verify, sm_70 paths) |
 
@@ -96,8 +171,8 @@ and the prompt cache's kept K/V growth lend banks the same way (`lend_device_mem
 |---|---|---|
 | unified memory (GB10), or every expert resident on one card | every held expert (full-bank maps and graphs stay valid) | none |
 | `--split layer` | one expert per bank | queued, dripped per step (192 MB a forward), drained by a rank that finished early |
-| partial-resident card, sm_80+ | 16..24 prompt-tail hot experts per bank | dripped 32 MB per step after a step with <= 2 demand misses |
-| partial-resident card, sm_70 | 10..14 | dripped 48 MB per step after a step with <= 4 misses |
+| partial-resident card, sm_80+ | 16..24 prompt-tail hot experts per bank (up to a quarter of a bank of 200+ slots, not on small cards) | dripped 32 MB per step after a step with <= 2 demand misses |
+| partial-resident card, sm_70 | every held expert | none |
 
 `plan_refill()` turns a policy and a bank's held / prompt-tail counts into "now" and "later"; `drip_refill()` runs the
 later part on its own stream beside decode, marking the slots it writes so a decode step waits only for those.
@@ -131,9 +206,9 @@ pool. See [options](reference/options.md#exact-and-speed---exact-onoff).
 ### CUDA graphs
 
 Decode and verify steps run from CUDA graphs: per-layer graphs re-captured each step on unified memory and on PCIe cards
-before Blackwell (`layer_graphs`), plus full-step and accept graphs. Graphs belong to one `DecodeModel`, keyed by its
-owner id, and are re-captured when a bank is rebuilt (`bank_epoch`). Anything inside a step keeps its device pointers
-fixed and does not sync the host.
+before Blackwell (`layer_graphs`, `fn_graphs.hpp`), plus full-step, MTP and accept graphs on `FullStepGraphRunner`.
+Graphs belong to one `DecodeModel`, keyed by its owner id, and are re-captured when a bank is rebuilt (`bank_epoch`).
+Anything inside a step keeps its device pointers fixed and does not sync the host.
 
 ### The 16 GB tier and sm_70
 
@@ -145,21 +220,23 @@ expert banks) and to the sm_70 refill policy.
 
 ### Multi-GPU
 
-`--split layer` (`src/engine/lockstep.hpp`, `split_fit.hpp`, `layer_split.hpp`): one `tqserve` per GPU, rank 0 serves;
-every state-changing engine call goes to the other ranks first, so all make the same decisions, and hidden rows cross
-the layer boundary over NCCL (`src/core/tp_comm.hpp`). The ranks agree on layer ranges and on the memory fit, and pipeline
-prompt chunks (`split_prefill_chunk`). `--split experts` (`src/experts/expert_parallel.hpp`) spreads a MoE layer's
-experts over two boxes. See [the multi-GPU guide](guides/multi-gpu.md).
+`--split layer` (`src/engine/lockstep.hpp`, `split_fit.hpp`, `src/core/layer_split.hpp`): one rank per GPU, as one
+`tqserve` each or as threads of one process (`src/backends/cuda/split_launch.hpp`); rank 0 serves. Muse drives its ranks
+itself; for the other engines every state-changing engine call goes to the other ranks first, so all make the same
+decisions, and hidden rows cross the layer boundary over NCCL (`src/core/tp_comm.hpp`). The ranks agree on layer ranges
+and on the memory fit, and pipeline prompt chunks (`split_prefill_chunk`). `--split experts`
+(`src/experts/expert_parallel.hpp`) spreads a MoE layer's experts over two boxes. See [the multi-GPU
+guide](guides/multi-gpu.md).
 
 ## Metal / MLX (`src/backends/metal/`)
 
 Built with `-DTQLLM_CUDA=OFF -DTQLLM_MLX=ON` against the patched MLX ([Mac guide](guides/mac.md)). Engines:
 `engine_mlx.cpp` (Qwen3.5 / 3.8), `engine_qwen4_mlx.cpp` + `mlx_qwen4.cpp` (Qwen4-35B-A3B: MoE kernels, QSA, DFlash2 in
-`qwen4_dflash2.cpp`), `engine_inkling2_mlx.cpp`. Exactness on Metal follows the same rule: verify rows equal their
-one-row calls (`attention_rows.hpp`, `attention_exact.hpp`). Qwen4 prefill reads the next chunk's PLE (per-layer
-embedding) rows into the host table's row cache on a host thread while the GPU runs the current chunk
-(`PlePrefetch`, `mlx_qwen4_helpers.hpp`): the gather then finds them cached, same rows and bits. `ane_*` is the parked
-Neural Engine route. [MLX_BACKEND.md](MLX_BACKEND.md) is the older development log.
+`qwen4_dflash2.cpp`), `engine_inkling2_mlx.cpp`, `engine_muse15_mlx.cpp` (Muse Glimmer 1.5). Exactness on Metal follows
+the same rule: verify rows equal their one-row calls (`attention_rows.hpp`, `attention_exact.hpp`). Qwen4 prefill reads
+the next chunk's PLE (per-layer embedding) rows into the host table's row cache on a host thread while the GPU runs the
+current chunk (`PlePrefetch`, `mlx_qwen4_helpers.hpp`): the gather then finds them cached, same rows and bits. `ane_*`
+is the parked Neural Engine route. [MLX_BACKEND.md](MLX_BACKEND.md) is the older development log.
 
 ## tqserve and tqChat (`tools/serve/`)
 
@@ -181,6 +258,7 @@ Neural Engine route. [MLX_BACKEND.md](MLX_BACKEND.md) is the older development l
 | Qwen4 prefill memory, chunking, bank borrow | `qwen4exp/prefill_plan.hpp`, `fn_engine_prefill.cpp` | `prefill-plan`, `expert_bank_plan` |
 | Bank refill after a prompt | `decode_rules.hpp` (`RefillPolicy`), `fn_engine_prefill.cpp` `refill_borrowed`, `mixed_expert_cache.cpp` | `decode-rules` |
 | Qwen4 decode speed / a kernel | `fn_layer_forward.cpp`, `qwen4exp*.cu`, `src/formats/weight/` | the kernel's `tests/*.cu`, `exact-invariance` |
+| CUDA graphs, staging memory, expert bank loans | [Shared runtime parts](#shared-runtime-parts) | the part's tests and [those of every engine that uses it](#tests-per-engine) |
 | QSA | `src/formats/kv/`: `qsa_select.cu` (indexer, top-k), `qsa_gather.cu`, `kv_qsa.cu`, `kv_qsa_grp.cu`, Metal `attention_qsa*.hpp` | `qsa_tc`, `qwen4exp_qsa`, `qsa_shapes`, `qsa_topk_rank`, `qsa_grouped_exact`, `qsa_pack_exact` |
 | MTP / DFlash2 | `fn_mtp.cpp`, `fn_engine_decode.cpp`, `src/spec/` | `decode-rules`, `qwen4exp_tree`, `qwen4exp_mtp_checkpoint`, `tree`, `dflash` |
 | Memory fit at start | `memory_plan.hpp`, `fn_engine_load.cpp`, `src/engine/fit_context.hpp` | `memory-plan` |
@@ -195,6 +273,8 @@ Neural Engine route. [MLX_BACKEND.md](MLX_BACKEND.md) is the older development l
 
 ## Invariants
 
+- **Share on proof** (AGENTS.md rule 19). Shared parts have two real users with the same math and layout; a kernel of one
+  architecture stays in its folder.
 - **One implementation per job.** A size, card class or strategy is a policy parameter of the one code path
   (`RefillPolicy`, `PrefillSizingPolicy`, the matvec rule table), never a second full kernel or a second planner.
 - **One attention arithmetic.** Plain decoding and every verify path compute attention the same way, so greedy output
@@ -213,8 +293,7 @@ Found with no callers in the build but left in place; remove them in a change of
   core set.
 - `expand_u` (`src/formats/weight/tq4_matvec.cuh`): kept on purpose for Blackwell trials.
 - `wrap_idx` (`x3/codec_mul1.cuh`), `reconstruct_plain` (`x3/reconstruct.cuh`): unused parts of the ported X3 code.
-- `tile8`, `e2m1_scaled` (`inkling2/loop/inkling2_rows.hpp`, Metal source) and `quantizeRows`,
-  `quantizeSegmentedHalf` (`metal/ane_program.mm`): need a Mac build to check.
+- `tile8`, `e2m1_scaled` (`inkling2/loop/inkling2_rows.hpp`, Metal source): need a Mac build to check.
 - `TQFN_DFL_TREE` (linear-chain DFlash2 verify) and `TQFN_DENSE_INT8` (int8 dense prefill, measured slower): still read,
   so removing them changes what a setting does.
 - `test-gdn-fast`: built, not registered with ctest.
