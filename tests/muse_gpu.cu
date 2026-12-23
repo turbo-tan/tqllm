@@ -1993,7 +1993,7 @@ int main() {
     fails += run_muse15_extra_cases(dir, count);
     fails += run_muse15_sampled_spec_case(dir, count);
     write_mini_muse_gguf((dir / "muse_mini_qsa.gguf").string(), GGML_BF16, true, false, 2u, 0xffffffffu, 1u, true, 1.4f, 0.5f, 10.0f,
-                         1e-6f, 1e-8f, 1e4f, 1e4f, 12288u, 2u, 0xffffffffu, true);
+                         1e-6f, 1e-8f, 1e4f, 1e4f, 12288u, 128u, 0xffffffffu, true);  // a window wider than any draft tree, as in the model
     fails += run_muse_qsa_case(dir);
     std::printf("test-muse-gpu: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;

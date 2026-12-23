@@ -7,6 +7,7 @@
 
 #include <cstdio>
 #include <map>
+#include <vector>
 
 namespace tqllm {
 
@@ -25,6 +26,7 @@ struct MuseQsa {
     struct Layer {
         Buf w;  // FP16 [512 + 128][hidden]: query rows, then the key's
         Buf q_norm, k_norm;
+        Buf node_keys;  // raw keys of the last draft tree's nodes [kMaxVerifyN][128], not in the index before qsa_accept
         std::unique_ptr<tqllm_cuda::QsaIndexer> index;
     };
     MuseQsaRule rule;
@@ -35,9 +37,18 @@ struct MuseQsa {
     int budget = 0;
     std::unique_ptr<tqllm_cuda::QsaBatchScratch> scratch;
     Buf k, v, ks, vs, last;
+    int tree_rows = 0;  // nodes in node_keys that wait for qsa_accept
 };
 
 void MuseQsaDelete::operator()(MuseQsa * q) const { delete q; }
+
+void qsa_load_f16(const std::vector<char> & rows, __half * out, cudaStream_t stream) {
+    Buf b(rows.size());
+    // on the stream of the convert: a plain cudaMemcpy may return before its last chunk is on the card
+    ck(cudaMemcpyAsync(b.p, rows.data(), rows.size(), cudaMemcpyHostToDevice, stream));
+    mk::bf16_to_f16(b.as<bf16>(), out, rows.size() / 2, stream);
+    ck(cudaStreamSynchronize(stream));
+}
 
 void MuseEngine::qsa_open(const GgufFile & model, int from) {
     const char * why = devs_.size() != 1 || tp_mode_ ? "it runs on one GPU" : slots_ != 1 ? "it needs --np 1"
@@ -66,17 +77,13 @@ void MuseEngine::qsa_open(const GgufFile & model, int from) {
             const auto & t = f.tensors.at(p + name);
             if (t.type != GGML_BF16 || t.ne != std::vector<uint64_t>{H, rows})
                 throw std::runtime_error("muse: " + p + name + " is not BF16 [" + std::to_string(rows) + ", hidden]");
-            const std::vector<char> raw = f.read(t);
-            Buf b(raw.size());
-            // on the stream of the convert: a plain cudaMemcpy may return before its last chunk is on the card
-            ck(cudaMemcpyAsync(b.p, raw.data(), raw.size(), cudaMemcpyHostToDevice, D.stream));
-            mk::bf16_to_f16(b.as<bf16>(), L.w.as<__half>() + row * H, rows * H, D.stream);
-            ck(cudaStreamSynchronize(D.stream));
+            qsa_load_f16(f.read(t), L.w.as<__half>() + row * H, D.stream);
             row += rows;
         }
         L.q_norm = upload_norm(f, p + "q_norm.weight");
         L.k_norm = upload_norm(f, p + "k_norm.weight");
         L.index = std::make_unique<tqllm_cuda::QsaIndexer>(int(context_), kRatio, 2048, kHeads, kDim, kRope, kTheta, hp.f_norm_rms_eps);
+        L.node_keys = Buf(size_t(kMaxVerifyN) * kDim * 4);
         // Decode graphs keep these addresses, so the key rings and the RoPE table get their final size now.
         L.index->reserve_dpos(rows_, D.stream);
         Q->layer.emplace(l, std::move(L));
@@ -89,7 +96,6 @@ void MuseEngine::qsa_open(const GgufFile & model, int from) {
     if (const char * b = debug_cstr("muse_qsa_budget"); b && *b) Q->rule.budget = std::stoi(b);
     qsa_ = std::move(Q);
     qsa_buffers(qsa_->rule.budget);
-    tree_enabled_ = false;  // tree rows have no indexer keys: the drafter proposes chains
     std::fprintf(stderr, "[muse] QSA: decode reads %d picked positions once it sees %d keys (approximate; the prompt is read dense)\n",
                  qsa_->rule.budget, qsa_->rule.first_sparse());
 }
@@ -122,8 +128,8 @@ std::pair<size_t, size_t> MuseEngine::qsa_row_bytes(int bits) const {
     return bits == 16 ? std::pair<size_t, size_t>{kv * 256u, 0u} : std::pair<size_t, size_t>{kv * (bits == 8 ? 128u : 64u), kv * 8u};
 }
 
-// Before a step's graph or launches: the indexers hold exactly the keys below pos; returns the step's dense rows.
-int MuseEngine::qsa_begin(uint32_t pos, int n) {
+// Before a step's graph or launches: the indexers hold exactly the keys below pos; returns the step's sparse rows (a bit each).
+uint32_t MuseEngine::qsa_begin(uint32_t pos, int n) {
     MuseQsa & Q = *qsa_;
     for (auto & [l, L] : Q.layer) {
         if (L.index->size() < int(pos)) throw std::runtime_error("muse: positions without QSA keys");
@@ -131,18 +137,40 @@ int MuseEngine::qsa_begin(uint32_t pos, int n) {
     }
     const MuseQsaRule & o = muse_qsa_override();
     const MuseQsaRule & rule = o.from >= 0 ? o : Q.rule;
-    qsa_dense_rows_ = rule.dense_rows(int(pos), n, qsa_prompt_ || n > kMaxVerifyN);
-    if (qsa_dense_rows_ < n) qsa_buffers(rule.budget);
-    return qsa_dense_rows_;
+    qsa_sparse_ = rule.sparse_rows(int(pos), n, qsa_prompt_ || n > kMaxVerifyN, tree_verify_ ? h_tree_dep_ : nullptr);
+    if (qsa_sparse_) qsa_buffers(rule.budget);
+    Q.tree_rows = 0;
+    return qsa_sparse_;
 }
 
 // After it: a replayed graph appended the keys on the device only.
 void MuseEngine::qsa_end(uint32_t pos, int n) {
+    if (tree_verify_) {
+        qsa_->tree_rows = n;
+        return;
+    }
     for (auto & [l, L] : qsa_->layer) {
         const int end = int(pos) + n, have = L.index->size();
         if (have > end) L.index->truncate(end);
         else if (have < end) L.index->advance_dpos(end - have);
     }
+}
+
+// The accepted nodes of the last tree become the keys at its position on. path: their m rows on the device (null: 0 .. m - 1).
+void MuseEngine::qsa_accept(const int * path, int m) {
+    MuseQsa & Q = *qsa_;
+    if (!Q.tree_rows) return;  // a chain: qsa_index appended its keys
+    if (m < 1 || m > Q.tree_rows) throw std::invalid_argument("muse: accepted nodes outside the draft tree");
+    DevCtx & D = cur();
+    for (auto & [l, L] : Q.layer) {
+        const float * keys = L.node_keys.as<float>();
+        if (path) {
+            tqllm_cuda::qsa_gather_rows(keys, path, m, kDim * 4, Q.kraw.p, D.stream);
+            keys = Q.kraw.as<float>();
+        }
+        L.index->append_dpos(keys, m, L.k_norm.as<float>(), D.dpos.as<int>(), int(context_), D.stream);
+    }
+    Q.tree_rows = 0;
 }
 
 uint64_t MuseEngine::qsa_epoch() const { return qsa_ ? uint64_t(qsa_->budget) : 0u; }
@@ -162,13 +190,14 @@ void MuseEngine::qsa_index(uint32_t l, const bf16 * x, int n) {
         L.index->append(Q.kraw.as<float>(), n, L.k_norm.as<float>(), D.stream);
         return;
     }
-    tqllm_cuda::qsa_project(Q.xh.as<__half>(), L.w.as<__half>(), Q.kraw.as<float>(), kHeads * kDim, kDim, n, H, D.stream);
-    L.index->append_dpos(Q.kraw.as<float>(), n, L.k_norm.as<float>(), D.dpos.as<int>(), int(context_), D.stream);
-    if (qsa_dense_rows_ < n)
+    float * keys = (tree_verify_ ? L.node_keys : Q.kraw).as<float>();
+    tqllm_cuda::qsa_project(Q.xh.as<__half>(), L.w.as<__half>(), keys, kHeads * kDim, kDim, n, H, D.stream);
+    if (!tree_verify_) L.index->append_dpos(keys, n, L.k_norm.as<float>(), D.dpos.as<int>(), int(context_), D.stream);
+    if (qsa_sparse_)
         tqllm_cuda::qsa_project(Q.xh.as<__half>(), L.w.as<__half>(), Q.qraw.as<float>(), 0, kHeads * kDim, n, H, D.stream);
 }
 
-// Attention of the sparse rows [qsa_dense_rows_, n) into `out` (gated, in `mode` for o_proj).
+// Attention of the sparse rows of n into `out` (gated, in `mode` for o_proj).
 void MuseEngine::qsa_attend(uint32_t l, const bf16 * q, const bf16 * gate, size_t gate_stride, void * out, int n, mk::PrepOut mode) {
     MuseQsa & Q = *qsa_;
     auto & L = Q.layer.at(l);
@@ -176,17 +205,28 @@ void MuseEngine::qsa_attend(uint32_t l, const bf16 * q, const bf16 * gate, size_
     const SlotState & st = sl();
     const size_t QD = hp.q_dim();
     const auto kb = qsa_row_bytes(k_bits_), vb = qsa_row_bytes(v_bits_);
-    const tqllm_cuda::QsaDeviceSelection sel = L.index->select_batch_dpos(
-        Q.qraw.as<float>(), L.q_norm.as<float>(), D.dpos.as<int>(), int(context_) - n, n, *Q.scratch, D.stream);
-    const size_t W = size_t(sel.width), first = size_t(qsa_dense_rows_);
-    const int32_t * picks = sel.positions + first * W;
-    const int count = int((size_t(n) - first) * W);
-    tqllm_cuda::qsa_gather_rows(st.kc[l].p, picks, count, int(kb.first), Q.k.p, D.stream);
-    tqllm_cuda::qsa_gather_rows(st.vc[l].p, picks, count, int(vb.first), Q.v.p, D.stream);
-    if (kb.second) tqllm_cuda::qsa_gather_rows(st.kc_s[l].p, picks, count, int(kb.second), Q.ks.p, D.stream);
-    if (vb.second) tqllm_cuda::qsa_gather_rows(st.vc_s[l].p, picks, count, int(vb.second), Q.vs.p, D.stream);
-    for (size_t r = first; r < size_t(n); ++r) {  // each row has its own picks: one query over W rows
-        const size_t at = (r - first) * W;
+    const int * dpos = D.dpos.as<int>(), * dep = D.d_tree_dep.as<int>(), max_pos = int(context_) - n;
+    const tqllm_cuda::QsaDeviceSelection sel = tree_verify_
+        ? L.index->select_batch_tree_dpos(Q.qraw.as<float>(), L.q_norm.as<float>(), L.node_keys.as<float>(), dpos, dep, dep + kMaxVerifyN,
+                                          L.k_norm.as<float>(), max_pos, n, *Q.scratch, D.stream)
+        : L.index->select_batch_dpos(Q.qraw.as<float>(), L.q_norm.as<float>(), dpos, max_pos, n, *Q.scratch, D.stream);
+    const size_t W = size_t(sel.width);
+    // A dense row's picks do not fill the width, so only runs of sparse rows are copied (a tree across the threshold has several).
+    for (int first = 0, end; first < n; first = end) {
+        const uint32_t kind = qsa_sparse_ >> first & 1u;
+        for (end = first + 1; end < n && (qsa_sparse_ >> end & 1u) == kind;) ++end;
+        if (!kind) continue;
+        const int32_t * picks = sel.positions + size_t(first) * W;
+        const int count = (end - first) * int(W);
+        const size_t to = size_t(first) * W;
+        tqllm_cuda::qsa_gather_rows(st.kc[l].p, picks, count, int(kb.first), Q.k.as<char>() + to * kb.first, D.stream);
+        tqllm_cuda::qsa_gather_rows(st.vc[l].p, picks, count, int(vb.first), Q.v.as<char>() + to * vb.first, D.stream);
+        if (kb.second) tqllm_cuda::qsa_gather_rows(st.kc_s[l].p, picks, count, int(kb.second), Q.ks.as<char>() + to * kb.second, D.stream);
+        if (vb.second) tqllm_cuda::qsa_gather_rows(st.vc_s[l].p, picks, count, int(vb.second), Q.vs.as<char>() + to * vb.second, D.stream);
+    }
+    for (size_t r = 0; r < size_t(n); ++r) {  // each row has its own picks: one query over W rows
+        if (!(qsa_sparse_ >> r & 1u)) continue;
+        const size_t at = r * W;
         mk::attention_hd128_gated_quant(q + r * QD, Q.k.as<char>() + at * kb.first, Q.v.as<char>() + at * vb.first,
                                         reinterpret_cast<const __half *>(Q.ks.as<char>() + at * kb.second),
                                         reinterpret_cast<const __half *>(Q.vs.as<char>() + at * vb.second), k_bits_, v_bits_,

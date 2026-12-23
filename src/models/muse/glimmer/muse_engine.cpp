@@ -838,7 +838,7 @@ void MuseEngine::allocate() {
                      cudaHostAllocMapped | cudaHostAllocPortable));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_v_), max_verify * 16u * sizeof(float)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_i_), max_verify * 16u * sizeof(uint32_t)));
-    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), size_t(kMaxVerifyN) * sizeof(int)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), 2u * size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_kv_descs_),
@@ -867,7 +867,7 @@ void MuseEngine::allocate() {
             D.fq4_meta = Buf(size_t(kMaxVerifyN) * (max_in_pad / 256u) * sizeof(tqllm_cuda::Fq4ActGrp));
         }
         D.dpos = Buf(size_t(slots_) * sizeof(int));
-        D.d_tree_dep = Buf(size_t(kMaxVerifyN) * sizeof(int));
+        D.d_tree_dep = Buf(2u * size_t(kMaxVerifyN) * sizeof(int));
         D.d_tree_anc = Buf(size_t(kMaxVerifyN) * sizeof(uint16_t));
         D.d_tree_path = Buf(size_t(kMaxVerifyN) * sizeof(int));
         if (D.range.hi > D.range.lo) {
@@ -1593,7 +1593,9 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
             void * o_in = (o_mode == mk::PrepOut::Bf16) ? static_cast<void *>(at) : D.xh.p;
             const int * tdep = tree_verify_ ? D.d_tree_dep.as<int>() : nullptr;
             const uint16_t * tanc = tree_verify_ ? D.d_tree_anc.as<uint16_t>() : nullptr;
-            const int dense = qsa_ && !is_swa ? qsa_dense_rows_ : n;  // the rows after them are sparse
+            const uint32_t sparse = qsa_ && !is_swa ? qsa_sparse_ : 0u;
+            int dense = n;  // dense attention up to the last dense row; qsa_attend writes the sparse rows after it
+            while (dense > 0 && (sparse >> (dense - 1) & 1u)) --dense;
             if (dense > 0 && quant_kv) {
                 mk::attention_hd128_gated_quant(q, st.kc[l].p, st.vc[l].p, kc_s, vc_s, k_bits_, v_bits_,
                                                 gate_ptr, gate_stride, o_in, D.part.as<float>(),
@@ -1604,7 +1606,7 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
                                           dp, dense, seq_hint, NH, NKV, scale, window, ring, o_mode, D.stream,
                                           tdep, tanc);
             }
-            if (dense < n) {
+            if (sparse) {
                 qsa_attend(l, q, gate_ptr, gate_stride, o_in, n, o_mode);
             }
             linear_prepared(L.o, at, pr, n, o_mode, all_rows);
@@ -1846,11 +1848,12 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
     verify_amax_mapped_ready_ = uses_mapped_verify_amax(n, head, all_rows, need_full_logits);
     const bool tree_active = all_rows && tree_verify_;
     const int seq_max = int(pos) + n;
-    const int dense_rows = qsa_ ? qsa_begin(pos, n) : n;
-    const bool graph_eligible = head && (dense_rows == 0 || dense_rows == n) && !has_active_images_in_range(pos, n) &&
+    const uint32_t sparse = qsa_ ? qsa_begin(pos, n) : 0u;
+    const bool one_kind = sparse == 0u || sparse == (1u << n) - 1u;  // all rows dense or all sparse
+    const bool graph_eligible = head && one_kind && !has_active_images_in_range(pos, n) &&
         ((n == 1 && !all_rows) || (all_rows && n >= 1 && n <= kMaxVerifyN));
     const int mode_key = (cur_slot_ << 4) | (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0) | (tree_active ? 8 : 0) |
-                         (dense_rows < n ? 4 : 0);
+                         (sparse ? 4 : 0);
     const int bucket = std::max<int>(640, int(context_));
     const int eager_hint = (n <= kMaxVerifyN) ? bucket : seq_max;
     const DevCtx::MuseGraphKey gkey{n, mode_key, bucket};
