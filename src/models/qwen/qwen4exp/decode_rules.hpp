@@ -239,6 +239,15 @@ inline DflCaptureSlice dfl_capture_slice(int b, int e, int prompt_len, int ring,
     const int cap = feat_rows > 0 ? feat_rows : n;
     return {true, n > cap ? n - cap : 0};
 }
+// Maximum prefill chunk rows allowed when a DFlash2 drafter is loaded: keeps the pre-ring cap
+// (16384 on small cards, max_chunk otherwise) even when dfl_feat is ring-sized so small cards keep
+// their 16K turn grid and 2048 QSA selection block instead of inflating to 24K/1024.
+inline int dfl_prefill_chunk_cap(bool has_dfl, bool small_card, int engine_chunk, int feat_rows,
+                                 bool ring_capture, int max_chunk = 32768) {
+    if (!has_dfl) return max_chunk;
+    const int cap = std::max(std::clamp(engine_chunk, 64, small_card ? 16384 : max_chunk), kBatchRowsMax);
+    return ring_capture ? cap : feat_rows;
+}
 // Several sequences step in one shared pass when an MTP or DFlash2 drafter is loaded (or plain decode with drafts == 0).
 // A sequence with images (its own M-RoPE table) steps alone.
 inline bool batched_spec_step(int active, int drafts, bool images, bool spec_loaded) {
