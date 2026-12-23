@@ -534,6 +534,7 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         if (ty == GGML_IQ4_NL) return (cols % 128) == 0;
         if (ty == GGML_Q6_K) return (cols % 256) == 0;
         if (ty == GGML_X3) return (cols % 128) == 0;
+        if (ty == GGML_NVFP4G) return (cols % 128) == 0;
         return false;
     };
     struct FusedPart {

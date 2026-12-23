@@ -172,6 +172,23 @@ inline Mxfp4Pair quantize_mxfp4_both(const std::vector<float> & w, int rows, int
     return out;
 }
 
+// GGML_NVFP4G file blocks (per 128 weights: the row's global, 8 group scales, 64 bytes of codes) from the runtime layout:
+// w = codes, aux = a row's group scales, then its global.
+inline std::vector<char> nvfp4g_blocks(const std::vector<uint8_t> & w, const std::vector<uint8_t> & aux, int rows, int cols) {
+    const size_t nb = size_t(cols) / 128, wr = size_t(cols) / 2, ar = size_t(cols) / 16 + 4;
+    CHECK(cols % 128 == 0 && w.size() == size_t(rows) * wr && aux.size() == size_t(rows) * ar);
+    std::vector<char> out(size_t(rows) * nb * 76u);
+    for (size_t r = 0; r < size_t(rows); ++r) {
+        for (size_t b = 0; b < nb; ++b) {
+            char * blk = out.data() + (r * nb + b) * 76u;
+            std::memcpy(blk, aux.data() + (r + 1) * ar - 4, 4);
+            std::memcpy(blk + 4, aux.data() + r * ar + b * 8, 8);
+            std::memcpy(blk + 12, w.data() + r * wr + b * 64, 64);
+        }
+    }
+    return out;
+}
+
 // Minimal GGUF v3 writer supporting F32, BF16, Q8_0, and MXFP4 tensors + metadata arrays
 struct GgufWriter {
     struct Entry {
@@ -350,5 +367,8 @@ inline double cosine_sim(const std::vector<float> & a, const std::vector<float> 
 }
 
 void run_nemochonk_flash_ref_tests(const std::filesystem::path & dir, const std::vector<int32_t> & ids);
+#ifdef NEMOCHONK_TEST_CUDA
+void run_nemochonk_nvfp4g_parity_test(const std::filesystem::path & dir);
+#endif
 
 }  // namespace nemochonk_test
