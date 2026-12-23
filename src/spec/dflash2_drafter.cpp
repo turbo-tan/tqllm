@@ -330,13 +330,16 @@ void Dflash2Drafter::mm(const Mat & m, const __nv_bfloat16 * x, __nv_bfloat16 * 
     if (n > 64 && n <= 2048 && m.type != 1018 && m.type != GGML_FQ4 &&
         tqllm_cuda::Fp8Gemm::mxfp8_supported() && (m.cols % 32) == 0 && (m.rows % 16) == 0) {
         const size_t fr = fp8_ ? 0 : tqllm::driver_free_bytes();
-        const bool have_room = fp8_ || fr >= (size_t(1536) << 20);
+        const size_t max_rows = std::max({size_t(hidden_), size_t(w_kv_all_.rows), size_t(L_[0].w_qkv.rows), size_t(L_[0].w_gu.rows)});
+        const size_t max_cols = std::max({size_t(fc_.cols), size_t(ffn_), size_t(heads_ * hd_)});
+        const size_t res_cap = fr >= (size_t(4) << 30) ? (size_t(512) << 20) : (size_t(384) << 20);
+        // FP8 is optional: its buffers (weights as FP8 and as FP16, activations, the kept weights, cuBLAS work space) must
+        // fit and leave 1 GiB for the recorded step graphs and an image
+        const size_t fp8_bytes = 3 * max_rows * max_cols + max_cols * 2048 + res_cap + (size_t(64) << 20);
+        const bool have_room = fp8_ || fr >= fp8_bytes + (size_t(1) << 30);
         if (have_room) {
             if (!fp8_) {
                 fp8_ = std::make_unique<tqllm_cuda::Fp8Gemm>();
-                const size_t max_rows = std::max({size_t(hidden_), size_t(w_kv_all_.rows), size_t(L_[0].w_qkv.rows), size_t(L_[0].w_gu.rows)});
-                const size_t max_cols = std::max({size_t(fc_.cols), size_t(ffn_), size_t(heads_ * hd_)});
-                const size_t res_cap = fr >= (size_t(4) << 30) ? (size_t(512) << 20) : (size_t(384) << 20);
                 fp8_->init(max_rows * max_cols, size_t(max_cols) * 2048, int(max_rows), 2048, res_cap);
             }
             const __half * whp = nullptr;

@@ -666,10 +666,9 @@ public:
 
 private:
     struct Buffers {
-        size_t layer_w, small_w, cols, pos, idx, x, t, qkv, a, f, h, s, out;
-        size_t total() const {
-            return layer_w + small_w + cols + pos + idx + x + t + qkv + a + f + h + s + out;
-        }
+        // work: the input patches, then a layer's QKV and attention output, then its MLP rows; never two of them at once
+        size_t layer_w, small_w, pos, idx, x, t, work, h, s, out;
+        size_t total() const { return layer_w + small_w + pos + idx + x + t + work + h + s + out; }
     };
 
     Buffers calc_buffers(int pw, int ph) const {
@@ -688,15 +687,13 @@ private:
         b.layer_w = std::max(vit_layer_b, proj_stage_b);
         // patch_w (D*kk) + ln_pre (2*D) + ln_post (2*D) + per-layer norms/biases (11*D + FF)
         b.small_w = (D * kk + 15u * D + FF) * 4u;
-        b.cols = N * kk * 4u;
         b.pos = N * 2u * 4u;
         b.idx = 2u * N * 4u;  // window_index + reverse_indices
         b.x = N * D * 4u;
         b.t = std::max({N * D, n_out * D * m2, n_out * PH}) * 4u;
-        b.qkv = N * 3u * D * 4u;
-        b.a = N * D * 4u;
-        b.f = std::max({N * FF, n_out * PH, n_out * P}) * 4u;
-        b.h = std::max({N * D, N * FF, n_out * D * m2, n_out * PH}) * 2u;
+        const size_t mlp = std::min(N, size_t(kMlpRows));
+        b.work = std::max({N * kk, N * 4u * D, mlp * FF, n_out * PH, n_out * P}) * 4u;
+        b.h = std::max({N * D, mlp * FF, n_out * D * m2, n_out * PH}) * 2u;
         b.s = size_t(QB) * N * 4u;
         b.out = n_out * P * 4u;
         return b;
@@ -794,14 +791,11 @@ private:
         const Buffers b = calc_buffers(pw, ph);
         d_layer_w = Dev(b.layer_w);
         d_small_w = Dev(b.small_w);
-        d_cols = Dev(b.cols);
         d_pos = Dev(b.pos);
         d_idx = Dev(b.idx);
         d_x = Dev(b.x);
         d_t = Dev(b.t);
-        d_qkv = Dev(b.qkv);
-        d_a = Dev(b.a);
-        d_f = Dev(b.f);
+        d_work = Dev(b.work);
         d_h = Dev(b.h);
         d_s = Dev(b.s);
         d_out = Dev(b.out);
@@ -810,14 +804,11 @@ private:
     void release_scratch() {
         d_layer_w = Dev();
         d_small_w = Dev();
-        d_cols = Dev();
         d_pos = Dev();
         d_idx = Dev();
         d_x = Dev();
         d_t = Dev();
-        d_qkv = Dev();
-        d_a = Dev();
-        d_f = Dev();
+        d_work = Dev();
         d_h = Dev();
         d_s = Dev();
     }
@@ -1023,7 +1014,7 @@ private:
             ck(cudaMemcpyAsync(d_ln_pre_b, lpre_b.data(), lpre_b.size() * sizeof(float), cudaMemcpyHostToDevice, st));
             ck(cudaMemcpyAsync(d_ln_post_w, lpost_w.data(), lpost_w.size() * sizeof(float), cudaMemcpyHostToDevice, st));
             ck(cudaMemcpyAsync(d_ln_post_b, lpost_b.data(), lpost_b.size() * sizeof(float), cudaMemcpyHostToDevice, st));
-            ck(cudaMemcpyAsync(d_cols.p, cols.data(), cols.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+            ck(cudaMemcpyAsync(d_work.p, cols.data(), cols.size() * sizeof(float), cudaMemcpyHostToDevice, st));
             ck(cudaMemcpyAsync(d_t.p, pos_e.data(), pos_e.size() * sizeof(float), cudaMemcpyHostToDevice, st));
             ck(cudaMemcpyAsync(d_pos.p, pos.data(), pos.size() * sizeof(int), cudaMemcpyHostToDevice, st));
             ck(cudaMemcpyAsync(d_win_idx, win_idx.data(), win_idx.size() * sizeof(int), cudaMemcpyHostToDevice, st));
@@ -1033,15 +1024,15 @@ private:
 
         auto * X = d_x.as<float>();
         auto * T = d_t.as<float>();
-        auto * QKV = d_qkv.as<float>();
-        auto * A = d_a.as<float>();
-        auto * F = d_f.as<float>();
+        auto * QKV = d_work.as<float>();
+        auto * A = QKV + size_t(N) * 3u * size_t(D);
+        auto * F = d_work.as<float>();
 
         // 3. Patch embedding + pos_embed -> ln_pre -> window_index reorder.
         {
             const float one = 1.f, zero = 0.f;
             cb(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, kk, &one, d_patch_w, kk,
-                           d_cols.as<float>(), kk, &zero, X, D));
+                           d_work.as<float>(), kk, &zero, X, D));
             tqllm_cuda::vis_add(X, T, int64_t(N) * D, st);
             tqllm_cuda::vis_layer_norm(X, d_ln_pre_w, d_ln_pre_b, T, N, D, eps, st);
             tqllm_cuda::vis_gather_rows(T, d_win_idx, X, N, D, st);
@@ -1097,8 +1088,12 @@ private:
             tqllm_cuda::vis_add(X, T, int64_t(N) * D, st);
 
             tqllm_cuda::vis_layer_norm(X, d_norm2_w, d_norm2_b, T, N, D, eps, st);
-            linear_ptr(d_w_fc1, d_b_fc1, D, FF, T, F, N, true, vit_gelu_tanh);
-            linear_ptr(d_w_fc2, d_b_fc2, FF, D, F, T, N, false, false);
+            for (int r0 = 0; r0 < N; r0 += kMlpRows) {
+                const int nr = std::min(kMlpRows, N - r0);
+                float * rows = T + size_t(r0) * size_t(D);
+                linear_ptr(d_w_fc1, d_b_fc1, D, FF, rows, F, nr, true, vit_gelu_tanh);
+                linear_ptr(d_w_fc2, d_b_fc2, FF, D, F, rows, nr, false, false);
+            }
             tqllm_cuda::vis_add(X, T, int64_t(N) * D, st);
         }
 
@@ -1147,8 +1142,9 @@ private:
     std::vector<MuseLayerRefs> layers;
     std::map<std::string, std::unique_ptr<os::ReadFile>> open_files;
 
-    Dev d_layer_w, d_small_w, d_cols, d_pos, d_idx, d_x, d_t, d_qkv, d_a, d_f, d_h, d_s, d_out;
+    Dev d_layer_w, d_small_w, d_pos, d_idx, d_x, d_t, d_work, d_h, d_s, d_out;
     static constexpr int QB = 1024;
+    static constexpr int kMlpRows = 4096;  // the MLP runs in row blocks, so its FF-wide buffers stay small on large images
 };
 
 }  // namespace

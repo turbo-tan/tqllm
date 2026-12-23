@@ -1,6 +1,7 @@
 #include "zero_copy_guard.hpp"
 #include <cstdlib>
 #include <stdexcept>
+#include <string>
 #include "dflash_kernels.cuh"
 #include "gumbel.hpp"
 
@@ -502,8 +503,11 @@ __global__ void dflash_tree_k(const uint32_t * idx, const float * score, const u
                               uint32_t * tok, int * par, int * dep, float inv_temp, float min_prob) {
     if (threadIdx.x || blockIdx.x) return;
     constexpr int MAXN = 16, POOL = 256;
-    float nlp[MAXN], plp[POOL];
-    int ncand[MAXN], ndep[MAXN], pd[POOL], pc[POOL], pp[POOL], np = 0, n = 1;
+    // Shared memory, not the stack: CUDA reserves a kernel's stack for every thread the GPU can hold, so 4 KB here took
+    // hundreds of MB at the first launch, and on a full card the launch was refused.
+    __shared__ float nlp[MAXN], plp[POOL];
+    __shared__ int ncand[MAXN], ndep[MAXN], pd[POOL], pc[POOL], pp[POOL];
+    int np = 0, n = 1;
     tok[0] = *anchor, par[0] = -1, dep[0] = 0, nlp[0] = 0.f, ncand[0] = 0, ndep[0] = 0;
     for (int i = 1; i <= budget && i < MAXN; ++i) dep[i] = -1;
     auto push = [&](int node) {
@@ -642,6 +646,8 @@ void dflash_pack_drafts(uint32_t anchor, const uint32_t * tok, int want,
 void dflash_tree(const uint32_t * idx, const float * score, const uint32_t * anchor, int B, int budget, uint32_t * tok,
                  int * par, int * dep, cudaStream_t s, float inv_temp, float min_prob) {
     dflash_tree_k<<<1, 32, 0, s>>>(idx, score, anchor, B, budget, tok, par, dep, inv_temp, min_prob);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("dflash_tree: ") + cudaGetErrorString(e));
 }
 
 void gather_path(const PathGather * descs, int n, const int * cols, int k, int pos, cudaStream_t s) {
