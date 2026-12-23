@@ -36,7 +36,7 @@ struct PleHashDevice {
     const uint64_t * vocab_sizes = nullptr;
 };
 void fn_gather_ple_iq4nl(const uint8_t * table, const int * meta, const int * toks, float * out,
-                         const PleHashDevice & cfg, int n, cudaStream_t);
+                         const PleHashDevice & cfg, int n, cudaStream_t, const int * parents = nullptr);
 // Fused MTP pre-projection: Q5_K token_embd gather + enorm + hnorm + [en | hn] concat across streams into [n][hc][2*h].
 bool fn_mtp_embed_hnorm_cat(const uint8_t * table, const int * ids, const float * h_rows,
                              const float * enorm_w, const float * hnorm_w, float * cat,
@@ -137,7 +137,8 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
 void fn_gdn_fused(const float * qkv, const float * history, const float * conv_w, float * next_history, float * conv_out,
                   const float * alpha, const float * beta, const float * neg_a, const float * bias,
                   const float * state, float * next_state, float * out,
-                  int kh, int vh, int dim, int n, float eps, cudaStream_t, bool state_f16 = false, bool grouped = false);
+                  int kh, int vh, int dim, int n, float eps, cudaStream_t, bool state_f16 = false, bool grouped = false,
+                  const int * d_par = nullptr);
 struct GdnFusedSeqs {
     static constexpr int kMax = 128;
     int count = 0, off[kMax] = {}, n[kMax] = {};

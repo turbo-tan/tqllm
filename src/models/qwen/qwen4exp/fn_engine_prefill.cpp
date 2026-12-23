@@ -476,7 +476,9 @@ bool FlashNextEngine::abort_prefill(tqllm::TpComm * agreed_split) {
             if (m->prep_next_.valid()) { try { const size_t h0 = m->prep_next_.get().hist0; m->history.rollback(h0); } catch (...) {} }
             m->release_prefill(); m->pf_borrowed.clear(); m->prompt_emb.clear(); m->keep_embeddings = false;
         }
-        arena_resize(f_.arena_decode);
+        const bool arena_grew = f_.arena.size > f_.arena_decode;
+    arena_resize(f_.arena_decode);
+    if (host_res || arena_grew || P >= 256) trim_default_mempool();
         // a multi-chunk prompt cleared the MTP bank for its room and only its catch-up rebuilds it: rebuilt here before the
         // refill takes the free memory, else every later request failed at "expert bank upload of 500 MiB for layer 40"
         restore_mtp_bank();
@@ -756,12 +758,15 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                              (double(tqllm::device_free_bytes()) - double(before)) / 1048576.0);
         }
         // only once admitted: a refused request must not reset what running requests share
-        f_.cp->rt.trim_below = SIZE_MAX; ++f_.cp->rt.kv_epoch;
+        f_.cp->rt.trim_below = SIZE_MAX;
+        const bool any_hkv = std::any_of(slots_.begin(), slots_.end(), [](const auto & sl) { return sl.model_ && sl.model_->any_host_kv(); });
+        const bool has_gather = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
+        if (P0 || any_hkv || has_gather) ++f_.cp->rt.kv_epoch;
         if (g_arena) g_arena->used = 0;
         // Hand the pool's cached blocks back to plain cudaMalloc users (banks, staging and attention).
         if (const cudaError_t e = tqllm::clear_stale_cuda_error(); e != cudaSuccess)
             throw std::runtime_error(std::string("CUDA context lost by an earlier request (") + cudaGetErrorString(e) + "); restart tqserve");
-        ck(tqllm::trim_device_pool());
+        if (prompt.size() >= 256 || !reuse_model) ck(tqllm::trim_device_pool());
         // GB10: decode and the slots' states may have grown since the previous request kept these buffers.
         if (f_.cp->run.unified_memory && !keep_prefill_buffers(true, tqllm::device_free_bytes())) {
             auto & st = DecodeModel::stage();
@@ -769,7 +774,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 ck(cudaDeviceSynchronize()); f_.cp->rt.dhc.release();
                 for (auto & hp : st.half) if (hp) { ck(cudaFree(hp)); hp = nullptr; } st.half_bytes = 0; st.K = 0;
                 f_.cp->rt.qsa_batch.reset(); tqllm_cuda::fn_gdn_release_workspaces();
-                arena_resize(f_.arena_decode);
+                const bool arena_grew = f_.arena.size > f_.arena_decode;
+    arena_resize(f_.arena_decode);
+    if (host_res || arena_grew || P >= 256) trim_default_mempool();
                 ck(tqllm::trim_device_pool());
             }
         }
@@ -832,8 +839,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     // engine chunk gets its own length: the same experts stream either way, but the activation and staging buffers of a
     // 16K chunk cost 6.5 GB there, and giving up banks for them only adds the refill (11-11: 1.2K prompt 2.38 -> 2.16 s).
     constexpr int kMaxChunk = tqllm::flashnext::kPrefillChunkMax;
-    // a DFlash2 drafter captures every chunk row's features (5 x hidden BF16 each): the chunk is capped at its buffer
-    const int chunk_cap = f_.dfl_feat ? int(f_.dfl_feat_rows) : kMaxChunk;
+    // Non-split DFlash2 captures only the trailing ring window; split mode still needs full chunk capture.
+    const int chunk_cap = (!f_.cp->run.split && f_.drafter && f_.drafter->ring() > 0) ? kMaxChunk : (f_.dfl_feat ? int(f_.dfl_feat_rows) : kMaxChunk);
     int chunk = 0, block = 0; size_t arena_req = f_.arena_prefill; size_t heads_parked = 0;  // the arena a chunk needs: the start-up size, or less once the chunk has halved
     bool parking_heads = false;
     struct UnparkGuard {
@@ -930,6 +937,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         turn = chat && (!starts.empty() || P0 > 0);
         if (!cont) S().chat_ = chat;  // phase 2: phase 1's prompt kind decides what a next turn resumes from
         snap = cont ? 0 : chat ? turn_kept_at(starts, P0) : caching() ? snapshot_at(P, P0, kTail) : 0;
+        if (turn && turn_fast && P0 > 0 && T <= kTurnFastStep && snap > P0 && P - snap <= 8) snap = 0;
         turn_lm = turn && (turn_fast ? turn_fast_has_long(P0, P, snap) : turn_has_long(starts, P0, P));
         snap_at_start = live && !snap && !cont;
         if (snap_at_start) take_snapshot(S());  // a short next message: the same prompt again restores here
@@ -1546,8 +1554,8 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         S().out_.push_back(t[0]);
         if (first_token_hook_ && !hold_first) first_token_hook_();
     };
-    if (dfl) { S().model_->cap_layers = &f_.drafter->target_layers(); S().model_->cap_out = f_.dfl_feat->p; S().model_->cap_stride = f_.drafter->features(); S().model_->cap_next_attn_mix = f_.drafter->next_attn_mix(); }
-    else if (f_.drafter) { S().model_->cap_layers = nullptr; S().model_->cap_out = nullptr; S().model_->cap_next_attn_mix = false; }  // an MTP request: no capture
+    if (dfl) { S().model_->cap_layers = &f_.drafter->target_layers(); S().model_->cap_out = f_.dfl_feat->p; S().model_->cap_stride = f_.drafter->features(); S().model_->cap_skip = 0; S().model_->cap_next_attn_mix = f_.drafter->next_attn_mix(); }
+    else if (f_.drafter) { S().model_->cap_layers = nullptr; S().model_->cap_out = nullptr; S().model_->cap_skip = 0; S().model_->cap_next_attn_mix = false; }  // an MTP request: no capture
     std::unique_ptr<Device<float>> last_res;  // kv_inline: the prompt's last residual row, for its MTP layer after the trunk
     // a multi-chunk prompt's forwards (its 64-row snapshot tail too) take the split's pipelined send (pipelined_forward)
     struct PromptChunks { DecodeModel & m; PromptChunks(DecodeModel & d, bool on) : m(d) { m.prompt_chunks = on; } ~PromptChunks() { m.prompt_chunks = false; } }
@@ -1662,6 +1670,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             build_keep.c->set_build_keep(tqllm::flashnext::bank_tier_keep_bytes(
                 f_.cp->run.small_card, slots_.size() == 1 && f_.slots >= f_.cp->config.experts && !f_.drafter));
         auto & dm = *S().model_;  // a kept state inside this chunk is taken while its layers run (prefill_layer)
+        if (dfl) {
+            const auto sl = tqllm::flashnext::dfl_capture_slice(b, e, P, !run.split ? f_.drafter->ring() : 0, int(f_.dfl_feat_rows));
+            dm.cap_out = sl.active ? f_.dfl_feat->p : nullptr; dm.cap_skip = sl.skip;
+        }
         std::unique_ptr<Device<float>> rows;
         if (first_prep) {
             rows = dm.step(first_tokens, nullptr, &*first_prep);
@@ -1673,11 +1685,19 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
         for (const auto & [off, w] : dm.state_cuts) taken[w] = dm.cut_calls > 0 && dm.cut_fired[w] == dm.cut_calls;
         dm.state_cuts.clear(); dm.on_state_cut = nullptr;
-        if (dfl && head) { f_.drafter->select_sequence(cur_); f_.drafter->inject(f_.dfl_feat->p, e - b, uint32_t(b)); }  // the chunk's features into the drafter's K/V
+        const bool inj_dfl = dfl && head && dm.cap_out;
+        if (inj_dfl && e < P) {
+            f_.drafter->select_sequence(cur_);
+            f_.drafter->inject(f_.dfl_feat->p, (e - b) - dm.cap_skip, uint32_t(b + dm.cap_skip));
+        }
         lap(trunk_ms, tl);
         if (req_log) std::fprintf(stderr, "tqllm: req chunk [%d, %d)\n", b, e);
         stamp("step returned");
         after_chunk(b, e, rows.get(), tl);
+        if (inj_dfl && e == P) {
+            f_.drafter->select_sequence(cur_);
+            f_.drafter->inject(f_.dfl_feat->p, (e - b) - dm.cap_skip, uint32_t(b + dm.cap_skip));
+        }
         // #241: the K/V rows this prompt keeps on the device, set once its first chunk has run: every chunk buffer is at
         // its peak (the pool keeps its high-water blocks) and the K/V buffers hold the decode share, so the free memory
         // beyond the kernels' own scratch (the sized plan's workspace, select_prefill_reserve_bytes: the chunk choice's
@@ -1711,6 +1731,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         }
     }
     S().model_->prompt_chunks = false;
+    if (dfl) { S().model_->cap_out = f_.dfl_feat->p; S().model_->cap_skip = 0; }
     if (run.split) DecodeModel::split_release_staging();
     if (host_res) {
         mem_note("after trunk prefill");
@@ -1749,7 +1770,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     }
     if (!tail_refilled && !host_res && (turn ? turn_lm : T >= 256) && chunk >= 256) S().model_->release_prefill();  // single-chunk layer-major prompt
     S().model_->prompt_emb.clear(); S().model_->keep_embeddings = false;
+    const bool arena_grew = f_.arena.size > f_.arena_decode;
     arena_resize(f_.arena_decode);
+    if (host_res || arena_grew || P >= 256) trim_default_mempool();
     f_.arena.high = 0;  // decode high-water from here (LEDGER decode of: arena high)
     // the prompt's K/V share ends with its prefill: decode keeps the decode share (its unwritten pages go back now, the
     // written ones with kv_to_host below), so the bank refill gets the memory the prefill's K/V held

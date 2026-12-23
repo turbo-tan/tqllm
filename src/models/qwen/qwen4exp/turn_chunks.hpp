@@ -44,7 +44,7 @@ inline int turn_kept_at(const std::vector<int> & starts, int from) { return !sta
 // layer-major. A follow-up then needs no prefill plan: no bank is lent, nothing streams (RTX 3090, ISTA IQ3_XXS, 30K chat:
 // 24-token follow-ups 2.5 s layer-major). kTurnShort is the layer-major floor (kLayerMajorChunkMin); kTurnStep is the
 // decode-size block a reused part already used (reused_read_rows: one step of every row did not fit at 128K).
-constexpr int kTurnShort = 256, kTurnStep = 8;
+constexpr int kTurnShort = 256, kTurnStep = 8, kTurnFastStep = 64;
 // A short chunk runs as decode steps, which build the lent layers' banks until the device is
 // full: while banks are lent and the MTP bank is still cleared for the prompt, it comes back before that chunk (16 GB
 // V100, --prompt-cache on, 7.6K prompt in 2048 chunks + a 5-token tail: the tail's banks took 10.5 GB, MTP upload OOM).
@@ -116,7 +116,7 @@ inline int turn_piece_chunk(const std::vector<int> & starts, int from, int promp
 inline int turn_fast_piece_end(int from, int t, int prompt, int chunk, int kept) {
     int e = std::min(prompt, t + chunk);
     if (kept > t && kept < e) e = kept;
-    return prompt - from < kTurnShort ? std::min(e, t + kTurnStep) : e;
+    return prompt - from < kTurnShort ? std::min(e, t + kTurnFastStep) : e;
 }
 // --turn-chunks fast: does [from, prompt) hold a layer-major piece (kTurnShort tokens or more before or after the kept start)
 inline bool turn_fast_has_long(int from, int prompt, int kept) {

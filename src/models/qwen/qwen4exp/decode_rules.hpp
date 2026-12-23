@@ -199,6 +199,16 @@ inline int batch_drafts(int active, int drafts, int topk, int slots, int experts
     }
     return -1;
 }
+struct DflCaptureSlice { bool active = false; int skip = 0; };
+// DFlash2 keeps only the trailing `ring` prompt positions; chunks ending >= ring tokens before `prompt_len` need no
+// feature capture/inject, and chunks wider than `feat_rows` only capture their trailing `feat_rows` rows.
+inline DflCaptureSlice dfl_capture_slice(int b, int e, int prompt_len, int ring, int feat_rows) {
+    const int n = e - b;
+    if (n <= 0) return {};
+    if (ring > 0 && e + ring <= prompt_len) return {};
+    const int cap = feat_rows > 0 ? feat_rows : n;
+    return {true, n > cap ? n - cap : 0};
+}
 // Several sequences step in one shared pass when an MTP or DFlash2 drafter is loaded (or plain decode with drafts == 0).
 // A sequence with images (its own M-RoPE table) steps alone.
 inline bool batched_spec_step(int active, int drafts, bool images, bool spec_loaded) {
@@ -279,8 +289,8 @@ inline bool attention_multi_fits(int rows, int heads, int dim, int longest) {
 // its end) when its bank holds every expert: rows up to graph_rows_max, whatever the slot count. Bounding the assignments
 // by the bank's slots as well stopped a 512-slot top-10 bank at 51 rows (np 18-21 at 3 rows, np 26-32 at 2 ran eager
 // with a readback per layer).
-inline bool device_maps(int n, int topk, int bank_slots, int experts, bool spec, bool need_dedup = true) {
-    return bank_slots >= experts && (spec || n == 1) && (!need_dedup ? n <= kBatchRowsMax : n <= graph_rows_max(topk));
+inline bool device_maps(int n, int topk, int bank_slots, int experts, bool spec, bool need_dedup = true, bool fast_short = false) {
+    return bank_slots >= experts && (spec || n == 1 || (fast_short && n <= 128)) && (!need_dedup ? n <= kBatchRowsMax : n <= graph_rows_max(topk));
 }
 // A one-sequence decode / verify layer whose maps are built on the device (every expert resident, no host wait in the layer)
 // runs the work that only reads the layer's inputs on a parallel branch (fn_runtime.hpp SideBranch): the shared expert beside

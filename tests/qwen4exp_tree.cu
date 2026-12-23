@@ -357,6 +357,20 @@ void test_gdn_fused() {
             float mds = 0.f;
             for (size_t i = 0; i < st.size(); ++i) mds = std::max(mds, std::fabs(__half2float(rs[i]) - __half2float(fs[i])));
             if (mds > 1e-4f) throw std::runtime_error("gdn_fused state_f16 diff: " + std::to_string(mds));
+
+            // Fused GDN tree verify parity vs ple_conv_tree + fn_gdn_tree
+            const auto par = random_tree(rng, n);
+            Dev<int> dpar(par);
+            Dev<float> qk_ws(size_t(n) * 2 * kh * dim), gates_ws(size_t(n) * 2 * vh);
+            Dev<float> t_conv(size_t(n) * channels), t_out(size_t(n) * vh * dim);
+            tqllm_cuda::ple_conv_tree(dqkv.p, dhist.p, dcw.p, dpar.p, t_conv.p, channels, n, 4, 1, nullptr);
+            tqllm_cuda::fn_gdn_tree(t_conv.p, dalpha.p, dbeta.p, dnega.p, dbias.p, dst.p, t_out.p, dpar.p,
+                                    qk_ws.p, gates_ws.p, kh, vh, dim, n, eps, nullptr, false);
+            tqllm_cuda::fn_gdn_fused(dqkv.p, dhist.p, dcw.p, nullptr, f_conv.p, dalpha.p, dbeta.p, dnega.p, dbias.p,
+                                     dst.p, nullptr, f_out.p, kh, vh, dim, n, eps, nullptr, false, false, dpar.p);
+            ck(cudaDeviceSynchronize());
+            check_vec("tree_conv", t_conv, f_conv, size_t(n) * channels);
+            check_vec("tree_out", t_out, f_out, size_t(n) * vh * dim);
         }
     }
     std::printf("gdn_fused: PASS\n");

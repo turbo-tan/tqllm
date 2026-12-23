@@ -757,7 +757,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         checkpoint.reserve_dfl_head_in(std::max(f.drafter->block(), tqllm::flashnext::kBatchRowsMax));
         // full 7-draft chain: tau 0.9 stopped it after 1.3-1.7 drafts (2x4090 split 11-14: python 183 -> 202, btree 162 ->
         // 180 tok/s without); prose, where the chain loses, drafts with MTP (pick_drafter)
-        f.dfl_feat_rows = size_t(std::max(std::clamp(f.chunk, 64, checkpoint.run.small_card ? 16384 : 32768), tqllm::flashnext::kBatchRowsMax));
+        const int dfl_ring = (!run.split && f.drafter->ring() > 0) ? f.drafter->ring() : 0;
+        f.dfl_feat_rows = size_t(std::max(dfl_ring > 0 ? dfl_ring : std::clamp(f.chunk, 64, checkpoint.run.small_card ? 16384 : 32768), tqllm::flashnext::kBatchRowsMax));
         f.dfl_feat = std::make_unique<Device<__nv_bfloat16>>(f.dfl_feat_rows * size_t(f.drafter->features()));
         std::fprintf(stderr, "tqllm: DFlash2 drafter %s: block %d, target layers %d..%d, %.0f MB%s\n", f.dflash.c_str(), f.drafter->block(),
                      f.drafter->target_layers().front(), f.drafter->target_layers().back(), f.drafter->device_bytes() / 1048576.0,

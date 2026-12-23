@@ -180,6 +180,17 @@ int main() {
           "not resident, 33+ sequences: plain batched decode (0 drafts)");
     check(batch_drafts(2, 3, 10, 512, 512) == 3, "2 sequences keep their drafts");
     check(batch_drafts(1, 3, 10, 10, 512) == 3, "one sequence: its own drafts");
+    {
+        const auto s0 = dfl_capture_slice(0, 16384, 129115, 2176, 2176);
+        const auto s1 = dfl_capture_slice(0, 1000, 3176, 2176, 2176);
+        const auto s2 = dfl_capture_slice(114688, 129111, 129115, 2176, 2176);
+        const auto s3 = dfl_capture_slice(129111, 129115, 129115, 2176, 2176);
+        const auto s4 = dfl_capture_slice(0, 4096, 10000, 0, 2048);
+        check(!s0.active && s0.skip == 0 && !s1.active && s1.skip == 0 &&
+              s2.active && s2.skip == 12247 && (129111 - 114688) - s2.skip == 2176 &&
+              s3.active && s3.skip == 0 && s4.active && s4.skip == 2048,
+              "dfl_capture_slice skips early chunks and slices trailing ring window");
+    }
     // CPU misses: miss-driven on discrete cards (any non-resident expert), the static eighth on small cards (F26)
     {
         int owned = 0; for (int e = 0; e < 512; ++e) owned += cpu_owned(3, e);
@@ -782,6 +793,9 @@ int main() {
             check(!layer_takes_waves(fit48, 16, 8, 64, true), "wide MTP verify block (<=64 distinct on 64-slot bank) keeps split path");
         }
         check(!device_maps(4, 10, 512, 512, false) && device_maps(1, 10, 512, 512, false), "prompt chunks keep the host maps");
+        check(device_maps(16, 8, 256, 256, false, true, true) && device_maps(128, 8, 256, 256, false, true, true) &&
+              !device_maps(129, 8, 256, 256, false, true, true),
+              "fast_short enables device maps for short prompt chunks <= 128 rows");
         check(!device_maps(graph_rows_max(10) + 1, 10, 512, 512, true), "past 1024 assignments with dedup: host maps");
         check(device_maps(kBatchRowsMax, 8, 512, 512, true, false) && !device_maps(kBatchRowsMax + 1, 8, 512, 512, true, false),
               "without dedup: device maps reach kBatchRowsMax");
@@ -1129,11 +1143,11 @@ int main() {
     {   // --turn-chunks fast: plain chunks from the read's start, cut at the kept message start; short pieces in decode steps
         auto pieces = [](int from, int P, int ch, int kept) {
             std::vector<int> e; for (int b = from; b < P; b = e.back()) e.push_back(turn_fast_piece_end(from, b, P, ch, kept)); return e; };
-        // 33K in 200 short messages, the generation prompt at 32990: two grid chunks and the rest, then 8-row steps
+        // 33K in 200 short messages, the generation prompt at 32990: two grid chunks and the rest, then 64-row steps
         check(pieces(0, 32999, 16384, 32990) == std::vector<int>({16384, 32768, 32990, 32999}),
               "200 messages: 16K chunks over the message starts, cut at the kept start, the generation prompt whole");
-        check(pieces(32990, 33040, 16384, 33030) == std::vector<int>({32998, 33006, 33014, 33022, 33030, 33038, 33040}),
-              "a short follow-up: decode steps, no plan");
+        check(pieces(32990, 33040, 16384, 33030) == std::vector<int>({33030, 33040}),
+              "a short follow-up: 64-row fast steps, no plan");
         check(pieces(0, 1000, 256, 0) == std::vector<int>({256, 512, 768, 1000}), "no kept start: the plain grid");
         check(turn_fast_has_long(0, 32999, 32990) && !turn_fast_has_long(32990, 33040, 33030) && turn_fast_has_long(100, 500, 0) &&
               turn_fast_has_long(0, 400, 300) && !turn_fast_has_long(0, 400, 200), "a layer-major piece when a part has kTurnShort tokens or more");

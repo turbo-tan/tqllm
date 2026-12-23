@@ -228,7 +228,7 @@ struct DecodeModel {
     int phys_layer(int slot) const { return loop_on() ? cp.loop_adapter->phys_layer(slot, c.layers) : slot; }
     // DFlash2 feature capture (null: off): after each layer in cap_layers, every row's stream mean goes to
     // cap_out + row * cap_stride + (index in cap_layers) * hidden (BF16), for the drafter's inject
-    const std::vector<int> * cap_layers = nullptr; __nv_bfloat16 * cap_out = nullptr; int64_t cap_stride = 0;
+    const std::vector<int> * cap_layers = nullptr; __nv_bfloat16 * cap_out = nullptr; int64_t cap_stride = 0; int cap_skip = 0;
     bool cap_next_attn_mix = false;
     void capture(int layer, const float * res, int n);
     void capture(int layer, const __nv_bfloat16 * res, int n);
@@ -418,20 +418,21 @@ struct DecodeModel {
                      if (copy_stream) { cudaStreamSynchronize(copy_stream); cudaStreamDestroy(copy_stream); }
                      if (miss_stream) { experts.release_miss_stream(miss_stream); if (mtp_experts) mtp_experts->release_miss_stream(miss_stream);
                                         cudaStreamSynchronize(miss_stream); cudaStreamDestroy(miss_stream); } }
-    void set_spec(bool on) { spec = on; for (auto & r : rec) r.spec = on; }
+    void set_spec(bool on) { join_accept(); spec = on; for (auto & r : rec) r.spec = on; }
     bool any_host_kv() const {
         for (const auto & a : att) if ((a.k && a.k->any_host()) || (a.v && a.v->any_host())) return true;
         if ((mtp_att.k && mtp_att.k->any_host()) || (mtp_att.v && mtp_att.v->any_host())) return true;
         return false;
     }
     void reset_for_request() {
+        join_accept();
         if (mtp_pending) (void) mtp_batch_end();
         if (prep_next_.valid()) prep_next_.get();
         ple_clear();
         think_tracker.reset();
         position = 0; spec = false; spec_pos0 = 0; spec_n = 0; spec_hist0 = 0; draft_conf = 1.f;
         prompt_chunks = false; keep_embeddings = false; prompt_emb.clear(); pf_borrowed.clear(); pf_refill.clear(); pf_refill_tail.clear();
-        cap_layers = nullptr; cap_out = nullptr; cap_stride = 0; cap_next_attn_mix = false;
+        cap_layers = nullptr; cap_out = nullptr; cap_stride = 0; cap_skip = 0; cap_next_attn_mix = false;
         state_cuts.clear(); cut_calls = 0; cut_fired[0] = cut_fired[1] = 0; on_state_cut = nullptr; pf_hold_next = false;
         for (auto & r : rec) {
             r.spec = false; r.last_n = 0;
@@ -867,7 +868,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
                                         HostPrep * prepared = nullptr, bool greedy_head = false, int run_passes = -1);
     std::vector<int> self_draft(int first_token, int count, int draft_passes = 1);
     std::unique_ptr<Device<float>> step_tree(const std::vector<int> & tokens, const std::vector<int> & parents,
-                                             const std::vector<int> & depths);
+                                             const std::vector<int> & depths, bool greedy_head = false);
     // Layer-outer prefill of consecutive chunks (each of 256+ tokens, in prompt order; experts read from the GGUF on
     // demand): every layer runs over all chunks before the next layer starts, so a layer's streamed experts are read once
     // per prompt instead of once per chunk (a 16K chunk streamed ~24 GB from a SATA drive). The same (layer, chunk) calls
@@ -894,7 +895,7 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     void accept_overlapped(int m);
     void join_accept() { if (accept_pending) { ck(cudaStreamWaitEvent(cudaStreamPerThread, accept_done, 0)); accept_pending = false; } }
     // Keep the tree path nodes `path` (`path[0] == 0`, strictly increasing): compact KV/saves and replay carried states.
-    void accept_tree(const std::vector<int> & path, const std::vector<int> & tree_tokens = {});
+    void accept_tree(const std::vector<int> & path, const std::vector<int> & tree_tokens = {}, bool overlapped = false);
     // accept for several sequences of one batched verify: every row copy in one launch and, per GDN layer, one replay for
     // all sequences that rolled back (the same bits as accept per sequence)
     static void accept_multi(const std::vector<std::pair<DecodeModel *, int>> & accepts);
