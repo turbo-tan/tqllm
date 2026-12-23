@@ -402,6 +402,7 @@ struct NemoChonkCuda final : Engine {
     bool available() const noexcept override { return !unusable.load(std::memory_order_acquire); }
     bool idle_pending() const override;
     void drain_idle() override;
+    bool drain_idle_collective() const noexcept override { return tp != nullptr; }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) override;
     void set_penalties(float repeat, float frequency) override;
     void set_full_logits(bool flag) override { full_logits_ = flag; }
@@ -428,6 +429,7 @@ struct NemoChonkCuda final : Engine {
     void init_background_preload(bool sync_tp = true);
     void refresh_preload_state_local(bool reset_cursor);
     void preload_full_banks_step_local(bool throw_on_error = false);
+    void maybe_retry_paused_preload() noexcept;
     void finish_preload_for_prompt(size_t new_tokens);
     void preload_full_banks();
     bool bank_full_for_layer(int layer) const;
@@ -697,6 +699,7 @@ struct NemoChonkCuda final : Engine {
     NemoChonkPreloadCursor preload_cursor;
     bool local_preload_pending = false;
     bool preload_paused = false;
+    size_t preload_paused_free_b = 0;
     bool lent_retry_pending = false;
     std::atomic<bool> cluster_preload_pending{false};
     bool preload_initialized = false;

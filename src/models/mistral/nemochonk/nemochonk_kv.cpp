@@ -223,7 +223,7 @@ size_t NemoChonkCuda::unbuilt_floor_bytes() const noexcept {
     for (int mi = 0; mi < n_local_moe; ++mi) {
         if (size_t(mi) < moe_slot_bytes.size() && size_t(mi) < moe_floor_slots.size() &&
             moe_slot_bytes[size_t(mi)] > 0 && !bank->bank_ready(mi)) {
-            bytes += moe_slot_bytes[size_t(mi)] * size_t(moe_floor_slots[size_t(mi)]);
+            bytes += moe_slot_bytes[size_t(mi)] * size_t(std::min(moe_floor_slots[size_t(mi)], bank->slots(mi)));
         }
     }
     return bytes;
@@ -243,20 +243,32 @@ size_t NemoChonkCuda::unbuilt_planned_bytes() const noexcept {
 void NemoChonkCuda::cap_unbuilt_to_free() {
     if (!bank || bank_budget_explicit || moe_slot_bytes.empty()) return;
     std::vector<size_t> unbuilt_sb(moe_slot_bytes.size(), 0u);
+    std::vector<int> cur_caps(moe_slot_bytes.size(), 0);
     bool any_unbuilt = false;
+    size_t planned_b = 0;
     for (int mi = 0; mi < n_local_moe; ++mi) {
         if (size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0 && !bank->bank_ready(mi)) {
             unbuilt_sb[size_t(mi)] = moe_slot_bytes[size_t(mi)];
+            cur_caps[size_t(mi)] = bank->slots(mi);
+            planned_b += unbuilt_sb[size_t(mi)] * size_t(cur_caps[size_t(mi)]);
             any_unbuilt = true;
         }
     }
     if (!any_unbuilt) return;
     const size_t keep = std::max(bank_keep_free, kNemoChonkMinDecodeReserve) + remaining_lazy_vram_pad();
-    const size_t fr = device_free_bytes();
-    const size_t avail_unbuilt = fr > keep ? fr - keep : 0u;
-    const auto cur_plan = expert_layer_slots(avail_unbuilt, unbuilt_sb, moe_vram_spread,
-                                             cfg.n_expert_used, cfg.n_expert);
-    bank->cap_unbuilt_layers(cur_plan.slots);
+    size_t fr = device_free_bytes();
+    size_t avail_unbuilt = fr > keep ? fr - keep : 0u;
+    if (planned_b > avail_unbuilt) {
+        trim_cuda_mempool();
+        fr = device_free_bytes();
+        avail_unbuilt = fr > keep ? fr - keep : 0u;
+    }
+    const auto next_caps = nemochonk_cap_unbuilt_slots(
+        avail_unbuilt, cur_caps, unbuilt_sb, moe_vram_spread, cfg.n_expert_used, cfg.n_expert);
+    bank->cap_unbuilt_layers(next_caps);
+    if (preload_initialized && !preload_paused) {
+        refresh_preload_state_local(/*reset_cursor=*/false);
+    }
 }
 
 void NemoChonkCuda::ensure_kv_mapped(int end_rows) {

@@ -1273,6 +1273,7 @@ std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
         stats[4] = prefill_us;
     }
     log_host_tier_profile();
+    maybe_retry_paused_preload();
     return generated;
 }
 

@@ -889,6 +889,7 @@ void NemoChonkCuda::fail() noexcept {
     first_logits_ready = false;
     local_preload_pending = false;
     preload_paused = false;
+    preload_paused_free_b = 0;
     lent_retry_pending = false;
     cluster_preload_pending.store(false, std::memory_order_release);
     if (tp) {
@@ -951,6 +952,7 @@ void NemoChonkCuda::refresh_preload_state_local(bool reset_cursor) {
     if (reset_cursor) {
         preload_cursor.reset();
         preload_paused = false;
+        preload_paused_free_b = 0;
         if (bank) preload_seen_drops = bank->stats().bank_drops;
     }
     if (!bank || unusable) {
@@ -1010,10 +1012,12 @@ void NemoChonkCuda::preload_full_banks_step_local(bool throw_on_error) {
                 throw std::runtime_error("nemochonk: insufficient VRAM to preload full bank on layer " +
                                          std::to_string(mi));
             }
+            trim_cuda_mempool();
             preload_cursor.layer = saved_layer;
             preload_cursor.next_expert = saved_expert;
             local_preload_pending = false;
             preload_paused = true;
+            preload_paused_free_b = device_free_bytes();
             std::fprintf(stderr, "nemochonk: background expert preload paused on layer %d "
                          "(planned %d/%d slots under VRAM pressure)\n",
                          mi, plan_guard.cap, cfg.n_expert);
@@ -1035,10 +1039,12 @@ void NemoChonkCuda::preload_full_banks_step_local(bool throw_on_error) {
                 throw;
             }
             // Resource pressure (OOM): restore cursor so a later regrow/free can retry, and pause preload.
+            trim_cuda_mempool();
             preload_cursor.layer = saved_layer;
             preload_cursor.next_expert = saved_expert;
             local_preload_pending = false;
             preload_paused = true;
+            preload_paused_free_b = device_free_bytes();
             std::fprintf(stderr, "nemochonk: background expert preload paused on layer %d: %s\n", mi, e.what());
             return;
         } catch (...) {
@@ -1052,10 +1058,11 @@ void NemoChonkCuda::preload_full_banks_step_local(bool throw_on_error) {
             // background preload so it never oscillates between evicting and reloading full banks.
             std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
             clear_decode_graphs();
+            trim_cuda_mempool();
             preload_cursor.reset();
             local_preload_pending = false;
             preload_paused = true;
-            preload_layers_target = 0;
+            preload_paused_free_b = device_free_bytes();
             if (!throw_on_error) {
                 std::fprintf(stderr, "nemochonk: background expert preload paused on layer %d (VRAM bank eviction)\n",
                              mi);
@@ -1080,6 +1087,23 @@ void NemoChonkCuda::preload_full_banks_step_local(bool throw_on_error) {
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - preload_t0).count());
         }
         preload_layers_target = 0;
+    }
+}
+
+void NemoChonkCuda::maybe_retry_paused_preload() noexcept {
+    if (unusable.load(std::memory_order_acquire) || !preload_initialized) return;
+    try {
+        if (preload_paused && bank) {
+            const NemoChonkScopedDevice dev_guard(owner_dev);
+            trim_cuda_mempool();
+            if (device_free_bytes() > preload_paused_free_b) {
+                refresh_preload_state_local(/*reset_cursor=*/true);
+            }
+        }
+        const bool any_more = tp_any_flag(has_actionable_idle_work(), /*throw_on_lost=*/false);
+        cluster_preload_pending.store(any_more, std::memory_order_release);
+    } catch (...) {
+        if (tp) fail();
     }
 }
 

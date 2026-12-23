@@ -1452,4 +1452,49 @@ inline constexpr bool nemochonk_finish_preload_for_prompt(size_t new_tokens, int
     return uint64_t(new_tokens) * uint64_t(n_expert_used) >= uint64_t(n_expert) * 4u;
 }
 
+// Cap unbuilt MoE layer slot counts to fit inside `avail_bytes` after lazy KV growth.
+// When any unbuilt layer is planned full (`cur_caps[l] >= experts`), keep as many planned-full layers full
+// as possible by taking the deficit from as few layers as possible (already-partial layers first, then one
+// full layer at a time down to `min_slots`, matching shrink(..., keep_full=true)) instead of spreading the
+// deficit across every layer and stopping background preloading (#362). When no unbuilt layer is planned full,
+// fall back to proportional expert_layer_slots().
+inline std::vector<int> nemochonk_cap_unbuilt_slots(size_t avail_bytes,
+                                                    const std::vector<int> & cur_caps,
+                                                    const std::vector<size_t> & unbuilt_slot_bytes,
+                                                    const std::vector<double> & spread,
+                                                    int min_slots, int experts) {
+    const size_t n = unbuilt_slot_bytes.size();
+    if (cur_caps.size() != n || spread.size() != n)
+        throw std::invalid_argument("nemochonk_cap_unbuilt_slots: mismatched layer vectors");
+    if (n == 0 || experts <= 0) return {};
+
+    bool any_unbuilt = false;
+    bool any_full_unbuilt = false;
+    size_t planned_bytes = 0;
+    std::vector<int> caps(n, 0);
+    for (size_t l = 0; l < n; ++l) {
+        if (!unbuilt_slot_bytes[l]) continue;
+        any_unbuilt = true;
+        caps[l] = std::clamp(cur_caps[l], 0, experts);
+        if (caps[l] >= experts) any_full_unbuilt = true;
+        planned_bytes += size_t(caps[l]) * unbuilt_slot_bytes[l];
+    }
+    if (!any_unbuilt || planned_bytes <= avail_bytes) return caps;
+
+    const int floor_k = std::clamp(min_slots, 1, experts);
+    if (!any_full_unbuilt) {
+        auto out = expert_layer_slots(avail_bytes, unbuilt_slot_bytes, spread, min_slots, experts).slots;
+        for (size_t l = 0; l < n; ++l) {
+            if (unbuilt_slot_bytes[l]) out[l] = std::max(out[l], std::min(caps[l], floor_k));
+        }
+        return out;
+    }
+
+    std::vector<int> floor(n, 0);
+    for (size_t l = 0; l < n; ++l) {
+        if (unbuilt_slot_bytes[l]) floor[l] = std::min(caps[l], floor_k);
+    }
+    return shrink_waterfill_caps(std::move(caps), floor, unbuilt_slot_bytes, planned_bytes - avail_bytes);
+}
+
 }  // namespace tqllm

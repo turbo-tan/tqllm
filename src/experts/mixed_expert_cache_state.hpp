@@ -93,7 +93,8 @@ struct MixedExpertCache::State {
     }
     void choose_cap(int layer) {
         if (layer_target.empty() || layer_cap.empty()) return;
-        const int target = layer_target[size_t(layer)], floor = layer_floor[size_t(layer)];
+        const int target = layer_target[size_t(layer)];
+        const int floor = std::min(layer_floor[size_t(layer)], target);
         const size_t per = slot_bytes(layer);
         if (!per) { layer_cap[size_t(layer)] = target; return; }
         // Water-fill only when full_bank (target >= experts) is achievable so full layers get device maps and zero evictions;
@@ -102,8 +103,8 @@ struct MixedExpertCache::State {
         size_t share = per, pending = 1, rem_half_floor = 0;
         for (int l = 0; l < layers; ++l) if (l != layer && !banks.count(l) && saved_piece.count(l)) {
             const size_t lb = slot_bytes(l);
-            const int lf = l < int(layer_floor.size()) ? layer_floor[size_t(l)] : floor;
             const int lt = l < int(layer_target.size()) ? layer_target[size_t(l)] : target;
+            const int lf = std::min(l < int(layer_floor.size()) ? layer_floor[size_t(l)] : floor, lt);
             share += lb; ++pending;
             rem_half_floor += lb * size_t(std::max(lf, lt / 2));
         }

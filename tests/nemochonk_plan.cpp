@@ -1355,6 +1355,43 @@ int main() {
               nemochonk_finish_preload_for_prompt(1024, 512, 2) &&
               !nemochonk_finish_preload_for_prompt(1024, 0, 10),
               "finish_preload_for_prompt: respects >=512 token floor and 4*E assignment coverage");
+
+        // Water-fill cap_unbuilt_slots: keeps planned-full unbuilt layers full under lazy KV growth (#362)
+        {
+            const std::vector<size_t> sb4(4, 1000u);
+            const std::vector<double> sp4(4, 0.0);
+            // Enough room for all 4 full layers -> untouched
+            check(nemochonk_cap_unbuilt_slots(192000u, {48, 48, 48, 48}, sb4, sp4, 4, 48) ==
+                      std::vector<int>({48, 48, 48, 48}),
+                  "cap_unbuilt_slots: full fit keeps all layers full");
+            // Small KV growth (10 slots short): takes only from layer 0, keeping layers 1..3 full
+            check(nemochonk_cap_unbuilt_slots(182000u, {48, 48, 48, 48}, sb4, sp4, 4, 48) ==
+                      std::vector<int>({38, 48, 48, 48}),
+                  "cap_unbuilt_slots: small deficit shrinks only layer 0, preserving 3 full layers");
+            // Larger KV growth (50 slots short): drops layer 0 to floor=4 (44) and layer 1 by 6, keeping 2..3 full
+            check(nemochonk_cap_unbuilt_slots(142000u, {48, 48, 48, 48}, sb4, sp4, 4, 48) ==
+                      std::vector<int>({4, 42, 48, 48}),
+                  "cap_unbuilt_slots: multi-layer deficit concentrates on fewest layers");
+            // Mixed partial + full: takes from partial layer 0 first before touching full layers 1..3
+            check(nemochonk_cap_unbuilt_slots(154000u, {30, 48, 48, 48}, sb4, sp4, 4, 48) ==
+                      std::vector<int>({10, 48, 48, 48}),
+                  "cap_unbuilt_slots: shrinks partial unbuilt layer before full layers");
+            // Built layer 0 (sb=0) ignored; deficit taken from unbuilt layer 1, keeping unbuilt 2..3 full
+            check(nemochonk_cap_unbuilt_slots(134000u, {0, 48, 48, 48}, {0u, 1000u, 1000u, 1000u}, sp4, 4, 48) ==
+                      std::vector<int>({0, 38, 48, 48}),
+                  "cap_unbuilt_slots: ignores already-built layers");
+            // No planned-full unbuilt layers: falls back to proportional expert_layer_slots()
+            const auto prop = nemochonk_cap_unbuilt_slots(80000u, {30, 30, 30, 30}, sb4, sp4, 4, 48);
+            check(prop == std::vector<int>({20, 20, 20, 20}),
+                  "cap_unbuilt_slots: partial-only unbuilt layers keep proportional distribution");
+            // Extreme pressure below min_slots floor clamps cleanly at min_slots=4 (both full and partial-only)
+            check(nemochonk_cap_unbuilt_slots(0u, {48, 48, 48, 48}, sb4, sp4, 4, 48) ==
+                      std::vector<int>({4, 4, 4, 4}),
+                  "cap_unbuilt_slots: clamps full layers at min_slots floor under extreme pressure");
+            check(nemochonk_cap_unbuilt_slots(0u, {30, 30, 30, 30}, sb4, sp4, 4, 48) ==
+                      std::vector<int>({4, 4, 4, 4}),
+                  "cap_unbuilt_slots: clamps partial-only layers at min_slots floor under extreme pressure");
+        }
     }
 
     if (fails) {

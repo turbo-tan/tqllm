@@ -314,8 +314,9 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
             CHECK(nemochonk_bank_full(*eng, 1) && nemochonk_bank_full(*eng, 2));
 
             // 3d. Evicted/unbuilt bank whose dynamic choose_cap() falls below kNemoChonkPreloadBatch (32):
-            //     drain_idle() must pause cleanly (available() stays true, no stunted partial bank built)
-            //     and recover to 100% full bank once VRAM frees up.
+            //     drain_idle() must pause cleanly (available() stays true, no stunted partial bank built),
+            //     stay paused if a request finishes without VRAM growing, and automatically retry and complete
+            //     full-bank preload after a finished request once free VRAM has grown (with no loan/shrink/KV shrink).
             nc.bank->set_layer_tiers({4, 4});
             nc.bank->release_bank(0);
             nc.bank->unplan_slots(0);
@@ -324,10 +325,15 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
             device_cap::limit(size_t(128) << 20);
             nc.drain_idle();
             CHECK(nc.available() && !nc.idle_pending() && nc.preload_paused && !nc.bank->bank_ready(0));
+            // Free VRAM has not grown yet: spec_finish() must not clear preload_paused or spin idle_pending().
+            (void) nc.spec_finish(nullptr);
+            CHECK(nc.preload_paused && !nc.idle_pending());
+            // Free VRAM grows (no loan, bank shrink, or KV shrink): a finished request re-arms background preload.
             device_cap::limit(SIZE_MAX);
-            nc.refresh_preload_state_local(/*reset_cursor=*/true);
-            nc.cluster_preload_pending.store(true, std::memory_order_release);
+            (void) nc.generate_spec(p12, 2, -1, nullptr);
+            CHECK(!nc.preload_paused && nc.idle_pending());
             (void) drain_all_engine(nc);
+            CHECK(!nc.idle_pending());
             CHECK(nemochonk_bank_full(*eng, 1) && nemochonk_bank_full(*eng, 2));
         }
 #else
@@ -404,6 +410,109 @@ void run_nemochonk_preload_tests(const fs::path & dir, const fs::path & mxfp4_hf
             fs::remove_all(ht_dir);
         }
     }
+
+    // 3f. Lazy KV (>16K context) + tight device_cap + long first prompt (and mid-answer KV growth):
+    //     when KV grows past 16,384 rows before preload finishes and all unbuilt full banks no longer fit
+    //     together, cap_unbuilt_to_free() must take the deficit from as few layers as possible so the
+    //     remaining layers stay planned-full and finish preloading instead of disqualifying every layer.
+#if defined(__linux__)
+    {
+        int integrated_kv = 0;
+        if (cudaDeviceGetAttribute(&integrated_kv, cudaDevAttrIntegrated, 0) == cudaSuccess && !integrated_kv) {
+            const fs::path kv_dir = dir / "nemochonk_exl3_preload_kv16k_hf";
+            fs::remove_all(kv_dir);
+            fs::create_directories(kv_dir);
+            constexpr int kv_nh = 2, kv_L = 256, kv_Fe = 512, kv_E = 48;
+            Exl3HfBuilder kb;
+            kb.K = 4;
+            kb.max_pos = 32768;
+            kb.rng.state = 0x77119933BB55DD77ull;
+            // "M*E*E*E": blk.0 GDP, blk.1..3 DSA+MoE (3 MoE layers, ~6.4 MiB/full bank)
+            kb.write_config(kv_dir, "M*E*E*E", 256, kv_L, kv_Fe, kv_E, kv_nh);
+            SafeWriter ksw;
+            kb.add_globals(ksw);
+            kb.add_gdp(ksw, 0);
+            for (int ml : {1, 3, 5}) kb.add_dsa_moe(ksw, ml, kv_nh, kv_L, kv_Fe, kv_E, /*exp_kh=*/8);
+            ksw.write(kv_dir / "model.safetensors");
+
+            GgufFile gk = gguf_open(kv_dir.string());
+            const NemoChonkConfig cfg_kv = nemochonk_parse_config(gk);
+            const auto p17k = make_prompt(17000, 19u);
+            struct CapGuard { ~CapGuard() noexcept { device_cap::limit(SIZE_MAX); } } cap_guard;
+
+            // (a) Long first prompt (>16,384 tokens) right after startup: layer 0 absorbs the ~20-slot deficit
+            //     while layers 1 and 2 stay 48/48 and finish full-bank preload; later short prompt regrows layer 0.
+            {
+                auto eng_kv = make_nemochonk_engine(gk, cfg_kv, 32768, {0, uint32_t(cfg_kv.n_layer)}, {},
+                                                    /*expert_budget=*/0, size_t(64) << 20, nullptr, 0,
+                                                    /*enable_mtp=*/false);
+                eng_kv->set_ignore_eos(true);
+                nemochonk_init_background_preload(*eng_kv);
+                auto & nck = dynamic_cast<NemoChonkCuda &>(*eng_kv);
+                if (nck.dsa_kv.lazy()) {
+                    CHECK(nck.n_local_moe == 3);
+                    for (int mi = 0; mi < 3; ++mi) {
+                        CHECK(!nck.bank->bank_ready(mi) && nck.bank->slots(mi) == kv_E);
+                    }
+                    const size_t kv_before = nck.dsa_kv.mapped_bytes();
+                    const size_t sb = nck.moe_slot_bytes[0];
+                    const size_t total_unbuilt = size_t(3 * kv_E) * sb;
+                    const size_t keep = std::max(nck.bank_keep_free, kNemoChonkMinDecodeReserve) +
+                                        nck.remaining_lazy_vram_pad();
+                    // 20 slots short of all 3 full banks: old expert_layer_slots() spread the deficit across
+                    // all 3 layers (41/41/42 -> 0 full layers); water-fill keeps layers 1 and 2 at 48/48.
+                    device_cap::limit(keep + total_unbuilt - size_t(20) * sb);
+                    const auto out17k = eng_kv->generate_spec(p17k, 2, -1, nullptr);
+                    CHECK(out17k.size() == 2u);
+                    CHECK(nck.dsa_kv.mapped_bytes() > kv_before);
+                    CHECK(nck.bank->slots(0) < kv_E && nck.bank->slots(1) == kv_E && nck.bank->slots(2) == kv_E);
+                    CHECK(!nemochonk_bank_full(*eng_kv, 1) &&
+                          nemochonk_bank_full(*eng_kv, 2) &&
+                          nemochonk_bank_full(*eng_kv, 3));
+                    CHECK(nck.bank->stats().bank_drops == 0 && nck.bank->stats().drops_oom == 0);
+
+                    // Lifting VRAM pressure + short prompt shrinks KV back to 16K and regrows layer 0 to full.
+                    device_cap::limit(SIZE_MAX);
+                    (void) eng_kv->generate_spec(p12, 2, -1, nullptr);
+                    CHECK(nck.bank->slots(0) == kv_E && nck.idle_pending());
+                    (void) drain_all_engine(nck);
+                    CHECK(nemochonk_bank_full(*eng_kv, 1) &&
+                          nemochonk_bank_full(*eng_kv, 2) &&
+                          nemochonk_bank_full(*eng_kv, 3));
+                }
+            }
+
+            // (b) KV growth crossing 16,384 rows during an answer (without finish_preload_for_prompt):
+            //     background idle_pending() must stay true and drain_idle() must finish the remaining 2 full layers.
+            {
+                auto eng_kv2 = make_nemochonk_engine(gk, cfg_kv, 32768, {0, uint32_t(cfg_kv.n_layer)}, {},
+                                                     /*expert_budget=*/0, size_t(64) << 20, nullptr, 0,
+                                                     /*enable_mtp=*/false);
+                nemochonk_init_background_preload(*eng_kv2);
+                auto & nck2 = dynamic_cast<NemoChonkCuda &>(*eng_kv2);
+                if (nck2.dsa_kv.lazy()) {
+                    const size_t kv_before = nck2.dsa_kv.mapped_bytes();
+                    const size_t sb = nck2.moe_slot_bytes[0];
+                    const size_t total_unbuilt = size_t(3 * kv_E) * sb;
+                    const size_t keep = std::max(nck2.bank_keep_free, kNemoChonkMinDecodeReserve) +
+                                        nck2.remaining_lazy_vram_pad();
+                    device_cap::limit(keep + total_unbuilt - size_t(20) * sb);
+                    nck2.ensure_kv_mapped(17000);
+                    CHECK(nck2.dsa_kv.mapped_bytes() > kv_before);
+                    CHECK(nck2.bank->slots(0) < kv_E && nck2.bank->slots(1) == kv_E && nck2.bank->slots(2) == kv_E);
+                    CHECK(nck2.idle_pending());
+                    (void) drain_all_engine(nck2);
+                    CHECK(!nck2.idle_pending());
+                    CHECK(!nemochonk_bank_full(*eng_kv2, 1) &&
+                          nemochonk_bank_full(*eng_kv2, 2) &&
+                          nemochonk_bank_full(*eng_kv2, 3));
+                    device_cap::limit(SIZE_MAX);
+                }
+            }
+            fs::remove_all(kv_dir);
+        }
+    }
+#endif
 
     // 4. 2-GPU --split layer (symmetric and asymmetric) before / during / after + long-prompt catch-up.
     int n_dev = 0;

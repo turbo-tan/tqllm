@@ -77,6 +77,7 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     void set_full_logits(bool b) override { o << "full_logits " << b << '\n'; }
     bool kv_idle_step() override { o << "idle\n"; return false; }
     bool idle_pending() const override { return idle_left > 0; }
+    bool drain_idle_collective() const noexcept override { return collective_drain_idle; }
     void drain_idle() override {
         o << "drain_idle\n";
         if (throw_on_drain_idle) throw std::runtime_error("drain_idle failed");
@@ -84,6 +85,7 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     }
     int idle_left = 2;
     bool throw_on_drain_idle = false;
+    bool collective_drain_idle = false;
     void synchronize() override {}
     uint32_t layers() const override { return 64; }
     uint32_t hidden() const override { return 8; }
@@ -197,18 +199,33 @@ int main() {
         check(threw && !r.available(), "malformed prefill_state / generate_spec frame closes the link");
     }
 
-    // A follower exception in Op::drain_idle (which may carry a collective) must close the link instead of being swallowed
+    // A follower exception in Op::drain_idle is recoverable for engines without a drain_idle collective (e.g. DS41),
+    // and closes the link only when the engine declares drain_idle_collective() == true (NemoChonk).
     {
         auto p = std::make_shared<Pipe>();
         auto * fl = new Log;
         fl->throw_on_drain_idle = true;
+        fl->collective_drain_idle = false;
+        tqllm::LockstepEngine r(std::unique_ptr<tqllm::Engine>(fl), p, 1);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::drain_idle).send(*p);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
+        threw = false;
+        try { r.follow(); } catch (const std::exception &) { threw = true; }
+        check(!threw && r.available() && p->q.empty(),
+              "non-collective follower drain_idle exception stays recoverable and keeps the link alive");
+    }
+    {
+        auto p = std::make_shared<Pipe>();
+        auto * fl = new Log;
+        fl->throw_on_drain_idle = true;
+        fl->collective_drain_idle = true;
         tqllm::LockstepEngine r(std::unique_ptr<tqllm::Engine>(fl), p, 1);
         tqllm::lockstep::Writer(tqllm::lockstep::Op::drain_idle).send(*p);
         tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
         threw = false;
         try { r.follow(); } catch (const std::exception &) { threw = true; }
         check(threw && !r.available() && !r.idle_pending(),
-              "follower drain_idle exception closes the link and clears availability/idle_pending");
+              "collective follower drain_idle exception closes the link and clears availability/idle_pending");
     }
 
     // Pure-CPU PrefillCancellation scope checks (runs in CPU CI too)
