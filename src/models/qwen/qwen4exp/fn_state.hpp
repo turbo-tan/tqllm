@@ -231,6 +231,12 @@ struct KvBuf {
         for (auto h : on_host) if (!h) n += page;
         return n;
     }
+    size_t host_bytes() const {
+        if (!vmm) return 0;
+        size_t n = 0;
+        for (auto h : on_host) if (h) n += page;
+        return n;
+    }
     // rows (of row_bytes) of the leading pages in host memory: kv_to_host moves the oldest positions
     int host_rows(size_t row_bytes) const {
         size_t n = 0; while (n < on_host.size() && on_host[n]) ++n;

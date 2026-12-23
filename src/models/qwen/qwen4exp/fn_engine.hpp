@@ -179,18 +179,19 @@ class FlashNextEngine final : public tqllm::Engine {
     void pc_verify(const std::vector<int> & ids, int p);
     // the slot's kept state (snap_) as a conversation state blob, and back into an idle slot (fn_state_io.cpp)
     std::string state_layout(int p) const;
-    std::unique_ptr<StateBlob> export_from(SlotState & s);
+    size_t export_bytes(const SlotState & s) const;
+    std::unique_ptr<StateBlob> export_from(SlotState & s, bool consume_slot = false);
     // rows: the K/V capacity of the imported sequence (0: the kept position plus room for a next turn, cached_sequence_rows);
     // not the slot context: a full context's K/V for one imported state took ~3 GB on a 24 GB card
-    std::string import_into(SlotState & s, const StateBlob & b, size_t rows = 0);
+    std::string import_into(SlotState & s, const StateBlob & b, size_t rows = 0, tqllm::StateBlob * consume_blob = nullptr);
     // kept states parked outside the slots (ConversationStateStore "local", the prompt park's rules + a byte budget): a slot
     // a new conversation takes parks its kept state; a follow-up resumes from the park in whichever slot it gets
     std::unique_ptr<tqllm::ConversationStateStore> park_; uint64_t conv_clock_ = 0;
     void park_init();
-    size_t park_budget() const;
+    size_t park_budget(size_t reclaim_bytes = 0) const;
     int park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint64_t * conv) const;
     void park_swap(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint32_t count);  // spec_begin, before the slot's own reuse is decided
-    void park_out();  // the active slot's kept state into the park (when there is room), the slot keeps it too
+    void park_out(bool consume_slot = false);  // the active slot's kept state into the park (when there is room), optionally releasing the slot's host state progressively
     void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
 public:
     std::unique_ptr<StateBlob> export_state(int slot) override;

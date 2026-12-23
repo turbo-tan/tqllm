@@ -85,6 +85,16 @@ int main() {
         check(s->put(blob(1, 60)) == Put::Replaced && s->stats().bytes == 100, "a replacement counts its own old bytes as free");
         StateBlob d = blob(9, 4); d.parts[0].memory = StatePart::Memory::Device;
         check(s->put(std::move(d)) == Put::Refused, "the local store keeps host parts only");
+        // make_room pre-checks and evicts unprotected states before export allocation
+        auto mr = make_state_store("local", {8, 100});
+        check(mr->put(blob(1, 40)) == Put::Stored && mr->put(blob(2, 40)) == Put::Stored, "make_room setup");
+        check(!mr->make_room(3, 101) && mr->stats().bytes == 80, "make_room refuses oversized state without evicting");
+        mr->protect(1); mr->protect(2);
+        check(!mr->make_room(3, 40) && mr->where(1).where == W::Here && mr->where(2).where == W::Here,
+              "make_room fails without dropping protected states");
+        mr->release(1);
+        check(mr->make_room(3, 40) && mr->where(1).where == W::None && mr->stats().bytes == 40,
+              "make_room evicts oldest unprotected state so incoming allocation fits");
     }
     {   // buffers go back to the engine's pool when a state is replaced, evicted or released by its taker
         pool_returns = 0;

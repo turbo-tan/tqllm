@@ -54,6 +54,8 @@ public:
     virtual Stats stats() const = 0;
     // the byte limit from now on (0: none); states above it go at the next put, in the park's order
     virtual void set_byte_budget(size_t bytes) = 0;
+    // evicts unprotected states so `need` bytes fit within the byte budget before the caller allocates them; false if it cannot
+    virtual bool make_room(uint64_t conv, size_t need) { (void) conv; (void) need; return true; }
 };
 
 // Which box holds each conversation. Boxes call heartbeat() while alive; an owner not seen for stale_after (options of
