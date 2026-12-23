@@ -3,7 +3,7 @@
 // softmax(gate + ape) mix of its members' keys, built when the pool's last member is written. A query at position q
 // scores the pools that end at or before q, sum_h w_h relu(q_h . K_pool), keeps the top `pools` of them (all when fewer)
 // and attends to their member cells plus the trailing incomplete pool [floor((q + 1) / r) r, q].
-#include "core/common.cuh"
+#include "common.cuh"
 #include "glm5next_kernels.cuh"
 
 #include <cub/cub.cuh>

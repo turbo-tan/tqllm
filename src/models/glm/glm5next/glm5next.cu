@@ -1,5 +1,5 @@
 // GLM-5.3-Flash (glm5-next) decode kernels; see glm5next_kernels.cuh. Same math as tools/glm_ref.cpp.
-#include "core/common.cuh"
+#include "common.cuh"
 #include "glm5next_kernels.cuh"
 
 #include <algorithm>
