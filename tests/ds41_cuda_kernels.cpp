@@ -398,7 +398,7 @@ void test_swa_fp16_parity() {
 
 void test_idx_score_tc_fp4() {
     if (!tqllm::has_mma_m16n8()) return;
-    auto run_case = [](int T, int pos0, int ratio, bool src, bool mask) {
+    auto run_case = [](int T, int pos0, int ratio, bool src, bool mask, bool signed_weights = false) {
         constexpr int idx_h = 32, idx_d = 128, cand_blk = 8, top_k = 16;
         const int max_valid = (pos0 + T) / ratio;
         const int stride_blk = (max_valid + cand_blk - 1) / cand_blk;
@@ -407,7 +407,7 @@ void test_idx_score_tc_fp4() {
         std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
         std::vector<float> h_iq(size_t(T) * idx_h * idx_d), h_iw(size_t(T) * idx_h), h_ik(size_t(max_valid) * idx_d);
         for (float &v : h_iq) v = dist(rng);
-        for (float &v : h_iw) v = std::fabs(dist(rng)) + 0.05f;
+        for (float &v : h_iw) v = signed_weights ? 0.5f * dist(rng) : std::fabs(dist(rng)) + 0.05f;
         for (float &v : h_ik) v = dist(rng);
         std::vector<uint8_t> h_mask(size_t(T) * stride_blk, 1);
         for (size_t i = 0; i < h_mask.size(); ++i) h_mask[i] = uint8_t((i % 3) != 1);
@@ -465,6 +465,7 @@ void test_idx_score_tc_fp4() {
         check(cudaFree(d_m0)); check(cudaFree(d_m1)); check(cudaFree(d_id0)); check(cudaFree(d_id1));
         check(cudaFree(d_c0)); check(cudaFree(d_c1));
 
+        bool negative = false;
         for (int t = 0; t < T; ++t) {
             const int vlen = (pos0 + t + 1) / ratio;
             for (int k = 0; k < vlen; ++k) {
@@ -474,8 +475,10 @@ void test_idx_score_tc_fp4() {
                 if (!std::isfinite(b) || std::fabs(a - b) > 1e-4f)
                     throw std::runtime_error("idx_score_tc_fp4 score mismatch: ref=" + std::to_string(a) +
                                              " got=" + std::to_string(b));
+                negative |= b < 0.0f;
             }
         }
+        if (negative != signed_weights) throw std::runtime_error("idx_score_tc_fp4 case has the wrong score signs");
         if (id0 != id1 || c0 != c1 || m0 != m1)
             throw std::runtime_error("idx_score_tc_fp4 topk/mask mismatch");
     };
@@ -483,6 +486,12 @@ void test_idx_score_tc_fp4() {
     run_case(9, 1029, 1, true, false);    // prefill T=9, source + multi-block per warp
     run_case(9, 1029, 2, false, true);    // prefill T=9, ratio=2, masked consumer
     run_case(3, 53, 1, false, true);      // short tail with masked blocks
+    // The same with weights of both signs, as the model's plain projection gives them (up to 1, not 2: the two kernels
+    // add the heads in another order, and the smaller sums keep that rounding well inside the 1e-4 limit).
+    run_case(1, 1036, 1, true, false, true);
+    run_case(9, 1029, 1, true, false, true);
+    run_case(9, 1029, 2, false, true, true);
+    run_case(3, 53, 1, false, true, true);
 
     // Extreme E8M0 key scales (code 102 -> 2^-25 subnormal floor, code 141 -> 16384 * 6 = 98304 > FP16 max):
     // TC indexer must stay finite and match FP32 reference without NaN/Inf or silent zeroing.
