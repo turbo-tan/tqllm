@@ -34,6 +34,36 @@ struct EngineMemory {
     size_t placeable_embed = 0;  // and the token embeddings
 };
 
+// Optional abilities: an engine that has one inherits it and returns itself from the matching Engine function.
+// Kept conversation states as blobs that only the same kind of engine reads (src/kv/conversation_state.hpp).
+struct ConversationStates {
+    // a slot's prompt-cache snapshot (the positions a next turn reuses); nullptr: nothing kept
+    virtual std::unique_ptr<StateBlob> export_state(int slot) = 0;
+    // that blob into an idle slot, so a request whose prompt starts with its tokens resumes there; "" when imported, else why not
+    virtual std::string import_state(int slot, const StateBlob & blob) = 0;
+    // Another box asks for the kept state that serves `prompt` best (an idle slot's or a parked one): a copy, this box keeps
+    // its own until release_state; nullptr: none, or another entity's
+    virtual std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) = 0;
+    // a state fetched from another box into this one's park (a request whose prompt starts with it resumes from there)
+    virtual std::string adopt_state(StateBlob blob) = 0;
+    // the fetching box confirmed the transfer: drop this box's parked copy of the conversation
+    virtual void release_state(uint64_t conv) = 0;
+
+protected:
+    ~ConversationStates() = default;
+};
+
+// tqSense readouts: next-token log-probs at chosen prompt positions from one prefill, the head only at those rows.
+struct Readouts {
+    // for the next spec_begin; ids[i]: the candidates read at pos[i]. false: this load cannot (nothing is set)
+    virtual bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) = 0;
+    // after that spec_begin: out[i][j] = log-softmax over the full vocabulary at pos[i], read at ids[i][j]
+    virtual bool readout_logprobs(std::vector<std::vector<double>> & out) = 0;
+
+protected:
+    ~Readouts() = default;
+};
+
 struct Engine {
     virtual ~Engine() = default;
     virtual bool available() const noexcept { return true; }
@@ -170,18 +200,7 @@ struct Engine {
     virtual int drafter_features(const std::vector<uint32_t> &, std::vector<uint16_t> &) { return 0; }
     // Chunked prefill of tokens at positions [pos, pos + n) with no LM head (KV and recurrent state only); false: unsupported.
     virtual bool prefill_state(const std::vector<uint32_t> &, uint32_t) { return false; }
-    // A slot's kept conversation state (its prompt-cache snapshot: the positions a next turn reuses) as a blob that only this
-    // engine's serialiser reads (src/kv/conversation_state.hpp); nullptr: nothing kept, or not supported
-    virtual std::unique_ptr<StateBlob> export_state(int slot) { (void) slot; return nullptr; }
-    // that blob into an idle slot, so a request whose prompt starts with its tokens resumes there; "" when imported, else why not
-    virtual std::string import_state(int slot, const StateBlob & blob) { (void) slot, (void) blob; return "this engine does not import conversation states"; }
-    // Another box asks for the kept state that serves `prompt` best (an idle slot's or a parked one): a copy, this box keeps
-    // its own until release_state; nullptr: none, or another entity's
-    virtual std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) { (void) prompt, (void) entity; return nullptr; }
-    // a state fetched from another box into this one's park (a request whose prompt starts with it resumes from there)
-    virtual std::string adopt_state(StateBlob blob) { (void) blob; return "this engine does not adopt conversation states"; }
-    // the fetching box confirmed the transfer: drop this box's parked copy of the conversation
-    virtual void release_state(uint64_t conv) { (void) conv; }
+    virtual ConversationStates * conversation_states() { return nullptr; }  // nullptr: not supported
     virtual const float * logits() const { return nullptr; }  // device, [vocab] FP32, valid after a sampling step
     virtual const float * verify_logits() const { return nullptr; }  // device, [n][vocab] FP32 of the last verify
     virtual void set_full_logits(bool) {}  // verify computes every logit (int8 head) instead of the two-stage top-16
@@ -194,11 +213,7 @@ struct Engine {
     // Read-only CUDA graph runner counters (warmups, captures, replays, evictions, invalidations);
     // returns false for engines that do not use GraphRunner.
     virtual bool graph_stats(GraphStats & out) const { (void) out; return false; }
-    // tqSense readouts: the next spec_begin also returns the next-token log-probs at these prompt positions (one prefill,
-    // the head only at those rows); ids[i]: the candidates read at pos[i]. false: the engine cannot (nothing is set).
-    virtual bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) { (void) pos, (void) ids; return false; }
-    // after that spec_begin: out[i][j] = log-softmax over the full vocabulary at pos[i], read at ids[i][j]
-    virtual bool readout_logprobs(std::vector<std::vector<double>> & out) { (void) out; return false; }
+    virtual Readouts * readouts() { return nullptr; }  // nullptr: not supported
     // a base matrix (GGUF tensor name) as the engine holds it on the device, for a reader that shares it (WeightView)
     virtual bool weight_view(const std::string & name, WeightView & out) const { (void) name, (void) out; return false; }
     virtual void synchronize() = 0;

@@ -99,7 +99,7 @@ MixStaging mix_staging(Basis basis, bool bf16_ba, bool quantized_model);
 namespace tqllm {
 namespace qwen35_detail {
 
-class Qwen35Engine final : public Engine {
+class Qwen35Engine final : public Engine, public ConversationStates, public Readouts {
 public:
     // `path`: a checkpoint directory (safetensors, BF16), a .gguf file (TQ3_4S / Q6_K / F32), or a mapped folder (exl3).
     // `tp` (--split layer): this process is one rank of a layer split; it loads and runs only its own layers
@@ -1040,6 +1040,7 @@ public:
     Buf ro_hid, ro_norm, ro_logits, ro_idx, ro_off, ro_val;
     size_t ro_hid_rows = 0, ro_idx_n = 0;
     static constexpr int kReadoutCols = 32;  // head columns per pass (ro_logits: kReadoutCols x vocab FP32)
+    Readouts * readouts() override { return this; }
     bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) override;
     bool readout_logprobs(std::vector<std::vector<double>> & out) override;
     // spec_begin: checks the readouts against the prompt, reserves the row buffer; the lowest position (P if none)
@@ -1807,6 +1808,7 @@ public:
     bool native_mtp() const override { return opt.native_mtp && mtp.present && !dfl.present; }  // MTP only (no -md)
     void select_slot(int s) override;
     // the slot's kept state (the prompt park's parts) as a conversation state blob, and back into a slot (qwen35_forward.cpp)
+    ConversationStates * conversation_states() override { return this; }
     std::unique_ptr<StateBlob> export_state(int slot) override;
     std::string import_state(int slot, const StateBlob & blob) override;
     std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) override;

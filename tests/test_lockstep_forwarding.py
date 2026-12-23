@@ -14,15 +14,10 @@ NOT_FORWARDED = {
     "spec_cut": "only engines without a layer split end an answer early",
     "share_kept": "kept prompts are not shared between slots on a split engine: false, the prompt is read again",
     "prefill_ahead": "false: nothing is read ahead",
-    "export_state": "conversation states live on one GPU",
-    "import_state": "conversation states live on one GPU",
-    "export_state_for": "conversation states live on one GPU",
-    "adopt_state": "conversation states live on one GPU",
-    "release_state": "conversation states live on one GPU",
+    "conversation_states": "conversation states live on one GPU",
+    "readouts": "readouts are refused on a split engine",
     "set_prompt_cache": "set by the engine's builder before it is wrapped",
     "set_tree": "set by the engine's builder before it is wrapped",
-    "set_readouts": "readouts are refused on a split engine",
-    "readout_logprobs": "readouts are refused on a split engine",
     "weight_view": "a rank holds only its own layers",
 }
 

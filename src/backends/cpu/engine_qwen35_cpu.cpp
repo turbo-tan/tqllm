@@ -96,7 +96,7 @@ struct Qwen35PrefixSnap {
     std::vector<uint16_t> park_vc;
 };
 
-class CpuQwen35Engine final : public Engine {
+class CpuQwen35Engine final : public Engine, public Readouts {
 public:
     static constexpr int kChunk = 1024;
     static constexpr int kMaxDraft = 3;
@@ -388,6 +388,7 @@ public:
         return publish_park_snap(sl, *best_snap);
     }
 
+    Readouts * readouts() override { return this; }
     bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) override {
         if (pos.size() != ids.size()) throw std::invalid_argument("readouts: pos/ids size mismatch");
         auto & sl = slots_state_[static_cast<size_t>(cur_slot_)];
