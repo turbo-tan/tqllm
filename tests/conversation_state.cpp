@@ -164,6 +164,51 @@ int main() {
     }
     try { make_state_store("nope", {1}); check(false, "unknown backend throws"); } catch (const std::invalid_argument &) {}
     try { make_state_store("local", {0}); check(false, "no spaces throws"); } catch (const std::invalid_argument &) {}
+    {   // consume_slot export failure after layer N must sync, discard partial buffers, drop the entire slot, log, and return false
+        struct FakeSlot {
+            bool has_model = true;
+            std::vector<uint8_t> layer_kv = {1, 1, 1, 1, 1};
+            int snap = 512, live = 10;
+            uint64_t conv = 7;
+            std::vector<int> seq = {1, 2, 3};
+        };
+        auto run_case = [](bool consume, int fail_layer) {
+            FakeSlot slot;
+            std::vector<size_t> partial;
+            bool synced = false, finalized = false, logged = false, threw = false;
+            auto export_layer = [&](int l) {
+                if (l == fail_layer) throw std::bad_alloc();
+                partial.push_back(64);
+                if (consume && l < 4) slot.layer_kv[size_t(l)] = 0;
+            };
+            auto finalize = [&] { finalized = true; };
+            auto sync_cleanup = [&] { synced = true; partial.clear(); };
+            auto drop_slot = [&] {
+                slot.has_model = false; slot.layer_kv.assign(5, 0);
+                slot.snap = slot.live = 0; slot.conv = 0; slot.seq.clear();
+            };
+            auto log_error = [&](const char * what) { logged = what && *what; };
+            bool ok = false;
+            try {
+                ok = run_state_export_layers(
+                    4, consume, export_layer, finalize, sync_cleanup, drop_slot, log_error);
+            } catch (const std::bad_alloc &) { threw = true; }
+            return std::tuple{ok, threw, synced, finalized, logged, partial.size(),
+                              slot.has_model, slot.snap, slot.conv, slot.seq.size(), slot.layer_kv[0]};
+        };
+        const auto [ok1, threw1, synced1, fin1, log1, part1, hm1, snap1, conv1, seq1, l0_1] = run_case(true, 2);
+        check(!ok1 && !threw1 && synced1 && !fin1 && log1 && part1 == 0 &&
+              !hm1 && snap1 == 0 && conv1 == 0 && seq1 == 0 && !l0_1,
+              "consume_slot alloc fail after layer 2: syncs, cleans partial buffers, drops whole slot, logs, returns false");
+        const auto [ok2, threw2, synced2, fin2, log2, part2, hm2, snap2, conv2, seq2, l0_2] = run_case(false, 2);
+        check(!ok2 && threw2 && synced2 && !fin2 && !log2 && part2 == 0 &&
+              hm2 && snap2 == 512 && conv2 == 7 && seq2 == 3 && l0_2,
+              "non-consume alloc fail after layer 2: syncs, cleans partial buffers, preserves slot, rethrows");
+        const auto [ok3, threw3, synced3, fin3, log3, part3, hm3, snap3, conv3, seq3, l0_3] = run_case(true, -1);
+        check(ok3 && !threw3 && !synced3 && fin3 && !log3 && part3 == 5 &&
+              !hm3 && snap3 == 0 && conv3 == 0 && seq3 == 0,
+              "consume_slot normal export: finalizes and drops slot cleanly");
+    }
     if (failures) return 1;
     std::puts("conversation_state: ok");
     return 0;

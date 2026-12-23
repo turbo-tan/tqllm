@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -100,5 +101,31 @@ using StateClock = std::function<std::chrono::steady_clock::time_point()>;
 // "local" (one process); clock: steady_clock::now unless given (tests)
 std::unique_ptr<StateDirectory> make_state_directory(const std::string & backend, std::chrono::milliseconds stale_after = std::chrono::seconds(30),
                                                      StateClock clock = {});
+
+// Exports layers 0..layers (inclusive for trailing layers) and consumes/drops the slot safely on failure: if an
+// allocation or copy throws after earlier layers released their host state under consume_slot, waits on pending copies
+// and discards partial outputs first, drops the whole slot so the next request reads afresh, logs, and returns false.
+template <class ExportLayerFn, class FinalizeFn, class SyncCleanupFn, class DropSlotFn, class LogFn>
+inline bool run_state_export_layers(int layers, bool consume_slot, ExportLayerFn && export_layer, FinalizeFn && finalize,
+                                    SyncCleanupFn && sync_cleanup, DropSlotFn && drop_slot, LogFn && log_error) {
+    try {
+        for (int l = 0; l <= layers; ++l) export_layer(l);
+        finalize();
+        if (consume_slot) drop_slot();
+        return true;
+    } catch (const std::exception & e) {
+        sync_cleanup();
+        if (!consume_slot) throw;
+        drop_slot();
+        log_error(e.what());
+        return false;
+    } catch (...) {
+        sync_cleanup();
+        if (!consume_slot) throw;
+        drop_slot();
+        log_error("unknown error");
+        return false;
+    }
+}
 
 }  // namespace tqllm

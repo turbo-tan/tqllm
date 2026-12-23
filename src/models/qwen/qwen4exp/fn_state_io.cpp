@@ -174,19 +174,12 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s, bool cons
     const size_t ht_bytes = size_t(p) * sizeof(int32_t);
     small_total += (ht_bytes + 255) / 256 * 256;
 
-    std::shared_ptr<char> small_owner = alloc_host_part(small_total);
-    auto blob = std::make_unique<StateBlob>();
-    blob->parts.resize(size_t(6) * size_t(L) + 4);
-    std::vector<std::vector<std::future<void>>> mappings;
-    auto alloc_att = [&](size_t bytes) -> std::shared_ptr<char> {
-        auto part = alloc_host_part(bytes);
-        if (!consume_slot) mappings.push_back(map_ahead(part.get(), bytes));
-        return part;
-    };
     const cudaStream_t st = copy_stream();
     auto & bounce = d2h_bounce();
     std::lock_guard<std::mutex> bounce_lk(bounce.m);
-    bounce.ensure();
+    std::shared_ptr<char> small_owner;
+    auto blob = std::make_unique<StateBlob>();
+    std::vector<std::vector<std::future<void>>> mappings;
     struct CopyChunk { char * dst; size_t off, len; };
     std::vector<CopyChunk> pend[2];
     size_t used[2] = {0, 0};
@@ -217,6 +210,11 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s, bool cons
             dst += take;
             n -= take;
         }
+    };
+    auto alloc_att = [&](size_t bytes) -> std::shared_ptr<char> {
+        auto part = alloc_host_part(bytes);
+        if (!consume_slot) mappings.push_back(map_ahead(part.get(), bytes));
+        return part;
     };
     struct HostCopy { char * dst; const void * src; size_t len; };
     std::vector<HostCopy> host_copies;
@@ -269,28 +267,36 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s, bool cons
             tqllm_cuda::qsa_host_pool().clear();
         }
     };
-    for (int l = 0; l < L; ++l) {
-        const size_t base = size_t(6) * size_t(l);
-        auto at = [l](const std::vector<std::unique_ptr<Device<float>>> & v) { return l < int(v.size()) ? v[size_t(l)].get() : nullptr; };
-        const Device<float> * ds[3] = {at(s.snap_state_), at(s.snap_conv_), at(s.snap_ple_)};
-        const StatePart::Kind kinds[3] = {StatePart::Kind::Recurrent, StatePart::Kind::Recurrent, StatePart::Kind::Engine};
-        for (int i = 0; i < 3; ++i) {
-            StatePart & part = blob->parts[base + size_t(i)];
-            part.kind = kinds[i];
-            part.layer = l;
-            const size_t n = ds[i] ? ds[i]->count * sizeof(float) : 0;
-            part.bytes = n;
-            if (n) {
-                char * dst = small_owner.get() + small_off;
-                part.data = std::shared_ptr<void>(small_owner, dst);
-                queue_d2h(dst, ds[i]->p, n);
-            }
-            small_off += (n + 255) / 256 * 256;
+    auto export_layer = [&](int l) {
+        if (l == 0) {
+            bounce.ensure();
+            small_owner = alloc_host_part(small_total);
+            blob->parts.resize(size_t(6) * size_t(L) + 4);
         }
-        export_att_layer(l, base + 3, m.att[size_t(l)]);
-    }
-    export_att_layer(L, size_t(6) * size_t(L), m.mtp_att);
-    {
+        if (l < L) {
+            const size_t base = size_t(6) * size_t(l);
+            auto at = [l](const std::vector<std::unique_ptr<Device<float>>> & v) { return l < int(v.size()) ? v[size_t(l)].get() : nullptr; };
+            const Device<float> * ds[3] = {at(s.snap_state_), at(s.snap_conv_), at(s.snap_ple_)};
+            const StatePart::Kind kinds[3] = {StatePart::Kind::Recurrent, StatePart::Kind::Recurrent, StatePart::Kind::Engine};
+            for (int i = 0; i < 3; ++i) {
+                StatePart & part = blob->parts[base + size_t(i)];
+                part.kind = kinds[i];
+                part.layer = l;
+                const size_t n = ds[i] ? ds[i]->count * sizeof(float) : 0;
+                part.bytes = n;
+                if (n) {
+                    char * dst = small_owner.get() + small_off;
+                    part.data = std::shared_ptr<void>(small_owner, dst);
+                    queue_d2h(dst, ds[i]->p, n);
+                }
+                small_off += (n + 255) / 256 * 256;
+            }
+            export_att_layer(l, base + 3, m.att[size_t(l)]);
+        } else {
+            export_att_layer(L, size_t(6) * size_t(L), m.mtp_att);
+        }
+    };
+    auto finalize = [&] {
         StatePart & hpart = blob->parts.back();
         hpart.kind = StatePart::Kind::Engine;
         hpart.layer = -1;
@@ -300,27 +306,38 @@ std::unique_ptr<StateBlob> FlashNextEngine::export_from(SlotState & s, bool cons
             hpart.data = std::shared_ptr<void>(small_owner, dst);
             host_copies.push_back({dst, ht.data(), ht_bytes});
         }
-    }
-    auto host_fut = std::async(std::launch::async, [&host_copies] {
-        for (const auto & hc : host_copies) copy_wide(hc.dst, static_cast<const char *>(hc.src), hc.len);
-    });
-    flip();
-    drain(cur ^ 1);
-    host_fut.get();
-    mappings.clear();
-    ck(cudaStreamSynchronize(st));
-    blob->meta.conv = s.conv_;
-    blob->meta.positions = uint32_t(p);
-    blob->meta.tokens.assign(s.seq_.begin(), s.seq_.begin() + p + 1);
-    blob->meta.images = tqllm::clip_image_spans(s.imgs_, uint32_t(p));
-    blob->meta.layout = state_layout(p);
-    if (consume_slot) {
+        auto host_fut = std::async(std::launch::async, [&host_copies] {
+            for (const auto & hc : host_copies) copy_wide(hc.dst, static_cast<const char *>(hc.src), hc.len);
+        });
+        flip();
+        drain(cur ^ 1);
+        host_fut.get();
+        mappings.clear();
+        ck(cudaStreamSynchronize(st));
+        blob->meta.conv = s.conv_;
+        blob->meta.positions = uint32_t(p);
+        blob->meta.tokens.assign(s.seq_.begin(), s.seq_.begin() + p + 1);
+        blob->meta.images = tqllm::clip_image_spans(s.imgs_, uint32_t(p));
+        blob->meta.layout = state_layout(p);
+    };
+    auto sync_cleanup = [&] {
+        (void) cudaStreamSynchronize(st);
+        cudaGetLastError();
+        mappings.clear();
+        blob.reset();
+        small_owner.reset();
+    };
+    auto drop_slot = [&] {
         s.model_.reset();
         s.drop_snapshot(); s.drop_alt(); s.drop_grid(); s.drop_block(); s.stash_ = false;
         s.seq_.clear(); s.imgs_.clear(); s.snap_ = s.live_ = 0; s.conv_ = 0;
         tqllm::reclaim_host_caches();
-    }
-    return blob;
+    };
+    auto log_error = [&](const char * what) {
+        std::fprintf(stderr, "tqllm: prompt park: dropped slot state after export failure (%s); the prompt will prefill afresh\n", what);
+    };
+    return tqllm::run_state_export_layers(
+        L, consume_slot, export_layer, finalize, sync_cleanup, drop_slot, log_error) ? std::move(blob) : nullptr;
 }
 
 std::string FlashNextEngine::import_state(int slot, const StateBlob & b) {
@@ -563,6 +580,7 @@ void FlashNextEngine::park_swap(const std::vector<uint32_t> & prompt, const std:
     static const bool trace = tqllm::debug_on("park");
     if (trace) std::fprintf(stderr, "tqllm: park: slot %d (conv %llu, snap %d) own %d parked best %d (conv %llu)\n", cur_, (unsigned long long) S().conv_, S().snap_, own, best, (unsigned long long) conv);
     if (!conv || best <= own) {
+        // own already includes alt_seq_ via reuse(), so !own means neither the snapshot nor alt_seq_ matches; check block/grid too.
         const bool keeps_slot = own || (S().model_ &&
             (reusable_prefix(S().block_seq_, S().block_imgs_, S().block_snap_, prompt, cur_imgs) > 0 ||
              reusable_prefix(S().grid_seq_, S().grid_imgs_, S().grid_snap_, prompt, cur_imgs) > 0));
