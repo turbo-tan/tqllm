@@ -312,6 +312,71 @@ void test_dsa_mqa_tensor_core() {
     }
 }
 
+// #377: each row of a verify block (n = 2..8) must equal, bit for bit, the single-token step at its position, or greedy
+// text depends on whether a drafter is used. The blocks start at, end at and cross the lengths where the split count
+// used to change, and top_k.
+void test_dsa_mqa_verify_equals_decode() {
+    Rng rng{0x377ull};
+    constexpr int hd = 256, top_k = 2048, max_n = kDsaMqaMaxSplitTokens, max_seq = 4096 + 2 * max_n;
+    const float scale = 1.0f / std::sqrt(float(hd));
+    const auto kv_k = rng.vec(size_t(max_seq) * hd, 0.35f), kv_v = rng.vec(size_t(max_seq) * hd, 0.35f);
+    DevBuf<float> d_k(kv_k.size()), d_v(kv_v.size());
+    DevBuf<__nv_bfloat16> d_kc(kv_k.size()), d_vc(kv_v.size()), d_ikc(kv_k.size());
+    d_k.upload(kv_k); d_v.upload(kv_v);
+    dsa_kv_write(d_k.p, d_v.p, d_k.p, d_kc.p, d_vc.p, d_ikc.p, hd, hd, 0, max_seq, nullptr);
+
+    int bad_rows = 0, rows = 0;
+    for (int n_head : {16, 32}) {
+        const size_t row = size_t(n_head) * hd;
+        const auto q = rng.vec(size_t(max_n) * row, 0.35f);
+        DevBuf<float> d_q(q.size()), d_out(q.size()), d_one(q.size());
+        DevBuf<float> d_split(size_t(max_n) * kDsaMqaMaxSplits * size_t(n_head) * kDsaMqaSplitStride);
+        DevBuf<int> d_topk(size_t(max_n) * top_k);
+        d_q.upload(q);
+        for (int len : {2, 17, 120, 512, 576, 768, 1024, 2048, 4096}) {
+            for (int pos : {std::max(0, len - max_n), std::max(0, len - 3), len}) {
+                // Ascending picks of each row past top_k: every key but an evenly spaced few.
+                std::vector<int> ids(size_t(max_n) * top_k, -1);
+                for (int t = 0; t < max_n; ++t) {
+                    const int valid = pos + t + 1;
+                    if (valid <= top_k) continue;
+                    for (int i = 0; i < top_k; ++i) ids[size_t(t) * top_k + size_t(i)] = int(int64_t(i) * valid / top_k);
+                }
+                d_topk.upload(ids);
+                for (bool sparse : {false, true}) {
+                    auto step = [&](int t0, int n, float * out) {
+                        const float * qt = d_q.p + size_t(t0) * row;
+                        if (sparse)
+                            dsa_sparse_mqa(qt, d_kc.p, d_vc.p, d_topk.p + size_t(t0) * top_k, out, n_head, hd, pos + t0, n,
+                                           top_k, scale, nullptr, d_split.p);
+                        else
+                            dsa_dense_mqa(qt, d_kc.p, d_vc.p, out, n_head, hd, pos + t0, n, scale, nullptr, d_split.p);
+                    };
+                    for (int t = 0; t < max_n; ++t) step(t, 1, d_one.p + size_t(t) * row);
+                    CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                    const auto one = d_one.download(q.size());
+                    CHECK(std::all_of(one.begin(), one.end(), [](float x) { return std::isfinite(x); }));
+                    for (int n = 2; n <= max_n; ++n) {
+                        step(0, n, d_out.p);
+                        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+                        const auto got = d_out.download(size_t(n) * row);
+                        int bad = 0;
+                        for (int t = 0; t < n; ++t)
+                            bad += std::memcmp(got.data() + size_t(t) * row, one.data() + size_t(t) * row, row * sizeof(float)) != 0;
+                        if (bad)
+                            std::fprintf(stderr, "nemochonk-cuda: DSA MQA heads=%d pos=%d n=%d %s: %d of %d rows differ from n=1\n",
+                                         n_head, pos, n, sparse ? "sparse" : "dense", bad, n);
+                        bad_rows += bad;
+                        rows += n;
+                    }
+                }
+            }
+        }
+    }
+    std::fprintf(stderr, "nemochonk-cuda: DSA MQA verify (n=2..8) vs n=1 decode: %d of %d rows differ\n", bad_rows, rows);
+    CHECK(bad_rows == 0);
+}
+
 void test_dequant_rows_h_and_iq2xxs_mmq() {
     Rng rng{0xDEADBEEF42421234ull};
     cudaStream_t st = nullptr;
@@ -829,7 +894,7 @@ void test_dsa_dpos_graph_parity() {
     Rng rng(0x311D059ull);
 
     auto run_case = [&](int seq_before, int stride, int n_tok, int n_head, int head_dim, int idx_h, int idx_d,
-                        int top_k, int max_sel_override) {
+                        int top_k) {
         const float scale = 1.0f / std::sqrt(float(head_dim));
         const auto kv_k = rng.vec(size_t(stride) * size_t(head_dim), 0.25f);
         const auto kv_v = rng.vec(size_t(stride) * size_t(head_dim), 0.25f);
@@ -862,6 +927,8 @@ void test_dsa_dpos_graph_parity() {
         DevBuf<uint32_t> ref_scr(size_t(n_tok) * size_t(kDsaTopkScratchStride));
         DevBuf<int> ref_topk(size_t(n_tok) * size_t(top_k));
         DevBuf<float> ref_out_d(q.size()), ref_out_s(q.size());
+        const size_t split_n = size_t(n_tok) * size_t(kDsaMqaMaxSplits) * size_t(n_head) * size_t(kDsaMqaSplitStride);
+        DevBuf<float> ref_split(split_n), g_split(split_n);
         ref_kc.upload(h_kc); ref_vc.upload(h_vc); ref_ikc.upload(h_ikc);
         ref_q.upload(q); ref_iq.upload(iq); ref_iw.upload(iw);
 
@@ -875,9 +942,9 @@ void test_dsa_dpos_graph_parity() {
                      head_dim, idx_d, pos1, n_tok, st);
         dsa_indexer_topk(ref_iq.p, ref_iw.p, ref_ikc.p, ref_scores.p, ref_topk.p,
                          idx_h, idx_d, pos1, n_tok, top_k, st, ref_scr.p);
-        dsa_dense_mqa(ref_q.p, ref_kc.p, ref_vc.p, ref_out_d.p, n_head, head_dim, pos1, n_tok, scale, st);
+        dsa_dense_mqa(ref_q.p, ref_kc.p, ref_vc.p, ref_out_d.p, n_head, head_dim, pos1, n_tok, scale, st, ref_split.p);
         dsa_sparse_mqa(ref_q.p, ref_kc.p, ref_vc.p, ref_topk.p, ref_out_s.p,
-                       n_head, head_dim, pos1, n_tok, top_k, scale, st);
+                       n_head, head_dim, pos1, n_tok, top_k, scale, st, ref_split.p);
         CHECK(cudaStreamSynchronize(st) == cudaSuccess);
 
         // Captured CUDA Graph using d_pos replayed twice (pos0 then pos1) with updated *d_pos.
@@ -899,10 +966,10 @@ void test_dsa_dpos_graph_parity() {
                      head_dim, idx_d, 0, n_tok, st, d_pos.p);
         dsa_indexer_topk(g_iq.p, g_iw.p, g_ikc.p, g_scores.p, g_topk.p,
                          idx_h, idx_d, 0, n_tok, top_k, st, g_scr.p, d_pos.p, stride, force_mb);
-        dsa_dense_mqa(g_q.p, g_kc.p, g_vc.p, g_out_d.p, n_head, head_dim, 0, n_tok, scale, st, nullptr,
-                      d_pos.p, max_sel_override);
+        dsa_dense_mqa(g_q.p, g_kc.p, g_vc.p, g_out_d.p, n_head, head_dim, 0, n_tok, scale, st, g_split.p,
+                      d_pos.p);
         dsa_sparse_mqa(g_q.p, g_kc.p, g_vc.p, g_topk.p, g_out_s.p, n_head, head_dim, 0, n_tok, top_k, scale, st,
-                       nullptr, d_pos.p);
+                       g_split.p, d_pos.p);
         CHECK(cudaStreamEndCapture(st, &graph) == cudaSuccess);
         CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess);
 
@@ -925,9 +992,9 @@ void test_dsa_dpos_graph_parity() {
     };
 
     run_case(/*seq_before=*/20, /*stride=*/64, /*n_tok=*/1, /*n_head=*/16, /*head_dim=*/256, /*idx_h=*/8, /*idx_d=*/128,
-             /*top_k=*/8, /*max_sel_override=*/32);
+             /*top_k=*/8);
     run_case(/*seq_before=*/5000, /*stride=*/8192, /*n_tok=*/4, /*n_head=*/16, /*head_dim=*/256, /*idx_h=*/8,
-             /*idx_d=*/128, /*top_k=*/32, /*max_sel_override=*/8192);
+             /*idx_d=*/128, /*top_k=*/32);
     CHECK(cudaStreamDestroy(st) == cudaSuccess);
     std::fprintf(stderr, "nemochonk-cuda: DSA d_pos graph capture+replay parity (1b + mb) OK\n");
 }
@@ -1027,6 +1094,7 @@ void run_nemochonk_dsa_tc_tests() {
     test_clamped_relu_sqr_grouped();
     test_dsa_indexer_tensor_core();
     test_dsa_mqa_tensor_core();
+    test_dsa_mqa_verify_equals_decode();
     test_dequant_rows_h_and_iq2xxs_mmq();
     test_super_window_kernels();
     test_double_buffered_pinned_upload();

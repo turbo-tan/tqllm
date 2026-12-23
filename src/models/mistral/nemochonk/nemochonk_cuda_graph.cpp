@@ -96,8 +96,7 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
     if (save_verify) ensure_verify_snapshots();
 
     const NemoChonkDsaGraphPlan dsa_plan = nemochonk_dsa_graph_plan(
-        pos, n, cfg.idx_top_k, capacity, cfg.n_head, cfg.head_dim,
-        dsa_mqa_split_scratch != nullptr, dsa_topk_scratch != nullptr);
+        pos, n, cfg.idx_top_k, capacity, dsa_topk_scratch != nullptr);
     if (dsa_plan.sparse && !attn_caches.empty()) {
         ensure_indexer_scores(std::min(n, kNemoChonkIdxChunk), dsa_plan.seq_stride);
     }
@@ -119,7 +118,6 @@ bool NemoChonkCuda::try_run_decode_graph(const uint32_t * ids, int pos, int n, b
     key.greedy_in_graph = greedy_in_graph;
     key.want_mtp_h = want_mtp_h;
     key.sparse = dsa_plan.sparse;
-    key.mqa_splits = dsa_plan.mqa_splits;
     key.use_mb = dsa_plan.use_mb;
     key.seq_stride = dsa_plan.seq_stride;
     key.idx_scores_ptr = reinterpret_cast<uintptr_t>(dsa_idx_scores);
