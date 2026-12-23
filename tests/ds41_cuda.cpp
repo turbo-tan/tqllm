@@ -1219,6 +1219,7 @@ void test_iq_vec_matvec();
 void test_iq_dedup_matvec();
 void test_fp16_swa_and_f32_math_parity();
 void test_dspark_kernels();
+void test_indexer_select();
 
 int main() {
     int devices = 0;
@@ -1253,6 +1254,7 @@ int main() {
         test_iq_vec_matvec();
         test_iq_dedup_matvec();
         test_fp16_swa_and_f32_math_parity();
+        test_indexer_select();
         test_dspark_kernels();
         test_dspark_gpu_experts_supported();
         test_mqa_tc_h32_ckv_f16_and_fused_fp8();

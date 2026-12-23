@@ -1,0 +1,50 @@
+# tools/gate.sh: the skips a gate accepts, each with its reason. A skip that no line here matches fails the gate, so a
+# test without its model file, a missing tool (node, nvcc, a Python package) or a new hardware limit is seen.
+#
+#   test | condition | message | reason        (separated by " | "; test "*" is any test)
+#
+# condition, checked by gate.sh on the machine: "sm<80" / "sm>=80" (compute capability of a GPU here), "gpus<2",
+# "no-git" (the source tree is not a git checkout), "-" (none). message: a regex the test's skip line has to match, so a
+# test that starts to skip for another reason is not covered. A missing model file is not a reason: set its variable.
+
+# Kernels for the other GPU generation: these tests run on a card of that generation
+volta_gemv | sm>=80 | the SIMT path is for sm < 80 | Volta kernels, never dispatched on sm_80+; run the gate on a V100 for them
+* | sm<80 | needs the sm_80\+ tensor-core kernels | no Volta version of these kernels
+* | sm<80 | no Volta (expert )?kernel for this (KV )?format | format without a Volta kernel; the test runs its other formats
+qsa_grp_repeat | sm<80 | skipped \(sm < 80\) | the grouped kernel needs cp.async (sm_80+)
+dense_tiled | sm<80 | no tiled layout below sm_80 | tiled weights exist for sm_80+ only
+muse-gpu | sm<80 | muse15_tree_verify skipped \(needs sm_80\+\) | tree verify is sm_80+ only; the other cases run
+host_tier_cache | sm<80 | skipping MXFP4 expert_matvec | MXFP4 experts are sm_80+ only; the other cases run
+dflash | sm<80 | sm_80\+ mma_f16 only | drafter kernels with BF16 tensor-core math; the other cases run
+int8-gemm | sm<80 | no int8 tensor cores | int8 tensor-core kernels start at sm_80
+int8-iq4n | sm<80 | no int8 tensor cores | int8 tensor-core kernels start at sm_80
+fp8-gemm | sm<89 | no FP8 tensor cores | FP8 tensor cores start at sm_89 (RTX 40)
+nvfp4_mma_experts | sm<120 | no sm_120/121 FP4 MMA | FP4 tensor cores start at sm_120 (RTX 50, DGX Spark)
+
+# Unified memory (DGX Spark): filling the device would fill the host's memory
+expert_slot_tiers | - | device memory is system memory | fills the device
+pplx-embed-oom | - | integrated GPU: unified memory | fills the device
+qwen4exp-kv-placement | - | SKIP unified memory | fills the device
+tune_oom | - | host memory on an integrated GPU | fills the device
+qsa_gather | - | (failed_growth_keeps_working|oom_frees_partial): unified memory | fills the device; the other cases run
+
+# Two GPUs
+fitq-split-live | gpus<2 | Fewer than 2 visible GPUs | needs two GPUs
+split-layer-np | gpus<2 | needs two GPUs|TQLLM_TEST_SPLIT_TQFN not set | needs two GPUs
+
+# Source tree without git (a build from git archive); CI runs both on a checkout
+tree_hygiene | no-git | not a git checkout | reads the list of tracked files from git
+tqv12_quant | no-git | not a git checkout | reads the pinned calibration commit from git; the other cases run
+
+# Model files that do not exist
+hf_qwen4exp | - | ^no-model | needs a Hugging Face folder and the GGUF converted from it; no copy is left, the synthetic cases run
+
+# Not skips: the word is part of what these tests print
+check_tree | - | tree hygiene: skipped \(not a git checkout\) | tests that check_tree.py says so
+mixed_expert_cache | - | prefetch on a full device: skipped, .* PASS | a check that the prefetch is left out
+tune_host_pointer | - | tuning on a host pointer is skipped, .* PASS | a check that the tuning is left out
+zero_copy_guard | - | guard checks skipped: PASS | coherent host memory needs no guard
+exact-invariance | - | ^NVFP4 .* SKIP \(not registered\) | the GGUF row layout, converted when a file loads; NVFP4G, the served layout, is tested
+moe_device | - | ^skip weights: zero | a check of skip weights
+moe_device | - | (not u4h-family|not cacheable), skipped | the case applies to one weight family
+x3_moe_x3v | - | wide==nar=skip guard=OK | the comparison exists for formats with a narrow kernel (matvec_ld)

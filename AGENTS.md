@@ -256,17 +256,15 @@ ctest --test-dir build -R 'decode-rules|prefill-plan'      # one area
 
 **A skipped test is not a passed test.** Tests skip on a card that lacks a feature (exit 77) or when a model file is not
 set. List every skipped test by name, with the reason, in the pull request. `ctest` names the exit-77 skips at the end of
-its run. A test that leaves out only some of its cases counts as passed and says so only in its full output (Python:
-`skipped=N`; C++: a line with `skipped`), which `ctest -V` prints.
+its run; a test that leaves out only some of its cases says so only in its full output (`ctest -V`). `tools/gate.sh
+--env-file FILE` finds both: it runs the full ctest with the model files set (variables in `tools/gate.env.example`) and
+fails on every skip that `tools/gate_skips.txt` does not name with a reason. A new test variable goes into
+`gate.env.example`.
 
 ### Gates (before a merge that touches GPU code or a release)
 
-- **Merge gate**: `tools/gate.sh --build build --env-file FILE` runs the full ctest with the model files set (variables in
-  `tools/gate.env.example`) and prints a record line. It fails when a test fails, or when one of the model tests it knows
-  did not run with its model. It does not fail on other skips, so list them yourself. `build/gate/ctest.log` names the
-  tests that skipped as a whole. For cases left out inside a passed test, search `build/gate/junit.xml` for `skipped`; it
-  keeps only the first 1 KB of a passed test's output, so run the tests it marks `output was removed` again with
-  `ctest -V -R` and the same model variables.
+- **Merge gate**: `tools/gate.sh --build build --env-file FILE` (see above). It prints each skip as listed or UNLISTED and
+  a record line with the counts. Copy the skipped names into the pull request.
 - **Exactness**: `tools/rc_gate.py --old OLD/tqserve --new NEW/tqserve ...` sends the same greedy prompts to both builds;
   the new text must equal the old byte for byte (compare md5 of the replies), and `--np-check N` checks that each of N
   concurrent answers equals its `--np 1` answer. A change that is not meant to be exact says so and shows KLD and a

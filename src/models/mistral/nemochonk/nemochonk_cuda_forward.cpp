@@ -502,10 +502,9 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
     const int seq_len = pos + n;
     const float scale = 1.0f / std::sqrt(float(hd));
     const bool use_sparse = dsa_plan ? dsa_plan->sparse : (seq_len > cfg.idx_top_k);
-    const int max_sel_override = dsa_plan ? dsa_plan->max_sel_override : 0;
     if (!use_sparse) {
         nemochonk_cuda::dsa_dense_mqa(q_p, ac.k, ac.v, dsa_out, cfg.n_head, hd, q_pos, n_q, scale, s(),
-                                      dsa_mqa_split_scratch, d_pos, max_sel_override);
+                                      dsa_mqa_split_scratch, d_pos);
     } else {
         if (!w.dsa_fused.p && !w.dsa_idx_fused.p) project(w.idx_proj, x_q, x_qh, dsa_iw, n_q);
         const bool q_half = mat_wants_half(w.idx_wqb, n_q);
@@ -528,7 +527,7 @@ void NemoChonkCuda::run_dsa_layer(const NemoChonkLayer & w, int pos, int n, cons
         }
         nemochonk_cuda::dsa_sparse_mqa(q_p, ac.k, ac.v, dsa_topk_ids, dsa_out,
                                        cfg.n_head, hd, q_pos, n_q, cfg.idx_top_k, scale, s(),
-                                       dsa_mqa_split_scratch, d_pos, max_sel_override);
+                                       dsa_mqa_split_scratch, d_pos);
     }
     project(w.wo, dsa_out, nullptr, y_buf, n_q);
 }
