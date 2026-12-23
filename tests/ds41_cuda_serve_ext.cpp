@@ -341,7 +341,7 @@ void test_vision_images_and_reuse(const std::string &iq_path) {
     // 4) 2-GPU split-layer parity with images (rank 0 keeps embeddings, lockstep sends ImageSpan geometry to rank 1).
     int devices = 0;
     if (cudaGetDeviceCount(&devices) == cudaSuccess && devices >= 2 && device_caps(1).mma_m16n8) {
-        const int port = 52600 + int(os::process_id() % 8000);
+        const int port = 13100 + int(os::process_id() % 3000);  // below 32768: Linux gives higher ports to connections
         auto open_split = [&](int id) {
             EngineOptions sopt;
             sopt.split_layers = true;
@@ -961,7 +961,7 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
     // 3) 2-GPU split parity on EXL3 target (exercises per-device X3 scratch + sliced OA + streamed banks).
     int devices = 0;
     if (cudaGetDeviceCount(&devices) == cudaSuccess && devices >= 2 && device_caps(1).mma_m16n8) {
-        const int port = 51500 + int(os::process_id() % 8000);
+        const int port = 16200 + int(os::process_id() % 3000);
         auto open_split = [&](int id) {
             EngineOptions sopt;
             sopt.split_layers = true;

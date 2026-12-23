@@ -1780,7 +1780,7 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
     // 2) 2-GPU automatic split DSpark parity + mismatched draft_model rejection (when 2+ Ampere+ GPUs are present).
     int devices = 0;
     if (cudaGetDeviceCount(&devices) == cudaSuccess && devices >= 2 && device_caps(1).mma_m16n8) {
-        const int port = 50500 + int(os::process_id() % 9000);
+        const int port = 10000 + int(os::process_id() % 3000);  // below 32768: Linux gives higher ports to connections
         auto open_split = [&](int id, const std::string &draft, int p, std::vector<uint32_t> split_at = {}) {
             EngineOptions opt;
             opt.split_layers = true;
