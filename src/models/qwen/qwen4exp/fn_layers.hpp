@@ -435,14 +435,18 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
         if (quant_kv) {
             if (!carry->dense_k && pos < sparse_from_approx + 64) {
                 PersistentAlloc keep;
-                const int dcap = std::min(cap, sparse_from_approx + 64);
-                carry->dense_k = std::make_unique<Device<__nv_bfloat16>>(size_t(dcap) * row);
-                carry->dense_v = std::make_unique<Device<__nv_bfloat16>>(size_t(dcap) * row);
-                carry->dense_cap = dcap;
+                const auto dcaps = tqllm::flashnext::dense_kv_caps(cap, sparse_from_approx);
+                carry->dense_k = std::make_unique<Device<__nv_bfloat16>>(size_t(dcaps.alloc_rows) * row);
+                carry->dense_v = std::make_unique<Device<__nv_bfloat16>>(size_t(dcaps.alloc_rows) * row);
+                carry->dense_read_cap = dcaps.read_rows;
+                carry->dense_alloc_cap = dcaps.alloc_rows;
             } else if (carry->dense_k && pos >= sparse_from_approx + 128 && !d_par && !d_pos) {
                 cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
                 cudaStreamIsCapturing(cudaStreamPerThread, &cs);
-                if (cs == cudaStreamCaptureStatusNone) { carry->dense_k.reset(); carry->dense_v.reset(); carry->dense_cap = 0; }
+                if (cs == cudaStreamCaptureStatusNone) {
+                    carry->dense_k.reset(); carry->dense_v.reset();
+                    carry->dense_read_cap = 0; carry->dense_alloc_cap = 0;
+                }
             }
         }
         require(pos + n <= cap, "decode context exceeds the attention KV capacity (pos " + std::to_string(pos) + " + " + std::to_string(n) + " > " + std::to_string(cap) + ")");
@@ -495,10 +499,10 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     auto & out = *out_d; struct Out { float * p; } projected{result};
     if (carry) {
         if (quant_kv) {
-            __nv_bfloat16 * dk = (carry->dense_k && pos < carry->dense_cap) ? carry->dense_k->p : nullptr;
-            __nv_bfloat16 * dv = (carry->dense_v && pos < carry->dense_cap) ? carry->dense_v->p : nullptr;
+            __nv_bfloat16 * dk = (carry->dense_k && pos < carry->dense_alloc_cap) ? carry->dense_k->p : nullptr;
+            __nv_bfloat16 * dv = (carry->dense_v && pos < carry->dense_alloc_cap) ? carry->dense_v->p : nullptr;
             tqllm_cuda::qsa_quantize_kv(kb.p, vb.p, carry->k->p, carry->v->p, kvheads, dim, n, pos, k_kind, v_kind, nullptr, d_pos,
-                                        dk, dv, carry->dense_cap);
+                                        dk, dv, carry->dense_alloc_cap);
         } else if (!prep) {
             ck(cudaMemcpyAsync(carry->k->p + size_t(pos) * row, kb.p, kb.count * sizeof(__nv_bfloat16), cudaMemcpyDefault, nullptr));
             ck(cudaMemcpyAsync(carry->v->p + size_t(pos) * row, vb.p, vb.count * sizeof(__nv_bfloat16), cudaMemcpyDefault, nullptr));
@@ -648,7 +652,7 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
             Device<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, n, d_pos_max));
             tqllm_cuda::fn_dense_attention_dpos(q.p, dk, dv, out.p, heads, kvheads, dim, n, d_pos, d_pos_max, nullptr, ws.p);
         } else if (n >= 32 && tqllm_dev::attn_volta() && dim == 256 && heads % kvheads == 0 &&
-                   (!quant_kv || (carry->dense_k && carry->dense_v && pos + n <= carry->dense_cap))) {
+                   (!quant_kv || (carry->dense_k && carry->dense_v && pos + n <= carry->dense_read_cap))) {
             const __nv_bfloat16 * dk = quant_kv ? carry->dense_k->p : carry->k->p;
             const __nv_bfloat16 * dv = quant_kv ? carry->dense_v->p : carry->v->p;
             Device<__nv_bfloat16> qb(q.count), ob(out.count);
@@ -661,11 +665,11 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
             tqllm_cuda::common::bf16_to_f32(ob.p, out.p, out.count, nullptr);
         } else if (n < 32 || !tqllm_cuda::qsa_attention_dense_tc_fmt(
                        q.p,
-                       (quant_kv && carry->dense_k && carry->dense_v && pos + n <= carry->dense_cap) ? carry->dense_k->p : carry->k->p,
-                       (quant_kv && carry->dense_k && carry->dense_v && pos + n <= carry->dense_cap) ? carry->dense_v->p : carry->v->p,
+                       (quant_kv && carry->dense_k && carry->dense_v && pos + n <= carry->dense_read_cap) ? carry->dense_k->p : carry->k->p,
+                       (quant_kv && carry->dense_k && carry->dense_v && pos + n <= carry->dense_read_cap) ? carry->dense_v->p : carry->v->p,
                        out.p, n, pos + 1, heads, kvheads, dim,
-                       (quant_kv && carry->dense_k && carry->dense_v && pos + n <= carry->dense_cap) ? tqllm_cuda::QsaKvKind::Bf16 : k_kind,
-                       (quant_kv && carry->dense_k && carry->dense_v && pos + n <= carry->dense_cap) ? tqllm_cuda::QsaKvKind::Bf16 : v_kind,
+                       (quant_kv && carry->dense_k && carry->dense_v && pos + n <= carry->dense_read_cap) ? tqllm_cuda::QsaKvKind::Bf16 : k_kind,
+                       (quant_kv && carry->dense_k && carry->dense_v && pos + n <= carry->dense_read_cap) ? tqllm_cuda::QsaKvKind::Bf16 : v_kind,
                        nullptr)) {
             // prefill blocks below the indexer budget take the tensor-core kernel the selected path uses above it; decode and
             // verify blocks keep the split-K kernel

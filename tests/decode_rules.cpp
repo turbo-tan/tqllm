@@ -1687,6 +1687,35 @@ int main() {
         }
         check(all_ran, "split setup vote: every rank fits -> every rank runs (#203)");
     }
+    {
+        // Quantized K/V dense side buffer caps & accept_tree gather bounds (Xid 31 OOB past dense_cap)
+        const auto caps = dense_kv_caps(140000, 2048);
+        check(caps.read_rows == 2112 && caps.alloc_rows == 2112 + kFullStepMaxN,
+              "dense_kv_caps: read limit 2112, alloc adds one max tree verify block (16 rows)");
+        const auto tight = dense_kv_caps(2000, 2048);
+        check(tight.read_rows == 2000 && tight.alloc_rows == 2000,
+              "dense_kv_caps: short context clamps both read and alloc to kv_cap");
+        const auto zero = dense_kv_caps(0, 2048);
+        check(zero.read_rows == 0 && zero.alloc_rows == 0, "dense_kv_caps: zero kv_cap -> 0");
+        // Example crossing read_rows: pos0=2100, n=13, path {0,3,5,8,12} -> pos0+12=2112 < alloc 2128 -> must gather
+        check(accept_gather_dense_kv(2100, 12, caps.read_rows, caps.alloc_rows),
+              "accept_gather_dense_kv: pos0=2100 path ending at 12 fits alloc_rows=2128 and gathers cleanly");
+        // Last readable row pos0=2111 with max_col=15 -> 2126 < 2128 -> gathers cleanly
+        check(accept_gather_dense_kv(2111, 15, caps.read_rows, caps.alloc_rows),
+              "accept_gather_dense_kv: pos0=2111 max_col=15 fits alloc_rows=2128");
+        // At and past read_rows (2112, 2120): no later dense reader uses these rows -> skip gather
+        check(!accept_gather_dense_kv(2112, 1, caps.read_rows, caps.alloc_rows),
+              "accept_gather_dense_kv: pos0=2112 skips dense_k/dense_v");
+        check(!accept_gather_dense_kv(2120, 7, caps.read_rows, caps.alloc_rows),
+              "accept_gather_dense_kv: pos0=2120 skips dense_k/dense_v");
+        // Defensive alloc bound check: even if pos0 < read_rows, never allow pos0 + max_col >= alloc_rows
+        check(!accept_gather_dense_kv(2100, 12, 2112, 2112),
+              "accept_gather_dense_kv: rejects when alloc_rows lacks headroom (old main bug)");
+        check(!accept_gather_dense_kv(-1, 2, caps.read_rows, caps.alloc_rows) &&
+              !accept_gather_dense_kv(0, -1, caps.read_rows, caps.alloc_rows) &&
+              !accept_gather_dense_kv(0, 1, 0, 0),
+              "accept_gather_dense_kv: invalid indices or zero caps -> false");
+    }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }

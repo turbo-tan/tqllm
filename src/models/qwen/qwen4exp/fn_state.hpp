@@ -295,7 +295,7 @@ inline size_t kv_init_device_rows(const Checkpoint & cp, size_t cap, size_t kv_k
     return std::min(cap, std::max(tqllm::flashnext::kv_device_rows(kv_keep), cp.rt.kv_plan_rows));
 }
 struct AttentionState { std::unique_ptr<KvBuf> k, v;
-                        std::unique_ptr<Device<__nv_bfloat16>> dense_k, dense_v; int dense_cap = 0;
+                        std::unique_ptr<Device<__nv_bfloat16>> dense_k, dense_v; int dense_read_cap = 0, dense_alloc_cap = 0;
                         int len = 0; int cap = 0;  // cap: this sequence's K/V positions (0: rt.kv_capacity)
                         std::unique_ptr<tqllm_cuda::QsaIndexer> qsa;  // QSA indexer keys (beyond the indexer budget)
                         std::unique_ptr<Device<float>> ik_saved; };   // tree verify: unpooled indexer keys pending accept_tree
