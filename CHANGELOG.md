@@ -25,6 +25,10 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   cores), 5-prompt aggregate decode rises from 154.5 to 176.1 tok/s on short code (+14.0%) and from 155.2 to 163.5 tok/s at 8K (+5.3%);
   short chat rises from 103.8 to 125.6 tok/s. Greedy text can differ slightly due to reduction order; KL vs mlx-lm stays within 0.0012 at
   3,584 and improves at 6,144 and 10,240.
+- **NemoChonk EXL3 files with mixed expert widths need less VRAM** (#381). Every expert in VRAM had a slot of its layer's widest expert. Slots now have
+  the size of their expert, and a layer that is only partly in VRAM gets a mix of slot sizes. The experts of the Flash-422B 1.75bpw file take 88.9
+  GiB of VRAM when all are loaded, before 124.3 GiB (computed from the file), and a card that holds a part of them holds more. The RAM tier still
+  uses blocks of the widest size.
 
 ### Fixed
 - **Qwen4-35B: the captured decode steps are kept between requests again** (#441). With one user, the engine dropped them after every request because empty

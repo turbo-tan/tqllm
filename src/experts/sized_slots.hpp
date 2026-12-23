@@ -1,0 +1,112 @@
+#pragma once
+// Expert bank slots of their own size, for a layer whose experts differ in stored width (an EXL3 pack mixes 1.0 to
+// 2.5 bpw). A bank whose slots all have the widest expert's size wastes the difference in every slot.
+//
+// SizedSlots is the one place that decides the sizes: the planner counts a bank's bytes with bytes(), the cache builds the
+// bank from table(), and both walk the same rule. CUDA-free (tests/sized_slots.cpp).
+//
+// The rule for a bank of n slots over E experts, `at_once` = the experts one token can need (the model's top-k):
+//   n == E  one slot per expert, of its size: the bank costs what the experts cost.
+//   n <  E  the layer's own mix: the experts sorted by size, every E/n-th one names a slot's size, rounded up. The
+//           `at_once` largest slots are raised to the widest size of every projection.
+// Two properties follow:
+//   - any `at_once` experts fit together, wherever the others of them already sit: of the `at_once` widest slots at most
+//     at_once - 1 are taken, and the widest slot takes any expert. So one token's step can always run.
+//   - n distinct experts that fill the bank exist (the ones that named the sizes).
+// More than `at_once` experts at a time (a verify block, a prompt lot) may not fit together: ask place() first and split.
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <numeric>
+#include <stdexcept>
+#include <vector>
+
+namespace tqllm {
+
+class SizedSlots {
+public:
+    using Size = std::array<uint32_t, 3>;  // bytes per projection (gate, up, down); 0: the model has no such matrix
+    static constexpr int kFree = -1;
+
+    SizedSlots(std::vector<Size> experts, int at_once) : size_(std::move(experts)), at_once_(at_once) {
+        if (size_.empty() || at_once <= 0 || at_once > int(size_.size()))
+            throw std::invalid_argument("sized slots: no experts, or more needed at once than there are");
+        for (const Size & s : size_)
+            for (size_t p = 0; p < 3; ++p) widest_[p] = std::max(widest_[p], s[p]);
+        by_size_.resize(size_.size());
+        std::iota(by_size_.begin(), by_size_.end(), 0);
+        std::stable_sort(by_size_.begin(), by_size_.end(), [&](int a, int b) { return total(of(a)) > total(of(b)); });
+        bytes_.assign(size_.size() + 1, 0);
+        for (int n = 1; n <= experts_count(); ++n)
+            for (int j = 0; j < n; ++j) bytes_[size_t(n)] += total(slot(n, j));
+    }
+    int experts_count() const { return int(size_.size()); }
+    int at_once() const { return at_once_; }
+    const Size & of(int expert) const { return size_.at(size_t(expert)); }
+    const Size & widest() const { return widest_; }
+    static size_t total(const Size & s) { return size_t(s[0]) + s[1] + s[2]; }
+    static bool fits(const Size & slot, const Size & expert) {
+        return expert[0] <= slot[0] && expert[1] <= slot[1] && expert[2] <= slot[2];
+    }
+    // bytes of a bank of n slots: the sum over table(n)
+    size_t bytes(int n) const { return bytes_.at(size_t(n)); }
+    // the slots of a bank of n, largest first
+    std::vector<Size> table(int n) const {
+        if (n < 0 || n > experts_count()) throw std::invalid_argument("sized slots: slot count out of range");
+        std::vector<Size> out;
+        out.reserve(size_t(n));
+        for (int j = 0; j < n; ++j) out.push_back(slot(n, j));
+        return out;
+    }
+
+    // A slot for each of `ids` (distinct), kFree where none is left. `at`: where an id sits already (kFree: nowhere); empty:
+    // none sits. `closed` (per slot, may be empty): slots that must not be used. An id takes the smallest free slot it fits;
+    // when there is none, earlier ids move to make room. So an id stays without a slot only if no arrangement holds it
+    // together with every earlier id, and `ids` ordered by importance keeps the most important ones.
+    std::vector<int> place(const std::vector<Size> & table, const std::vector<int> & ids, std::vector<int> at = {},
+                           const std::vector<uint8_t> & closed = {}) const {
+        const int n = int(table.size());
+        at.resize(ids.size(), kFree);
+        std::vector<int> held(size_t(n), kFree);  // slot -> index in ids
+        for (size_t i = 0; i < ids.size(); ++i)
+            if (at[i] >= 0) held.at(size_t(at[i])) = int(i);
+        std::vector<uint8_t> seen;
+        int left = 0;  // open slots nobody holds: at 0 no further id finds one
+        for (int j = 0; j < n; ++j) left += held[size_t(j)] == kFree && (closed.empty() || !closed[size_t(j)]);
+        const auto open = [&](int j, int i) {
+            return (closed.empty() || !closed[size_t(j)]) && fits(table[size_t(j)], of(ids[size_t(i)]));
+        };
+        const auto settle = [&](auto && self, int i) -> bool {
+            for (int j = n - 1; j >= 0; --j)  // smallest first
+                if (held[size_t(j)] == kFree && open(j, i)) { held[size_t(j)] = i; at[size_t(i)] = j; return true; }
+            for (int j = n - 1; j >= 0; --j) {
+                if (seen[size_t(j)] || !open(j, i)) continue;
+                seen[size_t(j)] = 1;
+                if (!self(self, held[size_t(j)])) continue;
+                held[size_t(j)] = i; at[size_t(i)] = j;
+                return true;
+            }
+            return false;
+        };
+        for (size_t i = 0; i < ids.size() && left; ++i) {
+            if (at[i] >= 0) continue;
+            seen.assign(size_t(n), 0);
+            if (settle(settle, int(i))) --left;
+        }
+        return at;
+    }
+
+private:
+    Size slot(int n, int j) const {
+        if (n < experts_count() && j < at_once_) return widest_;
+        return of(by_size_[size_t(int64_t(j) * experts_count() / n)]);
+    }
+    std::vector<Size> size_;
+    int at_once_;
+    Size widest_{};
+    std::vector<int> by_size_;   // experts, largest first
+    std::vector<size_t> bytes_;  // per slot count
+};
+
+}  // namespace tqllm

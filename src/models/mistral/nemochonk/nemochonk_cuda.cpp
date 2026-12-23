@@ -280,12 +280,12 @@ BankOwner & NemoChonkCuda::banks() {
         ops.loan.free_bytes = [] { return device_free_bytes(); };
         ops.loan.refill = [this](int l, const std::vector<int> & hot) {
             const int cap = bank->plan_slots(l);
-            const size_t slot_b = (l >= 0 && size_t(l) < moe_slot_bytes.size()) ? moe_slot_bytes[size_t(l)] : 0u;
-            if (!can_refill_lent_bank(device_free_bytes(), slot_b, cap, std::max(bank_keep_free, kNemoChonkMinDecodeReserve))) {
+            if (!can_refill_lent_bytes(device_free_bytes(), moe_bank_bytes(l, cap), std::max(bank_keep_free, kNemoChonkMinDecodeReserve))) {
                 bank->unplan_slots(l);
                 return BankReturn::Later;
             }
-            load_bank(*bank, l, hot, nemochonk_lent_seed_count(hot.size(), cfg.n_expert_used, cap), size_t(cap));
+            const std::vector<int> seat = bank->fit_subset(l, hot);
+            load_bank(*bank, l, seat, nemochonk_lent_seed_count(seat.size(), cfg.n_expert_used, cap), size_t(cap));
             return BankReturn::Loaded;
         };
         ops.stale = [this] {

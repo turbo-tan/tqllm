@@ -8,6 +8,7 @@
 #include "image_cache_key.hpp"
 #include "nemochonk_config.hpp"
 #include "prefill_windows.hpp"
+#include "x3_record.hpp"
 
 #include <algorithm>
 #include <array>
@@ -15,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <vector>
 
@@ -41,15 +43,41 @@ struct NemoChonkVramPlan {
     uint64_t tok_embd_bytes = 0;         // token_embd.weight
     uint64_t head_bytes = 0;             // output.weight (last rank only)
     uint64_t scratch_per_rank_bytes = 0; // activation scratch + dequant_half per rank
-    uint64_t routed_expert_bytes = 0;    // total 100% routed experts across all trunk (+ optional MTP) MoE layers
+    uint64_t routed_expert_bytes = 0;    // VRAM of full banks of all trunk (+ optional MTP) MoE layers
+    uint64_t host_expert_bytes = 0;      // the same experts in the RAM tier, whose blocks all have the widest expert's size
     uint64_t mtp_expert_bytes = 0;       // MTP routed expert bytes (weighted 1.6x or 3.4x under NVMe spill to match setup_experts)
     uint64_t max_expert_slot_bytes = 0;  // single expert (up + down) bank bytes
     uint64_t kv_total_bytes = 0;         // BF16 K + BF16 V + BF16 indexer K across all attention layers
     uint64_t gdp_state_bytes = 0;        // FP32 recurrent S [H, D_k, D_v] + conv1d history across all GDP layers
     std::vector<uint64_t> layer_non_expert_bytes;
     std::vector<uint64_t> layer_expert_bytes;
-    std::vector<size_t> moe_slot_bytes;  // bank-packed single-expert (up + down) byte stride per MoE layer
+    std::vector<size_t> moe_slot_bytes;  // bank-packed single-expert (up + down) byte stride per MoE layer, the widest one's
+    std::vector<LayerBankBytes> moe_bank;  // per MoE layer: bank bytes at any slot count
 };
+
+// The bank sizes of a layer whose experts differ in stored width (padded slots): null when both projections are uniform.
+// up_slot / down_slot: the slot of a projection that is uniform in this layer. The planner and setup_experts both call this.
+inline std::shared_ptr<const SizedSlots> nemochonk_sized_slots(const GgufTensor & up, const GgufTensor & down, uint64_t up_slot,
+                                                              uint64_t down_slot, int n_expert, int n_expert_used) {
+    const bool up_mixed = up.slot_bytes && up.slice_layouts, down_mixed = down.slot_bytes && down.slice_layouts;
+    if ((!up_mixed && !down_mixed) || n_expert <= 0) return nullptr;
+    const auto bytes = [n_expert](const GgufTensor & t, bool mixed, uint64_t slot, size_t e) {
+        if (!mixed) return uint32_t(slot);
+        if (int(t.slice_layouts->size()) != n_expert) throw std::invalid_argument("nemochonk: expert layouts per expert expected");
+        return uint32_t(x3_padded_slot_bytes(int(t.ne[1]), int(t.ne[0]), uint32_t((*t.slice_layouts)[e]) * 8));
+    };
+    std::vector<SizedSlots::Size> size;
+    for (size_t e = 0; e < size_t(n_expert); ++e)
+        size.push_back({0, bytes(up, up_mixed, up_slot, e), bytes(down, down_mixed, down_slot, e)});
+    return std::make_shared<const SizedSlots>(std::move(size), std::clamp(n_expert_used, 1, n_expert));
+}
+
+// Bank bytes in the RAM tier's unit. The tier's sums count every expert at the widest size, so what VRAM holds has to be
+// scaled the same way before the two are added or compared.
+inline uint64_t nemochonk_vram_in_host_bytes(uint64_t vram_bytes, uint64_t vram_total, uint64_t host_total) noexcept {
+    if (vram_total == host_total || !vram_total) return vram_bytes;
+    return uint64_t(double(vram_bytes) * (double(host_total) / double(vram_total)));
+}
 
 // Device VRAM footprint of a loaded non-expert matrix/vector (accounts for Q8_0 -> I8H 36/34 expansion and F32 norms).
 inline uint64_t nemochonk_device_tensor_bytes(const GgufFile & g, const std::string & name, bool force_f32_vec = false) {
@@ -92,6 +120,11 @@ inline uint64_t nemochonk_bank_proj_slot_bytes(const GgufTensor & t, int n_exper
         if (rb > 0 && ab >= 0) return rows * uint64_t(rb + ab);
     }
     return t.slot_bytes ? t.slot_bytes : t.bytes / uint64_t(n_expert);
+}
+
+inline LayerBankBytes nemochonk_layer_bank(const GgufTensor & up, const GgufTensor & down, const NemoChonkConfig & cfg) {
+    const uint64_t u = nemochonk_bank_proj_slot_bytes(up, cfg.n_expert), d = nemochonk_bank_proj_slot_bytes(down, cfg.n_expert);
+    return {size_t(u + d), nemochonk_sized_slots(up, down, u, d, cfg.n_expert, cfg.n_expert_used)};
 }
 
 inline uint64_t nemochonk_tensor_bytes_safe(const GgufFile & g, const std::string & name) {
@@ -330,11 +363,14 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
             const auto itu = g.tensors.find(nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnUpExps));
             const auto itd = g.tensors.find(nemochonk_tensor_name(cfg, i, NemoChonkRole::FfnDownExps));
             uint64_t slot_b = 0;
+            LayerBankBytes bank_b;
             if (itu != g.tensors.end() && itd != g.tensors.end() && cfg.n_expert > 0) {
-                slot_b = nemochonk_bank_proj_slot_bytes(itu->second, cfg.n_expert) +
-                         nemochonk_bank_proj_slot_bytes(itd->second, cfg.n_expert);
+                bank_b = nemochonk_layer_bank(itu->second, itd->second, cfg);
+                slot_b = bank_b.slot;
             }
-            const uint64_t exp_b = slot_b * uint64_t(std::max(0, cfg.n_expert));
+            const uint64_t exp_b = bank_b.at(cfg.n_expert);
+            plan.host_expert_bytes += slot_b * uint64_t(std::max(0, cfg.n_expert));
+            plan.moe_bank.push_back(bank_b);
             plan.layer_expert_bytes[size_t(i)] = exp_b;
             plan.routed_expert_bytes += exp_b;
             plan.moe_slot_bytes.push_back(size_t(slot_b));
@@ -389,11 +425,14 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
         const auto itu = g.tensors.find(nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnUpExps));
         const auto itd = g.tensors.find(nemochonk_mtp_tensor_name(cfg, NemoChonkRole::FfnDownExps));
         uint64_t slot_b = 0;
+        LayerBankBytes bank_b;
         if (itu != g.tensors.end() && itd != g.tensors.end() && cfg.n_expert > 0) {
-            slot_b = nemochonk_bank_proj_slot_bytes(itu->second, cfg.n_expert) +
-                     nemochonk_bank_proj_slot_bytes(itd->second, cfg.n_expert);
+            bank_b = nemochonk_layer_bank(itu->second, itd->second, cfg);
+            slot_b = bank_b.slot;
         }
-        const uint64_t exp_b = slot_b * uint64_t(std::max(0, cfg.n_expert));
+        const uint64_t exp_b = bank_b.at(cfg.n_expert);
+        plan.host_expert_bytes += slot_b * uint64_t(std::max(0, cfg.n_expert));
+        plan.moe_bank.push_back(bank_b);
         plan.layer_non_expert_bytes[last] += mtp_dense;
         plan.non_expert_bytes += mtp_dense;
         plan.kv_total_bytes += kv_per_attn;
@@ -1063,7 +1102,7 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
             const uint64_t cpu_asg = nemochonk_cpu_pf_max_asg(int(W), cfg.n_expert_used, 16);
             scratch += cpu_asg * (L * 2u + 4u);
             // CUDA pinned host-tier page-table mapping (~4 MiB per GiB of host-cached routed experts).
-            scratch += ((vp.routed_expert_bytes + ((uint64_t(1) << 30) - 1u)) >> 30) * (uint64_t(4) << 20);
+            scratch += ((vp.host_expert_bytes + ((uint64_t(1) << 30) - 1u)) >> 30) * (uint64_t(4) << 20);
         }
 
         const uint64_t global_norms =
@@ -1072,9 +1111,7 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
         p.fixed_device_bytes = kNemoChonkCudaCtxFloorBytes + vp.non_expert_bytes + vp.head_bytes +
                                global_norms + (p.embed_on_host ? 0u : vp.tok_embd_bytes) + scratch;
 
-        uint64_t slot_sum = 0;
-        for (size_t sb : vp.moe_slot_bytes) slot_sum += uint64_t(sb);
-        p.min_bank_bytes = slot_sum * uint64_t(std::max(1, cfg.n_expert_used));
+        for (const auto & b : vp.moe_bank) p.min_bank_bytes += b.at(std::max(1, cfg.n_expert_used));
 
         const uint64_t usable = (vram_cap_bytes == 0)
                                     ? (p.fixed_device_bytes + vp.routed_expert_bytes)
@@ -1092,7 +1129,7 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
         std::vector<double> spread(vp.moe_slot_bytes.size(), use_mtp ? 1.0 : 0.0);
         if (use_mtp && !spread.empty()) spread.back() = 1.6;
         const auto slots_plan = expert_layer_slots(
-            size_t(p.bank_budget_bytes), vp.moe_slot_bytes, spread, cfg.n_expert_used, cfg.n_expert);
+            size_t(p.bank_budget_bytes), vp.moe_bank, spread, cfg.n_expert_used, cfg.n_expert);
         p.bank_planned_bytes = uint64_t(slots_plan.bytes);
         p.min_slots_per_layer = *std::min_element(slots_plan.slots.begin(), slots_plan.slots.end());
         p.max_slots_per_layer = *std::max_element(slots_plan.slots.begin(), slots_plan.slots.end());
@@ -1477,10 +1514,10 @@ inline constexpr bool nemochonk_finish_preload_for_prompt(size_t new_tokens, int
 // fall back to proportional expert_layer_slots().
 inline std::vector<int> nemochonk_cap_unbuilt_slots(size_t avail_bytes,
                                                     const std::vector<int> & cur_caps,
-                                                    const std::vector<size_t> & unbuilt_slot_bytes,
+                                                    const std::vector<LayerBankBytes> & unbuilt,
                                                     const std::vector<double> & spread,
                                                     int min_slots, int experts) {
-    const size_t n = unbuilt_slot_bytes.size();
+    const size_t n = unbuilt.size();
     if (cur_caps.size() != n || spread.size() != n)
         throw std::invalid_argument("nemochonk_cap_unbuilt_slots: mismatched layer vectors");
     if (n == 0 || experts <= 0) return {};
@@ -1490,28 +1527,33 @@ inline std::vector<int> nemochonk_cap_unbuilt_slots(size_t avail_bytes,
     size_t planned_bytes = 0;
     std::vector<int> caps(n, 0);
     for (size_t l = 0; l < n; ++l) {
-        if (!unbuilt_slot_bytes[l]) continue;
+        if (!unbuilt[l].banked()) continue;
         any_unbuilt = true;
         caps[l] = std::clamp(cur_caps[l], 0, experts);
         if (caps[l] >= experts) any_full_unbuilt = true;
-        planned_bytes += size_t(caps[l]) * unbuilt_slot_bytes[l];
+        planned_bytes += unbuilt[l].at(caps[l]);
     }
     if (!any_unbuilt || planned_bytes <= avail_bytes) return caps;
 
     const int floor_k = std::clamp(min_slots, 1, experts);
     if (!any_full_unbuilt) {
-        auto out = expert_layer_slots(avail_bytes, unbuilt_slot_bytes, spread, min_slots, experts).slots;
+        auto out = expert_layer_slots(avail_bytes, unbuilt, spread, min_slots, experts).slots;
         for (size_t l = 0; l < n; ++l) {
-            if (unbuilt_slot_bytes[l]) out[l] = std::max(out[l], std::min(caps[l], floor_k));
+            if (unbuilt[l].banked()) out[l] = std::max(out[l], std::min(caps[l], floor_k));
         }
         return out;
     }
 
     std::vector<int> floor(n, 0);
     for (size_t l = 0; l < n; ++l) {
-        if (unbuilt_slot_bytes[l]) floor[l] = std::min(caps[l], floor_k);
+        if (unbuilt[l].banked()) floor[l] = std::min(caps[l], floor_k);
     }
-    return shrink_waterfill_caps(std::move(caps), floor, unbuilt_slot_bytes, planned_bytes - avail_bytes);
+    return shrink_waterfill_caps(std::move(caps), floor, unbuilt, planned_bytes - avail_bytes);
+}
+inline std::vector<int> nemochonk_cap_unbuilt_slots(size_t avail_bytes, const std::vector<int> & cur_caps,
+                                                    const std::vector<size_t> & unbuilt_slot_bytes,
+                                                    const std::vector<double> & spread, int min_slots, int experts) {
+    return nemochonk_cap_unbuilt_slots(avail_bytes, cur_caps, uniform_bank_bytes(unbuilt_slot_bytes), spread, min_slots, experts);
 }
 
 }  // namespace tqllm

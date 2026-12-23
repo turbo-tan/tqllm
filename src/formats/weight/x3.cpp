@@ -278,6 +278,7 @@ bool resolve_expert_bank(const Mat& m, int rows, ResolvedBank& out) {
         return true;
     }
     if (!m.p || !m.layout || rows <= 0 || (m.rows % rows) != 0) return false;
+    if (!m.meta != !m.slot_offsets) return false;  // slots of their own size: the device and the host table come together
     out.bank.base = static_cast<const char*>(m.p);
     out.bank.stride = m.layout;
     size_t tb = 0, sb = 0;
@@ -290,6 +291,8 @@ bool resolve_expert_bank(const Mat& m, int rows, ResolvedBank& out) {
     out.ncodecs = padded_slot_codecs(rows, m.cols, m.layout, out.slot_codecs);
     if (!out.ncodecs) return false;
     out.bank.padded = true;
+    out.bank.at = static_cast<const uint64_t*>(m.meta);
+    out.bank.slots = m.rows / rows;
     out.bank.suh = x3_slot_suh_offset();
     out.bank.svh = x3_slot_svh_offset(m.cols);
     out.bank.trellis = x3_slot_trellis_offset(rows, m.cols);
@@ -328,9 +331,16 @@ void attach_fault(ResolvedBank& rb, Scratch& sc, bool captured) {
 // for the stream. Used when the caller did not say what the slots hold.
 void read_slot_codecs(const Mat& m, const ResolvedBank& rb, int experts, const int* count, std::vector<int>& out, cudaStream_t s) {
     std::vector<X3Record> rec(static_cast<size_t>(experts));
-    if (cudaMemcpy2DAsync(rec.data(), sizeof(X3Record), m.p, m.layout, sizeof(X3Record), size_t(experts),
-                          cudaMemcpyDeviceToHost, s) != cudaSuccess ||
-        cudaStreamSynchronize(s) != cudaSuccess)
+    bool copied = true;
+    if (m.slot_offsets) {
+        for (int e = 0; e < experts && copied; ++e)
+            copied = !count[e] || cudaMemcpyAsync(&rec[size_t(e)], rb.bank.base + m.slot_offsets[e], sizeof(X3Record),
+                                                  cudaMemcpyDeviceToHost, s) == cudaSuccess;
+    } else {
+        copied = cudaMemcpy2DAsync(rec.data(), sizeof(X3Record), m.p, m.layout, sizeof(X3Record), size_t(experts),
+                                   cudaMemcpyDeviceToHost, s) == cudaSuccess;
+    }
+    if (cudaStreamSynchronize(s) != cudaSuccess || !copied)
         throw std::runtime_error("x3: reading the slot records failed");
     out.assign(size_t(experts), 0);
     for (int e = 0; e < experts; ++e) {
@@ -536,6 +546,9 @@ struct X3Format final : WeightFormat {
         return true;
     }
     bool expert_layout_supported(uint8_t layout) const override { return moe_codec(uint32_t(layout) * 8) != nullptr; }
+    size_t expert_layout_bytes(int rows, int cols, uint8_t layout) const override {
+        return x3_padded_slot_bytes(rows, cols, uint32_t(layout) * 8);
+    }
     bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t& slot) const override {
         if (type != GGML_X3) return false;
         const x3::X3Codec* codec = nullptr;
@@ -721,7 +734,7 @@ private:
                 const X3Part& p = d->parts[size_t(e)];
                 return {p.codec, p.trellis, p.suh, p.svh, d->expert_codec[size_t(e)]};
             }
-            const char* ep = rb.bank.base + size_t(e) * rb.bank.stride;
+            const char* ep = rb.bank.base + (m.slot_offsets ? size_t(m.slot_offsets[e]) : size_t(e) * rb.bank.stride);
             const int ci = rb.bank.padded ? slot_codec[size_t(e)] : 0;
             return {rb.codec_at(size_t(ci)), reinterpret_cast<const uint16_t*>(ep + rb.bank.trellis),
                     reinterpret_cast<const half*>(ep + rb.bank.suh),

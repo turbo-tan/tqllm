@@ -63,7 +63,7 @@ static __global__ void xw_slot_check(const XwMoeList* __restrict__ lists, int co
         const char* slot = reinterpret_cast<const char*>(L.p[u].B) - bank.trellis;
         const X3Record& r = *reinterpret_cast<const X3Record*>(slot);
         if (bank.padded_codec(r) == XwBank::XW_NO_CODEC || r.words != uint32_t(L.p[u].out_off))
-            *bank.fault = int((slot - bank.base) / ptrdiff_t(bank.stride)) + 1;
+            *bank.fault = bank.slot_of(slot) + 1;
     }
 }
 void x3_slot_check(const XwMoeList* lists, int count, const XwBank& bank, cudaStream_t stream) {

@@ -65,14 +65,14 @@ bool NemoChonkCuda::scan_super_moe(bool & local_has_partial, size_t * unbuilt_ba
         if (cap < cfg.n_expert) local_has_partial = true;
         if (unbuilt_bank_b && !bank->bank_ready(mi) &&
             size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
-            *unbuilt_bank_b += moe_slot_bytes[size_t(mi)] * size_t(cap) + kExpertBankMaxPadding;
+            *unbuilt_bank_b += moe_bank_bytes(mi, cap) + kExpertBankMaxPadding;
         }
     }
     if (unbuilt_bank_b && mtp.loaded && mtp.layer.has_moe && !mtp.layer.float_experts[0].p && bank) {
         const int mi = mtp.layer.moe_idx;
         if (mi >= 0 && !bank->bank_ready(mi) &&
             size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
-            *unbuilt_bank_b += moe_slot_bytes[size_t(mi)] * size_t(bank->slots(mi)) + kExpertBankMaxPadding;
+            *unbuilt_bank_b += moe_bank_bytes(mi, bank->slots(mi)) + kExpertBankMaxPadding;
         }
     }
     return true;
@@ -1057,8 +1057,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         host_tier_enabled_in_bank && host_tier && bank->transient_scratch_slots() >= 2 &&
                         !cold_uniq.empty()) {
                         if (pass_a_guard.job.active) finish_pass_a_job(/*record_wait=*/true, /*preserve_pre_slot=*/true);
-                        const auto seed_lot = pick_hot_cands(cold_uniq, size_t(std::min(bank_cap, 8)),
-                                                             /*require_hot=*/false, /*inc_warm=*/false);
+                        const auto seed_lot = bank->fit_subset(mi, pick_hot_cands(cold_uniq, size_t(std::min(bank_cap, 8)),
+                                                                                  /*require_hot=*/false, /*inc_warm=*/false));
                         seed_lot_n = int(seed_lot.size());
                         for (int e : seed_lot) in_seed[size_t(e)] = 1u;
                         cold_uniq.erase(std::remove_if(cold_uniq.begin(), cold_uniq.end(),
@@ -1306,7 +1306,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     auto run_warm_ram_step = [&](size_t max_n) {
                         if (warm_ram_off >= warm_ram_lot.size() || max_n == 0) return;
                         const auto t_w0 = prof_sw ? SwClock::now() : SwClock::time_point{};
-                        const size_t cnt = std::min(max_n, warm_ram_lot.size() - warm_ram_off);
+                        const size_t cnt = bank->fit_prefix(mi, warm_ram_lot, warm_ram_off, max_n);
                         std::vector<int> sub(warm_ram_lot.begin() + ptrdiff_t(warm_ram_off),
                                              warm_ram_lot.begin() + ptrdiff_t(warm_ram_off + cnt));
                         const auto lot_slots = bank->prepare_prefill_lot(mi, sub, 0, /*protect_scan=*/false);
@@ -1639,8 +1639,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             : cold_wave;
                         int eff_lot = std::max(1, std::min(cold_wave, avail_blocks));
                         if (host_tier_scan_bypass) eff_lot = std::min(eff_lot, 8);
-                        for (size_t off = 0; off < lot_cold_ids.size(); off += size_t(eff_lot)) {
-                            const size_t cnt = std::min(size_t(eff_lot), lot_cold_ids.size() - off);
+                        for (size_t off = 0, cnt = 0; off < lot_cold_ids.size(); off += cnt) {
+                            cnt = bank->fit_prefix(mi, lot_cold_ids, off, size_t(eff_lot));
                             std::vector<int> batch(lot_cold_ids.begin() + ptrdiff_t(off),
                                                    lot_cold_ids.begin() + ptrdiff_t(off + cnt));
                             const auto lot_slots = bank->prepare_prefill_lot(mi, batch, 0, protect_scan);
@@ -1650,9 +1650,11 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                     }
 
                     // Shared non-scan VRAM warmup epilogue for hot_lot (runs even when lot_cold_ids was empty).
-                    if (!hot_lot.empty()) {
-                        const auto lot_slots = bank->prepare_prefill_lot(mi, hot_lot, 0, /*protect_scan=*/false);
-                        run_loaded_lot(bank->up(), bank->down(), hot_lot, lot_slots, bank_cap,
+                    for (size_t off = 0, cnt = 0; off < hot_lot.size(); off += cnt) {
+                        cnt = bank->fit_prefix(mi, hot_lot, off, hot_lot.size());
+                        const std::vector<int> lot(hot_lot.begin() + ptrdiff_t(off), hot_lot.begin() + ptrdiff_t(off + cnt));
+                        const auto lot_slots = bank->prepare_prefill_lot(mi, lot, 0, /*protect_scan=*/false);
+                        run_loaded_lot(bank->up(), bank->down(), lot, lot_slots, bank_cap,
                                        [&]() { bank->wait_misses(); });
                     }
                 }
