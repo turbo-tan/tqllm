@@ -145,6 +145,7 @@ int main() {
     CK(cudaMemcpy(d_cpu, cpu_slot.data(), E * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_x, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
     CK(cudaMemset(d_log, 0xff, tqllm::MoeCpuReq::kMaxTokens * K * 4));
+    CK(cudaStreamSynchronize(cudaStreamPerThread));  // the uploads are on this stream, the layers on `s` and `side`
     cudaStream_t s, side;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));

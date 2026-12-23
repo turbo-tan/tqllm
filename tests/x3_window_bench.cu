@@ -146,6 +146,7 @@ int main(int argc, char** argv) {
                 off += m.rows;
             }
         };
+        CK(cudaStreamSynchronize(cudaStreamPerThread));  // weights, inputs and cleared buffers are written on this stream
         old_path(8);
         window(ms, dx, dy, rows, 8, ws, sms, s);
         CK(cudaStreamSynchronize(s));
@@ -160,12 +161,14 @@ int main(int argc, char** argv) {
         // every n = 1..16 against the n = 16 call (columns 0..7 also against n = 8 above)
         std::vector<__nv_bfloat16> y16((size_t) XW_MAX_N * rows);
         window(ms, dx, dy, rows, XW_MAX_N, ws, sms, s);
+        CK(cudaStreamSynchronize(s));
         CK(cudaMemcpy(y16.data(), dy, y16.size() * 2, cudaMemcpyDeviceToHost));
         int ident_bad = std::memcmp(y16.data(), yw.data(), (size_t) 8 * rows * 2) != 0;
         yn.resize(y16.size());
         for (int n = 1; n < XW_MAX_N; ++n) {
-            CK(cudaMemset(dy, 0, (size_t) XW_MAX_N * rows * 2));
+            CK(cudaMemsetAsync(dy, 0, (size_t) XW_MAX_N * rows * 2, s));
             window(ms, dx, dy, rows, n, ws, sms, s);
+            CK(cudaStreamSynchronize(s));
             CK(cudaMemcpy(yn.data(), dy, (size_t) n * rows * 2, cudaMemcpyDeviceToHost));
             ident_bad += std::memcmp(yn.data(), y16.data(), (size_t) n * rows * 2) != 0;
         }

@@ -1256,6 +1256,7 @@ void test_cuda_prompt_images_parity(const std::filesystem::path & path) {
     CHECK(cudaSetDevice(0) == cudaSuccess);
     CHECK(cudaMalloc(&d_img, h_img.size() * sizeof(float)) == cudaSuccess);
     CHECK(cudaMemcpy(d_img, h_img.data(), h_img.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);  // the engine reads the rows on its own stream
 
     EngineOptions opt;
     opt.fit = false;
@@ -1575,6 +1576,7 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
         CHECK(cudaMalloc(&d2, h2.size() * sizeof(float)) == cudaSuccess);
         CHECK(cudaMemcpy(d1, h1.data(), h1.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
         CHECK(cudaMemcpy(d2, h2.data(), h2.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);
 
         const std::vector<Model::PromptImage> im1 = {{img_at, img_n, 1, d1, 111ull}};
         const std::vector<Model::PromptImage> im2 = {{img_at, img_n, 1, d2, 222ull}};

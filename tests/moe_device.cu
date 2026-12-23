@@ -485,6 +485,7 @@ static void overlap_test(unsigned type, int n) {
     Device<__nv_bfloat16> rgo(n * k * rows), ruo(n * k * rows), og(n * k * rows), ou(n * k * rows);
     cudaStream_t s1, s2; ck(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking)); ck(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
     cudaEvent_t fork, join; ck(cudaEventCreate(&fork)); ck(cudaEventCreate(&join));
+    ck(cudaStreamSynchronize(cudaStreamPerThread));  // weights and inputs are copied on this stream
     g.fmt->expert_matvec2(g, u, dx.p, rgo.p, ruo.p, rows, di.p, n, k, s1);
     tqllm_cuda::moe_split_ids(di.p, dhs.p, dcs.p, dh.p, dc.p, n * k, s1);
     ck(cudaEventRecord(fork, s1)); ck(cudaStreamWaitEvent(s2, fork, 0));

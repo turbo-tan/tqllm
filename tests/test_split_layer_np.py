@@ -15,7 +15,7 @@ gpus = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader
 if len(gpus) < 2:
     print("skip: needs two GPUs"); sys.exit(77)
 tok = os.environ.get("TQLLM_TEST_SPLIT_TOKENIZER", "")
-port, tp_port = random.randint(20000, 29000), random.randint(30000, 39000)
+port, tp_port = random.randint(20000, 29000), random.randint(29001, 32000)
 common = [tqserve, "--model", tqfn] + (["--tokenizer", tok] if tok else []) + ["--context", "32768", "--np", "4", "--split", "layer",
                                                                              "--tp-port", str(tp_port)]
 logs = tempfile.mkdtemp(prefix="split-np-")

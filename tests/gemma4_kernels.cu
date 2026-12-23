@@ -105,6 +105,7 @@ void test_rmsnorm(std::mt19937 & rng, cudaStream_t stream) {
     float * dw = dalloc<float>(hw.size());
     CK(cudaMemcpy(dx, hx.data(), hx.size() * sizeof(bf16), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dw, hw.data(), hw.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaStreamSynchronize(cudaStreamPerThread));  // the copies are on this stream, the kernel on `stream`
 
     // 1. Scaled direct-weight RMSNorm (no +1.0 offset)
     tqllm_gemma4::rmsnorm_f32w(dx, dw, dy, rows, dim, eps, stream);
@@ -178,6 +179,7 @@ void test_geglu(std::mt19937 & rng, cudaStream_t stream) {
     __half * dxh = dalloc<__half>(total);
     CK(cudaMemcpy(dg, hg.data(), total * sizeof(bf16), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(du, hu.data(), total * sizeof(bf16), cudaMemcpyHostToDevice));
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
 
     tqllm_gemma4::geglu(dg, du, dy, total, stream);
     tqllm_gemma4::geglu_rot128(dg, du, dxh, rows, n, stream);
@@ -262,6 +264,7 @@ void test_proportional_rope_and_kv_prep(std::mt19937 & rng, cudaStream_t stream)
     CK(cudaMemcpy(dff, hff.data(), hff.size() * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dqw, hqw.data(), hqw.size() * sizeof(float), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(dpos, &pos0, sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
 
     tqllm_gemma4::prep_q_norm_rope(dq, dqw, rows, heads, head_dim, dpos, eps, freq_base, dff, head_dim, stream);
     CK(cudaStreamSynchronize(stream));
@@ -304,6 +307,7 @@ void test_proportional_rope_and_kv_prep(std::mt19937 & rng, cudaStream_t stream)
     bf16 * dkc = dalloc<bf16>(cache_elems);
     bf16 * dvc = dalloc<bf16>(cache_elems);
     CK(cudaMemcpy(dq, hq_in.data(), hq_in.size() * sizeof(bf16), cudaMemcpyHostToDevice));
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
 
     tqllm_gemma4::prep_kv_write(dq, dq, dqw, dkc, dvc, rows, heads, head_dim, dpos, kv_cap, eps, freq_base, dff,
                                 head_dim, stream);
@@ -363,6 +367,7 @@ void test_ple_and_softcap(std::mt19937 & rng, cudaStream_t stream) {
     CK(cudaMemcpy(d_mproj, h_mproj.data(), ple_total * sizeof(bf16), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_tok, h_tok.data(), ple_total * sizeof(bf16), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_pnorm, h_pnorm.data(), ple_dim * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
 
     tqllm_gemma4::ple_prepare_inputs(d_mproj, d_tok, d_pnorm, d_out, rows, n_layer, ple_dim, n_embd, eps, stream);
     CK(cudaStreamSynchronize(stream));
@@ -407,6 +412,7 @@ void test_ple_and_softcap(std::mt19937 & rng, cudaStream_t stream) {
     CK(cudaMemcpy(d_res, h_res.data(), h_elems * sizeof(bf16), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_proj, h_proj.data(), h_elems * sizeof(bf16), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_postw, h_postw.data(), n_embd * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
 
     tqllm_gemma4::ple_combine_residual(d_res, d_proj, d_postw, rows, n_embd, eps, out_scale, stream);
     CK(cudaStreamSynchronize(stream));
@@ -437,6 +443,7 @@ void test_ple_and_softcap(std::mt19937 & rng, cudaStream_t stream) {
     const auto h_log = rand_f32(n_logits, rng, -90.0f, 90.0f);
     float * d_log = dalloc<float>(n_logits);
     CK(cudaMemcpy(d_log, h_log.data(), n_logits * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
     tqllm_gemma4::logit_softcap(d_log, n_logits, softcap, stream);
     CK(cudaStreamSynchronize(stream));
     std::vector<float> got_l(n_logits);
@@ -482,6 +489,7 @@ void test_attention_swa_and_splitk(std::mt19937 & rng, cudaStream_t stream) {
         CK(cudaMemcpy(dkc, hkc.data(), hkc.size() * sizeof(bf16), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dvc, hvc.data(), hvc.size() * sizeof(bf16), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dpos, &pos0, sizeof(int), cudaMemcpyHostToDevice));
+        CK(cudaStreamSynchronize(cudaStreamPerThread));
 
         tqllm_gemma4::attention_swa(dq, dkc, dvc, dout, rows, n_head, n_head_kv, head_dim, dpos, kv_cap, swa, scale,
                                     nullptr, 0, pos0 + rows, stream);
@@ -559,6 +567,7 @@ void test_attention_swa_and_splitk(std::mt19937 & rng, cudaStream_t stream) {
         CK(cudaMemcpy(dkc, hkc.data(), hkc.size() * sizeof(bf16), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dvc, hvc.data(), hvc.size() * sizeof(bf16), cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dpos, &pos0, sizeof(int), cudaMemcpyHostToDevice));
+        CK(cudaStreamSynchronize(cudaStreamPerThread));
 
         tqllm_gemma4::attention_swa(dq, dkc, dvc, dout, 1, n_head, n_head_kv, head_dim, dpos, seq, 0, scale, dpart,
                                     max_splits, seq, stream);
@@ -617,6 +626,7 @@ void test_argmax(cudaStream_t stream) {
     float * dx = dalloc<float>(n);
     uint32_t * dout = dalloc<uint32_t>(1);
     CK(cudaMemcpy(dx, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaStreamSynchronize(cudaStreamPerThread));
     tqllm_gemma4::argmax_f32(dx, n, dout, stream);
     CK(cudaStreamSynchronize(stream));
     uint32_t got = 0;

@@ -77,6 +77,7 @@ int main(int argc, char ** argv) {
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
     // calls(i) runs the case's i-th rotation; out/out_bytes: what call 0 writes
     auto run = [&](const std::string & name, double bytes, int rot, const std::function<void(int)> & call, const void * out, size_t out_bytes) {
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "uploads");  // weights, inputs and ids are copied on this stream
         ck(cudaMemsetAsync(const_cast<void *>(out), 0, out_bytes, st), "memset");
         call(0); ck(cudaStreamSynchronize(st), name.c_str());
         std::vector<char> host(out_bytes); cudaMemcpy(host.data(), out, out_bytes, cudaMemcpyDeviceToHost);

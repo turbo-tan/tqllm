@@ -13,8 +13,8 @@
 
 static int failures = 0;
 static void check(bool ok, const char * what) { if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++failures; } }
-static int port_base() {  // a port per run (parallel ctest runs on one box)
-    return 20000 + int(std::chrono::steady_clock::now().time_since_epoch().count() % 20000);
+static int port_base() {  // a port per run (parallel ctest runs on one box), below 32768: Linux gives higher ports to connections
+    return 20000 + int(std::chrono::steady_clock::now().time_since_epoch().count() % 12000);
 }
 
 int main() {

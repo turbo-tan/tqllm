@@ -23,7 +23,10 @@ template <class T> struct Device {
     T * p = nullptr;
     explicit Device(size_t n) { ck(cudaMalloc(&p, std::max<size_t>(1, n) * sizeof(T))); }
     ~Device() { cudaFree(p); }
-    void put(const std::vector<T> & x) { ck(cudaMemcpy(p, x.data(), x.size() * sizeof(T), cudaMemcpyHostToDevice)); }
+    void put(const std::vector<T> & x) {
+        ck(cudaMemcpy(p, x.data(), x.size() * sizeof(T), cudaMemcpyHostToDevice));
+        ck(cudaStreamSynchronize(cudaStreamPerThread));  // the copy is on this stream, some kernels are on others
+    }
     std::vector<T> get(size_t n) const { std::vector<T> x(n); ck(cudaMemcpy(x.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return x; }
 };
 

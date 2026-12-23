@@ -35,7 +35,9 @@ Mat bank(int E, int rows, int cols, int K, cudaStream_t s) {
         for (int i = 0; i < cols + rows; ++i) { const __half h = __float2half(0.7f); std::memcpy(raw.data() + at + tb + 2 * i, &h, 2); }
     }
     return weight_format(GGML_X3)->load(raw, rows * E, cols, [](const void * h, size_t b) -> const void * {
-        void * d; ck(cudaMalloc(&d, b)); ck(cudaMemcpy(d, h, b, cudaMemcpyHostToDevice)); return d; }, s);
+        void * d; ck(cudaMalloc(&d, b)); ck(cudaMemcpy(d, h, b, cudaMemcpyHostToDevice));
+        ck(cudaStreamSynchronize(cudaStreamPerThread));  // the copy is on this stream, the kernels on `s`
+        return d; }, s);
 }
 }  // namespace
 
@@ -63,6 +65,7 @@ int main() {
             int * di; ck(cudaMalloc(&di, ids.size() * 4)); ck(cudaMemcpy(di, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
             __half * x; ck(cudaMalloc(&x, size_t(count) * p.cols * 2)); ck(cudaMemset(x, 0, size_t(count) * p.cols * 2));
             __nv_bfloat16 * y; ck(cudaMalloc(&y, size_t(count) * p.rows * 2));
+            ck(cudaStreamSynchronize(cudaStreamPerThread));
             for (int w = 0; w < 5; ++w) wf->expert_matvec(m, x, y, p.rows, di, n, topk, p.per_slot, s);
             cudaEvent_t a, b; ck(cudaEventCreate(&a)); ck(cudaEventCreate(&b));
             const int reps = 50;
