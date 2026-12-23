@@ -101,7 +101,8 @@ void register_builtin_engines() {
                          const std::string kv_fmt =
                              (!o.kv.empty() || !o.cache_k.empty() || !o.cache_v.empty()) ? o.kv_format() : std::string{};
                          const int embed_host = o.embed_host ? 1 : (o.embed_host_set ? 0 : (o.fit ? -1 : 0));
-                         auto eng = make_muse_engine(m, t, c, o.draft_model, kv_fmt, o.split_layers, o.split_at, o.split_tp, slots, embed_host);
+                         auto eng = make_muse_engine(m, t, c, o.draft_model, kv_fmt, o.split_layers, o.split_at, o.split_tp, slots, embed_host,
+                                                     std::max(0, o.qsa_from));
                          if (!o.tree) eng->set_tree(false);
                          eng->set_prompt_cache(o.prompt_cache);
                          return eng;

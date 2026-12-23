@@ -15,25 +15,6 @@ void ck(cudaError_t e, int line = __builtin_LINE()) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(cudaGetErrorString(e)) + " (qwen35_qsa.cu:" + std::to_string(line) + ")");
 }
 
-// one warp per (row, output): a lane sums its 8 columns of every 256 in order, then a fixed warp reduction
-__global__ void project_k(const __half * x, const __half * w, float * y, int r0, int rows, int hidden) {
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int r = blockIdx.x * (blockDim.x / 32) + warp, i = blockIdx.y;
-    if (r >= rows) return;
-    const uint4 * xr = reinterpret_cast<const uint4 *>(x + int64_t(i) * hidden) + lane;
-    const uint4 * wr = reinterpret_cast<const uint4 *>(w + int64_t(r0 + r) * hidden) + lane;
-    float s = 0.f;
-    for (int j = 0; j < hidden / 256; ++j) {
-        const uint4 xv = xr[j * 32], wv = wr[j * 32];
-        const __half * xh = reinterpret_cast<const __half *>(&xv), * wh = reinterpret_cast<const __half *>(&wv);
-#pragma unroll
-        for (int e = 0; e < 8; ++e) s = fmaf(__half2float(wh[e]), __half2float(xh[e]), s);
-    }
-#pragma unroll
-    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    if (lane == 0) y[int64_t(i) * rows + r] = s;
-}
-
 // sum of squares of a 128-thread block's values, the same order for every caller
 __device__ __forceinline__ float sumsq128(float v, float * part) {
     float ss = v * v;
@@ -238,13 +219,6 @@ void qsa27_stage_selected(const int32_t * sel, int n, const int * dpos, const in
 }
 
 int qsa27_split_point(int qpos) { return tq_split_point(qpos); }
-
-void qsa27_project(const __half * x, const __half * w, float * y, int r0, int rows, int n, int hidden, cudaStream_t s) {
-    if (!x || !w || !y || rows <= 0 || n <= 0 || hidden <= 0 || hidden % 256)
-        throw std::invalid_argument("QSA projection: hidden size must be a multiple of 256");
-    project_k<<<dim3(unsigned((rows + 7) / 8), unsigned(n)), 256, 0, s>>>(x, w, y, r0, rows, hidden);
-    ck(cudaPeekAtLastError());
-}
 
 void qsa27_token_keys(const float * proj, int stride, int off, const float * k_norm, __half * tok, const int * dpos, int n,
                       float eps, cudaStream_t s) {

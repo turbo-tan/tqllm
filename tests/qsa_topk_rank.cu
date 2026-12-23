@@ -1,6 +1,7 @@
 // QSA indexer top-k on score bits (qsa_topk_bits) against a host full sort of the same keys (score << 32 | ~index,
 // descending): the first min(complete blocks, cap) keys in order, for decode / verify rows at 2K-128K positions, with
-// many tied scores (coarse values and zeros) and the decode cap (513) and the full cap (1024). Both paths: one block per
+// many tied scores (coarse values and zeros) and the decode cap (513), the full cap (1024) and the
+// wide one (2048: a budget of 8188 positions). Both paths: one block per
 // row (0) and the per-split sorts and their merge (1, decode at depth). Run several times: a missing block barrier in the
 // sort made it fail run to run (12-07).
 #include "qwen4exp_kernels.cuh"
@@ -14,13 +15,13 @@
 int main() {
     std::mt19937 rng(3); int bad = 0, cases = 0; const int ratio = 4;
     for (int path : {0, 1})
-    for (int first : {2100, 8190, 9000, 32373, 105603, 131000}) for (int tokens : {1, 3, 8}) for (int cap : {512, 513, 1024}) for (int coarse : {0, 1, 2}) {
+    for (int first : {2100, 8190, 9000, 32373, 105603, 131000}) for (int tokens : {1, 3, 8}) for (int cap : {512, 513, 1024, 1025, 2048}) for (int coarse : {0, 1, 2}) {
         const int blocks = (first + tokens) / ratio;
         std::vector<uint32_t> sc(size_t(tokens) * blocks);
         std::uniform_real_distribution<float> u(0.f, 4.f);
         // coarse 2: a few distinct scores only (thousands of ties in the threshold bin, broken by the index)
         for (auto & v : sc) { float f = u(rng); if (coarse == 1) f = float(int(f * 8)) / 8; if (coarse == 2) f = float(int(f)); if (rng() % 10 == 0) f = 0.f; std::memcpy(&v, &f, 4); }
-        uint32_t * ds; uint64_t * dout, * part; constexpr int kCap = 1024;
+        uint32_t * ds; uint64_t * dout, * part; const int kCap = tqllm_cuda::qsa_topk_stride(cap);
         cudaMalloc(&ds, sc.size() * 4); cudaMalloc(&dout, size_t(tokens) * kCap * 8); cudaMalloc(&part, size_t(tokens) * tqllm_cuda::kQsaTopkSplits * kCap * 8);
         cudaMemcpy(ds, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice); cudaMemset(dout, 0, size_t(tokens) * kCap * 8);
         tqllm_cuda::qsa_topk_bits(ds, dout, blocks, tokens, first, ratio, cap, nullptr, part, path);

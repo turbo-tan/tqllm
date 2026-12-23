@@ -306,7 +306,7 @@ void write_mini_muse_gguf(const std::string & path, uint32_t weight_type, bool f
                           float rms_eps = 1e-6f, float post_eps = 1e-8f,
                           float rope_base = 10000.0f, float rope_base_swa = 10000.0f,
                           uint32_t ctx_len = 64u, uint32_t n_swa = 2u,
-                          uint32_t embd_type_override = 0xffffffffu) {
+                          uint32_t embd_type_override = 0xffffffffu, bool qsa = false) {
     const uint32_t L = 4;
     const uint32_t H = 256;
     const uint32_t NH = nh_override;
@@ -404,6 +404,10 @@ void write_mini_muse_gguf(const std::string & path, uint32_t weight_type, bool f
         g.add_tensor(p + "ffn_gate.weight", {H, FF}, weight_type, enc_mat(det_values(H * FF, base + 6, 0.08f), base + 6));
         g.add_tensor(p + "ffn_up.weight", {H, FF}, weight_type, enc_mat(det_values(H * FF, base + 7, 0.08f), base + 7));
         g.add_tensor(p + "ffn_down.weight", {FF, H}, weight_type, enc_mat(det_values(FF * H, base + 8, 0.08f), base + 8));
+        for (const char * w : {"q", "k"}) if (const uint64_t rows = *w == 'q' ? 512 : 128; qsa && l % 4u == 3u) {  // a global layer's indexer
+            g.add_tensor(p + "indexer." + w + "_proj.weight", {H, rows}, GGML_BF16, encode_bf16(det_values(H * rows, base + 9 + *w, 0.08f)));
+            g.add_tensor(p + "indexer." + w + "_norm.weight", {128}, GGML_F32, encode_f32(std::vector<float>(128, 1.0f)));
+        }
     }
     g.write(path);
 }
@@ -1940,14 +1944,13 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
                  multi_spec->kv_device_bytes() == idle_kv) ? "PASS" : "FAIL");
     return fails;
 }
-
 }  // namespace
 
 namespace tqllm {
 int run_muse15_extra_cases(const std::filesystem::path & dir, int dev_count);
 int run_muse15_sampled_spec_case(const std::filesystem::path & dir, int gpu_count);
+int run_muse_qsa_case(const std::filesystem::path & dir);
 }  // namespace tqllm
-
 int main() {
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) {
@@ -1989,7 +1992,9 @@ int main() {
     fails += run_muse15_vmm_and_nvfp4_multislot_case(dir);
     fails += run_muse15_extra_cases(dir, count);
     fails += run_muse15_sampled_spec_case(dir, count);
-
+    write_mini_muse_gguf((dir / "muse_mini_qsa.gguf").string(), GGML_BF16, true, false, 2u, 0xffffffffu, 1u, true, 1.4f, 0.5f, 10.0f,
+                         1e-6f, 1e-8f, 1e4f, 1e4f, 12288u, 128u, 0xffffffffu, true);  // a window wider than any draft tree, as in the model
+    fails += run_muse_qsa_case(dir);
     std::printf("test-muse-gpu: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;
 }

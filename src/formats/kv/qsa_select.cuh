@@ -7,6 +7,7 @@
 // The rule itself, for a CPU check: qsa_rules.hpp.
 #include "kv_qsa.cuh"  // QsaDeviceSelection
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <climits>
 #include <cstddef>
@@ -20,8 +21,10 @@ namespace tqllm_cuda {
 // Rectify each head's dot product before summing its contribution to a block.
 void qsa_score_bits(const float * pooled_keys, const float * query, uint32_t * scores, int blocks, int tokens, int first_position,
                     int ratio, cudaStream_t stream, int tc = -1, void * ws = nullptr, size_t ws_bytes = 0);
-// part: the split path's workspace (tokens x kQsaTopkSplits x 1024 x 8 B); path -1 picks as decode does, 0 one block per row, 1 split
+// out: [tokens][qsa_topk_stride(need_cap)]; part: the split path's workspace (tokens x kQsaTopkSplits x qsa_topk_stride x 8 B); path -1 picks as decode does, 0 one block per row, 1 split
 constexpr int kQsaTopkSplits = 16;
+// sorted keys per row: 1024 for up to 1024 blocks (budget 4092 at ratio 4), else 2048 (budget 8188)
+constexpr int qsa_topk_stride(int need) { return need <= 1024 ? 1024 : 2048; }
 void qsa_topk_bits(const uint32_t * scores, uint64_t * out, int blocks, int tokens, int first_position, int ratio, int need_cap,
                    cudaStream_t stream, uint64_t * part = nullptr, int path = -1);
 void qsa_score_blocks(const float * pooled_keys, const float * query, float * scores,
@@ -130,6 +133,11 @@ private:
 void qsa_gather_flat_bf16(const __nv_bfloat16 * keys, const __nv_bfloat16 * values,
                           const QsaDeviceSelection & selected, __nv_bfloat16 * gathered_keys,
                           __nv_bfloat16 * gathered_values, int cells, int heads, int dim, cudaStream_t);
+// y[i][r] = sum_j w[r0 + r][j] * x[i][j] for n rows of x [n][hidden] (hidden % 256 == 0), y [n][rows] FP32 Each row by itself in a fixed
+// order: a verify row projects to the bits of its one-token step.
+void qsa_project(const __half * x, const __half * w, float * y, int r0, int rows, int n, int hidden, cudaStream_t);
+// row positions[i] of a K/V plane (row_bytes per position, a multiple of 8) to row i of out; every position must be valid
+void qsa_gather_rows(const void * plane, const int32_t * positions, int count, int row_bytes, void * out, cudaStream_t);
 void qsa_attention_selected(const float * query, const __nv_bfloat16 * gathered_keys,
                             const __nv_bfloat16 * gathered_values, const uint8_t * valid,
                             float * output, int width, int heads, int kv_heads, int dim, cudaStream_t);
@@ -151,8 +159,9 @@ public:
     size_t temp_bytes = 0;
     int32_t * positions = nullptr;  // [max_queries][width_cap]
     uint8_t * valid = nullptr;
-    // lean: only the top-k path can run (every query needs <= 1024 blocks and the context has >= 1024): keys holds 32-bit
-    // score bits and sorted 1024 keys per query, no sort temp; full() switches to the full-sort buffers (TQLLM_DEBUG=qsa_check)
+    int topk_stride = 1024;  // sorted keys per query (qsa_topk_stride)
+    // lean: only the top-k path can run (every query needs <= 2048 blocks and the context has that many): keys holds 32-bit
+    // score bits and sorted topk_stride keys per query, no sort temp; full() switches to the full-sort buffers (TQLLM_DEBUG=qsa_check)
     bool lean = false;
     void full();
 };
