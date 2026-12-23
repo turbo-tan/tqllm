@@ -176,6 +176,8 @@ int main() {
                           return h; };
         check(kv_host_is_prefix({1, 1, 0, 0}, 4) && kv_host_is_prefix({0, 0, 1, 1}, 2) && !kv_host_is_prefix({0, 1, 0}, 3) &&
               !kv_host_is_prefix({0, 0, 1}, 3), "kv prefix: host pages must lead the written pages");
+        check(!kv_host_holds_rows({0, 0, 1, 1}, 2) && !kv_host_holds_rows({1, 1}, 0) && kv_host_holds_rows({1, 0, 0}, 2) &&
+              kv_host_holds_rows({0, 0, 1}, 9), "kv rows on the host: unwritten host pages do not count (#441)");
         check(!kv_host_is_prefix(made(), 20), "kv prefix: the constructor's layout filled past the share breaks it (the import bug)");
         for (size_t w : {size_t(4), size_t(8), size_t(9), size_t(20), pages}) {
             auto h = made(); const size_t front = kv_fill_host_pages(w * pg, pg, share, 0);

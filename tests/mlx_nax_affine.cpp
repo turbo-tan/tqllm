@@ -624,6 +624,47 @@ bool run_hc_split_rows() {
             }
         }
     }
+    // Grid split-K path (Qwen4-35B shape: rows=288, k=8192, MXFP4 group=32, split=0 -> gsplit=8, tsplit=4).
+    // Verify both bit-equality across m=1..32 and numerical parity against single-stage split=8.
+    {
+        constexpr int k2 = 8192, rows2 = 288;
+        std::vector<uint32_t> wv(size_t(rows2) * (k2 / 8));
+        for (auto& v : wv) v = rng();
+        std::vector<uint8_t> sv(size_t(rows2) * (k2 / 32));
+        for (auto& s : sv) s = uint8_t(120 + (rng() % 8));
+        auto w2 = nax_mxfp4_from_quantized(mx::array(wv.data(), {rows2, k2 / 8}, mx::uint32),
+                                           mx::array(sv.data(), {rows2, k2 / 32}, mx::uint8));
+        std::vector<float> x2(32 * k2);
+        for (auto& v : x2) v = std::uniform_real_distribution<float>(-1, 1)(rng);
+        auto run_rows2 = [&](const NaxAffine& mat, int m, int offset = 0) {
+            auto both = nax_affine_hc_down_inject(mat, mx::array(x2.data() + offset * k2, {m, k2}, mx::float32), 4, 256, true, true);
+            return std::pair{rows_of(both.first), rows_of(both.second)};
+        };
+        auto ref2 = run_rows2(w2, 16);
+        const auto tail2 = run_rows2(w2, 16, 16);
+        ref2.first.insert(ref2.first.end(), tail2.first.begin(), tail2.first.end());
+        ref2.second.insert(ref2.second.end(), tail2.second.begin(), tail2.second.end());
+        for (int m : {1, 4, 7, 8, 9, 16, 17, 32}) {
+            auto got = run_rows2(w2, m);
+            const size_t n = size_t(m);
+            if (std::memcmp(got.first.data(), ref2.first.data(), n * 256 * sizeof(float)) ||
+                std::memcmp(got.second.data(), ref2.second.data(), n * 4 * sizeof(float))) {
+                std::fprintf(stderr, "hc grid split-K row invariance mismatch m=%d\n", m);
+                return false;
+            }
+        }
+        auto w_ref = w2;
+        w_ref.split = 8;
+        auto base = run_rows2(w_ref, 8);
+        float max_l = 0.0f, max_i = 0.0f;
+        for (size_t i = 0; i < base.first.size(); ++i) max_l = std::max(max_l, std::fabs(base.first[i] - ref2.first[i]));
+        for (size_t i = 0; i < base.second.size(); ++i) max_i = std::max(max_i, std::fabs(base.second[i] - ref2.second[i]));
+        std::printf("PASS HC_GRID_SPLITK max_low_diff=%.6g max_inj_diff=%.6g\n", max_l, max_i);
+        if (max_l > 2e-2f || max_i > 2e-2f) {
+            std::fprintf(stderr, "hc grid split-K parity mismatch low=%.6g inj=%.6g\n", max_l, max_i);
+            return false;
+        }
+    }
     return true;
 }
 

@@ -1,4 +1,5 @@
 #include "nax_affine.hpp"
+#include "nax_hc_kernels.hpp"
 #include "contig_rc.hpp"
 #include "debug.hpp"
 #include "shape_constants.hpp"
@@ -1247,202 +1248,61 @@ mx::array nax_affine_swiglu(const NaxAffine& gate, const NaxAffine& up, const ml
                   std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
-namespace {
-const char* kHcDownInjectSrc = R"METAL(
-    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    constexpr int BPT = SPLIT >= 4 ? 1 : 4 / SPLIT, KS = K / SPLIT;
-    const uint local = sg / uint(SPLIT);
-    const int split = int(sg % uint(SPLIT));
-    const uint blk = threadgroup_position_in_grid.x * uint(BPT) + local;
-    const bool valid_blk = blk < uint(N / 32);
-    // Each lane owns columns 0..3 and 16..19 relative to fn. For MR=8,
-    // cc[4..7] and cc[12..15] belong to absent rows. Keep split zero in registers.
-    constexpr int E = MR;
-    threadgroup float part[SPLIT > 1 ? BPT * (SPLIT - 1) * 32 * E : 1];
-    const int rows = min(int(R[0]), MR);
-    const short qid = lane >> 2;
-    const short fm = (qid & 4) | ((lane >> 1) & 3);
-    const short fn = ((qid & 2) | (lane & 1)) * 4;
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
-    for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
-#if NAX_WIDE
-    auto ca2 = op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto cc2 = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
-    for (short i = 0; i < 16; ++i) cc2[i] = 0.0f;
-#endif
-    const device uint2* wp = (const device uint2*)W + ((size_t)blk * (K / 16) + split * (KS / 16)) * 32 + lane;
-    const device ushort* sp = S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
-    const device ushort* bp = Bz + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
-    const size_t xbase = (size_t)fm * uint(K) + uint(fn) + uint(split * KS);
-    if (valid_blk) for (int g = 0; g < KS / GS; ++g) {
-        const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
-                              : bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
-        const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
-                              : bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
-        const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
-        const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
-        for (short t = 0; t < GS / 16; ++t) {
-            const int ks = g * (GS / 16) + t;
-            const half4 a0 = fm < rows ? nax_x4((const device void*)X, xbase + ks * 16, XMODE) : half4(0.0h);
-            const half4 a1 = (fm + 8) < rows ? nax_x4((const device void*)X, xbase + 8 * K + ks * 16, XMODE) : half4(0.0h);
-            for (short i = 0; i < 4; ++i) { ca[i] = a0[i]; ca[4 + i] = a1[i]; }
-            nax_decode4(wp[ks * 32], s0, s1, b0, b1, &cb[0], MXFP4 != 0, TQ4 != 0);
-            op.run(ca, cb, cc);
-#if NAX_WIDE
-            {
-                const half4 a2 = (fm + 16) < rows ? nax_x4((const device void*)X, xbase + 16 * K + ks * 16, XMODE) : half4(0.0h);
-                const half4 a3 = (fm + 24) < rows ? nax_x4((const device void*)X, xbase + 24 * K + ks * 16, XMODE) : half4(0.0h);
-                for (short i = 0; i < 4; ++i) { ca2[i] = a2[i]; ca2[4 + i] = a3[i]; }
-                op.run(ca2, cb, cc2);
-            }
-#endif
-        }
-    }
-    if (SPLIT > 1) {
-        if (valid_blk && split != 0) {
-            threadgroup float* mine = part + ((local * uint(SPLIT - 1) + uint(split - 1)) * 32u + lane) * uint(E);
-            for (short i = 0; i < (MR == 8 ? 8 : 16); ++i)
-                mine[i] = cc[MR == 8 && i >= 4 ? i + 4 : i];
-#if NAX_WIDE
-            for (short i = 0; i < 16; ++i) mine[16 + i] = cc2[i];
-#endif
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (split != 0 || !valid_blk) return;
-        for (int p = 1; p < SPLIT; ++p) {
-            const threadgroup float* other = part + ((local * uint(SPLIT - 1) + uint(p - 1)) * 32u + lane) * uint(E);
-            for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) {
-                const short j = MR == 8 && i >= 4 ? i + 4 : i;
-                cc[j] = cc[j] + other[i];
-            }
-#if NAX_WIDE
-            for (short i = 0; i < 16; ++i) cc2[i] = cc2[i] + other[16 + i];
-#endif
-        }
-    } else if (!valid_blk) {
-        return;
-    }
-    const uint col0 = blk * 32u + uint(fn);
-    for (short i = 0; i < 16; ++i) {
-        const short r = fm + ((i & 7) >> 2) * 8;
-        const uint c = col0 + (uint(i) >> 3) * 16u + (uint(i) & 3u);
-        if (r < rows) {
-            const float v = float(cc[i]);
-            if (c < uint(HCL)) {
-                const float u = v / float(HC);
-                const float s = u / (1.0f + metal::exp(-u));
-                if (OFP16) ((device half*)LOW)[size_t(r) * uint(HCL) + c] = half(s);
-                else ((device float*)LOW)[size_t(r) * uint(HCL) + c] = s;
-            } else if (HAS_INJ && c < uint(HCL + HC)) {
-                ((device float*)INJ)[size_t(r) * uint(HC) + (c - uint(HCL))] = v;
-            }
-        }
-#if NAX_WIDE
-        if (r + 16 < rows) {
-            const float v2 = float(cc2[i]);
-            if (c < uint(HCL)) {
-                const float u2 = v2 / float(HC);
-                const float s2 = u2 / (1.0f + metal::exp(-u2));
-                if (OFP16) ((device half*)LOW)[size_t(r + 16) * uint(HCL) + c] = half(s2);
-                else ((device float*)LOW)[size_t(r + 16) * uint(HCL) + c] = s2;
-            } else if (HAS_INJ && c < uint(HCL + HC)) {
-                ((device float*)INJ)[size_t(r + 16) * uint(HC) + (c - uint(HCL))] = v2;
-            }
-        }
-#endif
-    }
-)METAL";
-
-const char* kHcUpMixSrc = R"METAL(
-    const uint sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
-    const uint tid = thread_position_in_threadgroup.x;
-    const uint j_blk = threadgroup_position_in_grid.x;
-    const uint blk = sg * (uint(H) / 32u) + j_blk;
-    threadgroup half Lsh[N * K];
-    threadgroup float sum_sh[HC * N * 32];
-    const uint nload = uint(N) * (uint(K) / 4u);
-    for (uint idx = tid; idx < nload; idx += uint(HC) * 32u)
-        ((threadgroup half4*)Lsh)[idx] = nax_x4((const device void*)L, size_t(idx) * 4u, LMODE);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    const short qid = lane >> 2;
-    const short fm = (qid & 4) | ((lane >> 1) & 3);
-    const short fn = ((qid & 2) | (lane & 1)) * 4;
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
-    for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
-
-    const device uint2* wp = (const device uint2*)W + (size_t(blk) * (uint(K) / 16u)) * 32u + lane;
-    const device ushort* sp = S + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
-    const device ushort* bp = Bz + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
-    for (int g = 0; g < K / GS; ++g) {
-        const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
-                              : bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
-        const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
-                              : bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
-        const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
-        const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
-        for (short t = 0; t < GS / 16; ++t) {
-            const int ks = g * (GS / 16) + t;
-            const half4 a0 = fm < N ? *(const threadgroup half4*)(Lsh + fm * K + ks * 16 + fn) : half4(0.0h);
-            const half4 a1 = (fm + 8) < N ? *(const threadgroup half4*)(Lsh + (fm + 8) * K + ks * 16 + fn) : half4(0.0h);
-            for (short i = 0; i < 4; ++i) { ca[i] = a0[i]; ca[4 + i] = a1[i]; }
-            nax_decode4(wp[ks * 32], s0, s1, b0, b1, &cb[0], MXFP4 != 0, TQ4 != 0);
-            op.run(ca, cb, cc);
-        }
-    }
-    for (short i = 0; i < 16; ++i) {
-        const short r = fm + ((i & 7) >> 2) * 8;
-        if (r < N) {
-            const uint col_l = uint(fn) + (uint(i) >> 3) * 16u + (uint(i) & 3u);
-            const float xv = nax_xf((const device void*)X, (size_t(r) * uint(HC) + sg) * uint(H) + j_blk * 32u + col_l, XMODE);
-            sum_sh[(sg * uint(N) + uint(r)) * 32u + col_l] = xv * (1.0f / (1.0f + metal::exp(-float(cc[i]))));
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int r = int(sg); r < N; r += HC) {
-        float tot = 0.0f;
-        for (uint s = 0u; s < uint(HC); ++s) tot += sum_sh[(s * uint(N) + uint(r)) * 32u + lane];
-        const float outv = tot / float(HC);
-#if HC_DUAL
-        ((device float*)Y)[size_t(r) * uint(H) + j_blk * 32u + lane] = outv;
-        ((device half*)Y16)[size_t(r) * uint(H) + j_blk * 32u + lane] = half(outv);
-#else
-        if (OFP16) ((device half*)Y)[size_t(r) * uint(H) + j_blk * 32u + lane] = half(outv);
-        else ((device float*)Y)[size_t(r) * uint(H) + j_blk * 32u + lane] = outv;
-#endif
-    }
-)METAL";
-}  // namespace
-
 std::pair<mx::array, mx::array> nax_affine_hc_down_inject(
     const NaxAffine& di, const mx::array& flat, int hc, int hc_low, bool out_fp16, bool has_inject) {
     if (flat.ndim() != 2 || flat.shape(1) != di.columns || flat.shape(0) < 1 || flat.shape(0) > 32 ||
         hc < 1 || hc_low < 1 || di.rows < hc_low + (has_inject ? hc : 0) || di.bits != 4 || di.q6)
         throw std::invalid_argument("nax affine hc_down_inject: invalid dimensions or quant");
+    using namespace nax_hc_detail;
     static auto kernel16 = mx::fast::metal_kernel(
         "tqllm_nax_hc_di16", {"W", "S", "Bz", "X", "R"}, {"LOW", "INJ"},
-        std::string("#define NAX_WIDE 0\n") + kHcDownInjectSrc, kHeader);
+        std::string("#define NAX_WIDE 0\n#define NAX_PART 0\n") + kHcDownInjectSrc, kHeader);
     static auto kernel32 = mx::fast::metal_kernel(
         "tqllm_nax_hc_di32", {"W", "S", "Bz", "X", "R"}, {"LOW", "INJ"},
-        std::string("#define NAX_WIDE 1\n") + kHcDownInjectSrc, kHeader);
+        std::string("#define NAX_WIDE 1\n#define NAX_PART 0\n") + kHcDownInjectSrc, kHeader);
     const int m = flat.shape(0), mr = m <= 8 ? 8 : (m <= 16 ? 16 : 32);
-    const int split = nax_affine_splits(di);
     const int x_mode = flat.dtype() == mx::float16 ? 1 : (flat.dtype() == mx::bfloat16 ? 2 : 0);
     auto x = (x_mode != 0 || flat.dtype() == mx::float32)
                  ? tqllm::mlx_backend::contig_rc(flat)
                  : tqllm::mlx_backend::contig_rc(mx::astype(flat, mx::float32));
+    const int blocks = di.rows / 32;
+    const int groups = di.columns / di.group;
+    if (di.split == 0 && blocks < 24 && groups >= 32) {
+        const int tsplit = (groups % 4 == 0) ? 4 : 2;
+        int gsplit = 1;
+        while (gsplit < 8 && blocks * gsplit < 64 && groups % (gsplit * 2 * tsplit) == 0) gsplit *= 2;
+        if (gsplit > 1) {
+            static auto part16 = mx::fast::metal_kernel(
+                "tqllm_nax_hc_di_p16", {"W", "S", "Bz", "X", "R"}, {"PART"},
+                std::string("#define NAX_WIDE 0\n#define NAX_PART 1\n") + kHcDownInjectSrc, kHeader);
+            static auto part32 = mx::fast::metal_kernel(
+                "tqllm_nax_hc_di_p32", {"W", "S", "Bz", "X", "R"}, {"PART"},
+                std::string("#define NAX_WIDE 1\n#define NAX_PART 1\n") + kHcDownInjectSrc, kHeader);
+            static auto red = mx::fast::metal_kernel(
+                "tqllm_nax_hc_di_red", {"PART", "R"}, {"LOW", "INJ"}, kHcDownInjectReduceSrc);
+            auto cnt = nax_m_count(m);
+            const int threads = 32 * tsplit;
+            auto& pk = mr <= 16 ? part16 : part32;
+            auto partial = pk({di.words, di.scales, di.biases, std::move(x), cnt},
+                              {{gsplit, m, di.rows}}, {mx::float32},
+                              {blocks * threads, gsplit, 1}, {threads, 1, 1},
+                              {{"K", di.columns}, {"N", di.rows}, {"MR", mr}, {"GS", di.group},
+                               {"GSPLIT", gsplit}, {"SPLIT", tsplit},
+                               {"TQ4", di.tq4}, {"MXFP4", di.mxfp4}, {"XMODE", x_mode}},
+                              std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+            auto res = red({std::move(partial), std::move(cnt)},
+                           {{m, hc_low}, {m, has_inject ? hc : 1}},
+                           {out_fp16 ? mx::float16 : mx::float32, mx::float32},
+                           {blocks * 32, m, 1}, {32, 1, 1},
+                           {{"N", di.rows}, {"GSPLIT", gsplit}, {"HC", hc}, {"HCL", hc_low},
+                            {"OFP16", int(out_fp16)}, {"HAS_INJ", int(has_inject)}},
+                           std::nullopt, false, mx::Device(mx::Device::gpu));
+            return {std::move(res[0]), has_inject ? std::move(res[1]) : mx::array(0.0f)};
+        }
+    }
+    const int split = nax_affine_splits(di);
     const int bpt = split >= 4 ? 1 : 4 / split, threads = 32 * bpt * split;
-    const int tg_x = (di.rows / 32 + bpt - 1) / bpt;
+    const int tg_x = (blocks + bpt - 1) / bpt;
     auto& kernel = mr <= 16 ? kernel16 : kernel32;
     auto res = kernel({di.words, di.scales, di.biases, std::move(x), nax_m_count(m)},
                       {{m, hc_low}, {m, has_inject ? hc : 1}},
@@ -1462,7 +1322,7 @@ mx::array nax_affine_hc_up_mix(const NaxAffine& up, const mx::array& x, const mx
         throw std::invalid_argument("nax affine hc_up_mix: unsupported shape or matrix");
     static auto kernel = mx::fast::metal_kernel(
         "tqllm_nax_hc_up_mix16", {"W", "S", "Bz", "X", "L"}, {"Y"},
-        std::string("#define HC_DUAL 0\n") + kHcUpMixSrc, kHeader);
+        std::string("#define HC_DUAL 0\n") + nax_hc_detail::kHcUpMixSrc, kHeader);
     const int n = x.shape(0), hc = x.shape(1), H = x.shape(2), K = up.columns;
     const int x_mode = x.dtype() == mx::float16 ? 1 : (x.dtype() == mx::bfloat16 ? 2 : 0);
     const int l_mode = low.dtype() == mx::float16 ? 1 : (low.dtype() == mx::bfloat16 ? 2 : 0);
@@ -1483,7 +1343,7 @@ std::pair<mx::array, mx::array> nax_affine_hc_up_mix_dual(
         throw std::invalid_argument("nax affine hc_up_mix_dual: unsupported shape or matrix");
     static auto kernel = mx::fast::metal_kernel(
         "tqllm_nax_hc_up_mix16_dual", {"W", "S", "Bz", "X", "L"}, {"Y", "Y16"},
-        std::string("#define HC_DUAL 1\n") + kHcUpMixSrc, kHeader);
+        std::string("#define HC_DUAL 1\n") + nax_hc_detail::kHcUpMixSrc, kHeader);
     const int n = x.shape(0), hc = x.shape(1), H = x.shape(2), K = up.columns;
     const int x_mode = x.dtype() == mx::float16 ? 1 : (x.dtype() == mx::bfloat16 ? 2 : 0);
     const int l_mode = low.dtype() == mx::float16 ? 1 : (low.dtype() == mx::bfloat16 ? 2 : 0);
