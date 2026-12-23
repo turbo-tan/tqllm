@@ -1605,8 +1605,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     if (tier_ok && any_partial) {
         const auto weighted_cpc = HostExpertTier::class_blocks_for(slot_bytes, tier_chunk_b, cfg.n_expert, plan.slots);
         const size_t weighted_bpc = size_t(HostExpertTier::blocks_for(slot_bytes, tier_chunk_b, cfg.n_expert, plan.slots));
-        host_tier_min_viable_chunks = host_tier_min_chunks(
-            min_total_blocks, weighted_bpc, slot_bytes, weighted_cpc, min_class_blocks);
+        host_tier_min_viable_chunks = nemochonk_tier_min_chunks(host_tier_min_viable_chunks,
+            host_tier_min_chunks(min_total_blocks, weighted_bpc, slot_bytes, weighted_cpc, min_class_blocks));
     }
 
     const auto bulk_flag = bulk_warming_flag;
