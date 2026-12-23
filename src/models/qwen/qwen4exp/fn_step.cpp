@@ -1654,8 +1654,8 @@ void append_commit_gdn_slots(std::vector<tqllm_cuda::ScatterItem> & dst, const D
 void swap_back_gdn_slots(DecodeModel & m, int l0, int l1, bool conv_only) {
     for (int sl = l0; sl < l1; ++sl) {
         auto & r = m.rec[size_t(sl)];
-        if (conv_only ? (r.state && r.conv_saved) : (r.state && r.state2)) std::swap(r.state, r.state2);
-        if (conv_only ? (r.state && r.conv_saved) : (r.history && r.history2)) std::swap(r.history, r.history2);
+        if (r.state && r.state2 && (!conv_only || r.conv_saved)) std::swap(r.state, r.state2);
+        if (r.history && r.history2 && (!conv_only || (r.state && r.conv_saved))) std::swap(r.history, r.history2);
     }
 }
 void accept_impl(DecodeModel & self, int m, bool force_replay, bool append_qsa, cudaStream_t st) {
