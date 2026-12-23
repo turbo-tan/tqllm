@@ -25,14 +25,16 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   cores), 5-prompt aggregate decode rises from 154.5 to 176.1 tok/s on short code (+14.0%) and from 155.2 to 163.5 tok/s at 8K (+5.3%);
   short chat rises from 103.8 to 125.6 tok/s. Greedy text can differ slightly due to reduction order; KL vs mlx-lm stays within 0.0012 at
   3,584 and improves at 6,144 and 10,240.
-- **Qwen4-35B on a Mac (M5): single-encoder Metal decode with sparse attention and single-encoder speculative accept enabled by default.**
+- **Qwen4-35B on a Mac (M5): single-encoder Metal decode with sparse attention, single-encoder speculative accept, and zero-copy 95,744-row default draft vocabulary.**
   Runs 2..16-row verify steps through full matrix-unit Metal kernels (deduplicated grouped MoE, hyper-connection mix, dense projections,
-  full-occupancy flash attention, and decode sparse attention) in 2-layer command chunks, and compacts GDN conv/state, PLE conv, and
-  branched K/V + sparse-index caches in one concurrent encoder without a host sync. On M5 Pro 48 GB (same-session vs main): short code
-  168.8 -> 170.6 tok/s, short chat 125.0 -> 126.9, 4K 214.2 -> 221.0, 8K 142.0 -> 144.6, 32K 185.1 -> 186.7, 64K 181.4 -> 184.7, and
-  10-turn chat aggregate decode 120.4 -> 126.2 tok/s at the same 25.0 GB peak memory. Greedy text matches main on all single-turn prompts
-  (coherence and 4K-64K) and can differ slightly on multi-turn chat due to rounding; KL vs mlx-lm is unchanged to 5 decimals (0.00794 at
-  3,584, 0.01647 at 6,144, 0.02637 at 10,240).
+  full-occupancy flash attention, and decode sparse attention) in 2-layer command chunks, compacts GDN conv/state, PLE conv, and branched
+  K/V + sparse-index caches in one concurrent encoder without a host sync, and slices the first 95,744 rows of `lm_head` zero-copy by
+  default when DFlash2 runs without `--draft-vocab` (0 MB extra weight memory; active memory 19.64 GB vs 19.67 GB on main with the 40,960
+  file, peak unchanged at 25.0 GB). On M5 Pro 48 GB (same-session vs main): short code 169.6 -> 178.7 tok/s (+5.4%), short chat
+  124.6 -> 124.9 (+0.2%), 4K 213.7 -> 222.6 (+4.2%), 8K 141.1 -> 153.5 (+8.8%), 32K 184.2 -> 184.7 (+0.3%), 64K 180.1 -> 182.8 (+1.5%),
+  and 10-turn chat aggregate decode 120.5 -> 126.7 tok/s (+5.1%). Greedy text matches main on all single-turn prompts (coherence and
+  4K-64K) and can differ slightly on multi-turn chat due to rounding; KL vs mlx-lm is 0.00772 at 3,584, 0.01647 at 6,144, and 0.02637 at
+  10,240.
 - **NemoChonk EXL3 files with mixed expert widths need less VRAM** (#381). Every expert in VRAM had a slot of its layer's widest expert. Slots now have
   the size of their expert, and a layer that is only partly in VRAM gets a mix of slot sizes. The experts of the Flash-422B 1.75bpw file take 88.9
   GiB of VRAM when all are loaded, before 124.3 GiB (computed from the file), and a card that holds a part of them holds more. The RAM tier still

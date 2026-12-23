@@ -285,16 +285,24 @@ public:
         }
         const char* env_dv = std::getenv("TQFN_DRAFT_VOCAB");
         std::string dv = !options.draft_vocab.empty() ? options.draft_vocab : (env_dv ? env_dv : "");
-        if (dv == "off" || dv == "0" || dv == "none") dv.clear();
-        else if (dv.empty() && dflash_) {
-            namespace fs = std::filesystem;
-            const fs::path mp(model), dp(options.draft_model);
-            for (const fs::path& cand : {mp / "qwen4_40960.txt", mp.parent_path() / "qwen4_40960.txt",
-                                         dp / "qwen4_40960.txt", dp.parent_path() / "qwen4_40960.txt"}) {
-                if (fs::exists(cand)) { dv = cand.string(); break; }
+        const bool dv_off = (dv == "off" || dv == "0" || dv == "none");
+        if (dv_off) dv.clear();
+        if (!dv.empty() && (model_.has_mtp() || dflash_)) {
+            model_.load_draft_vocab(dv);
+        } else if (!dv_off && dflash_) {
+            // Default zero-copy 95,744-row prefix slice of lm_head (0 extra weight bytes; covers code identifiers).
+            constexpr int kDefaultDraftVocab = 95744;
+            if (model_.vocabulary() > kDefaultDraftVocab) {
+                model_.load_draft_vocab_prefix(kDefaultDraftVocab);
+            } else {
+                namespace fs = std::filesystem;
+                const fs::path mp(model), dp(options.draft_model);
+                for (const fs::path& cand : {mp / "qwen4_40960.txt", mp.parent_path() / "qwen4_40960.txt",
+                                             dp / "qwen4_40960.txt", dp.parent_path() / "qwen4_40960.txt"}) {
+                    if (fs::exists(cand)) { model_.load_draft_vocab(cand.string()); break; }
+                }
             }
         }
-        if (!dv.empty() && (model_.has_mtp() || dflash_)) model_.load_draft_vocab(dv);
         model_.warm_up(dflash_ ? dflash_->block_size() : 1, int(prefill_chunk_rows()));
         if (dflash_) dflash_->warm_up();
         mx::clear_cache();

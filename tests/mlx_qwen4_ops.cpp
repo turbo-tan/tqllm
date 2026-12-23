@@ -3,6 +3,7 @@
 #include "dflash_mlx.hpp"
 #include "qwen4_ops.hpp"
 #include "mlx_qwen4_helpers.hpp"
+#include "qwen4_io_helpers.hpp"
 #include "qwen4_metal_decode.hpp"
 #include "qwen4_moe_kernels.hpp"
 #include "qwen4_moe_prefill2.hpp"
@@ -1900,6 +1901,29 @@ static void test_q4d_accept_step() {
     run_case({0, 2, 5, 6}, true, "branch_compact");
 }
 
+static void test_qwen4_slice_prefix() {
+    if (!m5_matrix_unit()) return;
+    const int V = 256, K = 128, P = 128, M = 4;
+    std::vector<float> wv(size_t(V) * K), xv(size_t(M) * K);
+    for (size_t i = 0; i < wv.size(); ++i) wv[i] = std::sin(0.051f * float(i)) * 0.4f;
+    for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::cos(0.073f * float(i)) * 0.5f;
+    auto q = mx::quantize(mx::astype(mx::array(wv.data(), {V, K}, mx::float32), mx::bfloat16), 64, 4, "affine");
+    auto nax = nax_affine_from_quantized(q[0], q[1], q[2], 64);
+    mx::eval(nax.words, nax.scales, nax.biases);
+    Qwen4Matrix full{q[0], q[1], q[2], 64, 4, "affine", std::nullopt, nax};
+    auto pref = qwen4_slice_prefix(full, P);
+    check(pref.has_value() && pref->nax.has_value() && pref->nax->rows == P, "slice_prefix_nax");
+    if (!pref || !pref->nax) return;
+    qwen4_eval_matrix(*pref);
+    check(pref->nax->words.data<uint32_t>() == nax.words.data<uint32_t>(), "slice_prefix_zero_copy");
+    auto x = mx::astype(mx::array(xv.data(), {M, K}, mx::float32), mx::bfloat16);
+    auto y_full = mx::slice(qwen4_linear_bf16(full, x), {0, 0}, {M, P});
+    auto y_pref = qwen4_linear_bf16(*pref, x);
+    auto diff = mx::max(mx::abs(mx::subtract(mx::astype(y_full, mx::float32), mx::astype(y_pref, mx::float32))));
+    mx::eval(diff);
+    check(diff.item<float>() == 0.0f, "slice_prefix_exact_match");
+}
+
 int main() {
     mx::set_default_device(mx::Device::gpu);
     test_hc();
@@ -1919,6 +1943,7 @@ int main() {
     test_m3_attn_and_hc_ops();
     test_m2_moe_nax_int8_and_invariance();
     test_q4d_accept_step();
+    test_qwen4_slice_prefix();
     if (failures) {
         std::fprintf(stderr, "mlx_qwen4_ops: %d failure(s)\n", failures);
         return 1;

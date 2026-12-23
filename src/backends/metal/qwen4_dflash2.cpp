@@ -267,9 +267,10 @@ struct Qwen4DFlash2::Impl {
 
     mx::array select_from_hidden(const mx::array& hid, const mx::array& anchor, int count) const {
         auto hid_tail = mx::slice(hid, {1, 0}, {block, D});
+        const bool has_dv = target.has_draft_vocab();
         const auto* dv = target.draft_vocab_ids();
-        auto logits_tail = dv ? target.draft_lm_head_matmul(hid_tail) : target.lm_head_matmul(hid_tail);
-        auto [ids_tail, unary_tail] = dflash_top16(logits_tail, dv ? dv->shape(0) : V);
+        auto logits_tail = has_dv ? target.draft_lm_head_matmul(hid_tail) : target.lm_head_matmul(hid_tail);
+        auto [ids_tail, unary_tail] = dflash_top16(logits_tail, has_dv ? target.draft_vocab_size() : V);
         if (dv) ids_tail = mx::take(*dv, ids_tail, 0);
         auto ids = mx::concatenate({zero_id1, ids_tail}, 0);
         auto unary = mx::concatenate({zero_un1, unary_tail}, 0);
@@ -283,9 +284,10 @@ struct Qwen4DFlash2::Impl {
                                                      int nodes, int children, float tau) const {
         const int d_max = std::min(block - 1, std::min(7, std::max(1, nodes - 1)));
         auto hid_tail = mx::slice(hid, {1, 0}, {1 + d_max, D});
+        const bool has_dv = target.has_draft_vocab();
         const auto* dv = target.draft_vocab_ids();
-        auto logits_tail = dv ? target.draft_lm_head_matmul(hid_tail) : target.lm_head_matmul(hid_tail);
-        auto [ids_tail, unary_tail] = dflash_top16(logits_tail, dv ? dv->shape(0) : V);
+        auto logits_tail = has_dv ? target.draft_lm_head_matmul(hid_tail) : target.lm_head_matmul(hid_tail);
+        auto [ids_tail, unary_tail] = dflash_top16(logits_tail, has_dv ? target.draft_vocab_size() : V);
         if (dv) ids_tail = mx::take(*dv, ids_tail, 0);
         auto gate_tail = selector.apply(hid_tail);
         auto anchor_id = mx::reshape(mx::astype(anchor, mx::uint32), {});

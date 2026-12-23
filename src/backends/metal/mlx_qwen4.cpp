@@ -69,6 +69,7 @@ struct Qwen4::Impl {
     std::optional<MtpWeights> mtp;
     std::optional<Qwen4Matrix> draft_lm_head;
     std::optional<mx::array> draft_vocab_ids;
+    int draft_vocab_count = 0;
     std::optional<mx::array> last_hidden, mtp_h, dflash_feats;
     std::vector<int> dflash_layers;
     std::vector<LayerWeights> lw;
@@ -377,32 +378,24 @@ struct Qwen4::Impl {
             return;
         }
         draft_vocab_ids = std::move(arr);
+        draft_vocab_count = int(ids.size());
         draft_lm_head = std::move(*sliced);
         qwen4_maybe_nax(*draft_lm_head, true);
-        mx::eval(*draft_vocab_ids, draft_lm_head->weight);
-        if (draft_lm_head->scales) mx::eval(*draft_lm_head->scales);
-        if (draft_lm_head->biases) mx::eval(*draft_lm_head->biases);
-        if (draft_lm_head->nax) {
-            mx::eval(draft_lm_head->nax->words, draft_lm_head->nax->high,
-                     draft_lm_head->nax->scales, draft_lm_head->nax->biases);
-        }
+        mx::eval(*draft_vocab_ids);
+        qwen4_eval_matrix(*draft_lm_head);
         if (lm_head.nax && !lm_head.nax->q6 && lm_head.weight.size() > 1) {
-            lm_head.weight = mx::array(0.0f);
-            lm_head.scales.reset();
-            lm_head.biases.reset();
-            lm_head.gguf.reset();
-        }
-        if (draft_lm_head->gguf) {
-            std::visit([](const auto& v) {
-                using T = std::decay_t<decltype(v)>;
-                if constexpr (std::is_same_v<T, mx::array>) mx::eval(v);
-                else if constexpr (std::is_same_v<T, Tq4Weights>) mx::eval(v.codes, v.scales);
-                else if constexpr (std::is_same_v<T, AffineWeights>) mx::eval(v.blocks, v.scales, v.biases);
-                else if constexpr (std::is_same_v<T, KQuantWeights> || std::is_same_v<T, Q8Weights> || std::is_same_v<T, Q6Weights>)
-                    mx::eval(v.blocks);
-            }, *draft_lm_head->gguf);
+            lm_head.weight = mx::array(0.0f); lm_head.scales.reset(); lm_head.biases.reset(); lm_head.gguf.reset();
         }
         std::fprintf(stderr, "qwen4 MLX: draft vocab %zu/%d rows from %s\n", ids.size(), vocab, path.c_str());
+    }
+    void load_draft_vocab_prefix(int count) {
+        const int n = std::min(vocab, (count / 32) * 32);
+        auto sliced = qwen4_slice_prefix(lm_head, n);
+        if (!sliced) return;
+        draft_vocab_ids.reset(); draft_vocab_count = n; draft_lm_head = std::move(*sliced);
+        if (!draft_lm_head->nax) qwen4_maybe_nax(*draft_lm_head, true);
+        qwen4_eval_matrix(*draft_lm_head);
+        std::fprintf(stderr, "qwen4 MLX: draft vocab %d/%d prefix (zero-copy)\n", n, vocab);
     }
 
     void load_gguf(const std::string& path) {
@@ -1905,7 +1898,9 @@ std::string Qwen4::architecture() const { return "qwen4exp"; }
 bool Qwen4::has_mtp() const { return impl_->mtp.has_value(); }
 void Qwen4::load_mtp(const std::string& path) { impl_->load_mtp(path); }
 void Qwen4::load_draft_vocab(const std::string& path) { impl_->load_draft_vocab(path); }
+void Qwen4::load_draft_vocab_prefix(int count) { impl_->load_draft_vocab_prefix(count); }
 bool Qwen4::has_draft_vocab() const { return impl_->draft_lm_head.has_value(); }
+int Qwen4::draft_vocab_size() const { return impl_->draft_vocab_count > 0 ? impl_->draft_vocab_count : impl_->vocab; }
 mx::array Qwen4::last_hidden() const { if (!impl_->last_hidden) throw std::runtime_error("qwen4 MLX: no saved hidden states"); return *impl_->last_hidden; }
 mx::array Qwen4::verify_hidden(const Verification& batch, size_t count) const {
     const auto* s = batch.state_.get();
