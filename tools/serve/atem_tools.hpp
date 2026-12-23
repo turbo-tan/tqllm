@@ -71,6 +71,41 @@ inline bool atem_parse_name_attr(std::string_view open_tag, std::string & name_o
     return false;
 }
 
+template <class JsonStrFn>
+inline void append_xml_tool_param_value(
+    std::string & args,
+    const std::string & call_name,
+    const std::string & key,
+    const std::string & value,
+    const std::map<std::string, std::set<std::string>> * string_params,
+    JsonStrFn && jstr_fn
+) {
+    bool as_json = false;
+    bool text_param = false;
+    if (string_params) {
+        if (const auto it = string_params->find(call_name); it != string_params->end()) {
+            text_param = it->second.count(key) > 0;
+        }
+    }
+    if (!text_param) {
+        const std::string trimmed = atem_trim(value);
+        if (trimmed == "True") {
+            args += "true";
+            as_json = true;
+        } else if (trimmed == "False") {
+            args += "false";
+            as_json = true;
+        } else {
+            try {
+                const auto j = tqllm::parse_json(value);
+                as_json = (j.kind != tqllm::Json::String);
+                if (as_json) args += dump(j);
+            } catch (const std::exception &) {}
+        }
+    }
+    if (!as_json) jstr_fn(args, value);
+}
+
 template <class ResT, class CallT, class JsonStrFn>
 inline bool extract_atem_tool_calls_impl(
     ResT & r,
@@ -140,21 +175,7 @@ inline bool extract_atem_tool_calls_impl(
                 if (args.size() > 1) args += ", ";
                 jstr_fn(args, key);
                 args += ": ";
-                bool as_json = false;
-                bool text_param = false;
-                if (string_params) {
-                    if (const auto it = string_params->find(call.name); it != string_params->end()) {
-                        text_param = it->second.count(key) > 0;
-                    }
-                }
-                if (!text_param) {
-                    try {
-                        const auto j = tqllm::parse_json(value);
-                        as_json = (j.kind != tqllm::Json::String);
-                        if (as_json) args += dump(j);
-                    } catch (const std::exception &) {}
-                }
-                if (!as_json) jstr_fn(args, value);
+                append_xml_tool_param_value(args, call.name, key, value, string_params, jstr_fn);
             } else if (inv_end != std::string::npos) {
                 call.arguments = args + "}";
                 r.tool_calls.push_back(std::move(call));

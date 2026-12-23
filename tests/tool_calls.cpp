@@ -201,6 +201,24 @@ int main() {
         const std::string label = "DSML: strict JSON argument " + c.value;
         expect(r.tool_calls.size() == 1 && r.tool_calls[0].arguments == "{\"id\": " + c.expected + "}", label.c_str());
     }
+    {
+        tqserve::DecodeResult r;
+        r.text = "<tool_call>\n<function=forest_growth_forecast>\n"
+                 "<parameter=location>\nYellowstone\n</parameter>\n"
+                 "<parameter=years>\n5\n</parameter>\n"
+                 "<parameter=include_human_impact>\nTrue\n</parameter>\n"
+                 "<parameter=dry_run>\nFalse\n</parameter>\n"
+                 "<parameter=label>\nTrue\n</parameter>\n"
+                 "</function>\n</tool_call>";
+        std::map<std::string, std::set<std::string>> sp;
+        sp["forest_growth_forecast"].insert("label");
+        tqserve::extract_tool_calls(r, &sp);
+        expect(r.tool_calls.size() == 1 &&
+                   r.tool_calls[0].arguments ==
+                       "{\"location\": \"Yellowstone\", \"years\": 5, \"include_human_impact\": true, "
+                       "\"dry_run\": false, \"label\": \"True\"}",
+               "XML tool call coerces Python True/False to JSON booleans unless parameter is typed string");
+    }
     std::printf("tool calls: %s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

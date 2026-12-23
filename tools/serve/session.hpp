@@ -14,6 +14,7 @@
 #include "tool_opener.hpp"
 #include "reply_text.hpp"
 #include "vision_expand.hpp"
+#include "prompt_cache_encode.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -960,10 +961,9 @@ inline std::string expand_images(const ChatRequest & req, std::vector<uint32_t> 
 inline std::vector<uint32_t> prepare(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, uint32_t context,
                                      DecodeResult & result, uint32_t & count, PreparedImages * images = nullptr, uint32_t vocab = 0,
                                      tqllm::Model * room = nullptr) {
-    auto prompt = req.prompt_ids.empty()
-        ? tokenizer.encode(req.prompt_text, tqllm::Tokenizer::Specials::all, nullptr,
-                           req.literal_ranges.empty() ? nullptr : &req.literal_ranges)
-        : req.prompt_ids;
+    auto prompt = !req.prompt_ids.empty()
+        ? req.prompt_ids
+        : encode_prompt_cached(tokenizer, req.prompt_text, req.literal_ranges.empty() ? nullptr : &req.literal_ranges);
     for (uint32_t id : req.prompt_ids)
         if (vocab && id >= vocab) { result.error = "prompt token id " + std::to_string(id) + " is outside the vocabulary"; return prompt; }
     // MiniMax M3 conditions every sequence on its beginning-of-document token (the chat template's first token); a raw
@@ -1396,16 +1396,8 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
             if (args.size() > 1) args += ", ";
             jstr(args, key);
             args += ": ";
-            bool as_json = false;
-            bool text_param = false;  // the schema types it as a string: keep the text ("0.44" is not ".44")
-            if (string_params)
-                if (const auto it = string_params->find(call.name); it != string_params->end()) text_param = it->second.count(key) > 0;
-            if (!text_param) try {
-                const auto j = tqllm::parse_json(value);
-                as_json = j.kind != tqllm::Json::String;
-                if (as_json) args += dump(j);
-            } catch (const std::exception &) {}
-            if (!as_json) jstr(args, value);
+            append_xml_tool_param_value(args, call.name, key, value, string_params,
+                                        [](std::string & o, const std::string & s) { jstr(o, s); });
             p = ve == std::string::npos ? block.size() : ve;
         }
         call.arguments = args + "}";

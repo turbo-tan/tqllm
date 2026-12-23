@@ -480,59 +480,65 @@ private:
         }
     }
     void run_chunked_prefill_tick() {
-        int decoding_count = 0, prefilling_slot = -1, pending_slot = -1;
-        for (size_t s = 0; s < active_.size(); ++s) {
-            if (!active_[s]) continue;
-            if (phase_[s] == SlotPhase::Decoding) ++decoding_count;
-            else if (phase_[s] == SlotPhase::Prefilling) prefilling_slot = int(s);
-            else if (phase_[s] == SlotPhase::PendingPrefill && pending_slot < 0) pending_slot = int(s);
-        }
-        if (prefilling_slot < 0 && pending_slot >= 0) {
-            auto & job = active_[size_t(pending_slot)];
-            if (is_cancelled(pending_slot)) { cancel_slot(pending_slot); return; }
-            phase_[size_t(pending_slot)] = SlotPhase::Prefilling;
-            try {
-                prepare_slot_prefill(pending_slot);
-                tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
-                tqllm::PrefillCancellation cancel([&] { return is_cancelled(pending_slot); });
-                model_.spec_prefill_begin(job->prompt, job->count, draft_length());
-                prefilling_slot = pending_slot;
-            } catch (const tqllm::PrefillCancelled &) {
-                cancel_slot(pending_slot);
-                return;
-            } catch (const std::exception & e) {
-                handle_prefill_exception(pending_slot, e);
-                return;
+        for (int pass = 0; pass < int(active_.size()); ++pass) {
+            int decoding_count = 0, prefilling_slot = -1, pending_slot = -1;
+            for (size_t s = 0; s < active_.size(); ++s) {
+                if (!active_[s]) continue;
+                if (phase_[s] == SlotPhase::Decoding) ++decoding_count;
+                else if (phase_[s] == SlotPhase::Prefilling) prefilling_slot = int(s);
+                else if (phase_[s] == SlotPhase::PendingPrefill && pending_slot < 0) pending_slot = int(s);
             }
-        }
-        if (prefilling_slot < 0) return;
-        const int s = prefilling_slot;
-        auto & job = active_[size_t(s)];
-        try {
-            model_.select_slot(s);
-            bool first_published = false;
-            struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model_};
-            if (job->stream) model_.set_first_token_hook([&] { first_published = true; publish(*job, model_.spec_tokens(s)); });
-            for (;;) {
-                if (is_cancelled(s)) { cancel_slot(s); return; }
-                bool more = false;
-                {
+            if (prefilling_slot < 0 && pending_slot >= 0) {
+                auto & job = active_[size_t(pending_slot)];
+                if (is_cancelled(pending_slot)) { cancel_slot(pending_slot); continue; }
+                phase_[size_t(pending_slot)] = SlotPhase::Prefilling;
+                try {
+                    prepare_slot_prefill(pending_slot);
                     tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
-                    tqllm::PrefillCancellation cancel([&] { return is_cancelled(s); });
-                    more = model_.spec_prefill_step();
-                }
-                if (is_cancelled(s)) { cancel_slot(s); return; }
-                if (!more) {
-                    complete_slot_prefill(s, first_published);
+                    tqllm::PrefillCancellation cancel([&] { return is_cancelled(pending_slot); });
+                    model_.spec_prefill_begin(job->prompt, job->count, draft_length());
+                    prefilling_slot = pending_slot;
+                } catch (const tqllm::PrefillCancelled &) {
+                    cancel_slot(pending_slot);
+                    continue;
+                } catch (const std::exception & e) {
+                    handle_prefill_exception(pending_slot, e);
                     return;
                 }
-                if (job->stream) publish(*job, {});
-                if (decoding_count > 0) return;  // interleave one chunk with one decode tick
             }
-        } catch (const tqllm::PrefillCancelled &) {
-            cancel_slot(s);
-        } catch (const std::exception & e) {
-            handle_prefill_exception(s, e);
+            if (prefilling_slot < 0) return;
+            const int s = prefilling_slot;
+            auto & job = active_[size_t(s)];
+            const bool short_prompt = job->prompt.size() <= 2048;
+            try {
+                model_.select_slot(s);
+                bool first_published = false;
+                struct HookReset { tqllm::Model & m; ~HookReset() { m.set_first_token_hook(nullptr); } } hook_reset{model_};
+                if (job->stream) model_.set_first_token_hook([&] { first_published = true; publish(*job, model_.spec_tokens(s)); });
+                for (;;) {
+                    if (is_cancelled(s)) { cancel_slot(s); break; }
+                    bool more = false;
+                    {
+                        tqllm::PrefillObservation progress(observe_prefill(job->req.observation));
+                        tqllm::PrefillCancellation cancel([&] { return is_cancelled(s); });
+                        more = model_.spec_prefill_step();
+                    }
+                    if (is_cancelled(s)) { cancel_slot(s); break; }
+                    if (!more) {
+                        complete_slot_prefill(s, first_published);
+                        break;
+                    }
+                    if (job->stream) publish(*job, {});
+                    if (decoding_count > 0) return;  // interleave one chunk with one decode tick
+                }
+            } catch (const tqllm::PrefillCancelled &) {
+                cancel_slot(s);
+            } catch (const std::exception & e) {
+                handle_prefill_exception(s, e);
+                return;
+            }
+            // Drain all simultaneous short PendingPrefill slots in one tick before stepping so C=4 enters batched decode together.
+            if (!short_prompt && decoding_count > 0) return;
         }
     }
     // The CUDA context is lost (cuda_health.hpp: tqserve exits shortly): every running and queued request gets its error
