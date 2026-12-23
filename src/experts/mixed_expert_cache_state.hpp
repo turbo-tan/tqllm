@@ -99,6 +99,7 @@ struct MixedExpertCache::State {
         for (size_t piece : it->second) span += expert_bank_piece_span(piece * size_t(cap));
         return span;
     }
+    bool background_fill = false;  // set_background_fill
     int regrow_target(int l) const noexcept {
         return !layer_plan.empty() ? layer_plan[size_t(l)]
              : (!layer_target.empty() ? layer_target[size_t(l)] : capacity);

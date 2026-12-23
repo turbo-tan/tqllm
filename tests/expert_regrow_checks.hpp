@@ -27,6 +27,19 @@ static void run_expert_regrow_checks(const Source & source, int layers, int expe
         for (int l = 0; l < layers; ++l) require(full.full_bank(l, slot_of), "regrow refills missing experts");
         std::puts("regrow refills missing experts for full-resident banks: PASS");
     }
+    {   // set_background_fill: the slots come back at once, the experts the shrink dropped do not (the engine loads them later)
+        MixedExpertCache bg(layers, 4, hidden, ff, 1, 2 * budget, [&](int, int id) { return source(1, id); }, nullptr);
+        bg.set_layer_slots(std::vector<int>(size_t(layers), 4));
+        std::vector<int> slot_of;
+        for (int l = 0; l < layers; ++l) { bg.prepare(l, {0, 1, 2, 3}); bg.wait_misses(); }
+        bg.set_background_fill(true);
+        require(bg.shrink_to_free(size_t(layers) * (bg.bank_bytes(0) / 4), 1) == layers && bg.needs_regrow(), "background fill: a shrunk bank still regrows");
+        const auto misses = bg.stats().misses;
+        require(bg.regrow(0) == layers && !bg.needs_regrow(), "background fill: slots are back, nothing left for regrow");
+        require(bg.stats().misses == misses, "background fill: regrow loaded no expert from the host");
+        for (int l = 0; l < layers; ++l) require(bg.slots(l) == 4 && !bg.full_bank(l, slot_of), "background fill: the dropped expert is still missing");
+        std::puts("regrow with background fill returns slots without loading experts: PASS");
+    }
     {   // small host tier (active blocks < experts): chunked prepare in regrow succeeds without throwing "tier too small"
         auto same = [&](int, int id) { return source(1, id); };
         std::vector<std::vector<char>> packed_blocks(4);

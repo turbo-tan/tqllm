@@ -642,6 +642,8 @@ void chunked_prepare(MixedExpertCache & cache, HostExpertTier * tier, int l, con
 }
 }  // namespace
 
+void MixedExpertCache::set_background_fill(bool on) { state_->background_fill = on; }
+
 bool MixedExpertCache::needs_regrow() const { return needs_regrow(0, {}); }
 
 bool MixedExpertCache::needs_regrow(size_t keep_free, const std::vector<int> & skip_layers) const { return needs_regrow(keep_free, skip_layers, 0); }
@@ -670,12 +672,12 @@ bool MixedExpertCache::needs_regrow(size_t keep_free, const std::vector<int> & s
                 if (s.grow_bank_fits(l, b.cap, target, keep_free, free_now())) return true;
                 continue;
             }
-            if (target >= s.experts && !s.refill_queue.count(l)) {
+            if (target >= s.experts && !s.background_fill && !s.refill_queue.count(l)) {
                 for (int e = 0; e < s.experts; ++e) if (!resident(l, e)) return true;
             }
             continue;
         }
-        if (target >= s.experts && has_layout(l)) {
+        if (target >= s.experts && !s.background_fill && has_layout(l)) {
             if (s.missing_bank_fits(l, target, keep_free, free_now())) return true;
         } else {
             const bool cap_low = l < int(s.layer_cap.size()) && s.layer_cap[size_t(l)] < target;
@@ -708,7 +710,7 @@ int MixedExpertCache::regrow(size_t keep_free, const std::vector<int> & skip_lay
     };
     int n = 0;
     auto fill_missing = [&](int l, int target) {
-        if (target < s.experts || s.refill_queue.count(l)) return false;
+        if (target < s.experts || s.background_fill || s.refill_queue.count(l)) return false;
         const auto bank_it = s.banks.find(l);
         if (bank_it == s.banks.end() || bank_it->second->temporary || bank_it->second->cap < s.experts) return false;
         std::vector<int> missing;
@@ -726,7 +728,7 @@ int MixedExpertCache::regrow(size_t keep_free, const std::vector<int> & skip_lay
         if (target <= 0) continue;
         const auto it = s.banks.find(l);
         if (it == s.banks.end()) {
-            if (target >= s.experts && has_layout(l)) {
+            if (target >= s.experts && !s.background_fill && has_layout(l)) {
                 const size_t fr = driver_free_bytes();
                 if (s.missing_bank_fits(l, target, keep_free, fr)) {
                     quiesce();

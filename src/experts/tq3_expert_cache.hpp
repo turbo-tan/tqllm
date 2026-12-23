@@ -324,6 +324,9 @@ public:
     bool needs_regrow(size_t keep_free, const std::vector<int> & skip_layers, size_t releasable) const;
     int regrow(size_t keep_free);
     int regrow(size_t keep_free, const std::vector<int> & skip_layers);
+    // The engine loads missing experts itself between requests (NemoChonk's preload): regrow only gives the slots back,
+    // so a request does not wait for whole layers.
+    void set_background_fill(bool on);
     int shrink_to_free(size_t need, int floor_slots, bool preserve_full = false);  // gives back slots until need bytes are free; banks rebuilt with their most-used experts
     void cap_unbuilt_layers(const std::vector<int> & caps);  // lowers layer_cap/layer_target for not-yet-built banks without altering layer_plan
     int experts() const; int layers() const;
