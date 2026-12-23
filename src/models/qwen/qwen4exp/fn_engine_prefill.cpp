@@ -731,7 +731,18 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 std::fprintf(stderr, "tqllm: a request needs more K/V: %.0f MB of kept conversations' old positions moved to host memory\n", moved / 1048576.0);
             }
         }
-        if (const size_t give = tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, fr > grow ? fr - grow : 0, f_.seq_fixed, has_model)) {
+        bool alone = !P0;  // no other sequence runs: regrow_banks follows and its rule decides what stays free
+        for (const auto & sl : slots_) alone = alone && (&sl == &S() || sl.done_ || !sl.model_);
+        size_t give = tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, fr > grow ? fr - grow : 0, f_.seq_fixed, has_model);
+        if (give && alone) {
+            // the same amount as regrow keeps, counted after the last decode's buffers went: with the larger one the banks gave
+            // ~1 GB back and grew it again in the same request, 0.5 s before each short prompt (3090, np 4)
+            release_decode_buffers(true);
+            fr = tqllm::device_free_bytes();
+            const size_t keep = regrow_keep(seq_rows);
+            give = keep > fr ? keep - fr : 0;
+        }
+        if (give) {
             const int n = banks().shrink(give, int(slots_.size()) * c.topk);
             std::fprintf(stderr, "tqllm: a request needs %zu MB more for its K/V: %d expert banks gave slots back\n", give >> 20, n);
         }
