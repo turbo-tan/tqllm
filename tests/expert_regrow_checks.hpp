@@ -107,6 +107,9 @@ static void run_expert_regrow_checks(const Source & source, int layers, int expe
         size_t fr = 0, tot = 0; check(cudaMemGetInfo(&fr, &tot));
         require(!probe.needs_regrow(fr + (size_t(1) << 20)), "needs_regrow(keep_free) respects free VRAM reserve");
         require(probe.regrow(fr + (size_t(1) << 20)) == 0, "regrow(keep_free) skips banks exceeding free VRAM");
+        require(probe.needs_regrow(fr + (size_t(1) << 20), {}, full_one * 2 + (size_t(64) << 20)) && probe.needs_regrow(fr + (size_t(1) << 20), {}, SIZE_MAX),
+                "memory the caller can release counts as free");
+        require(!tight_full.needs_regrow(0, {}, SIZE_MAX), "releasable memory does not lift the cache budget");
         std::puts("regrow tight budget & keep_free settle without thrashing: PASS");
     }
     {   // temporary prefill banks, lent layers (BankOwner), and queued background refill banks are skipped cleanly

@@ -319,6 +319,9 @@ public:
     // budget hold it (+ keep_free); the targets first go back to set_layer_tiers' plan (shrink_to_free lowers them for one request)
     bool needs_regrow() const;
     bool needs_regrow(size_t keep_free, const std::vector<int> & skip_layers = {}) const;
+    // the same with `releasable` bytes counted as free: what the caller can give back before it regrows. Asked without them,
+    // a caller that releases only when a regrow is needed never releases, and the banks stay small
+    bool needs_regrow(size_t keep_free, const std::vector<int> & skip_layers, size_t releasable) const;
     int regrow(size_t keep_free);
     int regrow(size_t keep_free, const std::vector<int> & skip_layers);
     int shrink_to_free(size_t need, int floor_slots, bool preserve_full = false);  // gives back slots until need bytes are free; banks rebuilt with their most-used experts

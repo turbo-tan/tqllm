@@ -634,8 +634,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
     auto regrow_skip = [&] {
         return banks_ ? banks_->lent_layers() : std::vector<int>{};
     };
-    const bool oversized_reuse = f_.cache && f_.cache->needs_regrow(regrow_keep(seq_rows), regrow_skip()) &&
-                                 S().model_ && size_t(S().model_->kv_capacity) > seq_rows;
+    // dropping the kept state gives its own memory back: counted as free here
+    const bool oversized_reuse = f_.cache && S().model_ && size_t(S().model_->kv_capacity) > seq_rows &&
+                                 f_.cache->needs_regrow(regrow_keep(seq_rows), regrow_skip(), S().model_->kv_device_bytes());
     const bool reuse_model = !P0 && S().model_ && seq_rows <= size_t(S().model_->kv_capacity) &&
                              size_t(S().model_->kv_capacity) <= std::max<size_t>(seq_rows, 16384) &&
                              !S().model_->any_host_kv() && slots_.size() == 1 && !oversized_reuse;
@@ -677,7 +678,9 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const bool any_gather = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
         const size_t rk = regrow_keep(seq_rows);
         const std::vector<int> skip = regrow_skip();
-        if (!f_.cache->needs_regrow(rk, skip) && !f_.tier && !any_gather && !need_head) return;
+        // asked before release_decode_buffers: what that gives back (pool blocks, FP8 rows, gathers) is not known yet, so only
+        // the plan and the budget decide here, and regrow checks the memory afterwards
+        if (!f_.cache->needs_regrow(rk, skip, SIZE_MAX) && !f_.tier && !any_gather && !need_head) return;
         // what the last request's state left goes first, so regrow reads the device's real free memory
         release_decode_buffers(true);
         if (f_.tier && f_.tier->chunks()) {  // a long prompt's host buffers take the elastic chunks' RAM; decode gives it back
@@ -757,7 +760,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const bool other_active = std::any_of(slots_.begin(), slots_.end(), [&](const auto & sl) {
             return &sl != &S() && !sl.done_ && sl.model_;
         });
-        if (!P0 && (slots_.size() == 1 || (!other_active && f_.cache && f_.cache->needs_regrow(regrow_keep(seq_rows), regrow_skip())))) regrow_banks();
+        if (!P0 && (slots_.size() == 1 || (!other_active && f_.cache && f_.cache->needs_regrow(regrow_keep(seq_rows), regrow_skip(), SIZE_MAX)))) regrow_banks();
         // a resumed conversation keeps its banks and gathers as they are; what its last decode grew goes, so the plan
         // reads the free memory it will have (#241 round 3)
         else if (tqllm::flashnext::start_releases_decode_buffers(P0, slots_.size())) {

@@ -644,7 +644,9 @@ void chunked_prepare(MixedExpertCache & cache, HostExpertTier * tier, int l, con
 
 bool MixedExpertCache::needs_regrow() const { return needs_regrow(0, {}); }
 
-bool MixedExpertCache::needs_regrow(size_t keep_free, const std::vector<int> & skip_layers) const {
+bool MixedExpertCache::needs_regrow(size_t keep_free, const std::vector<int> & skip_layers) const { return needs_regrow(keep_free, skip_layers, 0); }
+
+bool MixedExpertCache::needs_regrow(size_t keep_free, const std::vector<int> & skip_layers, size_t releasable) const {
     const auto & s = *state_;
     if (s.layer_target.empty() && s.layer_plan.empty() && s.capacity <= 0) return false;
     auto is_skipped = [&](int l) {
@@ -653,7 +655,7 @@ bool MixedExpertCache::needs_regrow(size_t keep_free, const std::vector<int> & s
     size_t fr = 0;
     bool have_fr = false;
     auto free_now = [&] {
-        if (!have_fr) { fr = driver_free_bytes(); have_fr = true; }
+        if (!have_fr) { fr = driver_free_bytes(); fr += std::min(releasable, SIZE_MAX - fr); have_fr = true; }
         return fr;
     };
     for (int l = 0; l < s.layers; ++l) {
