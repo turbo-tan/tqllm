@@ -20,6 +20,10 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   accepted, up to 16, from the draft tree and from an earlier repeat of the text (quoted or edited code). Requests with a temperature use the
   same steps, so a fixed seed gives different text than 3.7.0. On M5 the verify step reads each weight once for all rows; greedy text can
   differ from 3.7.0. The kernels of every step size are built at start.
+- **Qwen4-35B on a Mac (M5): faster verify steps via grid split-K in the small-N hyper-connection down projection.** On M5 Pro 48 GB (20 GPU
+  cores), 5-prompt aggregate decode rises from 154.5 to 176.1 tok/s on short code (+14.0%) and from 155.2 to 163.5 tok/s at 8K (+5.3%);
+  short chat rises from 103.8 to 125.6 tok/s. Greedy text can differ slightly due to reduction order; KL vs mlx-lm stays within 0.0012 at
+  3,584 and improves at 6,144 and 10,240.
 
 ### Fixed
 - **Muse-Glimmer-1.5 with a DFlash2 drafter on a nearly full GPU** (#425). The kernel that builds the draft tree reserved about 370 MiB (RTX 3090) at its first launch. When that did not fit, CUDA refused the launch and the engine went on with an empty tree: the answer stopped after a few tokens, or the next step could read invalid memory. The kernel now reserves nothing, and a refused launch is an error. This also covers the other models that use this drafter's tree.
