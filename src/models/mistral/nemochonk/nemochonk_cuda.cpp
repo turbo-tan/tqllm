@@ -572,8 +572,9 @@ uint32_t NemoChonkCuda::compute_park_reuse(const std::vector<uint32_t> & prompt,
     int best_k = -1;
     for (size_t k = 0; k < pc_park.size(); ++k) {
         const auto & e = pc_park[k];
-        if (need_mtp && !e.mtp_valid) continue;
-        const uint32_t r = pc_shared_prefix(e.seq, e.imgs, false, uint32_t(e.seq.size()), prompt, cur_imgs);
+        uint32_t r = 0;
+        for (const auto & pt : e.points)
+            if (!need_mtp || pt.mtp_valid) r = std::max(r, pc_shared_prefix(e.seq, e.imgs, false, pt.pos, prompt, cur_imgs));
         if (r > best_r || (r > 0 && r == best_r && e.lru_tick > best_tick)) {
             best_r = r;
             best_tick = e.lru_tick;
@@ -584,75 +585,78 @@ uint32_t NemoChonkCuda::compute_park_reuse(const std::vector<uint32_t> & prompt,
     return best_r;
 }
 
-void NemoChonkCuda::save_to_park(const PrefixSnap & snap) {
-    if (!prompt_cache_on || tp || unusable || snap.pos < 64u || size_t(snap.pos) > pc_seq.size()) return;
-    const uint32_t pos = snap.pos;
+// Copies the conversation in the K/V to host RAM before a prompt that keeps only its first `keep_below` tokens overwrites it.
+void NemoChonkCuda::save_to_park(uint32_t keep_below) {
+    if (!prompt_cache_on || tp || unusable) return;
+    const bool need_mtp = mtp_enabled && spec_draft_limit > 0;
+    std::vector<const PrefixSnap *> snaps;  // ascending, one per position
+    for (const PrefixSnap * sn : {&pc_sys, &pc_anchor, &pc_snap}) {
+        if (sn->pos < (sn == &pc_sys ? 256u : 64u) || size_t(sn->pos) > pc_seq.size() || (need_mtp && !sn->mtp_valid)) continue;
+        if (std::none_of(snaps.begin(), snaps.end(), [&](const PrefixSnap * o) { return o->pos == sn->pos; })) snaps.push_back(sn);
+    }
+    std::sort(snaps.begin(), snaps.end(), [](const PrefixSnap * a, const PrefixSnap * b) { return a->pos < b->pos; });
+    if (snaps.empty() || snaps.back()->pos <= keep_below) return;
+
+    const size_t hd = size_t(cfg.head_dim), id = size_t(cfg.idx_head_dim);
+    const size_t mtp_elems = mtp.loaded ? size_t(cfg.hidden) : 0u;
+    // an async copy into the snapshots' pinned memory may still run
+    synchronize();
+    auto point_of = [&](const PrefixSnap & sn) {
+        ParkedConv::Point pt;
+        pt.pos = sn.pos;
+        pt.mtp_valid = sn.mtp_valid;
+        if (!gdp_states.empty() && sn.gdp_ptr()) pt.gdp.assign(sn.gdp_ptr(), sn.gdp_ptr() + sn.gdp_elems);
+        if (sn.mtp_valid && mtp_elems && sn.mtp_h_ptr()) pt.mtp_h.assign(sn.mtp_h_ptr(), sn.mtp_h_ptr() + mtp_elems);
+        return pt;
+    };
+    auto held = [&] { size_t b = 0; for (const auto & e : pc_park) b += e.host_bytes(); return b; };
+    auto budget = [&] {
+        const size_t tier_floor = host_tier_enabled_in_bank ? host_tier_reserve_b + host_tier->chunk_bytes() : 0u;
+        return size_t(nemochonk_park_budget(held(), host_available_ram_bytes(), host_ram_bytes(), tier_floor));
+    };
+    // the longest state that fits; a shorter one (the system prompt) is still worth keeping
+    size_t need = 0;
+    while (!snaps.empty()) {
+        const size_t pos = snaps.back()->pos;
+        need = pos * sizeof(uint32_t) + attn_caches.size() * pos * (2u * hd + id) * sizeof(uint16_t);
+        for (const PrefixSnap * sn : snaps) need += (gdp_states.empty() ? 0u : sn->gdp_elems * sizeof(float)) + mtp_elems * sizeof(float);
+        if (need <= budget()) break;
+        snaps.pop_back();
+    }
+    if (snaps.empty() || snaps.back()->pos <= keep_below) return;
+    const uint32_t pos = snaps.back()->pos;
     const auto clipped_imgs = clip_image_spans(pc_imgs, pos);
 
-    // Check if an identical or older-turn prefix of this same conversation already lives in pc_park.
-    int replace_idx = -1;
-    for (size_t k = 0; k < pc_park.size(); ++k) {
+    ParkedConv entry;
+    for (size_t k = 0; k < pc_park.size();) {
         auto & e = pc_park[k];
-        if (e.seq.size() == size_t(pos) &&
-            std::equal(e.seq.begin(), e.seq.end(), pc_seq.begin()) &&
-            e.imgs == clipped_imgs &&
-            (!snap.mtp_valid || e.mtp_valid)) {
+        const uint32_t n = uint32_t(std::min(e.seq.size(), size_t(pos)));
+        if (!std::equal(e.seq.begin(), e.seq.begin() + n, pc_seq.begin()) || image_prefix_limit(e.imgs, clipped_imgs, n) != n) { ++k; continue; }
+        if (e.seq.size() >= size_t(pos) && (!need_mtp || e.points.back().mtp_valid)) {  // held already, maybe without these points
+            for (const PrefixSnap * sn : snaps) {
+                const auto at = std::lower_bound(e.points.begin(), e.points.end(), sn->pos, [](const ParkedConv::Point & p, uint32_t v) { return p.pos < v; });
+                if (at != e.points.end() && at->pos == sn->pos) { if (!at->mtp_valid) *at = point_of(*sn); }
+                else e.points.insert(at, point_of(*sn));
+            }
             e.lru_tick = ++pc_park_clock;
             return;
         }
-        if (e.seq.size() < size_t(pos) && e.seq.size() >= 64u &&
-            std::equal(e.seq.begin(), e.seq.end(), pc_seq.begin()) &&
-            image_prefix_limit(e.imgs, clipped_imgs, uint32_t(e.seq.size())) == uint32_t(e.seq.size())) {
-            replace_idx = int(k);
-        }
+        // an earlier turn of this conversation: its system prompt point moves over, the rest is replaced
+        if (e.points.front().pos < snaps.front()->pos && (!need_mtp || e.points.front().mtp_valid)) entry.points.assign(1, std::move(e.points.front()));
+        pc_park.erase(pc_park.begin() + ptrdiff_t(k));
     }
-
-    const size_t hd = size_t(cfg.head_dim);
-    const size_t id = size_t(cfg.idx_head_dim);
-    const size_t per_attn_u16 = size_t(pos) * (2u * hd + id);
-    const size_t dsa_u16_total = attn_caches.size() * per_attn_u16;
-    const size_t gdp_f32_total = !gdp_states.empty() ? snap.gdp_elems : 0u;
-    const size_t mtp_f32_total = (mtp.loaded && snap.mtp_valid) ? size_t(cfg.hidden) : 0u;
-    const size_t need_bytes = size_t(pos) * sizeof(uint32_t) +
-                              gdp_f32_total * sizeof(float) +
-                              mtp_f32_total * sizeof(float) +
-                              dsa_u16_total * sizeof(uint16_t);
     constexpr size_t kMaxParkEntries = 8;
-    constexpr size_t kMaxParkBytes = size_t(512) << 20;
-    constexpr size_t kMinHostFreeReserve = size_t(2) << 30;
-    if (need_bytes > kMaxParkBytes) return;
-    if (host_available_ram_bytes() < kMinHostFreeReserve + need_bytes) return;
-
-    // Ensure any prior async D2H copy into pinned snap.gdp_pinned / snap.mtp_h_pinned has completed before host read.
-    synchronize();
-
-    if (replace_idx >= 0) {
-        pc_park.erase(pc_park.begin() + replace_idx);
-    }
-    auto cur_park_bytes = [&]() {
-        size_t sum = 0;
-        for (const auto & e : pc_park) sum += e.host_bytes();
-        return sum;
-    };
-    while (!pc_park.empty() && (pc_park.size() >= kMaxParkEntries || cur_park_bytes() + need_bytes > kMaxParkBytes)) {
-        auto oldest = std::min_element(pc_park.begin(), pc_park.end(),
-                                       [](const ParkedConv & a, const ParkedConv & b) { return a.lru_tick < b.lru_tick; });
-        pc_park.erase(oldest);
+    while (!pc_park.empty() && (pc_park.size() >= kMaxParkEntries || held() + need > budget())) {
+        pc_park.erase(std::min_element(pc_park.begin(), pc_park.end(),
+                                       [](const ParkedConv & a, const ParkedConv & b) { return a.lru_tick < b.lru_tick; }));
     }
 
-    ParkedConv entry;
     entry.seq.assign(pc_seq.begin(), pc_seq.begin() + ptrdiff_t(pos));
     entry.imgs = clipped_imgs;
-    entry.mtp_valid = snap.mtp_valid;
     entry.lru_tick = ++pc_park_clock;
-    if (gdp_f32_total > 0 && snap.gdp_ptr()) {
-        entry.gdp.assign(snap.gdp_ptr(), snap.gdp_ptr() + gdp_f32_total);
-    }
-    if (mtp_f32_total > 0 && snap.mtp_h_ptr()) {
-        entry.mtp_h.assign(snap.mtp_h_ptr(), snap.mtp_h_ptr() + mtp_f32_total);
-    }
-    if (dsa_u16_total > 0) {
-        entry.dsa_kv.resize(dsa_u16_total);
+    for (const PrefixSnap * sn : snaps) entry.points.push_back(point_of(*sn));
+    if (!attn_caches.empty()) {
+        entry.dsa_kv.resize(attn_caches.size() * size_t(pos) * (2u * hd + id));
         uint16_t * dst = entry.dsa_kv.data();
         const size_t k_b = size_t(pos) * hd * sizeof(uint16_t);
         const size_t ik_b = size_t(pos) * id * sizeof(uint16_t);
@@ -669,16 +673,18 @@ void NemoChonkCuda::save_to_park(const PrefixSnap & snap) {
     pc_park.push_back(std::move(entry));
 }
 
-void NemoChonkCuda::restore_from_park(int park_idx) {
+void NemoChonkCuda::restore_from_park(int park_idx, uint32_t pos) {
     if (park_idx < 0 || size_t(park_idx) >= pc_park.size()) return;
     auto & entry = pc_park[size_t(park_idx)];
-    const uint32_t pos = uint32_t(entry.seq.size());
+    const auto pt = std::find_if(entry.points.begin(), entry.points.end(), [&](const ParkedConv::Point & p) { return p.pos == pos; });
+    if (pt == entry.points.end()) throw std::logic_error("nemochonk: parked conversation has no state at this position");
+    ensure_kv_mapped(int(pos));  // a short prompt in between gave the rows above its own back
     entry.lru_tick = ++pc_park_clock;
 
-    if (!gdp_states.empty() && !entry.gdp.empty()) {
+    if (!gdp_states.empty() && !pt->gdp.empty()) {
         const size_t conv_elems = size_t(cfg.gdp_conv_channels()) * size_t(cfg.gdp_conv_k - 1);
         const size_t s_elems = size_t(cfg.gdp_n_head) * size_t(cfg.gdp_dk) * size_t(cfg.gdp_dv);
-        const float * src = entry.gdp.data();
+        const float * src = pt->gdp.data();
         for (auto & gs : gdp_states) {
             nemochonk_check(cudaMemcpyAsync(gs.conv, src, conv_elems * sizeof(float), cudaMemcpyHostToDevice, s()),
                             "restoring parked GDP conv");
@@ -691,21 +697,22 @@ void NemoChonkCuda::restore_from_park(int park_idx) {
     if (!attn_caches.empty() && !entry.dsa_kv.empty()) {
         const size_t hd = size_t(cfg.head_dim);
         const size_t id = size_t(cfg.idx_head_dim);
+        const size_t rows = entry.seq.size();  // the entry can be longer than what is restored
         const uint16_t * src = entry.dsa_kv.data();
         const size_t k_b = size_t(pos) * hd * sizeof(uint16_t);
         const size_t ik_b = size_t(pos) * id * sizeof(uint16_t);
         for (auto & ac : attn_caches) {
             nemochonk_check(cudaMemcpyAsync(ac.k, src, k_b, cudaMemcpyHostToDevice, s()), "restoring parked DSA K");
-            src += size_t(pos) * hd;
+            src += rows * hd;
             nemochonk_check(cudaMemcpyAsync(ac.v, src, k_b, cudaMemcpyHostToDevice, s()), "restoring parked DSA V");
-            src += size_t(pos) * hd;
+            src += rows * hd;
             nemochonk_check(cudaMemcpyAsync(ac.ik, src, ik_b, cudaMemcpyHostToDevice, s()), "restoring parked DSA IK");
-            src += size_t(pos) * id;
+            src += rows * id;
         }
     }
     bool mtp_restored = false;
-    if (mtp.loaded && entry.mtp_valid && !entry.mtp_h.empty()) {
-        nemochonk_check(cudaMemcpyAsync(mtp.h_prev_last, entry.mtp_h.data(), size_t(cfg.hidden) * sizeof(float),
+    if (mtp.loaded && pt->mtp_valid && !pt->mtp_h.empty()) {
+        nemochonk_check(cudaMemcpyAsync(mtp.h_prev_last, pt->mtp_h.data(), size_t(cfg.hidden) * sizeof(float),
                                         cudaMemcpyHostToDevice, s()),
                         "restoring parked MTP state");
         mtp.kv_pos = int(pos) - 1;
@@ -713,8 +720,8 @@ void NemoChonkCuda::restore_from_park(int park_idx) {
         mtp.pending_toks.clear();
         mtp_restored = true;
     }
-    pc_seq = entry.seq;
-    pc_imgs = entry.imgs;
+    pc_seq.assign(entry.seq.begin(), entry.seq.begin() + ptrdiff_t(pos));
+    pc_imgs = clip_image_spans(entry.imgs, pos);
     save_prefix_snap(pc_snap, pos);
     pc_snap.mtp_valid = mtp_restored;
     pc_anchor.pos = 0;
@@ -800,22 +807,16 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         const uint32_t park_resume = compute_park_reuse(ids, cur_imgs, need_mtp, &park_idx);
 
         // Before overwriting in-place GPU KV past `min(resume, park_resume)` (or from 0 on a user switch),
-        // park the active conversation's clean prefix snapshot (and shared system prefix if >= 256 tokens) in host RAM.
+        // park the active conversation and its restore points in host RAM.
         if (prompt_cache_on && !tp) {
-            const uint32_t will_overwrite_from = (park_resume > resume) ? 0u : resume;
-            if (pc_sys.pos >= 256u && pc_sys.pos > will_overwrite_from && (!need_mtp || pc_sys.mtp_valid)) {
-                save_to_park(pc_sys);
-            }
-            if (pc_snap.pos >= 64u && pc_snap.pos > will_overwrite_from && (!need_mtp || pc_snap.mtp_valid)) {
-                save_to_park(pc_snap);
-            }
+            save_to_park((park_resume > resume) ? 0u : resume);
         }
 
         if (park_resume > resume && park_idx >= 0) {
             // Re-resolve index after save_to_park() may have modified pc_park.
             const uint32_t r2 = compute_park_reuse(ids, cur_imgs, need_mtp, &park_idx);
             if (r2 > resume && park_idx >= 0) {
-                restore_from_park(park_idx);
+                restore_from_park(park_idx, r2);
                 resume = r2;
             }
         } else if (resume > 0) {

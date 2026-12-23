@@ -1008,15 +1008,19 @@ void DecodeModel::accept_tree(const std::vector<int> & path, const std::vector<i
         const size_t k_row = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
         const size_t v_row = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
         const size_t bf16_row = size_t(cp.attention_kvheads) * size_t(cp.attention_dim) * sizeof(__nv_bfloat16);
+        const int max_col = path.back();
         const int slots = state_slots();
         for (int sl = 0; sl < slots; ++sl) {
             const int phys = phys_layer(sl);
             if (c.compress_ratios[size_t(phys)]) {
-                if (att[size_t(sl)].k) push_buf(att[size_t(sl)].k->p, k_row, 1);
-                if (att[size_t(sl)].v) push_buf(att[size_t(sl)].v->p, v_row, 1);
-                if (att[size_t(sl)].dense_k) push_buf(att[size_t(sl)].dense_k->p, bf16_row, 1);
-                if (att[size_t(sl)].dense_v) push_buf(att[size_t(sl)].dense_v->p, bf16_row, 1);
-                if (att[size_t(sl)].ik_saved) push_buf(att[size_t(sl)].ik_saved->p, size_t(128) * sizeof(float), 0);
+                const auto & a = att[size_t(sl)];
+                if (a.k) push_buf(a.k->p, k_row, 1);
+                if (a.v) push_buf(a.v->p, v_row, 1);
+                if (tqllm::flashnext::accept_gather_dense_kv(spec_pos0, max_col, a.dense_read_cap, a.dense_alloc_cap)) {
+                    if (a.dense_k) push_buf(a.dense_k->p, bf16_row, 1);
+                    if (a.dense_v) push_buf(a.dense_v->p, bf16_row, 1);
+                }
+                if (a.ik_saved) push_buf(a.ik_saved->p, size_t(128) * sizeof(float), 0);
             } else {
                 const auto & r = rec[size_t(sl)];
                 if (r.qkv_saved) push_buf(r.qkv_saved->p, size_t(r.channels) * sizeof(float), 0);

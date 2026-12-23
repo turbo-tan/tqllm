@@ -465,6 +465,26 @@ inline constexpr bool nemochonk_host_tier_high_cap(uint64_t model_experts_bytes,
     return model_total_bytes > host_total_ram || model_experts_bytes > nemochonk_mul_div_u64(host_total_ram, 3u, 5u);
 }
 
+// The host tier's smallest useful chunk count. Blocks go to the slot size classes by the experts missing in VRAM; a class
+// whose layers are all in VRAM (an MTP layer of its own size, #382) can round to zero blocks per chunk, which reads as
+// "never viable" and switched the whole tier off. The by-bytes split (`even`) gives every class blocks, so it stands then.
+inline int nemochonk_tier_min_chunks(int even, int by_missing) {
+    return by_missing == std::numeric_limits<int>::max() ? even : by_missing;
+}
+
+// Host RAM for parked conversations (prompt cache): what they hold plus half of what is free above `floor`, at most
+// min(RAM / 4, 16 GiB). `tier_floor` is the free RAM below which the pinned expert tier gives chunks back (0: no tier).
+// 512 MiB stay allowed while 2 GiB remain free. A fixed 512 MiB was the cap: Flash 422B takes 15 KiB per token, so no
+// conversation above about 34K tokens was ever kept and every turn after a switch read its whole prompt again.
+inline uint64_t nemochonk_park_budget(uint64_t held, uint64_t free_bytes, uint64_t host_ram, uint64_t tier_floor) {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    const uint64_t floor = std::max(2 * kGiB, tier_floor);
+    const uint64_t extra = free_bytes > floor ? (free_bytes - floor) / 2 : 0;
+    const uint64_t cap = std::max(kGiB / 2, std::min(host_ram / 4, 16 * kGiB));
+    const uint64_t base = free_bytes > 2 * kGiB ? std::min(kGiB / 2, held + (free_bytes - 2 * kGiB)) : 0;
+    return std::min(cap, std::max(held + extra, base));
+}
+
 // Pinned host expert-tier plan for NemoChonk: the shared plan_host_tier() policy with its defaults, as DeepSeek-V4.1
 // uses it. For models larger than RAM (high_cap) the reserve is computed from host RAM (9 %) and the auto cap is 84 %,
 // so MemAvailable after load stays above OS / memguard floors; the earlier 88 % cap with a 7.85 GiB reserve pinned

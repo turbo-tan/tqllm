@@ -292,7 +292,7 @@ keys:
     doc: "Flash-Next: routed and predicted next-layer expert ids per trunk layer call (offline cache simulation)"
   - name: pf_cache_mb
     value: "N"
-    doc: "qwen4 MLX: buffer cache limit in MB while serving, default 3072 (A/B)"
+    doc: "qwen4 MLX: buffer cache limit in MB while serving, default 512 (A/B)"
   - name: prefill
     value: ""
     doc: "progress"
