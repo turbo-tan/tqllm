@@ -1478,15 +1478,21 @@ void test_cuda_prefix_reuse_parity(const std::filesystem::path & hf_mtp_dir, con
             const auto gen_p5_ref = run_cold(p5, 5, fl_p5_ref);
             const double diff_snap = check_turn(p5, 5, fl_p5_ref, gen_p5_ref);
 
-            // spec_abort must drop all prefix state
+            // spec_abort drops the state on the device (p5 had matched p_new_conv.size() of it). A conversation kept in host RAM
+            // is a finished copy the abort cannot have touched: its system prompt may be read again, with the cold run's result
             m.spec_abort(0);
-            CHECK(m.prefix_reuse(0, p5) == 0u);
+            const uint32_t r_abort = m.prefix_reuse(0, p5);
+            CHECK(r_abort == (use_2gpu ? 0u : kSysPos));
+            check_turn(p5, 5, fl_p5_ref, gen_p5_ref);
+            m.spec_abort(0);
 
             // Under --mtp: a Turn with drafts=-1 must not allow a subsequent --mtp Turn to reuse stale MTP state.
             if (use_mtp) {
                 m.spec_begin(p1, 4, -1);
                 while (m.spec_advance()) {}
-                CHECK(m.prefix_reuse(0, p_alt) == 0u);
+                // the device's state has no MTP part; copies in host RAM that have one may serve
+                const uint32_t r_nomtp = m.prefix_reuse(0, p_alt);
+                CHECK(use_2gpu ? r_nomtp == 0u : (r_nomtp == 0u || r_nomtp == kSysPos || r_nomtp == kP1Len));
                 m.spec_begin(p_alt, 6, 2);
                 std::vector<float> fl_after_nomtp;
                 CHECK(m.first_logits(fl_after_nomtp));
