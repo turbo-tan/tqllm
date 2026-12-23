@@ -184,9 +184,9 @@ int main() {
           dflash_batch_drafts(3, 7) == 4 && dflash_batch_drafts(4, 7) == 3 &&
           dflash_batch_drafts(5, 7) == 2 && dflash_batch_drafts(4, 1) == 1,
           "batched DFlash2 scales draft count up to 16 rows for 2+ sequences while keeping 7 solo");
-    check(decode_arena_row_mb(size_t(24) * kGiB, 34) == 14 &&
-          decode_arena_row_mb(size_t(16) * kGiB, 34) == 14 &&
-          decode_arena_row_mb(size_t(48) * kGiB, 34) == 34 &&
+    check(decode_arena_row_mb(size_t(24) << 30, 34) == 14 &&
+          decode_arena_row_mb(size_t(16) << 30, 34) == 14 &&
+          decode_arena_row_mb(size_t(48) << 30, 34) == 34 &&
           decode_arena_row_mb(0, 34) == 34,
           "decode_arena_row_mb uses 14 MB/row on <= 25 GiB cards and keeps 34 MB/row on larger cards");
     {

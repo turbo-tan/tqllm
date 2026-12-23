@@ -204,11 +204,6 @@ inline int dflash_batch_drafts(int active, int drafts) {
     if (active < 2) return drafts;
     return std::min(drafts, std::max(2, 16 / active - 1));
 }
-// Decode scratch arena per verify row (MB): 14 MB/row fits 24 GB and smaller cards without starving multi-slot KV/banks;
-// larger cards keep 34 MB/row for wide non-resident np 16-32 verify batches.
-inline int decode_arena_row_mb(size_t total_device_bytes, int large_row_mb) {
-    return (total_device_bytes > 0 && total_device_bytes <= size_t(25) * kGiB) ? 14 : large_row_mb;
-}
 struct DflCaptureSlice { bool active = false; int skip = 0; };
 // DFlash2 keeps only the trailing `ring` prompt positions; chunks ending >= ring tokens before `prompt_len` need no
 // feature capture/inject, and chunks wider than `feat_rows` only capture their trailing `feat_rows` rows.
@@ -1872,6 +1867,11 @@ inline size_t decode_graph_cache_cap(size_t total_vram_bytes, size_t free_vram_b
     if (total_vram_bytes > 0 && free_vram_bytes < kLowFree) return 12;
     if (total_vram_bytes > 0 && total_vram_bytes <= kTightTotal) return 16;
     return 0;
+}
+// Decode scratch arena per verify row (MB): 14 MB/row on tight-VRAM cards (<= 25 GiB) keeps multi-slot KV and resident
+// expert banks from colliding; larger cards keep 34 MB/row for wide non-resident np 16-32 verify batches.
+inline int decode_arena_row_mb(size_t total_device_bytes, int large_row_mb) {
+    return decode_graph_cache_cap(total_device_bytes, total_device_bytes) > 0 ? 14 : large_row_mb;
 }
 // a kept model's captured full-step / MTP graphs survive a new request only when every buffer they hold is where it was
 // (same state signature), the expert banks and the decode arena are the same, and no M-RoPE table (an image prompt) was set
