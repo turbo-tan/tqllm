@@ -1909,6 +1909,7 @@ int main() {
     test_copy_odds_reset();
     test_q4d_hc_low_320();
     test_q4d_gdn_inline_replay();
+    test_q4d_deferred_mlx_fallback();
     test_q4df_metal_parity_and_keep();
     test_hc();
     test_ple();

@@ -934,6 +934,7 @@ struct Qwen4::Impl {
         const auto& l = lw[size_t(layer)];
         const auto& xq = x16 ? *x16 : x;
         const int m = x.shape(0), width = (2 * kh + vh) * dk, zwidth = vh * dv;
+        if (capture_prefix) tape.state_before = c.state;
         auto history = c.conv ? *c.conv : mx::zeros({conv - 1, width}, mx::float32);
         if (m > 16 && !capture_prefix && l.gdn_qkvz_packed && conv == 4 && dk == 128 && dv == 128 &&
             ((l.gdn_qkvz_packed->nax && !l.gdn_qkvz_packed->nax->q6 && l.gdn_qkvz_packed->nax->group % 32 == 0 &&
@@ -1131,7 +1132,12 @@ struct Qwen4::Impl {
     }
 
     void materialize_pending_gdn() {
-        q4d_materialize_pending_gdn(lw, caches, kv_keys, kv_values, kv_index, pos, conv - 1, kh, vh);
+        q4d_materialize_pending_gdn(lw, caches, kv_keys, kv_values, kv_index, conv - 1, kh, vh);
+    }
+    bool can_defer_gdn() const {
+        static const bool env_stages = tqllm::debug_on("stageprof");
+        const auto* q4d_v = tqllm::debug_value("q4_metal_decode");
+        return metal_decode != nullptr && (!q4d_v || *q4d_v != "0") && !mtp && !stage_tap && !stage_profiling && !env_stages && kv_tier == KvTier::Bf16;
     }
 
     std::vector<mx::array> op_roots(const mx::array& lg) const { std::vector<mx::array> r{lg}; for (int l = 0; l < layers; ++l) for (const auto* o : {&caches[size_t(l)].conv, &caches[size_t(l)].state, &caches[size_t(l)].ple_conv, &kv_keys[size_t(l)], &kv_values[size_t(l)]}) if (*o) r.push_back(**o); return r; }
@@ -1804,9 +1810,7 @@ void Qwen4::accept_prefix(const Verification& batch, size_t count) {
         for (size_t i = 0; i < count; ++i) pref[i] = int32_t(i);
         const int ple_l = impl_->ple ? impl_->ple->layer : -1;
         const int ple_h = impl_->ple ? (impl_->ple->kernel - 1) * impl_->ple->hash.ngram : 0;
-        const auto* q4d_v = tqllm::debug_value("q4_metal_decode");
-        const bool defer_ok = (!q4d_v || *q4d_v != "0") && !impl_->mtp && impl_->kv_tier == KvTier::Bf16;
-        const bool deferred = defer_ok && q4d_try_defer_gdn_accept(
+        const bool deferred = impl_->can_defer_gdn() && q4d_try_defer_gdn_accept(
             impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
             pref, s->start, impl_->conv - 1, impl_->kh, impl_->vh, ple_l, ple_h, false);
         if (!deferred && !q4d_accept_step(impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
@@ -1844,9 +1848,7 @@ void Qwen4::accept_path(const Verification& batch, const std::vector<int32_t>& r
     auto caches = s->after;
     const int ple_l = impl_->ple ? impl_->ple->layer : -1;
     const int ple_h = impl_->ple ? (impl_->ple->kernel - 1) * impl_->ple->hash.ngram : 0;
-    const auto* q4d_v = tqllm::debug_value("q4_metal_decode");
-    const bool defer_ok = (!q4d_v || *q4d_v != "0") && !impl_->mtp && impl_->kv_tier == KvTier::Bf16;
-    const bool deferred = defer_ok && q4d_try_defer_gdn_accept(
+    const bool deferred = impl_->can_defer_gdn() && q4d_try_defer_gdn_accept(
         impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,
         rows, s->start, impl_->conv - 1, impl_->kh, impl_->vh, ple_l, ple_h, true);
     if (!deferred && !q4d_accept_step(impl_->lw, s->before, s->tapes, caches, impl_->kv_keys, impl_->kv_values, impl_->kv_index,

@@ -1,9 +1,13 @@
 #pragma once
 
 // Decode-specific unit tests included from tests/mlx_qwen4_ops.cpp.
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 #include <mlx/backend/metal/device.h>
 #include <mlx/primitives.h>
 #include "dflash_block_mask.hpp"
+#include "qwen4.hpp"
 #include "qwen4_dflash2_metal.hpp"
 
 static void test_qwen4_slice_prefix() {
@@ -66,7 +70,7 @@ static Q4DecodeExpertRef q4t_mk_exp(int E, int rows, int cols, int g, float seed
 
 static void test_q4d_hc_low_320() {
     if (!m5_matrix_unit()) return;
-    const int H = 256, hc = 4, hc_low = 320, K = hc * H, g = 64;
+    const int H = 512, hc = 4, hc_low = 320, K = hc * H, g = 64;
     const int heads = 4, kvheads = 2, hd = 256, E = 16, topk = 2, ff = 64, V = 64;
     auto di_m = q4t_mk_q4(hc_low + hc, K, g, 0.3f, true);
     auto up_m = q4t_mk_q4(K, hc_low, g, 0.7f, false);
@@ -136,7 +140,7 @@ static void test_q4d_hc_low_320() {
 
 static void test_q4d_gdn_inline_replay() {
     if (!m5_matrix_unit()) return;
-    const int H = 256, hc = 4, hc_low = 128, K = hc * H, g = 64;
+    const int H = 512, hc = 4, hc_low = 128, K = hc * H, g = 64;
     const int kh = 2, vh = 4, dk = 128, dv = 128, conv = 4, width = (2 * kh + vh) * dk, zwidth = vh * dv;
     const int E = 16, topk = 2, ff = 64, V = 64;
     auto mk_f32 = [](mx::Shape sh, float seed, float scale) {
@@ -199,6 +203,12 @@ static void test_q4d_gdn_inline_replay() {
                               .router = dmat(), .shared_gate_inp = dmat(), .shared_gate = dmat(),
                               .shared_up = dmat(), .shared_down = dmat(),
                               .exps_gate = dbnk(), .exps_up = dbnk(), .exps_down = dbnk()});
+    lw.push_back(LayerWeights{.full_attn = true, .hc_attn_norm = z0, .hc_ffn_norm = z0,
+                              .hc_attn_down = dmat(), .hc_attn_up = dmat(), .hc_attn_inject = dmat(),
+                              .hc_ffn_down = dmat(), .hc_ffn_up = dmat(), .hc_ffn_inject = dmat(),
+                              .router = dmat(), .shared_gate_inp = dmat(), .shared_gate = dmat(),
+                              .shared_up = dmat(), .shared_down = dmat(),
+                              .exps_gate = dbnk(), .exps_up = dbnk(), .exps_down = dbnk()});
     auto c0 = mk_f32({conv - 1, width}, 6.1f, 0.3f);
     auto s0 = mk_f32({1, vh, dv, dk}, 6.5f, 0.1f);
     auto res1 = mk_f32({6, hc, H}, 7.1f, 0.4f);
@@ -236,24 +246,32 @@ static void test_q4d_gdn_inline_replay() {
                                   cs.tree ? &*v1_a : nullptr, true, false, true);
         mx::eval({fo1.logits, fo1.gdn_convs[0], fo1.tape_conv_rows[0], fo1.tape_keys[0], fo1.tape_decay[0], fo1.tape_deltas[0]});
 
-        std::vector<Cache> before(1); before[0].conv = c0; before[0].state = s0;
-        std::vector<PrefixTape> tapes(1);
+        const int kv_start = 10;
+        std::vector<Cache> before(2); before[0].conv = c0; before[0].state = s0; before[1].kv_len = kv_start;
+        std::vector<PrefixTape> tapes(2);
         tapes[0].conv_prev = c0; tapes[0].conv_rows = fo1.tape_conv_rows[0];
         tapes[0].keys = fo1.tape_keys[0]; tapes[0].decay = fo1.tape_decay[0]; tapes[0].deltas = fo1.tape_deltas[0];
 
         for (const auto& rows : cs.paths) {
+            const int expect_kv = kv_start + int(rows.size());
             std::vector<Cache> ref_c = before, def_c = before;
-            std::vector<std::optional<mx::array>> kv_k(1), kv_v(1), kv_i(1);
-            check(q4d_accept_step(lw, before, tapes, ref_c, kv_k, kv_v, kv_i, rows, 0, conv - 1, kh, vh, -1, 0, false), "gdn_rep_accept_ref");
+            auto kv_buf = mx::zeros({1, 2, 32, 256}, mx::bfloat16);
+            mx::eval(kv_buf);
+            std::vector<std::optional<mx::array>> kv_k(2), kv_v(2), kv_i(2);
+            kv_k[1] = kv_buf; kv_v[1] = kv_buf;
+            check(q4d_accept_step(lw, before, tapes, ref_c, kv_k, kv_v, kv_i, rows, kv_start, conv - 1, kh, vh, -1, 0, cs.tree), "gdn_rep_accept_ref");
             mx::eval({*ref_c[0].conv, *ref_c[0].state});
+            check(ref_c[1].kv_len == expect_kv, "gdn_rep_ref_kv_len");
 
-            check(q4d_try_defer_gdn_accept(lw, before, tapes, def_c, kv_k, kv_v, kv_i, rows, 0, conv - 1, kh, vh, -1, 0, false), "gdn_rep_defer");
+            check(q4d_try_defer_gdn_accept(lw, before, tapes, def_c, kv_k, kv_v, kv_i, rows, kv_start, conv - 1, kh, vh, -1, 0, cs.tree), "gdn_rep_defer");
             check(def_c[0].pending.has_value(), "gdn_rep_has_pending");
+            check(def_c[1].kv_len == expect_kv, "gdn_rep_def_kv_len");
 
-            // checkpoint() materialization path while replay is pending
+            // checkpoint() materialization path while replay is pending: must NOT double-advance full-attn kv_len
             std::vector<Cache> ck_c = def_c;
-            q4d_materialize_pending_gdn(lw, ck_c, kv_k, kv_v, kv_i, int(rows.size()), conv - 1, kh, vh);
+            q4d_materialize_pending_gdn(lw, ck_c, kv_k, kv_v, kv_i, conv - 1, kh, vh);
             check(!ck_c[0].pending.has_value(), "gdn_rep_ckpt_cleared");
+            check(ck_c[1].kv_len == expect_kv, "gdn_rep_ckpt_kv_len");
             check(exact_eq(*ck_c[0].conv, *ref_c[0].conv), "gdn_rep_ckpt_conv_exact");
             check(exact_eq(*ck_c[0].state, *ref_c[0].state), "gdn_rep_ckpt_state_exact");
 
@@ -585,4 +603,165 @@ static void test_q4df_metal_parity_and_keep() {
         check(snap_u16(kept_k[size_t(l)]) == host_k[size_t(l)], "q4df_restore_leaves_kept_intact_k");
         check(snap_u16(kept_v[size_t(l)]) == host_v[size_t(l)], "q4df_restore_leaves_kept_intact_v");
     }
+}
+
+// End-to-end Qwen4 regression (#469): deferred GDN accept -> MLX fallback verify (n=17 > 16) -> partial accept
+// (prefix and tree), plus stage_tap disabling deferral and full-attention kv_len staying exact against plain decoding.
+static void test_q4d_deferred_mlx_fallback() {
+    if (!m5_matrix_unit()) return;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("q4_test_469_" + std::to_string(int(::getpid())));
+    struct DirGuard {
+        fs::path p;
+        ~DirGuard() { std::error_code ec; fs::remove_all(p, ec); }
+    } guard{dir};
+    fs::create_directories(dir);
+
+    const int H = 512, hc = 4, hc_low = 128, heads = 4, kvheads = 2, hd = 256;
+    const int kh = 2, vh = 4, dk = 128, dv = 128, conv = 4, E = 4, topk = 2, ff = 64, V = 64, g = 64;
+    const int gdn_w = (2 * kh + vh) * dk;
+    {
+        std::ofstream cf(dir / "config.json");
+        cf << "{"
+           << "\"architectures\":[\"Qwen4MoeForConditionalGeneration\"],"
+           << "\"num_hidden_layers\":2,\"hidden_size\":" << H << ",\"num_attention_heads\":" << heads
+           << ",\"num_key_value_heads\":" << kvheads << ",\"head_dim\":" << hd
+           << ",\"num_experts\":" << E << ",\"num_experts_per_tok\":" << topk
+           << ",\"moe_intermediate_size\":" << ff << ",\"shared_expert_intermediate_size\":" << ff
+           << ",\"hc_count\":" << hc << ",\"hc_lowrank\":" << hc_low
+           << ",\"linear_num_key_heads\":" << kh << ",\"linear_num_value_heads\":" << vh
+           << ",\"linear_key_head_dim\":" << dk << ",\"linear_value_head_dim\":" << dv
+           << ",\"linear_conv_kernel_dim\":" << conv << ",\"eos_token_id\":1,\"rms_norm_eps\":1e-6"
+           << ",\"rope_parameters\":{\"rope_theta\":10000000.0,\"partial_rotary_factor\":0.25}"
+           << ",\"vocab_size\":" << V << ",\"full_attention_interval\":2"
+           << ",\"layer_types\":[\"linear_attention\",\"full_attention\"]"
+           << ",\"quantization\":{\"group_size\":" << g << ",\"bits\":4,\"mode\":\"affine\"}"
+           << "}\n";
+    }
+
+    std::unordered_map<std::string, mx::array> tensors;
+    uint32_t rng = 0x469u;
+    auto mk_bf16 = [&](mx::Shape sh, float scale) {
+        size_t n = 1; for (int d : sh) n *= size_t(d);
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            v[i] = (float(int32_t(rng >> 8)) / float(1 << 23)) * scale;
+        }
+        auto a = mx::astype(mx::array(v.data(), sh, mx::float32), mx::bfloat16);
+        mx::eval(a);
+        return a;
+    };
+    auto add_q4 = [&](const std::string& pfx, mx::Shape sh, float scale = 0.15f) {
+        auto q = mx::quantize(mk_bf16(sh, scale), g, 4, "affine");
+        mx::eval(q);
+        tensors.emplace(pfx + ".weight", q[0]);
+        tensors.emplace(pfx + ".scales", q[1]);
+        tensors.emplace(pfx + ".biases", q[2]);
+    };
+    add_q4("model.embed_tokens", {V, H}, 0.25f);
+    add_q4("lm_head", {V, H}, 0.25f);
+    add_q4("model.hyper_connection_mixer.input_mix_weight_down", {hc_low, hc * H});
+    add_q4("model.hyper_connection_mixer.input_mix_weight_up", {hc * H, hc_low});
+    tensors.emplace("model.hyper_connection_mixer.hc_norm.weight", mx::ones({hc * H}, mx::bfloat16));
+    for (int l = 0; l < 2; ++l) {
+        const std::string s = "model.layers." + std::to_string(l) + ".";
+        tensors.emplace(s + "attn_hyper_connection.hc_norm.weight", mx::ones({hc * H}, mx::bfloat16));
+        tensors.emplace(s + "mlp_hyper_connection.hc_norm.weight", mx::ones({hc * H}, mx::bfloat16));
+        add_q4(s + "attn_hyper_connection.input_mix_weight_down", {hc_low, hc * H});
+        add_q4(s + "attn_hyper_connection.input_mix_weight_up", {hc * H, hc_low});
+        add_q4(s + "attn_hyper_connection.block_inject_weight", {hc, hc * H});
+        add_q4(s + "mlp_hyper_connection.input_mix_weight_down", {hc_low, hc * H});
+        add_q4(s + "mlp_hyper_connection.input_mix_weight_up", {hc * H, hc_low});
+        add_q4(s + "mlp_hyper_connection.block_inject_weight", {hc, hc * H});
+        add_q4(s + "mlp.gate", {E, H});
+        add_q4(s + "mlp.shared_expert_gate", {1, H});
+        add_q4(s + "mlp.shared_expert.gate_proj", {ff, H});
+        add_q4(s + "mlp.shared_expert.up_proj", {ff, H});
+        add_q4(s + "mlp.shared_expert.down_proj", {H, ff});
+        add_q4(s + "mlp.switch_mlp.gate_proj", {E, ff, H});
+        add_q4(s + "mlp.switch_mlp.up_proj", {E, ff, H});
+        add_q4(s + "mlp.switch_mlp.down_proj", {E, H, ff});
+        if (l == 0) {
+            const std::string la = s + "linear_attn.";
+            add_q4(la + "in_proj_qkv", {gdn_w, H});
+            add_q4(la + "in_proj_z", {vh * dv, H});
+            add_q4(la + "in_proj_a", {vh, H});
+            add_q4(la + "in_proj_b", {vh, H});
+            add_q4(la + "out_proj", {H, vh * dv});
+            tensors.emplace(la + "conv1d.weight", mk_bf16({gdn_w, 1, conv}, 0.2f));
+            tensors.emplace(la + "A_log", mx::full({vh}, -1.0f, mx::bfloat16));
+            tensors.emplace(la + "dt_bias", mx::zeros({vh}, mx::bfloat16));
+            tensors.emplace(la + "norm.weight", mx::ones({dv}, mx::bfloat16));
+        } else {
+            const std::string sa = s + "self_attn.";
+            add_q4(sa + "q_proj", {heads * 2 * hd, H});
+            add_q4(sa + "k_proj", {kvheads * hd, H});
+            add_q4(sa + "v_proj", {kvheads * hd, H});
+            add_q4(sa + "o_proj", {H, heads * hd});
+            tensors.emplace(sa + "q_norm.weight", mx::ones({hd}, mx::bfloat16));
+            tensors.emplace(sa + "k_norm.weight", mx::ones({hd}, mx::bfloat16));
+        }
+    }
+    mx::save_safetensors((dir / "model.safetensors").string(), tensors, {});
+
+    Qwen4 m(dir.string(), 256);
+    Qwen4 ref(dir.string(), 256);
+    m.qsa_from(64);
+    ref.qsa_from(64);
+    // Reference: plain 1-token-at-a-time decode over the accepted token sequence.
+    // With qsa_from(64): pos=73, n=6 stays below ex_bound=64 (Metal decode); after accepting 3 -> pos=76,
+    // n=6 crosses ex_low=0 < 64 <= ex_bound=64, triggering the exact production MLX fallback boundary.
+    std::vector<uint32_t> pfx(73);
+    for (size_t i = 0; i < pfx.size(); ++i) pfx[i] = uint32_t((i * 7 + 3) % V);
+    const std::vector<uint32_t> b1{3, 7, 11, 15, 19, 23};  // Metal verify at pos=73; accept 3 -> pos=76
+    const std::vector<uint32_t> b2{4, 8, 12, 16, 20, 24};  // MLX fallback verify crossing qsa_from=64; accept 3 -> pos=79
+    const uint32_t probe_tok = 31;
+
+    std::vector<uint32_t> accepted_seq = pfx;
+    accepted_seq.insert(accepted_seq.end(), b1.begin(), b1.begin() + 3);
+    accepted_seq.insert(accepted_seq.end(), b2.begin(), b2.begin() + 3);
+    accepted_seq.push_back(probe_tok);
+    mx::array ref_lg(0.0f);
+    for (uint32_t t : accepted_seq) ref_lg = ref.forward(std::span<const uint32_t>(&t, 1));
+    mx::eval(ref_lg);
+
+    // 1) Deferred accept -> MLX fallback verify (crossing qsa_from) -> partial accept -> logits must match plain decode
+    try {
+        m.forward(pfx);
+        Qwen4::Verification v1, v2;
+        mx::eval(m.verify(b1, v1));
+        m.accept_prefix(v1, 3);  // defers GDN replay on layer 0, sets kv_len=76 on layer 1
+        mx::eval(m.verify(b2, v2));  // crosses qsa_from=64 -> MLX fallback -> materializes pending GDN + keeps kv_len=76 + records state_before
+        m.accept_prefix(v2, 3);  // partial accept: threw "invalid compact GDN initial state" before #469 fix
+        auto got_lg = m.forward(std::span<const uint32_t>(&probe_tok, 1));
+        mx::eval(got_lg);
+        auto err = mx::max(mx::abs(mx::subtract(mx::reshape(got_lg, {V}), mx::reshape(ref_lg, {V}))));
+        mx::eval(err);
+        const float e = err.item<float>();
+        std::printf("deferred_mlx_fallback prefix max_abs=%.6f pos=%d\n", e, m.position());
+        check(m.position() == int(accepted_seq.size()), "def_mlx_fb_pos");
+        check(e < 2e-2f, "def_mlx_fb_logits_match");
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "deferred_mlx_fallback threw: %s\n", ex.what());
+        check(false, "def_mlx_fb_no_throw");
+    }
+
+    // 2) Same sequence with stage_tap active (must not defer GDN while tapping, then partial accept must succeed)
+    m.reset();
+    int tap_hits = 0;
+    m.set_stage_tap([&](int, const char*, const mx::array&) { ++tap_hits; });
+    try {
+        m.forward(std::span<const uint32_t>(pfx.data(), 8));
+        Qwen4::Verification v1, v2;
+        mx::eval(m.verify(b1, v1));
+        m.accept_prefix(v1, 3);
+        mx::eval(m.verify(b2, v2));
+        m.accept_prefix(v2, 4);
+        check(tap_hits > 0 && m.position() == 15, "def_mlx_fb_stage_tap");
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "deferred_mlx_fallback stage_tap threw: %s\n", ex.what());
+        check(false, "def_mlx_fb_stage_tap_no_throw");
+    }
+    m.set_stage_tap(nullptr);
 }
