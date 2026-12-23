@@ -158,17 +158,17 @@ covered are in [Supported models](docs/SUPPORTED.md).
 <tbody>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/qwen.svg" width="20" height="20" alt="">&nbsp;<strong>Qwen4-35B-A3B</strong></td>
-  <td><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF">Unsloth GGUF</a> (UD-IQ4_XS), TQ_XS, <a href="docs/models/qwen4exp-fitq.md">FITQ</a>, MLX MXFP4</td>
+  <td><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF">Unsloth GGUF</a> (UD-IQ4_XS), TQ_XS, <a href="docs/models/qwen4exp-fitq.md">FITQ</a>, MLX MXFP4 (<a href="docs/models/qwen4-35b-a3b.md">guide</a>)</td>
   <td align="center">✓<sup>V</sup></td><td></td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td></td>
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/qwen.svg" width="20" height="20" alt="">&nbsp;<strong>Qwen3.8-27B</strong><br><sub>and fine-tunes</sub></td>
-  <td><a href="https://huggingface.co/YTan2000/Qwen3.8-27B-TQ">TQ files</a>, K-quant and IQ GGUFs, EXL3, <a href="docs/guides/mac.md">MLX 4-bit</a></td>
+  <td><a href="https://huggingface.co/YTan2000/Qwen3.8-27B-TQ">TQ files</a>, K-quant and IQ GGUFs, EXL3, <a href="docs/guides/mac.md">MLX 4-bit</a> (<a href="docs/models/qwen3.8-27b.md">guide</a>)</td>
   <td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td></td><td></td>
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/qwen.svg" width="20" height="20" alt="">&nbsp;<strong>Qwen3.8-Flash-Next</strong><br><sub>125B MoE</sub></td>
-  <td><a href="https://huggingface.co/YTan2000/Qwen3.8-Flash-Next-tqLLM">tqLLM files</a>, public IQ3_S / Q2_0 GGUF, Unsloth GGUFs, NVFP4 experts</td>
+  <td><a href="https://huggingface.co/YTan2000/Qwen3.8-Flash-Next-tqLLM">tqLLM files</a>, public IQ3_S / Q2_0 GGUF, Unsloth GGUFs, NVFP4 experts (<a href="docs/models/qwen3.8-flash-next.md">guide</a>)</td>
   <td align="center">✓</td><td></td><td></td><td align="center">✓</td><td></td><td></td>
 </tr>
 <tr>
@@ -203,22 +203,22 @@ covered are in [Supported models](docs/SUPPORTED.md).
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/gemma.svg" width="20" height="20" alt="">&nbsp;<strong>Gemma 4 E4B / E2B</strong></td>
-  <td>GGUF (Q8_0 tested)</td>
+  <td>GGUF (Q8_0 tested) (<a href="docs/models/gemma4.md">guide</a>)</td>
   <td align="center">✓</td><td></td><td></td><td></td><td></td><td></td>
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/nvidia.svg" width="20" height="20" alt="">&nbsp;<strong>Nemotron-H</strong><br><sub>Nemotron-3-Nano-30B-A3B</sub></td>
-  <td>GGUF (Q4_K_M tested)</td>
+  <td>GGUF (Q4_K_M tested) (<a href="docs/models/nemotron-h.md">guide</a>)</td>
   <td align="center">✓</td><td></td><td></td><td align="center">✓</td><td></td><td></td>
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/zhipu.svg" width="20" height="20" alt="">&nbsp;<strong>GLM-5.3-Flash</strong></td>
-  <td>GSQ GGUF, EXL3 folder (<a href="docs/guides/gb10-big-moe.md">guide</a>)</td>
+  <td>GSQ GGUF (<a href="docs/models/glm-5.3-flash.md">guide</a>)</td>
   <td></td><td></td><td></td><td align="center">✓</td><td></td><td></td>
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/minimax.svg" width="20" height="20" alt="">&nbsp;<strong>MiniMax-M3.1-Flash</strong></td>
-  <td>GSQ GGUF, EXL3 folder (<a href="docs/guides/gb10-big-moe.md">guide</a>)</td>
+  <td>EXL3 folder (<a href="docs/models/minimax-m3.1-flash.md">guide</a>)</td>
   <td></td><td></td><td></td><td align="center">✓</td><td></td><td></td>
 </tr>
 <tr>

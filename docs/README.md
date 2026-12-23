@@ -6,6 +6,7 @@
 |---|---|
 | Install, Docker, native build and tokenizer conversion | [Quick start](guides/quickstart.md) |
 | Which models and files load, on which hardware, and their memory use | [Supported models](SUPPORTED.md) |
+| Files, commands and limits per model | [Qwen4-35B-A3B](models/qwen4-35b-a3b.md), [Qwen3.8 / 3.6 / 3.5 27B](models/qwen3.8-27b.md), [Qwen3.8-Flash-Next](models/qwen3.8-flash-next.md), [GLM-5.3-Flash](models/glm-5.3-flash.md), [MiniMax-M3.1-Flash](models/minimax-m3.1-flash.md), [Gemma 4](models/gemma4.md), [Nemotron-H](models/nemotron-h.md); others in [Supported models](SUPPORTED.md) |
 | Pick the model and flags for your GPU, with measured speeds | [Choose a setup](guides/choose-your-setup.md) |
 | Observe prefill, decode and hardware on the API port | [Runtime monitor](MONITOR.md) |
 | Follow a recorded monitor walkthrough | [Monitor demo](demos/monitor/README.md) |
