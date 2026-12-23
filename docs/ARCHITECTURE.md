@@ -44,7 +44,7 @@ is [AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
 | `src/formats/kv/qsa_select.cuh`, `kv_qsa.cuh` | attention with a trained indexer: block scores, top-k, gather, selected attention. The model gives a shape and indexer weights | qwen4exp; muse (selection and row gather) | `qsa_rules`, `qsa_*`, `qwen4exp_qsa`, `muse-gpu` |
 | `src/kv/kv_store.hpp` | K/V of a new engine: device and host tiers, paged pool | ds41, glm5next, nemochonk, qwen35; qwen4exp uses its `KvMemory` | `kv_store`, `kv_host`, `kv_compact` |
 | `src/spec/token_sampling.hpp`, `gumbel_gpu.hpp` | sampling from the head's top 16; `gumbel_gpu` draws from the whole vocabulary on the GPU | most engines; `gumbel_gpu`: ds41, nemochonk | `sampling`, `gumbel_gpu` |
-| `src/spec/spec_runner.hpp` | a decode step drafts and verifies: stop rules, draft budget, the walk along the accepted drafts, output, position, statistics. The engine gives a `SpecRule` and hooks (draft, verify, commit); a batched step uses the parts per slot | muse, nemochonk | `spec-runner` |
+| `src/spec/spec_runner.hpp` | a decode step drafts and verifies: stop rules, draft budget, the walk along the accepted drafts, output, position, statistics. The engine gives a `SpecRule` and hooks (draft, verify, commit); a batched step uses the parts per slot | ds41, muse, nemochonk | `spec-runner` |
 | `src/spec/dflash2_drafter.hpp`, `suffix_copy.hpp`, `spec_depth_policy.hpp` | a DFlash2 drafter; drafts copied from the context; how many tokens to draft | drafter: glm5next, muse, qwen4exp; copy: ds41, Inkling-2, nemochonk, qwen35, Metal; depth: ds41, glm5next, Inkling-2 | drafter: its kernels in `dflash` and `dflash-tree`, the class only through the engines; copy: `suffix-copy`; depth: `inkling2-spec-policy`, `ds41-plan` |
 
 ### Tests per engine
@@ -81,7 +81,8 @@ Kernels that belong to one architecture are not waiting to be shared:
 - Attention: one kernel per K/V layout.
 - Recurrences: Gated DeltaNet (Qwen), KDA (GLM), Mamba-2 (Nemotron-H) and GDP (NemoChonk) are different functions.
 - RoPE, norms and SwiGLU fused into a model's own kernels: rounding and reduction order differ, so the bits do.
-- The speculative loops of ds41 and nemochonk look alike, but end-of-sequence order, rank exchange and rollback differ.
+- Around the shared speculative step (`spec_runner.hpp`): which drafter runs and how deep, the exchange of drafts between
+  ranks, the verify forward and the rollback of the state.
 
 ### Not shared yet
 
