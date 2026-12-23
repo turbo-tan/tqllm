@@ -1295,12 +1295,23 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     const size_t n_banked = size_t(std::count_if(slot_bytes.begin(), slot_bytes.end(), [](size_t b) { return b != 0; }));
     const size_t padding = n_banked * kExpertBankMaxPadding + lazy_vram_reserve;
 
-    size_t max_slot_b = 0, total_all_experts_b = 0;
-    for (size_t sb : slot_bytes) {
+    // total_all_experts_b: in the RAM tier (every block the widest expert's size); bank_all_experts_b: in full banks
+    size_t max_slot_b = 0, total_all_experts_b = 0, bank_all_experts_b = 0, min_bank = 0;
+    moe_bank.assign(slot_bytes.size(), {});
+    for (size_t mi = 0; mi < slot_bytes.size(); ++mi) {
+        const size_t sb = slot_bytes[mi];
         if (!sb) continue;
+        const auto & up = (*projs)[mi][1], & dn = (*projs)[mi][2];
+        moe_bank[mi].slot = sb;
+        if (!up.aux_stride && !dn.aux_stride)
+            moe_bank[mi].sized = nemochonk_sized_slots(g.tensors.at(up.name), g.tensors.at(dn.name), up.stride, dn.stride,
+                                                       cfg.n_expert, cfg.n_expert_used);
         max_slot_b = std::max(max_slot_b, sb);
         total_all_experts_b += sb * size_t(cfg.n_expert);
+        bank_all_experts_b += moe_bank[mi].at(cfg.n_expert);
+        min_bank += moe_bank[mi].at(cfg.n_expert_used);
     }
+    const auto in_host_bytes = [=](size_t vram) { return size_t(nemochonk_vram_in_host_bytes(vram, bank_all_experts_b, total_all_experts_b)); };
     moe_slot_bytes = slot_bytes;
     max_moe_slot_bytes = max_slot_b;
     host_tier_total_experts_b = total_all_experts_b;
@@ -1354,7 +1365,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                    : (free_vram > keep_free + padding + lazy_kv_unmapped_b
                           ? free_vram - keep_free - padding - lazy_kv_unmapped_b
                           : 0);
-    const bool likely_partial = avail_for_bank_full < total_all_experts_b;
+    const bool likely_partial = avail_for_bank_full < bank_all_experts_b;
     size_t tier_chunk_b = std::min(kNemoChonkHostTierChunk,
                                    std::max(size_t(16) << 20, total_all_experts_b));
     // Eliminate dead tail bytes per elastic chunk when all banked layers share one expert slot size
@@ -1403,7 +1414,6 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     // Reserve 16 MiB post-plan CUDA allocator/stream slack so bank/CPU-lane/scratch allocations below
     // never push device_free_bytes() - planned_exp below keep_free and trigger false --fit retries.
     constexpr size_t kPostPlanVramSlack = size_t(16) << 20;
-    const size_t min_bank = slot_total * size_t(cfg.n_expert_used);
     const int cpu_threads = HostTierCpuExec::default_threads();
     HostTierCpuWidths padded_widths;  // over every padded layer: one CPU timing for the model, not one per layer
     {
@@ -1451,7 +1461,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     if (!coherent && tier_ok && likely_partial && slot_total >= (size_t(1) << 20) && max_slot_b > 0) {
         const size_t min_bytes = min_total_blocks * max_slot_b;
         double rank_tier_w = 0.0, total_tier_w = 0.0;
-        host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, avail_for_bank_full, local_ranks,
+        host_tier_deficit_weights(total_all_experts_b, model_all_experts_b, in_host_bytes(avail_for_bank_full), local_ranks,
                                   rank_tier_w, total_tier_w);
         const bool mtp_distinct_cls =
             mtp_enabled && cfg.has_mtp && mtp_slot_b > 0 && first_trunk_slot_b > 0 && mtp_slot_b != first_trunk_slot_b;
@@ -1484,7 +1494,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         }
         size_t tier_rank_b = total_all_experts_b;
         if (!high_ht_cap && local_ranks == 1) {
-            const size_t est_bank_b = std::min(avail_for_bank_full, total_all_experts_b);
+            const size_t est_bank_b = std::min(in_host_bytes(avail_for_bank_full), total_all_experts_b);
             tier_rank_b = std::min(
                 total_all_experts_b,
                 std::max(min_bytes,
@@ -1520,7 +1530,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             const bool est_nvme_spill =
                 likely_partial &&
                 (ht_plan.want_bytes > 0
-                     ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, est_floor_budget)
+                     ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, in_host_bytes(est_floor_budget))
                      : (model_all_experts_b > host_avail));
             if (all_col_down && est_nvme_spill && transient_slots >= 2) {
                 // Sparse col-major decode under NVMe spill uses 0 transient scratch slots; borrow them transiently
@@ -1573,15 +1583,15 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             likely_partial &&
             (model_exceeds_ram ||
              (ht_plan.want_bytes > 0
-                  ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, floor_budget)
+                  ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, in_host_bytes(floor_budget))
                   : (model_all_experts_b > host_avail)));
         spread[size_t(mtp.layer.moe_idx)] = nemochonk_mtp_vram_spread(expect_nvme_spill);
     }
     moe_vram_spread = spread;
     host_tier_vram_overhead_b = ht_plan.vram_overhead;
-    const auto plan = expert_layer_slots(budget, slot_bytes, spread, cfg.n_expert_used, cfg.n_expert);
+    const auto plan = expert_layer_slots(budget, moe_bank, spread, cfg.n_expert_used, cfg.n_expert);
     const auto floor_plan = (lazy_kv_unmapped_b > 0 && floor_budget < budget)
-                                ? expert_layer_slots(floor_budget, slot_bytes, spread, cfg.n_expert_used, cfg.n_expert)
+                                ? expert_layer_slots(floor_budget, moe_bank, spread, cfg.n_expert_used, cfg.n_expert)
                                 : plan;
     moe_floor_slots = floor_plan.slots;
     int min_floor = cfg.n_expert;
@@ -1592,14 +1602,15 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     // Charge lazy/unallocated VRAM in planned_exp, guaranteeing full-context fit even when lazy KV or
     // down_trans_dev allocates after setup_experts().
     size_t planned_exp = std::max(plan.bytes, floor_plan.bytes + lazy_kv_unmapped_b) + padding + down_trans_vram;
-    host_tier_vram_bank_b = floor_plan.bytes;
+    host_tier_vram_bank_b = 0;  // in the RAM tier's unit, as current_vram_bank_bytes()
+    for (size_t mi = 0; mi < slot_bytes.size(); ++mi) host_tier_vram_bank_b += slot_bytes[mi] * size_t(floor_plan.slots[mi]);
     const int max_slots = *std::max_element(plan.slots.begin(), plan.slots.end());
 
     bool any_partial = false;
     size_t max_layer_bank_b = 0;
     for (size_t mi = 0; mi < slot_bytes.size(); ++mi) {
         if (slot_bytes[mi] && (plan.slots[mi] < cfg.n_expert || floor_plan.slots[mi] < cfg.n_expert)) any_partial = true;
-        max_layer_bank_b = std::max(max_layer_bank_b, slot_bytes[mi] * size_t(plan.slots[mi]));
+        max_layer_bank_b = std::max(max_layer_bank_b, moe_bank[mi].at(plan.slots[mi]));
     }
     any_partial_moe = any_partial;
     if (tier_ok && any_partial) {
@@ -1646,9 +1657,11 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     auto caps = plan.slots;
     for (int & cap : caps) cap = std::max(cap, 1);
     bank->set_layer_slots(caps);
-    for (int mi = 0; mi < n_local_moe; ++mi)
+    for (int mi = 0; mi < n_local_moe; ++mi) {
         for (int p = 1; p < 3; ++p)
             if (const auto & lay = (*projs)[size_t(mi)][size_t(p)].slice_layouts) bank->set_expert_layouts(mi, p, lay);
+        if (moe_bank[size_t(mi)].sized) bank->set_sized_slots(mi, moe_bank[size_t(mi)].sized);
+    }
     if (dsa_kv.lazy() || dsa_ik_kv.lazy()) {
         auto floor_caps = floor_plan.slots;
         for (int & fc : floor_caps) fc = std::max(fc, 1);

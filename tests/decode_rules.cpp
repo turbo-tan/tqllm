@@ -187,6 +187,18 @@ int main() {
     check(batched_dflash_fits_after_banks(3005, 1052, 352, 584) &&
           !batched_dflash_fits_after_banks(2701, 1646, 576, 628),
           "batched DFlash2 stays on when post-bank free VRAM covers keep + arena + drafter and drops otherwise");
+    check(split_keep_batched_dflash({1, 1}) && !split_keep_batched_dflash({1, 0}) &&
+          !split_keep_batched_dflash({0, 1}) && !split_keep_batched_dflash({}),
+          "split_keep_batched_dflash requires every rank to agree");
+    check(!qsa_use_host_gather(true, 4, true, false, false, 4) &&
+          qsa_use_host_gather(true, 4, true, false, false, 1) &&
+          qsa_use_host_gather(true, 4, false, false, false, 4) &&
+          !qsa_use_host_gather(false, 4, true, false, false, 1),
+          "qsa_use_host_gather disables shared row cache in multi-sequence d_pos steps");
+    check(!should_load_dflash(4, true, false, true, true, false, false, true) &&
+          should_load_dflash(4, true, false, true, true, false, false, false) &&
+          should_load_dflash(1, true, false, true, true, false, false, true),
+          "multi-slot skips auto DFlash2 when --mmproj is active so images stay served");
     check(decode_arena_row_mb(size_t(24) << 30, 34) == 14 &&
           decode_arena_row_mb(size_t(16) << 30, 34) == 14 &&
           decode_arena_row_mb(size_t(48) << 30, 34) == 34 &&

@@ -733,6 +733,7 @@ int main(int argc, char ** argv) {
             std::cerr << "tqserve: vision encoder " << mmproj << " (" << vis.enc->min_tokens() << ".." << vis.enc->max_tokens()
                       << " tokens per image)\n";
         }
+        engine.has_mmproj = !mmproj.empty();
 #endif
 #if defined(__GLIBC__)
         // loading allocates and frees ~17 GB of large host buffers per load (tensor reads, repacks): by default each comes
@@ -831,7 +832,8 @@ int main(int argc, char ** argv) {
                 std::cerr << "tqserve: tqSense embedding modes: the memory fit keeps " << mb << " MiB more free for them\n";
             }
         }
-        const auto model_ptr = std::make_unique<tqllm::Model>(model_path, tokenizer_path, context / np, int(np), engine);
+        const uint32_t per_slot_context = engine.kv_unified ? context : context / np;
+        const auto model_ptr = std::make_unique<tqllm::Model>(model_path, tokenizer_path, per_slot_context, int(np), engine);
 #if TQLLM_WITH_CUDA
         if (vis.enc && uint32_t(vis.enc->embd()) != model_ptr->hidden_size())
             throw std::runtime_error("--mmproj output width " + std::to_string(vis.enc->embd()) +
@@ -1142,7 +1144,7 @@ int main(int argc, char ** argv) {
         tqserve::before_context_lost_exit() = &tqserve::ServerLease::unlink_active_async_safe;
         if (tqserve::server_lease_host_eligible(host)) {
             std::string lease_err;
-            const uint32_t requested_slot_ctx = std::max<uint32_t>(1u, context / np);
+            const uint32_t requested_slot_ctx = std::max<uint32_t>(1u, engine.kv_unified ? context : context / np);
             const uint32_t active_slot_ctx = std::max<uint32_t>(1u, slot_context);
             const tqserve::ServerLeaseInfo lease_info{
                 tqllm::os::process_id(), host, port, name, requested_slot_ctx, active_slot_ctx,

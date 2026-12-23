@@ -355,7 +355,8 @@ bool NemoChonkCuda::run_cpu_lane_misses(int mi, int n, const std::vector<int> & 
     std::vector<int> uniq_gpu = gpu_ids;
     std::sort(uniq_gpu.begin(), uniq_gpu.end());
     const int n_uniq_gpu = int(std::unique(uniq_gpu.begin(), uniq_gpu.end()) - uniq_gpu.begin());
-    if (n_uniq_gpu > bank->slots(mi)) return false;
+    uniq_gpu.resize(size_t(n_uniq_gpu));
+    if (n_uniq_gpu > bank->slots(mi) || bank->fit_prefix(mi, uniq_gpu, 0, uniq_gpu.size()) < uniq_gpu.size()) return false;
 
     const bool prof_dec = !is_prefill && debug_on("profile");
     using PClock = std::chrono::steady_clock;
@@ -1133,8 +1134,8 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                         : cold_wave;
                     int eff_cold_wave = std::max(1, std::min(cold_wave, avail_blocks));
                     if (host_tier_scan_bypass) eff_cold_wave = std::min(eff_cold_wave, 8);
-                    for (size_t off = 0; did_res_first && off < lot_cold_ids.size(); off += size_t(eff_cold_wave)) {
-                        const size_t cnt = std::min(size_t(eff_cold_wave), lot_cold_ids.size() - off);
+                    for (size_t off = 0, cnt = 0; did_res_first && off < lot_cold_ids.size(); off += cnt) {
+                        cnt = bank->fit_prefix(mi, lot_cold_ids, off, size_t(eff_cold_wave));
                         std::vector<int> batch(lot_cold_ids.begin() + ptrdiff_t(off),
                                                lot_cold_ids.begin() + ptrdiff_t(off + cnt));
                         if (!run_expert_lot(batch, protect_scan)) did_res_first = false;
@@ -1156,7 +1157,9 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                 }
 
                 if (!did_res_first) {
-                    const auto waves = stacked_expert_waves(host_ids, K, wave_slots);
+                    const auto waves = stacked_expert_waves(host_ids, K, wave_slots, [&](const std::vector<int> & ids) {
+                        return bank->fit_prefix(mi, ids, 0, ids.size()) == ids.size();
+                    });
                     for (size_t wi = 0; wi < waves.size(); ++wi) {
                         const auto & wave = waves[wi];
                         const int first = wave.first;

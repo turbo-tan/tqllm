@@ -31,6 +31,9 @@ struct Mat {
     const void * meta = nullptr;          // optional device header, shared by row slices
     uint32_t layout = 0;                  // optional format-specific host launch information
     const uint8_t * slot_layouts = nullptr;  // host, bank of padded slots: what each slot holds (GgufTensor::slice_layouts)
+    // Padded slots of their own size (src/experts/sized_slots.hpp): byte offset of each slot, `layout` the widest slot.
+    // `meta` is the same table on the device. Null: slot * layout.
+    const uint64_t * slot_offsets = nullptr;
 };
 
 enum class A8OutMode : uint8_t { F32, BF16, BF16AsF32, F16FromBf16 };
@@ -292,6 +295,8 @@ struct WeightFormat {
     virtual void warm_expert_bank(int /*rows*/, int /*cols*/, size_t /*slot_bytes*/) const {}
     // Padded slots (GgufTensor::slot_bytes): the kernels run a slot of this layout.
     virtual bool expert_layout_supported(uint8_t /*layout*/) const { return false; }
+    // Bytes of a padded slot just large enough for an expert of this layout; 0: the format has none.
+    virtual size_t expert_layout_bytes(int /*rows*/, int /*cols*/, uint8_t /*layout*/) const { return 0; }
     // Throws when a kernel that finished found a padded slot whose content was not what the launch needed. Host-only.
     virtual void check_expert_slots() const {}
     // Row blocks of a composite matrix (non-null only for composite_format); each is a matrix of its own format.

@@ -599,7 +599,9 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
                 const int reach = pos + q0 + nb;
                 const bool host_in_reach = any_host_kv && !(carry->k->range_on_device(k_row_bytes, 0, reach) &&
                                                             carry->v->range_on_device(v_row_bytes, 0, reach));
-                const bool want_gather = any_host_kv && (nb < 32 || (!d_pos && !d_par && tqllm::flashnext::prefill_gathers(host_in_reach)));
+                const bool want_gather = tqllm::flashnext::qsa_use_host_gather(
+                    any_host_kv, nb, d_pos != nullptr, d_par != nullptr,
+                    tqllm::flashnext::prefill_gathers(host_in_reach), checkpoint.rt.block_seqs);
                 // made whenever missing, outside graph capture: a VMM buffer's unwritten tail starts on the host, so a
                 // device-position step (DFlash2 tree verify) can reach here before kv_to_host made one (null gather:
                 // segfault on TrueTok agentic, 3090, UD-IQ4_XS + DFlash2); a capture makes its gathers first (fn_step).

@@ -190,8 +190,9 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
     const bool small_1slot = slots_.size() == 1 && tot_dev && tot_dev <= (size_t(17) << 30);
     const int min_decode_mb = small_1slot ? (f.drafts == 0 && f.dflash.empty() ? 96 : 128) : 256;
     const int decode_row_mb = tqllm::flashnext::decode_arena_row_mb(tot_dev, kArenaRowMb);
-    f.arena_decode = std::getenv("TQFN_ARENA_MB") ? f.arena.size : std::min(f.arena.size, size_t(std::max(min_decode_mb,
-                     slots_.size() > 1 ? decode_row_mb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0)) << 20);
+    const int decode_mb = (options.kv_unified && slots_.size() > 1) ? 160
+        : std::max(min_decode_mb, slots_.size() > 1 ? decode_row_mb * std::min(kArenaRowsMax, int(slots_.size()) * (f.drafts + 1)) + 128 : 0);
+    f.arena_decode = std::getenv("TQFN_ARENA_MB") ? f.arena.size : std::min(f.arena.size, size_t(decode_mb) << 20);
     f.arg_store = {"tqserve", "-"}; for (const auto & g : f.ggufs) f.arg_store.push_back(g);
     if (!f.mtp.empty()) { f.arg_store.push_back("--mtp"); f.arg_store.push_back(f.mtp); }
     if (f.gsq_rco) f.arg_store.push_back("--gsq-rco");
@@ -753,12 +754,18 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
             pre_banks_full += size_t(f.packed.block[l]) * size_t(c.experts);
     std::error_code dflash_ec;
     const size_t dflash_est = f.dflash.empty() ? 0 : size_t(std::filesystem::file_size(f.dflash, dflash_ec));
-    const bool pre_resident = (f.slots >= c.experts) ||
+    const size_t pre_keep = (slots_.size() > 1 ? f.arena_decode : 0) + tqllm::flashnext::small_card_auto_keep_bytes(true);
+    bool pre_resident = (f.slots >= c.experts) ||
         (f.slots_auto && f.packed.layers &&
-         tqllm::device_free_bytes() > pre_banks_full + dflash_est +
-                                          tqllm::flashnext::small_card_auto_keep_bytes(true));
+         tqllm::device_free_bytes() > pre_banks_full + dflash_est + pre_keep);
+    if (run.split) {
+        int load_vote = pre_resident ? 1 : 0;
+        DecodeModel::split_min(*run.split, &load_vote);
+        pre_resident = load_vote != 0;
+    }
     if (tqllm::flashnext::should_load_dflash(int(slots_.size()), !f.dflash.empty(), bool(f.mtp_cache),
-                                             pre_resident, f.slots_auto, checkpoint.run.unified_memory, volta_small)) {
+                                             pre_resident, f.slots_auto, checkpoint.run.unified_memory,
+                                             volta_small, options.has_mmproj)) {
         PersistentAlloc keep;
         const int dvocab = checkpoint.draft_vocab_size();
         const uint32_t * dmap = checkpoint.draft_vocab_device();
@@ -855,6 +862,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         r.kv_host_keep = fn_kv_host_keep(checkpoint);
         r.sequences = slots_.size(); r.small_card = run.small_card; r.caching = caching(); r.manifest_drafts = f.drafts;
         r.dflash = f.drafter != nullptr;
+        r.kv_unified = run.kv_unified;
         r.pool_rows = cpu_pool_rows_now(); return r;
     };
     auto context_keep = [&] {
@@ -955,33 +963,46 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                                            : "CPU expert pool",
                                            mtp_slots, tqllm::flashnext::default_kv_host_keep(run.small_card, std::getenv("TQFN_KV_HOST_KEEP")),
                                            need >> 20);
-          size_t extra = 0;  // what rebuilding the banks takes beyond the slots themselves (measured, not estimated)
-          for (int round = 0; round < 3; ++round) {
-              for (int l = 0; l < c.layers; ++l) f.cache->release_bank(l);
-              { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
-              const size_t fr = tqllm::device_free_bytes();
-              f.slots = tqllm::auto_expert_slots(fr, need + extra, per, c.experts);
-              f.cache->set_layer_slots(std::vector<int>(size_t(c.layers), f.slots)); ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
-              { auto again = warm.step(ids); ck(cudaDeviceSynchronize()); }  // the banks again, at the new size
-              const size_t after = tqllm::device_free_bytes();
-              std::fprintf(stderr, "tqllm: expert slots auto: %.0f MB free without banks, %.0f MB kept, %.1f MB per slot -> %d slots/layer, %.0f MB free after\n",
-                           fr / 1048576.0, (need + extra) / 1048576.0, per / 1048576.0, f.slots, after / 1048576.0);
-              int done = after >= need || f.slots <= 1;
-              if (run.split) DecodeModel::split_min(*run.split, &done);  // every rank runs the same rounds (each round is a forward)
-              if (done) break;
-              if (need > after) extra += need - after;
-          }
+          auto size_banks = [&](size_t keep_need) {
+              size_t extra = 0;  // what rebuilding the banks takes beyond the slots themselves (measured, not estimated)
+              for (int round = 0; round < 3; ++round) {
+                  for (int l = 0; l < c.layers; ++l) f.cache->release_bank(l);
+                  { ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool()); }
+                  const size_t fr = tqllm::device_free_bytes();
+                  f.slots = tqllm::auto_expert_slots(fr, keep_need + extra, per, c.experts);
+                  f.cache->set_layer_slots(std::vector<int>(size_t(c.layers), f.slots)); ::apply_layer_slots(*f.cache, f.experts, f.slots, f.layer_slots, slots_.size() > 1 ? int(slots_.size()) * c.topk : 0);
+                  { auto again = warm.step(ids); ck(cudaDeviceSynchronize()); }  // the banks again, at the new size
+                  const size_t after = tqllm::device_free_bytes();
+                  std::fprintf(stderr, "tqllm: expert slots auto: %.0f MB free without banks, %.0f MB kept, %.1f MB per slot -> %d slots/layer, %.0f MB free after\n",
+                               fr / 1048576.0, (keep_need + extra) / 1048576.0, per / 1048576.0, f.slots, after / 1048576.0);
+                  int done = after >= keep_need || f.slots <= 1;
+                  if (run.split) DecodeModel::split_min(*run.split, &done);  // every rank runs the same rounds (each round is a forward)
+                  if (done) break;
+                  if (keep_need > after) extra += keep_need - after;
+              }
+          };
+          size_banks(need);
           require(nslots <= tqllm::flashnext::np_max(false, f.slots, c.experts),
                   "Flash-Next serves up to --np 16 unless every expert is resident (slots=" + std::to_string(c.experts) + " in the manifest)");
-          if (slots_.size() > 1 && f.drafter &&
-              (f.slots < tqllm::flashnext::verify_slot_min(2, c.topk) ||
-               !tqllm::flashnext::batched_dflash_fits_after_banks(
-                   tqllm::device_free_bytes(), need, f.arena_decode, f.drafter->device_bytes()))) {
-              std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer, %.0f MB free after banks vs %.0f MB keep+arena+drafter)\n",
-                           f.slots, tqllm::device_free_bytes() / 1048576.0,
-                           (need + f.arena_decode + f.drafter->device_bytes()) / 1048576.0);
-              f.drafter.reset(); f.dfl_feat.reset(); f.dfl_feat_rows = 0;
-              if (!f.mtp_cache) f.drafts = 0;
+          if (slots_.size() > 1 && f.drafter) {
+              int keep_dfl = (f.slots >= tqllm::flashnext::verify_slot_min(2, c.topk) &&
+                              tqllm::flashnext::batched_dflash_fits_after_banks(
+                                  tqllm::device_free_bytes(), need, f.arena_decode, f.drafter->device_bytes())) ? 1 : 0;
+              if (run.split) DecodeModel::split_min(*run.split, &keep_dfl);
+              if (!keep_dfl) {
+                  std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer, %.0f MB free after banks vs %.0f MB keep+arena+drafter)\n",
+                               f.slots, tqllm::device_free_bytes() / 1048576.0,
+                               (need + f.arena_decode + f.drafter->device_bytes()) / 1048576.0);
+                  f.drafter.reset(); f.dfl_feat.reset(); f.dfl_feat_rows = 0;
+                  if (!f.mtp_cache) f.drafts = 0;
+                  ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
+                  int all_full = f.slots >= c.experts ? 1 : 0;
+                  if (run.split) DecodeModel::split_min(*run.split, &all_full);
+                  if (!all_full) {
+                      const size_t need_no_dfl = run.small_card ? tqllm::flashnext::small_card_auto_keep_bytes(false) : auto_keep_bytes(nseq, state, reserve);
+                      size_banks(need_no_dfl);
+                  }
+              }
           }
           if (slots_.size() == 1 || f.drafter)
               f.drafts = auto_slot_drafts(manifest_drafts, f.drafts, f.slots, c.experts, f.slots >= c.experts ? 0 : cpu_pool_rows_now());
@@ -1151,7 +1172,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
            if (want && !run.prompt_cache) std::fprintf(stderr, "tqllm: --split layer: prompt cache off on all ranks (another rank declined it)\n");
        }
        { const size_t fr_a = tqllm::driver_free_bytes();
-        if (!run.small_card && !std::getenv("TQFN_ARENA_MB") && fr_a >= (size_t(3) << 30))
+        if (!run.small_card && !std::getenv("TQFN_ARENA_MB") && fr_a >= (size_t(3) << 30) &&
+            !(options.kv_unified && slots_.size() > 1))
             f.arena_decode = std::max(f.arena_decode, std::min(f.arena_prefill, size_t(512) << 20)); }
       if (f.arena.size != f.arena_decode) {  // start the first request as every later one: decode-sized arena, more room to borrow
           ck(cudaFree(f.arena.base)); ck(cudaMalloc(&f.arena.base, f.arena_decode)); f.arena.size = f.arena_decode; f.arena.used = 0; }

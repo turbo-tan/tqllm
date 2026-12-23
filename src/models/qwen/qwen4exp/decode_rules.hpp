@@ -210,6 +210,20 @@ inline bool batched_dflash_fits_after_banks(size_t free_after_banks, size_t keep
                                             size_t arena_decode_bytes, size_t drafter_bytes) {
     return free_after_banks >= keep_need + arena_decode_bytes + drafter_bytes;
 }
+// --split layer: every rank must agree before loading or keeping batched DFlash2, so block sizes never diverge.
+inline bool split_keep_batched_dflash(const std::vector<int> & per_rank_keep) {
+    if (per_rank_keep.empty()) return false;
+    for (const int k : per_rank_keep) if (!k) return false;
+    return true;
+}
+// QSA host-KV row gather: disable shared per-layer gather cache inside multi-sequence d_pos steps (captured multi-graphs),
+// because the cache is tagged by cell index only and cannot reset per slot on an owner change inside a captured graph.
+inline bool qsa_use_host_gather(bool any_host_kv, int nb, bool has_dpos, bool has_dpar,
+                                bool prefill_gathers, int block_seqs) {
+    if (!any_host_kv) return false;
+    if (has_dpos && block_seqs > 1) return false;
+    return nb < 32 || (!has_dpos && !has_dpar && prefill_gathers);
+}
 struct DflCaptureSlice { bool active = false; int skip = 0; };
 // DFlash2 keeps only the trailing `ring` prompt positions; chunks ending >= ring tokens before `prompt_len` need no
 // feature capture/inject, and chunks wider than `feat_rows` only capture their trailing `feat_rows` rows.
@@ -1791,13 +1805,15 @@ inline DrafterChoice select_drafter_by_residency(bool dflash_available, bool mtp
 // per layer) and greedy decode measured 80.5 tok/s with DFlash2 vs 115.4 MTP-only (12-16, 3.3 ad3767b30, 16K context):
 // with an MTP head it drafts with MTP and leaves DFlash2 unloaded (owner 12-16: DFlash2 on the 3090, not on the V100).
 inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_available,
-                               bool every_expert_resident, bool slots_auto, bool unified_memory, bool small_volta = false) {
+                               bool every_expert_resident, bool slots_auto, bool unified_memory,
+                               bool small_volta = false, bool has_mmproj = false) {
     if (!dflash_available) return false;
     if (small_volta && mtp_available) return false;
     if (nslots <= 1) {
         return slots_auto ||
                select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
     }
+    if (has_mmproj) return false;
     return (every_expert_resident || unified_memory) &&
            select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
 }

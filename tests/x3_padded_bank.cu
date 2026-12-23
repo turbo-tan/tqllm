@@ -1,6 +1,7 @@
 // A bank whose experts differ in trellis width, up and down independently (padded slots, x3_record.hpp): whatever moves an
 // expert (evictions, host tier with copy-back, a bank rebuilt smaller and larger, transient scratch, clear), its slot runs
-// with its own width. Every output equals a bank that holds all experts, bit for bit.
+// with its own width. Every output equals a bank that holds all experts, bit for bit. Then the same with slots of their own
+// size (sized_slots.hpp): the bank takes the bytes the plan counts, and every expert sits in a slot that holds it.
 #include "device_caps.hpp"
 #include "host_expert_tier.hpp"
 #include "tq3_expert_cache.hpp"
@@ -201,6 +202,203 @@ int main() try {
             }
             check(cudaFreeHost(mem));
         }
+        // ---- slots of their own size
+        std::array<std::shared_ptr<const SizedSlots>, layers> own;
+        for (int l = 0; l < layers; ++l) {
+            std::vector<SizedSlots::Size> v;
+            for (int e = 0; e < experts; ++e)
+                v.push_back({0, uint32_t(x3_padded_slot_bytes(ff, hidden, (*lay[size_t(2 * l)])[size_t(e)] * 8u)),
+                             uint32_t(x3_padded_slot_bytes(hidden, ff, (*lay[size_t(2 * l + 1)])[size_t(e)] * 8u))});
+            own[size_t(l)] = std::make_shared<const SizedSlots>(std::move(v), topk);
+        }
+        auto size_slots = [&](MixedExpertCache & c) {
+            name_layouts(c);
+            for (int l = 0; l < layers; ++l) c.set_sized_slots(l, own[size_t(l)]);
+        };
+        auto sound = [&](MixedExpertCache & c, const char * why) {
+            for (int l = 0; l < layers; ++l) {
+                if (!c.bank_ready(l)) continue;
+                require(c.bank_bytes(l) == own[size_t(l)]->bytes(c.slots(l)), why);
+                const auto st_l = c.bank_state(l);
+                const auto t = own[size_t(l)]->table(c.slots(l));
+                for (size_t j = 0; j < st_l.ids.size(); ++j)
+                    require(st_l.ids[j] < 0 || SizedSlots::fits(t[j], own[size_t(l)]->of(st_l.ids[j])), "an expert sits in a slot that holds it");
+            }
+        };
+        // every resident expert computes what the full bank computes
+        auto contents = [&](MixedExpertCache & c, int l, const char * why) {
+            const auto held = c.resident_experts(l);
+            const uint64_t missed = c.stats().misses;
+            require(int(held.size()) >= topk, "the bank kept experts");
+            for (size_t i = 0; i < held.size(); ++i) {
+                std::vector<int> ids;
+                for (size_t k = 0; k < size_t(topk); ++k) ids.push_back(held[(i + k) % held.size()]);
+                const auto sl = c.prepare_for_compute(l, ids);
+                require(outputs(c.up(), c.down(), sl, 1) == want(l, ids, 1), why);
+            }
+            require(c.stats().misses == missed, "the residents were read from the bank");
+        };
+        int refused = 0, crowded = 0;
+        auto churn_sized = [&](MixedExpertCache & c, int steps, const char * why) {
+            for (int i = 0; i < steps; ++i) {
+                const int l = i % layers, n = 1 + i % kN;
+                const auto ids = pick(n);
+                std::vector<int> uniq;
+                for (int e : ids) if (std::find(uniq.begin(), uniq.end(), e) == uniq.end()) uniq.push_back(e);
+                const size_t fit = c.fit_prefix(l, uniq, 0, uniq.size());
+                require(fit >= std::min(uniq.size(), size_t(topk)), "top-k experts always fit");
+                if (fit < uniq.size()) {  // refused before anything is touched
+                    const auto before = c.bank_ready(l) ? c.bank_state(l).ids : std::vector<int>{};
+                    bool threw = false;
+                    try { (void) c.prepare(l, ids); } catch (const std::invalid_argument &) { threw = true; }
+                    require(threw, "a set that fit_prefix splits is refused");
+                    require(!c.bank_ready(l) || before.empty() || c.bank_state(l).ids == before, "a refused set leaves the bank as it was");
+                    ++refused;
+                    continue;
+                }
+                crowded += uniq.size() > size_t(topk);
+                const auto sl = c.prepare_for_compute(l, ids);
+                require(outputs(c.up(), c.down(), sl, n) == want(l, ids, n), why);
+                sound(c, "the bank takes the bytes the size table has");
+            }
+        };
+        {
+            MixedExpertCache c(layers, experts, hidden, ff, experts, size_t(256) << 20, src, st);
+            size_slots(c);
+            for (int l = 0; l < layers; ++l) (void) c.prepare_for_compute(l, every);
+            size_t exact = 0;
+            for (int e = 0; e < experts; ++e) exact += SizedSlots::total(own[0]->of(e));
+            require(c.bank_bytes(0) == exact && exact < size_t(experts) * (up_b + dn_b), "a full bank takes what its experts take");
+            sound(c, "full bank");
+            std::vector<int> slot_of;
+            require(c.full_bank(0, slot_of), "the full bank holds every expert");
+            for (int l = 0; l < layers; ++l) contents(c, l, "full bank of own-size slots differs");
+            // from full to partial and back: the slots are copied on the device
+            c.set_layer_tiers({topk, topk}, size_t(64) << 20);
+            for (size_t need : {size_t(1), 4 * (up_b + dn_b), exact}) {
+                const size_t before = c.bank_bytes(0) + c.bank_bytes(1);
+                require(c.shrink_to_free(need, topk) > 0, "own-size banks were rebuilt smaller");
+                const size_t after = c.bank_bytes(0) + c.bank_bytes(1);
+                require(after + need <= before || (c.slots(0) == topk && c.slots(1) == topk), "the shrink freed what was asked");
+                sound(c, "after a shrink");
+                for (int l = 0; l < layers; ++l) contents(c, l, "own-size bank after shrink differs");
+            }
+            require(c.regrow(0) == layers && c.slots(0) == experts, "the own-size banks grew back");
+            sound(c, "after a regrow");
+            for (int l = 0; l < layers; ++l) {
+                contents(c, l, "own-size bank after regrow differs");
+                (void) c.prepare_for_compute(l, every);  // an expert's exact slot is still free for it
+                contents(c, l, "own-size bank refilled to full differs");
+            }
+            require(c.full_bank(0, slot_of) && c.full_bank(1, slot_of), "full again");
+        }
+        for (int slots = topk; slots < experts; slots += 2) {
+            MixedExpertCache c(layers, experts, hidden, ff, slots, size_t(256) << 20, src, st);
+            size_slots(c);
+            c.set_layer_slots({slots, slots});
+            c.set_layer_tiers({topk, topk}, size_t(64) << 20);
+            c.set_miss_stream(ms);
+            c.set_loader_miss_pipeline(true);
+            c.set_adaptive_heat((slots & 2) != 0);
+            if (slots >= cap) {
+                churn_sized(c, 24, "own-size bank with evictions differs from the full bank");
+                require(c.stats().evictions > 0, "the own-size bank evicted");
+                c.release_bank(0);
+                churn_sized(c, 6, "own-size bank after a release differs");
+                // guesses go to empty slots that hold them, never over another expert
+                c.set_loader_drip(true);
+                c.clear();
+                (void) c.prepare_for_compute(0, {0, 1, 2});
+                const auto evicted = c.stats().evictions;
+                c.queue_refill(0, every);
+                while (c.refill_queued()) (void) c.drip_refill(size_t(1) << 30);
+                require(c.stats().evictions == evicted && c.resident(0, 0) && c.resident(0, 1) && c.resident(0, 2), "a refill evicts nothing");
+                sound(c, "after a refill");
+                contents(c, 0, "own-size bank after a refill differs");
+                churn_sized(c, 6, "own-size bank after clear differs");
+                const int grown = slots;
+                if (slots > topk) {
+                    require(c.shrink_to_free(2 * (up_b + dn_b), topk) > 0, "the partial banks were rebuilt smaller");
+                    for (int l = 0; l < layers; ++l) if (c.bank_ready(l)) contents(c, l, "partial own-size bank after shrink differs");
+                    require(c.regrow(0) > 0 && c.slots(0) == grown && c.slots(1) == grown, "the partial banks grew back");
+                    for (int l = 0; l < layers; ++l) contents(c, l, "partial own-size bank after regrow differs");
+                }
+                (void) c.grow_into(0, std::min(experts, slots + 2));
+                sound(c, "after grow_into");
+                for (int l = 0; l < layers; ++l) contents(c, l, "own-size bank after grow_into differs");
+            } else {  // exactly top-k slots: any top-k experts run
+                for (int i = 0; i < 24; ++i) {
+                    const auto ids = pick(1);
+                    const auto sl = c.prepare_for_compute(i % layers, ids);
+                    require(outputs(c.up(), c.down(), sl, 1) == want(i % layers, ids, 1), "a bank of top-k own-size slots differs");
+                    sound(c, "top-k slots");
+                }
+            }
+            c.set_miss_stream(nullptr);
+        }
+        for (const bool exclusive : {false, true}) {  // host tier: its blocks keep the widest size
+            const size_t block = up_b + dn_b, tier_b = block * 14;
+            char * mem = nullptr;
+            check(cudaMallocHost(reinterpret_cast<void **>(&mem), tier_b));
+            {
+                HostExpertTier tier(layers, experts, {block, block}, mem, tier_b, [&](int l, int e, char * dst) {
+                    std::memcpy(dst, bytes_of(l, 0, e).data(), up_b);
+                    std::memcpy(dst + up_b, bytes_of(l, 1, e).data(), dn_b);
+                }, 2);
+                MixedExpertCache c(layers, experts, hidden, ff, cap, size_t(256) << 20, src, st);
+                size_slots(c);
+                c.set_adaptive_heat(true);
+                c.set_miss_stream(ms);
+                c.set_host_tier(&tier, /*prefetch=*/false, /*copy_back=*/true, /*scan_bypass=*/false, /*decode_exclusive=*/exclusive);
+                churn_sized(c, 40, "own-size bank behind the host tier (copy-back) differs from the full bank");
+                require(tier.stats().loads > 0 && c.stats().demote_copies > 0, "the host tier served experts and took them back");
+                int promoted = 0;
+                for (int i = 0; i < 24; ++i) {
+                    const int l = i % layers;
+                    std::vector<MixedExpertCache::AsyncPromoteItem> items;
+                    for (int e = 0; e < experts; ++e)
+                        if (!c.resident(l, e) && tier.peek(l, e) >= 0) items.push_back({l, e, false});
+                    promoted += c.promote_async_batch(items, 2 * block);
+                    c.wait_misses();
+                    contents(c, l, "own-size bank after background promotions differs");
+                    sound(c, "after promotions");
+                    churn_sized(c, 2, "own-size bank between promotions differs");
+                }
+                require(promoted > 0, "background promotions ran");
+                require(c.init_transient_scratch(6, block) > 0, "transient scratch");
+                for (int i = 0; i < 6; ++i) {
+                    const int l = i % layers, g = i & 1;
+                    const std::vector<int> ids = pick(1);
+                    std::vector<const char *> ptrs;
+                    std::vector<std::vector<char>> host;
+                    for (int e : ids) {
+                        host.push_back(bytes_of(l, 0, e));
+                        host.back().insert(host.back().end(), bytes_of(l, 1, e).begin(), bytes_of(l, 1, e).end());
+                    }
+                    for (const auto & h : host) ptrs.push_back(h.data());
+                    const auto tb = c.stage_transient_scratch(l, ids, ptrs, g);
+                    c.wait_transient_scratch(g);
+                    std::vector<int> sl;
+                    for (int k = 0; k < topk; ++k) sl.push_back(tb.slot_base + k);
+                    require(outputs(tb.up, tb.down, sl, 1) == want(l, ids, 1), "transient scratch beside an own-size bank differs");
+                    c.release_transient_scratch(g);
+                }
+                c.set_miss_stream(nullptr);
+                c.set_host_tier(nullptr);
+            }
+            check(cudaFreeHost(mem));
+        }
+        require(refused > 0 && crowded > 0, "sets above top-k were both placed and refused");
+        {  // a size table that differs from what the experts store never becomes a bank
+            auto v = std::vector<SizedSlots::Size>(size_t(experts), own[0]->widest());
+            MixedExpertCache c(layers, experts, hidden, ff, cap, size_t(256) << 20, src, st);
+            name_layouts(c);
+            c.set_sized_slots(0, std::make_shared<const SizedSlots>(v, topk));
+            bool threw = false;
+            try { (void) c.prepare(0, {0, 1, 2}); } catch (const std::invalid_argument &) { threw = true; }
+            require(threw, "sizes must match the experts' layouts");
+        }
+        std::printf("own-size slots: %d sets above top-k placed, %d refused\n", crowded, refused);
     }
     check(cudaStreamDestroy(ms));
     check(cudaStreamDestroy(st));

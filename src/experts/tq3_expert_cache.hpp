@@ -3,6 +3,7 @@
 #include "expert_route_history.hpp"
 #include "host_expert_tier.hpp"
 #include "os_file.hpp"
+#include "sized_slots.hpp"
 #include "weight_format.hpp"
 #include "gguf_mapped.hpp"
 #include <algorithm>
@@ -109,6 +110,16 @@ public:
     // Padded slots (GgufTensor::slot_bytes): `layouts` names what each expert of the projection stores. The bank and
     // scratch matrices then carry the layout of every slot (Mat::slot_layouts). Set before the layer's first bank.
     void set_expert_layouts(int layer, int projection, std::shared_ptr<const std::vector<uint8_t>> layouts);
+    // Padded slots of their own size (sized_slots.hpp) instead of the widest expert's: with set_expert_layouts, before the
+    // layer's first bank. More experts at once than SizedSlots::at_once() may then not fit together although the bank has
+    // the slots: a caller that prepares such a set asks fit_prefix first and splits the set.
+    void set_sized_slots(int layer, std::shared_ptr<const SizedSlots> slots);
+    // How many of ids[first ..] (at most `count`) one prepare can hold together, whatever the bank holds now: top-k or
+    // more. Uniform slots: `count`.
+    size_t fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count);
+    // `ids` (most important first) without the ones that find no slot beside the earlier ones; empty_only: in the bank's
+    // empty slots, nothing evicted. Uniform slots: `ids`.
+    std::vector<int> fit_subset(int layer, const std::vector<int> & ids, bool empty_only = false);
     std::vector<float> begin_prefill_window(int layer, const std::vector<int> & tail_counts,
                                             const std::vector<int> & total_counts, int cap, bool borrowed,
                                             bool incremental = false);
@@ -315,10 +326,18 @@ public:
     void rollback_refill(int layer) noexcept;
     // Capacity for a borrowed layer's temporary prefill bank, without changing its decode target.
     int temporary_bank_slots(int layer, int max_slots) const;
-    // rebuilds banks below their target at the target, same experts (copied on the device), while free memory holds it
-    // (+ keep_free); the targets first go back to set_layer_tiers' plan (shrink_to_free lowers them for one request)
+    // rebuilds banks below their target at the target, same experts (copied on the device), while free memory and the cache
+    // budget hold it (+ keep_free); the targets first go back to set_layer_tiers' plan (shrink_to_free lowers them for one request)
     bool needs_regrow() const;
+    bool needs_regrow(size_t keep_free, const std::vector<int> & skip_layers = {}) const;
+    // the same with `releasable` bytes counted as free: what the caller can give back before it regrows. Asked without them,
+    // a caller that releases only when a regrow is needed never releases, and the banks stay small
+    bool needs_regrow(size_t keep_free, const std::vector<int> & skip_layers, size_t releasable) const;
     int regrow(size_t keep_free);
+    int regrow(size_t keep_free, const std::vector<int> & skip_layers);
+    // The engine loads missing experts itself between requests (NemoChonk's preload): regrow only gives the slots back,
+    // so a request does not wait for whole layers.
+    void set_background_fill(bool on);
     int shrink_to_free(size_t need, int floor_slots, bool preserve_full = false);  // gives back slots until need bytes are free; banks rebuilt with their most-used experts
     void cap_unbuilt_layers(const std::vector<int> & caps);  // lowers layer_cap/layer_target for not-yet-built banks without altering layer_plan
     int experts() const; int layers() const;

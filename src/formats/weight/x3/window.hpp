@@ -95,6 +95,8 @@ struct XwBank {
     const XwExpert* table = nullptr;
     const char* base = nullptr;
     size_t stride = 0;
+    const uint64_t* at = nullptr;          // padded, slots of their own size: device table of slot offsets, ascending
+    int slots = 0;                         // with `at`: its length
     size_t trellis = 0, suh = 0, svh = 0;  // offsets in a slot
     bool padded = false;
     uint8_t codec_of[16] = {};             // padded: trellis words / 8 -> codec slot, XW_NO_CODEC for a width not in use
@@ -106,11 +108,22 @@ struct XwBank {
                         r.codec == X3_CODEC_MUL1 && r.words % 8 == 0 && kh < 16;
         return ok ? codec_of[kh] : XW_NO_CODEC;
     }
+    // the slot at `p`, an address operator[] gave out
+    __host__ __device__ __forceinline__ int slot_of(const char* p) const {
+        const size_t off = size_t(p - base);
+        if (!at) return int(off / stride);
+        int s = 0;
+        while (s + 1 < slots && size_t(at[s + 1]) <= off) ++s;
+        return s;
+    }
     __host__ __device__ __forceinline__ XwExpert operator[](int slot) const {
         if (table) return table[slot];
-        const char* p = base + size_t(slot) * stride;
+        const char* p;
         int codec = 0;
-        if (padded) {
+        if (!padded) {
+            p = base + size_t(slot) * stride;
+        } else {
+            p = base + (at ? size_t(at[slot]) : size_t(slot) * stride);
             codec = padded_codec(*reinterpret_cast<const X3Record*>(p));
             if (codec == XW_NO_CODEC) { *fault = slot + 1; codec = 0; }
         }
