@@ -1,6 +1,10 @@
 #pragma once
 
 // Decode-specific unit tests included from tests/mlx_qwen4_ops.cpp.
+#include <mlx/backend/metal/device.h>
+#include <mlx/primitives.h>
+#include "dflash_block_mask.hpp"
+#include "qwen4_dflash2_metal.hpp"
 
 static void test_qwen4_slice_prefix() {
     if (!m5_matrix_unit()) return;
@@ -34,48 +38,45 @@ static void test_copy_odds_reset() {
     check(odds.chance(12) == prior, "copy_odds_resets_prior");
 }
 
+static Qwen4Matrix q4t_mk_q4(int rows, int cols, int g, float seed, bool pad32 = false) {
+    std::vector<float> wv(size_t(rows) * cols);
+    for (size_t i = 0; i < wv.size(); ++i) wv[i] = std::sin(seed + 0.017f * float(i)) * 0.25f;
+    auto q = mx::quantize(mx::astype(mx::array(wv.data(), {rows, cols}, mx::float32), mx::bfloat16), g, 4, "affine");
+    mx::eval(q);
+    Qwen4Matrix m{q[0], q[1], q[2], g, 4, "affine", std::nullopt};
+    if (pad32) m.nax = nax_affine_from_quantized_padded(q[0], q[1], q[2], g, 32);
+    else if (rows % 32 == 0) m.nax = nax_affine_from_quantized(q[0], q[1], q[2], g);
+    if (m.nax) mx::eval(m.nax->words, m.nax->scales, m.nax->biases);
+    return m;
+}
+
+static Q4DecodeExpertRef q4t_mk_exp(int E, int rows, int cols, int g, float seed) {
+    std::vector<float> wv(size_t(E) * rows * cols);
+    for (size_t i = 0; i < wv.size(); ++i) wv[i] = std::cos(seed + 0.013f * float(i)) * 0.15f;
+    auto q = mx::quantize(mx::astype(mx::array(wv.data(), {E, rows, cols}, mx::float32), mx::bfloat16), g, 4, "affine");
+    mx::eval(q);
+    Qwen4ExpertBank bank{q[0], q[1], q[2], g, 4, "affine", 0, 0, 0, rows, cols};
+    const bool ok_pack = qwen4_pack_nax_experts(bank, true);
+    check(ok_pack, "q4t_pack_exp");
+    Q4DecodeExpertRef r;
+    r.E = E; r.rows = rows; r.cols = cols; r.group = g; r.mxfp4 = false; r.split = 1;
+    if (ok_pack) { r.words = *bank.nax_words; r.scales = *bank.nax_scales; r.biases = *bank.nax_biases; }
+    return r;
+}
+
 static void test_q4d_hc_low_320() {
     if (!m5_matrix_unit()) return;
     const int H = 256, hc = 4, hc_low = 320, K = hc * H, g = 64;
     const int heads = 4, kvheads = 2, hd = 256, E = 16, topk = 2, ff = 64, V = 64;
-    auto mk_q4 = [&](int rows, int cols, float seed, bool pad32 = false) {
-        std::vector<float> wv(size_t(rows) * cols);
-        for (size_t i = 0; i < wv.size(); ++i) wv[i] = std::sin(seed + 0.017f * float(i)) * 0.25f;
-        auto q = mx::quantize(mx::astype(mx::array(wv.data(), {rows, cols}, mx::float32), mx::bfloat16), g, 4, "affine");
-        mx::eval(q);
-        Qwen4Matrix m{q[0], q[1], q[2], g, 4, "affine", std::nullopt};
-        if (pad32) {
-            m.nax = nax_affine_from_quantized_padded(q[0], q[1], q[2], g, 32);
-        } else if (rows % 32 == 0) {
-            m.nax = nax_affine_from_quantized(q[0], q[1], q[2], g);
-        }
-        if (m.nax) mx::eval(m.nax->words, m.nax->scales, m.nax->biases);
-        return m;
-    };
-    auto mk_exp = [&](int rows, int cols, float seed) {
-        std::vector<float> wv(size_t(E) * rows * cols);
-        for (size_t i = 0; i < wv.size(); ++i) wv[i] = std::cos(seed + 0.013f * float(i)) * 0.15f;
-        auto q = mx::quantize(mx::astype(mx::array(wv.data(), {E, rows, cols}, mx::float32), mx::bfloat16), g, 4, "affine");
-        mx::eval(q);
-        Qwen4ExpertBank bank{q[0], q[1], q[2], g, 4, "affine", 0, 0, 0, rows, cols};
-        const bool ok_pack = qwen4_pack_nax_experts(bank, true);
-        check(ok_pack, "hc_low_320_pack_exp");
-        Q4DecodeExpertRef r;
-        r.E = E; r.rows = rows; r.cols = cols; r.group = g; r.mxfp4 = false; r.split = 1;
-        if (ok_pack) { r.words = *bank.nax_words; r.scales = *bank.nax_scales; r.biases = *bank.nax_biases; }
-        return r;
-    };
-
-    auto di_m = mk_q4(hc_low + hc, K, 0.3f, true);
-    auto up_m = mk_q4(K, hc_low, 0.7f, false);
-    auto qkv_m = mk_q4((2 * heads + 2 * kvheads) * hd, H, 1.1f);
-    auto o_m = mk_q4(H, heads * hd, 1.5f);
-    auto rsh_m = mk_q4(E + 1, H, 1.9f, true);
-    auto sh_gu = mk_q4(2 * ff, H, 2.3f);
-    auto sh_dn = mk_q4(H, ff, 2.7f);
-    auto lm_m = mk_q4(V, H, 3.1f);
-    auto ones_hc = mx::ones({hc, H}, mx::float32);
-    auto ones_hd = mx::ones({hd}, mx::float32);
+    auto di_m = q4t_mk_q4(hc_low + hc, K, g, 0.3f, true);
+    auto up_m = q4t_mk_q4(K, hc_low, g, 0.7f, false);
+    auto qkv_m = q4t_mk_q4((2 * heads + 2 * kvheads) * hd, H, g, 1.1f);
+    auto o_m = q4t_mk_q4(H, heads * hd, g, 1.5f);
+    auto rsh_m = q4t_mk_q4(E + 1, H, g, 1.9f, true);
+    auto sh_gu = q4t_mk_q4(2 * ff, H, g, 2.3f);
+    auto sh_dn = q4t_mk_q4(H, ff, g, 2.7f);
+    auto lm_m = q4t_mk_q4(V, H, g, 3.1f);
+    auto ones_hc = mx::ones({hc, H}, mx::float32), ones_hd = mx::ones({hd}, mx::float32);
     mx::eval(ones_hc, ones_hd);
 
     Q4DecodeModelSpec sp{};
@@ -84,15 +85,12 @@ static void test_q4d_hc_low_320() {
     sp.theta = 10000000.0f; sp.eps = 1e-6f;
     sp.kh = 2; sp.vh = 4; sp.dk = 128; sp.dv = 128; sp.conv = 4;
     sp.experts = E; sp.topk = topk; sp.ff_exp = ff; sp.ff_sh = ff; sp.vocab = V;
-    sp.dflash_layers = {0};
-    sp.out_hc_norm = ones_hc;
-    sp.out_hc_down = q4d_mat_from(di_m, false);
-    sp.out_hc_up = q4d_mat_from(up_m, false);
+    sp.dflash_layers = {0}; sp.out_hc_norm = ones_hc;
+    sp.out_hc_down = q4d_mat_from(di_m, false); sp.out_hc_up = q4d_mat_from(up_m, false);
     sp.lm_head = q4d_mat_from(lm_m, true);
 
     Q4DecodeLayerSpec ls{};
-    ls.full_attn = true;
-    ls.hc_attn_norm = ones_hc; ls.hc_ffn_norm = ones_hc;
+    ls.full_attn = true; ls.hc_attn_norm = ones_hc; ls.hc_ffn_norm = ones_hc;
     ls.hc_attn_di = q4d_mat_from(di_m, false); ls.hc_attn_up = q4d_mat_from(up_m, false);
     ls.hc_ffn_di = ls.hc_attn_di; ls.hc_ffn_up = ls.hc_attn_up;
     ls.hc_attn_di_nax = q4d_mat_from(di_m, true); ls.hc_attn_up_nax = q4d_mat_from(up_m, true);
@@ -101,12 +99,12 @@ static void test_q4d_hc_low_320() {
     ls.attn_q_norm = ones_hd; ls.attn_k_norm = ones_hd;
     ls.router_sh = q4d_mat_from(rsh_m, false);
     ls.shared_gu = q4d_mat_from(sh_gu, true); ls.shared_down = q4d_mat_from(sh_dn, true);
-    ls.exps_gate = mk_exp(ff, H, 3.5f); ls.exps_up = mk_exp(ff, H, 3.9f); ls.exps_down = mk_exp(H, ff, 4.3f);
+    ls.exps_gate = q4t_mk_exp(E, ff, H, g, 3.5f); ls.exps_up = q4t_mk_exp(E, ff, H, g, 3.9f);
+    ls.exps_down = q4t_mk_exp(E, H, ff, g, 4.3f);
     sp.layer_specs.push_back(std::move(ls));
 
     Qwen4MetalDecodeRunner runner(std::move(sp));
-    auto kc = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
-    auto vc = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
+    auto kc = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16), vc = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
     mx::eval(kc, vc);
     Q4DecodeStateSlot slot{};
     slot.k_cache = {&kc}; slot.v_cache = {&vc};
@@ -126,10 +124,465 @@ static void test_q4d_hc_low_320() {
         auto got = mx::astype(*out.dflash_feats, mx::float32);
         auto hn = qwen4_hc_norm(res, ones_hc, 1e-6f);
         auto [low, inj] = qwen4_hc_down_inject(mx::reshape(hn, {m, K}), di_m, hc, hc_low);
-        auto ref = qwen4_hc_up_mix(hn, low, up_m);
+        auto ref = mx::astype(mx::astype(qwen4_hc_up_mix(hn, low, up_m), mx::bfloat16), mx::float32);
         auto err = mx::max(mx::abs(mx::subtract(got, ref)));
         mx::eval(err);
+        const float e = err.item<float>();
+        std::printf("hc_low_320 m=%d max_abs=%.6f\n", m, e);
         const std::string tag = "hc_low_320_m" + std::to_string(m);
-        check(err.item<float>() < 5e-2f, tag.c_str());
+        check(e < 4e-3f, tag.c_str());
+    }
+}
+
+static void test_q4d_gdn_inline_replay() {
+    if (!m5_matrix_unit()) return;
+    const int H = 256, hc = 4, hc_low = 128, K = hc * H, g = 64;
+    const int kh = 2, vh = 4, dk = 128, dv = 128, conv = 4, width = (2 * kh + vh) * dk, zwidth = vh * dv;
+    const int E = 16, topk = 2, ff = 64, V = 64;
+    auto mk_f32 = [](mx::Shape sh, float seed, float scale) {
+        size_t n = 1; for (int d : sh) n *= size_t(d);
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = std::sin(seed + 0.031f * float(i)) * scale;
+        auto a = mx::array(v.data(), sh, mx::float32);
+        mx::eval(a);
+        return a;
+    };
+    auto di_m = q4t_mk_q4(hc_low + hc, K, g, 0.2f, true);
+    auto up_m = q4t_mk_q4(K, hc_low, g, 0.5f, false);
+    auto qkvz_m = q4t_mk_q4(width + zwidth, H, g, 0.9f);
+    auto gout_m = q4t_mk_q4(H, zwidth, g, 1.3f);
+    auto rsh_m = q4t_mk_q4(E + 1, H, g, 1.7f, true);
+    auto sh_gu = q4t_mk_q4(2 * ff, H, g, 2.1f);
+    auto sh_dn = q4t_mk_q4(H, ff, g, 2.5f);
+    auto lm_m = q4t_mk_q4(V, H, g, 2.9f);
+    auto ones_hc = mx::ones({hc, H}, mx::float32);
+    auto ab_w = mk_f32({2 * vh, H}, 3.3f, 0.2f);
+    auto c1d_w = mk_f32({width, conv}, 3.7f, 0.25f);
+    auto a_neg = mx::full({vh}, -0.35f, mx::float32);
+    auto dt_b = mk_f32({vh}, 4.1f, 0.3f);
+    auto gn_w = mx::ones({dv}, mx::float32);
+    mx::eval({ones_hc, a_neg, gn_w});
+
+    Q4DecodeModelSpec sp{};
+    sp.layers = 1; sp.hidden = H; sp.hc = hc; sp.hc_low = hc_low;
+    sp.heads = 4; sp.kvheads = 2; sp.hd = 256; sp.rot = 64;
+    sp.theta = 10000000.0f; sp.eps = 1e-6f;
+    sp.kh = kh; sp.vh = vh; sp.dk = dk; sp.dv = dv; sp.conv = conv;
+    sp.experts = E; sp.topk = topk; sp.ff_exp = ff; sp.ff_sh = ff; sp.vocab = V;
+    sp.out_hc_norm = ones_hc;
+    sp.out_hc_down = q4d_mat_from(di_m, false); sp.out_hc_up = q4d_mat_from(up_m, false);
+    sp.lm_head = q4d_mat_from(lm_m, true);
+
+    Q4DecodeLayerSpec ls{};
+    ls.full_attn = false; ls.hc_attn_norm = ones_hc; ls.hc_ffn_norm = ones_hc;
+    ls.hc_attn_di = q4d_mat_from(di_m, false); ls.hc_attn_up = q4d_mat_from(up_m, false);
+    ls.hc_ffn_di = ls.hc_attn_di; ls.hc_ffn_up = ls.hc_attn_up;
+    ls.hc_attn_di_nax = q4d_mat_from(di_m, true); ls.hc_attn_up_nax = q4d_mat_from(up_m, true);
+    ls.hc_ffn_di_nax = ls.hc_attn_di_nax; ls.hc_ffn_up_nax = ls.hc_attn_up_nax;
+    ls.gdn_qkvz = q4d_mat_from(qkvz_m, true); ls.gdn_out = q4d_mat_from(gout_m, true);
+    ls.gdn_ab_fp32 = ab_w; ls.gdn_conv1d = c1d_w; ls.gdn_a_neg = a_neg;
+    ls.gdn_dt_bias = dt_b; ls.gdn_norm = gn_w;
+    ls.router_sh = q4d_mat_from(rsh_m, false);
+    ls.shared_gu = q4d_mat_from(sh_gu, true); ls.shared_down = q4d_mat_from(sh_dn, true);
+    ls.exps_gate = q4t_mk_exp(E, ff, H, g, 4.5f); ls.exps_up = q4t_mk_exp(E, ff, H, g, 4.9f);
+    ls.exps_down = q4t_mk_exp(E, H, ff, g, 5.3f);
+    sp.layer_specs.push_back(std::move(ls));
+
+    Qwen4MetalDecodeRunner runner(std::move(sp));
+    const mx::array z0(0.0f);
+    auto dmat = [&]() { return Qwen4Matrix{z0, std::nullopt, std::nullopt, 0, 0, "", std::nullopt, std::nullopt}; };
+    auto dbnk = [&]() { return Qwen4ExpertBank{z0, std::nullopt, std::nullopt, 0, 0, "", 0, 0, 0, 0, 0, std::nullopt, std::nullopt, std::nullopt}; };
+    std::vector<LayerWeights> lw;
+    lw.push_back(LayerWeights{.full_attn = false, .hc_attn_norm = z0, .hc_ffn_norm = z0,
+                              .hc_attn_down = dmat(), .hc_attn_up = dmat(), .hc_attn_inject = dmat(),
+                              .hc_ffn_down = dmat(), .hc_ffn_up = dmat(), .hc_ffn_inject = dmat(),
+                              .router = dmat(), .shared_gate_inp = dmat(), .shared_gate = dmat(),
+                              .shared_up = dmat(), .shared_down = dmat(),
+                              .exps_gate = dbnk(), .exps_up = dbnk(), .exps_down = dbnk()});
+    auto c0 = mk_f32({conv - 1, width}, 6.1f, 0.3f);
+    auto s0 = mk_f32({1, vh, dv, dk}, 6.5f, 0.1f);
+    auto res1 = mk_f32({6, hc, H}, 7.1f, 0.4f);
+    auto res2 = mk_f32({4, hc, H}, 7.9f, 0.4f);
+    auto exact_eq = [](const mx::array& a, const mx::array& b) {
+        auto d = mx::max(mx::abs(mx::subtract(a, b)));
+        mx::eval(d);
+        return d.item<float>() == 0.0f;
+    };
+
+    struct Case { bool tree; std::vector<int32_t> parents; std::vector<int32_t> depth; std::vector<std::vector<int32_t>> paths; const char* tag; };
+    const std::vector<Case> cases{
+        {false, {}, {}, {{0}, {0, 1}, {0, 1, 2}, {0, 1, 2, 3, 4}}, "chain"},
+        {true, {-1, 0, 0, 1, 2, 4}, {0, 1, 1, 2, 2, 3}, {{0}, {0, 2}, {0, 2, 4}, {0, 2, 4, 5}}, "tree"},
+    };
+    const std::vector<int32_t> p2{-1, 0, 0, 2}, d2{0, 1, 1, 2};
+    auto p2_a = mx::array(p2.data(), {4}, mx::int32), d2_a = mx::array(d2.data(), {4}, mx::int32);
+    auto v2_a = mx::ones({4, 4}, mx::bool_);
+
+    for (const auto& cs : cases) {
+        std::optional<mx::array> p1_a, d1_a, v1_a;
+        if (cs.tree) {
+            p1_a = mx::array(cs.parents.data(), {6}, mx::int32);
+            d1_a = mx::array(cs.depth.data(), {6}, mx::int32);
+            v1_a = mx::ones({6, 6}, mx::bool_);
+        }
+        Q4DecodeStateSlot sl1{};
+        sl1.k_cache = {nullptr}; sl1.v_cache = {nullptr};
+        sl1.qsa_index = {nullptr}; sl1.qsa_blocks = {nullptr};
+        sl1.qsa_made = {0}; sl1.qsa_want = {0}; sl1.qsa_sparse = {0};
+        sl1.gdn_conv = {&c0}; sl1.gdn_state = {&s0}; sl1.gdn_pending = {nullptr};
+        sl1.head_outside = true;
+        runner.prepare_state_buffers(sl1, 16);
+        auto fo1 = runner.forward(res1, sl1, 0, cs.tree ? &*p1_a : nullptr, cs.tree ? &*d1_a : nullptr,
+                                  cs.tree ? &*v1_a : nullptr, true, false, true);
+        mx::eval({fo1.logits, fo1.gdn_convs[0], fo1.tape_conv_rows[0], fo1.tape_keys[0], fo1.tape_decay[0], fo1.tape_deltas[0]});
+
+        std::vector<Cache> before(1); before[0].conv = c0; before[0].state = s0;
+        std::vector<PrefixTape> tapes(1);
+        tapes[0].conv_prev = c0; tapes[0].conv_rows = fo1.tape_conv_rows[0];
+        tapes[0].keys = fo1.tape_keys[0]; tapes[0].decay = fo1.tape_decay[0]; tapes[0].deltas = fo1.tape_deltas[0];
+
+        for (const auto& rows : cs.paths) {
+            std::vector<Cache> ref_c = before, def_c = before;
+            std::vector<std::optional<mx::array>> kv_k(1), kv_v(1), kv_i(1);
+            check(q4d_accept_step(lw, before, tapes, ref_c, kv_k, kv_v, kv_i, rows, 0, conv - 1, kh, vh, -1, 0, false), "gdn_rep_accept_ref");
+            mx::eval({*ref_c[0].conv, *ref_c[0].state});
+
+            check(q4d_try_defer_gdn_accept(lw, before, tapes, def_c, kv_k, kv_v, kv_i, rows, 0, conv - 1, kh, vh, -1, 0, false), "gdn_rep_defer");
+            check(def_c[0].pending.has_value(), "gdn_rep_has_pending");
+
+            // checkpoint() materialization path while replay is pending
+            std::vector<Cache> ck_c = def_c;
+            q4d_materialize_pending_gdn(lw, ck_c, kv_k, kv_v, kv_i, int(rows.size()), conv - 1, kh, vh);
+            check(!ck_c[0].pending.has_value(), "gdn_rep_ckpt_cleared");
+            check(exact_eq(*ck_c[0].conv, *ref_c[0].conv), "gdn_rep_ckpt_conv_exact");
+            check(exact_eq(*ck_c[0].state, *ref_c[0].state), "gdn_rep_ckpt_state_exact");
+
+            for (bool cap2 : {false, true}) {
+                Q4DecodeStateSlot sl_r = sl1, sl_d = sl1;
+                sl_r.gdn_conv = {&*ref_c[0].conv}; sl_r.gdn_state = {&*ref_c[0].state}; sl_r.gdn_pending = {nullptr};
+                sl_d.gdn_conv = {nullptr}; sl_d.gdn_state = {nullptr}; sl_d.gdn_pending = {&*def_c[0].pending};
+                auto out_r = runner.forward(res2, sl_r, int(rows.size()), cs.tree ? &p2_a : nullptr,
+                                            cs.tree ? &d2_a : nullptr, cs.tree ? &v2_a : nullptr, true, false, cap2);
+                auto out_d = runner.forward(res2, sl_d, int(rows.size()), cs.tree ? &p2_a : nullptr,
+                                            cs.tree ? &d2_a : nullptr, cs.tree ? &v2_a : nullptr, true, false, cap2);
+                const std::string pfx = std::string("gdn_rep_") + cs.tag + "_n" + std::to_string(rows.size()) + (cap2 ? "_cap" : "_nocap");
+                check(exact_eq(out_d.logits, out_r.logits), (pfx + "_out").c_str());
+                if (!cap2) {
+                    check(exact_eq(out_d.gdn_convs[0], out_r.gdn_convs[0]), (pfx + "_conv").c_str());
+                    check(exact_eq(out_d.gdn_states[0], out_r.gdn_states[0]), (pfx + "_state").c_str());
+                } else {
+                    check(exact_eq(out_d.gdn_convs[0], *ref_c[0].conv), (pfx + "_cprev").c_str());
+                    check(exact_eq(out_d.gdn_states[0], *ref_c[0].state), (pfx + "_sbefore").c_str());
+                    check(exact_eq(out_d.tape_conv_rows[0], out_r.tape_conv_rows[0]), (pfx + "_tc").c_str());
+                    check(exact_eq(out_d.tape_keys[0], out_r.tape_keys[0]), (pfx + "_tk").c_str());
+                    check(exact_eq(out_d.tape_decay[0], out_r.tape_decay[0]), (pfx + "_td").c_str());
+                    check(exact_eq(out_d.tape_deltas[0], out_r.tape_deltas[0]), (pfx + "_tdel").c_str());
+                }
+            }
+        }
+    }
+}
+
+static void test_q4df_metal_parity_and_keep() {
+    if (!m5_matrix_unit()) return;
+    const int D = 2048, H = 8, G = 4, HD = 128, I = 256, L = 2, block = 8, window = 48, cap = block + window + 1;
+    const int group = 16, V = 256, d_max = 7, feat_w = L * D;
+    const float eps = 1e-6f, theta = 1e7f, scale = 1.0f / std::sqrt(float(HD));
+    auto mk_bf16 = [](mx::Shape sh, uint32_t seed, float sc) {
+        size_t n = 1; for (int d : sh) n *= size_t(d);
+        std::vector<float> v(n);
+        uint32_t s = seed * 2654435761u + 17u;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            v[i] = (float(int32_t(s >> 8) - (1 << 23)) / float(1 << 23)) * sc;
+        }
+        auto a = mx::astype(mx::array(v.data(), sh, mx::float32), mx::bfloat16);
+        mx::eval(a);
+        return a;
+    };
+    auto mk_f32 = [](mx::Shape sh, uint32_t seed, float sc) {
+        size_t n = 1; for (int d : sh) n *= size_t(d);
+        std::vector<float> v(n);
+        uint32_t s = seed * 2654435761u + 31u;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            v[i] = 1.0f + (float(int32_t(s >> 8) - (1 << 23)) / float(1 << 23)) * sc;
+        }
+        auto a = mx::array(v.data(), sh, mx::float32);
+        mx::eval(a);
+        return a;
+    };
+    auto mk_nax = [&](int rows, int cols, uint32_t seed, bool mxfp4 = false, float gain = 1.5f) {
+        const float sc = gain / std::sqrt(float(cols));
+        auto w = mk_bf16({rows, cols}, seed, sc);
+        if (mxfp4) {
+            auto q = mx::quantize(w, 32, 4, "mxfp4");
+            auto nx = nax_mxfp4_from_quantized(q[0], q[1]);
+            mx::eval({nx.words, nx.scales, nx.biases});
+            return nx;
+        }
+        auto q = mx::quantize(w, 64, 4, "affine");
+        auto nx = nax_affine_from_quantized(q[0], q[1], q[2], 64);
+        mx::eval({nx.words, nx.scales, nx.biases});
+        return nx;
+    };
+    auto mk_head_nax = [&](uint32_t seed, bool mxfp4) {
+        // Scatter 20 high-margin vocabulary classes across all 256 rows so every top-16 block and merge stage
+        // is exercised while top-16 logit margins exceed 1-ULP BF16 attention rounding (~0.06).
+        std::vector<float> wv(size_t(V) * D);
+        uint32_t s = seed * 2654435761u + 97u;
+        const float sc = 1.2f / std::sqrt(float(D));
+        for (int r = 0; r < V; ++r) {
+            const int rank = (r * 37 + 11) % V;
+            for (int c = 0; c < D; ++c) {
+                s = s * 1664525u + 1013904223u;
+                float v = (float(int32_t(s >> 8) - (1 << 23)) / float(1 << 23)) * sc;
+                if (rank < 20 && c < (20 - rank) * 6) v += 0.25f;
+                wv[size_t(r) * D + c] = v;
+            }
+        }
+        auto w = mx::astype(mx::array(wv.data(), {V, D}, mx::float32), mx::bfloat16);
+        if (mxfp4) {
+            auto q = mx::quantize(w, 32, 4, "mxfp4");
+            auto nx = nax_mxfp4_from_quantized(q[0], q[1]);
+            mx::eval({nx.words, nx.scales, nx.biases});
+            return nx;
+        }
+        auto q = mx::quantize(w, 64, 4, "affine");
+        auto nx = nax_affine_from_quantized(q[0], q[1], q[2], 64);
+        mx::eval({nx.words, nx.scales, nx.biases});
+        return nx;
+    };
+    auto mk_f32_0 = [](mx::Shape sh, uint32_t seed, float sc) {
+        size_t n = 1; for (int d : sh) n *= size_t(d);
+        std::vector<float> v(n);
+        uint32_t s = seed * 2654435761u + 53u;
+        for (size_t i = 0; i < n; ++i) {
+            s = s * 1664525u + 1013904223u;
+            v[i] = (float(int32_t(s >> 8) - (1 << 23)) / float(1 << 23)) * sc;
+        }
+        auto a = mx::array(v.data(), sh, mx::float32);
+        mx::eval(a);
+        return a;
+    };
+
+    auto mk_xrow = [&](uint32_t seed) {
+        std::vector<float> v(static_cast<size_t>(D));
+        uint32_t s = seed * 2654435761u + 17u;
+        for (int c = 0; c < D; ++c) {
+            s = s * 1664525u + 1013904223u;
+            v[size_t(c)] = (c < 128 ? 0.8f : 0.0f) + (float(int32_t(s >> 8) - (1 << 23)) / float(1 << 23)) * 0.35f;
+        }
+        auto a = mx::astype(mx::array(v.data(), {1, D}, mx::float32), mx::bfloat16);
+        mx::eval(a);
+        return a;
+    };
+    auto fc = mk_nax(D, feat_w, 1u);
+    auto fc_norm = mk_f32({D}, 2u, 0.1f);
+    auto out_norm = mk_f32({D}, 3u, 0.1f);
+    auto mask_row = mk_xrow(4u);
+    auto head_aff = mk_head_nax(5u, false);
+    auto head_mx = mk_head_nax(6u, true);
+    struct Ly { NaxAffine kv, qkv, o, gu, dn; mx::array in_n, post_n, q_n, k_n, ab, mb, ak, mk; };
+    std::vector<Ly> lys;
+    for (int l = 0; l < L; ++l) {
+        uint32_t s = 100u + 20u * uint32_t(l);
+        lys.push_back(Ly{mk_nax(2 * G * HD, D, s), mk_nax((H + 2 * G) * HD, D, s + 1u),
+                         mk_nax(D, H * HD, s + 2u), mk_nax(2 * I, D, s + 3u), mk_nax(D, I, s + 4u),
+                         mk_f32({D}, s + 5u, 0.1f), mk_f32({D}, s + 6u, 0.1f),
+                         mk_f32({HD}, s + 7u, 0.1f), mk_f32({HD}, s + 8u, 0.1f),
+                         mk_f32_0({4 * D}, s + 9u, 0.15f), mk_f32_0({4 * D}, s + 10u, 0.15f),
+                         mk_bf16({4 * D / group, D}, s + 11u, 1.0f / std::sqrt(float(D))),
+                         mk_bf16({4 * D / group, D}, s + 12u, 1.0f / std::sqrt(float(D)))});
+    }
+    std::vector<Q4DfLayerRefs> lrefs;
+    for (auto& Y : lys) {
+        lrefs.push_back(Q4DfLayerRefs{&Y.kv, &Y.qkv, &Y.o, &Y.gu, &Y.dn,
+                                      &Y.in_n, &Y.post_n, &Y.q_n, &Y.k_n, &Y.ab, &Y.mb, &Y.ak, &Y.mk});
+    }
+    auto st = std::make_shared<Q4DfMetalState>();
+    st->init(D, H, G, I, block, group);
+    st->ensure_head_scratch((((V + 31) / 32) + 3) / 4);
+    auto mk_args = [&](int m, int bound) {
+        Q4DfArgs a{}; a.M = m; a.D = D; a.H = H; a.G = G; a.HD = HD; a.I = I;
+        a.BLOCK = block; a.WINDOW = window; a.CAP = cap; a.GROUP = group;
+        a.CAUSAL = 0; a.BOUND = bound; a.eps = eps; a.theta = theta; a.attn_scale = scale;
+        return a;
+    };
+
+    std::vector<mx::array> km, vm, kr, vr;
+    for (int l = 0; l < L; ++l) {
+        km.push_back(mx::zeros({1, G, cap, HD}, mx::bfloat16)); vm.push_back(mx::zeros({1, G, cap, HD}, mx::bfloat16));
+        kr.push_back(mx::zeros({1, G, cap, HD}, mx::bfloat16)); vr.push_back(mx::zeros({1, G, cap, HD}, mx::bfloat16));
+    }
+    mx::eval(km); mx::eval(vm); mx::eval(kr); mx::eval(vr);
+    mx::array hd_m(0, mx::int32), fl_m(0, mx::int32), hd_r(0, mx::int32), fl_r(0, mx::int32);
+    int pos = 0;
+
+    auto do_inject = [&](const mx::array& feats, int cnt_i, bool run_ref) {
+        const int rows = feats.shape(0);
+        auto cnt_a = mx::array(cnt_i, mx::int32), pos_a = mx::array(pos, mx::int32);
+        std::vector<mx::array> in{feats, mx::reshape(cnt_a, {1}), mx::reshape(pos_a, {1}), mx::reshape(hd_m, {1}), mx::reshape(fl_m, {1})};
+        for (int l = 0; l < L; ++l) { in.push_back(km[size_t(l)]); in.push_back(vm[size_t(l)]); }
+        auto prim = std::make_shared<Q4DfInjectPrimitive>(mx::default_stream(mx::Device::gpu), st, mk_args(rows, std::min(window, pos + rows)), &fc, &fc_norm, lrefs);
+        auto outs = mx::array::make_arrays({{}, {}}, {mx::int32, mx::int32}, std::move(prim), std::move(in));
+        hd_m = outs[0]; fl_m = outs[1];
+        mx::eval({hd_m, fl_m});
+        if (run_ref) {
+            auto enc = mx::astype(mx::fast::rms_norm(mx::astype(nax_affine_matmul(fc, feats, true, false), mx::float32), fc_norm, eps), mx::bfloat16);
+            auto live = mx::minimum(mx::maximum(cnt_a, mx::array(0, mx::int32)), mx::array(rows, mx::int32));
+            auto j = mx::arange(rows, mx::int32);
+            auto sl = mx::where(mx::less(j, live), mx::add(mx::array(block, mx::int32), mx::remainder(mx::add(hd_r, j), mx::array(window, mx::int32))), mx::array(block + window, mx::int32));
+            auto idx = mx::broadcast_to(mx::reshape(sl, {1, 1, rows, 1}), {1, G, rows, HD});
+            for (int l = 0; l < L; ++l) {
+                auto kv = nax_affine_matmul(lys[size_t(l)].kv, enc, true, false);
+                auto [k, v] = dflash_kv_heads(kv, lys[size_t(l)].k_n, G, pos_a, eps, theta);
+                kr[size_t(l)] = mx::put_along_axis(kr[size_t(l)], idx, k, 2);
+                vr[size_t(l)] = mx::put_along_axis(vr[size_t(l)], idx, v, 2);
+            }
+            hd_r = mx::remainder(mx::add(hd_r, live), mx::array(window, mx::int32));
+            fl_r = mx::minimum(mx::add(fl_r, live), mx::array(window, mx::int32));
+            mx::eval({hd_r, fl_r}); mx::eval(kr); mx::eval(vr);
+        }
+        pos += cnt_i;
+    };
+
+    auto run_metal_bb = [&](const mx::array& x0, int p_now, int bound, const mx::array& fl_a,
+                            const std::vector<mx::array>& kk, const std::vector<mx::array>& vv, const NaxAffine& hn) {
+        std::vector<mx::array> in{x0, mx::reshape(mx::array(p_now, mx::int32), {1}), mx::reshape(fl_a, {1})};
+        for (int l = 0; l < L; ++l) { in.push_back(kk[size_t(l)]); in.push_back(vv[size_t(l)]); }
+        auto prim = std::make_shared<Q4DfBackbonePrimitive>(mx::default_stream(mx::Device::gpu), st, mk_args(block, bound), &mask_row, &out_norm, lrefs, &hn, V, d_max);
+        auto outs = mx::array::make_arrays({{block, D}, {d_max, 16}, {d_max, 16}}, {mx::bfloat16, mx::uint32, mx::float32}, std::move(prim), std::move(in));
+        mx::eval(outs);
+        return outs;
+    };
+
+    auto run_mlx_bb = [&](const mx::array& x0, int p_now, int bound, const mx::array& fl_a, const NaxAffine& hn) {
+        auto mask = dflash_block_mask(block, bound, false, fl_a);
+        auto x = mx::astype(mx::concatenate({x0, mx::broadcast_to(mask_row, {block - 1, D})}, 0), mx::bfloat16);
+        const int span = block + bound;
+        auto pos_a = mx::array(p_now, mx::int32);
+        for (int l = 0; l < L; ++l) {
+            const auto& Y = lys[size_t(l)];
+            auto nrm = mx::astype(mx::fast::rms_norm(mx::astype(x, mx::float32), Y.in_n, eps), mx::bfloat16);
+            auto krn = mx::matmul(nrm, mx::swapaxes(Y.ak, -1, -2));
+            auto inp = dflash_conv(nrm, krn, Y.ab, group, 0);
+            auto qkv = nax_affine_matmul(Y.qkv, inp, true, false);
+            auto [q, k, v] = dflash_qkv_heads(qkv, Y.q_n, Y.k_n, H, G, pos_a, eps, theta);
+            auto ks = bound > 0 ? mx::slice(mx::slice_update(kr[size_t(l)], k, {0, 0, 0, 0}, {1, G, block, HD}), {0, 0, 0, 0}, {1, G, span, HD}) : k;
+            auto vs = bound > 0 ? mx::slice(mx::slice_update(vr[size_t(l)], v, {0, 0, 0, 0}, {1, G, block, HD}), {0, 0, 0, 0}, {1, G, span, HD}) : v;
+            auto att = mask ? mx::fast::scaled_dot_product_attention(q, ks, vs, scale, "array", *mask)
+                            : mx::fast::scaled_dot_product_attention(q, ks, vs, scale);
+            att = mx::reshape(mx::transpose(mx::squeeze(att, 0), {1, 0, 2}), {block, H * HD});
+            x = dflash_conv(nax_affine_matmul(Y.o, att, true, false), krn, Y.ab, group, 1, x);
+            nrm = mx::astype(mx::fast::rms_norm(mx::astype(x, mx::float32), Y.post_n, eps), mx::bfloat16);
+            krn = mx::matmul(nrm, mx::swapaxes(Y.mk, -1, -2));
+            inp = dflash_conv(nrm, krn, Y.mb, group, 0);
+            auto act = dflash_swiglu(nax_affine_matmul(Y.gu, inp, true, false), I);
+            x = dflash_conv(nax_affine_matmul(Y.dn, act, true, false), krn, Y.mb, group, 1, x);
+        }
+        auto hid = mx::astype(mx::fast::rms_norm(mx::astype(x, mx::float32), out_norm, eps), mx::bfloat16);
+        auto logits = nax_affine_matmul(hn, mx::slice(hid, {1, 0}, {1 + d_max, D}), true, false);
+        auto top = dflash_top16(logits, V);
+        mx::eval({hid, top.first, top.second});
+        return std::vector<mx::array>{hid, top.first, top.second};
+    };
+
+    // Partly filled (12 < 48, nch=1), full (48 == 48, nch=4), and wrapped (72 > 48, nch=4) rings; affine & mxfp4 heads.
+    const std::vector<std::tuple<int, int, const char*>> stages{
+        {12, 12, "part"}, {12, 12, "fill1"}, {12, 12, "fill2"}, {12, 12, "full"}, {12, 12, "wrap1"}, {12, 12, "wrap"}};
+    int st_i = 0;
+    for (auto [rows, live, tag] : stages) {
+        do_inject(mk_bf16({rows, feat_w}, 200u + uint32_t(st_i++), 0.5f), live, true);
+        if (std::string(tag) != "part" && std::string(tag) != "full" && std::string(tag) != "wrap") continue;
+        const int bnd = std::min(window, pos);
+        for (int l = 0; l < L; ++l) {
+            auto k_ring_err = mx::max(mx::abs(mx::subtract(
+                mx::astype(mx::slice(km[size_t(l)], {0, 0, block, 0}, {1, G, block + bnd, HD}), mx::float32),
+                mx::astype(mx::slice(kr[size_t(l)], {0, 0, block, 0}, {1, G, block + bnd, HD}), mx::float32))));
+            auto v_ring_err = mx::max(mx::abs(mx::subtract(
+                mx::astype(mx::slice(vm[size_t(l)], {0, 0, block, 0}, {1, G, block + bnd, HD}), mx::float32),
+                mx::astype(mx::slice(vr[size_t(l)], {0, 0, block, 0}, {1, G, block + bnd, HD}), mx::float32))));
+            mx::eval({k_ring_err, v_ring_err});
+            check(k_ring_err.item<float>() == 0.0f, (std::string("q4df_") + tag + "_ring_k_exact").c_str());
+            check(v_ring_err.item<float>() == 0.0f, (std::string("q4df_") + tag + "_ring_v_exact").c_str());
+        }
+        auto x0 = mk_xrow(300u + uint32_t(st_i));
+        for (int mh = 0; mh < 2; ++mh) {
+            const NaxAffine& hn = mh ? head_mx : head_aff;
+            auto mo = run_metal_bb(x0, pos, bnd, fl_m, km, vm, hn);
+            auto ro = run_mlx_bb(x0, pos, bnd, fl_r, hn);
+            auto herr = mx::max(mx::abs(mx::subtract(mx::astype(mo[0], mx::float32), mx::astype(ro[0], mx::float32))));
+            auto hpk = mx::max(mx::abs(mx::astype(ro[0], mx::float32)));
+            auto uerr = mx::max(mx::abs(mx::subtract(mo[2], ro[2])));
+            auto ieq = mx::array_equal(mo[1], ro[1]);
+            // Also verify fused k_q4df_head_top16 matches dflash_top16(nax_affine_matmul) bit-for-bit on mo[0]
+            auto ref_top_on_mo = dflash_top16(nax_affine_matmul(hn, mx::slice(mo[0], {1, 0}, {1 + d_max, D}), true, false), V);
+            auto h_id_eq = mx::array_equal(mo[1], ref_top_on_mo.first);
+            auto h_u_err = mx::max(mx::abs(mx::subtract(mo[2], ref_top_on_mo.second)));
+            mx::eval({herr, hpk, uerr, ieq, h_id_eq, h_u_err});
+            const std::string nm = std::string("q4df_") + tag + (mh ? "_mxfp4" : "_aff");
+            std::printf("%s hid_err=%.6f peak=%.3f unary_err=%.6f head_u=%.6f ids_eq=%d head_ids_eq=%d\n",
+                        nm.c_str(), herr.item<float>(), hpk.item<float>(), uerr.item<float>(),
+                        h_u_err.item<float>(), int(ieq.item<bool>()), int(h_id_eq.item<bool>()));
+            check(herr.item<float>() <= hpk.item<float>() * 3e-2f, (nm + "_hid").c_str());
+            check(ieq.item<bool>(), (nm + "_top16_ids").c_str());
+            check(h_id_eq.item<bool>(), (nm + "_head_exact_ids").c_str());
+            check(h_u_err.item<float>() == 0.0f, (nm + "_head_exact_unary").c_str());
+        }
+    }
+
+    // Ring keep/restore buffer isolation: confirm mx::copy aliases while q4df_deep_copy_ring isolates past-window writes.
+    auto snap_u16 = [](const mx::array& a) {
+        auto v = mx::contiguous(mx::view(a, mx::uint16)); mx::eval(v);
+        return std::vector<uint16_t>(v.data<uint16_t>(), v.data<uint16_t>() + v.size());
+    };
+    auto alias_chk = mx::copy(km[0]); mx::eval(alias_chk);
+    check(alias_chk.buffer().ptr() == km[0].buffer().ptr(), "mlx_copy_shares_buffer_confirmed");
+    const auto host_alias_before = snap_u16(alias_chk);
+
+    const int kept_pos = pos;
+    const mx::array kept_fl = mx::array(fl_m.item<int32_t>(), mx::int32);
+    auto x_probe = mk_bf16({1, D}, 400u, 0.5f);
+    auto before_out = run_metal_bb(x_probe, kept_pos, window, kept_fl, km, vm, head_mx);
+    std::vector<mx::array> kept_k, kept_v;
+    std::vector<std::vector<uint16_t>> host_k, host_v;
+    for (int l = 0; l < L; ++l) {
+        kept_k.push_back(q4df_deep_copy_ring(km[size_t(l)]));
+        kept_v.push_back(q4df_deep_copy_ring(vm[size_t(l)]));
+    }
+    mx::eval(kept_k); mx::eval(kept_v);
+    for (int l = 0; l < L; ++l) {
+        check(kept_k[size_t(l)].buffer().ptr() != km[size_t(l)].buffer().ptr(), "q4df_keep_new_buf_k");
+        check(kept_v[size_t(l)].buffer().ptr() != vm[size_t(l)].buffer().ptr(), "q4df_keep_new_buf_v");
+        host_k.push_back(snap_u16(kept_k[size_t(l)]));
+        host_v.push_back(snap_u16(kept_v[size_t(l)]));
+    }
+    // Overwrite live ring completely (> window = 48 rows) + run backbone scratch writes
+    for (int step = 0; step < 5; ++step) {
+        do_inject(mk_bf16({12, feat_w}, 500u + uint32_t(step), 0.5f), 12, false);
+        run_metal_bb(mk_bf16({1, D}, 600u + uint32_t(step), 0.5f), pos, window, fl_m, km, vm, head_mx);
+    }
+    check(snap_u16(alias_chk) != host_alias_before, "mlx_copy_corrupted_on_overwrite");
+    for (int l = 0; l < L; ++l) {
+        check(snap_u16(kept_k[size_t(l)]) == host_k[size_t(l)], "q4df_keep_bytes_intact_k");
+        check(snap_u16(kept_v[size_t(l)]) == host_v[size_t(l)], "q4df_keep_bytes_intact_v");
+    }
+    // Restore via deep copy and verify draft matches pre-overwrite snapshot identically, and subsequent writes leave kept intact
+    std::vector<mx::array> rest_k, rest_v;
+    for (int l = 0; l < L; ++l) {
+        rest_k.push_back(q4df_deep_copy_ring(kept_k[size_t(l)]));
+        rest_v.push_back(q4df_deep_copy_ring(kept_v[size_t(l)]));
+    }
+    mx::eval(rest_k); mx::eval(rest_v);
+    auto rest_out = run_metal_bb(x_probe, kept_pos, window, kept_fl, rest_k, rest_v, head_mx);
+    auto eq_hid = mx::array_equal(rest_out[0], before_out[0]);
+    auto eq_ids = mx::array_equal(rest_out[1], before_out[1]);
+    mx::eval({eq_hid, eq_ids});
+    check(eq_hid.item<bool>(), "q4df_restore_hid_exact");
+    check(eq_ids.item<bool>(), "q4df_restore_ids_exact");
+    for (int l = 0; l < L; ++l) {
+        check(snap_u16(kept_k[size_t(l)]) == host_k[size_t(l)], "q4df_restore_leaves_kept_intact_k");
+        check(snap_u16(kept_v[size_t(l)]) == host_v[size_t(l)], "q4df_restore_leaves_kept_intact_v");
     }
 }

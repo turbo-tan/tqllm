@@ -245,6 +245,7 @@ struct Qwen4DFlash2::Impl {
             const int cap = block + window + 1;
             c.k = mx::zeros({1, G, cap, HD}, mx::bfloat16);
             c.v = mx::zeros({1, G, cap, HD}, mx::bfloat16);
+            mx::eval({*c.k, *c.v});
         }
     }
 
@@ -450,7 +451,7 @@ Qwen4DFlash2::Kept Qwen4DFlash2::keep() const {
     if (i.head_dev) throw std::logic_error("qwen4 MLX DFlash2: keep during device decode");
     Kept kept{i.end, i.filled, {}};
     for (const auto& Y : i.layers)
-        if (Y.k) { kept.rows.push_back(mx::copy(*Y.k)); kept.rows.push_back(mx::copy(*Y.v)); }
+        if (Y.k) { kept.rows.push_back(q4df_deep_copy_ring(*Y.k)); kept.rows.push_back(q4df_deep_copy_ring(*Y.v)); }
     if (!kept.rows.empty()) mx::eval(kept.rows);
     return kept;
 }
@@ -461,10 +462,14 @@ void Qwen4DFlash2::restore(const Kept& kept) {
     i.end = kept.end;
     i.filled = kept.filled;
     i.head = i.end % i.window;
+    std::vector<mx::array> live;
     for (size_t l = 0; l < i.layers.size() && 2 * l + 1 < kept.rows.size(); ++l) {
-        i.layers[l].k = mx::copy(kept.rows[2 * l]);
-        i.layers[l].v = mx::copy(kept.rows[2 * l + 1]);
+        i.layers[l].k = q4df_deep_copy_ring(kept.rows[2 * l]);
+        i.layers[l].v = q4df_deep_copy_ring(kept.rows[2 * l + 1]);
+        live.push_back(*i.layers[l].k);
+        live.push_back(*i.layers[l].v);
     }
+    if (!live.empty()) mx::eval(live);
 }
 
 void Qwen4DFlash2::inject(const mx::array& features, int position) {

@@ -6,6 +6,14 @@
 
 namespace {
 
+inline mx::array q4df_deep_copy_ring(const mx::array& a) {
+    // MLX mx::copy / mx::contiguous share the underlying buffer; slice + concatenate allocates a fresh buffer
+    // so in-place Metal inject / qkv_store cannot mutate kept snapshots or shared restored rings.
+    const int cap = a.shape(2), mid = cap / 2;
+    return mx::concatenate({mx::slice(a, {0, 0, 0, 0}, {a.shape(0), a.shape(1), mid, a.shape(3)}),
+                            mx::slice(a, {0, 0, mid, 0}, {a.shape(0), a.shape(1), cap, a.shape(3)})}, 2);
+}
+
 struct Q4DfArgs {
     int32_t M;
     int32_t K;
