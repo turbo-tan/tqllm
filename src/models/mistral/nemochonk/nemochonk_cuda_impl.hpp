@@ -509,17 +509,24 @@ struct NemoChonkCuda final : Engine {
                                 : (mtp_h_fallback.empty() ? nullptr : const_cast<float *>(mtp_h_fallback.data()));
         }
     };
+    // One conversation: its DSA rows once, and the recurrent states at each position it can resume from (system prompt,
+    // last user turn, prompt end). A client that rewrites its history still matches an earlier point.
     struct ParkedConv {
+        struct Point {
+            uint32_t pos = 0;
+            bool mtp_valid = false;
+            std::vector<float> gdp, mtp_h;
+            size_t host_bytes() const noexcept { return (gdp.size() + mtp_h.size()) * sizeof(float); }
+        };
         std::vector<uint32_t> seq;
         std::vector<ImageSpanKey> imgs;
-        bool mtp_valid = false;
         uint64_t lru_tick = 0;
-        std::vector<float> gdp;
-        std::vector<float> mtp_h;
-        std::vector<uint16_t> dsa_kv;  // per attn_cache: k[pos*hd], v[pos*hd], ik[pos*id]
+        std::vector<Point> points;     // ascending pos, the last one at seq.size()
+        std::vector<uint16_t> dsa_kv;  // per attn_cache: k[n*hd], v[n*hd], ik[n*id], n = seq.size()
         size_t host_bytes() const noexcept {
-            return seq.size() * sizeof(uint32_t) + gdp.size() * sizeof(float) +
-                   mtp_h.size() * sizeof(float) + dsa_kv.size() * sizeof(uint16_t);
+            size_t b = seq.size() * sizeof(uint32_t) + dsa_kv.size() * sizeof(uint16_t);
+            for (const auto & pt : points) b += pt.host_bytes();
+            return b;
         }
     };
     std::vector<uint32_t> pc_seq;
@@ -901,8 +908,8 @@ struct NemoChonkCuda final : Engine {
                                 const std::vector<ImageSpanKey> & cur_imgs,
                                 bool need_mtp,
                                 int * best_idx = nullptr) const;
-    void save_to_park(const PrefixSnap & snap);
-    void restore_from_park(int park_idx);
+    void save_to_park(uint32_t keep_below);
+    void restore_from_park(int park_idx, uint32_t pos);
 
     // Forward helpers
     static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {

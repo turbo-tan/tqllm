@@ -18,6 +18,12 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   reference implementation. The text changes; `--qsa-from N` sets another start.
 
 ### Fixed
+- **NemoChonk: system RAM is used for experts again when one layer is fully in VRAM** (#382). With files whose MTP layer has its own expert size, such as
+  the EXL3 1.75bpw file of Flash 422B on a 96 GB card, the RAM tier switched itself off without a message, and `TQLLM_HOST_TIER` had no effect.
+  Every expert missing in VRAM was then read from the file.
+- **NemoChonk: long chats are kept when another request comes in between** (#381). A chat was only kept up to 512 MB (about 34K tokens with Flash 422B);
+  above that the next turn read the whole prompt again. The limit now follows the free RAM (at most a quarter of the RAM or 16 GB). A chat whose
+  history the client rewrites resumes at its system prompt or its last user message.
 - **Muse-Glimmer-1.5 with a DFlash2 drafter on a nearly full GPU** (#425). The kernel that builds the draft tree reserved about 370 MiB (RTX 3090) at its first launch. When that did not fit, CUDA refused the launch and the engine went on with an empty tree: the answer stopped after a few tokens, or the next step could read invalid memory. The kernel now reserves nothing, and a refused launch is an error. This also covers the other models that use this drafter's tree.
 - **Muse-Glimmer-1.5: large images next to a drafter on 16 GB** (#426). The drafter's optional FP8 path took up to 2.2 GB and left no room for an image; it now starts only if 1 GiB stays free. The image encoder needs about half the memory for a 2048x1536 image.
 - **Muse-Glimmer-1.5 TQ files on two GPUs** (#422). With `--split tp` and a DFlash2 drafter the first request failed with "an illegal memory access was encountered". With `--split tp` and `--split layer`, part of the prompt was not computed on the second GPU: a kernel that needs more than 48 KB of shared memory was allowed to use it only on the GPU that ran first. The server still answered, so the only sign was different text. All launchers now do this for each GPU.
