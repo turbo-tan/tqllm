@@ -106,6 +106,12 @@ inline bool kv_host_is_prefix(const std::vector<uint8_t> & on_host, size_t writt
     for (; i < w; ++i) if (on_host[i]) return false;
     return true;
 }
+// Whether written rows sit on the host. Pages past the written ones are host pages until a write promotes them, so counting
+// them says yes for every buffer that is not full: each request then dropped its kept sequence and its graphs (#441).
+inline bool kv_host_holds_rows(const std::vector<uint8_t> & on_host, size_t written_pages) {
+    const size_t w = std::min(written_pages, on_host.size());
+    return std::any_of(on_host.begin(), on_host.begin() + ptrdiff_t(w), [](uint8_t h) { return h != 0; });
+}
 // Leading pages a fresh buffer puts on the host before `written` bytes are copied in at once (conversation state import):
 // kv_to_host's front for that length (`front`), and at least the written pages the device share cannot hold, so the share
 // takes the newest rows and the host pages stay a prefix of the written ones.

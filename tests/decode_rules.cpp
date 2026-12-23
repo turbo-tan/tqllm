@@ -1463,6 +1463,11 @@ int main() {
         using tqllm::flashnext::I8hKernel;
         check(i8h_kernel(true, true, 4, 2048) == I8hKernel::Mma && i8h_kernel(false, true, 4, 2048) == I8hKernel::Fast &&
               i8h_kernel(false, true, 2, 512) == I8hKernel::Fast, "sm_80+: I8H never takes the Volta kernel");
+        check(tqllm::flashnext::i8h_use_mma(true, true, false, 3, 8) == tqllm::flashnext::i8h_use_mma(true, true, false, 4, 8) &&
+              tqllm::flashnext::i8h_use_mma(true, true, true, 3, 8) == tqllm::flashnext::i8h_use_mma(true, true, true, 4, 8),
+              "i8h_use_mma: exact mode picks by shape only (3 rows == 4 rows)");
+        check(tqllm::flashnext::i8h_use_mma(false, true, false, 8, 8) && !tqllm::flashnext::i8h_use_mma(false, true, false, 16, 8),
+              "i8h_use_mma: non-exact swiglu uses MMA up to 8 tokens only");
         check(i8h_kernel(false, false, 2, 512) == I8hKernel::Volta && i8h_kernel(false, false, 1, 512) == I8hKernel::Volta &&
               i8h_kernel(false, false, 4, 48) == I8hKernel::Fast, "sm_70: Volta I8H kernel for 1+ tokens and cols % 32");
         check(small_card_mtp_slots(true, 256, 23) == 64 && small_card_mtp_slots(true, 256, 8) == 64,

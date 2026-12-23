@@ -127,7 +127,7 @@ inline std::optional<NaxAffine> qwen4_pack_nax_padded(const Qwen4Matrix& m, int 
     return std::nullopt;
 }
 
-inline void pack_layer_matrices(LayerWeights& l, int hc_di_align = 128) {
+inline void pack_layer_matrices(LayerWeights& l, int hc_di_align = 64) {
     namespace mx = mlx::core;
     auto gguf_nax = [](Qwen4Matrix& m) {
         if (m.gguf) qwen4_maybe_nax(m);

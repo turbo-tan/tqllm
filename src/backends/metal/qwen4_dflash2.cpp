@@ -1,5 +1,6 @@
 #include "qwen4_dflash2.hpp"
 #include "contig_rc.hpp"
+#include "dflash_block_mask.hpp"
 #include "qwen4.hpp"
 #include "debug.hpp"
 #include "dflash_mlx.hpp"
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -58,6 +60,7 @@ struct Qwen4DFlash2::Impl {
     int D = 0, V = 0, H = 0, G = 0, HD = 0, I = 0, L = 0;
     int block = 8, group = 16, rank = 256, window = 2048;
     uint32_t mask_id = 0;
+    bool causal = false;  // a block row sees the block only up to itself (config is_causal)
     float eps = 1e-6f, theta = 1e7f;
     std::vector<int> raw_layers, tap_layers;
     std::vector<DfLayer> layers;
@@ -68,7 +71,9 @@ struct Qwen4DFlash2::Impl {
     int end = 0, head = 0, filled = 0;
     // Device-pipelined ring state while DraftAhead is active
     std::optional<mx::array> head_dev, filled_dev;
-    int fill_settled = 0, fill_unsettled = 0;
+    int fill_settled = 0;
+    std::vector<int> unsettled;  // row bounds of the queued injects whose kept count the host has not read yet
+    int fill_bound() const { return std::min(window, std::accumulate(unsettled.begin(), unsettled.end(), fill_settled)); }
 
     Impl(const std::string& folder, Qwen4& tgt)
         : target(tgt),
@@ -99,6 +104,7 @@ struct Qwen4DFlash2::Impl {
         L = int(f.num("num_hidden_layers"));
         eps = float(f.num("rms_norm_eps"));
         window = int(f.num("sliding_window"));
+        causal = dflash_block_causal(f.config());
         block = int(dn("block_size"));
         group = int(dn("conv_group_size"));
         rank = int(dn("selector_rank"));
@@ -200,8 +206,8 @@ struct Qwen4DFlash2::Impl {
         mask_row = bf16(target.embed_tokens(mid));
         mx::eval({mask_row, zero_id1, zero_un1});
 
-        std::fprintf(stderr, "qwen4 MLX: DFlash2 loaded from %s (%d layers, tap_offset=%d, %s)\n",
-                     folder.c_str(), L, tap_offset, use_q4 && m5_matrix_unit() ? "q4-nax" : "q8");
+        std::fprintf(stderr, "qwen4 MLX: DFlash2 loaded from %s (%d layers, tap_offset=%d, %s, %s block)\n",
+                     folder.c_str(), L, tap_offset, use_q4 && m5_matrix_unit() ? "q4-nax" : "q8", causal ? "causal" : "open");
     }
 
     mx::array rms(const mx::array& x, const mx::array& w) const {
@@ -222,12 +228,13 @@ struct Qwen4DFlash2::Impl {
         head_dev = mx::array(head, mx::int32);
         filled_dev = mx::array(filled, mx::int32);
         fill_settled = filled;
-        fill_unsettled = 0;
+        unsettled.clear();
     }
 
     mx::array run_backbone_device(const mx::array& anchor, const mx::array& pos, int bound,
-                                  const std::optional<mx::array>& mask) {
+                                  const std::optional<mx::array>& filled_slots) {
         const int n = block, qn = H * HD;
+        const auto mask = dflash_block_mask(n, bound, causal, filled_slots);
         auto x0 = bf16(target.embed_device(mx::reshape(anchor, {1})));
         auto x = bf16(mx::concatenate({x0, mx::broadcast_to(mask_row, {n - 1, D})}, 0));
         const int span = n + bound;
@@ -272,7 +279,7 @@ struct Qwen4DFlash2::Impl {
         return dflash_select(ids, unary, gate, succ, predecessor, anchor_id, count);
     }
 
-    std::array<mx::array, 4> select_tree_from_hidden(const mx::array& hid, const mx::array& anchor,
+    std::array<mx::array, 3> select_tree_from_hidden(const mx::array& hid, const mx::array& anchor,
                                                      int nodes, int children, float tau) const {
         const int d_max = std::min(block - 1, std::min(7, std::max(1, nodes - 1)));
         auto hid_tail = mx::slice(hid, {1, 0}, {1 + d_max, D});
@@ -282,12 +289,10 @@ struct Qwen4DFlash2::Impl {
         if (dv) ids_tail = mx::take(*dv, ids_tail, 0);
         auto gate_tail = selector.apply(hid_tail);
         auto anchor_id = mx::reshape(mx::astype(anchor, mx::uint32), {});
+        mx::array path_lp(0.0f);
         auto tr = dflash_select_tree_fast(ids_tail, unary_tail, gate_tail, successor, predecessor,
-                                          anchor_id, nodes, children, tau, 1.0f);
-        auto anc_rows = mx::reshape(tr[3], {nodes, 8, 1});
-        auto cols = mx::reshape(mx::arange(nodes, mx::int32), {1, 1, nodes});
-        auto visible = mx::any(mx::equal(anc_rows, cols), 1);
-        return {tr[0], tr[1], tr[2], visible};
+                                          anchor_id, nodes, children, tau, 1.0f, &path_lp);
+        return {tr[0], tr[1], path_lp};
     }
 };
 
@@ -316,7 +321,8 @@ void Qwen4DFlash2::reset() {
     impl_->end = impl_->head = impl_->filled = 0;
     impl_->head_dev.reset();
     impl_->filled_dev.reset();
-    impl_->fill_settled = impl_->fill_unsettled = 0;
+    impl_->fill_settled = 0;
+    impl_->unsettled.clear();
     for (auto& Y : impl_->layers) {
         Y.k.reset();
         Y.v.reset();
@@ -414,7 +420,7 @@ mx::array Qwen4DFlash2::draft(uint32_t anchor, int position, int count) {
 void Qwen4DFlash2::inject_device(const mx::array& features, const mx::array& count, const mx::array& position) {
     auto& i = *impl_;
     const int rows = features.shape(0), feat_w = int(i.tap_layers.size()) * i.D;
-    if (features.ndim() != 2 || features.shape(1) != feat_w || rows < 1 || rows > i.block ||
+    if (features.ndim() != 2 || features.shape(1) != feat_w || rows < 1 || rows > i.window ||
         count.ndim() != 0 || count.dtype() != mx::int32 ||
         position.ndim() != 0 || position.dtype() != mx::int32)
         throw std::invalid_argument("qwen4 MLX DFlash2: invalid device inject");
@@ -437,26 +443,26 @@ void Qwen4DFlash2::inject_device(const mx::array& features, const mx::array& cou
     }
     i.head_dev = mx::remainder(mx::add(*i.head_dev, live), mx::array(i.window, mx::int32));
     i.filled_dev = mx::minimum(mx::add(*i.filled_dev, live), mx::array(i.window, mx::int32));
-    ++i.fill_unsettled;
+    i.unsettled.push_back(rows);
 }
 
 void Qwen4DFlash2::settle_device_inject(int rows) {
     auto& i = *impl_;
-    if (i.fill_unsettled <= 0) throw std::logic_error("qwen4 MLX DFlash2: settle without unsettled inject");
-    --i.fill_unsettled;
+    if (i.unsettled.empty()) throw std::logic_error("qwen4 MLX DFlash2: settle without unsettled inject");
+    i.unsettled.erase(i.unsettled.begin());
     i.fill_settled = std::min(i.window, i.fill_settled + rows);
 }
 
 void Qwen4DFlash2::settle_to_host(int position) {
     auto& i = *impl_;
     if (i.head_dev) {
-        if (i.fill_unsettled != 0) throw std::logic_error("qwen4 MLX DFlash2: unsettled inject on settle_to_host");
+        if (!i.unsettled.empty()) throw std::logic_error("qwen4 MLX DFlash2: unsettled inject on settle_to_host");
         mx::eval({*i.head_dev, *i.filled_dev});
         i.head = i.head_dev->item<int32_t>();
         i.filled = i.filled_dev->item<int32_t>();
         i.head_dev.reset();
         i.filled_dev.reset();
-        i.fill_settled = i.fill_unsettled = 0;
+        i.fill_settled = 0;
     }
     i.end = position;
 }
@@ -467,34 +473,22 @@ mx::array Qwen4DFlash2::draft_device_at(const mx::array& anchor, const mx::array
         position.ndim() != 0 || position.dtype() != mx::int32)
         throw std::invalid_argument("qwen4 MLX DFlash2: invalid device draft request");
     i.to_device();
-    const int bound = std::min(i.window, i.fill_settled + i.block * i.fill_unsettled);
-    const int span = i.block + bound;
-    std::optional<mx::array> mask;
-    if (bound > i.fill_settled) {
-        mask = mx::reshape(mx::less(mx::arange(span, mx::int32),
-                                    mx::add(*i.filled_dev, mx::array(i.block, mx::int32))),
-                           {1, 1, 1, span});
-    }
-    auto hid = i.run_backbone_device(anchor, position, bound, mask);
+    const int bound = i.fill_bound();
+    const auto filled = bound > i.fill_settled ? i.filled_dev : std::nullopt;  // slots a queued inject may leave empty
+    auto hid = i.run_backbone_device(anchor, position, bound, filled);
     return i.select_from_hidden(hid, anchor, count);
 }
 
-std::array<mx::array, 4> Qwen4DFlash2::draft_tree_device_at(const mx::array& anchor, const mx::array& position,
+std::array<mx::array, 3> Qwen4DFlash2::draft_tree_device_at(const mx::array& anchor, const mx::array& position,
                                                              int nodes, int children, float tau) {
     auto& i = *impl_;
     if (nodes < 2 || nodes > 16 || children < 1 || children > 16 || anchor.ndim() != 0 ||
         anchor.dtype() != mx::uint32 || position.ndim() != 0 || position.dtype() != mx::int32)
         throw std::invalid_argument("qwen4 MLX DFlash2: invalid device tree draft request");
     i.to_device();
-    const int bound = std::min(i.window, i.fill_settled + i.block * i.fill_unsettled);
-    const int span = i.block + bound;
-    std::optional<mx::array> mask;
-    if (bound > i.fill_settled) {
-        mask = mx::reshape(mx::less(mx::arange(span, mx::int32),
-                                    mx::add(*i.filled_dev, mx::array(i.block, mx::int32))),
-                           {1, 1, 1, span});
-    }
-    auto hid = i.run_backbone_device(anchor, position, bound, mask);
+    const int bound = i.fill_bound();
+    const auto filled = bound > i.fill_settled ? i.filled_dev : std::nullopt;  // slots a queued inject may leave empty
+    auto hid = i.run_backbone_device(anchor, position, bound, filled);
     return i.select_tree_from_hidden(hid, anchor, nodes, children, tau);
 }
 
@@ -511,10 +505,8 @@ void Qwen4DFlash2::warm_up() {
     inject_device(fake, cnt, pos);
     auto dd = draft_device_at(anchor, mx::array(3, mx::int32), i.block - 1);
     mx::eval(dd);
-    auto dt4 = draft_tree_device_at(anchor, mx::array(3, mx::int32), 4, 3, 1.12f);  // default tree shape
-    mx::eval({dt4[0], dt4[1], dt4[2], dt4[3]});
-    auto dt8 = draft_tree_device_at(anchor, mx::array(3, mx::int32), 8, 2, 1.12f);
-    mx::eval({dt8[0], dt8[1], dt8[2], dt8[3]});
+    auto tree = draft_tree_device_at(anchor, mx::array(3, mx::int32), 16, 3, 1.12f);  // default tree shape
+    mx::eval({tree[0], tree[1], tree[2]});
     settle_device_inject(i.block);
     settle_to_host(3);
     reset();

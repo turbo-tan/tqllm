@@ -83,7 +83,7 @@ void k5_dense_tile_device(void * w, int rows, int k, cudaStream_t);
 void u4h_dense_tiled_matvec_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k, int ncols,
                                 cudaStream_t, int ldy = 0);
 void u4h_dense_tiled_matvec_bf16(int fmt, const uint8_t * w, const void * aux, const __half * xh, __nv_bfloat16 * y, int rows, int k,
-                                 int ncols, cudaStream_t, int ldy = 0);
+                                 int ncols, cudaStream_t, int ldy = 0, int mt = -1);
 void u4h_dense_tiled_tune(int fmt, const uint8_t * w, const void * aux, int rows, int k, cudaStream_t);
 bool u4h_dense_tiled_gemm_f32(int fmt, const uint8_t * w, const void * aux, const __half * xh, float * y, int rows, int k, int ncols,
                               cudaStream_t, int ldy);
