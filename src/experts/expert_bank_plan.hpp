@@ -53,6 +53,11 @@ inline std::vector<int> merge_lent_experts(const std::vector<int> & fresh_hot,
     return out;
 }
 
+// A new bank drops another one first when it would leave less than `keep` free. Without another bank it is built anyway:
+// a layer cannot run without its bank. keep 0: only a failed allocation drops a bank.
+inline bool bank_makes_room(size_t free_bytes, size_t need_bytes, size_t keep, bool has_other) {
+    return has_other && keep > 0 && (free_bytes < need_bytes || free_bytes - need_bytes < keep);
+}
 // Expert slots per layer from free device memory (slots=auto): what is free with no expert bank, less the room the
 // context and decode keep, over the bytes one slot takes in every layer; at least 1 (the fit check then reports), at
 // most every expert.

@@ -570,6 +570,7 @@ void MixedExpertCache::set_layer_tiers(const std::vector<int> & floor, size_t ke
     s.layer_target = s.layer_cap; s.layer_floor = floor; s.layer_plan = s.layer_target;
     for (int l = 0; l < s.layers; ++l) s.layer_floor[size_t(l)] = std::clamp(floor[size_t(l)], 1, s.layer_target[size_t(l)]);
 }
+void MixedExpertCache::set_build_keep(size_t bytes) noexcept { state_->build_keep = bytes; }
 int MixedExpertCache::plan_slots(int layer) {
     auto & s = *state_;
     if (const auto it = s.banks.find(layer); it != s.banks.end()) return it->second->cap;

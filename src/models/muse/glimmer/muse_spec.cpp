@@ -2,6 +2,8 @@
 // spec_begin, spec_advance, spec_step, spec_finish, verify, and sampling helpers).
 #include "muse_continuation.hpp"
 #include "muse_engine.hpp"
+#include "debug.hpp"
+#include "prompt_change.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -399,6 +401,7 @@ void MuseEngine::spec_abort(int s) {
     SlotState & st = slot_[size_t(s)];
     st.gen = Gen{};
     st.cached.clear();
+    begin_turn(st, 0u);
     st.held_seq.clear();
     st.held_plen = 0;
     st.cont_committed = 0;
@@ -413,6 +416,7 @@ void MuseEngine::spec_stop() {
 
 uint32_t MuseEngine::step(uint32_t id, uint32_t pos, bool sample, float *) {
     SlotState & st = sl();
+    begin_turn(st, 0u);
     forward(&id, 1, pos, sample, false);
     if (st.cached.size() > pos) {
         st.cached.resize(pos);
@@ -434,6 +438,7 @@ bool MuseEngine::prefill_state(const std::vector<uint32_t> & tokens, uint32_t po
         throw std::runtime_error("muse: prefill_state sequence exceeds context");
     }
     SlotState & st = sl();
+    begin_turn(st, 0u);
     if (st.cached.size() > pos) {
         st.cached.resize(pos);
     }
@@ -468,6 +473,7 @@ uint32_t MuseEngine::prefix_reuse(int s, const std::vector<uint32_t> & p) const 
             st.held_seq, st.cont_committed, swa_ring_, int(hp.n_swa), kMaxVerifyN, p);
         if (k > 0u) return k;
     }
+    if (const uint32_t k = turn_reuse(st, p).keep; k > 0u) return k;
     if (swa_ring_ > 0 || !st.mm_pending.empty() || drafter_) {
         return 0;
     }
@@ -495,6 +501,13 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
     } fgg(fast_greedy_head_, st.sp.temperature <= 0.0f && !st.sp.penalized());
     const bool had_images = !st.mm_pending.empty();
     const uint32_t keep = prefix_reuse(cur_slot_, prompt);
+    const bool same_turn = muse_same_turn(continuation_, st.turn_end, keep);
+    if (same_turn) keep_turn_end(cur_slot_, uint32_t(st.cached.size()), uint32_t(prompt.size()));
+    if (prompt_cache_) {
+        note_prompt_change(st.cached, prompt, keep, debug_on("reuse"));
+        const MuseTurnReuse plan = turn_reuse(st, prompt);
+        if (keep > 0u && plan.keep == keep) return_to_turn_end(cur_slot_, plan);
+    }
     st.cached.resize(keep);
     shrink_slot_kv(cur_slot_, uint32_t(prompt.size()));
     const int n_pref = int(prompt.size() - keep);
@@ -527,7 +540,9 @@ void MuseEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count
         st.held_plen = 0;
         st.cont_committed = 0;
         st.mm_pending.clear();
+        begin_turn(st, 0u);
     } else {
+        if (!same_turn) begin_turn(st, uint32_t(prompt.size()));
         st.cached.insert(st.cached.end(), prompt.begin() + keep, prompt.end());
         if (continuation_ == 1) {
             st.held_seq = prompt;
@@ -567,6 +582,7 @@ bool MuseEngine::spec_advance() {
         g.done = true;
         return false;
     }
+    keep_turn_end(cur_slot_, g.pos, g.pos);
     const bool greedy_spec = st.sp.temperature <= 0.0f && !st.sp.penalized();
     const bool sampled_spec = st.sp.temperature > 0.0f && hp.vocab_size >= 16u;
     struct FastGreedyGuard {
@@ -872,6 +888,7 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
             done[i] = true;
             continue;
         }
+        keep_turn_end(s, g.pos, g.pos);
         const bool greedy = (st.sp.temperature <= 0.0f && !st.sp.penalized());
         const bool sampled = (st.sp.temperature > 0.0f && hp.vocab_size >= 16u);
         int want = 0;

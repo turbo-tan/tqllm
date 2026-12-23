@@ -926,6 +926,42 @@ int main(int argc, char ** argv) {
                   "ThinkingBudgetGuard: thinking_budget=2 waits past PendingHeader and cuts at OpenBody token 3");
         }
 
+        // #383: a follow-up turn whose template dropped the reasoning. Window 2048 in a ring of 3136; drafter 2048 in 2240.
+        {
+            std::vector<uint32_t> kept(9000);
+            for (size_t i = 0; i < kept.size(); ++i) kept[i] = uint32_t(100u + i);
+            std::vector<uint32_t> next(kept.begin(), kept.begin() + 5000);  // the first prompt had 5000 tokens
+            next.insert(next.end(), {1u, 2u, 3u});
+            const tqllm::MuseRingState none{}, model{3136, 2048, 0}, draft{2240, 2048, 0};
+            const tqllm::MuseRingState model_copy{3136, 2048, 5990}, draft_copy{2240, 2048, 5096};
+            auto keep = [&](uint32_t turn, const tqllm::MuseRingState & m, const tqllm::MuseRingState & d) {
+                return tqllm::muse_turn_reuse(kept, next, turn, m, d, 16u);
+            };
+            check(keep(0u, none, none).keep == 5000u, "muse turn: no ring keeps every shared token");
+            check(keep(5000u, model, none).keep == 0u, "muse turn: an overwritten ring without a copy keeps nothing");
+            const auto r = keep(5000u, model_copy, draft_copy);
+            check(r.keep == 5000u && r.restore_model && r.restore_drafter, "muse turn: both rings come back from their copies");
+            check(keep(5000u, model_copy, draft).keep == 0u, "muse turn: a drafter ring without a copy keeps nothing");
+            check(keep(5000u, {3136, 2048, 6200}, none).keep == 0u, "muse turn: a copy made too late is refused");
+            next.assign(kept.begin(), kept.begin() + 8900);
+            next.push_back(1u);
+            const auto live = keep(5000u, model, draft);
+            check(live.keep == 8900u && !live.restore_model && !live.restore_drafter, "muse turn: a small step back needs no copy");
+            check(tqllm::muse_same_turn(2, 5000u, 7000u) && !tqllm::muse_same_turn(1, 5000u, 7000u) && !tqllm::muse_same_turn(0, 5000u, 7000u) &&
+                  !tqllm::muse_same_turn(2, 5000u, 4000u) && !tqllm::muse_same_turn(2, 0u, 7000u),
+                  "muse turn: only the second part of a cut answer stays in the same turn");
+            check(!tqllm::muse_ring_copy_due(5000u, 5016u, model, 16u) && tqllm::muse_ring_copy_due(5000u, 5993u, model, 16u) &&
+                  !tqllm::muse_ring_copy_due(5000u, 5993u, model_copy, 16u) && !tqllm::muse_ring_copy_due(0u, 9000u, model, 16u),
+                  "muse turn: the copy is made once, before the ring is overwritten");
+            next.assign(kept.begin(), kept.begin() + 5000);
+            next.push_back(1u);
+            for (uint32_t pos = 5000u; pos < 7000u; pos += 16u)
+                if (tqllm::muse_ring_copy_due(5000u, pos, model, 16u)) {
+                    check(keep(5000u, {3136, 2048, pos}, none).keep == 5000u, "muse turn: the copy made when due serves the prompt's end");
+                    break;
+                }
+        }
+
         // F5: muse_continuation_prefix_reuse exact SWA ring wrap formula (n_swa=2048: swa_ring=2240 -> 3485u, swa_ring=2048 -> 0u).
         {
             std::vector<uint32_t> held(3492);
