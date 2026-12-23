@@ -898,7 +898,10 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                     const bool ready = bank->bank_ready(mi);
                     for (int a = 0; a < total_asg; ++a) {
                         const int e = host_ids[size_t(a)];
-                        if (e < 0 || e >= E || seen[size_t(e)]) continue;
+                        if (e < 0 || e >= E)
+                            throw std::runtime_error("nemochonk: routed expert " + std::to_string(e) + " of assignment " + std::to_string(a) +
+                                                     " is outside the model's " + std::to_string(E));
+                        if (seen[size_t(e)]) continue;
                         seen[size_t(e)] = 1;
                         if (ready && bank->resident(mi, e)) res_uniq.push_back(e);
                         else cold_uniq.push_back(e);

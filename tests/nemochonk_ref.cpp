@@ -1865,6 +1865,7 @@ int main() {
     test_cuda_prompt_images_parity(fx_mtp.hf_dir);
     test_cuda_prefix_reuse_parity(fx_mtp.hf_dir, dir);
     test_cuda_vision_memory_loans(fx_mtp.hf_dir);
+    run_nemochonk_nvfp4g_parity_test(dir);
 #endif
 
     std::filesystem::remove_all(dir);

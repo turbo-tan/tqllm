@@ -243,16 +243,16 @@ struct NemoChonkSuperWork {
         if (scr_half > 0 && max_expert_slot_bytes > 0) {
             const size_t stride = (max_expert_slot_bytes + 4095u) & ~size_t(4095u);
             const int target_wave = std::max(scr_half, 24);
+            int tried = -1;
             for (int cap : {target_wave, std::max(scr_half, target_wave / 2), scr_half}) {
+                if (cap == tried) continue;
+                tried = cap;
                 if (cache.nvme_holds(cap, stride)) break;
-                const size_t buf_b = size_t(cap) * stride;
-                if (cache.nvme[0].try_take(buf_b) && cache.nvme[1].try_take(buf_b)) {
+                if (try_take_all(cache.nvme, size_t(cap) * stride)) {  // else the ring of an earlier turn stays
                     cache.nvme_stride = stride;
                     cache.nvme_cap = cap;
                     break;
                 }
-                for (auto & b : cache.nvme) b.reset();
-                cache.nvme_cap = 0;
             }
             if (cache.nvme_holds(scr_half, stride)) {
                 nvme_slot_stride = cache.nvme_stride;
