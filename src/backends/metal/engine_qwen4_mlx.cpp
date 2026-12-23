@@ -34,10 +34,10 @@ size_t prefill_chunk_rows() {
     return max_ws >= (size_t(28) << 30) ? 4096 : 2048;
 }
 
-// MLX buffer cache limit while serving; TQLLM_DEBUG=pf_cache_mb:N for A/B (default 3072 MB)
+// MLX buffer cache limit while serving; TQLLM_DEBUG=pf_cache_mb:N for A/B (default 512 MB)
 size_t qwen4_cache_limit() {
     static const int mb = tqllm::debug_int("pf_cache_mb");
-    return size_t(mb > 0 ? mb : 3072) << 20;
+    return size_t(mb > 0 ? mb : 512) << 20;
 }
 
 class Q4DraftAhead {

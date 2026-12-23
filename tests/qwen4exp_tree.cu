@@ -1,6 +1,8 @@
 #include "qwen4exp_kernels.cuh"
 #include "qwen4exp.hpp"
+#include "decode_rules.hpp"
 #include "kv_qsa.cuh"
+#include "spec/dflash_kernels.cuh"
 #include <cuda_bf16.h>
 #include <algorithm>
 #include <cmath>
@@ -360,6 +362,132 @@ void test_gdn_fused() {
     std::printf("gdn_fused: PASS\n");
 }
 
+void test_accept_tree_dense_kv_bounds() {
+    // 1. Chain-parity across the read limit: dense_read_cap=2112, dense_alloc_cap=2128, pos0=2100, n=13,
+    // accepted path {0, 3, 5, 8, 12} (row 2112 is written into the +kFullStepMaxN tail and compacted into 2104).
+    // A subsequent dense attention read at pos=2105 (n=5) must match a linear chain step bit-for-bit.
+    const int heads = 16, kvheads = 2, dim = 256, kv_cap = 4096, sparse_from = 2048;
+    const auto caps = tqllm::flashnext::dense_kv_caps(kv_cap, sparse_from);
+    if (caps.read_rows != 2112 || caps.alloc_rows != 2128)
+        throw std::runtime_error("unexpected dense_kv_caps");
+    const size_t row_elems = size_t(kvheads) * size_t(dim);
+    const size_t row_bytes = row_elems * sizeof(__nv_bfloat16);
+    const int pos0 = 2100, n_tree = 13;
+    const std::vector<int> path = {0, 3, 5, 8, 12};
+    const int m = int(path.size());
+
+    std::mt19937 rng(2112);
+    const auto base_k_f = randf(rng, size_t(pos0) * row_elems, -0.5f, 0.5f);
+    const auto base_v_f = randf(rng, size_t(pos0) * row_elems, -0.5f, 0.5f);
+    const auto tree_k_f = randf(rng, size_t(n_tree) * row_elems, -0.5f, 0.5f);
+    const auto tree_v_f = randf(rng, size_t(n_tree) * row_elems, -0.5f, 0.5f);
+    const auto next_k_f = randf(rng, size_t(5) * row_elems, -0.5f, 0.5f);
+    const auto next_v_f = randf(rng, size_t(5) * row_elems, -0.5f, 0.5f);
+    const auto next_q_f = randf(rng, size_t(5) * size_t(heads) * size_t(dim), -0.5f, 0.5f);
+
+    auto to_bf16 = [](const std::vector<float> & src) {
+        std::vector<__nv_bfloat16> out(src.size());
+        for (size_t i = 0; i < src.size(); ++i) out[i] = __float2bfloat16_rn(src[i]);
+        return out;
+    };
+    const auto base_k = to_bf16(base_k_f), base_v = to_bf16(base_v_f);
+    const auto tree_k = to_bf16(tree_k_f), tree_v = to_bf16(tree_v_f);
+    const auto next_k = to_bf16(next_k_f), next_v = to_bf16(next_v_f);
+
+    std::vector<__nv_bfloat16> chain_k(size_t(m) * row_elems), chain_v(size_t(m) * row_elems);
+    for (int i = 0; i < m; ++i) {
+        const size_t src = size_t(path[size_t(i)]) * row_elems;
+        std::memcpy(&chain_k[size_t(i) * row_elems], &tree_k[src], row_bytes);
+        std::memcpy(&chain_v[size_t(i) * row_elems], &tree_v[src], row_bytes);
+    }
+
+    const int canary_rows = 32;
+    const uint16_t kCanary = 0x5A5Au;
+    std::vector<__nv_bfloat16> init_k(size_t(caps.alloc_rows + canary_rows) * row_elems);
+    std::vector<__nv_bfloat16> init_v(size_t(caps.alloc_rows + canary_rows) * row_elems);
+    std::memcpy(init_k.data(), base_k.data(), base_k.size() * sizeof(__nv_bfloat16));
+    std::memcpy(init_v.data(), base_v.data(), base_v.size() * sizeof(__nv_bfloat16));
+    auto fill_canary = [&](std::vector<__nv_bfloat16> & buf) {
+        uint16_t * u = reinterpret_cast<uint16_t *>(buf.data() + size_t(caps.alloc_rows) * row_elems);
+        std::fill(u, u + size_t(canary_rows) * row_elems, kCanary);
+    };
+    fill_canary(init_k);
+    fill_canary(init_v);
+
+    const size_t qk_bytes = size_t(kv_cap) * size_t(kvheads) * 272;
+    const size_t qv_bytes = size_t(kv_cap) * size_t(kvheads) * 144;
+    Dev<uint8_t> d_qk_t(qk_bytes), d_qv_t(qv_bytes), d_qk_c(qk_bytes), d_qv_c(qv_bytes);
+    Dev<__nv_bfloat16> dk_tree(init_k), dv_tree(init_v), dk_chain(init_k), dv_chain(init_v);
+    Dev<__nv_bfloat16> d_tk(tree_k), d_tv(tree_v), d_ck(chain_k), d_cv(chain_v), d_nk(next_k), d_nv(next_v);
+    Dev<float> d_nq(next_q_f);
+    Dev<int> d_cols(path);
+
+    // Tree write + accept_tree dense gather
+    tqllm_cuda::qsa_quantize_kv(d_tk.p, d_tv.p, d_qk_t.p, d_qv_t.p, kvheads, dim, n_tree, pos0,
+                                tqllm_cuda::QsaKvKind::Q8, tqllm_cuda::QsaKvKind::Q4, nullptr, nullptr,
+                                dk_tree.p, dv_tree.p, caps.alloc_rows);
+    if (!tqllm::flashnext::accept_gather_dense_kv(pos0, path.back(), caps.read_rows, caps.alloc_rows))
+        throw std::runtime_error("accept_gather_dense_kv unexpectedly false at pos0=2100");
+    std::vector<tqllm_cuda::PathGather> descs = {
+        {dk_tree.p, int64_t(row_bytes), 1},
+        {dv_tree.p, int64_t(row_bytes), 1},
+    };
+    Dev<tqllm_cuda::PathGather> d_desc(descs);
+    tqllm_cuda::gather_path(d_desc.p, int(descs.size()), d_cols.p, m, pos0, nullptr);
+
+    // Reference linear chain write of the same accepted path
+    tqllm_cuda::qsa_quantize_kv(d_ck.p, d_cv.p, d_qk_c.p, d_qv_c.p, kvheads, dim, m, pos0,
+                                tqllm_cuda::QsaKvKind::Q8, tqllm_cuda::QsaKvKind::Q4, nullptr, nullptr,
+                                dk_chain.p, dv_chain.p, caps.alloc_rows);
+    ck(cudaDeviceSynchronize());
+
+    const auto hk_t = dk_tree.get(size_t(pos0 + m) * row_elems), hk_c = dk_chain.get(size_t(pos0 + m) * row_elems);
+    const auto hv_t = dv_tree.get(size_t(pos0 + m) * row_elems), hv_c = dv_chain.get(size_t(pos0 + m) * row_elems);
+    if (std::memcmp(hk_t.data() + size_t(pos0) * row_elems, hk_c.data() + size_t(pos0) * row_elems, size_t(m) * row_bytes) != 0 ||
+        std::memcmp(hv_t.data() + size_t(pos0) * row_elems, hv_c.data() + size_t(pos0) * row_elems, size_t(m) * row_bytes) != 0)
+        throw std::runtime_error("accept_tree dense KV mismatch vs linear chain at pos0=2100");
+
+    // Next step at pos=2105 (n=5) reading dense rows 0..2109 must be bit-identical
+    const int pos_next = pos0 + m;
+    tqllm_cuda::qsa_quantize_kv(d_nk.p, d_nv.p, d_qk_t.p, d_qv_t.p, kvheads, dim, 5, pos_next,
+                                tqllm_cuda::QsaKvKind::Q8, tqllm_cuda::QsaKvKind::Q4, nullptr, nullptr,
+                                dk_tree.p, dv_tree.p, caps.alloc_rows);
+    tqllm_cuda::qsa_quantize_kv(d_nk.p, d_nv.p, d_qk_c.p, d_qv_c.p, kvheads, dim, 5, pos_next,
+                                tqllm_cuda::QsaKvKind::Q8, tqllm_cuda::QsaKvKind::Q4, nullptr, nullptr,
+                                dk_chain.p, dv_chain.p, caps.alloc_rows);
+    Dev<float> ws(tqllm_cuda::fn_dense_attention_workspace(heads, dim, 5, pos_next));
+    Dev<float> out_t(size_t(5) * heads * dim), out_c(size_t(5) * heads * dim);
+    tqllm_cuda::fn_dense_attention(d_nq.p, dk_tree.p, dv_tree.p, out_t.p, heads, kvheads, dim, 5, pos_next, nullptr, ws.p);
+    tqllm_cuda::fn_dense_attention(d_nq.p, dk_chain.p, dv_chain.p, out_c.p, heads, kvheads, dim, 5, pos_next, nullptr, ws.p);
+    ck(cudaDeviceSynchronize());
+    const auto ot = out_t.get(size_t(5) * heads * dim), oc = out_c.get(size_t(5) * heads * dim);
+    if (std::memcmp(ot.data(), oc.data(), ot.size() * sizeof(float)) != 0)
+        throw std::runtime_error("next-step dense attention after pos0=2100 gather differs from chain");
+
+    // 2. Canary check at pos0 = 2111, 2112, 2120 with non-contiguous path {0, 3, 7, 12}
+    const std::vector<int> cpath = {0, 3, 7, 12};
+    Dev<int> d_ccols(cpath);
+    auto check_canary = [&](const char * label) {
+        const auto fk = dk_tree.get(size_t(caps.alloc_rows + canary_rows) * row_elems);
+        const auto fv = dv_tree.get(size_t(caps.alloc_rows + canary_rows) * row_elems);
+        const uint16_t * uk = reinterpret_cast<const uint16_t *>(fk.data() + size_t(caps.alloc_rows) * row_elems);
+        const uint16_t * uv = reinterpret_cast<const uint16_t *>(fv.data() + size_t(caps.alloc_rows) * row_elems);
+        for (size_t i = 0; i < size_t(canary_rows) * row_elems; ++i)
+            if (uk[i] != kCanary || uv[i] != kCanary)
+                throw std::runtime_error(std::string("dense_k/dense_v canary corrupted at ") + label);
+    };
+    for (int p : {2111, 2112, 2120}) {
+        tqllm_cuda::qsa_quantize_kv(d_tk.p, d_tv.p, d_qk_t.p, d_qv_t.p, kvheads, dim, n_tree, p,
+                                    tqllm_cuda::QsaKvKind::Q8, tqllm_cuda::QsaKvKind::Q4, nullptr, nullptr,
+                                    dk_tree.p, dv_tree.p, caps.alloc_rows);
+        if (tqllm::flashnext::accept_gather_dense_kv(p, cpath.back(), caps.read_rows, caps.alloc_rows))
+            tqllm_cuda::gather_path(d_desc.p, int(descs.size()), d_ccols.p, int(cpath.size()), p, nullptr);
+        ck(cudaDeviceSynchronize());
+        check_canary(p == 2111 ? "pos0=2111" : (p == 2112 ? "pos0=2112" : "pos0=2120"));
+    }
+    std::printf("accept_tree_dense_kv_bounds: PASS (chain parity at pos0=2100, canary clean at 2111/2112/2120)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -370,5 +498,6 @@ int main() {
     test_dense_attention_tree();
     test_qsa_tree(8192, 4101);
     test_qsa_tree(3000, 2885);  // a sequence sized for its own prompt (--prompt-cache off): fewer blocks than the top-k keeps
+    test_accept_tree_dense_kv_bounds();
     return 0;
 }
