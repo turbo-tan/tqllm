@@ -519,12 +519,11 @@ void MuseEngine::allocate_tp() {
             D.gemm_c = Buf(R * max_out * (use_i8 ? sizeof(int32_t) : sizeof(__half)));
             if (use_i8) {
                 D.i8_min_n = 17;
-                const size_t max_k = std::max<size_t>(H, FF_loc);
-                size_t max_rows_mat = max_out;
+                size_t max_rows_mat = max_out, max_k = std::max<size_t>(H, FF_loc);  // max_k: the widest input (attn_output has q_dim columns, which can pass H and FF)
                 for (uint32_t l = 0; l < hp.n_layer; ++l) {
                     const auto & L = D.tp_layers[l];
                     auto upd = [&](const Mat & m) {
-                        if (m.p) max_rows_mat = std::max<size_t>(max_rows_mat, size_t(m.rows));
+                        if (m.p) max_rows_mat = std::max<size_t>(max_rows_mat, size_t(m.rows)), max_k = std::max<size_t>(max_k, size_t(m.cols));
                     };
                     if (L.has_qkvg) upd(L.qkvg);
                     else { upd(L.q); upd(L.k); upd(L.v); upd(L.attn_gate); }

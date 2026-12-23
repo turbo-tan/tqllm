@@ -231,8 +231,8 @@ __global__ void __launch_bounds__(v70p::NW * 32, 1) attn_prefill_v70_k(const __n
 template <bool CAUSAL, int KV>
 void go(const __nv_bfloat16 * q, const void * kc, const void * vc, __nv_bfloat16 * y, const int * dseq0, int nq, int heads,
         int kvheads, float scale, cudaStream_t s) {
-    static const bool c = (tqllm_dev::set_dyn_smem(attn_prefill_v70_k<CAUSAL, KV>, v70p::SMEM, "attn_prefill_v70_k"), true);
-    (void)c;
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] { tqllm_dev::set_dyn_smem(attn_prefill_v70_k<CAUSAL, KV>, v70p::SMEM, "attn_prefill_v70_k"); });
     const dim3 grid(kvheads, ((heads / kvheads) * nq + v70p::ROWS - 1) / v70p::ROWS);
     attn_prefill_v70_k<CAUSAL, KV><<<grid, v70p::NW * 32, v70p::SMEM, s>>>(q, kc, vc, y, dseq0, nq, heads, kvheads, scale,
                                                                            nullptr, kvheads * v70p::DIM);
@@ -261,8 +261,8 @@ void volta_prefill_bidir_varlen(const __nv_bfloat16 * q, const __nv_bfloat16 * k
                                 cudaStream_t s) {
     if (heads <= 0 || kvheads <= 0 || heads % kvheads || v_stride % 8)
         throw std::invalid_argument("volta_prefill_bidir_varlen: invalid shape or V stride");
-    static const bool c = (tqllm_dev::set_dyn_smem(attn_prefill_v70_k<false, KV_BF16>, v70p::SMEM, "attn_prefill_v70_k"), true);
-    (void)c;
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] { tqllm_dev::set_dyn_smem(attn_prefill_v70_k<false, KV_BF16>, v70p::SMEM, "attn_prefill_v70_k"); });
     for (int t0 = 0; t0 < ntiles; t0 += 65535) {
         const int nt = std::min(65535, ntiles - t0);
         attn_prefill_v70_k<false, KV_BF16><<<dim3(kvheads, nt), v70p::NW * 32, v70p::SMEM, s>>>(

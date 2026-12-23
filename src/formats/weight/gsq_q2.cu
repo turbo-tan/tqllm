@@ -374,12 +374,11 @@ void gsq_q2_expert_dedup(const void * w, const __half * x, __nv_bfloat16 * y, in
     const size_t smem = dedup_smem(k), staged = dedup_staged(k);
     if (variant == 1) {
         if (staged > 48 * 1024) {
-            static size_t raised = 0;  // the kernel's opt-in, raised once per larger size (a host-side attribute, not per stream)
-            if (staged > raised) {
+            static tqllm_dev::PerDevice opt_in;  // raised once per larger size (a host-side attribute, not per stream)
+            opt_in.raise(staged, [&] {
                 if (cudaFuncSetAttribute(dot_dedup<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(staged)) != cudaSuccess)
                     throw std::runtime_error("GSQ Q2_0: dedup shared memory opt-in failed");
-                raised = staged;
-            }
+            });
         }
         dot_dedup<false, true><<<dim3(unsigned((r + 63) / 64), gy), 256, staged, s>>>(static_cast<const unsigned char *>(w), x, y, r, k, dmap, groups);
         return;
@@ -423,8 +422,8 @@ void gsq_q2_expert_grouped(const void * w, const __half * x, __nv_bfloat16 * y, 
     }
     constexpr int C = 16;
     const size_t smem = size_t(C) * k * sizeof(__half);
-    static int attr_for = 0;
-    if (smem > 48 * 1024 && attr_for < int(smem)) { cudaFuncSetAttribute(dot_grouped<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem)); attr_for = int(smem); }
+    static tqllm_dev::PerDevice opt_in;
+    if (smem > 48 * 1024) opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(dot_grouped<C>, smem, "GSQ Q2_0 grouped"); });
     dot_grouped<C><<<dim3(unsigned((r + 63) / 64), unsigned(experts)), 256, smem, s>>>(
         static_cast<const unsigned char *>(w), x, y, r, k, counts, groups, capacity, topk, per_expert);
 }

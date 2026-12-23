@@ -936,8 +936,8 @@ void launch_gemm(const void * w, const __half * sc, const __half * x, __nv_bfloa
     constexpr int COLS = gemm_cols<MIX>(), RG = gemm_rg<MIX, PRE_ROT>();
     constexpr size_t smem = gemm_smem_bytes<MIX, PRE_ROT>();
     if constexpr (smem > 48 * 1024) {
-        static const bool attr = (tqllm_dev::set_dyn_smem(ex_gemm_k<C, MIX, PRE_ROT>, int(smem), "volta trellis ex_gemm_k"), true);
-        (void)attr;
+        static tqllm_dev::PerDevice opt_in;
+        opt_in.once([&] { tqllm_dev::set_dyn_smem(ex_gemm_k<C, MIX, PRE_ROT>, int(smem), "volta trellis ex_gemm_k"); });
     }
     const int row_tiles = (rows + 8 * RG - 1) / (8 * RG);
     const dim3 grid(unsigned(row_tiles), unsigned((capacity + COLS - 1) / COLS), unsigned(experts));

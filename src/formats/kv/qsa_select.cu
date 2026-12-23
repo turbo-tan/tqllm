@@ -1082,14 +1082,15 @@ void qsa_score_bits_impl(const float * pooled_keys, const float * query, uint32_
         return;
     }
     static constexpr size_t mma_smem = size_t(2 * kMmaB + 2 * kMmaQ) * 128 * 2;
-    static const bool mma_ok = [&] {
+    static tqllm_dev::PerDevice mma;
+    const bool mma_ok = mma.get([&] {
         if (tc_major < 8) return false;
         int d = 0, optin = 0; cudaGetDevice(&d);
         cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, d);
         if (size_t(optin) < mma_smem) return false;
         if (mma_smem > 49152) ck(cudaFuncSetAttribute(score_bits_tc_mma_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(mma_smem)));
         return true;
-    }();
+    });
     if (mma_ok && tokens >= kMmaQ) {
         const __nv_bfloat16 * qh_in = nullptr, * ql_in = nullptr;
         const size_t q_elems = size_t(tokens) * 4 * 128;
@@ -1104,8 +1105,8 @@ void qsa_score_bits_impl(const float * pooled_keys, const float * query, uint32_
         return;
     }
     static constexpr size_t smem = size_t(2 * kTcB + 2 * kTcQ) * kTcLd * 2;
-    static const bool attr = [] { ck(cudaFuncSetAttribute(score_bits_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem))); return true; }();
-    (void) attr;
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([&] { ck(cudaFuncSetAttribute(score_bits_tc_k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(smem))); });
     score_bits_tc_k<<<dim3(unsigned((blocks + kTcB - 1) / kTcB), unsigned((tokens + kTcQ - 1) / kTcQ)), 256, smem, stream>>>(
         pooled_keys, query, scores, blocks, tokens, first_position, ratio);
 }

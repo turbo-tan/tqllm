@@ -3,6 +3,7 @@
 // softmax(gate + ape) mix of its members' keys, built when the pool's last member is written. A query at position q
 // scores the pools that end at or before q, sum_h w_h relu(q_h . K_pool), keeps the top `pools` of them (all when fewer)
 // and attends to their member cells plus the trailing incomplete pool [floor((q + 1) / r) r, q].
+#include "common.cuh"
 #include "glm5next_kernels.cuh"
 
 #include <cub/cub.cuh>
@@ -270,7 +271,8 @@ void mla_sparse(const float * qabs, const LT * lat, float * kv, int heads, int R
     // 752 tokens 85 vs 73 ms)
     if (heads % HG == 0 && tokens >= 64 && !tqllm_glm_sparse_per_head) {
         const size_t shg = size_t(HG) * (R + stride) * sizeof(float);
-        static const int optin = [] {
+        static tqllm_dev::PerDevice limit;
+        const int64_t optin = limit.get([] {
             int dev = 0, v = 0;
             cudaGetDevice(&dev);
             cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
@@ -278,7 +280,7 @@ void mla_sparse(const float * qabs, const LT * lat, float * kv, int heads, int R
             if (cudaFuncSetAttribute(mla_sparse_g_k<LT, HG>, cudaFuncAttributeMaxDynamicSharedMemorySize, v) == cudaSuccess) return v;
             cudaGetLastError();
             return 0;
-        }();
+        });
         if (shg <= size_t(optin)) {
             mla_sparse_g_k<LT, HG><<<dim3(unsigned(heads / HG), unsigned(tokens)), 256, shg, s>>>(qabs, lat, kv, R, cells, count, stride, scale, heads);
             check_launch();

@@ -64,6 +64,8 @@ private:
     bool own_w8_ = true, own_ws_ = true;
     void matmul(int rows, int k, int tok, int32_t * y, int ldo, cudaStream_t s);
     size_t ws_bytes_ = size_t(32) << 20;
+    size_t max_w_ = 0, max_x_ = 0;  // bytes, as given to init(); a larger shape throws instead of reading past the buffers
+    int max_rows_ = 0, max_tok_ = 0;
     std::map<std::tuple<int, int, int, int>, cublasLtMatmulAlgo_t> algos_;
 };
 

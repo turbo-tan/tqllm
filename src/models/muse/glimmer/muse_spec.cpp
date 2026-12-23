@@ -1274,7 +1274,7 @@ void MuseEngine::compact_tree_state(int slot, uint32_t pos, const int * path, in
             mk::compact_tree_kv(D.d_tree_kv_descs.as<mk::MuseTreeKvDesc>(), nl,
                                 D.d_tree_path.as<int>(), m, int(pos), D.stream);
         }
-        if (compact_feat && drafter_ && r == last_rank()) {
+        if (compact_feat && drafter_ && r == drafter_rank()) {
             mk::compact_tree_feat(feat_.as<bf16>(), size_t(drafter_->features()),
                                   D.d_tree_path.as<int>(), m, D.stream);
         }

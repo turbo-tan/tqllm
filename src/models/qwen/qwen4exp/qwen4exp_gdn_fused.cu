@@ -795,8 +795,8 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
         if (chunk_min > 0 && n >= chunk_min && dim <= 128 && dim % 32 == 0) {
             constexpr int C = 32, VS = 32;
             const size_t smem = (size_t(VS) * (dim + 1) + 2 * size_t(C) * (dim + 1) + 2 * C * C + size_t(C) * VS + 4 * C) * sizeof(float);
-            static bool attr = false;
-            if (!attr) { tqllm_dev::set_dyn_smem(fn_gdn_chunk_k<C, VS>, int(smem), "fn_gdn_chunk_k<C, VS>"); attr = true; }
+            static tqllm_dev::PerDevice opt_in;
+            opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(fn_gdn_chunk_k<C, VS>, int(smem), "fn_gdn_chunk_k<C, VS>"); });
             const int chunks = (n + C - 1) / C;
             const size_t gneed = size_t(kh) * chunks * 2 * C * C;
             float * gram = gdn_ws_acquire(g_gdn_ws.gram, gneed, s);
@@ -810,12 +810,11 @@ void fn_gdn(const float * qkv, const float * alpha, const float * beta, const fl
                 float * U = wbuf, * W = U + per * C * dim, * Mg = W + per * C * dim, * lg = Mg + per * C * C;
                 const size_t wsm = (3 * size_t(C) * (dim + 1) + 2 * size_t(C) * (C + 1) + 3 * C) * sizeof(float);
                 const size_t ssm = (size_t(VS) * (dim + 1) + 3 * size_t(C) * (dim + 1) + size_t(C) * (VS + 1) + size_t(C) * C + 2 * C) * sizeof(float);
-                static bool wattr = false;
-                if (!wattr) {
+                static tqllm_dev::PerDevice wy_opt_in;
+                wy_opt_in.raise(ssm, [&] {
                     tqllm_dev::set_dyn_smem(fn_gdn_wy_k<C>, int(wsm), "fn_gdn_wy_k<C>");
                     tqllm_dev::set_dyn_smem(fn_gdn_seq_k<C, VS>, int(ssm), "fn_gdn_seq_k<C, VS>");
-                    wattr = true;
-                }
+                });
                 fn_gdn_wy_k<C><<<dim3(vh, chunks), 256, wsm, s>>>(qkv, qk, gates, U, W, Mg, lg, kh, vh, dim, n, grouped);
                 // Omega's sequential pass (gdn_seq_fast.cuh) at dim 128; else fn_gdn_seq_k
                 constexpr bool seq_fast = true;  // the fast sequential pass at dim 128

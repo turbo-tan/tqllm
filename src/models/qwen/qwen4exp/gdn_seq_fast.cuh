@@ -439,7 +439,8 @@ static void fn_gdn_seq_fast(const float* qk,
              size_t(C * C) +
              size_t(2 * C)) * sizeof(float);
 
-        static const bool fast_ok = [&] {
+        static tqllm_dev::PerDevice fast;
+        const bool fast_ok = fast.get([&] {
             int dev = 0, max_smem = 0;
             cudaGetDevice(&dev);
             cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
@@ -447,7 +448,7 @@ static void fn_gdn_seq_fast(const float* qk,
             return cudaFuncSetAttribute(gdn_seq_fast_ns::cand_gdn_seq_fast<C, VS_FAST, DIM_FAST>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         int(smem)) == cudaSuccess;
-        }();
+        });
         if (fast_ok) {
             gdn_seq_fast_ns::cand_gdn_seq_fast<C, VS_FAST, DIM_FAST><<<dim3(vh, DIM_FAST / VS_FAST), 512, smem, s>>>(
                  qk, U, W, Mg, lg, state, next, out, kh, vh, n, chunks, state_f16, grouped);
@@ -463,13 +464,9 @@ static void fn_gdn_seq_fast(const float* qk,
          size_t(C * C) +
          size_t(2 * C)) * sizeof(float);
 
-    static bool configured = false;
-    if (smem > 48u * 1024u && !configured) {
-        cudaFuncSetAttribute(gdn_seq_fast_ns::cand_gdn_seq_generic<C, VS_GENERIC, 128>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             int(smem));
-        configured = true;
-    }
+    static tqllm_dev::PerDevice opt_in;
+    if (smem > 48u * 1024u)
+        opt_in.raise(smem, [&] { tqllm_dev::set_dyn_smem(gdn_seq_fast_ns::cand_gdn_seq_generic<C, VS_GENERIC, 128>, smem, "GDN sequential pass"); });
 
     gdn_seq_fast_ns::cand_gdn_seq_generic<C, VS_GENERIC, 128><<<dim3(vh, dim / VS_GENERIC), 256, smem, s>>>(
          qk, U, W, Mg, lg, state, next, out, kh, vh, dim, n, chunks, state_f16, grouped);
