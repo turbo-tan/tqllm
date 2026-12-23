@@ -369,7 +369,7 @@ void MuseEngine::allocate_tp() {
                      cudaHostAllocMapped | cudaHostAllocPortable));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_v_), size_t(kMaxVerifyN) * 16u * sizeof(float)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_i_), size_t(kMaxVerifyN) * 16u * sizeof(uint32_t)));
-    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), size_t(kMaxVerifyN) * sizeof(int)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), 2u * size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_kv_descs_),
@@ -438,7 +438,7 @@ void MuseEngine::allocate_tp() {
             D.fq4_meta = Buf(size_t(kMaxVerifyN) * (max_in_pad / 256u) * sizeof(tqllm_cuda::Fq4ActGrp));
         }
         D.dpos = Buf(sizeof(int));
-        D.d_tree_dep = Buf(size_t(kMaxVerifyN) * sizeof(int));
+        D.d_tree_dep = Buf(2u * size_t(kMaxVerifyN) * sizeof(int));
         D.d_tree_anc = Buf(size_t(kMaxVerifyN) * sizeof(uint16_t));
         D.d_tree_path = Buf(size_t(kMaxVerifyN) * sizeof(int));
         if (hp.n_layer > 0) {

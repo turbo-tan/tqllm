@@ -1,4 +1,5 @@
 #include "muse_arch.hpp"
+#include "muse_qsa.hpp"
 #include "muse_cpu.hpp"
 #include "hf_folder.hpp"
 #include "platform/os_file.hpp"
@@ -993,6 +994,16 @@ int main() {
         req(!muse_should_embed_on_host(-1, true, true, embd_bf16, 120u * GiB, 112u * GiB) &&
                 !muse_should_embed_on_host(-1, false, false, embd_q8, 18u * GiB, 16u * GiB),
             "auto skips integrated GPUs and non-mappable devices");
+
+        // --qsa-from: the indexers are part of the need. 16 GB card, 256K context, Q4 K/V, drafter: dense attention fits
+        // with the embedding table in VRAM, sparse attention only without it.
+        const uint64_t MiB = 1024ull * 1024ull, free16 = 15850u * MiB, dense_need = 15600u * MiB;
+        const uint64_t qsa = muse_qsa_plan_bytes(13u, 262144u, 1152u, 16, 4095);
+        req(qsa > 550u * MiB && qsa < 800u * MiB, "QSA indexers at 256K need about 0.6 GiB");
+        req(muse_qsa_plan_bytes(13u, 65536u, 1152u, 16, 4095) < 280u * MiB, "QSA indexers at 64K are small");
+        req(!muse_should_embed_on_host(-1, false, true, embd_q8, dense_need, free16) &&
+                muse_should_embed_on_host(-1, false, true, embd_q8, dense_need + qsa, free16),
+            "auto moves the embedding table to RAM when the QSA indexers do not fit beside it");
 
         // Single-GPU vs auto `--split layer` decision with VMM (>64K) full-context guard.
         uint64_t est = 0u;

@@ -67,10 +67,11 @@ size_t alloc_kv_plane(int bits, size_t pos_cap, size_t n_head_kv, size_t kd, Buf
 MuseEngine::MuseEngine(const std::string & path, const std::string & tokpath, uint32_t ctx,
                        const std::string & draft, const std::string & kv_format,
                        bool split_layers, const std::vector<uint32_t> & split_at,
-                       const std::vector<int> & device_override, bool split_tp, int slots, int embed_host)
+                       const std::vector<int> & device_override, bool split_tp, int slots, int embed_host,
+                       int qsa_from)
     : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format),
       split_layers_(split_layers), split_tp_(split_tp), embed_host_opt_(embed_host),
-      split_at_(split_at), device_override_(device_override) {
+      split_at_(split_at), device_override_(device_override), qsa_from_opt_(qsa_from) {
     if (!context_) {
         throw std::invalid_argument("muse: context must be positive");
     }
@@ -91,10 +92,11 @@ MuseEngine::MuseEngine(const std::string & path, const std::string & tokpath, ui
 MuseEngine::MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                        const std::string & draft, const std::string & kv_format,
                        bool split_layers, const std::vector<uint32_t> & split_at,
-                       const std::vector<int> & device_override, bool split_tp, int slots, int embed_host)
+                       const std::vector<int> & device_override, bool split_tp, int slots, int embed_host,
+                       int qsa_from)
     : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format),
       split_layers_(split_layers), split_tp_(split_tp), embed_host_opt_(embed_host),
-      split_at_(split_at), device_override_(device_override) {
+      split_at_(split_at), device_override_(device_override), qsa_from_opt_(qsa_from) {
     if (!context_) {
         throw std::invalid_argument("muse: context must be positive");
     }
@@ -163,6 +165,9 @@ void MuseEngine::init_from_gguf(const GgufFile & f, const std::string & draft) {
     } else {
         allocate();
     }
+    if (qsa_from_opt_ > 0) {
+        qsa_open(f, qsa_from_opt_);
+    }
 }
 
 MuseEngine::~MuseEngine() {
@@ -187,6 +192,7 @@ void MuseEngine::cleanup_cuda() {
         drafter_.reset();
     }
 
+    qsa_.reset();
     layer_.clear();
     slot_.clear();
     out_norm_ = Buf{};
@@ -832,7 +838,7 @@ void MuseEngine::allocate() {
                      cudaHostAllocMapped | cudaHostAllocPortable));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_v_), max_verify * 16u * sizeof(float)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_i_), max_verify * 16u * sizeof(uint32_t)));
-    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), size_t(kMaxVerifyN) * sizeof(int)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), 2u * size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_kv_descs_),
@@ -861,7 +867,7 @@ void MuseEngine::allocate() {
             D.fq4_meta = Buf(size_t(kMaxVerifyN) * (max_in_pad / 256u) * sizeof(tqllm_cuda::Fq4ActGrp));
         }
         D.dpos = Buf(size_t(slots_) * sizeof(int));
-        D.d_tree_dep = Buf(size_t(kMaxVerifyN) * sizeof(int));
+        D.d_tree_dep = Buf(2u * size_t(kMaxVerifyN) * sizeof(int));
         D.d_tree_anc = Buf(size_t(kMaxVerifyN) * sizeof(uint16_t));
         D.d_tree_path = Buf(size_t(kMaxVerifyN) * sizeof(int));
         if (D.range.hi > D.range.lo) {
@@ -1504,6 +1510,10 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
         __half * kc_s = quant_kv ? st.kc_s[l].as<__half>() : nullptr;
         __half * vc_s = quant_kv ? st.vc_s[l].as<__half>() : nullptr;
 
+        if (qsa_ && !is_swa) {
+            qsa_index(l, x, n);
+        }
+
         const bf16 * gate_ptr = nullptr;
         size_t gate_stride = size_t(QD);
 
@@ -1583,15 +1593,21 @@ void MuseEngine::forward_rank_body(int r, int n, int seq_hint, bool head, bool a
             void * o_in = (o_mode == mk::PrepOut::Bf16) ? static_cast<void *>(at) : D.xh.p;
             const int * tdep = tree_verify_ ? D.d_tree_dep.as<int>() : nullptr;
             const uint16_t * tanc = tree_verify_ ? D.d_tree_anc.as<uint16_t>() : nullptr;
-            if (quant_kv) {
+            const uint32_t sparse = qsa_ && !is_swa ? qsa_sparse_ : 0u;
+            int dense = n;  // dense attention up to the last dense row; qsa_attend writes the sparse rows after it
+            while (dense > 0 && (sparse >> (dense - 1) & 1u)) --dense;
+            if (dense > 0 && quant_kv) {
                 mk::attention_hd128_gated_quant(q, st.kc[l].p, st.vc[l].p, kc_s, vc_s, k_bits_, v_bits_,
                                                 gate_ptr, gate_stride, o_in, D.part.as<float>(),
-                                                dp, n, seq_hint, NH, NKV, scale, o_mode, D.stream,
+                                                dp, dense, seq_hint, NH, NKV, scale, o_mode, D.stream,
                                                 tdep, tanc);
-            } else {
+            } else if (dense > 0) {
                 mk::attention_hd128_gated(q, kc, vc, gate_ptr, gate_stride, o_in, D.part.as<float>(),
-                                          dp, n, seq_hint, NH, NKV, scale, window, ring, o_mode, D.stream,
+                                          dp, dense, seq_hint, NH, NKV, scale, window, ring, o_mode, D.stream,
                                           tdep, tanc);
+            }
+            if (sparse) {
+                qsa_attend(l, q, gate_ptr, gate_stride, o_in, n, o_mode);
             }
             linear_prepared(L.o, at, pr, n, o_mode, all_rows);
         } else {
@@ -1832,9 +1848,12 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
     verify_amax_mapped_ready_ = uses_mapped_verify_amax(n, head, all_rows, need_full_logits);
     const bool tree_active = all_rows && tree_verify_;
     const int seq_max = int(pos) + n;
-    const bool graph_eligible = head && !has_active_images_in_range(pos, n) &&
+    const uint32_t sparse = qsa_ ? qsa_begin(pos, n) : 0u;
+    const bool one_kind = sparse == 0u || sparse == (1u << n) - 1u;  // all rows dense or all sparse
+    const bool graph_eligible = head && one_kind && !has_active_images_in_range(pos, n) &&
         ((n == 1 && !all_rows) || (all_rows && n >= 1 && n <= kMaxVerifyN));
-    const int mode_key = (cur_slot_ << 4) | (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0) | (tree_active ? 8 : 0);
+    const int mode_key = (cur_slot_ << 4) | (all_rows ? 1 : 0) | (need_full_logits ? 2 : 0) | (tree_active ? 8 : 0) |
+                         (sparse ? 4 : 0);
     const int bucket = std::max<int>(640, int(context_));
     const int eager_hint = (n <= kMaxVerifyN) ? bucket : seq_max;
     const DevCtx::MuseGraphKey gkey{n, mode_key, bucket};
@@ -1847,10 +1866,13 @@ void MuseEngine::forward(const uint32_t * ids, int n, uint32_t pos, bool head, b
         ScopedRank sr(*this, r);
         const bool rank_head = head && (r == W - 1);
         cur().graph_runner.run(
-            cur().stream, gkey, uint64_t(0),
+            cur().stream, gkey, qsa_epoch(),
             [&] { forward_rank_body(r, n, bucket, rank_head, all_rows, pos); },
             [&] { forward_rank_body(r, n, eager_hint, rank_head, all_rows, pos); },
             graph_eligible);
+    }
+    if (qsa_) {
+        qsa_end(pos, n);
     }
 
     if (drafter_) {
@@ -1902,18 +1924,18 @@ void MuseEngine::apply_chunk_images(uint32_t, int, bf16 *) {}
 std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
                                          const std::string & draft, const std::string & kv_format,
                                          bool split_layers, const std::vector<uint32_t> & split_at,
-                                         bool split_tp, int slots, int embed_host) {
+                                         bool split_tp, int slots, int embed_host, int qsa_from) {
     return std::make_unique<muse_detail::MuseEngine>(path, tokenizer, context, draft, kv_format,
-                                                     split_layers, split_at, std::vector<int>{}, split_tp, slots, embed_host);
+                                                     split_layers, split_at, std::vector<int>{}, split_tp, slots, embed_host, qsa_from);
 }
 
 std::unique_ptr<Engine> make_muse_engine_gguf(const GgufFile & f, const std::string & tokenizer, uint32_t context,
                                               const std::string & draft, const std::string & kv_format,
                                               bool split_layers, const std::vector<uint32_t> & split_at,
                                               const std::vector<int> & device_override, bool split_tp, int slots,
-                                              int embed_host) {
+                                              int embed_host, int qsa_from) {
     return std::make_unique<muse_detail::MuseEngine>(f, tokenizer, context, draft, kv_format,
-                                                     split_layers, split_at, device_override, split_tp, slots, embed_host);
+                                                     split_layers, split_at, device_override, split_tp, slots, embed_host, qsa_from);
 }
 
 }  // namespace tqllm

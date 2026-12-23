@@ -13,6 +13,7 @@
 #include "muse_arch.hpp"
 #include "muse_continuation.hpp"
 #include "muse_kernels.cuh"
+#include "muse_qsa.hpp"
 #include "muse_vmm_kv.hpp"
 #include "nvfp4_dense_mma.cuh"
 #include "quant_kernels.cuh"
@@ -169,6 +170,10 @@ struct DevCtx {
 };
 
 struct MuseEngine;
+struct MuseQsa;  // muse_qsa.cpp
+struct MuseQsaDelete { void operator()(MuseQsa * q) const; };
+// BF16 rows of a file to FP16 rows on the card, complete when it returns
+void qsa_load_f16(const std::vector<char> & rows, __half * out, cudaStream_t stream);
 
 struct ScopedRank {
     MuseEngine & eng;
@@ -232,7 +237,7 @@ struct MuseEngine final : Engine {
     bool tree_enabled_ = false;
     int tree_budget_ = 15;
     float tree_min_prob_ = 0.0f;
-    int * h_tree_dep_ = nullptr;
+    int * h_tree_dep_ = nullptr;  // [2][kMaxVerifyN]: node depths, node parents (d_tree_dep the same)
     uint16_t * h_tree_anc_ = nullptr;
     int * h_tree_path_ = nullptr;
     mk::MuseTreeKvDesc * h_tree_kv_descs_ = nullptr;
@@ -305,6 +310,21 @@ struct MuseEngine final : Engine {
     int feat_rows_ = 0;
     bool capture_feat_ = true;
 
+    // QSA (--qsa-from, muse_qsa.hpp): null without it
+    std::unique_ptr<MuseQsa, MuseQsaDelete> qsa_;
+    int qsa_from_opt_ = 0;
+    bool qsa_prompt_ = false;  // reading a prompt: every row dense
+    uint32_t qsa_sparse_ = 0;  // the sparse rows of the step being run, a bit each
+    void qsa_open(const GgufFile & f, int from);
+    void qsa_buffers(int budget);
+    std::pair<size_t, size_t> qsa_row_bytes(int bits) const;
+    uint32_t qsa_begin(uint32_t pos, int n);
+    void qsa_end(uint32_t pos, int n);
+    void qsa_accept(const int * path, int m);
+    uint64_t qsa_epoch() const;
+    void qsa_index(uint32_t l, const bf16 * x, int n);
+    void qsa_attend(uint32_t l, const bf16 * q, const bf16 * gate, size_t gate_stride, void * out, int n, mk::PrepOut mode);
+
     // Multimodal prompt-image seam (implemented in muse_input.cpp when TQLLM_MUSE_HAS_INPUT is set).
     Buf mm_img_;
     size_t mm_img_rows_ = 0;
@@ -319,12 +339,12 @@ struct MuseEngine final : Engine {
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
-               int embed_host = -1);
+               int embed_host = -1, int qsa_from = 0);
     MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
-               int embed_host = -1);
+               int embed_host = -1, int qsa_from = 0);
     ~MuseEngine() override;
 
     void init_from_gguf(const GgufFile & f, const std::string & draft = {});
@@ -453,6 +473,6 @@ std::unique_ptr<Engine> make_muse_engine_gguf(const GgufFile & f, const std::str
                                               const std::string & draft = {}, const std::string & kv_format = {},
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                               const std::vector<int> & device_override = {}, bool split_tp = false,
-                                              int slots = 1, int embed_host = -1);
+                                              int slots = 1, int embed_host = -1, int qsa_from = 0);
 
 }  // namespace tqllm
