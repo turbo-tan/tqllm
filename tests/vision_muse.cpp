@@ -1155,6 +1155,32 @@ int main() {
     verify_loader("native-hf", hf_dir.string());
     verify_loader("clip-gguf", gguf_path.string());
 
+    {   // 66 x 64 = 4224 patches: the MLP runs in two row blocks (4096 + 128)
+        const int bw = 66 * kPatch, bh = 64 * kPatch;
+        std::vector<uint8_t> big(size_t(bw) * size_t(bh) * 3u);
+        for (size_t i = 0; i < big.size(); ++i) big[i] = uint8_t((i * 37u + i / size_t(bw * 3) * 11u) & 255u);
+        auto enc = VisionEncoder::load(gguf_path.string(), st);
+        const VisionImage im = enc->preprocess(big.data(), bw, bh);
+        check(im.w == bw && im.h == bh, "preprocess keeps the 66 x 64 patch grid");
+        int ref_nx = 0, ref_ny = 0, nx = 0, ny = 0;
+        const std::vector<float> ref = cpu_muse_vision_ref(sw, im, ref_nx, ref_ny);
+        const float * d_out = enc->encode(im, nx, ny);
+        check(nx == ref_nx && ny == ref_ny && ref.size() == size_t(nx) * size_t(ny) * size_t(kProj), "33 x 32 output grid");
+        std::vector<float> got(ref.size());
+        check(cudaMemcpyAsync(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+              cudaStreamSynchronize(st) == cudaSuccess, "copy of the large image's embeddings");
+        double max_abs = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) max_abs = std::max(max_abs, std::abs(double(ref[i]) - double(got[i])));
+        std::printf("vision-muse [4224 patches]: max_abs=%.6f\n", max_abs);
+        check(max_abs < 3e-2, "an image in two MLP row blocks matches the CPU FP32 oracle");
+        // past one MLP block a patch may add no FF-wide rows and no second copy of the input: 5683 bytes before, 5267 now
+        VisionImage twice = im;
+        twice.h *= 2;
+        const size_t per_patch = (enc->encode_bytes(twice) - enc->encode_bytes(im)) / size_t(66 * 64);
+        std::printf("vision-muse: %zu bytes per patch\n", per_patch);
+        check(per_patch < 5500u, "large images: the MLP and input buffers do not grow with the image");
+    }
+
     test_chunked_muse_engine_injection(base, last_emb, last_nx, last_ny, st);
     test_muse_vision_expand(hf_dir.string(), st);
     test_muse_channels_parsing(base);
