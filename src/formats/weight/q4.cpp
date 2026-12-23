@@ -650,7 +650,6 @@ struct NVFP4G final : WeightFormat {
         if (mixed) throw std::runtime_error("NVFP4G: a row has more than one global scale");
         const void * p = up(w.data(), w.size());
         const void * x = up(a.data(), a.size());
-        tqllm_cuda::nvfp4_dense_ensure_scratch(cols, 2048, s);
         tqllm_cuda::u4h_family_tune(16, static_cast<const uint8_t *>(p), x, rows, cols, s);
         return {p, ID_NVF4, rows, cols, x, nvf4};
     }

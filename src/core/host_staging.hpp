@@ -52,6 +52,8 @@ class CopyFence {
     ~CopyFence() { release(); }
 
     bool busy() const noexcept { return busy_; }
+    bool created() const noexcept { return ev_ != nullptr; }
+    void reset() noexcept { release(); }  // waits and destroys the event (on the device that is current); the flags stay
     bool try_create() noexcept {
         if (!ev_ && cudaEventCreateWithFlags(&ev_, flags_) != cudaSuccess) { ev_ = nullptr; (void)cudaGetLastError(); }
         return ev_ != nullptr;
@@ -156,8 +158,28 @@ struct StagedBlock {
     // The block for new contents: the last copy is done, and it holds at least n elements.
     T * take(size_t n, const char * what) { copied.wait(what); return host.reserve(n, what); }
     bool try_take(size_t n) noexcept { copied.settle(); return host.try_reserve(n) && copied.try_create(); }
-    void reset() noexcept { copied.settle(); host.reset(); }
+    // For contents that stream s writes and the host has finished with: a block that is large enough is used again at once,
+    // and s waits for the last copy instead of the host.
+    T * take_on(size_t n, cudaStream_t s, const char * what) {
+        if (host.size() < n) return take(n, what);
+        copied.before(s, what);
+        return host.data();
+    }
+    void reset() noexcept { copied.reset(); host.reset(); }
 };
+
+// Every block holds at least n elements, or all of them keep what they had.
+template <class T, unsigned Flags, size_t N>
+bool try_take_all(std::array<StagedBlock<T, Flags>, N> & blocks, size_t n) noexcept {
+    std::array<StagedBlock<T, Flags>, N> larger;
+    for (size_t i = 0; i < N; ++i)
+        if (blocks[i].host.size() < n && !larger[i].try_take(n)) return false;
+    for (size_t i = 0; i < N; ++i)
+        if (larger[i].host) blocks[i] = std::move(larger[i]);
+    for (auto & b : blocks)
+        if (!b.try_take(n)) return false;  // the event, where a block has none yet
+    return true;
+}
 
 // Copies between pageable host memory and the card through two pinned slots used in turn: while one slot is on the bus the
 // host fills or empties the other.

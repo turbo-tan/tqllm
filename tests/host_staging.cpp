@@ -122,6 +122,31 @@ static void blocks() {
         t.join();
         EXPECT(check_dev(2));
     }
+    {   // take_on: a block that is large enough comes back while its copy runs, and the stream waits for it
+        StagedBlock<int> st;
+        send(st, 4);
+        Gate other;
+        int * h = st.host.data();
+        EXPECT(st.take_on(n, other.s, "take on") == h && !g.is_open && st.copied.busy());
+        EXPECT(cudaStreamQuery(other.s) == cudaErrorNotReady);
+        auto t = g.open_later();
+        EXPECT(st.take_on(2 * n, other.s, "grow on") && g.is_open);  // a larger one: the old memory's copy must be over
+        t.join();
+        EXPECT(check_dev(4));
+
+        EXPECT(st.copied.created());
+        st.reset();  // memory and event: the event belongs to the device that is current now
+        EXPECT(!st.host && !st.copied.created());
+    }
+    {   // try_take_all: when a larger set does not fit, the old one stays as it was
+        std::array<StagedBlock<int>, 2> set;
+        EXPECT(try_take_all(set, n) && set[0].host.size() == n && set[1].copied.created());
+        int * p0 = set[0].host.data(), * p1 = set[1].host.data();
+        EXPECT(!try_take_all(set, size_t(1) << 46));
+        EXPECT(set[0].host.data() == p0 && set[1].host.data() == p1 && set[1].host.size() == n);
+        EXPECT(try_take_all(set, n / 2) && set[0].host.data() == p0);
+        EXPECT(try_take_all(set, 2 * n) && set[0].host.size() == 2 * n && set[1].host.size() == 2 * n);
+    }
     std::thread t;
     {   // destroyed while its copy runs
         StagedBlock<int> st;

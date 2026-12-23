@@ -337,6 +337,10 @@ int Ds41Cuda::prepare_super_prefill(int total, int win_cap, int cand_stride, Ds4
                 sp->dev_owned.resize(dev_mark);
                 sp->dev_h_in = nullptr;
                 sp->dev_h_out = nullptr;
+                sp->h_up.reset();  // the pinned memory goes back before the ids slab below asks for its own
+                sp->h_down.reset();
+                sp->h2d_stream.reset();
+                sp->d2h_stream.reset();
             }
         }
         if (alloc_ok && shape.need_topk && !sp->topk_in_vram && cfg.indexer_top_k > 0) {
