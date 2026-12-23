@@ -289,7 +289,7 @@ struct MuseEngine final : Engine {
         uint32_t pos = 0;
     };
 
-    // DFlash2 speculative decoding drafter (-md), hosted on last_rank().
+    // DFlash2 speculative decoding drafter (-md), hosted on drafter_rank().
     std::unique_ptr<Dflash2Drafter> drafter_;
     std::vector<int> feat_slot_;
     Buf feat_;
