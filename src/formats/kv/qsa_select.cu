@@ -6,9 +6,10 @@
 #include "core/device_caps.hpp"
 #include "device_free_cuda.hpp"
 #include "qsa_host_pool.hpp"
-#include "qwen4exp_kernels.cuh"
-#include "moe_kernels.cuh"
-#include "decode_rules.hpp"
+#include "moe_kernels.cuh"  // ScatterItem: several copies in one launch
+#include "norm_rope.cuh"
+#include "qsa_rules.hpp"
+#include "qsa_select.cuh"
 #include "common.cuh"
 #include <cub/block/block_scan.cuh>
 #include <mma.h>
@@ -26,7 +27,7 @@ namespace tqllm_cuda {
 namespace {
 using tqllm_dev::butterfly_fold;
 void ck(cudaError_t e, int line = __builtin_LINE()) {
-    if (e != cudaSuccess) throw std::runtime_error(std::string(cudaGetErrorString(e)) + " (qwen4exp_qsa.cu:" + std::to_string(line) + ")");
+    if (e != cudaSuccess) throw std::runtime_error(std::string(cudaGetErrorString(e)) + " (qsa_select.cu:" + std::to_string(line) + ")");
 }
 
 __global__ void pack_scores(const float * scores, uint64_t * keys, int blocks) {
@@ -1508,7 +1509,7 @@ bool unified_memory() {
 
 QsaIndexer::QsaIndexer(int max_cells, int ratio, int top_k, int heads, int dim, int rotary,
                        float theta, float epsilon)
-    : keys_(max_cells, ratio, dim, tqllm::flashnext::qsa_key_ring_cells(unified_memory(), max_cells)),
+    : keys_(max_cells, ratio, dim, tqllm::qsa_key_ring_cells(unified_memory(), max_cells)),
       max_cells_(max_cells), ratio_(ratio), top_k_(top_k), heads_(heads), dim_(dim), rotary_(rotary),
       theta_(theta), epsilon_(epsilon) {
     if (max_cells <= 0 || ratio <= 0 || ratio > 64 || top_k <= 0 ||

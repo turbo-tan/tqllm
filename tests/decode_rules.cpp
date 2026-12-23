@@ -561,7 +561,6 @@ int main() {
         check(tqllm::prefill_arena_req(size_t(2600) << 20, 2048, 2048, 16, size_t(64) << 20, true, qsa_score_elem_bytes(true, true, false)) ==
               tqllm::prefill_arena_req(size_t(2600) << 20, 2048, 0, 16, size_t(64) << 20, false), "the arena of a tensor-core QSA prompt holds no scores");
     }
-    check(qsa_key_ring_cells(true, 32768) == 32768 && qsa_key_ring_cells(false, 32768) == 0, "QSA key ring + host mirror on discrete GPUs only (GB10: the full array, no mirror)");
     check(keep_prefill_buffers(true, size_t(26) << 30) && !keep_prefill_buffers(false, size_t(26) << 30), "GB10 keeps the engine's prefill buffers between requests; discrete cards hand them to the banks");
     check(!keep_prefill_buffers(true, size_t(16) << 30), "GB10 below its 20 GB margin hands them back too");
     check(dense_pool_for(size_t(600) << 20, 256, 2048) == (size_t(600) << 20) && dense_pool_for(size_t(600) << 20, 256, 120) == 0 &&

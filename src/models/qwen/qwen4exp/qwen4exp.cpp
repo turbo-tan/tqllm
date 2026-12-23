@@ -257,38 +257,4 @@ std::vector<int32_t> PleTokenHistory::append_tree(const std::vector<int32_t> & t
     return result;
 }
 
-QsaSelection qsa_select_visible(const std::vector<float> & block_scores, int cells, int query_position,
-                                int ratio, int top_k) {
-    if (cells <= 0 || query_position < 0 || query_position >= cells || ratio <= 0 || ratio > 64 || top_k <= 0)
-        throw std::runtime_error("qwen4exp: invalid QSA selection dimensions");
-    const int complete = (query_position + 1) / ratio;
-    if (block_scores.size() < size_t(complete)) throw std::runtime_error("qwen4exp: missing QSA block scores");
-    std::vector<int32_t> blocks(complete);
-    for (int b = 0; b < complete; ++b) {
-        if (!std::isfinite(block_scores[b]) || block_scores[b] < 0.f)
-            throw std::runtime_error("qwen4exp: invalid QSA block score");
-        blocks[b] = b;
-    }
-    std::sort(blocks.begin(), blocks.end(), [&](int32_t a, int32_t b) {
-        return block_scores[a] > block_scores[b] ||
-               (block_scores[a] == block_scores[b] && a < b);
-    });
-    const int width = int(std::min<int64_t>(cells, int64_t(top_k) + ratio - 1));
-    QsaSelection selected;
-    selected.positions.reserve(width); selected.valid.reserve(width);
-    auto append = [&](int32_t position, bool valid) {
-        if (int(selected.positions.size()) < width) {
-            selected.positions.push_back(position);
-            selected.valid.push_back(valid ? 1 : 0);
-        }
-    };
-    for (int p = complete * ratio; p <= query_position; ++p) append(p, true);
-    for (int32_t block : blocks) {
-        for (int p = block * ratio; p < (block + 1) * ratio; ++p) append(p, true);
-    }
-    for (int p = query_position + 1; int(selected.positions.size()) < width && p < cells; ++p) append(p, false);
-    if (int(selected.positions.size()) != width) throw std::logic_error("qwen4exp: QSA selection width differs");
-    return selected;
-}
-
 } // namespace tqllm
