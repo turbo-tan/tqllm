@@ -380,6 +380,17 @@ add_test(NAME nvfp4_gguf COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT
 add_test(NAME nv_modelopt_gguf COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_nv_modelopt_gguf.py)
 add_test(NAME tqv12_quant COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_tqv12_quant.py)  # TQV-12 quantiser (GPTQ case needs PyTorch)
 add_test(NAME tqt_quant COMMAND python3 -m unittest discover -s ${CMAKE_CURRENT_SOURCE_DIR}/tests -p test_tqt_quant.py)  # TQT codec / quantiser (encoder cases need PyTorch, CUDA, nvcc)
+# these import NumPy and gguf: one clear message when the python3 on PATH lacks them, now and as the fixture they wait for
+set(PYTHON_MODULE_TESTS dspine-converter pplx-converter fnt-quant-dims tqsense-format nvfp4_gguf nv_modelopt_gguf tqv12_quant tqt_quant)
+add_test(NAME python-modules COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_python_modules.py)
+set_tests_properties(python-modules PROPERTIES FIXTURES_SETUP python_modules)
+set_tests_properties(${PYTHON_MODULE_TESTS} PROPERTIES FIXTURES_REQUIRED python_modules)
+add_test(NAME python-modules-rule COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_modules.py)
+execute_process(COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_python_modules.py
+                RESULT_VARIABLE python_modules_rc OUTPUT_VARIABLE python_modules_text ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT python_modules_rc EQUAL 0)
+  message(NOTICE "Tests: ${python_modules_text}")
+endif()
 add_executable(test-gemm-buffer tests/gemm_buffer.cpp)
 target_include_directories(test-gemm-buffer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME gemm-buffer COMMAND test-gemm-buffer)

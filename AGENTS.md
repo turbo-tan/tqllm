@@ -5,9 +5,10 @@ organised** (for anyone changing the code).
 
 ## Setting tqLLM up for a user
 
-tqLLM is an OpenAI-compatible inference server for Qwen3.8 models on NVIDIA GPUs (RTX 30 / 40 / 50, GB10 / DGX
-Spark), Linux, or Windows (natively for Qwen3.8-27B, [Windows guide](docs/guides/windows.md); WSL 2 for the MoE
-models). Steps, in order:
+tqLLM is an OpenAI-compatible inference server for open-weight models. These steps set up Qwen3.8-27B on an NVIDIA GPU
+(RTX 30 / 40 / 50, GB10 / DGX Spark) on Linux or Windows ([Windows guide](docs/guides/windows.md); WSL 2 for the MoE
+models). Other models and hardware: [docs/SUPPORTED.md](docs/SUPPORTED.md), [Mac](docs/guides/mac.md),
+[Vulkan](docs/guides/vulkan.md). Steps, in order:
 
 1. **Check the hardware.** Run `nvidia-smi` and note the GPU and its memory. Docker needs the NVIDIA Container
    Toolkit (`docker run --rm --gpus all ubuntu nvidia-smi` must print the GPU).
@@ -46,7 +47,8 @@ models). Steps, in order:
    `--list` shows the model catalog and downloads with a sha256 check).
 
 If it fails: no GPU in the container -> install the NVIDIA Container Toolkit; out of memory -> a smaller file or a
-smaller `CONTEXT`; a GPU older than RTX 30 is not supported.
+smaller `CONTEXT`; a GPU older than RTX 30 cannot use the Docker image. A Tesla V100 runs the models whose row in
+[docs/SUPPORTED.md](docs/SUPPORTED.md) names it, from a [source build](docs/guides/quickstart.md#native-build).
 
 ### Recommended settings per model
 
@@ -79,55 +81,52 @@ about two minutes (the experts are arranged in RAM for the GPU cache); wait for 
 
 ## How tqLLM is organised
 
-Read this before adding or moving code. It applies to people and to coding agents alike. The request path, the Qwen4 /
-Flash-Next engine (prefill plan, expert banks and refill, QSA, MTP / DFlash2, `--exact`, CUDA graphs), Metal, tqserve /
-tqChat and a "where to start" table are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Read this before adding or moving code. It applies to people and to coding agents alike.
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) has the request path, the shared runtime parts with their users and tests,
+the Qwen4 / Flash-Next engine, Metal, tqserve / tqChat and a "where to start" table.
 
-tqLLM is one engine with shared components and one folder per model architecture. Host and device code of a
-component live in the same folder. Dependencies point down only, and `tests/test_layering.py` checks that in CI.
+tqLLM is one engine with shared components and one folder per model architecture. Host and device code of a component
+live in the same folder. Includes point down only; `tests/test_layering.py` checks that in CI.
 
 ```
-  tools/                     entry points only: tqserve, tqbench, tqkld, tqrun, tqverify, ... (arguments, main)
-  tools/serve/               HTTP / OpenAI API, scheduler, sessions, chat templates
-  tools/convert/<arch>/      checkpoint converters
-        |
+  tools/                     entry points (tqserve, tqbench, tqkld, ...); serve/: HTTP / OpenAI API, scheduler, sessions,
+                             chat templates; convert/<name>/: checkpoint converters
         v
-  src/engine/                Model (opens a file, asks the registry for the engine, forwards every call): backend
-                             neutral, no CUDA / Metal include; engine interface (engine.hpp) and registry (registry.hpp)
-  src/backends/<platform>/   one folder per platform: cuda/, metal/, android/, vulkan/, cpu/ (x86 AVX2 + baseline, -DTQLLM_CPU=ON). builtin_<platform>.cpp lists the engines
-                             that platform serves (register_builtin_engines), beside its loaders and its engine code.
-                             Engine level: may use models, components and core; no model includes a backend.
-        |
+  src/engine/                Model (opens a file, asks the registry for the engine, forwards every call), split lockstep,
+                             memory fit. No CUDA / Metal. engine.hpp and registry.hpp count as core: every engine
+                             implements the one and registers through the other
+  src/backends/<platform>/   cuda/, metal/, vulkan/, cpu/, android/ (a note only). builtin_<platform>.cpp lists the engines a
+                             platform serves. Engine level: may use models, components and core; no model includes it
         v
-  src/models/<family>/<arch>/      one folder per architecture
-        qwen/qwen35          Qwen3.5 / Qwen3.8 dense and qwen35moe; experimental ungated Qwen3 target variant
+  src/models/<family>/<arch>/      one folder per architecture: its engine, its plan, its own kernels
+        qwen/qwen35          Qwen3.5 / 3.6 / 3.8 dense, qwen35moe
         qwen/qwen4exp        Qwen4-35B-A3B and Flash-Next (one engine, GGUF or .tqfn)
-        qwen/qwen2           the draft-model forward
-        glm/glm5next         GLM-5.3-Flash (DSA attention, MoE)
-        minimax/m3           MiniMax-M3.1-Flash (GLM kernels through src/experts)
-        inkling2/loop        Inkling-2-Mini (24 layers, core 6..17 looped three times, depth attention, NVFP4 / MXFP8 experts)
-        nanbeige/nanbeige4   Nanbeige4.3-3B (22 layers run twice: looped dense decoder, SentencePiece vocabulary)
-        nemotron/nemotron_h  Nemotron-H / Nemotron-H MoE (Mamba-2 + squared-ReLU MoE/MLP + NoPE GQA hybrid)
-        muse/glimmer         Muse Glimmer 30B (dense hybrid SWA/NoPE, QK-norm, attn sigmoid gate, post-norm 1e-8) and Muse Spark arch schema
-        gemma/gemma4         Gemma 4 (E2B / E4B / 26B-A4B MoE / 31B Dense: SWA + global, KV-sharing, PLE, MoE)
-        deepseek/ds41        DeepSeek-V4.1 schema validator, Engram reader, CPU reference (ds41-ref) and CUDA forward
-        mistral/nemochonk    Mistral NemoChonk (GDP + DSA NoPE MQA + 3-stream Wide Residual + 2-matrix Latent Shortcut MoE)
-        |   a model may use any component below; it never includes another model
-        v
+        qwen/qwen2           kernels of the small Qwen2 engine (src/backends/cuda/qwen2_engine.cpp)
+        glm/glm5next         GLM-5.3-Flash              minimax/m3           MiniMax-M3.1-Flash
+        inkling2/loop        Inkling-2-Mini (+ MLX)     muse/glimmer         Muse Glimmer
+        nanbeige/nanbeige4   Nanbeige4.3-3B             nemotron/nemotron_h  Nemotron-H, Nemotron-H MoE
+        gemma/gemma4         Gemma 4                    deepseek/ds41        DeepSeek-V4.1
+        mistral/nemochonk    Mistral NemoChonk
+        v   a model may use any component below; it never includes another model
   src/formats/weight/        weight formats: host codec + kernels + registry (WeightFormat)
-  src/formats/kv/            KV-cache formats: record layout + attention + registry (KvFormat)
-  src/kv/                    KV store: device / host tiers (KvMemory, CUDA virtual memory), TqCache
-  src/experts/               routing, grouped expert GEMM, expert caches (VRAM / host / mixed): every MoE model
-  src/spec/                  drafting and verify: DFlash, DSpine bridge/schema, token trees
+  src/formats/kv/            K/V formats: record layout + attention + registry (KvFormat); QSA selection
+  src/kv/                    K/V store: device / host tiers (KvStore, KvMemory), parked conversations
+  src/experts/               expert caches and tiers, bank loans, routed work, grouped expert GEMM, routing kernels
+  src/spec/                  drafters (DFlash, DFlash2, DSpine), token trees, copy drafts, sampling
   src/vision/                vision encoders (--mmproj)
-        |
         v
-  src/core/                  CUDA helpers, int8 / fp8 GEMM, graph capture, GGUF / safetensors readers,
-                             tokenizer, options, runtime     (+ include/tqllm/: the public API)
-        |
+  src/core/                  CUDA graphs, staging memory, prompt windows, device memory, GEMMs, GGUF / safetensors
+                             readers, tokenizer, options    (+ include/tqllm/: the public API)
         v
   third_party/               vendored code; its licence is in licenses/ and named in NOTICE
 ```
+
+**Look for a shared part before you write runtime code.** In `src/core`: CUDA graphs (`graph_runner.hpp`), pinned staging
+memory (`host_staging.hpp`), a long prompt in windows (`prefill_windows.hpp`), free device memory that keeps `--vram-budget`
+(`device_free_cuda.hpp`). In `src/experts`: expert banks (`tq3_expert_cache.hpp`), lending them (`bank_owner.hpp` over
+`bank_loans.hpp`), tokens sorted by expert (`routed_work.hpp`). In `src/formats/kv`: QSA selection (`qsa_select.cuh`). In
+`src/spec`: sampling (`token_sampling.hpp`) and drafters. When to use each, who uses it and which tests cover it:
+[shared runtime parts](docs/ARCHITECTURE.md#shared-runtime-parts).
 
 ## Credit when you build on tqLLM
 
@@ -148,47 +147,44 @@ the NOTICE or presents tqLLM's work as its own is declined: no merge, no listing
 
 1. Include downward only. `src/core` includes nothing above it. Components include core and other components.
    Models include components and core. Nothing includes `tools/`.
-2. A model never includes another model. Code two models need moves down into a component or core.
+2. A model never includes another model. Code that two models really share (rule 19) moves down into a component or core.
 3. No engine code in `tools/`. Tools call the `Model` / `Engine` interface. An engine is added to its platform's
    `register_builtin_engines()` (`src/backends/<platform>/builtin_<platform>.cpp`) with a matcher for its model files;
    `src/engine/model.cpp` never names an engine.
-4. K/V memory goes through `src/kv` (KvStore / KvMemory). A model does not allocate its own K/V buffers, so KV
-   formats and TqCache work for every architecture.
+4. K/V memory goes through `src/kv` (KvStore / KvMemory), so KV formats and TqCache work for every architecture. A new
+   engine does not allocate its own K/V buffers; some older ones still do (Known exceptions).
 5. Weights go through the WeightFormat registry. A new format is its files in `src/formats/weight/` (a folder of its
    own when it has several) plus one line in `weight_registry.cpp`, and it passes the format tests.
-6. Expert routing, expert GEMM and expert caches live in `src/experts` and are shared by every MoE architecture.
-   There is no MoE model folder.
+6. Expert caches, bank loans, grouped expert GEMM and routing kernels live in `src/experts`; there is no MoE model
+   folder. Routing functions that compute different things stay different functions (`moe_common.cuh`).
 7. Device code (`.cu`, `.cuh`) sits next to the host code of the same component.
 8. Includes name the file only (`#include "kv_store.hpp"`); CMake puts every source folder on the search path, so
    file names must stay unique across `src/`.
-9. Every environment flag and option is in `config/flags.yaml` with an owner and an expiry.
-10. Existing ctest names do not change. A new test goes next to the closest existing one and is registered in
-    `CMakeLists.txt`.
+9. Every environment variable is in `config/flags.yaml` (rule 16), every tqserve option in `docs/reference/options.md`
+   (`tests/test_docs_map.py`).
+10. Existing ctest names do not change, and no test is deleted, skipped or loosened to make a change pass. A new test goes
+    next to the closest existing one and is registered in `CMakeLists.txt`. New functions come with tests.
 11. No new top-level folder, component or layer without the maintainers' agreement.
-12. Kernel files are small and build in parallel. One `.cu` file per kernel family (one weight format's decode GEMV,
-    its prefill GEMM, one attention variant ...); shared templates go in a `.cuh` next to it, and their instantiations
-    are spread over several small `.cu` files (one per weight width x output type, as `tq4_b4_bf16.cu` ...) so no
-    object dominates the build. The lint enforces a build budget, not only a line count: no object may take more than
-    `tools/build_budget.txt`'s per-object limit to compile, and a full build for any GPU arch must take within 5 % of
-    the fastest arch on the same machine. A file over budget is split, never allowlisted.
+12. Kernel files are small and build in parallel: one `.cu` per kernel family (one format's decode GEMV, its prefill GEMM,
+    one attention variant ...), shared templates in a `.cuh` next to it, their instantiations spread over several small
+    `.cu` files (as `tq4_b4_bf16.cu` ...). The lint enforces a build budget: no object may take longer to compile than the
+    limit in `tools/build_budget.txt`, and a full build for any GPU arch must take within 5 % of the fastest arch on the
+    same machine. A file over budget is split, never allowlisted.
 13. Every GPU arch runs native code. A missing instruction (Volta has no `mma.m16n8k*`, `ldmatrix`, BF16 math,
     `cp.async`) is never emulated: kernels that need it trap there, one host capability query routes that arch to its
     own kernels (Volta: dp4a / FP16 GEMV, dequant + cuBLAS HMMA prefill, FP16 attention), and each path has unit tests
     and a coherence gate on that GPU before any speed number.
 14. Support is a tested claim. A (model file, GPU class) pair is listed as supported in the README, the docs or a model
-    card only after `tools/coherence_gate.py` passed for it on that GPU with the release build (five known answers
-    including an 8.6K-token needle, four different questions at once, no garbage). Without the hardware, write "not
-    run on <GPU>" in the PR, leave the claim out and ask a maintainer to run the gate; never copy a support line from
-    an older doc. Code that cannot answer correctly on an arch refuses at load with a message that names what to use
-    instead (as `volta_expert_types_ok` does for the Volta experts); it never falls through. A kernel built only for
+    card only after `tools/coherence_gate.py` passed for it on that GPU with the release build. Without the hardware,
+    write "not run on <GPU>" in the PR, leave the claim out and ask a maintainer to run the gate; never copy a support
+    line from an older doc. Code that cannot answer correctly on an arch refuses at load with a message that names what is
+    missing (as `WeightFormat::check_expert_support` and `require_mma` do); it never falls through. A kernel built only for
     sm_80+ compiles to nothing on sm_70 and leaves its output unwritten, so every `supports(...)` / dispatch predicate
-    checks the device capability as well as the format. 2.0.0 listed "V100: UD-IQ4_XS" untested and answered garbage
-    there.
-
+    checks the device capability as well as the format.
 15. One implementation per job. A card size, memory class or strategy is a policy parameter of the one code path (as
     `RefillPolicy`, `PrefillSizingPolicy`, the matvec rule table), never a second full kernel, planner or refill path
     beside it. A faster variant replaces the old one when it wins on every arch it runs on; a variant that loses is
-    deleted, not kept off by default.
+    deleted, not kept off by default. Another architecture's math or layout is another job (rule 19).
 16. Fix, do not add flags. A fix or a measured win becomes the default path; A/B is two builds, not a new environment
     switch. Every environment variable that remains is registered in `config/flags.yaml` (`kind: user`, `debug` or
     `retired`; `tools/gen_flags.py` regenerates `docs/FLAGS.md` and `src/core/flags_gen.hpp`), diagnostics go behind
@@ -200,6 +196,36 @@ the NOTICE or presents tqLLM's work as its own is declined: no merge, no listing
     result dumps or dated files (`tests/test_public_tree.py`, `tests/test_no_private_paths.py`). ASCII only in code
     and docs that ship. Run `tools/lint.sh` before every commit (install the hook once:
     `git config core.hooksPath tools/dev/hooks`).
+19. **Share on proof, not on resemblance.** Code becomes a shared part only when at least two real users have the same math,
+    the same data layout and the same limits, and each of them keeps the same output and loses no speed on it.
+    - A kernel that is specific to one architecture stays in that model's folder. That is correct, not debt. Reduction
+      order, rounding, tie-breaks, RoPE variant, K/V layout and candidate masks count as math and layout: two kernels
+      that look alike but differ there are two kernels.
+    - A shared part has a small interface: the model passes its shapes and hooks in, and the part names no model. When it
+      would need a switch per model, the models do not share it; share the smaller piece that is really equal.
+    - Attention kernels stay separate per K/V layout. No part is widened for a user that does not exist yet.
+
+### Changing a shared part
+
+A change for one model must not change another model's output or speed unnoticed. First find every engine that uses the part:
+
+- Start from the "Used by" column of the [shared runtime parts](docs/ARCHITECTURE.md#shared-runtime-parts).
+- Check it with `git grep -l '"tq3_expert_cache.hpp"' src` (your file's name; for a `.cu` or `.cpp`, the header that declares
+  what you change). One search finds direct includes only: repeat it for every header outside `src/models` that it returns,
+  until no new one appears. Example: GLM and MiniMax reach `tq3_expert_cache.hpp` only through `stacked_experts.hpp`.
+- Weight and K/V formats are reached through their registry, so no include shows it: every engine that can load the format
+  is a user.
+
+Then show in the pull request:
+
+1. the part's own test, and the engine tests of **every** engine that uses it, not only the one you work on
+   ([which tests](docs/ARCHITECTURE.md#tests-per-engine));
+2. for each of these engines, the same greedy text before and after (`tools/rc_gate.py`), and prefill and decode speed of
+   both builds from one session on the same GPU. A numeric change on purpose says so and shows KLD per engine;
+3. what you could not run, by engine and GPU: a maintainer runs it before the merge.
+
+A pull request that creates a shared part moves its first two users onto it, or moves one and names the second, which follows
+directly. After that, one model per pull request. Such a pull request holds no other changes.
 
 ## Working on the code
 
@@ -208,19 +234,19 @@ the NOTICE or presents tqLLM's work as its own is declined: no merge, no listing
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=native   # CUDA (MoE engines on by default)
 cmake --build build -j
+cmake -S . -B build-muse -G Ninja -DCMAKE_BUILD_TYPE=Release -DTQLLM_MODELS=muse               # Qwen + one model, no tests
 cmake -S . -B build-cpu -DTQLLM_CUDA=OFF && cmake --build build-cpu -j                       # no GPU needed
 cmake -S . -B build-mac -DTQLLM_CUDA=OFF -DTQLLM_MLX=ON -DCMAKE_PREFIX_PATH=<patched MLX>    # Metal (docs/guides/mac.md)
 ```
 
-Build from a clean `git archive` of the commit you report on, never from a tree with stale objects.
+The one-model build is for work on one engine; a pull request needs the full build. Report results from a clean `git
+archive` of the commit, never from a tree with stale objects.
 
 ### Test
 
-Every ctest has a label. `cpu` tests (CI on every pull request) need no GPU: the pure-function rule tests
-(`decode-rules`, `prefill-plan`, `memory-plan`, `expert_bank_plan`, `lockstep`, `layer-split`, `prompt-park`,
-`conversation-state`), the server, Docker, flag, layering and public-tree checks. `gpu` tests (every test registered
-inside the CUDA block of `CMakeLists.txt`: kernels, expert caches, attention, QSA, `exact-invariance`, engines) run
-only on a CUDA card, so run them yourself before a GPU change and paste the result line:
+Every ctest has a label. `cpu` tests (CI on every pull request) need no GPU: rule tests of pure functions, the server,
+Docker, flag, layering and public-tree checks. `gpu` tests (kernels, expert caches, attention, engines) run only on a CUDA
+card, so run them yourself before a GPU change and paste the result line:
 
 ```sh
 ctest --test-dir build -L cpu -j 8 --output-on-failure
@@ -228,11 +254,19 @@ ctest --test-dir build -L gpu -j 2 --output-on-failure     # tests that fill the
 ctest --test-dir build -R 'decode-rules|prefill-plan'      # one area
 ```
 
-Some sm_80+ tests skip on older cards (exit 77). Model tests read model files from the environment; `tools/gate.sh
---env-file FILE` (variables in `tools/gate.env.example`) runs the full ctest with them set and records which ran.
+**A skipped test is not a passed test.** Tests skip on a card that lacks a feature (exit 77) or when a model file is not
+set. List every skipped test by name, with the reason, in the pull request. `ctest` names the exit-77 skips at the end of
+its run. A test that leaves out only some of its cases counts as passed and says so only in its full output (Python:
+`skipped=N`; C++: a line with `skipped`), which `ctest -V` prints.
 
 ### Gates (before a merge that touches GPU code or a release)
 
+- **Merge gate**: `tools/gate.sh --build build --env-file FILE` runs the full ctest with the model files set (variables in
+  `tools/gate.env.example`) and prints a record line. It fails when a test fails, or when one of the model tests it knows
+  did not run with its model. It does not fail on other skips, so list them yourself. `build/gate/ctest.log` names the
+  tests that skipped as a whole. For cases left out inside a passed test, search `build/gate/junit.xml` for `skipped`; it
+  keeps only the first 1 KB of a passed test's output, so run the tests it marks `output was removed` again with
+  `ctest -V -R` and the same model variables.
 - **Exactness**: `tools/rc_gate.py --old OLD/tqserve --new NEW/tqserve ...` sends the same greedy prompts to both builds;
   the new text must equal the old byte for byte (compare md5 of the replies), and `--np-check N` checks that each of N
   concurrent answers equals its `--np 1` answer. A change that is not meant to be exact says so and shows KLD and a
@@ -259,23 +293,26 @@ what and why; commit messages carry no tool attribution trailers.
 
 Checklist (what you write, what you get from the components): [docs/guides/adding-a-model.md](docs/guides/adding-a-model.md).
 
-- `src/models/<family>/<arch>/`: config + tensor schema check, a CPU reference forward for one token, the CUDA
-  forward; the registry entry goes in `src/backends/<platform>/builtin_<platform>.cpp`.
-- Use `src/kv`, `src/formats`, `src/experts` and `src/spec`. Extend them when something is missing; do not copy them
-  into the model folder.
-- Tests: the schema check on a mock file; CUDA greedy tokens identical to the CPU reference; a serve smoke test.
-- Converters go in `tools/convert/<arch>/`. One page in `docs/models/<arch>.md`.
+In short: one folder with the schema check, a CPU reference for one token, the CUDA forward and this architecture's own
+kernels; one entry in `src/backends/<platform>/builtin_<platform>.cpp`; the name in `TQLLM_MODEL_NAMES` (`CMakeLists.txt`).
+Start from the shared parts. When one almost fits, apply rule 19: extend it if math and layout are the same, else write
+your own kernel in the model folder. Tests: the schema check on a mock file, CUDA greedy tokens identical to the CPU
+reference, a serve smoke test.
 
 ## Known exceptions
 
-`tests/layering_allowlist.txt` lists the violations that exist today. The list may only shrink: the test fails on a
-new violation and on an entry that no longer applies, so remove an entry in the PR that fixes it. The main open items:
+What the code does not do yet ([details](docs/ARCHITECTURE.md#not-shared-yet)). Do not copy these; a pull request that fixes
+one removes it here.
 
-- `src/core/gguf_mapped.cpp` uses the host dequantiser of `src/formats/weight`, and the Qwen3.5 engine calls four small
-  kernels of `qwen2_kernels.cuh` (`gather`, `residual`, `swiglu`, `cache_write`). No component includes a model header.
-- The Flash-Next engine lives in its `fn_*` components (the old `tqfn_stage.cpp` monolith is in `archive/`, never rebuilt), but it still keeps its
-  own K/V buffers (rule 4) and its own projection dispatch instead of the `WeightFormat` registry. Moving K/V onto
-  `src/kv` and the projections onto the registry are the next steps.
+- `tests/layering_allowlist.txt` has 2 rows: `src/core/gguf_mapped.cpp` includes `dequant.hpp` (against rule 1), and the
+  Qwen3.5 engine includes `qwen2_kernels.cuh` for four small kernels (against rule 2). No component includes a model
+  header. The list may only shrink: the test fails on a new violation and on a row that no longer applies.
+- Rule 4: only qwen35, glm5next, ds41 and nemochonk hold a `KvStore`. Rule 5: qwen4exp picks its dense projection kernels
+  itself (`fn_checkpoint.hpp`). Rule 6: Inkling-2 and qwen35moe keep their experts without `MixedExpertCache`.
+- gemma4, glm5next, nanbeige4 and nemotron_h capture CUDA graphs themselves; ds41, nemochonk and qwen35 each have their
+  own radix top-K.
+- A new virtual in `src/engine/engine.hpp` also needs a decision in `LockstepEngine` (`src/engine/lockstep.hpp`);
+  otherwise a layer split silently gets the default.
 
 `docs/dev/layout-map-20261017.tsv` maps every path from before this layout to its new place, including paths that
 only exist on open branches; use it to move a branch onto this layout.
