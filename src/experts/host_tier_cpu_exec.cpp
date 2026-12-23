@@ -34,7 +34,10 @@ namespace {
 constexpr int kKqRows1 = 64;
 constexpr int kKqRows3 = 128;
 constexpr int kMaxKslice = 64;
+constexpr int kMaxPoolThreads = 32;
 constexpr int kSpinIters = 80000;
+
+inline bool kslice_kh_ok(int kh) noexcept { return kh >= 4 && kh <= 6; }
 
 enum class ProjKind : uint8_t { None, X3, KQuant, IqBank };
 
@@ -123,38 +126,23 @@ bool resolve_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff,
     return true;
 }
 
-int choose_kslice_step(int tiles_k, int init_step, int min_step, int step_dec,
-                       int b_ne, int item_mult, int threads, int min_items) {
-    if (threads <= 1) return tiles_k;
-    int best_step = (init_step > 0 && (tiles_k % init_step) == 0 && (tiles_k / init_step) <= kMaxKslice)
-                        ? init_step
-                        : tiles_k;
-    int best_n = tiles_k / best_step;
-    int best_r = (item_mult * b_ne * best_n + threads - 1) / threads;
-    bool best_ok = (item_mult * b_ne * best_n >= min_items);
-    for (int step = tiles_k; step >= min_step; step -= step_dec) {
-        if ((tiles_k % step) != 0) continue;
-        const int ns = tiles_k / step;
-        if (ns > kMaxKslice) continue;
-        const int items = item_mult * b_ne * ns;
-        const bool ok = (items >= min_items);
-        const int r = (items + threads - 1) / threads;
-        const bool better_bal = (ok && !best_ok) ||
-            (ok == best_ok && (r * best_n < best_r * ns || (r * best_n == best_r * ns && ns < best_n)));
-        if (better_bal) {
-            best_step = step;
-            best_n = ns;
-            best_r = r;
-            best_ok = ok;
-        }
+bool is_uniform_x3_kslice_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff) {
+    if (desc.down_col_major) return false;
+    auto ok_proj = [](uint32_t ty, size_t wb, size_t ab, int r, int c) {
+        return ty == GGML_X3 && ab == 0 && kslice_kh_ok(cpu::x3_body_kh(r, c, wb));
+    };
+    if (!ok_proj(desc.up_type, desc.piece[2], desc.piece[3], ff, hidden) ||
+        !ok_proj(desc.down_type, desc.piece[4], desc.piece[5], hidden, ff)) {
+        return false;
     }
-    return best_step;
+    if (desc.activation == HostTierMoeAct::SwiGLU)
+        return ok_proj(desc.gate_type, desc.piece[0], desc.piece[1], ff, hidden);
+    return desc.activation == HostTierMoeAct::ClampedReluSqr && desc.piece[0] == 0 && desc.piece[1] == 0;
 }
 
 int proj_vec_width(const ResolvedProj & rp, size_t w_bytes, int rows, int cols) {
     if (rp.kind == ProjKind::X3) {
-        const int kh = cpu::x3_body_kh(rows, cols, w_bytes);
-        return (kh >= 4 && kh <= 6) ? 6 : 5;
+        return kslice_kh_ok(cpu::x3_body_kh(rows, cols, w_bytes)) ? 6 : 5;
     }
     if (rp.kind == ProjKind::IqBank) return 6;
     if (rp.type == cpu::kK4 || rp.type == cpu::kK5 || rp.type == cpu::kK6) return 1;
@@ -523,7 +511,7 @@ void run_iq_bank_rows(const ResolvedProj & rp, const uint8_t * W, const uint8_t 
 int HostTierCpuExec::default_threads() {
     if (debug_on("moe_cpu_threads")) {
         const int n = debug_int("moe_cpu_threads");
-        return std::clamp(n, 0, 32);
+        return std::clamp(n, 0, kMaxPoolThreads);
     }
     int phys = 0;
     (void) discover_cpu_pin_order(phys);
@@ -532,7 +520,7 @@ int HostTierCpuExec::default_threads() {
         const int smt = detect_smt_factor();
         phys = std::max(1, hw / smt);
     }
-    return std::clamp(phys, 1, 32);
+    return std::clamp(phys, 1, kMaxPoolThreads);
 }
 
 bool HostTierCpuExec::supports_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff) {
@@ -592,7 +580,7 @@ void HostTierCpuExec::f16_to_f32(const uint16_t * src, float * dst, size_t count
 }
 
 HostTierCpuExec::HostTierCpuExec(int hidden, int ff, int threads)
-    : H_(hidden), F_(ff), threads_(std::clamp(threads, 1, 32)) {
+    : H_(hidden), F_(ff), threads_(std::clamp(threads, 1, kMaxPoolThreads)) {
     if (H_ <= 0 || F_ <= 0 || (H_ % 32) != 0 || (F_ % 32) != 0)
         throw std::invalid_argument("HostTierCpuExec: invalid hidden/ff shape");
     if (threads_ >= 2) {
@@ -970,15 +958,32 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
                         const size_t need = size_t(job.n_tokens) * size_t(H_);
                         if (async_x_f32_.size() < need) async_x_f32_.resize(need);
                         std::vector<uint8_t> seen(size_t(job.n_tokens), 0u);
+                        std::vector<uint8_t> seen_row(job.asgs.size(), 0u);
+                        bool sparse_out = false;
                         std::vector<int> used_toks;
                         used_toks.reserve(std::min<size_t>(size_t(job.n_tokens), job.asgs.size()));
                         for (const auto & a : job.asgs) {
-                            if (a.token < 0 || a.token >= job.n_tokens)
-                                throw std::invalid_argument("HostTierCpuExec: invalid assignment token in start_async_f16");
+                            if (a.token < 0 || a.token >= job.n_tokens || a.out_row < 0)
+                                throw std::invalid_argument("HostTierCpuExec: invalid assignment in start_async_f16");
+                            if (size_t(a.out_row) < seen_row.size()) {
+                                if (seen_row[size_t(a.out_row)])
+                                    throw std::invalid_argument("HostTierCpuExec: duplicate out_row in start_async_f16");
+                                seen_row[size_t(a.out_row)] = 1u;
+                            } else {
+                                sparse_out = true;
+                            }
                             if (!seen[size_t(a.token)]) {
                                 seen[size_t(a.token)] = 1u;
                                 used_toks.push_back(a.token);
                             }
+                        }
+                        if (sparse_out) {
+                            std::vector<int> rows;
+                            rows.reserve(job.asgs.size());
+                            for (const auto & a : job.asgs) rows.push_back(a.out_row);
+                            std::sort(rows.begin(), rows.end());
+                            if (std::adjacent_find(rows.begin(), rows.end()) != rows.end())
+                                throw std::invalid_argument("HostTierCpuExec: duplicate out_row in start_async_f16");
                         }
                         const int n_used = int(used_toks.size());
                         const int rows_per_item = std::max(1, (n_used + threads_ * 4 - 1) / (threads_ * 4));
@@ -992,33 +997,20 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
                             }
                         });
                         const float * x_ptr = async_x_f32_.data();
-                        // Group by expert_id so each distinct expert stays intact in one wave (<= kMaxTokens / <= kMaxAssign).
-                        std::vector<int> order(job.asgs.size());
-                        for (size_t i = 0; i < order.size(); ++i) order[i] = int(i);
-                        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-                            return job.asgs[size_t(a)].expert_id < job.asgs[size_t(b)].expert_id;
-                        });
-                        std::vector<HostTierCpuAssignment> wave;
-                        wave.reserve(size_t(std::min<int>(int(job.asgs.size()), kMaxAssign)));
-                        size_t idx = 0;
-                        while (idx < order.size()) {
-                            const int eid = job.asgs[size_t(order[idx])].expert_id;
-                            size_t end = idx + 1;
-                            while (end < order.size() && job.asgs[size_t(order[end])].expert_id == eid) ++end;
-                            size_t cur = idx;
-                            while (cur < end) {
-                                const size_t take = std::min<size_t>(size_t(kMaxTokens), end - cur);
-                                if (!wave.empty() && (cur > idx || int(wave.size() + take) > kMaxAssign)) {
-                                    run_impl(job.desc, x_ptr, job.n_tokens, wave.data(), int(wave.size()), job.out_bf16);
-                                    wave.clear();
-                                }
-                                for (size_t k = 0; k < take; ++k) wave.push_back(job.asgs[size_t(order[cur + k])]);
-                                cur += take;
-                            }
-                            idx = end;
-                        }
-                        if (!wave.empty()) {
-                            run_impl(job.desc, x_ptr, job.n_tokens, wave.data(), int(wave.size()), job.out_bf16);
+                        // Uniform X3 K-slice layers execute per-expert in L2-hot TLS scratch (fused_idx) or
+                        // <=128-assignment par_idx batches without allocating gu_/act_, so keep distinct experts
+                        // in a single wave to avoid intermediate 512-assignment barriers.
+                        const int wave_cap = (job.asgs.size() > size_t(kMaxAssign) &&
+                                              is_uniform_x3_kslice_layer(job.desc, H_, F_))
+                                                 ? 0
+                                                 : kMaxAssign;
+                        std::stable_sort(job.asgs.begin(), job.asgs.end(),
+                                         [](const HostTierCpuAssignment & a, const HostTierCpuAssignment & b) {
+                                             return a.expert_id < b.expert_id;
+                                         });
+                        const auto waves = host_tier_plan_async_waves(job.asgs.data(), job.asgs.size(), wave_cap, kMaxTokens);
+                        for (const auto & [w0, w1] : waves) {
+                            run_impl(job.desc, x_ptr, job.n_tokens, job.asgs.data() + w0, int(w1 - w0), job.out_bf16);
                         }
                     } catch (...) {
                         err = std::current_exception();
@@ -1112,6 +1104,7 @@ void HostTierCpuExec::run(const HostTierCpuLayerDesc & desc, const float * x_f32
                           const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16) {
     if (async_active_) throw std::logic_error("HostTierCpuExec: run while async job is active");
     if (n_asg <= 0) return;
+    if (n_asg > kMaxAssign) throw std::invalid_argument("HostTierCpuExec: invalid run arguments");
     int pin_cpu = -1;
 #if defined(__linux__)
     if (!pin_cpus_.empty()) {
@@ -1127,7 +1120,7 @@ void HostTierCpuExec::run(const HostTierCpuLayerDesc & desc, const float * x_f32
 void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * x_f32, int n_tokens,
                                const HostTierCpuAssignment * asgs, int n_asg, uint16_t * out_bf16) {
     if (n_asg <= 0) return;
-    if (!x_f32 || !asgs || !out_bf16 || n_tokens <= 0 || n_asg > kMaxAssign)
+    if (!x_f32 || !asgs || !out_bf16 || n_tokens <= 0)
         throw std::invalid_argument("HostTierCpuExec: invalid run arguments");
 
     ResolvedProj rg, ru, rd;
@@ -1152,20 +1145,28 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         cpu::X3BodyView x3_g, x3_u, x3_d;
     };
     std::vector<Group> groups;
-    groups.reserve(size_t(n_asg));
+    groups.reserve(std::min<size_t>(size_t(n_asg), size_t(kMaxAssign)));
     const bool track_tok_used = rg.uses_q8 || ru.uses_q8;
     std::vector<uint8_t> tok_used(track_tok_used ? size_t(n_tokens) : 0u, 0u);
+    int max_eid = -1;
     for (int i = 0; i < n_asg; ++i) {
         const auto & a = asgs[i];
         if (!a.block || a.expert_id < 0 || a.token < 0 || a.token >= n_tokens || a.out_row < 0)
             throw std::invalid_argument("HostTierCpuExec: invalid assignment");
         if (track_tok_used) tok_used[size_t(a.token)] = 1u;
-        int g = 0;
-        while (g < int(groups.size()) && groups[size_t(g)].expert_id != a.expert_id) ++g;
+        int g = int(groups.size());
+        if (!groups.empty() && groups.back().expert_id == a.expert_id) {
+            g = int(groups.size()) - 1;
+        } else if (a.expert_id <= max_eid) {
+            g = int(groups.size()) - 1;
+            while (g >= 0 && groups[size_t(g)].expert_id != a.expert_id) --g;
+            if (g < 0) g = int(groups.size());
+        }
         if (g == int(groups.size())) {
             groups.push_back(Group{});
             groups.back().expert_id = a.expert_id;
             groups.back().block = a.block;
+            if (a.expert_id > max_eid) max_eid = a.expert_id;
         } else if (groups[size_t(g)].block != a.block) {
             throw std::invalid_argument("HostTierCpuExec: mismatched block pointer for duplicate expert_id");
         }
@@ -1214,9 +1215,9 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
     // per 128-row band. Other X3 widths (e.g. KH=3,7,8,9 -> 1.5,3.5,4.0,4.5 bpw) fall back to x3_matmul_block.
     // Padded slots mix widths in one batch: the experts whose every projection has a K-slice width run as one batch, the
     // others as a second one.
-    auto kslice_ok = [](int kh) { return kh >= 4 && kh <= 6; };
     auto kslice_grp = [&](const Group & grp) {
-        return kslice_ok(grp.x3_u.kh) && kslice_ok(grp.x3_d.kh) && (rg.kind != ProjKind::X3 || kslice_ok(grp.x3_g.kh));
+        return kslice_kh_ok(grp.x3_u.kh) && kslice_kh_ok(grp.x3_d.kh) &&
+               (rg.kind != ProjKind::X3 || kslice_kh_ok(grp.x3_g.kh));
     };
     const bool x3_ud = ne > 0 && ru.kind == ProjKind::X3 && rd.kind == ProjKind::X3;
     const int n_kslice = x3_ud ? int(std::count_if(groups.begin(), groups.end(), kslice_grp)) : 0;
@@ -1245,15 +1246,21 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         const float rclamp = desc.relu_clamp;
 
         // Partition `groups` (already sorted descending by `nt`) into:
-        //   - `fused_idx`: exact `eff_threads`-aligned uniform-`nt` waves (or all experts when `ne >= 4 * eff_threads`
-        //     or `eff_threads == 1`), running Stage 1..4 per expert in L2-hot thread-local scratch (0 barriers, 0 tail).
+        //   - `fused_idx`: exact `eff_threads`-aligned uniform-`nt` waves, or all experts when `eff_threads == 1`,
+        //     `ne >= 4 * eff_threads`, or predicted LPT makespan stays within 12% of average (0 barriers).
         //   - `par_idx`: leftover tail / small heterogeneous experts, parallelized across all `eff_threads` cores.
-        // This avoids the catastrophic `ne % eff_threads` tail cliff (e.g. ne=9..12 leaving up to 7/8 cores idle).
+        constexpr int kSubM = 6;
         const int eff_threads = (active_threads_cap_ > 0) ? std::min(threads_, active_threads_cap_) : threads_;
         std::vector<int> fused_idx, par_idx;
         fused_idx.reserve(size_t(ne));
         par_idx.reserve(size_t(ne));
-        if (eff_threads <= 1 || ne >= 4 * eff_threads) {
+        bool use_all_fused = (eff_threads <= 1 || ne >= 4 * eff_threads);
+        if (!use_all_fused && ne >= eff_threads) {
+            int nts_desc[4 * kMaxPoolThreads];
+            for (int i = 0; i < ne; ++i) nts_desc[i] = groups[size_t(i)].nt;
+            use_all_fused = host_tier_x3_lpt_fused_ok(nts_desc, ne, eff_threads);
+        }
+        if (use_all_fused) {
             for (int i = 0; i < ne; ++i) fused_idx.push_back(i);
         } else if (ne >= eff_threads) {
             int i = 0;
@@ -1273,7 +1280,6 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         // Shared Stage 1+2 executor for an N-band [b_lo, b_hi) of one expert (single per-worker TLS scratch).
         auto run_x3_gu_band = [&](const Group & grp, int b_lo, int b_hi,
                                   auto && pack_dst_fn, auto && record_xsum_fn) {
-            constexpr int kSubM = 6;
             const int nt = grp.nt;
             const int chunk_rows = (b_hi - b_lo) * 128;
             const int nt_lo = b_lo * 8;
@@ -1333,7 +1339,6 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         if (!fused_idx.empty()) {
             const auto t_s1 = do_prof ? SClock::now() : SClock::time_point{};
             dispatch_stage(int(fused_idx.size()), [&](int item) {
-                constexpr int kSubM = 6;
                 const auto & grp = groups[size_t(fused_idx[size_t(item)])];
                 thread_local std::vector<float> tl_dn_pack, tl_dn;
                 const int nt = grp.nt;
@@ -1400,14 +1405,16 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
             const int min_items = (hetero || (b_ne >= eff_threads && b_ne < 2 * eff_threads))
                                       ? (2 * eff_threads)
                                       : eff_threads;
-            const int kt_dn_step = choose_kslice_step(tiles_k_dn, 8, 4, 1,
-                                                      b_ne, 1, eff_threads, min_items);
-            const int n_s_dn = tiles_k_dn / kt_dn_step;
+            const int n_s_dn = host_tier_x3_kslice_count(tiles_k_dn, 4, b_ne, eff_threads, min_items, kMaxKslice);
+            const int kt_dn_step = tiles_k_dn / n_s_dn;
 
-            // Prefer N-band splitting for Stage 1+2 when `f_blks` splits into `n_chunks` yielding an exact
-            // multiple of `eff_threads` (band sizes differ by at most one 128-row block): eliminates K-slice
-            // reduction buffers and Stage 2 barrier across 8/12/14/16-core CPUs.
-            const int n_chunks = host_tier_x3_nband_chunks(f_blks, b_ne, eff_threads, hetero);
+            // For tall/narrow 3-matrix SwiGLU projections (H >= F, e.g. 5120x2304), K-slice already exposes
+            // 2 * b_ne full-width contiguous gate/up streams with 1x H128 input packing and avoids N-band's
+            // strided row skips and redundant per-band input packing. Keep N-band for wide projections
+            // (H < F, e.g. 2-matrix 1536x7168) where F dominates and K-slice reduction traffic is large.
+            const int n_chunks = (has_gate_k && H_ >= F_)
+                                     ? 0
+                                     : host_tier_x3_nband_chunks(f_blks, b_ne, eff_threads, hetero);
 
             const size_t dn_pack_need = size_t(batch_flat) * size_t(F_);  // H128(act * suh) [batch_flat][F]
             const size_t xsum_dn_need = size_t(batch_flat) * size_t(f_blks);
@@ -1444,9 +1451,8 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
                 });
                 if (do_prof) stage_prof_->s1_up_ms += sms(t_s1, SClock::now());
             } else {
-                const int kt_gu_step = choose_kslice_step(tiles_k_gu, ((H_ % 256) == 0) ? 16 : 8, 8, 8,
-                                                          b_ne, n_gu, eff_threads, min_items);
-                const int n_s_gu = tiles_k_gu / kt_gu_step;
+                const int n_s_gu = host_tier_x3_kslice_count(h_blks, 1, b_ne * n_gu, eff_threads, min_items, kMaxKslice);
+                const int kt_gu_step = tiles_k_gu / n_s_gu;
                 const size_t acc_gu_need = size_t(batch_flat) * size_t(n_gu) * size_t(n_s_gu) * size_t(F_);
                 const size_t xsum_gu_need = size_t(batch_flat) * size_t(n_gu) * size_t(n_s_gu);
                 if (x3_acc_gu_.size() < acc_gu_need) x3_acc_gu_.resize(acc_gu_need);
@@ -1572,6 +1578,7 @@ void HostTierCpuExec::run_impl(const HostTierCpuLayerDesc & desc, const float * 
         return;
     }
 
+    if (n_asg > kMaxAssign) throw std::invalid_argument("HostTierCpuExec: invalid run arguments");
     const bool has_gate = (rg.kind != ProjKind::None);
     const float limit = desc.swiglu_limit;
     const float rclamp = desc.relu_clamp;
