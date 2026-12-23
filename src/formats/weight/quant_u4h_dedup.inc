@@ -150,8 +150,9 @@ __global__ void __launch_bounds__(NW * 32, NW == 4 ? 6 : 3) u4h_dedup2_swiglu_k(
                                                             const uint8_t * wu, const __half2 * smu,
                                                             const __half * xh, __half * ax, int rows, int k,
                                                             const int * dmaps, int ngroups) {
+    static_assert(8 % NW == 0, "NW must divide 8");
     if (dmaps[int64_t(blockIdx.y) * tqllm_cuda::kDedupStride] < 0) return;
-    __shared__ float red_g[NW][32][4], red_u[NW][32][4];
+    __shared__ float red_g[8][32][4], red_u[8][32][4];
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, g = lane / 4, t = lane % 4;
     const int row0 = int(blockIdx.x) * 16;
     const uint32_t NEG1024 = 0xE400E400u;
@@ -165,46 +166,52 @@ __global__ void __launch_bounds__(NW * 32, NW == 4 ? 6 : 3) u4h_dedup2_swiglu_k(
         const int * dmap = dmaps + int64_t(gi) * tqllm_cuda::kDedupStride;
         const int source_row = dmap[0] * rows, nc = dmap[1];
         const int ra = ra0 + source_row, rb = rb0 + source_row;
-        float cg[4] = {}, cu[4] = {};
         const __half * xg = xh + (g < nc ? int64_t(dmap[2 + g]) * k : 0);
-        for (int s0 = warp * 4; s0 < nb; s0 += NW * 4) {
-            const int s = s0 + t;
-            const bool ok = s < nb;
-            uint4 x[4] = {};
-            if (ok && g < nc) {
-                const uint4 * xp = reinterpret_cast<const uint4 *>(xg + int64_t(s) * 32);
+        // Split k chains in exact 8-warp order (stride 32 across 8/NW passes) so NW=4 matches dedup2 bits.
 #pragma unroll
-                for (int i = 0; i < 4; ++i) x[i] = __ldg(&xp[i]);
-            }
-            auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
-                return hfma2u(hadd2u(__byte_perm(w, 0x64646464u, sel), NEG1024), su, mu);
-            };
-            auto step = [&](const uint8_t * w4, const __half2 * sm, float c[4]) {
-                U4hTile<FMT, true, false> q;
-                q.load(w4, sm, k, ra, rb, s, nb, ok);
+        for (int pass = 0; pass < 8 / NW; ++pass) {
+            const int ch = warp + pass * NW;
+            float cg[4] = {}, cu[4] = {};
+            for (int s0 = ch * 4; s0 < nb; s0 += 32) {
+                const int s = s0 + t;
+                const bool ok = s < nb;
+                uint4 x[4] = {};
+                if (ok && g < nc) {
+                    const uint4 * xp = reinterpret_cast<const uint4 *>(xg + int64_t(s) * 32);
 #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    uint32_t wa4[4], wb4[4];
-                    q.codes(h, s, ok, nullptr, wa4, wb4);
-                    const uint4 xa = x[2 * h], xb = x[2 * h + 1];
-                    const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
-#pragma unroll
-                    for (int u = 0; u < 4; ++u) {
-                        const uint32_t d0 = deq(wa4[u], 0x5140, q.sa[h], q.ma[h]), d1 = deq(wb4[u], 0x5140, q.sb[h], q.mb[h]),
-                                       d2 = deq(wa4[u], 0x5342, q.sa[h], q.ma[h]), d3 = deq(wb4[u], 0x5342, q.sb[h], q.mb[h]);
-                        mma_f16(c, d0, d1, d2, d3, xw[2 * u], xw[2 * u + 1]);
-                    }
+                    for (int i = 0; i < 4; ++i) x[i] = __ldg(&xp[i]);
                 }
-            };
-            step(wg, smg, cg);
-            step(wu, smu, cu);
-        }
+                auto deq = [&](uint32_t w, uint32_t sel, uint32_t su, uint32_t mu) {
+                    return hfma2u(hadd2u(__byte_perm(w, 0x64646464u, sel), NEG1024), su, mu);
+                };
+                U4hTile<FMT, true, false> qg, qu;
+                qg.load(wg, smg, k, ra, rb, s, nb, ok);
+                qu.load(wu, smu, k, ra, rb, s, nb, ok);
+                auto step = [&](U4hTile<FMT, true, false> & q, float c[4]) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) { red_g[warp][lane][i] = cg[i]; red_u[warp][lane][i] = cu[i]; }
+                    for (int h = 0; h < 2; ++h) {
+                        uint32_t wa4[4], wb4[4];
+                        q.codes(h, s, ok, nullptr, wa4, wb4);
+                        const uint4 xa = x[2 * h], xb = x[2 * h + 1];
+                        const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            const uint32_t d0 = deq(wa4[u], 0x5140, q.sa[h], q.ma[h]), d1 = deq(wb4[u], 0x5140, q.sb[h], q.mb[h]),
+                                           d2 = deq(wa4[u], 0x5342, q.sa[h], q.ma[h]), d3 = deq(wb4[u], 0x5342, q.sb[h], q.mb[h]);
+                            mma_f16(c, d0, d1, d2, d3, xw[2 * u], xw[2 * u + 1]);
+                        }
+                    }
+                };
+                step(qg, cg);
+                step(qu, cu);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { red_g[ch][lane][i] = cg[i]; red_u[ch][lane][i] = cu[i]; }
+        }
         __syncthreads();
         if (warp == 0) {
             float vg[4] = {}, vu[4] = {};
-            for (int w2 = 0; w2 < NW; ++w2)
+            for (int w2 = 0; w2 < 8; ++w2)
 #pragma unroll
                 for (int i = 0; i < 4; ++i) { vg[i] += red_g[w2][lane][i]; vu[i] += red_u[w2][lane][i]; }
             const int n0 = 2 * t, n1 = n0 + 1, r = row0 + g;

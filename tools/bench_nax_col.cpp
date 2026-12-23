@@ -20,10 +20,14 @@ int main(int argc, char** argv) {
         for (std::string t; std::getline(ss, t, ',');) ms.push_back(std::stoi(t));
     }
     const int om = argc > 3 ? std::stoi(argv[3]) : 0;
-    const bool mm = argc > 4 && std::string(argv[4]) == "mm";  // nax_affine_matmul (16-row matrix op) instead
+    const std::string mode_arg = argc > 4 ? argv[4] : "col";
+    const bool vs_col = mode_arg == "vs_col";  // compare mm(m) against col(1) as well as mm(1)
+    const bool mm = mode_arg == "mm" || vs_col;
     const std::string xdt = argc > 5 ? argv[5] : "f16";
     const mx::Dtype x_dtype = xdt == "f32" ? mx::float32 : (xdt == "bf16" ? mx::bfloat16 : mx::float16);
-    auto run = [&](const NaxAffine& w, const mx::array& x) { return mm ? nax_affine_matmul(w, x, om == 2) : nax_affine_col(w, x, om == 2, om); };
+    auto run = [&](const NaxAffine& w, const mx::array& x) {
+        return mm ? nax_affine_matmul(w, x, om == 2, false, om) : nax_affine_col(w, x, om == 2, om);
+    };
     mx::set_default_device(mx::Device::gpu);
     struct Shape { const char* name; int rows, k; };
     const Shape shapes[] = {{"lm_head", 248320, 2048}, {"gdn_qkvz", 12288, 2048}, {"attn_o", 2048, 4096},
@@ -39,18 +43,32 @@ int main(int argc, char** argv) {
         auto X = mx::astype(mx::random::uniform(-1.5f, 1.5f, {16, s.k}), x_dtype);
         if (std::getenv("NAXC_DUP")) X = mx::concatenate({mx::slice(X, {0, 0}, {3, s.k}), mx::broadcast_to(mx::slice(X, {2, 0}, {3, s.k}), {13, s.k})}, 0);
         mx::eval(X);
-        std::vector<mx::array> y1;
-        for (int r = 0; r < 16; ++r) y1.push_back(run(w, mx::slice(X, {r, 0}, {r + 1, s.k})));
+        std::vector<mx::array> y1, y1_col;
+        for (int r = 0; r < 16; ++r) {
+            auto xr = mx::slice(X, {r, 0}, {r + 1, s.k});
+            y1.push_back(run(w, xr));
+            if (vs_col) y1_col.push_back(nax_affine_col(w, xr, om == 2, om));
+        }
         mx::eval(y1);
+        if (vs_col) mx::eval(y1_col);
         std::printf("%-10s %6dx%-5d", s.name, s.rows, s.k);
         for (int m : ms) {
             auto xm = mx::contiguous(mx::slice(X, {0, 0}, {m, s.k}));
             mx::eval(xm);
             auto ym = run(w, xm);
             mx::eval(ym);
-            int bad = 0;
-            for (int r = 0; r < m; ++r)
-                if (!mx::array_equal(mx::slice(ym, {r, 0}, {r + 1, s.rows}), y1[size_t(r)]).item<bool>()) ++bad;
+            int bad = 0, bad_vs_col = 0;
+            float max_vs_col = 0.0f;
+            for (int r = 0; r < m; ++r) {
+                auto yr = mx::slice(ym, {r, 0}, {r + 1, s.rows});
+                if (!mx::array_equal(yr, y1[size_t(r)]).item<bool>()) ++bad;
+                if (vs_col && !mx::array_equal(yr, y1_col[size_t(r)]).item<bool>()) {
+                    ++bad_vs_col;
+                    auto d = mx::max(mx::abs(mx::subtract(mx::astype(yr, mx::float32), mx::astype(y1_col[size_t(r)], mx::float32))));
+                    mx::eval(d);
+                    max_vs_col = std::max(max_vs_col, d.item<float>());
+                }
+            }
             bad_total += bad;
             double best = 1e30;
             for (int t = 0; t < 3; ++t) {
@@ -62,6 +80,7 @@ int main(int argc, char** argv) {
             }
             std::printf("  m%-2d %7.1fus%s", m, best, bad ? " BAD" : "");
             if (bad) std::printf("(%d)", bad);
+            if (vs_col) std::printf("[vs_col:%d/%.4g]", bad_vs_col, max_vs_col);
         }
         std::printf("\n");
     }
