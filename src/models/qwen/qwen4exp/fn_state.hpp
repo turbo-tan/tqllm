@@ -175,6 +175,7 @@ struct KvBuf {
     }
     size_t page_rows(size_t row) const { return page / row; }
     bool any_host() const { for (auto h : on_host) if (h) return true; return false; }
+    bool holds_host_rows(size_t written) const { return page && tqllm::flashnext::kv_host_holds_rows(on_host, (written + page - 1) / page); }
     bool range_on_device(size_t row_bytes, int pos_begin, int pos_end) const {
         if (!vmm || !any_host()) return true;
         if (pos_end <= pos_begin || !row_bytes || !page) return true;
