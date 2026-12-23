@@ -1019,7 +1019,7 @@ int main(int argc, char ** argv) {
     }
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) return 77;
-    if (!tqllm::has_mma_m16n8()) return 77;
+    tqllm::skip_test_without_mma("exact-invariance");
 
     const auto t0 = std::chrono::steady_clock::now();
     std::mt19937 rng(42);
