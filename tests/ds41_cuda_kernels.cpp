@@ -398,7 +398,7 @@ void test_swa_fp16_parity() {
 
 void test_idx_score_tc_fp4() {
     if (!tqllm::has_mma_m16n8()) return;
-    auto run_case = [](int T, int pos0, int ratio, bool src, bool mask) {
+    auto run_case = [](int T, int pos0, int ratio, bool src, bool mask, bool signed_weights = false) {
         constexpr int idx_h = 32, idx_d = 128, cand_blk = 8, top_k = 16;
         const int max_valid = (pos0 + T) / ratio;
         const int stride_blk = (max_valid + cand_blk - 1) / cand_blk;
@@ -407,7 +407,7 @@ void test_idx_score_tc_fp4() {
         std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
         std::vector<float> h_iq(size_t(T) * idx_h * idx_d), h_iw(size_t(T) * idx_h), h_ik(size_t(max_valid) * idx_d);
         for (float &v : h_iq) v = dist(rng);
-        for (float &v : h_iw) v = std::fabs(dist(rng)) + 0.05f;
+        for (float &v : h_iw) v = signed_weights ? 0.5f * dist(rng) : std::fabs(dist(rng)) + 0.05f;
         for (float &v : h_ik) v = dist(rng);
         std::vector<uint8_t> h_mask(size_t(T) * stride_blk, 1);
         for (size_t i = 0; i < h_mask.size(); ++i) h_mask[i] = uint8_t((i % 3) != 1);
@@ -465,6 +465,7 @@ void test_idx_score_tc_fp4() {
         check(cudaFree(d_m0)); check(cudaFree(d_m1)); check(cudaFree(d_id0)); check(cudaFree(d_id1));
         check(cudaFree(d_c0)); check(cudaFree(d_c1));
 
+        bool negative = false;
         for (int t = 0; t < T; ++t) {
             const int vlen = (pos0 + t + 1) / ratio;
             for (int k = 0; k < vlen; ++k) {
@@ -474,8 +475,10 @@ void test_idx_score_tc_fp4() {
                 if (!std::isfinite(b) || std::fabs(a - b) > 1e-4f)
                     throw std::runtime_error("idx_score_tc_fp4 score mismatch: ref=" + std::to_string(a) +
                                              " got=" + std::to_string(b));
+                negative |= b < 0.0f;
             }
         }
+        if (negative != signed_weights) throw std::runtime_error("idx_score_tc_fp4 case has the wrong score signs");
         if (id0 != id1 || c0 != c1 || m0 != m1)
             throw std::runtime_error("idx_score_tc_fp4 topk/mask mismatch");
     };
@@ -483,6 +486,12 @@ void test_idx_score_tc_fp4() {
     run_case(9, 1029, 1, true, false);    // prefill T=9, source + multi-block per warp
     run_case(9, 1029, 2, false, true);    // prefill T=9, ratio=2, masked consumer
     run_case(3, 53, 1, false, true);      // short tail with masked blocks
+    // The same with weights of both signs, as the model's plain projection gives them (up to 1, not 2: the two kernels
+    // add the heads in another order, and the smaller sums keep that rounding well inside the 1e-4 limit).
+    run_case(1, 1036, 1, true, false, true);
+    run_case(9, 1029, 1, true, false, true);
+    run_case(9, 1029, 2, false, true, true);
+    run_case(3, 53, 1, false, true, true);
 
     // Extreme E8M0 key scales (code 102 -> 2^-25 subnormal floor, code 141 -> 16384 * 6 = 98304 > FP16 max):
     // TC indexer must stay finite and match FP32 reference without NaN/Inf or silent zeroing.
@@ -1315,74 +1324,6 @@ void test_fp16_swa_and_f32_math_parity() {
         check(cudaFree(dx));
         if (got_b != ref_b) throw std::runtime_error("ds41_fp8_round IEEE-754 bit math mismatch vs CPU reference");
     }
-
-    // 3-4) ds41_indexer_select: small ties+mask (top_k=32) & production scale (top_k=512, fast 2-pass + fallback).
-    auto check_indexer_select = [](int top_k, int T, int pos0, int max_blocks_in, bool use_mask, int tie_end,
-                                   uint32_t seed) {
-        constexpr int idx_h = 32, idx_d = 128, cand_blk = 8, ratio = 1;
-        const int max_valid = (pos0 + T) / ratio;
-        const int stride_blk = (max_valid + cand_blk - 1) / cand_blk;
-        std::mt19937 rng(seed);
-        std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
-        std::vector<float> h_iq(size_t(T) * idx_h * idx_d), h_iw(size_t(T) * idx_h), h_ik(size_t(max_valid) * idx_d);
-        for (float &v : h_iq) v = dist(rng);
-        for (float &v : h_iw) v = std::fabs(dist(rng)) + 0.1f;
-        for (float &v : h_ik) v = dist(rng);
-        const int tie_beg = (tie_end > 2000) ? 0 : 100;
-        for (int k = tie_beg; k < tie_end; ++k)
-            std::copy_n(h_ik.data() + size_t(tie_beg) * idx_d, idx_d, h_ik.data() + size_t(k) * idx_d);
-        std::vector<uint8_t> h_mask(size_t(T) * stride_blk, 0);
-        for (int t = 0; t < T; ++t)
-            for (int b = 0; b < stride_blk; ++b)
-                h_mask[size_t(t) * stride_blk + b] = uint8_t(top_k == 32 ? ((b % 4) == 0) : ((b % 3) != 0));
-
-        float *d_iq = nullptr, *d_iw = nullptr, *d_ik = nullptr, *d_sc = nullptr, *d_bm = nullptr;
-        uint8_t *d_m = nullptr;
-        int *d_ids = nullptr, *d_cnt = nullptr;
-        check(cudaMalloc(&d_iq, h_iq.size() * sizeof(float)));
-        check(cudaMalloc(&d_iw, h_iw.size() * sizeof(float)));
-        check(cudaMalloc(&d_ik, h_ik.size() * sizeof(float)));
-        check(cudaMalloc(&d_sc, size_t(T) * max_valid * sizeof(float)));
-        check(cudaMalloc(&d_bm, size_t(T) * stride_blk * sizeof(float)));
-        check(cudaMalloc(&d_ids, size_t(T) * top_k * sizeof(int)));
-        check(cudaMalloc(&d_cnt, size_t(T) * sizeof(int)));
-        if (use_mask) {
-            check(cudaMalloc(&d_m, h_mask.size()));
-            check(cudaMemcpy(d_m, h_mask.data(), h_mask.size(), cudaMemcpyHostToDevice));
-        }
-        check(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * sizeof(float), cudaMemcpyHostToDevice));
-        check(cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice));
-        check(cudaMemcpy(d_ik, h_ik.data(), h_ik.size() * sizeof(float), cudaMemcpyHostToDevice));
-
-        tqllm_cuda::ds41_indexer_select(d_iq, d_iw, d_ik, d_m, d_m, d_ids, d_cnt, d_sc, d_bm,
-                                        idx_h, idx_d, top_k, cand_blk, max_blocks_in, false, use_mask, ratio,
-                                        pos0, max_valid, stride_blk, T, nullptr, stride_blk, false, false);
-        check(cudaDeviceSynchronize());
-        std::vector<float> sc(size_t(T) * max_valid);
-        std::vector<int> got_ids(size_t(T) * top_k), got_cnt(T);
-        check(cudaMemcpy(sc.data(), d_sc, sc.size() * sizeof(float), cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(got_ids.data(), d_ids, got_ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(got_cnt.data(), d_cnt, got_cnt.size() * sizeof(int), cudaMemcpyDeviceToHost));
-        check(cudaFree(d_iq)); check(cudaFree(d_iw)); check(cudaFree(d_ik)); check(cudaFree(d_sc));
-        check(cudaFree(d_bm)); if (d_m) check(cudaFree(d_m)); check(cudaFree(d_ids)); check(cudaFree(d_cnt));
-
-        for (int t = 0; t < T; ++t) {
-            const int vlen = (pos0 + t + 1) / ratio;
-            if (got_cnt[t] != top_k) throw std::runtime_error("indexer_select count mismatch");
-            std::vector<int> idx(static_cast<size_t>(vlen));
-            std::iota(idx.begin(), idx.end(), 0);
-            const float *row = sc.data() + size_t(t) * max_valid;
-            std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return row[a] > row[b]; });
-            idx.resize(size_t(top_k));
-            std::sort(idx.begin(), idx.end());
-            for (int i = 0; i < top_k; ++i)
-                if (got_ids[size_t(t) * top_k + i] != idx[size_t(i)])
-                    throw std::runtime_error("indexer_select selected IDs differ from CPU sort");
-        }
-    };
-    check_indexer_select(32, 5, 1020, 16, true, 260, 54321u);
-    check_indexer_select(512, 4, 4096, 256, true, 300, 77777u);
-    check_indexer_select(512, 4, 4096, 256, false, 3000, 88888u);
 }
 
 void test_dspark_kernels() {

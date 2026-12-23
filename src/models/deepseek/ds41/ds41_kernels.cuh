@@ -121,6 +121,15 @@ void ds41_ckv_write(const float * ckv, const float * ik, float * ckv_dst, float 
 // Two-level indexer scoring, optional candidate-block selection / masking, and exact radix top-k selection.
 // scores_scratch: [T, max_valid_stride] float; bmax_scratch: [T, bmax_stride] float (only when is_cand_src).
 // cand_blk_in / cand_blk_out use row pitch max_blocks_stride; bmax_stride defaults to max_blocks_stride.
+// Stays here on purpose; it is not the QSA selection of src/formats/kv/qsa_select.cu with other sizes:
+//   score   sum over 32 heads of weight * relu(q . k) with signed weights, FP4 keys (or FP32 / FP16); QSA: 4 heads,
+//           no weights, FP32 keys
+//   key     scores may be negative and a masked key is -inf; QSA compares raw score bits, so a negative or masked key
+//           would rank above every positive one (qsa_rules.hpp rejects such scores)
+//   output  key ids in ascending order plus a count, for any top_k; QSA: (score, ~block) by falling score, at most 1,024.
+//           The attention adds rows in id order, so another order changes the last bits of its output
+//   mask    a candidate mask per block; scans only the kept blocks when they hold at least top_k keys above -inf (and
+//           are at most 2,048 blocks), else the whole row; QSA has no mask and scans every complete block
 void ds41_indexer_select(const float * iq, const float * iw, const void * ik_cache,
                          const uint8_t * cand_blk_in, uint8_t * cand_blk_out,
                          int * topk_out, int * topk_count_out,

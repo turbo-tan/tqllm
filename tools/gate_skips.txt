@@ -10,8 +10,6 @@
 # Kernels for the other GPU generation: these tests run on a card of that generation
 volta_gemv | sm>=80 | the SIMT path is for sm < 80 | Volta kernels, never dispatched on sm_80+; run the gate on a V100 for them
 * | sm<80 | needs the sm_80\+ tensor-core kernels | no Volta version of these kernels
-exact-invariance | sm<80 | ^no message$ | sm_80+ kernels only; the test exits 77 without a line
-qwen4exp-graph-oom | sm<80 | ^no message$ | sm_80+ kernels only; the test exits 77 without a line
 * | sm<80 | no Volta (expert )?kernel for this (KV )?format | format without a Volta kernel; the test runs its other formats
 qsa_grp_repeat | sm<80 | skipped \(sm < 80\) | the grouped kernel needs cp.async (sm_80+)
 dense_tiled | sm<80 | no tiled layout below sm_80 | tiled weights exist for sm_80+ only
@@ -22,7 +20,6 @@ int8-gemm | sm<80 | no int8 tensor cores | int8 tensor-core kernels start at sm_
 int8-iq4n | sm<80 | no int8 tensor cores | int8 tensor-core kernels start at sm_80
 fp8-gemm | sm<89 | no FP8 tensor cores | FP8 tensor cores start at sm_89 (RTX 40)
 nvfp4_mma_experts | sm<120 | no sm_120/121 FP4 MMA | FP4 tensor cores start at sm_120 (RTX 50, DGX Spark)
-exact-invariance | sm<120 | ^NVFP4 .* SKIP \(not registered\) | FP4 tensor cores start at sm_120; the other formats run
 
 # Unified memory (DGX Spark): filling the device would fill the host's memory
 expert_slot_tiers | - | device memory is system memory | fills the device
@@ -47,6 +44,7 @@ check_tree | - | tree hygiene: skipped \(not a git checkout\) | tests that check
 mixed_expert_cache | - | prefetch on a full device: skipped, .* PASS | a check that the prefetch is left out
 tune_host_pointer | - | tuning on a host pointer is skipped, .* PASS | a check that the tuning is left out
 zero_copy_guard | - | guard checks skipped: PASS | coherent host memory needs no guard
+exact-invariance | - | ^NVFP4 .* SKIP \(not registered\) | the GGUF row layout, converted when a file loads; NVFP4G, the served layout, is tested
 moe_device | - | ^skip weights: zero | a check of skip weights
 moe_device | - | (not u4h-family|not cacheable), skipped | the case applies to one weight family
 x3_moe_x3v | - | wide==nar=skip guard=OK | the comparison exists for formats with a narrow kernel (matvec_ld)
