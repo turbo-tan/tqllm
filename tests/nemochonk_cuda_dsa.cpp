@@ -344,20 +344,21 @@ void test_dsa_mqa_verify_equals_decode() {
                 }
                 d_topk.upload(ids);
                 for (bool sparse : {false, true}) {
-                    auto step = [&](int t0, int n, float * out) {
+                    auto step = [&](int t0, int n, bool pick, float * out) {
                         const float * qt = d_q.p + size_t(t0) * row;
-                        if (sparse)
+                        if (pick)
                             dsa_sparse_mqa(qt, d_kc.p, d_vc.p, d_topk.p + size_t(t0) * top_k, out, n_head, hd, pos + t0, n,
                                            top_k, scale, nullptr, d_split.p);
                         else
                             dsa_dense_mqa(qt, d_kc.p, d_vc.p, out, n_head, hd, pos + t0, n, scale, nullptr, d_split.p);
                     };
-                    for (int t = 0; t < max_n; ++t) step(t, 1, d_one.p + size_t(t) * row);
+                    // As in the engine, a single step takes the dense path until its own row passes top_k.
+                    for (int t = 0; t < max_n; ++t) step(t, 1, sparse && pos + t + 1 > top_k, d_one.p + size_t(t) * row);
                     CHECK(cudaDeviceSynchronize() == cudaSuccess);
                     const auto one = d_one.download(q.size());
                     CHECK(std::all_of(one.begin(), one.end(), [](float x) { return std::isfinite(x); }));
                     for (int n = 2; n <= max_n; ++n) {
-                        step(0, n, d_out.p);
+                        step(0, n, sparse, d_out.p);
                         CHECK(cudaDeviceSynchronize() == cudaSuccess);
                         const auto got = d_out.download(size_t(n) * row);
                         int bad = 0;
