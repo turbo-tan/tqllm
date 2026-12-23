@@ -16,6 +16,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   is now read in parts that end at message starts, so greedy text can differ from 3.7.0.
 - **Qwen4-35B on a Mac: answers after 4K tokens or more of context use sparse attention** (before: from 48K). It is faster and closer to the
   reference implementation. The text changes; `--qsa-from N` sets another start.
+- **Qwen4-35B on a Mac: 2 GB less peak memory** (#447). The default MLX buffer cache limit is now 512 MB instead of 3,072 MB (peak footprint 27.0 -> 25.0 GB on M5 Pro 48 GB, 4K prefill +10.2%); output text is unchanged.
 
 ### Fixed
 - **NemoChonk: system RAM is used for experts again when one layer is fully in VRAM** (#382). With files whose MTP layer has its own expert size, such as
