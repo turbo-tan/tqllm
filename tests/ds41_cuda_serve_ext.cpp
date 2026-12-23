@@ -77,6 +77,7 @@ void test_vision_images_and_reuse(const std::string &iq_path) {
         ds41_check(cudaMalloc(&d, h.size() * sizeof(float)), "allocating test image embeddings");
         ds41_check(cudaMemcpy(d, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice),
                    "uploading test image embeddings");
+        ds41_check(cudaStreamSynchronize(cudaStreamPerThread), "waiting for test image embeddings");  // the engine reads them on its stream
         return d;
     };
     float *d_img1 = make_dev_emb(15, 0.7f);

@@ -131,6 +131,7 @@ int main() {
     ck(cudaMemcpy(x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "copy x");
     ck(cudaMemcpy(act_in, hact.data(), hact.size() * 2, cudaMemcpyHostToDevice), "copy act");
     ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "copy ids");
+    ck(cudaStreamSynchronize(cudaStreamPerThread), "uploads");  // the copies are on this stream, the kernels on `s`
 
     const float gc = 4.0f, uc = 4.0f;
     group_assignments(ids, A, E, order, counts, offsets, tile_off, s);
@@ -144,6 +145,7 @@ int main() {
     ck(cudaMemcpy(h_fp4.data(), act_fp4, h_fp4.size() * 2, cudaMemcpyDeviceToHost), "read act fp4");
     bool finite = false;
     auto compare_gu = [&](const char * name) {
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "uploads");
         grouped_gate_up(gate.m, up.m, I, D, x, A, E, 1, order, counts, offsets, tile_off, act_ref, gc, uc, s);
         quantize_act_nvfp4(x, A, D, qcodes, qscales, qrow, s);
         grouped_gate_up_fp4(gate.m, up.m, I, D, qcodes, qscales, qrow, A, E, 1, order, counts, offsets, tile_off, act_fp4, gc, uc, s);
@@ -171,6 +173,7 @@ int main() {
         ck(cudaMemcpy(up.a, ca.data(), ca.size(), cudaMemcpyHostToDevice), "const up a");
         std::vector<__nv_bfloat16> ones(size_t(A) * D, __float2bfloat16(1.0f));
         ck(cudaMemcpy(x, ones.data(), ones.size() * 2, cudaMemcpyHostToDevice), "const x");
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "uploads");
         grouped_gate_up(gate.m, up.m, I, D, x, A, E, 1, order, counts, offsets, tile_off, act_ref, gc, uc, s);
         quantize_act_nvfp4(x, A, D, qcodes, qscales, qrow, s);
         grouped_gate_up_fp4(gate.m, up.m, I, D, qcodes, qscales, qrow, A, E, 1, order, counts, offsets, tile_off, act_fp4, gc, uc, s);
@@ -180,6 +183,7 @@ int main() {
         std::printf("const gate/up ref %.5f fp4 %.5f (expect 16)\n", __bfloat162float(h_ref[0]), __bfloat162float(h_fp4[0]));
         // random x, constant weights: tests the B-side scale and assignment mapping
         ck(cudaMemcpy(x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "rand x");
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "uploads");
         grouped_gate_up(gate.m, up.m, I, D, x, A, E, 1, order, counts, offsets, tile_off, act_ref, gc, uc, s);
         quantize_act_nvfp4(x, A, D, qcodes, qscales, qrow, s);
         grouped_gate_up_fp4(gate.m, up.m, I, D, qcodes, qscales, qrow, A, E, 1, order, counts, offsets, tile_off, act_fp4, gc, uc, s);
@@ -190,6 +194,7 @@ int main() {
         // random weights, x = 1: tests the A-side scale and row mapping
         fill_random(gate, E, I, D, 1); fill_random(up, E, I, D, 2);
         ck(cudaMemcpy(x, ones.data(), ones.size() * 2, cudaMemcpyHostToDevice), "ones x");
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "uploads");
         grouped_gate_up(gate.m, up.m, I, D, x, A, E, 1, order, counts, offsets, tile_off, act_ref, gc, uc, s);
         quantize_act_nvfp4(x, A, D, qcodes, qscales, qrow, s);
         grouped_gate_up_fp4(gate.m, up.m, I, D, qcodes, qscales, qrow, A, E, 1, order, counts, offsets, tile_off, act_fp4, gc, uc, s);
@@ -210,6 +215,7 @@ int main() {
         ck(cudaMemcpy(gate.a, ca.data(), ca.size(), cudaMemcpyHostToDevice), "row gate a");
         ck(cudaMemcpy(up.a, ca.data(), ca.size(), cudaMemcpyHostToDevice), "row up a");
         ck(cudaMemcpy(x, ones.data(), ones.size() * 2, cudaMemcpyHostToDevice), "row ones x");
+        ck(cudaStreamSynchronize(cudaStreamPerThread), "uploads");
         grouped_gate_up(gate.m, up.m, I, D, x, A, E, 1, order, counts, offsets, tile_off, act_ref, gc, uc, s);
         quantize_act_nvfp4(x, A, D, qcodes, qscales, qrow, s);
         grouped_gate_up_fp4(gate.m, up.m, I, D, qcodes, qscales, qrow, A, E, 1, order, counts, offsets, tile_off, act_fp4, gc, uc, s);

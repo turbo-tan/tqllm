@@ -187,6 +187,7 @@ int main() {
         const char * name = lk == &link ? "in-place (K4/K5/K6)" : "GGUF copy";
         for (int l = 0; l < layers; ++l) {
             CK(cudaMemcpy(d_out, fill.data(), fill.size() * 2, cudaMemcpyHostToDevice));
+            CK(cudaStreamSynchronize(cudaStreamPerThread));  // the copies are on this stream, the kernels on `s`
             run_on(*lk, s, l, d_ids, N, d_out);
             CK(cudaStreamSynchronize(s));
             CK(cudaMemcpy(got.data(), d_out, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -206,6 +207,7 @@ int main() {
                 CK(cudaMemcpy(d_x, xt.data(), size_t(H) * 2, cudaMemcpyHostToDevice));
                 std::vector<uint16_t> one(size_t(K) * H, sentinel), g1(one.size());
                 CK(cudaMemcpy(d_out, one.data(), one.size() * 2, cudaMemcpyHostToDevice));
+                CK(cudaStreamSynchronize(cudaStreamPerThread));
                 run_on(*lk, s, l, d_ids + t * K, 1, d_out);
                 CK(cudaStreamSynchronize(s));
                 CK(cudaMemcpy(g1.data(), d_out, g1.size() * 2, cudaMemcpyDeviceToHost));
@@ -281,6 +283,7 @@ int main() {
         CK(cudaMemcpy(dm_ids, mids.data(), mids.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dm_slot, mslot.data(), mslot.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(dm_x, mx.data(), mx.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaStreamSynchronize(cudaStreamPerThread));  // the graph runs on `s`
         const tqllm_cuda::MoeCpuLink mlk = link_of(mpool, dm_dev);
 
         cudaGraph_t mg_g = nullptr;
@@ -372,6 +375,7 @@ int main() {
         CK(cudaMemcpy(d_si2, sids2.data(), sids2.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_ss, sslot.data(), sslot.size() * 4, cudaMemcpyHostToDevice));
         CK(cudaMemcpy(d_sx, sx.data(), sx.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaStreamSynchronize(cudaStreamPerThread));  // the graph runs on `s`
         for (int l = 0; l < 3; ++l) CK(cudaMalloc(&d_so[l], size_t(sN) * sK * sH * 2));
         const tqllm_cuda::MoeCpuLink slk = link_of(spool, d_sdev);
         const int * d_si[3] = {d_si0, d_si1, d_si2};

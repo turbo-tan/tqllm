@@ -825,6 +825,7 @@ void test_attn_res_capture(int n) {
 
     cudaStream_t s = nullptr;
     ck(cudaStreamCreate(&s), "stream");
+    ck(cudaStreamSynchronize(cudaStreamPerThread), "uploads");  // on this stream, the graph runs on `s`
     bool captured = false;
     std::string thrown;
     cudaGraph_t g = nullptr;

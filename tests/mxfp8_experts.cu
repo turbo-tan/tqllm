@@ -47,7 +47,9 @@ Stack make(int experts, int rows, int cols) {
 }
 template <class T> T * up(const std::vector<T> & v) {
     T * p = nullptr; ck(cudaMalloc(&p, std::max<size_t>(1, v.size()) * sizeof(T)));
-    ck(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return p;
+    ck(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+    ck(cudaStreamSynchronize(cudaStreamPerThread));  // the copy is on this stream, the kernels on `s`
+    return p;
 }
 std::vector<float> down_bf(const __nv_bfloat16 * p, size_t n) {
     std::vector<__nv_bfloat16> h(n); ck(cudaMemcpy(h.data(), p, n * 2, cudaMemcpyDeviceToHost));

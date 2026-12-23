@@ -607,6 +607,7 @@ void test_dpos_graph_replay() {
     check(cudaMemcpy(d_ring_tmp, h_ring_init.data(), h_ring_init.size() * sizeof(float), cudaMemcpyHostToDevice));
     check(cudaMemcpy(d_ckv_tmp, h_ckv_init.data(), h_ckv_init.size() * sizeof(float), cudaMemcpyHostToDevice));
     check(cudaMemcpy(d_ik_tmp, h_ik_init.data(), h_ik_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaStreamSynchronize(cudaStreamPerThread));  // the copies are on this stream, the kernels on `st`
     tqllm_cuda::ds41_fp8_round(d_ring_tmp, ring_cap, D, st);
     tqllm_cuda::ds41_swa_write_ring(d_ring_tmp, d_r0, D, ring_cap, 0, ring_cap, st, true);
     tqllm_cuda::ds41_swa_write_ring(d_ring_tmp, d_r1, D, ring_cap, 0, ring_cap, st, true);
@@ -721,6 +722,7 @@ void test_dpos_graph_replay() {
         check(cudaMalloc(&vid0, size_t(T) * top_k * sizeof(int))); check(cudaMalloc(&vid1, size_t(T) * top_k * sizeof(int)));
         check(cudaMalloc(&vcnt0, size_t(T) * sizeof(int))); check(cudaMalloc(&vcnt1, size_t(T) * sizeof(int)));
         check(cudaMemcpy(viw, hiw3.data(), hiw3.size() * sizeof(float), cudaMemcpyHostToDevice));
+        check(cudaStreamSynchronize(cudaStreamPerThread));
 
         for (int parity = 0; parity < 2; ++parity) {
             const int cap_pos = v_base + parity;

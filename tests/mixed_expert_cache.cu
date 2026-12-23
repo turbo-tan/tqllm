@@ -26,7 +26,10 @@ template<class T> struct Device {
     T * p = nullptr;
     explicit Device(size_t n) { check(cudaMalloc(&p, n * sizeof(T))); }
     ~Device() { cudaFree(p); }
-    void put(const std::vector<T> & x) { check(cudaMemcpy(p, x.data(), x.size() * sizeof(T), cudaMemcpyHostToDevice)); }
+    void put(const std::vector<T> & x) {
+        check(cudaMemcpy(p, x.data(), x.size() * sizeof(T), cudaMemcpyHostToDevice));
+        check(cudaStreamSynchronize(cudaStreamPerThread));  // the copy is on this stream, some kernels are on others
+    }
     std::vector<T> get(size_t n) { std::vector<T> x(n); check(cudaMemcpy(x.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return x; }
 };
 struct FaultingExpertLoader final : WeightFormat {
@@ -1666,6 +1669,7 @@ static void run_x3_streamed_bank() {
         check(cudaMalloc(&p, n));
         owned.push_back(p);
         check(cudaMemcpy(p, src, n, cudaMemcpyHostToDevice));
+        check(cudaStreamSynchronize(cudaStreamPerThread));
         return p;
     };
     cudaStream_t st = nullptr, ms = nullptr;

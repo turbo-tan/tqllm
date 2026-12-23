@@ -46,6 +46,7 @@ struct DevBuf {
     void upload(const std::vector<T> & v) {
         CHECK(v.size() <= n);
         CHECK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess);
+        CHECK(cudaStreamSynchronize(cudaStreamPerThread) == cudaSuccess);  // some kernels run on another stream
     }
     std::vector<T> download(size_t count) const {
         std::vector<T> out(count);

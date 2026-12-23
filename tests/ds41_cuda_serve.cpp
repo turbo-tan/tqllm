@@ -1484,6 +1484,7 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
                 throw std::runtime_error("test_dspark: cudaMalloc h_ctx failed");
             if (cudaMemcpy(d_h, h_ctx.data(), h_ctx.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
                 throw std::runtime_error("test_dspark: cudaMemcpy h_ctx failed");
+            ds41_check(cudaStreamSynchronize(cudaStreamPerThread), "waiting for test_dspark uploads");  // the drafter runs on `st`
             const auto * p_h = static_cast<const float *>(d_h);
 
             auto feed = [&](int pos, int off, int n) {
@@ -1544,6 +1545,7 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
                     throw std::runtime_error("test_dspark: cudaMalloc h_bulk failed");
                 if (cudaMemcpy(d_hb, h_bulk.data(), h_bulk.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
                     throw std::runtime_error("test_dspark: cudaMemcpy h_bulk failed");
+                ds41_check(cudaStreamSynchronize(cudaStreamPerThread), "waiting for test_dspark uploads");
                 cublasHandle_t bh = nullptr;
                 if (cublasCreate(&bh) != CUBLAS_STATUS_SUCCESS)
                     throw std::runtime_error("test_dspark: cublasCreate failed");
@@ -1692,6 +1694,7 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
                     throw std::runtime_error("test_dspark: cudaMalloc h_out failed");
                 if (cudaMemcpy(d_ho, h_out.data(), h_out.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)
                     throw std::runtime_error("test_dspark: cudaMemcpy h_out failed");
+                ds41_check(cudaStreamSynchronize(cudaStreamPerThread), "waiting for test_dspark uploads");
                 std::vector<float> c_q2_gpu, c_q2_cpu;
                 const auto d_q2_gpu = run_layout(SynthDsparkLayout::Deepseek41DflashDraft, kBias, true, false,
                                                  c_q2_gpu, static_cast<const float *>(d_ho));

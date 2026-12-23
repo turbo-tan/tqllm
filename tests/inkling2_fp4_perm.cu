@@ -42,6 +42,7 @@ int main() {
     ck(cudaMemcpy(ids, &zero, 4, cudaMemcpyHostToDevice), "ids");
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
+    ck(cudaStreamSynchronize(cudaStreamPerThread), "uploads");  // the copies are on this stream, the kernels on `s`
     group_assignments(ids, A, E, order, counts, offsets, tile_off, s);
     ExpertMat m; m.w = w; m.aux = aux; m.stride = wb; m.aux_stride = ab; m.fmt = 2;
 
@@ -54,6 +55,7 @@ int main() {
             std::vector<__nv_bfloat16> hx(I, __float2bfloat16(0.0f));
             hx[p] = __float2bfloat16(1.0f);
             ck(cudaMemcpy(x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice), "x");
+            ck(cudaStreamSynchronize(cudaStreamPerThread), "uploads");
             quantize_act_nvfp4(x, A, I, qcodes, qscales, qrow, s);
             grouped_down_fp4(m, D, I, qcodes, qscales, qrow, A, E, order, counts, offsets, tile_off, y, s);
             ck(cudaStreamSynchronize(s), "down");
