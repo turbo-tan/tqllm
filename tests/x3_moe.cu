@@ -764,7 +764,7 @@ int main(int argc, char ** argv) try {
             cudaFree(dx_big); cudaFree(dya_ref); cudaFree(dyb_ref); cudaFree(dya); cudaFree(dyb);
         }
 
-        // 2) pair_matvec_f32 eager & negative checks at cols=5120 (kparts > 1): asymmetric (1536+576, DS41 qa+kv)
+        // 2) pair_matvec_f32 eager & negative checks at cols=5120 (kparts > 1): asymmetric (1536+640, near DS41 qa+kv)
         //    and equal rows (2304+2304, DS41 shared_gate+shared_up).
         const int p_c = 5120;
         const Mat ma = make_dense_x3(1536, p_c, 6);

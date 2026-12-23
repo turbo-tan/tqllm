@@ -1447,6 +1447,8 @@ if(TQLLM_CUDA)
   target_link_libraries(test-x3-moe PRIVATE tqllm CUDA::cudart)
   add_test(NAME x3_moe COMMAND test-x3-moe)
   set_tests_properties(x3_moe PROPERTIES SKIP_RETURN_CODE 77)  # sm_80+ only (tqllm::skip_test_without_mma)
+  add_test(NAME x3_moe_x3v COMMAND test-x3-moe)  # the same checks on the older x3v kernels
+  set_tests_properties(x3_moe_x3v PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "TQLLM_DEBUG=x3v")
   add_executable(test-x3-padded-bank tests/x3_padded_bank.cu)  # experts of mixed trellis width in one bank
   target_link_libraries(test-x3-padded-bank PRIVATE tqllm CUDA::cudart)
   add_test(NAME x3_padded_bank COMMAND test-x3-padded-bank)
