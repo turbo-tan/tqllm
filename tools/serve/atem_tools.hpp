@@ -71,6 +71,121 @@ inline bool atem_parse_name_attr(std::string_view open_tag, std::string & name_o
     return false;
 }
 
+inline bool xml_param_listed(
+    const std::map<std::string, std::set<std::string>> * params,
+    const std::string & call_name,
+    const std::string & key
+) {
+    if (!params) return false;
+    const auto it = params->find(call_name);
+    return it != params->end() && it->second.count(key) > 0;
+}
+
+struct ParamSchemaTypes {
+    bool allows_string = false;
+    bool allows_bool = false;
+    bool has_type_info = false;
+};
+
+inline std::string decode_json_pointer_token(std::string_view tok) {
+    std::string out;
+    out.reserve(tok.size());
+    for (size_t i = 0; i < tok.size(); ++i) {
+        if (tok[i] == '~' && i + 1 < tok.size()) {
+            if (tok[i + 1] == '1') { out.push_back('/'); ++i; continue; }
+            if (tok[i + 1] == '0') { out.push_back('~'); ++i; continue; }
+        }
+        out.push_back(tok[i]);
+    }
+    return out;
+}
+
+inline const tqllm::Json * resolve_local_schema_ref(
+    const std::string & ref, const tqllm::Json * defs, const tqllm::Json * definitions
+) {
+    auto lookup = [](const tqllm::Json * bag, std::string_view key_sv) -> const tqllm::Json * {
+        if (!bag || bag->kind != tqllm::Json::Object) return nullptr;
+        return bag->get(decode_json_pointer_token(key_sv));
+    };
+    if (ref.rfind("#/$defs/", 0) == 0) return lookup(defs, std::string_view(ref).substr(8));
+    if (ref.rfind("#/definitions/", 0) == 0) return lookup(definitions, std::string_view(ref).substr(14));
+    return nullptr;
+}
+
+inline ParamSchemaTypes inspect_tool_param_schema(
+    const tqllm::Json & sch, const tqllm::Json * defs, const tqllm::Json * definitions,
+    std::set<std::string> & visiting, int depth = 0
+) {
+    ParamSchemaTypes res;
+    if (sch.kind != tqllm::Json::Object || depth >= 16) return res;
+    if (const auto * ref = sch.get("$ref"); ref && ref->kind == tqllm::Json::String) {
+        res.has_type_info = true;
+        if (!visiting.count(ref->str)) {
+            if (const auto * target = resolve_local_schema_ref(ref->str, defs, definitions)) {
+                visiting.insert(ref->str);
+                const auto sub = inspect_tool_param_schema(*target, defs, definitions, visiting, depth + 1);
+                visiting.erase(ref->str);
+                res.allows_string |= sub.allows_string;
+                res.allows_bool |= sub.allows_bool;
+            }
+        }
+    }
+    if (const auto * ty = sch.get("type")) {
+        res.has_type_info = true;
+        auto check_type = [&](const std::string & t) {
+            if (t == "string") res.allows_string = true;
+            else if (t == "boolean") res.allows_bool = true;
+        };
+        if (ty->kind == tqllm::Json::String) check_type(ty->str);
+        else if (ty->kind == tqllm::Json::Array)
+            for (const auto & x : ty->arr) if (x.kind == tqllm::Json::String) check_type(x.str);
+    }
+    if (const auto * en = sch.get("enum"); en && en->kind == tqllm::Json::Array) {
+        res.has_type_info = true;
+        for (const auto & x : en->arr) {
+            if (x.kind == tqllm::Json::String) res.allows_string = true;
+            else if (x.kind == tqllm::Json::Bool) res.allows_bool = true;
+        }
+    }
+    if (const auto * c = sch.get("const")) {
+        res.has_type_info = true;
+        if (c->kind == tqllm::Json::String) res.allows_string = true;
+        else if (c->kind == tqllm::Json::Bool) res.allows_bool = true;
+    }
+    for (const char * k : {"anyOf", "oneOf", "allOf"}) {
+        if (const auto * arr = sch.get(k); arr && arr->kind == tqllm::Json::Array) {
+            res.has_type_info = true;
+            for (const auto & branch : arr->arr) {
+                const auto sub = inspect_tool_param_schema(branch, defs, definitions, visiting, depth + 1);
+                res.allows_string |= sub.allows_string;
+                res.allows_bool |= sub.allows_bool;
+            }
+        }
+    }
+    return res;
+}
+
+inline std::map<std::string, std::set<std::string>> tool_no_py_bool_params(const tqllm::Json & tools) {
+    std::map<std::string, std::set<std::string>> out;
+    if (tools.kind != tqllm::Json::Array) return out;
+    for (const auto & t : tools.arr) {
+        const auto * fn = t.kind == tqllm::Json::Object ? t.get("function") : nullptr;
+        const auto * name = fn && fn->kind == tqllm::Json::Object ? fn->get("name") : nullptr;
+        const auto * params = fn && fn->kind == tqllm::Json::Object ? fn->get("parameters") : nullptr;
+        const auto * props = params && params->kind == tqllm::Json::Object ? params->get("properties") : nullptr;
+        if (!name || name->kind != tqllm::Json::String || !props || props->kind != tqllm::Json::Object) continue;
+        const auto * defs = params->get("$defs");
+        const auto * definitions = params->get("definitions");
+        for (const auto & [key, sch] : props->obj) {
+            std::set<std::string> visiting;
+            const auto info = inspect_tool_param_schema(sch, defs, definitions, visiting);
+            const bool allow_py_bool = !info.allows_string && (info.allows_bool || !info.has_type_info);
+            if (!allow_py_bool) out[name->str].insert(key);
+        }
+    }
+    return out;
+}
+
 template <class JsonStrFn>
 inline void append_xml_tool_param_value(
     std::string & args,
@@ -78,21 +193,18 @@ inline void append_xml_tool_param_value(
     const std::string & key,
     const std::string & value,
     const std::map<std::string, std::set<std::string>> * string_params,
-    JsonStrFn && jstr_fn
+    JsonStrFn && jstr_fn,
+    const std::map<std::string, std::set<std::string>> * no_py_bool_params = nullptr
 ) {
     bool as_json = false;
-    bool text_param = false;
-    if (string_params) {
-        if (const auto it = string_params->find(call_name); it != string_params->end()) {
-            text_param = it->second.count(key) > 0;
-        }
-    }
+    const bool text_param = xml_param_listed(string_params, call_name, key);
+    const bool no_py_bool = text_param || xml_param_listed(no_py_bool_params, call_name, key);
     if (!text_param) {
         const std::string trimmed = atem_trim(value);
-        if (trimmed == "True") {
+        if (!no_py_bool && trimmed == "True") {
             args += "true";
             as_json = true;
-        } else if (trimmed == "False") {
+        } else if (!no_py_bool && trimmed == "False") {
             args += "false";
             as_json = true;
         } else {
@@ -110,7 +222,8 @@ template <class ResT, class CallT, class JsonStrFn>
 inline bool extract_atem_tool_calls_impl(
     ResT & r,
     const std::map<std::string, std::set<std::string>> * string_params,
-    JsonStrFn && jstr_fn
+    JsonStrFn && jstr_fn,
+    const std::map<std::string, std::set<std::string>> * no_py_bool_params = nullptr
 ) {
     static constexpr std::string_view kCallsOpen = "<atem:function_calls>";
     static constexpr std::string_view kInvOpen = "<atem:invoke ";
@@ -175,7 +288,7 @@ inline bool extract_atem_tool_calls_impl(
                 if (args.size() > 1) args += ", ";
                 jstr_fn(args, key);
                 args += ": ";
-                append_xml_tool_param_value(args, call.name, key, value, string_params, jstr_fn);
+                append_xml_tool_param_value(args, call.name, key, value, string_params, jstr_fn, no_py_bool_params);
             } else if (inv_end != std::string::npos) {
                 call.arguments = args + "}";
                 r.tool_calls.push_back(std::move(call));

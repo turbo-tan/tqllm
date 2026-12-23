@@ -295,12 +295,12 @@ private:
     }
 
     // after a step: the slot's ids go to the stream and through the repeat / thinking-budget guards
-    bool step_done(Job & job, int slot) {
+    bool check_guards(Job & job, int slot, bool do_publish) {
         const auto & ids = model_.spec_tokens(slot);  // read now; publish() copies for the stream thread
         observe_spec_tokens(job.req.observation, model_, slot, ids.size());
         const bool cut = check_thinking_budget(job.budget_guard, tokenizer_, job.req, serve_options(), ids);
         const bool tripped = job.repeat.check(ids) || cut;
-        if (job.stream) {
+        if (do_publish && job.stream) {
             if (cut && ids.size() > size_t(job.budget_guard.cut_at)) {
                 publish(job, std::vector<uint32_t>(ids.begin(), ids.begin() + std::ptrdiff_t(job.budget_guard.cut_at)));
             } else {
@@ -309,6 +309,7 @@ private:
         }
         return tripped;
     }
+    bool step_done(Job & job, int slot) { return check_guards(job, slot, true); }
 
     void publish(Job & job, std::vector<uint32_t> ids) {
         {
@@ -428,9 +429,19 @@ private:
             const uint32_t chosen = !first.empty() ? first[0] : (tokenizer_.eos_id() != ~0u ? tokenizer_.eos_id() : 0u);
             read_first_logprobs(tokenizer_, model_, job->req, chosen, job->result);
         }
-        // the prefill picked the first token: stream it now, not after every admitted prompt is prefilled
-        // and the first batched step has run (8 prompts at once: each waited for all eight prefills)
-        if (job->stream && !first_published) publish(*job, model_.spec_tokens(s));
+        // the prefill picked the first token: stream it now (once), and finish immediately if already complete
+        const bool tripped = check_guards(*job, s, !first_published);
+        const auto & first = model_.spec_tokens(s);
+        const bool hit_limit = job->count == 0 || first.size() >= job->count;
+        const bool hit_eog = !job->req.ignore_eos && !first.empty() && tokenizer_.is_eog(first.back());
+        if (hit_limit || hit_eog || model_.spec_cut(s) || tripped) {
+            if (!hit_limit && hit_eog) {
+                model_.select_slot(s);
+                model_.spec_stop();
+            }
+            finish_slot(s);
+            return;
+        }
         phase_[size_t(s)] = SlotPhase::Decoding;
     }
     void handle_prefill_exception(int s, const std::exception & e) {
@@ -480,6 +491,9 @@ private:
         }
     }
     void run_chunked_prefill_tick() {
+        static constexpr size_t kShortPromptLimit = 2048;
+        static constexpr size_t kDecodeTickPrefillBudget = 2048;
+        size_t prefill_tokens_this_tick = 0;
         for (int pass = 0; pass < int(active_.size()); ++pass) {
             int decoding_count = 0, prefilling_slot = -1, pending_slot = -1;
             for (size_t s = 0; s < active_.size(); ++s) {
@@ -487,6 +501,15 @@ private:
                 if (phase_[s] == SlotPhase::Decoding) ++decoding_count;
                 else if (phase_[s] == SlotPhase::Prefilling) prefilling_slot = int(s);
                 else if (phase_[s] == SlotPhase::PendingPrefill && pending_slot < 0) pending_slot = int(s);
+            }
+            const int target = prefilling_slot >= 0 ? prefilling_slot : pending_slot;
+            if (target < 0) return;
+            const auto & next_job = active_[size_t(target)];
+            const size_t reused = std::min<size_t>(next_job->reused, next_job->prompt.size());
+            const size_t next_est = std::max<size_t>(1, std::min<size_t>(next_job->prompt.size() - reused, kShortPromptLimit));
+            if (decoding_count > 0 && prefill_tokens_this_tick > 0 &&
+                prefill_tokens_this_tick + next_est > kDecodeTickPrefillBudget) {
+                return;
             }
             if (prefilling_slot < 0 && pending_slot >= 0) {
                 auto & job = active_[size_t(pending_slot)];
@@ -509,7 +532,7 @@ private:
             if (prefilling_slot < 0) return;
             const int s = prefilling_slot;
             auto & job = active_[size_t(s)];
-            const bool short_prompt = job->prompt.size() <= 2048;
+            const bool short_prompt = job->prompt.size() <= kShortPromptLimit;
             try {
                 model_.select_slot(s);
                 bool first_published = false;
@@ -537,7 +560,8 @@ private:
                 handle_prefill_exception(s, e);
                 return;
             }
-            // Drain all simultaneous short PendingPrefill slots in one tick before stepping so C=4 enters batched decode together.
+            prefill_tokens_this_tick += next_est;
+            // Drain short PendingPrefill slots within the tick budget so simultaneous chats enter batched decode together.
             if (!short_prompt && decoding_count > 0) return;
         }
     }

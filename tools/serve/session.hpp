@@ -235,6 +235,7 @@ struct ChatRequest {
     bool chat = true;
     bool tools = false;  // tool schemas were rendered: parse <tool_call> blocks in the output
     std::map<std::string, std::set<std::string>> string_params;  // per tool: parameters the schema types as strings
+    std::map<std::string, std::set<std::string>> no_py_bool_params;  // per tool: parameters where True/False must stay text
     bool thinking = false;  // prompt opens a <think> block: split the output into reasoning_content / content
     bool mistral_may_think = false;  // Mistral [/INST] prompt where model may emit [THINK]...[/THINK]
     std::string reasoning_effort;  // resolved reasoning effort ("low", "medium", "high", "xhigh", ...)
@@ -636,7 +637,10 @@ inline ChatRequest parse_request(const std::string & body, uint32_t default_max_
                     }
                 }
                 req.tools = tools && tools->kind == tqllm::Json::Array && !tools->arr.empty();
-                if (req.tools) req.string_params = tool_string_params(*tools);
+                if (req.tools) {
+                    req.string_params = tool_string_params(*tools);
+                    req.no_py_bool_params = tool_no_py_bool_params(*tools);
+                }
                 auto rendered = (*renderer)(msgs, req.tools ? tools : nullptr, kw);
                 req.prompt_text = std::move(rendered.text);
                 req.literal_ranges = std::move(rendered.literal_ranges);
@@ -869,7 +873,8 @@ struct DecodeResult {
     std::string error;
 };
 
-inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params = nullptr);
+inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params = nullptr,
+                               const std::map<std::string, std::set<std::string>> * no_py_bool_params = nullptr);
 
 // The prompt a chat client's next request most likely begins with: this request's messages plus the reply as it comes
 // back (its content and tool calls; its reasoning too when the client returns reasoning), rendered as any request is, up to
@@ -1069,7 +1074,7 @@ inline void finish(const tqllm::Tokenizer & tokenizer, const ChatRequest & req, 
         if (req.tools && (serve_options().mistral_tools || !defer_tool)) {
             if (serve_options().mistral_tools)
                 (void)apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, pre_stop_finish, defer_tool, result);
-            else extract_tool_calls(result, &req.string_params);
+            else extract_tool_calls(result, &req.string_params, &req.no_py_bool_params);
             result.text = trim(result.text);
         }
     }
@@ -1216,7 +1221,7 @@ inline DecodeResult decode(const tqllm::Tokenizer & tokenizer, tqllm::Model & mo
     if (req.tools && (serve_options().mistral_tools || !defer_tool)) {
         if (serve_options().mistral_tools)
             (void)apply_mistral_tool_calls(tokenizer, output, serve_options().think_close, req.stop, pre_stop_finish, defer_tool, result);
-        else extract_tool_calls(result, &req.string_params);
+        else extract_tool_calls(result, &req.string_params, &req.no_py_bool_params);
         result.text = trim(result.text);
     }
     return result;
@@ -1363,9 +1368,10 @@ inline void extract_dsml_tool_calls(DecodeResult & r, ToolOpener opener) {
     r.text = trim(r.text.substr(0, opener.at));
 }
 
-inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params) {
+inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std::set<std::string>> * string_params,
+                               const std::map<std::string, std::set<std::string>> * no_py_bool_params) {
     if (serve_options().keep_high) { extract_inkling_tool_calls(r); return; }
-    if (extract_atem_tool_calls_impl<DecodeResult, ToolCall>(r, string_params, [](std::string & o, const std::string & s) { jstr(o, s); })) return;
+    if (extract_atem_tool_calls_impl<DecodeResult, ToolCall>(r, string_params, [](std::string & o, const std::string & s) { jstr(o, s); }, no_py_bool_params)) return;
     const auto opener = ToolOpenerScan{}.scan(r.text);
     if (opener.invocation != std::string_view::npos) { extract_dsml_tool_calls(r, opener); return; }
     // <tool_call> / </tool_call> are special tokens the detokenizer drops, so blocks are found by <function=...>.
@@ -1397,7 +1403,7 @@ inline void extract_tool_calls(DecodeResult & r, const std::map<std::string, std
             jstr(args, key);
             args += ": ";
             append_xml_tool_param_value(args, call.name, key, value, string_params,
-                                        [](std::string & o, const std::string & s) { jstr(o, s); });
+                                        [](std::string & o, const std::string & s) { jstr(o, s); }, no_py_bool_params);
             p = ve == std::string::npos ? block.size() : ve;
         }
         call.arguments = args + "}";

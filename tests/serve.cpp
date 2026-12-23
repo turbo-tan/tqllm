@@ -1301,6 +1301,22 @@ int main(int argc, char ** argv) {
         const auto ref2d = tok.encode(t2, tqllm::Tokenizer::Specials::all, nullptr, &lr2_diff);
         const auto cached2d = tqserve::encode_prompt_cached_with(tok, t2, &lr2_diff);
         check(cached2d == ref2d, "encode_prompt_cached: differing literal_ranges in prefix mismatches safely");
+
+        // Multi-turn extensions of one chat replace the old turn entry so 5+ active chats still hit cache.
+        for (int c = 0; c < 6; ++c) {
+            const std::string sys = "<|im_start|>user\nchat" + std::to_string(c) + " " + body + "<|im_end|>\n<|im_start|>assistant\n";
+            const std::string turn2 = sys + "reply<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\n";
+            (void) tqserve::encode_prompt_cached_with(tok, sys, nullptr);
+            (void) tqserve::encode_prompt_cached_with(tok, turn2, nullptr);
+        }
+        tok.encoded_bytes = 0;
+        const std::string chat0_turn3 = "<|im_start|>user\nchat0 " + body +
+            "<|im_end|>\n<|im_start|>assistant\nreply<|im_end|>\n<|im_start|>user\nnext<|im_end|>\n<|im_start|>assistant\nyes<|im_end|>\n";
+        const auto ref_c0 = tok.encode(chat0_turn3, tqllm::Tokenizer::Specials::all, nullptr, nullptr);
+        tok.encoded_bytes = 0;
+        const auto hit_c0 = tqserve::encode_prompt_cached_with(tok, chat0_turn3, nullptr);
+        check(hit_c0 == ref_c0, "encode_prompt_cached: 6 active multi-turn chats preserve exact parity");
+        check(tok.encoded_bytes < 256, "encode_prompt_cached: multi-turn replace keeps chat0 warm across 6 chats");
     }
     if (failures) { std::cerr << failures << " failure(s)\n"; return 1; }
     test_jinja_images();

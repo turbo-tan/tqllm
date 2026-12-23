@@ -74,6 +74,7 @@ inline std::vector<uint32_t> encode_prompt_cached_with(
         std::vector<uint32_t> ids;
         std::vector<std::pair<size_t, size_t>> cuts;
     };
+    static constexpr size_t kMaxCacheEntries = 16;
     static std::mutex mu;
     static std::vector<Entry> cache;
     size_t cut_byte = 0, cut_tok = 0;
@@ -123,11 +124,19 @@ inline std::vector<uint32_t> encode_prompt_cached_with(
         if (suffix_ids[i] == im_start) suf_toks.push_back(cut_tok + i);
     if (suf_bytes.size() == suf_toks.size()) {
         for (size_t i = 0; i < suf_bytes.size(); ++i) prefix_cuts.emplace_back(suf_bytes[i], suf_toks[i]);
+        auto lit_copy = literal_ranges ? *literal_ranges : std::vector<std::pair<size_t, size_t>>{};
         std::lock_guard<std::mutex> lk(mu);
+        for (auto it = cache.begin(); it != cache.end();) {
+            if (it->tok == &tokenizer && it->text.size() <= text.size() &&
+                std::memcmp(it->text.data(), text.data(), it->text.size()) == 0) {
+                it = cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
         cache.insert(cache.begin(),
-                     Entry{&tokenizer, text, literal_ranges ? *literal_ranges : std::vector<std::pair<size_t, size_t>>{},
-                           ids, std::move(prefix_cuts)});
-        if (cache.size() > 4) cache.resize(4);
+                     Entry{&tokenizer, text, std::move(lit_copy), ids, std::move(prefix_cuts)});
+        if (cache.size() > kMaxCacheEntries) cache.resize(kMaxCacheEntries);
     }
     return ids;
 }
