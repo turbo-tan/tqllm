@@ -7,6 +7,7 @@
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "host_expert_tier_plan.hpp"
+#include "host_tier_speeds.hpp"
 #include "tp_comm.hpp"
 
 #include <algorithm>
@@ -18,12 +19,10 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
-#include <tuple>
 #include <vector>
 #if defined(__linux__)
 #include <sys/mman.h>
@@ -33,99 +32,6 @@
 namespace tqllm {
 
 namespace {
-
-// CPU-lane cost-model inputs (PCIe H2D GB/s, host DDR GB/s, per-class CPU expert timing) feed every CPU / GPU expert
-// placement choice, and the CPU lane and the GPU kernels round differently, so placement picks the output bits. A fresh
-// measurement per launch moved experts across the split and made greedy output differ between cold restarts. The first
-// launch on a machine measures and stores the values here; later launches reuse them bit for bit (%a hex floats), so
-// placement is a pure function of the request history. Delete the file to re-measure (new CPU, GPU or kernels).
-struct CpuLaneCalStore {
-    std::filesystem::path path;
-    std::map<std::string, std::vector<double>> vals;
-    bool dirty = false;
-
-    static std::string machine_key(int dev, int threads) {
-        std::string k = "nemochonk-cpu-lane-cal-v1";
-        cudaDeviceProp prop{};
-        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            char hex[3];
-            k += '|';
-            k += prop.name;
-            k += '|';
-            for (int i = 0; i < 16; ++i) {
-                std::snprintf(hex, sizeof(hex), "%02x", unsigned(uint8_t(prop.uuid.bytes[i])));
-                k += hex;
-            }
-        } else {
-            (void)cudaGetLastError();
-        }
-        k += "|t" + std::to_string(threads);
-        std::ifstream ci("/proc/cpuinfo");
-        for (std::string line; std::getline(ci, line);) {
-            if (line.rfind("model name", 0) == 0) { k += '|' + line; break; }
-        }
-        return k;
-    }
-    static uint64_t fnv(const std::string & s) {
-        uint64_t h = 1469598103934665603ull;
-        for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; }
-        return h;
-    }
-    CpuLaneCalStore(int dev, int threads) {
-        const std::string key = machine_key(dev, threads);
-        char name[64];
-        std::snprintf(name, sizeof(name), "nemochonk-cal-%016llx.txt", static_cast<unsigned long long>(fnv(key)));
-        path = auto_drafter_cache() / "cpu_lane_cal" / name;
-        std::ifstream in(path);
-        std::string line;
-        if (!std::getline(in, line) || line != key) return;  // missing file or hash collision: measure
-        while (std::getline(in, line)) {
-            const size_t sp = line.find(' ');
-            if (sp == std::string::npos) continue;
-            std::vector<double> v;
-            const char * p = line.c_str() + sp + 1;
-            char * end = nullptr;
-            for (double x = std::strtod(p, &end); end != p; x = std::strtod(p, &end)) {
-                v.push_back(x);
-                p = end;
-            }
-            vals[line.substr(0, sp)] = std::move(v);
-        }
-    }
-    bool get(const std::string & k, size_t n, double * out) const {
-        const auto it = vals.find(k);
-        if (it == vals.end() || it->second.size() != n) return false;
-        std::copy(it->second.begin(), it->second.end(), out);
-        return true;
-    }
-    void set(const std::string & k, std::vector<double> v) {
-        vals[k] = std::move(v);
-        dirty = true;
-    }
-    void save(int dev, int threads) {
-        if (!dirty || path.empty()) return;
-        std::error_code ec;
-        std::filesystem::create_directories(path.parent_path(), ec);
-        const auto tmp = path.string() + ".tmp" + std::to_string(::getpid());
-        {
-            std::ofstream out(tmp);
-            if (!out) return;
-            out << machine_key(dev, threads) << '\n';
-            char buf[64];
-            for (const auto & [k, v] : vals) {
-                out << k;
-                for (double x : v) {
-                    std::snprintf(buf, sizeof(buf), " %a", x);
-                    out << buf;
-                }
-                out << '\n';
-            }
-            if (!out) return;
-        }
-        std::filesystem::rename(tmp, path, ec);
-        if (ec) std::filesystem::remove(tmp, ec);
-    }
-};
 
 bool host_tier_high_cap(size_t model_experts_b, size_t model_total_b) noexcept {
     return nemochonk_host_tier_high_cap(uint64_t(model_experts_b), uint64_t(model_total_b), uint64_t(host_ram_bytes()));
@@ -343,87 +249,22 @@ void NemoChonkCuda::calibrate_cpu_lane_once() {
     cpu_lane_calibrated = true;
     const NemoChonkScopedDevice dev_guard(owner_dev);
 
-    // 1) Measure actual pinned-host -> device PCIe H2D link speed (~15 ms on discrete GPUs).
     cudaStream_t ps = bank_miss_stream ? bank_miss_stream : (miss_stream ? miss_stream.get() : s());
-    CpuLaneCalStore cal(owner_dev, cpu_exec ? cpu_exec->threads() : 0);
-    struct CalSaveGuard {
-        CpuLaneCalStore & c;
-        int dev, threads;
-        ~CalSaveGuard() noexcept {
-            try { c.save(dev, threads); } catch (...) {}
-        }
-    } cal_save{cal, owner_dev, cpu_exec ? cpu_exec->threads() : 0};
-    if (!cal.get("pcie", 1, &pcie_h2d_gbps)) {
-        pcie_h2d_gbps = measure_pcie_h2d_gbps(ps);
-        cal.set("pcie", {pcie_h2d_gbps});
-    }
-
+    SpeedStore store(auto_drafter_cache() / "speeds", gpu_identity(), cpu_exec ? cpu_exec->threads() : 0);
+    const HostTierSpeeds sp = host_tier_speeds(store, cpu_exec.get(), moe_cpu_desc, moe_cpu_eligible, moe_slot_bytes,
+                                               experts_file, [&] { return measure_pcie_h2d_gbps(ps); });
+    pcie_h2d_gbps = sp.pcie_gbps;
+    host_ddr_gbps = sp.ddr_gbps;
+    disk_gbps = sp.disk_gbps;
     if (!cpu_exec) return;
-
-    struct CalParkGuard {
-        HostTierCpuExec * exec;
-        ~CalParkGuard() noexcept {
-            if (exec) exec->park();
-        }
-    } park_guard{cpu_exec.get()};
-
-    // 2) Measure sustained host DDR streaming read bandwidth (~5 ms).
-    if (!cal.get("ddr", 1, &host_ddr_gbps)) {
-        host_ddr_gbps = cpu_exec->measure_ddr_gbps();
-        cal.set("ddr", {host_ddr_gbps});
-    }
-
-    // 3) Cold-RAM per-class CPU kernel calibration (~10 ms/class).
-    using CalKey = std::tuple<uint32_t, uint32_t, uint32_t, uint8_t, uint8_t, uint32_t,
-                              size_t, size_t, size_t, size_t, size_t, size_t, std::string>;
-    std::map<CalKey, HostTierCpuTiming> cal_cache;
-    double cpu_bw_sum = 0.0;
-    int cpu_bw_n = 0;
-    int eligible_n = 0;
-    for (int mi = 0; mi < n_local_moe; ++mi) {
-        if (size_t(mi) >= moe_cpu_eligible.size() || !moe_cpu_eligible[size_t(mi)]) continue;
-        ++eligible_n;
-        const auto & d = moe_cpu_desc[size_t(mi)];
-        uint32_t clamp_bits = 0;
-        std::memcpy(&clamp_bits, &d.relu_clamp, sizeof(clamp_bits));
-        std::string widths;  // padded slots: the timing depends on the experts' widths, not on the slot size alone
-        if (d.widths.any())
-            for (const auto & w : d.widths.up_down) widths += '_' + std::to_string(w[0]) + '.' + std::to_string(w[1]);
-        const CalKey key{d.gate_type, d.up_type, d.down_type, uint8_t(d.activation), uint8_t(d.down_col_major),
-                         clamp_bits, d.piece[0], d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5], widths};
-        auto it = cal_cache.find(key);
-        if (it == cal_cache.end()) {
-            char ck[256];
-            std::snprintf(ck, sizeof(ck), "class_%u_%u_%u_%u_%u_%08x_%zu_%zu_%zu_%zu_%zu_%zu", d.gate_type, d.up_type,
-                          d.down_type, unsigned(d.activation), unsigned(d.down_col_major), clamp_bits, d.piece[0],
-                          d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5]);
-            double v[3] = {};
-            HostTierCpuTiming t{};
-            const std::string ckw = ck + widths;
-            if (cal.get(ckw.c_str(), 3, v)) {
-                t.pass_ms = v[0];
-                t.tok_ms = v[1];
-                t.vec_width = int(v[2]);
-            } else {
-                t = cpu_exec->calibrate(d);
-                cal.set(ckw.c_str(), {t.pass_ms, t.tok_ms, double(t.vec_width)});
-            }
-            it = cal_cache.emplace(key, t).first;
-        }
-        moe_cpu_cost[size_t(mi)] = it->second;
-        if (it->second.valid() && size_t(mi) < moe_slot_bytes.size() && moe_slot_bytes[size_t(mi)] > 0) {
-            cpu_bw_sum += double(moe_slot_bytes[size_t(mi)]) / (it->second.estimate_ms(1) * 1.0e6);
-            ++cpu_bw_n;
-        }
-    }
-    const double avg_cpu_gbps = cpu_bw_n > 0 ? (cpu_bw_sum / double(cpu_bw_n)) : 0.0;
+    moe_cpu_cost = sp.cost;
     const size_t scr_b = (bank && bank->transient_scratch_slots() > 0 && max_moe_slot_bytes > 0)
                              ? (max_moe_slot_bytes * size_t(bank->transient_scratch_slots()))
                              : 0u;
-    std::fprintf(stderr,
-                 "nemochonk: blocks %d..%d, host-tier CPU lane calibrated (%d/%d MoE, %d threads, %.1f MiB GPU scratch, %.1f GB/s PCIe, %.1f GB/s DDR, %.1f GB/s CPU)\n",
-                 lo, hi - 1, eligible_n, n_local_moe, cpu_exec->threads(),
-                 double(scr_b) / double(size_t(1) << 20), pcie_h2d_gbps, host_ddr_gbps, avg_cpu_gbps);
+    std::fprintf(stderr, "nemochonk: blocks %d..%d, host-tier CPU lane calibrated (%d/%d MoE, %d threads, %.1f MiB GPU scratch, "
+                 "%.1f GB/s PCIe, %.1f GB/s DDR, %.1f GB/s disk, %.1f GB/s CPU)\n",
+                 lo, hi - 1, sp.eligible, n_local_moe, cpu_exec->threads(), double(scr_b) / double(size_t(1) << 20),
+                 pcie_h2d_gbps, host_ddr_gbps, disk_gbps, sp.cpu_gbps);
 }
 
 void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
@@ -1024,11 +865,11 @@ bool NemoChonkCuda::drain_streams() noexcept {
     const auto miss_err = bank_miss_stream ? cudaStreamSynchronize(bank_miss_stream)
                                            : (miss_stream ? cudaStreamSynchronize(miss_stream.get()) : cudaSuccess);
     const bool drip_ok = bank ? bank->quiesce_drip_noexcept() : true;
-    cpu_out_pending = false;
-    mtp_embed_pending = false;
-    graph_pos_pending = false;
-    lot_slots_pending = {false, false};
-    x3_dedup_pending.fill(false);
+    cpu_out_up.settle();
+    mtp_embed_up.settle();
+    graph_pos_up.settle();
+    for (auto & f : lot_slots_up) f.settle();
+    for (auto & f : x3_dedup_up) f.settle();
     return main_err == cudaSuccess && miss_err == cudaSuccess && drip_ok;
 }
 

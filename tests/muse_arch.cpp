@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -950,6 +951,90 @@ int main() {
                 }
             }
         }
+    }
+
+    // Token-embedding host placement rules (#358): runtime checks (active even in Release/-DNDEBUG).
+    {
+        auto req = [](bool ok, const char * msg) {
+            if (!ok) {
+                std::fprintf(stderr, "FAIL [muse_arch]: %s\n", msg);
+                std::exit(1);
+            }
+        };
+        req(muse_has_native_embed_type(GGML_Q8_0) && std::strcmp(muse_embed_type_name(GGML_Q8_0), "Q8_0") == 0,
+            "Q8_0 native embed type + name");
+        req(muse_has_native_embed_type(GGML_BF16) && std::strcmp(muse_embed_type_name(GGML_BF16), "BF16") == 0,
+            "BF16 native embed type + name");
+        req(muse_has_native_embed_type(GGML_Q6_K) && muse_has_native_embed_type(GGML_TQ3_4S) &&
+                muse_has_native_embed_type(GGML_FQ4) && muse_has_native_embed_type(GGML_NVFP4G),
+            "additional native embed types");
+        req(!muse_has_native_embed_type(GGML_F32) && !muse_has_native_embed_type(GGML_F16) &&
+                std::strcmp(muse_embed_type_name(GGML_F32), "other") == 0,
+            "non-native embed types");
+
+        const uint64_t GiB = 1024ull * 1024ull * 1024ull;
+        const uint64_t embd_q8 = 1400ull * 1024ull * 1024ull;
+        const uint64_t embd_bf16 = 2700ull * 1024ull * 1024ull;
+
+        req(!muse_should_embed_on_host(1, false, true, 0u, 20u * GiB, 12u * GiB),
+            "zero-size embedding never offloads");
+        req(muse_should_embed_on_host(1, false, true, embd_q8, 10u * GiB, 24u * GiB),
+            "explicit on forces host RAM on discrete GPU");
+        req(muse_should_embed_on_host(1, true, true, embd_bf16, 20u * GiB, 112u * GiB),
+            "explicit on forces host RAM on unified memory");
+        req(!muse_should_embed_on_host(0, false, true, embd_q8, 18u * GiB, 16u * GiB),
+            "explicit off keeps embeddings in VRAM when tight");
+        req(!muse_should_embed_on_host(-1, false, true, embd_q8, 20u * GiB, 24u * GiB) &&
+                !muse_should_embed_on_host(-1, false, true, embd_q8, 16u * GiB, 16u * GiB),
+            "auto stays in VRAM with headroom");
+        req(muse_should_embed_on_host(-1, false, true, embd_q8, 17u * GiB, 16u * GiB) &&
+                muse_should_embed_on_host(-1, false, true, embd_bf16, 15u * GiB, 12u * GiB),
+            "auto offloads to RAM on tight 12/16 GB discrete cards");
+        req(!muse_should_embed_on_host(-1, true, true, embd_bf16, 120u * GiB, 112u * GiB) &&
+                !muse_should_embed_on_host(-1, false, false, embd_q8, 18u * GiB, 16u * GiB),
+            "auto skips integrated GPUs and non-mappable devices");
+
+        // Single-GPU vs auto `--split layer` decision with VMM (>64K) full-context guard.
+        uint64_t est = 0u;
+        // 1) <= 64K (need_full == need_init): stays on 1 GPU when VRAM fits, or when RAM offload fits on discrete GPU.
+        req(muse_fits_vram_with_embed_host(-1, false, true, embd_q8, 16u * GiB, 16u * GiB, 16u * GiB, &est) &&
+                est == 16u * GiB,
+            "fits_vram: <=64K fits with embeddings in VRAM");
+        req(muse_fits_vram_with_embed_host(-1, false, true, embd_q8, 17u * GiB, 17u * GiB, 16u * GiB, &est) &&
+                est == (17u * GiB - embd_q8),
+            "fits_vram: <=64K auto avoids split via host RAM");
+        req(!muse_fits_vram_with_embed_host(0, false, true, embd_q8, 17u * GiB, 17u * GiB, 16u * GiB, &est) &&
+                est == 17u * GiB,
+            "fits_vram: <=64K explicit off splits when tight");
+        req(!muse_fits_vram_with_embed_host(-1, true, true, embd_q8, 17u * GiB, 17u * GiB, 16u * GiB, &est) &&
+                !muse_fits_vram_with_embed_host(1, false, false, embd_q8, 17u * GiB, 17u * GiB, 16u * GiB, &est) &&
+                !muse_fits_vram_with_embed_host(1, false, true, 0u, 17u * GiB, 17u * GiB, 16u * GiB, &est),
+            "fits_vram: integrated/non-mappable/zero-embed cannot avoid split");
+
+        // 2) > 64K (need_full > need_init): offloading embeddings to RAM only avoids a split when the full context fits.
+        // Initial 64K without embeddings fits (20 - 2.7 = 17.3 <= 19 GiB), but full context without embeddings does not
+        // (24 - 2.7 = 21.3 > 19 GiB) -> must split across GPUs as before (for both auto and explicit on).
+        req(!muse_fits_vram_with_embed_host(-1, false, true, embd_bf16, 20u * GiB, 24u * GiB, 19u * GiB, &est) &&
+                est == (24u * GiB - embd_bf16) && est > 19u * GiB,
+            "fits_vram: >64K auto splits when full context exceeds single GPU without embeddings");
+        req(!muse_fits_vram_with_embed_host(1, false, true, embd_bf16, 20u * GiB, 24u * GiB, 19u * GiB, &est) &&
+                est == (24u * GiB - embd_bf16),
+            "fits_vram: >64K explicit on also splits when full context exceeds single GPU");
+
+        // 3) > 64K where the full context DOES fit without embeddings (21 - 2.7 = 18.3 <= 19 GiB) -> avoids split.
+        req(muse_fits_vram_with_embed_host(-1, false, true, embd_bf16, 20u * GiB, 21u * GiB, 19u * GiB, &est) &&
+                est == (21u * GiB - embd_bf16) &&
+                muse_fits_vram_with_embed_host(1, false, true, embd_bf16, 20u * GiB, 21u * GiB, 19u * GiB),
+            "fits_vram: >64K stays on 1 GPU when full context fits without embeddings");
+        req(!muse_fits_vram_with_embed_host(0, false, true, embd_bf16, 20u * GiB, 21u * GiB, 19u * GiB) &&
+                !muse_fits_vram_with_embed_host(-1, true, true, embd_bf16, 20u * GiB, 21u * GiB, 19u * GiB),
+            "fits_vram: >64K splits when embed-host is off or GPU is integrated");
+
+        // 4) Monotonicity: if initial budget already fits with embeddings in VRAM, off/auto/on all stay on 1 GPU.
+        req(muse_fits_vram_with_embed_host(0, false, true, embd_q8, 20u * GiB, 24u * GiB, 21u * GiB) &&
+                muse_fits_vram_with_embed_host(-1, false, true, embd_q8, 20u * GiB, 24u * GiB, 21u * GiB) &&
+                muse_fits_vram_with_embed_host(1, false, true, embd_q8, 20u * GiB, 24u * GiB, 21u * GiB),
+            "fits_vram: monotonic across off/auto/on when initial VRAM budget already fits");
     }
 
     std::printf("test-muse-arch: ALL PASS\n");

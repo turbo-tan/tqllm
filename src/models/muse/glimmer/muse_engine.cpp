@@ -27,42 +27,6 @@ uint16_t f32_to_bf16_host(float f) {
     return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 
-const char * ggml_embed_type_name(uint32_t t) {
-    switch (t) {
-        case GGML_TQ3_4S: return "TQ3_4S";
-        case GGML_Q6_K: return "Q6_K";
-        case GGML_Q8_0: return "Q8_0";
-        case GGML_Q4_K: return "Q4_K";
-        case GGML_Q3_K: return "Q3_K";
-        case GGML_Q5_K: return "Q5_K";
-        case GGML_IQ3_S: return "IQ3_S";
-        case GGML_IQ4_XS: return "IQ4_XS";
-        case GGML_FQ4: return "FQ4";
-        case GGML_NVFP4G: return "NVFP4G";
-        case GGML_BF16: return "BF16";
-        default: return "other";
-    }
-}
-
-bool has_native_embed_gather(uint32_t t) {
-    switch (t) {
-        case GGML_TQ3_4S:
-        case GGML_Q6_K:
-        case GGML_Q8_0:
-        case GGML_Q4_K:
-        case GGML_Q3_K:
-        case GGML_Q5_K:
-        case GGML_IQ3_S:
-        case GGML_IQ4_XS:
-        case GGML_FQ4:
-        case GGML_NVFP4G:
-        case GGML_BF16:
-            return true;
-        default:
-            return false;
-    }
-}
-
 mk::PrepOut prep_mode_for(const Mat & m) {
     const Basis b = m.fmt->basis();
     if (b == Basis::Plain) {
@@ -103,9 +67,9 @@ size_t alloc_kv_plane(int bits, size_t pos_cap, size_t n_head_kv, size_t kd, Buf
 MuseEngine::MuseEngine(const std::string & path, const std::string & tokpath, uint32_t ctx,
                        const std::string & draft, const std::string & kv_format,
                        bool split_layers, const std::vector<uint32_t> & split_at,
-                       const std::vector<int> & device_override, bool split_tp, int slots)
+                       const std::vector<int> & device_override, bool split_tp, int slots, int embed_host)
     : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format),
-      split_layers_(split_layers), split_tp_(split_tp),
+      split_layers_(split_layers), split_tp_(split_tp), embed_host_opt_(embed_host),
       split_at_(split_at), device_override_(device_override) {
     if (!context_) {
         throw std::invalid_argument("muse: context must be positive");
@@ -127,9 +91,9 @@ MuseEngine::MuseEngine(const std::string & path, const std::string & tokpath, ui
 MuseEngine::MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                        const std::string & draft, const std::string & kv_format,
                        bool split_layers, const std::vector<uint32_t> & split_at,
-                       const std::vector<int> & device_override, bool split_tp, int slots)
+                       const std::vector<int> & device_override, bool split_tp, int slots, int embed_host)
     : context_(ctx), slots_(std::max(1, slots)), kv_format_opt_(kv_format),
-      split_layers_(split_layers), split_tp_(split_tp),
+      split_layers_(split_layers), split_tp_(split_tp), embed_host_opt_(embed_host),
       split_at_(split_at), device_override_(device_override) {
     if (!context_) {
         throw std::invalid_argument("muse: context must be positive");
@@ -261,6 +225,14 @@ void MuseEngine::cleanup_cuda() {
         cudaFreeHost(h_verify_amax_);
         h_verify_amax_ = nullptr;
     }
+    if (h_top16_v_) {
+        cudaFreeHost(h_top16_v_);
+        h_top16_v_ = nullptr;
+    }
+    if (h_top16_i_) {
+        cudaFreeHost(h_top16_i_);
+        h_top16_i_ = nullptr;
+    }
     if (h_tree_dep_) {
         cudaFreeHost(h_tree_dep_);
         h_tree_dep_ = nullptr;
@@ -390,6 +362,14 @@ void MuseEngine::cleanup_cuda() {
         }
     }
     devs_.clear();
+    embd_ = Mat{};
+    if (h_embd_) {
+        cudaFreeHost(h_embd_);
+        h_embd_ = nullptr;
+    }
+    embd_host_bytes_ = 0;
+    embd_vram_bytes_ = 0;
+    embed_on_host_ = false;
 
     if (have_saved && saved_dev >= 0) {
         (void) cudaSetDevice(saved_dev);
@@ -406,6 +386,26 @@ const void * MuseEngine::put_raw(const void * h, size_t bytes) {
     const void * ptr = b.p;
     cur().pool.push_back(std::move(b));
     return ptr;
+}
+
+void * MuseEngine::alloc_host_embed(size_t bytes) {
+    if (h_embd_) {
+        cudaFreeHost(h_embd_);
+        h_embd_ = nullptr;
+    }
+    if (bytes) {
+        ck(cudaHostAlloc(&h_embd_, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
+    }
+    embd_host_bytes_ = bytes;
+    embd_vram_bytes_ = 0;
+    return h_embd_;
+}
+
+const void * MuseEngine::host_embed_dev_ptr() const {
+    if (!h_embd_) return nullptr;
+    void * d = nullptr;
+    ck(cudaHostGetDevicePointer(&d, h_embd_, 0));
+    return d;
 }
 
 Upload MuseEngine::uploader() {
@@ -459,23 +459,89 @@ Mat MuseEngine::load_matrix(const GgufFile & f, const std::string & name, int ro
     return load_matrix_raw(t.type, raw, rows, cols, name);
 }
 
-Mat MuseEngine::load_embed(const GgufFile & f) {
+void MuseEngine::load_token_embed(const GgufFile & f, bool tp_mode) {
     const auto & t = f.tensors.at("token_embd.weight");
     const int rows = int(hp.vocab_size);
     const int cols = int(hp.n_embd);
     const std::vector<char> raw = f.read(t);
-    if (has_native_embed_gather(t.type)) {
-        return {put_raw(raw.data(), raw.size()), t.type, rows, cols, nullptr, nullptr};
+    const int n_ranks = tp_mode ? 2 : 1;
+
+    auto bind_host = [&](uint32_t mat_type) {
+        for (int r = 0; r < n_ranks; ++r) {
+            ScopedRank sr(*this, r);
+            const Mat m{host_embed_dev_ptr(), mat_type, rows, cols, nullptr, nullptr};
+            if (tp_mode) {
+                cur().tp_embd = m;
+            } else {
+                embd_ = m;
+            }
+        }
+        if (tp_mode) {
+            embd_ = devs_[0].tp_embd;
+        }
+        std::fprintf(stderr, "muse: token embeddings in host RAM (%.2f GB of VRAM freed%s%s)\n",
+                     double(embd_host_bytes_) / 1e9, tp_mode ? " per GPU" : "",
+                     embed_host_opt_ < 0 ? ", auto" : "");
+    };
+    auto bind_vram = [&](const void * src, size_t bytes, uint32_t mat_type) {
+        embd_vram_bytes_ = bytes;
+        embd_host_bytes_ = 0;
+        for (int r = 0; r < n_ranks; ++r) {
+            ScopedRank sr(*this, r);
+            const Mat m{put_raw(src, bytes), mat_type, rows, cols, nullptr, nullptr};
+            if (tp_mode) {
+                cur().tp_embd = m;
+            } else {
+                embd_ = m;
+            }
+        }
+        if (tp_mode) {
+            embd_ = devs_[0].tp_embd;
+        }
+    };
+
+    if (muse_has_native_embed_type(t.type)) {
+        if (embed_on_host_) {
+            void * dst = alloc_host_embed(raw.size());
+            if (!raw.empty()) std::memcpy(dst, raw.data(), raw.size());
+            bind_host(t.type);
+            return;
+        }
+        bind_vram(raw.data(), raw.size(), t.type);
+        return;
     }
+
     const int64_t n = int64_t(rows) * int64_t(cols);
     const size_t elems = size_t(n);
-    std::vector<float> fl(elems);
-    dequantize_host(t.type, raw.data(), fl.data(), n);
-    std::vector<uint16_t> b(elems);
-    for (size_t i = 0; i < elems; ++i) {
-        b[i] = f32_to_bf16_host(fl[i]);
+    const size_t bytes = elems * sizeof(uint16_t);
+    uint64_t blk_e = 0, blk_b = 0;
+    const bool by_row = gguf_block_layout(t.type, blk_e, blk_b) && blk_e > 0 &&
+                        (uint64_t(cols) % blk_e) == 0 &&
+                        raw.size() == size_t(rows) * size_t((uint64_t(cols) / blk_e) * blk_b);
+    auto fill_bf16 = [&](uint16_t * dst) {
+        if (by_row) {
+            const size_t row_b = size_t((uint64_t(cols) / blk_e) * blk_b);
+            std::vector<float> fl(static_cast<size_t>(cols));
+            for (int r = 0; r < rows; ++r) {
+                dequantize_host(t.type, raw.data() + size_t(r) * row_b, fl.data(), cols);
+                uint16_t * out_r = dst + size_t(r) * size_t(cols);
+                for (int c = 0; c < cols; ++c) out_r[c] = f32_to_bf16_host(fl[size_t(c)]);
+            }
+        } else {
+            std::vector<float> fl(elems);
+            dequantize_host(t.type, raw.data(), fl.data(), n);
+            for (size_t i = 0; i < elems; ++i) dst[i] = f32_to_bf16_host(fl[i]);
+        }
+    };
+    if (embed_on_host_) {
+        auto * dst = static_cast<uint16_t *>(alloc_host_embed(bytes));
+        fill_bf16(dst);
+        bind_host(GGML_BF16);
+        return;
     }
-    return {put_raw(b.data(), b.size() * 2u), GGML_BF16, rows, cols, nullptr, nullptr};
+    std::vector<uint16_t> b(elems);
+    fill_bf16(b.data());
+    bind_vram(b.data(), bytes, GGML_BF16);
 }
 
 void MuseEngine::load(const GgufFile & f) {
@@ -486,10 +552,7 @@ void MuseEngine::load(const GgufFile & f) {
     const int KD = int(hp.kv_dim());
     const int FF = int(hp.n_ff);
 
-    {
-        ScopedRank sr0(*this, 0);
-        embd_ = load_embed(f);
-    }
+    load_token_embed(f, /*tp_mode=*/false);
     {
         ScopedRank srl(*this, last_rank());
         head_ = load_matrix(f, "output.weight", int(hp.vocab_size), H);
@@ -659,7 +722,7 @@ void MuseEngine::load(const GgufFile & f) {
     }
     const char * head_fmt = head_.fmt ? head_.fmt->name() : "none";
     kernels_tag_ = std::string("muse-glimmer/") + body_fmt + "/head:" + head_fmt +
-                   "/embd:" + ggml_embed_type_name(embd_.type);
+                   "/embd:" + muse_embed_type_name(embd_.type) + (embed_on_host_ ? "(host)" : "");
     if (devs_.size() > 1) {
         kernels_tag_ += "/gpus:" + std::to_string(devs_.size());
     }
@@ -767,6 +830,8 @@ void MuseEngine::allocate() {
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_amax_), sizeof(uint32_t)));
     ck(cudaHostAlloc(reinterpret_cast<void **>(&h_verify_amax_), max_verify * sizeof(uint32_t),
                      cudaHostAllocMapped | cudaHostAllocPortable));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_v_), max_verify * 16u * sizeof(float)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_i_), max_verify * 16u * sizeof(uint32_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
@@ -822,6 +887,9 @@ void MuseEngine::allocate() {
             amax_v_ = Buf(max_verify * amax_blks * sizeof(float));
             amax_i_ = Buf(max_verify * amax_blks * sizeof(uint32_t));
             verify_amax_ = Buf(max_verify * sizeof(uint32_t));
+            top16_v_ = Buf(max_verify * 16u * sizeof(float));
+            top16_i_ = Buf(max_verify * 16u * sizeof(uint32_t));
+            top16_scr_ = Buf(max_verify * 64u * 16u * 8u);
             if (drafter_) {
                 feat_ = Buf(R * size_t(drafter_->features()) * sizeof(bf16));
                 if (total_remote_taps_ > 0) {
@@ -1835,17 +1903,18 @@ void MuseEngine::apply_chunk_images(uint32_t, int, bf16 *) {}
 std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
                                          const std::string & draft, const std::string & kv_format,
                                          bool split_layers, const std::vector<uint32_t> & split_at,
-                                         bool split_tp, int slots) {
+                                         bool split_tp, int slots, int embed_host) {
     return std::make_unique<muse_detail::MuseEngine>(path, tokenizer, context, draft, kv_format,
-                                                     split_layers, split_at, std::vector<int>{}, split_tp, slots);
+                                                     split_layers, split_at, std::vector<int>{}, split_tp, slots, embed_host);
 }
 
 std::unique_ptr<Engine> make_muse_engine_gguf(const GgufFile & f, const std::string & tokenizer, uint32_t context,
                                               const std::string & draft, const std::string & kv_format,
                                               bool split_layers, const std::vector<uint32_t> & split_at,
-                                              const std::vector<int> & device_override, bool split_tp, int slots) {
+                                              const std::vector<int> & device_override, bool split_tp, int slots,
+                                              int embed_host) {
     return std::make_unique<muse_detail::MuseEngine>(f, tokenizer, context, draft, kv_format,
-                                                     split_layers, split_at, device_override, split_tp, slots);
+                                                     split_layers, split_at, device_override, split_tp, slots, embed_host);
 }
 
 }  // namespace tqllm

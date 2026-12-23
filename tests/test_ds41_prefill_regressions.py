@@ -18,9 +18,11 @@ class SuperPrefillTest(unittest.TestCase):
         self.assertEqual(len(uploads), 3)
         self.assertEqual(uploads, ["record_row_upload(0);"] * 3)
         helper = src.split("auto record_row_upload =", 1)[1].split("};", 1)[0]
-        self.assertIn("cudaEventRecord(sp.row_ev[slot].get(), s())", helper)
-        self.assertIn("row_ev_used[slot] = true;", helper)
-        self.assertIn("cudaEventRecord(rows_done.get(), s())", helper)
+        self.assertIn("row_slot(slot).copied.record(s(),", helper)
+        # slot 0 is the engine's own block: every gather into it goes through take(), which waits for that fence
+        self.assertIn("return slot == 0 ? row_stage : sp.row_alt;", src)
+        self.assertEqual(len(re.findall(r"float \*(?:emb_buf|eng_buf) = row_stage\.take\(", src)), 3)
+        self.assertEqual(src.count("row_slot(slot).copied.wait("), 2)  # both read-ahead workers
 
     def test_workers_join_before_jobs_die_and_catch_uses_live_workspace(self):
         src = (DS41 / "ds41_cuda_super_prefill.cpp").read_text()

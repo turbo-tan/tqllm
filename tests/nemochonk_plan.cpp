@@ -1172,6 +1172,21 @@ int main() {
               nemochonk_resolve_dense_quant("auto", true, true, false) == NemoChonkDenseQuant::Fp8 &&
               nemochonk_resolve_dense_quant("auto", true, true, true) == NemoChonkDenseQuant::NvFp4,
               "resolve_dense_quant: auto chooses Q8_0 (Ampere), Fp8 (Blackwell fits), NvFp4 (Blackwell tight)");
+        {
+            // 60 GB of weights on GPUs with 40 and 24 GB free. Each GPU alone saw 2 x 40 (fits) or 2 x 24 (tight): two formats.
+            constexpr uint64_t GB = 1000000000u;
+            const NemoChonkRankMemory big{40 * GB, 1, 1}, small{24 * GB, 1, 1}, old{24 * GB, 0, 0};
+            check(nemochonk_resolve_split_dense_quant("auto", {big, big}, 60 * GB) != nemochonk_resolve_split_dense_quant("auto", {small, small}, 60 * GB),
+                  "split dense quant: the two GPUs' own views differ");
+            check(nemochonk_resolve_split_dense_quant("auto", {big, small}, 60 * GB) == NemoChonkDenseQuant::Fp8 &&
+                  nemochonk_resolve_split_dense_quant("auto", {small, big}, 60 * GB) == NemoChonkDenseQuant::Fp8 &&
+                  nemochonk_resolve_split_dense_quant("auto", {big, small}, 64 * GB + 1) == NemoChonkDenseQuant::NvFp4,
+                  "split dense quant: decided from the memory of all GPUs");
+            check(nemochonk_resolve_split_dense_quant("auto", {big, old}, 60 * GB) == NemoChonkDenseQuant::Q8_0 &&
+                  nemochonk_resolve_split_dense_quant("auto", {big, old}, 90 * GB) == NemoChonkDenseQuant::Q8_0 &&
+                  nemochonk_resolve_split_dense_quant("nvfp4", {big, old}, 60 * GB) == NemoChonkDenseQuant::NvFp4,
+                  "split dense quant: only formats every GPU has; a format that was asked for stays");
+        }
         check(nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::FfnGateInp) &&
               nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::SsmAlpha) &&
               nemochonk_role_is_dense_quant_sensitive(NemoChonkRole::SsmBeta) &&

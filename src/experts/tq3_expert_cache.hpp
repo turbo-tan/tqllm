@@ -299,6 +299,9 @@ public:
     // the slots set so far become each layer's target; a bank built while the free memory cannot hold the target gets the
     // largest count that fits, not below floor[layer]
     void set_layer_tiers(const std::vector<int> & floor, size_t keep_bytes = size_t(256) << 20);  // keep: left free beside the banks
+    // While set (> 0), a new bank drops another one rather than leave less than this free. For steps that build banks beside
+    // buffers still to come: a bank otherwise takes memory until an allocation fails. 0 (default) ends it.
+    void set_build_keep(size_t bytes) noexcept;
     // after a long prompt's prefill: every bank grows by the same number of slots into the device memory beyond keep_free
     // (at most max_slots, at most every expert), keeps the experts it held and fills its new slots with the layer's most
     // routed experts (this prompt's prefill counts included); the targets stay (a refill after the next prompt rebuilds to

@@ -1172,6 +1172,19 @@ static void run() {
                 compare(0, {0, 3}, true);  // an evicted layer comes back byte-exact
                 current.set_miss_stream(nullptr);
             }
+            {   // set_build_keep: a new bank drops another one before the free memory falls under the keep (#410); a bank
+                // without another one to drop is built all the same, and 0 ends it
+                MixedExpertCache current(layers, experts, hidden, ff, slots, budget, source, nullptr);
+                current.set_prepacked([&](int l, int id) { return blocks[l * experts + id]; }, true);
+                current.set_miss_stream(misses); selected = &current;
+                current.set_build_keep(size_t(1) << 50);  // more than any card has
+                compare(0, {0, 1}); compare(1, {2, 4}, true);
+                require(!current.bank_ready(0) && current.bank_ready(1), "build keep: the new bank did not make room first");
+                current.set_build_keep(0);
+                compare(0, {0, 3}, true);
+                require(current.bank_ready(0) && current.bank_ready(1), "build keep 0: a bank was dropped with memory free");
+                current.set_miss_stream(nullptr);
+            }
             std::puts("bank on a full device: a bank evicted, new bank and reloaded bank byte-exact PASS");
             {   // decode reads the layers in a fixed cycle. With room for c = N - 1 of N banks, even the best choice rebuilds N / (N - 1)
                 // banks per step on average (here 4 / 3; 48 layers: 1.02). Expectation: over K warm steps at most ceil(K N / (N - 1))

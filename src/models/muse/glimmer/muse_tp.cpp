@@ -16,48 +16,6 @@ namespace tqllm {
 namespace muse_detail {
 namespace {
 
-uint16_t tp_f32_to_bf16_host(float f) {
-    uint32_t u = 0;
-    std::memcpy(&u, &f, sizeof(u));
-    return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
-}
-
-const char * tp_embed_type_name(uint32_t t) {
-    switch (t) {
-        case GGML_TQ3_4S: return "TQ3_4S";
-        case GGML_Q6_K: return "Q6_K";
-        case GGML_Q8_0: return "Q8_0";
-        case GGML_Q4_K: return "Q4_K";
-        case GGML_Q3_K: return "Q3_K";
-        case GGML_Q5_K: return "Q5_K";
-        case GGML_IQ3_S: return "IQ3_S";
-        case GGML_IQ4_XS: return "IQ4_XS";
-        case GGML_FQ4: return "FQ4";
-        case GGML_NVFP4G: return "NVFP4G";
-        case GGML_BF16: return "BF16";
-        default: return "other";
-    }
-}
-
-bool tp_has_native_embed(uint32_t t) {
-    switch (t) {
-        case GGML_TQ3_4S:
-        case GGML_Q6_K:
-        case GGML_Q8_0:
-        case GGML_Q4_K:
-        case GGML_Q3_K:
-        case GGML_Q5_K:
-        case GGML_IQ3_S:
-        case GGML_IQ4_XS:
-        case GGML_FQ4:
-        case GGML_NVFP4G:
-        case GGML_BF16:
-            return true;
-        default:
-            return false;
-    }
-}
-
 mk::PrepOut tp_prep_mode_for(const Mat & m) {
     const Basis b = m.fmt->basis();
     if (b == Basis::Plain) {
@@ -212,29 +170,9 @@ void MuseEngine::load_tp(const GgufFile & f) {
     const int FF_loc = FF / 2;
     const int V_loc = V / 2;
 
-    // 1. Replicate quantized token_embd.weight across both ranks so rank 1 needs zero token-embedding P2P transfer.
-    {
-        const auto & te = f.tensors.at("token_embd.weight");
-        const std::vector<char> raw_e = f.read(te);
-        if (tp_has_native_embed(te.type)) {
-            for (int r = 0; r < 2; ++r) {
-                ScopedRank sr(*this, r);
-                cur().tp_embd = {put_raw(raw_e.data(), raw_e.size()), te.type, V, H, nullptr, nullptr};
-            }
-        } else {
-            const int64_t nel = int64_t(V) * int64_t(H);
-            const size_t elems = size_t(nel);
-            std::vector<float> fl(elems);
-            dequantize_host(te.type, raw_e.data(), fl.data(), nel);
-            std::vector<uint16_t> bf(elems);
-            for (size_t i = 0; i < bf.size(); ++i) bf[i] = tp_f32_to_bf16_host(fl[i]);
-            for (int r = 0; r < 2; ++r) {
-                ScopedRank sr(*this, r);
-                cur().tp_embd = Mat{put_raw(bf.data(), bf.size() * 2u), GGML_BF16, V, H, nullptr, nullptr};
-            }
-        }
-        embd_ = devs_[0].tp_embd;
-    }
+    // 1. Place token_embd.weight either once in portable mapped host RAM (both ranks read via UVA)
+    //    or replicated across both GPUs so rank 1 needs zero token-embedding P2P transfer.
+    load_token_embed(f, /*tp_mode=*/true);
 
     // 2. Row-shard output.weight [0..V/2) and [V/2..V); replicate output_norm.weight.
     {
@@ -370,7 +308,7 @@ void MuseEngine::load_tp(const GgufFile & f) {
     }
     const char * head_fmt = head_.fmt ? head_.fmt->name() : "none";
     kernels_tag_ = std::string("muse-glimmer/") + body_fmt + "/head:" + head_fmt +
-                   "/embd:" + tp_embed_type_name(embd_.type) + "/tp:2";
+                   "/embd:" + muse_embed_type_name(embd_.type) + (embed_on_host_ ? "(host)" : "") + "/tp:2";
 }
 
 void MuseEngine::allocate_tp() {
@@ -429,6 +367,8 @@ void MuseEngine::allocate_tp() {
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_amax_), sizeof(uint32_t)));
     ck(cudaHostAlloc(reinterpret_cast<void **>(&h_verify_amax_), size_t(kMaxVerifyN) * sizeof(uint32_t),
                      cudaHostAllocMapped | cudaHostAllocPortable));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_v_), size_t(kMaxVerifyN) * 16u * sizeof(float)));
+    ck(cudaMallocHost(reinterpret_cast<void **>(&h_top16_i_), size_t(kMaxVerifyN) * 16u * sizeof(uint32_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_dep_), size_t(kMaxVerifyN) * sizeof(int)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_anc_), size_t(kMaxVerifyN) * sizeof(uint16_t)));
     ck(cudaMallocHost(reinterpret_cast<void **>(&h_tree_path_), size_t(kMaxVerifyN) * sizeof(int)));
@@ -540,6 +480,9 @@ void MuseEngine::allocate_tp() {
             vlog_ = Buf(size_t(kMaxVerifyN) * V * sizeof(float));
             amax_ = Buf(sizeof(uint32_t));
             verify_amax_ = Buf(size_t(kMaxVerifyN) * sizeof(uint32_t));
+            top16_v_ = Buf(size_t(kMaxVerifyN) * 16u * sizeof(float));
+            top16_i_ = Buf(size_t(kMaxVerifyN) * 16u * sizeof(uint32_t));
+            top16_scr_ = Buf(size_t(kMaxVerifyN) * 64u * 16u * 8u);
             ck(cudaHostGetDevicePointer(reinterpret_cast<void **>(&d_verify_amax_map_), h_verify_amax_, 0));
             if (drafter_) {
                 feat_ = Buf(R * size_t(drafter_->features()) * sizeof(bf16));

@@ -364,6 +364,17 @@ int main() {
         ok(done_tight == 0 && bank_bytes_calls == 1 && refill_attempts == 1 && built == 0,
            "BankLedger adopted loan: bank_bytes==0 passes ledger keep_free check and defers via can_refill_lent_bank");
     }
+    {   // #410, RTX 3090 with 16 GB free, the last 5 tokens of a 45K prompt: 78 MB banks beside the prefill's buffers
+        size_t fr = 2996 * MB; int held = 0;
+        for (int l = 0; l < 40; ++l) {
+            if (bank_makes_room(fr, 78 * MB, 512 * MB, held > 0)) { fr += 78 * MB; --held; }
+            fr -= 78 * MB; ++held;
+        }
+        ok(fr >= 512 * MB && held > 1, "banks built beside the prefill's buffers leave the keep free");
+        ok(bank_makes_room(10 * MB, 78 * MB, 512 * MB, true) && !bank_makes_room(10 * MB, 78 * MB, 512 * MB, false),
+           "the only bank is built all the same");
+        ok(!bank_makes_room(80 * MB, 78 * MB, 0, true), "no keep: only a failed allocation drops a bank");
+    }
     std::printf(fails ? "EXPERT_BANK_PLAN FAIL\n" : "EXPERT_BANK_PLAN PASS\n");
     return fails ? 1 : 0;
 }

@@ -49,6 +49,10 @@ public:
     int block() const { return block_; }
     int ring() const { return ring_; }
     int ring_capacity() const { return ring_; }
+    int window() const { return window_; }
+    // host copy of the selected sequence's K/V rings, in stream order with inject / draft (pinned memory)
+    size_t window_bytes() const { return size_t(ring_) * size_t(kvheads_) * size_t(hd_) * 2u * 2u * L_.size(); }
+    void copy_window(void * host, bool to_host);
     size_t device_bytes() const { return bytes_; }
     // stop a chain at the first draft below this probability among its position's 16 best (0: always block - 1)
     void set_tau(float t) { tau_ = t; }
@@ -79,7 +83,7 @@ public:
                       const std::vector<int> & ns, const std::vector<uint32_t> & pos0s);
     // a chain of up to `want` (< block) draft tokens after `anchor`, the token at position pos
     std::vector<uint32_t> draft(uint32_t anchor, uint32_t pos, int want, const EmbedFn & embed, const HeadFn & head);
-    bool can_draft_async() const { return static_cast<bool>(embed_dev_) && !noise_on_ && tau_ <= 0.f && !record_confs_; }
+    bool can_draft_async() const { return static_cast<bool>(embed_dev_) && tau_ <= 0.f && !record_confs_; }
     void draft_async(uint32_t anchor, uint32_t pos, int want, uint32_t * dst_block_dev0, uint32_t * dst_block_dev1,
                      uint32_t * h_drafts_out, const EmbedFn & embed, const HeadFn & head,
                      uint32_t * d_drafts_map0 = nullptr, uint32_t * d_block_sysmem_map0 = nullptr);

@@ -11,6 +11,7 @@
 #include "int8_gemm.cuh"
 #include "layer_split.hpp"
 #include "muse_arch.hpp"
+#include "muse_continuation.hpp"
 #include "muse_kernels.cuh"
 #include "muse_vmm_kv.hpp"
 #include "nvfp4_dense_mma.cuh"
@@ -99,6 +100,18 @@ struct LayerWeights {
     Buf ffn_norm, ffn_post_norm;
 };
 
+// Pinned host copy of a slot's K/V ring, made when `saved_at` positions had been written (0: none).
+struct HostWindow {
+    char * p = nullptr;
+    size_t n = 0;
+    uint32_t saved_at = 0;
+    HostWindow() = default;
+    ~HostWindow();
+    HostWindow(HostWindow && o) noexcept : p(std::exchange(o.p, nullptr)), n(std::exchange(o.n, 0)), saved_at(o.saved_at) {}
+    HostWindow & operator=(HostWindow &&) = delete;
+    bool reserve(size_t bytes);
+};
+
 struct PendingImage {
     uint32_t at = 0;
     uint32_t nx = 0;
@@ -183,6 +196,11 @@ struct MuseEngine final : Engine {
 
     bool split_layers_ = false;
     bool split_tp_ = false;
+    int embed_host_opt_ = -1;     // -1: auto, 0: GPU VRAM, 1: mapped host RAM
+    bool embed_on_host_ = false;
+    void * h_embd_ = nullptr;
+    size_t embd_host_bytes_ = 0;
+    size_t embd_vram_bytes_ = 0;
     bool tp_mode_ = false;
     bool p2p_uva_ = false;
     bool fast_greedy_head_ = false;
@@ -201,10 +219,13 @@ struct MuseEngine final : Engine {
     Buf tokens_;
     Buf xf_, logits_, vlog_;
     Buf amax_, amax_v_, amax_i_, verify_amax_;
+    Buf top16_v_, top16_i_, top16_scr_;
     int * h_pos_ = nullptr;
     uint32_t * h_tokens_ = nullptr;
     uint32_t * h_amax_ = nullptr;
     uint32_t * h_verify_amax_ = nullptr;
+    float * h_top16_v_ = nullptr;
+    uint32_t * h_top16_i_ = nullptr;
     uint32_t * d_verify_amax_map_ = nullptr;
     bool verify_amax_mapped_ready_ = false;
     bool tree_verify_ = false;
@@ -228,6 +249,7 @@ struct MuseEngine final : Engine {
     bool host_stage_busy_ = false;
     std::string kernels_tag_;
     int continuation_ = 0;
+    bool prompt_cache_ = false;
     struct Gen {
         uint32_t tok = 0, pos = 0, count = 0;
         std::vector<uint32_t> out;
@@ -244,6 +266,8 @@ struct MuseEngine final : Engine {
         std::vector<uint32_t> held_seq;
         size_t held_plen = 0;
         uint32_t cont_committed = 0;
+        uint32_t turn_end = 0;  // --prompt-cache: length of the prompt the running or last answer followed (0: not kept)
+        HostWindow model_window, drafter_window;
         Gen gen;
         SamplingParams sp;
         bool ignore_eos = false;
@@ -294,11 +318,13 @@ struct MuseEngine final : Engine {
     MuseEngine(const std::string & path, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
-               const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1);
+               const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
+               int embed_host = -1);
     MuseEngine(const GgufFile & f, const std::string & tokpath, uint32_t ctx,
                const std::string & draft = {}, const std::string & kv_format = {},
                bool split_layers = false, const std::vector<uint32_t> & split_at = {},
-               const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1);
+               const std::vector<int> & device_override = {}, bool split_tp = false, int slots = 1,
+               int embed_host = -1);
     ~MuseEngine() override;
 
     void init_from_gguf(const GgufFile & f, const std::string & draft = {});
@@ -325,12 +351,23 @@ struct MuseEngine final : Engine {
     void ensure_slot_kv(int s, uint32_t end_pos);
     void shrink_slot_kv(int s, uint32_t keep_pos);
     void cleanup_cuda();
+    // follow-up turns (muse_turns.cpp)
+    MuseRingState model_ring(const SlotState & st) const;
+    MuseRingState drafter_ring(const SlotState & st) const;
+    MuseTurnReuse turn_reuse(const SlotState & st, const std::vector<uint32_t> & prompt) const;
+    void begin_turn(SlotState & st, uint32_t prompt_len);
+    void keep_turn_end(int slot, uint32_t written, uint32_t next);  // before a step to `next`: copy a ring it could take the prompt's end from
+    void return_to_turn_end(int slot, const MuseTurnReuse & plan);
+    void copy_model_window(SlotState & st, bool to_host);
+    template <class Fn> void for_each_ring_plane(SlotState & st, Fn && fn);
     const void * put_raw(const void * h, size_t bytes);
+    void * alloc_host_embed(size_t bytes);
+    const void * host_embed_dev_ptr() const;
     Upload uploader();
     Buf upload_norm(const GgufFile & f, const std::string & name);
     Mat load_matrix_raw(uint32_t type, const std::vector<char> & raw, int rows, int cols, const std::string & name);
     Mat load_matrix(const GgufFile & f, const std::string & name, int rows, int cols);
-    Mat load_embed(const GgufFile & f);
+    void load_token_embed(const GgufFile & f, bool tp_mode);
     void load(const GgufFile & f);
     void allocate();
 
@@ -350,8 +387,10 @@ struct MuseEngine final : Engine {
     void forward_batched(const uint32_t * ids, int total_n, const std::vector<BatchSeg> & segs);
     void run(const uint32_t * ids, int n, uint32_t pos, bool head);
     uint32_t read_greedy_amax();
-    uint32_t pick_host_logits(SlotState & st, const float * h, const std::vector<uint32_t> & recent);
-    uint32_t pick(const std::vector<uint32_t> & recent);
+    uint32_t pick_host_logits(SlotState & st, const float * h, const std::vector<uint32_t> & recent, uint32_t sample_pos);
+    uint32_t pick_top16(const SlotState & st, int row, const std::vector<uint32_t> & recent, uint32_t sample_pos) const;
+    uint32_t pick(const std::vector<uint32_t> & recent, uint32_t sample_pos);
+    void read_verify_top16(int n);
 
     // Chunk-image injection seam for M2 muse_input.cpp.
     bool has_active_images_in_range(uint32_t pos, int n) const;
@@ -370,6 +409,8 @@ struct MuseEngine final : Engine {
     void set_ignore_eos(bool on) override { sl().ignore_eos = on; }
     void set_tree(bool on) override;
     void set_continuation(int phase) override;
+    void set_prompt_cache(bool on) override;
+    bool prompt_cache_enabled() const override { return prompt_cache_; }
     void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override;
     void set_penalties(float repeat, float frequency) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override;
@@ -399,6 +440,9 @@ struct MuseEngine final : Engine {
     uint32_t context() const override { return context_; }
     size_t kv_token_bytes() const override;
     size_t kv_device_bytes() const override { return kv_total_bytes_; }
+    // Single-table host-RAM / per-GPU VRAM embedding size (head offload is not wired on Muse).
+    size_t host_placed_bytes(bool head) const override { return head ? 0u : embd_host_bytes_; }
+    size_t host_placeable_bytes(bool head) const override { return head ? 0u : embd_vram_bytes_; }
     // KV bytes the format and context call for (logical plane sizes), independent of VMM rounding and what is mapped now
     size_t kv_planned_bytes() const { return kv_planned_bytes_; }
 };
@@ -409,6 +453,6 @@ std::unique_ptr<Engine> make_muse_engine_gguf(const GgufFile & f, const std::str
                                               const std::string & draft = {}, const std::string & kv_format = {},
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                               const std::vector<int> & device_override = {}, bool split_tp = false,
-                                              int slots = 1);
+                                              int slots = 1, int embed_host = -1);
 
 }  // namespace tqllm

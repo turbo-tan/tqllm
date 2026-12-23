@@ -211,7 +211,8 @@ add_executable(test-cpu-iq tests/cpu_iq.cpp $<TARGET_OBJECTS:tqllm-cpu-experts-h
 target_include_directories(test-cpu-iq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 add_test(NAME cpu-iq COMMAND test-cpu-iq)
 set_tests_properties(cpu-iq PROPERTIES LABELS cpu)
-add_executable(test-host-tier-cpu-exec tests/host_tier_cpu_exec.cpp src/experts/host_tier_cpu_exec.cpp src/experts/cpu_x3.cpp $<TARGET_OBJECTS:tqllm-cpu-experts-host>)
+add_executable(test-host-tier-cpu-exec tests/host_tier_cpu_exec.cpp src/experts/host_tier_cpu_exec.cpp src/experts/host_tier_speeds.cpp
+  src/experts/cpu_x3.cpp ${TQLLM_OS_SOURCE} $<TARGET_OBJECTS:tqllm-cpu-experts-host>)
 target_include_directories(test-host-tier-cpu-exec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 target_link_libraries(test-host-tier-cpu-exec PRIVATE Threads::Threads)
 add_test(NAME host-tier-cpu-exec COMMAND test-host-tier-cpu-exec)
@@ -461,6 +462,10 @@ if(BUILD_TESTING)
   add_executable(test-ds41-route-trace tests/ds41_route_trace.cpp ${TQLLM_DS41_TRACE})
   add_test(NAME ds41-route-replay COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ds41_route_replay.py
     $<TARGET_FILE:test-ds41-route-trace>)
+  add_executable(test-routed-work tests/routed_work.cpp)
+  target_include_directories(test-routed-work PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  add_test(NAME routed-work COMMAND test-routed-work)
+  set_tests_properties(routed-work PROPERTIES LABELS cpu)
   add_executable(test-prefill-windows tests/prefill_windows.cpp)
   add_test(NAME prefill-windows COMMAND test-prefill-windows)
   set_tests_properties(prefill-windows PROPERTIES LABELS cpu)
@@ -545,7 +550,8 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
     src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp
     src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_x3.cpp
-    src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/moe_cpu_pool.cpp
+    src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/host_tier_speeds.cpp
+    src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu
     src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu
     src/models/qwen/qwen4exp/qwen4exp_volta.cu src/models/qwen/qwen4exp/qwen4exp_tree.cu
@@ -588,7 +594,7 @@ if(TQLLM_CUDA)
   endif()
   if(TQLLM_MODEL_MUSE)
     target_sources(tqllm PRIVATE
-      src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_spec.cpp
+      src/models/muse/glimmer/muse_engine.cpp src/models/muse/glimmer/muse_spec.cpp src/models/muse/glimmer/muse_turns.cpp
       src/models/muse/glimmer/muse_multigpu.cpp src/models/muse/glimmer/muse_tp.cpp
       src/models/muse/glimmer/muse_kernels.cu src/models/muse/glimmer/muse_tp_kernels.cu
       src/models/muse/glimmer/muse_kv_quant.cu)
@@ -875,7 +881,7 @@ if(TQLLM_CUDA)
   add_test(NAME nemotron-h-kernels COMMAND test-nemotron-h-kernels)
   set_tests_properties(nemotron-h-kernels PROPERTIES LABELS gpu SKIP_RETURN_CODE 77)
   set_tests_properties(nanbeige-gpu PROPERTIES SKIP_RETURN_CODE 77)
-  add_executable(test-muse-gpu tests/muse_gpu.cu tests/muse_tree_gpu.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
+  add_executable(test-muse-gpu tests/muse_gpu.cu tests/muse_tree_gpu.cu tests/muse_sampled_spec.cu tests/muse_turns.cu src/models/muse/glimmer/muse_cpu.cpp)  # Muse Glimmer GPU engine vs CPU reference
   target_include_directories(test-muse-gpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/engine ${CMAKE_CURRENT_SOURCE_DIR}/src/models/muse/glimmer)
   target_link_libraries(test-muse-gpu PRIVATE tqllm CUDA::cudart CUDA::cuda_driver)
   add_test(NAME muse-gpu COMMAND test-muse-gpu)
@@ -966,6 +972,10 @@ if(TQLLM_CUDA)
   target_include_directories(test-tile-device PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-tile-device PRIVATE tqllm CUDA::cudart)
   add_test(NAME tile_device COMMAND test-tile-device)
+  add_executable(test-host-staging tests/host_staging.cpp)  # copy fences, pinned blocks and striped copies of the prompt passes
+  target_include_directories(test-host-staging PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(test-host-staging PRIVATE CUDA::cudart)
+  add_test(NAME host_staging COMMAND test-host-staging)
   add_executable(test-scatter-copy tests/scatter_copy.cu)  # scatter_copy == one cudaMemcpy per item, bytes (Flash-Next rollback saves)
   target_include_directories(test-scatter-copy PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(test-scatter-copy PRIVATE tqllm CUDA::cudart)

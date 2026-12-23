@@ -84,6 +84,7 @@ struct MixedExpertCache::State {
     // largest count that fits but never below its floor, instead of evicting other layers' whole banks (a long prompt's
     // attention state left two layers without room: each step their bank evicted another layer's, 67 -> 4.9 tok/s).
     std::vector<int> layer_target, layer_floor; size_t tier_keep = size_t(256) << 20;
+    size_t build_keep = 0;  // set_build_keep: what a new bank leaves free while other banks can make room
     std::vector<int> layer_plan;  // the targets set_layer_tiers set (shrink_to_free lowers layer_target for one request's state)
     std::vector<char> planned;  // plan_slots sized the layer's next bank: prepare builds it at that size (no second decision)
     size_t slot_bytes(int layer) const {
@@ -721,7 +722,12 @@ struct MixedExpertCache::State {
         // + a tail: the MMQ kernels read the last row up to a multiple of 512 columns (ggml pads quantized matrices so).
         // The device can be fuller than at start-up (a long context's attention state): a failed allocation evicts a bank
         // the same way and tries again, so the bank count follows the free memory instead of failing the request
-        cudaError_t e = cudaMalloc(&p, bytes + padding);
+        const auto take = [&] {
+            const bool other = std::any_of(banks.begin(), banks.end(), [&](const auto & b) { return b.first != protect; });
+            if (build_keep && bank_makes_room(tqllm::device_free_bytes(), bytes + padding, build_keep, other)) return cudaErrorMemoryAllocation;
+            return cudaMalloc(&p, bytes + padding);
+        };
+        cudaError_t e = take();
         while (e == cudaErrorMemoryAllocation) {
             cudaGetLastError();
             auto victim = banks.end();
@@ -732,7 +738,7 @@ struct MixedExpertCache::State {
             if (active == victim->first) active = -1;
             if (tqllm::debug_on("mem") && counters.drops_oom < 8) {
                 size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);
-                std::fprintf(stderr, "CACHE oom: %.1f MB for layer %d failed with %.0f MB free, dropping layer %d's bank\n",
+                std::fprintf(stderr, "CACHE oom: %.1f MB for layer %d do not fit with %.0f MB free, dropping layer %d's bank\n",
                              bytes / 1048576.0, protect, fr / 1048576.0, victim->first);
             }
             if (tier && !tier_prefetch) {
@@ -740,7 +746,7 @@ struct MixedExpertCache::State {
                 else restore_bank_host_tier(victim->first, *victim->second);
             }
             ++counters.bank_drops; ++counters.drops_oom; banks.erase(victim);
-            e = cudaMalloc(&p, bytes + padding);
+            e = take();
         }
         if (e != cudaSuccess) {
             cudaGetLastError(); size_t fr = 0, tot = 0; cudaMemGetInfo(&fr, &tot);

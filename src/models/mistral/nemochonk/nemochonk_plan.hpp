@@ -114,6 +114,23 @@ inline NemoChonkDenseQuant nemochonk_resolve_dense_quant(const std::string & mod
     return NemoChonkDenseQuant::Off;
 }
 
+// What one rank of a layer split brings to the choice: memory left for weights, and the formats its GPU has kernels for.
+struct NemoChonkRankMemory { uint64_t room = 0; uint32_t mxfp8_native = 0, nvfp4_native = 0; };
+
+// One format for all ranks of a split, from the same facts on every rank: "auto" on each GPU's own free memory could
+// give the layers of one model two formats. A format is native only when every GPU has it. `need`: the weights unquantized.
+inline NemoChonkDenseQuant nemochonk_resolve_split_dense_quant(const std::string & mode, const std::vector<NemoChonkRankMemory> & ranks,
+                                                               uint64_t need) noexcept {
+    uint64_t room = 0;
+    bool mxfp8 = !ranks.empty(), nvfp4 = !ranks.empty();
+    for (const auto & r : ranks) {
+        room += r.room;
+        mxfp8 = mxfp8 && r.mxfp8_native;
+        nvfp4 = nvfp4 && r.nvfp4_native;
+    }
+    return nemochonk_resolve_dense_quant(mode, mxfp8, nvfp4, room < need);
+}
+
 inline bool nemochonk_role_is_dense_quant_sensitive(NemoChonkRole role) noexcept {
     return role == NemoChonkRole::FfnGateInp || role == NemoChonkRole::SsmAlpha ||
            role == NemoChonkRole::SsmBeta || role == NemoChonkRole::IdxAttnK ||

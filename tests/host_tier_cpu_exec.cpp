@@ -1,12 +1,16 @@
 #include "host_tier_cpu_exec.hpp"
 #include "cpu_iq.hpp"
 #include "gguf.hpp"
+#include "host_tier_speeds.hpp"
+#include "os_file.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -577,6 +581,37 @@ void test_heterogeneous_bank_formats() {
             }
         }
     }
+}
+
+// The CPU / GPU split of a prompt follows these speeds and picks the output bits: a second start must read the same values.
+void test_speeds_are_measured_once() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("tqllm-speeds-" + std::to_string(os::process_id()));
+    fs::create_directories(dir);
+    const fs::path model = dir / "model.gguf";
+
+    constexpr int H = 512, F = 256;
+    const size_t gu = size_t(cpu::kq_row_bytes(GGML_Q8_0, H)) * size_t(F), dn = size_t(cpu::kq_row_bytes(GGML_Q8_0, F)) * size_t(H);
+    const HostTierCpuLayerDesc q8{GGML_Q8_0, GGML_Q8_0, GGML_Q8_0, {gu, 0, gu, 0, dn, 0}, 0.0f};
+    std::ofstream(model) << std::string(5 * gu, 'x');
+    HostTierCpuExec exec(H, F, 2);
+    int measured = 0;
+    const auto start = [&](const char * gpu, HostTierCpuExec * cpu) {
+        SpeedStore store(dir / "speeds", gpu, 2);
+        return host_tier_speeds(store, cpu, {q8, q8, q8}, {1, 0, 1}, {gu, gu, gu}, model.string(), [&] { return 20.0 + ++measured / 3.0; });
+    };
+    const auto a = start("card A", &exec), b = start("card A", &exec);
+    check(measured == 1, "the second start does not measure again");
+    check(a.pcie_gbps == b.pcie_gbps && a.ddr_gbps == b.ddr_gbps && a.disk_gbps == b.disk_gbps && a.cpu_gbps == b.cpu_gbps,
+          "the second start reads the same speeds, bit for bit");
+    check(a.disk_gbps > 0.0 && a.eligible == 2 && a.cost.size() == 3 && a.cost[0].valid() && !a.cost[1].valid(),
+          "disk speed measured, CPU timings for the eligible layers only");
+    for (size_t l = 0; l < 3; ++l)
+        check(a.cost[l].pass_ms == b.cost[l].pass_ms && a.cost[l].tok_ms == b.cost[l].tok_ms, "same CPU timing after a restart");
+    check(start("card B", &exec).pcie_gbps != a.pcie_gbps && measured == 2, "another GPU has its own values");
+    check(start("card A", nullptr).pcie_gbps == a.pcie_gbps && measured == 2, "without a CPU lane: PCIe and disk from the store");
+    check(measure_disk_gbps((dir / "missing").string(), gu) == 0.0, "no file: unknown disk speed");
+    fs::remove_all(dir);
 }
 
 void test_calibrate() {
@@ -1444,6 +1479,7 @@ int main() try {
     test_q8_multithread();
     test_heterogeneous_bank_formats();
     test_calibrate();
+    test_speeds_are_measured_once();
     test_clamped_relu_sqr_down_col_major();
     test_x3_clamped_relu_sqr();
     test_x3_padded_mixed_widths();

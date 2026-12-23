@@ -101,8 +101,9 @@ struct EngineOptions {
     long dense_cache_mb = -1;     // --dense-cache-mb N: FP16 dense weight images reused by a chunk's sub-chunks (600; 0 off)
     std::string prefill_borrow;   // --prefill-borrow auto|all|N: expert banks released for a long prompt (auto: the fewest the plan needs)
     // memory placement; the fit (Model) sets them when the device is short
-    bool embed_host = false;   // token embeddings in host memory
-    bool head_host = false;    // int8 LM head in host memory
+    bool embed_host = false;      // token embeddings in host memory
+    bool embed_host_set = false;  // --embed-host was passed explicitly (on or off)
+    bool head_host = false;       // int8 LM head in host memory
     bool gdn_state_f16 = false;  // --gdn-state f16: Gated DeltaNet recurrent state stored as FP16 (half the bytes, not exact)
     int gemm_rows = 0;         // prefill FP16 weight blocks of this many rows (0: whole matrices)
     int n_cpu_moe = 0;         // -ncmoe N: MoE expert weights of the first N layers in pinned host memory

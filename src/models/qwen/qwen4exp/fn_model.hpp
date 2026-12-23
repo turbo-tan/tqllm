@@ -17,7 +17,7 @@
 #include <condition_variable>
 #include <set>
 #include <thread>
-struct PinnedInts { int * p = nullptr; size_t n = 0; void need(size_t k) { if (k > n) { if (p) cudaFreeHost(p); ck(cudaMallocHost(reinterpret_cast<void **>(&p), k * sizeof(int))); n = k; } } };
+using PinnedInts = tqllm::PinnedArray<int>;
 inline double g_host_ms[3];  // decode host time blocked in: routed ids D2H, cache prepare, prefetch issue
 void release_decode_graphs(uint64_t owner);  // fn_layer_forward.cpp: a finished model's decode graphs
 bool is_decode_graphs_disabled(uint64_t owner);  // fn_layer_forward.cpp: OOM-disabled state
@@ -139,17 +139,21 @@ struct DecodeModel {
             a.v->set_share(rows * v_row, len * v_row);
         }
     }
-    // What one more K/V row on the device costs across this sequence's VMM buffers (K and V of every attention layer and
-    // the MTP layer), and what their page rounding can add (one page each)
-    void kv_row_cost(size_t & row_bytes, size_t & round_bytes) const {
-        row_bytes = round_bytes = 0;
+    // Every VMM K/V buffer of this sequence (K and V of each attention layer and the MTP layer), and what their page
+    // rounding can add (one page each)
+    std::vector<tqllm::flashnext::KvHeld> kv_held(size_t & round_bytes) const {
+        std::vector<tqllm::flashnext::KvHeld> bufs;
+        round_bytes = 0;
         for (size_t l = 0; l <= att.size(); ++l) {
             const auto & a = l < att.size() ? att[l] : mtp_att;
             const int cap = kv_cap(a, cp.rt.kv_capacity);
             if (!a.k || !a.v || !a.k->vmm || cap <= 0) continue;
-            row_bytes += a.k->bytes / size_t(cap) + a.v->bytes / size_t(cap);
-            round_bytes += a.k->page + a.v->page;
+            for (const KvBuf * b : {a.k.get(), a.v.get()}) {
+                bufs.push_back({b->bytes / size_t(cap), b->device_bytes()});
+                round_bytes += b->page;
+            }
         }
+        return bufs;
     }
     // Every layer with a K/V page on the host gets its gather before the bank refill takes the free memory (decode reads
     // through it). The unwritten tail of a VMM buffer starts on the host, so a prompt below TQFN_KV_HOST_KEEP, which
@@ -764,21 +768,20 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     struct PrefillStage {
         int K = 0; size_t half_bytes = 0; char * half[2] = {nullptr, nullptr};
         cudaStream_t copy = nullptr; cudaEvent_t ready[2] = {}, done[2] = {};
-        int * idx_host = nullptr; size_t idx_cap = 0;
-        int * ids_host = nullptr; size_t ids_cap = 0;
+        PinnedInts idx_host, ids_host;
         const MixedExpertCache * cache = nullptr; int layer = -1; std::vector<int> plan; int issued = 0;  // copies queued ahead
         double copy_bytes = 0;
         // experts read from the GGUF on demand: the routed experts the host tier lacks are read into this pinned ring (one
         // half per staging half), so a prompt's stream never evicts the tier
-        char * ring[2] = {nullptr, nullptr}; size_t ring_bytes = 0;
+        tqllm::StagedBlock<char> ring[2];
+        size_t ring_half_bytes() const { return std::min(ring[0].host.size(), ring[1].host.size()); }
         int half0 = 0;  // layer-outer prefill: one group per layer, the layers alternate halves (layer & 1)
         // layer-outer prefill: the next layer's experts the tier lacks are read into its ring half on a thread while this
         // layer computes (pre_read[e]: expert e is in the ring)
         std::future<void> pre; int pre_layer = -1; std::vector<char> pre_read;
         // layer-outer (step_outer): ring half layer & 1 holds every streamed expert of ring_layer read so far (ring_have, by
         // expert id), so later chunks of the layer upload them again from RAM instead of the drive
-        bool outer = false; int ring_layer = -1; std::vector<char> ring_have; cudaEvent_t ring_ev[2] = {};
-        char * bounce[2] = {nullptr, nullptr}; size_t bounce_bytes = 0;  // pinned host blocks per half: experts read on demand (rt.expert_blocks)
+        bool outer = false; int ring_layer = -1; std::vector<char> ring_have;
         const std::function<void(int, const int *, size_t, char *, size_t)> * blocks = nullptr;  // rt.expert_blocks of the running prefill
     };
     static PrefillStage & stage() { static PrefillStage st; return st; }

@@ -4,10 +4,12 @@
 
 #include "debug.hpp"
 #include "dequant.hpp"
+#include "auto_drafter.hpp"
 #include "device_caps.hpp"
 #include "device_free.hpp"
 #include "device_free_cuda.hpp"
 #include "expert_bank_plan.hpp"
+#include "host_tier_speeds.hpp"
 #include "os_file.hpp"
 #include "quant_kernels.cuh"
 #include "stacked_experts.hpp"
@@ -202,7 +204,6 @@ Ds41Cuda::Ds41Cuda(const GgufFile &g, Ds41Config config, uint32_t ctx, LayerRang
     make_stream(miss_stream, "creating expert miss CUDA stream");
     make_event(route_ev, "creating router CUDA event");
     make_event(pos_ev, "creating decode position CUDA event");
-    make_event(rows_done, "creating prefill row upload event");
     if (tp) {
         cudaEvent_t ev = nullptr;
         ds41_check(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming | cudaEventBlockingSync),
@@ -692,6 +693,7 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             if (mmq_id >= 0 && tqllm_cuda::mmq_supports(mmq_id, cols)) any_mmq = true;
             const int bpb = tqllm_cuda::tiled_block_bytes(wf->expert_kernel_id());
             if (bpb <= 0 || (rows % 16) != 0 || (cols % 128) != 0) all_banked_tileable = false;
+            experts_file = t.file.empty() ? g.path : t.file;
             const MappedGguf *mapping = nullptr;
             std::shared_ptr<os::ReadFile> raw_file;
             std::function<std::vector<char>(uint64_t)> make_slice;
@@ -1077,7 +1079,6 @@ void Ds41Cuda::setup_experts(const GgufFile &g, size_t budget, size_t keep_free)
             cpu_x_f32.resize(max_cpu_tok * size_t(cfg.hidden));
             cpu_exec = std::make_unique<HostTierCpuExec>(cfg.hidden, cfg.ff_exp, cpu_threads);
             cpu_lane_scratch_bytes = max_slot_b > 0 ? bank->init_transient_scratch(kTransientScratchSlots, max_slot_b) : 0;
-            cpu_lane_eligible_count = n_cpu_layers;
             cpu_lane_calibrated = false;
             // Calibration (PCIe H2D, host DDR streaming BW, and cold-RAM CPU kernel timing)
             // runs inside fit_host_tier(), which builtin_cuda serializes one rank at a time so concurrent
@@ -1093,39 +1094,19 @@ void Ds41Cuda::calibrate_cpu_lane_once() {
     if (cpu_lane_calibrated || !cpu_exec) return;
     cpu_lane_calibrated = true;
 
-    // 1) Measure actual pinned-host -> device PCIe H2D link speed (~15 ms on discrete GPUs).
-    pcie_h2d_gbps = measure_pcie_h2d_gbps(miss_stream ? miss_stream.get() : s());
-
-    // 2) Measure sustained host DDR streaming read bandwidth (~5 ms).
-    host_ddr_gbps = cpu_exec->measure_ddr_gbps();
-
-    // 3) Cold-RAM per-class CPU kernel calibration (~10 ms/class).
-    using CalKey = std::tuple<uint32_t, uint32_t, uint32_t, size_t, size_t, size_t, size_t, size_t, size_t>;
-    std::map<CalKey, HostTierCpuTiming> cal_cache;
-    double cpu_bw_sum = 0.0;
-    int cpu_bw_n = 0;
-    for (size_t ll = 0; ll < local.size(); ++ll) {
-        if (!layer_cpu_eligible[ll]) continue;
-        const auto &d = layer_cpu_desc[ll];
-        const CalKey key{d.gate_type, d.up_type, d.down_type,
-                         d.piece[0], d.piece[1], d.piece[2], d.piece[3], d.piece[4], d.piece[5]};
-        auto it = cal_cache.find(key);
-        if (it == cal_cache.end()) {
-            const HostTierCpuTiming tm = cpu_exec->calibrate(d);
-            it = cal_cache.emplace(key, tm).first;
-        }
-        layer_cpu_cost[ll] = it->second;
-        if (it->second.valid() && layer_slot_bytes[ll] > 0) {
-            cpu_bw_sum += double(layer_slot_bytes[ll]) / (it->second.estimate_ms(1) * 1.0e6);
-            ++cpu_bw_n;
-        }
-    }
-    cpu_exec->park();
+    SpeedStore store(auto_drafter_cache() / "speeds", gpu_identity(), cpu_exec->threads());
+    cudaStream_t ps = miss_stream ? miss_stream.get() : s();
+    const HostTierSpeeds sp = host_tier_speeds(store, cpu_exec.get(), layer_cpu_desc, layer_cpu_eligible, layer_slot_bytes,
+                                               experts_file, [&] { return measure_pcie_h2d_gbps(ps); });
+    pcie_h2d_gbps = sp.pcie_gbps;
+    host_ddr_gbps = sp.ddr_gbps;
+    disk_gbps = sp.disk_gbps;
+    layer_cpu_cost = sp.cost;
     drip_bw_bpus = pcie_h2d_gbps * 1000.0;
-    const double avg_cpu_gbps = cpu_bw_n > 0 ? (cpu_bw_sum / double(cpu_bw_n)) : 0.0;
-    std::fprintf(stderr, "deepseek41: layers %d..%d, host-tier CPU lane calibrated (%d/%zu layers, %d threads, %.1f MiB GPU scratch, %.1f GB/s PCIe, %.1f GB/s DDR, %.1f GB/s CPU)\n",
-                 lo, hi - 1, cpu_lane_eligible_count, local.size(), cpu_exec->threads(),
-                 double(cpu_lane_scratch_bytes) / double(size_t(1) << 20), pcie_h2d_gbps, host_ddr_gbps, avg_cpu_gbps);
+    std::fprintf(stderr, "deepseek41: layers %d..%d, host-tier CPU lane calibrated (%d/%zu layers, %d threads, %.1f MiB GPU scratch, "
+                 "%.1f GB/s PCIe, %.1f GB/s DDR, %.1f GB/s disk, %.1f GB/s CPU)\n",
+                 lo, hi - 1, sp.eligible, local.size(), cpu_exec->threads(), double(cpu_lane_scratch_bytes) / double(size_t(1) << 20),
+                 pcie_h2d_gbps, host_ddr_gbps, disk_gbps, sp.cpu_gbps);
 }
 
 int Ds41Cuda::host_tier_layer_max_miss(int local_layer) const {

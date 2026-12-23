@@ -5,15 +5,29 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 
 ## Unreleased
 
+### New
+- **Muse-Glimmer-1.5:** enable DFlash2 speculative decoding for temperature-sampled generation (linear, tree, and multi-slot batched); a fixed seed now gives different sampled text than 3.7.0 (#353).
+- **Muse-Glimmer-1.5: `--embed-host on|off` keeps the token embedding table in system RAM** (#358), freeing ~1.4 GB of VRAM on TQ files (`Q8_0`) and ~2.7 GB on BF16/GSQ-RCO files (per GPU under `--split tp`). Enabled automatically on discrete GPUs when VRAM is tight (skipped on unified memory and when `-fit off` is set), and works with the DFlash2 drafter, vision (`--mmproj`), `--np > 1`, `--split layer`, and `--split tp`. RTX 3090, TQ_L (`8K` context, 4,746-token prompt, greedy): plain `-1,362 MiB` VRAM, decode 49.5 -> 49.6 tok/s, prefill 2,778 -> 2,764 tok/s; with Q8_0 DFlash2 tree `-744 MiB` net VRAM (freed VRAM doubles the INT8 prefill buffer from 1024 to 2048 rows), decode 93.4 -> 93.2 tok/s, prefill 2,486 -> 2,705 tok/s; 2x RTX 3090 `--split tp` `-1,362 MiB` per GPU (`-2,724 MiB` total). Greedy text is identical in all modes.
+
 ### Fixed
+- **Qwen4-35B: the first long prompt could run out of memory** on a card with about 16 GB free (#410). Before the last few tokens of the prompt the expert banks filled the card, and the next buffer found no room. They now leave a reserve.
+- **Muse-Glimmer-1.5: `--prompt-cache on` works with long answers and with a drafter** (#383). The option had no effect there, so every follow-up turn read the whole chat again. Now only the new tokens are read. When an answer is long enough to overwrite the end of the prompt, that part is copied to RAM once and brought back for the next turn.
+- **NemoChonk with `--split layer` and `--dense-quant auto`:** all GPUs get the same format, chosen from the free memory of all of them (#371). Before, each GPU chose from its own, so two RTX 50 or DGX Spark GPUs with different free memory could end up with `fp8` and `nvfp4` in one model.
+- **Qwen4-35B: the next message of a chat could run out of memory** on a 24 GB card. A resumed prompt starts with the few tokens that end the kept message; they rebuilt every expert bank that had just been lent, and the MTP layer found no
+  room. Seen with 2.9K tokens kept and 18.2K new ones, with the default drafter and with `--drafter mtp`.
+- **Qwen4-35B with `--prompt-cache off` and DFlash2:** a request of about 2K to 4K tokens failed with "QSA indexer tree dpos: invalid query batch". With MTP such a request ran, but its greedy text could differ from
+  the one the same prompt gives in a longer request. It is the same text now.
 - **Flash-Next: a growing conversation keeps its K/V on the GPU** (#267, #370; thanks @Biblejustin for the measurements that found it). When a turn made the conversation's K/V buffer larger, its GPU limit stayed at the old size, so old rows
   went to host memory and the prompt read them over PCIe. RTX 5060 Ti 16 GB, a 45.2K-token conversation: 6.95 s to the first token of the resumed turn, before 10.85 s. The text is the same.
 - **Qwen4-35B with `--mmproj`:** image requests work again without extra options. The server attached its default DFlash2 drafter, which does not run with images, so each image request ended in an error 500. With a vision encoder the model's own MTP head drafts now; before, `--drafter mtp` was the way around it. `--drafter dflash2` still picks the DFlash2 drafter, and the server then says that image requests are refused.
 - **Qwen4 / Flash-Next on small cards, long growing conversations:** K/V that comes back from host memory for a resumed turn is counted in full (#398). It was counted only up to the K/V buffer's GPU share, so turns of 91K to 122K tokens on a 16 GB RTX 5080 stopped with `out of memory`, or read K/V over PCIe although the GPU had room. The text is the same.
 - **Muse-Glimmer-1.5 on V100 (`sm_70`):** align split-K attention tiles to 32-token boundaries and use the same Tensor-Core dispatch for single-token decode and multi-token verify, so V100 greedy output with `--drafter` matches plain decoding (V100 greedy text can change, with and without the drafter) (#354).
 - **Qwen4 / Flash-Next:** the chunk grid of chat prompts no longer changes after the first long prompt, so a resumed turn does not read a short extra chunk (#271).
+- **Qwen4 / Flash-Next, `--turn-chunks fast`:** the selection block is planned together with the chunk that is read. Before, it came from the turn grid's plan, and the pair could need more memory than the card has (#400).
 - **`--vram-budget` works in every CUDA engine.** Before, only NemoChonk without `--split layer` kept to it, and a conversation that grew could pass it; the other engines took the option without a word and ignored it. Now every engine
   plans inside what the option leaves, a longer NemoChonk K/V takes the room from the experts, and a context that does not fit is made smaller, as on a card that is full.
+- **DeepSeek V4.1: the same greedy text after a restart** (Refs #395). The split of experts between CPU and GPU used speeds measured again at every start, and the two round differently. The speeds are now measured once per machine and
+  kept in `~/.cache/tqllm/speeds/`, for NemoChonk too. NemoChonk 422B can still change its text when experts are read from disk during the prompt: which ones are in RAM in time decides who computes them.
 - **Qwen4 / Flash-Next on small cards:** when the plan would cut the selection block of a large chunk to 512, the chunk grid of chat prompts takes one step less instead and keeps the whole block (#387). RTX 5080 16 GB with 12,032 MB of plan room, Qwen4-35B-A3B UD-IQ4_XS, 128K context: grid 24576 / block 2048, before 28672 / 512. Greedy text on such a card can change.
 
 ## 3.7.0 (2026-12-22)

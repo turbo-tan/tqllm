@@ -1944,9 +1944,8 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
 }  // namespace
 
 namespace tqllm {
-int run_muse15_bf16_np4_batch_cap_case(const std::filesystem::path & dir);
-int run_muse15_tree_verify_case(const std::filesystem::path & dir);
-int run_muse15_volta_splitk_tile_case();
+int run_muse15_extra_cases(const std::filesystem::path & dir, int dev_count);
+int run_muse15_sampled_spec_case(const std::filesystem::path & dir, int gpu_count);
 }  // namespace tqllm
 
 int main() {
@@ -1988,9 +1987,8 @@ int main() {
     fails += run_muse15_kv_and_multigpu_case(dir, count);
     fails += run_muse15_fq4_and_tp2_case(dir, count);
     fails += run_muse15_vmm_and_nvfp4_multislot_case(dir);
-    fails += run_muse15_bf16_np4_batch_cap_case(dir);
-    fails += run_muse15_tree_verify_case(dir);
-    fails += run_muse15_volta_splitk_tile_case();
+    fails += run_muse15_extra_cases(dir, count);
+    fails += run_muse15_sampled_spec_case(dir, count);
 
     std::printf("test-muse-gpu: %s\n", fails ? "FAIL" : "ALL PASS");
     return fails ? 1 : 0;

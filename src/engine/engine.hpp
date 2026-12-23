@@ -167,6 +167,7 @@ struct Engine {
     virtual const float * logits() const { return nullptr; }  // device, [vocab] FP32, valid after a sampling step
     virtual const float * verify_logits() const { return nullptr; }  // device, [n][vocab] FP32 of the last verify
     virtual void set_full_logits(bool) {}  // verify computes every logit (int8 head) instead of the two-stage top-16
+    virtual void set_prompt_cache(bool) {}  // --prompt-cache for engines that take it after loading
     virtual void set_tree(bool) {}  // --no-tree: disable speculative draft tree verification where supported
     // the full-vocabulary logits (FP32) the last spec_begin picked its first token from, copied to the host; false when the
     // engine does not have them (a shortlist head, or a drafter / MTP head ran after them). Engine thread, right after
@@ -214,11 +215,12 @@ std::unique_ptr<Engine> make_inkling2_engine(const std::string & dir, uint32_t c
 // Nanbeige4.x (HF folder, NanbeigeForCausalLM), src/models/nanbeige/nanbeige4; BF16, one slot
 std::unique_ptr<Engine> make_nanbeige_engine(const std::string & path, const std::string & tokenizer, uint32_t context);
 // Muse family (GGUF arch muse-glimmer / muse-spark), src/models/muse/glimmer; BF16/FP16/TQT/FQ4/NVFP4 dense path, --np slots
+// embed_host: -1 = auto (RAM when VRAM is short on discrete cards), 0 = GPU VRAM, 1 = mapped host RAM
 bool is_muse_gguf(const std::string & path);
 std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
                                          const std::string & draft = {}, const std::string & kv_format = {},
                                          bool split_layers = false, const std::vector<uint32_t> & split_at = {},
-                                         bool split_tp = false, int slots = 1);
+                                         bool split_tp = false, int slots = 1, int embed_host = -1);
 // tensor parallelism over linked boxes: world ranks, rank 0 at peer:port (rank 0 listens there for the others)
 struct TpConfig { int rank = 0, world = 1; std::string peer; int port = 29600; };
 // draft: a DFlash2 GGUF (-md); slots: --np; tp: tensor parallel over boxes (rank 0 serves, rank 1 runs glm-gpu --tp-rank 1)
