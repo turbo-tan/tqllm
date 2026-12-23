@@ -78,6 +78,16 @@ int main() {
                 bad_total += bad + bad16;
             }
             check(bad_total == 0, "linear " + mode + " N=" + std::to_string(n));
+            Qwen4Matrix nax_mat = mat;
+            if (qwen4_maybe_nax(nax_mat, true)) {
+                int bad_nax = 0;
+                for (int m : {2, 4, 7, 8, 12, 13, 15, 16, 24, 32}) {
+                    bad_nax += rows_differing([&](const mx::array& in) {return qwen4_linear(nax_mat, in);}, x, m);
+                    bad_nax += rows_differing([&](const mx::array& in) {return qwen4_linear_f16(nax_mat, in);}, x, m);
+                    bad_nax += rows_differing([&](const mx::array& in) {return qwen4_linear_bf16(nax_mat, in);}, x, m);
+                }
+                check(bad_nax == 0, "linear_nax " + mode + " N=" + std::to_string(n));
+            }
         }
     }
 

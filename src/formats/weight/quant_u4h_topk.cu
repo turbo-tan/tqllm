@@ -210,7 +210,8 @@ void launch_u4h_topk16_impl(const uint8_t * w, const __half2 * sm, const __half 
     auto * ci = reinterpret_cast<uint32_t *>(cv + size_t(std::min(16, ncols)) * nchunks * 16);
     for (int b = 0; b < ncols; b += 16) {
         const int nc = std::min(16, ncols - b);
-        launch_u4h_topk16_batch<FMT, DT>(w, sm, xh + size_t(b) * k, rows, k, nc, cv, ci, s);
+        if (nc > 8) launch_u4h_topk16_batch<FMT, DT, 4>(w, sm, xh + size_t(b) * k, rows, k, nc, cv, ci, s);
+        else launch_u4h_topk16_batch<FMT, DT>(w, sm, xh + size_t(b) * k, rows, k, nc, cv, ci, s);
         u4h_topk16_merge_k<16><<<nc, 256, 0, s>>>(cv, ci, nchunks * 16, vals + size_t(b) * 16, idx + size_t(b) * 16);
     }
 }
@@ -229,8 +230,12 @@ int launch_u4h_topk16_chunks_impl(const uint8_t * w, const __half2 * sm, const _
     if constexpr (FMT == 2 && DT) {
         if (env_mt == 1)
             launch_u4h_topk16_batch<FMT, DT, 1>(w, sm, xh, rows, k, ncols, cv, ci, s);
+        else if (ncols > 8 && env_mt != 2)
+            launch_u4h_topk16_batch<FMT, DT, 4>(w, sm, xh, rows, k, ncols, cv, ci, s);
         else
             launch_u4h_topk16_batch<FMT, DT, 2>(w, sm, xh, rows, k, ncols, cv, ci, s);
+    } else if (ncols > 8) {
+        launch_u4h_topk16_batch<FMT, DT, 4>(w, sm, xh, rows, k, ncols, cv, ci, s);
     } else {
         launch_u4h_topk16_batch<FMT, DT, 2>(w, sm, xh, rows, k, ncols, cv, ci, s);
     }

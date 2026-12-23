@@ -506,8 +506,10 @@ inline void attention_core(const Checkpoint & checkpoint, const float * input_p,
     auto & out = *out_d; struct Out { float * p; } projected{result};
     if (carry) {
         if (quant_kv) {
-            __nv_bfloat16 * dk = (carry->dense_k && pos < carry->dense_alloc_cap) ? carry->dense_k->p : nullptr;
-            __nv_bfloat16 * dv = (carry->dense_v && pos < carry->dense_alloc_cap) ? carry->dense_v->p : nullptr;
+            // a captured graph (d_pos) replays at other positions of its bucket, also at ones the copy holds: the kernel checks each row
+            const bool dense = d_pos || pos < carry->dense_alloc_cap;
+            __nv_bfloat16 * dk = carry->dense_k && dense ? carry->dense_k->p : nullptr;
+            __nv_bfloat16 * dv = carry->dense_v && dense ? carry->dense_v->p : nullptr;
             tqllm_cuda::qsa_quantize_kv(kb.p, vb.p, carry->k->p, carry->v->p, kvheads, dim, n, pos, k_kind, v_kind, nullptr, d_pos,
                                         dk, dv, carry->dense_alloc_cap);
         } else if (!prep) {

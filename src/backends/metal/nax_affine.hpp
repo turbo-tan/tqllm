@@ -37,12 +37,13 @@ NaxAffine nax_affine_load(std::span<const uint8_t> payload, int rows, int column
 // codes [rows, columns] in 0..2^bits-1, scales/biases [rows, columns/group]: the stored payload.
 std::vector<uint8_t> nax_affine_pack(std::span<const uint8_t> codes, std::span<const uint16_t> scales_bf16,
                                      std::span<const uint16_t> biases_bf16, int rows, int columns, int bits, int group);
-// [m, columns] input (any float dtype, rounded to FP16; m >= 1) times the stored matrix, FP32 [m, rows], optionally
-// rounded to BF16 values in the kernel epilogue. Every output row depends only on its own input
-// row, so one row and a verify batch give bitwise equal results.
+// [m, columns] input (float32 / float16 / bfloat16, rounded to FP16 on load; m >= 1) times the stored matrix -> [m, rows]
+// (out_mode: 0 = float32, 1 = float16, 2 = bfloat16), optionally rounded to BF16 values in the kernel epilogue. Every output
+// row depends only on its own input row, so one row and a verify batch give bitwise equal results.
 // prompt: rows of a prompt pass (not a verify): 17-32 rows may take the 32-row matrix op (not row-invariant with the
 // 16-row kernel; verify rows must stay on it)
-mlx::core::array nax_affine_matmul(const NaxAffine& weights, const mlx::core::array& input, bool round_bf16 = false, bool prompt = false);
+mlx::core::array nax_affine_matmul(const NaxAffine& weights, const mlx::core::array& input, bool round_bf16 = false,
+                                   bool prompt = false, int out_mode = 0);
 // Row-invariant column-dot GEMV for decode / verify (1 <= m <= 16 rows) on 4-bit weights (affine, TQ4, MXFP4).
 // Reads float16 / bfloat16 / float32 input directly; out_mode: 0 = float32, 1 = float16, 2 = bfloat16.
 // Falls back to nax_affine_matmul for unsupported shapes (q6, bits != 4, m > 16).
@@ -52,6 +53,10 @@ int nax_affine_splits(const NaxAffine& weights);
 // Verify / decode FFN: h = bf16(bf16(silu(bf16(x Wg^T))) x bf16(x Wu^T)), FP32 [m, rows] for m <= 16 rows, gate and up
 // in one launch (4-bit affine or TQ4, matching shapes). Row-invariant like nax_affine_matmul.
 mlx::core::array nax_affine_swiglu(const NaxAffine& gate, const NaxAffine& up, const mlx::core::array& input);
+// Fused HC down+inject projection + silu(low / hc) on the 16x32x16 NAX matrix unit (1 <= n <= 32, row-invariant):
+// flat [n, K] -> {low [n, hc_low] (FP16 when out_fp16 else FP32), inj [n, hc] FP32 (empty when !has_inject)}.
+std::pair<mlx::core::array, mlx::core::array> nax_affine_hc_down_inject(
+    const NaxAffine& di, const mlx::core::array& flat, int hc, int hc_low, bool out_fp16 = true, bool has_inject = true);
 // Fused HC up-projection + mean(x * sigmoid(up(low))) -> [n, H] F32 for 1 <= n <= 16.
 mlx::core::array nax_affine_hc_up_mix(const NaxAffine& up, const mlx::core::array& x, const mlx::core::array& low,
                                       bool out_fp16 = false);

@@ -443,10 +443,13 @@ struct DecodeModel {
         spec = on;
         for (auto & r : rec) r.spec = on;
     }
-    bool any_host_kv() const {
-        for (const auto & a : att) if ((a.k && a.k->any_host()) || (a.v && a.v->any_host())) return true;
-        if ((mtp_att.k && mtp_att.k->any_host()) || (mtp_att.v && mtp_att.v->any_host())) return true;
-        return false;
+    bool any_host_kv() const {  // rows of this sequence on the host (unwritten host pages do not count)
+        auto held = [&](const AttentionState & a) {
+            const size_t cap = size_t(kv_cap(a, cp.rt.kv_capacity)), len = size_t(std::max(0, a.len));
+            auto rows = [&](const auto & b) { return b && b->vmm && cap && b->holds_host_rows(b->bytes / cap * len); };
+            return rows(a.k) || rows(a.v);
+        };
+        return std::any_of(att.begin(), att.end(), held) || held(mtp_att);
     }
     void reset_for_request() {
         join_accept();

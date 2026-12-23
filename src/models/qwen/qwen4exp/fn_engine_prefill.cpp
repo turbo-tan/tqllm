@@ -246,13 +246,18 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
     const size_t k_row = kvf.key_bytes(1, cp.attention_kvheads, cp.attention_dim);
     const size_t v_row = kvf.value_bytes(1, cp.attention_kvheads, cp.attention_dim);
     bool vmm = false; for (const auto & a : m.att) vmm = vmm || (a.k && a.k->vmm);
+    // the BF16 copy of the first rows grows with a buffer that was shorter than it needs (grow_dense_kv)
+    const int dense_from = std::max(2048, cp.run.qsa_from);  // as in attention_core
+    const size_t dense_row = size_t(cp.attention_kvheads) * size_t(cp.attention_dim);
+    size_t dense = 0;
+    for (const auto & a : m.att) if (a.dense_k) dense += size_t(std::max(0, tqllm::flashnext::dense_kv_caps(cap, dense_from).alloc_rows - a.dense_alloc_cap)) * dense_row * 2 * sizeof(__nv_bfloat16);
     // room: the larger state, plus one layer's new buffers while its old ones still live (a plain K/V buffer is copied);
     // what is short comes from the banks, as for a new sequence beside running ones (never below the verify floor)
     {
         auto one = f_.mem_shape; one.attention_layers = 1;
         const size_t grow = tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, cap) - tqllm::flashnext::sequence_kv_bytes(f_.mem_shape, old);
         const size_t layer = vmm ? size_t(cap) / 4 * size_t(one.index_dim) * 4 * 2 : tqllm::flashnext::sequence_kv_bytes(one, cap);
-        const size_t need = grow + layer + (size_t(256) << 20);
+        const size_t need = grow + dense + layer + (size_t(256) << 20);
         ck(cudaDeviceSynchronize());
         trim_default_mempool();
         const size_t fr = tqllm::device_free_bytes();
@@ -282,6 +287,7 @@ bool FlashNextEngine::grow_kept(DecodeModel & m, size_t rows, bool lend) {
                 q->keys().import_from(a.qsa->keys(), a.qsa->size(), nullptr);
                 ck(cudaStreamSynchronize(nullptr)); a.qsa = std::move(q);
             }
+            grow_dense_kv(a, cap, dense_from, dense_row);
             a.cap = cap;
             return true;
         };
@@ -665,9 +671,12 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         const bool need_head = !f_.drafter && f_.cp->run.head_here() && !f_.cp->run.small_card &&
                                f_.slots >= f_.cp->config.experts && f_.cp->verify_head_bytes() == 0;
         const bool any_gather = std::any_of(host_gathers().begin(), host_gathers().end(), [](const auto & g) { return bool(g); });
-        if (!f_.cache->needs_regrow() && !f_.tier && !any_gather && !need_head) return;
+        // a short prompt on the kept buffers (under the 256 tokens that count as a long prompt below) needs none of this memory;
+        // its decode would make the same gathers again and, with them, capture every graph again (#441)
+        const bool keep_buffers = reuse_model && prompt.size() < 256;
+        if (!f_.cache->needs_regrow() && !f_.tier && (!any_gather || keep_buffers) && !need_head) return;
         // what the last request's state left goes first, so regrow reads the device's real free memory
-        release_decode_buffers(true);
+        release_decode_buffers(!keep_buffers);
         if (f_.tier && f_.tier->chunks()) {  // a long prompt's host buffers take the elastic chunks' RAM; decode gives it back
             const uint64_t prompt_host = tqllm::flashnext::prompt_host_bytes(uint64_t(prompt.size() + count), f_.tier_rows_per_token,
                                                                             f_.tier_kv_per_token, kv_host ? kv_keep : 0);

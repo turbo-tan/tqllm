@@ -777,7 +777,7 @@ static void tune_impl(const uint8_t * w4, const __half2 * sm, int rows, int k, c
         const int cols = ci == 0 ? 1 : 8;
         int best = 1;
         float best_ms = 1e30f;
-        for (int mt : {1, 2, 4, 5}) {  // 5: MT 1 with prefetch
+        for (int mt : {1, 2, 4, 5, 11, 12}) {  // 5: MT 1 with prefetch; 11/12: NW=4 MT 1/2 (8-chain bit-identical)
             for (int i = 0; i < 3; ++i) u4h_launch<__nv_bfloat16, FMT, DT>(w4, sm, x, y, rows, k, cols, s, mt);
             const float ms = timed_cold([&] { u4h_launch<__nv_bfloat16, FMT, DT>(w4, sm, x, y, rows, k, cols, s, mt); }, 12, s);
             if (ms < best_ms * 0.98f) best_ms = ms, best = mt;
@@ -876,16 +876,16 @@ void u4h_dense_tiled_matvec_f32(int fmt, const uint8_t * w, const void * aux, co
     }
 }
 void u4h_dense_tiled_matvec_bf16(int fmt, const uint8_t * w, const void * aux, const __half * xh, __nv_bfloat16 * y, int rows, int k,
-                                 int ncols, cudaStream_t s, int ldy) {
+                                 int ncols, cudaStream_t s, int ldy, int mt) {
     const auto * a = reinterpret_cast<const __half2 *>(aux);
     switch (fmt) {
-        case 6: u4h_launch<__nv_bfloat16, 6, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
-        case 7: u4h_launch<__nv_bfloat16, 7, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
-        case 15: u4h_launch<__nv_bfloat16, 15, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
-        case 16: u4h_launch<__nv_bfloat16, 16, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
-        case 18: u4h_launch<__nv_bfloat16, 18, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
-        case 19: u4h_launch<__nv_bfloat16, 19, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
-        case 20: u4h_launch<__nv_bfloat16, 20, true>(w, a, xh, y, rows, k, ncols, s, -1, nullptr, ldy); break;
+        case 6: u4h_launch<__nv_bfloat16, 6, true>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
+        case 7: u4h_launch<__nv_bfloat16, 7, true>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
+        case 15: u4h_launch<__nv_bfloat16, 15, true>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
+        case 16: u4h_launch<__nv_bfloat16, 16, true>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
+        case 18: u4h_launch<__nv_bfloat16, 18, true>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
+        case 19: u4h_launch<__nv_bfloat16, 19, true>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
+        case 20: u4h_launch<__nv_bfloat16, 20, true>(w, a, xh, y, rows, k, ncols, s, mt, nullptr, ldy); break;
         default: throw std::invalid_argument("u4h_dense_tiled_matvec: format without tiles");
     }
 }
