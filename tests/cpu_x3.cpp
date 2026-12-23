@@ -311,6 +311,129 @@ void test_dequant_records_f32() {
     expect_throw(multi, R + 128, C, "rejects X3Record row total mismatch");
 }
 
+void test_kslice_wide_nt_blk_and_prefetch() {
+    // Exercise widened L1d nt_blk regimes (1-pass, balanced multi-pass, kMaxNt=64 clamp), narrow tail
+    // sub-bands (1, 2, 3, and 8 tiles where kPfDist=4 wraps into ki+1), single-tile kn=1 slices,
+    // padded max-width slots (trellis ending at allocation boundary), and the rows=2688/cols=1536/KH=4/M=4
+    // terminal-row pointer boundary under ASan/UBSan.
+    struct Case { int kh, R, C; };
+    const Case cases[] = {{4, 2304, 128}, {5, 2304, 128}, {6, 5120, 128}, {4, 2688, 1536}};
+    for (const auto & tc : cases) {
+        const auto buf = make_random_x3_body(tc.R, tc.C, tc.kh);
+        X3BodyView view;
+        check(x3_body_parse(buf.data(), buf.size() * 2u, tc.R, tc.C, view), "wide parse body");
+
+        std::vector<std::vector<float>> xs(6, std::vector<float>(size_t(tc.C)));
+        std::vector<std::vector<float>> xh(6, std::vector<float>(size_t(tc.C)));
+        std::vector<float> xsum(6, 0.0f);
+        const float * x_ptrs[6], * xh_ptrs[6];
+        for (int t = 0; t < 6; ++t) {
+            for (int k = 0; k < tc.C; ++k) xs[size_t(t)][size_t(k)] = float(int(lcg() >> 23) - 256) * 0.01f;
+            float s = 0.0f;
+            for (int b = 0; b < tc.C / 128; ++b)
+                s += x3_pack_block128(xs[size_t(t)].data() + size_t(b) * 128u,
+                                      view.suh + size_t(b) * 128u, xh[size_t(t)].data() + size_t(b) * 128u);
+            xsum[size_t(t)] = s;
+            x_ptrs[t] = xs[size_t(t)].data();
+            xh_ptrs[t] = xh[size_t(t)].data();
+        }
+
+        X3PackedInput xp;
+        x3_pack_inputs(x_ptrs, 6, view.suh, tc.C, xp);
+        std::vector<std::vector<float>> y_ref(6, std::vector<float>(size_t(tc.R), 0.0f));
+        float * r_ptrs[6];
+        for (int blk = 0; blk < tc.R / 128; ++blk) {
+            for (int t = 0; t < 6; ++t) r_ptrs[t] = y_ref[size_t(t)].data() + size_t(blk) * 128u;
+            x3_matmul_block_scalar(view, xp, blk, r_ptrs);
+        }
+
+        const int ms_full[5] = {1, 2, 3, 4, 6};
+        const int ms_ub[1] = {4};
+        const int * ms = (tc.C > 128) ? ms_ub : ms_full;
+        const int n_m = (tc.C > 128) ? 1 : 5;
+        for (int mi = 0; mi < n_m; ++mi) {
+            const int m = ms[mi];
+            std::vector<std::vector<float>> acc(size_t(m), std::vector<float>(size_t(tc.R), 0.0f));
+            float * ap[6];
+            for (int t = 0; t < m; ++t) ap[t] = acc[size_t(t)].data();
+            x3_matmul_kslice(view, xh_ptrs, m, 0, tc.C / 16, ap, /*accumulate=*/false);
+            double e2 = 0.0, r2 = 0.0;
+            for (int t = 0; t < m; ++t) {
+                const float * sc = acc[size_t(t)].data();
+                for (int blk = 0; blk < tc.R / 128; ++blk) {
+                    float yk[128];
+                    x3_finalize_band(view, blk, &sc, 1, xsum[size_t(t)], yk);
+                    for (int i = 0; i < 128; ++i) {
+                        const double a = y_ref[size_t(t)][size_t(blk) * 128u + size_t(i)];
+                        const double b = yk[i];
+                        check(std::isfinite(b), "wide kslice finite");
+                        e2 += (a - b) * (a - b);
+                        r2 += a * a;
+                    }
+                }
+            }
+            check(std::sqrt(e2 / std::max(r2, 1e-30)) < 5e-5,
+                  "wide kslice parity kh=" + std::to_string(tc.kh) + " R=" + std::to_string(tc.R) +
+                  " m=" + std::to_string(m));
+
+            // Narrow tail sub-bands [tiles_n - w, tiles_n) for w in {1, 2, 3, 8} + kn=1 final K-tile.
+            if (tc.C == 128 && m <= 3) {
+                const int nt_hi = tc.R / 16;
+                for (int w_tiles : {1, 2, 3, 8}) {
+                    const int nt_lo = nt_hi - w_tiles;
+                    std::vector<std::vector<float>> sub(size_t(m), std::vector<float>(size_t(w_tiles) * 16u, 0.0f));
+                    float * sp[6];
+                    for (int t = 0; t < m; ++t) sp[t] = sub[size_t(t)].data();
+                    x3_matmul_kslice(view, xh_ptrs, m, 0, tc.C / 16, sp, /*accumulate=*/false, nt_lo, nt_hi);
+                    for (int t = 0; t < m; ++t) {
+                        for (int i = 0; i < w_tiles * 16; ++i)
+                            check(sub[size_t(t)][size_t(i)] == acc[size_t(t)][size_t(nt_lo) * 16u + size_t(i)],
+                                  "wide tail sub-band exact match w=" + std::to_string(w_tiles));
+                    }
+                }
+                if (m == 1) {
+                    const float * xh_last = xh[0].data() + 7 * 16;
+                    std::vector<float> acc_split(size_t(tc.R), 0.0f);
+                    float * sp1 = acc_split.data();
+                    x3_matmul_kslice(view, xh_ptrs, 1, 0, 7, &sp1, /*accumulate=*/false);
+                    x3_matmul_kslice(view, &xh_last, 1, 7, 8, &sp1, /*accumulate=*/true);
+                    double se2 = 0.0, ar2 = 0.0;
+                    for (int i = 0; i < tc.R; ++i) {
+                        const double a = double(acc[0][size_t(i)]);
+                        const double d = double(acc_split[size_t(i)]) - a;
+                        se2 += d * d;
+                        ar2 += a * a;
+                    }
+                    check(std::sqrt(se2 / std::max(ar2, 1e-30)) < 1e-5, "wide kn=1 tail slice parity");
+                }
+            }
+        }
+    }
+    // Padded max-width slot: trellis ends at the exact buffer boundary (zero trailing bytes).
+    {
+        constexpr int R = 256, C = 128, kh = 6;
+        const size_t slot_b = tqllm::x3_padded_slot_bytes(R, C, uint32_t(8 * kh));
+        std::vector<char> slot(slot_b, 0);
+        const auto body = make_random_x3_body(R, C, kh);
+        const size_t tr_b = tqllm::x3_trellis_bytes(R, C, uint32_t(8 * kh));
+        const auto * b = reinterpret_cast<const char *>(body.data());
+        const auto rec = tqllm::x3_record_make(R, C, uint32_t(8 * kh), tqllm::X3_CODEC_MUL1);
+        std::memcpy(slot.data(), &rec, sizeof rec);
+        std::memcpy(slot.data() + tqllm::x3_slot_suh_offset(), b + tr_b, size_t(C) * 2u);
+        std::memcpy(slot.data() + tqllm::x3_slot_svh_offset(C), b + tr_b + size_t(C) * 2u, size_t(R) * 2u);
+        std::memcpy(slot.data() + tqllm::x3_slot_trellis_offset(R, C), b, tr_b);
+        X3BodyView pv;
+        check(x3_body_parse(slot.data(), slot.size(), R, C, pv) && pv.kh == kh, "padded max-width parse");
+        std::vector<float> xv(C), xhv(C), acc(R, 0.0f);
+        for (int k = 0; k < C; ++k) xv[size_t(k)] = float(int(lcg() >> 23) - 256) * 0.01f;
+        (void) x3_pack_block128(xv.data(), pv.suh, xhv.data());
+        const float * xp = xhv.data();
+        float * ap = acc.data();
+        x3_matmul_kslice(pv, &xp, 1, 0, C / 16, &ap, /*accumulate=*/false);
+        for (float v : acc) check(std::isfinite(v), "padded max-width kslice finite");
+    }
+}
+
 void test_kslice_subnormal_and_nonfinite() {
     constexpr int R = 128, C = 128;
     const auto buf = make_random_x3_body(R, C, /*kh=*/6);
@@ -362,6 +485,7 @@ int main() try {
         test_dequant_f32(kh);
     }
     test_dequant_records_f32();
+    test_kslice_wide_nt_blk_and_prefetch();
     test_kslice_subnormal_and_nonfinite();
     std::puts("cpu_x3: ok");
     return 0;

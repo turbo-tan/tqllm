@@ -707,7 +707,7 @@ inline bool quantize_xh16_slice(const float * xh, int32_t q_pairs[8], float & sc
 
 // Column-vectorized row-outer tile kernel for KH in {4, 5, 6} with 16-wide int16 mul1 + vpmaddwd:
 //   - Zero vpmulld, zero vpand, zero vcvtdq2ps in the 16-row inner loop, and zero horizontal reductions
-//   - L1d nt-tiling keeps accumulators (4-8 KiB) resident in 32 KiB L1d across all kt slices
+//   - L1d nt-tiling keeps accumulators (up to 20-24 KiB: 320/M tiles, min 64) resident in 32 KiB L1d across all kt slices
 //   - SPLIT == false (M in 1..2): accumulates cols 0..7 and 8..15 together (<= 11 live YMMs)
 //   - SPLIT == true  (M in 3..6): splits cols 0..7 and 8..15 to avoid YMM stack spills
 template <int KH_SPEC, int M, bool SPLIT>
@@ -720,7 +720,12 @@ void x3_matmul_kslice_i16_avx2(const X3BodyView & w, const float * const * xh_sl
     const int tiles_n = w.rows / 16;
     const size_t tstride = size_t(tiles_n) * size_t(words);
     const int n_range = nt_hi - nt_lo;
-    const int nt_blk = (n_range <= 128 && M <= 2) ? n_range : 64;
+    // Keep full n_range in a single linear streaming pass over trellis[kt][nt] whenever accumulators
+    // fit in 32 KiB L1d (~20 KiB target = 320 / M tiles at 64 B/tile/token, min 64 = 24 KiB at M=6);
+    // otherwise split into balanced passes <= kMaxNt so no short strided tail pass remains.
+    constexpr int kMaxNt = (320 / M > 64) ? (320 / M) : 64;
+    const int n_passes = (n_range + kMaxNt - 1) / kMaxNt;
+    const int nt_blk = (n_range + n_passes - 1) / n_passes;
 
     const __m256i c_lo = _mm256_set1_epi16(short(int16_t(kMul1Const & 0xFFFFu)));
     const __m256i c_hi = _mm256_set1_epi16(short(int16_t(kMul1Const >> 16)));
@@ -776,9 +781,9 @@ void x3_matmul_kslice_i16_avx2(const X3BodyView & w, const float * const * xh_sl
                 }
             }
 
-            const uint16_t * row_base = w.trellis + size_t(kb) * tstride + size_t(nt0) * size_t(words);
-            for (int ki = 0; ki < kn; ++ki, row_base += tstride) {
+            for (int ki = 0; ki < kn; ++ki) {
                 if (!nonzero_blk[ki]) continue;
+                const uint16_t * row_base = w.trellis + size_t(kb + ki) * tstride + size_t(nt0) * size_t(words);
                 const uint16_t * tptr = row_base;
                 for (int nt = nt0; nt < nt1; ++nt, tptr += words) {
                     const size_t dst_off = size_t(nt - nt_lo) * 16u;
@@ -787,10 +792,18 @@ void x3_matmul_kslice_i16_avx2(const X3BodyView & w, const float * const * xh_sl
 #if defined(__GNUC__) || defined(__clang__)
                     asm("" : "+r"(qp));
 #endif
-                    if (nt + 2 < nt1) {
-                        const char * pf = reinterpret_cast<const char *>(tptr + size_t(2 * words));
+                    constexpr int kPfDist = 4;
+                    const uint16_t * pf_w = nullptr;
+                    if (nt + kPfDist < nt1) {
+                        pf_w = tptr + size_t(kPfDist * words);
+                    } else if (ki + 1 < kn) {
+                        const int nxt = (nt + kPfDist) - nt1;
+                        if (nxt < nt1 - nt0) pf_w = row_base + tstride + size_t(nxt) * size_t(words);
+                    }
+                    if (pf_w) {
+                        const char * pf = reinterpret_cast<const char *>(pf_w);
                         _mm_prefetch(pf, _MM_HINT_T0);
-                        if (words * 2 > 64) _mm_prefetch(pf + 64, _MM_HINT_T0);
+                        if constexpr (words * 2 > 64) _mm_prefetch(pf + 64, _MM_HINT_T0);
                     }
                     const auto * tile = reinterpret_cast<const uint32_t *>(tptr);
 

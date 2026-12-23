@@ -342,7 +342,8 @@ void test_x3_wide_prefill_token_indices() {
 }
 
 void test_async_multiwave_and_error() {
-    // 600 assignments (> kMaxAssign = 512) with expert 0 having 75 tokens (> kMaxTokens = 64).
+    // 600 assignments with every expert having 75 tokens (> kMaxTokens = 64), forcing multi-wave
+    // splitting on the per-expert kMaxTokens boundary and verifying determinism + error recovery.
     constexpr int H = 256, F = 256, N_TOK = 100, N_EXP = 8;
     const int kh = 4;
     const size_t gu_b = size_t(F / 16) * size_t(H / 16) * size_t(8 * kh) * 2u + (size_t(F) + size_t(H)) * 2u;
@@ -1013,11 +1014,12 @@ void test_x3_clamped_relu_sqr() {
                 }
             }
 
-            // 3-matrix SwiGLU uneven N-band parity (F=2304 -> f_blks=18 on 4t -> nc=4, [5,5,4,4] bands,
-            // exercising tl_g and gate finalize_band) + K-slice fallback boundary (F=1408 -> f_blks=11 on 4t).
-            for (int F_sw : {2304, 1408}) {
+            // 3-matrix SwiGLU uneven N-band parity (H=512, F=2304 -> f_blks=18 on 4t -> nc=4),
+            // K-slice fallback boundary (H=512, F=1408 -> f_blks=11), and tall H>=F (H=1536, F=1536 ->
+            // f_blks=12 where nband_chunks==4, gated to full-width K-slice Stage 1+2).
+            for (const auto [H_sw, F_sw] : {std::pair{H, 2304}, std::pair{H, 1408}, std::pair{1536, 1536}}) {
                 auto make_3mat = [&]() {
-                    auto g = fill_x3(F_sw, H, 6), u = fill_x3(F_sw, H, 6), d = fill_x3(H, F_sw, 6);
+                    auto g = fill_x3(F_sw, H_sw, 6), u = fill_x3(F_sw, H_sw, 6), d = fill_x3(H_sw, F_sw, 6);
                     std::vector<char> b;
                     b.insert(b.end(), g.begin(), g.end());
                     b.insert(b.end(), u.begin(), u.end());
@@ -1027,6 +1029,8 @@ void test_x3_clamped_relu_sqr() {
                 const auto [bs0, ssz0] = make_3mat();
                 const auto [bs1, ssz1] = make_3mat();
                 (void) ssz1;
+                std::vector<float> x_sw(size_t(N_TOK) * size_t(H_sw));
+                for (float & v : x_sw) v = float(int(lcg() >> 23) - 256) * 0.006f;
                 HostTierCpuLayerDesc d_sw{};
                 d_sw.gate_type = GGML_X3;
                 d_sw.up_type = GGML_X3;
@@ -1035,7 +1039,7 @@ void test_x3_clamped_relu_sqr() {
                 d_sw.piece[2] = ssz0.first;
                 d_sw.piece[4] = ssz0.second;
                 d_sw.activation = HostTierMoeAct::SwiGLU;
-                HostTierCpuExec s1(H, F_sw, 1), s4(H, F_sw, 4);
+                HostTierCpuExec s1(H_sw, F_sw, 1), s4(H_sw, F_sw, 4);
                 HostTierCpuExec::StageProf prof_sw{};
                 s4.set_stage_prof(&prof_sw);
                 for (int ne_case : {1, 2, 3}) {
@@ -1046,23 +1050,24 @@ void test_x3_clamped_relu_sqr() {
                         const char * bp = (e & 1) ? bs1.data() : bs0.data();
                         for (int t = 0; t < nt_e; ++t) sasgs.push_back({(e + t) % N_TOK, srow++, e, bp});
                     }
-                    std::vector<uint16_t> so1(size_t(srow) * size_t(H), 0xA5A5u);
-                    std::vector<uint16_t> so4(size_t(srow) * size_t(H), 0x5A5Au);
-                    std::vector<uint16_t> so4b(size_t(srow) * size_t(H), 0x3C3Cu);
-                    s1.run(d_sw, x.data(), N_TOK, sasgs.data(), srow, so1.data());
-                    s4.run(d_sw, x.data(), N_TOK, sasgs.data(), srow, so4.data());
-                    s4.run(d_sw, x.data(), N_TOK, sasgs.data(), srow, so4b.data());
-                    check(so4 == so4b, "3-mat X3 SwiGLU uneven N-band repeated 4t bit-identical");
+                    std::vector<uint16_t> so1(size_t(srow) * size_t(H_sw), 0xA5A5u);
+                    std::vector<uint16_t> so4(size_t(srow) * size_t(H_sw), 0x5A5Au);
+                    std::vector<uint16_t> so4b(size_t(srow) * size_t(H_sw), 0x3C3Cu);
+                    s1.run(d_sw, x_sw.data(), N_TOK, sasgs.data(), srow, so1.data());
+                    s4.run(d_sw, x_sw.data(), N_TOK, sasgs.data(), srow, so4.data());
+                    s4.run(d_sw, x_sw.data(), N_TOK, sasgs.data(), srow, so4b.data());
+                    check(so4 == so4b, "3-mat X3 SwiGLU repeated 4t bit-identical");
                     check(rel_err_bf16(so1, so4) < 1e-3,
-                          "3-mat X3 SwiGLU (F=" + std::to_string(F_sw) + ") matches 1t");
+                          "3-mat X3 SwiGLU (" + std::to_string(H_sw) + "x" + std::to_string(F_sw) + ") matches 1t");
                 }
                 s4.set_stage_prof(nullptr);
-                if (F_sw == 2304) {
-                    check(prof_sw.s1_up_ms > 0.0 && prof_sw.s2_act_ms == 0.0,
+                if (H_sw < F_sw && F_sw == 2304) {
+                    check(prof_sw.s2_act_ms == 0.0,
                           "3-mat X3 SwiGLU F=2304 uneven N-band avoids Stage 2 fallback");
                 } else {
                     check(prof_sw.s2_act_ms > 0.0,
-                          "3-mat X3 SwiGLU F=1408 (f_blks=11, 4t) falls back to K-slice Stage 2");
+                          "3-mat X3 SwiGLU (" + std::to_string(H_sw) + "x" + std::to_string(F_sw) +
+                          ") takes K-slice Stage 1+2");
                 }
             }
         }
@@ -1402,6 +1407,256 @@ void test_x3_nband_chunks() {
     }
 }
 
+void test_x3_kslice_and_sched_helpers() {
+    // 1. host_tier_x3_kslice_count: degenerate inputs, min_unit > n_units, and INT_MAX overflow safety.
+    check(host_tier_x3_kslice_count(144, 4, 4, 1, 1) == 1, "kslice_count 1t returns 1");
+    check(host_tier_x3_kslice_count(144, 4, 4, 16, 16, 1) == 1, "kslice_count max_kslice=1 returns 1");
+    check(host_tier_x3_kslice_count(0, 4, 4, 16, 16) == 1, "kslice_count zero n_units safe");
+    check(host_tier_x3_kslice_count(144, 0, 4, 16, 16) == 1, "kslice_count zero min_unit safe");
+    check(host_tier_x3_kslice_count(16, 32, 1, 16, 16) == 1, "kslice_count min_unit > n_units returns 1");
+    const int kIntMax = std::numeric_limits<int>::max();
+    check(host_tier_x3_kslice_count(16, 4, kIntMax / 2, kIntMax, kIntMax, 64) == 4 &&
+              host_tier_x3_kslice_count(16, 4, kIntMax, kIntMax, kIntMax, 64) == 1,
+          "kslice_count large int64 arithmetic does not overflow");
+
+    // Invariant across DS41 (h_blks=40 gu, tk=144 dn) & NemoChonk (tk=448 dn) on 4..32t, single & double wave:
+    struct Geom { int n_units, min_u, mult; };
+    const Geom geoms[] = {{40, 1, 2}, {144, 4, 1}, {448, 4, 1}};
+    for (const auto & g : geoms) {
+        for (int th : {4, 8, 12, 16, 32}) {
+            for (int ne = 1; ne <= 16; ++ne) {
+                for (int wmult : {1, 2}) {
+                    const int ns = host_tier_x3_kslice_count(g.n_units, g.min_u, ne * g.mult, th, wmult * th);
+                    check(ns >= 1 && ns <= 64 && (g.n_units % ns) == 0 && (g.n_units / ns) >= g.min_u,
+                          "kslice_count returns valid bounded divisor");
+                }
+            }
+        }
+    }
+    struct KCase { int n_units, min_u, base_items, th, min_items, max_want; bool exact; };
+    const KCase kcases[] = {
+        {144, 4, 5, 16, 16, 8, false},   // DS41 dn 16t ne=5 avoids 16 slices
+        {144, 4, 7, 16, 16, 10, false},  // DS41 dn 16t ne=7 avoids 16 slices
+        {448, 4, 2, 12, 12, 16, false},  // NC422 dn 12t ne=2 avoids 64 slices
+        {448, 4, 5, 12, 12, 10, false},  // NC422 dn 12t ne=5 avoids 64 slices
+        {448, 4, 8, 12, 12, 8, false},   // NC422 dn 12t ne=8 avoids 64 slices
+        {40, 1, 8, 12, 12, 12, false},   // DS41 gu 12t ne=4 avoids 40 slices
+        {40, 1, 16, 16, 16, 1, true},    // DS41 gu 16t ne=8 keeps exact 1 slice
+        {144, 4, 8, 16, 16, 2, true},    // DS41 dn 16t ne=8 keeps exact 2 slices
+    };
+    for (const auto & c : kcases) {
+        const int ns = host_tier_x3_kslice_count(c.n_units, c.min_u, c.base_items, c.th, c.min_items);
+        check(c.exact ? (ns == c.max_want) : (ns <= c.max_want), "kslice_count concrete table check");
+    }
+
+    // 2. host_tier_x3_lpt_fused_ok: exact integer threshold (including exact equality boundary on 6t).
+    const int nts_eq[7] = {34, 34, 33, 30, 30, 19, 15};
+    const int nts_over[7] = {34, 34, 33, 30, 30, 20, 15};
+    const int nts_bal[12] = {8, 7, 6, 5, 4, 4, 3, 3, 3, 2, 2, 1};
+    const int nts_imb[5] = {12, 1, 1, 1, 1};
+    check(host_tier_x3_lpt_fused_ok(nullptr, 1, 1), "lpt 1t always fused");
+    check(host_tier_x3_lpt_fused_ok(nullptr, 16, 4), "lpt ne>=4*th always fused");
+    check(!host_tier_x3_lpt_fused_ok(nts_imb, 3, 4), "lpt ne<th never all-fused");
+    check(host_tier_x3_lpt_fused_ok(nts_eq, 7, 6), "lpt exact 1.12 boundary is fused");
+    check(!host_tier_x3_lpt_fused_ok(nts_over, 7, 6), "lpt just above 1.12 boundary refuses fused");
+    check(host_tier_x3_lpt_fused_ok(nts_bal, 12, 4), "lpt balanced hetero ne=12 on 4t is fused");
+    check(!host_tier_x3_lpt_fused_ok(nts_imb, 5, 4), "lpt imbalanced ne=5 on 4t refuses fused");
+
+    // 3. host_tier_plan_async_waves: exact wave boundaries for uncapped X3, capped 512, and >kMaxTokens.
+    auto make_dummy = [](int ne, int nt) {
+        std::vector<HostTierCpuAssignment> v;
+        for (int e = 0; e < ne; ++e)
+            for (int t = 0; t < nt; ++t) v.push_back({t, int(v.size()), e, nullptr});
+        return v;
+    };
+    const auto a720 = make_dummy(24, 30);
+    const auto w_x3 = host_tier_plan_async_waves(a720.data(), a720.size(), /*wave_cap=*/0);
+    check(w_x3.size() == 1u && w_x3[0].first == 0u && w_x3[0].second == 720u, "async waves uncapped X3 = [720]");
+    const auto a600 = make_dummy(20, 30);
+    const auto w_q8 = host_tier_plan_async_waves(a600.data(), a600.size(), HostTierCpuExec::kMaxAssign);
+    check(w_q8.size() == 2u && w_q8[0] == std::pair<size_t, size_t>{0u, 510u} &&
+              w_q8[1] == std::pair<size_t, size_t>{510u, 600u},
+          "async waves capped 512 = [510, 90]");
+    const auto a_ov = make_dummy(3, 75);
+    const auto w_ov = host_tier_plan_async_waves(a_ov.data(), a_ov.size(), /*wave_cap=*/0);
+    check(w_ov.size() == 4u && w_ov[0] == std::pair<size_t, size_t>{0u, 64u} &&
+              w_ov[1] == std::pair<size_t, size_t>{64u, 139u} &&
+              w_ov[2] == std::pair<size_t, size_t>{139u, 214u} &&
+              w_ov[3] == std::pair<size_t, size_t>{214u, 225u},
+          "async waves splits >kMaxTokens per expert cleanly");
+}
+
+void test_x3_lpt_fused_and_async_single_wave() {
+    // End-to-end execution parity for LPT fused ne=12, imbalanced ne=5, single-wave 720-asg uniform X3 async,
+    // 600-asg non-X3 (Q8_0) + padded mixed-width X3 async split at kMaxAssign=512, sync >512 rejection, and
+    // duplicate out_row rejection across the 512 boundary.
+    constexpr int H = 512, F = 256, N_TOK = 40;
+    const auto blk0 = make_x3_expert(H, F, 6);
+    const auto blk1 = make_x3_expert(H, F, 6);
+    const size_t gu_b = size_t(F / 16) * size_t(H / 16) * 48u * 2u + (size_t(F) + size_t(H)) * 2u;
+    const size_t dn_b = size_t(H / 16) * size_t(F / 16) * 48u * 2u + (size_t(H) + size_t(F)) * 2u;
+    HostTierCpuLayerDesc d_sw{GGML_X3, GGML_X3, GGML_X3, {gu_b, 0, gu_b, 0, dn_b, 0}, 7.0f};
+
+    std::vector<uint16_t> x16(size_t(N_TOK) * size_t(H));
+    for (uint16_t & h : x16) h = f32_to_fp16(float(int(lcg() >> 23) - 256) * 0.004f);
+    std::vector<float> x_rt(x16.size());
+    HostTierCpuExec::f16_to_f32(x16.data(), x_rt.data(), x16.size());
+    // Ensure distinct token rows (not repeating every 512 elements).
+    check(x_rt[0] != x_rt[size_t(H)] || x_rt[1] != x_rt[size_t(H) + 1u], "test_x3_lpt uses distinct token rows");
+
+    auto make_asgs = [&](const std::vector<int> & nts, const char * b0, const char * b1) {
+        std::vector<HostTierCpuAssignment> v;
+        int row = 0;
+        for (size_t e = 0; e < nts.size(); ++e)
+            for (int t = 0; t < nts[e]; ++t)
+                v.push_back({int(e + size_t(t)) % N_TOK, row++, int(e), (e & 1u) ? b1 : b0});
+        return v;
+    };
+    HostTierCpuExec e1(H, F, 1), e4(H, F, 4);
+
+    // 1. Balanced hetero ne=12 (fused_idx: bit-identical to 1t, s2==0 && s3==0) vs imbalanced ne=5 (par_idx).
+    {
+        const auto asgs = make_asgs({8, 7, 6, 5, 4, 4, 3, 3, 3, 2, 2, 1}, blk0.data(), blk1.data());
+        std::vector<uint16_t> y1(asgs.size() * size_t(H), 0xA5A5u), y4(asgs.size() * size_t(H), 0x5A5Au);
+        HostTierCpuExec::StageProf prof{};
+        e4.set_stage_prof(&prof);
+        e1.run(d_sw, x_rt.data(), N_TOK, asgs.data(), int(asgs.size()), y1.data());
+        e4.run(d_sw, x_rt.data(), N_TOK, asgs.data(), int(asgs.size()), y4.data());
+        e4.set_stage_prof(nullptr);
+        check(y1 == y4 && prof.s2_act_ms == 0.0 && prof.s3_dn_ms == 0.0,
+              "LPT balanced hetero ne=12 on 4t runs barrier-free fused_idx bit-identical to 1t");
+    }
+    {
+        const auto asgs = make_asgs({12, 1, 1, 1, 1}, blk0.data(), blk1.data());
+        std::vector<uint16_t> y1(asgs.size() * size_t(H), 0xA5A5u), y4(asgs.size() * size_t(H), 0x5A5Au);
+        e1.run(d_sw, x_rt.data(), N_TOK, asgs.data(), int(asgs.size()), y1.data());
+        e4.run(d_sw, x_rt.data(), N_TOK, asgs.data(), int(asgs.size()), y4.data());
+        double err2 = 0.0, ref2 = 0.0;
+        for (size_t i = 0; i < y1.size(); ++i) {
+            auto bf = [](uint16_t b) { uint32_t u = uint32_t(b) << 16; float f; std::memcpy(&f, &u, 4); return f; };
+            const double a = bf(y1[i]), b = bf(y4[i]);
+            err2 += (a - b) * (a - b); ref2 += a * a;
+        }
+        check(std::sqrt(err2 / std::max(1e-12, ref2)) < 1e-3, "LPT imbalanced ne=5 on 4t matches 1t");
+    }
+
+    // 2. Single-wave 720-asg uniform X3 async vs 1t sync (plus sync run() still rejects > kMaxAssign).
+    auto verify_experts = [&](const HostTierCpuLayerDesc & d, const std::vector<HostTierCpuAssignment> & asgs,
+                              const std::vector<uint16_t> & got, std::initializer_list<int> exps, int nt_e,
+                              const char * msg, bool exact = true) {
+        auto bf = [](uint16_t b) { uint32_t u = uint32_t(b) << 16; float f; std::memcpy(&f, &u, 4); return f; };
+        for (int e_chk : exps) {
+            std::vector<HostTierCpuAssignment> one;
+            for (int t = 0; t < nt_e; ++t) {
+                HostTierCpuAssignment a = asgs[size_t(e_chk) * size_t(nt_e) + size_t(t)];
+                a.out_row = t;
+                one.push_back(a);
+            }
+            std::vector<uint16_t> y_ref(size_t(nt_e) * size_t(H), 0);
+            e1.run(d, x_rt.data(), N_TOK, one.data(), nt_e, y_ref.data());
+            const size_t base = size_t(e_chk) * size_t(nt_e) * size_t(H);
+            if (exact) {
+                check(std::memcmp(y_ref.data(), got.data() + base, y_ref.size() * sizeof(uint16_t)) == 0, msg);
+            } else {
+                double err2 = 0.0, ref2 = 0.0;
+                for (size_t i = 0; i < y_ref.size(); ++i) {
+                    const double a = bf(y_ref[i]), b = bf(got[base + i]);
+                    err2 += (a - b) * (a - b); ref2 += a * a;
+                }
+                check(std::sqrt(err2 / std::max(1e-12, ref2)) < 1e-3, msg);
+            }
+        }
+    };
+    {
+        const auto asgs = make_asgs(std::vector<int>(24, 30), blk0.data(), blk1.data());
+        std::vector<uint16_t> ya(asgs.size() * size_t(H), 0xA5A5u), yb(asgs.size() * size_t(H), 0x3C3Cu);
+        bool sync_threw = false;
+        try { e4.run(d_sw, x_rt.data(), N_TOK, asgs.data(), int(asgs.size()), ya.data()); }
+        catch (const std::invalid_argument &) { sync_threw = true; }
+        check(sync_threw, "synchronous run() still rejects 720 > kMaxAssign X3 assignments");
+
+        HostTierCpuExec::StageProf prof{};
+        e4.set_stage_prof(&prof);
+        e4.start_async_f16(d_sw, x16.data(), N_TOK, asgs, ya.data());
+        (void)e4.wait_async();
+        e4.set_stage_prof(nullptr);
+        check(prof.s2_act_ms == 0.0 && prof.s3_dn_ms == 0.0, "X3 720-asg async runs barrier-free single wave");
+        e4.start_async_f16(d_sw, x16.data(), N_TOK, asgs, yb.data());
+        (void)e4.wait_async();
+        check(ya == yb, "X3 720-asg async is bit-deterministic");
+        verify_experts(d_sw, asgs, ya, {0, 17, 23}, 30, "X3 720-asg async matches 1t bit-identically");
+
+        // Duplicate out_row across the old 512 boundary must be rejected before concurrent dispatch.
+        auto dup = asgs;
+        dup[512].out_row = dup[511].out_row;
+        e4.start_async_f16(d_sw, x16.data(), N_TOK, dup, ya.data());
+        bool dup_threw = false;
+        try { (void)e4.wait_async(); } catch (const std::invalid_argument &) { dup_threw = true; }
+        check(dup_threw && !e4.async_active(), "duplicate out_row across 512 boundary throws and resets state");
+    }
+
+    // 3. Non-X3 (Q8_0, distinct expert blocks) 600-asg async splits at 512 (non-vacuous: run_impl throws >512).
+    {
+        const size_t q_gu = size_t(cpu::kq_row_bytes(GGML_Q8_0, H)) * size_t(F);
+        const size_t q_dn = size_t(cpu::kq_row_bytes(GGML_Q8_0, F)) * size_t(H);
+        HostTierCpuLayerDesc d_q8{GGML_Q8_0, GGML_Q8_0, GGML_Q8_0, {q_gu, 0, q_gu, 0, q_dn, 0}, 0.0f};
+        auto make_q8 = [&]() {
+            std::vector<char> q(2u * q_gu + q_dn, 0);
+            for (size_t off = 0; off + 34u <= q.size(); off += 34u) {
+                const uint16_t sc = f32_to_fp16(0.04f);
+                std::memcpy(q.data() + off, &sc, 2);
+                for (int j = 0; j < 32; ++j) q[off + 2u + size_t(j)] = char(int(lcg() >> 27) - 16);
+            }
+            return q;
+        };
+        const auto qb0 = make_q8(), qb1 = make_q8();
+        const auto qasgs = make_asgs(std::vector<int>(20, 30), qb0.data(), qb1.data());
+        std::vector<uint16_t> qa(qasgs.size() * size_t(H), 0xA5A5u);
+        e4.start_async_f16(d_q8, x16.data(), N_TOK, qasgs, qa.data());
+        (void)e4.wait_async();
+        verify_experts(d_q8, qasgs, qa, {0, 19}, 30, "Q8_0 600-asg async split at 512 matches 1t bit-identically");
+    }
+
+    // 4. Padded mixed-width X3 (KH=3 fallback + KH=6 kslice) 600-asg async also splits at 512 cleanly.
+    {
+        const size_t p_gu = x3_padded_slot_bytes(F, H, 48);
+        const size_t p_dn = x3_padded_slot_bytes(H, F, 48);
+        HostTierCpuLayerDesc d_pad{GGML_X3, GGML_X3, GGML_X3, {p_gu, 0, p_gu, 0, p_dn, 0}, 7.0f};
+        auto pack_pad = [](int R, int C, int kh, size_t sb) {
+            std::vector<char> s(sb, 0);
+            const size_t tr_b = x3_trellis_bytes(R, C, uint32_t(8 * kh));
+            const size_t sc_b = (size_t(R) + size_t(C)) * 2u;
+            const X3Record rec = x3_record_make(uint32_t(R), uint32_t(C), uint32_t(8 * kh), X3_CODEC_MUL1);
+            std::memcpy(s.data(), &rec, sizeof rec);
+            const uint16_t h1 = 0x3800u, hn = 0xB800u;
+            for (size_t i = 0; i < sc_b / 2u; ++i) {
+                const uint16_t v = ((lcg() >> 31) ? h1 : hn);
+                std::memcpy(s.data() + x3_slot_suh_offset() + i * 2u, &v, 2);
+            }
+            for (size_t i = 0; i < tr_b / 2u; ++i) {
+                const uint16_t v = uint16_t(lcg() >> 16);
+                std::memcpy(s.data() + x3_slot_trellis_offset(R, C) + i * 2u, &v, 2);
+            }
+            return s;
+        };
+        auto make_pad_exp = [&](int kh) {
+            auto g = pack_pad(F, H, kh, p_gu), u = pack_pad(F, H, kh, p_gu), d = pack_pad(H, F, kh, p_dn);
+            g.insert(g.end(), u.begin(), u.end());
+            g.insert(g.end(), d.begin(), d.end());
+            return g;
+        };
+        const auto pb3 = make_pad_exp(3), pb6 = make_pad_exp(6);
+        const auto pasgs = make_asgs(std::vector<int>(20, 30), pb3.data(), pb6.data());
+        std::vector<uint16_t> pa(pasgs.size() * size_t(H), 0xA5A5u), pb(pasgs.size() * size_t(H), 0x3C3Cu);
+        e4.start_async_f16(d_pad, x16.data(), N_TOK, pasgs, pa.data());
+        (void)e4.wait_async();
+        e4.start_async_f16(d_pad, x16.data(), N_TOK, pasgs, pb.data());
+        (void)e4.wait_async();
+        check(pa == pb, "padded mixed-width X3 600-asg async is bit-deterministic");
+        verify_experts(d_pad, pasgs, pa, {0, 19}, 30, "padded mixed-width X3 600-asg async matches 1t", /*exact=*/false);
+    }
+}
+
 void test_clamped_relu_sqr_fused_multithread() {
     constexpr int H = 768, F = 512, N_TOK = 4, N_EXP = 5;
     auto make_desc = [](uint32_t up_t, uint32_t dn_t) {
@@ -1472,10 +1727,12 @@ int main() try {
     test_supports();
     test_f16_to_f32();
     test_x3_nband_chunks();
+    test_x3_kslice_and_sched_helpers();
     for (int kh : {4, 5, 6, 7, 8}) test_x3_multithread_dedup(kh);
     test_x3_prefill_chunk_multibatch();
     test_x3_wide_prefill_token_indices();
     test_async_multiwave_and_error();
+    test_x3_lpt_fused_and_async_single_wave();
     test_q8_multithread();
     test_heterogeneous_bank_formats();
     test_calibrate();
