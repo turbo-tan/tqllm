@@ -101,7 +101,7 @@ static inline ushort df_f32_to_bf16(float x) {
     ushort sg                 [[simdgroup_index_in_threadgroup]])
 {
     const int K = DF_K, N = DF_N, GS = DF_GS, SPLIT = DF_SPLIT, MR = DF_MR;
-    const int BPT = (N <= 4096 || SPLIT >= 4) ? 1 : (SPLIT == 2 ? 2 : 4);
+    const int BPT = SPLIT >= 4 ? 1 : (4 / SPLIT);
     const int KS = K / SPLIT;
     const uint local = uint(sg) / uint(SPLIT);
     const int split = int(uint(sg) % uint(SPLIT));
@@ -626,7 +626,7 @@ static inline ushort df_f32_to_bf16(float x) {
     const uint r = gid / I, col = gid - r * I;
     const float g = as_type<float>(uint(gu[size_t(r) * (2u * I) + col]) << 16);
     const float u = as_type<float>(uint(gu[size_t(r) * (2u * I) + I + col]) << 16);
-    const float s = g / (1.0f + exp(-g));
+    const float s = float(bfloat(g / (1.0f + metal::precise::exp(-g))));
     out[gid] = df_f32_to_bf16(s * u);
 }
 
@@ -901,10 +901,8 @@ struct Q4DfMetalState {
     void enc_nax(mx::metal::CommandEncoder& enc, const NaxAffine& w, const mx::array& x, mx::array& y,
                  const Q4DfArgs& base, int m, int mr) {
         const int K = w.columns, N = w.rows, GS = w.group;
-        int split = 1;
-        if (N <= 2048 && K >= 2048 && K % (4 * GS) == 0) split = 4;
-        else if (N <= 4096 && K % (2 * GS) == 0) split = 2;
-        const int bpt = (N <= 4096 || split >= 4) ? 1 : (split == 2 ? 2 : 4);
+        const int split = nax_affine_splits(w);
+        const int bpt = split >= 4 ? 1 : (4 / split);
         const int nblks = N / 32;
         const int tgs = (nblks + bpt - 1) / bpt;
         Q4DfArgs a = base;
