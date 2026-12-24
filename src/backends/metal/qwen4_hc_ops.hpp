@@ -263,11 +263,12 @@ inline std::pair<mlx::core::array, mlx::core::array> qwen4_hc_combine_norm(
 // q_mode == 0: Q [1, heads, m, hd] F32 (BF16-rounded).
 // q_mode == 1: Q [1, kvheads, mp8, gqa, hd] BF16 (for coop8, mp8 = ceil(m/8)*8).
 // q_mode == 2: Q [1, heads, mp16, hd] F16 (for legacy16, mp16 = ceil(m/16)*16).
-// Returns {Q, K16 [1, kvheads, m, hd] BF16, V16 [1, kvheads, m, hd] BF16}.
+// kv_int8 == false: returns {Q, K16 [1, kvheads, m, hd] BF16, V16 [1, kvheads, m, hd] BF16}.
+// kv_int8 == true:  returns {Q, K8  [1, kvheads, m, 272] uint8, V8 [1, kvheads, m, 272] uint8} (256 int8 + 8 half per-32 scales).
 inline std::array<mlx::core::array, 3> qwen4_attn_prep(
     const mlx::core::array& all, const mlx::core::array& q_norm, const mlx::core::array& k_norm,
     const mlx::core::array& pos_arr, bool pos_per_row, int heads, int kvheads, int hd, int rot, float theta, float eps,
-    int q_mode = 0) {
+    int q_mode = 0, bool kv_int8 = false) {
     namespace mx = mlx::core;
     const int m = all.shape(0), qdim = heads * 2 * hd, kdim = kvheads * hd;
     if (hd != 256 || rot < 0 || rot > hd || (rot & 1) != 0 || all.shape(1) != qdim + 2 * kdim ||
@@ -353,14 +354,32 @@ inline std::array<mlx::core::array, 3> qwen4_attn_prep(
             const float c = cos(ang), s = sin(ang);
             o = d < hr ? (buf[d] * c - buf[d + hr] * s) : (buf[d] * c + buf[d - hr] * s);
         }
-        K[(size_t(kh) * uint(M) + t) * uint(HD) + d] = bfloat16_t(o);
+        if (KV_I8) {
+            const float amax = simd_max(fabs(o));
+            const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+            const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            device uchar* dst = ((device uchar*)K) + (size_t(kh) * uint(M) + t) * 272u;
+            ((device int8_t*)dst)[d] = int8_t(clamp(rint(o * inv_s), -127.0f, 127.0f));
+            if (lane == 0u) ((device half*)(dst + 256u))[sg] = half(sc);
+        } else {
+            ((device bfloat16_t*)K)[(size_t(kh) * uint(M) + t) * uint(HD) + d] = bfloat16_t(o);
+        }
     } else {
         const uint kh = block - uint(H + KVH);
         const size_t src = size_t(t) * uint(ALL_S) + uint(QDIM + KDIM) + kh * uint(HD) + d;
         const float xv = ALL_MODE == 1 ? float(((const device half*)ALL)[src])
                        : (ALL_MODE == 2 ? float(((const device bfloat16_t*)ALL)[src])
                                         : ((const device float*)ALL)[src]);
-        V[(size_t(kh) * uint(M) + t) * uint(HD) + d] = bfloat16_t(xv);
+        if (KV_I8) {
+            const float amax = simd_max(fabs(xv));
+            const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+            const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            device uchar* dst = ((device uchar*)V) + (size_t(kh) * uint(M) + t) * 272u;
+            ((device int8_t*)dst)[d] = int8_t(clamp(rint(xv * inv_s), -127.0f, 127.0f));
+            if (lane == 0u) ((device half*)(dst + 256u))[sg] = half(sc);
+        } else {
+            ((device bfloat16_t*)V)[(size_t(kh) * uint(M) + t) * uint(HD) + d] = bfloat16_t(xv);
+        }
     }
 )METAL");
     uint32_t th_bits = 0;
@@ -377,16 +396,57 @@ inline std::array<mlx::core::array, 3> qwen4_attn_prep(
                                                : tqllm::mlx_backend::contig_rc(mx::astype(pos_arr, mx::int32));
     const mx::Shape q_shape = q_mode == 1 ? mx::Shape{1, kvheads, mp, gqa, hd} : mx::Shape{1, heads, mp, hd};
     const mx::Dtype q_dt = q_mode == 1 ? mx::bfloat16 : (q_mode == 2 ? mx::float16 : mx::float32);
+    const int kv_w = kv_int8 ? 272 : hd;
+    const mx::Dtype kv_dt = kv_int8 ? mx::uint8 : mx::bfloat16;
     auto res = kernel({q4_rows_scalar(m), std::move(all_in), std::move(qn_in), std::move(kn_in), std::move(pos_in),
                        std::move(th_arr), q4_eps_scalar(eps)},
-                      {q_shape, {1, kvheads, m, hd}, {1, kvheads, m, hd}},
-                      {q_dt, mx::bfloat16, mx::bfloat16},
+                      {q_shape, {1, kvheads, m, kv_w}, {1, kvheads, m, kv_w}},
+                      {q_dt, kv_dt, kv_dt},
                       {(heads + 2 * kvheads) * hd, mp, 1}, {hd, 1, 1},
                       {{"H", heads}, {"KVH", kvheads}, {"HD", hd}, {"ROT", rot},
                        {"QDIM", qdim}, {"KDIM", kdim}, {"ALL_S", all.shape(1)}, {"POS_ARR", int(pos_per_row)},
-                       {"ALL_MODE", all_mode}, {"Q_MODE", q_mode}, {"GQA", gqa}, {"MP", mp}},
+                       {"ALL_MODE", all_mode}, {"Q_MODE", q_mode}, {"GQA", gqa}, {"MP", mp}, {"KV_I8", int(kv_int8)}},
                       std::nullopt, false, mx::Device(mx::Device::gpu));
     return {res[0], res[1], res[2]};
+}
+
+// Pack [1, kvh, m, 256] BF16 -> [1, kvh, m, 272] uint8 (256 int8 + 8 half per-32-dim scales).
+inline mlx::core::array qwen4_pack_kv_int8(const mlx::core::array& x) {
+    namespace mx = mlx::core;
+    const int kvh = x.shape(1), m = x.shape(2);
+    static auto kernel = mx::fast::metal_kernel("tqllm_q4_pack_kv_i8", {"X", "P"}, {"Y"}, R"METAL(
+    const uint d = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    const uint t = threadgroup_position_in_grid.y, kh = threadgroup_position_in_grid.z, M = uint(P[0]);
+    if (t >= M) return;
+    const float v = float(X[(size_t(kh) * M + t) * 256u + d]);
+    const float amax = simd_max(fabs(v));
+    const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+    const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    device uchar* dst = Y + (size_t(kh) * M + t) * 272u;
+    ((device int8_t*)dst)[d] = int8_t(clamp(rint(v * inv_s), -127.0f, 127.0f));
+    if (lane == 0u) ((device half*)(dst + 256u))[sg] = half(sc);
+)METAL");
+    auto xin = x.dtype() == mx::bfloat16 ? tqllm::mlx_backend::contig_rc(x) : tqllm::mlx_backend::contig_rc(mx::astype(x, mx::bfloat16));
+    return kernel({std::move(xin), q4_rows_scalar(m)}, {{1, kvh, m, 272}}, {mx::uint8},
+                  {256, m, kvh}, {256, 1, 1}, {}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
+}
+
+// Dequantize first `rows` of [1, kvh, cap, 272] uint8 -> [1, kvh, rows, 256] BF16.
+inline mlx::core::array qwen4_dequant_kv_int8(const mlx::core::array& x, int rows) {
+    namespace mx = mlx::core;
+    const int kvh = x.shape(1), cap = x.shape(2);
+    static auto kernel = mx::fast::metal_kernel("tqllm_q4_dequant_kv_i8", {"X", "P"}, {"Y"}, R"METAL(
+    const uint d = thread_position_in_threadgroup.x, sg = simdgroup_index_in_threadgroup;
+    const uint t = threadgroup_position_in_grid.y, kh = threadgroup_position_in_grid.z;
+    const uint R = uint(P[0]), CAP = uint(P[1]);
+    if (t >= R) return;
+    const device uchar* src = X + (size_t(kh) * CAP + t) * 272u;
+    const float sc = float(((const device half*)(src + 256u))[sg]);
+    Y[(size_t(kh) * R + t) * 256u + d] = bfloat16_t(float(((const device int8_t*)src)[d]) * sc);
+)METAL");
+    const int32_t pv[2] = {rows, cap};
+    return kernel({tqllm::mlx_backend::contig_rc(x), mx::array(pv, {2}, mx::int32)}, {{1, kvh, rows, 256}}, {mx::bfloat16},
+                  {256, rows, kvh}, {256, 1, 1}, {}, std::nullopt, false, mx::Device(mx::Device::gpu))[0];
 }
 
 // Fused attention output transpose + sigmoid(gate) multiply -> [m, heads * hd] (F32 or F16).

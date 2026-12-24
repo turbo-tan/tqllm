@@ -61,6 +61,7 @@ public:
         std::vector<std::vector<std::optional<mlx::core::array>>> buffers;
         std::vector<int> index_keys;
         uint64_t epoch = 0;
+        KvTier tier = KvTier::Bf16;
     };
     Parked park();
     void unpark(Parked rows);

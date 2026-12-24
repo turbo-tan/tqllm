@@ -380,6 +380,9 @@ keys:
   - name: q4_metal_decode
     value: "0|1"
     doc: "Qwen4 MLX: single-encoder Metal decode path on M5 (default on; set q4_metal_decode:0 to force MLX path)"
+  - name: q4_kv_int8
+    value: ""
+    doc: "Qwen4 MLX: packed 272-byte/row INT8 KV cache (256 int8 + 8 per-32-dim half scales) for decode and QSA prefill"
   - name: qsa_check
     value: ""
     doc: "QSA indexer: the top-k selection compared with a full sort"

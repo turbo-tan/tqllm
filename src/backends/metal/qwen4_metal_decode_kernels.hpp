@@ -1442,11 +1442,29 @@ constant int Q4F_RM [[function_constant(8)]];
             const float c = cos(ang), s = sin(ang);
             o = d < hr ? (buf[d] * c - buf[d + hr] * s) : (buf[d] * c + buf[d - hr] * s);
         }
-        KC[(size_t(kh) * uint(p.CAP) + uint(p.PRE) + t) * HD + d] = bfloat16_t(o);
+        if (Q4G_BITS == 8) {
+            const float amax = simd_max(fabs(o));
+            const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+            const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            device uchar* dst = ((device uchar*)KC) + (size_t(kh) * uint(p.CAP) + uint(p.PRE) + t) * 272u;
+            ((device int8_t*)dst)[d] = int8_t(clamp(rint(o * inv_s), -127.0f, 127.0f));
+            if (lane == 0u) ((device half*)(dst + 256u))[sg] = half(sc);
+        } else {
+            KC[(size_t(kh) * uint(p.CAP) + uint(p.PRE) + t) * HD + d] = bfloat16_t(o);
+        }
     } else {
         const uint kh = block - (H + KVH);
         const float xv = float(ALL[size_t(t) * ALL_S + QDIM + KDIM + kh * HD + d]);
-        VC[(size_t(kh) * uint(p.CAP) + uint(p.PRE) + t) * HD + d] = bfloat16_t(xv);
+        if (Q4G_BITS == 8) {
+            const float amax = simd_max(fabs(xv));
+            const float sc = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+            const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            device uchar* dst = ((device uchar*)VC) + (size_t(kh) * uint(p.CAP) + uint(p.PRE) + t) * 272u;
+            ((device int8_t*)dst)[d] = int8_t(clamp(rint(xv * inv_s), -127.0f, 127.0f));
+            if (lane == 0u) ((device half*)(dst + 256u))[sg] = half(sc);
+        } else {
+            VC[(size_t(kh) * uint(p.CAP) + uint(p.PRE) + t) * HD + d] = bfloat16_t(xv);
+        }
     }
 }
 

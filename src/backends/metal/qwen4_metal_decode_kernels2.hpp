@@ -1464,6 +1464,126 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     }
     if (sg == 0 && (lane & 9) == 0) { PM[base + fm] = m0; PL[base + fm] = l0; PM[base + fm + 8] = m1; PL[base + fm + 8] = l1; }
 }
+[[kernel]] void k_q4d_attn_exact_i8(
+    device const bfloat* QB [[buffer(0)]],
+    device const uchar* K [[buffer(1)]],
+    device const uchar* V [[buffer(2)]],
+    device const int32_t* PLAN [[buffer(3)]],
+    device float* PO [[buffer(4)]],
+    device float* PM [[buffer(5)]],
+    device float* PL [[buffer(6)]],
+    constant Q4DArgs& p [[buffer(7)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    using namespace mpp::tensor_ops;
+    const int GQA = Q4G_GQA, RKH = 16 * GQA, PW = 82, CH0 = 1024;
+    const int c = int(tgp.y), kh = int(tgp.z) / GQA, head = int(tgp.z) % GQA;
+    const int BOUND = p.BOUND, CH = p.CH, NCH = p.NCH, CAP = p.CAP, QMIN = INT_MAX;
+    const short fm = ((lane >> 2) & 4) | ((lane >> 1) & 3), fn = ((((lane >> 2) & 2) | (lane & 1)) * 4);
+    const uint tid = uint(sg) * 32u + uint(lane);
+    const int r0 = PLAN[fm * PW], r1 = PLAN[(fm + 8) * PW];
+    int c0 = CH0, c1 = CH0;
+    while (c0 * 32 < r0) c0 *= 2;
+    while (c1 * 32 < r1) c1 *= 2;
+    const int t0 = c0 == CH && r0 < QMIN ? r0 : 0, t1 = c1 == CH && r1 < QMIN ? r1 : 0;
+    const float sc = p.attn_scale;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ((device bfloat*)QB + (size_t(kh) * RKH + head * 16) * 256,
+                                                                 dextents<int32_t, 2>(256, 16));
+    alignas(16) threadgroup bfloat kvsh[32 * 256];
+    alignas(16) threadgroup half pbuf[16 * 32];
+    threadgroup float fbuf[16];
+    tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> tKV(kvsh, dextents<int32_t, 2>(256, 32));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(pbuf, dextents<int32_t, 2>(32, 16));
+    constexpr auto dS = matmul2d_descriptor(16, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto dO = matmul2d_descriptor(16, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroup> opS;
+    matmul2d<dO, execution_simdgroup> opO;
+    const int kbeg = c * CH, kend = min(kbeg + CH, BOUND);
+    const size_t base = (size_t(kh) * NCH + p.C_OFF + c) * RKH + head * 16;
+    auto v0 = tKV.slice(sg ? 128 : 0, 0);
+    auto O = opO.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tP)>, metal::remove_addrspace_t<decltype(v0)>, float>();
+    for (int i = 0; i < 64; i++) O[i] = 0.0f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+    for (int kt = kbeg; kt < kend; kt += 32) {
+        for (uint it = 0u; it < 16u; ++it) {
+            const uint idx = tid + it * 64u;
+            const uint row = idx >> 5, ch = idx & 31u;
+            const int key = kt + int(row);
+            if (key < BOUND) {
+                const device uchar* kr = K + (size_t(kh) * uint(CAP) + uint(key)) * 272u;
+                const uint2 q8 = *(const device uint2*)(kr + ch * 8u);
+                const float ks = float(((const device half*)(kr + 256u))[ch >> 2]);
+                const bfloat4 lo = bfloat4(float4(as_type<char4>(q8.x)) * ks);
+                const bfloat4 hi = bfloat4(float4(as_type<char4>(q8.y)) * ks);
+                *(threadgroup uint4*)(kvsh + row * 256u + ch * 8u) = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+            } else {
+                *(threadgroup uint4*)(kvsh + row * 256u + ch * 8u) = uint4(0u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            auto S = opS.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tQ)>, metal::remove_addrspace_t<decltype(tKV)>, float>();
+            opS.run(tQ, tKV, S);
+            float x0 = -INFINITY, x1 = -INFINITY;
+            for (int i = 0; i < 16; i++) {
+                const int key = kt + (i >> 3) * 16 + fn + (i & 3);
+                const float sv = key < ((i & 4) ? t1 : t0) ? S[i] * sc : -INFINITY;
+                if (i & 4) x1 = max(x1, sv); else x0 = max(x0, sv);
+            }
+            x0 = max(x0, simd_shuffle_xor(x0, 1)); x0 = max(x0, simd_shuffle_xor(x0, 8));
+            x1 = max(x1, simd_shuffle_xor(x1, 1)); x1 = max(x1, simd_shuffle_xor(x1, 8));
+            const float n0 = max(m0, x0), n1 = max(m1, x1);
+            const float f0 = x0 == -INFINITY ? 1.0f : fast::exp(m0 - n0), f1 = x1 == -INFINITY ? 1.0f : fast::exp(m1 - n1);
+            float y0 = 0.0f, y1 = 0.0f;
+            for (int i = 0; i < 16; i += 4) {
+                const bool hi = (i & 4) != 0;
+                const int r = fm + (hi ? 8 : 0), col = (i >> 3) * 16 + fn, thr = hi ? t1 : t0;
+                const float nr = hi ? n1 : n0;
+                float pv[4];
+                for (int j = 0; j < 4; ++j) {
+                    const float sv = (kt + col + j) < thr ? S[i + j] * sc : -INFINITY;
+                    pv[j] = sv == -INFINITY ? 0.0f : fast::exp(sv - nr);
+                    if (hi) y1 += pv[j]; else y0 += pv[j];
+                }
+                *(threadgroup half4*)(pbuf + r * 32 + col) = half4(half(pv[0]), half(pv[1]), half(pv[2]), half(pv[3]));
+            }
+            y0 += simd_shuffle_xor(y0, 1); y0 += simd_shuffle_xor(y0, 8);
+            y1 += simd_shuffle_xor(y1, 1); y1 += simd_shuffle_xor(y1, 8);
+            if (x0 != -INFINITY) { l0 = l0 * f0 + y0; m0 = n0; }
+            if (x1 != -INFINITY) { l1 = l1 * f1 + y1; m1 = n1; }
+            if ((lane & 9) == 0) { fbuf[fm] = f0; fbuf[fm + 8] = f1; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint it = 0u; it < 16u; ++it) {
+            const uint idx = tid + it * 64u;
+            const uint row = idx >> 5, ch = idx & 31u;
+            const int key = kt + int(row);
+            if (key < BOUND) {
+                const device uchar* vr = V + (size_t(kh) * uint(CAP) + uint(key)) * 272u;
+                const uint2 q8 = *(const device uint2*)(vr + ch * 8u);
+                const float vs = float(((const device half*)(vr + 256u))[ch >> 2]);
+                const bfloat4 lo = bfloat4(float4(as_type<char4>(q8.x)) * vs);
+                const bfloat4 hi = bfloat4(float4(as_type<char4>(q8.y)) * vs);
+                *(threadgroup uint4*)(kvsh + row * 256u + ch * 8u) = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+            } else {
+                *(threadgroup uint4*)(kvsh + row * 256u + ch * 8u) = uint4(0u);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float f0 = fbuf[fm], f1 = fbuf[fm + 8];
+        for (int i = 0; i < 64; i++) O[i] *= ((i & 4) ? f1 : f0);
+        opO.run(tP, v0, O);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const int d_off = sg ? 128 : 0;
+    for (int g = 0; g < 16; g++) {
+        const int r = fm + (g & 1) * 8, col = (g >> 1) * 16 + fn;
+        *(device float4*)(PO + (base + r) * 256 + d_off + col) = float4(O[4 * g], O[4 * g + 1], O[4 * g + 2], O[4 * g + 3]);
+    }
+    if (sg == 0 && (lane & 9) == 0) { PM[base + fm] = m0; PL[base + fm] = l0; PM[base + fm + 8] = m1; PL[base + fm + 8] = l1; }
+}
 [[kernel]] void k_q4d_attn_exact_scores(
     device const bfloat16_t* QB [[buffer(0)]],
     device const bfloat16_t* K [[buffer(1)]],
@@ -1483,12 +1603,28 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     for (uint d = j; d < 256u; d += 80u) qsh[d] = float(qr[d]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (int(j) >= PLAN[t * PW + 1]) { TS[o] = -INFINITY; return; }
-    device const ushort* kr = (device const ushort*)(K + (size_t(kh) * CAP + size_t(PLAN[t * PW + 2 + j])) * 256);
     float sc = 0.0f;
-    for (int d = 0; d < 256; d += 4) {
-        const float4 kv = q4d_bf16x4(*(device const ushort4*)(kr + d));
-        sc = fma(qsh[d + 0], kv.x, sc); sc = fma(qsh[d + 1], kv.y, sc);
-        sc = fma(qsh[d + 2], kv.z, sc); sc = fma(qsh[d + 3], kv.w, sc);
+    if (Q4G_BITS == 8) {
+        const device uchar* kr = ((const device uchar*)K) + (size_t(kh) * uint(CAP) + size_t(PLAN[t * PW + 2 + j])) * 272u;
+        const device half* ks = (const device half*)(kr + 256u);
+        for (int g = 0; g < 8; ++g) {
+            const float s_g = float(ks[g]);
+            float sg_acc = 0.0f;
+            for (int k = 0; k < 32; k += 4) {
+                const int d = g * 32 + k;
+                const float4 kv = float4(*(const device char4*)(kr + d));
+                sg_acc = fma(qsh[d + 0], kv.x, sg_acc); sg_acc = fma(qsh[d + 1], kv.y, sg_acc);
+                sg_acc = fma(qsh[d + 2], kv.z, sg_acc); sg_acc = fma(qsh[d + 3], kv.w, sg_acc);
+            }
+            sc = fma(sg_acc, s_g, sc);
+        }
+    } else {
+        device const ushort* kr = (device const ushort*)(K + (size_t(kh) * CAP + size_t(PLAN[t * PW + 2 + j])) * 256);
+        for (int d = 0; d < 256; d += 4) {
+            const float4 kv = q4d_bf16x4(*(device const ushort4*)(kr + d));
+            sc = fma(qsh[d + 0], kv.x, sc); sc = fma(qsh[d + 1], kv.y, sc);
+            sc = fma(qsh[d + 2], kv.z, sc); sc = fma(qsh[d + 3], kv.w, sc);
+        }
     }
     TS[o] = sc * p.attn_scale;
 }
@@ -1543,10 +1679,21 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
             const float4 pv = *(device const float4*)(PO + i * 256u + e4);
             acc = acc * ca_sh[c] + pv * cb_sh[c];
         }
-        device const ushort* V16 = (device const ushort*)V;
-        for (int j = 0; j < count; ++j) {
-            const float4 vv = q4d_bf16x4(*(device const ushort4*)(V16 + (size_t(kh) * CAP + size_t(key_sh[j])) * 256u + e4));
-            acc = acc * ta_sh[j] + vv * tp_sh[j];
+        if (Q4G_BITS == 8) {
+            const device uchar* V8 = (const device uchar*)V;
+            const uint grp = e >> 3;
+            for (int j = 0; j < count; ++j) {
+                const device uchar* vr = V8 + (size_t(kh) * uint(CAP) + size_t(key_sh[j])) * 272u;
+                const float vs = float(((const device half*)(vr + 256u))[grp]);
+                const float4 vv = float4(*(const device char4*)(vr + e4)) * vs;
+                acc = acc * ta_sh[j] + vv * tp_sh[j];
+            }
+        } else {
+            device const ushort* V16 = (device const ushort*)V;
+            for (int j = 0; j < count; ++j) {
+                const float4 vv = q4d_bf16x4(*(device const ushort4*)(V16 + (size_t(kh) * CAP + size_t(key_sh[j])) * 256u + e4));
+                acc = acc * ta_sh[j] + vv * tp_sh[j];
+            }
         }
         const float den = den_sh;
         const uint gh = kh * uint(Q4G_GQA) + uint(h);
@@ -1574,7 +1721,13 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     device const float* ts = TS + (size_t(kh) * RKH + r) * TAIL;
     for (int j = 0; j < count; ++j) {
         const float s = ts[j], nm = max(m, s), a = m == nm ? 1.0f : exp(m - nm), pe = s == nm ? 1.0f : exp(s - nm);
-        const float vv = float(V[(size_t(kh) * CAP + size_t(PLAN[t * PW + 2 + j])) * 256 + e]);
+        float vv;
+        if (Q4G_BITS == 8) {
+            const device uchar* vr = ((const device uchar*)V) + (size_t(kh) * uint(CAP) + size_t(PLAN[t * PW + 2 + j])) * 272u;
+            vv = float(((const device int8_t*)vr)[e]) * float(((const device half*)(vr + 256u))[e >> 5]);
+        } else {
+            vv = float(V[(size_t(kh) * CAP + size_t(PLAN[t * PW + 2 + j])) * 256 + e]);
+        }
         den = den * a + pe;
         acc = acc * a + pe * vv;
         m = nm;
