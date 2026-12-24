@@ -30,6 +30,18 @@ int main() {
               "split: every rank takes the smallest bank over all ranks, in any rank order");
         check(split_batch_drafts(8, 4, 10, {150}, 512) == batch_drafts(8, 4, 10, 150, 512), "one rank: as batch_drafts");
     }
+    {   // --split layer, np > 1 batched DFlash2: two ranks with 256 and 162 slots must draft the same count
+        const int alone0 = dflash_batch_drafts(4, 7, 256 < 256), alone1 = dflash_batch_drafts(4, 7, 162 < 256);
+        check(alone0 != alone1, "split DFlash2: each rank's own slots alone diverge (256 -> 3 vs 162 -> 2)");
+        const int agreed0 = split_dflash_batch_drafts(4, 7, {256, 162}, 256);
+        const int agreed1 = split_dflash_batch_drafts(4, 7, {162, 256}, 256);
+        check(agreed0 == agreed1 && agreed0 == alone1 && agreed0 == 2,
+              "split DFlash2: two ranks with 256 and 162 slots agree on 2 drafts in any rank order");
+        check(split_dflash_batch_drafts(4, 7, {256, 256}, 256) == 3 &&
+              split_dflash_batch_drafts(4, 7, {162}, 256) == 2 &&
+              split_dflash_batch_drafts(4, 7, {256}, 256) == 3,
+              "split DFlash2: both resident keep 3 drafts; single rank matches dflash_batch_drafts");
+    }
     {  // an MTP GGUF's copies of trunk tensors (Qwen4: token_embd / output): skipped when identical, refused when they differ
         check(mtp_copy_of_trunk(30, {2048, 248320}, 30, {2048, 248320}), "mtp copy: same type and shape -> the trunk's serves");
         check(!mtp_copy_of_trunk(30, {2048, 248320}, 8, {2048, 248320}), "mtp copy: another type is refused");

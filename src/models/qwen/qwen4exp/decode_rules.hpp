@@ -257,6 +257,13 @@ inline int split_batch_drafts(int active, int drafts, int topk, const std::vecto
     for (const int f : per_rank_fewest) fewest = std::min(fewest, f);
     return batch_drafts(active, drafts, topk, fewest, experts);
 }
+// --split layer, batched DFlash2: every rank must agree on partial_banks from the smallest bank across all ranks
+// (using each card's own f_.slots let a 256-slot rank draft 3 while a 162-slot rank drafted 2, diverging verify rows).
+inline int split_dflash_batch_drafts(int active, int drafts, const std::vector<int> & per_rank_fewest, int experts) {
+    int fewest = experts;
+    for (const int f : per_rank_fewest) fewest = std::min(fewest, f);
+    return dflash_batch_drafts(active, drafts, fewest < experts);
+}
 // --split layer: a new request is admitted only when it fits on every rank's card (per_rank_fits[r] = 1 when rank r has
 // room); one rank refusing while another admits made them run different requests ("the ranks diverged", 11-30)
 inline bool split_admit(const std::vector<int> & per_rank_fits) {
