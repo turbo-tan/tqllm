@@ -468,6 +468,10 @@ struct DecodeModel {
         };
         return std::any_of(att.begin(), att.end(), held) || held(mtp_att);
     }
+    bool any_vmm_kv() const {
+        auto vmm = [](const AttentionState & a) { return (a.k && a.k->vmm) || (a.v && a.v->vmm); };
+        return std::any_of(att.begin(), att.end(), vmm) || vmm(mtp_att);
+    }
     void reset_for_request() {
         join_accept();
         if (mtp_pending) (void) mtp_batch_end();

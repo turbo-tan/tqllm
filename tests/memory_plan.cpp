@@ -680,6 +680,18 @@ int main() {
         const SlotPlan p_short = auto_slot_plan(q4_ud, r_short, 19139 * kMiB, slot_ud, meas);
         check(p_short.slots == 256,
               "3090 UD-IQ4_XS 8K keeps all 256 slots resident (got " + std::to_string(p_short.slots) + ")");
+
+        // Regression: pool_headroom already includes arena_decode + drafter_bytes, so DFlash2 post-bank check must
+        // strip pool_headroom before adding arena_decode + drafter_bytes (otherwise 3,305 MiB free drops DFlash2).
+        const size_t keep_dfl = dflash_check_keep_bytes(p_long.keep, r_long.pool_headroom);
+        check(keep_dfl < p_long.keep && keep_dfl + arena_dec + drafter_b <= 3305 * kMiB,
+              "3090 UD-IQ4_XS 140K keeps batched DFlash2 at 3,305 MiB free without double-counting pool_headroom");
+
+        // Regression: warm reuse of an already-allocated 129K slot (own_have=129121) only checks incremental growth,
+        // so 627 MiB free does not shrink banks on warm TTFT probes.
+        check(request_shrink_bytes(q4_ud, r_long, 129137, 627 * kMiB, meas, true, 129121) == 0 &&
+              request_shrink_bytes(q4_ud, r_long, 129137, 627 * kMiB, meas, false, 0) > 0,
+              "warm reuse subtracts own_have K/V so 627 MiB free triggers 0 shrink while a cold 129K slot requests space");
     }
 
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");

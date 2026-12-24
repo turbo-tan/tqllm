@@ -264,6 +264,13 @@ inline size_t sequence_kv_bytes(const MemShape & s, int context, int ratio = 4) 
     return size_t(std::max(0, s.attention_layers)) * (ctx * kv_row + idx_bytes);
 }
 
+inline size_t sequence_kv_grow_bytes(const MemShape & s, size_t have_tokens, size_t need_tokens) {
+    if (need_tokens <= have_tokens) return 0;
+    const size_t want = sequence_kv_bytes(s, int(need_tokens));
+    const size_t have = have_tokens ? sequence_kv_bytes(s, int(have_tokens)) : 0;
+    return want > have ? want - have : 0;
+}
+
 // The state counted per sequence in the slots=auto keep: several sequences without the prompt cache keep what one short
 // sequence measured (a request's K/V is sized by the request: a request that starts short of room shrinks the banks
 // first, request_shrink_bytes); otherwise the full-context estimate, or the measurement when it is larger.
@@ -292,11 +299,14 @@ inline size_t request_shrink_bytes(const MemShape & s, size_t tokens, size_t fre
     return free >= need ? 0 : need - free;
 }
 
-// Unified single source of truth for request-time shrink: pulls reserve from context_keep(s, r) and omits extra
-// fixed state when the slot already holds a live DecodeModel.
+// Unified single source of truth for request-time shrink: pulls reserve from context_keep(s, r), counts only
+// unallocated K/V growth beyond `own_have` tokens when the slot already holds a live DecodeModel, and omits extra
+// fixed state once the model exists.
 inline size_t request_shrink_bytes(const MemShape & s, const MemRun & r, size_t tokens, size_t free,
-                                   size_t seq_fixed, bool has_model) {
-    return request_shrink_bytes(s, tokens, free, context_keep(s, r).reserve, has_model ? 0 : seq_fixed);
+                                   size_t seq_fixed, bool has_model, size_t own_have = 0) {
+    const size_t kv_need = has_model ? sequence_kv_grow_bytes(s, own_have, tokens) : sequence_kv_bytes(s, int(tokens));
+    const size_t need = kv_need + (has_model ? 0 : seq_fixed) + context_keep(s, r).reserve;
+    return free >= need ? 0 : need - free;
 }
 
 // Rebuilding a smaller expert bank allocates its new contiguous buffers before freeing the old bank and rounds
@@ -355,6 +365,11 @@ inline size_t multi_slot_pool_headroom(bool small_card, bool unified_memory, siz
                                        size_t arena_decode_bytes, size_t drafter_bytes, size_t seq_state_bytes) noexcept {
     if (small_card || unified_memory || sequences <= 1 || !drafter_bytes) return 0;
     return arena_decode_bytes + drafter_bytes + sequences * seq_state_bytes;
+}
+
+// Keep budget without pool_headroom so batched_dflash_fits_after_banks does not double-count arena_decode and drafter.
+inline size_t dflash_check_keep_bytes(size_t auto_keep, size_t pool_headroom) noexcept {
+    return auto_keep > pool_headroom ? auto_keep - pool_headroom : auto_keep;
 }
 
 // Keep budget beside expert banks at start-up: includes shared --context K/V once when --kv-unified shares one

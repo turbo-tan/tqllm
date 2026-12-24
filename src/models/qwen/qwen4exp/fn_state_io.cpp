@@ -538,14 +538,14 @@ size_t FlashNextEngine::park_budget(size_t reclaim_bytes) const {
 
 // before a request on the active slot: if a parked conversation shares more of the prompt than the slot's own kept state,
 // the slot's state is parked and that one is imported into it; a new conversation parks the slot's old one
-void FlashNextEngine::park_out(bool consume_slot) {
+void FlashNextEngine::park_out(SlotState & sl, bool consume_slot) {
     if (!park_) { static bool tried = false; if (tried) return; tried = true; park_init(); if (!park_) return; }
-    if (!S().model_ || S().snap_ <= 0) return;
-    const size_t need = export_bytes(S());
+    if (!sl.model_ || sl.snap_ <= 0) return;
+    const size_t need = export_bytes(sl);
     if (!need) return;
     const bool unified = f_.cp->run.unified_memory;
     if (!unified) tqllm::reclaim_host_caches();
-    const size_t reclaim = (!unified && consume_slot) ? S().model_->host_state_bytes() : 0;
+    const size_t reclaim = (!unified && consume_slot) ? sl.model_->host_state_bytes() : 0;
     const size_t budget = park_budget(reclaim);
     static size_t said = SIZE_MAX;
     if (budget != said && (budget == 0 || said == SIZE_MAX || budget < said / 2 || budget > said * 2)) {  // on large changes only
@@ -555,7 +555,7 @@ void FlashNextEngine::park_out(bool consume_slot) {
     }
     park_->set_byte_budget(budget ? budget : 1);
     if (budget < size_t(64) << 20) return;  // no room above the reserve: the state is dropped, as without a park
-    const uint64_t conv = S().conv_;
+    const uint64_t conv = sl.conv_;
     if (!park_->make_room(conv, need)) {
         const double gb = double(tqllm::flashnext::kParkGB);
         std::fprintf(stderr, "tqllm: prompt park: skipped (%.2f GB > %.2f GB budget or protected)\n",
@@ -564,7 +564,7 @@ void FlashNextEngine::park_out(bool consume_slot) {
     }
     static const bool trace = tqllm::debug_on("park");
     const auto t0 = std::chrono::steady_clock::now();
-    auto b = export_from(S(), consume_slot && reclaim > 0);
+    auto b = export_from(sl, consume_slot && reclaim > 0);
     if (!b) return;
     const uint32_t at = b->meta.positions;
     park_note("parked", park_->put(std::move(*b)));

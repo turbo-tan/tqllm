@@ -191,7 +191,8 @@ class FlashNextEngine final : public tqllm::Engine {
     size_t park_budget(size_t reclaim_bytes = 0) const;
     int park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint64_t * conv) const;
     void park_swap(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint32_t count);  // spec_begin, before the slot's own reuse is decided
-    void park_out(bool consume_slot = false);  // the active slot's kept state into the park (when there is room), optionally releasing the slot's host state progressively
+    void park_out(SlotState & sl, bool consume_slot = false);  // a slot's kept state into the park (when there is room), optionally releasing host state
+    void park_out(bool consume_slot = false) { park_out(S(), consume_slot); }
     void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
 public:
     std::unique_ptr<StateBlob> export_state(int slot) override;
