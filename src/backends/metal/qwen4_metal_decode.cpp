@@ -1824,15 +1824,16 @@ Q4DecodeStepOut q4d_run_forward_step(
         std::FILE* df = std::fopen((std::string(dump_prefix) + ".raw.f32").c_str(), "wb");
         if (df) { std::fwrite(rows.data(), sizeof(float), rows.size(), df); std::fclose(df); }
     } else {
-        // Layer ranges, one primitive each: [0, ple) [ple, ple + C) ... Every range but the last is async_eval'd as
-        // soon as it is built, so the GPU runs it while the CPU encodes the next one. A range that does not start
-        // at the PLE layer continues from the previous range's norm_buf (the fused run's numbers, bit-exact).
-        // q4d_chunk:C sets the range length (0: one range after the PLE split).
-        static const int chunk = tqllm::debug_on("q4d_chunk") ? tqllm::debug_int("q4d_chunk") : 2;
+        // Geometric primer slices (+2, +6, +14, ...): each slice's GPU run is >2x the next slice's CPU encode time,
+        // cutting 21 CBs to 5 with zero GPU starvation. q4d_chunk:C overrides with fixed C-layer slices.
         std::vector<int> bounds{0};
         if (split_ple) bounds.push_back(ple_layer);
-        if (chunk > 0) {
-            for (int b = bounds.back() + chunk; b < sp.layers; b += chunk) bounds.push_back(b);
+        if (tqllm::debug_on("q4d_chunk")) {
+            const int chunk = tqllm::debug_int("q4d_chunk");
+            if (chunk > 0) for (int b = bounds.back() + chunk; b < sp.layers; b += chunk) bounds.push_back(b);
+        } else {
+            for (int step = 2; bounds.back() + step < sp.layers; step = std::min(step * 2 + 2, 24))
+                bounds.push_back(bounds.back() + step);
         }
         bounds.push_back(sp.layers);
         mx::array res_cur = residual;
@@ -1847,7 +1848,9 @@ Q4DecodeStepOut q4d_run_forward_step(
                                      last ? all_logits : true, capture_dflash, capture_prefix, s_l, e_l,
                                      df_prev ? &*df_prev : nullptr);
             if (!last) {
-                if (split_ple && e_l == ple_layer) {
+                const bool at_ple = split_ple && e_l == ple_layer;
+                if (at_ple) {
+                    if (!q4d_time) mx::async_eval(fp.logits);
                     phase("fo1", {fp.logits});
                     res_cur = run_ple_fn(fp.logits);
                     phase("ple", {res_cur});
@@ -1855,7 +1858,7 @@ Q4DecodeStepOut q4d_run_forward_step(
                     res_cur = fp.logits;
                 }
                 if (fp.dflash_feats) df_prev = *fp.dflash_feats;
-                if (!q4d_time && bounds.size() > 3) mx::async_eval(res_cur);
+                if (!q4d_time && !at_ple && bounds.size() > 3) mx::async_eval(res_cur);
             }
             parts.push_back(std::move(fp));
         }

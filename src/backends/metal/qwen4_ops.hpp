@@ -1579,7 +1579,9 @@ struct HostMlxRowTable {
                 task = fn;
                 next_idx = 0;
                 count = n;
-                cv_work.notify_all();
+                const size_t wake = std::min(n, workers.size());
+                if (wake >= workers.size()) cv_work.notify_all();
+                else for (size_t i = 0; i < wake; ++i) cv_work.notify_one();
                 cv_done.wait(lk, [this]() { return next_idx >= count && active == 0; });
             }
         } pool;
@@ -1737,11 +1739,33 @@ struct HostMlxRowTable {
         if (!mxfp4) pread_exact(sh.b_fd, raw + w_row_bytes + s_row_bytes, s_row_bytes, sh.b_off + local * s_row_bytes);
     }
 
+    void read_raw_split(uint64_t row, uint8_t* raw, int part) const {
+        if (row >= total_rows) throw std::runtime_error("qwen4 MLX: PLE row index out of range");
+        const auto it = std::upper_bound(shards.begin(), shards.end(), row,
+                                         [](uint64_t r, const Shard& s) { return r < s.row_end; });
+        const size_t idx = size_t(it - shards.begin());
+        const uint64_t prev_end = idx ? shards[idx - 1].row_end : 0;
+        const uint64_t local = row - prev_end;
+        const auto& sh = shards[idx];
+        if (part == 0) {
+            if (sh.w_ptr) std::memcpy(raw, sh.w_ptr + local * w_row_bytes, w_row_bytes);
+            else pread_exact(sh.w_fd, raw, w_row_bytes, sh.w_off + local * w_row_bytes);
+        } else {
+            if (sh.s_ptr && (mxfp4 || sh.b_ptr)) {
+                std::memcpy(raw + w_row_bytes, sh.s_ptr + local * s_row_bytes, s_row_bytes);
+                if (!mxfp4) std::memcpy(raw + w_row_bytes + s_row_bytes, sh.b_ptr + local * s_row_bytes, s_row_bytes);
+            } else {
+                pread_exact(sh.s_fd, raw + w_row_bytes, s_row_bytes, sh.s_off + local * s_row_bytes);
+                if (!mxfp4) pread_exact(sh.b_fd, raw + w_row_bytes + s_row_bytes, s_row_bytes, sh.b_off + local * s_row_bytes);
+            }
+        }
+    }
+
     void ensure_cache() const {
         if (!cache) cache = std::make_shared<RowCache>(w_row_bytes, s_row_bytes, mxfp4);
     }
-    // reads the rows not yet cached into the row cache (threads of its own, not the gather's pool); a later gather of the
-    // same ids finds them there. ensure_cache() must have run on the caller's thread.
+    // Prefetch uncached rows into the row cache using the persistent worker pool; caller joins before gather().
+    // For small batches (<= 16), weights and scales fault on separate threads concurrently (1 SSD roundtrip, not 2).
     void prefetch(std::vector<int32_t> ids) const {
         std::sort(ids.begin(), ids.end());
         ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
@@ -1750,17 +1774,20 @@ struct HostMlxRowTable {
         std::vector<uint64_t> todo;
         for (const int32_t id : ids)
             if (id >= 0 && !cache->lookup(uint64_t(id), probe.data())) todo.push_back(uint64_t(id));
-        constexpr size_t kThreads = 16;
-        std::vector<std::thread> ts;
-        for (size_t w = 0; w < std::min(kThreads, todo.size()); ++w)
-            ts.emplace_back([&, w] {
-                std::vector<uint8_t> buf(row_bytes);
-                for (size_t i = w; i < todo.size(); i += kThreads) {
-                    read_raw(todo[i], buf.data());
-                    cache->insert(todo[i], buf.data());
-                }
+        if (todo.empty()) return;
+        if (todo.size() <= 16) {
+            std::vector<uint8_t> bufs(todo.size() * row_bytes);
+            cache->pool.run(todo.size() * 2, [&](size_t t) {
+                read_raw_split(todo[t >> 1], bufs.data() + (t >> 1) * row_bytes, int(t & 1));
             });
-        for (auto& t : ts) t.join();
+            for (size_t i = 0; i < todo.size(); ++i) cache->insert(todo[i], bufs.data() + i * row_bytes);
+            return;
+        }
+        cache->pool.run(todo.size(), [&](size_t i) {
+            std::vector<uint8_t> buf(row_bytes);
+            read_raw(todo[i], buf.data());
+            cache->insert(todo[i], buf.data());
+        });
     }
 
     mlx::core::array gather(const std::vector<uint32_t>& ids) const {
@@ -1808,16 +1835,32 @@ struct HostMlxRowTable {
                 }
             }
             group_start.push_back(m);
-            cache->pool.run(unique_ids.size(), [&](size_t u) {
-                std::vector<uint8_t> buf(row_bytes);
-                read_raw(unique_ids[u], buf.data());
-                cache->insert(unique_ids[u], buf.data());
-                const size_t first_idx = order[group_start[u]].second;
-                float* first_dst = out.data() + first_idx * size_t(cols);
-                decode_raw(buf.data(), first_dst);
-                for (size_t k = group_start[u] + 1; k < group_start[u + 1]; ++k)
-                    std::memcpy(out.data() + order[k].second * size_t(cols), first_dst, size_t(cols) * sizeof(float));
-            });
+            if (unique_ids.size() <= 16) {
+                std::vector<uint8_t> bufs(unique_ids.size() * row_bytes);
+                cache->pool.run(unique_ids.size() * 2, [&](size_t t) {
+                    read_raw_split(unique_ids[t >> 1], bufs.data() + (t >> 1) * row_bytes, int(t & 1));
+                });
+                for (size_t u = 0; u < unique_ids.size(); ++u) {
+                    const uint8_t* bp = bufs.data() + u * row_bytes;
+                    cache->insert(unique_ids[u], bp);
+                    const size_t first_idx = order[group_start[u]].second;
+                    float* first_dst = out.data() + first_idx * size_t(cols);
+                    decode_raw(bp, first_dst);
+                    for (size_t k = group_start[u] + 1; k < group_start[u + 1]; ++k)
+                        std::memcpy(out.data() + order[k].second * size_t(cols), first_dst, size_t(cols) * sizeof(float));
+                }
+            } else {
+                cache->pool.run(unique_ids.size(), [&](size_t u) {
+                    std::vector<uint8_t> buf(row_bytes);
+                    read_raw(unique_ids[u], buf.data());
+                    cache->insert(unique_ids[u], buf.data());
+                    const size_t first_idx = order[group_start[u]].second;
+                    float* first_dst = out.data() + first_idx * size_t(cols);
+                    decode_raw(buf.data(), first_dst);
+                    for (size_t k = group_start[u] + 1; k < group_start[u + 1]; ++k)
+                        std::memcpy(out.data() + order[k].second * size_t(cols), first_dst, size_t(cols) * sizeof(float));
+                });
+            }
         }
         return mx::array(out.data(), {int(n), cols}, mx::float32);
     }

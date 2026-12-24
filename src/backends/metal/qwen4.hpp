@@ -67,7 +67,7 @@ public:
     mlx::core::array verify_device(const mlx::core::array& ids, Verification& batch);
     void accept_prefix(const Verification& batch, size_t count);
     mlx::core::array verify_tree_device(const mlx::core::array& ids, const std::vector<int32_t>& parents,
-                                        Verification& batch);
+                                        Verification& batch, const std::vector<uint32_t>* host_ids = nullptr);
     mlx::core::array verify_tree_device(const mlx::core::array& ids, const mlx::core::array& parents,
                                         const mlx::core::array& depth, const mlx::core::array& visible,
                                         Verification& batch);

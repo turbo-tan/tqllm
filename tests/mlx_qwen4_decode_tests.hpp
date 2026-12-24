@@ -8,6 +8,7 @@
 #include <mlx/primitives.h>
 #include "dflash_block_mask.hpp"
 #include "qwen4.hpp"
+#include "qwen4_dflash2.hpp"
 #include "qwen4_dflash2_metal.hpp"
 
 static void test_qwen4_slice_prefix() {
@@ -764,4 +765,59 @@ static void test_q4d_deferred_mlx_fallback() {
         check(false, "def_mlx_fb_stage_tap_no_throw");
     }
     m.set_stage_tap(nullptr);
+}
+
+static void test_q4_tree_walk_gather() {
+    const int feat_w = 256;
+    auto run_case = [&](const char* name, const std::vector<uint32_t>& ids, const std::vector<int32_t>& parents,
+                        const std::vector<uint32_t>& choices, int32_t pos0, int out_rows) {
+        const int nodes = int(ids.size());
+        std::vector<float> fv(size_t(nodes) * feat_w);
+        for (int r = 0; r < nodes; ++r)
+            for (int c = 0; c < feat_w; ++c) fv[size_t(r) * feat_w + c] = float((r + 1) * 0.25f) + float(c) * 0.001f;
+        auto feats = mx::astype(mx::array(fv.data(), {nodes, feat_w}, mx::float32), mx::bfloat16);
+        auto ch = mx::array(choices.data(), {nodes}, mx::uint32);
+        auto pos = mx::array(pos0, mx::int32);
+        mx::eval(feats, ch, pos);
+
+        auto tw = q4_tree_walk_gather_impl(ch, feats, pos, ids, parents, out_rows);
+        mx::eval({tw.acc, tw.rows, tw.next_anchor, tw.next_position, tw.features});
+
+        Qwen4StepPlan plan;
+        plan.ids = ids;
+        plan.parents = parents;
+        const auto kept = qwen4_walk(plan, choices.data());
+        const int exp_acc = int(kept.size()) - 1;
+        check(tw.acc.item<int32_t>() == exp_acc, (std::string("tw_acc_") + name).c_str());
+        check(tw.rows.item<int32_t>() == exp_acc + 1, (std::string("tw_rows_") + name).c_str());
+        check(tw.next_anchor.item<uint32_t>() == choices[size_t(kept.back())], (std::string("tw_anchor_") + name).c_str());
+        check(tw.next_position.item<int32_t>() == pos0 + exp_acc + 1, (std::string("tw_pos_") + name).c_str());
+
+        std::vector<int32_t> exp_kept(size_t(out_rows), 0);
+        for (size_t i = 0; i < kept.size() && i < exp_kept.size(); ++i) exp_kept[i] = kept[i];
+        auto ref_feats = mx::take(feats, mx::array(exp_kept.data(), {out_rows}, mx::int32), 0);
+        auto eq = mx::all(mx::equal(tw.features, ref_feats));
+        mx::eval(eq);
+        check(eq.item<bool>(), (std::string("tw_feats_exact_") + name).c_str());
+    };
+
+    // Branched 10-node tree: root=0, branch A: 0->1->2->3, branch B: 0->4->5, branch C: 0->1->6->7, 4->8->9
+    const std::vector<uint32_t> tids{10, 20, 30, 40, 50, 60, 70, 80, 90, 100};
+    const std::vector<int32_t> tpar{-1,  0,  1,  2,  0,  4,  1,  6,  4,   8};
+    run_case("zero_acc", tids, tpar, {999, 30, 40, 5, 60, 6, 80, 7, 100, 8}, 100, 8);
+    run_case("branch_a_full", tids, tpar, {20, 30, 40, 777, 60, 6, 80, 7, 100, 8}, 100, 8);
+    run_case("branch_c", tids, tpar, {20, 70, 40, 5, 60, 6, 80, 888, 100, 8}, 250, 8);
+    run_case("branch_b_deep", tids, tpar, {50, 30, 40, 5, 90, 6, 80, 7, 100, 555}, 500, 8);
+
+    // 16-node chain, full accept (acc = 15, rows = 16)
+    std::vector<uint32_t> cids(16), cch(16);
+    std::vector<int32_t> cpar(16);
+    for (int i = 0; i < 16; ++i) {
+        cids[size_t(i)] = uint32_t(1000 + i);
+        cpar[size_t(i)] = i - 1;
+        cch[size_t(i)] = uint32_t(1000 + i + 1);
+    }
+    run_case("chain16_full", cids, cpar, cch, 4096, 16);
+    cch[5] = 4242;
+    run_case("chain16_mid", cids, cpar, cch, 4096, 16);
 }

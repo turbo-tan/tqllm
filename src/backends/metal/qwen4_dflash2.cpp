@@ -646,4 +646,13 @@ void Qwen4DFlash2::warm_up() {
     mx::synchronize();
 }
 
+Q4TreeWalkOut q4_tree_walk_gather(const mx::array& choices,
+                                  const mx::array& features,
+                                  const mx::array& position,
+                                  const std::vector<uint32_t>& ids,
+                                  const std::vector<int32_t>& parents,
+                                  int out_rows) {
+    return q4_tree_walk_gather_impl(choices, features, position, ids, parents, out_rows);
+}
+
 }  // namespace tqllm::mlx_backend
