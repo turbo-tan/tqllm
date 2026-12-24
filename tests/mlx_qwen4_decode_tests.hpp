@@ -810,7 +810,7 @@ static void test_q4d_lm_head_argmax() {
     mx::eval({ones_hc, ab_w, c1d_w, a_neg, dt_b, gn_w});
     for (int fmt = 0; fmt < 2; ++fmt) {
         const bool mxfp4 = (fmt == 1);
-        const int V = mxfp4 ? 32800 : 16448;  // >= 1024 blocks so split=1; non-multiple of 128 exercises tail TG + multi-TG merge
+        const int V = mxfp4 ? 65568 : 32800;  // blocks >= 2048 (mxfp4) / 1024 (affine) so split=1; non-multiple of 128 exercises tail TG + merge
         auto lm_m = mk_lm(V, H, 25u + uint32_t(fmt), mxfp4);
         Q4DecodeModelSpec sp{};
         sp.layers = 1; sp.hidden = H; sp.hc = hc; sp.hc_low = hc_low;

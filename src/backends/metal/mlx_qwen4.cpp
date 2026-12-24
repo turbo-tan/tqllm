@@ -113,6 +113,7 @@ struct Qwen4::Impl {
             if ((i & 3) == 3) mx::clear_cache();
         }
         eval_model_arrays();
+        mx::clear_cache();
         if (hd == 256) warm_exact_attention_kernels(heads, kvheads);
         if (hd == 256 && std::any_of(lw.begin(), lw.end(), [](const auto& l) { return l.qsa.has_value(); })) warm_qsa_prefill_kernels(heads, kvheads);
         if (!lw.empty()) warm_qwen4_moe_prefill(lw[0].exps_gate, lw[0].exps_up, lw[0].exps_down, hidden, topk, experts);
@@ -1946,7 +1947,7 @@ void Qwen4::warm_up(int verify_rows, int prefill_rows) {
         auto l1 = impl_->forward({&tok, 1}, false);
         mx::eval(l1);
     }
-    if (verify_rows > 1) qwen4_warm_steps(*this, 16);
+    if (verify_rows > 1) { qwen4_warm_steps(*this, 16); mx::clear_cache(); }
     std::vector<int> warm_rows{68, 1024};  // short tail + >=1024/2048 fused SDPA / HC-epilogue / qsa_rows prefill pipelines
     if (impl_->context >= 2048) warm_rows.push_back(2048);
     if (prefill_rows > 2048 && impl_->context >= prefill_rows) warm_rows.push_back(prefill_rows);
@@ -1957,6 +1958,7 @@ void Qwen4::warm_up(int verify_rows, int prefill_rows) {
         if (pwn == 2048 && impl_->qsa_min > 0 && impl_->context >= 2048 + 256)
             mx::eval(impl_->forward(std::vector<uint32_t>(256u, 1u), false));
         if (verify_rows > 1 && pwn >= 4096) qwen4_warm_steps(*this, 16);  // decode rows attend sparsely from 4096 keys
+        mx::clear_cache();
     }
     impl_->dflash_capture = false;
     if (impl_->draft_lm_head) mx::eval(draft_lm_head_matmul(mx::zeros({std::max(1, verify_rows - 1), impl_->hidden}, mx::bfloat16)));
