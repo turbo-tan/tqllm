@@ -1887,8 +1887,13 @@ void MuseEngine::synchronize() {
     host_stage_busy_ = false;
 }
 
-size_t MuseEngine::kv_token_bytes() const {
-    return (context_ > 0 && kv_total_bytes_ > 0) ? (kv_total_bytes_ / size_t(context_)) : 0u;
+EngineMemory MuseEngine::memory_report() const {
+    EngineMemory m;
+    m.kv_token = context_ > 0 ? kv_total_bytes_ / size_t(context_) : 0u;
+    m.kv_device = kv_total_bytes_;
+    m.placed_embed = embd_host_bytes_;
+    m.placeable_embed = embd_vram_bytes_;
+    return m;
 }
 
 #ifndef TQLLM_MUSE_HAS_INPUT
@@ -1919,12 +1924,15 @@ void MuseEngine::apply_chunk_images(uint32_t, int, bf16 *) {}
 std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
                                          const std::string & draft, const std::string & kv_format,
                                          bool split_layers, const std::vector<uint32_t> & split_at,
-                                         bool split_tp, int slots, int embed_host, int qsa_from) {
-    return std::make_unique<muse_detail::MuseEngine>(path, tokenizer, context, draft, kv_format,
-                                                     split_layers, split_at, std::vector<int>{}, split_tp, slots, embed_host, qsa_from);
+                                         bool split_tp, int slots, int embed_host, const MuseLoadOptions & load) {
+    auto e = std::make_unique<muse_detail::MuseEngine>(path, tokenizer, context, draft, kv_format, split_layers, split_at,
+                                                       std::vector<int>{}, split_tp, slots, embed_host, load.qsa_from);
+    if (!load.tree) e->set_tree(false);
+    e->set_prompt_cache(load.prompt_cache);
+    return e;
 }
 
-std::unique_ptr<Engine> make_muse_engine_gguf(const GgufFile & f, const std::string & tokenizer, uint32_t context,
+std::unique_ptr<muse_detail::MuseEngine> make_muse_engine_gguf(const GgufFile & f, const std::string & tokenizer, uint32_t context,
                                               const std::string & draft, const std::string & kv_format,
                                               bool split_layers, const std::vector<uint32_t> & split_at,
                                               const std::vector<int> & device_override, bool split_tp, int slots,

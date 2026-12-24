@@ -20,7 +20,7 @@ namespace lockstep {
 enum class Op : uint32_t {
     stop = 1, step, verify, commit, generate_spec, ignore_eos, continuation, penalties, sampling, select_slot, spec_begin,
     spec_advance, spec_abort, spec_step, spec_finish, drafter_features, prefill_state, full_logits, kv_idle_step,
-    prompt_images, spec_stop, drain_idle,
+    prompt_images, spec_stop, drain_idle, lora,
 };
 
 // Each rank needs the image's position, grid and cache key. The call carries no embedding pointer; Qwen4 transfers
@@ -92,7 +92,7 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     // The sender may already be waiting for this prefill (or a collective drain_idle). If decoding or running it
     // fails, the follower must close the link instead of treating it as a symmetric engine failure.
     recoverable = op != Op::prompt_images && op != Op::spec_begin &&
-                  op != Op::generate_spec && op != Op::prefill_state &&
+                  op != Op::generate_spec && op != Op::prefill_state && op != Op::lora &&
                   !(op == Op::drain_idle && e.drain_idle_collective());
     switch (op) {
     case Op::stop: return false;
@@ -123,6 +123,14 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     case Op::penalties: {
         const auto rep = r.get<float>();
         e.set_penalties(rep, r.get<float>());
+        break;
+    }
+    case Op::lora: {
+        const auto scales = r.vec<float>();
+        if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
+        // a wrong number of scales fails on both ranks before anything changes; an upload can fail on this rank alone
+        recoverable = scales.size() != size_t(e.lora_count());
+        e.set_lora(scales);
         break;
     }
     case Op::sampling: {
@@ -225,6 +233,11 @@ public:
         call(lockstep::Writer(lockstep::Op::sampling).put(t).put(tp).put(int32_t(tk)).put(seed).put(presence));
         e_->set_sampling(t, tp, tk, seed, presence);
     }
+    int lora_count() const override { return e_->lora_count(); }
+    void set_lora(const std::vector<float> & scales) override {
+        call(lockstep::Writer(lockstep::Op::lora).vec(scales.data(), scales.size()));
+        e_->set_lora(scales);
+    }
     int slots() const override { return e_->slots(); }
     void follow() override {
         if (rank_ == 0) throw std::runtime_error("lockstep: follow() is for rank 1");
@@ -260,6 +273,7 @@ public:
             fn();
         }
     }
+    std::string kernels() const override { return e_->kernels(); }
     bool has_drafter() const override { return e_->has_drafter(); }
     bool native_mtp() const override { return e_->native_mtp(); }
     bool adaptive_depth() const override { return e_->adaptive_depth(); }
@@ -274,8 +288,7 @@ public:
     bool spec_advance() override { call(lockstep::Writer(lockstep::Op::spec_advance)); return e_->spec_advance(); }
     void spec_abort(int s) override { call(lockstep::Writer(lockstep::Op::spec_abort).put(int32_t(s))); e_->spec_abort(s); }
     // The encoder runs only on rank 0; its memory loans never go over the wire.
-    int lend_device_memory(size_t bytes) override { return rank_ == 0 ? e_->lend_device_memory(bytes) : 0; }
-    void return_device_memory() noexcept override { if (rank_ == 0) e_->return_device_memory(); }
+    MemoryLoans * memory_loans() override { return rank_ == 0 ? e_->memory_loans() : nullptr; }
     void set_prompt_images(const std::vector<PromptImage> & ims) override {
         std::vector<lockstep::ImageSpan> v;
         v.reserve(ims.size());
@@ -330,11 +343,7 @@ public:
     uint32_t vocab() const override { return e_->vocab(); }
     uint32_t eos() const override { return e_->eos(); }
     uint32_t context() const override { return e_->context(); }
-    size_t kv_token_bytes() const override { return e_->kv_token_bytes(); }
-    size_t kv_host_bytes() const override { return e_->kv_host_bytes(); }
-    size_t kv_device_bytes() const override { return e_->kv_device_bytes(); }
-    size_t kv_round_bytes() const override { return e_->kv_round_bytes(); }
-    size_t host_placed_bytes(bool head) const override { return e_->host_placed_bytes(head); }
+    EngineMemory memory_report() const override { return e_->memory_report(); }
     bool kv_idle_pending() const override { return e_->kv_idle_pending(); }
     bool kv_idle_step() override { call(lockstep::Writer(lockstep::Op::kv_idle_step)); return e_->kv_idle_step(); }
     bool idle_pending() const override { return available() && e_->idle_pending(); }

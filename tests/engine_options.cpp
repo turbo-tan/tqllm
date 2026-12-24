@@ -127,6 +127,9 @@ int main() {
     expect(tqllm::kv_unified_error("muse", false, true).find("muse") != std::string::npos &&
            tqllm::kv_unified_error("muse", false, false).empty() && tqllm::kv_unified_error("flashnext", true, true).empty(),
            "--kv-unified: refused only by an engine whose slots cannot share a context");
+    expect(tqllm::lora_error(1, 1).empty() && tqllm::lora_error(0, 0).empty() && tqllm::lora_error(2, 0).empty() &&
+           tqllm::lora_error(2, 1).empty() && !tqllm::lora_error(0, 1).empty() && !tqllm::lora_error(1, 2).empty(),
+           "--lora: a file with adapters of its own (tqSense modes) takes more of them; an engine that loads none refuses");
     std::printf(fail ? "ENGINE_OPTIONS FAIL\n" : "ENGINE_OPTIONS PASS\n");
     return fail ? 1 : 0;
 }

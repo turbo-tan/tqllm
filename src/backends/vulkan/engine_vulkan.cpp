@@ -327,8 +327,12 @@ public:
     uint32_t eos() const override { return eos_; }
     uint32_t context() const override { return context_; }
     std::string kernels() const override { return "vulkan(" + dev_.name() + ", subgroup " + std::to_string(dev_.subgroup()) + ")"; }
-    size_t kv_token_bytes() const override { return size_t(layers_ / interval_) * kv_heads_ * hd_ * 2 * 2; }
-    size_t kv_device_bytes() const override { return kv_token_bytes() * context_; }
+    EngineMemory memory_report() const override {
+        EngineMemory m;
+        m.kv_token = size_t(layers_ / interval_) * kv_heads_ * hd_ * 2 * 2;
+        m.kv_device = m.kv_token * context_;
+        return m;
+    }
     std::string profile(uint32_t token, uint32_t pos) {
         const uint32_t in[2] = {token, pos};
         std::memcpy(step_in_.mapped, in, sizeof(in));

@@ -468,8 +468,12 @@ public:
     std::string kernels() const override {
         return "muse15-vulkan(" + dev_.name() + ", subgroup " + std::to_string(dev_.subgroup()) + ")";
     }
-    size_t kv_token_bytes() const override { return size_t(hp_.global_layer_count()) * size_t(kd_) * 4u; }
-    size_t kv_device_bytes() const override { return kv_total_bytes_; }
+    EngineMemory memory_report() const override {
+        EngineMemory m;
+        m.kv_token = size_t(hp_.global_layer_count()) * size_t(kd_) * 4u;
+        m.kv_device = kv_total_bytes_;
+        return m;
+    }
 
     std::vector<float> last_logits() {
         std::vector<float> v(vocab_);
