@@ -227,6 +227,7 @@ struct MemRun {
     int manifest_drafts = 3;
     bool dflash = false;         // DFlash2 drafter loaded: reserve lazy verify / head buffer room on small cards
     bool kv_unified = false;     // --kv-unified: slots share one context budget; reserve stays 256 MiB and keep_state uses measured state
+    size_t pool_headroom = 0;    // extra CUDA driver pool / multi-slot graph headroom beyond warm-up free VRAM
 };
 
 struct ContextKeep { size_t state = 0, reserve = 0; };
@@ -347,6 +348,25 @@ struct SlotPlan {
     bool adaptive = false;
 };
 
+// CUDA stream-ordered pool headroom on discrete multi-slot DFlash2 GPUs: steady-state multi-slot decode and
+// captured FullMultiGraphs grow the driver pool beyond warm-up in proportion to the decode arena, drafter weights,
+// and per-slot decode buffers. Deriving that headroom up front avoids oversizing banks and shrinking mid-request.
+inline size_t multi_slot_pool_headroom(bool small_card, bool unified_memory, size_t sequences,
+                                       size_t arena_decode_bytes, size_t drafter_bytes, size_t seq_state_bytes) noexcept {
+    if (small_card || unified_memory || sequences <= 1 || !drafter_bytes) return 0;
+    return arena_decode_bytes + drafter_bytes + sequences * seq_state_bytes;
+}
+
+// Keep budget beside expert banks at start-up: includes shared --context K/V once when --kv-unified shares one
+// context across slots (so measured per-slot probe state does not drop long-context K/V to ~8 MiB) plus pool_headroom.
+inline size_t auto_plan_keep_bytes(const MemRun & r, size_t state_estimate, size_t measured_keep_state,
+                                   size_t reserve, size_t extra = 0) {
+    if (r.small_card) return small_card_auto_keep_bytes(r.dflash) + extra;
+    size_t keep = auto_keep_bytes(r.sequences, measured_keep_state, reserve);
+    if (r.kv_unified && r.sequences > 1) keep += state_estimate;
+    return keep + r.pool_headroom + extra;
+}
+
 // slots=auto: free = device memory free with no bank, extra = what rebuilding the banks took beyond the slots (measured
 // by the engine's rounds), slot_bytes = one slot in every layer. Drafts: one sequence drafts adaptively (up to 5, or 7
 // when every expert is resident), a CPU pool's row budget caps the block (4 rows: 3 drafts, and the verify floor follows);
@@ -356,7 +376,7 @@ inline SlotPlan auto_slot_plan(const MemShape & s, const MemRun & r, size_t free
     SlotPlan p;
     const ContextKeep ck = context_keep(s, r);
     const size_t state = keep_state(s, r, ck.state, measured_state);
-    p.keep = (r.small_card ? small_card_auto_keep_bytes(r.dflash) : auto_keep_bytes(r.sequences, state, ck.reserve)) + extra;
+    p.keep = auto_plan_keep_bytes(r, ck.state, state, ck.reserve, extra);
     p.slots = tqllm::auto_expert_slots(free, p.keep, slot_bytes, s.experts);
     p.drafts = r.manifest_drafts;
     if (r.sequences == 1) {

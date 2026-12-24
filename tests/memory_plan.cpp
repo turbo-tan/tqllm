@@ -647,6 +647,41 @@ int main() {
               "shrink_banks_to_fit: respects retry_if_short=false and runs 1 unpadded round");
     }
 
+    // Section 6 (.11 RTX 3090 24 GB UD-IQ4_XS, --np 4 --kv-unified --context 140000 -ctk q8_0 -ctv q4_0):
+    // Startup probe measured 102 MiB (94 MiB fixed + 8 MiB KV) with 19,957 MiB free before post-bank draft/embd
+    // uploads (19,139 MiB free after ~818 MiB uploads), 65 MiB per expert slot (256 experts = 16,640 MiB).
+    // Without counting the shared --context KV (1,304.5 MiB) and multi-slot pool growth (~1.28 GiB to 4.5-5.2 GB),
+    // startup kept only 818 MiB and oversized to 256 slots, forcing banks to shrink mid-run (2,778 misses, 619 ms TTFT).
+    {
+        MemShape q4_ud;
+        q4_ud.attention_layers = 10; q4_ud.kv_heads = 2; q4_ud.head_dim = 256;
+        q4_ud.index_dim = 128; q4_ud.experts = 256; q4_ud.topk = 10; q4_ud.kv_pos_bytes = 832;
+        const size_t slot_ud = 65 * kMiB, meas = 102 * kMiB;
+
+        MemRun r_long;
+        r_long.context = 140000; r_long.sequences = 4; r_long.caching = true;
+        r_long.kv_unified = true; r_long.dflash = true;
+        const size_t arena_dec = 160 * kMiB, drafter_b = 591 * kMiB;
+        r_long.pool_headroom = multi_slot_pool_headroom(r_long.small_card, false, r_long.sequences, arena_dec, drafter_b, meas);
+        const ContextKeep ck_long = context_keep(q4_ud, r_long);
+        const SlotPlan p_long = auto_slot_plan(q4_ud, r_long, 19139 * kMiB, slot_ud, meas);
+        // Must reserve >= shared --context KV (1,304.5 MiB) + 3 extra slot states (306 MiB) + reserve (256) +
+        // working room (256) + pool headroom (1,159) = 3,281.5 MiB, sizing below 256 so banks stay steady at runtime.
+        check(p_long.keep >= ck_long.state + 3 * meas + ck_long.reserve + r_long.pool_headroom,
+              "kv_unified 140K keeps shared context KV + multi-slot pool headroom (got " +
+              std::to_string(p_long.keep / kMiB) + " MiB)");
+        check(p_long.slots > 230 && p_long.slots < 256,
+              "3090 UD-IQ4_XS 140K starts below 256 slots to avoid runtime bank shrink (got " +
+              std::to_string(p_long.slots) + ")");
+
+        // Short context (8192) keeps small KV (~76 MiB) and still fits all 256 experts (zero short-context loss).
+        MemRun r_short = r_long;
+        r_short.context = 8192;
+        const SlotPlan p_short = auto_slot_plan(q4_ud, r_short, 19139 * kMiB, slot_ud, meas);
+        check(p_short.slots == 256,
+              "3090 UD-IQ4_XS 8K keeps all 256 slots resident (got " + std::to_string(p_short.slots) + ")");
+    }
+
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }
