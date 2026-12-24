@@ -187,6 +187,71 @@ bool json_bool(const Json & o, const char * k, bool def_v) {
     return v->num != 0;
 }
 
+const Json * find_vision_obj(const Json & root, bool from_params, bool strict = true) {
+    const Json * ve = root.get("vision_encoder");
+    if (ve && ve->kind != Json::Null) {
+        if (ve->kind != Json::Object) {
+            if (strict) throw std::runtime_error("vision: expected object for vision_encoder");
+            return nullptr;
+        }
+        return ve;
+    }
+    if (from_params) return nullptr;
+    const Json * vc = root.get("vision_config");
+    if (vc && vc->kind != Json::Null) {
+        if (vc->kind != Json::Object) {
+            if (strict) throw std::runtime_error("vision: expected object for vision_config");
+            return nullptr;
+        }
+        return vc;
+    }
+    return nullptr;
+}
+
+bool is_nemochonk_config_json(const Json & root) {
+    if (root.kind != Json::Object) return false;
+    if (const Json * ve = root.get("vision_encoder"); ve && ve->kind == Json::Object) return true;
+    if (const Json * mt = root.get("model_type"); mt && mt->kind == Json::String) {
+        if (mt->str == "mistral_large5" || mt->str == "nemochonk") return true;
+    }
+    if (const Json * arch = root.get("architectures"); arch && arch->kind == Json::Array) {
+        for (const Json & a : arch->arr) {
+            if (a.kind != Json::String) continue;
+            if (a.str == "MistralLarge5ForCausalLM" || a.str == "MistralLarge5ForConditionalGeneration" ||
+                a.str == "NemoChonkMistral") {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool is_float_st_dtype(const std::string & dt) { return dt == "BF16" || dt == "F16" || dt == "F32"; }
+
+void read_tekken_sentinel_ids(const fs::path & dir, int & break_id, int & end_id) {
+    std::error_code ec;
+    const fs::path tk_path = dir / "tekken.json";
+    if (!fs::is_regular_file(tk_path, ec)) return;
+    const Json tk = parse_json(slurp_file(tk_path));
+    if (tk.kind != Json::Object) throw std::runtime_error("vision: invalid tekken.json");
+    const Json * st = tk.get("special_tokens");
+    if (!st || st->kind == Json::Null) return;
+    if (st->kind != Json::Array) throw std::runtime_error("vision: tekken.json special_tokens must be an array");
+    for (const Json & item : st->arr) {
+        if (item.kind != Json::Object) continue;
+        const Json * s = item.get("token_str");
+        if (!s || s->kind != Json::String) continue;
+        if (s->str != "[IMG_BREAK]" && s->str != "[IMG_END]") continue;
+        const Json * r = item.get("rank");
+        if (!r || r->kind != Json::Number)
+            throw std::runtime_error("vision: invalid rank for " + s->str + " in tekken.json");
+        const int id = int(check_i64(r->num, 0, (1 << 24) - 1,
+                                     s->str == "[IMG_BREAK]" ? "image_break_token_id" : "image_end_token_id"));
+        if (s->str == "[IMG_BREAK]") break_id = id;
+        else end_id = id;
+    }
+}
+
 class NemoChonkVision final : public VisionEncoder {
 public:
     NemoChonkVision(cudaStream_t s) : st(s), use_bf16(has_mma_m16n8()) {
@@ -198,34 +263,92 @@ public:
 
     void load_hf(const std::string & dir_str) {
         const fs::path dir(dir_str);
-        const Json root = parse_json(slurp_file(dir / "params.json"));
-        if (root.kind != Json::Object) throw std::runtime_error("vision: invalid params.json");
-        const Json * ve = root.get("vision_encoder");
-        if (!ve || ve->kind != Json::Object)
+        const auto index = safetensors_index(dir);
+        std::error_code ec;
+        const bool has_params = fs::is_regular_file(dir / "params.json", ec);
+        const bool has_config = !has_params && fs::is_regular_file(dir / "config.json", ec);
+        if (!has_params && !has_config)
+            throw std::runtime_error("vision: missing params.json and config.json in " + dir_str);
+
+        const Json root = parse_json(slurp_file(dir / (has_params ? "params.json" : "config.json")));
+        if (root.kind != Json::Object)
+            throw std::runtime_error(has_params ? "vision: invalid params.json" : "vision: invalid config.json");
+        if (!has_params && !is_nemochonk_config_json(root))
+            throw std::runtime_error("vision: config.json is not a NemoChonk/Mistral-5 model");
+        const Json * ve = find_vision_obj(root, has_params, /*strict=*/true);
+        if (has_params && !ve)
             throw std::runtime_error("vision: params.json has no vision_encoder object");
 
-        proj = json_int(root, "dim", 3072, 1, 65536);
-        eps = json_f32(root, "norm_eps", 1e-5f);
-        n_embd = json_int(*ve, "hidden_size", 2048, 1, 65536);
-        n_ff = json_int(*ve, "intermediate_size", 6144, 1, 262144);
-        n_layer = json_int(*ve, "num_hidden_layers", 30, 1, 256);
-        n_head = json_int(*ve, "num_attention_heads", 16, 1, 256);
-        patch = json_int(*ve, "patch_size", 14, 1, 256);
-        merge = json_int(*ve, "spatial_merge_size", 2, 1, 16);
-        const int min_img = patch * merge;
-        max_image_size = json_int(*ve, "max_image_size",
-                                  json_int(*ve, "image_size", std::max(1540, min_img), min_img, 16384),
-                                  min_img, 16384);
-        rope_theta = json_f32(*ve, "rope_theta", 10000.0f);
-        add_pre_mm_norm = json_bool(*ve, "add_pre_mm_projector_layer_norm", true);
-        if (json_bool(*ve, "adapter_bias", false))
-            throw std::runtime_error("vision: NemoChonk adapter_bias=true is not supported");
-        gelu_tanh = json_bool(*ve, "projector_gelu_tanh_approximate", true);
-        const int break_id = json_int(*ve, "image_break_token_id", 12, 0, (1 << 24) - 1);
-        const int end_id = json_int(*ve, "image_end_token_id", 13, 0, (1 << 24) - 1);
-        validate_hyperparams();
+        int def_proj = 3072, def_embd = 2048, def_ff = 6144, def_layers = 30, def_patch = 14, def_merge = 2;
+        bool def_pre_mm = true;
+        int break_id = 12, end_id = 13;
+        if (!has_params) {
+            auto find_st = [&](const std::string & name, size_t rank) -> const SafeTensor & {
+                const auto it = index.find(name);
+                if (it == index.end() || it->second.shape.size() != rank)
+                    throw std::runtime_error("vision: missing or malformed safetensor " + name);
+                return it->second;
+            };
+            const SafeTensor & pc = find_st("vision_encoder.patch_conv.weight", 4);
+            if (pc.shape[1] != 3u || pc.shape[2] == 0 || pc.shape[2] != pc.shape[3])
+                throw std::runtime_error("vision: invalid patch_conv shape");
+            def_embd = int(check_i64(double(pc.shape[0]), 1, 65536, "hidden_size"));
+            def_patch = int(check_i64(double(pc.shape[2]), 1, 256, "patch_size"));
+            const SafeTensor & w1_0 = find_st("vision_encoder.transformer.layers.0.feed_forward.w1.weight", 2);
+            def_ff = int(check_i64(double(w1_0.shape[0]), 1, 262144, "intermediate_size"));
+            def_layers = 0;
+            while (index.count("vision_encoder.transformer.layers." + std::to_string(def_layers) +
+                               ".attention.wq.weight") > 0) {
+                ++def_layers;
+            }
+            if (def_layers <= 0 || def_layers > 256)
+                throw std::runtime_error("vision: could not determine vision layer count from safetensors");
+            const SafeTensor & mg = find_st("patch_merger.merging_layer.weight", 2);
+            if (mg.shape[0] != uint64_t(def_embd) || mg.shape[1] == 0 || (mg.shape[1] % uint64_t(def_embd)) != 0)
+                throw std::runtime_error("vision: invalid patch_merger shape");
+            const uint64_t m2 = mg.shape[1] / uint64_t(def_embd);
+            def_merge = int(std::lround(std::sqrt(double(m2))));
+            if (def_merge < 1 || def_merge > 16 || uint64_t(def_merge) * uint64_t(def_merge) != m2)
+                throw std::runtime_error("vision: invalid spatial_merge_size in patch_merger");
+            const SafeTensor & ad_in = find_st("vision_language_adapter.w_in.weight", 2);
+            def_proj = int(check_i64(double(ad_in.shape[0]), 1, 65536, "projection_dim"));
+            def_pre_mm = index.count("pre_mm_projector_norm.weight") > 0;
+            read_tekken_sentinel_ids(dir, break_id, end_id);
+        }
 
-        const auto index = safetensors_index(dir);
+        const Json empty_ve{};
+        const Json & vo = ve ? *ve : empty_ve;
+        proj = has_params ? json_int(root, "dim", def_proj, 1, 65536)
+                          : json_int(root, "hidden_size", json_int(root, "dim", def_proj, 1, 65536), 1, 65536);
+        eps = has_params ? json_f32(root, "norm_eps", 1e-5f)
+                         : json_f32(root, "rms_norm_eps", json_f32(root, "norm_eps", 1e-5f));
+        n_embd = json_int(vo, "hidden_size", def_embd, 1, 65536);
+        n_ff = json_int(vo, "intermediate_size", def_ff, 1, 262144);
+        n_layer = json_int(vo, "num_hidden_layers", def_layers, 1, 256);
+        patch = json_int(vo, "patch_size", def_patch, 1, 256);
+        merge = json_int(vo, "spatial_merge_size", def_merge, 1, 16);
+        const int def_heads = has_params
+            ? 16
+            : (((n_embd % 128) == 0 && n_embd >= 128 && (n_embd / 128) <= 256) ? (n_embd / 128) : 0);
+        n_head = json_int(vo, "num_attention_heads", def_heads, 1, 256);
+        if (n_head <= 0 || n_head > 256)
+            throw std::runtime_error("vision: cannot infer num_attention_heads without vision_config");
+        const int min_img = patch * merge;
+        max_image_size = json_int(vo, "max_image_size",
+                                  json_int(vo, "image_size", std::max(1540, min_img), min_img, 16384),
+                                  min_img, 16384);
+        rope_theta = json_f32(vo, "rope_theta", 10000.0f);
+        add_pre_mm_norm = json_bool(vo, "add_pre_mm_projector_layer_norm", def_pre_mm);
+        if (json_bool(vo, "adapter_bias", false))
+            throw std::runtime_error("vision: NemoChonk adapter_bias=true is not supported");
+        gelu_tanh = json_bool(vo, "projector_gelu_tanh_approximate", true);
+        if (!has_params) {
+            break_id = json_int(root, "image_break_token_id", break_id, 0, (1 << 24) - 1);
+            end_id = json_int(root, "image_end_token_id", end_id, 0, (1 << 24) - 1);
+        }
+        break_id = json_int(vo, "image_break_token_id", break_id, 0, (1 << 24) - 1);
+        end_id = json_int(vo, "image_end_token_id", end_id, 0, (1 << 24) - 1);
+        validate_hyperparams();
         auto req_st = [&](const std::string & name, std::initializer_list<uint64_t> shape) -> TensorSlice {
             const auto it = index.find(name);
             if (it == index.end()) throw std::runtime_error("vision: missing safetensor " + name);
@@ -834,15 +957,29 @@ bool has_nemochonk_embedded_vision(const std::string & path) {
         const fs::path dir(path);
         std::error_code ec;
         if (!fs::is_directory(dir, ec)) return false;
-        const fs::path params = dir / "params.json";
-        if (!fs::is_regular_file(params, ec)) return false;
-        const Json root = parse_json(slurp_file(params));
+        const bool has_params = fs::is_regular_file(dir / "params.json", ec);
+        const bool has_config = !has_params && fs::is_regular_file(dir / "config.json", ec);
+        if (!has_params && !has_config) return false;
+        const Json root = parse_json(slurp_file(dir / (has_params ? "params.json" : "config.json")));
         if (root.kind != Json::Object) return false;
-        const Json * ve = root.get("vision_encoder");
-        if (!ve || ve->kind != Json::Object) return false;
+        if (has_params) {
+            if (!find_vision_obj(root, /*from_params=*/true, /*strict=*/false)) return false;
+        } else {
+            if (!is_nemochonk_config_json(root)) return false;
+        }
         const auto idx = safetensors_index(dir);
-        return idx.count("vision_encoder.patch_conv.weight") > 0 &&
-               idx.count("patch_merger.merging_layer.weight") > 0;
+        auto has_float = [&](const char * name) {
+            const auto it = idx.find(name);
+            return it != idx.end() && is_float_st_dtype(it->second.dtype);
+        };
+        if (!has_float("vision_encoder.patch_conv.weight") || !has_float("patch_merger.merging_layer.weight"))
+            return false;
+        if (!has_params) {
+            return has_float("vision_language_adapter.w_in.weight") &&
+                   has_float("vision_language_adapter.w_out.weight") &&
+                   has_float("tok_embeddings.weight");
+        }
+        return true;
     } catch (...) {
         return false;
     }
