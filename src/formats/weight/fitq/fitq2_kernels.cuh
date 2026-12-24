@@ -48,34 +48,25 @@ __device__ __forceinline__ void v2_fold_block128(
     if (tok_o_ok) v2_fold_block128_pair<Code>(acc[1], acc[3], dot[1], dot[3], act, tok_o, nb, b);
 }
 
-// 4-step (128-element) input_major tile decode + INT8 MMA across 1..4 8-column groups.
-template<int Code, int NCols>
+// 4-step (128-element) input_major dual-tile decode + INT8 MMA across one 8-column group.
+// `x_row` is pre-offset to `x_base + x_tok * words + (lane & 3)` (or nullptr when out of range).
+template<int Code>
 __device__ __forceinline__ void v2_mma_block128(
     const WarpTileDecoder<Code> & dec, const uint32_t * __restrict__ w_base,
     uint32_t nt, uint32_t row_tile, int b, uint32_t lane,
-    const uint32_t * __restrict__ x_base, int words, const int (&x_tok)[NCols],
-    int count_lim, int (&dot)[NCols][4]) {
+    const uint32_t * __restrict__ x_row, int (&dot)[4]) {
     constexpr uint32_t tw = uint32_t(fitq_tile_words(Code));
     const size_t k_tile_stride = size_t(nt) * tw;
-    const uint32_t t = lane & 3u;
+    const uint32_t * tile0 = w_base + (size_t(uint32_t(b) << 3) * nt + row_tile) * tw;
+    const uint32_t * xb = x_row ? (x_row + size_t(b << 5)) : nullptr;
     #pragma unroll 1
     for (int s = 0; s < 4; ++s) {
-        const int k = (b << 2) + s;
-        const uint32_t kt0 = uint32_t(k) << 1;
-        const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile) * tw;
+        const uint32_t b0_w = xb ? __ldg(xb + size_t(s << 3)) : 0u;
+        const uint32_t b1_w = xb ? __ldg(xb + size_t(s << 3) + 4u) : 0u;
         uint32_t a0, a1, a2, a3;
-        dec.decode_tile(tile0, lane, a0, a1);
-        dec.decode_tile(tile0 + k_tile_stride, lane, a2, a3);
-        const size_t c4 = size_t(k << 3) + t;
-        #pragma unroll
-        for (int j = 0; j < NCols; ++j) {
-            if (j == 0 || (j << 3) < count_lim) {
-                const int tok = x_tok[j];
-                const uint32_t b0_w = tok >= 0 ? __ldg(x_base + size_t(tok) * size_t(words) + c4) : 0u;
-                const uint32_t b1_w = tok >= 0 ? __ldg(x_base + size_t(tok) * size_t(words) + c4 + 4) : 0u;
-                fitq_mma_s8(dot[j], a0, a1, a2, a3, b0_w, b1_w);
-            }
-        }
+        dec.decode_tile_pair(tile0, tile0 + k_tile_stride, lane, a0, a1, a2, a3);
+        fitq_mma_s8(dot, a0, a1, a2, a3, b0_w, b1_w);
+        tile0 += 2u * k_tile_stride;
     }
 }
 

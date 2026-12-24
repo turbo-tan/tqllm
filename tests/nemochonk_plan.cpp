@@ -1525,8 +1525,30 @@ int main() {
         cfg2.n_layer = 1;
         cfg2.layers.resize(1);
         const uint64_t dense_only = nemochonk_fitq2_scratch_bytes(g2, cfg2, 512);
-        // ws_512 = act_b(5632, 512) + 16 = 3,063,824; ws_8 = act_b(5632, 8) + 8*15360*1*4 + 16 = 539,408; shared = 3,063,808.
+        // ws_512 = act_b(5632, 512) + 16 = 3,063,824; ws_8 = act_b(5632, 8) + 8*15360*2*4 + 16 = 1,030,928; shared = 3,063,808.
         check(dense_only == 3063824u + 3063808u, "nemochonk_fitq2_scratch_bytes: fused32 zero-accum dense sizing");
+        // At small C=8 on 15360x5632, ws_8 (splits8 == 2) dominates: act_b(5632, 8)=47,872 + 8*15360*2*4=983,040 + 16 = 1,030,928.
+        const uint64_t dense_c8 = nemochonk_fitq2_scratch_bytes(g2, cfg2, 8);
+        check(dense_c8 == 1030928u + 47872u, "nemochonk_fitq2_scratch_bytes: 15360x5632 C=8 accounts for splits8=2");
+        // Routed down 1536x7168 (cols >= 4096 && rows <= 2048): flat_extra accounts for splits=2 (2 * 16 * K * L * 4).
+        GgufFile g3;
+        g3.tensors["blk.0.ffn_down_exps.weight"].type = GGML_FITQ2_EXPS;
+        g3.tensors["blk.0.ffn_down_exps.weight"].ne = {7168, 1536, 512};
+        NemoChonkConfig cfg3;
+        cfg3.hidden = 5632;
+        cfg3.moe_latent_dim = 1536;
+        cfg3.ff_exp_default = 7168;
+        cfg3.n_expert = 512;
+        cfg3.n_expert_used = 22;
+        cfg3.n_layer = 1;
+        cfg3.layers.resize(1);
+        cfg3.layers[0].has_moe = true;
+        cfg3.layers[0].ff_exp = 7168;
+        const uint64_t exp_c16 = nemochonk_fitq2_scratch_bytes(g3, cfg3, 16);
+        check(exp_c16 == 12799488u, "nemochonk_fitq2_scratch_bytes: exact 422B expert scratch at C=16");
+        // Verify direct down-dominated flat_extra rule (rows=1536, cols=7168, a=16*22=352, splits=2).
+        check(fitq::v2_expert_flat_extra_bytes(1536, 7168, 352, 1) == 2u * 352u * 1536u * 4u,
+              "nemochonk_plan: shared fitq::v2_expert_flat_extra_bytes covers down splits=2");
     }
 
     if (fails) {

@@ -3,6 +3,7 @@
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
 #include "expert_bank_plan.hpp"
+#include "fitq_rules.hpp"
 #include "graph_plan.hpp"
 #include "host_expert_tier_plan.hpp"
 #include "image_cache_key.hpp"
@@ -270,11 +271,8 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
 
 inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChonkConfig & cfg, uint64_t C) {
     bool any_dense = false, any_exp = false;
-    auto align16 = [](uint64_t n) noexcept { return (n + 15u) & ~uint64_t(15u); };
-    auto act_b = [&](uint64_t cols, uint64_t cap) -> uint64_t {
-        if (cols == 0 || (cols % 128u) != 0 || cap == 0) return 0u;
-        const uint64_t nb = cols / 128u;
-        return align16(cap * cols) + align16(cap * nb * 4u) + align16(cap * nb * 4u);
+    auto clamp_i = [](uint64_t v) noexcept -> int {
+        return int(std::min<uint64_t>(v, uint64_t(std::numeric_limits<int>::max())));
     };
     const std::string out_name = nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output);
     const std::string emb_name = nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd);
@@ -286,16 +284,10 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
             any_exp = true;
         } else if (kv.first != emb_name && t.ne.size() == 2 && t.ne[0] > 0 && t.ne[1] > 0) {
             any_dense = true;
-            const uint64_t c = t.ne[0], r = t.ne[1];
             const uint64_t lim = (kv.first == out_name) ? 8u : C;
-            const uint64_t cap = std::min<uint64_t>(lim, 512u);
-            const uint64_t splits8 = (r > 8192u) ? 1u : (c >= 4096u ? (r <= 2048u ? 8u : 4u) : (c >= 2048u ? 2u : 1u));
-            // n > 8 uses fused 128-row prefill kernel (zero accum buffer); n <= 8 uses split-K accum.
-            const uint64_t ab_n = act_b(c, cap);
-            const uint64_t ws_n = (lim > 8u && ab_n > 0u) ? (ab_n + 16u) : 0u;
-            const uint64_t n8 = std::min<uint64_t>(lim, 8u);
-            const uint64_t ws_8 = act_b(c, n8) + align16(n8 * r * splits8 * 4u) + 16u;
-            dense_ws = std::max({dense_ws, ws_n, ws_8});
+            // Conservative rot_out=128 (7<<8) upper bound: GGUF header does not expose per-tensor rot_out.
+            dense_ws = std::max(dense_ws, uint64_t(fitq::v2_dense_workspace_bytes(
+                                              clamp_i(t.ne[1]), clamp_i(t.ne[0]), clamp_i(lim), false, 7u << 8)));
         }
     }
     if (!any_dense && !any_exp) return 0u;
@@ -306,14 +298,7 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
     const uint64_t F_exp = uint64_t(std::max(1, cfg.max_ff_exp()));
     // Matches finalize_a8_workspaces (max of flat small-batch split-K and grouped bounds) + shared a8_shared_act_buf.
     auto flat_extra = [&](uint64_t rows, uint64_t cols) -> uint64_t {
-        const uint64_t a = uint64_t(16) * K;
-        const uint64_t per = (rows + 31u) / 32u;
-        uint64_t worst = a;
-        if (cols >= 1024u && per > 0u) {
-            const uint64_t max_split2 = std::min<uint64_t>(a, 512u / per);
-            worst = std::max(worst, 2u * max_split2);
-        }
-        return worst * rows * 4u;
+        return uint64_t(fitq::v2_expert_flat_extra_bytes(clamp_i(rows), clamp_i(cols), int64_t(16) * int64_t(K), 1));
     };
     uint64_t exp_extra = 0u;
     if (any_exp) {
@@ -332,9 +317,11 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
             exp_extra = std::max({exp_extra, flat_extra(f_m, L), flat_extra(L, f_m)});
         }
     }
-    const uint64_t exp_act = any_exp ? act_b(std::max(L, F_exp), C * K) : 0u;
-    const uint64_t shared_b = std::max(any_dense ? act_b(H, C) : 0u, any_exp ? act_b(L, C) : 0u);
-    return std::max(dense_ws, align16(exp_extra) + exp_act) + shared_b;
+    const uint64_t exp_act = any_exp ? uint64_t(fitq::fitq2_act_buf_bytes(clamp_i(std::max(L, F_exp)), clamp_i(C * K))) : 0u;
+    const uint64_t shared_b = std::max(
+        any_dense ? uint64_t(fitq::fitq2_act_buf_bytes(clamp_i(H), clamp_i(C))) : 0u,
+        any_exp ? uint64_t(fitq::fitq2_act_buf_bytes(clamp_i(L), clamp_i(C))) : 0u);
+    return std::max(dense_ws, uint64_t(fitq::fitq_align16(size_t(exp_extra))) + exp_act) + shared_b;
 }
 
 inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,

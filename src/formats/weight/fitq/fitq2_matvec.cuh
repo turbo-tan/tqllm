@@ -8,8 +8,11 @@ namespace tqllm::fitq {
 
 // Decode / small-batch Block-128 MMA kernel for FITQ 2.0 (fq3p5/fq5/fq6).
 // 256 threads = 2 row-tiles (32 output rows) x 4 K-warps per CTA; each K-warp owns whole 128-blocks.
-template<int Code>
-__global__ void __launch_bounds__(256) fitq2_mma8_k(Mat m, A8Act act, int tokens, float * __restrict__ accum) {
+// When FusedNoRotOut is true (splits == 1 && rot_out == 1, e.g. lm_head fq6), folds unit * s_row in-place
+// and transposes via the existing reduction SMEM for contiguous 16-row coalesced stores directly to `out`.
+template<int Code, bool FusedNoRotOut>
+__global__ void __launch_bounds__(256) fitq2_mma8_k(
+    Mat m, A8Act act, int tokens, float * __restrict__ accum, void * __restrict__ out, A8OutMode mode) {
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
     const uint32_t rt = warp >> 2, kp = warp & 3u;
@@ -19,9 +22,10 @@ __global__ void __launch_bounds__(256) fitq2_mma8_k(Mat m, A8Act act, int tokens
     const int token0 = int(blockIdx.y * 8u);
     const int nb = m.cols >> 7;
     const int words = m.cols >> 2;
-    const int splits = int(gridDim.z), split = int(blockIdx.z);
-    const int b0 = int(int64_t(nb) * split / splits);
-    const int b1 = int(int64_t(nb) * (split + 1) / splits);
+    const int splits = FusedNoRotOut ? 1 : int(gridDim.z);
+    const int split = FusedNoRotOut ? 0 : int(blockIdx.z);
+    const int b0 = (FusedNoRotOut || splits == 1) ? 0 : int((uint32_t(nb) * uint32_t(split)) / uint32_t(splits));
+    const int b1 = (FusedNoRotOut || splits == 1) ? nb : int((uint32_t(nb) * uint32_t(split + 1)) / uint32_t(splits));
 
     const WarpTileDecoder<Code> dec(lane);
     const uint32_t nt = uint32_t(m.rows) >> 4;
@@ -30,7 +34,7 @@ __global__ void __launch_bounds__(256) fitq2_mma8_k(Mat m, A8Act act, int tokens
     const auto * x_base = reinterpret_cast<const uint32_t *>(act.q);
 
     const int tok_in = token0 + int(g);
-    const int x_tok[1] = {tok_in < tokens ? tok_in : -1};
+    const uint32_t * x_row = tok_in < tokens ? (x_base + size_t(tok_in) * size_t(words) + t) : nullptr;
     const int tok_e = token0 + int(2u * t);
     const bool tok_e_ok = tok_e < tokens;
     const int tok_o = tok_e + 1;
@@ -38,31 +42,67 @@ __global__ void __launch_bounds__(256) fitq2_mma8_k(Mat m, A8Act act, int tokens
 
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
     for (int b = b0 + int(kp); b < b1; b += 4) {
-        int dot[1][4] = {{0, 0, 0, 0}};
-        v2_mma_block128<Code, 1>(dec, w_base, nt, row_tile, b, lane, x_base, words, x_tok, 8, dot);
-        v2_fold_block128<Code>(acc, dot[0], act, nb, b, tok_e, tok_e_ok, tok_o, tok_o_ok);
+        int dot[4] = {0, 0, 0, 0};
+        v2_mma_block128<Code>(dec, w_base, nt, row_tile, b, lane, x_row, dot);
+        v2_fold_block128<Code>(acc, dot, act, nb, b, tok_e, tok_e_ok, tok_o, tok_o_ok);
     }
 
-    __shared__ float red[2][4][32][4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) red[rt][kp][lane][i] = acc[i];
+    union RedSlot {
+        float lanes[32][4];
+        float out[8][16];
+    };
+    __shared__ RedSlot red[2][4];
+    if (kp != 0u) {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) red[rt][kp].lanes[lane][i] = acc[i];
+    }
     __syncthreads();
 
     if (kp == 0u) {
         #pragma unroll
         for (int q = 1; q < 4; ++q) {
             #pragma unroll
-            for (int i = 0; i < 4; ++i) acc[i] = __fadd_rn(acc[i], red[rt][q][lane][i]);
+            for (int i = 0; i < 4; ++i) acc[i] = __fadd_rn(acc[i], red[rt][q].lanes[lane][i]);
         }
-        auto * dst = accum + size_t(split) * size_t(tokens) * size_t(m.rows);
         const int row = row0 + int(g);
-        if (tok_e_ok) {
-            dst[size_t(tok_e) * size_t(m.rows) + row] = acc[0];
-            dst[size_t(tok_e) * size_t(m.rows) + row + 8] = acc[2];
+        if constexpr (FusedNoRotOut) {
+            const auto & h = *static_cast<const FitqSlot *>(m.meta);
+            const auto * sc = static_cast<const float *>(m.aux);
+            const float s0 = __fmul_rn(h.unit, __ldg(sc + row));
+            const float s1 = __fmul_rn(h.unit, __ldg(sc + row + 8));
+            const int col = int(2u * t);
+            if (tok_e_ok) {
+                red[rt][0].out[col][g] = __fmul_rn(acc[0], s0);
+                red[rt][0].out[col][g + 8u] = __fmul_rn(acc[2], s1);
+            }
+            if (tok_o_ok) {
+                red[rt][0].out[col + 1][g] = __fmul_rn(acc[1], s0);
+                red[rt][0].out[col + 1][g + 8u] = __fmul_rn(acc[3], s1);
+            }
+        } else {
+            auto * dst = accum + size_t(split) * size_t(tokens) * size_t(m.rows);
+            if (tok_e_ok) {
+                dst[size_t(tok_e) * size_t(m.rows) + row] = acc[0];
+                dst[size_t(tok_e) * size_t(m.rows) + row + 8] = acc[2];
+            }
+            if (tok_o_ok) {
+                dst[size_t(tok_o) * size_t(m.rows) + row] = acc[1];
+                dst[size_t(tok_o) * size_t(m.rows) + row + 8] = acc[3];
+            }
         }
-        if (tok_o_ok) {
-            dst[size_t(tok_o) * size_t(m.rows) + row] = acc[1];
-            dst[size_t(tok_o) * size_t(m.rows) + row + 8] = acc[3];
+    }
+    if constexpr (FusedNoRotOut) {
+        __syncthreads();
+        if (lane >= 16u) return;
+        const int n_tok = min(8, tokens - token0);
+        const int r = row0 + int(lane);
+        const int c0 = int(kp);
+        if (c0 < n_tok) {
+            store_out(out, size_t(token0 + c0) * size_t(m.rows) + size_t(r), red[rt][0].out[c0][lane], mode);
+            if (c0 + 4 < n_tok) {
+                store_out(out, size_t(token0 + c0 + 4) * size_t(m.rows) + size_t(r),
+                          red[rt][0].out[c0 + 4][lane], mode);
+            }
         }
     }
 }
@@ -142,12 +182,18 @@ void launch_v2_mma(const Mat & m, A8Act act, int tokens, int tile, int splits, f
     if (splits <= 0) throw std::invalid_argument("FITQ2 mma: splits must be positive");
     require_v2_s8("FITQ2 mma");
     if (tile == 8) {
-        if (!accum) throw std::invalid_argument("FITQ2 mma8: accum must be non-null");
-        tqllm_dev::prefer_l1(reinterpret_cast<const void *>(fitq2_mma8_k<Code>), 256);
         const int gy = (tokens + 7) / 8;
         if (gy > kMaxGridY) throw std::invalid_argument("FITQ2 mma8: token batch exceeds gridDim.y");
         const dim3 grid(m.rows >> 5, gy, splits);
-        fitq2_mma8_k<Code><<<grid, 256, 0, s>>>(m, act, tokens, accum);
+        if (splits == 1 && (m.layout >> 8) == 0u && !accum) {
+            if (!out || !m.meta || !m.aux) throw std::invalid_argument("FITQ2 mma8: fused out/meta/aux must be non-null");
+            tqllm_dev::prefer_l1(reinterpret_cast<const void *>(fitq2_mma8_k<Code, true>), 256);
+            fitq2_mma8_k<Code, true><<<grid, 256, 0, s>>>(m, act, tokens, nullptr, out, mode);
+        } else {
+            if (!accum) throw std::invalid_argument("FITQ2 mma8: accum must be non-null");
+            tqllm_dev::prefer_l1(reinterpret_cast<const void *>(fitq2_mma8_k<Code, false>), 256);
+            fitq2_mma8_k<Code, false><<<grid, 256, 0, s>>>(m, act, tokens, accum, nullptr, mode);
+        }
     } else if (tile == 32 && splits == 1) {
         if (!out) throw std::invalid_argument("FITQ2 mma32: out must be non-null");
         const int gy = m.rows >> 7;

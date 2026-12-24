@@ -618,7 +618,7 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
             for (bool uniform_nt : {false, true}) {
                 std::vector<HostTierCpuAssignment> asgs2;
                 for (int e = 0; e < ne; ++e) {
-                    const int nt_e = uniform_nt ? 1 : (1 + (e % 4));  // uniform hits fused+tail split; hetero hits full par_idx
+                    const int nt_e = uniform_nt ? 1 : (1 + (e % 4));  // exercises fused/wave+tail across uniform & 1..4 hetero
                     for (int k = 0; k < nt_e; ++k) {
                         asgs2.push_back({(e + k) % NT2, int(asgs2.size()), e, exps2[size_t(e)].data()});
                     }
@@ -631,6 +631,22 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
                     check(bf16_ulp_diff(y1[i], y16[i]) <= 1, "shared in_signs + ne=4/17/20 1t vs 16t <= 1 BF16 ULP");
                 }
             }
+        }
+        // Explicitly exercise the !wave_balanced full-par_idx fallback (ne=18 on 16t with wave_max_nt >= 5
+        // even for fast 2-mat fq3p5, plus non-descending order insertion-sort path).
+        {
+            std::vector<HostTierCpuAssignment> asgs_unbal;
+            for (int e = 0; e < 18; ++e) {
+                const int nt_e = (e == 0) ? 1 : ((e % 3 == 0) ? 6 : 5);
+                for (int k = 0; k < nt_e; ++k) {
+                    asgs_unbal.push_back({(e + k) % NT2, int(asgs_unbal.size()), e, exps2[size_t(e)].data()});
+                }
+            }
+            std::vector<uint16_t> y1(asgs_unbal.size() * size_t(H2), 0u);
+            std::vector<uint16_t> y16(asgs_unbal.size() * size_t(H2), 0x2222u);
+            e1.run(d2, x2.data(), NT2, asgs_unbal.data(), int(asgs_unbal.size()), y1.data());
+            e16.run(d2, x2.data(), NT2, asgs_unbal.data(), int(asgs_unbal.size()), y16.data());
+            check(max_bf16_ulp(y1, y16) <= 1, "ne=18 wave_max_nt>=5 full-par_idx fallback <= 1 BF16 ULP");
         }
 
         // Wide-K (H=256, F=1024) cancellation-sensitive exact 1t == 4t == 16t (both rot_out=0 and rot_out=1).
@@ -743,7 +759,145 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
             check(e16.wait_async() >= 0.0, "sparse-token start_async_f16 completes");
             check(y_sp_async == y_sp_sync, "sparse-token start_async_f16 compaction matches sync run bitwise");
         }
-        std::printf("  shared in_signs + wide-K + ne=17/20 fused/tail + >512/sparse async: deterministic & <=1 ULP OK\n");
+        // Unit-test unified fitq2_plan_fused_experts() across thread counts, formats, and edge cases.
+        check(cpu::fitq2_plan_fused_experts(6, 1, 1, 1, 16, true, 0) == 0, "f_blks <= 0 rejected");
+        check(cpu::fitq2_plan_fused_experts(6, 1, 1, 1, 16, true, -1) == 0, "negative f_blks rejected");
+        check(cpu::fitq2_plan_fused_experts(3, 1, 4, 4, 1, true, 56) == 3, "1t always runs all fused");
+        check(cpu::fitq2_plan_fused_experts(1, 1, 1, 1, 2, true, 56) == 0, "ne=1 on 2t never runs single-threaded fused");
+        check(cpu::fitq2_plan_fused_experts(2, 1, 4, 4, 4, true, 56) == 0, "ne=2 on 4t keeps 1-wave K-slice");
+        check(cpu::fitq2_plan_fused_experts(3, 1, 4, 4, 4, true, 56) == 3, "ne=3 on 4t fast fq3p5 uses 1-wave fused");
+        check(cpu::fitq2_plan_fused_experts(4, 1, 4, 4, 8, true, 56) == 0, "ne=4 on 8t keeps 1-wave K-slice");
+        check(cpu::fitq2_plan_fused_experts(5, 1, 4, 4, 8, true, 56) == 5, "ne=5 on 8t fast fq3p5 uses 1-wave fused");
+        check(cpu::fitq2_plan_fused_experts(8, 1, 3, 3, 16, true, 56) == 0, "ne=8 on 16t keeps 1-wave K-slice");
+        check(cpu::fitq2_plan_fused_experts(9, 1, 4, 4, 16, true, 56) == 9, "ne=9 hetero max_nt=4 fast fq3p5 uses 1-wave fused");
+        check(cpu::fitq2_plan_fused_experts(9, 1, 5, 5, 16, true, 56) == 0, "ne=9 hetero max_nt=5 stays on par_idx");
+        check(cpu::fitq2_plan_fused_experts(9, 1, 4, 4, 16, false, 56) == 0, "non-fq3p5/SwiGLU hetero stays on par_idx");
+        check(cpu::fitq2_plan_fused_experts(12, 4, 4, 4, 16, false, 56) == 12, "balanced ne=12 m=4 stays fused for all formats");
+        check(cpu::fitq2_plan_fused_experts(16, 1, 6, 6, 16, false, 56) == 16, "exact multiple ne=eff_threads runs all fused");
+        check(cpu::fitq2_plan_fused_experts(18, 1, 4, 3, 16, true, 56) == 16, "ne=18 wave_max_nt<=4 splits 16 fused + 2 par");
+        check(cpu::fitq2_plan_fused_experts(18, 1, 6, 5, 16, true, 56) == 0, "ne=18 wave_max_nt=5 runs full par_idx");
+        check(cpu::fitq2_plan_fused_experts(24, 1, 4, 3, 16, true, 56) == 16, "ne=24 (rem=8 == T/2) keeps 16 fused + 8 par");
+        check(cpu::fitq2_plan_fused_experts(25, 1, 4, 3, 16, true, 56) == 25, "ne=25 (rem=9 > T/2) fast fq3p5 runs all fused");
+        check(cpu::fitq2_plan_fused_experts(17, 1, 4, 4, 32, true, 56) == 17, "ne=17 on 32t fast fq3p5 uses 1-wave fused");
+        check(cpu::fitq2_plan_fused_experts(16, 1, 4, 4, 32, true, 56) == 0, "ne=16 on 32t keeps 1-wave K-slice");
+
+        // Exercise wrap-around prefetch and < 6 tail sub-blocks across M=1..4 (rows=1664 -> nt=104,
+        // rt_hi=100 crosses kRtBlk=96 with a 4-tile < 6 tail at M=1, and kRtBlk=48/32 wraps at M=2..4).
+        {
+            constexpr int Rw = 1664, Cw = 256;
+            for (uint8_t code : {uint8_t(3), uint8_t(5), uint8_t(kFitqCodeFq6)}) {
+                const auto slot = make_v2_slot(code, Rw, Cw, true, 9500u + code);
+                cpu::Fitq2SlotView w{};
+                check(cpu::fitq2_slot_parse(slot.data(), slot.size(), Rw, Cw, w), "parse 1664x256 slot");
+                // Also verify valid_slot_view rejects corrupted tile_bytes.
+                cpu::Fitq2SlotView bad_w = w;
+                bad_w.tile_bytes += 16u;
+                std::vector<float> dummy(size_t(Rw), 7.5f);
+                float * dp0 = dummy.data();
+                cpu::fitq2_matmul_bands(bad_w, nullptr, 1, 0, 1, &dp0);
+                check(dummy[0] == 7.5f, "corrupted tile_bytes rejected without modifying output");
+
+                std::vector<float> xw(4u * size_t(Cw));
+                for (size_t i = 0; i < xw.size(); ++i) xw[i] = std::cos(float(i) * 0.017f) * 0.5f;
+                std::vector<cpu::Fitq2ActBlock> acts(4u * size_t(Cw >> 7));
+                cpu::fitq2_quantize_rows(xw.data(), nullptr, 4, Cw, w.in_signs, acts.data());
+                for (int m : {1, 2, 3, 4}) {
+                    constexpr int kRtHi = 100;  // 1600 rows = 96 + 4 tiles (tests wrap + narrow tail)
+                    std::vector<std::vector<float>> y_fast(size_t(m), std::vector<float>(size_t(kRtHi) * 16u, -1.f));
+                    std::vector<std::vector<float>> y_full(size_t(m), std::vector<float>(size_t(Rw), -2.f));
+                    std::vector<float *> pf(static_cast<size_t>(m)), ps(static_cast<size_t>(m));
+                    for (int t = 0; t < m; ++t) { pf[size_t(t)] = y_fast[size_t(t)].data(); ps[size_t(t)] = y_full[size_t(t)].data(); }
+                    cpu::fitq2_matmul_tiles(w, acts.data(), m, 0, kRtHi, pf.data());
+                    cpu::fitq2_matmul_bands_scalar(w, acts.data(), m, 0, Rw >> 7, ps.data());
+                    for (int t = 0; t < m; ++t) {
+                        for (int b = 0; b < 12; ++b) {
+                            cpu::fitq2_finalize_band(w, b, y_fast[size_t(t)].data() + size_t(b) * 128u);
+                        }
+                        for (int r = 0; r < 12 * 128; ++r) {
+                            check(y_fast[size_t(t)][size_t(r)] == y_full[size_t(t)][size_t(r)],
+                                  "rows=1664 rt=[0,100) wrap/tail matches scalar bitwise");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exercise heterogeneous 1-wave fused (ne=10, 12), tail-fused (ne=26), and wave_balanced (ne=18) on 16t
+        // with H=1536 (crossing kRtBlk=96/48/32 boundaries across M=1..4) + mixed-code non-fq3p5 path!
+        {
+            constexpr int Hh = 1536, Fh = 256, NEh = 26, NTh = 4;
+            std::vector<std::vector<char>> hexps(NEh), hexps_u8(18);
+            size_t hu_b = 0, hd_b = 0, hu5_b = 0, hd6_b = 0;
+            for (int e = 0; e < NEh; ++e) {
+                auto u = make_v2_slot(3, Fh, Hh, true, 9000u + uint32_t(e * 2));
+                auto d = make_v2_slot(3, Hh, Fh, true, 9001u + uint32_t(e * 2));
+                hu_b = u.size();
+                hd_b = d.size();
+                hexps[size_t(e)].resize(hu_b + hd_b);
+                std::memcpy(hexps[size_t(e)].data(), u.data(), hu_b);
+                std::memcpy(hexps[size_t(e)].data() + hu_b, d.data(), hd_b);
+                if (e < 18) {
+                    auto u5 = make_v2_slot(5, Fh, Hh, true, 9200u + uint32_t(e * 2));
+                    auto d6 = make_v2_slot(kFitqCodeFq6, Hh, Fh, true, 9201u + uint32_t(e * 2));
+                    hu5_b = u5.size();
+                    hd6_b = d6.size();
+                    hexps_u8[size_t(e)].resize(hu5_b + hd6_b);
+                    std::memcpy(hexps_u8[size_t(e)].data(), u5.data(), hu5_b);
+                    std::memcpy(hexps_u8[size_t(e)].data() + hu5_b, d6.data(), hd6_b);
+                }
+            }
+            HostTierCpuLayerDesc dh{};
+            dh.up_type = dh.down_type = GGML_FITQ2_EXPS;
+            dh.piece[2] = hu_b;
+            dh.piece[4] = hd_b;
+            dh.activation = HostTierMoeAct::ClampedReluSqr;
+            dh.relu_clamp = kClamp;
+            dh.ff = Fh;
+            std::vector<float> xh(size_t(NTh) * size_t(Hh));
+            for (size_t i = 0; i < xh.size(); ++i) xh[i] = std::sin(float(i) * 0.011f) * 0.45f;
+            HostTierCpuExec eh1(Hh, Fh, 1), eh16(Hh, Fh, 16);
+            const std::vector<std::pair<std::vector<int>, bool>> cases = {
+                {{4, 2, 1, 1, 1, 1, 1, 1, 1, 1}, true},                                                   // ne=10 fused
+                {{3, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1}, true},                                             // ne=12 fused
+                {{4, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, false},                          // ne=18 wave+tail
+                {{4, 3, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1}, true},  // ne=26 tail_fused
+            };
+            for (const auto & [nts, expect_bitwise_avx2] : cases) {
+                std::vector<HostTierCpuAssignment> ha;
+                for (size_t e = 0; e < nts.size(); ++e) {
+                    for (int k = 0; k < nts[e]; ++k) {
+                        ha.push_back({k % NTh, int(ha.size()), int(e), hexps[e].data()});
+                    }
+                }
+                std::vector<uint16_t> y1(ha.size() * size_t(Hh), 0u), y16a(ha.size() * size_t(Hh), 1u),
+                    y16b(ha.size() * size_t(Hh), 2u);
+                eh1.run(dh, xh.data(), NTh, ha.data(), int(ha.size()), y1.data());
+                eh16.run(dh, xh.data(), NTh, ha.data(), int(ha.size()), y16a.data());
+                eh16.run(dh, xh.data(), NTh, ha.data(), int(ha.size()), y16b.data());
+                check(y16a == y16b, "hetero ne=10/12/18/26 is bit-deterministic");
+                if (expect_bitwise_avx2 && cpu::fitq2_cpu_fast()) {
+                    check(y1 == y16a, "hetero 1-wave/tail fused (H=1536, M=1..4) matches 1t bitwise");
+                } else {
+                    check(max_bf16_ulp(y1, y16a) <= 1, "hetero wave+tail matches 1t within <= 1 BF16 ULP");
+                }
+            }
+            // Mixed fq5-up + fq6-down (all_fq3p5 == false) at ne=10 and ne=18 on 16t.
+            HostTierCpuLayerDesc dh_u8 = dh;
+            dh_u8.piece[2] = hu5_b;
+            dh_u8.piece[4] = hd6_b;
+            for (int ne_u8 : {10, 18}) {
+                std::vector<HostTierCpuAssignment> ha;
+                for (int e = 0; e < ne_u8; ++e) {
+                    const int nt_e = (e < 2) ? 4 : ((e < 5) ? 2 : 1);
+                    for (int k = 0; k < nt_e; ++k) ha.push_back({k % NTh, int(ha.size()), e, hexps_u8[size_t(e)].data()});
+                }
+                std::vector<uint16_t> y1(ha.size() * size_t(Hh), 0u), y16(ha.size() * size_t(Hh), 1u);
+                eh1.run(dh_u8, xh.data(), NTh, ha.data(), int(ha.size()), y1.data());
+                eh16.run(dh_u8, xh.data(), NTh, ha.data(), int(ha.size()), y16.data());
+                check(max_bf16_ulp(y1, y16) <= 1, "mixed fq5/fq6 ne=10/18 on 16t matches 1t <= 1 BF16 ULP");
+            }
+        }
+        std::printf("  shared in_signs + wide-K + ne=10/12/17/18/20/26 fused/tail + >512/sparse async: OK\n");
     }
 }
 
