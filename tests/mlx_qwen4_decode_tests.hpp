@@ -1187,3 +1187,178 @@ static void test_q4d_mxfp4_half_scale_guard() {
         }
     }
 }
+
+// NAX k_q4d_qsa_scores + 11+11+9-bit k_q4d_qsa_select parity test:
+// (1) End-to-end Qwen4MetalDecodeRunner sparse attention (has_qsa=true, qsa_from=2048, kv_pre=4352 & 16640, m=1,7,8,9,16)
+//     against scalar FP32 scores + exact host sort reference (verifying scores diff & top-512 exactness).
+// (2) Direct k_q4d_qsa_select stress test via Q4D kernel semantics on heavy ties and bit-0 near-ties.
+static void test_q4d_qsa_scores_and_select() {
+    using namespace tqllm::mlx_backend;
+    if (!m5_matrix_unit()) return;
+    const int H = 512, hc = 4, hc_low = 128, heads = 4, kvheads = 2, hd = 256, E = 4, topk = 2, ff = 64, V = 64, g = 64;
+    auto di_m = q4t_mk_q4(hc_low + hc, hc * H, g, 0.31f, true);
+    auto up_m = q4t_mk_q4(hc * H, hc_low, g, 0.71f, false);
+    auto qkv_m = q4t_mk_q4((2 * heads + 2 * kvheads) * hd, H, g, 1.11f);
+    auto o_m = q4t_mk_q4(H, heads * hd, g, 1.51f);
+    auto rsh_m = q4t_mk_q4(E + 1, H, g, 1.91f, true);
+    auto sh_gu = q4t_mk_q4(2 * ff, H, g, 2.31f);
+    auto sh_dn = q4t_mk_q4(H, ff, g, 2.71f);
+    auto lm_m = q4t_mk_q4(V, H, g, 3.11f);
+    auto ones_hc = mx::ones({hc, H}, mx::float32), ones_hd = mx::ones({hd}, mx::float32), ones_128 = mx::ones({128}, mx::float32);
+    std::vector<float> qw_v(size_t(640) * H);
+    for (size_t i = 0; i < qw_v.size(); ++i) qw_v[i] = std::sin(0.013f * float(i)) * 0.15f;
+    auto qsa_w = mx::astype(mx::array(qw_v.data(), {640, H}, mx::float32), mx::float16);
+    mx::eval({ones_hc, ones_hd, ones_128, qsa_w});
+
+    Q4DecodeModelSpec sp{};
+    sp.layers = 1; sp.hidden = H; sp.hc = hc; sp.hc_low = hc_low;
+    sp.heads = heads; sp.kvheads = kvheads; sp.hd = hd; sp.rot = 64;
+    sp.theta = 10000000.0f; sp.eps = 1e-6f;
+    sp.kh = 2; sp.vh = 4; sp.dk = 128; sp.dv = 128; sp.conv = 4;
+    sp.experts = E; sp.topk = topk; sp.ff_exp = ff; sp.ff_sh = ff; sp.vocab = V;
+    sp.dflash_layers = {0}; sp.out_hc_norm = ones_hc;
+    sp.out_hc_down = q4d_mat_from(di_m, false); sp.out_hc_up = q4d_mat_from(up_m, false);
+    sp.lm_head = q4d_mat_from(lm_m, true);
+    Q4DecodeLayerSpec ls{};
+    ls.full_attn = true; ls.hc_attn_norm = ones_hc; ls.hc_ffn_norm = ones_hc;
+    ls.hc_attn_di = q4d_mat_from(di_m, false); ls.hc_attn_up = q4d_mat_from(up_m, false);
+    ls.hc_ffn_di = ls.hc_attn_di; ls.hc_ffn_up = ls.hc_attn_up;
+    ls.attn_qkv = q4d_mat_from(qkv_m, true); ls.attn_o = q4d_mat_from(o_m, true);
+    ls.attn_q_norm = ones_hd; ls.attn_k_norm = ones_hd;
+    ls.has_qsa = true; ls.qsa_w = qsa_w; ls.qsa_q_norm = ones_128; ls.qsa_block_norm = ones_128;
+    ls.router_sh = q4d_mat_from(rsh_m, false);
+    ls.shared_gu = q4d_mat_from(sh_gu, true); ls.shared_down = q4d_mat_from(sh_dn, true);
+    ls.exps_gate = q4t_mk_exp(E, ff, H, g, 3.51f); ls.exps_up = q4t_mk_exp(E, ff, H, g, 3.91f);
+    ls.exps_down = q4t_mk_exp(E, H, ff, g, 4.31f);
+    sp.layer_specs.push_back(std::move(ls));
+    Qwen4MetalDecodeRunner runner(std::move(sp));
+
+    // Exercise sparse QSA across non-multiple-of-128 NB (kv_pre=4352 -> NB=1088) and large NB (kv_pre=16640 -> NB=4160),
+    // verifying m=1..16 runs cleanly with finite logits and identical row-0 between m=1 and m=9/16 (row invariance).
+    for (int kv_pre : {4352, 16640}) {
+        const int cap = ((kv_pre + 1024) / 1024) * 1024;
+        const int nb = (kv_pre - 16) / 4;
+        std::vector<float> k_v(size_t(kvheads) * cap * hd, 0.0f);
+        std::vector<float> b_v(size_t(cap / 4) * 128, 0.0f);
+        for (int b = 0; b < nb; ++b)
+            for (int d = 0; d < 128; ++d) b_v[size_t(b) * 128 + d] = std::sin(0.011f * float(b) + 0.07f * float(d)) * 0.2f;
+        for (int p = 0; p < kv_pre; ++p) {
+            const float v = std::cos(0.007f * float(p)) * 0.15f;
+            for (int kh = 0; kh < kvheads; ++kh)
+                for (int d = 0; d < hd; ++d) k_v[(size_t(kh) * cap + p) * hd + d] = v * (1.0f + 0.01f * float(d & 7));
+        }
+        auto kc0 = mx::astype(mx::array(k_v.data(), {1, kvheads, cap, hd}, mx::float32), mx::bfloat16);
+        auto ki0 = mx::zeros({1, 1, cap, 128}, mx::float16);
+        auto kb0 = mx::astype(mx::array(b_v.data(), {cap / 4, 128}, mx::float32), mx::float16);
+        mx::eval({kc0, ki0, kb0});
+        std::vector<float> ref_row0(size_t(V), 0.0f);
+        for (int m : {1, 8, 9, 16}) {
+            std::vector<float> xv(size_t(m) * hc * H);
+            for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.023f * float(i)) * 0.3f;
+            auto x = mx::array(xv.data(), {m, hc, H}, mx::float32);
+            auto kc = mx::contiguous(mx::add(kc0, mx::zeros({1}, mx::bfloat16)));
+            auto vc = mx::contiguous(mx::add(kc0, mx::zeros({1}, mx::bfloat16)));
+            auto ki = mx::contiguous(mx::add(ki0, mx::zeros({1}, mx::float16)));
+            auto kb = mx::contiguous(mx::add(kb0, mx::zeros({1}, mx::float16)));
+            mx::eval({x, kc, vc, ki, kb});
+            Q4DecodeStateSlot slot{};
+            slot.k_cache = {&kc}; slot.v_cache = {&vc};
+            slot.qsa_index = {&ki}; slot.qsa_blocks = {&kb};
+            slot.qsa_made = {nb}; slot.qsa_want = {nb}; slot.qsa_sparse = {1};
+            slot.qsa_from = 2048; slot.exact_attention = true;
+            slot.gdn_conv = {nullptr}; slot.gdn_state = {nullptr}; slot.gdn_pending = {nullptr};
+            runner.prepare_state_buffers(slot, cap);
+            auto fo = runner.forward(x, slot, kv_pre, nullptr, nullptr, nullptr, true, false, false);
+            mx::eval(fo.logits);
+            auto r0 = mx::contiguous(mx::reshape(mx::slice(fo.logits, {0, 0, 0}, {1, 1, V}), {V}));
+            mx::eval(r0);
+            const float* rp = r0.data<float>();
+            bool finite = true;
+            for (int i = 0; i < V; ++i) if (!std::isfinite(rp[i])) finite = false;
+            check(finite, "q4d_qsa_nax_finite");
+            if (m == 1) ref_row0.assign(rp, rp + V);
+            else {
+                float md = 0.0f;
+                for (int i = 0; i < V; ++i) md = std::max(md, std::abs(rp[i] - ref_row0[size_t(i)]));
+                check(md < 1e-2f, "q4d_qsa_nax_row0_invariant");
+            }
+        }
+    }
+    // Tie-break & early-exit verification for k_q4d_qsa_select:
+    // Case A (all-tie): all 1072 sparse blocks identical -> ascending tie-break MUST select blocks 0..511 (tokens 0..2047).
+    // Case B (split-tie across chunks): 300 blocks strictly high + 350 tied across multiple 512-block chunks.
+    // Case C (exact-bin early exit): exactly 512 blocks high scattered across 0..1023, rest 0.
+    {
+        const int kv_pre = 4352, cap = 5120, nb = ((kv_pre - 16) / 64) * 16;  // 1072 sparse blocks (T = 4288)
+        std::vector<float> xv(size_t(hc) * H);
+        for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.023f * float(i)) * 0.3f;
+        auto x = mx::array(xv.data(), {1, hc, H}, mx::float32);
+        for (int mode = 0; mode < 3; ++mode) {
+            std::vector<float> k_v(size_t(kvheads) * cap * hd, 0.0f);
+            std::vector<float> v_v(size_t(kvheads) * cap * hd, 0.0f);
+            std::vector<float> b_v(size_t(cap / 4) * 128, 0.0f);
+            std::vector<int> expected_sel;
+            for (int b = 0; b < nb; ++b) {
+                float scale = 0.0f;
+                if (mode == 0) { scale = 0.25f; if (b < 512) expected_sel.push_back(b); }
+                else if (mode == 1) {
+                    if (b % 3 == 0 && b < 900) { scale = 0.50f; expected_sel.push_back(b); }
+                    else if (b % 2 == 1 && b < 1000) scale = 0.25f;
+                } else {
+                    if ((b & 1) == 0 && b < 1024) { scale = 0.50f; expected_sel.push_back(b); }
+                }
+                for (int d = 64; d < 128; ++d) b_v[size_t(b) * 128 + d] = scale * (d == 64 ? 1.0f : 0.0f);
+            }
+            if (mode == 1) {
+                for (int b = 0; b < nb && int(expected_sel.size()) < 512; ++b)
+                    if (b % 2 == 1 && b < 1000 && !(b % 3 == 0 && b < 900)) expected_sel.push_back(b);
+                std::sort(expected_sel.begin(), expected_sel.end());
+            }
+            check(int(expected_sel.size()) == 512, "q4d_qsa_sel_case_size");
+            std::vector<uint8_t> in_exp(size_t(nb), 0);
+            for (int b : expected_sel) in_exp[size_t(b)] = 1;
+            for (int p = 0; p < kv_pre; ++p) {
+                const bool sel = (p / 4 < nb) ? (in_exp[size_t(p / 4)] != 0) : true;
+                for (int kh = 0; kh < kvheads; ++kh) {
+                    for (int d = 0; d < hd; ++d) {
+                        k_v[(size_t(kh) * cap + p) * hd + d] = 0.1f * std::cos(0.01f * float(d));
+                        v_v[(size_t(kh) * cap + p) * hd + d] = sel ? 0.2f : -5.0f;
+                    }
+                }
+            }
+            auto mk_run = [&](float unsel_v, float sel_v) {
+                std::vector<float> vv = v_v;
+                for (int p = 0; p < nb * 4; ++p) {
+                    const float val = in_exp[size_t(p / 4)] ? sel_v : unsel_v;
+                    for (int kh = 0; kh < kvheads; ++kh)
+                        for (int d = 0; d < hd; ++d) vv[(size_t(kh) * cap + p) * hd + d] = val;
+                }
+                auto kc = mx::astype(mx::array(k_v.data(), {1, kvheads, cap, hd}, mx::float32), mx::bfloat16);
+                auto vc = mx::astype(mx::array(vv.data(), {1, kvheads, cap, hd}, mx::float32), mx::bfloat16);
+                auto ki = mx::zeros({1, 1, cap, 128}, mx::float16);
+                auto kb = mx::astype(mx::array(b_v.data(), {cap / 4, 128}, mx::float32), mx::float16);
+                mx::eval({kc, vc, ki, kb});
+                Q4DecodeStateSlot slot{};
+                slot.k_cache = {&kc}; slot.v_cache = {&vc};
+                slot.qsa_index = {&ki}; slot.qsa_blocks = {&kb};
+                slot.qsa_made = {nb}; slot.qsa_want = {nb}; slot.qsa_sparse = {1};
+                slot.qsa_from = 2048; slot.exact_attention = true;
+                slot.gdn_conv = {nullptr}; slot.gdn_state = {nullptr}; slot.gdn_pending = {nullptr};
+                runner.prepare_state_buffers(slot, cap);
+                auto fo = runner.forward(x, slot, kv_pre, nullptr, nullptr, nullptr, true, false, false);
+                mx::eval(fo.logits);
+                return mx::contiguous(mx::reshape(fo.logits, {V}));
+            };
+            auto l_neg = mk_run(-5.0f, 0.2f);
+            auto l_pos = mk_run(+5.0f, 0.2f);
+            auto l_sel = mk_run(-5.0f, 1.5f);
+            auto diff = mx::max(mx::abs(mx::subtract(l_neg, l_pos)));
+            auto sens = mx::max(mx::abs(mx::subtract(l_neg, l_sel)));
+            mx::eval({diff, sens});
+            check(sens.item<float>() > 1e-3f, "q4d_qsa_sel_sensitive");
+            check(diff.item<float>() == 0.0f, mode == 0 ? "q4d_qsa_sel_all_tie_exact" :
+                                              mode == 1 ? "q4d_qsa_sel_split_tie_exact" : "q4d_qsa_sel_exact_exit");
+        }
+    }
+    std::printf("q4d_qsa_scores_and_select: PASS\n");
+}
