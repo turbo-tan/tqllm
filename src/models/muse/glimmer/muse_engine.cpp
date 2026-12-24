@@ -1261,13 +1261,28 @@ void MuseEngine::ensure_slot_kv(int s, uint32_t end_pos) {
     if (tp_mode_ || s < 0 || s >= slots_ || end_pos == 0) return;
     SlotState & st = slot_[size_t(s)];
     if (st.kc.size() != hp.n_layer) return;
-    for (uint32_t l = 0; l < hp.n_layer; ++l) {
-        if (hp.is_swa(l) && swa_ring_ > 0) continue;
-        kv_total_bytes_ += st.kc[l].ensure_pos(size_t(end_pos));
-        kv_total_bytes_ += st.vc[l].ensure_pos(size_t(end_pos));
-        if (st.kc_s[l].p) kv_total_bytes_ += st.kc_s[l].ensure_pos(size_t(end_pos));
-        if (st.vc_s[l].p) kv_total_bytes_ += st.vc_s[l].ensure_pos(size_t(end_pos));
+    auto grow = [&] {
+        for (uint32_t l = 0; l < hp.n_layer; ++l) {
+            if (hp.is_swa(l) && swa_ring_ > 0) continue;
+            kv_total_bytes_ += st.kc[l].ensure_pos(size_t(end_pos));
+            kv_total_bytes_ += st.vc[l].ensure_pos(size_t(end_pos));
+            if (st.kc_s[l].p) kv_total_bytes_ += st.kc_s[l].ensure_pos(size_t(end_pos));
+            if (st.vc_s[l].p) kv_total_bytes_ += st.vc_s[l].ensure_pos(size_t(end_pos));
+        }
+    };
+    while (!fits_on_card(grow))
+        if (!drop_idle_slot(s)) { grow(); return; }  // nothing left to give back: the error goes to the scheduler
+}
+
+bool MuseEngine::drop_idle_slot(int except) {
+    for (int o = 0; o < slots_; ++o) {
+        const SlotState & st = slot_[size_t(o)];
+        if (o == except || !st.gen.done || !st.gen.out.empty() || !st.mm_pending.empty()) continue;
+        if (std::none_of(st.kc.begin(), st.kc.end(), [](const MuseVmmBuffer & b) { return b.is_vmm() && b.mapped_bytes() > 0; })) continue;
+        spec_abort(o);
+        return true;
     }
+    return false;
 }
 
 void MuseEngine::shrink_slot_kv(int s, uint32_t keep_pos) {
