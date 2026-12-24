@@ -105,7 +105,7 @@ struct EngineOptions {
     bool embed_host_set = false;  // --embed-host was passed explicitly (on or off)
     bool head_host = false;       // int8 LM head in host memory
     bool kv_unified = false;      // --kv-unified / -kvu: share total context budget across --np slots instead of splitting context / np
-    bool has_mmproj = false;      // set by tqserve when --mmproj / embedded vision is active (skips multi-slot auto DFlash2)
+    bool has_mmproj = false;      // set by tqserve when --mmproj / embedded vision is active (warns when user DFlash2 refuses images)
     bool gdn_state_f16 = false;  // --gdn-state f16: Gated DeltaNet recurrent state stored as FP16 (half the bytes, not exact)
     int gemm_rows = 0;         // prefill FP16 weight blocks of this many rows (0: whole matrices)
     int n_cpu_moe = 0;         // -ncmoe N: MoE expert weights of the first N layers in pinned host memory

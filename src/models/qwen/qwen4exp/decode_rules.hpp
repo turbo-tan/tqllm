@@ -200,10 +200,13 @@ inline int batch_drafts(int active, int drafts, int topk, int slots, int experts
     }
     return -1;
 }
-// Batched DFlash2 draft cap: full drafts solo, scaled up to 16 verify rows (at least 2 drafts/slot) when 2+ sequences share a step.
-inline int dflash_batch_drafts(int active, int drafts) {
+// Batched DFlash2 draft cap: full drafts solo, scaled up to 16 verify rows on resident banks (min 2 drafts/slot)
+// or 12 verify rows on partial expert banks (min 1 draft/slot) so missed PCIe reads stay small.
+inline int dflash_batch_drafts(int active, int drafts, bool partial_banks = false) {
     if (active < 2) return drafts;
-    return std::min(drafts, std::max(2, 16 / active - 1));
+    const int row_budget = partial_banks ? 12 : 16;
+    const int min_drafts = partial_banks ? 1 : 2;
+    return std::min(drafts, std::max(min_drafts, row_budget / active - 1));
 }
 // DFlash2 multi-slot VRAM sizing, verify_slot_min, dflash_multi_verify_slots & split agreement: dflash_rules.hpp.
 // QSA host-KV row gather: disable shared per-layer gather cache inside multi-sequence d_pos steps (captured multi-graphs),

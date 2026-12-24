@@ -782,8 +782,11 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                      f.drafter->target_layers().front(), f.drafter->target_layers().back(), f.drafter->device_bytes() / 1048576.0,
                      dmap ? (" (shortlist " + std::to_string(dvocab) + ")").c_str() : "");
     } else if (!f.dflash.empty()) {
-        std::fprintf(stderr, "tqllm: DFlash2 drafter %s not loaded (%zu slots, %s expert resident on this card): %s\n",
-                     f.dflash.c_str(), slots_.size(), f.slots >= c.experts ? "every" : "not every",
+        const char * reason = tqllm::flashnext::dflash_skip_reason(
+            int(slots_.size()), true, bool(f.mtp_cache), pre_resident, f.slots_auto,
+            checkpoint.run.unified_memory, volta_small, options.has_mmproj);
+        std::fprintf(stderr, "tqllm: DFlash2 drafter %s not loaded (%zu slots, %s): %s\n",
+                     f.dflash.c_str(), slots_.size(), reason ? reason : "unavailable",
                      f.mtp_cache ? "drafting with MTP" : "no drafting");
         if (!f.mtp_cache) f.drafts = 0;
     }
@@ -1051,6 +1054,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               std::fprintf(stderr, "tqllm: expert slots: %d per layer (%d with a full context's state kept; a long prompt's layers share what is free)\n", f.slots, tier_a);
           }
       }
+      if (f.drafter && options.has_mmproj && run.head_here())
+          std::fprintf(stderr, "tqllm: image requests are refused while DFlash2 drafts; leave the drafter out to use images\n");
       // TQLLM_DEBUG=expert_profile:FILE (int32 counts [layers][experts], tools/fn_expert_profile.py): the banks start with each
       // layer's most-routed experts instead of what the synthetic warm-up prompt happened to route (the first request
       // otherwise runs on a cold cache)

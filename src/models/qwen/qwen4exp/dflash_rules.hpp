@@ -29,24 +29,39 @@ inline DrafterChoice select_drafter_by_residency(bool dflash_available, bool mtp
     return DrafterChoice::None;
 }
 
-// Single-slot runs load DFlash2 when auto-slots or residency picks it; multi-slot runs load it when every
-// expert fits, on unified memory, or with auto-slots on a DFlash2-only card (post-bank capacity checks still drop
-// it if slots or free VRAM fall short; dual-drafter spilling cards prefer MTP).
+// Reason DFlash2 stays unloaded when a drafter file is available, or nullptr when should_load_dflash permits loading.
 // small_volta: a small card without m16n8 MMA (V100 16 GB). Its DFlash2 weights cost expert slots (230 vs 247 of 256
 // per layer) and greedy decode measured 80.5 tok/s with DFlash2 vs 115.4 MTP-only (12-16, 3.3 ad3767b30, 16K context):
 // with an MTP head it drafts with MTP and leaves DFlash2 unloaded (owner 12-16: DFlash2 on the 3090, not on the V100).
+// has_mmproj only skips default auto-selection in tqserve (--np 1); any drafter passed to engine load is user-chosen
+// (-md, --drafter dflash2, or manifest dflash=) and stays loaded so text wins while image requests are refused.
+inline const char * dflash_skip_reason(int nslots, bool dflash_available, bool mtp_available,
+                                       bool every_expert_resident, bool slots_auto, bool unified_memory,
+                                       bool small_volta = false, bool /*has_mmproj*/ = false) {
+    if (!dflash_available) return nullptr;
+    if (small_volta && mtp_available) return "small card without m16n8 MMA prefers MTP";
+    if (nslots <= 1) {
+        if (slots_auto) return nullptr;
+        if (select_drafter_by_residency(true, mtp_available, every_expert_resident) != DrafterChoice::Dflash2)
+            return "partial expert residency with fixed slots prefers MTP";
+        return nullptr;
+    }
+    if (!(every_expert_resident || unified_memory || slots_auto))
+        return "fixed slot count on partial expert residency";
+    if (select_drafter_by_residency(true, mtp_available, every_expert_resident) != DrafterChoice::Dflash2)
+        return "insufficient free VRAM for full expert residency; prefers MTP";
+    return nullptr;
+}
+
+// Single-slot runs load DFlash2 when auto-slots or residency picks it; multi-slot runs load it when every
+// expert fits, on unified memory, or with auto-slots on a DFlash2-only card (post-bank capacity checks still drop
+// it if slots or free VRAM fall short; dual-drafter spilling cards prefer MTP).
 inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_available,
                                bool every_expert_resident, bool slots_auto, bool unified_memory,
                                bool small_volta = false, bool has_mmproj = false) {
-    if (!dflash_available) return false;
-    if (small_volta && mtp_available) return false;
-    if (nslots <= 1) {
-        return slots_auto ||
-               select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
-    }
-    if (has_mmproj) return false;
-    return (every_expert_resident || unified_memory || slots_auto) &&
-           select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
+    return dflash_available &&
+           dflash_skip_reason(nslots, true, mtp_available, every_expert_resident, slots_auto, unified_memory,
+                              small_volta, has_mmproj) == nullptr;
 }
 
 // Keep batched DFlash2 on full-resident cards only when post-bank free VRAM covers multi-slot keep, decode arena,
