@@ -3,7 +3,7 @@
 #include "common.cuh"
 #include "device_caps.hpp"
 
-#include <climits>
+#include <algorithm>
 #include <cstdint>
 
 namespace tqllm_cuda {
@@ -12,13 +12,122 @@ namespace {
 constexpr int kIdxTcHeads = 32;
 constexpr int kIdxTcDim = 128;
 constexpr int kIdxTcBlock = 8;
-constexpr int kIdxTcLd = 136;  // +8 halfs padding eliminates 32-bank conflicts on ldmatrix
 constexpr int kIdxTcWarps = 4;
+// Dynamic SMEM for k_idx_score_tc_f16_t4_masked (0 B static SMEM, 16B-aligned = 49,424 B, 2 CTAs/SM on 100 KB SMs):
+// iq_s[4][32][128] (32,768 B) + ik_s[2][32][128] (16,384 B) + s_act[128] (256 B) + s_warp_cnt[4] (16 B).
+constexpr size_t kMaskedSmemBytes =
+    size_t(4 * kIdxTcHeads + 2 * 32) * size_t(kIdxTcDim) * sizeof(__half) +
+    128u * sizeof(uint16_t) + 4u * sizeof(int);
+static_assert((kMaskedSmemBytes % 16u) == 0u, "kMaskedSmemBytes must be 16-byte aligned");
 
 #if !TQLLM_SM70_PATH
 
+constexpr int kIdxTcLd = 136;  // +8 halfs padding eliminates 32-bank conflicts on ldmatrix (k_idx_score_tc_fp4)
+
 __device__ __forceinline__ float idx_clamp_h16(float v) {
     return fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+// XOR-swizzled 128-half row offset: zero 32-bank conflicts for 16B cp.async and ldmatrix.x4 without padding bytes,
+// keeping the 4-token double-buffered tile inside 48 KB (2 CTAs/SM on sm_80+).
+__device__ __forceinline__ int idx_swiz_c8(int row, int c8) {
+    return (c8 ^ (row & 7)) << 3;
+}
+__device__ __forceinline__ int idx_swiz_c4(int row, int c4) {
+    return (c4 ^ ((row & 7) << 1)) << 2;
+}
+
+__device__ __forceinline__ void idx_load_iq_warp(const float * __restrict__ iq, const float * __restrict__ iw,
+                                                 __half (&iq_w)[kIdxTcHeads][kIdxTcDim],
+                                                 int t, int lane, int group,
+                                                 float & iw0, float & iw1, float & iw2, float & iw3) {
+    const float4 * iq_f4 = reinterpret_cast<const float4 *>(iq + size_t(t) * kIdxTcHeads * kIdxTcDim);
+    #pragma unroll 4
+    for (int i = lane; i < (kIdxTcHeads * kIdxTcDim) / 4; i += 32) {
+        const int r = i >> 5;
+        const int c4 = i & 31;
+        const float4 f = iq_f4[i];
+        __half2 * dst = reinterpret_cast<__half2 *>(&iq_w[r][idx_swiz_c4(r, c4)]);
+        dst[0] = __floats2half2_rn(idx_clamp_h16(f.x), idx_clamp_h16(f.y));
+        dst[1] = __floats2half2_rn(idx_clamp_h16(f.z), idx_clamp_h16(f.w));
+    }
+    const float * iw_t = iw + size_t(t) * kIdxTcHeads;
+    iw0 = iw_t[group];
+    iw1 = iw_t[group + 8];
+    iw2 = iw_t[group + 16];
+    iw3 = iw_t[group + 24];
+}
+
+__device__ __forceinline__ void idx_emit_block_f32(const float (&d0)[4], const float (&d1)[4],
+                                                   float iw0, float iw1, float iw2, float iw3,
+                                                   int group, int tg, float * out_b, int left) {
+    float acc_even = 0.0f, acc_odd = 0.0f;
+    if (d0[0] > 0.0f) acc_even = __fmaf_rn(d0[0], iw0, acc_even);
+    if (d0[2] > 0.0f) acc_even = __fmaf_rn(d0[2], iw1, acc_even);
+    if (d1[0] > 0.0f) acc_even = __fmaf_rn(d1[0], iw2, acc_even);
+    if (d1[2] > 0.0f) acc_even = __fmaf_rn(d1[2], iw3, acc_even);
+    if (d0[1] > 0.0f) acc_odd  = __fmaf_rn(d0[1], iw0, acc_odd);
+    if (d0[3] > 0.0f) acc_odd  = __fmaf_rn(d0[3], iw1, acc_odd);
+    if (d1[1] > 0.0f) acc_odd  = __fmaf_rn(d1[1], iw2, acc_odd);
+    if (d1[3] > 0.0f) acc_odd  = __fmaf_rn(d1[3], iw3, acc_odd);
+    acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 16);
+    acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 16);
+    acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 8);
+    acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 8);
+    acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 4);
+    acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 4);
+    if (group == 0) {
+        const int k_even = 2 * tg;
+        if (k_even < left) out_b[k_even] = acc_even;
+        if (k_even + 1 < left) out_b[k_even + 1] = acc_odd;
+    }
+}
+
+template <int N_BLK>
+__device__ __forceinline__ void idx_mma_swiz(const __half (&iq_w)[kIdxTcHeads][kIdxTcDim],
+                                             const __half (&ik_st)[32][kIdxTcDim],
+                                             int ik_row0, int lane,
+                                             float (&d0)[N_BLK][4], float (&d1)[N_BLK][4]) {
+    static_assert(N_BLK == 1 || N_BLK == 2 || N_BLK == 4);
+    const int r_a = lane & 15;
+    const int c8_a_off = (lane >> 4) & 1;
+    const int r_b = (N_BLK == 1) ? (lane & 7) : (((lane & 16) ? 8 : 0) + (lane & 7));
+    const int c8_b_off = (lane >> 3) & 1;
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        const int col_a = idx_swiz_c8(r_a, ks * 2 + c8_a_off);
+        const int col_b = idx_swiz_c8(r_b, ks * 2 + c8_b_off);
+        uint32_t a0[4], a1[4];
+        tqllm_dev::ldsm<4, false>(a0, &iq_w[r_a][col_a]);
+        if constexpr (N_BLK == 4) {
+            uint32_t bv0[4], bv1[4];
+            tqllm_dev::ldsm<4, false>(bv0, &ik_st[ik_row0 + r_b][col_b]);
+            tqllm_dev::mma_f16(d0[0], a0[0], a0[1], a0[2], a0[3], bv0[0], bv0[1]);
+            tqllm_dev::mma_f16(d0[1], a0[0], a0[1], a0[2], a0[3], bv0[2], bv0[3]);
+            tqllm_dev::ldsm<4, false>(a1, &iq_w[16 + r_a][col_a]);
+            tqllm_dev::mma_f16(d1[0], a1[0], a1[1], a1[2], a1[3], bv0[0], bv0[1]);
+            tqllm_dev::mma_f16(d1[1], a1[0], a1[1], a1[2], a1[3], bv0[2], bv0[3]);
+            tqllm_dev::ldsm<4, false>(bv1, &ik_st[ik_row0 + 16 + r_b][col_b]);
+            tqllm_dev::mma_f16(d0[2], a0[0], a0[1], a0[2], a0[3], bv1[0], bv1[1]);
+            tqllm_dev::mma_f16(d0[3], a0[0], a0[1], a0[2], a0[3], bv1[2], bv1[3]);
+            tqllm_dev::mma_f16(d1[2], a1[0], a1[1], a1[2], a1[3], bv1[0], bv1[1]);
+            tqllm_dev::mma_f16(d1[3], a1[0], a1[1], a1[2], a1[3], bv1[2], bv1[3]);
+        } else if constexpr (N_BLK == 2) {
+            uint32_t bv[4];
+            tqllm_dev::ldsm<4, false>(a1, &iq_w[16 + r_a][col_a]);
+            tqllm_dev::ldsm<4, false>(bv, &ik_st[ik_row0 + r_b][col_b]);
+            tqllm_dev::mma_f16(d0[0], a0[0], a0[1], a0[2], a0[3], bv[0], bv[1]);
+            tqllm_dev::mma_f16(d1[0], a1[0], a1[1], a1[2], a1[3], bv[0], bv[1]);
+            tqllm_dev::mma_f16(d0[1], a0[0], a0[1], a0[2], a0[3], bv[2], bv[3]);
+            tqllm_dev::mma_f16(d1[1], a1[0], a1[1], a1[2], a1[3], bv[2], bv[3]);
+        } else {
+            uint32_t bv[2];
+            tqllm_dev::ldsm<4, false>(a1, &iq_w[16 + r_a][col_a]);
+            tqllm_dev::ldsm<2, false>(bv, &ik_st[ik_row0 + r_b][col_b]);
+            tqllm_dev::mma_f16(d0[0], a0[0], a0[1], a0[2], a0[3], bv[0], bv[1]);
+            tqllm_dev::mma_f16(d1[0], a1[0], a1[1], a1[2], a1[3], bv[0], bv[1]);
+        }
+    }
 }
 
 // Positive E8M0 power-of-two scale (2^(e - 127)) to exact FP16 for normal ik ranges (clamped to 65504.0h for e > 142;
@@ -148,28 +257,7 @@ __global__ void __launch_bounds__(128, 4) k_idx_score_tc_fp4(
             tqllm_dev::mma_f16(d1, a1[0], a1[1], a1[2], a1[3], bv[0], bv[1]);
         }
 
-        float acc_even = 0.0f, acc_odd = 0.0f;
-        if (d0[0] > 0.0f) acc_even = __fmaf_rn(d0[0], iw0, acc_even);
-        if (d0[2] > 0.0f) acc_even = __fmaf_rn(d0[2], iw1, acc_even);
-        if (d1[0] > 0.0f) acc_even = __fmaf_rn(d1[0], iw2, acc_even);
-        if (d1[2] > 0.0f) acc_even = __fmaf_rn(d1[2], iw3, acc_even);
-        if (d0[1] > 0.0f) acc_odd  = __fmaf_rn(d0[1], iw0, acc_odd);
-        if (d0[3] > 0.0f) acc_odd  = __fmaf_rn(d0[3], iw1, acc_odd);
-        if (d1[1] > 0.0f) acc_odd  = __fmaf_rn(d1[1], iw2, acc_odd);
-        if (d1[3] > 0.0f) acc_odd  = __fmaf_rn(d1[3], iw3, acc_odd);
-
-        acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 16);
-        acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 16);
-        acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 8);
-        acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 8);
-        acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 4);
-        acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 4);
-
-        if (group == 0) {
-            const int k_even = 2 * tg;
-            if (k_even < left) out_b[k_even] = acc_even;
-            if (k_even + 1 < left) out_b[k_even + 1] = acc_odd;
-        }
+        idx_emit_block_f32(d0, d1, iw0, iw1, iw2, iw3, group, tg, out_b, left);
         __syncwarp();
     }
 #endif
@@ -223,213 +311,266 @@ __global__ void __launch_bounds__(128, 4) k_dequant_ik_fp4_to_f16(
 #endif
 }
 
-template <bool USE_CAND_MASK>
-__global__ void __launch_bounds__(128, 2) k_idx_score_tc_f16_t4(
+// Unmasked 4-token TC indexer scoring on pre-dequantized FP16 ik_f16:
+// - XOR-swizzled 128-half shared layout fits 4 tokens + 2-stage 32-key cp.async ring in exact 48 KB (2 CTAs/SM).
+// - Grid maps blockIdx.x = token tile, blockIdx.y = key chunk so concurrent CTAs stream the same ik_f16 slice from L2.
+// - Dynamic groups_per_cta (up to 64 = 2048 keys/CTA) cuts iq_s HBM reloads by up to 16x vs 4-group CTAs.
+__global__ void __launch_bounds__(128, 2) k_idx_score_tc_f16_t4_unmasked(
         const float * __restrict__ iq, const float * __restrict__ iw, const __half * __restrict__ ik_f16,
-        const uint8_t * __restrict__ cand_blk_in, float * __restrict__ scores,
-        int ratio, int pos0, int max_valid_stride, int max_blocks_stride, int groups_per_cta, int T) {
+        float * __restrict__ scores, int ratio, int pos0, int max_valid_stride, int groups_per_cta, int T) {
 #if TQLLM_SM70_PATH
     __trap();
 #else
+    alignas(16) __shared__ __half iq_s[4][kIdxTcHeads][kIdxTcDim];  // 32,768 B
+    alignas(16) __shared__ __half ik_s[2][32][kIdxTcDim];           // 16,384 B -> 49,152 B exact (2 CTAs/SM)
+
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int group = lane >> 2;
     const int tg = lane & 3;
-    const int t0 = int(blockIdx.y) * 4;
+    const int t0 = int(blockIdx.x) * 4;
     const int t_last = min(T - 1, t0 + 3);
     const int max_vl_cta = (pos0 + t_last + 1) / ratio;
-    const int b_cta = int(blockIdx.x) * groups_per_cta * 4;
+    const int b_cta = int(blockIdx.y) * groups_per_cta * 4;
     if (b_cta * kIdxTcBlock >= max_vl_cta) return;
 
-    __shared__ __half iq_s[4][kIdxTcHeads][kIdxTcLd];
-    __shared__ __half ik_s[32][kIdxTcLd];
-    __shared__ uint32_t s_blk_active;
+    const int g_end = min(groups_per_cta, (max_vl_cta - b_cta * kIdxTcBlock + 31) / 32);
+
+    const int r_ld = tid >> 4;
+    const int c8_ld = tid & 15;
+    const int col_s_ld = idx_swiz_c8(r_ld, c8_ld);
+    const int col_g_ld = c8_ld << 3;
+    auto prefetch_group = [&](int g, int st) {
+        const int first0 = (b_cta + g * 4) * kIdxTcBlock;
+        #pragma unroll
+        for (int bk = 0; bk < 4; ++bk) {
+            const int row = min(first0 + bk * kIdxTcBlock + r_ld, max_vl_cta - 1);
+            tqllm_dev::cp_async_cg16(&ik_s[st][bk * kIdxTcBlock + r_ld][col_s_ld],
+                                     ik_f16 + size_t(row) * size_t(kIdxTcDim) + col_g_ld);
+        }
+        tqllm_dev::cp_async_commit();
+    };
+    prefetch_group(0, 0);
 
     const int t = t0 + warp;
     float iw0 = 0.0f, iw1 = 0.0f, iw2 = 0.0f, iw3 = 0.0f;
-    if (t < T) {
-        const float4 * iq_f4 = reinterpret_cast<const float4 *>(iq + size_t(t) * kIdxTcHeads * kIdxTcDim);
-        for (int i = lane; i < (kIdxTcHeads * kIdxTcDim) / 4; i += 32) {
-            const int r = i >> 5;
-            const int c = (i & 31) * 4;
-            const float4 f = iq_f4[i];
-            __half2 * dst = reinterpret_cast<__half2 *>(&iq_s[warp][r][c]);
-            dst[0] = __floats2half2_rn(idx_clamp_h16(f.x), idx_clamp_h16(f.y));
-            dst[1] = __floats2half2_rn(idx_clamp_h16(f.z), idx_clamp_h16(f.w));
-        }
-        const float * iw_t = iw + size_t(t) * kIdxTcHeads;
-        iw0 = iw_t[group];
-        iw1 = iw_t[group + 8];
-        iw2 = iw_t[group + 16];
-        iw3 = iw_t[group + 24];
-    }
-    __syncthreads();
+    if (t < T) idx_load_iq_warp(iq, iw, iq_s[warp], t, lane, group, iw0, iw1, iw2, iw3);
 
-    const int r_a = lane & 15;
-    const int c_a = (lane & 16) ? 8 : 0;
-    const int r_b = lane & 7;
-    const int c_b = (lane & 8) ? 8 : 0;
-    const int r_b4 = ((lane & 16) ? 8 : 0) + r_b;
-    const int c_b4 = c_b;
-    const int r_ld_blk = tid >> 4;
-    const int c8_ld_blk = (tid & 15) * 8;
+    const int valid_len = (t < T) ? ((pos0 + t + 1) / ratio) : 0;
+    float * score_row = (t < T) ? (scores + size_t(t) * max_valid_stride) : nullptr;
 
-    auto emit_block_f32 = [&](const float (&d0)[4], const float (&d1)[4], float * out_b, int left) {
-        float acc_even = 0.0f, acc_odd = 0.0f;
-        if (d0[0] > 0.0f) acc_even = __fmaf_rn(d0[0], iw0, acc_even);
-        if (d0[2] > 0.0f) acc_even = __fmaf_rn(d0[2], iw1, acc_even);
-        if (d1[0] > 0.0f) acc_even = __fmaf_rn(d1[0], iw2, acc_even);
-        if (d1[2] > 0.0f) acc_even = __fmaf_rn(d1[2], iw3, acc_even);
-        if (d0[1] > 0.0f) acc_odd  = __fmaf_rn(d0[1], iw0, acc_odd);
-        if (d0[3] > 0.0f) acc_odd  = __fmaf_rn(d0[3], iw1, acc_odd);
-        if (d1[1] > 0.0f) acc_odd  = __fmaf_rn(d1[1], iw2, acc_odd);
-        if (d1[3] > 0.0f) acc_odd  = __fmaf_rn(d1[3], iw3, acc_odd);
-        acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 16);
-        acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 16);
-        acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 8);
-        acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 8);
-        acc_even += __shfl_xor_sync(0xffffffffu, acc_even, 4);
-        acc_odd  += __shfl_xor_sync(0xffffffffu, acc_odd, 4);
-        if (group == 0) {
-            const int k_even = 2 * tg;
-            if (k_even < left) out_b[k_even] = acc_even;
-            if (k_even + 1 < left) out_b[k_even + 1] = acc_odd;
-        }
-    };
-
-    for (int g = 0; g < groups_per_cta; ++g) {
-        const int b0 = b_cta + g * 4;
-        const int first0 = b0 * kIdxTcBlock;
-        if (first0 >= max_vl_cta) break;
-
-        uint32_t blk_active = 0xfu;
-        if constexpr (USE_CAND_MASK) {
-            if (tid == 0) s_blk_active = 0u;
-            __syncthreads();
-            if (tid < 16) {
-                const int w = tid >> 2;
-                const int bk = tid & 3;
-                const int tw = t0 + w;
-                const int b = b0 + bk;
-                if (tw < T && b * kIdxTcBlock < ((pos0 + tw + 1) / ratio) &&
-                    b < max_blocks_stride && cand_blk_in[size_t(tw) * max_blocks_stride + b]) {
-                    atomicOr(&s_blk_active, 1u << bk);
-                }
-            }
-            __syncthreads();
-            blk_active = s_blk_active;
-            if (blk_active == 0u) {
-                if (t < T) {
-                    const int valid_len = (pos0 + t + 1) / ratio;
-                    const int rem = min(32, valid_len - first0);
-                    if (rem > 0) {
-                        float * score_row = scores + size_t(t) * max_valid_stride + first0;
-                        if (lane < rem) score_row[lane] = -INFINITY;
-                    }
-                }
-                __syncthreads();
-                continue;
-            }
-        }
-
-        #pragma unroll
-        for (int bk = 0; bk < 4; ++bk) {
-            if ((!USE_CAND_MASK || (blk_active & (1u << bk))) && (first0 + bk * kIdxTcBlock < max_vl_cta)) {
-                const int k_row = min(first0 + bk * kIdxTcBlock + r_ld_blk, max_vl_cta - 1);
-                *reinterpret_cast<uint4 *>(&ik_s[bk * kIdxTcBlock + r_ld_blk][c8_ld_blk]) =
-                    *reinterpret_cast<const uint4 *>(ik_f16 + size_t(k_row) * size_t(kIdxTcDim) + c8_ld_blk);
-            }
+    for (int g = 0; g < g_end; ++g) {
+        const int st = g & 1;
+        if (g + 1 < g_end) {
+            prefetch_group(g + 1, st ^ 1);
+            tqllm_dev::cp_async_wait<1>();
+        } else {
+            tqllm_dev::cp_async_wait<0>();
         }
         __syncthreads();
 
-        if (t < T) {
-            const int valid_len = (pos0 + t + 1) / ratio;
-            float * score_row = scores + size_t(t) * max_valid_stride;
-            if (!USE_CAND_MASK && first0 + 24 < valid_len) {
-                float d0_0[4] = {}, d1_0[4] = {}, d0_1[4] = {}, d1_1[4] = {};
-                float d0_2[4] = {}, d1_2[4] = {}, d0_3[4] = {}, d1_3[4] = {};
-                #pragma unroll
-                for (int ks = 0; ks < 8; ++ks) {
-                    const int col_k = ks * 16;
-                    uint32_t a0[4], a1[4], bv0[4], bv1[4];
-                    tqllm_dev::ldsm<4, false>(a0, &iq_s[warp][r_a][col_k + c_a]);
-                    tqllm_dev::ldsm<4, false>(a1, &iq_s[warp][16 + r_a][col_k + c_a]);
-                    tqllm_dev::ldsm_x4(bv0, &ik_s[r_b4][col_k + c_b4]);
-                    tqllm_dev::ldsm_x4(bv1, &ik_s[16 + r_b4][col_k + c_b4]);
-                    tqllm_dev::mma_f16(d0_0, a0[0], a0[1], a0[2], a0[3], bv0[0], bv0[1]);
-                    tqllm_dev::mma_f16(d1_0, a1[0], a1[1], a1[2], a1[3], bv0[0], bv0[1]);
-                    tqllm_dev::mma_f16(d0_1, a0[0], a0[1], a0[2], a0[3], bv0[2], bv0[3]);
-                    tqllm_dev::mma_f16(d1_1, a1[0], a1[1], a1[2], a1[3], bv0[2], bv0[3]);
-                    tqllm_dev::mma_f16(d0_2, a0[0], a0[1], a0[2], a0[3], bv1[0], bv1[1]);
-                    tqllm_dev::mma_f16(d1_2, a1[0], a1[1], a1[2], a1[3], bv1[0], bv1[1]);
-                    tqllm_dev::mma_f16(d0_3, a0[0], a0[1], a0[2], a0[3], bv1[2], bv1[3]);
-                    tqllm_dev::mma_f16(d1_3, a1[0], a1[1], a1[2], a1[3], bv1[2], bv1[3]);
-                }
-                emit_block_f32(d0_0, d1_0, score_row + first0, 8);
-                emit_block_f32(d0_1, d1_1, score_row + first0 + 8, 8);
-                emit_block_f32(d0_2, d1_2, score_row + first0 + 16, 8);
-                emit_block_f32(d0_3, d1_3, score_row + first0 + 24, valid_len - (first0 + 24));
-            } else {
-                #pragma unroll
-                for (int pair = 0; pair < 2; ++pair) {
-                    const int bk0 = pair * 2;
-                    const int bk1 = bk0 + 1;
-                    const int b_0 = b0 + bk0;
-                    const int b_1 = b0 + bk1;
-                    const int first0_b = b_0 * kIdxTcBlock;
-                    const int first1_b = b_1 * kIdxTcBlock;
-                    const int left0 = valid_len - first0_b;
-                    const int left1 = valid_len - first1_b;
-                    if (left0 <= 0) break;
-
-                    float * out_b0 = score_row + first0_b;
-                    float * out_b1 = score_row + first1_b;
-                    const bool act0 = !USE_CAND_MASK || (b_0 < max_blocks_stride && cand_blk_in[size_t(t) * max_blocks_stride + b_0]);
-                    const bool act1 = (left1 > 0) && (!USE_CAND_MASK || (b_1 < max_blocks_stride && cand_blk_in[size_t(t) * max_blocks_stride + b_1]));
-
-                    if (!act0 && lane < kIdxTcBlock && lane < left0) out_b0[lane] = -INFINITY;
-                    if (left1 > 0 && !act1 && lane < kIdxTcBlock && lane < left1) out_b1[lane] = -INFINITY;
-
-                    if (act0 && act1) {
-                        float d0_a[4] = {}, d1_a[4] = {}, d0_b[4] = {}, d1_b[4] = {};
-                        #pragma unroll
-                        for (int ks = 0; ks < 8; ++ks) {
-                            const int col_k = ks * 16;
-                            uint32_t a0[4], a1[4], bv[4];
-                            tqllm_dev::ldsm<4, false>(a0, &iq_s[warp][r_a][col_k + c_a]);
-                            tqllm_dev::ldsm<4, false>(a1, &iq_s[warp][16 + r_a][col_k + c_a]);
-                            tqllm_dev::ldsm_x4(bv, &ik_s[pair * 16 + r_b4][col_k + c_b4]);
-                            tqllm_dev::mma_f16(d0_a, a0[0], a0[1], a0[2], a0[3], bv[0], bv[1]);
-                            tqllm_dev::mma_f16(d1_a, a1[0], a1[1], a1[2], a1[3], bv[0], bv[1]);
-                            tqllm_dev::mma_f16(d0_b, a0[0], a0[1], a0[2], a0[3], bv[2], bv[3]);
-                            tqllm_dev::mma_f16(d1_b, a1[0], a1[1], a1[2], a1[3], bv[2], bv[3]);
-                        }
-                        emit_block_f32(d0_a, d1_a, out_b0, left0);
-                        emit_block_f32(d0_b, d1_b, out_b1, left1);
-                    } else if (act0 || act1) {
-                        const int bk = act0 ? bk0 : bk1;
-                        float * out_b = act0 ? out_b0 : out_b1;
-                        const int left = act0 ? left0 : left1;
-                        float d0[4] = {}, d1[4] = {};
-                        #pragma unroll
-                        for (int ks = 0; ks < 8; ++ks) {
-                            const int col_k = ks * 16;
-                            uint32_t a0[4], a1[4], bv[2];
-                            tqllm_dev::ldsm<4, false>(a0, &iq_s[warp][r_a][col_k + c_a]);
-                            tqllm_dev::ldsm<4, false>(a1, &iq_s[warp][16 + r_a][col_k + c_a]);
-                            tqllm_dev::ldsm<2, false>(bv, &ik_s[bk * kIdxTcBlock + r_b][col_k + c_b]);
-                            tqllm_dev::mma_f16(d0, a0[0], a0[1], a0[2], a0[3], bv[0], bv[1]);
-                            tqllm_dev::mma_f16(d1, a1[0], a1[1], a1[2], a1[3], bv[0], bv[1]);
-                        }
-                        emit_block_f32(d0, d1, out_b, left);
-                    }
+        const int first0 = (b_cta + g * 4) * kIdxTcBlock;
+        if (t < T && first0 < valid_len) {
+            float d0[4][4] = {}, d1[4][4] = {};
+            idx_mma_swiz<4>(iq_s[warp], ik_s[st], 0, lane, d0, d1);
+            const int rem = valid_len - first0;
+            #pragma unroll
+            for (int bk = 0; bk < 4; ++bk) {
+                if (rem > bk * kIdxTcBlock) {
+                    idx_emit_block_f32(d0[bk], d1[bk], iw0, iw1, iw2, iw3, group, tg,
+                                       score_row + first0 + bk * kIdxTcBlock, min(kIdxTcBlock, rem - bk * kIdxTcBlock));
                 }
             }
         }
         __syncthreads();
     }
 #endif
+}
+
+// Masked 4-token TC indexer scoring on pre-dequantized FP16 ik_f16:
+// - Walks candidate blocks in 128-block windows and compacts only blocks active for >= 1 of the 4 tokens
+//   into a 256-byte shared table (window-relative offset + 4-bit token mask), eliminating per-4-block atomicOr
+//   barriers and skipping empty windows/CTAs with zero iq_s load (lazy iq load on first active window).
+// - When SKIP_INF is true (caller's k_idx_topk masks unwritten blocks on fallback), skips dead -INFINITY writes.
+template <bool SKIP_INF>
+__global__ void __launch_bounds__(128, 2) k_idx_score_tc_f16_t4_masked(
+        const float * __restrict__ iq, const float * __restrict__ iw, const __half * __restrict__ ik_f16,
+        const uint8_t * __restrict__ cand_blk_in, float * __restrict__ scores,
+        int ratio, int pos0, int max_valid_stride, int max_blocks_stride, int blocks_per_cta, int T) {
+#if TQLLM_SM70_PATH
+    __trap();
+#else
+    extern __shared__ __align__(16) __half smem[];
+    __half (*iq_s)[kIdxTcHeads][kIdxTcDim] = reinterpret_cast<__half (*)[kIdxTcHeads][kIdxTcDim]>(smem);
+    __half (*ik_s)[32][kIdxTcDim] = reinterpret_cast<__half (*)[32][kIdxTcDim]>(smem + 4 * kIdxTcHeads * kIdxTcDim);
+    uint16_t * s_act = reinterpret_cast<uint16_t *>(smem + (4 * kIdxTcHeads + 2 * 32) * kIdxTcDim);
+    int * s_warp_cnt = reinterpret_cast<int *>(s_act + 128);
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int tg = lane & 3;
+    const int t0 = int(blockIdx.x) * 4;
+    const int t_last = min(T - 1, t0 + 3);
+    const int max_vl_cta = (pos0 + t_last + 1) / ratio;
+    const int b_start = int(blockIdx.y) * blocks_per_cta;
+    const int nb_cta = (max_vl_cta + kIdxTcBlock - 1) / kIdxTcBlock;
+    const int b_end = min(b_start + blocks_per_cta, nb_cta);
+    if (b_start >= b_end) return;
+
+    const int t = t0 + warp;
+    const int valid_len = (t < T) ? ((pos0 + t + 1) / ratio) : 0;
+    float * score_row = (t < T) ? (scores + size_t(t) * max_valid_stride) : nullptr;
+    float iw0 = 0.0f, iw1 = 0.0f, iw2 = 0.0f, iw3 = 0.0f;
+    bool iq_loaded = false;
+
+    const int r_ld = tid >> 4;
+    const int c8_ld = tid & 15;
+    const int col_s_ld = idx_swiz_c8(r_ld, c8_ld);
+    const int col_g_ld = c8_ld << 3;
+
+    const int ntok = min(4, T - t0);
+    for (int wb = b_start; wb < b_end; wb += 128) {
+        const int b = wb + tid;
+        uint8_t tmask = 0u;
+        if (b < b_end && b < max_blocks_stride) {
+            #pragma unroll
+            for (int tw = 0; tw < 4; ++tw) {
+                if (tw < ntok && b * kIdxTcBlock < ((pos0 + t0 + tw + 1) / ratio) &&
+                    cand_blk_in[size_t(t0 + tw) * max_blocks_stride + b]) {
+                    tmask |= uint8_t(1u << tw);
+                }
+            }
+        }
+        const unsigned m = __ballot_sync(0xffffffffu, tmask != 0u);
+        const int lane_off = __popc(m & ((1u << lane) - 1u));
+        if (lane == 0) s_warp_cnt[warp] = __popc(m);
+        __syncthreads();
+        int woff = 0, n_act = 0;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            if (w < warp) woff += s_warp_cnt[w];
+            n_act += s_warp_cnt[w];
+        }
+        if (tmask != 0u) s_act[woff + lane_off] = uint16_t(tid | (int(tmask) << 8));
+        if constexpr (!SKIP_INF) {
+            if (t < T) {
+                const int b_lim = min(b_end, wb + 128);
+                for (int bb = wb + (lane >> 2); bb < b_lim; bb += 8) {
+                    const int first = bb * kIdxTcBlock;
+                    if (first >= valid_len) break;
+                    if (bb >= max_blocks_stride || !cand_blk_in[size_t(t) * max_blocks_stride + bb]) {
+                        const int k0 = first + (lane & 3) * 2;
+                        if (k0 < valid_len) score_row[k0] = -INFINITY;
+                        if (k0 + 1 < valid_len) score_row[k0 + 1] = -INFINITY;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (n_act == 0) continue;
+
+        const int ng = (n_act + 3) >> 2;
+        auto prefetch_act = [&](int gi, int st) {
+            const int base = gi * 4;
+            #pragma unroll
+            for (int bk = 0; bk < 4; ++bk) {
+                const int b_i = wb + int(s_act[min(base + bk, n_act - 1)] & 0xffu);
+                const int row = min(b_i * kIdxTcBlock + r_ld, max_vl_cta - 1);
+                tqllm_dev::cp_async_cg16(&ik_s[st][bk * kIdxTcBlock + r_ld][col_s_ld],
+                                         ik_f16 + size_t(row) * size_t(kIdxTcDim) + col_g_ld);
+            }
+            tqllm_dev::cp_async_commit();
+        };
+        prefetch_act(0, 0);
+
+        if (!iq_loaded) {
+            if (t < T) idx_load_iq_warp(iq, iw, iq_s[warp], t, lane, group, iw0, iw1, iw2, iw3);
+            iq_loaded = true;
+        }
+
+        for (int gi = 0; gi < ng; ++gi) {
+            const int st = gi & 1;
+            if (gi + 1 < ng) {
+                prefetch_act(gi + 1, st ^ 1);
+                tqllm_dev::cp_async_wait<1>();
+            } else {
+                tqllm_dev::cp_async_wait<0>();
+            }
+            __syncthreads();
+
+            if (t < T) {
+                const int base = gi * 4;
+                const uint16_t es[4] = {
+                    (base + 0 < n_act) ? s_act[base + 0] : uint16_t(0u),
+                    (base + 1 < n_act) ? s_act[base + 1] : uint16_t(0u),
+                    (base + 2 < n_act) ? s_act[base + 2] : uint16_t(0u),
+                    (base + 3 < n_act) ? s_act[base + 3] : uint16_t(0u),
+                };
+                const uint16_t wbit = uint16_t(1u << (warp + 8));
+                const bool acts[4] = {
+                    (es[0] & wbit) != 0u, (es[1] & wbit) != 0u,
+                    (es[2] & wbit) != 0u, (es[3] & wbit) != 0u,
+                };
+                if (acts[0] && acts[1] && acts[2] && acts[3]) {
+                    float d0[4][4] = {}, d1[4][4] = {};
+                    idx_mma_swiz<4>(iq_s[warp], ik_s[st], 0, lane, d0, d1);
+                    #pragma unroll
+                    for (int bk = 0; bk < 4; ++bk) {
+                        const int fb = (wb + int(es[bk] & 0xffu)) * kIdxTcBlock;
+                        idx_emit_block_f32(d0[bk], d1[bk], iw0, iw1, iw2, iw3, group, tg,
+                                           score_row + fb, min(kIdxTcBlock, valid_len - fb));
+                    }
+                } else {
+                    #pragma unroll
+                    for (int pair = 0; pair < 2; ++pair) {
+                        const bool pa = acts[pair * 2], pb = acts[pair * 2 + 1];
+                        if (pa && pb) {
+                            float d0[2][4] = {}, d1[2][4] = {};
+                            idx_mma_swiz<2>(iq_s[warp], ik_s[st], pair * 16, lane, d0, d1);
+                            const int fa = (wb + int(es[pair * 2] & 0xffu)) * kIdxTcBlock;
+                            const int fb = (wb + int(es[pair * 2 + 1] & 0xffu)) * kIdxTcBlock;
+                            idx_emit_block_f32(d0[0], d1[0], iw0, iw1, iw2, iw3, group, tg,
+                                               score_row + fa, min(kIdxTcBlock, valid_len - fa));
+                            idx_emit_block_f32(d0[1], d1[1], iw0, iw1, iw2, iw3, group, tg,
+                                               score_row + fb, min(kIdxTcBlock, valid_len - fb));
+                        } else if (pa || pb) {
+                            const int bk = pair * 2 + (pa ? 0 : 1);
+                            const uint16_t eb = pa ? es[pair * 2] : es[pair * 2 + 1];
+                            float d0[1][4] = {}, d1[1][4] = {};
+                            idx_mma_swiz<1>(iq_s[warp], ik_s[st], bk * kIdxTcBlock, lane, d0, d1);
+                            const int fb = (wb + int(eb & 0xffu)) * kIdxTcBlock;
+                            idx_emit_block_f32(d0[0], d1[0], iw0, iw1, iw2, iw3, group, tg,
+                                               score_row + fb, min(kIdxTcBlock, valid_len - fb));
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+#endif
+}
+
+template <bool SKIP_INF>
+bool launch_masked_tc_f16(const float * iq, const float * iw, const __half * ik_f16,
+                          const uint8_t * cand_blk_in, float * scores,
+                          int ratio, int pos0, int max_valid_stride, int max_blocks_stride,
+                          int blocks_per_cta, int T, dim3 grid, cudaStream_t s) {
+    // Avoid calling cudaFuncSetAttribute during CUDA graph capture; fall back to static-SMEM k_idx_score_tc_fp4.
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
+    static tqllm_dev::PerDevice opt_in;
+    opt_in.once([] {
+        tqllm_dev::set_dyn_smem(k_idx_score_tc_f16_t4_masked<SKIP_INF>, kMaskedSmemBytes,
+                                "ds41_idx_score_tc_f16_t4_masked");
+    });
+    k_idx_score_tc_f16_t4_masked<SKIP_INF><<<grid, 128, kMaskedSmemBytes, s>>>(
+        iq, iw, ik_f16, cand_blk_in, scores,
+        ratio, pos0, max_valid_stride, max_blocks_stride, blocks_per_cta, T);
+    return true;
 }
 
 }  // namespace
@@ -447,27 +588,39 @@ bool ds41_idx_score_tc_fp4(const float * iq, const float * iw, const void * ik_c
                            int idx_h, int idx_d, int cand_blk_size, bool use_cand_mask,
                            int ratio, int pos0, int max_valid, int max_valid_stride,
                            int max_blocks_stride, int T, cudaStream_t s, const int * d_pos,
-                           const __half * ik_f16) {
+                           const __half * ik_f16, bool skip_masked_writes) {
     const bool aligned16 = (reinterpret_cast<uintptr_t>(iq) & 15) == 0 &&
                            (reinterpret_cast<uintptr_t>(ik_cache) & 15) == 0;
     if (idx_h != kIdxTcHeads || idx_d != kIdxTcDim || cand_blk_size != kIdxTcBlock ||
-        max_valid <= 0 || T <= 0 || T > 65535 || !aligned16 || !tqllm::has_mma_m16n8())
+        max_valid <= 0 || T <= 0 || T > 65535 || !aligned16 || !tqllm::has_mma_m16n8() ||
+        (use_cand_mask && !cand_blk_in))
         return false;
     const int nb_max = (max_valid + kIdxTcBlock - 1) / kIdxTcBlock;
     if (ik_f16 != nullptr && !d_pos && T >= 4 && (reinterpret_cast<uintptr_t>(ik_f16) & 15) == 0) {
-        constexpr int groups_per_cta = 4;
-        constexpr int blocks_per_cta = groups_per_cta * 4;
-        const dim3 grid(unsigned((nb_max + blocks_per_cta - 1) / blocks_per_cta), unsigned((T + 3) / 4));
-        if (use_cand_mask) {
-            k_idx_score_tc_f16_t4<true><<<grid, 128, 0, s>>>(
-                iq, iw, ik_f16, cand_blk_in, scores,
-                ratio, pos0, max_valid_stride, max_blocks_stride, groups_per_cta, T);
-        } else {
-            k_idx_score_tc_f16_t4<false><<<grid, 128, 0, s>>>(
-                iq, iw, ik_f16, cand_blk_in, scores,
-                ratio, pos0, max_valid_stride, max_blocks_stride, groups_per_cta, T);
+        const int grid_tok = (T + 3) / 4;
+        const int min_key_grid = std::max(1, (512 + grid_tok - 1) / grid_tok);
+        if (!use_cand_mask) {
+            const int total_g = (nb_max + 3) / 4;
+            int groups_per_cta = std::clamp((total_g + min_key_grid - 1) / min_key_grid, 4, 64);
+            groups_per_cta = std::max(groups_per_cta, (total_g + 65534) / 65535);
+            const int grid_key = (total_g + groups_per_cta - 1) / groups_per_cta;
+            k_idx_score_tc_f16_t4_unmasked<<<dim3(unsigned(grid_tok), unsigned(grid_key)), 128, 0, s>>>(
+                iq, iw, ik_f16, scores, ratio, pos0, max_valid_stride, groups_per_cta, T);
+            return true;
         }
-        return true;
+        if (tqllm_dev::smem_optin() >= kMaskedSmemBytes) {
+            int blocks_per_cta = ((nb_max + min_key_grid - 1) / min_key_grid + 127) & ~127;
+            blocks_per_cta = std::clamp(blocks_per_cta, 128, 256);
+            blocks_per_cta = std::max(blocks_per_cta, ((nb_max + 65534) / 65535 + 127) & ~127);
+            const int grid_key = (nb_max + blocks_per_cta - 1) / blocks_per_cta;
+            const dim3 grid{unsigned(grid_tok), unsigned(grid_key)};
+            const bool launched = skip_masked_writes
+                ? launch_masked_tc_f16<true>(iq, iw, ik_f16, cand_blk_in, scores, ratio, pos0,
+                                             max_valid_stride, max_blocks_stride, blocks_per_cta, T, grid, s)
+                : launch_masked_tc_f16<false>(iq, iw, ik_f16, cand_blk_in, scores, ratio, pos0,
+                                              max_valid_stride, max_blocks_stride, blocks_per_cta, T, grid, s);
+            if (launched) return true;
+        }
     }
     const int blocks_per_warp = (T <= 4) ? 1 : 4;
     const int blocks_per_cta = kIdxTcWarps * blocks_per_warp;
