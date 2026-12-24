@@ -1046,16 +1046,32 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               checkpoint.prepare_gpu_embd(need);
               if (!f.drafter && run.head_here() && !run.small_card && tqllm::device_free_bytes() > (size_t(768) << 20)) checkpoint.prepare_verify_head();
           }
-          // Multi-slot discrete cards: post-bank head / embedding uploads should stay above `need`; log visibly if any fallback resize fires.
-          if (slots_.size() > 1 && !run.small_card && f.slots > 1) {
-              ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
-              const size_t fr_after = tqllm::device_free_bytes();
-              int resize = fr_after < need ? 1 : 0;
-              if (run.split) DecodeModel::split_min(*run.split, &resize);
+          // Multi-slot discrete cards: post-bank head / embedding uploads should stay above `post_need`; under --split layer
+          // every rank agrees on "enough room" via split_min so any single short rank triggers a lockstep resize.
+          if (slots_.size() > 1 && (run.split || (!run.small_card && f.slots > 1))) {
+              size_t post_need = need;
+              if (!f.drafter && mrun.dflash) {
+                  auto m = mrun;
+                  m.dflash = false;
+                  m.pool_headroom = 0;
+                  post_need = tqllm::flashnext::auto_plan_keep_bytes(m, state_est, state, reserve);
+              }
+              size_t fr_after = post_need;
+              if (!run.small_card && f.slots > 1) {
+                  ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
+                  fr_after = tqllm::device_free_bytes();
+              }
+              const bool resize = tqllm::flashnext::post_bank_needs_resize(
+                  run.small_card, f.slots, fr_after, post_need, [&](int & enough_room) {
+                      if (run.split) DecodeModel::split_min(*run.split, &enough_room);
+                  });
               if (resize) {
-                  std::fprintf(stderr, "tqllm: WARNING: post-bank uploads left %.0f MB free < %.0f MB keep; resizing banks\n",
-                               fr_after / 1048576.0, need / 1048576.0);
-                  size_banks(need);
+                  if (!run.small_card && f.slots > 1 && fr_after < post_need)
+                      std::fprintf(stderr, "tqllm: WARNING: post-bank uploads left %.0f MB free < %.0f MB keep; resizing banks\n",
+                                   fr_after / 1048576.0, post_need / 1048576.0);
+                  else
+                      std::fprintf(stderr, "tqllm: WARNING: another --split layer rank fell short after post-bank uploads; resizing banks\n");
+                  size_banks(post_need);
               }
           }
           // --split layer: each rank keeps the slots its card holds (placement only); the draft count sets every forward's
