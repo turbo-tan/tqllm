@@ -420,6 +420,137 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
         }
         std::printf("  H=1536 F=512 1t==16t (ne=1,2 rt-tile split): bitwise OK\n");
     }
+
+    // Exercise Stage 0 shared in_signs dedup + ne=17..20 fused/tail partition + >512 async single-wave!
+    {
+        constexpr int H2 = 256, F2 = 256, NE2 = 20, NT2 = 6;
+        auto base_u = make_v2_slot(3, F2, H2, true, 7001);
+        const size_t u_b = base_u.size(), d_b = make_v2_slot(3, H2, F2, true, 7002).size();
+        const size_t in_b = size_t(H2 >> 3);
+        std::vector<std::vector<char>> exps2(static_cast<size_t>(NE2));
+        for (int e = 0; e < NE2; ++e) {
+            auto u = make_v2_slot(3, F2, H2, true, 7100u + uint32_t(e * 2));
+            auto d = make_v2_slot(3, H2, F2, true, 7101u + uint32_t(e * 2));
+            // Copy identical up in_signs across all experts to exercise Stage 0 shared-in_signs dedup.
+            std::memcpy(u.data() + sizeof(FitqMat), base_u.data() + sizeof(FitqMat), in_b);
+            exps2[size_t(e)].resize(u_b + d_b);
+            std::memcpy(exps2[size_t(e)].data(), u.data(), u_b);
+            std::memcpy(exps2[size_t(e)].data() + u_b, d.data(), d_b);
+        }
+        HostTierCpuLayerDesc d2{};
+        d2.up_type = GGML_FITQ2_EXPS;
+        d2.down_type = GGML_FITQ2_EXPS;
+        d2.piece[2] = u_b;
+        d2.piece[4] = d_b;
+        d2.activation = HostTierMoeAct::ClampedReluSqr;
+        d2.relu_clamp = kClamp;
+        d2.ff = F2;
+        std::mt19937 rng2(4242u);
+        std::uniform_real_distribution<float> xd2(-0.7f, 0.7f);
+        std::vector<float> x2(size_t(NT2) * size_t(H2));
+        for (float & v : x2) v = xd2(rng2);
+
+        HostTierCpuExec e1(H2, F2, 1), e16(H2, F2, 16);
+        for (int ne : {4, 17, 20}) {
+            for (bool uniform_nt : {false, true}) {
+                std::vector<HostTierCpuAssignment> asgs2;
+                for (int e = 0; e < ne; ++e) {
+                    const int nt_e = uniform_nt ? 1 : (1 + (e % 4));  // uniform hits fused+tail split; hetero hits full par_idx
+                    for (int k = 0; k < nt_e; ++k) {
+                        asgs2.push_back({(e + k) % NT2, int(asgs2.size()), e, exps2[size_t(e)].data()});
+                    }
+                }
+                std::vector<uint16_t> y1(asgs2.size() * size_t(H2), 0);
+                std::vector<uint16_t> y16(asgs2.size() * size_t(H2), 0x1111u);
+                e1.run(d2, x2.data(), NT2, asgs2.data(), int(asgs2.size()), y1.data());
+                e16.run(d2, x2.data(), NT2, asgs2.data(), int(asgs2.size()), y16.data());
+                check(y1 == y16, "shared in_signs + ne=4/17/20 1t==16t must be bit-identical");
+            }
+        }
+
+        // Wide-K (H=256, F=1024) cancellation-sensitive exact 1t == 4t == 16t (both rot_out=0 and rot_out=1).
+        for (bool ro : {false, true}) {
+            constexpr int Hw = 256, Fw = 1024;
+            auto uw = make_v2_slot(3, Fw, Hw, ro, 8100u + uint32_t(ro)), dw = make_v2_slot(3, Hw, Fw, ro, 8102u + uint32_t(ro));
+            std::vector<char> bw(uw.size() + dw.size());
+            std::memcpy(bw.data(), uw.data(), uw.size());
+            std::memcpy(bw.data() + uw.size(), dw.data(), dw.size());
+            HostTierCpuLayerDesc dwide{};
+            dwide.up_type = dwide.down_type = GGML_FITQ2_EXPS;
+            dwide.piece[2] = uw.size();
+            dwide.piece[4] = dw.size();
+            dwide.activation = HostTierMoeAct::ClampedReluSqr;
+            dwide.relu_clamp = kClamp;
+            dwide.ff = Fw;
+            std::vector<float> xw(static_cast<size_t>(Hw), 0.0f);
+            for (int i = 0; i < Hw; ++i) xw[size_t(i)] = (i & 1) ? 1.5f : -1.4999f;
+            HostTierCpuExec ew1(Hw, Fw, 1), ew4(Hw, Fw, 4), ew16(Hw, Fw, 16);
+            HostTierCpuAssignment aw{0, 0, 0, bw.data()};
+            std::vector<uint16_t> yw1(static_cast<size_t>(Hw), 0u), yw4(static_cast<size_t>(Hw), 1u), yw16(static_cast<size_t>(Hw), 2u);
+            ew1.run(dwide, xw.data(), 1, &aw, 1, yw1.data());
+            ew4.run(dwide, xw.data(), 1, &aw, 1, yw4.data());
+            ew16.run(dwide, xw.data(), 1, &aw, 1, yw16.data());
+            check(yw1 == yw4 && yw1 == yw16, "wide-K cancellation 1t==4t==16t bitwise");
+        }
+
+        // SwiGLU shared gate+up in_signs AND one-sided shared up / distinct gate in_signs (1t == 4t bitwise).
+        for (bool same_gu : {true, false}) {
+            auto g0 = make_v2_slot(3, F2, H2, true, 8200), g1 = make_v2_slot(3, F2, H2, true, 8201);
+            auto u0 = make_v2_slot(3, F2, H2, true, 8202), u1 = make_v2_slot(3, F2, H2, true, 8203);
+            auto dn0 = make_v2_slot(3, H2, F2, true, 8204), dn1 = make_v2_slot(3, H2, F2, true, 8205);
+            std::memcpy(u1.data() + sizeof(FitqMat), u0.data() + sizeof(FitqMat), in_b);
+            if (same_gu) {
+                std::memcpy(g0.data() + sizeof(FitqMat), u0.data() + sizeof(FitqMat), in_b);
+                std::memcpy(g1.data() + sizeof(FitqMat), u0.data() + sizeof(FitqMat), in_b);
+            } else {
+                g1[sizeof(FitqMat)] = char(uint8_t(g0[sizeof(FitqMat)]) ^ 0xFFu);  // force distinct gate signs
+            }
+            std::vector<char> s0, s1;
+            s0.insert(s0.end(), g0.begin(), g0.end()); s0.insert(s0.end(), u0.begin(), u0.end()); s0.insert(s0.end(), dn0.begin(), dn0.end());
+            s1.insert(s1.end(), g1.begin(), g1.end()); s1.insert(s1.end(), u1.begin(), u1.end()); s1.insert(s1.end(), dn1.begin(), dn1.end());
+            HostTierCpuLayerDesc dsw{};
+            dsw.gate_type = dsw.up_type = dsw.down_type = GGML_FITQ2_EXPS;
+            dsw.piece[0] = g0.size(); dsw.piece[2] = u0.size(); dsw.piece[4] = dn0.size();
+            dsw.activation = HostTierMoeAct::SwiGLU;
+            dsw.swiglu_limit = 7.0f;
+            dsw.ff = F2;
+            HostTierCpuExec es1(H2, F2, 1), es4(H2, F2, 4);
+            HostTierCpuAssignment asw[3] = {{0, 0, 0, s0.data()}, {1, 1, 0, s0.data()}, {0, 2, 1, s1.data()}};
+            std::vector<uint16_t> ys1(3u * size_t(H2)), ys4(3u * size_t(H2), 0x5555u);
+            es1.run(dsw, x2.data(), NT2, asw, 3, ys1.data());
+            es4.run(dsw, x2.data(), NT2, asw, 3, ys4.data());
+            check(ys1 == ys4, "SwiGLU shared/one-sided in_signs 1t==4t bitwise");
+        }
+
+        // > kMaxAssign (512) async single-wave path (wave_cap == 0 for FITQ 2.0)
+        constexpr int NT_BIG = 40;
+        std::vector<uint16_t> xf_big(size_t(NT_BIG) * size_t(H2));
+        for (size_t i = 0; i < xf_big.size(); ++i) xf_big[i] = f32_to_fp16(xd2(rng2));
+        std::vector<float> xr_big(xf_big.size());
+        HostTierCpuExec::f16_to_f32(xf_big.data(), xr_big.data(), xf_big.size());
+        std::vector<HostTierCpuAssignment> asgs_big;
+        for (int e = 0; e < 15; ++e) {
+            for (int t = 0; t < NT_BIG; ++t) asgs_big.push_back({t, int(asgs_big.size()), e, exps2[size_t(e)].data()});
+        }
+        check(int(asgs_big.size()) == 600, "FITQ2 async single-wave test has 600 > 512 assignments");
+        std::vector<uint16_t> y_big_a(asgs_big.size() * size_t(H2), 0x3333u);
+        std::vector<uint16_t> y_big_b(asgs_big.size() * size_t(H2), 0x4444u);
+        e16.start_async_f16(d2, xf_big.data(), NT_BIG, asgs_big, y_big_a.data());
+        check(e16.wait_async() >= 0.0, "FITQ2 >512 async completes");
+        e16.start_async_f16(d2, xf_big.data(), NT_BIG, asgs_big, y_big_b.data());
+        (void)e16.wait_async();
+        check(y_big_a == y_big_b, "FITQ2 >512 async is bit-deterministic");
+        for (size_t idx : {size_t(0), size_t(39), size_t(40), size_t(511), size_t(512), size_t(599)}) {
+            HostTierCpuAssignment solo = asgs_big[idx];
+            solo.out_row = 0;
+            std::vector<uint16_t> ys(size_t(H2), 0);
+            e1.run(d2, xr_big.data(), NT_BIG, &solo, 1, ys.data());
+            for (int c = 0; c < H2; ++c) {
+                check(ys[size_t(c)] == y_big_a[idx * size_t(H2) + size_t(c)], "FITQ2 >512 async matches solo 1t ref bitwise");
+            }
+        }
+        std::printf("  shared in_signs + wide-K + ne=17/20 fused/tail + >512 async single-wave: bitwise OK\n");
+    }
 }
 
 void bench_422b_expert_latency() {
@@ -442,19 +573,30 @@ void bench_422b_expert_latency() {
 
     const int nt = HostTierCpuExec::default_threads();
     HostTierCpuExec exec(H, F, nt);
-    std::vector<float> x(size_t(H), 0.125f);
-    std::vector<uint16_t> out(size_t(H), 0);
+    std::vector<float> x(static_cast<size_t>(H), 0.125f);
+    std::vector<uint16_t> out(static_cast<size_t>(H), 0);
     const HostTierCpuAssignment asg = {0, 0, 0, blk.data()};
     for (int w = 0; w < 3; ++w) exec.run(desc, x.data(), 1, &asg, 1, out.data());
     constexpr int kReps = 10;
+    HostTierCpuExec::StageProf sp{};
+    exec.set_stage_prof(&sp);
     const auto t0 = std::chrono::steady_clock::now();
     for (int r = 0; r < kReps; ++r) exec.run(desc, x.data(), 1, &asg, 1, out.data());
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / double(kReps);
+    exec.set_stage_prof(nullptr);
     const double mb = double(u_b + d_b) / 1e6;
+    HostTierCpuExec::StageProf csp{};
+    exec.set_stage_prof(&csp);
     const auto cal = exec.calibrate(desc);
-    const double cal_ms = cal.estimate_ms(1);
-    std::printf("  bench 422B fq3p5 expert (%.2f MB, %d threads): L3-hot=%.2f ms (%.1f GB/s), cold-RAM=%.2f ms (%.1f GB/s)\n",
-                mb, nt, ms, mb / ms, cal_ms, mb / std::max(cal_ms, 1e-6));
+    exec.set_stage_prof(nullptr);
+    const double cal_m1 = cal.estimate_ms(1), cal_m4 = cal.estimate_ms(4);
+    const double ddr = exec.measure_ddr_gbps();
+    std::printf("  bench 422B fq3p5 expert (%.2f MB, %d threads, DDR=%.1f GB/s): "
+                "L3-hot=%.2f ms (%.1f GB/s, up=%.2f dn=%.2f), "
+                "cold-RAM m1=%.2f ms (%.1f GB/s) m4=%.2f ms (%.1f GB/s) [cal up=%.1fms dn=%.1fms]\n",
+                mb, nt, ddr, ms, mb / ms, sp.s1_up_ms / kReps, sp.s3_dn_ms / kReps,
+                cal_m1, mb / std::max(cal_m1, 1e-6), cal_m4, mb / std::max(cal_m4, 1e-6),
+                csp.s1_up_ms, csp.s3_dn_ms);
 }
 
 }  // namespace

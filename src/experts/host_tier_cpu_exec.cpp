@@ -1004,12 +1004,15 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
                             }
                         });
                         const float * x_ptr = async_x_f32_.data();
-                        // Uniform X3 K-slice layers execute per-expert in L2-hot TLS scratch (fused_idx) or
-                        // <=128-assignment par_idx batches without allocating gu_/act_, so keep distinct experts
-                        // in a single wave to avoid intermediate 512-assignment barriers.
+                        // Uniform X3 K-slice and FITQ 2.0 layers execute per-expert in L2-hot TLS scratch
+                        // without allocating gu_/act_, so keep distinct experts in a single wave to avoid
+                        // intermediate 512-assignment barriers.
                         const int job_f = resolve_layer_ff(job.desc, F_);
-                        const int wave_cap = (job_f > 0 && job.asgs.size() > size_t(kMaxAssign) &&
-                                              is_uniform_x3_kslice_layer(job.desc, H_, job_f))
+                        const bool single_wave =
+                            job_f > 0 &&
+                            (is_uniform_x3_kslice_layer(job.desc, H_, job_f) ||
+                             (job.desc.up_type == GGML_FITQ2_EXPS && job.desc.down_type == GGML_FITQ2_EXPS));
+                        const int wave_cap = (job.asgs.size() > size_t(kMaxAssign) && single_wave)
                                                  ? 0
                                                  : kMaxAssign;
                         std::stable_sort(job.asgs.begin(), job.asgs.end(),

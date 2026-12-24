@@ -30,6 +30,9 @@ struct Fitq2ActBlock {
 struct Fitq2BandScratch {
     std::vector<Fitq2ActBlock> act_g, act_u, act_d;
     std::vector<float> dn_fp32;
+    std::vector<int> uniq_toks;
+    std::vector<int> tok_idx;
+    std::vector<int> fused_idx, par_idx, order, par_off;
 };
 
 struct Fitq2ExpertGroup {

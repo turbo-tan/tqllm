@@ -358,6 +358,7 @@ struct NemoChonkMtp {
     float * pinned_embed = nullptr;    // [chunk, hidden] dedicated pinned host buffer (avoids trunk DMA race)
     float * d_draft_prob = nullptr;    // [1] device top-1 / sampled softmax probability for adaptive early-stop
     float * h_draft_prob = nullptr;    // [1] pinned host staging for draft probability
+    float * d_prob_scratch = nullptr;  // [kProbScratchFloats] 2-stage 64-CTA softmax/argmax reduction scratch
 
     int kv_pos = 0;                    // committed MTP KV cursor
     bool has_prev_h = false;
@@ -446,6 +447,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     bool bank_full_for_layer(int layer) const;
     int bank_capacity_for_layer(int layer) const;
     NemoChonkGraphStats decode_graph_stats() const noexcept;
+    NemoChonkGraphStats layer_graph_stats() const noexcept;
 
     const NemoChonkConfig cfg;
     const uint32_t capacity;
@@ -474,12 +476,22 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     int continuation_phase = 0;
     std::vector<uint32_t> generated;
     std::vector<uint32_t> cont_recent;  // preserved last kPresenceLastN generated IDs for Phase 2 continuation sampling
-    std::vector<float> host_logits;
+    PinnedArray<float> pinned_logits;
+    std::vector<float> host_logits_fallback;
+    float * ensure_host_logits(size_t elems) {
+        if (pinned_logits.size() >= elems) return pinned_logits.data();
+        if (host_logits_fallback.empty()) {
+            const size_t want = std::max(elems, size_t(kNemoChonkVerifyMax) * size_t(cfg.vocab));
+            if (pinned_logits.try_reserve(want)) return pinned_logits.data();
+        }
+        if (host_logits_fallback.size() < elems) host_logits_fallback.resize(elems);
+        return host_logits_fallback.data();
+    }
     std::function<void()> first_token_hook;
     std::unique_ptr<GumbelGpuSampler> gumbel_sampler;
 
-    // Speculative SuffixCopy + verify state
-    SuffixCopy copy_idx{SuffixCopyOptions{4, 4, 64, 64}};
+    // Speculative SuffixCopy + verify state (min_match=20 when MTP is enabled, else 4)
+    SuffixCopy copy_idx;
     int spec_draft_limit = 0;
     bool spec_draft_explicit = false;
     int mtp_cur_depth = 2;
@@ -579,22 +591,92 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     int lot_slots_buf = 0;
 
     struct DecodeGraphState {
+        static constexpr uint32_t kLgSaveVerify = 1u << 0;
+        static constexpr uint32_t kLgCopyCpuX   = 1u << 1;
+        static constexpr uint32_t kLgNeedLatH   = 1u << 2;
+        static constexpr uint32_t kLgDsaSparse  = 1u << 3;
+        static constexpr uint32_t kLgDsaUseMb   = 1u << 4;
+        static constexpr uint32_t kLgFullGpu    = 1u << 5;
+        static constexpr uint32_t kLgMtpHOut    = 1u << 6;
+        static constexpr uint32_t kLgMtpLogits  = 1u << 7;
+
+        using LayerGraphKey = uint64_t;
+        static constexpr LayerGraphKey make_key(uint32_t flags, const NemoChonkDsaGraphPlan * dsa = nullptr) noexcept {
+            uint32_t seq = 0;
+            if (dsa) {
+                if (dsa->sparse) flags |= kLgDsaSparse;
+                if (dsa->use_mb) flags |= kLgDsaUseMb;
+                seq = uint32_t(dsa->seq_stride);
+            }
+            return (uint64_t(seq) << 32) | uint64_t(flags);
+        }
+        struct LayerGraphTriplet {
+            GraphSlot<LayerGraphKey, uint64_t> pre;
+            GraphSlot<LayerGraphKey, uint64_t> mid;
+            GraphSlot<LayerGraphKey, uint64_t> post;
+            void clear() noexcept { pre.clear(); mid.clear(); post.clear(); }
+            size_t live_count() const noexcept {
+                return size_t(pre.live()) + size_t(mid.live()) + size_t(post.live());
+            }
+        };
+
         FullStepGraphRunner<NemoChonkDecodeGraphKey, std::vector<uint64_t>> runner;
+        PerLayerGraphRunner layer_runner;
+        std::vector<std::array<LayerGraphTriplet, kNemoChonkVerifyMax>> layer_graphs;
+        std::array<GraphSlot<LayerGraphKey, uint64_t>, kNemoChonkVerifyMax> head_graphs;
+        std::array<LayerGraphTriplet, 2> mtp_graphs;
+        uint64_t layer_captures = 0;
+        uint64_t layer_replays = 0;
+        uint64_t layer_invalidations = 0;
+        size_t step_free_vram = std::numeric_limits<size_t>::max();
         int * d_pos = nullptr;
         int * pinned_pos = nullptr;
         bool fail_next_capture = false;  // tests: inject one graph capture error to verify eager fallback
     } decode_graphs;
 
     bool decode_graphs_disabled() const noexcept { return decode_graphs.runner.disabled(); }
+    bool layer_graphs_enabled() const noexcept {
+        return !decode_graphs.runner.disabled() && !decode_graphs.layer_runner.disabled() &&
+               decode_graphs.d_pos != nullptr && decode_graphs.pinned_pos != nullptr &&
+               decode_graphs.layer_graphs.size() == local.size();
+    }
     void set_decode_graphs_disabled(bool v) {
         if (v) {
             clear_decode_graphs();
             require_usable();
         }
         decode_graphs.runner.set_disabled(v);
+        decode_graphs.layer_runner.set_disabled(v);
     }
+    static bool graph_trace_on() noexcept;
+    size_t layer_graph_live_count() const noexcept;
+    void clear_trunk_layer_graphs() noexcept;
+    void clear_layer_graphs() noexcept;
     void init_decode_graphs();
     void clear_decode_graphs(bool release_pos = false) noexcept;
+    bool prepare_layer_graph_pos(int pos, int n, NemoChonkDsaGraphPlan & dsa_plan);
+    void upload_layer_graph_pos(int pos, const char * what);
+    void clear_stale_partial_slots(DecodeGraphState::LayerGraphTriplet & lg);
+    template <class CaptureFn, class EagerFn>
+    bool run_layer_graph(GraphSlot<DecodeGraphState::LayerGraphKey, uint64_t> & slot,
+                         DecodeGraphState::LayerGraphKey key, uint64_t epoch,
+                         CaptureFn && capture_fn, EagerFn && eager_fn) {
+        const bool was_live = slot.live();
+        const bool same = was_live && slot.key() == key && slot.epoch() == epoch;
+        const bool ran = decode_graphs.layer_runner.run(
+            s(), slot, key, epoch, std::forward<CaptureFn>(capture_fn), std::forward<EagerFn>(eager_fn));
+        if (ran) {
+            if (same) ++decode_graphs.layer_replays;
+            else {
+                if (was_live) ++decode_graphs.layer_invalidations;
+                ++decode_graphs.layer_captures;
+                decode_graphs.step_free_vram = std::numeric_limits<size_t>::max();
+            }
+        } else if (was_live && !slot.live()) {
+            ++decode_graphs.layer_invalidations;
+        }
+        return ran;
+    }
     bool try_run_decode_graph(const uint32_t * ids, int pos, int n, bool sample, bool save_verify,
                               bool need_logits_on_rank0, bool client, uint32_t * next_out);
     std::unique_ptr<std::remove_pointer_t<cublasHandle_t>, BlasFree> blas;
@@ -1045,19 +1127,20 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
                                   size_t sys_target = 0, size_t anchor_target = 0);
     void run_moe_routed_experts(const NemoChonkLayer & w, const float * lat_p, int n,
                                 bool is_prefill, bool save_verify, bool overlap_ready, bool full_gpu = false,
-                                bool skip_det_tick = false);
+                                bool skip_det_tick = false, bool defer_combine_post = false);
     void run_block_moe(const NemoChonkLayer & w, int pos, int n, bool is_prefill, bool save_verify,
                        const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr,
-                       bool assume_full_gpu = false);
+                       bool assume_full_gpu = false, int layer_slot_idx = -1);
     void run_mtp_layer(const float * h_in, const uint32_t * toks, int kv_pos, int n,
                        bool is_prefill, float * h_out, bool compute_logits, int tok_prompt_pos = -1);
     void overlay_prompt_images(const std::vector<NemoChonkPendingImage> & imgs, int pos, int n, float * dst);
     void mtp_ingest_prefill(const uint32_t * ids, int pos, int n);
-    void mtp_draft_tokens(int count, std::vector<uint32_t> & out, bool client);
+    void mtp_draft_tokens(int count, std::vector<uint32_t> & out, bool client, bool * stopped_at_eos = nullptr);
     void mtp_record_verify_commit(const uint32_t * next_ids, int accepted);
     void run_trunk(const uint32_t * ids, int pos, int n, bool is_prefill, bool save_verify, float * capture);
     void run_trunk_layers(int n, int pos, bool is_prefill, bool save_verify, float * capture,
-                          const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan, bool assume_full_gpu);
+                          const int * d_pos, const NemoChonkDsaGraphPlan * dsa_plan, bool assume_full_gpu,
+                          bool use_layer_graphs = false);
     void relay_streams(bool send, int n);
     void sample_tokens(int n, uint32_t first_pos, const uint32_t * verify_ids, uint32_t * out,
                        bool need_logits_on_rank0, bool client, bool is_prefill = false);

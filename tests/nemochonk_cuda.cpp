@@ -1338,68 +1338,74 @@ void test_mtp_draft_prob_kernels() {
     for (float v : logits) if (std::isfinite(v)) ds += std::exp(double(v) * inv_t - ms);
     const double ref_ps = std::exp(double(logits[pick]) * inv_t - ms) / ds;
 
-    DevBuf<float> d_logits(static_cast<size_t>(V)), d_prob(1);
+    DevBuf<float> d_logits(static_cast<size_t>(V)), d_prob(1), d_scr(kProbScratchFloats);
     DevBuf<int> d_id(1);
-    d_logits.upload(logits);
-    argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(d_id.download(1)[0] == 2048);
-    CHECK(std::fabs(double(d_prob.download(1)[0]) - ref_p1) < 1e-5);
+    for (float * scr : {static_cast<float *>(nullptr), d_scr.p}) {
+        std::vector<float> lc = logits;
+        d_logits.upload(lc);
+        argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr, scr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_id.download(1)[0] == 2048);
+        CHECK(std::fabs(double(d_prob.download(1)[0]) - ref_p1) < 1e-5);
 
-    d_id.upload(std::vector<int>{pick});
-    token_softmax_prob(d_logits.p, V, d_id.p, inv_t, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(std::fabs(double(d_prob.download(1)[0]) - ref_ps) < 1e-5);
+        d_id.upload(std::vector<int>{pick});
+        token_softmax_prob(d_logits.p, V, d_id.p, inv_t, d_prob.p, nullptr, scr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(std::fabs(double(d_prob.download(1)[0]) - ref_ps) < 1e-5);
 
-    // Cross-warp tie: index 1023 (warp 31) vs index 1024 (warp 0) -> lower index 1023 must win
-    logits[2048] = 0.0f;
-    logits[5000] = 0.0f;
-    logits[1023] = 9.0f;
-    logits[1024] = 9.0f;
-    d_logits.upload(logits);
-    argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(d_id.download(1)[0] == 1023);
+        // Cross-block & cross-warp tie: index 1023 vs 1024 -> lower index 1023 must win
+        lc[2048] = 0.0f; lc[5000] = 0.0f; lc[1023] = 9.0f; lc[1024] = 9.0f;
+        d_logits.upload(lc);
+        argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr, scr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_id.download(1)[0] == 1023);
 
-    // Extreme tiny temperature (inv_temp = 1e38f and +INFINITY): two tied max logits -> prob = 0.5, non-max -> 0.0
-    d_id.upload(std::vector<int>{1023});
-    token_softmax_prob(d_logits.p, V, d_id.p, 1e38f, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(std::fabs(d_prob.download(1)[0] - 0.5f) < 1e-5f);
-    token_softmax_prob(d_logits.p, V, d_id.p, INFINITY, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(std::fabs(d_prob.download(1)[0] - 0.5f) < 1e-5f);
+        d_id.upload(std::vector<int>{1023});
+        token_softmax_prob(d_logits.p, V, d_id.p, 1e38f, d_prob.p, nullptr, scr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(std::fabs(d_prob.download(1)[0] - 0.5f) < 1e-5f);
+        token_softmax_prob(d_logits.p, V, d_id.p, INFINITY, d_prob.p, nullptr, scr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(std::fabs(d_prob.download(1)[0] - 0.5f) < 1e-5f);
 
-    // Invalid inv_temp <= 0 and out-of-range picked_id -> 0.0f
-    token_softmax_prob(d_logits.p, V, d_id.p, -1.0f, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(d_prob.download(1)[0] == 0.0f);
-    d_id.upload(std::vector<int>{-1});
-    token_softmax_prob(d_logits.p, V, d_id.p, 1.0f, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(d_prob.download(1)[0] == 0.0f);
+        for (float bad_t : {-1.0f, 0.0f, float(NAN)}) {
+            token_softmax_prob(d_logits.p, V, d_id.p, bad_t, d_prob.p, nullptr, scr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess && d_prob.download(1)[0] == 0.0f);
+        }
+        for (int bad_i : {-1, 123}) {  // OOB and NaN logit at index 123
+            d_id.upload(std::vector<int>{bad_i});
+            token_softmax_prob(d_logits.p, V, d_id.p, 1.0f, d_prob.p, nullptr, scr);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess && d_prob.download(1)[0] == 0.0f);
+        }
+        for (int vn : {4096, 4097, 16385}) {  // 1-block/2-stage threshold & non-4-multiple tail
+            std::vector<float> lv(size_t(vn), -3.0f);
+            lv[size_t(vn - 1)] = 4.0f; lv[size_t(vn / 2)] = 4.0f;
+            DevBuf<float> dlv(lv.size()); dlv.upload(lv);
+            argmax_top1_prob(dlv.p, vn, d_id.p, d_prob.p, nullptr, scr);
+            const float ref_p = 1.0f / (2.0f + float(vn - 2) * std::exp(-7.0f));
+            CHECK(cudaDeviceSynchronize() == cudaSuccess && d_id.download(1)[0] == vn / 2 && std::fabs(d_prob.download(1)[0] - ref_p) < 1e-4f);
+        }
 
-    // Small vocab (V=1 and V=100, inactive warps) + all-negative logits
-    std::vector<float> tiny_neg(100, -50.0f);
-    tiny_neg[7] = -40.0f;
-    d_logits.upload(tiny_neg);
-    argmax_top1_prob(d_logits.p, 1, d_id.p, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(d_id.download(1)[0] == 0 && std::fabs(d_prob.download(1)[0] - 1.0f) < 1e-6f);
-    argmax_top1_prob(d_logits.p, 100, d_id.p, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(d_id.download(1)[0] == 7 && d_prob.download(1)[0] > 0.99f);
+        std::vector<float> tiny_neg(100, -50.0f);
+        tiny_neg[7] = -40.0f;
+        d_logits.upload(tiny_neg);
+        argmax_top1_prob(d_logits.p, 1, d_id.p, d_prob.p, nullptr, scr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_id.download(1)[0] == 0 && std::fabs(d_prob.download(1)[0] - 1.0f) < 1e-6f);
+        argmax_top1_prob(d_logits.p, 100, d_id.p, d_prob.p, nullptr, scr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_id.download(1)[0] == 7 && d_prob.download(1)[0] > 0.99f);
 
-    // All-NaN logits must return -1 and prob 0.0f on both kernels
-    std::vector<float> all_nan(size_t(V), NAN);
-    d_logits.upload(all_nan);
-    argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(d_id.download(1)[0] == -1 && d_prob.download(1)[0] == 0.0f);
-    d_id.upload(std::vector<int>{0});
-    token_softmax_prob(d_logits.p, V, d_id.p, 1.0f, d_prob.p, nullptr);
-    CHECK(cudaDeviceSynchronize() == cudaSuccess);
-    CHECK(d_prob.download(1)[0] == 0.0f);
+        std::vector<float> all_nan(size_t(V), NAN);
+        d_logits.upload(all_nan);
+        argmax_top1_prob(d_logits.p, V, d_id.p, d_prob.p, nullptr, scr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_id.download(1)[0] == -1 && d_prob.download(1)[0] == 0.0f);
+        d_id.upload(std::vector<int>{0});
+        token_softmax_prob(d_logits.p, V, d_id.p, 1.0f, d_prob.p, nullptr, scr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(d_prob.download(1)[0] == 0.0f);
+    }
     std::fprintf(stderr, "nemochonk-cuda: argmax_top1_prob + token_softmax_prob OK\n");
 }
 
