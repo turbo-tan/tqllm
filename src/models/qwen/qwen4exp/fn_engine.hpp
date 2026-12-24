@@ -56,7 +56,7 @@ struct FnServe {
     uint64_t tier_rows_per_token = 0, tier_kv_per_token = 0, tier_ring_half = 0;  // ring: one half of the prefill stream ring at full size  // a prompt's host bytes per token (decode_rules.hpp prompt_host_bytes)
     void fit_tier(uint64_t need);  // the tier's elastic chunks to the RAM available (host_expert_tier.hpp fit_tier_chunks)
 };
-class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates {
+class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationStates, public tqllm::MemoryLoans {
     FnServe f_; uint32_t context_;
     const char * vision_mode_error() const;
     const char * vision_model_error() const;
@@ -171,6 +171,7 @@ class FlashNextEngine final : public tqllm::Engine, public tqllm::ConversationSt
     // the vision encoder's buffers before a request: least recently used banks lent (banks()) until `bytes` are free;
     // return_device_memory refills them at once. One that is not returned is refilled by the next prefill (adopted by its
     // plan, or by refill_borrowed), as grow_kept's are.
+    tqllm::MemoryLoans * memory_loans() override { return this; }
     int lend_device_memory(size_t bytes) override;
     void return_device_memory() noexcept override;
     void restore_snapshot(SlotState & s, int p);  // back to position p (= snap_): recurrent / PLE state copied back, K/V and history cut

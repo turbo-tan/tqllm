@@ -685,7 +685,7 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         }
         return read_logits_h(e);
     };
-    auto run_gen = [&](tqllm::Engine & e, bool tree, std::vector<float> * first_lg = nullptr) {
+    auto run_gen = [&](tqllm::muse_detail::MuseEngine & e, bool tree, std::vector<float> * first_lg = nullptr) {
         e.set_ignore_eos(true);
         e.set_tree(tree);
         e.spec_begin(prompt, n_gen, 0);

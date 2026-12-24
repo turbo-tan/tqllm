@@ -22,7 +22,7 @@ struct Pipe : tqllm::ByteChannel {
     void shutdown() noexcept override { closed = true; }
 };
 
-struct Log : tqllm::Engine {  // writes each call and its arguments as one line
+struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its arguments as one line
     std::ostringstream o;
     size_t image_pointers = 0;
     size_t loan_bytes = 0;
@@ -53,6 +53,7 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
         return m;
     }
     void select_slot(int s) override { o << "slot " << s << '\n'; }
+    tqllm::MemoryLoans * memory_loans() override { return this; }
     int lend_device_memory(size_t bytes) override { loan_bytes = bytes; return 2; }
     void return_device_memory() noexcept override { ++returned_loans; }
     void set_prompt_images(const std::vector<PromptImage> & ims) override {  // geometry only: the rows stay on rank 0
@@ -112,12 +113,11 @@ static void check_local_vision_loan() {
     tqllm::LockstepEngine rank0(std::unique_ptr<tqllm::Engine>(serving), pipe, 0);
     tqllm::LockstepEngine rank1(std::unique_ptr<tqllm::Engine>(follower), pipe, 1);
     const size_t bytes = size_t(1) << 30;
-    check(rank0.lend_device_memory(bytes) == 2 && serving->loan_bytes == bytes, "vision gets a loan from the serving rank");
-    rank0.return_device_memory();
+    check(rank0.memory_loans()->lend_device_memory(bytes) == 2 && serving->loan_bytes == bytes, "vision gets a loan from the serving rank");
+    rank0.memory_loans()->return_device_memory();
     check(serving->returned_loans == 1, "the serving rank returns the vision loan");
     check(pipe->q.empty(), "vision loans send no lockstep messages");
-    check(rank1.lend_device_memory(bytes) == 0, "the follower does not lend memory to vision");
-    rank1.return_device_memory();
+    check(!rank1.memory_loans(), "the follower does not lend memory to vision");
     check(follower->loan_bytes == 0 && follower->returned_loans == 0, "the follower's engine is untouched");
 }
 

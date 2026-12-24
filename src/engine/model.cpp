@@ -85,8 +85,13 @@ LoadTimings Model::load_timings() const { return impl_->e->load_timings; }
 bool Model::prompt_cache_enabled() const { return impl_->e->prompt_cache_enabled(); }
 void Model::select_slot(int slot) { impl_->e->select_slot(slot); }
 void Model::set_prompt_images(const std::vector<PromptImage> & images) { impl_->e->set_prompt_images(images); }
-int Model::lend_device_memory(size_t bytes) { return impl_->e->lend_device_memory(bytes); }
-void Model::return_device_memory() noexcept { impl_->e->return_device_memory(); }
+int Model::lend_device_memory(size_t bytes) {
+    auto * l = impl_->e->memory_loans();
+    return l ? l->lend_device_memory(bytes) : 0;
+}
+void Model::return_device_memory() noexcept {
+    if (auto * l = impl_->e->memory_loans()) l->return_device_memory();
+}
 void Model::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft) {
     impl_->e->spec_begin(prompt, count, draft);
 }

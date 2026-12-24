@@ -429,9 +429,9 @@ struct MuseEngine final : Engine {
     bool has_chunked_prefill() const override { return slots_ == 1; }
     void select_slot(int s) override;
     void set_ignore_eos(bool on) override { sl().ignore_eos = on; }
-    void set_tree(bool on) override;
+    void set_tree(bool on);
     void set_continuation(int phase) override;
-    void set_prompt_cache(bool on) override;
+    void set_prompt_cache(bool on);
     bool prompt_cache_enabled() const override { return prompt_cache_; }
     void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override;
     void set_penalties(float repeat, float frequency) override;
@@ -468,7 +468,7 @@ struct MuseEngine final : Engine {
 
 }  // namespace muse_detail
 
-std::unique_ptr<Engine> make_muse_engine_gguf(const GgufFile & f, const std::string & tokenizer, uint32_t context,
+std::unique_ptr<muse_detail::MuseEngine> make_muse_engine_gguf(const GgufFile & f, const std::string & tokenizer, uint32_t context,
                                               const std::string & draft = {}, const std::string & kv_format = {},
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                               const std::vector<int> & device_override = {}, bool split_tp = false,

@@ -16,8 +16,6 @@ NOT_FORWARDED = {
     "prefill_ahead": "false: nothing is read ahead",
     "conversation_states": "conversation states live on one GPU",
     "readouts": "readouts are refused on a split engine",
-    "set_prompt_cache": "set by the engine's builder before it is wrapped",
-    "set_tree": "set by the engine's builder before it is wrapped",
     "weight_view": "a rank holds only its own layers",
 }
 

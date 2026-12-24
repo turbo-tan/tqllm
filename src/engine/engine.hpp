@@ -64,6 +64,18 @@ protected:
     ~Readouts() = default;
 };
 
+// Device memory for work beside the engine between requests (the vision encoder's per-image buffers), from an engine that
+// keeps expert banks.
+struct MemoryLoans {
+    // releases the least recently used banks until `bytes` are free; how many it released (0: enough was free, or no bank)
+    virtual int lend_device_memory(size_t bytes) = 0;
+    // rebuilds them with the experts they held; must not throw
+    virtual void return_device_memory() noexcept = 0;
+
+protected:
+    ~MemoryLoans() = default;
+};
+
 struct Engine {
     virtual ~Engine() = default;
     virtual bool available() const noexcept { return true; }
@@ -151,12 +163,6 @@ struct Engine {
     virtual void set_prompt_images(const std::vector<PromptImage> & images) {
         if (!images.empty()) throw std::runtime_error("this model does not take images");
     }
-    // Device memory for work beside the engine between requests (the vision encoder's per-image buffers): an engine that
-    // keeps expert banks releases its least recently used banks until `bytes` are free and returns how many it released
-    // (0: enough was free, or nothing to release); return_device_memory rebuilds them with the experts they held, and
-    // must not throw. Engines without banks keep both no-ops.
-    virtual int lend_device_memory(size_t bytes) { (void) bytes; return 0; }
-    virtual void return_device_memory() noexcept {}
     // Batched step over n slots (each begun with spec_begin): one verify pass for all of them; done[i] = finished.
     virtual void spec_step(const int *, int, bool *) {
         throw std::runtime_error("batched speculative decoding not supported for this model");
@@ -204,8 +210,6 @@ struct Engine {
     virtual const float * logits() const { return nullptr; }  // device, [vocab] FP32, valid after a sampling step
     virtual const float * verify_logits() const { return nullptr; }  // device, [n][vocab] FP32 of the last verify
     virtual void set_full_logits(bool) {}  // verify computes every logit (int8 head) instead of the two-stage top-16
-    virtual void set_prompt_cache(bool) {}  // --prompt-cache for engines that take it after loading
-    virtual void set_tree(bool) {}  // --no-tree: disable speculative draft tree verification where supported
     // the full-vocabulary logits (FP32) the last spec_begin picked its first token from, copied to the host; false when the
     // engine does not have them (a shortlist head, or a drafter / MTP head ran after them). Engine thread, right after
     // spec_begin (a later step overwrites them).
@@ -214,6 +218,7 @@ struct Engine {
     // returns false for engines that do not use GraphRunner.
     virtual bool graph_stats(GraphStats & out) const { (void) out; return false; }
     virtual Readouts * readouts() { return nullptr; }  // nullptr: not supported
+    virtual MemoryLoans * memory_loans() { return nullptr; }  // nullptr: nothing to lend
     // a base matrix (GGUF tensor name) as the engine holds it on the device, for a reader that shares it (WeightView)
     virtual bool weight_view(const std::string & name, WeightView & out) const { (void) name, (void) out; return false; }
     virtual void synchronize() = 0;
@@ -245,11 +250,16 @@ std::unique_ptr<Engine> make_nanbeige_engine(const std::string & path, const std
 // Muse family (GGUF arch muse-glimmer / muse-spark), src/models/muse/glimmer; BF16/FP16/TQT/FQ4/NVFP4 dense path, --np slots
 // embed_host: -1 = auto (RAM when VRAM is short on discrete cards), 0 = GPU VRAM, 1 = mapped host RAM
 bool is_muse_gguf(const std::string & path);
+struct MuseLoadOptions {
+    int qsa_from = 0;           // --qsa-from N: muse_qsa.hpp
+    bool tree = true;           // --no-tree: false
+    bool prompt_cache = false;  // --prompt-cache
+};
 std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
                                          const std::string & draft = {}, const std::string & kv_format = {},
                                          bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                          bool split_tp = false, int slots = 1, int embed_host = -1,
-                                         int qsa_from = 0);  // --qsa-from N: muse_qsa.hpp
+                                         const MuseLoadOptions & load = {});
 // tensor parallelism over linked boxes: world ranks, rank 0 at peer:port (rank 0 listens there for the others)
 struct TpConfig { int rank = 0, world = 1; std::string peer; int port = 29600; };
 // draft: a DFlash2 GGUF (-md); slots: --np; tp: tensor parallel over boxes (rank 0 serves, rank 1 runs glm-gpu --tp-rank 1)
