@@ -1130,12 +1130,12 @@ public:
         ple_dev_iq4nl_ = static_cast<const uint8_t *>(dev_ptr);
         std::fprintf(stderr, "tqllm: per-layer token embedding mapped to device (%.1f GB)\n", double(v.size) / 1e9);
     }
-    void prepare_gpu_embd() const {
+    void prepare_gpu_embd(size_t keep_free = 0) const {
         if (gpu_embd_q5k_ || !resident || exact_f32() || (config.hidden % 256) || !has_tensor("token_embd.weight")) return;
         const auto & f = file("token_embd.weight"); const auto & t = f.file().tensors.at("token_embd.weight");
         if (t.type != GGML_Q5_K || t.ne.size() < 2 || int(t.ne[0]) != config.hidden) return;
         const auto raw = f.tensor("token_embd.weight");
-        if (tqllm::device_free_bytes() <= raw.size + (size_t(1024) << 20)) return;
+        if (tqllm::device_free_bytes() <= raw.size + std::max(keep_free, size_t(1024) << 20)) return;
         PersistentAlloc keep;
         auto buf = std::make_unique<Device<uint8_t>>(raw.size);
         ck(cudaMemcpy(buf->p, raw.data, raw.size, cudaMemcpyHostToDevice));

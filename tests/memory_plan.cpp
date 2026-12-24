@@ -647,6 +647,69 @@ int main() {
               "shrink_banks_to_fit: respects retry_if_short=false and runs 1 unpadded round");
     }
 
+    // Section 6 (.11 RTX 3090 24 GB UD-IQ4_XS, --np 4 --kv-unified --context 140000 -ctk q8_0 -ctv q4_0):
+    // Startup probe measured 102 MiB (94 MiB fixed + 8 MiB KV) with 19,957 MiB free before post-bank draft/embd
+    // uploads (19,139 MiB free after ~818 MiB uploads), 65 MiB per expert slot (256 experts = 16,640 MiB).
+    // Without counting the shared --context KV (1,304.5 MiB) and multi-slot pool growth (~1.28 GiB to 4.5-5.2 GB),
+    // startup kept only 818 MiB and oversized to 256 slots, forcing banks to shrink mid-run (2,778 misses, 619 ms TTFT).
+    {
+        MemShape q4_ud;
+        q4_ud.attention_layers = 10; q4_ud.kv_heads = 2; q4_ud.head_dim = 256;
+        q4_ud.index_dim = 128; q4_ud.experts = 256; q4_ud.topk = 10; q4_ud.kv_pos_bytes = 832;
+        const size_t slot_ud = 65 * kMiB, meas = 102 * kMiB;
+
+        MemRun r_long;
+        r_long.context = 140000; r_long.sequences = 4; r_long.caching = true;
+        r_long.kv_unified = true; r_long.dflash = true;
+        const size_t arena_dec = 160 * kMiB, drafter_b = 591 * kMiB;
+        r_long.pool_headroom = multi_slot_pool_headroom(r_long.small_card, false, r_long.sequences, true, meas);
+        const ContextKeep ck_long = context_keep(q4_ud, r_long);
+        const SlotPlan p_long = auto_slot_plan(q4_ud, r_long, 19963 * kMiB, slot_ud, meas);
+        // Must reserve >= shared --context KV (1,304.5 MiB) + 3 extra slot states (306 MiB) + reserve (256) +
+        // pool headroom (408 MiB) without double-counting already-allocated arena_decode + drafter_b, so all 256
+        // resident slots (16,640 MiB, leaving 3,243 MiB free) and batched DFlash2 + dflash draft head fit cleanly.
+        check(p_long.keep >= ck_long.state + 3 * meas + ck_long.reserve + r_long.pool_headroom,
+              "kv_unified 140K keeps shared context KV + multi-slot pool headroom (got " +
+              std::to_string(p_long.keep / kMiB) + " MiB)");
+        check(p_long.slots == 256,
+              "3090 UD-IQ4_XS 140K keeps all 256 resident slots without losing DFlash2 fast head (got " +
+              std::to_string(p_long.slots) + ")");
+
+        // Short context (8192) keeps small KV (~76 MiB) and still fits all 256 experts (zero short-context loss).
+        MemRun r_short = r_long;
+        r_short.context = 8192;
+        const SlotPlan p_short = auto_slot_plan(q4_ud, r_short, 19963 * kMiB, slot_ud, meas);
+        check(p_short.slots == 256,
+              "3090 UD-IQ4_XS 8K keeps all 256 slots resident (got " + std::to_string(p_short.slots) + ")");
+
+        // Regression: pool_headroom must not double-count arena_decode + drafter_bytes into dropping DFlash2 or
+        // resident 256 slots when 3,243 MiB remain free after filling 256 banks.
+        const size_t keep_dfl = dflash_check_keep_bytes(p_long.keep, r_long.pool_headroom);
+        check(keep_dfl < p_long.keep && keep_dfl + arena_dec + drafter_b <= 3243 * kMiB &&
+                  3243 * kMiB > keep_dfl + 768 * kMiB,
+              "3090 UD-IQ4_XS 140K keeps batched DFlash2 and draft head at 3,243 MiB free after 256 banks");
+
+        // Regression: warm reuse of an already-allocated 129K slot (own_have=129121) only checks incremental growth,
+        // so 627 MiB free does not shrink banks on warm TTFT probes.
+        check(request_shrink_bytes(q4_ud, r_long, 129137, 627 * kMiB, meas, true, 129121) == 0 &&
+              request_shrink_bytes(q4_ud, r_long, 129137, 627 * kMiB, meas, false, 0) > 0,
+              "warm reuse subtracts own_have K/V so 627 MiB free triggers 0 shrink while a cold 129K slot requests space");
+
+        // LRU release order: slot 0 started first (older conv_) but used last (last_used=10);
+        // slot 1 started second and remained idle (last_used=2): slot 1 goes first.
+        const std::vector<size_t> order = lru_idle_slot_order({{0, 10}, {1, 2}, {2, 7}});
+        check(order == std::vector<size_t>({1, 2, 0}),
+              "lru_idle_slot_order evicts least-recently-used slot 1 ahead of older-conv recently-used slot 0");
+
+        // Cost comparison rule: full-resident 24 GB card reclaims idle chats before breaking 256-slot residency,
+        // while a 16 GB small/partial-bank card shrinks banks down to floor first so a 20K chat stays warm.
+        check(reclaim_idle_before_bank_shrink(false, 256, 256) &&
+                  !reclaim_idle_before_bank_shrink(false, 240, 256) &&
+                  !reclaim_idle_before_bank_shrink(true, 160, 256) &&
+                  !reclaim_idle_before_bank_shrink(true, 256, 256),
+              "reclaim_idle_before_bank_shrink protects full-resident 256-slot GPUs and prefers bank shrink first on small/partial cards");
+    }
+
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }
