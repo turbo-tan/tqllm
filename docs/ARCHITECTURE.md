@@ -32,7 +32,7 @@ is [AGENTS.md](../AGENTS.md#rules) rule 19 and the section after it.
 
 | Part | Use it when | Used by | Its own tests |
 |---|---|---|---|
-| `src/core/graph_runner.hpp` over `graph_plan.hpp`, `graph_capture.hpp` | a step is captured as a CUDA graph and replayed. `FullStepGraphRunner`: one graph (or a few segments) per step, cached by key and epoch. `PerLayerGraphRunner` (ds41 only): static pieces around host work in each layer. The file handles warm-up, eviction, failed captures, low memory and draining | ds41 (with its DSpark drafter), nemochonk, muse, qwen4exp | `graph-plan`, `graph_runner`, `graph_capture`, `graph_capture_alloc` |
+| `src/core/graph_runner.hpp` over `graph_plan.hpp`, `graph_capture.hpp` | a step is captured as a CUDA graph and replayed. `FullStepGraphRunner`: one graph (or a few segments) per step, cached by key and epoch. `PerLayerGraphRunner` (ds41 only): static pieces around host work in each layer. The file handles warm-up, eviction, failed captures, low memory and draining | ds41 (with its DSpark drafter), gemma4, glm5next, muse, nanbeige4, nemochonk, nemotron_h, qwen4exp | `graph-plan`, `graph_runner`, `graph_runner_engines`, `graph_capture`, `graph_capture_alloc` |
 | `src/core/host_staging.hpp` | the GPU copies from or to pinned host memory: `PinnedArray`, `StagedBlock` (memory with the fence of its last copy), `StripedCopy` (large copies through two slots) | ds41, nemochonk, qwen4exp | `host_staging` |
 | `src/core/prefill_windows.hpp` | a long prompt is read in windows: window size, the size split ranks agree on, the cursor. What one pass does stays in the engine | ds41, nemochonk, qwen4exp | `prefill-windows` |
 | `src/core/device_free_cuda.hpp` | anything is sized from free memory: `device_free_bytes()` never says more than `--vram-budget` leaves; `cudaMemGetInfo` does not know the budget | every CUDA engine that plans memory | `device-free`, `vram_start` |
@@ -87,8 +87,7 @@ Kernels that belong to one architecture are not waiting to be shared:
 - `qwen35_engine.hpp` includes `qwen2_kernels.cuh` for four small kernels: one model including another, and one of the 2
   rows in `tests/layering_allowlist.txt`.
 - ds41, nemochonk and qwen35 each have a radix top-K for their indexer (#385).
-- gemma4, glm5next, nanbeige4 and nemotron_h capture graphs without `graph_runner.hpp` (#413); so do the DFlash2 drafter
-  and qwen4exp's per-layer graphs (`fn_graphs.hpp`). qwen35 and Inkling-2 use `graph_capture.hpp` directly.
+- The DFlash2 drafter and qwen4exp's per-layer / multi-slot graphs (`fn_graphs.hpp`, `fn_step_multi.cpp`) capture graphs without `graph_runner.hpp`; qwen35 and Inkling-2 use `graph_capture.hpp` directly.
 - K/V: muse, m3, gemma4, nanbeige4, nemotron_h and Inkling-2 allocate their own buffers; qwen4exp has its own buffers over
   `KvMemory`, and its own dense projection dispatch (`fn_checkpoint.hpp`).
 - Inkling-2 (`inkling2_experts.hpp`) and qwen35moe keep experts without `MixedExpertCache`.

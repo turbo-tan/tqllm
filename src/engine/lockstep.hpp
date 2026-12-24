@@ -308,6 +308,7 @@ public:
     const std::vector<uint32_t> & spec_tokens(int s) const override { return e_->spec_tokens(s); }
     void spec_live_stats(int s, uint64_t & drafted, uint64_t & accepted) const override { e_->spec_live_stats(s, drafted, accepted); }
     bool first_logits(std::vector<float> & out) const override { return e_->first_logits(out); }
+    bool graph_stats(GraphStats & out) const override { return e_->graph_stats(out); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p) const override { return e_->prefix_reuse(s, p); }
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & p, const std::vector<PromptImage> & images) const override {
         return e_->prefix_reuse(s, p, images);

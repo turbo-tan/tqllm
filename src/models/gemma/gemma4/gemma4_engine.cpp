@@ -10,6 +10,7 @@
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
 #include "gguf_mapped.hpp"
+#include "graph_runner.hpp"
 #include "quant_kernels.cuh"
 #include "token_sampling.hpp"
 #include "tqllm/tokenizer.hpp"
@@ -24,7 +25,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <map>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -40,6 +40,7 @@ namespace gk = tqllm_gemma4;
 constexpr int kDefaultChunkRows = 1024;
 constexpr int kMaxAttnSplits = 64;
 constexpr int kGraphBucketStep = 512;
+constexpr size_t kMaxDecodeGraphs = 16;
 
 void ck(cudaError_t e) {
     if (e != cudaSuccess) {
@@ -154,7 +155,7 @@ struct Gemma4Engine final : Engine {
 
     cudaStream_t stream_{};
     cublasHandle_t blas_{};
-    std::map<int, cudaGraphExec_t> graphs_;
+    FullStepGraphRunner<int> graph_runner_;
     Tokenizer tok_;
 
     std::vector<DevBuf> pool_;
@@ -225,6 +226,15 @@ struct Gemma4Engine final : Engine {
 
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
         try {
+            {
+                GraphCachePolicy gpol{};
+                gpol.max_slots = kMaxDecodeGraphs;
+                gpol.warmup_hits = 1;
+                gpol.retry_clear_on_oom = true;
+                GraphRunnerHooks ghooks{};
+                ghooks.tag = "gemma4";
+                graph_runner_.configure(gpol, std::move(ghooks));
+            }
             cb(cublasCreate(&blas_));
             cb(cublasSetStream(blas_, stream_));
             cb(cublasSetMathMode(blas_, CUBLAS_TENSOR_OP_MATH));
@@ -258,12 +268,10 @@ struct Gemma4Engine final : Engine {
     }
 
     void cleanup() noexcept {
-        for (auto & kv : graphs_) {
-            if (kv.second) {
-                cudaGraphExecDestroy(kv.second);
-            }
+        if (stream_) {
+            (void) cudaStreamSynchronize(stream_);
         }
-        graphs_.clear();
+        graph_runner_.clear();
         if (h_pos_) {
             cudaFreeHost(h_pos_);
             h_pos_ = nullptr;
@@ -891,16 +899,10 @@ struct Gemma4Engine final : Engine {
         if (n == 1 && head) {
             const int bucket = std::min(static_cast<int>(context_),
                                         (static_cast<int>(pos) / kGraphBucketStep + 1) * kGraphBucketStep);
-            auto & ge = graphs_[bucket];
-            if (!ge) {
-                cudaGraph_t g{};
-                ck(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
-                forward_body(1, bucket, true);
-                ck(cudaStreamEndCapture(stream_, &g));
-                ck(cudaGraphInstantiate(&ge, g, 0));
-                cudaGraphDestroy(g);
-            }
-            ck(cudaGraphLaunch(ge, stream_));
+            graph_runner_.run(
+                stream_, bucket, uint64_t(0),
+                [&] { forward_body(1, bucket, true); },
+                [&] { forward_body(1, static_cast<int>(pos) + 1, true); });
             return;
         }
         forward_body(n, static_cast<int>(pos) + n, head);
@@ -1104,6 +1106,10 @@ struct Gemma4Engine final : Engine {
     }
 
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
+    bool graph_stats(GraphStats & out) const override {
+        out = graph_runner_.stats();
+        return true;
+    }
     void synchronize() override { ck(cudaStreamSynchronize(stream_)); }
     uint32_t layers() const override { return hp_.n_layer; }
     uint32_t hidden() const override { return hp_.n_embd; }
