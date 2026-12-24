@@ -17,6 +17,17 @@
 1. **Hugging Face BF16 folder (`--model` / `--model-dir`):** loads text weights, embedded 50-layer vision encoder/projector safetensors, tokenizer, and `chat_template.jinja` directly from the model directory.
 2. **Standalone TQT v2 GGUFs (`TQ_XS`, `TQ_S`, `TQ_M`, `TQ_L`) + `--mmproj`:** pass any quantized text GGUF with `--mmproj Muse-Glimmer-1.5-30B-mmproj-BF16.gguf` (or keep a sibling `mmproj*.gguf` in the same folder for auto-detection).
 
+3. **[TQX_M GGUF](https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQX) (3.8.0), for 16 GB cards and up:** 14.2 GB, with the weights for sparse attention inside.
+
+## Very long chats (sparse attention, NVIDIA)
+
+`--qsa-from N` lets a step past N tokens of context read only the positions an indexer picks. It is off by default, works with `--np 1` on one GPU, and is an approximation: the text can differ. The prompt is read as before; only writing gets faster. Below about 100K tokens leave it off. It needs a file with the indexer, such as `TQX_M`:
+
+```bash
+tqserve --model Muse-Glimmer-1.5-30B-TQX_M.gguf -md Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf \
+  --context 262144 -ctk q8_0 -ctv q8_0 --qsa-from 131072 --prompt-cache on --port 8080
+```
+
 ## Running on a single RTX 3090 (24 GB)
 
 ```bash
