@@ -322,19 +322,32 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     }
 
     const size_t attached_bytes = size_t(attached) * chunk_b;
-    const bool disjoint_cb = host_tier_disjoint_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
-    const bool cb = disjoint_cb || host_tier_needs_copy_back(attached_bytes, host_tier_total_experts_b, host_tier_vram_bank_b);
-    const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, host_tier_total_experts_b,
-                                                               cb ? host_tier_vram_bank_b : 0u);
-    const bool full_disjoint = nemochonk_host_tier_full_disjoint(attached_bytes, host_tier_total_experts_b, true_partial_ram);
-    const bool scan_guard = nemochonk_host_tier_scan_guard(attached_bytes, host_tier_total_experts_b,
-                                                           host_tier_vram_bank_b, true_partial_ram);
+    // Compare attached backing bytes against total/VRAM bytes expressed in the same tier-backing unit
+    // (when size-class coalescing pads smaller layers up to their pool's max slot size, comparing raw
+    // payload bytes would overestimate coverage by up to kHostTierDefaultCoalesceRatio).
+    size_t tier_unit_total_b = 0;
+    for (int mi = 0; mi < n_local_moe; ++mi) {
+        if (host_tier->has_layer(mi)) tier_unit_total_b += host_tier->block_bytes(mi) * size_t(cfg.n_expert);
+    }
+    const size_t eff_total_b = (tier_unit_total_b > host_tier_total_experts_b) ? tier_unit_total_b : host_tier_total_experts_b;
+    const size_t eff_vram_b = (eff_total_b > host_tier_total_experts_b && host_tier_total_experts_b > 0)
+                                  ? std::min(eff_total_b,
+                                             size_t(double(host_tier_vram_bank_b) *
+                                                    (double(eff_total_b) / double(host_tier_total_experts_b))))
+                                  : host_tier_vram_bank_b;
+    const bool disjoint_cb = host_tier_disjoint_copy_back(attached_bytes, eff_total_b, eff_vram_b);
+    const bool cb = disjoint_cb || host_tier_needs_copy_back(attached_bytes, eff_total_b, eff_vram_b);
+    const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, eff_total_b,
+                                                               cb ? eff_vram_b : 0u);
+    const bool full_disjoint = nemochonk_host_tier_full_disjoint(attached_bytes, eff_total_b, true_partial_ram);
+    const bool scan_guard = nemochonk_host_tier_scan_guard(attached_bytes, eff_total_b,
+                                                           eff_vram_b, true_partial_ram);
     const bool eff_cb = cb || full_disjoint;
     const bool eff_decode_excl = full_disjoint || (true_partial_ram && !cb);
     const bool partial_ram = disjoint_cb || true_partial_ram;
     const bool high_ht_cap = host_tier_high_cap(host_tier_model_experts_b, host_tier_model_total_b);
     const bool discard_pages = host_tier_should_discard_pages(
-        partial_ram, attached_bytes, host_tier_total_experts_b,
+        partial_ram, attached_bytes, eff_total_b,
         host_tier_model_experts_b, host_ram_bytes(), high_ht_cap);
 
     // Commit tier + bank state BEFORE exposing policy flags so a throw never leaves stale flags active.
@@ -457,20 +470,18 @@ void NemoChonkCuda::fit_host_tier() {
             std::vector<int> layer_cls(size_t(n_local_moe), -1);
             std::vector<int> layer_cold(size_t(n_local_moe), 0);
             std::vector<int> est_cls_rooms;
-            std::vector<int> vram_caps(size_t(n_local_moe), 0);
-            for (int mi = 0; mi < n_local_moe; ++mi) vram_caps[size_t(mi)] = bank->slots(mi);
-            const auto cpc = HostExpertTier::class_blocks_for(moe_slot_bytes, chunk_b, cfg.n_expert, vram_caps);
             const int want_chunks = std::min(host_tier->chunks(), target_add);
             for (int mi = 0; mi < n_local_moe; ++mi) {
                 const size_t sb = size_t(mi) < moe_slot_bytes.size() ? moe_slot_bytes[size_t(mi)] : 0u;
                 const int cap = bank->slots(mi);
                 if (!sb || cap >= cfg.n_expert || !host_tier->has_layer(mi)) continue;
-                auto it = std::find(cls_sizes.begin(), cls_sizes.end(), sb);
+                const size_t cb = host_tier->block_bytes(mi);
+                auto it = std::find(cls_sizes.begin(), cls_sizes.end(), cb);
                 int c_idx = -1;
                 if (it == cls_sizes.end()) {
                     c_idx = int(cls_sizes.size());
-                    cls_sizes.push_back(sb);
-                    est_cls_rooms.push_back(want_chunks * cpc[size_t(mi)]);
+                    cls_sizes.push_back(cb);
+                    est_cls_rooms.push_back(want_chunks * host_tier->layer_per_chunk(mi));
                 } else {
                     c_idx = int(it - cls_sizes.begin());
                 }

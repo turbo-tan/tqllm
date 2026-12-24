@@ -7,7 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -356,7 +356,7 @@ std::vector<int> discover_cpu_pin_order(int & out_phys_count,
         sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
         return {};
     }
-    struct Entry { int cpu = 0, pkg = 0, core = 0; uint64_t khz = 0; };
+    struct Entry { int cpu = 0, pkg = 0, core = 0, l3 = 0; uint64_t khz = 0; };
     auto read_u64 = [](const std::string & path, uint64_t & v) -> bool {
         std::ifstream f(path);
         return bool(f >> v);
@@ -365,11 +365,22 @@ std::vector<int> discover_cpu_pin_order(int & out_phys_count,
     int max_cpu = -1;
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
         if (!CPU_ISSET(cpu, &allowed)) continue;
-        Entry e{cpu, 0, cpu, 0};
+        Entry e{cpu, 0, cpu, 0, 0};
         const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(cpu);
         uint64_t v = 0;
         if (read_u64(base + "/topology/physical_package_id", v)) e.pkg = int(v);
         if (read_u64(base + "/topology/core_id", v)) e.core = int(v);
+        e.l3 = e.pkg;
+        for (int ci = 0; ci <= 4; ++ci) {
+            const std::string cdir = base + "/cache/index" + std::to_string(ci);
+            uint64_t lvl = 0;
+            if (read_u64(cdir + "/level", lvl) && lvl == 3) {
+                int64_t cid = -1;
+                std::ifstream cf(cdir + "/id");
+                if ((cf >> cid) && cid >= 0) e.l3 = int(cid);
+                break;
+            }
+        }
         if (read_u64(base + "/cpufreq/cpuinfo_max_freq", v) && v > 0) e.khz = v;
         else if (read_u64(base + "/cpufreq/base_frequency", v) && v > 0) e.khz = v;
         by_core[{e.pkg, e.core}].push_back(e);
@@ -388,13 +399,44 @@ std::vector<int> discover_cpu_pin_order(int & out_phys_count,
         primary.push_back(grp.front());
         for (size_t i = 1; i < grp.size(); ++i) smt.push_back(grp[i]);
     }
-    auto rank_cmp = [](const Entry & a, const Entry & b) {
-        if (a.khz != b.khz) return a.khz > b.khz;
-        if (a.pkg != b.pkg) return a.pkg < b.pkg;
-        return a.cpu < b.cpu;
+    // Round-robin interleave across L3/CCD domains strictly within each (frequency tier, socket) so
+    // partial thread caps and sub-thread-count waves balance fabric bandwidth across a socket's CCDs
+    // without crossing NUMA sockets (no-op on single-L3 CPUs).
+    auto interleave_by_l3 = [](std::vector<Entry> & list) {
+        std::sort(list.begin(), list.end(), [](const Entry & a, const Entry & b) {
+            if (a.khz != b.khz) return a.khz > b.khz;
+            if (a.pkg != b.pkg) return a.pkg < b.pkg;
+            if (a.l3 != b.l3) return a.l3 < b.l3;
+            return a.cpu < b.cpu;
+        });
+        std::vector<Entry> out;
+        out.reserve(list.size());
+        for (size_t i = 0; i < list.size();) {
+            size_t j = i + 1;
+            while (j < list.size() && list[j].khz == list[i].khz && list[j].pkg == list[i].pkg) ++j;
+            std::vector<std::pair<size_t, size_t>> runs;
+            for (size_t k = i; k < j;) {
+                size_t end = k + 1;
+                while (end < j && list[end].l3 == list[k].l3) ++end;
+                runs.push_back({k, end});
+                k = end;
+            }
+            bool any = true;
+            while (any) {
+                any = false;
+                for (auto & [cur, end] : runs) {
+                    if (cur < end) {
+                        out.push_back(list[cur++]);
+                        any = true;
+                    }
+                }
+            }
+            i = j;
+        }
+        list = std::move(out);
     };
-    std::sort(primary.begin(), primary.end(), rank_cmp);
-    std::sort(smt.begin(), smt.end(), rank_cmp);
+    interleave_by_l3(primary);
+    interleave_by_l3(smt);
     out_phys_count = int(primary.size());
     std::vector<int> order;
     order.reserve(primary.size() + smt.size());
@@ -1070,13 +1112,14 @@ double HostTierCpuExec::wait_async() {
 void HostTierCpuExec::dispatch_stage(int n_items, const std::function<void(int)> & fn) {
     if (n_items <= 0) return;
     const int n_bg = int(workers_.size());
-    const int active_bg = (active_threads_cap_ > 0)
-                              ? std::min(n_bg, std::max(0, active_threads_cap_ - 1))
-                              : n_bg;
-    for (int w = active_bg; w < n_bg; ++w) {
+    const int cap_bg = (active_threads_cap_ > 0)
+                           ? std::min(n_bg, std::max(0, active_threads_cap_ - 1))
+                           : n_bg;
+    for (int w = cap_bg; w < n_bg; ++w) {
         wsync_[size_t(w)]->park.store(true, std::memory_order_release);
     }
-    if (active_bg == 0 || n_items == 1) {
+    const int active_bg = std::min(cap_bg, std::max(0, n_items - 1));
+    if (active_bg == 0) {
         for (int i = 0; i < n_items; ++i) fn(i);
         return;
     }

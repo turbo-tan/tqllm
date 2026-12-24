@@ -64,8 +64,10 @@ public:
     // layer_bytes[l]: layer l's expert size (0: a layer the tier never holds); `memory` of `bytes` (caller-owned, pinned)
     HostExpertTier(int layers, int experts, const std::vector<size_t> & layer_bytes, char * memory, size_t bytes, Load load, int readers,
                    size_t chunk_bytes = 0, int chunks = 0,
-                   int experts_per_layer = 0, const std::vector<int> & layer_vram_slots = {})
-        : layers_(layers), experts_(experts), load_(std::move(load)), readers_(std::max(1, readers)), class_of_(size_t(layers), -1),
+                   int experts_per_layer = 0, const std::vector<int> & layer_vram_slots = {},
+                   double max_class_ratio = 1.0, int target_chunks = 0)
+        : layers_(layers), experts_(experts), load_(std::move(load)), readers_(std::max(1, readers)),
+          layer_bytes_(layer_bytes), class_of_(size_t(layers), -1),
           chunk_bytes_(chunk_bytes), chunk_mem_(size_t(std::max(0, chunks)), nullptr) {
         if (!load_ || int(layer_bytes.size()) != layers) throw std::invalid_argument("host tier: no loader or layer sizes");
 #if defined(__linux__)
@@ -73,10 +75,13 @@ public:
         has_init_affinity_ = (pthread_getaffinity_np(pthread_self(), sizeof(init_affinity_), &init_affinity_) == 0);
 #endif
         std::vector<size_t> sizes, counts;
-        group_size_classes(layer_bytes, sizes, counts, &class_of_);
-        const auto weights = class_weights(layer_bytes, counts, class_of_, experts_per_layer, layer_vram_slots);
+        group_size_classes(layer_bytes, sizes, counts, &class_of_, max_class_ratio);
+        const bool has_deficit = (experts_per_layer > 0 && layer_vram_slots.size() == layer_bytes.size());
+        const auto weights = has_deficit ? class_weights(layer_bytes, counts, class_of_, experts_per_layer, layer_vram_slots)
+                                         : counts;
+        const auto caps = class_caps(weights, has_deficit, target_chunks);
         const auto base_blocks = host_tier_pack_class_blocks(bytes, sizes, weights);
-        const auto chunk_blocks = host_tier_pack_class_blocks(chunk_bytes, sizes, weights);
+        const auto chunk_blocks = host_tier_pack_class_blocks(chunk_bytes, sizes, weights, caps);
         char * at = memory; size_t chunk_at = 0;
         for (size_t k = 0; k < sizes.size(); ++k) {
             const int blocks = base_blocks[k];
@@ -139,32 +144,66 @@ public:
         chunk_mem_[size_t(chunk)] = nullptr;
         return m;
     }
+    // Summary of how one elastic chunk of `bytes` packs across size classes (matches constructor layout).
+    struct ChunkPack {
+        std::vector<int> per_layer;
+        int total_blocks = 0;
+        size_t packed_bytes = 0;
+        bool all_capped = false;
+        int max_needed_chunks = 0;
+    };
+    static ChunkPack pack_chunk(const std::vector<size_t> & layer_bytes, size_t bytes,
+                                int experts_per_layer = 0, const std::vector<int> & layer_vram_slots = {},
+                                double max_class_ratio = 1.0, int target_chunks = 0) {
+        ChunkPack out;
+        out.per_layer.assign(layer_bytes.size(), 0);
+        std::vector<size_t> sizes, counts;
+        std::vector<int> cls_of;
+        group_size_classes(layer_bytes, sizes, counts, &cls_of, max_class_ratio);
+        const bool has_deficit = (experts_per_layer > 0 && layer_vram_slots.size() == layer_bytes.size());
+        const auto weights = has_deficit ? class_weights(layer_bytes, counts, cls_of, experts_per_layer, layer_vram_slots)
+                                         : counts;
+        const auto caps = class_caps(weights, has_deficit, target_chunks);
+        const auto packed = host_tier_pack_class_blocks(bytes, sizes, weights, caps);
+        bool any_active = false;
+        bool all_cap = !caps.empty();
+        size_t need_ch = 0;
+        for (size_t k = 0; k < sizes.size(); ++k) {
+            out.total_blocks += packed[k];
+            out.packed_bytes += size_t(packed[k]) * sizes[k];
+            if (sizes[k] > 0 && weights[k] > 0) {
+                any_active = true;
+                if (k >= caps.size() || caps[k] <= 0 || packed[k] < caps[k]) all_cap = false;
+                if (has_deficit && packed[k] > 0) {
+                    const size_t ch = 1u + (weights[k] - 1u) / size_t(packed[k]);
+                    need_ch = std::max(need_ch, ch);
+                }
+            }
+        }
+        out.all_capped = any_active && all_cap;
+        out.max_needed_chunks = int(std::min<size_t>(need_ch, size_t(std::numeric_limits<int>::max())));
+        for (size_t l = 0; l < layer_bytes.size(); ++l)
+            if (cls_of[l] >= 0) out.per_layer[l] = packed[size_t(cls_of[l])];
+        return out;
+    }
     // Per-layer size-class block count inside a buffer of `bytes` (0 for layers with layer_bytes[l] == 0).
     static std::vector<int> class_blocks_for(const std::vector<size_t> & layer_bytes, size_t bytes,
                                              int experts_per_layer = 0,
-                                             const std::vector<int> & layer_vram_slots = {}) {
-        std::vector<size_t> sizes, counts;
-        std::vector<int> cls_of;
-        group_size_classes(layer_bytes, sizes, counts, &cls_of);
-        const auto weights = class_weights(layer_bytes, counts, cls_of, experts_per_layer, layer_vram_slots);
-        const auto packed = host_tier_pack_class_blocks(bytes, sizes, weights);
-        std::vector<int> per_layer(layer_bytes.size(), 0);
-        for (size_t l = 0; l < layer_bytes.size(); ++l)
-            if (cls_of[l] >= 0) per_layer[l] = packed[size_t(cls_of[l])];
-        return per_layer;
+                                             const std::vector<int> & layer_vram_slots = {},
+                                             double max_class_ratio = 1.0, int target_chunks = 0) {
+        return pack_chunk(layer_bytes, bytes, experts_per_layer, layer_vram_slots, max_class_ratio, target_chunks).per_layer;
     }
     // how many blocks `bytes` gives these layer sizes (what the constructor will make)
     static int blocks_for(const std::vector<size_t> & layer_bytes, size_t bytes,
-                          int experts_per_layer = 0, const std::vector<int> & layer_vram_slots = {}) {
-        std::vector<size_t> sizes, counts;
-        std::vector<int> cls_of;
-        group_size_classes(layer_bytes, sizes, counts, &cls_of);
-        const auto weights = class_weights(layer_bytes, counts, cls_of, experts_per_layer, layer_vram_slots);
-        const auto packed = host_tier_pack_class_blocks(bytes, sizes, weights);
-        int n = 0; for (int c : packed) n += c;
-        return n;
+                          int experts_per_layer = 0, const std::vector<int> & layer_vram_slots = {},
+                          double max_class_ratio = 1.0, int target_chunks = 0) {
+        return pack_chunk(layer_bytes, bytes, experts_per_layer, layer_vram_slots, max_class_ratio, target_chunks).total_blocks;
     }
+    // Backing slot stride of `layer`'s size class (>= layer_bytes(layer) when classes are coalesced).
     size_t block_bytes(int layer) const { return cls(layer).bytes; }
+    // Exact expert payload byte size of `layer` (matches MixedExpertCache::expert_bytes).
+    size_t layer_bytes(int layer) const { (void) cls(layer); return layer_bytes_[size_t(layer)]; }
+    int layer_per_chunk(int layer) const { return cls(layer).per_chunk; }
     // the expert's bytes if held (touched), else null
     const char * find(int layer, int expert) { auto & c = cls(layer); const int b = c.index.find(layer, expert); return b < 0 ? nullptr : block(c, b); }
     // Same as find(), plus pins the block until unpin_all() so interleaved demotions in the same batch cannot evict it.
@@ -230,12 +269,13 @@ public:
         }
         guard.armed = false;
         run(n_jobs, job_fn, undo_fn);
+        const size_t lb = layer_bytes_[size_t(layer)];
         c.index.mark_layer_seen(layer);
         std::lock_guard<std::mutex> hold(stat_lock_);
         stats_.loads += jobs.size();
-        stats_.load_bytes += uint64_t(jobs.size()) * uint64_t(c.bytes);
+        stats_.load_bytes += uint64_t(jobs.size()) * uint64_t(lb);
         if (track_unique_reads_) {
-            for (const auto & j : jobs) note_storage_read_locked(layer, j.first, c.bytes);
+            for (const auto & j : jobs) note_storage_read_locked(layer, j.first, lb);
         }
     }
     void mark_layer_seen(int layer) {
@@ -290,7 +330,8 @@ public:
             if (id < 0 || id >= experts_) throw std::out_of_range("host tier: expert out of range");
         auto & c = cls(layer);
         c.index.mark_layer_seen(layer);
-        const size_t aligned_blk = (c.bytes + 4095u) & ~size_t(4095u);
+        const size_t lb = layer_bytes_[size_t(layer)];
+        const size_t aligned_blk = (lb + 4095u) & ~size_t(4095u);
         size_t scratch_used = 0;
         std::vector<std::pair<int, size_t>> miss_map;  // (expert_id, index in miss_pos)
         std::vector<int> hit_blocks;
@@ -552,16 +593,17 @@ public:
         out.miss_dsts.clear();
         out.dup_miss.clear();
         out.stream.reset();
+        const size_t lb = layer_bytes_[size_t(out.layer)];
         {
             std::lock_guard<std::mutex> hold(stat_lock_);
             stats_.loads += n_admit;
-            stats_.load_bytes += n_admit * uint64_t(c.bytes);
+            stats_.load_bytes += n_admit * uint64_t(lb);
             stats_.stream_reads += n_stream;
-            stats_.stream_read_bytes += n_stream * uint64_t(c.bytes);
+            stats_.stream_read_bytes += n_stream * uint64_t(lb);
             stats_.load_ms += ms;
             if (track_unique_reads_) {
                 for (size_t m = 0; m < n_miss; ++m) {
-                    if (!miss_failed(m)) note_storage_read_locked(out.layer, out.ids[done_pos[m]], c.bytes);
+                    if (!miss_failed(m)) note_storage_read_locked(out.layer, out.ids[done_pos[m]], lb);
                 }
             }
         }
@@ -664,11 +706,12 @@ public:
                 ++n_staged;
             }
         }
+        const size_t lb = layer_bytes_[size_t(layer)];
         if (n_staged > 0) {
             char * stg = ensure_staging(n_staged);
             size_t si = 0;
             for (auto & j : jobs) {
-                if (j.block < 0) j.dst = stg + (si++) * c.bytes;
+                if (j.block < 0) j.dst = stg + (si++) * lb;
             }
         }
         if (!jobs.empty()) {
@@ -695,11 +738,11 @@ public:
             for (const auto & [idx, ji] : dup_jobs) out_ptrs[idx] = jobs[ji].dst;
             std::lock_guard<std::mutex> hold(stat_lock_);
             stats_.loads += n_admit;
-            stats_.load_bytes += uint64_t(n_admit) * uint64_t(c.bytes);
+            stats_.load_bytes += uint64_t(n_admit) * uint64_t(lb);
             stats_.stream_reads += n_staged;
-            stats_.stream_read_bytes += uint64_t(n_staged) * uint64_t(c.bytes);
+            stats_.stream_read_bytes += uint64_t(n_staged) * uint64_t(lb);
             if (track_unique_reads_) {
-                for (const auto & j : jobs) note_storage_read_locked(layer, j.id, c.bytes);
+                for (const auto & j : jobs) note_storage_read_locked(layer, j.id, lb);
             }
         } else {
             guard.armed = false;
@@ -747,8 +790,9 @@ public:
         out.ptr_row_major.assign(ids.size(), 0u);
         if (ids.empty()) return;
         auto & c = cls(layer);
-        const size_t stride = stage_stride ? stage_stride : c.bytes;
-        if (stride < c.bytes) throw std::invalid_argument("host tier: read_into stage_stride smaller than block");
+        const size_t lb = layer_bytes_[size_t(layer)];
+        const size_t stride = stage_stride ? stage_stride : lb;
+        if (stride < lb) throw std::invalid_argument("host tier: read_into stage_stride smaller than block");
         std::vector<std::pair<int, size_t>> miss_map;
         miss_map.reserve(ids.size());
         out.miss_pos.reserve(ids.size());
@@ -1028,17 +1072,18 @@ public:
         out.miss_dsts.clear();
         out.dup_miss.clear();
         out.done_ns.reset();
+        const size_t lb = layer_bytes_[size_t(out.layer)];
         {
             std::lock_guard<std::mutex> hold(stat_lock_);
             stats_.loads += n_admit;
-            stats_.load_bytes += n_admit * uint64_t(c.bytes);
+            stats_.load_bytes += n_admit * uint64_t(lb);
             stats_.stream_reads += n_stream;
-            stats_.stream_read_bytes += n_stream * uint64_t(c.bytes);
+            stats_.stream_read_bytes += n_stream * uint64_t(lb);
             stats_.load_ms += ms;
             if (track_unique_reads_) {
                 try {
                     for (size_t m = 0; m < n_miss; ++m) {
-                        if (!miss_failed(m)) note_storage_read_locked(out.layer, out.ids[done_pos[m]], c.bytes);
+                        if (!miss_failed(m)) note_storage_read_locked(out.layer, out.ids[done_pos[m]], lb);
                     }
                 } catch (...) {
                     // Stats tracking is best-effort; never leak caller ext_pins on OOM.
@@ -1050,7 +1095,8 @@ public:
     // reads experts straight into caller memory (a prefill stream ring), the tier unchanged
     void read_into(int layer, const std::vector<int> & ids, const std::vector<char *> & dst) {
         if (ids.size() != dst.size()) throw std::invalid_argument("host tier: read_into sizes differ");
-        const size_t blk_b = cls(layer).bytes;
+        (void) cls(layer);
+        const size_t blk_b = layer_bytes_[size_t(layer)];
         if (part_load_ && parts_ > 1) {
             const size_t P = size_t(parts_);
             run(ids.size() * P,
@@ -1124,7 +1170,7 @@ public:
         {
             std::lock_guard<std::mutex> hold(stat_lock_);
             ++stats_.demotes;
-            stats_.demote_bytes += uint64_t(c.bytes);
+            stats_.demote_bytes += uint64_t(layer_bytes_[size_t(layer)]);
         }
         return block(c, b);
     }
@@ -1189,6 +1235,8 @@ public:
         return (c.index.active() - c.index.resident()) + c.index.releasable();
     }
     int resident() const { int n = 0; for (const auto & c : classes_) n += c->index.resident(); return n; }
+    // Backing slot bytes in pinned RAM (`c->bytes`, >= payload `layer_bytes` under class coalescing);
+    // I/O counters in `stats()` report exact payload bytes (`layer_bytes_`).
     size_t usable_bytes() const { size_t n = 0; for (const auto & c : classes_) n += size_t(c->index.active()) * c->bytes; return n; }
     size_t resident_bytes() const { size_t n = 0; for (const auto & c : classes_) n += size_t(c->index.resident()) * c->bytes; return n; }
     int classes() const { return int(classes_.size()); }
@@ -1224,12 +1272,17 @@ private:
     static void group_size_classes(const std::vector<size_t> & layer_bytes,
                                    std::vector<size_t> & sizes,
                                    std::vector<size_t> & counts,
-                                   std::vector<int> * class_of = nullptr) {
+                                   std::vector<int> * class_of = nullptr,
+                                   double max_class_ratio = 1.0) {
         sizes.clear();
         counts.clear();
         if (class_of) class_of->assign(layer_bytes.size(), -1);
-        for (size_t l = 0; l < layer_bytes.size(); ++l) {
-            const size_t b = layer_bytes[l];
+        const bool coalesce = std::isfinite(max_class_ratio) && max_class_ratio > 1.0;
+        const std::vector<size_t> coalesced =
+            coalesce ? host_tier_coalesce_size_classes(layer_bytes, max_class_ratio) : std::vector<size_t>{};
+        const std::vector<size_t> & eff = coalesce ? coalesced : layer_bytes;
+        for (size_t l = 0; l < eff.size(); ++l) {
+            const size_t b = eff[l];
             if (!b) continue;
             auto it = std::find(sizes.begin(), sizes.end(), b);
             if (it == sizes.end()) {
@@ -1256,6 +1309,23 @@ private:
             w[size_t(class_of[l])] += def;
         }
         return w;
+    }
+    static std::vector<int> class_caps(const std::vector<size_t> & def_weights,
+                                       bool has_deficit,
+                                       int target_chunks) {
+        // Caps only redistribute surplus blocks into peer classes when >= 2 classes exist.
+        // Floor effective deficit at 32 blocks so tiny-deficit / full-VRAM classes do not cap to 1 block/chunk
+        // and fail downstream per-class minimum-block checks on small (< 32-chunk) hosts.
+        if (target_chunks <= 0 || !has_deficit || def_weights.size() <= 1) return {};
+        constexpr size_t kMinClassBlocksFloor = 32u;
+        std::vector<int> caps(def_weights.size(), 0);
+        for (size_t k = 0; k < def_weights.size(); ++k) {
+            if (!def_weights[k]) continue;
+            const size_t eff_def = std::max(def_weights[k], kMinClassBlocksFloor);
+            const size_t c = 1u + (eff_def - 1u) / size_t(target_chunks);
+            caps[k] = int(std::min<size_t>(c, size_t(std::numeric_limits<int>::max())));
+        }
+        return caps;
     }
     // blocks [0, base_blocks) in the base memory, then per_chunk blocks per elastic chunk (at chunk_at inside each chunk)
     struct Class { HostTierIndex index; size_t bytes; char * base; int base_blocks, per_chunk; size_t chunk_at; int layer_count = 0; };
@@ -1511,6 +1581,7 @@ private:
     int parts_ = 1;
     int readers_;
     bool freq_mode_ = false;
+    std::vector<size_t> layer_bytes_;
     std::vector<int> class_of_;
     std::vector<std::unique_ptr<Class>> classes_;
     size_t chunk_bytes_;
