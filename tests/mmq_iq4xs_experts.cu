@@ -99,6 +99,71 @@ static bool run_case(int K, int ROWS, int SLOTS, int A, int div = 1, int pad = 0
     return pass;
 }
 
+static bool run_pair_case(int K, int ROWS, int SLOTS, int A, int div, int pad) {
+    std::mt19937 rng(23); std::uniform_int_distribution<int> byte(0, 255); std::normal_distribution<float> nd(0.f, 1.f);
+    const int nb = K / 256;
+    auto make_raw = [&]() {
+        std::vector<char> raw(size_t(SLOTS) * ROWS * nb * 136);
+        for (size_t b = 0; b < size_t(SLOTS) * ROWS * nb; ++b) {
+            uint8_t * blk = reinterpret_cast<uint8_t *>(raw.data()) + b * 136;
+            const __half d = __float2half(0.0005f * (1.f + std::fabs(nd(rng))));
+            std::memcpy(blk, &d, 2);
+            for (int i = 2; i < 136; ++i) blk[i] = uint8_t(byte(rng));
+        }
+        return raw;
+    };
+    const auto * fmt = tqllm::weight_format(23);
+    std::vector<void *> keep;
+    tqllm::Upload up = [&](const void * h, size_t bytes) { void * p; check(cudaMalloc(&p, bytes)); check(cudaMemcpy(p, h, bytes, cudaMemcpyHostToDevice)); keep.push_back(p); return static_cast<const void *>(p); };
+    const tqllm::Mat mg = fmt->load(make_raw(), SLOTS * ROWS, K, up, nullptr);
+    const tqllm::Mat mu = fmt->load(make_raw(), SLOTS * ROWS, K, up, nullptr);
+    const int id = mg.fmt->u4h_id();
+    const int NY = (A + div - 1) / div;
+    std::vector<__half> x(size_t(NY) * K); for (auto & v : x) v = __float2half(nd(rng));
+    std::vector<std::vector<int>> lists(SLOTS);
+    for (int a = 0; a < A; ++a) if (rng() % 4) { const int s = int(rng() % SLOTS); if (s != 1) lists[size_t(s)].push_back(a); }
+    int cap = 1; for (auto & l : lists) cap = std::max(cap, int(l.size()));
+    std::vector<int> counts(SLOTS), groups(size_t(SLOTS) * cap, pad);
+    for (int s = 0; s < SLOTS; ++s) { counts[size_t(s)] = int(lists[size_t(s)].size()); for (size_t i = 0; i < lists[size_t(s)].size(); ++i) groups[size_t(s) * cap + i] = lists[size_t(s)][i]; }
+    __half * dx = upload(x); int * dcounts = upload(counts); int * dgroups = upload(groups);
+    void * yq; check(cudaMalloc(&yq, tqllm_cuda::mmq_act_bytes(NY, K)));
+    tqllm_cuda::mmq_quantize_act(dx, NY, K, yq, nullptr);
+    const int ntiles = tqllm_cuda::mmq_max_tiles(cap, SLOTS); int2 * tiles; check(cudaMalloc(&tiles, size_t(ntiles) * sizeof(int2)));
+    __nv_bfloat16 * dg, * du; __half * da_ref, * da_pair;
+    check(cudaMalloc(&dg, size_t(A) * ROWS * 2)); check(cudaMalloc(&du, size_t(A) * ROWS * 2));
+    check(cudaMalloc(&da_ref, size_t(A) * ROWS * 2)); check(cudaMalloc(&da_pair, size_t(A) * ROWS * 2));
+    check(cudaMemset(da_ref, 0x7b, size_t(A) * ROWS * 2)); check(cudaMemset(da_pair, 0x7b, size_t(A) * ROWS * 2));
+    const bool ok0 = tqllm_cuda::mmq_expert_gemm(id, static_cast<const uint8_t *>(mg.p), mg.aux, false, ROWS, K, dcounts, counts.data(), dgroups,
+                                                 cap, SLOTS, div, yq, NY, dg, tiles, ntiles, nullptr);
+    const bool ok1 = tqllm_cuda::mmq_expert_gemm(id, static_cast<const uint8_t *>(mu.p), mu.aux, false, ROWS, K, dcounts, counts.data(), dgroups,
+                                                 cap, SLOTS, div, yq, NY, du, tiles, ntiles, nullptr, dg, da_ref);
+    const bool ok2 = tqllm_cuda::mmq_expert_gemm_pair(id, static_cast<const uint8_t *>(mg.p), mg.aux, static_cast<const uint8_t *>(mu.p), mu.aux,
+                                                      false, ROWS, K, dcounts, counts.data(), dgroups, cap, SLOTS, div, yq, NY, da_pair, tiles, ntiles, nullptr);
+    check(cudaDeviceSynchronize());
+    std::vector<uint16_t> h0(size_t(A) * ROWS), h1(size_t(A) * ROWS);
+    check(cudaMemcpy(h0.data(), da_ref, h0.size() * 2, cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(h1.data(), da_pair, h1.size() * 2, cudaMemcpyDeviceToHost));
+    std::vector<int> slot_of(A, -1); for (int s = 0; s < SLOTS; ++s) for (int a : lists[size_t(s)]) slot_of[size_t(a)] = s;
+    float worst = 0.f; size_t untouched_bad = 0, exact_diff = 0;
+    for (int a = 0; a < A; ++a) {
+        if (slot_of[size_t(a)] < 0) { for (int r = 0; r < ROWS; ++r) untouched_bad += h1[size_t(a) * ROWS + r] != 0x7b7b; continue; }
+        for (int r = 0; r < ROWS; ++r) {
+            const size_t idx = size_t(a) * ROWS + r;
+            if (h0[idx] != h1[idx]) {
+                ++exact_diff;
+                __half a0, a1; std::memcpy(&a0, &h0[idx], 2); std::memcpy(&a1, &h1[idx], 2);
+                worst = std::max(worst, std::fabs(__half2float(a0) - __half2float(a1)));
+            }
+        }
+    }
+    const bool pass = ok0 && ok1 && ok2 && worst <= 1e-3f && untouched_bad == 0;
+    std::printf("IQ4_XS pair K %d rows %d slots %d A %d div %d: ok=%d/%d/%d worst=%.2e diff=%zu untouched_bad=%zu: %s\n",
+                K, ROWS, SLOTS, A, div, int(ok0), int(ok1), int(ok2), worst, exact_diff, untouched_bad, pass ? "PASS" : "FAIL");
+    for (void * p : keep) cudaFree(p);
+    cudaFree(dx), cudaFree(dcounts), cudaFree(dgroups), cudaFree(yq), cudaFree(tiles), cudaFree(dg), cudaFree(du), cudaFree(da_ref), cudaFree(da_pair);
+    return pass;
+}
+
 int main() {
     tqllm::skip_test_without_mma("mmq_iq4xs_experts");
     bool pass = run_case(2560, 640, 3, 200);         // small
@@ -108,6 +173,7 @@ int main() {
     // the server's failing pass (Flash-Next IQ4_XS warm-up, layer 0): 512 tokens x top-10, 192 staged slots, cap 18
     pass = run_case(2560, 640, 192, 5120, 10, 1 << 28) && pass;
     pass = run_case(2560, 640, 192, 5120, 10, 1 << 28, true) && pass;
+    pass = run_pair_case(2048, 512, 48, 2000, 8, 1 << 28) && pass;
     std::printf(pass ? "MMQ_IQ4XS PASS\n" : "MMQ_IQ4XS FAIL\n");
     return pass ? 0 : 1;
 }

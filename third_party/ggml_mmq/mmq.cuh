@@ -58,7 +58,7 @@ struct block_q8_1_mmq {
 // gate / act: set for the up projection of a SwiGLU pair: the epilogue reads the gate's bf16 output at the same index and
 // writes silu(gate) * up as half into act instead of storing up (the arithmetic of fn_swiglu_bf16_h_groups_k)
 struct tq_grp_desc { const int * counts; const int * groups; int cap; int div; const int2 * tiles; const __nv_bfloat16 * gate; __half * act;
-                     const __nv_bfloat16 * y_base; float clamp; };  // tiles: (slot, column tile) per blockIdx.y; y_base: the launch's dst (gate / act share its layout)
+                     const __nv_bfloat16 * y_base; float clamp; int pair_up; };  // tiles: (slot, column tile) per blockIdx.y; y_base: the launch's dst (gate / act share its layout)
 static __constant__ tq_grp_desc tq_grp;
 extern "C" __device__ float __nv_expf(float);  // libdevice: precise expf even under -use_fast_math
 static __device__ __forceinline__ void tq_store(float * dst, int64_t idx, float v) {
@@ -522,6 +522,57 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
     constexpr int ntx           = rows_per_warp/tile_C::I; // Number of x minitiles per warp.
 
     const int i0 = (threadIdx.y / ntx) * (ntx*tile_C::I);
+
+    if constexpr (TQ_ON) {
+#if !defined(AMD_MFMA_AVAILABLE) && !defined(AMD_WMMA_AVAILABLE)
+        if (tq_grp.pair_up && rows_per_warp == 32 && ggml_cuda_mmq_get_I(type, J, fallback) == 128) {
+            extern __shared__ int data_mul_mat_q[];
+            float * pair_sm = reinterpret_cast<float *>(data_mul_mat_q + 2 * J);
+            if (threadIdx.y < 4) {
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+#pragma unroll
+                    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                        for (int l = 0; l < tile_C::ne; ++l) {
+                            const int j = j0 + (threadIdx.y % ntx) * tile_C::J + tile_C::get_j(l);
+                            if (j > j_max) continue;
+                            const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                            if (fallback && i > i_max) continue;
+                            pair_sm[i * J + j] = sum[(j0/tile_C::J + n)*tile_C::ne + l];
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+            if (threadIdx.y >= 4) {
+#pragma unroll
+                for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
+#pragma unroll
+                    for (int n = 0; n < ntx; ++n) {
+#pragma unroll
+                        for (int l = 0; l < tile_C::ne; ++l) {
+                            const int j = j0 + (threadIdx.y % ntx) * tile_C::J + tile_C::get_j(l);
+                            if (j > j_max) continue;
+                            const int i = i0 + n*tile_C::I + tile_C::get_i(l);
+                            if (fallback && i > i_max) continue;
+                            const int row_g = i - 64;
+                            float g = __bfloat162float(__float2bfloat16_rn(pair_sm[row_g * J + j]));
+                            float u = __bfloat162float(__float2bfloat16_rn(sum[(j0/tile_C::J + n)*tile_C::ne + l]));
+                            if (tq_grp.clamp > 1e-6f) {
+                                g = fminf(g, tq_grp.clamp);
+                                u = fminf(fmaxf(u, -tq_grp.clamp), tq_grp.clamp);
+                            }
+                            const int64_t at = (reinterpret_cast<const __nv_bfloat16 *>(dst) - tq_grp.y_base) + int64_t(ids_dst[j]) * stride + row_g;
+                            tq_grp.act[at] = __float2half_rn(__fmul_rn(__fdiv_rn(g, __fadd_rn(1.f, __nv_expf(-g))), u));
+                        }
+                    }
+                }
+            }
+            return;
+        }
+#endif
+    }
 
     const bool y_scale_used = y_scale != nullptr;
 
@@ -1123,17 +1174,18 @@ static __global__ void mul_mat_q(
         }
 
         if constexpr (!TQ_ON) offset_y += (col_low + jt*J)*(sizeof(block_q8_1_mmq)/sizeof(int));
-        offset_dst += it*I;
+        const int step_i = (TQ_ON && tq_grp.pair_up) ? 64 : I;
+        offset_dst += it*step_i;
         const float * y_scale_tile = nullptr;
         if constexpr (type == GGML_TYPE_NVFP4) {
             offset_y_scale += col_low + jt*J;
             y_scale_tile = y_scale ? y_scale + offset_y_scale : nullptr;
         }
 
-        const int tile_x_max_i = nrows_x  - it*I - 1;
+        const int tile_x_max_i = (TQ_ON && tq_grp.pair_up) ? (min(64, nrows_x - it*64)*2 - 1) : (nrows_x - it*I - 1);
         const int tile_y_max_j = col_diff - jt*J - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*step_i*stride_row_x;
 
         constexpr bool fixup = false;
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>

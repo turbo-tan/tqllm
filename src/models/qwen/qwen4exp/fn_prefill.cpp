@@ -479,12 +479,25 @@ void DecodeModel::prefill_layer(int layer, float * wide, int n, const float * pl
         // int8 per projection where the format has the kernel; the fp16 kernel otherwise (same inputs, same outputs)
         grow(pf_eg, size_t(A) * ff); grow(pf_eu, size_t(A) * ff); grow(pf_ax, size_t(A) * ff);
         const int8_t * xq = pf_int8 ? pf_xq->p : nullptr; const float * xs = pf_int8 ? pf_xs->p : nullptr; const int16_t * xsum = pf_int8 ? pf_xsum->p : nullptr;
+        auto gemm_mmq_pair = [&](const Mat & mg, const Mat & mu, const void * yq, int ny, int div, __half * act, int rows, const Pass & ps) {
+            if (!need_mmq || !mg.fmt || mg.fmt != mu.fmt || mg.cols != mu.cols) return false;
+            const int id = mg.fmt->u4h_id();
+            if (!tqllm_cuda::mmq_supports(id, mg.cols)) return false;
+            if (div > 1 && tqllm_cuda::mmq_act_layout(id) != gu_layout) return false;
+            const bool tiled = cp.run.tile_experts && tqllm_cuda::tiled_block_bytes(id);
+            return tqllm_cuda::mmq_expert_gemm_pair(id, static_cast<const uint8_t *>(mg.p), mg.aux,
+                                                    static_cast<const uint8_t *>(mu.p), mu.aux, tiled, rows, mg.cols,
+                                                    pf_idx->p + ps.at, gpu_resident_pass ? nullptr : (st.idx_host.data() + ps.at),
+                                                    pf_idx->p + ps.at + ps.W, ps.cap, ps.W, div, yq, ny, act,
+                                                    pf_tiles->p, int(pf_tiles->count), nullptr, gpu_resident_pass ? A : 0);
+        };
         if (!(rot_x && m[0].fmt == m[1].fmt && m[0].fmt &&
               m[0].fmt->expert_gemm_gateup_rot(m[0], m[1], pf_xr->p, pf_ax->p, ff,
                                                pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, K, nullptr)) &&
             !(!pf_int8 && !mmq_on(m[0]) && m[0].fmt == m[1].fmt && m[0].fmt &&
               m[0].fmt->expert_gemm_gateup(m[0], m[1], pf_xr->p, pf_ax->p, ff,
-                                           pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, K, nullptr))) {
+                                           pf_idx->p + ps.at, pf_idx->p + ps.at + ps.W, ps.cap, ps.W, K, nullptr)) &&
+            !gemm_mmq_pair(m[0], m[1], pf_mq ? pf_mq->p : nullptr, n, K, pf_ax->p, ff, ps)) {
             if (!gemm_mmq(m[0], pf_mq ? pf_mq->p : nullptr, n, K, pf_eg->p, ff, ps, nullptr, nullptr, -1) && !gemm_i8(m[0], xq, xs, xsum, pf_eg->p, ff, ps, false))
                 gemm_rot(m[0], pf_xr->p, pf_eg->p, ff, ps, false);
             // up on MMQ: the swiglu runs in its epilogue (pf_ax written directly, pf_eu untouched); the other paths keep the pass
