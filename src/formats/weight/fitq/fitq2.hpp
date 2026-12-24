@@ -66,12 +66,7 @@ constexpr int v2_split_k(int cols, int rows, int tokens) {
     return cols >= 2048 ? 2 : 1;
 }
 
-constexpr int v2_prefill_max_cap(int rows) {
-    if (rows <= 0) return 32;
-    const size_t by_mem = (48ULL << 20) / (size_t(rows) * sizeof(float));
-    const int capped = int(std::clamp<size_t>(by_mem, 32, 512));
-    return (capped / 32) * 32;
-}
+constexpr int kV2PrefillMaxCap = 512;
 
 struct V2MmaPlan {
     int tile = 8;
@@ -83,17 +78,24 @@ constexpr V2MmaPlan plan_v2_dense_mma(int rows, int cols, int n) {
     V2MmaPlan p{};
     if (rows <= 0 || cols <= 0 || n <= 0) return p;
     p.tile = prefill_tile(n);
-    const int max_cap = n <= 8 ? 8 : v2_prefill_max_cap(rows);
+    const int max_cap = n <= 8 ? 8 : kV2PrefillMaxCap;
     p.cap = n < max_cap ? n : max_cap;
     p.splits = v2_split_k(cols, rows, n);
     return p;
 }
 
+constexpr bool v2_plan_uses_fused32(const V2MmaPlan & p) {
+    return p.tile == 32 && p.splits == 1;
+}
+
 constexpr size_t v2_exact_workspace_bytes(int rows, int cols, int n, bool has_shared_act) {
     if (rows <= 0 || cols <= 0 || n <= 0) return 0;
     const auto p = plan_v2_dense_mma(rows, cols, n);
-    const size_t body = (has_shared_act ? 0 : fitq2_act_buf_bytes(cols, p.cap))
-                      + fitq_align16(size_t(p.cap) * size_t(rows) * size_t(p.splits) * sizeof(float));
+    const size_t act_b = has_shared_act ? 0 : fitq2_act_buf_bytes(cols, p.cap);
+    const size_t acc_b = v2_plan_uses_fused32(p)
+        ? 0
+        : fitq_align16(size_t(p.cap) * size_t(rows) * size_t(p.splits) * sizeof(float));
+    const size_t body = act_b + acc_b;
     return body ? 16u + body : 0;
 }
 
@@ -106,10 +108,14 @@ constexpr size_t v2_dense_workspace_bytes(int rows, int cols, int n, bool has_sh
     return own > at8 ? own : at8;
 }
 
-using V2Mma = void (*)(const Mat &, A8Act, int tokens, int tile, int splits, float * accum, cudaStream_t);
-void v2_mma_fq3p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum, cudaStream_t);
-void v2_mma_fq5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum, cudaStream_t);
-void v2_mma_fq6(const Mat &, A8Act, int tokens, int tile, int splits, float * accum, cudaStream_t);
+using V2Mma = void (*)(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                       void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq3p5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                  void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq5(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                void * out, A8OutMode mode, cudaStream_t);
+void v2_mma_fq6(const Mat &, A8Act, int tokens, int tile, int splits, float * accum,
+                void * out, A8OutMode mode, cudaStream_t);
 
 void v2_activate(const Mat &, const float * x, int tokens, A8Act act, cudaStream_t);
 void v2_activate_h(const Mat &, const __half * x, int tokens, A8Act act, cudaStream_t);

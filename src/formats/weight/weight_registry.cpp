@@ -66,6 +66,10 @@ A8Act WeightFormat::a8_act_view(void *, int, int) const {
     throw std::runtime_error(std::string(name()) + ": A8 activations are unsupported");
 }
 
+A8Act WeightFormat::a8_act_slice(const A8Act &, int, int) const {
+    throw std::runtime_error(std::string(name()) + ": A8 activation slicing is unsupported");
+}
+
 void WeightFormat::act_a8(const Mat &, const float *, int, int, A8Act, cudaStream_t) const {
     throw std::runtime_error(std::string(name()) + ": A8 activations are unsupported");
 }

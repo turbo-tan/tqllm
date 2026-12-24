@@ -105,7 +105,7 @@ struct WarpTileDecoder {
     uint32_t w0_lo, w1_lo, sh_lo;
     uint32_t w0_hi, w1_hi, sh_hi;
     uint32_t k0, k1;
-    uint32_t f_idx0_a, f_idx0_b, f_idx1_a, f_idx1_b;
+    uint32_t f_idx0_a, f_idx0_b;
     uint32_t f_sh_a, f_sh_b, f_msk_a, f_msk_b;
 
     static __device__ __forceinline__ void init_win(uint32_t step, uint32_t & w0, uint32_t & w1, uint32_t & sh) {
@@ -131,20 +131,16 @@ struct WarpTileDecoder {
             if constexpr (fine == 2) {
                 constexpr uint32_t fbase = single_load ? wc : 0u;
                 f_idx0_a = fbase + (lane >> 2);
-                f_idx1_a = fbase + ((lane + 32u) >> 2);
                 f_sh_a = 2u * phase;
             } else if constexpr (fine == 4) {
                 f_idx0_a = lane >> 1;
-                f_idx1_a = (lane >> 1) + 16u;
                 f_sh_a = 4u * (lane & 1u);
             } else if constexpr (fine == 3) {
                 const uint32_t g0 = 3u * (lane >> 3);
-                const uint32_t g1 = g0 + 12u;
                 const uint32_t i = lane & 7u;
                 const uint32_t oa = i < 6u ? (i >> 1) : (i == 6u ? 0u : 1u);
                 const uint32_t ob = i == 6u ? 1u : 2u;
                 f_idx0_a = g0 + oa; f_idx0_b = g0 + ob;
-                f_idx1_a = g1 + oa; f_idx1_b = g1 + ob;
                 f_sh_a = i < 6u ? 3u * (i & 1u) : (i == 6u ? 6u : 7u);
                 f_sh_b = i == 6u ? 4u : 5u;
                 f_msk_a = i < 6u ? 0x07070707u : (i == 6u ? 0x03030303u : 0x01010101u);
@@ -193,15 +189,15 @@ struct WarpTileDecoder {
             uint32_t fl0, fl1;
             if constexpr (fine == 2) {
                 fl0 = (__shfl_sync(0xffffffffu, fw, f_idx0_a) >> f_sh_a) & 0x03030303u;
-                fl1 = (__shfl_sync(0xffffffffu, fw, f_idx1_a) >> f_sh_a) & 0x03030303u;
+                fl1 = (__shfl_sync(0xffffffffu, fw, f_idx0_a + 8u) >> f_sh_a) & 0x03030303u;
             } else if constexpr (fine == 4) {
                 fl0 = (__shfl_sync(0xffffffffu, fw, f_idx0_a) >> f_sh_a) & 0x0f0f0f0fu;
-                fl1 = (__shfl_sync(0xffffffffu, fw, f_idx1_a) >> f_sh_a) & 0x0f0f0f0fu;
+                fl1 = (__shfl_sync(0xffffffffu, fw, f_idx0_a + 16u) >> f_sh_a) & 0x0f0f0f0fu;
             } else {
                 fl0 = ((__shfl_sync(0xffffffffu, fw, f_idx0_a) >> f_sh_a) & f_msk_a) |
                       ((__shfl_sync(0xffffffffu, fw, f_idx0_b) >> f_sh_b) & f_msk_b);
-                fl1 = ((__shfl_sync(0xffffffffu, fw, f_idx1_a) >> f_sh_a) & f_msk_a) |
-                      ((__shfl_sync(0xffffffffu, fw, f_idx1_b) >> f_sh_b) & f_msk_b);
+                fl1 = ((__shfl_sync(0xffffffffu, fw, f_idx0_a + 12u) >> f_sh_a) & f_msk_a) |
+                      ((__shfl_sync(0xffffffffu, fw, f_idx0_b + 12u) >> f_sh_b) & f_msk_b);
             }
             q_lo = uint32_t(mul_coarse) * c0 + uint32_t(mul_fine) * fl0;
             q_hi = uint32_t(mul_coarse) * c1 + uint32_t(mul_fine) * fl1;

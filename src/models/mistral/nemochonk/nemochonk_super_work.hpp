@@ -109,6 +109,11 @@ struct NemoChonkSuperWork {
     int2 * d_tiles = nullptr;
     int tiles_cap = 0;
 
+    // Optional per-window shared FITQ 2.0 A8 activation buffer [W, L] quantized once in Pass A from FP32 lat_p
+    // and consumed across all Pass B `up` slices via shared_row_map (10x less A8 quant + zero gather_rows_h).
+    NemoChonkAsyncAlloc whole_a8_mem;
+    A8Act whole_a8{};
+
     ~NemoChonkSuperWork() noexcept {
         if (stage) stage->settle();
         for (int b = 0; b < 2; ++b) { dev_h2d[size_t(b)].settle(); dev_d2h[size_t(b)].settle(); }
@@ -396,6 +401,27 @@ struct NemoChonkSuperWork {
         mq_act_bytes = need_mq_b;
         d_tiles = static_cast<int2 *>(p_tiles);
         tiles_cap = need_tiles;
+    }
+
+    // Allocate optional per-window shared A8 buffer [tokens, cols] for FITQ 2.0 Pass A -> Pass B up reuse.
+    void attach_whole_a8(const WeightFormat * wf, int tokens, int cols, size_t free_v, size_t need_pad,
+                         cudaStream_t stream) {
+        if (!wf || tokens <= 0 || cols <= 0) return;
+        const size_t bytes = wf->a8_act_bytes(cols, tokens);
+        if (bytes == 0 || free_v <= need_pad || (free_v - need_pad) < bytes) return;
+        void * p = nullptr;
+        if (cudaMallocAsync(&p, bytes, stream) == cudaSuccess && p) {
+            whole_a8_mem = NemoChonkAsyncAlloc(p, NemoChonkAsyncFree{stream});
+        } else {
+            (void)cudaGetLastError();
+            if (cudaMalloc(&p, bytes) == cudaSuccess && p) {
+                whole_a8_mem = NemoChonkAsyncAlloc(p, NemoChonkAsyncFree{nullptr});
+            } else {
+                (void)cudaGetLastError();
+                return;
+            }
+        }
+        whole_a8 = wf->a8_act_view(p, cols, tokens);
     }
 };
 

@@ -5,15 +5,15 @@
 #include "quant_kernels.cuh"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace tqllm::fitq {
 namespace {
 
-constexpr int kV2ExpertTile = 32;
-constexpr int kV2RowTile = 128;
-// Padded by 4 floats (16 bytes) to eliminate 4-way smem bank conflicts while preserving float4 alignment.
-constexpr int kV2SmemStride = kV2RowTile + 4;
+constexpr int kV2ExpertTile = kV2PrefillCols;
+constexpr int kV2RowTile = kV2PrefillRows;
+constexpr int kV2SmemStride = kV2PrefillSmemStride;
 using tqllm_cuda::kDedupCols;
 using tqllm_cuda::kDedupStride;
 
@@ -72,29 +72,54 @@ int v2_decode_splits(int rows, int cols, int assignments, int projections) {
     return (cols >= 1024 && int64_t(assignments) * ((rows + 31) / 32) * projections <= 512) ? 2 : 1;
 }
 
-int v2_max_grouped_active(const A8ExpertRoutes & routes) {
-    const int64_t by_route = int64_t(routes.tokens) * routes.topk;
-    const int64_t by_table = int64_t(routes.slot_count) * routes.list_stride;
-    return int(std::max<int64_t>(0, std::min(by_route, by_table)));
-}
-
-int v2_max_grouped_tiles(const A8ExpertRoutes & routes) {
-    return (v2_max_grouped_active(routes) + kV2ExpertTile - 1) / kV2ExpertTile + routes.slot_count;
-}
-
 constexpr size_t v2_grouped_assign_offset(int mt) { return 16u + size_t(mt) * sizeof(int4); }
 
+struct V2GroupedBounds {
+    int active = 0;
+    int tiles = 0;
+    size_t extra_bytes() const {
+        if (active <= 0 || tiles <= 0) return 0;
+        return v2_grouped_assign_offset(tiles) + size_t(active) * sizeof(int2);
+    }
+};
+
+V2GroupedBounds v2_grouped_bounds(const A8ExpertRoutes & routes) {
+    const int64_t by_route = int64_t(routes.tokens) * routes.topk;
+    const int64_t by_table = int64_t(routes.slot_count) * routes.list_stride;
+    const int64_t max_active64 = std::max<int64_t>(0, std::min(by_route, by_table));
+    const int64_t max_tiles64 = (max_active64 + kV2ExpertTile - 1) / kV2ExpertTile + int64_t(routes.slot_count);
+    const int64_t int_max = std::numeric_limits<int>::max();
+    if (max_active64 > int_max || max_tiles64 > int_max)
+        throw std::invalid_argument("FITQ2 experts: grouped route dimensions overflow int32");
+    if (!routes.host_counts) {
+        return {int(max_active64), int(max_tiles64)};
+    }
+    int64_t exact_active = 0;
+    int64_t exact_tiles = 0;
+    for (int sl = 0; sl < routes.slot_count; ++sl) {
+        const int64_t c = std::min<int64_t>(std::max(0, routes.host_counts[sl]), routes.list_stride);
+        exact_active += c;
+        exact_tiles += (c + kV2ExpertTile - 1) / kV2ExpertTile;
+    }
+    if (exact_active > max_active64 || exact_tiles > max_tiles64)
+        throw std::invalid_argument("FITQ2 experts: host_counts exceeds route capacity");
+    return {int(exact_active), int(exact_tiles)};
+}
+
 __global__ void fitq2_build_tiles_k(A8ExpertRoutes routes, int4 * tiles, int * tile_count,
-                                    int2 * active_assigns, int * active_count) {
+                                    int2 * active_assigns, int * active_count,
+                                    int max_tiles, int max_active) {
     const int slot = int(blockIdx.x * blockDim.x + threadIdx.x);
     if (slot >= routes.slot_count) return;
     const int n = min(routes.counts[slot], routes.list_stride);
     if (n <= 0) return;
     const int nt = (n + kV2ExpertTile - 1) / kV2ExpertTile;
     const int base_tile = atomicAdd(tile_count, nt);
+    if (nt > max_tiles || base_tile < 0 || base_tile > max_tiles - nt) { asm("trap;"); return; }
     int base_a = 0;
     if (active_assigns) {
         base_a = atomicAdd(active_count, n);
+        if (n > max_active || base_a < 0 || base_a > max_active - n) { asm("trap;"); return; }
         const int * src = routes.assignments + size_t(slot) * size_t(routes.list_stride);
         for (int i = 0; i < n; ++i) active_assigns[base_a + i] = make_int2(src[i], slot);
     }
@@ -413,43 +438,9 @@ __global__ void __launch_bounds__(128) fitq2_expert_epilogue_decode_k(
 }
 
 // ---- Grouped prefill path (routes.counts != nullptr, compact 32-column tiles) ----
-// 256 threads (8 warps) = 128 output rows, single-pass padded 16.5 KB float smem transpose + warp FWHT-128.
-template<int Code>
-__device__ __forceinline__ void v2_grouped_mma_warp(
-    const Mat & m, const A8Act & act, const int * __restrict__ inputs, int count,
-    int rb, uint32_t lane, float (&acc)[kV2ExpertTile / 8][4]) {
-    const uint32_t g = lane >> 2, t = lane & 3u;
-    const int nb = m.cols >> 7;
-    const int words = m.cols >> 2;
-    const uint32_t nt = uint32_t(m.rows) >> 4;
-    const uint32_t row_tile = uint32_t(rb) >> 4;
-    const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
-    const auto * x_base = reinterpret_cast<const uint32_t *>(act.q);
-
-    int x_tok[kV2ExpertTile / 8];
-    #pragma unroll
-    for (int j = 0; j < kV2ExpertTile / 8; ++j) {
-        const int c = j * 8 + int(g);
-        x_tok[j] = c < count ? inputs[c] : -1;
-    }
-
-    const WarpTileDecoder<Code> dec(lane);
-    for (int b = 0; b < nb; ++b) {
-        int dot[kV2ExpertTile / 8][4] = {};
-        v2_mma_block128<Code, kV2ExpertTile / 8>(dec, w_base, nt, row_tile, b, lane, x_base, words, x_tok, count, dot);
-        #pragma unroll
-        for (int j = 0; j < kV2ExpertTile / 8; ++j) {
-            if (j == 0 || (j << 3) < count) {
-                const int ce = j * 8 + int(2u * t);
-                const int co = ce + 1;
-                if (ce < count) v2_fold_block128_pair<Code>(acc[j][0], acc[j][2], dot[j][0], dot[j][2], act, inputs[ce], nb, b);
-                if (co < count) v2_fold_block128_pair<Code>(acc[j][1], acc[j][3], dot[j][1], dot[j][3], act, inputs[co], nb, b);
-            }
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256) fitq2_expert_prefill_k(
+// 256 threads (8 warps) = 128 output rows; __launch_bounds__(256, 4) keeps <= 64 regs/thread for
+// 4 CTAs/SM (66.7% occupancy on sm_86 with 100 KiB SMEM carveout, zero inner-loop spills).
+__global__ void __launch_bounds__(256, 4) fitq2_expert_prefill_k(
     Mat b0_mat, Mat b1_mat, int rows, A8ExpertRoutes routes,
     const int4 * __restrict__ tiles, const int * __restrict__ tile_count,
     A8Act act0, A8Act act1, A8ExpertOutput out0, A8ExpertOutput out1, bool bf16, bool shared) {
@@ -468,14 +459,15 @@ __global__ void __launch_bounds__(256) fitq2_expert_prefill_k(
     const int row0 = int(blockIdx.y) * kV2RowTile;
 
     __shared__ int assignments[kV2ExpertTile], inputs[kV2ExpertTile];
-    __shared__ __align__(16) float dots_sm[kV2ExpertTile * kV2SmemStride];
+    __shared__ V2PrefillSmem smem;
 
     if (int(threadIdx.x) < kV2ExpertTile) {
         const int c = int(threadIdx.x);
         int a = 0, x = 0;
         if (c < count) {
             a = routes.assignments[size_t(slot) * size_t(routes.list_stride) + first + c];
-            x = shared ? a / routes.topk : act_base + c;
+            x = shared ? (routes.shared_row_map ? routes.shared_row_map[a] : (a / routes.topk))
+                       : (act_base + c);
         }
         assignments[c] = a;
         inputs[c] = x;
@@ -484,28 +476,17 @@ __global__ void __launch_bounds__(256) fitq2_expert_prefill_k(
 
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
-    const uint32_t g = lane >> 2, t = lane & 3u;
     const int rb = row0 + int(warp) * 16;
+    auto map_in = [&](int c) { return inputs[c]; };
 
     float acc[kV2ExpertTile / 8][4] = {};
     switch (hp->code) {
-        case 3: v2_grouped_mma_warp<3>(m, act, inputs, count, rb, lane, acc); break;
-        case 5: v2_grouped_mma_warp<5>(m, act, inputs, count, rb, lane, acc); break;
-        case kFitqCodeFq6: v2_grouped_mma_warp<kFitqCodeFq6>(m, act, inputs, count, rb, lane, acc); break;
+        case 3: v2_mma32_smem_loop<3>(m, act, map_in, count, rb, warp, lane, smem, acc); break;
+        case 5: v2_mma32_smem_loop<5>(m, act, map_in, count, rb, warp, lane, smem, acc); break;
+        case kFitqCodeFq6: v2_mma32_smem_loop<kFitqCodeFq6>(m, act, map_in, count, rb, warp, lane, smem, acc); break;
         default: asm("trap;"); return;
     }
-
-    #pragma unroll
-    for (int j = 0; j < kV2ExpertTile / 8; ++j) {
-        if (j == 0 || (j << 3) < count) {
-            const int c = j * 8 + int(2u * t);
-            const int local_r = int(warp) * 16 + int(g);
-            float * dest = dots_sm + c * kV2SmemStride + local_r;
-            if (c < count) { dest[0] = acc[j][0]; dest[8] = acc[j][2]; }
-            if (c + 1 < count) { dest[kV2SmemStride] = acc[j][1]; dest[kV2SmemStride + 8] = acc[j][3]; }
-        }
-    }
-    __syncthreads();
+    v2_transpose_acc32_to_smem(acc, count, warp, lane, smem);
 
     const bool has_rot_out = hp->rot_out_log2 != 0u;
     const float gain = has_rot_out ? kV2Gain128 : 1.f;
@@ -517,7 +498,7 @@ __global__ void __launch_bounds__(256) fitq2_expert_prefill_k(
         const int c = (it << 3) + int(warp);
         if (c >= count) break;
         const int assign = assignments[c];
-        const float4 d4 = *reinterpret_cast<const float4 *>(dots_sm + c * kV2SmemStride + (int(lane) << 2));
+        const float4 d4 = *reinterpret_cast<const float4 *>(smem.dots + c * kV2SmemStride + (int(lane) << 2));
         float v[4];
         v2_finish_block128(*hp, d4, sc, has_rot_out, gain, r0, int(lane), v);
         v2_store_vec4(out.values, size_t(assign) * size_t(m.rows) + size_t(r0), v, bf16);
@@ -573,6 +554,9 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const T * input, const
         (extra_workspace && (reinterpret_cast<uintptr_t>(extra_workspace) & 15u)))
         throw std::invalid_argument("FITQ2 experts: misaligned workspace pointer");
     check_v2_shared_a8(shared);
+    if (routes.shared_row_map && (!routes.counts || !shared.q ||
+                                  (reinterpret_cast<uintptr_t>(routes.shared_row_map) & 3u) != 0u))
+        throw std::invalid_argument("FITQ2 experts: shared_row_map requires grouped routes, shared A8, and 4B alignment");
     require_v2_s8("FITQ2 experts");
 
     const int projections = b1.p ? 2 : 1;
@@ -580,29 +564,28 @@ void v2_project(const Mat & b0, const Mat & b1, int rows, const T * input, const
     auto a0 = shared, a1 = shared;
 
     if (routes.counts) {
-        const int max_active = v2_max_grouped_active(routes);
-        if (max_active <= 0) return;
-        const size_t need_extra = v2_expert_extra_bytes(rows, cols, routes, b1.p != nullptr);
+        const auto bounds = v2_grouped_bounds(routes);
+        const size_t need_extra = bounds.extra_bytes();
+        if (need_extra == 0) return;
         Scratch extra_ws(extra_workspace, need_extra, s);
         auto * ex = extra_ws.as<char>();
-        const int mt = v2_max_grouped_tiles(routes);
         auto * counts_dev = reinterpret_cast<int *>(ex);
         auto * tiles_dev = reinterpret_cast<int4 *>(ex + 16);
-        auto * active_dev = !shared.q ? reinterpret_cast<int2 *>(ex + v2_grouped_assign_offset(mt)) : nullptr;
+        auto * active_dev = !shared.q ? reinterpret_cast<int2 *>(ex + v2_grouped_assign_offset(bounds.tiles)) : nullptr;
         check_cuda(cudaMemsetAsync(counts_dev, 0, 2 * sizeof(int), s));
         fitq2_build_tiles_k<<<(routes.slot_count + 255) / 256, 256, 0, s>>>(
-            routes, tiles_dev, counts_dev, active_dev, counts_dev + 1);
+            routes, tiles_dev, counts_dev, active_dev, counts_dev + 1, bounds.tiles, bounds.active);
         check_cuda(cudaGetLastError());
 
-        const size_t act_bytes = shared.q ? 0 : fitq2_act_buf_bytes(cols, max_active);
+        const size_t act_bytes = shared.q ? 0 : fitq2_act_buf_bytes(cols, bounds.active);
         Scratch act_ws(workspace, projections * act_bytes, s);
         if (!shared.q) {
-            a0 = make_v2_act_view(act_ws.as<char>(), cols, max_active);
-            if (b1.p) a1 = make_v2_act_view(act_ws.as<char>() + act_bytes, cols, max_active);
+            a0 = make_v2_act_view(act_ws.as<char>(), cols, bounds.active);
+            if (b1.p) a1 = make_v2_act_view(act_ws.as<char>() + act_bytes, cols, bounds.active);
             launch_v2_expert_act(b0, b1, rows, input, routes, active_dev, counts_dev + 1,
-                                 per_assignment, a0, a1, max_active, projections, s);
+                                 per_assignment, a0, a1, bounds.active, projections, s);
         }
-        const dim3 grid(mt, rows / kV2RowTile, projections);
+        const dim3 grid(bounds.tiles, rows / kV2RowTile, projections);
         fitq2_expert_prefill_k<<<grid, 256, 0, s>>>(
             b0, b1, rows, routes, tiles_dev, counts_dev, a0, a1, o0, o1, bf16, shared.q != nullptr);
         check_cuda(cudaGetLastError());
@@ -668,9 +651,7 @@ size_t v2_expert_extra_bytes(int rows, int cols, const A8ExpertRoutes & routes, 
     const int projections = paired ? 2 : 1;
     if (routes.counts) {
         if (routes.slot_count <= 0 || routes.list_stride <= 0) return 0;
-        const int max_active = v2_max_grouped_active(routes);
-        if (max_active <= 0) return 0;
-        return v2_grouped_assign_offset(v2_max_grouped_tiles(routes)) + size_t(max_active) * sizeof(int2);
+        return v2_grouped_bounds(routes).extra_bytes();
     }
     const int64_t a = int64_t(routes.tokens) * routes.topk;
     const int64_t per = int64_t((rows + 31) / 32) * projections;

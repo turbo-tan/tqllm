@@ -295,6 +295,11 @@ public:
             throw std::runtime_error("FITQ experts: invalid or misaligned A8 activation buffer");
         return make_act_view(buf, cols, tokens);
     }
+    A8Act a8_act_slice(const A8Act & a, int cols, int offset) const override {
+        if (cols <= 0 || offset < 0) throw std::runtime_error("FITQ experts: invalid A8 activation slice");
+        check_act_ptrs(a);
+        return slice_act(a, cols, offset);
+    }
     Mat load_a8_input(const std::vector<char> & raw, int cols, const Upload & up, cudaStream_t) const override {
         check_expert_support();
         const auto invalid = [](const char * field) { throw std::runtime_error(std::string("FITQ experts: invalid ") + field); };
@@ -420,6 +425,11 @@ public:
         if (!buf || cols <= 0 || tokens <= 0 || (reinterpret_cast<uintptr_t>(buf) & 3u))
             throw std::runtime_error("FITQ: invalid or misaligned A8 activation buffer");
         return make_act_view(static_cast<char *>(buf), cols, tokens);
+    }
+    A8Act a8_act_slice(const A8Act & a, int cols, int offset) const override {
+        if (cols <= 0 || offset < 0) throw std::runtime_error("FITQ: invalid A8 activation slice");
+        check_act_ptrs(a);
+        return slice_act(a, cols, offset);
     }
     std::vector<char> a8_input_key(const char * raw, size_t bytes) const override {
         if (!raw || bytes < sizeof(FitqMat)) return {};

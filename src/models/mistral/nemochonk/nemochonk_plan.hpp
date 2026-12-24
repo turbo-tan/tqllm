@@ -288,10 +288,11 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
             any_dense = true;
             const uint64_t c = t.ne[0], r = t.ne[1];
             const uint64_t lim = (kv.first == out_name) ? 8u : C;
-            const uint64_t max_cap = std::clamp<uint64_t>((uint64_t(48) << 20) / (r * 4u), 32u, 512u) & ~uint64_t(31u);
-            const uint64_t cap = std::min(lim, max_cap);
+            const uint64_t cap = std::min<uint64_t>(lim, 512u);
             const uint64_t splits8 = (r > 8192u) ? 1u : (c >= 4096u ? (r <= 2048u ? 8u : 4u) : (c >= 2048u ? 2u : 1u));
-            const uint64_t ws_n = act_b(c, cap) + align16(cap * r * 4u) + 16u;
+            // n > 8 uses fused 128-row prefill kernel (zero accum buffer); n <= 8 uses split-K accum.
+            const uint64_t ab_n = act_b(c, cap);
+            const uint64_t ws_n = (lim > 8u && ab_n > 0u) ? (ab_n + 16u) : 0u;
             const uint64_t n8 = std::min<uint64_t>(lim, 8u);
             const uint64_t ws_8 = act_b(c, n8) + align16(n8 * r * splits8 * 4u) + 16u;
             dense_ws = std::max({dense_ws, ws_n, ws_8});
@@ -301,9 +302,36 @@ inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChon
     const uint64_t H = uint64_t(cfg.hidden);
     const uint64_t L = uint64_t(cfg.moe_latent_dim);
     const uint64_t K = uint64_t(std::max(1, cfg.n_expert_used));
+    const uint64_t E = uint64_t(std::max(1, cfg.n_expert));
     const uint64_t F_exp = uint64_t(std::max(1, cfg.max_ff_exp()));
-    // Matches unified a8_dense_ws (shared with a8_exp_extra_ws + a8_exp_act_ws) + shared a8_shared_act_buf.
-    const uint64_t exp_extra = any_exp ? (uint64_t(16) * K * std::max(L, F_exp) * 4u) : 0u;
+    // Matches finalize_a8_workspaces (max of flat small-batch split-K and grouped bounds) + shared a8_shared_act_buf.
+    auto flat_extra = [&](uint64_t rows, uint64_t cols) -> uint64_t {
+        const uint64_t a = uint64_t(16) * K;
+        const uint64_t per = (rows + 31u) / 32u;
+        uint64_t worst = a;
+        if (cols >= 1024u && per > 0u) {
+            const uint64_t max_split2 = std::min<uint64_t>(a, 512u / per);
+            worst = std::max(worst, 2u * max_split2);
+        }
+        return worst * rows * 4u;
+    };
+    uint64_t exp_extra = 0u;
+    if (any_exp) {
+        const uint64_t max_a = std::min(C * K, E * C);
+        const uint64_t mt = (max_a + 31u) / 32u + E;
+        exp_extra = (max_a > 0u && mt > 0u) ? (16u + mt * 16u + max_a * 8u) : 0u;
+        exp_extra = std::max({exp_extra, flat_extra(F_exp, L), flat_extra(L, F_exp)});
+        for (int l = 0; l < cfg.n_layer && size_t(l) < cfg.layers.size(); ++l) {
+            if (!cfg.layers[size_t(l)].has_moe) continue;
+            const int fl_raw = cfg.layers[size_t(l)].ff_exp > 0 ? cfg.layers[size_t(l)].ff_exp : cfg.ff_exp_default;
+            const uint64_t f_l = uint64_t(std::max(1, fl_raw));
+            exp_extra = std::max({exp_extra, flat_extra(f_l, L), flat_extra(L, f_l)});
+        }
+        if (cfg.has_mtp) {
+            const uint64_t f_m = uint64_t(std::max(1, cfg.mtp_ff()));
+            exp_extra = std::max({exp_extra, flat_extra(f_m, L), flat_extra(L, f_m)});
+        }
+    }
     const uint64_t exp_act = any_exp ? act_b(std::max(L, F_exp), C * K) : 0u;
     const uint64_t shared_b = std::max(any_dense ? act_b(H, C) : 0u, any_exp ? act_b(L, C) : 0u);
     return std::max(dense_ws, align16(exp_extra) + exp_act) + shared_b;
