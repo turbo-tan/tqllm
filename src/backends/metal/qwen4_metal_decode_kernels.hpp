@@ -949,7 +949,7 @@ constant int Q4F_RM [[function_constant(8)]];
 {
     constexpr int RM = 4;  // register arrays at the largest RM; only Q4F_RM rows are touched
     const int K = Q4F_K, N = Q4F_N, GS = Q4F_GS, SPLIT = Q4F_SPLIT, XMODE = Q4F_XMODE, OMODE = Q4F_OMODE;
-    const bool TQ4 = Q4F_TQ4 != 0, MXFP4 = Q4F_MXFP4 != 0;
+    const bool TQ4 = Q4F_TQ4 != 0, MXFP4 = Q4F_MXFP4 != 0, U8S = Q4F_MXFP4 >= 3;
     const int BPT = SPLIT >= 4 ? 1 : 4 / SPLIT, KS = K / SPLIT;
     const uint local = uint(sg) / uint(SPLIT);
     const int split = int(uint(sg) % uint(SPLIT));
@@ -962,6 +962,7 @@ constant int Q4F_RM [[function_constant(8)]];
     const short fn = ((qid & 2) | (lane & 1)) * 4;
     const device uint2* wp = W + ((size_t)blk * (K / 16) + split * (KS / 16)) * 32 + lane;
     const device ushort* sp = S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
+    const device uchar* sp8 = (const device uchar*)S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
     const device ushort* bp = Bz + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
     float tot[RM][8];
     size_t xbase[RM];
@@ -971,10 +972,12 @@ constant int Q4F_RM [[function_constant(8)]];
     }
     if (valid_blk) {
         for (int g = 0; g < KS / GS; ++g) {
-            const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
-                                  : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
-            const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
-                                  : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
+            const float4 s0 = U8S ? as_type<float4>(uint4(*(const device uchar4*)(sp8 + g * 32 + fn)) << 23)
+                                  : (TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
+                                         : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn)));
+            const float4 s1 = U8S ? as_type<float4>(uint4(*(const device uchar4*)(sp8 + g * 32 + 16 + fn)) << 23)
+                                  : (TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
+                                         : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn)));
             const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
             const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
             float grp[RM][8], xsum[RM];
@@ -1111,8 +1114,9 @@ constant int Q4F_RM [[function_constant(8)]];
     threadgroup float* qs = tgm;
     threadgroup float* ks = qs + M * 128u;
     threadgroup float* os = ks + M * 128u;
-    threadgroup bfloat16_t* vs = (threadgroup bfloat16_t*)(os + M * 128u);
-    threadgroup float* dec = os + M * 128u + M * 64u;
+    threadgroup bfloat16_t* os16 = (threadgroup bfloat16_t*)os;
+    threadgroup bfloat16_t* vs = os16 + M * 128u;
+    threadgroup float* dec = os + M * 128u;
     threadgroup float* bet = dec + 16;
 
     {
@@ -1153,21 +1157,30 @@ constant int Q4F_RM [[function_constant(8)]];
     }
 
     threadgroup float* abv = bet + 16;
-    threadgroup float* ab_part = abv + 32;
+    threadgroup float* ab_part = os;
     if (Q4G_ABF) {
         const uint g = tid >> 5, lane = tid & 31u;
         const uint NS = (uint(Q4G_H) % 512u == 0u) ? 4u : 1u, KSPLIT = uint(Q4G_H) / NS;
         for (uint gg = g; gg < 2u * M * NS; gg += NSG) {
             const uint p2 = gg / NS, sp = gg % NS, t = p2 >> 1, which = p2 & 1u, c0 = sp * KSPLIT, c1 = c0 + KSPLIT;
-            device const float* wr = B + (which * uint(Q4G_VH) + head) * uint(Q4G_H) + lane * 4u;
             float acc = 0.0f;
-            if (Q4G_XMODE == 1) {  // half input (as gdn_step_fused INP_FP16), else F32 (the MLX path's F32 attn_in)
+            if (Q4G_WMODE == 2) {
+                device const ushort* wr = (device const ushort*)B + (which * uint(Q4G_VH) + head) * uint(Q4G_H) + lane * 4u;
+                device const float* xr = (device const float*)A + t * uint(Q4G_H) + lane * 4u;
+                for (uint c = c0; c < c1; c += 128u) {
+                    const float4 xv = *((device const float4*)(xr + c));
+                    const float4 wv = q4d_bf16x4(*((device const ushort4*)(wr + c)));
+                    acc += xv.x * wv.x; acc += xv.y * wv.y; acc += xv.z * wv.z; acc += xv.w * wv.w;
+                }
+            } else if (Q4G_XMODE == 1) {
+                device const float* wr = B + (which * uint(Q4G_VH) + head) * uint(Q4G_H) + lane * 4u;
                 device const half* xr = (device const half*)A + t * uint(Q4G_H) + lane * 4u;
                 for (uint c = c0; c < c1; c += 128u) {
                     const float4 xv = float4(*((device const half4*)(xr + c))), wv = *((device const float4*)(wr + c));
                     acc += xv.x * wv.x; acc += xv.y * wv.y; acc += xv.z * wv.z; acc += xv.w * wv.w;
                 }
             } else {
+                device const float* wr = B + (which * uint(Q4G_VH) + head) * uint(Q4G_H) + lane * 4u;
                 device const float* xr = (device const float*)A + t * uint(Q4G_H) + lane * 4u;
                 for (uint c = c0; c < c1; c += 128u) {
                     const float4 xv = *((device const float4*)(xr + c)), wv = *((device const float4*)(wr + c));
@@ -1284,7 +1297,7 @@ constant int Q4F_RM [[function_constant(8)]];
             for (uint j = 0u; j < 16u; ++j) { s[j] = s[j] + kt[j] * delta; value += s[j] * qt[j]; }
             value += simd_shuffle_xor(value, 1u); value += simd_shuffle_xor(value, 2u); value += simd_shuffle_xor(value, 4u);
             if (sub == 0u) {
-                os[t * 128u + row] = value;
+                os16[t * 128u + row] = bfloat16_t(value);
                 if (Q4G_CAPTURE) deltas[(t * uint(Q4G_VH) + head) * 128u + row] = delta;
             }
             if (Q4G_TREE && t == 0u) for (uint j = 0u; j < 16u; ++j) s0[j] = s[j];
@@ -1346,7 +1359,7 @@ constant int Q4F_RM [[function_constant(8)]];
         const uint lane = tid & 31u;
         for (uint g = tid >> 5; g < M; g += NSG) {
             float a[4]; float ss = 0.0f;
-            for (uint e = 0u; e < 4u; ++e) { a[e] = float(bfloat16_t(os[g * 128u + lane * 4u + e])); ss += a[e] * a[e]; }
+            for (uint e = 0u; e < 4u; ++e) { a[e] = float(os16[g * 128u + lane * 4u + e]); ss += a[e] * a[e]; }
             ss = simd_sum(ss);
             const float inv = rsqrt(ss / 128.0f + p.eps);
             for (uint e = 0u; e < 4u; ++e) {
@@ -1559,184 +1572,6 @@ inline int q4d_num_chunks(int L) {
         *(device float4*)(PO + (base + r) * 256 + 128 + col) = float4(Ob[4 * g], Ob[4 * g + 1], Ob[4 * g + 2], Ob[4 * g + 3]);
     }
     if ((lane & 9) == 0) { PM[base + fm] = m0; PL[base + fm] = l0; PM[base + fm + 8] = m1; PL[base + fm + 8] = l1; }
-}
-
-// 8b. Exact decode attention (exact mode, as decode_attention_exact in attention_exact.hpp): per-row plan, matrix-unit
-// chunks below the row bound T, the 16..79 tail keys in key order, then the merge in key order with the fused gate.
-// Ported kernel for kernel (tqllm_exact_rows_plan, tqllm_attn_exact, _scores, _merge) so a row matches bit for bit.
-[[kernel]] void k_q4d_attn_exact_plan(
-    device const int32_t* PAR [[buffer(0)]],
-    device const int32_t* DEP [[buffer(1)]],
-    device int32_t* PLAN [[buffer(2)]],
-    constant Q4DArgs& p [[buffer(3)]],
-    uint3 j3 [[thread_position_in_threadgroup]],
-    uint3 tg [[threadgroup_position_in_grid]])
-{
-    const uint j = j3.x;
-    const int t = int(tg.y), PW = 82, prefix = p.PRE, n = Q4G_M;
-    if (t >= n) { PLAN[t * PW + int(j)] = 0; return; }
-    const int d = Q4G_TREE ? DEP[t] : t;
-    const int low = prefix + d - 15;
-    const int tv = low > 0 ? (low / 64) * 64 : 0;
-    const int pre = prefix - tv, cnt = pre + d + 1;
-    if (j == 0u) { PLAN[t * PW] = tv; return; }
-    if (j == 1u) { PLAN[t * PW + 1] = cnt; return; }
-    const int k = int(j) - 2;
-    int key = 0;
-    if (k < pre) key = tv + k;
-    else if (k < cnt) {
-        const int want = k - pre;  // the row on t's path at depth want
-        int node = t, nd = d;
-        while (nd > want) { node = Q4G_TREE ? PAR[node] : node - 1; --nd; }
-        key = prefix + node;
-    }
-    PLAN[t * PW + int(j)] = key;
-}
-[[kernel]] void k_q4d_attn_exact(
-    device const bfloat* QB [[buffer(0)]],
-    device const bfloat* K [[buffer(1)]],
-    device const bfloat* V [[buffer(2)]],
-    device const int32_t* PLAN [[buffer(3)]],
-    device float* PO [[buffer(4)]],
-    device float* PM [[buffer(5)]],
-    device float* PL [[buffer(6)]],
-    constant Q4DArgs& p [[buffer(7)]],
-    uint3 tgp [[threadgroup_position_in_grid]],
-    ushort lane [[thread_index_in_simdgroup]],
-    ushort sg [[simdgroup_index_in_threadgroup]])
-{
-    using namespace mpp::tensor_ops;
-    const int GQA = Q4G_GQA, RKH = 16 * GQA, HPT = (GQA % 2 == 0) ? 2 : 1, PW = 82, CH0 = 1024;
-    const int c = int(tgp.y), kh = int(tgp.z) / (GQA / HPT);
-    const int BOUND = p.BOUND, CH = p.CH, NCH = p.NCH, CAP = p.CAP, QMIN = INT_MAX;
-    const int head = int(tgp.z) % (GQA / HPT) * HPT + sg;
-    const short fm = ((lane >> 2) & 4) | ((lane >> 1) & 3), fn = ((((lane >> 2) & 2) | (lane & 1)) * 4);
-    const int r0 = PLAN[fm * PW], r1 = PLAN[(fm + 8) * PW];
-    int c0 = CH0, c1 = CH0;
-    while (c0 * 32 < r0) c0 *= 2;
-    while (c1 * 32 < r1) c1 *= 2;
-    const int t0 = c0 == CH && r0 < QMIN ? r0 : 0, t1 = c1 == CH && r1 < QMIN ? r1 : 0;
-    const float sc = p.attn_scale;
-    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ((device bfloat*)QB + (size_t(kh) * RKH + head * 16) * 256,
-                                                                 dextents<int32_t, 2>(256, 16));
-    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK((device bfloat*)K + size_t(kh) * CAP * 256, dextents<int32_t, 2>(256, CAP));
-    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV((device bfloat*)V + size_t(kh) * CAP * 256, dextents<int32_t, 2>(256, CAP));
-    threadgroup half pbuf[2][16 * 64];
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(pbuf[sg], dextents<int32_t, 2>(64, 16));
-    constexpr auto dS = matmul2d_descriptor(16, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply);
-    constexpr auto dO = matmul2d_descriptor(16, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-    matmul2d<dS, execution_simdgroup> opS;
-    matmul2d<dO, execution_simdgroup> opO;
-    auto v0 = tV.slice(0, 0);
-    auto Oa = opO.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tP)>, metal::remove_addrspace_t<decltype(v0)>, float>();
-    auto Ob = opO.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tP)>, metal::remove_addrspace_t<decltype(v0)>, float>();
-    for (int i = 0; i < 64; i++) {Oa[i] = 0.0f; Ob[i] = 0.0f;}
-    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
-    const int kbeg = c * CH, kend = min(kbeg + CH, BOUND);
-    for (int kt = kbeg; kt < kend; kt += 64) {
-        auto kslice = tK.slice(0, kt);
-        auto S = opS.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tQ)>, metal::remove_addrspace_t<decltype(kslice)>, float>();
-        opS.run(tQ, kslice, S);
-        float s[32];
-        for (int i = 0; i < 32; i++) {
-            const int key = kt + (i >> 3) * 16 + fn + (i & 3);
-            s[i] = key < ((i & 4) ? t1 : t0) ? S[i] * sc : -INFINITY;
-        }
-        float x0 = -INFINITY, x1 = -INFINITY;
-        for (int i = 0; i < 32; i++) {if (i & 4) x1 = max(x1, s[i]); else x0 = max(x0, s[i]);}
-        x0 = max(x0, simd_shuffle_xor(x0, 1)); x0 = max(x0, simd_shuffle_xor(x0, 8));
-        x1 = max(x1, simd_shuffle_xor(x1, 1)); x1 = max(x1, simd_shuffle_xor(x1, 8));
-        const float n0 = max(m0, x0), n1 = max(m1, x1);
-        const float f0 = x0 == -INFINITY ? 1.0f : fast::exp(m0 - n0), f1 = x1 == -INFINITY ? 1.0f : fast::exp(m1 - n1);
-        auto Pc = opS.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tQ)>, metal::remove_addrspace_t<decltype(kslice)>, half>();
-        float y0 = 0.0f, y1 = 0.0f;
-        for (int i = 0; i < 32; i++) {
-            const float pv = s[i] == -INFINITY ? 0.0f : fast::exp(s[i] - ((i & 4) ? n1 : n0));
-            Pc[i] = half(pv);
-            if (i & 4) y1 += pv; else y0 += pv;
-        }
-        y0 += simd_shuffle_xor(y0, 1); y0 += simd_shuffle_xor(y0, 8);
-        y1 += simd_shuffle_xor(y1, 1); y1 += simd_shuffle_xor(y1, 8);
-        if (x0 != -INFINITY) {l0 = l0 * f0 + y0; m0 = n0;}
-        if (x1 != -INFINITY) {l1 = l1 * f1 + y1; m1 = n1;}
-        for (int i = 0; i < 64; i++) {const float f = (i & 4) ? f1 : f0; Oa[i] *= f; Ob[i] *= f;}
-        auto Pin = opO.template get_left_input_cooperative_tensor<half, bfloat, float>(Pc);
-        auto va = tV.slice(0, kt), vb = tV.slice(128, kt);
-        opO.run(Pin, va, Oa);
-        opO.run(Pin, vb, Ob);
-    }
-    const size_t base = (size_t(kh) * NCH + p.C_OFF + c) * RKH + head * 16;
-    for (int g = 0; g < 16; g++) {
-        const int r = fm + (g & 1) * 8, col = (g >> 1) * 16 + fn;
-        *(device float4*)(PO + (base + r) * 256 + col) = float4(Oa[4 * g], Oa[4 * g + 1], Oa[4 * g + 2], Oa[4 * g + 3]);
-        *(device float4*)(PO + (base + r) * 256 + 128 + col) = float4(Ob[4 * g], Ob[4 * g + 1], Ob[4 * g + 2], Ob[4 * g + 3]);
-    }
-    if ((lane & 9) == 0) {PM[base + fm] = m0; PL[base + fm] = l0; PM[base + fm + 8] = m1; PL[base + fm + 8] = l1;}
-}
-[[kernel]] void k_q4d_attn_exact_scores(
-    device const bfloat16_t* QB [[buffer(0)]],
-    device const bfloat16_t* K [[buffer(1)]],
-    device const int32_t* PLAN [[buffer(2)]],
-    device float* TS [[buffer(3)]],
-    constant Q4DArgs& p [[buffer(4)]],
-    uint3 j3 [[thread_position_in_threadgroup]],
-    uint3 tgp [[threadgroup_position_in_grid]])
-{
-    const uint j = j3.x;
-    const uint r = tgp.y, kh = tgp.z;
-    const int RKH = 16 * Q4G_GQA, PW = 82, TAIL = 80;
-    const int t = int(r) & 15, CAP = p.CAP;
-    const size_t o = (size_t(kh) * RKH + r) * TAIL + j;
-    if (int(j) >= PLAN[t * PW + 1]) {TS[o] = -INFINITY; return;}
-    device const bfloat16_t* qr = QB + (size_t(kh) * RKH + r) * 256;
-    device const bfloat16_t* kr = K + (size_t(kh) * CAP + size_t(PLAN[t * PW + 2 + j])) * 256;
-    float sc = 0.0f;
-    for (int d = 0; d < 256; ++d) sc = fma(float(qr[d]), float(kr[d]), sc);
-    TS[o] = sc * p.attn_scale;
-}
-[[kernel]] void k_q4d_attn_exact_merge(  // + qwen4_attn_gate: half(bf16(o * sigmoid(g)))
-    device const float* PO [[buffer(0)]],
-    device const float* PM [[buffer(1)]],
-    device const float* PL [[buffer(2)]],
-    device const float* TS [[buffer(3)]],
-    device const bfloat16_t* V [[buffer(4)]],
-    device const int32_t* PLAN [[buffer(5)]],
-    device const half* ALL [[buffer(6)]],
-    device half* Y [[buffer(7)]],
-    constant Q4DArgs& p [[buffer(8)]],
-    uint3 e3 [[thread_position_in_threadgroup]],
-    uint3 tgp [[threadgroup_position_in_grid]])
-{
-    const uint e = e3.x;
-    const uint r = tgp.y, kh = tgp.z;
-    const int RKH = 16 * Q4G_GQA, PW = 82, TAIL = 80;
-    const int NCH = p.NCH, CAP = p.CAP, N = Q4G_M, t = int(r) & 15, h = int(r) >> 4;
-    if (t >= N) return;
-    float m = -INFINITY, den = 0.0f, acc = 0.0f;
-    for (int c = 0; c < NCH; ++c) {
-        const size_t i = (size_t(kh) * NCH + c) * RKH + r;
-        const float mc = PM[i];
-        if (!(mc > -INFINITY)) continue;
-        const float nm = max(m, mc), a = m == nm ? 1.0f : exp(m - nm), b = mc == nm ? 1.0f : exp(mc - nm);
-        den = den * a + PL[i] * b;
-        acc = acc * a + PO[i * 256 + e] * b;
-        m = nm;
-    }
-    const int count = PLAN[t * PW + 1];
-    device const float* ts = TS + (size_t(kh) * RKH + r) * TAIL;
-    for (int j = 0; j < count; ++j) {
-        const float s = ts[j], nm = max(m, s), a = m == nm ? 1.0f : exp(m - nm), pe = s == nm ? 1.0f : exp(s - nm);
-        const float vv = float(V[(size_t(kh) * CAP + size_t(PLAN[t * PW + 2 + j])) * 256 + e]);
-        den = den * a + pe;
-        acc = acc * a + pe * vv;
-        m = nm;
-    }
-    const float val = den > 0.0f ? float(bfloat16_t(acc / den)) : 0.0f;
-    const uint gh = kh * uint(Q4G_GQA) + uint(h);
-    const uint ALL_S = uint(Q4G_HEADS) * 512u + uint(Q4G_KVH) * 512u;
-    const float gv = float(ALL[size_t(t) * ALL_S + gh * 512u + 256u + e]);
-    const float gated = val * (1.0f / (1.0f + exp(-gv)));
-    Y[size_t(t) * (uint(Q4G_HEADS) * 256u) + gh * 256u + e] = half(float(bfloat16_t(gated)));
 }
 
 // 9. Flash Attention Merge + Fused Q-Gate -> half [M, HEADS * 256]

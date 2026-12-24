@@ -124,10 +124,9 @@ int main() {
            tqllm::exact_conflicts(parse({"--dense-quant", "fp8"}), false, false, no_env).size() == 1,
            "exact + --dense-quant != off");
     expect(!d.kv_unified && parse({"--kv-unified"}).kv_unified && parse({"-kvu"}).kv_unified, "--kv-unified / -kvu");
-    expect(!tqllm::kv_unified_path_error("nonexistent.gguf", true).empty() &&
-           tqllm::kv_unified_path_error("nonexistent.gguf", false).empty() &&
-           tqllm::kv_unified_path_error("model.tqfn", true).empty(),
-           "--kv-unified refused on non-.tqfn models");
+    expect(tqllm::kv_unified_error("muse", false, true).find("muse") != std::string::npos &&
+           tqllm::kv_unified_error("muse", false, false).empty() && tqllm::kv_unified_error("flashnext", true, true).empty(),
+           "--kv-unified: refused only by an engine whose slots cannot share a context");
     std::printf(fail ? "ENGINE_OPTIONS FAIL\n" : "ENGINE_OPTIONS PASS\n");
     return fail ? 1 : 0;
 }

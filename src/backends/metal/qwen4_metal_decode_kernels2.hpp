@@ -962,7 +962,7 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
 {
     const int K = Q4F_K, N = Q4F_N, GS = Q4F_GS, SPLIT = Q4F_SPLIT, XMODE = Q4F_XMODE, OMODE = Q4F_OMODE;
     const int MR = Q4F_RM;
-    const bool TQ4 = Q4F_TQ4 != 0, MXFP4 = Q4F_MXFP4 != 0, H4 = Q4F_MXFP4 == 2;
+    const bool TQ4 = Q4F_TQ4 != 0, MXFP4 = Q4F_MXFP4 != 0, H4 = (Q4F_MXFP4 == 2 || Q4F_MXFP4 == 4), U8S = Q4F_MXFP4 >= 3;
     const int BPT = SPLIT >= 4 ? 1 : 4 / SPLIT, KS = K / SPLIT;
     const uint local = uint(sg) / uint(SPLIT);
     const int split = int(uint(sg) % uint(SPLIT));
@@ -986,14 +986,17 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
 
     const device uint2* wp = W + ((size_t)blk * (K / 16) + split * (KS / 16)) * 32 + lane;
     const device ushort* sp = S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
+    const device uchar* sp8 = (const device uchar*)S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
     const device ushort* bp = Bz + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
     const uint col_base = uint(split * KS) + uint(fn);
     if (valid_blk) {
         for (int g = 0; g < KS / GS; ++g) {
-            const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
-                                  : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
-            const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
-                                  : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
+            const float4 s0 = U8S ? as_type<float4>(uint4(*(const device uchar4*)(sp8 + g * 32 + fn)) << 23)
+                                  : (TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
+                                         : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn)));
+            const float4 s1 = U8S ? as_type<float4>(uint4(*(const device uchar4*)(sp8 + g * 32 + 16 + fn)) << 23)
+                                  : (TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
+                                         : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn)));
             const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
             const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
             const half4 hs0 = H4 ? half4(s0) : half4(0.0h), hs1 = H4 ? half4(s1) : half4(0.0h);
@@ -1103,7 +1106,7 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
     const int K = Q4G_K, N = Q4G_N, GS = Q4G_GS, SPLIT = Q4G_SPLIT, GSPLIT = Q4G_OMODE, MR = Q4G_WMODE;
-    const bool TQ4 = Q4G_TQ4 != 0, MXFP4 = Q4G_MXFP4 != 0;
+    const bool TQ4 = Q4G_TQ4 != 0, MXFP4 = Q4G_MXFP4 != 0, H4 = (Q4G_MXFP4 == 2 || Q4G_MXFP4 == 4), U8S = Q4G_MXFP4 >= 3;
     const int KS = K / (GSPLIT * SPLIT);
     const uint blk = tgid.x, gs = tgid.y;
     const int split = int(gs * uint(SPLIT) + uint(sg));
@@ -1126,15 +1129,19 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
 
     const device uint2* wp = W + ((size_t)blk * (K / 16) + split * (KS / 16)) * 32 + lane;
     const device ushort* sp = S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
+    const device uchar* sp8 = (const device uchar*)S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
     const device ushort* bp = Bz + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
     const size_t xbase = (size_t)fm * uint(K) + uint(fn) + uint(split * KS);
     for (int g = 0; g < KS / GS; ++g) {
-        const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
-                              : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
-        const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
-                              : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
+        const float4 s0 = U8S ? as_type<float4>(uint4(*(const device uchar4*)(sp8 + g * 32 + fn)) << 23)
+                              : (TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
+                                     : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn)));
+        const float4 s1 = U8S ? as_type<float4>(uint4(*(const device uchar4*)(sp8 + g * 32 + 16 + fn)) << 23)
+                              : (TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
+                                     : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn)));
         const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
         const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
+        const half4 hs0 = H4 ? half4(s0) : half4(0.0h), hs1 = H4 ? half4(s1) : half4(0.0h);
         for (short t = 0; t < GS / 16; ++t) {
             const int ks = g * (GS / 16) + t;
             const half4 a0 = fm < rows ? *(const device half4*)(X + xbase + ks * 16) : half4(0.0h);
@@ -1144,185 +1151,9 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
                 for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
             }
             const uint2 w = wp[ks * 32];
-            if (MXFP4) {
-                for (short i = 0; i < 8; ++i) {
-                    cb[i] = half(float(Q4D_MXFP4[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
-                    cb[8 + i] = half(float(Q4D_MXFP4[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
-                }
-            } else if (TQ4) {
-                for (short i = 0; i < 8; ++i) {
-                    cb[i] = half(float(Q4D_TQ4N[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
-                    cb[8 + i] = half(float(Q4D_TQ4N[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
-                }
-            } else {
-                for (short pi = 0; pi < 4; ++pi) {
-                    const uint l0 = (w.x >> (4 * pi)) & 0x000F000Fu, l1 = (w.y >> (4 * pi)) & 0x000F000Fu;
-                    const float2 q0 = float2(as_type<half2>(l0 | 0x64006400u)) - 1024.0f;
-                    const float2 q1 = float2(as_type<half2>(l1 | 0x64006400u)) - 1024.0f;
-                    const half2 v0 = half2(fma(q0, float2(s0[pi]), float2(b0[pi])));
-                    const half2 v1 = half2(fma(q1, float2(s1[pi]), float2(b1[pi])));
-                    cb[pi] = v0.x; cb[pi + 4] = v0.y; cb[8 + pi] = v1.x; cb[12 + pi] = v1.y;
-                }
-            }
-            op.run(ca, cb, cc);
-        }
-    }
-    if (SPLIT > 1) {
-        if (sg != 0u) {
-            threadgroup float* mine = part + ((uint(sg - 1u) * 32u + lane) * uint(MR));
-            for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) mine[i] = cc[MR == 8 && i >= 4 ? i + 4 : i];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg != 0u) return;
-        for (int sp_i = 1; sp_i < SPLIT; ++sp_i) {
-            const threadgroup float* other = part + ((uint(sp_i - 1) * 32u + lane) * uint(MR));
-            for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) {
-                const short j = MR == 8 && i >= 4 ? i + 4 : i;
-                cc[j] = cc[j] + other[i];
-            }
-        }
-    }
-    const uint col0 = blk * 32u + uint(fn);
-    const size_t gs_base = size_t(gs) * size_t(rows) * uint(N);
-    for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) {
-        const short j = MR == 8 && i >= 4 ? i + 4 : i;
-        const short r = fm + ((j & 7) >> 2) * 8;
-        const uint c = col0 + (uint(j) >> 3) * 16u + (uint(j) & 3u);
-        if (r < rows) PART[gs_base + size_t(r) * uint(N) + c] = float(cc[j]);
-    }
-}
-
-// Fused HC combine + RMS norm + grid split-K NAX down+inject (eliminates k_q4d_hc_combine_norm and YN16 DRAM roundtrip).
-// Q4G_OMODE = GSPLIT (multiple of HC), Q4G_SPLIT = TSPLIT (4), Q4G_WMODE = MR (8|16), Q4G_BITS = blk_mode (1=F16, 0=F32).
-[[kernel]] void k_q4d_hc_comb_di_part(
-    device const uint2* W [[buffer(0)]],
-    device const ushort* S [[buffer(1)]],
-    device const ushort* Bz [[buffer(2)]],
-    device const float4* R [[buffer(3)]],
-    device const float* B [[buffer(4)]],
-    device const float* INJ [[buffer(5)]],
-    device const float4* G [[buffer(6)]],
-    device float4* YR [[buffer(7)]],
-    device float4* YN [[buffer(8)]],
-    device float* PART [[buffer(9)]],
-    constant Q4DArgs& p [[buffer(10)]],
-    uint3 tgid [[threadgroup_position_in_grid]],
-    ushort lane [[thread_index_in_simdgroup]],
-    ushort sg [[simdgroup_index_in_threadgroup]])
-{
-    const int K = Q4G_K, N = Q4G_N, GS = Q4G_GS, SPLIT = Q4G_SPLIT, GSPLIT = Q4G_OMODE, MR = Q4G_WMODE;
-    const int HC = Q4G_HC, H = Q4G_H;
-    const bool TQ4 = Q4G_TQ4 != 0, MXFP4 = Q4G_MXFP4 != 0;
-    const int KS = K / (GSPLIT * SPLIT);
-    const uint blk = tgid.x, gs = tgid.y;
-    const uint sub_s = uint(GSPLIT) / uint(HC);
-    const uint stream = gs / sub_s, sub = gs % sub_s;
-    const int split = int(gs * uint(SPLIT) + uint(sg));
-    const int rows = min(int(p.M), MR);
-    const uint h4 = uint(H) >> 2;
-    const uint tid = uint(sg) * 32u + uint(lane);
-    threadgroup float part[3 * 32 * 16];
-    threadgroup float part_ss[32];
-    threadgroup float inv_sh[16];
-    threadgroup float scat_sh[16];
-
-    // Phase 1: bit-exact 64-thread RMS norm per token for this HC stream (2 tokens in parallel across 4 simdgroups).
-    const uint sg_pair = uint(sg) >> 1, sg_sub = uint(sg) & 1u;
-    const uint j0 = sg_sub * 32u + uint(lane);
-    const uint IT = (h4 + 63u) / 64u;
-    for (int base_t = 0; base_t < rows; base_t += 2) {
-        const int t = base_t + int(sg_pair);
-        if (t < rows) {
-            const uint row = uint(t) * uint(HC) + stream;
-            const float scatter = 2.0f / (1.0f + metal::exp(-INJ[row] * 0.25f));
-            const size_t rbase = size_t(row) * h4;
-            const size_t bbase = size_t(t) * h4;
-            float ss = 0.0f;
-            for (uint it = 0u; it < IT; ++it) {
-                const uint j = j0 + it * 64u;
-                if (j < h4) {
-                    const float4 rv = R[rbase + j];
-                    const float4 bv = Q4G_BITS == 1 ? float4(((device const half4*)B)[bbase + j])
-                                                    : ((device const float4*)B)[bbase + j];
-                    const float4 rn = fma(bv, float4(scatter), rv);
-                    ss += dot(rn, rn);
-                }
-            }
-            const float ssum = simd_sum(ss);
-            if (lane == 0u) {
-                part_ss[uint(t) * 2u + sg_sub] = ssum;
-                if (sg_sub == 0u) scat_sh[t] = scatter;
-            }
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < uint(rows)) {
-        const float total = part_ss[tid * 2u] + part_ss[tid * 2u + 1u];
-        inv_sh[tid] = rsqrt(total / float(H) + p.eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // Phase 2: NAX down+inject matmul, computing normed half4 in registers; blk==0 writes YR and YN once.
-    const short qid = lane >> 2;
-    const short fm = (qid & 4) | ((lane >> 1) & 3);
-    const short fn = ((qid & 2) | (lane & 1)) * 4;
-    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
-        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
-    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
-    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
-    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
-    for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
-    if (MR == 8) {
-        for (short i = 4; i < 8; ++i) ca[i] = 0.0h;
-    }
-
-    const device uint2* wp = W + ((size_t)blk * (K / 16) + split * (KS / 16)) * 32 + lane;
-    const device ushort* sp = S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
-    const device ushort* bp = Bz + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
-    const uint col_off = (sub * uint(SPLIT) + uint(sg)) * uint(KS);
-    const device float4* gr = G + size_t(stream) * h4;
-    for (int g = 0; g < KS / GS; ++g) {
-        const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
-                              : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
-        const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
-                              : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
-        const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
-        const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
-        for (short t = 0; t < GS / 16; ++t) {
-            const int ks = g * (GS / 16) + t;
-            const uint c4 = (col_off + uint(ks * 16) + uint(fn)) >> 2;
-            const float4 gv = gr[c4];
-            if (fm < rows) {
-                const uint r0 = uint(fm) * uint(HC) + stream;
-                const float4 rv0 = R[size_t(r0) * h4 + c4];
-                const float4 bv0 = Q4G_BITS == 1 ? float4(((device const half4*)B)[size_t(fm) * h4 + c4])
-                                                 : ((device const float4*)B)[size_t(fm) * h4 + c4];
-                const float4 rn0 = fma(bv0, float4(scat_sh[fm]), rv0);
-                const float4 yn0 = (rn0 * inv_sh[fm]) * gv;
-                if (blk == 0u) { YR[size_t(r0) * h4 + c4] = rn0; YN[size_t(r0) * h4 + c4] = yn0; }
-                const half4 a0 = half4(yn0);
-                for (short i = 0; i < 4; ++i) ca[i] = a0[i];
-            } else {
-                for (short i = 0; i < 4; ++i) ca[i] = 0.0h;
-            }
-            if (MR > 8) {
-                if ((fm + 8) < rows) {
-                    const uint r1 = uint(fm + 8) * uint(HC) + stream;
-                    const float4 rv1 = R[size_t(r1) * h4 + c4];
-                    const float4 bv1 = Q4G_BITS == 1 ? float4(((device const half4*)B)[size_t(fm + 8) * h4 + c4])
-                                                     : ((device const float4*)B)[size_t(fm + 8) * h4 + c4];
-                    const float4 rn1 = fma(bv1, float4(scat_sh[fm + 8]), rv1);
-                    const float4 yn1 = (rn1 * inv_sh[fm + 8]) * gv;
-                    if (blk == 0u) { YR[size_t(r1) * h4 + c4] = rn1; YN[size_t(r1) * h4 + c4] = yn1; }
-                    const half4 a1 = half4(yn1);
-                    for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
-                } else {
-                    for (short i = 0; i < 4; ++i) ca[4 + i] = 0.0h;
-                }
-            }
-            const uint2 w = wp[ks * 32];
-            if (MXFP4) {
+            if (MXFP4 && H4) {
+                q4d_moe_decode_cb_h4(w, hs0, hs1, &cb[0]);
+            } else if (MXFP4) {
                 for (short i = 0; i < 8; ++i) {
                     cb[i] = half(float(Q4D_MXFP4[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
                     cb[8 + i] = half(float(Q4D_MXFP4[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
@@ -1430,16 +1261,21 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
     for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
     if (MR == 8) { for (short i = 4; i < 8; ++i) ca[i] = 0.0h; }
+    const bool H4 = (Q4G_MXFP4 == 2 || Q4G_MXFP4 == 4), U8S = Q4G_MXFP4 >= 3;
     device const uint2* wp = (device const uint2*)W + (size_t(blk) * (uint(K) / 16u)) * 32u + lane;
     device const ushort* sp = S + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
+    device const uchar* sp8 = (device const uchar*)S + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
     device const ushort* bp = Bz + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
     for (int g = 0; g < K / GS; ++g) {
-        const float4 s0 = Q4G_TQ4 ? float4(as_type<half4>(*(device const ushort4*)(sp + g * 32 + fn)))
-                                  : q4d_bf16x4(*(device const ushort4*)(sp + g * 32 + fn));
-        const float4 s1 = Q4G_TQ4 ? float4(as_type<half4>(*(device const ushort4*)(sp + g * 32 + 16 + fn)))
-                                  : q4d_bf16x4(*(device const ushort4*)(sp + g * 32 + 16 + fn));
+        const float4 s0 = U8S ? as_type<float4>(uint4(*(device const uchar4*)(sp8 + g * 32 + fn)) << 23)
+                              : (Q4G_TQ4 ? float4(as_type<half4>(*(device const ushort4*)(sp + g * 32 + fn)))
+                                         : q4d_bf16x4(*(device const ushort4*)(sp + g * 32 + fn)));
+        const float4 s1 = U8S ? as_type<float4>(uint4(*(device const uchar4*)(sp8 + g * 32 + 16 + fn)) << 23)
+                              : (Q4G_TQ4 ? float4(as_type<half4>(*(device const ushort4*)(sp + g * 32 + 16 + fn)))
+                                         : q4d_bf16x4(*(device const ushort4*)(sp + g * 32 + 16 + fn)));
         const float4 b0 = (Q4G_TQ4 || Q4G_MXFP4) ? float4(0.0f) : q4d_bf16x4(*(device const ushort4*)(bp + g * 32 + fn));
         const float4 b1 = (Q4G_TQ4 || Q4G_MXFP4) ? float4(0.0f) : q4d_bf16x4(*(device const ushort4*)(bp + g * 32 + 16 + fn));
+        const half4 hs0 = H4 ? half4(s0) : half4(0.0h), hs1 = H4 ? half4(s1) : half4(0.0h);
         for (short t = 0; t < GS / 16; ++t) {
             const int ks = g * (GS / 16) + t;
             const half4 a0 = fm < N ? *(threadgroup const half4*)(sh.Lsh + fm * K + ks * 16 + fn) : half4(0.0h);
@@ -1449,7 +1285,9 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
                 for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
             }
             const uint2 w = wp[ks * 32];
-            if (Q4G_MXFP4) {
+            if (Q4G_MXFP4 && H4) {
+                q4d_moe_decode_cb_h4(w, hs0, hs1, &cb[0]);
+            } else if (Q4G_MXFP4) {
                 for (short i = 0; i < 8; ++i) {
                     cb[i] = half(float(Q4D_MXFP4[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
                     cb[8 + i] = half(float(Q4D_MXFP4[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
@@ -1504,4 +1342,249 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
         if (p.DF_SLOT >= 0) DF[size_t(r) * uint(Q4G_DF_COLS) + uint(p.DF_SLOT) * uint(H) + col] = bfloat16_t(outv);
     }
 }
+
+// 8b. Exact decode attention (exact mode, as decode_attention_exact in attention_exact.hpp): per-row plan, matrix-unit
+// chunks below the row bound T, the 16..79 tail keys in key order, then the merge in key order with the fused gate.
+// Ported kernel for kernel (tqllm_exact_rows_plan, tqllm_attn_exact, _scores, _merge) so a row matches bit for bit.
+[[kernel]] void k_q4d_attn_exact_plan(
+    device const int32_t* PAR [[buffer(0)]],
+    device const int32_t* DEP [[buffer(1)]],
+    device int32_t* PLAN [[buffer(2)]],
+    constant Q4DArgs& p [[buffer(3)]],
+    uint3 j3 [[thread_position_in_threadgroup]],
+    uint3 tg [[threadgroup_position_in_grid]])
+{
+    const uint j = j3.x;
+    const int t = int(tg.y), PW = 82, prefix = p.PRE, n = Q4G_M;
+    if (t >= n) { PLAN[t * PW + int(j)] = 0; return; }
+    const int d = Q4G_TREE ? DEP[t] : t;
+    const int low = prefix + d - 15;
+    const int tv = low > 0 ? (low / 64) * 64 : 0;
+    const int pre = prefix - tv, cnt = pre + d + 1;
+    if (j == 0u) { PLAN[t * PW] = tv; return; }
+    if (j == 1u) { PLAN[t * PW + 1] = cnt; return; }
+    const int k = int(j) - 2;
+    int key = 0;
+    if (k < pre) key = tv + k;
+    else if (k < cnt) {
+        const int want = k - pre;  // the row on t's path at depth want
+        int node = t, nd = d;
+        while (nd > want) { node = Q4G_TREE ? PAR[node] : node - 1; --nd; }
+        key = prefix + node;
+    }
+    PLAN[t * PW + int(j)] = key;
+}
+[[kernel]] void k_q4d_attn_exact(
+    device const bfloat* QB [[buffer(0)]],
+    device const bfloat* K [[buffer(1)]],
+    device const bfloat* V [[buffer(2)]],
+    device const int32_t* PLAN [[buffer(3)]],
+    device float* PO [[buffer(4)]],
+    device float* PM [[buffer(5)]],
+    device float* PL [[buffer(6)]],
+    constant Q4DArgs& p [[buffer(7)]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    using namespace mpp::tensor_ops;
+    const int GQA = Q4G_GQA, RKH = 16 * GQA, PW = 82, CH0 = 1024;
+    const int c = int(tgp.y), kh = int(tgp.z) / GQA, head = int(tgp.z) % GQA;
+    const int BOUND = p.BOUND, CH = p.CH, NCH = p.NCH, CAP = p.CAP, QMIN = INT_MAX;
+    const short fm = ((lane >> 2) & 4) | ((lane >> 1) & 3), fn = ((((lane >> 2) & 2) | (lane & 1)) * 4);
+    const int r0 = PLAN[fm * PW], r1 = PLAN[(fm + 8) * PW];
+    int c0 = CH0, c1 = CH0;
+    while (c0 * 32 < r0) c0 *= 2;
+    while (c1 * 32 < r1) c1 *= 2;
+    const int t0 = c0 == CH && r0 < QMIN ? r0 : 0, t1 = c1 == CH && r1 < QMIN ? r1 : 0;
+    const float sc = p.attn_scale;
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tQ((device bfloat*)QB + (size_t(kh) * RKH + head * 16) * 256,
+                                                                 dextents<int32_t, 2>(256, 16));
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tK((device bfloat*)K + size_t(kh) * CAP * 256, dextents<int32_t, 2>(256, CAP));
+    tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> tV((device bfloat*)V + size_t(kh) * CAP * 256, dextents<int32_t, 2>(256, CAP));
+    constexpr auto dS = matmul2d_descriptor(16, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto dO = matmul2d_descriptor(16, 128, 64, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroup> opS;
+    matmul2d<dO, execution_simdgroup> opO;
+    const int kbeg = c * CH, kend = min(kbeg + CH, BOUND);
+    const size_t base = (size_t(kh) * NCH + p.C_OFF + c) * RKH + head * 16;
+    auto v0 = tV.slice(sg ? 128 : 0, 0);
+    threadgroup half pbuf[2][16 * 64];
+    threadgroup float fbuf[2][16];
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP0(pbuf[0], dextents<int32_t, 2>(64, 16));
+    auto O = opO.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tP0)>, metal::remove_addrspace_t<decltype(v0)>, float>();
+    for (int i = 0; i < 64; i++) O[i] = 0.0f;
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+    int bi = 0;
+    for (int kt = kbeg; kt < kend; kt += 64, bi ^= 1) {
+        if (sg == 0) {
+            auto kslice = tK.slice(0, kt);
+            auto S = opS.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tQ)>, metal::remove_addrspace_t<decltype(kslice)>, float>();
+            opS.run(tQ, kslice, S);
+            float x0 = -INFINITY, x1 = -INFINITY;
+            for (int i = 0; i < 32; i++) {
+                const int key = kt + (i >> 3) * 16 + fn + (i & 3);
+                const float sv = key < ((i & 4) ? t1 : t0) ? S[i] * sc : -INFINITY;
+                if (i & 4) x1 = max(x1, sv); else x0 = max(x0, sv);
+            }
+            x0 = max(x0, simd_shuffle_xor(x0, 1)); x0 = max(x0, simd_shuffle_xor(x0, 8));
+            x1 = max(x1, simd_shuffle_xor(x1, 1)); x1 = max(x1, simd_shuffle_xor(x1, 8));
+            const float n0 = max(m0, x0), n1 = max(m1, x1);
+            const float f0 = x0 == -INFINITY ? 1.0f : fast::exp(m0 - n0), f1 = x1 == -INFINITY ? 1.0f : fast::exp(m1 - n1);
+            float y0 = 0.0f, y1 = 0.0f;
+            for (int i = 0; i < 32; i += 4) {
+                const bool hi = (i & 4) != 0;
+                const int r = fm + (hi ? 8 : 0), col = (i >> 3) * 16 + fn, thr = hi ? t1 : t0;
+                const float nr = hi ? n1 : n0;
+                float pv[4];
+                for (int j = 0; j < 4; ++j) {
+                    const float sv = (kt + col + j) < thr ? S[i + j] * sc : -INFINITY;
+                    pv[j] = sv == -INFINITY ? 0.0f : fast::exp(sv - nr);
+                    if (hi) y1 += pv[j]; else y0 += pv[j];
+                }
+                *(threadgroup half4*)(pbuf[bi] + r * 64 + col) = half4(half(pv[0]), half(pv[1]), half(pv[2]), half(pv[3]));
+            }
+            y0 += simd_shuffle_xor(y0, 1); y0 += simd_shuffle_xor(y0, 8);
+            y1 += simd_shuffle_xor(y1, 1); y1 += simd_shuffle_xor(y1, 8);
+            if (x0 != -INFINITY) { l0 = l0 * f0 + y0; m0 = n0; }
+            if (x1 != -INFINITY) { l1 = l1 * f1 + y1; m1 = n1; }
+            if ((lane & 9) == 0) { fbuf[bi][fm] = f0; fbuf[bi][fm + 8] = f1; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float f0 = fbuf[bi][fm], f1 = fbuf[bi][fm + 8];
+        for (int i = 0; i < 64; i++) O[i] *= ((i & 4) ? f1 : f0);
+        tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tPb(pbuf[bi], dextents<int32_t, 2>(64, 16));
+        auto vh = tV.slice(sg ? 128 : 0, kt);
+        opO.run(tPb, vh, O);
+    }
+    const int d_off = sg ? 128 : 0;
+    for (int g = 0; g < 16; g++) {
+        const int r = fm + (g & 1) * 8, col = (g >> 1) * 16 + fn;
+        *(device float4*)(PO + (base + r) * 256 + d_off + col) = float4(O[4 * g], O[4 * g + 1], O[4 * g + 2], O[4 * g + 3]);
+    }
+    if (sg == 0 && (lane & 9) == 0) { PM[base + fm] = m0; PL[base + fm] = l0; PM[base + fm + 8] = m1; PL[base + fm + 8] = l1; }
+}
+[[kernel]] void k_q4d_attn_exact_scores(
+    device const bfloat16_t* QB [[buffer(0)]],
+    device const bfloat16_t* K [[buffer(1)]],
+    device const int32_t* PLAN [[buffer(2)]],
+    device float* TS [[buffer(3)]],
+    constant Q4DArgs& p [[buffer(4)]],
+    uint3 j3 [[thread_position_in_threadgroup]],
+    uint3 tgp [[threadgroup_position_in_grid]])
+{
+    const uint j = j3.x, kh = tgp.z;
+    const int RKH = 16 * Q4G_GQA, PW = 82, TAIL = 80, CAP = p.CAP;
+    const int t = int(tgp.y) % Q4G_M, h = int(tgp.y) / Q4G_M;
+    const uint r = uint(h * 16 + t);
+    const size_t o = (size_t(kh) * RKH + r) * TAIL + j;
+    device const bfloat16_t* qr = QB + (size_t(kh) * RKH + r) * 256;
+    threadgroup float qsh[256];
+    for (uint d = j; d < 256u; d += 80u) qsh[d] = float(qr[d]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(j) >= PLAN[t * PW + 1]) { TS[o] = -INFINITY; return; }
+    device const ushort* kr = (device const ushort*)(K + (size_t(kh) * CAP + size_t(PLAN[t * PW + 2 + j])) * 256);
+    float sc = 0.0f;
+    for (int d = 0; d < 256; d += 4) {
+        const float4 kv = q4d_bf16x4(*(device const ushort4*)(kr + d));
+        sc = fma(qsh[d + 0], kv.x, sc); sc = fma(qsh[d + 1], kv.y, sc);
+        sc = fma(qsh[d + 2], kv.z, sc); sc = fma(qsh[d + 3], kv.w, sc);
+    }
+    TS[o] = sc * p.attn_scale;
+}
+[[kernel]] void k_q4d_attn_exact_merge(  // + qwen4_attn_gate: half(bf16(o * sigmoid(g)))
+    device const float* PO [[buffer(0)]],
+    device const float* PM [[buffer(1)]],
+    device const float* PL [[buffer(2)]],
+    device const float* TS [[buffer(3)]],
+    device const bfloat16_t* V [[buffer(4)]],
+    device const int32_t* PLAN [[buffer(5)]],
+    device const half* ALL [[buffer(6)]],
+    device half* Y [[buffer(7)]],
+    constant Q4DArgs& p [[buffer(8)]],
+    uint3 e3 [[thread_position_in_threadgroup]],
+    uint3 tgp [[threadgroup_position_in_grid]])
+{
+    const uint e = e3.x, kh = tgp.z;
+    const int RKH = 16 * Q4G_GQA, PW = 82, TAIL = 80;
+    const int NCH = p.NCH, CAP = p.CAP, N = Q4G_M;
+    const int t = (Q4G_OMODE == 1) ? (int(tgp.y) % N) : (int(tgp.y) & 15);
+    const int h = (Q4G_OMODE == 1) ? (int(tgp.y) / N) : (int(tgp.y) >> 4);
+    const uint r = uint(h * 16 + t);
+    if (t >= N) return;
+    if (Q4G_OMODE == 1 && NCH <= 64) {
+        threadgroup float ca_sh[64], cb_sh[64], ta_sh[80], tp_sh[80], den_sh;
+        threadgroup int key_sh[80];
+        const int count = PLAN[t * PW + 1];
+        device const float* ts = TS + (size_t(kh) * RKH + r) * TAIL;
+        if (e == 0u) {
+            float m = -INFINITY, den = 0.0f;
+            for (int c = 0; c < NCH; ++c) {
+                const size_t i = (size_t(kh) * NCH + c) * RKH + r;
+                const float mc = PM[i];
+                if (!(mc > -INFINITY)) { ca_sh[c] = 1.0f; cb_sh[c] = 0.0f; continue; }
+                const float nm = max(m, mc), a = m == nm ? 1.0f : exp(m - nm), b = mc == nm ? 1.0f : exp(mc - nm);
+                den = den * a + PL[i] * b;
+                ca_sh[c] = a; cb_sh[c] = b; m = nm;
+            }
+            for (int j = 0; j < count; ++j) {
+                const float s = ts[j], nm = max(m, s), a = m == nm ? 1.0f : exp(m - nm), pe = s == nm ? 1.0f : exp(s - nm);
+                den = den * a + pe;
+                ta_sh[j] = a; tp_sh[j] = pe; key_sh[j] = PLAN[t * PW + 2 + j]; m = nm;
+            }
+            den_sh = den;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint e4 = e * 4u;
+        float4 acc = 0.0f;
+        for (int c = 0; c < NCH; ++c) {
+            if (cb_sh[c] == 0.0f) continue;
+            const size_t i = (size_t(kh) * NCH + c) * RKH + r;
+            const float4 pv = *(device const float4*)(PO + i * 256u + e4);
+            acc = acc * ca_sh[c] + pv * cb_sh[c];
+        }
+        device const ushort* V16 = (device const ushort*)V;
+        for (int j = 0; j < count; ++j) {
+            const float4 vv = q4d_bf16x4(*(device const ushort4*)(V16 + (size_t(kh) * CAP + size_t(key_sh[j])) * 256u + e4));
+            acc = acc * ta_sh[j] + vv * tp_sh[j];
+        }
+        const float den = den_sh;
+        const uint gh = kh * uint(Q4G_GQA) + uint(h);
+        const uint ALL_S = uint(Q4G_HEADS) * 512u + uint(Q4G_KVH) * 512u;
+        const float4 gv = float4(*(device const half4*)(ALL + size_t(t) * ALL_S + gh * 512u + 256u + e4));
+        half4 out4;
+        for (int k = 0; k < 4; ++k) {
+            const float val = den > 0.0f ? float(bfloat16_t(acc[k] / den)) : 0.0f;
+            out4[k] = half(float(bfloat16_t(val * (1.0f / (1.0f + exp(-gv[k]))))));
+        }
+        *(device half4*)(Y + size_t(t) * (uint(Q4G_HEADS) * 256u) + gh * 256u + e4) = out4;
+        return;
+    }
+    float m = -INFINITY, den = 0.0f, acc = 0.0f;
+    for (int c = 0; c < NCH; ++c) {
+        const size_t i = (size_t(kh) * NCH + c) * RKH + r;
+        const float mc = PM[i];
+        if (!(mc > -INFINITY)) continue;
+        const float nm = max(m, mc), a = m == nm ? 1.0f : exp(m - nm), b = mc == nm ? 1.0f : exp(mc - nm);
+        den = den * a + PL[i] * b;
+        acc = acc * a + PO[i * 256 + e] * b;
+        m = nm;
+    }
+    const int count = PLAN[t * PW + 1];
+    device const float* ts = TS + (size_t(kh) * RKH + r) * TAIL;
+    for (int j = 0; j < count; ++j) {
+        const float s = ts[j], nm = max(m, s), a = m == nm ? 1.0f : exp(m - nm), pe = s == nm ? 1.0f : exp(s - nm);
+        const float vv = float(V[(size_t(kh) * CAP + size_t(PLAN[t * PW + 2 + j])) * 256 + e]);
+        den = den * a + pe;
+        acc = acc * a + pe * vv;
+        m = nm;
+    }
+    const float val = den > 0.0f ? float(bfloat16_t(acc / den)) : 0.0f;
+    const uint gh = kh * uint(Q4G_GQA) + uint(h);
+    const uint ALL_S = uint(Q4G_HEADS) * 512u + uint(Q4G_KVH) * 512u;
+    const float gv = float(ALL[size_t(t) * ALL_S + gh * 512u + 256u + e]);
+    const float gated = val * (1.0f / (1.0f + exp(-gv)));
+    Y[size_t(t) * (uint(Q4G_HEADS) * 256u) + gh * 256u + e] = half(float(bfloat16_t(gated)));
+}
+
 )METAL";

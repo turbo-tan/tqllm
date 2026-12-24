@@ -15,6 +15,7 @@ struct EngineEntry {
     std::unique_ptr<Engine> (*make)(const std::string & model, const std::string & tokenizer, uint32_t context, int slots,
                                     const EngineOptions & options) = nullptr;
     bool exact_path = true;  // false: no exact path yet (with --exact on it warns and runs its own path)
+    bool shared_context = false;  // true: the slots can share one context budget (--kv-unified)
 };
 void register_engine(EngineEntry entry);           // an entry with the same name replaces the earlier one
 const std::vector<EngineEntry> & engines();        // registers the built-in engines on first use

@@ -1059,7 +1059,8 @@ static void test_q4d_mxfp4_half_scale_guard() {
         auto q = mx::quantize(mx::astype(mx::array(wv.data(), {rows, cols}, mx::float32), mx::bfloat16), g, 4, "mxfp4");
         mx::eval(q);
         Qwen4Matrix m{q[0], q[1], std::nullopt, g, 4, "mxfp4", std::nullopt};
-        if (rows % 32 == 0) m.nax = nax_mxfp4_from_quantized(q[0], q[1]);
+        m.nax = (rows % 32 == 0) ? nax_mxfp4_from_quantized(q[0], q[1])
+                                 : nax_mxfp4_from_quantized_padded(q[0], q[1], 32);
         if (m.nax) mx::eval(m.nax->words, m.nax->scales, m.nax->biases);
         return m;
     };
@@ -1086,8 +1087,8 @@ static void test_q4d_mxfp4_half_scale_guard() {
         return r;
     };
 
-    auto di_m = q4t_mk_q4(hc_low + hc, K, 64, 0.31f, true);
-    auto up_m = q4t_mk_q4(K, hc_low, 64, 0.71f, false);
+    auto di_m = mk_mx(hc_low + hc, K, 0.31f);
+    auto up_m = mk_mx(K, hc_low, 0.71f);
     auto qkv_m = mk_mx((2 * heads + 2 * kvheads) * hd, H, 1.11f);
     auto o_m = mk_mx(H, heads * hd, 1.51f);
     auto rsh_m = q4t_mk_q4(E + 1, H, 64, 1.91f, true);
@@ -1106,11 +1107,14 @@ static void test_q4d_mxfp4_half_scale_guard() {
         sp.experts = E; sp.topk = topk; sp.ff_exp = ff; sp.ff_sh = ff; sp.vocab = V;
         sp.dflash_layers = {0}; sp.out_hc_norm = ones_hc;
         sp.out_hc_down = q4d_mat_from(di_m, false); sp.out_hc_up = q4d_mat_from(up_m, false);
+        sp.out_hc_down_nax = q4d_mat_from(di_m, true); sp.out_hc_up_nax = q4d_mat_from(up_m, true);
         sp.lm_head = q4d_mat_from(lm_m, true);
         Q4DecodeLayerSpec ls{};
         ls.full_attn = true; ls.hc_attn_norm = ones_hc; ls.hc_ffn_norm = ones_hc;
         ls.hc_attn_di = q4d_mat_from(di_m, false); ls.hc_attn_up = q4d_mat_from(up_m, false);
         ls.hc_ffn_di = ls.hc_attn_di; ls.hc_ffn_up = ls.hc_attn_up;
+        ls.hc_attn_di_nax = q4d_mat_from(di_m, true); ls.hc_attn_up_nax = q4d_mat_from(up_m, true);
+        ls.hc_ffn_di_nax = ls.hc_attn_di_nax; ls.hc_ffn_up_nax = ls.hc_attn_up_nax;
         ls.attn_qkv = q4d_mat_from(qkv_m, true); ls.attn_o = q4d_mat_from(o_m, true);
         ls.attn_q_norm = ones_hd; ls.attn_k_norm = ones_hd;
         ls.router_sh = q4d_mat_from(rsh_m, false);
@@ -1126,6 +1130,17 @@ static void test_q4d_mxfp4_half_scale_guard() {
     auto sp_h4 = make_spec(0);
     const auto [ok_cnt, tot_cnt] = q4d_mark_half_safe_scales(sp_h4);
     check(ok_cnt == tot_cnt && tot_cnt > 0, "h4_mark_all_in_range");
+    check(sp_h4.lm_head.u8_scales && sp_h4.layer_specs[0].hc_attn_di_nax.u8_scales &&
+          sp_h4.layer_specs[0].hc_attn_up_nax.u8_scales && sp_h4.layer_specs[0].attn_qkv.u8_scales,
+          "u8_scales_packed_on_all_mxfp4_nax");
+
+    {
+        uint16_t bad_bf16[4] = {0x3F80u, 0x3F81u, 0x0000u, 0x4000u};
+        auto bad_arr = mx::array(bad_bf16, {4}, mx::uint16);
+        auto ok_u8 = q4d_mxfp4_u8_safe_expr(bad_arr);
+        mx::eval(ok_u8);
+        check(!ok_u8.item<bool>(), "u8_scales_rejects_non_e8m0");
+    }
 
     auto sp_oor_sub = make_spec(104);
     q4d_mark_half_safe_scales(sp_oor_sub);
@@ -1138,28 +1153,37 @@ static void test_q4d_mxfp4_half_scale_guard() {
 
     Qwen4MetalDecodeRunner r_f32(std::move(sp_f32));
     Qwen4MetalDecodeRunner r_h4(std::move(sp_h4));
-    std::vector<float> xv(size_t(4) * hc * H);
-    for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.027f * float(i)) * 0.4f;
-    auto x = mx::array(xv.data(), {4, hc, H}, mx::float32);
-    mx::eval(x);
-    auto run_one = [&](Qwen4MetalDecodeRunner& r) {
-        auto kc = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16), vc = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
-        mx::eval(kc, vc);
-        Q4DecodeStateSlot slot{};
-        slot.k_cache = {&kc}; slot.v_cache = {&vc};
-        slot.qsa_index = {nullptr}; slot.qsa_blocks = {nullptr};
-        slot.qsa_made = {0}; slot.qsa_want = {0}; slot.qsa_sparse = {0};
-        slot.gdn_conv = {nullptr}; slot.gdn_state = {nullptr}; slot.gdn_pending = {nullptr};
-        slot.head_outside = false;
-        r.prepare_state_buffers(slot, 16);
-        auto fo = r.forward(x, slot, 0, nullptr, nullptr, nullptr, true, true, false);
-        mx::eval(fo.logits);
-        return fo.logits;
-    };
-    auto y_f32 = run_one(r_f32);
-    auto y_h4 = run_one(r_h4);
-    auto diff = mx::max(mx::abs(mx::subtract(y_f32, y_h4)));
-    mx::eval(diff);
-    std::printf("mxfp4_half_scale_guard: ok=%d/%d max_diff=%.6f\n", ok_cnt, tot_cnt, diff.item<float>());
-    check(diff.item<float>() == 0.0f, "h4_mxfp4_bit_exact");
+    for (int m : {1, 4, 8, 16}) {
+        std::vector<float> xv(size_t(m) * hc * H);
+        for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.027f * float(i) + 0.13f * float(m)) * 0.4f;
+        auto x = mx::array(xv.data(), {m, hc, H}, mx::float32);
+        mx::eval(x);
+        for (int kv_pre : {0, 200}) {
+            auto run_one = [&](Qwen4MetalDecodeRunner& r, bool exact_attn) {
+                std::vector<float> kv_init(size_t(kvheads) * 256 * hd);
+                for (size_t i = 0; i < kv_init.size(); ++i) kv_init[i] = std::cos(0.019f * float(i)) * 0.25f;
+                auto kc = mx::astype(mx::array(kv_init.data(), {1, kvheads, 256, hd}, mx::float32), mx::bfloat16);
+                auto vc = mx::astype(mx::array(kv_init.data(), {1, kvheads, 256, hd}, mx::float32), mx::bfloat16);
+                mx::eval(kc, vc);
+                Q4DecodeStateSlot slot{};
+                slot.k_cache = {&kc}; slot.v_cache = {&vc};
+                slot.qsa_index = {nullptr}; slot.qsa_blocks = {nullptr};
+                slot.qsa_made = {0}; slot.qsa_want = {0}; slot.qsa_sparse = {0};
+                slot.gdn_conv = {nullptr}; slot.gdn_state = {nullptr}; slot.gdn_pending = {nullptr};
+                slot.head_outside = false;
+                slot.exact_attention = exact_attn;
+                r.prepare_state_buffers(slot, 16);
+                auto fo = r.forward(x, slot, kv_pre, nullptr, nullptr, nullptr, true, true, false);
+                mx::eval(fo.logits);
+                return fo.logits;
+            };
+            auto y_f32 = run_one(r_f32, true);
+            auto y_h4 = run_one(r_h4, true);
+            auto diff = mx::max(mx::abs(mx::subtract(y_f32, y_h4)));
+            mx::eval(diff);
+            if (m == 4 && kv_pre == 200)
+                std::printf("mxfp4_half_scale_guard: ok=%d/%d m=%d pre=%d max_diff=%.6f\n", ok_cnt, tot_cnt, m, kv_pre, diff.item<float>());
+            check(diff.item<float>() == 0.0f, "h4_u8_exact_attn_bit_exact");
+        }
+    }
 }
