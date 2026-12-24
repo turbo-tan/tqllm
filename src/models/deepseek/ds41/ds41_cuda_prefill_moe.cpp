@@ -219,47 +219,76 @@ void exec_prefill_loaded_lot(Ds41Cuda &e, int local_layer, float limit, const __
     };
     const int gu_min = std::max(cublas_min_toks(g, 0, F, H), cublas_min_toks(u, 1, F, H));
     const int dn_min = cublas_min_toks(dm, 2, H, F);
+    const size_t fh_aligned = (size_t(F) * size_t(H) + 127u) & ~size_t(127u);
+    const bool can_pre_dq_all = gu_min < INT_MAX && dn_min < INT_MAX && fh_aligned <= e.dequant_half_elems / 3u;
 
     bool first_slice = true;
     auto run_lot_slice = [&](const GatheredSlice &slice) {
         const int cap = slice.cap, a_batch = slice.rows;
         const auto &slot_spans = slice.spans;
+        // When a single heavy expert spans multiple `pf.batch_cap` slices and all 3 projections fit in
+        // `e.dequant_half`, dequantize (g, u, dm) once on its first slice (`begin == 0`) and reuse them.
+        const size_t solo_total =
+            (slot_spans.size() == 1) ? buckets[size_t(slot_spans[0].expert)].size() : 0u;
+        const bool use_pre_dq = can_pre_dq_all && solo_total > size_t(pf.batch_cap) &&
+                                solo_total >= size_t(std::max(gu_min, dn_min));
         std::vector<uint8_t> is_gu_fast(slot_spans.size(), 0), is_dn_fast(slot_spans.size(), 0);
         bool has_gu_fast = false, has_gu_rem = false, has_dn_fast = false, has_dn_rem = false;
         for (size_t i = 0; i < slot_spans.size(); ++i) {
             const int c = slot_spans[i].count();
-            if (c >= gu_min) { is_gu_fast[i] = 1; has_gu_fast = true; }
+            if (use_pre_dq || c >= gu_min) { is_gu_fast[i] = 1; has_gu_fast = true; }
             else has_gu_rem = true;
-            if (c >= dn_min) { is_dn_fast[i] = 1; has_dn_fast = true; }
+            if (use_pre_dq || c >= dn_min) { is_dn_fast[i] = 1; has_dn_fast = true; }
             else has_dn_rem = true;
         }
 
-        const size_t group_ints = size_t(cur_slots_bank) * size_t(cap);
+        const bool need_grouped = has_gu_rem || has_dn_rem;
         const int buf = int(slice_seq++ & 1u);
-        const size_t need_ints = size_t(cur_slots_bank) + GatheredLists::ints(cur_slots_bank, slice);
-        int *meta = pf.meta[buf].take(need_ints, "deepseek41: prefill metadata");
-        pf.ensure_groups(buf, group_ints);
-        const GatheredLists h(meta + cur_slots_bank, cur_slots_bank, slice, buckets, K);
-        int *h_counts_gu = meta, *h_counts_dn = h.counts;  // without the experts that go through cuBLAS
-        std::memcpy(h_counts_gu, h.counts, size_t(cur_slots_bank) * sizeof(int));
-        for (size_t i = 0; i < slot_spans.size(); ++i) {
-            if (is_gu_fast[i]) h_counts_gu[slot_spans[i].slot] = 0;
-            if (is_dn_fast[i]) h_counts_dn[slot_spans[i].slot] = 0;
+        int *h_counts_gu = nullptr, *h_counts_dn = nullptr;
+        int *h_groups = nullptr, *h_tok = nullptr, *h_asg = nullptr;
+        const size_t group_ints = need_grouped ? size_t(cur_slots_bank) * size_t(cap) : 0u;
+        if (need_grouped) {
+            const size_t need_ints = size_t(cur_slots_bank) + GatheredLists::ints(cur_slots_bank, slice);
+            int *meta = pf.meta[buf].take(need_ints, "deepseek41: prefill metadata");
+            pf.ensure_groups(buf, group_ints);
+            const GatheredLists h(meta + cur_slots_bank, cur_slots_bank, slice, buckets, K);
+            h_counts_gu = meta;
+            h_counts_dn = h.counts;  // without the experts that go through cuBLAS
+            h_groups = h.groups;
+            h_tok = h.token;
+            h_asg = h.assignment;
+            std::memcpy(h_counts_gu, h.counts, size_t(cur_slots_bank) * sizeof(int));
+            for (size_t i = 0; i < slot_spans.size(); ++i) {
+                if (is_gu_fast[i]) h_counts_gu[slot_spans[i].slot] = 0;
+                if (is_dn_fast[i]) h_counts_dn[slot_spans[i].slot] = 0;
+            }
+        } else {
+            int *meta = pf.meta[buf].take(2u * size_t(a_batch), "deepseek41: prefill metadata");
+            h_tok = meta;
+            h_asg = meta + a_batch;
+            for (const auto &sp : slot_spans) {
+                const int *from = buckets[size_t(sp.expert)].data() + sp.begin;
+                const int cnt = sp.count();
+                for (int j = 0; j < cnt; ++j) {
+                    h_tok[sp.at + j] = from[j] / K;
+                    h_asg[sp.at + j] = from[j];
+                }
+            }
         }
 
         // On transient scratch waves, bank_miss_stream carries Wave N+1's H2D copy; upload tiny slice
         // metadata on e.s() so Wave N's GPU compute does not serialize behind Wave N+1's weight copy.
         cudaStream_t m_s = (!transient_scratch && e.bank_miss_stream) ? e.bank_miss_stream : e.s();
-        if (has_gu_rem || has_dn_rem) {
+        if (need_grouped) {
             const int *init_counts = has_gu_rem ? h_counts_gu : h_counts_dn;
             ds41_check(cudaMemcpyAsync(pf.d_counts[buf], init_counts, size_t(cur_slots_bank) * sizeof(int),
                                        cudaMemcpyHostToDevice, m_s), "uploading expert counts");
-            ds41_check(cudaMemcpyAsync(pf.d_groups[buf], h.groups, group_ints * sizeof(int),
+            ds41_check(cudaMemcpyAsync(pf.d_groups[buf], h_groups, group_ints * sizeof(int),
                                        cudaMemcpyHostToDevice, m_s), "uploading expert groups");
         }
-        ds41_check(cudaMemcpyAsync(pf.d_tok_of[buf], h.token, size_t(a_batch) * sizeof(int),
+        ds41_check(cudaMemcpyAsync(pf.d_tok_of[buf], h_tok, size_t(a_batch) * sizeof(int),
                                   cudaMemcpyHostToDevice, m_s), "uploading expert token map");
-        ds41_check(cudaMemcpyAsync(pf.d_asg_of[buf], h.assignment, size_t(a_batch) * sizeof(int),
+        ds41_check(cudaMemcpyAsync(pf.d_asg_of[buf], h_asg, size_t(a_batch) * sizeof(int),
                                   cudaMemcpyHostToDevice, m_s), "uploading expert assignment map");
         if (m_s != e.s()) {
             pf.meta_done[buf].record(m_s, "deepseek41: prefill metadata upload");
@@ -272,8 +301,7 @@ void exec_prefill_loaded_lot(Ds41Cuda &e, int local_layer, float limit, const __
         ds41_gather_rows_h(src_xh, pf.d_tok_of[buf], pf.batch_xh, a_batch, H, e.s());
         e.lap(Ds41Prof::load);
 
-        auto run_cublas_slot = [&](const Mat &m, int piece_idx, int rows, int cols, int z,
-                                   const __half *x_in, __half *y_out, int cnt) {
+        auto dequant_slot = [&](const Mat &m, int piece_idx, int rows, int cols, int z, __half *dst) {
             Mat slot_m = m;
             slot_m.rows = rows;
             slot_m.cols = cols;
@@ -281,12 +309,28 @@ void exec_prefill_loaded_lot(Ds41Cuda &e, int local_layer, float limit, const __
             slot_m.aux = lay.piece[2 * piece_idx + 1]
                              ? static_cast<const uint8_t *>(m.aux) + size_t(z) * lay.piece[2 * piece_idx + 1]
                              : nullptr;
+            m.fmt->dequant_h(slot_m, dst, e.s());
+        };
+        if (use_pre_dq && slot_spans[0].begin == 0) {
+            const int z = slot_spans[0].slot;
             e.dequant_owner = nullptr;
-            m.fmt->dequant_h(slot_m, e.dequant_half, e.s());
+            dequant_slot(g, 0, F, H, z, e.dequant_half);
+            dequant_slot(u, 1, F, H, z, e.dequant_half + fh_aligned);
+            dequant_slot(dm, 2, H, F, z, e.dequant_half + 2u * fh_aligned);
+        }
+        auto run_cublas_slot = [&](const Mat &m, int piece_idx, int rows, int cols, int z,
+                                   const __half *x_in, __half *y_out, int cnt) {
+            const __half *w_dq = e.dequant_half;
+            if (use_pre_dq) {
+                w_dq += size_t(piece_idx) * fh_aligned;
+            } else {
+                e.dequant_owner = nullptr;
+                dequant_slot(m, piece_idx, rows, cols, z, e.dequant_half);
+            }
             const float one = 1.f, zero = 0.f;
             const cublasStatus_t st = cublasGemmEx(
                 e.blas.get(), CUBLAS_OP_T, CUBLAS_OP_N, rows, cnt, cols, &one,
-                e.dequant_half, CUDA_R_16F, cols, x_in, CUDA_R_16F, cols, &zero,
+                w_dq, CUDA_R_16F, cols, x_in, CUDA_R_16F, cols, &zero,
                 y_out, CUDA_R_16F, rows, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             if (st != CUBLAS_STATUS_SUCCESS)
                 throw std::runtime_error("deepseek41: expert cuBLAS GEMM failed with status " + std::to_string(st));
