@@ -974,18 +974,21 @@ void Ds41Cuda::moe(const Ds41Layer &w, int layer, int pos, int n, bool is_prefil
         }
         const auto g = bank->gate(), u = bank->up(), d = bank->down();
         if (any_hit && any_miss && pinned_dmap && verify_dmap &&
-            size_t(count) <= size_t(std::max(chunk, kDs41VerifyMax))) {
+            size_t(first + count) <= size_t(std::max(chunk, kDs41VerifyMax))) {
             // Launch resident hit expert matvecs immediately while async direct-I/O + repack + H2D fill misses.
+            // Each wave has its own part of the maps: the upload of an earlier wave may still be waiting on the stream.
+            int *host_map = pinned_dmap + 2u * size_t(first) * size_t(K);
+            int *wave_map = verify_dmap + 2u * size_t(first) * size_t(K);
             for (size_t a = 0; a < wave_asg; ++a) {
-                pinned_dmap[a] = missed[a] ? -1 : slots[a];
-                pinned_dmap[wave_asg + a] = missed[a] ? slots[a] : -1;
+                host_map[a] = missed[a] ? -1 : slots[a];
+                host_map[wave_asg + a] = missed[a] ? slots[a] : -1;
             }
-            ds41_check(cudaMemcpyAsync(verify_dmap, pinned_dmap, 2u * wave_asg * sizeof(int),
+            ds41_check(cudaMemcpyAsync(wave_map, host_map, 2u * wave_asg * sizeof(int),
                                       cudaMemcpyHostToDevice, s()), "uploading split prefill wave slot IDs");
-            project_experts(g, u, d, expert_input + size_t(first) * H, verify_dmap, count, K, limit, down_b);
+            project_experts(g, u, d, expert_input + size_t(first) * H, wave_map, count, K, limit, down_b);
             bank->wait_misses();
             lap(Ds41Prof::load);
-            project_experts(g, u, d, expert_input + size_t(first) * H, verify_dmap + wave_asg, count, K, limit, down_b);
+            project_experts(g, u, d, expert_input + size_t(first) * H, wave_map + wave_asg, count, K, limit, down_b);
         } else {
             std::copy(slots.begin(), slots.end(), host_slots.begin() + first * K);
             int *wave_ids = expert_ids + first * K;
