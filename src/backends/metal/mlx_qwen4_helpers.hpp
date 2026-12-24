@@ -11,8 +11,11 @@
 #include "q6.hpp"
 #include "q8.hpp"
 #include <mlx/mlx.h>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <vector>
 #include <stdexcept>
@@ -43,20 +46,60 @@ struct LayerWeights {
     std::optional<NaxAffine> router_sh_nax, gdn_ab_nax;
 };
 
-// the next prefill chunk's PLE rows, read into the host table's row cache on a host thread while the GPU runs this
-// chunk (the gather at layer 1 then finds them cached: same rows, same bits)
+// Prefetches PLE rows into the host table's row cache on a persistent worker thread while the GPU runs earlier work.
 struct PlePrefetch {
     std::vector<int32_t> next;  // the next chunk's tokens, set by the caller before forward()
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
     std::thread thread;
+    const HostMlxRowTable* table = nullptr;
+    std::vector<int32_t> pending;
+    bool busy = false, stop = false;
     PlePrefetch() = default;
     PlePrefetch(const PlePrefetch&) = delete;
     PlePrefetch& operator=(const PlePrefetch&) = delete;
-    ~PlePrefetch() { join(); }
-    void join() { if (thread.joinable()) thread.join(); }
-    void launch(const HostMlxRowTable& table, std::vector<int32_t> ids) {
+    ~PlePrefetch() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_one();
+        if (thread.joinable()) thread.join();
+    }
+    void join() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [this]() { return !busy; });
+    }
+    void launch(const HostMlxRowTable& tbl, std::vector<int32_t> ids) {
         join();
-        table.ensure_cache();
-        thread = std::thread([&table, ids = std::move(ids)]() mutable { table.prefetch(std::move(ids)); });
+        if (ids.empty()) return;
+        tbl.ensure_cache();
+        std::lock_guard<std::mutex> lk(mu);
+        if (!thread.joinable()) {
+            thread = std::thread([this]() {
+                while (true) {
+                    const HostMlxRowTable* t = nullptr;
+                    std::vector<int32_t> work;
+                    {
+                        std::unique_lock<std::mutex> ul(mu);
+                        cv_work.wait(ul, [this]() { return stop || busy; });
+                        if (stop) return;
+                        t = table;
+                        work = std::move(pending);
+                    }
+                    if (t && !work.empty()) t->prefetch(std::move(work));
+                    {
+                        std::lock_guard<std::mutex> gl(mu);
+                        busy = false;
+                    }
+                    cv_done.notify_all();
+                }
+            });
+        }
+        table = &tbl;
+        pending = std::move(ids);
+        busy = true;
+        cv_work.notify_one();
     }
 };
 
@@ -77,19 +120,62 @@ struct PleWeights {
           norm_key(std::move(nk)), norm_query(std::move(nq)), norm_conv(std::move(nc)), conv1d(std::move(cv)) {}
 };
 
+// Read-only mirror of PleTokenHistory::append_tree so PLE rows can be prefetched the moment the draft tree is planned.
+inline std::vector<int32_t> ple_peek_tree(const PleHashConfig& cfg, const std::vector<int32_t>& hist,
+                                          std::span<const uint32_t> tokens, std::span<const int32_t> parents) {
+    std::vector<int32_t> result;
+    if (tokens.empty() || tokens.size() != parents.size()) return result;
+    result.reserve(tokens.size() * cfg.offsets.size());
+    std::vector<uint64_t> context(size_t(cfg.ngram), uint64_t(cfg.eos));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        std::fill(context.begin(), context.end(), uint64_t(cfg.eos));
+        context[0] = uint64_t(tokens[i]);
+        int a = int(i), past = 0;
+        for (int back = 1; back < cfg.ngram; ++back) {
+            int32_t prior = cfg.eos;
+            if (a >= 0) {
+                a = parents[size_t(a)];
+                if (a >= 0) prior = int32_t(tokens[size_t(a)]);
+            }
+            if (a < 0) {
+                ++past;
+                if (size_t(past) > hist.size()) break;
+                prior = hist[hist.size() - size_t(past)];
+            }
+            if (prior == cfg.eos) break;
+            context[size_t(back)] = uint64_t(prior);
+        }
+        uint64_t hash = context[0] * cfg.multipliers[0];
+        for (int length = 2; length <= cfg.ngram; ++length) {
+            hash ^= context[size_t(length - 1)] * cfg.multipliers[size_t(length - 1)];
+            for (int g = 0; g < cfg.heads_per_ngram; ++g) {
+                const size_t head = size_t((length - 2) * cfg.heads_per_ngram + g);
+                result.push_back(int32_t(hash % cfg.vocab_sizes[head] + cfg.offsets[head]));
+            }
+        }
+    }
+    return result;
+}
+
 // Default --qsa-from of this model: decode rows attend sparsely once this many keys precede them. The model is trained with
 // sparse attention, so past the 2,048 picked keys a dense row is the approximation (KL against mlx-lm, decode rows, dense ->
 // sparse: 0.0205 -> 0.0159 at 6K, 0.0406 -> 0.0258 at 10K, 0.0139 -> 0.0040 at 20K; the same at 3.5K).
 constexpr int kQwen4QsaFrom = 4096;
 
+struct PendingGdnReplay {
+    mlx::core::array conv_prev{0.0f}, conv_rows{0.0f}, keys{0.0f}, decay{0.0f}, deltas{0.0f}, state_before{0.0f};
+    std::vector<int32_t> rows;
+};
+
 struct Cache {
     std::optional<mlx::core::array> conv, state, ple_conv;
+    std::optional<PendingGdnReplay> pending;
     int kv_len = 0;
     int qsa_blocks = 0;
 };
 
 struct PrefixTape {
-    std::optional<mlx::core::array> conv_inputs, conv_prev, conv_rows, states, keys, decay, deltas;
+    std::optional<mlx::core::array> conv_inputs, conv_prev, conv_rows, states, keys, decay, deltas, state_before;
     std::optional<mlx::core::array> ple_prev, ple_rows;
 };
 

@@ -58,6 +58,12 @@ struct Q4DArgs {
     int32_t pad[1];
 };
 
+struct Q4GdnReplayArgs {
+    uint32_t count;
+    uint32_t pad[3];
+    int32_t rows[32];
+};
+
 // Per-dispatch specialisation: the host compiles every kernel with these function constants set to the dispatch's
 // Q4DArgs values (Impl::pso), as MLX compiles its kernels with template constants: constant loop bounds and folded
 // branches, same operations in the same order. An undefined constant (M when not specialised) reads Q4DArgs.
@@ -1063,7 +1069,9 @@ constant int Q4F_RM [[function_constant(8)]];
     }
 }
 
-// 6. GDN Fused Step (1 <= M <= 16, INP_FP16=1, ABF=1, SIG_GATE=1, STATE_MODE=0 F32)
+// 6. GDN Fused Step (1 <= M <= 16, INP_FP16=1, ABF=1, SIG_GATE=1, STATE_MODE=0 F32).
+// When Q4G_OMODE != 0: replays rp.count accepted rows from prev/p_conv_rows + initial/p_keys/p_decay/p_deltas in
+// registers before running the M new rows (eliminates q4d_accept_step GDN read + encoder, bit-exact).
 [[kernel]] void k_q4d_gdn_step_fused(
     device const float* prev [[buffer(0)]],
     device const float* rows [[buffer(1)]],
@@ -1083,6 +1091,11 @@ constant int Q4F_RM [[function_constant(8)]];
     device float* decay [[buffer(15)]],
     device float* conv_rows [[buffer(16)]],
     constant Q4DArgs& p [[buffer(17)]],
+    device const float* p_conv_rows [[buffer(18)]],
+    device const float* p_keys [[buffer(19)]],
+    device const float* p_decay [[buffer(20)]],
+    device const float* p_deltas [[buffer(21)]],
+    constant Q4GdnReplayArgs& rp [[buffer(22)]],
     threadgroup float* tgm [[threadgroup(0)]],
     uint tid [[thread_position_in_threadgroup]],
     uint head [[threadgroup_position_in_grid]],
@@ -1117,7 +1130,18 @@ constant int Q4F_RM [[function_constant(8)]];
             }
             for (uint tap = 0u; tap < 4u; ++tap) {
                 const uint r = taps[tap];
-                sum = sum + (r < 3u ? prev[r * WIDTH + col] : rows[(r - 3u) * RS + col]) * weights[col * 4u + tap];
+                float rv;
+                if (r < 3u) {
+                    if (Q4G_OMODE) {
+                        const uint ppos = rp.count + r;
+                        rv = ppos < 3u ? prev[ppos * WIDTH + col] : p_conv_rows[uint(rp.rows[ppos - 3u]) * WIDTH + col];
+                    } else {
+                        rv = prev[r * WIDTH + col];
+                    }
+                } else {
+                    rv = rows[(r - 3u) * RS + col];
+                }
+                sum = sum + rv * weights[col * 4u + tap];
             }
             const float rounded = float(bfloat16_t(sum));
             const float gate = 1.0f / (1.0f + exp(-rounded));
@@ -1196,6 +1220,26 @@ constant int Q4F_RM [[function_constant(8)]];
                 s[j * 4u + 0u] = v.x; s[j * 4u + 1u] = v.y; s[j * 4u + 2u] = v.z; s[j * 4u + 3u] = v.w;
             }
         }
+        if (Q4G_OMODE) {
+            for (uint rt = 0u; rt < rp.count; ++rt) {
+                const uint rsrc = uint(rp.rows[rt]);
+                const float rd = p_decay[rsrc * uint(Q4G_VH) + head];
+                const float rdelta = p_deltas[(rsrc * uint(Q4G_VH) + head) * 128u + row];
+                device const float4* rk4 = (device const float4*)(p_keys + (rsrc * uint(Q4G_KH) + khead) * 128u + sub * 16u);
+                for (uint j = 0u; j < 4u; ++j) {
+                    const float4 kv = rk4[j];
+                    const float4 cur_s = float4(s[j * 4u + 0u], s[j * 4u + 1u], s[j * 4u + 2u], s[j * 4u + 3u]) * rd;
+                    s[j * 4u + 0u] = cur_s.x + kv.x * rdelta;
+                    s[j * 4u + 1u] = cur_s.y + kv.y * rdelta;
+                    s[j * 4u + 2u] = cur_s.z + kv.z * rdelta;
+                    s[j * 4u + 3u] = cur_s.w + kv.w * rdelta;
+                }
+            }
+            if (Q4G_CAPTURE) {
+                device float4* dst = (device float4*)(state + (head * 128u + row) * 128u + sub * 16u);
+                for (uint j = 0u; j < 4u; ++j) dst[j] = float4(s[j * 4u + 0u], s[j * 4u + 1u], s[j * 4u + 2u], s[j * 4u + 3u]);
+            }
+        }
         int cur = -1, n1 = -1;
         float s0[16], s1[16];
         for (uint t = 0u; t < M; ++t) {
@@ -1210,7 +1254,8 @@ constant int Q4F_RM [[function_constant(8)]];
                     for (uint j = 0u; j < 16u; ++j) s[j] = s0[j];
                     first = depth - 1u;
                 } else {
-                    device const float4* src = (device const float4*)(initial + (head * 128u + row) * 128u + sub * 16u);
+                    device const float* rbase = (Q4G_OMODE && Q4G_CAPTURE) ? state : initial;
+                    device const float4* src = (device const float4*)(rbase + (head * 128u + row) * 128u + sub * 16u);
                     for (uint j = 0u; j < 4u; ++j) {
                         const float4 v = src[j];
                         s[j * 4u + 0u] = v.x; s[j * 4u + 1u] = v.y; s[j * 4u + 2u] = v.z; s[j * 4u + 3u] = v.w;
@@ -1272,8 +1317,23 @@ constant int Q4F_RM [[function_constant(8)]];
         }
     }
     for (uint i = tid; i < 384u; i += TG) {
-        const uint r = i >> 7, c = i & 127u, j = M + r, dst = r * WIDTH;
-        device const float* src = j < 3u ? prev + j * WIDTH : rows + (j - 3u) * RS;
+        const uint r = i >> 7, c = i & 127u, dst = r * WIDTH;
+        device const float* src;
+        if (Q4G_OMODE && Q4G_CAPTURE) {
+            const uint ppos = rp.count + r;
+            src = ppos < 3u ? prev + ppos * WIDTH : p_conv_rows + uint(rp.rows[ppos - 3u]) * WIDTH;
+        } else if (Q4G_OMODE) {
+            const uint j = M + r;
+            if (j < 3u) {
+                const uint ppos = rp.count + j;
+                src = ppos < 3u ? prev + ppos * WIDTH : p_conv_rows + uint(rp.rows[ppos - 3u]) * WIDTH;
+            } else {
+                src = rows + (j - 3u) * RS;
+            }
+        } else {
+            const uint j = M + r;
+            src = j < 3u ? prev + j * WIDTH : rows + (j - 3u) * RS;
+        }
         history[dst + voff + c] = src[voff + c];
         if (head < uint(Q4G_KH)) {
             history[dst + qoff + c] = src[qoff + c];

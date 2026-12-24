@@ -35,6 +35,8 @@ public:
     void reserve_kv(int rows);
     // the tokens of the prefill chunk after the next forward(): their PLE rows are read on a host thread meanwhile
     void prefetch_next(std::span<const uint32_t> tokens);
+    // start reading a draft tree's PLE rows on the host pool as soon as the plan is ready, before verify builds
+    void prefetch_ple_tree(std::span<const uint32_t> tokens, std::span<const int32_t> parents);
     void kv_format(KvTier tier);
     KvTier kv_format() const;
     KvTier choose_kv_format(int rows, int prefill_chunk, size_t other_row_bytes = 0) const;
@@ -67,7 +69,7 @@ public:
     mlx::core::array verify_device(const mlx::core::array& ids, Verification& batch);
     void accept_prefix(const Verification& batch, size_t count);
     mlx::core::array verify_tree_device(const mlx::core::array& ids, const std::vector<int32_t>& parents,
-                                        Verification& batch);
+                                        Verification& batch, const std::vector<uint32_t>* host_ids = nullptr);
     mlx::core::array verify_tree_device(const mlx::core::array& ids, const mlx::core::array& parents,
                                         const mlx::core::array& depth, const mlx::core::array& visible,
                                         Verification& batch);
@@ -106,6 +108,7 @@ public:
     void defer_eval(bool on);
     mlx::core::array lm_head_matmul(const mlx::core::array& x) const;
     mlx::core::array draft_lm_head_matmul(const mlx::core::array& x) const;
+    const struct NaxAffine* draft_lm_head_nax() const;
     const mlx::core::array* draft_vocab_ids() const;
     // prefill_rows: the engine's chunk size, so its first long request does not pay that shape's compile and buffers
     void warm_up(int verify_rows = 8, int prefill_rows = 1024);

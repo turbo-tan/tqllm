@@ -72,6 +72,7 @@ public:
     int complete_blocks() const { return size_ / ratio_; }
     const float * raw() const { return raw_; }
     const float * host_raw() const { return host_raw_; }
+    size_t host_bytes() const { return host_raw_ ? size_t(max_cells_) * size_t(dim_) * sizeof(float) : 0; }
     const float * pooled() const { return pooled_; }  // block b at (b % pooled_ring()) x dim
     int pooled_ring() const { return pooled_ring_; }
     const float * normalized() const { return normalized_; }

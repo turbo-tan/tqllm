@@ -239,7 +239,9 @@ bool q4d_accept_step(
     int vh,
     int ple_layer,
     int ple_hist,
-    bool compact_kv) {
+    bool compact_kv,
+    bool skip_gdn,
+    bool update_kv_len) {
     if (!m5_matrix_unit()) return false;
     const int count = int(rows.size());
     if (count < 1 || count > 32 || conv_hist < 1 || kh < 1 || vh < 1 || vh % kh != 0) return false;
@@ -255,7 +257,7 @@ bool q4d_accept_step(
     int conv_width = 0;
     const int L = int(lw.size());
 
-    for (int l = 0; l < L; ++l) {
+    if (!skip_gdn) for (int l = 0; l < L; ++l) {
         if (lw[size_t(l)].full_attn) continue;
         const auto& tape = tapes[size_t(l)];
         if (!tape.conv_prev || !tape.conv_rows || !tape.keys || !tape.decay || !tape.deltas) continue;
@@ -313,7 +315,7 @@ bool q4d_accept_step(
 
     std::vector<Q4AcceptKvMeta> kv_meta;
     if (compact_kv) {
-        if (gdn_layers.empty()) return false;  // synthetic full-attn-only tests use MLX path for explicit DAG ordering
+        if (!skip_gdn && gdn_layers.empty()) return false;  // synthetic full-attn-only tests use MLX path for explicit DAG ordering
         for (int l = 0; l < L; ++l) {
             if (!lw[size_t(l)].full_attn) continue;
             for (const auto* kv : {&kv_keys[size_t(l)], &kv_values[size_t(l)], &kv_index[size_t(l)]}) {
@@ -329,7 +331,18 @@ bool q4d_accept_step(
         }
     }
 
-    if (gdn_layers.empty() && !has_ple && kv_meta.empty()) return true;
+    if (gdn_layers.empty() && !has_ple && kv_meta.empty()) {
+        if (update_kv_len) {
+            for (int l = 0; l < L; ++l) {
+                if (lw[size_t(l)].full_attn) caches[size_t(l)].kv_len = start + count;
+            }
+        }
+        return true;
+    }
+    if (out_shapes.empty()) {
+        out_shapes.push_back({1});
+        out_dtypes.push_back(mx::float32);
+    }
 
     Q4AcceptArgs base{};
     base.count = uint32_t(count);
@@ -353,9 +366,163 @@ bool q4d_accept_step(
     if (has_ple) {
         caches[size_t(ple_layer)].ple_conv = outs[oi++];
     }
-    for (int l = 0; l < L; ++l) {
-        if (lw[size_t(l)].full_attn) caches[size_t(l)].kv_len = start + count;
+    if (update_kv_len) {
+        for (int l = 0; l < L; ++l) {
+            if (lw[size_t(l)].full_attn) caches[size_t(l)].kv_len = start + count;
+        }
     }
     if (!outs.empty()) mx::async_eval(outs);
     return true;
+}
+
+bool q4d_try_defer_gdn_accept(
+    const std::vector<LayerWeights>& lw,
+    const std::vector<Cache>& before_caches,
+    const std::vector<PrefixTape>& tapes,
+    std::vector<Cache>& caches,
+    std::vector<std::optional<mx::array>>& kv_keys,
+    std::vector<std::optional<mx::array>>& kv_values,
+    std::vector<std::optional<mx::array>>& kv_index,
+    const std::vector<int32_t>& rows,
+    int start,
+    int conv_hist,
+    int kh,
+    int vh,
+    int ple_layer,
+    int ple_hist,
+    bool compact_kv) {
+    if (!m5_matrix_unit() || rows.empty() || rows.size() > 32) return false;
+    const int L = int(lw.size());
+    int n_gdn = 0;
+    for (int l = 0; l < L; ++l) {
+        if (lw[size_t(l)].full_attn) continue;
+        ++n_gdn;
+        const auto& tape = tapes[size_t(l)];
+        const auto& bs = before_caches[size_t(l)].state;
+        if (!tape.conv_prev || !tape.conv_rows || !tape.keys || !tape.decay || !tape.deltas || !bs ||
+            tape.conv_prev->dtype() != mx::float32 || tape.conv_rows->dtype() != mx::float32 ||
+            tape.keys->dtype() != mx::float32 || tape.decay->dtype() != mx::float32 ||
+            tape.deltas->dtype() != mx::float32 || bs->dtype() != mx::float32 || bs->ndim() != 4) {
+            return false;
+        }
+    }
+    if (n_gdn == 0) return false;
+    if (!q4d_accept_step(lw, before_caches, tapes, caches, kv_keys, kv_values, kv_index,
+                         rows, start, conv_hist, kh, vh, ple_layer, ple_hist, compact_kv, true)) {
+        return false;
+    }
+    for (int l = 0; l < L; ++l) {
+        if (lw[size_t(l)].full_attn) continue;
+        const auto& tape = tapes[size_t(l)];
+        caches[size_t(l)].pending = PendingGdnReplay{
+            *tape.conv_prev, *tape.conv_rows, *tape.keys, *tape.decay, *tape.deltas, *before_caches[size_t(l)].state, rows};
+    }
+    return true;
+}
+
+void q4d_materialize_pending_gdn(
+    const std::vector<LayerWeights>& lw,
+    std::vector<Cache>& caches,
+    std::vector<std::optional<mx::array>>& kv_keys,
+    std::vector<std::optional<mx::array>>& kv_values,
+    std::vector<std::optional<mx::array>>& kv_index,
+    int conv_hist,
+    int kh,
+    int vh) {
+    const int L = int(lw.size());
+    int first = -1;
+    for (int l = 0; l < L; ++l) {
+        if (!lw[size_t(l)].full_attn && caches[size_t(l)].pending) { first = l; break; }
+    }
+    if (first < 0) return;
+    const auto rows = caches[size_t(first)].pending->rows;
+    std::vector<Cache> before(static_cast<size_t>(L));
+    std::vector<PrefixTape> ptapes(static_cast<size_t>(L));
+    bool same_rows = true;
+    for (int l = 0; l < L; ++l) {
+        if (lw[size_t(l)].full_attn || !caches[size_t(l)].pending) continue;
+        const auto& pr = *caches[size_t(l)].pending;
+        if (pr.rows != rows) { same_rows = false; break; }
+        before[size_t(l)].state = pr.state_before;
+        ptapes[size_t(l)].conv_prev = pr.conv_prev;
+        ptapes[size_t(l)].conv_rows = pr.conv_rows;
+        ptapes[size_t(l)].keys = pr.keys;
+        ptapes[size_t(l)].decay = pr.decay;
+        ptapes[size_t(l)].deltas = pr.deltas;
+    }
+    if (same_rows && q4d_accept_step(lw, before, ptapes, caches, kv_keys, kv_values, kv_index,
+                                     rows, 0, conv_hist, kh, vh, -1, 0, false, false, false)) {
+        for (int l = 0; l < L; ++l) {
+            if (!lw[size_t(l)].full_attn) caches[size_t(l)].pending.reset();
+        }
+        return;
+    }
+    for (int l = 0; l < L; ++l) {
+        auto& c = caches[size_t(l)];
+        if (lw[size_t(l)].full_attn || !c.pending) continue;
+        const auto& pr = *c.pending;
+        const int cnt = int(pr.rows.size());
+        const auto idx = mx::array(pr.rows.data(), {cnt}, mx::int32);
+        auto joined = mx::concatenate({pr.conv_prev, mx::take(pr.conv_rows, idx, 0)}, 0);
+        c.conv = tqllm::mlx_backend::contig_rc(mx::slice(joined, {cnt, 0}, {cnt + conv_hist, joined.shape(1)}));
+        c.state = gdn_replay_prefix(pr.keys, pr.decay, pr.deltas, pr.state_before, cnt, &idx, false);
+        c.pending.reset();
+    }
+}
+
+void q4d_accept_mlx_fallback(
+    const std::vector<LayerWeights>& lw,
+    const std::vector<Cache>& before_caches,
+    const std::vector<PrefixTape>& tapes,
+    std::vector<Cache>& caches,
+    std::vector<std::optional<mx::array>>& kv_keys,
+    std::vector<std::optional<mx::array>>& kv_values,
+    std::vector<std::optional<mx::array>>& kv_index,
+    const std::vector<int32_t>& rows,
+    int start,
+    int batch_count,
+    int conv_hist,
+    int ple_layer,
+    int ple_hist,
+    bool compact_kv) {
+    const int count = int(rows.size());
+    const int L = int(lw.size());
+    std::optional<mx::array> idx;
+    if (compact_kv) idx = mx::array(rows.data(), {count}, mx::int32);
+    std::vector<mx::array> kv_vals;
+    std::vector<std::pair<std::optional<mx::array>*, mx::array>> kv_moves;
+    for (int l = 0; l < L; ++l) {
+        auto& c = caches[size_t(l)];
+        const auto& tape = tapes[size_t(l)];
+        if (ple_layer == l && tape.ple_prev && tape.ple_rows) {
+            auto sel = compact_kv ? mx::take(*tape.ple_rows, *idx, 0) : mx::slice(*tape.ple_rows, {0, 0}, {count, tape.ple_rows->shape(1)});
+            auto joined = mx::concatenate({*tape.ple_prev, sel}, 0);
+            c.ple_conv = tqllm::mlx_backend::contig_rc(mx::slice(joined, {count, 0}, {count + ple_hist, joined.shape(1)}));
+        }
+        if (lw[size_t(l)].full_attn) {
+            if (compact_kv) {
+                for (auto* kv : {&kv_keys[size_t(l)], &kv_values[size_t(l)], &kv_index[size_t(l)]}) {
+                    if (!*kv) continue;
+                    auto& a = **kv;
+                    auto mv = mx::take(mx::slice(a, {0, 0, start, 0}, {1, a.shape(1), start + batch_count, a.shape(3)}), *idx, 2);
+                    kv_vals.push_back(mv);
+                    kv_moves.emplace_back(kv, std::move(mv));
+                }
+            }
+            c.kv_len = start + count;
+        } else if (tape.conv_rows && tape.deltas) {
+            auto sel = compact_kv ? mx::take(*tape.conv_rows, *idx, 0) : mx::slice(*tape.conv_rows, {0, 0}, {count, tape.conv_rows->shape(1)});
+            auto joined = mx::concatenate({*tape.conv_prev, sel}, 0);
+            c.conv = tqllm::mlx_backend::contig_rc(mx::slice(joined, {count, 0}, {count + conv_hist, joined.shape(1)}));
+            c.state = gdn_replay_prefix(*tape.keys, *tape.decay, *tape.deltas,
+                                        before_caches[size_t(l)].state, count, compact_kv ? &*idx : nullptr, false);
+        }
+    }
+    if (!kv_vals.empty()) {
+        mx::eval(kv_vals);
+        for (const auto& [kv, mv] : kv_moves) {
+            auto& a = **kv;
+            a = mx::slice_update(a, mv, {0, 0, start, 0}, {1, a.shape(1), start + count, a.shape(3)});
+        }
+    }
 }

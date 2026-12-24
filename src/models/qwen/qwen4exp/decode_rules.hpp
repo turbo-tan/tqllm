@@ -783,21 +783,20 @@ inline size_t kept_sequence_rows(size_t prompt, size_t max_tokens, size_t kept_r
 // slot read its whole conversation again every turn, 32K 11.3 s / 128K 46.7 s to the first token on an RTX 3090)
 inline bool prompt_cache_keeps(bool prompt_cache, size_t slots) { return prompt_cache && slots >= 1; }
 // The prompt park's byte budget at each park: what it holds (`held`, its spare export block included) plus half of the
-// memory free above a reserve, at most a cap. Unified memory (GB10): `free_bytes` is the device's (= the system's) free
-// memory, reserve 20 GB, cap 4 GB (at the edge one hung and needed a reboot). A discrete GPU parks in host RAM:
-// `free_bytes` is the host memory this process can still take (MemAvailable within its cgroup), cap min(RAM / 4, 16 GB),
-// reserve RAM / 6 up to 10 GB, then RAM / 8 from 80 GB on. The reserve was 10 GB at least: a 32 GB PC with a model loaded
-// has less than that available, so it parked nothing and read every chat again when the user went back to it.
-// The discrete rule used the device's free memory before (an RTX 3090 has ~2 GB free beside its
-// expert banks, below the 20 GB reserve), so nothing was ever parked there.
+// memory free above a reserve (including `reclaim_bytes` of host state the outgoing slot releases immediately), at most
+// a cap. Unified memory (GB10): `free_bytes` is the device's (= the system's) free memory, reserve 20 GB, cap 4 GB (at
+// the edge one hung and needed a reboot). A discrete GPU parks in host RAM: `free_bytes` is the host memory this
+// process can still take (MemAvailable within its cgroup), cap min(RAM / 4, 16 GB), reserve RAM / 6 up to 10 GB, then
+// RAM / 8 from 80 GB on.
 inline constexpr size_t kParkGB = size_t(1) << 30;
 inline size_t park_reserve_bytes(bool unified, size_t host_ram) {
     return unified ? 20 * kParkGB : std::max(host_ram / 8, std::min(10 * kParkGB, host_ram / 6));
 }
-inline size_t park_budget_bytes(bool unified, size_t held, size_t free_bytes, size_t host_ram) {
+inline size_t park_budget_bytes(bool unified, size_t held, size_t free_bytes, size_t host_ram, size_t reclaim_bytes = 0) {
     const size_t cap = unified ? 4 * kParkGB : std::min(host_ram / 4, 16 * kParkGB);
     const size_t keep = park_reserve_bytes(unified, host_ram);
-    const size_t extra = free_bytes > keep ? (free_bytes - keep) / 2 : 0;
+    const size_t avail = free_bytes <= SIZE_MAX - reclaim_bytes ? free_bytes + reclaim_bytes : SIZE_MAX;
+    const size_t extra = avail > keep ? (avail - keep) / 2 : 0;
     return std::min(cap, held + extra);
 }
 // The prompt park's default size (--prompt-park -1): 4 per slot, at least 8 (with one slot, the clients that take turns

@@ -569,6 +569,20 @@ int main() {
             check(park_budget_bytes(false, 0, 6 * GB, 16 * GB) > 0 && park_budget_bytes(false, 0, 5 * GB / 2, 16 * GB) == 0, "16 GB RAM: the same rule");
             for (size_t r = 60; r <= 256; r += 4)  // from 60 GB RAM the reserve is what it was: 10 GB or an eighth of RAM
                 check(park_reserve_bytes(false, r * GB) == std::max(10 * GB, r * GB / 8), "large RAM: reserve unchanged");
+            {   // 31.26 GB PC with ~9 GB free: 8K (345 MB) is parked, active 50K slot holds 1.18 GB host K/V + QSA mirror
+                // while free is 7.72 GB, and 50K export is 1.75 GB; without reclaim_bytes the budget falls short (1.59 GB)
+                // and refuses 50K, while with reclaim_bytes the released slot host state restores the park budget above 8K+50K
+                constexpr size_t MB = size_t(1) << 20;
+                const size_t ram31 = 32010 * MB;
+                check(park_budget_bytes(false, 345 * MB, 7908 * MB, ram31) < 345 * MB + 1793 * MB,
+                      "31 GB RAM without reclaim: outgoing slot host state makes budget appear too small");
+                check(park_budget_bytes(false, 345 * MB, 7908 * MB, ram31, 1208 * MB) >= 345 * MB + 1793 * MB,
+                      "31 GB RAM with reclaim: 50K fits alongside 8K while keeping > 6 GB reserve");
+                check(park_budget_bytes(false, 0, 7950 * MB, ram31, 1208 * MB) >= 1793 * MB,
+                      "31 GB RAM one slot with reclaim: 50K fits on first park");
+                check(park_budget_bytes(false, 345 * MB, 4 * GB, ram31, 1 * GB) == 345 * MB,
+                      "31 GB RAM: even with reclaim, free below reserve refuses additional state");
+            }
             check(park_budget_bytes(true, 0, 30 * GB, 128 * GB) == 4 * GB && park_budget_bytes(true, 0, 24 * GB, 128 * GB) == 2 * GB &&
                   park_budget_bytes(true, 1 * GB, 10 * GB, 128 * GB) == 1 * GB, "unified memory: 20 GB reserve, 4 GB cap, as before");
             check(park_spaces(-1, 1) == 8 && park_spaces(-1, 4) == 16 && park_spaces(3, 1) == 3, "park spaces: 4 per slot, at least 8; N when given");

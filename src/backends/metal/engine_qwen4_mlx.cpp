@@ -108,6 +108,7 @@ public:
         const std::vector<float> path_lp(drafted[2].data<float>(), drafted[2].data<float>() + ids.size());
         const auto plan = force_nodes_ > 0 ? mlx_backend::qwen4_plan_step(ids, parents, std::vector<float>(ids.size(), 0.f), {}, 0.0)
                                            : mlx_backend::qwen4_plan_step(ids, parents, path_lp, copy, odds_.chance(match));
+        model_.prefetch_ple_tree(plan.ids, plan.parents);
         const int nodes = int(plan.ids.size());
         if (prof_) prof_->lap(Qwen4DfCycleProf::kDraft);
         mlx_backend::Qwen4::Verification ticket;
@@ -115,7 +116,7 @@ public:
         model_.defer_eval(true);
         mx::array verified(0.0f);
         try {
-            verified = model_.verify_tree_device(row_ids, plan.parents, ticket);
+            verified = model_.verify_tree_device(row_ids, plan.parents, ticket, &plan.ids);
         } catch (...) {
             model_.defer_eval(false);
             throw;
@@ -124,32 +125,15 @@ public:
         auto ch = target_rows(verified, nodes);
         if (prof_) prof_->lap(Qwen4DfCycleProf::kBuild);
 
-        // Device-side acceptance walk: the next inject + draft are queued behind the verify before the host waits for it
-        mx::async_eval(ch);
+        // Single-encoder device-side acceptance walk + feature gather: next inject + draft queue behind verify.
         const int R = plan.max_depth() < 8 ? 8 : mlx_backend::kQwen4VerifyRows;  // two shapes, so two kernel builds
-        std::vector<int32_t> parent0(plan.parents);
-        parent0[0] = 0;
-        std::vector<uint8_t> above(size_t(nodes) * size_t(nodes), 0);  // above[r][a]: a is r or one of its ancestors
-        for (int r = 0; r < nodes; ++r) {
-            if (r) std::copy_n(&above[size_t(plan.parents[size_t(r)]) * size_t(nodes)], nodes, &above[size_t(r) * size_t(nodes)]);
-            above[size_t(r) * size_t(nodes) + size_t(r)] = 1;
-        }
-        const auto depth = mx::array(plan.depth.data(), {nodes}, mx::int32);
-        const auto visible = mx::astype(mx::array(above.data(), {nodes, nodes}, mx::uint8), mx::bool_);
-        const auto row = mx::arange(nodes, mx::int32);
-        const auto match_parent = mx::logical_or(mx::equal(row_ids, mx::take(ch, mx::array(parent0.data(), {nodes}, mx::int32), 0)),
-                                                 mx::equal(row, mx::array(0, mx::int32)));
-        const auto bad = mx::logical_and(visible, mx::logical_not(mx::reshape(match_parent, {1, nodes})));
-        const auto on = mx::logical_not(mx::any(bad, 1, false));  // rows on the accepted path
-        const auto acc = mx::subtract(mx::sum(mx::astype(on, mx::int32), false), mx::array(1, mx::int32));
-        mx::async_eval(acc);  // own small buffer, so the host check below need not wait for the draft
-        const auto at_depth = mx::logical_and(mx::reshape(on, {1, nodes}),
-                                              mx::equal(mx::reshape(mx::arange(R, mx::int32), {R, 1}), mx::reshape(depth, {1, nodes})));
-        const auto kept_dev = mx::astype(mx::argmax(mx::astype(at_depth, mx::int32), 1, false), mx::int32);  // 0-padded
-        const auto next_anchor = mx::take(ch, mx::take(kept_dev, acc, 0), 0);
-        const auto rows_dev = mx::add(acc, mx::array(1, mx::int32));
-        drafter_.inject_device(mx::take(model_.verify_features(ticket, size_t(nodes)), kept_dev, 0), rows_dev, *position_);
-        const auto next_position = mx::add(*position_, rows_dev);
+        auto tw = mlx_backend::q4_tree_walk_gather(ch, model_.verify_features(ticket, size_t(nodes)),
+                                                   *position_, plan.ids, plan.parents, R);
+        mx::async_eval({ch, tw.acc});  // flush verify + tree-walk together so host need not wait for draft
+        const auto& acc = tw.acc;
+        const auto& next_anchor = tw.next_anchor;
+        const auto& next_position = tw.next_position;
+        drafter_.inject_device(tw.features, tw.rows, *position_);
         queue_next(trees_ && clamp_width(next_width) >= 6, next_anchor, next_position, next_width);
         if (prof_) prof_->lap(Qwen4DfCycleProf::kHost);
         mx::eval(ch);
@@ -738,6 +722,7 @@ private:
 
     mlx_backend::ScopedWiredLimit wired_;
     mlx_backend::RequestResidency residency_;
+    struct CacheLimitInit { CacheLimitInit() { mx::set_cache_limit(qwen4_cache_limit()); } } cache_init_;
     mlx_backend::Qwen4 model_;
     std::unique_ptr<mlx_backend::Qwen4DFlash2> dflash_;
     std::unique_ptr<mlx_backend::Qwen4TurnStore> turns_;  // null: --prompt-cache off

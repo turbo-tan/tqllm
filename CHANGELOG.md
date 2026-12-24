@@ -6,6 +6,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### New
+- **Exact host top-p / top-k sampling (`sample_reference`, DeepSeek-V4.1, NemoChonk, Qwen3.5 `full_head`):** faster bit-identical whole-vocabulary nucleus and top-k sampling via stack-allocated sparse penalty tracking, single-pass min-heap selection for `top_k <= 512`, a 2-pass 3-zone histogram-bounded nucleus filter with certified IEEE-754 summation bounds (plus Zone-B exact refinement), and a stable 3-pass LSD radix sort fallback for high-entropy tails (moved out-of-line to `src/spec/token_sampling.cpp`). Isolated CPU microbenchmark (`V = 129,280`, Ryzen 9 5950X, `T = 0.7`, `top_p = 0.95`): `10.50 -> 0.11 ms/row` (`96.8x`) for peaked `top_k = 0`, `10.09 -> 0.18 ms/row` (`55.7x`) for medium-entropy, `0.90 -> 0.06..0.11 ms/row` (`8..15x`) for `top_k = 40`, and `10.9 -> 3.3 ms/row` (`3.2x`) on flat tails. Same-session crossed-order live decode (2x RTX 3090 `--split layer`, `T = 0.7`, `top_p = 0.95`, 192 tokens): NemoChonk-Nano-95B (`8K`) `13.80 -> 57.43 tok/s` (`+316.2%`, `top_k = 0`), `13.88 -> 57.16 tok/s` (`+311.9%`, `+penalties`), and `48.09 -> 63.57 tok/s` (`+32.2%`, `top_k = 40`) with 18/18 identical fixed-seed outputs; DeepSeek-V4.1-Flash-1214 EXL3-2.9bpw (`-md`, `16K`, `TQLLM_HOST_TIER=64`) `21.10 -> 27.15 tok/s` (`+28.7%` med / `+32.4%` mean, `top_k = 0`) and `19.84 -> 26.05 tok/s` (`+31.3%`, `+penalties`). Greedy and fixed-seed sampled outputs are bit-identical to `main`.
+- **Flash-Next (discrete GPUs): fix `50K.back` prompt-park refusal and bound host-RAM spikes on slot swap.** Counts the outgoing slot's host K/V and QSA mirror bytes released during swap in `park_budget_bytes`, pre-checks and evicts room via `ConversationStateStore::make_room` before allocating export buffers, splits large attention parts per layer, and releases host K/V, QSA slabs, and imported blob parts progressively layer by layer instead of holding both full states in host RAM at once.
 - **Flash-Next (`tqserve --np > 1`): pad and retry request-time bank shrinking when CUDA alignment leaves a slot short.** Includes half of the per-layer bank-padding margin on the initial concurrent shrink pass, trims the device pool, and retries up to 4 rounds with the full margin if bank-rebuild overhead still leaves free VRAM short of the running + arriving requirement, preventing needless serialization behind the running slot while preserving immediate queueing once banks hit their floor.
 - **Muse-Glimmer-1.5: sparse attention with a trained indexer** (`--qsa-from N`, opt-in, approximate, #324). Decode steps past N keys
   attend the 4,092 positions the indexer picks in each global layer instead of the whole cache. It works with and without the DFlash2
@@ -43,16 +45,30 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   and 10-turn chat aggregate decode 120.5 -> 126.7 tok/s (+5.1%). Greedy text matches main on all single-turn prompts (coherence and
   4K-64K) and can differ slightly on multi-turn chat due to rounding; KL vs mlx-lm is 0.00772 at 3,584, 0.01647 at 6,144, and 0.02637 at
   10,240.
-- **Qwen4-35B on a Mac (M5): faster Metal decode kernels, capture state skip, and per-request copy-prior reset.**
-  Writes a dual FP16 hyper-connection norm buffer (`-50%` activation reads in `hc_di_part`), fuses the split-K reduction and inject write
-  into `hc_up_mix_nax` (`-80` dispatches/step), splits `hc_combine_norm` across all GPU cores, runs direct L1/L2 router projection and
-  overlaps `moe_topk_group` with `shared_down`, reads FP16 inputs in `nax_m16`, skips unused `63 MB`/step GDN state writes during
-  speculative capture (replaying via the single-encoder accept step), speeds up parallel radix QSA selection with stage overlap, and resets
-  the per-request copy prior (`CopyOdds::reset()`) so prior copy-heavy prompts do not slow subsequent requests. On M5 Pro 48 GB
-  (same-session vs main, identical greedy text on all 22 prompts and unchanged KL vs mlx-lm 0.00772 / 0.01647 / 0.02637, peak memory
-  unchanged at 25.0 GB): short code 177.3 -> 180.9 tok/s (+2.0%), short chat 124.2 -> 125.7 (+1.2%), 4K 223.5 -> 227.2 (+1.7%), 8K
-  153.7 -> 175.1 (+13.9%), 32K 183.8 -> 190.4 (+3.6%), 64K 184.1 -> 190.4 (+3.4%), and 10-turn chat aggregate decode 126.9 -> 130.5 tok/s
-  (+2.8%).
+- **Qwen4-35B on a Mac (M5): faster Metal decode and per-request copy-prior reset.** Same-session on M5 Pro 48 GB with identical greedy
+  text and unchanged 25.0 GB peak memory: 8K decode 153.7 -> 175.1 tok/s (+13.9%), 32K 183.8 -> 190.4 (+3.6%), 64K 184.1 -> 190.4 (+3.4%),
+  short code 177.3 -> 180.9 (+2.0%), short chat 124.2 -> 125.7 (+1.2%), 4K 223.5 -> 227.2 (+1.7%), and 10-turn chat 126.9 -> 130.5 (+2.8%).
+- **Qwen4-35B on a Mac (M5): inline GDN accept replay and single-encoder DFlash2.** Same-session on M5 Pro 48 GB with identical greedy
+  text across all 22 prompts and unchanged 25.0 GB peak memory: 8K decode 172.1 -> 180.9 tok/s (+5.1%), 32K 189.2 -> 196.6 (+3.9%), 4K
+  223.2 -> 231.5 (+3.7%), short chat 123.8 -> 127.8 (+3.2%), short code 177.8 -> 182.6 (+2.7%), 64K 191.9 -> 194.1 (+1.1%), and 10-turn
+  chat 129.9 -> 133.4 tok/s (+2.7%).
+- **Qwen4-35B on a Mac (M5): lower startup and serving peak memory.** Sets the 512 MB MLX cache limit before model load, clears transient
+  buffers after load and between warmup chunk sizes, and trims attention scratch to the actual chunk count. On M5 Pro 48 GB with identical
+  greedy text across all 24 prompts, startup peak footprint drops from 25.0 to 21.0 GB (-4.0 GB) and full 64K + 10-turn chat peak drops from
+  25.0 to 24.0 GB (-1.0 GB).
+- **Qwen4-35B on a Mac (M5): cut decode command-buffer and tree-walk overhead.** Replaces the 20-op device tree walk with a single-encoder
+  Metal kernel, reduces verify slices from 21 to 5 via geometric primer chunks, overlaps Layer 0 with concurrent split-read PLE gathers, and
+  wakes only needed worker threads. Same-session on M5 Pro 48 GB with identical greedy text across all 24 prompts and unchanged 24.0 GB peak
+  memory: short code 179.4 -> 184.0 tok/s (+2.6%), short chat 126.5 -> 128.2 (+1.3%), 4K 236.9 -> 239.4 (+1.1%), 8K 179.5 -> 181.5 (+1.1%),
+  32K 194.2 -> 195.6 (+0.7%), 64K 190.2 -> 191.4 (+0.6%), and 10-turn chat 128.5 -> 130.5 tok/s (+1.6%).
+- **Qwen4-35B on a Mac (M5): faster hyper-connection decode kernels.** Same-session on M5 Pro 48 GB with identical greedy text across all 24
+  prompts and unchanged 24.0 GB peak memory: short code 174.4 -> 181.0 tok/s (+3.8%), short chat 122.6 -> 125.6 (+2.4%), 4K 233.6 -> 236.3
+  (+1.2%), 8K 175.5 -> 175.3 (-0.1%), 32K 192.4 -> 191.7 (-0.4%), 64K 185.8 -> 192.1 (+3.4%), and 10-turn chat 126.3 -> 128.5 tok/s (+1.7%).
+- **Qwen4-35B on a Mac (M5): faster host PLE reads and early draft-tree prefetch.** Replaces `mmap` PLE reads with offset-sorted, coalesced
+  concurrent `pread` into the OS page cache and starts prefetching as soon as the draft tree is planned. Same-session on M5 Pro 48 GB with
+  identical greedy text across all 24 prompts, unchanged 24.0 GB peak footprint, and lower RSS (13.7 -> 3.5 GB): short code 179.9 -> 185.9
+  tok/s (+3.3%), short chat 127.2 -> 130.3 (+2.4%), 4K 238.3 -> 240.3 (+0.8%), 8K 178.0 -> 180.4 (+1.3%), 32K 194.4 -> 195.9 (+0.8%), 64K
+  191.7 -> 192.3 (+0.3%), and 10-turn chat 127.1 -> 129.2 tok/s (+1.7%).
 - **NemoChonk EXL3 files with mixed expert widths need less VRAM** (#381). Every expert in VRAM had a slot of its layer's widest expert. Slots now have
   the size of their expert, and a layer that is only partly in VRAM gets a mix of slot sizes. The experts of the Flash-422B 1.75bpw file take 88.9
   GiB of VRAM when all are loaded, before 124.3 GiB (computed from the file), and a card that holds a part of them holds more. The RAM tier still
@@ -71,6 +87,15 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Inkling 2: a chat whose answer was cut at `max_tokens` continues from the saved state** (#311). Drafts accepted past the cut stayed in the
   state, so the next turn read the chat again.
 - **Muse-Glimmer-1.5 with a DFlash2 drafter: higher prose acceptance and throughput via calibrated per-step tree sizing, and TP=2 tree compaction fix** (#300). The draft tree now scores candidate paths with temperature-calibrated probabilities (`0.65`, scaled by `1/T` when sampling), picks per-step verify width from `{4, 6, 8, 12, 16}` (plus tile-crossing chains near 32-token attention boundaries) by expected accepted tokens per measured step time while excluding CUDA graph warmup/capture spikes, keeps the `dflash_tree` kernel in shared memory (`0 MiB` GPU stack), and eliminates a TP=2 host staging race in `compact_tree_state()` where both ranks overwrote the same pinned KV descriptor slice (which could fail with `an illegal memory access was encountered` on 2x RTX 3090 `--split tp`). Greedy (`temperature=0`) and seeded sampled (`temperature=0.6`, `seed=42`) outputs match plain `M=1` decoding bit-for-bit. Same-session RTX 3090 A/B (`Muse-Glimmer-1.5-30B-TQ_L.gguf` + `Muse-Glimmer-1.5-30B-assistant-Q8_0.gguf`, `context=262144`, KV `q8/q8`, `--np 1`): low-reasoning prose `75.3 (21.9%) -> 80.1 tok/s (23.1%, +6.3%)`, code `179.9 (51.0%) -> 188.9 tok/s (53.3%, +5.0%)`, math `204.2 -> 213.2 tok/s (+4.4%)`, reasoning `153.9 -> 156.8 tok/s (+1.9%)`, default-reasoning prose `90.9 (23.1%) -> 100.8 tok/s (27.3%, +10.9%)`, `--reasoning off` prose `78.6 (20.8%) -> 88.3 tok/s (23.6%, +12.4%)`, sampled `T=0.6` prose `70.2 (14.8%) -> 76.2 tok/s (18.4%, +8.6%)`; 2x RTX 3090 `--split tp` prose `60.6` plain -> `99.7 tok/s` tree (`22.2%`, exact), code `240.3 tok/s`.
+
+### Fixed
+- **Muse-Glimmer-1.5 with a DFlash2 drafter: higher prose acceptance and throughput via calibrated per-step tree sizing, and TP=2 tree compaction fix** (#300). The draft tree now scores candidate paths with temperature-calibrated probabilities (`0.65`, scaled by `1/T` when sampling), picks per-step verify width from `{4, 6, 8, 12, 16}` (plus tile-crossing chains near 32-token attention boundaries) by expected accepted tokens per measured step time while excluding CUDA graph warmup/capture spikes, keeps the `dflash_tree` kernel in shared memory (`0 MiB` GPU stack), and eliminates a TP=2 host staging race in `compact_tree_state()` where both ranks overwrote the same pinned KV descriptor slice (which could fail with `an illegal memory access was encountered` on 2x RTX 3090 `--split tp`). Greedy (`temperature=0`) and seeded sampled (`temperature=0.6`, `seed=42`) outputs match plain `M=1` decoding bit-for-bit. Same-session RTX 3090 A/B (`Muse-Glimmer-1.5-30B-TQ_L.gguf` + `Muse-Glimmer-1.5-30B-assistant-Q8_0.gguf`, `context=262144`, KV `q8/q8`, `--np 1`): low-reasoning prose `75.3 (21.9%) -> 80.1 tok/s (23.1%, +6.3%)`, code `179.9 (51.0%) -> 188.9 tok/s (53.3%, +5.0%)`, math `204.2 -> 213.2 tok/s (+4.4%)`, reasoning `153.9 -> 156.8 tok/s (+1.9%)`, default-reasoning prose `90.9 (23.1%) -> 100.8 tok/s (27.3%, +10.9%)`, `--reasoning off` prose `78.6 (20.8%) -> 88.3 tok/s (23.6%, +12.4%)`, sampled `T=0.6` prose `70.2 (14.8%) -> 76.2 tok/s (18.4%, +8.6%)`; 2x RTX 3090 `--split tp` prose `60.6` plain -> `99.7 tok/s` tree (`22.2%`, exact), code `240.3 tok/s`.
+- **Gemma 4 and Nemotron-H: a long prompt could be read wrong.** The prompt goes to the GPU in parts (1,024 tokens for Gemma 4, 2,048 for
+  Nemotron-H), and a part's token ids, positions and, for tables kept in system memory, embedding rows could be overwritten by a later
+  part before the GPU had copied them. Prompts of three parts or more could give an answer that missed or mixed up some of the text, and
+  the same prompt could give different greedy answers. Every part now keeps its own inputs until they are copied.
+- **Nanbeige4 BF16 files on V100 and older GPUs: decoding could write wrong text.** Projections of a layer that run side by side shared one
+  FP16 buffer without a fixed order, so one could take another's result. They now run in order. TQT files and newer GPUs were not affected.
 - **Qwen4-35B / Flash-Next: saved chats work on PCs with less than 60 GB of RAM.** `--prompt-cache` always kept 10 GB of RAM free, so with a
   model loaded a 32 GB PC saved nothing and read a chat again from the start when you went back to it. The reserve now follows the PC's RAM
   (a sixth of it below 60 GB); from 60 GB on nothing changes. RTX 5060 Ti with 32 GB of RAM: back to a 50K chat in 1.1 s, before 20.5 s.

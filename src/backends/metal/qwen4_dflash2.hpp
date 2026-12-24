@@ -50,4 +50,20 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+struct Q4TreeWalkOut {
+    mlx::core::array acc;            // scalar int32: accepted draft count (0..nodes-1)
+    mlx::core::array rows;           // scalar int32: acc + 1
+    mlx::core::array next_anchor;    // scalar uint32: choices[kept[acc]]
+    mlx::core::array next_position;  // scalar int32: position + acc + 1
+    mlx::core::array features;       // [out_rows, feat_w] bfloat16 gathered along kept (0-padded past acc)
+};
+
+// Single-encoder Metal tree-walk + BF16 feature gather for speculative verify -> DFlash2 inject.
+Q4TreeWalkOut q4_tree_walk_gather(const mlx::core::array& choices,
+                                  const mlx::core::array& features,
+                                  const mlx::core::array& position,
+                                  const std::vector<uint32_t>& ids,
+                                  const std::vector<int32_t>& parents,
+                                  int out_rows);
+
 }  // namespace tqllm::mlx_backend

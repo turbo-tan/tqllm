@@ -1,4 +1,5 @@
 #include "qwen4_metal_decode.hpp"
+#include "gdn.hpp"
 #include "contig_rc.hpp"
 #include "attention_decode.hpp"
 #include "attention_split.hpp"
@@ -96,6 +97,13 @@ struct Q4DArgs {
 
 static_assert(sizeof(Q4DArgs) % 16 == 0, "Q4DArgs must be 16-byte aligned");
 
+struct Q4GdnReplayArgs { uint32_t count; uint32_t pad[3]; int32_t rows[32]; };
+static_assert(sizeof(Q4GdnReplayArgs) % 16 == 0, "Q4GdnReplayArgs must be 16-byte aligned");
+struct Q4GdnPendingIn {
+    mx::array conv_rows{0.0f}, keys{0.0f}, decay{0.0f}, deltas{0.0f};
+    Q4GdnReplayArgs args{};
+};
+
 #include "qwen4_metal_decode_kernels.hpp"
 #include "qwen4_metal_decode_kernels2.hpp"
 #include "qwen4_metal_decode_qsa.hpp"
@@ -160,6 +168,8 @@ struct Qwen4MetalDecodeRunner::Impl {
     const char* p_hc_up_mix = "k_q4d_hc_up_mix";
     const char* p_hc_up_mix_u4 = "k_q4d_hc_up_mix_u4";
     const char* p_hc_di_part = "k_q4d_hc_di_part";
+    const char* p_hc_comb_di_part = "k_q4d_hc_comb_di_part";
+    const char* p_hc_di_red16 = "k_q4d_hc_di_red16";
     const char* p_hc_up_mix_nax = "k_q4d_hc_up_mix_nax";
     const char* p_nax_col = "k_q4d_nax_col";
     std::unordered_map<uint64_t, MTL::ComputePipelineState*> naxf_cache;  // k_q4d_nax_colf by specialisation
@@ -308,7 +318,7 @@ struct Qwen4MetalDecodeRunner::Impl {
         const int kdim = spec.kvheads * spec.hd;
         const int all_cols = qdim + 2 * kdim;
         const int gqa = spec.kvheads > 0 ? (spec.heads / spec.kvheads) : 8;
-        const int max_nch = std::max(16, (std::max(1024, max_ctx_hint) + 127) / 128);
+        const int max_nch = std::max(16, q4d_host_num_chunks(std::max(1024, max_ctx_hint)));
         const int max_nb = std::max(1024, max_ctx_hint / 4);
 
         res_ping = mx::zeros({M, HC, H}, mx::float32);
@@ -415,30 +425,16 @@ public:
         std::vector<int> qsa_want,
         std::vector<uint8_t> qsa_sparse,
         std::vector<mx::array> conv_in_arrs,
-        std::vector<mx::array> state_in_arrs)
+        std::vector<mx::array> state_in_arrs,
+        std::vector<Q4GdnPendingIn> pending_in)
         : mx::Primitive(stream),
-          runner_(std::move(runner)),
-          m_(m),
-          kv_len_before_(kv_len_before),
-          start_layer_(start_layer),
-          end_layer_(end_layer),
-          has_df_in_(has_df_in),
-          has_tree_(has_tree),
-          capture_df_(capture_df),
-          capture_prefix_(capture_prefix),
-          exact_(exact),
-          reuse_norm_(reuse_norm),
-          head_outside_(head_outside),
-          qsa_from_(qsa_from),
-          k_ptrs_(std::move(k_ptrs)),
-          v_ptrs_(std::move(v_ptrs)),
-          qsa_idx_ptrs_(std::move(qsa_idx_ptrs)),
-          qsa_blk_ptrs_(std::move(qsa_blk_ptrs)),
-          qsa_made_(std::move(qsa_made)),
-          qsa_want_(std::move(qsa_want)),
-          qsa_sparse_(std::move(qsa_sparse)),
-          conv_in_arrs_(std::move(conv_in_arrs)),
-          state_in_arrs_(std::move(state_in_arrs)) {}
+          runner_(std::move(runner)), m_(m), kv_len_before_(kv_len_before), start_layer_(start_layer), end_layer_(end_layer),
+          has_df_in_(has_df_in), has_tree_(has_tree), capture_df_(capture_df), capture_prefix_(capture_prefix),
+          exact_(exact), reuse_norm_(reuse_norm), head_outside_(head_outside), qsa_from_(qsa_from),
+          k_ptrs_(std::move(k_ptrs)), v_ptrs_(std::move(v_ptrs)), qsa_idx_ptrs_(std::move(qsa_idx_ptrs)),
+          qsa_blk_ptrs_(std::move(qsa_blk_ptrs)), qsa_made_(std::move(qsa_made)), qsa_want_(std::move(qsa_want)),
+          qsa_sparse_(std::move(qsa_sparse)), conv_in_arrs_(std::move(conv_in_arrs)),
+          state_in_arrs_(std::move(state_in_arrs)), pending_in_(std::move(pending_in)) {}
 
     const char* name() const override { return "Q4MetalDecode"; }
 
@@ -570,47 +566,49 @@ public:
             // 2..16 rows: NAX grid split-K hc_down_inject + NAX hc_up_mix_dual (reads weights ONCE on matrix unit
             // across all 20 cores, vs scalar FMA hc_comb_down4 reading weights M times).
             if (m_ >= 2 && has_inj && di_nax && up_nax && di_nax->is_nax && up_nax->is_nax &&
-                di_nax->rows <= 544 && di_nax->rows % 32 == 0 && sp.hc == 4 && sp.hc_low % 32 == 0) {
+                di_nax->rows <= 544 && di_nax->rows % 32 == 0 && sp.hc == 4 && sp.hc_low % 32 == 0 &&
+                m_ * sp.hc_low <= 4096) {
                 const int blocks = di_nax->rows / 32;
                 const int groups = di_nax->cols / di_nax->group;
                 const int tsplit = (groups % 4 == 0) ? 4 : 2;
                 int gsplit = 1;
                 while (gsplit < 8 && blocks * gsplit < 64 && groups % (gsplit * 2 * tsplit) == 0) gsplit *= 2;
                 if (gsplit > 1) {
-                    if (comb) {
-                        enc_comb_norm(*comb->res_in, *comb->blk, comb->blk_mode, *comb->inj_prev,
-                                      *comb->gamma, *comb->res_out, norm_cur, true);
-                    }
+                    const bool fuse_comb = comb && m_ <= 8 && tsplit == 4 && gsplit >= sp.hc && gsplit % sp.hc == 0 &&
+                                           sp.hidden % ((gsplit / sp.hc) * tsplit * di_nax->group) == 0;
                     Q4DArgs ap = make_base_args(sp, m_);
-                    ap.K = di_nax->cols;
-                    ap.N = di_nax->rows;
-                    ap.GS = di_nax->group;
-                    ap.SPLIT = tsplit;
-                    ap.OMODE = gsplit;
-                    ap.WMODE = m_ <= 8 ? 8 : 16;
-                    ap.MXFP4 = int(di_nax->mxfp4);
-                    ap.TQ4 = int(di_nax->tq4);
-                    kname = r.p_hc_di_part;
-                    enc.set_input_array(di_nax->words, 0);
-                    enc.set_input_array(di_nax->scales, 1);
-                    enc.set_input_array(di_nax->biases, 2);
-                    enc.set_input_array(r.norm_half, 3);
-                    enc.set_output_array(r.hc_part_buf, 4);
-                    set_args(ap, 5);
+                    ap.K = di_nax->cols; ap.N = di_nax->rows; ap.GS = di_nax->group;
+                    ap.SPLIT = tsplit; ap.OMODE = gsplit; ap.WMODE = m_ <= 8 ? 8 : 16;
+                    ap.MXFP4 = int(di_nax->mxfp4); ap.TQ4 = int(di_nax->tq4);
+                    if (fuse_comb) {
+                        ap.BITS = comb->blk_mode; kname = r.p_hc_comb_di_part;
+                        enc.set_input_array(di_nax->words, 0); enc.set_input_array(di_nax->scales, 1); enc.set_input_array(di_nax->biases, 2);
+                        enc.set_input_array(*comb->res_in, 3); enc.set_input_array(*comb->blk, 4); enc.set_input_array(*comb->inj_prev, 5);
+                        enc.set_input_array(*comb->gamma, 6); enc.set_output_array(*comb->res_out, 7); enc.set_output_array(norm_cur, 8);
+                        enc.set_output_array(r.hc_part_buf, 9); set_args(ap, 10);
+                    } else {
+                        if (comb) enc_comb_norm(*comb->res_in, *comb->blk, comb->blk_mode, *comb->inj_prev, *comb->gamma, *comb->res_out, norm_cur, true);
+                        kname = r.p_hc_di_part;
+                        enc.set_input_array(di_nax->words, 0); enc.set_input_array(di_nax->scales, 1); enc.set_input_array(di_nax->biases, 2);
+                        enc.set_input_array(r.norm_half, 3); enc.set_output_array(r.hc_part_buf, 4); set_args(ap, 5);
+                    }
                     q4d_dispatch(enc, 2, MTL::Size(blocks, gsplit, 1), MTL::Size(32 * tsplit, 1, 1));
 
                     Q4DArgs au = make_base_args(sp, m_);
                     au.N = di_nax->rows; au.OMODE = gsplit; au.WMODE = m_ <= 8 ? 8 : 16;
                     au.GS = up_nax->group; au.MXFP4 = int(up_nax->mxfp4); au.TQ4 = int(up_nax->tq4);
                     au.DF_SLOT = df_slot; au.DF_COLS = df_slot >= 0 ? int(sp.dflash_layers.size()) * sp.hidden : 0;
+                    kname = r.p_hc_di_red16;
+                    enc.set_input_array(r.hc_part_buf, 0); enc.set_output_array(r.low16, 1); enc.set_output_array(inj_dst, 2);
+                    set_args(au, 3);
+                    q4d_dispatch(enc, 2, MTL::Size((sp.hc_low + sp.hc + 31) / 32, m_, 1), MTL::Size(32, 1, 1));
+
                     kname = r.p_hc_up_mix_nax;
                     enc.set_input_array(up_nax->words, 0); enc.set_input_array(up_nax->scales, 1); enc.set_input_array(up_nax->biases, 2);
-                    enc.set_input_array(norm_cur, 3); enc.set_input_array(r.hc_part_buf, 4);
+                    enc.set_input_array(norm_cur, 3); enc.set_input_array(r.low16, 4);
                     enc.set_output_array(r.blk_in32, 5); enc.set_output_array(out_dst, 6);
-                    if (df_slot >= 0) enc.set_output_array(df_out, 7);
-                    else enc.set_input_array(r.dummy_u16_df, 7);
-                    enc.set_output_array(inj_dst, 8);
-                    set_args(au, 9);
+                    if (df_slot >= 0) enc.set_output_array(df_out, 7); else enc.set_input_array(r.dummy_u16_df, 7);
+                    set_args(au, 8);
                     q4d_dispatch(enc, 256, MTL::Size(sp.hidden / 32, 1, 1), MTL::Size(32 * sp.hc, 1, 1));
                     return;
                 }
@@ -911,6 +909,9 @@ public:
                 ag.XMODE = 0;
                 ag.CAPTURE = int(capture_prefix_);
                 ag.TREE = int(has_tree_);
+                const auto& pin = pending_in_[size_t(l)];
+                const bool has_replay = pin.args.count > 0u;
+                ag.OMODE = int(has_replay);
                 kname = r.p_gdn_step;
                 enc.set_input_array(conv_in_arrs_[size_t(l)], 0);
                 enc.set_input_array(r.qkvz_buf, 1);
@@ -923,20 +924,26 @@ public:
                 enc.set_input_array(state_in_arrs_[size_t(l)], 8);
                 enc.set_input_array(tree_par, 9);
                 enc.set_output_array(r.gated_buf, 10);
-                enc.set_output_array(outputs[ob + 1u], 11);  // state_out
-                enc.set_output_array(outputs[ob + 0u], 12);  // conv_out
+                enc.set_output_array(outputs[ob + 1u], 11);  // state_out (or committed S_1 if replay+capture)
+                enc.set_output_array(outputs[ob + 0u], 12);  // conv_out (or committed C_1 if replay+capture)
                 if (capture_prefix_) {
-                    enc.set_output_array(outputs[ob + 5u], 13);  // tape_deltas
-                    enc.set_output_array(outputs[ob + 3u], 14);  // tape_keys
-                    enc.set_output_array(outputs[ob + 4u], 15);  // tape_decay
-                    enc.set_output_array(outputs[ob + 2u], 16);  // tape_conv_rows
+                    enc.set_output_array(outputs[ob + 5u], 13); enc.set_output_array(outputs[ob + 3u], 14);
+                    enc.set_output_array(outputs[ob + 4u], 15); enc.set_output_array(outputs[ob + 2u], 16);
                 } else {
-                    enc.set_input_array(r.dummy_tape_f32, 13);
-                    enc.set_input_array(r.dummy_tape_f32, 14);
-                    enc.set_input_array(r.dummy_tape_f32, 15);
-                    enc.set_input_array(r.dummy_tape_f32, 16);
+                    enc.set_input_array(r.dummy_tape_f32, 13); enc.set_input_array(r.dummy_tape_f32, 14);
+                    enc.set_input_array(r.dummy_tape_f32, 15); enc.set_input_array(r.dummy_tape_f32, 16);
                 }
                 set_args(ag, 17);
+                if (has_replay) {
+                    enc.set_input_array(pin.conv_rows, 18); enc.set_input_array(pin.keys, 19);
+                    enc.set_input_array(pin.decay, 20); enc.set_input_array(pin.deltas, 21);
+                    enc.set_bytes(pin.args, 22);
+                } else {
+                    Q4GdnReplayArgs zero_rp{};
+                    enc.set_input_array(r.dummy_tape_f32, 18); enc.set_input_array(r.dummy_tape_f32, 19);
+                    enc.set_input_array(r.dummy_tape_f32, 20); enc.set_input_array(r.dummy_tape_f32, 21);
+                    enc.set_bytes(zero_rp, 22);
+                }
                 if (r.gdn_tg == 0) {
                     const int max_tg = int(r.pso(kname, ag)->maxTotalThreadsPerThreadgroup());
                     r.gdn_tg = tqllm::debug_on("q4d_gdn_tg") ? tqllm::debug_int("q4d_gdn_tg") : 512;
@@ -1246,6 +1253,7 @@ private:
     std::vector<uint8_t> qsa_sparse_;
     std::vector<mx::array> conv_in_arrs_;
     std::vector<mx::array> state_in_arrs_;
+    std::vector<Q4GdnPendingIn> pending_in_;
 };
 
 Qwen4MetalDecodeRunner::Qwen4MetalDecodeRunner(Q4DecodeModelSpec spec)
@@ -1307,20 +1315,29 @@ Qwen4MetalDecodeRunner::ForwardOut Qwen4MetalDecodeRunner::forward(
 
     std::vector<mx::array> conv_in_arrs(size_t(spec_.layers), mx::array(0.0f));
     std::vector<mx::array> state_in_arrs(size_t(spec_.layers), mx::array(0.0f));
+    std::vector<Q4GdnPendingIn> pending_in(size_t(spec_.layers));
 
     for (size_t l = size_t(s_l); l < size_t(e_l); ++l) {
         if (spec_.layer_specs[l].full_attn) {
-            inputs.push_back(*slot.k_cache[l]);
-            inputs.push_back(*slot.v_cache[l]);
+            inputs.push_back(*slot.k_cache[l]); inputs.push_back(*slot.v_cache[l]);
             if (l < slot.qsa_index.size() && slot.qsa_index[l]) inputs.push_back(*slot.qsa_index[l]);
             if (l < slot.qsa_blocks.size() && slot.qsa_blocks[l]) inputs.push_back(*slot.qsa_blocks[l]);
+        } else if (l < slot.gdn_pending.size() && slot.gdn_pending[l] != nullptr) {
+            const auto& pr = *slot.gdn_pending[l];
+            auto& pin = pending_in[l];
+            conv_in_arrs[l] = tqllm::mlx_backend::contig_rc(pr.conv_prev);
+            state_in_arrs[l] = tqllm::mlx_backend::contig_rc(pr.state_before);
+            pin.conv_rows = tqllm::mlx_backend::contig_rc(pr.conv_rows);
+            pin.keys = tqllm::mlx_backend::contig_rc(pr.keys);
+            pin.decay = tqllm::mlx_backend::contig_rc(pr.decay);
+            pin.deltas = tqllm::mlx_backend::contig_rc(pr.deltas);
+            inputs.insert(inputs.end(), {conv_in_arrs[l], state_in_arrs[l], pin.conv_rows, pin.keys, pin.decay, pin.deltas});
+            pin.args.count = uint32_t(pr.rows.size());
+            for (size_t ri = 0; ri < pr.rows.size() && ri < 32; ++ri) pin.args.rows[ri] = pr.rows[ri];
         } else {
-            auto cin = tqllm::mlx_backend::contig_rc(*slot.gdn_conv[l]);
-            auto sin = tqllm::mlx_backend::contig_rc(*slot.gdn_state[l]);
-            inputs.push_back(cin);
-            inputs.push_back(sin);
-            conv_in_arrs[l] = std::move(cin);
-            state_in_arrs[l] = std::move(sin);
+            conv_in_arrs[l] = tqllm::mlx_backend::contig_rc(*slot.gdn_conv[l]);
+            state_in_arrs[l] = tqllm::mlx_backend::contig_rc(*slot.gdn_state[l]);
+            inputs.push_back(conv_in_arrs[l]); inputs.push_back(state_in_arrs[l]);
         }
     }
 
@@ -1345,7 +1362,8 @@ Qwen4MetalDecodeRunner::ForwardOut Qwen4MetalDecodeRunner::forward(
         if (spec_.layer_specs[size_t(l)].full_attn) continue;
         out_shapes.push_back({spec_.conv - 1, width});
         out_dtypes.push_back(mx::float32);
-        if (capture_prefix) {
+        const bool has_replay = pending_in[size_t(l)].args.count > 0u;
+        if (capture_prefix && !has_replay) {
             out_shapes.push_back({1});
         } else {
             out_shapes.push_back({1, spec_.vh, spec_.dv, spec_.dk});
@@ -1386,7 +1404,8 @@ Qwen4MetalDecodeRunner::ForwardOut Qwen4MetalDecodeRunner::forward(
         slot.qsa_want,
         slot.qsa_sparse,
         std::move(conv_in_arrs),
-        std::move(state_in_arrs));
+        std::move(state_in_arrs),
+        std::move(pending_in));
 
     auto outs = mx::array::make_arrays(out_shapes, out_dtypes, prim, inputs);
 
@@ -1723,8 +1742,10 @@ Q4DecodeStepOut q4d_run_forward_step(
     slot.qsa_sparse.assign(size_t(sp.layers), 0);
     slot.gdn_conv.assign(size_t(sp.layers), nullptr);
     slot.gdn_state.assign(size_t(sp.layers), nullptr);
+    slot.gdn_pending.assign(size_t(sp.layers), nullptr);
     std::vector<mx::array> prep_evals;
     std::vector<std::optional<mx::array>> conv_prev(size_t(sp.layers));
+    std::vector<uint8_t> had_pending(size_t(sp.layers), 0);
 
     for (int l = 0; l < sp.layers; ++l) {
         auto& c = caches[size_t(l)];
@@ -1750,6 +1771,9 @@ Q4DecodeStepOut q4d_run_forward_step(
                                kv_index[size_t(l)], kv_blocks[size_t(l)], qsa_keyed[size_t(l)], c.qsa_blocks, prep_evals,
                                slot.qsa_index[size_t(l)], slot.qsa_blocks[size_t(l)], slot.qsa_made[size_t(l)],
                                slot.qsa_want[size_t(l)], slot.qsa_sparse[size_t(l)]);
+        } else if (c.pending) {
+            had_pending[size_t(l)] = 1;
+            slot.gdn_pending[size_t(l)] = &*c.pending;
         } else {
             if (!c.conv) {
                 c.conv = mx::zeros({sp.conv - 1, width}, mx::float32);
@@ -1803,15 +1827,16 @@ Q4DecodeStepOut q4d_run_forward_step(
         std::FILE* df = std::fopen((std::string(dump_prefix) + ".raw.f32").c_str(), "wb");
         if (df) { std::fwrite(rows.data(), sizeof(float), rows.size(), df); std::fclose(df); }
     } else {
-        // Layer ranges, one primitive each: [0, ple) [ple, ple + C) ... Every range but the last is async_eval'd as
-        // soon as it is built, so the GPU runs it while the CPU encodes the next one. A range that does not start
-        // at the PLE layer continues from the previous range's norm_buf (the fused run's numbers, bit-exact).
-        // q4d_chunk:C sets the range length (0: one range after the PLE split).
-        static const int chunk = tqllm::debug_on("q4d_chunk") ? tqllm::debug_int("q4d_chunk") : 2;
+        // Geometric primer slices (+2, +6, +14, ...): each slice's GPU run is >2x the next slice's CPU encode time,
+        // cutting 21 CBs to 5 with zero GPU starvation. q4d_chunk:C overrides with fixed C-layer slices.
         std::vector<int> bounds{0};
         if (split_ple) bounds.push_back(ple_layer);
-        if (chunk > 0) {
-            for (int b = bounds.back() + chunk; b < sp.layers; b += chunk) bounds.push_back(b);
+        if (tqllm::debug_on("q4d_chunk")) {
+            const int chunk = tqllm::debug_int("q4d_chunk");
+            if (chunk > 0) for (int b = bounds.back() + chunk; b < sp.layers; b += chunk) bounds.push_back(b);
+        } else {
+            for (int step = 2; bounds.back() + step < sp.layers; step = std::min(step * 2 + 2, 24))
+                bounds.push_back(bounds.back() + step);
         }
         bounds.push_back(sp.layers);
         mx::array res_cur = residual;
@@ -1826,7 +1851,9 @@ Q4DecodeStepOut q4d_run_forward_step(
                                      last ? all_logits : true, capture_dflash, capture_prefix, s_l, e_l,
                                      df_prev ? &*df_prev : nullptr);
             if (!last) {
-                if (split_ple && e_l == ple_layer) {
+                const bool at_ple = split_ple && e_l == ple_layer;
+                if (at_ple) {
+                    if (!q4d_time) mx::async_eval(fp.logits);
                     phase("fo1", {fp.logits});
                     res_cur = run_ple_fn(fp.logits);
                     phase("ple", {res_cur});
@@ -1834,7 +1861,7 @@ Q4DecodeStepOut q4d_run_forward_step(
                     res_cur = fp.logits;
                 }
                 if (fp.dflash_feats) df_prev = *fp.dflash_feats;
-                if (!q4d_time && bounds.size() > 3) mx::async_eval(res_cur);
+                if (!q4d_time && !at_ple && bounds.size() > 3) mx::async_eval(res_cur);
             }
             parts.push_back(std::move(fp));
         }
@@ -1860,6 +1887,21 @@ Q4DecodeStepOut q4d_run_forward_step(
         auto& c = caches[size_t(l)];
         if (lw[size_t(l)].full_attn) {
             c.kv_len = need;
+        } else if (had_pending[size_t(l)]) {
+            if (capture_prefix) {
+                tapes[size_t(l)].conv_prev = fo.gdn_convs[size_t(l)];
+                tapes[size_t(l)].state_before = fo.gdn_states[size_t(l)];
+                c.conv = fo.gdn_convs[size_t(l)];
+                c.state = mx::zeros({1}, mx::float32);
+                tapes[size_t(l)].conv_rows = std::move(fo.tape_conv_rows[size_t(l)]);
+                tapes[size_t(l)].keys = std::move(fo.tape_keys[size_t(l)]);
+                tapes[size_t(l)].decay = std::move(fo.tape_decay[size_t(l)]);
+                tapes[size_t(l)].deltas = std::move(fo.tape_deltas[size_t(l)]);
+            } else {
+                c.conv = std::move(fo.gdn_convs[size_t(l)]);
+                c.state = std::move(fo.gdn_states[size_t(l)]);
+            }
+            c.pending.reset();
         } else {
             c.conv = std::move(fo.gdn_convs[size_t(l)]);
             c.state = std::move(fo.gdn_states[size_t(l)]);

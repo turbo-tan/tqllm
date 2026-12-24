@@ -7,6 +7,7 @@
 #include "gumbel.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <numeric>
@@ -161,6 +162,15 @@ inline uint32_t gumbel_argmax(const uint32_t * ids, const float * pl, size_t n, 
     }
     return bi;
 }
+
+// Stable 3-pass LSD radix sort of non-NaN logits in descending value order (ties: lower id). Defined in token_sampling.cpp.
+void radix_sort_desc(const float * pl, int rows, uint32_t * ord);
+
+// Exact 2-pass 3-zone bounded nucleus filter (defined in token_sampling.cpp). Sets *pass_used (when non-null) to
+// 1 on direct histogram decision or 2 on Zone-B exact-mass refinement.
+bool sample_nucleus_bounded(const float * logits, int rows, const SamplingParams & s,
+                            const std::vector<uint32_t> & recent, uint64_t key, uint32_t & out_tok,
+                            int * pass_used = nullptr);
 }  // namespace sampling_detail
 
 // Host logits from a device: a NaN or an infinity becomes -inf (never drawn, and the draw's ordering and softmax stay
@@ -174,34 +184,11 @@ inline bool mask_nonfinite_logits(float * logits, int rows) {
     return finite;
 }
 
-// Reference draw from all `rows` exact logits of one position (TQLLM_DEBUG=full_head, and the screened head's fallback).
-inline uint32_t sample_reference(const float * logits, int rows, const SamplingParams & s, const std::vector<uint32_t> & recent,
-                                 uint64_t key) {
-    std::vector<float> pl(logits, logits + rows);
-    for (const auto & [id, cnt] : penalty_counts(s, recent))
-        if (id < uint32_t(rows)) pl[id] = penalized_logit(pl[id], cnt, s);
-    std::vector<uint32_t> ord(static_cast<size_t>(rows));
-    std::iota(ord.begin(), ord.end(), 0u);
-    const double T = s.temperature;
-    if (full_vocab_draw(s, rows)) return sampling_detail::gumbel_argmax(ord.data(), pl.data(), ord.size(), T, key);
-    auto cmp = [&](uint32_t a, uint32_t b) { return pl[a] > pl[b] || (pl[a] == pl[b] && a < b); };
-    const int k = s.top_k > 0 ? std::min(s.top_k, rows) : rows;
-    if (k < rows) std::nth_element(ord.begin(), ord.begin() + k, ord.end(), cmp);
-    std::sort(ord.begin(), ord.begin() + k, cmp);
-    const double ref = pl[ord[0]];
-    std::vector<double> w(static_cast<size_t>(k));
-    double Z = 0;
-    for (int i = 0; i < k; ++i) Z += w[size_t(i)] = std::exp((double(pl[ord[size_t(i)]]) - ref) / T);
-    int n = k;
-    double cum = 0;
-    for (int i = 0; i < k; ++i) {
-        cum += w[size_t(i)];
-        if (cum >= double(s.top_p) * Z) { n = i + 1; break; }
-    }
-    std::vector<float> plo(static_cast<size_t>(n));
-    for (int i = 0; i < n; ++i) plo[size_t(i)] = pl[ord[size_t(i)]];
-    return sampling_detail::gumbel_argmax(ord.data(), plo.data(), size_t(n), T, key);
-}
+// Exact draw from all `rows` logits of one position (used by DS41/NemoChonk host top-p/top-k sampling, HeadSampler
+// fallback, TQLLM_DEBUG=full_head, and TQLLM_DEBUG=head_check). Bit-identical to sorting all `rows` logits descending.
+// Defined out-of-line in src/spec/token_sampling.cpp.
+uint32_t sample_reference(const float * logits, int rows, const SamplingParams & s, const std::vector<uint32_t> & recent,
+                          uint64_t key);
 
 // What a screened head knows about one position: exact logits of some rows, and bounds for all the others.
 struct ExactRows {

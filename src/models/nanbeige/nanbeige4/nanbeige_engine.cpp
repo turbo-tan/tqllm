@@ -4,14 +4,15 @@
 #include "dev_alloc.cuh"
 #include "attention_gen.cuh"
 #include "engine.hpp"
+#include "graph_runner.hpp"
 #include "nanbeige_config.hpp"
 #include "nanbeige_kernels.cuh"
+#include "nanbeige_streams.hpp"
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
 #include "token_sampling.hpp"
 #include "tqllm/tokenizer.hpp"
 
-#include <map>
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -57,6 +58,8 @@ struct Wm {
 struct Layer { Wm q, k, v, o, gate, up, down; Buf attn_norm, ffn_norm; };
 
 struct NanbeigeEngine final : Engine {
+    static constexpr size_t kMaxDecodeGraphs = 16;
+
     NanbeigeConfig cfg;
     uint32_t context_;
     int rows_ = 128;  // tokens per forward chunk
@@ -64,7 +67,7 @@ struct NanbeigeEngine final : Engine {
     cudaStream_t side_[2]{};
     cudaEvent_t ev_[4]{};
     bool forked_ = false;  // inside a graph capture: k / v and up run on side streams
-    std::map<int, cudaGraphExec_t> graph_;
+    FullStepGraphRunner<int> graph_runner_;
     cublasHandle_t blas{};
     Tokenizer tok_;
     Buf embd_, out_norm_;
@@ -89,9 +92,19 @@ struct NanbeigeEngine final : Engine {
         if (prop.major < 7) throw std::runtime_error("Nanbeige needs compute capability 7.0 (FP16) or newer");
         fp16_ = prop.major < 8;
         ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-        for (auto & x : side_) ck(cudaStreamCreateWithFlags(&x, cudaStreamNonBlocking));
-        for (auto & e : ev_) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
         try {
+            for (auto & x : side_) ck(cudaStreamCreateWithFlags(&x, cudaStreamNonBlocking));
+            for (auto & e : ev_) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+            {
+                GraphCachePolicy gpol{};
+                gpol.max_slots = kMaxDecodeGraphs;
+                gpol.warmup_hits = 1;
+                gpol.retry_clear_on_oom = true;
+                GraphRunnerHooks ghooks{};
+                ghooks.tag = "nanbeige";
+                ghooks.aux_streams = {{side_[0], dev}, {side_[1], dev}};
+                graph_runner_.configure(gpol, std::move(ghooks));
+            }
             cb(cublasCreate(&blas)); cb(cublasSetStream(blas, stream)); cb(cublasSetMathMode(blas, CUBLAS_TENSOR_OP_MATH));
             tok_.load(tokpath.empty() ? path : tokpath);
             const GgufFile f = gguf_open(path);
@@ -101,12 +114,37 @@ struct NanbeigeEngine final : Engine {
             load(f);
             allocate();
         } catch (...) {
-            if (blas) cublasDestroy(blas);
-            if (stream) cudaStreamDestroy(stream);
+            cleanup();
             throw;
         }
     }
-    ~NanbeigeEngine() override { for (auto & x : side_) cudaStreamDestroy(x); for (auto & e : ev_) cudaEventDestroy(e); for (auto & g : graph_) cudaGraphExecDestroy(g.second); if (blas) cublasDestroy(blas); if (stream) cudaStreamDestroy(stream); }
+    ~NanbeigeEngine() override { cleanup(); }
+
+    void cleanup() noexcept {
+        if (stream) (void) cudaStreamSynchronize(stream);
+        for (auto & x : side_) if (x) (void) cudaStreamSynchronize(x);
+        graph_runner_.clear();
+        for (auto & x : side_) {
+            if (x) {
+                cudaStreamDestroy(x);
+                x = nullptr;
+            }
+        }
+        for (auto & e : ev_) {
+            if (e) {
+                cudaEventDestroy(e);
+                e = nullptr;
+            }
+        }
+        if (blas) {
+            cublasDestroy(blas);
+            blas = nullptr;
+        }
+        if (stream) {
+            cudaStreamDestroy(stream);
+            stream = nullptr;
+        }
+    }
 
     Buf upload(const GgufFile & f, const std::string & name, bool matrix) {
         const auto & t = f.tensors.at(name);
@@ -178,9 +216,9 @@ struct NanbeigeEngine final : Engine {
     // TQT matrices read the input in TQ4's rotated basis: rotate() fills xr_ once for the matrices that share an input
     void rotate(const bf16 * input, int in, int n) { tqllm_cuda::tq4_rotate_h(input, xr_.as<__half>(), in, n, stream); }
     void linear(const Wm & wm, int out, int in, const bf16 * input, bf16 * output, int n, cudaStream_t st = nullptr) {
-        if (!st) st = stream;
+        const WeightFormat * fmt = wm.tq ? wm.m.fmt : nullptr;
+        st = nanbeige_product_stream(fmt && (n <= fmt->max_matvec_cols() || fmt->has_gemm()), stream, st);
         if (wm.tq) {
-            const WeightFormat * fmt = wm.m.fmt;
             const __half * xr = xr_.as<__half>();
             if (n <= fmt->max_matvec_cols()) { fmt->matvec(wm.m, xr, output, n, st); return; }
             if (fmt->has_gemm()) { fmt->gemm(wm.m, xr, output, n, st); return; }
@@ -211,21 +249,20 @@ struct NanbeigeEngine final : Engine {
         const int ipos = int(pos);
         ck(cudaMemcpyAsync(dpos_.p, &ipos, sizeof(int), cudaMemcpyHostToDevice, stream));
         ck(cudaMemcpyAsync(tokens_.p, ids, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
-        // decode (one token + head): the whole step is one CUDA graph per 1024-position bucket; token and position are read from device memory
+        // decode (one token + head): the whole step is one CUDA graph per 512-position bucket; token and position are read from device memory
         if (n == 1 && head) {
             const int bucket = std::min(int(context_), (int(pos) / 512 + 1) * 512);
-            auto & ge = graph_[bucket];
-            if (!ge) {
-                cudaGraph_t g{};
-                ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-                forked_ = true;
-                body(1, bucket, true);
-                forked_ = false;
-                ck(cudaStreamEndCapture(stream, &g));
-                ck(cudaGraphInstantiate(&ge, g, 0));
-                cudaGraphDestroy(g);
-            }
-            ck(cudaGraphLaunch(ge, stream));
+            graph_runner_.run(
+                stream, bucket, uint64_t(0),
+                [&] {
+                    struct ForkGuard {
+                        bool & f;
+                        explicit ForkGuard(bool & flag) noexcept : f(flag) { f = true; }
+                        ~ForkGuard() noexcept { f = false; }
+                    } fg(forked_);
+                    body(1, bucket, true);
+                },
+                [&] { body(1, int(pos) + 1, true); });
             return;
         }
         body(n, int(pos) + n, head);
@@ -339,6 +376,10 @@ struct NanbeigeEngine final : Engine {
         return best;
     }
     const float * logits() const override { return logits_.as<float>(); }
+    bool graph_stats(GraphStats & out) const override {
+        out = graph_runner_.stats();
+        return true;
+    }
 
     bool incremental() const override { return true; }
     void set_ignore_eos(bool on) override { ignore_eos_ = on; }

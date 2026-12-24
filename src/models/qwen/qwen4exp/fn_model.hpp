@@ -174,6 +174,23 @@ struct DecodeModel {
         }
         return total;
     }
+    size_t kv_host_bytes() const {
+        size_t total = 0;
+        for (size_t l = 0; l <= att.size(); ++l) {
+            const auto & a = l < att.size() ? att[l] : mtp_att;
+            if (a.k) total += a.k->host_bytes();
+            if (a.v) total += a.v->host_bytes();
+        }
+        return total;
+    }
+    size_t host_state_bytes() const {
+        size_t total = kv_host_bytes();
+        for (size_t l = 0; l <= att.size(); ++l) {
+            const auto & a = l < att.size() ? att[l] : mtp_att;
+            if (a.qsa) total += a.qsa->keys().host_bytes();
+        }
+        return total;
+    }
     DecodeModel(const Checkpoint & k, const Fixtures & f, MixedExpertCache & e, size_t capacity)
         : cp(k), fx(f), c(k.config), h(c.hidden), width(c.hidden * c.hc), experts(e),
           rec(size_t(k.trunk_state_slots())), att(size_t(k.trunk_state_slots())),

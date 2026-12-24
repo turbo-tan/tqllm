@@ -10,6 +10,8 @@
 #include "dequant.hpp"
 #include "dev_alloc.cuh"
 #include "gguf_mapped.hpp"
+#include "graph_runner.hpp"
+#include "host_staging.hpp"
 #include "quant_kernels.cuh"
 #include "token_sampling.hpp"
 #include "tqllm/tokenizer.hpp"
@@ -24,7 +26,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
-#include <map>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -40,6 +41,7 @@ namespace gk = tqllm_gemma4;
 constexpr int kDefaultChunkRows = 1024;
 constexpr int kMaxAttnSplits = 64;
 constexpr int kGraphBucketStep = 512;
+constexpr size_t kMaxDecodeGraphs = 16;
 
 void ck(cudaError_t e) {
     if (e != cudaSuccess) {
@@ -154,7 +156,7 @@ struct Gemma4Engine final : Engine {
 
     cudaStream_t stream_{};
     cublasHandle_t blas_{};
-    std::map<int, cudaGraphExec_t> graphs_;
+    FullStepGraphRunner<int> graph_runner_;
     Tokenizer tok_;
 
     std::vector<DevBuf> pool_;
@@ -184,10 +186,9 @@ struct Gemma4Engine final : Engine {
     DevBuf x_, norm_, q_, k_, v_, attn_, proj_, gate_, up_, gate_up_, mlp_;
     DevBuf ple_tok_, ple_mproj_, ple_layers_, ple_gate_, ple_gated_;
     DevBuf xh_, out16_, dq_, logits_, vlog_, amax_, part_, dpos_, tokens_;
-    int * h_pos_ = nullptr;
-    uint32_t * h_tokens_ = nullptr;
-    std::vector<uint16_t> host_emb_stage_;
-    std::vector<uint16_t> host_ple_stage_;
+    PassInputs inputs_;                   // token ids and position of a pass
+    StagePair<uint16_t> host_emb_stage_;  // BF16 rows of the tables that stay in system memory
+    StagePair<uint16_t> host_ple_stage_;
 
     std::vector<uint32_t> cached_;
     struct GenState {
@@ -225,6 +226,15 @@ struct Gemma4Engine final : Engine {
 
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
         try {
+            {
+                GraphCachePolicy gpol{};
+                gpol.max_slots = kMaxDecodeGraphs;
+                gpol.warmup_hits = 1;
+                gpol.retry_clear_on_oom = true;
+                GraphRunnerHooks ghooks{};
+                ghooks.tag = "gemma4";
+                graph_runner_.configure(gpol, std::move(ghooks));
+            }
             cb(cublasCreate(&blas_));
             cb(cublasSetStream(blas_, stream_));
             cb(cublasSetMathMode(blas_, CUBLAS_TENSOR_OP_MATH));
@@ -258,20 +268,13 @@ struct Gemma4Engine final : Engine {
     }
 
     void cleanup() noexcept {
-        for (auto & kv : graphs_) {
-            if (kv.second) {
-                cudaGraphExecDestroy(kv.second);
-            }
+        if (stream_) {
+            (void) cudaStreamSynchronize(stream_);
         }
-        graphs_.clear();
-        if (h_pos_) {
-            cudaFreeHost(h_pos_);
-            h_pos_ = nullptr;
-        }
-        if (h_tokens_) {
-            cudaFreeHost(h_tokens_);
-            h_tokens_ = nullptr;
-        }
+        graph_runner_.clear();
+        inputs_.reset();
+        host_emb_stage_.reset();
+        host_ple_stage_.reset();
         if (blas_) {
             cublasDestroy(blas_);
             blas_ = nullptr;
@@ -569,19 +572,18 @@ struct Gemma4Engine final : Engine {
             ple_gate_ = DevBuf(R * PLE * sizeof(bf16));
             ple_gated_ = DevBuf(R * PLE * sizeof(bf16));
             if (!ple_embd_on_device_) {
-                host_ple_stage_.resize(R * PLE_TOT);
+                host_ple_stage_.reserve(R * PLE_TOT, "gemma4: per-layer embedding staging");
             }
         }
         if (!embd_on_device_) {
-            host_emb_stage_.resize(R * H);
+            host_emb_stage_.reserve(R * H, "gemma4: embedding staging");
         }
 
         logits_ = DevBuf(static_cast<size_t>(hp_.vocab_size) * sizeof(float));
         amax_ = DevBuf(sizeof(uint32_t));
         dpos_ = DevBuf(sizeof(int));
         tokens_ = DevBuf(R * sizeof(uint32_t));
-        ck(cudaMallocHost(&h_pos_, sizeof(int)));
-        ck(cudaMallocHost(&h_tokens_, R * sizeof(uint32_t)));
+        inputs_.reserve(R, "gemma4: token staging");
         part_ = DevBuf(gk::attention_swa_split_floats(static_cast<int>(hp_.n_head), static_cast<int>(max_hd_),
                                                       kMaxAttnSplits) *
                        sizeof(float));
@@ -689,21 +691,23 @@ struct Gemma4Engine final : Engine {
             const std::vector<float> rows_f32 = mapped_->gather_rows("token_embd.weight", row_ids);
             const float emb_scale = std::sqrt(static_cast<float>(hp_.n_embd));
             const size_t total = rows_f32.size();
+            uint16_t * stage = host_emb_stage_.next(total, "gemma4: embedding staging");
             for (size_t i = 0; i < total; ++i) {
-                host_emb_stage_[i] = f32_to_bf16_bits(rows_f32[i] * emb_scale);
+                stage[i] = f32_to_bf16_bits(rows_f32[i] * emb_scale);
             }
-            ck(cudaMemcpyAsync(x_.p, host_emb_stage_.data(), total * sizeof(uint16_t), cudaMemcpyHostToDevice,
-                               stream_));
+            ck(cudaMemcpyAsync(x_.p, stage, total * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_));
+            host_emb_stage_.sent(stream_, "gemma4: embedding copy");
         }
 
         if (hp_.has_ple() && !ple_embd_on_device_) {
             const std::vector<float> ple_f32 = mapped_->gather_rows("per_layer_token_embd.weight", row_ids);
             const size_t total = ple_f32.size();
+            uint16_t * stage = host_ple_stage_.next(total, "gemma4: per-layer embedding staging");
             for (size_t i = 0; i < total; ++i) {
-                host_ple_stage_[i] = f32_to_bf16_bits(ple_f32[i]);
+                stage[i] = f32_to_bf16_bits(ple_f32[i]);
             }
-            ck(cudaMemcpyAsync(ple_tok_.p, host_ple_stage_.data(), total * sizeof(uint16_t), cudaMemcpyHostToDevice,
-                               stream_));
+            ck(cudaMemcpyAsync(ple_tok_.p, stage, total * sizeof(uint16_t), cudaMemcpyHostToDevice, stream_));
+            host_ple_stage_.sent(stream_, "gemma4: per-layer embedding copy");
         }
     }
 
@@ -879,11 +883,7 @@ struct Gemma4Engine final : Engine {
                 throw std::runtime_error("gemma4: token id outside vocabulary");
             }
         }
-        *h_pos_ = static_cast<int>(pos);
-        std::memcpy(h_tokens_, ids, static_cast<size_t>(n) * sizeof(uint32_t));
-        ck(cudaMemcpyAsync(dpos_.p, h_pos_, sizeof(int), cudaMemcpyHostToDevice, stream_));
-        ck(cudaMemcpyAsync(tokens_.p, h_tokens_, static_cast<size_t>(n) * sizeof(uint32_t), cudaMemcpyHostToDevice,
-                           stream_));
+        inputs_.send(ids, static_cast<size_t>(n), pos, tokens_.p, dpos_.p, stream_, "gemma4: token copy");
         if (!embd_on_device_ || (hp_.has_ple() && !ple_embd_on_device_)) {
             stage_host_inputs(ids, n);
         }
@@ -891,16 +891,10 @@ struct Gemma4Engine final : Engine {
         if (n == 1 && head) {
             const int bucket = std::min(static_cast<int>(context_),
                                         (static_cast<int>(pos) / kGraphBucketStep + 1) * kGraphBucketStep);
-            auto & ge = graphs_[bucket];
-            if (!ge) {
-                cudaGraph_t g{};
-                ck(cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal));
-                forward_body(1, bucket, true);
-                ck(cudaStreamEndCapture(stream_, &g));
-                ck(cudaGraphInstantiate(&ge, g, 0));
-                cudaGraphDestroy(g);
-            }
-            ck(cudaGraphLaunch(ge, stream_));
+            graph_runner_.run(
+                stream_, bucket, uint64_t(0),
+                [&] { forward_body(1, bucket, true); },
+                [&] { forward_body(1, static_cast<int>(pos) + 1, true); });
             return;
         }
         forward_body(n, static_cast<int>(pos) + n, head);
@@ -1104,6 +1098,10 @@ struct Gemma4Engine final : Engine {
     }
 
     const std::vector<uint32_t> & spec_tokens(int) const override { return gen_.out; }
+    bool graph_stats(GraphStats & out) const override {
+        out = graph_runner_.stats();
+        return true;
+    }
     void synchronize() override { ck(cudaStreamSynchronize(stream_)); }
     uint32_t layers() const override { return hp_.n_layer; }
     uint32_t hidden() const override { return hp_.n_embd; }
