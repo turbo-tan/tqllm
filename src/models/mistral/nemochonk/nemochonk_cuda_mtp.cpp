@@ -56,20 +56,13 @@ void NemoChonkCuda::run_mtp_layer(const float * h_in, const uint32_t * toks, int
                                          : (mat_wants_half(mw.router, 1) || mat_wants_half(mw.latent_down, 1));
     const float * lat_p = lat_buf;
     auto route_and_stage = [&](const float * norm_in, const __half * norm_h) {
-        const float * rl_p = route_logits;
-        lat_p = lat_buf;
-        if (mw.moe_pre_fused.p) {
-            project(mw.moe_pre_fused, norm_in, norm_h, moe_pre_out, 1);
-            rl_p = moe_pre_out;
-            lat_p = moe_pre_out + E;
-        } else {
-            project(mw.router, norm_in, norm_h, route_logits, 1);
-            project(mw.latent_down, norm_in, norm_h, lat_buf, 1);
-        }
+        const float * rl_p = nullptr;
+        project_moe_pre(mw, norm_in, norm_h, 1, rl_p, lat_p);
         moe_common::route_sigmoid_topk(rl_p, mw.router_bias, expert_ids, route_weights, E, K,
                                        cfg.expert_weights_norm, cfg.routed_scale, cfg.router_bias_on_logits, 1, s());
         if (overlap_ready) {
-            common::f32_to_half(lat_p, expert_lat_h, L, s());
+            const bool need_lat_h = use_cpu || mw.moe_idx < 0 || size_t(mw.moe_idx) >= moe_is_a8.size() || !moe_is_a8[size_t(mw.moe_idx)];
+            if (need_lat_h) common::f32_to_half(lat_p, expert_lat_h, L, s());
             if (!full_gpu) {
                 nemochonk_check(cudaMemcpyAsync(pinned_experts, expert_ids, size_t(K) * sizeof(int),
                                                 cudaMemcpyDeviceToHost, s()), "reading MTP routed IDs");

@@ -467,8 +467,16 @@ void test_config_bounds_rejection(const GgufFile & base) {
     }
     {
         GgufFile bad = base;
-        bad.kv["nemochonk.expert_feed_forward_length"].arr = {0.0, 0.0, 128.0, 256.0};  // heterogeneous ff_exp
+        bad.kv["nemochonk.expert_feed_forward_length"].arr = {0.0, 0.0, -128.0, 256.0};  // negative ff_exp
         expect_throw(bad);
+    }
+    {
+        GgufFile het = base;
+        het.kv["nemochonk.expert_feed_forward_length"].arr = {0.0, 0.0, 128.0, 256.0};
+        het.kv["nemochonk.expert_shared_feed_forward_length"].num = 256.0;
+        const NemoChonkConfig hcfg = nemochonk_parse_config(het);
+        CHECK(hcfg.layers[2].ff_exp == 128 && hcfg.layers[3].ff_exp == 256);
+        CHECK(hcfg.ff_exp_default == 256 && hcfg.shared_ff() == 256);
     }
     {
         GgufFile bad = base;

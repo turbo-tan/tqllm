@@ -647,6 +647,7 @@ if(TQLLM_CUDA)
   endif()
   if(TQLLM_MODEL_NEMOCHONK)
   target_sources(tqllm PRIVATE src/backends/cuda/builtin_nemochonk.cpp src/models/mistral/nemochonk/nemochonk_cuda.cpp src/models/mistral/nemochonk/nemochonk_cuda_load.cpp
+    src/models/mistral/nemochonk/nemochonk_cuda_setup_experts.cpp
     src/models/mistral/nemochonk/nemochonk_kv.cpp src/models/mistral/nemochonk/nemochonk_host_tier.cpp src/models/mistral/nemochonk/nemochonk_cuda_mtp.cpp
     src/models/mistral/nemochonk/nemochonk_cuda_forward.cpp src/models/mistral/nemochonk/nemochonk_cuda_graph.cpp src/models/mistral/nemochonk/nemochonk_cuda_moe.cpp
     src/models/mistral/nemochonk/nemochonk_cuda_prefill.cpp
@@ -663,6 +664,10 @@ if(TQLLM_CUDA)
     target_link_libraries(test-nemochonk-cuda-parity PRIVATE tqllm-nemochonk-host tqllm CUDA::cudart Threads::Threads)
     add_test(NAME nemochonk-cuda-parity COMMAND test-nemochonk-cuda-parity)
     set_tests_properties(nemochonk-cuda-parity PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)
+    add_executable(test-nemochonk-fitq2 tests/nemochonk_fitq2.cpp)
+    target_link_libraries(test-nemochonk-fitq2 PRIVATE tqllm-nemochonk-host tqllm CUDA::cudart)
+    add_test(NAME nemochonk-fitq2 COMMAND test-nemochonk-fitq2)
+    set_tests_properties(nemochonk-fitq2 PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 90)
     add_executable(test-ds41-cuda tests/ds41_cuda.cpp tests/ds41_cuda_kernels.cpp tests/ds41_cuda_indexer.cpp)
     target_link_libraries(test-ds41-cuda PRIVATE tqllm CUDA::cudart)
     add_test(NAME ds41-cuda COMMAND test-ds41-cuda)

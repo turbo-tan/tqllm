@@ -124,6 +124,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         for(int p=0;p<3;++p)s.validate(payload[p],layer,p,bank);
         incoming.push_back({id, std::move(payload), pp});
     }
+    const int layer_ff = s.ff_of(layer);
     if (!bank) {
         const auto & first = incoming.front().payload;
         if (!s.tier) for (const auto & item : incoming) {
@@ -136,8 +137,8 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
                     throw std::invalid_argument("mixed cache: types vary within a layer projection");
                 size_t slot = 0;
                 if (first[p].bytes.size != payload[p].bytes.size &&
-                    expert_weight_format(first[p].type)->expert_slot_layout(first[p].type, p == 2 ? s.hidden : s.ff,
-                        p == 2 ? s.ff : s.hidden, first[p].bytes.size, slot))
+                    expert_weight_format(first[p].type)->expert_slot_layout(first[p].type, p == 2 ? s.hidden : layer_ff,
+                        p == 2 ? layer_ff : s.hidden, first[p].bytes.size, slot))
                     throw std::invalid_argument("mixed cache: slot size varies within a layer projection");
             }
         }
@@ -225,14 +226,14 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     const bool pipeline_eligible = s.pipeline_loader_misses && all_load_into && s.miss_stream && !incoming.empty() &&
                                    !s.prepacked && !s.batch_source && !s.async_batch_source && s.start_repack_pool();
     bool gpu_repack = pipeline_eligible && bank->stride[0] != 0 && incoming.size() >= kGpuRepackMin &&
-                      s.hidden > 0 && s.ff > 0 && (s.hidden % 256) == 0 && (s.ff % 256) == 0;
+                      s.hidden > 0 && layer_ff > 0 && (s.hidden % 256) == 0 && (layer_ff % 256) == 0;
     std::array<int, 3> gpu_repack_kind{}, gpu_repack_blocks{};
     std::array<size_t, 3> gpu_raw_off{}, gpu_raw_bytes{};
     size_t gpu_raw_slot_bytes = 0;
     if (gpu_repack) {
         for (int p = 0; p < 3 && gpu_repack; ++p) {
             const int kind = expert_weight_format(types[size_t(p)])->gpu_repack_kind();
-            const int rows = p == 2 ? s.hidden : s.ff, cols = p == 2 ? s.ff : s.hidden;
+            const int rows = p == 2 ? s.hidden : layer_ff, cols = p == 2 ? layer_ff : s.hidden;
             if (!bank->matrices[p].p || !bank->matrices[p].aux ||
                 !tqllm_cuda::udq_gpu_repack_plane_sizes(kind, rows, cols, bank->stride[p], bank->aux_stride[p],
                                                         gpu_repack_blocks[size_t(p)], gpu_raw_bytes[size_t(p)])) {
@@ -379,7 +380,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             back_dst.clear(); back_src.clear(); back_bytes.clear();
         }
         if (!back_col_down.empty()) {
-            s.d2h_col_down_batch(back_col_down, up);
+            s.d2h_col_down_batch(layer, back_col_down, up);
             back_col_down.clear();
         }
         if (!batch_dst.empty()) {
@@ -388,7 +389,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             batch_dst.clear(); batch_src.clear(); batch_bytes.clear();
         }
         if (!h2d_col_down.empty()) {
-            s.h2d_col_down_batch(h2d_col_down, up);
+            s.h2d_col_down_batch(layer, h2d_col_down, up);
             h2d_col_down.clear();
         }
     };
@@ -416,7 +417,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         auto repack_one = [&](size_t k, int p) {
             const size_t stride = bank->stride[p], aux_stride = bank->aux_stride[p];
             if (!stride) { repacked[k].p[size_t(p)] = nullptr; repacked[k].aux[size_t(p)] = nullptr; return; }
-            const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
+            const int cols = p == 2 ? layer_ff : s.hidden, rows = p == 2 ? s.hidden : layer_ff;
             char * dst_p = s.staging + (stage_base + k) * per_expert + proj_off[size_t(p)];
             char * dst_aux = aux_stride ? (dst_p + stride) : nullptr;
             const auto & payload = incoming[first + k].payload[p];
@@ -450,7 +451,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
     if (half_first) {
         for (int p = 0; p < 3; ++p) {
             if (!bank->stride[p]) continue;
-            const int rows = p == 2 ? s.hidden : s.ff;
+            const int rows = p == 2 ? s.hidden : layer_ff;
             const auto & payload = incoming[0].payload[p];
             if (!expert_weight_format(payload.type)->has_row_split_load_into() ||
                 rows < 2 || (rows % 2) != 0 || (s.tiled_experts && (rows % 32) != 0) ||
@@ -467,7 +468,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         if (!pool) throw std::logic_error("mixed cache: repack pool unavailable");
         pool->run(3, [&](int p) {
             if (!bank->stride[p]) { repacked[0].p[size_t(p)] = nullptr; repacked[0].aux[size_t(p)] = nullptr; return; }
-            const int cols = p == 2 ? s.ff : s.hidden, rows = (p == 2 ? s.hidden : s.ff) / 2;
+            const int cols = p == 2 ? layer_ff : s.hidden, rows = (p == 2 ? s.hidden : layer_ff) / 2;
             const size_t half_w = bank->stride[p] / 2, half_aux = bank->aux_stride[p] / 2;
             char * dst_p = s.staging + idx * per_expert + proj_off[size_t(p)] + size_t(part) * half_w;
             char * dst_aux = half_aux
@@ -722,7 +723,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
             tqllm_cuda::UdqSplitJob job{};
             for (int p = 0; p < 3; ++p) {
                 const auto & destination = bank->matrices[p];
-                const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
+                const int cols = p == 2 ? layer_ff : s.hidden, rows = p == 2 ? s.hidden : layer_ff;
                 const bool ptiled = s.tiled_experts && (rows % 16) == 0 && (cols % 128) == 0;
                 job.plane[p] = {
                     s.raw_repack.dev[slot_h] + gpu_raw_off[size_t(p)],
@@ -791,7 +792,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         } else
         for (int p = 0; p < 3 && (idle_host(), true); ++p) {
             if (!bank->stride[p]) continue;
-            const int cols = p == 2 ? s.ff : s.hidden, rows = p == 2 ? s.hidden : s.ff;
+            const int cols = p == 2 ? layer_ff : s.hidden, rows = p == 2 ? s.hidden : layer_ff;
             // Repack straight into pinned staging; the loader's row data and aux land there back to back.
             Upload stage = [&](const void * data, size_t bytes) {
                 if (offset + bytes > s.staging_bytes) throw std::invalid_argument("mixed cache: staging overflow");
@@ -940,6 +941,32 @@ std::vector<int> MixedExpertCache::prepare_for_compute(int layer, const std::vec
     auto physical = prepare(layer, ids, temporary_slots);
     wait_misses();
     return physical;
+}
+
+void MixedExpertCache::set_layer_slots(const std::vector<int> & caps) {
+    auto & s = *state_;
+    if (!s.banks.empty()) throw std::logic_error("mixed cache: per-layer slots must be set before the first bank");
+    if (int(caps.size()) != s.layers) throw std::invalid_argument("mixed cache: per-layer slots need one count per layer");
+    for (int l = 0; l < s.layers; ++l) {
+        const int c = caps[size_t(l)];
+        if (c <= 0 || c > s.experts || int64_t(c) * std::max(s.hidden, s.ff_of(l)) > std::numeric_limits<int>::max())
+            throw std::invalid_argument("mixed cache: per-layer slot count out of range");
+    }
+    s.layer_cap = caps; s.layer_plan = caps;
+}
+
+void MixedExpertCache::set_layer_ff(const std::vector<int> & per_layer) {
+    auto & s = *state_;
+    if (!s.banks.empty() || !s.saved_cap.empty())
+        throw std::logic_error("mixed cache: per-layer ff must be set before the first bank or probe");
+    if (int(per_layer.size()) != s.layers)
+        throw std::invalid_argument("mixed cache: per-layer ff needs one size per layer");
+    for (int l = 0; l < s.layers; ++l) {
+        const int f = per_layer[size_t(l)];
+        if (f <= 0 || int64_t(std::max(s.capacity, s.cap_of(l))) * std::max(s.hidden, f) > std::numeric_limits<int>::max())
+            throw std::invalid_argument("mixed cache: per-layer ff out of range");
+    }
+    s.layer_ff = per_layer;
 }
 
 }  // namespace tqllm

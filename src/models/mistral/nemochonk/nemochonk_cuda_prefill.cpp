@@ -204,7 +204,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
     try {
         ensure_kv_mapped(wpos + W);
         const int H = cfg.hidden, S = cfg.hc_mult, L = cfg.moe_latent_dim;
-        const int E = cfg.n_expert, K = cfg.n_expert_used, F = cfg.ff_exp_default;
+        const int E = cfg.n_expert, K = cfg.n_expert_used, F_max_exp = cfg.max_ff_exp();
         const size_t h_stride = size_t(S) * size_t(H);
         const size_t max_slot_b = max_moe_slot_bytes;
         const int nvme_wave_slots = host_tier_partial_ram ? sw_nvme_wave_slots() : 0;
@@ -332,7 +332,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             dequant_half, dequant_half_elems, bank.get(), temp_dq_guard.attached_scratch);
         if (any_mmq_experts && sp.batch_cap > 0) {
             const size_t mq_x_b = (L % 128 == 0) ? tqllm_cuda::mmq_act_bytes(sp.batch_cap, L) : 0u;
-            const size_t mq_a_b = (F % 128 == 0) ? tqllm_cuda::mmq_act_bytes(sp.batch_cap, F) : 0u;
+            const size_t mq_a_b = (F_max_exp % 128 == 0) ? tqllm_cuda::mmq_act_bytes(sp.batch_cap, F_max_exp) : 0u;
             const size_t need_mq_b = std::max(mq_x_b, mq_a_b);
             const int need_tiles = std::max(E, tqllm_cuda::mmq_device_tiles_bound(sp.batch_cap, E, 8));
             sp.attach_mmq_scratch(need_mq_b, need_tiles,
@@ -785,24 +785,9 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                                           : (mat_wants_half(w.router, nw) || mat_wants_half(w.latent_down, nw));
                     nemochonk_cuda::hc_read_rmsnorm(streams_buf, w.hc_moe_read, w.ffn_pre_exp_norm, shortcut_buf,
                                                     sc_h ? input_half : nullptr, H, cfg.rms_eps, nw, s());
-                    const float * rl_p = route_logits;
-                    const float * lat_p = lat_buf;
-                    if (w.moe_pre_fused.p) {
-                        project(w.moe_pre_fused, shortcut_buf, sc_h ? input_half : nullptr, moe_pre_out, nw);
-                        if (nw == 1) {
-                            rl_p = moe_pre_out;
-                            lat_p = moe_pre_out + E;
-                        } else {
-                            nemochonk_cuda::split_2_f32(moe_pre_out, route_logits, E, lat_buf, L, nw, s());
-                        }
-                    } else {
-                        const bool both_bf16 =
-                            (w.router.type == GGML_BF16 && w.latent_down.type == GGML_BF16 &&
-                             input_bf16 && size_t(nw) * size_t(H) <= input_half_elems);
-                        project(w.router, shortcut_buf, sc_h ? input_half : nullptr, route_logits, nw);
-                        project(w.latent_down, shortcut_buf, sc_h ? input_half : nullptr, lat_buf, nw,
-                                true, false, /*reuse_bf16_x=*/both_bf16);
-                    }
+                    const float * rl_p = nullptr;
+                    const float * lat_p = nullptr;
+                    project_moe_pre(w, shortcut_buf, sc_h ? input_half : nullptr, nw, rl_p, lat_p, /*allow_bf16_reuse=*/true);
                     moe_common::route_sigmoid_topk(rl_p, w.router_bias, expert_ids, route_weights, E, K,
                                                    cfg.expert_weights_norm, cfg.routed_scale,
                                                    cfg.router_bias_on_logits, nw, s());
@@ -889,6 +874,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             } else {
                 // ---------------- Pass B: Expert-Major Routed MoE across ALL W tokens ----------------
                 const int mi = w.moe_idx;
+                const int F = moe_ff_of(mi);
                 nemochonk_check(cudaMemsetAsync(sp.whole_lat_acc, 0, size_t(W) * size_t(L) * sizeof(float), s()),
                                 "clearing super-window latent accumulator");
                 if (shared_dq_scratch && copy_s != s()) {
@@ -955,7 +941,16 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         auto run_proj = [&](const Mat & m, int rows, int cols, const __half * xin,
                                             __nv_bfloat16 * yout, bool use_mmq, const char * tag) {
                             bool ok = false;
-                            if (use_mmq) {
+                            if (m.fmt->has_expert_a8()) {
+                                const A8ExpertRoutes r_sw{nullptr, sp.d_counts[size_t(buf)], sp.d_groups[size_t(buf)],
+                                                          a_batch, 1, slots_bank, cap};
+                                const size_t act_b = m.fmt->a8_act_bytes(cols, a_batch);
+                                const size_t ex_b = m.fmt->expert_a8_extra_bytes(rows, cols, r_sw, false);
+                                m.fmt->expert_down_a8(m, rows, xin, r_sw, {yout}, /*bf16=*/true, s(),
+                                                      a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, act_b),
+                                                      a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, ex_b));
+                                ok = true;
+                            } else if (use_mmq) {
                                 const int fid = m.fmt->expert_kernel_id();
                                 tqllm_cuda::mmq_quantize_act(xin, a_batch, cols, sp.mq_act, s(),
                                                              tqllm_cuda::mmq_act_layout(fid));
