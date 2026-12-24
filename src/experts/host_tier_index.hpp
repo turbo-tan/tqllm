@@ -45,8 +45,14 @@ public:
     void set_frequency_admission(bool on) {
         freq_mode_ = on;
         if (on && freq_.empty()) freq_.assign(size_t(layers_) * size_t(experts_), 0);
+        if (!on) drain_window_to_main();
     }
-    bool frequency_admission() const { return freq_mode_; }
+    bool frequency_admission() const noexcept { return freq_mode_; }
+    bool in_window(int b) const noexcept { return b >= 0 && size_t(b) < blocks_.size() && blocks_[size_t(b)].in_win; }
+    int window_size() const noexcept { return win_size_; }
+    int window_capacity() const noexcept {
+        return (freq_mode_ && active() >= kWinMinActive) ? (active() / kWinDivisor) : 0;
+    }
     void credit(int layer, int expert, uint16_t weight = 1) {
         if (!freq_mode_ || !weight) return;
         note_freq(key(layer, expert), weight);
@@ -61,10 +67,10 @@ public:
         const size_t l = size_t(layer);
         return layer_resident_.at(l) - layer_released_.at(l);
     }
-    int blocks() const { return int(blocks_.size()); }
-    int active() const { return int(blocks_.size()) - off_; }
-    int resident() const { return resident_; }
-    int releasable() const { return released_count_; }
+    int blocks() const noexcept { return int(blocks_.size()); }
+    int active() const noexcept { return int(blocks_.size()) - off_; }
+    int resident() const noexcept { return resident_; }
+    int releasable() const noexcept { return released_count_; }
     // the block holding (layer, expert), -1 if none; a hit is touched (most recently used, read in this epoch)
     int find(int layer, int expert) {
         const size_t k = key(layer, expert);
@@ -84,19 +90,17 @@ public:
     }
     int peek(int layer, int expert) const { return where_[key(layer, expert)]; }
     void touch(int b) {
-        auto & x = blocks_.at(size_t(b));
-        x.used = epoch_;
-        clear_released(x);
-        unlink(b);
-        push_mru(b);
+        blocks_.at(size_t(b)).used = epoch_;
+        restore_mru(b);
     }
     // A released block whose GPU copy was evicted returns to MRU without bumping its copy epoch.
     void restore_mru(int b) {
         auto & x = blocks_.at(size_t(b));
         if (x.key < 0) return;
         clear_released(x);
+        const bool keep_win = x.in_win;
         unlink(b);
-        push_mru(b);
+        push_mru(b, keep_win);
     }
     void pin(int b) {
         auto & x = blocks_.at(size_t(b));
@@ -197,12 +201,17 @@ public:
         assign_block(b, layer, k);
         return b;
     }
-    // Frequency-gated admission for decode/verify cold misses:
-    // - Always admits into a safe free block or a safe released (VRAM-duplicate) block.
-    // - Otherwise compares the candidate's decayed frequency against the coldest sampled LRU victim;
-    //   1-shot cold misses (freq < 2 or freq < victim_freq) are bypassed (-1) so they stream through
-    //   temporary CPU scratch without evicting warm HostTier residents.
-    int try_take_admit(int layer, int expert, const std::function<void()> & fence, bool for_cpu = false) {
+    // W-TinyLFU frequency-gated admission for decode/verify cold misses:
+    // - Always admits into a safe free block (into Main) or a safe released VRAM-duplicate block
+    //   (refilling the window when `win_size_ < wcap`, otherwise Main).
+    // - When `allow_window` and the cache has >= kWinMinActive blocks, absorbs newly arriving misses into
+    //   a 10% LRU admission window so same-turn bursts hit in RAM on their 2nd use instead of re-reading
+    //   storage; when full, the oldest safe window block duels the coldest Main LRU-tail victim (promoting
+    //   into Main only when `wf >= mf && (wf >= 2 || mf == 0)`), keeping 1-shot scans out of Main.
+    // - When the window is inactive (`active() < kWinMinActive` or `allow_window == false`), or when every
+    //   window block is pinned / in the open epoch while full, falls back to direct TinyLFU against Main.
+    int try_take_admit(int layer, int expert, const std::function<void()> & fence,
+                       bool for_cpu = false, bool allow_window = true) {
         if (!freq_mode_) {
             const int b = take(layer, expert, fence);
             if (b >= 0 && for_cpu) blocks_[size_t(b)].used = 0;
@@ -210,28 +219,74 @@ public:
         }
         const size_t k = key(layer, expert);
         if (where_[k] >= 0) throw std::logic_error("host tier: take of a held expert");
-        if (int b = take_free_or_released_safe(); b >= 0) {
-            assign_block(b, layer, k, for_cpu);
-            return b;
-        }
+        const int wcap = allow_window ? window_capacity() : 0;
+        auto take_free_or_rel = [&]() -> int {
+            if (int b = take_free_safe(); b >= 0) {
+                assign_block(b, layer, k, for_cpu, /*to_win=*/false);
+                return b;
+            }
+            if (int b = take_released_safe(); b >= 0) {
+                assign_block(b, layer, k, for_cpu, /*to_win=*/wcap > 0 && win_size_ < wcap);
+                return b;
+            }
+            return -1;
+        };
+        if (int b = take_free_or_rel(); b >= 0) return b;
         // Reclaim an earlier-epoch free or released (VRAM-duplicate) block via fence before evicting a live warm resident,
         // except on the CPU lane (`for_cpu == true`): CPU misses have a zero-stall scratch fallback and must never block
         // on in-flight GPU H2D DMA (completed copies advance `safe_` asynchronously via tier_poll()).
         if (!for_cpu && fence && any_unpinned_free_or_released_prior_epoch()) {
             fence(); complete(epoch_); ++stats_.fences;
-            if (int b = take_free_or_released_safe(); b >= 0) {
-                assign_block(b, layer, k, for_cpu);
-                return b;
-            }
+            if (int b = take_free_or_rel(); b >= 0) return b;
         }
-        int vic = pick_freq_victim_safe();
-        if (vic < 0 && !for_cpu && any_unpinned()) {
+        auto run_fence = [&]() {
             if (!fence) throw std::logic_error("host tier: a block needs a fence and none was given");
             fence(); complete(epoch_); ++stats_.fences;
-            if (int b = take_free_or_released_safe(); b >= 0) {
-                assign_block(b, layer, k, for_cpu);
-                return b;
+        };
+        if (wcap > 0) {
+            auto try_window = [&]() -> int {
+                int dst = -1;
+                if (win_size_ < wcap) {
+                    dst = pick_freq_victim_safe();
+                } else {
+                    const int wb = pick_win_victim_safe();
+                    if (wb < 0) return -1;
+                    const int mv = pick_freq_victim_safe();
+                    const uint16_t wf = freq_[size_t(blocks_[size_t(wb)].key)];
+                    if (mv >= 0) {
+                        const uint16_t mf = freq_[size_t(blocks_[size_t(mv)].key)];
+                        if (wf >= mf && (wf >= 2 || mf == 0)) {
+                            // Promote winning window resident into Main without copying bytes (keep used epoch intact).
+                            unlink(wb);
+                            push_mru(wb);
+                            dst = mv;
+                        }
+                    }
+                    if (dst < 0) dst = wb;
+                }
+                if (dst < 0) return -1;
+                evict_block(dst);
+                assign_block(dst, layer, k, for_cpu, /*to_win=*/true);
+                return dst;
+            };
+            if (int b = try_window(); b >= 0) return b;
+            const int need_list = (win_size_ < wcap) ? lru_ : win_lru_;
+            if (!for_cpu && any_unpinned_list_prior(need_list)) {
+                run_fence();
+                if (int b = take_free_or_rel(); b >= 0) return b;
+                if (int b = try_window(); b >= 0) return b;
             }
+            if (win_size_ < wcap) {
+                if (for_cpu) ++stats_.bypassed;
+                else ++stats_.refused;
+                return -1;
+            }
+            // Window is full with every window block pinned or in the open epoch: fall through to direct Main TinyLFU.
+        }
+        int vic = pick_freq_victim_safe();
+        if (vic < 0 && !for_cpu && any_unpinned_list_prior(lru_)) {
+            run_fence();
+            if (int b = take_free_or_rel(); b >= 0) return b;
             vic = pick_freq_victim_safe();
         }
         if (vic < 0) {
@@ -246,7 +301,7 @@ public:
             return -1;
         }
         evict_block(vic);
-        assign_block(vic, layer, k, for_cpu);
+        assign_block(vic, layer, k, for_cpu, /*to_win=*/false);
         return vic;
     }
     // Non-blocking (zero GPU fence) admission for scan_bypass prefill lots:
@@ -362,6 +417,7 @@ public:
             x.off = true; ++off_; gone[size_t(b)] = 1; ++stats_.retired;
         }
         free_remove_if([&](const Freed & f) { return gone[size_t(f.block)] != 0; });
+        drain_window_to_main();
         if (active() == 0) {
             std::fill(layer_seen_.begin(), layer_seen_.end(), uint8_t(0));
             unseen_layers_ = class_layers_;
@@ -405,11 +461,14 @@ public:
 
 private:
     static constexpr int kVictimSample = 48;
+    static constexpr int kMaxVictimSample = 1024;
+    static constexpr int kWinMinActive = 20;
+    static constexpr int kWinDivisor = 10;
     struct Block {
         int64_t key = -1;
         uint64_t used = 0;
         int pins = 0, ext_pins = 0, prev = -1, next = -1;
-        bool linked = false, off = false, released = false;
+        bool linked = false, off = false, released = false, in_win = false;
         bool is_pinned() const { return pins > 0 || ext_pins > 0; }
     };
     struct Freed { int block; uint64_t at; };
@@ -426,18 +485,16 @@ private:
             for (uint16_t & f : freq_) f = uint16_t(f >> 1);
         }
     }
-    void assign_block(int b, int layer, size_t k, bool for_cpu = false) {
+    void assign_block(int b, int layer, size_t k, bool for_cpu = false, bool to_win = false) {
         auto & x = blocks_[size_t(b)];
+        clear_released(x);
         x.key = int64_t(k);
         where_[k] = b;
         ++resident_;
         ++layer_resident_[size_t(layer)];
-        if (for_cpu) {
-            x.used = 0;
-            restore_mru(b);
-        } else {
-            touch(b);
-        }
+        unlink(b);
+        x.used = for_cpu ? 0 : epoch_;
+        push_mru(b, to_win);
         pin(b);
     }
     void clear_released(Block & x) noexcept {
@@ -488,10 +545,18 @@ private:
         free_size_ = w;
     }
     bool safe(const Block & x) const { return x.used < safe_; }
+    bool any_unpinned_list_prior(int head) const noexcept {
+        for (int b = head; b >= 0; b = blocks_[size_t(b)].next) {
+            const auto & x = blocks_[size_t(b)];
+            if (!x.is_pinned() && x.used < epoch_) return true;
+        }
+        return false;
+    }
     bool any_unpinned() const {
         for (size_t i = 0; i < free_size_; ++i)
             if (!blocks_[size_t(free_at(i).block)].is_pinned()) return true;
         for (int b = lru_; b >= 0; b = blocks_[size_t(b)].next) if (!blocks_[size_t(b)].is_pinned()) return true;
+        for (int b = win_lru_; b >= 0; b = blocks_[size_t(b)].next) if (!blocks_[size_t(b)].is_pinned()) return true;
         return false;
     }
     bool any_unpinned_free_or_released_prior_epoch() const {
@@ -565,16 +630,26 @@ private:
         }
         return best;
     }
+    int pick_win_victim_safe() const {
+        for (int b = win_lru_; b >= 0; b = blocks_[size_t(b)].next) {
+            const auto & x = blocks_[size_t(b)];
+            if (!x.is_pinned() && safe(x)) return b;
+        }
+        return -1;
+    }
     int pick_freq_victim_safe() const {
         int active_layers = 0;
         for (int c : layer_resident_) active_layers += (c > 0);
         const int floor = active_layers > 1 ? std::max(1, active() / (2 * active_layers)) : 0;
+        // Scale Main LRU-tail scan to active()/4 (clamped to [48, 1024]) so large partial-RAM tiers find cold
+        // residents behind freshly aged-in blocks; early-exit once an above-floor freq==0 victim is found.
+        const int sample_limit = std::clamp(active() / 4, kVictimSample, kMaxVictimSample);
         int best_any = -1;
         uint16_t best_any_f = 65535u;
         int best_above = -1;
         uint16_t best_above_f = 65535u;
         int seen = 0;
-        for (int b = lru_; b >= 0 && seen < kVictimSample; b = blocks_[size_t(b)].next) {
+        for (int b = lru_; b >= 0 && seen < sample_limit; b = blocks_[size_t(b)].next) {
             const auto & x = blocks_[size_t(b)];
             if (x.is_pinned() || !safe(x)) continue;
             ++seen;
@@ -587,6 +662,7 @@ private:
             if (layer_resident_[size_t(l)] > floor && (best_above < 0 || f < best_above_f)) {
                 best_above = b;
                 best_above_f = f;
+                if (best_above_f == 0) break;
             }
         }
         return best_above >= 0 ? best_above : best_any;
@@ -594,7 +670,8 @@ private:
     int take_safe() {
         if (freq_mode_) {
             if (int b = take_free_or_released_safe(); b >= 0) return b;
-            const int vic = pick_freq_victim_safe();
+            int vic = pick_freq_victim_safe();
+            if (vic < 0) vic = pick_win_victim_safe();
             if (vic >= 0) { evict_block(vic); return vic; }
             return -1;
         }
@@ -609,21 +686,36 @@ private:
     }
     void unlink(int b) {
         auto & x = blocks_[size_t(b)]; if (!x.linked) return;
-        if (x.prev >= 0) blocks_[size_t(x.prev)].next = x.next; else lru_ = x.next;
-        if (x.next >= 0) blocks_[size_t(x.next)].prev = x.prev; else mru_ = x.prev;
+        int & head = x.in_win ? win_lru_ : lru_;
+        int & tail = x.in_win ? win_mru_ : mru_;
+        if (x.prev >= 0) blocks_[size_t(x.prev)].next = x.next; else head = x.next;
+        if (x.next >= 0) blocks_[size_t(x.next)].prev = x.prev; else tail = x.prev;
+        if (x.in_win) { --win_size_; x.in_win = false; }
         x.prev = x.next = -1; x.linked = false;
     }
     void push_lru(int b) {
         auto & x = blocks_[size_t(b)]; if (x.key < 0) return;
-        x.next = lru_; x.prev = -1; x.linked = true;
+        x.in_win = false; x.next = lru_; x.prev = -1; x.linked = true;
         if (lru_ >= 0) blocks_[size_t(lru_)].prev = b; else mru_ = b;
         lru_ = b;
     }
-    void push_mru(int b) {
+    void push_mru(int b, bool to_win = false) {
         auto & x = blocks_[size_t(b)]; if (x.key < 0) return;
-        x.prev = mru_; x.next = -1; x.linked = true;
-        if (mru_ >= 0) blocks_[size_t(mru_)].next = b; else lru_ = b;
-        mru_ = b;
+        int & head = to_win ? win_lru_ : lru_;
+        int & tail = to_win ? win_mru_ : mru_;
+        x.in_win = to_win; x.prev = tail; x.next = -1; x.linked = true;
+        if (tail >= 0) blocks_[size_t(tail)].next = b; else head = b;
+        tail = b;
+        if (to_win) ++win_size_;
+    }
+    void drain_window_to_main() {
+        const int max_win = window_capacity();
+        while (win_size_ > max_win && win_lru_ >= 0) {
+            const int b = win_lru_;
+            unlink(b);
+            if (freq_mode_) push_lru(b);
+            else push_mru(b);
+        }
     }
     int layers_, class_layers_, experts_;
     std::vector<int> where_;
@@ -635,7 +727,8 @@ private:
     std::vector<Freed> free_buf_;
     size_t free_head_ = 0, free_size_ = 0;
     std::vector<int> pinned_;
-    int lru_ = -1, mru_ = -1, resident_ = 0, off_ = 0, released_count_ = 0;
+    int lru_ = -1, mru_ = -1, win_lru_ = -1, win_mru_ = -1, win_size_ = 0;
+    int resident_ = 0, off_ = 0, released_count_ = 0;
     uint64_t epoch_ = 1, safe_ = 1;
     bool freq_mode_ = false;
     std::vector<uint16_t> freq_;

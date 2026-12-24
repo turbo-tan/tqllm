@@ -29,6 +29,7 @@ weights; improvement = their idea, extended or re-implemented by us.
 | Token-tree verification (our hybrid Gated DeltaNet tree kernels build on it) | SpecInfer, Miao et al. ([arXiv 2305.09781](https://arxiv.org/abs/2305.09781)); [Medusa](https://github.com/FasterDecoding/Medusa), Cai et al.; [EAGLE](https://github.com/SafeAILab/EAGLE), Li et al. |
 | Directional ablation: projecting a residual-stream direction out of a model's activations at run time (the idea behind `--ablate`; our TQAB file, stream projection and kernels) | Arditi, Obeso, Syed, Paleka, Panickssery, Gurnee, Nanda ([arXiv 2406.11717](https://arxiv.org/abs/2406.11717)) |
 | Prompt-lookup drafting (`--lookup`) | Apoorv Saxena, [prompt-lookup-decoding](https://github.com/apoorvumang/prompt-lookup-decoding) |
+| W-TinyLFU windowed frequency admission for the partial-RAM host expert tier (`HostTierIndex`) | Gil Einziger, Roy Friedman, Ben Manes, *TinyLFU: A Highly Efficient Cache Admission Policy* (ACM TOS 2017) |
 | Comparison baselines | [Unsloth](https://huggingface.co/unsloth) UD quants; [HyperQwen](https://github.com/syv-ai/HyperQwen); [ExLlamaV3](https://github.com/turboderp-org/exllamav3), turboderp; [vLLM](https://github.com/vllm-project/vllm); Strata, Niko1221; LocalMaxxing |
 
 ### Contributors
