@@ -21,6 +21,7 @@
 #include <vector>
 #include <string>
 #include "expert_path_rules.hpp"
+#include "dflash_rules.hpp"
 
 namespace tqllm::flashnext {
 
@@ -204,18 +205,7 @@ inline int dflash_batch_drafts(int active, int drafts) {
     if (active < 2) return drafts;
     return std::min(drafts, std::max(2, 16 / active - 1));
 }
-// Keep batched DFlash2 only when free VRAM after filling expert banks still covers the computed multi-slot keep,
-// decode arena, and drafter-scale graph/KV headroom without forcing expert banks to shrink mid-request.
-inline bool batched_dflash_fits_after_banks(size_t free_after_banks, size_t keep_need,
-                                            size_t arena_decode_bytes, size_t drafter_bytes) {
-    return free_after_banks >= keep_need + arena_decode_bytes + drafter_bytes;
-}
-// --split layer: every rank must agree before loading or keeping batched DFlash2, so block sizes never diverge.
-inline bool split_keep_batched_dflash(const std::vector<int> & per_rank_keep) {
-    if (per_rank_keep.empty()) return false;
-    for (const int k : per_rank_keep) if (!k) return false;
-    return true;
-}
+// DFlash2 multi-slot VRAM sizing, verify_slot_min, dflash_multi_verify_slots & split agreement: dflash_rules.hpp.
 // QSA host-KV row gather: disable shared per-layer gather cache inside multi-sequence d_pos steps (captured multi-graphs),
 // because the cache is tagged by cell index only and cannot reset per slot on an owner change inside a captured graph.
 inline bool qsa_use_host_gather(bool any_host_kv, int nb, bool has_dpos, bool has_dpar,
@@ -308,9 +298,6 @@ constexpr size_t kSmallCardDflashKeepBytes = size_t(352) << 20;
 inline size_t small_card_auto_keep_bytes(bool dflash = false) {
     return (size_t(512) << 20) + (dflash ? kSmallCardDflashKeepBytes : 0);
 }
-// The fewest slots a bank keeps: every distinct expert of the largest verify block (drafts + 1 rows of topk), rounded up
-// to 8 (5 drafts x top-10: 64; a small card's 3 drafts: 40), so layer_takes_waves keeps the split path at every bank size.
-inline int verify_slot_min(int drafts, int topk) { return ((std::max(drafts, 0) + 1) * topk + 7) / 8 * 8; }
 // rows of a decode / verify step whose maps the device can build with every expert resident: the device dedup maps take at
 // most 1024 assignments (moe_dedup_maps)
 inline int graph_rows_max(int topk) { return 1024 / std::max(topk, 1); }
@@ -1813,34 +1800,7 @@ struct LiveDraftWindow {
     }
 };
 
-enum class DrafterChoice { None, Mtp, Dflash2 };
-
-// DFlash2 holds ~720 MiB of device memory that goes to expert banks when experts spill; prefer DFlash2 when every
-// expert fits on device, and prefer MTP when experts spill (unless only DFlash2 was provided).
-inline DrafterChoice select_drafter_by_residency(bool dflash_available, bool mtp_available, bool every_expert_resident) {
-    if (dflash_available && (every_expert_resident || !mtp_available)) return DrafterChoice::Dflash2;
-    if (mtp_available) return DrafterChoice::Mtp;
-    return DrafterChoice::None;
-}
-
-// Single-slot runs load DFlash2 when auto-slots or residency picks it; multi-slot batched DFlash2 (~1.3 GB for
-// weights, K/V rings, and feature table) loads only when every expert fits on device (or on unified memory).
-// small_volta: a small card without m16n8 MMA (V100 16 GB). Its DFlash2 weights cost expert slots (230 vs 247 of 256
-// per layer) and greedy decode measured 80.5 tok/s with DFlash2 vs 115.4 MTP-only (12-16, 3.3 ad3767b30, 16K context):
-// with an MTP head it drafts with MTP and leaves DFlash2 unloaded (owner 12-16: DFlash2 on the 3090, not on the V100).
-inline bool should_load_dflash(int nslots, bool dflash_available, bool mtp_available,
-                               bool every_expert_resident, bool slots_auto, bool unified_memory,
-                               bool small_volta = false, bool has_mmproj = false) {
-    if (!dflash_available) return false;
-    if (small_volta && mtp_available) return false;
-    if (nslots <= 1) {
-        return slots_auto ||
-               select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
-    }
-    if (has_mmproj) return false;
-    return (every_expert_resident || unified_memory) &&
-           select_drafter_by_residency(true, mtp_available, every_expert_resident) == DrafterChoice::Dflash2;
-}
+// DrafterChoice, select_drafter_by_residency, should_load_dflash: dflash_rules.hpp, included at the top.
 // MTP step graphs are local to the last rank under --split layer --np 1 (head_only), so only other split modes block them.
 inline bool split_blocks_mtp_graph(bool split, bool head_only, bool last_rank) {
     return split && !(head_only && last_rank);

@@ -986,9 +986,10 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           require(nslots <= tqllm::flashnext::np_max(false, f.slots, c.experts),
                   "Flash-Next serves up to --np 16 unless every expert is resident (slots=" + std::to_string(c.experts) + " in the manifest)");
           if (slots_.size() > 1 && f.drafter) {
-              int keep_dfl = (f.slots >= tqllm::flashnext::verify_slot_min(2, c.topk) &&
+              const int min_slots = tqllm::flashnext::dflash_multi_verify_slots(int(slots_.size()), c.topk, f.slots >= c.experts);
+              int keep_dfl = (f.slots >= min_slots &&
                               tqllm::flashnext::batched_dflash_fits_after_banks(
-                                  tqllm::device_free_bytes(), need, f.arena_decode, f.drafter->device_bytes())) ? 1 : 0;
+                                  tqllm::device_free_bytes(), need, f.arena_decode, f.drafter->device_bytes(), run.small_card)) ? 1 : 0;
               if (run.split) DecodeModel::split_min(*run.split, &keep_dfl);
               if (!keep_dfl) {
                   std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer, %.0f MB free after banks vs %.0f MB keep+arena+drafter)\n",

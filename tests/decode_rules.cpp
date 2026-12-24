@@ -185,8 +185,15 @@ int main() {
           dflash_batch_drafts(5, 7) == 2 && dflash_batch_drafts(4, 1) == 1,
           "batched DFlash2 scales draft count up to 16 rows for 2+ sequences while keeping 7 solo");
     check(batched_dflash_fits_after_banks(3005, 1052, 352, 584) &&
-          !batched_dflash_fits_after_banks(2701, 1646, 576, 628),
-          "batched DFlash2 stays on when post-bank free VRAM covers keep + arena + drafter and drops otherwise");
+          !batched_dflash_fits_after_banks(2701, 1646, 576, 628) &&
+          batched_dflash_fits_after_banks(864, 864, 352, 584, true) &&
+          !batched_dflash_fits_after_banks(863, 864, 352, 584, true),
+          "batched DFlash2 stays on when post-bank free VRAM covers keep + arena + drafter (or small-card keep)");
+    check(dflash_multi_verify_slots(4, 8, true) == verify_slot_min(2, 8) &&
+          dflash_multi_verify_slots(4, 8, false) == 32 &&
+          dflash_multi_verify_slots(8, 8, false) == 64 &&
+          dflash_multi_verify_slots(2, 10, false) == 32,
+          "dflash_multi_verify_slots preserves verify_slot_min when resident and enforces np * topk on partial banks");
     check(split_keep_batched_dflash({1, 1}) && !split_keep_batched_dflash({1, 0}) &&
           !split_keep_batched_dflash({0, 1}) && !split_keep_batched_dflash({}),
           "split_keep_batched_dflash requires every rank to agree");
@@ -1405,8 +1412,12 @@ int main() {
               select_drafter_by_residency(false, false, true) == DrafterChoice::None,
               "MTP-only and no-drafter edge cases");
 
-        check(!should_load_dflash(4, true, false, false, true, false),
-              "multi-slot non-resident discrete card skips batched DFlash2 to protect KV/banks");
+        check(should_load_dflash(4, true, false, false, true, false),
+              "multi-slot auto-slots DFlash2-only discrete card loads DFlash2 for solo fast path and post-bank gating");
+        check(!should_load_dflash(4, true, false, false, false, false),
+              "multi-slot fixed-slot non-resident discrete card keeps DFlash2 disabled");
+        check(!should_load_dflash(4, true, true, false, true, false),
+              "multi-slot dual-drafter spilling discrete card keeps MTP instead of DFlash2");
         check(should_load_dflash(1, true, false, false, true, false),
               "single-slot non-resident discrete card keeps DFlash2");
         check(should_load_dflash(16, true, false, false, true, true),

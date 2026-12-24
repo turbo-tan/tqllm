@@ -6,6 +6,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### New
+- **Qwen4-35B on 16 GB cards (`--np > 1`):** loads the DFlash2 drafter automatically when expert banks are partial (`slots=auto`, DFlash2-only, without `--mmproj`), so a single active request runs at full solo DFlash2 speed instead of falling back to un-drafted decode, while concurrent requests use batched DFlash2 drafting up to bank capacity.
 - **Qwen4-35B on a Mac: faster MXFP4 decoding across all prompt lengths.** Packs E8M0 scales as 1 byte on NAX matrices, decodes Hyper-Connections in native FP16 after normalizing once per stream, and splits exact attention across 16 threadgroups with shared QK^T weights. On M5 Pro 48 GB (5-repeat medians): short code 191.3 -> 195.4 tok/s (+2.1%), short chat 133.3 -> 135.2 tok/s (+1.4%), 8K 152.1 -> 153.9 tok/s (+1.2%); 4K 243.2 -> 247.0, 32K 197.8 -> 199.8, 64K 194.4 -> 197.3 tok/s; peak memory stays 24.0 GB and greedy output is identical.
 - **`--kv-unified` works with Qwen4-35B-A3B files too:** with `--np N` all users share one `--context`, so one long chat fits beside
   several short ones. Each engine now says itself whether it can do this; the check no longer looks at the file name.
