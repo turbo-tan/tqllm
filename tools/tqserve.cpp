@@ -771,7 +771,6 @@ int main(int argc, char ** argv) {
                     engine.draft_keep_mtp = drafter_keep_mtp;
                     std::cerr << "tqserve: drafting with DFlash2 " << d << (drafter_keep_mtp ? " for greedy requests, the MTP head for sampled ones" : "")
                               << " (--drafter auto|dflash2|mtp to change)\n";
-                    if (images) std::cerr << "tqserve: --drafter dflash2 with --mmproj: image requests are refused (leave the option out to use images)\n";
                 }
             } else if (images && wanted(false)) {
                 std::cerr << "tqserve: image input is on: the model's own MTP head drafts (--drafter dflash2: faster text, but image requests are refused)\n";

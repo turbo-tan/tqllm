@@ -566,7 +566,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
         pos0s[a] = uint32_t(S().model_->position);
     }
     const auto t_step0 = std::chrono::steady_clock::now();
-    const int eff_drafts = use_dfl ? tqllm::flashnext::dflash_batch_drafts(int(act.size()), drafts) : drafts;
+    const int eff_drafts = use_dfl ? tqllm::flashnext::split_dflash_batch_drafts(int(act.size()), drafts, per_rank, f_.cp->config.experts) : drafts;
     select_slot(ids[act[0]]); bind();
     if (use_dfl) {
         const int want = std::min(eff_drafts, f_.drafter->block() - 1);
