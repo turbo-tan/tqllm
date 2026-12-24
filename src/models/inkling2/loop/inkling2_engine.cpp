@@ -428,7 +428,7 @@ public:
         return advance1();
     }
     // The reply holds the anchor and ends with its end-of-sequence token, which may be a kept draft; two positions stay free.
-    struct StepRule : tqllm::spec::SpecRule { static constexpr bool eos_in_output = true, accept_eos = true; static constexpr size_t spare_context = 2; };
+    struct StepRule : tqllm::spec::SpecRule { static constexpr bool eos_in_output = true; static constexpr size_t spare_context = 2; };
     // One step for the shared runner (spec_runner.hpp): the policy picks drafts or a plain step by measured speed
     struct StepOps {
         Inkling2Engine & e;

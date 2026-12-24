@@ -231,7 +231,7 @@ public:
     }
     // The pending token joins the reply when a step begins; end of sequence is part of the reply. One position stays free.
     struct StepRule : spec::SpecRule {
-        static constexpr bool anchor_in_output = false, eos_in_output = true, accept_eos = true;
+        static constexpr bool anchor_in_output = false, eos_in_output = true;
         static constexpr size_t spare_context = 1;
     };
     struct StepOps {  // hooks of the shared runner (spec_runner.hpp); a plain step is a verify block of one row

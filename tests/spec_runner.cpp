@@ -79,9 +79,10 @@ struct Run {
     size_t limit = 0, capacity = 0;
     bool ignore_eos = false;
     SpecCounters n;
-    std::vector<int> rows;   // rows each step kept
+    uint64_t committed = 0;  // accepted drafts, as commit() was told
     size_t emitted = 0;
     int calls = 0;
+    bool done = false;
     bool ends(uint32_t t) const { return t == kEos && !ignore_eos; }
 };
 
@@ -109,18 +110,43 @@ struct Ops {
     uint32_t plain(uint32_t anchor) {
         r.m.held.push_back(anchor);
         r.m.forwards.push_back(1);
-        r.rows.push_back(1);
         return r.m.next(r.m.held);
     }
     void verify(SpecBlock<> & b) { r.m.forwards.push_back(uint32_t(b.rows())); }
     uint32_t target(const SpecBlock<> & b, int row, int) const { return r.m.next(r.m.read_to(b, row)); }
-    void commit(const SpecBlock<> & b, const SpecWalk<> & w) { r.m.keep(b, w.path); r.rows.push_back(w.rows()); }
+    void commit(const SpecBlock<> & b, const SpecWalk<> & w) { r.m.keep(b, w.path); r.committed += uint64_t(w.accepted()); }
     void emitted(const uint32_t *, size_t n) { r.emitted += n; }
 };
 
 template <class Rule> void run_new(Run & r, bool full_block = false) {
     SpecRunner<Rule> runner;
     while (runner.advance({r.out, r.pending, r.pos, r.limit, r.capacity}, r.n, Ops{r, full_block})) ++r.calls;
+}
+
+// One batched step over several slots from the runner's parts, as Muse's spec_step() does it. False when no slot is live.
+template <class Rule> bool batched_step(std::vector<Run> & slots) {
+    using Runner = SpecRunner<Rule>;
+    struct Live { Run * r; SpecBlock<> block; };
+    std::vector<Live> live;
+    for (auto & r : slots) {
+        typename Runner::Seq s{r.out, r.pending, r.pos, r.limit, r.capacity};
+        if (r.done || (r.done = !Runner::open(s, Ops{r}))) continue;
+        live.push_back({&r, {}});
+        live.back().block.start(r.pending);
+        const int want = Runner::budget(s, r.m.c.width);
+        if (want > 0) Ops{r}.draft(want, live.back().block);
+    }
+    for (auto & l : live) l.r->m.forwards.push_back(uint32_t(l.block.rows()));  // the one forward
+    SpecWalk<> w;  // shared by the slots, as in the engine
+    for (auto & l : live) {
+        Run & r = *l.r;
+        Ops ops{r};
+        typename Runner::Seq s{r.out, r.pending, r.pos, r.limit, r.capacity};
+        Runner::walk(s, l.block, ops, w);
+        ops.commit(l.block, w);
+        r.done = !Runner::settle(s, l.block, w, ops, r.n);
+    }
+    return !live.empty();
 }
 
 std::vector<int> old_walk(const Run & r, const SpecBlock<> & b, bool stop_at_eos) {
@@ -136,8 +162,8 @@ std::vector<int> old_walk(const Run & r, const SpecBlock<> & b, bool stop_at_eos
     }
 }
 
-// Muse: the step adds the anchor, an end-of-sequence token is not output, the path may run past it.
-struct MuseRule : SpecRule { static constexpr bool anchor_in_output = false, accept_eos = true; static constexpr size_t spare_context = 1; };
+// Muse: the step adds the anchor, an end-of-sequence token is not output. The old state ran on past an accepted one.
+struct MuseRule : SpecRule { static constexpr bool anchor_in_output = false; static constexpr size_t spare_context = 1; };
 bool old_muse(Run & r) {
     if (r.ends(r.pending)) return false;
     r.out.push_back(r.pending);
@@ -230,7 +256,7 @@ bool old_qwen(Run & r, bool & done) {
 
 // MiniMax M3: the anchor joined the output after its forward, drafts were not limited by max_tokens, and a full context
 // dropped the pending token.
-struct MiniMaxRule : SpecRule { static constexpr bool anchor_in_output = false, eos_in_output = true, accept_eos = true; static constexpr size_t spare_context = 1; };
+struct MiniMaxRule : SpecRule { static constexpr bool anchor_in_output = false, eos_in_output = true; static constexpr size_t spare_context = 1; };
 bool old_minimax(Run & r) {
     SpecBlock<> b;
     b.start(r.pending);
@@ -251,7 +277,7 @@ bool old_minimax(Run & r) {
 }
 
 // Inkling 2: as Qwen4, but the state ran on past the end of the answer, and two positions stay free.
-struct InklingRule : SpecRule { static constexpr bool eos_in_output = true, accept_eos = true; static constexpr size_t spare_context = 2; };
+struct InklingRule : SpecRule { static constexpr bool eos_in_output = true; static constexpr size_t spare_context = 2; };
 bool old_inkling(Run & r) {
     const int room = int(r.capacity) - int(r.pos) - 1;
     if (room <= 1) return false;
@@ -289,6 +315,15 @@ void compare(const Run & a, const Run & b, const std::string & what, bool counte
         expect(a.n.steps == b.n.steps && a.n.drafted == b.n.drafted && a.n.accepted == b.n.accepted, what + ": statistics");
 }
 
+// Every rule: the state ends at the position, commit() and the statistics count the same drafts.
+void aligned(const Run & r, const std::string & what) {
+    expect(r.m.held.size() == r.pos, what + ": the state ends at the position");
+    expect(r.committed == r.n.accepted, what + ": commit and statistics agree");
+}
+
+// The old state may hold rows past the end of the answer; up to there the two are the same.
+void trim(Run & old) { if (old.m.held.size() > old.pos) old.m.held.resize(old.pos); }
+
 void old_against_new() {
     std::mt19937_64 rng(20);
     for (int k = 0; k < 6000 && failures < 20; ++k) {
@@ -306,7 +341,9 @@ void old_against_new() {
             Run a = begin(c, limit, capacity, ignore, false, false), b = a;
             while (old_muse(a)) {}
             run_new<MuseRule>(b);
+            trim(a);
             compare(a, b, what + " muse");
+            aligned(b, what + " muse");
             // plain decoding of the same request gives the same text
             Run p = begin(c, limit, capacity, ignore, false, false);
             p.m.c.width = 0;
@@ -318,6 +355,7 @@ void old_against_new() {
             while (old_nemo(a)) ++a.calls;
             run_new<NemoRule>(b);
             compare(a, b, what + " nemochonk");
+            aligned(b, what + " nemochonk");
             expect(a.calls == b.calls, what + " nemochonk: the step that ends the answer says so");
             expect(b.emitted + 1 == b.out.size() || b.out.empty(), what + " nemochonk: every token reported once");
         }
@@ -326,6 +364,7 @@ void old_against_new() {
             while (old_minimax(a)) {}
             run_new<MiniMaxRule>(b);
             same_text(a, b, what + " minimax");
+            aligned(b, what + " minimax");
             expect(b.out.size() >= a.out.size(), what + " minimax: no token lost");
             Run p = begin(c, limit, capacity, ignore, false, true);
             p.m.c.width = 0;
@@ -337,12 +376,13 @@ void old_against_new() {
             if (a.out.size() < limit && !a.ends(a.pending)) while (old_inkling(a)) {}
             run_new<InklingRule>(b);
             same_text(a, b, what + " inkling2");
+            aligned(b, what + " inkling2");
             Run p = begin(c, limit, capacity, ignore, true, true);
             p.m.c.width = 0;
             run_new<InklingRule>(p);
             expect(p.out == b.out, what + " inkling2: text without drafts");
-            // max_tokens: the state ends in front of the last token, so the next turn can continue from it
-            expect(b.out.size() < limit || b.ends(b.out.back()) || b.m.held.size() + 1 == 5 + b.out.size(), what + " inkling2: state at a max_tokens end");
+            // however the answer ends, the state holds all of it but the last token: the next turn continues from there
+            expect(b.m.held.size() + 1 == 5 + b.out.size(), what + " inkling2: state at the end of the answer");
         }
         {   // no context limit here: Qwen4 sizes the answer before it starts
             Run a = begin(c, limit, 1000, ignore, true, true), b = a;
@@ -353,6 +393,36 @@ void old_against_new() {
             expect(a.n.steps == b.n.steps, what + " qwen4: steps");
         }
     }
+}
+
+// Slots of different lengths in one batched step give what each gives alone, also when the context or max_tokens ends one early.
+void batched_against_single() {
+    std::mt19937_64 rng(21);
+    int full = 0, stopped = 0;
+    for (int k = 0; k < 2000 && failures < 20; ++k) {
+        std::vector<Run> slots, alone;
+        for (int i = 0; i < 1 + int(rng() % 4); ++i) {
+            Script c;
+            c.seed = rng();
+            c.sampled = rng() % 2;
+            c.eos_every = std::vector<int>{0, 8, 40}[rng() % 3];
+            c.quality = std::vector<int>{0, 50, 90, 100}[rng() % 4];
+            c.width = std::vector<int>{0, 1, 2, 6, 15}[rng() % 5];
+            slots.push_back(begin(c, 1 + rng() % 60, 7 + rng() % 60, rng() % 4 == 0, false, false));
+            alone.push_back(slots.back());
+            while (old_muse(alone.back())) {}
+            trim(alone.back());
+        }
+        while (batched_step<MuseRule>(slots)) {}
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const std::string what = "batch " + std::to_string(k) + " slot " + std::to_string(i);
+            compare(alone[i], slots[i], what);
+            aligned(slots[i], what);
+            full += slots[i].pos + 1 >= slots[i].capacity && slots[i].out.size() < slots[i].limit;
+            stopped += slots[i].ends(slots[i].pending);
+        }
+    }
+    expect(full > 100 && stopped > 100, "the batched runs reach full contexts and end-of-sequence tokens");
 }
 
 // one step on a hand-written block: want = the model's token after each row
@@ -419,7 +489,7 @@ void edges() {
         expect(!s.more && s.out == Ids{5, 6, kEos} && s.pos == 12, "eos draft: output when the rule says so");
         f = base;
         s = step<MuseRule>(f);
-        expect(!s.more && s.out == Ids{5, 6} && s.pending == kEos && s.pos == 12 && f.path.size() == 4 && s.n.accepted == 1, "eos draft: the path runs on, output and count stop");
+        expect(s.more && s.out == Ids{5, 6} && s.pending == kEos && s.pos == 12 && f.path.size() == 2 && s.n.accepted == 1, "eos draft: the anchor added by the step, all stop in front of it");
         f = base;
         f.ignore = true;
         s = step<NemoRule>(f);
@@ -453,6 +523,21 @@ void edges() {
             expect(s.n.drafted == uint64_t(cap) && g.plain_calls == 1 - cap && s.out.size() == size_t(2 + cap), "a cap of 0 or 1 drafts");
         }
     }
+    {   // calls past the end change nothing
+        Fixed f{{{5, 6}, {}}, {6, 7}};
+        Step at;
+        at.limit = 0;
+        Step s = step<MuseRule>(f, at);
+        expect(!s.more && s.out.empty() && s.n.steps == 0, "count 0: no output");
+        at.limit = 1;
+        s = step<MuseRule>(f, step<MuseRule>(f, at));
+        expect(!s.more && s.out == Ids{5} && s.n.steps == 0, "a full answer stays as it is");
+        Ids out{5};
+        uint32_t pending = 5, pos = 10;
+        for (const size_t cap : {size_t(0), size_t(9), size_t(10), size_t(11), size_t(12)})
+            expect(SpecRunner<MuseRule>::budget({out, pending, pos, 100, cap}, 8) == 0, "budget: a context that is full or smaller than the position");
+        expect(SpecRunner<MuseRule>::budget({out, pending, pos, 100, 13}, 8) == 1, "budget: room for one draft");
+    }
     {   // a finished answer runs nothing
         Fixed f{{{5, 6}, {}}, {6, 7}};
         Step at;
@@ -466,27 +551,12 @@ void edges() {
 void parts() {
     expect(draft_budget(8, 1, 50) == 0 && draft_budget(8, 0, 50) == 0 && draft_budget(8, 50, 1) == 0 && draft_budget(8, 50, 0) == 0, "budget: nothing left");
     expect(draft_budget(8, 4, 50) == 3 && draft_budget(8, 50, 4) == 3 && draft_budget(2, 50, 50) == 2 && draft_budget(-1, 50, 50) == 0, "budget: the smallest limit");
-    SpecBlock<> b;
-    b.start(5);
-    int asked = 0;
-    auto none = [&](int, SpecBlock<> & x) { ++asked; x.tok.push_back(9); x.parent = {-1, 0}; return false; };
-    auto two = [&](int, SpecBlock<> & x) { ++asked; expect(x.rows() == 1 && x.chain(), "a drafter starts from the anchor"); x.tok.push_back(7); return true; };
-    expect(draft_first(4, b, none, two, none) && asked == 2 && b.tok == Ids{5, 7}, "the first drafter with a proposal wins");
-    expect(!draft_first(4, b, none) && b.tok == Ids{5} && b.chain(), "no proposal leaves the anchor");
-    b.tok = {5, 6, 7}; b.parent = {-1, 0, 0};
-    SpecWalk<> w;
-    w.path = {0, 2};
-    Ids held{1, 2, 3, 4};
-    keep_path_tokens(held, 2, b, w);
-    expect(held == Ids{1, 2, 5, 7}, "held tokens: the path from the anchor's position on");
-    held = {1};
-    keep_path_tokens(held, 2, b, w);
-    expect(held == Ids{1}, "held tokens: a list that ends earlier stays");
 }
 }  // namespace
 
 int main() {
     old_against_new();
+    batched_against_single();
     edges();
     parts();
     std::printf(failures ? "SPEC_RUNNER_FAIL\n" : "SPEC_RUNNER_PASS\n");

@@ -689,8 +689,7 @@ struct Ds41Cuda::StepOps {
     bool draft(int budget, spec::SpecBlock<> &b) {
         while (budget > 0 && !ds41_can_verify_tokens(1 + budget, e.ring_rows, e.cfg.sliding_window)) --budget;
         if (budget <= 0) return false;
-        return spec::draft_first(budget, b, [&](int n, auto &x) { return draft_copy(n, x); },
-                                 [&](int n, auto &x) { return draft_dspark(n, x); });
+        return draft_copy(budget, b) || draft_dspark(budget, b);
     }
     bool draft_copy(int budget, spec::SpecBlock<> &b) {
         const int cap = std::min(budget, e.spec_suffix_limit);
@@ -815,7 +814,8 @@ struct Ds41Cuda::StepOps {
 
 bool Ds41Cuda::spec_advance() {
     StepOps ops{*this};
-    const bool more = spec_runner.advance({generated, pending_token, position, generation_limit, capacity}, spec_count, ops);
+    uint32_t pos = position;  // forward and commit_verify move the engine's own
+    const bool more = spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, ops);
     return more || ops.any;  // a step that added tokens always says true: the caller looks at them before the answer ends
 }
 
