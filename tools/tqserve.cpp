@@ -677,9 +677,12 @@ int main(int argc, char ** argv) {
 #if !TQLLM_WITH_CUDA
         if (!mmproj.empty()) throw std::runtime_error("--mmproj (image input) needs a CUDA build");
 #else
+        bool vision_optional = false;  // found inside a text model's folder, not asked for: a fault there must not stop the server
         if (mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) {
-            if (tqllm::has_nemochonk_embedded_vision(model_path) ||
-                tqllm::has_muse_embedded_vision(model_path)) {
+            if (tqllm::has_nemochonk_embedded_vision(model_path)) {
+                mmproj = model_path;
+                vision_optional = true;
+            } else if (tqllm::has_muse_embedded_vision(model_path)) {
                 mmproj = model_path;
             } else {
                 const std::filesystem::path mp(model_path);
@@ -713,7 +716,7 @@ int main(int argc, char ** argv) {
                 }
             }
         }
-        if (!mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) {  // only the serving rank encodes; fit after its allocation
+        if (!mmproj.empty() && (!engine.split_layers || engine.tp_rank == 0)) try {  // only the serving rank encodes; fit after its allocation
             if (cudaStreamCreateWithFlags(&vis.stream, cudaStreamNonBlocking) != cudaSuccess)
                 throw std::runtime_error("cannot create the vision stream");
             vis.enc = tqllm::VisionEncoder::load(mmproj, vis.stream);
@@ -732,6 +735,12 @@ int main(int argc, char ** argv) {
             tqserve::vision() = &vis;
             std::cerr << "tqserve: vision encoder " << mmproj << " (" << vis.enc->min_tokens() << ".." << vis.enc->max_tokens()
                       << " tokens per image)\n";
+        } catch (const std::exception & e) {
+            if (!vision_optional) throw;
+            std::cerr << "tqserve: warning: image input is off, the model folder's vision part cannot be used: " << e.what() << "\n";
+            tqserve::vision() = nullptr;
+            vis.enc.reset();
+            mmproj.clear();
         }
         engine.has_mmproj = !mmproj.empty();
 #endif
