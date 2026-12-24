@@ -342,7 +342,7 @@ struct Qwen4MetalDecodeRunner::Impl {
         attn_pl = mx::zeros({std::max(1, spec.kvheads), max_nch, gqa * 16}, mx::float32);
         attn_bits_dummy = mx::zeros({16}, mx::uint32);
         qsa_proj = mx::zeros({8, M, 640}, mx::float32);
-        qsa_q = mx::zeros({16, 4, 128}, mx::float32);
+        qsa_q = mx::zeros({4, 2, 16, 128}, mx::float16);
         qsa_sc = mx::zeros({16, max_nb}, mx::float32);
         qsa_sel = mx::zeros({16, 512}, mx::int32);
         gated_buf = mx::zeros({M, std::max(1, spec.heads * spec.hd)}, mx::float16);
@@ -760,7 +760,7 @@ public:
                     kname = r.p_qsa_store;
                     enc.set_input_array(r.qsa_proj, 0); enc.set_input_array(lw.qsa_q_norm, 1); enc.set_input_array(tree_dep, 2);
                     enc.set_output_array(*qsa_idx_ptrs_[size_t(l)], 3);
-                    if (use_sp) enc.set_output_array(r.qsa_q, 4); else enc.set_input_array(r.dummy_tape_f32, 4);
+                    if (use_sp) enc.set_output_array(r.qsa_q, 4); else enc.set_input_array(r.dummy_u16, 4);
                     set_args(qp, 5);
                     q4d_dispatch(enc, 8, MTL::Size(1, m_ * (use_sp ? 5 : 1), 1), MTL::Size(128, 1, 1));
                     if (qwant > qmade && qsa_blk_ptrs_[size_t(l)] != nullptr) {
@@ -786,7 +786,7 @@ public:
                     kname = r.p_qsa_scores;
                     enc.set_input_array(r.qsa_q, 0); enc.set_input_array(*qsa_blk_ptrs_[size_t(l)], 1); enc.set_output_array(r.qsa_sc, 2);
                     set_args(qs, 3);
-                    q4d_dispatch(enc, 8, MTL::Size((nbmax + 15) / 16, m_ <= 8 ? 1 : 2, 1), MTL::Size(128, 1, 1));
+                    q4d_dispatch(enc, 8, MTL::Size((nbmax + 127) / 128, 1, 1), MTL::Size(128, 1, 1));
 
                     ap.CH = qsa_from_; ap.NCH = 16; ap.OMODE = 1;
                     kname = r.p_attn_exact_scores;
