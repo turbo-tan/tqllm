@@ -978,11 +978,12 @@ inline mlx::core::array qsa_pf_attend_pair(
     bool out_f16 = false, int out_layout = 0, int variant = 0, int nranges = 1) {
     namespace mx = mlx::core;
     const int kvh = k.shape(1), cap = k.shape(2), gqa = 8, heads = kvh * gqa, dim = 256;
+    const bool kv_i8 = (k.dtype() == mx::uint8 && k.shape(3) == 272);
     const int T = (m + 1) / 2;
     if (m <= 0 || q5.ndim() != 5 || q5.shape(1) != kvh || q5.shape(2) < T * 2 || q5.shape(3) != gqa || q5.shape(4) != dim ||
-        q5.dtype() != mx::bfloat16 || k.dtype() != mx::bfloat16 || v.shape() != k.shape() || v.dtype() != mx::bfloat16 ||
+        q5.dtype() != mx::bfloat16 || (!kv_i8 && (k.dtype() != mx::bfloat16 || k.shape(3) != dim)) || v.shape() != k.shape() || v.dtype() != k.dtype() ||
         need > cap || ids.dtype() != mx::uint32 || cnt.shape(0) != T)
-        throw std::invalid_argument("qsa_pf_attend_pair: invalid inputs (5D BF16 queries, BF16 cache, 2-row packed ids)");
+        throw std::invalid_argument("qsa_pf_attend_pair: invalid inputs (5D BF16 queries, BF16/Int8 cache, 2-row packed ids)");
     const int mp = q5.shape(2);
     static const std::string header = R"METAL(
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -1051,24 +1052,56 @@ inline mlx::core::array qsa_pf_attend_pair(
     uint4 kw[NC / 2][4], vw[NC / 2][4];
     auto load_k = [&](thread const int* kk) {
         _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
-            const device uint4* kp = (const device uint4*)(K + (size_t(kh) * uint(CAP) + size_t(kk[j] < NEED ? kk[j] : 0)) * 256u + dbase);
-            _Pragma("clang loop unroll(full)") for (int g = 0; g < NC / 2; ++g) kw[g][j] = kk[j] < NEED ? kp[g * 4] : uint4(0u);
+            if (KV_I8) {
+                const device uchar* kr = (const device uchar*)K + (size_t(kh) * uint(CAP) + size_t(kk[j] < NEED ? kk[j] : 0)) * 272u;
+                const device half* ks = (const device half*)(kr + 256u);
+                _Pragma("clang loop unroll(full)") for (int g = 0; g < NC / 2; ++g) {
+                    if (kk[j] < NEED) {
+                        const uint2 q8 = *(const device uint2*)(kr + dbase + g * 32);
+                        const float sc_k = float(ks[dh * (NC / 2) + g]);
+                        const bfloat4 lo = bfloat4(float4(as_type<char4>(q8.x)) * sc_k);
+                        const bfloat4 hi = bfloat4(float4(as_type<char4>(q8.y)) * sc_k);
+                        kw[g][j] = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+                    } else {
+                        kw[g][j] = uint4(0u);
+                    }
+                }
+            } else {
+                const device uint4* kp = (const device uint4*)((const device bfloat*)K + (size_t(kh) * uint(CAP) + size_t(kk[j] < NEED ? kk[j] : 0)) * 256u + dbase);
+                _Pragma("clang loop unroll(full)") for (int g = 0; g < NC / 2; ++g) kw[g][j] = kk[j] < NEED ? kp[g * 4] : uint4(0u);
+            }
         }
     };
     keys_of(UB, key_n);
     if (KPF && UB < U) load_k(key_n);
     for (int u0 = UB; u0 < U; u0 += 8) {
         const device uint4* vp[4];
+        const device uchar* vr8[4];
         bool kv[4];
         int key_c[4];
         _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
             key_c[j] = key_n[j];
             kv[j] = key_c[j] < NEED;
-            vp[j] = (const device uint4*)(V + (size_t(kh) * uint(CAP) + size_t(kv[j] ? key_c[j] : 0)) * 256u + dbase);
+            vp[j] = (const device uint4*)((const device bfloat*)V + (size_t(kh) * uint(CAP) + size_t(kv[j] ? key_c[j] : 0)) * 256u + dbase);
+            vr8[j] = (const device uchar*)V + (size_t(kh) * uint(CAP) + size_t(kv[j] ? key_c[j] : 0)) * 272u;
         }
         if (!KPF) load_k(key_c);
         if (VPF) _Pragma("clang loop unroll(full)") for (int g = 0; g < NC / 2; ++g)
-            _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) vw[g][j] = kv[j] ? vp[j][g * 4] : uint4(0u);
+            _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
+                if (KV_I8) {
+                    if (kv[j]) {
+                        const uint2 q8 = *(const device uint2*)(vr8[j] + dbase + g * 32);
+                        const float sc_v = float(((const device half*)(vr8[j] + 256u))[dh * (NC / 2) + g]);
+                        const bfloat4 lo = bfloat4(float4(as_type<char4>(q8.x)) * sc_v);
+                        const bfloat4 hi = bfloat4(float4(as_type<char4>(q8.y)) * sc_v);
+                        vw[g][j] = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+                    } else {
+                        vw[g][j] = uint4(0u);
+                    }
+                } else {
+                    vw[g][j] = kv[j] ? vp[j][g * 4] : uint4(0u);
+                }
+            }
         _Pragma("clang loop unroll(full)") for (int i = 0; i < 16; ++i) cs[i] = 0.0f;
         _Pragma("clang loop unroll(full)") for (int c = 0; c < NC; ++c) {
             const bfloat4 x0 = as_type<bfloat4>((c & 1) ? qa[c >> 1].zw : qa[c >> 1].xy);
@@ -1117,7 +1150,22 @@ inline mlx::core::array qsa_pf_attend_pair(
         if (x1 != -INFINITY) {l1 = l1 * f1 + y1; m1 = n1;}
         _Pragma("clang loop unroll(full)") for (int g = 0; g < NC / 2; ++g) {
             uint4 w[4];
-            _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) w[j] = VPF ? vw[g][j] : (kv[j] ? vp[j][g * 4] : uint4(0u));
+            _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
+                if (VPF) w[j] = vw[g][j];
+                else if (KV_I8) {
+                    if (kv[j]) {
+                        const uint2 q8 = *(const device uint2*)(vr8[j] + dbase + g * 32);
+                        const float sc_v = float(((const device half*)(vr8[j] + 256u))[dh * (NC / 2) + g]);
+                        const bfloat4 lo = bfloat4(float4(as_type<char4>(q8.x)) * sc_v);
+                        const bfloat4 hi = bfloat4(float4(as_type<char4>(q8.y)) * sc_v);
+                        w[j] = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+                    } else {
+                        w[j] = uint4(0u);
+                    }
+                } else {
+                    w[j] = kv[j] ? vp[j][g * 4] : uint4(0u);
+                }
+            }
             _Pragma("clang loop unroll(full)") for (int i = 0; i < 16; ++i) co[i] = o[g * 16 + i] * ((i & 4) ? f1 : f0);
             _Pragma("clang loop unroll(full)") for (int c = 0; c < 2; ++c)
                 _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; ++j) {
@@ -1195,10 +1243,10 @@ inline mlx::core::array qsa_pf_attend_pair(
                                  ids, cnt, mx::array(p.data(), {9}, mx::int32), mx::array(scale)};
     if (nr == 1)
         return kernel(in, {out_shape}, {out_f16 ? mx::float16 : mx::float32}, {T * 32 * nsg, kvh, 1}, {32 * nsg, 1, 1},
-                      {{"O_F16", int(out_f16)}, {"OUT_LAYOUT", out_layout}, {"NSG", nsg}, {"VPF", vpf & 1}, {"KPF", vpf >> 1}},
+                      {{"O_F16", int(out_f16)}, {"OUT_LAYOUT", out_layout}, {"NSG", nsg}, {"VPF", vpf & 1}, {"KPF", vpf >> 1}, {"KV_I8", int(kv_i8)}},
                       std::nullopt, false, mx::Device(mx::Device::gpu))[0];
     auto part = kernel_r(in, {{nr, kvh, m, gqa, dim}, {nr, kvh, m, gqa, 2}}, {mx::float32, mx::float32}, {T * 32 * nsg, kvh * nr, 1}, {32 * nsg, 1, 1},
-                         {{"O_F16", 0}, {"OUT_LAYOUT", 0}, {"NSG", nsg}, {"VPF", vpf & 1}, {"KPF", vpf >> 1}},
+                         {{"O_F16", 0}, {"OUT_LAYOUT", 0}, {"NSG", nsg}, {"VPF", vpf & 1}, {"KPF", vpf >> 1}, {"KV_I8", int(kv_i8)}},
                          std::nullopt, false, mx::Device(mx::Device::gpu));
     const std::vector<int32_t> rp = {m, kvh, nr};
     return reduce({part[0], part[1], mx::array(rp.data(), {3}, mx::int32)}, {out_shape}, {out_f16 ? mx::float16 : mx::float32},

@@ -93,4 +93,18 @@ inline KvPlan plan_kv(int64_t rows, int attn_layers, int kvheads, int head_dim, 
     if (int(q.tier) < int(p.tier) || (q.tier == p.tier && q.far && !p.far) || (!p_fits && q_fits)) {q.lean = true; return q;}
     return p;
 }
+// Qwen4 Metal KV plan: BF16 whenever it fits, falling back to Int8 when memory is tight on all Macs (capped at Int8
+// since Qwen4 has no Trellis). Any speed-driven Int8 switch at >= 32K (--exact off) is gated on M5 NAX (has_nax) so
+// M1-M4 never hits full-prefix dequant per decode layer, and defaults off until 32K/64K KL is within threshold.
+inline KvPlan plan_qwen4_kv(int prompt_rows, int answer_rows, int attn_layers, int kvheads, int head_dim,
+                            const KvBudget& budget, size_t far_row_bytes, size_t lean_transient,
+                            bool exact, bool has_nax, bool allow_speed_int8 = false) {
+    const int rows = prompt_rows + answer_rows + 16;
+    const KvTier first = (!exact && has_nax && allow_speed_int8)
+                       ? request_kv_first(prompt_rows, answer_rows, false)
+                       : KvTier::Bf16;
+    KvPlan p = plan_kv(rows, attn_layers, kvheads, head_dim, budget, far_row_bytes, lean_transient, first);
+    if (p.tier == KvTier::Trellis) p.tier = KvTier::Int8;
+    return p;
+}
 }  // namespace tqllm::mlx_backend

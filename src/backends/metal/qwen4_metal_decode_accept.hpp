@@ -321,12 +321,15 @@ bool q4d_accept_step(
             for (const auto* kv : {&kv_keys[size_t(l)], &kv_values[size_t(l)], &kv_index[size_t(l)]}) {
                 if (!*kv) continue;
                 const auto& a = **kv;
-                if (!a.flags().row_contiguous || (a.dtype() != mx::bfloat16 && a.dtype() != mx::float16) ||
-                    a.ndim() != 4 || a.shape(0) != 1 || (a.shape(3) & 3) != 0 || start + rows.back() >= a.shape(2)) {
+                const bool is_u8 = a.dtype() == mx::uint8;
+                const bool dt_ok = a.dtype() == mx::bfloat16 || a.dtype() == mx::float16 || is_u8;
+                const uint32_t dim_u16 = is_u8 ? uint32_t(a.shape(3) >> 1) : uint32_t(a.shape(3));
+                if (!a.flags().row_contiguous || !dt_ok || a.ndim() != 4 || a.shape(0) != 1 ||
+                    (is_u8 && (a.shape(3) & 7) != 0) || (!is_u8 && (a.shape(3) & 3) != 0) || start + rows.back() >= a.shape(2)) {
                     return false;
                 }
                 inputs.push_back(a);
-                kv_meta.push_back(Q4AcceptKvMeta{uint32_t(a.shape(1)), uint32_t(a.shape(2)), uint32_t(a.shape(3))});
+                kv_meta.push_back(Q4AcceptKvMeta{uint32_t(a.shape(1)), uint32_t(a.shape(2)), dim_u16});
             }
         }
     }

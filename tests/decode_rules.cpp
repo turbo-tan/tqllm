@@ -31,6 +31,18 @@ int main() {
               "split: every rank takes the smallest bank over all ranks, in any rank order");
         check(split_batch_drafts(8, 4, 10, {150}, 512) == batch_drafts(8, 4, 10, 150, 512), "one rank: as batch_drafts");
     }
+    {   // --split layer, np > 1 batched DFlash2: two ranks with 256 and 162 slots must draft the same count
+        const int alone0 = dflash_batch_drafts(4, 7, 256 < 256), alone1 = dflash_batch_drafts(4, 7, 162 < 256);
+        check(alone0 != alone1, "split DFlash2: each rank's own slots alone diverge (256 -> 3 vs 162 -> 2)");
+        const int agreed0 = split_dflash_batch_drafts(4, 7, {256, 162}, 256);
+        const int agreed1 = split_dflash_batch_drafts(4, 7, {162, 256}, 256);
+        check(agreed0 == agreed1 && agreed0 == alone1 && agreed0 == 2,
+              "split DFlash2: two ranks with 256 and 162 slots agree on 2 drafts in any rank order");
+        check(split_dflash_batch_drafts(4, 7, {256, 256}, 256) == 3 &&
+              split_dflash_batch_drafts(4, 7, {162}, 256) == 2 &&
+              split_dflash_batch_drafts(4, 7, {256}, 256) == 3,
+              "split DFlash2: both resident keep 3 drafts; single rank matches dflash_batch_drafts");
+    }
     {  // an MTP GGUF's copies of trunk tensors (Qwen4: token_embd / output): skipped when identical, refused when they differ
         check(mtp_copy_of_trunk(30, {2048, 248320}, 30, {2048, 248320}), "mtp copy: same type and shape -> the trunk's serves");
         check(!mtp_copy_of_trunk(30, {2048, 248320}, 8, {2048, 248320}), "mtp copy: another type is refused");
@@ -183,11 +195,21 @@ int main() {
     check(batch_drafts(1, 3, 10, 10, 512) == 3, "one sequence: its own drafts");
     check(dflash_batch_drafts(1, 7) == 7 && dflash_batch_drafts(2, 7) == 7 &&
           dflash_batch_drafts(3, 7) == 4 && dflash_batch_drafts(4, 7) == 3 &&
-          dflash_batch_drafts(5, 7) == 2 && dflash_batch_drafts(4, 1) == 1,
-          "batched DFlash2 scales draft count up to 16 rows for 2+ sequences while keeping 7 solo");
+          dflash_batch_drafts(5, 7) == 2 && dflash_batch_drafts(4, 1) == 1 &&
+          dflash_batch_drafts(1, 7, true) == 7 && dflash_batch_drafts(2, 7, true) == 5 &&
+          dflash_batch_drafts(3, 7, true) == 3 && dflash_batch_drafts(4, 7, true) == 2 &&
+          dflash_batch_drafts(5, 7, true) == 1,
+          "batched DFlash2 scales draft count up to 16 rows resident (12 partial) while keeping 7 solo");
     check(batched_dflash_fits_after_banks(3005, 1052, 352, 584) &&
-          !batched_dflash_fits_after_banks(2701, 1646, 576, 628),
-          "batched DFlash2 stays on when post-bank free VRAM covers keep + arena + drafter and drops otherwise");
+          !batched_dflash_fits_after_banks(2701, 1646, 576, 628) &&
+          batched_dflash_fits_after_banks(864, 864, 352, 584, true) &&
+          !batched_dflash_fits_after_banks(863, 864, 352, 584, true),
+          "batched DFlash2 stays on when post-bank free VRAM covers keep + arena + drafter (or small-card keep)");
+    check(dflash_multi_verify_slots(4, 8, true) == verify_slot_min(2, 8) &&
+          dflash_multi_verify_slots(4, 8, false) == 32 &&
+          dflash_multi_verify_slots(8, 8, false) == 64 &&
+          dflash_multi_verify_slots(2, 10, false) == 32,
+          "dflash_multi_verify_slots preserves verify_slot_min when resident and enforces np * topk on partial banks");
     check(split_keep_batched_dflash({1, 1}) && !split_keep_batched_dflash({1, 0}) &&
           !split_keep_batched_dflash({0, 1}) && !split_keep_batched_dflash({}),
           "split_keep_batched_dflash requires every rank to agree");
@@ -196,10 +218,14 @@ int main() {
           qsa_use_host_gather(true, 4, false, false, false, 4) &&
           !qsa_use_host_gather(false, 4, true, false, false, 1),
           "qsa_use_host_gather disables shared row cache in multi-sequence d_pos steps");
-    check(!should_load_dflash(4, true, false, true, true, false, false, true) &&
+    check(should_load_dflash(4, true, false, true, true, false, false, true) &&
           should_load_dflash(4, true, false, true, true, false, false, false) &&
-          should_load_dflash(1, true, false, true, true, false, false, true),
-          "multi-slot skips auto DFlash2 when --mmproj is active so images stay served");
+          should_load_dflash(1, true, false, true, true, false, false, true) &&
+          dflash_skip_reason(4, true, false, true, true, false, false, true) == nullptr &&
+          std::string_view(dflash_skip_reason(4, true, true, false, true, false, true, false)).find("small card") != std::string_view::npos &&
+          std::string_view(dflash_skip_reason(4, true, false, false, false, false, false, false)).find("fixed") != std::string_view::npos &&
+          std::string_view(dflash_skip_reason(4, true, true, false, true, false, false, false)).find("VRAM") != std::string_view::npos,
+          "multi-slot keeps user DFlash2 when --mmproj is active as with --np 1 and names real skip reasons");
     check(decode_arena_row_mb(size_t(24) << 30, 34) == 14 &&
           decode_arena_row_mb(size_t(16) << 30, 34) == 14 &&
           decode_arena_row_mb(size_t(48) << 30, 34) == 34 &&
@@ -1422,8 +1448,12 @@ int main() {
               select_drafter_by_residency(false, false, true) == DrafterChoice::None,
               "MTP-only and no-drafter edge cases");
 
-        check(!should_load_dflash(4, true, false, false, true, false),
-              "multi-slot non-resident discrete card skips batched DFlash2 to protect KV/banks");
+        check(should_load_dflash(4, true, false, false, true, false),
+              "multi-slot auto-slots DFlash2-only discrete card loads DFlash2 for solo fast path and post-bank gating");
+        check(!should_load_dflash(4, true, false, false, false, false),
+              "multi-slot fixed-slot non-resident discrete card keeps DFlash2 disabled");
+        check(!should_load_dflash(4, true, true, false, true, false),
+              "multi-slot dual-drafter spilling discrete card keeps MTP instead of DFlash2");
         check(should_load_dflash(1, true, false, false, true, false),
               "single-slot non-resident discrete card keeps DFlash2");
         check(should_load_dflash(16, true, false, false, true, true),

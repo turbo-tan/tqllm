@@ -442,6 +442,8 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
                 throw std::runtime_error("invalid GGUF tensor extent: " + name);
             n = checked_mul(n, t.ne.back(), name);
         }
+        // Some writers pad every shape to four sizes with ones; the loaders compare shapes without that padding.
+        if (nd == 4) while (t.ne.size() > 1 && t.ne.back() == 1) t.ne.pop_back();
         t.type_header_offset = uint64_t(r.in.tellg());
         t.type = r.get<uint32_t>();
         if ((dialect == GgufDialect::GsqRco || (dialect == GgufDialect::Native && gsq_named)) && t.type == 42) t.type = GGML_GSQ_Q2_0;

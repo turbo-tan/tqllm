@@ -374,7 +374,9 @@ public:
             }
             const int b = c.index.find_cpu(layer, id);
             if (b >= 0) {
-                if (is_decode) c.index.ensure_min_freq(layer, id, 4);
+                // Keep probationary Window residents on natural frequency counts so bursts earn Main promotion;
+                // Main decode hits still floor at 4 to stay insulated from unrelated prefill scans.
+                if (is_decode && !c.index.in_window(b)) c.index.ensure_min_freq(layer, id, 4);
                 c.index.pin(b);
                 hit_blocks.push_back(b);
                 out.ptrs[i] = block(c, b);
@@ -389,12 +391,13 @@ public:
                 out.dup_miss.push_back({i, it->second});
                 continue;
             }
-            const int b = c.index.try_take_admit(layer, id, fence, /*for_cpu=*/true);
+            const int b = c.index.try_take_admit(layer, id, fence, /*for_cpu=*/true, /*allow_window=*/is_decode);
             const size_t m_idx = out.miss_pos.size();
             miss_map.push_back({id, m_idx});
             out.miss_pos.push_back(i);
             if (b >= 0) {
-                if (is_decode) c.index.ensure_min_freq(layer, id, 4);
+                // Skip min_freq=4 floor for probationary Window admissions so 1-shot misses stay at freq=1.
+                if (is_decode && !c.index.in_window(b)) c.index.ensure_min_freq(layer, id, 4);
                 out.miss_blocks.push_back(b);
                 out.miss_dsts.push_back(block(c, b));
             } else {

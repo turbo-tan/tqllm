@@ -161,6 +161,7 @@ struct Qwen4MetalDecodeRunner::Impl {
     const char* p_out_low = "k_q4d_out_low";
     const char* p_out_up_mix = "k_q4d_out_up_mix";
     const char* p_attn_exact = "k_q4d_attn_exact";
+    const char* p_attn_exact_i8 = "k_q4d_attn_exact_i8";
     const char* p_attn_exact_scores = "k_q4d_attn_exact_scores";
     const char* p_attn_exact_merge = "k_q4d_attn_exact_merge";
     const char* p_hc_combine_norm = "k_q4d_hc_combine_norm";
@@ -415,6 +416,7 @@ public:
         bool capture_df,
         bool capture_prefix,
         bool exact,
+        bool kv_int8,
         bool reuse_norm,
         bool head_outside,
         int qsa_from,
@@ -431,7 +433,7 @@ public:
         : mx::Primitive(stream),
           runner_(std::move(runner)), m_(m), kv_len_before_(kv_len_before), start_layer_(start_layer), end_layer_(end_layer),
           has_df_in_(has_df_in), has_tree_(has_tree), gdn_is_chain_(gdn_is_chain), capture_df_(capture_df), capture_prefix_(capture_prefix),
-          exact_(exact), reuse_norm_(reuse_norm), head_outside_(head_outside), qsa_from_(qsa_from),
+          exact_(exact), kv_int8_(kv_int8), reuse_norm_(reuse_norm), head_outside_(head_outside), qsa_from_(qsa_from),
           k_ptrs_(std::move(k_ptrs)), v_ptrs_(std::move(v_ptrs)), qsa_idx_ptrs_(std::move(qsa_idx_ptrs)),
           qsa_blk_ptrs_(std::move(qsa_blk_ptrs)), qsa_made_(std::move(qsa_made)), qsa_want_(std::move(qsa_want)),
           qsa_sparse_(std::move(qsa_sparse)), conv_in_arrs_(std::move(conv_in_arrs)),
@@ -477,7 +479,7 @@ public:
         if (exact_chunk(ex_bound) != ex_sizes[0]) ex_sizes.push_back(exact_chunk(ex_bound));
         int ex_nch = 0;
         for (int ch : ex_sizes) ex_nch += std::max(1, (ex_bound + ch - 1) / ch);
-        r.grow_attn_chunks(exact_ ? std::max(attn_nch, ex_nch) : attn_nch);
+        r.grow_attn_chunks((exact_ || kv_int8_) ? std::max(attn_nch, ex_nch) : attn_nch);
         bool ex_plan_done = false;
         // every kernel runs specialised on its Q4DArgs: kname selects the kernel, set_args binds the pipeline + args
         const char* kname = nullptr;
@@ -747,7 +749,7 @@ public:
                 }
                 // Stage 2: attn_prep || qsa_store (disjoint outputs).
                 Q4DArgs ap = make_base_args(sp, m_);
-                ap.PRE = kv_len_before_; ap.L = L; ap.CAP = kb->shape(2); ap.TREE = int(has_tree_);
+                ap.PRE = kv_len_before_; ap.L = L; ap.CAP = kb->shape(2); ap.TREE = int(has_tree_); ap.BITS = kv_int8_ ? 8 : 0;
                 kname = r.p_attn_prep;
                 enc.set_input_array(r.all_buf, 0); enc.set_input_array(lw.attn_q_norm, 1); enc.set_input_array(lw.attn_k_norm, 2);
                 enc.set_input_array(tree_dep, 3); enc.set_output_array(r.q_prep, 4); enc.set_output_array(*kb, 5); enc.set_output_array(*vb, 6);
@@ -799,12 +801,13 @@ public:
                     set_args(qs, 3);
                     q4d_dispatch(enc, 8, MTL::Size(1, m_, 1), MTL::Size(256, 1, 1));
 
-                    kname = r.p_qsa_partials;
+                    const bool nax_i8 = (ap.BITS == 8 && ap.GQA == 8 && sp.hd == 256);
+                    kname = nax_i8 ? "k_q4d_qsa_partials_nax_i8" : r.p_qsa_partials;
                     enc.set_input_array(r.q_prep, 0); enc.set_input_array(*kb, 1); enc.set_input_array(*vb, 2);
                     enc.set_input_array(r.qsa_sel, 3); enc.set_input_array(r.exact_plan, 4);
                     enc.set_output_array(r.attn_po, 5); enc.set_output_array(r.attn_pm, 6); enc.set_output_array(r.attn_pl, 7);
                     set_args(ap, 8);
-                    q4d_dispatch(enc, 8, MTL::Size(16, m_, sp.kvheads), MTL::Size(32 * ap.GQA, 1, 1));
+                    q4d_dispatch(enc, 8, MTL::Size(16, m_, sp.kvheads), MTL::Size(nax_i8 ? 64 : 32 * ap.GQA, 1, 1));
 
                     kname = r.p_attn_exact_merge;
                     enc.set_input_array(r.attn_po, 0); enc.set_input_array(r.attn_pm, 1); enc.set_input_array(r.attn_pl, 2);
@@ -812,7 +815,7 @@ public:
                     enc.set_input_array(r.all_buf, 6); enc.set_output_array(r.gated_buf, 7);
                     set_args(ap, 8);
                     q4d_dispatch(enc, 8, MTL::Size(1, m_ * ap.GQA, sp.kvheads), MTL::Size(64, 1, 1));
-                } else if (exact_) {
+                } else if (exact_ || kv_int8_) {
                     if (!ex_plan_done) {
                         ex_plan_done = true;
                         kname = r.p_attn_exact_plan;
@@ -830,7 +833,7 @@ public:
                             const int nc = std::max(1, (ex_bound + ch - 1) / ch);
                             ap.CH = ch;
                             ap.C_OFF = c_off;
-                            kname = r.p_attn_exact;
+                            kname = kv_int8_ ? r.p_attn_exact_i8 : r.p_attn_exact;
                             enc.set_input_array(r.q_prep, 0);
                             enc.set_input_array(*kb, 1);
                             enc.set_input_array(*vb, 2);
@@ -1243,6 +1246,7 @@ private:
     bool head_outside_;  // no output head: the last layer's residual goes to outputs[0]
     bool reuse_norm_;  // q4d_dump: start from the previous slice's norm_buf (the fused run's numbers)
     bool exact_;  // exact attention (Qwen4::exact): decode_attention_exact's kernels instead of the split flash
+    bool kv_int8_;  // packed 272-byte/row INT8 KV cache
     int qsa_from_;
     std::vector<mx::array*> k_ptrs_;
     std::vector<mx::array*> v_ptrs_;
@@ -1269,6 +1273,7 @@ void Qwen4MetalDecodeRunner::prepare_state_buffers(const Q4DecodeStateSlot& slot
     }
     for (int w : slot.qsa_want) max_nb = std::max(max_nb, w);
     impl_->ensure_scratch(max_ctx);
+    impl_->grow_attn_chunks(q4d_host_num_chunks(max_ctx));
     impl_->grow_qsa_sc(max_nb);
 }
 
@@ -1401,6 +1406,7 @@ Qwen4MetalDecodeRunner::ForwardOut Qwen4MetalDecodeRunner::forward(
         cap_df,
         capture_prefix,
         slot.exact_attention,
+        slot.kv_int8,
         slot.reuse_norm,
         slot.head_outside,
         slot.qsa_from,
@@ -1716,7 +1722,8 @@ Q4DecodeStepOut q4d_run_forward_step(
     int ple_layer,
     const std::function<mlx::core::array(const mlx::core::array&)>& run_ple_fn,
     bool exact,
-    const std::function<mlx::core::array(const mlx::core::array&)>& head_fn) {
+    const std::function<mlx::core::array(const mlx::core::array&)>& head_fn,
+    bool kv_int8 = false) {
     const auto& sp = runner.spec();
     // PLE before layer 0 is applied here, once the step is known to run raw: applying it before the eligibility checks
     // advanced the PLE history and conv state and the MLX fallback then applied it a second time
@@ -1744,6 +1751,7 @@ Q4DecodeStepOut q4d_run_forward_step(
 
     Q4DecodeStateSlot slot;
     slot.exact_attention = exact;
+    slot.kv_int8 = kv_int8;
     slot.head_outside = bool(head_fn);
     slot.qsa_from = qsa_min;
     slot.k_cache.assign(size_t(sp.layers), nullptr);
@@ -1765,13 +1773,15 @@ Q4DecodeStepOut q4d_run_forward_step(
         if (lw[size_t(l)].full_attn) {
             auto& kb = kv_keys[size_t(l)];
             auto& vb = kv_values[size_t(l)];
-            if (!kb || kb->shape(2) < need || kb->dtype() != mx::bfloat16) {
-                const int cap = kv_capacity(kb && kb->dtype() == mx::bfloat16 ? kb->shape(2) : 0, need, kv_reserve, context, kAttentionSegment);
-                auto nk = mx::zeros({1, sp.kvheads, cap, sp.hd}, mx::bfloat16);
-                auto nv = mx::zeros({1, sp.kvheads, cap, sp.hd}, mx::bfloat16);
-                if (kb && c.kv_len > 0) {
-                    nk = mx::slice_update(nk, mx::slice(*kb, {0, 0, 0, 0}, {1, sp.kvheads, c.kv_len, sp.hd}), {0, 0, 0, 0}, {1, sp.kvheads, c.kv_len, sp.hd});
-                    nv = mx::slice_update(nv, mx::slice(*vb, {0, 0, 0, 0}, {1, sp.kvheads, c.kv_len, sp.hd}), {0, 0, 0, 0}, {1, sp.kvheads, c.kv_len, sp.hd});
+            const mx::Dtype kv_dt = kv_int8 ? mx::uint8 : mx::bfloat16;
+            const int kv_w = kv_int8 ? 272 : sp.hd;
+            if (!kb || kb->shape(2) < need || kb->dtype() != kv_dt || kb->shape(3) != kv_w) {
+                const int cap = kv_capacity(kb && kb->dtype() == kv_dt && kb->shape(3) == kv_w ? kb->shape(2) : 0, need, kv_reserve, context, kAttentionSegment);
+                auto nk = mx::zeros({1, sp.kvheads, cap, kv_w}, kv_dt);
+                auto nv = mx::zeros({1, sp.kvheads, cap, kv_w}, kv_dt);
+                if (kb && c.kv_len > 0 && kb->dtype() == kv_dt && kb->shape(3) == kv_w) {
+                    nk = mx::slice_update(nk, mx::slice(*kb, {0, 0, 0, 0}, {1, sp.kvheads, c.kv_len, kv_w}), {0, 0, 0, 0}, {1, sp.kvheads, c.kv_len, kv_w});
+                    nv = mx::slice_update(nv, mx::slice(*vb, {0, 0, 0, 0}, {1, sp.kvheads, c.kv_len, kv_w}), {0, 0, 0, 0}, {1, sp.kvheads, c.kv_len, kv_w});
                 }
                 kb = nk;
                 vb = nv;
@@ -1982,7 +1992,7 @@ std::optional<Q4DecodeStepOut> q4d_try_ensure_and_run(
     return q4d_run_forward_step(*runner, residual, *cfg.lm_head, *cfg.lw, caches, tapes, kv_keys, kv_values,
                                 kv_index, kv_blocks, qsa_keyed, qsa_min, kv_reserve, context, pos, tree_parents,
                                 tree_depth, tree_visible, all_logits, capture_dflash, capture_prefix, ple_layer,
-                                run_ple_fn, cfg.exact, head_fn);
+                                run_ple_fn, cfg.exact, head_fn, cfg.kv_int8);
 }
 
 #include "qwen4_metal_decode_accept.hpp"

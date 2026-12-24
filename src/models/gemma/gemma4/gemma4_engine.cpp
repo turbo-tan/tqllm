@@ -1102,6 +1102,7 @@ struct Gemma4Engine final : Engine {
         out = graph_runner_.stats();
         return true;
     }
+    bool set_step_graphs(bool on) override { graph_runner_.set_disabled(!on); return true; }
     void synchronize() override { ck(cudaStreamSynchronize(stream_)); }
     uint32_t layers() const override { return hp_.n_layer; }
     uint32_t hidden() const override { return hp_.n_embd; }

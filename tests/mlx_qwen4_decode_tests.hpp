@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <mlx/backend/metal/device.h>
 #include <mlx/primitives.h>
+#include "attention_qsa_pf.hpp"
 #include "dflash_block_mask.hpp"
 #include "qwen4.hpp"
 #include "qwen4_dflash2.hpp"
@@ -1408,4 +1409,216 @@ static void test_q4d_qsa_scores_and_select() {
         check(finite && diff.item<float>() < 1e-4f, nb == 513 ? "q4d_qsa_exact_nb513_match" : "q4d_qsa_exact_nb1025_match");
     }
     std::printf("q4d_qsa_scores_and_select: PASS\n");
+}
+
+// Single-append packed INT8 KV (272 bytes/row = 256 int8 + 8 half per-32-dim scales) parity test:
+// (1) qwen4_attn_prep(kv_int8=true) vs BF16 + qwen4_dequant_kv_int8 (Q bit-exact, K/V quant error bounded).
+// (2) qsa_pf_attend_pair packed INT8 KV vs BF16 KV.
+// (3) Qwen4MetalDecodeRunner INT8 KV vs BF16 KV across dense exact (kv_pre=200) and sparse QSA (kv_pre=4352),
+//     plus q4d_accept_step uint8 272-byte row compaction.
+static void test_q4d_kv_int8() {
+    using namespace tqllm::mlx_backend;
+    if (!m5_matrix_unit()) return;
+    const int H = 512, hc = 4, hc_low = 128, heads = 16, kvheads = 2, hd = 256, E = 4, topk = 2, ff = 64, V = 64, g = 64;
+
+    // 1. qwen4_attn_prep(kv_int8=true) vs BF16
+    {
+        const int m = 12, all_s = heads * 2 * hd + 2 * kvheads * hd;
+        std::vector<float> av(size_t(m) * all_s);
+        for (size_t i = 0; i < av.size(); ++i) av[i] = std::sin(0.017f * float(i)) * 0.8f;
+        auto all = mx::astype(mx::array(av.data(), {m, all_s}, mx::float32), mx::float16);
+        auto qn = mx::ones({hd}, mx::float32), kn = mx::ones({hd}, mx::float32);
+        const int32_t off = 128;
+        auto pos = mx::array(&off, {1}, mx::int32);
+        auto p_bf = qwen4_attn_prep(all, qn, kn, pos, false, heads, kvheads, hd, 64, 10000000.0f, 1e-6f, 1, false);
+        auto p_i8 = qwen4_attn_prep(all, qn, kn, pos, false, heads, kvheads, hd, 64, 10000000.0f, 1e-6f, 1, true);
+        auto k_dq = qwen4_dequant_kv_int8(p_i8[1], m);
+        auto v_dq = qwen4_dequant_kv_int8(p_i8[2], m);
+        auto dq = mx::max(mx::abs(mx::subtract(mx::astype(p_bf[0], mx::float32), mx::astype(p_i8[0], mx::float32))));
+        auto dk = mx::max(mx::abs(mx::subtract(mx::astype(p_bf[1], mx::float32), mx::astype(k_dq, mx::float32))));
+        auto dv = mx::max(mx::abs(mx::subtract(mx::astype(p_bf[2], mx::float32), mx::astype(v_dq, mx::float32))));
+        mx::eval({dq, dk, dv});
+        check(dq.item<float>() == 0.0f, "kv_i8_prep_q_exact");
+        check(dk.item<float>() < 0.025f, "kv_i8_prep_k_tol");
+        check(dv.item<float>() < 0.015f, "kv_i8_prep_v_tol");
+    }
+
+    // 2. qsa_pf_attend_pair packed INT8 KV vs BF16 KV
+    {
+        const int need = 2112, cap = 2112, m = 16, mp = 16, start = need - m;
+        std::vector<float> qv(size_t(kvheads) * mp * 8 * hd), kv(size_t(kvheads) * cap * hd), vv(size_t(kvheads) * cap * hd);
+        for (size_t i = 0; i < qv.size(); ++i) qv[i] = std::sin(0.013f * float(i)) * 0.4f;
+        for (size_t i = 0; i < kv.size(); ++i) {
+            kv[i] = std::cos(0.019f * float(i)) * 0.4f;
+            vv[i] = std::sin(0.029f * float(i)) * 0.5f;
+        }
+        auto q5 = mx::astype(mx::array(qv.data(), {1, kvheads, mp, 8, hd}, mx::float32), mx::bfloat16);
+        auto kb = mx::astype(mx::array(kv.data(), {1, kvheads, cap, hd}, mx::float32), mx::bfloat16);
+        auto vb = mx::astype(mx::array(vv.data(), {1, kvheads, cap, hd}, mx::float32), mx::bfloat16);
+        auto k8 = qwen4_pack_kv_int8(kb), v8 = qwen4_pack_kv_int8(vb);
+        const int T = m / 2, nb = need / 4;
+        std::vector<uint32_t> idsv(size_t(T) * nb, 0u);
+        std::vector<int32_t> cntv(size_t(T), 64);
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < 64; ++j) idsv[size_t(t) * nb + j] = (uint32_t(j * 8) << 8) | 3u;
+        auto ids = mx::array(idsv.data(), {T, nb}, mx::uint32);
+        auto cnt = mx::array(cntv.data(), {T}, mx::int32);
+        auto o_bf = qsa_pf_attend_pair(q5, kb, vb, ids, cnt, 0.0625f, need, start, m, true, 1);
+        auto o_i8 = qsa_pf_attend_pair(q5, k8, v8, ids, cnt, 0.0625f, need, start, m, true, 1);
+        auto diff = mx::max(mx::abs(mx::subtract(mx::astype(o_bf, mx::float32), mx::astype(o_i8, mx::float32))));
+        mx::eval(diff);
+        check(diff.item<float>() < 0.025f, "kv_i8_qsa_pf_pair_tol");
+    }
+
+    // 3. Qwen4MetalDecodeRunner packed INT8 KV vs BF16 KV (dense exact + sparse QSA)
+    auto di_m = q4t_mk_q4(hc_low + hc, hc * H, g, 0.31f, true);
+    auto up_m = q4t_mk_q4(hc * H, hc_low, g, 0.71f, false);
+    auto qkv_m = q4t_mk_q4((2 * heads + 2 * kvheads) * hd, H, g, 1.11f);
+    auto o_m = q4t_mk_q4(H, heads * hd, g, 1.51f);
+    auto rsh_m = q4t_mk_q4(E + 1, H, g, 1.91f, true);
+    auto sh_gu = q4t_mk_q4(2 * ff, H, g, 2.31f);
+    auto sh_dn = q4t_mk_q4(H, ff, g, 2.71f);
+    auto lm_m = q4t_mk_q4(V, H, g, 3.11f);
+    auto ones_hc = mx::ones({hc, H}, mx::float32), ones_hd = mx::ones({hd}, mx::float32), ones_128 = mx::ones({128}, mx::float32);
+    std::vector<float> qw_v(size_t(640) * H);
+    for (size_t i = 0; i < qw_v.size(); ++i) qw_v[i] = std::sin(0.013f * float(i)) * 0.15f;
+    auto qsa_w = mx::astype(mx::array(qw_v.data(), {640, H}, mx::float32), mx::float16);
+    mx::eval({ones_hc, ones_hd, ones_128, qsa_w});
+
+    Q4DecodeModelSpec sp{};
+    sp.layers = 1; sp.hidden = H; sp.hc = hc; sp.hc_low = hc_low;
+    sp.heads = heads; sp.kvheads = kvheads; sp.hd = hd; sp.rot = 64;
+    sp.theta = 10000000.0f; sp.eps = 1e-6f;
+    sp.kh = 2; sp.vh = 4; sp.dk = 128; sp.dv = 128; sp.conv = 4;
+    sp.experts = E; sp.topk = topk; sp.ff_exp = ff; sp.ff_sh = ff; sp.vocab = V;
+    sp.dflash_layers = {0}; sp.out_hc_norm = ones_hc;
+    sp.out_hc_down = q4d_mat_from(di_m, false); sp.out_hc_up = q4d_mat_from(up_m, false);
+    sp.lm_head = q4d_mat_from(lm_m, true);
+    Q4DecodeLayerSpec ls{};
+    ls.full_attn = true; ls.hc_attn_norm = ones_hc; ls.hc_ffn_norm = ones_hc;
+    ls.hc_attn_di = q4d_mat_from(di_m, false); ls.hc_attn_up = q4d_mat_from(up_m, false);
+    ls.hc_ffn_di = ls.hc_attn_di; ls.hc_ffn_up = ls.hc_attn_up;
+    ls.attn_qkv = q4d_mat_from(qkv_m, true); ls.attn_o = q4d_mat_from(o_m, true);
+    ls.attn_q_norm = ones_hd; ls.attn_k_norm = ones_hd;
+    ls.has_qsa = true; ls.qsa_w = qsa_w; ls.qsa_q_norm = ones_128; ls.qsa_block_norm = ones_128;
+    ls.router_sh = q4d_mat_from(rsh_m, false);
+    ls.shared_gu = q4d_mat_from(sh_gu, true); ls.shared_down = q4d_mat_from(sh_dn, true);
+    ls.exps_gate = q4t_mk_exp(E, ff, H, g, 3.51f); ls.exps_up = q4t_mk_exp(E, ff, H, g, 3.91f);
+    ls.exps_down = q4t_mk_exp(E, H, ff, g, 4.31f);
+    sp.layer_specs.push_back(std::move(ls));
+    Qwen4MetalDecodeRunner runner(std::move(sp));
+
+    for (int kv_pre : {200, 4352}) {
+        const int cap = kv_pre < 1024 ? 1024 : 5120;
+        const bool sp_on = kv_pre >= 4096;
+        const int nb = sp_on ? (((kv_pre - 16) / 64) * 16) : 0;
+        std::vector<float> kv(size_t(kvheads) * cap * hd, 0.0f), vv(size_t(kvheads) * cap * hd, 0.0f);
+        std::vector<float> bv(size_t(cap / 4) * 128, 0.0f);
+        for (int p = 0; p < kv_pre; ++p)
+            for (int kh = 0; kh < kvheads; ++kh)
+                for (int d = 0; d < hd; ++d) {
+                    kv[(size_t(kh) * cap + p) * hd + d] = std::cos(0.011f * float(p) + 0.05f * float(d)) * 0.25f;
+                    vv[(size_t(kh) * cap + p) * hd + d] = std::sin(0.013f * float(p) + 0.07f * float(d)) * 0.25f;
+                }
+        for (int b = 0; b < nb; ++b)
+            for (int d = 0; d < 128; ++d) bv[size_t(b) * 128 + d] = std::sin(0.017f * float(b) + 0.09f * float(d)) * 0.2f;
+        auto kc_bf0 = mx::astype(mx::array(kv.data(), {1, kvheads, cap, hd}, mx::float32), mx::bfloat16);
+        auto vc_bf0 = mx::astype(mx::array(vv.data(), {1, kvheads, cap, hd}, mx::float32), mx::bfloat16);
+        auto kc_i80 = qwen4_pack_kv_int8(kc_bf0);
+        auto vc_i80 = qwen4_pack_kv_int8(vc_bf0);
+        auto ki0 = mx::zeros({1, 1, cap, 128}, mx::float16);
+        auto kb0 = mx::astype(mx::array(bv.data(), {cap / 4, 128}, mx::float32), mx::float16);
+        mx::eval({kc_bf0, vc_bf0, kc_i80, vc_i80, ki0, kb0});
+
+        for (int m : {1, 9}) {
+            std::vector<float> xv(size_t(m) * hc * H);
+            for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.023f * float(i)) * 0.3f;
+            auto x = mx::array(xv.data(), {m, hc, H}, mx::float32);
+            auto run_mode = [&](bool i8) {
+                auto kc = i8 ? mx::contiguous(mx::add(kc_i80, mx::zeros({1}, mx::uint8)))
+                             : mx::contiguous(mx::add(kc_bf0, mx::zeros({1}, mx::bfloat16)));
+                auto vc = i8 ? mx::contiguous(mx::add(vc_i80, mx::zeros({1}, mx::uint8)))
+                             : mx::contiguous(mx::add(vc_bf0, mx::zeros({1}, mx::bfloat16)));
+                auto ki = mx::contiguous(mx::add(ki0, mx::zeros({1}, mx::float16)));
+                auto kb = mx::contiguous(mx::add(kb0, mx::zeros({1}, mx::float16)));
+                mx::eval({x, kc, vc, ki, kb});
+                Q4DecodeStateSlot slot{};
+                slot.k_cache = {&kc}; slot.v_cache = {&vc};
+                slot.qsa_index = {&ki}; slot.qsa_blocks = {sp_on ? &kb : nullptr};
+                slot.qsa_made = {nb}; slot.qsa_want = {nb}; slot.qsa_sparse = {uint8_t(sp_on)};
+                slot.qsa_from = 2048; slot.exact_attention = true; slot.kv_int8 = i8;
+                slot.gdn_conv = {nullptr}; slot.gdn_state = {nullptr}; slot.gdn_pending = {nullptr};
+                runner.prepare_state_buffers(slot, 16);
+                auto fo = runner.forward(x, slot, kv_pre, nullptr, nullptr, nullptr, true, false, false);
+                mx::eval(fo.logits);
+                return fo.logits;
+            };
+            auto l_bf = run_mode(false);
+            auto l_i8 = run_mode(true);
+            auto diff = mx::max(mx::abs(mx::subtract(l_bf, l_i8)));
+            mx::eval(diff);
+            check(diff.item<float>() < 0.05f, sp_on ? "kv_i8_decode_sparse_tol" : "kv_i8_decode_dense_tol");
+        }
+    }
+
+    // 4. q4d_accept_step compaction on packed uint8 [1, kvheads, cap, 272]
+    {
+        const int cap = 64, start = 8, batch = 6;
+        std::vector<uint8_t> buf(size_t(kvheads) * cap * 272, 0u);
+        for (int kh = 0; kh < kvheads; ++kh)
+            for (int r = 0; r < batch; ++r)
+                for (int d = 0; d < 272; ++d)
+                    buf[(size_t(kh) * cap + start + r) * 272 + d] = uint8_t((kh * 97 + r * 31 + d) & 255);
+        auto kc = mx::array(buf.data(), {1, kvheads, cap, 272}, mx::uint8);
+        auto vc = mx::contiguous(mx::add(kc, mx::zeros({1}, mx::uint8)));
+        mx::eval({kc, vc});
+        const mx::array z0(0.0f);
+        auto dmat = [&]() { return Qwen4Matrix{z0, std::nullopt, std::nullopt, 0, 0, "", std::nullopt, std::nullopt}; };
+        auto dbnk = [&]() { return Qwen4ExpertBank{z0, std::nullopt, std::nullopt, 0, 0, "", 0, 0, 0, 0, 0, std::nullopt, std::nullopt, std::nullopt}; };
+        std::vector<LayerWeights> lws;
+        lws.push_back(LayerWeights{.full_attn = true, .hc_attn_norm = z0, .hc_ffn_norm = z0,
+                                   .hc_attn_down = dmat(), .hc_attn_up = dmat(), .hc_attn_inject = dmat(),
+                                   .hc_ffn_down = dmat(), .hc_ffn_up = dmat(), .hc_ffn_inject = dmat(),
+                                   .router = dmat(), .shared_gate_inp = dmat(), .shared_gate = dmat(),
+                                   .shared_up = dmat(), .shared_down = dmat(),
+                                   .exps_gate = dbnk(), .exps_up = dbnk(), .exps_down = dbnk()});
+        std::vector<Cache> bcs(1), cs(1);
+        cs[0].kv_len = start + batch;
+        std::vector<PrefixTape> tps(1);
+        std::vector<std::optional<mx::array>> kk{kc}, vv{vc}, ki{std::nullopt};
+        const std::vector<int32_t> keep{0, 2, 5};
+        const bool ok = q4d_accept_step(lws, bcs, tps, cs, kk, vv, ki, keep, start, 3, 2, 4, -1, 0, true, true, true);
+        check(ok, "kv_i8_accept_compact_ok");
+        mx::synchronize();
+        const uint8_t* kp = kk[0]->data<uint8_t>();
+        bool exact_eq = (cs[0].kv_len == start + 3);
+        for (int kh = 0; kh < kvheads && exact_eq; ++kh)
+            for (int i = 0; i < 3 && exact_eq; ++i)
+                for (int d = 0; d < 272; ++d)
+                    if (kp[(size_t(kh) * cap + start + i) * 272 + d] != uint8_t((kh * 97 + keep[size_t(i)] * 31 + d) & 255))
+                        exact_eq = false;
+        check(exact_eq, "kv_i8_accept_compact_exact");
+    }
+    {
+        // (5) plan_qwen4_kv policy: default stays BF16 when ample memory fits (both M1-M4 and M5, exact on/off),
+        // drops to Int8 on all Macs when memory is tight, and gates any speed-driven Int8 switch on M5 NAX.
+        const size_t GiB = size_t(1) << 30;
+        const KvBudget ample{19 * GiB, 37 * GiB, 4 * GiB};
+        const KvBudget tight{19 * GiB, 22 * GiB, 4 * GiB};
+        const size_t lean = size_t(512) << 20;
+        // Default (allow_speed_int8 = false): ample stays Bf16 on both M1-M4 and M5 regardless of exact.
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, true, false, false).tier == KvTier::Bf16, "kv_plan_def_m1_exact_ample");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, false, false, false).tier == KvTier::Bf16, "kv_plan_def_m1_inexact_ample");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, true, true, false).tier == KvTier::Bf16, "kv_plan_def_m5_exact_ample");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, false, true, false).tier == KvTier::Bf16, "kv_plan_def_m5_inexact_ample");
+        // Tight memory: drops to Int8 on BOTH M1-M4 and M5 (never Trellis).
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, tight, 0, lean, true, false, false).tier == KvTier::Int8, "kv_plan_m1_tight_int8");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, tight, 0, lean, true, true, false).tier == KvTier::Int8, "kv_plan_m5_tight_int8");
+        // Speed-driven Int8 switch (allow_speed_int8 = true): M5-only at >= 32K under --exact off; M1-M4 stays Bf16.
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, false, false, true).tier == KvTier::Bf16, "kv_plan_spd_m1_stays_bf16");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, false, true, true).tier == KvTier::Int8, "kv_plan_spd_m5_uses_int8");
+        check(plan_qwen4_kv(8192, 1024, 10, 2, 256, ample, 0, lean, false, true, true).tier == KvTier::Bf16, "kv_plan_spd_m5_short_bf16");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, true, true, true).tier == KvTier::Bf16, "kv_plan_spd_m5_exact_bf16");
+    }
+    std::printf("q4d_kv_int8: PASS\n");
 }

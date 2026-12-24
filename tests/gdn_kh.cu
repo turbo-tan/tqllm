@@ -13,8 +13,10 @@ static float rel(const std::vector<float> & a, const std::vector<float> & b) {
     return float(num / std::max(den, 1e-12));
 }
 int main() {
-    const int kh = 16, vh = 48, dim = 128, channels = (2 * kh + vh) * dim; const float eps = 1e-6f;
+    const int kh = 16, dim = 128; const float eps = 1e-6f;
     bool ok = true;
+    for (int vh : {32, 48}) {
+    const int channels = (2 * kh + vh) * dim;
     for (int n : {64, 200, 1024, 2048}) {
         std::vector<float> x(size_t(n) * channels), a(size_t(n) * vh), b(size_t(n) * vh), neg(vh), bias(vh), st(size_t(vh) * dim * dim);
         for (size_t i = 0; i < x.size(); ++i) x[i] = 0.7f * std::sin(float(i) * .0137f + n) + 0.2f * std::cos(float(i) * .00071f);
@@ -70,6 +72,7 @@ int main() {
             cudaFree(dsh); cudaFree(dnh);
         }
         cudaFree(dx); cudaFree(da); cudaFree(db); cudaFree(dn); cudaFree(dw); cudaFree(ds); cudaFree(dnext); cudaFree(dy);
+    }
     }
     std::printf(ok ? "GDN_KH PASS\n" : "GDN_KH FAIL\n");
     return ok ? 0 : 1;

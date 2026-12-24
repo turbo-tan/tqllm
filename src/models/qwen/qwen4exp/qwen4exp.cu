@@ -1316,12 +1316,6 @@ void ple_apply(const float * hidden, const float * gated, const float * conv, fl
     if (count <= 0 || !hidden || !gated || !conv || !out) throw std::invalid_argument("PLE apply: invalid shape or pointer");
     ple_apply_k<<<(int64_t(count) + 255) / 256, 256, 0, s>>>(hidden, gated, conv, out, count);
 }
-__global__ void h_to_f32_k(const __half * x, float * y, int64_t n) {
-    const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; if (i < n) y[i] = __half2float(x[i]);
-}
-void h_to_f32(const __half * x, float * y, int64_t n, cudaStream_t s) {
-    if (n > 0) h_to_f32_k<<<unsigned((n + 255) / 256), 256, 0, s>>>(x, y, n);
-}
 void fn_gated_rms(const float * x, const float * gate, const float * weight, float * out,
                   int heads, int dim, int n, float eps, cudaStream_t s, __half * out_h) {
     if (heads <= 0 || dim <= 0 || n <= 0 || int64_t(heads) * dim > std::numeric_limits<int>::max() / n ||

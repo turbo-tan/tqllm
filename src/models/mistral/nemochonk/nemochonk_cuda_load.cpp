@@ -571,9 +571,10 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         int common_cols = 0, total_rows = 0;
         size_t total_bytes = 0;
         bool first = true;
-        bool has_sensitive = false;
+        bool has_sensitive = false, all_sensitive = true;
         for (const auto & p : parts) {
             if (nemochonk_role_is_dense_quant_sensitive(p.role)) has_sensitive = true;
+            else all_sensitive = false;
             const auto & t = g.tensors.at(resolve_name(p.role));
             const int cols = int(t.ne[0]);
             if (!can_fuse_type(t.type, cols)) return {};
@@ -585,7 +586,8 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
             total_bytes += size_t(t.bytes);
         }
         const bool will_quant = (dense_quant_mode != NemoChonkDenseQuant::Off) &&
-                                (common_type == GGML_BF16 || common_type == GGML_F16);
+                                (common_type == GGML_BF16 || common_type == GGML_F16) && !all_sensitive;
+        // A group that keeps its float weights as a whole is fused as without dense_quant (one GEMM shape, same rounding).
         if (will_quant && has_sensitive) return {};
         if (common_type == GGML_X3 && parts.size() > kX3MaxFusedParts) return {};
         // Keep quantized fused projections within the unfused dense row bound so dequant_half never grows.
@@ -606,7 +608,7 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         }
         if (fused_scratch.size() != total_bytes)
             throw std::runtime_error(std::string("nemochonk: ") + label + " weight payload size mismatch");
-        return upload_mat(fused_scratch, common_type, total_rows, common_cols, label, /*is_lm_head=*/false);
+        return upload_mat(fused_scratch, common_type, total_rows, common_cols, label, /*is_lm_head=*/false, all_sensitive);
     };
     auto try_load_fused = [&](int blk, std::initializer_list<FusedPart> parts) -> Mat {
         return try_load_fused_named(parts, [&](NemoChonkRole r) { return nemochonk_tensor_name(cfg, blk, r); }, "fused");

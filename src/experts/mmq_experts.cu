@@ -231,12 +231,47 @@ __global__ void mmq_build_tiles_k(const int * __restrict__ counts, int slots, in
     for (int i = total + tid; i < tiles_bound; i += 256) tiles[i] = make_int2(-1, 0);
 }
 
+__global__ void mmq_zero_staged_k(int experts, int stage_k, int cap, int * __restrict__ idx_out,
+                                      int * __restrict__ cnt_out, int * __restrict__ tail_out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= experts) return;
+    cnt_out[i] = 0;
+    tail_out[i] = 0;
+    const int g = i / stage_k, sl = i - g * stage_k;
+    idx_out[size_t(g) * stage_k * (1 + size_t(cap)) + sl] = 0;
+}
+
+__global__ void mmq_scatter_staged_k(const int * __restrict__ routed, int total_assigns, int tail_start,
+                                       int experts, int stage_k, int cap,
+                                       int * __restrict__ idx_out, int * __restrict__ cnt_out, int * __restrict__ tail_out) {
+    const int a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (a >= total_assigns) return;
+    const int e = routed[a];
+    if (e < 0 || e >= experts) return;
+    atomicAdd(&cnt_out[e], 1);
+    if (a >= tail_start) atomicAdd(&tail_out[e], 1);
+    const int g = e / stage_k, sl = e - g * stage_k;
+    const int w_g = min(stage_k, experts - g * stage_k);
+    const size_t at_g = size_t(g) * stage_k * (1 + size_t(cap));
+    const int pos = atomicAdd(&idx_out[at_g + sl], 1);
+    if (pos < cap) idx_out[at_g + w_g + size_t(sl) * cap + pos] = a;
+}
+
 void mmq_build_resident_pass(const int * routed, int total_assigns, const int * slot_of, int experts,
                              int cap, int * counts, int * groups, cudaStream_t s) {
     if (experts <= 0) return;
     cudaMemsetAsync(counts, 0, size_t(experts) * sizeof(int), s);
     if (total_assigns <= 0) return;
     mmq_scatter_resident_k<<<(total_assigns + 255) / 256, 256, 0, s>>>(routed, total_assigns, slot_of, experts, cap, counts, groups);
+}
+
+void mmq_build_staged_passes(const int * routed, int total_assigns, int tail_start, int experts,
+                             int stage_k, int cap, int * idx_out, int * cnt_out, int * tail_out, cudaStream_t s) {
+    if (experts <= 0 || stage_k <= 0) return;
+    mmq_zero_staged_k<<<(experts + 255) / 256, 256, 0, s>>>(experts, stage_k, cap, idx_out, cnt_out, tail_out);
+    if (total_assigns <= 0) return;
+    mmq_scatter_staged_k<<<(total_assigns + 255) / 256, 256, 0, s>>>(
+        routed, total_assigns, tail_start, experts, stage_k, cap, idx_out, cnt_out, tail_out);
 }
 
 void mmq_build_tiles_device(const int * counts, int slots, int jb, int2 * tiles, int tiles_bound, cudaStream_t s) {
@@ -252,8 +287,8 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
     ggml_type type; int qk = 0;
     if (!mmq_fmt_info(fmt, type, qk)) return false;
     if (k % qk || k % QK8_1_MMQ || cap <= 0 || slots <= 0) return false;
-    const tq_u4h_desc du = {static_cast<const uint8_t *>(rec), k / qk, k / 32, tiled ? 1 : 0};
-    const tq_grp_desc dg = {counts, groups, cap, div, tiles, gate, act, y, swiglu_clamp};
+    const tq_u4h_desc du = {static_cast<const uint8_t *>(rec), k / qk, k / 32, tiled ? 1 : 0, nullptr, nullptr, 0};
+    const tq_grp_desc dg = {counts, groups, cap, div, tiles, gate, act, y, swiglu_clamp, 0};
     const mmq_args a = {reinterpret_cast<const char *>(codes), type, static_cast<const int *>(yq), groups, counts,
                         reinterpret_cast<float *>(y), nullptr,
                         k, rows, cap, k / qk, ny, rows,
@@ -278,6 +313,29 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
         case GGML_TYPE_Q8_0: mmqx::run_type<GGML_TYPE_Q8_0>(r, s); break;
         default: return false;
     }
+    return true;
+}
+
+bool mmq_expert_gemm_pair(int fmt, const uint8_t * gate_codes, const void * gate_rec,
+                          const uint8_t * up_codes, const void * up_rec, bool tiled, int rows, int k,
+                          const int * counts, const int * counts_host, const int * groups, int cap, int slots,
+                          int div, const void * yq, int ny, __half * act, int2 * tiles, int tiles_cap,
+                          cudaStream_t s, int total_assigns, float swiglu_clamp) {
+    if (!tqllm::has_mma_m16n8() || (rows % 64) != 0) return false;
+    ggml_type type; int qk = 0;
+    if (!mmq_fmt_info(fmt, type, qk) || type != GGML_TYPE_IQ4_XS) return false;
+    if (k % qk || k % QK8_1_MMQ || cap <= 0 || slots <= 0 || !act || !up_codes || !up_rec) return false;
+    auto * y_base = reinterpret_cast<__nv_bfloat16 *>(act);  // act aliases gate/up layout when y_base matches dst base
+    const tq_u4h_desc du = {static_cast<const uint8_t *>(gate_rec), k / qk, k / 32, tiled ? 1 : 0,
+                            static_cast<const uint8_t *>(up_rec), reinterpret_cast<const char *>(up_codes), 64};
+    const tq_grp_desc dg = {counts, groups, cap, div, tiles, nullptr, act, y_base, swiglu_clamp, 1};
+    const mmq_args a = {reinterpret_cast<const char *>(gate_codes), type, static_cast<const int *>(yq), groups, counts,
+                        reinterpret_cast<float *>(y_base), nullptr,
+                        k, rows, cap, k / qk, ny, rows,
+                        slots, slots, int64_t(rows) * (k / qk), 0, 0,
+                        1, 1, 0, 0, 0,
+                        cap, cap};
+    mmqx::run_type<GGML_TYPE_IQ4_XS>(mmqx::RunArgs{a, counts_host, slots, tiles, tiles_cap, du, dg, total_assigns}, s);
     return true;
 }
 

@@ -225,6 +225,7 @@ Generated from `config/debug_keys.yaml`.
 | `q4d_dump` | PREFIX | Q4MetalDecode: first call runs one layer per slice and writes per-layer residuals / FFN input / MoE output to PREFIX.raw.f32 (parity probe) |
 | `q4d_steps` | MASK | Q4MetalDecode: raw path serves only decode calls whose bit is set (bit 0 = first call), others use MLX; parity probe |
 | `q4_metal_decode` | 0\|1 | Qwen4 MLX: single-encoder Metal decode path on M5 (default on; set q4_metal_decode:0 to force MLX path) |
+| `q4_kv_int8` |  | Qwen4 MLX: packed 272-byte/row INT8 KV cache (256 int8 + 8 per-32-dim half scales) for decode and QSA prefill |
 | `qsa_check` |  | QSA indexer: the top-k selection compared with a full sort |
 | `qsa_mass` | N | 27B QSA: for N sparse verify blocks, eagerly, the share of row 0's dense attention on its selected keys per layer |
 | `qsa_tc_check` |  | QSA indexer: tensor-core top-k sets vs the fp32 scores, counts on stderr |

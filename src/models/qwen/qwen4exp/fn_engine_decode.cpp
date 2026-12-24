@@ -491,6 +491,7 @@ bool FlashNextEngine::spec_advance() try {
     if (S().done_ && f_.cp->rt.profile_decode_req) { ck(cudaDeviceSynchronize()); ck(cudaProfilerStop()); f_.cp->rt.profile_decode_req = false; }
     if (S().done_) remember_copy(S());
     if (S().done_) { S().model_->set_spec(false); ck(cudaDeviceSynchronize());
+                 S().last_used_ = ++use_clock_;
                  S().decode_us_ = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - S().t_decode_).count()); }
     if (S().done_ && f_.cold_cache && tqllm::debug_on("mem")) {
         const auto c = f_.cold_cache->stats(); const auto b = S().cold_at_decode_;
@@ -566,7 +567,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
         pos0s[a] = uint32_t(S().model_->position);
     }
     const auto t_step0 = std::chrono::steady_clock::now();
-    const int eff_drafts = use_dfl ? tqllm::flashnext::dflash_batch_drafts(int(act.size()), drafts) : drafts;
+    const int eff_drafts = use_dfl ? tqllm::flashnext::split_dflash_batch_drafts(int(act.size()), drafts, per_rank, f_.cp->config.experts) : drafts;
     select_slot(ids[act[0]]); bind();
     if (use_dfl) {
         const int want = std::min(eff_drafts, f_.drafter->block() - 1);
@@ -660,6 +661,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
         if (sl.done_ && f_.cp->rt.profile_decode_req) { ck(cudaDeviceSynchronize()); ck(cudaProfilerStop()); f_.cp->rt.profile_decode_req = false; }
         if (sl.done_) remember_copy(sl);
         if (sl.done_) { sl.model_->set_spec(false); ck(cudaDeviceSynchronize());
+                        sl.last_used_ = ++use_clock_;
                         sl.decode_us_ = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - sl.t_decode_).count()); }
         done[act[a]] = sl.done_;
     }

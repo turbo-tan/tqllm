@@ -1927,6 +1927,8 @@ static void read_into_reclaims_released_at_share() {
     }
 }
 
+void run_host_expert_tier_wtinylfu_tests();
+
 int main() {
     try {
         lru_order(); unfenced_blocks_wait(); fence_covers_submitted_only(); pins_hold(); released_blocks(); released_stays(); ensure_reads_once(); size_classes(); demote_once();
@@ -1940,6 +1942,7 @@ int main() {
         async_prefill_admit_free();
         prefill_vs_decode_cpu_lane_freq_isolation();
         read_into_reclaims_released_at_share();
+        run_host_expert_tier_wtinylfu_tests();
     } catch (const std::exception & e) { std::fprintf(stderr, "host_expert_tier: FAIL %s\n", e.what()); return 1; }
     std::printf("host_expert_tier: ok\n");
     return 0;

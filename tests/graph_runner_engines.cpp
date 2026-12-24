@@ -349,18 +349,28 @@ void run_bucketed_parity(const char * label, Engine & eng, Engine & ref,
     check_stats(get_graph_stats(eng, label), 2u, 2u, 6u, 0u,
                 std::string(label) + ": bucket 512->1024 crossing ran 2 warmups, 2 captures, 6 replays");
 
+    // The same steps without graphs: the same kernels on the same K/V, so tokens and logits must be equal bit for bit.
+    check(ref.set_step_graphs(false), std::string(label) + ": engine can run its steps without graphs");
+    bust_ref_prefix();
+    ref.spec_begin(p_cross, 6u, 0);
+    while (ref.spec_advance()) {}
+    const auto out_eager = ref.spec_finish(nullptr);
+    const float cross_diff = max_abs_diff(lg_cross, read_logits(ref));
+    check(out_cross.size() == 6u && out_eager == out_cross && cross_diff == 0.0f,
+          std::string(label) + ": bucket 512->1024 crossing equals the same steps without graphs (diff=" +
+              std::to_string(cross_diff) + ")");
+
+    // One prompt pass over all tokens rounds differently (GEMM instead of one-row kernels): same greedy token.
     std::vector<uint32_t> cross_ref_in = p_cross;
     for (size_t i = 0; i + 1u < out_cross.size(); ++i) cross_ref_in.push_back(out_cross[i]);
     bust_ref_prefix();
     ref.spec_begin(cross_ref_in, 1u, 0);
     ref.spec_advance();
     const auto cross_last = ref.spec_finish(nullptr);
+    check(cross_last.size() == 1u && !out_cross.empty() && cross_last[0] == out_cross.back(),
+          std::string(label) + ": bucket 512->1024 crossing greedy token matches one prompt pass");
     check_stats(get_graph_stats(ref, label), 0u, 0u, 0u, 0u,
                 std::string(label) + ": eager reference stayed strictly non-graph across bucket crossing");
-    const float cross_diff = max_abs_diff(lg_cross, read_logits(ref));
-    check(out_cross.size() == 6u && cross_last.size() == 1u && cross_last[0] == out_cross.back() && cross_diff < 5e-2f,
-          std::string(label) + ": bucket 512->1024 crossing greedy token and logits match eager (diff=" +
-              std::to_string(cross_diff) + ")");
     check(stream_healthy(), std::string(label) + ": CUDA device healthy after graph capture and replay");
 }
 

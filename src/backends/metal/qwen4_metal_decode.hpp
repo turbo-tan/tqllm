@@ -136,6 +136,7 @@ struct Q4DecodeStateSlot {
     std::vector<const PendingGdnReplay*> gdn_pending;
     int qsa_from = 0;
     bool exact_attention = false;  // Qwen4::exact(): attention as decode_attention_exact
+    bool kv_int8 = false;          // packed 272-byte/row INT8 KV (256 int8 + 8 per-32-dim half scales)
     bool reuse_norm = false;       // q4d_dump only: the slice starts from the previous slice's norm buffer
     bool head_outside = false;     // the last slice returns the residual; the caller runs the output head (MLX path's)
 };
@@ -366,7 +367,8 @@ struct Q4DecodeBridgeConfig {
     const Qwen4Matrix* lm_head = nullptr;
     const std::vector<int>* dflash_layers = nullptr;
     const std::vector<LayerWeights>* lw = nullptr;
-    bool exact = false;  // Qwen4::exact() at this call
+    bool exact = false;    // Qwen4::exact() at this call
+    bool kv_int8 = false;  // KvTier::Int8 packed 272-byte/row KV cache
 };
 
 std::unique_ptr<Qwen4MetalDecodeRunner> make_q4d_runner_if_supported(const Q4DecodeBridgeConfig& cfg);

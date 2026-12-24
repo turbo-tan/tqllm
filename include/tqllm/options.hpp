@@ -105,7 +105,7 @@ struct EngineOptions {
     bool embed_host_set = false;  // --embed-host was passed explicitly (on or off)
     bool head_host = false;       // int8 LM head in host memory
     bool kv_unified = false;      // --kv-unified / -kvu: share total context budget across --np slots instead of splitting context / np
-    bool has_mmproj = false;      // set by tqserve when --mmproj / embedded vision is active (skips multi-slot auto DFlash2)
+    bool has_mmproj = false;      // set by tqserve when --mmproj / embedded vision is active (warns when user DFlash2 refuses images)
     bool gdn_state_f16 = false;  // --gdn-state f16: Gated DeltaNet recurrent state stored as FP16 (half the bytes, not exact)
     int gemm_rows = 0;         // prefill FP16 weight blocks of this many rows (0: whole matrices)
     int n_cpu_moe = 0;         // -ncmoe N: MoE expert weights of the first N layers in pinned host memory
@@ -155,6 +155,12 @@ void warn_exact_conflicts(const std::vector<std::string> & conflicts, std::ostre
 inline std::string kv_unified_error(const std::string & engine, bool shared_context, bool kv_unified) {
     if (!kv_unified || shared_context) return {};
     return "--kv-unified: the " + engine + " engine cannot share one context between users yet; leave it out (each user gets --context / --np)";
+}
+
+// Why the --lora files cannot be used, or empty. `loaded` counts every adapter of the engine: a tqSense file brings its own
+// (the causal modes) and they come before the files, so more adapters than files is fine.
+inline std::string lora_error(int loaded, size_t files) {
+    return size_t(loaded) >= files ? std::string() : "--lora: this model's engine does not support runtime LoRA adapters";
 }
 
 // Parses the engine option at argv[i] (moving i past its value); false when argv[i] is not one.
