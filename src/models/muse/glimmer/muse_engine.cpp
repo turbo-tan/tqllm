@@ -168,6 +168,13 @@ void MuseEngine::init_from_gguf(const GgufFile & f, const std::string & draft) {
     if (qsa_from_opt_ > 0) {
         qsa_open(f, qsa_from_opt_);
     }
+    if (drafter_ && slots_ > 1 && !tp_mode_ && devs_.size() == 1u) {
+        size_t kv = 0;  // what a request maps when it starts
+        for (const auto * planes : {&slot_[0].kc, &slot_[0].vc, &slot_[0].kc_s, &slot_[0].vc_s})
+            for (const auto & plane : *planes)
+                if (plane.is_vmm() && plane.mapped_bytes() == 0) kv += plane.chunk_bytes();
+        (void) drafter_->reserve_batch(slots_, kv);
+    }
 }
 
 MuseEngine::~MuseEngine() {

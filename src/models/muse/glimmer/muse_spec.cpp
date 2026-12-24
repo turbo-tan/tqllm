@@ -688,8 +688,8 @@ struct MuseEngine::StepOps : SlotOps {
         if (e.slots_ == 1 && e.drafter_->can_draft_async() && (e.devs_.size() == 1 || e.tp_mode_)) {
             // the chain stays on the device: the verify is queued behind it and brings the tokens back
             uint32_t * dst0 = e.tp_mode_ ? e.devs_[0].tp_tokens.as<uint32_t>() : e.tokens_.as<uint32_t>();
-            e.drafter_->draft_async(g.tok, g.pos, want, dst0, nullptr, e.h_dfl_tok_, e.dfl_embed(), e.dfl_head(),
-                                    e.d_dfl_tok_map_, nullptr);
+            if (!e.drafter_->draft_async(g.tok, g.pos, want, dst0, nullptr, e.h_dfl_tok_, e.dfl_embed(), e.dfl_head(),
+                                         e.d_dfl_tok_map_, nullptr)) return false;
             b.tok.resize(size_t(want) + 1u);
             from = From::device_chain;
             return true;
