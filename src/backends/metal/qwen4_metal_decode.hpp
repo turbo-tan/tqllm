@@ -23,6 +23,7 @@ struct Q4DecodeMatRef {
     bool mxfp4 = true;
     bool tq4 = false;
     bool half_scale = false;  // true when all MXFP4 scales are 0 or in [2^-13, 2^13] (exact normal FP16)
+    bool u8_scales = false;   // true when scales are stored as 1-byte E8M0 uint8 instead of 2-byte BF16 uint16
     int split = 1;
     int wmode = 0;  // for bits==0: 0 F32, 1 F16, 2 BF16
     // NAX arrays (when is_nax == true) or plain MLX arrays
@@ -225,14 +226,29 @@ inline bool q4d_mxfp4_half_safe(const mlx::core::array& scales) {
     return ok.item<bool>();
 }
 
+inline mlx::core::array q4d_mxfp4_u8_safe_expr(const mlx::core::array& scales) {
+    namespace mx = mlx::core;
+    if (scales.dtype() != mx::uint16) return mx::array(false);
+    return mx::all(mx::equal(mx::bitwise_and(scales, mx::array(uint16_t(0x807Fu), mx::uint16)),
+                             mx::array(uint16_t(0), mx::uint16)));
+}
+
 inline std::pair<int, int> q4d_mark_half_safe_scales(Q4DecodeModelSpec& spec) {
     std::vector<bool*> targets;
     std::vector<mlx::core::array> checks;
-    auto add_mat = [&](Q4DecodeMatRef& m) {
+    std::vector<Q4DecodeMatRef*> u8_mats;
+    std::vector<mlx::core::array> u8_checks;
+    auto add_mat = [&](Q4DecodeMatRef& m, bool allow_u8 = true, bool allow_any_split = false) {
         m.half_scale = false;
+        m.u8_scales = false;
         if (m.is_nax && m.mxfp4 && m.scales.size() > 1) {
             targets.push_back(&m.half_scale);
             checks.push_back(q4d_mxfp4_half_safe_expr(m.scales));
+            if (allow_u8 && m.scales.dtype() == mlx::core::uint16 && m.rows % 32 == 0 && m.group > 0 &&
+                (allow_any_split || (m.split > 0 && m.cols % (m.split * m.group) == 0))) {
+                u8_mats.push_back(&m);
+                u8_checks.push_back(q4d_mxfp4_u8_safe_expr(m.scales));
+            }
         }
     };
     auto add_exp = [&](Q4DecodeExpertRef& e) {
@@ -243,7 +259,13 @@ inline std::pair<int, int> q4d_mark_half_safe_scales(Q4DecodeModelSpec& spec) {
         }
     };
     add_mat(spec.lm_head);
+    add_mat(spec.out_hc_down_nax);
+    add_mat(spec.out_hc_up_nax, false);
     for (auto& d : spec.layer_specs) {
+        add_mat(d.hc_attn_di_nax, true, true);
+        add_mat(d.hc_attn_up_nax, true, true);
+        add_mat(d.hc_ffn_di_nax, true, true);
+        add_mat(d.hc_ffn_up_nax, true, true);
         add_mat(d.shared_gu);
         add_mat(d.shared_down);
         add_exp(d.exps_gate);
@@ -257,13 +279,27 @@ inline std::pair<int, int> q4d_mark_half_safe_scales(Q4DecodeModelSpec& spec) {
             add_mat(d.gdn_out);
         }
     }
-    if (!checks.empty()) mlx::core::eval(checks);
+    std::vector<mlx::core::array> all_checks;
+    all_checks.reserve(checks.size() + u8_checks.size());
+    for (auto& c : checks) all_checks.push_back(c);
+    for (auto& c : u8_checks) all_checks.push_back(c);
+    if (!all_checks.empty()) mlx::core::eval(all_checks);
     int passed = 0;
     for (size_t i = 0; i < targets.size(); ++i) {
         const bool ok = checks[i].item<bool>();
         *targets[i] = ok;
         passed += int(ok);
     }
+    std::vector<mlx::core::array> u8_evals;
+    for (size_t i = 0; i < u8_mats.size(); ++i) {
+        if (u8_checks[i].item<bool>()) {
+            auto& m = *u8_mats[i];
+            m.scales = mlx::core::astype(mlx::core::right_shift(m.scales, mlx::core::array(uint16_t(7), mlx::core::uint16)), mlx::core::uint8);
+            m.u8_scales = true;
+            u8_evals.push_back(m.scales);
+        }
+    }
+    if (!u8_evals.empty()) mlx::core::eval(u8_evals);
     return {passed, int(targets.size())};
 }
 
