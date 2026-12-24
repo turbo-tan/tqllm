@@ -309,7 +309,6 @@ struct Qwen4::Impl {
                         }
                         htbl.shards.push_back(rec);
                     }
-                    htbl.init_maps();
                 }
                 if (!host_ok) {
                     std::vector<mx::array> ws, ss, bs;

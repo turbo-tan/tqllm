@@ -16,10 +16,12 @@
 #include <mlx/mlx.h>
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -29,9 +31,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 #include <utility>
@@ -1497,10 +1497,7 @@ inline Qwen4Matrix qwen4_permute_matrix_cols(const Qwen4Matrix& m, int kh, int v
 struct HostMlxRowTable {
     struct SharedFd {
         int fd = -1;
-        const uint8_t* map = nullptr;
-        size_t map_size = 0;
         ~SharedFd() {
-            if (map && map_size > 0) ::munmap(const_cast<uint8_t*>(map), map_size);
             if (fd >= 0) ::close(fd);
         }
     };
@@ -1508,9 +1505,6 @@ struct HostMlxRowTable {
         uint64_t row_end = 0;
         int w_fd = -1, s_fd = -1, b_fd = -1;
         uint64_t w_off = 0, s_off = 0, b_off = 0;
-        const uint8_t* w_ptr = nullptr;
-        const uint8_t* s_ptr = nullptr;
-        const uint8_t* b_ptr = nullptr;
     };
     std::vector<std::shared_ptr<SharedFd>> fds;
     std::vector<Shard> shards;
@@ -1536,6 +1530,7 @@ struct HostMlxRowTable {
             std::condition_variable cv_work, cv_done;
             std::vector<std::thread> workers;
             std::function<void(size_t)> task;
+            std::exception_ptr err;
             size_t next_idx = 0, count = 0, active = 0;
             bool stop = false;
 
@@ -1554,9 +1549,15 @@ struct HostMlxRowTable {
                                 ++active;
                                 fn = task;
                             }
-                            fn(idx);
+                            std::exception_ptr ep;
+                            try {
+                                fn(idx);
+                            } catch (...) {
+                                ep = std::current_exception();
+                            }
                             {
                                 std::lock_guard<std::mutex> lk(mu);
+                                if (ep && !err) { err = ep; next_idx = count; }
                                 --active;
                                 if (next_idx >= count && active == 0) cv_done.notify_all();
                             }
@@ -1575,14 +1576,20 @@ struct HostMlxRowTable {
             void run(size_t n, const std::function<void(size_t)>& fn) {
                 if (n == 0) return;
                 if (n == 1) { fn(0); return; }
-                std::unique_lock<std::mutex> lk(mu);
-                task = fn;
-                next_idx = 0;
-                count = n;
-                const size_t wake = std::min(n, workers.size());
-                if (wake >= workers.size()) cv_work.notify_all();
-                else for (size_t i = 0; i < wake; ++i) cv_work.notify_one();
-                cv_done.wait(lk, [this]() { return next_idx >= count && active == 0; });
+                std::exception_ptr ep;
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    task = fn;
+                    err = nullptr;
+                    next_idx = 0;
+                    count = n;
+                    const size_t wake = std::min(n, workers.size());
+                    if (wake >= workers.size()) cv_work.notify_all();
+                    else for (size_t i = 0; i < wake; ++i) cv_work.notify_one();
+                    cv_done.wait(lk, [this]() { return next_idx >= count && active == 0; });
+                    ep = std::exchange(err, nullptr);
+                }
+                if (ep) std::rethrow_exception(ep);
             }
         } pool;
 
@@ -1658,7 +1665,11 @@ struct HostMlxRowTable {
         size_t done = 0;
         while (done < bytes) {
             const ssize_t r = ::pread(fd, static_cast<uint8_t*>(dst) + done, bytes - done, off_t(offset + done));
-            if (r <= 0) throw std::runtime_error("qwen4 MLX: pread failed on PLE shard");
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error("qwen4 MLX: pread failed on PLE shard");
+            }
+            if (r == 0) throw std::runtime_error("qwen4 MLX: unexpected EOF on PLE shard");
             done += size_t(r);
         }
     }
@@ -1692,11 +1703,6 @@ struct HostMlxRowTable {
                 }
             }
         }
-    }
-
-    void init_maps() {
-        // Plain ::pread() into the OS page cache (no mmap): avoids macOS XNU vm_fault VM-object lock
-        // serialization across 32 concurrent threads while keeping revisited rows in the OS buffer cache.
     }
 
     struct ReadDesc {
@@ -1776,12 +1782,6 @@ struct HostMlxRowTable {
         const uint64_t prev_end = idx ? shards[idx - 1].row_end : 0;
         const uint64_t local = row - prev_end;
         const auto& sh = shards[idx];
-        if (sh.w_ptr && sh.s_ptr && (mxfp4 || sh.b_ptr)) {
-            std::memcpy(raw, sh.w_ptr + local * w_row_bytes, w_row_bytes);
-            std::memcpy(raw + w_row_bytes, sh.s_ptr + local * s_row_bytes, s_row_bytes);
-            if (!mxfp4) std::memcpy(raw + w_row_bytes + s_row_bytes, sh.b_ptr + local * s_row_bytes, s_row_bytes);
-            return;
-        }
         pread_exact(sh.w_fd, raw, w_row_bytes, sh.w_off + local * w_row_bytes);
         pread_exact(sh.s_fd, raw + w_row_bytes, s_row_bytes, sh.s_off + local * s_row_bytes);
         if (!mxfp4) pread_exact(sh.b_fd, raw + w_row_bytes + s_row_bytes, s_row_bytes, sh.b_off + local * s_row_bytes);

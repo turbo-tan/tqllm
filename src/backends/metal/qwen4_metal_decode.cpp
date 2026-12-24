@@ -176,8 +176,8 @@ struct Qwen4MetalDecodeRunner::Impl {
     std::unordered_map<uint64_t, MTL::ComputePipelineState*> naxm_cache;  // k_q4d_nax_m16 by specialisation
 
     // nax_col / nax_m16 specialised for (K, N, GS, SPLIT, format, XMODE, OMODE, RM), compiled once per shape
-    MTL::ComputePipelineState* naxf_pipeline(const Q4DecodeMatRef& mat, int xmode, int omode, int rm, bool use_nax = false) {
-        int fc[9] = {mat.cols, mat.rows, mat.group, mat.split, int(mat.mxfp4), int(mat.tq4), xmode, omode, rm};
+    MTL::ComputePipelineState* naxf_pipeline(const Q4DecodeMatRef& mat, int xmode, int omode, int rm, bool use_nax = false, bool h4 = false) {
+        int fc[9] = {mat.cols, mat.rows, mat.group, mat.split, mat.mxfp4 ? (h4 ? 2 : 1) : 0, int(mat.tq4), xmode, omode, rm};
         uint64_t key = 1469598103934665603ull ^ uint64_t(use_nax ? 1 : 0);
         for (int v : fc) key = (key ^ uint64_t(uint32_t(v))) * 1099511628211ull;
         auto& cache = use_nax ? naxm_cache : naxf_cache;
@@ -512,7 +512,7 @@ public:
                                  mat.cols % (mat.split * mat.group) == 0 && mat.group % 16 == 0;
             if (use_m16) {
                 const int mr = m_ <= 8 ? 8 : 16;
-                enc.set_compute_pipeline_state(r.naxf_pipeline(mat, a.XMODE, omode, mr, true));
+                enc.set_compute_pipeline_state(r.naxf_pipeline(mat, a.XMODE, omode, mr, true, mat.half_scale));
                 enc.set_input_array(mat.words, 0);
                 enc.set_input_array(mat.scales, 1);
                 enc.set_input_array(mat.biases, 2);
@@ -1025,7 +1025,7 @@ public:
                     am.N = sp.ff_exp;
                     am.GS = lw.exps_gate.group;
                     am.BLOCKS = sp.ff_exp / 32;
-                    am.MXFP4 = int(lw.exps_gate.mxfp4);
+                    am.MXFP4 = lw.exps_gate.mxfp4 ? ((lw.exps_gate.half_scale && lw.exps_up.half_scale) ? 2 : 1) : 0;
                     kname = r.p_moe_grouped_gu;
                     enc.set_input_array(r.blk_in, 0);
                     enc.set_input_array(r.moe_ue, 1);
@@ -1048,7 +1048,7 @@ public:
                     ad.N = sp.hidden;
                     ad.GS = lw.exps_down.group;
                     ad.BLOCKS = sp.hidden / 32;
-                    ad.MXFP4 = int(lw.exps_down.mxfp4);
+                    ad.MXFP4 = lw.exps_down.mxfp4 ? (lw.exps_down.half_scale ? 2 : 1) : 0;
                     kname = r.p_moe_grouped_dn;
                     enc.set_input_array(r.moe_act_buf, 0);
                     enc.set_input_array(r.moe_ue, 1);
@@ -1644,9 +1644,10 @@ std::unique_ptr<Qwen4MetalDecodeRunner> make_q4d_runner_if_supported(const Q4Dec
             eval_mat(d.gdn_out);
         }
     }
-    std::fprintf(stderr, "Q4MetalDecode: active (layers=%d hc_bits=%d/%d rsh_bits=%d lm_nax=%d)\n",
+    const auto [h4_ok, h4_tot] = q4d_mark_half_safe_scales(spec);
+    std::fprintf(stderr, "Q4MetalDecode: active (layers=%d hc_bits=%d/%d rsh_bits=%d lm_nax=%d mxfp4_h4=%d/%d)\n",
                  cfg.layers, spec.layer_specs[0].hc_attn_di.bits, spec.layer_specs[0].hc_attn_up.bits,
-                 spec.layer_specs[0].router_sh.bits, int(spec.lm_head.is_nax));
+                 spec.layer_specs[0].router_sh.bits, int(spec.lm_head.is_nax), h4_ok, h4_tot);
     return std::make_unique<Qwen4MetalDecodeRunner>(std::move(spec));
 }
 

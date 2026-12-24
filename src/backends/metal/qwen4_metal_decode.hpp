@@ -22,6 +22,7 @@ struct Q4DecodeMatRef {
     int group = 32;
     bool mxfp4 = true;
     bool tq4 = false;
+    bool half_scale = false;  // true when all MXFP4 scales are 0 or in [2^-13, 2^13] (exact normal FP16)
     int split = 1;
     int wmode = 0;  // for bits==0: 0 F32, 1 F16, 2 BF16
     // NAX arrays (when is_nax == true) or plain MLX arrays
@@ -36,6 +37,7 @@ struct Q4DecodeExpertRef {
     int cols = 0;
     int group = 32;
     bool mxfp4 = true;
+    bool half_scale = false;  // true when all E8M0 scales are 0 or in [114, 140] (exact normal FP16)
     int split = 1;
     mlx::core::array words{0.0f};
     mlx::core::array scales{0.0f};
@@ -190,6 +192,80 @@ private:
     Q4DecodeModelSpec spec_;
     std::shared_ptr<Impl> impl_;
 };
+
+// Native FP16 scale safety check for MXFP4 weights:
+// Q4D_MXFP4 values are in {0, +-0.5, +-1, +-1.5, +-2, +-3, +-4, +-6}. For an exact power-of-two scale
+// s = 2^(e - 127) with 114 <= e <= 140 (2^-13 .. 2^13), every nonzero product satisfies
+// 2^-14 <= |v * s| <= 49152 < 65504 (exact normal FP16, zero subnormals, zero overflow, zero rounding error).
+// Scale 0 maps to 0.0h in both paths. Out-of-range scales stay on the float-scale path (Q4G/Q4F_MXFP4 == 1).
+inline mlx::core::array q4d_mxfp4_half_safe_expr(const mlx::core::array& scales) {
+    namespace mx = mlx::core;
+    if (scales.size() == 0) return mx::array(false);
+    if (scales.dtype() == mx::uint8) {
+        return mx::all(mx::logical_or(
+            mx::equal(scales, mx::array(uint8_t(0), mx::uint8)),
+            mx::logical_and(mx::greater_equal(scales, mx::array(uint8_t(114), mx::uint8)),
+                            mx::less_equal(scales, mx::array(uint8_t(140), mx::uint8)))));
+    }
+    if (scales.dtype() == mx::bfloat16 || scales.dtype() == mx::uint16) {
+        auto u = scales.dtype() == mx::uint16 ? scales : mx::view(scales, mx::uint16);
+        auto pow2 = mx::equal(mx::bitwise_and(u, mx::array(uint16_t(0x007Fu), mx::uint16)),
+                              mx::array(uint16_t(0), mx::uint16));
+        auto in_rng = mx::logical_and(mx::greater_equal(u, mx::array(uint16_t(0x3900u), mx::uint16)),
+                                      mx::less_equal(u, mx::array(uint16_t(0x4600u), mx::uint16)));
+        return mx::all(mx::logical_or(mx::equal(u, mx::array(uint16_t(0), mx::uint16)),
+                                      mx::logical_and(pow2, in_rng)));
+    }
+    return mx::array(false);
+}
+
+inline bool q4d_mxfp4_half_safe(const mlx::core::array& scales) {
+    auto ok = q4d_mxfp4_half_safe_expr(scales);
+    mlx::core::eval(ok);
+    return ok.item<bool>();
+}
+
+inline std::pair<int, int> q4d_mark_half_safe_scales(Q4DecodeModelSpec& spec) {
+    std::vector<bool*> targets;
+    std::vector<mlx::core::array> checks;
+    auto add_mat = [&](Q4DecodeMatRef& m) {
+        m.half_scale = false;
+        if (m.is_nax && m.mxfp4 && m.scales.size() > 1) {
+            targets.push_back(&m.half_scale);
+            checks.push_back(q4d_mxfp4_half_safe_expr(m.scales));
+        }
+    };
+    auto add_exp = [&](Q4DecodeExpertRef& e) {
+        e.half_scale = false;
+        if (e.mxfp4 && e.scales.size() > 1) {
+            targets.push_back(&e.half_scale);
+            checks.push_back(q4d_mxfp4_half_safe_expr(e.scales));
+        }
+    };
+    add_mat(spec.lm_head);
+    for (auto& d : spec.layer_specs) {
+        add_mat(d.shared_gu);
+        add_mat(d.shared_down);
+        add_exp(d.exps_gate);
+        add_exp(d.exps_up);
+        add_exp(d.exps_down);
+        if (d.full_attn) {
+            add_mat(d.attn_qkv);
+            add_mat(d.attn_o);
+        } else {
+            add_mat(d.gdn_qkvz);
+            add_mat(d.gdn_out);
+        }
+    }
+    if (!checks.empty()) mlx::core::eval(checks);
+    int passed = 0;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const bool ok = checks[i].item<bool>();
+        *targets[i] = ok;
+        passed += int(ok);
+    }
+    return {passed, int(targets.size())};
+}
 
 // Helpers to build Q4DecodeMatRef / Q4DecodeExpertRef safely from existing types.
 inline Q4DecodeMatRef q4d_mat_from(const Qwen4Matrix& m, bool prefer_nax = true) {
