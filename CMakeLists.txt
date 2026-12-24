@@ -63,7 +63,7 @@ find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
 if(NOT MSVC)
-  set_source_files_properties(src/experts/cpu_kquant.cpp src/experts/cpu_moe.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  set_source_files_properties(src/experts/cpu_kquant.cpp src/experts/cpu_moe.cpp src/experts/cpu_fitq2.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/serve/monitor.html tools/serve/monitor_panels.js)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/tools/serve/monitor_panels.js" TQLLM_MONITOR_PANELS)
@@ -123,7 +123,7 @@ set(TQLLM_FITQ_SOURCES src/core/fitq_file.cpp src/core/fitq_json.cpp src/core/fi
 add_library(tqllm-gguf-host OBJECT src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/hf/arch_dflash2.cpp src/core/safetensors.cpp ${TQLLM_FITQ_SOURCES} ${TQLLM_OS_SOURCE})
 add_library(tqllm-dequant-host OBJECT src/formats/weight/dequant.cpp)
 add_library(tqllm-qwen4exp-host OBJECT src/models/qwen/qwen4exp/qwen4exp.cpp)
-add_library(tqllm-cpu-experts-host OBJECT src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp)
+add_library(tqllm-cpu-experts-host OBJECT src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/cpu_fitq2.cpp)
 add_library(tqllm src/core/runtime.cpp ${TQLLM_OS_SOURCE})
 target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/spec/token_sampling.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/hf/arch_dflash2.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp src/models/muse/glimmer/muse_arch.cpp)
 target_sources(tqllm PRIVATE src/core/ctl_star.cpp)  # the multi-GPU control star (POSIX sockets or Winsock)
@@ -207,6 +207,12 @@ add_executable(test-cpu-x3 tests/cpu_x3.cpp src/experts/cpu_x3.cpp)  # X3 mul1 e
 target_include_directories(test-cpu-x3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 add_test(NAME cpu-x3 COMMAND test-cpu-x3)
 set_tests_properties(cpu-x3 PROPERTIES LABELS cpu)
+add_executable(test-cpu-fitq2 tests/cpu_fitq2.cpp src/experts/host_tier_cpu_exec.cpp
+  src/experts/cpu_x3.cpp $<TARGET_OBJECTS:tqllm-gguf-host> $<TARGET_OBJECTS:tqllm-cpu-experts-host>)
+target_include_directories(test-cpu-fitq2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
+target_link_libraries(test-cpu-fitq2 PRIVATE Threads::Threads)
+add_test(NAME cpu-fitq2 COMMAND test-cpu-fitq2)
+set_tests_properties(cpu-fitq2 PROPERTIES LABELS cpu)
 add_executable(test-cpu-iq tests/cpu_iq.cpp $<TARGET_OBJECTS:tqllm-cpu-experts-host> $<TARGET_OBJECTS:tqllm-dequant-host>)  # bank-packed IQ/Q2_K/Q3_K/NVFP4G experts on the CPU
 target_include_directories(test-cpu-iq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/formats/weight ${CMAKE_CURRENT_SOURCE_DIR}/src/core)
 add_test(NAME cpu-iq COMMAND test-cpu-iq)
@@ -574,7 +580,7 @@ if(TQLLM_CUDA)
     src/models/qwen/qwen35/qwen35_dspine.cpp src/models/qwen/qwen35/qwen35_readouts.cpp
     src/experts/tq3_expert_cache.cpp src/experts/mixed_expert_cache.cpp src/experts/mixed_expert_cache_ops.cpp
     src/experts/udq_gpu_repack.cu src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_x3.cpp
-    src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/host_tier_cpu_exec.cpp src/experts/host_tier_speeds.cpp
+    src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp src/experts/cpu_fitq2.cpp src/experts/host_tier_cpu_exec.cpp src/experts/host_tier_speeds.cpp
     src/experts/moe_cpu_pool.cpp
     src/models/qwen/qwen2/qwen2.cu src/models/qwen/qwen35/qwen35.cu src/experts/moe.cu
     src/experts/expert_parallel.cpp src/experts/expert_parallel_rules.cpp src/models/qwen/qwen4exp/qwen4exp.cu

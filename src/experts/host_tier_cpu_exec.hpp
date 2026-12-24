@@ -2,9 +2,9 @@
 // Generic format-agnostic CPU-lane expert executor over HostExpertTier blocks (no CUDA headers).
 // Executes cold routed experts directly from pinned HostExpertTier RAM in parallel with GPU VRAM hits,
 // avoiding PCIe H2D traffic and VRAM eviction of hot residents.
-// Supports GGML_X3 (EXL3 mul1 trellis via cpu_x3), GGUF/bank-packed K-quant/Q8_0/MXFP4/NVFP4 layouts
-// (via cpu_kquant), and all bank-packed IQ/Q2_K/Q3_K/NVFP4G layouts (via cpu_iq), deduplicating shared
-// experts across multi-token speculative verify batches.
+// Supports GGML_X3 (EXL3 mul1 trellis via cpu_x3), GGML_FITQ2_EXPS (FITQ 2.0 via cpu_fitq2),
+// GGUF/bank-packed K-quant/Q8_0/MXFP4/NVFP4 layouts (via cpu_kquant), and all bank-packed
+// IQ/Q2_K/Q3_K/NVFP4G layouts (via cpu_iq), deduplicating shared experts across multi-token verify batches.
 #include <algorithm>
 #include <atomic>
 #include <array>
@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "cpu_fitq2.hpp"
 #include "cpu_iq.hpp"
 #include "cpu_kquant.hpp"
 #include "cpu_x3.hpp"
@@ -53,6 +54,7 @@ struct HostTierCpuLayerDesc {
     float relu_clamp = 0.0f;
     bool down_col_major = false;  // ClampedReluSqr + split MXFP4 down stored column-major for sparse CPU execution
     HostTierCpuWidths widths{};   // padded X3 slots: what calibrate() measures (run() reads each slot's own record)
+    int ff = 0;                   // optional per-layer intermediate size (0 -> executor's max ff)
 };
 
 struct HostTierCpuAssignment {
@@ -85,7 +87,7 @@ public:
     // Respects TQLLM_DEBUG=moe_cpu_threads:N (0 disables CPU-lane execution).
     static int default_threads();
 
-    // True when all 3 projections of `desc` are supported by CPU kernels (cpu_x3, cpu_kquant, or cpu_iq).
+    // True when all active projections of `desc` are supported by CPU kernels (cpu_x3, cpu_fitq2, cpu_kquant, or cpu_iq).
     static bool supports_layer(const HostTierCpuLayerDesc & desc, int hidden, int ff);
 
     // Fast IEEE-754 FP16 (uint16_t) -> FP32 row conversion (uses F16C when available).
@@ -164,6 +166,7 @@ private:
     // Reusable scratch buffers (sized lazily on the calling thread, read/written disjointly by workers).
     std::vector<cpu::X3PackedInput> x3_pg_, x3_pu_, x3_pd_;
     std::vector<float> x3_acc_gu_, x3_xsum_gu_, x3_down_pack_, x3_xsum_dn_, x3_acc_dn_;
+    cpu::Fitq2BandScratch f2_scratch_;
     std::vector<cpu::Xq> kq_x_, kq_a_;
     std::vector<cpu::SparseMxfp4Act> sparse_dn_;
     std::vector<float> gu_;   // [n_asg][2 * F]
