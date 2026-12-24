@@ -103,6 +103,36 @@ __global__ void __launch_bounds__(256, 4) fitq2_mma32_fused_k(
     }
 }
 
+// Cooperative 128-column x 128-row prefill Block-128 MMA + epilogue kernel (512 threads = 16 warps, sm_80+).
+// Cuts weight decode ALU and weight traffic 4x vs fitq2_mma32_fused_k with identical FP32 accumulation.
+template<int Code>
+__global__ void __launch_bounds__(512, 1) fitq2_mma128_fused_k(
+    Mat m, A8Act act, int tokens, void * __restrict__ out, A8OutMode mode) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800 || TQLLM_SM70_PATH
+    (void)m; (void)act; (void)tokens; (void)out; (void)mode;
+    tqllm_dev::sm70::no_tensor_mma();
+#else
+    const uint32_t lane = uint32_t(threadIdx.x) & 31u;
+    const uint32_t warp = uint32_t(threadIdx.x) >> 5;
+    const int token0 = int(blockIdx.x) * kV2Prefill128Cols;
+    const int block_row0 = int(blockIdx.y) * kV2PrefillRows;
+    const int tok_count = min(kV2Prefill128Cols, tokens - token0);
+
+    __shared__ V2Prefill128Smem smem;
+    float acc[2][4][4] = {};
+    v2_mma128_smem_loop<Code>(
+        m, act, [token0](int c) { return token0 + c; }, tok_count,
+        block_row0, warp, lane, smem, acc);
+
+    const auto & h = *static_cast<const FitqSlot *>(m.meta);
+    v2_epilogue128_from_acc(
+        h, static_cast<const float *>(m.aux), block_row0, acc, tok_count, warp, lane, smem,
+        [&](int c, int r0, const float (&v)[4]) {
+            v2_store_dense_out4(out, size_t(token0 + c) * size_t(m.rows) + size_t(r0), v, mode);
+        });
+#endif
+}
+
 template<int Code>
 void launch_v2_mma(const Mat & m, A8Act act, int tokens, int tile, int splits, float * accum,
                    void * out, A8OutMode mode, cudaStream_t s) {
@@ -122,8 +152,13 @@ void launch_v2_mma(const Mat & m, A8Act act, int tokens, int tile, int splits, f
         if (!out) throw std::invalid_argument("FITQ2 mma32: out must be non-null");
         const int gy = m.rows >> 7;
         if (gy > kMaxGridY) throw std::invalid_argument("FITQ2 mma32: row count exceeds gridDim.y");
-        const dim3 grid((tokens + 31) / 32, gy, 1);
-        fitq2_mma32_fused_k<Code><<<grid, 256, 0, s>>>(m, act, tokens, out, mode);
+        if (v2_use_dense_wide128(tokens, tqllm::has_mma_m16n8())) {
+            const dim3 grid((tokens + kV2Prefill128Cols - 1) / kV2Prefill128Cols, gy, 1);
+            fitq2_mma128_fused_k<Code><<<grid, 512, 0, s>>>(m, act, tokens, out, mode);
+        } else {
+            const dim3 grid((tokens + 31) / 32, gy, 1);
+            fitq2_mma32_fused_k<Code><<<grid, 256, 0, s>>>(m, act, tokens, out, mode);
+        }
     } else {
         throw std::invalid_argument("FITQ2 mma: unsupported tile/splits combination");
     }

@@ -232,7 +232,7 @@ public:
     bool has_a8() const override { return v2_s8_supported(); }
     const WeightFormat * expert_format() const override { return nullptr; }
     // Inherit max_exact_cols() == max_batch_cols() == max_matvec_cols() == 8 (block-128 FP32 reduction
-    // tree is bit-identical over 1..8 columns, while n > 8 switches to fitq2_mma32_fused_k).
+    // tree is bit-identical over 1..8 columns; n > 8 uses fused prefill 32-col or sm_80+ 128-col MMA).
 
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
         return load_v2_matrix(*this, type_, raw, rows, cols, up);

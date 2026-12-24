@@ -293,9 +293,9 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                 }
             }
         }
-        constexpr int kSwCpuMaxTokens = 16384;
+        // Allow CPU-lane Pass-B offload up to the partial-RAM super-window cap (async_x_f32_ compacts to active rows).
         bool any_cpu_layer = false;
-        if (W <= kSwCpuMaxTokens && cpu_exec && host_tier_enabled_in_bank && host_tier) {
+        if (W <= kNemoChonkSuperMaxPartialRam && cpu_exec && host_tier_enabled_in_bank && host_tier) {
             for (int blk = lo; blk < hi; ++blk) {
                 const auto & lw = local[size_t(blk - lo)];
                 if (lw.has_moe && !lw.float_experts[0].p && cpu_lane_active(lw.moe_idx)) {
@@ -312,8 +312,9 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
             const size_t need_pad = unbuilt_planned_bytes() + remaining_lazy_vram_pad(sw_horizon) + (size_t(160) << 20);
             if (free_v > need_pad + alt_b) allow_streams_alt = true;
         }
+        const int local_ranks = std::max(1, tp ? tp->local_ranks() : 1);
         sp.allocate(W, chunk, H, S, L, E, K, s(), copy_s, sw_cache, nvme_wave_slots, max_slot_b,
-                    in_vram_streams, any_cpu_layer, pinned_cpu_x, M, allow_streams_alt);
+                    in_vram_streams, any_cpu_layer, pinned_cpu_x, M, allow_streams_alt, local_ranks);
         struct TempDequantScratchGuard {
             __half *& ptr; size_t & elems; __half * orig_ptr; size_t orig_elems;
             MixedExpertCache * cache = nullptr; bool attached_scratch = false;
@@ -1494,8 +1495,6 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             }
                         }
 
-                        run_res_lot();
-
                         // Multi-sub-wave NVMe consumer: drains all `scr_half`-sized GPU sub-waves out of the
                         // completed NVMe buffer `slot` while `pass_a_guard.job` reads the next `nvme_batch`
                         // experts into `slot ^ 1` concurrently.
@@ -1563,6 +1562,12 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             out.place();
                         };
 
+                        auto cur_nvme_ready = [&]() -> bool {
+                            return (nvme_wi < n_nvme_waves) &&
+                                   ((nvme_waves[nvme_wi].is_pre && nvme_waves[nvme_wi].pre_done) ||
+                                    (pass_a_guard.job.active && bank->host_tier_read_into_done(pass_a_guard.job)));
+                        };
+
                         auto stage_next_wave = [&](int grp, StagedWave & out) -> bool {
                             if (ready_nvme.active()) {
                                 drain_ready_nvme_slice(grp, out);
@@ -1571,12 +1576,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             maybe_launch_next_nvme();
                             const bool scr_left = scr_half > 0 && scr_at < scr_cold_ids.size();
                             if (!scr_left && nvme_wi >= n_nvme_waves) return false;
-                            const bool cur_nvme_ready =
-                                (nvme_wi < n_nvme_waves) &&
-                                ((nvme_waves[nvme_wi].is_pre && nvme_waves[nvme_wi].pre_done) ||
-                                 (pass_a_guard.job.active && bank->host_tier_read_into_done(pass_a_guard.job)));
-                            const bool take_nvme = (nvme_wi < n_nvme_waves) &&
-                                                   (!scr_left || cur_nvme_ready);
+                            const bool take_nvme = (nvme_wi < n_nvme_waves) && (!scr_left || cur_nvme_ready());
                             if (take_nvme) {
                                 const size_t cur_nwi = nvme_wi++;
                                 const auto & ws = nvme_waves[cur_nwi];
@@ -1625,6 +1625,12 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                             if (!stage_next_wave(grp, w)) return std::nullopt;
                             return w;
                         });
+                        // Overlap Wave 0 H2D DMA (and start Wave 1 NVMe if Wave 0 already completed) behind
+                        // run_res_lot() whenever Wave 0 requires no blocking NVMe wait.
+                        if (!res_uniq.empty() && ((scr_half > 0 && scr_at < scr_cold_ids.size()) || cur_nvme_ready())) {
+                            waves.begin();
+                        }
+                        run_res_lot();
                         waves.run([&](const StagedWave & w, int grp) {
                             const auto t_g0 = prof_sw ? SwClock::now() : SwClock::time_point{};
                             run_loaded_lot(w.batch.up, w.batch.down, w.ids, w.slots, scr_slots,

@@ -88,6 +88,16 @@ constexpr bool v2_plan_uses_fused32(const V2MmaPlan & p) {
     return p.tile == 32 && p.splits == 1;
 }
 
+// Wide 128-column cooperative SMEM-weight MMA dispatch rules (sm_80+ Ampere+ only).
+constexpr bool v2_use_dense_wide128(int tokens, bool has_ampere_mma) noexcept {
+    return has_ampere_mma && tokens >= 64;
+}
+
+constexpr bool v2_use_grouped_wide128(int64_t exact_active, int64_t exact_tiles128,
+                                      bool has_ampere_mma) noexcept {
+    return has_ampere_mma && exact_tiles128 > 0 && exact_active >= exact_tiles128 * 48;
+}
+
 constexpr size_t v2_exact_workspace_bytes(int rows, int cols, int n, bool has_shared_act) {
     if (rows <= 0 || cols <= 0 || n <= 0) return 0;
     const auto p = plan_v2_dense_mma(rows, cols, n);
