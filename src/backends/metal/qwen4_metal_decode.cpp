@@ -170,25 +170,26 @@ struct Qwen4MetalDecodeRunner::Impl {
     const char* p_hc_di_part = "k_q4d_hc_di_part";
     const char* p_hc_up_mix_nax = "k_q4d_hc_up_mix_nax";
     const char* p_nax_col = "k_q4d_nax_col";
-    std::unordered_map<uint64_t, MTL::ComputePipelineState*> naxf_cache;  // k_q4d_nax_colf / m16 / lm_head_argmax
+    std::unordered_map<uint64_t, MTL::ComputePipelineState*> naxf_cache;  // k_q4d_nax_colf by specialisation
+    std::unordered_map<uint64_t, MTL::ComputePipelineState*> naxm_cache;  // k_q4d_nax_m16 by specialisation
 
-    // nax_col / nax_m16 / lm_head_argmax specialised for (K, N, GS, SPLIT, format, XMODE, OMODE, RM)
-    MTL::ComputePipelineState* naxf_pipeline(const Q4DecodeMatRef& mat, int xmode, int omode, int rm, int kind = 0) {
+    // nax_col / nax_m16 specialised for (K, N, GS, SPLIT, format, XMODE, OMODE, RM), compiled once per shape
+    MTL::ComputePipelineState* naxf_pipeline(const Q4DecodeMatRef& mat, int xmode, int omode, int rm, bool use_nax = false) {
         int fc[9] = {mat.cols, mat.rows, mat.group, mat.split, int(mat.mxfp4), int(mat.tq4), xmode, omode, rm};
-        uint64_t key = 1469598103934665603ull ^ uint64_t(kind);
+        uint64_t key = 1469598103934665603ull ^ uint64_t(use_nax ? 1 : 0);
         for (int v : fc) key = (key ^ uint64_t(uint32_t(v))) * 1099511628211ull;
-        auto it = naxf_cache.find(key);
-        if (it != naxf_cache.end()) return it->second;
-        const char* kbase = kind == 2 ? "k_q4d_lm_head_argmax" : (kind == 1 ? "k_q4d_nax_m16" : "k_q4d_nax_colf");
+        auto& cache = use_nax ? naxm_cache : naxf_cache;
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+        const char* kbase = use_nax ? "k_q4d_nax_m16" : "k_q4d_nax_colf";
         std::string hash = kbase;
         for (int v : fc) hash += "_" + std::to_string(v);
         mx::metal::MTLFCList fcl;
         for (int i = 0; i < 9; ++i) fcl.emplace_back(&fc[i], MTL::DataTypeInt, i);
         auto* ps = mx::metal::device(mx::Device::gpu).get_kernel(kbase, lib, hash, fcl);
-        naxf_cache.emplace(key, ps);
+        cache.emplace(key, ps);
         return ps;
     }
-    const char* p_argmax_merge = "k_q4d_argmax_merge";
     const char* p_gdn_step = "k_q4d_gdn_step_fused";
     const char* p_attn_prep = "k_q4d_attn_prep_store";
     const char* p_attn_flash = "k_q4d_attn_flash";
@@ -277,7 +278,6 @@ struct Qwen4MetalDecodeRunner::Impl {
     mx::array moe_up{0.0f};
     mx::array moe_nu{0.0f};
     mx::array moe_dn_buf{0.0f};
-    mx::array lm_am_val{0.0f}, lm_am_id{0.0f};
     mx::array causal_par{0.0f};
     mx::array causal_depth{0.0f};
     mx::array dummy_u16{0.0f};
@@ -358,8 +358,6 @@ struct Qwen4MetalDecodeRunner::Impl {
         moe_up = mx::zeros({M * spec.topk, 16}, mx::uint32);
         moe_nu = mx::zeros({1}, mx::uint32);
         moe_dn_buf = mx::zeros({M * spec.topk, H}, mx::float32);
-        const int lm_grp = std::max(1, (spec.vocab + 127) / 128);
-        lm_am_val = mx::zeros({M, lm_grp}, mx::float32); lm_am_id = mx::zeros({M, lm_grp}, mx::uint32);
 
         std::vector<int32_t> cp(size_t(M), -1), cd(size_t(M), 0);
         for (int t = 0; t < M; ++t) {
@@ -377,7 +375,7 @@ struct Qwen4MetalDecodeRunner::Impl {
         mx::eval({res_ping, res_pong, inj_buf2, norm_buf, norm_half, low_buf, hc_part_buf, inj_buf, blk_in, blk_in32, exact_plan, exact_ts, low16, qkvz_buf, all_buf, q_prep,
                   attn_po, attn_pm, attn_pl, attn_bits_dummy, qsa_proj, qsa_q, qsa_sc, qsa_sel, gated_buf, blk_out,
                   router_logits, ids_buf, wts_buf, sw_buf, sh_gu_buf, sh_act_buf,
-                  sh_out_buf, moe_act_buf, moe_ue, moe_uc, moe_up, moe_nu, moe_dn_buf, lm_am_val, lm_am_id, causal_par, causal_depth, dummy_u16, dummy_f32,
+                  sh_out_buf, moe_act_buf, moe_ue, moe_uc, moe_up, moe_nu, moe_dn_buf, causal_par, causal_depth, dummy_u16, dummy_f32,
                   dummy_u16_df, dummy_tape_f32});
         scratch_ready = true;
     }
@@ -416,7 +414,6 @@ public:
         bool exact,
         bool reuse_norm,
         bool head_outside,
-        bool greedy_argmax,
         int qsa_from,
         std::vector<mx::array*> k_ptrs,
         std::vector<mx::array*> v_ptrs,
@@ -431,7 +428,7 @@ public:
         : mx::Primitive(stream),
           runner_(std::move(runner)), m_(m), kv_len_before_(kv_len_before), start_layer_(start_layer), end_layer_(end_layer),
           has_df_in_(has_df_in), has_tree_(has_tree), capture_df_(capture_df), capture_prefix_(capture_prefix),
-          exact_(exact), reuse_norm_(reuse_norm), head_outside_(head_outside), greedy_argmax_(greedy_argmax), qsa_from_(qsa_from),
+          exact_(exact), reuse_norm_(reuse_norm), head_outside_(head_outside), qsa_from_(qsa_from),
           k_ptrs_(std::move(k_ptrs)), v_ptrs_(std::move(v_ptrs)), qsa_idx_ptrs_(std::move(qsa_idx_ptrs)),
           qsa_blk_ptrs_(std::move(qsa_blk_ptrs)), qsa_made_(std::move(qsa_made)), qsa_want_(std::move(qsa_want)),
           qsa_sparse_(std::move(qsa_sparse)), conv_in_arrs_(std::move(conv_in_arrs)),
@@ -513,7 +510,7 @@ public:
                                  mat.cols % (mat.split * mat.group) == 0 && mat.group % 16 == 0;
             if (use_m16) {
                 const int mr = m_ <= 8 ? 8 : 16;
-                enc.set_compute_pipeline_state(r.naxf_pipeline(mat, a.XMODE, omode, mr, 1));
+                enc.set_compute_pipeline_state(r.naxf_pipeline(mat, a.XMODE, omode, mr, true));
                 enc.set_input_array(mat.words, 0);
                 enc.set_input_array(mat.scales, 1);
                 enc.set_input_array(mat.biases, 2);
@@ -528,7 +525,7 @@ public:
             }
             const int rm = m_ == 1 ? 1 : 4;
             const bool spec = (!nax_old || a.XMODE == 3) && mat.rows % 32 == 0 && mat.cols % (mat.split * mat.group) == 0;
-            enc.set_compute_pipeline_state(spec ? r.naxf_pipeline(mat, a.XMODE, omode, rm, 0) : r.pso(r.p_nax_col, a));
+            enc.set_compute_pipeline_state(spec ? r.naxf_pipeline(mat, a.XMODE, omode, rm, false) : r.pso(r.p_nax_col, a));
             enc.set_input_array(mat.words, 0);
             enc.set_input_array(mat.scales, 1);
             enc.set_input_array(mat.biases, 2);
@@ -1074,7 +1071,7 @@ public:
                     enc.set_output_array(r.blk_out, 4);
                     set_args(ac, 5);
                     const int total4 = m_ * (sp.hidden / 4);
-                    q4d_dispatch(enc, 128, MTL::Size((total4 + 63) / 64, 1, 1), MTL::Size(64, 1, 1));
+                    q4d_dispatch(enc, 128, MTL::Size((total4 + 255) / 256, 1, 1), MTL::Size(256, 1, 1));
                 }
             } else {
             if (!fused) {
@@ -1191,37 +1188,40 @@ public:
             }
         }
 
-        // Output HC mix + optional NAX LM head (or fused greedy argmax) -> outputs[0]
+        // Output HC mix + optional NAX LM head -> outputs[0]
         if (final_slice) {
-            auto enc_lm = [&]() {
-                if (!greedy_argmax_) { enc_nax(sp.lm_head, r.blk_in, outputs[0], 0, 512); return; }
-                const int mr = m_ <= 8 ? 8 : 16, groups = (sp.lm_head.rows + 127) / 128;
-                Q4DArgs a = make_base_args(sp, m_); a.NCH = groups;
-                enc.set_compute_pipeline_state(r.naxf_pipeline(sp.lm_head, 1, 0, mr, 2));
-                enc.set_input_array(sp.lm_head.words, 0); enc.set_input_array(sp.lm_head.scales, 1); enc.set_input_array(sp.lm_head.biases, 2);
-                enc.set_input_array(r.blk_in, 3); enc.set_output_array(r.lm_am_val, 4); enc.set_output_array(r.lm_am_id, 5);
-                enc.set_bytes(a, 6); q4d_dispatch(enc, 512, MTL::Size(groups, 1, 1), MTL::Size(128, 1, 1));
-                kname = r.p_argmax_merge;
-                enc.set_input_array(r.lm_am_val, 0); enc.set_input_array(r.lm_am_id, 1); enc.set_output_array(outputs[0], 2);
-                set_args(a, 3); q4d_dispatch(enc, 512, MTL::Size(1, m_, 1), MTL::Size(256, 1, 1));
-            };
             if (sp.lm_head.is_nax && sp.out_hc_down_nax.is_nax && sp.out_hc_up_nax.is_nax) {
+                // as Impl::forward's output: qwen4_linear(down) F32, silu(low / hc) to F16, nax_affine_hc_up_mix F16
                 enc_nax(sp.out_hc_down_nax, r.norm_half, r.low_buf, 0, 256);
-                Q4DArgs al = make_base_args(sp, m_); kname = r.p_out_low;
-                enc.set_input_array(r.low_buf, 0); enc.set_output_array(r.low16, 1); set_args(al, 2);
+                Q4DArgs al = make_base_args(sp, m_);
+                kname = r.p_out_low;
+                enc.set_input_array(r.low_buf, 0);
+                enc.set_output_array(r.low16, 1);
+                set_args(al, 2);
                 q4d_dispatch(enc, 256, MTL::Size((m_ * sp.hc_low + 255) / 256, 1, 1), MTL::Size(256, 1, 1));
                 const auto& up = sp.out_hc_up_nax;
-                Q4DArgs au = make_base_args(sp, m_); au.GS = up.group; au.MXFP4 = int(up.mxfp4); au.TQ4 = int(up.tq4); au.OMODE = 1;
+                Q4DArgs au = make_base_args(sp, m_);
+                au.GS = up.group;
+                au.MXFP4 = int(up.mxfp4);
+                au.TQ4 = int(up.tq4);
+                au.OMODE = 1;
                 kname = r.p_out_up_mix;
-                enc.set_input_array(up.words, 0); enc.set_input_array(up.scales, 1); enc.set_input_array(up.biases, 2);
-                enc.set_input_array(r.norm_buf, 3); enc.set_input_array(r.low16, 4); enc.set_output_array(r.blk_in, 5);
-                set_args(au, 6); q4d_dispatch(enc, 256, MTL::Size(sp.hidden / 32, 1, 1), MTL::Size(32 * sp.hc, 1, 1));
-                enc_lm();
+                enc.set_input_array(up.words, 0);
+                enc.set_input_array(up.scales, 1);
+                enc.set_input_array(up.biases, 2);
+                enc.set_input_array(r.norm_buf, 3);
+                enc.set_input_array(r.low16, 4);
+                enc.set_output_array(r.blk_in, 5);
+                set_args(au, 6);
+                q4d_dispatch(enc, 256, MTL::Size(sp.hidden / 32, 1, 1), MTL::Size(32 * sp.hc, 1, 1));
+                enc_nax(sp.lm_head, r.blk_in, outputs[0], 0, 512);
             } else if (sp.lm_head.is_nax) {
-                enc_hc_mix(r.res_ping, r.norm_buf, sp.out_hc_down, sp.out_hc_up, r.inj_buf, r.blk_in, false, -1, r.dummy_u16_df);
-                enc_lm();
+                enc_hc_mix(r.res_ping, r.norm_buf, sp.out_hc_down, sp.out_hc_up, r.inj_buf,
+                           r.blk_in, false, -1, r.dummy_u16_df);
+                enc_nax(sp.lm_head, r.blk_in, outputs[0], 0, 512);
             } else {
-                enc_hc_mix(r.res_ping, r.norm_buf, sp.out_hc_down, sp.out_hc_up, r.inj_buf, outputs[0], false, -1, r.dummy_u16_df);
+                enc_hc_mix(r.res_ping, r.norm_buf, sp.out_hc_down, sp.out_hc_up, r.inj_buf,
+                           outputs[0], false, -1, r.dummy_u16_df);
             }
         }
     }
@@ -1238,7 +1238,6 @@ private:
     bool capture_prefix_;
     bool reuse_next_norm_ = true;  // a mid slice end also writes the next layer's norm (q4d_dump continues from it)
     bool head_outside_;  // no output head: the last layer's residual goes to outputs[0]
-    bool greedy_argmax_;
     bool reuse_norm_;  // q4d_dump: start from the previous slice's norm_buf (the fused run's numbers)
     bool exact_;  // exact attention (Qwen4::exact): decode_attention_exact's kernels instead of the split flash
     int qsa_from_;
@@ -1342,15 +1341,9 @@ Qwen4MetalDecodeRunner::ForwardOut Qwen4MetalDecodeRunner::forward(
     const int width = (2 * spec_.kh + spec_.vh) * spec_.dk;
     std::vector<mx::Shape> out_shapes;
     std::vector<mx::Dtype> out_dtypes;
-    const bool want_argmax = final_slice && slot.greedy_argmax && all_logits && spec_.lm_head.is_nax &&
-                             spec_.lm_head.split == 1 && spec_.lm_head.rows % 32 == 0 &&
-                             spec_.lm_head.cols % spec_.lm_head.group == 0 && spec_.lm_head.group % 16 == 0;
     if (!final_slice) {
         out_shapes.push_back({m, spec_.hc, spec_.hidden});
         out_dtypes.push_back(mx::float32);
-    } else if (want_argmax) {
-        out_shapes.push_back({m});
-        out_dtypes.push_back(mx::uint32);
     } else if (spec_.lm_head.is_nax) {
         out_shapes.push_back({1, m, spec_.vocab});
         out_dtypes.push_back(mx::float32);
@@ -1399,7 +1392,6 @@ Qwen4MetalDecodeRunner::ForwardOut Qwen4MetalDecodeRunner::forward(
         slot.exact_attention,
         slot.reuse_norm,
         slot.head_outside,
-        want_argmax,
         slot.qsa_from,
         slot.k_cache,
         slot.v_cache,
@@ -1708,8 +1700,7 @@ Q4DecodeStepOut q4d_run_forward_step(
     int ple_layer,
     const std::function<mlx::core::array(const mlx::core::array&)>& run_ple_fn,
     bool exact,
-    const std::function<mlx::core::array(const mlx::core::array&)>& head_fn,
-    bool greedy_argmax) {
+    const std::function<mlx::core::array(const mlx::core::array&)>& head_fn) {
     const auto& sp = runner.spec();
     // PLE before layer 0 is applied here, once the step is known to run raw: applying it before the eligibility checks
     // advanced the PLE history and conv state and the MLX fallback then applied it a second time
@@ -1738,7 +1729,6 @@ Q4DecodeStepOut q4d_run_forward_step(
     Q4DecodeStateSlot slot;
     slot.exact_attention = exact;
     slot.head_outside = bool(head_fn);
-    slot.greedy_argmax = greedy_argmax && !head_fn && all_logits;
     slot.qsa_from = qsa_min;
     slot.k_cache.assign(size_t(sp.layers), nullptr);
     slot.v_cache.assign(size_t(sp.layers), nullptr);
@@ -1973,7 +1963,7 @@ std::optional<Q4DecodeStepOut> q4d_try_ensure_and_run(
     return q4d_run_forward_step(*runner, residual, *cfg.lm_head, *cfg.lw, caches, tapes, kv_keys, kv_values,
                                 kv_index, kv_blocks, qsa_keyed, qsa_min, kv_reserve, context, pos, tree_parents,
                                 tree_depth, tree_visible, all_logits, capture_dflash, capture_prefix, ple_layer,
-                                run_ple_fn, cfg.exact, head_fn, cfg.greedy_argmax);
+                                run_ple_fn, cfg.exact, head_fn);
 }
 
 #include "qwen4_metal_decode_accept.hpp"

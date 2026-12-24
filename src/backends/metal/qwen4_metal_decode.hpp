@@ -135,7 +135,6 @@ struct Q4DecodeStateSlot {
     bool exact_attention = false;  // Qwen4::exact(): attention as decode_attention_exact
     bool reuse_norm = false;       // q4d_dump only: the slice starts from the previous slice's norm buffer
     bool head_outside = false;     // the last slice returns the residual; the caller runs the output head (MLX path's)
-    bool greedy_argmax = false;    // when true on final slice with NAX lm_head, outputs [M] uint32 argmax ids
 };
 
 class Qwen4MetalDecodeRunner {
@@ -256,7 +255,6 @@ struct Q4DecodeBridgeConfig {
     const std::vector<int>* dflash_layers = nullptr;
     const std::vector<LayerWeights>* lw = nullptr;
     bool exact = false;  // Qwen4::exact() at this call
-    bool greedy_argmax = false;
 };
 
 std::unique_ptr<Qwen4MetalDecodeRunner> make_q4d_runner_if_supported(const Q4DecodeBridgeConfig& cfg);
@@ -299,8 +297,7 @@ Q4DecodeStepOut q4d_run_forward_step(
     int ple_layer = -1,
     const std::function<mlx::core::array(const mlx::core::array&)>& run_ple_fn = {},
     bool exact = false,
-    const std::function<mlx::core::array(const mlx::core::array&)>& head_fn = {},
-    bool greedy_argmax = false);
+    const std::function<mlx::core::array(const mlx::core::array&)>& head_fn = {});
 
 std::optional<Q4DecodeStepOut> q4d_try_ensure_and_run(
     std::unique_ptr<Qwen4MetalDecodeRunner>& runner,

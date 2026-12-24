@@ -1928,7 +1928,6 @@ int main() {
     test_m3_attn_and_hc_ops();
     test_m2_moe_nax_int8_and_invariance();
     test_q4d_accept_step();
-    test_q4d_lm_head_argmax();
     test_qwen4_slice_prefix();
     if (failures) {
         std::fprintf(stderr, "mlx_qwen4_ops: %d failure(s)\n", failures);

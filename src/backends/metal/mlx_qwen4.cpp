@@ -50,7 +50,7 @@ struct Qwen4::Impl {
     float eps = 1e-6f, theta = 1e7f;
     int qsa_min = kQwen4QsaFrom;
     int kv_reserve = 0;
-    bool exact = false, greedy_only = false;
+    bool exact = false;
     KvTier kv_tier = KvTier::Bf16;
     uint64_t epoch = 0, epochs = 0, revision = 0; int tap_layer = -1;
     std::function<void(int, const char*, const mx::array&)> stage_tap;
@@ -1190,7 +1190,7 @@ struct Qwen4::Impl {
         if ((!q4d_v || *q4d_v != "0") && !pf32 && !mtp && !st_prof && !stage_tap && n >= 1 && n <= 16 && kv_tier == KvTier::Bf16) {
             const int ple_l = ple ? ple->layer : -1;
             Q4DecodeBridgeConfig cfg{layers, hidden, hc, hc_low, heads, kvheads, hd, rot, theta, eps, kh, vh, dk, dv,
-                                     conv, experts, topk, expert_ff, shared_ff, vocab, &out_hc_norm, &out_hc_down, &out_hc_up, &lm_head, &dflash_layers, &lw, exact, greedy_only && !exact};
+                                     conv, experts, topk, expert_ff, shared_ff, vocab, &out_hc_norm, &out_hc_down, &out_hc_up, &lm_head, &dflash_layers, &lw, exact};
             mx::array res_in = residual;  // a layer-0 PLE runs inside the bridge, after it has accepted the step
             auto ple_cb = [&](const mx::array& r_mid) -> mx::array { fill_host_tokens(r_mid); return run_ple(ple_l, r_mid, host_tokens, caches[size_t(ple_l)]); };
             auto head_cb = [&](const mx::array& r) { auto rr = (all_logits || n == 1) ? r : tail_slice(r, 0, n - 1, n); auto o = qwen4_hc_norm(rr, out_hc_norm, eps);  // exact: the head below
@@ -1632,7 +1632,6 @@ KvPlan Qwen4::plan_kv_format(int prompt_rows, int answer_rows, int prefill_chunk
 
 bool Qwen4::exact() const { return impl_->exact; }
 void Qwen4::set_exact(bool on) { impl_->exact = on; }
-void Qwen4::greedy_verify(bool on) { impl_->greedy_only = on; }
 void Qwen4::qsa_from(int keys) { impl_->qsa_min = keys >= 0 ? keys : kQwen4QsaFrom; }
 bool Qwen4::index_ready(int position) const {
     for (size_t l = 0; l < impl_->lw.size(); ++l)

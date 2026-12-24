@@ -43,7 +43,6 @@ public:
 
     bool exact() const;
     void set_exact(bool on);
-    void greedy_verify(bool on);
     void qsa_from(int keys);
 
     Snapshot checkpoint() const;
