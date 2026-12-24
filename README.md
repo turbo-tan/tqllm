@@ -176,7 +176,7 @@ covered are in [Supported models](docs/SUPPORTED.md).
 </tr>
 <tr>
   <td nowrap><img src="https://raw.githubusercontent.com/turbo-tan/tqllm/main/docs/assets/model-icons/meta.svg" width="20" height="20" alt="">&nbsp;<strong>Muse-Glimmer-1.5-30B</strong><br><sub>text + vision</sub></td>
-  <td><a href="https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQ">TQ_XS..TQ_L GGUFs</a>, <a href="https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQX">TQX_M</a>, HF BF16, FQ4, NVFP4, MLX Q4-g64 (<a href="docs/models/muse-glimmer-15.md">guide</a>)</td>
+  <td><a href="https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQ">TQ_XS..TQ_L GGUFs</a>, <a href="https://huggingface.co/YTan2000/Muse-Glimmer-1.5-30B-TQX">TQX_M, TQX_S</a>, HF BF16, FQ4, NVFP4, MLX Q4-g64 (<a href="docs/models/muse-glimmer-15.md">guide</a>)</td>
   <td align="center">✓<sup>V</sup></td><td></td><td align="center">✓</td><td align="center">✓</td><td align="center">✓</td><td></td>
 </tr>
 <tr>
