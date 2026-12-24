@@ -157,6 +157,12 @@ inline std::string kv_unified_error(const std::string & engine, bool shared_cont
     return "--kv-unified: the " + engine + " engine cannot share one context between users yet; leave it out (each user gets --context / --np)";
 }
 
+// Why the --lora files cannot be used, or empty. `loaded` counts every adapter of the engine: a tqSense file brings its own
+// (the causal modes) and they come before the files, so more adapters than files is fine.
+inline std::string lora_error(int loaded, size_t files) {
+    return size_t(loaded) >= files ? std::string() : "--lora: this model's engine does not support runtime LoRA adapters";
+}
+
 // Parses the engine option at argv[i] (moving i past its value); false when argv[i] is not one.
 bool parse_engine_option(int argc, char ** argv, int & i, EngineOptions & o);
 const char * engine_options_usage();

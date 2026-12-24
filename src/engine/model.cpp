@@ -48,8 +48,7 @@ Model::Model(const std::string & w, const std::string & t, uint32_t c, int slots
     if (impl_->e->load_timings.total_load_ms <= 0.0) {
         impl_->e->load_timings.total_load_ms = wall_load_ms;
     }
-    if (!o.lora.empty() && impl_->e->lora_count() != int(o.lora.size()))
-        throw std::invalid_argument("--lora: this model's engine does not support runtime LoRA adapters");
+    if (const std::string err = lora_error(impl_->e->lora_count(), o.lora.size()); !err.empty()) throw std::invalid_argument(err);
     if (auto ch = impl_->e->lockstep_channel) {  // one rank of --split layer: rank 0 serves, the other follows
         const int rank = impl_->e->lockstep_rank;
         std::string load_note = impl_->e->note;
