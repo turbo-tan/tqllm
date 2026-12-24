@@ -338,6 +338,7 @@ void NemoChonkCuda::load_weights(const GgufFile & g) {
         const auto tr0 = std::chrono::steady_clock::now();
         if (t.make || !t.parts.empty() || !t.header.empty()) {
             buf = g.read(t);
+            if (t.release) t.release();
         } else {
             const std::string & path = t.file.empty() ? g.path : t.file;
             auto & rf = shard_readers[path];

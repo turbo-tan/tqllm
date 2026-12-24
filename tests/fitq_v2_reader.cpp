@@ -18,6 +18,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -612,10 +613,12 @@ void test_nemochonk_fitq2_folder() {
     check(f.tensors.at("blk.2.ffn_up_exps.weight").ne == std::vector<uint64_t>({LATENT, FF_EXP_DEF, N_EXP}),
           "blk.2 .weight-suffixed FITQ2 experts resolved via unified lookup");
 
-    // Verify both up_exps (shared cached_in) and dn_exps (per-expert sign_in) across make_slice, read_slice_body(false/true), and f.read().
-    for (const auto * et : {&up_exps, &dn_exps}) {
+    // Verify both up_exps (shared cached_in) and dn_exps (per-expert sign_in) across make_slice, read_slice_body, read_slice_part, and f.read().
+    for (const auto * et : {&up_exps, &dn_exps, &f.tensors.at("blk.2.ffn_up_exps.weight")}) {
         const size_t sb = size_t(et->bytes / N_EXP);
         const int64_t cols = int64_t(et->ne[0]), rows = int64_t(et->ne[1]);
+        check(!et->file.empty() && bool(et->read_slice_part) && bool(et->slice_disk_order),
+              "FITQ2 expert bank exposes file, read_slice_part, and slice_disk_order");
         const auto all_bytes = f.read(*et);
         check(all_bytes.size() == et->bytes, "f.read(expert_bank) matches total bytes");
         for (uint64_t e = 0; e < N_EXP; ++e) {
@@ -625,6 +628,14 @@ void test_nemochonk_fitq2_folder() {
             et->read_slice_body(e, s_direct.data(), s_direct.size(), true);
             check(s_make == s_buf && s_make == s_direct,
                   "make_slice == read_slice_body(false) == read_slice_body(true) (coalesced O_DIRECT)");
+            for (int n_parts : {1, 4, 6}) {
+                for (bool dp : {false, true}) {
+                    std::vector<char> s_mp(sb, 0x55);
+                    for (int pt = 0; pt < n_parts; ++pt)
+                        et->read_slice_part(e, pt, n_parts, s_mp.data(), s_mp.size(), dp);
+                    check(s_make == s_mp, "read_slice_part reassembles exact slot bytes");
+                }
+            }
             check(std::memcmp(all_bytes.data() + e * sb, s_make.data(), sb) == 0,
                   "f.read slice matches make_slice");
             std::vector<float> w(size_t(rows) * size_t(cols));
@@ -632,13 +643,42 @@ void test_nemochonk_fitq2_folder() {
         }
     }
 
-    // Verify embedded MXFP4 MTP layer coexists cleanly with FITQ 2.0 trunk.
+    // Verify dense FITQ2 release hook drops page cache cleanly without breaking subsequent reads.
+    {
+        const auto & out_t = f.tensors.at("output.weight");
+        check(bool(out_t.release), "dense FITQ2 tensor publishes page-cache release hook");
+        const auto b0 = f.read(out_t);
+        out_t.release();
+        const auto b1 = f.read(out_t);
+        check(b0 == b1, "dense FITQ2 release() preserves data integrity on re-read");
+    }
+
+    // Verify embedded MXFP4 MTP layer coexists cleanly with FITQ 2.0 trunk and exposes direct file/body/order hooks.
     check(f.num("nemochonk.mtp.layer_count", 0.0) == 1.0, "MTP layer detected in FITQ2 folder");
     check(f.tensors.at("mtp.eh_proj.weight").type == GGML_BF16, "MTP eh_proj is BF16");
     check(f.tensors.at("mtp.0.ffn_up_exps.weight").type == GGML_MXFP4, "MTP experts are GGML_MXFP4");
     check(f.tensors.at("mtp.0.ffn_up_exps.weight").ne == std::vector<uint64_t>({LATENT, FF_EXP_DEF, N_EXP}),
           "MTP experts keep unpruned FF_EXP_DEF");
     check(!f.has("tqllm.a8.mtp.0.gate_input"), "no FITQ2 gate_input published for MXFP4 MTP");
+    for (const char * mname : {"mtp.0.ffn_up_exps.weight", "mtp.0.ffn_down_exps.weight"}) {
+        const auto & mt = f.tensors.at(mname);
+        check(!mt.file.empty() && bool(mt.read_slice_body) && bool(mt.slice_disk_order) &&
+                  mt.slice_disk_order->size() == N_EXP,
+              "MXFP4 expert list exposes shard file, read_slice_body, and slice_disk_order");
+        const size_t sb = size_t(mt.bytes / N_EXP);
+        // Independently assemble expected GGML_MXFP4 bytes from the synthetic 0x22 weights & 127 scales.
+        // Nibbles: a=0x22, c=0x22 -> o[1+2k]=0x22, o[2+2k]=0x22; scale byte o[0]=127 per 17-byte block.
+        std::vector<char> expect(sb, char(0x22));
+        for (size_t off = 0; off < sb; off += 17u) expect[off] = char(127);
+        for (uint64_t e = 0; e < N_EXP; ++e) {
+            const auto s_make = mt.make_slice(e);
+            std::vector<char> s_buf(sb, 0x55), s_drop(sb, 0x55);
+            mt.read_slice_body(e, s_buf.data(), s_buf.size(), false);
+            mt.read_slice_body(e, s_drop.data(), s_drop.size(), true);
+            check(s_make == expect && s_buf == expect && s_drop == expect,
+                  "MXFP4 read_slice_body(false/true) matches independent expected GGML_MXFP4 bytes");
+        }
+    }
 
     // Verify blk.0.attn_k.weight Householder (H, R, dk) -> (R, H, dk) permutation against raw un-reordered matrix.
     {
@@ -742,11 +782,108 @@ void test_physical_gguf_refuses_fitq2() {
     fs::remove(p);
 }
 
+void test_fitq2_multipart_large_stream_and_disk_order() {
+    std::printf("-- test_fitq2_multipart_large_stream_and_disk_order --\n");
+    const fs::path dir = fs::temp_directory_path() / ("tqllm_fitq2_mp_" + std::to_string(os::process_id()));
+    fs::remove_all(dir);
+
+    // 1024x1024 fq3p5 -> stream_bytes = 64*64*112 = 458,752 B >= 6 * 65,536 B:
+    // exercises real multi-part 4 KiB-aligned O_DIRECT stream striping across parts 0..5.
+    constexpr uint32_t R = 1024, C = 1024;
+    constexpr int N = 3;
+    const uint32_t tw = fitq_tile_bytes(3) / 4u;
+    std::map<std::string, StEntry> st;
+    std::string man_tensors;
+    uint32_t seed = 900;
+    // Place experts out-of-order lexicographically ("exp.0" < "exp.10" < "exp.2") to verify slice_disk_order sorts by disk offset.
+    const char * keys[N] = {"exp.0", "exp.2", "exp.10"};
+    st.emplace("shared.in.signs", make_u32_random({C / 32u}, seed += 7));
+    man_tensors += "\"shared.in\":{\"kind\":\"signs\",\"block\":128,\"n\":1024,\"shape\":[1024],\"parts\":{\"bits\":\"shared.in.signs\"}}";
+    for (int i = 0; i < N; ++i) {
+        const std::string k = keys[i];
+        st.emplace(k + ".s_row", make_f32_scales(R, seed += 13));
+        st.emplace(k + ".streams", make_u32_random({C / 16u, R / 16u, tw}, seed += 11));
+        // Put out_signs at tail (lexicographically after streams via "z_" prefix, matching real 422B shards).
+        st.emplace("z_" + k + ".out_signs", make_u32_random({R / 32u}, seed += 17));
+        man_tensors += ",\"" + k + "\":{\"kind\":\"packed\",\"code\":\"fq3p5\",\"tile_order\":\"input_major\","
+                       "\"shape\":[1024,1024],\"rot_in\":128,\"rot_out\":128,\"unit\":0.14546477794647217,"
+                       "\"sign_in\":\"shared.in\",\"parts\":{\"streams\":\"" + k + ".streams\",\"s_row\":\"" + k +
+                       ".s_row\",\"out_signs\":\"z_" + k + ".out_signs\"}}";
+    }
+    write_safetensors(dir / "model.safetensors", st);
+    write_file(dir / "config.json", "{\"model_type\":\"mistral_large5\",\"quantization_config\":{\"quant_method\":\"fitq\",\"version\":\"2.0\",\"tile_order\":\"input_major\",\"manifest\":\"fitq_manifest.json\"}}");
+    write_file(dir / "fitq_manifest.json", "{\"format\":\"FITQ\",\"version\":2,\"tile_order\":\"input_major\",\"tensors\":{" + man_tensors + "}}");
+
+    const HfFolder hf(dir.string());
+    // Pass modules in logical order [exp.0, exp.2, exp.10]; on disk map orders them as exp.0 < exp.10 < exp.2.
+    const GgufTensor t = hf.fitq2_stack({"exp.0", "exp.2", "exp.10"});
+    const size_t sb = size_t(t.bytes / N);
+    check(t.slice_disk_order && t.slice_disk_order->size() == N &&
+              (*t.slice_disk_order)[0] < (*t.slice_disk_order)[2] &&
+              (*t.slice_disk_order)[2] < (*t.slice_disk_order)[1],
+          "slice_disk_order reflects physical shard offset order (exp.0 < exp.10 < exp.2)");
+
+    // Invalid part_idx, n_parts, and dst_bytes must throw cleanly.
+    {
+        std::vector<char> tmp(sb, 0);
+        check_throws([&] { t.read_slice_part(0, -1, 6, tmp.data(), tmp.size(), false); }, "rejects part_idx < 0");
+        check_throws([&] { t.read_slice_part(0, 6, 6, tmp.data(), tmp.size(), false); }, "rejects part_idx >= n_parts");
+        check_throws([&] { t.read_slice_part(0, 0, 0, tmp.data(), tmp.size(), false); }, "rejects n_parts <= 0");
+        check_throws([&] { t.read_slice_part(0, 0, 6, tmp.data(), tmp.size() - 64u, false); }, "rejects wrong dst_bytes");
+    }
+
+    for (uint64_t e = 0; e < N; ++e) {
+        const auto ref = t.make_slice(e);
+        // Bitwise complement of ref guarantees any byte written by a part flips from ~ref[i] to ref[i].
+        std::vector<char> comp(sb);
+        for (size_t i = 0; i < sb; ++i) comp[i] = char(~uint8_t(ref[i]));
+
+        for (int n_parts : {1, 2, 4, 6}) {
+            for (bool dp : {false, true}) {
+                // Prove strict mutual disjointness AND complete coverage across parts 0..n_parts-1.
+                std::vector<int> write_count(sb, 0);
+                std::vector<char> assembled(comp);
+                int parts_with_writes = 0;
+                for (int pt = 0; pt < n_parts; ++pt) {
+                    std::vector<char> probe(comp);
+                    t.read_slice_part(e, pt, n_parts, probe.data(), probe.size(), dp);
+                    size_t changed = 0;
+                    for (size_t i = 0; i < sb; ++i) {
+                        if (probe[i] != comp[i]) {
+                            ++write_count[i];
+                            assembled[i] = probe[i];
+                            ++changed;
+                        }
+                    }
+                    if (changed > 0) ++parts_with_writes;
+                }
+                bool exact_once = (assembled == ref);
+                for (size_t i = 0; i < sb && exact_once; ++i) {
+                    if (write_count[i] != 1) exact_once = false;
+                }
+                check(exact_once, "large-stream read_slice_part writes every byte exactly once and matches make_slice");
+                check(parts_with_writes == n_parts, "every multi-part stripe actually wrote a non-empty range");
+            }
+        }
+
+        // Concurrent 6-thread multi-part O_DIRECT assembly into one shared destination buffer.
+        std::vector<char> par_got(comp);
+        std::vector<std::thread> workers;
+        for (int pt = 0; pt < 6; ++pt) {
+            workers.emplace_back([&, pt] { t.read_slice_part(e, pt, 6, par_got.data(), par_got.size(), true); });
+        }
+        for (auto & w : workers) w.join();
+        check(par_got == ref, "concurrent 6-thread read_slice_part matches make_slice byte-for-byte");
+    }
+    fs::remove_all(dir);
+}
+
 }  // namespace
 
 int main() {
     test_codec_and_a8_matvec();
     test_nemochonk_fitq2_folder();
+    test_fitq2_multipart_large_stream_and_disk_order();
     test_physical_gguf_refuses_fitq2();
     if (failures) {
         std::fprintf(stderr, "\nFAIL: %d check(s) failed\n", failures);

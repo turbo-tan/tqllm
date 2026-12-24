@@ -50,7 +50,6 @@ void nemochonk_munmap_host_chunk(void * ptr, size_t mapped_bytes) noexcept;
 
 inline constexpr int kNemoChonkIdxChunk = 32;  // max rows in dsa_idx_scores (caps 400K scratch to 51 MiB)
 inline constexpr int kNemoChonkVerifyMax = 8;
-inline constexpr int kNemoChonkCpuSmallMax = 16;       // decode/verify + small incremental prefill CPU-lane threshold
 inline constexpr size_t kNemoChonkHostTierChunk = size_t(512) << 20;  // 512 MiB elastic chunks
 inline constexpr size_t kNemoChonkMinDecodeReserve = size_t(384) << 20;
 
@@ -690,6 +689,19 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     std::shared_ptr<std::atomic<bool>> host_tier_discard_pages = std::make_shared<std::atomic<bool>>(false);
     bool any_partial_moe = false;
     std::vector<std::vector<int>> moe_static_order;  // [n_local_moe][E] descending static routing-frequency prior
+    std::vector<std::shared_ptr<const std::vector<uint64_t>>> moe_disk_order;  // [n_local_moe] -> [E] physical sort keys
+    void sort_cold_by_disk_order(int mi, std::vector<int> & ids, bool fallback_id_sort) const {
+        if (mi >= 0 && size_t(mi) < moe_disk_order.size() && moe_disk_order[size_t(mi)] &&
+            moe_disk_order[size_t(mi)]->size() == size_t(cfg.n_expert)) {
+            const auto & ord = *moe_disk_order[size_t(mi)];
+            std::sort(ids.begin(), ids.end(), [&](int a, int b) {
+                const uint64_t ka = ord[size_t(a)], kb = ord[size_t(b)];
+                return ka != kb ? ka < kb : a < b;
+            });
+        } else if (fallback_id_sort) {
+            std::sort(ids.begin(), ids.end());
+        }
+    }
     // Declaration order: host_tier outlives bank so bank teardown never sees a destroyed tier.
     std::unique_ptr<HostExpertTier> host_tier;
     std::vector<size_t> host_tier_chunk_mmap_bytes;  // >0 iff chunk k was allocated with mmap + cudaHostRegister

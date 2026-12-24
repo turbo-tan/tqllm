@@ -79,12 +79,15 @@ bool NemoChonkCuda::scan_super_moe(bool & local_has_partial, size_t * unbuilt_ba
 }
 
 bool NemoChonkCuda::prompt_wants_super_window(int total) const {
-    if (total < kNemoChonkSuperMinSingleChunk || !has_mma_m16n8()) return false;
+    if (total < kNemoChonkSuperMinSingleChunkNvme || !has_mma_m16n8()) return false;
     bool local_has_partial = false;
     const bool can_super = scan_super_moe(local_has_partial);
     const bool offload = sw_host_tier_offload();
     const bool local_want_multi = local_has_partial && (!host_tier_enabled_in_bank || offload);
-    const bool local_want_single = local_has_partial && sw_nvme_wave_slots() > 0;
+    const int min_single = (host_tier_partial_ram || host_tier_scan_bypass)
+                               ? kNemoChonkSuperMinSingleChunkNvme
+                               : kNemoChonkSuperMinSingleChunk;
+    const bool local_want_single = local_has_partial && sw_nvme_wave_slots() > 0 && total >= min_single;
     const bool local_want = (total > chunk) ? local_want_multi : local_want_single;
     if (!tp || tp->world() <= 1) return can_super && local_want;
     struct Vote { int32_t can; int32_t want; };
@@ -100,7 +103,7 @@ bool NemoChonkCuda::prompt_wants_super_window(int total) const {
 }
 
 int NemoChonkCuda::choose_super_window(int total) const {
-    if (total < kNemoChonkSuperMinSingleChunk || !has_mma_m16n8()) return 0;
+    if (total < kNemoChonkSuperMinSingleChunkNvme || !has_mma_m16n8()) return 0;
 
     bool local_has_partial = false;
     size_t unbuilt_bank_b = 0;
@@ -136,7 +139,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
     const size_t max_slot_b = max_moe_slot_bytes;
     const size_t stride_est = max_slot_b ? ((max_slot_b + 4095u) & ~size_t(4095u)) : 0u;
     const int wave_slots = sw_nvme_wave_slots();
-    const int scr_half_est = host_tier_partial_ram ? wave_slots : 0;
+    const int scr_half_est = (host_tier_partial_ram || host_tier_scan_bypass) ? wave_slots : 0;
     const int target_wave = (scr_half_est > 0 && stride_est > 0)
                                 ? std::max(scr_half_est, 24)
                                 : 0;
@@ -149,7 +152,10 @@ int NemoChonkCuda::choose_super_window(int total) const {
                                          ? 2u * uint64_t(scr_half_est) * uint64_t(stride_est)
                                          : 0u;
     const bool single_mode = (total <= chunk);
-    const bool local_wants_single = single_mode && local_has_partial && wave_slots > 0;
+    const int min_single = (host_tier_partial_ram || host_tier_scan_bypass)
+                               ? kNemoChonkSuperMinSingleChunkNvme
+                               : kNemoChonkSuperMinSingleChunk;
+    const bool local_wants_single = single_mode && local_has_partial && wave_slots > 0 && total >= min_single;
 
     auto try_win = [&](uint64_t ring_b, bool single) {
         return nemochonk_choose_super_window(total, chunk, max_win, cfg.hidden, cfg.hc_mult,
@@ -169,7 +175,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
     }
 
     if (!multi_gpu) {
-        if (single_mode) return (local_wants_single && local_w >= kNemoChonkSuperMinSingleChunk) ? local_w : 0;
+        if (single_mode) return (local_wants_single && local_w >= min_single) ? local_w : 0;
         return (local_needs_super && local_w > chunk) ? local_w : 0;
     }
 
@@ -185,7 +191,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
         if (v.want != 0) any_want = true;
         if (v.want_single != 0) any_want_single = true;
     }
-    if (single_mode) return any_want_single ? agreed_prefill_window(widths, kNemoChonkSuperMinSingleChunk - 1) : 0;
+    if (single_mode) return any_want_single ? agreed_prefill_window(widths, kNemoChonkSuperMinSingleChunkNvme - 1) : 0;
     return any_want ? agreed_prefill_window(widths, chunk) : 0;
 }
 
@@ -207,7 +213,7 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
         const int E = cfg.n_expert, K = cfg.n_expert_used, F_max_exp = cfg.max_ff_exp();
         const size_t h_stride = size_t(S) * size_t(H);
         const size_t max_slot_b = max_moe_slot_bytes;
-        const int nvme_wave_slots = host_tier_partial_ram ? sw_nvme_wave_slots() : 0;
+        const int nvme_wave_slots = (host_tier_partial_ram || host_tier_scan_bypass) ? sw_nvme_wave_slots() : 0;
 
         // Mid-super-window prefix snapshot offsets (captured on-the-fly during Pass A / Finalize so
         // `[INST]` / `[/INST]` boundaries never split a super-window into two NVMe scans).
@@ -1170,8 +1176,8 @@ uint32_t NemoChonkCuda::prefill_super_window(const uint32_t * ids, int wpos, int
                         lot_cold_ids = cold_uniq;
                     }
 
-                    // Sort NVMe cold experts by ascending expert ID for sequential GGUF file offsets.
-                    std::sort(lot_cold_ids.begin(), lot_cold_ids.end());
+                    // Sort NVMe cold experts by physical shard/offset order (falls back to ascending ID for GGUF).
+                    sort_cold_by_disk_order(mi, lot_cold_ids, /*fallback_id_sort=*/true);
 
                     // Concurrent CPU-lane offload for lightest RAM-resident cold experts (runs in parallel with
                     // GPU VRAM hits, PCIe scratch waves, and NVMe reads to reduce RAM-hit GPU staging latency).

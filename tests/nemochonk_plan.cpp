@@ -528,21 +528,23 @@ int main() {
               "rebalance_max_shift: decays 12 -> 6 -> 3 -> 2 cleanly");
     }
 
-    // 7. Single-chunk super-window planner: in-VRAM streams mode for [64..chunk] NVMe-spill deltas.
+    // 7. Single-chunk super-window planner: in-VRAM streams mode for [17..chunk] NVMe-spill deltas.
     {
         const uint64_t nvme_ring = uint64_t(180) << 20;
+        check(kNemoChonkSuperMinSingleChunk == 64 && kNemoChonkSuperMinSingleChunkNvme == 17,
+              "single-chunk SW: thresholds are 64 (full-RAM) and 17 (NVMe spill)");
         check(nemochonk_choose_super_window(431, 512, 32768, 5632, 3, 1536, 10,
                                             uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
                                             /*allow_single_chunk=*/false) == 0,
               "single-chunk SW: disabled when allow_single_chunk=false");
-        check(nemochonk_choose_super_window(63, 512, 32768, 5632, 3, 1536, 10,
+        check(nemochonk_choose_super_window(16, 512, 32768, 5632, 3, 1536, 10,
                                             uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
                                             /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 0,
-              "single-chunk SW: below kNemoChonkSuperMinSingleChunk (64) returns 0");
-        check(nemochonk_choose_super_window(64, 512, 32768, 5632, 3, 1536, 10,
+              "single-chunk SW: 16 tokens stays on small CPU-lane path");
+        check(nemochonk_choose_super_window(17, 512, 32768, 5632, 3, 1536, 10,
                                             uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
-                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 64,
-              "single-chunk SW: accepts exact boundary 64 tokens");
+                                            /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 17,
+              "single-chunk SW: accepts exact boundary 17 tokens");
         check(nemochonk_choose_super_window(512, 512, 32768, 5632, 3, 1536, 10,
                                             uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
                                             /*allow_single_chunk=*/true, /*single_chunk_in_vram=*/true) == 512,
@@ -936,6 +938,27 @@ int main() {
               "full_disjoint: disabled when 100% of experts fit in HostTier");
         check(!nemochonk_host_tier_full_disjoint(10u * kGiB, 200u * kGiB, true),
               "full_disjoint: disabled when true_partial_ram (NVMe spill)");
+
+        // Scan-guard policy (98% floor combined coverage threshold + edge cases).
+        const size_t kTot = 100u * kGiB;
+        check(nemochonk_host_tier_scan_guard(60u * kGiB, kTot, 24u * kGiB, /*true_partial=*/true),
+              "scan_guard: ON when true_partial_ram (84% combined)");
+        check(nemochonk_host_tier_scan_guard(66u * kGiB, kTot, 24u * kGiB, /*true_partial=*/false),
+              "scan_guard: ON at 90% combined coverage (< 98%)");
+        check(nemochonk_host_tier_scan_guard(73u * kGiB, kTot, 24u * kGiB, /*true_partial=*/false),
+              "scan_guard: ON at 97% combined coverage (< 98%)");
+        check(!nemochonk_host_tier_scan_guard(74u * kGiB, kTot, 24u * kGiB, /*true_partial=*/false),
+              "scan_guard: OFF at 98% combined coverage");
+        check(!nemochonk_host_tier_scan_guard(kTot, kTot, 10u * kGiB, /*true_partial=*/false),
+              "scan_guard: OFF when HostTier covers 100%");
+        check(!nemochonk_host_tier_scan_guard(0u, kTot, 10u * kGiB, /*true_partial=*/false) &&
+              !nemochonk_host_tier_scan_guard(10u * kGiB, 0u, 0u, /*true_partial=*/false),
+              "scan_guard: OFF when attached == 0 or total == 0");
+        check(!nemochonk_host_tier_scan_guard(50u * kGiB, kTot, std::numeric_limits<size_t>::max(), false),
+              "scan_guard: saturates SIZE_MAX vram_bank_bytes safely");
+        check(nemochonk_host_tier_scan_guard(97u, 101u, 0u, false) &&
+              !nemochonk_host_tier_scan_guard(98u, 101u, 0u, false),
+              "scan_guard: non-multiple-of-100 floor threshold (floor(101*98/100) == 98)");
     }
 
     // 14. Vision-lent bank tiered low-cap seed clamping (#295).

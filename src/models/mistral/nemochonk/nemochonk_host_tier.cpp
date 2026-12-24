@@ -327,6 +327,8 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     const bool true_partial_ram = tqllm::host_tier_partial_ram(attached_bytes, host_tier_total_experts_b,
                                                                cb ? host_tier_vram_bank_b : 0u);
     const bool full_disjoint = nemochonk_host_tier_full_disjoint(attached_bytes, host_tier_total_experts_b, true_partial_ram);
+    const bool scan_guard = nemochonk_host_tier_scan_guard(attached_bytes, host_tier_total_experts_b,
+                                                           host_tier_vram_bank_b, true_partial_ram);
     const bool eff_cb = cb || full_disjoint;
     const bool eff_decode_excl = full_disjoint || (true_partial_ram && !cb);
     const bool partial_ram = disjoint_cb || true_partial_ram;
@@ -338,11 +340,11 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
     // Commit tier + bank state BEFORE exposing policy flags so a throw never leaves stale flags active.
     clear_decode_graphs();
     require_usable();
-    host_tier->set_frequency_admission(true_partial_ram);
+    host_tier->set_frequency_admission(scan_guard);
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/eff_cb,
-                        /*scan_bypass=*/true_partial_ram, /*decode_exclusive=*/eff_decode_excl);
+                        /*scan_bypass=*/scan_guard, /*decode_exclusive=*/eff_decode_excl);
     host_tier_partial_ram = partial_ram;
-    host_tier_scan_bypass = true_partial_ram;
+    host_tier_scan_bypass = scan_guard;
     host_tier_copy_back = eff_cb;
     host_tier_discard_pages->store(discard_pages, std::memory_order_relaxed);
     host_tier_enabled_in_bank = true;

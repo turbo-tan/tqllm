@@ -159,7 +159,13 @@ void NemoChonkCuda::project_2mat_experts_a8(int mi, const Mat & u, const Mat & d
     u.fmt->expert_gateup_a8(u, {}, F, lat_p, routes, {expert_up_b}, {}, /*bf16=*/true, s(),
                             a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, up_act_b), shared,
                             a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, up_ex_b));
-    nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, act_rows * F, cfg.relu_clamp, s());
+    if (active_a > 0 && active_a < act_rows / 2) {
+        nemochonk_cuda::clamped_relu_sqr_bf16_to_half_grouped(
+            expert_up_b, expert_act_h, routes.counts, routes.assignments,
+            routes.slot_count, routes.list_stride, F, cfg.relu_clamp, s());
+    } else {
+        nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, act_rows * F, cfg.relu_clamp, s());
+    }
     A8ExpertRoutes dn_routes = routes;
     if (active_a > 0) {
         dn_routes.tokens = active_a;
@@ -957,8 +963,9 @@ void NemoChonkCuda::flush_deferred_async_promotes(bool committed_only, int max_p
     for (const auto & c : cands) batch.push_back({c.moe_idx, c.expert_id, c.defer_heat});
 
     const bool multi_gpu = tp && tp->world() > 1;
+    const size_t max_peer_prom = (host_tier_scan_bypass && !host_tier_copy_back) ? 1u : 3u;
     size_t max_bytes = host_tier_peer_async_promote_budget(
-        multi_gpu, last_relay_wait_us, pcie_h2d_gbps, 0.0, max_moe_slot_bytes);
+        multi_gpu, last_relay_wait_us, pcie_h2d_gbps, 0.0, max_moe_slot_bytes, max_peer_prom, max_peer_prom);
     if (max_promotes > 0 && max_moe_slot_bytes > 0) {
         max_bytes = std::min(max_bytes, size_t(max_promotes) * max_moe_slot_bytes);
     }
@@ -1042,7 +1049,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
         if (!handled) {
             if (n == 1 && !save_verify) {
                 const auto slots = is_prefill
-                    ? bank->prepare_prefill_lot(mi, host_ids, 0, host_tier_partial_ram)
+                    ? bank->prepare_prefill_lot(mi, host_ids, 0, host_tier_scan_bypass)
                     : bank->prepare(mi, host_ids);
                 const auto & missed = bank->last_missed();
                 int n_hit = 0, n_miss = 0;
@@ -1307,6 +1314,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                     } else {
                         scr_waves.drop();
                     }
+                    sort_cold_by_disk_order(mi, lot_cold_ids, /*fallback_id_sort=*/false);
                     const int rem_blocks = host_tier_enabled_in_bank && host_tier
                         ? std::max(0, host_tier->class_active_blocks(mi) - int(async_cpu_guard.ext_blocks.size()))
                         : cold_wave;
@@ -1372,7 +1380,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                             }
                         }
                         const auto slots = is_prefill
-                            ? bank->prepare_prefill_lot(mi, slice, 0, host_tier_partial_ram)
+                            ? bank->prepare_prefill_lot(mi, slice, 0, host_tier_scan_bypass)
                             : (save_verify ? bank->prepare_verify(mi, slice, count, /*defer_heat=*/true)
                                            : bank->prepare(mi, slice));
                         bank->wait_misses();

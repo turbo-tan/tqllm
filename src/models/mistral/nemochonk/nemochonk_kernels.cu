@@ -254,7 +254,8 @@ __global__ void clamped_relu_sqr_bf16_to_half_grouped_k(const __nv_bfloat16 * in
                                                         const int * __restrict__ groups,
                                                         int group_cap, int width, float clamp_scale) {
     const int slot = int(blockIdx.z);
-    const int cnt = counts[slot];
+    const int raw_cnt = counts[slot];
+    const int cnt = raw_cnt < group_cap ? raw_cnt : group_cap;
     if (int(blockIdx.y) >= cnt) return;
     const int d = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
     if (d >= width) return;

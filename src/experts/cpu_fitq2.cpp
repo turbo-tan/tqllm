@@ -653,6 +653,8 @@ inline int fitq2_balanced_chunks(int n_units, int ne, int eff_threads) noexcept 
 
 }  // namespace
 
+bool fitq2_cpu_fast() noexcept { return cpu_has_avx2(); }
+
 uint8_t fitq2_slot_code(int rows, int cols, size_t slot_bytes) noexcept {
     return fitq2_slot_code_impl(rows, cols, slot_bytes, nullptr);
 }

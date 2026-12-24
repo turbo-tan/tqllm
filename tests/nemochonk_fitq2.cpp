@@ -552,6 +552,14 @@ void test_fitq2_nemochonk_end_to_end() {
                     mp20.cosine, mp20.rel_rmse, t_part, t_ref);
         CHK(mp20.cosine > 0.9999 && mp20.rel_rmse < 1e-3 && t_part == t_ref);
 
+        // 4a2. Single-chunk super-window (W=20 < 64, >= kNemoChonkSuperMinSingleChunkNvme=17) parity!
+        const uint32_t t_sw20 = gpu_part.prefill_super_window(long_p.data(), 0, int(long_p.size()), true, false, false, false);
+        const auto log_sw20 = download_logits(gpu_part);
+        const auto msw20 = compare_vecs(log_ref20, log_sw20);
+        std::printf("  partial-VRAM single-chunk SW (W=20) vs full-VRAM: cosine=%.6f rel_rmse=%.6g tok=%u/%u\n",
+                    msw20.cosine, msw20.rel_rmse, t_sw20, t_ref);
+        CHK(msw20.cosine > 0.9995 && msw20.rel_rmse < 0.03 && t_sw20 == t_ref);
+
         // 4b. Super-window prefill (W=72) directly exercising prefill_super_window with heterogeneous F_mi=128/256!
         std::vector<uint32_t> sw_p(72);
         for (size_t i = 0; i < sw_p.size(); ++i) sw_p[i] = uint32_t((i * 13u + 3u) % uint32_t(V));
