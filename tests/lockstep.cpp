@@ -43,6 +43,7 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its ar
     int lora_count() const override { return 2; }
     void set_lora(const std::vector<float> & s) override {
         if (s.size() != 2) throw std::invalid_argument("LoRA: wrong number of scales");
+        if (lora_upload_fails) throw std::runtime_error("CUDA error: out of memory");
         o << "lora " << s[0] << ' ' << s[1] << '\n';
     }
     std::string kernels() const override { return "test-kernels"; }
