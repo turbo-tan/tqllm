@@ -529,6 +529,7 @@ bool FlashNextEngine::spec_advance() try {
     if (S().done_ && f_.cp->rt.profile_decode_req) { ck(cudaDeviceSynchronize()); ck(cudaProfilerStop()); f_.cp->rt.profile_decode_req = false; }
     if (S().done_) remember_copy(S());
     if (S().done_) { S().model_->set_spec(false); ck(cudaDeviceSynchronize());
+                 S().last_used_ = ++use_clock_;
                  S().decode_us_ = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - S().t_decode_).count()); }
     if (S().done_ && f_.cold_cache && tqllm::debug_on("mem")) {
         const auto c = f_.cold_cache->stats(); const auto b = S().cold_at_decode_;
@@ -700,6 +701,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
         if (sl.done_ && f_.cp->rt.profile_decode_req) { ck(cudaDeviceSynchronize()); ck(cudaProfilerStop()); f_.cp->rt.profile_decode_req = false; }
         if (sl.done_) remember_copy(sl);
         if (sl.done_) { sl.model_->set_spec(false); ck(cudaDeviceSynchronize());
+                        sl.last_used_ = ++use_clock_;
                         sl.decode_us_ = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - sl.t_decode_).count()); }
         done[act[a]] = sl.done_;
     }

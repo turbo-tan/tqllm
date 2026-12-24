@@ -954,8 +954,7 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
           // (the prompt cache keeps every slot at its full context: then the full estimate)
           auto mrun = mem_run();
           mrun.pool_headroom = tqllm::flashnext::multi_slot_pool_headroom(
-              mrun.small_card, run.unified_memory, mrun.sequences, f.arena_decode,
-              f.drafter ? f.drafter->device_bytes() : 0, measured_state);
+              mrun.small_card, run.unified_memory, mrun.sequences, f.drafter != nullptr, measured_state);
           const size_t state = tqllm::flashnext::keep_state(mem_shape(), mrun, state_est, measured_state);
           // every slot (--np) keeps its own full-context attention / recurrent / MTP state beside the banks: sized for one,
           // np 4 at 32K ran out of memory in the second request's state (F38)
@@ -1035,8 +1034,8 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
               checkpoint.prepare_gpu_embd(need);
               if (!f.drafter && run.head_here() && !run.small_card && tqllm::device_free_bytes() > (size_t(768) << 20)) checkpoint.prepare_verify_head();
           }
-          // Post-bank head / embedding uploads should already stay above `need`; log visibly if any fallback resize fires.
-          if (f.slots > 1) {
+          // Multi-slot discrete cards: post-bank head / embedding uploads should stay above `need`; log visibly if any fallback resize fires.
+          if (slots_.size() > 1 && !run.small_card && f.slots > 1) {
               ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
               const size_t fr_after = tqllm::device_free_bytes();
               int resize = fr_after < need ? 1 : 0;

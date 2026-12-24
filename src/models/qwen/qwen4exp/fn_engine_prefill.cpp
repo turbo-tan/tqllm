@@ -522,7 +522,7 @@ void FlashNextEngine::spec_begin(const std::vector<uint32_t> & prompt, uint32_t 
 
 void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint32_t count, tqllm::TpComm * two_rank_single_slot, bool & agreed_failure) {
     if (auto * e = ep_helper()) e->request_begin();  // before the lock: rank 0's forwards already sent finish first
-    const auto lk = ep_lock(); S().serving_ = true;
+    const auto lk = ep_lock(); S().serving_ = true; S().last_used_ = ++use_clock_;
     auto images = std::exchange(S().img_pending_, {});
     const auto & cur_imgs = images.spans;
     auto * split = f_.cp->run.split.get();
@@ -748,7 +748,10 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         size_t fr = tqllm::device_free_bytes();
         // finished conversations kept by the prompt cache still hold their K/V on the device: short of memory, those pages go
         // to host memory (or idle cached slots park/release, oldest first) before expert banks give slots back
-        if (tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, fr > grow ? fr - grow : 0, f_.seq_fixed, has_model, own_have)) {
+        auto short_now = [&](size_t free_b) {
+            return tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, free_b > grow ? free_b - grow : 0, f_.seq_fixed, has_model, own_have);
+        };
+        if (short_now(fr)) {
             size_t moved = 0;
             for (auto & sl : slots_)
                 if (&sl != &S() && sl.done_ && sl.model_) moved += sl.model_->kv_to_host(tqllm::flashnext::kKeptKvKeepRows);
@@ -758,46 +761,13 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 fr = tqllm::device_free_bytes();
                 std::fprintf(stderr, "tqllm: a request needs more K/V: %.0f MB of kept conversations' old positions moved to host memory\n", moved / 1048576.0);
             }
-            if (!f_.cp->run.split &&
-                tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, fr > grow ? fr - grow : 0, f_.seq_fixed, has_model, own_have) > 0) {
-                std::vector<SlotState *> idle_cached;
-                for (auto & sl : slots_)
-                    if (&sl != &S() && sl.done_ && sl.model_) idle_cached.push_back(&sl);
-                std::sort(idle_cached.begin(), idle_cached.end(), [](const SlotState * a, const SlotState * b) {
-                    return a->conv_ < b->conv_;
-                });
-                int evicted = 0;
-                const size_t fr_before = fr;
-                for (SlotState * sl : idle_cached) {
-                    if (!tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, fr > grow ? fr - grow : 0, f_.seq_fixed, has_model, own_have))
-                        break;
-                    if (sharing() && sl->snap_ > 0) park_out(*sl, true);
-                    if (sl->model_) {
-                        ck(cudaDeviceSynchronize());
-                        ck(cudaGetLastError());
-                        sl->model_.reset();
-                    }
-                    sl->snap_ = sl->live_ = 0;
-                    sl->drop_alt(); sl->drop_grid(); sl->drop_block();
-                    sl->imgs_.clear(); sl->seq_.clear(); sl->held_seq_.clear(); sl->held_ = 0;
-                    ck(tqllm::trim_device_pool());
-                    fr = tqllm::device_free_bytes();
-                    ++evicted;
-                }
-                if (evicted) {
-                    ++f_.cp->rt.kv_epoch;
-                    std::fprintf(stderr, "tqllm: a request needs more K/V: released %.0f MB across %d idle prompt-cached slot(s)\n",
-                                 fr > fr_before ? (fr - fr_before) / 1048576.0 : 0.0, evicted);
-                }
-            }
+            if (!f_.cp->run.split && short_now(fr) > 0)
+                fr = reclaim_idle_cached_slots(fr, short_now);
         }
         bool alone = !P0;  // no other sequence runs: regrow_banks follows and its rule decides what stays free
         for (const auto & sl : slots_) alone = alone && (&sl == &S() || sl.done_ || !sl.model_);
         bool others = false;
         for (const auto & sl : slots_) others = others || (&sl != &S() && !sl.done_ && sl.model_);
-        auto short_now = [&](size_t free_b) {
-            return tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, free_b > grow ? free_b - grow : 0, f_.seq_fixed, has_model, own_have);
-        };
         auto do_shrink = [&](size_t want) {
             const int n = banks().shrink(want, int(slots_.size()) * c.topk);
             std::fprintf(stderr, "tqllm: a request needs %zu MB more for its K/V: %d expert banks gave slots back\n", want >> 20, n);
@@ -1985,7 +1955,7 @@ bool FlashNextEngine::prefill_ahead(int s, const std::vector<uint32_t> & prefix)
         first_token_hook_ = std::move(hook); ep_note_state(); return false;
     }
     first_token_hook_ = std::move(hook);
-    sl.done_ = true; sl.serving_ = false; ep_note_state();
+    S().done_ = true; S().serving_ = false; S().last_used_ = ++use_clock_; ep_note_state();
     if (sl.stash_ || sl.alt_state_.empty()) { sl.stash_ = false; sl.drop_alt(); }  // no new snapshot was taken
     else { sl.alt_seq_ = old_seq; sl.alt_snap_ = old_snap; }
     std::fprintf(stderr, "tqllm: prefilled the returned answer while idle: %zu tokens in %.2f s (kept at %d)\n", p.size() - size_t(P0),

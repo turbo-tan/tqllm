@@ -662,7 +662,7 @@ int main() {
         r_long.context = 140000; r_long.sequences = 4; r_long.caching = true;
         r_long.kv_unified = true; r_long.dflash = true;
         const size_t arena_dec = 160 * kMiB, drafter_b = 591 * kMiB;
-        r_long.pool_headroom = multi_slot_pool_headroom(r_long.small_card, false, r_long.sequences, arena_dec, drafter_b, meas);
+        r_long.pool_headroom = multi_slot_pool_headroom(r_long.small_card, false, r_long.sequences, true, meas);
         const ContextKeep ck_long = context_keep(q4_ud, r_long);
         const SlotPlan p_long = auto_slot_plan(q4_ud, r_long, 19963 * kMiB, slot_ud, meas);
         // Must reserve >= shared --context KV (1,304.5 MiB) + 3 extra slot states (306 MiB) + reserve (256) +
@@ -694,6 +694,12 @@ int main() {
         check(request_shrink_bytes(q4_ud, r_long, 129137, 627 * kMiB, meas, true, 129121) == 0 &&
               request_shrink_bytes(q4_ud, r_long, 129137, 627 * kMiB, meas, false, 0) > 0,
               "warm reuse subtracts own_have K/V so 627 MiB free triggers 0 shrink while a cold 129K slot requests space");
+
+        // LRU release order: slot 0 started first (older conv_) but used last (last_used=10);
+        // slot 1 started second and remained idle (last_used=2): slot 1 goes first.
+        const std::vector<size_t> order = lru_idle_slot_order({{0, 10}, {1, 2}, {2, 7}});
+        check(order == std::vector<size_t>({1, 2, 0}),
+              "lru_idle_slot_order evicts least-recently-used slot 1 ahead of older-conv recently-used slot 0");
     }
 
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");

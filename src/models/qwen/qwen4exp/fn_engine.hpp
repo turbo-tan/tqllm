@@ -99,6 +99,7 @@ class FlashNextEngine final : public tqllm::Engine {
         std::vector<int> seq_; int snap_ = 0, live_ = 0, snap_rows_ = 0; bool chat_ = false;
         std::vector<tqllm::ImageSpanKey> imgs_;
         bool serving_ = false;  // a request is in this slot (spec_begin .. spec_finish / spec_abort): --split experts rank 1 is not idle
+        uint64_t last_used_ = 0;
         // thinking budget phase 1 (set_continuation(1)): its own state ends at held_ (held_seq_ = prompt ++ output), kept
         // for phase 2 with the prompt cache on or off (continuation_reuse); phase 2's start or set_continuation(0) ends it
         std::vector<int> held_seq_; int held_ = 0;
@@ -186,13 +187,15 @@ class FlashNextEngine final : public tqllm::Engine {
     std::string import_into(SlotState & s, const StateBlob & b, size_t rows = 0, tqllm::StateBlob * consume_blob = nullptr);
     // kept states parked outside the slots (ConversationStateStore "local", the prompt park's rules + a byte budget): a slot
     // a new conversation takes parks its kept state; a follow-up resumes from the park in whichever slot it gets
-    std::unique_ptr<tqllm::ConversationStateStore> park_; uint64_t conv_clock_ = 0;
+    std::unique_ptr<tqllm::ConversationStateStore> park_; uint64_t conv_clock_ = 0; uint64_t use_clock_ = 0;
     void park_init();
     size_t park_budget(size_t reclaim_bytes = 0) const;
     int park_best(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint64_t * conv) const;
     void park_swap(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint32_t count);  // spec_begin, before the slot's own reuse is decided
-    void park_out(SlotState & sl, bool consume_slot = false);  // a slot's kept state into the park (when there is room), optionally releasing host state
-    void park_out(bool consume_slot = false) { park_out(S(), consume_slot); }
+    bool park_out(SlotState & sl, bool consume_slot = false);  // a slot's kept state into the park (true if saved), optionally releasing host state
+    bool park_out(bool consume_slot = false) { return park_out(S(), consume_slot); }
+    // Park or release idle done_ slots LRU-first while short_now(fr) > 0; returns updated device_free_bytes().
+    size_t reclaim_idle_cached_slots(size_t fr, const std::function<size_t(size_t)> & short_now);
     void park_note(const char * what, tqllm::ConversationStateStore::Put put) const;
 public:
     std::unique_ptr<StateBlob> export_state(int slot) override;
@@ -259,7 +262,7 @@ public:
         if (s < 0 || size_t(s) >= slots_.size()) return;
         const auto lk = ep_lock();
         auto & sl = slots_[size_t(s)];
-        sl.done_ = true; sl.serving_ = false; ep_note_state();
+        sl.done_ = true; sl.serving_ = false; sl.last_used_ = ++use_clock_; ep_note_state();
         if (sl.model_) {
             try { if (sl.model_->mtp_pending) (void) sl.model_->mtp_batch_end(); } catch (...) {}
             (void) cudaDeviceSynchronize();
@@ -295,7 +298,7 @@ public:
     }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
         const auto lk = ep_lock();
-        struct Done { FlashNextEngine & e; SlotState & sl; ~Done() { sl.serving_ = false; e.ep_note_state(); } } done{*this, S()};
+        struct Done { FlashNextEngine & e; SlotState & sl; ~Done() { sl.serving_ = false; sl.last_used_ = ++e.use_clock_; e.ep_note_state(); } } done{*this, S()};
         bind();
         while (spec_advance()) {}
         if (S().model_ && S().model_->mtp_pending) S().d1_ = S().model_->mtp_batch_end();

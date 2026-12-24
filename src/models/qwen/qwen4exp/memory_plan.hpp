@@ -358,14 +358,27 @@ struct SlotPlan {
     bool adaptive = false;
 };
 
-// Extra stream-ordered CUDA pool headroom on discrete multi-slot DFlash2 GPUs beyond warm-up free VRAM:
-// arena_decode_bytes and drafter_bytes are already allocated before size_banks() measures free memory, so only
-// reserve per-slot decode/graph pool growth here to avoid double-counting them into dropping resident slots (256->255).
+// Per-slot CUDA stream-ordered pool growth headroom on discrete multi-slot DFlash2 GPUs beyond warm-up free VRAM.
 inline size_t multi_slot_pool_headroom(bool small_card, bool unified_memory, size_t sequences,
-                                       size_t arena_decode_bytes, size_t drafter_bytes, size_t seq_state_bytes) noexcept {
-    (void) arena_decode_bytes;
-    if (small_card || unified_memory || sequences <= 1 || !drafter_bytes) return 0;
+                                       bool has_drafter, size_t seq_state_bytes) noexcept {
+    if (small_card || unified_memory || sequences <= 1 || !has_drafter) return 0;
     return sequences * seq_state_bytes;
+}
+
+struct IdleSlotOrder {
+    size_t index = 0;
+    uint64_t last_used = 0;
+};
+
+// Return idle cached slot indices sorted least-recently-used first (tie-broken by slot index).
+inline std::vector<size_t> lru_idle_slot_order(std::vector<IdleSlotOrder> slots) {
+    std::sort(slots.begin(), slots.end(), [](const IdleSlotOrder & a, const IdleSlotOrder & b) {
+        return a.last_used != b.last_used ? a.last_used < b.last_used : a.index < b.index;
+    });
+    std::vector<size_t> order;
+    order.reserve(slots.size());
+    for (const auto & s : slots) order.push_back(s.index);
+    return order;
 }
 
 // Keep budget without pool_headroom so batched_dflash_fits_after_banks does not double-count arena_decode and drafter.
