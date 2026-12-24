@@ -11,6 +11,7 @@
 #include "dev_alloc.cuh"
 #include "engine.hpp"
 #include "graph_runner.hpp"
+#include "host_staging.hpp"
 #include "moe_common.cuh"
 #include "moe_kernels.cuh"
 #include "quant_kernels.cuh"
@@ -155,8 +156,8 @@ struct NemotronHEngine final : Engine {
 
     // Activation & matmul scratch buffers
     Buf x_, norm_, norm_h_, norm_q8_, norm_ds_, act_q8_, act_ds_, proj_, logits_, vlog_, head_bf16_, amax_, dpos_, tokens_;
-    int * h_pos_ = nullptr;
-    uint32_t * h_tokens_ = nullptr;
+    PassInputs inputs_;                 // token ids and position of a prompt chunk
+    StagedBlock<uint32_t> step_input_;  // position and token of a one-token pass: one address, the decode graphs copy from it
     Buf x_half_, y_half_, w_scratch_h_;
     Buf mamba_in_, mamba_xbc_, mamba_yg_, mamba_y_;
     Buf q_, k_, v_, attn_, part_;
@@ -247,14 +248,8 @@ struct NemotronHEngine final : Engine {
             tqllm_cuda::release_tiled_experts(tiled_experts_mode_);
             tiled_experts_acquired_ = false;
         }
-        if (h_pos_) {
-            cudaFreeHost(h_pos_);
-            h_pos_ = nullptr;
-        }
-        if (h_tokens_) {
-            cudaFreeHost(h_tokens_);
-            h_tokens_ = nullptr;
-        }
+        inputs_.reset();
+        step_input_.reset();
         if (blas) {
             cublasDestroy(blas);
             blas = nullptr;
@@ -565,8 +560,8 @@ struct NemotronHEngine final : Engine {
         amax_ = Buf(sizeof(uint32_t));
         dpos_ = Buf(sizeof(int));
         tokens_ = Buf(R * sizeof(uint32_t));
-        ck(cudaMallocHost(&h_pos_, sizeof(int)));
-        ck(cudaMallocHost(&h_tokens_, R * sizeof(uint32_t)));
+        inputs_.reserve(R, "nemotron_h: token staging");
+        (void)step_input_.take(2, "nemotron_h: token staging");
 
         size_t max_in_cols = H;
         size_t max_out_cols = H;
@@ -1049,8 +1044,11 @@ struct NemotronHEngine final : Engine {
 
     void emit_forward_device(int n, int seq_max, bool head) {
         const int H = static_cast<int>(hp.n_embd);
-        ck(cudaMemcpyAsync(dpos_.p, h_pos_, sizeof(int), cudaMemcpyHostToDevice, stream));
-        ck(cudaMemcpyAsync(tokens_.p, h_tokens_, size_t(n) * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+        if (n == 1) {  // part of the decode graphs; forward() sends the inputs of a chunk
+            const uint32_t * h = step_input_.host.data();
+            ck(cudaMemcpyAsync(dpos_.p, h, sizeof(int), cudaMemcpyHostToDevice, stream));
+            ck(cudaMemcpyAsync(tokens_.p, h + 1, sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+        }
 
         bf16 * x = x_.as<bf16>();
         bf16 * nr = norm_.as<bf16>();
@@ -1110,12 +1108,21 @@ struct NemotronHEngine final : Engine {
             reset_mamba_states();
         }
 
-        const int ipos = static_cast<int>(pos);
-        const int seq_max = ipos + n;
-        *h_pos_ = ipos;
-        std::memcpy(h_tokens_, ids, size_t(n) * sizeof(uint32_t));
+        const int seq_max = static_cast<int>(pos) + n;
+        if (n > 1) {
+            inputs_.send(ids, size_t(n), pos, tokens_.p, dpos_.p, stream, "nemotron_h: token copy");
+            emit_forward_device(n, seq_max, head);
+            return;
+        }
+        uint32_t * h = step_input_.take(2, "nemotron_h: token staging");  // the pass before has read it: no wait after a pick
+        h[0] = pos;
+        h[1] = ids[0];
+        step_forward(pos, seq_max, head);
+        step_input_.copied.record(stream, "nemotron_h: token copy");
+    }
 
-        if (n == 1 && pos > 0 && head && all_stacked_exps_) {
+    void step_forward(uint32_t pos, int seq_max, bool head) {
+        if (pos > 0 && head && all_stacked_exps_) {
             const bool fixed_attn = (hp.n_attn_layers == 0 || hp.n_embd_head_k == 128 || hp.n_embd_head_k == 256);
             const int b = fixed_attn ? 0 : decode_bucket(seq_max);
             const int b_max = fixed_attn ? static_cast<int>(context_) : decode_bucket_max(b);
@@ -1126,7 +1133,7 @@ struct NemotronHEngine final : Engine {
             return;
         }
 
-        emit_forward_device(n, seq_max, head);
+        emit_forward_device(1, seq_max, head);
     }
 
     void run(const uint32_t * ids, int n, uint32_t pos, bool head) {

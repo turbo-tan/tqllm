@@ -7,6 +7,7 @@
 #include "graph_runner.hpp"
 #include "nanbeige_config.hpp"
 #include "nanbeige_kernels.cuh"
+#include "nanbeige_streams.hpp"
 #include "quant_kernels.cuh"
 #include "weight_format.hpp"
 #include "token_sampling.hpp"
@@ -215,9 +216,9 @@ struct NanbeigeEngine final : Engine {
     // TQT matrices read the input in TQ4's rotated basis: rotate() fills xr_ once for the matrices that share an input
     void rotate(const bf16 * input, int in, int n) { tqllm_cuda::tq4_rotate_h(input, xr_.as<__half>(), in, n, stream); }
     void linear(const Wm & wm, int out, int in, const bf16 * input, bf16 * output, int n, cudaStream_t st = nullptr) {
-        if (!st) st = stream;
+        const WeightFormat * fmt = wm.tq ? wm.m.fmt : nullptr;
+        st = nanbeige_product_stream(fmt && (n <= fmt->max_matvec_cols() || fmt->has_gemm()), stream, st);
         if (wm.tq) {
-            const WeightFormat * fmt = wm.m.fmt;
             const __half * xr = xr_.as<__half>();
             if (n <= fmt->max_matvec_cols()) { fmt->matvec(wm.m, xr, output, n, st); return; }
             if (fmt->has_gemm()) { fmt->gemm(wm.m, xr, output, n, st); return; }

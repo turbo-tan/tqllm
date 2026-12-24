@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -240,6 +241,43 @@ class StripedCopy {
     }
     std::array<StagedBlock<char>, 2> slot_;
     unsigned cur_ = 0;
+};
+
+// The host side of an input that every pass over a stream fills and copies. A pass returns while its copy is still queued behind
+// the passes before it, so the next pass must not write over that memory. Two blocks are used in turn: the host fills one while
+// the copy from the other is queued, and waits only when it gets two passes ahead of the card.
+template <class T>
+class StagePair {
+  public:
+    void reserve(size_t n, const char * what) { for (auto & b : slot_) (void)b.take(n, what); }
+    void reset() noexcept { for (auto & b : slot_) b.reset(); }
+    // Room for n elements of the next pass; valid until sent().
+    T * next(size_t n, const char * what) { cur_ ^= 1u; return slot_[cur_].take(n, what); }
+    // The copies out of the block from next() are queued on s.
+    void sent(cudaStream_t s, const char * what) { slot_[cur_].copied.record(s, what); }
+
+  private:
+    std::array<StagedBlock<T>, 2> slot_;
+    unsigned cur_ = 0;
+};
+
+// Token ids and first position of successive prompt chunks or decode steps, for engines whose kernels read both from the card.
+class PassInputs {
+  public:
+    void reserve(size_t rows, const char * what) { stage_.reserve(rows + 1, what); }
+    void reset() noexcept { stage_.reset(); }
+    // ids may change when this returns; the copies run on s. d_pos: one 32-bit integer.
+    void send(const uint32_t * ids, size_t n, uint32_t pos, void * d_ids, void * d_pos, cudaStream_t s, const char * what) {
+        uint32_t * h = stage_.next(n + 1, what);
+        h[0] = pos;
+        std::memcpy(h + 1, ids, n * sizeof(uint32_t));
+        staging_check(cudaMemcpyAsync(d_pos, h, sizeof(uint32_t), cudaMemcpyHostToDevice, s), what);
+        staging_check(cudaMemcpyAsync(d_ids, h + 1, n * sizeof(uint32_t), cudaMemcpyHostToDevice, s), what);
+        stage_.sent(s, what);
+    }
+
+  private:
+    StagePair<uint32_t> stage_;
 };
 
 }  // namespace tqllm
