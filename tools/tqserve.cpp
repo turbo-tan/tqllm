@@ -740,6 +740,8 @@ int main(int argc, char ** argv) {
             std::cerr << "tqserve: warning: image input is off, the model folder's vision part cannot be used: " << e.what() << "\n";
             tqserve::vision() = nullptr;
             vis.enc.reset();
+            if (vis.stream) (void)cudaStreamDestroy(vis.stream);
+            vis.stream = nullptr;
             mmproj.clear();
         }
         engine.has_mmproj = !mmproj.empty();

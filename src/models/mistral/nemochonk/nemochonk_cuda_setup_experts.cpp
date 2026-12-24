@@ -327,7 +327,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     // Eliminate dead tail bytes per elastic chunk when all banked layers share one expert slot size
     // (e.g. Flash 422B MXFP4 11.156 MiB/expert -> 45 blocks = 502.03 MiB vs 512 MiB, saving ~1.95 GiB pinned RAM).
     if (tier_ok && max_slot_b > 0) {
-        bool homogeneous = fitq2_experts;
+        bool homogeneous = true;
         for (size_t sb : slot_bytes) {
             if (sb && sb != max_slot_b) { homogeneous = false; break; }
         }
