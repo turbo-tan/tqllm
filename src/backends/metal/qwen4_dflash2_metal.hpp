@@ -1289,4 +1289,156 @@ private:
     int d_max_ = 0;
 };
 
+struct Q4TreeWalkArgs {
+    uint32_t ids[16];
+    int32_t parents[16];
+    int32_t nodes;
+    int32_t R;
+    int32_t feat_w;
+    int32_t pad;
+};
+static_assert(sizeof(Q4TreeWalkArgs) % 16 == 0, "Q4TreeWalkArgs must be 16-byte aligned");
+
+static constexpr const char* kQ4TwMetalSrc = R"METAL(
+#include <metal_stdlib>
+using namespace metal;
+
+struct Q4TreeWalkArgs {
+    uint32_t ids[16];
+    int32_t parents[16];
+    int32_t nodes;
+    int32_t R;
+    int32_t feat_w;
+    int32_t pad;
+};
+
+[[kernel]] void k_q4tw_walk(
+    device const uint* ch       [[buffer(0)]],
+    device const int* pos       [[buffer(1)]],
+    device int* out_acc         [[buffer(2)]],
+    device int* out_rows        [[buffer(3)]],
+    device uint* out_anchor     [[buffer(4)]],
+    device int* out_pos         [[buffer(5)]],
+    device int* out_kept        [[buffer(6)]],
+    constant Q4TreeWalkArgs& p  [[buffer(7)]],
+    uint tid                    [[thread_position_in_grid]])
+{
+    if (tid != 0) return;
+    int kept[16];
+    for (int i = 0; i < 16; ++i) kept[i] = 0;
+    int cur = 0;
+    int acc = 0;
+    for (int r = 1; r < p.nodes; ++r) {
+        if (p.parents[r] == cur && p.ids[r] == ch[cur]) {
+            cur = r;
+            ++acc;
+            if (acc < 16) kept[acc] = r;
+        }
+    }
+    out_acc[0] = acc;
+    out_rows[0] = acc + 1;
+    out_anchor[0] = ch[cur];
+    out_pos[0] = pos[0] + acc + 1;
+    for (int i = 0; i < p.R; ++i) out_kept[i] = kept[i];
+}
+
+[[kernel]] void k_q4tw_gather_bf16(
+    device const ushort* feats  [[buffer(0)]],
+    device const int* kept      [[buffer(1)]],
+    device ushort* out_feats    [[buffer(2)]],
+    constant Q4TreeWalkArgs& p  [[buffer(3)]],
+    uint2 gid                   [[thread_position_in_grid]])
+{
+    const int col4 = int(gid.x);
+    const int row = int(gid.y);
+    if (col4 * 4 >= p.feat_w || row >= p.R) return;
+    const int src = kept[row];
+    const device ushort4* s = (const device ushort4*)(feats + size_t(src) * size_t(p.feat_w));
+    device ushort4* d = (device ushort4*)(out_feats + size_t(row) * size_t(p.feat_w));
+    d[col4] = s[col4];
+}
+)METAL";
+
+struct Q4TwState {
+    MTL::ComputePipelineState* p_walk = nullptr;
+    MTL::ComputePipelineState* p_gather = nullptr;
+    static Q4TwState& get() {
+        static Q4TwState s;
+        return s;
+    }
+private:
+    Q4TwState() {
+        auto& dev = mx::metal::device(mx::Device::gpu);
+        auto* lib = dev.get_library("tq_q4_tree_walk", []() -> std::string { return std::string(kQ4TwMetalSrc); });
+        if (!lib) throw std::runtime_error("tq_q4_tree_walk: Metal library compile failed");
+        p_walk = dev.get_kernel("k_q4tw_walk", lib);
+        p_gather = dev.get_kernel("k_q4tw_gather_bf16", lib);
+    }
+};
+
+class Q4TreeWalkPrimitive final : public mx::Primitive {
+public:
+    Q4TreeWalkPrimitive(mx::Stream stream, Q4TreeWalkArgs args)
+        : mx::Primitive(stream), args_(args) {}
+    const char* name() const override { return "Q4TreeWalkGather"; }
+    void eval_cpu(const std::vector<mx::array>&, std::vector<mx::array>&) override {
+        throw std::runtime_error("Q4TreeWalkGather: GPU only");
+    }
+    bool is_equivalent(const mx::Primitive&) const override { return false; }
+    void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
+        for (auto& o : outputs) o.set_data(mx::allocator::malloc(o.nbytes()));
+        auto& enc = mx::metal::get_command_encoder(stream());
+        auto& st = Q4TwState::get();
+        enc.set_compute_pipeline_state(st.p_walk);
+        enc.set_input_array(inputs[0], 0);
+        enc.set_input_array(inputs[2], 1);
+        enc.set_output_array(outputs[0], 2);
+        enc.set_output_array(outputs[1], 3);
+        enc.set_output_array(outputs[2], 4);
+        enc.set_output_array(outputs[3], 5);
+        enc.set_output_array(outputs[5], 6);
+        enc.set_bytes(args_, 7);
+        enc.dispatch_threadgroups(MTL::Size(1, 1, 1), MTL::Size(32, 1, 1));
+
+        enc.set_compute_pipeline_state(st.p_gather);
+        enc.set_input_array(inputs[1], 0);
+        enc.set_input_array(outputs[5], 1);
+        enc.set_output_array(outputs[4], 2);
+        enc.set_bytes(args_, 3);
+        const int n4 = args_.feat_w / 4;
+        enc.dispatch_threadgroups(MTL::Size((n4 + 255) / 256, args_.R, 1), MTL::Size(256, 1, 1));
+    }
+private:
+    Q4TreeWalkArgs args_;
+};
+
+inline Q4TreeWalkOut q4_tree_walk_gather_impl(const mx::array& choices,
+                                              const mx::array& features,
+                                              const mx::array& position,
+                                              const std::vector<uint32_t>& ids,
+                                              const std::vector<int32_t>& parents,
+                                              int out_rows) {
+    const int nodes = int(ids.size());
+    if (nodes < 1 || nodes > 16 || int(parents.size()) != nodes || out_rows < 1 || out_rows > 16 ||
+        choices.ndim() != 1 || choices.shape(0) != nodes || features.ndim() != 2 || features.shape(0) != nodes ||
+        (features.shape(1) & 3) != 0)
+        throw std::invalid_argument("q4_tree_walk_gather: invalid shapes");
+    Q4TreeWalkArgs a{};
+    a.nodes = nodes;
+    a.R = out_rows;
+    a.feat_w = features.shape(1);
+    for (int i = 0; i < nodes; ++i) { a.ids[i] = ids[size_t(i)]; a.parents[i] = parents[size_t(i)]; }
+    auto ch = contig_rc(choices.dtype() == mx::uint32 ? choices : mx::astype(choices, mx::uint32));
+    auto ft = contig_rc(features.dtype() == mx::bfloat16 ? features : mx::astype(features, mx::bfloat16));
+    auto ps = contig_rc(position.dtype() == mx::int32 ? position : mx::astype(position, mx::int32));
+    auto stream = mx::default_stream(mx::Device::gpu);
+    auto prim = std::make_shared<Q4TreeWalkPrimitive>(stream, a);
+    auto outs = mx::array::make_arrays(
+        {{}, {}, {}, {}, {out_rows, a.feat_w}, {out_rows}},
+        {mx::int32, mx::int32, mx::uint32, mx::int32, mx::bfloat16, mx::int32},
+        prim, {ch, ft, ps});
+    return Q4TreeWalkOut{std::move(outs[0]), std::move(outs[1]), std::move(outs[2]),
+                         std::move(outs[3]), std::move(outs[4])};
+}
+
 }  // namespace

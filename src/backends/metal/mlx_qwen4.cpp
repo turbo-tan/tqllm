@@ -87,6 +87,7 @@ struct Qwen4::Impl {
     };
     std::optional<TreeRows> tree;
     std::optional<mx::array> device_ids;
+    bool device_ids_have_host = false;
     std::unique_ptr<Qwen4MetalDecodeRunner> metal_decode;
     bool metal_decode_checked = false;
 
@@ -726,14 +727,9 @@ struct Qwen4::Impl {
         std::vector<int32_t> row_ids;
         if (tree) {
             std::vector<int32_t> parents = tree->host_parents;
-            if (parents.empty()) {
-                mx::eval(tree->parents);
-                parents.assign(tree->parents.data<int32_t>(), tree->parents.data<int32_t>() + n);
-            }
+            if (parents.empty()) { mx::eval(tree->parents); parents.assign(tree->parents.data<int32_t>(), tree->parents.data<int32_t>() + n); }
             row_ids = ple_hist->append_tree(tok_i32, parents);
-        } else {
-            row_ids = ple_hist->append_batch(tok_i32);
-        }
+        } else row_ids = ple_hist->append_batch(tok_i32);
         mx::array gathered(0.0f);
         if (ple->table_host) {
             std::vector<uint32_t> u32(row_ids.begin(), row_ids.end());
@@ -1149,13 +1145,8 @@ struct Qwen4::Impl {
         const int n = int(tokens.size());
         auto tok_arr = device_ids ? *device_ids : mx::array(tokens.data(), {n}, mx::uint32);
         std::vector<uint32_t> host_tokens;
-        if (device_ids && embed_gguf) {
-            mx::eval(tok_arr);
-            host_tokens.resize(size_t(n));
-            for (int i = 0; i < n; ++i) host_tokens[size_t(i)] = tok_arr.data<uint32_t>()[i];
-        } else if (!device_ids) {
-            host_tokens.assign(tokens.begin(), tokens.end());
-        }
+        if (!device_ids || device_ids_have_host) host_tokens.assign(tokens.begin(), tokens.end());
+        else if (embed_gguf) { mx::eval(tok_arr); host_tokens.assign(tok_arr.data<uint32_t>(), tok_arr.data<uint32_t>() + n); }
 
         static const bool env_stages = tqllm::debug_on("stageprof");
         static const bool env_gt = debug_on("gputime"), env_opc = debug_on("opcount");
@@ -1760,7 +1751,8 @@ mx::array Qwen4::verify_device(const mx::array& ids, Verification& batch) {
     } catch (...) { impl_->device_ids.reset(); throw; }
 }
 
-mx::array Qwen4::verify_tree_device(const mx::array& ids, const std::vector<int32_t>& parents, Verification& batch) {
+mx::array Qwen4::verify_tree_device(const mx::array& ids, const std::vector<int32_t>& parents, Verification& batch,
+                                    const std::vector<uint32_t>* host_ids) {
     const int n = ids.ndim() == 1 ? ids.shape(0) : 0;
     if (n < 1 || n > 32 || int(parents.size()) != n || parents[0] != -1)
         throw std::invalid_argument("qwen4 MLX: tree verify needs 1..32 rows with root -1");
@@ -1776,8 +1768,14 @@ mx::array Qwen4::verify_tree_device(const mx::array& ids, const std::vector<int3
                                  mx::array(depth.data(), {n}, mx::int32),
                                  mx::astype(mx::array(visible.data(), {n, n}, mx::uint8), mx::bool_),
                                  parents};
-    try { auto out = verify_device(ids, batch); impl_->tree.reset(); return out; }
-    catch (...) { impl_->tree.reset(); throw; }
+    try {
+        if (host_ids && int(host_ids->size()) == n) {
+            impl_->device_ids = ids; impl_->device_ids_have_host = true;
+            auto out = verify(*host_ids, batch);
+            impl_->device_ids.reset(); impl_->device_ids_have_host = false; impl_->tree.reset(); return out;
+        }
+        auto out = verify_device(ids, batch); impl_->tree.reset(); return out;
+    } catch (...) { impl_->device_ids.reset(); impl_->device_ids_have_host = false; impl_->tree.reset(); throw; }
 }
 
 mx::array Qwen4::verify_tree_device(const mx::array& ids, const mx::array& parents, const mx::array& depth,

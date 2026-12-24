@@ -11,7 +11,9 @@
 #include "q6.hpp"
 #include "q8.hpp"
 #include <mlx/mlx.h>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <thread>
 #include <vector>
@@ -43,20 +45,60 @@ struct LayerWeights {
     std::optional<NaxAffine> router_sh_nax, gdn_ab_nax;
 };
 
-// the next prefill chunk's PLE rows, read into the host table's row cache on a host thread while the GPU runs this
-// chunk (the gather at layer 1 then finds them cached: same rows, same bits)
+// Prefetches PLE rows into the host table's row cache on a persistent worker thread while the GPU runs earlier work.
 struct PlePrefetch {
     std::vector<int32_t> next;  // the next chunk's tokens, set by the caller before forward()
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
     std::thread thread;
+    const HostMlxRowTable* table = nullptr;
+    std::vector<int32_t> pending;
+    bool busy = false, stop = false;
     PlePrefetch() = default;
     PlePrefetch(const PlePrefetch&) = delete;
     PlePrefetch& operator=(const PlePrefetch&) = delete;
-    ~PlePrefetch() { join(); }
-    void join() { if (thread.joinable()) thread.join(); }
-    void launch(const HostMlxRowTable& table, std::vector<int32_t> ids) {
+    ~PlePrefetch() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_one();
+        if (thread.joinable()) thread.join();
+    }
+    void join() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [this]() { return !busy; });
+    }
+    void launch(const HostMlxRowTable& tbl, std::vector<int32_t> ids) {
         join();
-        table.ensure_cache();
-        thread = std::thread([&table, ids = std::move(ids)]() mutable { table.prefetch(std::move(ids)); });
+        if (ids.empty()) return;
+        tbl.ensure_cache();
+        std::lock_guard<std::mutex> lk(mu);
+        if (!thread.joinable()) {
+            thread = std::thread([this]() {
+                while (true) {
+                    const HostMlxRowTable* t = nullptr;
+                    std::vector<int32_t> work;
+                    {
+                        std::unique_lock<std::mutex> ul(mu);
+                        cv_work.wait(ul, [this]() { return stop || busy; });
+                        if (stop) return;
+                        t = table;
+                        work = std::move(pending);
+                    }
+                    if (t && !work.empty()) t->prefetch(std::move(work));
+                    {
+                        std::lock_guard<std::mutex> gl(mu);
+                        busy = false;
+                    }
+                    cv_done.notify_all();
+                }
+            });
+        }
+        table = &tbl;
+        pending = std::move(ids);
+        busy = true;
+        cv_work.notify_one();
     }
 };
 

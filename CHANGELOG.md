@@ -55,6 +55,11 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   buffers after load and between warmup chunk sizes, and trims attention scratch to the actual chunk count. On M5 Pro 48 GB with identical
   greedy text across all 24 prompts, startup peak footprint drops from 25.0 to 21.0 GB (-4.0 GB) and full 64K + 10-turn chat peak drops from
   25.0 to 24.0 GB (-1.0 GB).
+- **Qwen4-35B on a Mac (M5): cut decode command-buffer and tree-walk overhead.** Replaces the 20-op device tree walk with a single-encoder
+  Metal kernel, reduces verify slices from 21 to 5 via geometric primer chunks, overlaps Layer 0 with concurrent split-read PLE gathers, and
+  wakes only needed worker threads. Same-session on M5 Pro 48 GB with identical greedy text across all 24 prompts and unchanged 24.0 GB peak
+  memory: short code 179.4 -> 184.0 tok/s (+2.6%), short chat 126.5 -> 128.2 (+1.3%), 4K 236.9 -> 239.4 (+1.1%), 8K 179.5 -> 181.5 (+1.1%),
+  32K 194.2 -> 195.6 (+0.7%), 64K 190.2 -> 191.4 (+0.6%), and 10-turn chat 128.5 -> 130.5 tok/s (+1.6%).
 - **NemoChonk EXL3 files with mixed expert widths need less VRAM** (#381). Every expert in VRAM had a slot of its layer's widest expert. Slots now have
   the size of their expert, and a layer that is only partly in VRAM gets a mix of slot sizes. The experts of the Flash-422B 1.75bpw file take 88.9
   GiB of VRAM when all are loaded, before 124.3 GiB (computed from the file), and a card that holds a part of them holds more. The RAM tier still
