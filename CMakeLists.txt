@@ -63,7 +63,7 @@ find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
 if(NOT MSVC)
-  set_source_files_properties(src/experts/cpu_kquant.cpp src/experts/cpu_moe.cpp src/experts/cpu_fitq2.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  set_source_files_properties(src/experts/cpu_kquant.cpp src/experts/cpu_moe.cpp src/experts/cpu_fitq2.cpp src/core/fitq_codec.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/serve/monitor.html tools/serve/monitor_panels.js)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/tools/serve/monitor_panels.js" TQLLM_MONITOR_PANELS)

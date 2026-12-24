@@ -295,6 +295,7 @@ struct HfFolder::ShardMaps {
     std::mutex lock;  // protects `maps` / `files` tables only; concurrent read_at() runs outside the lock
     std::map<std::string, std::unique_ptr<tqllm::os::MappedFile>> maps;
     std::map<std::string, std::shared_ptr<tqllm::os::ReadFile>> files;
+    bool no_readahead = false;  // FITQ 2.0 only: its parts are scattered; other formats keep the system's readahead
 
     const char * at(const SafeTensor & t) {
         std::lock_guard<std::mutex> hold(lock);
@@ -309,7 +310,7 @@ struct HfFolder::ShardMaps {
         if (!f) {
             auto opened = std::make_shared<tqllm::os::ReadFile>(path);
             if (!opened->ok()) throw std::runtime_error("hf: cannot open " + path);
-            opened->advise_random();
+            if (no_readahead) opened->advise_random();
             f = std::move(opened);
         }
         return f;
@@ -651,7 +652,10 @@ struct HfFolder::ShardMaps {
 };
 
 std::shared_ptr<HfFolder::ShardMaps> HfFolder::shard_maps() const {
-    if (!shard_maps_) shard_maps_ = std::make_shared<ShardMaps>();
+    if (!shard_maps_) {
+        shard_maps_ = std::make_shared<ShardMaps>();
+        shard_maps_->no_readahead = fitq2_ != nullptr;
+    }
     return shard_maps_;
 }
 
