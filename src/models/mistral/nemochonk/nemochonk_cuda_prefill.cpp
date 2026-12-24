@@ -84,9 +84,7 @@ bool NemoChonkCuda::prompt_wants_super_window(int total) const {
     const bool can_super = scan_super_moe(local_has_partial);
     const bool offload = sw_host_tier_offload();
     const bool local_want_multi = local_has_partial && (!host_tier_enabled_in_bank || offload);
-    const int min_single = (host_tier_partial_ram || host_tier_scan_bypass)
-                               ? kNemoChonkSuperMinSingleChunkNvme
-                               : kNemoChonkSuperMinSingleChunk;
+    const int min_single = nemochonk_super_min_single_chunk(fitq2_experts, host_tier_partial_ram || host_tier_scan_bypass);
     const bool local_want_single = local_has_partial && sw_nvme_wave_slots() > 0 && total >= min_single;
     const bool local_want = (total > chunk) ? local_want_multi : local_want_single;
     if (!tp || tp->world() <= 1) return can_super && local_want;
@@ -152,9 +150,7 @@ int NemoChonkCuda::choose_super_window(int total) const {
                                          ? 2u * uint64_t(scr_half_est) * uint64_t(stride_est)
                                          : 0u;
     const bool single_mode = (total <= chunk);
-    const int min_single = (host_tier_partial_ram || host_tier_scan_bypass)
-                               ? kNemoChonkSuperMinSingleChunkNvme
-                               : kNemoChonkSuperMinSingleChunk;
+    const int min_single = nemochonk_super_min_single_chunk(fitq2_experts, host_tier_partial_ram || host_tier_scan_bypass);
     const bool local_wants_single = single_mode && local_has_partial && wave_slots > 0 && total >= min_single;
 
     auto try_win = [&](uint64_t ring_b, bool single) {

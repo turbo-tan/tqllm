@@ -533,6 +533,12 @@ int main() {
         const uint64_t nvme_ring = uint64_t(180) << 20;
         check(kNemoChonkSuperMinSingleChunk == 64 && kNemoChonkSuperMinSingleChunkNvme == 17,
               "single-chunk SW: thresholds are 64 (full-RAM) and 17 (NVMe spill)");
+        check(nemochonk_super_min_single_chunk(/*fitq2_experts=*/false, /*nvme_spill=*/true) == 64 &&
+              nemochonk_super_min_single_chunk(/*fitq2_experts=*/false, /*nvme_spill=*/false) == 64,
+              "single-chunk SW: formats other than FITQ 2.0 keep short prompts in the RAM tier");
+        check(nemochonk_super_min_single_chunk(/*fitq2_experts=*/true, /*nvme_spill=*/true) == 17 &&
+              nemochonk_super_min_single_chunk(/*fitq2_experts=*/true, /*nvme_spill=*/false) == 64,
+              "single-chunk SW: FITQ 2.0 starts at 17 tokens only when experts spill to NVMe");
         check(nemochonk_choose_super_window(431, 512, 32768, 5632, 3, 1536, 10,
                                             uint64_t(1) << 30, uint64_t(2) << 30, 512, nvme_ring,
                                             /*allow_single_chunk=*/false) == 0,

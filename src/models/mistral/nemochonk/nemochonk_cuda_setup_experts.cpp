@@ -64,6 +64,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     moe_ff.assign(size_t(n_local_moe), cfg.ff_exp_default);
     moe_a8_in_desc.assign(size_t(n_local_moe), Mat{});
     moe_is_a8.assign(size_t(n_local_moe), 0);
+    fitq2_experts = false;
     moe_res_first_eligible.assign(size_t(n_local_moe), 0);
     moe_tensor_names.assign(size_t(n_local_moe), {});
     moe_disk_order.assign(size_t(n_local_moe), {});
@@ -171,6 +172,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             moe_disk_order[size_t(mi)] = tu.slice_disk_order;
         }
         if (tu.type == GGML_X3 || td.type == GGML_X3) any_x3_experts = true;
+        if (tu.type == GGML_FITQ2_EXPS || td.type == GGML_FITQ2_EXPS) fitq2_experts = true;
         const bool u_a8 = wfu && wfu->has_expert_a8();
         const bool d_a8 = wfd && wfd->has_expert_a8();
         if (u_a8 || d_a8) {

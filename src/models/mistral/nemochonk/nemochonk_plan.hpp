@@ -726,6 +726,12 @@ inline constexpr int kNemoChonkSuperMaxPartialRam = 32768;
 inline constexpr int kNemoChonkSuperMinSingleChunk = 64;  // full-RAM heavy-offload single-chunk threshold
 inline constexpr int kNemoChonkSuperMinSingleChunkNvme = kNemoChonkCpuSmallMax + 1;  // NVMe-spill single-chunk threshold
 
+// Shortest prompt a single-chunk super-window takes. The window streams cold experts past the RAM tier, so the answer
+// reads them from disk again: only FITQ 2.0 experts start below 64 tokens.
+inline constexpr int nemochonk_super_min_single_chunk(bool fitq2_experts, bool nvme_spill) noexcept {
+    return fitq2_experts && nvme_spill ? kNemoChonkSuperMinSingleChunkNvme : kNemoChonkSuperMinSingleChunk;
+}
+
 // Transient GPU VRAM required for a layer-outer super-window of `tokens` tokens with sub-batch `batch_cap`:
 // whole_lat_h [tokens, L] FP16 + whole_lat_acc [tokens, L] FP32 + whole_weights [tokens, K] FP32 +
 // d_batch_xh [batch_cap, L] FP16 + double-buffered metadata (counts[E], groups[E * chunk], gather/scatter[2 * batch_cap]).
