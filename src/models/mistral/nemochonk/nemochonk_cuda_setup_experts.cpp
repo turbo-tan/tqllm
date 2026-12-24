@@ -385,6 +385,8 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         }
         padded_widths = HostTierCpuWidths::of(up, dn);
     }
+    // One width in the whole file: 0 (the executor's width) keeps the CPU speeds that were saved for it before.
+    const bool one_width = std::all_of(moe_ff.begin(), moe_ff.end(), [&](int f) { return f == moe_ff.front(); });
     auto make_cpu_desc = [&](int mi, bool down_col_major) -> HostTierCpuLayerDesc {
         const auto & pr = (*projs)[size_t(mi)];
         HostTierCpuLayerDesc d{};
@@ -397,7 +399,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         d.activation = HostTierMoeAct::ClampedReluSqr;
         d.relu_clamp = cfg.relu_clamp;
         d.down_col_major = down_col_major;
-        d.ff = moe_ff_of(mi);
+        d.ff = one_width ? 0 : moe_ff_of(mi);
         if (pr[1].slice_layouts || pr[2].slice_layouts) d.widths = padded_widths;
         return d;
     };
