@@ -450,7 +450,7 @@ GgufFile open_shard_impl(const std::string & path, GgufDialect dialect, ShardHin
         if (t.type == GGML_TQT2 && !tqt2_c1) throw std::runtime_error("GGUF TQT2 tensor " + name + " without tqllm.tqt2.code");
         if (t.type == GGML_TQT3 && !tqt3_c1) throw std::runtime_error("GGUF TQT3 tensor " + name + " without tqllm.tqt3.code");
         if (gguf_is_fnt(t.type) && !fnt_c2) throw std::runtime_error("GGUF FNT tensor " + name + " without tqllm.fnt.code");
-        if (t.type >= GGML_FITQ_EXPS && t.type <= GGML_FITQ_PACKEDROW)
+        if (t.type >= GGML_FITQ_EXPS && t.type <= GGML_FITQ2_FQ6)
             throw std::runtime_error("GGUF tensor " + name + ": internal FITQ type " + std::to_string(t.type) +
                                      " is not valid in physical GGUF files");
         t.offset = r.get<uint64_t>();

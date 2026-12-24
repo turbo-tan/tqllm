@@ -71,7 +71,11 @@ enum GgmlType : uint32_t {
     GGML_FITQ_T2 = 351, GGML_FITQ_T2P5 = 352, GGML_FITQ_T3 = 353, GGML_FITQ_T3P5 = 354,
     GGML_FITQ_T4 = 355, GGML_FITQ_T5 = 356, GGML_FITQ_T6 = 357, GGML_FITQ_PLAIN8 = 358,
     GGML_FITQ_INT8ROW = 359, GGML_FITQ_PACKEDROW = 360,
+    // FITQ 2.0 weight formats (361 for expert banks, 362-364 for dense matrices: input-major, F32 s_row, Block-128 A8).
+    GGML_FITQ2_EXPS = 361,
+    GGML_FITQ2_FQ3P5 = 362, GGML_FITQ2_FQ5 = 363, GGML_FITQ2_FQ6 = 364,
 };
+inline bool gguf_is_fitq2(uint32_t t) { return t >= GGML_FITQ2_EXPS && t <= GGML_FITQ2_FQ6; }
 inline bool gguf_fnt_mix(uint32_t t) { return t >= GGML_FNT4X && t <= GGML_FNT7X; }
 inline bool gguf_fnt_g512(uint32_t t) { return (t >= GGML_FNT4G512 && t <= GGML_FNT7G512) || t == GGML_FNT8G512; }
 inline bool gguf_is_fnt(uint32_t t) { return (t >= GGML_FNT4 && t <= GGML_FNT7) || gguf_fnt_mix(t) || gguf_fnt_g512(t); }

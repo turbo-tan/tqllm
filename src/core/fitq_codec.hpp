@@ -53,9 +53,15 @@ std::vector<char> slice_plain8_rows(std::span<const char> raw, std::span<const u
 // payload consumed by WeightFormat::load() and decode_mat_original().
 std::vector<char> pack_matrix_payload(const File & file, const Record & record);
 
-// Decode a dense FitqMat host payload (code 0..7) to original-basis FP32 rows
-// [rows][cols] on the CPU (FORMAT.md section 7.4).
+// Decode a dense FitqMat host payload (FITQ 1.0 codes 0..7 or FITQ 2.0 codes 3/5/8)
+// to original-basis FP32 rows [rows][cols] on the CPU (FORMAT.md section 7.4).
 void decode_mat_original(uint8_t expected_code, std::span<const char> raw, int64_t rows, int64_t cols, float * dst);
+
+// Normative FITQ 2.0 Block-128 A8 matrix-vector product y = W * x on the CPU:
+// rounds x to BF16, applies in_signs + FWHT-128, quantizes each 128-block to symmetric
+// int8 (amax/127), accumulates exact int32 tile dots with centre correction into FP32,
+// scales by unit * s_row_f32, and applies FWHT-128 + out_signs when rot_out == 128.
+void fitq2_a8_block128_matvec(std::span<const char> raw, const float * x, float * y, int64_t rows, int64_t cols);
 
 namespace detail {
 // Shared by the container's full scan and the codec's on-demand checks.
