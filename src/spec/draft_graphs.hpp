@@ -16,6 +16,8 @@ class DraftGraphs {
     size_t (*free_bytes)() = [] { return driver_free_bytes(); };  // both replaced by tests
     cudaError_t (*instantiate)(cudaGraphExec_t *, cudaGraph_t, unsigned long long) = cudaGraphInstantiate;
 
+    GraphAuxStream peer;  // second GPU of a drafter split over two cards: it needs the room too, and its capture ends with ours
+
     void dropped() { full_ = false; }  // the drafter destroyed its graphs: their memory is free again
     bool full() const { return full_; }
 
@@ -23,8 +25,15 @@ class DraftGraphs {
     template <class Map, class Body>
     cudaGraphExec_t get(Map & graphs, const typename Map::key_type & key, cudaStream_t s, Body && body) {
         if (const auto it = graphs.find(key); it != graphs.end()) return it->second;
-        if (full_ || free_bytes() < kMinFree) return nullptr;
-        cudaGraph_t cg = capture_graph(s, body);
+        if (full_ || room() < kMinFree) return nullptr;
+        cudaGraph_t cg = nullptr;
+        try {
+            cg = capture_graph(s, body, &peer, peer.stream ? 1 : 0);
+        } catch (const GraphCaptureError & e) {
+            if (!e.is_oom()) throw;
+            full_ = true;
+            return nullptr;
+        }
         cudaGraphExec_t exec = nullptr;
         const cudaError_t e = instantiate(&exec, cg, 0);
         (void) cudaGraphDestroy(cg);
@@ -45,6 +54,14 @@ class DraftGraphs {
     }
 
   private:
+    size_t room() const {
+        const size_t here = free_bytes();
+        int dev = 0;
+        if (peer.device < 0 || cudaGetDevice(&dev) != cudaSuccess || cudaSetDevice(peer.device) != cudaSuccess) return here;
+        const size_t there = free_bytes();
+        ck(cudaSetDevice(dev));
+        return here < there ? here : there;
+    }
     static void ck(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(std::string("drafter graph: ") + cudaGetErrorString(e)); }
     bool full_ = false;
 };

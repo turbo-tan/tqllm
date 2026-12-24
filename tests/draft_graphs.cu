@@ -49,6 +49,18 @@ int main() {
     check(step(4) && g_built == before && !room.full(), "with less than 256 MiB free nothing is recorded, the step runs");
     g_free = size_t(4) << 30;
     check(step(4) && g_built == before + 1, "with room again the shape is recorded");
+    // out of memory while the step is being recorded, not when the graph is made
+    int calls = 0;
+    const bool ran = [&] {
+        try {
+            room.run(graphs, 5, s, [&] {
+                if (!calls++) throw tqllm::GraphCaptureError(cudaErrorMemoryAllocation, "record");
+                cudaMemsetAsync(d, 5, 1024, s);
+            });
+        } catch (const std::exception & e) { std::printf("threw: %s\n", e.what()); return false; }
+        return cudaStreamSynchronize(s) == cudaSuccess;
+    }();
+    check(ran && calls == 2 && room.full(), "no room while recording: the step runs directly");
     for (auto & kv : graphs) cudaGraphExecDestroy(kv.second);
     cudaFree(d);
     return failures != 0;

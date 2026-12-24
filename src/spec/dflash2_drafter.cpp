@@ -98,6 +98,7 @@ void Dflash2Drafter::realloc_dev(T *& ptr, size_t & cap_elems, size_t need_elems
 }
 
 void Dflash2Drafter::invalidate_graphs() {
+    graph_room_.dropped();
     if (graphs_.empty() && inj_graphs_.empty() && multi_graphs_.empty() && multi_inj_graphs_.empty()) return;
     ck(cudaStreamSynchronize(s_));
     if (tp2_ && tp1_.s) {
@@ -115,7 +116,6 @@ void Dflash2Drafter::invalidate_graphs() {
     inj_graphs_.clear();
     multi_graphs_.clear();
     multi_inj_graphs_.clear();
-    graph_room_.dropped();
 }
 
 Dflash2Drafter::~Dflash2Drafter() {
@@ -477,6 +477,7 @@ bool Dflash2Drafter::enable_tp2(const std::string & path, int dev0, int dev1, cu
     tp2_p2p_ = p2p_uva && (dev0 != dev1);
     tp1_.dev = dev1;
     tp1_.s = s1;
+    graph_room_.peer = {s1, dev1};
     embed_dev_ = std::move(embed_dev);
     head_topk_tp2_ = std::move(head_topk_tp2);
 
