@@ -462,6 +462,9 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
                 e16.run(d15, x15.data(), 1, asgs15.data(), ne, y16a.data());
                 e16.run(d15, x15.data(), 1, asgs15.data(), ne, y16b.data());
                 check(y16a == y16b, "H=1536/1280 16t K-slice/fused execution must be bit-deterministic");
+#if !defined(__x86_64__)
+                check(y1 == y16a, "scalar kernels: 16 threads match one thread bitwise");
+#endif
                 if (ne >= 7) {
                     check(y1 == y16a, "H=1536/1280 fused_idx (ne=7,8,12) matches 1t bitwise");
                 } else {

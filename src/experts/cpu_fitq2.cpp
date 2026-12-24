@@ -742,6 +742,16 @@ void fitq2_reduce_band128_avx2(const float * base, int n_slices, size_t stride, 
 }
 #endif
 
+// K-slices split one row's sum over threads, which moves the last bits with the thread count. The scalar kernels
+// (arm64, MSVC, no AVX2) split by rows only, so any number of threads gives the same bytes as one.
+inline bool fitq2_kslice_ok() noexcept {
+#if defined(__x86_64__) && !defined(_MSC_VER)
+    return cpu_has_avx2();
+#else
+    return false;
+#endif
+}
+
 // Sum `n_slices` K-slice partial 128-row bands in fixed s = 0..n_slices-1 order and apply FITQ 2.0 epilogue.
 inline void fitq2_reduce_finalize_band(const Fitq2SlotView & w, int blk128,
                                        const float * base, int n_slices, size_t stride, float * dst128) noexcept {
@@ -1225,7 +1235,7 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
     const int kslice_max = std::min(eff_threads, 32);
     const int ns_up = fitq2_pick_chunks(h_blks, p_ne, eff_threads, par_hetero, kslice_max);
     const bool use_kslice_up =
-        ns_up > 1 &&
+        fitq2_kslice_ok() && ns_up > 1 &&
         size_t(par_flat) * size_t(ns_up) * size_t(has_gate ? 2u : 1u) <= kMaxKSliceRowSlots;
     if (use_kslice_up) {
         const size_t need_ks = size_t(par_flat) * size_t(ns_up) * size_t(ff);
@@ -1331,7 +1341,7 @@ void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat,
     // (100% linear zero-stride streaming across K-major `w.streams`), falling back to 128-row band split.
     const int ns_dn = fitq2_pick_chunks(f_blks, p_ne, eff_threads, par_hetero, kslice_max);
     const bool use_kslice_dn =
-        ns_dn > 1 && size_t(par_flat) * size_t(ns_dn) <= kMaxKSliceRowSlots;
+        fitq2_kslice_ok() && ns_dn > 1 && size_t(par_flat) * size_t(ns_dn) <= kMaxKSliceRowSlots;
     if (use_kslice_dn) {
         const size_t need_dn = size_t(par_flat) * size_t(ns_dn) * size_t(hidden);
         if (scratch.dn_fp32.size() < need_dn) scratch.dn_fp32.resize(need_dn);
