@@ -42,7 +42,7 @@ void check_nemochonk_split(TpComm & comm, const GgufFile & g, const NemoChonkCon
     for (int v : {cfg.n_layer, cfg.hidden, cfg.hc_mult, cfg.n_head, cfg.n_kv_head, cfg.head_dim,
                   cfg.idx_n_head, cfg.idx_head_dim, cfg.idx_top_k, cfg.gdp_n_head, cfg.gdp_dk, cfg.gdp_dv,
                   cfg.gdp_conv_k, cfg.gdp_r, cfg.n_expert, cfg.n_expert_used, cfg.n_expert_shared,
-                  cfg.moe_latent_dim, cfg.ff_dense_default, cfg.ff_exp_default, cfg.vocab,
+                  cfg.moe_latent_dim, cfg.ff_dense_default, cfg.ff_exp_default, cfg.ff_shared, cfg.mtp_ff_exp, cfg.vocab,
                   cfg.expert_weights_norm ? 1 : 0, cfg.router_bias_on_logits ? 1 : 0,
                   cfg.gdp_v_hr_order ? 1 : 0, cfg.gdp_beta_hr_order ? 1 : 0,
                   cfg.mtp_blk_layout ? 1 : 0,

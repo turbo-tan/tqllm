@@ -304,6 +304,11 @@ struct NemoChonkLayer {
 
     // Optional unbanked FP32 routed experts (tiny synthetic parity fixtures only): [0]=up, [1]=down
     std::array<Mat, 2> float_experts{};
+    // Shared A8 input-activation bitmasks (enabled when >=2 sibling matrices share a8_input_key):
+    //   GDP mixer_a8_share: bits 0..5 = wq, wk, wv, wg, w_alpha, w_beta
+    //   DSA mixer_a8_share: bits 0..4 = wq, wk, wv, idx_wk, idx_proj
+    uint8_t mixer_a8_share = 0;
+    bool moe_pre_a8_share = false;
 };
 
 struct NemoChonkGdpState {
@@ -695,6 +700,11 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     cudaStream_t bank_miss_stream = nullptr;
     std::unique_ptr<HostTierCpuExec> cpu_exec;
     std::vector<size_t> moe_slot_bytes;       // the widest expert: host tier block, staging and scratch slot; 0: no bank
+    std::vector<int> moe_ff;                  // per local MoE layer routed intermediate width F
+    int moe_ff_of(int mi) const noexcept {
+        return (mi >= 0 && size_t(mi) < moe_ff.size() && moe_ff[size_t(mi)] > 0)
+                   ? moe_ff[size_t(mi)] : cfg.ff_exp_default;
+    }
     std::vector<LayerBankBytes> moe_bank;     // what the layer's bank takes in VRAM
     size_t moe_bank_bytes(int mi, int slots) const {
         if (mi < 0 || size_t(mi) >= moe_slot_bytes.size() || !moe_slot_bytes[size_t(mi)]) return 0;
@@ -837,6 +847,16 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     uint8_t * nvfp4_xcodes = nullptr;
     uint8_t * nvfp4_xscales = nullptr;
     float * nvfp4_xrow = nullptr;
+    void * a8_dense_ws = nullptr;             // unified A8 workspace (aliases [a8_exp_extra_ws | a8_exp_act_ws])
+    size_t a8_dense_ws_bytes = 0;
+    void * a8_shared_act_buf = nullptr;       // shared A8Act buffer (reused sequentially by mixer/pre and routed experts)
+    size_t a8_shared_act_bytes = 0;
+    std::vector<Mat> moe_a8_in_desc;          // [n_local_moe] optional shared A8 input descriptor (gate_input)
+    std::vector<uint8_t> moe_is_a8;           // [n_local_moe] 1 when both routed up and down use has_expert_a8()
+    void * a8_exp_act_ws = nullptr;           // non-owning slice of a8_dense_ws for expert A8Act ws
+    size_t a8_exp_act_ws_bytes = 0;
+    void * a8_exp_extra_ws = nullptr;         // non-owning slice of a8_dense_ws for expert A8 partials/tiles ws
+    size_t a8_exp_extra_ws_bytes = 0;
     size_t dense_requant_count = 0;
     uint64_t dense_requant_src_bytes = 0;
     uint64_t dense_requant_dst_bytes = 0;
@@ -928,7 +948,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
 
     // Forward helpers
     static bool expert_gemm_eligible(uint32_t type, const WeightFormat * fmt) noexcept {
-        return fmt && (type == GGML_MXFP4 || type == GGML_X3 || fmt->expert_kernel_id() >= 0);
+        return fmt && (type == GGML_MXFP4 || type == GGML_X3 || fmt->expert_kernel_id() >= 0 || fmt->has_expert_a8());
     }
     // In the unit of host_tier_total_experts_b, which it is compared with: every expert at the widest one's size.
     uint64_t current_vram_bank_bytes() const {
@@ -959,11 +979,23 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     }
     void require_usable() const;
     void validate(const uint32_t * ids, uint32_t pos, size_t n) const;
+    static void * a8_ws_or_null(void * base, size_t cap, size_t need) noexcept {
+        return (base && need <= cap) ? base : nullptr;
+    }
     bool mat_wants_half(const Mat & m, int n) const;
     bool dsa_wants_half(const NemoChonkLayer & w, int n) const;
+    bool prepare_shared_a8(const Mat & anchor, const float * x_f32, int n, A8Act & out);
+    bool prepare_shared_a8(const Mat * const * ms, int count, uint8_t mask, const float * x_f32, int n, A8Act & out);
     void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
                  bool allow_i8 = true, bool reuse_i8_x = false, bool reuse_bf16_x = false,
-                 const tqllm_cuda::Int8SplitDesc * splits = nullptr, bool * split_done = nullptr);
+                 const tqllm_cuda::Int8SplitDesc * splits = nullptr, bool * split_done = nullptr,
+                 const A8Act * shared_a8 = nullptr);
+    void project(const Mat & w, const float * input_f32, const __half * input_h, float * output, int n,
+                 const A8Act * shared_a8) {
+        project(w, input_f32, input_h, output, n, true, false, false, nullptr, nullptr, shared_a8);
+    }
+    void project_moe_pre(const NemoChonkLayer & w, const float * x_in, const __half * x_h, int n,
+                         const float *& rl_p, const float *& lat_p, bool allow_bf16_reuse = false);
     void project_head_rows(const float * x_in, const __half * x_h, float * out, int n);
     void run_gdp_layer(const NemoChonkLayer & w, int n, const __half * x_h, bool save_verify);
     void run_dsa_layer(const NemoChonkLayer & w, int pos, int n, const __half * x_h,
@@ -972,19 +1004,25 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     void run_mixer(const NemoChonkLayer & w, int pos, int n, bool save_verify,
                    const int * d_pos = nullptr, const NemoChonkDsaGraphPlan * dsa_plan = nullptr);
     void run_2mat_ffn(const Mat & up, const Mat & down, float * out, int n, const __half * x_h);
-    void project_2mat_experts(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
-                              int n, int topk, __nv_bfloat16 * out_b);
-    void project_2mat_experts_gemm(const Mat & u, const Mat & d, const __half * xh, const int * slot_ids,
-                                   int n, int topk, int n_slots, __nv_bfloat16 * out_b,
-                                   const int * host_counts = nullptr);
-    void project_2mat_experts_dedup(const Mat & u, const Mat & d, const __half * xh,
+    void finalize_a8_workspaces(const std::vector<const WeightFormat *> & exp_fmts);
+    void project_2mat_experts_a8(int mi, const Mat & u, const Mat & d, const float * lat_p,
+                                 const A8ExpertRoutes & routes, int act_rows, __nv_bfloat16 * out_b,
+                                 const A8Act * pre_shared = nullptr, const int * host_counts = nullptr);
+    void project_2mat_experts(int mi, const Mat & u, const Mat & d, const float * lat_p, const __half * xh,
+                              const int * slot_ids, int n, int topk, __nv_bfloat16 * out_b,
+                              const A8Act * pre_shared = nullptr);
+    void project_2mat_experts_gemm(int mi, const Mat & u, const Mat & d, const float * lat_p, const __half * xh,
+                                   const int * slot_ids, int n, int topk, int n_slots, __nv_bfloat16 * out_b,
+                                   const int * host_counts = nullptr, const A8Act * pre_shared = nullptr);
+    void project_2mat_experts_dedup(int mi, const Mat & u, const Mat & d, const float * lat_p, const __half * xh,
                                     const std::vector<int> & slot_ids, const std::vector<int> & asg_ids,
                                     int topk, int * h_gu, int * h_dn, int * h_slots, int * h_asg,
-                                    __nv_bfloat16 * out_b, int dmap_off = 0);
+                                    __nv_bfloat16 * out_b, int dmap_off = 0, const A8Act * pre_shared = nullptr);
     bool try_activate_full_bank(int mi);
     bool all_local_moe_full_resident(std::vector<uint64_t> * bank_gens_out = nullptr);
-    void run_full_bank_experts(int mi, int n);
-    bool run_cpu_lane_misses(int mi, int n, const std::vector<int> & host_ids, bool save_verify, bool is_prefill);
+    void run_full_bank_experts(int mi, int n, const float * lat_p, const A8Act * pre_shared = nullptr);
+    bool run_cpu_lane_misses(int mi, int n, const float * lat_p, const std::vector<int> & host_ids,
+                             bool save_verify, bool is_prefill, const A8Act * pre_shared = nullptr);
     void flush_deferred_async_promotes(bool committed_only = false, int max_promotes = 0);
     bool scan_super_moe(bool & local_has_partial, size_t * unbuilt_bank_b = nullptr) const;
     bool prompt_wants_super_window(int total) const;

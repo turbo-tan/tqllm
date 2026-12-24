@@ -247,7 +247,7 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
     }
     if (any_bf16 && eff_type == GGML_BF16 && t.ne.size() >= 2) *any_bf16 = true;
     const bool is_float = (eff_type == GGML_F32 || eff_type == GGML_BF16 || eff_type == GGML_F16);
-    if (!is_float && t.ne.size() >= 2 && t.ne[0] > 0) {
+    if (!is_float && !gguf_is_fitq2(eff_type) && t.ne.size() >= 2 && t.ne[0] > 0) {
         uint64_t elems = 1;
         for (uint64_t d : t.ne) elems *= d;
         const bool direct_i8 = (eff_type == GGML_X3 || eff_type == GGML_IQ4_XS);
@@ -266,6 +266,47 @@ inline uint64_t nemochonk_dense_vram_bytes(const GgufFile & g, const std::string
         }
     }
     return b;
+}
+
+inline uint64_t nemochonk_fitq2_scratch_bytes(const GgufFile & g, const NemoChonkConfig & cfg, uint64_t C) {
+    bool any_dense = false, any_exp = false;
+    auto align16 = [](uint64_t n) noexcept { return (n + 15u) & ~uint64_t(15u); };
+    auto act_b = [&](uint64_t cols, uint64_t cap) -> uint64_t {
+        if (cols == 0 || (cols % 128u) != 0 || cap == 0) return 0u;
+        const uint64_t nb = cols / 128u;
+        return align16(cap * cols) + align16(cap * nb * 4u) + align16(cap * nb * 4u);
+    };
+    const std::string out_name = nemochonk_tensor_name(cfg, -1, NemoChonkRole::Output);
+    const std::string emb_name = nemochonk_tensor_name(cfg, -1, NemoChonkRole::TokenEmbd);
+    uint64_t dense_ws = 0;
+    for (const auto & kv : g.tensors) {
+        const auto & t = kv.second;
+        if (!gguf_is_fitq2(t.type)) continue;
+        if (t.type == GGML_FITQ2_EXPS) {
+            any_exp = true;
+        } else if (kv.first != emb_name && t.ne.size() == 2 && t.ne[0] > 0 && t.ne[1] > 0) {
+            any_dense = true;
+            const uint64_t c = t.ne[0], r = t.ne[1];
+            const uint64_t lim = (kv.first == out_name) ? 8u : C;
+            const uint64_t max_cap = std::clamp<uint64_t>((uint64_t(48) << 20) / (r * 4u), 32u, 512u) & ~uint64_t(31u);
+            const uint64_t cap = std::min(lim, max_cap);
+            const uint64_t splits8 = (r > 8192u) ? 1u : (c >= 4096u ? (r <= 2048u ? 8u : 4u) : (c >= 2048u ? 2u : 1u));
+            const uint64_t ws_n = act_b(c, cap) + align16(cap * r * 4u) + 16u;
+            const uint64_t n8 = std::min<uint64_t>(lim, 8u);
+            const uint64_t ws_8 = act_b(c, n8) + align16(n8 * r * splits8 * 4u) + 16u;
+            dense_ws = std::max({dense_ws, ws_n, ws_8});
+        }
+    }
+    if (!any_dense && !any_exp) return 0u;
+    const uint64_t H = uint64_t(cfg.hidden);
+    const uint64_t L = uint64_t(cfg.moe_latent_dim);
+    const uint64_t K = uint64_t(std::max(1, cfg.n_expert_used));
+    const uint64_t F_exp = uint64_t(std::max(1, cfg.max_ff_exp()));
+    // Matches unified a8_dense_ws (shared with a8_exp_extra_ws + a8_exp_act_ws) + shared a8_shared_act_buf.
+    const uint64_t exp_extra = any_exp ? (uint64_t(16) * K * std::max(L, F_exp) * 4u) : 0u;
+    const uint64_t exp_act = any_exp ? act_b(std::max(L, F_exp), C * K) : 0u;
+    const uint64_t shared_b = std::max(any_dense ? act_b(H, C) : 0u, any_exp ? act_b(L, C) : 0u);
+    return std::max(dense_ws, align16(exp_extra) + exp_act) + shared_b;
 }
 
 inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonkConfig & cfg, uint32_t context,
@@ -446,7 +487,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
     const uint64_t H = uint64_t(cfg.hidden);
     const uint64_t L = uint64_t(cfg.moe_latent_dim);
     const uint64_t K = uint64_t(std::max(1, cfg.n_expert_used));
-    const uint64_t F_max = uint64_t(std::max({1, cfg.ff_dense_default, cfg.ff_exp_default}));
+    const uint64_t F_exp_max = uint64_t(std::max(1, cfg.max_ff_exp()));
+    const uint64_t F_max = uint64_t(cfg.max_ff());
     const uint64_t qd_gdp = uint64_t(cfg.gdp_n_head) * uint64_t(cfg.gdp_dk);
     const uint64_t gdp_fused_w = qd_gdp + uint64_t(cfg.gdp_r) * (qd_gdp + uint64_t(cfg.gdp_inner)) +
                                  uint64_t(cfg.gdp_inner) + uint64_t(cfg.gdp_n_head) * uint64_t(1 + cfg.gdp_r);
@@ -457,7 +499,7 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
                                   uint64_t(cfg.idx_n_head + 2) * uint64_t(cfg.idx_head_dim)) * 4u;
     const uint64_t idx_scr = std::min<uint64_t>(C, 32u) * uint64_t(context) * 4u;
     const uint64_t layer_union = std::max({C * F_max * 4u, C * gdp_fused_w * 4u,
-                                           C * K * uint64_t(std::max(1, cfg.ff_exp_default)) * 2u});
+                                           C * K * F_exp_max * 2u});
     const uint64_t max_in_cols = std::max(2u * H, F_max);
     const uint64_t in_conv_b = C * max_in_cols * (any_bf16_dense ? 4u : 2u);
     const uint64_t core_scr = C * (8u * H + 2u * L + uint64_t(cfg.n_expert) + K) * 4u +
@@ -469,7 +511,8 @@ inline NemoChonkVramPlan nemochonk_plan_vram(const GgufFile & g, const NemoChonk
                                     : 0u;
         i8_scr = max_i8_w_b + C * max_in_cols + (uint64_t(32) << 20) + slab_b;
     }
-    plan.scratch_per_rank_bytes = core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b + i8_scr;
+    const uint64_t fitq2_scr = nemochonk_fitq2_scratch_bytes(g, cfg, C);
+    plan.scratch_per_rank_bytes = core_scr + std::max(gdp_scr, dsa_scr) + idx_scr + layer_union + max_dq_b + i8_scr + fitq2_scr;
     return plan;
 }
 
@@ -1027,7 +1070,7 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
             t.ne.size() != 2) {
             continue;
         }
-        if (t.type == GGML_NVFP4G) continue;  // runs on its own kernels, no dequant_half (as in nemochonk_dense_vram_bytes)
+        if (t.type == GGML_NVFP4G || gguf_is_fitq2(t.type)) continue;  // native kernels, no dequant_half (as in nemochonk_dense_vram_bytes)
         if (t.type != GGML_BF16 && t.type != GGML_F16 && t.type != GGML_F32) {
             any_quant_dense = true;
             max_dq_elems = std::max(max_dq_elems, t.ne[0] * t.ne[1]);
@@ -1059,12 +1102,14 @@ inline NemoChonkBudgetPlan nemochonk_plan_budget(const GgufFile & g, const NemoC
         const uint64_t L = uint64_t(cfg.moe_latent_dim);
         const uint64_t K = uint64_t(cfg.n_expert_used);
         const uint64_t E = uint64_t(cfg.n_expert);
-        const uint64_t F_max = uint64_t(std::max({1, cfg.ff_dense_default, cfg.ff_exp_default}));
+        const uint64_t F_exp_max = uint64_t(std::max(1, cfg.max_ff_exp()));
+        const uint64_t F_max = uint64_t(cfg.max_ff());
 
         uint64_t scratch = (W * uint64_t(cfg.hc_mult) + 2u * C) * H * 4u + 8u * uint64_t(cfg.vocab) * 4u;
         scratch += C * std::max({F_max, uint64_t(cfg.n_head * cfg.head_dim), 2u * H}) * 4u;  // input_half + input_bf16
-        scratch += std::max(C * F_max * 4u, C * K * uint64_t(std::max(1, cfg.ff_exp_default)) * 2u);  // layer_scratch
+        scratch += std::max(C * F_max * 4u, C * K * F_exp_max * 2u);  // layer_scratch
         if (any_quant_dense) scratch += max_dq_elems * 2u;
+        scratch += nemochonk_fitq2_scratch_bytes(g, cfg, C);
 
         uint64_t gdp_mixer_b = 0;
         const int n_gdp = cfg.n_gdp_layers();
