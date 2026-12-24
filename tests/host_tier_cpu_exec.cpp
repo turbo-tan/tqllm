@@ -1721,6 +1721,73 @@ void test_clamped_relu_sqr_fused_multithread() {
     }
 }
 
+void test_hetero_desc_ff_and_speed_keys() {
+    // Heterogeneous desc.ff < F_max on X3 2-matrix ClampedReluSqr + HostTierSpeeds _f<ff> cache-key separation.
+    constexpr int H = 256, F_max = 512, F_pruned = 256, kh = 4;
+    auto x3_mat_bytes = [&](int rows, int cols) {
+        return size_t(rows / 16) * size_t(cols / 16) * size_t(8 * kh) * 2u + (size_t(rows) + size_t(cols)) * 2u;
+    };
+    const size_t up_p = x3_mat_bytes(F_pruned, H), dn_p = x3_mat_bytes(H, F_pruned);
+    const size_t up_f = x3_mat_bytes(F_max, H), dn_f = x3_mat_bytes(H, F_max);
+    HostTierCpuLayerDesc dp{};
+    dp.up_type = GGML_X3;
+    dp.down_type = GGML_X3;
+    dp.piece[2] = up_p;
+    dp.piece[4] = dn_p;
+    dp.activation = HostTierMoeAct::ClampedReluSqr;
+    dp.relu_clamp = 16.0f;
+    dp.ff = F_pruned;
+    HostTierCpuLayerDesc df = dp;
+    df.piece[2] = up_f;
+    df.piece[4] = dn_f;
+    df.ff = F_max;
+    check(HostTierCpuExec::supports_layer(dp, H, F_max), "X3 supports pruned desc.ff < F_max");
+    HostTierCpuLayerDesc dneg = dp;
+    dneg.ff = -128;
+    check(!HostTierCpuExec::supports_layer(dneg, H, F_max), "supports_layer rejects negative desc.ff");
+
+    // Same executor instance runs pruned layer and matches dedicated F_pruned executor bit-for-bit.
+    std::vector<char> blk(up_p + dn_p, 0);
+    auto seed_x3 = [&](char * dst, size_t bytes, int rows, int cols) {
+        cpu::X3BodyView v;
+        check(cpu::x3_body_parse(dst, bytes, rows, cols, v), "seed_x3 parse");
+        const size_t tb = x3_trellis_bytes(v.rows, v.cols, uint32_t(8 * v.kh));
+        auto * t = reinterpret_cast<uint8_t *>(const_cast<uint16_t *>(v.trellis));
+        for (size_t i = 0; i < tb; ++i) t[i] = uint8_t((i * 131u + 17u) & 0xffu);
+        const uint16_t hp = 0x3800u, hn = 0xB800u;
+        auto * sc = reinterpret_cast<uint8_t *>(const_cast<uint16_t *>(v.suh));
+        for (size_t i = 0; i < size_t(rows + cols); ++i) std::memcpy(sc + i * 2u, (i & 1u) ? &hn : &hp, 2u);
+    };
+    seed_x3(blk.data(), up_p, F_pruned, H);
+    seed_x3(blk.data() + up_p, dn_p, H, F_pruned);
+    std::vector<float> x(size_t(H), 0.1f);
+    HostTierCpuAssignment asg{0, 0, 0, blk.data()};
+    HostTierCpuExec exec_big(H, F_max, 4), exec_ref(H, F_pruned, 1);
+    std::vector<uint16_t> y_big(size_t(H), 0), y_ref(size_t(H), 0x5555u);
+    exec_big.run(dp, x.data(), 1, &asg, 1, y_big.data());
+    exec_ref.run(dp, x.data(), 1, &asg, 1, y_ref.data());
+    check(y_big == y_ref, "X3 pruned desc.ff on F_max executor matches dedicated F_pruned executor");
+
+    // HostTierSpeeds separates cache keys by _f<ff> (persists distinct entries for F=256 and F=512).
+    const auto tmp = std::filesystem::temp_directory_path() / "tqllm_test_hetero_ff_speeds";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    SpeedStore store(tmp, "test-gpu", 4);
+    const auto sp = host_tier_speeds(store, &exec_big, {dp, df}, {1, 1}, {up_p + dn_p, up_f + dn_f},
+                                     "", [] { return 20.0; });
+    check(sp.eligible == 2 && sp.cost[0].valid() && sp.cost[1].valid(),
+          "host_tier_speeds calibrates both heterogeneous desc.ff layers");
+    store.save();
+    std::string contents;
+    for (const auto & entry : std::filesystem::directory_iterator(tmp)) {
+        std::ifstream f(entry.path());
+        contents.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    }
+    std::filesystem::remove_all(tmp);
+    check(contents.find("_f256 ") != std::string::npos && contents.find("_f512 ") != std::string::npos,
+          "SpeedStore persists distinct _f256 and _f512 class keys");
+}
+
 }  // namespace
 
 int main() try {
@@ -1742,6 +1809,7 @@ int main() try {
     test_x3_padded_mixed_widths();
     test_iq2xxs_clamped_relu_sqr_fused_q8();
     test_clamped_relu_sqr_fused_multithread();
+    test_hetero_desc_ff_and_speed_keys();
     std::puts("host_tier_cpu_exec: ok");
     return 0;
 } catch (const std::exception & e) {

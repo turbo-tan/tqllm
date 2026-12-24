@@ -30,6 +30,7 @@ std::string class_name(const HostTierCpuLayerDesc & d) {
                   unsigned(d.activation), unsigned(d.down_col_major), clamp_bits, d.piece[0], d.piece[1], d.piece[2], d.piece[3],
                   d.piece[4], d.piece[5]);
     std::string s = name;
+    if (d.ff > 0) s += "_f" + std::to_string(d.ff);
     if (d.widths.any())  // padded slots: the experts' widths count, not the slot size alone
         for (const auto & w : d.widths.up_down) s += '_' + std::to_string(w[0]) + '.' + std::to_string(w[1]);
     return s;

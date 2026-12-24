@@ -388,6 +388,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         d.activation = HostTierMoeAct::ClampedReluSqr;
         d.relu_clamp = cfg.relu_clamp;
         d.down_col_major = down_col_major;
+        d.ff = moe_ff_of(mi);
         if (pr[1].slice_layouts || pr[2].slice_layouts) d.widths = padded_widths;
         return d;
     };
@@ -398,9 +399,9 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         return pr_d.type == GGML_MXFP4 && pr_d.aux_stride > 0 && (pr_d.rows & 31) == 0 && (pr_d.cols & 31) == 0;
     };
     auto layer_col_down_eligible = [&](int mi) -> bool {
-        if (cpu_threads <= 0 || !layer_mxfp4_col_layout(mi) || moe_ff_of(mi) != max_ff_exp) return false;
+        if (cpu_threads <= 0 || !layer_mxfp4_col_layout(mi)) return false;
         return HostTierCpuExec::supports_layer(make_cpu_desc(mi, /*down_col_major=*/true),
-                                               cfg.moe_latent_dim, max_ff_exp);
+                                               cfg.moe_latent_dim, moe_ff_of(mi));
     };
     bool want_col_down = false;
     bool all_col_down = true;
@@ -856,23 +857,25 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
         }
     }
 
-    // Optional CPU-lane expert executor (runs cold MXFP4/K/IQ/X3 experts from pinned RAM with ClampedReluSqr)
+    // Optional CPU-lane expert executor (runs cold FITQ2/MXFP4/K/IQ/X3 experts from pinned RAM with ClampedReluSqr)
     moe_cpu_desc.assign(size_t(n_local_moe), HostTierCpuLayerDesc{});
     moe_cpu_cost.assign(size_t(n_local_moe), HostTierCpuTiming{});
     moe_cpu_eligible.assign(size_t(n_local_moe), 0);
     if (host_tier && cpu_threads > 0) {
         int n_cpu = 0;
+        int cpu_max_ff = 0;
         for (int mi = 0; mi < n_local_moe; ++mi) {
-            if (!slot_bytes[size_t(mi)] || moe_ff_of(mi) != max_ff_exp ||
+            if (!slot_bytes[size_t(mi)] ||
                 (plan.slots[size_t(mi)] >= cfg.n_expert && floor_plan.slots[size_t(mi)] >= cfg.n_expert)) continue;
             const HostTierCpuLayerDesc d = make_cpu_desc(mi, (*projs)[size_t(mi)][2].down_col_major);
-            if (HostTierCpuExec::supports_layer(d, cfg.moe_latent_dim, max_ff_exp)) {
+            if (HostTierCpuExec::supports_layer(d, cfg.moe_latent_dim, moe_ff_of(mi))) {
                 moe_cpu_desc[size_t(mi)] = d;
                 moe_cpu_eligible[size_t(mi)] = 1;
+                cpu_max_ff = std::max(cpu_max_ff, moe_ff_of(mi));
                 ++n_cpu;
             }
         }
-        if (n_cpu > 0 && cpu_pf_max_asg > 0) {
+        if (n_cpu > 0 && cpu_max_ff > 0 && cpu_pf_max_asg > 0) {
             const size_t small_tok = size_t(std::min(chunk, kNemoChonkCpuSmallMax));
             const size_t L = size_t(cfg.moe_latent_dim);
             pinned_cpu_x = alloc_host<__half>(size_t(pf_chunk) * L);
@@ -881,7 +884,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             cpu_out_dev_b = alloc<__nv_bfloat16>(cpu_pf_max_asg * L);
             cpu_asg_dev_ids = alloc<int>(cpu_pf_max_asg);
             cpu_x_f32.resize(small_tok * L);
-            cpu_exec = std::make_unique<HostTierCpuExec>(cfg.moe_latent_dim, max_ff_exp, cpu_threads);
+            cpu_exec = std::make_unique<HostTierCpuExec>(cfg.moe_latent_dim, cpu_max_ff, cpu_threads);
         }
     }
 
