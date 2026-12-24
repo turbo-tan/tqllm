@@ -51,7 +51,7 @@ struct Qwen4::Impl {
     int qsa_min = kQwen4QsaFrom;
     int kv_reserve = 0;
     bool exact = false;
-    KvTier kv_tier = KvTier::Bf16;
+    KvTier kv_tier = tqllm::debug_on("q4_kv_int8") ? KvTier::Int8 : KvTier::Bf16;
     uint64_t epoch = 0, epochs = 0, revision = 0; int tap_layer = -1;
     std::function<void(int, const char*, const mx::array&)> stage_tap;
     bool profiling = false, stage_profiling = false, capture_prefix = false, no_eval = false, dflash_capture = true;
@@ -834,6 +834,7 @@ struct Qwen4::Impl {
         const int m = x.shape(0), qdim = heads * 2 * hd, kdim = kvheads * hd;
         mx::array all(0.0f), q(0.0f), k16(0.0f), v16(0.0f), gate(0.0f);
         const int need = c.kv_len + m, start = c.kv_len;
+        const bool kv_i8 = (kv_tier == KvTier::Int8 && hd == 256);
         const bool use_fused = hd == 256 && (rot & 1) == 0 && l.attn_q_norm && l.attn_k_norm;
         const int kQsaPfFrom = exact ? qsa_pf_exact_from() : (kQsaPick * kQsaBlock);
         const bool will_use_qsa_pf = use_fused && m >= 256 && l.qsa && qsa_min != 0 &&
@@ -849,7 +850,7 @@ struct Qwen4::Impl {
                                 : mx::array(&offset, {1}, mx::int32);
             auto prepped = qwen4_attn_prep(all, *l.attn_q_norm, *l.attn_k_norm, pos_arr, tree.has_value(),
                                            heads, kvheads, hd, rot, theta, eps,
-                                           will_use_qsa_pf ? (use_coop8 ? 1 : 2) : 0);
+                                           will_use_qsa_pf ? (use_coop8 ? 1 : 2) : 0, kv_i8);
             q = std::move(prepped[0]);
             k16 = std::move(prepped[1]);
             v16 = std::move(prepped[2]);
@@ -883,37 +884,45 @@ struct Qwen4::Impl {
             v = bf(v);
             k16 = mx::astype(k, mx::bfloat16);
             v16 = mx::astype(v, mx::bfloat16);
+            if (kv_i8) { k16 = qwen4_pack_kv_int8(k16); v16 = qwen4_pack_kv_int8(v16); }
         }
 
         auto& kb = kv_keys[size_t(layer)];
         auto& vb = kv_values[size_t(layer)];
-        if (!kb || kb->shape(2) < need || kb->dtype() != mx::bfloat16) {
-            const int cap = kv_capacity(kb && kb->dtype() == mx::bfloat16 ? kb->shape(2) : 0, need, kv_reserve, context, kAttentionSegment);
-            auto nk = mx::zeros({1, kvheads, cap, hd}, mx::bfloat16);
-            auto nv = mx::zeros({1, kvheads, cap, hd}, mx::bfloat16);
-            if (kb && c.kv_len > 0) {
-                nk = mx::slice_update(nk, mx::slice(*kb, {0, 0, 0, 0}, {1, kvheads, c.kv_len, hd}), {0, 0, 0, 0}, {1, kvheads, c.kv_len, hd});
-                nv = mx::slice_update(nv, mx::slice(*vb, {0, 0, 0, 0}, {1, kvheads, c.kv_len, hd}), {0, 0, 0, 0}, {1, kvheads, c.kv_len, hd});
+        const mx::Dtype kv_dt = kv_i8 ? mx::uint8 : mx::bfloat16;
+        const int kv_w = kv_i8 ? 272 : hd;
+        if (!kb || kb->shape(2) < need || kb->dtype() != kv_dt || kb->shape(3) != kv_w) {
+            const int cap = kv_capacity(kb && kb->dtype() == kv_dt && kb->shape(3) == kv_w ? kb->shape(2) : 0, need, kv_reserve, context, kAttentionSegment);
+            auto nk = mx::zeros({1, kvheads, cap, kv_w}, kv_dt);
+            auto nv = mx::zeros({1, kvheads, cap, kv_w}, kv_dt);
+            if (kb && c.kv_len > 0 && kb->dtype() == kv_dt && kb->shape(3) == kv_w) {
+                nk = mx::slice_update(nk, mx::slice(*kb, {0, 0, 0, 0}, {1, kvheads, c.kv_len, kv_w}), {0, 0, 0, 0}, {1, kvheads, c.kv_len, kv_w});
+                nv = mx::slice_update(nv, mx::slice(*vb, {0, 0, 0, 0}, {1, kvheads, c.kv_len, kv_w}), {0, 0, 0, 0}, {1, kvheads, c.kv_len, kv_w});
             }
             kb = nk;
             vb = nv;
         }
-        kb = mx::slice_update(*kb, k16, {0, 0, c.kv_len, 0}, {1, kvheads, need, hd});
-        vb = mx::slice_update(*vb, v16, {0, 0, c.kv_len, 0}, {1, kvheads, need, hd});
+        kb = mx::slice_update(*kb, k16, {0, 0, c.kv_len, 0}, {1, kvheads, need, kv_w});
+        vb = mx::slice_update(*vb, v16, {0, 0, c.kv_len, 0}, {1, kvheads, need, kv_w});
         c.kv_len = need;
 
         const auto qrows = qsa_rows(layer, &x, c, need, m, kb->shape(2));
         const bool dense_fast = m <= 16 && !exact && (!qrows || (need - 16) < qrows->from);
         const bool qsa_pf = m >= 256 && qrows && need > (exact ? qsa_pf_exact_from() : (kQsaPick * kQsaBlock)), qsa_pf_ref = qsa_pf && qsa_pf_reference_on();
+        const bool qsa_pf_native_i8 = qsa_pf && !qsa_pf_ref && qsa_pf_pair_on() && q.ndim() == 5 && q.dtype() == mx::bfloat16 && m5_matrix_unit() && heads == kvheads * 8;
+        auto kd_buf = (kv_i8 && !qsa_pf_native_i8) ? qwen4_dequant_kv_int8(*kb, need) : *kb;
+        auto vd_buf = (kv_i8 && !qsa_pf_native_i8) ? qwen4_dequant_kv_int8(*vb, need) : *vb;
+        const mx::array& ka = (kv_i8 && !qsa_pf_native_i8) ? kd_buf : *kb;
+        const mx::array& va = (kv_i8 && !qsa_pf_native_i8) ? vd_buf : *vb;
         auto out = dense_fast
-                 ? decode_attention_bf16(q, *kb, *vb, 1.0f / std::sqrt(float(hd)), need,
+                 ? decode_attention_bf16(q, ka, va, 1.0f / std::sqrt(float(hd)), need,
                                          tree ? &tree->visible : nullptr,
                                          tree ? &tree->host_parents : nullptr)
                  : (qsa_pf
-                    ? (qsa_pf_ref ? prefill_attention_qsa_ref(q, *kb, *vb, 1.0f / std::sqrt(float(hd)), need, *qrows, start)
-                                  : prefill_attention_qsa_kernels(q, *kb, *vb, 1.0f / std::sqrt(float(hd)), need, *qrows, start,
+                    ? (qsa_pf_ref ? prefill_attention_qsa_ref(q, ka, va, 1.0f / std::sqrt(float(hd)), need, *qrows, start)
+                                  : prefill_attention_qsa_kernels(q, ka, va, 1.0f / std::sqrt(float(hd)), need, *qrows, start,
                                                                   will_use_qsa_pf, use_coop8 ? 1 : 0, false))
-                    : causal_attention_rows(q, *kb, *vb, 1.0f / std::sqrt(float(hd)), need,
+                    : causal_attention_rows(q, ka, va, 1.0f / std::sqrt(float(hd)), need,
                                             tree ? &tree->visible : nullptr,
                                             tree ? &tree->host_parents : nullptr,
                                             capture_prefix, qrows ? &*qrows : nullptr, exact));
@@ -1133,7 +1142,8 @@ struct Qwen4::Impl {
     bool can_defer_gdn() const {
         static const bool env_stages = tqllm::debug_on("stageprof");
         const auto* q4d_v = tqllm::debug_value("q4_metal_decode");
-        return metal_decode != nullptr && (!q4d_v || *q4d_v != "0") && !mtp && !stage_tap && !stage_profiling && !env_stages && kv_tier == KvTier::Bf16;
+        return metal_decode != nullptr && (!q4d_v || *q4d_v != "0") && !mtp && !stage_tap && !stage_profiling && !env_stages &&
+               (kv_tier == KvTier::Bf16 || (kv_tier == KvTier::Int8 && hd == 256));
     }
 
     std::vector<mx::array> op_roots(const mx::array& lg) const { std::vector<mx::array> r{lg}; for (int l = 0; l < layers; ++l) for (const auto* o : {&caches[size_t(l)].conv, &caches[size_t(l)].state, &caches[size_t(l)].ple_conv, &kv_keys[size_t(l)], &kv_values[size_t(l)]}) if (*o) r.push_back(**o); return r; }
@@ -1177,10 +1187,11 @@ struct Qwen4::Impl {
         };
 
         const auto* q4d_v = tqllm::debug_value("q4_metal_decode");
-        if ((!q4d_v || *q4d_v != "0") && !pf32 && !mtp && !st_prof && !stage_tap && n >= 1 && n <= 16 && kv_tier == KvTier::Bf16) {
+        const bool kv_ok = kv_tier == KvTier::Bf16 || (kv_tier == KvTier::Int8 && hd == 256);
+        if ((!q4d_v || *q4d_v != "0") && !pf32 && !mtp && !st_prof && !stage_tap && n >= 1 && n <= 16 && kv_ok) {
             const int ple_l = ple ? ple->layer : -1;
             Q4DecodeBridgeConfig cfg{layers, hidden, hc, hc_low, heads, kvheads, hd, rot, theta, eps, kh, vh, dk, dv,
-                                     conv, experts, topk, expert_ff, shared_ff, vocab, &out_hc_norm, &out_hc_down, &out_hc_up, &lm_head, &dflash_layers, &lw, exact};
+                                     conv, experts, topk, expert_ff, shared_ff, vocab, &out_hc_norm, &out_hc_down, &out_hc_up, &lm_head, &dflash_layers, &lw, exact, kv_tier == KvTier::Int8};
             mx::array res_in = residual;  // a layer-0 PLE runs inside the bridge, after it has accepted the step
             auto ple_cb = [&](const mx::array& r_mid) -> mx::array { fill_host_tokens(r_mid); return run_ple(ple_l, r_mid, host_tokens, caches[size_t(ple_l)]); };
             auto head_cb = [&](const mx::array& r) { auto rr = (all_logits || n == 1) ? r : tail_slice(r, 0, n - 1, n); auto o = qwen4_hc_norm(rr, out_hc_norm, eps);  // exact: the head below
@@ -1593,7 +1604,8 @@ void Qwen4::prefetch_ple_tree(std::span<const uint32_t> tokens, std::span<const 
 }
 
 void Qwen4::kv_format(KvTier tier) {
-    if (tier != KvTier::Bf16) throw std::invalid_argument("qwen4 MLX: currently supports BF16 KV");
+    if (tier != KvTier::Bf16 && !(tier == KvTier::Int8 && impl_->hd == 256))
+        throw std::invalid_argument("qwen4 MLX: supports BF16 or Int8 KV");
     impl_->kv_tier = tier;
 }
 KvTier Qwen4::kv_format() const { return impl_->kv_tier; }
@@ -1665,8 +1677,7 @@ Qwen4::Parked Qwen4::park() {
         p.buffers.push_back(std::exchange(*kv, {}));
         kv->resize(n);
     }
-    p.index_keys = impl_->qsa_keyed;
-    p.epoch = impl_->epoch;
+    p.index_keys = impl_->qsa_keyed; p.epoch = impl_->epoch; p.tier = impl_->kv_tier;
     reset();
     return p;
 }
@@ -1677,8 +1688,7 @@ void Qwen4::unpark(Parked p) {
     size_t i = 0;
     for (auto* kv : {&impl_->kv_keys, &impl_->kv_values, &impl_->kv_kscale, &impl_->kv_vscale, &impl_->kv_index, &impl_->kv_blocks})
         *kv = std::move(p.buffers[i++]);
-    impl_->qsa_keyed = std::move(p.index_keys);
-    impl_->epoch = p.epoch;
+    impl_->qsa_keyed = std::move(p.index_keys); impl_->epoch = p.epoch; impl_->kv_tier = p.tier;
 }
 
 void Qwen4::settle() const {
