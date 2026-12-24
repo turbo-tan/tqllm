@@ -1109,15 +1109,15 @@ struct Gemma4Engine final : Engine {
     uint32_t eos() const override { return tok_.eos_id(); }
     uint32_t context() const override { return context_; }
 
-    size_t kv_token_bytes() const override {
-        size_t total = 0;
+    EngineMemory memory_report() const override {
+        EngineMemory m;
         for (uint32_t i = 0; i < hp_.n_layer; ++i) {
             if (!layers_[i].has_kv) {
                 continue;
             }
-            total += static_cast<size_t>(layers_[i].n_head_kv) * static_cast<size_t>(layers_[i].head_dim) * 4u;
+            m.kv_token += static_cast<size_t>(layers_[i].n_head_kv) * static_cast<size_t>(layers_[i].head_dim) * 4u;
         }
-        return total;
+        return m;
     }
 
     std::string kernels() const override {

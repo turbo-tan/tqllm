@@ -1288,14 +1288,14 @@ struct NemotronHEngine final : Engine {
     uint32_t vocab() const override { return hp.vocab_size; }
     uint32_t eos() const override { return tok_.eos_id(); }
     uint32_t context() const override { return context_; }
-    size_t kv_token_bytes() const override {
-        size_t per_tok = 0;
+    EngineMemory memory_report() const override {
+        EngineMemory m;
         for (uint32_t i = 0; i < hp.n_layer_trunk; ++i) {
             if (hp.layer_types[i] == NemotronHLayerType::Attention) {
-                per_tok += size_t(hp.n_head_kv[i]) * size_t(hp.n_embd_head_k) * 4u;  // K + V in BF16
+                m.kv_token += size_t(hp.n_head_kv[i]) * size_t(hp.n_embd_head_k) * 4u;  // K + V in BF16
             }
         }
-        return per_tok;
+        return m;
     }
 };
 

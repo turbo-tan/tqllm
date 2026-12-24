@@ -20,6 +20,7 @@
 #include "image_cache_key.hpp"
 #include "kv_store.hpp"
 #include "spec_depth_policy.hpp"
+#include "spec_runner.hpp"
 #include "routed_work.hpp"
 #include "staged_waves.hpp"
 #include "suffix_copy.hpp"
@@ -346,7 +347,7 @@ struct Ds41IndexScratch {
     size_t ik_f16_halfs = 0;
 };
 
-struct Ds41Cuda final : Engine {
+struct Ds41Cuda final : Engine, MemoryLoans {
     Ds41Cuda(const GgufFile &g, Ds41Config cfg, uint32_t ctx, LayerRange range, std::shared_ptr<TpComm> comm,
              size_t expert_budget, bool reference_quant, size_t keep_free, bool prompt_reuse,
              size_t shared_host_avail = 0, const std::string &draft_model = "", bool dspark_cpu_experts = false);
@@ -366,6 +367,7 @@ struct Ds41Cuda final : Engine {
     bool spec_advance() override;
     void spec_abort(int) override;
     void set_prompt_images(const std::vector<PromptImage> &images) override;
+    MemoryLoans * memory_loans() override { return this; }
     int lend_device_memory(size_t bytes) override;
     void return_device_memory() noexcept override;
     std::vector<uint32_t> spec_finish(uint64_t *stats) override;
@@ -392,7 +394,7 @@ struct Ds41Cuda final : Engine {
     uint32_t vocab() const override { return cfg.vocab; }
     uint32_t eos() const override { return eos_id; }
     uint32_t context() const override { return capacity; }
-    size_t kv_device_bytes() const override;
+    EngineMemory memory_report() const override;
 
     const Ds41Config cfg;
     const uint32_t capacity;
@@ -467,7 +469,9 @@ struct Ds41Cuda final : Engine {
     std::vector<float> host_logits;
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;
-    uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+    spec::SpecCounters spec_count;
+    spec::SpecRunner<spec::SpecRule> spec_runner;  // the decode step (spec_runner.hpp)
+    struct StepOps;                                // ds41_cuda.cpp
     int default_suffix_draft = kDs41DefaultSuffixDraft;
     int spec_draft_limit = 0;
     int spec_suffix_limit = 0;

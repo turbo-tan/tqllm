@@ -501,9 +501,9 @@ int run_muse15_verify_and_hf_case(const std::filesystem::path & dir) {
 
     // Check SWA-ring KV accounting: 3 SWA layers (< 2048) + 1 global layer (2048) < 4 * 2048 * KD * 4.
     const size_t full_kv = 4u * 2048u * size_t(2u * 128u) * 4u;
-    if (gpu->kv_device_bytes() >= full_kv || gpu->kv_token_bytes() * 2048u != gpu->kv_device_bytes()) {
+    if (gpu->memory_report().kv_device >= full_kv || gpu->memory_report().kv_token * 2048u != gpu->memory_report().kv_device) {
         std::printf("FAIL [muse15_kv]: kv_device=%zu full=%zu kv_token=%zu\n",
-                    gpu->kv_device_bytes(), full_kv, gpu->kv_token_bytes());
+                    gpu->memory_report().kv_device, full_kv, gpu->memory_report().kv_token);
         ++fails;
     }
 
@@ -1211,7 +1211,7 @@ int run_muse15_kv_and_multigpu_case(const std::filesystem::path & dir, int gpu_c
             }
             std::printf("case kv_%-14s worst_abs_diff=%.6f kv_bytes=%zu -> %s\n",
                         (std::string(kc.fmt) + (kc.two_rank ? "_2gpu" : "")).c_str(),
-                        worst, eng->kv_device_bytes(), worst <= kc.tol ? "PASS" : "FAIL");
+                        worst, eng->memory_report().kv_device, worst <= kc.tol ? "PASS" : "FAIL");
         }
         if (!(q4_kv_bytes < q8_kv_bytes && q8_kv_bytes < bf16_kv_bytes)) {
             std::printf("FAIL [muse15_kv_sizes] q4=%zu q8=%zu bf16=%zu\n", q4_kv_bytes, q8_kv_bytes, bf16_kv_bytes);
@@ -1896,7 +1896,7 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
     }
 
     auto multi_spec = make_muse_engine_gguf(nv_g, "", 131072u, dfl_dir.string(), "bf16", false, {}, {}, false, /*slots=*/4);
-    const size_t idle_kv = multi_spec->kv_device_bytes();
+    const size_t idle_kv = multi_spec->memory_report().kv_device;
     // Static 4x131K global KV (1 global layer x 2 planes x 256 x 2B = 1 KiB/tok -> 512 MiB); VMM idle must be SWA-only (< 64 MiB).
     if (idle_kv > (64ull << 20)) {
         std::printf("FAIL [muse15_vmm_idle] idle_kv=%zu > 64 MiB\n", idle_kv);
@@ -1907,7 +1907,7 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
         multi_spec->set_ignore_eos(true);
         multi_spec->spec_begin(prompts4[size_t(s)], n_gen, 0);
     }
-    const size_t active_kv = multi_spec->kv_device_bytes();
+    const size_t active_kv = multi_spec->memory_report().kv_device;
     if (active_kv <= idle_kv) {
         std::printf("FAIL [muse15_vmm_grow] active_kv=%zu <= idle_kv=%zu\n", active_kv, idle_kv);
         ++fails;
@@ -1932,16 +1932,16 @@ int run_muse15_vmm_and_nvfp4_multislot_case(const std::filesystem::path & dir) {
         if (out_s != ref_plain[size_t(s)]) ++multi_mis;
         multi_spec->spec_abort(s);
     }
-    if (multi_mis != 0 || multi_spec->kv_device_bytes() != idle_kv) {
+    if (multi_mis != 0 || multi_spec->memory_report().kv_device != idle_kv) {
         std::printf("FAIL [muse15_nvfp4_np4_spec] multi_mis=%d post_abort_kv=%zu idle_kv=%zu\n",
-                    multi_mis, multi_spec->kv_device_bytes(), idle_kv);
+                    multi_mis, multi_spec->memory_report().kv_device, idle_kv);
         ++fails;
     }
     std::printf("case %-18s cpu_diff=%.5f m1_v16=%.8f np4_exact=%d idle_kv=%.1fMiB -> %s\n",
                 "muse15_nvfp4_np4", cpu_worst, m1_v16_diff, int(multi_mis == 0),
                 double(idle_kv) / (1024.0 * 1024.0),
                 (cpu_worst <= 0.45f && m1_v16_diff == 0.0f && multi_mis == 0 &&
-                 multi_spec->kv_device_bytes() == idle_kv) ? "PASS" : "FAIL");
+                 multi_spec->memory_report().kv_device == idle_kv) ? "PASS" : "FAIL");
     return fails;
 }
 }  // namespace

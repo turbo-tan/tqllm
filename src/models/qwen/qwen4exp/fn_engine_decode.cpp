@@ -308,77 +308,41 @@ bool FlashNextEngine::spec_advance() try {
                 ++S().copied_;
             }
         }
-        bool is_chain = true;
+        tqllm::spec::SpecBlock<int> block;
+        block.tok = tree_toks;
         for (size_t i = 0; i < tree_par.size(); ++i)
-            if (tree_par[i] != int(i) - 1) { is_chain = false; break; }
+            if (tree_par[i] != int(i) - 1) { block.parent = tree_par; break; }
         ph.mark("drafted");
         ph.mark("blocked");
-        auto pick_or_greedy = [&](const float * rp, const std::vector<int> * chain_dr) {
-            if (greedy_head && S().model_->last_step_head_done) {
-                ck(cudaStreamSynchronize(cudaStreamPerThread));
-                std::vector<int> out(tree_toks.size());
-                for (size_t i = 0; i < tree_toks.size(); ++i) out[i] = int(S().model_->full_graphs.h_verify_ids[i]);
-                return out;
-            }
-            return pick(rp, int(tree_toks.size()), tree_toks.data(), int64_t(S().out_.size()), chain_dr);
-        };
-        if (is_chain) {
-            auto rows = S().model_->step(tree_toks, nullptr, nullptr, greedy_head);
-            ph.mark("trunk");
-            const std::vector<int> chain_drafts(tree_toks.begin() + 1, tree_toks.end());
-            std::vector<int> v = pick_or_greedy(rows->p, &chain_drafts);
-            ph.mark("picked");
-            int m = 1;
-            while (m < int(tree_toks.size()) && v[size_t(m - 1)] == tree_toks[size_t(m)]) ++m;
-            const size_t out0 = S().out_.size();
-            drafter_done(S().pick_, which, m, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-            for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) {
-                S().out_.push_back(v[size_t(i)]);
-                if (is_eos(v[size_t(i)])) { m = i + 1; break; }
-            }
-            m = committed_rows(m, int(S().out_.size()) - int(out0));
-            if (head && (!run.split || run.head_only)) S().model_->accept_overlapped(m); else S().model_->accept(m);
-            count_step(S(), tree_toks.size() - 1, m);
-            ph.mark("accepted");
-            f_.drafter->inject(f_.dfl_feat->p, m, pos0);
-            if (int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back())) S().model_->join_accept();
-            trace_step(1, int(tree_toks.size() - 1), {{S().out_.size(), std::vector<int>(v.begin(), v.begin() + m)}}, {-1});
-            ph.mark("catchup");
+        const bool overlapped = head && (!run.split || run.head_only);
+        auto rows = block.chain() ? S().model_->step(tree_toks, nullptr, nullptr, greedy_head)
+                                  : S().model_->step_tree(tree_toks, tree_par, tree_dep, greedy_head);
+        ph.mark("trunk");
+        std::vector<int> v;
+        if (greedy_head && S().model_->last_step_head_done) {
+            ck(cudaStreamSynchronize(cudaStreamPerThread));
+            v.resize(tree_toks.size());
+            for (size_t i = 0; i < tree_toks.size(); ++i) v[i] = int(S().model_->full_graphs.h_verify_ids[i]);
         } else {
-            auto rows = S().model_->step_tree(tree_toks, tree_par, tree_dep, greedy_head);
-            ph.mark("trunk");
-            std::vector<int> v = pick_or_greedy(rows->p, nullptr);
-            ph.mark("picked");
-            std::vector<int> path{0};
-            for (int node = 0;;) {
-                int next = -1;
-                for (int c = node + 1; c < int(tree_toks.size()); ++c)
-                    if (tree_par[size_t(c)] == node && tree_toks[size_t(c)] == v[size_t(node)]) { next = c; break; }
-                if (next < 0) break;
-                path.push_back(next);
-                node = next;
-            }
-            int m = int(path.size());
-            const size_t out0 = S().out_.size();
-            drafter_done(S().pick_, which, m, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-            std::vector<int> committed_toks;
-            committed_toks.reserve(size_t(m));
-            for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) {
-                const int tok = v[size_t(path[size_t(i)])];
-                S().out_.push_back(tok);
-                committed_toks.push_back(tok);
-                if (is_eos(tok)) { m = i + 1; break; }
-            }
-            m = committed_rows(m, int(S().out_.size()) - int(out0));
-            path.resize(size_t(m));
-            S().model_->accept_tree(path, tree_toks, head && (!run.split || run.head_only));
-            count_step(S(), tree_toks.size() - 1, m);
-            ph.mark("accepted");
-            f_.drafter->inject(f_.dfl_feat->p, m, pos0);
-            if (int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back())) S().model_->join_accept();
-            trace_step(1, int(tree_toks.size() - 1), {{S().out_.size(), committed_toks}}, {-1});
-            ph.mark("catchup");
+            std::vector<int> chain_drafts;
+            if (block.chain()) chain_drafts.assign(tree_toks.begin() + 1, tree_toks.end());
+            v = pick(rows->p, int(tree_toks.size()), tree_toks.data(), int64_t(S().out_.size()), block.chain() ? &chain_drafts : nullptr);
         }
+        ph.mark("picked");
+        const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const size_t out0 = S().out_.size();
+        const auto kept = keep_rows(S(), block, v);
+        const int m = kept.rows();
+        drafter_done(S().pick_, which, m, step_s);
+        if (!block.chain()) S().model_->accept_tree(kept.path, tree_toks, overlapped);
+        else if (overlapped) S().model_->accept_overlapped(m);
+        else S().model_->accept(m);
+        count_step(S(), tree_toks.size() - 1, m);
+        ph.mark("accepted");
+        f_.drafter->inject(f_.dfl_feat->p, m, pos0);
+        if (int(S().out_.size()) >= S().generate_ || is_eos(S().out_.back())) S().model_->join_accept();
+        trace_step(1, int(tree_toks.size() - 1), {{S().out_.size(), std::vector<int>(S().out_.begin() + long(out0), S().out_.end())}}, {-1});
+        ph.mark("catchup");
     } else {
         std::vector<int> dr;
         bool copy_step = false;
@@ -473,9 +437,9 @@ bool FlashNextEngine::spec_advance() try {
         if (run.head_only) from_head(run, dr);
         ph.mark("blocked");
         const auto tv0 = std::chrono::steady_clock::now();
-        std::vector<int> block{y}; block.insert(block.end(), dr.begin(), dr.end());
-        const bool greedy_head = head && S().temp_ <= 0.f &&
-            tqllm::flashnext::split_greedy_head_ok(bool(run.split), run.head_only, run.split ? run.split->world() : 1);
+        tqllm::spec::SpecBlock<int> chain;
+        chain.start(y); chain.append(dr.begin(), dr.end());
+        const auto & block = chain.tok;
         auto rows = S().model_->step(block, nullptr, nullptr, greedy_head);
         ph.mark("trunk");
         std::vector<int> v;
@@ -488,11 +452,9 @@ bool FlashNextEngine::spec_advance() try {
         }
         if (run.head_only) from_head(run, v);
         ph.mark("picked");
-        int m = 1; while (m <= int(dr.size()) && v[m - 1] == dr[m - 1]) ++m;
-        const size_t out0 = S().out_.size();
-        if (dfl_on && head) drafter_done(S().pick_, which, m, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-        for (int i = 0; i < m && int(S().out_.size()) < S().generate_; ++i) { S().out_.push_back(v[i]); if (is_eos(v[i])) { m = i + 1; break; } }
-        m = committed_rows(m, int(S().out_.size()) - int(out0));  // a max_tokens cut keeps the state at the output's end
+        const double step_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const int m = keep_rows(S(), chain, v).rows();
+        if (dfl_on && head) drafter_done(S().pick_, which, m, step_s);
         // one sequence, MTP or DFlash2 catch-up next: the state commit runs beside it
         const bool side_accept = head && (mtp_on || dfl_on) && !run.self_spec && (!run.split || run.head_only);
         if (side_accept) S().model_->accept_overlapped(m); else S().model_->accept(m);
@@ -596,7 +558,7 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
     }
     ++batched_steps_;
     // every slot drafts and catches up in shared MTP or batched DFlash2 passes
-    std::vector<DecodeModel *> ms; std::vector<std::vector<int>> blocks, drs(act.size()); std::vector<int> d1s;
+    std::vector<DecodeModel *> ms; std::vector<std::vector<int>> blocks, drs(act.size()); tqllm::spec::SpecBlock<int> chain; std::vector<int> d1s;
     std::vector<uint32_t> pos0s(act.size());
     for (size_t a = 0; a < act.size(); ++a) {
         select_slot(ids[act[a]]); refill_borrowed(/*before_catchup=*/false, /*try_lent=*/a == 0);
@@ -655,10 +617,8 @@ void FlashNextEngine::spec_step(const int * ids, int n, bool * done) {
         const auto v = greedy ? std::vector<int>(all.begin() + long(off), all.begin() + long(off + blocks[a].size()))
                               : pick(rows_d->p + off * size_t(f_.cp->config.hidden), int(blocks[a].size()), blocks[a].data());
         off += blocks[a].size();
-        int m = 1; while (m <= int(drs[a].size()) && v[m - 1] == drs[a][m - 1]) ++m;
-        const size_t out0 = sl.out_.size();
-        for (int i = 0; i < m && int(sl.out_.size()) < sl.generate_; ++i) { sl.out_.push_back(v[i]); if (is_eos(v[i])) { m = i + 1; break; } }
-        m = committed_rows(m, int(sl.out_.size()) - int(out0));
+        chain.tok = blocks[a];
+        const int m = keep_rows(sl, chain, v).rows();
         accepts.push_back({sl.model_.get(), m}); count_step(sl, drs[a].size(), m); vs[a] = v; ms_acc[a] = m;
     }
     DecodeModel::accept_multi(accepts, use_dfl);

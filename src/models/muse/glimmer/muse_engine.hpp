@@ -18,6 +18,7 @@
 #include "muse_vmm_kv.hpp"
 #include "nvfp4_dense_mma.cuh"
 #include "quant_kernels.cuh"
+#include "spec_runner.hpp"
 #include "token_sampling.hpp"
 #include "tqllm/tokenizer.hpp"
 #include "weight_format.hpp"
@@ -259,8 +260,8 @@ struct MuseEngine final : Engine {
         std::vector<uint32_t> out;
         bool done = true;
         std::chrono::steady_clock::time_point t1;
-        uint64_t prefill_us = 0, steps = 0;
-        uint64_t draft_proposed = 0, draft_accepted = 0;
+        uint64_t prefill_us = 0;
+        spec::SpecCounters n;
         int req_drafts = 0;
     };
     struct SlotState {
@@ -286,6 +287,23 @@ struct MuseEngine final : Engine {
     const SlotState & sl() const { return slot_[size_t(cur_slot_)]; }
     SlotState & sl(int s) { return slot_.at(size_t(s)); }
     const SlotState & sl(int s) const { return slot_.at(size_t(s)); }
+
+    // The decode step is the shared runner (spec_runner.hpp). The anchor joins the output in the step that reads it, an
+    // end-of-sequence token never does.
+    struct StepRule : spec::SpecRule {
+        static constexpr bool anchor_in_output = false;
+        static constexpr size_t spare_context = 1;
+    };
+    using Runner = spec::SpecRunner<StepRule>;
+    struct SlotOps;  // muse_spec.cpp
+    struct StepOps;
+    Runner runner_;
+    Runner::Seq sequence(SlotState & st) { return {st.gen.out, st.gen.tok, st.gen.pos, st.gen.count, context_}; }
+    bool greedy_head(const SlotState & st) const;     // the argmax decides: no logits to the host
+    bool draws_top16(const SlotState & st) const;     // sampled from the head's top 16
+    int draft_depth(const SlotState & st) const;      // most drafts of a step, before the answer's and the context's limits
+    void inject_kept(int rows, uint32_t pos);         // the kept rows' features to the current slot's drafter
+    uint32_t pick_verify_row(SlotState & st, int row);  // from the full logits of one verify row
 
     struct BatchSeg {
         int slot = 0;
@@ -429,9 +447,9 @@ struct MuseEngine final : Engine {
     bool has_chunked_prefill() const override { return slots_ == 1; }
     void select_slot(int s) override;
     void set_ignore_eos(bool on) override { sl().ignore_eos = on; }
-    void set_tree(bool on) override;
+    void set_tree(bool on);
     void set_continuation(int phase) override;
-    void set_prompt_cache(bool on) override;
+    void set_prompt_cache(bool on);
     bool prompt_cache_enabled() const override { return prompt_cache_; }
     void set_sampling(float t, float top_p, int top_k, uint64_t seed, float presence) override;
     void set_penalties(float repeat, float frequency) override;
@@ -460,18 +478,15 @@ struct MuseEngine final : Engine {
     uint32_t vocab() const override { return hp.vocab_size; }
     uint32_t eos() const override { return tok_.eos_id(); }
     uint32_t context() const override { return context_; }
-    size_t kv_token_bytes() const override;
-    size_t kv_device_bytes() const override { return kv_total_bytes_; }
-    // Single-table host-RAM / per-GPU VRAM embedding size (head offload is not wired on Muse).
-    size_t host_placed_bytes(bool head) const override { return head ? 0u : embd_host_bytes_; }
-    size_t host_placeable_bytes(bool head) const override { return head ? 0u : embd_vram_bytes_; }
+    // Embedding sizes: single-table host RAM / per-GPU VRAM (head offload is not wired on Muse).
+    EngineMemory memory_report() const override;
     // KV bytes the format and context call for (logical plane sizes), independent of VMM rounding and what is mapped now
     size_t kv_planned_bytes() const { return kv_planned_bytes_; }
 };
 
 }  // namespace muse_detail
 
-std::unique_ptr<Engine> make_muse_engine_gguf(const GgufFile & f, const std::string & tokenizer, uint32_t context,
+std::unique_ptr<muse_detail::MuseEngine> make_muse_engine_gguf(const GgufFile & f, const std::string & tokenizer, uint32_t context,
                                               const std::string & draft = {}, const std::string & kv_format = {},
                                               bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                               const std::vector<int> & device_override = {}, bool split_tp = false,
