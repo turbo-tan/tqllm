@@ -64,7 +64,7 @@ Mac: pass the MLX folder as `--model` ([Mac guide](../guides/mac.md)).
 |---|---|
 | Text, reasoning, tool calls, streaming | yes |
 | Drafting | `--drafter auto` (default, one user): greedy requests use DFlash2, sampled ones the MTP head; `--no-auto-draft` turns the default drafter off |
-| Several users (`--np N`) | yes on NVIDIA; the context is split evenly between them. On a Mac: not tested |
+| Several users (`--np N`) | yes on NVIDIA; the context is split evenly between them, or shared with `--kv-unified`. On a Mac: not tested |
 | Images (`--mmproj`) | yes on NVIDIA; not together with a DFlash2 drafter |
 | Prompt cache between turns | yes, on NVIDIA and on a Mac; on a Mac not with MTP drafts |
 | Two GPUs (`--split layer`) | yes ([guide](../guides/multi-gpu.md)); images there need two ranks and `--np 1` |

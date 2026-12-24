@@ -6,6 +6,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 ## Unreleased
 
 ### New
+- **`--kv-unified` works with Qwen4-35B-A3B files too:** with `--np N` all users share one `--context`, so one long chat fits beside
+  several short ones. Each engine now says itself whether it can do this; the check no longer looks at the file name.
 - **NemoChonk with top-p / top-k writes faster when it drafts with MTP:** the confidence of a drafted token is computed on the GPU instead of
   summing the whole vocabulary on the CPU, and the CPU scans of the vocabulary run in blocks. NemoChonk-Nano-95B `TQ_Compact` on two RTX 3090:
   `105 -> 126 tok/s`, same text.
