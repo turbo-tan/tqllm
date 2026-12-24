@@ -22,7 +22,7 @@ struct Pipe : tqllm::ByteChannel {
     void shutdown() noexcept override { closed = true; }
 };
 
-struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its arguments as one line
+struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters {  // writes each call and its arguments as one line
     std::ostringstream o;
     size_t image_pointers = 0;
     size_t loan_bytes = 0;
@@ -40,6 +40,8 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its ar
     void set_ignore_eos(bool b) override { o << "ignore_eos " << b << '\n'; }
     void set_continuation(int c) override { o << "continuation " << c << '\n'; }
     int slots() const override { return 4; }
+    tqllm::LoraAdapters * lora() override { return has_lora ? this : nullptr; }
+    bool has_lora = true;
     int lora_count() const override { return 2; }
     void set_lora(const std::vector<float> & s) override {
         if (s.size() != 2) throw std::invalid_argument("LoRA: wrong number of scales");
@@ -130,7 +132,10 @@ int main() {
     r0.set_penalties(1.1f, 0.2f);
     r0.set_ignore_eos(true);
     r0.set_continuation(2);
-    check(r0.lora_count() == 2, "adapters of a split engine are counted");
+    l0->has_lora = false;
+    check(!r0.lora(), "a split engine without adapters says so");
+    l0->has_lora = true;
+    check(r0.lora() && r0.lora_count() == 2, "adapters of a split engine are counted");
     r0.set_lora({0.5f, 0.f});
     bool lora_threw = false;
     try { r0.set_lora({1.f}); } catch (const std::invalid_argument &) { lora_threw = true; }

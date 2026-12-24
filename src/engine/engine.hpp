@@ -64,6 +64,24 @@ protected:
     ~Readouts() = default;
 };
 
+// Runtime LoRA adapters (--lora).
+struct LoraAdapters {
+    virtual int lora_count() const = 0;  // adapters loaded
+    // the scale of each for the active slot's next request (after select_slot; scales.size() == lora_count())
+    virtual void set_lora(const std::vector<float> & scales) = 0;
+
+protected:
+    ~LoraAdapters() = default;
+};
+
+// A base matrix (GGUF tensor name) as the engine holds it on the device, for a reader that shares it (tqSense embeddings).
+struct WeightViews {
+    virtual bool weight_view(const std::string & name, WeightView & out) const = 0;
+
+protected:
+    ~WeightViews() = default;
+};
+
 // Device memory for work beside the engine between requests (the vision encoder's per-image buffers), from an engine that
 // keeps expert banks.
 struct MemoryLoans {
@@ -118,13 +136,6 @@ struct Engine {
     virtual void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence = 0.f) {
         if (temperature > 0.f) throw std::runtime_error("sampling not supported for this model");
         (void) top_p, (void) top_k, (void) seed, (void) presence;
-    }
-    // Runtime LoRA (--lora): adapters loaded, and the scale of each for the active slot's next request (after select_slot;
-    // scales.size() == lora_count()). Engines without LoRA support load none and accept only all-zero scales.
-    virtual int lora_count() const { return 0; }
-    virtual void set_lora(const std::vector<float> & scales) {
-        for (float v : scales)
-            if (v != 0.f) throw std::runtime_error("runtime LoRA is not supported for this model");
     }
     // Multi-slot serving: each slot holds one sequence (KV, recurrent state, drafter K/V, sampling). select_slot makes
     // a slot active for the calls that follow; spec_begin prefills it, spec_advance runs one draft + verify step
@@ -221,8 +232,8 @@ struct Engine {
     virtual bool set_step_graphs(bool on) { (void) on; return false; }
     virtual Readouts * readouts() { return nullptr; }  // nullptr: not supported
     virtual MemoryLoans * memory_loans() { return nullptr; }  // nullptr: nothing to lend
-    // a base matrix (GGUF tensor name) as the engine holds it on the device, for a reader that shares it (WeightView)
-    virtual bool weight_view(const std::string & name, WeightView & out) const { (void) name, (void) out; return false; }
+    virtual LoraAdapters * lora() { return nullptr; }         // nullptr: no runtime LoRA
+    virtual const WeightViews * weight_views() const { return nullptr; }
     virtual void synchronize() = 0;
     virtual uint32_t layers() const = 0;
     virtual uint32_t hidden() const = 0;

@@ -99,7 +99,8 @@ MixStaging mix_staging(Basis basis, bool bf16_ba, bool quantized_model);
 namespace tqllm {
 namespace qwen35_detail {
 
-class Qwen35Engine final : public Engine, public ConversationStates, public Readouts {
+class Qwen35Engine final : public Engine, public ConversationStates, public Readouts,
+                           public LoraAdapters, public WeightViews {
 public:
     // `path`: a checkpoint directory (safetensors, BF16), a .gguf file (TQ3_4S / Q6_K / F32), or a mapped folder (exl3).
     // `tp` (--split layer): this process is one rank of a layer split; it loads and runs only its own layers
@@ -248,6 +249,7 @@ public:
     }
     bool share_kept(const std::vector<uint32_t> & prompt) override { return share_kept(prompt, {}); }
     bool share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) override;
+    LoraAdapters * lora() override { return this; }
     int lora_count() const override { return lora_n; }
     void set_lora(const std::vector<float> & scales) override;
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt) const override { return prefix_reuse(s, prompt, {}); }
@@ -943,6 +945,7 @@ private:
     static const Mat * target_mat(const Layer & L, const LoraTarget & tg);  // qwen35_load.cpp
     // the target of a layer tensor "blk.N.<kind>.weight" in the loaded layers (layer -1: not a layer matrix name)
     LoraTarget layer_target(const std::string & name, int & l) const;
+    const WeightViews * weight_views() const override { return this; }
     bool weight_view(const std::string & name, WeightView & out) const override;
     // the GDN output norm of the columns [col0, col0 + n) of one slot (its mode's own norm when it runs it)
     const float * gnorm_sel(const Layer & L, int slot) const {

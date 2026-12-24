@@ -128,9 +128,10 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     case Op::lora: {
         const auto scales = r.vec<float>();
         if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
+        if (!e.lora()) throw std::runtime_error("lockstep: LoRA scales for an engine without adapters");
         // a wrong number of scales fails on both ranks before anything changes; an upload can fail on this rank alone
-        recoverable = scales.size() != size_t(e.lora_count());
-        e.set_lora(scales);
+        recoverable = scales.size() != size_t(e.lora()->lora_count());
+        e.lora()->set_lora(scales);
         break;
     }
     case Op::sampling: {
@@ -194,7 +195,7 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
 }  // namespace lockstep
 
 // Rank 0 wraps its engine: each state-changing call goes to rank 1 first. Rank 1 wraps its engine too and runs follow().
-class LockstepEngine final : public Engine {
+class LockstepEngine final : public Engine, public LoraAdapters {
 public:
     LockstepEngine(std::unique_ptr<Engine> inner, std::shared_ptr<ByteChannel> ch, int rank)
         : e_(std::move(inner)), ch_(std::move(ch)), rank_(rank) {
@@ -232,10 +233,11 @@ public:
         call(lockstep::Writer(lockstep::Op::sampling).put(t).put(tp).put(int32_t(tk)).put(seed).put(presence));
         e_->set_sampling(t, tp, tk, seed, presence);
     }
-    int lora_count() const override { return e_->lora_count(); }
+    LoraAdapters * lora() override { return e_->lora() ? this : nullptr; }
+    int lora_count() const override { return e_->lora()->lora_count(); }
     void set_lora(const std::vector<float> & scales) override {
         call(lockstep::Writer(lockstep::Op::lora).vec(scales.data(), scales.size()));
-        e_->set_lora(scales);
+        e_->lora()->set_lora(scales);
     }
     int slots() const override { return e_->slots(); }
     void follow() override {
