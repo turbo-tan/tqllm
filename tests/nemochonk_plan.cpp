@@ -755,6 +755,8 @@ int main() {
           "mtp_continue: cum=0.45 (<0.55) stops even in light tier 2");
     check(nemochonk_mtp_vram_spread(false) == 1.6 && nemochonk_mtp_vram_spread(true) == 3.75,
           "mtp_vram_spread: 1.6x full-RAM, 3.75x under NVMe spill");
+    check(nemochonk_mtp_vram_spread(true, /*fitq2_experts=*/false) == 3.4 && nemochonk_mtp_vram_spread(false, false) == 1.6,
+          "mtp_vram_spread: files without FITQ 2.0 experts keep 3.4x");
 
     // High-cap HostTier trigger (84% cap for models whose experts exceed 60% of host RAM, e.g. IQ2_XXS on 128 GiB)
     // and heavy-RAM full-fit Tier-1 MTP gating.

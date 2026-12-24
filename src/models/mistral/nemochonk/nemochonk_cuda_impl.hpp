@@ -948,6 +948,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     size_t a8_shared_act_bytes = 0;
     std::vector<Mat> moe_a8_in_desc;          // [n_local_moe] optional shared A8 input descriptor (gate_input)
     bool fitq2_experts = false;               // a layer of this rank has FITQ 2.0 experts
+    // Copy drafts: alone without MTP; as a stand-in when MTP proposes nothing only for FITQ 2.0 files.
+    bool copy_index_on() const noexcept { return spec_draft_limit > 0 && (!mtp_enabled || fitq2_experts); }
     bool prefill_lot_scan() const noexcept { return fitq2_experts ? host_tier_scan_bypass : host_tier_partial_ram; }
     std::vector<uint8_t> moe_is_a8;           // [n_local_moe] 1 when both routed up and down use has_expert_a8()
     void * a8_exp_act_ws = nullptr;           // non-owning slice of a8_dense_ws for expert A8Act ws

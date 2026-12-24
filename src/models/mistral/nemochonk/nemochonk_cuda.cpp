@@ -927,7 +927,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         }
 
         copy_idx.reset();
-        if (spec_draft_limit > 0) {
+        if (copy_index_on()) {
             const size_t tail = mtp_enabled ? std::min<size_t>(ids.size(), size_t(65536)) : ids.size();
             copy_idx.append(ids.data() + (ids.size() - tail), tail);
         }
@@ -1040,7 +1040,7 @@ bool NemoChonkCuda::spec_prefill_step() {
         }
         if (generation_limit > 0 && (ignore_eos || pending_token != eos())) {
             generated.push_back(pending_token);
-            if (spec_draft_limit > 0) copy_idx.append(pending_token);
+            if (copy_index_on()) copy_idx.append(pending_token);
         }
         prefill_done = Clock::now();
         prefill_us = elapsed_us(pf_session.start, prefill_done);
@@ -1086,7 +1086,7 @@ struct NemoChonkCuda::StepOps {
         if (e.mtp_enabled) {
             bool mtp_stopped_eos = false;
             e.mtp_draft_tokens(budget, d, /*client=*/true, &mtp_stopped_eos);
-            if (d.empty() && !mtp_stopped_eos && e.samp.temperature <= 0.0f && e.spec_reject_streak < 2) {
+            if (e.copy_index_on() && d.empty() && !mtp_stopped_eos && e.samp.temperature <= 0.0f && e.spec_reject_streak < 2) {
                 d = e.copy_idx.propose(budget);
                 if (!d.empty()) {
                     if (e.cluster_nvme_spill_tier > 0) {
@@ -1170,7 +1170,7 @@ struct NemoChonkCuda::StepOps {
         }
     }
     void emitted(const uint32_t * t, size_t n) {
-        if (e.spec_draft_limit > 0 && n > 0) e.copy_idx.append(t, n);
+        if (e.copy_index_on() && n > 0) e.copy_idx.append(t, n);
     }
 };
 

@@ -568,7 +568,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
              (ht_plan.want_bytes > 0
                   ? tqllm::host_tier_partial_ram(ht_plan.want_bytes, total_all_experts_b, in_host_bytes(floor_budget))
                   : (model_all_experts_b > host_avail)));
-        spread[size_t(mtp.layer.moe_idx)] = nemochonk_mtp_vram_spread(expect_nvme_spill);
+        spread[size_t(mtp.layer.moe_idx)] = nemochonk_mtp_vram_spread(expect_nvme_spill, fitq2_experts);
     }
     moe_vram_spread = spread;
     host_tier_vram_overhead_b = ht_plan.vram_overhead;
@@ -667,7 +667,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     std::vector<int> tier_vram_slots = plan.slots;
     if (mtp.loaded && mtp.layer.has_moe && mtp.layer.moe_idx >= 0 &&
         size_t(mtp.layer.moe_idx) < slot_bytes.size() && slot_bytes[size_t(mtp.layer.moe_idx)] > 0 &&
-        tier_vram_slots[size_t(mtp.layer.moe_idx)] < (cfg.n_expert * 3) / 4) {
+        tier_vram_slots[size_t(mtp.layer.moe_idx)] < (fitq2_experts ? (cfg.n_expert * 3) / 4 : cfg.n_expert)) {
         const auto coalesced_sb = host_tier_coalesce_size_classes(slot_bytes, max_tier_class_ratio);
         const size_t mtp_sb = coalesced_sb[size_t(mtp.layer.moe_idx)];
         int same_cls = 0;
@@ -677,7 +677,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     bool use_deficit_class_weights = false;
     int tier_cap_chunks = 0;
     if (tier_ok && ht_plan.elastic_chunks > 0) {
-        const int cap_chunks = ht_plan.elastic_chunks;
+        const int cap_chunks = fitq2_experts ? ht_plan.elastic_chunks : 0;  // 0: no cap, the plain split per class
         const auto wp = HostExpertTier::pack_chunk(
             slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, tier_vram_slots, max_tier_class_ratio, cap_chunks);
         bool ok = true;
@@ -699,7 +699,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 const auto tr = host_tier_trim_chunk_plan(
                     ht_plan.chunk_bytes, ht_plan.elastic_chunks, ht_plan.want_bytes,
                     wp.packed_bytes, max_slot_b, trim_align, wp.all_capped, wp.max_needed_chunks);
-                if (tr.trimmed) {
+                if (fitq2_experts && tr.trimmed) {
                     const auto tp_chk = HostExpertTier::pack_chunk(
                         slot_bytes, tr.chunk_bytes, cfg.n_expert, tier_vram_slots, max_tier_class_ratio, cap_chunks);
                     bool trim_ok = (tp_chk.total_blocks >= wp.total_blocks);

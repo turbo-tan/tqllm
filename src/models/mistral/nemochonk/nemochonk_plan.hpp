@@ -693,8 +693,8 @@ inline constexpr int nemochonk_mtp_max_depth(int limit, bool nvme_spill) noexcep
     return nvme_spill ? std::min(limit, 6) : limit;
 }
 
-inline constexpr double nemochonk_mtp_vram_spread(bool expect_nvme_spill) noexcept {
-    return expect_nvme_spill ? 3.75 : 1.6;
+inline constexpr double nemochonk_mtp_vram_spread(bool expect_nvme_spill, bool fitq2_experts = true) noexcept {
+    return expect_nvme_spill ? (fitq2_experts ? 3.75 : 3.4) : 1.6;
 }
 
 // Per-layer split weights for `--split layer`: balances dense + KV + proportional expert share across ranks.
