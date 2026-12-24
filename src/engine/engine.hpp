@@ -64,6 +64,15 @@ protected:
     ~Readouts() = default;
 };
 
+// A prompt read in pieces, so that the server can run other requests' steps in between.
+struct ChunkedPrefill {
+    virtual void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) = 0;  // as spec_begin
+    virtual bool spec_prefill_step() = 0;  // reads one piece; false: the prompt is read and the first token is there
+
+protected:
+    ~ChunkedPrefill() = default;
+};
+
 // Runtime LoRA adapters (--lora).
 struct LoraAdapters {
     virtual int lora_count() const = 0;  // adapters loaded
@@ -151,17 +160,12 @@ struct Engine {
     // then passes 0 unless --draft-max fixes the depth
     virtual bool adaptive_depth() const { return false; }
     virtual bool incremental() const { return false; }  // spec_begin / spec_advance work (chunked prefill), drafter or not
-    virtual bool has_chunked_prefill() const { return false; }
     virtual void select_slot(int s) {
         if (s != 0) throw std::runtime_error("this model has a single slot");
     }
     virtual void spec_begin(const std::vector<uint32_t> &, uint32_t, int) {
         throw std::runtime_error("incremental speculative decoding not supported for this model");
     }
-    virtual void spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int drafts) {
-        spec_begin(prompt, count, drafts);
-    }
-    virtual bool spec_prefill_step() { return false; }
     virtual bool spec_advance() { return false; }
     // a request in slot s failed (no spec_finish will follow): the slot stops counting as running; engines with
     // per-slot state drop it, since a failed step may have left it half written
@@ -231,6 +235,7 @@ struct Engine {
     // Run one-token steps without CUDA graphs (tests compare both ways); false: the engine has no such switch.
     virtual bool set_step_graphs(bool on) { (void) on; return false; }
     virtual Readouts * readouts() { return nullptr; }  // nullptr: not supported
+    virtual ChunkedPrefill * chunked_prefill() { return nullptr; }  // nullptr: spec_begin reads the whole prompt
     virtual MemoryLoans * memory_loans() { return nullptr; }  // nullptr: nothing to lend
     virtual LoraAdapters * lora() { return nullptr; }         // nullptr: no runtime LoRA
     virtual const WeightViews * weight_views() const { return nullptr; }

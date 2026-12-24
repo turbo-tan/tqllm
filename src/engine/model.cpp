@@ -70,7 +70,7 @@ void Model::follow() { impl_->e->follow(); }
 bool Model::prefill_state(const std::vector<uint32_t> & tokens, uint32_t pos) { return impl_->e->prefill_state(tokens, pos); }
 int Model::slots() const { return impl_->e->slots(); }
 bool Model::incremental() const { return impl_->e->incremental(); }
-bool Model::has_chunked_prefill() const { return impl_->e->has_chunked_prefill(); }
+bool Model::has_chunked_prefill() const { return impl_->e->chunked_prefill() != nullptr; }
 uint32_t Model::context() const { return impl_->e->context(); }
 bool Model::has_drafter() const { return impl_->e->has_drafter(); }
 bool Model::native_mtp() const { return impl_->e->native_mtp(); }
@@ -93,9 +93,13 @@ void Model::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int
     impl_->e->spec_begin(prompt, count, draft);
 }
 void Model::spec_prefill_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft) {
-    impl_->e->spec_prefill_begin(prompt, count, draft);
+    if (auto * c = impl_->e->chunked_prefill()) c->spec_prefill_begin(prompt, count, draft);
+    else impl_->e->spec_begin(prompt, count, draft);
 }
-bool Model::spec_prefill_step() { return impl_->e->spec_prefill_step(); }
+bool Model::spec_prefill_step() {
+    auto * c = impl_->e->chunked_prefill();
+    return c && c->spec_prefill_step();
+}
 bool Model::spec_advance() { return impl_->e->spec_advance(); }
 void Model::spec_step(const std::vector<int> & slots, std::vector<char> & done) {
     std::unique_ptr<bool[]> d(new bool[slots.size()]());

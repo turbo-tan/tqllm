@@ -95,10 +95,10 @@ Kernels that belong to one architecture are not waiting to be shared:
 - Inkling-2 (`inkling2_experts.hpp`) and qwen35moe keep experts without `MixedExpertCache`.
 - One user today: `PerLayerGraphRunner` (ds41), QSA selection (qwen4exp), `src/experts/staged_waves.hpp` (nemochonk) and
   `src/experts/glm5next_kernels.cuh` (GLM). Their interfaces are not widened before a second real user exists.
-- The `Engine` interface is wide, and `LockstepEngine` forwards each call by hand. A layer split gets the default of the
-  calls it does not override: `lora_count`, `set_lora`, `kernels`, `spec_prefill_begin`, `spec_prefill_step`, `spec_cut`,
-  `share_kept`, `prefill_ahead`, `export_state`, `import_state`, `export_state_for`, `adopt_state`, `release_state`,
-  `set_prompt_cache`, `set_tree`, `set_readouts`, `readout_logprobs`, `weight_view` and `host_placeable_bytes`.
+- The `Engine` interface is still wide. What only some engines can do is an optional ability (`ConversationStates`, `Readouts`,
+  `ChunkedPrefill`, `LoraAdapters`, `WeightViews`, `MemoryLoans` in `src/engine/engine.hpp`): the engine that has it returns
+  itself, the others return nullptr. `LockstepEngine` forwards each remaining call by hand;
+  `tests/test_lockstep_forwarding.py` lists the ones it does not, with the reason.
 - `inkling2_model.cpp` and `qwen35_forward.cpp` are over 2,000 lines (`tests/size_allowlist.txt`).
 
 ## Request path

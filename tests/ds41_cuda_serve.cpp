@@ -56,16 +56,16 @@ void test_chunked_prefill_and_sampling(const std::string &iq_path) {
     const auto ciq = ds41_parse_config(giq);
     auto eng = make_ds41_engine(giq, ciq, 512, {0, uint32_t(ciq.n_layer)}, {}, 0, true, 0, nullptr, false);
     auto ref = make_ds41_engine(giq, ciq, 512, {0, uint32_t(ciq.n_layer)}, {}, 0, true, 0, nullptr, false);
-    check(eng->has_chunked_prefill(), "single-GPU DS41 exposes v3 chunked prefill");
+    check(eng->chunked_prefill(), "single-GPU DS41 exposes v3 chunked prefill");
     ds41_set_prefill_window(*eng, 128);
     ds41_set_prefill_window(*ref, 128);
     std::vector<uint32_t> prompt(270);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = uint32_t((i * 5 + 3) % ciq.vocab);
     eng->set_ignore_eos(true);
     ref->set_ignore_eos(true);
-    eng->spec_prefill_begin(prompt, 6, 0);
+    eng->chunked_prefill()->spec_prefill_begin(prompt, 6, 0);
     int steps = 0;
-    while (eng->spec_prefill_step()) ++steps;
+    while (eng->chunked_prefill()->spec_prefill_step()) ++steps;
     check(steps == 2, "chunked prefill splits 270 tokens into 3 windows of 128 (2 intermediate steps)");
     while (eng->spec_advance()) {}
     const auto got_chunked = eng->spec_finish(nullptr);
@@ -74,8 +74,8 @@ void test_chunked_prefill_and_sampling(const std::string &iq_path) {
     eng->drain_idle();
 
     // Mid-prefill abort cleanly resets session so next request succeeds.
-    eng->spec_prefill_begin(prompt, 4, 0);
-    check(eng->spec_prefill_step(), "first window leaves more chunks pending");
+    eng->chunked_prefill()->spec_prefill_begin(prompt, 4, 0);
+    check(eng->chunked_prefill()->spec_prefill_step(), "first window leaves more chunks pending");
     eng->spec_abort(0);
     const auto after_abort = eng->generate_spec(prompt, 6, 0, nullptr);
     check(after_abort == want_mono, "request after mid-prefill spec_abort matches reference");
@@ -529,13 +529,13 @@ int ds41_cuda_candidate_stride_test(const GgufFile &g, const Ds41Config &cfg, Mo
         const std::vector<uint32_t> prompt(ids.begin(), ids.begin() + end);
         const int stride = (end + 1) / 2;
         gpu.spec_abort(0);
-        gpu.spec_prefill_begin(prompt, 2, 0);
+        gpu.chunked_prefill()->spec_prefill_begin(prompt, 2, 0);
         if (!gpu.pf_work || gpu.pf_work->win_cap < 128) throw std::logic_error("candidate reuse missed row growth");
         if (end == 135) grown = gpu.pf_work->cand;
         if (end == 129 && grown) check(gpu.pf_work->cand == grown, "shrink reuses larger candidate storage");
-        check(gpu.spec_prefill_step(), "IQ first window leaves a tail");
+        check(gpu.chunked_prefill()->spec_prefill_step(), "IQ first window leaves a tail");
         inspect(0, 128, stride);
-        check(!gpu.spec_prefill_step(), "IQ second window completes");
+        check(!gpu.chunked_prefill()->spec_prefill_step(), "IQ second window completes");
         inspect(128, end - 128, stride);
         const auto ref = record(end, gpu.spec_tokens(0).at(0));
         check(gpu.spec_advance() == (end < 191), "IQ decode stops at full context");
@@ -584,8 +584,8 @@ void test_prefill_attn_chunk_and_hoist(const std::string &iq_path) {
 
     // the logits of the prompt's last row, then the greedy tokens
     auto run = [&](Engine &e, std::vector<float> &first) {
-        e.spec_prefill_begin(prompt, 4, -1);
-        while (e.spec_prefill_step()) {}
+        e.chunked_prefill()->spec_prefill_begin(prompt, 4, -1);
+        while (e.chunked_prefill()->spec_prefill_step()) {}
         check(e.first_logits(first) && first.size() == size_t(cfg.vocab), "960-chunk prefill first_logits ready");
         while (e.spec_advance()) {}
         return e.spec_finish(nullptr);
@@ -1433,8 +1433,8 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
         eng->set_ignore_eos(true);
         auto step1_drafts = [&](int drafts) {
             eng->spec_abort(0);
-            eng->spec_prefill_begin(rep, 12, drafts);
-            while (eng->spec_prefill_step()) {}
+            eng->chunked_prefill()->spec_prefill_begin(rep, 12, drafts);
+            while (eng->chunked_prefill()->spec_prefill_step()) {}
             (void) eng->spec_advance();
             uint64_t st[5] = {};
             (void) eng->spec_finish(st);
@@ -1766,8 +1766,8 @@ void test_dspark_end_to_end_parity(const std::string &iq_path) {
             // Chunked prefill + spec_abort:
             ds41_set_prefill_window(*on, 128);
             on->spec_abort(0);
-            on->spec_prefill_begin(prompt, 10, 0);
-            while (on->spec_prefill_step()) {}
+            on->chunked_prefill()->spec_prefill_begin(prompt, 10, 0);
+            while (on->chunked_prefill()->spec_prefill_step()) {}
             while (on->spec_advance()) {}
             uint64_t st_chunk[5] = {};
             const auto t_chunk = on->spec_finish(st_chunk);

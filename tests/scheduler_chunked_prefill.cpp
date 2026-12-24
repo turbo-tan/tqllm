@@ -97,12 +97,12 @@ struct MockConfig {
 
 static MockConfig * g_cfg = nullptr;
 
-class MockChunkEngine final : public tqllm::Engine, public tqllm::Readouts {
+class MockChunkEngine final : public tqllm::Engine, public tqllm::Readouts, public tqllm::ChunkedPrefill {
 public:
     explicit MockChunkEngine(MockConfig & cfg) : cfg_(cfg), slot_(size_t(cfg.slots)) {}
 
     bool incremental() const override { return true; }
-    bool has_chunked_prefill() const override { return cfg_.chunked_enabled; }
+    tqllm::ChunkedPrefill * chunked_prefill() override { return cfg_.chunked_enabled ? this : nullptr; }
     int slots() const override { return cfg_.slots; }
     void select_slot(int s) override { cur_ = s; }
     void set_continuation(int phase) override {

@@ -22,7 +22,7 @@ struct Pipe : tqllm::ByteChannel {
     void shutdown() noexcept override { closed = true; }
 };
 
-struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters {  // writes each call and its arguments as one line
+struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters, tqllm::ChunkedPrefill {  // writes each call and its arguments as one line
     std::ostringstream o;
     size_t image_pointers = 0;
     size_t loan_bytes = 0;
@@ -76,7 +76,9 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans, tqllm::LoraAdapters {  // writes
         if (p.empty()) throw std::runtime_error("empty prompt");
     }
     bool spec_advance() override { o << "advance\n"; return true; }
-    bool has_chunked_prefill() const override { return true; }
+    tqllm::ChunkedPrefill * chunked_prefill() override { return this; }
+    void spec_prefill_begin(const std::vector<uint32_t> &, uint32_t, int) override {}
+    bool spec_prefill_step() override { return false; }
     void spec_abort(int s) override { o << "abort " << s << '\n'; }
     void spec_step(const int * s, int n, bool * done) override {
         o << "spec_step";
@@ -174,7 +176,7 @@ int main() {
     r0.spec_stop();
     check(r0.spec_finish(nullptr) == std::vector<uint32_t>{7}, "spec_finish result");
     check(r0.slots() == 4 && r0.layers() == 64, "queries are local");
-    check(!r0.has_chunked_prefill() && !r1.has_chunked_prefill(), "lockstep keeps chunked prefill disabled");
+    check(!r0.chunked_prefill() && !r1.chunked_prefill(), "lockstep keeps chunked prefill disabled");
     r0.stop_followers();
     r1.follow();  // replays everything, then returns at stop
     check(pipe->q.empty(), "rank 1 read every call");
