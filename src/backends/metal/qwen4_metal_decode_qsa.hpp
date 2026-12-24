@@ -138,12 +138,29 @@ static constexpr const char* kQ4DecodeMetalQsaKernels = R"METAL(
     device float* S [[buffer(2)]],
     constant Q4DArgs& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
     using namespace mpp::tensor_ops;
     const uint b0 = (tgid.x * 4u + uint(sg)) * 32u;
     const uint NB = uint(p.BOUND), M = uint(p.M);
     if (b0 >= NB) return;
+    if (b0 + 32u > NB) {
+        const uint rem = NB - b0;
+        for (uint c = 0u; c < rem; ++c) {
+            const float4 b4 = float4(((const device half4*)(BLK + size_t(b0 + c) * 128u))[lane]);
+            for (uint r = 0u; r < M; ++r) {
+                float s = 0.0f;
+                for (uint h = 0u; h < 4u; ++h) {
+                    const float4 qh = float4(((const device half4*)(Q + (size_t(h) * 32u + r) * 128u))[lane]);
+                    const float4 ql = float4(((const device half4*)(Q + (size_t(h) * 32u + 16u + r) * 128u))[lane]);
+                    s += max(simd_sum(dot(qh + ql, b4)), 0.0f);
+                }
+                if (lane == 0u) S[size_t(r) * NB + b0 + c] = s * 0.08838834764831845f;
+            }
+        }
+        return;
+    }
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tB((device half*)BLK + size_t(b0) * 128u, dextents<int32_t, 2>(128, 32));
     constexpr auto dMac = matmul2d_descriptor(16, 32, 64, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<dMac, execution_simdgroup> op;
@@ -409,7 +426,8 @@ inline void q4d_prep_qsa_layer(
         const int made = std::min(c_qsa_blocks, bound / 4);
         const int want = bound / 4;
         if (!bl || bl->shape(0) < want) {
-            auto grown = mx::zeros({cap / 4, 128}, mx::float16);
+            const int blk_cap = ((std::max(cap / 4, want) + 31) / 32) * 32;
+            auto grown = mx::zeros({blk_cap, 128}, mx::float16);
             if (bl && made > 0)
                 grown = mx::slice_update(grown, mx::slice(*bl, {0, 0}, {made, 128}), {0, 0}, {made, 128});
             bl = grown;

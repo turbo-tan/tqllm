@@ -1360,5 +1360,52 @@ static void test_q4d_qsa_scores_and_select() {
                                               mode == 1 ? "q4d_qsa_sel_split_tie_exact" : "q4d_qsa_sel_exact_exit");
         }
     }
+    // Exact-size non-multiple-of-32 block table bounds test (NB = 513 and NB = 1025, BLK shape [NB, 128] exact):
+    // verifies the partial-tile tail path never reads past BLK and scores block NB-1 accurately.
+    for (int nb : {513, 1025}) {
+        const int kv_pre = nb * 4 + 64, cap = ((kv_pre + 1023) / 1024) * 1024;
+        std::vector<float> xv(size_t(hc) * H);
+        for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.023f * float(i)) * 0.3f;
+        std::vector<float> kv(size_t(kvheads) * cap * hd, 0.0f);
+        std::vector<float> bv(size_t(nb) * 128, 0.0f);
+        for (int b = 0; b < nb; ++b)
+            for (int d = 0; d < 128; ++d) bv[size_t(b) * 128 + d] = std::sin(0.011f * float(b) + 0.07f * float(d)) * 0.2f;
+        for (int p = 0; p < kv_pre; ++p)
+            for (int kh = 0; kh < kvheads; ++kh)
+                for (int d = 0; d < hd; ++d) kv[(size_t(kh) * cap + p) * hd + d] = 0.1f * std::cos(0.007f * float(p + d));
+        auto x = mx::array(xv.data(), {1, hc, H}, mx::float32);
+        auto kc = mx::astype(mx::array(kv.data(), {1, kvheads, cap, hd}, mx::float32), mx::bfloat16);
+        auto vc = mx::contiguous(mx::add(kc, mx::zeros({1}, mx::bfloat16)));
+        auto ki = mx::zeros({1, 1, cap, 128}, mx::float16);
+        auto kb = mx::astype(mx::array(bv.data(), {nb, 128}, mx::float32), mx::float16);
+        std::vector<float> bv_pad(size_t(((nb + 31) / 32) * 32) * 128, 0.0f);
+        std::copy(bv.begin(), bv.end(), bv_pad.begin());
+        auto kb_pad = mx::astype(mx::array(bv_pad.data(), {((nb + 31) / 32) * 32, 128}, mx::float32), mx::float16);
+        mx::eval({x, kc, vc, ki, kb, kb_pad});
+        auto run_nb = [&](mx::array* bp) {
+            auto kc_c = mx::contiguous(mx::add(kc, mx::zeros({1}, mx::bfloat16)));
+            auto vc_c = mx::contiguous(mx::add(vc, mx::zeros({1}, mx::bfloat16)));
+            auto ki_c = mx::contiguous(mx::add(ki, mx::zeros({1}, mx::float16)));
+            mx::eval({kc_c, vc_c, ki_c});
+            Q4DecodeStateSlot slot{};
+            slot.k_cache = {&kc_c}; slot.v_cache = {&vc_c};
+            slot.qsa_index = {&ki_c}; slot.qsa_blocks = {bp};
+            slot.qsa_made = {nb}; slot.qsa_want = {nb}; slot.qsa_sparse = {1};
+            slot.qsa_from = 2048; slot.exact_attention = true;
+            slot.gdn_conv = {nullptr}; slot.gdn_state = {nullptr}; slot.gdn_pending = {nullptr};
+            runner.prepare_state_buffers(slot, cap);
+            auto fo = runner.forward(x, slot, kv_pre, nullptr, nullptr, nullptr, true, false, false);
+            mx::eval(fo.logits);
+            return mx::contiguous(mx::reshape(fo.logits, {V}));
+        };
+        auto l_ex = run_nb(&kb);
+        auto l_pd = run_nb(&kb_pad);
+        auto diff = mx::max(mx::abs(mx::subtract(l_ex, l_pd)));
+        mx::eval(diff);
+        const float* rp = l_ex.data<float>();
+        bool finite = true;
+        for (int i = 0; i < V; ++i) if (!std::isfinite(rp[i])) finite = false;
+        check(finite && diff.item<float>() < 1e-4f, nb == 513 ? "q4d_qsa_exact_nb513_match" : "q4d_qsa_exact_nb1025_match");
+    }
     std::printf("q4d_qsa_scores_and_select: PASS\n");
 }
