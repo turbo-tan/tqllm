@@ -92,6 +92,8 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   its state and its drafters. No change to text or speed is intended.
 
 ### Fixed
+- **GGUF files that store every tensor with four sizes load like any other file,** for example the Unsloth Muse-Glimmer-1.5-30B `UD-Q3_K_XL`
+  and `UD-IQ3_XXS`. They were refused with `tensor token_embd.weight has unexpected shape [6656,202048,1,1]`.
 - **Muse-Glimmer-1.5 with several users: an answer that fills the context keeps its last token** (#311). A batched step dropped the token that did
   not fit another forward; the answer was one token shorter than with one user. The accepted-draft count of such a step no longer includes
   drafts after the end of the answer.
