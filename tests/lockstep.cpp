@@ -89,7 +89,6 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its ar
         return true;
     }
     void set_full_logits(bool b) override { o << "full_logits " << b << '\n'; }
-    bool kv_idle_step() override { o << "idle\n"; return false; }
     bool idle_pending() const override { return idle_left > 0; }
     bool drain_idle_collective() const noexcept override { return collective_drain_idle; }
     void drain_idle() override {
@@ -161,7 +160,6 @@ int main() {
     try { r0.prefill_state({}, 0); } catch (const tqllm::PrefillCancelled &) { threw = true; }
     check(threw, "rank 0 propagates PrefillCancelled from prefill_state");
     r0.set_full_logits(true);
-    r0.kv_idle_step();
     check(r0.idle_pending(), "idle_pending reflects rank 0 engine state (slice 1)");
     r0.drain_idle();
     check(r0.idle_pending(), "idle_pending stays true while slices remain");

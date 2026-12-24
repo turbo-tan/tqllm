@@ -189,9 +189,9 @@ struct Engine {
     virtual bool share_kept(const std::vector<uint32_t> & prompt, const std::vector<PromptImage> & images) {
         return images.empty() ? share_kept(prompt) : false;
     }
-    // While idle: true when background engine work (such as incremental full-bank expert preloading) is waiting.
+    // While idle: true when background engine work (incremental full-bank expert preloading, K/V compaction) is waiting.
     virtual bool idle_pending() const { return false; }
-    // While idle: issue one bounded slice of background work (draining expert refills or incremental preload).
+    // While idle: issue one bounded slice of background work (expert refills, incremental preload, one K/V block to compact).
     virtual void drain_idle() {}
     // True when drain_idle() runs a cross-rank collective so a follower exception must close the split link
     // instead of being treated as a recoverable rank-local error.
@@ -230,8 +230,6 @@ struct Engine {
     virtual uint32_t eos() const = 0;
     virtual uint32_t context() const = 0;
     virtual EngineMemory memory_report() const { return {}; }
-    virtual bool kv_idle_pending() const { return false; }  // TqCache compaction work is waiting (call kv_idle_step when idle)
-    virtual bool kv_idle_step() { return false; }           // compacts one old block; true while more is pending
 };
 
 // Qwen3.5 dense hybrid (Gated DeltaNet + gated attention), BF16 weights read from safetensors in `dir`.

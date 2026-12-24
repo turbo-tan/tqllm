@@ -19,7 +19,7 @@ namespace tqllm {
 namespace lockstep {
 enum class Op : uint32_t {
     stop = 1, step, verify, commit, generate_spec, ignore_eos, continuation, penalties, sampling, select_slot, spec_begin,
-    spec_advance, spec_abort, spec_step, spec_finish, drafter_features, prefill_state, full_logits, kv_idle_step,
+    spec_advance, spec_abort, spec_step, spec_finish, drafter_features, prefill_state, full_logits,
     prompt_images, spec_stop, drain_idle, lora,
 };
 
@@ -175,7 +175,6 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
         break;
     }
     case Op::full_logits: e.set_full_logits(r.get<uint8_t>() != 0); break;
-    case Op::kv_idle_step: e.kv_idle_step(); break;
     case Op::drain_idle: e.drain_idle(); break;
     case Op::prompt_images: {
         const auto v = r.vec<ImageSpan>();
@@ -344,8 +343,6 @@ public:
     uint32_t eos() const override { return e_->eos(); }
     uint32_t context() const override { return e_->context(); }
     EngineMemory memory_report() const override { return e_->memory_report(); }
-    bool kv_idle_pending() const override { return e_->kv_idle_pending(); }
-    bool kv_idle_step() override { call(lockstep::Writer(lockstep::Op::kv_idle_step)); return e_->kv_idle_step(); }
     bool idle_pending() const override { return available() && e_->idle_pending(); }
     void drain_idle() override { call(lockstep::Writer(lockstep::Op::drain_idle)); e_->drain_idle(); }
     bool drain_idle_collective() const noexcept override { return e_->drain_idle_collective(); }

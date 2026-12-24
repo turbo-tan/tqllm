@@ -72,8 +72,6 @@ int Model::slots() const { return impl_->e->slots(); }
 bool Model::incremental() const { return impl_->e->incremental(); }
 bool Model::has_chunked_prefill() const { return impl_->e->has_chunked_prefill(); }
 uint32_t Model::context() const { return impl_->e->context(); }
-bool Model::kv_idle_pending() const { return impl_->e->kv_idle_pending(); }
-bool Model::kv_idle_step() { return impl_->e->kv_idle_step(); }
 bool Model::has_drafter() const { return impl_->e->has_drafter(); }
 bool Model::native_mtp() const { return impl_->e->native_mtp(); }
 bool Model::available() const noexcept { return impl_->e->available(); }

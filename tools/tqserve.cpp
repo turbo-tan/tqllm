@@ -1273,15 +1273,11 @@ int main(int argc, char ** argv) {
                 running.store(0, std::memory_order_relaxed);
                 break;
             }
-            const bool kv_idle = !scheduler && inflight == 0 && !tqserve::context_lost() && model.kv_idle_pending();
             {  // always poll with a short timeout so SIGINT/SIGTERM wakes the loop cleanly without closing `listener` early
                 auto pf = tqnet::poll_entry(listener.fd, POLLIN);
-                const int wait_ms = kv_idle ? 20 : idle.poll_ms(inflight.load(), 200);
+                const int wait_ms = idle.poll_ms(inflight.load(), 200);
                 const int pr = tqnet::poll(&pf, 1, wait_ms);
-                if (pr == 0) {
-                    if (kv_idle && running.load(std::memory_order_relaxed)) model.kv_idle_step();
-                    continue;
-                }
+                if (pr == 0) continue;
                 if (pr < 0) {
                     const int e = tqnet::last_error();
                     if (!running.load(std::memory_order_relaxed) || tqnet::interrupted(e)) break;

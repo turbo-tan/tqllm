@@ -426,7 +426,7 @@ void Qwen35Engine::dflash_begin(const std::vector<uint32_t> & prompt, uint32_t c
         if (kv_cmp && opt.kv_compact_turn) {  // refit the old blocks on this request's queries before decoding
             const auto tc = std::chrono::steady_clock::now();
             int nb = 0;
-            for (; cmp_pending(); ++nb) kv_idle_step();
+            for (; cmp_pending(); ++nb) cmp_step();
             if (nb) std::fprintf(stderr, "tqllm: TqCache: %d blocks compacted for this turn in %.0f ms\n", nb,
                                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count());
         }

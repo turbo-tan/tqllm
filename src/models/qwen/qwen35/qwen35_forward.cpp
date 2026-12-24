@@ -195,8 +195,8 @@ bool Qwen35Engine::cmp_pending() const {
     return ev >= cmp_pos + kCmpBlock;
 }
 
-bool Qwen35Engine::kv_idle_step() {
-    if (!cmp_pending()) return false;
+void Qwen35Engine::cmp_step() {
+    if (!cmp_pending()) return;
     const auto t0 = std::chrono::steady_clock::now();
     const int64_t kr = kv_row_bytes(true), vr = kv_row_bytes(false);
     for (size_t a = 0; a < key_cache.size(); ++a) {
@@ -216,7 +216,6 @@ bool Qwen35Engine::kv_idle_step() {
     std::fprintf(stderr, "tqllm: TqCache: positions below %lld compacted %dx (%dx in the middle layers), %.0f ms\n",
                  (long long)cmp_pos, cmp_r[0], *std::min_element(cmp_r.begin(), cmp_r.end()),
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    return cmp_pending();
 }
 
 void Qwen35Engine::cmp_upload() {
