@@ -394,6 +394,21 @@ inline size_t dflash_check_keep_bytes(size_t auto_keep, size_t pool_headroom) no
     return auto_keep > pool_headroom ? auto_keep - pool_headroom : auto_keep;
 }
 
+// Post-bank head / embedding upload check on multi-slot discrete cards: returns 1 when this rank still has
+// enough room (or is a small card / already at the 1-slot floor), 0 when free VRAM dropped below `need`.
+// Under --split layer every rank votes with this flag and runs split_min (logical AND), so every rank enters
+// size_banks together whenever ANY rank fell short.
+inline int post_bank_room_ok(bool small_card, int slots, size_t free_after, size_t need) noexcept {
+    return (small_card || slots <= 1 || free_after >= need) ? 1 : 0;
+}
+
+template <class MinAll>
+inline bool post_bank_needs_resize(bool small_card, int slots, size_t free_after, size_t need, MinAll && min_all) {
+    int enough_room = post_bank_room_ok(small_card, slots, free_after, need);
+    min_all(enough_room);
+    return enough_room == 0;
+}
+
 // Keep budget beside expert banks at start-up: includes shared --context K/V once when --kv-unified shares one
 // context across slots (so measured per-slot probe state does not drop long-context K/V to ~8 MiB) plus pool_headroom.
 inline size_t auto_plan_keep_bytes(const MemRun & r, size_t state_estimate, size_t measured_keep_state,

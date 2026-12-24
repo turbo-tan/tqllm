@@ -708,6 +708,47 @@ int main() {
                   !reclaim_idle_before_bank_shrink(true, 160, 256) &&
                   !reclaim_idle_before_bank_shrink(true, 256, 256),
               "reclaim_idle_before_bank_shrink protects full-resident 256-slot GPUs and prefers bank shrink first on small/partial cards");
+
+        // Post-bank head/embedding upload resize check + --split layer rank agreement:
+        // single-rank checks (min_all no-op)
+        auto noop_min = [](int &) {};
+        check(post_bank_needs_resize(false, 256, 1500 * kMiB, 2000 * kMiB, noop_min),
+              "post_bank_needs_resize: single rank triggers resize when free < need");
+        check(!post_bank_needs_resize(false, 256, 2000 * kMiB, 2000 * kMiB, noop_min),
+              "post_bank_needs_resize: single rank skips resize when free >= need");
+        check(!post_bank_needs_resize(true, 162, 1500 * kMiB, 2000 * kMiB, noop_min),
+              "post_bank_needs_resize: small card skips resize even when free < need");
+        check(!post_bank_needs_resize(false, 1, 1500 * kMiB, 2000 * kMiB, noop_min),
+              "post_bank_needs_resize: 1-slot bank skips resize even when free < need");
+
+        // 2-rank --split layer simulation: pass 1 collects each rank's vote passed to min_all,
+        // pass 2 applies agreed = min(v0, v1) to both ranks cleanly.
+        struct RankState { bool small_card; int slots; size_t free_after; size_t need; };
+        auto split_two = [&](RankState r0, RankState r1, bool expect_resize) {
+            int v0 = 0, v1 = 0;
+            (void) post_bank_needs_resize(r0.small_card, r0.slots, r0.free_after, r0.need, [&](int & v) { v0 = v; });
+            (void) post_bank_needs_resize(r1.small_card, r1.slots, r1.free_after, r1.need, [&](int & v) { v1 = v; });
+            const int agreed = std::min(v0, v1);
+            const bool out0 = post_bank_needs_resize(r0.small_card, r0.slots, r0.free_after, r0.need, [&](int & v) { v = agreed; });
+            const bool out1 = post_bank_needs_resize(r1.small_card, r1.slots, r1.free_after, r1.need, [&](int & v) { v = agreed; });
+            return out0 == expect_resize && out1 == expect_resize;
+        };
+        check(split_two({false, 256, 3500 * kMiB, 2000 * kMiB}, {false, 256, 3000 * kMiB, 2000 * kMiB}, false),
+              "post_bank_needs_resize split: both ranks have enough room -> neither resizes");
+        check(split_two({false, 256, 3500 * kMiB, 2000 * kMiB}, {false, 256, 1500 * kMiB, 2000 * kMiB}, true),
+              "post_bank_needs_resize split: rank 1 short triggers lockstep resize on both ranks");
+        check(split_two({false, 256, 1500 * kMiB, 2000 * kMiB}, {false, 256, 3500 * kMiB, 2000 * kMiB}, true),
+              "post_bank_needs_resize split: rank 0 short triggers lockstep resize on both ranks");
+        check(split_two({false, 256, 1400 * kMiB, 2000 * kMiB}, {false, 256, 1500 * kMiB, 2000 * kMiB}, true),
+              "post_bank_needs_resize split: both ranks short triggers lockstep resize on both ranks");
+        check(split_two({true, 162, 1500 * kMiB, 2000 * kMiB}, {false, 256, 3500 * kMiB, 2000 * kMiB}, false),
+              "post_bank_needs_resize split: small_card rank + ok discrete rank -> neither resizes");
+        check(split_two({false, 1, 1500 * kMiB, 2000 * kMiB}, {false, 256, 3500 * kMiB, 2000 * kMiB}, false),
+              "post_bank_needs_resize split: 1-slot rank + ok discrete rank -> neither resizes");
+        check(split_two({true, 162, 3500 * kMiB, 2000 * kMiB}, {false, 256, 1500 * kMiB, 2000 * kMiB}, true),
+              "post_bank_needs_resize split: small_card rank + short discrete rank -> both resize");
+        check(split_two({false, 1, 3500 * kMiB, 2000 * kMiB}, {false, 256, 1500 * kMiB, 2000 * kMiB}, true),
+              "post_bank_needs_resize split: 1-slot rank + short discrete rank -> both resize");
     }
 
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
