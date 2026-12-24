@@ -1,5 +1,5 @@
 #pragma once
-// Vision encoder (Qwen3-VL & DeepSeek-V4.1 ViT) element-wise kernels; FP32 activations [n][d] row-major.
+// Vision encoder (Qwen3-VL, DeepSeek-V4.1, Muse, & NemoChonk/Pixtral ViT) kernels.
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -27,9 +27,6 @@ void vis_f32_to_bf16(const float * x, __nv_bfloat16 * y, int64_t n, cudaStream_t
 // rotary on q (columns [0, heads * hd)) and k (next heads * hd) of qkv rows (stride ld): pair (j, j + hd / 2), angle
 // pos[r][0] * base^(-4j / hd) for j < hd / 4, else pos[r][1] * base^(-4(j - hd / 4) / hd) (ggml rope VISION mode)
 void vis_rope(float * qkv, const int * pos, int n, int heads, int hd, int ld, float base, cudaStream_t);
-// Mistral/Pixtral interleaved 2D rotary on q and k of qkv rows (stride ld): adjacent complex pair (2j, 2j + 1),
-// angle pos[r][0] * base^(-4j / hd) for j < hd / 4 (freqs[::2]), else pos[r][1] * base^(-(4(j - hd / 4) + 2) / hd) (freqs[1::2]).
-void vis_rope_pixtral(float * qkv, const int * pos, int n, int heads, int hd, int ld, float base, cudaStream_t);
 // in-place softmax of each row (cols contiguous)
 void vis_softmax_rows(float * s, int rows, int cols, cudaStream_t);
 // DeepSeek-V4.1 3x3 (merge x merge) zero-padded spatial unfold: x[ph, pw, d] -> out[ny * nx, d * merge * merge]
@@ -44,6 +41,20 @@ void vis_assemble_ds41(const float * grid, const float * img_start, const float 
 // -> out[ny * (nx + 1), proj] when img_end != nullptr, or out[ny * (nx + 1) - 1, proj] when img_end == nullptr.
 void vis_assemble_pixtral(const float * grid, const float * img_break, const float * img_end,
                           float * out, int nx, int ny, int proj, cudaStream_t);
+
+// y = RMSNorm(x) * (w ? w : 1) per row of d (writes BF16 when bf16=true, else FP16)
+void vis_rms_norm_16(const float * x, const float * w, void * y16, int n, int d, float eps, bool bf16, cudaStream_t);
+// out[i] = silu(gate[i]) * up[i] in-place on 16-bit BF16/FP16 buffers
+void vis_swiglu_16(void * gate16, const void * up16, int64_t n, bool bf16, cudaStream_t);
+// Mistral/Pixtral interleaved 2D rotary in-place on 16-bit BF16/FP16 QKV rows (stride ld)
+void vis_rope_pixtral_16(void * qkv16, const int * pos, int n, int heads, int hd, int ld, float base, bool bf16,
+                         cudaStream_t);
+// merge x merge zero-padded spatial unfold from FP32 x[ph, pw, d] -> 16-bit out[ny * nx, d * merge * merge]
+void vis_unfold_merge_16(const float * x, void * out16, int ph, int pw, int d, int merge, bool bf16, cudaStream_t);
+// Full bidirectional tiled FlashAttention on 16-bit QKV [N, 3 * heads * hd] -> 16-bit O [N, heads * hd] (FP32 accum).
+// Uses BF16 MMA Tensor Cores on sm_80+ for hd == 128, and portable warp-tiled online softmax for other shapes / FP16.
+void vis_flash_attn_16(const void * qkv16, void * out16, int n, int heads, int hd, float scale, bool bf16,
+                       cudaStream_t);
 
 // prompt embeddings: row j of x (width h) <- img[tab[4 j]] where tab[4 j] >= 0 (image tokens; tab layout as the
 // M-RoPE positions: [n][4] = source row, t, h, w)
