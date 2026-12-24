@@ -269,6 +269,7 @@ public:
     Basis basis() const override { return Basis::Plain; }
     bool has_expert_matvec() const override { return has_mma_m16n8() || device_caps().dp4a; }
     bool has_expert_a8() const override { return has_mma_m16n8() || device_caps().dp4a; }
+    bool has_expert_moe_a8_fused() const override { return has_expert_a8(); }
 
     bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t & slot) const override {
         if (type != GGML_FITQ_EXPS || rows <= 0 || rows % 16 || cols <= 0 || cols % 16 || cols > 8192 ||

@@ -638,40 +638,74 @@ V2MatParts resolve_fitq2_parts(const V2Manifest & manifest,
     return parts;
 }
 
+bool try_validate_fitq2_header(const char * data, size_t size,
+                               int64_t expected_rows, int64_t expected_cols,
+                               int expected_code, int require_expert,
+                               FitqMat & hdr_out, const char ** err_out) noexcept {
+    auto bad = [&](const char * msg) {
+        if (err_out) *err_out = msg;
+        return false;
+    };
+    if (!data || size < sizeof(FitqMat)) return bad("header size");
+    FitqMat hdr{};
+    std::memcpy(&hdr, data, sizeof hdr);
+    if (hdr.magic != FitqMat{}.magic) return bad("magic");
+    if (!is_v2_code(hdr.code)) return bad("code");
+    if (expected_code >= 0 && hdr.code != uint8_t(expected_code)) return bad("type/code");
+    if (hdr.rows == 0 || (hdr.rows % 128u) != 0) return bad("rows");
+    if (expected_rows > 0 && hdr.rows != uint64_t(expected_rows)) return bad("rows");
+    if (hdr.cols == 0 || (hdr.cols % 128u) != 0) return bad("cols");
+    if (expected_cols > 0 && hdr.cols != uint64_t(expected_cols)) return bad("cols");
+    if (hdr.rot_in_log2 != 7) return bad("rot_in_log2");
+    if (hdr.rot_out_log2 != 0 && hdr.rot_out_log2 != 7) return bad("rot_out_log2");
+    for (uint32_t r : hdr.reserved) if (r != 0) return bad("reserved");
+    const bool has_out = hdr.rot_out_log2 != 0;
+    const uint8_t want_flags = uint8_t(kFitqV2Flags | kFitqFlagInSign | (has_out ? kFitqFlagOutSign : 0u));
+    if (hdr.flags != want_flags) return bad("flags");
+    if (hdr.sign_bytes != hdr.cols / 8u) return bad("sign_bytes");
+    if (hdr.row_scale_bytes != uint64_t(hdr.rows) * 4u) return bad("row_scale_bytes");
+    if (hdr.out_sign_bytes != (has_out ? hdr.rows / 8u : 0u)) return bad("out_sign_bytes");
+    const uint64_t tile_b = fitq_tile_bytes(hdr.code);
+    const uint64_t tiles = (uint64_t(hdr.rows) / 16u) * (uint64_t(hdr.cols) / 16u);
+    if (tile_b == 0 || hdr.stream_bytes != tiles * tile_b) return bad("stream_bytes");
+    if (!std::isfinite(hdr.unit) || hdr.unit <= 0.0f) return bad("unit");
+    if (!std::isfinite(hdr.centre) || hdr.centre != fitq_code_centre(hdr.code)) return bad("centre");
+    if (require_expert == 0 && hdr.slot_bytes != 0) return bad("slot_bytes");
+    if (require_expert == 1 && hdr.slot_bytes == 0) return bad("slot_bytes");
+    const uint64_t st_off = fitq_stream_offset(hdr, false);
+    if (hdr.slot_bytes != 0) {
+        if ((hdr.slot_bytes % 64u) != 0 || hdr.slot_bytes != size ||
+            st_off > size || hdr.stream_bytes > size - st_off) {
+            return bad("slot_bytes");
+        }
+    } else {
+        if (st_off > size || hdr.stream_bytes != size - st_off) return bad("payload length");
+    }
+    hdr_out = hdr;
+    return true;
+}
+
+FitqMat validate_fitq2_header(std::span<const char> raw,
+                              int64_t expected_rows, int64_t expected_cols,
+                              int expected_code, int require_expert,
+                              const char * prefix) {
+    FitqMat hdr{};
+    const char * err = nullptr;
+    if (!try_validate_fitq2_header(raw.data(), raw.size(), expected_rows, expected_cols,
+                                   expected_code, require_expert, hdr, &err)) {
+        throw std::runtime_error(std::string(prefix) + ": invalid " + (err ? err : "header"));
+    }
+    return hdr;
+}
+
 std::vector<char> reorder_fitq2_payload(std::span<const char> raw,
                                         const std::vector<uint32_t> & row_order, uint64_t row_block, uint64_t row_offset,
                                         const std::vector<uint32_t> & col_order, uint64_t col_block, uint64_t col_offset) {
-    if (raw.size() < sizeof(FitqMat)) fail("reorder", "truncated FitqMat header");
-    FitqMat hdr{};
-    std::memcpy(&hdr, raw.data(), sizeof hdr);
-    if (hdr.magic != FitqMat{}.magic) fail("reorder", "bad FitqMat magic");
-    if (!is_v2_code(hdr.code)) fail("reorder", "invalid FITQ 2.0 code");
-    if (hdr.rows == 0 || (hdr.rows % 128u) != 0 || hdr.cols == 0 || (hdr.cols % 128u) != 0)
-        fail("reorder", "rows/cols must be positive multiples of 128");
-    if (hdr.rot_in_log2 != 7 || (hdr.rot_out_log2 != 0 && hdr.rot_out_log2 != 7))
-        fail("reorder", "invalid FITQ 2.0 rotation block");
-    for (uint32_t r : hdr.reserved) if (r != 0) fail("reorder", "non-zero reserved header field");
-    const bool has_out = hdr.rot_out_log2 > 0;
-    const uint8_t want_flags = uint8_t(kFitqV2Flags | kFitqFlagInSign | (has_out ? kFitqFlagOutSign : 0u));
-    if (hdr.flags != want_flags) fail("reorder", "invalid FITQ 2.0 flags");
-    if (hdr.sign_bytes != hdr.cols / 8u || hdr.row_scale_bytes != uint64_t(hdr.rows) * 4u ||
-        hdr.out_sign_bytes != (has_out ? hdr.rows / 8u : 0u))
-        fail("reorder", "section byte-size mismatch");
+    const FitqMat hdr = validate_fitq2_header(raw, 0, 0, -1, -1, "fitq_v2: reorder");
     const uint32_t tile_b = fitq_tile_bytes(hdr.code);
     const uint64_t kt = uint64_t(hdr.cols) / 16u;
     const uint64_t nt = uint64_t(hdr.rows) / 16u;
-    if (kt * nt * tile_b != hdr.stream_bytes) fail("reorder", "stream_bytes mismatch");
-
-    const bool aligned = hdr.slot_bytes != 0;
-    const uint64_t st_off = fitq_stream_offset(hdr, aligned);
-    if (aligned) {
-        if ((hdr.slot_bytes % 64u) != 0 || hdr.slot_bytes != raw.size() ||
-            st_off > raw.size() || hdr.stream_bytes > raw.size() - st_off)
-            fail("reorder", "slot size mismatch");
-    } else {
-        if (st_off > raw.size() || hdr.stream_bytes != raw.size() - st_off)
-            fail("reorder", "payload size mismatch");
-    }
+    const uint64_t st_off = fitq_stream_offset(hdr, false);
     validate_order(row_order, row_block, row_offset, hdr.rows, "row_order");
     validate_order(col_order, col_block, col_offset, hdr.cols, "col_order");
     if (row_order.empty() && col_order.empty()) return std::vector<char>(raw.begin(), raw.end());

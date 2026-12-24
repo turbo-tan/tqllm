@@ -194,6 +194,7 @@ struct WeightFormat {
     //                        down_ws >= expert_a8_act_bytes(d.cols, a, false);
     //                        extra_ws >= expert_moe_a8_fused_extra_bytes(ff, hidden, routes) (flat routes only; counts must be null)
     virtual bool has_expert_a8() const { return false; }
+    virtual bool has_expert_moe_a8_fused() const { return false; }
     size_t expert_a8_act_bytes(int cols, int assignments, bool paired) const {
         return paired ? 2 * a8_act_bytes(cols, assignments) : a8_act_bytes(cols, assignments);
     }

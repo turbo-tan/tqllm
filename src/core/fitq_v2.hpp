@@ -67,6 +67,18 @@ V2MatParts resolve_fitq2_parts(const V2Manifest & manifest,
                                const V2Packed & rec,
                                const std::map<std::string, SafeTensor> & st_index);
 
+// Validate a serialized FITQ 2.0 FitqMat payload header and section sizes.
+// expected_rows/cols <= 0 skip shape match; expected_code < 0 skips code match;
+// require_expert: -1 allow dense or expert, 0 require dense (slot_bytes == 0), 1 require expert (slot_bytes > 0).
+bool try_validate_fitq2_header(const char * data, size_t size,
+                               int64_t expected_rows, int64_t expected_cols,
+                               int expected_code, int require_expert,
+                               FitqMat & hdr_out, const char ** err_out = nullptr) noexcept;
+FitqMat validate_fitq2_header(std::span<const char> raw,
+                              int64_t expected_rows, int64_t expected_cols,
+                              int expected_code, int require_expert,
+                              const char * prefix);
+
 // Permute 128-aligned row and/or column blocks of a validated FITQ 2.0 FitqMat payload.
 // `row_order` / `col_order` map output block j -> source block order[j] of size `block` starting at `offset`.
 std::vector<char> reorder_fitq2_payload(std::span<const char> raw,
