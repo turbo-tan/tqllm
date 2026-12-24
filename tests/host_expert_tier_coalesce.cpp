@@ -1,0 +1,302 @@
+// HostExpertTier size-class coalescing, water-filling deficit caps, and chunk trimming tests (no GPU).
+#include "host_expert_tier.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using tqllm::HostExpertTier;
+
+static void require(bool ok, const std::string & why) {
+    if (!ok) throw std::runtime_error(why);
+}
+
+static const std::function<void()> no_fence;
+
+static void test_coalesce_and_class_blocks() {
+    // 1) < 5 distinct non-zero classes, max_ratio <= 1.0, negative, or NaN must not coalesce
+    //    (protects DS41/Qwen4/MXFP4/EXL3 and 2-class trunk+MTP layouts).
+    const std::vector<size_t> four{4096, 4608, 5120, 5632, 0, 4096};
+    require(tqllm::host_tier_coalesce_size_classes(four, 1.18, 5) == four,
+            "< 5 distinct non-zero classes must not coalesce");
+    const std::vector<size_t> six{2048, 3072, 3328, 3584, 5120, 5632, 0};
+    require(tqllm::host_tier_coalesce_size_classes(six, 1.0, 5) == six,
+            "max_ratio <= 1.0 disables coalescing");
+    require(tqllm::host_tier_coalesce_size_classes(six, -1.5, 5) == six,
+            "negative max_ratio disables coalescing");
+    require(tqllm::host_tier_coalesce_size_classes(six, std::numeric_limits<double>::quiet_NaN(), 5) == six,
+            "NaN max_ratio disables coalescing");
+    require(tqllm::host_tier_coalesce_size_classes(six, std::numeric_limits<double>::infinity(), 5) == six,
+            "Inf max_ratio disables coalescing");
+
+    // Descending: 5632 absorbs 5120 (1.10 <= 1.18); 3584 absorbs 3328 & 3072 (1.167 <= 1.18); 2048 alone.
+    const std::vector<size_t> expect{2048, 3584, 3584, 3584, 5632, 5632, 0};
+    require(tqllm::host_tier_coalesce_size_classes(six, 1.18, 5) == expect,
+            ">= 5 distinct classes coalesce descending within ratio and preserve zeros");
+
+    // 2) Overflow-safe host_tier_class_blocks guards zero, large products, and INT_MAX clamping.
+    require(tqllm::host_tier_class_blocks(0, 4, 100) == 0 &&
+            tqllm::host_tier_class_blocks(100, 0, 100) == 0 &&
+            tqllm::host_tier_class_blocks(100, 4, 0) == 0,
+            "host_tier_class_blocks handles zero inputs");
+    const size_t huge_sum = (size_t(1) << 62) + 17u;
+    const size_t huge_bytes = huge_sum - 1u;
+    require(tqllm::host_tier_class_blocks(huge_bytes, 1000, huge_sum) == 999,
+            "host_tier_class_blocks avoids (bytes % sum) * layers overflow");
+    require(tqllm::host_tier_class_blocks(std::numeric_limits<size_t>::max(), 100, 1) ==
+                std::numeric_limits<int>::max(),
+            "host_tier_class_blocks clamps to INT_MAX instead of wrapping negative");
+    require(tqllm::host_tier_class_blocks(huge_bytes, huge_bytes, huge_sum) ==
+                std::numeric_limits<int>::max(),
+            "host_tier_class_blocks clamps lo > INT_MAX without underflowing max_i - lo");
+}
+
+static void test_pack_class_blocks_proportional_and_caps() {
+    // Uncapped multi-class proportionality regressions (must match exact pre-diff floor + remainder).
+    {
+        const std::vector<size_t> s1{15089116, 10557870, 4825470};
+        const std::vector<size_t> c1{28, 9, 27};
+        const auto r1 = tqllm::host_tier_pack_class_blocks(size_t(512) * 1024u * 1024u, s1, c1);
+        require((r1 == std::vector<int>{23, 7, 24}),
+                "uncapped 3-class 512 MiB packing preserves exact proportional floor [23, 7, 24]");
+
+        const std::vector<size_t> s2{5138, 4023, 1049, 4046};
+        const std::vector<size_t> c2{37, 6, 6, 47};
+        const auto r2 = tqllm::host_tier_pack_class_blocks(255298, s2, c2);
+        require((r2 == std::vector<int>{22, 4, 4, 30}),
+                "uncapped 4-class packing preserves exact proportional floor [22, 4, 4, 30]");
+    }
+
+    // Water-filling single-class cap + byte redistribution into uncapped class.
+    {
+        const std::vector<size_t> sizes{1000, 4000};
+        const std::vector<size_t> weights{1, 10};
+        const auto uncapped = tqllm::host_tier_pack_class_blocks(45000, sizes, weights);
+        const auto capped = tqllm::host_tier_pack_class_blocks(45000, sizes, weights, {2, 100});
+        require(uncapped[0] > 2 && capped[0] == 2 && capped[1] == 10 &&
+                size_t(capped[0]) * sizes[0] + size_t(capped[1]) * sizes[1] <= 45000,
+                "water-filling cap clamps small class within budget");
+        const auto redist = tqllm::host_tier_pack_class_blocks(46000, sizes, weights, {2, 100});
+        require(redist[0] == 2 && redist[1] == 11,
+                "bytes freed by capped class redistribute to uncapped class");
+        const auto all_cap = tqllm::host_tier_pack_class_blocks(100000, sizes, weights, {2, 3});
+        require(all_cap[0] == 2 && all_cap[1] == 3, "all-classes-capped returns exact caps");
+    }
+
+    // Multi-class simultaneous capping is order-independent.
+    {
+        const std::vector<size_t> sizes_a{1000, 2000, 4000};
+        const std::vector<size_t> weights_a{10, 10, 10};
+        const std::vector<int> caps_a{3, 4, 100};
+        const auto ra = tqllm::host_tier_pack_class_blocks(50000, sizes_a, weights_a, caps_a);
+        const std::vector<size_t> sizes_b{2000, 1000, 4000};
+        const std::vector<size_t> weights_b{10, 10, 10};
+        const std::vector<int> caps_b{4, 3, 100};
+        const auto rb = tqllm::host_tier_pack_class_blocks(50000, sizes_b, weights_b, caps_b);
+        require(ra[0] == 3 && ra[1] == 4 && rb[1] == 3 && rb[0] == 4 && ra[2] == rb[2] && ra[2] == 9,
+                "simultaneous multi-class capping is order-independent and redistributes remaining bytes");
+    }
+}
+
+static void test_trim_chunk_plan_and_small_host_caps() {
+    // 1) Partial-RAM tail slack trimming converts reclaimed bytes into extra chunks up to max_needed_chunks.
+    {
+        constexpr size_t kRaw = 512u * 1024u * 1024u;
+        constexpr size_t kAlign = 2u * 1024u * 1024u;
+        constexpr size_t kPacked = 503u * 1024u * 1024u;  // aligns up to 504 MiB
+        constexpr size_t kSlot = 10u * 1024u * 1024u;
+        const auto tr = tqllm::host_tier_trim_chunk_plan(
+            kRaw, 63, size_t(63) * kRaw, kPacked, kSlot, kAlign, /*all_capped=*/false, /*max_needed_chunks=*/110);
+        require(tr.trimmed && tr.chunk_bytes == 504u * 1024u * 1024u && tr.elastic_chunks == 64 &&
+                tr.want_bytes == 64u * tr.chunk_bytes,
+                "partial-RAM tail trim shrinks chunk to 504 MiB and adds 1 chunk inside want_bytes");
+    }
+
+    // 2) All-classes-capped surplus-RAM rank (e.g. EXL3 1.75bpw on 96 GiB): NEVER inflates elastic_chunks!
+    {
+        constexpr size_t kRaw = 512u * 1024u * 1024u;
+        constexpr size_t kAlign = 2u * 1024u * 1024u;
+        constexpr size_t kPacked = 289u * 1024u * 1024u;  // aligns up to 290 MiB
+        constexpr size_t kSlot = 12u * 1024u * 1024u;
+        const auto tr = tqllm::host_tier_trim_chunk_plan(
+            kRaw, 157, size_t(157) * kRaw, kPacked, kSlot, kAlign, /*all_capped=*/true, /*max_needed_chunks=*/157);
+        require(tr.trimmed && tr.chunk_bytes == 290u * 1024u * 1024u && tr.elastic_chunks == 157 &&
+                tr.want_bytes == 157u * tr.chunk_bytes,
+                "all-capped chunk trim preserves elastic_chunks and reduces pinned RAM instead of inflating");
+    }
+
+    // 3) Single-class tier leaves class_caps disabled (all_capped == false).
+    {
+        const std::vector<size_t> single{10000, 10000, 10000};
+        const std::vector<int> vram{50, 50, 50};
+        const auto p = HostExpertTier::pack_chunk(single, 100000, 64, vram, 1.0, 20);
+        require(!p.all_capped && p.total_blocks == 10,
+                "single-class tier skips inter-class caps and fills full chunk");
+    }
+
+    // 4) Tiny-deficit / full-VRAM class on a small (< 32-chunk) host floors effective deficit at 32 so
+    //    cap * target_chunks >= 32 (does not break per-class min_blocks == 32).
+    {
+        const std::vector<size_t> two{4096, 8192};
+        const std::vector<int> vram{64, 8};  // layer 0 full in VRAM (def 1 -> cap 2); layer 1 def 56 -> cap 4
+        const auto p = HostExpertTier::pack_chunk(two, 32 * 1024, 64, vram, 1.0, /*target_chunks=*/16);
+        require(p.per_layer[0] == 2 && p.per_layer[1] == 3 && !p.all_capped,
+                "small-host tiny-deficit class stays viable without over-capping");
+        // Verify cap allows >= 2 blocks/chunk when target_chunks=16 (ceil(32/16) == 2), and flags all_capped.
+        const auto p_big = HostExpertTier::pack_chunk(two, 1024 * 1024, 64, vram, 1.0, /*target_chunks=*/16);
+        require(p_big.per_layer[0] == 2 && p_big.per_layer[1] == 4 && p_big.all_capped &&
+                size_t(p_big.per_layer[0]) * 16u >= 32u,
+                "full-VRAM class caps at ceil(32 / 16) == 2 blocks/chunk on 16-chunk host");
+    }
+}
+
+static void test_coalesced_tier_end_to_end() {
+    // Default args (max_class_ratio = 1.0, target_chunks = 0) keep layer_bytes == block_bytes.
+    {
+        const std::vector<size_t> lbytes{4096, 4608, 8192, 8704, 2048};
+        std::vector<char> mem(64 * 1024, 0);
+        HostExpertTier def_tier(5, 32, lbytes, mem.data(), mem.size(),
+                                [&](int l, int e, char * dst) { std::memset(dst, char(e), lbytes[size_t(l)]); }, 1);
+        for (int l = 0; l < 5; ++l) {
+            require(def_tier.layer_bytes(l) == lbytes[size_t(l)] && def_tier.block_bytes(l) == lbytes[size_t(l)],
+                    "default args keep block_bytes == layer_bytes");
+        }
+    }
+
+    // 5 distinct sizes -> coalesces {4096, 4608} -> 4608, {8192, 8704} -> 8704, {2048} -> 2048.
+    const std::vector<size_t> lbytes{4096, 4608, 8192, 8704, 2048};
+    constexpr int kExperts = 128;
+    const std::vector<int> vram2{10, 10, 10, 10, 88};  // layer 4 deficit = 40 -> cap = ceil(40 / 20) = 2
+    constexpr int kTargetChunks = 20;
+    constexpr size_t kChunkRaw = 64 * 1024;
+    const auto pk = HostExpertTier::pack_chunk(lbytes, kChunkRaw, kExperts, vram2, 1.18, kTargetChunks);
+    require(pk.per_layer[4] <= 2 && pk.per_layer[0] == pk.per_layer[1] && pk.per_layer[2] == pk.per_layer[3] &&
+            pk.per_layer[0] > 0 && pk.per_layer[2] > 0 && pk.packed_bytes > 0 && pk.packed_bytes <= kChunkRaw,
+            "coalesced pack_chunk groups pools and enforces cap on small class");
+    const auto trim_pk = HostExpertTier::pack_chunk(lbytes, pk.packed_bytes, kExperts, vram2, 1.18, kTargetChunks);
+    require(trim_pk.per_layer == pk.per_layer && trim_pk.total_blocks == pk.total_blocks,
+            "trimming chunk to packed_bytes preserves exact per-class block counts");
+
+    std::vector<char> c0(pk.packed_bytes, 0), c1(pk.packed_bytes, 0);
+    HostExpertTier tier(5, kExperts, lbytes, nullptr, 0,
+                        [&](int l, int e, char * dst) {
+                            // Write exact layer_bytes[l] (NOT padded block_bytes[l]) to verify staging bounds.
+                            std::memset(dst, char((l + 1) * 16 + (e & 15)), lbytes[size_t(l)]);
+                        },
+                        2, pk.packed_bytes, 2, kExperts, vram2, 1.18, kTargetChunks);
+    tier.set_track_unique_reads(true);
+    tier.attach(0, c0.data());
+    tier.attach(1, c1.data());
+    require(tier.layer_bytes(0) == 4096 && tier.block_bytes(0) == 4608,
+            "merged smaller layer exposes exact layer_bytes < padded block_bytes");
+    require(tier.layer_bytes(1) == 4608 && tier.block_bytes(1) == 4608,
+            "pool max layer has layer_bytes == block_bytes");
+    require(tier.layer_per_chunk(0) == pk.per_layer[0] && tier.layer_per_chunk(4) == pk.per_layer[4],
+            "layer_per_chunk matches pack_chunk");
+
+    // 1) prepare_scan_lot exact staging stride (n * layer_bytes(0) = n * 4096, NOT n * 4608).
+    tier.set_frequency_admission(true);
+    std::vector<char> exact_stg;
+    std::vector<const char *> ptrs;
+    int budget = 0;
+    std::vector<uint8_t> none_mask(kExperts, 0);
+    const bool staged = tier.prepare_scan_lot(
+        0, {1, 2, 3}, &none_mask, /*allow_free_without_mask=*/false, budget,
+        [&](size_t n) { exact_stg.assign(n * lbytes[0], 0); return exact_stg.data(); }, ptrs);
+    tier.unpin_all();
+    require(staged && ptrs.size() == 3 &&
+            ptrs[0] == exact_stg.data() && ptrs[1] == exact_stg.data() + lbytes[0] &&
+            ptrs[2] == exact_stg.data() + 2u * lbytes[0] &&
+            ptrs[2][lbytes[0] - 1] == char(16 + 3),
+            "prepare_scan_lot uses exact layer_bytes stride for staging");
+    require(tier.stats().stream_read_bytes == 3u * lbytes[0],
+            "stream_read_bytes accounts exact layer_bytes");
+    require(tier.unique_read_stats().req_bytes == 3u * lbytes[0],
+            "unique_read_stats accounts exact layer_bytes");
+
+    // 2) Cross-layer sharing within the coalesced {0, 1} pool + exact load_bytes.
+    const int pool_cap = tier.class_active_blocks(0);
+    require(pool_cap == 2 * pk.per_layer[0] && pool_cap >= 4, "coalesced pool combines both chunks");
+    std::vector<int> l0_ids;
+    l0_ids.reserve(size_t(pool_cap));
+    for (int i = 0; i < pool_cap; ++i) l0_ids.push_back(i);
+    tier.ensure(0, l0_ids, no_fence);
+    tier.unpin_all();
+    tier.complete(tier.mark() + 1);
+    require(tier.layer_resident(0) == pool_cap &&
+            tier.stats().load_bytes == uint64_t(pool_cap) * uint64_t(lbytes[0]),
+            "layer 0 uses full shared coalesced pool and accounts exact load_bytes");
+
+    // 3) CpuLaneFetch on smaller merged layer 0 (bypass miss into scratch).
+    HostExpertTier::CpuLaneFetch f{};
+    tier.begin_cpu_lane_fetch(0, {0, 60}, no_fence, f, /*is_decode=*/true);
+    tier.finish_cpu_lane_fetch(f);
+    require(f.ptrs[0] && f.ptrs[1] && f.ptrs[0][lbytes[0] - 1] == char(16) &&
+            f.ptrs[1][lbytes[0] - 1] == char(16 + (60 & 15)),
+            "begin/finish_cpu_lane_fetch handles merged smaller layer cleanly");
+    tier.unpin_all();
+
+    // 4) begin_read_into / finish_read_into & synchronous read_into on smaller merged layer 0:
+    //    exact stage_stride == layer_bytes(0) accepted; stage_stride < layer_bytes(0) throws.
+    {
+        std::vector<char> ri_buf(2u * lbytes[0], 0);
+        HostExpertTier::ReadIntoJob job{};
+        bool threw = false;
+        try {
+            tier.begin_read_into(0, {70, 71}, ri_buf.data(), lbytes[0] - 1u, /*admit_free=*/false, job);
+        } catch (const std::invalid_argument &) {
+            threw = true;
+        }
+        require(threw, "begin_read_into rejects stage_stride < layer_bytes(0)");
+
+        const uint64_t sb_ri = tier.stats().stream_read_bytes;
+        tier.begin_read_into(0, {70, 71}, ri_buf.data(), lbytes[0], /*admit_free=*/false, job);
+        tier.finish_read_into(job);
+        require(job.ptrs[0] == ri_buf.data() && job.ptrs[1] == ri_buf.data() + lbytes[0] &&
+                ri_buf[lbytes[0] - 1] == char(16 + (70 & 15)) &&
+                ri_buf[2u * lbytes[0] - 1] == char(16 + (71 & 15)) &&
+                tier.stats().stream_read_bytes == sb_ri + 2u * lbytes[0],
+                "begin/finish_read_into writes exact layer_bytes(0) stride and stream_read_bytes");
+
+        const uint64_t sb_before = tier.stats().stream_read_bytes;
+        std::vector<char> ri_sync(lbytes[0], 0);
+        tier.read_into(0, {72}, {ri_sync.data()});
+        require(ri_sync[lbytes[0] - 1] == char(16 + (72 & 15)) &&
+                tier.stats().stream_read_bytes == sb_before + lbytes[0],
+                "read_into writes exact layer_bytes(0) stride and updates stream_read_bytes");
+    }
+
+    // 5) demote on smaller merged layer 0 accounts exact layer_bytes(0) in demote_bytes.
+    {
+        tier.set_frequency_admission(false);
+        const uint64_t db_before = tier.stats().demote_bytes;
+        char * dptr = tier.demote(0, 99, no_fence);
+        require(dptr != nullptr && tier.stats().demote_bytes == db_before + lbytes[0],
+                "demote on merged smaller layer accounts exact layer_bytes(0)");
+        std::memset(dptr, char(0x5A), lbytes[0]);
+        tier.unpin_all();
+        tier.complete(tier.mark() + 1);
+        const char * found = tier.find(0, 99);
+        require(found == dptr && found[lbytes[0] - 1] == char(0x5A),
+                "demoted expert on merged smaller layer is retrievable via find()");
+    }
+}
+
+int main() {
+    try {
+        test_coalesce_and_class_blocks();
+        test_pack_class_blocks_proportional_and_caps();
+        test_trim_chunk_plan_and_small_host_caps();
+        test_coalesced_tier_end_to_end();
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "host_expert_tier_coalesce: FAIL %s\n", e.what());
+        return 1;
+    }
+    std::printf("host_expert_tier_coalesce: ok\n");
+    return 0;
+}

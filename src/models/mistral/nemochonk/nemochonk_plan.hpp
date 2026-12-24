@@ -45,7 +45,7 @@ struct NemoChonkVramPlan {
     uint64_t scratch_per_rank_bytes = 0; // activation scratch + dequant_half per rank
     uint64_t routed_expert_bytes = 0;    // VRAM of full banks of all trunk (+ optional MTP) MoE layers
     uint64_t host_expert_bytes = 0;      // the same experts in the RAM tier, whose blocks all have the widest expert's size
-    uint64_t mtp_expert_bytes = 0;       // MTP routed expert bytes (weighted 1.6x or 3.4x under NVMe spill to match setup_experts)
+    uint64_t mtp_expert_bytes = 0;       // MTP routed expert bytes (weighted 1.6x or 3.75x under NVMe spill to match setup_experts)
     uint64_t max_expert_slot_bytes = 0;  // single expert (up + down) bank bytes
     uint64_t kv_total_bytes = 0;         // BF16 K + BF16 V + BF16 indexer K across all attention layers
     uint64_t gdp_state_bytes = 0;        // FP32 recurrent S [H, D_k, D_v] + conv1d history across all GDP layers
@@ -694,7 +694,7 @@ inline constexpr int nemochonk_mtp_max_depth(int limit, bool nvme_spill) noexcep
 }
 
 inline constexpr double nemochonk_mtp_vram_spread(bool expect_nvme_spill) noexcept {
-    return expect_nvme_spill ? 3.4 : 1.6;
+    return expect_nvme_spill ? 3.75 : 1.6;
 }
 
 // Per-layer split weights for `--split layer`: balances dense + KV + proportional expert share across ranks.

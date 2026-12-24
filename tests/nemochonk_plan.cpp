@@ -747,6 +747,8 @@ int main() {
           "mtp_continue: cum=0.61 stops in deep tier 3");
     check(!nemochonk_mtp_should_continue_tier(0, 0.45f, 0.45f, true, 2),
           "mtp_continue: cum=0.45 (<0.55) stops even in light tier 2");
+    check(nemochonk_mtp_vram_spread(false) == 1.6 && nemochonk_mtp_vram_spread(true) == 3.75,
+          "mtp_vram_spread: 1.6x full-RAM, 3.75x under NVMe spill");
 
     // High-cap HostTier trigger (84% cap for models whose experts exceed 60% of host RAM, e.g. IQ2_XXS on 128 GiB)
     // and heavy-RAM full-fit Tier-1 MTP gating.

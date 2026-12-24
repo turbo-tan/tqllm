@@ -29,7 +29,8 @@ struct Fitq2ActBlock {
 
 struct Fitq2BandScratch {
     std::vector<Fitq2ActBlock> act_g, act_u, act_d;
-    std::vector<float> dn_fp32;
+    std::vector<float> ks_g;     // Stage 1 K-slice gate partials (only allocated for SwiGLU)
+    std::vector<float> dn_fp32;  // Reused for Stage 1 K-slice up partials, then Stage 3 K-slice down partials
     std::vector<int> uniq_toks;
     std::vector<int> tok_idx;
     std::vector<int> fused_idx, par_idx, order, par_off;
@@ -102,8 +103,13 @@ inline void fitq2_matmul_stream(const Fitq2SlotView & w, const Fitq2ActBlock * a
 void fitq2_matmul_bands_scalar(const Fitq2SlotView & w, const Fitq2ActBlock * acts, int m,
                                int b_lo, int b_hi, float * const * y_ptrs);
 
-// Full FITQ 2.0 MoE expert-batch executor used by HostTierCpuExec (balanced fused & band/tile-parallel
-// dispatch preserving exact 1t == Nt bitwise determinism).
+// Choose contiguous chunk count per expert for `n_units` units across `eff_threads` cores, minimizing
+// predicted makespan with a contiguity penalty per extra split (pure planner helper).
+int fitq2_pick_chunks(int n_units, int ne, int eff_threads, bool hetero = false, int max_chunks = 0) noexcept;
+
+// Full FITQ 2.0 MoE expert-batch executor used by HostTierCpuExec (balanced fused, contiguous K-sliced,
+// and band-parallel dispatch; bit-deterministic across repeated runs at fixed `(ne, eff_threads)`, and
+// matching 1t bit-for-bit on fused/band paths or within <= 1 BF16 ULP under K-slice FP32 reassociation).
 void fitq2_exec_experts(const Fitq2ExpertGroup * groups, int ne, int total_flat, int hidden, int ff,
                         bool has_gate, int eff_threads, const float * x_f32,
                         Fitq2Act128Fn act128, float act_param, Fitq2StoreBf16Fn store_bf16,

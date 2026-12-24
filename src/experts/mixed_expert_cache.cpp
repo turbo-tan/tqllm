@@ -153,7 +153,7 @@ std::vector<int> MixedExpertCache::prepare_impl(int layer, const std::vector<int
         s.tier_epoch();
         if (!missing.empty()) {
             const size_t exp_b = State::expert_bytes(*bank);
-            if (s.tier->block_bytes(layer) != exp_b)
+            if (s.tier->layer_bytes(layer) != exp_b || s.tier->block_bytes(layer) < exp_b)
                 throw std::invalid_argument("mixed cache: host tier differs from bank row layout");
             if (scan_bypass || hot_stream_bypass) {
                 // Scan-resistant prefill lot:
