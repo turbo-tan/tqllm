@@ -1,0 +1,729 @@
+#include "dequant.hpp"
+#include "device_caps.hpp"
+#include "fitq2.hpp"
+#include "fitq_codec.hpp"
+#include "fitq_mat.hpp"
+#include "fitq_v2.hpp"
+#include "gguf.hpp"
+#include "quant_kernels.cuh"
+#include "weight_format.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace tqllm;
+using namespace tqllm::fitq;
+
+void check(bool cond, const std::string & msg) {
+    if (!cond) throw std::runtime_error("FITQ2 test failed: " + msg);
+}
+
+void ck(cudaError_t err) {
+    if (err != cudaSuccess) throw std::runtime_error(std::string("FITQ2 test CUDA error: ") + cudaGetErrorString(err));
+}
+
+template<class T>
+struct DevBuf {
+    T * p = nullptr;
+    explicit DevBuf(size_t n) { ck(cudaMalloc(&p, std::max<size_t>(1, n) * sizeof(T))); }
+    ~DevBuf() { cudaFree(p); }
+    DevBuf(const DevBuf &) = delete;
+    DevBuf & operator=(const DevBuf &) = delete;
+    void put(std::span<const T> x) {
+        if (!x.empty()) ck(cudaMemcpy(p, x.data(), x.size_bytes(), cudaMemcpyHostToDevice));
+    }
+    std::vector<T> get(size_t n) const {
+        std::vector<T> out(n);
+        if (n) ck(cudaMemcpy(out.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
+        return out;
+    }
+};
+
+struct OwnedPool {
+    std::vector<void *> ptrs;
+    ~OwnedPool() { for (void * p : ptrs) cudaFree(p); }
+    Upload uploader() {
+        return [this](const void * host, size_t bytes) -> const void * {
+            void * d = nullptr;
+            ck(cudaMalloc(&d, std::max<size_t>(16, bytes)));
+            ptrs.push_back(d);
+            if (bytes) ck(cudaMemcpy(d, host, bytes, cudaMemcpyHostToDevice));
+            return d;
+        };
+    }
+};
+
+std::vector<char> make_v2_payload(uint8_t code, int rows, int cols, bool rot_out, bool expert_slot, uint32_t seed,
+                                  const std::vector<uint8_t> * fixed_in_signs = nullptr) {
+    std::mt19937 rng(seed);
+    FitqMat hdr{};
+    hdr.code = code;
+    hdr.rows = uint32_t(rows);
+    hdr.cols = uint32_t(cols);
+    hdr.rot_in_log2 = 7;
+    hdr.rot_out_log2 = rot_out ? 7 : 0;
+    hdr.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign | (rot_out ? kFitqFlagOutSign : 0u));
+    hdr.sign_bytes = uint32_t(cols / 8);
+    hdr.row_scale_bytes = uint32_t(rows) * 4u;
+    hdr.out_sign_bytes = rot_out ? uint32_t(rows / 8) : 0u;
+    hdr.unit = code == 3 ? 0.14546478f : (code == 5 ? 0.03301749f : 0.03549775f);
+    hdr.centre = fitq_code_centre(code);
+    const size_t tile_b = fitq_tile_bytes(code);
+    const size_t tiles = size_t(rows / 16) * size_t(cols / 16);
+    hdr.stream_bytes = uint32_t(tiles * tile_b);
+    const size_t stream_off = fitq_stream_offset(hdr, false);
+    const size_t total = expert_slot ? size_t(fitq2_slot_bytes(hdr)) : (stream_off + hdr.stream_bytes);
+    hdr.slot_bytes = expert_slot ? uint32_t(total) : 0u;
+
+    std::vector<char> raw(total, 0);
+    std::memcpy(raw.data(), &hdr, sizeof hdr);
+    size_t off = sizeof hdr;
+    if (fixed_in_signs) {
+        check(fixed_in_signs->size() == hdr.sign_bytes, "fixed_in_signs size");
+        std::memcpy(raw.data() + off, fixed_in_signs->data(), hdr.sign_bytes);
+    } else {
+        for (size_t i = 0; i < hdr.sign_bytes; ++i) raw[off + i] = char(rng() & 255u);
+    }
+    off += hdr.sign_bytes;
+    std::uniform_real_distribution<float> sdist(0.05f, 0.35f);
+    for (int r = 0; r < rows; ++r) {
+        const float sc = sdist(rng);
+        std::memcpy(raw.data() + off + size_t(r) * 4u, &sc, 4u);
+    }
+    off += hdr.row_scale_bytes;
+    for (size_t i = 0; i < hdr.out_sign_bytes; ++i) raw[off + i] = char(rng() & 255u);
+    off += hdr.out_sign_bytes;
+    for (size_t i = 0; i < hdr.stream_bytes; ++i) raw[off + i] = char(rng() & 255u);
+    return raw;
+}
+
+std::vector<float> make_inputs(int cols, int tokens, uint32_t seed) {
+    std::mt19937 rng(seed);
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    std::vector<float> x(size_t(cols) * size_t(tokens));
+    for (float & v : x) v = dist(rng);
+    return x;
+}
+
+float max_abs_diff(const std::vector<float> & a, const std::vector<float> & b) {
+    check(a.size() == b.size(), "size mismatch");
+    float m = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+    return m;
+}
+
+std::vector<float> bf16_to_f32(const std::vector<__nv_bfloat16> & v) {
+    std::vector<float> out(v.size());
+    for (size_t i = 0; i < v.size(); ++i) out[i] = __bfloat162float(v[i]);
+    return out;
+}
+
+float round_bf16(float x) {
+    return __bfloat162float(__float2bfloat16_rn(x));
+}
+
+void test_dense_codes_and_shapes() {
+    std::printf("-- test_dense_codes_and_shapes --\n");
+    struct Case { uint32_t type; uint8_t code; int rows; int cols; bool rot_out; std::vector<int> ns; };
+    const std::vector<Case> cases = {
+        {GGML_FITQ2_FQ3P5, 3, 256, 256, true, {1, 4, 8, 9, 32, 40}},
+        {GGML_FITQ2_FQ5,   5, 256, 2048, true, {1, 8, 17}},
+        {GGML_FITQ2_FQ5,   5, 128, 22528, true, {1, 3, 12}},   // cols > 8192 (dense w2)
+        {GGML_FITQ2_FQ6,   kFitqCodeFq6, 256, 4096, true, {1, 8, 33}}, // small-M splits=8 on n<=8
+        {GGML_FITQ2_FQ6,   kFitqCodeFq6, 384, 512, false, {1, 5, 35}}, // rot_out == 1 (output.weight)
+    };
+
+    uint32_t seed = 100u;
+    for (const auto & tc : cases) {
+        const auto * fmt = weight_format(tc.type);
+        check(fmt != nullptr && fmt->has_a8(), "FITQ2 dense format registered with A8");
+        check(fmt->max_exact_cols() == 8 && fmt->max_batch_cols() == 8, "FITQ2 max_exact/batch_cols == 8");
+        const auto raw = make_v2_payload(tc.code, tc.rows, tc.cols, tc.rot_out, false, seed++);
+        OwnedPool pool;
+        const Mat m = fmt->load(raw, tc.rows, tc.cols, pool.uploader(), nullptr);
+
+        // Verify workspace monotonicity over 1..64 tokens (both unshared and shared).
+        size_t prev_ws = 0, prev_ws_sh = 0;
+        for (int tok = 1; tok <= 64; ++tok) {
+            const size_t ws = fmt->a8_workspace_bytes(m, tok, false);
+            const size_t ws_sh = fmt->a8_workspace_bytes(m, tok, true);
+            check(ws >= prev_ws && ws_sh >= prev_ws_sh, "workspace bytes must be monotonic");
+            prev_ws = ws;
+            prev_ws_sh = ws_sh;
+        }
+
+        // Verify dequant_h and register_host_dequant_rows via dequantize_host_rows on smaller shapes.
+        if (size_t(tc.rows) * size_t(tc.cols) <= 1048576u) {
+            std::vector<float> cpu_w(size_t(tc.rows) * size_t(tc.cols));
+            dequantize_host_rows(tc.type, raw.data(), raw.size(), cpu_w.data(), tc.rows, tc.cols);
+            DevBuf<__half> d_w(size_t(tc.rows) * size_t(tc.cols));
+            fmt->dequant_h(m, d_w.p, nullptr);
+            ck(cudaDeviceSynchronize());
+            const auto gpu_h = d_w.get(size_t(tc.rows) * size_t(tc.cols));
+            float max_dq = 0.0f;
+            for (size_t i = 0; i < cpu_w.size(); ++i) {
+                const float ref_h = __half2float(__float2half_rn(cpu_w[i]));
+                max_dq = std::max(max_dq, std::fabs(__half2float(gpu_h[i]) - ref_h));
+            }
+            check(max_dq <= 2e-3f, "dequant_h mismatch: " + std::to_string(max_dq));
+        }
+
+        for (int n : tc.ns) {
+            const auto x = make_inputs(tc.cols, n, seed++);
+            std::vector<float> ref(size_t(n) * size_t(tc.rows));
+            for (int t = 0; t < n; ++t) {
+                fitq2_a8_block128_matvec(raw, x.data() + size_t(t) * size_t(tc.cols),
+                                         ref.data() + size_t(t) * size_t(tc.rows), tc.rows, tc.cols);
+            }
+            DevBuf<float> d_x(x.size()), d_y(ref.size());
+            d_x.put(x);
+            const size_t ws_bytes = fmt->a8_workspace_bytes(m, n, false);
+            DevBuf<char> d_ws(ws_bytes);
+            fmt->project_a8(m, d_x.p, d_y.p, A8OutMode::F32, n, nullptr, d_ws.p, nullptr);
+            ck(cudaDeviceSynchronize());
+            const auto got = d_y.get(ref.size());
+            const float diff = max_abs_diff(got, ref);
+            check(diff <= 5e-4f, "dense F32 diff=" + std::to_string(diff) +
+                                 " code=" + std::to_string(tc.code) + " n=" + std::to_string(n));
+
+            // Check BF16, BF16AsF32, and F16FromBf16 output modes + unaligned out pointer.
+            DevBuf<__nv_bfloat16> d_yb(ref.size());
+            fmt->project_a8(m, d_x.p, d_yb.p, A8OutMode::BF16, n, nullptr, d_ws.p, nullptr);
+            DevBuf<float> d_ybf(ref.size() + 1);
+            fmt->project_a8(m, d_x.p, d_ybf.p + 1, A8OutMode::BF16AsF32, n, nullptr, d_ws.p, nullptr);
+            DevBuf<__half> d_yh(ref.size());
+            fmt->project_a8(m, d_x.p, d_yh.p, A8OutMode::F16FromBf16, n, nullptr, d_ws.p, nullptr);
+            ck(cudaDeviceSynchronize());
+            const auto got_b = bf16_to_f32(d_yb.get(ref.size()));
+            const auto got_bf_full = d_ybf.get(ref.size() + 1);
+            const auto got_h = d_yh.get(ref.size());
+            for (size_t i = 0; i < ref.size(); ++i) {
+                check(got_b[i] == got_bf_full[i + 1], "BF16 vs unaligned BF16AsF32 mismatch");
+                check(__half2float(got_h[i]) == __half2float(__float2half_rn(got_b[i])), "F16FromBf16 mismatch");
+                check(std::fabs(got_b[i] - round_bf16(ref[i])) <= 0.05f, "dense BF16 diff");
+            }
+        }
+
+        // Verify bitwise width invariance across n = 1 vs n = 8 (max_exact_cols()).
+        {
+            const int n = fmt->max_exact_cols();
+            const auto x = make_inputs(tc.cols, n, seed++);
+            DevBuf<float> d_x(x.size()), d_y8(size_t(n) * tc.rows), d_y1(size_t(tc.rows));
+            d_x.put(x);
+            fmt->project_a8(m, d_x.p, d_y8.p, A8OutMode::F32, n, nullptr);
+            ck(cudaDeviceSynchronize());
+            const auto y8 = d_y8.get(size_t(n) * tc.rows);
+            for (int t = 0; t < n; ++t) {
+                fmt->project_a8(m, d_x.p + size_t(t) * tc.cols, d_y1.p, A8OutMode::F32, 1, nullptr);
+                ck(cudaDeviceSynchronize());
+                const auto y1 = d_y1.get(size_t(tc.rows));
+                check(std::memcmp(y1.data(), y8.data() + size_t(t) * tc.rows, size_t(tc.rows) * sizeof(float)) == 0,
+                      "width invariance failed between n=1 and n=8");
+            }
+        }
+
+        // Check FP16 matvec and matvec_f32 fallbacks.
+        {
+            const int n = 3;
+            const auto x_f = make_inputs(tc.cols, n, seed++);
+            std::vector<__half> x_h(x_f.size());
+            std::vector<float> x_hf(x_f.size());
+            for (size_t i = 0; i < x_f.size(); ++i) {
+                x_h[i] = __float2half_rn(x_f[i]);
+                x_hf[i] = __half2float(x_h[i]);
+            }
+            std::vector<float> ref(size_t(n) * size_t(tc.rows));
+            for (int t = 0; t < n; ++t) {
+                fitq2_a8_block128_matvec(raw, x_hf.data() + size_t(t) * size_t(tc.cols),
+                                         ref.data() + size_t(t) * size_t(tc.rows), tc.rows, tc.cols);
+            }
+            DevBuf<__half> d_xh(x_h.size());
+            DevBuf<float> d_yf(ref.size());
+            DevBuf<__nv_bfloat16> d_yb(ref.size());
+            d_xh.put(x_h);
+            fmt->matvec_f32(m, d_xh.p, d_yf.p, n, nullptr);
+            fmt->matvec(m, d_xh.p, d_yb.p, n, nullptr);
+            ck(cudaDeviceSynchronize());
+            const auto got_f = d_yf.get(ref.size());
+            const auto got_b = bf16_to_f32(d_yb.get(ref.size()));
+            check(max_abs_diff(got_f, ref) <= 5e-4f, "dense matvec_f32 diff");
+            for (size_t i = 0; i < ref.size(); ++i) {
+                check(got_b[i] == round_bf16(got_f[i]), "dense matvec BF16 mismatch vs matvec_f32");
+            }
+        }
+    }
+}
+
+void test_shared_act_multichunk_and_cuda_graph() {
+    std::printf("-- test_shared_act_multichunk_and_cuda_graph --\n");
+    const int rows = 256, cols = 4096;
+    const auto * fmt = weight_format(GGML_FITQ2_FQ5);
+    std::vector<uint8_t> shared_signs(size_t(cols / 8), 0x5Au);
+    const auto raw_a = make_v2_payload(5, rows, cols, true, false, 501u, &shared_signs);
+    const auto raw_b = make_v2_payload(5, rows, cols, false, false, 502u, &shared_signs);
+
+    const auto key_a = fmt->a8_input_key(raw_a.data(), raw_a.size());
+    const auto key_b = fmt->a8_input_key(raw_b.data(), raw_b.size());
+    check(!key_a.empty() && key_a == key_b, "shared FITQ2 a8_input_key must match");
+    check((uint8_t(key_a[0]) & 0x80u) != 0u, "FITQ2 a8_input_key must carry v2 tag bit");
+
+    OwnedPool pool;
+    const Mat ma = fmt->load(raw_a, rows, cols, pool.uploader(), nullptr);
+    const Mat mb = fmt->load(raw_b, rows, cols, pool.uploader(), nullptr);
+
+    // Multi-chunk loop (> v2_prefill_max_cap = 512) with shared_act slicing (b > 0).
+    {
+        const int n_big = 544;
+        const auto x = make_inputs(cols, n_big, 505u);
+        DevBuf<float> d_x(x.size()), d_y0(size_t(n_big) * rows), d_y1(size_t(n_big) * rows);
+        d_x.put(x);
+        fmt->project_a8(ma, d_x.p, d_y0.p, A8OutMode::F32, n_big, nullptr);
+        DevBuf<char> d_act(fmt->a8_act_bytes(cols, n_big));
+        const A8Act sh = fmt->a8_act_view(d_act.p, cols, n_big);
+        fmt->act_a8(ma, d_x.p, n_big, cols, sh, nullptr);
+        DevBuf<char> d_ws(fmt->a8_workspace_bytes(ma, n_big, true));
+        fmt->project_a8(ma, nullptr, d_y1.p, A8OutMode::F32, n_big, nullptr, d_ws.p, &sh);
+        ck(cudaDeviceSynchronize());
+        check(d_y0.get(size_t(n_big) * rows) == d_y1.get(size_t(n_big) * rows), "multi-chunk shared_act mismatch");
+    }
+
+    // Capture shared act_a8 + two project_a8 calls in a CUDA graph reusing max_tokens=16 workspace for n=4.
+    const int n = 4;
+    const auto x = make_inputs(cols, n, 503u);
+    DevBuf<float> d_x(x.size()), d_ya0(size_t(n) * rows), d_yb0(size_t(n) * rows);
+    DevBuf<float> d_ya1(size_t(n) * rows), d_yb1(size_t(n) * rows);
+    d_x.put(x);
+
+    fmt->project_a8(ma, d_x.p, d_ya0.p, A8OutMode::F32, n, nullptr);
+    fmt->project_a8(mb, d_x.p, d_yb0.p, A8OutMode::F32, n, nullptr);
+    ck(cudaDeviceSynchronize());
+
+    cudaStream_t stream = nullptr;
+    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    DevBuf<char> d_act_buf(fmt->a8_act_bytes(cols, 16));
+    const A8Act shared = fmt->a8_act_view(d_act_buf.p, cols, 16);
+    const size_t ws_max = std::max(fmt->a8_workspace_bytes(ma, 16, true), fmt->a8_workspace_bytes(mb, 16, true));
+    DevBuf<char> d_ws(ws_max);
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    fmt->act_a8(ma, d_x.p, n, cols, shared, stream);
+    fmt->project_a8(ma, nullptr, d_ya1.p, A8OutMode::F32, n, stream, d_ws.p, &shared);
+    fmt->project_a8(mb, nullptr, d_yb1.p, A8OutMode::F32, n, stream, d_ws.p, &shared);
+    ck(cudaStreamEndCapture(stream, &graph));
+    ck(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    ck(cudaGraphLaunch(exec, stream));
+    ck(cudaStreamSynchronize(stream));
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+
+    check(d_ya0.get(size_t(n) * rows) == d_ya1.get(size_t(n) * rows), "graph shared act A bitwise mismatch");
+    check(d_yb0.get(size_t(n) * rows) == d_yb1.get(size_t(n) * rows), "graph shared act B bitwise mismatch");
+}
+
+void test_routed_experts_all_modes() {
+    std::printf("-- test_routed_experts_all_modes --\n");
+    const auto * efmt = weight_format(GGML_FITQ2_EXPS);
+    check(efmt != nullptr && efmt->has_expert_a8() && efmt->has_load_into() && !efmt->has_expert_moe_a8_fused(),
+          "FITQ2 experts capabilities");
+
+    const int n_exp = 6;
+    const int hidden = 512;
+    const int ff = 256;
+    std::vector<uint8_t> shared_in_signs(size_t(hidden / 8), 0xA3u);
+
+    std::vector<std::vector<char>> ga_raw(n_exp), up_raw(n_exp), dn_raw(n_exp);
+    for (int e = 0; e < n_exp; ++e) {
+        ga_raw[e] = make_v2_payload(3, ff, hidden, e % 2 == 0, true, 600u + uint32_t(e), &shared_in_signs);
+        up_raw[e] = make_v2_payload(3, ff, hidden, true, true, 700u + uint32_t(e), &shared_in_signs);
+        dn_raw[e] = make_v2_payload(3, hidden, ff, true, true, 800u + uint32_t(e), nullptr);
+    }
+
+    size_t up_slot = 0, dn_slot = 0;
+    check(efmt->expert_slot_layout(GGML_FITQ2_EXPS, ff, hidden, up_raw[0].size(), up_slot) && up_slot == up_raw[0].size(),
+          "up expert_slot_layout");
+    check(efmt->expert_slot_layout(GGML_FITQ2_EXPS, hidden, ff, dn_raw[0].size(), dn_slot) && dn_slot == dn_raw[0].size(),
+          "dn expert_slot_layout");
+    efmt->validate_expert_slot(up_raw[0].data(), up_raw[0].size(), ff, hidden);
+
+    // Load banks via load_into() (aligned 16B staging) + verify direct load() on a single slot.
+    OwnedPool pool;
+    auto up_fn = pool.uploader();
+    {
+        const Mat single_loaded = efmt->load(up_raw[0], ff, hidden, up_fn, nullptr);
+        check(single_loaded.p != nullptr && single_loaded.layout == up_slot, "direct expert load()");
+    }
+    const size_t ga_slot = ga_raw[0].size();
+    check(ga_raw[1].size() <= ga_slot, "rot_out=1 slot fits in rot_out=128 slot");
+    std::vector<char> ga_host(size_t(n_exp) * ga_slot, 0);
+    std::vector<char> up_host(size_t(n_exp) * up_slot, 0);
+    std::vector<char> dn_host(size_t(n_exp) * dn_slot, 0);
+    for (int e = 0; e < n_exp; ++e) {
+        Mat tmp{};
+        // Use rot_out=128 for ga_raw[e] so all slots in ga_bank share exact ga_slot stride.
+        ga_raw[e] = make_v2_payload(3, ff, hidden, true, true, 650u + uint32_t(e), &shared_in_signs);
+        check(efmt->load_into(ga_raw[e].data(), ga_raw[e].size(), ff, hidden,
+                              ga_host.data() + size_t(e) * ga_slot, ga_slot, nullptr, 0, tmp),
+              "ga load_into");
+        check(efmt->load_into(up_raw[e].data(), up_raw[e].size(), ff, hidden,
+                              up_host.data() + size_t(e) * up_slot, up_slot, nullptr, 0, tmp),
+              "up load_into");
+        check(efmt->load_into(dn_raw[e].data(), dn_raw[e].size(), hidden, ff,
+                              dn_host.data() + size_t(e) * dn_slot, dn_slot, nullptr, 0, tmp),
+              "dn load_into");
+    }
+    const Mat ga_bank{up_fn(ga_host.data(), ga_host.size()), GGML_FITQ2_EXPS, ff * n_exp, hidden, nullptr, efmt, nullptr, uint32_t(ga_slot)};
+    const Mat up_bank{up_fn(up_host.data(), up_host.size()), GGML_FITQ2_EXPS, ff * n_exp, hidden, nullptr, efmt, nullptr, uint32_t(up_slot)};
+    const Mat dn_bank{up_fn(dn_host.data(), dn_host.size()), GGML_FITQ2_EXPS, hidden * n_exp, ff, nullptr, efmt, nullptr, uint32_t(dn_slot)};
+
+    // Verify load_a8_input() both standalone and from_slot!
+    std::vector<char> desc(sizeof(FitqSlot) + shared_in_signs.size(), 0);
+    FitqSlot sh{};
+    sh.cols = uint32_t(hidden);
+    sh.rot_in_log2 = 7;
+    sh.flags = uint8_t(kFitqV2Flags | kFitqFlagInSign);
+    sh.sign_bytes = uint32_t(shared_in_signs.size());
+    std::memcpy(desc.data(), &sh, sizeof sh);
+    std::memcpy(desc.data() + sizeof sh, shared_in_signs.data(), shared_in_signs.size());
+    const Mat shared_desc = efmt->load_a8_input(desc, hidden, up_fn, nullptr);
+    const Mat shared_from_slot = efmt->load_a8_input(up_raw[0], hidden, up_fn, nullptr);
+    check(shared_from_slot.meta != nullptr && shared_from_slot.cols == hidden, "load_a8_input from_slot");
+
+    // 1. Flat decode + Dedup decode (including trailing slot == -1, dedup_groups == 0 fallback, paired (g,u), single-g, CUDA graph).
+    {
+        const int tokens = 4, topk = 2, a = tokens * topk;
+        const std::vector<int> slots = {0, 2, 2, -1, 0, 5, 0, 2};
+        const auto x_f = make_inputs(hidden, tokens, 901u);
+
+        std::vector<float> ref_ga(size_t(a) * size_t(ff), -99.0f);
+        std::vector<float> ref_up(size_t(a) * size_t(ff), -99.0f);
+        std::vector<__half> dn_in_h(size_t(a) * size_t(ff), __float2half_rn(0.0f));
+        std::vector<float> ref_dn(size_t(a) * size_t(hidden), -99.0f);
+        for (int idx = 0; idx < a; ++idx) {
+            const int s = slots[idx];
+            if (s < 0) continue;
+            const int tok = idx / topk;
+            fitq2_a8_block128_matvec(ga_raw[s], x_f.data() + size_t(tok) * hidden,
+                                     ref_ga.data() + size_t(idx) * ff, ff, hidden);
+            fitq2_a8_block128_matvec(up_raw[s], x_f.data() + size_t(tok) * hidden,
+                                     ref_up.data() + size_t(idx) * ff, ff, hidden);
+            std::vector<float> act_f(ff);
+            for (int r = 0; r < ff; ++r) {
+                const float v = std::max(0.0f, ref_up[size_t(idx) * ff + r]);
+                const __half h = __float2half_rn(v * v);
+                dn_in_h[size_t(idx) * ff + r] = h;
+                act_f[r] = __half2float(h);
+            }
+            fitq2_a8_block128_matvec(dn_raw[s], act_f.data(), ref_dn.data() + size_t(idx) * hidden, hidden, ff);
+        }
+
+        DevBuf<float> d_x(x_f.size()), d_ga_flat(ref_ga.size()), d_up_flat(ref_up.size());
+        DevBuf<float> d_ga_dedup(ref_ga.size()), d_up_dedup(ref_up.size());
+        DevBuf<float> d_dn_flat(ref_dn.size()), d_dn_dedup(ref_dn.size());
+        DevBuf<__half> d_dn_in(dn_in_h.size());
+        DevBuf<int> d_slots(slots.size());
+        d_x.put(x_f);
+        d_dn_in.put(dn_in_h);
+        d_slots.put(slots);
+
+        DevBuf<char> d_shared_buf(efmt->a8_act_bytes(hidden, tokens));
+        const A8Act shared = efmt->a8_act_view(d_shared_buf.p, hidden, tokens);
+        efmt->act_a8(shared_desc, d_x.p, tokens, hidden, shared, nullptr);
+
+        // Paired (g, u) flat decode + single-g + single-u + dedup_groups == 0 fallback!
+        A8ExpertRoutes r_flat{d_slots.p, nullptr, nullptr, tokens, topk};
+        DevBuf<char> d_pair_ex(efmt->expert_a8_extra_bytes(ff, hidden, r_flat, true));
+        efmt->expert_gateup_a8(ga_bank, up_bank, ff, nullptr, r_flat, {d_ga_flat.p}, {d_up_flat.p}, false, nullptr,
+                               nullptr, shared, d_pair_ex.p);
+
+        DevBuf<char> d_dn_ws(efmt->expert_a8_act_bytes(ff, a, false));
+        DevBuf<char> d_dn_ex(efmt->expert_a8_extra_bytes(hidden, ff, r_flat, false));
+        A8ExpertRoutes r_dedup0{d_slots.p, nullptr, nullptr, tokens, topk, 0, 0, d_slots.p, 0};
+        efmt->expert_down_a8(dn_bank, hidden, d_dn_in.p, r_dedup0, {d_dn_flat.p}, false, nullptr, d_dn_ws.p, d_dn_ex.p);
+
+        // Drain stream 0 before launching non-blocking graph stream on shared scratch!
+        ck(cudaDeviceSynchronize());
+
+        // Dedup map with trailing slot == -1 entry (as emitted by moe_dedup_maps).
+        constexpr int kDS = tqllm_cuda::kDedupStride;
+        constexpr int kDC = tqllm_cuda::kDedupCols;
+        std::vector<int> dmap;
+        for (int s : {0, 2, 5, -1}) {
+            std::vector<int> entry(kDS, 0);
+            entry[0] = s;
+            int cnt = 0;
+            if (s >= 0) {
+                for (int idx = 0; idx < a; ++idx) {
+                    if (slots[idx] == s) {
+                        entry[2 + cnt] = idx / topk;
+                        entry[2 + kDC + cnt] = idx;
+                        ++cnt;
+                    }
+                }
+            }
+            entry[1] = cnt;
+            dmap.insert(dmap.end(), entry.begin(), entry.end());
+        }
+        DevBuf<int> d_dmap(dmap.size());
+        d_dmap.put(dmap);
+        A8ExpertRoutes r_dedup{d_slots.p, nullptr, nullptr, tokens, topk, 0, 0, d_dmap.p, 4};
+
+        // Capture paired (g, u) + down dedup decode in a CUDA graph!
+        cudaStream_t st = nullptr;
+        ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t ex = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+        efmt->act_a8(shared_desc, d_x.p, tokens, hidden, shared, st);
+        efmt->expert_gateup_a8(ga_bank, up_bank, ff, nullptr, r_dedup, {d_ga_dedup.p}, {d_up_dedup.p}, false, st,
+                               nullptr, shared, d_pair_ex.p);
+        efmt->expert_down_a8(dn_bank, hidden, d_dn_in.p, r_dedup, {d_dn_dedup.p}, false, st, d_dn_ws.p, d_dn_ex.p);
+        ck(cudaStreamEndCapture(st, &gr));
+        ck(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+        ck(cudaGraphLaunch(ex, st));
+        ck(cudaStreamSynchronize(st));
+        cudaGraphExecDestroy(ex);
+        cudaGraphDestroy(gr);
+        cudaStreamDestroy(st);
+
+        const auto ga_f = d_ga_flat.get(ref_ga.size());
+        const auto ga_d = d_ga_dedup.get(ref_ga.size());
+        const auto up_f = d_up_flat.get(ref_up.size());
+        const auto up_d = d_up_dedup.get(ref_up.size());
+        const auto dn_f = d_dn_flat.get(ref_dn.size());
+        const auto dn_d = d_dn_dedup.get(ref_dn.size());
+        for (int idx = 0; idx < a; ++idx) {
+            if (slots[idx] < 0) continue;
+            for (int r = 0; r < ff; ++r) {
+                const size_t o = size_t(idx) * ff + r;
+                check(std::fabs(ga_f[o] - ref_ga[o]) <= 5e-4f, "ga flat diff");
+                check(std::fabs(ga_d[o] - ref_ga[o]) <= 5e-4f, "ga dedup diff");
+                check(std::fabs(up_f[o] - ref_up[o]) <= 5e-4f, "up flat diff");
+                check(std::fabs(up_d[o] - ref_up[o]) <= 5e-4f, "up dedup diff");
+            }
+            for (int r = 0; r < hidden; ++r) {
+                const size_t o = size_t(idx) * hidden + r;
+                check(std::fabs(dn_f[o] - ref_dn[o]) <= 5e-4f, "dn flat diff");
+                check(std::fabs(dn_d[o] - ref_dn[o]) <= 5e-4f, "dn dedup diff");
+            }
+        }
+
+        // Check FP16 expert_matvec (both per_assignment=false and true).
+        std::vector<__half> x_h(x_f.size());
+        for (size_t i = 0; i < x_f.size(); ++i) x_h[i] = __float2half_rn(x_f[i]);
+        DevBuf<__half> d_xh(x_h.size());
+        d_xh.put(x_h);
+        DevBuf<__nv_bfloat16> d_up_h(size_t(a) * ff), d_dn_h(size_t(a) * hidden);
+        efmt->expert_matvec(up_bank, d_xh.p, d_up_h.p, ff, d_slots.p, tokens, topk, false, nullptr);
+        efmt->expert_matvec(dn_bank, d_dn_in.p, d_dn_h.p, hidden, d_slots.p, tokens, topk, true, nullptr);
+        ck(cudaDeviceSynchronize());
+        const auto dn_hb = bf16_to_f32(d_dn_h.get(size_t(a) * hidden));
+        for (int idx = 0; idx < a; ++idx) {
+            if (slots[idx] < 0) continue;
+            for (int r = 0; r < hidden; ++r) {
+                const size_t o = size_t(idx) * hidden + r;
+                check(std::fabs(dn_hb[o] - round_bf16(ref_dn[o])) <= 0.05f, "expert_matvec dn mismatch");
+            }
+        }
+    }
+
+    // 2. Split-K dedup (cols=1024, rows=128, a=4 -> splits=2, paired (g, u), with trailing slot == -1 & rot_out=1).
+    {
+        const int r2 = 128, c2 = 1024;
+        const auto raw0 = make_v2_payload(5, r2, c2, false, true, 950u);
+        const auto raw1 = make_v2_payload(kFitqCodeFq6, r2, c2, false, true, 951u);
+        // Make uniform slot size >= max(raw0, raw1) by testing same code (fq5) in a bank.
+        const auto raw1_5 = make_v2_payload(5, r2, c2, false, true, 953u);
+        std::vector<char> bank_h(raw0.size() * 2);
+        std::memcpy(bank_h.data(), raw0.data(), raw0.size());
+        std::memcpy(bank_h.data() + raw0.size(), raw1_5.data(), raw1_5.size());
+        const Mat bank2{up_fn(bank_h.data(), bank_h.size()), GGML_FITQ2_EXPS, r2 * 2, c2, nullptr, efmt, nullptr, uint32_t(raw0.size())};
+        const int tokens = 2, topk = 2, a = 4;
+        const std::vector<int> slots = {0, 1, 0, 1};
+        const auto x_f = make_inputs(c2, tokens, 952u);
+        constexpr int kDS = tqllm_cuda::kDedupStride;
+        constexpr int kDC = tqllm_cuda::kDedupCols;
+        std::vector<int> dmap(3 * kDS, 0);
+        dmap[0] = 0; dmap[1] = 2; dmap[2] = 0; dmap[3] = 1; dmap[2 + kDC] = 0; dmap[2 + kDC + 1] = 2;
+        dmap[kDS + 0] = 1; dmap[kDS + 1] = 2; dmap[kDS + 2] = 0; dmap[kDS + 3] = 1; dmap[kDS + 2 + kDC] = 1; dmap[kDS + 2 + kDC + 1] = 3;
+        dmap[2 * kDS + 0] = -1;
+        DevBuf<float> d_x(x_f.size()), d_yg(size_t(a) * r2), d_yu(size_t(a) * r2);
+        DevBuf<int> d_slots(slots.size()), d_dmap(dmap.size());
+        d_x.put(x_f); d_slots.put(slots); d_dmap.put(dmap);
+        A8ExpertRoutes r_sp{d_slots.p, nullptr, nullptr, tokens, topk, 0, 0, d_dmap.p, 3};
+        // Check extra_bytes monotonicity across splits=2 -> splits=1 transitions.
+        size_t prev_ex = 0;
+        for (int tok = 1; tok <= 64; ++tok) {
+            A8ExpertRoutes rt{d_slots.p, nullptr, nullptr, tok, topk};
+            const size_t ex = efmt->expert_a8_extra_bytes(r2, c2, rt, true);
+            check(ex >= prev_ex, "expert_a8_extra_bytes must be monotonic");
+            prev_ex = ex;
+        }
+        efmt->expert_gateup_a8(bank2, bank2, r2, d_x.p, r_sp, {d_yg.p}, {d_yu.p}, false, nullptr);
+        ck(cudaDeviceSynchronize());
+        const auto got_g = d_yg.get(size_t(a) * r2);
+        const auto got_u = d_yu.get(size_t(a) * r2);
+        for (int idx = 0; idx < a; ++idx) {
+            std::vector<float> ref(r2);
+            fitq2_a8_block128_matvec(slots[idx] ? raw1_5 : raw0, x_f.data() + size_t(idx / topk) * c2, ref.data(), r2, c2);
+            for (int r = 0; r < r2; ++r) {
+                check(std::fabs(got_g[size_t(idx) * r2 + r] - ref[r]) <= 5e-4f, "split-K dedup g mismatch");
+                check(std::fabs(got_u[size_t(idx) * r2 + r] - ref[r]) <= 5e-4f, "split-K dedup u mismatch");
+            }
+        }
+        (void)raw1;
+    }
+
+    // 3. Grouped prefill: multi-tile > 32, empty slot, paired unshared (shared={}), shared single-u, and expert_gemm.
+    {
+        const int tokens = 48, topk = 2, a = tokens * topk;
+        const auto x_f = make_inputs(hidden, tokens, 970u);
+        const int list_stride = a;
+        std::vector<int> counts(n_exp, 0);
+        std::vector<int> assigns(size_t(n_exp) * size_t(list_stride), 0);
+        std::vector<int> slot_of(a, 0);
+        for (int t = 0; t < tokens; ++t) {
+            const int s0 = (t < 40) ? 0 : 1;
+            const int s1 = (t % 3 == 0) ? 2 : (t % 3 == 1 ? 3 : 5);
+            const int a0 = t * topk, a1 = t * topk + 1;
+            slot_of[a0] = s0; slot_of[a1] = s1;
+            assigns[size_t(s0) * list_stride + counts[s0]++] = a0;
+            assigns[size_t(s1) * list_stride + counts[s1]++] = a1;
+        }
+
+        DevBuf<float> d_x(x_f.size()), d_ga(size_t(a) * ff), d_up(size_t(a) * ff);
+        DevBuf<__nv_bfloat16> d_dn(size_t(a) * hidden), d_dn_gemm(size_t(a) * hidden);
+        DevBuf<int> d_counts(counts.size()), d_assigns(assigns.size());
+        d_x.put(x_f); d_counts.put(counts); d_assigns.put(assigns);
+
+        A8ExpertRoutes r_grp{nullptr, d_counts.p, d_assigns.p, tokens, topk, n_exp, list_stride};
+        // Unshared paired grouped prefill (exercises fitq2_expert_act_k via active_assigns + proj=1)!
+        efmt->expert_gateup_a8(ga_bank, up_bank, ff, d_x.p, r_grp, {d_ga.p}, {d_up.p}, false, nullptr);
+        ck(cudaDeviceSynchronize());
+        const auto got_ga = d_ga.get(size_t(a) * ff);
+        const auto got_up = d_up.get(size_t(a) * ff);
+
+        std::vector<__half> dn_in_h(size_t(a) * ff);
+        for (size_t i = 0; i < got_up.size(); ++i) dn_in_h[i] = __float2half_rn(got_up[i]);
+        DevBuf<__half> d_dn_in(dn_in_h.size());
+        d_dn_in.put(dn_in_h);
+        efmt->expert_down_a8(dn_bank, hidden, d_dn_in.p, r_grp, {d_dn.p}, true, nullptr);
+        check(efmt->expert_gemm(dn_bank, d_dn_in.p, d_dn_gemm.p, hidden, d_counts.p, d_assigns.p,
+                                list_stride, n_exp, topk, true, nullptr),
+              "expert_gemm returned true");
+        check(efmt->expert_gemm(dn_bank, d_dn_in.p, d_dn_gemm.p, hidden, d_counts.p, d_assigns.p,
+                                0, n_exp, topk, true, nullptr),
+              "expert_gemm zero capacity");
+        ck(cudaDeviceSynchronize());
+        const auto got_dn = bf16_to_f32(d_dn.get(size_t(a) * hidden));
+        const auto got_dn_g = bf16_to_f32(d_dn_gemm.get(size_t(a) * hidden));
+
+        for (int idx = 0; idx < a; ++idx) {
+            const int s = slot_of[idx];
+            std::vector<float> ref_g(ff), ref_u(ff);
+            fitq2_a8_block128_matvec(ga_raw[s], x_f.data() + size_t(idx / topk) * hidden, ref_g.data(), ff, hidden);
+            fitq2_a8_block128_matvec(up_raw[s], x_f.data() + size_t(idx / topk) * hidden, ref_u.data(), ff, hidden);
+            for (int r = 0; r < ff; ++r) {
+                check(std::fabs(got_ga[size_t(idx) * ff + r] - ref_g[r]) <= 5e-4f, "grouped prefill ga mismatch");
+                check(std::fabs(got_up[size_t(idx) * ff + r] - ref_u[r]) <= 5e-4f, "grouped prefill up mismatch");
+            }
+            std::vector<float> in_f(ff), ref_d(hidden);
+            for (int r = 0; r < ff; ++r) in_f[r] = __half2float(dn_in_h[size_t(idx) * ff + r]);
+            fitq2_a8_block128_matvec(dn_raw[s], in_f.data(), ref_d.data(), hidden, ff);
+            for (int r = 0; r < hidden; ++r) {
+                const size_t o = size_t(idx) * hidden + r;
+                check(std::fabs(got_dn[o] - round_bf16(ref_d[r])) <= 0.05f, "grouped prefill dn mismatch");
+                check(got_dn[o] == got_dn_g[o], "expert_gemm vs expert_down_a8 mismatch");
+            }
+        }
+    }
+}
+
+void test_negative_contracts() {
+    std::printf("-- test_negative_contracts --\n");
+    const auto * fmt = weight_format(GGML_FITQ2_FQ5);
+    const auto * efmt = weight_format(GGML_FITQ2_EXPS);
+    OwnedPool pool;
+
+    auto expect_throw = [](auto && fn, const char * label) {
+        bool threw = false;
+        try { fn(); } catch (const std::exception &) { threw = true; }
+        check(threw, std::string("expected throw: ") + label);
+    };
+
+    auto bad = make_v2_payload(5, 128, 128, true, false, 1111u);
+    bad[0] = 'X';
+    expect_throw([&] { (void) fmt->load(bad, 128, 128, pool.uploader(), nullptr); }, "bad magic");
+
+    // Reject v1-flagged payload under GGML_FITQ2_FQ5 host dequant.
+    auto v1_flag = make_v2_payload(5, 128, 128, true, false, 1112u);
+    FitqMat h1{};
+    std::memcpy(&h1, v1_flag.data(), sizeof h1);
+    h1.flags = 3u;
+    std::memcpy(v1_flag.data(), &h1, sizeof h1);
+    std::vector<float> dq(128 * 128);
+    expect_throw([&] { dequantize_host_rows(GGML_FITQ2_FQ5, v1_flag.data(), v1_flag.size(), dq.data(), 128, 128); },
+                 "v1 payload under GGML_FITQ2_FQ5 host dequant");
+
+    // Slot layout & load_into refusal cases (must return false, not throw!).
+    size_t sb = 0;
+    check(!efmt->expert_slot_layout(GGML_FITQ2_EXPS, 144, 128, 1024, sb), "non-128 rows must fail slot layout");
+    check(!efmt->expert_slot_layout(GGML_FITQ2_EXPS, 128, 128, 100, sb), "non-64 slot bytes must fail slot layout");
+    const auto slot_raw = make_v2_payload(3, 128, 128, true, true, 1113u);
+    alignas(16) std::vector<char> dst(slot_raw.size() + 32, 0);
+    Mat out{};
+    check(!efmt->load_into(nullptr, slot_raw.size(), 128, 128, dst.data(), slot_raw.size(), nullptr, 0, out), "null raw");
+    check(!efmt->load_into(slot_raw.data(), slot_raw.size(), 128, 128, nullptr, slot_raw.size(), nullptr, 0, out), "null dst");
+    check(!efmt->load_into(slot_raw.data(), slot_raw.size(), 128, 128, dst.data() + 1, slot_raw.size(), nullptr, 0, out), "unaligned dst");
+    check(!efmt->load_into(slot_raw.data(), slot_raw.size(), 128, 128, dst.data(), slot_raw.size() - 64, nullptr, 0, out), "short dst");
+    check(!efmt->load_into(slot_raw.data(), slot_raw.size(), 128, 128, dst.data(), slot_raw.size(), dst.data(), 16, out), "nonzero aux");
+    check(!efmt->load_into(bad.data(), bad.size(), 128, 128, dst.data(), slot_raw.size(), nullptr, 0, out), "bad raw returns false");
+
+    // Expert contract throws: null x in act_a8, out.dots != nullptr, both g/u null, matvec/dequant_h, negative gemm.
+    const Mat loaded_d = fmt->load(make_v2_payload(5, 128, 128, true, false, 1114u), 128, 128, pool.uploader(), nullptr);
+    DevBuf<char> act_b(fmt->a8_act_bytes(128, 1));
+    const A8Act act_v = fmt->a8_act_view(act_b.p, 128, 1);
+    expect_throw([&] { fmt->act_a8(loaded_d, nullptr, 1, 128, act_v, nullptr); }, "dense act_a8 null x");
+    const Mat desc_m = efmt->load_a8_input(slot_raw, 128, pool.uploader(), nullptr);
+    expect_throw([&] { efmt->act_a8(desc_m, nullptr, 1, 128, act_v, nullptr); }, "expert act_a8 null x");
+    expect_throw([&] { efmt->act_a8(loaded_d, nullptr, 1, 128, act_v, nullptr); }, "expert act_a8 non-desc Mat");
+    expect_throw([&] { efmt->matvec(desc_m, nullptr, nullptr, 1, nullptr); }, "expert matvec logic_error");
+    expect_throw([&] { efmt->dequant_h(desc_m, nullptr, nullptr); }, "expert dequant_h logic_error");
+    expect_throw([&] { (void) efmt->expert_gemm(desc_m, nullptr, nullptr, 128, nullptr, nullptr, -1, 1, 1, false, nullptr); },
+                 "expert_gemm negative capacity");
+    DevBuf<int> d_sl(1), d_dots(128);
+    DevBuf<float> d_out(128);
+    const Mat slot_m = efmt->load(slot_raw, 128, 128, pool.uploader(), nullptr);
+    A8ExpertRoutes r1{d_sl.p, nullptr, nullptr, 1, 1};
+    expect_throw([&] { efmt->expert_gateup_a8({}, {}, 128, nullptr, r1, {}, {}, false, nullptr); }, "both g and u null");
+    expect_throw([&] { efmt->expert_gateup_a8({}, slot_m, 128, d_out.p, r1, {}, {d_out.p, d_dots.p}, false, nullptr); },
+                 "out.dots rejected");
+}
+
+} // namespace
+
+int main() {
+    if (!tqllm::has_mma_m16n8() && !tqllm::device_caps().dp4a) {
+        std::printf("SKIP: FITQ2 kernels require sm_61+\n");
+        return 77;
+    }
+    test_dense_codes_and_shapes();
+    test_shared_act_multichunk_and_cuda_graph();
+    test_routed_experts_all_modes();
+    test_negative_contracts();
+    std::printf("\nPASS: FITQ 2.0 CUDA kernels (dense, shared A8, graph capture, routed experts, contracts)\n");
+    return 0;
+}

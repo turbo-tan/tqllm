@@ -120,6 +120,7 @@ void register_mxfp4();
 void register_fp8t();
 void register_fq4();
 void register_fitq();
+void register_fitq2();
 }
 
 namespace {
@@ -146,6 +147,7 @@ void builtins() {
         formats::register_fp8t();
         formats::register_fq4();
         formats::register_fitq();
+        formats::register_fitq2();
     });
 }
 }  // namespace
