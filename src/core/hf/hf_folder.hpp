@@ -22,7 +22,11 @@
 
 namespace tqllm {
 
-namespace fitq { class File; }
+namespace fitq {
+class File;
+struct V2Manifest;
+struct V2Packed;
+}
 
 // blocks of `block` rows (or columns) after `offset` in a new order: block j of the result is the stored block order[j]
 struct HfBlockOrder { std::vector<uint32_t> order; uint64_t block = 0, offset = 0; };
@@ -40,6 +44,7 @@ public:
     double num(const char * key) const;            // a number of config(); throws when missing
     const Json * section(const char * key) const;  // an object of config(), or nullptr
     bool has(const std::string & tensor) const { return index_.count(tensor) != 0; }
+    bool has_fitq2_packed(const std::string & module) const;
     const SafeTensor & at(const std::string & tensor) const;
 
     // A matrix of `module` (the tensor names without .weight / .trellis), in the encoding it is stored in.
@@ -51,6 +56,9 @@ public:
     // when require_uniform is true, every expert must also share the same trellis width / byte size for uniform banks).
     // pad_mixed: experts that differ in trellis width are read into padded slots of one size (GgufTensor::slot_bytes).
     GgufTensor stack(const std::vector<std::string> & modules, bool require_uniform = false, bool pad_mixed = false) const;
+    // FITQ 2.0 routed experts: uniform 64-byte aligned FitqMat slots [cols, rows, experts] with direct read_slice_body.
+    // When every expert shares the same sign_in, writes the FitqSlot + in_signs descriptor into shared_in_out (if non-null).
+    GgufTensor fitq2_stack(const std::vector<std::string> & modules, std::vector<char> * shared_in_out = nullptr) const;
     // A 1-D weight as F32; plus_one stores 1 + w (the engine's norms are plain x * w).
     GgufTensor norm(const std::string & tensor, bool plus_one) const;
     // A tensor stored as is (BF16 / F16 / F32), the engine type from its dtype.
@@ -87,11 +95,13 @@ public:
 private:
     struct ShardMaps;
     std::shared_ptr<ShardMaps> shard_maps() const;
+    const std::pair<const std::string, fitq::V2Packed> * find_fitq2(const std::string & module) const;
     std::filesystem::path dir_;
     std::string config_text_;
     Json root_;
     const Json * cfg_ = nullptr;
     std::map<std::string, SafeTensor> index_;
+    std::unique_ptr<fitq::V2Manifest> fitq2_;
     mutable std::shared_ptr<ShardMaps> shard_maps_;
 };
 
