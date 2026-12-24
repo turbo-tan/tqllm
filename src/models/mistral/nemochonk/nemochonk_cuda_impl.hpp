@@ -636,7 +636,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
 
     bool decode_graphs_disabled() const noexcept { return decode_graphs.runner.disabled(); }
     bool layer_graphs_enabled() const noexcept {
-        return !decode_graphs.runner.disabled() && !decode_graphs.layer_runner.disabled() &&
+        return fitq2_experts &&  // other files keep plain decode when they are partly on the card
+               !decode_graphs.runner.disabled() && !decode_graphs.layer_runner.disabled() &&
                decode_graphs.d_pos != nullptr && decode_graphs.pinned_pos != nullptr &&
                decode_graphs.layer_graphs.size() == local.size();
     }
@@ -947,6 +948,7 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     size_t a8_shared_act_bytes = 0;
     std::vector<Mat> moe_a8_in_desc;          // [n_local_moe] optional shared A8 input descriptor (gate_input)
     bool fitq2_experts = false;               // a layer of this rank has FITQ 2.0 experts
+    bool prefill_lot_scan() const noexcept { return fitq2_experts ? host_tier_scan_bypass : host_tier_partial_ram; }
     std::vector<uint8_t> moe_is_a8;           // [n_local_moe] 1 when both routed up and down use has_expert_a8()
     void * a8_exp_act_ws = nullptr;           // non-owning slice of a8_dense_ws for expert A8Act ws
     size_t a8_exp_act_ws_bytes = 0;

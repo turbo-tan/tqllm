@@ -327,7 +327,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     // Eliminate dead tail bytes per elastic chunk when all banked layers share one expert slot size
     // (e.g. Flash 422B MXFP4 11.156 MiB/expert -> 45 blocks = 502.03 MiB vs 512 MiB, saving ~1.95 GiB pinned RAM).
     if (tier_ok && max_slot_b > 0) {
-        bool homogeneous = true;
+        bool homogeneous = fitq2_experts;
         for (size_t sb : slot_bytes) {
             if (sb && sb != max_slot_b) { homogeneous = false; break; }
         }
@@ -337,12 +337,12 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             if (aligned <= tier_chunk_b && aligned >= max_slot_b) tier_chunk_b = aligned;
         }
     }
-    constexpr double kMaxTierClassRatio = kHostTierDefaultCoalesceRatio;
+    const double max_tier_class_ratio = fitq2_experts ? kHostTierDefaultCoalesceRatio : 1.0;
     const size_t min_class_blocks = size_t(std::max(cfg.n_expert_used * 2, 32));
     const size_t min_total_blocks = size_t(std::max(cfg.n_expert_used * n_local_moe, 64));
     HostExpertTier::ChunkPack init_pack{};
     if (tier_ok) {
-        init_pack = HostExpertTier::pack_chunk(slot_bytes, tier_chunk_b, 0, {}, kMaxTierClassRatio);
+        init_pack = HostExpertTier::pack_chunk(slot_bytes, tier_chunk_b, 0, {}, max_tier_class_ratio);
         for (size_t mi = 0; mi < slot_bytes.size(); ++mi) {
             if (slot_bytes[mi] && init_pack.per_layer[mi] <= 0) {
                 tier_ok = false;
@@ -512,7 +512,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                     : (model_all_experts_b > host_avail);
             const bool est_nvme_spill =
                 likely_partial &&
-                (ht_plan.want_bytes > 0
+                (fitq2_experts && ht_plan.want_bytes > 0
                      ? nemochonk_host_tier_scan_guard(ht_plan.want_bytes, total_all_experts_b, est_vram_host_b, est_true_partial)
                      : est_true_partial);
             if (all_fast_cpu_decode && est_nvme_spill && transient_slots >= 2) {
@@ -668,7 +668,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     if (mtp.loaded && mtp.layer.has_moe && mtp.layer.moe_idx >= 0 &&
         size_t(mtp.layer.moe_idx) < slot_bytes.size() && slot_bytes[size_t(mtp.layer.moe_idx)] > 0 &&
         tier_vram_slots[size_t(mtp.layer.moe_idx)] < (cfg.n_expert * 3) / 4) {
-        const auto coalesced_sb = host_tier_coalesce_size_classes(slot_bytes, kMaxTierClassRatio);
+        const auto coalesced_sb = host_tier_coalesce_size_classes(slot_bytes, max_tier_class_ratio);
         const size_t mtp_sb = coalesced_sb[size_t(mtp.layer.moe_idx)];
         int same_cls = 0;
         for (size_t sb : coalesced_sb) if (sb == mtp_sb) ++same_cls;
@@ -679,7 +679,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
     if (tier_ok && ht_plan.elastic_chunks > 0) {
         const int cap_chunks = ht_plan.elastic_chunks;
         const auto wp = HostExpertTier::pack_chunk(
-            slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, tier_vram_slots, kMaxTierClassRatio, cap_chunks);
+            slot_bytes, ht_plan.chunk_bytes, cfg.n_expert, tier_vram_slots, max_tier_class_ratio, cap_chunks);
         bool ok = true;
         for (size_t mi = 0; mi < slot_bytes.size(); ++mi) {
             if (slot_bytes[mi] && wp.per_layer[mi] <= 0) { ok = false; break; }
@@ -701,7 +701,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                     wp.packed_bytes, max_slot_b, trim_align, wp.all_capped, wp.max_needed_chunks);
                 if (tr.trimmed) {
                     const auto tp_chk = HostExpertTier::pack_chunk(
-                        slot_bytes, tr.chunk_bytes, cfg.n_expert, tier_vram_slots, kMaxTierClassRatio, cap_chunks);
+                        slot_bytes, tr.chunk_bytes, cfg.n_expert, tier_vram_slots, max_tier_class_ratio, cap_chunks);
                     bool trim_ok = (tp_chk.total_blocks >= wp.total_blocks);
                     for (size_t mi = 0; mi < slot_bytes.size() && trim_ok; ++mi) {
                         if (slot_bytes[mi] && tp_chk.per_layer[mi] < wp.per_layer[mi]) trim_ok = false;
@@ -734,7 +734,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
                 slot_bytes, ht_plan.chunk_bytes,
                 use_deficit_class_weights ? cfg.n_expert : 0,
                 use_deficit_class_weights ? tier_vram_slots : std::vector<int>{},
-                kMaxTierClassRatio, tier_cap_chunks));
+                max_tier_class_ratio, tier_cap_chunks));
             size_t total_rank_blocks = 0;
             for (size_t sb : slot_bytes) {
                 if (sb) total_rank_blocks += size_t(cfg.n_expert);
@@ -905,7 +905,7 @@ size_t NemoChonkCuda::setup_experts(const GgufFile & g, size_t budget, size_t ke
             ht_plan.chunk_bytes, tier_meta_chunks,
             use_deficit_class_weights ? cfg.n_expert : 0,
             use_deficit_class_weights ? tier_vram_slots : std::vector<int>{},
-            kMaxTierClassRatio, tier_cap_chunks);
+            max_tier_class_ratio, tier_cap_chunks);
         host_tier_chunk_mmap_bytes.assign(size_t(tier_meta_chunks), 0u);
         host_tier->set_reader_low_priority(cpu_threads > 0);
         host_tier->set_part_loader(n_parts, std::move(load_part_fn));

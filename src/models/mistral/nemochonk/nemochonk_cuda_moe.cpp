@@ -962,7 +962,7 @@ void NemoChonkCuda::flush_deferred_async_promotes(bool committed_only, int max_p
     for (const auto & c : cands) batch.push_back({c.moe_idx, c.expert_id, c.defer_heat});
 
     const bool multi_gpu = tp && tp->world() > 1;
-    const size_t max_peer_prom = (host_tier_scan_bypass && !host_tier_copy_back) ? 1u : 3u;
+    const size_t max_peer_prom = (fitq2_experts && host_tier_scan_bypass && !host_tier_copy_back) ? 1u : 3u;
     size_t max_bytes = host_tier_peer_async_promote_budget(
         multi_gpu, last_relay_wait_us, pcie_h2d_gbps, 0.0, max_moe_slot_bytes, max_peer_prom, max_peer_prom);
     if (max_promotes > 0 && max_moe_slot_bytes > 0) {
@@ -1050,7 +1050,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
         if (!handled) {
             if (n == 1 && !save_verify) {
                 const auto slots = is_prefill
-                    ? bank->prepare_prefill_lot(mi, host_ids, 0, host_tier_scan_bypass)
+                    ? bank->prepare_prefill_lot(mi, host_ids, 0, prefill_lot_scan())
                     : bank->prepare(mi, host_ids);
                 const auto & missed = bank->last_missed();
                 int n_hit = 0, n_miss = 0;
@@ -1381,7 +1381,7 @@ void NemoChonkCuda::run_moe_routed_experts(const NemoChonkLayer & w, const float
                             }
                         }
                         const auto slots = is_prefill
-                            ? bank->prepare_prefill_lot(mi, slice, 0, host_tier_scan_bypass)
+                            ? bank->prepare_prefill_lot(mi, slice, 0, prefill_lot_scan())
                             : (save_verify ? bank->prepare_verify(mi, slice, count, /*defer_heat=*/true)
                                            : bank->prepare(mi, slice));
                         bank->wait_misses();
