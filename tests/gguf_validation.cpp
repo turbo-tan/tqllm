@@ -42,6 +42,14 @@ void check(const Fixture & fixture, bool accept, const std::string & name, const
     } catch (const std::exception &) {}
     if (accepted != accept) { std::cerr << "FAIL: " << name << "\n"; ++failures; }
 }
+void check_dims(const std::vector<uint64_t> & stored, const std::vector<uint64_t> & want, const std::string & name, const std::string & path) {
+    Fixture f; f.dims = stored; f.write(path);
+    const auto g = tqllm::gguf_open(path);
+    const auto & t = g.tensors.at("weight");
+    uint64_t count = 1;
+    for (auto d : stored) count *= d;
+    if (t.ne != want || t.bytes != count * sizeof(float)) { std::cerr << "FAIL: " << name << "\n"; ++failures; }
+}
 }
 int main() {
     const auto path = (std::filesystem::temp_directory_path() / ("tqllm_gguf_validation_" + std::to_string(tqllm::os::process_id()))).string();
@@ -63,7 +71,14 @@ int main() {
     f.dims = {256}; f.type = 13; check(f, false, "truncated Q5_K payload", path);
     f = Fixture{}; f.explicit_alignment = true; f.alignment = 0;
     check(f, false, "zero alignment", path);
+    // Some writers store every tensor with four sizes, padded with ones; loaders compare the shape without them.
+    check_dims({4, 2, 1, 1}, {4, 2}, "padded matrix", path);
+    check_dims({8, 1, 1, 1}, {8}, "padded vector", path);
+    check_dims({2, 2, 2, 1}, {2, 2, 2}, "padded expert stack", path);
+    check_dims({2, 1, 2, 2}, {2, 1, 2, 2}, "inner ones stay", path);
+    check_dims({8, 1}, {8, 1}, "a stored one-row matrix stays a matrix", path);
+    check_dims({1, 1, 1, 1}, std::vector<uint64_t>{1}, "padded scalar", path);
     std::filesystem::remove(path);
     if (failures) return 1;
-    std::cout << "gguf_validation: 14 cases passed\n";
+    std::cout << "gguf_validation: 20 cases passed\n";
 }
