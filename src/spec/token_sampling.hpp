@@ -176,12 +176,13 @@ bool sample_nucleus_bounded(const float * logits, int rows, const SamplingParams
 // Host logits from a device: a NaN or an infinity becomes -inf (never drawn, and the draw's ordering and softmax stay
 // defined). false: no finite logit is left, nothing can be drawn.
 inline bool mask_nonfinite_logits(float * logits, int rows) {
-    bool finite = false;
-    for (int i = 0; i < rows; ++i) {
-        if (std::isfinite(logits[i])) finite = true;
-        else logits[i] = -std::numeric_limits<float>::infinity();
+    int finite = 0;
+    for (int i = 0; i < rows; ++i) {  // no branch and one store per row: compilers turn this into vector code
+        const bool ok = std::fabs(logits[i]) <= std::numeric_limits<float>::max();
+        finite |= ok;
+        logits[i] = ok ? logits[i] : -std::numeric_limits<float>::infinity();
     }
-    return finite;
+    return finite != 0;
 }
 
 // Exact draw from all `rows` logits of one position (used by DS41/NemoChonk host top-p/top-k sampling, HeadSampler
