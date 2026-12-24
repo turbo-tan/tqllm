@@ -115,6 +115,7 @@ void Dflash2Drafter::invalidate_graphs() {
     inj_graphs_.clear();
     multi_graphs_.clear();
     multi_inj_graphs_.clear();
+    graph_room_.dropped();
 }
 
 Dflash2Drafter::~Dflash2Drafter() {
@@ -840,32 +841,12 @@ void Dflash2Drafter::inject_slice(const __nv_bfloat16 * feats, int n, uint32_t p
         run_inj(n);
         for (int wn = 1; wn <= block_; ++wn) {
             const std::tuple<const void *, const void *, const void *, int> wkey{feats, L_[0].kc, inj_g_, wn};
-            if (inj_graphs_.find(wkey) == inj_graphs_.end()) {
-                cudaGraph_t cg = nullptr;
-                cudaGraphExec_t exec = nullptr;
-                ck(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
-                run_inj(wn);
-                ck(cudaStreamEndCapture(s_, &cg));
-                ck(cudaGraphInstantiate(&exec, cg, 0));
-                ck(cudaGraphDestroy(cg));
-                inj_graphs_.emplace(wkey, exec);
-            }
+            if (!graph_room_.get(inj_graphs_, wkey, s_, [&] { run_inj(wn); })) break;
         }
         return;
     }
     const std::tuple<const void *, const void *, const void *, int> ikey{feats, L_[0].kc, inj_g_, n};
-    auto it = inj_graphs_.find(ikey);
-    if (it == inj_graphs_.end()) {
-        cudaGraph_t cg = nullptr;
-        cudaGraphExec_t exec = nullptr;
-        ck(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
-        run_inj(n);
-        ck(cudaStreamEndCapture(s_, &cg));
-        ck(cudaGraphInstantiate(&exec, cg, 0));
-        ck(cudaGraphDestroy(cg));
-        it = inj_graphs_.emplace(ikey, exec).first;
-    }
-    ck(cudaGraphLaunch(it->second, s_));
+    graph_room_.run(inj_graphs_, ikey, s_, [&] { run_inj(n); });
 }
 
 void Dflash2Drafter::inject(const __nv_bfloat16 * feats, int n, uint32_t pos0) {
@@ -1034,18 +1015,7 @@ void Dflash2Drafter::inject_multi(const std::vector<int> & seqs, const std::vect
     } else {
         const std::tuple<int, int, int, const void *, const void *, const void *> gkey{
             S, total_pad, max_n_pad, minj_feats_, inj_g_, mmeta_inj_dev_};
-        auto it = multi_inj_graphs_.find(gkey);
-        if (it == multi_inj_graphs_.end()) {
-            cudaGraph_t cg = nullptr;
-            cudaGraphExec_t exec = nullptr;
-            ck(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
-            run_inj_multi();
-            ck(cudaStreamEndCapture(s_, &cg));
-            ck(cudaGraphInstantiate(&exec, cg, 0));
-            ck(cudaGraphDestroy(cg));
-            it = multi_inj_graphs_.emplace(gkey, exec).first;
-        }
-        ck(cudaGraphLaunch(it->second, s_));
+        graph_room_.run(multi_inj_graphs_, gkey, s_, [&] { run_inj_multi(); });
     }
 }
 
@@ -1169,18 +1139,7 @@ std::vector<std::vector<uint32_t>> Dflash2Drafter::draft_multi(
         run_draft_multi();
     } else {
         const std::tuple<int, int, int, const void *, const void *> gkey{S, want | (B << 8), max_bucket, mmeta_dev_, mx_};
-        auto it = multi_graphs_.find(gkey);
-        if (it == multi_graphs_.end()) {
-            cudaGraph_t cg = nullptr;
-            cudaGraphExec_t exec = nullptr;
-            ck(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
-            run_draft_multi();
-            ck(cudaStreamEndCapture(s_, &cg));
-            ck(cudaGraphInstantiate(&exec, cg, 0));
-            ck(cudaGraphDestroy(cg));
-            it = multi_graphs_.emplace(gkey, exec).first;
-        }
-        ck(cudaGraphLaunch(it->second, s_));
+        graph_room_.run(multi_graphs_, gkey, s_, [&] { run_draft_multi(); });
     }
     ck(cudaEventSynchronize(drf_h2d_done_));
     uint32_t * out = reinterpret_cast<uint32_t *>(hb);
@@ -1410,18 +1369,7 @@ void Dflash2Drafter::run_lattice(uint32_t anchor, uint32_t pos, const EmbedFn & 
         run_body();
     } else {
         const std::tuple<const void *, int, int> gkey{L_[0].kc, bucket, (n_head << 1) | (chain_in_body ? 1 : 0)};
-        auto it = graphs_.find(gkey);
-        if (it == graphs_.end()) {
-            cudaGraph_t cg = nullptr;
-            cudaGraphExec_t exec = nullptr;
-            ck(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
-            run_body();
-            ck(cudaStreamEndCapture(s_, &cg));
-            ck(cudaGraphInstantiate(&exec, cg, 0));
-            ck(cudaGraphDestroy(cg));
-            it = graphs_.emplace(gkey, exec).first;
-        }
-        ck(cudaGraphLaunch(it->second, s_));
+        graph_room_.run(graphs_, gkey, s_, [&] { run_body(); });
     }
 }
 
