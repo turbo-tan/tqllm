@@ -1519,6 +1519,26 @@ void test_coexec_partitioners() {
         for (int e : picked_excl)
             check(!excl[size_t(e)], "prefill cpu select: never peels VRAM-bound excluded hot experts");
 
+        // 9b) Forwarding ddr_gbps + max_tok_per_expert <= 0 (calibrated path delegates token limit to CPU timing).
+        const auto picked_ddr_hi = ds41_select_prefill_cpu_experts(buckets, res, tier, kSlot13, 8, 13.4, 4.0, 0, 4096,
+                                                                   &fast_cpu, nullptr, /*ddr_gbps=*/160.0);
+        const auto picked_ddr_lo = ds41_select_prefill_cpu_experts(buckets, res, tier, kSlot13, 8, 13.4, 4.0, 0, 4096,
+                                                                   &fast_cpu, nullptr, /*ddr_gbps=*/28.0);
+        check(!picked_ddr_hi.empty() && picked_ddr_lo.size() < picked_ddr_hi.size(),
+              "prefill cpu select: tight host DDR ceiling peels strictly fewer experts than high-BW DDR");
+        {
+            std::vector<std::vector<int>> heavy_b(E);
+            for (int e = 0; e < 40; ++e) heavy_b[size_t(e)].assign(20, e);
+            for (int e = 40; e < 170; ++e) heavy_b[size_t(e)].assign(size_t(18 + ((e - 40) % 6)), e);
+            for (int e = 170; e < 200; ++e) heavy_b[size_t(e)].assign(20, e);
+            const tqllm::HostTierCpuTiming super_cpu{0.10, 0.01, 4};
+            const auto p_cap16 = ds41_select_prefill_cpu_experts(heavy_b, res, tier, kSlot13, 8, 13.4, 4.0, 16, 4096, &super_cpu);
+            const auto p_cap0 = ds41_select_prefill_cpu_experts(heavy_b, res, tier, kSlot13, 8, 13.4, 4.0, 0, 4096, &super_cpu);
+            const auto p_capneg = ds41_select_prefill_cpu_experts(heavy_b, res, tier, kSlot13, 8, 13.4, 4.0, -1, 4096, &super_cpu);
+            check(p_cap16.empty() && !p_cap0.empty() && p_capneg == p_cap0,
+                  "prefill cpu select: max_tok_per_expert <= 0 allows >16-token buckets under calibrated timing");
+        }
+
         // 10) ds41_effective_host_tier_bytes & ds41_target_cpu_lane_effective agree with HostTier & untiling policy.
         const uint64_t GB = uint64_t(1) << 30;
         const uint64_t MB = uint64_t(1) << 20;

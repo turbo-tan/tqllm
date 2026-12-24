@@ -801,10 +801,13 @@ void test_mixed_gguf_routed_parity(const std::string &iq_path) {
     std::puts("ds41 test: mixed GGUF routed-expert parity OK");
 }
 
-std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool graph_eligible = false) {
+std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool graph_eligible = false,
+                                           uint64_t experts_override = 0, const char *sub_tag = nullptr) {
     namespace fs = std::filesystem;
     using ST = tqllm_test::SafetensorEntry;
-    const fs::path dir = fs::path(parent_dir) / (graph_eligible ? "synth-ds41-exl3-graph" : "synth-ds41-exl3");
+    const std::string name = sub_tag ? std::string(sub_tag)
+                                     : (graph_eligible ? "synth-ds41-exl3-graph" : "synth-ds41-exl3");
+    const fs::path dir = fs::path(parent_dir) / name;
     fs::remove_all(dir);
     fs::create_directories(dir);
 
@@ -813,7 +816,7 @@ std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool g
     const uint64_t nh = graph_eligible ? 16 : 8;
     const uint64_t D = graph_eligible ? 512 : 32;
     const uint64_t rd = graph_eligible ? 64 : 8;
-    const uint64_t E = graph_eligible ? 4 : 8;
+    const uint64_t E = experts_override ? experts_override : (graph_eligible ? 4 : 8);
     const uint64_t ih = graph_eligible ? 32 : 4;
     const uint64_t idim = graph_eligible ? 128 : 32;
     const uint64_t swa_w = graph_eligible ? 128 : 32;
@@ -1041,6 +1044,184 @@ void test_exl3_target_end_to_end(const std::string &parent_dir) {
               "EXL3 graphed decode matches eager bitwise across parity flip and bank rebuild");
         std::filesystem::remove_all(gdir);
     }
+}
+
+void test_exl3_prefill_3stage_pipeline(const std::string &parent_dir) {
+    if (!device_caps(0).mma_m16n8) return;
+    const std::string pdir = write_synth_exl3_target_folder(parent_dir, /*graph_eligible=*/false,
+                                                            /*experts_override=*/16, "synth-ds41-exl3-pipe");
+    const GgufFile g = gguf_open(pdir);
+    const Ds41Config cfg = ds41_parse_config(g);
+    ds41_validate_schema(g, cfg);
+    const uint32_t ctx = 512, V = uint32_t(cfg.vocab);
+    std::vector<uint32_t> p1(136), p2(136);
+    for (size_t i = 0; i < p1.size(); ++i) {
+        p1[i] = (i + 8 < p1.size()) ? uint32_t((i * 7 + (i / 13) * 3 + 3) % V) : uint32_t(1 % V);
+        p2[i] = (i + 8 < p2.size()) ? uint32_t((i * 11 + (i / 9) * 5 + 4) % V) : uint32_t(2 % V);
+    }
+
+    // Full-bank reference for p1 and p2.
+    std::vector<uint32_t> ref_tok1, ref_tok2;
+    {
+        auto ref = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, 0, /*reference_quant=*/true, 0);
+        ref->set_ignore_eos(true);
+        ref_tok1 = ref->generate_spec(p1, 8, -1, nullptr);
+        ref->spec_abort(0);
+        ref_tok2 = ref->generate_spec(p2, 8, -1, nullptr);
+    }
+
+    // Bounded partial bank (4/16 slots) + HostExpertTier (8 blocks/layer -> RAM hits + NVMe misses) +
+    // 8-slot transient scratch (> 4 bank slots, testing max_slots sizing) + 5-slot persistent NVMe ring
+    // (3 balanced waves per cold layer, testing slot 0 -> 1 -> 0 wrap-around & copied fencing) + CPU lane.
+    const auto &gt = g.tensors.at("blk.0.ffn_gate_exps.weight");
+    const size_t per_exp_layer = 3u * (size_t(gt.bytes / gt.ne[2]) - sizeof(X3Record));
+    const size_t cap4_budget = size_t(cfg.n_layer) * 4u * per_exp_layer;
+    char *tier_mem = nullptr;
+    struct PinnedFree {
+        char **p;
+        ~PinnedFree() { if (p && *p) cudaFreeHost(*p); }
+    } tier_mem_guard{&tier_mem};
+    std::atomic<uint64_t> disk_reads{0};
+    {
+        auto eng = make_ds41_engine(g, cfg, ctx, {0, uint32_t(cfg.n_layer)}, {}, cap4_budget,
+                                    /*reference_quant=*/true, 0);
+        eng->set_ignore_eos(true);
+        auto &ds = static_cast<Ds41Cuda &>(*eng);
+        for (int l = 0; l < cfg.n_layer; ++l) {
+            check(ds.bank->has_layout(l) && !ds.bank->bank_ready(l),
+                  "EXL3 3-stage pipe: setup_experts probed layout with zero VRAM bank allocated");
+        }
+        const size_t slot_b = ds.max_layer_slot_bytes;
+        const size_t tier_blocks = size_t(cfg.n_layer) * 8u;
+        ds41_check(cudaMallocHost(reinterpret_cast<void **>(&tier_mem), tier_blocks * slot_b),
+                   "allocating test HostExpertTier memory");
+        static const char *kProjNames[3] = {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"};
+        auto load_fn = [&g, &disk_reads, per_part = slot_b / 3u](int l, int e, char *dst) {
+            ++disk_reads;
+            const std::string pref = "blk." + std::to_string(l) + ".";
+            for (int p = 0; p < 3; ++p) {
+                const auto &t = g.tensors.at(pref + kProjNames[p]);
+                t.read_slice_body(uint64_t(e), dst + size_t(p) * per_part, per_part, false);
+            }
+        };
+        ds.host_tier = std::make_unique<HostExpertTier>(
+            cfg.n_layer, cfg.n_experts, ds.layer_slot_bytes, nullptr, 0, load_fn, 2, tier_blocks * slot_b, 1);
+        ds.host_tier->attach(0, tier_mem);
+        tier_mem = nullptr;  // ownership transferred to Ds41Cuda::~Ds41Cuda() via free_host_tier_chunk()
+        ds.host_tier->set_frequency_admission(true);
+        ds.bank->set_host_tier(ds.host_tier.get(), /*prefetch=*/false, /*copy_back=*/false, /*scan_bypass=*/true);
+        ds.host_tier_enabled_in_bank = true;
+        const size_t scr_b = ds.bank->init_transient_scratch(8, slot_b);
+        check(scr_b > 0 && ds.bank->transient_scratch_slots() == 8,
+              "EXL3 3-stage pipe: initialized 8-slot transient scratch (> 4 bank slots)");
+        check(ds.pf_nvme_ring.try_ensure(5, slot_b, 0, size_t(1) << 30) && ds.pf_nvme_ring.holds(4, slot_b),
+              "EXL3 3-stage pipe: allocated 5-slot persistent NVMe staging ring");
+
+        // Attach CPU lane (2 threads) so warm and borrowed prefills exercise concurrent CPU+GPU+NVMe overlap.
+        const size_t max_cpu_tok = size_t(std::min(ds.chunk, HostTierCpuExec::kMaxTokens));
+        const size_t max_cpu_asg = max_cpu_tok * size_t(cfg.n_experts_used);
+        ds.pinned_cpu_x = ds.alloc_host<__half>(max_cpu_tok * size_t(cfg.hidden));
+        ds.pinned_cpu_out = ds.alloc_host<uint16_t>(max_cpu_asg * size_t(cfg.hidden));
+        ds.pinned_cpu_asg = ds.alloc_host<int>(max_cpu_asg);
+        ds.pinned_scr_ids = ds.alloc_host<int>(Ds41Cuda::kDs41ScrIdsCap);
+        ds.dev_scr_ids = ds.alloc<int>(Ds41Cuda::kDs41ScrIdsCap);
+        ds.cpu_out_dev_b = ds.alloc<__nv_bfloat16>(max_cpu_asg * size_t(cfg.hidden));
+        ds.cpu_asg_dev_ids = ds.alloc<int>(max_cpu_asg);
+        ds.cpu_x_f32.resize(max_cpu_tok * size_t(cfg.hidden));
+        ds.cpu_exec = std::make_unique<HostTierCpuExec>(cfg.hidden, cfg.ff_exp, 2);
+        ds.layer_cpu_desc.resize(size_t(cfg.n_layer));
+        ds.layer_cpu_eligible.assign(size_t(cfg.n_layer), 1u);
+        ds.layer_cpu_cost.assign(size_t(cfg.n_layer), HostTierCpuTiming{0.0001, 0.00001, 4});
+        for (int l = 0; l < cfg.n_layer; ++l) {
+            auto &d = ds.layer_cpu_desc[size_t(l)];
+            d.gate_type = d.up_type = d.down_type = GGML_X3;
+            d.swiglu_limit = cfg.swiglu_clamp_exp[l];
+            d.piece[0] = d.piece[2] = d.piece[4] = slot_b / 3u;
+        }
+        ds.pcie_h2d_gbps = 4.0;
+        ds.host_ddr_gbps = 50.0;
+        ds.disk_gbps = 4.0;
+        ds.cpu_lane_calibrated = true;
+
+        // 1) Cold first-turn 3-stage pipeline (hot VRAM stream fill + 3 NVMe waves, disjoint VRAM/HostTier).
+        int cold_pf_overlap = -1;
+        int cold_pf_min_live = -1;
+        eng->set_first_token_hook([&] {
+            cold_pf_overlap = 0;
+            cold_pf_min_live = INT_MAX;
+            for (int l = 0; l < cfg.n_layer; ++l) {
+                cold_pf_min_live = std::min(cold_pf_min_live, ds.host_tier->layer_live_resident(l));
+                for (int e = 0; e < cfg.n_experts; ++e) {
+                    if (ds.bank->resident(l, e) && ds.host_tier->peek(l, e) >= 0) ++cold_pf_overlap;
+                }
+            }
+        });
+        const auto got1 = eng->generate_spec(p1, 8, -1, nullptr);
+        eng->set_first_token_hook({});
+        check(got1 == ref_tok1, "EXL3 3-stage pipe: cold first-turn matches full-bank token-for-token");
+        check(disk_reads.load() > 0 && ds.host_tier->stats().loads > 0 && ds.host_tier->stats().stream_reads > 0,
+              "EXL3 3-stage pipe: cold turn populated HostExpertTier and streamed overflow via NVMe ring");
+        check(ds.pf_nvme_ring.buf[0].copied.created() && ds.pf_nvme_ring.buf[1].copied.created(),
+              "EXL3 3-stage pipe: cold turn fenced both NVMe ring buffers through 3-stage waves");
+        check(cold_pf_overlap == 0 && cold_pf_min_live == ds.host_tier->layer_blocks_share(0),
+              "EXL3 3-stage pipe: cold prefill fills full HostTier share with zero VRAM duplicates");
+
+        // 2) Warm second-turn 3-stage pipeline (VRAM hits + HostTier RAM scratch + CPU lane + NVMe misses).
+        eng->spec_abort(0);
+        ds.pf_work.reset();
+        bool warm_cpu_ran = false;
+        eng->set_first_token_hook([&] { warm_cpu_ran = ds.pf_work && ds.pf_work->cpu_out.copied.created(); });
+        const auto got2 = eng->generate_spec(p2, 8, -1, nullptr);
+        eng->set_first_token_hook({});
+        check(got2 == ref_tok2, "EXL3 3-stage pipe: warm second-turn matches full-bank token-for-token");
+        check(ds.host_tier->index_stats().hits > 0 && warm_cpu_ran,
+              "EXL3 3-stage pipe: warm turn hit HostExpertTier RAM and executed CPU lane");
+
+        // 3) Borrowed-layer 3-stage pipeline: uses probed saved layout on transient scratch (zero temp banks).
+        eng->spec_abort(0);
+        ds.pf_work.reset();
+        ds41_force_prefill_borrow(*eng, true, 2);
+        const uint64_t builds_before = ds.bank->stats().bank_builds;
+        uint64_t builds_at_first_tok = UINT64_MAX;
+        int ready_at_first_tok = -1;
+        bool borrow_cpu_ran = false;
+        eng->set_first_token_hook([&] {
+            ready_at_first_tok = 0;
+            for (int l = 0; l < cfg.n_layer; ++l)
+                if (ds.bank->bank_ready(l)) ++ready_at_first_tok;
+            builds_at_first_tok = ds.bank->stats().bank_builds;
+            borrow_cpu_ran = ds.pf_work && ds.pf_work->cpu_out.copied.created();
+        });
+        const auto got_borrow = eng->generate_spec(p1, 8, -1, nullptr);
+        eng->set_first_token_hook({});
+        check(ready_at_first_tok == 0 && builds_at_first_tok == builds_before && borrow_cpu_ran,
+              "EXL3 3-stage pipe: borrowed prefill streamed via probed scratch + CPU lane with zero temp banks");
+        check(got_borrow == ref_tok1, "EXL3 3-stage pipe: borrowed prefill matches full-bank token-for-token");
+
+        // 4) Mid-wave cancellation at consecutive check points leaves ring, scratch, and tier healthy.
+        for (int k = 1; k <= 8; ++k) {
+            eng->spec_abort(0);
+            ds41_force_prefill_borrow(*eng, (k % 2) == 0, 2);
+            int seen = 0;
+            bool cancelled = false;
+            try {
+                PrefillCancellation cancel([&] { return ++seen == k; });
+                (void)eng->generate_spec(p1, 4, -1, nullptr);
+            } catch (const PrefillCancelled &) {
+                cancelled = true;
+            }
+            check(cancelled, "EXL3 3-stage pipe: cancellation stopped prefill at check " + std::to_string(k));
+        }
+        eng->spec_abort(0);
+        ds41_force_prefill_borrow(*eng, false, 0);
+        const auto got_after = eng->generate_spec(p1, 8, -1, nullptr);
+        check(got_after == ref_tok1, "EXL3 3-stage pipe: post-cancel request matches full-bank token-for-token");
+
+        ds.pf_nvme_ring.reset();
+        ds.bank->set_host_tier(nullptr);
+    }
+    std::filesystem::remove_all(pdir);
+    std::puts("ds41 test: EXL3 3-stage prefill pipeline (cold/warm/borrowed/cancel) OK");
 }
 
 struct TestTpChannel final : ByteChannel {
@@ -1571,6 +1752,7 @@ void test_super_prefill_parity(const std::string &iq_path) {
 int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     g_failures = 0;
     test_exl3_target_end_to_end(std::filesystem::path(iq_path).parent_path().string());
+    test_exl3_prefill_3stage_pipeline(std::filesystem::path(iq_path).parent_path().string());
     test_vision_images_and_reuse(iq_path);
     test_gguf_load_into_parity();
     test_gguf_cpu_lane_parity();

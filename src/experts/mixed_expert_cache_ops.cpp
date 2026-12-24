@@ -563,6 +563,13 @@ void MixedExpertCache::set_host_tier_down_col_major(bool enabled) {
             if (s.layer_down_col_major(*kv.second))
                 max_need = std::max(max_need, kv.second->stride[2] + kv.second->aux_stride[2]);
         }
+        for (const auto & kv : s.saved_piece) {
+            const auto st_it = s.saved_type.find(kv.first);
+            if (st_it != s.saved_type.end() &&
+                s.layer_down_col_major_layout(kv.second[4], kv.second[5], st_it->second[2])) {
+                max_need = std::max(max_need, kv.second[4] + kv.second[5]);
+            }
+        }
         if (max_need > 0) (void) s.ensure_down_trans_buf(max_need, /*allow_fail=*/true);
     }
 }
@@ -959,6 +966,31 @@ Mat MixedExpertCache::bank_mat(int layer, int projection) const {
     return it != s.banks.end() ? s.view(*it->second, projection) : s.saved_mat.at(layer).at(size_t(projection));
 }
 bool MixedExpertCache::has_layout(int layer) const { return state_->saved_mat.count(layer) != 0; }
+bool MixedExpertCache::probe_layer_layout(int layer, const std::array<uint32_t, 3> & types,
+                                          const std::array<size_t, 3> & raw_bytes) {
+    auto & s = *state_;
+    if (layer < 0 || layer >= s.layers) throw std::out_of_range("mixed cache: invalid layer");
+    if (s.sized(layer)) return false;
+    if (const auto c = s.saved_cap.find(layer); c != s.saved_cap.end() && c->second > 0) return true;
+    std::array<Mat, 3> probed_mat{};
+    std::array<size_t, 6> probed_piece{};
+    std::array<uint32_t, 3> probed_type{};
+    for (int p = 0; p < 3; ++p) {
+        if (p == 0 && types[0] == 0 && raw_bytes[0] == 0) continue;  // 2-matrix MoE (no gate)
+        if (!s.probe_one_projection(p, types[size_t(p)], raw_bytes[size_t(p)], /*allow_slot_layout=*/true,
+                                    probed_mat[size_t(p)], probed_piece[size_t(2 * p)],
+                                    probed_piece[size_t(2 * p + 1)]))
+            return false;
+        probed_type[size_t(p)] = types[size_t(p)];
+    }
+    s.saved_mat[layer] = probed_mat;
+    s.saved_piece[layer] = probed_piece;
+    s.saved_type[layer] = probed_type;
+    s.saved_cap[layer] = 1;
+    if (s.layer_down_col_major_layout(probed_piece[4], probed_piece[5], probed_type[2]))
+        (void) s.ensure_down_trans_buf(probed_piece[4] + probed_piece[5], /*allow_fail=*/true);
+    return true;
+}
 void MixedExpertCache::reserve_staging(int min_cap) {
     auto & s = *state_; size_t need = 0;
     for (const auto & [l, b] : s.banks) { size_t e = 0; for (int p = 0; p < 3; ++p) e += b->stride[p] + b->aux_stride[p]; need = std::max(need, e * size_t(std::max(b->cap, min_cap))); }
@@ -1706,15 +1738,39 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
     for (int i = 0; i < count; ++i) {
         if (!ptrs[size_t(i)]) throw std::invalid_argument("mixed cache: null host pointer in stage_transient_scratch");
     }
-    const auto it = s.banks.find(layer);
-    if (it == s.banks.end()) throw std::logic_error("mixed cache: transient scratch requires built layer bank");
-    const auto & bank = *it->second;
+    std::array<size_t, 3> stride{}, aux_stride{};
+    std::array<Mat, 3> base_mats{};
+    int base_cap = 0;
+    bool col_down = false;
+    bool sized_bank = false;
+    if (const auto it = s.banks.find(layer); it != s.banks.end()) {
+        const auto & bank = *it->second;
+        stride = bank.stride;
+        aux_stride = bank.aux_stride;
+        base_mats = bank.matrices;
+        base_cap = bank.cap;
+        col_down = s.layer_down_col_major(bank);
+        sized_bank = bank.sized != nullptr;
+    } else if (const auto cit = s.saved_cap.find(layer); cit != s.saved_cap.end() && cit->second > 0) {
+        const auto & sm = s.saved_mat.at(layer);
+        const auto & sp = s.saved_piece.at(layer);
+        const auto & st = s.saved_type.at(layer);
+        for (int p = 0; p < 3; ++p) {
+            stride[size_t(p)] = sp[size_t(2 * p)];
+            aux_stride[size_t(p)] = sp[size_t(2 * p + 1)];
+            base_mats[size_t(p)] = sm[size_t(p)];
+        }
+        base_cap = cit->second;
+        col_down = s.layer_down_col_major_layout(stride[2], aux_stride[2], st[2]);
+    } else {
+        throw std::logic_error("mixed cache: transient scratch requires built or probed layer layout");
+    }
 
     size_t total_need = 0;
     for (int p = 0; p < 3; ++p) {
-        if (!bank.stride[p]) continue;
-        total_need += expert_bank_piece_span(bank.stride[p] * size_t(s.scratch_slots));
-        if (bank.aux_stride[p]) total_need += expert_bank_piece_span(bank.aux_stride[p] * size_t(s.scratch_slots));
+        if (!stride[size_t(p)]) continue;
+        total_need += expert_bank_piece_span(stride[size_t(p)] * size_t(s.scratch_slots));
+        if (aux_stride[size_t(p)]) total_need += expert_bank_piece_span(aux_stride[size_t(p)] * size_t(s.scratch_slots));
     }
     if (total_need > s.scratch_bytes)
         throw std::runtime_error("mixed cache: transient scratch too small for layer layout");
@@ -1722,15 +1778,15 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
     char * base = s.scratch_dev;
     std::array<Mat, 3> mats{};
     for (int p = 0; p < 3; ++p) {
-        if (!bank.stride[p]) { mats[size_t(p)] = {}; continue; }
-        Mat m = bank.matrices[p];
-        m.rows = (m.rows / bank.cap) * s.scratch_slots;
-        if (bank.sized) { m.meta = nullptr; m.slot_offsets = nullptr; }  // scratch slots all have the widest size
+        if (!stride[size_t(p)]) { mats[size_t(p)] = {}; continue; }
+        Mat m = base_mats[size_t(p)];
+        m.rows = (m.rows / base_cap) * s.scratch_slots;
+        if (sized_bank || s.sized(layer)) { m.meta = nullptr; m.slot_offsets = nullptr; }  // scratch slots all have the widest size
         m.p = base;
-        base += expert_bank_piece_span(bank.stride[p] * size_t(s.scratch_slots));
-        if (bank.aux_stride[p]) {
+        base += expert_bank_piece_span(stride[size_t(p)] * size_t(s.scratch_slots));
+        if (aux_stride[size_t(p)]) {
             m.aux = base;
-            base += expert_bank_piece_span(bank.aux_stride[p] * size_t(s.scratch_slots));
+            base += expert_bank_piece_span(aux_stride[size_t(p)] * size_t(s.scratch_slots));
         } else {
             m.aux = nullptr;
         }
@@ -1749,8 +1805,8 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
     const bool split = s.miss_stream != nullptr;
     cudaStream_t up = split ? s.miss_stream : s.stream;
     const bool same_layout = s.scratch_has_layout &&
-                             s.scratch_last_stride == bank.stride &&
-                             s.scratch_last_aux == bank.aux_stride;
+                             s.scratch_last_stride == stride &&
+                             s.scratch_last_aux == aux_stride;
     if (split) {
         if (!same_layout) {
             for (int g = 0; g < 2; ++g) {
@@ -1761,12 +1817,11 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
             checked(cudaStreamWaitEvent(up, s.scratch_done[group], 0));
         }
     }
-    s.scratch_last_stride = bank.stride;
-    s.scratch_last_aux = bank.aux_stride;
+    s.scratch_last_stride = stride;
+    s.scratch_last_aux = aux_stride;
     s.scratch_has_layout = true;
 
     const int slot_base = group * half;
-    const bool col_down = s.layer_down_col_major(bank);
     std::vector<void *> dsts;
     std::vector<const void *> srcs;
     std::vector<size_t> bytes;
@@ -1778,29 +1833,30 @@ MixedExpertCache::TransientScratchBatch MixedExpertCache::stage_transient_scratc
     size_t total_b = 0;
     for (int i = 0; i < count; ++i) {
         const char * src = ptrs[size_t(i)];
-        if (s.tier && expert_ids[size_t(i)] >= 0) s.tier->touch_for_dma(layer, expert_ids[size_t(i)]);
+        if (s.tier && s.tier->has_layer(layer) && expert_ids[size_t(i)] >= 0)
+            s.tier->touch_for_dma(layer, expert_ids[size_t(i)]);
         const bool col_down_i = col_down && !(ptr_row_major && ptr_row_major[i]);
         const int slot = slot_base + i;
         size_t po = 0;
         for (int p = 0; p < 3; ++p) {
-            if (!bank.stride[p]) continue;
-            char * dp = static_cast<char *>(const_cast<void *>(mats[size_t(p)].p)) + size_t(slot) * bank.stride[p];
+            if (!stride[size_t(p)]) continue;
+            char * dp = static_cast<char *>(const_cast<void *>(mats[size_t(p)].p)) + size_t(slot) * stride[size_t(p)];
             if (p == 2 && col_down_i) {
-                char * da = static_cast<char *>(const_cast<void *>(mats[size_t(p)].aux)) + size_t(slot) * bank.aux_stride[p];
-                down_jobs.push_back({src + po, src + po + bank.stride[p], dp, da, bank.stride[p], bank.aux_stride[p]});
-                po += bank.stride[p] + bank.aux_stride[p];
+                char * da = static_cast<char *>(const_cast<void *>(mats[size_t(p)].aux)) + size_t(slot) * aux_stride[size_t(p)];
+                down_jobs.push_back({src + po, src + po + stride[size_t(p)], dp, da, stride[size_t(p)], aux_stride[size_t(p)]});
+                po += stride[size_t(p)] + aux_stride[size_t(p)];
                 continue;
             }
             dsts.push_back(dp);
             srcs.push_back(src + po);
-            bytes.push_back(bank.stride[p]);
-            po += bank.stride[p];
-            if (bank.aux_stride[p]) {
-                char * da = static_cast<char *>(const_cast<void *>(mats[size_t(p)].aux)) + size_t(slot) * bank.aux_stride[p];
+            bytes.push_back(stride[size_t(p)]);
+            po += stride[size_t(p)];
+            if (aux_stride[size_t(p)]) {
+                char * da = static_cast<char *>(const_cast<void *>(mats[size_t(p)].aux)) + size_t(slot) * aux_stride[size_t(p)];
                 dsts.push_back(da);
                 srcs.push_back(src + po);
-                bytes.push_back(bank.aux_stride[p]);
-                po += bank.aux_stride[p];
+                bytes.push_back(aux_stride[size_t(p)]);
+                po += aux_stride[size_t(p)];
             }
         }
         total_b += po;
