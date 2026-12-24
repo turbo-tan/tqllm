@@ -738,6 +738,7 @@ private:
 
     mlx_backend::ScopedWiredLimit wired_;
     mlx_backend::RequestResidency residency_;
+    struct CacheLimitInit { CacheLimitInit() { mx::set_cache_limit(qwen4_cache_limit()); } } cache_init_;
     mlx_backend::Qwen4 model_;
     std::unique_ptr<mlx_backend::Qwen4DFlash2> dflash_;
     std::unique_ptr<mlx_backend::Qwen4TurnStore> turns_;  // null: --prompt-cache off

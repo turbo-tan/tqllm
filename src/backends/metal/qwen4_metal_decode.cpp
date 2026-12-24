@@ -316,7 +316,7 @@ struct Qwen4MetalDecodeRunner::Impl {
         const int kdim = spec.kvheads * spec.hd;
         const int all_cols = qdim + 2 * kdim;
         const int gqa = spec.kvheads > 0 ? (spec.heads / spec.kvheads) : 8;
-        const int max_nch = std::max(16, (std::max(1024, max_ctx_hint) + 127) / 128);
+        const int max_nch = std::max(16, q4d_host_num_chunks(std::max(1024, max_ctx_hint)));
         const int max_nb = std::max(1024, max_ctx_hint / 4);
 
         res_ping = mx::zeros({M, HC, H}, mx::float32);
