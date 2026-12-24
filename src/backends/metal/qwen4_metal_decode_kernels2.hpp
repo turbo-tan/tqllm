@@ -24,6 +24,12 @@ inline void q4d_moe_decode_cb(uint2 w, float4 s0, float4 s1, float4 b0, float4 b
         }
     }
 }
+inline void q4d_moe_decode_cb_h4(uint2 w, half4 s0, half4 s1, thread half* cb) {
+    for (short i = 0; i < 8; ++i) {
+        cb[i] = Q4D_MXFP4[(w.x >> (4 * i)) & 15u] * s0[i & 3];
+        cb[8 + i] = Q4D_MXFP4[(w.y >> (4 * i)) & 15u] * s1[i & 3];
+    }
+}
 template <bool MX>
 inline void q4d_moe_gu_body(device const half* X, device const uint* IDS, device const uchar* SG, device const uchar* BG,
                             device const uint2* WG, device const uint2* WU, device const uchar* SU, device const uchar* BU,
@@ -669,7 +675,7 @@ inline void q4d_moe_fdn_body(device const half* ACT, device const uint* IDS, dev
 
 // Deduplicated NAX MoE gate+up+SiLU for 2 <= M <= 16: reads each unique expert weight once, zero staging barriers
 // for ALL cnt = 1..16 (DIRECT16: each lane loads row0=fm and row1=fm+8 directly from L1/L2 cache).
-template <bool MX>
+template <bool MX, bool H4 = false>
 inline void q4d_moe_grouped_gu_body(device const half* X, device const uint* UE, device const uint* UC,
                                     device const uint* UP, device const uint* NU,
                                     device const uint2* WG, device const uchar* SG, device const uchar* BG,
@@ -712,9 +718,11 @@ inline void q4d_moe_grouped_gu_body(device const half* X, device const uint* UE,
     }
     for (uint g = 0u; g < g_half; ++g) {
         float4 sc0, sc1, bi0 = 0.0f, bi1 = 0.0f;
+        half4 hsc0 = half4(0.0h), hsc1 = half4(0.0h);
         if (MX) {
             sc0 = q4d_e8m0x4(*(device const uchar4*)(Sp + sofs + g * 32u + uint(fn)));
             sc1 = q4d_e8m0x4(*(device const uchar4*)(Sp + sofs + g * 32u + 16u + uint(fn)));
+            if (H4) { hsc0 = half4(sc0); hsc1 = half4(sc1); }
         } else {
             sc0 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)Sp + sofs + g * 32u + uint(fn)));
             sc1 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)Sp + sofs + g * 32u + 16u + uint(fn)));
@@ -737,7 +745,8 @@ inline void q4d_moe_grouped_gu_body(device const half* X, device const uint* UE,
                     for (short i = 0; i < 4; ++i) ca[4 + i] = 0.0h;
                 }
             }
-            q4d_moe_decode_cb<MX>(Wp[ks * 32], sc0, sc1, bi0, bi1, &cb[0]);
+            if (MX && H4) q4d_moe_decode_cb_h4(Wp[ks * 32], hsc0, hsc1, &cb[0]);
+            else q4d_moe_decode_cb<MX>(Wp[ks * 32], sc0, sc1, bi0, bi1, &cb[0]);
             op.run(ca, cb, cc);
         }
     }
@@ -794,12 +803,13 @@ inline void q4d_moe_grouped_gu_body(device const half* X, device const uint* UE,
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
     threadgroup float res_sh[3][16][32];
-    if (Q4G_MXFP4) q4d_moe_grouped_gu_body<true>(X, UE, UC, UP, NU, WG, SG, BG, WU, SU, BU, ACT, p, tgid.xy, lane, sg, res_sh);
-    else q4d_moe_grouped_gu_body<false>(X, UE, UC, UP, NU, WG, SG, BG, WU, SU, BU, ACT, p, tgid.xy, lane, sg, res_sh);
+    if (Q4G_MXFP4 == 2) q4d_moe_grouped_gu_body<true, true>(X, UE, UC, UP, NU, WG, SG, BG, WU, SU, BU, ACT, p, tgid.xy, lane, sg, res_sh);
+    else if (Q4G_MXFP4) q4d_moe_grouped_gu_body<true, false>(X, UE, UC, UP, NU, WG, SG, BG, WU, SU, BU, ACT, p, tgid.xy, lane, sg, res_sh);
+    else q4d_moe_grouped_gu_body<false, false>(X, UE, UC, UP, NU, WG, SG, BG, WU, SU, BU, ACT, p, tgid.xy, lane, sg, res_sh);
 }
 
 // Deduplicated NAX MoE down for 2 <= M <= 16: zero staging barriers for ALL cnt = 1..16 (DIRECT16).
-template <bool MX>
+template <bool MX, bool H4 = false>
 inline void q4d_moe_grouped_dn_body(device const half* ACT, device const uint* UE, device const uint* UC,
                                     device const uint* UP, device const uint* NU,
                                     device const uint2* DW, device const uchar* DS, device const uchar* DB,
@@ -835,9 +845,11 @@ inline void q4d_moe_grouped_dn_body(device const half* ACT, device const uint* U
     }
     for (int g = 0; g < K / GS; ++g) {
         float4 sc0, sc1, bi0 = 0.0f, bi1 = 0.0f;
+        half4 hsc0 = half4(0.0h), hsc1 = half4(0.0h);
         if (MX) {
             sc0 = q4d_e8m0x4(*(device const uchar4*)(DS + sofs + uint(g) * 32u + uint(fn)));
             sc1 = q4d_e8m0x4(*(device const uchar4*)(DS + sofs + uint(g) * 32u + 16u + uint(fn)));
+            if (H4) { hsc0 = half4(sc0); hsc1 = half4(sc1); }
         } else {
             sc0 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)DS + sofs + uint(g) * 32u + uint(fn)));
             sc1 = q4d_bf16x4(*(device const ushort4*)((device const ushort*)DS + sofs + uint(g) * 32u + 16u + uint(fn)));
@@ -860,7 +872,8 @@ inline void q4d_moe_grouped_dn_body(device const half* ACT, device const uint* U
                     for (short i = 0; i < 4; ++i) ca[4 + i] = 0.0h;
                 }
             }
-            q4d_moe_decode_cb<MX>(Wp[ks * 32], sc0, sc1, bi0, bi1, &cb[0]);
+            if (MX && H4) q4d_moe_decode_cb_h4(Wp[ks * 32], hsc0, hsc1, &cb[0]);
+            else q4d_moe_decode_cb<MX>(Wp[ks * 32], sc0, sc1, bi0, bi1, &cb[0]);
             op.run(ca, cb, cc);
         }
     }
@@ -890,8 +903,9 @@ inline void q4d_moe_grouped_dn_body(device const half* ACT, device const uint* U
     ushort lane [[thread_index_in_simdgroup]],
     ushort sg [[simdgroup_index_in_threadgroup]])
 {
-    if (Q4G_MXFP4) q4d_moe_grouped_dn_body<true>(ACT, UE, UC, UP, NU, DW, DS, DB, DN, p, tgid.xy, lane, sg);
-    else q4d_moe_grouped_dn_body<false>(ACT, UE, UC, UP, NU, DW, DS, DB, DN, p, tgid.xy, lane, sg);
+    if (Q4G_MXFP4 == 2) q4d_moe_grouped_dn_body<true, true>(ACT, UE, UC, UP, NU, DW, DS, DB, DN, p, tgid.xy, lane, sg);
+    else if (Q4G_MXFP4) q4d_moe_grouped_dn_body<true, false>(ACT, UE, UC, UP, NU, DW, DS, DB, DN, p, tgid.xy, lane, sg);
+    else q4d_moe_grouped_dn_body<false, false>(ACT, UE, UC, UP, NU, DW, DS, DB, DN, p, tgid.xy, lane, sg);
 }
 
 [[kernel]] void k_q4d_moe_grouped_combine(
@@ -948,7 +962,7 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
 {
     const int K = Q4F_K, N = Q4F_N, GS = Q4F_GS, SPLIT = Q4F_SPLIT, XMODE = Q4F_XMODE, OMODE = Q4F_OMODE;
     const int MR = Q4F_RM;
-    const bool TQ4 = Q4F_TQ4 != 0, MXFP4 = Q4F_MXFP4 != 0;
+    const bool TQ4 = Q4F_TQ4 != 0, MXFP4 = Q4F_MXFP4 != 0, H4 = Q4F_MXFP4 == 2;
     const int BPT = SPLIT >= 4 ? 1 : 4 / SPLIT, KS = K / SPLIT;
     const uint local = uint(sg) / uint(SPLIT);
     const int split = int(uint(sg) % uint(SPLIT));
@@ -982,6 +996,7 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
                                   : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
             const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
             const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
+            const half4 hs0 = H4 ? half4(s0) : half4(0.0h), hs1 = H4 ? half4(s1) : half4(0.0h);
             for (short t = 0; t < GS / 16; ++t) {
                 const int ks = g * (GS / 16) + t;
                 const uint xc = col_base + uint(ks * 16);
@@ -992,7 +1007,9 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
                     for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
                 }
                 const uint2 w = wp[ks * 32];
-                if (MXFP4) {
+                if (H4) {
+                    q4d_moe_decode_cb_h4(w, hs0, hs1, &cb[0]);
+                } else if (MXFP4) {
                     for (short i = 0; i < 8; ++i) {
                         cb[i] = half(float(Q4D_MXFP4[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
                         cb[8 + i] = half(float(Q4D_MXFP4[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);

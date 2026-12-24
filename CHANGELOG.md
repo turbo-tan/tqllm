@@ -69,6 +69,11 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   identical greedy text across all 24 prompts, unchanged 24.0 GB peak footprint, and lower RSS (13.7 -> 3.5 GB): short code 179.9 -> 185.9
   tok/s (+3.3%), short chat 127.2 -> 130.3 (+2.4%), 4K 238.3 -> 240.3 (+0.8%), 8K 178.0 -> 180.4 (+1.3%), 32K 194.4 -> 195.9 (+0.8%), 64K
   191.7 -> 192.3 (+0.3%), and 10-turn chat 127.1 -> 129.2 tok/s (+1.7%).
+- **Qwen4-35B on a Mac (M5): native FP16 MXFP4 scale decode and PLE I/O error propagation.** Uses native FP16 scale multiplies in matrix-unit
+  MXFP4 decode kernels after a load-time per-matrix exponent range check (with automatic float fallback for out-of-range scales), and retries
+  `EINTR` / propagates PLE worker I/O errors cleanly. Same-session on M5 Pro 48 GB with identical greedy text across all 24 prompts and
+  unchanged 24.0 GB peak footprint: short code 182.4 -> 185.8 tok/s (+1.9%), short chat 126.4 -> 128.1 (+1.3%), 4K 237.5 -> 241.4 (+1.6%),
+  8K 179.2 -> 187.4 (+4.6%), 32K 194.1 -> 197.9 (+2.0%), 64K 195.6 -> 200.5 (+2.5%), and 10-turn chat 130.9 -> 133.2 tok/s (+1.8%).
 - **NemoChonk EXL3 files with mixed expert widths need less VRAM** (#381). Every expert in VRAM had a slot of its layer's widest expert. Slots now have
   the size of their expert, and a layer that is only partly in VRAM gets a mix of slot sizes. The experts of the Flash-422B 1.75bpw file take 88.9
   GiB of VRAM when all are loaded, before 124.3 GiB (computed from the file), and a card that holds a part of them holds more. The RAM tier still

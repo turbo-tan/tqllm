@@ -54,6 +54,7 @@ struct PlePrefetch {
     std::thread thread;
     const HostMlxRowTable* table = nullptr;
     std::vector<int32_t> pending;
+    std::exception_ptr err;
     bool busy = false, stop = false;
     PlePrefetch() = default;
     PlePrefetch(const PlePrefetch&) = delete;
@@ -67,8 +68,13 @@ struct PlePrefetch {
         if (thread.joinable()) thread.join();
     }
     void join() {
-        std::unique_lock<std::mutex> lk(mu);
-        cv_done.wait(lk, [this]() { return !busy; });
+        std::exception_ptr ep;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [this]() { return !busy; });
+            ep = std::exchange(err, nullptr);
+        }
+        if (ep) std::rethrow_exception(ep);
     }
     void launch(const HostMlxRowTable& tbl, std::vector<int32_t> ids) {
         join();
@@ -87,9 +93,15 @@ struct PlePrefetch {
                         t = table;
                         work = std::move(pending);
                     }
-                    if (t && !work.empty()) t->prefetch(std::move(work));
+                    std::exception_ptr ep;
+                    try {
+                        if (t && !work.empty()) t->prefetch(std::move(work));
+                    } catch (...) {
+                        ep = std::current_exception();
+                    }
                     {
                         std::lock_guard<std::mutex> gl(mu);
+                        err = ep;
                         busy = false;
                     }
                     cv_done.notify_all();
@@ -98,6 +110,7 @@ struct PlePrefetch {
         }
         table = &tbl;
         pending = std::move(ids);
+        err = nullptr;
         busy = true;
         cv_work.notify_one();
     }
