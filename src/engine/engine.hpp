@@ -217,6 +217,8 @@ struct Engine {
     // Read-only CUDA graph runner counters (warmups, captures, replays, evictions, invalidations);
     // returns false for engines that do not use GraphRunner.
     virtual bool graph_stats(GraphStats & out) const { (void) out; return false; }
+    // Run one-token steps without CUDA graphs (tests compare both ways); false: the engine has no such switch.
+    virtual bool set_step_graphs(bool on) { (void) on; return false; }
     virtual Readouts * readouts() { return nullptr; }  // nullptr: not supported
     virtual MemoryLoans * memory_loans() { return nullptr; }  // nullptr: nothing to lend
     // a base matrix (GGUF tensor name) as the engine holds it on the device, for a reader that shares it (WeightView)

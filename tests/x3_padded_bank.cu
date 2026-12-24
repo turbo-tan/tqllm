@@ -364,7 +364,10 @@ int main() try {
                     sound(c, "after promotions");
                     churn_sized(c, 2, "own-size bank between promotions differs");
                 }
-                require(promoted > 0, "background promotions ran");
+                // the background lane exists only where a copy crosses PCIe (async_promote_capable): none on GB10
+                int coherent = 0;
+                if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, 0) != cudaSuccess) coherent = 0;
+                require(coherent ? promoted == 0 : promoted > 0, "background promotions ran exactly where the lane exists");
                 require(c.init_transient_scratch(6, block) > 0, "transient scratch");
                 for (int i = 0; i < 6; ++i) {
                     const int l = i % layers, g = i & 1;

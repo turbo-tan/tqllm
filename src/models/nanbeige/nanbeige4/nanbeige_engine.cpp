@@ -380,6 +380,7 @@ struct NanbeigeEngine final : Engine {
         out = graph_runner_.stats();
         return true;
     }
+    bool set_step_graphs(bool on) override { graph_runner_.set_disabled(!on); return true; }
 
     bool incremental() const override { return true; }
     void set_ignore_eos(bool on) override { ignore_eos_ = on; }

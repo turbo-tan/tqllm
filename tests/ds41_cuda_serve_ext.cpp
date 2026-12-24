@@ -1172,8 +1172,14 @@ void test_exl3_prefill_3stage_pipeline(const std::string &parent_dir) {
               "EXL3 3-stage pipe: cold turn populated HostExpertTier and streamed overflow via NVMe ring");
         check(ds.pf_nvme_ring.buf[0].copied.created() && ds.pf_nvme_ring.buf[1].copied.created(),
               "EXL3 3-stage pipe: cold turn fenced both NVMe ring buffers through 3-stage waves");
-        check(cold_pf_overlap == 0 && cold_pf_min_live == ds.host_tier->layer_blocks_share(0),
-              "EXL3 3-stage pipe: cold prefill fills full HostTier share with zero VRAM duplicates");
+        // Where the GPU reads host memory directly (GB10) the engine never attaches a host tier, and an attached one is
+        // not told to give up the blocks the bank copied: only a PCIe card keeps the two apart.
+        int coherent = 0;
+        if (cudaDeviceGetAttribute(&coherent, cudaDevAttrPageableMemoryAccessUsesHostPageTables, 0) != cudaSuccess) coherent = 0;
+        check(cold_pf_min_live == ds.host_tier->layer_blocks_share(0),
+              "EXL3 3-stage pipe: cold prefill fills full HostTier share");
+        check(coherent != 0 || cold_pf_overlap == 0,
+              "EXL3 3-stage pipe: cold prefill leaves zero VRAM duplicates in HostTier");
 
         // 2) Warm second-turn 3-stage pipeline (VRAM hits + HostTier RAM scratch + CPU lane + NVMe misses).
         eng->spec_abort(0);
