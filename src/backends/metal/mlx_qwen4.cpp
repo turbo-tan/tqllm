@@ -1630,10 +1630,10 @@ KvTier Qwen4::choose_kv_format(int rows, int prefill_chunk, size_t other_row_byt
 }
 
 KvPlan Qwen4::plan_kv_format(int prompt_rows, int answer_rows, int prefill_chunk, size_t far_row_bytes) const {
-    const int rows = prompt_rows + answer_rows + 16;
     const size_t lean = (size_t(512) << 20) + size_t(prefill_chunk) * size_t(impl_->hidden) * 40;
-    return plan_kv(rows, attention_layers(), impl_->kvheads, impl_->hd, kv_budget(prefill_chunk),
-                   far_row_bytes + impl_->qsa_row_bytes(), lean, request_kv_first(prompt_rows, answer_rows, impl_->exact));
+    return plan_qwen4_kv(prompt_rows, answer_rows, attention_layers(), impl_->kvheads, impl_->hd,
+                         kv_budget(prefill_chunk), far_row_bytes + impl_->qsa_row_bytes(), lean,
+                         impl_->exact, m5_matrix_unit(), false);
 }
 
 bool Qwen4::exact() const { return impl_->exact; }

@@ -1599,5 +1599,26 @@ static void test_q4d_kv_int8() {
                         exact_eq = false;
         check(exact_eq, "kv_i8_accept_compact_exact");
     }
+    {
+        // (5) plan_qwen4_kv policy: default stays BF16 when ample memory fits (both M1-M4 and M5, exact on/off),
+        // drops to Int8 on all Macs when memory is tight, and gates any speed-driven Int8 switch on M5 NAX.
+        const size_t GiB = size_t(1) << 30;
+        const KvBudget ample{19 * GiB, 37 * GiB, 4 * GiB};
+        const KvBudget tight{19 * GiB, 22 * GiB, 4 * GiB};
+        const size_t lean = size_t(512) << 20;
+        // Default (allow_speed_int8 = false): ample stays Bf16 on both M1-M4 and M5 regardless of exact.
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, true, false, false).tier == KvTier::Bf16, "kv_plan_def_m1_exact_ample");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, false, false, false).tier == KvTier::Bf16, "kv_plan_def_m1_inexact_ample");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, true, true, false).tier == KvTier::Bf16, "kv_plan_def_m5_exact_ample");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, false, true, false).tier == KvTier::Bf16, "kv_plan_def_m5_inexact_ample");
+        // Tight memory: drops to Int8 on BOTH M1-M4 and M5 (never Trellis).
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, tight, 0, lean, true, false, false).tier == KvTier::Int8, "kv_plan_m1_tight_int8");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, tight, 0, lean, true, true, false).tier == KvTier::Int8, "kv_plan_m5_tight_int8");
+        // Speed-driven Int8 switch (allow_speed_int8 = true): M5-only at >= 32K under --exact off; M1-M4 stays Bf16.
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, false, false, true).tier == KvTier::Bf16, "kv_plan_spd_m1_stays_bf16");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, false, true, true).tier == KvTier::Int8, "kv_plan_spd_m5_uses_int8");
+        check(plan_qwen4_kv(8192, 1024, 10, 2, 256, ample, 0, lean, false, true, true).tier == KvTier::Bf16, "kv_plan_spd_m5_short_bf16");
+        check(plan_qwen4_kv(65536, 1024, 10, 2, 256, ample, 0, lean, true, true, true).tier == KvTier::Bf16, "kv_plan_spd_m5_exact_bf16");
+    }
     std::printf("q4d_kv_int8: PASS\n");
 }
