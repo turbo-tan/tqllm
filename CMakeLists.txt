@@ -125,7 +125,7 @@ add_library(tqllm-dequant-host OBJECT src/formats/weight/dequant.cpp)
 add_library(tqllm-qwen4exp-host OBJECT src/models/qwen/qwen4exp/qwen4exp.cpp)
 add_library(tqllm-cpu-experts-host OBJECT src/experts/cpu_kquant.cpp src/experts/cpu_mxfp4.cpp src/experts/cpu_iq.cpp src/experts/cpu_iq_q8.cpp)
 add_library(tqllm src/core/runtime.cpp ${TQLLM_OS_SOURCE})
-target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/hf/arch_dflash2.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp src/models/muse/glimmer/muse_arch.cpp)
+target_sources(tqllm PRIVATE src/core/tokenizer.cpp src/core/embed_inputs.cpp src/core/options.cpp src/kv/kv_store.cpp src/kv/conversation_state.cpp src/spec/token_sampling.cpp src/core/gguf.cpp src/core/paw_gguf.cpp src/core/hf/hf_folder.cpp src/core/hf/hf_arch.cpp src/core/hf/arch_minimax_m3.cpp src/core/hf/arch_minimax_m3_dspark.cpp src/core/hf/arch_deepseek_v41.cpp src/core/hf/ds41_engram_norm.cpp src/core/hf/arch_nemochonk.cpp src/core/hf/arch_qwen4_exp.cpp src/core/hf/arch_qwen35.cpp src/core/hf/arch_inkling2_loop.cpp src/core/hf/arch_nanbeige.cpp src/core/hf/arch_muse_glimmer.cpp src/core/hf/arch_dflash2.cpp src/core/safetensors.cpp src/experts/moe.cpp src/models/qwen/qwen4exp/qwen4exp.cpp src/models/nemotron/nemotron_h/nemotron_h_arch.cpp src/models/muse/glimmer/muse_arch.cpp)
 target_sources(tqllm PRIVATE src/core/ctl_star.cpp)  # the multi-GPU control star (POSIX sockets or Winsock)
 target_sources(tqllm PRIVATE ${TQLLM_FITQ_SOURCES})
 if(WIN32)
@@ -1909,7 +1909,7 @@ if(BUILD_TESTING)
   # Host-only gates for the MoE work. Both are plain C++ (no CUDA, no GPU, no model), so they
   # build and run regardless of TQLLM_CUDA. Sources are compiled directly into the test so they
   # do not depend on which translation units the tqllm library carries in a CUDA build.
-  add_executable(test-sampling tests/sampling.cpp)
+  add_executable(test-sampling tests/sampling.cpp src/spec/token_sampling.cpp)
   target_include_directories(test-sampling PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   add_test(NAME sampling COMMAND test-sampling)
   add_executable(test-moe tests/moe.cpp src/experts/moe.cpp)
