@@ -501,17 +501,74 @@ int main() {
 
     const SynthWeights sw = make_weights();
     const fs::path hf_dir = base / "hf";
+    const fs::path hf_cfg_dir = base / "hf_config_only";
     const fs::path gguf_path = base / "mmproj.gguf";
     const fs::path pixtral_gguf = base / "mmproj_pixtral.gguf";
     const fs::path bias_gguf = base / "mmproj_bias.gguf";
     const fs::path bad_gguf = base / "bad_std.gguf";
     write_hf_folder(hf_dir, sw);
+    // Config-only HF folder (mistral_large5 config.json + tekken.json + safetensors, no params.json - FITQ 2.0 layout).
+    // Use non-default sentinel ranks (14, 15) in tekken.json so read_tekken_sentinel_ids() is verified directly!
+    {
+        SynthWeights sw_cfg = sw;
+        for (int d = 0; d < kProj; ++d) {
+            sw_cfg.tok_embd[14u * kProj + size_t(d)] = sw.img_break[size_t(d)];
+            sw_cfg.tok_embd[15u * kProj + size_t(d)] = sw.img_end[size_t(d)];
+            sw_cfg.tok_embd[size_t(kBreakTok) * kProj + size_t(d)] = 99.0f;  // poison defaults 12/13
+            sw_cfg.tok_embd[size_t(kEndTok) * kProj + size_t(d)] = -99.0f;
+        }
+        write_hf_folder(hf_cfg_dir, sw_cfg);
+    }
+    fs::remove(hf_cfg_dir / "params.json");
+    {
+        std::ofstream out(hf_cfg_dir / "config.json");
+        out << "{\n"
+            << "  \"architectures\": [\"MistralLarge5ForCausalLM\"],\n"
+            << "  \"hidden_size\": " << kProj << ",\n"
+            << "  \"rms_norm_eps\": " << kEps << ",\n"
+            << "  \"vision_config\": {\"num_attention_heads\": " << kHeads << ", \"max_image_size\": 64}\n"
+            << "}\n";
+    }
+    {
+        std::ofstream out(hf_cfg_dir / "tekken.json");
+        out << "{\"special_tokens\":["
+            << "{\"rank\":" << kImgTok << ",\"token_str\":\"[IMG]\"},"
+            << "{\"rank\":14,\"token_str\":\"[IMG_BREAK]\"},"
+            << "{\"rank\":15,\"token_str\":\"[IMG_END]\"}"
+            << "]}\n";
+    }
+
+    // Unrelated VLM config.json with vision_config must NOT match has_nemochonk_embedded_vision.
+    const fs::path other_vlm_dir = base / "other_vlm";
+    write_hf_folder(other_vlm_dir, sw);
+    fs::remove(other_vlm_dir / "params.json");
+    {
+        std::ofstream out(other_vlm_dir / "config.json");
+        out << "{\"model_type\":\"qwen3_vl\",\"vision_config\":{\"num_attention_heads\":2}}\n";
+    }
+    check(!has_nemochonk_embedded_vision(other_vlm_dir.string()),
+          "has_nemochonk_embedded_vision rejects unrelated VLM config.json");
+
+    // Malformed tekken.json and uninferable n_head (no vision_config when kD=32 not % 128) must fail closed.
+    const fs::path bad_tk_dir = base / "bad_tekken";
+    fs::copy(hf_cfg_dir, bad_tk_dir, fs::copy_options::recursive);
+    {
+        std::ofstream out(bad_tk_dir / "tekken.json");
+        out << "{\"special_tokens\":[{\"rank\":\"oops\",\"token_str\":\"[IMG_BREAK]\"}]}\n";
+    }
+    const fs::path bad_head_dir = base / "bad_head";
+    fs::copy(hf_cfg_dir, bad_head_dir, fs::copy_options::recursive);
+    {
+        std::ofstream out(bad_head_dir / "config.json");
+        out << "{\"model_type\":\"mistral_large5\",\"hidden_size\":" << kProj << "}\n";
+    }
     write_gguf_mmproj(gguf_path, sw);
     write_gguf_mmproj(pixtral_gguf, sw, {0.26862954f, 0.26130258f, 0.27577711f}, kEps, /*pixtral_compat=*/true);
     write_gguf_mmproj(bias_gguf, sw, {0.26862954f, 0.26130258f, 0.27577711f}, kEps, /*pixtral_compat=*/true, /*inject_bias=*/true);
     write_gguf_mmproj(bad_gguf, sw, {0.5f, 0.0f, 0.5f});
 
     check(has_nemochonk_embedded_vision(hf_dir.string()), "has_nemochonk_embedded_vision detects HF folder");
+    check(has_nemochonk_embedded_vision(hf_cfg_dir.string()), "has_nemochonk_embedded_vision detects config.json HF folder");
     check(!has_nemochonk_embedded_vision(gguf_path.string()), "has_nemochonk_embedded_vision ignores GGUF file");
 
     cudaStream_t st = nullptr;
@@ -585,6 +642,7 @@ int main() {
     };
 
     verify_loader("native-hf", hf_dir.string(), false);
+    verify_loader("config-only-hf", hf_cfg_dir.string(), false);
     verify_loader("clip-gguf", gguf_path.string(), false);
     verify_loader("pixtral-mmproj-gguf", pixtral_gguf.string(), true);
 
@@ -623,6 +681,14 @@ int main() {
         rejected_bad_std = true;
     }
     check(rejected_bad_std, "rejects clip GGUF with image_std == 0");
+
+    bool rejected_bad_tk = false;
+    try { (void)VisionEncoder::load(bad_tk_dir.string(), st); } catch (const std::runtime_error &) { rejected_bad_tk = true; }
+    check(rejected_bad_tk, "rejects malformed tekken.json rank");
+
+    bool rejected_bad_head = false;
+    try { (void)VisionEncoder::load(bad_head_dir.string(), st); } catch (const std::runtime_error &) { rejected_bad_head = true; }
+    check(rejected_bad_head, "rejects uninferable num_attention_heads when n_embd % 128 != 0");
 
     cudaStreamDestroy(st);
     fs::remove_all(base);
