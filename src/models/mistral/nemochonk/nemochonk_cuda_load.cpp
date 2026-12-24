@@ -196,7 +196,8 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     : cfg(std::move(config)), capacity(ctx), lo(int(range.lo)), hi(int(range.hi)),
       tp(std::move(comm)), chunk(int(std::min<uint32_t>(ctx, uint32_t(nemochonk_default_chunk(cfg.hidden))))),
       pf_chunk(chunk), mtp_enabled(enable_mtp), prompt_cache_on(prompt_cache),
-      prefill_int8_opt(prefill_int8), dense_quant_mode(dense_quant) {
+      prefill_int8_opt(prefill_int8), dense_quant_mode(dense_quant),
+      copy_idx(SuffixCopyOptions{4, enable_mtp ? 20 : 4, 64, 64}) {
     if (ctx == 0 || ctx > uint32_t(std::numeric_limits<int>::max() / 2))
         throw std::invalid_argument("nemochonk: invalid context length " + std::to_string(ctx));
     if (lo < 0 || hi > cfg.n_layer || lo >= hi)
@@ -257,8 +258,9 @@ NemoChonkCuda::NemoChonkCuda(const GgufFile & g, NemoChonkConfig config, uint32_
     load_weights(g);
 
     const auto t_state0 = std::chrono::steady_clock::now();
+    bank_keep_free = std::max(keep_free, kNemoChonkMinDecodeReserve);
     allocate_state();
-    const size_t planned_exp = setup_experts(g, expert_budget, std::max(keep_free, kNemoChonkMinDecodeReserve), host_avail);
+    const size_t planned_exp = setup_experts(g, expert_budget, bank_keep_free, host_avail);
     if (planned_experts) *planned_experts = planned_exp;
     synchronize();
     load_timings.graph_setup_ms = init_ctx_ms +
@@ -293,6 +295,7 @@ NemoChonkCuda::~NemoChonkCuda() {
     }
     // Destroy all CUDA resources while owner_dev is still active (member dtors run after dev_guard unwinds).
     sw_cache.release();
+    pinned_logits.reset();
     bank_owner.reset();
     bank.reset();
     host_tier.reset();
@@ -1146,6 +1149,7 @@ void NemoChonkCuda::allocate_state() {
         mtp.h_in = alloc<float>(size_t(kNemoChonkVerifyMax) * H);
         mtp.pinned_embed = alloc_host<float>(C * H);
         mtp.d_draft_prob = alloc<float>(1); mtp.h_draft_prob = alloc_host<float>(1);
+        mtp.d_prob_scratch = alloc<float>(nemochonk_cuda::kProbScratchFloats);
     }
     if (lo == 0) pinned_embed = alloc_host<float>(C * H);
     slab_alloc_active = false;

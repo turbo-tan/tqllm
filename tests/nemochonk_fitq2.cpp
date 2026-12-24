@@ -577,9 +577,43 @@ void test_fitq2_nemochonk_end_to_end() {
                     msw.cosine, msw.rel_rmse, t_sw, t_sw_ref);
         CHK(msw_pf.cosine > 0.999999 && msw_pf.max_abs == 0.0 && t_sw == t_sw_full);
         CHK(msw.cosine > 0.999 && msw.rel_rmse < 0.03 && t_sw == t_sw_ref);
+
+        // 4c. Partial-VRAM PerLayerGraphRunner decode + verify parity vs eager (decode_graph_stats stays 0, layer_graph_stats replays > 0).
+        NemoChonkCuda gpu_peag(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                               part_budget, size_t(64) << 20, nullptr, 0, false, false);
+        gpu_peag.set_decode_graphs_disabled(true);
+        CHK(gpu_part.prefill_state(prompt, 0) && gpu_peag.prefill_state(prompt, 0));
+        uint32_t tok_lg = prompt.back(), tok_eg = prompt.back();
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t p = uint32_t(prompt.size()) + uint32_t(s);
+            tok_lg = gpu_part.step(tok_lg, p, true, nullptr);
+            tok_eg = gpu_peag.step(tok_eg, p, true, nullptr);
+            const auto ml = compare_vecs(download_logits(gpu_peag), download_logits(gpu_part));
+            CHK(tok_lg == tok_eg && ml.max_abs == 0.0);
+        }
+        const auto plgs_dec = gpu_part.layer_graph_stats();
+        CHK(plgs_dec.captures > 0u && plgs_dec.replays > 0u);
+        const uint32_t vp[3] = {12, 34, 56};
+        uint32_t vo_lg[3] = {}, vo_eg[3] = {};
+        for (int r = 0; r < 3; ++r) {
+            const uint32_t p = uint32_t(prompt.size()) + 4u + uint32_t(r * 2);
+            gpu_part.verify(vp, 3, p, vo_lg);
+            gpu_peag.verify(vp, 3, p, vo_eg);
+            for (int t = 0; t < 3; ++t) CHK(vo_lg[t] == vo_eg[t]);
+            gpu_part.commit(2);
+            gpu_peag.commit(2);
+        }
+        const auto pgs = gpu_part.decode_graph_stats();
+        const auto plgs = gpu_part.layer_graph_stats();
+        std::printf("  partial-VRAM layer graphs: captures=%llu replays=%llu (dec=%llu ver=%llu) live=%zu (full_step replays=%llu)\n",
+                    (unsigned long long)plgs.captures, (unsigned long long)plgs.replays,
+                    (unsigned long long)plgs_dec.replays, (unsigned long long)(plgs.replays - plgs_dec.replays),
+                    plgs.live_execs, (unsigned long long)pgs.replays);
+        CHK(pgs.captures == 0u && pgs.replays == 0u && pgs.live_execs == 0u);
+        CHK(plgs.replays > plgs_dec.replays && plgs.live_execs > 0u);
     }
 
-    // 5. Native MTP speculative generation greedy parity vs trunk-only generation!
+    // 5. Native MTP speculative generation: greedy + host-sampled adaptive + partial-VRAM MTP graphs!
     {
         NemoChonkCuda gpu_trunk(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
                                 size_t(64) << 20, size_t(64) << 20, nullptr, 0, false, false);
@@ -591,9 +625,34 @@ void test_fitq2_nemochonk_end_to_end() {
         const auto tok_trunk = gpu_trunk.generate_spec(prompt, 6, 0, nullptr);
         uint64_t stats[5] = {};
         const auto tok_mtp = gpu_mtp.generate_spec(prompt, 6, 3, stats);
-        std::printf("  MTP generate_spec(6, d=3): steps=%llu drafted=%llu accepted=%llu\n",
-                    (unsigned long long)stats[0], (unsigned long long)stats[1], (unsigned long long)stats[2]);
-        CHK(tok_trunk.size() == 6u && tok_mtp == tok_trunk);
+        const auto mlgs = gpu_mtp.layer_graph_stats();
+        std::printf("  MTP generate_spec(6, d=3): steps=%llu drafted=%llu accepted=%llu mtp_lg_replays=%llu\n",
+                    (unsigned long long)stats[0], (unsigned long long)stats[1], (unsigned long long)stats[2],
+                    (unsigned long long)mlgs.replays);
+        CHK(tok_trunk.size() == 6u && tok_mtp == tok_trunk && mlgs.replays > 0u);
+
+        // Adaptive host-sampled drafting (drafts=-1, top_k=16 -> exercises pinned_logits + CPU softmax prob in pick_draft)
+        gpu_trunk.set_sampling(0.8f, 0.9f, 16, 42u);
+        gpu_mtp.set_sampling(0.8f, 0.9f, 16, 42u);
+        const auto samp_trunk = gpu_trunk.generate_spec(prompt, 5, 0, nullptr);
+        const auto samp_mtp = gpu_mtp.generate_spec(prompt, 5, -1, stats);
+        CHK(samp_trunk.size() == 5u && samp_mtp == samp_trunk);
+
+        // Partial-VRAM MTP (6/128 slots per layer, including MTP layer) + crossing sparse DSA boundary (idx_top_k=32):
+        const size_t part_mtp_budget =
+            (plan.moe_slot_bytes[0] + plan.moe_slot_bytes[1] + plan.moe_slot_bytes[2] + plan.moe_slot_bytes[3]) * 6u;
+        NemoChonkCuda gpu_pmtp(g, cfg, 256, {0, uint32_t(cfg.n_layer)}, nullptr,
+                               part_mtp_budget, size_t(64) << 20, nullptr, 0, /*enable_mtp=*/true, false);
+        gpu_trunk.set_sampling(0.0f, 1.0f, 0, 0u);
+        gpu_pmtp.set_ignore_eos(true);
+        std::vector<uint32_t> sp_prompt(30);
+        for (size_t i = 0; i < sp_prompt.size(); ++i) sp_prompt[i] = uint32_t((i * 11u + 5u) % uint32_t(V));
+        const auto sp_ref = gpu_trunk.generate_spec(sp_prompt, 8, 0, nullptr);
+        const auto sp_pmtp = gpu_pmtp.generate_spec(sp_prompt, 8, 3, stats);
+        const auto pmlgs = gpu_pmtp.layer_graph_stats();
+        std::printf("  partial-VRAM MTP across DSA sparse boundary: replays=%llu invalidations=%llu\n",
+                    (unsigned long long)pmlgs.replays, (unsigned long long)pmlgs.invalidations);
+        CHK(sp_ref.size() == 8u && sp_pmtp == sp_ref && pmlgs.replays > 0u);
     }
     std::printf("  nemochonk_fitq2 end-to-end OK\n");
 }
