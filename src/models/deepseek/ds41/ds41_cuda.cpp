@@ -472,7 +472,7 @@ void Ds41Cuda::spec_abort(int) {
     else copy_idx.reset();
     if (dspark) dspark->reset();
     verify_pending = VerifyPending{};
-    spec_steps = spec_drafted = spec_accepted = 0;
+    spec_count = {};
     spec_reject_streak = 0;
     first_logits_ready = false;
     valid = false;
@@ -494,7 +494,7 @@ void Ds41Cuda::spec_prefill_begin(const std::vector<uint32_t> &ids, uint32_t lim
     }
     if (bank_owner) (void)bank_owner->take_lent();
     verify_pending = VerifyPending{};
-    spec_steps = spec_drafted = spec_accepted = 0;
+    spec_count = {};
     spec_reject_streak = 0;
     const int default_limit = std::max(default_suffix_draft, dspark_max_slots);
     spec_draft_limit = drafts < 0 ? 0
@@ -654,215 +654,181 @@ void Ds41Cuda::spec_begin(const std::vector<uint32_t> &ids, uint32_t limit, int 
     while (spec_prefill_step()) {}
 }
 
-bool Ds41Cuda::spec_advance() {
-    if (generated.empty() || generated.size() >= generation_limit || position >= capacity) return false;
-    if (!ignore_eos && pending_token == eos()) return false;
-    const size_t rem_gen = size_t(generation_limit) - generated.size();
-    const size_t rem_ctx = size_t(capacity - position);
-    int max_draft = 0;
-    if (spec_draft_limit > 0 && rem_gen > 1 && rem_ctx > 1) {
-        max_draft = int(std::min<size_t>({size_t(spec_draft_limit), rem_gen - 1, rem_ctx - 1}));
-        while (max_draft > 0 && !ds41_can_verify_tokens(1 + max_draft, ring_rows, cfg.sliding_window))
-            --max_draft;
-    }
-    std::vector<uint32_t> draft;
-    std::vector<float> dspark_confs;
+// One decode step for the shared runner (spec_runner.hpp): n-gram / copy drafts, then DSpark; the verify block; the rollback
+// of the compressor, the engram history and the routes. Every rank of a layer split takes the drafts of one rank.
+struct Ds41Cuda::StepOps {
+    Ds41Cuda &e;
+    std::array<uint32_t, kDs41VerifyMax> next{};  // the model's token after each verify row
+    int drafted = 0, accepted = 0;                // of this step
+    bool used_dspark = false, attempted_dspark = false, any = false;
+    std::vector<float> dspark_confs = {};
     double dspark_draft_ms = 0.0;
-    bool used_dspark = false;
-    bool attempted_dspark = false;
-    const auto t_ngram0 = ngram_draft ? Clock::now() : Clock::time_point{};
-    const int suffix_cap = std::min(max_draft, spec_suffix_limit);
-    if (suffix_cap > 0) {
-        if (ngram_draft) {
-            if (!tp || tp->rank() == 0) draft = ngram_spec.propose(suffix_cap);
-            if (tp && tp->world() > 1) {
-                std::array<int32_t, kDs41VerifyMax + 1> mine{};
-                if (tp->rank() == 0) {
-                    const int cnt = std::min<int>(int(draft.size()), kDs41VerifyMax - 1);
-                    mine[0] = cnt;
-                    for (int i = 0; i < cnt; ++i) mine[size_t(1 + i)] = int32_t(draft[size_t(i)]);
-                }
-                std::vector<std::array<int32_t, kDs41VerifyMax + 1>> all(size_t(tp->world()));
-                tp->ctl_all_gather(mine.data(), all.data(), sizeof mine);
-                const auto &src = all[0];
-                const int cnt = std::clamp(int(src[0]), 0, suffix_cap);
-                draft.resize(size_t(cnt));
-                for (int i = 0; i < cnt; ++i) draft[size_t(i)] = uint32_t(src[size_t(1 + i)]);
-            }
-        } else {
-            draft = copy_idx.propose(suffix_cap);
-            if (!draft.empty()) {
-                if (has_dspark() && copy_idx.last_match() < 12 &&
-                    !(copy_idx.last_match_count() >= 2 && copy_idx.last_match() >= 8)) {
-                    draft.clear();
-                } else {
-                    const int budget = ds41_suffix_draft_budget(
-                        copy_idx.last_match(), copy_idx.last_match_count(),
-                        copy_idx.last_consensus(), suffix_cap, spec_reject_streak,
-                        !has_dspark() && high_residency_experts);
-                    if (budget <= 0) draft.clear();
-                    else if (int(draft.size()) > budget) draft.resize(size_t(budget));
-                }
-            }
+    Clock::time_point t_begin{}, t_verify{};
+
+    bool probe() const { return e.dspark_probe_log && e.dspark; }
+    bool ranks() const { return e.tp && e.tp->world() > 1; }
+    bool ends(uint32_t t) const { return !e.ignore_eos && t == e.eos(); }
+    void begin() { if (e.ngram_draft) t_begin = Clock::now(); }
+    int depth() const { return e.spec_draft_limit; }
+
+    // every rank continues with the draft of rank `from`
+    void agree(std::vector<uint32_t> &draft, int from, bool mine_counts, int cap) const {
+        std::array<int32_t, kDs41VerifyMax + 1> mine{};
+        if (mine_counts) {
+            const int cnt = std::min<int>(int(draft.size()), kDs41VerifyMax - 1);
+            mine[0] = cnt;
+            for (int i = 0; i < cnt; ++i) mine[size_t(1 + i)] = int32_t(draft[size_t(i)]);
         }
+        std::vector<std::array<int32_t, kDs41VerifyMax + 1>> all(size_t(e.tp->world()));
+        e.tp->ctl_all_gather(mine.data(), all.data(), sizeof mine);
+        const auto &src = all[size_t(from)];
+        const int cnt = std::clamp(int(src[0]), 0, cap);
+        draft.resize(size_t(cnt));
+        for (int i = 0; i < cnt; ++i) draft[size_t(i)] = uint32_t(src[size_t(1 + i)]);
     }
-    auto print_dspark_confs = [&] {
-        if (!dspark_confs.empty()) {
-            std::fprintf(stderr, " conf=");
-            for (size_t i = 0; i < dspark_confs.size(); ++i)
-                std::fprintf(stderr, "%s%.3f", i ? "," : "", dspark_confs[i]);
+    bool draft(int budget, spec::SpecBlock<> &b) {
+        while (budget > 0 && !ds41_can_verify_tokens(1 + budget, e.ring_rows, e.cfg.sliding_window)) --budget;
+        if (budget <= 0) return false;
+        return draft_copy(budget, b) || draft_dspark(budget, b);
+    }
+    bool draft_copy(int budget, spec::SpecBlock<> &b) {
+        const int cap = std::min(budget, e.spec_suffix_limit);
+        if (cap <= 0) return false;
+        std::vector<uint32_t> draft;
+        if (e.ngram_draft) {
+            const bool first = !e.tp || e.tp->rank() == 0;
+            if (first) draft = e.ngram_spec.propose(cap);
+            if (ranks()) agree(draft, 0, first, cap);
+        } else {
+            draft = e.copy_idx.propose(cap);
+            const int match = e.copy_idx.last_match(), count = e.copy_idx.last_match_count();
+            if (draft.empty() || (e.has_dspark() && match < 12 && !(count >= 2 && match >= 8))) return false;
+            const int most = ds41_suffix_draft_budget(match, count, e.copy_idx.last_consensus(), cap, e.spec_reject_streak,
+                                                      !e.has_dspark() && e.high_residency_experts);
+            if (int(draft.size()) > most) draft.resize(size_t(std::max(0, most)));
         }
-        std::fprintf(stderr, "\n");
-    };
-    if (draft.empty() && has_dspark() && max_draft > 0) {
-        const int dspark_cap = std::min(max_draft, dspark_max_slots);
-        const auto t_peer0 = (!dspark && tp && tp->world() > 1) ? Clock::now() : Clock::time_point{};
+        b.append(draft.begin(), draft.end());
+        return !draft.empty();
+    }
+    bool draft_dspark(int budget, spec::SpecBlock<> &b) {
+        if (!e.has_dspark()) return false;
+        std::vector<uint32_t> draft;
+        const int cap = std::min(budget, e.dspark_max_slots);
+        const auto t_peer0 = (!e.dspark && ranks()) ? Clock::now() : Clock::time_point{};
         // Peer ranks (e.g. Rank 0) overlap tightly budgeted background bank refill with Rank 1's DSpark draft.
-        if (!dspark && hi < cfg.n_layer && bank && bank->refill_queued() &&
-            last_dspark_draft_us > 150.0 && max_layer_slot_bytes > 0) {
-            const double bw = drip_bw_bpus > 0.0 ? drip_bw_bpus : 12000.0;
-            const size_t est = size_t(std::max(0.0, 0.50 * last_dspark_draft_us * bw));
-            const size_t cap_b = std::min(est, size_t(2) * max_layer_slot_bytes);
-            if (cap_b >= max_layer_slot_bytes) drip_refill_quietly(cap_b);
+        if (!e.dspark && e.hi < e.cfg.n_layer && e.bank && e.bank->refill_queued() &&
+            e.last_dspark_draft_us > 150.0 && e.max_layer_slot_bytes > 0) {
+            const double bw = e.drip_bw_bpus > 0.0 ? e.drip_bw_bpus : 12000.0;
+            const size_t est = size_t(std::max(0.0, 0.50 * e.last_dspark_draft_us * bw));
+            const size_t cap_b = std::min(est, size_t(2) * e.max_layer_slot_bytes);
+            if (cap_b >= e.max_layer_slot_bytes) e.drip_refill_quietly(cap_b);
         }
         try {
-            if (dspark) {
+            if (e.dspark) {
                 attempted_dspark = true;
-                const auto t_d0 = dspark_probe_log ? Clock::now() : Clock::time_point{};
-                draft = dspark->draft(pending_token, int(position), dspark_cap, head.mat,
-                                      dspark_probe_log ? &dspark_confs : nullptr);
-                if (dspark_probe_log) dspark_draft_ms = double(elapsed_us(t_d0, Clock::now())) * 1e-3;
+                const auto t_d0 = e.dspark_probe_log ? Clock::now() : Clock::time_point{};
+                draft = e.dspark->draft(b.tok[0], int(e.position), cap, e.head.mat, e.dspark_probe_log ? &dspark_confs : nullptr);
+                if (e.dspark_probe_log) dspark_draft_ms = double(elapsed_us(t_d0, Clock::now())) * 1e-3;
             }
-            if (tp && tp->world() > 1) {
-                std::array<int32_t, kDs41VerifyMax + 1> mine{};
-                if (dspark) {
-                    const int cnt = std::min<int>(int(draft.size()), kDs41VerifyMax - 1);
-                    mine[0] = cnt;
-                    for (int i = 0; i < cnt; ++i) mine[size_t(1 + i)] = int32_t(draft[size_t(i)]);
-                }
-                std::vector<std::array<int32_t, kDs41VerifyMax + 1>> all(size_t(tp->world()));
-                tp->ctl_all_gather(mine.data(), all.data(), sizeof mine);
-                const auto &src = all[size_t(tp->world() - 1)];
-                const int cnt = std::clamp(int(src[0]), 0, dspark_cap);
-                draft.resize(size_t(cnt));
-                for (int i = 0; i < cnt; ++i) draft[size_t(i)] = uint32_t(src[size_t(1 + i)]);
-                if (!dspark) {
+            if (ranks()) {
+                agree(draft, e.tp->world() - 1, bool(e.dspark), cap);
+                if (!e.dspark) {
                     const double dt_us = double(elapsed_us(t_peer0, Clock::now()));
-                    if (dt_us > 50.0)
-                        last_dspark_draft_us = last_dspark_draft_us > 0.0 ? (0.75 * last_dspark_draft_us + 0.25 * dt_us) : dt_us;
+                    double &last = e.last_dspark_draft_us;
+                    if (dt_us > 50.0) last = last > 0.0 ? (0.75 * last + 0.25 * dt_us) : dt_us;
                 }
             }
         } catch (...) {
-            valid = false;
-            first_logits_ready = false;
-            if (tp) tp->shutdown();
-            const bool drained = drain_streams();
-            if (!drained || tp) unusable = true;
+            e.valid = false;
+            e.first_logits_ready = false;
+            if (e.tp) e.tp->shutdown();
+            const bool drained = e.drain_streams();
+            if (!drained || e.tp) e.unusable = true;
             throw;
         }
         used_dspark = !draft.empty();
+        b.append(draft.begin(), draft.end());
+        return used_dspark;
     }
-    if (!draft.empty()) {
-        const int d = int(draft.size());
-        const int n = 1 + d;
-        uint32_t batch[kDs41VerifyMax];
-        uint32_t next_out[kDs41VerifyMax];
-        batch[0] = pending_token;
-        for (int i = 0; i < d; ++i) batch[1 + i] = draft[size_t(i)];
-        validate(batch, position, size_t(n));
-        first_logits_ready = false;
-        const uint32_t start_pos = position;
-        const auto t_ver0 = (dspark_probe_log && dspark) ? Clock::now() : Clock::time_point{};
-        if (!prof.on) {
-            forward_verify(batch, int(start_pos), n, next_out, /*client=*/true);
-        } else {
-            prof.begin_chunk(cache_stats(), bank ? bank->host_tier() : nullptr);
-            forward_verify(batch, int(start_pos), n, next_out, /*client=*/true);
-            prof.end_chunk(tp ? tp->rank() : 0, -1, int(start_pos), n, cache_stats(), bank ? bank->host_tier() : nullptr);
+    template <class Forward> void profiled(int n, Forward &&forward) {
+        const int pos = int(e.position);
+        if (e.prof.on) e.prof.begin_chunk(e.cache_stats(), e.bank ? e.bank->host_tier() : nullptr);
+        forward(pos);
+        if (e.prof.on)
+            e.prof.end_chunk(e.tp ? e.tp->rank() : 0, -1, pos, n, e.cache_stats(), e.bank ? e.bank->host_tier() : nullptr);
+    }
+    void print_confs() const {
+        if (!dspark_confs.empty()) {
+            std::fprintf(stderr, " conf=");
+            for (size_t i = 0; i < dspark_confs.size(); ++i) std::fprintf(stderr, "%s%.3f", i ? "," : "", dspark_confs[i]);
         }
-        int accepted = 0;
-        while (accepted < d && next_out[accepted] == draft[size_t(accepted)]) {
-            if (!ignore_eos && draft[size_t(accepted)] == eos()) break;
-            ++accepted;
+        std::fprintf(stderr, "\n");
+    }
+    uint32_t plain(uint32_t anchor) {
+        const uint32_t pos = e.position;
+        e.validate(&anchor, pos, 1);
+        e.first_logits_ready = false;
+        const auto t0 = probe() ? Clock::now() : Clock::time_point{};
+        uint32_t tok = 0;
+        profiled(1, [&](int p) {
+            tok = e.forward(&anchor, p, 1, true, nullptr, false, /*need_logits_on_rank0=*/false, /*client=*/true);
+        });
+        if (attempted_dspark && probe()) {
+            std::fprintf(stderr, "ds41_dspark_probe pos=%u acc=0/0 draft_ms=%.2f plain_ms=%.1f match=-",
+                         pos, dspark_draft_ms, double(elapsed_us(t0, Clock::now())) * 1e-3);
+            print_confs();
         }
-        commit_verify(1 + accepted);
-        if (used_dspark && dspark_probe_log && dspark) {
-            const double verify_ms = double(elapsed_us(t_ver0, Clock::now())) * 1e-3;
+        return tok;
+    }
+    void verify(spec::SpecBlock<> &b) {
+        e.validate(b.tok.data(), e.position, size_t(b.rows()));
+        e.first_logits_ready = false;
+        if (probe()) t_verify = Clock::now();
+        profiled(b.rows(), [&](int p) { e.forward_verify(b.tok.data(), p, b.rows(), next.data(), /*client=*/true); });
+    }
+    uint32_t target(const spec::SpecBlock<> &, int row, int) const { return next[size_t(row)]; }
+    void commit(const spec::SpecBlock<> &b, const spec::SpecWalk<> &w) {
+        drafted = b.drafts();
+        accepted = w.accepted();
+        e.commit_verify(w.rows());
+        if (used_dspark && probe()) {
             std::fprintf(stderr, "ds41_dspark_probe pos=%u acc=%d/%d draft_ms=%.2f ver_ms=%.1f match=",
-                         start_pos, accepted, d, dspark_draft_ms, verify_ms);
-            for (int i = 0; i < d; ++i)
-                std::fprintf(stderr, "%c", next_out[i] == draft[size_t(i)] ? '1' : '0');
-            print_dspark_confs();
+                         e.position - uint32_t(w.rows()), accepted, drafted, dspark_draft_ms,
+                         double(elapsed_us(t_verify, Clock::now())) * 1e-3);
+            for (int i = 0; i < drafted; ++i)
+                std::fprintf(stderr, "%c", next[size_t(i)] == b.tok[size_t(i) + 1] ? '1' : '0');
+            print_confs();
         }
-        ++spec_steps;
-        spec_drafted += uint64_t(d);
-        spec_accepted += uint64_t(accepted);
-        if (!used_dspark) {
-            if (accepted > 0) spec_reject_streak = 0;
-            else ++spec_reject_streak;
-        }
-        for (int i = 0; i < accepted; ++i) {
-            generated.push_back(draft[size_t(i)]);
-            if (!ngram_draft && spec_suffix_limit > 0) copy_idx.append(draft[size_t(i)]);
-        }
-        const uint32_t bonus = next_out[accepted];
-        if (ngram_draft && spec_suffix_limit > 0 && (!tp || tp->rank() == 0)) {
-            std::vector<uint32_t> committed;
-            committed.reserve(size_t(accepted + 1));
-            for (int i = 0; i < accepted; ++i) committed.push_back(draft[size_t(i)]);
-            if (ignore_eos || bonus != eos()) committed.push_back(bonus);
-            ngram_spec.observe_committed(committed.data(), committed.size());
-            if (!used_dspark) ngram_spec.record_step(true, d, accepted, double(elapsed_us(t_ngram0, Clock::now())) * 1e-6);
-        }
-        pending_token = bonus;
-        if (!ignore_eos && bonus == eos()) return accepted > 0;
-        generated.push_back(bonus);
-        if (!ngram_draft && spec_suffix_limit > 0) copy_idx.append(bonus);
-        return true;
+        if (!used_dspark) e.spec_reject_streak = accepted > 0 ? 0 : e.spec_reject_streak + 1;
     }
-    const uint32_t plain_pos = position;
-    validate(&pending_token, position, 1);
-    first_logits_ready = false;
-    ++spec_steps;
-    const auto t_pl0 = (dspark_probe_log && dspark) ? Clock::now() : Clock::time_point{};
-    if (!prof.on) {
-        pending_token = forward(&pending_token, int(position), 1, true, nullptr, false, /*need_logits_on_rank0=*/false,
-                                /*client=*/true);
-    } else {
-        prof.begin_chunk(cache_stats(), bank ? bank->host_tier() : nullptr);
-        pending_token = forward(&pending_token, int(position), 1, true, nullptr, false, /*need_logits_on_rank0=*/false,
-                                /*client=*/true);
-        prof.end_chunk(tp ? tp->rank() : 0, -1, int(position) - 1, 1, cache_stats(), bank ? bank->host_tier() : nullptr);
+    void emitted(const uint32_t *t, size_t n) {
+        any = n > 0;
+        if (e.spec_suffix_limit <= 0) return;
+        if (!e.ngram_draft) { e.copy_idx.append(t, n); return; }
+        if (e.tp && e.tp->rank() != 0) return;
+        e.ngram_spec.observe_committed(t, n);
+        if (drafted > 0 ? !used_dspark : any)
+            e.ngram_spec.record_step(drafted > 0, drafted, accepted, double(elapsed_us(t_begin, Clock::now())) * 1e-6);
     }
-    if (attempted_dspark && dspark_probe_log && dspark) {
-        const double plain_ms = double(elapsed_us(t_pl0, Clock::now())) * 1e-3;
-        std::fprintf(stderr, "ds41_dspark_probe pos=%u acc=0/0 draft_ms=%.2f plain_ms=%.1f match=-",
-                     plain_pos, dspark_draft_ms, plain_ms);
-        print_dspark_confs();
-    }
-    if (!ignore_eos && pending_token == eos()) return false;
-    generated.push_back(pending_token);
-    if (spec_suffix_limit > 0) {
-        if (ngram_draft && (!tp || tp->rank() == 0)) {
-            ngram_spec.observe_token(pending_token);
-            ngram_spec.record_step(false, 0, 0, double(elapsed_us(t_ngram0, Clock::now())) * 1e-6);
-        } else if (!ngram_draft) {
-            copy_idx.append(pending_token);
-        }
-    }
-    return true;
+};
+
+bool Ds41Cuda::spec_advance() {
+    StepOps ops{*this};
+    uint32_t pos = position;  // forward and commit_verify move the engine's own
+    const bool more = spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, ops);
+    return more || ops.any;  // a step that added tokens always says true: the caller looks at them before the answer ends
 }
 
 std::vector<uint32_t> Ds41Cuda::spec_finish(uint64_t *stats) {
     if (stats) {
-        stats[0] = spec_steps;
-        stats[1] = spec_drafted;
-        stats[2] = spec_accepted;
+        stats[0] = spec_count.steps;
+        stats[1] = spec_count.drafted;
+        stats[2] = spec_count.accepted;
         stats[3] = elapsed_us(prefill_done, Clock::now());
         stats[4] = prefill_us;
     }
     if (route_trace.on) route_trace.flush();
-    tier_log.end_request(tp ? tp->rank() : 0, spec_steps, generated.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
+    tier_log.end_request(tp ? tp->rank() : 0, spec_count.steps, generated.size(), cache_stats(), bank ? bank->host_tier() : nullptr);
     return std::move(generated);
 }
 
