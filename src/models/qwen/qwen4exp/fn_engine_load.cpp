@@ -979,7 +979,13 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                   int done = after >= keep_need || f.slots <= 1;
                   if (run.split) DecodeModel::split_min(*run.split, &done);  // every rank runs the same rounds (each round is a forward)
                   if (done) break;
-                  if (keep_need > after) extra += keep_need - after;
+                  if (keep_need > after) {
+                      const size_t gap = keep_need - after;
+                      // If adding `gap` leaves integer floor division at the exact same slot count, step by one full slot.
+                      extra += (per > 0 && tqllm::auto_expert_slots(fr, keep_need + extra + gap, per, c.experts) >= f.slots)
+                                   ? std::max(gap, per)
+                                   : gap;
+                  }
               }
           };
           size_banks(need);
@@ -992,9 +998,10 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
                                   tqllm::device_free_bytes(), need, f.arena_decode, f.drafter->device_bytes(), run.small_card)) ? 1 : 0;
               if (run.split) DecodeModel::split_min(*run.split, &keep_dfl);
               if (!keep_dfl) {
-                  std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer, %.0f MB free after banks vs %.0f MB keep+arena+drafter)\n",
-                               f.slots, tqllm::device_free_bytes() / 1048576.0,
-                               (need + f.arena_decode + f.drafter->device_bytes()) / 1048576.0);
+                  const size_t req_free = run.small_card ? need : (need + f.arena_decode + f.drafter->device_bytes());
+                  std::fprintf(stderr, "tqllm: dropping batched DFlash2 (%d slots/layer, min %d, %.0f MB free after banks vs %.0f MB %s)\n",
+                               f.slots, min_slots, tqllm::device_free_bytes() / 1048576.0,
+                               req_free / 1048576.0, run.small_card ? "small-card keep" : "keep+arena+drafter");
                   f.drafter.reset(); f.dfl_feat.reset(); f.dfl_feat_rows = 0;
                   if (!f.mtp_cache) f.drafts = 0;
                   ck(cudaDeviceSynchronize()); ck(tqllm::trim_device_pool());
