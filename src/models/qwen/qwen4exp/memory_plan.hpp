@@ -381,6 +381,14 @@ inline std::vector<size_t> lru_idle_slot_order(std::vector<IdleSlotOrder> slots)
     return order;
 }
 
+// Compare idle-slot eviction cost vs bank-shrink cost: on full-resident discrete GPUs (slots >= experts),
+// shrinking below all experts breaks zero-miss residency (~3K misses / steep decode loss), so park idle
+// chats before breaking residency; on small/partial-bank cards, take from banks down to their floor first
+// so a small request does not evict a 20K chat onto host RAM (+200-300 ms restore cost).
+inline bool reclaim_idle_before_bank_shrink(bool small_card, int slots, int experts) noexcept {
+    return !small_card && experts > 0 && slots >= experts;
+}
+
 // Keep budget without pool_headroom so batched_dflash_fits_after_banks does not double-count arena_decode and drafter.
 inline size_t dflash_check_keep_bytes(size_t auto_keep, size_t pool_headroom) noexcept {
     return auto_keep > pool_headroom ? auto_keep - pool_headroom : auto_keep;

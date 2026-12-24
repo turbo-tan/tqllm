@@ -751,6 +751,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         auto short_now = [&](size_t free_b) {
             return tqllm::flashnext::request_shrink_bytes(f_.mem_shape, f_.mem_run, own, free_b > grow ? free_b - grow : 0, f_.seq_fixed, has_model, own_have);
         };
+        const bool reclaim_before_shrink = tqllm::flashnext::reclaim_idle_before_bank_shrink(f_.cp->run.small_card, f_.slots, c.experts);
         if (short_now(fr)) {
             size_t moved = 0;
             for (auto & sl : slots_)
@@ -761,7 +762,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
                 fr = tqllm::device_free_bytes();
                 std::fprintf(stderr, "tqllm: a request needs more K/V: %.0f MB of kept conversations' old positions moved to host memory\n", moved / 1048576.0);
             }
-            if (!f_.cp->run.split && short_now(fr) > 0)
+            if (!f_.cp->run.split && reclaim_before_shrink && short_now(fr) > 0)
                 fr = reclaim_idle_cached_slots(fr, short_now);
         }
         bool alone = !P0;  // no other sequence runs: regrow_banks follows and its rule decides what stays free
@@ -795,6 +796,15 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
             const size_t pad = tqllm::flashnext::request_shrink_pad_bytes(c.layers);
             const bool shrunk_ok = tqllm::flashnext::shrink_banks_to_fit(fr, others, pad, short_now, do_shrink, read_free);
             fits = !others || shrunk_ok;
+        }
+        // Small/partial-bank cards shrink banks down to their floor first; if banks hit floor and still fall short,
+        // park/release idle cached slots next before rejecting at admission.
+        if (!f_.cp->run.split && !reclaim_before_shrink) {
+            fr = read_free();
+            if (short_now(fr) > 0) {
+                fr = reclaim_idle_cached_slots(fr, short_now);
+                fits = !others || short_now(fr) == 0;
+            }
         }
         // still short after the banks gave what they could (small cards: 12 / 16 GB, np 4, 11-08: the step then failed for
         // memory and every running request answered HTTP 500): refuse it now, before any of its state exists, so the server

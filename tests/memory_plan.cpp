@@ -700,6 +700,14 @@ int main() {
         const std::vector<size_t> order = lru_idle_slot_order({{0, 10}, {1, 2}, {2, 7}});
         check(order == std::vector<size_t>({1, 2, 0}),
               "lru_idle_slot_order evicts least-recently-used slot 1 ahead of older-conv recently-used slot 0");
+
+        // Cost comparison rule: full-resident 24 GB card reclaims idle chats before breaking 256-slot residency,
+        // while a 16 GB small/partial-bank card shrinks banks down to floor first so a 20K chat stays warm.
+        check(reclaim_idle_before_bank_shrink(false, 256, 256) &&
+                  !reclaim_idle_before_bank_shrink(false, 240, 256) &&
+                  !reclaim_idle_before_bank_shrink(true, 160, 256) &&
+                  !reclaim_idle_before_bank_shrink(true, 256, 256),
+              "reclaim_idle_before_bank_shrink protects full-resident 256-slot GPUs and prefers bank shrink first on small/partial cards");
     }
 
     std::printf("memory plan: %s\n", failures ? "FAIL" : "PASS");
