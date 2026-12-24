@@ -1485,6 +1485,40 @@ int main() {
         check(nemochonk_park_budget(300 * M, 1 * G, 16 * G, 0) <= 300 * M, "park: nothing new below 2 GiB of free RAM");
     }
 
+    // FITQ 2.0 scratch planner: matches fused32 zero-accum dense sizing and split-K expert extra bound.
+    {
+        GgufFile g;
+        NemoChonkConfig cfg;
+        cfg.hidden = 1024;
+        cfg.moe_latent_dim = 1024;
+        cfg.ff_exp_default = 1024;
+        cfg.n_expert = 128;
+        cfg.n_expert_used = 1;
+        cfg.n_layer = 1;
+        cfg.layers.resize(1);
+        cfg.layers[0].has_moe = true;
+        cfg.layers[0].ff_exp = 1024;
+        g.tensors["blk.0.attn_q.weight"].type = GGML_FITQ2_FQ5;
+        g.tensors["blk.0.attn_q.weight"].ne = {1024, 1024};
+        g.tensors["blk.0.ffn_up_exps.weight"].type = GGML_FITQ2_EXPS;
+        g.tensors["blk.0.ffn_up_exps.weight"].ne = {1024, 1024, 128};
+        // Expert-extra-dominated case (C=256, K=1, H=L=F=1024): runtime split-K reserves 131,072 B extra + 278,528 B act = 409,600 B,
+        // plus 278,528 B shared act = 688,128 B total.
+        const uint64_t got = nemochonk_fitq2_scratch_bytes(g, cfg, 256);
+        check(got == 688128u, "nemochonk_fitq2_scratch_bytes: matches split-K expert extra bound (688,128 B)");
+        // Dense-dominated 422B shape (15360x5632, C=512): fused32 needs zero accum at n=512 (act_b(5632, 512) + 16 < 4 MiB).
+        GgufFile g2;
+        g2.tensors["blk.0.attn_k.weight"].type = GGML_FITQ2_FQ5;
+        g2.tensors["blk.0.attn_k.weight"].ne = {5632, 15360};
+        NemoChonkConfig cfg2;
+        cfg2.hidden = 5632;
+        cfg2.n_layer = 1;
+        cfg2.layers.resize(1);
+        const uint64_t dense_only = nemochonk_fitq2_scratch_bytes(g2, cfg2, 512);
+        // ws_512 = act_b(5632, 512) + 16 = 3,063,824; ws_8 = act_b(5632, 8) + 8*15360*1*4 + 16 = 539,408; shared = 3,063,808.
+        check(dense_only == 3063824u + 3063808u, "nemochonk_fitq2_scratch_bytes: fused32 zero-accum dense sizing");
+    }
+
     if (fails) {
         std::fprintf(stderr, "nemochonk_plan: %d FAILED\n", fails);
         return 1;

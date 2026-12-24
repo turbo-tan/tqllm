@@ -34,19 +34,7 @@ __global__ void __launch_bounds__(128) fitq2_epilogue_k(
     const float4 sc = *reinterpret_cast<const float4 *>(scale + r0);
     float v[4];
     v2_finish_block128(h, acc, sc, rot_out > 1, gain, r0, lane, v);
-
-    if (mode == A8OutMode::F32 && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0)) {
-        *reinterpret_cast<float4 *>(static_cast<float *>(out) + tok_base + r0) = make_float4(v[0], v[1], v[2], v[3]);
-    } else if (mode == A8OutMode::BF16AsF32 && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0)) {
-        *reinterpret_cast<float4 *>(static_cast<float *>(out) + tok_base + r0) = make_float4(
-            __bfloat162float(__float2bfloat16_rn(v[0])), __bfloat162float(__float2bfloat16_rn(v[1])),
-            __bfloat162float(__float2bfloat16_rn(v[2])), __bfloat162float(__float2bfloat16_rn(v[3])));
-    } else if (mode == A8OutMode::BF16 && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0)) {
-        *reinterpret_cast<uint2 *>(static_cast<__nv_bfloat16 *>(out) + tok_base + r0) = v2_pack_bf16x4(v);
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) store_out(out, tok_base + r0 + i, v[i], mode);
-    }
+    v2_store_dense_out4(out, tok_base + size_t(r0), v, mode);
 }
 
 } // namespace

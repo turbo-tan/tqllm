@@ -97,4 +97,159 @@ __device__ __forceinline__ void v2_store_vec4(void * values, size_t dst, const f
     }
 }
 
+// Vectorized 4-element dense store for any A8OutMode (falls back to scalar store_out when `out` is unaligned).
+// Caller guarantees `dst` is a multiple of 4.
+__device__ __forceinline__ void v2_store_dense_out4(void * out, size_t dst, const float (&v)[4], A8OutMode mode) {
+    if (mode == A8OutMode::F32 && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0)) {
+        *reinterpret_cast<float4 *>(static_cast<float *>(out) + dst) = make_float4(v[0], v[1], v[2], v[3]);
+    } else if (mode == A8OutMode::BF16AsF32 && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0)) {
+        *reinterpret_cast<float4 *>(static_cast<float *>(out) + dst) = make_float4(
+            __bfloat162float(__float2bfloat16_rn(v[0])), __bfloat162float(__float2bfloat16_rn(v[1])),
+            __bfloat162float(__float2bfloat16_rn(v[2])), __bfloat162float(__float2bfloat16_rn(v[3])));
+    } else if (mode == A8OutMode::BF16 && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0)) {
+        *reinterpret_cast<uint2 *>(static_cast<__nv_bfloat16 *>(out) + dst) = v2_pack_bf16x4(v);
+    } else if (mode == A8OutMode::F16FromBf16 && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0)) {
+        const __half2 h0 = __halves2half2(__float2half_rn(__bfloat162float(__float2bfloat16_rn(v[0]))),
+                                          __float2half_rn(__bfloat162float(__float2bfloat16_rn(v[1]))));
+        const __half2 h1 = __halves2half2(__float2half_rn(__bfloat162float(__float2bfloat16_rn(v[2]))),
+                                          __float2half_rn(__bfloat162float(__float2bfloat16_rn(v[3]))));
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t *>(&h0);
+        u.y = *reinterpret_cast<const uint32_t *>(&h1);
+        *reinterpret_cast<uint2 *>(static_cast<__half *>(out) + dst) = u;
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) store_out(out, dst + size_t(i), v[i], mode);
+    }
+}
+
+// Shared 32-column x 128-row prefill SMEM layout and Block-128 MMA loop used by both dense
+// fitq2_mma32_fused_k and grouped fitq2_expert_prefill_k (256 threads = 8 warps = 1 FWHT-128 block).
+// Double-buffers two 4,864 B activation stages (9,728 B total) inside the 16,896 B epilogue transpose
+// union: zero extra SMEM bytes, half the __syncthreads() barriers, guarded 128-bit activation staging
+// (zero bank conflicts via stride 36), and 64-bit float2/int2 fold loads.
+constexpr int kV2PrefillCols = 32;
+constexpr int kV2PrefillRows = 128;
+constexpr int kV2PrefillSmemStride = kV2PrefillRows + 4;  // 132 floats: 16B-aligned, bank-conflict-free
+
+struct V2PrefillActStage {
+    __align__(16) uint32_t q[kV2PrefillCols][36];  // 4,608 B (stride 144 B -> 16B-aligned, 0 bank conflicts)
+    __align__(16) float step[kV2PrefillCols];      // 128 B
+    __align__(16) int qsum[kV2PrefillCols];        // 128 B
+};
+
+union V2PrefillSmem {
+    V2PrefillActStage act[2];                                      // 9,728 B
+    __align__(16) float dots[kV2PrefillCols * kV2PrefillSmemStride];  // 16,896 B
+};
+
+template<int Code, class RowMap>
+__device__ __forceinline__ void v2_mma32_smem_loop(
+    const Mat & m, const A8Act & act, RowMap && row_map, int count,
+    int rb, uint32_t warp, uint32_t lane, V2PrefillSmem & smem, float (&acc)[kV2PrefillCols / 8][4]) {
+    constexpr uint32_t tw = uint32_t(fitq_tile_words(Code));
+    constexpr float kCentreShift = fitq_code_centre(uint8_t(Code)) - 128.f;
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const int nb = m.cols >> 7;
+    const int words = m.cols >> 2;
+    const uint32_t nt = uint32_t(m.rows) >> 4;
+    const uint32_t row_tile = uint32_t(rb) >> 4;
+    const size_t k_tile_stride = size_t(nt) * tw;
+    const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
+    const auto * x_base = reinterpret_cast<const uint32_t *>(act.q);
+    const bool q_aligned16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0u;
+    const int c_vec = int(threadIdx.x) >> 3;
+    const int v4 = int(threadIdx.x) & 7;
+
+    auto stage_block = [&](int b, V2PrefillActStage & st) __attribute__((always_inline)) {
+        const uint32_t * x_blk = x_base + size_t(b << 5);
+        if (q_aligned16) {
+            if (c_vec < count) {
+                *reinterpret_cast<uint4 *>(&st.q[c_vec][v4 << 2]) =
+                    __ldg(reinterpret_cast<const uint4 *>(x_blk + size_t(row_map(c_vec)) * size_t(words) + (v4 << 2)));
+            }
+        } else {
+            #pragma unroll
+            for (int c = int(warp); c < count; c += 8) {
+                st.q[c][lane] = __ldg(x_blk + size_t(row_map(c)) * size_t(words) + lane);
+            }
+        }
+        if (int(threadIdx.x) < kV2PrefillCols) {
+            if (int(threadIdx.x) < count) {
+                const size_t sidx = size_t(row_map(int(threadIdx.x))) * size_t(nb) + size_t(b);
+                st.step[threadIdx.x] = __ldg(act.amax + sidx);
+                st.qsum[threadIdx.x] = __ldg(act.sum + sidx);
+            } else {
+                st.step[threadIdx.x] = 0.f;
+                st.qsum[threadIdx.x] = 0;
+            }
+        }
+    };
+
+    stage_block(0, smem.act[0]);
+    __syncthreads();
+
+    const WarpTileDecoder<Code> dec(lane);
+    for (int b = 0; b < nb; ++b) {
+        const V2PrefillActStage & cur = smem.act[b & 1];
+        if (b + 1 < nb) stage_block(b + 1, smem.act[(b + 1) & 1]);
+
+        int dot[kV2PrefillCols / 8][4] = {};
+        #pragma unroll 1
+        for (int s = 0; s < 4; ++s) {
+            const int k = (b << 2) + s;
+            const uint32_t kt0 = uint32_t(k) << 1;
+            const uint32_t * tile0 = w_base + (size_t(kt0) * nt + row_tile) * tw;
+            uint32_t a0, a1, a2, a3;
+            dec.decode_tile(tile0, lane, a0, a1);
+            dec.decode_tile(tile0 + k_tile_stride, lane, a2, a3);
+            const uint32_t s_off = uint32_t(s << 3) + t;
+            #pragma unroll
+            for (int j = 0; j < kV2PrefillCols / 8; ++j) {
+                if (j == 0 || (j << 3) < count) {
+                    const int c = (j << 3) + int(g);
+                    const uint32_t b0_w = c < count ? cur.q[c][s_off] : 0u;
+                    const uint32_t b1_w = c < count ? cur.q[c][s_off + 4u] : 0u;
+                    fitq_mma_s8(dot[j], a0, a1, a2, a3, b0_w, b1_w);
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < kV2PrefillCols / 8; ++j) {
+            if (j == 0 || (j << 3) < count) {
+                const int ce = (j << 3) + int(2u * t);
+                if (ce < count) {
+                    const float2 step2 = *reinterpret_cast<const float2 *>(&cur.step[ce]);
+                    const int2 qsum2 = *reinterpret_cast<const int2 *>(&cur.qsum[ce]);
+                    const float ct0 = __fmul_rn(kCentreShift, float(qsum2.x));
+                    acc[j][0] = __fadd_rn(acc[j][0], __fmul_rn(__fsub_rn(float(dot[j][0]), ct0), step2.x));
+                    acc[j][2] = __fadd_rn(acc[j][2], __fmul_rn(__fsub_rn(float(dot[j][2]), ct0), step2.x));
+                    if (ce + 1 < count) {
+                        const float ct1 = __fmul_rn(kCentreShift, float(qsum2.y));
+                        acc[j][1] = __fadd_rn(acc[j][1], __fmul_rn(__fsub_rn(float(dot[j][1]), ct1), step2.y));
+                        acc[j][3] = __fadd_rn(acc[j][3], __fmul_rn(__fsub_rn(float(dot[j][3]), ct1), step2.y));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void v2_transpose_acc32_to_smem(
+    const float (&acc)[kV2PrefillCols / 8][4], int count, uint32_t warp, uint32_t lane, V2PrefillSmem & smem) {
+    const int local_r = int(warp) * 16 + int(lane >> 2);
+    const uint32_t t = lane & 3u;
+    #pragma unroll
+    for (int j = 0; j < kV2PrefillCols / 8; ++j) {
+        if (j == 0 || (j << 3) < count) {
+            const int c = (j << 3) + int(2u * t);
+            float * dest = smem.dots + c * kV2PrefillSmemStride + local_r;
+            if (c < count) { dest[0] = acc[j][0]; dest[8] = acc[j][2]; }
+            if (c + 1 < count) { dest[kV2PrefillSmemStride] = acc[j][1]; dest[kV2PrefillSmemStride + 8] = acc[j][3]; }
+        }
+    }
+    __syncthreads();
+}
+
 } // namespace tqllm::fitq

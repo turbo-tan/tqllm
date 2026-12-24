@@ -849,6 +849,8 @@ void project(const Mat & gate, const Mat & up, int rows, const T * input, const 
         (!shared.q && !input) ||
         (routes.counts ? (!routes.assignments || routes.list_stride <= 0 || routes.slot_count < 0) : !routes.slots))
         throw std::invalid_argument("FITQ experts: invalid shape, routing, or input pointer");
+    if (routes.shared_row_map)
+        throw std::invalid_argument("FITQ experts: shared_row_map is not supported");
     check_bank_mat(gate, gate.cols);
     if (up.p) check_bank_mat(up, gate.cols);
     check_output_ptrs(eg, bf16);

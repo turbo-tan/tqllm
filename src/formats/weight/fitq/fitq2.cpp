@@ -75,16 +75,17 @@ void multiply_v2_dense(const Mat & m, const T * x, void * y, A8OutMode mode, int
     if (!y) throw std::runtime_error("FITQ2: null output pointer");
     const size_t out_elem = a8_out_elem_bytes(mode);
     auto * y_bytes = static_cast<char *>(y);
-    const size_t need = v2_dense_workspace_bytes(m.rows, m.cols, n, shared_act != nullptr);
-    Scratch scratch(workspace, need, s);
-    char * p = align_ptr_v2(scratch.as<char>(), 16u);
     const auto plan = plan_v2_dense_mma(m.rows, m.cols, n);
+    const bool fused32 = v2_plan_uses_fused32(plan);
+    const size_t need = v2_exact_workspace_bytes(m.rows, m.cols, n, shared_act != nullptr);
+    Scratch scratch(workspace, need, s);
+    char * p = need ? align_ptr_v2(scratch.as<char>(), 16u) : nullptr;
     A8Act local_act{};
     if (!shared_act) {
         local_act = make_v2_act_view(p, m.cols, plan.cap);
         p += fitq2_act_buf_bytes(m.cols, plan.cap);
     }
-    auto * accum = reinterpret_cast<float *>(p);
+    auto * accum = fused32 ? nullptr : reinterpret_cast<float *>(p);
     const V2Mma mma = v2_type_spec(m.type).mma;
 
     for (int b = 0; b < n; b += plan.cap) {
@@ -97,8 +98,9 @@ void multiply_v2_dense(const Mat & m, const T * x, void * y, A8OutMode mode, int
                 v2_activate_h(m, x + size_t(b) * size_t(m.cols), count, act, s);
             }
         }
-        mma(m, act, count, plan.tile, plan.splits, accum, s);
-        v2_epilogue(m, accum, y_bytes + size_t(b) * size_t(m.rows) * out_elem, mode, count, plan.splits, s);
+        void * y_chunk = y_bytes + size_t(b) * size_t(m.rows) * out_elem;
+        mma(m, act, count, plan.tile, plan.splits, accum, y_chunk, mode, s);
+        if (!fused32) v2_epilogue(m, accum, y_chunk, mode, count, plan.splits, s);
     }
     scratch.release();
 }
@@ -110,6 +112,7 @@ public:
     bool has_load_into() const override { return true; }
     bool has_expert_matvec() const override { return v2_s8_supported(); }
     bool has_expert_a8() const override { return v2_s8_supported(); }
+    bool has_expert_a8_shared_row_map() const override { return v2_s8_supported(); }
 
     bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t & slot) const override {
         if (type != GGML_FITQ2_EXPS || rows <= 0 || (rows % 128) != 0 || cols <= 0 || (cols % 128) != 0 ||
@@ -143,6 +146,11 @@ public:
     }
     A8Act a8_act_view(void * buf, int cols, int tokens) const override {
         return checked_v2_act_view(buf, cols, tokens, "FITQ2 experts");
+    }
+    A8Act a8_act_slice(const A8Act & a, int cols, int offset) const override {
+        if (cols <= 0 || (cols % 128) != 0 || offset < 0 || !v2_act_ptrs_valid(a))
+            throw std::runtime_error("FITQ2 experts: invalid A8 activation slice");
+        return slice_v2_act(a, cols, offset);
     }
     Mat load_a8_input(const std::vector<char> & raw, int cols, const Upload & up, cudaStream_t) const override {
         check_expert_support();
@@ -224,7 +232,7 @@ public:
     bool has_a8() const override { return v2_s8_supported(); }
     const WeightFormat * expert_format() const override { return nullptr; }
     // Inherit max_exact_cols() == max_batch_cols() == max_matvec_cols() == 8 (block-128 FP32 reduction
-    // tree is bit-identical over 1..8 columns, while n > 8 switches to fitq2_mma32_k).
+    // tree is bit-identical over 1..8 columns, while n > 8 switches to fitq2_mma32_fused_k).
 
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
         return load_v2_matrix(*this, type_, raw, rows, cols, up);
@@ -234,6 +242,11 @@ public:
     }
     A8Act a8_act_view(void * buf, int cols, int tokens) const override {
         return checked_v2_act_view(buf, cols, tokens, "FITQ2");
+    }
+    A8Act a8_act_slice(const A8Act & a, int cols, int offset) const override {
+        if (cols <= 0 || (cols % 128) != 0 || offset < 0 || !v2_act_ptrs_valid(a))
+            throw std::runtime_error("FITQ2: invalid A8 activation slice");
+        return slice_v2_act(a, cols, offset);
     }
     std::vector<char> a8_input_key(const char * raw, size_t bytes) const override {
         if (!raw || bytes < sizeof(FitqMat)) return {};

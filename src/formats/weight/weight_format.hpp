@@ -45,7 +45,11 @@ struct A8Act {
 };
 
 // Decode / verify supply slots[a] (-1 skips) and optionally moe_dedup_maps groups (stride 18, up to 8 cols/group).
-// Grouped prefill supplies per-slot counts and assignment lists.
+// Grouped prefill supplies per-slot counts and assignment lists, plus optional:
+// - host_counts: host mirror of device `counts` for exact grid/workspace sizing (must match device `counts`; omit
+//   during CUDA graph capture when routing distribution varies across replays).
+// - shared_row_map: 4B-aligned device map [assignment] -> shared A8 row index (grouped routes + shared A8 only,
+//   replacing assignment / topk when the format sets has_expert_a8_shared_row_map()).
 struct A8ExpertRoutes {
     const int * slots = nullptr;
     const int * counts = nullptr;
@@ -54,6 +58,8 @@ struct A8ExpertRoutes {
     int slot_count = 0, list_stride = 0;
     const int * dedup = nullptr;
     int dedup_groups = 0;
+    const int * host_counts = nullptr;
+    const int * shared_row_map = nullptr;
     int size() const { return tokens * topk; }
 };
 
@@ -130,6 +136,7 @@ struct WeightFormat {
     virtual bool has_a8() const { return false; }
     virtual size_t a8_act_bytes(int /*cols*/, int /*tokens*/) const { return 0; }
     virtual A8Act a8_act_view(void * /*buf*/, int /*cols*/, int /*tokens*/) const;
+    virtual A8Act a8_act_slice(const A8Act & /*a*/, int /*cols*/, int /*offset*/) const;
     virtual std::vector<char> a8_input_key(const char * /*raw*/, size_t /*bytes*/) const { return {}; }
     // Load a shared input-activation descriptor (e.g. shared expert input signs) suitable for act_a8().
     virtual Mat load_a8_input(const std::vector<char> & /*raw*/, int /*cols*/, const Upload & /*up*/, cudaStream_t) const { return {}; }
@@ -194,6 +201,7 @@ struct WeightFormat {
     //                        down_ws >= expert_a8_act_bytes(d.cols, a, false);
     //                        extra_ws >= expert_moe_a8_fused_extra_bytes(ff, hidden, routes) (flat routes only; counts must be null)
     virtual bool has_expert_a8() const { return false; }
+    virtual bool has_expert_a8_shared_row_map() const { return false; }
     virtual bool has_expert_moe_a8_fused() const { return false; }
     size_t expert_a8_act_bytes(int cols, int assignments, bool paired) const {
         return paired ? 2 * a8_act_bytes(cols, assignments) : a8_act_bytes(cols, assignments);

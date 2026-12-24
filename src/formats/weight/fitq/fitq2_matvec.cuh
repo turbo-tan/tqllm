@@ -67,82 +67,65 @@ __global__ void __launch_bounds__(256) fitq2_mma8_k(Mat m, A8Act act, int tokens
     }
 }
 
-// Prefill Block-128 MMA kernel (32 tokens per tile, 64 output rows per CTA).
-// blockIdx.x = token tile, blockIdx.y = row block so all token tiles of a 64-row slab share L2 weight tiles.
+// Fused prefill Block-128 MMA + epilogue kernel (32 tokens x 128 output rows = 1 exact FWHT-128 block per CTA).
+// Shares double-buffered V2PrefillSmem + v2_mma32_smem_loop + v2_transpose_acc32_to_smem with grouped experts,
+// eliminating 100% of intermediate accum HBM traffic and the separate v2_epilogue launch.
 template<int Code>
-__global__ void __launch_bounds__(128) fitq2_mma32_k(Mat m, A8Act act, int tokens, float * __restrict__ accum) {
+__global__ void __launch_bounds__(256, 4) fitq2_mma32_fused_k(
+    Mat m, A8Act act, int tokens, void * __restrict__ out, A8OutMode mode) {
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
-    const uint32_t g = lane >> 2, t = lane & 3u;
-    const int token0 = int(blockIdx.x) * 32;
-    const int row0 = int(blockIdx.y * 64u + (uint32_t(threadIdx.x) >> 5) * 16u);
-    const int tok_count = min(32, tokens - token0);
+    const uint32_t warp = uint32_t(threadIdx.x) >> 5;
+    const int token0 = int(blockIdx.x) * kV2PrefillCols;
+    const int block_row0 = int(blockIdx.y) * kV2PrefillRows;
+    const int tok_count = min(kV2PrefillCols, tokens - token0);
 
-    const int nb = m.cols >> 7;
-    const int words = m.cols >> 2;
-    const int splits = int(gridDim.z), split = int(blockIdx.z);
-    const int b0 = int(int64_t(nb) * split / splits);
-    const int b1 = int(int64_t(nb) * (split + 1) / splits);
+    __shared__ V2PrefillSmem smem;
+    float acc[kV2PrefillCols / 8][4] = {};
+    v2_mma32_smem_loop<Code>(
+        m, act, [token0](int c) { return token0 + c; }, tok_count,
+        block_row0 + int(warp) * 16, warp, lane, smem, acc);
+    v2_transpose_acc32_to_smem(acc, tok_count, warp, lane, smem);
 
-    const WarpTileDecoder<Code> dec(lane);
-    const uint32_t nt = uint32_t(m.rows) >> 4;
-    const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
-    const uint32_t row_tile = uint32_t(row0) >> 4;
-    const auto * x_base = reinterpret_cast<const uint32_t *>(act.q);
+    const auto & h = *static_cast<const FitqSlot *>(m.meta);
+    const bool has_rot_out = h.rot_out_log2 != 0u;
+    const float gain = has_rot_out ? kV2Gain128 : 1.f;
+    const int r0 = block_row0 + (int(lane) << 2);
+    const float4 sc = *reinterpret_cast<const float4 *>(static_cast<const float *>(m.aux) + r0);
 
-    int x_tok[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int tok = token0 + 8 * j + int(g);
-        x_tok[j] = tok < tokens ? tok : -1;
-    }
-
-    float acc[4][4] = {};
-    for (int b = b0; b < b1; ++b) {
-        int dot[4][4] = {};
-        v2_mma_block128<Code, 4>(dec, w_base, nt, row_tile, b, lane, x_base, words, x_tok, tok_count, dot);
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (j == 0 || (j << 3) < tok_count) {
-                const int tok_e = token0 + 8 * j + int(2u * t);
-                v2_fold_block128<Code>(acc[j], dot[j], act, nb, b, tok_e, tok_e < tokens, tok_e + 1, tok_e + 1 < tokens);
-            }
-        }
-    }
-
-    auto * dst = accum + size_t(split) * size_t(tokens) * size_t(m.rows);
-    const int row = row0 + int(g);
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        if (j == 0 || (j << 3) < tok_count) {
-            const int tok_e = token0 + 8 * j + int(2u * t);
-            if (tok_e < tokens) {
-                dst[size_t(tok_e) * size_t(m.rows) + row] = acc[j][0];
-                dst[size_t(tok_e) * size_t(m.rows) + row + 8] = acc[j][2];
-            }
-            if (tok_e + 1 < tokens) {
-                dst[size_t(tok_e + 1) * size_t(m.rows) + row] = acc[j][1];
-                dst[size_t(tok_e + 1) * size_t(m.rows) + row + 8] = acc[j][3];
-            }
-        }
+    const int c_iters = (tok_count + 7) >> 3;
+    for (int it = 0; it < c_iters; ++it) {
+        const int c = (it << 3) + int(warp);
+        if (c >= tok_count) break;
+        const float4 d4 = *reinterpret_cast<const float4 *>(smem.dots + c * kV2PrefillSmemStride + (int(lane) << 2));
+        float v[4];
+        v2_finish_block128(h, d4, sc, has_rot_out, gain, r0, int(lane), v);
+        v2_store_dense_out4(out, size_t(token0 + c) * size_t(m.rows) + size_t(r0), v, mode);
     }
 }
 
 template<int Code>
-void launch_v2_mma(const Mat & m, A8Act act, int tokens, int tile, int splits, float * accum, cudaStream_t s) {
+void launch_v2_mma(const Mat & m, A8Act act, int tokens, int tile, int splits, float * accum,
+                   void * out, A8OutMode mode, cudaStream_t s) {
     if (tokens <= 0) return;
+    if (m.rows <= 0 || (m.rows & 127) != 0 || m.cols <= 0 || (m.cols & 127) != 0)
+        throw std::invalid_argument("FITQ2 mma: rows and cols must be positive multiples of 128");
     if (splits <= 0) throw std::invalid_argument("FITQ2 mma: splits must be positive");
     require_v2_s8("FITQ2 mma");
     if (tile == 8) {
+        if (!accum) throw std::invalid_argument("FITQ2 mma8: accum must be non-null");
         tqllm_dev::prefer_l1(reinterpret_cast<const void *>(fitq2_mma8_k<Code>), 256);
         const int gy = (tokens + 7) / 8;
         if (gy > kMaxGridY) throw std::invalid_argument("FITQ2 mma8: token batch exceeds gridDim.y");
         const dim3 grid(m.rows >> 5, gy, splits);
         fitq2_mma8_k<Code><<<grid, 256, 0, s>>>(m, act, tokens, accum);
-    } else {
-        const int gy = m.rows >> 6;
+    } else if (tile == 32 && splits == 1) {
+        if (!out) throw std::invalid_argument("FITQ2 mma32: out must be non-null");
+        const int gy = m.rows >> 7;
         if (gy > kMaxGridY) throw std::invalid_argument("FITQ2 mma32: row count exceeds gridDim.y");
-        const dim3 grid((tokens + 31) / 32, gy, splits);
-        fitq2_mma32_k<Code><<<grid, 128, 0, s>>>(m, act, tokens, accum);
+        const dim3 grid((tokens + 31) / 32, gy, 1);
+        fitq2_mma32_fused_k<Code><<<grid, 256, 0, s>>>(m, act, tokens, out, mode);
+    } else {
+        throw std::invalid_argument("FITQ2 mma: unsupported tile/splits combination");
     }
     check_cuda(cudaGetLastError());
 }

@@ -133,12 +133,12 @@ void NemoChonkCuda::project_2mat_experts_a8(int mi, const Mat & u, const Mat & d
     if (routes.counts && host_counts) {
         active_a = 0;
         for (int s_i = 0; s_i < routes.slot_count; ++s_i)
-            active_a += std::min(host_counts[s_i], routes.list_stride);
+            active_a += std::min(std::max(0, host_counts[s_i]), routes.list_stride);
         if (active_a <= 0) return;
     }
-    const int max_up_a = routes.counts
-        ? std::min(routes.size(), routes.slot_count * routes.list_stride)
-        : routes.size();
+    const int max_up_a = (active_a > 0)
+        ? active_a
+        : (routes.counts ? std::min(routes.size(), routes.slot_count * routes.list_stride) : routes.size());
     A8Act shared{};
     if (pre_shared && pre_shared->q) {
         shared = *pre_shared;
@@ -151,9 +151,11 @@ void NemoChonkCuda::project_2mat_experts_a8(int mi, const Mat & u, const Mat & d
             desc.fmt->act_a8(desc, lat_p, routes.tokens, L, shared, s());
         }
     }
+    A8ExpertRoutes up_routes = routes;
+    if (up_routes.counts) up_routes.host_counts = host_counts;
     const size_t up_act_b = shared.q ? 0u : u.fmt->a8_act_bytes(L, max_up_a);
-    const size_t up_ex_b = u.fmt->expert_a8_extra_bytes(F, L, routes, false);
-    u.fmt->expert_gateup_a8(u, {}, F, lat_p, routes, {expert_up_b}, {}, /*bf16=*/true, s(),
+    const size_t up_ex_b = u.fmt->expert_a8_extra_bytes(F, L, up_routes, false);
+    u.fmt->expert_gateup_a8(u, {}, F, lat_p, up_routes, {expert_up_b}, {}, /*bf16=*/true, s(),
                             a8_ws_or_null(a8_exp_act_ws, a8_exp_act_ws_bytes, up_act_b), shared,
                             a8_ws_or_null(a8_exp_extra_ws, a8_exp_extra_ws_bytes, up_ex_b));
     if (active_a > 0 && active_a < act_rows / 2) {
@@ -163,7 +165,7 @@ void NemoChonkCuda::project_2mat_experts_a8(int mi, const Mat & u, const Mat & d
     } else {
         nemochonk_cuda::clamped_relu_sqr_bf16_to_half(expert_up_b, expert_act_h, act_rows * F, cfg.relu_clamp, s());
     }
-    A8ExpertRoutes dn_routes = routes;
+    A8ExpertRoutes dn_routes = up_routes;
     if (active_a > 0) {
         dn_routes.tokens = active_a;
         dn_routes.topk = 1;
