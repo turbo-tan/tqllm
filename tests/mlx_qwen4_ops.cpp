@@ -1911,6 +1911,7 @@ int main() {
     test_q4d_gdn_inline_replay();
     test_q4d_deferred_mlx_fallback();
     test_q4_tree_walk_gather();
+    test_q4d_hc_comb_di_parity();
     test_q4df_metal_parity_and_keep();
     test_hc();
     test_ple();
