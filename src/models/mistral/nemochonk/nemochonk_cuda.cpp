@@ -1150,7 +1150,8 @@ bool NemoChonkCuda::spec_advance() {
     if (!valid) throw std::logic_error("nemochonk: spec_advance() called in invalid state");
     first_logits_ready = false;
     try {
-        return spec_runner.advance({generated, pending_token, position, generation_limit, capacity}, spec_count, StepOps{*this});
+        uint32_t pos = position;  // forward and commit_verify move the engine's own
+        return spec_runner.advance({generated, pending_token, pos, generation_limit, capacity}, spec_count, StepOps{*this});
     } catch (...) {
         fail();
         throw;

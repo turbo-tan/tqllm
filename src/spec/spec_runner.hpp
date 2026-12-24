@@ -7,7 +7,7 @@
 //   void begin()                        the step runs: called once, after the stop checks
 //   int  depth()                        drafts wanted this step, before the limits (0: a plain step)
 //   bool draft(budget, block)           appends 1 .. budget drafts to block (a chain, or a tree with parents); false: none.
-//                                       A step may have several drafters: draft_first(...) takes the first that has one.
+//                                       With several drafters the first that has one wins: return a(n, block) || b(n, block)
 //                                       More drafts than the answer has room for are allowed (the walk cuts the path), more
 //                                       than the context has room for are not
 //   Tok  plain(anchor)                  no drafts: run the anchor alone, commit it, return the model's next token
@@ -30,9 +30,6 @@ struct SpecRule {
     static constexpr bool anchor_in_output = true;
     // the end-of-sequence token is part of the output
     static constexpr bool eos_in_output = false;
-    // true: the path may run through an accepted end-of-sequence draft (its rows stay in the state, not in the output);
-    // false: the path stops in front of it, so the state ends where the output ends
-    static constexpr bool accept_eos = false;
     // context positions a step leaves unused
     static constexpr size_t spare_context = 0;
 };
@@ -76,7 +73,7 @@ template <class Tok = uint32_t>
 struct SpecSeq {
     std::vector<Tok> & out;
     Tok & pending;
-    uint32_t & pos;  // position of the anchor
+    uint32_t & pos;  // position of the anchor. The runner moves it: an engine that keeps its own position passes a copy
     size_t limit, capacity;
 };
 
@@ -85,22 +82,6 @@ struct SpecSeq {
 inline int draft_budget(int want, size_t left_out, size_t left_context) {
     if (want <= 0 || left_out <= 1 || left_context <= 1) return 0;
     return int(std::min({size_t(want), left_out - 1, left_context - 1}));
-}
-
-// The first drafter that proposes something wins. A drafter that returns false may leave rows behind; they are dropped.
-template <class Tok, class... Drafters>
-bool draft_first(int budget, SpecBlock<Tok> & block, Drafters &&... drafters) {
-    const Tok anchor = block.tok.front();
-    return ((drafters(budget, block) || (block.start(anchor), false)) || ...);
-}
-
-// The tokens a model holds (prompt-cache bookkeeping): from pos on they are the path's. A list that ends before pos does not
-// follow this sequence and stays as it is.
-template <class Tok>
-void keep_path_tokens(std::vector<Tok> & held, size_t pos, const SpecBlock<Tok> & block, const SpecWalk<Tok> & walk) {
-    if (held.size() < pos) return;
-    held.resize(pos);
-    for (const int row : walk.path) held.push_back(block.tok[size_t(row)]);
 }
 
 template <class Rule, class Tok = uint32_t>
@@ -117,60 +98,44 @@ public:
             return !s.out.empty() && has_room(s) && !ops.ends(s.pending);
         } else {
             const bool end = ops.ends(s.pending);
-            if (!end || Rule::eos_in_output) s.out.push_back(s.pending);
+            if ((!end || Rule::eos_in_output) && left(s) > 0) s.out.push_back(s.pending);
             return !end && has_room(s);
         }
     }
 
     static int budget(const Seq & s, int want) {
-        return draft_budget(want, left(s), s.capacity - Rule::spare_context - s.pos);
+        return draft_budget(want, left(s), left_context(s));
     }
 
     // Follows the model's own tokens down the block. The path holds no more rows than the answer has tokens left, but always the
-    // anchor's.
+    // anchor's, and it stops in front of an end-of-sequence token: state, position and counters end where the output ends.
     template <class Ops>
     static void walk(const Seq & s, const Block & block, Ops & ops, Walk & w) {
         const size_t most = std::max<size_t>(1, left(s));
         w.path.assign(1, 0);
         for (int row = 0;;) {
             w.next = ops.target(block, row, w.accepted());
-            if (w.path.size() >= most || (!Rule::accept_eos && ops.ends(w.next))) return;
+            if (w.path.size() >= most || ops.ends(w.next)) return;
             if ((row = block.child(row, w.next)) < 0) return;
             w.path.push_back(row);
         }
     }
 
-    // After the commit: output, next anchor, position and counters. False when the answer is complete. An accepted
-    // end-of-sequence draft ends the output there: position and the accepted count stop with it.
+    // After the commit: output, next anchor, position and counters. False when the answer is complete.
     template <class Ops>
     static bool settle(Seq & s, const Block & block, const Walk & w, Ops & ops, SpecCounters & n) {
         const size_t had = s.out.size();
-        const int a = w.accepted();
-        int kept = 0;
+        for (int k = 1; k < w.rows(); ++k) s.out.push_back(block.tok[size_t(w.path[size_t(k)])]);
+        s.pending = w.next;
         bool end = false;
-        for (; kept < a; ++kept) {
-            const Tok t = block.tok[size_t(w.path[size_t(kept) + 1])];
-            if constexpr (Rule::accept_eos) {
-                if (ops.ends(t)) {
-                    if (Rule::eos_in_output) s.out.push_back(t);
-                    s.pending = t;
-                    end = true;
-                    break;
-                }
-            }
-            s.out.push_back(t);
+        if constexpr (Rule::anchor_in_output) {
+            end = ops.ends(w.next);
+            if ((!end || Rule::eos_in_output) && left(s) > 0) s.out.push_back(w.next);  // 0: a full answer's last step
         }
-        if (!end) {
-            s.pending = w.next;
-            if constexpr (Rule::anchor_in_output) {
-                end = ops.ends(w.next);
-                if ((!end || Rule::eos_in_output) && left(s) > 0) s.out.push_back(w.next);  // 0: a full answer's last step
-            }
-        }
-        s.pos += uint32_t(kept + 1);
+        s.pos += uint32_t(w.rows());
         ++n.steps;
         n.drafted += uint64_t(block.drafts());
-        n.accepted += uint64_t(kept);
+        n.accepted += uint64_t(w.accepted());
         ops.emitted(s.out.data() + had, s.out.size() - had);
         return !end && (!Rule::anchor_in_output || has_room(s));
     }
@@ -183,7 +148,6 @@ public:
         block_.start(s.pending);
         const int most = budget(s, ops.depth());
         if (most <= 0 || !ops.draft(most, block_)) block_.start(s.pending);
-        const uint32_t pos = s.pos;
         if (block_.rows() < 2) {
             walk_.path.assign(1, 0);
             walk_.next = ops.plain(s.pending);
@@ -192,13 +156,16 @@ public:
             walk(s, block_, ops, walk_);
             ops.commit(block_, walk_);
         }
-        s.pos = pos;  // an engine that moves its own position in plain / commit ends at the same place
         return settle(s, block_, walk_, ops, n);
     }
 
 private:
     static size_t left(const Seq & s) { return s.limit > s.out.size() ? s.limit - s.out.size() : 0; }
-    static bool has_room(const Seq & s) { return s.out.size() < s.limit && s.pos + Rule::spare_context < s.capacity; }
+    static size_t left_context(const Seq & s) {
+        const size_t used = size_t(s.pos) + Rule::spare_context;
+        return s.capacity > used ? s.capacity - used : 0;
+    }
+    static bool has_room(const Seq & s) { return left(s) > 0 && left_context(s) > 0; }
 
     Block block_;  // reused from step to step
     Walk walk_;

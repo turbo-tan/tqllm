@@ -27,7 +27,7 @@ struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its ar
     size_t image_pointers = 0;
     size_t loan_bytes = 0;
     int returned_loans = 0;
-    bool reject_images = false, images_pending = false;
+    bool reject_images = false, images_pending = false, lora_upload_fails = false;
     uint32_t step(uint32_t id, uint32_t pos, bool s, float *) override { o << "step " << id << ' ' << pos << ' ' << s << '\n'; return id + 1; }
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
         o << "verify " << pos;
@@ -209,15 +209,29 @@ int main() {
     try { bad_rank.follow(); } catch (const std::exception &) { threw = true; }
     check(threw && !bad_rank.available(), "unreadable image metadata closes the link and makes the engine unavailable");
 
-    // Malformed prefill_state and generate_spec frames must close the link (not be treated as recoverable)
-    for (const auto bad_op : {tqllm::lockstep::Op::prefill_state, tqllm::lockstep::Op::generate_spec}) {
+    // Malformed prefill_state, generate_spec and lora frames must close the link (not be treated as recoverable)
+    for (const auto bad_op : {tqllm::lockstep::Op::prefill_state, tqllm::lockstep::Op::generate_spec, tqllm::lockstep::Op::lora}) {
         auto p = std::make_shared<Pipe>();
         tqllm::LockstepEngine r(std::make_unique<Log>(), p, 1);
         tqllm::lockstep::Writer(bad_op).put(uint64_t(0)).put(uint32_t(0)).put(uint32_t(0)).put(uint32_t(0)).send(*p);
         tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
         threw = false;
         try { r.follow(); } catch (const std::exception &) { threw = true; }
-        check(threw && !r.available(), "malformed prefill_state / generate_spec frame closes the link");
+        check(threw && !r.available(), "malformed prefill_state / generate_spec / lora frame closes the link");
+    }
+
+    // Adapter scales: a wrong count fails on both ranks (the link stays), an upload that fails on the follower alone closes it
+    for (const bool upload_fails : {false, true}) {
+        auto p = std::make_shared<Pipe>();
+        auto * fl = new Log;
+        fl->lora_upload_fails = upload_fails;
+        tqllm::LockstepEngine r(std::unique_ptr<tqllm::Engine>(fl), p, 1);
+        const std::vector<float> scales(upload_fails ? 2 : 1, 1.f);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::lora).vec(scales.data(), scales.size()).send(*p);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
+        threw = false;
+        try { r.follow(); } catch (const std::exception &) { threw = true; }
+        check(threw == upload_fails && r.available() == !upload_fails, "lora: only a failure of both ranks keeps the link up");
     }
 
     // A follower exception in Op::drain_idle is recoverable for engines without a drain_idle collective (e.g. DS41),

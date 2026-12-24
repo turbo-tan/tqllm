@@ -150,12 +150,11 @@ bool tail_prefill_reuse(const EngineOptions & o);
 // one "tqserve: WARN --exact on with ..." line per conflict
 void warn_exact_conflicts(const std::vector<std::string> & conflicts, std::ostream & err);
 
-// Returns an error string when --kv-unified is requested on a non-Flash-Next (.tqfn) model path, or empty when allowed.
-inline std::string kv_unified_path_error(const std::string & model_path, bool kv_unified) {
-    if (!kv_unified) return {};
-    const size_t dot = model_path.rfind('.');
-    if (dot != std::string::npos && model_path.substr(dot) == ".tqfn") return {};
-    return "--kv-unified: supported only on Flash-Next (.tqfn) models";
+// Why --kv-unified cannot run on this engine, or empty: an engine says itself whether its slots can share one context budget
+// (EngineEntry::shared_context).
+inline std::string kv_unified_error(const std::string & engine, bool shared_context, bool kv_unified) {
+    if (!kv_unified || shared_context) return {};
+    return "--kv-unified: the " + engine + " engine cannot share one context between users yet; leave it out (each user gets --context / --np)";
 }
 
 // Parses the engine option at argv[i] (moving i past its value); false when argv[i] is not one.

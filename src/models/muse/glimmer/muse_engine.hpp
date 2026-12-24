@@ -289,9 +289,9 @@ struct MuseEngine final : Engine {
     const SlotState & sl(int s) const { return slot_.at(size_t(s)); }
 
     // The decode step is the shared runner (spec_runner.hpp). The anchor joins the output in the step that reads it, an
-    // end-of-sequence token never does, and a path may run past one: its rows stay in the K/V and in `cached`.
+    // end-of-sequence token never does.
     struct StepRule : spec::SpecRule {
-        static constexpr bool anchor_in_output = false, accept_eos = true;
+        static constexpr bool anchor_in_output = false;
         static constexpr size_t spare_context = 1;
     };
     using Runner = spec::SpecRunner<StepRule>;

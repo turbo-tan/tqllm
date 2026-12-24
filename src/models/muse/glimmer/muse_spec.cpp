@@ -585,6 +585,14 @@ uint64_t MuseEngine::graph_warmup_capture_count() const {
     return total;
 }
 
+// The tokens the K/V holds (prompt-cache bookkeeping): from pos on they are the path's. A list that ends before pos does not
+// follow this sequence and stays as it is.
+static void keep_path_tokens(std::vector<uint32_t> & held, size_t pos, const spec::SpecBlock<> & block, const spec::SpecWalk<> & walk) {
+    if (held.size() < pos) return;
+    held.resize(pos);
+    for (const int row : walk.path) held.push_back(block.tok[size_t(row)]);
+}
+
 // What the step runner asks of a slot in every kind of step: the stop rule and the model's own token after a verify row.
 struct MuseEngine::SlotOps {
     MuseEngine & e;
@@ -631,8 +639,7 @@ struct MuseEngine::StepOps : SlotOps {
     void begin() { e.keep_turn_end(e.cur_slot_, g.pos, g.pos); }
     int depth() const { return e.draft_depth(st); }
     bool draft(int budget, spec::SpecBlock<> & b) {
-        return spec::draft_first(budget, b, [&](int n, auto & x) { return draft_tree(n, x); },
-                                 [&](int n, auto & x) { return draft_chain(n, x); });
+        return draft_tree(budget, b) || draft_chain(budget, b);
     }
     bool draft_tree(int max_drafts, spec::SpecBlock<> & b) {
         // Keep tree verify nodes inside a single BN=32 attention tile so BF16 softmax/MMA order stays bit-exact with plain decoding.
@@ -718,7 +725,7 @@ struct MuseEngine::StepOps : SlotOps {
     }
     void commit(const spec::SpecBlock<> & b, const spec::SpecWalk<> & w) {
         if (!b.chain()) e.compact_tree_state(e.cur_slot_, g.pos, w.path.data(), w.rows(), true);
-        spec::keep_path_tokens(st.cached, g.pos, b, w);
+        keep_path_tokens(st.cached, g.pos, b, w);
         e.inject_kept(w.rows(), g.pos);
         if (from != From::tree && width_policy) st.width_policy.record(b.drafts(), w.accepted(), step_ms());
     }
@@ -891,7 +898,7 @@ void MuseEngine::spec_step(const int * ids, int n, bool * done) {
         auto seq = sequence(st);
         SlotOps ops{*this, st, greedy_head(st) ? h_verify_amax_ + off : nullptr, off};
         Runner::walk(seq, ls.block, ops, walk);
-        spec::keep_path_tokens(st.cached, seq.pos, ls.block, walk);
+        keep_path_tokens(st.cached, seq.pos, ls.block, walk);
         if (drafter_) {
             inj_seqs.push_back(ls.slot);
             inj_feats.push_back(feat_.as<bf16>() + size_t(off) * F);

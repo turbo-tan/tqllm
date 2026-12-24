@@ -92,7 +92,7 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     // The sender may already be waiting for this prefill (or a collective drain_idle). If decoding or running it
     // fails, the follower must close the link instead of treating it as a symmetric engine failure.
     recoverable = op != Op::prompt_images && op != Op::spec_begin &&
-                  op != Op::generate_spec && op != Op::prefill_state &&
+                  op != Op::generate_spec && op != Op::prefill_state && op != Op::lora &&
                   !(op == Op::drain_idle && e.drain_idle_collective());
     switch (op) {
     case Op::stop: return false;
@@ -128,7 +128,8 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     case Op::lora: {
         const auto scales = r.vec<float>();
         if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
-        recoverable = true;  // a wrong number of scales fails on both ranks before anything changes
+        // a wrong number of scales fails on both ranks before anything changes; an upload can fail on this rank alone
+        recoverable = scales.size() != size_t(e.lora_count());
         e.set_lora(scales);
         break;
     }

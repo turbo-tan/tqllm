@@ -330,7 +330,7 @@ void Qwen35Engine::load_lora(const GgufFile * f) {
     if (opt.lora.empty() && modes.empty()) return;
     const char * what = modes.empty() ? "--lora" : "tqSense modes";
     if (!fmt_target) throw std::invalid_argument(std::string(what) + " need a quantized GGUF model (the verify path)");
-    if (cfg.moe || tp_) throw std::invalid_argument(std::string(what) + ": dense single-GPU Qwen3.5 / 3.8 models only so far");
+    if (cfg.moe) throw std::invalid_argument(std::string(what) + ": dense Qwen3.5 / 3.8 models only so far");
     const int nmodes = int(modes.size());
     lora_n = nmodes + int(opt.lora.size());
     auto upload = [&](const void * h, size_t bytes) {

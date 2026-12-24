@@ -198,26 +198,15 @@ void NemoChonkCuda::mtp_draft_tokens(int count, std::vector<uint32_t> & out, boo
             }
             const auto recent = build_recent(drafted);
             const uint32_t tok = sample_reference(host_logits.data(), cfg.vocab, samp, recent, gumbel_key(samp.seed, tok_pos));
-            if (want_prob) {
-                out_prob = 0.0f;
-                if (samp.temperature > 0.0f) {
-                    const double inv_t = 1.0 / double(samp.temperature);
-                    const bool inf_t = std::isinf(inv_t);
-                    float m = -INFINITY;
-                    for (float v : host_logits) if (std::isfinite(v)) m = std::max(m, v);
-                    if (std::isfinite(m)) {
-                        double denom = 0.0;
-                        for (float v : host_logits) {
-                            if (!std::isfinite(v)) continue;
-                            denom += (v >= m) ? 1.0 : (inf_t ? 0.0 : std::exp((double(v) - double(m)) * inv_t));
-                        }
-                        if (denom > 0.0 && tok < uint32_t(cfg.vocab) && std::isfinite(host_logits[tok])) {
-                            const float tv = host_logits[tok];
-                            const double num = (tv >= m) ? 1.0 : (inf_t ? 0.0 : std::exp((double(tv) - double(m)) * inv_t));
-                            out_prob = float(num / denom);
-                        }
-                    }
-                }
+            if (do_prob) {
+                pinned_next_tokens[0] = int(tok);
+                nemochonk_check(cudaMemcpyAsync(next_token, pinned_next_tokens, sizeof(int), cudaMemcpyHostToDevice, s()),
+                                "uploading MTP host draft");
+                nemochonk_cuda::token_softmax_prob(scores, cfg.vocab, next_token, 1.0f / samp.temperature, mtp.d_draft_prob, s());
+                nemochonk_check(cudaMemcpyAsync(mtp.h_draft_prob, mtp.d_draft_prob, sizeof(float),
+                                                cudaMemcpyDeviceToHost, s()), "reading MTP host draft prob");
+                synchronize();
+                out_prob = *mtp.h_draft_prob;
             }
             return tok;
         };

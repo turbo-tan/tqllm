@@ -324,7 +324,8 @@ bool FlashNextEngine::spec_advance() try {
             v.resize(tree_toks.size());
             for (size_t i = 0; i < tree_toks.size(); ++i) v[i] = int(S().model_->full_graphs.h_verify_ids[i]);
         } else {
-            const std::vector<int> chain_drafts(tree_toks.begin() + 1, tree_toks.end());
+            std::vector<int> chain_drafts;
+            if (block.chain()) chain_drafts.assign(tree_toks.begin() + 1, tree_toks.end());
             v = pick(rows->p, int(tree_toks.size()), tree_toks.data(), int64_t(S().out_.size()), block.chain() ? &chain_drafts : nullptr);
         }
         ph.mark("picked");

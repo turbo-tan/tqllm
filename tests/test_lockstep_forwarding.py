@@ -1,9 +1,10 @@
 """Every virtual of Engine is passed on by LockstepEngine (--split layer), or listed here with the reason why not.
 
-A virtual that is missing in the wrapper compiles and silently answers with the base class default.
+A virtual that is missing in the wrapper compiles and silently answers with the base class default. Overloads count one by one.
 """
 import re
 import unittest
+from collections import Counter
 from pathlib import Path
 
 ENGINE = Path(__file__).resolve().parents[1] / "src" / "engine"
@@ -26,25 +27,27 @@ def class_body(text, name):
 
 
 def without_comments(text):
-    return re.sub(r"//[^\n]*", "", text)
+    return re.sub(r"//[^\n]*|/\*.*?\*/", "", text, flags=re.S)
 
 
 class LockstepForwarding(unittest.TestCase):
     def setUp(self):
         engine = without_comments((ENGINE / "engine.hpp").read_text())
         wrapper = without_comments((ENGINE / "lockstep.hpp").read_text())
-        self.virtuals = set(re.findall(r"virtual [^;{=]*?\b(\w+)\(", class_body(engine, "Engine"))) - {"Engine"}
-        self.forwarded = set(re.findall(r"\b(\w+)\([^;{}]*\)[^;{}()]*\boverride\b", class_body(wrapper, "LockstepEngine")))
+        self.virtuals = Counter(re.findall(r"virtual [^;{=~]*?\b(\w+)\(", class_body(engine, "Engine")))
+        self.forwarded = Counter(re.findall(r"(?<!~)\b(\w+)\([^;{}]*\)[^;{}()]*\boverride\b", class_body(wrapper, "LockstepEngine")))
 
     def test_the_parser_sees_the_interface(self):
-        self.assertGreater(len(self.virtuals), 40)
-        self.assertLessEqual({"step", "spec_begin", "memory_report", "context"}, self.virtuals & self.forwarded)
+        self.assertGreater(self.virtuals.total(), 40)
+        self.assertLessEqual({"step", "spec_begin", "memory_report", "context"}, set(self.virtuals & self.forwarded))
+        self.assertEqual((self.virtuals["prefix_reuse"], self.forwarded["prefix_reuse"]), (2, 2))
+        self.assertNotIn("LockstepEngine", self.forwarded)
 
     def test_every_virtual_is_forwarded_or_explained(self):
-        self.assertEqual(sorted(self.virtuals - self.forwarded - set(NOT_FORWARDED)), [])
+        self.assertEqual(sorted(set(self.virtuals - self.forwarded) - set(NOT_FORWARDED)), [])
 
     def test_no_stale_entries(self):
-        self.assertEqual(sorted(set(NOT_FORWARDED) - (self.virtuals - self.forwarded)), [])
+        self.assertEqual(sorted(set(NOT_FORWARDED) - set(self.virtuals - self.forwarded)), [])
 
 
 if __name__ == "__main__":
