@@ -161,6 +161,26 @@ uint32_t sample_topk_heap(const float * logits, int rows, int k, const SamplingP
     return gumbel_argmax_ranked(h.data(), size_t(n), T, key);
 }
 
+// Vocabulary scans in blocks of independent lanes: compilers turn these into vector code without relaxed float rules.
+constexpr int kScanBlock = 64;
+
+float max_logit(const float * v, int n) {
+    constexpr int kLanes = 16;
+    float m[kLanes];
+    std::fill(m, m + kLanes, -std::numeric_limits<float>::infinity());
+    int i = 0;
+    for (; i + kLanes <= n; i += kLanes)
+        for (int j = 0; j < kLanes; ++j) m[j] = v[i + j] > m[j] ? v[i + j] : m[j];
+    for (; i < n; ++i) m[0] = v[i] > m[0] ? v[i] : m[0];
+    return *std::max_element(m, m + kLanes);
+}
+
+bool any_above(const float * v, float cut) {
+    int any = 0;
+    for (int j = 0; j < kScanBlock; ++j) any |= v[j] > cut;
+    return any != 0;
+}
+
 // Exact 2-pass 3-zone bounded nucleus filter for large vocabularies with top_k == 0 (or >= rows) and 0 < top_p < 1:
 //   Zone A (v > ref - 9*T):  collected in full (up to kMaxHi) and sorted descending (exact prefix of ord).
 //   Zone B (ref - 20*T < v <= ref - 9*T): bucketed into 44 width-0.25 bins for rigorous tail-mass bounds.
@@ -171,10 +191,7 @@ bool sample_nucleus_bounded_impl(const float * logits, int rows, const SamplingP
                                  const PenalizedSet & pen, double T, uint64_t key, uint32_t & out_tok,
                                  int * pass_used) {
     // Pass 1: find exact maximum penalized logit `ref_f` (pure max scan auto-vectorizes cleanly).
-    float raw_max = -std::numeric_limits<float>::infinity();
-    for (int i = 0; i < rows; ++i) {
-        if (logits[i] > raw_max) raw_max = logits[i];
-    }
+    const float raw_max = max_logit(logits, rows);
     float ref_f = raw_max;
     if (pen.count > 0) {
         bool max_pen = false;
@@ -239,6 +256,10 @@ bool sample_nucleus_bounded_impl(const float * logits, int rows, const SamplingP
     };
     auto scan = [&](auto has_pen) -> bool {
         for (int i = 0; i < rows; ++i) {
+            if (i % kScanBlock == 0) {  // almost every block has no candidate
+                while (i + kScanBlock <= rows && !any_above(logits + i, mid_cut)) i += kScanBlock;
+                if (i >= rows) break;
+            }
             const float raw = logits[i];
             if (!(raw > mid_cut)) continue;
             float v = raw;
