@@ -4,6 +4,7 @@
 // drafter owns its weights (via the weight-format registry), its sliding-window K/V ring and its scratch; the engine
 // supplies its token embedding and its logits head as callbacks. RoPE (NeoX, full head) and theta come from the drafter
 // GGUF: Flash-Next's drafter uses 10000 while the target uses 1e7.
+#include "draft_graphs.hpp"
 #include "weight_format.hpp"
 
 #include <cuda_bf16.h>
@@ -182,6 +183,7 @@ private:
     uint32_t mask_id_ = 0;
     bool next_attn_mix_ = false, warmed_ = false, inj_warmed_ = false, multi_warmed_ = false, multi_inj_warmed_ = false, record_confs_ = false;
     std::vector<float> last_confs_;
+    DraftGraphs graph_room_;
     std::map<std::tuple<const void *, int, int>, cudaGraphExec_t> graphs_;
     std::map<std::tuple<const void *, const void *, const void *, int>, cudaGraphExec_t> inj_graphs_;
     std::map<std::tuple<int, int, int, const void *, const void *>, cudaGraphExec_t> multi_graphs_;
