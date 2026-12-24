@@ -12,7 +12,7 @@ namespace {
 std::promise<void> text_started;
 std::atomic<bool> vision_entered{false};
 
-struct LifecycleEngine final : tqllm::Engine {
+struct LifecycleEngine final : tqllm::Engine, tqllm::MemoryLoans {
     int cur_slot = 0;
     int text_slot = -1;
     bool throw_on_attach = false;
@@ -34,6 +34,7 @@ struct LifecycleEngine final : tqllm::Engine {
     std::vector<PromptImage> slot_imgs[2];
 
     void select_slot(int s) override { cur_slot = s; }
+    tqllm::MemoryLoans * memory_loans() override { return this; }
     int lend_device_memory(size_t) override { ++lend_calls; return 1; }
     void return_device_memory() noexcept override {
         ++return_calls;

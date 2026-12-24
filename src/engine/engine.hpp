@@ -22,6 +22,60 @@ struct ByteChannel {
     virtual void shutdown() noexcept {}
 };
 
+// What a loaded engine reports about its memory, in bytes; 0: does not apply or unknown. The context fit (--fit) reads it.
+struct EngineMemory {
+    size_t kv_token = 0;         // K/V of one position, all slots
+    size_t kv_host = 0;          // K/V in host memory (the --kv-host tail)
+    size_t kv_device = 0;        // K/V in device memory (pool pages incl. granule rounding)
+    size_t kv_round = 0;         // most device memory a host tail rounds up (mapping granules)
+    size_t placed_head = 0;      // device bytes this load moved to host memory: LM head
+    size_t placed_embed = 0;     // and token embeddings
+    size_t placeable_head = 0;   // device bytes the int8 LM head would free in host memory (0: on host already)
+    size_t placeable_embed = 0;  // and the token embeddings
+};
+
+// Optional abilities: an engine that has one inherits it and returns itself from the matching Engine function.
+// Kept conversation states as blobs that only the same kind of engine reads (src/kv/conversation_state.hpp).
+struct ConversationStates {
+    // a slot's prompt-cache snapshot (the positions a next turn reuses); nullptr: nothing kept
+    virtual std::unique_ptr<StateBlob> export_state(int slot) = 0;
+    // that blob into an idle slot, so a request whose prompt starts with its tokens resumes there; "" when imported, else why not
+    virtual std::string import_state(int slot, const StateBlob & blob) = 0;
+    // Another box asks for the kept state that serves `prompt` best (an idle slot's or a parked one): a copy, this box keeps
+    // its own until release_state; nullptr: none, or another entity's
+    virtual std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) = 0;
+    // a state fetched from another box into this one's park (a request whose prompt starts with it resumes from there)
+    virtual std::string adopt_state(StateBlob blob) = 0;
+    // the fetching box confirmed the transfer: drop this box's parked copy of the conversation
+    virtual void release_state(uint64_t conv) = 0;
+
+protected:
+    ~ConversationStates() = default;
+};
+
+// tqSense readouts: next-token log-probs at chosen prompt positions from one prefill, the head only at those rows.
+struct Readouts {
+    // for the next spec_begin; ids[i]: the candidates read at pos[i]. false: this load cannot (nothing is set)
+    virtual bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) = 0;
+    // after that spec_begin: out[i][j] = log-softmax over the full vocabulary at pos[i], read at ids[i][j]
+    virtual bool readout_logprobs(std::vector<std::vector<double>> & out) = 0;
+
+protected:
+    ~Readouts() = default;
+};
+
+// Device memory for work beside the engine between requests (the vision encoder's per-image buffers), from an engine that
+// keeps expert banks.
+struct MemoryLoans {
+    // releases the least recently used banks until `bytes` are free; how many it released (0: enough was free, or no bank)
+    virtual int lend_device_memory(size_t bytes) = 0;
+    // rebuilds them with the experts they held; must not throw
+    virtual void return_device_memory() noexcept = 0;
+
+protected:
+    ~MemoryLoans() = default;
+};
+
 struct Engine {
     virtual ~Engine() = default;
     virtual bool available() const noexcept { return true; }
@@ -109,12 +163,6 @@ struct Engine {
     virtual void set_prompt_images(const std::vector<PromptImage> & images) {
         if (!images.empty()) throw std::runtime_error("this model does not take images");
     }
-    // Device memory for work beside the engine between requests (the vision encoder's per-image buffers): an engine that
-    // keeps expert banks releases its least recently used banks until `bytes` are free and returns how many it released
-    // (0: enough was free, or nothing to release); return_device_memory rebuilds them with the experts they held, and
-    // must not throw. Engines without banks keep both no-ops.
-    virtual int lend_device_memory(size_t bytes) { (void) bytes; return 0; }
-    virtual void return_device_memory() noexcept {}
     // Batched step over n slots (each begun with spec_begin): one verify pass for all of them; done[i] = finished.
     virtual void spec_step(const int *, int, bool *) {
         throw std::runtime_error("batched speculative decoding not supported for this model");
@@ -158,23 +206,10 @@ struct Engine {
     virtual int drafter_features(const std::vector<uint32_t> &, std::vector<uint16_t> &) { return 0; }
     // Chunked prefill of tokens at positions [pos, pos + n) with no LM head (KV and recurrent state only); false: unsupported.
     virtual bool prefill_state(const std::vector<uint32_t> &, uint32_t) { return false; }
-    // A slot's kept conversation state (its prompt-cache snapshot: the positions a next turn reuses) as a blob that only this
-    // engine's serialiser reads (src/kv/conversation_state.hpp); nullptr: nothing kept, or not supported
-    virtual std::unique_ptr<StateBlob> export_state(int slot) { (void) slot; return nullptr; }
-    // that blob into an idle slot, so a request whose prompt starts with its tokens resumes there; "" when imported, else why not
-    virtual std::string import_state(int slot, const StateBlob & blob) { (void) slot, (void) blob; return "this engine does not import conversation states"; }
-    // Another box asks for the kept state that serves `prompt` best (an idle slot's or a parked one): a copy, this box keeps
-    // its own until release_state; nullptr: none, or another entity's
-    virtual std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) { (void) prompt, (void) entity; return nullptr; }
-    // a state fetched from another box into this one's park (a request whose prompt starts with it resumes from there)
-    virtual std::string adopt_state(StateBlob blob) { (void) blob; return "this engine does not adopt conversation states"; }
-    // the fetching box confirmed the transfer: drop this box's parked copy of the conversation
-    virtual void release_state(uint64_t conv) { (void) conv; }
+    virtual ConversationStates * conversation_states() { return nullptr; }  // nullptr: not supported
     virtual const float * logits() const { return nullptr; }  // device, [vocab] FP32, valid after a sampling step
     virtual const float * verify_logits() const { return nullptr; }  // device, [n][vocab] FP32 of the last verify
     virtual void set_full_logits(bool) {}  // verify computes every logit (int8 head) instead of the two-stage top-16
-    virtual void set_prompt_cache(bool) {}  // --prompt-cache for engines that take it after loading
-    virtual void set_tree(bool) {}  // --no-tree: disable speculative draft tree verification where supported
     // the full-vocabulary logits (FP32) the last spec_begin picked its first token from, copied to the host; false when the
     // engine does not have them (a shortlist head, or a drafter / MTP head ran after them). Engine thread, right after
     // spec_begin (a later step overwrites them).
@@ -182,11 +217,8 @@ struct Engine {
     // Read-only CUDA graph runner counters (warmups, captures, replays, evictions, invalidations);
     // returns false for engines that do not use GraphRunner.
     virtual bool graph_stats(GraphStats & out) const { (void) out; return false; }
-    // tqSense readouts: the next spec_begin also returns the next-token log-probs at these prompt positions (one prefill,
-    // the head only at those rows); ids[i]: the candidates read at pos[i]. false: the engine cannot (nothing is set).
-    virtual bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) { (void) pos, (void) ids; return false; }
-    // after that spec_begin: out[i][j] = log-softmax over the full vocabulary at pos[i], read at ids[i][j]
-    virtual bool readout_logprobs(std::vector<std::vector<double>> & out) { (void) out; return false; }
+    virtual Readouts * readouts() { return nullptr; }  // nullptr: not supported
+    virtual MemoryLoans * memory_loans() { return nullptr; }  // nullptr: nothing to lend
     // a base matrix (GGUF tensor name) as the engine holds it on the device, for a reader that shares it (WeightView)
     virtual bool weight_view(const std::string & name, WeightView & out) const { (void) name, (void) out; return false; }
     virtual void synchronize() = 0;
@@ -195,15 +227,7 @@ struct Engine {
     virtual uint32_t vocab() const = 0;
     virtual uint32_t eos() const = 0;
     virtual uint32_t context() const = 0;
-    virtual size_t kv_token_bytes() const { return 0; }  // KV bytes of one position, all slots (0: not a KV-store engine)
-    virtual size_t kv_host_bytes() const { return 0; }   // KV bytes in host memory (the --kv-host tail)
-    virtual size_t kv_device_bytes() const { return 0; } // KV bytes in device memory (pool pages incl. granule rounding)
-    virtual size_t kv_round_bytes() const { return 0; }  // most device memory a host tail rounds up (mapping granules)
-    // device bytes this load moved to host memory for the LM head (head true) / token embeddings (the fit's placement)
-    virtual size_t host_placed_bytes(bool head) const { (void)head; return 0; }
-    // device bytes the int8 LM head (head true) / token embeddings would free in host memory, where this load keeps them on
-    // the device (0: on host already, or unknown); the fit computes a measuring load's free memory from them
-    virtual size_t host_placeable_bytes(bool head) const { (void)head; return 0; }
+    virtual EngineMemory memory_report() const { return {}; }
     virtual bool kv_idle_pending() const { return false; }  // TqCache compaction work is waiting (call kv_idle_step when idle)
     virtual bool kv_idle_step() { return false; }           // compacts one old block; true while more is pending
 };
@@ -226,11 +250,16 @@ std::unique_ptr<Engine> make_nanbeige_engine(const std::string & path, const std
 // Muse family (GGUF arch muse-glimmer / muse-spark), src/models/muse/glimmer; BF16/FP16/TQT/FQ4/NVFP4 dense path, --np slots
 // embed_host: -1 = auto (RAM when VRAM is short on discrete cards), 0 = GPU VRAM, 1 = mapped host RAM
 bool is_muse_gguf(const std::string & path);
+struct MuseLoadOptions {
+    int qsa_from = 0;           // --qsa-from N: muse_qsa.hpp
+    bool tree = true;           // --no-tree: false
+    bool prompt_cache = false;  // --prompt-cache
+};
 std::unique_ptr<Engine> make_muse_engine(const std::string & path, const std::string & tokenizer, uint32_t context,
                                          const std::string & draft = {}, const std::string & kv_format = {},
                                          bool split_layers = false, const std::vector<uint32_t> & split_at = {},
                                          bool split_tp = false, int slots = 1, int embed_host = -1,
-                                         int qsa_from = 0);  // --qsa-from N: muse_qsa.hpp
+                                         const MuseLoadOptions & load = {});
 // tensor parallelism over linked boxes: world ranks, rank 0 at peer:port (rank 0 listens there for the others)
 struct TpConfig { int rank = 0, world = 1; std::string peer; int port = 29600; };
 // draft: a DFlash2 GGUF (-md); slots: --np; tp: tensor parallel over boxes (rank 0 serves, rank 1 runs glm-gpu --tp-rank 1)

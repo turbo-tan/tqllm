@@ -604,13 +604,19 @@ public:
     uint32_t eos() const override { return eos_; }
     uint32_t context() const override { return context_; }
     std::string kernels() const override { return "vulkan(" + dev_.name() + ", subgroup " + std::to_string(dev_.subgroup()) + ")"; }
-    size_t kv_token_bytes() const override {
+    size_t kv_token_bytes() const {
         size_t n = 0;
         for (const auto & L : L_) n += L.attention ? size_t(kv_heads_) * hd_ * 2 * 2 : 0;
         for (const auto & L : L_) n += L.qsa ? size_t(kQsaDim) * 4 / qratio_ : 0;  // indexer block keys
         return n;
     }
-    size_t kv_device_bytes() const override { return kv_token_bytes() * context_; }
+    size_t kv_device_bytes() const { return kv_token_bytes() * context_; }
+    EngineMemory memory_report() const override {
+        EngineMemory m;
+        m.kv_token = kv_token_bytes();
+        m.kv_device = kv_device_bytes();
+        return m;
+    }
     // the memory plan: KV + indexer keys per token, the per-context scratch (RoPE table, QSA scores), one expert slot level
     std::string memory_plan() const {
         const size_t per_expert = [&] { size_t n = 0; for (const auto & L : L_) n += L.slot_bytes; return n; }();

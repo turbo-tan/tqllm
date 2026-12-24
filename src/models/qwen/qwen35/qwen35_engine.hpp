@@ -99,7 +99,7 @@ MixStaging mix_staging(Basis basis, bool bf16_ba, bool quantized_model);
 namespace tqllm {
 namespace qwen35_detail {
 
-class Qwen35Engine final : public Engine {
+class Qwen35Engine final : public Engine, public ConversationStates, public Readouts {
 public:
     // `path`: a checkpoint directory (safetensors, BF16), a .gguf file (TQ3_4S / Q6_K / F32), or a mapped folder (exl3).
     // `tp` (--split layer): this process is one rank of a layer split; it loads and runs only its own layers
@@ -208,13 +208,16 @@ public:
     // ignore_eos: decode to max_tokens through end-of-sequence tokens (no token id is UINT32_MAX)
     void set_ignore_eos(bool on) override { stop_ = on ? UINT32_MAX : eos_; }
     uint32_t context() const override { return context_; }
-    size_t kv_token_bytes() const override { return size_t(nslots) * kv_pool_layers() * size_t(kv_row_bytes(true) + kv_row_bytes(false)); }
-    size_t kv_host_bytes() const override { return kv_pool ? kv_pool->bytes(KvTier::host) : 0; }
-    size_t kv_device_bytes() const override { return kv_pool ? kv_pool->bytes(KvTier::device) : 0; }
-    size_t host_placed_bytes(bool head) const override { return head ? placed_head_b : placed_embed_b; }
-    size_t host_placeable_bytes(bool head) const override { return head ? placeable_head_b : placeable_embed_b; }
+    EngineMemory memory_report() const override {
+        EngineMemory m;
+        m.kv_token = size_t(nslots) * kv_pool_layers() * size_t(kv_row_bytes(true) + kv_row_bytes(false));
+        if (kv_pool) m.kv_host = kv_pool->bytes(KvTier::host), m.kv_device = kv_pool->bytes(KvTier::device);
+        if (kv_mem) m.kv_round = size_t(nslots) * kv_pool_layers() * 2 * kv_mem->granule();
+        m.placed_head = placed_head_b, m.placed_embed = placed_embed_b;
+        m.placeable_head = placeable_head_b, m.placeable_embed = placeable_embed_b;
+        return m;
+    }
     size_t placed_head_b = 0, placed_embed_b = 0, placeable_head_b = 0, placeable_embed_b = 0;
-    size_t kv_round_bytes() const override { return kv_mem ? size_t(nslots) * kv_pool_layers() * 2 * kv_mem->granule() : 0; }
     // TqCache compaction: the next 8K block at cmp_pos is fully in host memory and there are enough recent queries
     bool kv_idle_pending() const override { return !opt.kv_compact_turn && cmp_pending(); }
     bool cmp_pending() const;
@@ -1037,6 +1040,7 @@ public:
     Buf ro_hid, ro_norm, ro_logits, ro_idx, ro_off, ro_val;
     size_t ro_hid_rows = 0, ro_idx_n = 0;
     static constexpr int kReadoutCols = 32;  // head columns per pass (ro_logits: kReadoutCols x vocab FP32)
+    Readouts * readouts() override { return this; }
     bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) override;
     bool readout_logprobs(std::vector<std::vector<double>> & out) override;
     // spec_begin: checks the readouts against the prompt, reserves the row buffer; the lowest position (P if none)
@@ -1804,6 +1808,7 @@ public:
     bool native_mtp() const override { return opt.native_mtp && mtp.present && !dfl.present; }  // MTP only (no -md)
     void select_slot(int s) override;
     // the slot's kept state (the prompt park's parts) as a conversation state blob, and back into a slot (qwen35_forward.cpp)
+    ConversationStates * conversation_states() override { return this; }
     std::unique_ptr<StateBlob> export_state(int slot) override;
     std::string import_state(int slot, const StateBlob & blob) override;
     std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) override;

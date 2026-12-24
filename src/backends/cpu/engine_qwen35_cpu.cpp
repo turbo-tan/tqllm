@@ -96,7 +96,7 @@ struct Qwen35PrefixSnap {
     std::vector<uint16_t> park_vc;
 };
 
-class CpuQwen35Engine final : public Engine {
+class CpuQwen35Engine final : public Engine, public Readouts {
 public:
     static constexpr int kChunk = 1024;
     static constexpr int kMaxDraft = 3;
@@ -321,9 +321,11 @@ public:
     std::string kernels() const override {
         return "cpu-simd(avx2-fma-f16c,tqvrm-split4,threads=" + std::to_string(pool_.threads()) + ")";
     }
-    size_t kv_token_bytes() const override {
-        return static_cast<size_t>(n_slots_) * static_cast<size_t>(n_attn_layers_) *
-               static_cast<size_t>(kv_heads_ * hd_) * 2u * sizeof(uint16_t);
+    EngineMemory memory_report() const override {
+        EngineMemory m;
+        m.kv_token = static_cast<size_t>(n_slots_) * static_cast<size_t>(n_attn_layers_) *
+                     static_cast<size_t>(kv_heads_ * hd_) * 2u * sizeof(uint16_t);
+        return m;
     }
 
     void select_slot(int s) override {
@@ -386,6 +388,7 @@ public:
         return publish_park_snap(sl, *best_snap);
     }
 
+    Readouts * readouts() override { return this; }
     bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) override {
         if (pos.size() != ids.size()) throw std::invalid_argument("readouts: pos/ids size mismatch");
         auto & sl = slots_state_[static_cast<size_t>(cur_slot_)];
