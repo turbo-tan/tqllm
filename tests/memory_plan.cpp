@@ -664,28 +664,30 @@ int main() {
         const size_t arena_dec = 160 * kMiB, drafter_b = 591 * kMiB;
         r_long.pool_headroom = multi_slot_pool_headroom(r_long.small_card, false, r_long.sequences, arena_dec, drafter_b, meas);
         const ContextKeep ck_long = context_keep(q4_ud, r_long);
-        const SlotPlan p_long = auto_slot_plan(q4_ud, r_long, 19139 * kMiB, slot_ud, meas);
+        const SlotPlan p_long = auto_slot_plan(q4_ud, r_long, 19963 * kMiB, slot_ud, meas);
         // Must reserve >= shared --context KV (1,304.5 MiB) + 3 extra slot states (306 MiB) + reserve (256) +
-        // working room (256) + pool headroom (1,159) = 3,281.5 MiB, sizing below 256 so banks stay steady at runtime.
+        // pool headroom (408 MiB) without double-counting already-allocated arena_decode + drafter_b, so all 256
+        // resident slots (16,640 MiB, leaving 3,243 MiB free) and batched DFlash2 + dflash draft head fit cleanly.
         check(p_long.keep >= ck_long.state + 3 * meas + ck_long.reserve + r_long.pool_headroom,
               "kv_unified 140K keeps shared context KV + multi-slot pool headroom (got " +
               std::to_string(p_long.keep / kMiB) + " MiB)");
-        check(p_long.slots > 230 && p_long.slots < 256,
-              "3090 UD-IQ4_XS 140K starts below 256 slots to avoid runtime bank shrink (got " +
+        check(p_long.slots == 256,
+              "3090 UD-IQ4_XS 140K keeps all 256 resident slots without losing DFlash2 fast head (got " +
               std::to_string(p_long.slots) + ")");
 
         // Short context (8192) keeps small KV (~76 MiB) and still fits all 256 experts (zero short-context loss).
         MemRun r_short = r_long;
         r_short.context = 8192;
-        const SlotPlan p_short = auto_slot_plan(q4_ud, r_short, 19139 * kMiB, slot_ud, meas);
+        const SlotPlan p_short = auto_slot_plan(q4_ud, r_short, 19963 * kMiB, slot_ud, meas);
         check(p_short.slots == 256,
               "3090 UD-IQ4_XS 8K keeps all 256 slots resident (got " + std::to_string(p_short.slots) + ")");
 
-        // Regression: pool_headroom already includes arena_decode + drafter_bytes, so DFlash2 post-bank check must
-        // strip pool_headroom before adding arena_decode + drafter_bytes (otherwise 3,305 MiB free drops DFlash2).
+        // Regression: pool_headroom must not double-count arena_decode + drafter_bytes into dropping DFlash2 or
+        // resident 256 slots when 3,243 MiB remain free after filling 256 banks.
         const size_t keep_dfl = dflash_check_keep_bytes(p_long.keep, r_long.pool_headroom);
-        check(keep_dfl < p_long.keep && keep_dfl + arena_dec + drafter_b <= 3305 * kMiB,
-              "3090 UD-IQ4_XS 140K keeps batched DFlash2 at 3,305 MiB free without double-counting pool_headroom");
+        check(keep_dfl < p_long.keep && keep_dfl + arena_dec + drafter_b <= 3243 * kMiB &&
+                  3243 * kMiB > keep_dfl + 768 * kMiB,
+              "3090 UD-IQ4_XS 140K keeps batched DFlash2 and draft head at 3,243 MiB free after 256 banks");
 
         // Regression: warm reuse of an already-allocated 129K slot (own_have=129121) only checks incremental growth,
         // so 627 MiB free does not shrink banks on warm TTFT probes.

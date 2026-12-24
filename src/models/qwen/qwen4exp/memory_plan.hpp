@@ -358,13 +358,14 @@ struct SlotPlan {
     bool adaptive = false;
 };
 
-// CUDA stream-ordered pool headroom on discrete multi-slot DFlash2 GPUs: steady-state multi-slot decode and
-// captured FullMultiGraphs grow the driver pool beyond warm-up in proportion to the decode arena, drafter weights,
-// and per-slot decode buffers. Deriving that headroom up front avoids oversizing banks and shrinking mid-request.
+// Extra stream-ordered CUDA pool headroom on discrete multi-slot DFlash2 GPUs beyond warm-up free VRAM:
+// arena_decode_bytes and drafter_bytes are already allocated before size_banks() measures free memory, so only
+// reserve per-slot decode/graph pool growth here to avoid double-counting them into dropping resident slots (256->255).
 inline size_t multi_slot_pool_headroom(bool small_card, bool unified_memory, size_t sequences,
                                        size_t arena_decode_bytes, size_t drafter_bytes, size_t seq_state_bytes) noexcept {
+    (void) arena_decode_bytes;
     if (small_card || unified_memory || sequences <= 1 || !drafter_bytes) return 0;
-    return arena_decode_bytes + drafter_bytes + sequences * seq_state_bytes;
+    return sequences * seq_state_bytes;
 }
 
 // Keep budget without pool_headroom so batched_dflash_fits_after_banks does not double-count arena_decode and drafter.
