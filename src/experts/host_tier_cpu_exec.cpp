@@ -1004,14 +1004,12 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
                     try {
                         if (!job.x_f16 || job.n_tokens <= 0)
                             throw std::invalid_argument("HostTierCpuExec: null input in start_async_f16");
-                        const size_t need = size_t(job.n_tokens) * size_t(H_);
-                        if (async_x_f32_.size() < need) async_x_f32_.resize(need);
-                        std::vector<uint8_t> seen(size_t(job.n_tokens), 0u);
+                        std::vector<int> tok_remap(size_t(job.n_tokens), -1);
                         std::vector<uint8_t> seen_row(job.asgs.size(), 0u);
                         bool sparse_out = false;
                         std::vector<int> used_toks;
                         used_toks.reserve(std::min<size_t>(size_t(job.n_tokens), job.asgs.size()));
-                        for (const auto & a : job.asgs) {
+                        for (auto & a : job.asgs) {
                             if (a.token < 0 || a.token >= job.n_tokens || a.out_row < 0)
                                 throw std::invalid_argument("HostTierCpuExec: invalid assignment in start_async_f16");
                             if (size_t(a.out_row) < seen_row.size()) {
@@ -1021,10 +1019,13 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
                             } else {
                                 sparse_out = true;
                             }
-                            if (!seen[size_t(a.token)]) {
-                                seen[size_t(a.token)] = 1u;
+                            int mapped = tok_remap[size_t(a.token)];
+                            if (mapped < 0) {
+                                mapped = int(used_toks.size());
+                                tok_remap[size_t(a.token)] = mapped;
                                 used_toks.push_back(a.token);
                             }
+                            a.token = mapped;
                         }
                         if (sparse_out) {
                             std::vector<int> rows;
@@ -1034,15 +1035,19 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
                             if (std::adjacent_find(rows.begin(), rows.end()) != rows.end())
                                 throw std::invalid_argument("HostTierCpuExec: duplicate out_row in start_async_f16");
                         }
+                        // Compact active rows into [0..n_used) so async_x_f32_ and format-specific per-token
+                        // quantization caches (e.g. kq_x_) stay bounded by <= job.asgs.size() even on W = 32K.
                         const int n_used = int(used_toks.size());
+                        const size_t need = size_t(n_used) * size_t(H_);
+                        if (async_x_f32_.size() < need) async_x_f32_.resize(need);
                         const int rows_per_item = std::max(1, (n_used + threads_ * 4 - 1) / (threads_ * 4));
                         const int n_items = (n_used + rows_per_item - 1) / rows_per_item;
                         dispatch_stage(n_items, [&](int item) {
                             const int b0 = item * rows_per_item;
                             const int b1 = std::min(n_used, b0 + rows_per_item);
                             for (int bi = b0; bi < b1; ++bi) {
-                                const size_t t = size_t(used_toks[size_t(bi)]);
-                                f16_to_f32(job.x_f16 + t * size_t(H_), async_x_f32_.data() + t * size_t(H_), size_t(H_));
+                                const size_t src_t = size_t(used_toks[size_t(bi)]);
+                                f16_to_f32(job.x_f16 + src_t * size_t(H_), async_x_f32_.data() + size_t(bi) * size_t(H_), size_t(H_));
                             }
                         });
                         const float * x_ptr = async_x_f32_.data();
@@ -1063,7 +1068,7 @@ void HostTierCpuExec::start_async_f16(const HostTierCpuLayerDesc & desc, const u
                                          });
                         const auto waves = host_tier_plan_async_waves(job.asgs.data(), job.asgs.size(), wave_cap, kMaxTokens);
                         for (const auto & [w0, w1] : waves) {
-                            run_impl(job.desc, x_ptr, job.n_tokens, job.asgs.data() + w0, int(w1 - w0), job.out_bf16);
+                            run_impl(job.desc, x_ptr, n_used, job.asgs.data() + w0, int(w1 - w0), job.out_bf16);
                         }
                     } catch (...) {
                         err = std::current_exception();

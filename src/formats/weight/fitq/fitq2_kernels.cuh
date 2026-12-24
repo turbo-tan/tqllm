@@ -1,17 +1,22 @@
 #pragma once
 
+#include "common.cuh"
 #include "fitq2.hpp"
 #include "fitq_kernels.cuh"
 
 namespace tqllm::fitq {
 
-// Apply 4 consecutive sign bits starting at a 4-aligned index with a single byte load.
-__device__ __forceinline__ void v2_apply_signs4(float (&v)[4], const uint8_t * __restrict__ signs, int idx0) {
-    const uint32_t nib = (uint32_t(__ldg(signs + (idx0 >> 3))) >> (idx0 & 4)) & 0x0Fu;
+__device__ __forceinline__ void v2_apply_sign_nib(float (&v)[4], uint32_t nib) {
     if (nib & 1u) v[0] = -v[0];
     if (nib & 2u) v[1] = -v[1];
     if (nib & 4u) v[2] = -v[2];
     if (nib & 8u) v[3] = -v[3];
+}
+
+// Apply 4 consecutive sign bits starting at a 4-aligned index with a single byte load.
+__device__ __forceinline__ void v2_apply_signs4(float (&v)[4], const uint8_t * __restrict__ signs, int idx0) {
+    const uint32_t nib = (uint32_t(__ldg(signs + (idx0 >> 3))) >> (idx0 & 4)) & 0x0Fu;
+    v2_apply_sign_nib(v, nib);
 }
 
 // Fold one completed 128-element signed int32 dot pair (row g, row g+8) into FP32 using
@@ -267,6 +272,235 @@ __device__ __forceinline__ void v2_transpose_acc32_to_smem(
         }
     }
     __syncthreads();
+}
+
+// Cooperative 128-column x 128-row prefill SMEM layout and Block-128 MMA loop (512 threads = 16 warps):
+//   - Weight decode: each of the 16 warps decodes 1 of the 16 (8 row-tiles x 2 K-halves) 16x16 tiles for
+//     all 4 s-steps into bank-conflict-free SMEM w[4][8][2][32] (16 KiB), cutting decode ALU and weight
+//     HBM/L2 traffic 4x vs 32-col with only 2 __syncthreads() per 128-block.
+//   - Activation staging: XOR-swizzled act.q[128][32] (16 KiB, 0 bank conflicts, 0 padding) uses
+//     cp.async.cg.shared.global on sm_80+ to stream activations directly into SMEM in parallel with
+//     weight decode (zero staging registers, 33 KiB total SMEM -> preserves 64 KiB L1 carveout).
+//   - Branchless inner loop: out-of-bounds columns are zero-filled on staging; warp-uniform col_base < count
+//     skips idle column-groups on partial tiles.
+//   - Epilogue: reuses the exact same 33 KiB static SMEM union in two 64-column passes (16 warps active).
+//   - Exact same Block-128 accumulation order as v2_mma32_smem_loop (100% bit-exact).
+constexpr int kV2Prefill128Cols = 128;
+
+struct V2Prefill128ActStage {
+    __align__(16) uint32_t q[kV2Prefill128Cols * 32];  // 16,384 B (XOR-swizzled: 0 bank conflicts, 0 padding)
+    __align__(16) float step[kV2Prefill128Cols];       //    512 B
+    __align__(16) int qsum[kV2Prefill128Cols];         //    512 B
+};
+
+struct V2Prefill128Pipeline {
+    V2Prefill128ActStage act;                          // 17,408 B
+    __align__(16) uint2 w[4][8][2][32];                // 16,384 B (4 s-steps x 8 row-tiles x 2 K-halves x 32 lanes)
+};  // 33,792 B (33.0 KiB)
+
+union V2Prefill128Smem {
+    V2Prefill128Pipeline pipe;                         // 33,792 B
+    __align__(16) float dots[64 * kV2PrefillSmemStride];  // 33,792 B (2 epilogue passes of 64 cols)
+};
+
+template<int Code, class RowMap>
+__device__ __forceinline__ void v2_mma128_smem_loop(
+    const Mat & m, const A8Act & act, const RowMap & row_map, int count,
+    int block_row0, uint32_t warp, uint32_t lane, V2Prefill128Smem & smem, float (&acc)[2][4][4]) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800 || TQLLM_SM70_PATH
+    (void)m; (void)act; (void)row_map; (void)count; (void)block_row0;
+    (void)warp; (void)lane; (void)smem; (void)acc;
+    tqllm_dev::sm70::no_tensor_mma();
+#else
+    constexpr uint32_t tw = uint32_t(fitq_tile_words(Code));
+    constexpr float kCentreShift = fitq_code_centre(uint8_t(Code)) - 128.f;
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const int nb = m.cols >> 7;
+    const int words = m.cols >> 2;
+    const uint32_t nt = uint32_t(m.rows) >> 4;
+    const uint32_t dec_rt = warp >> 1;
+    const uint32_t dec_half = warp & 1u;
+    const uint32_t dec_row_tile = (uint32_t(block_row0) >> 4) + dec_rt;
+    const uint32_t rt0 = (warp >> 2) << 1;
+    const int col_base = int(warp & 3u) << 5;
+    const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
+    const auto * x_base = reinterpret_cast<const uint32_t *>(act.q);
+    const bool q_aligned16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0u;
+    const int c0_vec = int(threadIdx.x) >> 3;
+    const int v4 = int(threadIdx.x) & 7;
+    const WarpTileDecoder<Code> dec(lane);
+
+    // Single SMEM base pointer for ldmatrix.x4 loading 8-col x 32-int8 B-tiles (2 ldsm per s-step).
+    const uint32_t ld_r = lane & 7u;
+    const uint32_t ld_h = (lane >> 3) & 1u;
+    const uint32_t * const ld_base =
+        smem.pipe.act.q + ((col_base + int((lane >> 4) << 3) + int(ld_r)) << 5);
+
+    for (int b = 0; b < nb; ++b) {
+        // 1. Issue cp.async loads for q, step, and qsum BEFORE weight decode so all activation DMAs overlap decode_tile.
+        const uint32_t * x_blk = x_base + size_t(b << 5);
+        if (q_aligned16) {
+            const int c1_vec = c0_vec + 64;
+            const bool ok0 = c0_vec < count;
+            const bool ok1 = c1_vec < count;
+            const uint32_t r0_idx = ok0 ? uint32_t(row_map(c0_vec)) : 0u;
+            const uint32_t r1_idx = ok1 ? uint32_t(row_map(c1_vec)) : 0u;
+            const uint32_t * p0 = x_blk + size_t(r0_idx) * uint32_t(words) + (v4 << 2);
+            const uint32_t * p1 = x_blk + size_t(r1_idx) * uint32_t(words) + (v4 << 2);
+            tqllm_dev::cp_async_cg16(smem.pipe.act.q + (c0_vec << 5) + ((v4 ^ (c0_vec & 7)) << 2), p0, ok0 ? 16 : 0);
+            tqllm_dev::cp_async_cg16(smem.pipe.act.q + (c1_vec << 5) + ((v4 ^ (c1_vec & 7)) << 2), p1, ok1 ? 16 : 0);
+        } else {
+            #pragma unroll 1
+            for (int c = int(warp); c < kV2Prefill128Cols; c += 16) {
+                smem.pipe.act.q[(c << 5) + ((g ^ uint32_t(c & 7)) << 2) + t] =
+                    (c < count) ? __ldg(x_blk + size_t(row_map(c)) * size_t(words) + lane) : 0u;
+            }
+        }
+        if (int(threadIdx.x) < kV2Prefill128Cols) {
+            const int c = int(threadIdx.x);
+            if (c < count) {
+                const size_t sidx = size_t(row_map(c)) * size_t(nb) + size_t(b);
+                tqllm_dev::cp_async_ca4(&smem.pipe.act.step[c], act.amax + sidx);
+                tqllm_dev::cp_async_ca4(&smem.pipe.act.qsum[c], act.sum + sidx);
+            } else {
+                smem.pipe.act.step[c] = 0.f;
+                smem.pipe.act.qsum[c] = 0;
+            }
+        }
+        tqllm_dev::cp_async_commit();
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint32_t kt = uint32_t((b << 3) + (s << 1)) + dec_half;
+            uint32_t q_lo, q_hi;
+            dec.decode_tile(w_base + (size_t(kt) * nt + dec_row_tile) * tw, lane, q_lo, q_hi);
+            smem.pipe.w[s][dec_rt][dec_half][lane] = make_uint2(q_lo, q_hi);
+        }
+        tqllm_dev::cp_async_wait<0>();
+        __syncthreads();
+
+        // 2. Branchless MMA: 2x ldmatrix.x4 per s-step shared across both row-tiles + shared step/qsum fold.
+        if (col_base < count) {
+            int dot[2][4][4] = {};
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const uint32_t s_off = ((uint32_t(s << 1) | ld_h) ^ ld_r) << 2;
+                uint32_t b01[4], b23[4];
+                tqllm_dev::ldsm<4, false>(b01, ld_base + s_off);
+                tqllm_dev::ldsm<4, false>(b23, ld_base + 512u + s_off);
+                #pragma unroll
+                for (int ri = 0; ri < 2; ++ri) {
+                    const uint2 w_lo = smem.pipe.w[s][rt0 + uint32_t(ri)][0][lane];
+                    const uint2 w_hi = smem.pipe.w[s][rt0 + uint32_t(ri)][1][lane];
+                    fitq_mma_s8(dot[ri][0], w_lo.x, w_lo.y, w_hi.x, w_hi.y, b01[0], b01[1]);
+                    fitq_mma_s8(dot[ri][1], w_lo.x, w_lo.y, w_hi.x, w_hi.y, b01[2], b01[3]);
+                    fitq_mma_s8(dot[ri][2], w_lo.x, w_lo.y, w_hi.x, w_hi.y, b23[0], b23[1]);
+                    fitq_mma_s8(dot[ri][3], w_lo.x, w_lo.y, w_hi.x, w_hi.y, b23[2], b23[3]);
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int ce = col_base + (j << 3) + int(2u * t);
+                const float2 step2 = *reinterpret_cast<const float2 *>(&smem.pipe.act.step[ce]);
+                const int2 qsum2 = *reinterpret_cast<const int2 *>(&smem.pipe.act.qsum[ce]);
+                const float ct0 = __fmul_rn(kCentreShift, float(qsum2.x));
+                const float ct1 = __fmul_rn(kCentreShift, float(qsum2.y));
+                #pragma unroll
+                for (int ri = 0; ri < 2; ++ri) {
+                    acc[ri][j][0] = __fadd_rn(acc[ri][j][0], __fmul_rn(__fsub_rn(float(dot[ri][j][0]), ct0), step2.x));
+                    acc[ri][j][2] = __fadd_rn(acc[ri][j][2], __fmul_rn(__fsub_rn(float(dot[ri][j][2]), ct0), step2.x));
+                    acc[ri][j][1] = __fadd_rn(acc[ri][j][1], __fmul_rn(__fsub_rn(float(dot[ri][j][1]), ct1), step2.y));
+                    acc[ri][j][3] = __fadd_rn(acc[ri][j][3], __fmul_rn(__fsub_rn(float(dot[ri][j][3]), ct1), step2.y));
+                }
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
+struct V2DenseStore4 {
+    void * out;
+    int token0, rows;
+    A8OutMode mode;
+    __device__ __forceinline__ void operator()(int c, int r0, const float (&v)[4]) const {
+        v2_store_dense_out4(out, size_t(token0 + c) * size_t(rows) + size_t(r0), v, mode);
+    }
+};
+
+struct V2ExpertStore4 {
+    void * values;
+    const int * assignments;
+    int rows;
+    bool bf16;
+    __device__ __forceinline__ void operator()(int c, int r0, const float (&v)[4]) const {
+        v2_store_vec4(values, size_t(assignments[c]) * size_t(rows) + size_t(r0), v, bf16);
+    }
+};
+
+template<class StoreCol>
+__device__ __forceinline__ void v2_epilogue128_from_acc(
+    const FitqSlot & h, const float * __restrict__ scales, int block_row0,
+    const float (&acc)[2][4][4], int count, uint32_t warp, uint32_t lane,
+    V2Prefill128Smem & smem, const StoreCol & store_col) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800 || TQLLM_SM70_PATH
+    (void)h; (void)scales; (void)block_row0; (void)acc; (void)count;
+    (void)warp; (void)lane; (void)smem; (void)store_col;
+    tqllm_dev::sm70::no_tensor_mma();
+#else
+    const uint32_t rw = warp >> 2;
+    const uint32_t cw = warp & 3u;
+    const uint32_t rt0 = rw << 1;
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const bool has_rot_out = h.rot_out_log2 != 0u;
+    const float gain = has_rot_out ? kV2Gain128 : 1.f;
+    const int r0 = block_row0 + (int(lane) << 2);
+
+    for (int hp = 0; hp < 2; ++hp) {
+        const int col_start = hp << 6;
+        if (col_start >= count) break;
+        const int pass_cols = min(64, count - col_start);
+        if (int(cw >> 1) == hp) {
+            const int c_off = int(cw & 1u) << 5;
+            #pragma unroll
+            for (int ri = 0; ri < 2; ++ri) {
+                const int local_r = int(rt0 + ri) * 16 + int(g);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int c_local = c_off + (j << 3) + int(2u * t);
+                    float * dest = smem.dots + c_local * kV2PrefillSmemStride + local_r;
+                    dest[0] = acc[ri][j][0];
+                    dest[8] = acc[ri][j][2];
+                    dest[kV2PrefillSmemStride] = acc[ri][j][1];
+                    dest[kV2PrefillSmemStride + 8] = acc[ri][j][3];
+                }
+            }
+        }
+        __syncthreads();
+        const float4 sc = *reinterpret_cast<const float4 *>(scales + r0);
+        const float unit = h.unit;
+        const float4 sc_eff = make_float4(
+            __fmul_rn(__fmul_rn(unit, sc.x), gain), __fmul_rn(__fmul_rn(unit, sc.y), gain),
+            __fmul_rn(__fmul_rn(unit, sc.z), gain), __fmul_rn(__fmul_rn(unit, sc.w), gain));
+        const uint32_t out_nib = has_rot_out
+            ? ((uint32_t(__ldg(out_signs(h) + (r0 >> 3))) >> (r0 & 4)) & 0x0Fu)
+            : 0u;
+        for (int c_local = int(warp); c_local < pass_cols; c_local += 16) {
+            const int c = col_start + c_local;
+            const float4 d4 = *reinterpret_cast<const float4 *>(
+                smem.dots + c_local * kV2PrefillSmemStride + (int(lane) << 2));
+            float v[4] = {
+                __fmul_rn(d4.x, sc_eff.x), __fmul_rn(d4.y, sc_eff.y),
+                __fmul_rn(d4.z, sc_eff.z), __fmul_rn(d4.w, sc_eff.w),
+            };
+            if (has_rot_out) {
+                fwht_warp_128(v[0], v[1], v[2], v[3], int(lane));
+                v2_apply_sign_nib(v, out_nib);
+            }
+            store_col(c, r0, v);
+        }
+        if (hp == 0 && count > 64) __syncthreads();
+    }
+#endif
 }
 
 } // namespace tqllm::fitq

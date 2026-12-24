@@ -716,7 +716,31 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
                       "FITQ2 >512 async matches solo 1t ref within <= 1 BF16 ULP");
             }
         }
-        std::printf("  shared in_signs + wide-K + ne=17/20 fused/tail + >512 async single-wave: deterministic & <=1 ULP OK\n");
+        // Sparse-token start_async_f16 compaction (W=2048 with only 4 active token IDs across 5 experts,
+        // duplicate token refs, and non-contiguous out_row ordering): exact bitwise match vs synchronous run().
+        {
+            constexpr int NT_SP = 2048;
+            std::vector<uint16_t> xf_sp(size_t(NT_SP) * size_t(H2));
+            for (size_t i = 0; i < xf_sp.size(); ++i) xf_sp[i] = f32_to_fp16(xd2(rng2));
+            std::vector<float> xr_sp(xf_sp.size());
+            HostTierCpuExec::f16_to_f32(xf_sp.data(), xr_sp.data(), xf_sp.size());
+            const int sparse_toks[4] = {3, 517, 1029, 2047};
+            std::vector<HostTierCpuAssignment> asgs_sp;
+            for (int e = 0; e < 5; ++e) {
+                for (int k = 0; k < 3; ++k) {
+                    const int tok = sparse_toks[(e + k) & 3];
+                    const int out_row = (14 - int(asgs_sp.size()));  // reversed out_row order
+                    asgs_sp.push_back({tok, out_row, e, exps2[size_t(e)].data()});
+                }
+            }
+            std::vector<uint16_t> y_sp_sync(asgs_sp.size() * size_t(H2), 0x1234u);
+            std::vector<uint16_t> y_sp_async(asgs_sp.size() * size_t(H2), 0x5678u);
+            e16.run(d2, xr_sp.data(), NT_SP, asgs_sp.data(), int(asgs_sp.size()), y_sp_sync.data());
+            e16.start_async_f16(d2, xf_sp.data(), NT_SP, asgs_sp, y_sp_async.data());
+            check(e16.wait_async() >= 0.0, "sparse-token start_async_f16 completes");
+            check(y_sp_async == y_sp_sync, "sparse-token start_async_f16 compaction matches sync run bitwise");
+        }
+        std::printf("  shared in_signs + wide-K + ne=17/20 fused/tail + >512/sparse async: deterministic & <=1 ULP OK\n");
     }
 }
 
