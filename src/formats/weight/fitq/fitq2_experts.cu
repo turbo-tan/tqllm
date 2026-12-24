@@ -477,7 +477,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_expert_prefill_k(
     const uint32_t lane = uint32_t(threadIdx.x) & 31u;
     const uint32_t warp = uint32_t(threadIdx.x) >> 5;
     const int rb = row0 + int(warp) * 16;
-    auto map_in = [&](int c) { return inputs[c]; };
+    const V2ArrayRowMap map_in{inputs};
 
     float acc[kV2ExpertTile / 8][4] = {};
     switch (hp->code) {

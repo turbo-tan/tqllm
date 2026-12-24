@@ -143,9 +143,50 @@ union V2PrefillSmem {
     __align__(16) float dots[kV2PrefillCols * kV2PrefillSmemStride];  // 16,896 B
 };
 
+struct V2OffsetRowMap {
+    int base;
+    __device__ __forceinline__ int operator()(int c) const { return base + c; }
+};
+
+struct V2ArrayRowMap {
+    const int * rows;
+    __device__ __forceinline__ int operator()(int c) const { return rows[c]; }
+};
+
+template<class RowMap>
+__device__ __forceinline__ void v2_stage_prefill32_block(
+    const A8Act & act, const uint32_t * __restrict__ x_base, bool q_aligned16,
+    int words, int nb, const RowMap & row_map, int count,
+    uint32_t warp, uint32_t lane, int b, V2PrefillActStage & st) {
+    const uint32_t * x_blk = x_base + size_t(b << 5);
+    const int c_vec = int(threadIdx.x) >> 3;
+    const int v4 = int(threadIdx.x) & 7;
+    if (q_aligned16) {
+        if (c_vec < count) {
+            *reinterpret_cast<uint4 *>(&st.q[c_vec][v4 << 2]) =
+                __ldg(reinterpret_cast<const uint4 *>(x_blk + size_t(row_map(c_vec)) * size_t(words) + (v4 << 2)));
+        }
+    } else {
+        #pragma unroll
+        for (int c = int(warp); c < count; c += 8) {
+            st.q[c][lane] = __ldg(x_blk + size_t(row_map(c)) * size_t(words) + lane);
+        }
+    }
+    if (int(threadIdx.x) < kV2PrefillCols) {
+        if (int(threadIdx.x) < count) {
+            const size_t sidx = size_t(row_map(int(threadIdx.x))) * size_t(nb) + size_t(b);
+            st.step[threadIdx.x] = __ldg(act.amax + sidx);
+            st.qsum[threadIdx.x] = __ldg(act.sum + sidx);
+        } else {
+            st.step[threadIdx.x] = 0.f;
+            st.qsum[threadIdx.x] = 0;
+        }
+    }
+}
+
 template<int Code, class RowMap>
 __device__ __forceinline__ void v2_mma32_smem_loop(
-    const Mat & m, const A8Act & act, RowMap && row_map, int count,
+    const Mat & m, const A8Act & act, const RowMap & row_map, int count,
     int rb, uint32_t warp, uint32_t lane, V2PrefillSmem & smem, float (&acc)[kV2PrefillCols / 8][4]) {
     constexpr uint32_t tw = uint32_t(fitq_tile_words(Code));
     constexpr float kCentreShift = fitq_code_centre(uint8_t(Code)) - 128.f;
@@ -158,41 +199,17 @@ __device__ __forceinline__ void v2_mma32_smem_loop(
     const uint32_t * w_base = static_cast<const uint32_t *>(m.p);
     const auto * x_base = reinterpret_cast<const uint32_t *>(act.q);
     const bool q_aligned16 = (reinterpret_cast<uintptr_t>(act.q) & 15u) == 0u;
-    const int c_vec = int(threadIdx.x) >> 3;
-    const int v4 = int(threadIdx.x) & 7;
 
-    auto stage_block = [&](int b, V2PrefillActStage & st) __attribute__((always_inline)) {
-        const uint32_t * x_blk = x_base + size_t(b << 5);
-        if (q_aligned16) {
-            if (c_vec < count) {
-                *reinterpret_cast<uint4 *>(&st.q[c_vec][v4 << 2]) =
-                    __ldg(reinterpret_cast<const uint4 *>(x_blk + size_t(row_map(c_vec)) * size_t(words) + (v4 << 2)));
-            }
-        } else {
-            #pragma unroll
-            for (int c = int(warp); c < count; c += 8) {
-                st.q[c][lane] = __ldg(x_blk + size_t(row_map(c)) * size_t(words) + lane);
-            }
-        }
-        if (int(threadIdx.x) < kV2PrefillCols) {
-            if (int(threadIdx.x) < count) {
-                const size_t sidx = size_t(row_map(int(threadIdx.x))) * size_t(nb) + size_t(b);
-                st.step[threadIdx.x] = __ldg(act.amax + sidx);
-                st.qsum[threadIdx.x] = __ldg(act.sum + sidx);
-            } else {
-                st.step[threadIdx.x] = 0.f;
-                st.qsum[threadIdx.x] = 0;
-            }
-        }
-    };
-
-    stage_block(0, smem.act[0]);
+    v2_stage_prefill32_block(act, x_base, q_aligned16, words, nb, row_map, count, warp, lane, 0, smem.act[0]);
     __syncthreads();
 
     const WarpTileDecoder<Code> dec(lane);
     for (int b = 0; b < nb; ++b) {
         const V2PrefillActStage & cur = smem.act[b & 1];
-        if (b + 1 < nb) stage_block(b + 1, smem.act[(b + 1) & 1]);
+        if (b + 1 < nb) {
+            v2_stage_prefill32_block(
+                act, x_base, q_aligned16, words, nb, row_map, count, warp, lane, b + 1, smem.act[(b + 1) & 1]);
+        }
 
         int dot[kV2PrefillCols / 8][4] = {};
         #pragma unroll 1

@@ -82,7 +82,7 @@ __global__ void __launch_bounds__(256, 4) fitq2_mma32_fused_k(
     __shared__ V2PrefillSmem smem;
     float acc[kV2PrefillCols / 8][4] = {};
     v2_mma32_smem_loop<Code>(
-        m, act, [token0](int c) { return token0 + c; }, tok_count,
+        m, act, V2OffsetRowMap{token0}, tok_count,
         block_row0 + int(warp) * 16, warp, lane, smem, acc);
     v2_transpose_acc32_to_smem(acc, tok_count, warp, lane, smem);
 
