@@ -13,12 +13,22 @@
 #define TQ_ON false
 #endif
 #endif
-struct tq_u4h_desc { const uint8_t * rec; int nbq; int nb32; int tiled; };  // nbq: blocks of qk per row
+struct tq_u4h_desc { const uint8_t * rec; int nbq; int nb32; int tiled; const uint8_t * up_rec; const char * up_x; int pair_rows; };  // nbq: blocks of qk per row
 static __constant__ tq_u4h_desc tq_u4h;
 // tqLLM's IQ4 banks hold natural nibble order (byte j = weights 2j, 2j + 1); GGUF's int q of a 32-block holds weights 4q..4q+3
 // in its low and 16+4q..16+4q+3 in its high nibbles. This builds GGUF's int q from the block's halfwords q and 4 + q.
 static __device__ __forceinline__ int tq_iq4_gguf_int(const uint8_t * blk, int q) {
-    const uint32_t lo = __ldg((const unsigned short *) blk + q), hi = __ldg((const unsigned short *) blk + 4 + q);
+    uint32_t lo, hi;
+    if ((reinterpret_cast<uintptr_t>(blk) & 15) == 0) {
+        const uint4 v4 = __ldg(reinterpret_cast<const uint4 *>(blk));
+        const uint32_t wlo = (q < 2) ? v4.x : v4.y;
+        const uint32_t whi = (q < 2) ? v4.z : v4.w;
+        lo = (q & 1) ? (wlo >> 16) : (wlo & 0xFFFFu);
+        hi = (q & 1) ? (whi >> 16) : (whi & 0xFFFFu);
+    } else {
+        lo = __ldg((const unsigned short *) blk + q);
+        hi = __ldg((const unsigned short *) blk + 4 + q);
+    }
     auto spread = [](uint32_t v) { return (v & 0xFu) | ((v & 0xF0u) << 4) | ((v & 0xF00u) << 8) | ((v & 0xF000u) << 12); };
     return int(spread(lo) | (spread(hi) << 4));
 }
@@ -1721,8 +1731,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         int aux_q4;
         if constexpr (TQ_ON) {  // tqLLM bank: 16 B natural nibbles per 32 weights
-            const int r = tq_r0 + i, sb = tq_sb;
-            aux_q4 = tq_iq4_gguf_int((const uint8_t *) x + tq_u4h_block_off(r, 8*sb + kqsx/4, 16), kqsx % 4);
+            const bool is_up = tq_u4h.pair_rows > 0 && i >= tq_u4h.pair_rows;
+            const int r = tq_r0 + (is_up ? i - tq_u4h.pair_rows : i), sb = tq_sb;
+            const uint8_t * xp = reinterpret_cast<const uint8_t *>(is_up ? tq_u4h.up_x : x);
+            aux_q4 = tq_iq4_gguf_int(xp + tq_u4h_block_off(r, 8*sb + kqsx/4, 16), kqsx % 4);
         } else {
             const block_iq4_xs * bxi = (const block_iq4_xs *) x + kbx0 + i*stride;
             aux_q4 = get_int_b4(bxi->qs, kqsx);
@@ -1750,8 +1762,10 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq4_xs * bxi = (const block_iq4_xs *) x + kbx0 + i*stride;
         if constexpr (TQ_ON) {  // the 8-byte record per 256 is the GGUF block head: d, scales_h, scales_l[4]
-            const int r = tq_r0 + i, sb = tq_sb;
-            bxi = (const block_iq4_xs *) (tq_u4h.rec + ((int64_t) r*tq_u4h.nbq + sb)*8);
+            const bool is_up = tq_u4h.pair_rows > 0 && i >= tq_u4h.pair_rows;
+            const int r = tq_r0 + (is_up ? i - tq_u4h.pair_rows : i), sb = tq_sb;
+            const uint8_t * recp = is_up ? tq_u4h.up_rec : tq_u4h.rec;
+            bxi = (const block_iq4_xs *) (recp + ((int64_t) r*tq_u4h.nbq + sb)*8);
         }
 
         const float d = __half2float(bxi->d);

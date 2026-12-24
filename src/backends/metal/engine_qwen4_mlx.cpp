@@ -259,6 +259,14 @@ public:
         : model_(model, int(context)) {
         model_.set_exact(options.exact);
         model_.qsa_from(options.qsa_from);
+        const std::string kv_req = options.kv_format();
+        if (tqllm::debug_on("q4_kv_int8") || kv_req == "q8/q8" || kv_req == "q8" || kv_req == "int8" || kv_req == "qsa-q8") {
+            kv_forced_ = mlx_backend::KvTier::Int8;
+            model_.kv_format(mlx_backend::KvTier::Int8);
+        } else if (!options.kv.empty() || !options.cache_k.empty() || !options.cache_v.empty()) {
+            kv_forced_ = mlx_backend::KvTier::Bf16;
+            model_.kv_format(mlx_backend::KvTier::Bf16);
+        }
         if (!options.draft_model.empty()) {
             if (mlx_backend::Qwen4DFlash2::is_drafter_folder(options.draft_model)) {
                 dflash_ = std::make_unique<mlx_backend::Qwen4DFlash2>(options.draft_model, model_);
@@ -460,6 +468,19 @@ private:
             model_.reset();
             if (dflash_) dflash_->reset();
             if (prompt.size() > 8192 || last_kv_need_ > need_kv * 2) model_.release_kv();
+            if (!kv_forced_) {
+                const auto plan = model_.plan_kv_format(int(prompt.size()), int(count_), int(prefill_chunk_rows()), 0);
+                const auto tier = plan.tier == mlx_backend::KvTier::Trellis ? mlx_backend::KvTier::Int8 : plan.tier;
+                if (tier != model_.kv_format()) {
+                    model_.release_kv();
+                    model_.kv_format(tier);
+                }
+                if (tier != mlx_backend::KvTier::Bf16) {
+                    std::fprintf(stderr, "tqserve: KV format %s for %zu prompt + %u new tokens (in use %.1f GB, usable working set %.1f GB)\n",
+                                 mlx_backend::kv_tier_name(tier), prompt.size(), count_, mx::get_active_memory() / 1e9,
+                                 model_.kv_budget(int(prefill_chunk_rows())).working_set / 1e9);
+                }
+            }
         }
         last_kv_need_ = need_kv;
         model_.reserve_kv(int(need_kv));
@@ -741,6 +762,7 @@ private:
     float temperature_ = 0.f, top_p_ = 1.f, mtp_tau_ = 0.f;
     int top_k_ = 0, depth_ = 0;
     bool done_ = true, ignore_eos_ = false, mtp_active_ = false, dflash_active_ = false;
+    std::optional<mlx_backend::KvTier> kv_forced_;
 };
 
 }  // namespace

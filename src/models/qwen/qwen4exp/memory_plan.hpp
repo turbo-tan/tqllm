@@ -227,6 +227,7 @@ struct MemRun {
     int manifest_drafts = 3;
     bool dflash = false;         // DFlash2 drafter loaded: reserve lazy verify / head buffer room on small cards
     bool kv_unified = false;     // --kv-unified: slots share one context budget; reserve stays 256 MiB and keep_state uses measured state
+    size_t pool_headroom = 0;    // extra CUDA driver pool / multi-slot graph headroom beyond warm-up free VRAM
 };
 
 struct ContextKeep { size_t state = 0, reserve = 0; };
@@ -263,6 +264,13 @@ inline size_t sequence_kv_bytes(const MemShape & s, int context, int ratio = 4) 
     return size_t(std::max(0, s.attention_layers)) * (ctx * kv_row + idx_bytes);
 }
 
+inline size_t sequence_kv_grow_bytes(const MemShape & s, size_t have_tokens, size_t need_tokens) {
+    if (need_tokens <= have_tokens) return 0;
+    const size_t want = sequence_kv_bytes(s, int(need_tokens));
+    const size_t have = have_tokens ? sequence_kv_bytes(s, int(have_tokens)) : 0;
+    return want > have ? want - have : 0;
+}
+
 // The state counted per sequence in the slots=auto keep: several sequences without the prompt cache keep what one short
 // sequence measured (a request's K/V is sized by the request: a request that starts short of room shrinks the banks
 // first, request_shrink_bytes); otherwise the full-context estimate, or the measurement when it is larger.
@@ -291,11 +299,14 @@ inline size_t request_shrink_bytes(const MemShape & s, size_t tokens, size_t fre
     return free >= need ? 0 : need - free;
 }
 
-// Unified single source of truth for request-time shrink: pulls reserve from context_keep(s, r) and omits extra
-// fixed state when the slot already holds a live DecodeModel.
+// Unified single source of truth for request-time shrink: pulls reserve from context_keep(s, r), counts only
+// unallocated K/V growth beyond `own_have` tokens when the slot already holds a live DecodeModel, and omits extra
+// fixed state once the model exists.
 inline size_t request_shrink_bytes(const MemShape & s, const MemRun & r, size_t tokens, size_t free,
-                                   size_t seq_fixed, bool has_model) {
-    return request_shrink_bytes(s, tokens, free, context_keep(s, r).reserve, has_model ? 0 : seq_fixed);
+                                   size_t seq_fixed, bool has_model, size_t own_have = 0) {
+    const size_t kv_need = has_model ? sequence_kv_grow_bytes(s, own_have, tokens) : sequence_kv_bytes(s, int(tokens));
+    const size_t need = kv_need + (has_model ? 0 : seq_fixed) + context_keep(s, r).reserve;
+    return free >= need ? 0 : need - free;
 }
 
 // Rebuilding a smaller expert bank allocates its new contiguous buffers before freeing the old bank and rounds
@@ -347,6 +358,67 @@ struct SlotPlan {
     bool adaptive = false;
 };
 
+// Per-slot CUDA stream-ordered pool growth headroom on discrete multi-slot DFlash2 GPUs beyond warm-up free VRAM.
+inline size_t multi_slot_pool_headroom(bool small_card, bool unified_memory, size_t sequences,
+                                       bool has_drafter, size_t seq_state_bytes) noexcept {
+    if (small_card || unified_memory || sequences <= 1 || !has_drafter) return 0;
+    return sequences * seq_state_bytes;
+}
+
+struct IdleSlotOrder {
+    size_t index = 0;
+    uint64_t last_used = 0;
+};
+
+// Return idle cached slot indices sorted least-recently-used first (tie-broken by slot index).
+inline std::vector<size_t> lru_idle_slot_order(std::vector<IdleSlotOrder> slots) {
+    std::sort(slots.begin(), slots.end(), [](const IdleSlotOrder & a, const IdleSlotOrder & b) {
+        return a.last_used != b.last_used ? a.last_used < b.last_used : a.index < b.index;
+    });
+    std::vector<size_t> order;
+    order.reserve(slots.size());
+    for (const auto & s : slots) order.push_back(s.index);
+    return order;
+}
+
+// Compare idle-slot eviction cost vs bank-shrink cost: on full-resident discrete GPUs (slots >= experts),
+// shrinking below all experts breaks zero-miss residency (~3K misses / steep decode loss), so park idle
+// chats before breaking residency; on small/partial-bank cards, take from banks down to their floor first
+// so a small request does not evict a 20K chat onto host RAM (+200-300 ms restore cost).
+inline bool reclaim_idle_before_bank_shrink(bool small_card, int slots, int experts) noexcept {
+    return !small_card && experts > 0 && slots >= experts;
+}
+
+// Keep budget without pool_headroom so batched_dflash_fits_after_banks does not double-count arena_decode and drafter.
+inline size_t dflash_check_keep_bytes(size_t auto_keep, size_t pool_headroom) noexcept {
+    return auto_keep > pool_headroom ? auto_keep - pool_headroom : auto_keep;
+}
+
+// Post-bank head / embedding upload check on multi-slot discrete cards: returns 1 when this rank still has
+// enough room (or is a small card / already at the 1-slot floor), 0 when free VRAM dropped below `need`.
+// Under --split layer every rank votes with this flag and runs split_min (logical AND), so every rank enters
+// size_banks together whenever ANY rank fell short.
+inline int post_bank_room_ok(bool small_card, int slots, size_t free_after, size_t need) noexcept {
+    return (small_card || slots <= 1 || free_after >= need) ? 1 : 0;
+}
+
+template <class MinAll>
+inline bool post_bank_needs_resize(bool small_card, int slots, size_t free_after, size_t need, MinAll && min_all) {
+    int enough_room = post_bank_room_ok(small_card, slots, free_after, need);
+    min_all(enough_room);
+    return enough_room == 0;
+}
+
+// Keep budget beside expert banks at start-up: includes shared --context K/V once when --kv-unified shares one
+// context across slots (so measured per-slot probe state does not drop long-context K/V to ~8 MiB) plus pool_headroom.
+inline size_t auto_plan_keep_bytes(const MemRun & r, size_t state_estimate, size_t measured_keep_state,
+                                   size_t reserve, size_t extra = 0) {
+    if (r.small_card) return small_card_auto_keep_bytes(r.dflash) + extra;
+    size_t keep = auto_keep_bytes(r.sequences, measured_keep_state, reserve);
+    if (r.kv_unified && r.sequences > 1) keep += state_estimate;
+    return keep + r.pool_headroom + extra;
+}
+
 // slots=auto: free = device memory free with no bank, extra = what rebuilding the banks took beyond the slots (measured
 // by the engine's rounds), slot_bytes = one slot in every layer. Drafts: one sequence drafts adaptively (up to 5, or 7
 // when every expert is resident), a CPU pool's row budget caps the block (4 rows: 3 drafts, and the verify floor follows);
@@ -356,7 +428,7 @@ inline SlotPlan auto_slot_plan(const MemShape & s, const MemRun & r, size_t free
     SlotPlan p;
     const ContextKeep ck = context_keep(s, r);
     const size_t state = keep_state(s, r, ck.state, measured_state);
-    p.keep = (r.small_card ? small_card_auto_keep_bytes(r.dflash) : auto_keep_bytes(r.sequences, state, ck.reserve)) + extra;
+    p.keep = auto_plan_keep_bytes(r, ck.state, state, ck.reserve, extra);
     p.slots = tqllm::auto_expert_slots(free, p.keep, slot_bytes, s.experts);
     p.drafts = r.manifest_drafts;
     if (r.sequences == 1) {

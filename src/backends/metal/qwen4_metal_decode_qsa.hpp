@@ -360,40 +360,184 @@ static constexpr const char* kQ4DecodeMetalQsaKernels = R"METAL(
         const float sc = p.attn_scale;
         for (uint blk = c * BLK_SPAN; blk < (c + 1u) * BLK_SPAN; ++blk) {
             const uint key0 = uint(SEL[t * PICK + blk]) * 4u;
-            const size_t base_row = (size_t(kh) * uint(CAP) + key0) * 256u + uint(lane) * 8u;
-            const device ushort4* kp = (const device ushort4*)(K + base_row);
             float pr[4];
-            for (uint k = 0u; k < 4u; ++k) {
-                const ushort4 ka = kp[k * 64u], kb_ = kp[k * 64u + 1u];
-                const float4 kf0(as_type<float>(uint(ka.x) << 16), as_type<float>(uint(ka.y) << 16),
-                                 as_type<float>(uint(ka.z) << 16), as_type<float>(uint(ka.w) << 16));
-                const float4 kf1(as_type<float>(uint(kb_.x) << 16), as_type<float>(uint(kb_.y) << 16),
-                                 as_type<float>(uint(kb_.z) << 16), as_type<float>(uint(kb_.w) << 16));
-                pr[k] = simd_sum(dot(qf0, kf0) + dot(qf1, kf1)) * sc;
-            }
-            const float nm = max(m, max(max(pr[0], pr[1]), max(pr[2], pr[3])));
-            const float a = m == -INFINITY ? 0.0f : fast::exp(m - nm);
-            l *= a;
-            for (uint i = 0u; i < 8u; ++i) acc[i] *= a;
-            m = nm;
-            const device ushort4* vp = (const device ushort4*)(V + base_row);
-            for (uint k = 0u; k < 4u; ++k) {
-                const float pk = fast::exp(pr[k] - nm);
-                l += pk;
-                const ushort4 va = vp[k * 64u], vb_ = vp[k * 64u + 1u];
-                const float4 vf0(as_type<float>(uint(va.x) << 16), as_type<float>(uint(va.y) << 16),
-                                 as_type<float>(uint(va.z) << 16), as_type<float>(uint(va.w) << 16));
-                const float4 vf1(as_type<float>(uint(vb_.x) << 16), as_type<float>(uint(vb_.y) << 16),
-                                 as_type<float>(uint(vb_.z) << 16), as_type<float>(uint(vb_.w) << 16));
-                acc[0] = fma(pk, vf0.x, acc[0]); acc[1] = fma(pk, vf0.y, acc[1]);
-                acc[2] = fma(pk, vf0.z, acc[2]); acc[3] = fma(pk, vf0.w, acc[3]);
-                acc[4] = fma(pk, vf1.x, acc[4]); acc[5] = fma(pk, vf1.y, acc[5]);
-                acc[6] = fma(pk, vf1.z, acc[6]); acc[7] = fma(pk, vf1.w, acc[7]);
+            if (Q4G_BITS == 8) {
+                const uint grp = uint(lane) >> 2;
+                const device uchar* kb8 = ((const device uchar*)K) + (size_t(kh) * uint(CAP) + key0) * 272u;
+                for (uint k = 0u; k < 4u; ++k) {
+                    const device uchar* kr = kb8 + size_t(k) * 272u;
+                    const char4 ka = ((const device char4*)kr)[uint(lane) * 2u];
+                    const char4 kb_ = ((const device char4*)kr)[uint(lane) * 2u + 1u];
+                    const float ks = float(((const device half*)(kr + 256u))[grp]);
+                    pr[k] = simd_sum((dot(qf0, float4(ka)) + dot(qf1, float4(kb_))) * ks) * sc;
+                }
+                const float nm = max(m, max(max(pr[0], pr[1]), max(pr[2], pr[3])));
+                const float a = m == -INFINITY ? 0.0f : fast::exp(m - nm);
+                l *= a;
+                for (uint i = 0u; i < 8u; ++i) acc[i] *= a;
+                m = nm;
+                const device uchar* vb8 = ((const device uchar*)V) + (size_t(kh) * uint(CAP) + key0) * 272u;
+                for (uint k = 0u; k < 4u; ++k) {
+                    const float pk = fast::exp(pr[k] - nm);
+                    l += pk;
+                    const device uchar* vr = vb8 + size_t(k) * 272u;
+                    const char4 va = ((const device char4*)vr)[uint(lane) * 2u];
+                    const char4 vb_ = ((const device char4*)vr)[uint(lane) * 2u + 1u];
+                    const float vs = pk * float(((const device half*)(vr + 256u))[grp]);
+                    acc[0] = fma(vs, float(va.x), acc[0]); acc[1] = fma(vs, float(va.y), acc[1]);
+                    acc[2] = fma(vs, float(va.z), acc[2]); acc[3] = fma(vs, float(va.w), acc[3]);
+                    acc[4] = fma(vs, float(vb_.x), acc[4]); acc[5] = fma(vs, float(vb_.y), acc[5]);
+                    acc[6] = fma(vs, float(vb_.z), acc[6]); acc[7] = fma(vs, float(vb_.w), acc[7]);
+                }
+            } else {
+                const size_t base_row = (size_t(kh) * uint(CAP) + key0) * 256u + uint(lane) * 8u;
+                const device ushort4* kp = (const device ushort4*)(K + base_row);
+                for (uint k = 0u; k < 4u; ++k) {
+                    const ushort4 ka = kp[k * 64u], kb_ = kp[k * 64u + 1u];
+                    const float4 kf0(as_type<float>(uint(ka.x) << 16), as_type<float>(uint(ka.y) << 16),
+                                     as_type<float>(uint(ka.z) << 16), as_type<float>(uint(ka.w) << 16));
+                    const float4 kf1(as_type<float>(uint(kb_.x) << 16), as_type<float>(uint(kb_.y) << 16),
+                                     as_type<float>(uint(kb_.z) << 16), as_type<float>(uint(kb_.w) << 16));
+                    pr[k] = simd_sum(dot(qf0, kf0) + dot(qf1, kf1)) * sc;
+                }
+                const float nm = max(m, max(max(pr[0], pr[1]), max(pr[2], pr[3])));
+                const float a = m == -INFINITY ? 0.0f : fast::exp(m - nm);
+                l *= a;
+                for (uint i = 0u; i < 8u; ++i) acc[i] *= a;
+                m = nm;
+                const device ushort4* vp = (const device ushort4*)(V + base_row);
+                for (uint k = 0u; k < 4u; ++k) {
+                    const float pk = fast::exp(pr[k] - nm);
+                    l += pk;
+                    const ushort4 va = vp[k * 64u], vb_ = vp[k * 64u + 1u];
+                    const float4 vf0(as_type<float>(uint(va.x) << 16), as_type<float>(uint(va.y) << 16),
+                                     as_type<float>(uint(va.z) << 16), as_type<float>(uint(va.w) << 16));
+                    const float4 vf1(as_type<float>(uint(vb_.x) << 16), as_type<float>(uint(vb_.y) << 16),
+                                     as_type<float>(uint(vb_.z) << 16), as_type<float>(uint(vb_.w) << 16));
+                    acc[0] = fma(pk, vf0.x, acc[0]); acc[1] = fma(pk, vf0.y, acc[1]);
+                    acc[2] = fma(pk, vf0.z, acc[2]); acc[3] = fma(pk, vf0.w, acc[3]);
+                    acc[4] = fma(pk, vf1.x, acc[4]); acc[5] = fma(pk, vf1.y, acc[5]);
+                    acc[6] = fma(pk, vf1.z, acc[6]); acc[7] = fma(pk, vf1.w, acc[7]);
+                }
             }
         }
     }
     for (uint i = 0u; i < 8u; ++i) PO[base * 256u + uint(lane) * 8u + i] = acc[i];
     if (lane == 0u) { PM[base] = m; PL[base] = l; }
+}
+
+// QSA 6b. M5 NAX GQA=8 sparse partials (INT8 272B packed): stages & dequants 8 blocks = 32 keys ONCE for all 8 heads.
+[[kernel]] void k_q4d_qsa_partials_nax_i8(
+    device const bfloat* QB [[buffer(0)]],
+    device const uchar* K [[buffer(1)]],
+    device const uchar* V [[buffer(2)]],
+    device const int32_t* SEL [[buffer(3)]],
+    device const int32_t* PLAN [[buffer(4)]],
+    device float* PO [[buffer(5)]],
+    device float* PM [[buffer(6)]],
+    device float* PL [[buffer(7)]],
+    constant Q4DArgs& p [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]])
+{
+    using namespace mpp::tensor_ops;
+    constexpr uint NCH = 16u, BLK_SPAN = 32u, PICK = 512u, RKH = 128u, PW = 82u;
+    const uint c = tgid.x, t = tgid.y, kh = tgid.z;
+    const uint tid = uint(sg) * 32u + uint(lane);
+    const uint fm = ((uint(lane) >> 2) & 4u) | ((uint(lane) >> 1) & 3u);
+    const uint fn = (((uint(lane) >> 2) & 2u) | (uint(lane) & 1u)) * 4u;
+    const int N = p.M, T = PLAN[t * PW];
+    const uint CAP = uint(p.CAP);
+    const size_t base = (size_t(kh) * NCH + c) * RKH + size_t(fm) * 16u + t;
+    const uint d_off = sg ? 128u : 0u;
+    if (int(t) >= N || T < p.CH) {
+        for (uint g = 0u; g < 8u; ++g)
+            *(device float4*)(PO + base * 256u + d_off + g * 16u + fn) = float4(0.0f);
+        if (sg == 0u && (lane & 9u) == 0u) { PM[base] = -INFINITY; PL[base] = 0.0f; }
+        return;
+    }
+    const float sc = p.attn_scale;
+    alignas(16) threadgroup half qsh[8 * 256];
+    alignas(16) threadgroup half kvsh[32 * 256];
+    alignas(16) threadgroup half pbuf[8 * 32];
+    threadgroup float fbuf[8];
+    for (uint it = 0u; it < 4u; ++it) {
+        const uint idx = tid + it * 64u;
+        const uint h = idx >> 5, ch = idx & 31u;
+        const uint4 qb = *(const device uint4*)(QB + (size_t(kh) * RKH + h * 16u + t) * 256u + ch * 8u);
+        const half4 q0 = half4(float4(as_type<bfloat4>(qb.xy)));
+        const half4 q1 = half4(float4(as_type<bfloat4>(qb.zw)));
+        *(threadgroup uint4*)(qsh + h * 256u + ch * 8u) = uint4(as_type<uint2>(q0), as_type<uint2>(q1));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tQ(qsh, dextents<int32_t, 2>(256, 8));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tKV(kvsh, dextents<int32_t, 2>(256, 32));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP(pbuf, dextents<int32_t, 2>(32, 8));
+    constexpr auto dS = matmul2d_descriptor(8, 32, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    constexpr auto dO = matmul2d_descriptor(8, 128, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<dS, execution_simdgroup> opS;
+    matmul2d<dO, execution_simdgroup> opO;
+    auto v0 = tKV.slice(sg ? 128 : 0, 0);
+    auto O = opO.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tP)>, metal::remove_addrspace_t<decltype(v0)>, float>();
+    for (int i = 0; i < 64; ++i) O[i] = 0.0f;
+    float m0 = -INFINITY, l0 = 0.0f;
+    for (uint b0 = c * BLK_SPAN; b0 < (c + 1u) * BLK_SPAN; b0 += 8u) {
+        for (uint it = 0u; it < 16u; ++it) {
+            const uint idx = tid + it * 64u;
+            const uint row = idx >> 5, ch = idx & 31u;
+            const uint key = uint(SEL[t * PICK + b0 + (row >> 2)]) * 4u + (row & 3u);
+            const device uchar* kr = K + (size_t(kh) * CAP + key) * 272u;
+            const uint2 q8 = *(const device uint2*)(kr + ch * 8u);
+            const half ks = ((const device half*)(kr + 256u))[ch >> 2];
+            const half4 lo = half4(as_type<char4>(q8.x)) * ks;
+            const half4 hi = half4(as_type<char4>(q8.y)) * ks;
+            *(threadgroup uint4*)(kvsh + row * 256u + ch * 8u) = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            auto S = opS.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(tQ)>, metal::remove_addrspace_t<decltype(tKV)>, float>();
+            opS.run(tQ, tKV, S);
+            float x0 = max(max(max(S[0], S[1]), max(S[2], S[3])), max(max(S[8], S[9]), max(S[10], S[11]))) * sc;
+            x0 = max(x0, simd_shuffle_xor(x0, 1)); x0 = max(x0, simd_shuffle_xor(x0, 8));
+            const float n0 = max(m0, x0);
+            const float f0 = m0 == -INFINITY ? 0.0f : fast::exp(m0 - n0);
+            const float p0 = fast::exp(S[0] * sc - n0), p1 = fast::exp(S[1] * sc - n0),
+                        p2 = fast::exp(S[2] * sc - n0), p3 = fast::exp(S[3] * sc - n0),
+                        p4 = fast::exp(S[8] * sc - n0), p5 = fast::exp(S[9] * sc - n0),
+                        p6 = fast::exp(S[10] * sc - n0), p7 = fast::exp(S[11] * sc - n0);
+            *(threadgroup half4*)(pbuf + fm * 32u + fn) = half4(half(p0), half(p1), half(p2), half(p3));
+            *(threadgroup half4*)(pbuf + fm * 32u + 16u + fn) = half4(half(p4), half(p5), half(p6), half(p7));
+            float y0 = ((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7));
+            y0 += simd_shuffle_xor(y0, 1); y0 += simd_shuffle_xor(y0, 8);
+            l0 = l0 * f0 + y0; m0 = n0;
+            if ((lane & 9u) == 0u) fbuf[fm] = f0;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint it = 0u; it < 16u; ++it) {
+            const uint idx = tid + it * 64u;
+            const uint row = idx >> 5, ch = idx & 31u;
+            const uint key = uint(SEL[t * PICK + b0 + (row >> 2)]) * 4u + (row & 3u);
+            const device uchar* vr = V + (size_t(kh) * CAP + key) * 272u;
+            const uint2 q8 = *(const device uint2*)(vr + ch * 8u);
+            const half vs = ((const device half*)(vr + 256u))[ch >> 2];
+            const half4 lo = half4(as_type<char4>(q8.x)) * vs;
+            const half4 hi = half4(as_type<char4>(q8.y)) * vs;
+            *(threadgroup uint4*)(kvsh + row * 256u + ch * 8u) = uint4(as_type<uint2>(lo), as_type<uint2>(hi));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float f0 = fbuf[fm];
+        for (int g = 0; g < 8; ++g) {
+            O[8 * g + 0] *= f0; O[8 * g + 1] *= f0; O[8 * g + 2] *= f0; O[8 * g + 3] *= f0;
+        }
+        opO.run(tP, v0, O);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (int g = 0; g < 8; ++g) {
+        *(device float4*)(PO + base * 256u + d_off + uint(g) * 16u + fn) =
+            float4(O[8 * g + 0], O[8 * g + 1], O[8 * g + 2], O[8 * g + 3]);
+    }
+    if (sg == 0u && (lane & 9u) == 0u) { PM[base] = m0; PL[base] = l0; }
 }
 )METAL";
 

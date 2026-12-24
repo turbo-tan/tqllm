@@ -63,6 +63,8 @@ inline int mmq_device_tiles_bound(int total_assigns, int slots, int jb) {
 }
 void mmq_build_resident_pass(const int * routed, int total_assigns, const int * slot_of, int experts,
                              int cap, int * counts, int * groups, cudaStream_t);
+void mmq_build_staged_passes(const int * routed, int total_assigns, int tail_start, int experts,
+                             int stage_k, int cap, int * idx_out, int * cnt_out, int * tail_out, cudaStream_t);
 void mmq_build_tiles_device(const int * counts, int slots, int jb, int2 * tiles, int tiles_bound, cudaStream_t);
 size_t mmq_warm();  // load the MMQ kernels now; returns the device bytes it cost
 bool mmq_supports(int fmt, int k);
@@ -71,6 +73,11 @@ bool mmq_expert_gemm(int fmt, const uint8_t * codes, const void * rec, bool tile
                      __nv_bfloat16 * y, int2 * tiles, int tiles_cap, cudaStream_t,
                      const __nv_bfloat16 * gate = nullptr, __half * act = nullptr, int total_assigns = 0,
                      float swiglu_clamp = 0.f);
+bool mmq_expert_gemm_pair(int fmt, const uint8_t * gate_codes, const void * gate_rec,
+                          const uint8_t * up_codes, const void * up_rec, bool tiled, int rows, int k,
+                          const int * counts, const int * counts_host, const int * groups, int cap, int slots,
+                          int div, const void * yq, int ny, __half * act, int2 * tiles, int tiles_cap,
+                          cudaStream_t, int total_assigns = 0, float swiglu_clamp = 0.f);
 // TQFN_TILED: grouped expert kernels read lane-contiguous tiles (16 rows x 4 blocks); tile_expert_rows writes them.
 void set_tiled_experts(bool on);
 bool is_tiled_experts();

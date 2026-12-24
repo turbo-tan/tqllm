@@ -41,7 +41,7 @@ const DevInfo & dev_info() {
 }
 
 template <ggml_type type, int J, bool fallback>
-void launch(const mmq_args & a, cudaStream_t s) {
+void launch(const mmq_args & a, cudaStream_t s, bool pair_up = false) {
     const DevInfo & di = dev_info();
     const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, di.cc);
     const int nbytes_shared = int(mmq_get_nbytes_shared(config, di.cc));
@@ -52,7 +52,7 @@ void launch(const mmq_args & a, cudaStream_t s) {
         raised_mask.fetch_or(bit, std::memory_order_release);
     }
     const dim3 block_dims(32, config.nthreads / 32, 1);
-    const int nty = int((a.nrows_x + config.I - 1) / config.I);
+    const int nty = int(pair_up ? (a.nrows_x + 63) / 64 : (a.nrows_x + config.I - 1) / config.I);
     const uint3 bpr = init_fastdiv_values(uint32_t(a.ncols_x / ggml_cuda_type_traits<type>::qk));
     const uint3 one = init_fastdiv_values(1), ntx_fd = one, nch = init_fastdiv_values(uint32_t(a.nchannels_y));
     // one block per (row tile, listed column tile): only tiles that hold columns are launched, no stream-k fixup
@@ -63,7 +63,7 @@ void launch(const mmq_args & a, cudaStream_t s) {
         one, one, 0, 0, 0, ntx_fd);
 }
 
-struct Plan { const int * counts_host; int slots; int2 * tiles_dev; int tiles_cap; int total_assigns = 0; };
+struct Plan { const int * counts_host; int slots; int2 * tiles_dev; int tiles_cap; int total_assigns = 0; bool pair_up = false; };
 
 template <ggml_type type, bool fallback>
 void switch_j(mmq_args a, const Plan & pl, cudaStream_t s) {
@@ -72,8 +72,10 @@ void switch_j(mmq_args a, const Plan & pl, cudaStream_t s) {
     const bool dev_plan = (pl.counts_host == nullptr);
     const int avg = (dev_plan && pl.slots > 0) ? (pl.total_assigns + pl.slots - 1) / pl.slots : 0;
     for (int J = 8; J <= 128; J += 8) {
+        if (pl.pair_up && (J < 48 || (J % 16) != 0)) continue;
         const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, di.cc);
         if (config.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(config, di.cc) > di.smpbo) continue;
+        if (pl.pair_up && (config.I != 128 || config.nthreads != 256)) continue;
         int64_t cost = 0;  // padded columns, plus a tile's fixed cost (x tile loads, launch) as 32 columns
         if (dev_plan) cost = int64_t((avg + J - 1) / J) * (J + 32);
         else for (int z = 0; z < pl.slots; ++z) cost += int64_t((pl.counts_host[z] + J - 1) / J) * (J + 32);
@@ -95,7 +97,7 @@ void switch_j(mmq_args a, const Plan & pl, cudaStream_t s) {
         a.ncols_max = int64_t(exact_tiles);
     }
     switch (jb) {
-#define TQ_J(j) case j: launch<type, j, fallback>(a, s); break;
+#define TQ_J(j) case j: launch<type, j, fallback>(a, s, pl.pair_up); break;
         TQ_J(8) TQ_J(16) TQ_J(24) TQ_J(32) TQ_J(40) TQ_J(48) TQ_J(56) TQ_J(64)
         TQ_J(72) TQ_J(80) TQ_J(88) TQ_J(96) TQ_J(104) TQ_J(112) TQ_J(120) TQ_J(128)
 #undef TQ_J
@@ -105,7 +107,8 @@ void switch_j(mmq_args a, const Plan & pl, cudaStream_t s) {
 
 template <ggml_type type>
 void run(const mmq_args & a, const Plan & pl, cudaStream_t s) {
-    if (a.nrows_x % 128 == 0) switch_j<type, false>(a, pl, s);
+    if (a.nrows_x % 128 == 0 && !pl.pair_up) switch_j<type, false>(a, pl, s);
+    else if (a.nrows_x % 128 == 0 && pl.pair_up) switch_j<type, false>(a, pl, s);
     else switch_j<type, true>(a, pl, s);
 }
 }  // namespace
@@ -129,7 +132,7 @@ struct RunArgs { mmq_args a; const int * counts_host; int slots; int2 * tiles_de
 template <ggml_type type> void run_type(const RunArgs & r, cudaStream_t s) {
     cudaMemcpyToSymbolAsync(tq_u4h, &r.du, sizeof r.du, 0, cudaMemcpyHostToDevice, s);
     cudaMemcpyToSymbolAsync(tq_grp, &r.dg, sizeof r.dg, 0, cudaMemcpyHostToDevice, s);
-    run<type>(r.a, Plan{r.counts_host, r.slots, r.tiles_dev, r.tiles_cap, r.total_assigns}, s);
+    run<type>(r.a, Plan{r.counts_host, r.slots, r.tiles_dev, r.tiles_cap, r.total_assigns, r.dg.pair_up != 0}, s);
 }
 template <ggml_type type> void warm_type() { warm_one<type, 8>(); }
 }  // namespace mmqx

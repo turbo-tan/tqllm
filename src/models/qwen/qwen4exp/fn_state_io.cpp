@@ -538,14 +538,14 @@ size_t FlashNextEngine::park_budget(size_t reclaim_bytes) const {
 
 // before a request on the active slot: if a parked conversation shares more of the prompt than the slot's own kept state,
 // the slot's state is parked and that one is imported into it; a new conversation parks the slot's old one
-void FlashNextEngine::park_out(bool consume_slot) {
-    if (!park_) { static bool tried = false; if (tried) return; tried = true; park_init(); if (!park_) return; }
-    if (!S().model_ || S().snap_ <= 0) return;
-    const size_t need = export_bytes(S());
-    if (!need) return;
+bool FlashNextEngine::park_out(SlotState & sl, bool consume_slot) {
+    if (!park_) { static bool tried = false; if (tried) return false; tried = true; park_init(); if (!park_) return false; }
+    if (!sl.model_ || sl.snap_ <= 0) return false;
+    const size_t need = export_bytes(sl);
+    if (!need) return false;
     const bool unified = f_.cp->run.unified_memory;
     if (!unified) tqllm::reclaim_host_caches();
-    const size_t reclaim = (!unified && consume_slot) ? S().model_->host_state_bytes() : 0;
+    const size_t reclaim = (!unified && consume_slot) ? sl.model_->host_state_bytes() : 0;
     const size_t budget = park_budget(reclaim);
     static size_t said = SIZE_MAX;
     if (budget != said && (budget == 0 || said == SIZE_MAX || budget < said / 2 || budget > said * 2)) {  // on large changes only
@@ -554,22 +554,67 @@ void FlashNextEngine::park_out(bool consume_slot) {
                      double(park_free_bytes(unified)) / (1 << 30), double(park_->stats().bytes) / (1 << 30));
     }
     park_->set_byte_budget(budget ? budget : 1);
-    if (budget < size_t(64) << 20) return;  // no room above the reserve: the state is dropped, as without a park
-    const uint64_t conv = S().conv_;
+    if (budget < size_t(64) << 20) return false;  // no room above the reserve: keep caller informed so long chats are not dropped silently
+    const uint64_t conv = sl.conv_;
     if (!park_->make_room(conv, need)) {
         const double gb = double(tqllm::flashnext::kParkGB);
         std::fprintf(stderr, "tqllm: prompt park: skipped (%.2f GB > %.2f GB budget or protected)\n",
                      double(need) / gb, double(budget) / gb);
-        return;
+        return false;
     }
     static const bool trace = tqllm::debug_on("park");
     const auto t0 = std::chrono::steady_clock::now();
-    auto b = export_from(S(), consume_slot && reclaim > 0);
-    if (!b) return;
+    auto b = export_from(sl, consume_slot && reclaim > 0);
+    if (!b) return false;
     const uint32_t at = b->meta.positions;
-    park_note("parked", park_->put(std::move(*b)));
+    const auto put = park_->put(std::move(*b));
+    park_note("parked", put);
     if (trace) std::fprintf(stderr, "tqllm: park: parked conv %llu at %u in %.0f ms\n", (unsigned long long) conv, at,
                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    return put == tqllm::ConversationStateStore::Put::Stored ||
+           put == tqllm::ConversationStateStore::Put::Replaced;
+}
+
+size_t FlashNextEngine::reclaim_idle_cached_slots(size_t fr, const std::function<size_t(size_t)> & short_now) {
+    std::vector<tqllm::flashnext::IdleSlotOrder> candidates;
+    for (size_t i = 0; i < slots_.size(); ++i)
+        if (&slots_[i] != &S() && slots_[i].done_ && slots_[i].model_)
+            candidates.push_back({i, slots_[i].last_used_});
+    const std::vector<size_t> order = tqllm::flashnext::lru_idle_slot_order(std::move(candidates));
+    int parked = 0, dropped = 0;
+    bool stopped_unparkable = false;
+    const size_t fr_before = fr;
+    for (const size_t idx : order) {
+        if (!short_now(fr)) break;
+        SlotState & sl = slots_[idx];
+        if (sharing() && sl.snap_ > 0) {
+            if (!park_out(sl, true)) {
+                stopped_unparkable = true;
+                break;  // prefer shrinking banks over silently dropping a kept long conversation
+            }
+            ++parked;
+        } else {
+            ++dropped;
+        }
+        if (sl.model_) {
+            ck(cudaDeviceSynchronize());
+            ck(cudaGetLastError());
+            sl.model_.reset();
+        }
+        sl.snap_ = sl.live_ = 0;
+        sl.drop_alt(); sl.drop_grid(); sl.drop_block();
+        sl.imgs_.clear(); sl.seq_.clear(); sl.held_seq_.clear(); sl.held_ = 0;
+        ck(tqllm::trim_device_pool());
+        fr = tqllm::device_free_bytes();
+    }
+    if (parked || dropped) {
+        ++f_.cp->rt.kv_epoch;
+        std::fprintf(stderr, "tqllm: a request needs more K/V: freed %.0f MB across %d idle slot(s) (%d parked, %d dropped)\n",
+                     fr > fr_before ? (fr - fr_before) / 1048576.0 : 0.0, parked + dropped, parked, dropped);
+    }
+    if (stopped_unparkable)
+        std::fprintf(stderr, "tqllm: host prompt park full; preferring expert bank shrink over dropping kept chat\n");
+    return fr;
 }
 
 void FlashNextEngine::park_swap(const std::vector<uint32_t> & prompt, const std::vector<tqllm::ImageSpanKey> & cur_imgs, uint32_t count) {
