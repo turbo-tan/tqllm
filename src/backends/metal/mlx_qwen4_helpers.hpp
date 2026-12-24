@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 #include <vector>
 #include <stdexcept>
@@ -118,6 +119,43 @@ struct PleWeights {
         : key_proj(std::move(kp)), value_proj(std::move(vp)),
           norm_key(std::move(nk)), norm_query(std::move(nq)), norm_conv(std::move(nc)), conv1d(std::move(cv)) {}
 };
+
+// Read-only mirror of PleTokenHistory::append_tree so PLE rows can be prefetched the moment the draft tree is planned.
+inline std::vector<int32_t> ple_peek_tree(const PleHashConfig& cfg, const std::vector<int32_t>& hist,
+                                          std::span<const uint32_t> tokens, std::span<const int32_t> parents) {
+    std::vector<int32_t> result;
+    if (tokens.empty() || tokens.size() != parents.size()) return result;
+    result.reserve(tokens.size() * cfg.offsets.size());
+    std::vector<uint64_t> context(size_t(cfg.ngram), uint64_t(cfg.eos));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        std::fill(context.begin(), context.end(), uint64_t(cfg.eos));
+        context[0] = uint64_t(tokens[i]);
+        int a = int(i), past = 0;
+        for (int back = 1; back < cfg.ngram; ++back) {
+            int32_t prior = cfg.eos;
+            if (a >= 0) {
+                a = parents[size_t(a)];
+                if (a >= 0) prior = int32_t(tokens[size_t(a)]);
+            }
+            if (a < 0) {
+                ++past;
+                if (size_t(past) > hist.size()) break;
+                prior = hist[hist.size() - size_t(past)];
+            }
+            if (prior == cfg.eos) break;
+            context[size_t(back)] = uint64_t(prior);
+        }
+        uint64_t hash = context[0] * cfg.multipliers[0];
+        for (int length = 2; length <= cfg.ngram; ++length) {
+            hash ^= context[size_t(length - 1)] * cfg.multipliers[size_t(length - 1)];
+            for (int g = 0; g < cfg.heads_per_ngram; ++g) {
+                const size_t head = size_t((length - 2) * cfg.heads_per_ngram + g);
+                result.push_back(int32_t(hash % cfg.vocab_sizes[head] + cfg.offsets[head]));
+            }
+        }
+    }
+    return result;
+}
 
 // Default --qsa-from of this model: decode rows attend sparsely once this many keys precede them. The model is trained with
 // sparse attention, so past the 2,048 picked keys a dense row is the approximation (KL against mlx-lm, decode rows, dense ->

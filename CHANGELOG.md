@@ -64,6 +64,11 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Qwen4-35B on a Mac (M5): faster hyper-connection decode kernels.** Same-session on M5 Pro 48 GB with identical greedy text across all 24
   prompts and unchanged 24.0 GB peak memory: short code 174.4 -> 181.0 tok/s (+3.8%), short chat 122.6 -> 125.6 (+2.4%), 4K 233.6 -> 236.3
   (+1.2%), 8K 175.5 -> 175.3 (-0.1%), 32K 192.4 -> 191.7 (-0.4%), 64K 185.8 -> 192.1 (+3.4%), and 10-turn chat 126.3 -> 128.5 tok/s (+1.7%).
+- **Qwen4-35B on a Mac (M5): faster host PLE reads and early draft-tree prefetch.** Replaces `mmap` PLE reads with offset-sorted, coalesced
+  concurrent `pread` into the OS page cache and starts prefetching as soon as the draft tree is planned. Same-session on M5 Pro 48 GB with
+  identical greedy text across all 24 prompts, unchanged 24.0 GB peak footprint, and lower RSS (13.7 -> 3.5 GB): short code 179.9 -> 185.9
+  tok/s (+3.3%), short chat 127.2 -> 130.3 (+2.4%), 4K 238.3 -> 240.3 (+0.8%), 8K 178.0 -> 180.4 (+1.3%), 32K 194.4 -> 195.9 (+0.8%), 64K
+  191.7 -> 192.3 (+0.3%), and 10-turn chat 127.1 -> 129.2 tok/s (+1.7%).
 - **NemoChonk EXL3 files with mixed expert widths need less VRAM** (#381). Every expert in VRAM had a slot of its layer's widest expert. Slots now have
   the size of their expert, and a layer that is only partly in VRAM gets a mix of slot sizes. The experts of the Flash-422B 1.75bpw file take 88.9
   GiB of VRAM when all are loaded, before 124.3 GiB (computed from the file), and a card that holds a part of them holds more. The RAM tier still

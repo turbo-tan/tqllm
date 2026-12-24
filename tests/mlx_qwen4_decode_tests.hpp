@@ -900,3 +900,92 @@ static void test_q4d_hc_comb_di_parity() {
         check(df_diff.item<float>() == 0.0f, "hc_comb_di_df_exact");
     }
 }
+
+void test_ple_coalesced_and_peek_tree() {
+    namespace fs = std::filesystem;
+    // 1. ple_peek_tree matches PleTokenHistory::append_tree on empty, non-empty, EOS, chain, and branching trees
+    {
+        tqllm::PleHashConfig cfg;
+        cfg.ngram = 4; cfg.heads_per_ngram = 2; cfg.eos = 2; cfg.image = 3;
+        cfg.multipliers = {1315423911ULL, 2654435761ULL, 97531ULL, 54321ULL};
+        cfg.offsets = {0, 1000, 2000, 3000, 4000, 5000};
+        cfg.vocab_sizes = {997, 991, 983, 977, 971, 967};
+        cfg.validate();
+        const std::vector<std::vector<int32_t>> hists{{}, {10, 20}, {10, 2, 30, 40, 50}};
+        const std::vector<uint32_t> toks{101, 102, 103, 104, 105, 106, 2, 108};
+        const std::vector<int32_t> pars{-1, 0, 1, 0, 3, 1, 4, 6};
+        const std::vector<int32_t> toks_i(toks.begin(), toks.end());
+        for (size_t hi = 0; hi < hists.size(); ++hi) {
+            tqllm::PleTokenHistory h(cfg, 64);
+            h.assign(hists[hi]);
+            auto peeked = ple_peek_tree(cfg, h.tokens(), toks, pars);
+            auto appended = h.append_tree(toks_i, pars);
+            check(peeked == appended, "ple_peek_tree_exact");
+        }
+    }
+    // 2. HostMlxRowTable coalesced pread (multi-shard, neighboring + far + duplicates + >2048 batch, MXFP4 & affine)
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool is_mx = (mode == 0);
+        const int cols = 128, sh0_rows = 1500, sh1_rows = 1500, total = sh0_rows + sh1_rows;
+        const size_t wb = cols / 2, sb = size_t(cols / 32) * (is_mx ? 1u : 2u);
+        const size_t rb = wb + sb * (is_mx ? 1u : 2u);
+        const auto p0 = fs::temp_directory_path() / (is_mx ? "tqllm_ple_coal_mx0.bin" : "tqllm_ple_coal_af0.bin");
+        const auto p1 = fs::temp_directory_path() / (is_mx ? "tqllm_ple_coal_mx1.bin" : "tqllm_ple_coal_af1.bin");
+        auto write_shard = [&](const fs::path& p, int rows, uint32_t seed) {
+            std::ofstream f(p, std::ios::binary);
+            uint32_t h = seed;
+            std::vector<uint8_t> buf(size_t(rows) * rb);
+            for (size_t i = 0; i < size_t(rows) * wb; ++i) { h ^= h << 13; h ^= h >> 17; h ^= h << 5; buf[i] = uint8_t(h); }
+            for (size_t i = 0; i < size_t(rows) * sb; ++i) buf[size_t(rows) * wb + i] = uint8_t(is_mx ? (120 + i % 12) : (0x3c + (i & 3)));
+            if (!is_mx) for (size_t i = 0; i < size_t(rows) * sb; ++i) buf[size_t(rows) * (wb + sb) + i] = uint8_t(0x38 + (i & 3));
+            f.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+        };
+        write_shard(p0, sh0_rows, 0x12345678u);
+        write_shard(p1, sh1_rows, 0x87654321u);
+        auto build_tbl = [&](HostMlxRowTable& t) {
+            auto f0 = std::make_shared<HostMlxRowTable::SharedFd>(); f0->fd = ::open(p0.c_str(), O_RDONLY);
+            auto f1 = std::make_shared<HostMlxRowTable::SharedFd>(); f1->fd = ::open(p1.c_str(), O_RDONLY);
+            t.fds = {f0, f1};
+            HostMlxRowTable::Shard s0, s1;
+            s0.row_end = sh0_rows; s0.w_fd = s0.s_fd = s0.b_fd = f0->fd;
+            s0.w_off = 0; s0.s_off = uint64_t(sh0_rows) * wb; s0.b_off = uint64_t(sh0_rows) * (wb + sb);
+            s1.row_end = total; s1.w_fd = s1.s_fd = s1.b_fd = f1->fd;
+            s1.w_off = 0; s1.s_off = uint64_t(sh1_rows) * wb; s1.b_off = uint64_t(sh1_rows) * (wb + sb);
+            t.shards = {s0, s1};
+            t.total_rows = total; t.cols = cols; t.group = 32; t.mxfp4 = is_mx; t.s_bf16 = !is_mx;
+            t.w_row_bytes = wb; t.s_row_bytes = sb;
+        };
+        HostMlxRowTable t_cold, t_pref;
+        build_tbl(t_cold); build_tbl(t_pref);
+        // Mix neighboring rows (triggering coalescing), cross-shard rows, duplicates, and >2048 batching
+        std::vector<uint32_t> ids;
+        std::vector<int32_t> ids_i;
+        for (int i = 0; i < 2300; ++i) {
+            uint32_t r = (i % 5 == 0) ? uint32_t(100 + (i / 5) % 8) : uint32_t((i * 1009 + 7) % total);
+            ids.push_back(r); ids_i.push_back(int32_t(r));
+        }
+        auto got = t_cold.gather(ids);
+        std::vector<float> ref(ids.size() * size_t(cols));
+        std::vector<uint8_t> raw(rb);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            t_cold.read_raw(ids[i], raw.data());
+            t_cold.decode_raw(raw.data(), ref.data() + i * size_t(cols));
+        }
+        auto ref_arr = mx::array(ref.data(), {int(ids.size()), cols}, mx::float32);
+        mx::eval(got, ref_arr);
+        check(mx::array_equal(got, ref_arr).item<bool>(), is_mx ? "ple_coal_mxfp4_exact" : "ple_coal_affine_exact");
+        // Verify prefetch populates RowCache with zero disk reads on subsequent gather (small set -> zero direct-map collision)
+        std::vector<uint32_t> p_ids;
+        std::vector<int32_t> p_ids_i;
+        for (uint32_t r = 100; r < 140; ++r) { p_ids.push_back(r); p_ids_i.push_back(int32_t(r)); }
+        for (uint32_t r = 1600; r < 1640; ++r) { p_ids.push_back(r); p_ids_i.push_back(int32_t(r)); }
+        auto p_ref = t_cold.gather(p_ids);
+        t_pref.prefetch(p_ids_i);
+        for (auto& sh : t_pref.shards) sh.w_fd = sh.s_fd = sh.b_fd = -1;
+        auto warm = t_pref.gather(p_ids);
+        mx::eval(p_ref, warm);
+        check(mx::array_equal(warm, p_ref).item<bool>(), is_mx ? "ple_coal_mxfp4_pref" : "ple_coal_affine_pref");
+        fs::remove(p0); fs::remove(p1);
+    }
+    std::printf("ple_coalesced_and_peek_tree: PASS\n");
+}
