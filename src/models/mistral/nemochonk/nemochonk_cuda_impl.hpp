@@ -361,7 +361,7 @@ struct NemoChonkMtp {
     std::vector<float> last_draft_probs; // cumulative joint prob of each drafted token (for profile calibration)
 };
 
-struct NemoChonkCuda final : Engine {
+struct NemoChonkCuda final : Engine, MemoryLoans {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
@@ -389,6 +389,7 @@ struct NemoChonkCuda final : Engine {
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt,
                           const std::vector<PromptImage> & images) const override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
+    MemoryLoans * memory_loans() override { return this; }
     int lend_device_memory(size_t bytes) override;
     void return_device_memory() noexcept override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override;
@@ -418,8 +419,12 @@ struct NemoChonkCuda final : Engine {
     uint32_t vocab() const override { return uint32_t(cfg.vocab); }
     uint32_t eos() const override { return eos_id; }
     uint32_t context() const override { return capacity; }
-    size_t kv_device_bytes() const override { return kv_bytes_total; }
-    size_t host_placed_bytes(bool head_flag) const override { return head_flag ? 0u : embedding.host_bytes(); }
+    EngineMemory memory_report() const override {
+        EngineMemory m;
+        m.kv_device = kv_bytes_total;
+        m.placed_embed = embedding.host_bytes();
+        return m;
+    }
 
     // Host-tier attachment & CPU-lane calibration (called from builtin_nemochonk.cpp after --fit settles)
     void calibrate_cpu_lane_once();

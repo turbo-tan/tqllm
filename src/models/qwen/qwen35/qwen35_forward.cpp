@@ -497,10 +497,10 @@ void Qwen35Engine::set_lora(const std::vector<float> & scales) {
     // the slot's kept prompt state (prompt cache, prefill ahead) was built with the old scales: not reused
     if (pend_k) set_pending(0);
     pc_drop(); pc_seq.clear(); pc_imgs.clear();
-    cur = scales;
     // pageable source on purpose: staged before cudaMemcpyAsync returns; verifies queued earlier keep the old scales
-    ck(cudaMemcpyAsync(d_lscale.as<float>() + size_t(active) * lora_n, cur.data(), size_t(lora_n) * 4, cudaMemcpyHostToDevice,
+    ck(cudaMemcpyAsync(d_lscale.as<float>() + size_t(active) * lora_n, scales.data(), size_t(lora_n) * 4, cudaMemcpyHostToDevice,
                        stream));
+    cur = scales;  // after the upload: a failed one is tried again by the next request
 }
 
 void Qwen35Engine::calibrate_prefill() {

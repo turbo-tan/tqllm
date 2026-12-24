@@ -97,6 +97,7 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   drafts after the end of the answer.
 - **MiniMax M3: an answer that fills the context keeps its last token, and an answer ends without one more forward** (#311). After an
   end-of-sequence token or the last token of `max_tokens` the engine ran a whole draft and verify step for nothing.
+- **LoRA adapters and tqSense modes with `--split layer` (Qwen3.5 / 3.8):** each GPU now loads the adapter matrices of its own layers. Before, the load stopped with "the model has no ..." for the layers of the other GPU.
 - **Inkling 2: a chat whose answer ended inside a draft continues from the saved state** (#311). Drafts accepted past the end of the answer
   (`max_tokens` or an end-of-sequence token) stayed in the state, so the next turn read the chat again.
 - **tqChat, Christmas theme:** the sleigh flies below the top bar and behind the messages, no longer across the chat title, and the village

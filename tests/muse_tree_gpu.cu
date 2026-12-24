@@ -685,7 +685,7 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         }
         return read_logits_h(e);
     };
-    auto run_gen = [&](tqllm::Engine & e, bool tree, std::vector<float> * first_lg = nullptr) {
+    auto run_gen = [&](tqllm::muse_detail::MuseEngine & e, bool tree, std::vector<float> * first_lg = nullptr) {
         e.set_ignore_eos(true);
         e.set_tree(tree);
         e.spec_begin(prompt, n_gen, 0);
@@ -699,15 +699,15 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         auto g_gpu = make_muse_engine_gguf(bf_g, "", 512u, "", "bf16", false, {}, {}, false, 1, /*embed_host=*/0);
         auto g_ram = make_muse_engine_gguf(bf_g, "", 512u, "", "bf16", false, {}, {}, false, 1, /*embed_host=*/1);
         auto g_auto = make_muse_engine_gguf(bf_g, "", 512u, "", "bf16", false, {}, {}, false, 1, /*embed_host=*/-1);
-        if (g_gpu->host_placed_bytes(false) != 0u || g_gpu->host_placeable_bytes(false) != expect_bf16_b ||
-            g_ram->host_placed_bytes(false) != expect_bf16_b || g_ram->host_placeable_bytes(false) != 0u ||
+        if (g_gpu->memory_report().placed_embed != 0u || g_gpu->memory_report().placeable_embed != expect_bf16_b ||
+            g_ram->memory_report().placed_embed != expect_bf16_b || g_ram->memory_report().placeable_embed != 0u ||
             g_ram->kernels().find("(host)") == std::string::npos ||
             g_gpu->kernels().find("(host)") != std::string::npos ||
-            (g_auto->host_placed_bytes(false) + g_auto->host_placeable_bytes(false)) != expect_bf16_b) {
+            (g_auto->memory_report().placed_embed + g_auto->memory_report().placeable_embed) != expect_bf16_b) {
             std::printf("FAIL [muse15_embed_host_1gpu_meta] gpu=%zu/%zu ram=%zu/%zu auto=%zu/%zu k=%s\n",
-                        g_gpu->host_placed_bytes(false), g_gpu->host_placeable_bytes(false),
-                        g_ram->host_placed_bytes(false), g_ram->host_placeable_bytes(false),
-                        g_auto->host_placed_bytes(false), g_auto->host_placeable_bytes(false),
+                        g_gpu->memory_report().placed_embed, g_gpu->memory_report().placeable_embed,
+                        g_ram->memory_report().placed_embed, g_ram->memory_report().placeable_embed,
+                        g_auto->memory_report().placed_embed, g_auto->memory_report().placeable_embed,
                         g_ram->kernels().c_str());
             ++fails;
         }
@@ -768,10 +768,10 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         const auto out_q_gpu = run_gen(*q_gpu, true, &lg_q_gpu);
         const auto out_q_ram = run_gen(*q_ram, true, &lg_q_ram);
         const float d_q8 = max_diff(lg_q_gpu, lg_q_ram);
-        if (q_ram->host_placed_bytes(false) != expect_q8_b || q_gpu->host_placeable_bytes(false) != expect_q8_b ||
+        if (q_ram->memory_report().placed_embed != expect_q8_b || q_gpu->memory_report().placeable_embed != expect_q8_b ||
             out_q_gpu != out_q_ram || d_q8 != 0.0f) {
             std::printf("FAIL [muse15_embed_host_q8] bytes=%zu/%zu eq=%d max_diff=%.9f\n",
-                        q_ram->host_placed_bytes(false), q_gpu->host_placeable_bytes(false),
+                        q_ram->memory_report().placed_embed, q_gpu->memory_report().placeable_embed,
                         int(out_q_gpu == out_q_ram), d_q8);
             ++fails;
         }
@@ -780,9 +780,9 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         auto qtp_ram = make_muse_engine_gguf(q8_g, "", 512u, dfl_dir.string(), "bf16", false, {}, devs2, true, 1, /*embed_host=*/1);
         const auto out_qtp_gpu = run_gen(*qtp_gpu, false);
         const auto out_qtp_ram = run_gen(*qtp_ram, false);
-        if (qtp_ram->host_placed_bytes(false) != expect_q8_b || out_qtp_gpu != out_qtp_ram) {
+        if (qtp_ram->memory_report().placed_embed != expect_q8_b || out_qtp_gpu != out_qtp_ram) {
             std::printf("FAIL [muse15_embed_host_q8_tp2] bytes=%zu eq=%d\n",
-                        qtp_ram->host_placed_bytes(false), int(out_qtp_gpu == out_qtp_ram));
+                        qtp_ram->memory_report().placed_embed, int(out_qtp_gpu == out_qtp_ram));
             ++fails;
         }
     }
@@ -795,9 +795,9 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         const auto out_gpu = run_gen(*f_gpu, false, &lg_gpu);
         const auto out_ram = run_gen(*f_ram, false, &lg_ram);
         const float d_f32 = max_diff(lg_gpu, lg_ram);
-        if (f_ram->host_placed_bytes(false) != expect_bf16_b || out_gpu != out_ram || d_f32 != 0.0f) {
+        if (f_ram->memory_report().placed_embed != expect_bf16_b || out_gpu != out_ram || d_f32 != 0.0f) {
             std::printf("FAIL [muse15_embed_host_f32] bytes=%zu eq=%d max_diff=%.9f\n",
-                        f_ram->host_placed_bytes(false), int(out_gpu == out_ram), d_f32);
+                        f_ram->memory_report().placed_embed, int(out_gpu == out_ram), d_f32);
             ++fails;
         }
     }
@@ -810,9 +810,9 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         const auto out_ls_gpu = run_gen(*ls_gpu, false);
         const auto out_ls_ram = run_gen(*ls_ram, false);
         const auto out_ls_tree = run_gen(*ls_gpu, true);
-        if (ls_ram->host_placed_bytes(false) != expect_bf16_b || out_ls_ram != out_ls_gpu || out_ls_tree != out_ls_gpu) {
+        if (ls_ram->memory_report().placed_embed != expect_bf16_b || out_ls_ram != out_ls_gpu || out_ls_tree != out_ls_gpu) {
             std::printf("FAIL [muse15_embed_host_split_layer] bytes=%zu eq=%d tree_eq=%d\n",
-                        ls_ram->host_placed_bytes(false), int(out_ls_ram == out_ls_gpu), int(out_ls_tree == out_ls_gpu));
+                        ls_ram->memory_report().placed_embed, int(out_ls_ram == out_ls_gpu), int(out_ls_tree == out_ls_gpu));
             ++fails;
         }
 
@@ -827,12 +827,12 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         // Exercise block-16 tree verification + cached KV descriptor compaction on 2-GPU TP=2 across multiple turns.
         const auto out_tp_tree1 = run_gen(*tp_gpu, true);
         const auto out_tp_tree2 = run_gen(*tp_gpu, true);
-        if (tp_ram->host_placed_bytes(false) != expect_bf16_b ||
-            tp_gpu->host_placeable_bytes(false) != expect_bf16_b ||
+        if (tp_ram->memory_report().placed_embed != expect_bf16_b ||
+            tp_gpu->memory_report().placeable_embed != expect_bf16_b ||
             tp_ram->kernels().find("(host)/tp:2") == std::string::npos ||
             out_tp_ram != out_tp_gpu || out_tp_tree1 != out_tp_gpu || out_tp_tree2 != out_tp_gpu || d_tp != 0.0f) {
             std::printf("FAIL [muse15_embed_host_tp2] bytes=%zu/%zu k=%s eq=%d tree=%d/%d max_diff=%.9f\n",
-                        tp_ram->host_placed_bytes(false), tp_gpu->host_placeable_bytes(false),
+                        tp_ram->memory_report().placed_embed, tp_gpu->memory_report().placeable_embed,
                         tp_ram->kernels().c_str(), int(out_tp_ram == out_tp_gpu),
                         int(out_tp_tree1 == out_tp_gpu), int(out_tp_tree2 == out_tp_gpu), d_tp);
             ++fails;
@@ -849,8 +849,8 @@ int run_muse15_embed_host_case(const std::filesystem::path & dir, int dev_count)
         };
         auto run_np4 = [&](int emb_mode) {
             auto e = make_muse_engine_gguf(bf_g, "", 512u, dfl_dir.string(), "bf16", false, {}, {}, false, 4, emb_mode);
-            if (emb_mode == 1 && e->host_placed_bytes(false) != expect_bf16_b) {
-                std::printf("FAIL [muse15_embed_host_np4_meta] bytes=%zu\n", e->host_placed_bytes(false));
+            if (emb_mode == 1 && e->memory_report().placed_embed != expect_bf16_b) {
+                std::printf("FAIL [muse15_embed_host_np4_meta] bytes=%zu\n", e->memory_report().placed_embed);
                 ++fails;
             }
             for (int s = 0; s < 4; ++s) {
