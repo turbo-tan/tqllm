@@ -4,6 +4,13 @@
 #include "fitq2.hpp"
 #include "fitq_kernels.cuh"
 
+// MSVC does not accept a GNU attribute on a lambda.
+#ifdef _MSC_VER
+#define TQLLM_INLINE_LAMBDA
+#else
+#define TQLLM_INLINE_LAMBDA __attribute__((always_inline))
+#endif
+
 namespace tqllm::fitq {
 
 __device__ __forceinline__ void v2_apply_sign_nib(float (&v)[4], uint32_t nib) {
@@ -166,7 +173,7 @@ __device__ __forceinline__ void v2_mma32_smem_loop(
     const int c_vec = int(threadIdx.x) >> 3;
     const int v4 = int(threadIdx.x) & 7;
 
-    auto stage_block = [&](int b, V2PrefillActStage & st) __attribute__((always_inline)) {
+    auto stage_block = [&](int b, V2PrefillActStage & st) TQLLM_INLINE_LAMBDA {
         const uint32_t * x_blk = x_base + size_t(b << 5);
         if (q_aligned16) {
             if (c_vec < count) {
