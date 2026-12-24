@@ -168,6 +168,8 @@ struct Qwen4MetalDecodeRunner::Impl {
     const char* p_hc_up_mix = "k_q4d_hc_up_mix";
     const char* p_hc_up_mix_u4 = "k_q4d_hc_up_mix_u4";
     const char* p_hc_di_part = "k_q4d_hc_di_part";
+    const char* p_hc_comb_di_part = "k_q4d_hc_comb_di_part";
+    const char* p_hc_di_red16 = "k_q4d_hc_di_red16";
     const char* p_hc_up_mix_nax = "k_q4d_hc_up_mix_nax";
     const char* p_nax_col = "k_q4d_nax_col";
     std::unordered_map<uint64_t, MTL::ComputePipelineState*> naxf_cache;  // k_q4d_nax_colf by specialisation
@@ -572,40 +574,41 @@ public:
                 int gsplit = 1;
                 while (gsplit < 8 && blocks * gsplit < 64 && groups % (gsplit * 2 * tsplit) == 0) gsplit *= 2;
                 if (gsplit > 1) {
-                    if (comb) {
-                        enc_comb_norm(*comb->res_in, *comb->blk, comb->blk_mode, *comb->inj_prev,
-                                      *comb->gamma, *comb->res_out, norm_cur, true);
-                    }
+                    const bool fuse_comb = comb && m_ <= 8 && tsplit == 4 && gsplit >= sp.hc && gsplit % sp.hc == 0 &&
+                                           sp.hidden % ((gsplit / sp.hc) * tsplit * di_nax->group) == 0;
                     Q4DArgs ap = make_base_args(sp, m_);
-                    ap.K = di_nax->cols;
-                    ap.N = di_nax->rows;
-                    ap.GS = di_nax->group;
-                    ap.SPLIT = tsplit;
-                    ap.OMODE = gsplit;
-                    ap.WMODE = m_ <= 8 ? 8 : 16;
-                    ap.MXFP4 = int(di_nax->mxfp4);
-                    ap.TQ4 = int(di_nax->tq4);
-                    kname = r.p_hc_di_part;
-                    enc.set_input_array(di_nax->words, 0);
-                    enc.set_input_array(di_nax->scales, 1);
-                    enc.set_input_array(di_nax->biases, 2);
-                    enc.set_input_array(r.norm_half, 3);
-                    enc.set_output_array(r.hc_part_buf, 4);
-                    set_args(ap, 5);
+                    ap.K = di_nax->cols; ap.N = di_nax->rows; ap.GS = di_nax->group;
+                    ap.SPLIT = tsplit; ap.OMODE = gsplit; ap.WMODE = m_ <= 8 ? 8 : 16;
+                    ap.MXFP4 = int(di_nax->mxfp4); ap.TQ4 = int(di_nax->tq4);
+                    if (fuse_comb) {
+                        ap.BITS = comb->blk_mode; kname = r.p_hc_comb_di_part;
+                        enc.set_input_array(di_nax->words, 0); enc.set_input_array(di_nax->scales, 1); enc.set_input_array(di_nax->biases, 2);
+                        enc.set_input_array(*comb->res_in, 3); enc.set_input_array(*comb->blk, 4); enc.set_input_array(*comb->inj_prev, 5);
+                        enc.set_input_array(*comb->gamma, 6); enc.set_output_array(*comb->res_out, 7); enc.set_output_array(norm_cur, 8);
+                        enc.set_output_array(r.hc_part_buf, 9); set_args(ap, 10);
+                    } else {
+                        if (comb) enc_comb_norm(*comb->res_in, *comb->blk, comb->blk_mode, *comb->inj_prev, *comb->gamma, *comb->res_out, norm_cur, true);
+                        kname = r.p_hc_di_part;
+                        enc.set_input_array(di_nax->words, 0); enc.set_input_array(di_nax->scales, 1); enc.set_input_array(di_nax->biases, 2);
+                        enc.set_input_array(r.norm_half, 3); enc.set_output_array(r.hc_part_buf, 4); set_args(ap, 5);
+                    }
                     q4d_dispatch(enc, 2, MTL::Size(blocks, gsplit, 1), MTL::Size(32 * tsplit, 1, 1));
 
                     Q4DArgs au = make_base_args(sp, m_);
                     au.N = di_nax->rows; au.OMODE = gsplit; au.WMODE = m_ <= 8 ? 8 : 16;
                     au.GS = up_nax->group; au.MXFP4 = int(up_nax->mxfp4); au.TQ4 = int(up_nax->tq4);
                     au.DF_SLOT = df_slot; au.DF_COLS = df_slot >= 0 ? int(sp.dflash_layers.size()) * sp.hidden : 0;
+                    kname = r.p_hc_di_red16;
+                    enc.set_input_array(r.hc_part_buf, 0); enc.set_output_array(r.low16, 1); enc.set_output_array(inj_dst, 2);
+                    set_args(au, 3);
+                    q4d_dispatch(enc, 2, MTL::Size((sp.hc_low + sp.hc + 31) / 32, m_, 1), MTL::Size(32, 1, 1));
+
                     kname = r.p_hc_up_mix_nax;
                     enc.set_input_array(up_nax->words, 0); enc.set_input_array(up_nax->scales, 1); enc.set_input_array(up_nax->biases, 2);
-                    enc.set_input_array(norm_cur, 3); enc.set_input_array(r.hc_part_buf, 4);
+                    enc.set_input_array(norm_cur, 3); enc.set_input_array(r.low16, 4);
                     enc.set_output_array(r.blk_in32, 5); enc.set_output_array(out_dst, 6);
-                    if (df_slot >= 0) enc.set_output_array(df_out, 7);
-                    else enc.set_input_array(r.dummy_u16_df, 7);
-                    enc.set_output_array(inj_dst, 8);
-                    set_args(au, 9);
+                    if (df_slot >= 0) enc.set_output_array(df_out, 7); else enc.set_input_array(r.dummy_u16_df, 7);
+                    set_args(au, 8);
                     q4d_dispatch(enc, 256, MTL::Size(sp.hidden / 32, 1, 1), MTL::Size(32 * sp.hc, 1, 1));
                     return;
                 }

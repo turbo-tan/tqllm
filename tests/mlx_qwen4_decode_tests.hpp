@@ -821,3 +821,82 @@ static void test_q4_tree_walk_gather() {
     cch[5] = 4242;
     run_case("chain16_mid", cids, cpar, cch, 4096, 16);
 }
+
+static void test_q4d_hc_comb_di_parity() {
+    if (!m5_matrix_unit()) return;
+    // Verify fused k_q4d_hc_comb_di_part + tiled k_q4d_hc_up_mix_nax matches unfused k_q4d_hc_combine_norm + k_q4d_hc_di_part bit-for-bit.
+    const int H = 1024, hc = 4, hc_low = 256, K = hc * H, g = 64;
+    const int heads = 4, kvheads = 2, hd = 256, E = 16, topk = 2, ff = 64, V = 64;
+    auto di_m = q4t_mk_q4(hc_low + hc, K, g, 0.31f, true);
+    auto up_m = q4t_mk_q4(K, hc_low, g, 0.71f, false);
+    auto qkv_m = q4t_mk_q4((2 * heads + 2 * kvheads) * hd, H, g, 1.11f);
+    auto o_m = q4t_mk_q4(H, heads * hd, g, 1.51f);
+    auto rsh_m = q4t_mk_q4(E + 1, H, g, 1.91f, true);
+    auto sh_gu = q4t_mk_q4(2 * ff, H, g, 2.31f);
+    auto sh_dn = q4t_mk_q4(H, ff, g, 2.71f);
+    auto lm_m = q4t_mk_q4(V, H, g, 3.11f);
+    auto ones_hc = mx::ones({hc, H}, mx::float32), ones_hd = mx::ones({hd}, mx::float32);
+    mx::eval(ones_hc, ones_hd);
+
+    Q4DecodeModelSpec sp{};
+    sp.layers = 2; sp.hidden = H; sp.hc = hc; sp.hc_low = hc_low;
+    sp.heads = heads; sp.kvheads = kvheads; sp.hd = hd; sp.rot = 64;
+    sp.theta = 10000000.0f; sp.eps = 1e-6f;
+    sp.kh = 2; sp.vh = 4; sp.dk = 128; sp.dv = 128; sp.conv = 4;
+    sp.experts = E; sp.topk = topk; sp.ff_exp = ff; sp.ff_sh = ff; sp.vocab = V;
+    sp.dflash_layers = {0, 1}; sp.out_hc_norm = ones_hc;
+    sp.out_hc_down = q4d_mat_from(di_m, false); sp.out_hc_up = q4d_mat_from(up_m, false);
+    sp.lm_head = q4d_mat_from(lm_m, true);
+
+    for (int l = 0; l < 2; ++l) {
+        Q4DecodeLayerSpec ls{};
+        ls.full_attn = true; ls.hc_attn_norm = ones_hc; ls.hc_ffn_norm = ones_hc;
+        ls.hc_attn_di = q4d_mat_from(di_m, false); ls.hc_attn_up = q4d_mat_from(up_m, false);
+        ls.hc_ffn_di = ls.hc_attn_di; ls.hc_ffn_up = ls.hc_attn_up;
+        ls.hc_attn_di_nax = q4d_mat_from(di_m, true); ls.hc_attn_up_nax = q4d_mat_from(up_m, true);
+        ls.hc_ffn_di_nax = ls.hc_attn_di_nax; ls.hc_ffn_up_nax = ls.hc_attn_up_nax;
+        ls.attn_qkv = q4d_mat_from(qkv_m, true); ls.attn_o = q4d_mat_from(o_m, true);
+        ls.attn_q_norm = ones_hd; ls.attn_k_norm = ones_hd;
+        ls.router_sh = q4d_mat_from(rsh_m, false);
+        ls.shared_gu = q4d_mat_from(sh_gu, true); ls.shared_down = q4d_mat_from(sh_dn, true);
+        ls.exps_gate = q4t_mk_exp(E, ff, H, g, 3.51f + l * 0.1f); ls.exps_up = q4t_mk_exp(E, ff, H, g, 3.91f + l * 0.1f);
+        ls.exps_down = q4t_mk_exp(E, H, ff, g, 4.31f + l * 0.1f);
+        sp.layer_specs.push_back(std::move(ls));
+    }
+
+    Qwen4MetalDecodeRunner runner(std::move(sp));
+    for (int m : {2, 7, 8, 9, 16}) {
+        std::vector<float> xv(size_t(m) * hc * H);
+        for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.031f * float(i) + 0.1f * float(m)) * 0.4f;
+        auto x = mx::array(xv.data(), {m, hc, H}, mx::float32);
+        mx::eval(x);
+        auto kc0 = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16), vc0 = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
+        auto kc1 = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16), vc1 = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
+        mx::eval(kc0, vc0, kc1, vc1);
+        Q4DecodeStateSlot slot{};
+        slot.k_cache = {&kc0, &kc1}; slot.v_cache = {&vc0, &vc1};
+        slot.qsa_index = {nullptr, nullptr}; slot.qsa_blocks = {nullptr, nullptr};
+        slot.qsa_made = {0, 0}; slot.qsa_want = {0, 0}; slot.qsa_sparse = {0, 0};
+        slot.gdn_conv = {nullptr, nullptr}; slot.gdn_state = {nullptr, nullptr}; slot.gdn_pending = {nullptr, nullptr};
+        slot.head_outside = true;
+        runner.prepare_state_buffers(slot, 16);
+        auto fo = runner.forward(x, slot, 0, nullptr, nullptr, nullptr, true, true, false, 0, 2, nullptr);
+        mx::eval(fo.logits, *fo.dflash_feats);
+        // Compare against running each layer as its own slice (unfused across layer 0 -> 1 boundary)
+        auto kc0b = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16), vc0b = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
+        auto kc1b = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16), vc1b = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
+        mx::eval(kc0b, vc0b, kc1b, vc1b);
+        slot.k_cache = {&kc0b, &kc1b}; slot.v_cache = {&vc0b, &vc1b};
+        auto f0 = runner.forward(x, slot, 0, nullptr, nullptr, nullptr, true, true, false, 0, 1, nullptr);
+        slot.reuse_norm = true;
+        auto f1 = runner.forward(f0.logits, slot, 0, nullptr, nullptr, nullptr, true, true, false, 1, 2, &*f0.dflash_feats);
+        slot.reuse_norm = false;
+        mx::eval(f1.logits, *f1.dflash_feats);
+        auto diff = mx::max(mx::abs(mx::subtract(fo.logits, f1.logits)));
+        auto df_diff = mx::max(mx::abs(mx::subtract(mx::astype(*fo.dflash_feats, mx::float32), mx::astype(*f1.dflash_feats, mx::float32))));
+        mx::eval(diff, df_diff);
+        std::printf("hc_comb_di_parity m=%d logits_diff=%.6f df_diff=%.6f\n", m, diff.item<float>(), df_diff.item<float>());
+        check(diff.item<float>() == 0.0f, "hc_comb_di_logits_exact");
+        check(df_diff.item<float>() == 0.0f, "hc_comb_di_df_exact");
+    }
+}
