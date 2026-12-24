@@ -17,6 +17,7 @@
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
 #include "os_file.hpp"
+#include "spec_runner.hpp"
 #include "suffix_copy.hpp"
 #include "token_sampling.hpp"
 #include "tq3_expert_cache.hpp"
@@ -396,8 +397,8 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
                                         int drafts, uint64_t * stats) override;
     const std::vector<uint32_t> & spec_tokens(int) const override { return generated; }
     void spec_live_stats(int, uint64_t & drafted, uint64_t & accepted) const override {
-        drafted = spec_drafted;
-        accepted = spec_accepted;
+        drafted = spec_count.drafted;
+        accepted = spec_count.accepted;
     }
     bool first_logits(std::vector<float> & out) const override;
     bool available() const noexcept override { return !unusable.load(std::memory_order_acquire); }
@@ -479,7 +480,9 @@ struct NemoChonkCuda final : Engine, MemoryLoans {
     bool spec_draft_explicit = false;
     int mtp_cur_depth = 2;
     int spec_reject_streak = 0;
-    uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+    spec::SpecCounters spec_count;
+    spec::SpecRunner<spec::SpecRule> spec_runner;  // the decode step (spec_runner.hpp)
+    struct StepOps;                                // nemochonk_cuda.cpp
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;
 

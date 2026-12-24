@@ -18,6 +18,7 @@
 #include "muse_vmm_kv.hpp"
 #include "nvfp4_dense_mma.cuh"
 #include "quant_kernels.cuh"
+#include "spec_runner.hpp"
 #include "token_sampling.hpp"
 #include "tqllm/tokenizer.hpp"
 #include "weight_format.hpp"
@@ -259,8 +260,8 @@ struct MuseEngine final : Engine {
         std::vector<uint32_t> out;
         bool done = true;
         std::chrono::steady_clock::time_point t1;
-        uint64_t prefill_us = 0, steps = 0;
-        uint64_t draft_proposed = 0, draft_accepted = 0;
+        uint64_t prefill_us = 0;
+        spec::SpecCounters n;
         int req_drafts = 0;
     };
     struct SlotState {
@@ -286,6 +287,23 @@ struct MuseEngine final : Engine {
     const SlotState & sl() const { return slot_[size_t(cur_slot_)]; }
     SlotState & sl(int s) { return slot_.at(size_t(s)); }
     const SlotState & sl(int s) const { return slot_.at(size_t(s)); }
+
+    // The decode step is the shared runner (spec_runner.hpp). The anchor joins the output in the step that reads it, an
+    // end-of-sequence token never does, and a path may run past one: its rows stay in the K/V and in `cached`.
+    struct StepRule : spec::SpecRule {
+        static constexpr bool anchor_in_output = false, accept_eos = true;
+        static constexpr size_t spare_context = 1;
+    };
+    using Runner = spec::SpecRunner<StepRule>;
+    struct SlotOps;  // muse_spec.cpp
+    struct StepOps;
+    Runner runner_;
+    Runner::Seq sequence(SlotState & st) { return {st.gen.out, st.gen.tok, st.gen.pos, st.gen.count, context_}; }
+    bool greedy_head(const SlotState & st) const;     // the argmax decides: no logits to the host
+    bool draws_top16(const SlotState & st) const;     // sampled from the head's top 16
+    int draft_depth(const SlotState & st) const;      // most drafts of a step, before the answer's and the context's limits
+    void inject_kept(int rows, uint32_t pos);         // the kept rows' features to the current slot's drafter
+    uint32_t pick_verify_row(SlotState & st, int row);  // from the full logits of one verify row
 
     struct BatchSeg {
         int slot = 0;

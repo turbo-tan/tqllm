@@ -108,6 +108,7 @@ public:
         const std::vector<float> path_lp(drafted[2].data<float>(), drafted[2].data<float>() + ids.size());
         const auto plan = force_nodes_ > 0 ? mlx_backend::qwen4_plan_step(ids, parents, std::vector<float>(ids.size(), 0.f), {}, 0.0)
                                            : mlx_backend::qwen4_plan_step(ids, parents, path_lp, copy, odds_.chance(match));
+        model_.prefetch_ple_tree(plan.ids, plan.parents);
         const int nodes = int(plan.ids.size());
         if (prof_) prof_->lap(Qwen4DfCycleProf::kDraft);
         mlx_backend::Qwen4::Verification ticket;

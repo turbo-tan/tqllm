@@ -773,7 +773,7 @@ void NemoChonkCuda::spec_abort(int) {
     mtp.has_prev_h = false;
     mtp.pending_toks.clear();
     pending_async_promotes.clear();
-    spec_steps = spec_drafted = spec_accepted = 0;
+    spec_count = {};
     spec_reject_streak = 0;
     first_logits_ready = false;
     valid = false;
@@ -800,7 +800,7 @@ void NemoChonkCuda::spec_prefill_begin(const std::vector<uint32_t> & ids, uint32
         for (const auto & im : active_images) {
             cur_imgs.push_back({im.at, im.count, im.nx, im.ny, im.key});
         }
-        spec_steps = spec_drafted = spec_accepted = 0;
+        spec_count = {};
         spec_reject_streak = 0;
         // MTP (when enabled) or SuffixCopy speculative drafting when drafts >= 0.
         // Default MTP adapts 1..7 on VRAM-heavy full-RAM (tier 0) or 0..6 with cumulative-prob gating (tiers 1..3).
@@ -1065,129 +1065,92 @@ void NemoChonkCuda::spec_begin(const std::vector<uint32_t> & ids, uint32_t limit
     while (spec_prefill_step()) {}
 }
 
+// One decode step for the shared runner (spec_runner.hpp): MTP or copy drafts, the verify block, the exact GDP rollback.
+struct NemoChonkCuda::StepOps {
+    NemoChonkCuda & e;
+    std::array<uint32_t, kNemoChonkVerifyMax> next{};  // the model's token after each verify row
+
+    bool ends(uint32_t t) const { return !e.ignore_eos && t == e.eos(); }
+    void begin() {}
+    int depth() const {
+        if (!e.mtp_enabled || e.spec_draft_explicit) return e.spec_draft_limit;
+        return e.uses_cum_prob_mtp_gate() ? nemochonk_mtp_max_depth(e.spec_draft_limit, true) : e.mtp_cur_depth;
+    }
+    bool draft(int budget, spec::SpecBlock<> & b) {
+        std::vector<uint32_t> d;
+        if (e.mtp_enabled) e.mtp_draft_tokens(budget, d, /*client=*/true);
+        else if (e.spec_reject_streak < 3) d = e.copy_idx.propose(budget);
+        b.append(d.begin(), d.end());
+        return !d.empty();
+    }
+    uint32_t plain(uint32_t anchor) {
+        const uint32_t tok = e.forward(&anchor, int(e.position), 1, /*sample=*/true, nullptr, /*is_prefill=*/false,
+                                       /*need_logits_on_rank0=*/false, /*client=*/true);
+        if (e.pc_live) e.pc_seq.push_back(anchor);
+        if (e.mtp_enabled && e.spec_draft_limit > 0) {
+            if (e.mtp_pending_count < kNemoChonkVerifyMax) {
+                if (e.mtp.loaded) {
+                    const size_t cur_p = e.mtp.pending_toks.size();
+                    nemochonk_check(cudaMemcpyAsync(e.mtp.h_in + cur_p * size_t(e.cfg.hidden), e.mtp.h_prev_last,
+                                                    size_t(e.cfg.hidden) * sizeof(float),
+                                                    cudaMemcpyDeviceToDevice, e.s()), "staging single-step MTP h_in");
+                    e.mtp.pending_toks.push_back(tok);
+                }
+                ++e.mtp_pending_count;
+            } else {
+                if (e.mtp.loaded) e.mtp.pending_toks.clear();
+                e.mtp_pending_count = 0;
+                e.mtp_live_ok = false;
+            }
+        }
+        if (e.spec_reject_streak > 0) --e.spec_reject_streak;
+        return tok;
+    }
+    void verify(spec::SpecBlock<> & b) {
+        e.forward_verify(b.tok.data(), int(e.position), b.rows(), next.data(), /*client=*/true);
+    }
+    uint32_t target(const spec::SpecBlock<> &, int row, int) const { return next[size_t(row)]; }
+    void commit(const spec::SpecBlock<> & b, const spec::SpecWalk<> & w) {
+        const int accepted = w.accepted(), drafted = b.drafts();
+        e.commit_verify(w.rows());
+        if (e.pc_live) e.pc_seq.insert(e.pc_seq.end(), b.tok.begin(), b.tok.begin() + w.rows());
+        if (e.mtp_enabled && e.spec_draft_limit > 0) {
+            if (e.mtp.loaded) e.mtp_record_verify_commit(next.data(), accepted);
+            e.mtp_pending_count = w.rows();
+        }
+        if (e.mtp_enabled && e.mtp.loaded && debug_on("profile")) {
+            for (size_t i = 0; i < size_t(drafted) && i < e.mtp.last_draft_probs.size(); ++i) {
+                const float p = e.mtp.last_draft_probs[i];
+                const size_t bi = p < 0.55f ? 0u : (p < 0.65f ? 1u : (p < 0.75f ? 2u : (p < 0.85f ? 3u : (p < 0.95f ? 4u : 5u))));
+                const size_t di = std::min<size_t>(i, 5u);
+                ++e.dec_prof.mtp_bin_draft[bi];
+                ++e.dec_prof.mtp_d_draft[di];
+                if (int(i) < accepted) {
+                    ++e.dec_prof.mtp_bin_acc[bi];
+                    ++e.dec_prof.mtp_d_acc[di];
+                }
+            }
+        }
+        e.spec_reject_streak = (accepted == 0) ? (e.spec_reject_streak + 1) : 0;
+        if (e.mtp_enabled && !e.spec_draft_explicit && !e.uses_cum_prob_mtp_gate() && e.spec_draft_limit >= 2) {
+            const int max_d = nemochonk_mtp_max_depth(e.spec_draft_limit, false);
+            int & depth = e.mtp_cur_depth;
+            if (accepted == drafted && drafted == depth) depth = std::min(max_d, depth + 1);
+            else if (accepted == 0 && e.spec_reject_streak >= 2) depth = std::max(1, depth - 1);
+            else if (accepted + 2 <= drafted) depth = std::max(2, depth - 1);
+        }
+    }
+    void emitted(const uint32_t * t, size_t n) {
+        if (!e.mtp_enabled && e.spec_draft_limit > 0) e.copy_idx.append(t, n);
+    }
+};
+
 bool NemoChonkCuda::spec_advance() {
     require_usable();
     if (!valid) throw std::logic_error("nemochonk: spec_advance() called in invalid state");
     first_logits_ready = false;
-    if (generated.empty() || generated.size() >= generation_limit || position >= capacity) return false;
-    if (!ignore_eos && pending_token == eos()) return false;
-
     try {
-        const size_t rem_gen = size_t(generation_limit) - generated.size();
-        const size_t rem_ctx = size_t(capacity - position);
-        const int target_draft = (mtp_enabled && !spec_draft_explicit)
-                                     ? (uses_cum_prob_mtp_gate()
-                                            ? nemochonk_mtp_max_depth(spec_draft_limit, true)
-                                            : mtp_cur_depth)
-                                     : spec_draft_limit;
-        const int max_draft = (target_draft > 0 && rem_gen > 1 && rem_ctx > 1)
-                                  ? int(std::min<size_t>({size_t(target_draft), rem_gen - 1, rem_ctx - 1}))
-                                  : 0;
-
-        std::vector<uint32_t> draft;
-        if (max_draft > 0) {
-            if (mtp_enabled) {
-                mtp_draft_tokens(max_draft, draft, /*client=*/true);
-            } else if (spec_reject_streak < 3) {
-                draft = copy_idx.propose(max_draft);
-                if (int(draft.size()) > max_draft) draft.resize(size_t(max_draft));
-            }
-        }
-
-        if (draft.empty()) {
-            const uint32_t fed_tok = pending_token;
-            const uint32_t next = forward(&fed_tok, int(position), 1, /*sample=*/true, nullptr,
-                                          /*is_prefill=*/false, /*need_logits_on_rank0=*/false, /*client=*/true);
-            if (pc_live) pc_seq.push_back(fed_tok);
-            ++spec_steps;
-            pending_token = next;
-            if (mtp_enabled && spec_draft_limit > 0) {
-                if (mtp_pending_count < kNemoChonkVerifyMax) {
-                    if (mtp.loaded) {
-                        const size_t cur_p = mtp.pending_toks.size();
-                        nemochonk_check(cudaMemcpyAsync(mtp.h_in + cur_p * size_t(cfg.hidden), mtp.h_prev_last,
-                                                        size_t(cfg.hidden) * sizeof(float),
-                                                        cudaMemcpyDeviceToDevice, s()), "staging single-step MTP h_in");
-                        mtp.pending_toks.push_back(next);
-                    }
-                    ++mtp_pending_count;
-                } else {
-                    if (mtp.loaded) mtp.pending_toks.clear();
-                    mtp_pending_count = 0;
-                    mtp_live_ok = false;
-                }
-            }
-            if (!ignore_eos && next == eos()) return false;
-            generated.push_back(next);
-            if (!mtp_enabled && spec_draft_limit > 0) copy_idx.append(next);
-            if (spec_reject_streak > 0) --spec_reject_streak;
-            return generated.size() < generation_limit && position < capacity;
-        }
-
-        // Multi-token MTP / SuffixCopy verify + exact GDP rollback on partial acceptance
-        std::vector<uint32_t> block;
-        block.reserve(1 + draft.size());
-        block.push_back(pending_token);
-        block.insert(block.end(), draft.begin(), draft.end());
-
-        std::vector<uint32_t> next_ids(block.size());
-        forward_verify(block.data(), int(position), int(block.size()), next_ids.data(), /*client=*/true);
-
-        int accepted = 0;
-        for (size_t i = 0; i < draft.size(); ++i) {
-            if (!ignore_eos && next_ids[i] == eos()) break;
-            if (next_ids[i] == draft[i]) ++accepted;
-            else break;
-        }
-        const int commit_k = 1 + accepted;
-        commit_verify(commit_k);
-        if (pc_live) pc_seq.insert(pc_seq.end(), block.begin(), block.begin() + commit_k);
-        if (mtp_enabled && spec_draft_limit > 0) {
-            if (mtp.loaded) mtp_record_verify_commit(next_ids.data(), accepted);
-            mtp_pending_count = commit_k;
-        }
-
-        ++spec_steps;
-        spec_drafted += uint64_t(draft.size());
-        spec_accepted += uint64_t(accepted);
-        if (mtp_enabled && mtp.loaded && debug_on("profile")) {
-            for (size_t i = 0; i < draft.size() && i < mtp.last_draft_probs.size(); ++i) {
-                const float p = mtp.last_draft_probs[i];
-                const size_t bi = p < 0.55f ? 0u : (p < 0.65f ? 1u : (p < 0.75f ? 2u : (p < 0.85f ? 3u : (p < 0.95f ? 4u : 5u))));
-                const size_t di = std::min<size_t>(i, 5u);
-                ++dec_prof.mtp_bin_draft[bi];
-                ++dec_prof.mtp_d_draft[di];
-                if (int(i) < accepted) {
-                    ++dec_prof.mtp_bin_acc[bi];
-                    ++dec_prof.mtp_d_acc[di];
-                }
-            }
-        }
-        spec_reject_streak = (accepted == 0) ? (spec_reject_streak + 1) : 0;
-        if (mtp_enabled && !spec_draft_explicit && !uses_cum_prob_mtp_gate() && spec_draft_limit >= 2) {
-            const int max_d = nemochonk_mtp_max_depth(spec_draft_limit, false);
-            const int d_used = int(draft.size());
-            if (accepted == d_used && d_used == mtp_cur_depth) {
-                mtp_cur_depth = std::min(max_d, mtp_cur_depth + 1);
-            } else if (accepted == 0 && spec_reject_streak >= 2) {
-                mtp_cur_depth = std::max(1, mtp_cur_depth - 1);
-            } else if (accepted + 2 <= d_used) {
-                mtp_cur_depth = std::max(2, mtp_cur_depth - 1);
-            }
-        }
-
-        bool hit_eos = false;
-        for (int i = 0; i < commit_k && generated.size() < generation_limit; ++i) {
-            const uint32_t tok = next_ids[size_t(i)];
-            pending_token = tok;
-            if (!ignore_eos && tok == eos()) {
-                hit_eos = true;
-                break;
-            }
-            generated.push_back(tok);
-            if (!mtp_enabled && spec_draft_limit > 0) copy_idx.append(tok);
-        }
-        return !hit_eos && generated.size() < generation_limit && position < capacity;
+        return spec_runner.advance({generated, pending_token, position, generation_limit, capacity}, spec_count, StepOps{*this});
     } catch (...) {
         fail();
         throw;
@@ -1281,9 +1244,9 @@ void NemoChonkCuda::log_host_tier_profile() const {
 
 std::vector<uint32_t> NemoChonkCuda::spec_finish(uint64_t * stats) {
     if (stats) {
-        stats[0] = spec_steps;
-        stats[1] = spec_drafted;
-        stats[2] = spec_accepted;
+        stats[0] = spec_count.steps;
+        stats[1] = spec_count.drafted;
+        stats[2] = spec_count.accepted;
         stats[3] = elapsed_us(prefill_done, Clock::now());
         stats[4] = prefill_us;
     }

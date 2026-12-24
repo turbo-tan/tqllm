@@ -821,3 +821,171 @@ static void test_q4_tree_walk_gather() {
     cch[5] = 4242;
     run_case("chain16_mid", cids, cpar, cch, 4096, 16);
 }
+
+static void test_q4d_hc_comb_di_parity() {
+    if (!m5_matrix_unit()) return;
+    // Verify fused k_q4d_hc_comb_di_part + tiled k_q4d_hc_up_mix_nax matches unfused k_q4d_hc_combine_norm + k_q4d_hc_di_part bit-for-bit.
+    const int H = 1024, hc = 4, hc_low = 256, K = hc * H, g = 64;
+    const int heads = 4, kvheads = 2, hd = 256, E = 16, topk = 2, ff = 64, V = 64;
+    auto di_m = q4t_mk_q4(hc_low + hc, K, g, 0.31f, true);
+    auto up_m = q4t_mk_q4(K, hc_low, g, 0.71f, false);
+    auto qkv_m = q4t_mk_q4((2 * heads + 2 * kvheads) * hd, H, g, 1.11f);
+    auto o_m = q4t_mk_q4(H, heads * hd, g, 1.51f);
+    auto rsh_m = q4t_mk_q4(E + 1, H, g, 1.91f, true);
+    auto sh_gu = q4t_mk_q4(2 * ff, H, g, 2.31f);
+    auto sh_dn = q4t_mk_q4(H, ff, g, 2.71f);
+    auto lm_m = q4t_mk_q4(V, H, g, 3.11f);
+    auto ones_hc = mx::ones({hc, H}, mx::float32), ones_hd = mx::ones({hd}, mx::float32);
+    mx::eval(ones_hc, ones_hd);
+
+    Q4DecodeModelSpec sp{};
+    sp.layers = 2; sp.hidden = H; sp.hc = hc; sp.hc_low = hc_low;
+    sp.heads = heads; sp.kvheads = kvheads; sp.hd = hd; sp.rot = 64;
+    sp.theta = 10000000.0f; sp.eps = 1e-6f;
+    sp.kh = 2; sp.vh = 4; sp.dk = 128; sp.dv = 128; sp.conv = 4;
+    sp.experts = E; sp.topk = topk; sp.ff_exp = ff; sp.ff_sh = ff; sp.vocab = V;
+    sp.dflash_layers = {0, 1}; sp.out_hc_norm = ones_hc;
+    sp.out_hc_down = q4d_mat_from(di_m, false); sp.out_hc_up = q4d_mat_from(up_m, false);
+    sp.lm_head = q4d_mat_from(lm_m, true);
+
+    for (int l = 0; l < 2; ++l) {
+        Q4DecodeLayerSpec ls{};
+        ls.full_attn = true; ls.hc_attn_norm = ones_hc; ls.hc_ffn_norm = ones_hc;
+        ls.hc_attn_di = q4d_mat_from(di_m, false); ls.hc_attn_up = q4d_mat_from(up_m, false);
+        ls.hc_ffn_di = ls.hc_attn_di; ls.hc_ffn_up = ls.hc_attn_up;
+        ls.hc_attn_di_nax = q4d_mat_from(di_m, true); ls.hc_attn_up_nax = q4d_mat_from(up_m, true);
+        ls.hc_ffn_di_nax = ls.hc_attn_di_nax; ls.hc_ffn_up_nax = ls.hc_attn_up_nax;
+        ls.attn_qkv = q4d_mat_from(qkv_m, true); ls.attn_o = q4d_mat_from(o_m, true);
+        ls.attn_q_norm = ones_hd; ls.attn_k_norm = ones_hd;
+        ls.router_sh = q4d_mat_from(rsh_m, false);
+        ls.shared_gu = q4d_mat_from(sh_gu, true); ls.shared_down = q4d_mat_from(sh_dn, true);
+        ls.exps_gate = q4t_mk_exp(E, ff, H, g, 3.51f + l * 0.1f); ls.exps_up = q4t_mk_exp(E, ff, H, g, 3.91f + l * 0.1f);
+        ls.exps_down = q4t_mk_exp(E, H, ff, g, 4.31f + l * 0.1f);
+        sp.layer_specs.push_back(std::move(ls));
+    }
+
+    Qwen4MetalDecodeRunner runner(std::move(sp));
+    for (int m : {2, 7, 8, 9, 16}) {
+        std::vector<float> xv(size_t(m) * hc * H);
+        for (size_t i = 0; i < xv.size(); ++i) xv[i] = std::sin(0.031f * float(i) + 0.1f * float(m)) * 0.4f;
+        auto x = mx::array(xv.data(), {m, hc, H}, mx::float32);
+        mx::eval(x);
+        auto kc0 = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16), vc0 = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
+        auto kc1 = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16), vc1 = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
+        mx::eval(kc0, vc0, kc1, vc1);
+        Q4DecodeStateSlot slot{};
+        slot.k_cache = {&kc0, &kc1}; slot.v_cache = {&vc0, &vc1};
+        slot.qsa_index = {nullptr, nullptr}; slot.qsa_blocks = {nullptr, nullptr};
+        slot.qsa_made = {0, 0}; slot.qsa_want = {0, 0}; slot.qsa_sparse = {0, 0};
+        slot.gdn_conv = {nullptr, nullptr}; slot.gdn_state = {nullptr, nullptr}; slot.gdn_pending = {nullptr, nullptr};
+        slot.head_outside = true;
+        runner.prepare_state_buffers(slot, 16);
+        auto fo = runner.forward(x, slot, 0, nullptr, nullptr, nullptr, true, true, false, 0, 2, nullptr);
+        mx::eval(fo.logits, *fo.dflash_feats);
+        // Compare against running each layer as its own slice (unfused across layer 0 -> 1 boundary)
+        auto kc0b = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16), vc0b = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
+        auto kc1b = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16), vc1b = mx::zeros({1, kvheads, 64, hd}, mx::bfloat16);
+        mx::eval(kc0b, vc0b, kc1b, vc1b);
+        slot.k_cache = {&kc0b, &kc1b}; slot.v_cache = {&vc0b, &vc1b};
+        auto f0 = runner.forward(x, slot, 0, nullptr, nullptr, nullptr, true, true, false, 0, 1, nullptr);
+        slot.reuse_norm = true;
+        auto f1 = runner.forward(f0.logits, slot, 0, nullptr, nullptr, nullptr, true, true, false, 1, 2, &*f0.dflash_feats);
+        slot.reuse_norm = false;
+        mx::eval(f1.logits, *f1.dflash_feats);
+        auto diff = mx::max(mx::abs(mx::subtract(fo.logits, f1.logits)));
+        auto df_diff = mx::max(mx::abs(mx::subtract(mx::astype(*fo.dflash_feats, mx::float32), mx::astype(*f1.dflash_feats, mx::float32))));
+        mx::eval(diff, df_diff);
+        std::printf("hc_comb_di_parity m=%d logits_diff=%.6f df_diff=%.6f\n", m, diff.item<float>(), df_diff.item<float>());
+        check(diff.item<float>() == 0.0f, "hc_comb_di_logits_exact");
+        check(df_diff.item<float>() == 0.0f, "hc_comb_di_df_exact");
+    }
+}
+
+void test_ple_coalesced_and_peek_tree() {
+    namespace fs = std::filesystem;
+    // 1. ple_peek_tree matches PleTokenHistory::append_tree on empty, non-empty, EOS, chain, and branching trees
+    {
+        tqllm::PleHashConfig cfg;
+        cfg.ngram = 4; cfg.heads_per_ngram = 2; cfg.eos = 2; cfg.image = 3;
+        cfg.multipliers = {1315423911ULL, 2654435761ULL, 97531ULL, 54321ULL};
+        cfg.offsets = {0, 1000, 2000, 3000, 4000, 5000};
+        cfg.vocab_sizes = {997, 991, 983, 977, 971, 967};
+        cfg.validate();
+        const std::vector<std::vector<int32_t>> hists{{}, {10, 20}, {10, 2, 30, 40, 50}};
+        const std::vector<uint32_t> toks{101, 102, 103, 104, 105, 106, 2, 108};
+        const std::vector<int32_t> pars{-1, 0, 1, 0, 3, 1, 4, 6};
+        const std::vector<int32_t> toks_i(toks.begin(), toks.end());
+        for (size_t hi = 0; hi < hists.size(); ++hi) {
+            tqllm::PleTokenHistory h(cfg, 64);
+            h.assign(hists[hi]);
+            auto peeked = ple_peek_tree(cfg, h.tokens(), toks, pars);
+            auto appended = h.append_tree(toks_i, pars);
+            check(peeked == appended, "ple_peek_tree_exact");
+        }
+    }
+    // 2. HostMlxRowTable coalesced pread (multi-shard, neighboring + far + duplicates + >2048 batch, MXFP4 & affine)
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool is_mx = (mode == 0);
+        const int cols = 128, sh0_rows = 1500, sh1_rows = 1500, total = sh0_rows + sh1_rows;
+        const size_t wb = cols / 2, sb = size_t(cols / 32) * (is_mx ? 1u : 2u);
+        const size_t rb = wb + sb * (is_mx ? 1u : 2u);
+        const auto p0 = fs::temp_directory_path() / (is_mx ? "tqllm_ple_coal_mx0.bin" : "tqllm_ple_coal_af0.bin");
+        const auto p1 = fs::temp_directory_path() / (is_mx ? "tqllm_ple_coal_mx1.bin" : "tqllm_ple_coal_af1.bin");
+        auto write_shard = [&](const fs::path& p, int rows, uint32_t seed) {
+            std::ofstream f(p, std::ios::binary);
+            uint32_t h = seed;
+            std::vector<uint8_t> buf(size_t(rows) * rb);
+            for (size_t i = 0; i < size_t(rows) * wb; ++i) { h ^= h << 13; h ^= h >> 17; h ^= h << 5; buf[i] = uint8_t(h); }
+            for (size_t i = 0; i < size_t(rows) * sb; ++i) buf[size_t(rows) * wb + i] = uint8_t(is_mx ? (120 + i % 12) : (0x3c + (i & 3)));
+            if (!is_mx) for (size_t i = 0; i < size_t(rows) * sb; ++i) buf[size_t(rows) * (wb + sb) + i] = uint8_t(0x38 + (i & 3));
+            f.write(reinterpret_cast<const char*>(buf.data()), std::streamsize(buf.size()));
+        };
+        write_shard(p0, sh0_rows, 0x12345678u);
+        write_shard(p1, sh1_rows, 0x87654321u);
+        auto build_tbl = [&](HostMlxRowTable& t) {
+            auto f0 = std::make_shared<HostMlxRowTable::SharedFd>(); f0->fd = ::open(p0.c_str(), O_RDONLY);
+            auto f1 = std::make_shared<HostMlxRowTable::SharedFd>(); f1->fd = ::open(p1.c_str(), O_RDONLY);
+            t.fds = {f0, f1};
+            HostMlxRowTable::Shard s0, s1;
+            s0.row_end = sh0_rows; s0.w_fd = s0.s_fd = s0.b_fd = f0->fd;
+            s0.w_off = 0; s0.s_off = uint64_t(sh0_rows) * wb; s0.b_off = uint64_t(sh0_rows) * (wb + sb);
+            s1.row_end = total; s1.w_fd = s1.s_fd = s1.b_fd = f1->fd;
+            s1.w_off = 0; s1.s_off = uint64_t(sh1_rows) * wb; s1.b_off = uint64_t(sh1_rows) * (wb + sb);
+            t.shards = {s0, s1};
+            t.total_rows = total; t.cols = cols; t.group = 32; t.mxfp4 = is_mx; t.s_bf16 = !is_mx;
+            t.w_row_bytes = wb; t.s_row_bytes = sb;
+        };
+        HostMlxRowTable t_cold, t_pref;
+        build_tbl(t_cold); build_tbl(t_pref);
+        // Mix neighboring rows (triggering coalescing), cross-shard rows, duplicates, and >2048 batching
+        std::vector<uint32_t> ids;
+        std::vector<int32_t> ids_i;
+        for (int i = 0; i < 2300; ++i) {
+            uint32_t r = (i % 5 == 0) ? uint32_t(100 + (i / 5) % 8) : uint32_t((i * 1009 + 7) % total);
+            ids.push_back(r); ids_i.push_back(int32_t(r));
+        }
+        auto got = t_cold.gather(ids);
+        std::vector<float> ref(ids.size() * size_t(cols));
+        std::vector<uint8_t> raw(rb);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            t_cold.read_raw(ids[i], raw.data());
+            t_cold.decode_raw(raw.data(), ref.data() + i * size_t(cols));
+        }
+        auto ref_arr = mx::array(ref.data(), {int(ids.size()), cols}, mx::float32);
+        mx::eval(got, ref_arr);
+        check(mx::array_equal(got, ref_arr).item<bool>(), is_mx ? "ple_coal_mxfp4_exact" : "ple_coal_affine_exact");
+        // Verify prefetch populates RowCache with zero disk reads on subsequent gather (small set -> zero direct-map collision)
+        std::vector<uint32_t> p_ids;
+        std::vector<int32_t> p_ids_i;
+        for (uint32_t r = 100; r < 140; ++r) { p_ids.push_back(r); p_ids_i.push_back(int32_t(r)); }
+        for (uint32_t r = 1600; r < 1640; ++r) { p_ids.push_back(r); p_ids_i.push_back(int32_t(r)); }
+        auto p_ref = t_cold.gather(p_ids);
+        t_pref.prefetch(p_ids_i);
+        for (auto& sh : t_pref.shards) sh.w_fd = sh.s_fd = sh.b_fd = -1;
+        auto warm = t_pref.gather(p_ids);
+        mx::eval(p_ref, warm);
+        check(mx::array_equal(warm, p_ref).item<bool>(), is_mx ? "ple_coal_mxfp4_pref" : "ple_coal_affine_pref");
+        fs::remove(p0); fs::remove(p1);
+    }
+    std::printf("ple_coalesced_and_peek_tree: PASS\n");
+}

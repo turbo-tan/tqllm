@@ -61,11 +61,32 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   wakes only needed worker threads. Same-session on M5 Pro 48 GB with identical greedy text across all 24 prompts and unchanged 24.0 GB peak
   memory: short code 179.4 -> 184.0 tok/s (+2.6%), short chat 126.5 -> 128.2 (+1.3%), 4K 236.9 -> 239.4 (+1.1%), 8K 179.5 -> 181.5 (+1.1%),
   32K 194.2 -> 195.6 (+0.7%), 64K 190.2 -> 191.4 (+0.6%), and 10-turn chat 128.5 -> 130.5 tok/s (+1.6%).
+- **Qwen4-35B on a Mac (M5): faster hyper-connection decode kernels.** Same-session on M5 Pro 48 GB with identical greedy text across all 24
+  prompts and unchanged 24.0 GB peak memory: short code 174.4 -> 181.0 tok/s (+3.8%), short chat 122.6 -> 125.6 (+2.4%), 4K 233.6 -> 236.3
+  (+1.2%), 8K 175.5 -> 175.3 (-0.1%), 32K 192.4 -> 191.7 (-0.4%), 64K 185.8 -> 192.1 (+3.4%), and 10-turn chat 126.3 -> 128.5 tok/s (+1.7%).
+- **Qwen4-35B on a Mac (M5): faster host PLE reads and early draft-tree prefetch.** Replaces `mmap` PLE reads with offset-sorted, coalesced
+  concurrent `pread` into the OS page cache and starts prefetching as soon as the draft tree is planned. Same-session on M5 Pro 48 GB with
+  identical greedy text across all 24 prompts, unchanged 24.0 GB peak footprint, and lower RSS (13.7 -> 3.5 GB): short code 179.9 -> 185.9
+  tok/s (+3.3%), short chat 127.2 -> 130.3 (+2.4%), 4K 238.3 -> 240.3 (+0.8%), 8K 178.0 -> 180.4 (+1.3%), 32K 194.4 -> 195.9 (+0.8%), 64K
+  191.7 -> 192.3 (+0.3%), and 10-turn chat 127.1 -> 129.2 tok/s (+1.7%).
 - **NemoChonk EXL3 files with mixed expert widths need less VRAM** (#381). Every expert in VRAM had a slot of its layer's widest expert. Slots now have
   the size of their expert, and a layer that is only partly in VRAM gets a mix of slot sizes. The experts of the Flash-422B 1.75bpw file take 88.9
   GiB of VRAM when all are loaded, before 124.3 GiB (computed from the file), and a card that holds a part of them holds more. The RAM tier still
   uses blocks of the widest size.
 - **DeepSeek V4.1: 3-stage async prefill pipeline (`NVMe || PCIe transient scratch || GPU || CPU lane`)** for partial-VRAM expert banks with `HostExpertTier`. Streams cold and borrowed-layer experts through double-buffered transient scratch (`StagedWaves`) backed by a persistent 2-buffer pinned NVMe staging ring, keeping VRAM banks read-only on warm prompts, avoiding temporary VRAM bank rebuilds on borrowed layers via probed saved layouts, and overlapping disk reads with GPU compute and concurrent CPU-lane execution while enforcing per-layer fair-share deficits and released-first reclamation in `HostExpertTier`. `DeepSeek-V4.1-Flash-1214-EXL3-2.9bpw` with DSpark `-md`, greedy, two crossed orders: 2x RTX 3090 `--split layer` (`16K` context): warm 2.6K-token prompt `351 -> 423` / `354 -> 422 tok/s` (`+19.4%` to `+20.3%`), cold 4.4K-token prompt `402 -> 476` / `407 -> 476 tok/s` (`+17.0%` to `+18.4%`), warm 4.4K-token prompt `467 -> 505` / `468 -> 505 tok/s` (`+7.9%` to `+8.3%`), cold 8.8K-token prompt `621 -> 672` / `624 -> 669 tok/s` (`+7.1%` to `+8.2%`), warm 8.8K-token prompt `677 -> 697` / `679 -> 694 tok/s` (`+2.1%` to `+2.9%`), cold 2.6K-token prompt `+1.6%` to `+1.8%`, warm decode `33.1 -> 33.3` / `33.0 -> 32.2 tok/s`; 1x RTX 3090 (`8K` context): warm 2.6K-token prompt `+9.5%` to `+10.2%`, cold 4.4K-token prompt `+9.3%` to `+9.7%`, warm 4.4K-token prompt `+7.7%` to `+8.5%`, cold 2.6K-token prompt `+2.0%` to `+2.4%`. Greedy text on disk-reading prefills can differ from 3.7.0 because HostTier residency changes which experts run on CPU vs GPU (Refs #395).
+- **One shared draft / verify / accept step** (`src/spec/spec_runner.hpp`, #311). The stop rules, the draft budget, the walk along the accepted
+  drafts, the output and the statistics are written once, for chains and trees, greedy and sampled requests; an engine adds only its forward,
+  its state and its drafters. No change to text or speed is intended.
+
+### Fixed
+- **Muse-Glimmer-1.5 with several users: an answer that fills the context keeps its last token** (#311). A batched step dropped the token that did
+  not fit another forward; the answer was one token shorter than with one user. The accepted-draft count of such a step no longer includes
+  drafts after the end of the answer.
+- **MiniMax M3: an answer that fills the context keeps its last token, and an answer ends without one more forward** (#311). After an
+  end-of-sequence token or the last token of `max_tokens` the engine ran a whole draft and verify step for nothing.
+- **Inkling 2: a chat whose answer was cut at `max_tokens` continues from the saved state** (#311). Drafts accepted past the cut stayed in the
+  state, so the next turn read the chat again.
+- **Muse-Glimmer-1.5 with a DFlash2 drafter: higher prose acceptance and throughput via calibrated per-step tree sizing, and TP=2 tree compaction fix** (#300). The draft tree now scores candidate paths with temperature-calibrated probabilities (`0.65`, scaled by `1/T` when sampling), picks per-step verify width from `{4, 6, 8, 12, 16}` (plus tile-crossing chains near 32-token attention boundaries) by expected accepted tokens per measured step time while excluding CUDA graph warmup/capture spikes, keeps the `dflash_tree` kernel in shared memory (`0 MiB` GPU stack), and eliminates a TP=2 host staging race in `compact_tree_state()` where both ranks overwrote the same pinned KV descriptor slice (which could fail with `an illegal memory access was encountered` on 2x RTX 3090 `--split tp`). Greedy (`temperature=0`) and seeded sampled (`temperature=0.6`, `seed=42`) outputs match plain `M=1` decoding bit-for-bit. Same-session RTX 3090 A/B (`Muse-Glimmer-1.5-30B-TQ_L.gguf` + `Muse-Glimmer-1.5-30B-assistant-Q8_0.gguf`, `context=262144`, KV `q8/q8`, `--np 1`): low-reasoning prose `75.3 (21.9%) -> 80.1 tok/s (23.1%, +6.3%)`, code `179.9 (51.0%) -> 188.9 tok/s (53.3%, +5.0%)`, math `204.2 -> 213.2 tok/s (+4.4%)`, reasoning `153.9 -> 156.8 tok/s (+1.9%)`, default-reasoning prose `90.9 (23.1%) -> 100.8 tok/s (27.3%, +10.9%)`, `--reasoning off` prose `78.6 (20.8%) -> 88.3 tok/s (23.6%, +12.4%)`, sampled `T=0.6` prose `70.2 (14.8%) -> 76.2 tok/s (18.4%, +8.6%)`; 2x RTX 3090 `--split tp` prose `60.6` plain -> `99.7 tok/s` tree (`22.2%`, exact), code `240.3 tok/s`.
 
 ### Fixed
 - **LoRA adapters and tqSense modes with `--split layer` (Qwen3.5 / 3.8):** each GPU now loads the adapter matrices of its own layers. Before, the load stopped with "the model has no ..." for the layers of the other GPU.

@@ -1175,51 +1175,77 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     }
 }
 
-// NAX HC up_mix fused with GSPLIT PART reduction + INJ write (eliminates k_q4d_hc_di_red: -80 dispatches/cycle)
-// and dual output (F32 Y32 + F16 Y16 + optional BF16 DFlash2 tap) for 2 <= M <= 16 (Q4G_WMODE = MR 8|16).
-[[kernel]] void k_q4d_hc_up_mix_nax(
-    device const ushort* W [[buffer(0)]],
+// Fused HC combine + RMS norm + grid split-K NAX down+inject (eliminates k_q4d_hc_combine_norm and YN16 DRAM roundtrip).
+// Q4G_OMODE = GSPLIT (multiple of HC), Q4G_SPLIT = TSPLIT (4), Q4G_WMODE = MR (8|16), Q4G_BITS = blk_mode (1=F16, 0=F32).
+[[kernel]] void k_q4d_hc_comb_di_part(
+    device const uint2* W [[buffer(0)]],
     device const ushort* S [[buffer(1)]],
     device const ushort* Bz [[buffer(2)]],
-    device const float* X [[buffer(3)]],
-    device const float* PART [[buffer(4)]],
-    device float* Y32 [[buffer(5)]],
-    device half* Y16 [[buffer(6)]],
-    device bfloat16_t* DF [[buffer(7)]],
-    device float* INJ [[buffer(8)]],
-    constant Q4DArgs& p [[buffer(9)]],
-    uint3 tid3 [[thread_position_in_threadgroup]],
-    uint3 tgp [[threadgroup_position_in_grid]],
+    device const float4* R [[buffer(3)]],
+    device const float* B [[buffer(4)]],
+    device const float* INJ [[buffer(5)]],
+    device const float4* G [[buffer(6)]],
+    device float4* YR [[buffer(7)]],
+    device float4* YN [[buffer(8)]],
+    device float* PART [[buffer(9)]],
+    constant Q4DArgs& p [[buffer(10)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]],
-    ushort sgi [[simdgroup_index_in_threadgroup]])
+    ushort sg [[simdgroup_index_in_threadgroup]])
 {
-    const int N = int(p.M), HC = Q4G_HC, H = Q4G_H, K = Q4G_HC_LOW, GS = Q4G_GS, MR = Q4G_WMODE;
-    const uint PN = uint(Q4G_N), GSPLIT = uint(Q4G_OMODE);
-    const uint sg = sgi, tid = tid3.x;
-    const uint j_blk = tgp.x;
-    const uint blk = sg * (uint(H) / 32u) + j_blk;
-    threadgroup union {
-        half Lsh[16 * 256];
-        float sum_sh[4 * 16 * 32];
-    } sh;
-    const uint ntot = uint(N) * uint(K);
-    for (uint idx = tid; idx < ntot; idx += uint(HC) * 32u) {
-        const uint r = idx / uint(K), c = idx % uint(K);
-        float v = 0.0f;
-        for (uint gs = 0u; gs < GSPLIT; ++gs)
-            v += PART[(size_t(gs) * size_t(N) + size_t(r)) * PN + c];
-        const float u = v / float(HC);
-        sh.Lsh[idx] = half(u / (1.0f + metal::exp(-u)));
-    }
-    if (j_blk == 0u && tid < uint(N) * uint(HC)) {
-        const uint r = tid / uint(HC), hci = tid % uint(HC);
-        const uint c = uint(K) + hci;
-        float v = 0.0f;
-        for (uint gs = 0u; gs < GSPLIT; ++gs)
-            v += PART[(size_t(gs) * size_t(N) + size_t(r)) * PN + c];
-        INJ[size_t(r) * uint(HC) + hci] = v;
+    const int K = Q4G_K, N = Q4G_N, GS = Q4G_GS, SPLIT = Q4G_SPLIT, GSPLIT = Q4G_OMODE, MR = Q4G_WMODE;
+    const int HC = Q4G_HC, H = Q4G_H;
+    const bool TQ4 = Q4G_TQ4 != 0, MXFP4 = Q4G_MXFP4 != 0;
+    const int KS = K / (GSPLIT * SPLIT);
+    const uint blk = tgid.x, gs = tgid.y;
+    const uint sub_s = uint(GSPLIT) / uint(HC);
+    const uint stream = gs / sub_s, sub = gs % sub_s;
+    const int split = int(gs * uint(SPLIT) + uint(sg));
+    const int rows = min(int(p.M), MR);
+    const uint h4 = uint(H) >> 2;
+    const uint tid = uint(sg) * 32u + uint(lane);
+    threadgroup float part[3 * 32 * 16];
+    threadgroup float part_ss[32];
+    threadgroup float inv_sh[16];
+    threadgroup float scat_sh[16];
+
+    // Phase 1: bit-exact 64-thread RMS norm per token for this HC stream (2 tokens in parallel across 4 simdgroups).
+    const uint sg_pair = uint(sg) >> 1, sg_sub = uint(sg) & 1u;
+    const uint j0 = sg_sub * 32u + uint(lane);
+    const uint IT = (h4 + 63u) / 64u;
+    for (int base_t = 0; base_t < rows; base_t += 2) {
+        const int t = base_t + int(sg_pair);
+        if (t < rows) {
+            const uint row = uint(t) * uint(HC) + stream;
+            const float scatter = 2.0f / (1.0f + metal::exp(-INJ[row] * 0.25f));
+            const size_t rbase = size_t(row) * h4;
+            const size_t bbase = size_t(t) * h4;
+            float ss = 0.0f;
+            for (uint it = 0u; it < IT; ++it) {
+                const uint j = j0 + it * 64u;
+                if (j < h4) {
+                    const float4 rv = R[rbase + j];
+                    const float4 bv = Q4G_BITS == 1 ? float4(((device const half4*)B)[bbase + j])
+                                                    : ((device const float4*)B)[bbase + j];
+                    const float4 rn = fma(bv, float4(scatter), rv);
+                    ss += dot(rn, rn);
+                }
+            }
+            const float ssum = simd_sum(ss);
+            if (lane == 0u) {
+                part_ss[uint(t) * 2u + sg_sub] = ssum;
+                if (sg_sub == 0u) scat_sh[t] = scatter;
+            }
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < uint(rows)) {
+        const float total = part_ss[tid * 2u] + part_ss[tid * 2u + 1u];
+        inv_sh[tid] = rsqrt(total / float(H) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: NAX down+inject matmul, computing normed half4 in registers; blk==0 writes YR and YN once.
     const short qid = lane >> 2;
     const short fm = (qid & 4) | ((lane >> 1) & 3);
     const short fn = ((qid & 2) | (lane & 1)) * 4;
@@ -1233,6 +1259,160 @@ inline half4 q4d_nax_m16_x4(device const uchar* X, uint row, uint col, uint K, i
     if (MR == 8) {
         for (short i = 4; i < 8; ++i) ca[i] = 0.0h;
     }
+
+    const device uint2* wp = W + ((size_t)blk * (K / 16) + split * (KS / 16)) * 32 + lane;
+    const device ushort* sp = S + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
+    const device ushort* bp = Bz + ((size_t)blk * (K / GS) + split * (KS / GS)) * 32;
+    const uint col_off = (sub * uint(SPLIT) + uint(sg)) * uint(KS);
+    const device float4* gr = G + size_t(stream) * h4;
+    for (int g = 0; g < KS / GS; ++g) {
+        const float4 s0 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + fn)))
+                              : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + fn));
+        const float4 s1 = TQ4 ? float4(as_type<half4>(*(const device ushort4*)(sp + g * 32 + 16 + fn)))
+                              : q4d_bf16x4(*(const device ushort4*)(sp + g * 32 + 16 + fn));
+        const float4 b0 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + fn));
+        const float4 b1 = (TQ4 || MXFP4) ? float4(0.0f) : q4d_bf16x4(*(const device ushort4*)(bp + g * 32 + 16 + fn));
+        for (short t = 0; t < GS / 16; ++t) {
+            const int ks = g * (GS / 16) + t;
+            const uint c4 = (col_off + uint(ks * 16) + uint(fn)) >> 2;
+            const float4 gv = gr[c4];
+            if (fm < rows) {
+                const uint r0 = uint(fm) * uint(HC) + stream;
+                const float4 rv0 = R[size_t(r0) * h4 + c4];
+                const float4 bv0 = Q4G_BITS == 1 ? float4(((device const half4*)B)[size_t(fm) * h4 + c4])
+                                                 : ((device const float4*)B)[size_t(fm) * h4 + c4];
+                const float4 rn0 = fma(bv0, float4(scat_sh[fm]), rv0);
+                const float4 yn0 = (rn0 * inv_sh[fm]) * gv;
+                if (blk == 0u) { YR[size_t(r0) * h4 + c4] = rn0; YN[size_t(r0) * h4 + c4] = yn0; }
+                const half4 a0 = half4(yn0);
+                for (short i = 0; i < 4; ++i) ca[i] = a0[i];
+            } else {
+                for (short i = 0; i < 4; ++i) ca[i] = 0.0h;
+            }
+            if (MR > 8) {
+                if ((fm + 8) < rows) {
+                    const uint r1 = uint(fm + 8) * uint(HC) + stream;
+                    const float4 rv1 = R[size_t(r1) * h4 + c4];
+                    const float4 bv1 = Q4G_BITS == 1 ? float4(((device const half4*)B)[size_t(fm + 8) * h4 + c4])
+                                                     : ((device const float4*)B)[size_t(fm + 8) * h4 + c4];
+                    const float4 rn1 = fma(bv1, float4(scat_sh[fm + 8]), rv1);
+                    const float4 yn1 = (rn1 * inv_sh[fm + 8]) * gv;
+                    if (blk == 0u) { YR[size_t(r1) * h4 + c4] = rn1; YN[size_t(r1) * h4 + c4] = yn1; }
+                    const half4 a1 = half4(yn1);
+                    for (short i = 0; i < 4; ++i) ca[4 + i] = a1[i];
+                } else {
+                    for (short i = 0; i < 4; ++i) ca[4 + i] = 0.0h;
+                }
+            }
+            const uint2 w = wp[ks * 32];
+            if (MXFP4) {
+                for (short i = 0; i < 8; ++i) {
+                    cb[i] = half(float(Q4D_MXFP4[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                    cb[8 + i] = half(float(Q4D_MXFP4[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                }
+            } else if (TQ4) {
+                for (short i = 0; i < 8; ++i) {
+                    cb[i] = half(float(Q4D_TQ4N[(w.x >> (4 * i)) & 15u]) * s0[i & 3]);
+                    cb[8 + i] = half(float(Q4D_TQ4N[(w.y >> (4 * i)) & 15u]) * s1[i & 3]);
+                }
+            } else {
+                for (short pi = 0; pi < 4; ++pi) {
+                    const uint l0 = (w.x >> (4 * pi)) & 0x000F000Fu, l1 = (w.y >> (4 * pi)) & 0x000F000Fu;
+                    const float2 q0 = float2(as_type<half2>(l0 | 0x64006400u)) - 1024.0f;
+                    const float2 q1 = float2(as_type<half2>(l1 | 0x64006400u)) - 1024.0f;
+                    const half2 v0 = half2(fma(q0, float2(s0[pi]), float2(b0[pi])));
+                    const half2 v1 = half2(fma(q1, float2(s1[pi]), float2(b1[pi])));
+                    cb[pi] = v0.x; cb[pi + 4] = v0.y; cb[8 + pi] = v1.x; cb[12 + pi] = v1.y;
+                }
+            }
+            op.run(ca, cb, cc);
+        }
+    }
+    if (SPLIT > 1) {
+        if (sg != 0u) {
+            threadgroup float* mine = part + ((uint(sg - 1u) * 32u + lane) * uint(MR));
+            for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) mine[i] = cc[MR == 8 && i >= 4 ? i + 4 : i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0u) return;
+        for (int sp_i = 1; sp_i < SPLIT; ++sp_i) {
+            const threadgroup float* other = part + ((uint(sp_i - 1) * 32u + lane) * uint(MR));
+            for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) {
+                const short j = MR == 8 && i >= 4 ? i + 4 : i;
+                cc[j] = cc[j] + other[i];
+            }
+        }
+    }
+    const uint col0 = blk * 32u + uint(fn);
+    const size_t gs_base = size_t(gs) * size_t(rows) * uint(N);
+    for (short i = 0; i < (MR == 8 ? 8 : 16); ++i) {
+        const short j = MR == 8 && i >= 4 ? i + 4 : i;
+        const short r = fm + ((j & 7) >> 2) * 8;
+        const uint c = col0 + (uint(j) >> 3) * 16u + (uint(j) & 3u);
+        if (r < rows) PART[gs_base + size_t(r) * uint(N) + c] = float(cc[j]);
+    }
+}
+
+// Fast parallel PART -> low16 [M, HC_LOW] + INJ [M, HC] reduction (grid = {blocks, M, 1}, tg = 32).
+[[kernel]] void k_q4d_hc_di_red16(
+    device const float* PART [[buffer(0)]],
+    device half* LOW16 [[buffer(1)]],
+    device float* INJ [[buffer(2)]],
+    constant Q4DArgs& p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]])
+{
+    const uint c = gid.x, r = gid.y;
+    const uint N = uint(Q4G_N), K = uint(Q4G_HC_LOW), HC = uint(Q4G_HC), GSPLIT = uint(Q4G_OMODE);
+    const uint rows = uint(p.M);
+    if (r >= rows || c >= K + HC) return;
+    float v = 0.0f;
+    for (uint gs = 0u; gs < GSPLIT; ++gs) v += PART[(size_t(gs) * size_t(rows) + size_t(r)) * N + c];
+    if (c < K) {
+        const float u = v / float(HC);
+        LOW16[size_t(r) * K + c] = half(u / (1.0f + metal::exp(-u)));
+    } else {
+        INJ[size_t(r) * HC + (c - K)] = v;
+    }
+}
+
+// NAX HC up_mix reading L1-resident low16 [M, HC_LOW] (0 redundant PART reads, 0 redundant exp(-u) ops).
+[[kernel]] void k_q4d_hc_up_mix_nax(
+    device const ushort* W [[buffer(0)]],
+    device const ushort* S [[buffer(1)]],
+    device const ushort* Bz [[buffer(2)]],
+    device const float* X [[buffer(3)]],
+    device const half* LOW16 [[buffer(4)]],
+    device float* Y32 [[buffer(5)]],
+    device half* Y16 [[buffer(6)]],
+    device bfloat16_t* DF [[buffer(7)]],
+    constant Q4DArgs& p [[buffer(8)]],
+    uint3 tid3 [[thread_position_in_threadgroup]],
+    uint3 tgp [[threadgroup_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sgi [[simdgroup_index_in_threadgroup]])
+{
+    const int N = int(p.M), HC = Q4G_HC, H = Q4G_H, K = Q4G_HC_LOW, GS = Q4G_GS, MR = Q4G_WMODE;
+    const uint sg = sgi, tid = tid3.x, j_blk = tgp.x;
+    const uint blk = sg * (uint(H) / 32u) + j_blk;
+    threadgroup union {
+        half Lsh[16 * 256];
+        float sum_sh[4 * 16 * 32];
+    } sh;
+    const uint n4 = (uint(N) * uint(K)) >> 2;
+    for (uint i4 = tid; i4 < n4; i4 += uint(HC) * 32u)
+        ((threadgroup half4*)sh.Lsh)[i4] = ((device const half4*)LOW16)[i4];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const short qid = lane >> 2;
+    const short fm = (qid & 4) | ((lane >> 1) & 3);
+    const short fn = ((qid & 2) | (lane & 1)) * 4;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, false, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    auto ca = op.template get_left_input_cooperative_tensor<half, half, float>();
+    auto cb = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+    for (short i = 0; i < 16; ++i) cc[i] = 0.0f;
+    if (MR == 8) { for (short i = 4; i < 8; ++i) ca[i] = 0.0h; }
     device const uint2* wp = (device const uint2*)W + (size_t(blk) * (uint(K) / 16u)) * 32u + lane;
     device const ushort* sp = S + (size_t(blk) * (uint(K) / uint(GS))) * 32u;
     device const ushort* bp = Bz + (size_t(blk) * (uint(K) / uint(GS))) * 32u;

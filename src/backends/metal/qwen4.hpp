@@ -35,6 +35,8 @@ public:
     void reserve_kv(int rows);
     // the tokens of the prefill chunk after the next forward(): their PLE rows are read on a host thread meanwhile
     void prefetch_next(std::span<const uint32_t> tokens);
+    // start reading a draft tree's PLE rows on the host pool as soon as the plan is ready, before verify builds
+    void prefetch_ple_tree(std::span<const uint32_t> tokens, std::span<const int32_t> parents);
     void kv_format(KvTier tier);
     KvTier kv_format() const;
     KvTier choose_kv_format(int rows, int prefill_chunk, size_t other_row_bytes = 0) const;

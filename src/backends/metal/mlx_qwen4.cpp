@@ -1588,6 +1588,10 @@ void Qwen4::release_kv() {
 
 void Qwen4::reserve_kv(int rows) { impl_->kv_reserve = std::max(0, rows); }
 void Qwen4::prefetch_next(std::span<const uint32_t> t) { if (impl_->ple) impl_->ple->prefetch.next.assign(t.begin(), t.end()); }
+void Qwen4::prefetch_ple_tree(std::span<const uint32_t> tokens, std::span<const int32_t> parents) {
+    if (!impl_->ple || !impl_->ple->table_host || !impl_->ple_hist || tokens.empty() || tokens.size() != parents.size()) return;
+    impl_->ple->prefetch.launch(*impl_->ple->table_host, ple_peek_tree(impl_->ple->hash, impl_->ple_hist->tokens(), tokens, parents));
+}
 
 void Qwen4::kv_format(KvTier tier) {
     if (tier != KvTier::Bf16) throw std::invalid_argument("qwen4 MLX: currently supports BF16 KV");

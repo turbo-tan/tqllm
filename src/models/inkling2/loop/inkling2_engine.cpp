@@ -4,6 +4,7 @@
 #include "inkling2_model.hpp"
 #include "inkling2_turn_reuse.hpp"
 #include "spec_depth_policy.hpp"
+#include "spec_runner.hpp"
 #include "suffix_copy.hpp"
 #include "prefill_observer.hpp"
 #include "debug.hpp"
@@ -134,13 +135,13 @@ public:
         Gen & g = gen_[size_t(cur_)];
         out_.swap(g.out); g.out.clear();
         tok_ = g.tok; count_ = g.count; done_ = g.done; ignore_eos_ = g.ignore_eos; temp_ = 0.f; fixed_d_ = 0;
-        steps_ = drafted_ = accepted_ = 0;
+        n_ = {};
         pol_.next_request(0);
         owner_ = cur_;
     }
     void give_back(Gen & g) {  // the single-sequence decode state back into the slot's generation state
         g.out.swap(out_); out_.clear();
-        g.tok = tok_; g.done = done_; g.steps += steps_; g.drafted += drafted_; g.accepted += accepted_;
+        g.tok = tok_; g.done = done_; g.steps += n_.steps; g.drafted += n_.drafted; g.accepted += n_.accepted;
         owner_ = -1;
     }
     void evict() {
@@ -348,7 +349,7 @@ public:
             pf_.active = true;
             return;
         }
-        out_.clear(); steps_ = drafted_ = accepted_ = 0; count_ = count;
+        out_.clear(); n_ = {}; count_ = count;
         fixed_d_ = d > 0 ? std::min(d, 7) : 0;
         pf_.fixed_d = fixed_d_;
         pf_.done = reuse_.begin_prefill(m_, prompt);
@@ -426,72 +427,83 @@ public:
         }
         return advance1();
     }
-    bool advance1() {
-        if (done_) return false;
-        const int room = int(context_) - m_.length() - 1;
-        if (room <= 1) { done_ = true; return false; }
-        // greedy with the drafter: the policy picks a spec step (L drafts verified at once) or a plain step, by measured speed
-        const int L0 = !(mtp_ || self_spec_) || temp_ > 0.f ? 0 : pol_.next(room);
-        const auto ts = std::chrono::steady_clock::now();
-        if (L0 == 0) {  // plain step (sampled requests: no drafter)
-            const int t = int(tok_);
-            if (temp_ > 0.f) { m_.forward(&t, 1, 1, lg_); tok_ = pick(0); }
-            else tok_ = uint32_t(m_.forward_greedy(t));
-            const bool own = !m_.take_replanned();
-            if ((mtp_ || self_spec_) && temp_ <= 0.f) pol_.plain_done(own ? std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count() : -1.0);
-            if (np_ == 1) reuse_.ctx.push_back(uint32_t(t));
-            ++steps_;
-            trace(0, 0, 0, std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count(), own);
-            emit(tok_);
-            return !done_;
-        }
+    // The reply holds the anchor and ends with its end-of-sequence token, which may be a kept draft; two positions stay free.
+    struct StepRule : tqllm::spec::SpecRule { static constexpr bool eos_in_output = true, accept_eos = true; static constexpr size_t spare_context = 2; };
+    // One step for the shared runner (spec_runner.hpp): the policy picks drafts or a plain step by measured speed
+    struct StepOps {
+        Inkling2Engine & e;
+        int want = 0, offered = 0;  // the policy's window; tokens the drafter gave
+        bool drafts = false, tried = false, from_copy = false;
+        std::array<int, Inkling2SpecPolicy::kMaxL + 1> next{};
+        std::vector<float> conf = {};
+        std::chrono::steady_clock::time_point ts{};
+        double secs() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count(); }
+
+        bool ends(uint32_t t) const { return t == kEos && !e.ignore_eos_; }
+        void begin() { ts = std::chrono::steady_clock::now(); drafts = (e.mtp_ || e.self_spec_) && e.temp_ <= 0.f; }  // sampled requests: no drafter
+        int room() const { return int(e.context_) - e.m_.length() - 1; }
+        int depth() { want = drafts ? e.pol_.next(room()) : 0; return want > 0 ? Inkling2SpecPolicy::kMaxL : 0; }
         // DFlash2 (one pass drafts the whole block), MTP drafter (one pass a draft), or 1-loop self-speculation + copy router
-        std::vector<int> d;
-        std::vector<float> conf;
-        int L = L0;
-        bool from_copy = false;
-        if (self_spec_) {
-            if (np_ == 1) {
-                sync_copy(false);
-                auto cdr = copy_idx_.propose(std::min(Inkling2SpecPolicy::kMaxL, room - 1));
-                if (!cdr.empty()) {
-                    from_copy = true;
-                    d.assign(cdr.begin(), cdr.end());
+        bool draft(int budget, tqllm::spec::SpecBlock<> & b) {
+            tried = true;
+            std::vector<int> d;
+            const int tok = int(b.tok[0]), some = std::min(want, budget);
+            int L = some;
+            if (e.self_spec_) {
+                if (e.np_ == 1) {
+                    e.sync_copy(false);
+                    const auto c = e.copy_idx_.propose(budget);
+                    d.assign(c.begin(), c.end());
+                    from_copy = !d.empty();
                     L = int(d.size());
                 }
-            }
-            if (!from_copy) {
-                m_.self_draft(int(tok_), d, L);
-                L = int(d.size());
-            }
-        } else if (fixed_d_ == 0 && m_.dflash_drafter()) {
-            m_.draft(int(tok_), d, std::min(Inkling2SpecPolicy::kMaxL, room - 1), conf);
-            L = pol_.window(conf.data(), int(d.size()));
-        } else m_.draft(int(tok_), d, L);
-        L = std::min<int>(L, int(d.size()));
-        draft_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
-        std::vector<int> blk(size_t(L) + 1);
-        blk[0] = int(tok_);
-        for (int i = 0; i < L; ++i) blk[size_t(i) + 1] = d[size_t(i)];
-        int nx[8];
-        m_.verify_greedy(blk.data(), L + 1, nx);  // greedy: the verify rows' tokens without their logits
-        int a = 0;
-        while (a < L && nx[a] == d[size_t(a)]) ++a;
-        m_.commit(a + 1);
-        const double secs = (m_.take_replanned() || from_copy) ? -1.0 : std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count();
-        pol_.spec_done(a, L, secs, conf.empty() ? nullptr : conf.data());
-        if (np_ == 1) reuse_.ctx.insert(reuse_.ctx.end(), blk.begin(), blk.begin() + a + 1);
-        ++steps_; drafted_ += uint64_t(L); accepted_ += uint64_t(a);
-        trace(int(d.size()), L, a, std::chrono::duration<double>(std::chrono::steady_clock::now() - ts).count(), secs > 0);
-        for (int i = 0; i < a && !done_; ++i) emit(uint32_t(d[size_t(i)]));
-        tok_ = uint32_t(nx[a]);
-        if (!done_) emit(tok_);
+                if (!from_copy) { L = some; e.m_.self_draft(tok, d, L); }
+            } else if (e.fixed_d_ == 0 && e.m_.dflash_drafter()) {
+                e.m_.draft(tok, d, budget, conf);
+                L = e.pol_.window(conf.data(), int(d.size()));
+            } else e.m_.draft(tok, d, L);
+            offered = int(d.size());
+            b.append(d.begin(), d.begin() + std::min(L, offered));
+            e.draft_s_ = secs();
+            return b.drafts() > 0;
+        }
+        uint32_t plain(uint32_t anchor) {
+            const int t = int(anchor);
+            uint32_t tok;
+            if (e.temp_ > 0.f) { e.m_.forward(&t, 1, 1, e.lg_); tok = e.pick(0); }
+            else tok = uint32_t(e.m_.forward_greedy(t));
+            const bool own = !e.m_.take_replanned();
+            if (tried) e.pol_.spec_done(0, 0, own ? secs() : -1.0, conf.empty() ? nullptr : conf.data());  // no draft came
+            else if (drafts) e.pol_.plain_done(own && want == 0 ? secs() : -1.0);
+            if (e.np_ == 1) e.reuse_.ctx.push_back(anchor);
+            e.trace(offered, 0, 0, secs(), own);
+            return tok;
+        }
+        void verify(tqllm::spec::SpecBlock<> & b) {
+            const std::vector<int> blk(b.tok.begin(), b.tok.end());
+            e.m_.verify_greedy(blk.data(), b.rows(), next.data());  // greedy: the verify rows' tokens without their logits
+        }
+        uint32_t target(const tqllm::spec::SpecBlock<> &, int row, int) const { return uint32_t(next[size_t(row)]); }
+        void commit(const tqllm::spec::SpecBlock<> & b, const tqllm::spec::SpecWalk<> & w) {
+            const int a = w.accepted(), L = b.drafts();
+            e.m_.commit(w.rows());
+            const double s = (e.m_.take_replanned() || from_copy) ? -1.0 : secs();
+            e.pol_.spec_done(a, L, s, conf.empty() ? nullptr : conf.data());
+            if (e.np_ == 1) e.reuse_.ctx.insert(e.reuse_.ctx.end(), b.tok.begin(), b.tok.begin() + w.rows());
+            e.trace(offered, L, a, secs(), s > 0);
+        }
+        void emitted(const uint32_t *, size_t) {}
+    };
+    bool advance1() {
+        if (done_) return false;
+        uint32_t pos = uint32_t(m_.length());
+        done_ = !runner_.advance({out_, tok_, pos, count_, context_}, n_, StepOps{*this});
         return !done_;
     }
     // TQLLM_DEBUG=steptrace: one line per decode step: drafted, verified window, accepted, step ms, own timing (no expert move)
     void trace(int drafted, int L, int a, double secs, bool own) const {
         static const bool on = tqllm::debug_on("steptrace");
-        if (on) std::fprintf(stderr, "INKSTEP %llu drafted %d window %d accepted %d ms %.3f draft_ms %.3f own %d\n", (unsigned long long) steps_, drafted, L, a,
+        if (on) std::fprintf(stderr, "INKSTEP %llu drafted %d window %d accepted %d ms %.3f draft_ms %.3f own %d\n", (unsigned long long) n_.steps + 1, drafted, L, a,
                              secs * 1e3, drafted ? draft_s_ * 1e3 : 0.0, int(own));
     }
     std::vector<uint32_t> spec_finish(uint64_t * stats) override {
@@ -509,7 +521,7 @@ public:
             return std::move(g.out);
         }
         if (stats) {
-            stats[0] = steps_; stats[1] = drafted_; stats[2] = accepted_;
+            stats[0] = n_.steps; stats[1] = n_.drafted; stats[2] = n_.accepted;
             stats[3] = uint64_t(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1_).count());
             stats[4] = prefill_us_;
         }
@@ -602,7 +614,9 @@ private:
     std::vector<uint32_t> pend_;
     PrefillState pf_;
     uint32_t tok_ = 0, count_ = 0;
-    uint64_t steps_ = 0, drafted_ = 0, accepted_ = 0, prefill_us_ = 0;
+    tqllm::spec::SpecCounters n_;
+    tqllm::spec::SpecRunner<StepRule> runner_;  // the --np 1 decode step
+    uint64_t prefill_us_ = 0;
     double draft_s_ = 0;  // the last spec step's draft time (TQLLM_DEBUG=steptrace)
     Inkling2SpecPolicy pol_;
     std::chrono::steady_clock::time_point t1_;

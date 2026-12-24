@@ -20,6 +20,7 @@
 #include "image_cache_key.hpp"
 #include "kv_store.hpp"
 #include "spec_depth_policy.hpp"
+#include "spec_runner.hpp"
 #include "routed_work.hpp"
 #include "staged_waves.hpp"
 #include "suffix_copy.hpp"
@@ -468,7 +469,9 @@ struct Ds41Cuda final : Engine, MemoryLoans {
     std::vector<float> host_logits;
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;
-    uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+    spec::SpecCounters spec_count;
+    spec::SpecRunner<spec::SpecRule> spec_runner;  // the decode step (spec_runner.hpp)
+    struct StepOps;                                // ds41_cuda.cpp
     int default_suffix_draft = kDs41DefaultSuffixDraft;
     int spec_draft_limit = 0;
     int spec_suffix_limit = 0;
