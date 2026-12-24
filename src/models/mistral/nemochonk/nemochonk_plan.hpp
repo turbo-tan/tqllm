@@ -693,8 +693,10 @@ inline std::vector<uint64_t> nemochonk_split_costs(const NemoChonkVramPlan & pla
     return costs;
 }
 
+inline constexpr int kNemoChonkCpuSmallMax = 16;  // decode/verify + small incremental prefill CPU-lane threshold
 inline constexpr int kNemoChonkSuperMaxPartialRam = 32768;
-inline constexpr int kNemoChonkSuperMinSingleChunk = 64;
+inline constexpr int kNemoChonkSuperMinSingleChunk = 64;  // full-RAM heavy-offload single-chunk threshold
+inline constexpr int kNemoChonkSuperMinSingleChunkNvme = kNemoChonkCpuSmallMax + 1;  // NVMe-spill single-chunk threshold
 
 // Transient GPU VRAM required for a layer-outer super-window of `tokens` tokens with sub-batch `batch_cap`:
 // whole_lat_h [tokens, L] FP16 + whole_lat_acc [tokens, L] FP32 + whole_weights [tokens, K] FP32 +
@@ -748,7 +750,7 @@ inline int nemochonk_choose_super_window(int total, int chunk, int max_win,
     const uint64_t v_lim = free_vram - kVramSpare;
     const uint64_t h_lim = avail_host_ram - kHostSpare;
     if (total <= chunk) {
-        if (!allow_single_chunk || total < kNemoChonkSuperMinSingleChunk || total > max_win) return 0;
+        if (!allow_single_chunk || total < kNemoChonkSuperMinSingleChunkNvme || total > max_win) return 0;
         const int batch_cap = total * std::max(1, top_k);
         if (nemochonk_super_prefill_dev_bytes(total, latent_dim, top_k, batch_cap, n_expert, total) > v_lim) return 0;
         const uint64_t host_need = nemochonk_super_prefill_host_bytes(
@@ -1417,6 +1419,20 @@ inline bool nemochonk_host_tier_full_disjoint(size_t attached_bytes,
                                              bool true_partial_ram) noexcept {
     return attached_bytes > 0u && total_experts_bytes > 0u &&
            attached_bytes < total_experts_bytes && !true_partial_ram;
+}
+
+// Whether scan_bypass + frequency_admission must stay active to prevent Belady cyclic LRU thrashing
+// during prefill sweeps: stays ON whenever `true_partial_ram` (<85% combined) OR combined VRAM + HostTier
+// covers < 98% (floor) of the rank's routed experts.
+inline bool nemochonk_host_tier_scan_guard(size_t attached_bytes, size_t total_experts_bytes,
+                                           size_t vram_bank_bytes, bool true_partial_ram) noexcept {
+    if (true_partial_ram) return true;
+    if (!attached_bytes || !total_experts_bytes || attached_bytes >= total_experts_bytes) return false;
+    const size_t covered = vram_bank_bytes <= total_experts_bytes - attached_bytes
+                               ? (attached_bytes + vram_bank_bytes)
+                               : total_experts_bytes;
+    const size_t thresh98 = (total_experts_bytes / 100u) * 98u + ((total_experts_bytes % 100u) * 98u) / 100u;
+    return covered < thresh98;
 }
 
 // Synchronous seed expert count when refilling a lent bank, clamped to `planned_slots` so tiered low-cap

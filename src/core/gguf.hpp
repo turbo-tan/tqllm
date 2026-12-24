@@ -101,9 +101,15 @@ struct GgufTensor {
     // one slice of the last dimension (an expert of a routed bank), rows dequantised to F32 (a per-layer token
     // embedding read 16 rows a token), and one read of the stored bytes so the page cache holds them (bytes read).
     std::function<std::vector<char>(uint64_t)> make_slice;
-    // Direct zero-copy slice body read into caller buffer (e.g. X3 trellis+suh+svh for HostExpertTier),
+    // Direct zero-copy slice body read into caller buffer: writes runtime slot layout for single-plane formats
+    // without aux (e.g. X3 trellis+suh+svh, FITQ 2.0 slots) or raw GGML slice bytes for split formats (GGML_MXFP4),
     // optionally dropping OS page-cache pages after reading.
     std::function<void(uint64_t, char *, size_t, bool)> read_slice_body;
+    // Optional multi-part parallel slice reader: writes disjoint byte range for sub-part `part` of `parts`
+    // directly into the full slice buffer `dst` (e.g. FITQ 2.0 O_DIRECT stream striping across NVMe readers).
+    std::function<void(uint64_t, int, int, char *, size_t, bool)> read_slice_part;
+    // Optional monotonic physical disk sort keys per expert slice (enables sequential prefill sweeps).
+    std::shared_ptr<const std::vector<uint64_t>> slice_disk_order;
     bool uniform_slices = false;  // true when every slice has identical layout/codec (e.g. uniform X3 mul1 stack)
     // Slices of one shape that differ in stored width (an EXL3 stack mixing bit widths): read_slice_body writes each into
     // a padded slot of slot_bytes (x3_record.hpp), and slice_layouts names each slice's layout (X3: trellis words / 8).

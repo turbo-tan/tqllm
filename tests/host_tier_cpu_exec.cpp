@@ -612,6 +612,19 @@ void test_speeds_are_measured_once() {
     check(start("card B", &exec).pcie_gbps != a.pcie_gbps && measured == 2, "another GPU has its own values");
     check(start("card A", nullptr).pcie_gbps == a.pcie_gbps && measured == 2, "without a CPU lane: PCIe and disk from the store");
     check(measure_disk_gbps((dir / "missing").string(), gu) == 0.0, "no file: unknown disk speed");
+    check(measure_disk_gbps(dir.string(), gu) == 0.0, "directory path: unknown disk speed");
+    // A cached 0.0 disk speed (e.g. from an earlier bad path) must self-heal when a regular shard file is passed.
+    {
+        SpeedStore poison(dir / "speeds_heal", "card H", 2);
+        const auto s0 = host_tier_speeds(poison, nullptr, {q8}, {0}, {gu}, (dir / "missing").string(), [] { return 20.0; });
+        check(s0.disk_gbps == 0.0, "missing shard caches 0.0 disk speed");
+        SpeedStore healed(dir / "speeds_heal", "card H", 2);
+        const auto s1 = host_tier_speeds(healed, nullptr, {q8}, {0}, {gu}, model.string(), [] { return 20.0; });
+        check(s1.disk_gbps > 0.0, "host_tier_speeds re-measures and heals cached 0.0 disk speed");
+        SpeedStore verify_persisted(dir / "speeds_heal", "card H", 2);
+        const auto s2 = host_tier_speeds(verify_persisted, nullptr, {q8}, {0}, {gu}, model.string(), [] { return 99.0; });
+        check(s2.disk_gbps == s1.disk_gbps && s2.pcie_gbps == 20.0, "healed disk speed persists across restarts");
+    }
     fs::remove_all(dir);
 }
 
