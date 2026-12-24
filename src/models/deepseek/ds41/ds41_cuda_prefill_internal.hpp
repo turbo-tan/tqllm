@@ -39,6 +39,47 @@ struct Ds41CkvF16Cache {
     int valid_rows = 0;
 };
 
+struct Ds41SlabBump {
+    uint8_t *base = nullptr;
+    size_t cap = 0;
+    size_t off = 0;
+
+    void *alloc_bytes(size_t bytes) noexcept {
+        const size_t aligned = ds41_align256(bytes);
+        if (base && off + aligned <= cap) {
+            void *out = base + off;
+            off += aligned;
+            return out;
+        }
+        return nullptr;
+    }
+    __half *alloc_half(size_t elems) noexcept {
+        return static_cast<__half *>(alloc_bytes(elems * sizeof(__half)));
+    }
+    Ds41I8Mat try_dequant_i8(Ds41Cuda &e, const Mat &m) {
+        const size_t saved = off;
+        auto *w8 = static_cast<int8_t *>(alloc_bytes(size_t(m.rows) * size_t(m.cols)));
+        auto *sw = static_cast<float *>(alloc_bytes(size_t(m.rows) * sizeof(float)));
+        if (w8 && sw && e.dequant_to_i8(m, w8, sw)) return {w8, sw};
+        off = saved;
+        return {};
+    }
+    Ds41I8Mat try_dequant_oa_grouped_i8(Ds41Cuda &e, const Ds41Layer &w) {
+        const int groups = e.cfg.o_groups;
+        const int gw = e.cfg.n_heads * e.cfg.head_dim / groups, gr = e.cfg.o_lora_rank;
+        const size_t g_elems = size_t(gr) * size_t(gw);
+        const size_t saved = off;
+        auto *w8 = static_cast<int8_t *>(alloc_bytes(size_t(groups) * g_elems));
+        auto *sw = static_cast<float *>(alloc_bytes(size_t(groups) * size_t(gr) * sizeof(float)));
+        bool ok = (w8 != nullptr && sw != nullptr);
+        for (int g = 0; ok && g < groups; ++g)
+            ok = e.dequant_to_i8(w.oa.groups[size_t(g)], w8 + size_t(g) * g_elems, sw + size_t(g) * size_t(gr));
+        if (ok) return {w8, sw};
+        off = saved;
+        return {};
+    }
+};
+
 struct Ds41AttnLayerCache {
     int *topk_ids = nullptr;
     int *topk_counts = nullptr;
@@ -48,6 +89,11 @@ struct Ds41AttnLayerCache {
     const __half *qb_dq = nullptr;
     const __half *qa_dq = nullptr;
     const __half *kv_dq = nullptr;
+    Ds41I8Mat ob_i8;
+    Ds41I8Mat oa_i8;
+    Ds41I8Mat qb_i8;
+    Ds41I8Mat qa_i8;
+    Ds41I8Mat kv_i8;
 };
 
 void run_prefill_attn_sublayer(Ds41Cuda &e, const Ds41Layer &w, int l, int local_layer, int wpos, int n,

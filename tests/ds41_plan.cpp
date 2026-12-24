@@ -1944,6 +1944,32 @@ void test_lent_bank_refill_headroom() {
     check(can_refill_lent_bank(1250 * MiB, slot_b, slots, kDs41BorrowSpare),
           "can_refill_lent_bank allows 858 MiB bank once 300 MiB of vision buffers are freed");
 }
+
+void test_dense_prefill_int8_plan() {
+    using tqllm::Ds41DenseI8Path;
+    using tqllm::ds41_dense_i8_min_tokens;
+    using tqllm::ds41_dense_i8_path;
+    using tqllm::ds41_use_prefill_int8;
+    check(ds41_use_prefill_int8(-1, true, true) && !ds41_use_prefill_int8(-1, true, false) &&
+          !ds41_use_prefill_int8(-1, false, true) && !ds41_use_prefill_int8(0, true, true) &&
+          ds41_use_prefill_int8(1, true, false) && !ds41_use_prefill_int8(1, false, true),
+          "ds41_use_prefill_int8 policy matrix (auto/on/off/unsupported)");
+    check(ds41_dense_i8_path(32768, 1280, true, 128, true) == Ds41DenseI8Path::Direct &&
+          ds41_dense_i8_path(1024, 4096, true, 128, true) == Ds41DenseI8Path::Direct &&
+          ds41_dense_i8_path(5120, 8192, true, 0, true) == Ds41DenseI8Path::Direct,
+          "ds41_dense_i8_path selects Direct for EXL3 and IQ4_NL");
+    check(ds41_dense_i8_path(5120, 8192, true, 16, false) == Ds41DenseI8Path::Slab &&
+          ds41_dense_i8_path(1024, 4096, true, 1, false) == Ds41DenseI8Path::Slab,
+          "ds41_dense_i8_path selects Slab for tiled and contiguous K-quants");
+    check(ds41_dense_i8_path(5120, 8192, false, 128, true) == Ds41DenseI8Path::None &&
+          ds41_dense_i8_path(130, 128, true, 128, true) == Ds41DenseI8Path::None &&
+          ds41_dense_i8_path(128, 130, true, 16, false) == Ds41DenseI8Path::None &&
+          ds41_dense_i8_path(128, 200000, true, 128, true) == Ds41DenseI8Path::None &&
+          ds41_dense_i8_path(128, 128, true, 0, false) == Ds41DenseI8Path::None,
+          "ds41_dense_i8_path rejects float, unaligned, overflow-cols, and unsupported formats");
+    check(ds41_dense_i8_min_tokens(false) == 64 && ds41_dense_i8_min_tokens(true) == 128,
+          "ds41_dense_i8_min_tokens: 64 without fused gemm, 128 with fused gemm");
+}
 }  // namespace
 
 int main() {
@@ -1961,6 +1987,7 @@ int main() {
     test_super_prefill_dspark_and_subwin();
     test_gb10_unified_memory_and_prefix_rules();
     test_lent_bank_refill_headroom();
+    test_dense_prefill_int8_plan();
     if (failures) return 1;
     std::puts("ds41_plan: ok");
     return 0;

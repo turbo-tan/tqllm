@@ -587,6 +587,21 @@ __global__ void k_swiglu_clamp_f32_to_half(const float * g, const float * u, __h
     if (i < n) out[i] = __float2half(swiglu_clamp_val(g[i], u[i], limit));
 }
 
+__global__ void __launch_bounds__(256) k_swiglu_clamp_i32_to_half(
+        const int32_t * __restrict__ g, const int32_t * __restrict__ u,
+        const float * __restrict__ sw_g, const float * __restrict__ sw_u,
+        const float * __restrict__ sx_in, __half * __restrict__ out_h,
+        int rows, int width, float limit) {
+    const int c = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (c >= width) return;
+    const float sg = sw_g[c], su = sw_u[c];
+    for (int m = int(blockIdx.y); m < rows; m += int(gridDim.y)) {
+        const size_t idx = size_t(m) * size_t(width) + size_t(c);
+        const float xm = sx_in[m];
+        out_h[idx] = __float2half(swiglu_clamp_val(float(g[idx]) * sg * xm, float(u[idx]) * su * xm, limit));
+    }
+}
+
 __global__ void k_scale_f32(float * x, float scale, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] *= scale;
@@ -990,6 +1005,14 @@ void ds41_swiglu_clamp_f32_to_half(const float * g, const float * u, __half * ou
                                    int n, float limit, cudaStream_t s) {
     if (n <= 0) return;
     k_swiglu_clamp_f32_to_half<<<unsigned((n + 255) / 256), 256, 0, s>>>(g, u, out, n, limit);
+}
+
+void ds41_swiglu_clamp_i32_to_half(const int32_t * g, const int32_t * u, const float * sw_g, const float * sw_u,
+                                   const float * sx_in, __half * out_h,
+                                   int rows, int width, float limit, cudaStream_t s) {
+    if (rows <= 0 || width <= 0) return;
+    const dim3 grid(unsigned((width + 255) / 256), unsigned(std::min(rows, 65535)));
+    k_swiglu_clamp_i32_to_half<<<grid, 256, 0, s>>>(g, u, sw_g, sw_u, sx_in, out_h, rows, width, limit);
 }
 
 void ds41_scale_f32(float * x, float scale, int n, cudaStream_t s) {

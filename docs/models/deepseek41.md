@@ -43,7 +43,9 @@ Routed experts of the target model load via the shared WeightFormat capability p
 or `F32` / mixed `F32`+`MXFP4` layers; unsupported types are refused at load. An EXL3 checkpoint folder can serve both the target model and its
 bundled `mtp.0..2` DSpark drafter (`--model <folder> -md <folder>`), reading single-file or multi-shard Engram FP8 tables row by row
 on demand via `O_DIRECT` and co-executing cold experts across the elastic pinned host tier (AVX2+FMA CPU lane + GPU transient scratch). Neither the GGUF nor EXL3 CUDA path has a
-bit-exact reference path yet (GGUF routed experts run int8-activation MMQ, and EXL3 weights use quantized trellis kernels),
+bit-exact reference path yet (GGUF routed experts run int8-activation MMQ, EXL3 weights use quantized trellis kernels,
+and on RTX 30 / 40 / 50 quantized dense prefill projections use INT8 tensor cores by default; pass `--prefill-int8 off`
+for FP16 dense prefill),
 so `--exact on` logs that this engine has no exact path. Vision is supported via `--mmproj <mmproj-BF16.gguf>`
 (`clip.projector_type = deepseek41v`, 32-layer ViT + 3x3 aligner on rank 0, Engram `DEAD` masking and content-keyed
 prompt reuse across `--split layer` ranks).
