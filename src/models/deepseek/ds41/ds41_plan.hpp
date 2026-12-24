@@ -1413,6 +1413,21 @@ inline Ds41SuperPrefillPlan ds41_plan_super_prefill(const Ds41SuperPrefillShape 
     return plan ? *plan : Ds41SuperPrefillPlan{std::max(0, win_cap), false, 0, 0, false, false};
 }
 
+// Balance multi-pass super-window size when `total` exceeds the largest feasible `agreed`
+// super-window (so `n_passes >= 2` full expert sweeps are unavoidable). Shrinks `agreed` to
+// `ceil(n_sub / n_passes) * win_cap`, keeping the exact same number of expert sweeps and
+// sub-windows while eliminating multi-GPU pipeline bubbles, reducing VRAM bank borrowing,
+// and preserving VRAM headroom for ckv_f16 / layer_dq / cand_vram.
+inline int ds41_balanced_super_cap(int total, int win_cap, int agreed) noexcept {
+    if (win_cap <= 0 || agreed <= win_cap || total <= agreed) return agreed;
+    const int64_t t64 = total, w64 = win_cap, a64 = agreed;
+    const int64_t n_passes = (t64 + a64 - 1) / a64;
+    const int64_t n_sub = (t64 + w64 - 1) / w64;
+    const int64_t pass_subs = (n_sub + n_passes - 1) / n_passes;
+    const int64_t balanced = std::min(a64, pass_subs * w64);
+    return balanced > w64 ? int(balanced) : agreed;
+}
+
 // Compute DSpark context ring capacity from sliding_window (single source of truth across split ranks).
 inline int ds41_dspark_ring_cap(int sliding_window) {
     if (sliding_window <= 0) return 0;
@@ -1437,6 +1452,27 @@ inline bool ds41_super_prefill_dspark_fits_last(int wpos, int super_tokens, int 
     const int dspark_keep_start = std::max(wpos, dspark_keep_from);
     const int dspark_keep_n = std::max(0, (wpos + super_tokens) - dspark_keep_start);
     return dspark_keep_n == 0 || dspark_keep_start >= wpos + last_woff;
+}
+
+// Balance multi-pass `agreed` super-window size while preserving DSpark's last-sub-window invariant across
+// every balanced pass whenever `cluster_dspark_ring_cap > 0` (matching `ds41_super_prefill_step_tokens()`).
+inline int ds41_balanced_super_cap_for_dspark(int total, int win_cap, int agreed, int chunk, int max_end_pos,
+                                              int cluster_dspark_ring_cap) {
+    const int balanced = ds41_balanced_super_cap(total, win_cap, agreed);
+    if (balanced >= agreed) return agreed;
+    if (cluster_dspark_ring_cap > 0) {
+        const int full_end = std::max(total, max_end_pos);
+        const int wpos_base = full_end - total;
+        for (int64_t off = 0; off < total; off += balanced) {
+            const int pass_n = int(std::min<int64_t>(balanced, int64_t(total) - off));
+            if (pass_n > win_cap &&
+                !ds41_super_prefill_dspark_fits_last(wpos_base + int(off), pass_n, win_cap, chunk,
+                                                     full_end, cluster_dspark_ring_cap)) {
+                return agreed;
+            }
+        }
+    }
+    return balanced;
 }
 
 // Deterministic step token count shared identically across all split ranks so upstream ranks never enter
