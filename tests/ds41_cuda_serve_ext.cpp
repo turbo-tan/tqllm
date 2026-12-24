@@ -802,7 +802,8 @@ void test_mixed_gguf_routed_parity(const std::string &iq_path) {
 }
 
 std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool graph_eligible = false,
-                                           uint64_t experts_override = 0, const char *sub_tag = nullptr) {
+                                           uint64_t experts_override = 0, const char *sub_tag = nullptr,
+                                           bool heavy_pre_dq = false) {
     namespace fs = std::filesystem;
     using ST = tqllm_test::SafetensorEntry;
     const std::string name = sub_tag ? std::string(sub_tag)
@@ -811,17 +812,22 @@ std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool g
     fs::remove_all(dir);
     fs::create_directories(dir);
 
-    const uint64_t L = graph_eligible ? 2 : 4;
-    const uint64_t H = 128, F = 128, V = 128, qr = 128, og = 2, orank = 128, hc = 4, edim = 32;
-    const uint64_t nh = graph_eligible ? 16 : 8;
-    const uint64_t D = graph_eligible ? 512 : 32;
-    const uint64_t rd = graph_eligible ? 64 : 8;
-    const uint64_t E = experts_override ? experts_override : (graph_eligible ? 4 : 8);
-    const uint64_t ih = graph_eligible ? 32 : 4;
-    const uint64_t idim = graph_eligible ? 128 : 32;
-    const uint64_t swa_w = graph_eligible ? 128 : 32;
-    const uint64_t idx_topk = graph_eligible ? 16 : 8;
-    const uint64_t cblk = graph_eligible ? 8 : 4;
+    const uint64_t L = heavy_pre_dq ? 1 : (graph_eligible ? 2 : 4);
+    const uint64_t H = heavy_pre_dq ? 1024 : 128;
+    const uint64_t F = heavy_pre_dq ? 1024 : 128;
+    const uint64_t V = 128;
+    const uint64_t qr = heavy_pre_dq ? 384 : 128;
+    const uint64_t og = 2, orank = 128, hc = 4, edim = 32;
+    const uint64_t nh = (heavy_pre_dq || graph_eligible) ? 16 : 8;
+    const uint64_t D = (heavy_pre_dq || graph_eligible) ? 512 : 32;
+    const uint64_t rd = (heavy_pre_dq || graph_eligible) ? 64 : 8;
+    const uint64_t E = experts_override ? experts_override : ((heavy_pre_dq ? 2 : (graph_eligible ? 4 : 8)));
+    const uint64_t ih = heavy_pre_dq ? 16 : (graph_eligible ? 32 : 4);
+    const uint64_t idim = heavy_pre_dq ? 64 : (graph_eligible ? 128 : 32);
+    const uint64_t swa_w = (heavy_pre_dq || graph_eligible) ? 128 : 32;
+    const uint64_t idx_topk = (heavy_pre_dq || graph_eligible) ? 16 : 8;
+    const uint64_t cblk = (heavy_pre_dq || graph_eligible) ? 8 : 4;
+    const uint64_t max_pos = heavy_pre_dq ? 16384 : 4096;
     {
         std::ofstream(dir / "config.json")
             << R"({"architectures":["DeepseekV41ForCausalLM"],"vocab_size":)" << V
@@ -829,7 +835,7 @@ std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool g
             << R"(,"num_attention_heads":)" << nh << R"(,"head_dim":)" << D
             << R"(,"qk_rope_head_dim":)" << rd << R"(,"q_lora_rank":)" << qr
             << R"(,"o_groups":)" << og << R"(,"o_lora_rank":)" << orank
-            << R"(,"sliding_window":)" << swa_w << R"(,"max_position_embeddings":4096)"
+            << R"(,"sliding_window":)" << swa_w << R"(,"max_position_embeddings":)" << max_pos
             << R"(,"rope_theta":10000,"compress_rope_theta":100000,"rms_norm_eps":1e-6)"
             << R"(,"hc_mult":)" << hc << R"(,"hc_sinkhorn_iters":10,"hc_eps":1e-6)"
             << R"(,"n_routed_experts":)" << E << R"(,"num_experts_per_tok":2,"n_shared_experts":1)"
@@ -837,9 +843,11 @@ std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool g
             << R"(,"index_n_heads":)" << ih << R"(,"index_head_dim":)" << idim
             << R"(,"index_topk":)" << idx_topk << R"(,"candidate_block_size":)" << cblk
             << R"(,"candidate_topk_blocks":8,"candidate_source_layer_id":0)"
-            << (graph_eligible ? R"(,"compress_ratios":[2,0],"kv_source_layer_ids":[0],"index_source_layer_ids":[0])"
-                               : R"(,"compress_ratios":[2,0,2,0],"kv_source_layer_ids":[0,2],"index_source_layer_ids":[0,2])")
-            << R"(,"engram_layer_ids":[1],"engram_max_ngram_size":3,"engram_n_heads":2,"engram_head_dim":)" << edim
+            << (heavy_pre_dq ? R"(,"compress_ratios":[2],"kv_source_layer_ids":[0],"index_source_layer_ids":[0])"
+                             : (graph_eligible ? R"(,"compress_ratios":[2,0],"kv_source_layer_ids":[0],"index_source_layer_ids":[0])"
+                                               : R"(,"compress_ratios":[2,0,2,0],"kv_source_layer_ids":[0,2],"index_source_layer_ids":[0,2])"))
+            << (heavy_pre_dq ? R"(,"engram_layer_ids":[])" : R"(,"engram_layer_ids":[1])")
+            << R"(,"engram_max_ngram_size":3,"engram_n_heads":2,"engram_head_dim":)" << edim
             << R"(,"engram_pad_token_id":2,"engram_vocab_size":16,"bos_token_id":0,"eos_token_id":1,"pad_token_id":2})";
         std::string vocab = R"({"a":3,"b":4)";
         for (uint64_t i = 5; i < V; ++i) vocab += ",\"t" + std::to_string(i) + "\":" + std::to_string(i);
@@ -900,6 +908,7 @@ std::string write_synth_exl3_target_folder(const std::string &parent_dir, bool g
         }
     }
     tqllm_test::write_safetensors(dir / "model.safetensors", ts);
+    if (heavy_pre_dq) return dir.string();
 
     const uint64_t erows = 17 + 19 + 23 + 29;
     std::mt19937 erng(9001);
@@ -1749,10 +1758,73 @@ void test_super_prefill_parity(const std::string &iq_path) {
     std::fprintf(stderr, "ds41 test: super prefill 1-GPU & 2-rank split parity OK\n");
 }
 
+void test_heavy_expert_pre_dq_parity(const std::string &parent_dir) {
+    if (!device_caps(0).mma_m16n8) return;
+    const std::string dir = write_synth_exl3_target_folder(parent_dir, /*graph_eligible=*/false,
+                                                           /*experts_override=*/2, "synth-ds41-exl3-predq",
+                                                           /*heavy_pre_dq=*/true);
+    const GgufFile g = gguf_open(dir);
+    const Ds41Config cfg = ds41_parse_config(g);
+    ds41_validate_schema(g, cfg);
+    // 8296 tokens with E=2, K=2 -> both experts receive 8296 > 4096 assignments (slices: 4096 + 4096 + 104 < 256).
+    const uint32_t ctx = 8448, total = 8296, V = uint32_t(cfg.vocab);
+    const LayerRange full{0, uint32_t(cfg.n_layer)};
+    std::vector<uint32_t> prompt(total);
+    for (uint32_t i = 0; i < total; ++i) prompt[i] = (i * 13u + (i / 17u) * 5u + 3u) % V;
+
+    auto run_eng = [&](int win, bool shrink_dq, std::vector<float> &lg_out) {
+        auto eng = make_ds41_engine(g, cfg, ctx, full, {}, 0, /*reference_quant=*/true, 0, nullptr, false);
+        eng->set_ignore_eos(true);
+        ds41_set_prefill_window(*eng, win);
+        auto &ds = static_cast<Ds41Cuda &>(*eng);
+        const size_t fh = size_t(cfg.ff_exp) * size_t(cfg.hidden);
+        if (win >= 4096) {
+            check(ds.dequant_half_elems >= 3u * fh,
+                  "heavy pre-dq fixture allocates >= 3*F*H elements in dequant_half");
+            if (shrink_dq) ds.dequant_half_elems = fh;
+        }
+        eng->spec_prefill_begin(prompt, 4, -1);
+        if (win >= 4096 && ds41_prefill_window(*eng) >= 4096) {
+            check(ds.super_pf_work && ds.super_pf_work->super_cap == int(total),
+                  "heavy pre-dq test entered 1-pass super-prefill (> 4096 tokens/expert)");
+        }
+        while (eng->spec_prefill_step()) {}
+        check(eng->first_logits(lg_out), "heavy pre-dq first_logits ready");
+        while (eng->spec_advance()) {}
+        return eng->spec_finish(nullptr);
+    };
+
+    std::vector<float> lg_win, lg_pre, lg_nopre;
+    const auto tok_win = run_eng(2048, false, lg_win);    // 4x 2074-tok windows (all cuBLAS, use_pre_dq=false)
+    const auto tok_pre = run_eng(4096, false, lg_pre);    // 1-pass super 8296 (4096+4096+104, use_pre_dq=true)
+    const auto tok_nopre = run_eng(4096, true, lg_nopre); // 1-pass super 8296 (can_pre_dq_all=false, tail 104 native X3)
+    auto max_abs = [V](const std::vector<float> &a, const std::vector<float> &b) {
+        if (a.size() != size_t(V) || b.size() != size_t(V)) return std::numeric_limits<float>::infinity();
+        float md = 0.f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return std::numeric_limits<float>::infinity();
+            md = std::max(md, std::fabs(a[i] - b[i]));
+        }
+        return md;
+    };
+    const float d_win = max_abs(lg_win, lg_pre);
+    const float d_nopre = max_abs(lg_nopre, lg_pre);
+    std::fprintf(stderr, "ds41 heavy-expert pre-dq parity: vs_win=%.4g vs_nopre=%.4g\n", d_win, d_nopre);
+    check(d_win < 0.05f && tok_pre == tok_win,
+          "heavy-expert pre-dq (4096+4096+104) matches 2048-window cuBLAS baseline (max_abs=" +
+              std::to_string(d_win) + ")");
+    check(d_nopre < 0.05f && tok_pre == tok_nopre,
+          "heavy-expert pre-dq matches non-pre-dq fallback on same super-prefill (max_abs=" +
+              std::to_string(d_nopre) + ")");
+    std::filesystem::remove_all(dir);
+    std::puts("ds41 test: heavy-expert single pre-dequant parity OK");
+}
+
 int ds41_cuda_serve_ext_tests(const std::string &iq_path) {
     g_failures = 0;
     test_exl3_target_end_to_end(std::filesystem::path(iq_path).parent_path().string());
     test_exl3_prefill_3stage_pipeline(std::filesystem::path(iq_path).parent_path().string());
+    test_heavy_expert_pre_dq_parity(std::filesystem::path(iq_path).parent_path().string());
     test_vision_images_and_reuse(iq_path);
     test_gguf_load_into_parity();
     test_gguf_cpu_lane_parity();
