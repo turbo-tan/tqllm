@@ -1794,6 +1794,69 @@ void test_super_prefill_dspark_and_subwin() {
         const int clamped = tqllm::ds41_super_prefill_sub_window(9000, /*cached=*/4096, /*negotiated=*/8192, chunk);
         check(clamped == 3000, "super_prefill_sub_window clamps to cached buffer cap when smaller than negotiated");
     }
+
+    // 3. Balanced multi-pass super-window sizing (eliminates 80%/20% bubbles and frees aux VRAM headroom):
+    {
+        // 1-pass fit stays untouched.
+        check(tqllm::ds41_balanced_super_cap(100000, 14286, 100000) == 100000,
+              "balanced_super_cap keeps 1-pass super-window unchanged");
+        // 2-pass 158830 (10 sub-wins of 15883) with greedy 8-sub agreed=127064 balances to 5-sub 79415 (50%/50%).
+        check(tqllm::ds41_balanced_super_cap(158830, 15883, 127064) == 79415,
+              "balanced_super_cap balances 158830 80%/20% (127064) to exact 50%/50% (79415)");
+        // 2-pass odd sub-window count (11 sub-wins of 15910 = 175000) balances 8-sub -> 6-sub (95460 + 79540).
+        check(tqllm::ds41_balanced_super_cap(175000, 15910, 127280) == 95460,
+              "balanced_super_cap balances odd sub-window count 11 into 6+5 without extra sub-windows");
+        // 3-pass 300000 (19 sub-wins of 15790) with greedy 9-sub agreed=142110 balances to 7-sub 110530 (7+7+5).
+        check(tqllm::ds41_balanced_super_cap(300000, 15790, 142110) == 110530,
+              "balanced_super_cap balances 3-pass 19 sub-windows into 7+7+5");
+        // Already balanced, `balanced == win_cap` guard, and non-super caps stay unchanged.
+        check(tqllm::ds41_balanced_super_cap(40000, 13334, 26668) == 26668 &&
+              tqllm::ds41_balanced_super_cap(20000, 10000, 15000) == 15000 &&
+              tqllm::ds41_balanced_super_cap(14000, 3500, 4666) == 4666,
+              "balanced_super_cap keeps already-balanced and balanced==win_cap cases unchanged");
+        check(tqllm::ds41_balanced_super_cap(50000, 16384, 25000) == 25000 &&
+              tqllm::ds41_balanced_super_cap(16384, 16384, 16384) == 16384 &&
+              tqllm::ds41_balanced_super_cap(100000, 0, 50000) == 50000 &&
+              tqllm::ds41_balanced_super_cap(100000, 16384, 8192) == 8192,
+              "balanced_super_cap guards non-positive win_cap, agreed <= win_cap, and never exceeds agreed");
+        // Invariant sweep: pass count, sub-window count, and idempotency hold for arbitrary multi-pass triples.
+        for (int tot : {60000, 140507, 158830, 179044, 300000}) {
+            for (int w : {4096, 8192, 15612, 16277}) {
+                for (int mult : {3, 5, 7, 8, 9}) {
+                    const int agr = mult * w;
+                    if (agr >= tot) continue;
+                    const int bal = tqllm::ds41_balanced_super_cap(tot, w, agr);
+                    const int np_agr = (tot + agr - 1) / agr, np_bal = (tot + bal - 1) / bal;
+                    int subs_agr = 0, subs_bal = 0;
+                    for (int off = 0; off < tot; off += agr) subs_agr += (std::min(agr, tot - off) + w - 1) / w;
+                    for (int off = 0; off < tot; off += bal) subs_bal += (std::min(bal, tot - off) + w - 1) / w;
+                    check(bal > w && bal <= agr && np_bal == np_agr && subs_bal <= subs_agr &&
+                          tqllm::ds41_balanced_super_cap(tot, w, bal) == bal,
+                          "balanced_super_cap preserves pass/sub-window count and is idempotent");
+                }
+            }
+        }
+        // Monotonicity & VRAM tier upgrade: shrinking agreed=113939 -> balanced=97662 can upgrade h_in_vram.
+        {
+            const tqllm::Ds41SuperPrefillShape sh{5120, 4, 6, 2048, 256, true, true};
+            const int w = 16277, agr = 113939, bal = tqllm::ds41_balanced_super_cap(179044, w, agr);
+            check(bal == 97662, "179044 (11 subs, agreed=7) balances to 97662 (6+5)");
+            const size_t h_vram = tqllm::ds41_super_prefill_dev_bytes(sh, bal, false) +
+                                  tqllm::ds41_super_vram_state_bytes(sh, bal, true) + tqllm::kDs41AllocSlack;
+            const auto p_agr = tqllm::ds41_plan_super_prefill_for_cap(sh, agr, w, h_vram, h_vram, size_t(16) << 30, false, true);
+            const auto p_bal = tqllm::ds41_plan_super_prefill_for_cap(sh, bal, w, h_vram, h_vram, size_t(16) << 30, false, true);
+            check(p_agr.super_cap == agr && !p_agr.h_in_vram && p_bal.super_cap == bal &&
+                  p_bal.h_in_vram && p_bal.topk_in_vram && p_bal.host_bytes < p_agr.host_bytes,
+                  "rebind to balanced super_cap upgrades VRAM-resident state when agreed spilled to host");
+        }
+        // DSpark-aware balancing: allows safe multi-pass & resumed balancing, rejects when win_cap < ring_cap fails last sub-win.
+        check(tqllm::ds41_balanced_super_cap_for_dspark(158830, 15883, 127064, chunk, 158830, 4096) == 79415 &&
+              tqllm::ds41_balanced_super_cap_for_dspark(158830, 15883, 127064, chunk, 200000, 4096) == 79415,
+              "balanced_super_cap_for_dspark balances normal and resumed multi-pass prompts when DSpark fits");
+        check(tqllm::ds41_balanced_super_cap_for_dspark(24000, 4000, 20000, chunk, 24000, 4096) == 20000 &&
+              tqllm::ds41_balanced_super_cap_for_dspark(24000, 4000, 20000, chunk, 24000, 0) == 12000,
+              "balanced_super_cap_for_dspark keeps agreed when balanced tail violates DSpark last sub-window");
+    }
 }
 
 void test_gb10_unified_memory_and_prefix_rules() {

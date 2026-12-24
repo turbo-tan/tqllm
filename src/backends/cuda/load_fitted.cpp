@@ -205,7 +205,8 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
                 measuring = false;
                 host_ok = uint32_t(opt.kv_host);
                 probe_head = opt.head_host, probe_embed = opt.embed_host;
-                if (place_from(fr, e->kv_round_bytes(), e->kv_token_bytes(), e->host_placed_bytes(true), e->host_placed_bytes(false))) {
+                const EngineMemory mem = e->memory_report();
+                if (place_from(fr, mem.kv_round, mem.kv_token, mem.placed_head, mem.placed_embed)) {
                     e.reset();
                     continue;
                 }
@@ -219,7 +220,8 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
                 returned = true;
                 // measured device cost per position (pages round to granules), not the nominal row size
                 const uint32_t dev_pos = ctx > uint32_t(opt.kv_host) ? ctx - uint32_t(opt.kv_host) : 0;
-                const size_t per = std::max(e->kv_token_bytes(), dev_pos ? e->kv_device_bytes() / dev_pos : size_t(0));
+                const EngineMemory mem = e->memory_report();
+                const size_t per = std::max(mem.kv_token, dev_pos ? mem.kv_device / dev_pos : size_t(0));
                 const long prev = opt.kv_host;
                 uint32_t h = fit_host_return(uint32_t(prev), fr, margin, per);
                 for (int k = 0; k < 2 && h < uint32_t(prev); ++k) {  // a short return, then half of it
@@ -299,9 +301,10 @@ std::unique_ptr<Engine> load_fitted_impl(const std::string & path, const std::st
             return finish(std::move(e));
         }
         const bool loaded = bool(e);
-        const size_t token_b = e ? e->kv_token_bytes() : 0;
-        if (e) short_kv = e->kv_device_bytes(), short_head = e->host_placeable_bytes(true), short_embed = e->host_placeable_bytes(false),
-               short_round = e->kv_round_bytes(), short_token = token_b;
+        const EngineMemory mem = e ? e->memory_report() : EngineMemory{};
+        const size_t token_b = mem.kv_token;
+        if (e) short_kv = mem.kv_device, short_head = mem.placeable_head, short_embed = mem.placeable_embed,
+               short_round = mem.kv_round, short_token = token_b;
         e.reset();
         std::string what;
         if (planned) {  // the computed placement missed: the measured head / embedding placement, then the KV step refines

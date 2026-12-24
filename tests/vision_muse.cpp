@@ -743,8 +743,8 @@ void test_chunked_muse_engine_injection(const fs::path & base, const std::vector
     b.write_to(gguf_path);
     const GgufFile gf = gguf_open(gguf_path.string());
     auto eng = make_muse_engine_gguf(gf, gguf_path.string(), kCtx, "", "", false, {}, {}, false, 1, /*embed_host=*/0);
-    check(eng->host_placed_bytes(false) == 0u &&
-          eng->host_placeable_bytes(false) == size_t(kV) * size_t(kH) * 2u,
+    check(eng->memory_report().placed_embed == 0u &&
+          eng->memory_report().placeable_embed == size_t(kV) * size_t(kH) * 2u,
           "vision MuseEngine --embed-host off keeps embeddings in VRAM");
 
     // Upload vis_emb to device
@@ -827,8 +827,8 @@ void test_chunked_muse_engine_injection(const fs::path & base, const std::vector
     // Host-RAM token embedding parity on the vision path (#358): bit-exact logits & greedy decode across chunk boundary.
     {
         auto eng_host = make_muse_engine_gguf(gf, gguf_path.string(), kCtx, "", "", false, {}, {}, false, 1, /*embed_host=*/1);
-        check(eng_host->host_placed_bytes(false) == size_t(kV) * size_t(kH) * 2u &&
-              eng_host->host_placeable_bytes(false) == 0u,
+        check(eng_host->memory_report().placed_embed == size_t(kV) * size_t(kH) * 2u &&
+              eng_host->memory_report().placeable_embed == 0u,
               "vision MuseEngine --embed-host on reports host embedding bytes");
         eng->set_ignore_eos(true);
         eng_host->set_ignore_eos(true);

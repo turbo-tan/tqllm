@@ -22,12 +22,12 @@ struct Pipe : tqllm::ByteChannel {
     void shutdown() noexcept override { closed = true; }
 };
 
-struct Log : tqllm::Engine {  // writes each call and its arguments as one line
+struct Log : tqllm::Engine, tqllm::MemoryLoans {  // writes each call and its arguments as one line
     std::ostringstream o;
     size_t image_pointers = 0;
     size_t loan_bytes = 0;
     int returned_loans = 0;
-    bool reject_images = false, images_pending = false;
+    bool reject_images = false, images_pending = false, lora_upload_fails = false;
     uint32_t step(uint32_t id, uint32_t pos, bool s, float *) override { o << "step " << id << ' ' << pos << ' ' << s << '\n'; return id + 1; }
     void verify(const uint32_t * t, int n, uint32_t pos, uint32_t * next) override {
         o << "verify " << pos;
@@ -40,7 +40,21 @@ struct Log : tqllm::Engine {  // writes each call and its arguments as one line
     void set_ignore_eos(bool b) override { o << "ignore_eos " << b << '\n'; }
     void set_continuation(int c) override { o << "continuation " << c << '\n'; }
     int slots() const override { return 4; }
+    int lora_count() const override { return 2; }
+    void set_lora(const std::vector<float> & s) override {
+        if (s.size() != 2) throw std::invalid_argument("LoRA: wrong number of scales");
+        if (lora_upload_fails) throw std::runtime_error("CUDA error: out of memory");
+        o << "lora " << s[0] << ' ' << s[1] << '\n';
+    }
+    std::string kernels() const override { return "test-kernels"; }
+    tqllm::EngineMemory memory_report() const override {
+        tqllm::EngineMemory m;
+        m.kv_token = 1, m.kv_host = 2, m.kv_device = 3, m.kv_round = 4;
+        m.placed_head = 5, m.placed_embed = 6, m.placeable_head = 7, m.placeable_embed = 8;
+        return m;
+    }
     void select_slot(int s) override { o << "slot " << s << '\n'; }
+    tqllm::MemoryLoans * memory_loans() override { return this; }
     int lend_device_memory(size_t bytes) override { loan_bytes = bytes; return 2; }
     void return_device_memory() noexcept override { ++returned_loans; }
     void set_prompt_images(const std::vector<PromptImage> & ims) override {  // geometry only: the rows stay on rank 0
@@ -100,12 +114,11 @@ static void check_local_vision_loan() {
     tqllm::LockstepEngine rank0(std::unique_ptr<tqllm::Engine>(serving), pipe, 0);
     tqllm::LockstepEngine rank1(std::unique_ptr<tqllm::Engine>(follower), pipe, 1);
     const size_t bytes = size_t(1) << 30;
-    check(rank0.lend_device_memory(bytes) == 2 && serving->loan_bytes == bytes, "vision gets a loan from the serving rank");
-    rank0.return_device_memory();
+    check(rank0.memory_loans()->lend_device_memory(bytes) == 2 && serving->loan_bytes == bytes, "vision gets a loan from the serving rank");
+    rank0.memory_loans()->return_device_memory();
     check(serving->returned_loans == 1, "the serving rank returns the vision loan");
     check(pipe->q.empty(), "vision loans send no lockstep messages");
-    check(rank1.lend_device_memory(bytes) == 0, "the follower does not lend memory to vision");
-    rank1.return_device_memory();
+    check(!rank1.memory_loans(), "the follower does not lend memory to vision");
     check(follower->loan_bytes == 0 && follower->returned_loans == 0, "the follower's engine is untouched");
 }
 
@@ -118,6 +131,15 @@ int main() {
     r0.set_penalties(1.1f, 0.2f);
     r0.set_ignore_eos(true);
     r0.set_continuation(2);
+    check(r0.lora_count() == 2, "adapters of a split engine are counted");
+    r0.set_lora({0.5f, 0.f});
+    bool lora_threw = false;
+    try { r0.set_lora({1.f}); } catch (const std::invalid_argument &) { lora_threw = true; }
+    check(lora_threw, "a wrong number of LoRA scales is refused, the link stays up");
+    check(r0.kernels() == "test-kernels", "kernel names of a split engine");
+    const tqllm::EngineMemory mem = r0.memory_report();
+    check(mem.kv_token == 1 && mem.kv_host == 2 && mem.kv_device == 3 && mem.kv_round == 4 && mem.placed_head == 5 &&
+          mem.placed_embed == 6 && mem.placeable_head == 7 && mem.placeable_embed == 8, "memory report of a split engine");
     r0.select_slot(3);
     const float rows[4] = {};
     r0.set_prompt_images({{2, 3, 2, rows, 123}, {40, 1, 4, rows, 456}});
@@ -188,15 +210,29 @@ int main() {
     try { bad_rank.follow(); } catch (const std::exception &) { threw = true; }
     check(threw && !bad_rank.available(), "unreadable image metadata closes the link and makes the engine unavailable");
 
-    // Malformed prefill_state and generate_spec frames must close the link (not be treated as recoverable)
-    for (const auto bad_op : {tqllm::lockstep::Op::prefill_state, tqllm::lockstep::Op::generate_spec}) {
+    // Malformed prefill_state, generate_spec and lora frames must close the link (not be treated as recoverable)
+    for (const auto bad_op : {tqllm::lockstep::Op::prefill_state, tqllm::lockstep::Op::generate_spec, tqllm::lockstep::Op::lora}) {
         auto p = std::make_shared<Pipe>();
         tqllm::LockstepEngine r(std::make_unique<Log>(), p, 1);
         tqllm::lockstep::Writer(bad_op).put(uint64_t(0)).put(uint32_t(0)).put(uint32_t(0)).put(uint32_t(0)).send(*p);
         tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
         threw = false;
         try { r.follow(); } catch (const std::exception &) { threw = true; }
-        check(threw && !r.available(), "malformed prefill_state / generate_spec frame closes the link");
+        check(threw && !r.available(), "malformed prefill_state / generate_spec / lora frame closes the link");
+    }
+
+    // Adapter scales: a wrong count fails on both ranks (the link stays), an upload that fails on the follower alone closes it
+    for (const bool upload_fails : {false, true}) {
+        auto p = std::make_shared<Pipe>();
+        auto * fl = new Log;
+        fl->lora_upload_fails = upload_fails;
+        tqllm::LockstepEngine r(std::unique_ptr<tqllm::Engine>(fl), p, 1);
+        const std::vector<float> scales(upload_fails ? 2 : 1, 1.f);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::lora).vec(scales.data(), scales.size()).send(*p);
+        tqllm::lockstep::Writer(tqllm::lockstep::Op::stop).send(*p);
+        threw = false;
+        try { r.follow(); } catch (const std::exception &) { threw = true; }
+        check(threw == upload_fails && r.available() == !upload_fails, "lora: only a failure of both ranks keeps the link up");
     }
 
     // A follower exception in Op::drain_idle is recoverable for engines without a drain_idle collective (e.g. DS41),

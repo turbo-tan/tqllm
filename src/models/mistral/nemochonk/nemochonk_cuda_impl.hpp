@@ -17,6 +17,7 @@
 #include "nemochonk_cuda.hpp"
 #include "nemochonk_plan.hpp"
 #include "os_file.hpp"
+#include "spec_runner.hpp"
 #include "suffix_copy.hpp"
 #include "token_sampling.hpp"
 #include "tq3_expert_cache.hpp"
@@ -360,7 +361,7 @@ struct NemoChonkMtp {
     std::vector<float> last_draft_probs; // cumulative joint prob of each drafted token (for profile calibration)
 };
 
-struct NemoChonkCuda final : Engine {
+struct NemoChonkCuda final : Engine, MemoryLoans {
     NemoChonkCuda(const GgufFile & g, NemoChonkConfig cfg, uint32_t ctx, LayerRange range,
                   std::shared_ptr<TpComm> comm, size_t expert_budget, size_t keep_free,
                   size_t * planned_experts, size_t shared_host_avail, bool enable_mtp = false,
@@ -388,6 +389,7 @@ struct NemoChonkCuda final : Engine {
     uint32_t prefix_reuse(int s, const std::vector<uint32_t> & prompt,
                           const std::vector<PromptImage> & images) const override;
     void set_prompt_images(const std::vector<PromptImage> & images) override;
+    MemoryLoans * memory_loans() override { return this; }
     int lend_device_memory(size_t bytes) override;
     void return_device_memory() noexcept override;
     std::vector<uint32_t> spec_finish(uint64_t * stats) override;
@@ -395,8 +397,8 @@ struct NemoChonkCuda final : Engine {
                                         int drafts, uint64_t * stats) override;
     const std::vector<uint32_t> & spec_tokens(int) const override { return generated; }
     void spec_live_stats(int, uint64_t & drafted, uint64_t & accepted) const override {
-        drafted = spec_drafted;
-        accepted = spec_accepted;
+        drafted = spec_count.drafted;
+        accepted = spec_count.accepted;
     }
     bool first_logits(std::vector<float> & out) const override;
     bool available() const noexcept override { return !unusable.load(std::memory_order_acquire); }
@@ -417,8 +419,12 @@ struct NemoChonkCuda final : Engine {
     uint32_t vocab() const override { return uint32_t(cfg.vocab); }
     uint32_t eos() const override { return eos_id; }
     uint32_t context() const override { return capacity; }
-    size_t kv_device_bytes() const override { return kv_bytes_total; }
-    size_t host_placed_bytes(bool head_flag) const override { return head_flag ? 0u : embedding.host_bytes(); }
+    EngineMemory memory_report() const override {
+        EngineMemory m;
+        m.kv_device = kv_bytes_total;
+        m.placed_embed = embedding.host_bytes();
+        return m;
+    }
 
     // Host-tier attachment & CPU-lane calibration (called from builtin_nemochonk.cpp after --fit settles)
     void calibrate_cpu_lane_once();
@@ -474,7 +480,9 @@ struct NemoChonkCuda final : Engine {
     bool spec_draft_explicit = false;
     int mtp_cur_depth = 2;
     int spec_reject_streak = 0;
-    uint64_t spec_steps = 0, spec_drafted = 0, spec_accepted = 0;
+    spec::SpecCounters spec_count;
+    spec::SpecRunner<spec::SpecRule> spec_runner;  // the decode step (spec_runner.hpp)
+    struct StepOps;                                // nemochonk_cuda.cpp
     std::chrono::steady_clock::time_point prefill_done;
     uint64_t prefill_us = 0;
 
