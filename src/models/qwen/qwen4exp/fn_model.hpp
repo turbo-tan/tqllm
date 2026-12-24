@@ -476,6 +476,7 @@ struct DecodeModel {
         think_tracker.reset();
         position = 0; spec = false; spec_pos0 = 0; spec_n = 0; spec_hist0 = 0; draft_conf = 1.f;
         prompt_chunks = false; keep_embeddings = false; prompt_emb.clear(); pf_borrowed.clear(); pf_refill.clear(); pf_refill_tail.clear();
+        pf_refill_dirty.assign(pf_refill_dirty.size(), 0);
         cap_layers = nullptr; cap_out = nullptr; cap_stride = 0; cap_skip = 0; cap_next_attn_mix = false;
         state_cuts.clear(); cut_calls = 0; cut_fired[0] = cut_fired[1] = 0; on_state_cut = nullptr; pf_hold_next = false;
         for (auto & r : rec) {
@@ -839,6 +840,9 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
     std::vector<char> pf_borrowed;  // layers whose bank was evicted for this prefill: experts from staging, no bank created
     std::map<int, std::vector<int>> pf_refill;  // borrowed layer -> tail-weighted routed experts for selective refill
     std::map<int, size_t> pf_refill_tail;       // borrowed layer -> distinct experts routed in the prompt tail
+    std::unique_ptr<Device<int>> pf_refill_dev; // [layers][2][experts]: GPU-counted (cnt, tail) for gpu_staged_pass
+    std::vector<char> pf_refill_dirty;
+    void sync_refill_counts(const MixedExpertCache & cache);
     template<class T> static void grow(std::unique_ptr<Device<T>> & d, size_t count) {
         if (!d || d->count < count) { PersistentAlloc keep; d.reset(); d = std::make_unique<Device<T>>(count); }
     }

@@ -3,7 +3,9 @@
 // untouched. Buffers are allocated to their exact size, so compute-sanitizer memcheck reports any read past them
 // (the server hit an out-of-bounds read in mul_mat_q<IQ4_XS> during the layer-major warm-up).
 #include "core/device_caps.hpp"
+#include "experts/routed_work.hpp"
 #include "formats/weight/weight_format.hpp"
+#include "models/qwen/qwen4exp/decode_rules.hpp"
 #include "quant_kernels.cuh"
 
 #include <cuda_bf16.h>
@@ -164,6 +166,71 @@ static bool run_pair_case(int K, int ROWS, int SLOTS, int A, int div, int pad) {
     return pass;
 }
 
+static bool run_staged_refill_parity_case(int E, int K, int n, int stage_k, int slots, int layer, bool cpu_pool) {
+    const int A = n * K;
+    const int tail_start = tqllm::route_tail_start(n, K);
+    std::mt19937 rng(101 + layer + (cpu_pool ? 7 : 0));
+    std::vector<int> routed(static_cast<size_t>(A));
+    // Skew routing frequency so tail_count and total_count tie-break and cap matter.
+    std::discrete_distribution<int> pick({
+        40, 30, 25, 20, 18, 16, 14, 12, 10, 9, 8, 7, 6, 5, 4, 3
+    });
+    for (int a = 0; a < A; ++a) {
+        const int base = (pick(rng) * 17 + a / 32) % E;
+        routed[size_t(a)] = base;
+    }
+
+    tqllm::RouteCounts cpu_counts;
+    cpu_counts.count(routed.data(), size_t(A), E, tail_start, "staged_refill_test");
+    const std::vector<int> cpu_refill = tqllm::flashnext::bank_experts_tail(
+        cpu_counts.tail, cpu_counts.total, layer, size_t(slots), cpu_pool);
+
+    const int groups = (E + stage_k - 1) / stage_k;
+    const size_t idx_elems = size_t(E) * (1 + size_t(n));
+    int * d_routed = upload(routed);
+    int * d_idx = nullptr;
+    int * d_cnt = nullptr;
+    check(cudaMalloc(&d_idx, idx_elems * sizeof(int)));
+    check(cudaMalloc(&d_cnt, size_t(2 * E) * sizeof(int)));
+    check(cudaMemset(d_cnt, 0x5a, size_t(2 * E) * sizeof(int)));
+
+    tqllm_cuda::mmq_build_staged_passes(d_routed, A, tail_start, E, stage_k, n, d_idx, d_cnt, d_cnt + E, nullptr);
+    check(cudaDeviceSynchronize());
+
+    std::vector<int> h_counts(size_t(2 * E));
+    std::vector<int> h_idx(idx_elems);
+    check(cudaMemcpy(h_counts.data(), d_cnt, size_t(2 * E) * sizeof(int), cudaMemcpyDeviceToHost));
+    check(cudaMemcpy(h_idx.data(), d_idx, idx_elems * sizeof(int), cudaMemcpyDeviceToHost));
+    cudaFree(d_routed);
+    cudaFree(d_idx);
+    cudaFree(d_cnt);
+
+    std::vector<int> gpu_cnt(h_counts.begin(), h_counts.begin() + E);
+    std::vector<int> gpu_tail(h_counts.begin() + E, h_counts.end());
+    const std::vector<int> gpu_refill = tqllm::flashnext::bank_experts_tail(
+        gpu_tail, gpu_cnt, layer, size_t(slots), cpu_pool);
+
+    bool counts_ok = (gpu_cnt == cpu_counts.total) && (gpu_tail == cpu_counts.tail);
+    bool refill_ok = (gpu_refill == cpu_refill) && !gpu_refill.empty() && int(gpu_refill.size()) <= slots;
+    size_t staged_assigns = 0;
+    for (int g = 0; g < groups; ++g) {
+        const int wg = std::min(stage_k, E - g * stage_k);
+        const size_t at_g = size_t(g) * size_t(stage_k) * (1 + size_t(n));
+        for (int sl = 0; sl < wg; ++sl) {
+            const int e = g * stage_k + sl;
+            const int c = h_idx[at_g + sl];
+            if (c != cpu_counts.total[size_t(e)]) counts_ok = false;
+            staged_assigns += size_t(c);
+        }
+    }
+    const bool pass = counts_ok && refill_ok && (staged_assigns == size_t(A));
+    std::printf("Staged refill parity E=%d K=%d n=%d stage=%d slots=%d layer=%d cpu_pool=%d: "
+                "refill_len=%zu (exact=%d) counts=%d: %s\n",
+                E, K, n, stage_k, slots, layer, int(cpu_pool),
+                gpu_refill.size(), int(refill_ok), int(counts_ok), pass ? "PASS" : "FAIL");
+    return pass;
+}
+
 int main() {
     tqllm::skip_test_without_mma("mmq_iq4xs_experts");
     bool pass = run_case(2560, 640, 3, 200);         // small
@@ -174,6 +241,9 @@ int main() {
     pass = run_case(2560, 640, 192, 5120, 10, 1 << 28) && pass;
     pass = run_case(2560, 640, 192, 5120, 10, 1 << 28, true) && pass;
     pass = run_pair_case(2048, 512, 48, 2000, 8, 1 << 28) && pass;
+    pass = run_staged_refill_parity_case(256, 10, 512, 48, 192, 3, false) && pass;
+    pass = run_staged_refill_parity_case(256, 10, 512, 48, 128, 17, true) && pass;
+    pass = run_staged_refill_parity_case(256, 10, 120, 48, 96, 29, false) && pass;
     std::printf(pass ? "MMQ_IQ4XS PASS\n" : "MMQ_IQ4XS FAIL\n");
     return pass ? 0 : 1;
 }
