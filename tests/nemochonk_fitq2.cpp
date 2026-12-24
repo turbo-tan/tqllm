@@ -205,7 +205,7 @@ GgufFile make_synthetic_fitq2_nemochonk() {
     constexpr int V = 256, D = 256, S = 3, nh = 2, nkv = 1, hd = 128;
     constexpr int ih = 2, id = 16, itk = 4;
     constexpr int gh = 4, gdk = 32, gdv = 32, ginner = gh * gdv, gr = 3, gck = 4;
-    constexpr int ff_dense = 512, n_exp = 128, k_used = 2, latent = 128;
+    static constexpr int ff_dense = 512, n_exp = 128, k_used = 2, latent = 128;
     constexpr int ff_sh = 256, mtp_ff = 384;
     const int ff_exp_per_layer[4] = {0, 128, 256, 128};
 
