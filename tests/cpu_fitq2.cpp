@@ -462,9 +462,9 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
                 e16.run(d15, x15.data(), 1, asgs15.data(), ne, y16a.data());
                 e16.run(d15, x15.data(), 1, asgs15.data(), ne, y16b.data());
                 check(y16a == y16b, "H=1536/1280 16t K-slice/fused execution must be bit-deterministic");
-#if !defined(__x86_64__)
-                check(y1 == y16a, "scalar kernels: 16 threads match one thread bitwise");
-#endif
+                if (!cpu::fitq2_cpu_fast()) {
+                    check(y1 == y16a, "scalar kernels: 16 threads match one thread bitwise");
+                }
                 if (ne >= 7) {
                     check(y1 == y16a, "H=1536/1280 fused_idx (ne=7,8,12) matches 1t bitwise");
                 } else {
@@ -505,8 +505,12 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
                 em8.run(dm, xm.data(), Nm, am, Nm, ym8a.data());
                 em8.run(dm, xm.data(), Nm, am, Nm, ym8b.data());
                 check(ym8a == ym8b, "SwiGLU M=6 multi-block K-slice is bit-deterministic");
-                check(max_bf16_ulp(ym1, ym8a) <= 1,
-                      "SwiGLU M=6 multi-block K-slice matches 1t within <= 1 BF16 ULP");
+                if (!cpu::fitq2_cpu_fast()) {
+                    check(ym1 == ym8a, "scalar kernels: SwiGLU M=6 8t matches 1t bitwise");
+                } else {
+                    check(max_bf16_ulp(ym1, ym8a) <= 1,
+                          "SwiGLU M=6 multi-block K-slice matches 1t within <= 1 BF16 ULP");
+                }
             }
         }
 
@@ -542,8 +546,12 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
             std::vector<uint16_t> yb1(ab.size() * size_t(Hb), 0), yb16(ab.size() * size_t(Hb), 0x7777u);
             eb1.run(dfb, xb.data(), NTb, ab.data(), int(ab.size()), yb1.data());
             eb16.run(dfb, xb.data(), NTb, ab.data(), int(ab.size()), yb16.data());
-            // Note: Stage 1 uses K-slice on H=1280, while Stage 3 uses band-parallel fallback (F=128 -> ns_dn=1).
-            check(max_bf16_ulp(yb1, yb16) <= 1, "Stage 3 band-parallel fallback (rot_out=0/1, rem_hb>0) matches 1t");
+            // Note: Stage 1 uses K-slice on H=1280 (AVX2), while Stage 3 uses band-parallel fallback (F=128 -> ns_dn=1).
+            if (!cpu::fitq2_cpu_fast()) {
+                check(yb1 == yb16, "scalar kernels: Stage 3 band-parallel fallback matches 1t bitwise");
+            } else {
+                check(max_bf16_ulp(yb1, yb16) <= 1, "Stage 3 band-parallel fallback (rot_out=0/1, rem_hb>0) matches 1t");
+            }
         }
 
         // Exercise scratch-cap fallback (par_flat * ns > 512) -> BOTH Stage 1 and Stage 3 run N-band parallel
@@ -627,8 +635,12 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
                 std::vector<uint16_t> y16(asgs2.size() * size_t(H2), 0x1111u);
                 e1.run(d2, x2.data(), NT2, asgs2.data(), int(asgs2.size()), y1.data());
                 e16.run(d2, x2.data(), NT2, asgs2.data(), int(asgs2.size()), y16.data());
-                for (size_t i = 0; i < y1.size(); ++i) {
-                    check(bf16_ulp_diff(y1[i], y16[i]) <= 1, "shared in_signs + ne=4/17/20 1t vs 16t <= 1 BF16 ULP");
+                if (!cpu::fitq2_cpu_fast()) {
+                    check(y1 == y16, "scalar kernels: shared in_signs + ne=4/17/20 matches 1t bitwise");
+                } else {
+                    for (size_t i = 0; i < y1.size(); ++i) {
+                        check(bf16_ulp_diff(y1[i], y16[i]) <= 1, "shared in_signs + ne=4/17/20 1t vs 16t <= 1 BF16 ULP");
+                    }
                 }
             }
         }
@@ -646,7 +658,11 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
             std::vector<uint16_t> y16(asgs_unbal.size() * size_t(H2), 0x2222u);
             e1.run(d2, x2.data(), NT2, asgs_unbal.data(), int(asgs_unbal.size()), y1.data());
             e16.run(d2, x2.data(), NT2, asgs_unbal.data(), int(asgs_unbal.size()), y16.data());
-            check(max_bf16_ulp(y1, y16) <= 1, "ne=18 wave_max_nt>=5 full-par_idx fallback <= 1 BF16 ULP");
+            if (!cpu::fitq2_cpu_fast()) {
+                check(y1 == y16, "scalar kernels: ne=18 wave_max_nt>=5 matches 1t bitwise");
+            } else {
+                check(max_bf16_ulp(y1, y16) <= 1, "ne=18 wave_max_nt>=5 full-par_idx fallback <= 1 BF16 ULP");
+            }
         }
 
         // Wide-K (H=256, F=1024) cancellation-sensitive exact 1t == 4t == 16t (both rot_out=0 and rot_out=1).
@@ -671,10 +687,14 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
             ew1.run(dwide, xw.data(), 1, &aw, 1, yw1.data());
             ew4.run(dwide, xw.data(), 1, &aw, 1, yw4.data());
             ew16.run(dwide, xw.data(), 1, &aw, 1, yw16.data());
-            for (int i = 0; i < Hw; ++i) {
-                const float f1 = bf2f(yw1[size_t(i)]), f4 = bf2f(yw4[size_t(i)]), f16 = bf2f(yw16[size_t(i)]);
-                const float tol = std::max(1e-3f, std::fabs(f1) * 0.01f);
-                check(std::fabs(f4 - f1) <= tol && std::fabs(f16 - f1) <= tol, "wide-K K-slice matches 1t within BF16 tolerance");
+            if (!cpu::fitq2_cpu_fast()) {
+                check(yw1 == yw4 && yw1 == yw16, "scalar kernels: wide-K 1t==4t==16t bitwise");
+            } else {
+                for (int i = 0; i < Hw; ++i) {
+                    const float f1 = bf2f(yw1[size_t(i)]), f4 = bf2f(yw4[size_t(i)]), f16 = bf2f(yw16[size_t(i)]);
+                    const float tol = std::max(1e-3f, std::fabs(f1) * 0.01f);
+                    check(std::fabs(f4 - f1) <= tol && std::fabs(f16 - f1) <= tol, "wide-K K-slice matches 1t within BF16 tolerance");
+                }
             }
         }
 
@@ -731,8 +751,13 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
             std::vector<uint16_t> ys(size_t(H2), 0);
             e1.run(d2, xr_big.data(), NT_BIG, &solo, 1, ys.data());
             for (int c = 0; c < H2; ++c) {
-                check(bf16_ulp_diff(ys[size_t(c)], y_big_a[idx * size_t(H2) + size_t(c)]) <= 1,
-                      "FITQ2 >512 async matches solo 1t ref within <= 1 BF16 ULP");
+                if (!cpu::fitq2_cpu_fast()) {
+                    check(ys[size_t(c)] == y_big_a[idx * size_t(H2) + size_t(c)],
+                          "scalar kernels: FITQ2 >512 async matches solo 1t ref bitwise");
+                } else {
+                    check(bf16_ulp_diff(ys[size_t(c)], y_big_a[idx * size_t(H2) + size_t(c)]) <= 1,
+                          "FITQ2 >512 async matches solo 1t ref within <= 1 BF16 ULP");
+                }
             }
         }
         // Sparse-token start_async_f16 compaction (W=2048 with only 4 active token IDs across 5 experts,
@@ -875,8 +900,8 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
                 eh16.run(dh, xh.data(), NTh, ha.data(), int(ha.size()), y16a.data());
                 eh16.run(dh, xh.data(), NTh, ha.data(), int(ha.size()), y16b.data());
                 check(y16a == y16b, "hetero ne=10/12/18/26 is bit-deterministic");
-                if (expect_bitwise_avx2 && cpu::fitq2_cpu_fast()) {
-                    check(y1 == y16a, "hetero 1-wave/tail fused (H=1536, M=1..4) matches 1t bitwise");
+                if (!cpu::fitq2_cpu_fast() || expect_bitwise_avx2) {
+                    check(y1 == y16a, "hetero 1-wave/tail fused or scalar row-split (H=1536, M=1..4) matches 1t bitwise");
                 } else {
                     check(max_bf16_ulp(y1, y16a) <= 1, "hetero wave+tail matches 1t within <= 1 BF16 ULP");
                 }
@@ -894,7 +919,11 @@ void test_host_tier_cpu_exec_fitq2_and_hetero_ff() {
                 std::vector<uint16_t> y1(ha.size() * size_t(Hh), 0u), y16(ha.size() * size_t(Hh), 1u);
                 eh1.run(dh_u8, xh.data(), NTh, ha.data(), int(ha.size()), y1.data());
                 eh16.run(dh_u8, xh.data(), NTh, ha.data(), int(ha.size()), y16.data());
-                check(max_bf16_ulp(y1, y16) <= 1, "mixed fq5/fq6 ne=10/18 on 16t matches 1t <= 1 BF16 ULP");
+                if (!cpu::fitq2_cpu_fast()) {
+                    check(y1 == y16, "scalar kernels: mixed fq5/fq6 ne=10/18 on 16t matches 1t bitwise");
+                } else {
+                    check(max_bf16_ulp(y1, y16) <= 1, "mixed fq5/fq6 ne=10/18 on 16t matches 1t <= 1 BF16 ULP");
+                }
             }
         }
         std::printf("  shared in_signs + wide-K + ne=10/12/17/18/20/26 fused/tail + >512/sparse async: OK\n");
