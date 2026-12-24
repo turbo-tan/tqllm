@@ -96,7 +96,7 @@ struct MockConfig {
 
 static MockConfig * g_cfg = nullptr;
 
-class MockChunkEngine final : public tqllm::Engine {
+class MockChunkEngine final : public tqllm::Engine, public tqllm::Readouts {
 public:
     explicit MockChunkEngine(MockConfig & cfg) : cfg_(cfg), slot_(size_t(cfg.slots)) {}
 
@@ -110,6 +110,7 @@ public:
     }
     void set_first_token_hook(std::function<void()> h) override { hook_ = std::move(h); }
 
+    tqllm::Readouts * readouts() override { return this; }
     bool set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) override {
         auto & st = slot_[size_t(cur_)];
         st.r_pos = pos;

@@ -1910,8 +1910,8 @@ int ds41_cuda_serve_tests(const std::string &iq_path) {
         const uint32_t ctx = 256;
         auto fp32_eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/false);
         auto fp4_eng = make_ds41_engine(g, cfg, ctx, range, {}, 0, /*reference_quant=*/true);
-        const size_t b32 = static_cast<Ds41Cuda &>(*fp32_eng).kv_device_bytes();
-        const size_t b4 = static_cast<Ds41Cuda &>(*fp4_eng).kv_device_bytes();
+        const size_t b32 = static_cast<Ds41Cuda &>(*fp32_eng).memory_report().kv_device;
+        const size_t b4 = static_cast<Ds41Cuda &>(*fp4_eng).memory_report().kv_device;
         size_t expected_saved = 0;
         const size_t fp32_row = size_t(cfg.head_dim + cfg.indexer_head_dim) * sizeof(float);
         const size_t fp4_row = tqllm_cuda::ds41_fp4_row_bytes(cfg.head_dim, 16) +

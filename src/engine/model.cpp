@@ -84,8 +84,13 @@ LoadTimings Model::load_timings() const { return impl_->e->load_timings; }
 bool Model::prompt_cache_enabled() const { return impl_->e->prompt_cache_enabled(); }
 void Model::select_slot(int slot) { impl_->e->select_slot(slot); }
 void Model::set_prompt_images(const std::vector<PromptImage> & images) { impl_->e->set_prompt_images(images); }
-int Model::lend_device_memory(size_t bytes) { return impl_->e->lend_device_memory(bytes); }
-void Model::return_device_memory() noexcept { impl_->e->return_device_memory(); }
+int Model::lend_device_memory(size_t bytes) {
+    auto * l = impl_->e->memory_loans();
+    return l ? l->lend_device_memory(bytes) : 0;
+}
+void Model::return_device_memory() noexcept {
+    if (auto * l = impl_->e->memory_loans()) l->return_device_memory();
+}
 void Model::spec_begin(const std::vector<uint32_t> & prompt, uint32_t count, int draft) {
     impl_->e->spec_begin(prompt, count, draft);
 }
@@ -115,11 +120,25 @@ bool Model::share_kept(int slot, const std::vector<uint32_t> & prompt, const std
     select_slot(slot);
     return impl_->e->share_kept(prompt, images);
 }
-std::unique_ptr<StateBlob> Model::export_state(int slot) { return impl_->e->export_state(slot); }
-std::string Model::import_state(int slot, const StateBlob & blob) { return impl_->e->import_state(slot, blob); }
-std::unique_ptr<StateBlob> Model::export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) { return impl_->e->export_state_for(prompt, entity); }
-std::string Model::adopt_state(StateBlob blob) { return impl_->e->adopt_state(std::move(blob)); }
-void Model::release_state(uint64_t conv) { impl_->e->release_state(conv); }
+std::unique_ptr<StateBlob> Model::export_state(int slot) {
+    auto * s = impl_->e->conversation_states();
+    return s ? s->export_state(slot) : nullptr;
+}
+std::string Model::import_state(int slot, const StateBlob & blob) {
+    auto * s = impl_->e->conversation_states();
+    return s ? s->import_state(slot, blob) : "this engine does not import conversation states";
+}
+std::unique_ptr<StateBlob> Model::export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity) {
+    auto * s = impl_->e->conversation_states();
+    return s ? s->export_state_for(prompt, entity) : nullptr;
+}
+std::string Model::adopt_state(StateBlob blob) {
+    auto * s = impl_->e->conversation_states();
+    return s ? s->adopt_state(std::move(blob)) : "this engine does not adopt conversation states";
+}
+void Model::release_state(uint64_t conv) {
+    if (auto * s = impl_->e->conversation_states()) s->release_state(conv);
+}
 bool Model::idle_pending() const { return impl_->e->idle_pending(); }
 void Model::drain_idle() { impl_->e->drain_idle(); }
 bool Model::prefill_ahead(int slot, const std::vector<uint32_t> & prefix) { return impl_->e->prefill_ahead(slot, prefix); }
@@ -135,9 +154,13 @@ void Model::spec_abort(int slot) { impl_->e->spec_abort(slot); }
 const float * Model::verify_logits() const { return impl_->e->verify_logits(); }
 bool Model::first_logits(std::vector<float> & out) const { return impl_->e->first_logits(out); }
 bool Model::set_readouts(const std::vector<uint32_t> & pos, const std::vector<std::vector<uint32_t>> & ids) {
-    return impl_->e->set_readouts(pos, ids);
+    auto * r = impl_->e->readouts();
+    return r && r->set_readouts(pos, ids);
 }
-bool Model::readout_logprobs(std::vector<std::vector<double>> & out) { return impl_->e->readout_logprobs(out); }
+bool Model::readout_logprobs(std::vector<std::vector<double>> & out) {
+    auto * r = impl_->e->readouts();
+    return r && r->readout_logprobs(out);
+}
 bool Model::weight_view(const std::string & name, WeightView & out) const { return impl_->e->weight_view(name, out); }
 void Model::set_full_logits(bool on) { impl_->e->set_full_logits(on); }
 int Model::lora_count() const { return impl_->e->lora_count(); }

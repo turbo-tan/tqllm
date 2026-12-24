@@ -1479,12 +1479,13 @@ void Ds41Cuda::allocate_state() {
     next_tokens_host = alloc_host<int>(kDs41VerifyMax);
 }
 
-size_t Ds41Cuda::kv_device_bytes() const {
-    size_t bytes = swa.pool->bytes(KvTier::device);
+EngineMemory Ds41Cuda::memory_report() const {
+    EngineMemory m;
+    m.kv_device = swa.pool->bytes(KvTier::device);
     for (const auto &cache : compressed)
-        if (cache.pool) bytes += cache.pool->bytes(KvTier::device);
-    if (dspark) bytes += dspark->kv_device_bytes();
-    return bytes;
+        if (cache.pool) m.kv_device += cache.pool->bytes(KvTier::device);
+    if (dspark) m.kv_device += dspark->kv_device_bytes();
+    return m;
 }
 
 namespace {
