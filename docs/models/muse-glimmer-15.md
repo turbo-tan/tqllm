@@ -23,10 +23,24 @@
 
 `--qsa-from N` lets a step past N tokens of context read only the positions an indexer picks. It is off by default, works with `--np 1` on one GPU, and is an approximation: the text can differ. The prompt is read as before; only writing gets faster. Below about 100K tokens leave it off. It needs a file with the indexer, such as `TQX_M` or `TQX_S`:
 
+24 GB card:
+
 ```bash
 tqserve --model Muse-Glimmer-1.5-30B-TQX_M.gguf -md Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf \
   --context 262144 -ctk q8_0 -ctv q8_0 --qsa-from 131072 --prompt-cache on --port 8080
 ```
+
+16 GB card, with the smaller file:
+
+```bash
+tqserve --model Muse-Glimmer-1.5-30B-TQX_S.gguf -md Muse-Glimmer-1.5-30B-assistant-Q4_0.gguf \
+  --context 131072 -ctk q4_0 -ctv q4_0 --qsa-from 65536 --prompt-cache on --port 8080
+```
+
+## Memory on a 16 GB card
+
+- **Context above 65536:** add `-ctk q4_0 -ctv q4_0`. The default K/V format does not fit there beside the model and a drafter.
+- **Images (`--mmproj`):** leave out `-md`. After a few chats the drafter's memory is what a large image needs.
 
 ## Running on a single RTX 3090 (24 GB)
 
