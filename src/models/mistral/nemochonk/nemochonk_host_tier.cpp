@@ -512,8 +512,12 @@ void NemoChonkCuda::fit_host_tier() {
         }
 
         const bool high_ht_cap = host_tier_high_cap(host_tier_model_experts_b, host_tier_model_total_b);
+        size_t missing_b = 0;  // experts without a VRAM slot, in tier blocks
+        for (int mi = 0; mi < n_local_moe; ++mi)
+            if (host_tier->has_layer(mi)) missing_b += host_tier->block_bytes(mi) * size_t(std::max(0, cfg.n_expert - bank->slots(mi)));
         const bool fast_cold_warm =
-            !want_detach && before == 0 && !high_ht_cap && (!tp || tp->world() <= 1) &&
+            !want_detach && before == 0 && nemochonk_tier_preload(high_ht_cap, size_t(target_add) * chunk_b, missing_b) &&
+            (!tp || tp->world() <= 1) &&
             host_tier_total_experts_b >= (size_t(1) << 30) && n_local_moe > 0;
 
         if (want_detach) {

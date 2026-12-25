@@ -590,6 +590,12 @@ inline constexpr bool nemochonk_host_tier_high_cap(uint64_t model_experts_bytes,
     return model_total_bytes > host_total_ram || model_experts_bytes > nemochonk_mul_div_u64(host_total_ram, 3u, 5u);
 }
 
+// Whether the start reads the experts into VRAM and pinned RAM. Above the 60 % cap only when both together hold all of them:
+// an expert left in the file is read during a request, and how far those reads are picks CPU or GPU, so the output bits (#382).
+inline constexpr bool nemochonk_tier_preload(bool high_cap, size_t tier_bytes, size_t missing_block_bytes) noexcept {
+    return !high_cap || (missing_block_bytes > 0 && tier_bytes >= missing_block_bytes);
+}
+
 // The host tier's smallest useful chunk count. Blocks go to the slot size classes by the experts missing in VRAM; a class
 // whose layers are all in VRAM (an MTP layer of its own size, #382) can round to zero blocks per chunk, which reads as
 // "never viable" and switched the whole tier off. The by-bytes split (`even`) gives every class blocks, so it stands then.
