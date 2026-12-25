@@ -42,6 +42,9 @@ command-line options (`docs/CONFIG.md`).
 | Flag | Default | What it does | Use instead |
 |---|---|---|---|
 | `TQLLM_DEBUG` | off | comma list of diagnostics, each key or key:value; every key is in config/debug_keys.yaml and the Debug keys table below |  |
+| `TQLLM_KERNEL_TRACE_DIR` | - | folder for the records of tools/dev/kernel_trace.cpp (which kernels a process launches); read by that library only, not by the engine |  |
+| `TQLLM_KERNEL_TRACE_LABEL` | - | name of the run in those records, for a model run that is no ctest |  |
+| `TQLLM_KERNEL_TRACE_CUPTI` | - | path of the libcupti.so the trace library loads (default: libcupti.so of the library path) |  |
 | `TQLLM_DFLASH_DRAFTS` | - | Muse DFlash2: override max draft tokens per speculative round (0..block-1) |  |
 | `TQLLM_DFLASH_TAU` | 0 | Muse DFlash2: confidence threshold among top-16 candidates to truncate draft chain |  |
 | `TQLLM_TOPK_MT` | 0 | multi-tile override for u4h/k3 topk16 verification head (0 = auto) |  |

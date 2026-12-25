@@ -19,7 +19,7 @@ namespace tqllm {
 namespace lockstep {
 enum class Op : uint32_t {
     stop = 1, step, verify, commit, generate_spec, ignore_eos, continuation, penalties, sampling, select_slot, spec_begin,
-    spec_advance, spec_abort, spec_step, spec_finish, drafter_features, prefill_state, full_logits, kv_idle_step,
+    spec_advance, spec_abort, spec_step, spec_finish, drafter_features, prefill_state, full_logits,
     prompt_images, spec_stop, drain_idle, lora,
 };
 
@@ -128,9 +128,10 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
     case Op::lora: {
         const auto scales = r.vec<float>();
         if (!r.done()) throw std::runtime_error("lockstep: call has trailing bytes");
+        if (!e.lora()) throw std::runtime_error("lockstep: LoRA scales for an engine without adapters");
         // a wrong number of scales fails on both ranks before anything changes; an upload can fail on this rank alone
-        recoverable = scales.size() != size_t(e.lora_count());
-        e.set_lora(scales);
+        recoverable = scales.size() != size_t(e.lora()->lora_count());
+        e.lora()->set_lora(scales);
         break;
     }
     case Op::sampling: {
@@ -175,7 +176,6 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
         break;
     }
     case Op::full_logits: e.set_full_logits(r.get<uint8_t>() != 0); break;
-    case Op::kv_idle_step: e.kv_idle_step(); break;
     case Op::drain_idle: e.drain_idle(); break;
     case Op::prompt_images: {
         const auto v = r.vec<ImageSpan>();
@@ -195,7 +195,7 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
 }  // namespace lockstep
 
 // Rank 0 wraps its engine: each state-changing call goes to rank 1 first. Rank 1 wraps its engine too and runs follow().
-class LockstepEngine final : public Engine {
+class LockstepEngine final : public Engine, private LoraAdapters {  // reached through lora() only: null without adapters
 public:
     LockstepEngine(std::unique_ptr<Engine> inner, std::shared_ptr<ByteChannel> ch, int rank)
         : e_(std::move(inner)), ch_(std::move(ch)), rank_(rank) {
@@ -233,10 +233,11 @@ public:
         call(lockstep::Writer(lockstep::Op::sampling).put(t).put(tp).put(int32_t(tk)).put(seed).put(presence));
         e_->set_sampling(t, tp, tk, seed, presence);
     }
-    int lora_count() const override { return e_->lora_count(); }
+    LoraAdapters * lora() override { return e_->lora() ? this : nullptr; }
+    int lora_count() const override { return e_->lora()->lora_count(); }
     void set_lora(const std::vector<float> & scales) override {
         call(lockstep::Writer(lockstep::Op::lora).vec(scales.data(), scales.size()));
-        e_->set_lora(scales);
+        e_->lora()->set_lora(scales);
     }
     int slots() const override { return e_->slots(); }
     void follow() override {
@@ -279,7 +280,6 @@ public:
     bool adaptive_depth() const override { return e_->adaptive_depth(); }
     bool incremental() const override { return e_->incremental(); }
     bool prompt_cache_enabled() const override { return e_->prompt_cache_enabled(); }
-    bool has_chunked_prefill() const override { return false; }
     void select_slot(int s) override { call(lockstep::Writer(lockstep::Op::select_slot).put(int32_t(s))); e_->select_slot(s); }
     void spec_begin(const std::vector<uint32_t> & p, uint32_t count, int d) override {
         call(lockstep::Writer(lockstep::Op::spec_begin).vec(p.data(), p.size()).put(count).put(int32_t(d)));
@@ -344,8 +344,6 @@ public:
     uint32_t eos() const override { return e_->eos(); }
     uint32_t context() const override { return e_->context(); }
     EngineMemory memory_report() const override { return e_->memory_report(); }
-    bool kv_idle_pending() const override { return e_->kv_idle_pending(); }
-    bool kv_idle_step() override { call(lockstep::Writer(lockstep::Op::kv_idle_step)); return e_->kv_idle_step(); }
     bool idle_pending() const override { return available() && e_->idle_pending(); }
     void drain_idle() override { call(lockstep::Writer(lockstep::Op::drain_idle)); e_->drain_idle(); }
     bool drain_idle_collective() const noexcept override { return e_->drain_idle_collective(); }

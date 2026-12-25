@@ -275,6 +275,9 @@ fails on every skip that `tools/gate_skips.txt` does not name with a reason. A n
   supported pair (rule 14).
 - **Build budget**: `tools/check_build_budget.py --build-dir build` after a build; `--archs 86 70 120 --build-root DIR`
   when adding kernels (rule 12).
+- **Kernel changes**: `tools/kernel_diff.py` compares the machine code of two builds per architecture: a refactoring of
+  kernels shows there which ones really changed. `tools/kernel_tests.py` turns that list into the tests to run first.
+  Both only order the work: the full suite still runs before the merge.
 
 ### Benchmark
 

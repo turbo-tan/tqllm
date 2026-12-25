@@ -458,7 +458,6 @@ struct MuseEngine final : Engine, MemoryLoans {
     int slots() const override { return slots_; }
     bool has_drafter() const override { return drafter_ != nullptr; }
     bool incremental() const override { return true; }
-    bool has_chunked_prefill() const override { return slots_ == 1; }
     void select_slot(int s) override;
     void set_ignore_eos(bool on) override { sl().ignore_eos = on; }
     void set_tree(bool on);

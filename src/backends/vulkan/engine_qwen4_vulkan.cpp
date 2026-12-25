@@ -454,11 +454,6 @@ public:
     }
     bool incremental() const override { return true; }
     bool has_drafter() const override { return drafter_ != nullptr; }
-    std::vector<uint32_t> generate_spec(const std::vector<uint32_t> & prompt, uint32_t count, int drafts, uint64_t * stats) override {
-        spec_begin(prompt, count, drafts);
-        while (spec_advance()) {}
-        return spec_finish(stats);
-    }
     void set_sampling(float temperature, float top_p, int top_k, uint64_t seed, float presence) override {
         sp_.temperature = temperature; sp_.top_p = top_p; sp_.top_k = top_k; sp_.seed = seed; sp_.presence = presence;
         rng_.seed(seed);
