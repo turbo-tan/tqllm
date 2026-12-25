@@ -4,6 +4,8 @@
 // memory it was given. No expected number comes from the split's own rules. Qwen4-35B TQX_M stopped at its start because a
 // tier of 600 blocks held 165 for its 11 smaller layers ("no host tier block for a miss").
 #include "host_expert_tier.hpp"
+#include "core/device_free.hpp"
+#include "models/qwen/qwen4exp/decode_rules.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -183,6 +185,40 @@ int main() {
                 check(t.layer_call(l, int(rng() % uint64_t(s.experts))), t.what + ": a layer finds its blocks with chunks coming and going");
             }
             t.run();
+        }
+    }
+    {   // Measured, RTX 5060 Ti, Qwen4-35B TQX_M, first prompt of 15,546 tokens with the default 32,768-token reply: MB available
+        // before the elastic chunks, the chunks the old amount attached, and the least MB seen afterwards. Every row of the
+        // sequence takes K/V (2,048 bytes) and index keys (512) on the host in 11 attention layers, layer by layer, and each
+        // layer's index asks for 2 GiB left over. At 131,072 all three failed: "out of memory: QSA host_raw_ needs 41 MB".
+        struct Run { size_t context, before, chunks, least; bool answered; };
+        const uint64_t M = uint64_t(1) << 20, G = uint64_t(1) << 30, chunk = tqllm::flashnext::kHostTierChunk, ring = 650 * M;
+        const uint64_t kv_row = 11 * 2048, index_row = 11 * 512;
+        Shape s; s.experts = 256; s.name = "Qwen4-35B TQX_M, first prompt";
+        s.layer_bytes.assign(40, 1454080);
+        for (const Run & r : {Run{131072, 7615, 7, 1874, false}, Run{131072, 7245, 6, 1923, false}, Run{131072, 7511, 7, 1971, false},
+                              Run{65536, 5728, 3, 2574, true}, Run{65536, 5649, 3, 2291, true}, Run{65536, 5629, 3, 2403, true}}) {
+            const std::string what = "context " + std::to_string(r.context) + ", " + std::to_string(r.before) + " MB: ";
+            const size_t rows = tqllm::flashnext::cached_sequence_rows(15546, 32768, r.context);
+            const uint64_t takes = rows * (kv_row + index_row), mirror = rows * index_row / 11;
+            const auto left_after = [&](uint64_t need, int & n) {
+                Tier t(s, HostExpertTier::least_bytes(s.layer_bytes, s.experts), chunk, 9);
+                uint64_t taken = 0;
+                n = tqllm::fit_tier_chunks(t.t, need, [&] { return r.before * M - taken; },
+                                           [&](size_t b) { taken += b; return fake_memory(kChunks + taken - b); },
+                                           [&](char *) { taken -= chunk; });
+                return r.before * M - taken - takes;
+            };
+            const uint64_t before = tqllm::flashnext::host_tier_keep(false, 0) + ring;
+            int n = 0;
+            const uint64_t old_left = left_after(before, n);
+            check(size_t(n) == r.chunks, what + "the old amount attaches the chunks of the run");
+            check(tqllm::host_ram_fits(mirror, old_left + mirror) == r.answered, what + "the old amount fails where the run failed");
+            check(!r.answered || (old_left < (r.least + 150) * M && old_left + 150 * M > r.least * M), what + "the count is the measured memory");
+            const uint64_t left = left_after(before + tqllm::flashnext::sequence_host_bytes(rows, kv_row, index_row, 0), n);
+            check(tqllm::host_ram_fits(mirror, left + mirror) && left >= 3 * G, what + "the last layer's index has 2 GiB left over and 1 GiB to spare");
+            std::printf("%s%zu rows, %d chunks (%zu before), %llu MB left (%llu before)\n", what.c_str(), rows, n, r.chunks,
+                        static_cast<unsigned long long>(left / M), static_cast<unsigned long long>(old_left / M));
         }
     }
     std::printf("host tier: %d tiers of %zu file shapes checked, %d failures\n", tiers, all.size(), fails);

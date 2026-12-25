@@ -1791,7 +1791,7 @@ if(BUILD_TESTING)
   target_link_libraries(test-host-expert-tier-coalesce PRIVATE Threads::Threads)
   add_test(NAME host_expert_tier_coalesce COMMAND test-host-expert-tier-coalesce)
   add_executable(test-host-tier-invariants tests/host_tier_invariants.cpp)  # a whole layer of misses finds its blocks, 1 to 7 expert sizes
-  target_include_directories(test-host-tier-invariants PRIVATE src/experts)
+  target_include_directories(test-host-tier-invariants PRIVATE src src/experts)
   target_link_libraries(test-host-tier-invariants PRIVATE Threads::Threads)
   add_test(NAME host_tier_invariants COMMAND test-host-tier-invariants)
   set_tests_properties(host_tier_invariants PROPERTIES LABELS cpu)
