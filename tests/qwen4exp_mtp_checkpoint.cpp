@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -209,143 +210,616 @@ void keeps_bf16_rows_of_requantized_parent(Checkpoint & cp) {
     require(rows == std::vector<uint16_t>(rows.size(), 0x4000), "inject must use its original BF16 bytes");
 }
 
+uint16_t rand_finite_f16(std::mt19937 & rng) {
+    const uint32_t u = rng();
+    if ((u & 63u) == 0u) return 0u;
+    const uint16_t sign = uint16_t((u & 1u) << 15);
+    const uint16_t exp = uint16_t((10u + ((u >> 1) % 9u)) << 10);  // normal finite exponents [2^-5, 2^3]
+    const uint16_t mant = uint16_t((u >> 8) & 0x3FFu);
+    return uint16_t(sign | exp | mant);
+}
+
+uint16_t rand_finite_bf16(std::mt19937 & rng) {
+    const uint32_t u = rng();
+    if ((u & 63u) == 0u) return 0u;
+    const uint16_t sign = uint16_t((u & 1u) << 15);
+    const uint16_t exp = uint16_t((122u + ((u >> 1) % 10u)) << 7);
+    const uint16_t mant = uint16_t((u >> 8) & 0x7Fu);
+    return uint16_t(sign | exp | mant);
+}
+
+uint16_t f32_to_bf16_rn_bits(float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return uint16_t(u >> 16);
+}
+
+void fill_typed_table(uint32_t type, int cols, int rows, uint8_t * dst, std::mt19937 & rng) {
+    uint64_t blk = 0, bpb = 0;
+    require(tqllm::gguf_block_layout(type, blk, bpb) && blk > 0 && (uint64_t(cols) % blk) == 0,
+            "fill_typed_table: invalid block layout");
+    const size_t nblk = size_t(cols) / size_t(blk);
+    const size_t row_bytes = nblk * size_t(bpb);
+    for (int r = 0; r < rows; ++r) {
+        uint8_t * rp = dst + size_t(r) * row_bytes;
+        for (size_t b = 0; b < nblk; ++b) {
+            uint8_t * bp = rp + b * size_t(bpb);
+            for (size_t j = 0; j < size_t(bpb); ++j) bp[j] = uint8_t(rng() & 0xFFu);
+            auto put16 = [](uint8_t * p, uint16_t v) { p[0] = uint8_t(v & 0xFFu); p[1] = uint8_t(v >> 8); };
+            if (type == tqllm::GGML_Q5_K || type == tqllm::GGML_Q4_K) {
+                put16(bp + 0, rand_finite_f16(rng));
+                put16(bp + 2, rand_finite_f16(rng));
+            } else if (type == tqllm::GGML_Q6_K) {
+                put16(bp + 208, rand_finite_f16(rng));
+            } else if (type == tqllm::GGML_Q8_0 || type == tqllm::GGML_Q4_0 || type == tqllm::GGML_IQ4_NL) {
+                put16(bp + 0, rand_finite_f16(rng));
+            } else if (type == tqllm::GGML_BF16) {
+                put16(bp + 0, rand_finite_bf16(rng));
+            } else if (type == tqllm::GGML_F16) {
+                put16(bp + 0, rand_finite_f16(rng));
+            }
+        }
+    }
+}
+
+void stamp_edge_cases(uint32_t type, int cols, uint8_t * row0) {
+    auto put16 = [](uint8_t * p, uint16_t v) { p[0] = uint8_t(v & 0xFFu); p[1] = uint8_t(v >> 8); };
+    if (type == tqllm::GGML_Q6_K && cols >= 256) {
+        // Cover negative/subnormal d, extreme int8 scales {-128,-1,0,1,127}, and all 6-bit qv values {-32..31}.
+        put16(row0 + 208, 0xB800u);  // -0.5
+        const int8_t sc_vals[16] = {-128, -64, -1, 0, 1, 2, 15, 31, 63, 127, -127, -2, 7, -7, 42, -42};
+        for (int i = 0; i < 16; ++i) row0[192 + i] = uint8_t(sc_vals[i]);
+        for (int i = 0; i < 128; ++i) row0[i] = uint8_t(((i * 3) & 0x0Fu) | ((((i * 5) + 7) & 0x0Fu) << 4));
+        for (int i = 0; i < 64; ++i) row0[128 + i] = uint8_t((i * 0x55u + (i >> 2)) & 0xFFu);
+        if (cols >= 512) put16(row0 + 210 + 208, 0x0001u);  // smallest FP16 subnormal
+    } else if ((type == tqllm::GGML_Q5_K || type == tqllm::GGML_Q4_K) && cols >= 256) {
+        const size_t bpb = (type == tqllm::GGML_Q5_K) ? 176u : 144u;
+        put16(row0 + 0, 0x3800u);   // +0.5
+        put16(row0 + 2, 0xB400u);   // -0.25
+        // Exercise both j < 4 and j >= 4 high-bit scale/min packings: s, m in {0, 1, 15, 16, 48, 63}.
+        const uint8_t sc_pat[12] = {0xC0u, 0x41u, 0x8Fu, 0xFFu, 0xC1u, 0x4Fu, 0x80u, 0x3Fu, 0xF0u, 0x1Eu, 0x0Fu, 0xFFu};
+        for (int i = 0; i < 12; ++i) row0[4 + i] = sc_pat[i];
+        if (cols >= 512) {
+            put16(row0 + bpb + 0, 0x0001u);  // subnormal d
+            put16(row0 + bpb + 2, 0x8000u);  // -0.0 dm
+        }
+    } else if (type == tqllm::GGML_Q8_0 && cols >= 32) {
+        put16(row0 + 0, 0xB800u);  // -0.5
+        for (int i = 0; i < 32; ++i) row0[2 + i] = uint8_t(int8_t(-128 + i * 8));
+        if (cols >= 64) {
+            put16(row0 + 34, 0x0001u);  // subnormal
+            for (int i = 0; i < 32; ++i) row0[36 + i] = uint8_t(int8_t(127 - i * 4));
+        }
+        if (cols >= 96) put16(row0 + 68, 0x8000u);  // -0.0
+    } else if ((type == tqllm::GGML_Q4_0 || type == tqllm::GGML_IQ4_NL) && cols >= 32) {
+        put16(row0 + 0, 0xB800u);  // -0.5
+        for (int i = 0; i < 16; ++i) row0[2 + i] = uint8_t((i & 0x0Fu) | (((15 - i) & 0x0Fu) << 4));
+        if (cols >= 64) {
+            put16(row0 + 18, 0x0001u);  // subnormal
+            for (int i = 0; i < 16; ++i) row0[20 + i] = uint8_t((((i + 5) & 0x0Fu)) | (((i * 3) & 0x0Fu) << 4));
+        }
+    } else if (type == tqllm::GGML_BF16 && cols >= 16) {
+        const uint16_t edge[8] = {0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x007Fu, 0x3F80u, 0xBF80u, 0x42C8u};
+        for (int i = 0; i < 8; ++i) put16(row0 + size_t(i) * 2, edge[i]);
+    } else if (type == tqllm::GGML_F16 && cols >= 16) {
+        // Includes exact F16->BF16 half-ULP ties (0x3C04 rounds to even down, 0x3C0C rounds to even up).
+        const uint16_t edge[10] = {0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x03FFu, 0x3C00u, 0xBC00u, 0x3C04u, 0x3C0Cu, 0xBC0Cu};
+        for (int i = 0; i < 10; ++i) put16(row0 + size_t(i) * 2, edge[i]);
+    }
+}
+
 void ple_device_gather_parity() {
     using tqllm::PleHashConfig;
     using tqllm::PleTokenHistory;
     using tqllm_cuda::PleHashDevice;
-    const PleHashConfig cfg{
-        3, 2, 99, 0,
-        {13ULL, 29ULL, 47ULL},
-        {0ULL, 8ULL, 17ULL, 29ULL},
-        {8ULL, 9ULL, 12ULL, 11ULL}
+    for (uint32_t t : {tqllm::GGML_IQ4_NL, tqllm::GGML_Q8_0, tqllm::GGML_Q4_0, tqllm::GGML_BF16, tqllm::GGML_F16})
+        require(tqllm_cuda::fn_ple_gpu_type_supported(t), "expected PLE GPU type supported");
+    for (uint32_t t : {uint32_t(tqllm::GGML_F32), uint32_t(tqllm::GGML_Q5_K), uint32_t(tqllm::GGML_Q6_K), 999u})
+        require(!tqllm_cuda::fn_ple_gpu_type_supported(t), "expected PLE GPU type rejected");
+
+    struct PleShape {
+        PleHashConfig cfg;
+        int ple_dim;
+        int total_rows;
+        std::vector<int> hist_lens;
     };
-    const int ple_dim = 64, nb = ple_dim / 32, row_bytes = nb * 18, total_rows = 40;
-    const int num_heads = (cfg.ngram - 1) * cfg.heads_per_ngram;
-    void * h_raw = nullptr;
-    ck(cudaHostAlloc(&h_raw, total_rows * row_bytes, cudaHostAllocMapped));
-    auto * table_host = static_cast<uint8_t *>(h_raw);
-    for (int r = 0; r < total_rows; ++r) {
-        for (int b = 0; b < nb; ++b) {
-            uint8_t * blk = table_host + size_t(r) * row_bytes + size_t(b) * 18;
-            const uint16_t d = uint16_t(0x3400 + ((r * 7 + b * 13) & 0x3FF));
-            blk[0] = uint8_t(d & 0xff);
-            blk[1] = uint8_t((d >> 8) & 0xff);
-            for (int j = 0; j < 16; ++j) blk[2 + j] = uint8_t(((r * 17 + b * 31 + j * 11) * 29) & 0xff);
+    auto make_shape = [](int ngram, int hpn, int ple_dim) -> PleShape {
+        PleHashConfig cfg{};
+        cfg.ngram = ngram;
+        cfg.heads_per_ngram = hpn;
+        cfg.eos = 99;
+        cfg.image = 0;
+        for (int i = 0; i < ngram; ++i) cfg.multipliers.push_back(uint64_t(13 + i * 16));
+        uint64_t off = 0;
+        const int nh = (ngram - 1) * hpn;
+        for (int hd = 0; hd < nh; ++hd) {
+            const uint64_t vs = uint64_t(7 + (hd % 5));
+            cfg.offsets.push_back(off);
+            cfg.vocab_sizes.push_back(vs);
+            off += vs;
         }
-    }
-    uint8_t * d_table = nullptr;
-    ck(cudaHostGetDevicePointer(&d_table, h_raw, 0));
+        std::vector<int> hl = (ngram == 3) ? std::vector<int>{0, 1, 2, 4, 5, 50}
+                                           : std::vector<int>{0, 4, 50};
+        return {cfg, ple_dim, int(off), hl};
+    };
+    const std::vector<PleShape> shapes = {
+        make_shape(3, 2, 64),    // compact shape, tests hist_tail EOS at index 0 & 1
+        make_shape(5, 4, 128),   // production Qwen4 shape (ple_dim=128, nb=4, 16 heads)
+        make_shape(8, 1, 128),   // kMaxPleNgram=8 boundary
+    };
 
-    uint64_t * d_mult = nullptr, * d_off = nullptr, * d_voc = nullptr;
-    ck(cudaMalloc(&d_mult, cfg.multipliers.size() * sizeof(uint64_t)));
-    ck(cudaMalloc(&d_off, cfg.offsets.size() * sizeof(uint64_t)));
-    ck(cudaMalloc(&d_voc, cfg.vocab_sizes.size() * sizeof(uint64_t)));
-    ck(cudaMemcpy(d_mult, cfg.multipliers.data(), cfg.multipliers.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(d_off, cfg.offsets.data(), cfg.offsets.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(d_voc, cfg.vocab_sizes.data(), cfg.vocab_sizes.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
-    const PleHashDevice dcfg{cfg.ngram, cfg.heads_per_ngram, cfg.eos, ple_dim, d_mult, d_off, d_voc};
-
-    int * d_meta = nullptr, * d_toks = nullptr;
-    float * d_out = nullptr;
     const int max_n = 8;
-    ck(cudaMalloc(&d_meta, tqllm_cuda::kPleMetaInts * sizeof(int)));
-    ck(cudaMalloc(&d_toks, max_n * sizeof(int)));
-    ck(cudaMalloc(&d_out, size_t(max_n) * num_heads * ple_dim * sizeof(float)));
-
+    constexpr size_t kGuardFloats = 256;
     std::vector<int32_t> pool(60);
-    for (int i = 0; i < int(pool.size()); ++i) pool[i] = (i % 7 == 3) ? cfg.eos : (10 + i * 3);
-    for (int hist0 : {0, 1, 2, 50}) {
-        PleTokenHistory hist(cfg, 128);
-        std::vector<int32_t> prefix(pool.begin(), pool.begin() + hist0);
-        if (!prefix.empty()) (void) hist.append_batch(prefix);
-        for (const std::vector<int32_t> & batch : {
-                 std::vector<int32_t>{42},
-                 std::vector<int32_t>{7, 99, 15, 22},
-                 std::vector<int32_t>{1, 2, 99, 99, 5, 6, 7, 8}}) {
-            const auto row_ids = hist.peek_batch(batch);
-            std::vector<float> ref(row_ids.size() * ple_dim);
-            for (size_t i = 0; i < row_ids.size(); ++i)
-                tqllm::dequantize_host(20, table_host + size_t(row_ids[i]) * row_bytes, ref.data() + i * ple_dim, ple_dim);
+    for (int i = 0; i < int(pool.size()); ++i) pool[i] = (i % 7 == 3) ? 99 : (10 + i * 3);
+    const std::vector<int> tree_parents = {-1, 0, 0, 1, 2, 2, 4, 3};
+    std::mt19937 rng(20260417u);
 
-            int meta[tqllm_cuda::kPleMetaInts] = {};
-            const auto & htoks = hist.tokens();
-            meta[0] = int(std::min<size_t>(htoks.size(), size_t(cfg.ngram - 1)));
-            for (int i = 0; i < meta[0]; ++i) meta[1 + i] = htoks[htoks.size() - 1 - size_t(i)];
-            ck(cudaMemcpy(d_meta, meta, sizeof(meta), cudaMemcpyHostToDevice));
-            ck(cudaMemcpy(d_toks, batch.data(), batch.size() * sizeof(int), cudaMemcpyHostToDevice));
-            tqllm_cuda::fn_gather_ple_iq4nl(d_table, d_meta, d_toks, d_out, dcfg, int(batch.size()), nullptr);
-            std::vector<float> got(ref.size());
-            ck(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
-            require(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0,
-                    "PLE device gather mismatch vs peek_batch + dequantize_host");
+    for (size_t si = 0; si < shapes.size(); ++si) {
+        const auto & sh = shapes[si];
+        const auto & cfg = sh.cfg;
+        const int ple_dim = sh.ple_dim, total_rows = sh.total_rows;
+        const int num_heads = (cfg.ngram - 1) * cfg.heads_per_ngram;
+        const size_t max_elems = size_t(max_n) * size_t(num_heads) * size_t(ple_dim);
+
+        uint64_t * d_mult = nullptr, * d_off = nullptr, * d_voc = nullptr;
+        ck(cudaMalloc(&d_mult, cfg.multipliers.size() * sizeof(uint64_t)));
+        ck(cudaMalloc(&d_off, cfg.offsets.size() * sizeof(uint64_t)));
+        ck(cudaMalloc(&d_voc, cfg.vocab_sizes.size() * sizeof(uint64_t)));
+        ck(cudaMemcpy(d_mult, cfg.multipliers.data(), cfg.multipliers.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(d_off, cfg.offsets.data(), cfg.offsets.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(d_voc, cfg.vocab_sizes.data(), cfg.vocab_sizes.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        const PleHashDevice dcfg{cfg.ngram, cfg.heads_per_ngram, cfg.eos, ple_dim, d_mult, d_off, d_voc};
+
+        int * d_meta = nullptr, * d_toks = nullptr, * d_parents = nullptr;
+        float * d_out = nullptr;
+        ck(cudaMalloc(&d_meta, tqllm_cuda::kPleMetaInts * sizeof(int)));
+        ck(cudaMalloc(&d_toks, max_n * sizeof(int)));
+        ck(cudaMalloc(&d_parents, max_n * sizeof(int)));
+        ck(cudaMalloc(&d_out, (max_elems + kGuardFloats) * sizeof(float)));
+
+        std::vector<uint8_t> poison_tail(kGuardFloats * sizeof(float), 0xA5u);
+
+        for (uint32_t ple_type : {tqllm::GGML_IQ4_NL, tqllm::GGML_Q8_0, tqllm::GGML_Q4_0, tqllm::GGML_BF16, tqllm::GGML_F16}) {
+            uint64_t blk = 0, bpb = 0;
+            require(tqllm::gguf_block_layout(ple_type, blk, bpb), "PLE block layout");
+            const size_t row_bytes = (size_t(ple_dim) / size_t(blk)) * size_t(bpb);
+            void * h_raw = nullptr;
+            ck(cudaHostAlloc(&h_raw, size_t(total_rows) * row_bytes, cudaHostAllocMapped));
+            auto * table_host = static_cast<uint8_t *>(h_raw);
+            fill_typed_table(ple_type, ple_dim, total_rows, table_host, rng);
+            // Stamp deterministic edge-case blocks into head 0 rows so every head-0 lookup exercises them.
+            for (int r = 0; r < std::min(total_rows, 8); ++r)
+                stamp_edge_cases(ple_type, ple_dim, table_host + size_t(r) * row_bytes);
+            uint8_t * d_table = nullptr;
+            ck(cudaHostGetDevicePointer(&d_table, h_raw, 0));
+
+            for (int hist0 : sh.hist_lens) {
+                PleTokenHistory hist(cfg, 128);
+                std::vector<int32_t> prefix(pool.begin(), pool.begin() + hist0);
+                if (!prefix.empty()) (void) hist.append_batch(prefix);
+                int meta[tqllm_cuda::kPleMetaInts] = {};
+                const auto & htoks = hist.tokens();
+                meta[0] = int(std::min<size_t>(htoks.size(), size_t(cfg.ngram - 1)));
+                for (int i = 0; i < meta[0]; ++i) meta[1 + i] = htoks[htoks.size() - 1 - size_t(i)];
+                ck(cudaMemcpy(d_meta, meta, sizeof(meta), cudaMemcpyHostToDevice));
+
+                for (const std::vector<int32_t> & batch : {
+                         std::vector<int32_t>{42},
+                         std::vector<int32_t>{7, 99, 15, 22},
+                         std::vector<int32_t>{1, 2, 99, 99, 5, 6, 7, 8}}) {
+                    const auto row_ids = hist.peek_batch(batch);
+                    std::vector<float> ref(row_ids.size() * size_t(ple_dim));
+                    for (size_t i = 0; i < row_ids.size(); ++i)
+                        tqllm::dequantize_host(ple_type, table_host + size_t(row_ids[i]) * row_bytes,
+                                               ref.data() + i * size_t(ple_dim), ple_dim);
+                    ck(cudaMemcpy(d_toks, batch.data(), batch.size() * sizeof(int), cudaMemcpyHostToDevice));
+                    ck(cudaMemset(d_out, 0xA5, (max_elems + kGuardFloats) * sizeof(float)));
+                    tqllm_cuda::fn_gather_ple(ple_type, d_table, d_meta, d_toks, d_out, dcfg, int(batch.size()), nullptr);
+                    std::vector<float> got(max_elems + kGuardFloats);
+                    ck(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    require(cudaGetLastError() == cudaSuccess, "PLE gather CUDA error");
+                    require(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0,
+                            "PLE device gather mismatch vs peek_batch + dequantize_host for type " + std::to_string(ple_type));
+                    const uint8_t * tail_ptr = reinterpret_cast<const uint8_t *>(got.data() + ref.size());
+                    const size_t tail_bytes = (got.size() - ref.size()) * sizeof(float);
+                    for (size_t tb = 0; tb < tail_bytes; ++tb)
+                        require(tail_ptr[tb] == 0xA5u, "PLE device gather overwrote past output end");
+                }
+
+                // Tree-mode verify (parents != nullptr) bit-exact against PleTokenHistory::append_tree.
+                const std::vector<int32_t> tree_batch = {11, 22, 99, 33, 44, 55, 66, 77};
+                PleTokenHistory hist_tree(cfg, 128);
+                if (!prefix.empty()) (void) hist_tree.append_batch(prefix);
+                const auto tree_ids = hist_tree.append_tree(tree_batch, tree_parents);
+                std::vector<float> tref(tree_ids.size() * size_t(ple_dim));
+                for (size_t i = 0; i < tree_ids.size(); ++i)
+                    tqllm::dequantize_host(ple_type, table_host + size_t(tree_ids[i]) * row_bytes,
+                                           tref.data() + i * size_t(ple_dim), ple_dim);
+                ck(cudaMemcpy(d_toks, tree_batch.data(), tree_batch.size() * sizeof(int), cudaMemcpyHostToDevice));
+                ck(cudaMemcpy(d_parents, tree_parents.data(), tree_parents.size() * sizeof(int), cudaMemcpyHostToDevice));
+                ck(cudaMemset(d_out, 0xA5, (max_elems + kGuardFloats) * sizeof(float)));
+                tqllm_cuda::fn_gather_ple(ple_type, d_table, d_meta, d_toks, d_out, dcfg, int(tree_batch.size()), nullptr, d_parents);
+                std::vector<float> tgot(max_elems + kGuardFloats);
+                ck(cudaMemcpy(tgot.data(), d_out, tgot.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                require(cudaGetLastError() == cudaSuccess, "PLE tree gather CUDA error");
+                require(std::memcmp(tgot.data(), tref.data(), tref.size() * sizeof(float)) == 0,
+                        "PLE device tree gather mismatch vs append_tree + dequantize_host for type " + std::to_string(ple_type));
+                require(std::memcmp(tgot.data() + max_elems, poison_tail.data(), poison_tail.size()) == 0,
+                        "PLE device tree gather overwrote guard tail");
+            }
+
+            if (si == 0 && ple_type == tqllm::GGML_Q8_0) {
+                auto expect_throw = [](auto && fn, const char * msg) {
+                    bool threw = false;
+                    try { fn(); } catch (const std::invalid_argument &) { threw = true; }
+                    require(threw, msg);
+                };
+                expect_throw([&] { tqllm_cuda::fn_gather_ple(tqllm::GGML_Q5_K, d_table, d_meta, d_toks, d_out, dcfg, 1, nullptr); },
+                             "fn_gather_ple must throw on unsupported dtype");
+                expect_throw([&] { tqllm_cuda::fn_gather_ple(tqllm::GGML_Q8_0, d_table + 1, d_meta, d_toks, d_out, dcfg, 1, nullptr); },
+                             "fn_gather_ple must throw on misaligned table pointer");
+                PleHashDevice bad_ng = dcfg; bad_ng.ngram = 9;
+                expect_throw([&] { tqllm_cuda::fn_gather_ple(tqllm::GGML_Q8_0, d_table, d_meta, d_toks, d_out, bad_ng, 1, nullptr); },
+                             "fn_gather_ple must throw on ngram > kMaxPleNgram");
+                PleHashDevice bad_dim = dcfg; bad_dim.ple_dim = 48;
+                expect_throw([&] { tqllm_cuda::fn_gather_ple(tqllm::GGML_Q8_0, d_table, d_meta, d_toks, d_out, bad_dim, 1, nullptr); },
+                             "fn_gather_ple must throw on ple_dim % 32 != 0");
+            }
+            cudaFreeHost(h_raw);
         }
+        cudaFree(d_out); cudaFree(d_parents); cudaFree(d_toks); cudaFree(d_meta);
+        cudaFree(d_voc); cudaFree(d_off); cudaFree(d_mult);
     }
-    cudaFree(d_out); cudaFree(d_toks); cudaFree(d_meta);
-    cudaFree(d_voc); cudaFree(d_off); cudaFree(d_mult);
-    cudaFreeHost(h_raw);
+    require(cudaGetLastError() == cudaSuccess, "PLE parity left sticky CUDA error");
 }
 
 void mtp_embed_hnorm_cat_parity() {
-    const int h = 512, hc = 4, n = 3, vocab = 6;
+    for (uint32_t t : {tqllm::GGML_Q5_K, tqllm::GGML_Q6_K, tqllm::GGML_Q4_K, tqllm::GGML_Q8_0, tqllm::GGML_BF16, tqllm::GGML_F16})
+        require(tqllm_cuda::fn_embd_gpu_type_supported(t), "expected embd GPU type supported");
+    for (uint32_t t : {uint32_t(tqllm::GGML_F32), uint32_t(tqllm::GGML_Q4_0), uint32_t(tqllm::GGML_IQ4_NL), 999u})
+        require(!tqllm_cuda::fn_embd_gpu_type_supported(t), "expected embd GPU type rejected");
+
+    const int hc = 4, vocab = 6;
     const float eps = 1e-6f;
-    const size_t row_bytes = size_t(h / 256) * 176;
-    std::vector<uint8_t> table_h(size_t(vocab) * row_bytes);
-    for (size_t i = 0; i < table_h.size(); ++i) table_h[i] = uint8_t((i * 73 + 19) & 0xff);
-    for (int r = 0; r < vocab; ++r) {
-        for (int b = 0; b < h / 256; ++b) {
-            uint8_t * blk = table_h.data() + size_t(r) * row_bytes + size_t(b) * 176;
-            const uint16_t d = 0x3800 + uint16_t(r * 17 + b), dm = 0x3400 + uint16_t(r * 11 + b);
-            blk[0] = uint8_t(d & 0xff); blk[1] = uint8_t(d >> 8);
-            blk[2] = uint8_t(dm & 0xff); blk[3] = uint8_t(dm >> 8);
+    constexpr size_t kGuard = 256;
+    std::mt19937 rng(20260418u);
+
+    const std::vector<std::vector<int>> id_batches = {
+        {3},
+        {-1},
+        {0, 3, 5, 3, -1, vocab},
+    };
+    const int max_n = 6;
+
+    // Cover both MAX_K=8 (h=512, 2048) and MAX_K=16 (h=4096) unrolled kernel specializations.
+    for (int h : {512, 2048, 4096}) {
+        std::vector<float> h_rows_h(size_t(max_n) * hc * h), enorm_h(h), hnorm_h(size_t(hc) * h);
+        for (size_t i = 0; i < h_rows_h.size(); ++i) h_rows_h[i] = 0.01f * float(int(i % 29) - 14);
+        for (int i = 0; i < h; ++i) enorm_h[i] = 0.5f + 0.002f * float(i % 23);
+        for (size_t i = 0; i < hnorm_h.size(); ++i) hnorm_h[i] = 0.7f + 0.003f * float(i % 19);
+
+        int * d_ids = nullptr;
+        float * d_h = nullptr, * d_ew = nullptr, * d_hw = nullptr;
+        float * d_de = nullptr, * d_en = nullptr, * d_hn = nullptr, * d_ref = nullptr, * d_got = nullptr;
+        __nv_bfloat16 * d_bf16 = nullptr;
+        ck(cudaMalloc(&d_ids, size_t(max_n) * sizeof(int)));
+        ck(cudaMalloc(&d_h, h_rows_h.size() * sizeof(float)));
+        ck(cudaMalloc(&d_ew, enorm_h.size() * sizeof(float)));
+        ck(cudaMalloc(&d_hw, hnorm_h.size() * sizeof(float)));
+        ck(cudaMalloc(&d_de, (size_t(max_n) * h + kGuard) * sizeof(float)));
+        ck(cudaMalloc(&d_bf16, (size_t(max_n) * h + kGuard) * sizeof(__nv_bfloat16)));
+        ck(cudaMalloc(&d_en, size_t(max_n) * h * sizeof(float)));
+        ck(cudaMalloc(&d_hn, size_t(max_n) * hc * h * sizeof(float)));
+        ck(cudaMalloc(&d_ref, size_t(max_n) * hc * 2 * h * sizeof(float)));
+        ck(cudaMalloc(&d_got, (size_t(max_n) * hc * 2 * h + kGuard) * sizeof(float)));
+        ck(cudaMemcpy(d_h, h_rows_h.data(), h_rows_h.size() * sizeof(float), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(d_ew, enorm_h.data(), enorm_h.size() * sizeof(float), cudaMemcpyHostToDevice));
+        ck(cudaMemcpy(d_hw, hnorm_h.data(), hnorm_h.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        for (uint32_t embd_type : {tqllm::GGML_Q5_K, tqllm::GGML_Q6_K, tqllm::GGML_Q4_K, tqllm::GGML_Q8_0, tqllm::GGML_BF16, tqllm::GGML_F16}) {
+            uint64_t blk = 0, bpb = 0;
+            require(tqllm::gguf_block_layout(embd_type, blk, bpb), "embd block layout");
+            const size_t row_bytes = (size_t(h) / size_t(blk)) * size_t(bpb);
+            std::vector<uint8_t> table_h(size_t(vocab) * row_bytes);
+            fill_typed_table(embd_type, h, vocab, table_h.data(), rng);
+            stamp_edge_cases(embd_type, h, table_h.data());
+            stamp_edge_cases(embd_type, h, table_h.data() + size_t(3) * row_bytes);
+
+            uint8_t * d_table = nullptr;
+            ck(cudaMalloc(&d_table, table_h.size()));
+            ck(cudaMemcpy(d_table, table_h.data(), table_h.size(), cudaMemcpyHostToDevice));
+
+            for (const auto & ids_h : id_batches) {
+                const int n = int(ids_h.size());
+                ck(cudaMemcpy(d_ids, ids_h.data(), size_t(n) * sizeof(int), cudaMemcpyHostToDevice));
+                std::vector<float> host_f32(size_t(n) * h, 0.f);
+                std::vector<uint16_t> host_bf16(size_t(n) * h, 0u);
+                for (int t = 0; t < n; ++t) {
+                    const int id = ids_h[size_t(t)];
+                    if (id >= 0 && id < vocab)
+                        tqllm::dequantize_host(embd_type, table_h.data() + size_t(id) * row_bytes, host_f32.data() + size_t(t) * h, h);
+                    for (int c = 0; c < h; ++c)
+                        host_bf16[size_t(t) * h + size_t(c)] = f32_to_bf16_rn_bits(host_f32[size_t(t) * h + size_t(c)]);
+                }
+
+                ck(cudaMemset(d_de, 0xA5, (size_t(max_n) * h + kGuard) * sizeof(float)));
+                tqllm_cuda::fn_gather_embd_rows_f32(embd_type, d_table, d_ids, d_de, h, n, vocab, nullptr);
+                std::vector<float> got_f32(size_t(n) * h + kGuard);
+                ck(cudaMemcpy(got_f32.data(), d_de, got_f32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                require(cudaGetLastError() == cudaSuccess, "fn_gather_embd_rows_f32 CUDA error");
+                require(std::memcmp(got_f32.data(), host_f32.data(), host_f32.size() * sizeof(float)) == 0,
+                        "fn_gather_embd_rows_f32 mismatch vs dequantize_host for type " + std::to_string(embd_type));
+                const uint8_t * de_guard = reinterpret_cast<const uint8_t *>(got_f32.data() + host_f32.size());
+                for (size_t g = 0; g < kGuard * sizeof(float); ++g)
+                    require(de_guard[g] == 0xA5u, "fn_gather_embd_rows_f32 overwrote tail guard");
+
+                ck(cudaMemset(d_bf16, 0xA5, (size_t(max_n) * h + kGuard) * sizeof(__nv_bfloat16)));
+                tqllm_cuda::fn_gather_embd_rows_bf16(embd_type, d_table, d_ids, d_bf16, h, n, vocab, nullptr);
+                std::vector<uint16_t> got_bf16(size_t(n) * h + kGuard);
+                ck(cudaMemcpy(got_bf16.data(), d_bf16, got_bf16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                require(cudaGetLastError() == cudaSuccess, "fn_gather_embd_rows_bf16 CUDA error");
+                require(std::memcmp(got_bf16.data(), host_bf16.data(), host_bf16.size() * sizeof(uint16_t)) == 0,
+                        "fn_gather_embd_rows_bf16 mismatch vs host BF16 round for type " + std::to_string(embd_type));
+                const uint8_t * bf_guard = reinterpret_cast<const uint8_t *>(got_bf16.data() + host_bf16.size());
+                for (size_t g = 0; g < kGuard * sizeof(uint16_t); ++g)
+                    require(bf_guard[g] == 0xA5u, "fn_gather_embd_rows_bf16 overwrote tail guard");
+
+                ck(cudaMemset(d_en, 0xA5, size_t(n) * h * sizeof(float)));
+                ck(cudaMemset(d_hn, 0xA5, size_t(n) * hc * h * sizeof(float)));
+                ck(cudaMemset(d_ref, 0xA5, size_t(n) * hc * 2 * h * sizeof(float)));
+                tqllm_cuda::hc_norm(d_de, d_ew, d_en, h, 1, n, eps, nullptr);
+                tqllm_cuda::hc_norm(d_h, d_hw, d_hn, h, hc, n, eps, nullptr);
+                for (int t = 0; t < n; ++t) {
+                    const float * ep = d_en + size_t(t) * h;
+                    const size_t pitch = size_t(2 * h) * sizeof(float), row = size_t(h) * sizeof(float);
+                    float * base = d_ref + size_t(t) * hc * 2 * h;
+                    for (int s = 0; s < hc; ++s) ck(cudaMemcpy(base + size_t(s) * 2 * h, ep, row, cudaMemcpyDeviceToDevice));
+                    ck(cudaMemcpy2D(base + h, pitch, d_hn + size_t(t) * hc * h, row, row, hc, cudaMemcpyDeviceToDevice));
+                }
+
+                const size_t cat_elems = size_t(n) * hc * 2 * h;
+                ck(cudaMemset(d_got, 0xA5, (size_t(max_n) * hc * 2 * h + kGuard) * sizeof(float)));
+                require(tqllm_cuda::fn_mtp_embed_hnorm_cat(embd_type, d_table, d_ids, d_h, d_ew, d_hw, d_got, h, hc, n, vocab, eps, nullptr),
+                        "fn_mtp_embed_hnorm_cat returned false for type " + std::to_string(embd_type));
+                std::vector<float> ref(cat_elems), got(cat_elems + kGuard);
+                ck(cudaMemcpy(ref.data(), d_ref, ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                ck(cudaMemcpy(got.data(), d_got, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                require(cudaGetLastError() == cudaSuccess, "fn_mtp_embed_hnorm_cat CUDA error");
+                require(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0,
+                        "fn_mtp_embed_hnorm_cat mismatch vs separate gather + 2x hc_norm + concat for type " + std::to_string(embd_type));
+                const uint8_t * got_guard = reinterpret_cast<const uint8_t *>(got.data() + cat_elems);
+                for (size_t g = 0; g < kGuard * sizeof(float); ++g)
+                    require(got_guard[g] == 0xA5u, "fn_mtp_embed_hnorm_cat overwrote tail guard");
+            }
+
+            if (h == 512 && embd_type == tqllm::GGML_Q5_K) {
+                require(!tqllm_cuda::fn_mtp_embed_hnorm_cat(tqllm::GGML_IQ4_NL, d_table, d_ids, d_h, d_ew, d_hw, d_got, h, hc, 1, vocab, eps, nullptr),
+                        "fn_mtp_embed_hnorm_cat must reject unsupported dtype");
+                require(!tqllm_cuda::fn_mtp_embed_hnorm_cat(embd_type, d_table + 1, d_ids, d_h, d_ew, d_hw, d_got, h, hc, 1, vocab, eps, nullptr),
+                        "fn_mtp_embed_hnorm_cat must reject odd table pointer");
+                require(!tqllm_cuda::fn_mtp_embed_hnorm_cat(embd_type, d_table, d_ids, d_h, d_ew, d_hw, d_got, 4352, hc, 1, vocab, eps, nullptr),
+                        "fn_mtp_embed_hnorm_cat must reject h > 4096");
+                require(!tqllm_cuda::fn_mtp_embed_hnorm_cat(embd_type, d_table, d_ids, d_h, d_ew, d_hw, d_got, 300, hc, 1, vocab, eps, nullptr),
+                        "fn_mtp_embed_hnorm_cat must reject h % 256 != 0");
+                require(!tqllm_cuda::fn_mtp_embed_hnorm_cat(embd_type, d_table, d_ids, d_h, d_ew, d_hw, d_got, h, hc, 1, vocab, 0.f, nullptr),
+                        "fn_mtp_embed_hnorm_cat must reject eps <= 0");
+                require(!tqllm_cuda::fn_mtp_embed_hnorm_cat(embd_type, d_table, d_ids, d_h, d_ew, d_hw, d_got, h, hc, 1, vocab, std::numeric_limits<float>::quiet_NaN(), nullptr),
+                        "fn_mtp_embed_hnorm_cat must reject NaN eps");
+                auto expect_throw = [](auto && fn, const char * msg) {
+                    bool threw = false;
+                    try { fn(); } catch (const std::invalid_argument &) { threw = true; }
+                    require(threw, msg);
+                };
+                expect_throw([&] { tqllm_cuda::fn_gather_embd_rows_f32(tqllm::GGML_IQ4_NL, d_table, d_ids, d_de, h, 1, vocab, nullptr); },
+                             "fn_gather_embd_rows_f32 must throw on unsupported dtype");
+                expect_throw([&] { tqllm_cuda::fn_gather_embd_rows_bf16(tqllm::GGML_IQ4_NL, d_table, d_ids, d_bf16, h, 1, vocab, nullptr); },
+                             "fn_gather_embd_rows_bf16 must throw on unsupported dtype");
+                expect_throw([&] { tqllm_cuda::fn_gather_embd_rows_f32(embd_type, d_table + 1, d_ids, d_de, h, 1, vocab, nullptr); },
+                             "fn_gather_embd_rows_f32 must throw on odd table pointer");
+                expect_throw([&] { tqllm_cuda::fn_gather_embd_rows_bf16(embd_type, d_table + 1, d_ids, d_bf16, h, 1, vocab, nullptr); },
+                             "fn_gather_embd_rows_bf16 must throw on odd table pointer");
+            }
+            cudaFree(d_table);
         }
+
+        cudaFree(d_got); cudaFree(d_ref); cudaFree(d_hn); cudaFree(d_en); cudaFree(d_bf16); cudaFree(d_de);
+        cudaFree(d_hw); cudaFree(d_ew); cudaFree(d_h); cudaFree(d_ids);
     }
-    std::vector<int> ids_h = {0, 3, 5};
-    std::vector<float> h_rows_h(size_t(n) * hc * h), enorm_h(h), hnorm_h(size_t(hc) * h);
-    for (size_t i = 0; i < h_rows_h.size(); ++i) h_rows_h[i] = 0.01f * float(int(i % 29) - 14);
-    for (int i = 0; i < h; ++i) enorm_h[i] = 0.5f + 0.002f * float(i % 23);
-    for (size_t i = 0; i < hnorm_h.size(); ++i) hnorm_h[i] = 0.7f + 0.003f * float(i % 19);
+    require(cudaGetLastError() == cudaSuccess, "MTP embed parity left sticky CUDA error");
+}
 
-    uint8_t * d_table = nullptr;
-    int * d_ids = nullptr;
-    float * d_h = nullptr, * d_ew = nullptr, * d_hw = nullptr;
-    float * d_de = nullptr, * d_en = nullptr, * d_hn = nullptr, * d_ref = nullptr, * d_got = nullptr;
-    ck(cudaMalloc(&d_table, table_h.size()));
-    ck(cudaMalloc(&d_ids, n * sizeof(int)));
-    ck(cudaMalloc(&d_h, h_rows_h.size() * sizeof(float)));
-    ck(cudaMalloc(&d_ew, enorm_h.size() * sizeof(float)));
-    ck(cudaMalloc(&d_hw, hnorm_h.size() * sizeof(float)));
-    ck(cudaMalloc(&d_de, size_t(n) * h * sizeof(float)));
-    ck(cudaMalloc(&d_en, size_t(n) * h * sizeof(float)));
-    ck(cudaMalloc(&d_hn, size_t(n) * hc * h * sizeof(float)));
-    ck(cudaMalloc(&d_ref, size_t(n) * hc * 2 * h * sizeof(float)));
-    ck(cudaMalloc(&d_got, size_t(n) * hc * 2 * h * sizeof(float)));
-    ck(cudaMemcpy(d_table, table_h.data(), table_h.size(), cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(d_ids, ids_h.data(), n * sizeof(int), cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(d_h, h_rows_h.data(), h_rows_h.size() * sizeof(float), cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(d_ew, enorm_h.data(), enorm_h.size() * sizeof(float), cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(d_hw, hnorm_h.data(), hnorm_h.size() * sizeof(float), cudaMemcpyHostToDevice));
+void write_gpu_tables_fixture(const std::string & path, uint32_t embd_type, uint32_t ple_type, bool bad_ple_bounds) {
+    constexpr uint32_t H = 256, PLE_DIM = 64, NGRAM = 3, HPN = 2, VOC = 16, PLE_ROWS = 40;
+    const std::pair<const char *, uint32_t> u32_kv[] = {
+        {"block_count", 1}, {"embedding_length", H}, {"expert_count", 2}, {"expert_used_count", 1},
+        {"expert_feed_forward_length", 32}, {"expert_shared_feed_forward_length", 32},
+        {"hyper_connection.count", 2}, {"hyper_connection.low_rank", 16},
+        {"ssm.group_count", 1}, {"ssm.time_step_rank", 1}, {"ssm.state_size", 32}, {"ssm.conv_kernel", 4},
+        {"attention.head_count", 2}, {"attention.head_count_kv", 1}, {"attention.key_length", 32},
+        {"rope.dimension_count", 32}, {"rope.freq_base", 10000}, {"ssm.inner_size", 2},
+        {"embedding_length_per_layer_input", PLE_DIM}, {"ple.conv_kernel", 4}, {"ple.ngram_size", NGRAM},
+        {"ple.heads_per_ngram", HPN}, {"ple.eos_token_id", 99}, {"ple.image_token_id", 0},
+    };
+    std::mt19937 rng(20260419u);
+    auto make_typed = [&](uint32_t ty, int cols, int rows) {
+        uint64_t blk = 0, bpb = 0;
+        if (ty == tqllm::GGML_F32) { blk = 1; bpb = 4; }
+        else require(tqllm::gguf_block_layout(ty, blk, bpb), "fixture block layout");
+        std::vector<uint8_t> raw((size_t(cols) / size_t(blk)) * size_t(bpb) * size_t(rows));
+        if (ty == tqllm::GGML_F32) {
+            for (size_t i = 0; i < raw.size(); ++i) raw[i] = uint8_t(rng() & 0xFFu);
+        } else {
+            fill_typed_table(ty, cols, rows, raw.data(), rng);
+            stamp_edge_cases(ty, cols, raw.data());
+        }
+        return raw;
+    };
+    const auto embd_raw = make_typed(embd_type, int(H), int(VOC));
+    const auto ple_raw = make_typed(ple_type, int(PLE_DIM), int(PLE_ROWS));
+    const std::vector<uint8_t> extra_raw(16384u, 0x3Fu);  // separate pages for discard_source_pages() check
 
-    tqllm_cuda::fn_gather_q5k_rows_f32(d_table, d_ids, d_de, h, n, vocab, nullptr);
-    tqllm_cuda::hc_norm(d_de, d_ew, d_en, h, 1, n, eps, nullptr);
-    tqllm_cuda::hc_norm(d_h, d_hw, d_hn, h, hc, n, eps, nullptr);
-    for (int t = 0; t < n; ++t) {
-        const float * ep = d_en + size_t(t) * h;
-        const size_t pitch = size_t(2 * h) * sizeof(float), row = size_t(h) * sizeof(float);
-        float * base = d_ref + size_t(t) * hc * 2 * h;
-        for (int s = 0; s < hc; ++s) ck(cudaMemcpy(base + size_t(s) * 2 * h, ep, row, cudaMemcpyDeviceToDevice));
-        ck(cudaMemcpy2D(base + h, pitch, d_hn + size_t(t) * hc * h, row, row, hc, cudaMemcpyDeviceToDevice));
+    std::vector<char> hdr = {'G', 'G', 'U', 'F'};
+    put<uint32_t>(hdr, 3);
+    put<uint64_t>(hdr, 3);  // token_embd, per_layer_token_embd, blk.0.extra
+    put<uint64_t>(hdr, std::size(u32_kv) + 6);
+    text(hdr, "general.architecture"); put<uint32_t>(hdr, 8); text(hdr, "qwen4exp");
+    for (const auto & [k, v] : u32_kv) { text(hdr, std::string("qwen4exp.") + k); put<uint32_t>(hdr, 4); put<uint32_t>(hdr, v); }
+    text(hdr, "qwen4exp.attention.layer_norm_rms_epsilon"); put<uint32_t>(hdr, 6); put<float>(hdr, 1e-6f);
+    auto put_u32_arr = [&](const std::string & k, std::initializer_list<uint32_t> vals) {
+        text(hdr, k); put<uint32_t>(hdr, 9); put<uint32_t>(hdr, 4); put<uint64_t>(hdr, vals.size());
+        for (uint32_t v : vals) put<uint32_t>(hdr, v);
+    };
+    put_u32_arr("qwen4exp.ple.layers", {0});
+    put_u32_arr("qwen4exp.ple.layer_multipliers", {13, 29, 47});
+    put_u32_arr("qwen4exp.ple.head_offsets", {0, 8, 17, 29});
+    put_u32_arr("qwen4exp.ple.head_vocab_sizes", bad_ple_bounds ? std::initializer_list<uint32_t>{8, 9, 12, 12}
+                                                                : std::initializer_list<uint32_t>{8, 9, 12, 11});
+
+    uint64_t off = 0;
+    auto add_t = [&](const std::string & name, uint32_t ty, uint64_t c0, uint64_t c1, size_t bytes) {
+        text(hdr, name); put<uint32_t>(hdr, 2); put<uint64_t>(hdr, c0); put<uint64_t>(hdr, c1);
+        put<uint32_t>(hdr, ty); put<uint64_t>(hdr, off);
+        off += (uint64_t(bytes) + 31u) & ~uint64_t(31u);
+    };
+    add_t("token_embd.weight", embd_type, H, VOC, embd_raw.size());
+    add_t("blk.0.extra.weight", tqllm::GGML_BF16, 64, extra_raw.size() / 128, extra_raw.size());
+    add_t("per_layer_token_embd.weight", ple_type, PLE_DIM, PLE_ROWS, ple_raw.size());
+    hdr.resize((hdr.size() + 31) / 32 * 32);
+    auto append_padded = [&](const std::vector<uint8_t> & d) {
+        hdr.insert(hdr.end(), reinterpret_cast<const char *>(d.data()), reinterpret_cast<const char *>(d.data() + d.size()));
+        hdr.resize((hdr.size() + 31) / 32 * 32);
+    };
+    append_padded(embd_raw);
+    append_padded(extra_raw);
+    append_padded(ple_raw);
+    std::ofstream out(path, std::ios::binary);
+    require(bool(out.write(hdr.data(), std::streamsize(hdr.size()))), "could not write gpu tables GGUF fixture");
+}
+
+void gpu_embd_ple_prepare_test() {
+    // 1) Pure host-RAM headroom gate checks (discrete 20 GiB, unified/copy 32 GiB, small-fixture 256 MiB, no overflow).
+    require(tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(64) << 30, false, false), "22G pin fits in 64G discrete");
+    require(tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(42) << 30, false, false), "22G pin fits at 20G discrete headroom");
+    require(!tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(41) << 30, false, false), "22G pin rejected with <20G discrete headroom");
+    require(!tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(48) << 30, true, false), "22G pin rejected with <32G unified headroom");
+    require(tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(60) << 30, true, false), "22G pin fits in 60G unified");
+    require(!tqllm::flashnext::ple_gpu_pin_fits(size_t(22) << 30, size_t(48) << 30, false, true), "22G copy rejected with <32G headroom");
+    require(tqllm::flashnext::ple_gpu_pin_fits(size_t(64) << 10, size_t(512) << 20, false, false), "small fixture fits in 512M");
+    require(!tqllm::flashnext::ple_gpu_pin_fits(size_t(100) << 30, size_t(50) << 30, false, false), "avail < bytes safely rejected");
+    require(tqllm::cgroup_available("68719476736\n", "anon 1073741824\nunevictable 1073741824\n") ==
+            (size_t(64) << 30) - (size_t(1) << 30), "cgroup_available does not double-count unevictable mlock'd anon");
+
+    const auto prefix = std::filesystem::temp_directory_path() / ("tqllm-gpu-tables-" + std::to_string(getpid()));
+    const std::string good_path = prefix.string() + "-good.gguf";
+    const std::string bad_path = prefix.string() + "-bad.gguf";
+    struct Cleanup {
+        const std::string & a, & b;
+        ~Cleanup() { unsetenv("TQFN_GPU_PLE"); std::filesystem::remove(a); std::filesystem::remove(b); }
+    } cleanup{good_path, bad_path};
+    write_gpu_tables_fixture(good_path, tqllm::GGML_Q6_K, tqllm::GGML_Q8_0, false);
+    write_gpu_tables_fixture(bad_path, tqllm::GGML_F32, tqllm::GGML_Q8_0, true);
+
+    char prog[] = "test-gpu-embd-ple-prepare", unused[] = "-";
+    const size_t reg_before = tqllm::registered_file_bytes().load();
+    {
+        std::string p = good_path;
+        char * args[] = {prog, unused, p.data()};
+        Checkpoint cp(std::size(args), args);
+        cp.resident = true;
+
+        // Before warm_tensor(), prepare_gpu_ple() must not activate.
+        cp.prepare_gpu_ple();
+        require(!cp.gpu_ple(), "prepare_gpu_ple must require warmed tensor");
+
+        // warm_tensor() -> is_warmed() true; release_tensor() -> is_warmed() cleared.
+        const auto & ple_f = cp.file("per_layer_token_embd.weight");
+        require(ple_f.warm_tensor("per_layer_token_embd.weight", 2) > 0 && ple_f.is_warmed("per_layer_token_embd.weight"),
+                "warm_tensor marks PLE warmed");
+        ple_f.release_tensor("per_layer_token_embd.weight");
+        require(!ple_f.is_warmed("per_layer_token_embd.weight"), "release_tensor clears warmed_ state");
+        require(ple_f.warm_tensor("per_layer_token_embd.weight", 2) > 0 && ple_f.is_warmed("per_layer_token_embd.weight"),
+                "re-warming PLE restores warmed_ state");
+
+        // TQFN_GPU_PLE=0 opt-out works; empty string does not disable.
+        setenv("TQFN_GPU_PLE", "0", 1);
+        cp.prepare_gpu_ple();
+        require(!cp.gpu_ple(), "TQFN_GPU_PLE=0 must disable GPU PLE mapping");
+        setenv("TQFN_GPU_PLE", "", 1);
+        cp.prepare_gpu_ple();
+        require(cp.gpu_ple() != nullptr && cp.gpu_ple_type() == tqllm::GGML_Q8_0,
+                "empty TQFN_GPU_PLE must not disable GPU PLE mapping");
+        if (cp.gpu_ple_registered_bytes() > 0) {
+            require(tqllm::registered_file_bytes().load() == reg_before + cp.gpu_ple_registered_bytes(),
+                    "prepare_gpu_ple must account registered file bytes in registered_file_bytes()");
+        }
+        unsetenv("TQFN_GPU_PLE");
+
+        // prepare_gpu_embd() loads Q6_K table to VRAM, release_gpu_embd() frees it cleanly, and reload gathers bit-identically.
+        cp.prepare_gpu_embd();
+        require(cp.gpu_embd() != nullptr && cp.gpu_embd_bytes() > 0 &&
+                cp.gpu_embd_type() == tqllm::GGML_Q6_K && cp.gpu_embd_vocab() == 16,
+                "prepare_gpu_embd must activate for Q6_K");
+        const size_t rel_embd = cp.release_gpu_embd();
+        require(rel_embd > 0 && cp.gpu_embd() == nullptr && cp.gpu_embd_bytes() == 0 &&
+                cp.gpu_embd_type() == 0 && cp.gpu_embd_vocab() == 0 && cp.release_gpu_embd() == 0,
+                "release_gpu_embd must free table and reset metadata idempotently");
+        cp.prepare_gpu_embd();
+        require(cp.gpu_embd() != nullptr && cp.gpu_embd_bytes() == rel_embd &&
+                cp.gpu_embd_type() == tqllm::GGML_Q6_K && cp.gpu_embd_vocab() == 16,
+                "prepare_gpu_embd must reload after release_gpu_embd");
+        const std::vector<int> tids = {0, 5, 15, 2};
+        const std::vector<uint64_t> rows(tids.begin(), tids.end());
+        const auto ref_embd = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
+        int * d_toks = nullptr;
+        float * d_out = nullptr;
+        ck(cudaMalloc(&d_toks, tids.size() * sizeof(int)));
+        ck(cudaMalloc(&d_out, ref_embd.size() * sizeof(float)));
+        ck(cudaMemcpy(d_toks, tids.data(), tids.size() * sizeof(int), cudaMemcpyHostToDevice));
+        tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), d_toks, d_out, 256, int(tids.size()), cp.gpu_embd_vocab(), nullptr);
+        std::vector<float> got_embd(ref_embd.size());
+        ck(cudaMemcpy(got_embd.data(), d_out, got_embd.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        require(std::memcmp(got_embd.data(), ref_embd.data(), ref_embd.size() * sizeof(float)) == 0,
+                "Checkpoint prepare_gpu_embd Q6_K gather must match host gather_rows bitwise");
+
+        // discard_source_pages() keeps pinned PLE intact and subsequent GPU PLE gather stays bit-identical to host.
+        require(cp.discard_source_pages(), "discard_source_pages must succeed with pinned PLE shard");
+        tqllm::PleTokenHistory hist(cp.config.ple, 64);
+        const auto ple_ids = hist.peek_batch(tids);
+        const std::vector<uint64_t> ple_rows(ple_ids.begin(), ple_ids.end());
+        const auto ref_ple = ple_f.gather_rows("per_layer_token_embd.weight", ple_rows);
+        int * d_meta = nullptr;
+        int meta[tqllm_cuda::kPleMetaInts] = {};
+        ck(cudaMalloc(&d_meta, sizeof(meta)));
+        ck(cudaMemcpy(d_meta, meta, sizeof(meta), cudaMemcpyHostToDevice));
+        ck(cudaMemset(d_out, 0xA5, ref_ple.size() * sizeof(float)));
+        tqllm_cuda::fn_gather_ple(cp.gpu_ple_type(), cp.gpu_ple(), d_meta, d_toks, d_out, cp.gpu_ple_hash(), int(tids.size()), nullptr);
+        std::vector<float> got_ple(ref_ple.size());
+        ck(cudaMemcpy(got_ple.data(), d_out, got_ple.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        require(std::memcmp(got_ple.data(), ref_ple.data(), ref_ple.size() * sizeof(float)) == 0,
+                "Checkpoint prepare_gpu_ple Q8_0 gather after discard_source_pages must match host gather_rows bitwise");
+        cudaFree(d_meta); cudaFree(d_out); cudaFree(d_toks);
     }
+    require(tqllm::registered_file_bytes().load() == reg_before,
+            "~Checkpoint must restore registered_file_bytes() after cudaHostUnregister");
+    require(cudaGetLastError() == cudaSuccess, "~Checkpoint teardown left sticky CUDA error");
 
-    require(tqllm_cuda::fn_mtp_embed_hnorm_cat(d_table, d_ids, d_h, d_ew, d_hw, d_got, h, hc, n, vocab, eps, nullptr),
-            "fn_mtp_embed_hnorm_cat returned false");
-    std::vector<float> ref(size_t(n) * hc * 2 * h), got(ref.size());
-    ck(cudaMemcpy(ref.data(), d_ref, ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    ck(cudaMemcpy(got.data(), d_got, got.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    require(std::memcmp(got.data(), ref.data(), ref.size() * sizeof(float)) == 0,
-            "fn_mtp_embed_hnorm_cat mismatch vs separate gather + 2x hc_norm + concat");
-
-    cudaFree(d_got); cudaFree(d_ref); cudaFree(d_hn); cudaFree(d_en); cudaFree(d_de);
-    cudaFree(d_hw); cudaFree(d_ew); cudaFree(d_h); cudaFree(d_ids); cudaFree(d_table);
+    // 2) Unsupported embd dtype (F32) and out-of-bounds PLE head (offset + vocab_size > ne[1]) must decline safely.
+    {
+        std::string p = bad_path;
+        char * args[] = {prog, unused, p.data()};
+        Checkpoint cp(std::size(args), args);
+        cp.resident = true;
+        require(cp.file("per_layer_token_embd.weight").warm_tensor("per_layer_token_embd.weight", 2) > 0, "warm bad fixture");
+        cp.prepare_gpu_embd();
+        cp.prepare_gpu_ple();
+        require(!cp.gpu_embd(), "prepare_gpu_embd must decline unsupported F32 dtype");
+        require(!cp.gpu_ple(), "prepare_gpu_ple must decline out-of-bounds PLE head offsets+vocab_sizes");
+    }
+    require(cudaGetLastError() == cudaSuccess, "bad-fixture teardown left sticky CUDA error");
 }
 }
 
@@ -365,6 +839,11 @@ int main(int argc, char ** argv) try {
         }
         if (test == "mtp_embed_hnorm_cat") {
             mtp_embed_hnorm_cat_parity();
+            std::printf("PASS %s\n", argv[1]);
+            return 0;
+        }
+        if (test == "gpu_embd_ple_prepare") {
+            gpu_embd_ple_prepare_test();
             std::printf("PASS %s\n", argv[1]);
             return 0;
         }

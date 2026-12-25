@@ -919,7 +919,11 @@ static void split_agree(tqllm::TpComm & tp, int * v, int n) {
 
     // Runs n new tokens through the trunk; returns the head-input rows [n][hidden]; keeps the wide rows in res_keep.
     // next: the tokens of the chunk that follows (its host prep starts now, on a thread).
-    bool gpu_ple_active() const { return cp.run.owns_ple(c) && cp.gpu_ple_iq4nl() != nullptr; }
+    bool gpu_ple_active() const { return cp.run.owns_ple(c) && cp.gpu_ple() != nullptr; }
+    bool gpu_prefill_prep_active() const {
+        return !cp.run.split && !cp.rt.hot_map && cp.gpu_embd() != nullptr && gpu_ple_active() &&
+               img_rows.empty() && !keep_embeddings;
+    }
     std::unique_ptr<Device<float>> step(const std::vector<int> & tokens, const std::vector<int> * next = nullptr,
                                         HostPrep * prepared = nullptr, bool greedy_head = false, int run_passes = -1);
     std::vector<int> self_draft(int first_token, int count, int draft_passes = 1);

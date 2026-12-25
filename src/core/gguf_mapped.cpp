@@ -62,6 +62,7 @@ std::unique_ptr<MappedGguf> MappedGguf::raw(const std::string & path) {
 MappedGguf::~MappedGguf() = default;
 void MappedGguf::release_tensor(const std::string & name) const {
     if (replaced_.count(name)) return;
+    warmed_.erase(name);
     if (folder_) {
         const auto & t = file_.tensors.at(name);
         if (t.release) t.release();
@@ -100,6 +101,7 @@ size_t MappedGguf::warm_tensor(const std::string & name, int threads) const {
 }
 void MappedGguf::advise_random(const std::string & name) const {
     if (replaced_.count(name)) return;
+    warmed_.erase(name);
     if (folder_) {
         const auto & t = file_.tensors.at(name);
         if (!t.built()) folder_->shard(t.file).file.advise_random(t.offset, t.bytes);
@@ -111,6 +113,7 @@ void MappedGguf::advise_random(const std::string & name) const {
 }
 void MappedGguf::release_pages() const {
     if (folder_) return;
+    warmed_.clear();
     mapping_->file.drop(0, mapping_->size);
 }
 void MappedGguf::prefetch_tensor(const std::string & name) const noexcept {
@@ -121,7 +124,11 @@ void MappedGguf::prefetch_tensor(const std::string & name) const noexcept {
         mapping_->file.prefetch(size_t(it->second.offset), size_t(it->second.bytes));
     }
 }
-bool MappedGguf::discard_pages() const noexcept { return folder_ ? true : discard_pages({mapping_->data,mapping_->size}); }
+bool MappedGguf::discard_pages() const noexcept {
+    if (folder_) return true;
+    warmed_.clear();
+    return discard_pages({mapping_->data, mapping_->size});
+}
 bool MappedGguf::discard_pages(GgufBytes bytes) const noexcept {
     if (folder_) return true;
     const auto base=reinterpret_cast<uintptr_t>(mapping_->data), at=reinterpret_cast<uintptr_t>(bytes.data);

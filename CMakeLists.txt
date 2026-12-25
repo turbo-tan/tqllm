@@ -63,7 +63,7 @@ find_package(Threads REQUIRED)
 # CPU experts round every float operation once, in the order written: a GPU recomputes some experts' rows with the same
 # arithmetic (src/backends/vulkan/shaders/kq_rows.comp), so the result must not depend on the compiler fusing a multiply-add
 if(NOT MSVC)
-  set_source_files_properties(src/experts/cpu_kquant.cpp src/experts/cpu_moe.cpp src/experts/cpu_fitq2.cpp src/core/fitq_codec.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  set_source_files_properties(src/experts/cpu_kquant.cpp src/experts/cpu_moe.cpp src/experts/cpu_fitq2.cpp src/core/fitq_codec.cpp src/formats/weight/dequant.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS tools/serve/monitor.html tools/serve/monitor_panels.js)
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/tools/serve/monitor_panels.js" TQLLM_MONITOR_PANELS)
@@ -2050,7 +2050,7 @@ if(BUILD_TESTING)
     target_link_libraries(test-qwen4exp-mtp-checkpoint PRIVATE tqllm CUDA::cudart CUDA::cublas)
     target_include_directories(test-qwen4exp-mtp-checkpoint PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)  # fn_checkpoint.hpp -> memory_plan.hpp
     add_test(NAME qwen4exp_mtp_checkpoint COMMAND test-qwen4exp-mtp-checkpoint)
-    foreach(case bf16_pair bf16_residency bf16_requantized_parent ple_device_gather mtp_embed_hnorm_cat)
+    foreach(case bf16_pair bf16_residency bf16_requantized_parent ple_device_gather mtp_embed_hnorm_cat gpu_embd_ple_prepare)
       add_test(NAME qwen4exp_${case} COMMAND test-qwen4exp-mtp-checkpoint ${case})
       list(APPEND tqllm_gpu_tests qwen4exp_${case})
     endforeach()

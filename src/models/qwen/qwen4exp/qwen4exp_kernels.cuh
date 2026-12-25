@@ -24,9 +24,11 @@ __device__ __forceinline__ void gdn_st(float * p, int64_t i, float v, bool f16) 
 #endif
 // F32 residual and norm tensors use [tokens][streams][hidden], matching reference HC math.
 void hc_init(const float * embedding, float * residual, int hidden, int streams, int tokens, cudaStream_t);
-void fn_gather_q5k_rows_f32(const uint8_t * table, const int * ids, float * out, int hidden, int n, int vocab, cudaStream_t);
-void fn_gather_q5k_rows_bf16(const uint8_t * table, const int * ids, __nv_bfloat16 * out, int hidden, int n, int vocab, cudaStream_t);
-// Device PLE gather (IQ4_NL): hashes tokens + history tail on device and dequantizes into [n][hidden] fp32.
+bool fn_embd_gpu_type_supported(uint32_t type);
+bool fn_ple_gpu_type_supported(uint32_t type);
+void fn_gather_embd_rows_f32(uint32_t type, const uint8_t * table, const int * ids, float * out, int hidden, int n, int vocab, cudaStream_t);
+void fn_gather_embd_rows_bf16(uint32_t type, const uint8_t * table, const int * ids, __nv_bfloat16 * out, int hidden, int n, int vocab, cudaStream_t);
+// Device PLE gather (IQ4_NL / Q8_0 / Q4_0 / BF16 / F16): hashes tokens + history tail on device into [n][hidden] fp32.
 constexpr int kMaxPleNgram = 8;
 constexpr int kPleMetaInts = 8;  // [0] = hist_tail_len, [1..7] = hist_tail[0..6] (most recent first)
 struct PleHashDevice {
@@ -35,10 +37,10 @@ struct PleHashDevice {
     const uint64_t * offsets = nullptr;
     const uint64_t * vocab_sizes = nullptr;
 };
-void fn_gather_ple_iq4nl(const uint8_t * table, const int * meta, const int * toks, float * out,
-                         const PleHashDevice & cfg, int n, cudaStream_t, const int * parents = nullptr);
-// Fused MTP pre-projection: Q5_K token_embd gather + enorm + hnorm + [en | hn] concat across streams into [n][hc][2*h].
-bool fn_mtp_embed_hnorm_cat(const uint8_t * table, const int * ids, const float * h_rows,
+void fn_gather_ple(uint32_t type, const uint8_t * table, const int * meta, const int * toks, float * out,
+                   const PleHashDevice & cfg, int n, cudaStream_t, const int * parents = nullptr);
+// Fused MTP pre-projection: token_embd gather + enorm + hnorm + [en | hn] concat across streams into [n][hc][2*h].
+bool fn_mtp_embed_hnorm_cat(uint32_t type, const uint8_t * table, const int * ids, const float * h_rows,
                              const float * enorm_w, const float * hnorm_w, float * cat,
                              int h, int hc, int n, int vocab, float eps, cudaStream_t);
 // DFlash2 features: each token's residual [streams][hidden] averaged over the streams, BF16 rows y_stride apart
