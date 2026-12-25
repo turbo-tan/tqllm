@@ -20,6 +20,9 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
 - **Qwen4-35B on 16 GB cards: DFlash2 also works with `--np` above 1** (#488), when only part of the experts fits on the card (not together
   with `--mmproj`). With `--np` above 1 it does not load by itself: give it with
   `-md FILE --drafter dflash2`. The next message of a long chat can start later with it.
+- **Qwen4-35B files for 8 GB cards** (#523). The experts of one layer can be stored at up to three rates, down to 1 bit per weight (new FNT
+  types 343 to 346, `docs/reference/formats.md`). Each expert gets a slot of its own size, so more experts fit on the card. TQT is
+  read for the dense matrices of Qwen4 MoE files. CUDA only; the other engines refuse such a file with a message.
 - **Qwen4-35B with several users: warm chats keep the experts on the card** (#488). The memory plan counts a shared `--context` once, no
   longer reserves the drafter's room twice, counts only new rows when a chat continues, and moves the longest idle chat out before it
   shrinks the expert bank.
@@ -108,6 +111,12 @@ x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest rele
   its state and its drafters. No change to text or speed is intended.
 
 ### Fixed
+- **Qwen4-35B: a long prompt was refused when another program had taken GPU memory after the start** (#523). It is planned again on what is
+  free now; if that is not enough, the error says so.
+- **Qwen4 MoE on a nearly full card: a request could stop with "active set exceeds slots" after a long prompt** (#523).
+- **Qwen4 MoE with many users: requests failed with "moe_dedup_maps: invalid shape"** when every expert is on the card and one joint step
+  runs more than 1,024 expert calls (Qwen4-35B with MTP drafts: from 33 users; found and fixed by @fdematos). Smaller steps are
+  unchanged. (#529)
 - **Qwen4-35B on a 16 GB card: the first prompt of a fresh server could stop with "out of memory" at about 1,500 to 1,900 tokens** (#520,
   3.7.0 too). The memory plan now counts what a short prompt needs. Price: on a 16 GB card, writing after prompts of about 1,000 to 2,500
   tokens is a few percent slower.
