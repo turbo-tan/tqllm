@@ -10,18 +10,19 @@
 // TQLLM_KERNEL_TRACE_CUPTI  libcupti.so to load (default: libcupti.so of the library path; it must support the card)
 //
 // Lines: "p <command>" this process and its parents (names the ctest), "l <label>", "k <arch> <mangled kernel>" at the first
-// launch of each kernel, "? <arch>" a graph node added without a launch, whose kernel is not known, "e" the normal end. A
-// kernel recorded into a CUDA graph passes the launch call while the graph is captured, so replays need no line of their own.
+// launch of each kernel, "? <arch>" (0: not known) a kernel that a graph call adds or replaces without naming it, or a launch
+// whose card is not known, "e" the normal end. A kernel recorded into a CUDA graph passes the launch call while the graph is captured, so replays need no line of their own.
 #include <cupti_callbacks.h>
 #include <cupti_driver_cbid.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <map>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <string>
@@ -31,7 +32,6 @@ namespace {
 struct Trace {
     int fd = -1;
     std::mutex lock;
-    std::map<CUcontext, int> arch;
     std::set<std::pair<int, std::string>> seen;
     CUresult (*attribute)(int *, CUdevice_attribute, CUdevice) = nullptr;
     CUresult (*device)(CUdevice *) = nullptr;
@@ -66,18 +66,30 @@ int parent(int pid) {
     return at == std::string::npos || at + 4 > s.size() ? 0 : std::atoi(s.c_str() + at + 4);
 }
 
-int arch_of(CUcontext c) {
+int arch_of(CUcontext c) {  // 86 for sm_86; 0: not known
+    // asked each time, never kept by context: a new context can get the address of a destroyed one
     Trace & t = trace();
-    const auto it = t.arch.find(c);
-    if (it != t.arch.end()) return it->second;
     CUdevice d;
     int major = 0, minor = 0;
-    if (t.device && t.attribute && t.device(&d) == CUDA_SUCCESS) {
-        t.attribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, d);
-        t.attribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, d);
-    }
-    return t.arch[c] = major * 10 + minor;
+    if (!c || !t.device || !t.attribute || t.device(&d) != CUDA_SUCCESS ||
+        t.attribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, d) != CUDA_SUCCESS ||
+        t.attribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, d) != CUDA_SUCCESS)
+        return 0;
+    return major * 10 + minor;
 }
+
+constexpr CUpti_CallbackId LAUNCH[] = {
+    CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz,
+    CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz,
+    CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel, CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz};
+// calls that put a kernel into a graph without a launch: CUPTI documents the kernel's name for launch calls only. The general
+// ones (NodeSetParams, AddNode) also serve copies; they count as well. Needs the headers of CUDA 12.9 or newer
+constexpr CUpti_CallbackId GRAPH[] = {
+    CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode, CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode_v2,
+    CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode, CUPTI_DRIVER_TRACE_CBID_cuGraphAddNode_v2,
+    CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetParams, CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetParams_v2,
+    CUPTI_DRIVER_TRACE_CBID_cuGraphExecKernelNodeSetParams, CUPTI_DRIVER_TRACE_CBID_cuGraphExecKernelNodeSetParams_v2,
+    CUPTI_DRIVER_TRACE_CBID_cuGraphNodeSetParams, CUPTI_DRIVER_TRACE_CBID_cuGraphExecNodeSetParams};
 
 void CUPTIAPI on_launch(void *, CUpti_CallbackDomain domain, CUpti_CallbackId id, const void * data) {
     if (domain != CUPTI_CB_DOMAIN_DRIVER_API) return;
@@ -85,9 +97,8 @@ void CUPTIAPI on_launch(void *, CUpti_CallbackDomain domain, CUpti_CallbackId id
     if (d->callbackSite != CUPTI_API_ENTER) return;
     std::lock_guard<std::mutex> hold(trace().lock);
     const int arch = arch_of(d->context);
-    // CUPTI documents the name for launch calls only
-    const bool launch = id != CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode && id != CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode_v2;
-    const std::string name = launch && d->symbolName ? d->symbolName : "";
+    const bool launch = std::find(std::begin(LAUNCH), std::end(LAUNCH), id) != std::end(LAUNCH);
+    const std::string name = launch && arch && d->symbolName ? d->symbolName : "";
     if (trace().seen.emplace(arch, name).second) line(name.empty() ? '?' : 'k', std::to_string(arch) + (name.empty() ? "" : " " + name));
 }
 }  // namespace
@@ -121,17 +132,17 @@ extern "C" int InitializeInjection(void) {  // called by the driver in cuInit
         trace().device = reinterpret_cast<decltype(trace().device)>(dlsym(cuda, "cuCtxGetDevice"));
         trace().attribute = reinterpret_cast<decltype(trace().attribute)>(dlsym(cuda, "cuDeviceGetAttribute"));
     }
+    std::lock_guard<std::mutex> hold(trace().lock);
     int pid = getpid();
     for (int i = 0; i < 16 && pid > 1; ++i, pid = parent(pid)) line('p', proc(pid, "cmdline"));
     if (const char * label = std::getenv("TQLLM_KERNEL_TRACE_LABEL")) line('l', label);
-    for (CUpti_CallbackId id : {CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz,
-                                CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz,
-                                CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel, CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz,
-                                CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode, CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode_v2})
-        if (enable(1, who, CUPTI_CB_DOMAIN_DRIVER_API, id) != CUPTI_SUCCESS) {
-            std::fprintf(stderr, "kernel_trace: CUPTI callback %d not available\n", int(id));
-            line('?', "0");  // the record may miss kernels: the plan then runs this test always
-        }
+    const auto on = [&](CUpti_CallbackId id) {
+        if (enable(1, who, CUPTI_CB_DOMAIN_DRIVER_API, id) == CUPTI_SUCCESS) return;
+        std::fprintf(stderr, "kernel_trace: CUPTI callback %d not available\n", int(id));
+        line('?', "0");  // the record may miss kernels: the plan then runs this test always
+    };
+    for (CUpti_CallbackId id : LAUNCH) on(id);
+    for (CUpti_CallbackId id : GRAPH) on(id);
     std::atexit([] {
         std::lock_guard<std::mutex> hold(trace().lock);
         line('e', "");

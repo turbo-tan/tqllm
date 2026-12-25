@@ -5,11 +5,13 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DATA = ROOT / "tests" / "data" / "kernel_trace"
@@ -67,7 +69,7 @@ class Map(unittest.TestCase):
         self.assertEqual((k["attn_k"], k["merge_k"]), (["attention", "attention_long"], ["attention_long"]))
 
     def test_a_gpu_test_without_a_record_is_always_run(self):
-        self.assertEqual(self.map["archs"]["86"]["always"], ["needs_model"])
+        self.assertEqual(kt.merge([self.map])["86"]["always"], {"needs_model"})
 
     def test_a_process_nobody_knows_is_named(self):
         m = kt.collect([*runs(), trace([["/b/tqserve", "x"]], ["norm_k"])], CTEST)
@@ -75,7 +77,27 @@ class Map(unittest.TestCase):
 
     def test_a_graph_node_without_a_name_keeps_its_test_in_every_plan(self):
         m = kt.collect([trace([["/b/test-norms"]], ["norm_k"], tail="? 86\n")], CTEST)
-        self.assertIn("norms", m["archs"]["86"]["always"])
+        self.assertIn("norms", kt.merge([m])["86"]["always"])
+
+    def test_a_killed_process_is_no_complete_record(self):
+        m = kt.collect([*runs()[1:], trace([["/b/test-norms"]], ["norm_k"], tail="")], CTEST)
+        self.assertEqual(kt.merge([m])["86"]["always"], {"norms", "needs_model"})
+        killed_early = kt.collect([*runs(), trace([["/b/test-model"]], [], tail="")], CTEST)  # before its first kernel
+        self.assertEqual(kt.merge([killed_early])["86"]["always"], {"needs_model"})
+        self.assertEqual(killed_early["archs"]["86"]["unknown"], ["needs_model"])
+
+    def test_a_doubt_in_one_map_stays_in_the_joined_map(self):
+        doubt = kt.collect([trace([["/b/test-norms"]], ["norm_k"], tail="? 86\ne\n"), *runs()[1:]], CTEST)
+        for maps in ([doubt, self.map], [self.map, doubt]):
+            self.assertEqual(kt.merge(maps)["86"]["always"], {"norms", "needs_model"})
+
+    def test_a_test_that_only_one_map_knows_stays_in_the_joined_map(self):
+        more = {"tests": [*CTEST["tests"], ctest("new_test", ["/b/test-norms", "--new"], "gpu")]}
+        newer = kt.collect(runs(), more)
+        for maps in ([newer, self.map], [self.map, newer]):
+            m = kt.merge(maps)["86"]
+            self.assertEqual(m["always"], {"new_test", "needs_model"})
+            self.assertEqual(m["programs"]["test-norms"], ["new_test", "norms"])
 
     def test_a_half_written_last_line_is_no_kernel(self):
         t = kt.read_trace("p /b/test-norms\nk 86 norm_k\nk 86 nor")
@@ -115,9 +137,15 @@ class Plan(unittest.TestCase):
         p = self.plan(added=[["test-norms.dir/tests/norms.cu.o", "new_k"]])
         self.assertEqual((p["everything"], p["tests"]), ([], ["norms"]))
 
-    def test_a_benchmark_is_named_and_needs_no_test(self):
-        p = self.plan(added=[["slots-bench.dir/tests/slots_bench.cu.o", "bench_k"]])
-        self.assertEqual((p["everything"], p["tests"], p["programs"]), ([], [], ["slots-bench"]))
+    def test_a_benchmark_or_plugin_means_everything(self):  # no ctest starts it by its name: a test may load it
+        for target in ("slots-bench", "tq-example-plugin-new"):
+            self.assertTrue(self.plan(added=[[f"{target}.dir/tests/x.cu.o", "new_k"]])["everything"], target)
+
+    def test_a_model_run_without_a_complete_record_is_no_ctest(self):
+        big = trace([["/b/tqserve", "big.gguf"]], ["big_k"], label="model:Big", tail="? 86\ne\n")
+        self.maps = [kt.collect([*runs()[:4], big], CTEST)]
+        p = self.plan(changed=[[LIB, "norm_k"]])
+        self.assertEqual((p["runs"], p["always"]), (["model:Big"], ["needs_model"]))
 
     def test_library_objects_of_other_targets_are_not_a_test_program(self):
         self.assertTrue(self.plan(changed=[["tqllm-flashnext.dir/src/z.cu.o", "never_seen_k"]])["everything"])
@@ -144,26 +172,53 @@ class Plan(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "linux" and shutil.which("c++"), "needs Linux and a C++ compiler")
 class Trace(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.dir = pathlib.Path(folder.name)
+        flags = ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{DATA}"]
+        fake = str(DATA / "fake_run.cpp")
+        for args in ([str(ROOT / "tools/dev/kernel_trace.cpp"), "-fPIC", "-shared", "-o", "trace.so", "-ldl"],
+                     [fake, "-fPIC", "-shared", "-DFAKE_CUPTI", "-o", "cupti.so"],
+                     [fake, "-fPIC", "-shared", "-DFAKE_CUDA", "-Wl,-soname,libcuda.so.1", "-o", "cuda.so"],
+                     [fake, "-o", "run", "-ldl"]):
+            subprocess.run([*flags, *args], check=True, cwd=cls.dir)
+
+    def run_program(self, what, folder=True):
+        """(command, the records it wrote); the settings of a run that is being recorded for real never reach it"""
+        out = pathlib.Path(tempfile.mkdtemp(dir=self.dir))
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("TQLLM_KERNEL_TRACE", "CUDA_INJECTION64"))}
+        env |= {"TQLLM_KERNEL_TRACE_LABEL": "model:Small", "TQLLM_KERNEL_TRACE_CUPTI": str(self.dir / "cupti.so")}
+        if folder:
+            env["TQLLM_KERNEL_TRACE_DIR"] = str(out)
+        command = [str(self.dir / x) for x in ("run", "trace.so", "cupti.so", "cuda.so")] + [what]
+        subprocess.run(command, env=env, check=True, cwd=out)
+        return command, [kt.read_trace(f.read_text()) for f in out.iterdir()]
+
     def test_records_each_kernel_once_with_command_and_label(self):
-        with tempfile.TemporaryDirectory() as t:
-            d = pathlib.Path(t)
-            (d / "out").mkdir()
-            flags = ["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-I{DATA}"]
-            subprocess.run([*flags, "-fPIC", "-shared", str(ROOT / "tools/dev/kernel_trace.cpp"), "-o", str(d / "trace.so"), "-ldl"], check=True)
-            subprocess.run([*flags, "-fPIC", "-shared", "-DFAKE_CUPTI", str(DATA / "fake_run.cpp"), "-o", str(d / "cupti.so")], check=True)
-            subprocess.run([*flags, str(DATA / "fake_run.cpp"), "-o", str(d / "run"), "-ldl"], check=True)
-            env = {**os.environ, "TQLLM_KERNEL_TRACE_LABEL": "model:Small", "TQLLM_KERNEL_TRACE_CUPTI": str(d / "cupti.so")}
-            command = [str(d / "run"), str(d / "trace.so"), str(d / "cupti.so")]
-            subprocess.run(command, env=env, check=True)  # without a folder: nothing written
-            self.assertEqual(list((d / "out").iterdir()), [])
-            subprocess.run(command, env={**env, "TQLLM_KERNEL_TRACE_DIR": str(d / "out")}, check=True)
-            files = list((d / "out").glob("*.trace"))
-            self.assertEqual(len(files), 1)
-            r = kt.read_trace(files[0].read_text())
-            self.assertEqual(r["argv"][0], command)
-            self.assertEqual((r["label"], r["ended"]), ("model:Small", True))
-            self.assertEqual({k for _, k in r["kernels"]}, {"_Z5sum_kv", "_Z7scale_kv"})
-            self.assertEqual(r["unknown"], {"0"})
+        command, (r,) = self.run_program("launches")
+        self.assertEqual(r["argv"][0], command)
+        self.assertEqual((r["label"], r["ended"]), ("model:Small", True))
+        self.assertEqual((r["kernels"], r["unknown"]), ({("86", "_Z5sum_kv"), ("86", "_Z7scale_kv")}, set()))
+
+    def test_without_a_folder_nothing_is_written_also_inside_a_recorded_run(self):
+        live = self.dir / "live"
+        live.mkdir()
+        with unittest.mock.patch.dict(os.environ, {"TQLLM_KERNEL_TRACE_DIR": str(live)}):
+            self.assertEqual(self.run_program("launches", folder=False)[1], [])
+        self.assertEqual(list(live.iterdir()), [])
+
+    def test_a_graph_call_that_adds_or_replaces_a_kernel_leaves_a_doubt(self):
+        ids = dict(re.findall(r"CBID_(cuGraph\w+) = (\d+)", (DATA / "cupti_driver_cbid.h").read_text()))
+        self.assertEqual(len(ids), 10)
+        for name, number in ids.items():
+            _, (r,) = self.run_program(number)
+            self.assertEqual((r["kernels"], r["unknown"]), (set(), {"86"}), name)
+
+    def test_the_card_is_asked_each_time_and_a_failure_is_a_doubt(self):
+        _, (r,) = self.run_program("contexts")
+        self.assertEqual((r["kernels"], r["unknown"]), ({("86", "_Z5sum_kv"), ("120", "_Z5sum_kv")}, {"0"}))
 
 
 if __name__ == "__main__":

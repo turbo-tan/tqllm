@@ -18,8 +18,9 @@ before a merge or release, and no test is removed or skipped because of it. Its 
 
 - a changed, removed or moved kernel: every test and model run that launched it, by its old name;
 - no such test, a new kernel, or no map for the architecture: run everything;
-- a kernel in a test program's own source: that test; in a benchmark: named, no test;
-- tests labelled gpu that left no record (skipped, no model file, another process did the work) are always in the list.
+- a kernel in a program of its own that a ctest starts: those tests; any other program, a benchmark or plugin: run everything;
+- tests and model runs without a complete record are always in the list: a gpu test that launched nothing (skipped, no model
+  file, another process did the work), a process that was killed, graph calls that do not name their kernel.
 
 What it cannot see: a test that launches a kernel may not check its result; which path an engine takes depends on the card's
 memory, the model file and the options, so a record is one card's; changed host code (kernel_diff.py lists those objects:
@@ -30,7 +31,7 @@ import argparse, collections, json, pathlib, re, subprocess, sys
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from kernel_diff import demangle, norm, short  # noqa: E402
 
-VERSION = 1
+VERSION = 2
 
 
 def read_trace(text):
@@ -87,44 +88,43 @@ def collect(traces, ctest):
         for arch, name in t["kernels"]:
             kernels[arch][name].update(who)
             seen[arch].update(who)
-        for arch in t["unknown"]:
+        for arch in t["unknown"] if t["ended"] else {*t["unknown"], "0"}:  # killed: what it would have launched is not known
             unknown[arch].update(who)
-    archs = {}
-    for arch in sorted(kernels):
-        quiet = {n for n, x in tests.items() if x["gpu"] and n not in seen[arch]}
-        archs[arch] = {"kernels": {k: sorted(v) for k, v in sorted(kernels[arch].items())},
-                       "always": sorted(quiet | unknown[arch] | unknown["0"])}
+    archs = {arch: {"kernels": {k: sorted(v) for k, v in sorted(kernels[arch].items())}, "seen": sorted(seen[arch]),
+                    "unknown": sorted(unknown[arch] | unknown["0"])} for arch in sorted(kernels)}
     programs = collections.defaultdict(list)
     for n, x in tests.items():
         programs[x["program"]].append(n)
-    return {"kernel_tests": VERSION, "tests": sorted(tests), "programs": {k: sorted(v) for k, v in sorted(programs.items())},
+    return {"kernel_tests": VERSION, "tests": sorted(tests), "gpu": sorted(n for n, x in tests.items() if x["gpu"]), "programs": {k: sorted(v) for k, v in sorted(programs.items())},
             "archs": archs, "stray": sorted(set(stray))}
 
 
 def merge(maps):
-    """{arch: (map of that architecture, its programs, its number of tests)}; two maps of one architecture are joined"""
+    """{arch: {"kernels", "always", "programs", "tests", ...}}; maps of one architecture are joined, a doubt in one of them stays"""
     out = {}
     for m in maps:
         if m.get("kernel_tests") != VERSION:
             raise ValueError("not a kernel map of this version of the tool")
         for arch, a in m["archs"].items():
-            old = out.setdefault(arch, {"kernels": {}, "always": None, "programs": {}, "tests": set()})
+            old = out.setdefault(arch, {"kernels": {}, "programs": {}, **{k: set() for k in ("tests", "gpu", "seen", "unknown")}})
             for k, v in a["kernels"].items():
                 old["kernels"][k] = sorted({*old["kernels"].get(k, []), *v})
-            always = set(a["always"])  # one record of a test is enough
-            old["always"] = always if old["always"] is None else old["always"] & always
-            old["programs"].update(m["programs"])
-            old["tests"] |= set(m["tests"])
+            for k, v in m["programs"].items():
+                old["programs"][k] = sorted({*old["programs"].get(k, []), *v})
+            for k, v in (("tests", m["tests"]), ("gpu", m["gpu"]), ("seen", a["seen"]), ("unknown", a["unknown"])):
+                old[k].update(v)
+    for x in out.values():
+        x["always"] = (x["gpu"] - x["seen"]) | x["unknown"]
     return out
 
 
 def plan(diff, maps):
-    """{arch: {"everything": [reasons], "tests": [...], "runs": [...], "always": [...], "programs": [...], "total": n}}"""
+    """{arch: {"everything": [reasons], "tests": [...], "runs": [...], "always": [...], "total": n}}"""
     known, out = merge(maps), {}
     for arch, r in diff["archs"].items():
         work = [(o, k, "changed") for o, k in r["changed"]] + [(o, k, "removed") for o, k in r["removed"]]
         work += [(old[0], old[1], "moved") for old, _ in r["moved"]] + [(o, k, "new") for o, k in r["added"]]
-        row = {"everything": [], "tests": set(), "programs": set(), "always": [], "runs": [], "total": 0}
+        row = {"everything": [], "tests": set(), "always": [], "runs": [], "total": 0}
         out[arch] = row
         if not work:
             continue
@@ -136,20 +136,16 @@ def plan(diff, maps):
         row["always"] = sorted(m["always"])
         for obj, kernel, what in work:
             target = re.match(r"(?:.*/)?([^/]+)\.dir/", obj)
-            own = target and not target[1].startswith("tqllm")
             hits = set(m["kernels"].get(kernel, [])) if what != "new" else set()
-            if own:  # compiled into one program only
+            if target:  # compiled into a program that a ctest starts by its name; a library or plugin is never one
                 hits |= set(m["programs"].get(target[1], []))
-                if not hits:
-                    row["programs"].add(target[1])
-                    continue
             if not hits:
                 row["everything"].append(f"{what} kernel without a known test: {kernel} ({obj})")
             row["tests"] |= hits
     for row in out.values():
-        row["runs"] = sorted(t[4:] for t in row["tests"] if t.startswith("run:"))
+        row["runs"] = sorted(t[4:] for t in {*row["tests"], *row["always"]} if t.startswith("run:"))
         row["tests"] = sorted(t for t in row["tests"] if not t.startswith("run:"))
-        row["programs"] = sorted(row["programs"])
+        row["always"] = [t for t in row["always"] if not t.startswith("run:")]
     return out
 
 
@@ -172,22 +168,21 @@ def report(result, diff, limit=12):
             if r["tests"]:
                 print(f"  start with the {len(r['tests'])} tests known to run the others: ctest -R '{pattern(r['tests'])}'")
             continue
-        if not (r["tests"] or r["runs"] or r["programs"]):
+        if not (r["tests"] or r["runs"] or r["always"]):
             print(f"sm_{arch}: no kernel changed, nothing to run for the kernels")
             continue
         both = sorted({*r["tests"], *r["always"]})
-        print(f"sm_{arch}: {len(r['tests'])} tests run the changed kernels, {len(set(r['always']) - set(r['tests']))} more left no record"
+        print(f"sm_{arch}: {len(r['tests'])} tests run the changed kernels, {len(set(r['always']) - set(r['tests']))} more have no complete record"
               f" (of {r['total']})")
         if both:
             print(f"  ctest --test-dir build -R '{pattern(both)}' --output-on-failure")
         for x in r["runs"]:
             print(f"  model run: {x}")
-        for x in r["programs"]:
-            print(f"  no test, a program with its own kernels: {x}")
     host = diff.get("host", {})
     n = sum(len(host.get(c, [])) for c in ("changed", "added", "removed"))
     if n:
         print(f"host code differs in {n} objects: this plan does not cover it (docs/ARCHITECTURE.md, tests per engine)")
+    print("Not covered: PTX code, cuBLAS, what a test checks, and paths that only another card, model file or option takes.")
     print("The full suite still runs every evening and before a merge or release.")
 
 
@@ -215,7 +210,7 @@ def main(argv=None):
             pathlib.Path(a.output).write_text(json.dumps(m, indent=0) + "\n")
             for arch, x in m["archs"].items():
                 print(f"sm_{arch}: {len(x['kernels'])} kernels, run by {len({t for v in x['kernels'].values() for t in v})} tests and"
-                      f" model runs; {len(x['always'])} gpu tests without a complete record")
+                      f" model runs; {len({*m['gpu']} - {*x['seen']} | {*x['unknown']})} tests or runs without a complete record")
             for x in m["stray"]:
                 print(f"note: a process that belongs to no ctest and has no label: {x[:150]}")
             return 0
