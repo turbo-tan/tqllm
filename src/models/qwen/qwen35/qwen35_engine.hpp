@@ -168,7 +168,7 @@ public:
             memlog("calibrate");
             // several slots: each keeps its own conversation; on by default there (owner 11-18: race in the competitor's
             // setup, cache on; GB10 32K x 8 shared prefix read nothing again without --prompt-cache on)
-            pc_on = opt.prompt_cache_set ? opt.prompt_cache : (slots > 1 || kv_cmp);
+            pc_on = opt.prompt_cache_set ? opt.prompt_cache : (slots > 1 || cmp_fits);
             if (slots > 1 && !fmt_target) throw std::runtime_error("multiple slots need a quantized GGUF model (verify path)");
             parked.resize(size_t(slots));
             for (int s = 1; s < slots; ++s) {  // allocate slot s in the members, then park it; slot 0 stays active
@@ -337,6 +337,7 @@ private:
     static constexpr int kRing = 256, kCmpBlock = 8192, kCmpWindow = 16384;  // window: newest positions kept exact (device mode)
     uint32_t kv_end = 0;  // end of the positions written so far (device-resident compaction)
     bool kv_cmp = false;
+    bool cmp_fits = false;  // compaction could run on this K/V, wanted or not (the prompt cache default follows it)
     int cmp_layer = -1, ring_used = 0, ring_end = 0;  // the ring is written at position % kRing; newest row before ring_end
     std::vector<int> cmp_r;  // per attention layer; the middle ones lose most to compaction and keep twice the rows
     tqllm::CompactedPrefix cmp;

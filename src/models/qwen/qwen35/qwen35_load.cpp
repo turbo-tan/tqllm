@@ -567,8 +567,11 @@ void Qwen35Engine::alloc_seq_state() {
         // staged (old KV in host memory) or device-resident (all KV on the GPU: old blocks compacted in place,
         // attention reads stand-ins + the exact positions after them)
         const bool cmp_dev = !host && nslots == 1;
-        kv_cmp = (kv_staged || cmp_dev) && opt.kv_compact > 0 && kvf->compact_ok();
-        if (opt.kv_compact > 0 && !kv_cmp)
+        cmp_fits = (kv_staged || cmp_dev) && opt.kv_compact > 0 && kvf->compact_ok();
+        kv_cmp = cmp_fits && (opt.kv_compact_idle || opt.kv_compact_turn);
+        if (cmp_fits && !kv_cmp)
+            std::fprintf(stderr, "tqllm: --kv-compact: no compaction between requests with --peer, so no memory is taken for it\n");
+        if (opt.kv_compact > 0 && !cmp_fits)
             std::fprintf(stderr, "tqllm: --kv-compact needs one slot (all KV on the GPU or the staged host tail) and tq3 or tcq3/tcq2 KV; off\n");
         const int64_t cmp_span = kv_staged ? host : std::max<int64_t>(0, int64_t(context_) - kCmpWindow);
         if (kv_cmp) {

@@ -1871,6 +1871,7 @@ void Qwen35Engine::restore_kept(StateBlob & b, bool take_state) {
     const size_t kr = size_t(kv_row_bytes(true)) * snap, vr = size_t(kv_row_bytes(false)) * snap;
     const auto * h = static_cast<const char *>(b.parts[0].data.get());
     if (pend_k) set_pending(0);
+    if (kv_cmp) cmp_reset();  // the stand-ins belong to the conversation that leaves
     qsa.plan.unkeyed(0);  // token keys are not parked: the resumed rows stay dense
     for (size_t a = 0; a < key_cache.size(); ++a) {
         if (!key_cache[a].p) continue;
