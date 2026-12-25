@@ -10,7 +10,7 @@
 //   h(v) = (v & 0x8FFF8FFF) ^ 0x3B603B60 (two FP16);  (weight 2p, weight 2p + 1) = FP16x2 h(z) + h(z2) (round to nearest)
 // times the FP16 scale of the weight's 640-group (5 blocks). The encoder is a tail-biting Viterbi search (BlockLDLQ).
 //
-// 512-weight groups (types 334-337, fnt_g512.cu): the same per 512 weights (4 blocks), no group-mixed variant.
+// 512- and 768-weight groups (fnt_g512.cu, fnt_g768.cu): the same per 4 or 6 blocks, no group-mixed variant.
 //
 // Device layout (fnt.cpp load): streams [rows][cols / 128][KB * 8 bytes] and scales [rows][cols / group] FP16.
 // The matrix stays in the plain basis for the engine (basis() == Plain): every kernel rotates its input itself, per
@@ -40,9 +40,9 @@ namespace {
 void check(const TrellisCall & k) {
     const Trellis & t = k.t;
     const bool code = (t.kb >= 2 && t.kb <= 7 && !(t.mix && t.kb < 4) && (t.group == 640 || (t.group == 512 && !t.mix))) ||
-                      (t.kb == 8 && t.group == 512 && !t.mix) ||
+                      (t.kb == 8 && t.group == 512 && !t.mix) || (t.kb >= 2 && t.kb <= 5 && t.group == 768 && !t.mix) ||
                       ((t.kb == 4 || t.kb == 6 || t.kb == 8) && t.group == 128 && !t.mix);  // TQT2 / TQT3 / TQT 128-groups
-    const bool slots = t.slots() && t.group == 512 && !t.mix && (t.stride || t.at) && t.stride % 16 == 0;
+    const bool slots = t.slots() && (t.group == 512 || t.group == 768) && !t.mix && (t.stride || t.at) && t.stride % 16 == 0;
     if (!(code || slots) || !k.w || (!k.sc && !slots) || (k.op != TrellisOp::DequantRot && !k.x) || !k.y || k.rows <= 0 || k.cols <= 0 || k.cols % t.group)
         throw std::invalid_argument("trellis: invalid pointer, code or shape");
     if ((k.op == TrellisOp::MatvecBf16Pair || k.op == TrellisOp::DedupPair || k.op == TrellisOp::MatvecBf16PairSwiglu) && (!k.wb || (!k.scb && !slots) || (k.op != TrellisOp::MatvecBf16PairSwiglu && !k.yb)))
@@ -52,9 +52,10 @@ void check(const TrellisCall & k) {
 }
 void run(const TrellisCall & k) {
     check(k);
-    if (k.t.slots()) trellis_run_slots(k);
+    if (k.t.slots()) k.t.group == 768 ? trellis_run_slots768(k) : trellis_run_slots(k);
     else if (k.t.group == 640) trellis_run_g640(k);
     else if (k.t.group == 512) trellis_run_g512(k);
+    else if (k.t.group == 768) trellis_run_g768(k);
     else trellis_run_tqt(k);
 }
 TrellisCall call(TrellisOp op, Trellis t, const void * w, const __half * sc, const __half * x, void * y, int rows, int cols, cudaStream_t s) {

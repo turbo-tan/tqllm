@@ -1,5 +1,5 @@
 #pragma once
-// Shared trellis device primitives for FNT (640 / 512 / kX) and TQT experts (fnt_kernels.cuh, volta_trellis.cuh).
+// Shared trellis device primitives for FNT (640 / 512 / 768 / kX) and TQT experts (fnt_kernels.cuh, volta_trellis.cuh).
 #include "fnt_slots.hpp"
 #include "common.cuh"
 #include "tqt_decode.cuh"
@@ -42,9 +42,10 @@ template <int KB_, int NB_, int WIN> struct Code {
 };
 template <int KB> using FntCode = Code<KB, 5, 16>;
 template <int KB> using Fnt512Code = Code<KB, 4, 16>;
-// FNT over 512-weight groups at the rate each expert's slot names (fnt_slots.hpp): decoded by Fnt512Code<k> of that slot.
-// The group is common to every k; KB only sets the launch bound (an odd rate's).
-struct FntAnyRate : Fnt512Code<7> { static constexpr bool kAnyRate = true; };
+template <int KB> using Fnt768Code = Code<KB, 6, 16>;
+// FNT at the rate each expert's slot names (fnt_slots.hpp): decoded by Code<k, NB> of that slot. The group is common to
+// every k; KB only sets the launch bound (an odd rate's).
+template <int NB> struct FntAnyRate : Code<7, NB, 16> { static constexpr bool kAnyRate = true; };
 using TqtCode  = Code<8, 1, 18>;
 using Tqt3Code = Code<6, 1, 18>;
 using Tqt2Code = Code<4, 1, 16>;
@@ -186,18 +187,25 @@ struct SlotBank {
     }
 };
 template <class C> using BankOf = std::conditional_t<C::kAnyRate, SlotBank, StackBank>;
-// f(code) with the code of a slot's rate k; false: no such rate
-template <class F> __device__ __forceinline__ bool with_rate(uint32_t k, F && f) {
+// f(code) with the code of a slot's rate k over NB blocks a scale; false: no such rate (fnt_slot_max_k)
+template <int NB> constexpr int kSlotMaxK = tqllm::fnt_slot_max_k(NB * 128);
+template <int NB, class F> __device__ __forceinline__ bool with_rate(uint32_t k, F && f) {
     switch (k) {
-        case 2: f(Fnt512Code<2>{}); return true;
-        case 3: f(Fnt512Code<3>{}); return true;
-        case 4: f(Fnt512Code<4>{}); return true;
-        case 5: f(Fnt512Code<5>{}); return true;
-        case 6: f(Fnt512Code<6>{}); return true;
-        case 7: f(Fnt512Code<7>{}); return true;
-        case 8: f(Fnt512Code<8>{}); return true;
-        default: return false;
+        case 2: f(Code<2, NB, 16>{}); return true;
+        case 3: f(Code<3, NB, 16>{}); return true;
+        case 4: f(Code<4, NB, 16>{}); return true;
+        case 5: f(Code<5, NB, 16>{}); return true;
+        default: break;
     }
+    if constexpr (kSlotMaxK<NB> > 5) {
+        switch (k) {
+            case 6: f(Code<6, NB, 16>{}); return true;
+            case 7: f(Code<7, NB, 16>{}); return true;
+            case 8: f(Code<8, NB, 16>{}); return true;
+            default: break;
+        }
+    }
+    return false;
 }
 template <class C> __device__ __forceinline__ StackBank slot_planes(const tqllm::FntSlot * s, int rows, int cols) {
     const uint32_t * w = reinterpret_cast<const uint32_t *>(s + 1);
@@ -209,7 +217,7 @@ template <class C, bool PAIR, class F>
 __device__ __forceinline__ bool with_experts(const BankOf<C> & a, const BankOf<C> & b, int e, int rows, int cols, F && f) {
     if constexpr (C::kAnyRate) {
         const tqllm::FntSlot * sa = a.slot(e), * sb = PAIR ? b.slot(e) : sa;
-        return sa->k == sb->k && with_rate(sa->k, [&](auto code) {
+        return sa->k == sb->k && with_rate<C::NB>(sa->k, [&](auto code) {
             using K = decltype(code);
             f(code, slot_planes<K>(sa, rows, cols), slot_planes<K>(sb, rows, cols), int64_t(0));
         });

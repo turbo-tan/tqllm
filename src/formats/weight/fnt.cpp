@@ -13,7 +13,7 @@ namespace tqllm::formats {
 namespace {
 // FNT-k / FNT-kX (docs/reference/formats.md "FNT"; GGUF types 330-333 / 338-341 + tqllm.fnt.code = "fnt-c2w16-v1"): per 640 weights an FP16
 // scale + 5 tail-biting trellis streams of k * 8 bytes (128 weights each); types 334-337 (k = 8: 342): per 512 weights a scale + 4 streams.
-// k = 2 / 3: types 343 / 344 (512 weights) and 345 / 346 (640).
+// k = 2 / 3: types 343 / 344 (512 weights) and 345 / 346 (640). Types 380-383 (k = 2 .. 5): per 768 weights a scale + 6 streams.
 // Split at load into streams [rows][cols / 128][k * 8 B] and scales [rows][cols / group], so a row range is a matrix of its
 // own (expert slots: row_bytes / aux_row_bytes).
 // Plain basis for the engine: the kernels rotate their inputs (fnt.cu).
@@ -139,34 +139,38 @@ struct Fnt final : FntExperts {
 // Expert slots that carry their own rate (fnt_slots.hpp): the experts of a layer stored at different rates in one bank.
 // The payload is the slot itself; Mat::layout is the bank's slot size, Mat::meta the device offsets of slots of their own size.
 struct FntSlots final : FntExperts {
-    const char * name() const override { return "FNT slots"; }
+    explicit FntSlots(int group) : group_(group), type_(group == 768 ? GGML_FNT_SLOTS768 : GGML_FNT_SLOTS) {}
+    const char * name() const override { return group_ == 768 ? "FNT/768 slots" : "FNT slots"; }
     tqllm_cuda::Trellis code(const Mat & a, const Mat & b) const override {
         if (!a.meta != !b.meta || (!a.meta && a.layout != b.layout)) throw std::invalid_argument("FNT slots: gate and up banks differ in layout");
-        tqllm_cuda::Trellis t{0, 512, false};
+        tqllm_cuda::Trellis t{0, group_, false};
         t.stride = a.layout; t.at = static_cast<const uint64_t *>(a.meta); t.at_b = static_cast<const uint64_t *>(b.meta);
         return t;
     }
     bool expert_slot_layout(uint32_t type, int rows, int cols, size_t bytes, size_t & slot) const override {
-        if (type != GGML_FNT_SLOTS || rows <= 0 || cols <= 0 || cols % 512 || bytes % 16 || bytes > UINT32_MAX || bytes < fnt_slot_bytes(rows, cols, 2)) return false;
+        if (type != type_ || rows <= 0 || cols <= 0 || cols % group_ || bytes % 16 || bytes > UINT32_MAX || bytes < fnt_slot_bytes(rows, cols, 2, group_)) return false;
         slot = bytes;
         return true;
     }
-    void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols) const override { (void) fnt_slot_header(slot, bytes, rows, cols); }
-    bool expert_layout_supported(uint8_t k) const override { return k >= 2 && k <= 8; }
-    size_t expert_layout_bytes(int rows, int cols, uint8_t k) const override { return expert_layout_supported(k) ? fnt_slot_bytes(rows, cols, k) : 0; }
+    void validate_expert_slot(const char * slot, size_t bytes, int rows, int cols) const override { (void) fnt_slot_header(slot, bytes, rows, cols, group_); }
+    bool expert_layout_supported(uint8_t k) const override { return k >= 2 && k <= fnt_slot_max_k(group_); }
+    size_t expert_layout_bytes(int rows, int cols, uint8_t k) const override { return expert_layout_supported(k) ? fnt_slot_bytes(rows, cols, k, group_) : 0; }
     Mat load(const std::vector<char> & raw, int rows, int cols, const Upload & up, cudaStream_t) const override {
-        (void) fnt_slot_header(raw.data(), raw.size(), rows, cols);
+        (void) fnt_slot_header(raw.data(), raw.size(), rows, cols, group_);
         const void * p = up(raw.data(), raw.size());
-        return {p, GGML_FNT_SLOTS, rows, cols, nullptr, this, nullptr, uint32_t(raw.size())};
+        return {p, type_, rows, cols, nullptr, this, nullptr, uint32_t(raw.size())};
     }
     bool has_load_into() const override { return true; }
     bool load_into(const char * raw, size_t raw_bytes, int rows, int cols, void * dst, size_t dst_bytes, void *, size_t aux_bytes, Mat & out) const override {
         if (!raw || !dst || aux_bytes || dst_bytes < raw_bytes) return false;
-        (void) fnt_slot_header(raw, raw_bytes, rows, cols);
+        (void) fnt_slot_header(raw, raw_bytes, rows, cols, group_);
         std::memcpy(dst, raw, raw_bytes);
-        out = {dst, GGML_FNT_SLOTS, rows, cols, nullptr, this, nullptr, uint32_t(dst_bytes)};
+        out = {dst, type_, rows, cols, nullptr, this, nullptr, uint32_t(dst_bytes)};
         return true;
     }
+  private:
+    int group_;
+    uint32_t type_;
 };
 }  // namespace
 void register_fnt() {
@@ -174,6 +178,8 @@ void register_fnt() {
     for (uint32_t t = GGML_FNT4X; t <= GGML_FNT7X; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
     for (uint32_t t = GGML_FNT4G512; t <= GGML_FNT7G512; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
     for (uint32_t t = GGML_FNT8G512; t <= GGML_FNT3; ++t) register_weight_format(t, std::make_unique<Fnt>(t));  // FNT8/512, FNT2 and FNT3
-    register_weight_format(GGML_FNT_SLOTS, std::make_unique<FntSlots>());
+    for (uint32_t t = GGML_FNT2G768; t <= GGML_FNT5G768; ++t) register_weight_format(t, std::make_unique<Fnt>(t));
+    register_weight_format(GGML_FNT_SLOTS, std::make_unique<FntSlots>(512));
+    register_weight_format(GGML_FNT_SLOTS768, std::make_unique<FntSlots>(768));
 }
 }  // namespace tqllm::formats

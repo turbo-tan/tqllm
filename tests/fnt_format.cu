@@ -5,7 +5,8 @@
 //  - expert_matvec agrees with a double oracle (rotated FP16 inputs) and the plain-basis double product within FP error;
 //  - dedup, grouped (prefill) and the plain matvec give the bits of expert_matvec per column; invalid ids give NaN;
 //  - the same for FNT-kX (types 338-341: the 5 blocks of each 640-group mixed by a 5-point Hartley transform);
-//  - the same for 512-weight groups (types 334-337, 342 for k = 8, 343 / 344 for k = 2 / 3: a scale per 4 blocks; Qwen4 MoE rows of 2048 and 512).
+//  - the same for 512-weight groups (types 334-337, 342 for k = 8, 343 / 344 for k = 2 / 3: a scale per 4 blocks; Qwen4 MoE rows of 2048 and 512);
+//  - the same for 768-weight groups (types 380-383: a scale per 6 blocks; NemoChonk's up matrices, 4096 rows of 768).
 // Each run prints an FNV-1a hash of every kernel output, so the 640-group bits can be compared across builds.
 #include "weight_format.hpp"
 #include "device_caps.hpp"
@@ -88,7 +89,7 @@ static void mix5(float * v) {  // v [5][128] in place
     std::memcpy(v, o, sizeof(o));
 }
 static void rot_group(const __half * x, __half * o, bool mix, int nb = 5) {  // one group of an input row in the kernels' basis, FP16
-    float v[640];
+    float v[768];
     for (int b = 0; b < nb; ++b) rot_f(x + b * 128, v + b * 128);
     if (mix) mix5(v);
     for (int i = 0; i < nb * 128; ++i) o[i] = __float2half_rn(v[i]);
@@ -109,7 +110,7 @@ static void run(int kb, int rows, int cols, int n, bool per_expert, bool mix = f
     const bool tqt = kb == 8 && G != 512;  // kb 8 with G 512 is FNT8 (type 342)
     if (tqt) G = 128;
     const int experts = 3, topk = 2, nb = G / 128;
-    const uint32_t type = tqt ? uint32_t(GGML_TQT) : kb < 4 ? (G == 512 ? GGML_FNT2G512 : GGML_FNT2) + uint32_t(kb - 2)
+    const uint32_t type = tqt ? uint32_t(GGML_TQT) : G == 768 ? GGML_FNT2G768 + uint32_t(kb - 2) : kb < 4 ? (G == 512 ? GGML_FNT2G512 : GGML_FNT2) + uint32_t(kb - 2)
                         : G == 512 && kb == 8 ? uint32_t(GGML_FNT8G512) : (mix ? GGML_FNT4X : G == 512 ? GGML_FNT4G512 : GGML_FNT4) + uint32_t(kb - 4);
     const auto * fmt = expert_weight_format(type);
     require(fmt && fmt->has_expert_matvec() && fmt->has_expert_dedup() && fmt->basis() == Basis::Plain, "FNT format missing");
@@ -413,6 +414,13 @@ int main() {
         }
         run(8, 512, 2048, 60, false, false, 512);  // k = 8: > 32-token prefill chunks, split path
         run(8, 2048, 512, 40, true, false, 512);
+        for (int kb = 2; kb <= 5; ++kb) {  // 768-weight groups: one group a row (one k-part), then two and four (2 and 4 k-parts)
+            run(kb, 130, 768, 2, true, false, 768);
+            run(kb, 70, 1536, 3, false, false, 768);
+            run(kb, 40, 3072, 3, false, false, 768);
+            run(kb, 4096, 768, 1, false, false, 768);
+            run(kb, 640, 768, 60, false, false, 768);  // > 32 tokens per expert: 48 KB of staged inputs a block
+        }
         // TQT experts (type 306, kb 8, a scale per 128): Qwen4-35B-A3B shapes, then 5 and 20 blocks (Flash-Next widths)
         run(8, 70, 2048, 3, false);
         run(8, 70, 2048, 5, false);

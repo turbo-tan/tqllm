@@ -563,7 +563,7 @@ public:
     uint32_t expert_type(int layer, int proj) const {
         const auto name = "blk." + std::to_string(layer) + "." + expert_suffixes[proj];
         const auto & t = file(name).file().tensors.at(name);
-        return t.rate_groups ? uint32_t(GGML_FNT_SLOTS) : uint32_t(t.type);
+        return t.rate_groups ? fnt_slots_type(t.type) : uint32_t(t.type);
     }
     // A dense matrix in the plain basis this engine projects in: a rotated format's plain view (its kernels rotate the inputs).
     static const WeightFormat * dense_format(uint32_t type) {

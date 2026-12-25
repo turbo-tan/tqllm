@@ -114,11 +114,12 @@ inline int expert_tile_bpb(const WeightFormat * f) { return f ? tqllm_cuda::tile
 // stack's widest rate, built from its stored bytes `raw`.
 inline ExpertPayload rate_group_payload(const GgufTensor & t, int id, GgufBytes raw) {
     const uint32_t type = gguf_expert_type(t, uint64_t(id)), widest = t.rate_groups->parts.front().type;
-    packed_detail::need(fnt_slot_type(type) && fnt_slot_type(widest), "rate groups: no slot for experts of GGUF type " + std::to_string(type));
+    const uint32_t bank = fnt_slots_type(type);
+    packed_detail::need(bank && bank == fnt_slots_type(widest), "rate groups: no slot for experts of GGUF type " + std::to_string(type));
     const int rows = int(t.ne[1]), cols = int(t.ne[0]);
     auto slot = std::make_shared<const std::vector<char>>(
-        fnt_slot(raw.data, raw.size, type, rows, cols, fnt_slot_bytes(rows, cols, gguf_fnt_kb(widest))));
-    return {GGML_FNT_SLOTS, {slot->data(), slot->size()}, slot};
+        fnt_slot(raw.data, raw.size, type, rows, cols, fnt_slot_bytes(rows, cols, gguf_fnt_kb(widest), gguf_fnt_group(widest))));
+    return {bank, {slot->data(), slot->size()}, slot};
 }
 
 // Slots of the experts' own size for a layer whose three stacks all have rate groups (`at_once`, `block`: SizedSlots). Before the
@@ -131,7 +132,7 @@ inline void size_rate_group_slots(MixedExpertCache & cache, int layer, const std
         auto k = std::make_shared<std::vector<uint8_t>>(experts);
         for (size_t e = 0; e < experts; ++e) {
             (*k)[e] = uint8_t(gguf_fnt_kb(gguf_expert_type(*t[p], e)));
-            size[e][p] = uint32_t(fnt_slot_bytes(int(t[p]->ne[1]), int(t[p]->ne[0]), (*k)[e]));
+            size[e][p] = uint32_t(fnt_slot_bytes(int(t[p]->ne[1]), int(t[p]->ne[0]), (*k)[e], gguf_fnt_group(gguf_expert_type(*t[p], e))));
         }
         cache.set_expert_layouts(layer, int(p), std::move(k));
     }
