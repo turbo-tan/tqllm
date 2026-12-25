@@ -117,23 +117,29 @@ void FlashNextEngine::remember_copy(SlotState & sl) {
 }
 tqllm::Dflash2Drafter::EmbedFn FlashNextEngine::dfl_embed() {
     return [this](const std::vector<uint32_t> & toks, __nv_bfloat16 * out, cudaStream_t s) {
+        if (toks.empty()) return;
         const size_t H = size_t(f_.cp->config.hidden);
-        if (const uint8_t * tbl = f_.cp->gpu_embd_q5k()) {
-            static int * h_ids = nullptr;
-            static size_t h_cap = 0;
-            static std::unique_ptr<Device<int>> d_ids;
-            if (h_cap < toks.size()) {
-                if (h_ids) ck(cudaFreeHost(h_ids));
-                ck(cudaMallocHost(reinterpret_cast<void **>(&h_ids), toks.size() * sizeof(int)));
-                h_cap = toks.size();
+        if (const uint8_t * tbl = f_.cp->gpu_embd()) {
+            if (!f_.dfl_ids_h2d_done) ck(cudaEventCreateWithFlags(&f_.dfl_ids_h2d_done, cudaEventDisableTiming));
+            if (!f_.dfl_ids_kern_done) ck(cudaEventCreateWithFlags(&f_.dfl_ids_kern_done, cudaEventDisableTiming));
+            ck(cudaEventSynchronize(f_.dfl_ids_h2d_done));
+            if (f_.dfl_h_ids_cap < toks.size()) {
+                if (f_.dfl_h_ids) { ck(cudaFreeHost(f_.dfl_h_ids)); f_.dfl_h_ids = nullptr; f_.dfl_h_ids_cap = 0; }
+                ck(cudaMallocHost(reinterpret_cast<void **>(&f_.dfl_h_ids), toks.size() * sizeof(int)));
+                f_.dfl_h_ids_cap = toks.size();
             }
-            if (!d_ids || d_ids->count < toks.size()) {
-                PersistentAlloc keep;
-                d_ids = std::make_unique<Device<int>>(toks.size());
+            if (f_.dfl_d_ids_cap < toks.size()) {
+                ck(cudaEventSynchronize(f_.dfl_ids_kern_done));
+                if (f_.dfl_d_ids) { ck(cudaFree(f_.dfl_d_ids)); f_.dfl_d_ids = nullptr; f_.dfl_d_ids_cap = 0; }
+                ck(cudaMalloc(reinterpret_cast<void **>(&f_.dfl_d_ids), toks.size() * sizeof(int)));
+                f_.dfl_d_ids_cap = toks.size();
             }
-            for (size_t i = 0; i < toks.size(); ++i) h_ids[i] = int(toks[i]);
-            ck(cudaMemcpyAsync(d_ids->p, h_ids, toks.size() * sizeof(int), cudaMemcpyHostToDevice, s));
-            tqllm_cuda::fn_gather_q5k_rows_bf16(tbl, d_ids->p, out, int(H), int(toks.size()), f_.cp->gpu_embd_vocab(), s);
+            for (size_t i = 0; i < toks.size(); ++i) f_.dfl_h_ids[i] = int(toks[i]);
+            ck(cudaStreamWaitEvent(s, f_.dfl_ids_kern_done, 0));
+            ck(cudaMemcpyAsync(f_.dfl_d_ids, f_.dfl_h_ids, toks.size() * sizeof(int), cudaMemcpyHostToDevice, s));
+            ck(cudaEventRecord(f_.dfl_ids_h2d_done, s));
+            tqllm_cuda::fn_gather_embd_rows_bf16(f_.cp->gpu_embd_type(), tbl, f_.dfl_d_ids, out, int(H), int(toks.size()), f_.cp->gpu_embd_vocab(), s);
+            ck(cudaEventRecord(f_.dfl_ids_kern_done, s));
             return;
         }
         static std::map<const void *, std::pair<uint32_t, std::unique_ptr<Device<__nv_bfloat16>>>> mask_cache;

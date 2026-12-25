@@ -3,6 +3,11 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### New
+- **Qwen4-35B / Flash-Next (NVIDIA): generalized GPU token embedding (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`BF16`/`F16`) and zero-copy GPU PLE (`IQ4_NL`/`Q4_0`/`Q8_0`/`BF16`/`F16`) gathers plus early-exit MTP graph gating.** Generalizes `fn_gather_embd_rows`, `fn_gather_ple`, and `fn_mtp_embed_hnorm_cat` across all common GGUF embedding and per-layer token embedding formats (`0` spills and `0 B` stack frame across `sm_75`, `sm_86`, `sm_120`, with 2-byte aligned loads and lane-0 broadcast PLE hashing), adds `cudaHostRegisterReadOnly` zero-copy PLE mapping guarded by a cgroup/unevictable-aware host-RAM headroom gate (`ple_gpu_pin_fits`, `20 GiB` discrete / `32 GiB` unified or copy reserve) and RAII atomic commit in `fn_checkpoint_gpu_tables.hpp`, wires GPU `token_embd` and `PLE` through single-sequence decode, prefill, `DFlash2` embed, `step_multi`, and `mtp_batch_multi`, and gates the fixed-length unrolled `mtp_draft_chain_graph` on `draft_tau <= 0` so `draft_tau > 0` uses per-step captured `mtp_batch_graph` with true early exit. Same-session 2-order crossed live A/B on 1x RTX 3090 (`Qwen4-35B-A3B-TQX_M`, `256/256` resident, `21.8 GB` PLE, native MTP, `--context 65536 --no-auto-draft`, greedy `T=0`, `24/24` identical outputs): `--np 1` 5-prompt decode `277.79 -> 284.99 tok/s` mean (`+2.59%`, median `+2.62%`: code `+2.62%`, math `+2.87%`, json `+2.85%`, prose `+2.44%`, 4K `+1.93%`, short/4K prefill `-3.7%` to `-6.3%`, `+424 MiB` VRAM for Q6_K `token_embd`), `--np 2` concurrent decode `351.28 -> 359.78 tok/s` median (`+2.42%`, mean `+2.47%`), and `19.3K`-token prefill `5,336.2 -> 5,545.7 tok/s` (`+3.93%`, `-136.7 ms`) with cached QSA+MTP decode `258.82 -> 264.45 tok/s` median (`+2.18%`, mean `+2.23%`). All GPU embedding, PLE, full-step, MTP, and multi-sequence outputs are bit-identical (`memcmp == 0`) to the host-gather path.
+
 ## 3.8.0 (2026-12-25)
 
 ### New

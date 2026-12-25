@@ -1435,7 +1435,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         f_.cp->rt.qsa_block = block;
         f_.cp->rt.sub_req = (!f_.cp->run.small_card && !f_.cp->run.tune.sub_set && all_res && free_now() >= (size_t(32) << 30))
             ? std::min(chunk, 4096) : block;
-        if (!(checkpoint.gpu_embd_q5k() && m->gpu_ple_active() && cur_imgs.empty()))
+        if (!(m->gpu_prefill_prep_active() && cur_imgs.empty()))
             m->prepare_next(std::vector<int>(ids.begin() + P0, ids.begin() + chunk_end(P0, rows)));
         if (T > chunk && (borrow_all || clear_mtp_for_resident || plan.release > 0) && f_.mtp_cache) {
             f_.mtp_cache->clear(); ++f_.cp->rt.bank_epoch;  // kept MTP graphs hold the old bank's pointers
@@ -1587,7 +1587,7 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         g_arena_overflow.reset();
         stamp("KV + arena ready");
         mem_note("prefill arena ready");
-        S().model_->keep_embeddings = kv_inline && P <= 262144 && (host_res || T >= kLayerMajorChunkMin) && (!checkpoint.gpu_embd_q5k() || !cur_imgs.empty());
+        S().model_->keep_embeddings = kv_inline && P <= 262144 && (host_res || T >= kLayerMajorChunkMin) && (!checkpoint.gpu_embd() || !cur_imgs.empty());
         S().model_->prompt_emb.clear();  // indexed by position
         if (S().model_->keep_embeddings) S().model_->prompt_emb.alloc(size_t(P) * size_t(c.hidden));
         if (two_rank_single_slot) {

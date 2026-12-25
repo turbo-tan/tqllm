@@ -28,6 +28,16 @@ struct FnServe {
     std::vector<std::string> ggufs; std::string mtp, experts, draft_vocab, hot_map_path, cold_store_path;
     std::string dflash;  // manifest dflash=: the DFlash2 drafter GGUF (one sequence drafts with it; several use MTP)
     std::unique_ptr<tqllm::Dflash2Drafter> drafter; std::unique_ptr<Device<__nv_bfloat16>> dfl_feat; size_t dfl_feat_rows = 0;
+    int * dfl_h_ids = nullptr; size_t dfl_h_ids_cap = 0;
+    int * dfl_d_ids = nullptr; size_t dfl_d_ids_cap = 0;
+    cudaEvent_t dfl_ids_h2d_done = nullptr, dfl_ids_kern_done = nullptr;
+    void release_dfl_ids() noexcept {
+        if (dfl_ids_kern_done) { (void) cudaEventSynchronize(dfl_ids_kern_done); (void) cudaEventDestroy(dfl_ids_kern_done); dfl_ids_kern_done = nullptr; }
+        if (dfl_ids_h2d_done) { (void) cudaEventSynchronize(dfl_ids_h2d_done); (void) cudaEventDestroy(dfl_ids_h2d_done); dfl_ids_h2d_done = nullptr; }
+        if (dfl_d_ids) { (void) cudaFree(dfl_d_ids); dfl_d_ids = nullptr; dfl_d_ids_cap = 0; }
+        if (dfl_h_ids) { (void) cudaFreeHost(dfl_h_ids); dfl_h_ids = nullptr; dfl_h_ids_cap = 0; }
+    }
+    ~FnServe() { release_dfl_ids(); }
     std::string layer_slots;  // manifest layer_slots=: per-layer expert slots when no experts file carries a .slots plan
     std::string loop_adapter; int loop_passes = 0; float loop_cd_omega = -1.f; bool self_spec = false;
     std::unique_ptr<ColdExpertStore> cold_store;

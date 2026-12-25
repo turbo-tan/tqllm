@@ -107,12 +107,18 @@ static std::vector<char> make_quant_bytes(uint32_t type, size_t elems, std::mt19
             std::memcpy(p, &small_d, 2);
             std::memcpy(p + 2, &small_m, 2);
             for (size_t j = 4; j < 16; ++j) p[j] = char(p[j] & 0x0F);
+        } else if (type == tqllm::GGML_Q6_K) {
+            std::memcpy(p + 208, &small_d, 2);
+            for (size_t j = 192; j < 208; ++j) p[j] = char((int(uint8_t(p[j])) & 0x0F) - 8);
+        } else if (type == tqllm::GGML_Q8_0 || type == tqllm::GGML_Q4_0 || type == tqllm::GGML_IQ4_NL) {
+            std::memcpy(p, &small_d, 2);
         }
     }
     return raw;
 }
 
-static void write_tiny_qwen4exp_gguf(const std::string & path, bool qsa_tc_shape = false) {
+static void write_tiny_qwen4exp_gguf(const std::string & path, bool qsa_tc_shape = false,
+                                     uint32_t embd_type = tqllm::GGML_Q5_K, uint32_t ple_type = tqllm::GGML_BF16) {
     constexpr uint32_t H = 256, HC = 2, HCLR = 16, EXP = 4, TOPK = 2, EFF = 256, SFF = 256;
     const uint32_t AH = qsa_tc_shape ? 8 : 4, AKVH = 1, AD = qsa_tc_shape ? 256 : 128, ROPY = 64;
     constexpr uint32_t KH = 1, VH = 2, SD = 128, CK = 4;
@@ -131,8 +137,11 @@ static void write_tiny_qwen4exp_gguf(const std::string & path, bool qsa_tc_shape
         ts.push_back({n, ty, {c0, c1, c2}, std::move(d)});
     };
 
-    add2("token_embd.weight", tqllm::GGML_Q5_K, H, VOC, make_quant_bytes(tqllm::GGML_Q5_K, size_t(H) * VOC, rng));
-    add2("per_layer_token_embd.weight", tqllm::GGML_BF16, H, 16, make_bf16_pattern(size_t(H) * 16, rng, 0.05f));
+    auto make_table = [&](uint32_t ty, size_t elems) {
+        return ty == tqllm::GGML_BF16 ? make_bf16_pattern(elems, rng, 0.05f) : make_quant_bytes(ty, elems, rng);
+    };
+    add2("token_embd.weight", embd_type, H, VOC, make_table(embd_type, size_t(H) * VOC));
+    add2("per_layer_token_embd.weight", ple_type, H, 16, make_table(ple_type, size_t(H) * 16));
     add1("output_hc_norm.weight", tqllm::GGML_F32, H * HC, make_f32_bytes(H * HC, 1.f));
     add2("output_hc_down.weight", tqllm::GGML_BF16, H * HC, HCLR, make_bf16_pattern(size_t(H) * HC * HCLR, rng, 0.02f));
     add2("output_hc_up.weight", tqllm::GGML_BF16, HCLR, H * HC, make_bf16_pattern(size_t(HCLR) * H * HC, rng, 0.02f));
@@ -531,7 +540,7 @@ struct TinyModelFixture {
     std::unique_ptr<MixedExpertCache> trunk_cache;
     std::unique_ptr<MixedExpertCache> mtp_cache;
 
-    TinyModelFixture(const std::string & gguf_path, int kv_cap) {
+    TinyModelFixture(const std::string & gguf_path, int kv_cap, bool enable_gpu_embd = true, bool enable_gpu_ple = false) {
         char prog[] = "test-qwen4exp-graph-oom";
         char unused[] = "-";
         std::string path_copy = gguf_path;
@@ -541,7 +550,11 @@ struct TinyModelFixture {
         cp->run.draft_tau = 0.5f;
         cp->rt.kv_capacity = kv_cap;
         cp->rt.kv_capacity_full = kv_cap;
-        cp->prepare_gpu_embd();
+        if (enable_gpu_embd) cp->prepare_gpu_embd();
+        if (enable_gpu_ple) {
+            (void) cp->file("per_layer_token_embd.weight").warm_tensor("per_layer_token_embd.weight", 2);
+            cp->prepare_gpu_ple();
+        }
         const auto & c = cp->config;
         trunk_cache = std::make_unique<MixedExpertCache>(
             c.layers, c.experts, c.hidden, c.expert_ff, c.experts, size_t(64) << 20,
@@ -956,6 +969,115 @@ static void test_epoch_invalidation_and_keep_request_graphs(const std::string & 
     hooks = tqllm::flashnext::GraphTestHooks{};
 }
 
+// End-to-end DecodeModel bit-exact parity for Q6_K token_embd + Q8_0 PLE on GPU (step, full-step graph,
+// mtp_batch, mtp_draft_chain_graph, step_multi, mtp_batch_multi) against pure host-gather reference.
+static void test_gpu_embd_ple_decode_model_parity(const std::string & gguf_path) {
+    TinyModelFixture gpu_fix(gguf_path, 4096, /*enable_gpu_embd=*/true, /*enable_gpu_ple=*/true);
+    TinyModelFixture ref_fix(gguf_path, 4096, /*enable_gpu_embd=*/false, /*enable_gpu_ple=*/false);
+    check(gpu_fix.cp->gpu_embd() != nullptr && gpu_fix.cp->gpu_embd_type() == tqllm::GGML_Q6_K,
+          "gpu embd+ple parity: Q6_K token_embd active on GPU");
+    check(gpu_fix.cp->gpu_ple() != nullptr && gpu_fix.cp->gpu_ple_type() == tqllm::GGML_Q8_0,
+          "gpu embd+ple parity: Q8_0 PLE mapped to GPU");
+    check(ref_fix.cp->gpu_embd() == nullptr && ref_fix.cp->gpu_ple() == nullptr,
+          "gpu embd+ple parity: host reference has GPU embd and PLE disabled");
+
+    auto & hooks = tqllm::flashnext::graph_test_hooks();
+    hooks = tqllm::flashnext::GraphTestHooks{};
+    hooks.force_layer_graphs = true;
+
+    DecodeModel gm(*gpu_fix.cp, gpu_fix.fx, *gpu_fix.trunk_cache, 512);
+    gm.mtp_experts = gpu_fix.mtp_cache.get();
+    DecodeModel rm(*ref_fix.cp, ref_fix.fx, *ref_fix.trunk_cache, 512);
+    rm.mtp_experts = ref_fix.mtp_cache.get();
+    rm.full_graphs.set_disabled(true);
+    rm.mtp_graphs.set_disabled(true);
+
+    auto bits_eq = [](const std::vector<float> & a, const std::vector<float> & b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+
+    // Prefill + eager/captured decode n=1 & verify n=4.
+    // Read gm output before calling rm.step() because both DecodeModels share the thread's bump arena (g_arena).
+    {
+        const auto gv = gm.step({1, 2, 3, 4})->get();
+        const auto rv = rm.step({1, 2, 3, 4})->get();
+        check(bits_eq(gv, rv), "gpu embd+ple parity: prefill n=4 bit-identical");
+    }
+    gm.set_spec(true);
+    rm.set_spec(true);
+    for (int i = 0; i < 3; ++i) {
+        const auto gv = gm.step({5 + i})->get();
+        const auto rv = rm.step({5 + i})->get();
+        check(bits_eq(gv, rv),
+              "gpu embd+ple parity: decode n=1 step " + std::to_string(i) + " bit-identical");
+    }
+    for (int i = 0; i < 3; ++i) {
+        const auto gv = gm.step({10 + i, 11 + i, 12 + i, 13 + i})->get();
+        const auto rv = rm.step({10 + i, 11 + i, 12 + i, 13 + i})->get();
+        check(bits_eq(gv, rv),
+              "gpu embd+ple parity: verify n=4 step " + std::to_string(i) + " bit-identical");
+    }
+    check(gm.full_graphs.exec_count() >= 2, "gpu embd+ple parity: captured full-step graphs for n=1 and n=4");
+
+    // MTP batch + warmup / capture / replay of mtp_draft_chain_graph (tau == 0) and early-exit mtp_batch_graph (tau > 0).
+    gpu_fix.cp->run.draft_tau = 0.f;
+    ref_fix.cp->run.draft_tau = 0.f;
+    for (int r = 0; r < 3; ++r) {
+        const std::vector<int> mtoks = {1 + r, 2 + r, 3 + r, 4 + r};
+        const int gt0 = gm.mtp_batch(mtoks, gm.res_keep->p);
+        const auto g_drafts = gm.mtp_drafts(gt0, 3);
+        const int rt0 = rm.mtp_batch(mtoks, rm.res_keep->p);
+        const auto r_drafts = rm.mtp_drafts(rt0, 3);
+        cudaDeviceSynchronize();
+        check(gt0 == rt0, "gpu embd+ple parity: mtp_batch round " + std::to_string(r) + " bit-identical");
+        check(g_drafts == r_drafts,
+              "gpu embd+ple parity: mtp_drafts round " + std::to_string(r) + " matches host eager chain");
+    }
+    check(gm.mtp_graphs.chain_exec_count() >= 1,
+          "gpu embd+ple parity: captured and replayed mtp_draft_chain_graph");
+    {
+        const size_t chain_before = gm.mtp_graphs.chain_exec_count();
+        gpu_fix.cp->run.draft_tau = 0.88f;
+        ref_fix.cp->run.draft_tau = 0.88f;
+        const int gt_tau = gm.mtp_batch({4, 5, 6, 7}, gm.res_keep->p);
+        const float g_conf_tau = gm.draft_conf;
+        const auto gd_tau = gm.mtp_drafts(gt_tau, 4);
+        const int rt_tau = rm.mtp_batch({4, 5, 6, 7}, rm.res_keep->p);
+        const float r_conf_tau = rm.draft_conf;
+        const auto rd_tau = rm.mtp_drafts(rt_tau, 4);
+        cudaDeviceSynchronize();
+        check(gt_tau == rt_tau && std::memcmp(&g_conf_tau, &r_conf_tau, sizeof(float)) == 0 &&
+              gd_tau == rd_tau && gm.mtp_graphs.chain_exec_count() == chain_before,
+              "gpu embd+ple parity: draft_tau > 0 skips unrolled chain graph and matches host early-exit + conf");
+        gpu_fix.cp->run.draft_tau = 0.f;
+        ref_fix.cp->run.draft_tau = 0.f;
+    }
+
+    // Batched multi-sequence step_multi + mtp_batch_multi bit-exact parity.
+    DecodeModel gm2(*gpu_fix.cp, gpu_fix.fx, *gpu_fix.trunk_cache, 512);
+    gm2.mtp_experts = gpu_fix.mtp_cache.get();
+    DecodeModel rm2(*ref_fix.cp, ref_fix.fx, *ref_fix.trunk_cache, 512);
+    rm2.mtp_experts = ref_fix.mtp_cache.get();
+    (void) gm2.step({2, 4, 6, 8});
+    (void) rm2.step({2, 4, 6, 8});
+    gm2.set_spec(true);
+    rm2.set_spec(true);
+    cudaDeviceSynchronize();
+    for (int i = 0; i < 3; ++i) {
+        const std::vector<std::vector<int>> btoks = {{20 + i, 21 + i}, {30 + i, 31 + i}};
+        const auto gv = gm.step_multi({&gm, &gm2}, btoks)->get();
+        const auto rv = rm.step_multi({&rm, &rm2}, btoks)->get();
+        check(bits_eq(gv, rv),
+              "gpu embd+ple parity: step_multi round " + std::to_string(i) + " bit-identical");
+        const auto g_mt = gm.mtp_batch_multi({&gm, &gm2}, btoks, {gm.res_keep->p, gm2.res_keep->p});
+        const auto r_mt = rm.mtp_batch_multi({&rm, &rm2}, btoks, {rm.res_keep->p, rm2.res_keep->p});
+        cudaDeviceSynchronize();
+        check(g_mt == r_mt, "gpu embd+ple parity: mtp_batch_multi round " + std::to_string(i) + " bit-identical");
+    }
+    check(cudaGetLastError() == cudaSuccess, "gpu embd+ple parity: no sticky CUDA error");
+    hooks = tqllm::flashnext::GraphTestHooks{};
+}
+
 }  // namespace
 
 int main() {
@@ -1012,6 +1134,12 @@ int main() {
     write_tiny_qwen4exp_gguf(qsa_gguf, true);
     test_graph_buckets_and_lru(qsa_gguf);
     test_epoch_invalidation_and_keep_request_graphs(gguf_path);
+
+    const std::string q6_q8_gguf =
+        (std::filesystem::temp_directory_path() / ("tqllm-graph-q6q8-" + std::to_string(getpid()) + ".gguf")).string();
+    FileCleanup q6_q8_cleanup{q6_q8_gguf};
+    write_tiny_qwen4exp_gguf(q6_q8_gguf, false, tqllm::GGML_Q6_K, tqllm::GGML_Q8_0);
+    test_gpu_embd_ple_decode_model_parity(q6_q8_gguf);
 
     std::printf("qwen4exp-graph-oom: %s (%d failures)\n", g_failures ? "FAIL" : "PASS", g_failures);
     return g_failures ? 1 : 0;

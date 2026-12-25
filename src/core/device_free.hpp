@@ -54,13 +54,13 @@ inline size_t host_ram_bytes() {
 }
 // What a cgroup with limit `limit_text` (memory.max) and usage `stat_text` (memory.stat) can still give this process:
 // the limit less what reclaim cannot free: anon, shmem (CUDA pinned host memory is shmem: a tqserve OOM-killed in a 64 GB
-// scope held 64.4 GB of shmem-rss and 2.3 GB anon), kernel and socket memory; the rest of the file cache is reclaimable. SIZE_MAX with no limit. /proc/meminfo's MemAvailable is the whole machine's figure: a server in
+// scope held 64.4 GB of shmem-rss and 2.3 GB anon), kernel, socket, and unevictable (pinned file-backed mappings) memory; the rest of the file cache is reclaimable. SIZE_MAX with no limit. /proc/meminfo's MemAvailable is the whole machine's figure: a server in
 // a 64 GB scope on a 125 GB box saw 110 GB "available" and sized its pinned host buffers from that.
 inline size_t cgroup_available(const std::string & limit_text, const std::string & stat_text) {
     const size_t limit = host_ram_limit(SIZE_MAX, limit_text);
     if (limit == SIZE_MAX || limit >= (size_t(1) << 62)) return SIZE_MAX;
     size_t held = 0;
-    for (const char * key : {"anon ", "shmem ", "kernel ", "sock "}) {
+    for (const char * key : {"anon ", "shmem ", "kernel ", "sock ", "unevictable "}) {
         for (size_t at = 0; (at = stat_text.find(key, at)) != std::string::npos; at += 1) {
             if (at == 0 || stat_text[at - 1] == '\n') { try { held += size_t(std::stoull(stat_text.substr(at + std::char_traits<char>::length(key)))); } catch (...) {} break; }
         }
