@@ -11,14 +11,13 @@ ENGINE = Path(__file__).resolve().parents[1] / "src" / "engine"
 
 NOT_FORWARDED = {
     "set_step_graphs": "a switch for tests of one-GPU engines; both ways give the same bits, so no rank has to follow",
-    "spec_prefill_begin": "has_chunked_prefill() is false on a split engine",
-    "spec_prefill_step": "has_chunked_prefill() is false on a split engine",
+    "chunked_prefill": "a split engine reads the whole prompt in spec_begin",
     "spec_cut": "only engines without a layer split end an answer early",
     "share_kept": "kept prompts are not shared between slots on a split engine: false, the prompt is read again",
     "prefill_ahead": "false: nothing is read ahead",
     "conversation_states": "conversation states live on one GPU",
     "readouts": "readouts are refused on a split engine",
-    "weight_view": "a rank holds only its own layers",
+    "weight_views": "a rank holds only its own layers",
 }
 
 

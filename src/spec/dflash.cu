@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 #include "dflash_kernels.cuh"
+#include "common_kernels.cuh"
 #include "gumbel.hpp"
 
 #include <math_constants.h>
@@ -958,24 +959,6 @@ __global__ void dfl_swiglu_k(const __nv_bfloat16 * gu, int F, __nv_bfloat16 * ac
     const float a = __bfloat162float(gu[int64_t(tkn) * 2 * F + f]), u = __bfloat162float(gu[int64_t(tkn) * 2 * F + F + f]);
     act[int64_t(tkn) * F + f] = __float2bfloat16_rn(a / (1.f + expf(-a)) * u);
 }
-__global__ void dfl_residual_v8_k(uint4 * __restrict__ x, const uint4 * __restrict__ y, int n8) {
-    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
-    if (i >= n8) return;
-    const uint4 ux = __ldg(x + i), uy = __ldg(y + i);
-    const __nv_bfloat16 * bx = reinterpret_cast<const __nv_bfloat16 *>(&ux);
-    const __nv_bfloat16 * by = reinterpret_cast<const __nv_bfloat16 *>(&uy);
-    uint4 uo{};
-    __nv_bfloat16 * bo = reinterpret_cast<__nv_bfloat16 *>(&uo);
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        bo[j] = __float2bfloat16_rn(__bfloat162float(bx[j]) + __bfloat162float(by[j]));
-    }
-    x[i] = uo;
-}
-__global__ void dfl_residual_k(__nv_bfloat16 * x, const __nv_bfloat16 * y, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + __bfloat162float(y[i]));
-}
 __global__ void dfl_gather_multi_v8_k(const __nv_bfloat16 * const * src_ptrs, const int * doff, const int * dn,
                                       __nv_bfloat16 * dst, int width) {
     const int a = int(blockIdx.z), tkn = int(blockIdx.y);
@@ -1073,13 +1056,7 @@ void dflash_swiglu(const __nv_bfloat16 * gu, int n, int F, __nv_bfloat16 * act, 
     dfl_swiglu_k<<<dim3((F + 255) / 256, n), 256, 0, s>>>(gu, F, act);
 }
 void dflash_residual(__nv_bfloat16 * x, const __nv_bfloat16 * y, int n, cudaStream_t s) {
-    if ((n & 7) == 0 && (reinterpret_cast<uintptr_t>(x) & 15) == 0 && (reinterpret_cast<uintptr_t>(y) & 15) == 0) {
-        const int n8 = n >> 3;
-        dfl_residual_v8_k<<<unsigned((n8 + 255) / 256), 256, 0, s>>>(
-            reinterpret_cast<uint4 *>(x), reinterpret_cast<const uint4 *>(y), n8);
-        return;
-    }
-    dfl_residual_k<<<(n + 255) / 256, 256, 0, s>>>(x, y, n);
+    tqllm_cuda::common::residual_add_bf16(x, y, int64_t(n), s);
 }
 void dflash_gather_multi(const __nv_bfloat16 * const * src_ptrs, const int * doff, const int * dn,
                          __nv_bfloat16 * dst, int width, int max_n, int S, cudaStream_t s) {

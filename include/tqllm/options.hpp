@@ -33,6 +33,8 @@ struct EngineOptions {
                            // stand-ins R times smaller that the GPU reads directly (approximate; staged + tq3 KV only)
     bool kv_compact_turn = false;  // --kv-compact-at idle|turn: turn compacts after each request's prefill, fitted on its
                                    // queries (the question), at the cost of that time before the first token
+    bool kv_compact_idle = true;  // set by the server, no flag: false with --peer, where conversation states move between
+                                  // boxes and a restored one must not meet another conversation's stand-ins
     int prefill_int8 = -1;  // --prefill-int8 on|off: prefill GEMMs in int8 (per-row x per-token scales) default on RTX 30 / 40 / 50, opt-in elsewhere (sm_80+)
     int prefill_fp8 = -1;  // --prefill-fp8 on|off: prefill GEMMs in FP8 (E4M3, per-row x per-token scales); default on GB10 (validated), opt-in on other sm_89+ GPUs
     bool prompt_cache = false;  // --prompt-cache on|off: each slot keeps its conversation's cache and prefills only the

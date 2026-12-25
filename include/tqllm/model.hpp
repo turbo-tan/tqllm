@@ -69,9 +69,6 @@ public:
     // Multi-slot: select_slot makes a slot active for the calls that follow (set_sampling included).
     int slots() const;
     uint32_t context() const;  // positions per slot (the memory fit may have halved the requested context)
-    // TqCache compaction (--kv-compact): work waiting for an idle moment; one step compacts one old block (~0.3 s)
-    bool kv_idle_pending() const;
-    bool kv_idle_step();
     bool has_drafter() const;  // a DFlash2 drafter is loaded (-md)
     bool native_mtp() const;   // --mtp: the model's own MTP head drafts
     bool adaptive_depth() const;   // depth 0 to spec_begin: the engine picks each step's drafts
@@ -122,7 +119,7 @@ public:
     std::unique_ptr<StateBlob> export_state_for(const std::vector<uint32_t> & prompt, const std::string & entity);
     std::string adopt_state(StateBlob blob);
     void release_state(uint64_t conv);
-    // while idle: true when background engine work (incremental expert preload / refills) is waiting
+    // while idle: true when background engine work (expert preload / refills, --kv-compact) is waiting
     bool idle_pending() const;
     // while idle: run one bounded slice of background work (called when idle so request latency stays bounded)
     void drain_idle();

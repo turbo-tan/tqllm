@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -379,6 +380,19 @@ int main() {
         const bool ok = got == 1000;
         std::printf("%-12s exact got %u want 1000  %s\n", "argmax", got, ok ? "OK" : "FAIL");
         failures += !ok;
+        std::vector<float> neginf(513, -std::numeric_limits<float>::infinity());
+        auto * dn = dev(neginf);
+        tqllm_cuda::argmax(dn, int(neginf.size()), di, s);
+        const auto got_inf = host(di, 1)[0];
+        neginf[0] = std::numeric_limits<float>::quiet_NaN();
+        auto * dnan = dev(neginf);
+        tqllm_cuda::argmax(dnan, int(neginf.size()), di, s);
+        const auto got_nan_inf = host(di, 1)[0];
+        const bool ok_inf = (got_inf == 0u) && (got_nan_inf == 1u);
+        std::printf("%-12s -inf/NaN got (%u,%u) want (0,1)  %s\n", "argmax_inf", got_inf, got_nan_inf, ok_inf ? "OK" : "FAIL");
+        failures += !ok_inf;
+        cudaFree(dn);
+        cudaFree(dnan);
     }
     for (const int P : {0, 333, 2500}) {  // prefill attention (head_dim 256, 6 heads per KV head) vs FP32 CPU, causal
         const int n = P > 1000 ? 640 : 200, ah = 24, akv = 4, D = 256, keys = P + n, grp = ah / akv;

@@ -234,7 +234,7 @@ int dump_ref_mode(const std::string & model_path, const std::string & tok_path, 
         if (start > 0 && !model.prefill_state(std::vector<uint32_t>(ids.begin() + size_t(c) * L, ids.begin() + size_t(c) * L + start), 0))
             throw std::runtime_error("--tail needs a model with chunked prefill");
         int compacted = 0;  // --kv-compact: what an idle server would compact before the next request
-        for (; model.kv_idle_pending(); ++compacted) model.kv_idle_step();
+        for (; kld_engine().kv_compact > 0 && model.idle_pending(); ++compacted) model.drain_idle();
         if (compacted) std::printf("chunk %2d: %d blocks compacted before scoring\n", c, compacted);
         for (int pos = start; pos < L - 1; pos += B) {
             const int n = std::min(B, L - 1 - pos);
