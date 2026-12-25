@@ -297,6 +297,10 @@ flags:
     kind: debug
     default: "0.75"
     doc: "Softmax sharpness multiplier for Gumbel-coupled DFlash2 draft trees on sampled requests"
+  - name: TQFN_KEEP_MTP_WITH_DFLASH
+    kind: debug
+    default: "0"
+    doc: "1: keep the MTP expert bank loaded alongside DFlash2 under --drafter auto on full-resident Ampere+ GPUs"
   - name: TQFN_COPY_MIN
     kind: debug
     default: "6"

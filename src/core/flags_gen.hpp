@@ -76,6 +76,7 @@ inline constexpr Flag ALL[] = {
     {"TQFN_DFL_TREE_BUDGET", Kind::Debug, "7", "Draft node budget (1..15) for DFlash2 tree verification (total verify tokens = budget + 1)", ""},
     {"TQFN_DFL_TREE_COUPLED", Kind::Debug, "1", "0 / 1: 1 (default) = Gumbel-coupled DFlash2 draft trees for sampled requests; 0 = greedy trees", ""},
     {"TQFN_DFL_TREE_SHARP", Kind::Debug, "0.75", "Softmax sharpness multiplier for Gumbel-coupled DFlash2 draft trees on sampled requests", ""},
+    {"TQFN_KEEP_MTP_WITH_DFLASH", Kind::Debug, "0", "1: keep the MTP expert bank loaded alongside DFlash2 under --drafter auto on full-resident Ampere+ GPUs", ""},
     {"TQFN_COPY_MIN", Kind::Debug, "6", "Minimum copy-draft suffix match length (0 = off) to override DFlash2 tree with a linear copy chain", ""},
     {"TQFN_DRAFT_VOCAB", Kind::User, "-", "FILE: the MTP draft vocabulary (overrides the manifest's draft_vocab)", ""},
     {"TQFN_GPU_PLE", Kind::Debug, "1", "1 / 0: map per-layer token embeddings into device-readable pinned host memory when enough host RAM is free", ""},

@@ -792,6 +792,15 @@ FlashNextEngine::FlashNextEngine(const std::string & manifest, uint32_t context,
         std::fprintf(stderr, "tqllm: DFlash2 drafter %s: block %d, target layers %d..%d, %.0f MB%s\n", f.dflash.c_str(), f.drafter->block(),
                      f.drafter->target_layers().front(), f.drafter->target_layers().back(), f.drafter->device_bytes() / 1048576.0,
                      dmap ? (" (shortlist " + std::to_string(dvocab) + ")").c_str() : "");
+        // On full-resident Ampere+ single-slot text servers (--drafter auto), Gumbel-coupled DFlash2 trees
+        // outperform MTP on sampled requests too; drop the unused MTP expert bank to save ~432 MiB VRAM and avoid
+        // bank borrowing on long prompts (partial-resident cards, Volta small cards, and --mmproj keep MTP).
+        if (f.mtp_cache && slots_.size() == 1 && pre_resident && !volta_small && !options.has_mmproj &&
+            tqllm::has_mma_m16n8() && !std::getenv("TQFN_KEEP_MTP_WITH_DFLASH")) {
+            f.mtp_cache.reset();
+            if (f.mtp_packed) { ck(cudaFreeHost(f.mtp_packed)); f.mtp_packed = nullptr; }
+            std::fprintf(stderr, "tqllm: --drafter auto: full-resident GPU uses coupled DFlash2 for greedy and sampled requests (MTP bank skipped)\n");
+        }
     } else if (!f.dflash.empty()) {
         const char * reason = tqllm::flashnext::dflash_skip_reason(
             int(slots_.size()), true, bool(f.mtp_cache), pre_resident, f.slots_auto,
