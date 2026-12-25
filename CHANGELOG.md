@@ -3,6 +3,11 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
+## Unreleased
+
+### New
+- **Muse-Glimmer-1.5 (NVIDIA): direct indirect-picks QSA decode attention without K/V gather copies.** Replaces the per-step `qsa_gather_rows` K/V copy scratch (`-20 to -66 MiB` VRAM) and per-row serial `rows=1` launches in `MuseEngine::qsa_attend()` with a single batched indirect-picks `attention_hd128_gated_quant(..., picks, pick_width, row_mask)` dispatch across `sm_80+` Tensor Core, `sm_70` Volta Tensor Core, and scalar BF16/quantized backends (all 9 `(k_bits, v_bits)` pairs and all 4 `PrepOut` modes), using L2-friendly `(chunk_rows * q_blocks, n_splits, n_head_kv)` grid ordering and hoisted `row_picks` loads (`0` spills on `sm_86`/`sm_75`/`sm_120`). Also fixes a shared-memory WAR synchronization hazard in quantized `tree_tile` attention and a shift-UB guard in mixed dense/sparse tree splitting. Same-session 2-order crossed live A/B on 1x RTX 3090 (`Muse-Glimmer-1.5-30B-TQ_XS-QSA` + `assistant-Q4_0` DFlash2, `--qsa-from 4096 --np 1 --prompt-cache on`, 6 timed 192-tok turns per config, `42/42` bit-identical greedy outputs): `13K` BF16 tree `112.75 -> 119.56 tok/s` (`+6.03%` med / `+6.98%` mean, `-64 MiB`), `13K` BF16 chain `96.63 -> 103.76 tok/s` (`+7.38%` med, `-66 MiB`), `13K` Q8 tree `93.94 -> 101.24 tok/s` (`+7.77%` med, `-36 MiB`), `13K` Q4 tree `106.53 -> 113.94 tok/s` (`+6.96%` med, `-20 MiB`), `13K` BF16 no-draft `46.81 -> 46.90 tok/s` (`+0.18%`, `-64 MiB`), `96K` Q4 tree `98.03 -> 103.42 tok/s` (`+5.49%` med / `+6.76%` mean, `-20 MiB`), and `96K` BF16 tree `99.07 -> 104.79 tok/s` (`+5.77%` med / `+7.58%` mean, `-66 MiB`). Outputs are bit-identical (`memcmp == 0`) to the prior gathered QSA path across every KV precision, `PrepOut` mode, and CUDA Graph capture/replay.
+
 ## 3.8.0 (2026-12-25)
 
 ### New
