@@ -195,7 +195,7 @@ inline bool apply(Engine & e, Reader & r, bool & recoverable) {
 }  // namespace lockstep
 
 // Rank 0 wraps its engine: each state-changing call goes to rank 1 first. Rank 1 wraps its engine too and runs follow().
-class LockstepEngine final : public Engine, public LoraAdapters {
+class LockstepEngine final : public Engine, private LoraAdapters {  // reached through lora() only: null without adapters
 public:
     LockstepEngine(std::unique_ptr<Engine> inner, std::shared_ptr<ByteChannel> ch, int rank)
         : e_(std::move(inner)), ch_(std::move(ch)), rank_(rank) {

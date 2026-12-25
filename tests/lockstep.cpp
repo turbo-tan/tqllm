@@ -134,13 +134,14 @@ int main() {
     r0.set_penalties(1.1f, 0.2f);
     r0.set_ignore_eos(true);
     r0.set_continuation(2);
+    static_assert(!std::is_convertible_v<tqllm::LockstepEngine *, tqllm::LoraAdapters *>, "adapters only through lora()");
     l0->has_lora = false;
     check(!r0.lora(), "a split engine without adapters says so");
     l0->has_lora = true;
-    check(r0.lora() && r0.lora_count() == 2, "adapters of a split engine are counted");
-    r0.set_lora({0.5f, 0.f});
+    check(r0.lora() && r0.lora()->lora_count() == 2, "adapters of a split engine are counted");
+    r0.lora()->set_lora({0.5f, 0.f});
     bool lora_threw = false;
-    try { r0.set_lora({1.f}); } catch (const std::invalid_argument &) { lora_threw = true; }
+    try { r0.lora()->set_lora({1.f}); } catch (const std::invalid_argument &) { lora_threw = true; }
     check(lora_threw, "a wrong number of LoRA scales is refused, the link stays up");
     check(r0.kernels() == "test-kernels", "kernel names of a split engine");
     const tqllm::EngineMemory mem = r0.memory_report();
