@@ -120,6 +120,16 @@ int main(int argc, char ** argv) {
             std::printf("dense %-8s %-5s", s.name, t.name);
             for (int n : {1, 4, 6, 8}) { int i = 0; std::printf("  n=%d %7.1f us", n, us_per_call(iters, [&] { const Mat & m = ms[size_t(i++ % 16)]; m.fmt->matvec_f32(m, x, y, n, nullptr); })); }
             std::printf("\n");
+            const WeightFormat * f = weight_format(t.type)->expert_format();
+            if (!f || !f->has_matvec_f32_rot()) continue;
+            for (Mat & m : ms) m.fmt = f;
+            __half * xr = static_cast<__half *>(mem.put(xh.data(), xh.size() * 2));
+            for (const bool rot : {false, true}) {
+                std::printf("dense %-8s %-5s", s.name, rot ? "x-rot" : "x-row");  // the expert view: rotated once / one read per row
+                for (int n : {1, 4, 6, 8}) { int i = 0; std::printf("  n=%d %7.1f us", n, us_per_call(iters, [&] { const Mat & m = ms[size_t(i++ % 16)];
+                    if (rot) { f->rot128_rows(x, xr, n, s.cols, nullptr); f->matvec_f32_rot(m, xr, y, n, nullptr); } else f->matvec_f32(m, x, y, n, nullptr); })); }
+                std::printf("\n");
+            }
         }
     return 0;
 }

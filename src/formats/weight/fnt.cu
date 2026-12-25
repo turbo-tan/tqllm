@@ -111,6 +111,12 @@ void fnt_matvec_f32(Trellis t, const void * w, const __half * sc, const __half *
     k.gy = unsigned(n);
     run(k);
 }
+void fnt_matvec_f32_rot(Trellis t, const void * w, const __half * sc, const __half * xr, float * y, int rows, int cols, int n, cudaStream_t s) {
+    if (n <= 0 || n > 65535) throw std::invalid_argument("FNT: invalid column count");
+    auto k = call(TrellisOp::MatvecF32Rot, t, w, sc, xr, y, rows, cols, s);
+    k.pre_rotated = true; k.gy = unsigned(n);
+    run(k);
+}
 void fnt_expert_dedup(Trellis t, const void * w, const __half * sc, const __half * x, __nv_bfloat16 * y, int rows, int cols,
                       const int * dmap, int groups, cudaStream_t s) {
     if (!dmap || groups <= 0 || groups > 65535) throw std::invalid_argument("FNT: invalid dedup map");

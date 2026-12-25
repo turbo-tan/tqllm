@@ -102,6 +102,9 @@ struct WeightFormat {
     // y[n][rows] = W x[n] for n <= max_matvec_cols(); x in basis().
     virtual void matvec(const Mat &, const __half * x, __nv_bfloat16 * y, int n, cudaStream_t) const = 0;
     virtual void matvec_f32(const Mat &, const __half * x, float * y, int n, cudaStream_t) const;
+    // matvec_f32 (the same bits) on rot128_rows(x): the weights are read once per launch, not once per row of x
+    virtual bool has_matvec_f32_rot() const { return false; }
+    virtual void matvec_f32_rot(const Mat &, const __half * /*xr*/, float * /*y*/, int /*n*/, cudaStream_t) const {}
     // Grouped T=1 FP32 matvec over `groups` contiguous slices of `rows_per_group` rows (m.rows == groups * rows_per_group),
     // with per-group input x[g * m.cols] and slice index group_ids[g]; bitwise identical to per-slice matvec_f32(..., 1, s).
     // Returns false without launching when format, geometry, alignment, or device capability is unsupported.

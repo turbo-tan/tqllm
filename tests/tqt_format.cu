@@ -487,6 +487,40 @@ int main(int argc, char ** argv) {
                     check(rel_rms < 1e-5, tag + "Volta MMA vs SIMT, columns=" + std::to_string(nc), rel_rms);
                 }
             }
+            // the expert view as a dense matrix (Qwen4 MoE): all rows of x in one launch give the bits of one launch per row, and
+            // those agree with the CPU decoder
+            const auto * ef = fmt->expert_format();
+            check(ef->has_matvec_f32_rot() == tqllm::has_mma_m16n8(), tag + "expert view: one weight read for several rows of x");
+            if (ef->has_matvec_f32_rot()) {
+                const tqllm::Mat em = ef->load(raw, R, K, up, nullptr);
+                auto * dr = dalloc<__half>(size_t(NC) * K);
+                ef->rot128_rows(dx, dr, NC, K, nullptr);
+                std::vector<float> want;
+                for (int n = 0; n < NC; ++n) {
+                    ef->matvec_f32(em, dx + size_t(n) * K, y1, 1, nullptr);
+                    const auto one = host(y1, size_t(R));
+                    want.insert(want.end(), one.begin(), one.end());
+                }
+                double e2 = 0, r2 = 0;
+                for (int n = 0; n < NC; ++n)
+                    for (int r = 0; r < R; ++r) {
+                        double d = 0;
+                        for (int c = 0; c < K; ++c) d += double(ref[size_t(r) * K + c]) * __half2float(x[size_t(n) * K + c]);
+                        const double e = want[size_t(n) * R + r] - d;
+                        e2 += e * e, r2 += d * d;
+                    }
+                // its inputs are rotated and rounded to FP16 once: FP16 precision, not FP32
+                check(std::sqrt(e2 / r2) < 2e-3, tag + "expert view vs double dot over the CPU reference (rel-rms)", std::sqrt(e2 / r2));
+                size_t wrong = 0;
+                for (const int nc : {1, 2, 3, 5, 7, 8, 9, 16}) {
+                    cudaMemset(y1, 0x7F, size_t(NC) * R * 4);
+                    ef->matvec_f32_rot(em, dr, y1, nc, nullptr);
+                    const auto got = host(y1, size_t(NC) * R);
+                    wrong += std::memcmp(got.data(), want.data(), size_t(nc) * R * 4) != 0;
+                    for (size_t i = size_t(nc) * R; i < got.size(); ++i) { uint32_t b; std::memcpy(&b, &got[i], 4); if (b != 0x7F7F7F7Fu) { ++wrong; break; } }
+                }
+                check(wrong == 0, tag + "matvec_f32_rot == matvec_f32 per row of x, rows beyond n untouched (differing runs)", double(wrong));
+            }
             // matvec (BF16) == BF16(matvec_f32); matvec_ld into a wider layout, gap untouched
             auto * yb = dalloc<__nv_bfloat16>(size_t(NC) * (R + 8));
             cudaMemset(yb, 0x7F, size_t(NC) * (R + 8) * 2);
