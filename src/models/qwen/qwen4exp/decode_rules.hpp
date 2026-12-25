@@ -905,6 +905,13 @@ inline float mtp_draft_tau(int cc, int experts, bool unified = false) {
     if (experts > 256 || (cc >= 120 && unified)) return kDraftTau;
     return (cc / 10 == 7) ? 0.80f : 0.88f;
 }
+// A prompt chunk's host embedding rows: gathered first when the prep skipped them (the word table was on the GPU and was given
+// back since), then copied to `keep` (the MTP catch-up's rows; nullptr: not kept). The other order left `keep` unwritten.
+template <class GatherFn>
+inline void fill_prompt_rows(std::vector<float> & rows, float * keep, GatherFn && gather) {
+    if (rows.empty()) rows = gather();
+    if (keep) std::memcpy(keep, rows.data(), rows.size() * sizeof(float));
+}
 // DFlash2 chain cut (Dflash2Drafter::set_tau: a chain stops at its first draft below this probability among its position's 16
 // best). With every expert resident (GB10) each further verify row reads more distinct experts, so unsure drafts cost more
 // than they keep: 0.35 (Strata's CUDA --draft-conf). Discrete cards keep the full chain (0.9 lost 10 % on 2x 4090, 11-14).

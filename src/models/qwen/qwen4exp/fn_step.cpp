@@ -892,12 +892,9 @@ void DecodeModel::step_outer(const std::vector<std::vector<int>> & chunks, const
             d_toks.put(tokens);
             tqllm_cuda::fn_gather_embd_rows_f32(cp.gpu_embd_type(), cp.gpu_embd(), d_toks.p, de.p, h, k.n, cp.gpu_embd_vocab(), nullptr);
         } else {
-            if (prep.embedding.empty()) {
-                std::vector<uint64_t> rows(tokens.begin(), tokens.end());
-                prep.embedding = cp.file("token_embd.weight").gather_rows("token_embd.weight", rows);
-            }
+            tqllm::flashnext::fill_prompt_rows(prep.embedding, keep_embeddings ? prompt_emb.p.get() + size_t(position) * h : nullptr, [&] {
+                return cp.file("token_embd.weight").gather_rows("token_embd.weight", std::vector<uint64_t>(tokens.begin(), tokens.end())); });
             de.put(prep.embedding);
-            if (keep_embeddings) std::memcpy(prompt_emb.p.get() + size_t(position) * h, prep.embedding.data(), prep.embedding.size() * sizeof(float));
         }
         k.wide = std::make_unique<Device<float>>(size_t(width) * k.n);
         tqllm_cuda::hc_init(de.p, k.wide->p, h, c.hc, k.n, nullptr);

@@ -1937,6 +1937,18 @@ int main() {
               !accept_gather_dense_kv(0, 1, 0, 0),
               "accept_gather_dense_kv: invalid indices or zero caps -> false");
     }
+    {
+        // word table given back after the prep skipped the host rows: the kept rows are the gathered ones, not what was there
+        std::vector<float> rows, kept(4, -1.f); int gathers = 0;
+        const auto gather = [&] { ++gathers; return std::vector<float>{1.f, 2.f, 3.f, 4.f}; };
+        tqllm::flashnext::fill_prompt_rows(rows, kept.data(), gather);
+        check(gathers == 1 && kept == std::vector<float>({1.f, 2.f, 3.f, 4.f}) && rows == kept, "fill_prompt_rows: empty prep is gathered before the copy");
+        rows = {5.f, 6.f, 7.f, 8.f};
+        tqllm::flashnext::fill_prompt_rows(rows, kept.data(), gather);
+        check(gathers == 1 && kept == rows, "fill_prompt_rows: rows of the prep are copied, not gathered again");
+        tqllm::flashnext::fill_prompt_rows(rows, nullptr, gather);
+        check(gathers == 1 && rows.size() == 4, "fill_prompt_rows: nothing kept");
+    }
     std::printf("decode rules: %s\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
 }
