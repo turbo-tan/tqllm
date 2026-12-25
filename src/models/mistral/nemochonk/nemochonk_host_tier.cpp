@@ -350,7 +350,7 @@ void NemoChonkCuda::detach_host_tier_from_bank(const char * what) {
     if (!drain_streams()) {
         throw std::runtime_error(std::string("nemochonk: CUDA stream drain failed ") + what);
     }
-    clear_decode_graphs();
+    clear_bank_decode_graphs();
     require_usable();
     if (host_tier_enabled_in_bank) {
         // Clear policy flags before calling set_host_tier(nullptr) because MixedExpertCache resets
@@ -430,7 +430,7 @@ bool NemoChonkCuda::apply_host_tier_bank_policy(int attached, int before) {
         host_tier_model_experts_b, host_ram_bytes(), high_ht_cap);
 
     // Commit tier + bank state BEFORE exposing policy flags so a throw never leaves stale flags active.
-    clear_decode_graphs();
+    clear_bank_decode_graphs();
     require_usable();
     host_tier->set_frequency_admission(scan_guard);
     bank->set_host_tier(host_tier.get(), /*prefetch=*/false, /*copy_back=*/eff_cb,
@@ -978,6 +978,7 @@ bool NemoChonkCuda::drain_streams() noexcept {
     cpu_out_up.settle();
     mtp_embed_up.settle();
     graph_pos_up.settle();
+    gdp_rollback_pending = false;
     for (auto & f : lot_slots_up) f.settle();
     for (auto & f : x3_dedup_up) f.settle();
     return main_err == cudaSuccess && miss_err == cudaSuccess && d2h_err == cudaSuccess && drip_ok;
@@ -1166,7 +1167,7 @@ void NemoChonkCuda::preload_full_banks_step_local(bool throw_on_error) {
             // Building this bank evicted an earlier bank under VRAM pressure: invalidate graphs and pause
             // background preload so it never oscillates between evicting and reloading full banks.
             std::fill(moe_full_gen.begin(), moe_full_gen.end(), 0u);
-            clear_decode_graphs();
+            clear_bank_decode_graphs();
             trim_cuda_mempool();
             preload_cursor.reset();
             local_preload_pending = false;
