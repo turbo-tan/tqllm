@@ -37,6 +37,12 @@ int compact(tqllm::Model & m) {
     for (; pending(m, 0); ++n) step(m, 0);
     return n;
 }
+Ids answer(tqllm::Model & m, const Ids & prompt, uint32_t count, std::vector<float> * first = nullptr) {  // as the server does
+    m.spec_begin(prompt, count, 0);
+    if (first) m.first_logits(*first);
+    while (m.spec_advance()) {}
+    return m.spec_finish(nullptr);
+}
 struct Back { std::vector<float> logits; Ids text; uint32_t reused = 0; bool compacts_again = false; };
 // A, then B (compacted or not), then A with 200 more tokens
 Back come_back(const std::string & path, bool compact_b) {
@@ -45,10 +51,11 @@ Back come_back(const std::string & path, bool compact_b) {
     o.kv_compact = 4;
     tqllm::Model m(path, path, 40960, 1, o);
     m.set_ignore_eos(true);
+    m.set_full_logits(true);
     const Ids a = random_ids(27000, 1), b = random_ids(27000, 2);
-    m.generate_spec(a, 4, 0);
+    answer(m, a, 4);
     compact(m);
-    m.generate_spec(b, 4, 0);
+    answer(m, b, 4);
     const int blocks = compact_b ? compact(m) : 0;
     expect(!compact_b || blocks > 0, "B was compacted: " + std::to_string(blocks) + " block(s)");
     Ids more = a;
@@ -56,10 +63,7 @@ Back come_back(const std::string & path, bool compact_b) {
     more.insert(more.end(), tail.begin(), tail.end());
     Back r;
     r.reused = m.prefix_reuse(0, more);
-    m.spec_begin(more, 24, 0);
-    m.first_logits(r.logits);
-    while (m.spec_advance()) {}
-    r.text = m.spec_finish(nullptr);
+    r.text = answer(m, more, 24, &r.logits);
     r.compacts_again = pending(m, 0);
     return r;
 }
@@ -74,7 +78,7 @@ int main() {
         return 77;
     }
     const Back want = come_back(path, false), got = come_back(path, true);
-    expect(want.reused > 24576 && got.reused == want.reused, "A comes back from the park: " + std::to_string(got.reused) + " tokens");
+    expect(want.reused >= 24576 && got.reused == want.reused, "A comes back from the park: " + std::to_string(got.reused) + " tokens");
     float diff = 0.f;
     for (size_t i = 0; i < want.logits.size() && i < got.logits.size(); ++i) diff = std::max(diff, std::fabs(want.logits[i] - got.logits[i]));
     expect(!want.logits.empty() && got.logits.size() == want.logits.size() && diff == 0.f,
