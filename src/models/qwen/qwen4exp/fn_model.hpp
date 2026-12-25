@@ -86,10 +86,36 @@ struct DecodeModel {
                 if (!a.v->on_host[i] && a.v->move(i, true)) freed += a.v->page;
             if (a.k->any_host() || a.v->any_host()) {
                 const bool fresh = size_t(l) >= host_gathers().size() || !host_gathers()[size_t(l)];
+                if (freed && l < host_gather_oom_epoch().size()) host_gather_oom_epoch()[l] = UINT64_MAX;  // did not fit mid-prompt: ask again
                 make_host_gather(cp, int(l));  // decode reads these rows through it: made before the bank refill
                 if (host_gather(int(l)) && (fresh || !had_host || reset_gather_cache)) host_gather(int(l))->reset_cache(a.k->p, nullptr);
             }
         }
+        return freed;
+    }
+    // Between two chunks of a long prompt that the device does not hold: the oldest pages go to host memory so that the rows
+    // up to rows_end fit (kv_chunk_device_rows, at most `most` rows a buffer; kv_chunk_host_pages); returns the bytes freed.
+    size_t kv_make_room(size_t rows_end, size_t most, size_t free_bytes, size_t headroom) {
+        size_t freed = 0, round_bytes = 0;
+        const auto held = kv_held(round_bytes);
+        const size_t device_rows = tqllm::flashnext::kv_chunk_device_rows(most, held, free_bytes, headroom, round_bytes);
+        for (size_t l = 0; l <= att.size(); ++l) {
+            auto & a = l < att.size() ? att[l] : mtp_att;
+            const int cap = kv_cap(a, cp.rt.kv_capacity);
+            if (!a.k || !a.k->vmm || cap <= 0) continue;
+            for (KvBuf * b : {a.k.get(), a.v.get()}) {
+                const size_t front = tqllm::flashnext::kv_chunk_host_pages(size_t(std::max(0, a.len)), std::min(size_t(cap), rows_end),
+                                                                           device_rows, b->bytes / size_t(cap), b->page);
+                for (size_t i = 0; i < std::min(front, b->on_host.size()); ++i) {
+                    if (b->on_host[i]) continue;
+                    if (!b->move(i, true)) break;  // no host memory left: the host pages stay a prefix
+                    freed += b->page;
+                }
+            }
+        }
+        if (tqllm::debug_on("mem") || tqllm::debug_on("fn_prefill_log"))
+            std::fprintf(stderr, "tqllm: K/V room for rows up to %zu: %zu rows a buffer on the device, %.0f MB of the oldest to host memory (%.0f MB free before)\n",
+                         rows_end, device_rows, freed / 1048576.0, free_bytes / 1048576.0);
         return freed;
     }
     // Before a long prefill writes and re-reads its context: every host page back on the device (with its data, for a
@@ -151,7 +177,7 @@ struct DecodeModel {
             const int cap = kv_cap(a, cp.rt.kv_capacity);
             if (!a.k || !a.v || !a.k->vmm || cap <= 0) continue;
             for (const KvBuf * b : {a.k.get(), a.v.get()}) {
-                bufs.push_back({b->bytes / size_t(cap), b->device_bytes()});
+                bufs.push_back({b->bytes / size_t(cap), b->device_bytes(), b->page});
                 round_bytes += b->page;
             }
         }

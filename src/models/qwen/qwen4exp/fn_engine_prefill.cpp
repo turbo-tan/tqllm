@@ -1803,31 +1803,33 @@ void FlashNextEngine::spec_begin_impl(const std::vector<uint32_t> & prompt, uint
         // beyond the kernels' own scratch (the sized plan's workspace, select_prefill_reserve_bytes: the chunk choice's
         // 2 GB admission term left 1.5 GB of it unused here) is the room more rows can take, up to the whole request. The plan's chunk terms (and so the chunk, the block and the text) are left as chosen; the plan counts
         // about 2.5 GB more than a 119K prompt's chunk allocates on a 16 GB card, which kept 54K of its rows on the host.
+        const size_t kv_headroom = tqllm::flashnext::select_prefill_reserve_bytes(
+            f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, P0 + T > sparse_from_plan, tqllm::has_mma_m16n8());
         if (host_res && kv_host && b == b0 && e < P && slots_.size() == 1) {
             size_t round_bytes = 0;
             const auto held = S().model_->kv_held(round_bytes);
             const size_t cap = size_t(std::max(0, S().model_->kv_capacity)), fr = free_now();
             const size_t share = std::min(cap, kv_init_device_rows(*f_.cp, cap, kv_keep));
             const size_t want = std::min(cap, size_t(P) + size_t(count));
-            const size_t headroom = tqllm::flashnext::select_prefill_reserve_bytes(
-                f_.cp->run.tune.reserve_set, f_.cp->run.tune.reserve_mb, P0 + T > sparse_from_plan, tqllm::has_mma_m16n8());
-            const size_t spare = fr > headroom ? fr - headroom : 0;
+            const size_t spare = fr > kv_headroom ? fr - kv_headroom : 0;
             f_.cp->rt.kv_plan_rows = tqllm::flashnext::kv_plan_device_rows(want, share, spare, held, round_bytes);
             S().model_->apply_kv_plan_rows();
             if (tqllm::debug_on("mem") || tqllm::debug_on("fn_prefill_log"))
                 std::fprintf(stderr, "tqllm: K/V plan: %zu of %zu request rows on the device (share %zu; %.0f MB held, %.0f MB free, %.0f MB kernel headroom)\n",
-                             kv_init_device_rows(*f_.cp, cap, kv_keep), want, share, S().model_->kv_device_bytes() / 1048576.0, fr / 1048576.0, headroom / 1048576.0);
+                             kv_init_device_rows(*f_.cp, cap, kv_keep), want, share, S().model_->kv_device_bytes() / 1048576.0, fr / 1048576.0, kv_headroom / 1048576.0);
         }
-        // the old K/V streams to host memory only once the next chunk's rows pass the share the plan gave this request
-        // (kv_plan_rows): a request the device holds keeps every row there and reads none over PCIe (#241, 54.9 -> 44 s
-        // at 119K on a 16 GB card with only this move skipped)
+        // Old K/V goes to host memory only once the next chunk's rows pass the share the plan gave this request (kv_plan_rows),
+        // and then only the pages that chunk needs (#538): a request the device holds keeps every row there and reads none
+        // over PCIe (#241, 54.9 -> 44 s at 119K on a 16 GB card). Without a measured share (several sequences): the plan's rows.
         const int next_end = e < P ? chunk_end(e, step_rows) : P;
         if (host_res && kv_host && e > int(2 * kv_keep) && e < P &&
             size_t(next_end) > kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep)) {
             const bool had_any_host = std::any_of(S().model_->att.begin(), S().model_->att.end(),
                 [](const auto & a) { return a.k && a.k->vmm && (a.k->any_host() || a.v->any_host()); });
-            if (S().model_->kv_to_host(SIZE_MAX, false) && !had_any_host) ++f_.cp->rt.kv_epoch;
-            S().model_->ensure_kv_tail_on_device(std::min(S().model_->kv_capacity, next_end + 4096));
+            const size_t most = f_.cp->rt.kv_plan_rows ? kv_init_device_rows(*f_.cp, size_t(S().model_->kv_capacity), kv_keep)
+                                                       : tqllm::flashnext::kv_device_rows(kv_keep, std::max(chunk, 16384));
+            if (S().model_->kv_make_room(size_t(next_end), most, free_now(), kv_headroom) && !had_any_host) ++f_.cp->rt.kv_epoch;
+            S().model_->ensure_kv_tail_on_device(std::min(S().model_->kv_capacity, next_end));
         }
     }
     S().model_->prompt_chunks = false;

@@ -39,8 +39,18 @@ inline size_t kv_device_rows(size_t kv_keep, int chunk = kPrefillChunkMax) { ret
 inline bool plan_counts_gathers(bool kv_host, bool qsa, size_t cap, size_t kv_keep, bool built, bool grid = false) {
     return kv_host && qsa && cap > 2 * kv_keep && (grid || !built);
 }
-// One K/V buffer: the bytes of a row, and what it holds on the device now.
-struct KvHeld { size_t row_bytes, device_bytes; };
+// One K/V buffer: the bytes of a row, what it holds on the device now, and its mapping page (0: not known).
+struct KvHeld { size_t row_bytes, device_bytes, page = 0; };
+// Whether `rows` rows of every buffer fit `room` more bytes, counted in the pages they are mapped in (no rounding allowance).
+inline bool kv_rows_fit_pages(size_t rows, size_t room, const std::vector<KvHeld> & bufs) {
+    size_t grow = 0;
+    for (const auto & b : bufs) {
+        if (!b.page) return false;
+        const size_t need = (rows * b.row_bytes + b.page - 1) / b.page * b.page;
+        grow += need > b.device_bytes ? need - b.device_bytes : 0;
+    }
+    return grow <= room;
+}
 // The K/V rows of one request a multi-chunk prompt keeps on the device (#241): the planned share, plus as many more of the
 // request's `want` rows (prompt + reply, within the sequence's capacity) as the leftover room holds (`spare`: what is free
 // once the first chunk has every buffer of the plan at its peak - banks left, arena, chunk buffers, staging - less the
@@ -51,6 +61,7 @@ struct KvHeld { size_t row_bytes, device_bytes; };
 // stream to host memory past the share. No cliff: one row of room less is at most one row less.
 inline size_t kv_plan_device_rows(size_t want, size_t share_rows, size_t spare, const std::vector<KvHeld> & bufs, size_t round_bytes) {
     if (want <= share_rows || bufs.empty()) return std::min(want, share_rows);
+    if (kv_rows_fit_pages(want, spare, bufs)) return want;  // a few rows short only by the rounding allowance (#538)
     const size_t room = spare > round_bytes ? spare - round_bytes : 0;
     const auto fits = [&](size_t rows) {
         size_t grow = 0;
@@ -66,6 +77,26 @@ inline size_t kv_plan_device_rows(size_t want, size_t share_rows, size_t spare, 
         if (fits(mid)) lo = mid; else hi = mid - 1;
     }
     return lo;
+}
+// The rows of each buffer the device can hold while the next chunk of a long prompt runs, when the request does not fit:
+// what the buffers hold now plus the free memory, less the kernels' own scratch and the page rounding; at most `most`
+// (the plan's rows). Below what they hold now when the free memory is under that scratch.
+inline size_t kv_chunk_device_rows(size_t most, const std::vector<KvHeld> & bufs, size_t free, size_t headroom, size_t round_bytes) {
+    size_t row = 0, have = free;
+    for (const auto & b : bufs) { row += b.row_bytes; have += b.device_bytes; }
+    const size_t keep = headroom + round_bytes;
+    return row ? std::min(most, have > keep ? (have - keep) / row : 0) : most;
+}
+// The leading pages of one buffer that go to host memory so that the rows up to `rows_end` (the end of the next chunk) fit
+// `device_rows` rows on the device: only what that chunk needs, counted in pages, so what a page has left over is the
+// reserve and a short piece after a move moves nothing. Never a page that is not full yet: the next rows go into it.
+// Each page moves once, however many chunks follow, and until then attention reads it at device speed: a plan 168 rows
+// short moved 82K of 98K rows before, and the chunk after it took 25.6 s instead of 5.4 s (#538, RTX 5080 16 GB).
+inline size_t kv_chunk_host_pages(size_t written_rows, size_t rows_end, size_t device_rows, size_t row_bytes, size_t page) {
+    if (!page || !row_bytes) return 0;
+    const auto pages = [&](size_t rows) { return (rows * row_bytes + page - 1) / page; };
+    const size_t end = pages(std::max(written_rows, rows_end)), dev = pages(device_rows);
+    return std::min(written_rows * row_bytes / page, end > dev ? end - dev : 0);
 }
 // Where the next page of an attention K/V buffer goes (#241): on the device while the buffer's device pages stay within
 // the share the memory plan gave it (the decode tail its keep was sized for), else pinned host memory. No free-memory
