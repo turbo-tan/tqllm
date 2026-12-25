@@ -16,6 +16,7 @@ namespace x3 {
 struct XwBank;   // window.hpp
 struct XwList;
 struct XwMoeList;
+struct XwPmoeList;
 
 // One codec row: metadata plus the launch entry points for one (codec, words) pair.
 struct X3Codec {
@@ -49,43 +50,54 @@ struct X3Codec {
     // The same GEMV with an f32 output: y[t][out_off + r] = f32(bf16(W x[t])), the values of `window` widened, so an
     // engine that converts matvec's output to f32 can skip its own bf16 buffer and the conversion pass.
     void (*window_f32)(const XwList& L, const half* x, float* y, int ldy, cudaStream_t stream);
-    // Routed-expert window GEMV (moe_window.cuh) over a device-built list of at most `parts` parts; nullptr: none.
-    // Part u's column t lands at y[t * ldy + u * rows].
-    void (*moe)(const XwMoeList* L, int parts, int n, int rows, int cols, int kparts, __nv_bfloat16* y, int ldy,
-                cudaStream_t stream);
+    // Routed-expert window GEMV (moe_window.cuh) over a device-built list of at most `parts` parts and `max_cols` total
+    // active columns; nullptr: none. Part u's column t lands at (p.sdiv ? yb : ya)[aidx[t] * rows] (or out_off at n=1).
+    void (*moe)(const XwMoeList* L, int parts, int max_cols, int n, int rows, int cols, int kparts,
+                __nv_bfloat16* ya, __nv_bfloat16* yb, cudaStream_t stream);
+    // Warm per-device opt-in dynamic SMEM attributes (> 48 KB) for routed-expert GEMV outside graph capture.
+    void (*moe_warm)();
+    // Preflight dynamic SMEM attributes before mutating Scratch capture state or enqueuing kernels.
+    void (*moe_preflight)(int parts, int n, int cols, int kparts, cudaStream_t stream);
     // Prompt-chunk routed experts (moe_window.cuh xw_pmoe_matvec): a host-built list of (expert, pass) parts at
     // n = XW_MAX_N reading x through each pass's assignment ids, writing y [assignment][rows]; nullptr: none.
-    void (*pmoe)(const XwMoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
+    void (*pmoe)(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
                  cudaStream_t stream);
     // Wide K-tiled prompt-chunk routed experts (x3_pmoe_wide.cu): n = XW_PMOE_WIDE_N (64) per pass for heavy
     // prefill experts (4x fewer trellis reads/decodes, exact FOLD=2 fp32 parity with pmoe); nullptr: none.
-    void (*pmoe_wide)(const XwMoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
+    void (*pmoe_wide)(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x, __nv_bfloat16* y,
                       cudaStream_t stream);
 };
 
-// Verify blocks: one part per distinct expert with all n columns; aindex[u * n + t] = the assignment of token t routed
-// to part u (-1 for none), which the out launch uses to write y [assignment][rows] directly and, for a per-slot input
-// (the down projection), which had_in uses to read the assignment's row of x: no staged per-part copy.
+// Verify blocks: one part per distinct expert packed to its active columns `nv`; aindex holds packed output rows
+// (`[0..sum(nv))`) and input rows (`[slots..slots+sum(nv))`) so had_in / out read x and write y directly with no staging.
 void x3_moe_build_dedup(const int* ids, int n, int topk, const XwBank& bank, int rows, int cols, int kparts, int ncodec,
                         const half* x, bool per_slot_input, half* A, float* P, int* aindex, XwMoeList* lists,
                         cudaStream_t stream);
 
 // Prompt lists of a padded bank: sets *bank.fault when a part's slot does not hold the width its list is launched with.
-void x3_slot_check(const XwMoeList* lists, int count, const XwBank& bank, cudaStream_t stream);
+void x3_slot_check(const XwPmoeList* lists, int count, const XwBank& bank, cudaStream_t stream);
 
 // Prompt path: rows of x picked by an expert's assignments, and that expert's [count][rows] output scattered to y.
 void x3_moe_gather(const half* x, const int* group, int count, int topk, bool per_slot_input, int cols, half* out,
                    cudaStream_t stream);
 void x3_moe_scatter(const float* in, const int* group, int count, int rows, __nv_bfloat16* y, cudaStream_t stream);
 
-// The same pass over the routing for gate and up together (two banks, one codec index space, the caller's two outputs in
-// one allocation `up_base` = yb - ya elements apart): two parts per routed slot / distinct expert, A / P slot 2u + m.
+// The same pass over the routing for gate and up together (two banks, one codec index space, two independent output
+// pointers ya / yb): two parts per routed slot / distinct expert.
 void x3_moe_build2(const int* ids, int count, int topk, const XwBank& bankA, const XwBank& bankB, int rows, int cols,
-                   int kparts, int ncodec, const half* x, int up_base, half* A, float* P, XwMoeList* lists,
+                   int kparts, int ncodec, const half* x, half* A, float* P, XwMoeList* lists,
                    cudaStream_t stream);
 void x3_moe_build_dedup2(const int* ids, int n, int topk, const XwBank& bankA, const XwBank& bankB, int rows, int cols,
-                         int kparts, int ncodec, const half* x, int up_base, half* A, float* P,
+                         int kparts, int ncodec, const half* x, half* A, float* P,
                          int* aindex, XwMoeList* lists, cudaStream_t stream);
+
+// Device-built routed-expert lists driven by an external dedup map `dmap` [groups][XW_DMAP_STRIDE]:
+// rec[0] = slot (< 0 skipped), rec[1] = cnt (1..8), rec[2..2+cnt-1] = in_rows, rec[10..10+cnt-1] = out_rows.
+void x3_dmap_build(const int* dmap, int groups, const XwBank& bank, int rows, int cols, int kparts, int ncodec,
+                   const half* x, half* A, float* P, XwMoeList* lists, cudaStream_t stream);
+void x3_dmap_build2(const int* dmap, int groups, const XwBank& bankA, const XwBank& bankB, int rows, int cols,
+                    int kparts, int ncodec, const half* x, half* A, float* P, XwMoeList* lists,
+                    cudaStream_t stream);
 
 // Device bank of routed experts -> one list per codec slot, from the routing ids (count = tokens x top-k).
 void x3_moe_build(const int* ids, int count, int topk, bool per_slot_input, const XwBank& bank, int rows, int cols,

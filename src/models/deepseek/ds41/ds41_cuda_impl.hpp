@@ -422,8 +422,16 @@ struct Ds41Cuda final : Engine, MemoryLoans {
     size_t cpu_lane_scratch_bytes = 0;
     bool cpu_lane_calibrated = false;
     struct CpuLaneScratch {
+        struct DedupSlice {
+            int t0 = 0;
+            size_t dmap_base = 0;
+            Ds41VerifyDedupCounts dp{};
+        };
         std::vector<int> miss_asg_ids, hit_uniq, async_promote;
         std::vector<int> gpu_asg_idx, gpu_req_ids, cpu_asg_idx, cpu_uniq_ids;
+        std::vector<int> full_slots;
+        std::vector<uint8_t> full_missed;
+        std::vector<DedupSlice> dedup_slices;
         std::vector<std::vector<int>> asgs_of_u;
         std::vector<size_t> ram_u, disk_u, gpu_scr_u, cpu_ram_u, ready_u, batch_u, rem_disk_u;
         std::vector<int> counts;

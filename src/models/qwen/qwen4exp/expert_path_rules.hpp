@@ -73,13 +73,22 @@ inline ExpertFmtCaps expert_fmt_caps(ExpertFormatKind fmt, int cc) {
             c.is_gsq_q2 = true;
             c.has_matvec = c.has_dedup = true;
             break;
-        case ExpertFormatKind::Tq3_4s:
         case ExpertFormatKind::X3:
+            c.has_matvec = c.has_dedup = mma;
+            break;
+        case ExpertFormatKind::Tq3_4s:
         case ExpertFormatKind::Mxfp8:
             c.has_matvec = true;
             break;
     }
     return c;
+}
+
+constexpr int kMaxDedupAssignments = 1024;  // matches moe_dedup_maps assignment cap
+
+inline bool full_slots_dedup_allowed(bool use_grouped_gemm, bool use_fp16_grouped, int n, int topk) {
+    return !use_grouped_gemm && !use_fp16_grouped && n > 0 && topk > 0 &&
+           static_cast<long long>(n) * static_cast<long long>(topk) <= kMaxDedupAssignments;
 }
 
 struct ExpertPathQuery {

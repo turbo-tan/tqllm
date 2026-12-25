@@ -1075,6 +1075,38 @@ void test_adaptive_heat_policy() {
         check(dp.gu_map.size() == size_t(dp.hit_groups + dp.miss_groups) * size_t(kDs41VerifyDedupStride) &&
               dp.dn_map.size() == dp.gu_map.size(),
               "verify dedup maps have matching stride sizing");
+        std::vector<int> contig(2u * size_t(12) * size_t(kDs41VerifyDedupStride) + 1u, -77);
+        const auto dc = ds41_fill_verify_dedup_maps(slots.data(), missed.data(), 4, 3, contig.data());
+        check(dc.hit_groups == dp.hit_groups && dc.miss_groups == dp.miss_groups &&
+              dc.hit_asgs == dp.hit_asgs && dc.miss_asgs == dp.miss_asgs && dc.gu_ints == dp.gu_map.size() &&
+              std::equal(dp.gu_map.begin(), dp.gu_map.end(), contig.begin()) &&
+              std::equal(dp.dn_map.begin(), dp.dn_map.end(), contig.begin() + ptrdiff_t(dc.gu_ints)) &&
+              contig[2u * dc.gu_ints] == -77,
+              "ds41_fill_verify_dedup_maps matches ds41_build_verify_dedup_maps with sentinel intact");
+        // Partial -1 skips, all -1, total=144 > 128 heap fallback, and null/zero/overflow rejection.
+        const std::vector<int> p_slots = {-1, 4, -1, 4, 9, -1}, all_skip(6, -1);
+        const std::vector<uint8_t> p_missed = {0, 0, 1, 0, 1, 0};
+        std::vector<int> p_buf(2u * size_t(6) * size_t(kDs41VerifyDedupStride) + 1u, -55);
+        const auto pc = ds41_fill_verify_dedup_maps(p_slots.data(), p_missed.data(), 2, 3, p_buf.data());
+        const auto sc = ds41_fill_verify_dedup_maps(all_skip.data(), p_missed.data(), 2, 3, p_buf.data());
+        check(pc.hit_groups == 1 && pc.miss_groups == 1 && pc.hit_asgs == 2 && pc.miss_asgs == 1 &&
+              pc.gu_ints == 2u * size_t(kDs41VerifyDedupStride) && p_buf[2u * pc.gu_ints] == -55 && sc.gu_ints == 0,
+              "ds41_fill_verify_dedup_maps handles partial and all -1 skips cleanly");
+        constexpr int hn = 24, hK = 6, htot = hn * hK;
+        std::vector<int> h_slots(static_cast<size_t>(htot));
+        std::vector<uint8_t> h_missed(static_cast<size_t>(htot));
+        for (int a = 0; a < htot; ++a) {
+            h_slots[size_t(a)] = (a % 7 == 0) ? -1 : (a % 5);
+            h_missed[size_t(a)] = uint8_t((a % 3) == 0);
+        }
+        std::vector<int> h_buf(2u * size_t(htot) * size_t(kDs41VerifyDedupStride) + 1u, -33);
+        const auto hc = ds41_fill_verify_dedup_maps(h_slots.data(), h_missed.data(), hn, hK, h_buf.data());
+        const int active_exp = int(std::count_if(h_slots.begin(), h_slots.end(), [](int s) { return s >= 0; }));
+        check(hc.hit_asgs + hc.miss_asgs == active_exp && hc.gu_ints > 0 && h_buf[2u * hc.gu_ints] == -33 &&
+              ds41_fill_verify_dedup_maps(nullptr, p_missed.data(), 2, 3, p_buf.data()).gu_ints == 0 &&
+              ds41_fill_verify_dedup_maps(p_slots.data(), p_missed.data(), 0, 3, p_buf.data()).gu_ints == 0 &&
+              ds41_fill_verify_dedup_maps(p_slots.data(), p_missed.data(), std::numeric_limits<int>::max(), 2, p_buf.data()).gu_ints == 0,
+              "ds41_fill_verify_dedup_maps handles heap fallback (144>128) and invalid/overflow inputs");
         std::vector<int> seen_asg(12, 0), seen_compact(12, 0);
         for (int g = 0; g < dp.hit_groups + dp.miss_groups; ++g) {
             const size_t base = size_t(g) * size_t(kDs41VerifyDedupStride);

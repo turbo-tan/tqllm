@@ -13,7 +13,7 @@ namespace x3 {
 namespace {
 
 template <class Codec>
-__global__ void __launch_bounds__(256) xw_pmoe_wide_gemv(const XwMoeList* __restrict__ Lg) {
+__global__ void __launch_bounds__(256) xw_pmoe_wide_gemv(const XwPmoeList* __restrict__ Lg) {
     constexpr int NB = XW_PMOE_WIDE_N / 8;         // 8 batch halves (64 tokens)
     constexpr int N_W = XW_PMOE_WIDE_N;            // 64
     constexpr int WNT_W = 1;                       // 16 output cols per warp (128 per block)
@@ -149,7 +149,7 @@ __global__ void __launch_bounds__(256) xw_pmoe_wide_gemv(const XwMoeList* __rest
 }
 
 template <class Codec>
-void xw_pmoe_wide_matvec(const XwMoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+void xw_pmoe_wide_matvec(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
                          __nv_bfloat16* y, cudaStream_t s) {
     constexpr int n = XW_PMOE_WIDE_N;
     const int dev = xw_current_device();
@@ -164,13 +164,13 @@ void xw_pmoe_wide_matvec(const XwMoeList* L, int parts, int rows, int cols, int 
 }  // namespace
 
 template <int KH>
-void x3_mul1_pmoe_wide(const XwMoeList* L, int parts, int rows, int cols, int kparts, const half* x,
+void x3_mul1_pmoe_wide(const XwPmoeList* L, int parts, int rows, int cols, int kparts, const half* x,
                        __nv_bfloat16* y, cudaStream_t stream) {
     xw_pmoe_wide_matvec<Mul1Codec<KH>>(L, parts, rows, cols, kparts, x, y, stream);
 }
 
 #define INST_PMOE_WIDE(KH)                                                                                             \
-    template void x3_mul1_pmoe_wide<KH>(const XwMoeList*, int, int, int, int, const half*, __nv_bfloat16*,             \
+    template void x3_mul1_pmoe_wide<KH>(const XwPmoeList*, int, int, int, int, const half*, __nv_bfloat16*,            \
                                         cudaStream_t);
 
 INST_PMOE_WIDE(2)

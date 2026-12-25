@@ -72,22 +72,13 @@ __device__ __forceinline__ void xw_had_row(const half* xr, const half* suh, half
 }
 
 __device__ __forceinline__ int xw_ldx(const XwList& L) { return L.ldx > 0 ? L.ldx : L.cols; }
-__device__ __forceinline__ int xw_ldx(const XwMoeList& L) { return L.cols; }
 
-template <class List>
-__device__ __forceinline__ void xw_had_in_body(const List& L, const half* __restrict__ x) {
+__device__ __forceinline__ void xw_had_in_body(const XwList& L, const half* __restrict__ x) {
     XwWarpTask w;
     if (!xw_warp_task(L, L.cols, w)) return;
     const XwPart& P = L.p[w.part];
     half* a = P.A + (size_t) w.t * L.cols;
-    // a per-slot input (the routed down projection) reads x through the build's assignment map: column t is the row of
-    // the assignment that routed here, zero when token t did not route to this expert (H128 of a zero row is zero).
-    const int row = P.xaidx ? P.xaidx[w.t] : w.t;
-    if (row < 0) {
-        *reinterpret_cast<uint2*>(a + w.c0) = make_uint2(0u, 0u);
-        return;
-    }
-    xw_had_row((P.x ? P.x : x) + (size_t) row * xw_ldx(L), P.suh, a, w.c0);
+    xw_had_row((P.x ? P.x : x) + (size_t) w.t * xw_ldx(L), P.suh, a, w.c0);
 }
 
 [[maybe_unused]] static __global__ void xw_had_in(XwList L, const half* __restrict__ x) { xw_had_in_body(L, x); }
@@ -117,12 +108,12 @@ __device__ __forceinline__ void xw_out_row(const XwPart& P, int n, int t, int c0
     xw_put(o + 3, v.w * kRScale * __high2float(sb));
 }
 
-template <class List, class Out>
-__device__ __forceinline__ void xw_out_body(const List& L, Out* __restrict__ y, int ldy) {
+template <class Out>
+__device__ __forceinline__ void xw_out_body(const XwList& L, Out* __restrict__ y, int ldy) {
     XwWarpTask w;
     if (!xw_warp_task(L, -1, w)) return;
     const XwPart& P = L.p[w.part];
-    if constexpr (std::is_same_v<List, XwList> && std::is_same_v<Out, float>) {
+    if constexpr (std::is_same_v<Out, float>) {
         if (L.y_f32[w.part]) {
             xw_out_row(P, L.n, w.t, w.c0, L.y_f32[w.part] + (size_t) w.t * P.rows + w.c0);
             return;
@@ -160,6 +151,18 @@ inline size_t xw_gemv_smem(int n, int k_slices, int nb) {
     return a > red ? a : red;
 }
 
+// Active column count and per-part shape accessors for xw_item: dense XwList uses uniform L.n with per-part
+// rows / kparts; routed MoE XwGemvList uses uniform L.rows / L.kparts / L.ipp with per-part packed P.nv.
+__device__ __forceinline__ int xw_part_n(const XwList& L, const XwPart&) { return L.n; }
+__device__ __forceinline__ int xw_part_rows(const XwList&, const XwPart& P) { return P.rows; }
+__device__ __forceinline__ int xw_part_kparts(const XwList&, const XwPart& P) { return P.kparts; }
+template <class List, class Part>
+__device__ __forceinline__ int xw_part_n(const List&, const Part& P) { return P.nv; }
+template <class List, class Part>
+__device__ __forceinline__ int xw_part_rows(const List& L, const Part&) { return L.rows; }
+template <class List, class Part>
+__device__ __forceinline__ int xw_part_kparts(const List& L, const Part&) { return L.kparts; }
+
 // One item (part, column group, k part): P_part[kp][t][group columns]. `smem` is the block's stage: the dynamic
 // shared memory for the dense lists, which starts after the MoE kernel's compact list copy.
 template <class Codec, int NB, class List>
@@ -171,15 +174,24 @@ __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_sm
     constexpr int LSTRIDE = Codec::ld_stride_wnt(G::WNT);
 
     int pi = 0;
-    while (pi + 1 < L.count && item >= L.p[pi + 1].item0) ++pi;
+    if constexpr (std::is_same_v<List, XwList>) {
+        while (pi + 1 < L.count && item >= L.p[pi + 1].item0) ++pi;
+        item -= L.p[pi].item0;
+    } else {
+        const int ipp = L.ipp;
+        int base = 0;
+        while (pi + 1 < L.count && item >= base + ipp) { ++pi; base += ipp; }
+        item -= base;
+    }
     const auto& P = L.p[pi];   // XwPart, or the gemv kernel's compact XwGemvPart copy of it
-    item -= P.item0;
 
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int ntiles = P.rows / 16;
-    const int groups = P.rows / G::COLS;
+    const int prows = xw_part_rows(L, P);
+    const int pkparts = xw_part_kparts(L, P);
+    const int ntiles = prows / 16;
+    const int groups = prows / G::COLS;
     const int group = item % groups, kp = item / groups;   // group-minor: neighbour blocks read neighbour tiles
-    const int k_slices = L.cols / 16 / P.kparts;
+    const int k_slices = L.cols / 16 / pkparts;
     const int chunk = ceil_div(k_slices, G::WK);
     const int ks0 = kp * k_slices + warp * chunk;
     const int myn = max(0, min(chunk, k_slices - warp * chunk));
@@ -206,8 +218,9 @@ __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_sm
     // 8 batch rows of a warp read hit 32 distinct banks.
     const int a_words = k_slices * 8, a_stride = xw_a_stride(k_slices);
     {
+        const int pn = xw_part_n(L, P);
         const uint4* src = reinterpret_cast<const uint4*>(P.A) + (size_t) kp * a_words / 4;
-        for (int idx = threadIdx.x; idx < L.n * a_words / 4; idx += G::THREADS) {
+        for (int idx = threadIdx.x; idx < pn * a_words / 4; idx += G::THREADS) {
             const int r = idx / (a_words / 4), c = idx % (a_words / 4);
             reinterpret_cast<uint4*>(xw_smem + r * a_stride)[c] = src[(size_t) r * (L.cols / 8) + c];
         }
@@ -216,10 +229,13 @@ __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_sm
     const int r0 = lane >> 2;
     bool r_ok[NB];
     const uint32_t* As[NB];
-    #pragma unroll
-    for (int h = 0; h < NB; ++h) {
-        r_ok[h] = r0 + 8 * h < L.n;
-        As[h] = xw_smem + (r0 + 8 * h) * a_stride + warp * chunk * 8 + (lane & 3);
+    {
+        const int pn = xw_part_n(L, P);
+        #pragma unroll
+        for (int h = 0; h < NB; ++h) {
+            r_ok[h] = r0 + 8 * h < pn;
+            As[h] = xw_smem + (r0 + 8 * h) * a_stride + warp * chunk * 8 + (lane & 3);
+        }
     }
 
     const typename Codec::Lane codec(lane);
@@ -291,13 +307,16 @@ __device__ __forceinline__ void xw_item(const List& L, int item, uint32_t* xw_sm
                 }
     }
     __syncthreads();
-    float* out = P.P + (size_t) kp * L.n * P.rows + group * G::COLS;
-    for (int idx = threadIdx.x; idx < G::COLS * L.n; idx += G::THREADS) {
+    // Reload P.nv and rows post-MMA so they do not occupy live registers across the inner tile loop.
+    const int pn_o = xw_part_n(L, P);
+    const int prows_o = xw_part_rows(L, P);
+    float* out = P.P + (size_t) kp * pn_o * prows_o + group * G::COLS;
+    for (int idx = threadIdx.x; idx < G::COLS * pn_o; idx += G::THREADS) {
         const int r = idx / G::COLS, c = idx % G::COLS;
         float sum = 0.0f;
         #pragma unroll
         for (int j = 0; j < G::WK; ++j) sum += red[j][r][c];
-        out[(size_t) r * P.rows + c] = sum;
+        out[(size_t) r * prows_o + c] = sum;
     }
 
     __syncthreads();   // the next item restages A over red
@@ -343,7 +362,10 @@ struct XwOccCache {
         for (int i = 0; i < len; ++i)
             if (smem[i] == bytes) return res[i];
         int b = 1;
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, kernel, XwGeom::THREADS, bytes);
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b, kernel, XwGeom::THREADS, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            b = 1;
+        }
         const int r = max(1, b) * sms;
         const int slot = len < kCap ? len++ : (next_evict++ % kCap);
         smem[slot] = bytes;

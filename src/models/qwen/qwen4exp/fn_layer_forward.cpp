@@ -817,7 +817,8 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
         const auto ep = tqllm::flashnext::select_expert_path({
             tqllm::flashnext::ExpertDispatchMode::FullSlots,
             expert_caps(mg), expert_caps(mu), expert_caps(md),
-            mg.fmt == mu.fmt, n, h, c.expert_ff, !use_grouped_gemm && !use_fp16_grouped, false
+            mg.fmt == mu.fmt, n, h, c.expert_ff,
+            tqllm::flashnext::full_slots_dedup_allowed(use_grouped_gemm, use_fp16_grouped, n, c.topk), false
         });
         const bool a8_dedup = mg.fmt && mg.fmt->has_expert_a8() && n > 1 && A <= 1024;
         const bool dedup_gu = ep.dedup_gu || a8_dedup, dedup_dn = ep.dedup_dn;
