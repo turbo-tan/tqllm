@@ -3,14 +3,6 @@
 All notable changes to tqLLM. Images: `ytan2000/tqllm:<version>` and `ghcr.io/turbo-tan/tqllm:<version>` (multi-arch:
 x86-64 RTX 30 / 40 / 50 and arm64 GB10 / DGX Spark). `latest` is the newest release.
 
-## 3.8.1 (unreleased)
-
-### Fixed
-- **A GPU the build has no code for is refused before the model loads.** The pip wheel and the Docker image leave out Tesla V100,
-  RTX 20 and A100; there tqserve loaded the whole model and then stopped with "RoPE position table: launch failed". It now names the
-  card, its compute capability and the source build at once. With several cards every card in use is checked.
-- A failed launch of the RoPE position table names CUDA's reason and frees its memory.
-
 ## 3.8.0 (2026-12-25)
 
 ### New

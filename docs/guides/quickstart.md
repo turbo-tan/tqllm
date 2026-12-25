@@ -7,10 +7,10 @@
 One NVIDIA GPU (RTX 30 / 40 / 50 or GB10) with driver 580 or newer. The wheel is prebuilt (no compiler, no CUDA
 toolkit): tqserve comes inside it and NVIDIA's CUDA 13 runtime libraries come as pip packages (about 1 GB).
 
-Check the card before the download: `nvidia-smi --query-gpu=name,compute_cap --format=csv`. The x86-64 wheel and image hold
-GPU code for compute capability 8.6 and 8.9 (RTX 30 / 40) and 12.0 (RTX 50), the arm64 ones for 12.1 (GB10). Cards below 8.6
-(Tesla V100 7.0, GTX 16 / RTX 20 / T4 7.5, A100 8.0) are not in them: V100 needs a [native build](#native-build), the others
-are not tested.
+Check the card before the download: `nvidia-smi --query-gpu=name,compute_cap --format=csv`. GPU code by compute
+capability: the x86-64 wheel has 8.6 (RTX 30; RTX 40, 8.9, uses the same code) and 12.0 (RTX 50), the x86-64 image has 8.6, 8.9
+and 12.0, the arm64 wheel and image have 12.1 (GB10). Cards below 8.6 (Tesla V100 7.0, GTX 16 / RTX 20 / T4 7.5, A100 8.0) are
+in none of them: V100 needs a [native build](#native-build), the others are not tested.
 
 ```sh
 sudo apt install python3-venv                # Ubuntu 22.04 / 24.04
