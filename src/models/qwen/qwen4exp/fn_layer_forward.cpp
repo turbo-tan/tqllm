@@ -683,6 +683,7 @@ void DecodeModel::layer_forward_step(int layer, std::unique_ptr<Device<float>> &
     // F39 rule (decode_rules.hpp): a verify block takes the split path whenever its distinct experts fit
     constexpr bool old_rule = false;  // F39 rule: np > 1 text equals np 1
     const bool hot_trunk = trunk && cp.rt.hot_map != nullptr;
+    // sure_slots first: it plans the bank of a layer without one, and slots(layer) below then is that bank's size
     if (tqllm::flashnext::reads_routes_for_waves(hot_trunk, full_slots != nullptr, n, c.topk, cache.sure_slots(layer), spec)) {  // incl. prompt chunks and wide MTP verify blocks
         wave_ids = routed.get();
         if (predict && hot_trunk && cp.cold_prefetch) cp.cold_prefetch(layer + 1, next_ids->get());

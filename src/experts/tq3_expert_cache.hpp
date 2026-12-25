@@ -119,7 +119,8 @@ public:
     // more. Uniform slots: `count`. `slots`: of a bank of that size (a temporary one) instead of the layer's.
     size_t fit_prefix(int layer, const std::vector<int> & ids, size_t first, size_t count, int slots = 0);
     // Whether one prepare can hold `ids` together by size, whatever the bank holds now; how many there may be is slots().
-    // `slots` as above. sure_slots: any this many always can (uniform slots: slots()), so fewer need no question.
+    // `slots` as above. sure_slots: any this many always can (uniform slots: slots()), so fewer need no question. A layer
+    // without a bank gets its size planned here (plan_slots), so ask this before slots(), which knows the target only.
     bool fits_together(int layer, const std::vector<int> & ids, int slots = 0);
     int sure_slots(int layer);
     // `ids` (most important first) without the ones that find no slot beside the earlier ones; empty_only: in the bank's

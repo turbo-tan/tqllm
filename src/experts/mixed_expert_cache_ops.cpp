@@ -366,7 +366,7 @@ bool MixedExpertCache::fits_together(int layer, const std::vector<int> & ids, in
     return room.second.empty() ? fit_prefix(layer, ids, 0, ids.size(), cap) == ids.size() : own->together(room.second, ids);
 }
 int MixedExpertCache::sure_slots(int layer) {
-    const int n = slots(layer);
+    const int n = plan_slots(layer);  // no bank yet: the slots it gets in the memory free now, which prepare then builds
     const auto own = layer >= 0 && layer < state_->layers ? state_->sized(layer) : nullptr;
     return own && n < state_->experts ? std::min(n, own->sure()) : n;
 }

@@ -187,6 +187,20 @@ int main() try {
         model.wander(c, 7, 8, "after shrinking");
         (void) c.regrow(size_t(16) << 20);
         model.wander(c, 8, 8, "after growing");
+        // Layers without a bank, meant to hold every expert, whose next bank gets kBlock slots for lack of memory: a wide
+        // block (4 rows) goes by that bank's slots, not by the target, which said that any block fits in one prepare.
+        c.clear(); c.set_layer_slots(std::vector<int>(kLayers, kExperts));
+        c.set_layer_tiers(std::vector<int>(kLayers, kBlock), size_t(1) << 40);
+        for (int l = 0; l < kLayers; ++l) {
+            const std::vector<int> ids(all.begin(), all.begin() + 4 * kTopk);
+            require(!c.bank_ready(l) && c.sure_slots(l) == kBlock && c.slots(l) == kBlock && !c.fits_together(l, ids),
+                    "a layer without a bank is as sure as the bank it gets");
+            for (size_t i = 0, n = 0; i < ids.size(); i += n) {
+                n = c.fit_prefix(l, ids, i, kBlock);
+                require(n >= 1, "a wave of a new small bank fits");
+                model.step(c, l, std::vector<int>(ids.begin() + long(i), ids.begin() + long(i + n)), "wave of a new small bank");
+            }
+        }
     }
     {   // the pinned pack: blocks of the widest slots, copied at each expert's own size
         Pinned pack(size_t(kLayers) * kExperts * block);

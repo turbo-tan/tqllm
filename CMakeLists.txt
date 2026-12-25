@@ -1395,7 +1395,7 @@ if(TQLLM_CUDA)
   add_test(NAME host_tier_cache COMMAND test-host-tier-cache)
   set_tests_properties(mixed_expert_cache PROPERTIES RUN_SERIAL TRUE)  # fills the device to test a prefetch with no room
   add_executable(test-expert-slot-tiers tests/expert_slot_tiers.cu tests/device_cap.cpp)
-  target_include_directories(test-expert-slot-tiers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/experts)
+  target_include_directories(test-expert-slot-tiers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/experts ${CMAKE_CURRENT_SOURCE_DIR}/src/models/qwen/qwen4exp)
   target_link_libraries(test-expert-slot-tiers PRIVATE tqllm CUDA::cudart)
   add_test(NAME expert_slot_tiers COMMAND test-expert-slot-tiers)
   set_tests_properties(expert_slot_tiers PROPERTIES RUN_SERIAL TRUE SKIP_RETURN_CODE 77)  # fills the device
